@@ -94,7 +94,7 @@ class DropRecordingCacheManager : public CacheManagerInterface {
   void UpdateFlexibleCache(int64_t, const std::vector<int>&, int, std::vector<FlexibleCachedCopyTask>&,
                            size_t&) override {}
   Status UpdateRequestTokens(int64_t, const std::vector<int>&, size_t, std::vector<int>&, bool&, std::vector<int>&,
-                             std::vector<size_t>&) override {
+                             std::vector<size_t>&, bool) override {
     return Status();
   }
   void BeginSwaPutHold(int64_t) override {}

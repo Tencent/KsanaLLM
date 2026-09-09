@@ -23,6 +23,8 @@
 
 namespace ksana_llm {
 
+struct ForwardRequest;
+
 // The executor infer request, used for executor runtime only.
 class ExecutorInferRequest {
  public:
@@ -56,7 +58,10 @@ class ExecutorInferRequest {
 
   // Get cached SamplingRequest, lazily creating and updating dynamic fields per step.
   // enable_main_layers_sampler: true for main model, false for MTP draft generation.
-  SamplingRequest *GetSamplingRequest(bool enable_main_layers_sampler = true);
+  // frozen_forward_req: optional per-forward snapshot to populate before a later
+  // preprocess pass can overwrite this shared ExecutorInferRequest.
+  SamplingRequest *GetSamplingRequest(bool enable_main_layers_sampler = true,
+                                      ForwardRequest *frozen_forward_req = nullptr);
 
   std::string PrintKVBlockIds(bool print_details = false) const;
 

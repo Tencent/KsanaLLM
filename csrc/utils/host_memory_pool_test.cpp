@@ -219,7 +219,7 @@ TEST_F(HostMemoryPoolTest, Alignment) {
 // 测试并发访问
 TEST_F(HostMemoryPoolTest, ConcurrentAccess) {
   auto* pool = HostMemoryPool::GetInstance();
-  pool->Initialize(10);  // 10GB
+  pool->Initialize(1);  // 1GB is ample for the sub-megabyte concurrent workload.
 
   const int num_threads = 8;
   const int ops_per_thread = 100;
@@ -248,7 +248,7 @@ TEST_F(HostMemoryPoolTest, ConcurrentAccess) {
 // 测试碎片化压力
 TEST_F(HostMemoryPoolTest, FragmentationStress) {
   auto* pool = HostMemoryPool::GetInstance();
-  pool->Initialize(10);  // 10GB
+  pool->Initialize(1);  // 1GB is ample for the sub-megabyte fragmentation workload.
 
   std::vector<void*> ptrs;
   std::random_device rd;
@@ -294,7 +294,7 @@ TEST_F(HostMemoryPoolTest, Destroy) {
   EXPECT_FALSE(pool->IsInitialized());
 
   // 销毁后可以重新初始化
-  pool->Initialize(2);
+  pool->Initialize(1);
   EXPECT_TRUE(pool->IsInitialized());
 }
 

@@ -457,7 +457,9 @@ python serving_server.py \
 --config_file ${GIT_PROJECT_REPO_ROOT}/examples/deepseek_fp8_perf.yaml \
 --port service_port
 ```
-备注：当前版本若使用mutil-batch功能(deepseek_fp8_perf.yaml中的max_pp_batch_num=2)需在节点间使用TCP(export USE_TCP_DATA_CHANNEL=1)进行通信，后续会支持NCCL通信。
+`max_pp_batch_num` 表示流水线内的 schedule plan 数量，不是 GPU `ModelInput` 数量。EDS 未填写时由实际 PP stage 数自动推导：默认是 `P`，启用 Executor build-ahead 后是 `P+1`；非 EDS 保持原有默认值 `1`。显式填写会覆盖对应的默认值。
+旧的固定请求分桶通过 `pp_multibatch_wb_strategy.enable` 显式开启，不能与 Executor build-ahead 同时使用。
+备注：当前版本的 multi-batch 节点间通信必须使用 TCP（`export USE_TCP_DATA_CHANNEL=1`），NCCL 支持将在后续版本提供。
 
 3. 提升服务启动速度（可选）:
 

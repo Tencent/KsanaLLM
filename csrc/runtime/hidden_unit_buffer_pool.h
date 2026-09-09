@@ -29,15 +29,16 @@ class HiddenUnitBufferPool {
   // Initialize buffer, for both standalone and distributed.
   void InitializeHiddenUnitBuffer();
 
-  // Get prepared buffer for computation..
+  // Get a prepared buffer, or nullptr when shutdown cancels a pending recv.
   HiddenUnitDeviceBuffer* GetBuffer();
 
   // Free device buffer.
-  void FreeBuffer(HiddenUnitDeviceBuffer* hidden_unit);
+  void FreeBuffer(HiddenUnitDeviceBuffer* hidden_unit, std::shared_ptr<Waiter> send_done_waiter = nullptr);
 
   // Append hidden_unit meta to queue.
   void AddHiddenUnitSendMeta(const std::vector<size_t>& shape, DataType data_type);
-  void AddHiddenUnitRecvMeta(const std::vector<size_t>& shape, DataType data_type);
+  void AddHiddenUnitRecvMeta(const std::vector<size_t>& shape, DataType data_type,
+                             std::shared_ptr<Waiter> recv_waiter = nullptr);
 
  private:
   using HiddenUnitDeviceBufferCallback = std::function<void(HiddenUnitDeviceBuffer*)>;
@@ -46,12 +47,17 @@ class HiddenUnitBufferPool {
   struct HiddenUnitMeta {
     std::vector<size_t> shape;
     DataType data_type;
+    // Optional gate that delays posting this receive until the execution thread
+    // confirms the preceding local send/compute dependency has completed.
+    std::shared_ptr<Waiter> recv_waiter = nullptr;
   };
 
   // Async send task for hidden_unit_buffer.
   struct HiddenUnitSendTask {
     HiddenUnitDeviceBuffer* dev_buffer = nullptr;
     HiddenUnitDeviceBufferCallback cb;
+    // Optional completion signal notified only after SendData and its stream synchronization finish.
+    std::shared_ptr<Waiter> send_done_waiter = nullptr;
   };
 
   void AppendReadyQueue(HiddenUnitDeviceBuffer* hidden_unit);
@@ -59,7 +65,8 @@ class HiddenUnitBufferPool {
 
   void ProcessBufferSendLoop();
   void ProcessBufferRecvLoop();
-  void AsyncSendBuffer(HiddenUnitDeviceBuffer* hidden_unit, HiddenUnitDeviceBufferCallback cb);
+  void AsyncSendBuffer(HiddenUnitDeviceBuffer* hidden_unit, HiddenUnitDeviceBufferCallback cb,
+                       std::shared_ptr<Waiter> send_done_waiter);
 
  private:
   std::shared_ptr<Environment> env_ = nullptr;

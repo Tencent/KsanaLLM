@@ -68,6 +68,7 @@ void ModelBuilder::BuildForwardRequestFromInferRequest(ForwardRequest& forward_r
   forward_req.req_id = req_ptr->req_id;
   forward_req.infer_stage = req_ptr->infer_stage;
   forward_req.step = req_ptr->step;
+  forward_req.is_last_prefill_step = req_ptr->is_last_prefill_step;
   forward_req.kv_cached_token_num = req_ptr->kv_cached_token_num;
   forward_req.kv_from_remote = req_ptr->kv_from_remote;
   // pd_v2 Prefill node: non-empty decode targets means this req must RDMA its

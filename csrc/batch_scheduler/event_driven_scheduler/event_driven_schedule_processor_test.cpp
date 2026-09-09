@@ -13,18 +13,22 @@
 
 #include "batch_scheduler/event_driven_scheduler/event_driven_schedule_processor.h"
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <thread>
 #include <vector>
 
+#include "batch_scheduler/event_driven_scheduler/continuous_batching_backend.h"
 #include "batch_scheduler/event_driven_scheduler/schedule_backend_interface.h"
 #include "batch_scheduler/event_driven_scheduler/schedule_hook_manager_interface.h"
 #include "batch_scheduler/event_driven_scheduler/workload_balance/pp_batch_distributor.h"
 #include "batch_scheduler/global_cache_put_tracker.h"
 #include "cache_manager/cache_manager_interface.h"
 #include "profiler/timer.h"
+#include "runtime/fast_path_controller.h"
 #include "runtime/infer_request.h"
+#include "runtime/sampling_output.h"
 #include "utils/request.h"
 
 #include "loguru.hpp"
@@ -74,7 +78,7 @@ class NoopCacheManager : public CacheManagerInterface {
   void UpdateFlexibleCache(int64_t, const std::vector<int>&, int, std::vector<FlexibleCachedCopyTask>&,
                            size_t&) override {}
   Status UpdateRequestTokens(int64_t, const std::vector<int>&, size_t, std::vector<int>&, bool&, std::vector<int>&,
-                             std::vector<size_t>&) override {
+                             std::vector<size_t>&, bool) override {
     return Status();
   }
   Status DropUnbackedSwaBlocks(int64_t, size_t, std::vector<int>&, std::vector<size_t>&) override { return Status(); }
@@ -157,12 +161,15 @@ class FakeBackend : public ScheduleBackendInterface {
     preschedule_events.clear();
   }
 
-  void Schedule(const ScheduleContext&, std::vector<std::shared_ptr<PlanningBatch>>& planning_batches,
+  void Schedule(const ScheduleContext& context, std::vector<std::shared_ptr<PlanningBatch>>& planning_batches,
                 std::vector<ScheduleBackendEvent>& events) override {
     ++schedule_calls;
-    // Optionally make batch 0 launchable by adding the staged request.
-    if (launch_req != nullptr && !launched_once) {
-      planning_batches[0]->AddRunningReq(0, launch_req);
+    observed_schedule_steps.push_back(context.GetScheduleStep());
+    observed_execution_slots.push_back(context.GetCurrentMultiBatchId());
+    observed_schedule_state_row_indices.push_back(context.GetScheduleStateRowIndex());
+    const bool launch_step_matches = !launch_at_specific_step || context.GetScheduleStep() == required_launch_step;
+    if (launch_req != nullptr && !launched_once && launch_step_matches) {
+      planning_batches[context.GetCurrentMultiBatchId()]->AddRunningReq(0, launch_req);
       launched_once = true;
     }
     for (auto& e : schedule_events) events.push_back(e);
@@ -182,6 +189,20 @@ class FakeBackend : public ScheduleBackendInterface {
   std::vector<ScheduleBackendEvent> update_events;
   std::shared_ptr<InferRequest> launch_req = nullptr;
   bool launched_once = false;
+  // Optional test gate: inject launch_req only when Schedule() evaluates this logical step.
+  bool launch_at_specific_step = false;
+  size_t required_launch_step = 0;
+  // Logical pipeline-injection step passed to each Schedule() call. It decides
+  // whether a request's pipeline dependency has elapsed; build-ahead may inspect a future step.
+  std::vector<size_t> observed_schedule_steps;
+  // Index in planning_batches_ filled by each Schedule() call. This is a reusable
+  // physical execution slot and does not determine which request queue is read.
+  std::vector<size_t> observed_execution_slots;
+  // First index in schedule_states[row][dp_idx] read by each Schedule() call.
+  // It is neither a request's position within a queue nor the physical slot in
+  // observed_execution_slots. Default EDS always reads row 0 even while those
+  // physical slots rotate.
+  std::vector<size_t> observed_schedule_state_row_indices;
   int schedule_calls = 0;
   int stop_calls = 0;
 };
@@ -195,7 +216,7 @@ class FakeWorkloadBalancer : public WorkloadBalancerInterface {
   }
   std::vector<WorkloadQuota> GetDpSchedulingOrderAndQuota(const PlanningBatch&, const ScheduleContext&,
                                                           InferStage) override {
-    return {};
+    return scheduling_order;
   }
   void RecordInflightBatch(const PlanningBatch&, const ScheduleContext&) override { record_called = true; }
   bool IsRequestAcceptable(const InferRequestPtr&, const PlanningBatch&, const WorkloadQuota&, size_t,
@@ -204,6 +225,8 @@ class FakeWorkloadBalancer : public WorkloadBalancerInterface {
   }
   bool add_called = false;
   bool record_called = false;
+  // DP group and token quota sequence returned to the backend under test.
+  std::vector<WorkloadQuota> scheduling_order;
 };
 
 // Keep Request objects alive: InferRequest holds references into Request.
@@ -240,19 +263,46 @@ class EventDrivenScheduleProcessorWhiteBox : public testing::Test {
  protected:
   void SetUp() override {
     g_alive_requests.clear();
-    cfg_.max_pp_batch_num = 1;
+    FastPathController::GetInstance().ResetForTesting();
     cache_ = std::make_shared<NoopCacheManager>();
     hook_ = std::make_shared<FakeHookManager>();
-    backend_ = std::make_shared<FakeBackend>(cfg_);
+    ResetProcessor(/*max_pp_batch_num=*/1);
+  }
 
-    proc_ = std::make_unique<EventDrivenScheduleProcessor>(/*dp_num=*/1, /*max_pp_batch_num=*/1);
+  void ResetProcessor(size_t max_pp_batch_num, size_t pipeline_stage_count = 1) {
+    ResetProcessorWithBuildAhead(max_pp_batch_num, pipeline_stage_count,
+                                 max_pp_batch_num == pipeline_stage_count + 1);
+  }
+
+  void ResetProcessorWithBuildAhead(size_t max_pp_batch_num, size_t pipeline_stage_count,
+                                    bool enable_executor_build_ahead) {
+    proc_.reset();
+    cfg_.max_pp_batch_num = max_pp_batch_num;
+    cfg_.enable_executor_build_ahead = enable_executor_build_ahead;
+    backend_ = std::make_shared<FakeBackend>(cfg_);
+    proc_ = std::make_unique<EventDrivenScheduleProcessor>(/*dp_num=*/1, pipeline_stage_count, max_pp_batch_num,
+                                                           enable_executor_build_ahead);
     proc_->SetScheduleHookManager(hook_);
     proc_->SetCacheManagers({cache_});
     proc_->SetScheduleBackend(backend_);
     proc_->Initialize(nullptr);
   }
 
-  void TearDown() override { proc_.reset(); }
+  void EnablePpOneBuildAhead() {
+    BatchSchedulerConfig sched_cfg = cfg_;
+    sched_cfg.scheduler_type = SchedulerType::EVENT_DRIVEN;
+    sched_cfg.enable_executor_build_ahead = true;
+    sched_cfg.enable_xgrammar = false;
+    RuntimeConfig runtime_cfg;
+    runtime_cfg.max_pp_batch_num = 2;
+    FastPathController::GetInstance().InitializeAtStartup(sched_cfg, runtime_cfg, "qwen2");
+    ASSERT_TRUE(FastPathController::GetInstance().IsEnabledAtStartup());
+  }
+
+  void TearDown() override {
+    proc_.reset();
+    FastPathController::GetInstance().ResetForTesting();
+  }
 
   // Register a request into the global index + batch index (and optionally a queue).
   void RegisterReq(const std::shared_ptr<InferRequest>& req, size_t dp = 0, size_t batch = 0) {
@@ -266,7 +316,7 @@ class EventDrivenScheduleProcessorWhiteBox : public testing::Test {
   }
 
   // ---- private handler forwarders ----
-  size_t Lookup(int64_t id) { return proc_->LookupReqBatchIdx(id, "test"); }
+  size_t Lookup(int64_t id) { return proc_->LookupScheduleStateRowIndex(id, "test"); }
   void HandleStop(const std::shared_ptr<InferRequest>& r, Status s, size_t dp) { proc_->HandleStopRequest(r, s, dp); }
   void HandleFail(const std::shared_ptr<InferRequest>& r, size_t dp, const std::string& why) {
     proc_->HandleHookFailAndEnd(r, dp, why);
@@ -285,8 +335,16 @@ class EventDrivenScheduleProcessorWhiteBox : public testing::Test {
   void UpdateAsync(const EventAsyncTaskFinishedInfo& i) { proc_->UpdateAfterAsyncTaskFinished(i); }
   void Enqueue(const EventAsyncTaskFinishedInfo& i) { proc_->EnqueueAsyncTaskFinished(i); }
   bool TryBuild() { return proc_->TryBuildAndLaunchScheduleResult(proc_->schedule_context_); }
+  std::shared_ptr<ScheduleResult> TakeResult() { return proc_->result_queue_.Get(); }
+  std::shared_ptr<ScheduleResult> PopResult() { return proc_->result_queue_.NonBlockingGet(); }
   void RunSched() { proc_->RunScheduleForBatches(); }
+  void SetCurrentSlotAndStep(size_t batch_id, size_t step) {
+    proc_->schedule_context_.SetCurrentMultiBatchId(batch_id);
+    proc_->schedule_context_.SetScheduleStateRowIndex(0);
+    proc_->schedule_context_.SetScheduleStep(step);
+  }
   void RecordLatency() { proc_->RecordStepLatency(); }
+  bool IsBuildAheadEnabled() const { return proc_->IsBuildAheadEnabled(); }
 
   // ---- private member accessors ----
   std::vector<ScheduleBackendEvent>& Delayed() { return proc_->delayed_backend_events_; }
@@ -296,6 +354,13 @@ class EventDrivenScheduleProcessorWhiteBox : public testing::Test {
   int64_t& LastStepLaunchMs() { return proc_->last_step_launch_ms_; }
   uint32_t& LastStepTokenNum() { return proc_->last_step_token_num_; }
   uint32_t StepTokenEwma() { return proc_->step_token_ewma_.load(); }
+  size_t LogicalScheduleStep() const { return proc_->schedule_step_; }
+  size_t NextExecutionSlotId() const { return proc_->next_execution_slot_id_; }
+  const std::vector<bool>& InflightSlots() const { return proc_->execution_slot_inflight_; }
+  void SetSchedulerCursor(size_t logical_step, size_t execution_slot_id = 0) {
+    proc_->schedule_step_ = logical_step;
+    proc_->next_execution_slot_id_ = execution_slot_id;
+  }
 
   BatchSchedulerConfig cfg_;
   std::shared_ptr<NoopCacheManager> cache_;
@@ -318,9 +383,9 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, TryBuildNotLaunchableGated) {
   EXPECT_FALSE(TryBuild());
 }
 
-// ========================= LookupReqBatchIdx =========================
+// ========================= schedule-state row lookup =========================
 
-TEST_F(EventDrivenScheduleProcessorWhiteBox, LookupReqBatchIdxFoundAndThrow) {
+TEST_F(EventDrivenScheduleProcessorWhiteBox, LookupScheduleStateRowIndexFoundAndThrow) {
   auto req = MakeReq(1);
   RegisterReq(req, 0, 0);
   EXPECT_EQ(Lookup(1), 0u);
@@ -750,6 +815,51 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, OnAddContinueRoutesToPrefilling) {
   EXPECT_EQ(proc_->GetScheduleState()->req_to_batch_idx.at(1), 0u);
 }
 
+TEST_F(EventDrivenScheduleProcessorWhiteBox, PpTwoDefaultsToOneGlobalRequestQueue) {
+  ResetProcessor(/*max_pp_batch_num=*/2, /*pipeline_stage_count=*/2);
+  auto req1 = MakeReq(1);
+  auto req2 = MakeReq(2);
+  auto info = std::make_shared<EventAddRequestInfo>();
+  info->reqs = {req1, req2};
+
+  OnAdd(info);
+
+  EXPECT_EQ(proc_->GetScheduleState()->req_to_batch_idx.at(1), 0u);
+  EXPECT_EQ(proc_->GetScheduleState()->req_to_batch_idx.at(2), 0u);
+  EXPECT_EQ(DpState(/*batch=*/0).prefilling_reqs.size(), 2u);
+  EXPECT_TRUE(DpState(/*batch=*/1).prefilling_reqs.empty());
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, ExplicitDistributorRetainsBucketedPath) {
+  ResetProcessor(/*max_pp_batch_num=*/2, /*pipeline_stage_count=*/2);
+  PPMultibatchWBStrategy strategy;
+  strategy.enable = true;
+  proc_->SetPpBatchDistributor(std::make_shared<PpBatchDistributor>(strategy));
+  auto req1 = MakeReq(1);
+  auto req2 = MakeReq(2);
+  auto info = std::make_shared<EventAddRequestInfo>();
+  info->reqs = {req1, req2};
+
+  OnAdd(info);
+
+  EXPECT_EQ(proc_->GetScheduleState()->req_to_batch_idx.at(1), 0u);
+  EXPECT_EQ(proc_->GetScheduleState()->req_to_batch_idx.at(2), 1u);
+  EXPECT_EQ(DpState(/*batch=*/0).prefilling_reqs.size(), 1u);
+  EXPECT_EQ(DpState(/*batch=*/1).prefilling_reqs.size(), 1u);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, SchedulerPlanCountDoesNotSelectBuildAheadMode) {
+  ResetProcessorWithBuildAhead(/*max_pp_batch_num=*/2, /*pipeline_stage_count=*/4,
+                               /*enable_executor_build_ahead=*/true);
+  EXPECT_TRUE(IsBuildAheadEnabled());
+  EXPECT_EQ(Planning().size(), 2u);
+
+  ResetProcessorWithBuildAhead(/*max_pp_batch_num=*/5, /*pipeline_stage_count=*/4,
+                               /*enable_executor_build_ahead=*/false);
+  EXPECT_FALSE(IsBuildAheadEnabled());
+  EXPECT_EQ(Planning().size(), 5u);
+}
+
 TEST_F(EventDrivenScheduleProcessorWhiteBox, OnAddPdV2SkipPrefillRoutesToDecoding) {
   auto req = MakeReq(1);
   auto info = std::make_shared<EventAddRequestInfo>();
@@ -979,6 +1089,23 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, OnUpdateDecrementsPipelineAndRecord
   EXPECT_TRUE(req->IsStopped());
 }
 
+TEST_F(EventDrivenScheduleProcessorWhiteBox, OnUpdateUsesFrozenGenerationPayload) {
+  auto req = MakeReq(1);
+  RegisterReq(req);
+  req->generated_tokens = {77};
+
+  GenerationResult result;
+  result.generated_tokens = {55};
+  auto info = std::make_shared<EventUpdateAfterGenerationInfo>();
+  info->gen_results.multi_batch_id = 0;
+  info->gen_results.reqs = {{req}};
+  result.SerializeToVector(info->gen_results.serialized_results[req->req_id]);
+
+  OnUpdate(info);
+
+  EXPECT_EQ(req->generated_tokens, std::vector<int>({55}));
+}
+
 // ========================= TryBuildAndLaunchScheduleResult =========================
 
 TEST_F(EventDrivenScheduleProcessorWhiteBox, TryBuildLaunches) {
@@ -992,6 +1119,90 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, TryBuildLaunches) {
   EXPECT_FALSE(Pending());
   // schedule_ops_for_nodes reset after build.
   EXPECT_TRUE(DpState().schedule_ops_for_nodes.stopped_req_ids.empty());
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, PpOneBuildAheadLaunchesSecondDecodeStep) {
+  ResetProcessor(/*max_pp_batch_num=*/2);
+  EnablePpOneBuildAhead();
+  auto req = MakeReq(1);
+  RegisterReq(req);
+  Planning()[0]->AddRunningReq(0, req);
+
+  ASSERT_TRUE(TryBuild());
+  ASSERT_EQ(req->GetInflightCount(), 1u);
+
+  req->generated_tokens = {88};
+  ScheduleTaskWorkload workload;
+  workload.generated_token_num = 1;
+  workload.sampling_token_num = 1;
+  req->SetPlanningWorkload(workload);
+  Planning()[1]->AddRunningReq(0, req);
+  SetCurrentSlotAndStep(/*batch_id=*/1, /*step=*/1);
+
+  EXPECT_TRUE(TryBuild());
+  EXPECT_EQ(req->GetInflightCount(), 2u);
+  EXPECT_EQ(req->forwarding_tokens.back(), InferRequest::kFastPathPlaceholderTokenId);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, NotifyRetiresSplitPrefillWithoutWaitingForSampling) {
+  ResetProcessor(/*max_pp_batch_num=*/2);
+  EnablePpOneBuildAhead();
+  auto req = MakeReq(1, /*token_num=*/6);
+  RegisterReq(req);
+  ScheduleTaskWorkload workload;
+  workload.prefill_token_num = 2;
+  req->SetPlanningWorkload(workload);
+  Planning()[0]->AddRunningReq(0, req);
+
+  ASSERT_TRUE(TryBuild());
+  auto result = TakeResult();
+  ASSERT_NE(result, nullptr);
+  ASSERT_TRUE(req->IsSplitPrefillStep());
+
+  proc_->NotifyNextPPMultiBatch(0, result->schedule_output);
+
+  EXPECT_FALSE(req->HasInflightTask());
+  EXPECT_EQ(req->GetPlanningWorkload().prefill_token_num, 4u);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, MiddlePrefillIsEligibleOnNextLogicalStep) {
+  ResetProcessor(/*max_pp_batch_num=*/5, /*pipeline_stage_count=*/4);
+  auto req = MakeReq(200, /*token_num=*/6);
+  RegisterReq(req);
+  DpState().prefilling_reqs.push_back(req);
+  ScheduleTaskWorkload workload;
+  workload.prefill_token_num = 3;
+  workload.sampling_token_num = 1;
+  req->SetPlanningWorkload(workload);
+  Planning()[2]->AddRunningReq(0, req);
+  SetCurrentSlotAndStep(/*batch_id=*/2, /*step=*/7);
+
+  ASSERT_TRUE(TryBuild());
+  auto result = PopResult();
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(req->GetNextEligibleScheduleStep(), 8u);
+
+  proc_->NotifyNextPPMultiBatch(2, result->schedule_output);
+  EXPECT_EQ(proc_->GetScheduleState()->req_to_batch_idx.at(req->req_id), 0u);
+  EXPECT_FALSE(req->HasInflightTask());
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, FinalPrefillWaitsOnePipelineDepth) {
+  ResetProcessor(/*max_pp_batch_num=*/5, /*pipeline_stage_count=*/4);
+  auto req = MakeReq(201, /*token_num=*/6);
+  RegisterReq(req);
+  ScheduleTaskWorkload workload;
+  workload.prefill_token_num = 6;
+  workload.sampling_token_num = 1;
+  req->SetPlanningWorkload(workload);
+  Planning()[2]->AddRunningReq(0, req);
+  SetCurrentSlotAndStep(/*batch_id=*/2, /*step=*/7);
+
+  ASSERT_TRUE(TryBuild());
+
+  EXPECT_EQ(req->GetNextEligibleScheduleStep(), 11u);
+  EXPECT_EQ(proc_->GetScheduleState()->req_to_batch_idx.at(req->req_id), 0u);
+  EXPECT_TRUE(req->HasInflightTask());
 }
 
 TEST_F(EventDrivenScheduleProcessorWhiteBox, TryBuildPipelineFullPending) {
@@ -1023,6 +1234,30 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, RunScheduleNoEvents) {
   EXPECT_EQ(backend_->schedule_calls, 1);
 }
 
+TEST_F(EventDrivenScheduleProcessorWhiteBox, PpOneReschedulesExistingPlanBeforeLaunch) {
+  ResetProcessor(/*max_pp_batch_num=*/2, /*pipeline_stage_count=*/1);
+  auto decode = MakeReq(1);
+  auto prefill = MakeReq(2);
+  RegisterReq(decode);
+  RegisterReq(prefill);
+  decode->infer_stage = InferStage::kDecode;
+  Planning()[0]->AddRunningReq(0, decode);
+  backend_->launch_req = prefill;
+  Pending() = true;
+
+  RunSched();
+
+  auto result = PopResult();
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->schedule_output->running_reqs.size(), 2u);
+  EXPECT_NE(
+      std::find(result->schedule_output->running_reqs.begin(), result->schedule_output->running_reqs.end(), decode),
+      result->schedule_output->running_reqs.end());
+  EXPECT_NE(
+      std::find(result->schedule_output->running_reqs.begin(), result->schedule_output->running_reqs.end(), prefill),
+      result->schedule_output->running_reqs.end());
+}
+
 TEST_F(EventDrivenScheduleProcessorWhiteBox, RunScheduleResourceReleasedLoops) {
   auto req = MakeReq(1);
   RegisterReq(req);
@@ -1037,6 +1272,177 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, RunScheduleResourceReleasedLoops) {
 
   EXPECT_GE(backend_->schedule_calls, 2);  // looped at least twice
   EXPECT_TRUE(req->IsStopped());
+}
+
+// ========================= ContinuousBatchingBackend build-ahead eligibility =========================
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, BackendPendingGenerationResultBlocksBuildAhead) {
+  EnablePpOneBuildAhead();
+  auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
+  workload_balancer->scheduling_order = {{0, 4096}};
+  ContinuousBatchingBackend backend(cfg_);
+  backend.SetWorkloadBalancer(workload_balancer);
+
+  auto req = MakeReq(100, 3);
+  RegisterReq(req);
+  MakeInflight(req);
+  req->infer_stage = InferStage::kDecode;
+  req->StageGenerationResult();
+  DpState().decoding_reqs.push_back(req);
+  SetCurrentSlotAndStep(/*batch_id=*/0, /*step=*/0);
+
+  std::vector<ScheduleBackendEvent> events;
+  backend.Schedule(proc_->schedule_context_, Planning(), events);
+  EXPECT_EQ(Planning()[0]->GetRunningReqNum(), 0u);
+
+  req->FinishGenerationResult();
+  backend.Schedule(proc_->schedule_context_, Planning(), events);
+  EXPECT_EQ(Planning()[0]->GetRunningReqNum(), 1u);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, BackendSkipsBuildAheadAtMaxNewTokensBoundary) {
+  EnablePpOneBuildAhead();
+  auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
+  workload_balancer->scheduling_order = {{0, 4096}};
+  BatchSchedulerConfig backend_cfg = cfg_;
+  ContinuousBatchingBackend backend(backend_cfg);
+  backend.SetWorkloadBalancer(workload_balancer);
+
+  auto req = MakeReq(101, 3);
+  RegisterReq(req);
+  MakeInflight(req);
+  req->infer_stage = InferStage::kDecode;
+  req->sampling_config.max_new_tokens = 4;
+  DpState().decoding_reqs.push_back(req);
+  SetCurrentSlotAndStep(/*batch_id=*/0, /*step=*/0);
+
+  std::vector<ScheduleBackendEvent> events;
+  backend.Schedule(proc_->schedule_context_, Planning(), events);
+
+  EXPECT_EQ(Planning()[0]->GetRunningReqNum(), 0u);
+  EXPECT_FALSE(req->HasPlanningTask());
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, BackendSkipsBuildAheadAtMaxTokenLenBoundary) {
+  EnablePpOneBuildAhead();
+  auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
+  workload_balancer->scheduling_order = {{0, 4096}};
+  BatchSchedulerConfig backend_cfg = cfg_;
+  backend_cfg.max_token_len = 4;
+  ContinuousBatchingBackend backend(backend_cfg);
+  backend.SetWorkloadBalancer(workload_balancer);
+
+  auto req = MakeReq(102, 3);
+  RegisterReq(req);
+  MakeInflight(req);
+  req->infer_stage = InferStage::kDecode;
+  req->sampling_config.max_new_tokens = 100;
+  DpState().decoding_reqs.push_back(req);
+  SetCurrentSlotAndStep(/*batch_id=*/0, /*step=*/0);
+
+  std::vector<ScheduleBackendEvent> events;
+  backend.Schedule(proc_->schedule_context_, Planning(), events);
+
+  EXPECT_EQ(Planning()[0]->GetRunningReqNum(), 0u);
+  EXPECT_FALSE(req->HasPlanningTask());
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, BuildAheadDisabledDoesNotCrossIdleStepsBeforeCompletion) {
+  ResetProcessor(/*max_pp_batch_num=*/2, /*pipeline_stage_count=*/2);
+  auto req = MakeReq(10);
+  RegisterReq(req);
+  backend_->launch_req = req;
+  backend_->launch_at_specific_step = true;
+  backend_->required_launch_step = 2;
+  SetSchedulerCursor(/*step=*/1);
+  Pending() = true;
+
+  RunSched();
+
+  EXPECT_EQ(backend_->observed_schedule_steps, std::vector<size_t>({1}));
+  EXPECT_EQ(PopResult(), nullptr);
+  EXPECT_EQ(LogicalScheduleStep(), 1u);
+  EXPECT_EQ(NextExecutionSlotId(), 0u);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, BuildAheadDisabledCompletionAdvancesLogicalClock) {
+  ResetProcessor(/*max_pp_batch_num=*/2, /*pipeline_stage_count=*/2);
+  SetSchedulerCursor(/*step=*/1);
+  auto req = MakeReq(10);
+  RegisterReq(req);
+  req->SetNextEligibleScheduleStep(2);
+  auto info = std::make_shared<EventUpdateAfterGenerationInfo>();
+  info->gen_results.reqs = {{req}};
+
+  OnUpdate(info);
+
+  EXPECT_EQ(LogicalScheduleStep(), 2u);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, OutOfOrderCompletionReleasesItsPhysicalSlot) {
+  ResetProcessor(/*max_pp_batch_num=*/3, /*pipeline_stage_count=*/3);
+  for (size_t slot = 0; slot < 3; ++slot) {
+    auto req = MakeReq(static_cast<int64_t>(20 + slot));
+    RegisterReq(req);
+    Planning()[slot]->AddRunningReq(0, req);
+    SetCurrentSlotAndStep(slot, slot);
+    ASSERT_TRUE(TryBuild());
+  }
+  ASSERT_EQ(PipelineDepth(), 3u);
+  ASSERT_TRUE(std::all_of(InflightSlots().begin(), InflightSlots().end(), [](bool inflight) { return inflight; }));
+  SetSchedulerCursor(/*step=*/3, /*batch_id=*/0);
+
+  auto info = std::make_shared<EventUpdateAfterGenerationInfo>();
+  info->gen_results.multi_batch_id = 1;
+  OnUpdate(info);
+
+  EXPECT_EQ(PipelineDepth(), 2u);
+  EXPECT_TRUE(InflightSlots()[0]);
+  EXPECT_FALSE(InflightSlots()[1]);
+  EXPECT_TRUE(InflightSlots()[2]);
+  EXPECT_EQ(NextExecutionSlotId(), 1u);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, BuildAheadCrossesLogicalIdleWithoutBucketingRequests) {
+  ResetProcessor(/*max_pp_batch_num=*/3, /*pipeline_stage_count=*/2);
+  auto req = MakeReq(11);
+  RegisterReq(req);
+  backend_->launch_req = req;
+  backend_->launch_at_specific_step = true;
+  backend_->required_launch_step = 2;
+  SetSchedulerCursor(/*step=*/1);
+  Pending() = true;
+
+  RunSched();
+
+  ASSERT_GE(backend_->observed_schedule_steps.size(), 2u);
+  EXPECT_EQ(backend_->observed_schedule_steps[0], 1u);
+  EXPECT_EQ(backend_->observed_schedule_steps[1], 2u);
+  EXPECT_EQ(backend_->observed_execution_slots[0], 0u);
+  EXPECT_EQ(backend_->observed_execution_slots[1], 0u);
+  EXPECT_TRUE(std::all_of(backend_->observed_schedule_state_row_indices.begin(),
+                          backend_->observed_schedule_state_row_indices.end(),
+                          [](size_t schedule_state_row_index) { return schedule_state_row_index == 0; }));
+  auto result = PopResult();
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->generation_output_group.multi_batch_id, 0u);
+  EXPECT_EQ(PopResult(), nullptr);
+  EXPECT_EQ(LogicalScheduleStep(), 3u);
+  EXPECT_EQ(NextExecutionSlotId(), 1u);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, EmptyPollingDoesNotDriftLogicalClock) {
+  ResetProcessor(/*max_pp_batch_num=*/3, /*pipeline_stage_count=*/2);
+  SetSchedulerCursor(/*step=*/3);
+  Pending() = true;
+
+  RunSched();
+  RunSched();
+
+  EXPECT_EQ(backend_->observed_schedule_steps, std::vector<size_t>({3, 4, 3, 4}));
+  EXPECT_EQ(LogicalScheduleStep(), 3u);
+  EXPECT_EQ(NextExecutionSlotId(), 0u);
+  EXPECT_EQ(PopResult(), nullptr);
 }
 
 // ========================= RecordStepLatency =========================
@@ -1153,7 +1559,8 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, OnGetResultLaunchableClearsPending)
   RegisterReq(req);
   Planning()[0]->AddRunningReq(0, req);
 
-  OnGetResult();  // launchable -> pending_get_schedule_result_ = false
+  OnGetResult();
+  RunSched();
   EXPECT_FALSE(Pending());
 }
 

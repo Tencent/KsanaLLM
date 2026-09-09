@@ -150,10 +150,12 @@ class CacheManagerInterface {
   // Update the token ids of this request.
   // This method will update request memory blocks if the origin block is merged and set block_merged as true.
   // swa_req_block_ids and swa_block_idx_offsets are updated only when swa_block_allocator_group is configured.
+  // defer_merged_block_recycle keeps merged source blocks alive for an already-issued successor batch.
   virtual Status UpdateRequestTokens(int64_t req_id, const std::vector<int>& kvcached_token_ids,
                                      size_t shareable_kvcache_token_num, std::vector<int>& req_block_ids,
                                      bool& block_merged, std::vector<int>& swa_req_block_ids,
-                                     std::vector<size_t>& swa_block_idx_offsets) = 0;
+                                     std::vector<size_t>& swa_block_idx_offsets,
+                                     bool defer_merged_block_recycle = false) = 0;
 
   // Release the SWA blocks bound to FA block indices below keep_start_block_idx.
   //

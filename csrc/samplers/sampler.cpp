@@ -124,15 +124,14 @@ Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, const int r
   host_topKs_.resize(max_logits_num);
   host_topPs_.resize(max_logits_num);
   host_temperatures_.resize(max_logits_num);
-  host_output_tokens_.resize(max_logits_num);
+  HostAlloc(reinterpret_cast<void**>(&host_output_tokens_), sizeof(uint32_t) * max_logits_num);
+  HostAlloc(reinterpret_cast<void**>(&host_probs_), sizeof(float) * max_logits_num);
 
   topk_sampling_ = new TopkSampling(max_logits_num, batch_scheduler_config.max_vocab_size, device_curandstates_);
 
-#ifdef ENABLE_KUNLUN
-  // C2 sampler-overlap events: allocated unconditionally for stable class layout.
   EventCreateWithFlags(&sampling_tokens_ready_event_, EVENT_DISABLE_TIMING);
   EventCreateWithFlags(&sampling_d2h_done_event_, EVENT_DISABLE_TIMING);
-#else
+#ifndef ENABLE_KUNLUN
   // build-ahead slot 1 buffer：仅 FastPathController 启动期 gate 通过时预分配。
   if (FastPathController::GetInstance().IsEnabledAtStartup()) {
     AlignedMemoryQueue slot1_queue(kCudaMemAlignmentSize, [this](const size_t size) {
@@ -150,7 +149,6 @@ Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, const int r
                 sizeof(decltype(slot1_ptrs_host)::value_type) * slot1_ptrs_host.size(), MEMCPY_HOST_TO_DEVICE,
                 context_->device->GetH2DStream());
 
-    host_output_tokens_slot1_.resize(max_logits_num);
     KLLM_LOG_INFO << "Sampler rank=" << rank_ << " allocated slot1 buffer (fast path enabled).";
 
     // 分配双 slot 配对 ring buffer（int64）：[count, (req_id, token) * max_batch_size]。
@@ -177,10 +175,17 @@ Sampler::~Sampler() {
     Free(device_buffer_);
     device_buffer_ = nullptr;
   }
-#ifdef ENABLE_KUNLUN
+  if (host_output_tokens_ != nullptr) {
+    HostFree(host_output_tokens_);
+    host_output_tokens_ = nullptr;
+  }
+  if (host_probs_ != nullptr) {
+    HostFree(host_probs_);
+    host_probs_ = nullptr;
+  }
   EventDestroy(sampling_tokens_ready_event_);
   EventDestroy(sampling_d2h_done_event_);
-#else
+#ifndef ENABLE_KUNLUN
   // 释放 build-ahead slot 1 buffer（仅总开关打开时分配）。
   if (device_buffer_slot1_ != nullptr) {
     Free(device_buffer_slot1_);
@@ -360,7 +365,10 @@ void Sampler::WriteRing(size_t slot, const int64_t* cur_pairs, int batch_size, S
   KLLM_CHECK_WITH_INFO(sampled_tokens != nullptr,
                        fmt::format("Sampler::WriteRing slot {} output buffer is null.", slot));
   LaunchWriteRingKernel(ring, cur_pairs, sampled_tokens, batch_size, stream.Get());
-#endif
+  // cur_pairs belongs to the current ModelInput slot. Host reporting must not
+  // release that slot for N+2 until this read has completed.
+  EventRecord(sampling_tokens_ready_event_, stream);
+#  endif
 }
 #endif
 
@@ -377,34 +385,25 @@ void Sampler::BroadcastRingSlot(size_t slot, Stream& stream) {
   KLLM_CHECK_WITH_INFO(
       ring != nullptr,
       fmt::format("Sampler::BroadcastRingSlot slot {} ring not allocated (build_ahead config mismatch).", slot));
-  // 固定广播整槽容量，避免按 B_cur 变长；rank 0 为 root（与 SelectTopkTokens / NCCL comm 一致）。
+  // 固定广播整槽容量，避免随本步请求数变化；rank 0 为 root（与 SelectTopkTokens / NCCL comm 一致）。
   NCCL_CHECK(ncclBroadcast(ring, ring, device_ring_capacity_, ncclInt64, /*root=*/0,
                            context_->device->ext->GetNCCLParam().nccl_comm, stream.Get()));
 #endif
 }
 
 void Sampler::CopyProbsOutputToRequests(std::vector<SamplingRequest>& sampling_reqs,
-                                        std::vector<std::vector<float>>& probs_output, Stream& stream, size_t slot) {
+                                        std::vector<std::vector<float>>& probs_output) {
   PROFILE_EVENT_SCOPE(sampler_copy_probs_total, "Exec.Sampler.CopyProbsOutputToRequests.Total");
-  auto copy_probs_after_synchronize = CopyProbsOutput(sampling_reqs, stream, probs_output);
-#ifdef ENABLE_KUNLUN
-  // Only block the host until the sampled-token D2H (on the dedicated D2H stream) completes, instead of
-  // synchronizing the whole compute stream. On XPU the probs D2H is not enqueued on the compute stream, so
-  // this does not affect probs correctness.
   EventSynchronize(sampling_d2h_done_event_);
-#else
-  {
-    PROFILE_EVENT_SCOPE(sampler_stream_sync, "Exec.Sampler.CopyProbsOutputToRequests.StreamSync");
-    StreamSynchronize(stream);
+  if (FastPathController::GetInstance().IsEnabledAtStartup()) {
+    EventSynchronize(sampling_tokens_ready_event_);
   }
-#endif
-  copy_probs_after_synchronize();
-  // 根据 slot 选用对应的 host_output_tokens (slot 1 未分配时回落 slot 0).
-  std::vector<int>& host_out_tokens = GetHostOutputTokens(slot);
+  uint32_t* sampled_tokens_host = host_output_tokens_;
+  size_t host_probability_offset = 0;
   for (size_t i = 0; i < sampling_reqs.size(); i++) {
     auto& req = sampling_reqs[i];
-    req.sampling_result_tokens->insert(req.sampling_result_tokens->end(), host_out_tokens.begin() + req.logits_offset,
-                                       host_out_tokens.begin() + req.logits_offset + req.sampling_token_num);
+    req.sampling_result_tokens->insert(req.sampling_result_tokens->end(), sampled_tokens_host + req.logits_offset,
+                                       sampled_tokens_host + req.logits_offset + req.sampling_token_num);
     if (req.request_target != nullptr) {
       auto it = req.request_target->find("logits");
       if (it != req.request_target->end()) {
@@ -414,6 +413,10 @@ void Sampler::CopyProbsOutputToRequests(std::vector<SamplingRequest>& sampling_r
       }
     }
     if (!probs_output[i].empty()) {
+      std::copy(host_probs_ + host_probability_offset,
+                host_probs_ + host_probability_offset + probs_output[i].size(),
+                probs_output[i].begin());
+      host_probability_offset += probs_output[i].size();
       PythonTensor& ret_tensor = (*req.response)["logits"];
       ret_tensor.shape = {probs_output[i].size()};
       ret_tensor.dtype = GetTypeString(TYPE_FP32);
@@ -468,12 +471,11 @@ Status Sampler::SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_r
   return Status();
 }
 
-// Co#endifpies the probabilities from the logits buffer to the output vector for each sampling request.
-std::function<void()> Sampler::CopyProbsOutput(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
-                                               std::vector<std::vector<float>>& probs_output) {
+// Copies the probabilities from the logits buffer to the output vector for each sampling request.
+size_t Sampler::CopyProbsOutput(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
+                                std::vector<std::vector<float>>& probs_output) {
   // Vectors to hold source and destination pointers for copying.
-  std::vector<float*> src_ptr_vector;
-  std::vector<float*> dst_ptr_vector;
+  std::vector<float*> selected_probability_device_ptrs;
   for (size_t i = 0; i < sampling_reqs.size(); i++) {
     if (sampling_reqs[i].logits_custom_length > 0) {
       if (sampling_reqs[i].request_target != nullptr) {
@@ -487,37 +489,32 @@ std::function<void()> Sampler::CopyProbsOutput(std::vector<SamplingRequest>& sam
       probs_output[i].resize(sampling_reqs[i].logits_custom_length);
       auto& input_tokens = *sampling_reqs[i].input_tokens;
       auto& vocab_size = batch_schedule_config_.max_vocab_size;
-      size_t probs_index = 0;
+      size_t request_probability_index = 0;
       for (auto [l, r] : sampling_reqs[i].request_target->at("logits").slice_pos) {
         for (auto index = l; index <= r; index++) {
-          size_t req_logits_offset = (sampling_reqs[i].logits_offset + probs_index) * vocab_size;
-          // Add destination and source pointers for copying.
-          dst_ptr_vector.push_back(probs_output[i].data() + probs_index);
+          size_t request_logits_base_offset =
+              (sampling_reqs[i].logits_offset + request_probability_index) * vocab_size;
           // For any part that exceeds the input token size, directly take the value of the zeroth position.
-          size_t token_idx_offset = (index + 1) < input_tokens.size() ? input_tokens[index + 1] : 0;
-          src_ptr_vector.push_back(sampling_reqs[i].logits_buf + req_logits_offset + token_idx_offset);
-          probs_index++;
+          size_t selected_token_id = (index + 1) < input_tokens.size() ? input_tokens[index + 1] : 0;
+          selected_probability_device_ptrs.push_back(sampling_reqs[i].logits_buf + request_logits_base_offset +
+                                                     selected_token_id);
+          request_probability_index++;
         }
       }
     }
   }
 
-  std::vector<float> dst_vector(src_ptr_vector.size());
 #ifdef ENABLE_CUDA
-  // Copy source pointers to device memory asynchronously.
-  MemcpyAsync(device_prob_ptrs_, src_ptr_vector.data(), sizeof(float*) * src_ptr_vector.size(), MEMCPY_HOST_TO_DEVICE,
-              stream);
-  // Invoke kernel to copy elements from source to a temporary device buffer.
-  CUDA_CHECK_LAST_ERROR(
-      llm_kernels::nvidia::InvokeCopyElements(device_prob_ptrs_, device_prob_, src_ptr_vector.size(), stream.Get()));
-  // Copy the temporary device buffer to host memory asynchronously.
-  MemcpyAsync(dst_vector.data(), device_prob_, sizeof(float) * src_ptr_vector.size(), MEMCPY_DEVICE_TO_HOST, stream);
+  if (!selected_probability_device_ptrs.empty()) {
+    MemcpyAsync(device_prob_ptrs_, selected_probability_device_ptrs.data(),
+                sizeof(float*) * selected_probability_device_ptrs.size(), MEMCPY_HOST_TO_DEVICE, stream);
+    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeCopyElements(
+        device_prob_ptrs_, device_prob_, selected_probability_device_ptrs.size(), stream.Get()));
+  }
+#else
+  std::fill(host_probs_, host_probs_ + selected_probability_device_ptrs.size(), 0.0f);
 #endif
-  return [dst_vector = std::move(dst_vector), dst_ptr_vector = std::move(dst_ptr_vector)]() mutable {
-    for (size_t i = 0; i < dst_ptr_vector.size(); i++) {
-      *dst_ptr_vector[i] = dst_vector[i];
-    }
-  };
+  return selected_probability_device_ptrs.size();
 }
 
 // Transfer sampling parameters to the device.
@@ -590,8 +587,11 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
     device_logits = logits;
     sampling_device_parameter.vocab_size_padded = batch_schedule_config_.max_vocab_size;
     const size_t offset = sampling_req.logits_offset;
-    if (offset >= max_logits_num) {
-      return Status(RET_SEGMENT_FAULT, "sampling check sampling_req.logits_offset >= max_logits_num");
+    const size_t sampling_token_num = sampling_req.sampling_token_num;
+    if (offset >= max_logits_num || sampling_token_num > max_logits_num - offset) {
+      return Status(RET_SEGMENT_FAULT,
+                    fmt::format("sampling logits range exceeds capacity: offset={}, token_num={}, capacity={}", offset,
+                                sampling_token_num, max_logits_num));
     }
     for (size_t sampling_index = 0; sampling_index < sampling_req.sampling_token_num; sampling_index++) {
       host_topKs_[offset + sampling_index] = sampling_config->topk;
@@ -651,18 +651,11 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
 void Sampler::SelectTopkTokens(const SamplingDeviceParameter& sampling_device_parameter, float* const device_logits,
                                Stream& stream, size_t slot) {
   if (!sampling_device_parameter.do_sampling) {
-#ifdef ENABLE_KUNLUN
-    // No D2H this step; signal the done event so CopyProbsOutputToRequests' wait is a no-op (avoids
-    // synchronizing on an event that was never recorded).
-    EventRecord(sampling_d2h_done_event_, context_->device->GetD2HStream());
-#endif
     return;
   }
 
   const auto run_select = [&]() {
-    // 根据 slot 选用对应的 device/host buffer (slot 1 未分配时回落 slot 0).
     uint32_t* dev_out_tokens = GetDeviceOutputTokens(slot);
-    std::vector<int>& host_out_tokens = GetHostOutputTokens(slot);
 
     if (rank_ == 0) {
       STATUS_CHECK_FAILURE(
@@ -670,27 +663,13 @@ void Sampler::SelectTopkTokens(const SamplingDeviceParameter& sampling_device_pa
     }
 
 #ifdef ENABLE_CUDA
-    if (context_->global->GetTensorParallelSize() > 1 && context_->global->GetMtpStepNum() > 0) {
+    const bool has_multiple_tensor_parallel_ranks = context_->global->GetTensorParallelSize() > 1;
+    const bool ranks_need_identical_sampled_tokens =
+        context_->global->GetMtpStepNum() > 0 || FastPathController::GetInstance().IsEnabledAtStartup();
+    if (has_multiple_tensor_parallel_ranks && ranks_need_identical_sampled_tokens) {
       NCCL_CHECK(ncclBroadcast(dev_out_tokens, dev_out_tokens, sampling_device_parameter.bs, ncclUint32, 0,
                                context_->device->ext->GetNCCLParam().nccl_comm, stream.Get()));
     }
-#endif
-
-#ifdef ENABLE_KUNLUN
-  // Overlap the token D2H with compute: signal a ready event on the compute stream, then copy on the shared D2H
-  // stream so the compute stream stays free for the next forward. CopyProbsOutputToRequests waits on
-  // sampling_d2h_done_event_ instead of blocking the whole compute stream. WriteRing still consumes
-  // device_output_tokens_ directly when build-ahead rings are present.
-  EventRecord(sampling_tokens_ready_event_, stream);
-  Stream& d2h_stream = context_->device->GetD2HStream();
-  StreamWaitEvent(d2h_stream, sampling_tokens_ready_event_);
-  MemcpyAsync(host_out_tokens.data(), dev_out_tokens, sizeof(uint32_t) * sampling_device_parameter.bs,
-              MEMCPY_DEVICE_TO_HOST, d2h_stream);
-  EventRecord(sampling_d2h_done_event_, d2h_stream);
-#else
-  // D2H 在 PrimaryComputeStream 上异步完成; host 可读由 CopyProbsOutputToRequests 内 StreamSynchronize 保证.
-  MemcpyAsync(host_out_tokens.data(), dev_out_tokens, sizeof(uint32_t) * sampling_device_parameter.bs,
-              MEMCPY_DEVICE_TO_HOST, stream);
 #endif
   };
 
@@ -743,11 +722,13 @@ void Sampler::WriteRing(size_t slot, const std::vector<int64_t>& cur_req_ids_hos
 
   XpuWriteRing(ctx, ring, prev_ring, device_write_pairs_, device_output_tokens_, evict_dev, evict_count, batch_size,
                ring_capacity);
+  EventRecord(sampling_tokens_ready_event_, stream);
 }
 #endif
 
-Status Sampler::Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream, size_t slot) {
-  PROFILE_EVENT_SCOPE(Sampling_, fmt::format("Sampling_{}", rank_), rank_);
+Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
+                               std::vector<std::vector<float>>& probs_output, size_t slot) {
+  PROFILE_EVENT_SCOPE(launch_sampling, "Exec.Sampler.LaunchSampling", rank_);
   float* device_logits = nullptr;
   SamplingDeviceParameter sampling_device_parameter;
   auto& compute_stream = context_->device->GetPrimaryComputeStream();
@@ -809,13 +790,43 @@ Status Sampler::Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& st
   }
 
   SelectTopkTokens(sampling_device_parameter, device_logits, stream, slot);
+  probs_output.resize(sampling_reqs.size());
+  const size_t selected_probability_count = CopyProbsOutput(sampling_reqs, stream, probs_output);
 
-  std::vector<std::vector<float>> probs_output(sampling_reqs.size());
-  CopyProbsOutputToRequests(sampling_reqs, probs_output, stream, slot);
+  EventRecord(sampling_tokens_ready_event_, stream);
+  Stream& d2h_stream = context_->device->GetD2HStream();
+  StreamWaitEvent(d2h_stream, sampling_tokens_ready_event_);
+  if (sampling_device_parameter.do_sampling) {
+    MemcpyAsync(host_output_tokens_, GetDeviceOutputTokens(slot), sizeof(uint32_t) * sampling_device_parameter.bs,
+                MEMCPY_DEVICE_TO_HOST, d2h_stream);
+  } else {
+    std::fill(host_output_tokens_, host_output_tokens_ + sampling_device_parameter.bs, 0);
+  }
+#ifdef ENABLE_CUDA
+  if (selected_probability_count > 0) {
+    MemcpyAsync(host_probs_, device_prob_, sizeof(float) * selected_probability_count, MEMCPY_DEVICE_TO_HOST,
+                d2h_stream);
+  }
+#endif
+  EventRecord(sampling_d2h_done_event_, d2h_stream);
 
   return Status();
 }
 
+Status Sampler::FinalizeSampling(std::vector<SamplingRequest>& sampling_reqs,
+                                 std::vector<std::vector<float>>& probs_output) {
+  PROFILE_EVENT_SCOPE(finalize_sampling, "Exec.Sampler.FinalizeSampling", rank_);
+  CopyProbsOutputToRequests(sampling_reqs, probs_output);
+
+  return Status();
+}
+
+Status Sampler::Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream, size_t slot) {
+  PROFILE_EVENT_SCOPE(Sampling_, fmt::format("Sampling_{}", rank_), rank_);
+  std::vector<std::vector<float>> probs_output;
+  STATUS_CHECK_RETURN(LaunchSampling(sampling_reqs, stream, probs_output, slot));
+  return FinalizeSampling(sampling_reqs, probs_output);
+}
 void Sampler::ApplyTokenBitmaskSelective(float* logits, void* bitmask_data, int vocab_size,
                                          const std::vector<size_t>& logits_offsets, Stream& stream) {
   const int bitmask_stride = (vocab_size + kBitsPerInt - 1) / kBitsPerInt;

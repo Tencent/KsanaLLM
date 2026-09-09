@@ -36,23 +36,44 @@ class ScheduleContext {
     dp_cache_managers_ = dp_cache_managers;
   }
 
-  // ---- multi_batch_id context ----
-
-  // Set/get the PP batch index currently being scheduled (used inside RunScheduleForBatches loop).
+  // Selects the reusable execution slot being planned. Backends write the
+  // result into planning_batches_[multi_batch_id], and the same ID is copied
+  // into GenerationOutputGroup so completion releases that slot. The ID wraps
+  // and may be reused after completion; it does not select a request queue in
+  // default EDS.
   void SetCurrentMultiBatchId(size_t multi_batch_id) { current_multi_batch_id_ = multi_batch_id; }
   size_t GetCurrentMultiBatchId() const { return current_multi_batch_id_; }
+  // Selects the first dimension in schedule_states[row][dp_idx] from which the
+  // backend reads preprocessing_reqs, prefilling_reqs, and decoding_reqs.
+  // This row is neither a request's index inside a batch nor the physical
+  // execution slot selected by current_multi_batch_id_. Default EDS stores all
+  // requests in row 0; only the legacy pp_multibatch_wb_strategy stores a
+  // request in the row for its assigned PP batch.
+  void SetScheduleStateRowIndex(size_t schedule_state_row_index) {
+    schedule_state_row_index_ = schedule_state_row_index;
+  }
+  size_t GetScheduleStateRowIndex() const { return schedule_state_row_index_; }
+  // Sets the logical sequence number of the candidate batch being evaluated.
+  // Backends compare it with InferRequest::next_eligible_schedule_step to keep
+  // a request out of the pipeline until its earlier PP work has advanced far
+  // enough. This number never indexes a container and does not wrap when an
+  // execution slot is reused. Build-ahead may evaluate schedule_step + offset
+  // before earlier batches have completed.
+  void SetScheduleStep(size_t schedule_step) { schedule_step_ = schedule_step; }
+  size_t GetScheduleStep() const { return schedule_step_; }
 
   // ---- DpScheduleState access ----
 
-  // 输入 multi_batch_id + dp_idx 获取 const DpScheduleState 引用。
-  // 旧的 1D 签名 GetDpScheduleState(size_t dp_idx) 已删除，强制所有调用点显式传递 multi_batch_id。
-  const DpScheduleState& GetDpScheduleState(size_t multi_batch_id, size_t dp_idx) const {
+  // Returns one DP's state from schedule_states[schedule_state_row_index][dp_idx].
+  const DpScheduleState& GetDpScheduleState(size_t schedule_state_row_index, size_t dp_idx) const {
     assert(schedule_state_ != nullptr);
-    return schedule_state_->schedule_states.at(multi_batch_id).at(dp_idx);
+    return schedule_state_->schedule_states.at(schedule_state_row_index).at(dp_idx);
   }
 
-  // Return the number of PP batches (max_pp_batch_num).
-  size_t GetNumPpBatches() const {
+  // Number of allocated rows in schedule_states[row][dp_idx]. Default EDS may
+  // allocate several rows to match execution-slot capacity but stores requests
+  // only in row 0, leaving the other rows empty.
+  size_t GetScheduleStateRowCount() const {
     assert(schedule_state_ != nullptr);
     return schedule_state_->schedule_states.size();
   }
@@ -75,17 +96,18 @@ class ScheduleContext {
     return dp_cache_managers_->at(dp_idx);
   }
 
-  // 输入 multi_batch_id + dp_idx 获取对应的可修改 DpScheduleState.in_plan_schedule_ops 引用。
-  // 旧的 1D 签名 GetMutableInPlanScheduleOps(size_t dp_idx) 已删除。
-  DpScheduleOpsInPlan& GetMutableInPlanScheduleOps(size_t multi_batch_id, size_t dp_idx) const {
-    return schedule_state_->schedule_states[multi_batch_id][dp_idx].in_plan_schedule_ops;
+  // Returns mutable planned operations from schedule_states[row][dp_idx].
+  DpScheduleOpsInPlan& GetMutableInPlanScheduleOps(size_t schedule_state_row_index, size_t dp_idx) const {
+    return schedule_state_->schedule_states[schedule_state_row_index][dp_idx].in_plan_schedule_ops;
   }
 
-  // ---- req_to_batch_idx helpers ----
+  // ---- Per-request schedule_states row lookup ----
 
-  // Look up which PP batch a request belongs to. Returns multi_batch_id if found.
-  // Callers MUST check existence first; missing entry means state machine bug → KLLM_THROW.
-  size_t GetReqBatchIdx(int64_t req_id) const {
+  // Returns the row containing req_id's preprocessing, prefill, or decode
+  // queue. The returned value is used only as schedule_states[row][dp_idx]; it
+  // is not the request's position within that queue and is not an execution
+  // slot. A missing entry is a state-machine bug and throws KLLM_THROW.
+  size_t GetScheduleStateRowIndexForRequest(int64_t req_id) const {
     assert(schedule_state_ != nullptr);
     auto it = schedule_state_->req_to_batch_idx.find(req_id);
     if (it == schedule_state_->req_to_batch_idx.end()) {
@@ -94,17 +116,26 @@ class ScheduleContext {
     return it->second;
   }
 
-  void SetReqBatchIdx(int64_t req_id, size_t multi_batch_id) {
-    schedule_state_->req_to_batch_idx[req_id] = multi_batch_id;
+  void SetScheduleStateRowIndexForRequest(int64_t req_id, size_t schedule_state_row_index) {
+    schedule_state_->req_to_batch_idx[req_id] = schedule_state_row_index;
   }
 
-  void RemoveReqBatchIdx(int64_t req_id) { schedule_state_->req_to_batch_idx.erase(req_id); }
+  void RemoveScheduleStateRowIndexForRequest(int64_t req_id) { schedule_state_->req_to_batch_idx.erase(req_id); }
 
  private:
   ScheduleState* schedule_state_ = nullptr;
   int64_t schedule_start_time_in_ms_ = 0;
   const std::vector<std::shared_ptr<CacheManagerInterface>>* dp_cache_managers_ = nullptr;
+  // Index of the reusable slot in planning_batches_ used by this Schedule()
+  // call. Range: [0, max_pp_batch_num). A completed slot can be selected again.
   size_t current_multi_batch_id_ = 0;
+  // First index used for backend reads from schedule_states[row][dp_idx]. See
+  // SetScheduleStateRowIndex for the distinction from current_multi_batch_id_.
+  size_t schedule_state_row_index_ = 0;
+  // Monotonic logical pipeline-injection sequence for this Schedule() call.
+  // It gates a request against next_eligible_schedule_step; it is not a vector
+  // index and is independent of the reusable current_multi_batch_id_ slot.
+  size_t schedule_step_ = 0;
 };
 
 }  // namespace ksana_llm

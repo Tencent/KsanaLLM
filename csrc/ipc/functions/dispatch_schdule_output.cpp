@@ -29,13 +29,19 @@ Status DispatchScheduleOutputRequest::Deserialize(const void* ptr) {
 
 Status DispatchScheduleOutputCallable::Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
   const DispatchScheduleOutputRequest* real_req = reinterpret_cast<const DispatchScheduleOutputRequest*>(request);
-  schedule_output_queue_->Put(real_req->schedule_output);
+  if (!real_req->schedule_output->build_ahead_tokens.empty()) {
+    token_handoff_queue_->Put(real_req->schedule_output);
+  } else {
+    schedule_output_queue_->Put(real_req->schedule_output);
+  }
   return Status();
 }
 
-void DispatchScheduleOutputCallable::SetRecvQueue(
-    std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue) {
+void DispatchScheduleOutputCallable::SetRecvQueues(
+    std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue,
+    std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> token_handoff_queue) {
   schedule_output_queue_ = schedule_output_queue;
+  token_handoff_queue_ = token_handoff_queue;
 }
 
 }  // namespace ksana_llm

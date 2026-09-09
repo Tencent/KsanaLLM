@@ -7,10 +7,14 @@
 #include <pybind11/pybind11.h>
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/torch.h>
+#include <unistd.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -37,6 +41,34 @@
 namespace py = pybind11;
 
 namespace ksana_llm {
+namespace {
+
+class ScopedEnvironmentVariable {
+ public:
+  ScopedEnvironmentVariable(std::string name, std::string value) : name_(std::move(name)) {
+    if (const char* old_value = std::getenv(name_.c_str())) {
+      had_old_value_ = true;
+      old_value_ = old_value;
+    }
+    setenv(name_.c_str(), value.c_str(), /*overwrite=*/1);
+  }
+
+  ~ScopedEnvironmentVariable() {
+    if (had_old_value_) {
+      setenv(name_.c_str(), old_value_.c_str(), /*overwrite=*/1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+
+ private:
+  // Name and original process-environment state restored when this guard leaves scope.
+  std::string name_;
+  std::string old_value_;
+  bool had_old_value_ = false;
+};
+
+}  // namespace
 
 // Test helper class to access private methods of ModelDriver
 class ModelDriverTestHelper {
@@ -60,17 +92,28 @@ class StubScheduleProcessor : public ScheduleProcessorInterface {
     last_group_ = infer_request_group;
     return Status();
   }
-  std::shared_ptr<ScheduleResult> GetNextScheduleResult() override { return nullptr; }
+  std::shared_ptr<ScheduleResult> GetNextScheduleResult() override {
+    if (next_result_index_ == next_results_.size()) {
+      return nullptr;
+    }
+    return next_results_[next_result_index_++];
+  }
   void UpdateWithGenerationResult(const GenerationOutputGroup& generation_output) override {
     last_gen_ = generation_output;
   }
-  void Lock() override {}
-  void Unlock() override {}
+  void Lock() override { ++lock_count_; }
+  void Unlock() override { ++unlock_count_; }
   void Start() override {}
   void Stop() override {}
 
   std::vector<std::shared_ptr<InferRequest>> last_group_;
   GenerationOutputGroup last_gen_;
+  // Results returned by successive GetNextScheduleResult() calls and the next unread index.
+  std::vector<std::shared_ptr<ScheduleResult>> next_results_;
+  size_t next_result_index_ = 0;
+  // Number of scheduler Lock()/Unlock() calls, used to verify exception-safe balancing.
+  size_t lock_count_ = 0;
+  size_t unlock_count_ = 0;
 };
 
 class ModelDriverTest : public ::testing::Test {
@@ -92,6 +135,16 @@ class ModelDriverTest : public ::testing::Test {
 
   ModelDriver MakeDriver() {
     return ModelDriver(request_queue_, schedule_output_pool_, sampling_output_pool_, context_);
+  }
+
+  void ConfigureContext(size_t world_size, size_t node_rank) {
+    const auto& env = Singleton<Environment>::GetInstance();
+    PipelineConfig pipeline_config;
+    pipeline_config.world_size = world_size;
+    pipeline_config.node_rank = node_rank;
+    env->SetPipelineConfig(pipeline_config);
+    context_->global = std::make_shared<GlobalContext>(1, 1, 1, env);
+    context_->global->InitDistributedConfig();
   }
 
   // Import Python torch module and convert C++ tensor to Python object
@@ -394,7 +447,28 @@ TEST_F(ModelDriverTest, UpdateSamplingOutputForwardsProfileMetricsToScheduler) {
   const LayerPerfMetrics* attn = got->GetOp(ForwardProfileOp::kAttn);
   ASSERT_NE(attn, nullptr);
   EXPECT_EQ(attn->count, 32);
+  EXPECT_EQ(stub->lock_count_, 1u);
+  EXPECT_EQ(stub->unlock_count_, 1u);
   EXPECT_EQ(driver.schedule_result_map_.count(42), 0u);
+}
+
+TEST_F(ModelDriverTest, UpdateSamplingOutputDropsHandoffWithoutDependentStep) {
+  auto driver = MakeDriver();
+  auto stub = std::make_shared<StubScheduleProcessor>();
+  driver.SetScheduleProcessor(stub);
+
+  auto schedule_result = std::make_shared<ScheduleResult>();
+  driver.schedule_result_map_[42] = schedule_result;
+  driver.pending_build_ahead_tokens_[42][1001] = 7;
+
+  auto sampling_output = std::make_shared<SamplingOutput>();
+  sampling_output->schedule_id = 42;
+  driver.UpdateSamplingOutput(sampling_output);
+
+  EXPECT_EQ(driver.schedule_result_map_.count(42), 0u);
+  EXPECT_EQ(driver.pending_build_ahead_tokens_.count(42), 0u);
+  EXPECT_EQ(stub->lock_count_, 1u);
+  EXPECT_EQ(stub->unlock_count_, 1u);
 }
 
 // ---------------------------------------------------------------------------
@@ -744,6 +818,215 @@ TEST_F(ModelDriverTest, HandleDistributedGlobalCacheQueryRemapsAndStops) {
   coordinator->StopGlobalCacheQueryRecv();
   worker_thread.join();
   ipc->GetIpcFuncProxy()->UnlinkIpcResource();
+}
+
+TEST_F(ModelDriverTest, UpdateSamplingOutputUnlocksScheduleProcessorOnException) {
+  Channel<std::pair<Status, std::shared_ptr<Request>>> request_queue;
+  auto schedule_output_pool = std::make_shared<ScheduleOutputPool>();
+  auto sampling_output_pool = std::make_shared<SamplingOutputPool>();
+  auto context = std::make_shared<Context>();
+
+  ModelDriver driver(request_queue, schedule_output_pool, sampling_output_pool, context);
+  auto stub = std::make_shared<StubScheduleProcessor>();
+  driver.SetScheduleProcessor(stub);
+
+  auto request_input = std::make_shared<KsanaPythonInput>();
+  request_input->input_tokens = {1, 2, 3};
+  auto request_context = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request = std::make_shared<Request>(request_input, request_context);
+  auto infer_request = std::make_shared<InferRequest>(request, 0);
+
+  auto schedule_result = std::make_shared<ScheduleResult>();
+  schedule_result->running_reqs[infer_request->req_id] = infer_request;
+  driver.schedule_result_map_[42] = schedule_result;
+
+  auto sampling_output = std::make_shared<SamplingOutput>();
+  sampling_output->schedule_id = 42;
+  sampling_output->sampling_result[infer_request->req_id].generated_tokens = {1};
+
+  EXPECT_THROW(driver.UpdateSamplingOutput(sampling_output), std::runtime_error);
+  EXPECT_EQ(stub->lock_count_, 1u);
+  EXPECT_EQ(stub->unlock_count_, 1u);
+}
+
+TEST_F(ModelDriverTest, CompactSamplingOutputIsBufferedUntilDependencyAppears) {
+  ConfigureContext(/*world_size=*/2, /*node_rank=*/0);
+  auto driver = MakeDriver();
+  auto stub = std::make_shared<StubScheduleProcessor>();
+  driver.SetScheduleProcessor(stub);
+  driver.schedule_result_map_[42] = std::make_shared<ScheduleResult>();
+
+  auto sampling_output = std::make_shared<SamplingOutput>();
+  sampling_output->schedule_id = 42;
+  sampling_output->build_ahead_tokens = {{1001, 7}, {1002, 8}};
+  driver.UpdateSamplingOutput(sampling_output);
+
+  ASSERT_EQ(driver.pending_build_ahead_tokens_.size(), 1u);
+  EXPECT_EQ(driver.pending_build_ahead_tokens_.at(42).at(1001), 7);
+  EXPECT_EQ(driver.pending_build_ahead_tokens_.at(42).at(1002), 8);
+  EXPECT_EQ(stub->lock_count_, 0u);
+  EXPECT_EQ(stub->unlock_count_, 0u);
+}
+
+TEST_F(ModelDriverTest, StaleCompactSamplingOutputIsIgnored) {
+  ConfigureContext(/*world_size=*/2, /*node_rank=*/0);
+  auto driver = MakeDriver();
+  auto sampling_output = std::make_shared<SamplingOutput>();
+  sampling_output->schedule_id = 404;
+  sampling_output->build_ahead_tokens = {{1001, 7}};
+
+  driver.UpdateSamplingOutput(sampling_output);
+
+  EXPECT_TRUE(driver.pending_build_ahead_tokens_.empty());
+}
+
+TEST_F(ModelDriverTest, DuplicateCompactTokenIsNotDispatchedAgain) {
+  ConfigureContext(/*world_size=*/2, /*node_rank=*/0);
+  auto driver = MakeDriver();
+  driver.schedule_result_map_[42] = std::make_shared<ScheduleResult>();
+  driver.build_ahead_dependencies_[42].insert(1001);
+  driver.delivered_build_ahead_tokens_[42].insert(1001);
+
+  auto sampling_output = std::make_shared<SamplingOutput>();
+  sampling_output->schedule_id = 42;
+  sampling_output->build_ahead_tokens = {{1001, 7}};
+  driver.UpdateSamplingOutput(sampling_output);
+
+  EXPECT_EQ(driver.pending_build_ahead_tokens_.at(42).at(1001), 7);
+  EXPECT_EQ(driver.delivered_build_ahead_tokens_.at(42).size(), 1u);
+}
+
+TEST_F(ModelDriverTest, FullSamplingOutputUpdatesRequestAndSerializedSchedulerResult) {
+  ConfigureContext(/*world_size=*/1, /*node_rank=*/0);
+  auto driver = MakeDriver();
+  auto stub = std::make_shared<StubScheduleProcessor>();
+  driver.SetScheduleProcessor(stub);
+
+  auto request = MakeInferRequest(1001);
+  auto schedule_result = std::make_shared<ScheduleResult>();
+  schedule_result->running_reqs[request->req_id] = request;
+  driver.schedule_result_map_[42] = schedule_result;
+
+  auto sampling_output = std::make_shared<SamplingOutput>();
+  sampling_output->schedule_id = 42;
+  sampling_output->target_responses[request->req_id]["logits"] = PythonTensor{{1, 2, 3, 4}, {1}, "float32"};
+  sampling_output->target_logprobs[request->req_id] = {{{7, -0.5f}}};
+  auto& sampling_result = sampling_output->sampling_result[request->req_id];
+  sampling_result.generated_tokens = {7};
+  sampling_result.accepted_tokens = {5, 6};
+  sampling_result.draft_tokens.mtp = {8, 9};
+
+  driver.UpdateSamplingOutput(sampling_output);
+
+  EXPECT_EQ(request->generated_tokens, (std::vector<int>{7}));
+  EXPECT_EQ(request->accepted_tokens, (std::vector<int>{5, 6}));
+  EXPECT_EQ(request->draft_tokens.mtp, (std::vector<int>{8, 9}));
+  EXPECT_EQ(request->response.at("logits").data, (std::vector<uint8_t>{1, 2, 3, 4}));
+  EXPECT_EQ(request->logprobs, (std::vector<std::vector<std::pair<int, float>>>{{{7, -0.5f}}}));
+  GenerationResult decoded_generation_result;
+  decoded_generation_result.DeserializeFromVector(stub->last_gen_.serialized_results.at(request->req_id));
+  EXPECT_EQ(decoded_generation_result.generated_tokens, (std::vector<int>{7}));
+  EXPECT_EQ(decoded_generation_result.accepted_tokens, (std::vector<int>{5, 6}));
+  EXPECT_EQ(decoded_generation_result.draft_tokens.mtp, (std::vector<int>{8, 9}));
+  EXPECT_EQ(stub->lock_count_, 1u);
+  EXPECT_EQ(stub->unlock_count_, 1u);
+  EXPECT_EQ(driver.schedule_result_map_.count(42), 0u);
+}
+
+TEST_F(ModelDriverTest, FullResultDoesNotRedeliverRegisteredDependency) {
+  ConfigureContext(/*world_size=*/2, /*node_rank=*/0);
+  auto driver = MakeDriver();
+  auto stub = std::make_shared<StubScheduleProcessor>();
+  driver.SetScheduleProcessor(stub);
+
+  auto request = MakeInferRequest(1001);
+  auto schedule_result = std::make_shared<ScheduleResult>();
+  schedule_result->running_reqs[request->req_id] = request;
+  driver.schedule_result_map_[42] = schedule_result;
+  driver.build_ahead_dependencies_[42].insert(request->req_id);
+  driver.delivered_build_ahead_tokens_[42].insert(request->req_id);
+
+  auto sampling_output = std::make_shared<SamplingOutput>();
+  sampling_output->schedule_id = 42;
+  sampling_output->sampling_result[request->req_id].generated_tokens = {7};
+  driver.UpdateSamplingOutput(sampling_output);
+
+  EXPECT_EQ(request->generated_tokens, (std::vector<int>{7}));
+  EXPECT_EQ(stub->lock_count_, 1u);
+  EXPECT_EQ(stub->unlock_count_, 1u);
+  EXPECT_TRUE(driver.build_ahead_dependencies_.empty());
+  EXPECT_TRUE(driver.delivered_build_ahead_tokens_.empty());
+}
+
+TEST_F(ModelDriverTest, DependenciesDispatchBufferedAndFallbackTokensOverIpc) {
+  ScopedEnvironmentVariable ipc_name_scope("KSANA_IPC_NAME",
+                                           "ksana_model_driver_handoff_" + std::to_string(getpid()));
+  auto engine_ipc = std::make_shared<IpcFuncWrapper>(/*executor_num=*/1, /*is_engine=*/true,
+                                                     /*executor_id=*/-1, /*initialize_device=*/false,
+                                                     /*long_task_thread_num=*/1);
+  auto executor_ipc = std::make_shared<IpcFuncWrapper>(/*executor_num=*/1, /*is_engine=*/false,
+                                                       /*executor_id=*/0, /*initialize_device=*/false,
+                                                       /*long_task_thread_num=*/1);
+  auto normal_schedule_queue = std::make_shared<BlockingQueue<std::shared_ptr<ScheduleOutput>>>();
+  auto token_handoff_queue = std::make_shared<BlockingQueue<std::shared_ptr<ScheduleOutput>>>();
+  ASSERT_TRUE(executor_ipc->SetScheduleOutputRecvQueue(normal_schedule_queue, token_handoff_queue).OK());
+
+  ConfigureContext(/*world_size=*/1, /*node_rank=*/0);
+  auto driver = MakeDriver();
+  auto stub = std::make_shared<StubScheduleProcessor>();
+  driver.SetScheduleProcessor(stub);
+  driver.SetIpcFuncWrapper(engine_ipc);
+
+  // The compact result for schedule 42 arrived before schedule 43 declared
+  // its dependency. HandleSchedule must release it exactly once while still
+  // dispatching schedule 43 through the normal queue.
+  driver.schedule_result_map_[42] = std::make_shared<ScheduleResult>();
+  driver.pending_build_ahead_tokens_[42][1001] = 7;
+  auto dependent_output = std::make_shared<ScheduleOutput>();
+  dependent_output->schedule_id = 43;
+  dependent_output->build_ahead_dependencies = {
+      {2001, 404},  // stale source: ignore
+      {2002, 42},   // live source without a buffered token: register only
+      {1001, 42},   // live source with a buffered token: dispatch now
+  };
+  auto dependent_result = std::make_shared<ScheduleResult>();
+  dependent_result->schedule_output = dependent_output;
+  stub->next_results_ = {dependent_result};
+
+  ASSERT_TRUE(driver.HandleSchedule().OK());
+  auto buffered_token_handoff = token_handoff_queue->Get(/*timeout_ms=*/2000);
+  auto dispatched_schedule_output = normal_schedule_queue->Get(/*timeout_ms=*/2000);
+  ASSERT_NE(buffered_token_handoff, nullptr);
+  ASSERT_NE(dispatched_schedule_output, nullptr);
+  EXPECT_EQ(buffered_token_handoff->schedule_id, 42u);
+  EXPECT_EQ(buffered_token_handoff->build_ahead_tokens, (std::vector<std::pair<int64_t, int>>{{1001, 7}}));
+  EXPECT_EQ(dispatched_schedule_output->schedule_id, 43u);
+  EXPECT_EQ(driver.pending_build_ahead_tokens_.at(42).count(1001), 0u);
+  EXPECT_EQ(driver.build_ahead_dependencies_.at(42).count(1001), 1u);
+  EXPECT_EQ(driver.build_ahead_dependencies_.at(42).count(2002), 1u);
+  EXPECT_EQ(driver.build_ahead_dependencies_.count(404), 0u);
+
+  // If the compact result never arrives, the full sampling result is the
+  // fallback producer for an already-registered dependent step.
+  ConfigureContext(/*world_size=*/2, /*node_rank=*/0);
+  auto request = MakeInferRequest(3001);
+  auto source_result = std::make_shared<ScheduleResult>();
+  source_result->running_reqs[request->req_id] = request;
+  driver.schedule_result_map_[50] = source_result;
+  driver.build_ahead_dependencies_[50].insert(request->req_id);
+
+  auto sampling_output = std::make_shared<SamplingOutput>();
+  sampling_output->schedule_id = 50;
+  sampling_output->sampling_result[request->req_id].generated_tokens = {9};
+  driver.UpdateSamplingOutput(sampling_output);
+
+  auto fallback_token_handoff = token_handoff_queue->Get(/*timeout_ms=*/2000);
+  ASSERT_NE(fallback_token_handoff, nullptr);
+  EXPECT_EQ(fallback_token_handoff->schedule_id, 50u);
+  EXPECT_EQ(fallback_token_handoff->build_ahead_tokens, (std::vector<std::pair<int64_t, int>>{{3001, 9}}));
+  EXPECT_EQ(request->generated_tokens, (std::vector<int>{9}));
+  EXPECT_EQ(stub->lock_count_, 1u);
+  EXPECT_EQ(stub->unlock_count_, 1u);
 }
 
 }  // namespace ksana_llm

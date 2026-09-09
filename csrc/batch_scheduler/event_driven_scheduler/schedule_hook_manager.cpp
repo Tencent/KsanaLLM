@@ -137,8 +137,8 @@ ReqIdToNextStep ScheduleHookManager::UpdateAsyncResult(const std::vector<AsyncTa
       return nullptr;
     }
     const size_t dp_idx = static_cast<size_t>(req->attn_dp_group_id);
-    size_t multi_batch_id = context.GetReqBatchIdx(req_id);
-    const DpScheduleState& dp_state = context.GetDpScheduleState(multi_batch_id, dp_idx);
+    const size_t schedule_state_row_index = context.GetScheduleStateRowIndexForRequest(req_id);
+    const DpScheduleState& dp_state = context.GetDpScheduleState(schedule_state_row_index, dp_idx);
     auto req_it = dp_state.preprocessing_reqs.find(req_id);
     if (req_it != dp_state.preprocessing_reqs.end()) {
       return req_it->second;

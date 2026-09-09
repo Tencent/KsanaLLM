@@ -329,12 +329,25 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
       yaml_reader.GetRootNode(), "setting.batch_scheduler.pp_multibatch_wb_strategy.enable", false);
   batch_scheduler_config_.pp_multibatch_wb_strategy.prefill_hold_iters = yaml_reader.GetScalar<int>(
       yaml_reader.GetRootNode(), "setting.batch_scheduler.pp_multibatch_wb_strategy.prefill_hold_iters", 30);
-  batch_scheduler_config_.max_pp_batch_num =
-      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.max_pp_batch_num", 1);
-  if (batch_scheduler_config_.max_pp_batch_num == 1 && batch_scheduler_config_.pp_multibatch_wb_strategy.enable) {
-    KLLM_LOG_WARNING << "Disable pp balance since max_pp_batch_num is 1.";
-    batch_scheduler_config_.pp_multibatch_wb_strategy.enable = false;
+  const YAML::Node batch_scheduler_node = yaml_reader.GetMap(yaml_reader.GetRootNode(), "setting.batch_scheduler");
+  // yaml-cpp's const operator[] creates an InvalidNode for a missing key.
+  YAML::Node max_pp_batch_num_node;
+  if (batch_scheduler_node.IsMap()) {
+    for (const auto& kv : batch_scheduler_node) {
+      if (kv.first.IsScalar() && kv.first.as<std::string>() == "max_pp_batch_num") {
+        max_pp_batch_num_node = kv.second;
+        break;
+      }
+    }
   }
+  batch_scheduler_config_.max_pp_batch_num_explicitly_set =
+      max_pp_batch_num_node.IsDefined() && max_pp_batch_num_node.IsScalar();
+  if (batch_scheduler_config_.max_pp_batch_num_explicitly_set) {
+    batch_scheduler_config_.max_pp_batch_num = max_pp_batch_num_node.as<size_t>();
+  } else {
+    batch_scheduler_config_.max_pp_batch_num = 1;
+  }
+  KLLM_CHECK_WITH_INFO(batch_scheduler_config_.max_pp_batch_num > 0, "max_pp_batch_num should be bigger than 0");
   batch_scheduler_config_.waiting_timeout_in_ms =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.waiting_timeout_in_ms", 600000);
   batch_scheduler_config_.max_waiting_queue_len =
@@ -444,8 +457,6 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
                 << ", max_waiting_steps: " << batch_scheduler_config_.attention_dp_lb_config.max_waiting_steps
                 << ", max_waiting_time_in_ms: " << batch_scheduler_config_.attention_dp_lb_config.max_waiting_time_in_ms
                 << ", min_qps_for_waiting: " << batch_scheduler_config_.attention_dp_lb_config.min_qps_for_waiting;
-
-  KLLM_CHECK_WITH_INFO(batch_scheduler_config_.max_pp_batch_num > 0, "max_multi_batch_size should be bigger than 0");
 
   // Aggregate speculative resource profiles from registered decoders.
   // Speculative decoder adapters register their resource profiles; the parser
@@ -1365,6 +1376,8 @@ Status ScheduleConfigParser::GetBatchSchedulerConfig(BatchSchedulerConfig &batch
 
 void ScheduleConfigParser::SetBatchSchedulerConfig(BatchSchedulerConfig &batch_scheduler_config) {
   batch_scheduler_config_ = batch_scheduler_config;
+  runtime_config_.enable_executor_build_ahead = batch_scheduler_config_.enable_executor_build_ahead;
+  runtime_config_.max_pp_batch_num = batch_scheduler_config_.max_pp_batch_num;
 }
 
 Status ScheduleConfigParser::GetCacheManagerConfig(CacheManagerConfig &cache_manager_config) {
@@ -1374,6 +1387,25 @@ Status ScheduleConfigParser::GetCacheManagerConfig(CacheManagerConfig &cache_man
 
 void ScheduleConfigParser::SetCacheManagerConfig(CacheManagerConfig &cache_manager_config) {
   cache_manager_config_ = cache_manager_config;
+}
+
+void ScheduleConfigParser::SetPipelineConfig(const PipelineConfig &pipeline_config) {
+  KLLM_CHECK_WITH_INFO(pipeline_config.world_size > 0, "pipeline world_size should be bigger than 0");
+  pipeline_config_ = pipeline_config;
+  const bool should_derive_event_driven_plan_count =
+      !batch_scheduler_config_.max_pp_batch_num_explicitly_set &&
+      batch_scheduler_config_.scheduler_type == SchedulerType::EVENT_DRIVEN;
+  if (should_derive_event_driven_plan_count) {
+    batch_scheduler_config_.max_pp_batch_num =
+        pipeline_config.world_size + static_cast<size_t>(batch_scheduler_config_.enable_executor_build_ahead);
+  }
+  const bool pp_balance_has_only_one_plan =
+      batch_scheduler_config_.max_pp_batch_num == 1 && batch_scheduler_config_.pp_multibatch_wb_strategy.enable;
+  if (pp_balance_has_only_one_plan) {
+    KLLM_LOG_WARNING << "Disable pp balance since max_pp_batch_num is 1.";
+    batch_scheduler_config_.pp_multibatch_wb_strategy.enable = false;
+  }
+  runtime_config_.max_pp_batch_num = batch_scheduler_config_.max_pp_batch_num;
 }
 
 Status ScheduleConfigParser::GetBlockManagerConfig(BlockManagerConfig &block_manager_config) {

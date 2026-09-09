@@ -56,18 +56,19 @@ TEST_F(TensorHostMemorySourceTest, BasicPoolAllocation) {
 // 测试 2：回退到直接分配
 TEST_F(TensorHostMemorySourceTest, FallbackToDirectAllocation) {
   auto* pool = HostMemoryPool::GetInstance();
+  void* pool_reservation = pool->Allocate(pool->GetFreeSize());
+  ASSERT_NE(pool_reservation, nullptr);
 
-  // 创建一个超大的 Tensor，超过池大小，触发回退
-  // 池大小是 1GB，创建一个 2GB 的 Tensor
+  // Exhaust the pool, then use a small allocation to exercise the direct fallback.
   {
-    Tensor tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {512 * 1024 * 1024}, "large_tensor");  // 2GB
+    Tensor tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1024}, "fallback_tensor");
 
     // 断言：应该回退到直接分配
     EXPECT_FALSE(tensor.IsHostFromPool());
     EXPECT_EQ(tensor.GetHostMemorySource(), HostMemorySource::DIRECT);
   }
 
-  // 释放不应该报错
+  pool->Free(pool_reservation);
 }
 
 // 测试 3：⚠️ 关键测试 - AssignMembers 正确复制标记（拷贝构造）
@@ -169,12 +170,16 @@ TEST_F(TensorHostMemorySourceTest, ReallocateMemoryPoolToDirect) {
     Tensor tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1024}, "tensor");
     ASSERT_TRUE(tensor.IsHostFromPool());
 
-    // 重新分配为超大 Tensor，触发回退（2GB）
-    tensor.ReallocateMemory(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {512 * 1024 * 1024});
+    // Reserve the remaining pool. Reallocation releases 4KB, so requesting
+    // 8KB cannot fit and must use the direct fallback.
+    void* pool_reservation = pool->Allocate(pool->GetFreeSize());
+    ASSERT_NE(pool_reservation, nullptr);
+    tensor.ReallocateMemory(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {2048});
 
     // 断言：重新分配后应该是直接分配
     EXPECT_FALSE(tensor.IsHostFromPool());
     EXPECT_EQ(tensor.GetHostMemorySource(), HostMemorySource::DIRECT);
+    pool->Free(pool_reservation);
   }
 
   // 析构后，池使用量应该回到初始值
@@ -187,9 +192,12 @@ TEST_F(TensorHostMemorySourceTest, ReallocateMemoryDirectToPool) {
   size_t initial_used = pool->GetUsedSize();
 
   {
-    // 先创建一个超大 Tensor，触发直接分配（2GB）
-    Tensor tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {512 * 1024 * 1024}, "large_tensor");
+    // Exhaust the pool so a small Tensor starts with direct allocation.
+    void* pool_reservation = pool->Allocate(pool->GetFreeSize());
+    ASSERT_NE(pool_reservation, nullptr);
+    Tensor tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1024}, "direct_tensor");
     ASSERT_FALSE(tensor.IsHostFromPool());
+    pool->Free(pool_reservation);
 
     // 重新分配为小 Tensor，应该从池分配
     tensor.ReallocateMemory(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1024});

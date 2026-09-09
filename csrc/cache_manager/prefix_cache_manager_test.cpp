@@ -282,11 +282,25 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   EXPECT_TRUE(status.OK());
 
   // update second request token, then the 3rd block should be merged.
+  PrefixCachedBlock* merged_source = cache_manager->cached_requests_[req_id_3]->cached_blocks[2];
+  const size_t free_blocks_before_merge = cache_manager->free_cached_blocks_.size();
   block_merged = false;
+  status = cache_manager->UpdateRequestTokens(req_id_3, output_token_ids_3, output_token_ids_3.size() - 1,
+                                              req_block_ids_3, block_merged, swa_req_block_ids_3,
+                                              swa_block_idx_offset_3, /*defer_merged_block_recycle=*/true);
+  EXPECT_TRUE(status.OK());
+  EXPECT_TRUE(block_merged);
+  ASSERT_EQ(cache_manager->cached_requests_[req_id_3]->deferred_recycle_blocks.size(), 1u);
+  EXPECT_EQ(cache_manager->cached_requests_[req_id_3]->deferred_recycle_blocks.front(), merged_source);
+  EXPECT_EQ(cache_manager->free_cached_blocks_.size(), free_blocks_before_merge);
+
+  // The next completed step retires the metadata that still references the source block.
   status =
       cache_manager->UpdateRequestTokens(req_id_3, output_token_ids_3, output_token_ids_3.size() - 1, req_block_ids_3,
                                          block_merged, swa_req_block_ids_3, swa_block_idx_offset_3);
   EXPECT_TRUE(status.OK());
+  EXPECT_TRUE(cache_manager->cached_requests_[req_id_3]->deferred_recycle_blocks.empty());
+  EXPECT_EQ(cache_manager->free_cached_blocks_.size(), free_blocks_before_merge + 1);
 
   // Recheck prefix block of req 5, should be changed.
   cache_manager->GetRequestPrefixBlockNumber(req_id_5, output_token_ids_5, output_token_ids_5.size(),
@@ -892,7 +906,7 @@ TEST_F(PrefixCacheManagerSWATest, DestroyFinishedRequestReleasesSWAWindow) {
 
 // Scenario 1: Request A fills the prefix tree; Request B 同 token，length-1 → shared=3/ub=1，
 // 前 3 个 FA block 共享，第 4 个需新分配。
-// Scenario 2: 两路独立请求在 merge 时释放冗余 SWA block（不变）。
+// Scenario 2: merge source 分别覆盖即时回收和 inflight 延迟回收。
 TEST_F(PrefixCacheManagerSWATest, SWABlockFreedOnFABlockMerge) {
   // 4 full blocks = 64 tokens.
   std::vector<int> token_ids;
@@ -953,9 +967,8 @@ TEST_F(PrefixCacheManagerSWATest, SWABlockFreedOnFABlockMerge) {
   // -----------------------------------------------------------------------
   // Scenario 2: Two independent requests (C and D) are created with the same
   // tokens before either is committed to the prefix tree.  Both allocate their
-  // own unique FA and SWA blocks.  After both call UpdateRequestTokens the
-  // duplicate last FA block is merged: C and D end up sharing the same block
-  // pointer, and the redundant SWA block is freed.
+  // own unique FA and SWA blocks. D merges one block immediately, then keeps
+  // the remaining sources alive for its already-issued successor.
   // -----------------------------------------------------------------------
   {
     // Use a fresh set of tokens so there is no prefix cache hit from Scenario 1.
@@ -999,9 +1012,8 @@ TEST_F(PrefixCacheManagerSWATest, SWABlockFreedOnFABlockMerge) {
     // Before UpdateRequestTokens the last blocks are distinct (each request owns its own).
     EXPECT_NE(cache_manager_->cached_requests_[req_id_c]->cached_blocks.back(),
               cache_manager_->cached_requests_[req_id_d]->cached_blocks.back());
-
-    // Record SWA free count before any UpdateRequestTokens call.
-    size_t swa_free_before_update = swa_block_allocator_group_->GetDeviceBlockAllocator(0)->GetFreeBlockNumber();
+    const std::vector<PrefixCachedBlock*> request_d_original_blocks =
+        cache_manager_->cached_requests_[req_id_d]->cached_blocks;
 
     // Request C calls UpdateRequestTokens first — its last block is appended to the tree.
     bool block_merged_c = false;
@@ -1009,12 +1021,38 @@ TEST_F(PrefixCacheManagerSWATest, SWABlockFreedOnFABlockMerge) {
                                                  block_merged_c, swa_req_block_ids_c, swa_block_idx_offset_c);
     EXPECT_TRUE(status.OK());
 
-    // Request D calls UpdateRequestTokens — its last block duplicates C's, so it
-    // should be merged (replaced by C's block pointer) and D's redundant SWA block freed.
+    // Without a successor, keep the original immediate-recycle behavior.
+    const size_t swa_free_before_immediate =
+        swa_block_allocator_group_->GetDeviceBlockAllocator(0)->GetFreeBlockNumber();
     bool block_merged_d = false;
-    status = cache_manager_->UpdateRequestTokens(req_id_d, token_ids_cd, token_ids_cd.size(), req_block_ids_d,
+    status = cache_manager_->UpdateRequestTokens(req_id_d, token_ids_cd, block_token_num, req_block_ids_d,
                                                  block_merged_d, swa_req_block_ids_d, swa_block_idx_offset_d);
     EXPECT_TRUE(status.OK());
+    EXPECT_TRUE(block_merged_d);
+    EXPECT_TRUE(cache_manager_->cached_requests_[req_id_d]->deferred_recycle_blocks.empty());
+    EXPECT_EQ(swa_block_allocator_group_->GetDeviceBlockAllocator(0)->GetFreeBlockNumber(),
+              swa_free_before_immediate + 1);
+
+    // C's second SWA block has slid out of its live window and is reclaimable. Evict it so
+    // the deferred update covers transfer-to-dst as well as dst-already-present.
+    const size_t merged_destination_fa_block_id =
+        cache_manager_->cached_requests_[req_id_c]->cached_blocks[1]->block_id;
+    const size_t merged_source_fa_block_id = request_d_original_blocks[1]->block_id;
+    const int source_swa_memory_block_id =
+        cache_manager_->swa_cache_manager_->GetSWAMemoryBlockId(merged_source_fa_block_id);
+    ASSERT_GE(source_swa_memory_block_id, 0);
+    cache_manager_->swa_cache_manager_->FreeSWABlock(merged_destination_fa_block_id);
+    ASSERT_LT(cache_manager_->swa_cache_manager_->GetSWAMemoryBlockId(merged_destination_fa_block_id), 0);
+    const size_t swa_free_before_update = swa_block_allocator_group_->GetDeviceBlockAllocator(0)->GetFreeBlockNumber();
+    const size_t fa_free_before_update = cache_manager_->free_cached_blocks_.size();
+
+    // The remaining sources are still referenced by an already-issued successor.
+    block_merged_d = false;
+    status = cache_manager_->UpdateRequestTokens(req_id_d, token_ids_cd, token_ids_cd.size(), req_block_ids_d,
+                                                 block_merged_d, swa_req_block_ids_d, swa_block_idx_offset_d,
+                                                 /*defer_merged_block_recycle=*/true);
+    EXPECT_TRUE(status.OK());
+    EXPECT_TRUE(block_merged_d);
 
     // After merge: C and D must share the same last FA block pointer.
     EXPECT_EQ(cache_manager_->cached_requests_[req_id_c]->cached_blocks.back(),
@@ -1026,14 +1064,28 @@ TEST_F(PrefixCacheManagerSWATest, SWABlockFreedOnFABlockMerge) {
               cache_manager_->cached_requests_[req_id_d]->swa_window_fa_block_ids)
         << "Expected SWA window FA block ids to match after merge";
 
-    // The redundant SWA block allocated for D's last block must have been freed:
-    // the SWA free count should be higher than before the update (one block returned).
-    size_t swa_free_after_update = swa_block_allocator_group_->GetDeviceBlockAllocator(0)->GetFreeBlockNumber();
-    EXPECT_GT(swa_free_after_update, swa_free_before_update)
-        << "Expected redundant SWA block to be freed after FA block merge";
+    // D's already-issued successor still references its original FA/SWA metadata.
+    // Keep all merge sources out of both free pools until that successor retires.
+    const auto& deferred_recycle_blocks = cache_manager_->cached_requests_[req_id_d]->deferred_recycle_blocks;
+    const size_t expected_deferred_block_count = request_d_original_blocks.size() - 1;
+    ASSERT_EQ(deferred_recycle_blocks.size(), expected_deferred_block_count);
+    for (size_t i = 0; i < deferred_recycle_blocks.size(); ++i) {
+      EXPECT_EQ(deferred_recycle_blocks[i], request_d_original_blocks[i + 1]);
+    }
+    EXPECT_EQ(cache_manager_->free_cached_blocks_.size(), fa_free_before_update);
+    const size_t swa_free_after_update = swa_block_allocator_group_->GetDeviceBlockAllocator(0)->GetFreeBlockNumber();
+    EXPECT_EQ(swa_free_after_update, swa_free_before_update);
+    EXPECT_LT(cache_manager_->swa_cache_manager_->GetSWAMemoryBlockId(merged_source_fa_block_id), 0);
+    EXPECT_EQ(cache_manager_->swa_cache_manager_->GetSWAMemoryBlockId(merged_destination_fa_block_id),
+              source_swa_memory_block_id);
 
-    cache_manager_->DestroyFinishedRequest(req_id_c);
     cache_manager_->DestroyFinishedRequest(req_id_d);
+    EXPECT_EQ(cache_manager_->free_cached_blocks_.size(), fa_free_before_update + expected_deferred_block_count);
+    EXPECT_EQ(swa_block_allocator_group_->GetDeviceBlockAllocator(0)->GetFreeBlockNumber(),
+              swa_free_before_update + expected_deferred_block_count - 1);
+    EXPECT_EQ(cache_manager_->swa_cache_manager_->GetSWAMemoryBlockId(merged_destination_fa_block_id),
+              source_swa_memory_block_id);
+    cache_manager_->DestroyFinishedRequest(req_id_c);
   }
 }
 

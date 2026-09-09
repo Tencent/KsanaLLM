@@ -48,7 +48,7 @@ class MockCacheManager : public CacheManagerInterface {
               (int64_t, const std::vector<int>&, int, std::vector<FlexibleCachedCopyTask>&, size_t&), (override));
   MOCK_METHOD(Status, UpdateRequestTokens,
               (int64_t, const std::vector<int>&, size_t, std::vector<int>&, bool&, std::vector<int>&,
-               std::vector<size_t>&),
+               std::vector<size_t>&, bool),
               (override));
   MOCK_METHOD(Status, DropUnbackedSwaBlocks, (int64_t, size_t, std::vector<int>&, std::vector<size_t>&), (override));
   MOCK_METHOD(void, BeginSwaPutHold, (int64_t), (override));
@@ -81,8 +81,9 @@ std::shared_ptr<InferRequest> MakeReq(int64_t req_id, size_t planning_len) {
 
 TEST(LocalLoadTest, CountsQueuesAndSumsPendingTokens) {
   ScheduleState schedule_state;
-  schedule_state.schedule_states.resize(1);
+  schedule_state.schedule_states.resize(2);
   schedule_state.schedule_states[0].resize(1);
+  schedule_state.schedule_states[1].resize(1);
   DpScheduleState& dp = schedule_state.schedule_states[0][0];
   dp.prefilling_reqs.push_back(MakeReq(1, 10));
   dp.prefilling_reqs.push_back(MakeReq(2, 25));
@@ -97,6 +98,8 @@ TEST(LocalLoadTest, CountsQueuesAndSumsPendingTokens) {
   ScheduleContext ctx;
   ctx.SetScheduleState(&schedule_state);
   ctx.SetDpCacheManagers(&cms);
+  ctx.SetCurrentMultiBatchId(1);
+  ctx.SetScheduleStateRowIndex(0);
 
   LocalLoadView view = ReadLocalLoad(ctx, 0, /*step_token_num=*/2048, /*step_latency_us=*/31000);
 

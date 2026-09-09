@@ -5,6 +5,7 @@
 #include "executor/model_sampler.h"
 
 #include <climits>
+#include <utility>
 
 #include "utils/logger.h"
 
@@ -44,12 +45,25 @@ ModelSampler::~ModelSampler() {
 }
 
 void ModelSampler::BuildSamplingRequest(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+                                        std::vector<ForwardRequest>& frozen_forward_reqs,
                                         std::vector<SamplingRequest>& sampling_reqs,
                                         const bool enable_main_layers_sampler) {
   PROFILE_EVENT_SCOPE(BuildSamplingRequest_, "BuildSamplingRequest");
+  if (!frozen_forward_reqs.empty()) {
+    KLLM_CHECK(frozen_forward_reqs.size() == reqs.size());
+  }
   sampling_reqs.reserve(reqs.size());
-  for (std::shared_ptr<ExecutorInferRequest> req_ptr : reqs) {
-    sampling_reqs.emplace_back(*req_ptr->GetSamplingRequest(enable_main_layers_sampler));
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    auto& req = reqs[i];
+    if (frozen_forward_reqs.empty()) {
+      sampling_reqs.emplace_back(*req->GetSamplingRequest(enable_main_layers_sampler));
+      continue;
+    }
+
+    auto& forward_req = frozen_forward_reqs[i];
+    KLLM_CHECK(forward_req.req_id == req->req_id);
+    KLLM_CHECK(forward_req.forwarding_tokens != nullptr);
+    sampling_reqs.emplace_back(*req->GetSamplingRequest(enable_main_layers_sampler, &forward_req));
   }
 }
 
@@ -95,8 +109,11 @@ Status ModelSampler::GenerateAndApplyBitmask(std::vector<std::shared_ptr<Executo
   return Status();
 }
 
-Status ModelSampler::Sampling(std::shared_ptr<NewModelOutput> model_output,
-                              std::shared_ptr<SamplingOutput> sampling_output) {
+Status ModelSampler::LaunchSampling(std::shared_ptr<NewModelOutput> model_output) {
+  if (model_output->sampling_output == nullptr) {
+    model_output->sampling_output = std::make_shared<SamplingOutput>();
+  }
+  auto& sampling_output = model_output->sampling_output;
   sampling_output->schedule_id = model_output->schedule_output->schedule_id;
   sampling_output->schedule_output = model_output->schedule_output;
 
@@ -117,8 +134,8 @@ Status ModelSampler::Sampling(std::shared_ptr<NewModelOutput> model_output,
     return Status();
   }
 
-  BuildSamplingRequest(model_output->schedule_output->executor_running_reqs, sampling_output->sampling_reqs,
-                       model_output->run_mode == RunMode::kMain);
+  BuildSamplingRequest(model_output->schedule_output->executor_running_reqs, model_output->frozen_forward_reqs,
+                       sampling_output->sampling_reqs, model_output->run_mode == RunMode::kMain);
 
   // 使用 ModelExecutor::Forward 时固化的 logits_offset (见 model_output->frozen_logits_offsets).
   const auto& frozen_offsets = model_output->frozen_logits_offsets;
@@ -132,10 +149,23 @@ Status ModelSampler::Sampling(std::shared_ptr<NewModelOutput> model_output,
   // Generate and apply bitmask from Executor-side generators
   GenerateAndApplyBitmask(model_output->schedule_output->executor_running_reqs, sampling_output->sampling_reqs);
 
-  // 透传 slot: fast path 时 sampling 结果落到对应 slot 的 device/host buffer。
-  sampler_->Sampling(sampling_output->sampling_reqs, context_->device->GetPrimaryComputeStream(),
-                     model_output->slot_index);
-  return Status();
+  return sampler_->LaunchSampling(sampling_output->sampling_reqs, context_->device->GetPrimaryComputeStream(),
+                                  model_output->sampling_probs_output, model_output->slot_index);
+}
+
+Status ModelSampler::FinalizeSampling(std::shared_ptr<NewModelOutput> model_output) {
+  if (is_embedding_model_) {
+    return Status();
+  }
+  KLLM_CHECK(model_output->sampling_output != nullptr);
+  return sampler_->FinalizeSampling(model_output->sampling_output->sampling_reqs, model_output->sampling_probs_output);
+}
+
+Status ModelSampler::Sampling(std::shared_ptr<NewModelOutput> model_output,
+                              std::shared_ptr<SamplingOutput> sampling_output) {
+  model_output->sampling_output = std::move(sampling_output);
+  STATUS_CHECK_RETURN(LaunchSampling(model_output));
+  return FinalizeSampling(model_output);
 }
 
 }  // namespace ksana_llm

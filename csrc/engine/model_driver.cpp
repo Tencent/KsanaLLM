@@ -18,6 +18,35 @@
 #include "utils/logger.h"
 
 namespace ksana_llm {
+namespace {
+
+class ScheduleProcessorLockGuard {
+ public:
+  explicit ScheduleProcessorLockGuard(ScheduleProcessorInterface& schedule_processor)
+      : schedule_processor_(schedule_processor) {
+    schedule_processor_.Lock();
+  }
+
+  ~ScheduleProcessorLockGuard() {
+    if (must_unlock_on_destruction_) {
+      schedule_processor_.Unlock();
+    }
+  }
+
+  void Unlock() {
+    must_unlock_on_destruction_ = false;
+    schedule_processor_.Unlock();
+  }
+
+  ScheduleProcessorLockGuard(const ScheduleProcessorLockGuard&) = delete;
+  ScheduleProcessorLockGuard& operator=(const ScheduleProcessorLockGuard&) = delete;
+
+ private:
+  ScheduleProcessorInterface& schedule_processor_;
+  bool must_unlock_on_destruction_ = true;
+};
+
+}  // namespace
 
 ModelDriver::ModelDriver(Channel<std::pair<Status, std::shared_ptr<Request>>>& request_queue,
                          std::shared_ptr<ScheduleOutputPool> schedule_output_pool,
@@ -139,9 +168,8 @@ Status ModelDriver::InitializeResultReporter(
 Status ModelDriver::CreateBlockManager(const BlockAllocatorManagerConfig& block_allocator_manager_config,
                                        const BlockAllocatorManagerConfig& swa_block_allocator_manager_config,
                                        const BlockAllocatorManagerConfig& mamba_block_allocator_manager_config) {
-  return ipc_func_wrapper_->CreateBlockAllocatorManager(block_allocator_manager_config,
-                                                        swa_block_allocator_manager_config,
-                                                        mamba_block_allocator_manager_config);
+  return ipc_func_wrapper_->CreateBlockAllocatorManager(
+      block_allocator_manager_config, swa_block_allocator_manager_config, mamba_block_allocator_manager_config);
 }
 
 Status ModelDriver::CreateExecutorRuntime(const VocabInfo& vocab_info) {
@@ -417,6 +445,16 @@ void ModelDriver::SetInferRequestTransferMode(std::shared_ptr<ScheduleOutput> sc
   }
 }
 
+void ModelDriver::DispatchBuildAheadTokens(size_t source_schedule_id, std::vector<std::pair<int64_t, int>> tokens) {
+  if (tokens.empty()) {
+    return;
+  }
+  auto token_handoff_output = std::make_shared<ScheduleOutput>();
+  token_handoff_output->schedule_id = source_schedule_id;
+  token_handoff_output->build_ahead_tokens = std::move(tokens);
+  ipc_func_wrapper_->DispatchScheduleOutput(token_handoff_output);
+}
+
 Status ModelDriver::HandleSchedule() {
   while (!terminated_.load()) {
     // The scheduler should be blocked if no requests.
@@ -480,18 +518,42 @@ Status ModelDriver::HandleSchedule() {
       }
     }
 
+    std::unordered_map<size_t, std::vector<std::pair<int64_t, int>>> ready_tokens_by_source_schedule;
     {
       std::lock_guard<std::mutex> guard(schedule_result_map_mutex_);
       schedule_result_map_[schedule_output->schedule_id] = schedule_result;
+      for (const auto& [req_id, source_schedule_id] : schedule_output->build_ahead_dependencies) {
+        // If the full result won the race, its fallback handoff was already
+        // dispatched before the source ScheduleResult was erased.
+        if (schedule_result_map_.count(source_schedule_id) == 0) {
+          continue;
+        }
+        build_ahead_dependencies_[source_schedule_id].insert(req_id);
+        auto source_it = pending_build_ahead_tokens_.find(source_schedule_id);
+        if (source_it == pending_build_ahead_tokens_.end()) {
+          continue;
+        }
+        auto token_it = source_it->second.find(req_id);
+        const bool token_is_buffered = token_it != source_it->second.end();
+        const bool is_first_delivery =
+            token_is_buffered && delivered_build_ahead_tokens_[source_schedule_id].insert(req_id).second;
+        if (is_first_delivery) {
+          ready_tokens_by_source_schedule[source_schedule_id].emplace_back(req_id, token_it->second);
+          source_it->second.erase(token_it);
+        }
+      }
       KLLM_LOG_DEBUG << "schedule_result insert schedule_id=" << schedule_output->schedule_id
                      << ", map_size=" << schedule_result_map_.size()
                      << ", num_reqs=" << schedule_output->running_reqs.size();
+    }
+    for (auto& [source_schedule_id, tokens] : ready_tokens_by_source_schedule) {
+      DispatchBuildAheadTokens(source_schedule_id, std::move(tokens));
     }
 
     // Snapshot transfer state once so local and remote serialization paths share the same deltas.
     KLLM_CHECK(ScheduleOutputParser::SnapshotTransferState(schedule_output.get()).OK());
 
-    // A1 优化：原 HandleScheduleOutputSend 线程在此被裁掉，直接发起 IPC dispatch，
+    // Build-ahead 直接发起 IPC dispatch，
     // 少一次 BlockingQueue Put/Get 带来的线程唤醒延迟。
     {
       PROFILE_EVENT_SCOPE(handle_schedule_dispatch, "Engine.HandleSchedule.Dispatch");
@@ -516,6 +578,32 @@ Status ModelDriver::HandleSchedule() {
 
 void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_output) {
   PROFILE_EVENT_SCOPE(update_sampling_total, "Engine.UpdateSamplingOutput.Total");
+  if (!sampling_output->build_ahead_tokens.empty()) {
+    std::vector<std::pair<int64_t, int>> ready_dependency_tokens;
+    {
+      std::lock_guard<std::mutex> guard(schedule_result_map_mutex_);
+      const size_t source_schedule_id = sampling_output->schedule_id;
+      if (schedule_result_map_.count(source_schedule_id) == 0) {
+        return;
+      }
+      auto& pending_tokens_by_request = pending_build_ahead_tokens_[source_schedule_id];
+      const auto dependency_it = build_ahead_dependencies_.find(source_schedule_id);
+      for (const auto& [req_id, token] : sampling_output->build_ahead_tokens) {
+        pending_tokens_by_request[req_id] = token;
+        const bool dependent_step_is_registered =
+            dependency_it != build_ahead_dependencies_.end() && dependency_it->second.count(req_id) != 0;
+        const bool is_first_delivery =
+            dependent_step_is_registered && delivered_build_ahead_tokens_[source_schedule_id].insert(req_id).second;
+        if (is_first_delivery) {
+          ready_dependency_tokens.emplace_back(req_id, token);
+          pending_tokens_by_request.erase(req_id);
+        }
+      }
+    }
+    DispatchBuildAheadTokens(sampling_output->schedule_id, std::move(ready_dependency_tokens));
+    return;
+  }
+
   std::lock_guard<std::mutex> guard(schedule_result_map_mutex_);
   size_t schedule_id = sampling_output->schedule_id;
   auto it = schedule_result_map_.find(schedule_id);
@@ -529,6 +617,7 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
   }
 
   std::shared_ptr<ScheduleResult> schedule_result = it->second;
+  ScheduleProcessorLockGuard schedule_processor_guard(*schedule_processor_);
 
   // update response of request target
   for (auto& result_it : sampling_output->target_responses) {
@@ -552,16 +641,35 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
 
   // 收集需要通过transfer_engine发送token的请求
   std::vector<std::tuple<std::string, int64_t, std::vector<int>>> reqs_transfer_tokens;
+  std::vector<std::pair<int64_t, int>> build_ahead_tokens;
 
   // update schedule state of every dp group.
   for (auto& result_it : sampling_output->sampling_result) {
     auto req_it = schedule_result->running_reqs.find(result_it.first);
     if (req_it != schedule_result->running_reqs.end()) {
       GenerationResult& gen_result = result_it.second;
+      if (!gen_result.generated_tokens.empty()) {
+        KLLM_CHECK_WITH_INFO(context_ != nullptr && context_->global != nullptr,
+                             "ModelDriver context is not initialized");
+      }
+      gen_result.SerializeToVector(schedule_result->generation_output_group.serialized_results[result_it.first]);
       auto req = req_it->second;
       req->generated_tokens = std::move(gen_result.generated_tokens);
       req->accepted_tokens = std::move(gen_result.accepted_tokens);
       req->draft_tokens = std::move(gen_result.draft_tokens);
+      // Fallback handoff when the fast-path token was missing or arrived
+      // before the dependent step registered. Also cover deps already
+      // registered even if InflightCount raced down to 1.
+      if (!req->generated_tokens.empty() && context_->global->GetWorldSize() > 1) {
+        const bool dependency_is_registered = build_ahead_dependencies_[schedule_id].count(req->req_id) != 0;
+        const bool newer_inflight_step_is_staged = req->GetInflightCount() > 1 && req->StageGenerationResult();
+        const bool dependent_step_exists = newer_inflight_step_is_staged || dependency_is_registered;
+        const bool is_first_delivery =
+            dependent_step_exists && delivered_build_ahead_tokens_[schedule_id].insert(req->req_id).second;
+        if (is_first_delivery) {
+          build_ahead_tokens.emplace_back(req->req_id, req->generated_tokens[0]);
+        }
+      }
 
       // 如果有transfer_engine，准备发送token数据
       if (transfer_engine_ && transfer_engine_->GetGroupRole() == GroupRole::PREFILL) {
@@ -580,11 +688,10 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
       }
     }
   }
+  schedule_processor_guard.Unlock();
 
-  // 使用transfer_engine发送所有收集到的token
-  if (transfer_engine_ && !reqs_transfer_tokens.empty()) {
-    transfer_engine_->Send(reqs_transfer_tokens);
-    KLLM_LOG_DEBUG << "UpdateSamplingOutput: sent tokens for " << reqs_transfer_tokens.size() << " requests";
+  if (!build_ahead_tokens.empty()) {
+    DispatchBuildAheadTokens(schedule_id, std::move(build_ahead_tokens));
   }
 
   // SamplingOutput 已带 batch 级 ProfileMetrics（executor HandlePostprocess 写入，IPC 编解码保留）。
@@ -598,7 +705,17 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
     PROFILE_EVENT_SCOPE(update_sampling_notify, "Engine.UpdateSamplingOutput.NotifyScheduler");
     schedule_processor_->UpdateWithGenerationResult(schedule_result->generation_output_group);
   }
+
+  // 使用transfer_engine发送所有收集到的token
+  if (transfer_engine_ && !reqs_transfer_tokens.empty()) {
+    transfer_engine_->Send(reqs_transfer_tokens);
+    KLLM_LOG_DEBUG << "UpdateSamplingOutput: sent tokens for " << reqs_transfer_tokens.size() << " requests";
+  }
+
   schedule_result_map_.erase(it);
+  pending_build_ahead_tokens_.erase(schedule_id);
+  build_ahead_dependencies_.erase(schedule_id);
+  delivered_build_ahead_tokens_.erase(schedule_id);
   KLLM_LOG_DEBUG << "schedule_result erase schedule_id=" << schedule_id << ", map_size=" << schedule_result_map_.size();
 }
 

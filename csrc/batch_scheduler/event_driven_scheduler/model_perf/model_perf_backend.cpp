@@ -674,8 +674,9 @@ void ModelPerfBackend::Schedule(const ScheduleContext& context,
   if (stopped_.load()) return;
 
   KLLM_CHECK(!planning_batches.empty());
-  PlanningBatch& planning_batch = *planning_batches[0];
-  const size_t multi_batch_id = 0;
+  const size_t multi_batch_id = context.GetCurrentMultiBatchId();
+  PlanningBatch& planning_batch = *planning_batches[multi_batch_id];
+  const size_t schedule_state_row_index = context.GetScheduleStateRowIndex();
 
   std::lock_guard<std::mutex> lock(req_spec_mutex_);
 
@@ -684,7 +685,7 @@ void ModelPerfBackend::Schedule(const ScheduleContext& context,
   }
 
   for (size_t dp_idx = 0; dp_idx < planning_batch.dp_batches.size(); ++dp_idx) {
-    const DpScheduleState& dp_state = context.GetDpScheduleState(multi_batch_id, dp_idx);
+    const DpScheduleState& dp_state = context.GetDpScheduleState(schedule_state_row_index, dp_idx);
     auto& cache_manager = context.GetDpCacheManager(dp_idx);
 
     for (const auto& req : dp_state.prefilling_reqs) {

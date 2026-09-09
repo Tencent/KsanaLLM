@@ -185,9 +185,6 @@ Status ExecutorRuntime::PrepareModelInputGpu(std::shared_ptr<NewModelInput> mode
   if (model_instance_ == nullptr || model_input == nullptr) {
     return Status(RET_INVALID_ARGUMENT, "PrepareModelInputGpu invalid argument.");
   }
-  if (!context_->device->IsDualH2DStreamsEnabled()) {
-    return Status();
-  }
   Status status =
       model_instance_->PrepareModelInputGpu(model_input->reqs, ksana_llm::RunMode::kMain, model_input->slot_index);
   if (status.OK()) {

@@ -1272,6 +1272,7 @@ void PrefixCacheManager::DestroyFinishedRequest(int64_t req_id) {
   EndSwaPutHold(req_id);
 
   PrefixCachedRequest& cached_request = *it->second.get();
+  RecycleDeferredBlocks(&cached_request);
 
   // G5: Sub-state branching for remote-loading cleanup.
   if (cached_request.is_remote_loading) {
@@ -1344,7 +1345,7 @@ Status PrefixCacheManager::MergeFilledCachedBlocks(PrefixCachedRequest* cached_r
 
 Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_request, size_t block_index,
                                                    PrefixCachedBlock* cached_block, std::vector<int>& req_block_ids,
-                                                   bool& block_merged) {
+                                                   bool& block_merged, bool defer_merged_block_recycle) {
   PrefixCachedBlock* shadow_parent =
       (block_index == 0) ? root_cached_block_ : cached_request->cached_blocks[block_index - 1];
 
@@ -1385,11 +1386,12 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
           }
         }
       } else {
-        // dst 已有 SWA：释放 src 的冗余 SWA，复用 dst 上 content-fixed 的 SWA block。
-        // 先把当前 req 从源 SWA block 的 active_req_ids 里 erase, 否则下面的
-        // FreeSWABlock 会因检测到非空 active_req_ids 而报 lifecycle warn。
-        swa_cache_manager_->SetReclaimable(cached_request->req_id, src_fa_block_id);
-        swa_cache_manager_->FreeSWABlock(src_fa_block_id);
+        // dst 已有 SWA：live request 改用 dst。若已有 successor 使用 src metadata，
+        // src SWA 与 FA 一起延迟回收；否则保持原来的即时释放。
+        if (!defer_merged_block_recycle) {
+          swa_cache_manager_->SetReclaimable(cached_request->req_id, src_fa_block_id);
+          swa_cache_manager_->FreeSWABlock(src_fa_block_id);
+        }
         for (size_t k = 0; k < idxs.size(); ++k) {
           if (idxs[k] == block_index) {
             ids[k] = dst_fa_block_id;
@@ -1400,9 +1402,12 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
       }
       // If block_index is not found in idxs, the block has already slid out of the window.
     }
-    // Reset it and move to free list.
-    ResetCachedBlock(cached_block);
-    free_cached_blocks_.push(cached_block);
+    if (defer_merged_block_recycle) {
+      cached_request->deferred_recycle_blocks.push_back(cached_block);
+    } else {
+      ResetCachedBlock(cached_block);
+      free_cached_blocks_.push(cached_block);
+    }
     block_merged = true;
     return Status();
   }
@@ -1429,10 +1434,23 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
   return Status();
 }
 
+void PrefixCacheManager::RecycleDeferredBlocks(PrefixCachedRequest* cached_request) {
+  for (PrefixCachedBlock* cached_block : cached_request->deferred_recycle_blocks) {
+    if (swa_cache_manager_ != nullptr && swa_cache_manager_->GetSWAMemoryBlockId(cached_block->block_id) >= 0) {
+      swa_cache_manager_->SetReclaimable(cached_request->req_id, cached_block->block_id);
+      swa_cache_manager_->FreeSWABlock(cached_block->block_id);
+    }
+    ResetCachedBlock(cached_block);
+    free_cached_blocks_.push(cached_block);
+  }
+  cached_request->deferred_recycle_blocks.clear();
+}
+
 Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector<int>& kvcached_token_ids,
                                                size_t shareable_kvcache_token_num, std::vector<int>& req_block_ids,
                                                bool& block_merged, std::vector<int>& swa_req_block_ids,
-                                               std::vector<size_t>& swa_block_idx_offsets) {
+                                               std::vector<size_t>& swa_block_idx_offsets,
+                                               bool defer_merged_block_recycle) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
     return Status(RET_RUNTIME_FAILED, FormatStr("Update request token error, req %d is not found.", req_id));
@@ -1445,6 +1463,8 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
                   FormatStr("Update request token error,  kvcached_token_ids.size=%d < shareable_kvcache_token_num=%d.",
                             kvcached_token_ids.size(), shareable_kvcache_token_num));
   }
+
+  RecycleDeferredBlocks(cached_request);
 
   // Return if block is not full.
   const size_t block_token_num = cache_manager_config_.block_token_num;
@@ -1466,7 +1486,8 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
              block_token_num * sizeof(int));
 
       // Append new filled block to tree.
-      AppendFilledCachedBlock(cached_request, i, cached_request->cached_blocks[i], req_block_ids, block_merged);
+      AppendFilledCachedBlock(cached_request, i, cached_request->cached_blocks[i], req_block_ids, block_merged,
+                              defer_merged_block_recycle);
     }
     cached_request->shared_block_num = filled_block_num;
   }

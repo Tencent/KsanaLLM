@@ -222,9 +222,16 @@ Status InferenceEngine::Initialize() {
                    << ", max_pp_batch_num=" << batch_scheduler_config.max_pp_batch_num;
 
     // 启动期硬条件 gate：yaml 总开关 + async/调度器/并行度/高级特性等约束。
-    auto base_cfg = env_->GetBaseModelConfig();
-    FastPathController::GetInstance().InitializeAtStartup(batch_scheduler_config, runtime_config,
-                                                          base_cfg ? base_cfg->type : "");
+    FastPathController::GetInstance().InitializeAtStartup(batch_scheduler_config, runtime_config, base_cfg->type);
+    if (!FastPathController::GetInstance().IsEnabledAtStartup()) {
+      batch_scheduler_config.enable_executor_build_ahead = false;
+      if (batch_scheduler_config.scheduler_type == SchedulerType::EVENT_DRIVEN &&
+          !batch_scheduler_config.max_pp_batch_num_explicitly_set) {
+        batch_scheduler_config.max_pp_batch_num = pipeline_config.world_size;
+      }
+    }
+    env_->SetBatchSchedulerConfig(batch_scheduler_config);
+    STATUS_CHECK_RETURN(env_->GetRuntimeConfig(runtime_config));
   }
 
   // Calc block number after model loaded.
@@ -453,8 +460,9 @@ Status InferenceEngine::Initialize() {
 
     if (batch_scheduler_config.scheduler_type == SchedulerType::EVENT_DRIVEN) {
       const size_t attn_dp_size = context_->global->GetAttentionDataParallelSize();
-      auto event_driven_schedule_processor =
-          std::make_shared<EventDrivenScheduleProcessor>(attn_dp_size, batch_scheduler_config.max_pp_batch_num);
+      auto event_driven_schedule_processor = std::make_shared<EventDrivenScheduleProcessor>(
+          attn_dp_size, pipeline_config.world_size, batch_scheduler_config.max_pp_batch_num,
+          batch_scheduler_config.enable_executor_build_ahead);
 
       const bool use_model_perf_backend = InitModelPerfBackend(event_driven_schedule_processor, batch_scheduler_config);
       if (!use_model_perf_backend) {
@@ -557,16 +565,12 @@ Status InferenceEngine::Initialize() {
             static_cast<size_t>(batch_scheduler_config.max_step_token_num)));
       }
 
-      // Create PpBatchDistributor for PP multi-batch request distribution.
-      // ModelPerfBackend 不使用 PP 分发（自行控制 multi_batch_id=0）
-      if (!use_model_perf_backend && batch_scheduler_config.max_pp_batch_num > 1) {
+      // The legacy request-bucket path is explicit and off by default.
+      // ModelPerfBackend also uses the global queue and does not use the distributor.
+      if (!use_model_perf_backend && batch_scheduler_config.pp_multibatch_wb_strategy.enable &&
+          batch_scheduler_config.max_pp_batch_num > 1) {
         auto distributor = std::make_shared<PpBatchDistributor>(batch_scheduler_config.pp_multibatch_wb_strategy);
-        event_driven_schedule_processor->SetPpBatchDistributor(distributor);
-        KLLM_LOG_INFO << "PpBatchDistributor created for event-driven scheduler, max_pp_batch_num="
-                      << batch_scheduler_config.max_pp_batch_num
-                      << ", wb_enable=" << batch_scheduler_config.pp_multibatch_wb_strategy.enable
-                      << ", prefill_hold_iters=" << batch_scheduler_config.pp_multibatch_wb_strategy.prefill_hold_iters
-                      << ", threshold_factor=" << batch_scheduler_config.pp_multibatch_wb_strategy.threshold_factor;
+        event_driven_schedule_processor->SetPpBatchDistributor(std::move(distributor));
       }
 
       schedule_processor_ = event_driven_schedule_processor;

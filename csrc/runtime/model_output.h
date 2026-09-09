@@ -5,12 +5,16 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "models/base/base_model.h"
+#include "runtime/forward_request.h"
 #include "runtime/profile_metrics.h"
 #include "runtime/schedule_output.h"
 
 namespace ksana_llm {
+
+class SamplingOutput;
 
 class NewModelOutput {
  public:
@@ -30,7 +34,7 @@ class NewModelOutput {
   // slow path 恒为 0。
   size_t slot_index = 0;
 
-  // 本步 (req_id, last_offset) 配对 tensor 的 device 指针 + batch_size。
+  // 本步有采样输出的 (req_id, last_offset) 配对 tensor 的 device 指针 + 请求数。
   // ModelExecutor::Forward 完成后从 ModelInstance::GetCurBatchPairs(slot) 固化；sampling 后调 WriteRing 写入 ring，
   // 供下一步 ReplaceLastTokenKernel 按 req_id 命中。慢路径保持 nullptr/0，WriteRing 自检 no-op。
   const int64_t* cur_pairs_dev = nullptr;
@@ -41,6 +45,16 @@ class NewModelOutput {
   // build-ahead 下本步 Sampling 可能晚于下一步 Preprocess，若直接读 req 字段会错位。
   // Forward 时从 model_input->reqs 固化到此，Sampling 只读此快照。
   std::vector<size_t> frozen_logits_offsets;
+
+  // build-ahead 下 Preprocess(N+1) 会覆写共享 ExecutorInferRequest；Sampling(N)
+  // 必须读取本步 ForwardRequest 快照。Forward 完成后直接从 NewModelInput 移入。
+  std::vector<ForwardRequest> frozen_forward_reqs;
+
+  // build-ahead 的 device sampling 已由 Execute 发起，postprocess 只等待并完成 host 写回。
+  std::shared_ptr<SamplingOutput> sampling_output;
+  // Per-request probability buffers sized during sampling launch and populated
+  // from the shared host D2H buffer during sampling finalization.
+  std::vector<std::vector<float>> sampling_probs_output;
 
   // 性能指标（仅 schedule_output->enable_profile_metrics=true 时填充）。
   // ModelExecutor::Forward 按 RunMode 写入 profile_metrics.forward_metrics 中对应子项。

@@ -17,6 +17,8 @@
 #include "profiler/profile_event.h"
 #include "profiler/reporter.h"
 #include "profiler/timer.h"
+#include "runtime/fast_path_controller.h"
+#include "runtime/sampling_output.h"
 #include "runtime/schedule_output.h"
 #include "utils/logger.h"
 
@@ -56,9 +58,9 @@ void EventDrivenScheduleProcessor::HandleStopRequest(const std::shared_ptr<Infer
   }
   KLLM_LOG_SCHEDULER << "HandleStopRequest: req_id=" << req->req_id << " dp_idx=" << dp_idx;
 
-  // Look up which PP batch this request belongs to.
-  size_t multi_batch_id = LookupReqBatchIdx(req->req_id, "HandleStopRequest");
-  DpScheduleState& dp_state = schedule_state_.schedule_states[multi_batch_id][dp_idx];
+  // Locate the whole schedule-state row containing this request's queues.
+  const size_t schedule_state_row_index = LookupScheduleStateRowIndex(req->req_id, "HandleStopRequest");
+  DpScheduleState& dp_state = schedule_state_.schedule_states[schedule_state_row_index][dp_idx];
 
   // Stop request is now actually applied, remove it from in-plan ops.
   // Also clear recompute_req_ids in case this request had a pending recompute that was delayed:
@@ -190,9 +192,9 @@ void EventDrivenScheduleProcessor::HandleHookFailAndEnd(const std::shared_ptr<In
     return;
   }
 
-  // Look up which PP batch this request belongs to.
-  size_t multi_batch_id = LookupReqBatchIdx(req->req_id, "HandleHookFailAndEnd");
-  DpScheduleState& dp_state = schedule_state_.schedule_states[multi_batch_id][dp_idx];
+  // Locate the whole schedule-state row containing this request's queues.
+  const size_t schedule_state_row_index = LookupScheduleStateRowIndex(req->req_id, "HandleHookFailAndEnd");
+  DpScheduleState& dp_state = schedule_state_.schedule_states[schedule_state_row_index][dp_idx];
   // Capture req_id up front: the final req_id_to_req_ptr.erase() below drops
   // the map's shared_ptr (often the last owner), which would dangle `req`
   // (a reference into that map slot). Use the local for all bookkeeping and
@@ -247,9 +249,9 @@ void EventDrivenScheduleProcessor::HandleRecomputeRequest(const std::shared_ptr<
     return;
   }
 
-  // Look up which PP batch this request belongs to.
-  size_t multi_batch_id = LookupReqBatchIdx(req->req_id, "HandleRecomputeRequest");
-  DpScheduleState& dp_state = schedule_state_.schedule_states[multi_batch_id][dp_idx];
+  // Locate the whole schedule-state row containing this request's queues.
+  const size_t schedule_state_row_index = LookupScheduleStateRowIndex(req->req_id, "HandleRecomputeRequest");
+  DpScheduleState& dp_state = schedule_state_.schedule_states[schedule_state_row_index][dp_idx];
 
   // Recompute request is now actually applied, remove it from in-plan ops.
   dp_state.in_plan_schedule_ops.recompute_req_ids.erase(req->req_id);
@@ -302,7 +304,7 @@ void EventDrivenScheduleProcessor::HandleRecomputeRequest(const std::shared_ptr<
   dp_state.schedule_ops_for_nodes.recomputed_req_ids.push_back(req->req_id);
 }
 
-size_t EventDrivenScheduleProcessor::LookupReqBatchIdx(int64_t req_id, const char* caller) const {
+size_t EventDrivenScheduleProcessor::LookupScheduleStateRowIndex(int64_t req_id, const char* caller) const {
   auto it = schedule_state_.req_to_batch_idx.find(req_id);
   if (it == schedule_state_.req_to_batch_idx.end()) {
     KLLM_THROW(FormatStr("%s: req_id=%ld not found in req_to_batch_idx_, state machine bug", caller, req_id));
@@ -311,8 +313,9 @@ size_t EventDrivenScheduleProcessor::LookupReqBatchIdx(int64_t req_id, const cha
 }
 
 void EventDrivenScheduleProcessor::HandlePdV2DecodeRestart(const std::shared_ptr<InferRequest>& req, size_t dp_idx) {
-  size_t multi_batch_id = LookupReqBatchIdx(req->req_id, "HandlePdV2DecodeRestart");
-  DpScheduleState& dp_state = schedule_state_.schedule_states[multi_batch_id][dp_idx];
+  const size_t schedule_state_row_index =
+      LookupScheduleStateRowIndex(req->req_id, "HandlePdV2DecodeRestart");
+  DpScheduleState& dp_state = schedule_state_.schedule_states[schedule_state_row_index][dp_idx];
 
   // (a) Release the local KV blocks held by this Decode-side request and tell
   // workers to free their copy (recomputed_req_ids). The peer-written KV is
@@ -380,8 +383,9 @@ bool EventDrivenScheduleProcessor::ApplyBackendEventsToState(const std::vector<S
   bool has_resource_released = false;
   KLLM_LOG_SCHEDULER << "ApplyBackendEventsToState: " << backend_events.size() << " events";
   auto remove_from_state_and_batches = [this](size_t dp_idx, int64_t req_id) {
-    size_t multi_batch_id = LookupReqBatchIdx(req_id, "remove_from_state_and_batches");
-    DpScheduleState& dp_state = schedule_state_.schedule_states[multi_batch_id][dp_idx];
+    const size_t schedule_state_row_index =
+        LookupScheduleStateRowIndex(req_id, "remove_from_state_and_batches");
+    DpScheduleState& dp_state = schedule_state_.schedule_states[schedule_state_row_index][dp_idx];
     dp_state.preprocessing_reqs.erase(req_id);
     RemoveReqByIdFromQueue(dp_state.prefilling_reqs, req_id);
     RemoveReqByIdFromQueue(dp_state.decoding_reqs, req_id);
@@ -437,8 +441,8 @@ bool EventDrivenScheduleProcessor::ApplyBackendEventsToState(const std::vector<S
 
     if (ev.type == ScheduleBackendEventType::kMoveToDecode) {
       // Move request from prefilling queue to decoding queue in its assigned batch.
-      size_t multi_batch_id = LookupReqBatchIdx(req_id, "kMoveToDecode");
-      DpScheduleState& dp_state = schedule_state_.schedule_states[multi_batch_id][dp_idx];
+      const size_t schedule_state_row_index = LookupScheduleStateRowIndex(req_id, "kMoveToDecode");
+      DpScheduleState& dp_state = schedule_state_.schedule_states[schedule_state_row_index][dp_idx];
       RemoveReqByIdFromQueue(dp_state.prefilling_reqs, req_id);
       if (!HasReqInQueue(dp_state.decoding_reqs, req_id)) {
         dp_state.decoding_reqs.push_back(req);
@@ -515,8 +519,16 @@ bool EventDrivenScheduleProcessor::ProcessDelayedBackendEvents() {
   return has_resource_released;
 }
 
-EventDrivenScheduleProcessor::EventDrivenScheduleProcessor(size_t dp_num, size_t max_pp_batch_num)
-    : max_pp_batch_num_(max_pp_batch_num), dp_num_(dp_num) {}
+EventDrivenScheduleProcessor::EventDrivenScheduleProcessor(size_t dp_num, size_t pipeline_stage_count,
+                                                           size_t max_pp_batch_num,
+                                                           bool enable_executor_build_ahead)
+    : pipeline_stage_count_(pipeline_stage_count),
+      max_pp_batch_num_(max_pp_batch_num),
+      enable_executor_build_ahead_(enable_executor_build_ahead),
+      dp_num_(dp_num) {
+  KLLM_CHECK_WITH_INFO(pipeline_stage_count_ > 0, "pipeline_stage_count should be bigger than 0");
+  KLLM_CHECK_WITH_INFO(max_pp_batch_num_ > 0, "max_pp_batch_num should be bigger than 0");
+}
 
 EventDrivenScheduleProcessor::~EventDrivenScheduleProcessor() { Stop(); }
 
@@ -531,6 +543,7 @@ void EventDrivenScheduleProcessor::Initialize(std::shared_ptr<BatchSchedulerInte
 
   // Initialize reusable data structures once and reuse them afterwards.
   planning_batches_.assign(max_pp_batch_num_, nullptr);
+  execution_slot_inflight_.assign(max_pp_batch_num_, false);
   for (size_t batch_idx = 0; batch_idx < max_pp_batch_num_; ++batch_idx) {
     planning_batches_[batch_idx] = std::make_shared<PlanningBatch>();
     planning_batches_[batch_idx]->batch_idx = static_cast<int>(batch_idx);
@@ -541,7 +554,8 @@ void EventDrivenScheduleProcessor::Initialize(std::shared_ptr<BatchSchedulerInte
 
   schedule_hook_manager_->SetAsyncTaskFinishedCallback(
       [this](const EventAsyncTaskFinishedInfo& info) { EnqueueAsyncTaskFinished(info); });
-  KLLM_LOG_INFO << "EventDrivenScheduleProcessor initialized, max_pp_batch_num=" << max_pp_batch_num_;
+  KLLM_LOG_INFO << "EventDrivenScheduleProcessor initialized, pipeline_stage_count=" << pipeline_stage_count_
+                << ", max_pp_batch_num=" << max_pp_batch_num_;
 }
 
 Status EventDrivenScheduleProcessor::AddInferRequest(std::vector<std::shared_ptr<InferRequest>>& infer_request_group) {
@@ -615,8 +629,36 @@ std::shared_ptr<ScheduleResult> EventDrivenScheduleProcessor::GetNextScheduleRes
 void EventDrivenScheduleProcessor::UpdateWithGenerationResult(const GenerationOutputGroup& generation_output) {
   auto info = std::make_shared<EventUpdateAfterGenerationInfo>();
   info->gen_results = generation_output;
+  // ModelDriver freezes the encoded payload while holding Lock(). Direct
+  // processor callers (tests and simulators) still provide live request
+  // fields, so capture only missing entries here.
+  for (const auto& dp_reqs : info->gen_results.reqs) {
+    for (const auto& req : dp_reqs) {
+      if (req == nullptr || info->gen_results.serialized_results.count(req->req_id) != 0) {
+        continue;
+      }
+      GenerationResult result;
+      result.generated_tokens = req->generated_tokens;
+      result.accepted_tokens = req->accepted_tokens;
+      result.draft_tokens = req->draft_tokens;
+      result.SerializeToVector(info->gen_results.serialized_results[req->req_id]);
+    }
+  }
   SchedEvent ev(std::move(info));
   event_queue_.Put(std::move(ev));
+}
+
+void EventDrivenScheduleProcessor::NotifyNextPPMultiBatch(size_t,
+                                                          const std::shared_ptr<ScheduleOutput>& schedule_output) {
+  if (schedule_output->enable_profile_metrics) {
+    return;
+  }
+  std::lock_guard<std::mutex> guard(infer_request_mutex_);
+  for (const auto& req : schedule_output->running_reqs) {
+    if (req->HasInflightTask() && req->IsSplitPrefillStep()) {
+      req->RetireChunkedReqs();
+    }
+  }
 }
 
 void EventDrivenScheduleProcessor::Lock() { infer_request_mutex_.lock(); }
@@ -654,9 +696,10 @@ void EventDrivenScheduleProcessor::UpdateAfterAsyncTaskFinished(const EventAsync
 
     const size_t dp_idx = static_cast<size_t>(req_ptr->attn_dp_group_id);
 
-    // Look up which PP batch this request belongs to.
-    size_t multi_batch_id = LookupReqBatchIdx(req_id, "UpdateAfterAsyncTaskFinished");
-    DpScheduleState& dp_state = schedule_state_.schedule_states[multi_batch_id][dp_idx];
+    // Locate the whole schedule-state row containing this request's queues.
+    const size_t schedule_state_row_index =
+        LookupScheduleStateRowIndex(req_id, "UpdateAfterAsyncTaskFinished");
+    DpScheduleState& dp_state = schedule_state_.schedule_states[schedule_state_row_index][dp_idx];
 
     KLLM_LOG_DEBUG << "UpdateAfterAsyncTaskFinished: req_id=" << req_id << " action=" << static_cast<int>(step.action)
                    << " infer_stage=" << static_cast<int>(req_ptr->infer_stage) << " dp_idx=" << dp_idx
@@ -684,8 +727,8 @@ void EventDrivenScheduleProcessor::UpdateAfterAsyncTaskFinished(const EventAsync
           }
         } else {
           KLLM_LOG_ERROR << "UpdateAfterAsyncTaskFinished: req_id=" << req_id
-                         << " kContinue but NOT in preprocessing_reqs! ORPHANED."
-                         << " dp_idx=" << dp_idx << " preprocessing=" << dp_state.preprocessing_reqs.size()
+                         << " kContinue but NOT in preprocessing_reqs! ORPHANED." << " dp_idx=" << dp_idx
+                         << " preprocessing=" << dp_state.preprocessing_reqs.size()
                          << " prefilling=" << dp_state.prefilling_reqs.size()
                          << " decoding=" << dp_state.decoding_reqs.size()
                          << " req_id_to_req_ptr=" << schedule_state_.req_id_to_req_ptr.size();
@@ -768,7 +811,7 @@ void EventDrivenScheduleProcessor::AsyncSchedulerLoop() {
       if (!terminated_ && pending_get_schedule_result_) {
         std::lock_guard<std::mutex> guard(infer_request_mutex_);
         RunScheduleForBatches();
-        if (TryBuildAndLaunchScheduleResult(schedule_context_)) {
+        if (IsBucketedSchedulingEnabled() && TryBuildAndLaunchScheduleResult(schedule_context_)) {
           RunScheduleForBatches();
         }
       }
@@ -798,7 +841,7 @@ void EventDrivenScheduleProcessor::AsyncSchedulerLoop() {
     if (pending_get_schedule_result_) {
       PROFILE_EVENT_SCOPE(sched_pending_retry, "Engine.AsyncSchedulerLoop.PendingRetry");
       std::lock_guard<std::mutex> guard(infer_request_mutex_);
-      if (TryBuildAndLaunchScheduleResult(schedule_context_)) {
+      if (IsBucketedSchedulingEnabled() && TryBuildAndLaunchScheduleResult(schedule_context_)) {
         // Prepare next schedule result in advance after current schedule result is launched
         RunScheduleForBatches();
       }
@@ -847,7 +890,9 @@ void EventDrivenScheduleProcessor::DispatchEvent(SchedEvent& event) {
 
 void EventDrivenScheduleProcessor::OnEventGetScheduleResult() {
   PROFILE_EVENT_SCOPE(on_get_schedule_result, "Engine.OnEventGetScheduleResult");
-  if (TryBuildAndLaunchScheduleResult(schedule_context_)) {
+  if (!IsBucketedSchedulingEnabled()) {
+    pending_get_schedule_result_ = true;
+  } else if (TryBuildAndLaunchScheduleResult(schedule_context_)) {
     pending_get_schedule_result_ = false;
   } else {
     pending_get_schedule_result_ = true;
@@ -877,18 +922,16 @@ void EventDrivenScheduleProcessor::OnEventAddRequest(const std::shared_ptr<Event
     workload_balancer_->AddInferRequests(requests, schedule_context_);
   }
 
-  // Distribute requests across PP batches via PpBatchDistributor.
-  // Requests are placed into schedule_states_[multi_batch_id][dp_idx].prefilling_reqs
-  // and req_to_batch_idx is populated.
-  // IMPORTANT: once assigned, a request MUST NOT be moved to a different batch.
-  // req_to_batch_idx is immutable after this point; all subsequent event handlers
-  // (HandleStopRequest, HandleRecomputeRequest, kMoveToDecode, etc.) operate on
-  // the same batch as determined here.
+  // The legacy distributor partitions requests by PP batch and stores each one
+  // in schedule_states[assigned_pp_batch][dp_idx]. Without that strategy, all
+  // requests share schedule_states[0][dp_idx]. In either case,
+  // current_multi_batch_id selects a physical planning/execution slot and is a
+  // separate index in the default EDS path.
   if (pp_batch_distributor_ != nullptr) {
     pp_batch_distributor_->DistributeRequests(requests, max_pp_batch_num_, dp_num_, schedule_state_.schedule_states,
                                               schedule_state_.req_to_batch_idx);
   } else {
-    // Without distributor (max_pp_batch_num == 1), all requests go to batch 0.
+    // Without distributor, all requests stay in the global queue at row 0.
     // Populate req_to_batch_idx so event handlers (kMoveToDecode, remove_from_state_and_batches, etc.)
     // can rely on it unconditionally.
     for (const auto& req : requests) {
@@ -901,14 +944,15 @@ void EventDrivenScheduleProcessor::OnEventAddRequest(const std::shared_ptr<Event
   ReqIdToNextStep next_steps = schedule_hook_manager_->Process(requests, schedule_context_);
   for (auto& req : info->reqs) {
     const size_t dp_idx = static_cast<size_t>(req->attn_dp_group_id);
-    // Determine which PP batch this request was assigned to.
-    // req_to_batch_idx is always populated: distributor sets it, or we default to 0 above.
-    size_t multi_batch_id = 0;
-    auto batch_it = schedule_state_.req_to_batch_idx.find(req->req_id);
-    if (batch_it != schedule_state_.req_to_batch_idx.end()) {
-      multi_batch_id = batch_it->second;
+    // Select the row containing this request's preprocessing, prefill, or
+    // decode queue. The default path recorded row 0 above; the legacy
+    // distributor recorded the request's assigned PP-batch index.
+    size_t schedule_state_row_index = 0;
+    auto schedule_state_row_it = schedule_state_.req_to_batch_idx.find(req->req_id);
+    if (schedule_state_row_it != schedule_state_.req_to_batch_idx.end()) {
+      schedule_state_row_index = schedule_state_row_it->second;
     }
-    DpScheduleState& dp_state = schedule_state_.schedule_states[multi_batch_id][dp_idx];
+    DpScheduleState& dp_state = schedule_state_.schedule_states[schedule_state_row_index][dp_idx];
     auto ns = next_steps.find(req->req_id);
     // pd_v2: KV already staged from peer Prefill and hook set infer_stage =
     // kDecode. EDS skips prefill and routes straight to decoding_reqs.
@@ -958,9 +1002,48 @@ void EventDrivenScheduleProcessor::OnEventAddRequest(const std::shared_ptr<Event
 void EventDrivenScheduleProcessor::OnEventUpdateAfterGeneration(
     const std::shared_ptr<EventUpdateAfterGenerationInfo>& info) {
   PROFILE_EVENT_SCOPE(on_update_after_generation, "Engine.OnEventUpdateAfterGeneration");
-  size_t multi_batch_id = info->gen_results.multi_batch_id;
+  // In the default global-queue path multi_batch_id is the completed physical
+  // execution slot; the legacy bucketed path also uses it as its request-bucket index.
+  const size_t completed_multi_batch_id = info->gen_results.multi_batch_id;
+  KLLM_CHECK(completed_multi_batch_id < max_pp_batch_num_);
+  if (!IsBucketedSchedulingEnabled()) {
+    execution_slot_inflight_[completed_multi_batch_id] = false;
+    if (execution_slot_inflight_[next_execution_slot_id_]) {
+      next_execution_slot_id_ = completed_multi_batch_id;
+    }
+  }
+  if (!IsBucketedSchedulingEnabled() && !IsBuildAheadEnabled()) {
+    // Without build-ahead, do not speculate across the pipeline-stage dependency gap.
+    // The returned generation result proves those logical steps elapsed.
+    for (const auto& dp_reqs : info->gen_results.reqs) {
+      for (const auto& req : dp_reqs) {
+        if (req != nullptr) {
+          schedule_step_ = std::max(schedule_step_, req->GetNextEligibleScheduleStep());
+        }
+      }
+    }
+  }
+  for (const auto& dp_reqs : info->gen_results.reqs) {
+    for (const auto& req : dp_reqs) {
+      if (req == nullptr) {
+        continue;
+      }
+      const auto result_it = info->gen_results.serialized_results.find(req->req_id);
+      if (result_it == info->gen_results.serialized_results.end()) {
+        req->generated_tokens.clear();
+        req->accepted_tokens.clear();
+        req->draft_tokens.clear();
+        continue;
+      }
+      GenerationResult result;
+      result.DeserializeFromVector(result_it->second);
+      req->generated_tokens = std::move(result.generated_tokens);
+      req->accepted_tokens = std::move(result.accepted_tokens);
+      req->draft_tokens = std::move(result.draft_tokens);
+    }
+  }
   std::vector<ScheduleBackendEvent> backend_events;
-  backend_->UpdateWithGenerationResult(multi_batch_id, info->gen_results, schedule_context_, backend_events);
+  backend_->UpdateWithGenerationResult(completed_multi_batch_id, info->gen_results, schedule_context_, backend_events);
 
   ApplyBackendEventsToState(backend_events);
 
@@ -1033,9 +1116,7 @@ void EventDrivenScheduleProcessor::ReportEventDrivenState() const {
                 << total_used_blocks_num << "/" << total_block_num << ")";
 }
 
-void EventDrivenScheduleProcessor::RunScheduleForBatches() {
-  PROFILE_EVENT_SCOPE(run_schedule_for_batches, "Engine.RunScheduleForBatches");
-  KLLM_LOG_SCHEDULER << "enter";
+void EventDrivenScheduleProcessor::RunBucketedSchedule() {
   bool has_resource_released = false;
   do {
     has_resource_released = false;
@@ -1054,6 +1135,7 @@ void EventDrivenScheduleProcessor::RunScheduleForBatches() {
     // Schedule each PP batch independently.
     for (size_t multi_batch_id = 0; multi_batch_id < max_pp_batch_num_; ++multi_batch_id) {
       schedule_context_.SetCurrentMultiBatchId(multi_batch_id);
+      schedule_context_.SetScheduleStateRowIndex(multi_batch_id);
 
       std::vector<ScheduleBackendEvent> backend_events;
       {
@@ -1068,9 +1150,83 @@ void EventDrivenScheduleProcessor::RunScheduleForBatches() {
   ReportEventDrivenState();
 }
 
-bool EventDrivenScheduleProcessor::TryBuildAndLaunchScheduleResult(ScheduleContext& ctx) {
+void EventDrivenScheduleProcessor::RunScheduleForBatches() {
+  PROFILE_EVENT_SCOPE(run_schedule_for_batches, "Engine.RunScheduleForBatches");
+  if (IsBucketedSchedulingEnabled()) {
+    RunBucketedSchedule();
+    return;
+  }
+  if (pipeline_depth_ >= max_pp_batch_num_) {
+    return;
+  }
+  if (execution_slot_inflight_[next_execution_slot_id_]) {
+    next_execution_slot_id_ = FindAvailableExecutionSlot(next_execution_slot_id_);
+  }
+
+  schedule_context_.SetScheduleStartTimeInMs(ProfileTimer::GetCurrentTimeInMs());
+  std::vector<ScheduleBackendEvent> pre_schedule_events;
+  {
+    PROFILE_EVENT_SCOPE(pre_schedule, "Engine.RunScheduleForBatches.PreSchedule");
+    backend_->PreSchedule(schedule_context_, planning_batches_, pre_schedule_events);
+  }
+  ApplyBackendEventsToState(pre_schedule_events);
+  ProcessDelayedBackendEvents();
+
+  // One pass satisfies the pending pull; a second pass preserves EDS's
+  // existing asynchronous PL by preparing the following plan without
+  // launching it. Always Schedule() an existing unlaunched plan first, so
+  // newly eligible requests can join it before the plan is frozen.
+  for (size_t pass = 0; pass < 2 && pipeline_depth_ < max_pp_batch_num_; ++pass) {
+    PlanningBatch* planning_batch = planning_batches_[next_execution_slot_id_].get();
+
+    bool plan_created = false;
+    const size_t max_steps_to_evaluate = IsBuildAheadEnabled() ? pipeline_stage_count_ : 1;
+    for (size_t offset = 0; offset < max_steps_to_evaluate; ++offset) {
+      const size_t candidate_schedule_step = schedule_step_ + offset;
+      schedule_context_.SetCurrentMultiBatchId(next_execution_slot_id_);
+      schedule_context_.SetScheduleStateRowIndex(0);
+      schedule_context_.SetScheduleStep(candidate_schedule_step);
+
+      bool has_resource_released = false;
+      do {
+        std::vector<ScheduleBackendEvent> backend_events;
+        {
+          PROFILE_EVENT_SCOPE(schedule_backend, "Engine.RunScheduleForBatches.Schedule");
+          backend_->Schedule(schedule_context_, planning_batches_, backend_events);
+        }
+        has_resource_released = ApplyBackendEventsToState(backend_events);
+        has_resource_released |= ProcessDelayedBackendEvents();
+      } while (has_resource_released);
+
+      if (planning_batch->GetRunningReqNum() == 0) {
+        continue;
+      }
+      plan_created = true;
+      if (pending_get_schedule_result_ && TryBuildAndLaunchScheduleResult(schedule_context_)) {
+        schedule_step_ = candidate_schedule_step + 1;
+        if (pipeline_depth_ < max_pp_batch_num_) {
+          next_execution_slot_id_ =
+              FindAvailableExecutionSlot((next_execution_slot_id_ + 1) % max_pp_batch_num_);
+        }
+      }
+      break;
+    }
+
+    if (!plan_created || pending_get_schedule_result_) {
+      break;
+    }
+  }
+
+  if (planning_batches_[next_execution_slot_id_]->GetRunningReqNum() == 0) {
+    schedule_context_.SetCurrentMultiBatchId(next_execution_slot_id_);
+    schedule_context_.SetScheduleStateRowIndex(0);
+    schedule_context_.SetScheduleStep(schedule_step_);
+  }
+  ReportEventDrivenState();
+}
+
+bool EventDrivenScheduleProcessor::TryBuildAndLaunchBucketedScheduleResult(ScheduleContext& ctx) {
   PROFILE_EVENT_SCOPE(try_build_and_launch, "Engine.TryBuildAndLaunchScheduleResult");
-  static constexpr size_t kMaxPipelineDepth = 2;
 
   bool any_launched = false;
   bool any_pending = false;  // IsLaunchable but blocked by pipeline depth.
@@ -1183,6 +1339,93 @@ bool EventDrivenScheduleProcessor::TryBuildAndLaunchScheduleResult(ScheduleConte
   }
 
   return any_launched;
+}
+
+bool EventDrivenScheduleProcessor::TryBuildAndLaunchScheduleResult(ScheduleContext& ctx) {
+  PROFILE_EVENT_SCOPE(try_build_and_launch, "Engine.TryBuildAndLaunchScheduleResult");
+  if (IsBucketedSchedulingEnabled()) {
+    return TryBuildAndLaunchBucketedScheduleResult(ctx);
+  }
+
+  const size_t execution_slot_id = ctx.GetCurrentMultiBatchId();
+  PlanningBatch* planning_batch = planning_batches_[execution_slot_id].get();
+  const size_t max_inflight_depth = IsBuildAheadEnabled() ? 2 : 1;
+  if (!planning_batch->IsLaunchable(max_inflight_depth)) {
+    return false;
+  }
+  if (pipeline_depth_ >= max_pp_batch_num_) {
+    pending_get_schedule_result_ = true;
+    return false;
+  }
+  KLLM_CHECK(!execution_slot_inflight_[execution_slot_id]);
+
+  auto result = std::make_shared<ScheduleResult>();
+  result->schedule_output = std::make_shared<ScheduleOutput>();
+  result->schedule_output->finish_req_ids.resize(dp_num_);
+  result->schedule_output->recompute_req_ids.resize(dp_num_);
+  for (size_t dp_idx = 0; dp_idx < dp_num_; ++dp_idx) {
+    for (const auto& req_it : planning_batch->dp_batches[dp_idx].running_reqs) {
+      result->schedule_output->running_reqs.push_back(req_it.second);
+    }
+    auto& dp_state = schedule_state_.schedule_states[0][dp_idx];
+    result->schedule_output->finish_req_ids[dp_idx] = dp_state.schedule_ops_for_nodes.stopped_req_ids;
+    result->schedule_output->recompute_req_ids[dp_idx] = dp_state.schedule_ops_for_nodes.recomputed_req_ids;
+    dp_state.schedule_ops_for_nodes.Reset();
+  }
+
+  result->schedule_output->schedule_id = schedule_id_++;
+  result->schedule_output->enable_profile_metrics = planning_batch->enable_profile_metrics;
+  result->generation_output_group.multi_batch_id = execution_slot_id;
+  result->generation_output_group.reqs.resize(dp_num_);
+  for (size_t dp_idx = 0; dp_idx < dp_num_; ++dp_idx) {
+    for (const auto& req_it : planning_batch->dp_batches[dp_idx].running_reqs) {
+      const auto& req = req_it.second;
+      result->generation_output_group.reqs[dp_idx].push_back(req);
+      const ScheduleTaskWorkload workload = req->GetPlanningTask().workload;
+      const bool is_middle_prefill =
+          workload.prefill_token_num > 0 &&
+          workload.prefill_start_offset + workload.prefill_token_num < req->GetPrefillingTokens().size();
+      req->SetNextEligibleScheduleStep(ctx.GetScheduleStep() +
+                                       (is_middle_prefill ? 1 : pipeline_stage_count_));
+    }
+  }
+  result->schedule_output->LaunchScheduleOutput(max_inflight_depth);
+
+  if (global_cache_put_tracker_ && !result->schedule_output->running_reqs.empty()) {
+    global_cache_put_tracker_->OnBatchDispatched(result->schedule_output->running_reqs);
+  }
+
+  ProcessScheduleDataInternal(execution_slot_id, *result);
+  KLLM_LOG_SCHEDULER << "Built ScheduleResult for execution_slot_id=" << execution_slot_id
+                     << ", logical_step=" << ctx.GetScheduleStep()
+                     << ", schedule_id=" << result->schedule_output->schedule_id
+                     << ", num_reqs=" << result->schedule_output->running_reqs.size()
+                     << ", step_token_num=" << planning_batch->running_step_token_num
+                     << ", step_logits_num=" << planning_batch->running_step_logits_num
+                     << ", pipeline_depth=" << pipeline_depth_;
+
+  last_step_launch_ms_ = ProfileTimer::GetCurrentTimeInMs();
+  last_step_token_num_ = static_cast<uint32_t>(planning_batch->running_step_token_num);
+  result_queue_.Put(result);
+  if (workload_balancer_ != nullptr) {
+    workload_balancer_->RecordInflightBatch(*planning_batch, ctx);
+  }
+
+  ++pipeline_depth_;
+  execution_slot_inflight_[execution_slot_id] = true;
+  planning_batch->Reset();
+  pending_get_schedule_result_ = false;
+  return true;
+}
+
+size_t EventDrivenScheduleProcessor::FindAvailableExecutionSlot(size_t start_slot_id) const {
+  for (size_t offset = 0; offset < max_pp_batch_num_; ++offset) {
+    const size_t candidate_slot_id = (start_slot_id + offset) % max_pp_batch_num_;
+    if (!execution_slot_inflight_[candidate_slot_id]) {
+      return candidate_slot_id;
+    }
+  }
+  KLLM_THROW("No available EDS execution slot");
 }
 
 Status EventDrivenScheduleProcessor::ProcessScheduleDataInternal(size_t multi_batch_id, ScheduleResult& result) {

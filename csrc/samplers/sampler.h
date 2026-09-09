@@ -22,9 +22,12 @@ class Sampler {
   Sampler(const BatchSchedulerConfig& batch_scheduler_config, const int rank, std::shared_ptr<Context> context);
   ~Sampler();
   // slot: 与 ForwardingContext / NewModelInput 同名槽位编号。慢路径恒为 0。
-  // build-ahead 在 0/1 间 ping-pong，使连续两步采样结果落到独立 device/host buffer，
-  // 避免 D2H 竞争与 host 数据被下一步覆盖。slot 1 仅在 build-ahead 启用时分配。
+  // build-ahead 在 0/1 间 ping-pong，使连续两步采样结果落到独立 device buffer。
+  // host finalize 在下一步 sampling 前完成，因此 host buffer 无需双份。
   Status Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream, size_t slot = 0);
+  Status LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
+                        std::vector<std::vector<float>>& probs_output, size_t slot = 0);
+  Status FinalizeSampling(std::vector<SamplingRequest>& sampling_reqs, std::vector<std::vector<float>>& probs_output);
   Status SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_reqs, float* device_logits,
                                  SamplingDeviceParameter& sampling_device_parameter, Stream& stream, size_t slot = 0);
 
@@ -78,14 +81,14 @@ class Sampler {
 #endif
 
   // Copies the probabilities from the logits buffer to the output vector for each sampling request.
-  std::function<void()> CopyProbsOutput(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
-                                        std::vector<std::vector<float>>& probs_output);
+  size_t CopyProbsOutput(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
+                         std::vector<std::vector<float>>& probs_output);
 
   void ApplyRepetitionPenalty(float* logits, std::vector<int>* input_tokens, const std::vector<int>* forwarding_tokens,
                               const int vocab_size, const float repetition_penalty, Stream& stream);
 
   void CopyProbsOutputToRequests(std::vector<SamplingRequest>& sampling_reqs,
-                                 std::vector<std::vector<float>>& probs_output, Stream& stream, size_t slot = 0);
+                                 std::vector<std::vector<float>>& probs_output);
 
   void GetNgrams(const int ngram_size, const int cur_output_size, const std::vector<int>* output_tokens,
                  NgramDict* ngram_dict);
@@ -126,11 +129,6 @@ class Sampler {
                                                                       : device_output_tokens_ptrs_;
   }
 
-  // 选取 slot 对应的 host output tokens (slot 1 未分配时回落 slot 0).
-  std::vector<int>& GetHostOutputTokens(size_t slot) {
-    return (slot == 1 && !host_output_tokens_slot1_.empty()) ? host_output_tokens_slot1_ : host_output_tokens_;
-  }
-
   const BatchSchedulerConfig batch_schedule_config_;
   const int rank_;
   TopkSampling* topk_sampling_{nullptr};
@@ -145,13 +143,17 @@ class Sampler {
   float* device_prob_;
   float** device_prob_ptrs_;
   RandState* device_curandstates_{nullptr};
-  std::vector<int> host_output_tokens_;
+  // Pinned host destinations for the asynchronous sampled-token and selected-probability D2H copies.
+  uint32_t* host_output_tokens_{nullptr};
+  float* host_probs_{nullptr};
 
-#ifdef ENABLE_KUNLUN
-  // C2 sampler-overlap events: allocated unconditionally for stable class layout; unused now.
+  // LaunchSampling records device sampling and D2H completion. Build-ahead
+  // WriteRing re-records the ready event before the ModelInput slot is released.
+  // FinalizeSampling is the only host wait point.
   Event sampling_tokens_ready_event_;
   Event sampling_d2h_done_event_;
 
+#ifdef ENABLE_KUNLUN
   // Identity int64 slot_map [0,1,...,max_logits_num), allocated once in the ctor.
   // Used by build-ahead WriteRing.
   int64_t* device_identity_slot_map_ = nullptr;
@@ -177,19 +179,16 @@ class Sampler {
   std::vector<int64_t> write_pairs_host_;
   std::vector<int64_t> evict_ids_staging_host_;
   // Build-ahead slot-1 mirrors. Kunlun uses a single persistent ring (slot1 aliases slot0), so these
-  // stay null/empty here and the unconditional GetDeviceOutputTokens/Ptrs/Host accessors fall back to
-  // slot0/base. Declared in this branch too (not only in the #else) so those accessors resolve on Kunlun.
+  // stay null here and the device accessors fall back to slot0/base.
   void* device_buffer_slot1_{nullptr};
   uint32_t* device_output_tokens_slot1_{nullptr};
   int** device_output_tokens_ptrs_slot1_{nullptr};
-  std::vector<int> host_output_tokens_slot1_;
 #else
   // build-ahead 双实例：slot 1 独立 buffer；慢路径不分配，对原路径零影响。
-  // 物理隔离 device/host 数据，避免相邻 step sampling 互相覆盖。
+  // 物理隔离 device 数据，避免相邻 step sampling 互相覆盖。
   void* device_buffer_slot1_{nullptr};
   uint32_t* device_output_tokens_slot1_{nullptr};
   int** device_output_tokens_ptrs_slot1_{nullptr};
-  std::vector<int> host_output_tokens_slot1_;
 
   // (req_id, token) 配对 ring buffer，各 slot 独立。布局 int64[1 + 2 * max_batch_size]。
   // 仅 build-ahead 启用时分配；否则 nullptr。

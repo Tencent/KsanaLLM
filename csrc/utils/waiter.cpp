@@ -5,9 +5,10 @@
 
 namespace ksana_llm {
 
-void Waiter::Wait() {
+bool Waiter::Wait() {
   std::unique_lock<std::mutex> lock(mutex_);
   cv_.wait(lock, [this]() { return num_wait_ <= 0 || stop_; });
+  return !stop_;
 }
 
 void Waiter::Notify() {

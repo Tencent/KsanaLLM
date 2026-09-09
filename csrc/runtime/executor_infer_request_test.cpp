@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "runtime/executor_infer_request.h"
+#include "runtime/forward_request.h"
 #include "runtime/sampling_request.h"
 
 namespace ksana_llm {
@@ -81,6 +82,25 @@ TEST_F(ExecutorInferRequestTest, DynamicFieldsRefreshEveryCall) {
   EXPECT_EQ(sr2->sampling_token_num, 4u);
   EXPECT_EQ(sr2->last_step_token_num, 5u);
   EXPECT_TRUE(sr2->sampling_result_tokens->empty());
+
+  ForwardRequest frozen;
+  frozen.logits_custom_length = 9;
+  frozen.forwarding_tokens =
+      std::make_shared<std::vector<int>>(std::initializer_list<int>{1, 2, kFastPathPlaceholderTokenId});
+  frozen.response = &req->response;
+  frozen.request_target = std::make_shared<const decltype(req->request_target)>(req->request_target);
+  frozen.logits_offset = 23;
+  frozen.sampling_token_num = 6;
+  frozen.last_step_token_num = 7;
+  req->generated_tokens = {77};
+
+  SamplingRequest* sr3 = req->GetSamplingRequest(true, &frozen);
+  EXPECT_EQ(sr3->logits_custom_length, 9u);
+  EXPECT_EQ(sr3->forwarding_tokens, frozen.forwarding_tokens.get());
+  EXPECT_EQ(sr3->logits_offset, 23u);
+  EXPECT_EQ(sr3->sampling_token_num, 6u);
+  EXPECT_EQ(sr3->last_step_token_num, 7u);
+  EXPECT_EQ(frozen.forwarding_tokens->back(), 77);
 }
 
 // enable_main_layers_sampler=true -> disable mtp sampler.

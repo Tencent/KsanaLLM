@@ -31,11 +31,14 @@ class DispatchScheduleOutputCallable : public IpcCallable {
   virtual ~DispatchScheduleOutputCallable() {}
   virtual Status Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) override;
 
-  void SetRecvQueue(std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue);
+  void SetRecvQueues(std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue,
+                     std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> token_handoff_queue);
 
  private:
   // Store received schdule output.
   std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue_;
+  // Compact build-ahead token messages bypass the normal schedule preprocessing queue.
+  std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> token_handoff_queue_;
 };
 
 class DispatchScheduleOutputCallback : public IpcCallback {

@@ -39,12 +39,14 @@ void BasicWorkloadBalancer::AddInferRequests(std::vector<InferRequestPtr>& reque
 
   std::lock_guard<std::mutex> guard(mu_);
   std::vector<size_t> dp_req_loads(dp_num_, 0);
-  // Sum across ALL PP batches: DP assignment happens before PP batch assignment,
-  // so we need the global per-DP load picture to balance correctly.
-  size_t num_pp_batches = context.GetNumPpBatches();
+  // Sum schedule_states[row][dp_idx] over every row to obtain the global load
+  // of each DP rank. Default EDS populates only row 0; the legacy
+  // pp_multibatch_wb_strategy may populate several PP-batch rows.
+  const size_t schedule_state_row_count = context.GetScheduleStateRowCount();
   for (size_t dp_idx = 0; dp_idx < dp_num_; ++dp_idx) {
-    for (size_t bid = 0; bid < num_pp_batches; ++bid) {
-      const DpScheduleState& dp_state = context.GetDpScheduleState(bid, dp_idx);
+    for (size_t schedule_state_row_index = 0; schedule_state_row_index < schedule_state_row_count;
+         ++schedule_state_row_index) {
+      const DpScheduleState& dp_state = context.GetDpScheduleState(schedule_state_row_index, dp_idx);
       dp_req_loads[dp_idx] +=
           dp_state.preprocessing_reqs.size() + dp_state.prefilling_reqs.size() + dp_state.decoding_reqs.size();
     }

@@ -22,6 +22,27 @@ namespace {
 // GenerationResult
 // ---------------------------------------------------------------------------
 
+TEST(SamplingOutputTest, CompactBuildAheadTokenRoundTrip) {
+  SamplingOutput src;
+  src.schedule_id = 17;
+  src.build_ahead_tokens = {{101, 7}, {202, 9}};
+  src.sampling_result[101].generated_tokens = {123};  // Compact packets must not serialize the full payload.
+
+  const size_t capacity = SamplingOutputParser::GetSerializedSize(&src);
+  EXPECT_EQ(capacity, 2 * sizeof(size_t) + 2 * sizeof(std::pair<int64_t, int>));
+  std::vector<uint8_t> buffer(capacity);
+  size_t bytes = 0;
+  ASSERT_TRUE(SamplingOutputParser::SerializeSamplingOutput(&src, buffer.data(), &bytes).OK());
+  EXPECT_EQ(bytes, capacity);
+
+  SamplingOutput dst;
+  dst.sampling_result[999].generated_tokens = {1};
+  ASSERT_TRUE(SamplingOutputParser::DeserializeSamplingOutput(buffer.data(), &dst).OK());
+  EXPECT_EQ(dst.schedule_id, src.schedule_id);
+  EXPECT_EQ(dst.build_ahead_tokens, src.build_ahead_tokens);
+  EXPECT_TRUE(dst.sampling_result.empty());
+}
+
 // 基本序列化/反序列化：所有字段非空
 TEST(GenerationResultTest, SerializeAndDeserializeBasic) {
   GenerationResult src;

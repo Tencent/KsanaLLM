@@ -539,9 +539,9 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
     StreamWaitEvent(context_->device->GetPrimaryComputeStream(), mi->input_ids_event);
     PROFILE_EVENT_SCOPE(ReplaceLastToken_, fmt::format("ReplaceLastToken_slot{}", model_input_slot),
                         forwarding_context_->GetCurrentRank());
+    const int pair_count = static_cast<int>(mi->cur_batch_pairs_tensor.shape[0] / 2);
     LaunchReplaceLastTokenKernel(mi->input_ids.GetPtr<int32_t>(), mi->cur_batch_pairs_tensor.GetPtr<int64_t>(),
-                                 prev_ring_dev, static_cast<int>(forward_reqs.size()),
-                                 context_->device->GetPrimaryComputeStream().Get());
+                                 prev_ring_dev, pair_count, context_->device->GetPrimaryComputeStream().Get());
   }
 #endif
 

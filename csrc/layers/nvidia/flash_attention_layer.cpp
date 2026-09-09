@@ -23,6 +23,9 @@ Status FlashAttentionLayer::Init(const std::vector<std::any>& parameters, const 
 
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 Status FlashAttentionLayer::ForwardT(const CudaForwardParams& p, Tensor* output) {
+  c10::cuda::CUDAStreamGuard torch_stream_guard(
+      c10::cuda::getStreamFromExternal(this->context_->device->GetPrimaryComputeStream().Get(), this->rank_));
+
   int max_tokens = p.max_tokens;
   int batch_size = p.batch_size;
   int layer_block_num = p.layer_block_num;

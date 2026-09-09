@@ -44,6 +44,9 @@ struct ForwardRequest {
   // The decode step, 0 for context decode, and then 1, 2, 3...
   int step = 0;
 
+  // Split-fuse middle chunks produce no token consumed by a future placeholder.
+  bool is_last_prefill_step = true;
+
   // The number of tokens whose kv caches have been generated.
   int kv_cached_token_num = 0;
 

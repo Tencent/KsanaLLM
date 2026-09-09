@@ -4,7 +4,10 @@
 
 #include "executor/model_executor.h"
 
+#include <utility>
+
 #include "models/base/base_model.h"
+#include "runtime/fast_path_controller.h"
 #include "runtime/profile_metrics.h"
 
 namespace ksana_llm {
@@ -47,11 +50,13 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
   // Propagate run_mode so ModelSampler::Sampling can tell apart main-forward sampling from
   // MTP/DSpark/speculative-forward sampling per call, instead of relying on a persisted request field.
   model_output->run_mode = model_input->run_mode;
-  // 固化本步 logits_offset: fast path 下共享 ExecutorInferRequest 可能被下一 schedule 覆写,
-  model_output->frozen_logits_offsets.clear();
-  model_output->frozen_logits_offsets.reserve(model_input->reqs.size());
-  for (const auto& fr : model_input->reqs) {
-    model_output->frozen_logits_offsets.push_back(fr.logits_offset);
+  // 慢路径只需保留 logits_offset；build-ahead 在 Forward 后转移完整请求快照。
+  if (!FastPathController::GetInstance().IsEnabledAtStartup()) {
+    model_output->frozen_logits_offsets.clear();
+    model_output->frozen_logits_offsets.reserve(model_input->reqs.size());
+    for (const auto& fr : model_input->reqs) {
+      model_output->frozen_logits_offsets.push_back(fr.logits_offset);
+    }
   }
   const size_t slot = model_input->slot_index;
   const int64_t* prev_ring_dev = model_input->prev_ring_dev;
@@ -110,6 +115,9 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
   // 透传本步 (req_id, last_offset) 设备指针, 供 HandlePostprocess 内 WriteRing 写入 ring slot.
   // build-ahead 关闭或尚未 fill 时 GetCurBatchPairs 返回 nullptr/0, WriteRing 不会被调用.
   model_instance_->GetCurBatchPairs(slot, &model_output->cur_pairs_dev, &model_output->B_cur);
+  if (FastPathController::GetInstance().IsEnabledAtStartup()) {
+    model_output->frozen_forward_reqs = std::move(model_input->reqs);
+  }
   return result_status;
 }
 

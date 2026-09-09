@@ -57,19 +57,25 @@ struct DpScheduleState {
 
 // 调度器全局状态（设计文档 3.2）
 struct ScheduleState {
-  // 2D matrix: schedule_states_[multi_batch_id][dp_idx].
-  // Each multi_batch_id has its own independent set of DpScheduleState entries.
-  // When max_pp_batch_num == 1, schedule_states_[0][dp_idx] is equivalent to old schedule_states_[dp_idx].
+  // Request queues are addressed as schedule_states[row][dp_idx]. One cell
+  // contains the preprocessing, prefill, and decode queues for a DP rank.
+  // `row` is a storage partition: it is neither a request's index inside a
+  // queue nor the physical execution slot used by planning_batches_.
+  //
+  // Default EDS stores every request in row 0 while physical execution slots
+  // rotate independently. The legacy pp_multibatch_wb_strategy partitions
+  // requests by PP batch, so a request assigned to PP batch N is stored in row
+  // N in that mode.
   std::vector<std::vector<DpScheduleState>> schedule_states;
 
   // Global request index: req_id -> InferRequest.
   // Used to locate request pointer when only req_id is available (e.g. async hook next_steps).
   std::unordered_map<int64_t, std::shared_ptr<InferRequest>> req_id_to_req_ptr;
 
-  // Map from req_id to PP batch index. Used by event handlers to locate which batch a request belongs to.
-  // Invariant: if req_id appears in any schedule_states[*][*] queue, req_to_batch_idx MUST contain it.
-  // Immutable after assignment: a request MUST NOT be moved to a different batch once assigned.
-  // This prevents state interference between independently-scheduled PP batches.
+  // req_id -> row in schedule_states[row][dp_idx]. The value is 0 in default
+  // EDS and the request's assigned PP-batch index when the legacy
+  // pp_multibatch_wb_strategy is enabled. Once assigned, a live request must
+  // not move to another row; event handlers use this map to find its queue.
   std::unordered_map<int64_t, size_t> req_to_batch_idx;
 };
 
@@ -201,7 +207,6 @@ struct PlanningBatch {
   // 快速可 launch 判定，不拷贝 running_reqs 到 ScheduleOutput；语义同 ScheduleOutput::IsLaunchable(max_depth)。
   // max_depth=1（慢路径）: 任一 req 有 inflight 即不可 launch；
   // max_depth=2（build-ahead）: 允许 inflight_count_<2 的 req 继续 launch。
-  // EventDrivenScheduler 尚未接入 build-ahead，保留默认值 max_depth=1 即可向后兼容。
   bool IsLaunchable(size_t max_depth = 1) const {
     if (running_req_num == 0) {
       return false;

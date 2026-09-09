@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "batch_scheduler/schedule_processor_interface.h"
@@ -107,6 +108,7 @@ class ModelDriver {
   Status HandleDistributedSamplingOutput();
 
   void SetInferRequestTransferMode(std::shared_ptr<ScheduleOutput> schedule_output);
+  void DispatchBuildAheadTokens(size_t source_schedule_id, std::vector<std::pair<int64_t, int>> tokens);
 
   // Convert multimodal embedding data from py::object to torch::Tensor
   void ConvertMultimodalEmbedding(std::shared_ptr<Request>& req);
@@ -126,6 +128,14 @@ class ModelDriver {
 
   // <schedule_id, ScheduleResult>
   std::unordered_map<size_t, std::shared_ptr<ScheduleResult>> schedule_result_map_;
+  // Sampled tokens that arrived before their dependent schedule was registered:
+  // source schedule_id -> request_id -> sampled token.
+  std::unordered_map<size_t, std::unordered_map<int64_t, int>> pending_build_ahead_tokens_;
+  // Requests whose next scheduled step consumes a token from each source schedule_id.
+  std::unordered_map<size_t, std::unordered_set<int64_t>> build_ahead_dependencies_;
+  // Per-source request IDs already sent to the first pipeline stage; this
+  // deduplicates the early sampling message and the full-result fallback.
+  std::unordered_map<size_t, std::unordered_set<int64_t>> delivered_build_ahead_tokens_;
   std::mutex schedule_result_map_mutex_;
 
   // object pool of schedule and sampling output buffer.

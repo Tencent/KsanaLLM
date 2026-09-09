@@ -145,12 +145,21 @@ Status InferenceExecutor::Initialize() {
 
   batch_scheduler_config.max_batch_size = max_batch_size;
   batch_scheduler_config.max_vocab_size = max_vocab_size;
-  env_->SetBatchSchedulerConfig(batch_scheduler_config);
-  KLLM_LOG_DEBUG << "Reset batch_scheduler_config, max_batch_size: " << max_batch_size
-                 << ", max_vocab_size: " << max_vocab_size;
 
   // 与 Engine 相同：在构造 ModelInstance / Sampler 之前完成启动期 gate 判定。
   FastPathController::GetInstance().InitializeAtStartup(batch_scheduler_config, runtime_config, base_cfg->type);
+  if (!FastPathController::GetInstance().IsEnabledAtStartup()) {
+    batch_scheduler_config.enable_executor_build_ahead = false;
+    if (batch_scheduler_config.scheduler_type == SchedulerType::EVENT_DRIVEN &&
+        !batch_scheduler_config.max_pp_batch_num_explicitly_set) {
+      batch_scheduler_config.max_pp_batch_num = context_->global->GetWorldSize();
+    }
+  }
+  env_->SetBatchSchedulerConfig(batch_scheduler_config);
+  STATUS_CHECK_RETURN(env_->GetRuntimeConfig(runtime_config));
+  KLLM_LOG_DEBUG << "Reset batch_scheduler_config, max_batch_size: " << max_batch_size
+                 << ", max_vocab_size: " << max_vocab_size
+                 << ", max_pp_batch_num: " << batch_scheduler_config.max_pp_batch_num;
 
   // Use std::function for the IPC load callback.
   ipc_func_wrapper_->SetWeightLoader([this]() { LoadWeights(); });

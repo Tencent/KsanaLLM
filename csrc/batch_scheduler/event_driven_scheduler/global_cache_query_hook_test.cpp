@@ -52,7 +52,7 @@ class MockCacheManager : public CacheManagerInterface {
               (int64_t, const std::vector<int>&, int, std::vector<FlexibleCachedCopyTask>&, size_t&), (override));
   MOCK_METHOD(Status, UpdateRequestTokens,
               (int64_t, const std::vector<int>&, size_t, std::vector<int>&, bool&, std::vector<int>&,
-               std::vector<size_t>&),
+               std::vector<size_t>&, bool),
               (override));
   MOCK_METHOD(Status, DropUnbackedSwaBlocks, (int64_t, size_t, std::vector<int>&, std::vector<size_t>&), (override));
   MOCK_METHOD(void, BeginSwaPutHold, (int64_t), (override));

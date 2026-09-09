@@ -75,8 +75,14 @@ struct ScheduleTaskWorkload {
 
 struct ScheduleTask {
   ScheduleTaskWorkload workload;
+  // ScheduleOutput that launched this task. A dependent build-ahead task uses
+  // this ID to request the exact sampled token produced by its predecessor.
+  size_t schedule_id = DEFAULT_SCHEDULE_ID;
   bool IsEmpty() const { return workload.IsEmpty(); }
-  void Reset() { workload.Reset(); }
+  void Reset() {
+    workload.Reset();
+    schedule_id = DEFAULT_SCHEDULE_ID;
+  }
 };
 
 // pd_v2 (Prefill/Decode disaggregation v2) per-request state, extracted out of
@@ -509,6 +515,17 @@ class InferRequest {
   // 当前 inflight 个数（0/1/2），供 BatchScheduler 流水线深度统计。
   size_t GetInflightCount() const { return inflight_count_; }
   bool HasPlanningTask() const { return !planning_task_.IsEmpty(); }
+  size_t GetNextEligibleScheduleStep() const { return next_eligible_schedule_step_; }
+  void SetNextEligibleScheduleStep(size_t step) { next_eligible_schedule_step_ = step; }
+  // A host result can arrive before EDS applies the corresponding event. Keep
+  // it staged while a newer placeholder step still depends on that result.
+  bool StageGenerationResult() { return ++pending_generation_result_count_ < inflight_count_; }
+  bool HasPendingGenerationResult() const { return pending_generation_result_count_ > 0; }
+  void FinishGenerationResult() {
+    if (pending_generation_result_count_ > 0) {
+      --pending_generation_result_count_;
+    }
+  }
 
   // Returns true if the inflight task is a split-fuse prefill step that does NOT cover all remaining
   // prefilling tokens (i.e., there are more prefill chunks to come).
@@ -545,7 +562,7 @@ class InferRequest {
   // 把当前 planning_task_ launch 为 inflight；按 inflight_count_ 写入对应 slot。
   // use_placeholder_for_last_token=true（build-ahead 深度 2 的第二次 launch）：末位 generated_token 用占位符，
   // 位置记入 pending_placeholder_positions_，oldest retire 时回填真实值。慢路径不传第二参数即可。
-  void LaunchPlanningTask(bool use_placeholder_for_last_token = false);
+  void LaunchPlanningTask(bool use_placeholder_for_last_token = false, size_t schedule_id = DEFAULT_SCHEDULE_ID);
 
   // forwarding_tokens 末位占位 token id（-1，便于与合法 vocab id 区分）。Executor ReplaceLastTokenKernel 必然覆盖。
   // 复用 infer_stage.h 共享常量，Engine / Executor 两侧一致。
@@ -576,12 +593,17 @@ class InferRequest {
  private:
   bool is_stopped_ = false;
   std::vector<int> prefilling_tokens_;
+  // Earliest logical pipeline-injection step at which this request may be planned again.
+  size_t next_eligible_schedule_step_ = 0;
 
   // inflight tasks 队列（深度上限 kMaxInflightDepth=2）；慢路径只用 [0]。
   // [0]=oldest（最先 launched/retire），[1]=newest（深度 2 时存在）。
   // 与原 inflight_task_ 字段等价：GetInflightTask() 返回 [0]，ResetInflightTask() 弹出 [0] 并滑动 [1]。
   std::array<ScheduleTask, kMaxInflightDepth> inflight_tasks_;
   size_t inflight_count_ = 0;
+  // Sampling results received by ModelDriver but not yet consumed by the
+  // event-driven scheduler. A newer placeholder task may still depend on them.
+  size_t pending_generation_result_count_ = 0;
   // 兼容字段（历史声明，暂未使用）；保留以便后续估算分摊到 oldest inflight。
   size_t inflight_task_estimated_generated_token_num_ = 0;
   size_t inflight_task_estimated_draft_token_num_ = 0;

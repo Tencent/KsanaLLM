@@ -4,6 +4,8 @@
 
 #include "runtime/hidden_unit_buffer_pool.h"
 
+#include <utility>
+
 #include "configure/environment.h"
 #include "device/device_types.h"
 #include "device/device_utils.h"
@@ -47,22 +49,25 @@ void HiddenUnitBufferPool::InitializeHiddenUnitBuffer() {
 
 HiddenUnitDeviceBuffer* HiddenUnitBufferPool::GetBuffer() { return ready_device_buffer_queue_.Get(); }
 
-void HiddenUnitBufferPool::FreeBuffer(HiddenUnitDeviceBuffer* hidden_unit) {
+void HiddenUnitBufferPool::FreeBuffer(HiddenUnitDeviceBuffer* hidden_unit, std::shared_ptr<Waiter> send_done_waiter) {
   hidden_unit_buffer_helper_->ResetDeviceBuffer(hidden_unit);
 
   if (context_->global->IsStandalone()) {
     AppendReadyQueue(hidden_unit);
   } else if (context_->global->IsDistributedMaster()) {
-    AsyncSendBuffer(hidden_unit, std::bind(&HiddenUnitBufferPool::AppendReadyQueue, this, _1));
+    AsyncSendBuffer(hidden_unit, std::bind(&HiddenUnitBufferPool::AppendReadyQueue, this, _1),
+                    std::move(send_done_waiter));
   } else if (context_->global->IsDistributedWorker() && !context_->global->IsDistributedLastWorker()) {
-    AsyncSendBuffer(hidden_unit, std::bind(&HiddenUnitBufferPool::AppendFreeQueue, this, _1));
+    AsyncSendBuffer(hidden_unit, std::bind(&HiddenUnitBufferPool::AppendFreeQueue, this, _1),
+                    std::move(send_done_waiter));
   } else if (context_->global->IsDistributedLastWorker()) {
     AppendFreeQueue(hidden_unit);
   }
 }
 
-void HiddenUnitBufferPool::AsyncSendBuffer(HiddenUnitDeviceBuffer* hidden_unit, HiddenUnitDeviceBufferCallback cb) {
-  HiddenUnitSendTask send_task = {hidden_unit, cb};
+void HiddenUnitBufferPool::AsyncSendBuffer(HiddenUnitDeviceBuffer* hidden_unit, HiddenUnitDeviceBufferCallback cb,
+                                           std::shared_ptr<Waiter> send_done_waiter) {
+  HiddenUnitSendTask send_task = {hidden_unit, cb, std::move(send_done_waiter)};
   send_device_buffer_queue_.Put(send_task);
 }
 
@@ -79,6 +84,9 @@ void HiddenUnitBufferPool::ProcessBufferSendLoop() {
 
     // block until hidden_unit could be reused.
     distributed_data_coordinator_->SendData(send_task.dev_buffer, hidden_unit_meta.shape, hidden_unit_meta.data_type);
+    if (send_task.send_done_waiter) {
+      send_task.send_done_waiter->Notify();
+    }
     send_task.cb(send_task.dev_buffer);
   }
 }
@@ -94,6 +102,14 @@ void HiddenUnitBufferPool::ProcessBufferRecvLoop() {
 
     HiddenUnitMeta hidden_unit_meta = recv_device_buffer_meta_queue_.Get();
 
+    if (hidden_unit_meta.recv_waiter && !hidden_unit_meta.recv_waiter->Wait()) {
+      // Unblock a ModelRunner already waiting in GetBuffer(); shutdown owns
+      // the unused device buffer, so no unmatched recv/send is started.
+      AppendFreeQueue(dev_buffer);
+      AppendReadyQueue(nullptr);
+      break;
+    }
+
     // block until dev buffer is received.
     distributed_data_coordinator_->RecvData(dev_buffer, hidden_unit_meta.shape, hidden_unit_meta.data_type);
     ready_device_buffer_queue_.Put(dev_buffer);
@@ -105,8 +121,9 @@ void HiddenUnitBufferPool::AddHiddenUnitSendMeta(const std::vector<size_t>& shap
   send_device_buffer_meta_queue_.Put(hidden_unit_meta);
 }
 
-void HiddenUnitBufferPool::AddHiddenUnitRecvMeta(const std::vector<size_t>& shape, DataType data_type) {
-  HiddenUnitMeta hidden_unit_meta = {shape, data_type};
+void HiddenUnitBufferPool::AddHiddenUnitRecvMeta(const std::vector<size_t>& shape, DataType data_type,
+                                                 std::shared_ptr<Waiter> recv_waiter) {
+  HiddenUnitMeta hidden_unit_meta = {shape, data_type, std::move(recv_waiter)};
   recv_device_buffer_meta_queue_.Put(hidden_unit_meta);
 }
 

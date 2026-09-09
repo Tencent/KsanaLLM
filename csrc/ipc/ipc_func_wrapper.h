@@ -154,7 +154,8 @@ class IpcFuncWrapper {
 
   // Engine to executor.
   Status SetScheduleOutputRecvQueue(
-      std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue);
+      std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue,
+      std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> token_handoff_queue);
   Status DispatchScheduleOutput(std::shared_ptr<ScheduleOutput> schedule_output);
   Status DispatchScheduleOutput(Packet* serialized_packet);
 

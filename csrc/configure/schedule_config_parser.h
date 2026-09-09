@@ -31,9 +31,10 @@ enum ScheduleStrategy { CONTINUOUS_BATCHING = 0 };
 
 enum class SchedulerType { DEFAULT = 0, EVENT_DRIVEN = 1 };
 
-// Configuration for PP Multibatch workload balance strategy
+// Configuration for the legacy PP request-bucket scheduling strategy.
 struct PPMultibatchWBStrategy {
-  // Whether to enable PP multibatch workload balance.
+  // Disabled by default. Executor build-ahead uses the global request queue
+  // and is therefore mutually exclusive with this strategy.
   bool enable = false;
   // Max iters allowed to hold prefill reqs before
   // the starvation backstop fires and force-commits the assignment.
@@ -78,7 +79,14 @@ struct BatchSchedulerConfig {
   // The max batch size.
   size_t max_batch_size = 8;  // to be removed
 
-  size_t max_pp_batch_num = 1;  // to be removed
+  // Maximum number of scheduler plans that may coexist in the execution pipeline;
+  // this is not the number of GPU ModelInput buffers. When omitted from YAML, the
+  // event-driven scheduler uses PipelineConfig::world_size and adds one more plan
+  // if executor build-ahead is enabled. Other schedulers keep the default of 1.
+  size_t max_pp_batch_num = 1;
+  // True only when max_pp_batch_num was present as a scalar YAML value; an
+  // automatically derived value must leave this false so pipeline setup may recompute it.
+  bool max_pp_batch_num_explicitly_set = false;
 
   // The max vocab size, populated from BaseModelConfig::vocab_size during init.
   size_t max_vocab_size = 32000;
@@ -127,9 +135,7 @@ struct BatchSchedulerConfig {
 
   bool enable_async = false;
 
-  // 是否启用 Executor 端 build-ahead + device 侧 token 替换（默认关闭），即 depth=2 流水线 overlap。
-  // 仅在 enable_async=true 且 FastPathController 启动期硬条件全部满足时真正启用；
-  // 否则透明降级到原 enable_async 深度 1 路径。
+  // Adds one scheduler plan that the executor may prepare before the current plan finishes.
   bool enable_executor_build_ahead = false;
 
   // 是否启用 xgrammar 约束解码后端（默认开启）。
@@ -484,8 +490,10 @@ struct RuntimeConfig {
   // Whether to normalize q and k before rotary position embedding in attention.
   // bool enable_qk_pre_norm_before_rotary_pos = false;
 
-  // Schedule related. determined by schedule configs and cache related configs.
-  size_t max_pp_batch_num{1};  // max number of batchs in pipeline parallel.
+  // Resolved maximum number of scheduler plans that may coexist in the execution pipeline.
+  // When not explicitly configured, the event-driven scheduler uses the pipeline-parallel
+  // world size and adds one more plan if executor build-ahead is enabled; other schedulers use 1.
+  size_t max_pp_batch_num{1};
   int max_batch_size;
   size_t max_seq_len;            // The max token number of a sequence
   size_t max_step_token_num;     // The max token number of step
@@ -596,7 +604,7 @@ class ScheduleConfigParser {
   void SetReservedDeviceRatio(float reserved_device_memory_ratio);
 
   // Set and get multiple node pipeline config.
-  void SetPipelineConfig(const PipelineConfig &pipeline_config) { pipeline_config_ = pipeline_config; }
+  void SetPipelineConfig(const PipelineConfig &pipeline_config);
 
   Status GetPipelineConfig(PipelineConfig &pipeline_config) const {
     pipeline_config = pipeline_config_;

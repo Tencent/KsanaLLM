@@ -264,6 +264,30 @@ TEST_F(InferRequestTest, FastPath_FirstDecodeLaunchNoPlaceholder) {
   EXPECT_NE(req->forwarding_tokens.back(), InferRequest::kFastPathPlaceholderTokenId);
 }
 
+TEST_F(InferRequestTest, FastPath_InflightLaunchIgnoresUnappliedHostToken) {
+  auto req = EnterDecodeSteadyState(this, /*first_decoded_token=*/10);
+  SetupInflightDecodeTask(req, /*generated_token_num=*/1, /*draft_token_num=*/0);
+
+  // A host callback can stage the old step before its EDS event is consumed.
+  // The dependent launch must still reserve the device-filled placeholder.
+  req->generated_tokens = {88};
+  ScheduleTaskWorkload workload;
+  workload.generated_token_num = 1;
+  workload.sampling_token_num = 1;
+  req->SetPlanningWorkload(workload);
+  req->SetPlanningTask();
+  req->LaunchPlanningTask(/*use_placeholder_for_last_token=*/true);
+
+  EXPECT_EQ(req->forwarding_tokens.back(), InferRequest::kFastPathPlaceholderTokenId);
+  EXPECT_EQ(req->generated_tokens, std::vector<int>({88}));
+  EXPECT_TRUE(req->StageGenerationResult());
+  EXPECT_FALSE(req->StageGenerationResult());
+  EXPECT_TRUE(req->HasPendingGenerationResult());
+  req->FinishGenerationResult();
+  req->FinishGenerationResult();
+  EXPECT_FALSE(req->HasPendingGenerationResult());
+}
+
 // placeholder 回填后 generated_tokens 必须清空，避免下次 launch 重复 append。
 TEST_F(InferRequestTest, FastPath_PlaceholderBackfillClearsGeneratedTokens) {
   auto req = EnterDecodeSteadyState(this, /*first_decoded_token=*/10);
@@ -362,6 +386,7 @@ TEST_F(InferRequestTest, FastPath_LaunchPlaceholderThenReplaceOnRetire) {
 
   // placeholder 已经被替换为 55
   EXPECT_EQ(req->forwarding_tokens[placeholder_pos], 55);
+  EXPECT_EQ(req->kv_cached_token_num, placeholder_pos);
 
   // retire oldest, inflight 滑动: 2 → 1
   req->ResetInflightTask();
@@ -420,7 +445,7 @@ TEST_F(InferRequestTest, RetireChunkedReqs_ResetsInflightAndUpdatesWorkload) {
   EXPECT_EQ(req->GetRemainingWorkload().draft_token_num, 0u);
 }
 
-// RetireChunkedReqs 之后：下一次 UpdateAfterInflightTaskFinished 必须返回 false，
+// RetireChunkedReqs 之后：每次 UpdateAfterInflightTaskFinished 消耗一个 skip credit，
 // 清掉本次 sample 回流的 generated/accepted/draft，且不推 output_tokens。
 TEST_F(InferRequestTest, RetireChunkedReqs_NextUpdateSkipsSampleFlush) {
   auto req = CreateInferRequest({1, 2, 3, 4, 5, 6});
@@ -430,8 +455,12 @@ TEST_F(InferRequestTest, RetireChunkedReqs_NextUpdateSkipsSampleFlush) {
   SetupInflightPrefillTask(req, /*prefill_token_num=*/2, /*prefill_start_offset=*/0);
   req->RetireChunkedReqs();
 
-  // 模拟：sample 回流带来 stale 结果
+  // 旧 chunk 结果已写入 live mailbox，但 EDS event 尚未消费时，
+  // 新 middle chunk 仍可按已有 skip credit 退休。
+  SetupInflightPrefillTask(req, /*prefill_token_num=*/2, /*prefill_start_offset=*/2);
   req->generated_tokens = {77};
+  req->RetireChunkedReqs();
+
   req->accepted_tokens = {88};
   req->draft_tokens.mtp = {99};
   const size_t output_before = req->output_tokens.size();
@@ -442,6 +471,11 @@ TEST_F(InferRequestTest, RetireChunkedReqs_NextUpdateSkipsSampleFlush) {
   EXPECT_TRUE(req->generated_tokens.empty());
   EXPECT_TRUE(req->accepted_tokens.empty());
   EXPECT_EQ(req->draft_tokens.size(), 0u);
+  EXPECT_EQ(req->output_tokens.size(), output_before);
+
+  req->generated_tokens = {78};
+  EXPECT_FALSE(req->UpdateAfterInflightTaskFinished());
+  EXPECT_TRUE(req->generated_tokens.empty());
   EXPECT_EQ(req->output_tokens.size(), output_before);
 }
 
@@ -468,6 +502,8 @@ TEST_F(InferRequestTest, RetireChunkedReqs_NextChunkPreservesTokenContinuity) {
   // ----- 第二块：prefill 2 token（offset 2）-----
   SetupInflightPrefillTask(req, /*prefill_token_num=*/2, /*prefill_start_offset=*/2);
   ASSERT_EQ(req->GetInflightCount(), 1u);
+  EXPECT_FALSE(req->UpdateAfterInflightTaskFinished());
+  EXPECT_EQ(req->GetInflightCount(), 1u);
   // forwarding_tokens 拼接了第一块 + 第二块，完整连续
   EXPECT_EQ(req->forwarding_tokens, std::vector<int>({1, 2, 3, 4}));
   // kv_cached 在 Launch 时再次被设为 forwarding_tokens 旧 size（=2），

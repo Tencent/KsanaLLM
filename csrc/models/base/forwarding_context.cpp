@@ -340,7 +340,8 @@ void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const R
   // slot 0：始终分配，慢路径与 build-ahead 偶数步共用。
   model_inputs_[0] = std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_);
 
-  // slot 1：仅 FastPathController 启动期 gate 通过时分配；slot 间物理隔离，不复用 buffer。
+  // FastPath 在所有 PP stage 都用双 slot：下一拍 MM 可以与当前 Forward 重叠，且不会覆盖
+  // 当前拍仍在消费的 device input。
   if (FastPathController::GetInstance().IsEnabledAtStartup()) {
     model_inputs_[1] = std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_);
     context_->device->EnableDualH2DStreams(true);

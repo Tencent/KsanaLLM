@@ -468,8 +468,9 @@ python serving_server.py \
 --config_file ${GIT_PROJECT_REPO_ROOT}/examples/deepseek_fp8_perf.yaml \
 --port service_port
 ```
-Note: In the current version, when using the multi-batch feature (i.e., setting max_pp_batch_num=2 in deepseek_fp8_perf.yaml), 
-inter-node communication must be conducted via TCP (by exporting USE_TCP_DATA_CHANNEL=1). NCCL-based communication for multi-batch will be supported in future releases.
+`max_pp_batch_num` is the number of scheduler plans in the pipeline, not the number of GPU `ModelInput` buffers. For EDS, when omitted, it is derived from the actual PP stage count: `P` by default and `P+1` when executor build-ahead is enabled. Non-EDS schedulers keep the legacy default of `1`. Setting it explicitly overrides these defaults.
+Legacy fixed request bucketing is opt-in through `pp_multibatch_wb_strategy.enable` and cannot be combined with executor build-ahead.
+Note: In the current version, multi-batch inter-node communication requires TCP (`export USE_TCP_DATA_CHANNEL=1`); NCCL support for multi-batch is planned for a future release.
 
 3. Improving Service Startup Speed (Optional):
 
@@ -651,4 +652,3 @@ For more detailed information, please refer to the following link: [Optional KV 
 #### 7. Contact Us
 ##### WeChat Group
 <img src=docs/img/webchat-github.jpg width="200px">
-

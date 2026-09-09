@@ -3,9 +3,12 @@
 ==============================================================================*/
 #pragma once
 
-#include <condition_variable>
+#include <array>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
+#include <vector>
 
 #include "device/device_context.h"
 #include "device/device_utils.h"
@@ -22,7 +25,6 @@
 namespace ksana_llm {
 
 class GlobalCachePutWorker;
-
 // Used to execute really inference calculation on the device.
 class ModelRunner {
  public:
@@ -49,24 +51,29 @@ class ModelRunner {
   Status Stop();
 
  private:
+  friend class ModelRunnerStopTest_WakesTrackedHiddenRecvWaiter_Test;
+
   Status HandlePreprocess();
   Status HandleExecute();
-  // 慢路径（build-ahead 关闭）: Execute 只跑 Forward，Postprocess 独立线程做 Sampling。
-  // Record compute-stream completion so preprocess H2D of the next step can wait on it.
-  void RecordStepCompletion();
   Status HandlePostprocess();
-  // build-ahead 路径: Execute 内单次调用 HandlePostprocess（不经 model_output_queue_）。
-  Status HandlePostprocessInline(std::shared_ptr<NewModelOutput> model_output);
-  Status HandleResultReportProcess();
   Status HandleDistributedScheduleOutput();
 
-  void GetHiddenShape(const std::shared_ptr<ScheduleOutput>& schedule_output, std::vector<size_t>& shape);
+  static bool ProducesBuildAheadToken(const ForwardRequest& req);
+  static bool HasBuildAheadTokenOutput(const std::vector<ForwardRequest>& reqs);
+  void GetHiddenShape(size_t total_forward_token_count, std::vector<size_t>& hidden_unit_shape);
   DataType GetHiddenDataType();
+  std::shared_ptr<Waiter> PrepareHiddenUnitTransfer(const std::shared_ptr<ScheduleOutput>& schedule_output,
+                                                    bool gate_hidden_recv);
+  Status PrepareBuildAheadToken(const std::shared_ptr<NewModelInput>& model_input);
+  void OpenHiddenRecvGate(const std::shared_ptr<NewModelInput>& model_input, bool previous_step_published_feedback);
+  void TrackHiddenRecvWaiter(const std::shared_ptr<Waiter>& waiter);
+  void StopHiddenRecvWaiters();
+  void ReleaseModelInputSlot(size_t slot);
 
-  // build-ahead + TP: rank 0 WriteRing 后，所有 TP rank 集体广播 ring slot。
+  // Standalone build-ahead + TP: rank 0 WriteRing 后，所有 TP rank 集体广播 ring slot。
   void BroadcastBuildAheadRingSlot(size_t slot);
 
-  // build-ahead: Sampling 后将本步 token 写入 ring slot（仅 postprocess_enqueue_report_ 为 true 时执行）。
+  // Standalone build-ahead: device sampling launch 后将本步 token 写入 ring slot。
   void WriteBuildAheadRingAfterSampling(const std::shared_ptr<NewModelOutput>& model_output);
 
  private:
@@ -90,48 +97,47 @@ class ModelRunner {
 
   std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool_ = nullptr;
 
-  // Build-ahead (Phase 1): dual-slot ring ping-pong index, flipped 0<->1 each execute step on the
-  // (single) execute thread. Step N writes ring GetRingSlot(cur_ring_slot_) and reads
-  // GetRingSlot(cur_ring_slot_ ^ 1) (the previous step's slot), physically isolating this step's
-  // WriteRing target from the previous step's ReplaceLastToken source. Only meaningful when
-  // build-ahead is enabled; harmless otherwise.
-  size_t cur_ring_slot_ = 0;
-
-  // Build-ahead H2D gate: preprocess(N+1) H2D must wait until forward(N) has finished reading
-  // the same tensors. Record on compute after Forward/Sampling/WriteRing; wait on H2D before
-  // BuildModelInput. CPU preprocess still overlaps; only the DMA tail is serialized.
-  // Created at init via EventCreateWithFlags (all backends). Wait/record still gated by FastPath.
-  Event prev_forward_event_;
-  std::mutex record_mu_;
-  std::condition_variable record_cv_;
-  size_t recorded_step_ = 0;    // execute steps whose record is enqueued; guarded by record_mu_
-  size_t preprocess_step_ = 0;  // preprocess-thread step index; touched by that thread only
-
- private:
   // Read schedule_output and build model input.
   std::thread preprocess_thread_;
   std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue_ = nullptr;
+  // Dedicated queue for compact sampled-token messages. Keeping these messages
+  // off schedule_output_queue_ prevents them from entering normal preprocessing.
+  std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> token_handoff_queue_ = nullptr;
+  // Tokens buffered on the first pipeline stage until its next ModelInput names
+  // the dependency: source schedule_id -> request_id -> sampled token.
+  std::unordered_map<size_t, std::unordered_map<int64_t, int>> pending_build_ahead_tokens_;
 
   std::thread execute_thread_;
   std::shared_ptr<BlockingQueue<std::shared_ptr<NewModelInput>>> model_input_queue_ = nullptr;
+  // IDs of the two reusable ModelInput buffers whose previous device reads have
+  // completed far enough for preprocessing to claim the slot again.
+  BlockingQueue<size_t> free_model_input_slots_;
 
-  // 慢路径: Execute → model_output_queue_ → HandlePostprocess。
+#ifdef ENABLE_CUDA
+  // Per-slot CUDA completion events. H2D streams wait on the corresponding
+  // event before overwriting tensors still consumed by an earlier forward.
+  std::array<Event, 2> model_input_consumed_events_{};
+  // Event handles are created during Start(); Stop() consults this flag before destruction.
+  bool model_input_consumed_events_initialized_ = false;
+#endif
+
+  // slow path queues Forward output; build-ahead queues device-sampling output.
   std::thread postprocess_thread_;
   std::shared_ptr<BlockingQueue<std::shared_ptr<NewModelOutput>>> model_output_queue_ = nullptr;
 
-  // build-ahead: HandlePostprocessInline → sampling_output_queue_ → HandleResultReportProcess。
-  std::thread result_report_thread_;
-  std::shared_ptr<BlockingQueue<std::shared_ptr<SamplingOutput>>> sampling_output_queue_ = nullptr;
-
+  // slow path gates Preprocess; build-ahead gates only the next Sampling launch.
   std::shared_ptr<Waiter> preprocess_drain_waiter_ = std::make_shared<Waiter>(0);
 
-  // build-ahead 单次 postprocess 的跨调用状态（仅 Execute 线程经 HandlePostprocessInline 写入）。
-  // 慢路径 postprocess 线程从不触碰这些字段，与 model_output_queue_ 消费路径互斥。
-  bool postprocess_one_shot_ = false;
-  // true：本步结果入 sampling_output_queue_，由 HandleResultReportProcess 异步上报（build-ahead）；
-  // false：postprocess 线程在 device 0 上同步 IPC 上报（慢路径三线程模型）。
-  bool postprocess_enqueue_report_ = false;
-  std::shared_ptr<NewModelOutput> postprocess_one_shot_output_ = nullptr;
+  // On an intermediate PP stage, recv(N+1) may open only after send(N) completes.
+  // EDS can enqueue consecutive chunks even when executor build-ahead is off,
+  // so its intermediate stages also use this gate. The default scheduler is unchanged.
+  bool gate_hidden_recv_ = false;
+  // Completion signal for the immediately preceding hidden-state send from this stage.
+  std::shared_ptr<Waiter> hidden_send_done_waiter_ = std::make_shared<Waiter>(0);
+  // Weak references to gated recv operations let Stop() wake every live waiter
+  // without extending their normal per-ModelInput lifetime.
+  std::mutex hidden_recv_waiters_mutex_;
+  std::vector<std::weak_ptr<Waiter>> hidden_recv_waiters_;
 
   std::shared_ptr<SamplingOutputPool> sampling_output_pool_ = nullptr;
 

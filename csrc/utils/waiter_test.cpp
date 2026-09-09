@@ -5,7 +5,9 @@
 #include <atomic>
 #include <memory>
 #include <thread>
+#include <vector>
 
+#include "executor/model_runner.h"
 #include "test.h"
 #include "utils/waiter.h"
 
@@ -53,6 +55,31 @@ TEST(WaiterTest, AtomicCounter) {
   }
   EXPECT_TRUE(w.IsZero());
   EXPECT_EQ(cnt, 1);
+}
+
+TEST(WaiterTest, StopWakesWaiter) {
+  Waiter waiter(1);
+  std::atomic<bool> wait_result{true};
+  std::thread thread([&waiter, &wait_result]() { wait_result.store(waiter.Wait()); });
+
+  waiter.Stop();
+  thread.join();
+
+  EXPECT_FALSE(wait_result.load());
+}
+
+TEST(ModelRunnerStopTest, WakesTrackedHiddenRecvWaiter) {
+  ModelRunner runner(std::make_shared<Context>());
+  auto waiter = std::make_shared<Waiter>(1);
+  runner.TrackHiddenRecvWaiter(waiter);
+  std::atomic<bool> wait_result{true};
+  std::thread thread([&waiter, &wait_result]() { wait_result.store(waiter->Wait()); });
+
+  const Status stop_status = runner.Stop();
+  thread.join();
+
+  ASSERT_TRUE(stop_status.OK());
+  EXPECT_FALSE(wait_result.load());
 }
 
 }  // namespace ksana_llm

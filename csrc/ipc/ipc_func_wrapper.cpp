@@ -744,10 +744,11 @@ Status IpcFuncWrapper::CreateExecutorRuntime(const VocabInfo& vocab_info) {
 }
 
 Status IpcFuncWrapper::SetScheduleOutputRecvQueue(
-    std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue) {
+    std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue,
+    std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> token_handoff_queue) {
   auto callable =
       ipc_func_proxy_->GetSharedIpcFuncCallable<DispatchScheduleOutputCallable>(IPC_FUNC_DISPATCH_SCHEDULE_OUTPUT);
-  callable->SetRecvQueue(schedule_output_queue);
+  callable->SetRecvQueues(schedule_output_queue, token_handoff_queue);
   return Status();
 }
 

@@ -59,6 +59,10 @@ class SamplingOutput {
  public:
   size_t schedule_id = DEFAULT_SCHEDULE_ID;
 
+  // Compact PP build-ahead message. Non-empty packets stop after this field;
+  // the complete SamplingOutput is still reported normally afterwards.
+  std::vector<std::pair<int64_t, int>> build_ahead_tokens;
+
   // The schedule output.
   std::shared_ptr<ScheduleOutput> schedule_output;
 

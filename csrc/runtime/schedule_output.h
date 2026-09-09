@@ -5,6 +5,7 @@
 
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "device/device_types.h"
 #include "distributed/raw_packet.h"
@@ -34,6 +35,7 @@ struct InferRequestSerializationSnapshot {
   int mamba_kv_cache_block_id = -1;
   int prefix_cache_len = 0;
   int step = 0;
+  InferStage infer_stage = InferStage::kContext;
   bool is_last_prefill_step = true;
   bool patch_transfer = false;
   bool patch_transfer_populated = false;
@@ -50,6 +52,8 @@ struct ScheduleOutput {
     req_serialization_snapshots.clear();
     running_reqs_full.clear();
     running_req_patches.clear();
+    build_ahead_tokens.clear();
+    build_ahead_dependencies.clear();
   }
 
   // 检查 batch 内每个活跃 req 是否还能再 push 一个 inflight task.
@@ -81,8 +85,12 @@ struct ScheduleOutput {
     }
     for (const auto& req : running_reqs) {
       if (req->IsStopped()) continue;  // request may be finished in async mode.
-      const bool use_placeholder_for_last_token = req->HasInflightTask();
-      req->LaunchPlanningTask(use_placeholder_for_last_token);
+      const bool is_decode = req->GetPlanningTask().workload.generated_token_num > 0;
+      const bool use_placeholder_for_last_token = is_decode && req->HasInflightTask();
+      if (use_placeholder_for_last_token) {
+        build_ahead_dependencies.emplace_back(req->req_id, req->GetInflightTask().schedule_id);
+      }
+      req->LaunchPlanningTask(use_placeholder_for_last_token, schedule_id);
       // 在 schedule_mutex_ 保护下固化易竞态字段, 供后续异步 IPC 序列化使用 (见 InferRequestSerializationSnapshot).
       auto& snap = req_serialization_snapshots[req->req_id];
       snap.forwarding_tokens = req->forwarding_tokens;
@@ -95,6 +103,7 @@ struct ScheduleOutput {
       snap.mamba_kv_cache_block_id = req->mamba_kv_cache_block_id;
       snap.prefix_cache_len = req->prefix_cache_len;
       snap.step = req->step;
+      snap.infer_stage = is_decode ? InferStage::kDecode : req->infer_stage;
       snap.is_last_prefill_step = req->is_last_prefill_step;
     }
   }
@@ -114,6 +123,14 @@ struct ScheduleOutput {
   }
 
   size_t schedule_id = DEFAULT_SCHEDULE_ID;
+
+  // Compact Host fallback from Engine to the first-stage Executor. IPC routes
+  // this control message away from the normal preprocess queue.
+  std::vector<std::pair<int64_t, int>> build_ahead_tokens;
+
+  // Placeholder request -> exact schedule that produces its input token.
+  // Metadata only; it does not change scheduler selection or ordering.
+  std::vector<std::pair<int64_t, size_t>> build_ahead_dependencies;
 
   // 当激活 ModelPerfBackend 时置为 true，通知 Executor 采集并回传 ProfileMetrics。
   // 仅 Engine 主进程填充；Executor 反序列化后的 ScheduleOutput 中该字段也会保留。
@@ -243,17 +260,23 @@ struct GenerationOutputGroup {
 
   std::vector<std::vector<std::shared_ptr<InferRequest>>> reqs;
 
+  // Sampling payload captured before a later build-ahead launch mutates the
+  // shared InferRequest. EDS consumes these results in event FIFO order.
+  std::unordered_map<int64_t, std::vector<int>> serialized_results;
+
   // Batch-level performance metrics forwarded from SamplingOutput.
   bool has_profile_metrics = false;
   ProfileMetrics profile_metrics;
 
   void Reset() {
     reqs.clear();
+    serialized_results.clear();
     has_profile_metrics = false;
     profile_metrics = ProfileMetrics{};
   }
 
   void BuildFromScheduleOutputGroup(const ScheduleOutputGroup& schedule_output_group) {
+    serialized_results.clear();
     reqs.resize(schedule_output_group.outputs.size());
     for (size_t i = 0; i < schedule_output_group.outputs.size(); ++i) {
       auto& output = schedule_output_group.outputs[i];

@@ -1436,8 +1436,8 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
     max_context_len = std::max(max_context_len, static_cast<int64_t>(input_length));
 
     input_ids_cpu.insert(input_ids_cpu.end(), forwarding_tokens.begin() + skip_token_num, forwarding_tokens.end());
-    // build-ahead: 记录该 req 末位 token 在 flat input_ids 中的下标，供 Replace/WriteRing kernel 使用。
-    if (fill_cur_batch_pairs && input_ids_len > 0) {
+    // Keep ring pairs in the same order as the sampled output.
+    if (fill_cur_batch_pairs && input_ids_len > 0 && req.sampling_token_num > 0) {
       const int64_t last_offset = static_cast<int64_t>(input_ids_cpu.size() - 1);
       cur_batch_pairs_cpu_.push_back(req.req_id);
       cur_batch_pairs_cpu_.push_back(last_offset);

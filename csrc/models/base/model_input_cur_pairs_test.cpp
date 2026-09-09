@@ -158,7 +158,7 @@ TEST_F(ModelInputCurPairsTest, PrepareInputIdsFillsCurBatchPairsWhenBuildAheadEn
   runtime_config_.enable_prefix_caching = false;
   runtime_config_.enable_flexible_caching = false;
   runtime_config_.separate_prefill_decode = false;
-  runtime_config_.max_pp_batch_num = 1;
+  runtime_config_.max_pp_batch_num = 2;
   ReinitFastPathGate(bsc);
   ASSERT_TRUE(FastPathController::GetInstance().IsEnabledAtStartup());
 
@@ -208,7 +208,7 @@ TEST_F(ModelInputCurPairsTest, PrepareInputIdsSkipsCurBatchPairsWhenBuildAheadDi
   ReinitFastPathGate(bsc);
 }
 
-TEST_F(ModelInputCurPairsTest, PrepareInputIdsSkipsZeroLenDecodeInCurBatchPairs) {
+TEST_F(ModelInputCurPairsTest, PrepareInputIdsSkipsUnsampledAndZeroLenRequestsInCurBatchPairs) {
   const auto& env = Singleton<Environment>::GetInstance();
   BatchSchedulerConfig bsc;
   env->GetBatchSchedulerConfig(bsc);
@@ -223,17 +223,20 @@ TEST_F(ModelInputCurPairsTest, PrepareInputIdsSkipsZeroLenDecodeInCurBatchPairs)
   runtime_config_.enable_prefix_caching = false;
   runtime_config_.enable_flexible_caching = false;
   runtime_config_.separate_prefill_decode = false;
-  runtime_config_.max_pp_batch_num = 1;
+  runtime_config_.max_pp_batch_num = 2;
   ReinitFastPathGate(bsc);
   ASSERT_TRUE(FastPathController::GetInstance().IsEnabledAtStartup());
 
   // kv_cached == token 数 → input_ids_len=0，不应写入 cur_batch_pairs。
   auto zero_len = MakeDecodeForwardRequest(404, {9, 10, 11}, /*kv_cached=*/3);
+  auto middle_chunk = MakeDecodeForwardRequest(454, {1, 2, 3, 6}, /*kv_cached=*/3);
+  middle_chunk.sampling_token_num = 0;
   auto normal = MakeDecodeForwardRequest(505, {1, 2, 3, 7}, /*kv_cached=*/3);
-  InvokePrepareInputIds(model_input_.get(), {zero_len, normal});
+  InvokePrepareInputIds(model_input_.get(), {zero_len, middle_chunk, normal});
 
-  ASSERT_EQ(model_input_->input_ids_cpu.size(), 1u);
-  EXPECT_EQ(model_input_->input_ids_cpu[0], 7);
+  ASSERT_EQ(model_input_->input_ids_cpu.size(), 2u);
+  EXPECT_EQ(model_input_->input_ids_cpu[0], 6);
+  EXPECT_EQ(model_input_->input_ids_cpu[1], 7);
   ASSERT_EQ(model_input_->cur_batch_pairs_tensor.shape.size(), 1u);
   EXPECT_EQ(model_input_->cur_batch_pairs_tensor.shape[0], 2u);
 
@@ -242,7 +245,7 @@ TEST_F(ModelInputCurPairsTest, PrepareInputIdsSkipsZeroLenDecodeInCurBatchPairs)
               pairs_host.size() * sizeof(int64_t), MEMCPY_DEVICE_TO_HOST, context_->device->GetH2DStream());
   StreamSynchronize(context_->device->GetH2DStream());
   EXPECT_EQ(pairs_host[0], 505);
-  EXPECT_EQ(pairs_host[1], 0);
+  EXPECT_EQ(pairs_host[1], 1);
 
   bsc.enable_executor_build_ahead = orig_flag;
   bsc.enable_xgrammar = orig_xgrammar;

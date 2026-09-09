@@ -254,9 +254,8 @@ static Status DeserializeStructuredGeneratorConfig(StructuredGeneratorConfig& co
   // constraint_spec
   config.constraint_spec = DeserializeString(ptr, offset);
 
-  KLLM_LOG_DEBUG << "Deserialized StructuredGeneratorConfig: "
-                 << "constraint_type=" << static_cast<int>(config.constraint_type)
-                 << ", constraint_spec=" << config.constraint_spec;
+  KLLM_LOG_DEBUG << "Deserialized StructuredGeneratorConfig: " << "constraint_type="
+                 << static_cast<int>(config.constraint_type) << ", constraint_spec=" << config.constraint_spec;
 
   return Status();
 }
@@ -361,7 +360,7 @@ static Status SerializeInferRequests(
     SerializeVector<int>(req->sampling_result_tokens, ptr, offset);
 
     // infer_stage
-    SerializeEnum<InferStage>(req->infer_stage, ptr, offset);
+    SerializeEnum<InferStage>(snap ? snap->infer_stage : req->infer_stage, ptr, offset);
 
     // step
     SerializePod<int>(snap ? snap->step : req->step, ptr, offset);
@@ -430,7 +429,7 @@ static Status SerializeInferRequests(
     // input_refit_embedding
     // NOTE(jinxcwu) 只在context需要多模态数据，需要放在infer_stage后面
     // TODO(jinxcwu) 这里好像只调用一次，可以不用做判断
-    if (req->infer_stage == InferStage::kContext) {
+    if ((snap ? snap->infer_stage : req->infer_stage) == InferStage::kContext) {
       SerializeEmbeddingSlice(req->input_refit_embedding, ptr, offset);
     }
 
@@ -770,6 +769,9 @@ static Status DeserializeInferRequestPatches(std::vector<std::shared_ptr<InferRe
 }
 
 size_t ScheduleOutputParser::GetSerializedSize(const ScheduleOutput* schedule_output) {
+  if (!schedule_output->build_ahead_tokens.empty()) {
+    return 2 * sizeof(size_t) + schedule_output->build_ahead_tokens.size() * sizeof(std::pair<int64_t, int>);
+  }
   // Use a large enough memory temporarily, change to really size layer.
   return 64 * 1024 * 1024;
 }
@@ -840,6 +842,7 @@ Status ScheduleOutputParser::SnapshotTransferState(ScheduleOutput* schedule_outp
         const auto& snap = snap_it->second;
         forwarding_tokens = &snap.forwarding_tokens;
         kv_cached_token_num = snap.kv_cached_token_num;
+        patch_req->infer_stage = snap.infer_stage;
         patch_req->kv_cached_token_num = snap.kv_cached_token_num;
         patch_req->forwarding_tokens_draft_num = snap.forwarding_tokens_draft_num;
         patch_req->sampling_token_num = snap.sampling_token_num;
@@ -881,14 +884,19 @@ Status ScheduleOutputParser::SnapshotTransferState(ScheduleOutput* schedule_outp
 
 Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* schedule_output, void* ptr, size_t* bytes) {
   PROFILE_EVENT_SCOPE(serialize_schedule_output_total, "Engine.SerializeScheduleOutput.Total");
-  KLLM_CHECK_WITH_INFO(schedule_processor_ != nullptr,
-                       "ScheduleOutputParser::schedule_processor_ is nullptr when serializing. "
-                       "Please call ScheduleOutputParser::SetScheduleProcessor(...) before SerializeScheduleOutput.");
-
   SerializeInit(*bytes);
 
   // schedule_id
   SerializePod<size_t>(schedule_output->schedule_id, ptr, *bytes);
+  SerializeVector<std::pair<int64_t, int>>(schedule_output->build_ahead_tokens, ptr, *bytes);
+  if (!schedule_output->build_ahead_tokens.empty()) {
+    return Status();
+  }
+  SerializeVector<std::pair<int64_t, size_t>>(schedule_output->build_ahead_dependencies, ptr, *bytes);
+
+  KLLM_CHECK_WITH_INFO(schedule_processor_ != nullptr,
+                       "ScheduleOutputParser::schedule_processor_ is nullptr when serializing. "
+                       "Please call ScheduleOutputParser::SetScheduleProcessor(...) before SerializeScheduleOutput.");
 
   // enable_profile_metrics + schedule_dispatch_time_ns + ModelPerf capture range
   SerializePod<bool>(schedule_output->enable_profile_metrics, ptr, *bytes);
@@ -929,6 +937,12 @@ Status ScheduleOutputParser::DeserializeScheduleOutput(const void* ptr, Schedule
 
   // schedule_id
   schedule_output->schedule_id = DeserializePod<size_t>(ptr, offset);
+
+  DeserializeVector<std::pair<int64_t, int>>(schedule_output->build_ahead_tokens, ptr, offset);
+  if (!schedule_output->build_ahead_tokens.empty()) {
+    return Status();
+  }
+  DeserializeVector<std::pair<int64_t, size_t>>(schedule_output->build_ahead_dependencies, ptr, offset);
 
   // enable_profile_metrics + schedule_dispatch_time_ns + ModelPerf capture range
   schedule_output->enable_profile_metrics = DeserializePod<bool>(ptr, offset);

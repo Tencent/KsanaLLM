@@ -457,6 +457,7 @@ TEST(ScheduleOutputTest, LaunchScheduleOutputUsesPlaceholderWhenInflight) {
   output.running_reqs = {req};
 
   // 首步 decode：无在飞 step，末位应为真实 token
+  output.schedule_id = 10;
   ArmDecodePlanningWorkload(req);
   output.SetPlanningTask();
   output.LaunchScheduleOutput(/*max_depth=*/2);
@@ -464,6 +465,7 @@ TEST(ScheduleOutputTest, LaunchScheduleOutputUsesPlaceholderWhenInflight) {
   EXPECT_EQ(output.req_serialization_snapshots[req->req_id].forwarding_tokens.back(), 42);
 
   // 二步 decode：已有 inflight，末位写 placeholder
+  output.schedule_id = 12;
   req->generated_tokens.clear();
   ArmDecodePlanningWorkload(req);
   output.SetPlanningTask();
@@ -471,6 +473,88 @@ TEST(ScheduleOutputTest, LaunchScheduleOutputUsesPlaceholderWhenInflight) {
   EXPECT_EQ(req->forwarding_tokens.back(), InferRequest::kFastPathPlaceholderTokenId);
   EXPECT_EQ(output.req_serialization_snapshots[req->req_id].forwarding_tokens.back(),
             InferRequest::kFastPathPlaceholderTokenId);
+  ASSERT_EQ(output.build_ahead_dependencies.size(), 1u);
+  EXPECT_EQ(output.build_ahead_dependencies[0], std::make_pair(req->req_id, size_t{10}));
+}
+
+TEST(ScheduleOutputTest, SplitPrefillBuildAheadDoesNotCreatePlaceholder) {
+  auto input = std::make_shared<KsanaPythonInput>();
+  input->input_tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  auto ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request = std::make_shared<Request>(input, ctx);
+  auto req = std::make_shared<InferRequest>(request, 0);
+  req->req_id = 2022;
+  req->output_tokens = input->input_tokens;
+  req->ResetPrefillingTokens();
+
+  ScheduleOutput output;
+  output.running_reqs = {req};
+  for (size_t step = 0; step < 2; ++step) {
+    ScheduleTaskWorkload workload;
+    workload.prefill_start_offset = step * 4;
+    workload.prefill_token_num = 4;
+    workload.sampling_token_num = 0;
+    req->SetPlanningWorkload(workload);
+    output.schedule_id = 20 + step;
+    output.SetPlanningTask();
+    output.LaunchScheduleOutput(/*max_depth=*/2);
+  }
+
+  EXPECT_EQ(req->GetInflightCount(), 2u);
+  EXPECT_EQ(req->forwarding_tokens.back(), 8);
+  EXPECT_NE(req->forwarding_tokens.back(), InferRequest::kFastPathPlaceholderTokenId);
+  EXPECT_TRUE(output.build_ahead_dependencies.empty());
+}
+
+TEST(ScheduleOutputTest, SerializesExactBuildAheadDependency) {
+  auto scheduler = std::make_shared<DummyBatchScheduler>();
+  auto schedule_processor = std::make_shared<DummyScheduleProcessor>();
+  schedule_processor->Initialize(scheduler);
+  ScheduleOutputParser::SetScheduleProcessor(schedule_processor);
+
+  auto fixture = BuildDecodeReadyInferRequest(/*req_id=*/2021, /*first_decoded_token=*/31);
+  auto& req = fixture.infer_req;
+  ScheduleOutput output;
+  output.running_reqs = {req};
+  output.schedule_id = 4;
+  ArmDecodePlanningWorkload(req);
+  output.SetPlanningTask();
+  output.LaunchScheduleOutput(/*max_depth=*/2);
+
+  output.schedule_id = 9;
+  req->generated_tokens.clear();
+  ArmDecodePlanningWorkload(req);
+  output.SetPlanningTask();
+  output.LaunchScheduleOutput(/*max_depth=*/2);
+
+  std::vector<uint8_t> buffer(ScheduleOutputParser::GetSerializedSize(&output));
+  size_t bytes = 0;
+  ASSERT_TRUE(ScheduleOutputParser::SerializeScheduleOutput(&output, buffer.data(), &bytes).OK());
+  ScheduleOutput dst;
+  ASSERT_TRUE(ScheduleOutputParser::DeserializeScheduleOutput(buffer.data(), &dst).OK());
+  ASSERT_EQ(dst.build_ahead_dependencies.size(), 1u);
+  EXPECT_EQ(dst.build_ahead_dependencies[0], std::make_pair(req->req_id, size_t{4}));
+}
+
+TEST(ScheduleOutputTest, CompactBuildAheadTokenSkipsFullPayload) {
+  ScheduleOutput src;
+  src.schedule_id = 17;
+  src.build_ahead_tokens = {{101, 7}, {202, 9}};
+  src.build_ahead_dependencies = {{303, 11}};
+
+  const size_t capacity = ScheduleOutputParser::GetSerializedSize(&src);
+  EXPECT_EQ(capacity, 2 * sizeof(size_t) + 2 * sizeof(std::pair<int64_t, int>));
+  std::vector<uint8_t> buffer(capacity);
+  size_t bytes = 0;
+  ASSERT_TRUE(ScheduleOutputParser::SerializeScheduleOutput(&src, buffer.data(), &bytes).OK());
+  EXPECT_EQ(bytes, capacity);
+
+  ScheduleOutput dst;
+  ASSERT_TRUE(ScheduleOutputParser::DeserializeScheduleOutput(buffer.data(), &dst).OK());
+  EXPECT_EQ(dst.schedule_id, src.schedule_id);
+  EXPECT_EQ(dst.build_ahead_tokens, src.build_ahead_tokens);
+  EXPECT_TRUE(dst.build_ahead_dependencies.empty());
+  EXPECT_TRUE(dst.executor_running_reqs.empty());
 }
 
 TEST(ScheduleOutputTest, LaunchSnapshotsMambaKvCacheBlockId) {
@@ -541,10 +625,12 @@ TEST(ScheduleOutputTest, SerializePreferSnapshotOverLiveForwardingTokens) {
   const std::vector<int> snap_fwd = output.req_serialization_snapshots[req->req_id].forwarding_tokens;
   ASSERT_FALSE(snap_fwd.empty());
   EXPECT_EQ(snap_fwd.back(), 77);
+  EXPECT_EQ(output.req_serialization_snapshots[req->req_id].infer_stage, InferStage::kDecode);
 
   // 模拟后续 schedule 步污染 live 字段；本 output 序列化应仍读 launch 时刻快照
   req->forwarding_tokens.push_back(InferRequest::kFastPathPlaceholderTokenId);
   req->forwarding_tokens.push_back(99999);
+  req->infer_stage = InferStage::kContext;
 
   EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(&output).OK());
 
@@ -560,6 +646,7 @@ TEST(ScheduleOutputTest, SerializePreferSnapshotOverLiveForwardingTokens) {
   ASSERT_EQ(dst.executor_running_reqs.size(), 1u);
   EXPECT_EQ(dst.executor_running_reqs[0]->forwarding_tokens, snap_fwd);
   EXPECT_NE(dst.executor_running_reqs[0]->forwarding_tokens.back(), InferRequest::kFastPathPlaceholderTokenId);
+  EXPECT_EQ(dst.executor_running_reqs[0]->infer_stage, InferStage::kDecode);
 }
 
 TEST(ScheduleOutputTest, SplitFuseIsLastPrefillStepPrefersSnapshotOverLive) {

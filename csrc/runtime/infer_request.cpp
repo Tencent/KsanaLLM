@@ -248,6 +248,7 @@ void InferRequest::ResetPrefillingTokens() {
   step = 0;
   suggested_draft_num = 0;
   prefix_cache_len = 0;
+  next_eligible_schedule_step_ = 0;
   remaining_workload_.Reset();
   remaining_workload_.prefill_token_num = prefilling_tokens_.size();
 
@@ -305,7 +306,9 @@ void InferRequest::SetPlanningTask() {
 void InferRequest::RetireChunkedReqs() {
   KLLM_CHECK_WITH_INFO(inflight_count_ > 0 && IsSplitPrefillStep(),
                        "RetireChunkedReqs precondition violated" + ScheduleStateToStr());
-  KLLM_CHECK(generated_tokens.empty());
+  // A previously retired middle chunk may already have staged its result;
+  // the existing skip count still owns that event.
+  KLLM_CHECK(generated_tokens.empty() || inflight_update_skip_count_ > 0);
   KLLM_CHECK(accepted_tokens.empty());
   KLLM_CHECK(draft_tokens.size() == 0);
 
@@ -345,6 +348,7 @@ bool InferRequest::UpdateAfterInflightTaskFinished() {
 
   // placeholder 回填后需清空 generated_tokens, 防止下次 LaunchPlanningTask 重复 append (见函数末尾).
   bool fast_path_placeholder_consumed = false;
+  size_t fast_path_placeholder_pos = 0;
 
   // If task is prefill task and not the last step, drop draft_tokens.
   // generated_tokens should be empty.
@@ -378,6 +382,7 @@ bool InferRequest::UpdateAfterInflightTaskFinished() {
       KLLM_CHECK_WITH_INFO(pos < forwarding_tokens.size(), "Placeholder pos out of range" + ScheduleStateToStr());
       forwarding_tokens[pos] = generated_tokens[0];
       fast_path_placeholder_consumed = true;
+      fast_path_placeholder_pos = pos;
     }
 
     // append new tokens to output_tokens
@@ -391,8 +396,9 @@ bool InferRequest::UpdateAfterInflightTaskFinished() {
     }
     output_mutex.unlock();
   }
-  // current token has kv_cache
-  kv_cached_token_num = forwarding_tokens.size();
+  // The replacement token is the query of the newer in-flight decode step;
+  // it becomes cached only after that step executes.
+  kv_cached_token_num = fast_path_placeholder_consumed ? fast_path_placeholder_pos : forwarding_tokens.size();
 
   // generated token and draft token are new workload to be processed
   remaining_workload_.generated_token_num = generated_tokens.size();
@@ -434,7 +440,7 @@ void InferRequest::ResetInflightTask() {
   // pending_placeholder_positions_ 在 UpdateAfterInflightTaskFinished 中随 oldest retire 一并 pop, 此处不处理.
 }
 
-void InferRequest::LaunchPlanningTask(bool use_placeholder_for_last_token) {
+void InferRequest::LaunchPlanningTask(bool use_placeholder_for_last_token, size_t schedule_id) {
   KLLM_CHECK_WITH_INFO(!planning_task_.IsEmpty(), "No planning_task" + ScheduleStateToStr());
   // inflight 容量由 BatchScheduler 的 max_depth 约束 (slow=1, fast=2).
   // placeholder 仅当已有在飞 step: 其真实末位 token 尚未经 IPC 回到 Engine.
@@ -447,6 +453,7 @@ void InferRequest::LaunchPlanningTask(bool use_placeholder_for_last_token) {
   // 选取要写入的 inflight slot.
   ScheduleTask &new_inflight = inflight_tasks_[inflight_count_];
   new_inflight = planning_task_;
+  new_inflight.schedule_id = schedule_id;
   planning_task_.Reset();
   // pd_v2: when kv_from_remote == true the peer Prefill RDMA-wrote K/V
   // for the prompt and PdV2DecodeHook::OnPrefillComplete pre-populated
@@ -505,14 +512,12 @@ void InferRequest::LaunchPlanningTask(bool use_placeholder_for_last_token) {
       KLLM_CHECK_WITH_INFO(generated_tokens.size() <= 1,
                            "Fast path placeholder currently only supports kStepGenerateTokenNum=1, generated_tokens>1" +
                                ScheduleStateToStr());
-      if (generated_tokens.empty()) {
-        forwarding_tokens.push_back(kFastPathPlaceholderTokenId);
-        pending_placeholder_positions_.push_back(forwarding_tokens.size() - 1);
-        effective_generated_num = 1;  // workload 按 1 个 generated token 计
-      } else {
-        // 防御: 已有真实 token 时优先使用 (正常 fast path 流水线不应走到此分支).
-        forwarding_tokens.insert(forwarding_tokens.end(), generated_tokens.begin(), generated_tokens.end());
-      }
+      // The older in-flight step owns this token. Even if its host callback
+      // has staged the result, EDS must apply that event before Engine state
+      // consumes it; keep this launch as a placeholder unconditionally.
+      forwarding_tokens.push_back(kFastPathPlaceholderTokenId);
+      pending_placeholder_positions_.push_back(forwarding_tokens.size() - 1);
+      effective_generated_num = 1;
     } else {
       forwarding_tokens.insert(forwarding_tokens.end(), generated_tokens.begin(), generated_tokens.end());
     }
@@ -549,6 +554,7 @@ std::string InferRequest::ScheduleStateToStr() const {
      << ", planning_task_=" << planning_task_.workload.ToString()
      << ", remaining_workload_=" << remaining_workload_.ToString()
      << ", planning_workload_= " << planning_workload_.ToString()
+     << ", next_eligible_schedule_step=" << next_eligible_schedule_step_
      << ", forwarding_tokens.size=" << forwarding_tokens.size() << ", generated_tokens=" << Vector2Str(generated_tokens)
      << ", accepted_tokens=" << Vector2Str(accepted_tokens)
      << ", draft_tokens=" << Vector2Str(draft_tokens.GetDraftTokens())

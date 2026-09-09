@@ -8,6 +8,7 @@
 #include <limits>
 #include <sstream>
 #include <vector>
+#include "runtime/forward_request.h"
 #include "runtime/infer_stage.h"
 #include "utils/memory_utils.h"
 #include "utils/request.h"
@@ -136,7 +137,8 @@ std::vector<int> ExecutorInferRequest::GetKVOccupiedDevices() {
   return kv_occupied_devices;
 }
 
-SamplingRequest *ExecutorInferRequest::GetSamplingRequest(bool enable_main_layers_sampler) {
+SamplingRequest *ExecutorInferRequest::GetSamplingRequest(bool enable_main_layers_sampler,
+                                                          ForwardRequest *frozen_forward_req) {
   if (sampling_request_ == nullptr) {
     sampling_request_ = std::make_unique<SamplingRequest>();
 
@@ -159,9 +161,28 @@ SamplingRequest *ExecutorInferRequest::GetSamplingRequest(bool enable_main_layer
   // Always update dynamic fields that change per sampling pass.
   sampling_request_->sampling_result_tokens->clear();
   sampling_request_->logits_buf = model_instance ? model_instance->GetLogitsPtr() : nullptr;
-  sampling_request_->logits_offset = logits_offset;
-  sampling_request_->sampling_token_num = sampling_token_num;
-  sampling_request_->last_step_token_num = last_step_token_num;
+  if (frozen_forward_req != nullptr) {
+    for (int &token : *frozen_forward_req->forwarding_tokens) {
+      if (token == kFastPathPlaceholderTokenId) {
+        KLLM_CHECK(!generated_tokens.empty());
+        token = generated_tokens.back();
+      }
+    }
+    sampling_request_->logits_custom_length = frozen_forward_req->logits_custom_length;
+    sampling_request_->forwarding_tokens = frozen_forward_req->forwarding_tokens.get();
+    sampling_request_->response = frozen_forward_req->response;
+    sampling_request_->request_target = frozen_forward_req->request_target;
+    sampling_request_->logits_offset = frozen_forward_req->logits_offset;
+    sampling_request_->sampling_token_num = frozen_forward_req->sampling_token_num;
+    sampling_request_->last_step_token_num = frozen_forward_req->last_step_token_num;
+  } else {
+    sampling_request_->logits_custom_length = logits_custom_length;
+    sampling_request_->forwarding_tokens = &forwarding_tokens;
+    sampling_request_->response = &response;
+    sampling_request_->logits_offset = logits_offset;
+    sampling_request_->sampling_token_num = sampling_token_num;
+    sampling_request_->last_step_token_num = last_step_token_num;
+  }
   sampling_request_->enable_mtp_sampler = !enable_main_layers_sampler;
   if (sampling_request_->sampling_config->num_beams > 1) {
     sampling_request_->sampling_config->logprobs_num =

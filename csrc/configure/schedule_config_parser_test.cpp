@@ -227,7 +227,9 @@ class ScheduleConfigParserTest : public ::testing::Test {
   }
 
   // 生成含 enable_executor_build_ahead / enable_async 的临时 YAML（fast-path 开关解析单测用）。
-  std::string CreateTempYamlConfigWithExecutorBuildAhead(bool enable_executor_build_ahead, bool enable_async = false) {
+  std::string CreateTempYamlConfigWithExecutorBuildAhead(bool enable_executor_build_ahead, bool enable_async = false,
+                                                         size_t max_pp_batch_num = 0,
+                                                         SchedulerType scheduler_type = SchedulerType::DEFAULT) {
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
     std::filesystem::path temp_file_path = temp_dir / filename;
@@ -254,7 +256,13 @@ class ScheduleConfigParserTest : public ::testing::Test {
     file << "    max_token_len: 4096\n";
     file << "    max_step_tokens: 4096\n";
     file << "    max_batch_size: 32\n";
+    if (scheduler_type != SchedulerType::DEFAULT) {
+      file << "    scheduler_type: " << static_cast<int>(scheduler_type) << "\n";
+    }
     file << "    enable_executor_build_ahead: " << (enable_executor_build_ahead ? "true" : "false") << "\n";
+    if (max_pp_batch_num > 0) {
+      file << "    max_pp_batch_num: " << max_pp_batch_num << "\n";
+    }
     if (enable_async) {
       file << "    enable_async: true\n";
     }
@@ -2144,6 +2152,90 @@ TEST_F(ScheduleConfigParserTest, ExecutorBuildAheadYamlPropagatesToRuntimeConfig
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
   EXPECT_TRUE(runtime_config.enable_executor_build_ahead);
   EXPECT_TRUE(runtime_config.enable_async);
+}
+
+TEST_F(ScheduleConfigParserTest, EventDrivenPpBatchNumIsDerivedFromPipelineSizeAndBuildAhead) {
+  for (size_t pipeline_stage_count : {1u, 2u, 4u}) {
+    for (bool enable_build_ahead : {false, true}) {
+      parser_->Reset();
+      const std::string yaml_path = CreateTempYamlConfigWithExecutorBuildAhead(
+          enable_build_ahead, /*enable_async=*/false, /*max_pp_batch_num=*/0, SchedulerType::EVENT_DRIVEN);
+      ASSERT_FALSE(yaml_path.empty());
+
+      YamlReader yaml_reader;
+      ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+      auto model_config = MakeDenseModelConfig();
+      model_config->num_key_value_heads = 1;
+      model_config->max_training_seq_len = 4096;
+      ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+
+      PipelineConfig pipeline_config{};
+      pipeline_config.world_size = pipeline_stage_count;
+      parser_->SetPipelineConfig(pipeline_config);
+
+      const size_t expected_max_pp_batch_num =
+          pipeline_stage_count + static_cast<size_t>(enable_build_ahead);
+      BatchSchedulerConfig batch_config;
+      ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
+      EXPECT_EQ(batch_config.max_pp_batch_num, expected_max_pp_batch_num);
+      EXPECT_FALSE(batch_config.max_pp_batch_num_explicitly_set);
+      RuntimeConfig runtime_config;
+      ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+      EXPECT_EQ(runtime_config.max_pp_batch_num, expected_max_pp_batch_num);
+    }
+  }
+}
+
+TEST_F(ScheduleConfigParserTest, DefaultSchedulerKeepsLegacyPpBatchNumWhenUnset) {
+  const std::string yaml_path = CreateTempYamlConfigWithExecutorBuildAhead(
+      /*enable_executor_build_ahead=*/true, /*enable_async=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+
+  PipelineConfig pipeline_config{};
+  pipeline_config.world_size = 4;
+  parser_->SetPipelineConfig(pipeline_config);
+
+  BatchSchedulerConfig batch_config;
+  ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
+  EXPECT_EQ(batch_config.scheduler_type, SchedulerType::DEFAULT);
+  EXPECT_EQ(batch_config.max_pp_batch_num, 1u);
+  EXPECT_FALSE(batch_config.max_pp_batch_num_explicitly_set);
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_EQ(runtime_config.max_pp_batch_num, 1u);
+}
+
+TEST_F(ScheduleConfigParserTest, ExplicitPpBatchNumOverridesAutomaticDerivation) {
+  const std::string yaml_path = CreateTempYamlConfigWithExecutorBuildAhead(
+      /*enable_executor_build_ahead=*/true, /*enable_async=*/false, /*max_pp_batch_num=*/2,
+      SchedulerType::EVENT_DRIVEN);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+
+  PipelineConfig pipeline_config{};
+  pipeline_config.world_size = 4;
+  parser_->SetPipelineConfig(pipeline_config);
+
+  BatchSchedulerConfig batch_config;
+  ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
+  EXPECT_EQ(batch_config.max_pp_batch_num, 2u);
+  EXPECT_TRUE(batch_config.max_pp_batch_num_explicitly_set);
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_EQ(runtime_config.max_pp_batch_num, 2u);
 }
 
 // --- PdV2RuntimeConfig tests ---

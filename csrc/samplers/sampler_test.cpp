@@ -21,6 +21,7 @@ class SamplerTest : public testing::Test {
     std::vector<float> GetHostTemperatures() const { return host_temperatures_; }
     std::vector<float> GetNorepeatNgrams() const { return norepeat_ngrams_; }
     std::vector<float> GetInvRepeatPenalty() const { return repetition_penalties_; }
+    size_t GetSamplingCapacity() const { return host_temperatures_.size(); }
   };
 
  protected:
@@ -210,6 +211,15 @@ TEST_F(SamplerTest, ArgMaxSamplerTest) {
   sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream());
   EXPECT_EQ(1, (*sample_req.sampling_result_tokens).size());
   EXPECT_EQ(6, (*sample_req.sampling_result_tokens).back());
+
+  sample_req.sampling_result_tokens->clear();
+  SetLogitsBuf(logits_buf_cpu);
+  std::vector<std::vector<float>> probs_output;
+  sampler_->LaunchSampling(sample_reqs, context_->device->GetPrimaryComputeStream(), probs_output);
+  EXPECT_TRUE(sample_req.sampling_result_tokens->empty());
+  sampler_->FinalizeSampling(sample_reqs, probs_output);
+  EXPECT_EQ(1, sample_req.sampling_result_tokens->size());
+  EXPECT_EQ(6, sample_req.sampling_result_tokens->back());
 }
 
 TEST_F(SamplerTest, ArgMaxEqualSamplerTest) {
@@ -252,6 +262,22 @@ TEST_F(SamplerTest, TemperatureAutoVerifyTest) {
 
   std::vector<float> temperature_cpu = sampler_->GetHostTemperatures();
   EXPECT_NEAR(1.0f, temperature_cpu[0], 1e-6);
+}
+
+TEST_F(SamplerTest, PrepareDeviceLogitsRejectsRangePastCapacity) {
+  SamplingRequest sample_req = GetSamlingRequest();
+  const size_t capacity = sampler_->GetSamplingCapacity();
+  ASSERT_GT(capacity, 0u);
+  sample_req.logits_offset = capacity - 1;
+  sample_req.sampling_token_num = 2;
+  std::vector<SamplingRequest> sample_reqs = {sample_req};
+
+  float *device_logits = nullptr;
+  SamplingDeviceParameter sampling_device_parameter;
+  const Status status = sampler_->PrepareDeviceLogitsAndParameter(sample_reqs, sampling_device_parameter, device_logits,
+                                                                  context_->device->GetPrimaryComputeStream());
+
+  EXPECT_EQ(status.GetCode(), RET_SEGMENT_FAULT);
 }
 
 TEST_F(SamplerTest, LogitsTargetGatherAllTest) {

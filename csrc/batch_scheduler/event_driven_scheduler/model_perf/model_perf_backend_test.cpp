@@ -60,7 +60,7 @@ class MockCacheManager : public CacheManagerInterface {
               (int64_t, const std::vector<int>&, int, std::vector<FlexibleCachedCopyTask>&, size_t&), (override));
   MOCK_METHOD(Status, UpdateRequestTokens,
               (int64_t, const std::vector<int>&, size_t, std::vector<int>&, bool&, std::vector<int>&,
-               std::vector<size_t>&),
+               std::vector<size_t>&, bool),
               (override));
   MOCK_METHOD(Status, DropUnbackedSwaBlocks, (int64_t, size_t, std::vector<int>&, std::vector<size_t>&), (override));
   MOCK_METHOD(void, BeginSwaPutHold, (int64_t), (override));
@@ -168,8 +168,8 @@ void SetupDefaultCacheManagerMock(MockCacheManager& mock_cm) {
   ON_CALL(mock_cm, GetRequestStepBlockNumber(testing::_, testing::_, testing::_)).WillByDefault(testing::Return(1));
   ON_CALL(mock_cm, AllocateRequestBlocks(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
       .WillByDefault(testing::Return(Status()));
-  ON_CALL(mock_cm,
-          UpdateRequestTokens(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+  ON_CALL(mock_cm, UpdateRequestTokens(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_,
+                                       testing::_, testing::_))
       .WillByDefault(testing::Return(Status()));
 }
 
@@ -450,9 +450,13 @@ TEST_F(ModelPerfBackendTest, ScheduleFirstRoundAllocatesKvAndAddsRunningReq) {
   backend.needs_reset_ = false;
   backend.perf_req_states_[req->req_id] = PerfReqState{16, 32, 0, false, 0, {}, {}};
 
+  auto unused_batch = std::make_shared<PlanningBatch>();
+  unused_batch->dp_batches.resize(1);
   auto planning_batch = std::make_shared<PlanningBatch>();
   planning_batch->dp_batches.resize(1);
-  std::vector<std::shared_ptr<PlanningBatch>> planning_batches = {planning_batch};
+  std::vector<std::shared_ptr<PlanningBatch>> planning_batches = {unused_batch, planning_batch};
+  schedule_context_.SetCurrentMultiBatchId(1);
+  schedule_context_.SetScheduleStateRowIndex(0);
   std::vector<ScheduleBackendEvent> events;
 
   backend.Schedule(schedule_context_, planning_batches, events);

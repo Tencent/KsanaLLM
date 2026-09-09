@@ -15,6 +15,10 @@ Status SamplingOutputParser::SerializeSamplingOutput(const SamplingOutput* sampl
   SerializeInit(*bytes);
   // schedule_id
   SerializePod<size_t>(sampling_output->schedule_id, ptr, *bytes);
+  SerializeVector<std::pair<int64_t, int>>(sampling_output->build_ahead_tokens, ptr, *bytes);
+  if (!sampling_output->build_ahead_tokens.empty()) {
+    return Status();
+  }
 
   // sampling_result
   // NOTE: each entry is a GenerationResult encoded via SerializeToVector (five
@@ -92,6 +96,15 @@ Status SamplingOutputParser::DeserializeSamplingOutput(const void* ptr, Sampling
 
   // schedule_id
   sampling_output->schedule_id = DeserializePod<size_t>(ptr, offset);
+  DeserializeVector<std::pair<int64_t, int>>(sampling_output->build_ahead_tokens, ptr, offset);
+  if (!sampling_output->build_ahead_tokens.empty()) {
+    sampling_output->sampling_result.clear();
+    sampling_output->target_responses.clear();
+    sampling_output->target_logprobs.clear();
+    sampling_output->has_profile_metrics = false;
+    sampling_output->profile_metrics = ProfileMetrics{};
+    return Status();
+  }
 
   // sampling_result
   sampling_output->sampling_result.clear();
@@ -161,6 +174,9 @@ Status SamplingOutputParser::DeserializeSamplingOutput(const void* ptr, Sampling
 }
 
 size_t SamplingOutputParser::GetSerializedSize(const SamplingOutput* sampling_output) {
+  if (!sampling_output->build_ahead_tokens.empty()) {
+    return 2 * sizeof(size_t) + sampling_output->build_ahead_tokens.size() * sizeof(std::pair<int64_t, int>);
+  }
   // Use a large enough memory temporarily, change to really size layer.
   return 64 * 1024 * 1024;
 }

@@ -20,6 +20,7 @@
 #include "configure/environment.h"
 #include "configure/schedule_config_parser.h"
 #include "profiler/reporter.h"
+#include "runtime/fast_path_controller.h"
 #include "runtime/schedule_output.h"
 #include "runtime/speculative/common/spec_scheduling_info.h"
 #include "runtime/speculative/common/speculative_resource_profile.h"
@@ -126,21 +127,26 @@ void ContinuousBatchingBackend::UpdateWithGenerationResult(size_t multi_batch_id
     for (const auto& req : generation_output.reqs[dp_idx]) {
       // req should never be nullptr here; otherwise the state machine is broken.
       KLLM_CHECK(req != nullptr);
-
-      // If request is already stopped, do nothing.
-      if (req->IsStopped()) {
+      req->FinishGenerationResult();
+      if (req->IsStopped() || req->finished) {
+        req->generated_tokens.clear();
+        req->accepted_tokens.clear();
+        req->draft_tokens.clear();
+        if (req->HasInflightTask()) {
+          req->ResetInflightTask();
+        }
         continue;
       }
 
       KLLM_LOG_SCHEDULER << "Processing generation result for req_id=" << req->req_id << " dp_idx=" << dp_idx
                          << ", generated_tokens=" << Vector2Str(req->generated_tokens);
 
-      // For non-stopped requests, inflight task must exist here; otherwise the state machine is broken.
-      // We must call ResetInflightTask() BEFORE handling the abort branch — otherwise HasInflightTask()
-      // stays true and ProcessDelayedBackendEvents skips the queued kStopRequest event
-      // forever, leaving aborted reqs running with KV blocks held.
-      KLLM_CHECK(req->HasInflightTask());
-      req->UpdateAfterInflightTaskFinished();
+      const bool already_eos = req->IsEosGenerated();
+      if (!req->UpdateAfterInflightTaskFinished()) {
+        req->flexible_cached_copy_tasks.clear();
+        continue;
+      }
+      // Reset before abort handling so delayed stop processing can proceed.
       req->ResetInflightTask();
       req->flexible_cached_copy_tasks.clear();
 
@@ -162,10 +168,15 @@ void ContinuousBatchingBackend::UpdateWithGenerationResult(size_t multi_batch_id
         continue;
       }
 
+      if (already_eos) {
+        continue;
+      }
+
       bool block_merged = false;
+      const bool defer_merged_block_recycle = req->HasInflightTask();
       const Status update_status = cache_manager->UpdateRequestTokens(
           req->req_id, req->forwarding_tokens, req->kv_cached_token_num, req->kv_cache_blocks, block_merged,
-          req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets);
+          req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets, defer_merged_block_recycle);
       if (!update_status.OK()) {
         KLLM_LOG_SCHEDULER << "UpdateRequestTokens failed for req_id=" << req->req_id << ", dp_idx=" << dp_idx
                            << ", status=" << update_status.GetMessage()
@@ -242,7 +253,7 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
   for (const WorkloadQuota& quota : dp_scheduling_order) {
     const size_t dp_idx = quota.dp_idx;
     KLLM_CHECK(dp_idx < planning_batch.dp_batches.size());
-    const DpScheduleState& dp_state = context.GetDpScheduleState(context.GetCurrentMultiBatchId(), dp_idx);
+    const DpScheduleState& dp_state = context.GetDpScheduleState(context.GetScheduleStateRowIndex(), dp_idx);
     auto& dp_batch = planning_batch.dp_batches[dp_idx];
     auto& cache_manager = context.GetDpCacheManager(dp_idx);
 
@@ -290,6 +301,46 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
       }
       if (req->HasPlanningTask()) {
         continue;
+      }
+      if (req->GetNextEligibleScheduleStep() > context.GetScheduleStep()) {
+        continue;
+      }
+      if (req->pd_v2.awaiting_prefill) {
+        continue;
+      }
+      if (req->HasInflightTask()) {
+        // A second inflight step is valid only while the first step still has
+        // no materialized result and the fast-path handoff can bridge their
+        // token dependency.
+        const bool predecessor_result_is_pending = req->HasPendingGenerationResult();
+        const bool predecessor_token_is_materialized = !req->generated_tokens.empty();
+        const bool token_handoff_is_disabled = !FastPathController::GetInstance().IsEnabledAtStartup();
+        const bool inflight_capacity_is_exhausted =
+            !req->HasInflightCapacity(InferRequest::kMaxInflightDepth);
+        const bool cannot_build_ahead = predecessor_result_is_pending || predecessor_token_is_materialized ||
+                                        token_handoff_is_disabled || inflight_capacity_is_exhausted;
+        if (cannot_build_ahead) {
+          continue;
+        }
+        // Do not build-ahead a step that depends on a soon-to-finish inflight
+        // step. When that step hits max_new_tokens / max_token_len, head may
+        // wait forever for a handoff token that is never published (PP>1
+        // deadlock under long decode, e.g. sharegpt max_tokens=4096).
+        const size_t generated_num = req->output_tokens.size() > req->input_tokens.size()
+                                         ? req->output_tokens.size() - req->input_tokens.size()
+                                         : 0;
+        const bool has_generation_limit = req->sampling_config.max_new_tokens > 0;
+        const bool would_reach_generation_limit =
+            generated_num + req->GetInflightCount() >=
+            static_cast<size_t>(req->sampling_config.max_new_tokens);
+        if (has_generation_limit && would_reach_generation_limit) {
+          continue;
+        }
+        const bool would_reach_sequence_limit =
+            req->output_tokens.size() + req->GetInflightCount() >= batch_scheduler_config_.max_token_len;
+        if (would_reach_sequence_limit) {
+          continue;
+        }
       }
 
       EstimateRequestPlanningWorkload(req, GetAggregatedSchedulingInfo().workload_multiplier);
@@ -351,8 +402,9 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
     // Decode candidates existed but none were scheduled: block Prefill on this DP for
     // the rest of this Schedule() (Apply may free KV later; next PP / retry can proceed).
     blocked_prefill_dps.insert(dp_idx);
-    const DpScheduleState& dp_state = context.GetDpScheduleState(context.GetCurrentMultiBatchId(), dp_idx);
-    DpScheduleOpsInPlan& in_plan_ops = context.GetMutableInPlanScheduleOps(context.GetCurrentMultiBatchId(), dp_idx);
+    const size_t schedule_state_row_index = context.GetScheduleStateRowIndex();
+    const DpScheduleState& dp_state = context.GetDpScheduleState(schedule_state_row_index, dp_idx);
+    DpScheduleOpsInPlan& in_plan_ops = context.GetMutableInPlanScheduleOps(schedule_state_row_index, dp_idx);
     auto& dp_batch = planning_batch.dp_batches[dp_idx];
     if (dp_batch.running_reqs.size() != 0 || !in_plan_ops.stop_req_ids.empty() ||
         !in_plan_ops.recompute_req_ids.empty()) {
@@ -435,7 +487,7 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
                          << ", multi_batch_id=" << context.GetCurrentMultiBatchId();
       continue;
     }
-    const DpScheduleState& dp_state = context.GetDpScheduleState(context.GetCurrentMultiBatchId(), dp_idx);
+    const DpScheduleState& dp_state = context.GetDpScheduleState(context.GetScheduleStateRowIndex(), dp_idx);
 
     auto& dp_batch = planning_batch.dp_batches[dp_idx];
     auto& cache_manager = context.GetDpCacheManager(dp_idx);
@@ -478,6 +530,12 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
         continue;
       }
       if (req->HasPlanningTask()) {
+        continue;
+      }
+      if (req->GetNextEligibleScheduleStep() > context.GetScheduleStep()) {
+        continue;
+      }
+      if (req->HasInflightTask() || req->pd_v2.awaiting_prefill) {
         continue;
       }
 
@@ -636,8 +694,9 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
     if (!agg.has_schedulable_req || agg.has_scheduled_req) {
       continue;
     }
-    const DpScheduleState& dp_state = context.GetDpScheduleState(context.GetCurrentMultiBatchId(), dp_idx);
-    DpScheduleOpsInPlan& in_plan_ops = context.GetMutableInPlanScheduleOps(context.GetCurrentMultiBatchId(), dp_idx);
+    const size_t schedule_state_row_index = context.GetScheduleStateRowIndex();
+    const DpScheduleState& dp_state = context.GetDpScheduleState(schedule_state_row_index, dp_idx);
+    DpScheduleOpsInPlan& in_plan_ops = context.GetMutableInPlanScheduleOps(schedule_state_row_index, dp_idx);
     auto& dp_batch = planning_batch.dp_batches[dp_idx];
     if (dp_batch.running_reqs.size() != 0 || !dp_state.decoding_reqs.empty() || !in_plan_ops.stop_req_ids.empty() ||
         !in_plan_ops.recompute_req_ids.empty()) {
@@ -700,8 +759,9 @@ void ContinuousBatchingBackend::ScanAbortedPreprocessingReqs(const ScheduleConte
                                                              std::vector<ScheduleBackendEvent>& events,
                                                              std::unordered_set<uint64_t>& emitted_event_keys) {
   for (size_t dp_idx = 0; dp_idx < planning_batch.dp_batches.size(); ++dp_idx) {
-    const DpScheduleState& dp_state = context.GetDpScheduleState(context.GetCurrentMultiBatchId(), dp_idx);
-    DpScheduleOpsInPlan& in_plan_ops = context.GetMutableInPlanScheduleOps(context.GetCurrentMultiBatchId(), dp_idx);
+    const size_t schedule_state_row_index = context.GetScheduleStateRowIndex();
+    const DpScheduleState& dp_state = context.GetDpScheduleState(schedule_state_row_index, dp_idx);
+    DpScheduleOpsInPlan& in_plan_ops = context.GetMutableInPlanScheduleOps(schedule_state_row_index, dp_idx);
     for (const auto& req_kv : dp_state.preprocessing_reqs) {
       const std::shared_ptr<InferRequest>& req = req_kv.second;
       if (req == nullptr || req->IsStopped() || !req->aborted) {

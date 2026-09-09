@@ -39,20 +39,17 @@ InferenceSupervisor::InferenceSupervisor(const std::string &config_file, bool is
 
   STATUS_CHECK_FAILURE(env_->ParseConfig(config_file_, "", "config.json", json_model_override_args));
 
+  PipelineConfig pipeline_config;
+  STATUS_CHECK_FAILURE(env_->GetPipelineConfig(pipeline_config));
+  pipeline_config.SetDistributeRelatedConfig();
+  env_->SetPipelineConfig(pipeline_config);
+
   RuntimeConfig runtime_config;
   STATUS_CHECK_FAILURE(env_->GetRuntimeConfig(runtime_config));
 
   // get batch schedule config;
   BatchSchedulerConfig batch_scheduler_config;
   STATUS_CHECK_FAILURE(env_->GetBatchSchedulerConfig(batch_scheduler_config));
-
-  PipelineConfig pipeline_config;
-  Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config);
-  bool is_chief = pipeline_config.world_size == 1 || pipeline_config.node_rank == 0;
-  if (!is_chief) {
-    batch_scheduler_config.max_pp_batch_num = 1;
-    env_->SetBatchSchedulerConfig(batch_scheduler_config);
-  }
 
   size_t tp_size = runtime_config.parallel_basic_config.tensor_parallel_size;
   size_t adp_size = runtime_config.parallel_basic_config.attn_data_parallel_size;

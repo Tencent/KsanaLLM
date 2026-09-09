@@ -23,8 +23,9 @@ class EventDrivenSchedulerTest : public BaseSchedulerTest {
  protected:
   void InitScheduleProcessor() override {
     const size_t attn_dp_size = 1;
-    auto event_driven_schedule_processor =
-        std::make_shared<EventDrivenScheduleProcessor>(attn_dp_size, batch_scheduler_config_.max_pp_batch_num);
+    auto event_driven_schedule_processor = std::make_shared<EventDrivenScheduleProcessor>(
+        attn_dp_size, /*pipeline_stage_count=*/1, batch_scheduler_config_.max_pp_batch_num,
+        batch_scheduler_config_.enable_executor_build_ahead);
 
     event_driven_schedule_processor->SetScheduleBackend(
         std::make_shared<ContinuousBatchingBackend>(batch_scheduler_config_));

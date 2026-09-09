@@ -92,6 +92,9 @@ struct PrefixCachedRequest {
   // EndSwaPutHold). Still drained on EndSwaPutHold for compatibility.
   std::vector<size_t> swa_put_held_fa_block_ids;
 
+  // Merge sources still referenced by the metadata of one already-issued successor batch.
+  std::vector<PrefixCachedBlock*> deferred_recycle_blocks;
+
   // Whether the request is in remote_loading state.
   // Set to true after GetRequestPrefixBlockNumber(need_align_swa=false).
   // Set to false after ConfirmRemoteCacheLoadingResult.
@@ -199,7 +202,8 @@ class PrefixCacheManager : public CacheManagerInterface,
   // This method will update request memory blocks if the origin block is merged and set block_merged as true.
   Status UpdateRequestTokens(int64_t req_id, const std::vector<int>& kvcached_token_ids,
                              size_t shareable_kvcache_token_num, std::vector<int>& req_block_ids, bool& block_merged,
-                             std::vector<int>& swa_req_block_ids, std::vector<size_t>& swa_block_idx_offsets) override;
+                             std::vector<int>& swa_req_block_ids, std::vector<size_t>& swa_block_idx_offsets,
+                             bool defer_merged_block_recycle = false) override;
 
   // Release SWA blocks bound to FA block indices below keep_start_block_idx.
   // See CacheManagerInterface::DropUnbackedSwaBlocks for the full contract.
@@ -318,7 +322,10 @@ class PrefixCacheManager : public CacheManagerInterface,
 
   // Append specific filled block to the tree.
   Status AppendFilledCachedBlock(PrefixCachedRequest* cached_request, size_t block_index,
-                                 PrefixCachedBlock* cached_block, std::vector<int>& req_block_ids, bool& block_merged);
+                                 PrefixCachedBlock* cached_block, std::vector<int>& req_block_ids, bool& block_merged,
+                                 bool defer_merged_block_recycle);
+
+  void RecycleDeferredBlocks(PrefixCachedRequest* cached_request);
 
   // Merge specific filled block to another.
   Status MergeFilledCachedBlocks(PrefixCachedRequest* cached_request, size_t block_index,

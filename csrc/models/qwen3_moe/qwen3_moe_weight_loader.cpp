@@ -404,9 +404,12 @@ Status Qwen3MoeWeightLoader::PostProcessModelWeights(std::unordered_map<std::str
     registry["experts_proj"].Run<Status>(dev_weights_map, experts_proj_name, dev_rank);
   }
 
-  // 3. lm_head weights
-  const std::string lm_head_name = "lm_head.";
-  registry["lm_head"].Run<Status>(dev_weights_map, lm_head_name, dev_rank);
+  // 3. lm_head weights. Only the tail PP stage owns lm_head.weight; other
+  // stages filtered it out in FilterWeightNames.
+  if (context_->global->IsStandalone() || context_->global->IsDistributedLastWorker()) {
+    const std::string lm_head_name = "lm_head.";
+    registry["lm_head"].Run<Status>(dev_weights_map, lm_head_name, dev_rank);
+  }
 
   // FP8 checkpoints store non-quantized weights (e.g. mlp.gate, embed, norm) as FP32; cast them to
   // weight_data_type so downstream matmul/layer layers see BF16. No-op for non-quant (BF16) checkpoints
