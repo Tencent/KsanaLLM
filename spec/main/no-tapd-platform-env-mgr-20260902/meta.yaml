@@ -1,0 +1,112 @@
+skill_version: "0.4.1"
+status: done
+complexity: L
+work_type: feature
+
+subdomain: main
+cross_subdomains: [scheduler]
+
+source:
+  type: tapd
+  id: 37839989
+  url: "https://tapd.woa.com/tapd_fe/70131059/story/detail/1070131059137839989"
+  workspace_id: 70131059
+  fetch_status: n/a
+  upload_status: ok
+
+tapd_sync:
+  last_synced: "2026-09-02T09:48:57Z"
+  action: update
+  entry_type: stories
+  entry_id: 37839989
+  workspace_id: 70131059
+  fields: [description]
+  artifact: change-plan
+  skipped: null
+
+execution_env:
+  coding:
+    agent: "codebuddy"
+    last_active: "2026-09-02T17:20:00+08:00"
+  container:
+    agent: ""
+    last_run: null
+
+models:
+  review: opus
+
+handoff:
+  pending: false
+  manifest: 2-handoff-manifest.json
+  produced_at: "2026-09-02T17:53:00+08:00"
+  produced_by_commit: "c2f9d7fe6a967bb4230321c30fc6f5a4d0cbae73"
+  consumed_at: "2026-09-03T10:46:00+08:00"
+  consumed_by_commit: "3b891f9ee6b7d383cec71ba1a040e1d41ec47c79"
+
+verify_attempts: 0
+max_retries: 3
+
+artifacts:
+  clarification:
+    produced_at: "2026-09-02T17:20:00+08:00"
+    stale: false
+    revision: 1
+    produced_by_env: coding
+  context-snapshot:
+    produced_at: "2026-09-02T17:20:00+08:00"
+    stale: false
+    revision: 1
+    produced_by_env: coding
+    updated_by_stages: [clarify]
+  change-plan:
+    produced_at: "2026-09-02T17:38:00+08:00"
+    stale: false
+    revision: 1
+    produced_by_env: coding
+  coding-snapshot:
+    produced_at: "2026-09-02T17:53:00+08:00"
+    stale: false
+    revision: 1
+    produced_by_env: coding
+  verify-report:
+    compile:
+      produced_at: null
+      stale: false
+      revision: 0
+      produced_by_env: n/a
+      result: n/a
+    unit:
+      produced_at: null
+      stale: false
+      revision: 0
+      produced_by_env: n/a
+      result: n/a
+    integration:
+      produced_at: null
+      stale: false
+      revision: 0
+      produced_by_env: n/a
+      result: not_run
+  reviews:
+    - produced_at: "2026-09-02T18:10:00+08:00"
+      stale: false
+      revision: 1
+      filename: "4-reviews/20260902-1810-go_only.md"
+      mode: go_only
+      model: opus
+
+knowledge_base_feedback:
+  status: done
+  proposal_count: 2
+  applied_at: "2026-09-03T10:46:00+08:00"
+
+status_history:
+  - {status: draft, at: "2026-09-02T17:20:00+08:00", by: /ai-clarify, env: coding, reason: ""}
+  - {status: designing, at: "2026-09-02T17:38:00+08:00", by: /ai-design, env: coding, reason: "change-plan produced"}
+  - {status: pending_verification, at: "2026-09-02T17:53:00+08:00", by: /ai-go, env: coding, reason: "coding-snapshot + handoff-manifest produced"}
+  - {status: done, at: "2026-09-03T10:46:00+08:00", by: /ai-reflect, env: coding, reason: "人工审核通过+单测补全，跳过 ai-verify/ai-review verify_informed，直接收尾；ai_docs 更新 2 条已写入"}
+
+skipped_phases: []
+paused_from: null
+blocked_reason: null
+blocked_at: null

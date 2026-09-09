@@ -14,6 +14,7 @@
 #include "fmt/core.h"
 #include "gflags/gflags.h"
 
+#include "configure/env_setup.h"
 #include "configure/environment.h"
 #include "runtime/speculative/common/speculative_resource_profile.h"
 #include "utils/memory_utils.h"
@@ -173,7 +174,7 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
   runtime_config_.enable_full_shared_expert =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_full_shared_expert", false);
   runtime_config_.enable_fast_xbfp16_attn =
-      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_fast_xbfp16_attn", false);
+      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_fast_xbfp16_attn", true);
   runtime_config_.enable_cuda_graph =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_cuda_graph", false);
   ParseKunlunFastBfp16Fc(yaml_reader);
@@ -183,6 +184,7 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
       runtime_config_.cuda_graph_bs.push_back(item.as<int>());
     }
   }
+
   if (runtime_config_.parallel_basic_config.tensor_parallel_size == 0) {
     int device_size = -1;
     GetDeviceCount(&device_size);
@@ -518,8 +520,8 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
       yaml_reader.GetRootNode(), "setting.cache_manager.enable_non_contiguous_swa_mode", false);
   cache_manager_config_.enable_batch_shared = yaml_reader.GetScalar<bool>(
       yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_intra_batch_prefix_cache", false);
-  cache_manager_config_.kunlun_dummy_block_num = yaml_reader.GetScalar<size_t>(
-      yaml_reader.GetRootNode(), "setting.cache_manager.kunlun_dummy_block_num", 1);
+  cache_manager_config_.kunlun_dummy_block_num =
+      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.cache_manager.kunlun_dummy_block_num", 1);
   if (cache_manager_config_.kunlun_dummy_block_num == 0) {
     cache_manager_config_.kunlun_dummy_block_num = 1;
     KLLM_LOG_WARNING << "kunlun_dummy_block_num==0 非法（空列 pad ATB page 0），强制为 1";
@@ -790,7 +792,37 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
     runtime_config_.enable_cuda_graph = false;
     runtime_config_.cuda_graph_bs.clear();
   }
-  InjectXpuGraphRuntimeEnv();
+
+  // Inject platform-specific runtime environment variables (e.g., Kunlun XMLIR/XPUAPI/BKCL defaults).
+  // Controlled by setting.environment_variable_config.enabled (default true).
+  // When enabled: YAML overrides > platform defaults, shell export always wins (overwrite=0).
+  // When disabled: framework injects nothing; user must export all vars manually.
+  bool env_setup_enabled = yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(),
+                                                       "setting.environment_variable_config.enable_env_setup", true);
+  if (!env_setup_enabled) {
+    KLLM_LOG_WARNING << "[Env Setup] environment_variable_config.enable_env_setup=false; framework "
+                        "will NOT inject any env vars (YAML overrides and platform defaults "
+                        "are both skipped). Ensure all required env vars are exported manually.";
+  } else {
+    // Pass the full YamlReader to SetupRuntimeEnv; each platform's env_setup.cpp
+    // is responsible for extracting its own section from the YAML.
+    //
+    // Platform → YAML section mapping:
+    //   Kunlun  → setting.environment_variable_config.kunlun
+    //   NVIDIA  → setting.environment_variable_config.nvidia    (future, currently no-op)
+    //   Ascend  → setting.environment_variable_config.ascend    (future, currently no-op)
+    //   ZiXiao  → setting.environment_variable_config.zixiao    (future, currently no-op)
+    //
+    // The "common" section (setting.environment_variable_config.common) is
+    // consumed Python-side only (before `import torch`), not here.
+    //
+    // When adding a new platform, create configure/<platform>/env_setup.cpp
+    // and extract your section from the passed YamlReader. Do NOT parse
+    // other platforms' sections here.
+    //
+    // Priority: shell export > YAML config > platform defaults.
+    SetupRuntimeEnv(runtime_config_, model_config, yaml_reader);
+  }
 
   return Status();
 }
@@ -1701,25 +1733,6 @@ void ScheduleConfigParser::ParseKunlunFastBfp16Fc(YamlReader &yaml_reader) {
   runtime_config_.use_fast_bfp16_fc =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.use_fast_bfp16_fc", false);
 #endif
-}
-
-void ScheduleConfigParser::InjectXpuGraphRuntimeEnv() {
-  if (!runtime_config_.enable_cuda_graph) {
-    return;
-  }
-  // XMLIR/XRE read these once at XPU init. overwrite=0 so a preset env wins.
-  setenv("XMLIR_FORCE_USE_XPU_GRAPH", "1", 0);
-  setenv("XMLIR_DIST_SINGLETON_STREAM", "true", 0);
-  setenv("DIST_MULTI_STREAM", "true", 0);
-  setenv("XPU_USE_DEFAULT_CTX", "1", 0);
-  const char *graph_env = std::getenv("XMLIR_FORCE_USE_XPU_GRAPH");
-  if (graph_env != nullptr && std::string(graph_env) != "1") {
-    KLLM_LOG_WARNING << "[XPU Graph] enable_cuda_graph=true but XMLIR_FORCE_USE_XPU_GRAPH=" << graph_env
-                     << " is preset in the environment; the XMLIR backend will NOT use XPU Graph. "
-                        "Unset it to let KsanaLLM enable graph capture.";
-  }
-  KLLM_LOG_INFO << "[XPU Graph] injected xputx env: XMLIR_FORCE_USE_XPU_GRAPH=1, "
-                   "XMLIR_DIST_SINGLETON_STREAM=true, DIST_MULTI_STREAM=true, XPU_USE_DEFAULT_CTX=1";
 }
 
 void ScheduleConfigParser::InitIpcConfig(YamlReader &yaml_reader) {

@@ -2547,6 +2547,7 @@ TEST_F(ScheduleConfigParserTest, UseFastBfp16FcOmittedUsesPlatformDefault) {
 #endif
 }
 
+#ifdef ENABLE_KUNLUN
 TEST_F(ScheduleConfigParserTest, EnableCudaGraphInjectsXmlirEnv) {
   EnvGuard g_graph("XMLIR_FORCE_USE_XPU_GRAPH");
   EnvGuard g_dist("XMLIR_DIST_SINGLETON_STREAM");
@@ -2642,5 +2643,26 @@ TEST_F(ScheduleConfigParserTest, EnableCudaGraphFalseSkipsXmlirInject) {
   EXPECT_FALSE(runtime_config.enable_cuda_graph);
   EXPECT_EQ(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), nullptr);
 }
+
+#else  // Non-Kunlun: SetupRuntimeEnv is a no-op, so XMLIR env vars are never injected.
+
+TEST_F(ScheduleConfigParserTest, NonKunlunEnableCudaGraphDoesNotInjectXmlirEnv) {
+  EnvGuard g_graph("XMLIR_FORCE_USE_XPU_GRAPH");
+  unsetenv("XMLIR_FORCE_USE_XPU_GRAPH");
+
+  std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(/*enable_cuda_graph=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+
+  EXPECT_EQ(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), nullptr)
+      << "XMLIR env must not be injected on non-Kunlun platforms";
+}
+
+#endif  // ENABLE_KUNLUN
 
 }  // namespace ksana_llm

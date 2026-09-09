@@ -226,6 +226,46 @@ setting:
       # fp8_e4m3 表示推理使用fp8_e4m3(fp8的一种格式)精度
       # auto 是默认值，表示推理使用模型默认精度
       quant_method: auto
+
+  # 环境变量注入配置
+  # 框架为各平台注入已验证最优性能的环境变量默认值（例： docs/kunlun/env_vars.md）。
+  # enable_env_setup: true 时，YAML 未配置的变量注入默认值，YAML 配置了的变量注入 YAML 值。
+  # enable_env_setup: false 时，框架不注入任何环境变量，用户需自行 export 所有变量。
+  # 优先级：shell export > YAML 配置值 > 框架默认值（已验证最优性能）。
+  environment_variable_config:
+    # 是否启用框架环境变量注入（含 YAML 覆盖和平台默认值）。
+    # 设为 false 时框架完全不注入任何环境变量，用户需自行 export 所有变量。
+    # 默认 true。
+    enable_env_setup: true
+    # 公共环境变量（所有平台，Python 侧在 import torch 前注入）
+    common:
+      # PyTorch CUDA 内存分配器配置
+      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+      # 设备排序方式（Kunlun: OAM_ID, NVIDIA: 默认）
+      CUDA_DEVICE_ORDER: "OAM_ID"
+    # Kunlun 平台环境变量（C++ 侧在 ParseScheduleConfig 中注入）
+    # 仅在 Kunlun XPU 平台生效，详见 docs/kunlun/env_vars.md
+    kunlun:
+      # XMLIR 编译器：启用 FC 融合优化
+      XMLIR_ENABLE_FAST_FC: "true"
+      # XPUAPI: BF16 舍入模式（0=ROUND_NEAREST_CARRY, 3=ROUND_TOWARD_ZERO）
+      XPUAPI_SDNN_BF16_ROUND_MODE: "3"
+      # BKCL 通信库：树形算法阈值，小于阈值使用环形算法
+      BKCL_TREE_THRESHOLD: "1048576"
+      # XInfer 量化：使用 sdnn 为硬件单元，代替 cluster
+      XINFER_QUANT_SDNN: "1"
+      # XInfer sigmoid: MoE topk 分数相同时选取顺序无需保证顺序不变
+      XINFER_SIGMOID_GROUP_TOPK_UNSTABLE: "1"
+      # xflash-attention decoder: 负载均衡分区，按照分区大小切分kv序列
+      XPU_FLASH_ATTENTION_DECODER_USE_BALANCE: "1"
+      # xflash-attention decoder: 动态分区模式，面向小batch动态调整分区大小
+      XPU_FLASH_ATTENTION_DECODER_DYNAMIC_PARTITION: "1"
+      # 以下变量仅在 enable_cuda_graph=true 时注入
+      XMLIR_FORCE_USE_XPU_GRAPH: "1"
+      XMLIR_DIST_SINGLETON_STREAM: "true"
+      DIST_MULTI_STREAM: "true"
+      XPU_USE_DEFAULT_CTX: "1"
+
   # 性能统计相关配置
   profiler:
     # metrics_export_url: "http://example.com/v1/metrics"

@@ -1,0 +1,50 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "configure/env_setup.h"
+
+#include "configure/schedule_config_parser.h"
+#include "configure/yaml_reader.h"
+
+namespace ksana_llm {
+
+// ---- Kunlun platform env var definitions (defaults) ----
+
+// Platform-generic defaults: injected for ALL models on Kunlun.
+// Only cuda_graph conditional vars — they are XPU runtime level, not
+// model-specific.
+static const std::vector<EnvVar> kPlatformGenericEnvs = {
+    {"XMLIR_FORCE_USE_XPU_GRAPH", "1", "enable_cuda_graph", "XMLIR: XPU graph capture/replay"},
+    {"XMLIR_DIST_SINGLETON_STREAM", "true", "enable_cuda_graph", "XMLIR: singleton stream for capture"},
+    {"DIST_MULTI_STREAM", "true", "enable_cuda_graph", "XMLIR: compute/comm overlap"},
+    {"XPU_USE_DEFAULT_CTX", "1", "enable_cuda_graph", "XPU: single context for graph replay"},
+};
+
+// DeepSeek-V3 MLA architecture算子库 tuning variables, originating from kimi.sh.
+// Shared by every model_type that maps to the DeepSeek-V3 MLA architecture.
+static const std::vector<EnvVar> kArchDeepSeekMlaEnvs = {
+    {"XMLIR_ENABLE_FAST_FC", "true", "", "XMLIR compiler: enable fast FC fusion"},
+    {"XPUAPI_SDNN_BF16_ROUND_MODE", "3", "", "XPUAPI: BF16 round-to-nearest-even"},
+    {"BKCL_TREE_THRESHOLD", "1048576", "", "BKCL: tree algorithm threshold"},
+    {"XINFER_QUANT_SDNN", "1", "", "XInfer: SDNN quantization path"},
+    {"XINFER_SIGMOID_GROUP_TOPK_UNSTABLE", "1", "", "XInfer: MoE topk unstable mode"},
+    {"XPU_FLASH_ATTENTION_DECODER_USE_BALANCE", "1", "", "xflash-attn: decode load balance"},
+    {"XPU_FLASH_ATTENTION_DECODER_DYNAMIC_PARTITION", "1", "", "xflash-attn: decode dynamic partition"},
+};
+
+// Model-specific env overrides/additions, keyed by model_type string.
+// kimi_k2, kimi_k25 and deepseek_v3 all map to ARCH_DEEPSEEK but share the
+// same DeepSeek-V3 tuning list.
+static const std::unordered_map<std::string, std::vector<EnvVar>> kModelSpecificEnvs = {
+    {"kimi_k2", kArchDeepSeekMlaEnvs},
+    {"kimi_k25", kArchDeepSeekMlaEnvs},
+    {"deepseek_v3", kArchDeepSeekMlaEnvs},
+};
+
+void SetupRuntimeEnv(const RuntimeConfig &runtime_config, const BaseModelConfig &model_config,
+                     const YamlReader &yaml_reader) {
+  InjectEnvVars(runtime_config, model_config, yaml_reader, "kunlun", kPlatformGenericEnvs, kModelSpecificEnvs);
+}
+
+}  // namespace ksana_llm

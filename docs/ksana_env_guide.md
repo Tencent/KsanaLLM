@@ -25,8 +25,11 @@ This document lists all environment variables consumed by the KsanaLLM project (
 | --- | --- | --- |
 | `CUDA_VISIBLE_DEVICES` | GPU visibility (set by launcher/tests) | None |
 | `ASCEND_RT_VISIBLE_DEVICES` | Ascend NPU visibility (set by launcher/tests) | None |
-| `PYTORCH_CUDA_ALLOC_CONF` | PyTorch CUDA allocator config, read by all-reduce layers | None |
+| `PYTORCH_CUDA_ALLOC_CONF` | PyTorch CUDA allocator config, read by all-reduce layers | None (platform default injected by `utilize/env_setup/`) |
 | `CUDA_MODULE_LOADING` | Force lazy CUDA module loading in VL plugins | `LAZY` (set by plugin) |
+| `CUDA_DEVICE_ORDER` | Device ordering (Kunlun: OAM_ID) | Platform default (injected by `utilize/env_setup/`) |
+
+> **Kunlun XPU 平台环境变量**：详见 [docs/kunlun/env_vars.md](kunlun/env_vars.md)，由 `csrc/configure/kunlun/env_setup.cpp` 和 `python/utilize/env_setup/kunlun.py` 统一注入。
 
 ## Ksana Core
 

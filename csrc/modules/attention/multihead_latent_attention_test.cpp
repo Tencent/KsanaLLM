@@ -850,6 +850,16 @@ TEST_F(MlaTest, ForwardWithKunlunMlaTest) {
   runtime_config.inter_data_type = model_config->weight_data_type;
   const auto& env = Singleton<Environment>::GetInstance();
   env->schedule_config_parser_.runtime_config_.inter_data_type = model_config->weight_data_type;
+  // xbf16 快速路径只对 bf16 计算路径有意义(见 schedule_config_parser.cpp:1242 的门控)。本测试用
+  // W4A8_KLX——激活/norm 是 fp16(weight_data_type=TYPE_FP16),GEMM 权重是 int8。yaml 里
+  // enable_fast_xbfp16_attn=true 是按 ParseConfig 时解析出的 bf16(config.json torch_dtype)算的,
+  // 那时门控没触发、开关保留为 true;而上面把 inter_data_type 覆盖成 fp16 是在 ParseConfig 之后,
+  // 门控不会重跑。于是留下 "xbf16 开 + fp16 路径" 的不匹配组合:flash_mla_attention_layer.cpp 的
+  // xbf16 分支是普通 if(非 if constexpr),fp16 实例化在运行时真的会走它,导致 prefill(无 prefix)
+  // 输出整段为 0(xbf16 self-attn 的写丢失)。生产 bf16 配置不受影响。这里显式关掉,让单测覆盖
+  // 真实可用的 W4A8 fp16 配置——三个 case 恢复标准 bf16 路径的确定性输出。
+  env->schedule_config_parser_.runtime_config_.enable_fast_xbfp16_attn = false;
+  runtime_config.enable_fast_xbfp16_attn = false;
   std::cout << "Test Kunlun W4A8_KLX (int8 weight + fp32 scale) MLA forward." << std::endl;
   TestMlaForward<float16>();
   return;

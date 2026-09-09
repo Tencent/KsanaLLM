@@ -729,7 +729,6 @@ class ScheduleConfigParser {
 
   void ParseEplbEnvConfig();
   void ParseKunlunFastBfp16Fc(YamlReader &yaml_reader);
-  void InjectXpuGraphRuntimeEnv();
   void InitIpcConfig(YamlReader &yaml_reader);
   void AlignLongTaskAndFetchThreadNum();
 

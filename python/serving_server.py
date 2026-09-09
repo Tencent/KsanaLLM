@@ -8,8 +8,12 @@ import os
 import signal
 import sys
 
-from utilize.utils import sync_visible_devices
-sync_visible_devices()
+from utilize.env_setup import setup_platform_env
+
+# Detect platform, sync XPU_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES (Kunlun),
+# and inject platform-specific default env vars — all before `import torch`.
+# Priority: shell export > YAML environment_variable_config > platform defaults.
+setup_platform_env()
 
 from ksana_encoder.utils import pre_configure_cuda
 pre_configure_cuda()
@@ -108,7 +112,6 @@ if __name__ == '__main__':
     except RuntimeError:
         pass  # context already set (e.g. by XPU runtime or test harness)
     num_gpus = torch.cuda.device_count()
-    # TODO(zhongzhicao): 下面的 xpu device_count fallback 可能已不再需要（sync_visible_devices 已解决），验证后删除。
     # On XPU/Kunlun, cuda.device_count() returns 0; fall back to xpu device count.
     if num_gpus == 0 and hasattr(torch, 'xpu') and callable(getattr(torch.xpu, 'device_count', None)):
         num_gpus = torch.xpu.device_count()
