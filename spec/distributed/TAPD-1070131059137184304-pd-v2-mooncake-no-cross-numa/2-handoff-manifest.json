@@ -1,0 +1,13 @@
+{
+  "spec_dir": "spec/distributed/TAPD-1070131059137184304-pd-v2-mooncake-no-cross-numa/",
+  "produced_by_commit": "84eeba4fc48ca32cdff9087d9ec5979aa4671331",
+  "produced_at": "2026-09-03T16:58:00+08:00",
+  "unit_test_targets": [
+    "pd_v2_host_stage_pool_test",
+    "pd_v2_engine_connector_fake_test"
+  ],
+  "integration_test_requested": true,
+  "retry_count": 0,
+  "max_retries": 3,
+  "prior_failure_summary": "Previous verify was blocked by Darwin host missing nvcc/CUDA/libnuma/libmlx5; verify_informed review also found code blockers fixed in this working tree: tent_metrics .so link/RPATH, MC_STRICT_LOCAL_NUMA enablement, conditional mlx5, Mooncake source ref check, and mbind policy unit coverage. Re-run compile first, then listed unit targets."
+}

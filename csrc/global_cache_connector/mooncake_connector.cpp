@@ -1131,7 +1131,7 @@ Status MooncakeConnector::PutGlobalCacheBlocks(const std::vector<int>& token_ids
     // Phase 4: BatchPut（soft_pin：降低热前缀被提前淘汰的概率）
     if (!batch_keys.empty()) {
       mooncake::ReplicateConfig rep_config;
-      rep_config.with_soft_pin = true;
+      rep_config.soft_pin_action = mooncake::SoftPinAction::ENABLE;
       decltype(client_->BatchPut(batch_keys, batch_slices, rep_config)) put_results =
           client_->BatchPut(batch_keys, batch_slices, rep_config);
       if (put_results.size() != batch_keys.size()) {
@@ -1304,7 +1304,7 @@ Status MooncakeConnector::PutSwaBlocks(const std::vector<int>& token_ids, int tp
 
     if (!batch_keys.empty()) {
       mooncake::ReplicateConfig rep_config;
-      rep_config.with_soft_pin = true;
+      rep_config.soft_pin_action = mooncake::SoftPinAction::ENABLE;
       auto put_results = client_->BatchPut(batch_keys, batch_slices, rep_config);
       if (put_results.size() != batch_keys.size()) {
         KLLM_LOG_ERROR << "PutSwaBlocks: BatchPut size mismatch, expected=" << batch_keys.size()
@@ -1389,7 +1389,7 @@ Status MooncakeConnector::PutFirstTokens(const std::vector<int>& token_ids, cons
   memcpy(blk->ptr, payload.data(), payload_bytes);
   std::vector<mooncake::Slice> slices = {{blk->ptr, payload_bytes}};
   mooncake::ReplicateConfig rep_config;
-  rep_config.with_soft_pin = true;
+  rep_config.soft_pin_action = mooncake::SoftPinAction::ENABLE;
   auto put_result = client_->Put(key, slices, rep_config);
   staging_pool_->Put(blk);
 

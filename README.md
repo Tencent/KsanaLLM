@@ -223,18 +223,17 @@ cmake -DSM=86 -DWITH_TESTING=ON -DWITH_INTERNAL_LIBRARIES=ON .. && make -j32
 
 Global Cache Connector enables RDMA-based global KV cache access using [Mooncake Store](https://github.com/kvcache-ai/Mooncake) as the storage backend.
 
-**Prerequisites: Build Mooncake v0.3.9**
-
-```bash
-git clone https://github.com/kvcache-ai/Mooncake.git
-cd Mooncake
-git checkout v0.3.9
-
-mkdir build && cd build
-cmake .. -DUSE_CUDA=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-    -DBUILD_TESTING=OFF -DENABLE_TESTS=OFF
-make -j$(nproc)
-```
+**Mooncake is fetched and built automatically.** CMake clones Mooncake at the
+pinned ref `v0.3.14-rc1` into `build/third_party/install/mooncake_pd_v2` and
+builds it into `build/third_party/build/mooncake_store`. The same source tree
+and ref are shared with the pd_v2 transfer backend
+(`cmake/external/mooncake.cmake`), so there is only ever one Mooncake
+checkout and one Mooncake sub-build: with `USE_MOONCAKE_REAL_STORE=ON` that
+sub-build is the whole monorepo (`build/third_party/build/mooncake_store`),
+which already produces everything pd_v2 needs; with it `OFF` and only pd_v2
+enabled, it is the much cheaper `mooncake-transfer-engine` subtree
+(`build/third_party/build/mooncake_pd_v2`). Override the ref with
+`-DPD_V2_MOONCAKE_REF=<tag-or-sha>` (this moves **both** consumers).
 
 **Build KsanaLLM with Mooncake real store enabled**
 
@@ -243,19 +242,28 @@ cd ${GIT_PROJECT_REPO_ROOT}/build
 
 cmake -DSM=90a -DCMAKE_BUILD_TYPE=Release \
     -DUSE_MOONCAKE_REAL_STORE=ON \
-    -DMOONCAKE_SOURCE_ROOT=/path/to/Mooncake \
     .. && make -j$(nproc)
 ```
 
 | CMake Variable | Required | Description |
 |---|---|---|
 | `USE_MOONCAKE_REAL_STORE` | Yes | Set `ON` to enable the real Mooncake Store backend (default `OFF`, uses mock backend) |
-| `MOONCAKE_SOURCE_ROOT` | Yes | Path to Mooncake source root (for headers). Must be checked out at tag `v0.3.9` — CMake verifies the git tag and will error on mismatch |
-| `MOONCAKE_BUILD_ROOT` | No | Path to Mooncake build directory (for libraries). Defaults to `${MOONCAKE_SOURCE_ROOT}/build` |
+| `PD_V2_MOONCAKE_REF` | No | Mooncake git ref to fetch. Defaults to `v0.3.14-rc1`. Shared with the pd_v2 backend |
+| `MOONCAKE_SOURCE_ROOT` | No | Reuse a prebuilt Mooncake checkout instead of fetching. Must be at the pinned ref — on mismatch CMake warns and falls back to the vendored build |
+| `MOONCAKE_BUILD_ROOT` | No | Build directory of that prebuilt checkout. Defaults to `${MOONCAKE_SOURCE_ROOT}/build` |
 
 **Standalone build (without full KsanaLLM)**
 
-To build `libglobal_cache_connector.so` independently:
+`csrc/global_cache_connector/CMakeLists.standalone.txt` builds
+`libglobal_cache_connector.so` on its own. Copy it over `CMakeLists.txt` in that
+directory first — `cmake <dir>` always picks up `CMakeLists.txt`, which is the
+in-tree (full build) one.
+
+> Note: the standalone file is currently stale beyond the Mooncake wiring —
+> `mooncake_mock_connector.cpp` and `mooncake_connector.cpp` include
+> `csrc/device/*`, which needs the `ENABLE_CUDA`/`ENABLE_ACL`/... switch and the
+> `device` library that only the full build provides. Use the full build unless
+> you are prepared to fix that up.
 
 ```bash
 mkdir build && cd build
@@ -266,12 +274,23 @@ cmake ../csrc/global_cache_connector/ \
     -DSTANDALONE_BUILD=ON
 make -j$(nproc)
 
-# With real Mooncake Store backend
+# With real Mooncake Store backend. The standalone build does NOT fetch or
+# build Mooncake — point it at an existing checkout at v0.3.14-rc1 (e.g. the
+# one the full build already produced).
 cmake ../csrc/global_cache_connector/ \
     -DUSE_MOONCAKE_REAL_STORE=ON \
-    -DMOONCAKE_SOURCE_ROOT=/path/to/Mooncake
+    -DMOONCAKE_SOURCE_ROOT=<ksana build>/third_party/install/mooncake_pd_v2 \
+    -DMOONCAKE_BUILD_ROOT=<ksana build>/third_party/build/mooncake_store \
+    -DMOONCAKE_DEPS_PREFIX=<ksana build>/third_party/install/mooncake_pd_v2_deps \
+    -DMSGPACK_INCLUDE_DIR=<ksana build>/third_party/install/msgpack/include
 make -j$(nproc)
 ```
+
+`MOONCAKE_DEPS_PREFIX` is optional: when given, glog/gflags/jsoncpp/yaml-cpp/
+hiredis/zstd/xxhash/liburing are taken as private static archives from that
+prefix (same isolation the full build uses); otherwise the host's shared
+libraries are used. `MSGPACK_INCLUDE_DIR` is only needed when `msgpack.hpp` is
+not already on the host include path.
 
 **Enable Global Cache at runtime**
 

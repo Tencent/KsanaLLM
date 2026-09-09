@@ -3,6 +3,8 @@
 ==============================================================================*/
 #include "pd_v2/mooncake/engine_tent_wrapper.h"
 
+#include <cstdlib>
+
 #include "base64.hpp"
 #include "common/base/status.h"
 #include "fmt/core.h"
@@ -51,6 +53,7 @@ Status EngineTentWrapper::Initialize(const std::string& metadata_addr, const std
   // run RDMA transfers reliably. pd_v2 always uses tent — we override
   // any pre-existing env so callers can't accidentally fall back.
   setenv("MC_USE_TENT", "1", /*overwrite=*/1);
+  setenv("MC_STRICT_LOCAL_NUMA", "1", /*overwrite=*/1);
 
   // Tent's RPC bind host, RDMA HCA whitelist, transport flags etc. are
   // all configured via the upstream MC_TENT_CONF env (JSON). HCA names

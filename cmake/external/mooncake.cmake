@@ -1,0 +1,608 @@
+# Copyright 2026 Tencent Inc.  All rights reserved.
+#
+# ==============================================================================
+#
+# Vendored Mooncake for both consumers:
+#   csrc/pd_v2/mooncake         libpd_v2_connector_mooncake.so  (TE + TENT)
+#   csrc/global_cache_connector libmooncake_connector.so        (+ mooncake-store)
+#
+# One source tree, one deps prefix, ONE sub-build: the whole monorepo when the
+# store consumer is on (mooncake-store has no standalone-build branch, and that
+# build already produces everything pd_v2 needs), else only the much cheaper
+# mooncake-transfer-engine subtree.
+#
+# Exports MOONCAKE_SOURCE_ROOT / MOONCAKE_BUILD_ROOT / MOONCAKE_DEPS_PREFIX,
+# MOONCAKE_RUNTIME_SHARED_LIBS + MOONCAKE_RUNTIME_LIB_DIRS (.so's the plugins
+# need next to them at runtime), MOONCAKE_HIREDIS_LIB (used directly by tests),
+# and three INTERFACE targets: mooncake_headers (include dirs + defines + C++20),
+# mooncake_tent (+ the TE/TENT link line), mooncake_store_real (+ the store).
+# Consumers link one target and nothing else; the archive list, the
+# --whole-archive fence and --exclude-libs,ALL live here only.
+#
+# To bump Mooncake for both consumers, edit PD_V2_MOONCAKE_REF and re-run smoke.
+
+include_guard(GLOBAL)
+include(FetchContent)
+include(ProcessorCount)
+include(vendor_dep)
+
+# The store consumer needs the monorepo build; pd_v2 alone does not.
+if(USE_MOONCAKE_REAL_STORE)
+  set(_mc_with_store ON)
+else()
+  set(_mc_with_store OFF)
+endif()
+
+# ---------------------------------------------------------------------------
+# 1. Source tree
+# ---------------------------------------------------------------------------
+# Pinned for reproducible builds, and shared by both consumers since
+# v0.3.14-rc1 (global_cache_connector was on v0.3.9), so a bump moves both —
+# check the mooncake-store Client API as well. Pin history:
+#   368b41f1     main HEAD at the K8a CudaPlatform::copy patch
+#   v0.3.11      #2102 single-direction TENT endpoint lifecycle; drops the stale
+#                resetUnlocked() notify_qp_ handling that made SendNotification
+#                deliver an empty payload after a large (~194 KB) stage WRITE
+#   6957e760     upstream strict_local_numa + TENT fixes for H20
+#   v0.3.14-rc1  current
+if(NOT DEFINED PD_V2_MOONCAKE_REF)
+  set(PD_V2_MOONCAKE_REF "v0.3.14-rc1")
+endif()
+
+set(MOONCAKE_DEPS_PREFIX ${THIRD_PARTY_PATH}/install/mooncake_pd_v2_deps)
+set(_mc_vendored_source ${THIRD_PARTY_PATH}/install/mooncake_pd_v2)
+
+FetchContent_Populate(download_mooncake_pd_v2
+    GIT_REPOSITORY https://github.com/kvcache-ai/Mooncake.git
+    GIT_TAG ${PD_V2_MOONCAKE_REF}
+    GIT_SHALLOW TRUE
+    # Skip the per-configure git fetch: slow, and it fails behind proxies the
+    # child process doesn't inherit. To refresh, bump the ref and delete the
+    # source dir.
+    UPDATE_DISCONNECTED TRUE
+    SOURCE_DIR ${_mc_vendored_source})
+
+execute_process(
+  COMMAND git -C ${_mc_vendored_source} rev-parse HEAD
+  RESULT_VARIABLE _mc_head_rc
+  OUTPUT_VARIABLE _mc_head
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_QUIET)
+execute_process(
+  COMMAND git -C ${_mc_vendored_source} rev-parse ${PD_V2_MOONCAKE_REF}^{commit}
+  RESULT_VARIABLE _mc_ref_rc
+  OUTPUT_VARIABLE _mc_ref_commit
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_QUIET)
+if(NOT _mc_head_rc EQUAL 0 OR NOT _mc_ref_rc EQUAL 0
+   OR NOT _mc_head STREQUAL _mc_ref_commit)
+  message(FATAL_ERROR
+    "Mooncake source at ${_mc_vendored_source} is not at "
+    "PD_V2_MOONCAKE_REF=${PD_V2_MOONCAKE_REF}. Delete that source directory "
+    "or check it out manually before reconfiguring.")
+endif()
+
+# Upstream TENT adds its tests unconditionally; we need only the libraries, and
+# gtest is absent on lean CI images. Guard on the BUILD_TENT_TESTS marker, not
+# on "did REPLACE change anything": the replacement still contains the matched
+# string, so re-patching would nest the guard and report the tree as freshly
+# patched on every configure.
+set(_mc_src_patched FALSE)
+set(_mc_tent_cmake "${_mc_vendored_source}/mooncake-transfer-engine/tent/CMakeLists.txt")
+file(READ "${_mc_tent_cmake}" _mc_tent_cmake_content)
+if(NOT _mc_tent_cmake_content MATCHES "BUILD_TENT_TESTS")
+  string(REPLACE
+         "add_subdirectory(tests)"
+         "if(BUILD_TENT_TESTS)\n  add_subdirectory(tests)\nendif()"
+         _mc_tent_cmake_patched
+         "${_mc_tent_cmake_content}")
+  if(NOT _mc_tent_cmake_patched STREQUAL _mc_tent_cmake_content)
+    message(STATUS "Patching Mooncake TENT tests behind BUILD_TENT_TESTS")
+    file(WRITE "${_mc_tent_cmake}" "${_mc_tent_cmake_patched}")
+    set(_mc_src_patched TRUE)
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# 2. Dependencies, into one private prefix
+# ---------------------------------------------------------------------------
+# Mooncake resolves these with find_package / bare find_path+find_library, and
+# the sub-build is a separate cmake process that cannot see KsanaLLM's targets;
+# several CI/dev images also ship only runtime .so.N packages. So build each
+# from source into MOONCAKE_DEPS_PREFIX and hand that to the sub-build via
+# CMAKE_PREFIX_PATH (additive, host-provided deps still resolve).
+#
+# The connectors then link the *static* archives from this prefix rather than
+# the host's libglog.so / libgflags.so: both plugins are dlopen'd RTLD_GLOBAL
+# into one process and each vendors glog+gflags, and a shared gflags registry
+# aborts on the second glog flag registration. --exclude-libs,ALL (section 5)
+# keeps each plugin's registry private.
+set(_mc_deps_build ${THIRD_PARTY_PATH}/build/mooncake_deps)
+
+# yaml-cpp and gflags reuse the sources external/{yaml-cpp,gflags}.cmake already
+# fetched: those FetchContent names may be populated elsewhere first (e.g.
+# 3rdparty/LLM_kernels), so they can't be re-fetched here.
+kllm_vendor_dep(NAME yaml-cpp
+    PREFIX ${MOONCAKE_DEPS_PREFIX} CONFIG_PKG yaml-cpp/yaml-cpp-config.cmake
+    SOURCE_DIR ${KSANA_YAML_CPP_SOURCE_DIR}
+    BUILD_DIR ${_mc_deps_build}/yaml-cpp
+    ARGS -DYAML_CPP_BUILD_TESTS=OFF -DYAML_CPP_BUILD_TOOLS=OFF
+         -DYAML_CPP_BUILD_CONTRIB=OFF)
+
+set(_mc_gflags_source "${KSANA_GFLAGS_SOURCE_DIR}")
+if(NOT EXISTS "${_mc_gflags_source}/CMakeLists.txt")
+  set(_mc_gflags_source ${THIRD_PARTY_PATH}/install/gflags_pd_v2)
+endif()
+kllm_vendor_dep(NAME gflags
+    PREFIX ${MOONCAKE_DEPS_PREFIX} CONFIG_PKG gflags/gflags-config.cmake
+    SOURCE_DIR ${_mc_gflags_source}
+    BUILD_DIR ${_mc_deps_build}/gflags
+    REPO https://github.com/gflags/gflags.git TAG v2.2.2
+    # REGISTER_*=OFF: gflags defaults REGISTER_INSTALL_PREFIX=ON and that
+    # registry (~/.cmake/packages/gflags/) is user-global — later unrelated
+    # builds' find_package(gflags) would silently resolve to this often-stale
+    # workspace prefix.
+    ARGS -DBUILD_STATIC_LIBS=ON -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF
+         -DGFLAGS_NAMESPACE=google
+         -DREGISTER_INSTALL_PREFIX=OFF -DREGISTER_BUILD_DIR=OFF)
+
+# glog. Mooncake links glog::glog; keep WITH_GFLAGS=ON since upstream expects a
+# normal glog build and gflags is already in the same prefix.
+kllm_vendor_dep(NAME glog
+    PREFIX ${MOONCAKE_DEPS_PREFIX} CONFIG_PKG glog/glog-config.cmake
+    SOURCE_DIR ${THIRD_PARTY_PATH}/install/glog_pd_v2
+    BUILD_DIR ${_mc_deps_build}/glog
+    REPO https://github.com/google/glog.git TAG v0.6.0
+    ARGS -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF
+         -DWITH_GFLAGS=ON -DWITH_GTEST=OFF -DWITH_UNWIND=OFF
+         -DCMAKE_PREFIX_PATH=${MOONCAKE_DEPS_PREFIX}
+         -DCMAKE_CXX_FLAGS=-I${MOONCAKE_DEPS_PREFIX}/include)
+
+# jsoncpp. Mooncake's FindJsonCpp.cmake tries config mode first and expects
+# JsonCpp::JsonCpp, which official 1.9.5 provides via
+# jsoncpp-namespaced-targets.cmake.
+kllm_vendor_dep(NAME jsoncpp
+    PREFIX ${MOONCAKE_DEPS_PREFIX} CONFIG_PKG jsoncpp/jsoncppConfig.cmake
+    SOURCE_DIR ${THIRD_PARTY_PATH}/install/jsoncpp_pd_v2
+    BUILD_DIR ${_mc_deps_build}/jsoncpp
+    REPO https://github.com/open-source-parsers/jsoncpp.git TAG 1.9.5
+    ARGS -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON -DBUILD_OBJECT_LIBS=OFF
+         -DJSONCPP_WITH_TESTS=OFF -DJSONCPP_WITH_POST_BUILD_UNITTEST=OFF
+         -DJSONCPP_WITH_EXAMPLE=OFF -DJSONCPP_WITH_WARNING_AS_ERROR=OFF
+         -DJSONCPP_WITH_STRICT_ISO=OFF -DJSONCPP_WITH_CMAKE_PACKAGE=ON
+         -DJSONCPP_WITH_PKGCONFIG_SUPPORT=OFF)
+# Mooncake's find_package(JsonCpp) is case-sensitive in config mode.
+if(EXISTS "${MOONCAKE_DEPS_PREFIX}/lib/cmake/jsoncpp/jsoncppConfig.cmake"
+   AND NOT EXISTS "${MOONCAKE_DEPS_PREFIX}/lib/cmake/jsoncpp/JsonCppConfig.cmake")
+  file(WRITE "${MOONCAKE_DEPS_PREFIX}/lib/cmake/jsoncpp/JsonCppConfig.cmake"
+       "include(\"\${CMAKE_CURRENT_LIST_DIR}/jsoncppConfig.cmake\")\n")
+endif()
+
+# hiredis. TENT's Redis metastore does find_library(hiredis) and includes
+# <hiredis/hiredis.h>; csrc/pd_v2/mooncake/redis_alive_store.cpp uses the raw
+# sync API directly. Neither should need a host hiredis-devel.
+kllm_vendor_dep(NAME hiredis
+    PREFIX ${MOONCAKE_DEPS_PREFIX} MARKER lib/libhiredis.a
+    SOURCE_DIR ${THIRD_PARTY_PATH}/install/hiredis_pd_v2
+    BUILD_DIR ${_mc_deps_build}/hiredis
+    REPO https://github.com/redis/hiredis.git TAG v1.2.0
+    ARGS -DBUILD_SHARED_LIBS=OFF -DDISABLE_TESTS=ON -DENABLE_EXAMPLES=OFF
+         -DENABLE_SSL=OFF)
+set(MOONCAKE_HIREDIS_LIB ${MOONCAKE_DEPS_PREFIX}/lib/libhiredis.a)
+
+# Store-only: mooncake-store's Dependencies.cmake resolves zstd and xxhash with
+# bare find_path/find_library and fails hard when they are missing; liburing is
+# optional there and only costs io_uring support.
+if(_mc_with_store)
+  kllm_vendor_dep(NAME zstd
+      PREFIX ${MOONCAKE_DEPS_PREFIX} MARKER include/zstd.h
+      SOURCE_DIR ${THIRD_PARTY_PATH}/install/zstd_mooncake SUBDIR build/cmake
+      BUILD_DIR ${_mc_deps_build}/zstd
+      REPO https://github.com/facebook/zstd.git TAG v1.5.6
+      ARGS -DZSTD_BUILD_STATIC=ON -DZSTD_BUILD_SHARED=OFF
+           -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_TESTS=OFF
+           -DZSTD_BUILD_CONTRIB=OFF)
+
+  kllm_vendor_dep(NAME xxhash
+      PREFIX ${MOONCAKE_DEPS_PREFIX} MARKER include/xxhash.h
+      SOURCE_DIR ${THIRD_PARTY_PATH}/install/xxhash_mooncake SUBDIR cmake_unofficial
+      BUILD_DIR ${_mc_deps_build}/xxhash
+      REPO https://github.com/Cyan4973/xxHash.git TAG v0.8.2
+      ARGS -DBUILD_SHARED_LIBS=OFF -DXXHASH_BUILD_XXHSUM=OFF)
+
+  kllm_vendor_dep(NAME liburing AUTOTOOLS OPTIONAL
+      PREFIX ${MOONCAKE_DEPS_PREFIX} MARKER include/liburing.h
+      SOURCE_DIR ${THIRD_PARTY_PATH}/install/liburing_mooncake
+      REPO https://github.com/axboe/liburing.git TAG liburing-2.5)
+endif()
+
+# yalantinglibs (ylt, header-only) is deliberately NOT pre-installed: Mooncake's
+# common.cmake FetchContent's the exact ylt commit it pins and nothing calls
+# find_package(yalantinglibs), so a prefix install would only shadow those
+# headers with a stale version and break the build.
+
+# ---------------------------------------------------------------------------
+# 3. Sub-build settings
+# ---------------------------------------------------------------------------
+# Prepend our prefix so the sub-build finds our deps first while still
+# inheriting host locations. Escape the list separator so the multi-entry path
+# reaches the child cmake as one -D argument instead of being split into
+# separate execute_process args.
+set(_mc_prefix_path "${MOONCAKE_DEPS_PREFIX}")
+if(CMAKE_PREFIX_PATH)
+  list(APPEND _mc_prefix_path ${CMAKE_PREFIX_PATH})
+endif()
+string(REPLACE ";" "\\;" _mc_prefix_path_arg "${_mc_prefix_path}")
+
+# -Wno-error=maybe-uninitialized: GCC 12 false positive on ylt coro_rpc's
+# `async_rpc_raw_result{ec}` temporary (libstdc++ basic_string SSO heuristic),
+# promoted to an error by Mooncake's own warning flags. Demoting it keeps the
+# sub-build portable across GCC 12 / ylt minor versions without patching
+# upstream sources.
+#
+# glog/logging.h includes <gflags/gflags.h>, but Mooncake's `base` target
+# (status.cpp) uses glog without linking gflags, so it never inherits gflags'
+# include dir. Resolve it explicitly: our prefix -> already covered by the -I
+# below; host gflags -> find_package / find_path; none -> WARNING (the user must
+# install libgflags-dev).
+set(_mc_extra_inc "")
+if(NOT EXISTS "${MOONCAKE_DEPS_PREFIX}/include/gflags/gflags.h")
+  # NO_CMAKE_PACKAGE_REGISTRY: as in external/gflags.cmake — never resolve via
+  # the polluting ~/.cmake/packages/gflags/ registry.
+  find_package(gflags QUIET NO_CMAKE_PACKAGE_REGISTRY)
+  if(GFLAGS_INCLUDE_DIR AND EXISTS "${GFLAGS_INCLUDE_DIR}/gflags/gflags.h")
+    set(_mc_extra_inc " -I${GFLAGS_INCLUDE_DIR}")
+  else()
+    find_path(_mc_gflags_inc NAMES gflags/gflags.h)
+    if(_mc_gflags_inc)
+      set(_mc_extra_inc " -I${_mc_gflags_inc}")
+    endif()
+  endif()
+  if(_mc_extra_inc)
+    message(STATUS "Mooncake: adding gflags include dir${_mc_extra_inc}")
+  else()
+    message(WARNING
+      "Mooncake: could not locate gflags/gflags.h anywhere. If the build fails "
+      "with 'gflags/gflags.h: No such file or directory', install "
+      "libgflags-dev (Debian/Ubuntu) or gflags-devel (RHEL/CentOS).")
+  endif()
+endif()
+set(_mc_cxx_flags
+    "-I${MOONCAKE_DEPS_PREFIX}/include${_mc_extra_inc} -Wno-error=maybe-uninitialized -Wno-maybe-uninitialized")
+
+# Respect the project-level CUDA toggle; Mooncake has a non-CUDA build path too.
+if(WITH_CUDA)
+  set(_mc_use_cuda ON)
+else()
+  set(_mc_use_cuda OFF)
+endif()
+
+# Probe rdma-core instead of forcing RDMA off everywhere: Mooncake's RDMA
+# transport needs IBV_ACCESS_RELAXED_ORDERING (rdma-core >= 25) and
+# ibv_query_gid_ex() / struct ibv_gid_entry (>= 28), and without them it won't
+# compile (e.g. CentOS 7), so fall back to the TCP tent transport there. An
+# explicit -DUSE_RDMA from the caller wins.
+if(DEFINED USE_RDMA)
+  set(_mc_use_rdma ${USE_RDMA})
+  message(STATUS "Mooncake: USE_RDMA=${_mc_use_rdma} (explicitly set by caller)")
+else()
+  include(CheckCXXSourceCompiles)
+  set(_mc_save_req_quiet "${CMAKE_REQUIRED_QUIET}")
+  set(_mc_save_req_libs "${CMAKE_REQUIRED_LIBRARIES}")
+  set(CMAKE_REQUIRED_QUIET ON)
+  set(CMAKE_REQUIRED_LIBRARIES ibverbs)
+  check_cxx_source_compiles(
+    "#include <infiniband/verbs.h>\nint main() {\n  struct ibv_gid_entry e;\n  (void)e;\n  unsigned a = IBV_ACCESS_RELAXED_ORDERING;\n  (void)a;\n  (void)&ibv_query_gid_ex;\n  return 0;\n}"
+    _MC_RDMA_OK)
+  set(CMAKE_REQUIRED_QUIET "${_mc_save_req_quiet}")
+  set(CMAKE_REQUIRED_LIBRARIES "${_mc_save_req_libs}")
+  if(_MC_RDMA_OK)
+    set(_mc_use_rdma ON)
+    message(STATUS "Mooncake: rdma-core is new enough -> USE_RDMA=ON")
+  else()
+    set(_mc_use_rdma OFF)
+    message(STATUS
+      "Mooncake: rdma-core too old or absent (missing ibv_query_gid_ex / "
+      "IBV_ACCESS_RELAXED_ORDERING) -> USE_RDMA=OFF, falling back to TCP tent transport")
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# 4. Sub-build
+# ---------------------------------------------------------------------------
+# A caller-provided MOONCAKE_SOURCE_ROOT at the pinned ref is used as-is. A
+# mismatch warns instead of failing: hosts still carry trees pinned to older
+# refs, and hard failure there would break `setup.py bdist_wheel`.
+set(_mc_use_external FALSE)
+if(MOONCAKE_SOURCE_ROOT)
+  execute_process(
+    COMMAND git describe --tags --exact-match HEAD
+    WORKING_DIRECTORY ${MOONCAKE_SOURCE_ROOT}
+    OUTPUT_VARIABLE _mc_ext_tag
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+    RESULT_VARIABLE _mc_ext_tag_rc)
+  if(NOT _mc_ext_tag_rc EQUAL 0 OR NOT _mc_ext_tag STREQUAL PD_V2_MOONCAKE_REF)
+    message(WARNING
+      "MOONCAKE_SOURCE_ROOT=${MOONCAKE_SOURCE_ROOT} is at '${_mc_ext_tag}', not "
+      "the required ${PD_V2_MOONCAKE_REF}. Ignoring it and building the "
+      "vendored Mooncake instead. To use it, run `cd ${MOONCAKE_SOURCE_ROOT} && "
+      "git checkout ${PD_V2_MOONCAKE_REF}` and rebuild, or drop "
+      "-DMOONCAKE_SOURCE_ROOT.")
+  else()
+    if(NOT MOONCAKE_BUILD_ROOT)
+      set(MOONCAKE_BUILD_ROOT "${MOONCAKE_SOURCE_ROOT}/build")
+    endif()
+    # An external tree is always a monorepo build.
+    if(EXISTS "${MOONCAKE_BUILD_ROOT}/mooncake-transfer-engine/src/libtransfer_engine.a")
+      set(_mc_use_external TRUE)
+      set(_mc_monorepo_layout TRUE)
+      message(STATUS "Using user-provided Mooncake ${_mc_ext_tag} at ${MOONCAKE_SOURCE_ROOT}")
+    else()
+      message(WARNING
+        "MOONCAKE_SOURCE_ROOT=${MOONCAKE_SOURCE_ROOT} is at the expected ref but "
+        "${MOONCAKE_BUILD_ROOT}/mooncake-transfer-engine/src/libtransfer_engine.a "
+        "is missing. Ignoring it and building the vendored Mooncake instead.")
+    endif()
+  endif()
+endif()
+
+if(NOT _mc_use_external)
+  set(MOONCAKE_SOURCE_ROOT ${_mc_vendored_source})
+  set(_mc_monorepo_layout ${_mc_with_store})
+
+  # Build dir and stamp are per-mode so flipping USE_MOONCAKE_REAL_STORE can
+  # never consume the other mode's artifacts. The names are historical; keeping
+  # them lets existing workspaces reuse their caches.
+  if(_mc_with_store)
+    set(MOONCAKE_BUILD_ROOT ${THIRD_PARTY_PATH}/build/mooncake_store)
+    set(_mc_stamp "${MOONCAKE_BUILD_ROOT}/.mooncake_store_stamp_v1")
+    set(_mc_probe_lib "${MOONCAKE_BUILD_ROOT}/mooncake-store/src/libmooncake_store.a")
+    set(_mc_source_arg ${MOONCAKE_SOURCE_ROOT})
+    # mooncake-store/include/serialize/serializer.h does a bare
+    # `#include <msgpack.hpp>` that Mooncake's CMake never provisions. Reuse the
+    # msgpack-c fetched by external/msgpack.cmake; MSGPACK_NO_BOOST keeps
+    # msgpack-c 6.x from pulling in Boost headers.
+    if(NOT MSGPACK_INCLUDE_DIR)
+      message(FATAL_ERROR
+        "MSGPACK_INCLUDE_DIR is unset. cmake/external/msgpack.cmake must be "
+        "included before external/mooncake (see csrc/CMakeLists.txt).")
+    endif()
+    string(APPEND _mc_cxx_flags
+           " -I${MSGPACK_INCLUDE_DIR}/include -DMSGPACK_NO_BOOST -DMSGPACK_CXX17")
+    # mooncake_store declares no library type and we link its archive, so pin
+    # BUILD_SHARED_LIBS OFF. The rest turn off bindings, side projects and HA
+    # backends the connector never consumes (WITH_STORE_RUST defaults ON
+    # upstream and needs cargo).
+    set(_mc_extra_args
+        -DBUILD_SHARED_LIBS=OFF -DWITH_TE=ON -DWITH_STORE=ON
+        -DWITH_STORE_RUST=OFF -DWITH_STORE_GO=OFF -DWITH_STORE_C_SHARED=OFF
+        -DWITH_P2P_STORE=OFF -DWITH_CONDUCTOR=OFF -DWITH_EP=OFF
+        -DWITH_RUST_EXAMPLE=OFF
+        -DSTORE_USE_ETCD=OFF -DSTORE_USE_REDIS=OFF -DSTORE_USE_K8S_LEASE=OFF
+        -DUSE_ETCD=OFF -DENABLE_KV_EVENTS=OFF -DUSE_NOF=OFF
+        -DSTORE_USE_JEMALLOC=OFF)
+  else()
+    set(MOONCAKE_BUILD_ROOT ${THIRD_PARTY_PATH}/build/mooncake_pd_v2)
+    set(_mc_stamp "${MOONCAKE_BUILD_ROOT}/.pd_v2_stamp_v4")
+    set(_mc_probe_lib "${MOONCAKE_BUILD_ROOT}/src/libtransfer_engine.a")
+    # mooncake-transfer-engine/CMakeLists.txt has a standalone branch
+    # (`if (NOT GLOBAL_CONFIG)`) much cheaper than the monorepo build.
+    set(_mc_source_arg ${MOONCAKE_SOURCE_ROOT}/mooncake-transfer-engine)
+    set(_mc_extra_args "")
+  endif()
+
+  # The source tree was patched this run, so the previous output is stale.
+  if(_mc_src_patched)
+    file(REMOVE "${_mc_stamp}")
+  endif()
+
+  if(NOT EXISTS "${_mc_stamp}" OR NOT EXISTS "${_mc_probe_lib}")
+    message(STATUS "Building vendored Mooncake at ${MOONCAKE_BUILD_ROOT}")
+    file(MAKE_DIRECTORY ${MOONCAKE_BUILD_ROOT})
+    ProcessorCount(_mc_nproc)
+    if(_mc_nproc EQUAL 0)
+      set(_mc_nproc 8)
+    endif()
+
+    _kllm_vendor_run("Mooncake configure" FALSE
+      COMMAND ${CMAKE_COMMAND}
+              -DCMAKE_BUILD_TYPE=Release
+              -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+              -DUSE_TENT=ON
+              -DUSE_CUDA=${_mc_use_cuda}
+              -DUSE_RDMA=${_mc_use_rdma}
+              -DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}
+              -DCMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}
+              -DCMAKE_PREFIX_PATH=${_mc_prefix_path_arg}
+              -DBUILD_UNIT_TESTS=OFF
+              -DBUILD_EXAMPLES=OFF
+              -DBUILD_BENCHMARK=OFF
+              -DBUILD_TENT_TESTS=OFF
+              ${_mc_extra_args}
+              "-DCMAKE_CXX_FLAGS=${_mc_cxx_flags}"
+              # tent builds libtent_shared.so / libtent_metrics.so as SHARED
+              # with glog+gflags linked in statically. Localize archive-sourced
+              # symbols so each keeps a private flag registry; tent's own API
+              # symbols come from .o files and stay exported.
+              "-DCMAKE_SHARED_LINKER_FLAGS=-L${MOONCAKE_DEPS_PREFIX}/lib -Wl,--exclude-libs,ALL"
+              "-DCMAKE_MODULE_LINKER_FLAGS=-L${MOONCAKE_DEPS_PREFIX}/lib -Wl,--exclude-libs,ALL"
+              -DCMAKE_EXE_LINKER_FLAGS=-L${MOONCAKE_DEPS_PREFIX}/lib
+              -S ${_mc_source_arg}
+              -B ${MOONCAKE_BUILD_ROOT})
+
+    if(_mc_with_store)
+      # Named targets only: `all` also builds pybind11 modules and the
+      # master/bench executables we never link. `mooncake_store` transitively
+      # pulls in transfer_engine, mooncake_common, asio_shared,
+      # cachelib_memory_allocator and mooncake_local_ssd.
+      _kllm_vendor_run("Mooncake store build" FALSE
+        COMMAND ${CMAKE_COMMAND} --build ${MOONCAKE_BUILD_ROOT}
+                --parallel ${_mc_nproc} --target mooncake_store)
+      # TENT is not a dependency of mooncake_store (USE_TENT only adds a compile
+      # definition); the consumer links its archives. The target set varies with
+      # the CUDA/RDMA/CURL probes, so build the whole directory — and with the
+      # Makefile generator `<dir>/all` exists only in the parent directory's
+      # Makefile, so drive the subdirectory build tree directly.
+      set(_mc_tent_build_dir "${MOONCAKE_BUILD_ROOT}/mooncake-transfer-engine/tent")
+      if(EXISTS "${_mc_tent_build_dir}/Makefile")
+        set(_mc_tent_build_args --build ${_mc_tent_build_dir})
+      else()
+        set(_mc_tent_build_args --build ${MOONCAKE_BUILD_ROOT}
+                                --target mooncake-transfer-engine/tent/all)
+      endif()
+      _kllm_vendor_run("Mooncake TENT build" FALSE
+        COMMAND ${CMAKE_COMMAND} ${_mc_tent_build_args} --parallel ${_mc_nproc})
+    else()
+      _kllm_vendor_run("Mooncake transfer-engine build" FALSE
+        COMMAND ${CMAKE_COMMAND} --build ${MOONCAKE_BUILD_ROOT} --parallel ${_mc_nproc})
+    endif()
+
+    file(WRITE "${_mc_stamp}" "ok")
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# 5. Build-tree layout and link targets
+# ---------------------------------------------------------------------------
+# The monorepo build nests the transfer-engine one level deeper than the
+# standalone one; everything below goes through these two roots so the consumers
+# never see the difference.
+if(_mc_monorepo_layout)
+  set(_mc_te ${MOONCAKE_BUILD_ROOT}/mooncake-transfer-engine)
+  set(_mc_common_lib ${MOONCAKE_BUILD_ROOT}/mooncake-common/src/libmooncake_common.a)
+else()
+  set(_mc_te ${MOONCAKE_BUILD_ROOT})
+  set(_mc_common_lib ${MOONCAKE_BUILD_ROOT}/mooncake-common-src/libmooncake_common.a)
+endif()
+set(_mc_tent ${_mc_te}/tent)
+
+if(NOT EXISTS "${_mc_te}/src/libtransfer_engine.a")
+  message(FATAL_ERROR
+    "Mooncake artifacts not found at ${MOONCAKE_BUILD_ROOT}.\n"
+    "Expected: ${_mc_te}/src/libtransfer_engine.a")
+endif()
+
+# libasio.so / libtent_metrics.so are DT_NEEDED but live in the sub-build tree,
+# not next to the plugins. Consumers either stage them alongside the plugin (as
+# setup.py does for the whl) or add these dirs to BUILD_RPATH.
+set(MOONCAKE_RUNTIME_SHARED_LIBS
+    ${MOONCAKE_BUILD_ROOT}/mooncake-common/libasio.so
+    ${_mc_tent}/src/metrics/libtent_metrics.so)
+set(MOONCAKE_RUNTIME_LIB_DIRS
+    ${MOONCAKE_BUILD_ROOT}/mooncake-common
+    ${_mc_tent}/src/metrics)
+
+# ---- usage requirements shared by both plugins ----
+add_library(mooncake_headers INTERFACE)
+target_include_directories(mooncake_headers INTERFACE
+    ${MOONCAKE_SOURCE_ROOT}/mooncake-transfer-engine/include
+    ${MOONCAKE_SOURCE_ROOT}/mooncake-transfer-engine/tent/include
+    ${MOONCAKE_SOURCE_ROOT}/mooncake-common/include
+    # glog / gflags / jsoncpp / yaml-cpp / hiredis / zstd / xxhash headers,
+    # vendored privately rather than taken from the host.
+    ${MOONCAKE_DEPS_PREFIX}/include)
+# Mooncake headers transitively pull in glog (GLOG_USE_GLOG_EXPORT selects the
+# modern symbol export mode upstream uses) and need C++20 for
+# std::string::starts_with.
+target_compile_definitions(mooncake_headers INTERFACE GLOG_USE_GLOG_EXPORT USE_TENT)
+target_compile_features(mooncake_headers INTERFACE cxx_std_20)
+
+# ---- the archives ----
+# --whole-archive: the store/TE/tent engine objects register themselves through
+# static initializers a plain archive link would drop.
+kllm_keep_existing(_mc_whole_archives
+    ${_mc_te}/src/libtransfer_engine.a
+    ${_mc_te}/src/common/base/libbase.a
+    ${_mc_common_lib}
+    ${_mc_tent}/src/libtent.a
+    # CUDA platform: only built when the sub-build ran with USE_CUDA=ON.
+    ${_mc_tent}/src/platform/cuda/libplatform_cuda.a)
+
+# Transports and metastores: which ones exist depends on the sub-build's own
+# CUDA / RDMA / io_uring / CURL probes. Order is load-bearing (hp_tcp before
+# hp_tcp_core, xport_uring before liburing), hence a filtered list, not a glob.
+kllm_keep_existing(_mc_plain_archives
+    ${_mc_tent}/src/platform/libtent_platform_all.a
+    ${_mc_tent}/src/transport/tcp/libtent_xport_tcp.a
+    ${_mc_tent}/src/transport/hp_tcp/libtent_xport_hp_tcp.a
+    ${_mc_tent}/src/transport/hp_tcp/libtent_xport_hp_tcp_core.a
+    ${_mc_tent}/src/transport/bufio/libtent_xport_bufio.a
+    ${_mc_tent}/src/transport/shm/libtent_xport_shm.a
+    ${_mc_tent}/src/transport/rdma/libtent_xport_rdma.a
+    ${_mc_tent}/src/transport/io_uring/libtent_xport_uring.a
+    ${_mc_tent}/src/transport/nvlink/libtent_xport_nvlink.a
+    ${_mc_tent}/src/transport/mnnvl/libtent_xport_mnnvl.a
+    ${_mc_tent}/src/transport/gds/libtent_xport_gds.a
+    ${_mc_tent}/src/metastore/libmetastore_redis.a
+    ${_mc_tent}/src/metastore/libmetastore_http.a
+    ${MOONCAKE_DEPS_PREFIX}/lib/libglog.a
+    ${MOONCAKE_DEPS_PREFIX}/lib/libjsoncpp.a
+    ${MOONCAKE_DEPS_PREFIX}/lib/libyaml-cpp.a
+    ${MOONCAKE_DEPS_PREFIX}/lib/libhiredis.a
+    ${MOONCAKE_DEPS_PREFIX}/lib/liburing.a
+    ${MOONCAKE_DEPS_PREFIX}/lib/libgflags.a)
+
+# mlx5: the CUDA IBGDA transport object references mlx5dv_devx_*; without
+# libmlx5 dlopen fails on "undefined symbol: mlx5dv_devx_free_uar".
+set(_mc_system_libs ibverbs rdmacm numa pthread)
+if(WITH_CUDA)
+  list(APPEND _mc_system_libs mlx5 cudart)
+endif()
+
+# ---- pd_v2's backend: transfer-engine + TENT ----
+add_library(mooncake_tent INTERFACE)
+target_link_libraries(mooncake_tent INTERFACE
+    mooncake_headers
+    -Wl,--whole-archive ${_mc_whole_archives} -Wl,--no-whole-archive
+    ${_mc_tent}/src/metrics/libtent_metrics.so
+    ${_mc_plain_archives}
+    ${_mc_system_libs}
+    ${MOONCAKE_BUILD_ROOT}/mooncake-common/libasio.so)
+# Both plugins are dlopen'd RTLD_GLOBAL next to torch_serving.so, which also
+# links gflags. Without this, gflags' global registry (FLAGS_flagfile, ...) is
+# exported from several modules at once, gflags sees `flagfile` registered twice
+# and the process aborts at startup ("flag 'flagfile' ... being linked both
+# statically and dynamically"). --exclude-libs,ALL localizes every symbol coming
+# from a static archive; the factory entry points live in object files, not
+# archives, so they stay exported.
+target_link_options(mooncake_tent INTERFACE -Wl,--exclude-libs,ALL)
+
+# ---- global_cache_connector's backend: the above plus mooncake-store ----
+# Kept as its own flat link line rather than linking mooncake_tent: nesting two
+# --whole-archive fences on one command line is fragile.
+if(_mc_with_store)
+  set(_mc_store_lib ${MOONCAKE_BUILD_ROOT}/mooncake-store/src/libmooncake_store.a)
+  if(NOT EXISTS "${_mc_store_lib}")
+    message(FATAL_ERROR "Mooncake store artifact not found: ${_mc_store_lib}")
+  endif()
+
+  add_library(mooncake_store_real INTERFACE)
+  target_link_libraries(mooncake_store_real INTERFACE
+      mooncake_headers
+      -Wl,--whole-archive ${_mc_store_lib} ${_mc_whole_archives} -Wl,--no-whole-archive
+      ${MOONCAKE_BUILD_ROOT}/mooncake-store/src/cachelib_memory_allocator/libcachelib_memory_allocator.a
+      ${MOONCAKE_BUILD_ROOT}/mooncake-store/src/local_ssd/libmooncake_local_ssd.a
+      ${_mc_tent}/src/metrics/libtent_metrics.so
+      ${_mc_plain_archives}
+      ${MOONCAKE_DEPS_PREFIX}/lib/libzstd.a
+      ${MOONCAKE_DEPS_PREFIX}/lib/libxxhash.a
+      ${_mc_system_libs}
+      curl
+      ${MOONCAKE_BUILD_ROOT}/mooncake-common/libasio.so)
+  target_link_options(mooncake_store_real INTERFACE -Wl,--exclude-libs,ALL)
+  target_include_directories(mooncake_store_real INTERFACE
+      ${MOONCAKE_SOURCE_ROOT}/mooncake-store/include
+      ${MOONCAKE_SOURCE_ROOT}/mooncake-store/include/cachelib_memory_allocator
+      ${MOONCAKE_SOURCE_ROOT}/mooncake-store/include/cachelib_memory_allocator/include
+      ${MOONCAKE_SOURCE_ROOT}/mooncake-store/include/cachelib_memory_allocator/fake_include)
+  target_compile_definitions(mooncake_store_real INTERFACE
+      YLT_ENABLE_IBV CONFIG_ERDMA USE_HTTP WITH_METRICS)
+  # ylt's coro_rpc client, reached through the store headers.
+  target_compile_options(mooncake_store_real INTERFACE -fcoroutines)
+endif()
+
+message(STATUS "Mooncake ref:    ${PD_V2_MOONCAKE_REF}")
+message(STATUS "Mooncake source: ${MOONCAKE_SOURCE_ROOT}")
+message(STATUS "Mooncake deps:   ${MOONCAKE_DEPS_PREFIX}")
+message(STATUS "Mooncake build:  ${MOONCAKE_BUILD_ROOT} (store=${_mc_with_store})")

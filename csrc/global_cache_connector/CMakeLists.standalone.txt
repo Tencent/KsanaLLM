@@ -15,10 +15,14 @@
 #   cp CMakeLists.standalone.txt CMakeLists_bak.txt
 #   # cmake ../csrc/global_cache_connector/
 #
-#   # 启用真实 Mooncake Store 后端 (编译独立的 libmooncake_connector.so 插件)
+#   # Real Mooncake Store backend (builds the standalone libmooncake_connector.so
+#   # plugin). Needs a prebuilt Mooncake v0.3.14-rc1 (ref: PD_V2_MOONCAKE_REF in
+#   # mooncake.cmake); the standalone build never fetches or builds it.
 #   cmake ../csrc/global_cache_connector/ \
 #     -DUSE_MOONCAKE_REAL_STORE=ON \
-#     -DMOONCAKE_SOURCE_ROOT=/data/mcinstall/Mooncake
+#     -DMOONCAKE_SOURCE_ROOT=<ksana build>/third_party/install/mooncake_pd_v2 \
+#     -DMOONCAKE_BUILD_ROOT=<ksana build>/third_party/build/mooncake_store \
+#     -DMOONCAKE_DEPS_PREFIX=<ksana build>/third_party/install/mooncake_pd_v2_deps
 #
 #   make -j$(nproc)
 #
@@ -70,8 +74,9 @@ endif()
 set(LOGURU_INSTALL_DIR ${THIRD_PARTY_PATH}/install/loguru)
 FetchContent_Declare(
     loguru
-    GIT_REPOSITORY https://github.com/whitelok/loguru.git
-    GIT_TAG f63653183f69c5b8987a4415773ca64d9f3fc2f4
+    GIT_REPOSITORY https://github.com/emilk/loguru.git
+    GIT_TAG v2.1.0
+    GIT_SHALLOW TRUE
     SOURCE_DIR ${LOGURU_INSTALL_DIR}
 )
 add_definitions(-DLOGURU_USE_FMTLIB=1)
@@ -127,15 +132,42 @@ else()
     message(WARNING "CUDA not found. cudaMemcpy calls will fail at runtime.")
 endif()
 
-# ========== Mooncake 依赖 (版本检查 + 自动拉取) ==========
+# ========== Mooncake dependency ==========
+# The standalone build does not reuse cmake/external/mooncake.cmake; the
+# caller must point it at a prebuilt Mooncake (ref: see the file header).
 if(USE_MOONCAKE_REAL_STORE)
-    include(${CONNECTOR_SRC_DIR}/third_party/mooncake.cmake)
+    if(NOT MOONCAKE_SOURCE_ROOT)
+        message(FATAL_ERROR
+            "USE_MOONCAKE_REAL_STORE=ON requires -DMOONCAKE_SOURCE_ROOT=<path to "
+            "a Mooncake checkout at v0.3.14-rc1>. The standalone build does not "
+            "fetch or build Mooncake itself; the main build does that via "
+            "cmake/external/mooncake.cmake, so you can also point this at "
+            "<ksana build>/third_party/install/mooncake_pd_v2 with "
+            "-DMOONCAKE_BUILD_ROOT=<ksana build>/third_party/build/mooncake_store.")
+    endif()
+    if(NOT MOONCAKE_BUILD_ROOT)
+        set(MOONCAKE_BUILD_ROOT "${MOONCAKE_SOURCE_ROOT}/build")
+    endif()
+    if(NOT EXISTS "${MOONCAKE_BUILD_ROOT}/mooncake-store/src/libmooncake_store.a")
+        message(FATAL_ERROR
+            "libmooncake_store.a not found under MOONCAKE_BUILD_ROOT="
+            "${MOONCAKE_BUILD_ROOT}. Build Mooncake first, or pass "
+            "-DMOONCAKE_BUILD_ROOT=<its build dir>.")
+    endif()
+    message(STATUS "Mooncake source: ${MOONCAKE_SOURCE_ROOT}")
+    message(STATUS "Mooncake build:  ${MOONCAKE_BUILD_ROOT}")
+    if(MOONCAKE_DEPS_PREFIX)
+        message(STATUS "Mooncake deps:   ${MOONCAKE_DEPS_PREFIX} (private static)")
+    else()
+        message(STATUS "Mooncake deps:   host packages "
+                       "(pass -DMOONCAKE_DEPS_PREFIX to use a private prefix)")
+    endif()
 endif()
 
-# ========== 插件库: libmooncake_connector.so ==========
-# 仅在 USE_MOONCAKE_REAL_STORE=ON 时编译，包含真实 Mooncake 后端。
-# 运行时由 factory 通过 dlopen 加载。
-# MOONCAKE_SOURCE_ROOT / MOONCAKE_BUILD_ROOT 由 third_party/mooncake.cmake 设置。
+# ========== Plugin: libmooncake_connector.so ==========
+# Built only with USE_MOONCAKE_REAL_STORE=ON; holds the real Mooncake backend
+# and is dlopen'd by the factory at runtime. MOONCAKE_SOURCE_ROOT /
+# MOONCAKE_BUILD_ROOT are supplied by the caller (see above).
 
 if(USE_MOONCAKE_REAL_STORE)
     message(STATUS "Mooncake real store backend enabled — building libmooncake_connector.so")
@@ -166,17 +198,100 @@ if(USE_MOONCAKE_REAL_STORE)
         ${MOONCAKE_SOURCE_ROOT}/mooncake-transfer-engine/include
         ${MOONCAKE_SOURCE_ROOT}/mooncake-common/include
     )
+    if(MOONCAKE_DEPS_PREFIX)
+        target_include_directories(mooncake_connector PRIVATE ${MOONCAKE_DEPS_PREFIX}/include)
+    endif()
+
+    # mooncake-store/include/serialize/serializer.h does a bare
+    # `#include <msgpack.hpp>` that Mooncake never provisions; take it from the
+    # host or from an explicit -DMSGPACK_INCLUDE_DIR.
+    if(NOT MSGPACK_INCLUDE_DIR)
+        find_path(MSGPACK_INCLUDE_DIR msgpack.hpp)
+    endif()
+    if(NOT MSGPACK_INCLUDE_DIR)
+        message(FATAL_ERROR
+            "msgpack.hpp not found. Install msgpack-cxx headers or pass "
+            "-DMSGPACK_INCLUDE_DIR=<dir containing msgpack.hpp> (e.g. "
+            "<ksana build>/third_party/install/msgpack/include).")
+    endif()
+    target_include_directories(mooncake_connector PRIVATE ${MSGPACK_INCLUDE_DIR})
+    # msgpack-c 6.x pulls in Boost headers unless told not to.
+    target_compile_definitions(mooncake_connector PRIVATE MSGPACK_NO_BOOST MSGPACK_CXX17)
+
+    # Which archives exist depends on how the referenced Mooncake tree was
+    # configured (TENT vs classic transfer engine, CUDA, RDMA, io_uring, curl),
+    # so probe the existing build.
+    set(_MC_TENT ${MOONCAKE_BUILD_ROOT}/mooncake-transfer-engine/tent)
+    set(_MC_WHOLE "")
+    set(_MC_PLAIN "")
+    # mlx5: the CUDA IBGDA transport object references mlx5dv_devx_*, so without
+    # libmlx5 dlopen fails with "undefined symbol: mlx5dv_devx_free_uar".
+    set(_MC_MLX5 "")
+    if(EXISTS ${_MC_TENT}/src/platform/cuda/libplatform_cuda.a)
+        set(_MC_MLX5 mlx5)
+    endif()
+    foreach(_mc_opt
+            ${_MC_TENT}/src/libtent.a
+            ${_MC_TENT}/src/platform/cuda/libplatform_cuda.a)
+        if(EXISTS ${_mc_opt})
+            list(APPEND _MC_WHOLE ${_mc_opt})
+        endif()
+    endforeach()
+    foreach(_mc_opt
+            ${MOONCAKE_BUILD_ROOT}/mooncake-store/src/local_ssd/libmooncake_local_ssd.a
+            ${_MC_TENT}/src/metrics/libtent_metrics.so
+            ${_MC_TENT}/src/platform/libtent_platform_all.a
+            ${_MC_TENT}/src/transport/tcp/libtent_xport_tcp.a
+            ${_MC_TENT}/src/transport/hp_tcp/libtent_xport_hp_tcp.a
+            ${_MC_TENT}/src/transport/hp_tcp/libtent_xport_hp_tcp_core.a
+            ${_MC_TENT}/src/transport/bufio/libtent_xport_bufio.a
+            ${_MC_TENT}/src/transport/shm/libtent_xport_shm.a
+            ${_MC_TENT}/src/transport/nvlink/libtent_xport_nvlink.a
+            ${_MC_TENT}/src/transport/mnnvl/libtent_xport_mnnvl.a
+            ${_MC_TENT}/src/transport/gds/libtent_xport_gds.a
+            ${_MC_TENT}/src/transport/rdma/libtent_xport_rdma.a
+            ${_MC_TENT}/src/transport/io_uring/libtent_xport_uring.a
+            ${_MC_TENT}/src/metastore/libmetastore_redis.a
+            ${_MC_TENT}/src/metastore/libmetastore_http.a)
+        if(EXISTS ${_mc_opt})
+            list(APPEND _MC_PLAIN ${_mc_opt})
+        endif()
+    endforeach()
+
+    # glog / gflags / jsoncpp / yaml-cpp / hiredis / zstd / xxhash / liburing:
+    # private static archives when the caller gives a deps prefix (keeps the
+    # gflags registry private per dlopen'd plugin), host shared libs otherwise.
+    set(_MC_DEPS "")
+    if(MOONCAKE_DEPS_PREFIX)
+        foreach(_mc_dep glog jsoncpp yaml-cpp hiredis zstd xxhash uring gflags)
+            if(EXISTS ${MOONCAKE_DEPS_PREFIX}/lib/lib${_mc_dep}.a)
+                list(APPEND _MC_DEPS ${MOONCAKE_DEPS_PREFIX}/lib/lib${_mc_dep}.a)
+            endif()
+        endforeach()
+    else()
+        set(_MC_DEPS glog jsoncpp yaml-cpp hiredis zstd xxhash)
+    endif()
 
     target_link_libraries(mooncake_connector PRIVATE
         loguru
+        # --whole-archive: the store/TE/tent engine objects register themselves
+        # through static initializers a plain archive link would drop.
+        -Wl,--whole-archive
         ${MOONCAKE_BUILD_ROOT}/mooncake-store/src/libmooncake_store.a
-        ${MOONCAKE_BUILD_ROOT}/mooncake-store/src/cachelib_memory_allocator/libcachelib_memory_allocator.a
         ${MOONCAKE_BUILD_ROOT}/mooncake-transfer-engine/src/libtransfer_engine.a
-        ${MOONCAKE_BUILD_ROOT}/mooncake-common/src/libmooncake_common.a
         ${MOONCAKE_BUILD_ROOT}/mooncake-transfer-engine/src/common/base/libbase.a
-        ${MOONCAKE_BUILD_ROOT}/mooncake-asio/libasio.so
-        ibverbs glog numa pthread curl jsoncpp
+        ${MOONCAKE_BUILD_ROOT}/mooncake-common/src/libmooncake_common.a
+        ${_MC_WHOLE}
+        -Wl,--no-whole-archive
+        ${MOONCAKE_BUILD_ROOT}/mooncake-store/src/cachelib_memory_allocator/libcachelib_memory_allocator.a
+        ${_MC_PLAIN}
+        ${_MC_DEPS}
+        ibverbs ${_MC_MLX5} rdmacm numa pthread curl
+        ${MOONCAKE_BUILD_ROOT}/mooncake-common/libasio.so
     )
+    # Keep the vendored gflags/glog registries private to this plugin — see
+    # CMakeLists.txt (the non-standalone build).
+    target_link_options(mooncake_connector PRIVATE -Wl,--exclude-libs,ALL)
 
     if(CUDAToolkit_FOUND)
         target_link_libraries(mooncake_connector PRIVATE CUDA::cudart)

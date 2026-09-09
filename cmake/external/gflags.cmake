@@ -31,11 +31,11 @@ if(NOT _GFLAGS_FORCE_SOURCE)
 endif()
 
 # Source dir of a from-source gflags build, exported for downstream
-# consumers (external/mooncake_tent.cmake installs it into a private
+# consumers (external/mooncake.cmake installs it into a private
 # prefix for the Mooncake tent sub-build's find_package(gflags)). Empty
 # when system gflags is used — in that case the sub-build finds the same
 # system gflags and needs no help. CACHE INTERNAL so the value survives
-# regardless of which CMakeLists.txt later includes external/mooncake_tent.
+# regardless of which CMakeLists.txt later includes external/mooncake.
 set(KSANA_GFLAGS_SOURCE_DIR "" CACHE INTERNAL "gflags source dir for the Mooncake tent sub-build")
 
 if(gflags_FOUND AND NOT _GFLAGS_FORCE_SOURCE)

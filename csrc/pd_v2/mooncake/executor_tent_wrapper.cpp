@@ -51,6 +51,7 @@ Status ExecutorTentWrapper::Initialize(const std::string& metadata_addr, const s
   // Force tent backend. See engine_tent_wrapper.cpp for the rationale —
   // pd_v2 always uses tent, no caller override.
   setenv("MC_USE_TENT", "1", /*overwrite=*/1);
+  setenv("MC_STRICT_LOCAL_NUMA", "1", /*overwrite=*/1);
 
   // MC_TENT_CONF (rpc_server_hostname / topology / transports) is the
   // upstream Mooncake config knob. We ship no default (HCA names + GPU

@@ -72,8 +72,13 @@ if(NOT _KLLM_PD_V2_GLIBC_OK)
   endif()
 endif()
 
-if(ENABLE_PD_V2_MOONCAKE)
-  include(external/mooncake_tent)
+# One provisioning file for both Mooncake consumers (pd_v2's tent backend and
+# global_cache_connector's real store backend): one source tree, one deps
+# prefix, one sub-build. USE_MOONCAKE_REAL_STORE widens that sub-build from the
+# transfer-engine subtree to the whole monorepo, since mooncake-store can only
+# be configured from the root and that build subsumes the tent-only one.
+if(ENABLE_PD_V2_MOONCAKE OR USE_MOONCAKE_REAL_STORE)
+  include(external/mooncake)
 endif()
 
 include_directories(

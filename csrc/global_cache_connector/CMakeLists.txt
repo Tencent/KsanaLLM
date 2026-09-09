@@ -49,13 +49,21 @@ if(WITH_CUDA)
     target_link_libraries(global_cache_connector PRIVATE -lcudart)
 endif()
 
-# ========== 插件库: libmooncake_connector.so ==========
-# 仅在 USE_MOONCAKE_REAL_STORE=ON 时编译，包含真实 Mooncake 后端实现。
-# 运行时由 factory 通过 dlopen 加载。
-# MOONCAKE_SOURCE_ROOT / MOONCAKE_BUILD_ROOT 由 third_party/mooncake.cmake 设置。
+# ========== Plugin: libmooncake_connector.so ==========
+# Built only with USE_MOONCAKE_REAL_STORE=ON; holds the real Mooncake backend
+# and is dlopen'd by the factory at runtime. mooncake_store_real and
+# MOONCAKE_RUNTIME_SHARED_LIBS come from cmake/external/mooncake.cmake, which
+# owns the include dirs, defines, archive list and --whole-archive fence.
 
 if(USE_MOONCAKE_REAL_STORE)
-    include(${CMAKE_CURRENT_SOURCE_DIR}/third_party/mooncake.cmake)
+    if(NOT TARGET mooncake_store_real)
+        message(FATAL_ERROR
+            "USE_MOONCAKE_REAL_STORE=ON but the mooncake_store_real target is "
+            "missing. It is provided by cmake/external/mooncake.cmake, which "
+            "csrc/CMakeLists.txt includes under the same option — if you are "
+            "building this directory standalone, use CMakeLists.standalone.txt "
+            "and pass -DMOONCAKE_SOURCE_ROOT / -DMOONCAKE_BUILD_ROOT explicitly.")
+    endif()
     message(STATUS "Mooncake real store backend enabled — building libmooncake_connector.so")
 
     add_library(mooncake_connector SHARED
@@ -73,34 +81,29 @@ if(USE_MOONCAKE_REAL_STORE)
         INSTALL_RPATH_USE_LINK_PATH OFF
         BUILD_WITH_INSTALL_RPATH TRUE
     )
+    # libasio.so / libtent_metrics.so are DT_NEEDED but live in the Mooncake
+    # sub-build tree, not $ORIGIN. Stage them next to the plugin (as setup.py
+    # does for the whl) so the in-tree dlopen works without LD_LIBRARY_PATH and
+    # the RUNPATH stays free of absolute build paths.
+    add_custom_command(TARGET mooncake_connector POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${MOONCAKE_RUNTIME_SHARED_LIBS}
+                $<TARGET_FILE_DIR:mooncake_connector>
+        COMMENT "Staging Mooncake runtime shared libraries next to libmooncake_connector.so")
 
-    target_compile_definitions(mooncake_connector PRIVATE
-        ENABLE_MOONCAKE_REAL_STORE GLOG_USE_GLOG_EXPORT YLT_ENABLE_IBV
-        CONFIG_ERDMA USE_HTTP WITH_METRICS
-    )
-    target_compile_options(mooncake_connector PRIVATE -fcoroutines)
+    target_compile_definitions(mooncake_connector PRIVATE ENABLE_MOONCAKE_REAL_STORE)
 
     target_include_directories(mooncake_connector PRIVATE
         ${PROJECT_SOURCE_DIR}/csrc
         ${PROJECT_SOURCE_DIR}/3rdparty/mooncake-mock-store/include
-        ${MOONCAKE_SOURCE_ROOT}/mooncake-store/include
-        ${MOONCAKE_SOURCE_ROOT}/mooncake-store/include/cachelib_memory_allocator/include
-        ${MOONCAKE_SOURCE_ROOT}/mooncake-store/include/cachelib_memory_allocator/fake_include
-        ${MOONCAKE_SOURCE_ROOT}/mooncake-store/include/cachelib_memory_allocator
-        ${MOONCAKE_SOURCE_ROOT}/mooncake-transfer-engine/include
-        ${MOONCAKE_SOURCE_ROOT}/mooncake-common/include
     )
 
+    # mooncake_store_real carries the Mooncake include dirs, defines, C++20 and
+    # the whole static link line (see cmake/external/mooncake.cmake).
     target_link_libraries(mooncake_connector PRIVATE
         loguru
         device
-        ${MOONCAKE_BUILD_ROOT}/mooncake-store/src/libmooncake_store.a
-        ${MOONCAKE_BUILD_ROOT}/mooncake-store/src/cachelib_memory_allocator/libcachelib_memory_allocator.a
-        ${MOONCAKE_BUILD_ROOT}/mooncake-transfer-engine/src/libtransfer_engine.a
-        ${MOONCAKE_BUILD_ROOT}/mooncake-common/src/libmooncake_common.a
-        ${MOONCAKE_BUILD_ROOT}/mooncake-transfer-engine/src/common/base/libbase.a
-        ${MOONCAKE_BUILD_ROOT}/mooncake-asio/libasio.so
-        ibverbs glog numa pthread curl jsoncpp
+        mooncake_store_real
     )
 
     if(WITH_CUDA)

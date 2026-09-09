@@ -233,12 +233,13 @@ class BuildExt(build_ext_orig):
         if "-DUSE_MOONCAKE_REAL_STORE=OFF" in cmake_args:
             cmake_options["USE_MOONCAKE_REAL_STORE"] = "OFF"
 
-        # 有预装 Mooncake 时走 MOONCAKE_SOURCE_ROOT，避免 FetchContent 从头编译
-        # 优先环境变量 / CMAKE_ARGS，否则用本机约定路径 /data/mcinstall/Mooncake
+        # A prebuilt Mooncake is used only when MOONCAKE_SOURCE_ROOT is set
+        # explicitly; otherwise cmake fetches and caches it under
+        # build/third_party/install/mooncake_pd_v2.
         if cmake_options.get("USE_MOONCAKE_REAL_STORE") == "ON":
             has_mc_src_arg = any(a.startswith("-DMOONCAKE_SOURCE_ROOT=") for a in cmake_args)
-            if not has_mc_src_arg:
-                mc_src = os.environ.get("MOONCAKE_SOURCE_ROOT", "/data/mcinstall/Mooncake")
+            mc_src = os.environ.get("MOONCAKE_SOURCE_ROOT")
+            if not has_mc_src_arg and mc_src:
                 if os.path.isdir(mc_src):
                     cmake_options["MOONCAKE_SOURCE_ROOT"] = mc_src
                     has_mc_build_arg = any(a.startswith("-DMOONCAKE_BUILD_ROOT=") for a in cmake_args)
@@ -246,6 +247,8 @@ class BuildExt(build_ext_orig):
                         mc_build = os.environ.get("MOONCAKE_BUILD_ROOT", os.path.join(mc_src, "build"))
                         if os.path.isfile(os.path.join(mc_build, "mooncake-store", "src", "libmooncake_store.a")):
                             cmake_options["MOONCAKE_BUILD_ROOT"] = mc_build
+                else:
+                    print(f"MOONCAKE_SOURCE_ROOT={mc_src} is not a directory; ignoring it.")
 
         # Convert the cmake_options dictionary into command-line arguments
         cmake_args.extend([f"-D{key}={value}" for key, value in cmake_options.items()])
@@ -337,15 +340,23 @@ class BuildExt(build_ext_orig):
                 dst_lib_package = package_lib_dir / target_lib   # other libs in /ksana_llm/lib/
             copy_file(str(src_lib), str(dst_lib_package))
 
-        # Mooncake connector 依赖的 libasio.so（同目录 $ORIGIN 可解析）
+        # libmooncake_connector.so needs libasio.so / libtent_metrics.so at
+        # runtime (resolved via $ORIGIN); default to the vendored build dir.
         mc_build = os.environ.get("MOONCAKE_BUILD_ROOT", "")
         if not mc_build:
-            mc_src = os.environ.get("MOONCAKE_SOURCE_ROOT", "/data/mcinstall/Mooncake")
-            mc_build = os.path.join(mc_src, "build")
-        asio_so = pathlib.Path(mc_build) / "mooncake-asio" / "libasio.so"
-        if asio_so.exists():
-            copy_file(str(asio_so), str(package_lib_dir / "libasio.so"))
-            copy_file(str(asio_so), str(deps_lib / "libasio.so"))
+            mc_src = os.environ.get("MOONCAKE_SOURCE_ROOT", "")
+            if mc_src:
+                mc_build = os.path.join(mc_src, "build")
+            else:
+                mc_build = str(build_temp / "third_party" / "build" / "mooncake_store")
+        for rel_so in (
+            os.path.join("mooncake-common", "libasio.so"),
+            os.path.join("mooncake-transfer-engine", "tent", "src", "metrics", "libtent_metrics.so"),
+        ):
+            mc_so = pathlib.Path(mc_build) / rel_so
+            if mc_so.exists():
+                copy_file(str(mc_so), str(package_lib_dir / mc_so.name))
+                copy_file(str(mc_so), str(deps_lib / mc_so.name))
 
         # Copy deepseek-ai deepgemm package
         src_dir = build_temp / "third_party" / "DeepGEMM" / "deep_gemm"
