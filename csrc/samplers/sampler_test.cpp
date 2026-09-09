@@ -11,6 +11,21 @@
 
 using namespace ksana_llm;
 
+// MR !2011 review：clamp 逻辑的纯函数单测（不依赖 GPU fixture）。
+TEST(ClampLogprobsNumTest, ClampBehavior) {
+  // 正常路径：不超过词表，原值返回。
+  EXPECT_EQ(ClampLogprobsNumToVocabSize(2, 100, 1), 2);
+  EXPECT_EQ(ClampLogprobsNumToVocabSize(100, 100, 2), 100);
+  // 超过词表：clamp 到 vocab_size。
+  EXPECT_EQ(ClampLogprobsNumToVocabSize(131072, 100, 3), 100);
+  // vocab_size_padded <= 0：配置异常，不 clamp（避免把数量置 0 引发 topk(0)），原值返回。
+  EXPECT_EQ(ClampLogprobsNumToVocabSize(10, 0, 4), 10);
+  EXPECT_EQ(ClampLogprobsNumToVocabSize(10, -1, 5), 10);
+  // 重复调用：返回值稳定 clamp（req_id 仅用于日志定位）。
+  EXPECT_EQ(ClampLogprobsNumToVocabSize(200, 128, 6), 128);
+  EXPECT_EQ(ClampLogprobsNumToVocabSize(300, 128, 6), 128);
+}
+
 class SamplerTest : public testing::Test {
  protected:
   class DerivedSampler : public Sampler {

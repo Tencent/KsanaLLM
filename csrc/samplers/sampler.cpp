@@ -446,6 +446,8 @@ Status Sampler::SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_r
       continue;
     }
 
+    logprobs_num =
+        ClampLogprobsNumToVocabSize(logprobs_num, sampling_device_parameter.vocab_size_padded, sampling_req.req_id);
     int universal_logprobs_num = logprobs_num > kMinLogprobsNum ? logprobs_num : kMinLogprobsNum;
     std::vector<float> logprobs(universal_logprobs_num);
     std::vector<int64_t> token_ids(universal_logprobs_num);
@@ -607,10 +609,13 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
 
     auto it = sampling_req.request_target->find("logits");
     if (it != sampling_req.request_target->end()) {
-      int input_top_logprobs_num = it->second.input_top_logprobs_num;
-      sampling_req.input_top_logprobs_num = input_top_logprobs_num;
+      // 源头 clamp：per-request 值与 batch max 都不超过 vocab_size_padded，下游 Sampling() 的
+      // 分配与切片天然安全。
+      sampling_req.input_top_logprobs_num = ClampLogprobsNumToVocabSize(it->second.input_top_logprobs_num,
+                                                                        sampling_device_parameter.vocab_size_padded,
+                                                                        sampling_req.req_id);
       sampling_device_parameter.max_input_top_logprobs_num =
-          std::max(sampling_device_parameter.max_input_top_logprobs_num, input_top_logprobs_num);
+          std::max(sampling_device_parameter.max_input_top_logprobs_num, sampling_req.input_top_logprobs_num);
     }
 
     const int vocab_size = batch_schedule_config_.max_vocab_size;

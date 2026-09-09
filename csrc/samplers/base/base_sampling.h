@@ -3,7 +3,10 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
+
 #include "device/device_utils.h"
+#include "utils/logger.h"
 #include "utils/request.h"
 #include "utils/status.h"
 
@@ -36,6 +39,21 @@ struct SamplingDeviceParameter {
   // Platform-specific kernel context (e.g. xdnn::Context* on Kunlun, nullptr otherwise).
   void* device_ctx = nullptr;
 };
+
+// 将请求的 logprobs 数量 clamp 到词表大小内logprobs_num > vocab_size 会让 topk 的 k 超过词表，越界/Core。
+inline int ClampLogprobsNumToVocabSize(int logprobs_num, int vocab_size_padded, int64_t req_id) {
+  if (vocab_size_padded <= 0) {
+    KLLM_LOG_ERROR << "req_id " << req_id << ": invalid vocab_size_padded (" << vocab_size_padded
+                   << "), skip logprobs_num clamp.";
+    return logprobs_num;
+  }
+  if (logprobs_num <= vocab_size_padded) {
+    return logprobs_num;
+  }
+  KLLM_LOG_WARNING << "req_id " << req_id << ": logprobs_num (" << logprobs_num << ") exceeds vocab_size ("
+                   << vocab_size_padded << "), clamping to vocab_size.";
+  return vocab_size_padded;
+}
 
 class BaseSampling {
  public:
