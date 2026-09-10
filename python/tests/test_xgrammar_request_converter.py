@@ -503,7 +503,8 @@ def make_eos_test_serving(
         monkeypatch, tool_parser, decoded_text, uses_structural_tag=True):
     parser_cls = ToolParserManager.get_tool_parser(tool_parser)
     for attribute in ("tool_calls_start_token_id", "tool_calls_end_token_id"):
-        monkeypatch.setattr(parser_cls, attribute, 1)
+        # Not all parsers (e.g. deepseek_v32/v4) define these token ids.
+        monkeypatch.setattr(parser_cls, attribute, 1, raising=False)
 
     serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
     serving.tool_parser = parser_cls
@@ -603,6 +604,45 @@ async def test_full_response_eos_is_scoped_to_structural_tag(
     expected = (
         f"before{eos_token}after" if uses_structural_tag else decoded_text)
     assert response.choices[0].message.content == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_parser", ["deepseek_v32", "deepseek_v4"])
+@pytest.mark.parametrize("tool_choice", ["auto", None])
+async def test_full_response_eos_is_filtered_for_auto_tool_choice(
+        monkeypatch, tool_parser, tool_choice):
+    # Auto tool choice (non structural-tag): the DSML parser strips the EOS
+    # token from the decoded text, and the filtered content must be used
+    # instead of the raw decoded text.
+    eos_token = "<｜end▁of▁sentence｜>"
+    expected_content = "老板，创意图片已生成。\n\n```<yyb-product>\n卡片\n```"
+    decoded_text = expected_content + eos_token
+    serving, _ = make_eos_test_serving(
+        monkeypatch, tool_parser, decoded_text, uses_structural_tag=False)
+
+    status = SimpleNamespace(OK=lambda: True)
+    output = SimpleNamespace(output_tokens=[[1]], logprobs=None)
+    timing = SimpleNamespace(
+        preprocess_time_ms=0,
+        waiting_time_ms=0,
+        encoder_time_ms=0,
+        encoder_queue_time_ms=0,
+        encoder_encode_time_ms=0,
+        encoder_recv_time_ms=0,
+    )
+    request = make_request(
+        tools=make_tools(strict=False), tool_choice=tool_choice)
+
+    response = await serving._chat_completion_full_generator(
+        [(status, output, timing)],
+        request_id="request-id",
+        model_name="test-model",
+        request=request,
+        prompt_tokens_per_request=[0],
+    )
+
+    assert response.choices[0].message.content == expected_content
+    assert eos_token not in response.choices[0].message.content
 
 
 @pytest.mark.asyncio

@@ -1247,9 +1247,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                             message = ChatMessage(
                                 role=role,
                                 reasoning_content=reasoning_content,
-                                content=(tool_call_info.content
-                                            if uses_model_structural_tag
-                                            else content)
+                                content=tool_call_info.content
                             )
                 
                 else:

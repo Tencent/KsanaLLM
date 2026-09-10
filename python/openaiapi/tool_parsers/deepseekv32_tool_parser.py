@@ -223,6 +223,21 @@ class DeepSeekV32ToolParser(ToolParser):
         """
         Streaming incremental parsing tool calls for DeepSeekV32 format.
         Supports multiple consecutive invoke blocks.
+
+        Buffer invariants (must hold across all state transitions below):
+        - ``self._buffer`` always equals "plain text not yet proven non-DSML
+          + tool-call section not yet fully consumed".
+        - Before any return, content already emitted must have been removed
+          from ``_buffer`` (no duplication, no loss).
+        - ``_buffer`` may only be cleared/truncated after its content is
+          proven plain text (non-DSML flush / pre-tag split) or consumed by
+          tool-call parsing.
+
+        Known trade-off: when the pre-tag text and an invoke name are emitted
+        in the same chunk but the model output turns out to be malformed (no
+        real tool call follows), the client has already received the plain
+        text plus an orphan tool-call name. This is inherent to streaming
+        tool-call detection; we choose it over withholding.
         """
         logger.debug(f"previous_text: {previous_text}")
         logger.debug(f"delta_text: {delta_text}")
@@ -247,14 +262,34 @@ class DeepSeekV32ToolParser(ToolParser):
         )
 
         if not has_tool_call and not potentially_dsml and not ends_with_prefix:
+            # Emit the whole buffer, not just delta_text: a previous chunk
+            # may have been withheld because it ended with a potential DSML
+            # tag prefix (e.g. "<"), and that withheld text must be flushed
+            # together with the current chunk.
+            content_to_emit = current_text
             self._buffer = ""
             for e_token in [self.eot_token, self.invoke_end_token]:
-                if e_token in delta_text:
-                    delta_text = delta_text.replace(e_token, "")
-            return DeltaMessage(content=delta_text)
+                if e_token in content_to_emit:
+                    content_to_emit = content_to_emit.replace(e_token, "")
+            if content_to_emit:
+                return DeltaMessage(content=content_to_emit)
+            return None
 
         if not hasattr(self, "_tool_indices"):
             self._tool_indices = self._get_tool_indices(request.tools)
+
+        # If the buffer now contains a real tool-call section, flush the
+        # normal text preceding it first (this text may include chunks that
+        # were withheld while checking whether "<" began a DSML tag).
+        pre_tag_content = None
+        if has_tool_call:
+            bot_idx = current_text.find(self.bot_token)
+            if bot_idx == -1:
+                bot_idx = current_text.find("<｜DSML｜invoke")
+            if bot_idx > 0:
+                pre_tag_content = current_text[:bot_idx]
+                self._buffer = current_text[bot_idx:]
+                current_text = self._buffer
 
         all_calls: list[DeltaToolCall] = []
         try:
@@ -362,15 +397,34 @@ class DeepSeekV32ToolParser(ToolParser):
                     # Wait for more chunks until we see </｜DSML｜invoke>
                     break
 
+            # All invoke blocks are consumed. If the function_calls end tag
+            # is now complete, drop it together with any leftover whitespace
+            # inside the tool-call section, so trailing normal text is not
+            # mistaken for DSML content and withheld forever.
+            eot_idx = current_text.find(self.eot_token)
+            if eot_idx != -1 and "<｜DSML｜invoke" not in current_text[:eot_idx]:
+                self._buffer = current_text[eot_idx + len(self.eot_token):]
+                current_text = self._buffer
+
             # No more invoke blocks found
             if all_calls:
+                if pre_tag_content:
+                    return DeltaMessage(content=pre_tag_content,
+                                        tool_calls=all_calls)
                 return DeltaMessage(tool_calls=all_calls)
+            elif pre_tag_content:
+                return DeltaMessage(content=pre_tag_content)
             else:
                 return None
 
         except (IndexError, ValueError, AttributeError, TypeError, KeyError):
             logger.error("Error trying to handle streaming tool call")
-            return DeltaMessage(content=current_text)
+            fallback = (pre_tag_content or "") + current_text
+            # Strip complete DSML end tags so the error path does not leak
+            # raw tag syntax to the client as plain content.
+            for e_token in [self.eot_token, self.invoke_end_token]:
+                fallback = fallback.replace(e_token, "")
+            return DeltaMessage(content=fallback)
 
     # TODO(winminkong): Add structure tags
     # def structure_info(self) -> _GetInfoFunc:
