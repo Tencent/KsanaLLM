@@ -39,6 +39,18 @@ void BasicWorkloadBalancer::AddInferRequests(std::vector<InferRequestPtr>& reque
 
   std::lock_guard<std::mutex> guard(mu_);
   std::vector<size_t> dp_req_loads(dp_num_, 0);
+  std::vector<size_t> dp_token_loads(dp_num_, 0);
+  const auto remaining_tokens = [](const InferRequest& req) -> size_t {
+    int64_t tokens_num = 0;
+    if (req.forwarding_tokens.size() > 0) {
+      tokens_num = static_cast<int64_t>(req.forwarding_tokens.size()) - static_cast<int64_t>(req.kv_cached_token_num);
+    } else {
+      tokens_num = static_cast<int64_t>(req.input_tokens.size()) - static_cast<int64_t>(req.kv_cached_token_num);
+    }
+    tokens_num = tokens_num > 0 ? tokens_num : 1;
+    return static_cast<size_t>(tokens_num);
+  };
+
   // Sum schedule_states[row][dp_idx] over every row to obtain the global load
   // of each DP rank. Default EDS populates only row 0; the legacy
   // pp_multibatch_wb_strategy may populate several PP-batch rows.
@@ -49,15 +61,34 @@ void BasicWorkloadBalancer::AddInferRequests(std::vector<InferRequestPtr>& reque
       const DpScheduleState& dp_state = context.GetDpScheduleState(schedule_state_row_index, dp_idx);
       dp_req_loads[dp_idx] +=
           dp_state.preprocessing_reqs.size() + dp_state.prefilling_reqs.size() + dp_state.decoding_reqs.size();
+      for (const auto& item : dp_state.preprocessing_reqs) {
+        dp_token_loads[dp_idx] += remaining_tokens(*item.second);
+      }
+      for (const auto& req : dp_state.prefilling_reqs) {
+        dp_token_loads[dp_idx] += remaining_tokens(*req);
+      }
+      for (const auto& req : dp_state.decoding_reqs) {
+        dp_token_loads[dp_idx] += remaining_tokens(*req);
+      }
     }
   }
 
   const auto get_rr_distance = [this](size_t dp_idx) { return (dp_idx + dp_num_ - next_dp_idx_) % dp_num_; };
 
+  // Sort a copy so the caller's request order is unchanged (PP distributor depends on it).
+  std::vector<InferRequestPtr> sorted_reqs;
+  sorted_reqs.reserve(requests.size());
   for (auto& req : requests) {
-    if (req == nullptr) {
-      continue;
+    if (req != nullptr) {
+      sorted_reqs.push_back(req);
     }
+  }
+  std::stable_sort(sorted_reqs.begin(), sorted_reqs.end(),
+                   [&remaining_tokens](const InferRequestPtr& lhs, const InferRequestPtr& rhs) {
+                     return remaining_tokens(*lhs) > remaining_tokens(*rhs);
+                   });
+
+  for (auto& req : sorted_reqs) {
     size_t best_dp_idx = 0;
     bool has_best = false;
     for (size_t dp_idx = 0; dp_idx < dp_num_; ++dp_idx) {
@@ -70,13 +101,22 @@ void BasicWorkloadBalancer::AddInferRequests(std::vector<InferRequestPtr>& reque
         best_dp_idx = dp_idx;
         continue;
       }
-      if (dp_req_loads[dp_idx] == dp_req_loads[best_dp_idx] && get_rr_distance(dp_idx) < get_rr_distance(best_dp_idx)) {
+      if (dp_req_loads[dp_idx] != dp_req_loads[best_dp_idx]) {
+        continue;
+      }
+      if (dp_token_loads[dp_idx] < dp_token_loads[best_dp_idx]) {
+        best_dp_idx = dp_idx;
+        continue;
+      }
+      if (dp_token_loads[dp_idx] == dp_token_loads[best_dp_idx] &&
+          get_rr_distance(dp_idx) < get_rr_distance(best_dp_idx)) {
         best_dp_idx = dp_idx;
       }
     }
 
     req->attn_dp_group_id = static_cast<uint32_t>(best_dp_idx);
     ++dp_req_loads[best_dp_idx];
+    dp_token_loads[best_dp_idx] += remaining_tokens(*req);
     next_dp_idx_ = (best_dp_idx + 1) % dp_num_;
   }
 }

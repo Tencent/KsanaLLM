@@ -111,7 +111,7 @@ TEST_F(BasicWorkloadBalancerTest, MultiDpAssignAndQuotaFollowLoadBalance) {
   EXPECT_EQ(incoming[0]->attn_dp_group_id, 1u);
   EXPECT_EQ(incoming[1]->attn_dp_group_id, 2u);
   EXPECT_EQ(incoming[2]->attn_dp_group_id, 1u);
-  EXPECT_EQ(incoming[3]->attn_dp_group_id, 2u);
+  EXPECT_EQ(incoming[3]->attn_dp_group_id, 0u);
 
   PlanningBatch batch;
   batch.dp_batches.resize(3);
@@ -137,6 +137,111 @@ TEST_F(BasicWorkloadBalancerTest, MultiDpAssignAndQuotaFollowLoadBalance) {
   EXPECT_EQ(quotas[3].step_token_limit, 4);
   EXPECT_EQ(quotas[4].step_token_limit, 4);
   EXPECT_EQ(quotas[5].step_token_limit, 4);
+}
+
+TEST_F(BasicWorkloadBalancerTest, MultiDpEqualLengthSplitAcrossGroups) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/2, /*max_batch_size=*/8, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/12);
+  ScheduleState schedule_state;
+  schedule_state.schedule_states.resize(1);
+  schedule_state.schedule_states[0].resize(2);
+  ScheduleContext context;
+  context.SetScheduleState(&schedule_state);
+
+  std::vector<std::shared_ptr<InferRequest>> incoming;
+  incoming.push_back(CreateInferRequest(/*req_id=*/10, /*planning_query_len=*/16, /*sampling_token_num=*/1));
+  incoming.push_back(CreateInferRequest(/*req_id=*/11, /*planning_query_len=*/16, /*sampling_token_num=*/1));
+
+  balancer.AddInferRequests(incoming, context);
+  ASSERT_EQ(incoming.size(), 2u);
+  EXPECT_NE(incoming[0]->attn_dp_group_id, incoming[1]->attn_dp_group_id);
+}
+
+TEST_F(BasicWorkloadBalancerTest, MultiDpMixedLengthPrefersLongerFirstAcrossGroups) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/2, /*max_batch_size=*/8, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/12);
+  ScheduleState schedule_state;
+  schedule_state.schedule_states.resize(1);
+  schedule_state.schedule_states[0].resize(2);
+  ScheduleContext context;
+  context.SetScheduleState(&schedule_state);
+
+  std::vector<std::shared_ptr<InferRequest>> incoming;
+  incoming.push_back(CreateInferRequest(/*req_id=*/300, /*planning_query_len=*/300, /*sampling_token_num=*/1));
+  incoming.push_back(CreateInferRequest(/*req_id=*/32000, /*planning_query_len=*/32000, /*sampling_token_num=*/1));
+  const int64_t short_req_id = incoming[0]->req_id;
+
+  balancer.AddInferRequests(incoming, context);
+  ASSERT_EQ(incoming.size(), 2u);
+  EXPECT_EQ(incoming[0]->req_id, short_req_id);
+  EXPECT_EQ(incoming[0]->attn_dp_group_id, 1u);
+  EXPECT_EQ(incoming[1]->attn_dp_group_id, 0u);
+}
+
+TEST_F(BasicWorkloadBalancerTest, MultiDpCountImbalanceIgnoresTokenWhenCountsDiffer) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/2, /*max_batch_size=*/8, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/12);
+  ScheduleState schedule_state;
+  schedule_state.schedule_states.resize(1);
+  schedule_state.schedule_states[0].resize(2);
+  schedule_state.schedule_states[0][0].decoding_reqs.push_back(
+      CreateInferRequest(/*req_id=*/1, /*planning_query_len=*/8000, /*sampling_token_num=*/1));
+  ScheduleContext context;
+  context.SetScheduleState(&schedule_state);
+
+  std::vector<std::shared_ptr<InferRequest>> incoming;
+  incoming.push_back(CreateInferRequest(/*req_id=*/2, /*planning_query_len=*/8, /*sampling_token_num=*/1));
+
+  balancer.AddInferRequests(incoming, context);
+  ASSERT_EQ(incoming.size(), 1u);
+  EXPECT_EQ(incoming[0]->attn_dp_group_id, 1u);
+}
+
+TEST_F(BasicWorkloadBalancerTest, MultiDpTiedCountPicksMinInflightTokens) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/2, /*max_batch_size=*/8, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/12);
+  ScheduleState schedule_state;
+  schedule_state.schedule_states.resize(1);
+  schedule_state.schedule_states[0].resize(2);
+  schedule_state.schedule_states[0][0].decoding_reqs.push_back(
+      CreateInferRequest(/*req_id=*/1, /*planning_query_len=*/8000, /*sampling_token_num=*/1));
+  schedule_state.schedule_states[0][1].decoding_reqs.push_back(
+      CreateInferRequest(/*req_id=*/2, /*planning_query_len=*/8, /*sampling_token_num=*/1));
+  ScheduleContext context;
+  context.SetScheduleState(&schedule_state);
+
+  std::vector<std::shared_ptr<InferRequest>> incoming;
+  incoming.push_back(CreateInferRequest(/*req_id=*/3, /*planning_query_len=*/4000, /*sampling_token_num=*/1));
+
+  balancer.AddInferRequests(incoming, context);
+  ASSERT_EQ(incoming.size(), 1u);
+  EXPECT_EQ(incoming[0]->attn_dp_group_id, 1u);
+}
+
+TEST_F(BasicWorkloadBalancerTest, MultiDpNonPositiveRemainingTokensCountAsOne) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/2, /*max_batch_size=*/8, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/12);
+  ScheduleState schedule_state;
+  schedule_state.schedule_states.resize(1);
+  schedule_state.schedule_states[0].resize(2);
+  // Counts tie at 1/1, so the token sum decides. DP1 holds a request whose
+  // remaining tokens are negative: counted as 1 it keeps DP1 the lighter side,
+  // while an unclamped subtraction wraps to a huge value and DP1 looks heaviest.
+  schedule_state.schedule_states[0][0].decoding_reqs.push_back(
+      CreateInferRequest(/*req_id=*/1, /*planning_query_len=*/2, /*sampling_token_num=*/1));
+  auto negative_remaining = CreateInferRequest(/*req_id=*/2, /*planning_query_len=*/8, /*sampling_token_num=*/1);
+  negative_remaining->forwarding_tokens = {1, 2};
+  negative_remaining->kv_cached_token_num = 10;
+  schedule_state.schedule_states[0][1].decoding_reqs.push_back(negative_remaining);
+  ScheduleContext context;
+  context.SetScheduleState(&schedule_state);
+
+  std::vector<std::shared_ptr<InferRequest>> incoming;
+  incoming.push_back(CreateInferRequest(/*req_id=*/3, /*planning_query_len=*/16, /*sampling_token_num=*/1));
+
+  balancer.AddInferRequests(incoming, context);
+  ASSERT_EQ(incoming.size(), 1u);
+  EXPECT_EQ(incoming[0]->attn_dp_group_id, 1u);
 }
 
 TEST_F(BasicWorkloadBalancerTest, MultiDpRejectWhenGlobalPlanningBatchQuotaExceeded) {

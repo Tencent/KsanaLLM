@@ -1,0 +1,10 @@
+{
+  "spec_dir": "spec/scheduler/no-tapd-eds-dp-count-then-token-20260908/",
+  "produced_by_commit": "45106bc30cdb91c440058a3113b4f44d530769d3",
+  "produced_at": "2026-09-08T03:47:06Z",
+  "unit_test_targets": ["basic_workload_balancer_test"],
+  "integration_test_requested": false,
+  "retry_count": 0,
+  "max_retries": 3,
+  "prior_failure_summary": null
+}
