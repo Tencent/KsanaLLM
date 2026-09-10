@@ -663,6 +663,12 @@ template int XpuStridedSlice<int64_t>(xpukernel::Context*, const int64_t*, int64
 template <typename T>
 int XpuConcat(xpukernel::Context* ctx, const std::vector<const T*>& x_list, T* y,
               const std::vector<std::vector<int64_t>>& xshape_list, int64_t axis) {
+  // xdnn_pytorch 的 concat 要求至少一个输入张量（内部 assert x_list.size() >= 1，见
+  // concat.cpp:258）。空输入时早退返回 0（成功、无操作），把守卫内建在 wrapper 里，
+  // 使调用点无需自行判空（与 CUDA 侧 InvokeCopyElements 的 num_elements==0 早退语义一致）。
+  if (x_list.empty()) {
+    return 0;
+  }
   std::vector<const xdnn_t<T>*> xdnn_list;
   xdnn_list.reserve(x_list.size());
   for (const T* p : x_list) {

@@ -6,6 +6,7 @@
 #include "layers/add_layer.h"
 #include "layers/all_reduce_residual_add_norm_layer.h"
 #include "layers/assemble_tokens_hidden_layer.h"
+#include "layers/emb_lookup_layer.h"
 #include "layers/input_refit_layer.h"
 #include "layers/nccl_all_reduce_sum_layer.h"
 
@@ -400,6 +401,121 @@ TEST_F(LayerTest, AllReduceResidualAddNormLayerTest) {
   for (int cur_rank = 0; cur_rank < device_count; cur_rank++) {
     run_threads[cur_rank]->join();
   }
+#endif
+}
+
+// ============================================================================
+// EmbLookupLayer — learned-absolute position embedding (GPT-2 style, e.g. gpt_moe).
+//
+// Cross-platform test (CUDA + KUNLUN). Both backends must satisfy the same contract:
+//   output[i] = emb_weight[ids[i]] + pos_weight[steps[i]]
+// NVIDIA folds the position add into its fused LookupEmbedding kernel; KUNLUN gathers
+// pos_weight[steps[i], :] (XpuIndexSelect) and adds it (XpuAdd). With prefix_offsets all
+// zero and emb_scale == 1.0 (gpt_moe's config), the two backends compute bit-for-bit the
+// same math, so a single CPU reference validates both.
+//
+// NOTE: emb_scale is deliberately 1.0 here. NVIDIA's fused kernel scales the token embedding
+// by emb_scale even on the position-encoding path, whereas KUNLUN never applies a scale — so
+// with emb_scale != 1.0 the two backends would diverge. gpt_moe uses emb_scale == 1.0, which
+// is the configuration this test locks in.
+// ============================================================================
+TEST_F(LayerTest, EmbLookupPositionEncodingTest) {
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+  constexpr int kDeviceRank = 0;
+  using dtype = half_float::half;
+
+  // Small but non-trivial shapes. vocab/pos rows chosen so ids and steps hit distinct rows.
+  constexpr size_t vocab_size = 16;
+  constexpr size_t max_pos = 8;  // learned position table row count
+  constexpr size_t hidden = 32;
+  const std::vector<int32_t> ids_host = {0, 5, 10, 15, 3};
+  // Absolute positions for each token (single sequence, positions 0..4). Stored as int64:
+  // byte-compatible with NVIDIA's size_t* read and required by KUNLUN's XpuIndexSelect.
+  const std::vector<int64_t> steps_host = {0, 1, 2, 3, 4};
+  const size_t token_num = ids_host.size();
+
+  // Host-side embedding and position tables (deterministic random).
+  std::default_random_engine eng(1234);
+  std::uniform_real_distribution<float> random_range(-1, 1);
+  std::vector<dtype> emb_host(vocab_size * hidden);
+  std::vector<dtype> pos_host(max_pos * hidden);
+  for (auto& v : emb_host) v = static_cast<dtype>(random_range(eng));
+  for (auto& v : pos_host) v = static_cast<dtype>(random_range(eng));
+
+  // Device tensors.
+  Tensor emb_weight(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {vocab_size, hidden});
+  Tensor pos_weight(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_pos, hidden});
+  Tensor input_ids(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {token_num});
+  Tensor steps(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {token_num});
+  Tensor output(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {token_num, hidden});
+
+  // CSR offsets for a single sequence of length token_num. prefix_offsets all zero so the
+  // fused NVIDIA kernel's per-token index equals the flat token index (matching KUNLUN).
+  Tensor ids_offsets(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {2});
+  Tensor prefix_offsets(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {2});
+  const std::vector<size_t> ids_offsets_host = {0, token_num};
+  const std::vector<size_t> prefix_offsets_host = {0, 0};
+
+  auto stream = context_->device->GetMemoryManageStream();
+  MemcpyAsync(emb_weight.GetPtr<void>(), emb_host.data(), emb_weight.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, stream);
+  MemcpyAsync(pos_weight.GetPtr<void>(), pos_host.data(), pos_weight.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, stream);
+  MemcpyAsync(input_ids.GetPtr<void>(), ids_host.data(), input_ids.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, stream);
+  MemcpyAsync(steps.GetPtr<void>(), steps_host.data(), steps.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, stream);
+  MemcpyAsync(ids_offsets.GetPtr<void>(), ids_offsets_host.data(), ids_offsets.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+              stream);
+  MemcpyAsync(prefix_offsets.GetPtr<void>(), prefix_offsets_host.data(), prefix_offsets.GetTotalBytes(),
+              MEMCPY_HOST_TO_DEVICE, stream);
+  StreamSynchronize(stream);
+
+  // Init the layer exactly as common_model.cpp does on the LEARNED_ABSOLUTE path:
+  //   {use_emb_scale=false, emb_scale=1.0f, pos_weight_ptr, pos_num=max_pos, pos_hidden=hidden}
+  // NVIDIA Init reads the first three and ignores the rest; KUNLUN reads all five. Both param
+  // loops are length-guarded, so passing five is safe on both backends.
+  EmbLookupLayer emb_layer;
+  const float emb_scale = 1.0f;
+  ASSERT_TRUE(emb_layer
+                  .Init({/*use_emb_scale=*/false, emb_scale, pos_weight.GetPtr<void>(), pos_weight.shape[0],
+                         pos_weight.shape[1]},
+                        runtime_config, context_, kDeviceRank)
+                  .OK());
+
+  ASSERT_TRUE(emb_layer.Forward(&input_ids, &ids_offsets, &prefix_offsets, &emb_weight, &output, &steps).OK());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  // Verify output shape.
+  ASSERT_EQ(output.shape.size(), 2u);
+  EXPECT_EQ(output.shape[0], token_num);
+  EXPECT_EQ(output.shape[1], hidden);
+
+  // Compare against CPU reference: output[i] = emb[ids[i]] + pos[steps[i]].
+  std::vector<dtype> output_host(token_num * hidden);
+  Memcpy(output_host.data(), output.GetPtr<void>(), output.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  for (size_t t = 0; t < token_num; ++t) {
+    const int32_t id = ids_host[t];
+    const int64_t step = steps_host[t];
+    for (size_t h = 0; h < hidden; ++h) {
+      const float expected =
+          static_cast<float>(emb_host[id * hidden + h]) + static_cast<float>(pos_host[step * hidden + h]);
+      const float actual = static_cast<float>(output_host[t * hidden + h]);
+      EXPECT_NEAR(actual, expected, 1e-2) << "mismatch at token " << t << " (id=" << id << ", step=" << step
+                                          << "), hidden " << h;
+    }
+  }
+
+  // Sanity: token 0 (position 0) must include the position-0 row, i.e. output != token embedding alone.
+  bool differs_from_token_only = false;
+  for (size_t h = 0; h < hidden; ++h) {
+    const float diff = static_cast<float>(output_host[h]) - static_cast<float>(emb_host[ids_host[0] * hidden + h]);
+    if (diff > 1e-3 || diff < -1e-3) {
+      differs_from_token_only = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(differs_from_token_only) << "position-0 embedding was not added onto token 0";
+
+  KLLM_LOG_INFO << "EmbLookupPositionEncodingTest passed successfully!";
+#else
+  GTEST_SKIP() << "EmbLookupLayer position-encoding test requires CUDA or KUNLUN";
 #endif
 }
 

@@ -513,6 +513,25 @@ size_t Sampler::CopyProbsOutput(std::vector<SamplingRequest>& sampling_reqs, Str
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeCopyElements(
         device_prob_ptrs_, device_prob_, selected_probability_device_ptrs.size(), stream.Get()));
   }
+#elif defined(ENABLE_KUNLUN)
+  // NOTE(zhongzhicao): KUNLUN 没有 CUDA 的 device 端 pointer-gather kernel
+  // (llm_kernels::nvidia::InvokeCopyElements 把散落在 logits_buf 各处的目标概率聚成连续 device buffer).
+  // 这里用 XpuConcat 等价复刻: 每个 selected_probability_device_ptrs[i] 是 device 地址，指向 logits_buf
+  // 里某个「已 softmax」的概率，把它们各视作 {1} 张量沿 axis=0 concat 进连续的 device_prob_
+  // (与 CUDA 路径共用同一 buffer，KUNLUN 下也已分配)。
+  // 适配 HEAD 的 Launch+Finalize 两段式: 这里只做 device 端 gather (不做 D2H、不做 sync)，
+  // D2H 延迟到 LaunchSampling 统一走 d2h_stream (与 CUDA 路径对称)。
+  if (!selected_probability_device_ptrs.empty()) {
+    auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(GetXpuKernelCtxPtr(context_->device.get(), stream));
+    std::vector<const float*> x_list(selected_probability_device_ptrs.begin(),
+                                      selected_probability_device_ptrs.end());
+    std::vector<std::vector<int64_t>> xshape_list(selected_probability_device_ptrs.size(),
+                                                   std::vector<int64_t>{1});
+    int concat_ret = XpuConcat<float>(xpuctx, x_list, device_prob_, xshape_list, /*axis=*/0);
+    if (concat_ret != 0) {
+      KLLM_LOG_ERROR << "CopyProbsOutput: XpuConcat failed, ret=" << concat_ret;
+    }
+  }
 #else
   std::fill(host_probs_, host_probs_ + selected_probability_device_ptrs.size(), 0.0f);
 #endif
@@ -808,6 +827,11 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
     std::fill(host_output_tokens_, host_output_tokens_ + sampling_device_parameter.bs, 0);
   }
 #ifdef ENABLE_CUDA
+  if (selected_probability_count > 0) {
+    MemcpyAsync(host_probs_, device_prob_, sizeof(float) * selected_probability_count, MEMCPY_DEVICE_TO_HOST,
+                d2h_stream);
+  }
+#elif defined(ENABLE_KUNLUN)
   if (selected_probability_count > 0) {
     MemcpyAsync(host_probs_, device_prob_, sizeof(float) * selected_probability_count, MEMCPY_DEVICE_TO_HOST,
                 d2h_stream);

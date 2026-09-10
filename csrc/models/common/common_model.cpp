@@ -132,9 +132,19 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
   emb_lookup_layer_ = std::make_shared<EmbLookupLayer>();
   if (model_run_config_.position_encoding == PositionEncoding::LEARNED_ABSOLUTE) {
     Tensor position_weight = base_weight->GetModelWeights("model.embed_positions.weight");
-    emb_lookup_layer_->Init(
-        {model_run_config_.use_emb_scale, model_run_config_.emb_scale, position_weight.GetPtr<void>()}, runtime_config_,
-        context_, rank_);
+    // The 4th/5th Init params are the position table's row count (pos_num) and hidden dim (pos_hidden),
+    // consumed by Kunlun only (NVIDIA ignores both); both are validated below against the model config.
+    KLLM_CHECK_WITH_INFO(position_weight.shape[1] == static_cast<size_t>(hidden_units),
+                         fmt::format("EmbLookupLayer: position_weight hidden dim ({}) must equal model "
+                                     "hidden_units ({}).",
+                                     position_weight.shape[1], hidden_units));
+    KLLM_CHECK_WITH_INFO(
+        position_weight.shape[0] == static_cast<size_t>(base_model_config_->max_position_embeddings),
+        fmt::format("EmbLookupLayer: position_weight row count ({}) must equal max_position_embeddings ({}).",
+                    position_weight.shape[0], base_model_config_->max_position_embeddings));
+    emb_lookup_layer_->Init({model_run_config_.use_emb_scale, model_run_config_.emb_scale,
+                             position_weight.GetPtr<void>(), position_weight.shape[0], position_weight.shape[1]},
+                            runtime_config_, context_, rank_);
   } else {
     emb_lookup_layer_->Init({model_run_config_.use_emb_scale, model_run_config_.emb_scale}, runtime_config_, context_,
                             rank_);
@@ -351,10 +361,19 @@ Status CommonModel::EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContex
                  << Vector2Str(residual_buffer[0].shape);
   auto* typed_emb = static_cast<EmbLookupLayer*>(emb_lookup_layer_.get());
   if (model_run_config_.emb_lookup_use_rotary_embedding_pos) {
-    STATUS_CHECK_RETURN(typed_emb->Forward(
-        &forwarding_context.GetModelInput()->input_ids, &forwarding_context.GetModelInput()->input_offset_uint64_tensor,
-        &forwarding_context.GetModelInput()->input_prefix_uint64_tensor, &embedding_weight, &residual_buffer[0],
-        &forwarding_context.GetModelInput()->flash_meta->rotary_embedding_pos));
+    // NOTE(zhongzhicao): steps 取共享 attention meta 的 rotary_embedding_pos 整段视图，而非
+    // flash_meta->rotary_embedding_pos（后者仅为 prefill 视图）。该共享 tensor 的 base 指向偏移 0，
+    // shape[0] 在 BuildAttentionMetas 之后已累加为本 step 写入的总 token 数（顺序为 prefill 在前、
+    // decode 在后），恰好是 [0, token_num) 视图。flash_meta 视图在纯 decode step 为空/悬空，会导致
+    // warmup 的 DECODE 阶段 index_select 读到空指针（[INVALID-MEMORY]）。对纯 prefill step，该整段
+    // 视图与原 flash_meta 视图完全一致（同 base、同长度），因此不改变 prefill 的原有行为，
+    // 仅为保证 warmup（含 decode）通过。
+    auto& shared_rotary_embedding_pos =
+        forwarding_context.GetModelInput()->shared_attention_meta->GetStandard()->rotary_embedding_pos;
+    STATUS_CHECK_RETURN(typed_emb->Forward(&forwarding_context.GetModelInput()->input_ids,
+                                           &forwarding_context.GetModelInput()->input_offset_uint64_tensor,
+                                           &forwarding_context.GetModelInput()->input_prefix_uint64_tensor,
+                                           &embedding_weight, &residual_buffer[0], &shared_rotary_embedding_pos));
     KLLM_LOG_DEBUG << "CommonModel::EmbedTokensUseGpu after emb residual_buffer.shape:"
                    << Vector2Str(residual_buffer[0].shape);
   } else {
@@ -572,10 +591,8 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
 
 #ifdef ENABLE_KUNLUN
   // Decode XPU graph (embed+layers+lm_head on TP=1). Prefill / profile / CPU-embed stay eager.
-  if (!runtime_config_.is_profile_mode && xpu_graph_enabled_ && !graph_replay_disabled_ &&
-      !prefix_caching_enabled_ &&
-      forwarding_context_->GetModelInput()->multi_token_request_num == 0 &&
-      !runtime_config_.embed_tokens_use_cpu) {
+  if (!runtime_config_.is_profile_mode && xpu_graph_enabled_ && !graph_replay_disabled_ && !prefix_caching_enabled_ &&
+      forwarding_context_->GetModelInput()->multi_token_request_num == 0 && !runtime_config_.embed_tokens_use_cpu) {
     STATUS_CHECK_RETURN(DecodeForwardWithGraph(base_weight, forward_reqs, run_mode));
     time_t end_time_ms = ProfileTimer::GetCurrentTimeInMs();
     KLLM_LOG_DEBUG << "CommonModel Forward, time cost=" << end_time_ms - start_time_ms << "ms";

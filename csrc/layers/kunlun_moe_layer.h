@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include "layers/activation_layer.h"
 #include "layers/base_moe_layer.h"
 
 namespace ksana_llm {
@@ -46,6 +47,10 @@ class KunlunMoeLayer : public BaseMoeLayer {
   float routed_scaling_factor_;
   uint32_t num_expert_group_ = 1;
   uint32_t topk_group_ = 1;
+
+  // Expert activation type and gated-ness, validated once in Init (params_ never changes after Init).
+  ActivationType act_type_ = ActivationType::Swiglu;
+  bool is_gated_ = true;  // true if act_type_ == Swiglu (fused gate|up FC1, dim 2*I; GELU is non-gated, dim I)
 
   // Quantization control
   bool use_e_score_correction_bias_ = false;

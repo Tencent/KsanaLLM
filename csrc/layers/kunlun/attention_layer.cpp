@@ -97,7 +97,14 @@ Status AttentionLayer::Init(const std::vector<std::any>& parameters, const Runti
     enable_qk_pre_norm_before_rotary_pos_ = std::any_cast<const bool>(parameters[parameter_index++]);
   }
 
-  no_rope_ = (position_encoding == PositionEncoding::NO_ROPE);
+  // LEARNED_ABSOLUTE (GPT-2 style, e.g. gpt_moe) carries position information via the
+  // learned position embedding added at emb-lookup time, so attention must NOT apply RoPE.
+  // Unlike NVIDIA (which gates RoPE on position_encoding==ROPE and thus skips it naturally),
+  // the Kunlun forward paths gate RoPE on `!no_rope_ && cos_sin_cache_ptr_ != nullptr`, and
+  // cos_sin_cache is allocated unconditionally for non-MLA models — so LEARNED_ABSOLUTE must
+  // be folded into no_rope_ here or Q/K would be wrongly rotated.
+  no_rope_ = (position_encoding == PositionEncoding::NO_ROPE ||
+              position_encoding == PositionEncoding::LEARNED_ABSOLUTE);
 
   block_size_ = runtime_config.attn_backend_config.block_size;
   block_token_num_ = runtime_config.attn_backend_config.block_token_num;

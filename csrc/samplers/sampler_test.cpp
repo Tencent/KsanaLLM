@@ -2,7 +2,9 @@
  *
  * ==============================================================================*/
 
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 
 #include "helpers/block_cache_layout_helper.h"
 #include "helpers/model_test_helper.h"
@@ -422,6 +424,77 @@ TEST_F(SamplerTest, InputLogprobsSamplerTest) {
     EXPECT_EQ(0, logprobs_result[1][1].first);
     EXPECT_NEAR(-10.37f, logprobs_result[1][1].second, 1e-2);
   }
+#endif
+}
+
+// KUNLUN/CUDA: exercise the real (non-empty) probability gather in CopyProbsOutput.
+// A GATHER_TOKEN_ID request with input_top_logprobs_num=0 and logprobs_num=0 skips the
+// CUDA-only input-logprobs path (throws at sampler.cpp:806 on KUNLUN) and the GATHER_ALL
+// early-continue, so it reaches the pointer gather:
+//   CUDA   -> llm_kernels::nvidia::InvokeCopyElements
+//   KUNLUN -> XpuConcat (sampler.cpp:528)
+// The gathered value is softmax(logits_row)[input_tokens[index+1]], written to response["logits"].
+TEST_F(SamplerTest, GatherTokenIdProbsTest) {
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+  SamplingRequest sample_req = GetSamlingRequest();
+
+  // temperature=1.0 -> use_temperature is false -> both backends softmax without scaling
+  // (KUNLUN's XpuSoftmax ignores temperature; CUDA gets a null temperature pointer).
+  sample_req.sampling_config->temperature = 1.0f;
+  sample_req.sampling_config->logprobs_num = 0;
+
+  std::unordered_map<std::string, ksana_llm::TargetDescribe> request_target;
+  ksana_llm::TargetDescribe target_describe;
+  target_describe.slice_pos.push_back({0, 0});  // gather a single position (token index 0)
+  target_describe.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  target_describe.input_top_logprobs_num = 0;  // avoid the CUDA-only input-logprobs path
+  request_target["logits"] = target_describe;
+  sample_req.request_target = std::make_shared<const std::unordered_map<std::string, TargetDescribe>>(request_target);
+  sample_req.logits_custom_length = 1;
+  sample_req.sampling_token_num = sample_req.logits_custom_length;
+
+  // Fully initialize row 0 of logits_buf (size vocab_size_) so the softmax denominator is
+  // deterministic: first 6 logits set, the rest zero.
+  std::vector<float> logits_buf_cpu(vocab_size_, 0.0f);
+  const std::vector<float> head = {0.0f, 1.0f, 2.0f, 1.5f, 0.7f, 1.8f};
+  for (size_t k = 0; k < head.size(); ++k) {
+    logits_buf_cpu[k] = head[k];
+  }
+  SetLogitsBuf(logits_buf_cpu);
+
+  std::unordered_map<std::string, PythonTensor> response_map;
+  sample_req.response = &response_map;
+
+  std::vector<SamplingRequest> sample_reqs = {sample_req};
+  sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream());
+
+  // The gather selects column input_tokens[index+1] of the softmaxed row 0.
+  // input_tokens == token_ids_ == {1,2,3,4,5}, index==0 -> token 2.
+  const int gathered_token = token_ids_[1];  // == 2
+  double denom = 0.0;
+  for (int k = 0; k < vocab_size_; ++k) {
+    denom += std::exp(static_cast<double>(logits_buf_cpu[k]));
+  }
+  const float expected_prob =
+      static_cast<float>(std::exp(static_cast<double>(logits_buf_cpu[gathered_token])) / denom);
+
+  auto it = sample_req.response->find("logits");
+  ASSERT_TRUE(it != sample_req.response->end())
+      << "GATHER_TOKEN_ID should write the gathered probs into response[\"logits\"]";
+  ASSERT_EQ(1u, it->second.shape.size());
+  EXPECT_EQ(static_cast<size_t>(sample_req.logits_custom_length), it->second.shape[0]);
+  ASSERT_EQ(sizeof(float), it->second.data.size());
+
+  float gathered_prob = 0.0f;
+  memcpy(&gathered_prob, it->second.data.data(), sizeof(float));
+  // A softmax probability must lie in (0, 1); this alone proves the gather produced a real value.
+  EXPECT_GT(gathered_prob, 0.0f);
+  EXPECT_LT(gathered_prob, 1.0f);
+  // Value check assumes max_vocab_size == vocab_size_ and an all-zero row tail (same assumption as
+  // InputLogprobsSamplerTest). If padding differs, only this line needs adjusting.
+  EXPECT_NEAR(expected_prob, gathered_prob, expected_prob * 0.05f);
+#else
+  GTEST_SKIP_("GatherTokenIdProbsTest requires CUDA or KUNLUN support.");
 #endif
 }
 

@@ -143,7 +143,14 @@ Status CommonMethod::process_attn_qkv_bias(std::unordered_map<std::string, Tenso
 Status CommonMethod::process_attn_fused_qkv_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
                                                  const std::string& weight_prefix_name, int dev_rank) {
   const std::string weight_name = weight_prefix_name + "weight";
+#ifndef ENABLE_KUNLUN
+  // Kunlun keeps proj weights in their loaded [n, k] layout (MatMulLayer reads n = weight.shape[0]
+  // and calls XpuFcFusion with w_trans=true), so the transpose is skipped here — matching every
+  // sibling proj method below. Without this guard the fused QKV weight would become [k, n] and, for
+  // a non-square qkv_out (e.g. gpt_moe's 3*hidden), MatMulLayer would misread n as hidden, silently
+  // computing wrong numbers and a wrong output shape.
   common_weight_loader_->Permute2D(device_model_weights.at(weight_name), dev_rank);
+#endif
   return Status();
 }
 

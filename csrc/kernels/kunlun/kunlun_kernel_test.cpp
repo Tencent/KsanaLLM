@@ -628,6 +628,78 @@ TEST_F(KunlunKernelWrapperTest, LayerNormTest) {
   XPU_CHECK(xpu_free(dev_y));
 }
 
+// ── XpuLayerNorm, bias == nullptr ─────────────────────────────────────────────
+// A weight-only (bias-less) LayerNorm — GPT-style — MUST still subtract the mean.
+// Regression guard for the bug where the Kunlun LayernormLayer treated "no bias"
+// as RMSNorm and skipped mean-subtraction, corrupting low-magnitude channels.
+
+TEST_F(KunlunKernelWrapperTest, LayerNormNoBiasTest) {
+  constexpr int64_t m = 6, n = 128;
+  constexpr float eps = 1e-5f;
+  std::mt19937 rng(34);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  // Non-zero mean input so mean-subtraction is observable (RMSNorm would differ).
+  std::vector<float> host_x(m * n), host_scale(n), host_y(m * n);
+  for (auto& v : host_x) v = dist(rng) + 2.0f;
+  for (int i = 0; i < n; ++i) host_scale[i] = 0.5f + 0.5f * dist(rng);
+
+  // Reference: LayerNorm with mean-subtraction, bias = 0.
+  std::vector<float> ref(m * n);
+  // Reference for the WRONG (RMSNorm-style, no mean-subtraction) path, to prove
+  // this test actually distinguishes the two.
+  std::vector<float> ref_no_mean(m * n);
+  for (int row = 0; row < m; ++row) {
+    float mean = 0.0f;
+    for (int j = 0; j < n; ++j) mean += host_x[row * n + j];
+    mean /= n;
+    float var = 0.0f;
+    for (int j = 0; j < n; ++j) {
+      float d = host_x[row * n + j] - mean;
+      var += d * d;
+    }
+    var /= n;
+    float inv_std = 1.0f / std::sqrt(var + eps);
+    float ms = 0.0f;
+    for (int j = 0; j < n; ++j) ms += host_x[row * n + j] * host_x[row * n + j];
+    ms /= n;
+    float inv_rms = 1.0f / std::sqrt(ms + eps);
+    for (int j = 0; j < n; ++j) {
+      ref[row * n + j] = (host_x[row * n + j] - mean) * inv_std * host_scale[j];
+      ref_no_mean[row * n + j] = host_x[row * n + j] * inv_rms * host_scale[j];
+    }
+  }
+
+  float *dev_x, *dev_scale, *dev_y;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_x), m * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_scale), n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_y), m * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_x, host_x.data(), m * n * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_scale, host_scale.data(), n * sizeof(float), XPU_HOST_TO_DEVICE));
+
+  {
+    XpuTimer timer("XpuLayerNormNoBias", stream);
+    ASSERT_EQ(0, (XpuLayerNorm<float, float>(xpuctx, dev_x, dev_y, m, n, eps, dev_scale, /*bias=*/nullptr,
+                                             /*mean=*/nullptr, /*var=*/nullptr)));
+  }
+  XPU_CHECK(xpu_memcpy(host_y.data(), dev_y, m * n * sizeof(float), XPU_DEVICE_TO_HOST));
+
+  // Matches mean-subtracted LayerNorm.
+  for (size_t i = 0; i < static_cast<size_t>(m * n); ++i) {
+    EXPECT_NEAR(host_y[i], ref[i], 1e-4f) << "mismatch at [" << i << "]";
+  }
+  // And is clearly distinct from the RMSNorm (no-mean) result — otherwise the test
+  // would pass even if mean-subtraction were silently dropped.
+  double max_gap = 0.0;
+  for (size_t i = 0; i < static_cast<size_t>(m * n); ++i) {
+    max_gap = std::max(max_gap, std::abs(static_cast<double>(ref[i] - ref_no_mean[i])));
+  }
+  EXPECT_GT(max_gap, 1e-2) << "test input does not separate LayerNorm from RMSNorm";
+
+  XPU_CHECK(xpu_free(dev_x));
+  XPU_CHECK(xpu_free(dev_scale));
+  XPU_CHECK(xpu_free(dev_y));
+}
+
 // ── XpuGatedGelu ──────────────────────────────────────────────────────────────
 // output = gelu(input) * gate; gelu(x) = 0.5*x*(1 + erf(x/sqrt(2)))
 
@@ -1939,6 +2011,105 @@ TEST_F(KunlunKernelWrapperTest, ReplaceLastTokenZeroBatchStillClamps) {
   XPU_CHECK(xpu_free(dev_input_ids));
   XPU_CHECK(xpu_free(dev_cur_pairs));
   XPU_CHECK(xpu_free(dev_prev_ring));
+}
+
+// ── XpuGatedGelu: non-gated path (gated_weight == nullptr) ──────────────────────
+// This is the gpt_moe MoE expert activation (non-gated GELU experts): the FC1
+// output has width I (not 2*I), and XpuGatedGelu is called with gated_weight ==
+// nullptr so it applies plain gelu(x) = 0.5*x*(1 + erf(x/sqrt(2))) with no gate
+// multiply. The existing GatedGeluTest only covers the gated (non-null) branch,
+// so this asserts the exact code path kunlun_moe_layer.cpp takes for gpt_moe.
+TEST_F(KunlunKernelWrapperTest, NonGatedGeluTest) {
+  constexpr int64_t m = 4, n = 64;
+  std::mt19937 rng(78);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::vector<float> host_in(m * n), host_out(m * n);
+  for (auto& v : host_in) v = dist(rng);
+
+  std::vector<float> ref(m * n);
+  constexpr float kSqrt2Inv = 0.70710678118f;  // 1/sqrt(2)
+  for (size_t i = 0; i < static_cast<size_t>(m * n); ++i) {
+    ref[i] = 0.5f * host_in[i] * (1.0f + std::erf(host_in[i] * kSqrt2Inv));
+  }
+
+  float *dev_in, *dev_out;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_in), m * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_out), m * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_in, host_in.data(), m * n * sizeof(float), XPU_HOST_TO_DEVICE));
+
+  {
+    XpuTimer timer("XpuGatedGelu(non-gated)", stream);
+    ASSERT_EQ(0, (XpuGatedGelu<float>(xpuctx, dev_in, /*gated_weight=*/nullptr, dev_out, m, n)));
+  }
+  XPU_CHECK(xpu_memcpy(host_out.data(), dev_out, m * n * sizeof(float), XPU_DEVICE_TO_HOST));
+
+  for (size_t i = 0; i < static_cast<size_t>(m * n); ++i) {
+    EXPECT_NEAR(host_out[i], ref[i], 1e-4f) << "mismatch at [" << i << "]";
+  }
+
+  XPU_CHECK(xpu_free(dev_in));
+  XPU_CHECK(xpu_free(dev_out));
+}
+
+// ── XpuGatedGelu: non-gated path in float16 (production dtype for gpt_moe) ───────
+// gpt_moe runs the MoE experts in fp16, so the non-gated GELU is executed on
+// float16 tensors. This exercises that exact dtype: cast fp32 -> fp16 on device,
+// run non-gated gelu, cast back, and compare against the fp32 gelu reference with
+// an fp16-appropriate tolerance.
+TEST_F(KunlunKernelWrapperTest, NonGatedGeluFp16Test) {
+  constexpr int64_t m = 4, n = 64;
+  std::mt19937 rng(79);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::vector<float> host_in(m * n), host_out(m * n);
+  for (auto& v : host_in) v = dist(rng);
+
+  std::vector<float> ref(m * n);
+  constexpr float kSqrt2Inv = 0.70710678118f;  // 1/sqrt(2)
+  for (size_t i = 0; i < static_cast<size_t>(m * n); ++i) {
+    ref[i] = 0.5f * host_in[i] * (1.0f + std::erf(host_in[i] * kSqrt2Inv));
+  }
+
+  float *dev_in_f32, *dev_out_f32;
+  float16 *dev_in_f16, *dev_out_f16;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_in_f32), m * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_out_f32), m * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_in_f16), m * n * sizeof(float16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_out_f16), m * n * sizeof(float16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_in_f32, host_in.data(), m * n * sizeof(float), XPU_HOST_TO_DEVICE));
+
+  {
+    XpuTimer timer("XpuGatedGelu(non-gated,fp16)", stream);
+    ASSERT_EQ(0, (XpuCast<float, float16>(xpuctx, dev_in_f32, dev_in_f16, m * n)));
+    ASSERT_EQ(0, (XpuGatedGelu<float16>(xpuctx, dev_in_f16, /*gated_weight=*/nullptr, dev_out_f16, m, n)));
+    ASSERT_EQ(0, (XpuCast<float16, float>(xpuctx, dev_out_f16, dev_out_f32, m * n)));
+  }
+  XPU_CHECK(xpu_memcpy(host_out.data(), dev_out_f32, m * n * sizeof(float), XPU_DEVICE_TO_HOST));
+
+  // fp16 gelu: input rounds to fp16 (~2e-3 rel) and output likewise; use an
+  // absolute tolerance sized for the [-2,2] input range in half precision.
+  for (size_t i = 0; i < static_cast<size_t>(m * n); ++i) {
+    EXPECT_NEAR(host_out[i], ref[i], 3e-3f) << "mismatch at [" << i << "]";
+  }
+
+  XPU_CHECK(xpu_free(dev_in_f32));
+  XPU_CHECK(xpu_free(dev_out_f32));
+  XPU_CHECK(xpu_free(dev_in_f16));
+  XPU_CHECK(xpu_free(dev_out_f16));
+}
+
+// ── XpuConcat: empty input list early-return guard ──────────────────────────────
+// Regression test for the warmup crash fix (commit 9c944c34): xdnn_pytorch's
+// concat asserts x_list.size() >= 1 ([ASSERT-FAIL](0>=1)[concat.cpp:258]). The
+// wrapper guards this by early-returning 0 (success, no-op) on an empty list, so
+// callers (the GATHER_TOKEN_ID logits path) don't have to null-check. An empty
+// list with a null output must return 0 and must not touch the device.
+TEST_F(KunlunKernelWrapperTest, ConcatEmptyListTest) {
+  std::vector<const float*> empty_list;
+  std::vector<std::vector<int64_t>> empty_shapes;
+  {
+    XpuTimer timer("XpuConcat(empty)", stream);
+    ASSERT_EQ(0, (XpuConcat<float>(xpuctx, empty_list, /*y=*/nullptr, empty_shapes, /*axis=*/0)));
+  }
 }
 
 #endif  // ENABLE_KUNLUN

@@ -12,9 +12,21 @@ namespace ksana_llm {
 Status LayernormLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                             std::shared_ptr<Context> context, int rank) {
   BaseLayer::Init(parameters, runtime_config, context, rank);
-  int parameter_index = 0;
+  size_t parameter_index = 0;
   rms_norm_eps_ = std::any_cast<const float>(parameters[parameter_index++]);
   KLLM_LOG_DEBUG << fmt::format("rms_norm_eps {}", rms_norm_eps_);
+
+  if (parameter_index + 2 == parameters.size()) {
+    // Optional: num_heads and head_dim for per-head no-weight RMSNorm
+    num_heads_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
+    head_dim_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
+  } else if (parameter_index + 1 == parameters.size()) {
+    // Optional: norm_type. Must be honored so a weight-only (bias-less) LayerNorm is still centered
+    // (mean-subtracted); otherwise it silently degrades to RMSNorm. Presence of bias is NOT a valid
+    // proxy for the norm type — GPT-style LayerNorm has weight but no bias yet still subtracts mean.
+    norm_type_ = std::any_cast<const NormType>(parameters[parameter_index++]);
+  }
+
   return Status();
 }
 
@@ -43,21 +55,24 @@ Status LayernormLayer::ForwardWeightT(const Tensor& input, const Tensor& weight,
   int64_t m = static_cast<int64_t>(input.shape[0]);
   int64_t n = static_cast<int64_t>(input.shape[1]);
 
-  if (bias != nullptr) {
-    // LayerNorm with bias
-    const T* bias_ptr = bias->GetPtr<T>();
+  if (norm_type_ == NormType::LAYERNORM) {
+    // LayerNorm (mean-subtracted). bias is optional: GPT-style LayerNorm has weight but no bias.
+    const T* bias_ptr = (bias != nullptr) ? bias->GetPtr<T>() : nullptr;
     int ret = XpuLayerNorm<T, T>(xpuctx, input_ptr, output_ptr, m, n, rms_norm_eps_, scale, bias_ptr,
                                  /*mean=*/nullptr, /*var=*/nullptr);
     if (ret != 0) {
       return Status(RET_RUNTIME_FAILED, "XpuLayerNorm failed in LayernormLayer.");
     }
-  } else {
-    // RMS Norm (no bias)
+  } else if (norm_type_ == NormType::RMSNORM) {
+    // RMS Norm (no mean subtraction, no bias)
     int ret = XpuRmsLayerNorm<T, T, T>(xctx, input_ptr, output_ptr, m, n, rms_norm_eps_, scale,
                                        /*bias=*/nullptr, /*var=*/nullptr);
     if (ret != 0) {
       return Status(RET_RUNTIME_FAILED, "XpuRmsLayerNorm failed in LayernormLayer.");
     }
+  } else {
+    return Status(RET_RUNTIME_FAILED,
+                  fmt::format("Unsupported norm_type in LayernormLayer: {}", static_cast<int>(norm_type_)));
   }
 
   output.shape = input.shape;

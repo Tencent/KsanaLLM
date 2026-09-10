@@ -29,7 +29,18 @@ Status KunlunMoeLayer::Init(const std::vector<std::any>& parameters, const Runti
   num_expert_group_ = params_.num_expert_group;
   topk_group_ = params_.expert_groups_topk;
   scoring_func_ = params_.scoring_func;
-  norm_topk_prob_ = params_.norm_topk_prob;
+  // Routing-weight renormalization on Kunlun is driven by norm_topk_prob_ alone (see the softmax
+  // branches in ForwardT). But the framework carries TWO independent signals for "renormalize the
+  // selected top-k routing weights to sum to 1": some models set moe_config.norm_topk_prob (Qwen),
+  // others express it via the MoeScaleNormMode::RE_NORM construction argument (gpt_moe, Mixtral) and
+  // leave norm_topk_prob at its false default. The NVIDIA MoE honors BOTH (nvidia/moe_layer.cpp:624
+  // keys the RENORMALIZE dispatch off moe_scale_norm_mode). Kunlun previously honored only
+  // norm_topk_prob_, so an RE_NORM-only model (gpt_moe: topk=2, expects the two selected expert
+  // weights to sum to 1) silently ran with raw un-normalized softmax weights — each expert output
+  // scaled down, compounding across layers into catastrophically wrong logits. Fold RE_NORM in here
+  // so the two backends agree. (Sigmoid-routing models are unaffected: they take the separate
+  // scoring_func_=="sigmoid" branch below and already set norm_topk_prob=true via their config.)
+  norm_topk_prob_ = params_.norm_topk_prob || (params_.moe_scale_norm_mode == MoeScaleNormMode::RE_NORM);
   routed_scaling_factor_ = params_.routed_scaling_factor;
   use_e_score_correction_bias_ = params_.use_e_score_correction_bias;
   // Expert weight quant dtype drives the W4A8 (INT4x2) dispatch below.
@@ -37,6 +48,32 @@ Status KunlunMoeLayer::Init(const std::vector<std::any>& parameters, const Runti
 
   // Determine if expert weights are W4A8 quantized (INT4 packed in pairs, aligned with CUDA dispatch)
   is_w4a8_quantized_ = (int_weight_dtype == DataType::TYPE_INT4x2);
+
+  // Expert activation type. Mirrors nvidia/moe_layer.cpp — the framework carries the activation as a
+  // string on params_, and each backend maps it to its ActivationType enum. Like the NVIDIA MoE, the
+  // Kunlun MoE supports exactly two: non-gated GELU (GPT-2 style, e.g. gpt_moe) and gated SwiGLU
+  // (Qwen etc., the default). Reject everything else up front, mirroring the NVIDIA MoE guard
+  // (nvidia/moe_layer.cpp:609): the framework enum also has Relu and Geglu, but neither MoE backend
+  // implements them, and silently treating an unknown string as SwiGLU would be wrong. params_ is
+  // assigned once above and never mutated afterwards, so checking here (instead of in ForwardT)
+  // fails fast at startup and avoids re-validating on every forward call.
+  KLLM_CHECK_WITH_INFO(params_.activation_function == "swiglu" || params_.activation_function == "gelu",
+                       fmt::format("KunlunMoeLayer: unsupported activation function: {}. Only swiglu and gelu are "
+                                   "supported (Relu/Geglu not implemented).",
+                                   params_.activation_function));
+  act_type_ = (params_.activation_function == "gelu") ? ActivationType::Gelu : ActivationType::Swiglu;
+  // Among the two supported types only SwiGLU is gated (its expert FC1 is a fused gate|up projection,
+  // output dim 2*I; non-gated GELU's FC1 is a single up-projection, output dim I). NOTE: at the
+  // framework level Geglu is ALSO a gated activation (see nvidia IsGatedActivation), so this equality
+  // is not a general is-gated test — it is only correct because the guard above has already reduced the
+  // set to {Gelu, Swiglu}. We do not fold Geglu in here: it would need a gelu-based gate, not the
+  // silu-based XpuSwiglu path, so mislabeling it gated would silently apply the wrong activation.
+  is_gated_ = (act_type_ == ActivationType::Swiglu);
+
+  // The W4A8 quantized expert path (XpuSiluAndMulQuantUnt) only implements the gated SwiGLU
+  // activation; reject the W4A8 + non-gated GELU combination here instead of on every forward call.
+  KLLM_CHECK_WITH_INFO(!is_w4a8_quantized_ || is_gated_,
+                       "KunlunMoeLayer: W4A8 quantized experts only support gated SwiGLU");
 
   // Expert parallelism config (same formula as nvidia/moe_layer.cpp)
   KLLM_CHECK_WITH_INFO(runtime_config.parallel_basic_config.expert_world_size == 1,
@@ -213,6 +250,20 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
       context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
   const int64_t ncluster = ctx->ncluster();
 
+  // Activation type and gated-ness, validated and cached in Init (params_ never changes after Init).
+  const ActivationType act_type = act_type_;
+  const bool is_gated = is_gated_;
+  // Expert FC1 output width: gated SwiGLU emits a fused gate|up projection (2*I), non-gated GELU emits
+  // a single up-projection (I). Computed once here and reused by both the ep==1 and ep>1 FC1 calls.
+  const int64_t fc1_out_dim = is_gated ? 2 * I : I;
+  // xpuctx (xpukernel context) is used by the non-gated GELU activation step below (XpuGatedGelu with
+  // gated_weight=nullptr). It runs on the xpukernel context rather than the xdnn context used by the
+  // FC/SwiGLU wrappers; both are process-level singletons bound to the same primary compute stream, so
+  // their ops stay ordered. GetXpuKernelContext is cheap, so fetch it unconditionally for readability.
+  namespace xpukernel = xpytorch::xpu::api;
+  xpukernel::Context* xpuctx = static_cast<xpukernel::Context*>(
+      context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
+
   // Workspace layout (carve out from workspace_buffer_)
   char* ws_base = workspace_buffer_->GetPtr<char>();
   size_t offset = 0;
@@ -285,6 +336,7 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   // Each branch calls its own EP-aware pre-sort variant.
   if (is_w4a8_quantized_) {
     // ─── W4A8 INT4 quantized expert path (aligned with klx_ep_moe.cc) ───
+    // (W4A8 + non-gated GELU is rejected in Init)
     if constexpr (std::is_same_v<T, float>) {
       return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: W4A8 MoE not supported for fp32 dtype");
     } else {
@@ -348,13 +400,20 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
       if (ret != 0)
         return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: BF16 FfnPreSorted failed (ret={})", ret));
 
-      // Step 3: Expert FC1 (gate_up projection, tokens=m, topk=K 固定)
-      ret = XpuMoeFcFusion<T, int>(ctx, sorted_hidden, w1, fc1_out, m, K, m * K, 2 * I, H, E, moe_index, lod);
+      // Step 3: Expert FC1 (swiglu: fused gate|up → 2*I; gelu: single up-proj → I)
+      ret = XpuMoeFcFusion<T, int>(ctx, sorted_hidden, w1, fc1_out, m, K, m * K, fc1_out_dim, H, E, moe_index, lod);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: BF16 FC1 failed");
 
-      // Step 4: SwiGLU activation
-      ret = XpuSwiglu<T>(ctx, fc1_out, act_out, m * K, I);
-      if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: SwiGLU failed");
+      // Step 4: activation
+      if (act_type == ActivationType::Gelu) {
+        // Non-gated GELU: fc1_out [m*K, I] → act_out [m*K, I]
+        ret = XpuGatedGelu<T>(xpuctx, fc1_out, /*gated_weight=*/nullptr, act_out, m * K, I);
+        if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: GELU failed");
+      } else {
+        // Gated SwiGLU: fc1_out [m*K, 2*I] → act_out [m*K, I]
+        ret = XpuSwiglu<T>(ctx, fc1_out, act_out, m * K, I);
+        if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: SwiGLU failed");
+      }
 
       // Step 5: Expert FC2 (down projection, tokens=m, topk=K 固定)
       ret = XpuMoeFcFusion<T, int>(ctx, act_out, w2, fc2_out, m, K, m * K, H, I, E, moe_index, lod);
@@ -378,14 +437,19 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
       const int64_t bf16_fc_tokens = m * K;
       const int64_t bf16_fc_topk = 1;
 
-      // Step 3: Expert FC1 (gate_up projection, EP参数)
-      ret = XpuMoeFcFusion<T, int>(ctx, sorted_hidden, w1, fc1_out, bf16_fc_tokens, bf16_fc_topk, m * K, 2 * I, H, E,
-                                   moe_index, lod);
+      // Step 3: Expert FC1 (swiglu: 2*I; gelu: I)
+      ret = XpuMoeFcFusion<T, int>(ctx, sorted_hidden, w1, fc1_out, bf16_fc_tokens, bf16_fc_topk, m * K, fc1_out_dim, H,
+                                   E, moe_index, lod);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: BF16 FC1 failed");
 
-      // Step 4: SwiGLU activation
-      ret = XpuSwiglu<T>(ctx, fc1_out, act_out, m * K, I);
-      if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: SwiGLU failed");
+      // Step 4: activation
+      if (act_type == ActivationType::Gelu) {
+        ret = XpuGatedGelu<T>(xpuctx, fc1_out, /*gated_weight=*/nullptr, act_out, m * K, I);
+        if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: GELU failed");
+      } else {
+        ret = XpuSwiglu<T>(ctx, fc1_out, act_out, m * K, I);
+        if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: SwiGLU failed");
+      }
 
       // Step 5: Expert FC2 (down projection, EP参数)
       ret = XpuMoeFcFusion<T, int>(ctx, act_out, w2, fc2_out, bf16_fc_tokens, bf16_fc_topk, m * K, H, I, E, moe_index,

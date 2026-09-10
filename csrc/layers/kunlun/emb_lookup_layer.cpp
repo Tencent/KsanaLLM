@@ -26,6 +26,19 @@ Status EmbLookupLayer::Init(const std::vector<std::any>& parameters, const Runti
   if (parameter_index < parameters.size()) {
     pos_weight_ = std::any_cast<void*>(parameters[parameter_index++]);
   }
+  if (parameter_index < parameters.size()) {
+    // Position-embedding row count (max_pos), supplied only on the LEARNED_ABSOLUTE path.
+    pos_num_ = std::any_cast<size_t>(parameters[parameter_index++]);
+  }
+  if (parameter_index < parameters.size()) {
+    // Position-embedding hidden dim, supplied only on the LEARNED_ABSOLUTE path.
+    pos_hidden_ = std::any_cast<size_t>(parameters[parameter_index++]);
+  }
+
+  // Kunlun XPU path does not support emb_scale yet
+  KLLM_CHECK_WITH_INFO(!use_emb_scale_ && emb_scale_ == 1.0f,
+                       "EmbLookupLayer on Kunlun does not support emb_scale yet, please set use_emb_scale=false and "
+                       "emb_scale=1.0f.");
 
   // Kunlun XPU: xdnn::embedding requires int64_t indices, but framework provides int32_t.
   // Pre-allocate workspace for the int32 → int64 cast buffer on device.
@@ -33,8 +46,19 @@ Status EmbLookupLayer::Init(const std::vector<std::any>& parameters, const Runti
   if (max_token_num == 0) {
     max_token_num = 4096;  // fallback default
   }
+  max_token_num_ = max_token_num;
   workspace_buffer_ = std::make_shared<Tensor>();
   workspace_buffer_->ReallocateMemory(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT64, {max_token_num});
+
+  // Learned-absolute position embedding (GPT-2 style, e.g. gpt_moe): pre-size the position-add buffer
+  // here rather than in Forward. pos_weight_ is set only on the LEARNED_ABSOLUTE Init path, so RoPE /
+  // other models leave it null and never allocate. The buffer holds gathered position rows as the
+  // intermediate compute type T (inter_data_type_, matching how ForwardT reads it via GetPtr<T>);
+  // sized [max_token_num, hidden] once, it covers every subsequent step.
+  if (pos_weight_ != nullptr) {
+    pos_emb_buffer_ = std::make_shared<Tensor>();
+    pos_emb_buffer_->ReallocateMemory(MemoryLocation::LOCATION_DEVICE, inter_data_type_, {max_token_num_, pos_hidden_});
+  }
   return Status();
 }
 
@@ -111,6 +135,35 @@ Status EmbLookupLayer::ForwardT(const Tensor* input_ids, const Tensor* ids_offse
   if (ret != 0) {
     KLLM_LOG_ERROR << "EmbLookupLayer: XpuEmbeddingLookup failed, ret=" << ret;
     return Status(RET_RUNTIME_FAILED, "XpuEmbeddingLookup failed in EmbLookupLayer.");
+  }
+
+  // Learned-absolute position embedding (GPT-2 style, e.g. gpt_moe). NVIDIA folds the position add
+  // into its LookupEmbedding kernel, but the Kunlun XpuEmbeddingLookup wrapper does only the token
+  // lookup — so here we gather pos_weight[steps[i], :] and add it onto the token embedding. Gated on
+  // pos_weight_ (set only on the LEARNED_ABSOLUTE Init path) and a non-null steps tensor (the tokens'
+  // absolute positions); RoPE models leave pos_weight_ null and skip this entirely.
+  if (pos_weight_ != nullptr && steps != nullptr) {
+    if (token_num > static_cast<int64_t>(max_token_num_)) {
+      KLLM_LOG_ERROR << "EmbLookupLayer: token_num=" << token_num << " exceeds max_token_num_=" << max_token_num_;
+      return Status(RET_RUNTIME_FAILED, "token_num exceeds pos_emb_buffer_ capacity in EmbLookupLayer.");
+    }
+    // pos_emb_buffer_ is pre-sized to [max_token_num, hidden] in Init (gated on pos_weight_).
+    const T* pos_weight = static_cast<const T*>(pos_weight_);
+    const int64_t* steps_i64 = steps->GetPtr<int64_t>();
+    T* pos_emb = pos_emb_buffer_->GetPtr<T>();
+    // gather rows: pos_emb[i, :] = pos_weight[steps_i64[i], :], axis 0 over [pos_num_, hidden].
+    ret = XpuIndexSelect<T, int64_t>(xpuctx, pos_weight, steps_i64, pos_emb,
+                                     {static_cast<int64_t>(pos_num_), hidden_units}, token_num, /*axis=*/0);
+    if (ret != 0) {
+      KLLM_LOG_ERROR << "EmbLookupLayer: position XpuIndexSelect failed, ret=" << ret;
+      return Status(RET_RUNTIME_FAILED, "position XpuIndexSelect failed in EmbLookupLayer.");
+    }
+    // output += pos_emb, element-wise over token_num*hidden.
+    ret = XpuAdd<T>(xpuctx, output_ptr, pos_emb, output_ptr, token_num * hidden_units);
+    if (ret != 0) {
+      KLLM_LOG_ERROR << "EmbLookupLayer: position XpuAdd failed, ret=" << ret;
+      return Status(RET_RUNTIME_FAILED, "position XpuAdd failed in EmbLookupLayer.");
+    }
   }
 
   // Dump first 8 values of embedding output for precision comparison. Same

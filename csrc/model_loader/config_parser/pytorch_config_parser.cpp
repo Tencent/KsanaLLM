@@ -30,8 +30,13 @@ Status PytorchConfigParser::GetJsonConfig(const std::string& model_dir, nlohmann
 
   // Get model arch
   std::string model_type = config_json.at("model_type");
+  // openai-gpt 复用 gpt_moe 的 config 解析与推理分派路径。
+  // 除修改用于 arch 解析的本地变量外，还需回写 config_json，使下游 parser 写入的
+  // base_cfg_->type（及 model_instance 的字符串分派）识别为 gpt_moe，否则会在
+  // ModelInstance::Load 报 "Model type openai-gpt is not supported."。
   if (model_type == "openai-gpt") {
     model_type = "gpt_moe";
+    config_json["model_type"] = model_type;
   }
 
   // Get architectures if available for resolving ambiguous model types

@@ -35,6 +35,9 @@
 #include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/cast_layer.h"
 #include "layers/emb_lookup_layer.h"
+#include "layers/gather_first_dim_layer.h"
+#include "layers/kunlun/host_fp_helpers.h"
+#include "layers/kunlun_moe_layer.h"
 #include "layers/layernorm_layer.h"
 #include "layers/matmul_layer.h"
 #include "layers/mul_layer.h"
@@ -42,6 +45,7 @@
 #include "layers/split_layer.h"
 #include "test.h"
 #include "utils/logger.h"
+#include "utils/status.h"
 
 namespace ksana_llm {
 
@@ -81,11 +85,12 @@ class TestableSiluMulLayer : public SiluMulLayer {
 
 class TestableLayernormLayer : public LayernormLayer {
  public:
-  void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype, float eps) {
+  void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype, float eps, NormType norm_type = NormType::RMSNORM) {
     context_ = ctx;
     rank_ = 0;
     inter_data_type_ = dtype;
     rms_norm_eps_ = eps;
+    norm_type_ = norm_type;
   }
 };
 
@@ -154,6 +159,15 @@ class TestableAssembleTokensHiddenLayer : public AssembleTokensHiddenLayer {
   }
 };
 
+class TestableGatherFirstDimLayer : public GatherFirstDimLayer {
+ public:
+  void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype) {
+    context_ = ctx;
+    rank_ = 0;
+    inter_data_type_ = dtype;
+  }
+};
+
 class TestableEmbLookupLayer : public EmbLookupLayer {
  public:
   void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype, size_t max_token_num = 4096) {
@@ -162,6 +176,60 @@ class TestableEmbLookupLayer : public EmbLookupLayer {
     inter_data_type_ = dtype;
     workspace_buffer_ = std::make_shared<Tensor>();
     workspace_buffer_->ReallocateMemory(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT64, {max_token_num});
+  }
+
+  // LEARNED_ABSOLUTE setup (gpt_moe style): additionally binds the GPT-2 style
+  // position table (device pointer) and pre-sizes pos_emb_buffer_ to
+  // [max_token_num, pos_hidden], mirroring what Init() does on that path.
+  void SetupForTestWithPosition(std::shared_ptr<Context> ctx, DataType dtype, void* pos_weight_device_ptr,
+                                size_t pos_num, size_t pos_hidden, size_t max_token_num) {
+    context_ = ctx;
+    rank_ = 0;
+    inter_data_type_ = dtype;
+    pos_weight_ = pos_weight_device_ptr;
+    pos_num_ = pos_num;
+    pos_hidden_ = pos_hidden;
+    max_token_num_ = max_token_num;
+    workspace_buffer_ = std::make_shared<Tensor>();
+    workspace_buffer_->ReallocateMemory(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT64, {max_token_num});
+    pos_emb_buffer_ = std::make_shared<Tensor>();
+    pos_emb_buffer_->ReallocateMemory(MemoryLocation::LOCATION_DEVICE, dtype, {max_token_num, pos_hidden});
+  }
+};
+
+// Testable KunlunMoeLayer for this file. Named differently from the
+// TestableKunlunMoeLayer in kunlun_w4a8_layer_test.cpp (both TUs link into the
+// same kunlun_layer_test binary) and additionally drives act_type_/is_gated_ so
+// the non-gated GELU expert path (gpt_moe) can be exercised.
+class KunlunMoeLayerUnderTest : public KunlunMoeLayer {
+ public:
+  // ep_size/ep_rank default to the single-node (ep=1) case; pass ep_size>1 to drive the
+  // expert-parallel kernel chain (XpuMoeEpFfnPreSorted/PostFusion). expert_num_per_node_ is the
+  // LOCAL weight batch, so the routing dim (gating width) is expert_num_per_node_ * ep_size.
+  void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype, size_t max_token_num, size_t expert_num_per_node,
+                    size_t hidden_size, size_t inter_size, size_t topk, ActivationType act_type, bool norm_topk_prob,
+                    size_t ep_size = 1, size_t ep_rank = 0) {
+    context_ = ctx;
+    rank_ = 0;
+    inter_data_type_ = dtype;
+    max_token_num_ = max_token_num;
+    layer_idx_ = 0;
+    expert_num_per_node_ = expert_num_per_node;
+    expert_hidden_size_ = hidden_size;
+    expert_inter_size_ = inter_size;
+    expert_topk_ = topk;
+    norm_topk_prob_ = norm_topk_prob;
+    scoring_func_ = "softmax";
+    routed_scaling_factor_ = 1.0f;
+    num_expert_group_ = 1;
+    topk_group_ = 1;
+    use_e_score_correction_bias_ = false;
+    is_w4a8_quantized_ = false;
+    act_type_ = act_type;
+    is_gated_ = (act_type == ActivationType::Swiglu);
+    ep_size_ = ep_size;
+    ep_rank_ = ep_rank;
+    expert_num_total_ = expert_num_per_node_ * ep_size_;
   }
 };
 
@@ -538,7 +606,7 @@ TEST_F(KunlunLayerTest, RmsNormLayerTest) {
   StreamSynchronize(context_->device->GetMemoryManageStream());
 
   TestableLayernormLayer layer;
-  layer.SetupForTest(context_, TYPE_FP32, eps);
+  layer.SetupForTest(context_, TYPE_FP32, eps, NormType::RMSNORM);
   ASSERT_TRUE(layer.Forward(&in_tensor, &w_tensor, &out_tensor).OK());
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
@@ -595,7 +663,7 @@ TEST_F(KunlunLayerTest, LayerNormWithBiasTest) {
   StreamSynchronize(context_->device->GetMemoryManageStream());
 
   TestableLayernormLayer layer;
-  layer.SetupForTest(context_, TYPE_FP32, eps);
+  layer.SetupForTest(context_, TYPE_FP32, eps, NormType::LAYERNORM);
   ASSERT_TRUE(layer.Forward(&in_tensor, &w_tensor, &out_tensor, &b_tensor).OK());
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
@@ -822,8 +890,9 @@ TEST_F(KunlunLayerTest, CastLayerBf16ToFp32Test) {
 
   TestableCastLayer layer;
   layer.SetupForTest(context_, TYPE_BF16);
-  ASSERT_TRUE(layer.Forward(&in_bf16_tensor, /*byte_offset=*/0, /*vocab_size=*/LEN,
-                            /*vocab_size_pad=*/LEN, &out_tensor)
+  ASSERT_TRUE(layer
+                  .Forward(&in_bf16_tensor, /*byte_offset=*/0, /*vocab_size=*/LEN,
+                           /*vocab_size_pad=*/LEN, &out_tensor)
                   .OK());
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
@@ -917,9 +986,9 @@ TEST_F(KunlunLayerTest, SplitLayerTest) {
 
   TestableSplitLayer layer;
   layer.SetupForTest(context_, TYPE_FP32);
-  ASSERT_TRUE(layer.Forward(&in_tensor, {static_cast<size_t>(part0_cols), static_cast<size_t>(part1_cols)},
-                            {&out0, &out1})
-                  .OK());
+  ASSERT_TRUE(
+      layer.Forward(&in_tensor, {static_cast<size_t>(part0_cols), static_cast<size_t>(part1_cols)}, {&out0, &out1})
+          .OK());
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
   std::vector<float> h_out0(M * part0_cols), h_out1(M * part1_cols);
@@ -1074,6 +1143,873 @@ TEST_F(KunlunLayerTest, SigmoidLayerTest) {
   for (size_t i = 0; i < num_elements; ++i) max_diff = std::max(max_diff, std::fabs(h_out[i] - h_ref[i]));
   KLLM_LOG_INFO << "SigmoidLayer: M=" << M << " N=" << N << " max_diff=" << max_diff;
   EXPECT_LT(max_diff, 1e-5);
+}
+
+// ── GatherFirstDimLayer test ─────────────────────────────────────────────────
+// Gather rows from data by int32 indices → output[len, hidden]. This is the op
+// behind KUNLUN BatchShared prefix de-dup/restore; it must handle both shrink
+// (len < token_num, unique idx) and expand (len > token_num, repeated idx).
+TEST_F(KunlunLayerTest, GatherFirstDimLayerTest) {
+  // fp32 path: shrink with unique indices.
+  {
+    constexpr int64_t token_num = 16;
+    constexpr int64_t hidden = 32;
+    std::mt19937 rng(77);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> h_data(token_num * hidden);
+    for (auto& v : h_data) v = dist(rng);
+
+    std::vector<int32_t> h_idx = {0, 3, 7, 15, 10};  // unique, len 5 < 16
+    const int64_t len = static_cast<int64_t>(h_idx.size());
+
+    std::vector<float> h_ref(len * hidden);
+    for (int64_t i = 0; i < len; ++i)
+      for (int64_t j = 0; j < hidden; ++j) h_ref[i * hidden + j] = h_data[h_idx[i] * hidden + j];
+
+    Tensor data_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {token_num, hidden});
+    Tensor idx_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(len)});
+    Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(len), hidden});
+    MemcpyAsync(data_tensor.GetPtr<void>(), h_data.data(), h_data.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    MemcpyAsync(idx_tensor.GetPtr<void>(), h_idx.data(), h_idx.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    TestableGatherFirstDimLayer layer;
+    layer.SetupForTest(context_, TYPE_FP32);
+    ASSERT_TRUE(layer.Forward(&data_tensor, &idx_tensor, &out_tensor).OK());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+    EXPECT_EQ(out_tensor.shape[0], static_cast<size_t>(len));
+    EXPECT_EQ(out_tensor.shape[1], static_cast<size_t>(hidden));
+    std::vector<float> h_out(len * hidden);
+    Memcpy(h_out.data(), out_tensor.GetPtr<void>(), h_out.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < h_out.size(); ++i) max_diff = std::max(max_diff, std::fabs(h_out[i] - h_ref[i]));
+    KLLM_LOG_INFO << "GatherFirstDim shrink fp32: max_diff=" << max_diff;
+    EXPECT_EQ(max_diff, 0.0f);  // pure copy → exact
+  }
+
+  // fp16 path: expand with repeated indices (len > token_num).
+  // On Kunlun float16 is int16_t storage; gather is a pure byte-copy that never
+  // interprets the values, so we fill raw distinct int16 bit patterns and compare
+  // exactly as int16 — no float/half encoding is involved or needed.
+  {
+    constexpr int64_t token_num = 4;
+    constexpr int64_t hidden = 8;
+    std::vector<float16> h_data(token_num * hidden);
+    for (size_t i = 0; i < h_data.size(); ++i) h_data[i] = static_cast<float16>(i + 1);  // distinct patterns
+
+    std::vector<int32_t> h_idx = {0, 1, 2, 0, 1, 3, 0};  // repeated, len 7 > 4
+    const int64_t len = static_cast<int64_t>(h_idx.size());
+
+    std::vector<float16> h_ref(len * hidden);
+    for (int64_t i = 0; i < len; ++i)
+      for (int64_t j = 0; j < hidden; ++j) h_ref[i * hidden + j] = h_data[h_idx[i] * hidden + j];
+
+    Tensor data_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {token_num, hidden});
+    Tensor idx_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(len)});
+    Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<size_t>(len), hidden});
+    MemcpyAsync(data_tensor.GetPtr<void>(), h_data.data(), h_data.size() * sizeof(float16), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    MemcpyAsync(idx_tensor.GetPtr<void>(), h_idx.data(), h_idx.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    TestableGatherFirstDimLayer layer;
+    layer.SetupForTest(context_, TYPE_FP16);
+    ASSERT_TRUE(layer.Forward(&data_tensor, &idx_tensor, &out_tensor).OK());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+    EXPECT_EQ(out_tensor.shape[0], static_cast<size_t>(len));
+    std::vector<float16> h_out(len * hidden);
+    Memcpy(h_out.data(), out_tensor.GetPtr<void>(), h_out.size() * sizeof(float16), MEMCPY_DEVICE_TO_HOST);
+    int mismatches = 0;
+    for (size_t i = 0; i < h_out.size(); ++i)
+      if (h_out[i] != h_ref[i]) ++mismatches;
+    KLLM_LOG_INFO << "GatherFirstDim expand fp16: mismatches=" << mismatches;
+    EXPECT_EQ(mismatches, 0);  // pure copy → exact bit match
+  }
+
+  // Empty-index path: len == 0 → OK, output shape {0, hidden}, no kernel launch.
+  {
+    constexpr int64_t token_num = 4;
+    constexpr int64_t hidden = 8;
+    Tensor data_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {token_num, hidden});
+    Tensor idx_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {0});
+    Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {token_num, hidden});
+
+    TestableGatherFirstDimLayer layer;
+    layer.SetupForTest(context_, TYPE_FP32);
+    ASSERT_TRUE(layer.Forward(&data_tensor, &idx_tensor, &out_tensor).OK());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+    EXPECT_EQ(out_tensor.shape[0], 0u);
+    EXPECT_EQ(out_tensor.shape[1], static_cast<size_t>(hidden));
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Coverage-gap tests (added):
+//   emb_lookup_layer.cpp       — LEARNED_ABSOLUTE position-add path + BF16 lookup
+//   gather_first_dim_layer.cpp — BF16 (production dtype) gather
+//   kunlun_moe_layer.cpp       — numerical-correctness tests (routing × activation
+//                                × dtype), plus the zero-token early return
+//   layernorm_layer.cpp        — weight-only (bias-less) LayerNorm + unsupported
+//                                paths returning RET_RUNTIME_FAILED
+// ═══════════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+// Per-token gating logits: random permutation of evenly spaced base values plus
+// small jitter. The 0.4 spacing is far above bf16 resolution (~0.008 at |x|≈1),
+// so the softmax top-k SET is identical between the fp32 CPU reference and the
+// (possibly bf16-rounded) device routing — and the weighted-sum reference is
+// order-invariant, so only the set matters.
+std::vector<float> MakeSeparatedGating(std::mt19937& rng, int64_t m, int64_t e_total) {
+  std::vector<float> gating(m * e_total);
+  std::uniform_real_distribution<float> jitter(-0.03f, 0.03f);
+  const float denom = static_cast<float>(std::max<int64_t>(e_total - 1, 1));
+  for (int64_t t = 0; t < m; ++t) {
+    std::vector<int> perm(e_total);
+    std::iota(perm.begin(), perm.end(), 0);
+    std::shuffle(perm.begin(), perm.end(), rng);
+    for (int64_t e = 0; e < e_total; ++e) {
+      const float base = -0.6f + 1.2f * static_cast<float>(perm[e]) / denom;
+      gating[t * e_total + e] = base + jitter(rng);
+    }
+  }
+  return gating;
+}
+
+// CPU routing reference: per-token softmax → top-k → optional renormalize.
+void MoeSoftmaxTopkRef(const std::vector<float>& gating, int64_t m, int64_t e_total, int64_t topk, bool renorm,
+                       std::vector<float>& scores, std::vector<int>& experts) {
+  scores.assign(m * topk, 0.0f);
+  experts.assign(m * topk, 0);
+  for (int64_t t = 0; t < m; ++t) {
+    const float* g = gating.data() + t * e_total;
+    const float max_logit = *std::max_element(g, g + e_total);
+    std::vector<float> prob(e_total);
+    float denom = 0.0f;
+    for (int64_t e = 0; e < e_total; ++e) {
+      prob[e] = std::exp(g[e] - max_logit);
+      denom += prob[e];
+    }
+    for (auto& p : prob) p /= denom;
+    std::vector<int> order(e_total);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return prob[a] > prob[b]; });
+    float topk_sum = 0.0f;
+    for (int64_t k = 0; k < topk; ++k) topk_sum += prob[order[k]];
+    for (int64_t k = 0; k < topk; ++k) {
+      experts[t * topk + k] = order[k];
+      scores[t * topk + k] = renorm ? prob[order[k]] / topk_sum : prob[order[k]];
+    }
+  }
+}
+
+// CPU reference of one expert FFN. gated=true: w1 is [2I, H] fused gate|up and
+// the activation is silu(gate)*up (matching XpuSwiglu's [gate|up] row layout);
+// gated=false: w1 is [I, H] single up-projection with erf-based GELU.
+std::vector<float> MoeExpertFfnRef(const float* x, const float* w1, const float* w2, int64_t hidden, int64_t inter,
+                                   bool gated) {
+  const int64_t fc1_dim = gated ? 2 * inter : inter;
+  std::vector<float> fc1(fc1_dim, 0.0f);
+  for (int64_t j = 0; j < fc1_dim; ++j)
+    for (int64_t h = 0; h < hidden; ++h) fc1[j] += x[h] * w1[j * hidden + h];
+
+  std::vector<float> act(inter);
+  for (int64_t j = 0; j < inter; ++j) {
+    if (gated) {
+      const float gate = fc1[j];
+      const float up = fc1[inter + j];
+      act[j] = (gate / (1.0f + std::exp(-gate))) * up;
+    } else {
+      const float v = fc1[j];
+      act[j] = 0.5f * v * (1.0f + std::erf(v / std::sqrt(2.0f)));
+    }
+  }
+
+  std::vector<float> out(hidden, 0.0f);
+  for (int64_t h = 0; h < hidden; ++h)
+    for (int64_t j = 0; j < inter; ++j) out[h] += act[j] * w2[h * inter + j];
+  return out;
+}
+
+// Full CPU MoE reference: softmax routing (optionally renormalized) + per-expert
+// FFN + weighted sum. Mirrors the ep_size=1 non-quantized path of
+// KunlunMoeLayer::ForwardT (XpuMoeSoftmaxTopk[Norm] → FfnPreSorted → FcFusion →
+// SwiGLU/GELU → FcFusion → FfnPostFusionF32Score).
+std::vector<float> MoeForwardRef(const std::vector<float>& hidden, const std::vector<float>& gating,
+                                 const std::vector<float>& w1, const std::vector<float>& w2, int64_t m,
+                                 int64_t hidden_size, int64_t inter_size, int64_t expert_num, int64_t topk, bool renorm,
+                                 bool gated) {
+  std::vector<float> scores;
+  std::vector<int> experts;
+  MoeSoftmaxTopkRef(gating, m, expert_num, topk, renorm, scores, experts);
+
+  const int64_t fc1_dim = gated ? 2 * inter_size : inter_size;
+  std::vector<float> out(m * hidden_size, 0.0f);
+  for (int64_t t = 0; t < m; ++t) {
+    for (int64_t k = 0; k < topk; ++k) {
+      const int64_t e = experts[t * topk + k];
+      const float* w1_e = w1.data() + e * fc1_dim * hidden_size;
+      const float* w2_e = w2.data() + e * hidden_size * inter_size;
+      std::vector<float> expert_out =
+          MoeExpertFfnRef(hidden.data() + t * hidden_size, w1_e, w2_e, hidden_size, inter_size, gated);
+      for (int64_t h = 0; h < hidden_size; ++h) out[t * hidden_size + h] += scores[t * topk + k] * expert_out[h];
+    }
+  }
+  return out;
+}
+
+// Shared driver for the KunlunMoeLayer numerical tests (softmax routing, ep=1,
+// non-quantized experts, dims matching the known-working MoeBf16LayerForwardEp1
+// sanity test). ASSERTs inside require the void return type.
+void RunMoeNumericalScenario(const std::shared_ptr<Context>& context, DataType dtype, bool renorm, bool gated,
+                             float rel_tol, uint32_t seed) {
+  constexpr int64_t kM = 8;
+  constexpr int64_t kH = 64;
+  constexpr int64_t kI = 128;
+  constexpr int64_t kE = 4;
+  constexpr int64_t kK = 2;
+  const int64_t fc1_dim = gated ? 2 * kI : kI;
+  const bool is_half = (dtype == TYPE_BF16 || dtype == TYPE_FP16);
+
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+  std::vector<float> h_hidden(kM * kH);
+  for (auto& v : h_hidden) v = dist(rng);
+  std::vector<float> h_gating = MakeSeparatedGating(rng, kM, kE);
+  std::vector<float> h_w1(kE * fc1_dim * kH);
+  for (auto& v : h_w1) v = dist(rng);
+  std::vector<float> h_w2(kE * kH * kI);
+  for (auto& v : h_w2) v = dist(rng);
+
+  const std::vector<float> h_ref = MoeForwardRef(h_hidden, h_gating, h_w1, h_w2, kM, kH, kI, kE, kK, renorm, gated);
+
+  // For half precision (bf16/fp16) the host payload is truncated to the device dtype first (matching
+  // how the device reads it); the fp32 reference above stays the single source of truth and only the
+  // tolerance differs. bf16 has ~7-bit mantissa, fp16 ~10-bit.
+  auto to_half_bits = [&](const std::vector<float>& v) {
+    std::vector<uint16_t> bits(v.size());
+    if (dtype == TYPE_BF16) {
+      for (size_t i = 0; i < v.size(); ++i) bits[i] = kunlun_host::Fp32ToHalf<bfloat16>(v[i]);
+    } else {
+      for (size_t i = 0; i < v.size(); ++i) bits[i] = kunlun_host::Fp32ToHalf<float16>(v[i]);
+    }
+    return bits;
+  };
+  auto upload = [&](Tensor& t, const std::vector<float>& v) {
+    if (is_half) {
+      const auto bits = to_half_bits(v);
+      MemcpyAsync(t.GetPtr<void>(), bits.data(), bits.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                  context->device->GetMemoryManageStream());
+    } else {
+      MemcpyAsync(t.GetPtr<void>(), v.data(), v.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+                  context->device->GetMemoryManageStream());
+    }
+  };
+
+  Tensor hidden_tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(kM), static_cast<size_t>(kH)});
+  Tensor gating_tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(kM), static_cast<size_t>(kE)});
+  Tensor w1_tensor(MemoryLocation::LOCATION_DEVICE, dtype,
+                   {static_cast<size_t>(kE), static_cast<size_t>(fc1_dim), static_cast<size_t>(kH)});
+  Tensor w2_tensor(MemoryLocation::LOCATION_DEVICE, dtype,
+                   {static_cast<size_t>(kE), static_cast<size_t>(kH), static_cast<size_t>(kI)});
+  Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(kM), static_cast<size_t>(kH)});
+
+  upload(hidden_tensor, h_hidden);
+  upload(gating_tensor, h_gating);
+  upload(w1_tensor, h_w1);
+  upload(w2_tensor, h_w2);
+  StreamSynchronize(context->device->GetMemoryManageStream());
+
+  KunlunMoeLayerUnderTest layer;
+  layer.SetupForTest(context, dtype, /*max_token_num=*/kM, /*expert_num_per_node=*/kE, /*hidden_size=*/kH,
+                     /*inter_size=*/kI, /*topk=*/kK, gated ? ActivationType::Swiglu : ActivationType::Gelu,
+                     /*norm_topk_prob=*/renorm);
+  const size_t ws_bytes = layer.GetWorkspaceSize();
+  ASSERT_GT(ws_bytes, 0u);
+  auto ws_buffer = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, std::vector<size_t>{ws_bytes});
+  ASSERT_TRUE(layer.SetWorkspaceBuffer(ws_buffer).OK());
+
+  // eplb_map / the workspace argument are unused by the kunlun impl (workspace
+  // is carved from the buffer bound via SetWorkspaceBuffer).
+  ASSERT_TRUE(layer
+                  .Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor,
+                           /*eplb_map=*/nullptr, &out_tensor, /*workspace=*/nullptr)
+                  .OK());
+  StreamSynchronize(context->device->GetPrimaryComputeStream());
+
+  EXPECT_EQ(out_tensor.shape[0], static_cast<size_t>(kM));
+  EXPECT_EQ(out_tensor.shape[1], static_cast<size_t>(kH));
+  EXPECT_EQ(out_tensor.dtype, dtype);
+
+  std::vector<float> h_out(kM * kH);
+  if (is_half) {
+    std::vector<uint16_t> h_out_bits(kM * kH);
+    Memcpy(h_out_bits.data(), out_tensor.GetPtr<void>(), h_out_bits.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+    if (dtype == TYPE_BF16) {
+      for (size_t i = 0; i < h_out_bits.size(); ++i) h_out[i] = kunlun_host::HalfToFp32<bfloat16>(h_out_bits[i]);
+    } else {
+      for (size_t i = 0; i < h_out_bits.size(); ++i) h_out[i] = kunlun_host::HalfToFp32<float16>(h_out_bits[i]);
+    }
+  } else {
+    Memcpy(h_out.data(), out_tensor.GetPtr<void>(), h_out.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+  }
+
+  // Scaled error: rel_tol relative to |ref| with an absolute floor (outputs are
+  // O(0.1–2)). fp32 only pays for accumulation order (~1e-6); bf16/fp16 additionally
+  // pay for the fc1/act/fc2 intermediate roundings (bf16 ~2-3%, fp16 tighter); gelu's
+  // looser budget also covers a possible tanh-approximation inside XpuGatedGelu.
+  const char* dtype_name = (dtype == TYPE_BF16) ? "bf16" : (dtype == TYPE_FP16) ? "fp16" : "fp32";
+  float max_scaled_diff = 0.0f;
+  for (size_t i = 0; i < h_out.size(); ++i) {
+    const float diff = std::fabs(h_out[i] - h_ref[i]);
+    max_scaled_diff = std::max(max_scaled_diff, diff / (std::fabs(h_ref[i]) + 0.5f));
+  }
+  KLLM_LOG_INFO << "KunlunMoeLayer(" << dtype_name << ", " << (gated ? "swiglu" : "gelu") << ", renorm=" << renorm
+                << "): max_scaled_diff=" << max_scaled_diff;
+  EXPECT_LT(max_scaled_diff, rel_tol);
+}
+
+// Functional driver for the expert-parallel (ep_size>1) KunlunMoeLayer path. Unlike the ep=1 case,
+// ep>1 cannot be numerically verified on a single physical card: only the LOCAL rank's experts have
+// weights, so tokens routed to non-local experts are dropped by XpuMoeEpFfnPreSorted (in a real
+// deployment they cross ranks via all-to-all). We therefore drive the full EP kernel chain
+// (softmax topk over E_total → EP pre-sort → FC1 → act → FC2 → EP post-fusion) and assert the output
+// is finite and non-trivial (not all-zero), mirroring the ep=64 W4A8 functional test but for the
+// NON-quantized bf16/fp16 path. gated=true → SwiGLU (w1 [E,2I,H]); gated=false → GELU (w1 [E,I,H]).
+void RunMoeEpFunctionalScenario(const std::shared_ptr<Context>& context, DataType dtype, bool gated, size_t ep_size,
+                                uint32_t seed) {
+  constexpr int64_t kM = 16;
+  constexpr int64_t kH = 128;
+  constexpr int64_t kI = 256;
+  constexpr int64_t kE_local = 4;  // local experts per node (weight batch)
+  constexpr int64_t kK = 2;
+  const int64_t E_total = kE_local * static_cast<int64_t>(ep_size);  // routing dim (gating width)
+  const int64_t fc1_dim = gated ? 2 * kI : kI;
+
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+  std::vector<float> h_hidden(kM * kH);
+  for (auto& v : h_hidden) v = dist(rng);
+  // Separated gating over ALL routed experts so the top-k set is stable; with ep_size local experts
+  // covering the low half of the id range, enough tokens route locally to keep the output non-zero.
+  std::vector<float> h_gating = MakeSeparatedGating(rng, kM, E_total);
+  std::vector<float> h_w1(kE_local * fc1_dim * kH);
+  for (auto& v : h_w1) v = dist(rng) * 0.1f;
+  std::vector<float> h_w2(kE_local * kH * kI);
+  for (auto& v : h_w2) v = dist(rng) * 0.1f;
+
+  auto to_half_bits = [&](const std::vector<float>& v) {
+    std::vector<uint16_t> bits(v.size());
+    if (dtype == TYPE_BF16) {
+      for (size_t i = 0; i < v.size(); ++i) bits[i] = kunlun_host::Fp32ToHalf<bfloat16>(v[i]);
+    } else {
+      for (size_t i = 0; i < v.size(); ++i) bits[i] = kunlun_host::Fp32ToHalf<float16>(v[i]);
+    }
+    return bits;
+  };
+  auto upload = [&](Tensor& t, const std::vector<float>& v) {
+    const auto bits = to_half_bits(v);
+    MemcpyAsync(t.GetPtr<void>(), bits.data(), bits.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context->device->GetMemoryManageStream());
+  };
+
+  Tensor hidden_tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(kM), static_cast<size_t>(kH)});
+  Tensor gating_tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(kM), static_cast<size_t>(E_total)});
+  Tensor w1_tensor(MemoryLocation::LOCATION_DEVICE, dtype,
+                   {static_cast<size_t>(kE_local), static_cast<size_t>(fc1_dim), static_cast<size_t>(kH)});
+  Tensor w2_tensor(MemoryLocation::LOCATION_DEVICE, dtype,
+                   {static_cast<size_t>(kE_local), static_cast<size_t>(kH), static_cast<size_t>(kI)});
+  Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(kM), static_cast<size_t>(kH)});
+
+  upload(hidden_tensor, h_hidden);
+  upload(gating_tensor, h_gating);
+  upload(w1_tensor, h_w1);
+  upload(w2_tensor, h_w2);
+  StreamSynchronize(context->device->GetMemoryManageStream());
+
+  KunlunMoeLayerUnderTest layer;
+  layer.SetupForTest(context, dtype, /*max_token_num=*/kM, /*expert_num_per_node=*/kE_local, /*hidden_size=*/kH,
+                     /*inter_size=*/kI, /*topk=*/kK, gated ? ActivationType::Swiglu : ActivationType::Gelu,
+                     /*norm_topk_prob=*/true, /*ep_size=*/ep_size, /*ep_rank=*/0);
+  const size_t ws_bytes = layer.GetWorkspaceSize();
+  ASSERT_GT(ws_bytes, 0u);
+  auto ws_buffer = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, std::vector<size_t>{ws_bytes});
+  ASSERT_TRUE(layer.SetWorkspaceBuffer(ws_buffer).OK());
+
+  ASSERT_TRUE(layer
+                  .Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor,
+                           /*eplb_map=*/nullptr, &out_tensor, /*workspace=*/nullptr)
+                  .OK());
+  StreamSynchronize(context->device->GetPrimaryComputeStream());
+
+  EXPECT_EQ(out_tensor.shape[0], static_cast<size_t>(kM));
+  EXPECT_EQ(out_tensor.shape[1], static_cast<size_t>(kH));
+  EXPECT_EQ(out_tensor.dtype, dtype);
+
+  std::vector<uint16_t> h_out_bits(kM * kH);
+  Memcpy(h_out_bits.data(), out_tensor.GetPtr<void>(), h_out_bits.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+  std::vector<float> h_out(kM * kH);
+  if (dtype == TYPE_BF16) {
+    for (size_t i = 0; i < h_out_bits.size(); ++i) h_out[i] = kunlun_host::HalfToFp32<bfloat16>(h_out_bits[i]);
+  } else {
+    for (size_t i = 0; i < h_out_bits.size(); ++i) h_out[i] = kunlun_host::HalfToFp32<float16>(h_out_bits[i]);
+  }
+
+  int finite_count = 0, nonzero_count = 0;
+  for (size_t i = 0; i < h_out.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(h_out[i])) << "NaN/Inf at output[" << i << "]";
+    ++finite_count;
+    if (std::fabs(h_out[i]) > 1e-6f) ++nonzero_count;
+  }
+  const char* dtype_name = (dtype == TYPE_BF16) ? "bf16" : "fp16";
+  KLLM_LOG_INFO << "KunlunMoeLayer EP(" << dtype_name << ", " << (gated ? "swiglu" : "gelu") << ", ep_size=" << ep_size
+                << ", E_total=" << E_total << "): finite=" << finite_count << " nonzero=" << nonzero_count;
+  EXPECT_EQ(finite_count, static_cast<int>(kM * kH));
+  EXPECT_GT(nonzero_count, 0);
+}
+
+}  // namespace
+
+// ── KunlunMoeLayer (non-gated GELU experts, gpt_moe style, ep=1, FP16) ───────
+// act_type_=Gelu → is_gated_=false: FC1 is a single [I, H] up-projection and the
+// activation is plain GELU (XpuGatedGelu with gated_weight=nullptr). Numerical
+// check of the ep=1 chain in the fp16 production dtype (ForwardT<float16>); fp16's
+// ~10-bit mantissa keeps this tighter than the bf16 SwiGLU test below.
+TEST_F(KunlunLayerTest, KunlunMoeLayerGeluEp1Fp16Test) {
+  RunMoeNumericalScenario(context_, TYPE_FP16, /*renorm=*/true, /*gated=*/false, /*rel_tol=*/3e-2f, /*seed=*/47);
+}
+
+// ── KunlunMoeLayer (non-gated GELU experts, expert-parallel ep>1, FP16) ──────
+// Drives the EP kernel chain (XpuMoeEpFfnPreSorted/PostFusion) with a non-gated
+// GELU expert. ep>1 is not numerically verifiable single-card (non-local experts
+// are dropped), so this is a finite + non-zero functional check.
+TEST_F(KunlunLayerTest, KunlunMoeLayerGeluEpNFp16Test) {
+  RunMoeEpFunctionalScenario(context_, TYPE_FP16, /*gated=*/false, /*ep_size=*/2, /*seed=*/57);
+}
+
+// ── KunlunMoeLayer (gated SwiGLU experts, expert-parallel ep>1, BF16) ────────
+// Same EP kernel chain as above but the gated SwiGLU expert (fused gate|up FC1 →
+// XpuSwiglu) in the bf16 production dtype. Non-quantized counterpart of the ep=64
+// W4A8 functional test in kunlun_w4a8_layer_test.cpp.
+TEST_F(KunlunLayerTest, KunlunMoeLayerSwigluEpNBf16Test) {
+  RunMoeEpFunctionalScenario(context_, TYPE_BF16, /*gated=*/true, /*ep_size=*/2, /*seed=*/59);
+}
+
+// ── KunlunMoeLayer (softmax + renorm, SwiGLU, BF16) ──────────────────────────
+// Production dtype dispatch (ForwardT<bfloat16>) against the same reference;
+// the looser tolerance absorbs the bf16 roundings of the fc1/act/fc2
+// intermediates.
+TEST_F(KunlunLayerTest, KunlunMoeLayerSoftmaxNormBf16Test) {
+  RunMoeNumericalScenario(context_, TYPE_BF16, /*renorm=*/true, /*gated=*/true, /*rel_tol=*/8e-2f, /*seed=*/53);
+}
+
+// ── KunlunMoeLayer (zero tokens) ─────────────────────────────────────────────
+// m == 0 must return OK early (no kernel launch) with output shape {0, H}.
+TEST_F(KunlunLayerTest, KunlunMoeLayerEmptyTokensTest) {
+  constexpr int64_t kH = 64;
+  constexpr int64_t kI = 128;
+  constexpr int64_t kE = 4;
+
+  Tensor hidden_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {0, static_cast<size_t>(kH)});
+  Tensor gating_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {0, static_cast<size_t>(kE)});
+  Tensor w1_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                   {static_cast<size_t>(kE), static_cast<size_t>(2 * kI), static_cast<size_t>(kH)});
+  Tensor w2_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                   {static_cast<size_t>(kE), static_cast<size_t>(kH), static_cast<size_t>(kI)});
+  Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1, static_cast<size_t>(kH)});
+
+  KunlunMoeLayerUnderTest layer;
+  layer.SetupForTest(context_, TYPE_BF16, /*max_token_num=*/1, kE, kH, kI, /*topk=*/2, ActivationType::Swiglu,
+                     /*norm_topk_prob=*/true);
+  auto ws_buffer = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_INT8,
+                                            std::vector<size_t>{layer.GetWorkspaceSize()});
+  ASSERT_TRUE(layer.SetWorkspaceBuffer(ws_buffer).OK());
+
+  Status st = layer.Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor,
+                            /*eplb_map=*/nullptr, &out_tensor, /*workspace=*/nullptr);
+  ASSERT_TRUE(st.OK()) << st.ToString();
+  EXPECT_EQ(out_tensor.shape[0], 0u);
+  EXPECT_EQ(out_tensor.shape[1], static_cast<size_t>(kH));
+}
+
+// ── EmbLookupLayer (LEARNED_ABSOLUTE position add, gpt_moe style) test ───────
+// output[i,:] = weight[ids[i],:] + pos_weight[steps[i],:]. Kunlun's
+// XpuEmbeddingLookup only does the token lookup, so the position rows are
+// gathered into pos_emb_buffer_ (XpuIndexSelect by step) and added (XpuAdd) —
+// a path the basic EmbLookupLayerTest never reaches.
+TEST_F(KunlunLayerTest, EmbLookupLayerWithPositionTest) {
+  constexpr int64_t vocab_size = 16;
+  constexpr int64_t hidden_size = 32;
+  constexpr int64_t token_num = 5;
+  constexpr int64_t pos_num = 24;  // max_pos; > token_num so steps may exceed it
+  constexpr size_t max_token_num = 64;
+
+  std::mt19937 rng(69);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  std::vector<float> h_weight(vocab_size * hidden_size);
+  std::vector<float> h_pos(pos_num * hidden_size);
+  for (auto& v : h_weight) v = dist(rng);
+  for (auto& v : h_pos) v = dist(rng);
+
+  const std::vector<int32_t> h_ids = {0, 5, 10, 15, 3};
+  const std::vector<int64_t> h_steps = {2, 0, 23, 7, 13};  // all within [0, pos_num)
+
+  std::vector<float> h_ref(token_num * hidden_size);
+  for (int64_t i = 0; i < token_num; ++i)
+    for (int64_t j = 0; j < hidden_size; ++j)
+      h_ref[i * hidden_size + j] = h_weight[h_ids[i] * hidden_size + j] + h_pos[h_steps[i] * hidden_size + j];
+
+  Tensor ids_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(token_num)});
+  Tensor offsets_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2});
+  Tensor prefix_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2});
+  Tensor weight_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
+                       {static_cast<size_t>(vocab_size), static_cast<size_t>(hidden_size)});
+  Tensor pos_weight_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
+                           {static_cast<size_t>(pos_num), static_cast<size_t>(hidden_size)});
+  Tensor steps_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {static_cast<size_t>(token_num)});
+  Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
+                    {static_cast<size_t>(token_num), static_cast<size_t>(hidden_size)});
+
+  MemcpyAsync(ids_tensor.GetPtr<void>(), h_ids.data(), h_ids.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  MemcpyAsync(weight_tensor.GetPtr<void>(), h_weight.data(), h_weight.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  MemcpyAsync(pos_weight_tensor.GetPtr<void>(), h_pos.data(), h_pos.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  MemcpyAsync(steps_tensor.GetPtr<void>(), h_steps.data(), h_steps.size() * sizeof(int64_t), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  TestableEmbLookupLayer layer;
+  layer.SetupForTestWithPosition(context_, TYPE_FP32, pos_weight_tensor.GetPtr<void>(),
+                                 /*pos_num=*/pos_num, /*pos_hidden=*/hidden_size, max_token_num);
+  ASSERT_TRUE(
+      layer.Forward(&ids_tensor, &offsets_tensor, &prefix_tensor, &weight_tensor, &out_tensor, &steps_tensor).OK());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  std::vector<float> h_out(token_num * hidden_size);
+  Memcpy(h_out.data(), out_tensor.GetPtr<void>(), h_out.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+
+  float max_diff = 0.0f;
+  for (size_t i = 0; i < h_out.size(); ++i) max_diff = std::max(max_diff, std::fabs(h_out[i] - h_ref[i]));
+  KLLM_LOG_INFO << "EmbLookup(position add): vocab=" << vocab_size << " hidden=" << hidden_size
+                << " tokens=" << token_num << " pos_num=" << pos_num << " max_diff=" << max_diff;
+  EXPECT_LT(max_diff, 1e-5);
+}
+
+// ── EmbLookupLayer (BF16) test ───────────────────────────────────────────────
+// bf16 dispatch (ForwardT<bfloat16>). The lookup is a pure row copy, so the
+// output must match the bf16-rounded table rows bit-exactly.
+TEST_F(KunlunLayerTest, EmbLookupLayerBf16Test) {
+  constexpr int64_t vocab_size = 16;
+  constexpr int64_t hidden_size = 32;
+  constexpr int64_t token_num = 5;
+
+  std::mt19937 rng(71);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  std::vector<float> h_weight_fp32(vocab_size * hidden_size);
+  for (auto& v : h_weight_fp32) v = dist(rng);
+  std::vector<uint16_t> h_weight_bf16(vocab_size * hidden_size);
+  for (size_t i = 0; i < h_weight_fp32.size(); ++i)
+    h_weight_bf16[i] = kunlun_host::Fp32ToHalf<bfloat16>(h_weight_fp32[i]);
+
+  const std::vector<int32_t> h_ids = {3, 12, 1, 15, 8};
+
+  Tensor ids_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(token_num)});
+  Tensor offsets_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2});
+  Tensor prefix_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2});
+  Tensor weight_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                       {static_cast<size_t>(vocab_size), static_cast<size_t>(hidden_size)});
+  Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                    {static_cast<size_t>(token_num), static_cast<size_t>(hidden_size)});
+
+  MemcpyAsync(ids_tensor.GetPtr<void>(), h_ids.data(), h_ids.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  MemcpyAsync(weight_tensor.GetPtr<void>(), h_weight_bf16.data(), h_weight_bf16.size() * sizeof(uint16_t),
+              MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  TestableEmbLookupLayer layer;
+  layer.SetupForTest(context_, TYPE_BF16, /*max_token_num=*/4096);
+  ASSERT_TRUE(layer.Forward(&ids_tensor, &offsets_tensor, &prefix_tensor, &weight_tensor, &out_tensor).OK());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  EXPECT_EQ(out_tensor.dtype, TYPE_BF16);
+  std::vector<uint16_t> h_out(token_num * hidden_size);
+  Memcpy(h_out.data(), out_tensor.GetPtr<void>(), h_out.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+
+  int mismatches = 0;
+  for (int64_t i = 0; i < token_num; ++i)
+    for (int64_t j = 0; j < hidden_size; ++j)
+      if (h_out[i * hidden_size + j] != h_weight_bf16[h_ids[i] * hidden_size + j]) ++mismatches;
+  KLLM_LOG_INFO << "EmbLookup(bf16): vocab=" << vocab_size << " hidden=" << hidden_size << " tokens=" << token_num
+                << " mismatches=" << mismatches;
+  EXPECT_EQ(mismatches, 0);  // pure copy → exact bit match
+}
+
+// ── GatherFirstDimLayer (BF16, expand with repeated indices) test ────────────
+// bf16 is the production serving dtype; the gather is a pure byte copy, so the
+// output is compared against the bf16-rounded rows bit-exactly.
+TEST_F(KunlunLayerTest, GatherFirstDimLayerBf16Test) {
+  constexpr int64_t token_num = 4;
+  constexpr int64_t hidden = 8;
+
+  std::mt19937 rng(73);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  std::vector<float> h_data_fp32(token_num * hidden);
+  for (auto& v : h_data_fp32) v = dist(rng);
+  std::vector<uint16_t> h_data_bf16(token_num * hidden);
+  for (size_t i = 0; i < h_data_fp32.size(); ++i) h_data_bf16[i] = kunlun_host::Fp32ToHalf<bfloat16>(h_data_fp32[i]);
+
+  const std::vector<int32_t> h_idx = {3, 3, 0, 1, 0, 2, 2};  // repeated, len 7 > 4
+  const int64_t len = static_cast<int64_t>(h_idx.size());
+
+  Tensor data_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                     {static_cast<size_t>(token_num), static_cast<size_t>(hidden)});
+  Tensor idx_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(len)});
+  Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                    {static_cast<size_t>(len), static_cast<size_t>(hidden)});
+
+  MemcpyAsync(data_tensor.GetPtr<void>(), h_data_bf16.data(), h_data_bf16.size() * sizeof(uint16_t),
+              MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+  MemcpyAsync(idx_tensor.GetPtr<void>(), h_idx.data(), h_idx.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  TestableGatherFirstDimLayer layer;
+  layer.SetupForTest(context_, TYPE_BF16);
+  ASSERT_TRUE(layer.Forward(&data_tensor, &idx_tensor, &out_tensor).OK());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  EXPECT_EQ(out_tensor.shape[0], static_cast<size_t>(len));
+  EXPECT_EQ(out_tensor.shape[1], static_cast<size_t>(hidden));
+  std::vector<uint16_t> h_out(len * hidden);
+  Memcpy(h_out.data(), out_tensor.GetPtr<void>(), h_out.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+
+  int mismatches = 0;
+  for (int64_t i = 0; i < len; ++i)
+    for (int64_t j = 0; j < hidden; ++j)
+      if (h_out[i * hidden + j] != h_data_bf16[h_idx[i] * hidden + j]) ++mismatches;
+  KLLM_LOG_INFO << "GatherFirstDim(bf16 expand): len=" << len << " hidden=" << hidden << " mismatches=" << mismatches;
+  EXPECT_EQ(mismatches, 0);  // pure copy → exact bit match
+}
+
+// ── LayernormLayer (weight-only LayerNorm, no bias) test ─────────────────────
+// GPT-style LayerNorm has weight but no bias yet still subtracts the mean. The
+// kunlun impl must key the mean subtraction off norm_type_ (not off bias
+// presence) — a weight-only forward with norm_type_=LAYERNORM must NOT silently
+// degrade to RMSNorm.
+TEST_F(KunlunLayerTest, LayerNormWeightOnlyNoBiasTest) {
+  constexpr int64_t M = 4;
+  constexpr int64_t N = 32;
+  const float eps = 1e-5f;
+
+  std::mt19937 rng(23);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  std::vector<float> h_in(M * N), h_w(N), h_ref(M * N);
+  for (auto& v : h_in) v = dist(rng);
+  for (int64_t i = 0; i < N; ++i) h_w[i] = 0.5f + 0.01f * static_cast<float>(i);
+
+  for (int64_t i = 0; i < M; ++i) {
+    float mean = 0.0f;
+    for (int64_t j = 0; j < N; ++j) mean += h_in[i * N + j];
+    mean /= static_cast<float>(N);
+    float var = 0.0f;
+    for (int64_t j = 0; j < N; ++j) {
+      float d = h_in[i * N + j] - mean;
+      var += d * d;
+    }
+    var /= static_cast<float>(N);
+    float inv = 1.0f / std::sqrt(var + eps);
+    for (int64_t j = 0; j < N; ++j) h_ref[i * N + j] = ((h_in[i * N + j] - mean) * inv) * h_w[j];
+  }
+
+  Tensor in_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(M), static_cast<size_t>(N)});
+  Tensor w_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(N)});
+  Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(M), static_cast<size_t>(N)});
+
+  MemcpyAsync(in_tensor.GetPtr<void>(), h_in.data(), h_in.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  MemcpyAsync(w_tensor.GetPtr<void>(), h_w.data(), h_w.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  TestableLayernormLayer layer;
+  layer.SetupForTest(context_, TYPE_FP32, eps, NormType::LAYERNORM);
+  // 3-arg Forward: bias defaults to nullptr.
+  ASSERT_TRUE(layer.Forward(&in_tensor, &w_tensor, &out_tensor).OK());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  std::vector<float> h_out(M * N);
+  Memcpy(h_out.data(), out_tensor.GetPtr<void>(), h_out.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+
+  float max_diff = 0.0f;
+  for (size_t i = 0; i < h_out.size(); ++i) max_diff = std::max(max_diff, std::fabs(h_out[i] - h_ref[i]));
+  KLLM_LOG_INFO << "LayerNorm(weight-only, no bias): M=" << M << " N=" << N << " max_diff=" << max_diff;
+  EXPECT_LT(max_diff, 1e-4);
+}
+
+// ── LayernormLayer unsupported paths (kunlun) test ───────────────────────────
+// No-weight per-head RMSNorm and parallel two-path norm are explicitly not
+// implemented on the XPU backend: both must fail with RET_RUNTIME_FAILED
+// instead of crashing or silently succeeding.
+TEST_F(KunlunLayerTest, LayerNormUnsupportedPathsTest) {
+  constexpr int64_t M = 4;
+  constexpr int64_t N = 32;
+
+  Tensor in_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(M), static_cast<size_t>(N)});
+  Tensor w_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(N)});
+  Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(M), static_cast<size_t>(N)});
+
+  TestableLayernormLayer layer;
+  layer.SetupForTest(context_, TYPE_FP32, 1e-6f, NormType::RMSNORM);
+
+  // No-weight per-head RMSNorm: unsupported on Kunlun.
+  Status st = layer.Forward(&in_tensor, &out_tensor);
+  EXPECT_FALSE(st.OK());
+  EXPECT_EQ(st.GetCode(), RET_RUNTIME_FAILED);
+
+  // Parallel two-path norm: unsupported on Kunlun (out1/out2 may alias).
+  Status st2 = layer.Forward(&in_tensor, &w_tensor, &in_tensor, &w_tensor, &out_tensor, &out_tensor);
+  EXPECT_FALSE(st2.OK());
+  EXPECT_EQ(st2.GetCode(), RET_RUNTIME_FAILED);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// LayernormLayer::ForwardWeightT — 16-bit (bf16) dtype dispatch, both norm types.
+//
+// The existing RmsNormLayerTest / LayerNormWithBiasTest / LayerNormWeightOnlyNoBiasTest
+// all exercise ForwardWeightT in fp32. These two add the production 16-bit path
+// (ForwardWeightT<bfloat16>): the affine weights are stored native 16-bit (TW=T), so
+// the kernel reads scale/bias as T directly. The fp32 reference is the source of truth;
+// inputs/weights are truncated to bf16 first and the tolerance absorbs bf16's ~7-bit
+// mantissa across the mean/var/normalize + affine chain.
+// ═══════════════════════════════════════════════════════════════════════════════
+namespace {
+
+// Runs LayernormLayer::ForwardWeightT<bfloat16> and compares against an fp32 CPU
+// reference computed from the bf16-rounded inputs. norm_type selects the branch:
+//   LAYERNORM → mean-subtracted, affine weight + optional bias (XpuLayerNorm)
+//   RMSNORM   → no mean subtraction, no bias (XpuRmsLayerNorm)
+void RunLayernormWeightTBf16Scenario(const std::shared_ptr<Context>& context, NormType norm_type, bool with_bias,
+                                     float eps, uint32_t seed) {
+  constexpr int64_t M = 4;
+  constexpr int64_t N = 32;
+  const bool is_layernorm = (norm_type == NormType::LAYERNORM);
+
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  // Build fp32 payloads, then truncate to bf16 (matching how the device reads them).
+  std::vector<float> h_in(M * N), h_w(N), h_bias(N, 0.0f);
+  for (auto& v : h_in) v = dist(rng);
+  for (int64_t j = 0; j < N; ++j) h_w[j] = 0.5f + 0.01f * static_cast<float>(j);
+  if (with_bias) {
+    for (int64_t j = 0; j < N; ++j) h_bias[j] = 0.1f * dist(rng);
+  }
+
+  auto trunc_bf16 = [](std::vector<float>& v) {
+    for (auto& x : v) x = kunlun_host::HalfToFp32<bfloat16>(kunlun_host::Fp32ToHalf<bfloat16>(x));
+  };
+  trunc_bf16(h_in);
+  trunc_bf16(h_w);
+  if (with_bias) trunc_bf16(h_bias);
+
+  // fp32 reference from the bf16-rounded inputs.
+  std::vector<float> h_ref(M * N);
+  for (int64_t i = 0; i < M; ++i) {
+    const float* row = h_in.data() + i * N;
+    float inv;
+    float mean = 0.0f;
+    if (is_layernorm) {
+      for (int64_t j = 0; j < N; ++j) mean += row[j];
+      mean /= static_cast<float>(N);
+      float var = 0.0f;
+      for (int64_t j = 0; j < N; ++j) {
+        const float d = row[j] - mean;
+        var += d * d;
+      }
+      var /= static_cast<float>(N);
+      inv = 1.0f / std::sqrt(var + eps);
+    } else {
+      float ms = 0.0f;
+      for (int64_t j = 0; j < N; ++j) ms += row[j] * row[j];
+      inv = 1.0f / std::sqrt(ms / static_cast<float>(N) + eps);
+    }
+    for (int64_t j = 0; j < N; ++j) {
+      const float centered = is_layernorm ? (row[j] - mean) : row[j];
+      h_ref[i * N + j] = centered * inv * h_w[j] + (is_layernorm ? h_bias[j] : 0.0f);
+    }
+  }
+
+  auto to_bf16 = [](const std::vector<float>& v) {
+    std::vector<uint16_t> bits(v.size());
+    for (size_t i = 0; i < v.size(); ++i) bits[i] = kunlun_host::Fp32ToHalf<bfloat16>(v[i]);
+    return bits;
+  };
+  const auto in_bits = to_bf16(h_in);
+  const auto w_bits = to_bf16(h_w);
+  const auto bias_bits = to_bf16(h_bias);
+
+  Tensor in_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(M), static_cast<size_t>(N)});
+  Tensor w_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(N)});
+  Tensor bias_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(N)});
+  Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(M), static_cast<size_t>(N)});
+
+  MemcpyAsync(in_tensor.GetPtr<void>(), in_bits.data(), in_bits.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+              context->device->GetMemoryManageStream());
+  MemcpyAsync(w_tensor.GetPtr<void>(), w_bits.data(), w_bits.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+              context->device->GetMemoryManageStream());
+  if (with_bias)
+    MemcpyAsync(bias_tensor.GetPtr<void>(), bias_bits.data(), bias_bits.size() * sizeof(uint16_t),
+                MEMCPY_HOST_TO_DEVICE, context->device->GetMemoryManageStream());
+  StreamSynchronize(context->device->GetMemoryManageStream());
+
+  TestableLayernormLayer layer;
+  layer.SetupForTest(context, TYPE_BF16, eps, norm_type);
+  // LAYERNORM path may carry an optional bias; RMSNORM ignores it (4-arg Forward → bias=nullptr).
+  const Tensor* bias_ptr = (is_layernorm && with_bias) ? &bias_tensor : nullptr;
+  ASSERT_TRUE(layer.Forward(&in_tensor, &w_tensor, &out_tensor, bias_ptr).OK());
+  StreamSynchronize(context->device->GetPrimaryComputeStream());
+
+  EXPECT_EQ(out_tensor.dtype, TYPE_BF16);
+  std::vector<uint16_t> h_out_bits(M * N);
+  Memcpy(h_out_bits.data(), out_tensor.GetPtr<void>(), h_out_bits.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+
+  // Scaled error with an absolute floor; bf16 pays ~7-bit mantissa across the norm + affine chain.
+  float max_scaled_diff = 0.0f;
+  for (size_t i = 0; i < h_out_bits.size(); ++i) {
+    const float out = kunlun_host::HalfToFp32<bfloat16>(h_out_bits[i]);
+    max_scaled_diff = std::max(max_scaled_diff, std::fabs(out - h_ref[i]) / (std::fabs(h_ref[i]) + 0.5f));
+  }
+  KLLM_LOG_INFO << "LayernormLayer::ForwardWeightT(bf16, " << (is_layernorm ? "LAYERNORM" : "RMSNORM")
+                << ", bias=" << with_bias << "): M=" << M << " N=" << N << " max_scaled_diff=" << max_scaled_diff;
+  EXPECT_LT(max_scaled_diff, 5e-2f);
+}
+
+}  // namespace
+
+// ── LayernormLayer::ForwardWeightT (LAYERNORM branch, bf16) ──────────────────
+// norm_type_=LAYERNORM → XpuLayerNorm (mean-subtracted) with a bias, in bf16.
+TEST_F(KunlunLayerTest, LayernormForwardWeightLayerNormBf16Test) {
+  RunLayernormWeightTBf16Scenario(context_, NormType::LAYERNORM, /*with_bias=*/true, /*eps=*/1e-5f, /*seed=*/83);
+}
+
+// ── LayernormLayer::ForwardWeightT (RMSNORM branch, bf16) ────────────────────
+// norm_type_=RMSNORM → XpuRmsLayerNorm (no mean subtraction, no bias), in bf16.
+TEST_F(KunlunLayerTest, LayernormForwardWeightRmsNormBf16Test) {
+  RunLayernormWeightTBf16Scenario(context_, NormType::RMSNORM, /*with_bias=*/false, /*eps=*/1e-6f, /*seed=*/89);
 }
 
 }  // namespace ksana_llm
