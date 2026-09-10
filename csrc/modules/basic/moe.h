@@ -31,6 +31,8 @@ class MoE {
   const Tensor& GetUpGateProjWeight() const { return up_gate_proj_weight_; }
   const Tensor& GetDownProjWeight() const { return down_proj_weight_; }
 
+  BaseMoeLayer* GetMoeLayer() { return moe_layer_.get(); }
+
  private:
   void Init(const std::string& up_gate_proj_weight_name, const std::string& down_proj_weight_name,
             const LayerCreationContext& creation_context, MoeScaleNormMode moe_scale_norm_mode);

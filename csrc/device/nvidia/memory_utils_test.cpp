@@ -44,10 +44,17 @@ T* UploadVector(const std::vector<T>& host) {
 
 class BatchMemoryD2DTest : public testing::Test {
  protected:
-  void SetUp() override { ASSERT_EQ(cudaStreamCreate(&stream_), cudaSuccess); }
-  void TearDown() override { ASSERT_EQ(cudaStreamDestroy(stream_), cudaSuccess); }
+  void SetUp() override {
+    int device_count = 0;
+    ASSERT_EQ(cudaStreamCreate(&stream_), cudaSuccess);
+  }
+  void TearDown() override {
+    if (stream_ != nullptr) {
+      ASSERT_EQ(cudaStreamDestroy(stream_), cudaSuccess);
+    }
+  }
 
-  cudaStream_t stream_;
+  cudaStream_t stream_ = nullptr;
 };
 
 // ---- 1. 多 block 顺序拷贝正确性 --------------------------------------------

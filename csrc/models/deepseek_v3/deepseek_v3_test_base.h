@@ -28,6 +28,7 @@ class DeepSeekV3Test : public testing::Test {
  protected:
   void SetUp() override {
     setenv("W4AFP8_MOE_BACKEND", "0", 1);
+    setenv("SHARED_EXPERT_DISPATCH_OVERLAP", "1", 1);
     InitLoguru();
     const auto *test_info = ::testing::UnitTest::GetInstance()->current_test_info();
     const std::string test_name = test_info->name();
@@ -140,6 +141,7 @@ class DeepSeekV3Test : public testing::Test {
 
   void TearDown() override {
     unsetenv("W4AFP8_MOE_BACKEND");
+    unsetenv("SHARED_EXPERT_DISPATCH_OVERLAP");
     std::cout << "TearDown" << std::endl;
   }
 

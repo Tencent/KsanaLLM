@@ -22,9 +22,12 @@
 #include "csrc/kernels/nvidia/others/humming/ops/wrapper.h"
 #include "csrc/kernels/nvidia/others/humming/preprocess/humming_preprocess.h"
 #include "csrc/utils/nvidia/cuda_utils.h"
+#include "device/device_utils.h"
 #include "device/nvidia/cuda_utils.h"
 #include "kernels/nvidia/triton_wrapper.h"
 #include "layers/topk_softplus_sqrt_layer.h"
+#include "models/base/forwarding_context.h"
+#include "modules/ffn/shared_expert_layer.h"
 #include "utils/memory_utils.h"
 #include "utils/singleton.h"
 #include "utils/utils.h"
@@ -675,6 +678,17 @@ Status HummingFusedWfp4A16MoeLayer::ForwardT(const Tensor* hidden_states, const 
   if (do_profile) {
     cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
     RecordEvent(Evt::GateEnd, stream);
+  }
+
+  // ─── SBO: Dispatch-Overlap launch point ─────────────────────────────────────
+  // At this point, when using_deepep_=true, the Dispatch (all-to-all) kernels have
+  // already been enqueued onto comm_stream by ExecuteTopkSoftplusSqrt. The primary
+  // stream is about to stall on stream_wait(compute, comm) before ProcessTokens.
+  // Launching SharedExpert on secondary stream NOW lets it run in parallel with
+  // the Dispatch comm window — without ever contending for SMs against the
+  // upcoming GEMMs on primary.
+  if (using_deepep_ && shared_expert_for_overlap_ != nullptr && overlap_forwarding_context_ != nullptr) {
+    DispatchOverlapLaunchSharedExpert();
   }
 
   // Get weight pointers

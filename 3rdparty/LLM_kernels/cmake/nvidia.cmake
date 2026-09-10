@@ -54,6 +54,102 @@ else()
   file(MAKE_DIRECTORY "${_ksana_triton_kernel_path}")
 endif()
 
+# =============================================================================
+# 校验 Python triton 版本。
+# KsanaLLM 的 fused_moe / fused_moe_kernel_gptq_awq / fused_moe_gptq_int4_fp8_kernel
+# 三个 Triton kernel 生成脚本对 triton 版本敏感，统一要求 triton==${KSANA_REQUIRED_TRITON_VERSION}
+# （默认 3.2.0）。这里提前校验，避免 creator 失败后再排查。
+# 可通过 -DKSANA_REQUIRED_TRITON_VERSION=x.y.z 覆盖；
+# 设置环境变量 DISABLE_GENERATE_TRITON_KERNEL 时跳过校验（与各子 CMakeLists 行为一致）。
+# =============================================================================
+if(NOT DEFINED KSANA_REQUIRED_TRITON_VERSION OR "${KSANA_REQUIRED_TRITON_VERSION}" STREQUAL "")
+  set(KSANA_REQUIRED_TRITON_VERSION "3.2.0")
+endif()
+
+if(DEFINED ENV{DISABLE_GENERATE_TRITON_KERNEL})
+  message(STATUS "DISABLE_GENERATE_TRITON_KERNEL is set, skip triton version check")
+else()
+  if(NOT DEFINED PYTHON_PATH OR "${PYTHON_PATH}" STREQUAL "")
+    set(_KSANA_TRITON_PY "python")
+  else()
+    set(_KSANA_TRITON_PY "${PYTHON_PATH}")
+  endif()
+
+  execute_process(
+    COMMAND ${_KSANA_TRITON_PY} "-c" "import triton,sys;sys.stdout.write(triton.__version__)"
+    RESULT_VARIABLE _KSANA_TRITON_VER_RET
+    OUTPUT_VARIABLE _KSANA_TRITON_VER_OUT
+    ERROR_VARIABLE  _KSANA_TRITON_VER_ERR
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_STRIP_TRAILING_WHITESPACE)
+
+  set(_KSANA_TRITON_NEED_INSTALL FALSE)
+  set(_KSANA_TRITON_OLD_VER "")
+  if(NOT _KSANA_TRITON_VER_RET EQUAL 0)
+    message(STATUS "Triton not found via '${_KSANA_TRITON_PY}', will install triton==${KSANA_REQUIRED_TRITON_VERSION}")
+    set(_KSANA_TRITON_NEED_INSTALL TRUE)
+    set(_KSANA_TRITON_OLD_VER "<not installed>")
+  elseif(NOT "${_KSANA_TRITON_VER_OUT}" STREQUAL "${KSANA_REQUIRED_TRITON_VERSION}")
+    message(STATUS "Triton version mismatch: detected '${_KSANA_TRITON_VER_OUT}', "
+      "required '${KSANA_REQUIRED_TRITON_VERSION}', will reinstall")
+    set(_KSANA_TRITON_NEED_INSTALL TRUE)
+    set(_KSANA_TRITON_OLD_VER "${_KSANA_TRITON_VER_OUT}")
+  endif()
+
+  if(_KSANA_TRITON_NEED_INSTALL)
+    message(STATUS "Running: ${_KSANA_TRITON_PY} -m pip install --force-reinstall --no-deps triton==${KSANA_REQUIRED_TRITON_VERSION}")
+    execute_process(
+      COMMAND ${_KSANA_TRITON_PY} -m pip install --force-reinstall --no-deps
+              triton==${KSANA_REQUIRED_TRITON_VERSION}
+      RESULT_VARIABLE _KSANA_TRITON_PIP_RET
+      OUTPUT_VARIABLE _KSANA_TRITON_PIP_OUT
+      ERROR_VARIABLE  _KSANA_TRITON_PIP_ERR)
+
+    if(NOT _KSANA_TRITON_PIP_RET EQUAL 0)
+      message(FATAL_ERROR
+        "Auto install triton==${KSANA_REQUIRED_TRITON_VERSION} failed "
+        "(exit=${_KSANA_TRITON_PIP_RET}).\n"
+        "stdout: ${_KSANA_TRITON_PIP_OUT}\n"
+        "stderr: ${_KSANA_TRITON_PIP_ERR}\n"
+        "Please install manually: "
+        "${_KSANA_TRITON_PY} -m pip install triton==${KSANA_REQUIRED_TRITON_VERSION}\n"
+        "Or skip this check by setting env DISABLE_GENERATE_TRITON_KERNEL=1.")
+    endif()
+
+    # 重新检测一次，确认已安装到期望版本
+    execute_process(
+      COMMAND ${_KSANA_TRITON_PY} "-c" "import triton,sys;sys.stdout.write(triton.__version__)"
+      RESULT_VARIABLE _KSANA_TRITON_VER_RET2
+      OUTPUT_VARIABLE _KSANA_TRITON_VER_OUT2
+      ERROR_VARIABLE  _KSANA_TRITON_VER_ERR2
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_STRIP_TRAILING_WHITESPACE)
+
+    if(NOT _KSANA_TRITON_VER_RET2 EQUAL 0)
+      message(FATAL_ERROR
+        "Triton still cannot be imported after auto install.\n"
+        "stderr: ${_KSANA_TRITON_VER_ERR2}")
+    endif()
+
+    if(NOT "${_KSANA_TRITON_VER_OUT2}" STREQUAL "${KSANA_REQUIRED_TRITON_VERSION}")
+      message(FATAL_ERROR
+        "After auto install, triton version is still '${_KSANA_TRITON_VER_OUT2}', "
+        "expected '${KSANA_REQUIRED_TRITON_VERSION}'.")
+    endif()
+
+    set(_KSANA_TRITON_VER_OUT "${_KSANA_TRITON_VER_OUT2}")
+    message(STATUS "Auto install triton==${KSANA_REQUIRED_TRITON_VERSION} succeeded")
+    message(WARNING
+      "Triton has been auto-upgraded by KsanaLLM build: "
+      "'${_KSANA_TRITON_OLD_VER}' -> '${KSANA_REQUIRED_TRITON_VERSION}' "
+      "(via '${_KSANA_TRITON_PY}'). "
+      "If this is unexpected, re-run build with "
+      "DISABLE_GENERATE_TRITON_KERNEL=1 to skip this step.")
+  endif()
+
+  message(STATUS "Triton version check passed: ${_KSANA_TRITON_VER_OUT}")
+endif()
+
 # fetch 3rdparty
 if(GIT_FOUND)
   message(STATUS "Running submodule update to fetch cutlass c3x")

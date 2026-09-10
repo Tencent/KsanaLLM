@@ -40,4 +40,15 @@ std::string WeightNameReplace(const std::string& weight_name, const std::string&
 // Returns the weight_name without the prefix if it matches, otherwise returns the original weight_name
 std::string RemoveStringPrefix(const std::string& weight_name, const std::string& prefix);
 
+// Shared-expert / MoE overlap (SBO) mode selection.
+//   NONE     : serial (default).
+//   FULL     : SharedExpert overlaps with the entire MoE forward
+//              (legacy SHARED_EXPERT_PARALLEL=1 behavior).
+//   DISPATCH : SharedExpert overlaps only with MoE Dispatch (all-to-all);
+//              avoids contending for SMs against ProcessTokens GEMMs.
+enum class SboMode { NONE = 0, FULL = 1, DISPATCH = 2 };
+
+// Decide the SBO mode from runtime flags. DISPATCH takes precedence over FULL.
+SboMode DecideSboMode(bool enable_dispatch_overlap, bool enable_shared_expert_parallel);
+
 }  // namespace ksana_llm

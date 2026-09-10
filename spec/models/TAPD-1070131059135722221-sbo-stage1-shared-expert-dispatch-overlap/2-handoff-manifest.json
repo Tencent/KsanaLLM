@@ -1,0 +1,16 @@
+{
+  "spec_dir": "spec/models/TAPD-1070131059135722221-sbo-stage1-shared-expert-dispatch-overlap/",
+  "produced_by_commit": "9df1f6c13ee2419dfdebda43975533ae33511780+uncommitted",
+  "produced_at": "2026-09-07T09:50:52Z",
+  "unit_test_targets": [
+    "schedule_config_parser_test:ScheduleConfigParserTest.SharedExpertDispatchOverlapDefaultOff",
+    "schedule_config_parser_test:ScheduleConfigParserTest.SharedExpertDispatchOverlapEnvOnParsedTrue",
+    "schedule_config_parser_test:ScheduleConfigParserTest.SharedExpertDispatchOverlapEnvExplicitZeroIsOff",
+    "deepseek_v3_model_test:DeepSeekV3Test.ForwardFP8BlockWiseTest",
+    "deepseek_v3_model_test:DeepSeekV3TestOverlapOff.ForwardFP8BlockWiseSerialPathTest"
+  ],
+  "integration_test_requested": true,
+  "retry_count": 0,
+  "max_retries": 3,
+  "prior_failure_summary": null
+}

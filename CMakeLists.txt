@@ -99,6 +99,12 @@ set(BUILD_SHARED_LIBS OFF)
 
 # Export compile commands for clangd / IDE support (Ninja & Makefile generators)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+# Demote imported targets' include dirs from -isystem to -I.
+# Why: imported targets (Torch/protobuf/OpenSSL/etc.) found at /usr/include propagate
+# `-isystem /usr/include`, which moves /usr/include ahead of /usr/include/c++/12 in
+# GCC's search order and breaks `#include_next <math.h>` inside <cmath>. With -I,
+# GCC keeps /usr/include in its default last position and #include_next works.
+set(CMAKE_NO_SYSTEM_FROM_IMPORTED TRUE)
 
 if(WITH_CUDA)
   # support NVIDIA GPU
@@ -467,7 +473,26 @@ endif()
 include_directories(${PYTHON_INCLUDE_DIRS})
 find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
 
-endif() # if(WITH_KUNLUN) ... else()
+# Strip /usr/include from imported targets' SYSTEM include dirs.
+# Why: when CMake propagates `-isystem /usr/include` (from OpenSSL/ZLIB/etc. found at
+# /usr/include) to CUDA targets, GCC re-orders /usr/include in its search chain and
+# `#include_next <math.h>` in <cmath> can no longer locate /usr/include/math.h.
+function(_ksana_strip_usr_include_from_target tgt)
+  if(NOT TARGET ${tgt})
+    return()
+  endif()
+  foreach(_prop INTERFACE_INCLUDE_DIRECTORIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES)
+    get_target_property(_dirs ${tgt} ${_prop})
+    if(_dirs)
+      list(REMOVE_ITEM _dirs "/usr/include")
+      set_target_properties(${tgt} PROPERTIES ${_prop} "${_dirs}")
+    endif()
+  endforeach()
+endfunction()
+foreach(_tgt OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB CURL::libcurl)
+  _ksana_strip_usr_include_from_target(${_tgt})
+endforeach()
+endif() 
 
 add_subdirectory(3rdparty)
 add_subdirectory(examples)

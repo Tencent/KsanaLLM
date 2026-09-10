@@ -94,4 +94,10 @@ std::string RemoveStringPrefix(const std::string& weight_name, const std::string
   return weight_name;
 }
 
+SboMode DecideSboMode(bool enable_dispatch_overlap, bool enable_shared_expert_parallel) {
+  if (enable_dispatch_overlap) return SboMode::DISPATCH;
+  if (enable_shared_expert_parallel) return SboMode::FULL;
+  return SboMode::NONE;
+}
+
 }  // namespace ksana_llm

@@ -13,13 +13,16 @@
 #include "modules/basic/all_reduce_fused_norm_add.h"
 #include "modules/basic/linear.h"
 #include "modules/basic/moe.h"
+#include "modules/ffn/shared_expert_layer.h"
 #include "modules/ffn/two_layered_ffn.h"
 
 namespace ksana_llm {
 class DeepSeekV3DecoderLayer {
  public:
   DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, LayerCreationContext& creation_context,
-                         ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers, TensorBuffer* moe_buffer);
+                         ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers, TensorBuffer* moe_buffer,
+                         TensorBuffer* shared_expert_inter_buffer = nullptr,
+                         TensorBuffer* shared_expert_output_buffer = nullptr);
 
   ~DeepSeekV3DecoderLayer() = default;
   Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
@@ -51,9 +54,15 @@ class DeepSeekV3DecoderLayer {
   int rank_;
 
   std::shared_ptr<TwoLayeredFFN> mlp_;
-  std::shared_ptr<TwoLayeredFFN> shared_mlp_;
+  // SBO: shared_expert_ is now a std::shared_ptr<SharedExpertLayer>
+  std::shared_ptr<SharedExpertLayer> shared_expert_;
   std::shared_ptr<Linear> expert_gate_;
   std::shared_ptr<MoE> moe_;
+
+  // ─── SBO Dispatch-Overlap state ────────────────────────────────────────────────
+  bool using_deepep_runtime_ = false;
+  const bool enable_shared_expert_moe_dispatch_overlap_;
+  const bool enable_shared_expert_moe_overlap_;
 
   MlaBuffers& mla_buffers_;
   TensorBuffer* const moe_buffer_;
@@ -114,5 +123,10 @@ class DeepSeekV3Model : public CommonModel {
   const int first_k_dense_replace_;
   MlaBuffers mla_buffers_;
   TensorBuffer* moe_buffer_;
+
+  // SBO: independent buffers shared across all DSv3 MoE decoder layers.
+  // Allocated only when SHARED_EXPERT_PARALLEL=1 or SHARED_EXPERT_DISPATCH_OVERLAP=1.
+  TensorBuffer* shared_expert_inter_buffer_ = nullptr;
+  TensorBuffer* shared_expert_output_buffer_ = nullptr;
 };
 }  // namespace ksana_llm

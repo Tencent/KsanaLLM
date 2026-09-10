@@ -7,11 +7,13 @@
 #include "device/device_utils.h"
 #include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/emb_lookup_layer.h"
+#include "models/base/utils.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/deepseek_v4/deepseek_v4_dspark.h"
 #include "models/deepseek_v4/deepseek_v4_mtp_draft_model.h"
 #include "profiler/profile_event.h"
 #include "runtime/profile_metrics.h"
+#include "utils/utils.h"
 
 namespace ksana_llm {
 
@@ -25,6 +27,9 @@ DeepSeekV4DecoderLayer::DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, Layer
       layer_idx_(layer_idx),
       rank_(creation_context.rank),
       num_hash_layers_(model_creation_config.attn_config.layer_info.base_cfg->num_hash_layers),
+      enable_shared_expert_moe_dispatch_overlap_(
+          creation_context.runtime_config.enable_shared_expert_moe_dispatch_overlap),
+      enable_shared_expert_moe_overlap_(creation_context.runtime_config.enable_shared_expert_moe_overlap),
       mhc_buffers_(mhc_buffers),
       moe_buffer_(moe_buffer) {
   MoeScaleNormMode moe_scale_norm_mode = MoeScaleNormMode::RE_NORM;
@@ -61,6 +66,18 @@ DeepSeekV4DecoderLayer::DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, Layer
       moe_ =
           std::make_shared<MoE>(layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight",
                                 layer_prefix + ".mlp.experts.down_proj.weight", creation_context, moe_scale_norm_mode);
+    }
+
+    // ─── SBO Dispatch-Overlap: cache deepep gate + one-shot SharedExpert attach ───
+    // Mirror HummingFp4MoeLayer::using_deepep_ derivation. Only when EP is truly
+    // active will the operator's internal Dispatch-overlap branch fire.
+    using_deepep_runtime_ = creation_context.runtime_config.parallel_basic_config.expert_world_size > 1 &&
+                            creation_context.runtime_config.parallel_basic_config.attn_data_parallel_size > 1 &&
+                            creation_context.runtime_config.parallel_basic_config.expert_parallel_size > 1;
+
+    if (enable_shared_expert_moe_dispatch_overlap_ && using_deepep_runtime_) {
+      // SBO interface lives on BaseMoeLayer, so no dynamic_cast is needed.
+      moe_->GetMoeLayer()->AttachSharedExpertForOverlap(shared_expert_.get());
     }
   } else {
     mlp_ = std::make_shared<TwoLayeredFFN>(layer_idx, creation_context, model_creation_config);
@@ -184,9 +201,64 @@ Status DeepSeekV4DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
     CREATE_BUFFER_SCOPE(moe_buffer_tensors, moe_buffer_);
     auto& gated_buffer_ = moe_buffer_tensors;
 
-    // Check if multi-stream parallel is enabled for SharedExpert.
-    static const bool enable_shared_expert_parallel = (GetEnvAsPositiveInt("SHARED_EXPERT_PARALLEL", 0) != 0);
-    if (enable_shared_expert_parallel) {
+    // Decide overlap mode (cached static — env read once per process).
+    //   NONE     : serial (default).
+    //   FULL     : SharedExpert overlaps with the entire MoE forward
+    //              (legacy SHARED_EXPERT_PARALLEL=1 behavior).
+    //   DISPATCH : SharedExpert overlaps only with MoE Dispatch (all-to-all);
+    //              avoids contending for SMs against ProcessTokens GEMMs.
+    const SboMode sbo_mode =
+        DecideSboMode(enable_shared_expert_moe_dispatch_overlap_, enable_shared_expert_moe_overlap_);
+    // DISPATCH path requires EP+DeepEP at runtime (otherwise the operator's hook
+    // will not fire and we'd just degrade to FULL semantics). Guard at the
+    // model-layer side too, so we never call BindOverlapForwardContext() when the
+    // operator can't honor it.
+    const bool use_dispatch_overlap = (sbo_mode == SboMode::DISPATCH) && using_deepep_runtime_;
+    const bool enable_shared_expert_parallel = (sbo_mode == SboMode::FULL);
+    {
+      PROFILE_EVENT_SCOPE(expert_gate, "expert_gate", forwarding_context.GetCurrentRank());
+      STATUS_CHECK_RETURN(expert_gate_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0]));
+    }
+
+    if (use_dispatch_overlap) {
+      // ═══ DISPATCH-overlap path ═══
+      // The operator launches SharedExpert on secondary stream right after
+      // Dispatch is enqueued (see HummingFp4MoeLayer::ForwardT). We just bind
+      // per-step state, call Forward, then wait for SharedExpert before Add.
+      auto& primary_stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+      auto& sync_event = forwarding_context.GetContext()->device->GetComputeSyncEvent();
+
+      // SBO interface lives on BaseMoeLayer; attach was performed at construction
+      // time when (dispatch_overlap_enabled && using_deepep_runtime_) held, so the
+      // operator's overlap branch will fire when conditions are met.
+      BaseMoeLayer* moe_layer = moe_->GetMoeLayer();
+      moe_layer->BindOverlapForwardContext(&forwarding_context, &hidden_buffer_tensors_0, &reduce_buffer_tensors,
+                                           is_multi_token_forward);
+
+      {
+        PROFILE_EVENT_SCOPE(moe, "MOE_with_dispatch_overlap", forwarding_context.GetCurrentRank());
+        const Tensor* input_ids_ptr =
+            layer_idx_ < static_cast<int>(num_hash_layers_) ? &forwarding_context.GetModelInput()->input_ids : nullptr;
+        STATUS_CHECK_RETURN(moe_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], reduce_buffer_tensors[0],
+                                          moe_buffer_tensors, input_ids_ptr));
+      }
+
+      // Hygiene: clear transient pointers to prevent stale-pointer reuse on the
+      // next step (e.g., if SBO is later disabled mid-run).
+      moe_layer->ClearOverlapForwardContext();
+
+      // Wait for SharedExpert (recorded on sync_event by the operator) before Add.
+      StreamWaitEvent(primary_stream, sync_event);
+
+      CREATE_BUFFER_SCOPE(shared_expert_output, shared_expert_->GetParallelOutputBuffer());
+      if (forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_) {
+        PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
+        STATUS_CHECK_RETURN(add_->Forward(shared_expert_output[0], moe_buffer_tensors[0], reduce_buffer_tensors));
+      } else {
+        PROFILE_EVENT_SCOPE(add_layer, "add_layer", forwarding_context.GetCurrentRank());
+        STATUS_CHECK_RETURN(add_->Forward(shared_expert_output[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
+      }
+    } else if (enable_shared_expert_parallel) {
       // ═══ Multi-stream parallel path ═══
       auto& primary_stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
       auto& secondary_stream = forwarding_context.GetContext()->device->GetSecondaryComputeStream();
@@ -379,8 +451,12 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
   moe_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
   // Allocate independent buffers for shared expert multi-stream parallel execution.
-  // Only allocate when SHARED_EXPERT_PARALLEL is enabled to avoid wasting GPU memory.
-  static const bool enable_shared_expert_parallel = (GetEnvAsPositiveInt("SHARED_EXPERT_PARALLEL", 0) != 0);
+  // Allocate when either SHARED_EXPERT_PARALLEL (FULL overlap) or
+  // SHARED_EXPERT_DISPATCH_OVERLAP (DISPATCH overlap) is enabled — both paths
+  // need SharedExpert to run on a separate stream with its own buffers to avoid
+  // racing the primary stream's MoE workspace.
+  const bool enable_shared_expert_parallel = creation_context.runtime_config.enable_shared_expert_moe_overlap ||
+                                             creation_context.runtime_config.enable_shared_expert_moe_dispatch_overlap;
   if (enable_shared_expert_parallel) {
     const size_t tp = creation_context.context->global->GetTensorParallelSize();
     size_t shared_expert_inter_per_rank = model_creation_config.attn_config.layer_info.moe->shared_expert_inter_size;

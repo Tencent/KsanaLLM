@@ -55,6 +55,15 @@ class DeepSeekV4DecoderLayer {
   std::shared_ptr<Linear> expert_gate_;
   std::shared_ptr<MoE> moe_;
 
+  // SBO Dispatch-Overlap: cached at construction time. Mirrors the deepep gate
+  // condition used inside HummingFp4MoeLayer (expert_world>1 && attn_dp>1 &&
+  // ep>1). Used by CommonMlp to decide whether to take the DISPATCH-overlap
+  // path. False guarantees the operator's internal Dispatch-overlap branch is
+  // never armed (we never call BindOverlapForwardContext()).
+  bool using_deepep_runtime_ = false;
+  const bool enable_shared_expert_moe_dispatch_overlap_;
+  const bool enable_shared_expert_moe_overlap_;
+
   MhcBuffers& mhc_buffers_;
   TensorBuffer* const moe_buffer_;
 };

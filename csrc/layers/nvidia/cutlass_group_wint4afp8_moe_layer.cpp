@@ -6,8 +6,12 @@
 #include "configure/environment.h"
 #include "csrc/kernels/nvidia/moe/cutlass_moe/low_latency_adapter.h"
 #include "csrc/kernels/nvidia/others/tensorrt-llm/dev/thop/utils.h"
+#include "device/device_utils.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 #include "layers/grouped_topk_layer.h"
+#include "models/base/forwarding_context.h"
+#include "modules/ffn/shared_expert_layer.h"
+#include "profiler/profile_event.h"
 #include "profiler/timer.h"
 #include "utils/search_status.h"
 #include "utils/singleton.h"
@@ -396,7 +400,8 @@ void CutlassGroupWint4Afp8MoeLayer::AdaptLowLatencyDispatchOutput(const int* rec
   const int num_slots = static_cast<int>(params_.expert_num_per_node) * static_cast<int>(global_expert_para_size_);
 
   KLLM_LOG_DEBUG << fmt::format(
-      "Rank[{}] AdaptLowLatencyDispatchOutput: num_experts={}, max_tokens_per_expert={}, "
+      "Rank[{}] AdaptLowLatencyDispatchOutput: num_experts={}, "
+      "max_tokens_per_expert={}, "
       "total_tokens={}, ep_rank={}, num_slots={}",
       rank_, num_experts_per_node, max_tokens_per_expert, total_tokens, global_expert_para_rank_, num_slots);
 
@@ -424,8 +429,10 @@ Status CutlassGroupWint4Afp8MoeLayer::Forward(const Tensor* hidden_states, const
       kernel_workspace_ptr_ = reinterpret_cast<uint8_t*>(recv_expert_count_ptr_) + recv_expert_count_size_;
 
       KLLM_LOG_DEBUG << fmt::format(
-          "Rank[{}] LowLatency workspace layout: topk_weights@{}, topk_ids@{}, "
-          "adapted_weights@{}, adapted_ids@{}, recv_count@{}, kernel@{}",
+          "Rank[{}] LowLatency workspace layout: topk_weights@{}, "
+          "topk_ids@{}, "
+          "adapted_weights@{}, adapted_ids@{}, recv_count@{}, "
+          "kernel@{}",
           rank_, topk_weights_ptr_, topk_ids_ptr_, adapted_topk_weights_ptr_, adapted_topk_ids_ptr_,
           recv_expert_count_ptr_, kernel_workspace_ptr_);
     } else {
@@ -455,6 +462,20 @@ Status CutlassGroupWint4Afp8MoeLayer::Forward(const Tensor* hidden_states, const
   KTensor fc2_alpha_ktensor = TensorToKTensor(*(w2->input_alpha));
 
   STATUS_CHECK_RETURN(ExecuteGroupedTopk(hidden_states, gating_output, eplb_map, output, workspace, e_score_bias));
+
+  // ─── SBO: Dispatch-Overlap launch point
+  // ───────────────────────────────────── At this point, when
+  // using_deepep_=true, the Dispatch (all-to-all) kernels have
+  // already been enqueued onto comm_stream by ExecuteGroupedTopk.
+  // The primary stream is about to stall on stream_wait(compute,
+  // comm) before AdaptLowLatencyDispatchOutput / ProcessChunks.
+  // Launching SharedExpert on secondary stream NOW lets it run in
+  // parallel with the Dispatch comm window — without ever
+  // contending for SMs against the upcoming GEMMs on primary.
+  if (using_deepep_ && shared_expert_for_overlap_ != nullptr && overlap_forwarding_context_ != nullptr) {
+    PROFILE_EVENT_SCOPE(DS_CommonMlp_SharedExpert, fmt::format("DS_CommonMlp_SharedExpert"), rank_);
+    DispatchOverlapLaunchSharedExpert();
+  }
 
   auto AutoInvoke = [&](auto& input_tensor, auto& output_tensor, int num_tokens) {
     ProcessChunks(input_tensor, output_tensor, num_tokens, fc1_expert_weights_ktensor, fc2_expert_weights_ktensor,

@@ -487,6 +487,12 @@ struct RuntimeConfig {
   // Backend type of FP4 MoE (for DeepSeek V4 FP4 models)
   FP4_MOE_BACKEND_TYPE fp4_moe_backend = FP4_MOE_BACKEND_TYPE::FP4HummingW4A8;
 
+  // Shared expert async dispatch.
+  bool enable_shared_expert_moe_dispatch_overlap = false;
+
+  // Shared expert multi-stream parallel (FULL overlap) mode.
+  bool enable_shared_expert_moe_overlap = false;
+
   // Whether to normalize q and k before rotary position embedding in attention.
   // bool enable_qk_pre_norm_before_rotary_pos = false;
 

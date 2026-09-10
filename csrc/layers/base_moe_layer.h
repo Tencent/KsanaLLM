@@ -3,11 +3,15 @@
 ==============================================================================*/
 #pragma once
 
+#include <vector>
+
 #include "distributed/expert_parallel/expert_parallel_manager.h"
 #include "layers/base_layer.h"
 
 namespace ksana_llm {
 
+class SharedExpertLayer;
+class ForwardingContext;
 // The moe experts norm mode.
 enum class MoeScaleNormMode { NO_NORM = 0, RE_NORM = 1 };
 
@@ -102,6 +106,54 @@ class BaseMoeLayer : public BaseLayer {
 
   // Default no-op. Subclasses with expert parallel support override this.
   virtual void SetExpertParallelManager(std::shared_ptr<ExpertParallelManager> expert_parallel_manager) {}
+
+  // ─── SBO Dispatch-Overlap support (shared by all MoE subclasses) ────────────
+  // Register an externally-owned SharedExpertLayer so the operator can co-schedule
+  // it on the secondary stream right after Dispatch is enqueued, hiding the
+  // all-to-all latency behind SharedExpert compute.
+  //
+  // Lifecycle:
+  //   - AttachSharedExpertForOverlap(): one-shot wiring (owner is the model layer).
+  //   - BindOverlapForwardContext(): per-Forward bind of transient state.
+  //   - ClearOverlapForwardContext(): per-Forward unbind (must be called by caller).
+  //
+  // All overlap behavior is gated by (subclass's using_deepep_ &&
+  // shared_expert_for_overlap_ && overlap_forwarding_context_), so missing any wiring means we
+  // silently fall back to the original Forward path.
+  void AttachSharedExpertForOverlap(SharedExpertLayer* shared_expert) { shared_expert_for_overlap_ = shared_expert; }
+
+  void BindOverlapForwardContext(ForwardingContext* forwarding_ctx, std::vector<Tensor>* hidden_in,
+                                 std::vector<Tensor>* reduce_buffer, bool is_multi_token_forward) {
+    overlap_forwarding_context_ = forwarding_ctx;
+    overlap_hidden_in_ = hidden_in;
+    overlap_reduce_buffer_ = reduce_buffer;
+    overlap_is_multi_token_forward_ = is_multi_token_forward;
+  }
+
+  void ClearOverlapForwardContext() {
+    overlap_forwarding_context_ = nullptr;
+    overlap_hidden_in_ = nullptr;
+    overlap_reduce_buffer_ = nullptr;
+    overlap_is_multi_token_forward_ = false;
+  }
+
+ protected:
+  // Helper: launches SharedExpert on secondary stream (host-async). Called at most
+  // once per Forward(), only when all overlap preconditions are met. Implementation
+  // lives in base_moe_layer.cpp to keep this header free of heavy includes.
+  Status DispatchOverlapLaunchSharedExpert();
+
+  // ─── SBO Dispatch-Overlap state ───────────────────────────────────────────────
+  // Non-owning. Owner is the model layer (e.g., DeepSeekV3DecoderLayer /
+  // DeepSeekV4DecoderLayer), which outlives this operator. nullptr when SBO is
+  // not enabled.
+  SharedExpertLayer* shared_expert_for_overlap_ = nullptr;
+  // Per-Forward transient state. All four are reset to null/false by
+  // ClearOverlapForwardContext() to prevent stale-pointer reuse.
+  ForwardingContext* overlap_forwarding_context_ = nullptr;
+  std::vector<Tensor>* overlap_hidden_in_ = nullptr;
+  std::vector<Tensor>* overlap_reduce_buffer_ = nullptr;
+  bool overlap_is_multi_token_forward_ = false;
 
  protected:
   MoeLayerParameters params_;

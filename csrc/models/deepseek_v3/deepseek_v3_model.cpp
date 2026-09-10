@@ -8,22 +8,28 @@
 #include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/concat_layer.h"
 #include "layers/emb_lookup_layer.h"
+#include "models/base/utils.h"
 #include "models/deepseek_v3/deepseek_v3_mtp_draft_model.h"
 #include "modules/basic/add.h"
 #include "modules/basic/layernorm.h"
 #include "profiler/profile_event.h"
 #include "runtime/profile_metrics.h"
+#include "utils/utils.h"
 
 namespace ksana_llm {
 
 // 用于MLA层张量并行处理的同步屏障
 DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, LayerCreationContext& creation_context,
                                                ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers,
-                                               TensorBuffer* moe_buffer)
+                                               TensorBuffer* moe_buffer, TensorBuffer* shared_expert_inter_buffer,
+                                               TensorBuffer* shared_expert_output_buffer)
     : is_moe_(is_moe),
       enable_full_shared_expert_(creation_context.runtime_config.enable_full_shared_expert),
       layer_idx_(layer_idx),
       rank_(creation_context.rank),
+      enable_shared_expert_moe_dispatch_overlap_(
+          creation_context.runtime_config.enable_shared_expert_moe_dispatch_overlap),
+      enable_shared_expert_moe_overlap_(creation_context.runtime_config.enable_shared_expert_moe_overlap),
       mla_buffers_(mla_buffers),
       moe_buffer_(moe_buffer) {
   MoeScaleNormMode moe_scale_norm_mode;
@@ -52,8 +58,14 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
                                               model_creation_config.layernorm_config.layernorm_eps, creation_context);
 
   if (is_moe) {
-    shared_mlp_ = std::make_shared<TwoLayeredFFN>(layer_idx, creation_context, model_creation_config,
-                                                  ".mlp.shared_expert.{}.weight");
+    // SBO: SharedExpert is implemented by SharedExpertLayer (was TwoLayeredFFN).
+    // weight_name_format ".mlp.shared_expert.{}.weight" is identical to the former
+    // path, so weight loader behavior is unchanged.
+    shared_expert_ = std::make_shared<SharedExpertLayer>(layer_idx, creation_context, model_creation_config,
+                                                         ".mlp.shared_expert.{}.weight");
+    if (shared_expert_inter_buffer && shared_expert_output_buffer) {
+      shared_expert_->SetParallelBuffers(shared_expert_inter_buffer, shared_expert_output_buffer);
+    }
     expert_gate_ = std::make_shared<Linear>(layer_prefix + ".mlp.gate.weight", creation_context,
                                             model_creation_config.attn_config.layer_info.quant_backend);
     if (model_creation_config.attn_config.layer_info.moe->use_e_score_correction_bias) {
@@ -64,6 +76,19 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
       moe_ =
           std::make_shared<MoE>(layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight",
                                 layer_prefix + ".mlp.experts.down_proj.weight", creation_context, moe_scale_norm_mode);
+    }
+
+    // ─── SBO Dispatch-Overlap: cache deepep gate + one-shot SharedExpert attach ───
+    // CutlassMoeLayer derives using_deepep_ from runtime_config.moe_all_to_all_mode,
+    // so we mirror that condition here. Only when EP+DeepEP is truly active will
+    // the operator's internal Dispatch-overlap branch fire.
+    const auto& a2a_mode = creation_context.runtime_config.moe_all_to_all_mode;
+    using_deepep_runtime_ =
+        (a2a_mode == MoeAllToAllMode::DEEPEP_NORMAL || a2a_mode == MoeAllToAllMode::DEEPEP_LOW_LATENCY);
+
+    if (enable_shared_expert_moe_dispatch_overlap_ && using_deepep_runtime_) {
+      // SBO interface lives on BaseMoeLayer, so no dynamic_cast is needed.
+      moe_->GetMoeLayer()->AttachSharedExpertForOverlap(shared_expert_.get());
     }
   } else {
     mlp_ = std::make_shared<TwoLayeredFFN>(layer_idx, creation_context, model_creation_config);
@@ -192,29 +217,84 @@ Status DeepSeekV3DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
     CREATE_BUFFER_SCOPE(moe_buffer_tensors, moe_buffer_);
     auto& gated_buffer_ = moe_buffer_tensors;
 
+    // SBO mode selection (env read once per process).
+    //   NONE     : serial (default).
+    //   FULL     : SharedExpert overlaps with the entire MoE forward (legacy
+    //              SHARED_EXPERT_PARALLEL=1 — not yet wired in DSv3, falls back to NONE).
+    //   DISPATCH : SharedExpert overlaps only with MoE Dispatch (all-to-all);
+    //              avoids contending for SMs against ProcessChunks GEMMs.
+    const SboMode sbo_mode =
+        DecideSboMode(enable_shared_expert_moe_dispatch_overlap_, enable_shared_expert_moe_overlap_);
+    // DISPATCH path requires EP+DeepEP at runtime (otherwise the operator's hook
+    // will not fire).
+    const bool use_dispatch_overlap = (sbo_mode == SboMode::DISPATCH) && using_deepep_runtime_;
+
     {
       PROFILE_EVENT_SCOPE(expert_gate, "expert_gate", forwarding_context.GetCurrentRank());
       STATUS_CHECK_RETURN(expert_gate_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0]));
     }
 
-    {
-      PROFILE_EVENT_SCOPE(moe, "MOE", forwarding_context.GetCurrentRank());
-      STATUS_CHECK_RETURN(
-          moe_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], reduce_buffer_tensors[0], moe_buffer_tensors));
-    }
+    if (use_dispatch_overlap) {
+      // ═══ DISPATCH-overlap path ═══
+      // The operator launches SharedExpert on secondary stream right after
+      // Dispatch is enqueued (see CutlassMoeLayer::Forward). We just bind
+      // per-step state, call Forward, then wait for SharedExpert before Add.
+      auto& primary_stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+      auto& sync_event = forwarding_context.GetContext()->device->GetComputeSyncEvent();
 
-    {
-      PROFILE_EVENT_SCOPE(CommonShareMlp, "CommonShareMlp", forwarding_context.GetCurrentRank());
-      STATUS_CHECK_RETURN(shared_mlp_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward,
-                                               forwarding_context));
-    }
+      // SBO interface lives on BaseMoeLayer; we already attached the shared
+      // expert at construction time (gated by dispatch_overlap_enabled &&
+      // using_deepep_runtime_), so the operator's overlap branch will fire.
+      BaseMoeLayer* moe_layer = moe_->GetMoeLayer();
+      moe_layer->BindOverlapForwardContext(&forwarding_context, &hidden_buffer_tensors_0, &reduce_buffer_tensors,
+                                           is_multi_token_forward);
 
-    if (forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_) {
-      PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
-      STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_tensors[0], moe_buffer_tensors[0], reduce_buffer_tensors));
+      {
+        PROFILE_EVENT_SCOPE(moe, "MOE_with_dispatch_overlap", forwarding_context.GetCurrentRank());
+        STATUS_CHECK_RETURN(
+            moe_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], reduce_buffer_tensors[0], moe_buffer_tensors));
+      }
+
+      // Hygiene: clear transient pointers to prevent stale-pointer reuse on the
+      // next step (e.g., if SBO is later disabled mid-run).
+      moe_layer->ClearOverlapForwardContext();
+
+      // Wait for SharedExpert (recorded on sync_event by the operator) before Add.
+      StreamWaitEvent(primary_stream, sync_event);
+
+      // Read SharedExpert output from the independent parallel_output_buffer_.
+      CREATE_BUFFER_SCOPE(shared_expert_output, shared_expert_->GetParallelOutputBuffer());
+      if (forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_) {
+        PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
+        STATUS_CHECK_RETURN(add_->Forward(shared_expert_output[0], moe_buffer_tensors[0], reduce_buffer_tensors));
+      } else {
+        PROFILE_EVENT_SCOPE(add_layer, "add_layer", forwarding_context.GetCurrentRank());
+        STATUS_CHECK_RETURN(add_->Forward(shared_expert_output[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
+      }
     } else {
-      PROFILE_EVENT_SCOPE(add_layer, "add_layer", forwarding_context.GetCurrentRank());
-      STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
+      // ═══ Serial path (legacy) — SharedExpertLayer is called WITHOUT exec_ctx,
+      //                          which falls back to primary stream and the
+      //                          shared hidden_buffer_1, behaviorally identical
+      //                          to the previous TwoLayeredFFN call. ═══
+      {
+        PROFILE_EVENT_SCOPE(moe, "MOE", forwarding_context.GetCurrentRank());
+        STATUS_CHECK_RETURN(
+            moe_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], reduce_buffer_tensors[0], moe_buffer_tensors));
+      }
+
+      {
+        PROFILE_EVENT_SCOPE(CommonShareMlp, "CommonShareMlp", forwarding_context.GetCurrentRank());
+        STATUS_CHECK_RETURN(shared_expert_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors,
+                                                    is_multi_token_forward, forwarding_context));
+      }
+
+      if (forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_) {
+        PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
+        STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_tensors[0], moe_buffer_tensors[0], reduce_buffer_tensors));
+      } else {
+        PROFILE_EVENT_SCOPE(add_layer, "add_layer", forwarding_context.GetCurrentRank());
+        STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
+      }
     }
   }
   return Status();
@@ -316,10 +396,38 @@ Status DeepSeekV3Model::CreateLayers(LayerCreationContext& creation_context,
   const size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
   moe_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
+  // Allocate independent buffers for shared expert multi-stream parallel execution.
+  // Allocate when either SHARED_EXPERT_PARALLEL (FULL overlap) or
+  // SHARED_EXPERT_DISPATCH_OVERLAP (DISPATCH overlap) is enabled — both paths
+  // need SharedExpert to run on a separate stream with its own buffers to avoid
+  // racing the primary stream's MoE workspace.
+  const bool enable_shared_expert_parallel = creation_context.runtime_config.enable_shared_expert_moe_overlap ||
+                                             creation_context.runtime_config.enable_shared_expert_moe_dispatch_overlap;
+  if (enable_shared_expert_parallel) {
+    const size_t tp = creation_context.context->global->GetTensorParallelSize();
+    size_t shared_expert_inter_per_rank =
+        model_creation_config.attn_config.layer_info.moe->shared_expert_inter_size;
+    if (!creation_context.runtime_config.enable_full_shared_expert) {
+      shared_expert_inter_per_rank /= tp;
+    }
+    const size_t hidden_units = model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
+    // intermediate buffer: gate_up_proj output shape [max_T, 2 * inter_size_per_rank]
+    shared_expert_inter_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor(
+        "shared_expert_inter_buffer", {max_token_num, 2 * shared_expert_inter_per_rank}, weight_type);
+    // output buffer: down_proj output shape [max_T, hidden_size]
+    shared_expert_output_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor(
+        "shared_expert_output_buffer", {max_token_num, hidden_units}, weight_type);
+    CREATE_BUFFER_SCOPE(shared_expert_inter_buffer, shared_expert_inter_buffer_);
+    CREATE_BUFFER_SCOPE(shared_expert_output_buffer, shared_expert_output_buffer_);
+    KLLM_LOG_INFO << "DSv3 shared_expert_inter_buffer_: " << shared_expert_inter_buffer[0].shape
+                  << ", shared_expert_output_buffer_: " << shared_expert_output_buffer[0].shape << std::endl;
+  }
+
   for (int layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= pipeline_config_.upper_layer_idx; ++layer_idx) {
     const bool is_moe = layer_idx >= first_k_dense_replace_;
-    layers_[layer_idx] = std::make_shared<DeepSeekV3DecoderLayer>(layer_idx, is_moe, creation_context,
-                                                                  model_creation_config, mla_buffers_, moe_buffer_);
+    layers_[layer_idx] = std::make_shared<DeepSeekV3DecoderLayer>(
+        layer_idx, is_moe, creation_context, model_creation_config, mla_buffers_, moe_buffer_,
+        shared_expert_inter_buffer_, shared_expert_output_buffer_);
   }
 
   if (pipeline_config_.lower_nextn_layer_idx >=
@@ -327,8 +435,9 @@ Status DeepSeekV3Model::CreateLayers(LayerCreationContext& creation_context,
     for (int layer_idx = pipeline_config_.lower_nextn_layer_idx; layer_idx <= pipeline_config_.upper_nextn_layer_idx;
          ++layer_idx) {
       const bool is_moe = layer_idx >= first_k_dense_replace_;
-      layers_[layer_idx] = std::make_shared<DeepSeekV3DecoderLayer>(layer_idx, is_moe, creation_context,
-                                                                    model_creation_config, mla_buffers_, moe_buffer_);
+      layers_[layer_idx] = std::make_shared<DeepSeekV3DecoderLayer>(
+          layer_idx, is_moe, creation_context, model_creation_config, mla_buffers_, moe_buffer_,
+          shared_expert_inter_buffer_, shared_expert_output_buffer_);
       // create nextn layer, give decoder layer
       nextn_layers_[layer_idx] =
           std::make_shared<DeepSeekV3MtpLayer>(layer_idx, creation_context, model_creation_config, layers_[layer_idx]);
