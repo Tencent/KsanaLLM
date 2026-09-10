@@ -118,8 +118,9 @@ if(GIT_FOUND AND ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
 
     if(NOT EXISTS ${DEEPGEMM_SOURCE_DIR})
         message(STATUS "Cloning DeepGEMM repository...")
+        # No --recursive: submodules are initialized after the checkout below.
         execute_process(
-            COMMAND ${GIT_EXECUTABLE} clone --recursive https://github.com/deepseek-ai/DeepGEMM.git ${DEEPGEMM_SOURCE_DIR}
+            COMMAND ${GIT_EXECUTABLE} clone https://github.com/deepseek-ai/DeepGEMM.git ${DEEPGEMM_SOURCE_DIR}
             WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/third_party
             RESULT_VARIABLE GIT_CLONE_RESULT
         )
@@ -135,15 +136,7 @@ if(GIT_FOUND AND ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
     if(EXISTS ${DEEPGEMM_BUILT_MARKER})
         message(STATUS "DeepGEMM already built, skipping build process.")
     else()
-        message(STATUS "Updating DeepGEMM submodules...")
-        execute_process(
-            COMMAND ${GIT_EXECUTABLE} submodule update --init --recursive
-            WORKING_DIRECTORY ${DEEPGEMM_SOURCE_DIR}
-            RESULT_VARIABLE GIT_SUBMODULE_RESULT
-        )
-        if(NOT GIT_SUBMODULE_RESULT EQUAL 0)
-            message(WARNING "Failed to update DeepGEMM submodules.")
-        endif()
+        # Checkout before submodule update: submodules must follow this commit's gitlinks.
         message(STATUS "Checking out DeepGEMM to commit 559d79fb6994a58b8a15b4b93bf13ccc16edf247")
         execute_process(
             COMMAND ${GIT_EXECUTABLE} checkout 559d79fb6994a58b8a15b4b93bf13ccc16edf247
@@ -152,6 +145,16 @@ if(GIT_FOUND AND ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
         )
         if(NOT GIT_CHECKOUT_RESULT EQUAL 0)
             message(WARNING "Failed to checkout DeepGEMM to 559d79fb6994a58b8a15b4b93bf13ccc16edf247, using current branch.")
+        endif()
+
+        message(STATUS "Updating DeepGEMM submodules...")
+        execute_process(
+            COMMAND ${GIT_EXECUTABLE} submodule update --init --recursive
+            WORKING_DIRECTORY ${DEEPGEMM_SOURCE_DIR}
+            RESULT_VARIABLE GIT_SUBMODULE_RESULT
+        )
+        if(NOT GIT_SUBMODULE_RESULT EQUAL 0)
+            message(WARNING "Failed to update DeepGEMM submodules.")
         endif()
 
         set(DEEPGEMM_PATCH_FILE ${CMAKE_SOURCE_DIR}/3rdparty/LLM_kernels/3rdparty/deepgemm.patch)
