@@ -90,11 +90,24 @@ Status DeepSeekV4DSparkLayer::InjectKVForward(ForwardingContext& forwarding_cont
 }
 
 Status DeepSeekV4DSparkLayer::InjectKV(Tensor& kv_buffer, ForwardingContext& forwarding_context) {
-  const size_t num_tokens = kv_buffer.shape[0];
   KLLM_CHECK_WITH_INFO(kv_buffer.dtype == TYPE_BF16, "DSparkInjectKV only supports bfloat16");
-  KLLM_CHECK_WITH_INFO(num_tokens > 0, "DSparkInjectKV expects num_tokens > 0");
 
   const auto& model_input = forwarding_context.GetModelInput();
+  // Packed batch is [DP0 | DP1 | ...]; raw_out_loc / positions are this DP only.
+  // Slice the same range Dsv4Mqa uses, otherwise DP>0 writes the leading (other-DP) rows.
+  const size_t attn_dp_group_id = model_input->attn_dp_group_id_;
+  const size_t dp_token_offset =
+      (attn_dp_group_id < model_input->attn_dp_group_offsets_.size())
+          ? static_cast<size_t>(model_input->attn_dp_group_offsets_[attn_dp_group_id])
+          : 0;
+  const size_t dp_total_tokens = model_input->dp_context_tokens + model_input->dp_decode_tokens;
+  if (dp_total_tokens == 0) {
+    return Status();
+  }
+
+  const size_t head_dim = kv_buffer.shape[1];
+  Tensor kv_local = kv_buffer.GetView({dp_total_tokens, head_dim}, dp_token_offset * head_dim);
+
   auto* mqa_shared = model_input->shared_attention_meta->GetMqa();
 
   // Per-layer SWA cache base ptr lives at slots [2 + local_layer_idx_]
@@ -105,8 +118,8 @@ Status DeepSeekV4DSparkLayer::InjectKV(Tensor& kv_buffer, ForwardingContext& for
       model_input->shared_attention_meta->GetStandard()->rotary_embedding_pos.GetPtr<int64_t>();
 
   STATUS_CHECK_RETURN(dspark_layer_->ForwardInjectKV(
-      kv_buffer.GetPtr<void>(), kv_norm_weight_.GetPtr<void>(), kcache_ptr, positions_ptr, cos_sin_cache_ptr_,
-      raw_out_loc_ptr, layernorm_eps_, num_tokens, swa_block_size, page_bits_, kv_cache_dtype_));
+      kv_local.GetPtr<void>(), kv_norm_weight_.GetPtr<void>(), kcache_ptr, positions_ptr, cos_sin_cache_ptr_,
+      raw_out_loc_ptr, layernorm_eps_, dp_total_tokens, swa_block_size, page_bits_, kv_cache_dtype_));
   return Status();
 }
 
