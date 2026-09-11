@@ -7,11 +7,13 @@
 #include <fmt/core.h>
 #include <torch/torch.h>
 
+#include "csrc/kernels/nvidia/layernorm/layernorm.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v32/indexer_k.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/fused_rope_quant_scale.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/rope.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/store.h"
 #include "kernels/nvidia/deepseek_deepgemm_wrapper.h"
+#include "kernels/nvidia/kpool_kernel_wrapper.h"
 #include "layers/attention_layer.h"  // For yarn mscale functions and InitYarnRotaryEmbedding
 #include "layers/topk_layer.h"
 #include "utils/logger.h"
@@ -30,12 +32,11 @@ struct PagedMlaInputData {
   uint8_t* quant_workspace_ptr;
   const Tensor& rotary_pos;
   const int* store_out_loc_ptr;
-  const Tensor& input_length_tensor;
-  const Tensor& expanded_input_length_tensor;
   const Tensor* block_table_tensor;
   const Tensor* expanded_block_table_tensor;
   const Tensor* cu_seq_len_start_tensor;
   const Tensor* cu_seq_len_end_tensor;
+  const Tensor* kpool_seq_lens_tensor;
   const Tensor* layer_indexer_kv_cache_ptr_tensor;
   const Tensor& schedule_meta_tensor;
   bool sched_meta_initialized;
@@ -80,9 +81,8 @@ Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   softmax_scale_ = 1.0f / std::sqrt(static_cast<float>(head_dim_));
   // Initialize RoPE
   PositionEncoding position_encoding = std::any_cast<PositionEncoding>(parameters[param_idx++]);
-  if (position_encoding != PositionEncoding::ROPE) {
-    KLLM_THROW(fmt::format("PagedSparseMlaIndexer only supports ROPE, got {}", position_encoding));
-  }
+  KLLM_CHECK_WITH_INFO(position_encoding == PositionEncoding::ROPE || position_encoding == PositionEncoding::NO_ROPE,
+                       fmt::format("PagedSparseMlaIndexer only supports ROPE/NO_ROPE, got {}", position_encoding));
 
   // Initialize RoPE using YARN scaling (only for DeepSeek models)
   float rope_theta = std::any_cast<float>(parameters[param_idx++]);
@@ -102,8 +102,21 @@ Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   KLLM_CHECK_WITH_INFO(compress_ratio_ == 1 || compress_ratio_ == 4,
                        "PagedSparseMlaIndexerLayer requires compress_ratio in {1, 4}");
   max_seq_len_ = runtime_config.max_seq_len / compress_ratio_;
-  KLLM_CHECK_WITH_INFO(block_size_ % compress_ratio_ == 0, "block_size must be divisible by compress_ratio");
-  block_size_ /= compress_ratio_;
+  // GLM kpool path is inferred from (index_topk == 2048 && compress_ratio == 4);
+  // DSV4 C4 keeps index_topk == 512, so the two compress_ratio-4 paths never collide.
+  use_kpool_ = (index_topk_ == 2048 && compress_ratio_ == 4);
+  if (use_kpool_) {
+    // GLM kpool: the indexer cache keeps FULL block_token_num (64) fp8 slots
+    // per block. A pooled page of 64 entries covers 64 * compress_ratio tokens
+    // and lives in every compress_ratio-th block's indexer region.
+    KLLM_CHECK_WITH_INFO(block_size_ == 64,
+                         "PagedSparseMlaIndexerLayer requires block_token_num == 64 for the kpool path");
+  } else {
+    // DSV4 C4: the compressed KV itself shrinks; one block holds
+    // block_token_num / compress_ratio compressed entries.
+    KLLM_CHECK_WITH_INFO(block_size_ % compress_ratio_ == 0, "block_size must be divisible by compress_ratio");
+    block_size_ /= compress_ratio_;
+  }
   KLLM_CHECK(block_size_ > 0 && (block_size_ & (block_size_ - 1)) == 0);
   KLLM_CHECK_WITH_INFO(block_size_ == 64, "PagedSparseMlaIndexerLayer requires block_size == 64");
   page_bits_ = __builtin_ctz(block_size_);
@@ -114,13 +127,18 @@ Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
 
   // Initialize TopKLayer for shared topk dispatch
   topk_layer_ = std::make_unique<TopKLayer>();
-  topk_layer_->Init({static_cast<uint32_t>(index_topk_), static_cast<uint32_t>(block_size_)}, runtime_config, context,
-                    rank);
+  topk_layer_->Init(
+      {static_cast<uint32_t>(index_topk_), static_cast<uint32_t>(compress_ratio_), static_cast<uint32_t>(block_size_)},
+      runtime_config, context, rank);
 
   // Initialize RoPE based on data type
-  DISPATCH_BY_2_DTYPE(inter_data_type_, InitYarnRotaryEmbedding, rotary_embedding_cuda_, rope_scaling_factor_config,
-                      cos_sin_cache_ptr, rope_theta, rope_head_dim_, max_position_embeddings, head_dim_, n_heads_,
-                      is_neox_, context_->device->GetPrimaryComputeStream().Get());
+  if (rope_head_dim_ > 0) {
+    DISPATCH_BY_2_DTYPE(inter_data_type_, InitYarnRotaryEmbedding, rotary_embedding_cuda_, rope_scaling_factor_config,
+                        cos_sin_cache_ptr, rope_theta, rope_head_dim_, max_position_embeddings, head_dim_, n_heads_,
+                        is_neox_, context_->device->GetPrimaryComputeStream().Get());
+  }
+
+  return Status();
 }
 
 static void PrepareQuantWorkspace(size_t total_q_tokens, PagedQuantWorkspace& workspace, uint8_t* quant_workspace_ptr,
@@ -148,8 +166,6 @@ static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data, Pa
                                int n_heads, int head_dim, int block_size, int block_stride, int layer_index,
                                int max_seq_len) {
   const int next_n = input_data.total_q_tokens / input_data.batch_size;
-  const Tensor& input_length_tensor =
-      next_n > 1 ? input_data.expanded_input_length_tensor : input_data.input_length_tensor;
   const Tensor* block_table_tensor = next_n > ksana_llm::nvidia::kDeepGemmMaxQSeqLen
                                          ? input_data.expanded_block_table_tensor
                                          : input_data.block_table_tensor;
@@ -157,9 +173,9 @@ static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data, Pa
   const int64_t expanded_next_n = input_data.total_q_tokens / expanded_batch_size;
 
   // Prepare 2D context_lens tensor
-  auto context_lens_torch = torch::from_blob(const_cast<void*>(input_length_tensor.template GetPtr<void>()),
-                                             {expanded_batch_size, expanded_next_n},
-                                             torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, rank));
+  auto context_lens_torch = torch::from_blob(
+      const_cast<void*>(input_data.cu_seq_len_end_tensor->template GetPtr<void>()),
+      {expanded_batch_size, expanded_next_n}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, rank));
 
   // Prepare schedule_meta tensor
   auto schedule_meta_torch =
@@ -216,16 +232,22 @@ static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data, Pa
 
 template <typename SCALAR_T>
 static Status SelectTopK(BaseLayer* topk_layer, const PagedMlaInputData<SCALAR_T>& input_data,
-                         PagedQuantWorkspace& workspace, Tensor& topk_indices, int index_topk) {
+                         PagedQuantWorkspace& workspace, Tensor& topk_indices, int index_topk, bool use_kpool) {
   Tensor scores(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32,
                 {input_data.total_q_tokens, static_cast<size_t>(workspace.dynamic_aligned_max_seq_len)},
                 workspace.logits_ptr);
+  auto* typed = static_cast<TopKLayer*>(topk_layer);
+
+  if (use_kpool) {
+    return typed->ForwardKPool(&scores, input_data.cu_seq_len_end_tensor, input_data.kpool_seq_lens_tensor,
+                               input_data.block_table_tensor, &topk_indices);
+  }
+
   Tensor topkv2_workspace(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32,
                           {input_data.total_q_tokens, kWrokspaceIntsPerBatch}, workspace.topkv2_ws_ptr);
   Tensor topkv2_metadata(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32,
                          {input_data.total_q_tokens + 1, kTopkV2MetadataIntsPerBatch}, workspace.topkv2_metadata_ptr);
 
-  auto* typed = static_cast<TopKLayer*>(topk_layer);
   return typed->ForwardDispatch(&scores, input_data.cu_seq_len_start_tensor, input_data.cu_seq_len_end_tensor,
                                 input_data.block_table_tensor, &topkv2_workspace, &topkv2_metadata, &topk_indices);
 }
@@ -241,19 +263,18 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
       .weights_ptr = p.weights->GetPtr<void>(),
       .quant_workspace_ptr = p.quant_workspace->GetPtr<uint8_t>(),
       .rotary_pos = *p.rotary_embedding_pos,
-      .store_out_loc_ptr = p.store_out_loc->GetPtr<int>(),
-      .input_length_tensor = *p.input_length,
-      .expanded_input_length_tensor = *p.expanded_input_length,
+      .store_out_loc_ptr = p.store_out_loc ? p.store_out_loc->GetPtr<int>() : nullptr,
       .block_table_tensor = p.block_table,
       .expanded_block_table_tensor = p.expanded_block_table,
       .cu_seq_len_start_tensor = p.cu_seq_len_start,
       .cu_seq_len_end_tensor = p.cu_seq_len_end,
+      .kpool_seq_lens_tensor = p.kpool_seq_lens,
       .layer_indexer_kv_cache_ptr_tensor = p.layer_kv_cache_ptr,
       .schedule_meta_tensor = *p.schedule_meta,
       .sched_meta_initialized = p.sched_meta_initialized,
       .total_q_tokens = p.q->shape[0],
       .total_k_tokens = p.k->shape[0],
-      .batch_size = p.input_length->shape[0],
+      .batch_size = p.block_table->shape[0],
       .max_compressed_seq_len = p.max_compressed_seq_len,
       .stream = context_->device->GetPrimaryComputeStream().Get(),
   };
@@ -265,22 +286,64 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
                         workspace_buffer_->GetPtr<float>(), n_heads_, head_dim_, max_seq_len_,
                         input_data.max_compressed_seq_len, block_size_);
 
-  if (compress_ratio_ == 1 && input_data.total_k_tokens > 0) {
+  // K processing
+  if (input_data.total_k_tokens > 0) {
     void* cache_ptr = input_data.layer_indexer_kv_cache_ptr_tensor->template GetPtr<void*>()[1 + layer_index_ * 2];
+    if (compress_ratio_ == 1) {
+      // DSA: fused LayerNorm(k) + RoPE(k) + FP8 quant + paged store
+      llm_kernels::nvidia::fused_k_indexer_norm_rope_store(
+          /*k_input=*/input_data.k_ptr,
+          /*cache=*/cache_ptr,
+          /*indices=*/input_data.store_out_loc_ptr,
+          /*weight=*/input_data.k_norm_weight_ptr,
+          /*bias=*/input_data.k_norm_bias_ptr,
+          /*freqs_cis=*/rotary_embedding_cuda_->cos_sin_cache_,
+          /*positions=*/input_data.rotary_pos.template GetPtr<int64_t>(),
+          /*k_input_stride_batch=*/static_cast<int64_t>(head_dim_),
+          /*batch_size=*/static_cast<uint32_t>(input_data.total_k_tokens),
+          /*page_bits=*/static_cast<uint32_t>(page_bits_),
+          /*page_stride=*/static_cast<int64_t>(block_stride_),
+          /*eps=*/input_data.k_norm_eps, input_data.stream, is_neox_);
+    } else if (use_kpool_) {
+      // DSAKpool: k needs LayerNorm first.
+      llm_kernels::nvidia::InvokeLayerNorm<__nv_bfloat16>(
+          /*out=*/reinterpret_cast<__nv_bfloat16*>(input_data.k_ptr),
+          /*input=*/reinterpret_cast<const __nv_bfloat16*>(input_data.k_ptr),
+          /*gamma=*/reinterpret_cast<const __nv_bfloat16*>(input_data.k_norm_weight_ptr),
+          /*beta=*/reinterpret_cast<const __nv_bfloat16*>(input_data.k_norm_bias_ptr),
+          /*layernorm_eps=*/input_data.k_norm_eps,
+          /*m=*/static_cast<int32_t>(input_data.total_k_tokens),
+          /*n=*/static_cast<int32_t>(head_dim_), input_data.stream);
 
-    llm_kernels::nvidia::fused_k_indexer_norm_rope_store(
-        /*k_input=*/input_data.k_ptr,
-        /*cache=*/cache_ptr,
-        /*indices=*/input_data.store_out_loc_ptr,
-        /*weight=*/input_data.k_norm_weight_ptr,
-        /*bias=*/input_data.k_norm_bias_ptr,
-        /*freqs_cis=*/rotary_embedding_cuda_->cos_sin_cache_,
-        /*positions=*/input_data.rotary_pos.template GetPtr<int64_t>(),
-        /*k_input_stride_batch=*/static_cast<int64_t>(head_dim_),
-        /*batch_size=*/static_cast<uint32_t>(input_data.total_k_tokens),
-        /*page_bits=*/static_cast<uint32_t>(page_bits_),
-        /*page_stride=*/static_cast<int64_t>(block_stride_),
-        /*eps=*/input_data.k_norm_eps, input_data.stream, is_neox_);
+      // K-pool decode update: softmax over pool slots + FP8 quant + write cache
+      KLLM_CHECK_WITH_INFO(input_data.total_k_tokens == input_data.batch_size,
+                           "kpool decode update only supports next_n==1 (one k token per request)");
+      int64_t* kpool_meta = p.layer_kpool_state_ptr->template GetPtr<int64_t>();
+      KpoolDecodeUpdateParams params;
+      params.buf = cache_ptr;
+      params.tail.k = reinterpret_cast<void*>(kpool_meta[1 + layer_index_ * 2]);
+      params.tail.score = reinterpret_cast<void*>(kpool_meta[1 + layer_index_ * 2 + 1]);
+      params.tail.stride_req =
+          static_cast<int>(p.kpool_state_buffer->shape[1] / sizeof(__nv_bfloat16));  // element stride
+      params.tail.stride_slot = head_dim_;
+      params.key = reinterpret_cast<void*>(input_data.k_ptr);
+      params.slot_score = p.gate_score->GetPtr<void>();
+      params.ape = p.index_kpool_compress_ape->GetPtr<void>();
+      params.block_tables = input_data.block_table_tensor->template GetPtr<void>();
+      params.req_pool_indices = p.kpool_state_indices->GetPtr<void>();
+      params.seq_lens = input_data.kpool_seq_lens_tensor->template GetPtr<void>();
+      params.block_tables_stride0 = static_cast<int>(input_data.block_table_tensor->shape[1]);
+      params.block_tables_stride1 = 1;
+      params.req_pool_size = static_cast<int>(kpool_meta[0]);
+      params.block_table_cols = static_cast<int>(input_data.block_table_tensor->shape[1]);
+      params.batch = static_cast<int>(input_data.batch_size);
+      params.pool.pool_size = static_cast<int>(compress_ratio_);
+      params.pool.tail_size = static_cast<int>(compress_ratio_) - 1 + max_decode_tokens_per_req_;
+      params.pool.head_dim = head_dim_;
+      params.pool.slots_per_page = block_size_;
+      params.pool.buf_numel_per_page = block_stride_;
+      InvokeKpoolDecodeUpdate(params, input_data.stream);
+    }
   }
 
   // Step 3: Fused RoPE + FP8 quantization + weight scaling for Q (both paths)
@@ -290,7 +353,7 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
   llm_kernels::nvidia::fused_rope_quant_scale(
       /*q=*/input_data.q_ptr,
       /*weights=*/input_data.weights_ptr,
-      /*freqs_cis=*/rotary_embedding_cuda_->cos_sin_cache_,
+      /*freqs_cis=*/rope_head_dim_ > 0 ? rotary_embedding_cuda_->cos_sin_cache_ : nullptr,
       /*positions=*/input_data.rotary_pos.template GetPtr<int64_t>(),
       /*output_q_fp8=*/workspace.q_fp8_ptr,
       /*output_scale=*/workspace.q_scale_ptr, n_heads_inv_sqrt_, softmax_scale_, static_cast<uint32_t>(n_heads_),
@@ -301,7 +364,7 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
                              layer_index_, max_seq_len_);
 
   // Step 5: TopK selection
-  SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_);
+  SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_, use_kpool_);
 
   return Status();
 }

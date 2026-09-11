@@ -12,7 +12,8 @@ namespace ksana_llm {
 
 struct MLAAttentionMeta;
 struct DSAAttentionMeta;
-struct IndexerAttentionMeta;  // forward declaration for AttentionMeta::GetIndexer()
+struct IndexerAttentionMeta;
+struct KpoolAttentionMeta;
 
 // Minimal base class for all attention input types.
 // Holds only the per-batch control fields that every attention path shares.
@@ -38,6 +39,8 @@ struct AttentionMeta {
   virtual const DSAAttentionMeta* GetDSA() const { return nullptr; }
   virtual IndexerAttentionMeta* GetIndexer() { return nullptr; }
   virtual const IndexerAttentionMeta* GetIndexer() const { return nullptr; }
+  virtual KpoolAttentionMeta* GetKpool() { return nullptr; }
+  virtual const KpoolAttentionMeta* GetKpool() const { return nullptr; }
 
   std::vector<ForwardRequest*> dp_reqs;
 

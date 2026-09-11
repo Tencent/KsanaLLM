@@ -114,8 +114,10 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
     }
     attn_kv_a_lora_projs_ = std::make_shared<Linear>(layer_prefix + ".self_attn.kv_a_lora_proj.weight",
                                                      creation_context, linear_compute_backend);
-    attn_kv_a_ropes_ = std::make_shared<Linear>(layer_prefix + ".self_attn.kv_a_rope_proj.weight", creation_context,
-                                                linear_compute_backend);
+    if (qk_rope_head_dim_ > 0) {
+      attn_kv_a_ropes_ = std::make_shared<Linear>(layer_prefix + ".self_attn.kv_a_rope_proj.weight", creation_context,
+                                                  linear_compute_backend);
+    }
   }
 #endif
 
@@ -207,10 +209,16 @@ Status MultiHeadLatentAttention::CreateBuffers(BufferManager* buffer_mgr, const 
   mla_buffers.k_rope_buffer =
       buffer_mgr->CreateBufferTensor("mla_buffers.k_rope_buffer", {k_rope_buffer_size}, weight_type);
 
-  const size_t topk_indices_buffer_size =
-      attn_config.layer_info.dsa != nullptr ? max_token_num * attn_config.layer_info.dsa->index_topk : 0;
+  // The flash_mla sparse kernels require the topk indices width to be a multiple of
+  // TOPK_BLOCK_SIZE (64), so pad index_topk + index_kpool - 1 up to a multiple of 64.
+  constexpr size_t kTopkAlign = 64;
+  const size_t topk_indices_cols =
+      attn_config.layer_info.dsa != nullptr
+          ? (attn_config.layer_info.dsa->index_topk + attn_config.layer_info.dsa->index_kpool - 1 + kTopkAlign - 1) /
+                kTopkAlign * kTopkAlign
+          : 0;
   mla_buffers.topk_indices_buffer =
-      buffer_mgr->CreateBufferTensor("mla_buffers.topk_indices_buffer", {topk_indices_buffer_size}, TYPE_INT32);
+      buffer_mgr->CreateBufferTensor("mla_buffers.topk_indices_buffer", {max_token_num, topk_indices_cols}, TYPE_INT32);
 
   const size_t g_buffer_size = attn_config.layer_info.mla->mla_use_output_gate ? max_token_num * o_proj_k_dim_ : 0;
   mla_buffers.g_buffer = buffer_mgr->CreateBufferTensor("mla_buffers.g_buffer", {g_buffer_size}, weight_type);
@@ -306,8 +314,10 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
       q_buffer_tensors[0].shape = {dp_total_tokens, q_lora_rank_};
       kv_lora_buffer_tensors[0].shape = {dp_total_tokens, kv_lora_rank_};
       k_rope_buffer_tensors[0].shape = {dp_total_tokens, qk_rope_head_dim_};
-      std::vector<Tensor> split_output_tensors = {q_buffer_tensors[0], kv_lora_buffer_tensors[0],
-                                                  k_rope_buffer_tensors[0]};
+      std::vector<Tensor> split_output_tensors = {q_buffer_tensors[0], kv_lora_buffer_tensors[0]};
+      if (qk_rope_head_dim_ > 0) {
+        split_output_tensors.push_back(k_rope_buffer_tensors[0]);
+      }
       split_->Forward(hidden_buffer_tensors_1[0], split_output_tensors);
     } else {
       {  // kv_a_lora proj MatMul
@@ -315,10 +325,12 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
         STATUS_CHECK_RETURN(attn_kv_a_lora_projs_->Forward(
             dp_hidden_input, kv_lora_buffer_tensors));  // weight_shape = (kv_lora_rank, hidden_units)
       }
-      {  // kv_a_rope_lora proj MatMul
+      if (qk_rope_head_dim_ > 0) {  // kv_a_rope_lora proj MatMul
         PROFILE_EVENT_SCOPE(kv_a_rope_proj, "kv_a_rope_proj", rank);
         STATUS_CHECK_RETURN(attn_kv_a_ropes_->Forward(
             dp_hidden_input, k_rope_buffer_tensors));  // weight_shape = (qk_rope_head_dim, hidden_units)
+      } else {
+        k_rope_buffer_tensors[0].shape = {dp_total_tokens, qk_rope_head_dim_};
       }
     }
     {
@@ -388,17 +400,21 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
       }
 #else
       {
-        // Split q_nope_rope to q_nope and q_rope
-        q_buffer_tensors[0].shape = {dp_absorb_tokens * head_num_per_atp_, qk_nope_head_dim_};
-        q_rope_tensors[0].shape = {dp_absorb_tokens * head_num_per_atp_, qk_rope_head_dim_};
-        std::vector<Tensor> split_output_tensors = {q_buffer_tensors[0], q_rope_tensors[0]};
-        split_->Forward(q_nope_rope, split_output_tensors);
+        // Split q_nope_rope to q_nope and q_rope (only when RoPE is used)
+        if (qk_rope_head_dim_ > 0) {
+          q_buffer_tensors[0].shape = {dp_absorb_tokens * head_num_per_atp_, qk_nope_head_dim_};
+          q_rope_tensors[0].shape = {dp_absorb_tokens * head_num_per_atp_, qk_rope_head_dim_};
+          std::vector<Tensor> split_output_tensors = {q_buffer_tensors[0], q_rope_tensors[0]};
+          split_->Forward(q_nope_rope, split_output_tensors);
+        }
 
         PROFILE_EVENT_SCOPE(attn_w_uk_t_bmm, "attn_w_uk_t_bmm", rank);
+        // Without RoPE: q_nope_rope is already q_nope, feed it to the bmm directly
+        Tensor& q_nope_bmm_input = (qk_rope_head_dim_ > 0) ? q_buffer_tensors[0] : q_nope_rope;
         // Reshape for the following bmm
-        q_buffer_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_, qk_nope_head_dim_};
+        q_nope_bmm_input.shape = {dp_absorb_tokens, head_num_per_atp_, qk_nope_head_dim_};
         // 融合Wuk到Qnope, 最后一维从qk_nope_dim变为kv_lora_rank
-        STATUS_CHECK_RETURN(attn_w_uk_t_bmm_->Forward(q_buffer_tensors[0], q_nope_tensors[0]));
+        STATUS_CHECK_RETURN(attn_w_uk_t_bmm_->Forward(q_nope_bmm_input, q_nope_tensors[0]));
 
         // Correctly set the shape
         q_rope_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_ * qk_rope_head_dim_};

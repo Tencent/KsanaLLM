@@ -19,6 +19,7 @@
 #include "models/deepseek_v3/deepseek_v3_model.h"
 #include "models/deepseek_v4/deepseek_v4_model.h"
 #include "models/glm4_moe/glm4_moe_model.h"
+#include "models/glm5_next/glm5_next_model.h"
 #include "models/gpt_moe/gpt_moe_model.h"
 #include "models/hunyuan_turbo/hunyuan_turbo_model.h"
 #include "models/hy_v3/hy_v3_model.h"
@@ -100,6 +101,9 @@ void ModelInstance::Load() {
   } else if (unified_model_type.find("mixtral") != std::string::npos) {
     type = "mixtral";
     CreateModelInstance<MixtralModel>(runtime_config_, context_, model_instance_, weight_, block_cache_layout_);
+  } else if (unified_model_type.find("glm5_next") != std::string::npos) {
+    type = "glm5_next";
+    CreateModelInstance<Glm5NextModel>(runtime_config_, context_, model_instance_, weight_, block_cache_layout_);
   } else if (unified_model_type.find("glm4_moe") != std::string::npos) {
     type = "glm4_moe";
     CreateModelInstance<Glm4MoeModel>(runtime_config_, context_, model_instance_, weight_, block_cache_layout_);

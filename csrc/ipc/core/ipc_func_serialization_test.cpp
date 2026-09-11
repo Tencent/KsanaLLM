@@ -3,9 +3,11 @@
 ==============================================================================*/
 
 #include <gtest/gtest.h>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "ipc/core/ipc_func_serialization.h"
@@ -425,4 +427,42 @@ TEST_F(IpcFuncSerializationTest, TestOffsetParameter) {
 
   EXPECT_EQ(int_val, int_val_des);
   EXPECT_EQ(str_val, str_val_des);
+}
+
+// Wire format contract: a serialized vector must be [size_t count][raw elements
+// contiguous], byte-identical to a bulk memcpy. This locks the wire format so
+// implementation changes (e.g. bulk copy optimizations) stay compatible.
+TEST_F(IpcFuncSerializationTest, TestVectorWireFormatStable) {
+  size_t offset = 0;
+
+  std::vector<uint8_t> byte_vec = {0, 1, 2, 127, 128, 250, 251, 252, 253, 254, 255};
+  SerializeVector<uint8_t>(byte_vec, buffer, offset);
+
+  size_t expected_count = byte_vec.size();
+  EXPECT_EQ(offset, sizeof(size_t) + byte_vec.size());
+  EXPECT_EQ(0, std::memcmp(buffer, &expected_count, sizeof(size_t)));
+  EXPECT_EQ(0, std::memcmp(buffer + sizeof(size_t), byte_vec.data(), byte_vec.size()));
+
+  offset = 0;
+  std::vector<uint8_t> byte_des;
+  DeserializeVector<uint8_t>(byte_des, buffer, offset);
+  EXPECT_EQ(byte_des, byte_vec);
+
+  offset = 0;
+  std::vector<std::pair<int, float>> pair_vec = {{7, -0.5f}, {-9, 1.25f}, {123456789, 0.0f}};
+  SerializeVector<std::pair<int, float>>(pair_vec, buffer, offset);
+
+  expected_count = pair_vec.size();
+  EXPECT_EQ(offset, sizeof(size_t) + pair_vec.size() * sizeof(std::pair<int, float>));
+  EXPECT_EQ(0, std::memcmp(buffer, &expected_count, sizeof(size_t)));
+  EXPECT_EQ(0, std::memcmp(buffer + sizeof(size_t), pair_vec.data(), pair_vec.size() * sizeof(std::pair<int, float>)));
+
+  offset = 0;
+  std::vector<std::pair<int, float>> pair_des;
+  DeserializeVector<std::pair<int, float>>(pair_des, buffer, offset);
+  EXPECT_EQ(pair_des.size(), pair_vec.size());
+  for (size_t i = 0; i < pair_vec.size(); ++i) {
+    EXPECT_EQ(pair_des[i].first, pair_vec[i].first);
+    EXPECT_FLOAT_EQ(pair_des[i].second, pair_vec[i].second);
+  }
 }

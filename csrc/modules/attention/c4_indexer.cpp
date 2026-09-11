@@ -155,11 +155,12 @@ Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& works
         .weights = &context_weights,
         .quant_workspace = &quant_workspace,
         .rotary_embedding_pos = &model_input->flash_meta->rotary_embedding_pos,
-        .store_out_loc = &c4_shared_indexer.gathered_c4_out_loc_tensor,
-        .seq_len_offset = &model_input->dp_input_offset_uint64_tensor,
+        .seq_len_offset = &flash_c4_indexer.compressed_seq_len_offset_tensor,
         .block_table = &model_input->flash_meta->block_table,
         .cu_seq_len_start = &flash_c4_indexer.cu_seq_len_start_tensor,
         .cu_seq_len_end = &flash_c4_indexer.cu_seq_len_end_tensor,
+        .cu_seq_len_k_start = &flash_c4_indexer.cu_seq_len_k_start_tensor,
+        .cu_seq_len_k_end = &flash_c4_indexer.cu_seq_len_k_end_tensor,
         .batch_indices = &flash_c4_indexer.batch_indices_tensor,
         .layer_kv_cache_ptr = &model_input->shared_attention_meta->GetDSA()->layer_indexer_kv_cache_ptr,
         .chunk_token_starts_host = &c4_shared_indexer.chunk_token_starts_host,
@@ -198,9 +199,6 @@ Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& works
           .weights = &current_weights,
           .quant_workspace = &quant_workspace,
           .rotary_embedding_pos = &model_input->page_metas[i]->rotary_embedding_pos,
-          .store_out_loc = &c4_shared_indexer.gathered_c4_out_loc_tensor,
-          .input_length = &page_c4_indexer.c4_seq_lens_tensor,
-          .expanded_input_length = &page_c4_indexer.expanded_c4_seq_lens_tensor,
           .block_table = &model_input->page_metas[i]->block_table,
           .expanded_block_table = &page_dsa.expanded_block_table,
           .cu_seq_len_start = &page_c4_indexer.cu_seq_len_start_tensor,
@@ -208,7 +206,8 @@ Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& works
           .layer_kv_cache_ptr = &model_input->shared_attention_meta->GetDSA()->layer_indexer_kv_cache_ptr,
           .schedule_meta = &page_dsa.paged_schedule_meta,
           .max_compressed_seq_len = static_cast<int64_t>(page_c4_indexer.max_compressed_seq_len),
-          .sched_meta_initialized = (page_dsa.paged_schedule_meta.shape[2] != 0),
+          .sched_meta_initialized =
+              (page_dsa.paged_schedule_meta.shape.size() > 2 && page_dsa.paged_schedule_meta.shape[2] != 0),
       };
       Tensor current_output = topk_indices.GetView({current_tokens, index_topk_}, skip_tokens * index_topk_);
       auto* paged_typed = static_cast<PagedSparseMlaIndexerLayer*>(paged_sparse_mla_indexer_layer_.get());

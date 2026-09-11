@@ -62,8 +62,14 @@ class MhaBlockCacheLayout : public BaseBlockCacheLayout {
       mha_layer_cache_layout->base_offset = mla_layer_base_offset;
       mha_layer_cache_layout->layer_index = layer_index;
 
-      InitLayerCacheLayout(model_config, runtime_config, mha_layer_cache_layout);
-      mla_layer_base_offset += mha_layer_cache_layout->cache_size;
+      if (!model_config.IsFullLayer(static_cast<uint32_t>(pipeline_config.lower_layer_idx + layer_index))) {
+        mha_layer_cache_layout->k_offset = 0;
+        mha_layer_cache_layout->v_offset = 0;
+        mha_layer_cache_layout->cache_size = 0;
+      } else {
+        InitLayerCacheLayout(model_config, runtime_config, mha_layer_cache_layout);
+        mla_layer_base_offset += mha_layer_cache_layout->cache_size;
+      }
 
       layer_cache_layouts_.push_back(mha_layer_cache_layout);
     }
@@ -79,14 +85,11 @@ class MhaBlockCacheLayout : public BaseBlockCacheLayout {
     // [value:
     //         {block_token_num, head_num, head_dim}]
     const size_t key_value_head_num =
-        DivRoundUp(model_config.num_key_value_heads,
-                   runtime_config.parallel_basic_config.attn_tensor_parallel_size);
+        DivRoundUp(model_config.num_key_value_heads, runtime_config.parallel_basic_config.attn_tensor_parallel_size);
 
     const DataType& kv_cache_dtype = runtime_config.attn_backend_config.kv_cache_dtype;
-    const size_t key_heads_bytes =
-        model_config.size_per_head * GetTypeSize(kv_cache_dtype);
-    const size_t value_heads_bytes =
-        model_config.size_per_head * GetTypeSize(kv_cache_dtype);
+    const size_t key_heads_bytes = model_config.size_per_head * GetTypeSize(kv_cache_dtype);
+    const size_t value_heads_bytes = model_config.size_per_head * GetTypeSize(kv_cache_dtype);
 
     const size_t block_token_bytes = key_value_head_num * (key_heads_bytes + value_heads_bytes);
     mha_layer_cache_layout->cache_size = block_token_bytes * runtime_config.attn_backend_config.block_token_num;

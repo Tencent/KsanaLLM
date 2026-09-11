@@ -54,47 +54,46 @@ void cpu_fused_rope_quant_scale(const float* q_head, const float* freqs_cis, flo
   float head[kHeadDim];
   for (int i = 0; i < kHeadDim; ++i) head[i] = q_head[i];
 
-  // RoPE (applied in lane-major order, matching kernel behavior)
-  const uint32_t rope_lane_start = rope_offset / 4;
+  // RoPE (skipped when freqs_cis is nullptr; quant + scale only).
+  if (freqs_cis != nullptr) {
+    const uint32_t rope_lane_start = rope_offset / 4;
+    const float* freq_cos = freqs_cis;
+    const float* freq_sin = freqs_cis + kRopeDim / 2;
 
-  const float* freq_cos = freqs_cis;
-  const float* freq_sin = freqs_cis + kRopeDim / 2;
-
-  if (is_neox) {
-    // NeoX style: within the rope region, first half lanes = real, second half lanes = imag.
-    // Rope region (in lane-major): lanes [rope_lane_start..rope_lane_end-1]
-    // Real lanes: [rope_lane_start..rope_lane_start+7], Imag lanes: [rope_lane_start+8..rope_lane_end-1]
-    constexpr uint32_t half_rope_lanes = 8;
-    for (uint32_t rl = 0; rl < half_rope_lanes; ++rl) {
-      uint32_t real_lane = rope_lane_start + rl;
-      uint32_t imag_lane = rope_lane_start + half_rope_lanes + rl;
-      uint32_t freq_idx = rl * 4;
-      for (int i = 0; i < 4; ++i) {
-        float x_real = head[real_lane * 4 + i];
-        float x_imag = head[imag_lane * 4 + i];
-        float f_cos = freq_cos[freq_idx + i];
-        float f_sin = freq_sin[freq_idx + i];
-        head[real_lane * 4 + i] = x_real * f_cos - x_imag * f_sin;
-        head[imag_lane * 4 + i] = x_real * f_sin + x_imag * f_cos;
+    if (is_neox) {
+      // NeoX style: within the rope region, first half lanes = real, second half lanes = imag.
+      constexpr uint32_t half_rope_lanes = 8;
+      for (uint32_t rl = 0; rl < half_rope_lanes; ++rl) {
+        uint32_t real_lane = rope_lane_start + rl;
+        uint32_t imag_lane = rope_lane_start + half_rope_lanes + rl;
+        uint32_t freq_idx = rl * 4;
+        for (int i = 0; i < 4; ++i) {
+          float x_real = head[real_lane * 4 + i];
+          float x_imag = head[imag_lane * 4 + i];
+          float f_cos = freq_cos[freq_idx + i];
+          float f_sin = freq_sin[freq_idx + i];
+          head[real_lane * 4 + i] = x_real * f_cos - x_imag * f_sin;
+          head[imag_lane * 4 + i] = x_real * f_sin + x_imag * f_cos;
+        }
       }
-    }
-  } else {
-    // GPT-J interleaved style: 4 elems per lane = 2 (real, imag) pairs.
-    for (uint32_t rl = 0; rl < 16; ++rl) {
-      uint32_t lane = rope_lane_start + rl;
-      uint32_t freq_idx = rl * 2;
-      float x_real = head[lane * 4 + 0];
-      float x_imag = head[lane * 4 + 1];
-      float y_real = head[lane * 4 + 2];
-      float y_imag = head[lane * 4 + 3];
-      float f_cos_0 = freq_cos[freq_idx];
-      float f_sin_0 = freq_sin[freq_idx];
-      float f_cos_1 = freq_cos[freq_idx + 1];
-      float f_sin_1 = freq_sin[freq_idx + 1];
-      head[lane * 4 + 0] = x_real * f_cos_0 - x_imag * f_sin_0;
-      head[lane * 4 + 1] = x_real * f_sin_0 + x_imag * f_cos_0;
-      head[lane * 4 + 2] = y_real * f_cos_1 - y_imag * f_sin_1;
-      head[lane * 4 + 3] = y_real * f_sin_1 + y_imag * f_cos_1;
+    } else {
+      // GPT-J interleaved style: 4 elems per lane = 2 (real, imag) pairs.
+      for (uint32_t rl = 0; rl < 16; ++rl) {
+        uint32_t lane = rope_lane_start + rl;
+        uint32_t freq_idx = rl * 2;
+        float x_real = head[lane * 4 + 0];
+        float x_imag = head[lane * 4 + 1];
+        float y_real = head[lane * 4 + 2];
+        float y_imag = head[lane * 4 + 3];
+        float f_cos_0 = freq_cos[freq_idx];
+        float f_sin_0 = freq_sin[freq_idx];
+        float f_cos_1 = freq_cos[freq_idx + 1];
+        float f_sin_1 = freq_sin[freq_idx + 1];
+        head[lane * 4 + 0] = x_real * f_cos_0 - x_imag * f_sin_0;
+        head[lane * 4 + 1] = x_real * f_sin_0 + x_imag * f_cos_0;
+        head[lane * 4 + 2] = y_real * f_cos_1 - y_imag * f_sin_1;
+        head[lane * 4 + 3] = y_real * f_sin_1 + y_imag * f_cos_1;
+      }
     }
   }
 
@@ -123,7 +122,8 @@ class FusedRopeQuantScaleTest : public NvidiaTestSuitBase {
  protected:
   using NvidiaTestSuitBase::stream;
 
-  void TestCorrectness(uint32_t batch_size, uint32_t num_heads, uint32_t rope_offset, bool is_neox) {
+  void TestCorrectness(uint32_t batch_size, uint32_t num_heads, uint32_t rope_offset, bool is_neox,
+                       bool use_rope = true) {
     const int64_t max_pos = 256;
     const float n_heads_inv_sqrt = 1.0f / std::sqrt(static_cast<float>(num_heads));
     const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
@@ -172,9 +172,9 @@ class FusedRopeQuantScaleTest : public NvidiaTestSuitBase {
         cudaMemcpy(d_positions.data_ptr, h_positions.data(), batch_size * sizeof(int64_t), cudaMemcpyHostToDevice));
 
     // Launch kernel
-    fused_rope_quant_scale(d_q.data_ptr, d_weights.data_ptr, d_freqs.data_ptr, d_positions.data_ptr,
-                           d_output_q_fp8.data_ptr, static_cast<float*>(d_output_scale.data_ptr), n_heads_inv_sqrt,
-                           softmax_scale, num_heads, batch_size, rope_offset, stream, is_neox);
+    fused_rope_quant_scale(d_q.data_ptr, d_weights.data_ptr, use_rope ? d_freqs.data_ptr : nullptr,
+                           d_positions.data_ptr, d_output_q_fp8.data_ptr, static_cast<float*>(d_output_scale.data_ptr),
+                           n_heads_inv_sqrt, softmax_scale, num_heads, batch_size, rope_offset, stream, is_neox);
     CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
 
     // Copy results back
@@ -190,7 +190,7 @@ class FusedRopeQuantScaleTest : public NvidiaTestSuitBase {
       for (uint32_t h = 0; h < num_heads; ++h) {
         const size_t head_offset = (b * num_heads + h) * kHeadDim;
         const float* q_head = &q_f[head_offset];
-        const float* freq_ptr = &freq_f[h_positions[b] * kRopeDim];
+        const float* freq_ptr = use_rope ? &freq_f[h_positions[b] * kRopeDim] : nullptr;
         const float weight_val = w_f[b * num_heads + h];
 
         uint8_t expected_fp8[kHeadDim];
@@ -271,6 +271,11 @@ TEST_F(FusedRopeQuantScaleTest, NeoxPageBits8RopeOffset0) {
 TEST_F(FusedRopeQuantScaleTest, NeoxPageBits8RopeOffset64) {
   TestCorrectness(/*batch_size=*/256, /*num_heads=*/16, /*rope_offset=*/static_cast<uint32_t>(kNopeDim),
                   /*is_neox=*/true);
+}
+
+// freqs_cis=nullptr: skip RoPE, quant + scale only.
+TEST_F(FusedRopeQuantScaleTest, NoRopeNullptrFreqsCis) {
+  TestCorrectness(/*batch_size=*/8, /*num_heads=*/16, /*rope_offset=*/0, /*is_neox=*/false, /*use_rope=*/false);
 }
 
 TEST_F(FusedRopeQuantScaleTest, DISABLED_PerfTest) {

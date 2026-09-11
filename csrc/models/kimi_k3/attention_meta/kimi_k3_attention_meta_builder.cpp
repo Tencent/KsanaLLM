@@ -65,9 +65,9 @@ void KimiK3FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, SharedAtte
 
   auto& kda_meta = static_cast<KimiK3FlashAttentionMeta&>(meta);
   PrepareStateIndices(kda_meta, kimi_shared);
-  PrepareConv1D(kda_meta);
+  PrepareConv1D(kda_meta, kimi_shared);
   ResetFreshStateSlots(kda_meta, kimi_shared);
-  PrepareChunkKDA(kda_meta);
+  PrepareChunkKDA(kda_meta, kimi_shared);
 
   // The standard builder records this event before the KDA-specific H2D
   // uploads above. Re-record it so CommonModel's existing compute-stream wait
@@ -101,7 +101,8 @@ void KimiK3FlashAttentionMetaBuilder::PrepareStateIndices(KimiK3FlashAttentionMe
               config_.context->device->GetH2DStream());
 }
 
-void KimiK3FlashAttentionMetaBuilder::PrepareConv1D(KimiK3FlashAttentionMeta& meta) {
+void KimiK3FlashAttentionMetaBuilder::PrepareConv1D(KimiK3FlashAttentionMeta& meta,
+                                                    KimiK3SharedAttentionMeta& kimi_shared) {
   const size_t batch_size = meta.dp_reqs.size();
 
   auto& has_initial_state_host = meta.has_initial_state_host;
@@ -118,7 +119,9 @@ void KimiK3FlashAttentionMetaBuilder::PrepareConv1D(KimiK3FlashAttentionMeta& me
   }
   meta.max_extend_len_host = max_extend_len;
 
-  meta.has_initial_state_tensor.shape = {has_initial_state_host.size()};
+  meta.has_initial_state_tensor = kimi_shared.has_initial_state_tensor.GetView(
+      {has_initial_state_host.size()}, kimi_shared.has_initial_state_tensor.shape[0]);
+  kimi_shared.has_initial_state_tensor.shape[0] += meta.has_initial_state_tensor.GetElementNumber();
   MemcpyAsync(meta.has_initial_state_tensor.GetPtr<void>(), has_initial_state_host.data(),
               has_initial_state_host.size() * sizeof(uint8_t), MEMCPY_HOST_TO_DEVICE,
               config_.context->device->GetH2DStream());
@@ -146,7 +149,8 @@ void KimiK3FlashAttentionMetaBuilder::ResetFreshStateSlots(const KimiK3FlashAtte
   }
 }
 
-void KimiK3FlashAttentionMetaBuilder::PrepareChunkKDA(KimiK3FlashAttentionMeta& meta) {
+void KimiK3FlashAttentionMetaBuilder::PrepareChunkKDA(KimiK3FlashAttentionMeta& meta,
+                                                      KimiK3SharedAttentionMeta& kimi_shared) {
   constexpr int kChunkSize = kKdaChunkSize;
   const size_t batch_size = meta.dp_reqs.size();
 
@@ -168,10 +172,14 @@ void KimiK3FlashAttentionMetaBuilder::PrepareChunkKDA(KimiK3FlashAttentionMeta& 
   meta.num_chunks_host = chunk_offsets_host.back();
 
   auto stream = config_.context->device->GetH2DStream();
-  meta.chunk_offsets_tensor.shape = {chunk_offsets_host.size()};
+  meta.chunk_offsets_tensor =
+      kimi_shared.chunk_offsets_tensor.GetView({chunk_offsets_host.size()}, kimi_shared.chunk_offsets_tensor.shape[0]);
+  kimi_shared.chunk_offsets_tensor.shape[0] += meta.chunk_offsets_tensor.GetElementNumber();
   MemcpyAsync(meta.chunk_offsets_tensor.GetPtr<void>(), chunk_offsets_host.data(),
               chunk_offsets_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, stream);
-  meta.chunk_indices_tensor.shape = {static_cast<size_t>(meta.num_chunks_host), 2};
+  meta.chunk_indices_tensor = kimi_shared.chunk_indices_tensor.GetView({static_cast<size_t>(meta.num_chunks_host), 2},
+                                                                       kimi_shared.chunk_indices_tensor.shape[0]);
+  kimi_shared.chunk_indices_tensor.shape[0] += meta.chunk_indices_tensor.GetElementNumber();
   MemcpyAsync(meta.chunk_indices_tensor.GetPtr<void>(), chunk_indices_host.data(),
               chunk_indices_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, stream);
 }

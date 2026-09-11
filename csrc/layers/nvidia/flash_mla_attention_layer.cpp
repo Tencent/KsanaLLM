@@ -410,11 +410,15 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
   void* kv_b_nope_weight_scale = nullptr;
   void* v_head_weight_scale = nullptr;
   if (this->mm_quant_mode_ == QUANT_BLOCK_FP8_E4M3) {
-    kv_b_nope_weight_scale = kv_b_nope_proj_weight.weight_scales->GetPtr<void>();
-    v_head_weight_scale = v_head_proj_weight.weight_scales->GetPtr<void>();
+    if (kv_b_nope_proj_weight.weight_scales != nullptr && v_head_proj_weight.weight_scales != nullptr) {
+      kv_b_nope_weight_scale = kv_b_nope_proj_weight.weight_scales->GetPtr<void>();
+      v_head_weight_scale = v_head_proj_weight.weight_scales->GetPtr<void>();
+    }
   } else if (this->mm_quant_mode_ == QUANT_GPTQ) {
-    kv_b_nope_weight_scale = kv_b_nope_proj_weight.scales->GetPtr<void>();
-    v_head_weight_scale = v_head_proj_weight.scales->GetPtr<void>();
+    if (kv_b_nope_proj_weight.scales != nullptr && v_head_proj_weight.scales != nullptr) {
+      kv_b_nope_weight_scale = kv_b_nope_proj_weight.scales->GetPtr<void>();
+      v_head_weight_scale = v_head_proj_weight.scales->GetPtr<void>();
+    }
   }
 
   auto& stream = this->context_->device->GetPrimaryComputeStream();

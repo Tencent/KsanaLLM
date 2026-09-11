@@ -110,6 +110,11 @@ TritonWrapper::TritonWrapper() {
   kernel_key_map_["_silu_and_mul_quant_ep_kernel"] = {"N"};
   // (hidden_size H, num_blocks NB, has_delta HD, write_block WB, apply_output_norm ON, block_l BL).
   kernel_key_map_["_attn_res_kernel"] = {"H", "NB", "HD", "WB", "ON", "BL"};
+  // (pool_size PS, tail_size TS, slots_per_page SPP, page_size PGS, head_dim
+  //  HD, preshuffle_tile PT, round_scale RS, has_write_mask HWM).
+  kernel_key_map_["_kpool_decode_update_and_maybe_write_cache_kernel"] = {"PS", "TS", "SPP", "PGS", "HD", "PT", "RS"};
+  kernel_key_map_["_kpool_assemble_softmax_rotate_write_cache_kernel"] = {"PS", "TS", "SPP", "HD", "PT", "RS", "HWM"};
+  kernel_key_map_["_scatter_kpool_tail_updates_kernel"] = {"PS", "TS", "HD"};
   kernel_key_map_["causal_conv1d_fwd_kernel"] = {"D", "W"};
   kernel_key_map_["causal_conv1d_update_kernel"] = {"D", "W", "MODE", "NP2"};
   kernel_key_map_["layer_norm_gated_fwd_kernel"] = {"D", "BT", "ACT"};
@@ -128,38 +133,32 @@ TritonWrapper::TritonWrapper() {
 
   // GDN kernel 集合。chunk_h / recompute_w_u 与 KDA 重名，以 gdn_ 前缀隔离
   // （文件名与 cubin 符号均带前缀）。
-  kernel_key_map_["rmsnorm_gated_kernel"] = {"N", "BN", "R", "W", "S", "HB", "HZ", "NBG", "RMS",
-                                             "ACT", "compute_type"};
+  kernel_key_map_["rmsnorm_gated_kernel"] = {"N", "BN", "R", "W", "S", "HB", "HZ", "NBG", "RMS", "ACT", "compute_type"};
   // SL 进键序：NP2 同为 4 时靠 SL 区分 SL3 与 MTP 的 SL4 变体。
-  kernel_key_map_["gdn_causal_conv1d_update_kernel"] = {"D", "KW", "BN", "NP2", "SL", "HB", "SILU", "VL",
-                                                        "APC", "SPEC", "NULL", "W", "S", "compute_type"};
-  kernel_key_map_["fused_post_conv_kernel"] = {"H", "HV", "K", "V", "BK", "BV", "BT", "L2", "GEXP", "W",
-                                               "S", "compute_type"};
+  kernel_key_map_["gdn_causal_conv1d_update_kernel"] = {"D",  "KW",  "BN",   "NP2",  "SL", "HB", "SILU",
+                                                        "VL", "APC", "SPEC", "NULL", "W",  "S",  "compute_type"};
+  kernel_key_map_["fused_post_conv_kernel"] = {"H",  "HV", "K",    "V", "BK", "BV",
+                                               "BT", "L2", "GEXP", "W", "S",  "compute_type"};
   // 主 kernel NSEQ=0，prior/pool 由 boundary kernel 串行修正；键序与
   // cubin_gen/fused_conv_post_c1.py 的 kernel_name 模板对齐。
-  kernel_key_map_["fused_conv_post_c1_kernel"] = {
-      "H", "HV", "K", "V", "BT", "L2", "GEXP", "NSEQ", "W", "S", "compute_type"};
-  kernel_key_map_["fused_conv_post_c1_boundary_kernel"] = {
-      "H", "HV", "K", "V", "BT", "L2", "W", "S", "compute_type"};
-  kernel_key_map_["chunk_local_cumsum_scalar_kernel"] = {"B", "H", "BT", "REV", "VL", "HF", "W", "S",
-                                                         "compute_type"};
-  kernel_key_map_["chunk_scaled_dot_kkt_fwd_kernel"] = {"H", "Hg", "K", "BT", "BK", "VL", "G", "W", "S",
-                                                        "compute_type"};
+  kernel_key_map_["fused_conv_post_c1_kernel"] = {"H",    "HV",   "K", "V", "BT",          "L2",
+                                                  "GEXP", "NSEQ", "W", "S", "compute_type"};
+  kernel_key_map_["fused_conv_post_c1_boundary_kernel"] = {"H", "HV", "K", "V", "BT", "L2", "W", "S", "compute_type"};
+  kernel_key_map_["chunk_local_cumsum_scalar_kernel"] = {"B", "H", "BT", "REV", "VL", "HF", "W", "S", "compute_type"};
+  kernel_key_map_["chunk_scaled_dot_kkt_fwd_kernel"] = {"H",  "Hg", "K", "BT", "BK",
+                                                        "VL", "G",  "W", "S",  "compute_type"};
   // H0OFF 键：缺它会拼出旧 ABI cubin 的文件名，参数错位。
   kernel_key_map_["gdn_chunk_gated_delta_rule_fwd_kernel_h_blockdim64"] = {
-      "H", "Hg", "K", "V", "BT", "BV", "G", "GK", "INIT", "STORE", "SAVE", "VL", "W", "S", "H0OFF",
-      "compute_type"};
-  kernel_key_map_["chunk_fwd_kernel_o"] = {"H", "Hg", "K", "V", "BT", "BK", "BV", "G", "VL", "W", "S",
-                                           "compute_type"};
-  kernel_key_map_["merge_16x16_to_64x64_inverse_kernel"] = {"H", "BT", "TMA", "VL", "DP", "W", "S",
-                                                            "compute_type"};
-  kernel_key_map_["gdn_recompute_w_u_fwd_kernel"] = {"H", "Hg", "K", "V", "BT", "BK", "BV", "VL", "W",
-                                                     "S", "compute_type"};
+      "H", "Hg", "K", "V", "BT", "BV", "G", "GK", "INIT", "STORE", "SAVE", "VL", "W", "S", "H0OFF", "compute_type"};
+  kernel_key_map_["chunk_fwd_kernel_o"] = {"H", "Hg", "K", "V", "BT", "BK", "BV", "G", "VL", "W", "S", "compute_type"};
+  kernel_key_map_["merge_16x16_to_64x64_inverse_kernel"] = {"H", "BT", "TMA", "VL", "DP", "W", "S", "compute_type"};
+  kernel_key_map_["gdn_recompute_w_u_fwd_kernel"] = {"H",  "Hg", "K", "V", "BT",          "BK",
+                                                     "BV", "VL", "W", "S", "compute_type"};
   kernel_key_map_["fused_recurrent_gated_delta_rule_packed_decode_kernel"] = {
       "SMQ", "SA", "SB", "SISQ", "H", "HV", "K", "V", "BK", "BV", "SPT", "L2N", "W", "S", "compute_type"};
   kernel_key_map_["fused_recurrent_gated_delta_rule_fwd_kernel"] = {
-      "H", "HV", "K", "V", "BK", "BV", "SISQ", "SIT", "UIS", "INP", "IBH", "L2N", "VAR", "CB", "SPEC",
-      "KDA", "W", "S", "compute_type"};
+      "H",   "HV",  "K",   "V",  "BK",   "BV",  "SISQ", "SIT", "UIS",         "INP",
+      "IBH", "L2N", "VAR", "CB", "SPEC", "KDA", "W",    "S",   "compute_type"};
 
   kernel_key_map_["moe_fused_mul_sum_kernel"] = {"is_ep", "top_k", "size", "BLOCK_M", "BLOCK_K"};
 }
@@ -180,11 +179,10 @@ void TritonWrapper::InitKernelsDir() {
   }
 
 #ifndef TRITON_KERNEL_PATH
-#error "TRITON_KERNEL_PATH must be compiled in from cmake (absolute default kernel dir)"
+#  error "TRITON_KERNEL_PATH must be compiled in from cmake (absolute default kernel dir)"
 #endif
   kernels_dir_ = TRITON_KERNEL_PATH;
-  KLLM_LOG_INFO << "KSANA_TRITON_KERNEL_PATH is not set; using compiled TRITON_KERNEL_PATH: "
-                << kernels_dir_;
+  KLLM_LOG_INFO << "KSANA_TRITON_KERNEL_PATH is not set; using compiled TRITON_KERNEL_PATH: " << kernels_dir_;
 }
 
 void TritonWrapper::SetKernelsDir(const std::string& kernels_dir) { kernels_dir_ = kernels_dir; }
@@ -216,18 +214,18 @@ std::string TritonWrapper::ResolveKernelArtifact(const std::string& stem, const 
     return hits.front();
   }
   if (hits.empty()) {
-    KLLM_THROW(fmt::format(
-        "Failed to find triton kernel artifact {} under job subdirectories of {}. "
-        "The kernel was not pre-generated in the selected kernel directory; "
-        "please re-run the kernel creator / re-configure cmake.",
-        filename, kernels_dir_));
+    KLLM_THROW(
+        fmt::format("Failed to find triton kernel artifact {} under job subdirectories of {}. "
+                    "The kernel was not pre-generated in the selected kernel directory; "
+                    "please re-run the kernel creator / re-configure cmake.",
+                    filename, kernels_dir_));
   }
   std::string listed = hits.front();
   for (size_t i = 1; i < hits.size(); ++i) {
     listed.append(", ").append(hits[i]);
   }
-  KLLM_THROW(fmt::format("Ambiguous triton kernel artifact {}: found in multiple job subdirectories: {}", filename,
-                         listed));
+  KLLM_THROW(
+      fmt::format("Ambiguous triton kernel artifact {}: found in multiple job subdirectories: {}", filename, listed));
 }
 
 std::optional<std::string> TritonWrapper::ConstructKernelName(const std::string& kernel_base_name,
@@ -342,8 +340,7 @@ void TritonWrapper::InvokeTritonKernel(const std::string& kernel_base_name, void
   }
   CUlaunchAttribute attrs[1];
   attrs[0].id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
-  attrs[0].value.programmaticStreamSerializationAllowed =
-      allow_pdl && llm_kernels::utils::GetEnablePDL() ? 1 : 0;
+  attrs[0].value.programmaticStreamSerializationAllowed = allow_pdl && llm_kernels::utils::GetEnablePDL() ? 1 : 0;
 
   CUlaunchConfig config = {};
   config.gridDimX = grid_x;

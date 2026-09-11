@@ -193,6 +193,8 @@ struct DsaConfig {
   bool index_share_for_mtp_iteration = false;
   uint32_t index_skip_topk_offset = 1;
   uint32_t index_topk_freq = 1;
+  // K-pool compression size (tokens per pool); 1 = disabled (plain DSA).
+  uint32_t index_kpool = 1;
 };
 
 struct MhcConfig {

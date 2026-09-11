@@ -21,7 +21,7 @@ namespace ksana_llm {
 // advances its shape[0], and issues an async H2D memcpy of `host_vec` to the view.
 template <typename T>
 static void HostToSharedDevice(const std::vector<T>& host_vec, Tensor& shared_tensor, Tensor& meta_tensor,
-                                const AttentionBuilderConfig& config) {
+                               const AttentionBuilderConfig& config) {
   meta_tensor = shared_tensor.GetView({host_vec.size()}, shared_tensor.shape[0]);
   shared_tensor.shape[0] += meta_tensor.GetElementNumber();
   MemcpyAsync(meta_tensor.GetPtr<void>(), host_vec.data(), host_vec.size() * sizeof(T), MEMCPY_HOST_TO_DEVICE,
@@ -81,8 +81,7 @@ static void PrepareChunk(IndexerSharedAttentionMeta& indexer_shared, IndexerAtte
     while (taken < extend_len) {
       const int remaining = extend_len - taken;
       const int remaining_kv = max_chunked_kv_tokens - cur_kv_tokens;
-      const int can_take_by_kv =
-          ((compressed_taken + remaining_kv + 1) * compress_ratio - 1) - (prefix_len + taken);
+      const int can_take_by_kv = ((compressed_taken + remaining_kv + 1) * compress_ratio - 1) - (prefix_len + taken);
       const int can_take = std::min({remaining, max_chunked_q_tokens - cur_q_tokens, can_take_by_kv});
 
       taken += can_take;
@@ -110,19 +109,23 @@ static void PrepareChunk(IndexerSharedAttentionMeta& indexer_shared, IndexerAtte
 // Builds per-token KV range [start, end) host arrays and uploads to device.
 // Mirrors IndexerMeta::PrepareCuSeqLen().
 static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAttentionMeta& indexer_shared,
-                             const std::vector<ForwardRequest*>& dp_reqs, bool is_paged,
-                             const AttentionBuilderConfig& config) {
+                            const std::vector<ForwardRequest*>& dp_reqs, bool is_paged,
+                            const AttentionBuilderConfig& config) {
   const int compress_ratio = indexer_shared.compress_ratio;
   indexer_meta.cu_seq_len_start_host.clear();
   indexer_meta.cu_seq_len_end_host.clear();
+  indexer_meta.cu_seq_len_k_start_host.clear();
+  indexer_meta.cu_seq_len_k_end_host.clear();
 
   if (!is_paged) {
     const int* token_starts_ptr = indexer_shared.chunk_token_starts_host.GetPtr<int>();
+    const int* kv_token_ranges_ptr = indexer_shared.chunk_kv_token_ranges_host.GetPtr<int>();
     const size_t num_chunks = indexer_shared.chunk_token_starts_host.shape[0] - 1;
     const int batch_size = static_cast<int>(dp_reqs.size());
 
     int r = 0;
     int cu_extend_len = 0;
+    int cu_compressed_seq_len = 0;
     size_t c = 0;
 
     while (r < batch_size && c < num_chunks) {
@@ -137,14 +140,18 @@ static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAtt
       const int overlap_end = std::min(req_end, chunk_end);
 
       if (overlap_start < overlap_end) {
+        const int req_kv_start = cu_compressed_seq_len - kv_token_ranges_ptr[2 * c];
         for (int i = overlap_start - cu_extend_len + 1; i <= overlap_end - cu_extend_len; ++i) {
           indexer_meta.cu_seq_len_start_host.push_back(0);
           indexer_meta.cu_seq_len_end_host.push_back((prefix_len + i) / compress_ratio);
+          indexer_meta.cu_seq_len_k_start_host.push_back(req_kv_start);
+          indexer_meta.cu_seq_len_k_end_host.push_back(req_kv_start + (prefix_len + i) / compress_ratio);
         }
       }
 
       if (req_end <= chunk_end) {
         cu_extend_len += extend_len;
+        cu_compressed_seq_len += seq_len / compress_ratio;
         r++;
       } else {
         c++;
@@ -168,12 +175,18 @@ static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAtt
   KLLM_LOG_DEBUG << "cu_seq_len_end_host: " << indexer_meta.cu_seq_len_end_host;
   HostToSharedDevice(indexer_meta.cu_seq_len_end_host, indexer_shared.cu_seq_len_end_tensor,
                      indexer_meta.cu_seq_len_end_tensor, config);
+  KLLM_LOG_DEBUG << "cu_seq_len_k_start_host: " << indexer_meta.cu_seq_len_k_start_host;
+  HostToSharedDevice(indexer_meta.cu_seq_len_k_start_host, indexer_shared.cu_seq_len_k_start_tensor,
+                     indexer_meta.cu_seq_len_k_start_tensor, config);
+  KLLM_LOG_DEBUG << "cu_seq_len_k_end_host: " << indexer_meta.cu_seq_len_k_end_host;
+  HostToSharedDevice(indexer_meta.cu_seq_len_k_end_host, indexer_shared.cu_seq_len_k_end_tensor,
+                     indexer_meta.cu_seq_len_k_end_tensor, config);
 }
 
 // Builds per-token batch index array.
 // Mirrors IndexerMeta::PrepareBatchIndices().
 static void PrepareBatchIndices(IndexerAttentionMeta& indexer_meta, IndexerSharedAttentionMeta& indexer_shared,
-                                 const std::vector<ForwardRequest*>& dp_reqs, const AttentionBuilderConfig& config) {
+                                const std::vector<ForwardRequest*>& dp_reqs, const AttentionBuilderConfig& config) {
   indexer_meta.batch_indices_host.clear();
   indexer_meta.batch_indices_host.reserve(indexer_meta.total_dp_input_ids_len);
   const int batch_size = static_cast<int>(dp_reqs.size());
@@ -188,21 +201,19 @@ static void PrepareBatchIndices(IndexerAttentionMeta& indexer_meta, IndexerShare
                      indexer_meta.batch_indices_tensor, config);
 }
 
-// Builds expanded context length for DeepGEMM paged path (q_seq_len > 1).
-// Mirrors IndexerMeta::PrepareSeqLen().
-static void PrepareSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAttentionMeta& indexer_shared,
-                           const std::vector<ForwardRequest*>& dp_reqs, size_t q_seq_len,
-                           const AttentionBuilderConfig& config) {
-  indexer_meta.expanded_seq_len_host.clear();
-  indexer_meta.expanded_seq_len_host.reserve(dp_reqs.size() * q_seq_len);
+static void PrepareCompressedSeqLenOffset(IndexerAttentionMeta& indexer_meta,
+                                          IndexerSharedAttentionMeta& indexer_shared,
+                                          const std::vector<ForwardRequest*>& dp_reqs,
+                                          const AttentionBuilderConfig& config) {
+  const int compress_ratio = indexer_shared.compress_ratio;
+  indexer_meta.compressed_seq_len_offset_host.assign(1, 0);
   for (const auto* req : dp_reqs) {
-    for (size_t j = 1; j <= q_seq_len; ++j) {
-      indexer_meta.expanded_seq_len_host.push_back(static_cast<int>(req->kv_cached_token_num + j));
-    }
+    const size_t seq_len = req->forwarding_tokens->size();
+    indexer_meta.compressed_seq_len_offset_host.push_back(indexer_meta.compressed_seq_len_offset_host.back() +
+                                                          seq_len / compress_ratio);
   }
-  KLLM_LOG_DEBUG << "expanded_seq_len_host: " << indexer_meta.expanded_seq_len_host;
-  HostToSharedDevice(indexer_meta.expanded_seq_len_host, indexer_shared.expanded_seq_len_tensor,
-                     indexer_meta.expanded_seq_len_tensor, config);
+  HostToSharedDevice(indexer_meta.compressed_seq_len_offset_host, indexer_shared.compressed_seq_len_offset_tensor,
+                     indexer_meta.compressed_seq_len_offset_tensor, config);
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -267,6 +278,7 @@ void PrepareFlashIndexer(IndexerAttentionMeta& indexer_meta, IndexerSharedAttent
   PrepareChunk(indexer_shared, indexer_meta, flash_meta);
   PrepareCuSeqLen(indexer_meta, indexer_shared, flash_meta.dp_reqs, /*is_paged=*/false, config);
   PrepareBatchIndices(indexer_meta, indexer_shared, flash_meta.dp_reqs, config);
+  PrepareCompressedSeqLenOffset(indexer_meta, indexer_shared, flash_meta.dp_reqs, config);
   PrepareMaxCompressedSeqLen(indexer_meta, indexer_shared, flash_meta.dp_reqs, /*is_paged=*/false);
 }
 
@@ -276,9 +288,6 @@ void PreparePagedIndexer(IndexerAttentionMeta& indexer_meta, IndexerSharedAttent
   indexer_meta.total_dp_input_ids_len = page_meta.total_dp_input_ids_len;
   indexer_shared.dp_decode_tokens += page_meta.total_dp_input_ids_len;
 
-  if (page_meta.q_seq_len > 1) {
-    PrepareSeqLen(indexer_meta, indexer_shared, page_meta.dp_reqs, page_meta.q_seq_len, config);
-  }
   PrepareCuSeqLen(indexer_meta, indexer_shared, page_meta.dp_reqs, /*is_paged=*/true, config);
   PrepareMaxCompressedSeqLen(indexer_meta, indexer_shared, page_meta.dp_reqs, /*is_paged=*/true);
 }

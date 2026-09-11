@@ -16,6 +16,11 @@
 #include "configure/global_context.h"
 #include "device/device_utils.h"
 #include "device/nvidia/nccl_utils.h"
+#ifdef ENABLE_CUDA
+#  include "kernels/nvidia/kda_kernel_wrapper.h"
+#else
+constexpr int kKdaChunkSize = 64;
+#endif
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/kimi_k3/attention_meta/kimi_k3_attention_meta.h"
 #include "test.h"
@@ -40,6 +45,26 @@ class TestKimiK3PagedBuilder : public KimiK3PagedAttentionMetaBuilder {
 };
 
 namespace {
+
+// Pre-allocate the shared KDA backing tensors the same way
+// KimiK3SharedAttentionMeta::Init does, for tests that exercise individual
+// builder steps without standing up the full cache layout.
+KimiK3SharedAttentionMeta MakeKimiK3SharedMeta(const RuntimeConfig& runtime_config) {
+  KimiK3SharedAttentionMeta kimi_shared;
+  const size_t max_batch_size = runtime_config.max_batch_size;
+  const size_t max_num_chunks = ((runtime_config.max_seq_len + kKdaChunkSize - 1) / kKdaChunkSize) * max_batch_size;
+  kimi_shared.state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
+  kimi_shared.has_initial_state_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BOOL, {max_batch_size});
+  kimi_shared.chunk_offsets_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1});
+  kimi_shared.chunk_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_num_chunks, 2});
+  kimi_shared.state_indices_tensor.shape = {0};
+  kimi_shared.has_initial_state_tensor.shape = {0};
+  kimi_shared.chunk_offsets_tensor.shape = {0};
+  kimi_shared.chunk_indices_tensor.shape = {0};
+  return kimi_shared;
+}
+
+}  // namespace
 
 // Minimal fakes of the cache-layout interfaces so
 // KimiK3SharedAttentionMeta::Init can be exercised without standing up the full
@@ -66,12 +91,10 @@ class FakeBlockCacheLayout : public BaseBlockCacheLayout {
 
 class FakeModelCacheLayout : public BaseModelCacheLayout {
  public:
-  explicit FakeModelCacheLayout(std::shared_ptr<BaseBlockCacheLayout> block) {
+  explicit FakeModelCacheLayout(std::shared_ptr<FakeBlockCacheLayout> block) {
     RegisterBlockCacheLayout("mamba-state", std::move(block));
   }
 };
-
-}  // namespace
 
 class KimiK3AttentionMetaBuilderTest : public testing::Test {
  protected:
@@ -87,6 +110,7 @@ class KimiK3AttentionMetaBuilderTest : public testing::Test {
     EventCreateWithFlags(&kvcache_offset_event_, EVENT_DISABLE_TIMING);
     EventCreateWithFlags(&rotary_embedding_event_, EVENT_DISABLE_TIMING);
     runtime_config_.max_batch_size = 8;
+    runtime_config_.max_seq_len = 4096;  // MakeKimiK3SharedMeta sizing input.
   }
 
   AttentionBuilderConfig MakeConfig() {
@@ -222,15 +246,16 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Flash_PrepareConv1D_Mixed) {
   // req0: extend=5, prefix=0 → 0; req1: extend=3, prefix=8 → 1; req2: extend=10, prefix=2 → 1.
   reqs_ = {MakeReq(5, 0, 0, 0), MakeReq(3, 8, 0, 1), MakeReq(10, 2, 0, 2)};
 
+  auto kimi_shared = MakeKimiK3SharedMeta(runtime_config_);
+
   KimiK3FlashAttentionMeta meta;
-  meta.has_initial_state_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BOOL, {8});
   for (auto& r : reqs_) {
     meta.dp_reqs.push_back(&r);
   }
 
   auto config = MakeConfig();
   TestKimiK3FlashBuilder builder(config);
-  builder.PrepareConv1D(meta);
+  builder.PrepareConv1D(meta, kimi_shared);
   StreamSynchronize(context_->device->GetH2DStream());
 
   EXPECT_EQ(meta.max_extend_len_host, 10);
@@ -247,17 +272,15 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Flash_PrepareChunkKDA_MultiReq) {
   // req0: 64 → 1 chunk, req1: 100 → 2 chunks (ceil), req2: 30 → 1 chunk. total = 4.
   reqs_ = {MakeReq(64, 0, 0, 0), MakeReq(100, 0, 0, 1), MakeReq(30, 0, 0, 2)};
 
+  auto kimi_shared = MakeKimiK3SharedMeta(runtime_config_);
   KimiK3FlashAttentionMeta meta;
-  const size_t max_batch = 8;
-  meta.chunk_offsets_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch + 1});
-  meta.chunk_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {64, 2});
   for (auto& r : reqs_) {
     meta.dp_reqs.push_back(&r);
   }
 
   auto config = MakeConfig();
   TestKimiK3FlashBuilder builder(config);
-  builder.PrepareChunkKDA(meta);
+  builder.PrepareChunkKDA(meta, kimi_shared);
   StreamSynchronize(context_->device->GetH2DStream());
 
   EXPECT_EQ(meta.chunk_offsets_host, (std::vector<int32_t>{0, 1, 3, 4}));
@@ -272,16 +295,15 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Flash_PrepareChunkKDA_ZeroExtend) {
   // Only req1 contributes chunk_indices.
   reqs_ = {MakeReq(0, 0, 0, 0), MakeReq(64, 0, 0, 1), MakeReq(0, 0, 0, 2)};
 
+  auto kimi_shared = MakeKimiK3SharedMeta(runtime_config_);
   KimiK3FlashAttentionMeta meta;
-  meta.chunk_offsets_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
-  meta.chunk_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {64, 2});
   for (auto& r : reqs_) {
     meta.dp_reqs.push_back(&r);
   }
 
   auto config = MakeConfig();
   TestKimiK3FlashBuilder builder(config);
-  builder.PrepareChunkKDA(meta);
+  builder.PrepareChunkKDA(meta, kimi_shared);
   StreamSynchronize(context_->device->GetH2DStream());
 
   EXPECT_EQ(meta.chunk_offsets_host, (std::vector<int32_t>{0, 0, 1, 1}));
@@ -290,13 +312,12 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Flash_PrepareChunkKDA_ZeroExtend) {
 }
 
 TEST_F(KimiK3AttentionMetaBuilderTest, Flash_PrepareChunkKDA_EmptyBatch) {
+  auto kimi_shared = MakeKimiK3SharedMeta(runtime_config_);
   KimiK3FlashAttentionMeta meta;
-  meta.chunk_offsets_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
-  meta.chunk_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {64, 2});
 
   auto config = MakeConfig();
   TestKimiK3FlashBuilder builder(config);
-  builder.PrepareChunkKDA(meta);
+  builder.PrepareChunkKDA(meta, kimi_shared);
   StreamSynchronize(context_->device->GetH2DStream());
 
   EXPECT_EQ(meta.chunk_offsets_host, (std::vector<int32_t>{0}));
@@ -359,6 +380,12 @@ TEST_F(KimiK3AttentionMetaBuilderTest, SharedInit_PopulatesTensorsAndOffsets) {
   EXPECT_EQ(kimi_shared.state_indices_tensor.dtype, TYPE_INT32);
   EXPECT_EQ(kimi_shared.state_indices_tensor.location, MemoryLocation::LOCATION_DEVICE);
   EXPECT_EQ(kimi_shared.layer_num_on_node, kLayerNum);
+
+  EXPECT_EQ(kimi_shared.has_initial_state_tensor.shape, (std::vector<size_t>{8}));
+  EXPECT_EQ(kimi_shared.has_initial_state_tensor.dtype, TYPE_BOOL);
+  EXPECT_EQ(kimi_shared.chunk_offsets_tensor.shape, (std::vector<size_t>{9}));
+  const size_t expected_chunks = ((runtime_config_.max_seq_len + kKdaChunkSize - 1) / kKdaChunkSize) * 8;
+  EXPECT_EQ(kimi_shared.chunk_indices_tensor.shape, (std::vector<size_t>{expected_chunks, 2}));
 
   // layer_mamba_kv_cache_ptr_tensor: HOST INT64 [1 + 2 * layer_num_on_node].
   // Slot 0 is lazy (filled later by InitMambaBasePointersIfNeeded); slots 1..2N hold offsets.

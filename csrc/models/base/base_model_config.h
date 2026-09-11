@@ -96,6 +96,17 @@ struct BaseModelConfig {
   const KimiLinearAttnConfig* kimi_linear = nullptr;
   const QuantConfig* quant = nullptr;
 
+  // Whether the given global (model-wide, 0-based) layer index runs full attention.
+  bool IsFullLayer(uint32_t layer_idx) const {
+    if (kimi_linear != nullptr) {
+      return !kimi_linear->IsKdaLayer(static_cast<int>(layer_idx));
+    }
+    if (gdn != nullptr) {
+      return gdn->IsFullAttentionLayer(layer_idx);
+    }
+    return true;
+  }
+
   // KV scales are required by every model (unconditionally dereferenced during
   // layer creation), so they are value members instead of optional pointers.
   std::vector<float> k_scales;

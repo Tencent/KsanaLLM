@@ -4,11 +4,12 @@
 
 // Unit tests for TopKLayer (smoke tests).
 //
-// Tests exercise Init and ForwardRadix paths for k=512 and k=1024.
+// Tests exercise Init, ForwardRadix, ForwardV2 and ForwardKPool paths.
 // Tensors are allocated on GPU, the layer is initialised, and Forward()
 // is called to confirm the kernel launches without error.
 
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cstdint>
 #include <numeric>
 #include <stdexcept>
@@ -65,9 +66,9 @@ class TopKLayerTest : public testing::Test {
     return t;
   }
 
-  // Build Init parameters: [k, page_size]
-  std::vector<std::any> MakeInitParams(uint32_t k, uint32_t page_size = 16) {
-    return {std::any(k), std::any(page_size)};
+  // Build Init parameters: [k, pool_size, block_size]
+  std::vector<std::any> MakeInitParams(uint32_t k, uint32_t pool_size = 1, uint32_t block_size = 16) {
+    return {std::any(k), std::any(pool_size), std::any(block_size)};
   }
 
   // ---------------------------------------------------------------------------
@@ -120,6 +121,62 @@ class TopKLayerTest : public testing::Test {
     return inputs;
   }
 
+  // ---------------------------------------------------------------------------
+  // Build input tensors for ForwardKPool (decode path):
+  //   [0] scores         [num_works, score_stride]   float   (zero-filled)
+  //   [1] lengths        [num_works]                 int32_t (pool group count per work)
+  //   [2] seq_lens       [num_works]                 int32_t (nonzero tail remainder)
+  //   [3] page_table     [num_batches, page_stride]  int32_t (identity mapping)
+  // ---------------------------------------------------------------------------
+  std::vector<Tensor> MakeKPoolInputs(const std::vector<uint32_t>& lengths, uint32_t pool_size, uint32_t num_batches) {
+    const uint32_t num_works = static_cast<uint32_t>(lengths.size());
+    const int32_t max_length = static_cast<int32_t>(*std::max_element(lengths.begin(), lengths.end()));
+    const int64_t score_stride = max_length;
+    const uint32_t page_bits = 4;
+    const int32_t page_stride = (max_length + 1) * static_cast<int32_t>(pool_size) / (1 << page_bits) + 1;
+
+    std::vector<Tensor> inputs;
+
+    // [0] scores
+    inputs.push_back(MakeDeviceTensor(TYPE_FP32, {num_works, static_cast<size_t>(score_stride)}));
+
+    // [1] lengths
+    Tensor lengths_t = MakeDeviceTensor(TYPE_INT32, {num_works});
+    {
+      std::vector<int32_t> lengths_h(lengths.begin(), lengths.end());
+      CUDA_CHECK(cudaMemcpy(lengths_t.GetPtr<void>(), lengths_h.data(), lengths_h.size() * sizeof(int32_t),
+                            cudaMemcpyHostToDevice));
+    }
+    inputs.push_back(lengths_t);
+
+    // [2] seq_lens: total token count with a nonzero remainder (tail append).
+    Tensor seq_lens_t = MakeDeviceTensor(TYPE_INT32, {num_works});
+    {
+      std::vector<int32_t> seq_lens_h(num_works);
+      for (uint32_t r = 0; r < num_works; ++r) {
+        seq_lens_h[r] = static_cast<int32_t>(lengths[r] * pool_size + (2 * r + 1) % pool_size);
+      }
+      CUDA_CHECK(cudaMemcpy(seq_lens_t.GetPtr<void>(), seq_lens_h.data(), seq_lens_h.size() * sizeof(int32_t),
+                            cudaMemcpyHostToDevice));
+    }
+    inputs.push_back(seq_lens_t);
+
+    // [3] page_table
+    Tensor pt_t = MakeDeviceTensor(TYPE_INT32, {num_batches, static_cast<size_t>(page_stride)});
+    {
+      std::vector<int32_t> pt_h(static_cast<size_t>(num_batches) * page_stride);
+      for (uint32_t b = 0; b < num_batches; ++b) {
+        for (int32_t page = 0; page < page_stride; ++page) {
+          pt_h[static_cast<size_t>(b) * page_stride + page] = page;
+        }
+      }
+      CUDA_CHECK(cudaMemcpy(pt_t.GetPtr<void>(), pt_h.data(), pt_h.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+    inputs.push_back(pt_t);
+
+    return inputs;
+  }
+
  protected:
   std::shared_ptr<Context> context_;
   RuntimeConfig runtime_config_;
@@ -161,7 +218,8 @@ TEST_F(TopKLayerTest, ForwardK512) {
   constexpr uint32_t k = 512;
 
   TopKLayer layer;
-  ASSERT_TRUE(layer.Init(MakeInitParams(k, page_size), runtime_config_, context_, 0).OK());
+  ASSERT_TRUE(
+      layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0).OK());
 
   auto inputs = MakeRadixInputs(num_batches, seq_len, page_size);
 
@@ -185,7 +243,8 @@ TEST_F(TopKLayerTest, ForwardK1024) {
   constexpr uint32_t k = 1024;
 
   TopKLayer layer;
-  ASSERT_TRUE(layer.Init(MakeInitParams(k, page_size), runtime_config_, context_, 0).OK());
+  ASSERT_TRUE(
+      layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0).OK());
 
   auto inputs = MakeRadixInputs(num_batches, seq_len, page_size);
 
@@ -204,7 +263,8 @@ TEST_F(TopKLayerTest, InvalidPageSizeThrows) {
   GTEST_SKIP();
 #endif
   TopKLayer layer;
-  EXPECT_THROW(layer.Init(MakeInitParams(512u, /*page_size=*/12u), runtime_config_, context_, 0), std::runtime_error);
+  EXPECT_THROW(layer.Init(MakeInitParams(512u, /*pool_size=*/1u, /*block_size=*/12u), runtime_config_, context_, 0),
+               std::runtime_error);
 }
 
 // ---------------------------------------------------------------------------
@@ -246,7 +306,8 @@ TEST_F(TopKLayerTest, ForwardV2K512) {
   constexpr uint32_t k = 512;
 
   TopKLayer layer;
-  ASSERT_TRUE(layer.Init(MakeInitParams(k, page_size), runtime_config_, context_, 0).OK());
+  ASSERT_TRUE(
+      layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0).OK());
 
   auto inputs = MakeRadixInputs(num_batches, seq_len, page_size);
 
@@ -270,7 +331,8 @@ TEST_F(TopKLayerTest, ForwardV2K1024) {
   constexpr uint32_t k = 1024;
 
   TopKLayer layer;
-  ASSERT_TRUE(layer.Init(MakeInitParams(k, page_size), runtime_config_, context_, 0).OK());
+  ASSERT_TRUE(
+      layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0).OK());
 
   auto inputs = MakeRadixInputs(num_batches, seq_len, page_size);
 
@@ -294,7 +356,8 @@ TEST_F(TopKLayerTest, ForwardK2048FallbackRadix) {
   constexpr uint32_t k = 2048;
 
   TopKLayer layer;
-  ASSERT_TRUE(layer.Init(MakeInitParams(k, page_size), runtime_config_, context_, 0).OK());
+  ASSERT_TRUE(
+      layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0).OK());
 
   // Radix path only needs [0..3] (no workspace/metadata)
   auto inputs = MakeRadixInputs(num_batches, seq_len, page_size);
@@ -351,7 +414,9 @@ TEST_F(TopKLayerTest, RadixVsV2ConsistencyK512) {
 
   // --- Radix path (force via SetUseV2(false)) ---
   TopKLayer radix_layer;
-  ASSERT_TRUE(radix_layer.Init(MakeInitParams(k, page_size), runtime_config_, context_, 0).OK());
+  ASSERT_TRUE(
+      radix_layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0)
+          .OK());
   radix_layer.SetUseV2(false);
 
   Tensor radix_output = MakeDeviceTensor(TYPE_INT32, {num_batches, k});
@@ -359,7 +424,8 @@ TEST_F(TopKLayerTest, RadixVsV2ConsistencyK512) {
 
   // --- V2 path (default use_v2_=true) ---
   TopKLayer v2_layer;
-  ASSERT_TRUE(v2_layer.Init(MakeInitParams(k, page_size), runtime_config_, context_, 0).OK());
+  ASSERT_TRUE(
+      v2_layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0).OK());
 
   Tensor v2_output = MakeDeviceTensor(TYPE_INT32, {num_batches, k});
   const int64_t ws_stride = static_cast<int64_t>(inputs[4].shape[1]) * sizeof(int32_t);
@@ -379,6 +445,33 @@ TEST_F(TopKLayerTest, RadixVsV2ConsistencyK512) {
   for (uint32_t i = 0; i < k; ++i) {
     EXPECT_EQ(radix_res[i], v2_res[i]) << "Mismatch at index " << i;
   }
+}
+
+// ===========================================================================
+// KPool path test (ForwardKPool, smoke test)
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// k=2048 / pool_size=4 (the DSA indexer configuration), decode path.
+// Long rows (> 512 groups) exercise the radix top-K, short rows the direct
+// path, and multiple works share batches via bid / extend_len.
+// ---------------------------------------------------------------------------
+TEST_F(TopKLayerTest, ForwardKPoolK2048Pool4) {
+#ifndef ENABLE_CUDA
+  GTEST_SKIP();
+#endif
+  constexpr uint32_t k = 2048;
+  constexpr uint32_t pool_size = 4;
+
+  TopKLayer layer;
+  ASSERT_TRUE(layer.Init(MakeInitParams(k, pool_size, /*block_size=*/16u), runtime_config_, context_, 0).OK());
+
+  auto inputs = MakeKPoolInputs(/*lengths=*/{600, 8, 513, 40}, pool_size, /*num_batches=*/2);
+
+  Tensor output = MakeDeviceTensor(TYPE_INT32, {inputs[0].shape[0], k + pool_size - 1});
+  EXPECT_TRUE(layer.ForwardKPool(&inputs[0], &inputs[1], &inputs[2], &inputs[3], &output).OK());
+  CUDA_CHECK(cudaStreamSynchronize(context_->device->GetPrimaryComputeStream().Get()));
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 }
 
 }  // namespace ksana_llm

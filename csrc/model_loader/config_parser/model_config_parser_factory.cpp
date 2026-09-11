@@ -10,9 +10,10 @@
 #include "models/deepseek_v3/deepseek_v3_config_parser.h"
 #include "models/deepseek_v4/deepseek_v4_config_parser.h"
 #include "models/glm4_moe/glm4_moe_config_parser.h"
+#include "models/glm5_next/glm5_next_config_parser.h"
 #include "models/gpt_moe/gpt_moe_config_parser.h"
-#include "models/hy_v3/hy_v3_config_parser.h"
 #include "models/hunyuan_turbo/hunyuan_turbo_config_parser.h"
+#include "models/hy_v3/hy_v3_config_parser.h"
 #include "models/internlm2/new_internlm2_config_parser.h"
 #include "models/internlmxcomposer2/new_internlmxcomposer2_config_parser.h"
 #include "models/kimi_k3/kimi_k3_config_parser.h"
@@ -21,9 +22,9 @@
 #include "models/mixtral/mixtral_config_parser.h"
 #include "models/qwen/qwen_config_parser.h"
 #include "models/qwen2_moe/new_qwen2_moe_config_parser.h"
-#include "models/qwen3_moe/qwen3_moe_config_parser.h"
 #include "models/qwen3_5/qwen3_5_config_parser.h"
 #include "models/qwen3_5_moe/qwen3_5_moe_config_parser.h"
+#include "models/qwen3_moe/qwen3_moe_config_parser.h"
 #include "utils/string_utils.h"
 
 namespace ksana_llm {
@@ -49,6 +50,10 @@ Status ModelConfigParserFactory::CreateModelConfigParser(ModelArchitecture model
     }
     case ModelArchitecture::ARCH_KIMI_LINEAR: {
       model_config_parser = std::make_shared<KimiLinearConfigParser>();
+      break;
+    }
+    case ModelArchitecture::ARCH_GLM5_NEXT: {
+      model_config_parser = std::make_shared<Glm5NextConfigParser>();
       break;
     }
     case ModelArchitecture::ARCH_QWEN: {

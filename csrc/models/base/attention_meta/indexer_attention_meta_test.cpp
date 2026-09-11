@@ -85,9 +85,11 @@ class IndexerAttentionMetaTest : public testing::Test {
     // Pre-allocate device backing tensors at full capacity.
     indexer_shared_.cu_seq_len_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
     indexer_shared_.cu_seq_len_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+    indexer_shared_.cu_seq_len_k_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+    indexer_shared_.cu_seq_len_k_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
     indexer_shared_.batch_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
-    indexer_shared_.expanded_seq_len_tensor =
-        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size, GetDecodeTokenNumThreshold()});
+    indexer_shared_.compressed_seq_len_offset_tensor =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1});
     // Reset all write-offset cursors to zero (shape[0] tracks how many elements are in use).
     ResetSharedOffsets();
   }
@@ -95,8 +97,10 @@ class IndexerAttentionMetaTest : public testing::Test {
   void ResetSharedOffsets() {
     indexer_shared_.cu_seq_len_start_tensor.shape = {0};
     indexer_shared_.cu_seq_len_end_tensor.shape = {0};
+    indexer_shared_.cu_seq_len_k_start_tensor.shape = {0};
+    indexer_shared_.cu_seq_len_k_end_tensor.shape = {0};
     indexer_shared_.batch_indices_tensor.shape = {0};
-    indexer_shared_.expanded_seq_len_tensor.shape = {0};
+    indexer_shared_.compressed_seq_len_offset_tensor.shape = {0};
     indexer_shared_.dp_context_tokens = 0;
     indexer_shared_.dp_decode_tokens = 0;
   }
@@ -307,6 +311,105 @@ TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Flash_WithChunking) {
   }
 }
 
+// ── cu_seq_len_k (GEMM-facing chunk-relative KV ranges) ────────────────────────
+
+TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Flash_MultiReqsSameChunk) {
+  ResetSharedOffsets();
+  BuildFlashInput(/*extend_lens=*/{5, 3}, /*prefix_lens=*/{0, 0});
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+
+  const auto& start = indexer_meta_.cu_seq_len_start_host;
+  const auto& end = indexer_meta_.cu_seq_len_end_host;
+  const auto& k_start = indexer_meta_.cu_seq_len_k_start_host;
+  const auto& k_end = indexer_meta_.cu_seq_len_k_end_host;
+  ASSERT_EQ(start.size(), 8u);
+  ASSERT_EQ(end.size(), 8u);
+  ASSERT_EQ(k_start.size(), 8u);
+  ASSERT_EQ(k_end.size(), 8u);
+  // topk-facing arrays keep the compacted [0, own_pos) semantics.
+  std::vector<int> expected_start = {0, 0, 0, 0, 0, 0, 0, 0};
+  std::vector<int> expected_end = {1, 2, 3, 4, 5, 1, 2, 3};
+  // GEMM-facing arrays: req0 occupies chunk-KV rows [0,5), req1 rows [5,8).
+  std::vector<int> expected_k_start = {0, 0, 0, 0, 0, 5, 5, 5};
+  std::vector<int> expected_k_end = {1, 2, 3, 4, 5, 6, 7, 8};
+  for (size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(start[i], expected_start[i]) << "start i=" << i;
+    EXPECT_EQ(end[i], expected_end[i]) << "end i=" << i;
+    EXPECT_EQ(k_start[i], expected_k_start[i]) << "k_start i=" << i;
+    EXPECT_EQ(k_end[i], expected_k_end[i]) << "k_end i=" << i;
+  }
+}
+
+TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Flash_ChunkSplitRestartsAtZero) {
+  // Each chunk re-gathers the KV starting at its first request's compressed
+  // offset → k_start stays 0 when every chunk holds exactly one request.
+  runtime_config_.max_chunked_kv_tokens = 10;
+  InitIndexerShared(/*compress_ratio=*/1, runtime_config_);
+  ResetSharedOffsets();
+  // req0: extend=3, prefix=0. req1: extend=2, prefix=8 → split into 2 chunks.
+  BuildFlashInput(/*extend_lens=*/{3, 2}, /*prefix_lens=*/{0, 8});
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+
+  const auto& k_start = indexer_meta_.cu_seq_len_k_start_host;
+  const auto& k_end = indexer_meta_.cu_seq_len_k_end_host;
+  ASSERT_EQ(k_start.size(), 5u);
+  ASSERT_EQ(k_end.size(), 5u);
+  for (size_t i = 0; i < 5; ++i) {
+    EXPECT_EQ(k_start[i], 0) << "k_start i=" << i;
+  }
+  // req1 (prefix=8): k_end = k_start + (prefix + i) = {9, 10}.
+  EXPECT_EQ(k_end[3], 9);
+  EXPECT_EQ(k_end[4], 10);
+}
+
+TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Flash_ReqSpanningChunks) {
+  // A single request split across chunks by the Q-token limit: every chunk
+  // re-gathers the request's full KV from its own compressed offset, so the
+  // chunk-relative start is 0 in both chunks.
+  runtime_config_.max_step_token_num = 64;
+  runtime_config_.max_seq_len = 256;
+  runtime_config_.max_chunked_kv_tokens = 100;
+  InitIndexerShared(/*compress_ratio=*/1, runtime_config_);
+  indexer_shared_.max_chunked_q_tokens = 12;  // force Q-limit split on 20-token request
+  ResetSharedOffsets();
+  BuildFlashInput(/*extend_lens=*/{20}, /*prefix_lens=*/{0});
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+
+  const auto& k_start = indexer_meta_.cu_seq_len_k_start_host;
+  const auto& k_end = indexer_meta_.cu_seq_len_k_end_host;
+  ASSERT_EQ(k_start.size(), 20u);
+  ASSERT_EQ(k_end.size(), 20u);
+  for (size_t i = 0; i < 20; ++i) {
+    EXPECT_EQ(k_start[i], 0) << "k_start i=" << i;
+  }
+  EXPECT_EQ(k_end[0], 1);
+  EXPECT_EQ(k_end[11], 12);
+  EXPECT_EQ(k_end[19], 20);
+}
+
+TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Flash_CompressRatio4MultiReqs) {
+  // compress_ratio=4 (kpool/C4): the chunk-relative offset is measured in
+  // compressed (pooled) entries.
+  InitIndexerShared(/*compress_ratio=*/4, runtime_config_);
+  ResetSharedOffsets();
+  // req0: 16 tokens → 4 pools; req1: 8 tokens → 2 pools. Single chunk.
+  BuildFlashInput(/*extend_lens=*/{16, 8}, /*prefix_lens=*/{0, 0});
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+
+  const auto& k_start = indexer_meta_.cu_seq_len_k_start_host;
+  const auto& k_end = indexer_meta_.cu_seq_len_k_end_host;
+  ASSERT_EQ(k_start.size(), 24u);
+  ASSERT_EQ(k_end.size(), 24u);
+  // req0 rows [0,4); req1 rows [4,6).
+  EXPECT_EQ(k_start[0], 0);
+  EXPECT_EQ(k_start[15], 0);
+  EXPECT_EQ(k_start[16], 4);
+  EXPECT_EQ(k_start[23], 4);
+  // req0 last token (i=16): k_end = 4; req1 last token (i=8): k_end = 4 + 2.
+  EXPECT_EQ(k_end[15], 4);
+  EXPECT_EQ(k_end[23], 6);
+}
+
 // ── PrepareCuSeqLen paged path (exercised via PreparePagedIndexer) ─────────────
 
 TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Paged) {
@@ -340,6 +443,69 @@ TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Paged) {
     EXPECT_EQ(end[i], expected_end[i]) << "end i=" << i;
   }
   EXPECT_EQ(indexer_shared_.dp_decode_tokens, 4u);
+}
+
+// ── PrepareCompressedSeqLenOffset (exercised via PrepareFlashIndexer) ──────────
+
+TEST_F(IndexerAttentionMetaTest, PrepareCompressedSeqLenOffset_CompressRatioOne) {
+  // compress_ratio=1: compressed cumsum equals the raw cumsum.
+  BuildFlashInput(/*extend_lens=*/{5, 3}, /*prefix_lens=*/{0, 0});
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+
+  const auto& off = indexer_meta_.compressed_seq_len_offset_host;
+  ASSERT_EQ(off.size(), 3u);
+  EXPECT_EQ(off[0], 0u);
+  EXPECT_EQ(off[1], 5u);
+  EXPECT_EQ(off[2], 8u);
+}
+
+TEST_F(IndexerAttentionMetaTest, PrepareCompressedSeqLenOffset_NonDivisibleNoCarry) {
+  // compress_ratio=4, lens {13, 7}: per-request floors {3, 1} → {0, 3, 4}.
+  // Dividing the raw cumsum instead would give floor(20/4) = 5, inventing a
+  // phantom pool for req 1.
+  InitIndexerShared(/*compress_ratio=*/4, runtime_config_);
+  BuildFlashInput(/*extend_lens=*/{13, 7}, /*prefix_lens=*/{0, 0});
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+
+  const auto& off = indexer_meta_.compressed_seq_len_offset_host;
+  ASSERT_EQ(off.size(), 3u);
+  EXPECT_EQ(off[0], 0u);
+  EXPECT_EQ(off[1], 3u);
+  EXPECT_EQ(off[2], 4u);
+}
+
+TEST_F(IndexerAttentionMetaTest, PrepareCompressedSeqLenOffset_NonDivisibleCarry) {
+  // compress_ratio=4, lens {5, 3}: per-request floors {1, 0} → {0, 1, 1}.
+  // Dividing the raw cumsum instead would give floor(8/4) = 2, stealing an
+  // entry from req 0's successor: req 1 has no complete pool and must claim
+  // zero entries.
+  InitIndexerShared(/*compress_ratio=*/4, runtime_config_);
+  BuildFlashInput(/*extend_lens=*/{5, 3}, /*prefix_lens=*/{0, 0});
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+
+  const auto& off = indexer_meta_.compressed_seq_len_offset_host;
+  ASSERT_EQ(off.size(), 3u);
+  EXPECT_EQ(off[0], 0u);
+  EXPECT_EQ(off[1], 1u);
+  EXPECT_EQ(off[2], 1u);
+}
+
+TEST_F(IndexerAttentionMetaTest, PrepareCompressedSeqLenOffset_WithPrefix) {
+  // compress_ratio=4, lens {9, 17} (prefix {6, 5}): floors {2, 4} → {0, 2, 6}.
+  InitIndexerShared(/*compress_ratio=*/4, runtime_config_);
+  BuildFlashInput(/*extend_lens=*/{3, 12}, /*prefix_lens=*/{6, 5});
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+
+  const auto& off = indexer_meta_.compressed_seq_len_offset_host;
+  ASSERT_EQ(off.size(), 3u);
+  EXPECT_EQ(off[0], 0u);
+  EXPECT_EQ(off[1], 2u);
+  EXPECT_EQ(off[2], 6u);
+  // Chunk KV ranges and the compressed cumsum must live in the same global
+  // entry space: the last chunk end equals the final cumsum entry.
+  const int* kv_ranges = indexer_shared_.chunk_kv_token_ranges_host.GetPtr<int>();
+  const size_t num_chunks = indexer_shared_.chunk_kv_token_ranges_host.shape[0] / 2;
+  EXPECT_EQ(static_cast<size_t>(kv_ranges[2 * (num_chunks - 1) + 1]), off.back());
 }
 
 }  // namespace ksana_llm

@@ -14,16 +14,21 @@ namespace ksana_llm {
 // All tensor fields are views sliced from IndexerSharedAttentionMeta backing tensors.
 struct IndexerAttentionMeta {
   // ── Tensor views (sliced from IndexerSharedAttentionMeta) ────────────────
-  Tensor cu_seq_len_start_tensor;  // view
-  Tensor cu_seq_len_end_tensor;    // view
-  Tensor batch_indices_tensor;     // view
-  Tensor expanded_seq_len_tensor;  // view
+  Tensor cu_seq_len_start_tensor;           // view
+  Tensor cu_seq_len_end_tensor;             // view
+  Tensor cu_seq_len_k_start_tensor;         // view
+  Tensor cu_seq_len_k_end_tensor;           // view
+  Tensor batch_indices_tensor;              // view
+  Tensor compressed_seq_len_offset_tensor;  // view
 
   // ── Host staging vectors (must outlive async H2D memcpy) ─────────────────
   std::vector<int> cu_seq_len_start_host;
   std::vector<int> cu_seq_len_end_host;
+  std::vector<int> cu_seq_len_k_start_host;
+  std::vector<int> cu_seq_len_k_end_host;
   std::vector<int> batch_indices_host;
-  std::vector<int> expanded_seq_len_host;
+  // Cumulative compressed lengths: [i] = sum_{j<i} floor(seq_len_j / compress_ratio).
+  std::vector<size_t> compressed_seq_len_offset_host;
 
   size_t total_dp_input_ids_len = 0;
 
@@ -36,8 +41,10 @@ struct IndexerAttentionMeta {
   virtual void Reset() {
     cu_seq_len_start_host.clear();
     cu_seq_len_end_host.clear();
+    cu_seq_len_k_start_host.clear();
+    cu_seq_len_k_end_host.clear();
     batch_indices_host.clear();
-    expanded_seq_len_host.clear();
+    compressed_seq_len_offset_host.clear();
     total_dp_input_ids_len = 0;
     max_compressed_seq_len = 0;
     chunk_max_compressed_seq_lens.clear();

@@ -14,6 +14,7 @@
 #include "cache_manager/cache_layout/dsa_cache_layout.h"
 #include "cache_manager/cache_layout/mha_cache_layout.h"
 #include "cache_manager/cache_layout/mla_cache_layout.h"
+#include "configure/model_structures.h"
 #include "configure/schedule_config_parser.h"
 #include "device/device_types.h"
 #include "models/deepseek_v3/deepseek_v3_config.h"
@@ -223,6 +224,50 @@ TEST_F(DsaCacheLayoutTest, GetActiveKvCacheTypesReturnsIndexerAndAttention) {
   EXPECT_EQ(types[1], "attention");
 }
 
+// Hybrid model with interleaved KDA (non-full) layers: kda_layers={1,3} is
+// 1-based, so layers 0 and 2 are non-full while layers 1 and 3 are full DSA.
+TEST_F(DsaCacheLayoutTest, NonFullLayersGetZeroSizeLayout) {
+  const uint32_t num_layer = 4;
+  const uint32_t kv_lora_rank = 512;
+  const uint32_t qk_rope_head_dim = 64;
+  const uint32_t index_head_dim = 256;
+  const size_t block_token_num = 16;
+  constexpr size_t QUANT_BLOCK_SIZE = 128;
+
+  KimiLinearAttnConfig kimi_linear;
+  kimi_linear.kda_layers = {1, 3};
+  auto model_cfg = MakeDsaModelConfig(num_layer, kv_lora_rank, qk_rope_head_dim, index_head_dim);
+  model_cfg->kimi_linear = &kimi_linear;
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
+
+  DsaBlockCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  const size_t indexer_per_layer =
+      (index_head_dim * GetTypeSize(TYPE_FP8_E4M3) + index_head_dim / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32)) *
+      block_token_num;
+  const size_t attn_per_layer = (kv_lora_rank + qk_rope_head_dim) * GetTypeSize(TYPE_FP16) * block_token_num;
+  const size_t per_layer = indexer_per_layer + attn_per_layer;
+
+  // Non-full layers: all indexer/attention offsets are zero, no space consumed.
+  for (const int32_t layer : {0, 2}) {
+    auto idx = layout.GetKvCacheLayerOffsets(layer, "indexer");
+    auto attn = layout.GetKvCacheLayerOffsets(layer, "attention");
+    EXPECT_EQ(idx.k_offset, 0u) << "layer " << layer;
+    EXPECT_EQ(idx.v_offset, 0u) << "layer " << layer;
+    EXPECT_EQ(attn.k_offset, 0u) << "layer " << layer;
+    EXPECT_EQ(attn.v_offset, 0u) << "layer " << layer;
+  }
+
+  // Full layers are packed contiguously after skipping non-full ones.
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(1, "indexer").k_offset, 0u);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(1, "attention").k_offset, indexer_per_layer);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(3, "indexer").k_offset, per_layer);
+
+  // Only the two full layers contribute to the block size.
+  EXPECT_EQ(layout.GetBlockCacheSize(), 2u * per_layer);
+}
+
 TEST_F(DsaCacheLayoutTest, OutOfRangeLayerIndexThrows) {
   const uint32_t num_layer = 2;
   auto model_cfg = MakeDsaModelConfig(num_layer, 512, 64, 256);
@@ -261,6 +306,45 @@ TEST_F(DsaCacheLayoutTest, LayerOffsetsAreContiguous) {
     EXPECT_EQ(idx_offsets.k_offset, static_cast<size_t>(i) * per_layer)
         << "Layer " << i << " indexer k_offset should be i * per_layer";
   }
+}
+
+// ============================================================
+// MlaBlockCacheLayout tests
+// ============================================================
+
+class MlaCacheLayoutTest : public ::testing::Test {};
+
+// Hybrid model with interleaved KDA (non-full) layers: kda_layers={1,3} is
+// 1-based, so layers 0 and 2 are non-full while layers 1 and 3 are full MLA.
+TEST_F(MlaCacheLayoutTest, NonFullLayersGetZeroSizeLayout) {
+  const uint32_t num_layer = 4;
+  const uint32_t kv_lora_rank = 512;
+  const uint32_t qk_rope_head_dim = 64;
+  const size_t block_token_num = 16;
+
+  KimiLinearAttnConfig kimi_linear;
+  kimi_linear.kda_layers = {1, 3};
+  auto model_cfg = MakeMlaModelConfig(num_layer, kv_lora_rank, qk_rope_head_dim);
+  model_cfg->kimi_linear = &kimi_linear;
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
+
+  MlaBlockCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+  const size_t per_layer = (kv_lora_rank + qk_rope_head_dim) * GetTypeSize(TYPE_FP16) * block_token_num;
+
+  // Non-full layers: zero offsets, no space consumed.
+  for (const int32_t layer : {0, 2}) {
+    auto offsets = layout.GetKvCacheLayerOffsets(layer, "attention");
+    EXPECT_EQ(offsets.k_offset, 0u) << "layer " << layer;
+    EXPECT_EQ(offsets.v_offset, 0u) << "layer " << layer;
+  }
+
+  // Full layers are packed contiguously after skipping non-full ones.
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(1, "attention").k_offset, 0u);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(3, "attention").k_offset, per_layer);
+
+  // Only the two full layers contribute to the block size.
+  EXPECT_EQ(layout.GetBlockCacheSize(), 2u * per_layer);
 }
 
 // ============================================================

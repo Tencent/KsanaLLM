@@ -562,6 +562,19 @@ Status DeepSeekV3WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
       continue;
     }
 
+    // Hyper-connection weights: the mhc consumers (Tf32HcPreNormGemm and the
+    // tilelang mhc kernels) require fp32 storage. Keep them fp32 instead of
+    // casting to the model weight dtype (bf16).
+    if (weight_name.find(".hc_attn_") != std::string::npos || weight_name.find(".hc_ffn_") != std::string::npos ||
+        weight_name.find(".hc_head_") != std::string::npos) {
+      if (weight_tensor.dtype != TYPE_FP32) {
+        KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [PostProcess] cast hc weight {} from {} to {}", dev_rank,
+                                      weight_name, weight_tensor.dtype, TYPE_FP32);
+        CastDeviceTensorType(weight_tensor, TYPE_FP32, dev_rank);
+      }
+      continue;
+    }
+
     if (weight_tensor.dtype != deepseek_v3_config->weight_data_type) {
       KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [PostProcess] cast {} from {} to {}", dev_rank, weight_name,
                                     weight_tensor.dtype, deepseek_v3_config->weight_data_type);
@@ -691,7 +704,9 @@ void DeepSeekV3WeightLoader::LoadMlaKvBProj(const std::string& file_weight_name,
                     file_weight_name, kv_lora_rank, qk_rope_head_dim));
   }
 
-  if (!deepseek_v3_config->quant_config.is_fp8_blockwise) {
+  if (const bool is_kv_b_quantized =
+          deepseek_v3_config->quant_config.is_fp8_blockwise && host_weight_tensor.dtype == DataType::TYPE_FP8_E4M3;
+      !is_kv_b_quantized) {
     // For kv_b_nope_proj weight load
     std::string kv_b_nope_name =
         file_weight_name.substr(0, file_weight_name.find_first_of('_')) + "_attn.kv_b_nope_proj.weight";
@@ -1049,7 +1064,9 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
               file_weight_name, host_weight_tensor.shape[0], qk_nope_head_dim, qk_rope_head_dim));
         }
 
-        if (!deepseek_v3_config->quant_config.is_fp8_blockwise) {
+        if (const bool is_q_b_quantized = deepseek_v3_config->quant_config.is_fp8_blockwise &&
+                                          host_weight_tensor.dtype == DataType::TYPE_FP8_E4M3;
+            !is_q_b_quantized) {
           std::vector<size_t> q_b_nope_rope_shape = {
               static_cast<size_t>(DivRoundUp(head_num * (qk_nope_head_dim + qk_rope_head_dim), attn_tp_size)),
               host_weight_tensor.shape[1]};
@@ -1166,9 +1183,11 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
         size_t split_size =
             runtime_config_.enable_o_proj_out_of_dp ? deepseek_v3_config->tensor_para_size : attn_tp_size;
         Tensor dev_tensor;
-        bool is_this_weight_quant = deepseek_v3_config->quant != nullptr && !deepseek_v3_config->is_compressed_tensors;
+        const bool is_o_proj_quantized =
+            !(host_weight_tensor.dtype == DataType::TYPE_FP32 || host_weight_tensor.dtype == DataType::TYPE_FP16 ||
+              host_weight_tensor.dtype == DataType::TYPE_BF16);
         weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, split_size,
-                                         is_this_weight_quant || fc_use_transb_layout_);
+                                         is_o_proj_quantized || fc_use_transb_layout_);
 
         device_model_weights[file_weight_name] = dev_tensor;
         KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [MLA o_proj] stored: {}, shape: {}, dtype: {}", dev_rank,
@@ -1245,6 +1264,15 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
                                  nullptr, &(context_->device->GetMemoryManageStream()));
       MemcpyAsync(dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>(), host_weight_tensor.GetTotalBytes(),
                   MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+
+      const bool is_indexer_proj_weight = file_weight_name.find("self_attn.indexer.wk") != std::string::npos ||
+                                          file_weight_name.find("self_attn.indexer.wq_b") != std::string::npos;
+      const bool is_indexer_proj_quantized =
+          !(host_weight_tensor.dtype == DataType::TYPE_FP32 || host_weight_tensor.dtype == DataType::TYPE_FP16 ||
+            host_weight_tensor.dtype == DataType::TYPE_BF16);
+      if (is_indexer_proj_weight && !is_indexer_proj_quantized && !fc_use_transb_layout_) {
+        weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
+      }
 
       device_model_weights[file_weight_name] = dev_tensor;
       KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [norm/bias/indexer] stored: {}, shape: {}, dtype: {}", dev_rank,

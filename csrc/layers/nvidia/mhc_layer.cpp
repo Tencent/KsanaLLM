@@ -4,6 +4,7 @@
 
 #include "layers/mhc_layer.h"
 
+#include "csrc/kernels/nvidia/dspark/dspark.h"
 #include "csrc/kernels/nvidia/expand/expand.h"
 #include "csrc/kernels/nvidia/mhc/mhc_kernel.h"
 #include "csrc/utils/nvidia/cuda_utils.h"
@@ -133,22 +134,33 @@ template <typename T>
 Status MhcLayer::FinalForwardT(const Tensor& hidden, const Tensor& fn_w, const Tensor& scale_w, const Tensor& base_w,
                                Tensor& out, Tensor& mix_h, Tensor& norm_buf) {
   KLLM_CHECK(hidden.shape.size() == 2);
-  KLLM_CHECK(fn_w.shape.size() == 2);
-  KLLM_CHECK(hidden.shape[1] == fn_w.shape[1]);
-  KLLM_CHECK(fn_w.shape[0] == 2 * hc_mult_);
 
   const size_t token_num = hidden.shape[0];
-  const size_t num_splits = GetMhcPreNumSplits(token_num, hidden.shape[1]);
-  mix_h.shape = {num_splits, token_num, fn_w.shape[0]};
-  norm_buf.shape = {num_splits, token_num};
-  auto wrapper = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();
-  wrapper->Tf32HcPreNormGemm(hidden, fn_w, mix_h, norm_buf, num_splits, rank_,
-                             context_->device->GetPrimaryComputeStream().Get());
 
-  Singleton<TritonWrapper>::GetInstance()->InvokeMhcHeadBigFuseKernel<T>(
-      mix_h.GetPtr<void>(), norm_buf.GetPtr<void>(), scale_w.GetPtr<void>(), base_w.GetPtr<void>(),
-      hidden.GetPtr<void>(), out.GetPtr<void>(), token_num, hidden_dim_, rms_norm_eps_, hc_eps_, num_splits, hc_mult_,
-      context_->device->GetPrimaryComputeStream().Get());
+  if (fn_w.shape.empty()) {
+    // Models without hc_head weights (e.g. GLM5-next) squeeze the expanded
+    // hidden states by averaging over the hc axis:
+    //   out = hidden.unflatten(-1, (hc_mult, hidden_dim)).mean(dim=-2)
+    KLLM_CHECK(hidden.shape[1] == hc_mult_ * hidden_dim_);
+    llm_kernels::nvidia::InvokeDSparkCaptureMeanReduce<__nv_bfloat16>(
+        out.GetPtr<void>(), hidden.GetPtr<void>(), token_num, hc_mult_, hidden_dim_,
+        static_cast<int64_t>(hidden_dim_) * sizeof(__nv_bfloat16), context_->device->GetPrimaryComputeStream().Get());
+  } else {
+    KLLM_CHECK(fn_w.shape.size() == 2);
+    KLLM_CHECK(hidden.shape[1] == fn_w.shape[1]);
+    KLLM_CHECK(fn_w.shape[0] == 2 * hc_mult_);
+    const size_t num_splits = GetMhcPreNumSplits(token_num, hidden.shape[1]);
+    mix_h.shape = {num_splits, token_num, fn_w.shape[0]};
+    norm_buf.shape = {num_splits, token_num};
+    auto wrapper = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();
+    wrapper->Tf32HcPreNormGemm(hidden, fn_w, mix_h, norm_buf, num_splits, rank_,
+                               context_->device->GetPrimaryComputeStream().Get());
+
+    Singleton<TritonWrapper>::GetInstance()->InvokeMhcHeadBigFuseKernel<T>(
+        mix_h.GetPtr<void>(), norm_buf.GetPtr<void>(), scale_w.GetPtr<void>(), base_w.GetPtr<void>(),
+        hidden.GetPtr<void>(), out.GetPtr<void>(), token_num, hidden_dim_, rms_norm_eps_, hc_eps_, num_splits, hc_mult_,
+        context_->device->GetPrimaryComputeStream().Get());
+  }
 
   out.shape = {token_num, hidden_dim_};
   out.dtype = hidden.dtype;

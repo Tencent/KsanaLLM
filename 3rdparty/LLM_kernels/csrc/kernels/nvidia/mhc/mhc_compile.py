@@ -83,7 +83,7 @@ def build_mhc_pre_big_fuse(output_dir):
     def get_input_configs():
         iter_params = dict(
             hidden_size=[4096, 7168],
-            rms_eps=[1e-06],
+            rms_eps=[1e-06, 1e-05],
             mhc_pre_eps=[1e-06],
             mhc_sinkhorn_eps=[1e-06],
             mhc_post_mult_value=[2.0],
@@ -172,7 +172,7 @@ def build_mhc_pre_big_fuse_with_norm(output_dir):
     def get_input_configs():
         iter_params = dict(
             hidden_size=[4096, 7168],
-            rms_eps=[1e-06],
+            rms_eps=[1e-06, 1e-05],
             mhc_pre_eps=[1e-06],
             mhc_sinkhorn_eps=[1e-06],
             mhc_post_mult_value=[2.0],
@@ -247,7 +247,7 @@ def build_mhc_head_big_fuse(output_dir):
     def get_input_configs():
         iter_params = dict(
             hidden_size=[4096, 7168],
-            rms_eps=[1e-06],
+            rms_eps=[1e-06, 1e-05],
             mhc_pre_eps=[1e-06],
             n_splits=[1,2,16,32,64],
             mhc_mult=[4],

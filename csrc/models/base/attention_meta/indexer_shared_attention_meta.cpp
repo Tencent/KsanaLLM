@@ -14,7 +14,7 @@ void IndexerSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int r
   if (base_cfg->dsa == nullptr) {
     return;
   }
-  InitCore(runtime_config, rank, /*compress_ratio_val=*/1);
+  InitCore(runtime_config, rank, /*compress_ratio_val=*/static_cast<int>(base_cfg->dsa->index_kpool));
 }
 
 void IndexerSharedAttentionMeta::InitCore(const RuntimeConfig& runtime_config, int rank, int compress_ratio_val) {
@@ -33,10 +33,10 @@ void IndexerSharedAttentionMeta::InitCore(const RuntimeConfig& runtime_config, i
 
   cu_seq_len_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   cu_seq_len_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  cu_seq_len_k_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  cu_seq_len_k_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   batch_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
-  // Always allocate: q_seq_len > 1 can occur regardless of GetDecodeTokenNumThreshold().
-  expanded_seq_len_tensor =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size, GetDecodeTokenNumThreshold()});
+  compressed_seq_len_offset_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1});
 }
 
 }  // namespace ksana_llm

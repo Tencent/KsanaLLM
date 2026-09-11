@@ -122,12 +122,11 @@ struct FusedGatherCacheParam {
   void* __restrict__ k_scale;                 // output: [total_tokens] Float
   const void* __restrict__ cache;             // paged cache blob
   const void* __restrict__ block_table;       // [batch_size, max_num_blocks_per_seq]
-  const size_t* __restrict__ seq_len_offset;  // [batch_size + 1] cumulative lengths (uncompressed)
+  const size_t* __restrict__ seq_len_offset;  // [batch_size + 1] cumulative compressed lengths
   uint32_t batch_size;
   uint32_t total_tokens;  // total compressed entries to gather
   int64_t page_stride;    // bytes between consecutive blocks
   int32_t max_num_blocks_per_seq;
-  int32_t compress_ratio;
   int32_t gather_offset;  // global compressed entry offset for this chunk
 };
 
@@ -137,7 +136,7 @@ __global__ void fused_gather_indexer_cache_kernel(const __grid_constant__ FusedG
 
   // Each warp handles one output entry (128 FP8 bytes + 1 float32 scale)
   const auto& [k_fp8, k_scale, cache, block_table, seq_len_offset, batch_size, total_tokens, page_stride,
-               max_num_blocks_per_seq, compress_ratio, gather_offset] = param;
+               max_num_blocks_per_seq, gather_offset] = param;
   const auto global_tid = blockIdx.x * blockDim.x + threadIdx.x;
   const auto global_wid = global_tid / 32;
   const auto lane_id = threadIdx.x % 32;
@@ -152,7 +151,7 @@ __global__ void fused_gather_indexer_cache_kernel(const __grid_constant__ FusedG
   // Determine which batch this entry belongs to via linear search on global entry.
   uint32_t batch_idx;
   for (batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
-    const IndicesT compressed_end = static_cast<IndicesT>(seq_len_offset[batch_idx + 1]) / compress_ratio;
+    const IndicesT compressed_end = static_cast<IndicesT>(seq_len_offset[batch_idx + 1]);
     if (global_entry < compressed_end) {
       break;
     }
@@ -160,7 +159,7 @@ __global__ void fused_gather_indexer_cache_kernel(const __grid_constant__ FusedG
   if (batch_idx >= batch_size) [[unlikely]]
     return;
 
-  const IndicesT compressed_start = static_cast<IndicesT>(seq_len_offset[batch_idx]) / compress_ratio;
+  const IndicesT compressed_start = static_cast<IndicesT>(seq_len_offset[batch_idx]);
   const IndicesT entry_offset_in_req = global_entry - compressed_start;
 
   // Map to physical page and offset within page
@@ -198,16 +197,16 @@ __global__ void fused_gather_indexer_cache_kernel(const __grid_constant__ FusedG
 //          k_scale [total_tokens] Float
 // Cache  : paged byte array; each page is 132 * page_size bytes.
 // block_table    : [batch_size, max_num_blocks_per_seq] IndicesT
-// seq_len_offset : [batch_size + 1] size_t
+// seq_len_offset : [batch_size + 1] size_t, cumulative COMPRESSED lengths.
 template <typename Float, typename IndicesT, uint32_t kPageBits>
 inline void fused_gather_indexer_cache(void* k_fp8, void* k_scale, const void* cache, const void* block_table,
                                        const size_t* seq_len_offset, uint32_t batch_size, uint32_t total_tokens,
-                                       int64_t page_stride, int32_t max_num_blocks_per_seq, int32_t compress_ratio,
-                                       int32_t gather_offset, cudaStream_t stream) {
-  const FusedGatherCacheParam params{k_fp8,          k_scale,        cache,
-                                     block_table,    seq_len_offset, batch_size,
-                                     total_tokens,   page_stride,    max_num_blocks_per_seq,
-                                     compress_ratio, gather_offset};
+                                       int64_t page_stride, int32_t max_num_blocks_per_seq, int32_t gather_offset,
+                                       cudaStream_t stream) {
+  const FusedGatherCacheParam params{k_fp8,        k_scale,        cache,
+                                     block_table,  seq_len_offset, batch_size,
+                                     total_tokens, page_stride,    max_num_blocks_per_seq,
+                                     gather_offset};
   constexpr uint32_t kBlockSize = 128;
   const uint32_t num_blocks = device::div_ceil(total_tokens * 32u, kBlockSize);
   constexpr auto kernel = fused_gather_indexer_cache_kernel<IndicesT, kPageBits, /*kUsePDL=*/true>;
@@ -222,7 +221,7 @@ inline void fused_gather_indexer_cache(void* k_fp8, void* k_scale, const void* c
                                                                       int64_t, cudaStream_t);                      \
   template void fused_gather_indexer_cache<Float, IndicesT, kPageBits>(void*, void*, const void*, const void*,     \
                                                                        const size_t*, uint32_t, uint32_t, int64_t, \
-                                                                       int32_t, int32_t, int32_t, cudaStream_t)
+                                                                       int32_t, int32_t, cudaStream_t)
 INSTANTIATE_STORE(__nv_bfloat16, int32_t, 1);
 INSTANTIATE_STORE(__nv_bfloat16, int32_t, 6);
 INSTANTIATE_STORE(__nv_bfloat16, int32_t, 8);

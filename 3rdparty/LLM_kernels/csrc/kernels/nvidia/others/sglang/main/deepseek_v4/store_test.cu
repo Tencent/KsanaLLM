@@ -58,43 +58,51 @@ class FusedGatherIndexerCacheTest : public NvidiaTestSuitBase {
     return static_cast<int64_t>(kHeadDim + kScaleBytes) * (1u << page_bits);
   }
 
-  // Builds sequential block_table and linear seq_len_offset for gather tests.
-  struct GatherSetup {
-    std::vector<size_t> seq_len_offset;
-    std::vector<int32_t> block_table;
-    int32_t max_num_blocks_per_seq;
-  };
+  // End-to-end correctness test: store -> gather -> verify.
+  //
+  // entries_per_batch holds the per-request COMPRESSED entry counts (may be
+  // non-uniform and non-divisible); seq_len_offset is their cumsum, matching the
+  // kernel's expected per-request compressed boundaries.
+  template <uint32_t kPageBits>
+  void TestStoreGatherRoundTrip(const std::vector<uint32_t>& entries_per_batch) {
+    constexpr uint32_t page_size = 1u << kPageBits;
+    const int64_t page_stride = PageStride(kPageBits);
+    const uint32_t batch_size = static_cast<uint32_t>(entries_per_batch.size());
+    uint32_t num_tokens = 0;
+    for (uint32_t e : entries_per_batch) num_tokens += e;
 
-  static GatherSetup BuildGatherSetup(uint32_t num_tokens, uint32_t batch_size, uint32_t page_size,
-                                      int32_t compress_ratio) {
-    GatherSetup s;
-    uint32_t tokens_per_batch = num_tokens / batch_size;
-    uint32_t blocks_per_batch = (tokens_per_batch + page_size - 1) / page_size;
-    s.max_num_blocks_per_seq = static_cast<int32_t>(blocks_per_batch);
-
-    // seq_len_offset is in uncompressed units
-    s.seq_len_offset.resize(batch_size + 1);
-    for (uint32_t b = 0; b <= batch_size; ++b) {
-      s.seq_len_offset[b] = static_cast<size_t>(b) * tokens_per_batch * compress_ratio;
+    // seq_len_offset: cumulative compressed lengths
+    std::vector<size_t> seq_len_offset(batch_size + 1, 0);
+    for (uint32_t b = 0; b < batch_size; ++b) {
+      seq_len_offset[b + 1] = seq_len_offset[b] + entries_per_batch[b];
     }
 
-    s.block_table.assign(batch_size * s.max_num_blocks_per_seq, -1);
+    // block_table: sequential physical blocks per batch, padded with -1
+    std::vector<int32_t> blocks_per_batch(batch_size);
+    int32_t max_num_blocks_per_seq = 0;
     for (uint32_t b = 0; b < batch_size; ++b) {
-      for (uint32_t blk = 0; blk < blocks_per_batch; ++blk) {
-        s.block_table[b * s.max_num_blocks_per_seq + blk] = static_cast<int32_t>(b * blocks_per_batch + blk);
+      blocks_per_batch[b] = static_cast<int32_t>((entries_per_batch[b] + page_size - 1) / page_size);
+      max_num_blocks_per_seq = std::max(max_num_blocks_per_seq, blocks_per_batch[b]);
+    }
+    std::vector<int32_t> block_table(batch_size * max_num_blocks_per_seq, -1);
+    int32_t next_block = 0;
+    for (uint32_t b = 0; b < batch_size; ++b) {
+      for (int32_t blk = 0; blk < blocks_per_batch[b]; ++blk) {
+        block_table[b * max_num_blocks_per_seq + blk] = next_block++;
       }
     }
-    return s;
-  }
+    const uint32_t num_pages = static_cast<uint32_t>(next_block);
 
-  // End-to-end correctness test: store -> gather -> verify.
-  template <uint32_t kPageBits>
-  void TestStoreGatherRoundTrip(uint32_t num_tokens, uint32_t batch_size, int32_t compress_ratio) {
-    ASSERT_EQ(num_tokens % batch_size, 0u) << "num_tokens must be divisible by batch_size";
-
-    constexpr uint32_t page_bits = kPageBits;
-    const uint32_t page_size = 1u << page_bits;
-    const int64_t page_stride = PageStride(page_bits);
+    // Store indices: global entry e (batch b, in-request offset o) ->
+    // physical slot block_table[b][o / page_size] * page_size + o % page_size.
+    std::vector<int32_t> store_indices(num_tokens);
+    for (uint32_t b = 0; b < batch_size; ++b) {
+      for (uint32_t o = 0; o < entries_per_batch[b]; ++o) {
+        const uint32_t e = static_cast<uint32_t>(seq_len_offset[b]) + o;
+        const int32_t phys = block_table[b * max_num_blocks_per_seq + o / page_size];
+        store_indices[e] = phys * static_cast<int32_t>(page_size) + static_cast<int32_t>(o % page_size);
+      }
+    }
 
     // Generate random bf16 input and its exact float representation
     std::mt19937 rng(12345u);
@@ -108,20 +116,13 @@ class FusedGatherIndexerCacheTest : public NvidiaTestSuitBase {
       in_f[i] = __bfloat162float(in_bf16[i]);
     }
 
-    // Sequential store indices (identity mapping)
-    uint32_t num_pages = (num_tokens + page_size - 1) / page_size;
-    std::vector<int32_t> store_indices(num_tokens);
-    std::iota(store_indices.begin(), store_indices.end(), 0);
-
-    auto setup = BuildGatherSetup(num_tokens, batch_size, page_size, compress_ratio);
-
     // Allocate device memory
     size_t cache_bytes = static_cast<size_t>(num_pages) * page_stride;
     BufferMeta d_input = CreateBuffer<__nv_bfloat16>(MEMORY_GPU, {in_elem});
     BufferMeta d_store_indices = CreateBuffer<int32_t>(MEMORY_GPU, {num_tokens});
     BufferMeta d_cache = CreateBuffer<uint8_t>(MEMORY_GPU, {cache_bytes});
-    BufferMeta d_block_table = CreateBuffer<int32_t>(MEMORY_GPU, {setup.block_table.size()});
-    BufferMeta d_seq_len_offset = CreateBuffer<size_t>(MEMORY_GPU, {setup.seq_len_offset.size()});
+    BufferMeta d_block_table = CreateBuffer<int32_t>(MEMORY_GPU, {block_table.size()});
+    BufferMeta d_seq_len_offset = CreateBuffer<size_t>(MEMORY_GPU, {seq_len_offset.size()});
     BufferMeta d_k_fp8 = CreateBuffer<uint8_t>(MEMORY_GPU, {static_cast<size_t>(num_tokens) * kHeadDim});
     BufferMeta d_k_scale = CreateBuffer<float>(MEMORY_GPU, {num_tokens});
 
@@ -129,10 +130,10 @@ class FusedGatherIndexerCacheTest : public NvidiaTestSuitBase {
         cudaMemcpy(d_input.data_ptr, in_bf16.data(), in_elem * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(d_store_indices.data_ptr, store_indices.data(), num_tokens * sizeof(int32_t),
                                        cudaMemcpyHostToDevice));
-    CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(d_block_table.data_ptr, setup.block_table.data(),
-                                       setup.block_table.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-    CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(d_seq_len_offset.data_ptr, setup.seq_len_offset.data(),
-                                       setup.seq_len_offset.size() * sizeof(size_t), cudaMemcpyHostToDevice));
+    CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(d_block_table.data_ptr, block_table.data(), block_table.size() * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice));
+    CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(d_seq_len_offset.data_ptr, seq_len_offset.data(),
+                                       seq_len_offset.size() * sizeof(size_t), cudaMemcpyHostToDevice));
 
     // Store
     fused_store_indexer_cache<__nv_bfloat16, int32_t, kPageBits>(
@@ -143,7 +144,7 @@ class FusedGatherIndexerCacheTest : public NvidiaTestSuitBase {
     fused_gather_indexer_cache<__nv_bfloat16, int32_t, kPageBits>(
         d_k_fp8.data_ptr, d_k_scale.data_ptr, d_cache.data_ptr, d_block_table.data_ptr,
         reinterpret_cast<size_t*>(d_seq_len_offset.data_ptr), batch_size, num_tokens, page_stride,
-        setup.max_num_blocks_per_seq, compress_ratio, /*gather_offset=*/0, stream);
+        max_num_blocks_per_seq, /*gather_offset=*/0, stream);
     CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
 
     // Verify against CPU reference
@@ -182,28 +183,24 @@ class FusedGatherIndexerCacheTest : public NvidiaTestSuitBase {
 // Correctness tests
 // ─────────────────────────────────────────────────────────────────────────────
 
-TEST_F(FusedGatherIndexerCacheTest, SingleBatchSinglePage) {
-  TestStoreGatherRoundTrip<6>(/*num_tokens=*/64, /*batch_size=*/1, /*compress_ratio=*/1);
+TEST_F(FusedGatherIndexerCacheTest, SingleBatchSinglePage) { TestStoreGatherRoundTrip<6>(/*entries_per_batch=*/{64}); }
+
+TEST_F(FusedGatherIndexerCacheTest, SingleBatchMultiPage) { TestStoreGatherRoundTrip<6>(/*entries_per_batch=*/{256}); }
+
+TEST_F(FusedGatherIndexerCacheTest, MultiBatch) { TestStoreGatherRoundTrip<6>(/*entries_per_batch=*/{64, 64, 64, 64}); }
+
+// Regression: per-request entry counts are non-divisible and batch 0 crosses a
+// page boundary. Boundaries must use per-request compressed cumsum
+// ({0, 65, 96, 113}); a floor(raw_cumsum / ratio) interpretation would drift
+// whenever remainders carry across requests.
+TEST_F(FusedGatherIndexerCacheTest, MultiBatchNonDivisibleBoundaries) {
+  TestStoreGatherRoundTrip<6>(/*entries_per_batch=*/{65, 31, 17});
 }
 
-TEST_F(FusedGatherIndexerCacheTest, SingleBatchMultiPage) {
-  TestStoreGatherRoundTrip<6>(/*num_tokens=*/256, /*batch_size=*/1, /*compress_ratio=*/1);
-}
-
-TEST_F(FusedGatherIndexerCacheTest, MultiBatch) {
-  TestStoreGatherRoundTrip<6>(/*num_tokens=*/256, /*batch_size=*/4, /*compress_ratio=*/1);
-}
-
-TEST_F(FusedGatherIndexerCacheTest, CompressRatio4) {
-  TestStoreGatherRoundTrip<6>(/*num_tokens=*/128, /*batch_size=*/2, /*compress_ratio=*/4);
-}
-
-TEST_F(FusedGatherIndexerCacheTest, PageBits1) {
-  TestStoreGatherRoundTrip<1>(/*num_tokens=*/4, /*batch_size=*/2, /*compress_ratio=*/1);
-}
+TEST_F(FusedGatherIndexerCacheTest, PageBits1) { TestStoreGatherRoundTrip<1>(/*entries_per_batch=*/{2, 2}); }
 
 TEST_F(FusedGatherIndexerCacheTest, LargeScale) {
-  TestStoreGatherRoundTrip<6>(/*num_tokens=*/2048, /*batch_size=*/8, /*compress_ratio=*/4);
+  TestStoreGatherRoundTrip<6>(/*entries_per_batch=*/{256, 256, 256, 256, 256, 256, 256, 256});
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -214,37 +211,48 @@ TEST_F(FusedGatherIndexerCacheTest, DISABLED_PerfTest) {
   constexpr uint32_t page_bits = 6;
   constexpr uint32_t page_size = 1u << page_bits;
   const int64_t page_stride = PageStride(page_bits);
-  constexpr int32_t compress_ratio = 4;
   constexpr uint32_t batch_size = 8;
 
   std::cout << "\n=== fused_gather_indexer_cache Performance ===\n";
-  std::cout << "HeadDim=" << kHeadDim << ", PageBits=" << page_bits << ", CompressRatio=" << compress_ratio
-            << ", BatchSize=" << batch_size << "\n\n";
+  std::cout << "HeadDim=" << kHeadDim << ", PageBits=" << page_bits << ", BatchSize=" << batch_size << "\n\n";
 
   for (uint32_t num_tokens : token_nums) {
     uint32_t tokens_per_batch = num_tokens / batch_size;
     uint32_t blocks_per_batch = (tokens_per_batch + page_size - 1) / page_size;
     uint32_t num_pages = blocks_per_batch * batch_size;
+    const int32_t max_num_blocks_per_seq = static_cast<int32_t>(blocks_per_batch);
 
-    auto setup = BuildGatherSetup(num_tokens, batch_size, page_size, compress_ratio);
+    // Compressed cumsum boundaries + sequential block table.
+    std::vector<size_t> seq_len_offset(batch_size + 1, 0);
+    for (uint32_t b = 0; b < batch_size; ++b) {
+      seq_len_offset[b + 1] = seq_len_offset[b] + tokens_per_batch;
+    }
 
     size_t cache_bytes = static_cast<size_t>(num_pages) * page_stride;
     BufferMeta d_cache = CreateBuffer<uint8_t>(MEMORY_GPU, {cache_bytes}, /*random=*/true);
-    BufferMeta d_block_table = CreateBuffer<int32_t>(MEMORY_GPU, {setup.block_table.size()});
-    BufferMeta d_seq_len_offset = CreateBuffer<size_t>(MEMORY_GPU, {setup.seq_len_offset.size()});
+    BufferMeta d_block_table = CreateBuffer<int32_t>(MEMORY_GPU, {batch_size * max_num_blocks_per_seq});
+    BufferMeta d_seq_len_offset = CreateBuffer<size_t>(MEMORY_GPU, {seq_len_offset.size()});
     BufferMeta d_k_fp8 = CreateBuffer<uint8_t>(MEMORY_GPU, {static_cast<size_t>(num_tokens) * kHeadDim});
     BufferMeta d_k_scale = CreateBuffer<float>(MEMORY_GPU, {num_tokens});
 
-    CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(d_block_table.data_ptr, setup.block_table.data(),
-                                       setup.block_table.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-    CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(d_seq_len_offset.data_ptr, setup.seq_len_offset.data(),
-                                       setup.seq_len_offset.size() * sizeof(size_t), cudaMemcpyHostToDevice));
+    std::vector<int32_t> block_table;
+    block_table.reserve(batch_size * max_num_blocks_per_seq);
+    for (uint32_t b = 0; b < batch_size; ++b) {
+      for (uint32_t blk = 0; blk < blocks_per_batch; ++blk) {
+        block_table.push_back(static_cast<int32_t>(b * blocks_per_batch + blk));
+      }
+    }
+
+    CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(d_block_table.data_ptr, block_table.data(), block_table.size() * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice));
+    CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(d_seq_len_offset.data_ptr, seq_len_offset.data(),
+                                       seq_len_offset.size() * sizeof(size_t), cudaMemcpyHostToDevice));
 
     auto cuda_run = [&]() {
       fused_gather_indexer_cache<__nv_bfloat16, int32_t, 6>(
           d_k_fp8.data_ptr, d_k_scale.data_ptr, d_cache.data_ptr, d_block_table.data_ptr,
           reinterpret_cast<size_t*>(d_seq_len_offset.data_ptr), batch_size, num_tokens, page_stride,
-          setup.max_num_blocks_per_seq, compress_ratio, /*gather_offset=*/0, stream);
+          max_num_blocks_per_seq, /*gather_offset=*/0, stream);
     };
     float elapsed_ms = MeasureCudaExecutionTime(cuda_run, stream, 10, 100);
 

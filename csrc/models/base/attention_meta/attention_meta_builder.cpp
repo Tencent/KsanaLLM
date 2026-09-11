@@ -44,7 +44,7 @@ void PrepareKVCacheBlocks(StandardAttentionMeta& meta, StandardSharedAttentionMe
   const int total_block_num = kv_cache_offset_host.back();
   const bool host_fill_all_layers =
 #ifdef ENABLE_CUDA
-      false;
+      config.model_config.use_linear_attn;
 #else
       true;  // ASCEND already fills all layers on host.
 #endif

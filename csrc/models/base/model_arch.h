@@ -53,6 +53,8 @@ enum class ModelArchitecture {
   ARCH_KIMI_K3,
   // Kimi Linear
   ARCH_KIMI_LINEAR,
+  // GLM-5-next
+  ARCH_GLM5_NEXT,
   // unknown
   ARCH_UNKNOWN,
 };

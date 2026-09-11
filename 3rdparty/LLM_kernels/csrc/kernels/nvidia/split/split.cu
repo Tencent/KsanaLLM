@@ -25,6 +25,10 @@ __device__ void SplitToMultiKernelImpl(const T* __restrict__ input, T** __restri
   }
   size_t col_end_id = col_start_id + for_range;
 
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
+
   size_t start_output_id = 0;
   size_t end_output_id = num_outputs - 1;
 
@@ -87,6 +91,11 @@ __global__ void SplitTo2Kernel(const T* __restrict__ input, T* __restrict__ outp
                                const int col_sep, int cols, int for_range) {
   size_t row_id = blockIdx.x;
   size_t col_start_id = threadIdx.x;
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
+
   for (size_t i = 0; i < for_range; i++) {
     size_t col_id = col_start_id + i * blockDim.x;
     if (col_id >= cols) {
@@ -104,20 +113,24 @@ __global__ void SplitTo2Kernel(const T* __restrict__ input, T* __restrict__ outp
 // for tall-and-skinny matrices (MxN where M >> N). In these cases, threads in SplitTo2Kernel with tid greater than the
 // number of columns remain idle.
 template <typename T>
-__global__ void SplitTo2KernelLinearized(const T* __restrict__ input, T* __restrict__ output_a, T* __restrict__ output_b,
-                                        const int col_sep, int cols, int rows) {
+__global__ void SplitTo2KernelLinearized(const T* __restrict__ input, T* __restrict__ output_a,
+                                         T* __restrict__ output_b, const int col_sep, int cols, int rows) {
   size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   size_t total_elements = static_cast<size_t>(rows) * cols;
-  
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
+
   for (size_t idx = tid; idx < total_elements; idx += blockDim.x * gridDim.x) {
     size_t row_id = idx / cols;
     size_t col_id = idx % cols;
-    
+
     T* output = (col_id < col_sep) ? output_a : output_b;
     size_t local_col_id = (col_id < col_sep) ? col_id : (col_id - col_sep);
     size_t output_cols = (col_id < col_sep) ? col_sep : (cols - col_sep);
     size_t output_idx = row_id * output_cols + local_col_id;
-    
+
     output[output_idx] = input[idx];
   }
 }
@@ -163,35 +176,42 @@ void InvokeSplit(const T* __restrict__ input, const std::vector<T*>& output_ptrs
   if (num_outputs == 2) {
     if (cols > BLOCK_SIZE) {
       if (packed_elems == 1) {
-        SplitTo2Kernel<T><<<grid, block, 0, stream>>>(reinterpret_cast<const T*>(input), output_ptrs[0], output_ptrs[1],
-                                                      col_offsets[1], cols, for_range);
+        constexpr auto kernel = SplitTo2Kernel<T>;
+        LAUNCH_KERNEL_WITH_PDL(kernel, grid, block, 0, stream, reinterpret_cast<const T*>(input), output_ptrs[0],
+                               output_ptrs[1], col_offsets[1], cols, for_range);
       } else {
-        SplitTo2Kernel<PT><<<grid, block, 0, stream>>>(
-            reinterpret_cast<const PT*>(input), reinterpret_cast<PT*>(output_ptrs[0]),
-            reinterpret_cast<PT*>(output_ptrs[1]), col_offsets[1], cols / packed_elems, for_range);
+        constexpr auto kernel = SplitTo2Kernel<PT>;
+        LAUNCH_KERNEL_WITH_PDL(kernel, grid, block, 0, stream, reinterpret_cast<const PT*>(input),
+                               reinterpret_cast<PT*>(output_ptrs[0]), reinterpret_cast<PT*>(output_ptrs[1]),
+                               col_offsets[1], cols / packed_elems, for_range);
       }
     } else {  // SplitTo2KernelLinearized for tall-and-skinny matrices
       const size_t total_elements = rows * cols / packed_elems;
       size_t num_blocks = std::min((total_elements + BLOCK_SIZE - 1) / BLOCK_SIZE, static_cast<size_t>(65535));
       if (packed_elems == 1) {
-        SplitTo2KernelLinearized<T><<<num_blocks, BLOCK_SIZE, 0, stream>>>(
-            reinterpret_cast<const T*>(input), output_ptrs[0], output_ptrs[1], col_offsets[1], cols, rows);
+        constexpr auto kernel = SplitTo2KernelLinearized<T>;
+        LAUNCH_KERNEL_WITH_PDL(kernel, static_cast<unsigned int>(num_blocks), BLOCK_SIZE, 0, stream,
+                               reinterpret_cast<const T*>(input), output_ptrs[0], output_ptrs[1], col_offsets[1], cols,
+                               rows);
       } else {
-        SplitTo2KernelLinearized<PT><<<num_blocks, BLOCK_SIZE, 0, stream>>>(
-            reinterpret_cast<const PT*>(input), reinterpret_cast<PT*>(output_ptrs[0]),
-            reinterpret_cast<PT*>(output_ptrs[1]), col_offsets[1], cols / packed_elems, rows);
+        constexpr auto kernel = SplitTo2KernelLinearized<PT>;
+        LAUNCH_KERNEL_WITH_PDL(kernel, static_cast<unsigned int>(num_blocks), BLOCK_SIZE, 0, stream,
+                               reinterpret_cast<const PT*>(input), reinterpret_cast<PT*>(output_ptrs[0]),
+                               reinterpret_cast<PT*>(output_ptrs[1]), col_offsets[1], cols / packed_elems, rows);
       }
     }
   } else if (num_outputs == 3) {
     if (packed_elems == 1) {  // not using PT
-      SplitTo3Kernel<T><<<grid, block, 0, stream>>>(reinterpret_cast<const T*>(input), output_ptrs[0], output_ptrs[1],
-                                                    output_ptrs[2], col_offsets[1], col_offsets[2], col_offsets[3],
-                                                    cols, num_outputs, for_range);
+      constexpr auto kernel = SplitTo3Kernel<T>;
+      LAUNCH_KERNEL_WITH_PDL(kernel, grid, block, 0, stream, reinterpret_cast<const T*>(input), output_ptrs[0],
+                             output_ptrs[1], output_ptrs[2], col_offsets[1], col_offsets[2], col_offsets[3], cols,
+                             num_outputs, for_range);
     } else {
-      SplitTo3Kernel<PT><<<grid, block, 0, stream>>>(
-          reinterpret_cast<const PT*>(input), reinterpret_cast<PT*>(output_ptrs[0]),
-          reinterpret_cast<PT*>(output_ptrs[1]), reinterpret_cast<PT*>(output_ptrs[2]), col_offsets[1], col_offsets[2],
-          col_offsets[3], cols / packed_elems, num_outputs, for_range);
+      constexpr auto kernel = SplitTo3Kernel<PT>;
+      LAUNCH_KERNEL_WITH_PDL(kernel, grid, block, 0, stream, reinterpret_cast<const PT*>(input),
+                             reinterpret_cast<PT*>(output_ptrs[0]), reinterpret_cast<PT*>(output_ptrs[1]),
+                             reinterpret_cast<PT*>(output_ptrs[2]), col_offsets[1], col_offsets[2], col_offsets[3],
+                             cols / packed_elems, num_outputs, for_range);
     }
   }
 }

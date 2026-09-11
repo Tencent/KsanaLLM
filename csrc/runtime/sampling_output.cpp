@@ -67,11 +67,7 @@ Status SamplingOutputParser::SerializeSamplingOutput(const SamplingOutput* sampl
       // Serialize std::vector<std::vector<std::pair<int, float>>>
       SerializePod<size_t>(req_logprobs.size(), ptr, *bytes);
       for (const auto& topk_logprobs : req_logprobs) {
-        SerializePod<size_t>(topk_logprobs.size(), ptr, *bytes);
-        for (const auto& [token_id, logprob] : topk_logprobs) {
-          SerializePod<int>(token_id, ptr, *bytes);
-          SerializePod<float>(logprob, ptr, *bytes);
-        }
+        SerializeVector<std::pair<int, float>>(topk_logprobs, ptr, *bytes);
       }
     }
   }
@@ -81,10 +77,7 @@ Status SamplingOutputParser::SerializeSamplingOutput(const SamplingOutput* sampl
   if (sampling_output->has_profile_metrics) {
     std::vector<int> pm_buf;
     sampling_output->profile_metrics.SerializeTo(pm_buf);
-    SerializePod<size_t>(pm_buf.size(), ptr, *bytes);
-    for (int v : pm_buf) {
-      SerializePod<int>(v, ptr, *bytes);
-    }
+    SerializeVector<int>(pm_buf, ptr, *bytes);
   }
 
   return Status();
@@ -146,13 +139,8 @@ Status SamplingOutputParser::DeserializeSamplingOutput(const void* ptr, Sampling
     std::vector<std::vector<std::pair<int, float>>> req_logprobs;
     // Deserialize std::vector<std::vector<std::pair<int, float>>>
     for (size_t j = 0; j < req_logprobs_size; j++) {
-      const size_t topk_logprobs_size = DeserializePod<size_t>(ptr, offset);
       std::vector<std::pair<int, float>> topk_logprobs;
-      for (size_t k = 0; k < topk_logprobs_size; k++) {
-        const int token_id = DeserializePod<int>(ptr, offset);
-        const float logprob = DeserializePod<float>(ptr, offset);
-        topk_logprobs.emplace_back(token_id, logprob);
-      }
+      DeserializeVector<std::pair<int, float>>(topk_logprobs, ptr, offset);
       req_logprobs.emplace_back(std::move(topk_logprobs));
     }
     sampling_output->target_logprobs.emplace(req_id, std::move(req_logprobs));
@@ -162,11 +150,8 @@ Status SamplingOutputParser::DeserializeSamplingOutput(const void* ptr, Sampling
   sampling_output->has_profile_metrics = DeserializePod<bool>(ptr, offset);
   sampling_output->profile_metrics = ProfileMetrics{};
   if (sampling_output->has_profile_metrics) {
-    const size_t pm_size = DeserializePod<size_t>(ptr, offset);
-    std::vector<int> pm_buf(pm_size);
-    for (size_t i = 0; i < pm_size; i++) {
-      pm_buf[i] = DeserializePod<int>(ptr, offset);
-    }
+    std::vector<int> pm_buf;
+    DeserializeVector<int>(pm_buf, ptr, offset);
     ProfileMetrics::DeserializeFrom(pm_buf, 0, sampling_output->profile_metrics);
   }
 

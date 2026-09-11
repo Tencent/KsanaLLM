@@ -199,6 +199,35 @@ class MhcTest : public testing::Test {
     for (size_t i = 0; i < output_ref.size(); i++) {
       EXPECT_NEAR(output_ref[i], static_cast<float>(output_host[i]), 1e-3);
     }
+
+    // Test final forward without hc_head weights (GLM5-next style): squeeze by
+    // averaging over the hc axis. Only the in-place path with workspace is tested.
+    Mhc mean_final_mhc("", creation_ctx, mhc_buffers);
+    Tensor mean_input(MemoryLocation::LOCATION_DEVICE, model_config->weight_data_type,
+                      {token_num, hc_mult * hidden_size});
+    std::vector<T> mean_input_host(mean_input.GetElementNumber());
+    for (auto& val : mean_input_host) {
+      val = static_cast<T>(gen());
+    }
+    MemcpyAsync(mean_input.GetPtr<void>(), mean_input_host.data(), mean_input.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                context->device->GetPrimaryComputeStream());
+    std::vector<Tensor> mean_inplace_tensors{mean_input};
+    EXPECT_TRUE(mean_final_mhc.FinalForward(mean_inplace_tensors, mean_inplace_tensors, &workspace).OK());
+    EXPECT_EQ(mean_inplace_tensors[0].shape[0], token_num);
+    EXPECT_EQ(mean_inplace_tensors[0].shape[1], hidden_size);
+    MemcpyAsync(output_host.data(), mean_inplace_tensors[0].GetPtr<void>(), mean_inplace_tensors[0].GetTotalBytes(),
+                MEMCPY_DEVICE_TO_HOST, context->device->GetPrimaryComputeStream());
+    StreamSynchronize(context->device->GetPrimaryComputeStream());
+    for (size_t t = 0; t < token_num; ++t) {
+      for (size_t h = 0; h < hidden_size; ++h) {
+        float acc = 0.0f;
+        for (size_t m = 0; m < hc_mult; ++m) {
+          acc += static_cast<float>(mean_input_host[t * hc_mult * hidden_size + m * hidden_size + h]);
+        }
+        EXPECT_NEAR(acc / hc_mult, static_cast<float>(output_host[t * hidden_size + h]), 1e-2)
+            << "t=" << t << " h=" << h;
+      }
+    }
   }
 
   // Test that PreForwardWithNorm produces the same result as PreForward + separate RMSNorm.

@@ -28,11 +28,13 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* weights;
     const Tensor* quant_workspace;
     const Tensor* rotary_embedding_pos;
-    const Tensor* store_out_loc;
+    const Tensor* store_out_loc = nullptr;
     const Tensor* seq_len_offset;
     const Tensor* block_table;
     const Tensor* cu_seq_len_start;
     const Tensor* cu_seq_len_end;
+    const Tensor* cu_seq_len_k_start;
+    const Tensor* cu_seq_len_k_end;
     const Tensor* batch_indices;
     const Tensor* layer_kv_cache_ptr;
     const Tensor* chunk_token_starts_host;
@@ -41,6 +43,20 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     // Scalars formerly encoded in forward_shape (input[14]):
     int batch_size;           // shape[7]
     int total_prefix_tokens;  // shape[11]
+    const Tensor* gate_score = nullptr;
+    const Tensor* index_kpool_compress_ape = nullptr;
+    const Tensor* layer_kpool_state_ptr = nullptr;
+    const Tensor* kpool_state_buffer = nullptr;
+    const Tensor* kpool_assemble_req = nullptr;
+    const Tensor* kpool_assemble_n_from_tail = nullptr;
+    const Tensor* kpool_assemble_chunk_src_start = nullptr;
+    const Tensor* kpool_assemble_tail_logical_base = nullptr;
+    const Tensor* kpool_assemble_write_loc = nullptr;
+    const Tensor* kpool_tail_req = nullptr;
+    const Tensor* kpool_tail_dst_logical_start = nullptr;
+    const Tensor* kpool_tail_chunk_src_start = nullptr;
+    const Tensor* kpool_tail_n_write = nullptr;
+    const Tensor* kpool_seq_lens = nullptr;
   };
   Status Forward(const FlashSparseMlaIndexerParams& params, Tensor* output, const LayerExecContext& exec_ctx = {});
 
@@ -70,6 +86,7 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
   bool scale_ue8m0_;              // use ue8m0 format for fp8 scales
   bool is_neox_;                  // true: NeoX style rotary, false: GPT-J interleaved style
   size_t compress_ratio_;         // for indexer using compressor
+  bool use_kpool_;                // kpool path, inferred from (index_topk == 2048 && compress_ratio == 4)
   int block_stride_;              // stride of kv block
 
   std::unique_ptr<BaseLayer> topk_layer_;  // shared topk dispatch logic

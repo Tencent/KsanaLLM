@@ -1022,14 +1022,17 @@ Status DeepSeekV3WeightImpl<T>::LoadInt4QuantWeight(std::unordered_map<std::stri
                       context_->device->GetMemoryManageStream());
         device_model_weights[kv_a_lora_name] = kv_a_lora_tensor;
 
-        std::string kv_a_rope_name = GetReplacedName(host_weight_name, ".kv_a_proj_with_mqa.", ".kv_a_rope_proj.");
-        Tensor kv_a_rope_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype,
-                                         {host_weight_tensor.shape[0], qk_rope_head_dim});
-        size_t kv_a_rope_pitch = qk_rope_head_dim * GetTypeSize(host_weight_tensor.dtype);
-        Memcpy2DAsync(kv_a_rope_tensor.GetPtr<void>(), kv_a_rope_pitch,
-                      host_weight_tensor.template GetPtr<void>() + kv_a_lora_pitch, host_tensor_pitch, kv_a_rope_pitch,
-                      host_weight_tensor.shape[0], MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
-        device_model_weights[kv_a_rope_name] = kv_a_rope_tensor;
+        if (qk_rope_head_dim > 0) {
+          std::string kv_a_rope_name = GetReplacedName(host_weight_name, ".kv_a_proj_with_mqa.", ".kv_a_rope_proj.");
+          Tensor kv_a_rope_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype,
+                                           {host_weight_tensor.shape[0], qk_rope_head_dim});
+          size_t kv_a_rope_pitch = qk_rope_head_dim * GetTypeSize(host_weight_tensor.dtype);
+          Memcpy2DAsync(kv_a_rope_tensor.GetPtr<void>(), kv_a_rope_pitch,
+                        host_weight_tensor.template GetPtr<void>() + kv_a_lora_pitch, host_tensor_pitch,
+                        kv_a_rope_pitch, host_weight_tensor.shape[0], MEMCPY_HOST_TO_DEVICE,
+                        context_->device->GetMemoryManageStream());
+          device_model_weights[kv_a_rope_name] = kv_a_rope_tensor;
+        }
         continue;
       }
       if (host_weight_name.find(".self_attn.kv_b_proj.") != std::string::npos) {

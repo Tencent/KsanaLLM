@@ -6,8 +6,15 @@
 
 #include <fmt/core.h>
 
+#include <algorithm>
+
 #include "cache_manager/cache_layout/base_cache_layout.h"
 #include "configure/environment.h"
+#ifdef ENABLE_CUDA
+#  include "kernels/nvidia/kda_kernel_wrapper.h"
+#else
+constexpr int kKdaChunkSize = 64;
+#endif
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 
@@ -16,9 +23,14 @@ namespace ksana_llm {
 void KimiK3SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer_num_on_node_param, int rank,
                                      std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
   const size_t max_batch_size = runtime_config.max_batch_size;
+  const size_t max_seq_len = std::max<size_t>(runtime_config.max_seq_len, 1);
+  const size_t max_num_chunks = ((max_seq_len + kKdaChunkSize - 1) / kKdaChunkSize) * std::max(max_batch_size, 1ul);
 
   // Shared tensor for slicing.
   state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
+  has_initial_state_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BOOL, {max_batch_size});
+  chunk_offsets_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1});
+  chunk_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_num_chunks, 2});
 
   layer_num_on_node = layer_num_on_node_param;
 

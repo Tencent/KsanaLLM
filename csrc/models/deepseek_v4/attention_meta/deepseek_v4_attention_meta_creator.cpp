@@ -62,14 +62,10 @@ AttentionMetaCreator::MetaArrays DeepSeekV4AttentionMetaCreator::BuildAttentionM
   // Reset C4 indexer shared tensor shapes and statistics.
   dsv4_shared.c4_indexer.cu_seq_len_start_tensor.shape = {0};
   dsv4_shared.c4_indexer.cu_seq_len_end_tensor.shape = {0};
+  dsv4_shared.c4_indexer.cu_seq_len_k_start_tensor.shape = {0};
+  dsv4_shared.c4_indexer.cu_seq_len_k_end_tensor.shape = {0};
   dsv4_shared.c4_indexer.batch_indices_tensor.shape = {0};
-  if (!dsv4_shared.c4_indexer.expanded_seq_len_tensor.shape.empty()) {
-    dsv4_shared.c4_indexer.expanded_seq_len_tensor.shape = {0};
-  }
-  dsv4_shared.c4_indexer.c4_seq_lens_tensor.shape = {0};
-  if (!dsv4_shared.c4_indexer.expanded_c4_seq_lens_tensor.shape.empty()) {
-    dsv4_shared.c4_indexer.expanded_c4_seq_lens_tensor.shape = {0};
-  }
+  dsv4_shared.c4_indexer.compressed_seq_len_offset_tensor.shape = {0};
   dsv4_shared.c4_indexer.dp_context_tokens = 0;
   dsv4_shared.c4_indexer.dp_decode_tokens = 0;
   dsv4_shared.c4_indexer.dp_context_kv_tokens = 0;
@@ -164,8 +160,7 @@ void DeepSeekV4AttentionMetaCreator::WireInflightResources(InflightResourceManag
         KLLM_LOG_ERROR << "pd_v2 RegisterC4StatePool failed: " << s.GetMessage();
       } else {
         KLLM_LOG_INFO << "pd_v2 RegisterC4StatePool: base=" << base << " total_bytes=" << c4_total_bytes
-                      << " slot_stride_bytes=" << slot_stride_bytes
-                      << " slot_pool_capacity=" << c4_slot_pool_capacity;
+                      << " slot_stride_bytes=" << slot_stride_bytes << " slot_pool_capacity=" << c4_slot_pool_capacity;
       }
     }
 
@@ -181,8 +176,7 @@ void DeepSeekV4AttentionMetaCreator::WireInflightResources(InflightResourceManag
         KLLM_LOG_ERROR << "pd_v2 RegisterC4IndexerStatePool failed: " << s.GetMessage();
       } else {
         KLLM_LOG_INFO << "pd_v2 RegisterC4IndexerStatePool: base=" << base << " total_bytes=" << c4i_total_bytes
-                      << " slot_stride_bytes=" << slot_stride_bytes
-                      << " slot_pool_capacity=" << c4i_slot_pool_capacity;
+                      << " slot_stride_bytes=" << slot_stride_bytes << " slot_pool_capacity=" << c4i_slot_pool_capacity;
       }
     }
   }

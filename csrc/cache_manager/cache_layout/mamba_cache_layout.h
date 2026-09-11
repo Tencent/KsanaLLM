@@ -7,6 +7,8 @@
 #include <cstddef>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
+#include "cache_manager/cache_layout/dsa_cache_layout.h"
+#include "cache_manager/cache_layout/dsa_kpool_cache_layout.h"
 #include "cache_manager/cache_layout/gdn_block_layout.h"
 #include "cache_manager/cache_layout/kda_cache_layout.h"
 #include "cache_manager/cache_layout/mha_cache_layout.h"
@@ -40,12 +42,23 @@ class MambaBlockCacheLayout : public BaseBlockCacheLayout {
 class MambaModelCacheLayout : public BaseModelCacheLayout {
  public:
   // 无配置路径（executor）：只注册存在性，真实尺寸由 engine 侧提供。
-  MambaModelCacheLayout() {
-    RegisterBlockCacheLayout("kv-cache", std::make_shared<MhaBlockCacheLayout>());
+  // use_dsa_kpool：linear-attn + dsa-kpool 混合模型，kv-cache 走 DSA 布局并额外注册 tail-cache。
+  explicit MambaModelCacheLayout(bool use_dsa_kpool = false) {
+    if (use_dsa_kpool) {
+      RegisterBlockCacheLayout("kv-cache", std::make_shared<DsaBlockCacheLayout>());
+      RegisterBlockCacheLayout("tail-cache", std::make_shared<DsaKpoolTailCacheLayout>());
+    } else {
+      RegisterBlockCacheLayout("kv-cache", std::make_shared<MhaBlockCacheLayout>());
+    }
     RegisterBlockCacheLayout("mamba-state", std::make_shared<MambaBlockCacheLayout>(0));
   }
   explicit MambaModelCacheLayout(const BaseModelConfig& model_config) {
-    if (model_config.mla != nullptr) {
+    if (model_config.dsa != nullptr) {
+      KLLM_CHECK_WITH_INFO(model_config.dsa->index_kpool > 1,
+                           "MambaModelCacheLayout expects dsa->index_kpool > 1 when dsa is set");
+      RegisterBlockCacheLayout("kv-cache", std::make_shared<DsaBlockCacheLayout>());
+      RegisterBlockCacheLayout("tail-cache", std::make_shared<DsaKpoolTailCacheLayout>());
+    } else if (model_config.mla != nullptr) {
       RegisterBlockCacheLayout("kv-cache", std::make_shared<MlaBlockCacheLayout>());
     } else {
       RegisterBlockCacheLayout("kv-cache", std::make_shared<MhaBlockCacheLayout>());
@@ -66,10 +79,15 @@ class MambaModelCacheLayout : public BaseModelCacheLayout {
  private:
   void RegisterLayouts(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                        const RuntimeConfig& runtime_config) {
-    // --- "kv-cache"：FA。混合模型的 FA 层是标准 MHA/MLA，复用通用 BlockCacheLayout
-    // （不假定 MHA，MLA 层走 Mla 布局）；linear-attn 内部逐层布局是模型侧
-    // linear-attn 布局的职责（待实现）。----
-    if (model_config.mla != nullptr) {
+    // --- "kv-cache"：DSA kpool or standard MHA/MLA ---
+    if (model_config.dsa != nullptr) {
+      KLLM_CHECK_WITH_INFO(model_config.dsa->index_kpool > 1,
+                           "MambaModelCacheLayout expects dsa->index_kpool > 1 when dsa is set");
+      RegisterBlockCacheLayout("kv-cache",
+                               std::make_shared<DsaBlockCacheLayout>(model_config, pipeline_config, runtime_config));
+      RegisterBlockCacheLayout(
+          "tail-cache", std::make_shared<DsaKpoolTailCacheLayout>(model_config, pipeline_config, runtime_config));
+    } else if (model_config.mla != nullptr) {
       RegisterBlockCacheLayout("kv-cache",
                                std::make_shared<MlaBlockCacheLayout>(model_config, pipeline_config, runtime_config));
     } else {

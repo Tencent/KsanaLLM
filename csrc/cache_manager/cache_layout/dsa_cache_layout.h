@@ -53,8 +53,8 @@ class DsaBlockCacheLayout : public BaseBlockCacheLayout {
   void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {
     // MTP part.
-    const bool predict_nextn = static_cast<int>(pipeline_config.lower_nextn_layer_idx) >=
-                               static_cast<int>(model_config.num_layer);
+    const bool predict_nextn =
+        static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config.num_layer);
     const size_t node_nextn_layer_num =
         predict_nextn ? pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1 : 0;
 
@@ -68,8 +68,16 @@ class DsaBlockCacheLayout : public BaseBlockCacheLayout {
       mla_layer_cache_layout->base_offset = dsa_layer_base_offset;
       mla_layer_cache_layout->layer_index = layer_index;
 
-      InitLayerCacheLayout(model_config, runtime_config, mla_layer_cache_layout);
-      dsa_layer_base_offset += mla_layer_cache_layout->cache_size;
+      if (!model_config.IsFullLayer(static_cast<uint32_t>(pipeline_config.lower_layer_idx + layer_index))) {
+        mla_layer_cache_layout->indexer_k_offset = 0;
+        mla_layer_cache_layout->indexer_v_offset = 0;
+        mla_layer_cache_layout->attention_k_offset = 0;
+        mla_layer_cache_layout->attention_v_offset = 0;
+        mla_layer_cache_layout->cache_size = 0;
+      } else {
+        InitLayerCacheLayout(model_config, runtime_config, mla_layer_cache_layout);
+        dsa_layer_base_offset += mla_layer_cache_layout->cache_size;
+      }
 
       layer_cache_layouts_.push_back(mla_layer_cache_layout);
     }
@@ -89,10 +97,8 @@ class DsaBlockCacheLayout : public BaseBlockCacheLayout {
     // [value:
     //         block_token_num x index_head_dim / 128 (fp32 scale)}]
     constexpr size_t QUANT_BLOCK_SIZE = 128;
-    const size_t key_head_bytes = model_config.dsa->index_head_dim *
-                                  GetTypeSize(indexer_kv_cache_dtype);
-    const size_t value_head_bytes = model_config.dsa->index_head_dim /
-                                    QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32);
+    const size_t key_head_bytes = model_config.dsa->index_head_dim * GetTypeSize(indexer_kv_cache_dtype);
+    const size_t value_head_bytes = model_config.dsa->index_head_dim / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32);
 
     // mla have only one head.
     size_t block_token_num = runtime_config.attn_backend_config.block_token_num;
@@ -112,20 +118,16 @@ class DsaBlockCacheLayout : public BaseBlockCacheLayout {
       //                                kv_lora_rank / 128<fp32 scale> +
       //                                qk_rope_head_dim)]
       constexpr size_t QUANT_BLOCK_SIZE = 128;
-      key_value_head_bytes =
-          model_config.mla->kv_lora_rank * GetTypeSize(TYPE_FP8_E4M3) +
-          model_config.mla->kv_lora_rank / QUANT_BLOCK_SIZE *
-              GetTypeSize(TYPE_FP32) +
-          model_config.mla->qk_rope_head_dim *
-              GetTypeSize(model_config.weight_data_type);
+      key_value_head_bytes = model_config.mla->kv_lora_rank * GetTypeSize(TYPE_FP8_E4M3) +
+                             model_config.mla->kv_lora_rank / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32) +
+                             model_config.mla->qk_rope_head_dim * GetTypeSize(model_config.weight_data_type);
     } else {
       // The memory layout is:
       // [key/value:
       //             block_token_num x (kv_lora_rank +
       //                                qk_rope_head_dim)]
-      key_value_head_bytes = (model_config.mla->kv_lora_rank +
-                              model_config.mla->qk_rope_head_dim) *
-                             GetTypeSize(mla_kv_cache_dtype);
+      key_value_head_bytes =
+          (model_config.mla->kv_lora_rank + model_config.mla->qk_rope_head_dim) * GetTypeSize(mla_kv_cache_dtype);
     }
 
     // mla have only one head.

@@ -43,15 +43,19 @@ class SparseMlaIndexer {
   const int layer_idx_;
 
   // Model parameters (actively used)
-  size_t n_heads_;     // number of index heads
-  size_t head_dim_;    // index head dimension
-  size_t index_topk_;  // top-k value
-  size_t block_size_;  // block size for quantization
+  size_t n_heads_;            // number of index heads
+  size_t head_dim_;           // index head dimension
+  uint32_t index_kpool_ = 1;  // k-pool compression
+  size_t block_size_;         // block size for quantization
 
   // Layers
-  std::shared_ptr<Linear> wq_b_;          // Query projection (q_lora_rank -> n_heads * head_dim)
-  std::shared_ptr<Linear> wk_;            // Key projection (dim -> head_dim)
-  std::shared_ptr<Linear> weights_proj_;  // Weights projection (dim -> n_heads)
+  std::shared_ptr<Linear> wq_b_;                       // Query projection (q_lora_rank -> n_heads * head_dim)
+  std::shared_ptr<Linear> wk_;                         // Key projection (dim -> head_dim)
+  std::shared_ptr<Linear> weights_proj_;               // Weights projection (dim -> n_heads)
+  std::shared_ptr<Linear> index_kpool_compress_gate_;  // Optional k-pool gate projection (hidden_dim -> head_dim)
+
+  // APE weight
+  Tensor index_kpool_compress_ape_;
 
   // Key layer norm parameters
   Tensor k_norm_weight_;

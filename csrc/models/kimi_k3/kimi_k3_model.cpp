@@ -72,6 +72,7 @@ KimiK3DecoderLayer::KimiK3DecoderLayer(int layer_idx, LayerCreationContext& crea
 
   if (static_cast<const KimiK3Config*>(model_creation_config.attn_config.layer_info.base_cfg)
           ->kimi_linear_config.IsKdaLayer(layer_idx)) {
+    kda_ = std::make_unique<KimiDeltaAttention>(layer_idx, creation_context, model_creation_config);
   } else {
     mla_ = std::make_unique<MultiHeadLatentAttention>(layer_idx, /*is_neox*/ false, creation_context,
                                                       model_creation_config, mla_buffers_);
@@ -136,8 +137,9 @@ Status KimiK3DecoderLayer::CommonAttn(std::vector<Tensor>& hidden_buffer_tensors
   if (mla_) {
     return mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, tp_comm_, is_multi_token_forward,
                          forwarding_context);
+  } else {
+    return kda_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context);
   }
-  return Status();
 }
 
 Status KimiK3DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_0,

@@ -29,9 +29,7 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* weights;
     const Tensor* quant_workspace;
     const Tensor* rotary_embedding_pos;
-    const Tensor* store_out_loc;
-    const Tensor* input_length;
-    const Tensor* expanded_input_length;
+    const Tensor* store_out_loc = nullptr;
     const Tensor* block_table;
     const Tensor* expanded_block_table;
     const Tensor* cu_seq_len_start;
@@ -41,6 +39,12 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     int64_t max_compressed_seq_len;  // per-page max(seq_len / compress_ratio), computed in PrepareMaxCompressedSeqLen
     // Scalar formerly encoded in schedule_meta.shape[2]:
     bool sched_meta_initialized;
+    const Tensor* gate_score = nullptr;
+    const Tensor* index_kpool_compress_ape = nullptr;
+    const Tensor* layer_kpool_state_ptr = nullptr;
+    const Tensor* kpool_state_indices = nullptr;
+    const Tensor* kpool_state_buffer = nullptr;
+    const Tensor* kpool_seq_lens = nullptr;
   };
   Status Forward(const PagedSparseMlaIndexerParams& params, Tensor* output, const LayerExecContext& exec_ctx = {});
 
@@ -69,6 +73,7 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
   bool scale_ue8m0_;               // use ue8m0 format for fp8 scales
   bool is_neox_;                   // true: NeoX style rotary, false: GPT-J interleaved style
   size_t compress_ratio_;          // for indexer using compressor
+  bool use_kpool_;                 // kpool path, inferred from (index_topk == 2048 && compress_ratio == 4)
   int block_stride_;               // stride of kv block
 
   std::unique_ptr<BaseLayer> topk_layer_;  // shared topk dispatch logic

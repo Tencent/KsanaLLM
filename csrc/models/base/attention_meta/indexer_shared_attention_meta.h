@@ -15,11 +15,12 @@ namespace ksana_llm {
 // persistent host staging buffers. Mirrors the shared-tensor half of IndexerMeta.
 struct IndexerSharedAttentionMeta {
   // ── Shared device backing tensors ─────────────────────────────────────────
-  Tensor cu_seq_len_start_tensor;  // DEVICE, INT32, [max_token_num]
-  Tensor cu_seq_len_end_tensor;    // DEVICE, INT32, [max_token_num]
-  Tensor batch_indices_tensor;     // DEVICE, INT32, [max_token_num]
-  // Allocated only when GetDecodeTokenNumThreshold() > 1.
-  Tensor expanded_seq_len_tensor;  // DEVICE, INT32, [max_batch_size, decode_token_num_threshold]
+  Tensor cu_seq_len_start_tensor;           // DEVICE, INT32, [max_token_num]
+  Tensor cu_seq_len_end_tensor;             // DEVICE, INT32, [max_token_num]
+  Tensor cu_seq_len_k_start_tensor;         // DEVICE, INT32, [max_token_num]
+  Tensor cu_seq_len_k_end_tensor;           // DEVICE, INT32, [max_token_num]
+  Tensor batch_indices_tensor;              // DEVICE, INT32, [max_token_num]
+  Tensor compressed_seq_len_offset_tensor;  // DEVICE, UINT64, [max_batch_size + 1]
 
   // ── Host staging (cross-batch persistent) ─────────────────────────────────
   Tensor chunk_token_starts_host;            // HOST, INT32, [max_batch_size + 1]

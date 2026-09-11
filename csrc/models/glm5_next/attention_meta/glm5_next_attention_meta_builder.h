@@ -1,0 +1,37 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+#pragma once
+
+#include "models/glm5_next/attention_meta/glm5_next_attention_meta.h"
+#include "models/kimi_k3/attention_meta/kimi_k3_attention_meta_builder.h"
+
+namespace ksana_llm {
+
+// Glm5Next flash builder extends KimiK3's flash builder.
+class Glm5NextFlashAttentionMetaBuilder : public KimiK3FlashAttentionMetaBuilder {
+ public:
+  explicit Glm5NextFlashAttentionMetaBuilder(const AttentionBuilderConfig& config)
+      : KimiK3FlashAttentionMetaBuilder(config) {}
+
+  void Build(FlashAttentionMeta& meta, SharedAttentionMeta& shared_meta, size_t dp_total_prefix_len) override;
+
+ private:
+  void PrepareKpoolTailScatterPlan(Glm5NextFlashAttentionMeta& meta, Glm5NextSharedAttentionMeta& glm5_shared);
+  void PrepareKpoolSeqLens(Glm5NextFlashAttentionMeta& meta, Glm5NextSharedAttentionMeta& glm5_shared);
+};
+
+// Glm5Next paged builder extends KimiK3's paged builder.
+class Glm5NextPagedAttentionMetaBuilder : public KimiK3PagedAttentionMetaBuilder {
+ public:
+  explicit Glm5NextPagedAttentionMetaBuilder(const AttentionBuilderConfig& config)
+      : KimiK3PagedAttentionMetaBuilder(config) {}
+
+  void Build(PagedAttentionMeta& meta, SharedAttentionMeta& shared_meta) override;
+
+ private:
+  void PrepareKpoolStateIndices(Glm5NextPagedAttentionMeta& meta, Glm5NextSharedAttentionMeta& glm5_shared);
+  void PrepareKpoolSeqLens(Glm5NextPagedAttentionMeta& meta, Glm5NextSharedAttentionMeta& glm5_shared);
+};
+
+}  // namespace ksana_llm

@@ -7,11 +7,13 @@
 #include <fmt/core.h>
 #include <torch/torch.h>
 
+#include "csrc/kernels/nvidia/layernorm/layernorm.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v32/indexer_k.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/fused_rope_quant_scale.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/rope.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/store.h"
 #include "kernels/nvidia/deepseek_deepgemm_wrapper.h"
+#include "kernels/nvidia/kpool_kernel_wrapper.h"
 #include "layers/attention_layer.h"  // For yarn mscale functions and InitYarnRotaryEmbedding
 #include "layers/topk_layer.h"
 #include "utils/logger.h"
@@ -31,15 +33,19 @@ struct FlashMlaInputData {
   uint8_t* quant_workspace_ptr;
   const Tensor& rotary_pos;
   const int* store_out_loc_ptr;
-  const Tensor& seq_len_offset_tensor;  // dp_input_offset: full sequence cumsum
+  const Tensor& seq_len_offset_tensor;  // compressed seq_len cumsum
   const Tensor* block_table_tensor;
   const Tensor* cu_seq_len_start_tensor;
   const Tensor* cu_seq_len_end_tensor;
+  const Tensor* cu_seq_len_k_start_tensor;
+  const Tensor* cu_seq_len_k_end_tensor;
   const Tensor* batch_indices_tensor;
+  const Tensor* kpool_seq_lens_tensor;
   const Tensor* layer_indexer_kv_cache_ptr_tensor;
   const Tensor* chunk_token_starts_host;            // HOST [num_chunks+1]: Q token boundaries
   const Tensor* chunk_kv_token_ranges_host;         // HOST [2*num_chunks]: KV [start, end) per chunk (pairs)
   const Tensor* chunk_max_compressed_kv_lens_host;  // HOST [num_chunks]: per-chunk max(seq_len/compress_ratio)
+  bool use_kpool = false;
 
   size_t total_q_tokens;  // new tokens without prefix
   size_t total_k_tokens;  // k may be compressed
@@ -83,9 +89,8 @@ Status FlashSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   softmax_scale_ = 1.0f / std::sqrt(static_cast<float>(head_dim_));
   // Initialize RoPE
   PositionEncoding position_encoding = std::any_cast<PositionEncoding>(parameters[param_idx++]);
-  if (position_encoding != PositionEncoding::ROPE) {
-    KLLM_THROW(fmt::format("FlashSparseMlaIndexer only supports ROPE, got {}", position_encoding));
-  }
+  KLLM_CHECK_WITH_INFO(position_encoding == PositionEncoding::ROPE || position_encoding == PositionEncoding::NO_ROPE,
+                       fmt::format("FlashSparseMlaIndexer only supports ROPE/NO_ROPE, got {}", position_encoding));
 
   // Initialize RoPE using YARN scaling (only for DeepSeek models)
   float rope_theta = std::any_cast<float>(parameters[param_idx++]);
@@ -105,8 +110,21 @@ Status FlashSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   KLLM_CHECK_WITH_INFO(compress_ratio_ == 1 || compress_ratio_ == 4,
                        "FlashSparseMlaIndexerLayer requires compress_ratio in {1, 4}");
   max_seq_len_ = runtime_config.max_seq_len / compress_ratio_;
-  KLLM_CHECK_WITH_INFO(block_size_ % compress_ratio_ == 0, "block_size must be divisible by compress_ratio");
-  block_size_ /= compress_ratio_;
+  // GLM kpool path is inferred from (index_topk == 2048 && compress_ratio == 4);
+  // DSV4 C4 keeps index_topk == 512, so the two compress_ratio-4 paths never collide.
+  use_kpool_ = (index_topk_ == 2048 && compress_ratio_ == 4);
+  if (use_kpool_) {
+    // GLM kpool: the indexer cache keeps FULL block_token_num (64) fp8 slots
+    // per block. A pooled page of 64 entries covers 64 * compress_ratio tokens
+    // and lives in every compress_ratio-th block's indexer region.
+    KLLM_CHECK_WITH_INFO(block_size_ == 64,
+                         "PagedSparseMlaIndexerLayer requires block_token_num == 64 for the kpool path");
+  } else {
+    // DSV4 C4: the compressed KV itself shrinks; one block holds
+    // block_token_num / compress_ratio compressed entries.
+    KLLM_CHECK_WITH_INFO(block_size_ % compress_ratio_ == 0, "block_size must be divisible by compress_ratio");
+    block_size_ /= compress_ratio_;
+  }
   KLLM_CHECK(block_size_ > 0 && (block_size_ & (block_size_ - 1)) == 0);
   KLLM_CHECK_WITH_INFO(block_size_ == 64, "FlashSparseMlaIndexerLayer requires block_size == 64");
   page_bits_ = __builtin_ctz(block_size_);
@@ -117,13 +135,18 @@ Status FlashSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
 
   // Initialize TopKLayer for shared topk dispatch
   topk_layer_ = std::make_unique<TopKLayer>();
-  topk_layer_->Init({static_cast<uint32_t>(index_topk_), static_cast<uint32_t>(block_size_)}, runtime_config, context,
-                    rank);
+  topk_layer_->Init(
+      {static_cast<uint32_t>(index_topk_), static_cast<uint32_t>(compress_ratio_), static_cast<uint32_t>(block_size_)},
+      runtime_config, context, rank);
 
   // Initialize RoPE based on data type
-  DISPATCH_BY_2_DTYPE(inter_data_type_, InitYarnRotaryEmbedding, rotary_embedding_cuda_, rope_scaling_factor_config,
-                      cos_sin_cache_ptr, rope_theta, rope_head_dim_, max_position_embeddings, head_dim_, n_heads_,
-                      is_neox_, context_->device->GetPrimaryComputeStream().Get());
+  if (rope_head_dim_ > 0) {
+    DISPATCH_BY_2_DTYPE(inter_data_type_, InitYarnRotaryEmbedding, rotary_embedding_cuda_, rope_scaling_factor_config,
+                        cos_sin_cache_ptr, rope_theta, rope_head_dim_, max_position_embeddings, head_dim_, n_heads_,
+                        is_neox_, context_->device->GetPrimaryComputeStream().Get());
+  }
+
+  return Status();
 }
 
 static void PrepareQuantWorkspace(size_t total_q_tokens, size_t max_chunked_kv_tokens, size_t max_seq_len,
@@ -170,13 +193,13 @@ static Status ComputeMqaLogits(const FlashMlaInputData<SCALAR_T>& input_data, Fl
                                         {static_cast<int64_t>(chunk_size), static_cast<int64_t>(n_heads)},
                                         torch::TensorOptions().dtype(torch::kFloat32).device(device));
 
-  auto cu_seq_len_start_torch = torch::from_blob(
-      const_cast<int32_t*>(input_data.cu_seq_len_start_tensor->template GetPtr<int32_t>() + chunk_start),
+  auto cu_seq_len_k_start_torch = torch::from_blob(
+      const_cast<int32_t*>(input_data.cu_seq_len_k_start_tensor->template GetPtr<int32_t>() + chunk_start),
       {static_cast<int64_t>(chunk_size)}, torch::TensorOptions().dtype(torch::kInt32).device(device));
 
-  auto cu_seq_len_end_torch =
-      torch::from_blob(const_cast<int32_t*>(input_data.cu_seq_len_end_tensor->template GetPtr<int32_t>() + chunk_start),
-                       {static_cast<int64_t>(chunk_size)}, torch::TensorOptions().dtype(torch::kInt32).device(device));
+  auto cu_seq_len_k_end_torch = torch::from_blob(
+      const_cast<int32_t*>(input_data.cu_seq_len_k_end_tensor->template GetPtr<int32_t>() + chunk_start),
+      {static_cast<int64_t>(chunk_size)}, torch::TensorOptions().dtype(torch::kInt32).device(device));
 
   auto logits_torch_aligned =
       torch::from_blob(workspace.logits_ptr, std::vector<int64_t>{aligned_seq_len, dynamic_aligned_seq_len_kv},
@@ -193,7 +216,7 @@ static Status ComputeMqaLogits(const FlashMlaInputData<SCALAR_T>& input_data, Fl
 
   // Call DeepGEMM wrapper — max_seqlen_k must match logits column count
   auto wrapper = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();
-  wrapper->Fp8MqaLogits(q_torch, kv_fp8, weights_torch, cu_seq_len_start_torch, cu_seq_len_end_torch,
+  wrapper->Fp8MqaLogits(q_torch, kv_fp8, weights_torch, cu_seq_len_k_start_torch, cu_seq_len_k_end_torch,
                         logits_torch_aligned, dynamic_aligned_seq_len_kv, input_data.stream);
 
   return Status();
@@ -202,21 +225,27 @@ static Status ComputeMqaLogits(const FlashMlaInputData<SCALAR_T>& input_data, Fl
 template <typename SCALAR_T>
 static Status SelectTopK(BaseLayer* topk_layer, const FlashMlaInputData<SCALAR_T>& input_data,
                          FlashQuantWorkspace& workspace, Tensor& topk_indices, int index_topk, size_t chunk_start,
-                         size_t chunk_size, int64_t dynamic_aligned_seq_len_kv) {
+                         size_t chunk_size, int64_t dynamic_aligned_seq_len_kv, bool use_kpool) {
   Tensor scores(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32,
                 {chunk_size, static_cast<size_t>(dynamic_aligned_seq_len_kv)}, workspace.logits_ptr);
+  Tensor row_ends_chunk = input_data.cu_seq_len_end_tensor->GetView({chunk_size}, chunk_start);
+  Tensor topk_indices_chunk =
+      topk_indices.GetView({chunk_size, topk_indices.shape[1]}, chunk_start * topk_indices.shape[1]);
+  Tensor batch_indices_chunk = input_data.batch_indices_tensor->GetView({chunk_size}, chunk_start);
+  auto* typed = static_cast<TopKLayer*>(topk_layer);
+
+  if (use_kpool) {
+    Tensor kpool_seq_lens_chunk = input_data.kpool_seq_lens_tensor->GetView({chunk_size}, chunk_start);
+    return typed->ForwardKPool(&scores, &row_ends_chunk, &kpool_seq_lens_chunk, input_data.block_table_tensor,
+                               &topk_indices_chunk, &batch_indices_chunk);
+  }
+
   Tensor topkv2_workspace(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32, {chunk_size, kWrokspaceIntsPerBatch},
                           workspace.topkv2_ws_ptr);
   Tensor topkv2_metadata(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32,
                          {chunk_size + 1, kTopkV2MetadataIntsPerBatch}, workspace.topkv2_metadata_ptr);
-
   Tensor row_starts_chunk = input_data.cu_seq_len_start_tensor->GetView({chunk_size}, chunk_start);
-  Tensor row_ends_chunk = input_data.cu_seq_len_end_tensor->GetView({chunk_size}, chunk_start);
-  Tensor topk_indices_chunk =
-      topk_indices.GetView({chunk_size, static_cast<size_t>(index_topk)}, chunk_start * index_topk);
-  Tensor batch_indices_chunk = input_data.batch_indices_tensor->GetView({chunk_size}, chunk_start);
 
-  auto* typed = static_cast<TopKLayer*>(topk_layer);
   return typed->ForwardDispatch(&scores, &row_starts_chunk, &row_ends_chunk, input_data.block_table_tensor,
                                 &topkv2_workspace, &topkv2_metadata, &topk_indices_chunk, &batch_indices_chunk);
 }
@@ -233,16 +262,20 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
       .weights_ptr = p.weights->GetPtr<void>(),
       .quant_workspace_ptr = p.quant_workspace->GetPtr<uint8_t>(),
       .rotary_pos = *p.rotary_embedding_pos,
-      .store_out_loc_ptr = p.store_out_loc->GetPtr<int>(),
+      .store_out_loc_ptr = p.store_out_loc ? p.store_out_loc->GetPtr<int>() : nullptr,
       .seq_len_offset_tensor = *p.seq_len_offset,
       .block_table_tensor = p.block_table,
       .cu_seq_len_start_tensor = p.cu_seq_len_start,
       .cu_seq_len_end_tensor = p.cu_seq_len_end,
+      .cu_seq_len_k_start_tensor = p.cu_seq_len_k_start,
+      .cu_seq_len_k_end_tensor = p.cu_seq_len_k_end,
       .batch_indices_tensor = p.batch_indices,
+      .kpool_seq_lens_tensor = p.kpool_seq_lens,
       .layer_indexer_kv_cache_ptr_tensor = p.layer_kv_cache_ptr,
       .chunk_token_starts_host = p.chunk_token_starts_host,
       .chunk_kv_token_ranges_host = p.chunk_kv_token_ranges_host,
       .chunk_max_compressed_kv_lens_host = p.chunk_max_compressed_kv_lens_host,
+      .use_kpool = use_kpool_,
       .total_q_tokens = p.q->shape[0],
       .total_k_tokens = p.k->shape[0],
       .batch_size = static_cast<size_t>(p.batch_size),
@@ -260,23 +293,81 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
   PrepareQuantWorkspace(input_data.total_q_tokens, max_chunked_kv_tokens_, max_seq_len_, workspace,
                         input_data.quant_workspace_ptr, workspace_buffer_->GetPtr<float>(), n_heads_, head_dim_);
 
-  // Step 3: DSA indexer only — LayerNorm(k) + RoPE(k) + FP8 quant + paged store
-  if (compress_ratio_ == 1 && input_data.total_k_tokens > 0) {
-    void* cache_ptr = input_data.layer_indexer_kv_cache_ptr_tensor->template GetPtr<void*>()[1 + layer_index_ * 2];
+  // Step 3: K processing
+  if (input_data.total_k_tokens > 0) {
+    if (compress_ratio_ == 1) {
+      // DSA: fused LayerNorm(k) + RoPE(k) + FP8 quant + paged store
+      void* cache_ptr = input_data.layer_indexer_kv_cache_ptr_tensor->template GetPtr<void*>()[1 + layer_index_ * 2];
 
-    llm_kernels::nvidia::fused_k_indexer_norm_rope_store(
-        /*k_input=*/input_data.k_ptr,
-        /*cache=*/cache_ptr,
-        /*indices=*/input_data.store_out_loc_ptr,
-        /*weight=*/input_data.k_norm_weight_ptr,
-        /*bias=*/input_data.k_norm_bias_ptr,
-        /*freqs_cis=*/rotary_embedding_cuda_->cos_sin_cache_,
-        /*positions=*/input_data.rotary_pos.template GetPtr<int64_t>(),
-        /*k_input_stride_batch=*/static_cast<int64_t>(head_dim_),
-        /*batch_size=*/static_cast<uint32_t>(input_data.total_k_tokens),
-        /*page_bits=*/static_cast<uint32_t>(page_bits_),
-        /*page_stride=*/static_cast<int64_t>(block_stride_),
-        /*eps=*/input_data.k_norm_eps, input_data.stream, is_neox_);
+      llm_kernels::nvidia::fused_k_indexer_norm_rope_store(
+          /*k_input=*/input_data.k_ptr,
+          /*cache=*/cache_ptr,
+          /*indices=*/input_data.store_out_loc_ptr,
+          /*weight=*/input_data.k_norm_weight_ptr,
+          /*bias=*/input_data.k_norm_bias_ptr,
+          /*freqs_cis=*/rotary_embedding_cuda_->cos_sin_cache_,
+          /*positions=*/input_data.rotary_pos.template GetPtr<int64_t>(),
+          /*k_input_stride_batch=*/static_cast<int64_t>(head_dim_),
+          /*batch_size=*/static_cast<uint32_t>(input_data.total_k_tokens),
+          /*page_bits=*/static_cast<uint32_t>(page_bits_),
+          /*page_stride=*/static_cast<int64_t>(block_stride_),
+          /*eps=*/input_data.k_norm_eps, input_data.stream, is_neox_);
+    } else if (use_kpool_) {
+      // DSAKpool: k needs LayerNorm first.
+      llm_kernels::nvidia::InvokeLayerNorm<__nv_bfloat16>(
+          /*out=*/reinterpret_cast<__nv_bfloat16*>(input_data.k_ptr),
+          /*input=*/reinterpret_cast<const __nv_bfloat16*>(input_data.k_ptr),
+          /*gamma=*/reinterpret_cast<const __nv_bfloat16*>(input_data.k_norm_weight_ptr),
+          /*beta=*/reinterpret_cast<const __nv_bfloat16*>(input_data.k_norm_bias_ptr),
+          /*layernorm_eps=*/input_data.k_norm_eps,
+          /*m=*/static_cast<int32_t>(input_data.total_k_tokens),
+          /*n=*/static_cast<int32_t>(head_dim_), input_data.stream);
+
+      // K-pool extend: assemble + softmax + FP8 quant + write cache
+      KpoolGeometry pool;
+      pool.pool_size = static_cast<int>(compress_ratio_);
+      pool.tail_size = static_cast<int>(compress_ratio_) - 1 + static_cast<int>(GetDecodeTokenNumThreshold());
+      pool.head_dim = head_dim_;
+      pool.slots_per_page = block_size_;
+      pool.buf_numel_per_page = block_stride_;
+
+      int64_t* kpool_meta = p.layer_kpool_state_ptr->template GetPtr<int64_t>();
+      KpoolTailBuffer tail;
+      tail.k = reinterpret_cast<void*>(kpool_meta[1 + layer_index_ * 2]);
+      tail.score = reinterpret_cast<void*>(kpool_meta[1 + layer_index_ * 2 + 1]);
+      tail.stride_req = static_cast<int>(p.kpool_state_buffer->shape[1] / sizeof(__nv_bfloat16));  // element stride
+      tail.stride_slot = head_dim_;
+
+      KpoolChunkBuffer chunk;
+      chunk.k = reinterpret_cast<void*>(input_data.k_ptr);
+      chunk.score = p.gate_score->GetPtr<void>();
+
+      KpoolAssembleScatterParams assemble;
+      assemble.buf = input_data.layer_indexer_kv_cache_ptr_tensor->template GetPtr<void*>()[1 + layer_index_ * 2];
+      assemble.chunk = chunk;
+      assemble.tail = tail;
+      assemble.ape = p.index_kpool_compress_ape->GetPtr<void>();
+      assemble.req_pool_idx = p.kpool_assemble_req->GetPtr<void>();
+      assemble.n_from_tail = p.kpool_assemble_n_from_tail->GetPtr<void>();
+      assemble.chunk_src_start = p.kpool_assemble_chunk_src_start->GetPtr<void>();
+      assemble.tail_logical_base = p.kpool_assemble_tail_logical_base->GetPtr<void>();
+      assemble.loc = p.kpool_assemble_write_loc->GetPtr<void>();
+      assemble.n_pools = static_cast<int>(p.kpool_assemble_req->shape[0]);
+      assemble.pool = pool;
+      InvokeKpoolAssembleScatter(assemble, input_data.stream);
+
+      // K-pool extend: scatter tail updates (residual slots carried to next chunk)
+      KpoolScatterTailUpdatesParams scatter;
+      scatter.chunk = chunk;
+      scatter.tail = tail;
+      scatter.req_pool_idx = p.kpool_tail_req->GetPtr<void>();
+      scatter.dst_logical_start = p.kpool_tail_dst_logical_start->GetPtr<void>();
+      scatter.chunk_src_start = p.kpool_tail_chunk_src_start->GetPtr<void>();
+      scatter.n_write = p.kpool_tail_n_write->GetPtr<void>();
+      scatter.n_rows = static_cast<int>(p.kpool_tail_n_write->shape[0]);
+      scatter.pool = pool;
+      InvokeScatterKpoolTailUpdates(scatter, input_data.stream);
+    }
   }
 
   if (context_use_dsa) {
@@ -287,7 +378,7 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
     llm_kernels::nvidia::fused_rope_quant_scale(
         /*q=*/input_data.q_ptr,
         /*weights=*/input_data.weights_ptr,
-        /*freqs_cis=*/rotary_embedding_cuda_->cos_sin_cache_,
+        /*freqs_cis=*/rope_head_dim_ > 0 ? rotary_embedding_cuda_->cos_sin_cache_ : nullptr,
         /*positions=*/input_data.rotary_pos.template GetPtr<int64_t>(),
         /*output_q_fp8=*/workspace.q_fp8_ptr,
         /*output_scale=*/workspace.q_scale_ptr, n_heads_inv_sqrt_, softmax_scale_, static_cast<uint32_t>(n_heads_),
@@ -300,8 +391,7 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
     const size_t num_chunks = input_data.chunk_token_starts_host->shape[0] - 1;
 
     void* cache = input_data.layer_indexer_kv_cache_ptr_tensor->template GetPtr<void*>()[1 + layer_index_ * 2];
-    const int32_t max_num_blocks_per_seq =
-        static_cast<int32_t>(input_data.block_table_tensor->GetElementNumber() / input_data.batch_size);
+    const int32_t max_num_blocks_per_seq = static_cast<int32_t>(input_data.block_table_tensor->shape[1]);
 
     for (size_t c = 0; c < num_chunks; ++c) {
       const size_t chunk_q_start = static_cast<size_t>(token_starts[c]);
@@ -316,8 +406,8 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
             page_bits_, llm_kernels::nvidia::fused_gather_indexer_cache, workspace.k_fp8_ptr, workspace.k_scale_ptr,
             cache, input_data.block_table_tensor->template GetPtr<void>(),
             input_data.seq_len_offset_tensor.template GetPtr<size_t>(), static_cast<uint32_t>(input_data.batch_size),
-            chunk_kv_tokens, static_cast<int64_t>(block_stride_), max_num_blocks_per_seq,
-            static_cast<int32_t>(compress_ratio_), gather_offset, input_data.stream);
+            chunk_kv_tokens, static_cast<int64_t>(block_stride_), max_num_blocks_per_seq, gather_offset,
+            input_data.stream);
       }
 
       // 6b. Compute MQA logits
@@ -330,7 +420,7 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
 
       // 6c. TopK selection
       SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_, chunk_q_start,
-                           chunk_q_tokens, dynamic_aligned_seq_len_kv);
+                           chunk_q_tokens, dynamic_aligned_seq_len_kv, use_kpool_);
     }
   }
 

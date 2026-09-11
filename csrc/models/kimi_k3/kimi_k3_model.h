@@ -7,6 +7,7 @@
 #include "models/base/attention_meta/attention_meta_creator.h"
 #include "models/common/common_model.h"
 #include "models/kimi_k3/attention_meta/kimi_k3_attention_meta_creator.h"
+#include "modules/attention/kimi_delta_attention.h"
 #include "modules/attention/multihead_latent_attention.h"
 #include "modules/basic/add.h"
 #include "modules/basic/attn_res.h"
@@ -53,6 +54,7 @@ class KimiK3DecoderLayer {
 
   // Either mla_ or kda_ is non-null, per kimi_linear_config.kda_layers.
   std::unique_ptr<MultiHeadLatentAttention> mla_;
+  std::unique_ptr<KimiDeltaAttention> kda_;
 
   // Either mlp_ (dense layer) or moe_ + shared_mlp_ + expert_gate_ (MoE layer) is non-null,
   // per moe_config.first_k_dense_replace.

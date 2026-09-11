@@ -10,7 +10,7 @@
 
 namespace ksana_llm {
 
-class KimiLinearWeightLoader final : public DeepSeekV3WeightLoader {
+class KimiLinearWeightLoader : public DeepSeekV3WeightLoader {
  public:
   KimiLinearWeightLoader(std::shared_ptr<BaseModelConfig> model_config,
                          std::shared_ptr<Environment> env,

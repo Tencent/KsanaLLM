@@ -59,10 +59,10 @@ AttentionMetaCreator::MetaArrays DeepSeekV3AttentionMetaCreator::BuildAttentionM
   auto& dsv3_shared = static_cast<DeepSeekV3SharedAttentionMeta&>(shared_meta);
   dsv3_shared.indexer.cu_seq_len_start_tensor.shape = {0};
   dsv3_shared.indexer.cu_seq_len_end_tensor.shape = {0};
+  dsv3_shared.indexer.cu_seq_len_k_start_tensor.shape = {0};
+  dsv3_shared.indexer.cu_seq_len_k_end_tensor.shape = {0};
   dsv3_shared.indexer.batch_indices_tensor.shape = {0};
-  if (!dsv3_shared.indexer.expanded_seq_len_tensor.shape.empty()) {
-    dsv3_shared.indexer.expanded_seq_len_tensor.shape = {0};
-  }
+  dsv3_shared.indexer.compressed_seq_len_offset_tensor.shape = {0};
   dsv3_shared.indexer.dp_context_tokens = 0;
   dsv3_shared.indexer.dp_decode_tokens = 0;
 

@@ -86,11 +86,16 @@ struct NopeVecType<192> {
   using type = int4;                   // 128-bit vector
   static constexpr int elem_bits = 3;  // covers 1<<3 bf16
 };
+// GLM-5.3-Flash (pure-nope MLA, qk_rope_head_dim == 0)
+template <>
+struct NopeVecType<256> {
+  using type = int4;                   // 128-bit vector
+  static constexpr int elem_bits = 3;  // covers 1<<3 bf16
+};
 
-template <typename T, int QK_NOPE_HEAD_DIM, int HEAD_CHUNK_SIZE, int NUM_HEAD_CHUNKS>
+template <typename T, int QK_NOPE_HEAD_DIM, int QK_ROPE_HEAD_DIM, int HEAD_CHUNK_SIZE, int NUM_HEAD_CHUNKS>
 __global__ void concat_mla_k_kernel(T* __restrict__ k, const T* __restrict__ k_nope, const T* __restrict__ k_rope,
                                     const int num_tokens) {
-  constexpr int QK_ROPE_HEAD_DIM = 64;
   constexpr int K_HEAD_DIM = QK_NOPE_HEAD_DIM + QK_ROPE_HEAD_DIM;
   constexpr int NUM_HEADS = HEAD_CHUNK_SIZE * NUM_HEAD_CHUNKS;
   constexpr int K_STRIDE_0 = NUM_HEADS * K_HEAD_DIM;
@@ -109,7 +114,8 @@ __global__ void concat_mla_k_kernel(T* __restrict__ k, const T* __restrict__ k_n
 
   using NopeVec = typename NopeVecType<QK_NOPE_HEAD_DIM>::type;
   using RopeVec = int;  // 4B/thread，32 thread = 128B/row
-  static_assert(sizeof(RopeVec) * 32 == QK_ROPE_HEAD_DIM * sizeof(nv_bfloat16), "rope vec mismatch");
+  static_assert(QK_ROPE_HEAD_DIM == 0 || sizeof(RopeVec) * 32 == QK_ROPE_HEAD_DIM * sizeof(nv_bfloat16),
+                "rope vec mismatch");
 
   const int head_row0 = head_chunk_id * HEAD_CHUNK_SIZE;
 
@@ -119,18 +125,26 @@ __global__ void concat_mla_k_kernel(T* __restrict__ k, const T* __restrict__ k_n
   NopeVec* __restrict__ nope_dst =
       reinterpret_cast<NopeVec*>(k + token_id * K_STRIDE_0 + head_row0 * K_STRIDE_1) + lane_id;
 
-  RopeVec* __restrict__ rope_dst =
-      reinterpret_cast<RopeVec*>(k + token_id * K_STRIDE_0 + head_row0 * K_STRIDE_1 + QK_NOPE_HEAD_DIM) + lane_id;
-
   constexpr int NOPE_SRC_STRIDE_V = (K_NOPE_STRIDE_1 >> NopeVecType<QK_NOPE_HEAD_DIM>::elem_bits);
   constexpr int NOPE_DST_STRIDE_V = (K_STRIDE_1 >> NopeVecType<QK_NOPE_HEAD_DIM>::elem_bits);
   constexpr int ROPE_DST_STRIDE_V = (K_STRIDE_1 >> 1);  // int covers 2 bf16
 
-  const RopeVec* rope_base = reinterpret_cast<const RopeVec*>(k_rope + token_id * K_ROPE_STRIDE_0);
+  const RopeVec* __restrict__ rope_base = nullptr;
+  RopeVec* __restrict__ rope_dst = nullptr;
+  if constexpr (QK_ROPE_HEAD_DIM > 0) {
+    rope_base = reinterpret_cast<const RopeVec*>(k_rope + token_id * K_ROPE_STRIDE_0);
+    rope_dst =
+        reinterpret_cast<RopeVec*>(k + token_id * K_STRIDE_0 + head_row0 * K_STRIDE_1 + QK_NOPE_HEAD_DIM) + lane_id;
+  }
+
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaGridDependencySynchronize();
 #endif
-  const RopeVec rope_val = ld_na_global_v1(rope_base + lane_id);
+
+  RopeVec rope_val{};
+  if constexpr (QK_ROPE_HEAD_DIM > 0) {
+    rope_val = ld_na_global_v1(rope_base + lane_id);
+  }
 
   if constexpr (QK_NOPE_HEAD_DIM == 128) {
     static_assert(std::is_same_v<NopeVec, int2>);
@@ -146,16 +160,20 @@ __global__ void concat_mla_k_kernel(T* __restrict__ k, const T* __restrict__ k_n
       }
 
       st_na_global_v2(nope_dst, cur);
-      st_na_global_v1(rope_dst, rope_val);
+      if constexpr (QK_ROPE_HEAD_DIM > 0) {
+        st_na_global_v1(rope_dst, rope_val);
+      }
 
       nope_src += NOPE_SRC_STRIDE_V;
       nope_dst += NOPE_DST_STRIDE_V;
-      rope_dst += ROPE_DST_STRIDE_V;
+      if constexpr (QK_ROPE_HEAD_DIM > 0) {
+        rope_dst += ROPE_DST_STRIDE_V;
+      }
 
       cur = next;
     }
   } else {
-    static_assert(QK_NOPE_HEAD_DIM == 192);
+    static_assert(QK_NOPE_HEAD_DIM == 192 || QK_NOPE_HEAD_DIM == 256);
     static_assert(std::is_same_v<NopeVec, int4>);
     constexpr int REQUIRED_NOPE_THREADS = (QK_NOPE_HEAD_DIM >> NopeVecType<QK_NOPE_HEAD_DIM>::elem_bits);
     NopeVec cur = lane_id < REQUIRED_NOPE_THREADS ? ld_na_global_v4(nope_src) : NopeVec{};
@@ -173,11 +191,15 @@ __global__ void concat_mla_k_kernel(T* __restrict__ k, const T* __restrict__ k_n
       if (lane_id < REQUIRED_NOPE_THREADS) {
         st_na_global_v4(nope_dst, cur);
       }
-      st_na_global_v1(rope_dst, rope_val);
+      if constexpr (QK_ROPE_HEAD_DIM > 0) {
+        st_na_global_v1(rope_dst, rope_val);
+      }
 
       nope_src += NOPE_SRC_STRIDE_V;
       nope_dst += NOPE_DST_STRIDE_V;
-      rope_dst += ROPE_DST_STRIDE_V;
+      if constexpr (QK_ROPE_HEAD_DIM > 0) {
+        rope_dst += ROPE_DST_STRIDE_V;
+      }
 
       cur = next;
     }
@@ -187,56 +209,71 @@ __global__ void concat_mla_k_kernel(T* __restrict__ k, const T* __restrict__ k_n
 template <typename T>
 void concat_mla_k(const T* k_nope, const T* k_rope, T* k, const int num_tokens, const int num_heads,
                   const int qk_nope_head_dim, const int qk_rope_head_dim, cudaStream_t stream) {
-  KLLM_KERNEL_CHECK_WITH_INFO(qk_nope_head_dim == 128 || qk_nope_head_dim == 192,
-                              "Only support qk_nope_head_dim == 128 or qk_nope_head_dim == 192");
-  KLLM_KERNEL_CHECK_WITH_INFO(qk_rope_head_dim == 64, "Only support qk_rope_head_dim == 64");
+  KLLM_KERNEL_CHECK_WITH_INFO(qk_nope_head_dim == 128 || qk_nope_head_dim == 192 || qk_nope_head_dim == 256,
+                              "Only support qk_nope_head_dim == 128, 192 or 256");
+  KLLM_KERNEL_CHECK_WITH_INFO(qk_rope_head_dim == 64 || qk_rope_head_dim == 0,
+                              "Only support qk_rope_head_dim == 64 or 0");
 
   constexpr int num_warps_per_block = 32;
   const int block_size = num_warps_per_block * 32;  // 1024
 
-#define LAUNCH_CONCAT_MLA_K_KERNEL(HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS)                                   \
+#define LAUNCH_CONCAT_MLA_K_KERNEL(HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS, ROPE_DIM)                         \
   do {                                                                                                 \
     const int grid_size = div_up(num_tokens * NUM_HEAD_CHUNKS, num_warps_per_block);                   \
     if (qk_nope_head_dim == 128) {                                                                     \
-      auto kernel = concat_mla_k_kernel<T, 128, HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS>;                     \
+      auto kernel = concat_mla_k_kernel<T, 128, ROPE_DIM, HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS>;           \
+      LAUNCH_KERNEL_WITH_PDL(kernel, grid_size, block_size, 0, stream, k, k_nope, k_rope, num_tokens); \
+    } else if (qk_nope_head_dim == 192) {                                                              \
+      auto kernel = concat_mla_k_kernel<T, 192, ROPE_DIM, HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS>;           \
       LAUNCH_KERNEL_WITH_PDL(kernel, grid_size, block_size, 0, stream, k, k_nope, k_rope, num_tokens); \
     } else {                                                                                           \
-      assert(qk_nope_head_dim == 192);                                                                 \
-      auto kernel = concat_mla_k_kernel<T, 192, HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS>;                     \
+      assert(qk_nope_head_dim == 256);                                                                 \
+      auto kernel = concat_mla_k_kernel<T, 256, ROPE_DIM, HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS>;           \
       LAUNCH_KERNEL_WITH_PDL(kernel, grid_size, block_size, 0, stream, k, k_nope, k_rope, num_tokens); \
     }                                                                                                  \
   } while (0)
 
+#define DISPATCH_BY_ROPE(HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS)              \
+  do {                                                                  \
+    if (qk_rope_head_dim == 64) {                                       \
+      LAUNCH_CONCAT_MLA_K_KERNEL(HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS, 64); \
+    } else {                                                            \
+      assert(qk_rope_head_dim == 0);                                    \
+      LAUNCH_CONCAT_MLA_K_KERNEL(HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS, 0);  \
+    }                                                                   \
+  } while (0)
+
   switch (num_heads) {
     case 1:
-      LAUNCH_CONCAT_MLA_K_KERNEL(1, 1);
+      DISPATCH_BY_ROPE(1, 1);
       break;
     case 2:
-      LAUNCH_CONCAT_MLA_K_KERNEL(2, 1);
+      DISPATCH_BY_ROPE(2, 1);
       break;
     case 4:
-      LAUNCH_CONCAT_MLA_K_KERNEL(4, 1);
+      DISPATCH_BY_ROPE(4, 1);
       break;
     case 8:
-      LAUNCH_CONCAT_MLA_K_KERNEL(4, 2);
+      DISPATCH_BY_ROPE(4, 2);
       break;
     case 16:
-      LAUNCH_CONCAT_MLA_K_KERNEL(4, 4);
+      DISPATCH_BY_ROPE(4, 4);
       break;
     case 32:
-      LAUNCH_CONCAT_MLA_K_KERNEL(4, 8);
+      DISPATCH_BY_ROPE(4, 8);
       break;
     case 64:
-      LAUNCH_CONCAT_MLA_K_KERNEL(4, 16);
+      DISPATCH_BY_ROPE(4, 16);
       break;
     case 128:
-      LAUNCH_CONCAT_MLA_K_KERNEL(4, 32);
+      DISPATCH_BY_ROPE(4, 32);
       break;
     default:
       KLLM_KERNEL_THROW("Unsupported num_heads: %d", num_heads);
   }
 
 #undef LAUNCH_CONCAT_MLA_K_KERNEL
+#undef DISPATCH_BY_ROPE
 }
 
 #define CONCAT_MLA_K(T) \

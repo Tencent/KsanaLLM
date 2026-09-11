@@ -40,11 +40,16 @@ class TopKLayer : public BaseLayer {
                    int64_t workspace_stride_bytes, const Tensor* metadata, Tensor* output,
                    const Tensor* batch_indices = nullptr, const LayerExecContext& exec_ctx = {});
 
+  // KPool path: pool-level radix top-K for the NSA kpool indexer.
+  Status ForwardKPool(const Tensor* scores, const Tensor* lengths, const Tensor* seq_lens, const Tensor* page_table,
+                      Tensor* output, const Tensor* batch_indices = nullptr, const LayerExecContext& exec_ctx = {});
+
   void SetUseV2(bool use_v2) { use_v2_ = use_v2; }
 
  private:
   uint32_t k_ = 512;
   uint32_t page_bits_ = 4;
+  uint32_t pool_size_ = 1;
   bool use_v2_ = true;
 };
 

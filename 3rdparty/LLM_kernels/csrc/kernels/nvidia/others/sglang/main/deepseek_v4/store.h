@@ -58,13 +58,12 @@ void fused_store_indexer_cache(const void* input, void* cache, const void* indic
 //     [0 .. 128*page_size) : FP8-E4M3 values
 //     [128*page_size .. )  : float32 scale (4 bytes per slot)
 // block_table    : [batch_size, max_num_blocks_per_seq] IndicesT
-// seq_len_offset : [batch_size + 1] size_t, cumulative uncompressed lengths
-//                  (divided by compress_ratio internally)
+// seq_len_offset : [batch_size + 1] size_t, cumulative COMPRESSED lengths
 template <typename Float, typename IndicesT, uint32_t kPageBits>
 void fused_gather_indexer_cache(void* k_fp8, void* k_scale, const void* cache, const void* block_table,
                                 const size_t* seq_len_offset, uint32_t batch_size, uint32_t total_tokens,
-                                int64_t page_stride, int32_t max_num_blocks_per_seq, int32_t compress_ratio,
-                                int32_t gather_offset, cudaStream_t stream);
+                                int64_t page_stride, int32_t max_num_blocks_per_seq, int32_t gather_offset,
+                                cudaStream_t stream);
 
 #define DISPATCH_STORE_BY_PAGE_BITS(page_bits, func, ...)              \
   switch (page_bits) {                                                 \

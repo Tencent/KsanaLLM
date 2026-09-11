@@ -3,7 +3,6 @@
 ==============================================================================*/
 
 #include "model_loader/weight_loader/model_weight_loader.h"
-#include <future>
 
 #include "model_loader/model_loader_utils.h"
 #include "model_loader/weight_loader/model_weight_loader_factory.h"

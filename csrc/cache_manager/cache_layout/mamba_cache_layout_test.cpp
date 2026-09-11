@@ -130,4 +130,99 @@ TEST(MambaModelCacheLayoutTest, NonHybridModelsUnchanged) {
   EXPECT_FALSE(layout->IsBlockCacheTypeExist("mamba-state"));
   EXPECT_NE(layout->GetBlockCacheLayout("kv-cache"), nullptr);
 }
+
+// ============================================================
+// Hybrid kv-cache: linear-attention layers get zero-size placeholders
+// ============================================================
+
+namespace {
+// MHA per-layer bytes under MakeMambaModelConfig geometry:
+//   num_key_value_heads(8) * (size_per_head(128) + size_per_head(128)) * 2(fp16) * block_token_num(16)
+constexpr size_t kMhaHybridPerLayerBytes = 8u * (128u + 128u) * 2u * 16u;
+
+std::shared_ptr<BaseModelConfig> MakeMhaHybridConfig(KimiLinearAttnConfig& kimi_linear) {
+  auto cfg = std::make_shared<BaseModelConfig>();
+  cfg->type = "kimi_k3";
+  cfg->num_layer = 4;
+  cfg->num_key_value_heads = 8;
+  cfg->size_per_head = 128;
+  cfg->weight_data_type = TYPE_FP16;
+  cfg->use_linear_attn = true;
+  // 1-based ids {1, 3}: layers 0 and 2 are KDA (linear), layers 1 and 3 full.
+  kimi_linear.kda_layers = {1u, 3u};
+  cfg->kimi_linear = &kimi_linear;
+  return cfg;
+}
+
+std::shared_ptr<BaseModelConfig> MakeMhaHybridConfig(GdnConfig& gdn) {
+  auto cfg = std::make_shared<BaseModelConfig>();
+  cfg->type = "qwen3_5";
+  cfg->num_layer = 4;
+  cfg->num_key_value_heads = 8;
+  cfg->size_per_head = 128;
+  cfg->weight_data_type = TYPE_FP16;
+  cfg->use_linear_attn = true;
+  // 0-based ids {1, 3}: layers 1 and 3 are full, layers 0 and 2 GDN (linear).
+  gdn.full_attention_layers = {1u, 3u};
+  cfg->gdn = &gdn;
+  return cfg;
+}
+}  // namespace
+
+TEST(MambaModelCacheLayoutTest, KdaHybridKvCacheSkipsLinearLayers) {
+  KimiLinearAttnConfig kimi_linear;
+  auto model_cfg = MakeMhaHybridConfig(kimi_linear);
+  auto layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg);
+  layout->Initialize(*model_cfg, MakePipelineConfig(model_cfg->num_layer), MakeRuntimeConfig());
+
+  auto kv = layout->GetBlockCacheLayout("kv-cache");
+  // Only the two full-attn layers own kv-cache.
+  EXPECT_EQ(kv->GetBlockCacheSize(), 2u * kMhaHybridPerLayerBytes);
+
+  // Linear layers: zero-size placeholder at offset 0, never dereferenced.
+  EXPECT_EQ(kv->GetKvCacheLayerOffsets(0, "attention").k_offset, 0u);
+  EXPECT_EQ(kv->GetKvCacheLayerOffsets(2, "attention").k_offset, 0u);
+
+  // Full-attn layers pack tightly: layer 1 at block start, layer 3 right after.
+  const auto full1 = kv->GetKvCacheLayerOffsets(1, "attention");
+  const auto full3 = kv->GetKvCacheLayerOffsets(3, "attention");
+  EXPECT_EQ(full1.k_offset, 0u);
+  EXPECT_EQ(full1.v_offset, kMhaHybridPerLayerBytes / 2);
+  EXPECT_EQ(full3.k_offset, kMhaHybridPerLayerBytes);
+  EXPECT_EQ(full3.v_offset, kMhaHybridPerLayerBytes + kMhaHybridPerLayerBytes / 2);
+}
+
+TEST(MambaModelCacheLayoutTest, GdnHybridKvCacheSkipsLinearLayers) {
+  GdnConfig gdn;
+  auto model_cfg = MakeMhaHybridConfig(gdn);
+  auto layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg);
+  layout->Initialize(*model_cfg, MakePipelineConfig(model_cfg->num_layer), MakeRuntimeConfig());
+
+  auto kv = layout->GetBlockCacheLayout("kv-cache");
+  // Same expectation as the KDA case: GDN layers 0/2 own no kv-cache.
+  EXPECT_EQ(kv->GetBlockCacheSize(), 2u * kMhaHybridPerLayerBytes);
+  EXPECT_EQ(kv->GetKvCacheLayerOffsets(0, "attention").k_offset, 0u);
+  EXPECT_EQ(kv->GetKvCacheLayerOffsets(2, "attention").k_offset, 0u);
+  EXPECT_EQ(kv->GetKvCacheLayerOffsets(1, "attention").k_offset, 0u);
+  EXPECT_EQ(kv->GetKvCacheLayerOffsets(3, "attention").k_offset, kMhaHybridPerLayerBytes);
+}
+
+TEST(MambaModelCacheLayoutTest, MtpLayersKeepFullKvCache) {
+  KimiLinearAttnConfig kimi_linear;
+  auto model_cfg = MakeMhaHybridConfig(kimi_linear);
+
+  // One MTP layer (global index 4) after the 4 main layers.
+  auto pipeline_cfg = MakePipelineConfig(model_cfg->num_layer);
+  pipeline_cfg.lower_nextn_layer_idx = static_cast<int16_t>(model_cfg->num_layer);
+  pipeline_cfg.upper_nextn_layer_idx = static_cast<int16_t>(model_cfg->num_layer);
+
+  auto layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg);
+  layout->Initialize(*model_cfg, pipeline_cfg, MakeRuntimeConfig());
+
+  auto kv = layout->GetBlockCacheLayout("kv-cache");
+  // Full-attn mains (1, 3) + MTP layer 4; linear layers 0/2 skipped.
+  EXPECT_EQ(kv->GetBlockCacheSize(), 3u * kMhaHybridPerLayerBytes);
+  EXPECT_EQ(kv->GetKvCacheLayerOffsets(4, "attention").k_offset, 2u * kMhaHybridPerLayerBytes);
+}
+
 }  // namespace ksana_llm

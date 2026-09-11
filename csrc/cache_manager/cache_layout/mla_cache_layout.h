@@ -62,8 +62,14 @@ class MlaBlockCacheLayout : public BaseBlockCacheLayout {
       mla_layer_cache_layout->base_offset = mla_layer_base_offset;
       mla_layer_cache_layout->layer_index = layer_index;
 
-      InitLayerCacheLayout(model_config, runtime_config, mla_layer_cache_layout);
-      mla_layer_base_offset += mla_layer_cache_layout->cache_size;
+      if (!model_config.IsFullLayer(static_cast<uint32_t>(pipeline_config.lower_layer_idx + layer_index))) {
+        mla_layer_cache_layout->k_offset = 0;
+        mla_layer_cache_layout->v_offset = 0;
+        mla_layer_cache_layout->cache_size = 0;
+      } else {
+        InitLayerCacheLayout(model_config, runtime_config, mla_layer_cache_layout);
+        mla_layer_base_offset += mla_layer_cache_layout->cache_size;
+      }
 
       layer_cache_layouts_.push_back(mla_layer_cache_layout);
     }
@@ -90,8 +96,8 @@ class MlaBlockCacheLayout : public BaseBlockCacheLayout {
       // [key/value:
       //             block_token_num x (kv_lora_rank +
       //                                qk_rope_head_dim)]
-      key_value_head_bytes = (model_config.mla->kv_lora_rank + model_config.mla->qk_rope_head_dim) *
-                             GetTypeSize(kv_cache_dtype);
+      key_value_head_bytes =
+          (model_config.mla->kv_lora_rank + model_config.mla->qk_rope_head_dim) * GetTypeSize(kv_cache_dtype);
     }
 
     // mla have only one head.
