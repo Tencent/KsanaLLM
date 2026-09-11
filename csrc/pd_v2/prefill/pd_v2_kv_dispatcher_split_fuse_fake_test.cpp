@@ -516,6 +516,9 @@ TEST_F(SplitFuseTransferFakeTest, FinalChunkTransfersSwaBlocks) {
   t.cached_block_count = 0;
   t.swa_kv_pool_base_va = reinterpret_cast<uint64_t>(remote_swa.data());
   t.swa_kv_block_ids = {0, 1};
+  // 与 swa_kv_block_ids 一一对应的 FA 全局索引：dispatcher 按索引相等与 P 侧
+  // （BuildSwaReq 设 offsets {0,1}）配对，全部命中 → 两块都写入。
+  t.swa_block_idx_offsets = {0, 1};
   t.swa_cached_block_count = 0;
   t.decode_compressor_slot_id = -1;  // no compressor state transfer
 
@@ -546,11 +549,13 @@ TEST_F(SplitFuseTransferFakeTest, FinalChunkTransfersSwaBlocks) {
   EXPECT_EQ(ipc.last_barrier_status_, 0);  // kOk
 }
 
-// SWA alignment invariant: the P-side FA-offset array indexes the D-side SWA
-// block id list (not the array index). With a gap in the P-side offsets, block
-// k must land at D's swa_kv_block_ids[offset_k], not [k]. Offsets {0,2} with
-// D ids {0,1,2} → P block 0 → D block 0, P block 1 → D block 2.
-TEST_F(SplitFuseTransferFakeTest, SwaAlignmentUsesFaOffsetNotArrayIndex) {
+// SWA 配对不变量：D 侧目标列表携带每个块的 FA 全局索引（swa_block_idx_offsets），dispatcher
+// 据此把每个 D 目标与「FA offset 相等」的 P 侧 SWA block 配对 —— 【绝不】按数组位置配对
+// （尾部对齐 / 数组下标两种做法都已验证会错位）。下面构造 P 侧 offsets 有空洞 {0,2}、
+// D 目标覆盖 {0,1,2} 的场景：P 的 offset-0 块写进 D 的 offset-0 槽，P 的 offset-2 块写进
+// D 的 offset-2 槽，而 D 的 offset-1 槽（P 侧没有对应块）保持不被写入。该未配对目标计为
+// missing → dispatch_failed → barrier 上报 kFailed（作为功能错误显式暴露，而不是静默写脏块）。
+TEST_F(SplitFuseTransferFakeTest, SwaPairsByFaOffsetAndFailsOnMissing) {
   MooncakeExecutorConnector remote, sender;
   ASSERT_TRUE(remote.Initialize(ExecConfig("remote", 0, 24000)).OK());
   std::vector<uint8_t> remote_kv(kNumBlocks * kBlockSize, 0);
@@ -571,7 +576,7 @@ TEST_F(SplitFuseTransferFakeTest, SwaAlignmentUsesFaOffsetNotArrayIndex) {
   for (size_t i = 0; i < kSwaBlockSize; ++i) swa_src[kSwaBlockSize + i] = 0xA2;  // offset 2
   std::vector<void*> swa_ptrs = {swa_src.data(), swa_src.data() + kSwaBlockSize};
 
-  // P holds offsets {0, 2} (skipped offset 1), D holds {0,1,2}.
+  // P 侧持有 offsets {0, 2}（跳过 offset 1），D 侧目标覆盖 {0,1,2}。
   DecodeTargetLite t;
   t.decode_attn_tp_rank_in_group = 0;
   t.kv_pool_base_va = reinterpret_cast<uint64_t>(remote_kv.data());
@@ -579,6 +584,8 @@ TEST_F(SplitFuseTransferFakeTest, SwaAlignmentUsesFaOffsetNotArrayIndex) {
   t.cached_block_count = 0;
   t.swa_kv_pool_base_va = reinterpret_cast<uint64_t>(remote_swa.data());
   t.swa_kv_block_ids = {0, 1, 2};
+  // D 侧每个目标块的 FA 全局索引（与 swa_kv_block_ids 一一对应）。
+  t.swa_block_idx_offsets = {0, 1, 2};
   t.swa_cached_block_count = 0;
 
   auto fa_dev = std::make_shared<FakeBlockAllocator>(fa_ptrs);
@@ -616,15 +623,17 @@ TEST_F(SplitFuseTransferFakeTest, SwaAlignmentUsesFaOffsetNotArrayIndex) {
   dispatcher.OnLayerComplete(0, 1, kNumLayers - 1);
   ASSERT_TRUE(dispatcher.WaitUntilIdleForTest());
 
-  // D block 0 (offset 0) gets 0xA1; D block 2 (offset 2) gets 0xA2; D block 1
-  // (offset 1, not held by P) untouched.
+  // D block 0（offset 0）写入 0xA1；D block 2（offset 2）写入 0xA2；D block 1
+  // （offset 1，P 侧无对应块）保持不被写入。
   EXPECT_EQ(std::memcmp(remote_swa.data(), swa_src.data(), kSwaBlockSize), 0);
   std::vector<uint8_t> untouched(kSwaBlockSize, 0);
   EXPECT_EQ(std::memcmp(remote_swa.data() + kSwaBlockSize, untouched.data(), kSwaBlockSize), 0);
   EXPECT_EQ(std::memcmp(remote_swa.data() + 2 * kSwaBlockSize, swa_src.data() + kSwaBlockSize, kSwaBlockSize), 0);
+  // 未配对的 offset-1 目标计为 missing → any_failed → dispatch_failed
+  // → barrier 上报 kFailed（作为功能错误显式暴露，而不是静默写脏块）。
   ASSERT_TRUE(WaitForBarrierOutcomes(barrier, 1));
-  EXPECT_EQ(barrier.CompletedCountForTest(), 1u);
-  EXPECT_EQ(barrier.FailedCountForTest(), 0u);
+  EXPECT_EQ(barrier.FailedCountForTest(), 1u);
+  EXPECT_EQ(ipc.last_barrier_status_, 1);  // kBarrierStatusFailed
 }
 
 // SWA block ptr / offset-array mismatch: dispatcher logs + drops SWA (fail-safe)

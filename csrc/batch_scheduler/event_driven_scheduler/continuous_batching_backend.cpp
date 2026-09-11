@@ -55,6 +55,8 @@ void EmitEventOnce(ScheduleBackendEventType type, size_t dp_idx, const std::shar
 }
 
 size_t GetMaxRequiredTokenNum(size_t token_num, const SpecSchedulingInfo& info) {
+  KLLM_LOG_DEBUG << "GetMaxRequiredTokenNum: token_num=" << token_num
+                 << " extra_token_capacity=" << info.extra_token_capacity;
   return token_num + info.extra_token_capacity;
 }
 
@@ -373,6 +375,8 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
         continue;
       }
 
+      KLLM_LOG_SCHEDULER << "req_id=" << req->req_id << ", max_required_token_num=" << max_required_token_num
+                         << ", step_query_token_num=" << step_query_token_num;
       const size_t req_step_block_num = cache_manager->GetRequestStepBlockNumber(req->req_id, max_required_token_num);
       Status status = cache_manager->AllocateRequestBlocks(
           req->req_id, req_step_block_num, req->kv_cache_blocks, req->swa_kv_cache_blocks,
@@ -615,6 +619,10 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
 
       // Account for user-provided draft tokens (e.g., ASR custom) not counted in
       // seq_token_num, plus MTP/DSpark extra KV tokens from aggregated scheduling info.
+      KLLM_LOG_SCHEDULER << "req_id=" << req->req_id << ". seq_token_num:" << seq_token_num
+                         << ", shared_token_num:" << shared_token_num
+                         << ", draft_tokens:" << req->draft_tokens.spec.size()
+                         << ", extra_kv_tokens:" << GetAggregatedSchedulingInfo().extra_kv_tokens;
       req_step_block_num = cache_manager->GetRequestStepBlockNumber(
           req->req_id, seq_token_num + req->draft_tokens.spec.size() + GetAggregatedSchedulingInfo().extra_kv_tokens);
 

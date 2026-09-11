@@ -697,6 +697,8 @@ void MooncakeEngineConnector::ProcessSubmit(const PendingSubmit& task) {
   stage_payload.kv_block_ids = task.kv_pool_block_ids;
   // DeepSeek-V4: SWA block ids ride the stage payload (shared across targets).
   stage_payload.swa_kv_block_ids = task.swa_c128.swa_kv_block_ids;
+  // 并列的 FA 全局索引：Prefill 按索引相等语义配对，不依赖两端 SWA 窗口位置一致。
+  stage_payload.swa_block_idx_offsets = task.swa_c128.swa_block_idx_offsets;
   std::vector<uint8_t> stage_buf;
   SerializePrefillStagePayload(stage_payload, &stage_buf);
 

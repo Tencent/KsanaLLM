@@ -414,6 +414,178 @@ TEST_F(EngineConnectorFakeTest, SnapshotWithoutStageAssignmentStaysClosed) {
   ASSERT_TRUE(conn.Shutdown().OK());
 }
 
+// ---- Prefill-side stage reception (OnPrefillReq) ----------------------------
+//
+// The handler is driven directly (the notify-poller → DispatchOne wiring is
+// covered elsewhere): the test stages a payload in the connector's own
+// HostStagePool and hands OnPrefillReq the PrefillRequest notify that would
+// normally carry the slot reference. In the real path the payload arrives via
+// RDMA WRITE; the fake TransferEngine::submitTransfer is an in-process memcpy,
+// so writing the slot directly is equivalent to that WRITE.
+
+namespace {
+
+// Serialize `payload` into slot `start_slot` of `conn`'s stage pool, then build
+// the PrefillRequest notify that references it.
+Notification MakePrefillReqNotify(MooncakeEngineConnector& conn, const PrefillStagePayload& payload, uint64_t req_id,
+                                 const std::string& decode_addr, std::vector<DecodeTarget> targets = {},
+                                 uint32_t start_slot = 0, uint32_t n_slots = 1) {
+  std::vector<uint8_t> stage_buf;
+  SerializePrefillStagePayload(payload, &stage_buf);
+  std::memcpy(conn.stage_pool_->SlotPtr(start_slot), stage_buf.data(), stage_buf.size());
+
+  PrefillRequest req;
+  req.decode_engine_inference_addr = decode_addr;
+  req.req_id = req_id;
+  req.stage_start_slot = start_slot;
+  req.stage_n_slots = n_slots;
+  req.stage_payload_bytes = static_cast<uint32_t>(stage_buf.size());
+  req.decode_targets = std::move(targets);
+
+  std::vector<uint8_t> body;
+  SerializePrefillRequest(req, &body);
+  return Notification{kChPrefillReq, std::string(body.begin(), body.end())};
+}
+
+// Decode-side replies drained from the originating tent, split by channel.
+struct DrainedReplies {
+  std::vector<StageAck> stage_acks;
+  std::vector<PrefillRequestComplete> completes;
+};
+
+DrainedReplies DrainReplies(EngineTentWrapper& tent) {
+  std::vector<Notification> got;
+  EXPECT_TRUE(tent.ReceiveNotifications(&got).OK());
+  DrainedReplies out;
+  for (const auto& n : got) {
+    const auto* p = reinterpret_cast<const uint8_t*>(n.msg.data());
+    if (n.name == kChStageAck) {
+      StageAck ack;
+      EXPECT_GT(DeserializeStageAck(p, n.msg.size(), &ack), 0u);
+      out.stage_acks.push_back(ack);
+    } else if (n.name == kChPrefillComplete) {
+      PrefillRequestComplete c;
+      EXPECT_GT(DeserializePrefillRequestComplete(p, n.msg.size(), &c), 0u);
+      out.completes.push_back(c);
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+// SWA ids 非空但 FA 索引列表长度不一致（对端版本过旧未携带 offsets，或 payload 损坏）：
+// 必须拒绝该 stage —— 不派发给 incoming hook（Prefill dispatcher 无法按索引安全配对，
+// 带病下发会让 Decode 滑窗读空 → 乱码），回 StageAck{err_code=1} 让 Decode 释放 stage
+// credits，并回 PrefillRequestComplete{kFailed} 让请求显式失败可重试。
+TEST_F(EngineConnectorFakeTest, OnPrefillReqRejectsSwaIdsOffsetsMismatch) {
+  MooncakeEngineConnector conn;
+  PdV2ConnectorConfig c = EngineConfig(NodeRole::kPrefill, "pre:1", "P2PHANDSHAKE");
+  // 小池子：只服务这段控制面用例，不用默认 2 GB。
+  c.engine.control_stage_pool_bytes = 4 * HostStagePool::kSlotSize;
+  c.engine.control_stage_max_peers = 2;
+  ASSERT_TRUE(conn.Initialize(c).OK());
+  ASSERT_NE(conn.stage_pool_, nullptr);
+
+  // Decode-side tent that receives the replies Prefill sends back.
+  EngineTentWrapper decode_tent;
+  ASSERT_TRUE(decode_tent.Initialize("P2PHANDSHAKE", "dec:1").OK());
+
+  std::atomic<int> hook_calls{0};
+  conn.RegisterIncomingHook(
+      [](const IncomingPrefillRequest&, void* ctx) { static_cast<std::atomic<int>*>(ctx)->fetch_add(1); }, &hook_calls);
+
+  PrefillStagePayload payload;
+  payload.input_tokens = {1, 2, 3};
+  payload.swa_kv_block_ids = {20, 21};
+  payload.swa_block_idx_offsets = {10};  // 长度不匹配（应为 2）
+  conn.OnPrefillReq(MakePrefillReqNotify(conn, payload, /*req_id=*/4242, "dec:1"));
+
+  EXPECT_EQ(hook_calls.load(), 0) << "mismatched SWA lists must not reach the Prefill hook";
+
+  const DrainedReplies replies = DrainReplies(decode_tent);
+  ASSERT_EQ(replies.stage_acks.size(), 1u) << "Decode must get the StageAck or its credit ring leaks";
+  EXPECT_EQ(replies.stage_acks[0].req_id, 4242u);
+  EXPECT_EQ(replies.stage_acks[0].err_code, 1u);  // 1 = stage payload unusable
+  ASSERT_EQ(replies.completes.size(), 1u) << "Decode must be told the request failed";
+  EXPECT_EQ(replies.completes[0].req_id, 4242u);
+  EXPECT_EQ(replies.completes[0].status, PdCompleteStatus::kFailed);
+  EXPECT_TRUE(replies.completes[0].generated_tokens.empty());
+
+  ASSERT_TRUE(conn.Shutdown().OK());
+}
+
+// 对照：ids/offsets 一一对应时正常派发 —— hook 拿到 input_tokens，且每个
+// decode_target 被填入 stage payload 的 KV/SWA 列表（Prefill dispatcher 的写入目标），
+// StageAck err_code=0，且成功路径【不】回 PrefillRequestComplete。
+TEST_F(EngineConnectorFakeTest, OnPrefillReqDispatchesMatchingSwaLists) {
+  MooncakeEngineConnector conn;
+  PdV2ConnectorConfig c = EngineConfig(NodeRole::kPrefill, "pre:1", "P2PHANDSHAKE");
+  c.engine.control_stage_pool_bytes = 4 * HostStagePool::kSlotSize;
+  c.engine.control_stage_max_peers = 2;
+  ASSERT_TRUE(conn.Initialize(c).OK());
+
+  EngineTentWrapper decode_tent;
+  ASSERT_TRUE(decode_tent.Initialize("P2PHANDSHAKE", "dec:1").OK());
+
+  // Captures what the hook receives (single-threaded: OnPrefillReq calls it inline).
+  struct HookSink {
+    int calls = 0;
+    uint64_t req_id = 0;
+    std::string decode_addr;
+    std::vector<int> input_tokens;
+    uint32_t num_targets = 0;
+    std::vector<int> target_kv_ids;
+    std::vector<int> target_swa_ids;
+    std::vector<uint32_t> target_swa_offsets;
+  } sink;
+  conn.RegisterIncomingHook(
+      [](const IncomingPrefillRequest& in, void* ctx) {
+        auto* s = static_cast<HookSink*>(ctx);
+        ++s->calls;
+        s->req_id = in.req_id;
+        s->decode_addr = in.decode_engine_inference_addr;
+        s->input_tokens = in.input_tokens;
+        s->num_targets = in.num_decode_targets;
+        // decode_targets_wire is a pointer to DecodeTarget[num_decode_targets].
+        const auto* targets = static_cast<const DecodeTarget*>(in.decode_targets_wire);
+        if (targets != nullptr && in.num_decode_targets > 0) {
+          s->target_kv_ids = targets[0].kv_block_ids;
+          s->target_swa_ids = targets[0].swa_kv_block_ids;
+          s->target_swa_offsets = targets[0].swa_block_idx_offsets;
+        }
+      },
+      &sink);
+
+  PrefillStagePayload payload;
+  payload.input_tokens = {11, 12, 13, 14};
+  payload.kv_block_ids = {5, 6};
+  payload.swa_kv_block_ids = {20, 21};
+  payload.swa_block_idx_offsets = {10, 11};
+  DecodeTarget t0;
+  t0.decode_attn_tp_rank_in_group = 0;
+  DecodeTarget t1;
+  t1.decode_attn_tp_rank_in_group = 1;
+  conn.OnPrefillReq(MakePrefillReqNotify(conn, payload, /*req_id=*/77, "dec:1", {t0, t1}));
+
+  EXPECT_EQ(sink.calls, 1);
+  EXPECT_EQ(sink.req_id, 77u);
+  EXPECT_EQ(sink.decode_addr, "dec:1");
+  EXPECT_EQ(sink.input_tokens, (std::vector<int>{11, 12, 13, 14}));
+  EXPECT_EQ(sink.num_targets, 2u);
+  // The stage payload's lists are copied into every decode_target.
+  EXPECT_EQ(sink.target_kv_ids, (std::vector<int>{5, 6}));
+  EXPECT_EQ(sink.target_swa_ids, (std::vector<int>{20, 21}));
+  EXPECT_EQ(sink.target_swa_offsets, (std::vector<uint32_t>{10, 11}));
+
+  const DrainedReplies replies = DrainReplies(decode_tent);
+  ASSERT_EQ(replies.stage_acks.size(), 1u);
+  EXPECT_EQ(replies.stage_acks[0].err_code, 0u);
+  EXPECT_TRUE(replies.completes.empty());
+
+  ASSERT_TRUE(conn.Shutdown().OK());
+}
+
 }  // namespace mooncake_backend
 }  // namespace pd_v2
 }  // namespace ksana_llm

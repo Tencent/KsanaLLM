@@ -46,9 +46,11 @@ enum class RouteArm : uint8_t {
 
 // pd_v2 memory pool类型（SWA / compressor-state 多池传输）。
 //   kMainKv    : 现有主 KV pool（FA / kv-cache），按 block_id * block_size 寻址。
-//   kSwa       : SWA pool（每层 [swa|tail_attn|tail_indexer]），与主 KV 同构，
-//                按 block_id * swa_block_size 寻址；其 tail 区承载 c4 / c4-indexer
-//                compressor 状态，随 SWA block 整块传输。
+//   kSwa       : SWA pool（每层 [swa|tail_attn|tail_indexer]），与主 KV 同构，按
+//                block_id * swa_block_size 寻址，整块传输；tail_attn / tail_indexer 是
+//                block 内的 c4 overlap tail（每块 4 token 的 kv_score），属于 SWA block 自身。
+//                per-request 的 compressor state【不在】本 pool —— 见 kC128State /
+//                kC4State / kC4IndexerState，三者按 slot 各自独立整 slot 直传。
 //   kC128State : per-request c128 compressor 状态池（device Tensor
 //                c128_state_buffer），按 slot_id * slot_stride_bytes 寻址。
 //   kC4State   : per-request c4 compressor 状态池（device Tensor
@@ -67,9 +69,18 @@ enum class PdV2PoolType : uint8_t {
 // 与模型无关：任何启用了 SWA / compressor 的模型填写即可；整体留空 =
 // 无 SWA / compressor 传输（连接器视为 no-op），行为与原有一致。
 struct PdV2SwaC128Submit {
-  // 当前请求的 SWA block ids（Decode 侧分配，全量整块传输）。
-  // 空表示无 SWA 传输。
+  // 当前请求【需要 peer Prefill 写入】的 SWA block ids（Decode 侧分配，并已按 decode 滑窗
+  // 裁剪为尾部至多 W 块）。空表示无 SWA 传输。
   std::vector<int> swa_kv_block_ids;
+
+  // 与 swa_kv_block_ids 一一对应的 FA 全局 block 索引（Decode 侧的
+  // swa_kv_cache_block_idx_offsets）。
+  // 【为什么必须携带】Prefill 与 Decode 的 SWA block 数量/位置【不保证一致】：两端的
+  // prefix 命中范围、为将生成 token 预留的块数都可能不同，导致各自 SWA 窗口覆盖的 FA
+  // 区间错开。若按数组尾部对齐写入，就会把 Prefill 的某一块写进 Decode 的另一块位置，
+  // SWA KV 整体错位 → decode 从第二个 token 起乱码（实测 mtp_step_num>0 时高发）。
+  // 携带 FA 全局索引后，Prefill 按【索引相等】精确配对，与两端块数关系完全解耦。
+  std::vector<uint32_t> swa_block_idx_offsets;
 
   // prefix-cache 命中的 SWA 前缀 block 数量（Decode 侧计算）。这些前缀 SWA block
   // 与其他请求物理共享，peer Prefill 跳过不写，避免覆盖正在 decode 的滑窗 KV。

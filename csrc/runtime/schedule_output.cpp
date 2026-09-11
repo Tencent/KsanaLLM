@@ -445,14 +445,28 @@ static Status SerializeInferRequests(
     // (full) ExecutorInferRequest only — same convention as
     // structured_generator_config above. Subsequent patches don't
     // re-transmit. Empty vector = non-pd_v2, no overhead.
+    // 【维护提示】DecodeTargetLite 新增/删除字段时，必须同步修改 4 处，否则字段会静默丢失：
+    //   1) pd_v2/public/pd_v2_types.h        —— DecodeTargetLite 结构体本身
+    //   2) pd_v2/wire/prefill_request_wire.h —— DecodeTarget 的 MSGPACK_DEFINE_MAP（跨节点 wire）
+    //   3) pd_v2/wire/prefill_request_wire.h —— DecodeTarget::ToLite()（wire → runtime）
+    //   4) 本文件的序列化 + 反序列化（engine → executor 进程内 IPC，必须严格对称）
+    // SerializePod/DeserializePod 是顺序字节流，任何一侧漏写/多写都会让后续字段整段串位。
     SerializePod<size_t>(req->pd_v2.decode_targets.size(), ptr, offset);
     for (const auto& t : req->pd_v2.decode_targets) {
       SerializePod<uint32_t>(t.decode_attn_tp_rank_in_group, ptr, offset);
       SerializePod<uint64_t>(t.kv_pool_base_va, ptr, offset);
       SerializeVector<int>(t.kv_block_ids, ptr, offset);
+      // pd_v2 prefix-cache 提示（FA）：Decode 侧命中的前缀 block 数与命中 token 偏移。
+      // KV dispatcher 跑在 executor 进程，靠这两个字段跳过 Decode 已命中的前缀 block；
+      // 此前漏传导致 executor 侧恒为 0 —— Decode 开启 prefix cache 后 FA 无法跳过任何块。
+      SerializePod<uint32_t>(t.cached_block_count, ptr, offset);
+      SerializePod<uint32_t>(t.decode_prefix_cache_offset, ptr, offset);
       // DeepSeek-V4 SWA + c128_state targets (mirror deserialize side below).
       SerializePod<uint64_t>(t.swa_kv_pool_base_va, ptr, offset);
       SerializeVector<int>(t.swa_kv_block_ids, ptr, offset);
+      // SWA block 的 FA 全局索引：dispatcher 在 executor 进程按索引相等配对本地 SWA block，
+      // 漏传会退化为无法配对（写不出 SWA 或写错块）。
+      SerializeVector<uint32_t>(t.swa_block_idx_offsets, ptr, offset);
       SerializePod<uint32_t>(t.swa_cached_block_count, ptr, offset);
       SerializePod<uint64_t>(t.c128_state_base_va, ptr, offset);
       SerializePod<int32_t>(t.decode_compressor_slot_id, ptr, offset);
@@ -622,9 +636,13 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
         req->pd_v2_decode_targets[i].decode_attn_tp_rank_in_group = DeserializePod<uint32_t>(ptr, offset);
         req->pd_v2_decode_targets[i].kv_pool_base_va = DeserializePod<uint64_t>(ptr, offset);
         DeserializeVector<int>(req->pd_v2_decode_targets[i].kv_block_ids, ptr, offset);
+        // pd_v2 prefix-cache 提示（FA），顺序必须与序列化侧严格一致（见上方维护提示）。
+        req->pd_v2_decode_targets[i].cached_block_count = DeserializePod<uint32_t>(ptr, offset);
+        req->pd_v2_decode_targets[i].decode_prefix_cache_offset = DeserializePod<uint32_t>(ptr, offset);
         // DeepSeek-V4 SWA + c128_state targets (mirror serialize side above).
         req->pd_v2_decode_targets[i].swa_kv_pool_base_va = DeserializePod<uint64_t>(ptr, offset);
         DeserializeVector<int>(req->pd_v2_decode_targets[i].swa_kv_block_ids, ptr, offset);
+        DeserializeVector<uint32_t>(req->pd_v2_decode_targets[i].swa_block_idx_offsets, ptr, offset);
         req->pd_v2_decode_targets[i].swa_cached_block_count = DeserializePod<uint32_t>(ptr, offset);
         req->pd_v2_decode_targets[i].c128_state_base_va = DeserializePod<uint64_t>(ptr, offset);
         req->pd_v2_decode_targets[i].decode_compressor_slot_id = DeserializePod<int32_t>(ptr, offset);

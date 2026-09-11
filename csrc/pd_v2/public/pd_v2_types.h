@@ -78,11 +78,16 @@ struct DecodeTargetLite {
   uint64_t kv_pool_base_va = 0;
   std::vector<int> kv_block_ids;
   // pd_v2 prefix-cache hint. Decode side computes:
-  //   cached_block_count        = req->prefix_cache_len / block_token_num
-  //   decode_prefix_cache_offset = req->prefix_cache_len  (token-level)
+  //   decode_prefix_cache_offset = max(req->prefix_cache_len,
+  //                                    planning_workload.prefill_start_offset)  (token-level;
+  //       后者是权威值 —— 本地 prefix cache 命中由 GlobalCacheQueryHook 写入，global cache
+  //       命中由 UpdateRequestWorkload 写入)
+  //   cached_block_count         = decode_prefix_cache_offset / block_token_num
   // Prefill dispatcher iterates kv_block_ids[cached_block_count..] for
   // RDMA writes — leading cached blocks already valid on Decode and are
   // skipped. See wire DecodeTarget for the full rationale.
+  // 【维护提示】本结构体新增字段时须同步 4 处：本文件、wire DecodeTarget 的 MSGPACK_DEFINE_MAP、
+  // wire DecodeTarget::ToLite()、runtime/schedule_output.cpp 的序列化+反序列化。
   uint32_t cached_block_count = 0;
   uint32_t decode_prefix_cache_offset = 0;
 
@@ -93,7 +98,13 @@ struct DecodeTargetLite {
   // SWA pool (block-addressed, same shape model as the main KV pool):
   //   target_va = swa_kv_pool_base_va + swa_block_id * swa_block_size.
   uint64_t swa_kv_pool_base_va = 0;
+  // Prefill 应写入的 SWA 目标集合（Decode 已裁剪为 decode 滑窗所需的尾部 W 块）。紧凑数组，
+  // 下标与 FA 全局 block 索引【无】对应关系 —— 不可用 FA offset 索引本数组。
   std::vector<int> swa_kv_block_ids;
+  // 与 swa_kv_block_ids 一一对应的 FA 全局 block 索引。Prefill dispatcher 用它把本地 SWA block
+  // 与目标块按【索引相等】配对：两端 SWA 窗口覆盖的 FA 区间可能错开（prefix 命中范围、为将
+  // 生成 token 预留的块数不同），按数组尾部对齐会整体错位一块 → decode 滑窗读到错位 KV（乱码）。
+  std::vector<uint32_t> swa_block_idx_offsets;
   // Number of leading SWA blocks that hit the prefix cache on Decode (shared,
   // content-fixed). Prefill dispatcher skips writing these — symmetric with FA's
   // cached_block_count — so it doesn't overwrite SWA KV another request is

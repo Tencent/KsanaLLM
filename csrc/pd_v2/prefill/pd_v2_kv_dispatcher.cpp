@@ -13,12 +13,14 @@
 #include <cstdlib>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 #include "executor/executor_request_manager.h"
 #include "executor/inflight_resource.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "pd_v2/prefill/pd_v2_kv_barrier.h"
 #include "pd_v2/public/pd_v2_debug_utils.h"
+#include "pd_v2/public/pd_v2_model_traits.h"
 #include "runtime/executor_infer_request.h"
 #include "runtime/infer_stage.h"
 #include "utils/logger.h"
@@ -169,12 +171,12 @@ std::vector<PdV2KvDispatcher::ReqDispatchPlan> PdV2KvDispatcher::BuildDispatchPl
     }
 
     // DeepSeek-V4 SWA source pointers: this Prefill rank's own SWA blocks.
-    // 【方法一】注意：P 开 prefix cache 命中前缀时，P 侧 SWA block 会因滑窗有效性截断而
-    // 【少于】D 侧（D 关 prefix cache 全量分配）——这是合法情形，不能像以前那样"少于就整段
-    // 丢弃"（那会导致 D 的 SWA 全脏 → decode 乱码）。emit_swa_c128 会按 FA 全局 offset 把 P
-    // 持有的这些 SWA block 对齐写到 D 的对应位置，D 缺的前缀 block 落在滑窗外、decode 用不到。
-    // 这里只校验 swa_block_ptrs 与 P 自身的 offset 数组长度一致（二者同源于 swa_kv_cache_blocks，
-    // GetSWABlockPtrs 逐块解析），不一致才是真正的异常并丢弃。
+    // 注意：Prefill 侧的 SWA 块数/覆盖区间与 Decode 侧【可以不同】—— Decode 已把目标收敛为 decode
+    // 滑窗需要的尾部 W 块，而 Prefill 侧持有自己完整的 SWA 窗口，两端 prefix 命中范围与预留块数
+    // 也未必一致。emit_swa_c128 按 FA 全局索引【语义配对】写入，数量/位置不等是正常情形，绝不能
+    // "数量不等就整段丢弃"（那会让 Decode 的滑窗 SWA 全为脏数据 → decode 乱码）。
+    // 这里只校验 swa_block_ptrs 与 Prefill【自身】的 offset 数组长度一致（二者同源于
+    // swa_kv_cache_blocks，GetSWABlockPtrs 逐块解析），不一致才是真正的内部异常并丢弃。
     if (!picked->swa_kv_block_ids.empty()) {
       plan.swa_block_ptrs = req->GetSWABlockPtrs(attn_dp_rank_id);
       if (plan.swa_block_ptrs.size() != req->swa_kv_cache_block_idx_offsets.size()) {
@@ -307,40 +309,64 @@ void PdV2KvDispatcher::DispatchChunkEnd(int rank, uint64_t epoch_id, int layer_i
     const std::vector<void*>& block_ptrs = plan.block_ptrs;
     const uint32_t cached = plan.cached;
 
-    // Skip leading prefix-cached blocks already valid on Decode.
-    // DeepSeek-V4: at the model's final layer, whole-transfer this request's SWA
-    // blocks (source = local SWA block ptrs, target = Decode SWA pool) and its
-    // c128_state slot (source = local c128 slot, target = Decode c128 slot).
-    // Full transfer — no prefix-cache skip this phase — so it fires regardless
-    // of the FA prefix-cache branch. Returns true if any submit failed.
-    // No-op when the plan carries no SWA / c128 source (non-DSv4 request).
+    // 在模型最后一层，写入本请求的 SWA block（源 = 本地 SWA block 指针，
+    // 目标 = Decode SWA pool）以及 c128 / c4 / c4-indexer state slot（源 = 本地 slot，
+    // 目标 = Decode slot）。
+    // SWA 按 FA 全局索引语义配对、至多 W 块（decode 滑窗所需），并跳过 Decode 已命中的共享块；
+    // 三份 compressor state 仍整 slot 直传。该段在最终层触发一次，与 FA 的 prefix-cache
+    // 跳过分支相互独立。返回 true 表示存在提交失败的写入。
+    // 当 plan 未携带 SWA / c128 源（非 DSv4 请求）时为空操作。
     auto emit_swa_c128 = [&](const ReqDispatchPlan& p) -> bool {
       constexpr size_t kMaxSwaEntriesPerBatch = 256;
       const DecodeTargetLite* pk = p.picked;
       const uint64_t rid = static_cast<uint64_t>(p.req->req_id);
       bool any_failed = false;
 
-      // ---- SWA whole-block writes（方法一：按 FA 全局 offset 对齐）----
+      // ---- SWA 整块写入：按 FA 全局索引精确配对，至多写 W 块 ----
       if (!p.swa_block_ptrs.empty() && pk->swa_kv_pool_base_va != 0) {
         uint64_t swa_base = 0, swa_total = 0;
         size_t swa_block_size = 0, swa_num = 0;
         if (deps_.connector->GetLocalSwaPoolShape(&swa_base, &swa_total, &swa_block_size, &swa_num) &&
             swa_block_size > 0) {
-          // P 开 prefix cache 命中前缀时，P 侧 SWA block 会因滑窗有效性截断而少于/错位于 D 侧
-          // （D 关 prefix cache 全量分配，其 swa_kv_block_ids 按 FA offset 升序连续，offset==下标）。
-          // 【绝不能按数组下标对齐】：那样会把 P 的 offset=k 内容写到 D 的 offset=(k-1) 位置，
-          // 导致 D 最近滑窗 block 漏写 → decode 读脏 → 乱码。
-          // 正确做法：用 P 侧每个 SWA block 的 FA 全局 offset (swa_kv_cache_block_idx_offsets[i])
-          // 去索引 D 侧 swa_kv_block_ids（swa_kv_block_ids[off] 即 FA offset==off 的目标块），
-          // 保证 P 的 offset=k 内容写到 D 的 offset=k。P 未持有的前缀 offset（落在滑窗外、decode
-          // 用不到）自然不传。FA block 仍在别处全量传输，不受影响。
-          // TODO(winminkong): 后续可减少swa的传输至多传两个; D节点接收后要修改 swa offset 的状态，
-          // 并且在 D 节点接收后fa block 要清理对应的 D 未接收到的 swa block 的挂载
-          const std::vector<size_t>& p_swa_offsets = p.req->swa_kv_cache_block_idx_offsets;
-          const size_t p_n = std::min(p.swa_block_ptrs.size(), p_swa_offsets.size());
+          // 【寻址方式：按 FA 全局 block 索引精确配对】
+          // Decode 侧在派发前已把 SWA 收敛为 decode 滑窗真正需要的尾部 W 块（见 pd_v2_decode_hook.cpp
+          // 的 DropUnbackedSwaBlocks 调用），并把每块的 FA 全局索引随 stage payload 一并送来
+          // （pk->swa_block_idx_offsets，与 pk->swa_kv_block_ids 一一对应）。本地侧
+          // p.req->swa_kv_cache_block_idx_offsets 是同一语义的 FA 全局索引，故按【索引相等】配对。
+          //
+          // 【为什么不能按数组尾部对齐 —— 已实测的乱码根因】
+          // 两端 SWA 窗口覆盖的 FA 区间【不保证相同】：各自的 prefix 命中范围、为将生成 token 预留
+          // 的块数都可能不同（mtp/DSpark 开启时尤其明显）。实测 input=1014 时 Prefill 侧
+          // offsets={0,1,2,3,4}、Decode 目标 offsets={2,3}：尾部对齐会把 Prefill 的 offset 4 写进
+          // Decode 的 offset 3（decode 首步滑窗最关键的块），SWA KV 整体错位一块 → 从第二个 token
+          // 起乱码。按 FA 索引配对与两端块数/位置关系完全解耦，是唯一稳妥的语义。
+          // 【也不能用 offset 直接索引 Decode 数组】：pk->swa_kv_block_ids 是紧凑数组（下标 0..d_n-1），
+          // 用 FA offset 索引必然越界（历史上导致 SWA 一块都没传出去）。
+          //
+          // 【必须跳过头部 swa_cached 个共享块】它们是 Decode prefix cache 命中的块，内容有效且与
+          // 其它请求【物理共享】(content_fixed)。整块重写会覆盖别人正在 decode 的滑窗 KV，立即乱码。
+          const std::vector<size_t>& p_offsets = p.req->swa_kv_cache_block_idx_offsets;
+          const size_t p_n = std::min(p.swa_block_ptrs.size(), p_offsets.size());
           const size_t d_n = pk->swa_kv_block_ids.size();
+          const size_t d_off_n = pk->swa_block_idx_offsets.size();
+          const size_t swa_cached = static_cast<size_t>(pk->swa_cached_block_count);
+          const size_t swa_window_block_num = SwaWindowBlockNum();
+
+          // 本地 FA 索引 → swa_block_ptrs 下标，供按语义查找。规模 ≤ 本地 SWA 窗口块数。
+          std::unordered_map<uint32_t, size_t> p_offset_to_idx;
+          p_offset_to_idx.reserve(p_n);
+          for (size_t i = 0; i < p_n; ++i) {
+            p_offset_to_idx.emplace(static_cast<uint32_t>(p_offsets[i]), i);
+          }
+
+          // 目标数组按 FA 索引升序：头部 swa_cached 个是 Decode 命中的共享块，不可覆写；
+          // 其余从尾部往前取 decode 滑窗真正需要的最近 W 块。
+          const size_t d_begin = std::min(swa_cached, d_n);
+          const size_t d_writable = d_n - d_begin;
+          const size_t d_want = (swa_window_block_num > 0) ? std::min(d_writable, swa_window_block_num) : d_writable;
+
           std::vector<PdV2ConnectorInterface::KvWriteEntry> sw_entries;
-          sw_entries.reserve(std::min(kMaxSwaEntriesPerBatch, p_n));
+          sw_entries.reserve(std::min(kMaxSwaEntriesPerBatch, d_want));
           auto flush_sw = [&]() {
             if (sw_entries.empty()) return;
             uint64_t batch_id = 0;
@@ -353,29 +379,54 @@ void PdV2KvDispatcher::DispatchChunkEnd(int rank, uint64_t epoch_id, int layer_i
             }
             sw_entries.clear();
           };
-          size_t wrote = 0, skipped_oob = 0;
-          for (size_t i = 0; i < p_n; ++i) {
-            const size_t fa_offset = p_swa_offsets[i];
-            if (fa_offset >= d_n) {
-              // P 该 SWA block 的 FA offset 超出 D 的 SWA 范围（理论上不应发生：D 覆盖全 seq）。
-              // 跳过以防越界写坏 D 的其它内存。
-              ++skipped_oob;
+
+          size_t wrote = 0, missing = 0;
+          for (size_t k = 0; k < d_want; ++k) {
+            const size_t di = d_n - 1 - k;  // 目标下标：从最新块往前
+            if (di >= d_off_n) {
+              // Decode 未提供该块的 FA 索引（对端版本过旧 / payload 异常）：无法安全配对，跳过而
+              // 不是猜一个位置写 —— 写错块会立刻造成乱码，留空则由 content_fixed 机制兜住。
+              ++missing;
               continue;
             }
-            void* source = p.swa_block_ptrs[i];
-            const uint64_t target = pk->swa_kv_pool_base_va + static_cast<uint64_t>(pk->swa_kv_block_ids[fa_offset]) *
+            const auto it = p_offset_to_idx.find(pk->swa_block_idx_offsets[di]);
+            if (it == p_offset_to_idx.end()) {
+              // 本地没有该 FA 索引对应的 SWA block（Decode 需要但 Prefill 侧窗口未覆盖）。
+              ++missing;
+              continue;
+            }
+            void* source = p.swa_block_ptrs[it->second];
+            const uint64_t target = pk->swa_kv_pool_base_va + static_cast<uint64_t>(pk->swa_kv_block_ids[di]) *
                                                                   static_cast<uint64_t>(swa_block_size);
             sw_entries.push_back({target, source, swa_block_size});
             ++wrote;
             if (sw_entries.size() >= kMaxSwaEntriesPerBatch) flush_sw();
           }
           flush_sw();
+          // 正常路径下 missing 恒为 0：Decode 需要的每个 FA 索引，Prefill 都算过并持有对应 SWA block。
+          // 非 0 说明 Decode 有滑窗位置拿不到 KV（留下从未写入的脏 SWA）——这是功能性错误而非可
+          // 忽略的降级：decode 下一步滑窗读到空块就是乱码。典型诱因：两端 sliding_window /
+          // block_token_num 配置不一致、对端为旧版本未携带 swa_block_idx_offsets（d_off_n==0 ⇒
+          // 全部 missing，混部升级场景）、或本地 SWA 指针被 fail-safe 清空。
+          // 因此必须计入 any_failed（barrier 会带 dispatch_failed 上报，Decode 端收到 kFailed、
+          // 请求显式失败并可重试），而不是静默留脏块等乱码。
+          if (missing > 0) {
+            any_failed = true;
+            KLLM_LOG_ERROR << "PdV2KvDispatcher: SWA offset match missing req=" << rid << " missing=" << missing
+                           << " wrote=" << wrote << " p_swa=" << p_n << " d_swa=" << d_n
+                           << " swa_cached=" << swa_cached << " d_want=" << d_want
+                           << " W=" << swa_window_block_num << " p_offsets(" << Vector2Str(p_offsets)
+                           << ") d_offsets(" << Vector2Str(pk->swa_block_idx_offsets)
+                           << ") → Decode 侧有 SWA 位置未收到 KV，本次传输标记失败；"
+                              "请检查两端 SWA 配置/版本是否一致（PD 双端需同版本升级）";
+          }
           KLLM_LOG_DEBUG << "[PD-DUMP][P传输前-SWA] req=" << rid << " peer=" << p.target_server_name
-                         << " wrote_blocks=" << wrote << " p_swa=" << p_n << " d_swa=" << d_n
-                         << " skipped_oob=" << skipped_oob << " swa_block_size=" << swa_block_size
-                         << " swa_kv_pool_base_va=" << Hex(pk->swa_kv_pool_base_va) << " p_swa_offsets("
-                         << Vector2Str(p_swa_offsets) << ") target_swa_block_ids(" << Vector2Str(pk->swa_kv_block_ids)
-                         << ")";
+                         << " wrote_blocks=" << wrote << " missing=" << missing << " p_swa=" << p_n
+                         << " d_swa=" << d_n << " swa_cached=" << swa_cached << " d_want=" << d_want
+                         << " W=" << swa_window_block_num << " swa_block_size=" << swa_block_size
+                         << " swa_kv_pool_base_va=" << Hex(pk->swa_kv_pool_base_va) << " p_offsets("
+                         << Vector2Str(p_offsets) << ") d_offsets(" << Vector2Str(pk->swa_block_idx_offsets)
+                         << ") target_swa_block_ids(" << Vector2Str(pk->swa_kv_block_ids) << ")";
         } else {
           any_failed = true;
           KLLM_LOG_WARNING << "PdV2KvDispatcher: SWA pool shape unavailable, skipping SWA write req=" << rid;

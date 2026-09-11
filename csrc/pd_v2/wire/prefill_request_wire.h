@@ -53,22 +53,30 @@ struct DecodeTarget {
   // admission; sender does not interpret them, only uses them as offsets.
   std::vector<int> kv_block_ids;
 
-  // DeepSeek-V4 SWA block ids in the Decode SWA pool (full request span). Like
-  // kv_block_ids, NOT in the msgpack MAP — carried in
-  // PrefillStagePayload.swa_kv_block_ids and populated on the receiver after the
-  // RDMA stage read. Empty = no SWA transfer.
+  // DeepSeek-V4 在 Decode SWA pool 中的 SWA block ids —— 【Prefill 应写入的目标集合】。
+  // 注意这【不是】请求的全部 SWA block：Decode 在派发前已用 DropUnbackedSwaBlocks 把该请求的
+  // SWA 收敛为 decode 滑窗真正需要的尾部 W 块（W = SwaWindowBlockNum()，DSv4 下为 2），更早的
+  // 历史 SWA block 已被释放并解除与 FA block 的绑定。本列表是【紧凑数组】（下标 0..n-1，与 FA
+  // 全局 block 索引无对应关系），故【切勿】用 FA 全局 offset 索引本数组（必然越界）；
+  // Prefill 侧必须借助并列的 swa_block_idx_offsets 按【FA 全局索引语义】配对。
+  // 与 kv_block_ids 一样，本字段【不在】msgpack MAP 中 —— 由 PrefillStagePayload.swa_kv_block_ids
+  // 承载，接收侧在 RDMA stage 读完后填入。为空表示无 SWA 传输。
   std::vector<int> swa_kv_block_ids;
 
-  // Number of leading SWA blocks in `swa_kv_block_ids` that already hit the
-  // prefix cache on Decode. Those SWA blocks are physically shared (content-
-  // fixed) with other requests via SWACacheManager::AcquireSWABlock, so Decode
-  // already holds valid K/V there and another request may be actively decoding
-  // from them. Prefill's SWA whole-block RDMA write MUST skip these leading
-  // blocks — otherwise it overwrites the shared SWA KV and corrupts the victim's
-  // sliding-window attention (garbled/repeated decode output). This is the SWA
-  // analogue of `cached_block_count` for the FA pool; since SWA blocks are
-  // ordered by ascending FA global index, the prefix-cached ones are always the
-  // leading contiguous run, so a single count suffices. 0 = no skip.
+  // 与 swa_kv_block_ids 一一对应的 FA 全局 block 索引。同样【不在】msgpack MAP 里 ——
+  // 随 PrefillStagePayload.swa_block_idx_offsets 传输，接收侧 RDMA 读完后填入。
+  // Prefill dispatcher 用它把本地 SWA block 与 Decode 目标块按索引相等配对：两端 SWA 窗口
+  // 覆盖的 FA 区间可能错开（prefix 命中范围、预留块数不同），按数组尾部对齐会整体错位一块。
+  std::vector<uint32_t> swa_block_idx_offsets;
+
+  // `swa_kv_block_ids` 头部【Prefill 绝不能写入】的 SWA block 数量。
+  // 语义：本列表【头部】那些已被 Decode prefix cache 命中的块 —— 它们经
+  // SWACacheManager::AcquireSWABlock 与其它请求【物理共享】且已 content-fixed，Decode 上已有
+  // 合法 K/V，且可能正被别的请求用于 decode。Prefill 的整块 RDMA 写若覆盖它们，会破坏受害请求的
+  // sliding-window attention（输出乱码 / 重复）。
+  // 这是 FA 侧 `cached_block_count` 的 SWA 对应物；SWA 列表按 FA 全局索引升序，命中块必为最前面
+  // 的连续段，故一个计数即可。0 = 无需跳过（例如 Decode 关闭了 prefix cache）。
+  // Prefill 侧的可写位置数 = swa_kv_block_ids.size() - swa_cached_block_count。
   uint32_t swa_cached_block_count = 0;
 
   // pd_v2 prefix-cache awareness. When Decode admits a request and finds
@@ -139,6 +147,7 @@ struct DecodeTarget {
     lite.decode_prefix_cache_offset = decode_prefix_cache_offset;
     lite.swa_kv_pool_base_va = swa_kv_pool_base_va;
     lite.swa_kv_block_ids = swa_kv_block_ids;
+    lite.swa_block_idx_offsets = swa_block_idx_offsets;
     lite.swa_cached_block_count = swa_cached_block_count;
     lite.c128_state_base_va = c128_state_base_va;
     lite.decode_compressor_slot_id = decode_compressor_slot_id;
@@ -224,13 +233,16 @@ struct PrefillRequest {
 struct PrefillStagePayload {
   std::vector<int> input_tokens;
   std::vector<int> kv_block_ids;
-  // DeepSeek-V4 SWA block ids (full request span). Like kv_block_ids, shared
-  // across all decode_targets (logical block ids are identical per rank), so a
-  // single flat list — the Prefill receiver copies it into every target's
-  // swa_kv_block_ids. Empty when no SWA transfer.
+  // SWA block ids（Decode 已裁剪为 decode 滑窗所需的尾部 W 块）。与 kv_block_ids 一样，
+  // 该列表跨所有 decode_targets 共享（logical block id 在每个 rank 上相同），故用一条扁平列表承载 ——
+  // Prefill 接收侧会把它拷贝进每个 target 的 swa_kv_block_ids。为空表示无 SWA 传输。
   std::vector<int> swa_kv_block_ids;
+  // 与 swa_kv_block_ids 一一对应的 FA 全局 block 索引（同样跨 target 共享）。Prefill 按该索引
+  // 语义配对本地 SWA block —— 两端 SWA 窗口覆盖的 FA 区间可能错开，绝不能按数组尾部对齐。
+  // 裁剪后长度 ≤ W（通常 2），相对 input_tokens 的体积可忽略。
+  std::vector<uint32_t> swa_block_idx_offsets;
 
-  MSGPACK_DEFINE_MAP(input_tokens, kv_block_ids, swa_kv_block_ids);
+  MSGPACK_DEFINE_MAP(input_tokens, kv_block_ids, swa_kv_block_ids, swa_block_idx_offsets);
 };
 
 // Sent by Prefill to Decode after the stage payload has been consumed,

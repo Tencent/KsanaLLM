@@ -9,6 +9,7 @@
 // PdV2ConnectorInterface. No real connector, no engine.
 #include "pd_v2/decode/pd_v2_decode_hook.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <memory>
@@ -524,10 +525,11 @@ TEST(PdV2DecodeHookTest, SubmitCarriesSwaBlocksNonDsv4) {
   EXPECT_EQ(conn->last_decode_prefix_cache_offset, 16u);
 }
 
-// DSV4-attn model: prefix-cache reuse is force-disabled — the hook zeroes
-// decode_prefix_cache_offset / cached_block_count (and therefore
-// swa_cached_block_count) so peer Prefill transfers everything from block 0.
-TEST(PdV2DecodeHookTest, SubmitDsv4ForcesFullTransferPrefixZero) {
+// DSV4-attn 模型：prefix cache 复用【开启】（历史上的强制归零已被移除）—— hook 原样透传前缀
+// 提示，让 peer Prefill 跳过 Decode 已持有的 block：prefix_cache_len=16 token →
+// cached_block_count=1 / decode_prefix_cache_offset=16，SWA 跳过块数则由（本测试环境未裁剪、
+// W=0 的）offsets 推导得出。
+TEST(PdV2DecodeHookTest, SubmitDsv4ReportsPrefixHintsAsIs) {
   ScopedDsv4AttnConfig dsv4(/*use_dsv4_attn=*/true);
   auto conn = MakeConnector();
   auto hook = MakeHook(conn);
@@ -535,15 +537,16 @@ TEST(PdV2DecodeHookTest, SubmitDsv4ForcesFullTransferPrefixZero) {
   auto req = MakeReq(71, 50);
   req->swa_kv_cache_blocks = {7, 8, 9};
   req->swa_kv_cache_block_idx_offsets = {0, 1, 2};
-  req->prefix_cache_len = 16;  // would be 1 cached block without the override
+  req->prefix_cache_len = 16;  // 16 tokens / block_token_num 16 → 1 cached block
   auto result = hook.Process({req}, ctx);
   ASSERT_EQ(conn->submit_calls, 1);
-  // SWA block ids still carried in full...
+  // SWA block ids carried (no trim in this test env: SwaWindowBlockNum()==0)...
   EXPECT_EQ(conn->last_swa_c128.swa_kv_block_ids, (std::vector<int>{7, 8, 9}));
-  // ...but every prefix/skip hint is forced to zero (full transfer).
-  EXPECT_EQ(conn->last_swa_c128.swa_cached_block_count, 0u);
-  EXPECT_EQ(conn->last_cached_block_count, 0u);
-  EXPECT_EQ(conn->last_decode_prefix_cache_offset, 0u);
+  EXPECT_EQ(conn->last_swa_c128.swa_block_idx_offsets, (std::vector<uint32_t>{0, 1, 2}));
+  // ...with the prefix/skip hints reported as-is (no force-zero).
+  EXPECT_EQ(conn->last_swa_c128.swa_cached_block_count, 1u);
+  EXPECT_EQ(conn->last_cached_block_count, 1u);
+  EXPECT_EQ(conn->last_decode_prefix_cache_offset, 16u);
 }
 
 // Non-DSV4 model with no SWA blocks: the swa_c128 payload is empty and the
@@ -559,6 +562,203 @@ TEST(PdV2DecodeHookTest, SubmitNonDsv4NoSwaLeavesPayloadEmpty) {
   EXPECT_TRUE(conn->last_swa_c128.swa_kv_block_ids.empty());
   EXPECT_EQ(conn->last_swa_c128.swa_cached_block_count, 0u);
   EXPECT_EQ(conn->last_swa_c128.decode_compressor_slot_ids.empty(), true);
+}
+
+// ---- SWA 尾部收敛：派发前的 DropUnbackedSwaBlocks 调用 ----
+//
+// SwaWindowBlockNum() 每次实时读 Environment 的 CacheManagerConfig：默认配置下
+// sliding_window_size == 0 ⇒ W == 0 ⇒ 裁剪分支永不进入（上面几个用例正是在该环境下固定
+// 「不裁剪」的行为）。这里用 ScopedSwaWindowConfig 注入 W > 0 的配置来覆盖该分支。
+
+namespace {
+using ::testing::_;
+using ::testing::Invoke;
+
+// RAII: inject an SWA window config (sliding_window_size / block_token_num) and
+// restore the previous one on scope exit (other tests share the Environment
+// singleton).
+class ScopedSwaWindowConfig {
+ public:
+  ScopedSwaWindowConfig(size_t sliding_window_size, size_t block_token_num) {
+    auto env = Singleton<Environment>::GetInstance();
+    env->GetCacheManagerConfig(prev_);
+    CacheManagerConfig cfg = prev_;
+    cfg.sliding_window_size = sliding_window_size;
+    cfg.block_token_num = block_token_num;
+    env->SetCacheManagerConfig(cfg);
+  }
+  ~ScopedSwaWindowConfig() { Singleton<Environment>::GetInstance()->SetCacheManagerConfig(prev_); }
+
+ private:
+  CacheManagerConfig prev_;
+};
+
+// CacheManagerInterface stand-in whose DropUnbackedSwaBlocks has real semantics:
+// it records the call and (on success) rebuilds the two arrays the way the real
+// prefix / direct managers do — keeping the tail window and dropping every entry
+// bound to an FA block below keep_start_block_idx. Only the methods the hook
+// reaches are meaningful; the rest are stubs so the abstract base can be built.
+class SwaTrimCacheManager : public CacheManagerInterface {
+ public:
+  MOCK_METHOD(void, InitializeCachedBlocks, (), (override));
+  MOCK_METHOD(std::shared_ptr<BlockAllocatorGroupInterface>, GetBlockAllocatorGroup, (), (const, override));
+  MOCK_METHOD(size_t, GetUsableBlockNumber, (), (override));
+  MOCK_METHOD(size_t, GetHostFreeBlockNumber, (), (override));
+  MOCK_METHOD(size_t, GetUsedBlockNumber, (), (override));
+  MOCK_METHOD(size_t, GetRequestStepBlockNumber, (int64_t, size_t, size_t), (override));
+  MOCK_METHOD(size_t, GetRequestStepBlockNumberForOneNextToken, (int64_t), (override));
+  MOCK_METHOD(size_t, GetRequestUsableBlockNumber, (int64_t), (override));
+  MOCK_METHOD(Status, GetRequestPrefixBlockNumber,
+              (int64_t, const std::vector<int>&, size_t, size_t&, size_t&, size_t&), (override));
+  MOCK_METHOD(Status, GetRequestPrefixBlockNumberBeforeRemoteCacheLoading,
+              (int64_t, const std::vector<int>&, size_t, size_t&, size_t&, size_t&, size_t&, size_t&, size_t&),
+              (override));
+  MOCK_METHOD(Status, AllocateBlocksForRemoteCache,
+              (int64_t, std::vector<int>&, size_t, size_t, std::vector<int>&, std::vector<int>&), (override));
+  MOCK_METHOD(Status, ConfirmRemoteCacheLoadingResult,
+              (int64_t, const std::vector<int>&, size_t, const std::vector<size_t>&), (override));
+  MOCK_METHOD(Status, AllocateRequestBlocks,
+              (int64_t, size_t, std::vector<int>&, std::vector<int>&, std::vector<size_t>&, int&), (override));
+  MOCK_METHOD(void, UpdateFlexibleCache,
+              (int64_t, const std::vector<int>&, int, std::vector<FlexibleCachedCopyTask>&, size_t&), (override));
+  MOCK_METHOD(Status, UpdateRequestTokens,
+              (int64_t, const std::vector<int>&, size_t, std::vector<int>&, bool&, std::vector<int>&,
+               std::vector<size_t>&, bool),
+              (override));
+  MOCK_METHOD(Status, DropUnbackedSwaBlocks, (int64_t, size_t, std::vector<int>&, std::vector<size_t>&), (override));
+  MOCK_METHOD(void, BeginSwaPutHold, (int64_t), (override));
+  MOCK_METHOD(void, EndSwaPutHold, (int64_t), (override));
+  MOCK_METHOD(void, DestroyFinishedRequest, (int64_t), (override));
+  MOCK_METHOD(bool, IsPrefixCachingEnabled, (), (override));
+  MOCK_METHOD(void, AddBatchShared, (int64_t, const std::vector<int>&, size_t, size_t, std::vector<int64_t>&),
+              (override));
+  MOCK_METHOD(void, ClearBatchShared, (), (override));
+
+  // Install the default action: record + (on success) rebuild the tail window /
+  // (when fail_drop) report failure so the hook takes the fallback branch.
+  void InstallDefaults() {
+    ON_CALL(*this, DropUnbackedSwaBlocks(_, _, _, _))
+        .WillByDefault(Invoke([this](int64_t req_id, size_t keep_start_block_idx, std::vector<int>& swa_req_block_ids,
+                                     std::vector<size_t>& swa_block_idx_offsets) -> Status {
+          ++drop_calls;
+          last_req_id = req_id;
+          last_keep_start = keep_start_block_idx;
+          if (fail_drop) return Status(RET_RUNTIME_FAILED, "mock DropUnbackedSwaBlocks failure");
+          std::vector<int> kept_ids;
+          std::vector<size_t> kept_offsets;
+          for (size_t i = 0; i < swa_block_idx_offsets.size(); ++i) {
+            if (swa_block_idx_offsets[i] >= keep_start_block_idx) {
+              kept_ids.push_back(swa_req_block_ids[i]);
+              kept_offsets.push_back(swa_block_idx_offsets[i]);
+            }
+          }
+          swa_req_block_ids = std::move(kept_ids);
+          swa_block_idx_offsets = std::move(kept_offsets);
+          return Status();
+        }));
+  }
+
+  int drop_calls = 0;
+  int64_t last_req_id = -1;
+  size_t last_keep_start = 0;
+  bool fail_drop = false;
+};
+
+}  // namespace
+
+// 6 个 SWA block、W=3：只保留尾部 3 块（keep_start = offsets[6-3] = 3），前缀 3 块的
+// 绑定交给 cache manager 释放，且下发 wire 的 swa_c128 是【裁剪后】的尾部窗口 ——
+// ids 与 FA 索引一一对应（Prefill 端按索引配对的唯一依据）。
+TEST(PdV2DecodeHookTest, SubmitTrimsSwaTailBeyondWindow) {
+  ScopedSwaWindowConfig swa_cfg(/*sliding_window_size=*/32, /*block_token_num=*/16);  // W = ceil(32/16)+1 = 3
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  auto req = MakeReq(80, 50);
+  auto cache = std::make_shared<SwaTrimCacheManager>();
+  cache->InstallDefaults();
+  req->cache_manager = cache;
+  req->swa_kv_cache_blocks = {10, 11, 12, 13, 14, 15};
+  req->swa_kv_cache_block_idx_offsets = {0, 1, 2, 3, 4, 5};
+
+  auto result = hook.Process({req}, ctx);
+
+  ASSERT_EQ(result.count(80), 1u);
+  EXPECT_EQ(result[80].action, NextStepAction::kWaitAsyncResult);
+  EXPECT_EQ(cache->drop_calls, 1);
+  EXPECT_EQ(cache->last_req_id, 80);
+  EXPECT_EQ(cache->last_keep_start, 3u);
+  ASSERT_EQ(conn->submit_calls, 1);
+  // wire 带的是裁剪后的尾部窗口；FA block 0/1/2 的 SWA 绑定已被释放。
+  EXPECT_EQ(conn->last_swa_c128.swa_kv_block_ids, (std::vector<int>{13, 14, 15}));
+  EXPECT_EQ(conn->last_swa_c128.swa_block_idx_offsets, (std::vector<uint32_t>{3, 4, 5}));
+  // 出参已回写到请求上（后续 decode step 不能再引用被释放的 SWA block）。
+  EXPECT_EQ(req->swa_kv_cache_blocks, (std::vector<int>{13, 14, 15}));
+  EXPECT_EQ(req->swa_kv_cache_block_idx_offsets, (std::vector<size_t>{3, 4, 5}));
+}
+
+// 总量正好等于 W（3 == 3）：不触发裁剪（条件要求 swa_total_before > W），全量下发。
+TEST(PdV2DecodeHookTest, SubmitKeepsSwaTailWhenWithinWindow) {
+  ScopedSwaWindowConfig swa_cfg(32, 16);  // W = 3
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  auto req = MakeReq(81, 50);
+  auto cache = std::make_shared<SwaTrimCacheManager>();
+  cache->InstallDefaults();
+  req->cache_manager = cache;
+  req->swa_kv_cache_blocks = {20, 21, 22};
+  req->swa_kv_cache_block_idx_offsets = {0, 1, 2};
+
+  auto result = hook.Process({req}, ctx);
+
+  ASSERT_EQ(result.count(81), 1u);
+  EXPECT_EQ(cache->drop_calls, 0);  // 未进入裁剪分支
+  EXPECT_EQ(conn->last_swa_c128.swa_kv_block_ids, (std::vector<int>{20, 21, 22}));
+  EXPECT_EQ(conn->last_swa_c128.swa_block_idx_offsets, (std::vector<uint32_t>{0, 1, 2}));
+}
+
+// W > 0 但请求没有 cache manager（例如该部署未启用 cache manager）：跳过裁剪，
+// 请求照常下发（不是错误路径）。
+TEST(PdV2DecodeHookTest, SubmitSkipsSwaTrimWithoutCacheManager) {
+  ScopedSwaWindowConfig swa_cfg(32, 16);  // W = 3
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  auto req = MakeReq(83, 50);  // cache_manager 保持 nullptr
+  req->swa_kv_cache_blocks = {40, 41, 42, 43};
+  req->swa_kv_cache_block_idx_offsets = {0, 1, 2, 3};
+
+  auto result = hook.Process({req}, ctx);
+
+  ASSERT_EQ(result.count(83), 1u);
+  EXPECT_EQ(result[83].action, NextStepAction::kWaitAsyncResult);
+  EXPECT_EQ(conn->last_swa_c128.swa_kv_block_ids, (std::vector<int>{40, 41, 42, 43}));
+}
+
+// DropUnbackedSwaBlocks 失败 ⇒ 退化为全量 SWA 传输（功能仍正确，只是传输量回到优化前），
+// 请求【不阻断】：仍 kWaitAsyncResult，且 wire 上 ids/offsets 依然一一对应。
+TEST(PdV2DecodeHookTest, SubmitFallsBackToFullSwaTransferOnTrimFailure) {
+  ScopedSwaWindowConfig swa_cfg(32, 16);  // W = 3
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  auto req = MakeReq(82, 50);
+  auto cache = std::make_shared<SwaTrimCacheManager>();
+  cache->InstallDefaults();
+  cache->fail_drop = true;
+  req->cache_manager = cache;
+  req->swa_kv_cache_blocks = {30, 31, 32, 33};
+  req->swa_kv_cache_block_idx_offsets = {0, 1, 2, 3};
+
+  auto result = hook.Process({req}, ctx);
+
+  ASSERT_EQ(result.count(82), 1u);
+  EXPECT_EQ(result[82].action, NextStepAction::kWaitAsyncResult);
+  EXPECT_EQ(cache->drop_calls, 1);
+  // 裁剪失败 ⇒ 入参未被重建，wire 原样带全量 4 块。
+  EXPECT_EQ(conn->last_swa_c128.swa_kv_block_ids, (std::vector<int>{30, 31, 32, 33}));
+  EXPECT_EQ(conn->last_swa_c128.swa_block_idx_offsets, (std::vector<uint32_t>{0, 1, 2, 3}));
 }
 
 }  // namespace pd_v2

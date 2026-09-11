@@ -290,8 +290,14 @@ TEST(ScheduleOutputTest, SerializePdV2DecodeTargetsRoundTrip) {
   t0.decode_attn_tp_rank_in_group = 0;
   t0.kv_pool_base_va = 0xABCD0000ull;
   t0.kv_block_ids = {10, 11, 12};
+  // pd_v2 prefix-cache 提示（FA）：Decode 命中 2 个 block / 512 token。KV dispatcher 跑在
+  // executor 进程，必须靠 IPC 拿到这两个值才能跳过已命中的前缀 block。
+  t0.cached_block_count = 2;
+  t0.decode_prefix_cache_offset = 512;
   t0.swa_kv_pool_base_va = 0x11110000ull;
   t0.swa_kv_block_ids = {20, 21};
+  // SWA block 的 FA 全局索引（Decode 裁剪后的尾部 2 块落在 FA offset 10/11）。
+  t0.swa_block_idx_offsets = {10, 11};
   t0.swa_cached_block_count = 1;
   t0.c128_state_base_va = 0x22220000ull;
   t0.decode_compressor_slot_id = 5;
@@ -306,8 +312,12 @@ TEST(ScheduleOutputTest, SerializePdV2DecodeTargetsRoundTrip) {
   t1.decode_attn_tp_rank_in_group = 1;
   t1.kv_pool_base_va = 0xDCBA0000ull;
   t1.kv_block_ids = {30};
+  // 未命中（Decode 关 prefix cache 或无命中）：两个字段保持 0，Prefill 全量回传 FA。
+  t1.cached_block_count = 0;
+  t1.decode_prefix_cache_offset = 0;
   t1.swa_kv_pool_base_va = 0x55550000ull;
   t1.swa_kv_block_ids = {40, 41, 42};
+  t1.swa_block_idx_offsets = {0, 1, 2};
   t1.swa_cached_block_count = 0;
   t1.c128_state_base_va = 0x66660000ull;
   t1.decode_compressor_slot_id = -1;
@@ -346,8 +356,14 @@ TEST(ScheduleOutputTest, SerializePdV2DecodeTargetsRoundTrip) {
   EXPECT_EQ(dt0.decode_attn_tp_rank_in_group, 0u);
   EXPECT_EQ(dt0.kv_pool_base_va, 0xABCD0000ull);
   EXPECT_EQ(dt0.kv_block_ids, (std::vector<int>{10, 11, 12}));
+  // 回归保护：这两个字段曾漏传，导致 executor 侧命中数恒为 0、FA 无法跳过前缀 block。
+  EXPECT_EQ(dt0.cached_block_count, 2u);
+  EXPECT_EQ(dt0.decode_prefix_cache_offset, 512u);
   EXPECT_EQ(dt0.swa_kv_pool_base_va, 0x11110000ull);
   EXPECT_EQ(dt0.swa_kv_block_ids, (std::vector<int>{20, 21}));
+  // 回归保护：FA 全局索引必须随 IPC 传到 executor —— dispatcher 靠它按索引相等配对本地 SWA block，
+  // 漏传会导致无法配对（写不出 SWA），错传会写错块（decode 滑窗错位 → 乱码）。
+  EXPECT_EQ(dt0.swa_block_idx_offsets, (std::vector<uint32_t>{10, 11}));
   EXPECT_EQ(dt0.swa_cached_block_count, 1u);
   EXPECT_EQ(dt0.c128_state_base_va, 0x22220000ull);
   EXPECT_EQ(dt0.decode_compressor_slot_id, 5);
@@ -361,8 +377,11 @@ TEST(ScheduleOutputTest, SerializePdV2DecodeTargetsRoundTrip) {
   EXPECT_EQ(dt1.decode_attn_tp_rank_in_group, 1u);
   EXPECT_EQ(dt1.kv_pool_base_va, 0xDCBA0000ull);
   EXPECT_EQ(dt1.kv_block_ids, (std::vector<int>{30}));
+  EXPECT_EQ(dt1.cached_block_count, 0u);
+  EXPECT_EQ(dt1.decode_prefix_cache_offset, 0u);
   EXPECT_EQ(dt1.swa_kv_pool_base_va, 0x55550000ull);
   EXPECT_EQ(dt1.swa_kv_block_ids, (std::vector<int>{40, 41, 42}));
+  EXPECT_EQ(dt1.swa_block_idx_offsets, (std::vector<uint32_t>{0, 1, 2}));
   EXPECT_EQ(dt1.swa_cached_block_count, 0u);
   EXPECT_EQ(dt1.c128_state_base_va, 0x66660000ull);
   EXPECT_EQ(dt1.decode_compressor_slot_id, -1);

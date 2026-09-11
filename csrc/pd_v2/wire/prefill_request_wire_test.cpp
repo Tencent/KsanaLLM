@@ -184,6 +184,8 @@ TEST(PrefillRequestWireTest, RoundTripStagePayloadSwaBlockIds) {
   payload.input_tokens = {1, 2, 3, 4};
   payload.kv_block_ids = {10, 11, 12};
   payload.swa_kv_block_ids = {20, 21};
+  // 与 swa_kv_block_ids 一一对应的 FA 全局索引：Prefill 靠它按索引相等配对本地 SWA block。
+  payload.swa_block_idx_offsets = {10, 11};
 
   std::vector<uint8_t> buf;
   SerializePrefillStagePayload(payload, &buf);
@@ -192,6 +194,7 @@ TEST(PrefillRequestWireTest, RoundTripStagePayloadSwaBlockIds) {
   EXPECT_EQ(out.input_tokens, payload.input_tokens);
   EXPECT_EQ(out.kv_block_ids, payload.kv_block_ids);
   EXPECT_EQ(out.swa_kv_block_ids, payload.swa_kv_block_ids);
+  EXPECT_EQ(out.swa_block_idx_offsets, payload.swa_block_idx_offsets);
 }
 
 // Rolling-upgrade safety: a DecodeTarget serialized by an OLD Prefill/Decode

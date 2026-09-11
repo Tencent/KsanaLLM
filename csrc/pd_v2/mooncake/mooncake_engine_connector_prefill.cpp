@@ -86,12 +86,24 @@ void MooncakeEngineConnector::OnPrefillReq(const Notification& n) {
       KLLM_LOG_WARNING << "OnPrefillReq: PrefillStagePayload decode failed req=" << req.req_id
                        << " payload_bytes=" << req.stage_payload_bytes;
       stage_err = 1;  // deserialization failed
+    } else if (!stage_payload.swa_kv_block_ids.empty() &&
+               stage_payload.swa_kv_block_ids.size() != stage_payload.swa_block_idx_offsets.size()) {
+      // SWA 列表非空但 FA 索引缺失/长度不一致（对端版本过旧未携带 offsets，或 payload 异常）：
+      // dispatcher 无法安全配对（按索引找不到目标只能全部跳过 → Decode 滑窗读空 → 乱码）。
+      // 拒绝该 stage（走 kFailed 路径让 Decode 显式失败可重试），而不是带病下发。
+      KLLM_LOG_ERROR << "OnPrefillReq: SWA ids/offsets size mismatch req=" << req.req_id
+                     << " swa_kv_block_ids=" << stage_payload.swa_kv_block_ids.size()
+                     << " swa_block_idx_offsets=" << stage_payload.swa_block_idx_offsets.size()
+                     << " — payload from an incompatible Decode version or corrupted; rejecting stage";
+      stage_err = 1;
     } else {
       for (auto& t : req.decode_targets) {
         t.kv_block_ids = stage_payload.kv_block_ids;
         // DeepSeek-V4: SWA block ids are shared across all targets (identical
         // logical ids per rank), same as kv_block_ids. Empty when no SWA.
         t.swa_kv_block_ids = stage_payload.swa_kv_block_ids;
+        // 与 swa_kv_block_ids 一一对应的 FA 全局索引，dispatcher 据此按索引相等配对本地 SWA block。
+        t.swa_block_idx_offsets = stage_payload.swa_block_idx_offsets;
       }
     }
   }

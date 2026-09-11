@@ -74,6 +74,7 @@ return current
                 password=self.redis_password,
                 db=self.redis_db,
                 decode_responses=False,
+                protocol=2,
             )
         return self.redis_client
 
@@ -86,6 +87,7 @@ return current
                 password=self.redis_password,
                 db=self.redis_db,
                 decode_responses=False,
+                protocol=2,
             )
         return self.redis_async_client
 

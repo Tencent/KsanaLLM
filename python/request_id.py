@@ -296,6 +296,7 @@ class RedisRequestIdAllocator:
             host=host, port=port, password=password, db=db,
             socket_timeout=socket_timeout, socket_connect_timeout=socket_timeout,
             decode_responses=False,
+            protocol=2,
         )
         self._key = _REDIS_KEY_TEMPLATE.format(cluster_name=cluster_name)
         self._batch_size = max(1, int(batch_size))
