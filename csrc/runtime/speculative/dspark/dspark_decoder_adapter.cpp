@@ -77,15 +77,20 @@ bool DSparkDecoderAdapter::IsCombinableWith(const SpeculativeDecoderInterface* o
 }
 
 // Reverse static registration: DSpark resource estimation.
-// Parser-phase estimator: mtp_step_num proxies dspark_block_size
-// (overridden in schedule_config_parser.cpp:937-949).
-// False-positive in MTP models is harmless — the DSpark adapter
-// rejects registration at post-init time via GetDSparkBlockSize().
+//
+// Gating: use BatchSchedulerConfig::dspark_block_size (non-zero <=> DSpark is
+// active for this model), NOT mtp_step_num. mtp_step_num doubles as the
+// dspark_block_size proxy, so keying off it made this estimator contribute on
+// plain-MTP models too — Aggregate() then summed both estimators and
+// double-counted the resource budget (e.g. workload_multiplier 5+5=10).
+// The parser folds "DSpark active" into dspark_block_size (mirroring
+// ModelConfig::dspark_config.dspark_block_size) precisely so this estimator can
+// tell the two apart at parse time, where ModelConfig is not available.
 namespace {
 
 SpeculativeResourceProfile DSparkEstimateProfile(const BatchSchedulerConfig& cfg) {
   SpeculativeResourceProfile profile;
-  if (cfg.mtp_step_num > 0) {
+  if (cfg.mtp_step_num > 0 && cfg.dspark_block_size > 0) {
     // cfg.mtp_step_num overrides dspark_block_size at config parse time
     // (schedule_config_parser.cpp:944-954), so it is the canonical block_size here.
     auto info = DSparkDecoder::ComputeSchedulingInfo(cfg.mtp_step_num);

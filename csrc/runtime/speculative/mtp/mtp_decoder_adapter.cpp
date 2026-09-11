@@ -84,7 +84,7 @@ namespace {
 
 SpeculativeResourceProfile MtpEstimateProfile(const BatchSchedulerConfig& cfg) {
   SpeculativeResourceProfile profile;
-  if (cfg.mtp_step_num > 0) {
+  if (cfg.mtp_step_num > 0 && cfg.dspark_block_size == 0) {
     auto info = MtpDecoder::ComputeSchedulingInfo(cfg.mtp_step_num);
     profile.extra_decode_tokens_per_req = cfg.mtp_step_num;
     profile.workload_multiplier = info.workload_multiplier;

@@ -432,8 +432,12 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
     KLLM_LOG_WARNING << "There is no MTP layer in the model, mtp_step_num will be set to 0.";
   }
 
+  batch_scheduler_config_.dspark_block_size =
+      model_config.dspark != nullptr ? model_config.dspark->dspark_block_size : 0;
+
   KLLM_LOG_INFO << "mtp_step_num: " << batch_scheduler_config_.mtp_step_num
-                << ", model MTP layer: " << model_config.num_nextn_predict_layers;
+                << ", model MTP layer: " << model_config.num_nextn_predict_layers
+                << ", dspark_block_size: " << batch_scheduler_config_.dspark_block_size;
 
   batch_scheduler_config_.enable_xgrammar =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_xgrammar", true);

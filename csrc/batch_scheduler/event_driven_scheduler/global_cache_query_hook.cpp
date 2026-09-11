@@ -8,6 +8,7 @@
 #include "configure/environment.h"
 #include "pd_v2/public/pd_v2_model_traits.h"
 #include "profiler/reporter.h"
+#include "runtime/speculative/common/speculative_resource_profile.h"
 #include "utils/logger.h"
 #include "utils/singleton.h"
 #include "utils/string_utils.h"
@@ -163,16 +164,17 @@ bool GlobalCacheQueryHook::PrepareRequest(InferRequestPtr& req, std::shared_ptr<
     }
   }
 
-  // 计算需要的 block 数量。mtp_step_num 单独透传给 cache_manager，由 cache_manager 统一处理
-  // next-sampler 与 MTP lookahead 的 block 预留。hook fast-path 与 backend fallback 走同一入口，
-  // 避免 pd_v2 Decode / Prefill 两侧 block 计数不一致。
-  RuntimeConfig runtime_config;
-  Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config);
-  req_step_block_num =
-      cache_manager->GetRequestStepBlockNumber(req->req_id, seq_token_num + runtime_config.mtp_step_num);
+  // 计算需要的 block 数量。必须与 ContinuousBatchingBackend::ProcessPrefillingQueue
+  // 的分配口径完全一致（同样的 extra_kv_tokens + draft_tokens.spec），否则 pd_v2
+  // Decode 与 Prefill 两侧 block 数不一致，KV 传输会错位甚至卡死。
+  const size_t extra_kv_tokens = SpeculativeRegistry::Get().Aggregate(config_).extra_kv_tokens;
+  req_step_block_num = cache_manager->GetRequestStepBlockNumber(
+      req->req_id, seq_token_num + req->draft_tokens.spec.size() + extra_kv_tokens);
 
   KLLM_LOG_SCHEDULER << "GlobalCacheQueryHook: req_id=" << req->req_id << ", seq_token_num=" << seq_token_num
-                     << ", req_step_block_num=" << req_step_block_num << ", shared_token_num=" << shared_token_num;
+                     << ", req_step_block_num=" << req_step_block_num << ", shared_token_num=" << shared_token_num
+                     << ", draft_tokens=" << req->draft_tokens.spec.size()
+                     << ", extra_kv_tokens=" << extra_kv_tokens;
 
   // pd_v2 Decode in-flight 并发上限在 Process / UpdateAsyncResult 入口预检。
   Status status = cache_manager->AllocateRequestBlocks(req->req_id, req_step_block_num, req->kv_cache_blocks,

@@ -122,6 +122,9 @@ struct BatchSchedulerConfig {
 
   size_t mtp_step_num = 0;
 
+  // DSpark block size, 0 when DSpark is NOT active.
+  size_t dspark_block_size = 0;
+
   // The token length for Parallel Token Prediction
   size_t ptp_step_num = 0;
 
