@@ -21,8 +21,11 @@ if(TARGET yaml-cpp)
   add_library(trpc_yaml ALIAS yaml-cpp)
 endif()
 
-if(TARGET gflags)
+# 系统包常见的是 gflags / gflags_nothreads_shared，不一定有 gflags_nothreads_static。
+if(TARGET gflags_nothreads_static)
   add_library(trpc_gflags ALIAS gflags_nothreads_static)
+elseif(TARGET gflags)
+  add_library(trpc_gflags ALIAS gflags)
 endif()
 
 if(TARGET gtest)
@@ -58,6 +61,14 @@ if(NOT trpc_cpp_POPULATED)
     WORKING_DIRECTORY ${trpc_cpp_SOURCE_DIR})
 
   add_subdirectory(${trpc_cpp_SOURCE_DIR} ${trpc_cpp_BINARY_DIR})
+endif()
+
+# csrc/ 的 directory-scope include_directories(${PROJECT_SOURCE_DIR}/csrc) 会传给
+# FetchContent 进来的 trpc。polaris 写的是 "utils/string_utils.h"，被
+# csrc/utils/string_utils.h 挡住后 polaris_selector.cc 报 StringUtils undeclared。
+if(TARGET trpc)
+  target_include_directories(trpc BEFORE PRIVATE
+    ${TRPC_CPP_INSTALL_DIR}/cmake_third_party/polaris_api/polaris)
 endif()
 
 message(STATUS "Trpc-cpp source directory: ${trpc_cpp_SOURCE_DIR}")

@@ -1,7 +1,10 @@
 # Copyright 2026 Tencent Inc.  All rights reserved.
 #
 # ==============================================================================
-"""ENABLE_GLOBAL_CACHE_HOOK=1 时启动本地 Mooncake master。"""
+"""ENABLE_GLOBAL_CACHE_HOOK=1 时启动本地 Mooncake master。
+
+whl 把 master 打在本包 bin/；源码/make 仍可用 MOONCAKE_MASTER_BIN 或 PATH。
+"""
 
 from __future__ import annotations
 
@@ -12,6 +15,7 @@ import shutil
 import socket
 import subprocess
 import time
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -41,10 +45,22 @@ def ensure_mooncake_master(
             logger.info("[mooncake] master already up on 127.0.0.1:%s", rpc_port)
             return
 
-    master_bin = os.environ.get("MOONCAKE_MASTER_BIN", "").strip() or shutil.which("mooncake_master")
-    if not master_bin or not os.path.isfile(master_bin):
+    pkg = Path(__file__).resolve().parent
+    env_bin = os.environ.get("MOONCAKE_MASTER_BIN", "").strip()
+    packaged = pkg / "bin" / "mooncake_master"
+    which = shutil.which("mooncake_master")
+    if env_bin:
+        master_bin = Path(env_bin)
+    elif packaged.is_file():
+        master_bin = packaged
+    elif which:
+        master_bin = Path(which)
+    else:
+        master_bin = packaged
+    if not master_bin.is_file():
         raise RuntimeError(
-            "mooncake_master not found; set MOONCAKE_MASTER_BIN or install mooncake_master into PATH"
+            f"mooncake_master not found at {master_bin}; set MOONCAKE_MASTER_BIN, "
+            "install into PATH, or reinstall the ksana_llm wheel"
         )
 
     log_dir = "log"
@@ -55,20 +71,31 @@ def ensure_mooncake_master(
     os.makedirs(log_dir, exist_ok=True)
     log_path = os.path.join(log_dir, "mooncake_master.log")
 
+    env = os.environ.copy()
+    lib = pkg / "lib"
+    if lib.is_dir():
+        old = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{lib}:{old}" if old else str(lib)
+
     cmd = [
-        master_bin,
+        str(master_bin),
         "--enable_http_metadata_server=true",
         "--http_metadata_server_host=0.0.0.0",
         f"--http_metadata_server_port={http_port}",
         f"--rpc_port={rpc_port}",
-        "--rpc_address=0.0.0.0",
+        # ylt dual-stack on 0.0.0.0 binds IPv6 then IPv4 → EADDRINUSE, master exits 1.
+        "--rpc_address=127.0.0.1",
         "--rpc_thread_num=8",
         f"--metrics_port={metrics_port}",
         "--enable_metric_reporting=false",
     ]
     with open(log_path, "a", encoding="utf-8") as log_fp:
         proc = subprocess.Popen(
-            cmd, stdout=log_fp, stderr=subprocess.STDOUT, start_new_session=True
+            cmd,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env=env,
         )
 
     ready = f"Master service started on port {rpc_port}"

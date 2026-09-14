@@ -124,6 +124,16 @@ if(WITH_KUNLUN)
     endforeach()
 
     # --- 3. launcher .cpp (含 <<<>>>, xpu-clang -x xpu --xpu-host-only) ---
+    # xtdk clang 探测不到 TencentOS 的 libstdc++（gcc triple 为 x86_64-TencentOS-linux），
+    # host-only 编译会找不到 <cstdint>。把工程 g++ 的隐式头路径显式传给 xpu-clang。
+    set(_xpu_host_isystem)
+    foreach(_inc IN LISTS CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
+      list(APPEND _xpu_host_isystem "-isystem" "${_inc}")
+    endforeach()
+    if(NOT _xpu_host_isystem)
+      message(WARNING "Kunlun: CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES is empty; xpu-clang host compile may miss libstdc++ headers")
+    endif()
+
     file(GLOB kunlun_launcher_SRCS ${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/*_launcher.cpp)
     foreach(launcher_src ${kunlun_launcher_SRCS})
       get_filename_component(launcher_name ${launcher_src} NAME_WE)
@@ -134,6 +144,7 @@ if(WITH_KUNLUN)
           --target=x86_64-baidu-linux-gnu -fPIC
           -I${XMLIR_DIR}/xre/include
           -I${PROJECT_SOURCE_DIR}/csrc
+          ${_xpu_host_isystem}
           -c ${launcher_src} -o ${_obj}
         DEPENDS ${launcher_src} ${kunlun_xpu_SRCS}
         COMMENT "XPU-CLANG (launcher): ${launcher_name}")

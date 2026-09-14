@@ -497,8 +497,7 @@ endif()
 add_subdirectory(3rdparty)
 add_subdirectory(examples)
 
-# Mooncake real store 后端：由 csrc/global_cache_connector 自包含管理
-# 源 cmake 文件位于 csrc/global_cache_connector/third_party/mooncake.cmake
+# Mooncake real store 后端：cmake/make 默认 mock；whl 打包由 setup.py 打开。
 option(USE_MOONCAKE_REAL_STORE "Enable Mooncake real store backend" OFF)
 
 add_subdirectory(csrc)

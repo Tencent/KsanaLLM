@@ -132,6 +132,28 @@ def get_version():
     return DEFAULT_BASE_VERSION
 
 
+MOONCAKE_BIN_NAMES = ("mooncake_master", "mooncake_client")
+
+
+def _read_mooncake_bin_paths(build_temp):
+    """从本次 cmake 树取 master/client：清单优先，否则按约定目录探测。"""
+    recorded = pathlib.Path(build_temp) / "mooncake_bin_paths.txt"
+    if recorded.is_file():
+        paths = []
+        for line in recorded.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                paths.append(pathlib.Path(line))
+        if paths:
+            return paths
+    for store_dir in ("mooncake_store", "mooncake_store_kunlun"):
+        src_dir = pathlib.Path(build_temp) / "third_party" / "build" / store_dir / "mooncake-store" / "src"
+        paths = [src_dir / name for name in MOONCAKE_BIN_NAMES]
+        if any(p.is_file() for p in paths):
+            return paths
+    return []
+
+
 class CMakeExtension(Extension):
     """
     An extension module that will be built using CMake.
@@ -148,6 +170,12 @@ def is_run_on_npu_device() -> bool:
     """
     import pkgutil
     return "torch_npu" in [pkg.name for pkg in pkgutil.iter_modules()]
+
+
+def is_run_on_kunlun_device() -> bool:
+    """已装 torch_xmlir 时走 WITH_KUNLUN，不要默认 WITH_CUDA。"""
+    import pkgutil
+    return "torch_xmlir" in [pkg.name for pkg in pkgutil.iter_modules()]
 
 
 class BuildExt(build_ext_orig):
@@ -203,6 +231,11 @@ class BuildExt(build_ext_orig):
                 "WITH_CUDA": "OFF",
                 "WITH_ACL": "ON",
             })
+        elif is_run_on_kunlun_device():
+            cmake_options.update({
+                "WITH_CUDA": "OFF",
+                "WITH_KUNLUN": "ON",
+            })
         else:
             # CUDA device specific options
             cmake_options.update({
@@ -228,27 +261,19 @@ class BuildExt(build_ext_orig):
                 endpoint_status[endpoint] = False
                 cmake_options[option_name] = "OFF"
 
-        # 默认打进真实 Mooncake Store 插件；可用 CMAKE_ARGS=-DUSE_MOONCAKE_REAL_STORE=OFF 关闭
+        # cmake/make 默认 OFF；whl 默认打进真实 Mooncake Store。
+        # CMAKE_ARGS=-DUSE_MOONCAKE_REAL_STORE=OFF 可关。
         cmake_options["USE_MOONCAKE_REAL_STORE"] = "ON"
         if "-DUSE_MOONCAKE_REAL_STORE=OFF" in cmake_args:
             cmake_options["USE_MOONCAKE_REAL_STORE"] = "OFF"
 
-        # A prebuilt Mooncake is used only when MOONCAKE_SOURCE_ROOT is set
-        # explicitly; otherwise cmake fetches and caches it under
-        # build/third_party/install/mooncake_pd_v2.
-        if cmake_options.get("USE_MOONCAKE_REAL_STORE") == "ON":
-            has_mc_src_arg = any(a.startswith("-DMOONCAKE_SOURCE_ROOT=") for a in cmake_args)
-            mc_src = os.environ.get("MOONCAKE_SOURCE_ROOT")
-            if not has_mc_src_arg and mc_src:
-                if os.path.isdir(mc_src):
-                    cmake_options["MOONCAKE_SOURCE_ROOT"] = mc_src
-                    has_mc_build_arg = any(a.startswith("-DMOONCAKE_BUILD_ROOT=") for a in cmake_args)
-                    if not has_mc_build_arg:
-                        mc_build = os.environ.get("MOONCAKE_BUILD_ROOT", os.path.join(mc_src, "build"))
-                        if os.path.isfile(os.path.join(mc_build, "mooncake-store", "src", "libmooncake_store.a")):
-                            cmake_options["MOONCAKE_BUILD_ROOT"] = mc_build
-                else:
-                    print(f"MOONCAKE_SOURCE_ROOT={mc_src} is not a directory; ignoring it.")
+        # pd_v2 tent 插件仅 CUDA whl 默认打开；昆仑/NPU 与 CMAKE_ARGS=OFF 关闭。
+        if cmake_options.get("WITH_CUDA") == "ON":
+            cmake_options["ENABLE_PD_V2_MOONCAKE"] = "ON"
+        else:
+            cmake_options["ENABLE_PD_V2_MOONCAKE"] = "OFF"
+        if "-DENABLE_PD_V2_MOONCAKE=OFF" in cmake_args:
+            cmake_options["ENABLE_PD_V2_MOONCAKE"] = "OFF"
 
         # Convert the cmake_options dictionary into command-line arguments
         cmake_args.extend([f"-D{key}={value}" for key, value in cmake_options.items()])
@@ -258,10 +283,13 @@ class BuildExt(build_ext_orig):
 
         # Only build the targets that actually get packaged. torch_serving pulls
         # in all static libs + loguru + tbb transitively; endpoint .so's and
-        # mooncake_connector are dlopen'd at runtime so they must be listed explicitly.
+        # Mooncake plugins are dlopen'd at runtime so they must be listed explicitly.
         build_targets = ["torch_serving"]
         if cmake_options.get("USE_MOONCAKE_REAL_STORE") == "ON":
             build_targets.append("mooncake_connector")
+        if (cmake_options.get("ENABLE_PD_V2_MOONCAKE") == "ON"
+                and cmake_options.get("WITH_CUDA") == "ON"):
+            build_targets.append("pd_v2_connector_mooncake")
         for endpoint in implemented_endpoints:
             if endpoint_status[endpoint] and endpoint != "triton":
                 build_targets.append(f"{endpoint}_endpoint")
@@ -284,7 +312,9 @@ class BuildExt(build_ext_orig):
 
         # After building, copy the necessary files to the package directory
         self.copy_built_libraries(extdir, build_temp, cwd, implemented_endpoints, endpoint_status)
-        self.copy_python_files_and_dirs(extdir, build_temp, cwd, implemented_endpoints, endpoint_status)
+        self.copy_python_files_and_dirs(
+            extdir, build_temp, cwd, implemented_endpoints, endpoint_status,
+            with_cuda=cmake_options.get("WITH_CUDA") == "ON")
 
     def copy_built_libraries(self, extdir, build_temp, cwd, implemented_endpoints, endpoint_status):
         """
@@ -309,6 +339,7 @@ class BuildExt(build_ext_orig):
             "libglobal_cache_connector.so.1",
             "libmooncake_store.so",
             "libmooncake_connector.so",
+            "libpd_v2_connector_mooncake.so",
         ]
 
         # Include endpoint libraries that are enabled
@@ -340,23 +371,30 @@ class BuildExt(build_ext_orig):
                 dst_lib_package = package_lib_dir / target_lib   # other libs in /ksana_llm/lib/
             copy_file(str(src_lib), str(dst_lib_package))
 
-        # libmooncake_connector.so needs libasio.so / libtent_metrics.so at
-        # runtime (resolved via $ORIGIN); default to the vendored build dir.
-        mc_build = os.environ.get("MOONCAKE_BUILD_ROOT", "")
-        if not mc_build:
-            mc_src = os.environ.get("MOONCAKE_SOURCE_ROOT", "")
-            if mc_src:
-                mc_build = os.path.join(mc_src, "build")
-            else:
-                mc_build = str(build_temp / "third_party" / "build" / "mooncake_store")
-        for rel_so in (
-            os.path.join("mooncake-common", "libasio.so"),
-            os.path.join("mooncake-transfer-engine", "tent", "src", "metrics", "libtent_metrics.so"),
-        ):
-            mc_so = pathlib.Path(mc_build) / rel_so
-            if mc_so.exists():
-                copy_file(str(mc_so), str(package_lib_dir / mc_so.name))
-                copy_file(str(mc_so), str(deps_lib / mc_so.name))
+        # libasio / libtent_metrics、master/client 都从本次 cmake 树打进包。
+        bin_paths = _read_mooncake_bin_paths(build_temp)
+        store_root = None
+        for src in bin_paths:
+            if src.is_file():
+                store_root = src.parent.parent.parent
+                break
+        if store_root is not None:
+            for rel_so in (
+                os.path.join("mooncake-common", "libasio.so"),
+                os.path.join("mooncake-transfer-engine", "tent", "src", "metrics", "libtent_metrics.so"),
+            ):
+                mc_so = store_root / rel_so
+                if mc_so.is_file():
+                    copy_file(str(mc_so), str(package_lib_dir / mc_so.name))
+                    copy_file(str(mc_so), str(deps_lib / mc_so.name))
+            pkg_bin = package_root_dir / "bin"
+            pkg_bin.mkdir(parents=True, exist_ok=True)
+            for src in bin_paths:
+                if not src.is_file():
+                    continue
+                dst = pkg_bin / src.name
+                copy_file(str(src), str(dst))
+                os.chmod(dst, 0o755)
 
         # Copy deepseek-ai deepgemm package
         src_dir = build_temp / "third_party" / "DeepGEMM" / "deep_gemm"
@@ -385,7 +423,8 @@ class BuildExt(build_ext_orig):
             f"{build_temp} (expected triton_kernel_path.txt or CMakeCache.txt). "
             "Configure cmake before packaging.")
 
-    def copy_python_files_and_dirs(self, extdir, build_temp, cwd, implemented_endpoints, endpoint_status):
+    def copy_python_files_and_dirs(self, extdir, build_temp, cwd, implemented_endpoints,
+                                   endpoint_status, with_cuda=True):
         """
         Copy the required Python files and directories into the package.
         """
@@ -472,16 +511,17 @@ class BuildExt(build_ext_orig):
         dst_dir = extdir.parent / "ksana_llm"
         copy_file(str(src_file), str(dst_dir))
 
-        # Copy triton cubin kernels from the path cmake recorded under build_temp
-        # (CMAKE_BINARY_DIR). Packaging may not have KSANA_TRITON_KERNEL_PATH.
-        triton_kernel_dir = self._cmake_recorded_triton_kernel_dir(build_temp)
-        dst_dir = extdir.parent / "ksana_llm" / "triton_kernel_files"
-        # Per-job md5_sum/ ships with the wheel as later integrity metadata.
-        # Creator logs are still build-time only.
-        shutil.copytree(triton_kernel_dir,
-                        dst_dir,
-                        dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns(".creator_logs", "*.log"))
+        # Triton cubin 只在 CUDA 构建里编。CUDA 必须打进 whl（缺记录按原逻辑失败）；
+        # 昆仑/NPU 不编 cubin，直接跳过。
+        if with_cuda:
+            triton_kernel_dir = self._cmake_recorded_triton_kernel_dir(build_temp)
+            dst_dir = extdir.parent / "ksana_llm" / "triton_kernel_files"
+            shutil.copytree(triton_kernel_dir,
+                            dst_dir,
+                            dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns(".creator_logs", "*.log"))
+        else:
+            print("Skip packaging triton_kernel_files (WITH_CUDA=OFF).")
 
 
 # Setup configuration for the ksana_llm package
@@ -502,6 +542,8 @@ setup(
             'libtorch_serving.so',
             'lib*.so*',
             'lib/*.so*',
+            'bin/mooncake_master',
+            'bin/mooncake_client',
             'ksana_llm.yaml',
             'yaml_env_override.py',
             'utilize/**/*',

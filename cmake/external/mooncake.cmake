@@ -51,6 +51,10 @@ endif()
 
 set(MOONCAKE_DEPS_PREFIX ${THIRD_PARTY_PATH}/install/mooncake_pd_v2_deps)
 set(_mc_vendored_source ${THIRD_PARTY_PATH}/install/mooncake_pd_v2)
+# 昆仑 torch 为 ABI=0；独立 prefix，避免把 ABI=0 的 gflags/jsoncpp 写进 CUDA 共用目录。
+if(WITH_KUNLUN)
+  set(MOONCAKE_DEPS_PREFIX ${THIRD_PARTY_PATH}/install/mooncake_pd_v2_deps_kunlun)
+endif()
 
 FetchContent_Populate(download_mooncake_pd_v2
     GIT_REPOSITORY https://github.com/kvcache-ai/Mooncake.git
@@ -103,6 +107,29 @@ if(NOT _mc_tent_cmake_content MATCHES "BUILD_TENT_TESTS")
   endif()
 endif()
 
+# v0.3.14-rc1 直接 #include <bits/stdint-uintn.h>（glibc 内部头，不在标准搜索路径）。
+# 父工程虽有 CMAKE_NO_SYSTEM_FROM_IMPORTED，但 Mooncake 是独立 cmake 进程；CI
+# 镜像上 imported 目标的 -isystem /usr/include 会打乱 GCC multiarch，导致该头
+# 找不到。这些文件本身已有 <cstdint>/<stdint.h>，换成标准头即可。
+file(GLOB_RECURSE _mc_bits_files
+     "${_mc_vendored_source}/mooncake-transfer-engine/*.h"
+     "${_mc_vendored_source}/mooncake-transfer-engine/*.cpp")
+set(_mc_bits_rewritten FALSE)
+foreach(_mc_bits_file IN LISTS _mc_bits_files)
+  file(READ "${_mc_bits_file}" _mc_bits_content)
+  if(_mc_bits_content MATCHES "#include <bits/stdint-uintn.h>")
+    string(REPLACE "#include <bits/stdint-uintn.h>" "#include <cstdint>"
+           _mc_bits_patched "${_mc_bits_content}")
+    file(WRITE "${_mc_bits_file}" "${_mc_bits_patched}")
+    set(_mc_src_patched TRUE)
+    set(_mc_bits_rewritten TRUE)
+  endif()
+endforeach()
+if(_mc_bits_rewritten)
+  message(STATUS
+    "Rewrote Mooncake #include <bits/stdint-uintn.h> to <cstdint>")
+endif()
+
 # ---------------------------------------------------------------------------
 # 2. Dependencies, into one private prefix
 # ---------------------------------------------------------------------------
@@ -118,6 +145,11 @@ endif()
 # aborts on the second glog flag registration. --exclude-libs,ALL (section 5)
 # keeps each plugin's registry private.
 set(_mc_deps_build ${THIRD_PARTY_PATH}/build/mooncake_deps)
+set(_mc_kunlun_cxx_abi_args "")
+if(WITH_KUNLUN)
+  set(_mc_deps_build ${THIRD_PARTY_PATH}/build/mooncake_deps_kunlun)
+  set(_mc_kunlun_cxx_abi_args "-DCMAKE_CXX_FLAGS=-D_GLIBCXX_USE_CXX11_ABI=0")
+endif()
 
 # yaml-cpp and gflags reuse the sources external/{yaml-cpp,gflags}.cmake already
 # fetched: those FetchContent names may be populated elsewhere first (e.g.
@@ -127,7 +159,7 @@ kllm_vendor_dep(NAME yaml-cpp
     SOURCE_DIR ${KSANA_YAML_CPP_SOURCE_DIR}
     BUILD_DIR ${_mc_deps_build}/yaml-cpp
     ARGS -DYAML_CPP_BUILD_TESTS=OFF -DYAML_CPP_BUILD_TOOLS=OFF
-         -DYAML_CPP_BUILD_CONTRIB=OFF)
+         -DYAML_CPP_BUILD_CONTRIB=OFF ${_mc_kunlun_cxx_abi_args})
 
 set(_mc_gflags_source "${KSANA_GFLAGS_SOURCE_DIR}")
 if(NOT EXISTS "${_mc_gflags_source}/CMakeLists.txt")
@@ -144,10 +176,15 @@ kllm_vendor_dep(NAME gflags
     # workspace prefix.
     ARGS -DBUILD_STATIC_LIBS=ON -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF
          -DGFLAGS_NAMESPACE=google
-         -DREGISTER_INSTALL_PREFIX=OFF -DREGISTER_BUILD_DIR=OFF)
+         -DREGISTER_INSTALL_PREFIX=OFF -DREGISTER_BUILD_DIR=OFF
+         ${_mc_kunlun_cxx_abi_args})
 
 # glog. Mooncake links glog::glog; keep WITH_GFLAGS=ON since upstream expects a
 # normal glog build and gflags is already in the same prefix.
+set(_mc_glog_cxx_flags "-I${MOONCAKE_DEPS_PREFIX}/include")
+if(WITH_KUNLUN)
+  string(APPEND _mc_glog_cxx_flags " -D_GLIBCXX_USE_CXX11_ABI=0")
+endif()
 kllm_vendor_dep(NAME glog
     PREFIX ${MOONCAKE_DEPS_PREFIX} CONFIG_PKG glog/glog-config.cmake
     SOURCE_DIR ${THIRD_PARTY_PATH}/install/glog_pd_v2
@@ -156,7 +193,7 @@ kllm_vendor_dep(NAME glog
     ARGS -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF
          -DWITH_GFLAGS=ON -DWITH_GTEST=OFF -DWITH_UNWIND=OFF
          -DCMAKE_PREFIX_PATH=${MOONCAKE_DEPS_PREFIX}
-         -DCMAKE_CXX_FLAGS=-I${MOONCAKE_DEPS_PREFIX}/include)
+         "-DCMAKE_CXX_FLAGS=${_mc_glog_cxx_flags}")
 
 # jsoncpp. Mooncake's FindJsonCpp.cmake tries config mode first and expects
 # JsonCpp::JsonCpp, which official 1.9.5 provides via
@@ -170,7 +207,7 @@ kllm_vendor_dep(NAME jsoncpp
          -DJSONCPP_WITH_TESTS=OFF -DJSONCPP_WITH_POST_BUILD_UNITTEST=OFF
          -DJSONCPP_WITH_EXAMPLE=OFF -DJSONCPP_WITH_WARNING_AS_ERROR=OFF
          -DJSONCPP_WITH_STRICT_ISO=OFF -DJSONCPP_WITH_CMAKE_PACKAGE=ON
-         -DJSONCPP_WITH_PKGCONFIG_SUPPORT=OFF)
+         -DJSONCPP_WITH_PKGCONFIG_SUPPORT=OFF ${_mc_kunlun_cxx_abi_args})
 # Mooncake's find_package(JsonCpp) is case-sensitive in config mode.
 if(EXISTS "${MOONCAKE_DEPS_PREFIX}/lib/cmake/jsoncpp/jsoncppConfig.cmake"
    AND NOT EXISTS "${MOONCAKE_DEPS_PREFIX}/lib/cmake/jsoncpp/JsonCppConfig.cmake")
@@ -269,6 +306,18 @@ if(NOT EXISTS "${MOONCAKE_DEPS_PREFIX}/include/gflags/gflags.h")
 endif()
 set(_mc_cxx_flags
     "-I${MOONCAKE_DEPS_PREFIX}/include${_mc_extra_inc} -Wno-error=maybe-uninitialized -Wno-maybe-uninitialized")
+if(WITH_KUNLUN)
+  # 昆仑 torch ABI=0。Mooncake 是独立 cmake 进程，默认 cxx11；不强制 ABI=0 时
+  # connector 按旧 mangling 引用 toString()，store.a 只导出 toString[abi:cxx11]。
+  string(APPEND _mc_cxx_flags " -D_GLIBCXX_USE_CXX11_ABI=0")
+endif()
+# 本仓库 gflags 编成 google 命名空间；mooncake_client 源码写 gflags::。
+# master/client 全平台都编，所以兼容头不能只挂在昆仑上。
+if(_mc_with_store)
+  file(WRITE "${MOONCAKE_DEPS_PREFIX}/include/gflags_ns_compat.h"
+       "#pragma once\nnamespace google {}\nnamespace gflags = ::google;\n")
+  string(APPEND _mc_cxx_flags " -include gflags_ns_compat.h")
+endif()
 
 # Respect the project-level CUDA toggle; Mooncake has a non-CUDA build path too.
 if(WITH_CUDA)
@@ -310,53 +359,22 @@ endif()
 # ---------------------------------------------------------------------------
 # 4. Sub-build
 # ---------------------------------------------------------------------------
-# A caller-provided MOONCAKE_SOURCE_ROOT at the pinned ref is used as-is. A
-# mismatch warns instead of failing: hosts still carry trees pinned to older
-# refs, and hard failure there would break `setup.py bdist_wheel`.
-set(_mc_use_external FALSE)
-if(MOONCAKE_SOURCE_ROOT)
-  execute_process(
-    COMMAND git describe --tags --exact-match HEAD
-    WORKING_DIRECTORY ${MOONCAKE_SOURCE_ROOT}
-    OUTPUT_VARIABLE _mc_ext_tag
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET
-    RESULT_VARIABLE _mc_ext_tag_rc)
-  if(NOT _mc_ext_tag_rc EQUAL 0 OR NOT _mc_ext_tag STREQUAL PD_V2_MOONCAKE_REF)
-    message(WARNING
-      "MOONCAKE_SOURCE_ROOT=${MOONCAKE_SOURCE_ROOT} is at '${_mc_ext_tag}', not "
-      "the required ${PD_V2_MOONCAKE_REF}. Ignoring it and building the "
-      "vendored Mooncake instead. To use it, run `cd ${MOONCAKE_SOURCE_ROOT} && "
-      "git checkout ${PD_V2_MOONCAKE_REF}` and rebuild, or drop "
-      "-DMOONCAKE_SOURCE_ROOT.")
-  else()
-    if(NOT MOONCAKE_BUILD_ROOT)
-      set(MOONCAKE_BUILD_ROOT "${MOONCAKE_SOURCE_ROOT}/build")
-    endif()
-    # An external tree is always a monorepo build.
-    if(EXISTS "${MOONCAKE_BUILD_ROOT}/mooncake-transfer-engine/src/libtransfer_engine.a")
-      set(_mc_use_external TRUE)
-      set(_mc_monorepo_layout TRUE)
-      message(STATUS "Using user-provided Mooncake ${_mc_ext_tag} at ${MOONCAKE_SOURCE_ROOT}")
-    else()
-      message(WARNING
-        "MOONCAKE_SOURCE_ROOT=${MOONCAKE_SOURCE_ROOT} is at the expected ref but "
-        "${MOONCAKE_BUILD_ROOT}/mooncake-transfer-engine/src/libtransfer_engine.a "
-        "is missing. Ignoring it and building the vendored Mooncake instead.")
-    endif()
-  endif()
-endif()
-
-if(NOT _mc_use_external)
-  set(MOONCAKE_SOURCE_ROOT ${_mc_vendored_source})
-  set(_mc_monorepo_layout ${_mc_with_store})
+# 源码只走 FetchContent 钉死的 PD_V2_MOONCAKE_REF，忽略 -DMOONCAKE_SOURCE_ROOT。
+set(MOONCAKE_SOURCE_ROOT ${_mc_vendored_source})
+set(_mc_monorepo_layout ${_mc_with_store})
 
   # Build dir and stamp are per-mode so flipping USE_MOONCAKE_REAL_STORE can
   # never consume the other mode's artifacts. The names are historical; keeping
   # them lets existing workspaces reuse their caches.
   if(_mc_with_store)
-    set(MOONCAKE_BUILD_ROOT ${THIRD_PARTY_PATH}/build/mooncake_store)
-    set(_mc_stamp "${MOONCAKE_BUILD_ROOT}/.mooncake_store_stamp_v1")
+    if(WITH_KUNLUN)
+      # 独立 build 树，避免沿用 CUDA/旧 ABI 的 Mooncake CMakeCache（会链到 cxx11 yaml）。
+      set(MOONCAKE_BUILD_ROOT ${THIRD_PARTY_PATH}/build/mooncake_store_kunlun)
+      set(_mc_stamp "${MOONCAKE_BUILD_ROOT}/.mooncake_store_stamp_kunlun_v3")
+    else()
+      set(MOONCAKE_BUILD_ROOT ${THIRD_PARTY_PATH}/build/mooncake_store)
+      set(_mc_stamp "${MOONCAKE_BUILD_ROOT}/.mooncake_store_stamp_v3")
+    endif()
     set(_mc_probe_lib "${MOONCAKE_BUILD_ROOT}/mooncake-store/src/libmooncake_store.a")
     set(_mc_source_arg ${MOONCAKE_SOURCE_ROOT})
     # mooncake-store/include/serialize/serializer.h does a bare
@@ -370,6 +388,33 @@ if(NOT _mc_use_external)
     endif()
     string(APPEND _mc_cxx_flags
            " -I${MSGPACK_INCLUDE_DIR}/include -DMSGPACK_NO_BOOST -DMSGPACK_CXX17")
+    # local_ssd/manager.h 需要 <boost/functional/hash.hpp>。子构建看不到
+    # Boost::* 目标；昆仑 CI 也没有系统 Boost。把本工程已解析的头路径写进去。
+    set(_mc_boost_incs)
+    if(Boost_INCLUDE_DIRS)
+      list(APPEND _mc_boost_incs ${Boost_INCLUDE_DIRS})
+    elseif(Boost_INCLUDE_DIR)
+      list(APPEND _mc_boost_incs ${Boost_INCLUDE_DIR})
+    endif()
+    if(DEFINED BOOST_INSTALL_DIR AND IS_DIRECTORY "${BOOST_INSTALL_DIR}/libs")
+      file(GLOB _mc_boost_lib_incs "${BOOST_INSTALL_DIR}/libs/*/include")
+      list(APPEND _mc_boost_incs ${_mc_boost_lib_incs})
+    endif()
+    list(REMOVE_DUPLICATES _mc_boost_incs)
+    set(_mc_boost_hash_ok FALSE)
+    foreach(_inc IN LISTS _mc_boost_incs)
+      if(EXISTS "${_inc}/boost/functional/hash.hpp")
+        set(_mc_boost_hash_ok TRUE)
+      endif()
+      string(APPEND _mc_cxx_flags " -I${_inc}")
+    endforeach()
+    if(NOT _mc_boost_hash_ok)
+      message(FATAL_ERROR
+        "Mooncake store needs <boost/functional/hash.hpp>, but no Boost include "
+        "dir was found. System Boost or FetchContent boost "
+        "(cmake/external/boost.cmake) must be available before "
+        "external/mooncake.cmake.")
+    endif()
     # mooncake_store declares no library type and we link its archive, so pin
     # BUILD_SHARED_LIBS OFF. The rest turn off bindings, side projects and HA
     # backends the connector never consumes (WITH_STORE_RUST defaults ON
@@ -384,7 +429,7 @@ if(NOT _mc_use_external)
         -DSTORE_USE_JEMALLOC=OFF)
   else()
     set(MOONCAKE_BUILD_ROOT ${THIRD_PARTY_PATH}/build/mooncake_pd_v2)
-    set(_mc_stamp "${MOONCAKE_BUILD_ROOT}/.pd_v2_stamp_v4")
+    set(_mc_stamp "${MOONCAKE_BUILD_ROOT}/.pd_v2_stamp_v5")
     set(_mc_probe_lib "${MOONCAKE_BUILD_ROOT}/src/libtransfer_engine.a")
     # mooncake-transfer-engine/CMakeLists.txt has a standalone branch
     # (`if (NOT GLOBAL_CONFIG)`) much cheaper than the monorepo build.
@@ -419,6 +464,9 @@ if(NOT _mc_use_external)
               -DBUILD_EXAMPLES=OFF
               -DBUILD_BENCHMARK=OFF
               -DBUILD_TENT_TESTS=OFF
+              # 与父工程 CMakeLists.txt 对齐：禁止 imported 目标把 /usr/include
+              # 做成 -isystem，避免 GCC 找不到 glibc/libstdc++ 的 #include_next。
+              -DCMAKE_NO_SYSTEM_FROM_IMPORTED=TRUE
               ${_mc_extra_args}
               "-DCMAKE_CXX_FLAGS=${_mc_cxx_flags}"
               # tent builds libtent_shared.so / libtent_metrics.so as SHARED
@@ -432,13 +480,14 @@ if(NOT _mc_use_external)
               -B ${MOONCAKE_BUILD_ROOT})
 
     if(_mc_with_store)
-      # Named targets only: `all` also builds pybind11 modules and the
-      # master/bench executables we never link. `mooncake_store` transitively
-      # pulls in transfer_engine, mooncake_common, asio_shared,
-      # cachelib_memory_allocator and mooncake_local_ssd.
+      # Named targets only: `all` also builds pybind11 modules and benches.
+      # `mooncake_store` transitively pulls in transfer_engine, mooncake_common,
+      # asio_shared, cachelib_memory_allocator and mooncake_local_ssd.
+      # master/client 全平台都编：serving bootstrap / 打包 whl 都要这两份二进制。
       _kllm_vendor_run("Mooncake store build" FALSE
         COMMAND ${CMAKE_COMMAND} --build ${MOONCAKE_BUILD_ROOT}
-                --parallel ${_mc_nproc} --target mooncake_store)
+                --parallel ${_mc_nproc}
+                --target mooncake_store mooncake_master mooncake_client)
       # TENT is not a dependency of mooncake_store (USE_TENT only adds a compile
       # definition); the consumer links its archives. The target set varies with
       # the CUDA/RDMA/CURL probes, so build the whole directory — and with the
@@ -460,6 +509,12 @@ if(NOT _mc_use_external)
 
     file(WRITE "${_mc_stamp}" "ok")
   endif()
+
+# 把本次 cmake 树里 master/client 路径写给 setup.py，打进 whl 的 ksana_llm/bin/。
+if(_mc_with_store)
+  set(_mc_bin_dir "${MOONCAKE_BUILD_ROOT}/mooncake-store/src")
+  file(WRITE "${CMAKE_BINARY_DIR}/mooncake_bin_paths.txt"
+       "${_mc_bin_dir}/mooncake_master\n${_mc_bin_dir}/mooncake_client\n")
 endif()
 
 # ---------------------------------------------------------------------------
