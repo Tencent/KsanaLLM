@@ -1057,6 +1057,7 @@ def _generate_sigmoid_recurrent(
             intermediate_states_buffer=intermediate,
             intermediate_state_indices=intermediate_indices,
             cache_steps=tokens_per_sequence if is_verify else 0,
+            state_slot_stride=state.stride(0) if is_verify else 0,
             retrieve_parent_token_ptr=parents,
             stride_retrieve_parent_token_seq=parent_stride_seq,
             stride_retrieve_parent_token_token=parent_stride_token,
@@ -1119,6 +1120,7 @@ def _generate_sigmoid_recurrent(
             ["intermediate_states_buffer", "intermediate_state_indices"]
         )
     expected_arg_names.append("cache_steps")
+    expected_arg_names.append("state_slot_stride")
     if has_tree:
         expected_arg_names.append("retrieve_parent_token_ptr")
     expected_arg_names.extend(

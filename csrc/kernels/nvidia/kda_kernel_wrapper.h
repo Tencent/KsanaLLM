@@ -268,8 +268,14 @@ struct KdaRecurrentUpdateParams {
   const int32_t* intermediate_state_indices{nullptr};
   const int32_t* retrieve_parent_token{nullptr};
 
-  // Checkpoint slots per cache line; zero in decode mode.
+  // Physical checkpoint slots per request group; zero in decode mode.
   int cache_steps{0};
+  // Element pitch between state lines. Verify uses this for h0 and the
+  // intermediate cache. The decode artifact compiles CACHE_INTERMEDIATE_STATES
+  // away and addresses h0 as dense H*D*D, so this value is ignored there;
+  // paged decode must go through InvokeFusedRecurrentKdaPackedDecode. Zero
+  // falls back to that dense pitch.
+  int state_slot_stride{0};
   // Row pitch of the tree metadata matrices, in elements.
   int tree_metadata_stride{0};
   // Token pitch within a tree-metadata row. Contiguous rows use 1.

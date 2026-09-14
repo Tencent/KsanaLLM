@@ -26,11 +26,13 @@ void KimiK3SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int la
   const size_t max_seq_len = std::max<size_t>(runtime_config.max_seq_len, 1);
   const size_t max_num_chunks = ((max_seq_len + kKdaChunkSize - 1) / kKdaChunkSize) * std::max(max_batch_size, 1ul);
 
-  // Shared tensor for slicing.
+  // Shared tensor for slicing. Seqlen capacities: see KimiK3SharedAttentionMeta.
   state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
   has_initial_state_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BOOL, {max_batch_size});
   chunk_offsets_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1});
   chunk_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_num_chunks, 2});
+  state_group_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
+  verify_cu_seqlens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1});
 
   layer_num_on_node = layer_num_on_node_param;
 
@@ -60,7 +62,6 @@ void KimiK3SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int la
   const size_t slot_pool_capacity = max_batch_size * max_pp_batch_num;
   const size_t decode_token_num = GetDecodeTokenNumThreshold();
   const size_t state_block_size = mamba_state_layout->GetBlockCacheSize();
-
   mamba_state_buffer =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {slot_pool_capacity, decode_token_num, state_block_size});
 

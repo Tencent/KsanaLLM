@@ -36,6 +36,8 @@ constexpr uint32_t kKdaHeadDim = 128;
 constexpr uint32_t kKdaConvWidth = 4;
 constexpr size_t kShortPrefillTokens = 2;
 constexpr size_t kLongPrefillTokens = 80;
+constexpr size_t kMtpStepNum = 2;
+constexpr size_t kVerifyTokens = kMtpStepNum + 1;
 
 bool HasKdaAotArtifacts(uint32_t num_heads) {
   const std::string kernels_dir = Singleton<TritonWrapper>::GetInstance()->GetKernelsDir();
@@ -60,6 +62,22 @@ void SkipIfKdaUnavailable(uint32_t num_heads) {
 
 bfloat16 MakePseudoBf16(size_t index) {
   return static_cast<bfloat16>(1.0f / (index % 97 * 0.1f + 1.0f) * ((index % 7) % 2 ? -1.0f : 1.0f));
+}
+
+void ExpectHiddenTokenClose(const std::vector<float>& actual, size_t actual_token, const std::vector<float>& expected,
+                            size_t expected_token, size_t hidden, float atol, const char* label) {
+  ASSERT_GE(actual.size(), (actual_token + 1) * hidden) << label;
+  ASSERT_GE(expected.size(), (expected_token + 1) * hidden) << label;
+  float max_abs_err = 0.0f;
+  size_t worst_dim = 0;
+  for (size_t i = 0; i < hidden; ++i) {
+    const float err = std::abs(actual[actual_token * hidden + i] - expected[expected_token * hidden + i]);
+    if (err > max_abs_err) {
+      max_abs_err = err;
+      worst_dim = i;
+    }
+  }
+  EXPECT_LE(max_abs_err, atol) << label << " worst dim=" << worst_dim << " err=" << max_abs_err;
 }
 
 }  // namespace
@@ -95,7 +113,7 @@ class KimiDeltaAttentionTestModel : public CommonModel {
     return Status();
   }
 
-  Status RunKda(const std::vector<ForwardRequest>& forward_reqs) {
+  Status RunKda(const std::vector<ForwardRequest>& forward_reqs, std::vector<float>* hidden_out = nullptr) {
     forwarding_context_->GetModelInput()->ParseFromRequests(forward_reqs);
 
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_->buffers_->hidden_buffer_0);
@@ -126,12 +144,17 @@ class KimiDeltaAttentionTestModel : public CommonModel {
     EXPECT_EQ(hidden_buffer_tensors_0[0].shape[0], forwarding_context_->GetModelInput()->input_ids.shape[0]);
     EXPECT_EQ(hidden_buffer_tensors_0[0].shape[1], hidden_units);
 
-    const size_t num = std::min<size_t>(32, hidden_buffer_tensors_0[0].GetElementNumber());
-    std::vector<bfloat16> output_bf16(num);
-    Memcpy(output_bf16.data(), hidden_buffer_tensors_0[0].GetPtr<void>(), num * sizeof(bfloat16),
+    std::vector<bfloat16> output_bf16(hidden_buffer_tensors_0[0].GetElementNumber());
+    Memcpy(output_bf16.data(), hidden_buffer_tensors_0[0].GetPtr<void>(), hidden_buffer_tensors_0[0].GetTotalBytes(),
            MEMCPY_DEVICE_TO_HOST);
-    for (size_t i = 0; i < num; ++i) {
+    for (size_t i = 0; i < output_bf16.size(); ++i) {
       EXPECT_TRUE(std::isfinite(static_cast<float>(output_bf16[i]))) << "non-finite at " << i;
+    }
+    if (hidden_out != nullptr) {
+      hidden_out->resize(output_bf16.size());
+      for (size_t i = 0; i < output_bf16.size(); ++i) {
+        (*hidden_out)[i] = static_cast<float>(output_bf16[i]);
+      }
     }
     return status;
   }
@@ -265,6 +288,8 @@ class KimiDeltaAttentionTest : public testing::Test {
     runtime_config.max_seq_len = 128;
     runtime_config.max_step_token_num = 128;
     runtime_config.enable_prefix_caching = true;
+    runtime_config.mtp_step_num = kMtpStepNum;
+    runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
     env->schedule_config_parser_.runtime_config_ = runtime_config;
 
     block_cache_layout_ = GetTestModelCacheLayout(env);
@@ -283,6 +308,8 @@ class KimiDeltaAttentionTest : public testing::Test {
     runtime_config.max_seq_len = 128;
     runtime_config.max_step_token_num = 128;
     runtime_config.enable_prefix_caching = true;
+    runtime_config.mtp_step_num = kMtpStepNum;
+    runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
     env->schedule_config_parser_.runtime_config_ = runtime_config;
     env->GetPipelineConfig(pipeline_config);
 
@@ -381,6 +408,88 @@ TEST_F(KimiDeltaAttentionTest, ForwardFullRankPrefill) {
 
 TEST_F(KimiDeltaAttentionTest, ForwardLowRankChunkPrefill) {
   RunPrefillAndOptionalDecode(/*use_full_rank_gate=*/false, kLongPrefillTokens, /*run_decode=*/false);
+}
+
+TEST_F(KimiDeltaAttentionTest, VerifyThenSelectedDecodeMatchesSequentialOracle) {
+  SetDevice(0);
+  auto base_weight = std::make_shared<KimiDeltaAttentionWeight>(*model_config, runtime_config, 0, context);
+  base_weight->AddKdaWeights();
+  std::shared_ptr<BaseWeight> bs1 = base_weight;
+  auto test_model = std::make_shared<KimiDeltaAttentionTestModel>(runtime_config, 0, context, bs1, block_cache_layout_);
+  auto inflight_mgr = std::make_shared<InflightResourceManager>();
+  auto slot_res = std::make_shared<CompressorSlotResource>();
+  slot_res->Init(runtime_config);
+  inflight_mgr->RegisterResource("mamba_slot", slot_res);
+  test_model->SetInflightResourceManager(inflight_mgr.get());
+
+  const std::vector<int> prompt = {233, 234};
+  const std::vector<int> decode_tokens = {301, 302, 303, 304};
+  const size_t hidden = model_config->hidden_units;
+  std::vector<int> oracle_storage = prompt;
+  oracle_storage.resize(prompt.size() + decode_tokens.size(), 0);
+  std::vector<FlexibleCachedCopyTask> oracle_flex;
+  EmbeddingSlice oracle_embedding;
+  ForwardRequest oracle_req = MakeRequest(oracle_storage, oracle_flex, oracle_embedding, /*req_id=*/1);
+  oracle_req.forwarding_tokens->assign(prompt.begin(), prompt.end());
+  slot_res->Alloc(oracle_req.req_id);
+
+  std::vector<int> mtp_storage = prompt;
+  mtp_storage.resize(prompt.size() + decode_tokens.size(), 0);
+  std::vector<FlexibleCachedCopyTask> mtp_flex;
+  EmbeddingSlice mtp_embedding;
+  ForwardRequest mtp_req = MakeRequest(mtp_storage, mtp_flex, mtp_embedding, /*req_id=*/2);
+  mtp_req.forwarding_tokens->assign(prompt.begin(), prompt.end());
+  slot_res->Alloc(mtp_req.req_id);
+
+  ASSERT_TRUE(test_model->RunKda({oracle_req}).OK());
+  ASSERT_TRUE(test_model->RunKda({mtp_req}).OK());
+
+  std::vector<std::vector<float>> sequential(decode_tokens.size());
+  for (size_t step = 0; step < decode_tokens.size(); ++step) {
+    oracle_req.forwarding_tokens->push_back(decode_tokens[step]);
+    oracle_req.kv_cached_token_num = static_cast<int>(prompt.size() + step);
+    oracle_req.prefix_cache_len = oracle_req.kv_cached_token_num;
+    ASSERT_TRUE(test_model->RunKda({oracle_req}, &sequential[step]).OK());
+    ASSERT_EQ(sequential[step].size(), hidden);
+  }
+
+  mtp_req.num_accepted_tokens = 1;
+  for (size_t i = 0; i < kVerifyTokens; ++i) {
+    mtp_req.forwarding_tokens->push_back(decode_tokens[i]);
+  }
+  mtp_req.kv_cached_token_num = static_cast<int>(prompt.size());
+  mtp_req.prefix_cache_len = mtp_req.kv_cached_token_num;
+  std::vector<float> verify_hidden;
+  ASSERT_TRUE(test_model->RunKda({mtp_req}, &verify_hidden).OK());
+  ASSERT_EQ(verify_hidden.size(), kVerifyTokens * hidden);
+  for (size_t step = 0; step < kVerifyTokens; ++step) {
+    ExpectHiddenTokenClose(verify_hidden, step, sequential[step], 0, hidden, 2e-2f, "verify vs sequential");
+  }
+
+  // All-reject rereads the source line that verify overwrote in place.
+  mtp_req.forwarding_tokens->resize(prompt.size() + 2);
+  mtp_req.kv_cached_token_num = static_cast<int>(prompt.size() + 1);
+  mtp_req.prefix_cache_len = mtp_req.kv_cached_token_num;
+  std::vector<float> reject_hidden;
+  ASSERT_TRUE(test_model->RunKda({mtp_req}, &reject_hidden).OK());
+  ASSERT_EQ(reject_hidden.size(), hidden);
+  ExpectHiddenTokenClose(reject_hidden, 0, sequential[1], 0, hidden, 2e-2f,
+                         "decode from overwritten source line vs sequential");
+  ExpectHiddenTokenClose(reject_hidden, 0, verify_hidden, 1, hidden, 5e-3f,
+                         "decode from overwritten source line vs prior verify step");
+
+  constexpr int kAcceptedDrafts = 1;
+  mtp_req.forwarding_tokens->push_back(decode_tokens[2]);
+  mtp_req.num_accepted_tokens = 1 + kAcceptedDrafts;
+  mtp_req.kv_cached_token_num = static_cast<int>(prompt.size() + kVerifyTokens - 1);
+  mtp_req.prefix_cache_len = mtp_req.kv_cached_token_num;
+  std::vector<float> selected_hidden;
+  ASSERT_TRUE(test_model->RunKda({mtp_req}, &selected_hidden).OK());
+  ASSERT_EQ(selected_hidden.size(), hidden);
+  ExpectHiddenTokenClose(selected_hidden, 0, sequential[kAcceptedDrafts + 1], 0, hidden, 2e-2f,
+                         "decode from committed line vs sequential");
+  ExpectHiddenTokenClose(selected_hidden, 0, verify_hidden, kAcceptedDrafts + 1, hidden, 5e-3f,
+                         "decode from committed line vs prior verify step");
 }
 
 }  // namespace ksana_llm

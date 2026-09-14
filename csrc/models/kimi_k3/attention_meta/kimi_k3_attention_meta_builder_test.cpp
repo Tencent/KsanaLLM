@@ -339,10 +339,12 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Paged_PrepareStateIndices_Basic) {
   KimiK3SharedAttentionMeta kimi_shared;
   kimi_shared.state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
   kimi_shared.state_indices_tensor.shape[0] = 0;  // Reset cursor (normally done by BuildAttentionMetas).
-  kimi_shared.mamba_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {1, 1, 1});
+  kimi_shared.mamba_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {8, 1, 1});
   kimi_shared.slot_resource_ = &slot_resource;
 
   KimiK3PagedAttentionMeta meta;
+  meta.q_seq_len = 1;
+  meta.total_dp_input_ids_len = reqs_.size();
   for (auto& r : reqs_) {
     meta.dp_reqs.push_back(&r);
   }
@@ -357,6 +359,46 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Paged_PrepareStateIndices_Basic) {
   EXPECT_EQ(meta.state_indices_host[1], slot_resource.Get(1) * 1);
   EXPECT_EQ(meta.state_indices_host[2], slot_resource.Get(2) * 1);
   EXPECT_EQ(meta.state_indices_tensor.shape, (std::vector<size_t>{3}));
+}
+
+TEST_F(KimiK3AttentionMetaBuilderTest, Paged_VerifyUsesPhysicalGroupPitch) {
+  reqs_ = {MakeReq(3, 5, 3, 0), MakeReq(3, 9, 7, 1)};
+  reqs_[0].num_accepted_tokens = 1;
+  reqs_[1].num_accepted_tokens = 3;
+
+  CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  slot_resource.Alloc(0);
+  slot_resource.Alloc(1);
+
+  constexpr size_t kPhysicalGroupSize = 5;
+  KimiK3SharedAttentionMeta kimi_shared;
+  kimi_shared.state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
+  kimi_shared.state_indices_tensor.shape[0] = 0;
+  kimi_shared.state_group_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
+  kimi_shared.state_group_indices_tensor.shape[0] = 0;
+  kimi_shared.verify_cu_seqlens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {16});
+  kimi_shared.verify_cu_seqlens_tensor.shape[0] = 0;
+  kimi_shared.mamba_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {8, kPhysicalGroupSize, 16});
+  kimi_shared.slot_resource_ = &slot_resource;
+
+  KimiK3PagedAttentionMeta meta;
+  meta.q_seq_len = kPhysicalGroupSize;
+  meta.total_dp_input_ids_len = reqs_.size() * kPhysicalGroupSize;
+  for (auto& req : reqs_) {
+    meta.dp_reqs.push_back(&req);
+  }
+
+  auto config = MakeConfig();
+  TestKimiK3PagedBuilder builder(config);
+  builder.PrepareStateIndices(meta, kimi_shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+
+  EXPECT_EQ(meta.state_indices_host,
+            (std::vector<int32_t>{static_cast<int32_t>(slot_resource.Get(0) * kPhysicalGroupSize),
+                                  static_cast<int32_t>(slot_resource.Get(1) * kPhysicalGroupSize + 2)}));
+  EXPECT_EQ(meta.state_group_indices_host, (std::vector<int32_t>{slot_resource.Get(0), slot_resource.Get(1)}));
+  EXPECT_EQ(meta.cu_seqlens_host, (std::vector<uint64_t>{0, 5, 10}));
 }
 
 // ── KimiK3SharedAttentionMeta::Init ──────────────────────────────────────────
@@ -379,6 +421,8 @@ TEST_F(KimiK3AttentionMetaBuilderTest, SharedInit_PopulatesTensorsAndOffsets) {
   EXPECT_EQ(kimi_shared.state_indices_tensor.shape, (std::vector<size_t>{8}));
   EXPECT_EQ(kimi_shared.state_indices_tensor.dtype, TYPE_INT32);
   EXPECT_EQ(kimi_shared.state_indices_tensor.location, MemoryLocation::LOCATION_DEVICE);
+  EXPECT_EQ(kimi_shared.state_group_indices_tensor.shape, (std::vector<size_t>{8}));
+  EXPECT_EQ(kimi_shared.verify_cu_seqlens_tensor.shape, (std::vector<size_t>{9}));
   EXPECT_EQ(kimi_shared.layer_num_on_node, kLayerNum);
 
   EXPECT_EQ(kimi_shared.has_initial_state_tensor.shape, (std::vector<size_t>{8}));

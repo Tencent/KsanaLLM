@@ -13,6 +13,7 @@
 #include "layers/flash_dsv4_attention_layer.h"
 #include "layers/flash_sparse_mla_attention_layer.h"
 #include "layers/flash_sparse_mla_indexer_layer.h"
+#include "layers/gated_deltanet_layer.h"
 #include "layers/kda_attention_layer.h"
 #include "layers/mem_adjuster_layer.h"
 #include "layers/mhc_layer.h"
@@ -21,7 +22,6 @@
 #include "layers/paged_sparse_mla_attention_layer.h"
 #include "layers/paged_sparse_mla_indexer_layer.h"
 #include "layers/situ_mul_layer.h"
-#include "layers/gated_deltanet_layer.h"
 #include "modules/attention/gated_deltanet_attention.h"
 
 namespace ksana_llm {
@@ -144,6 +144,9 @@ Status KdaAttentionLayer::ForwardPrefill(const KdaPrefillInputs&, Tensor*, const
   KLLM_THROW("KdaAttentionLayer not supported on Kunlun.");
 }
 Status KdaAttentionLayer::ForwardDecode(const KdaDecodeInputs&, Tensor*, const LayerExecContext&) {
+  KLLM_THROW("KdaAttentionLayer not supported on Kunlun.");
+}
+Status KdaAttentionLayer::ForwardVerify(const KdaVerifyInputs&, Tensor*, const LayerExecContext&) {
   KLLM_THROW("KdaAttentionLayer not supported on Kunlun.");
 }
 

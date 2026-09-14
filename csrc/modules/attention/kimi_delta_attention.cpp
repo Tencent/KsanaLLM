@@ -81,6 +81,7 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
   auto& shared_meta = static_cast<KimiK3SharedAttentionMeta&>(*model_input->shared_attention_meta);
   const int64_t* mamba_meta = shared_meta.layer_mamba_kv_cache_ptr_tensor.GetPtr<int64_t>();
   void* const* layer_ptrs = shared_meta.layer_mamba_kv_cache_ptr_tensor.GetPtr<void*>() + 1;
+  const size_t state_group_size = shared_meta.mamba_state_buffer.shape[1];
   const size_t state_block_size = shared_meta.mamba_state_buffer.shape[2];
 
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
@@ -146,7 +147,7 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
     KdaPrefillInputs inputs;
     inputs.common = common;
     inputs.max_seq_len = flash_meta.max_extend_len_host;
-    // ModelInput 的 cu_seqlens 按 max_batch_size 分配，这里收到本 step 的序列数。
+    // Packed flash cu_seqlens: ModelInput::dp_prefill_q_offset_* is [B+1].
     Tensor prefill_cu_seqlens = model_input->dp_prefill_q_offset_uint64_tensor.GetView({num_sequences + 1}, 0);
     inputs.cu_seqlens = &prefill_cu_seqlens;
     inputs.chunk_indices = &flash_meta.chunk_indices_tensor;
@@ -156,28 +157,40 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
     token_offset += prefill_tokens;
   }
 
-  // paged decode：每条请求 1 token。投机 / MTP verify（q_seq_len>1）当前不支持。
+  // Paged buckets are homogeneous by q_seq_len: one token is ordinary decode,
+  // while S=mtp_step_num+1 tokens are target verification.
   for (const auto& page_meta_base : model_input->page_metas) {
     auto& page_meta = static_cast<KimiK3PagedAttentionMeta&>(*page_meta_base);
-    const size_t num_sequences = page_meta.state_indices_host.size();
-    Tensor segment_qkv = qkv.GetView({num_sequences, 3 * local_proj_size_}, token_offset * 3 * local_proj_size_);
+    const size_t bucket_tokens = page_meta.total_dp_input_ids_len;
+    Tensor segment_qkv = qkv.GetView({bucket_tokens, 3 * local_proj_size_}, token_offset * 3 * local_proj_size_);
     Tensor segment_forget =
-        forget_gate.GetView({num_sequences, n_local_heads_, head_dim_}, token_offset * local_proj_size_);
-    Tensor segment_beta = beta.GetView({num_sequences, n_local_heads_}, token_offset * n_local_heads_);
+        forget_gate.GetView({bucket_tokens, n_local_heads_, head_dim_}, token_offset * local_proj_size_);
+    Tensor segment_beta = beta.GetView({bucket_tokens, n_local_heads_}, token_offset * n_local_heads_);
     Tensor segment_output_gate =
-        output_gate.GetView({num_sequences, n_local_heads_, head_dim_}, token_offset * local_proj_size_);
+        output_gate.GetView({bucket_tokens, n_local_heads_, head_dim_}, token_offset * local_proj_size_);
     Tensor segment_output =
-        core_output.GetView({num_sequences, n_local_heads_, head_dim_}, token_offset * local_proj_size_);
+        core_output.GetView({bucket_tokens, n_local_heads_, head_dim_}, token_offset * local_proj_size_);
     common.qkv = &segment_qkv;
     common.forget_gate = &segment_forget;
     common.beta = &segment_beta;
     common.output_gate = &segment_output_gate;
     common.state_indices = &page_meta.state_indices_tensor;
-    KdaDecodeInputs inputs;
-    inputs.common = common;
-    STATUS_CHECK_RETURN(kda_attention_layer_->ForwardDecode(inputs, &segment_output));
-    token_offset += num_sequences;
+    if (page_meta.q_seq_len == 1) {
+      KdaDecodeInputs inputs;
+      inputs.common = common;
+      STATUS_CHECK_RETURN(kda_attention_layer_->ForwardDecode(inputs, &segment_output));
+    } else {
+      KdaVerifyInputs inputs;
+      inputs.common = common;
+      inputs.state_group_indices = &page_meta.state_group_indices_tensor;
+      inputs.cu_seqlens = &page_meta.cu_seqlens_tensor;
+      inputs.tokens_per_sequence = page_meta.q_seq_len;
+      inputs.state_group_size = state_group_size;
+      STATUS_CHECK_RETURN(kda_attention_layer_->ForwardVerify(inputs, &segment_output));
+    }
+    token_offset += bucket_tokens;
   }
+  KLLM_CHECK_WITH_INFO(token_offset == num_tokens, "KDA attention metadata does not cover all input tokens.");
   Tensor output_input = core_output;
   output_input.shape = {num_tokens, local_proj_size_};
   // o_proj: [T, P] → [T, hidden_size] (reduce_buffer or hidden_buffer_0)

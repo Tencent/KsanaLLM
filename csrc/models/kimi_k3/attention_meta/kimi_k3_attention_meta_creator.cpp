@@ -35,6 +35,8 @@ AttentionMetaCreator::MetaArrays KimiK3AttentionMetaCreator::BuildAttentionMetas
   kimi_shared.has_initial_state_tensor.shape = {0};
   kimi_shared.chunk_offsets_tensor.shape = {0};
   kimi_shared.chunk_indices_tensor.shape = {0};
+  kimi_shared.state_group_indices_tensor.shape = {0};
+  kimi_shared.verify_cu_seqlens_tensor.shape = {0};
 
   return DeepSeekV3AttentionMetaCreator::BuildAttentionMetas(forward_reqs, attn_dp_group_id, shared_meta);
 }

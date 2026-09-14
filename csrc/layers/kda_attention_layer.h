@@ -46,11 +46,17 @@ struct KdaPrefillInputs {
   const Tensor* has_initial_state{nullptr};
 };
 
-// Decode is deliberately the ordinary one-token-per-sequence path. Target
-// verify has a different lifecycle and remains a lower-level wrapper contract
-// until the model and scheduler support speculative KDA state checkpoints.
 struct KdaDecodeInputs {
   KdaAttentionInputs common;
+};
+
+struct KdaVerifyInputs {
+  KdaAttentionInputs common;
+  const Tensor* state_group_indices{nullptr};
+  const Tensor* cu_seqlens{nullptr};
+  size_t tokens_per_sequence{0};
+  // Physical lines per request group, taken from mamba_state_buffer.shape[1].
+  size_t state_group_size{0};
 };
 
 struct KdaAttentionLayerParameters : public BaseLayerParameters {
@@ -69,6 +75,7 @@ class KdaAttentionLayer : public BaseLayer {
 
   Status ForwardPrefill(const KdaPrefillInputs& inputs, Tensor* output, const LayerExecContext& exec_ctx = {});
   Status ForwardDecode(const KdaDecodeInputs& inputs, Tensor* output, const LayerExecContext& exec_ctx = {});
+  Status ForwardVerify(const KdaVerifyInputs& inputs, Tensor* output, const LayerExecContext& exec_ctx = {});
 
  private:
   uint32_t num_heads_{0};

@@ -11,12 +11,18 @@ namespace ksana_llm {
 class CompressorSlotResource;
 
 // KimiK3 shared attention meta — inherits all DeepSeekV3 shared tensors.
+// KDA seqlen tables are [N+1] for one packed flash batch or one paged verify bucket.
+// Do not reuse inherited MLA/MHA backings: kv_cache_offset / mla.num_splits are
+// [B+1+T] (flash plus every q_seq_len bucket), chunk_kv_cu_seq_lens is [2B]
+// singleton {0,len}, indexer cu_seq_len_* is per-token.
 struct KimiK3SharedAttentionMeta : public DeepSeekV3SharedAttentionMeta {
   // Pre-allocated shared backing tensors (per-batch views are sliced from these)
-  Tensor state_indices_tensor;      // DEVICE, INT32, [max_batch_size]
-  Tensor has_initial_state_tensor;  // DEVICE, BOOL, [max_batch_size]
-  Tensor chunk_offsets_tensor;      // DEVICE, INT32, [max_batch_size + 1]
-  Tensor chunk_indices_tensor;      // DEVICE, INT32, [max_num_chunks, 2]
+  Tensor state_indices_tensor;        // DEVICE, INT32, [B]
+  Tensor has_initial_state_tensor;    // DEVICE, BOOL, [B]
+  Tensor chunk_offsets_tensor;        // DEVICE, INT32, [B+1]
+  Tensor chunk_indices_tensor;        // DEVICE, INT32, [max_num_chunks, 2]
+  Tensor state_group_indices_tensor;  // DEVICE, INT32, [B]
+  Tensor verify_cu_seqlens_tensor;    // DEVICE, UINT64, [B+1]
 
   int layer_num_on_node = 0;
   bool layer_mamba_kv_cache_ptr_initialized = false;
@@ -46,16 +52,22 @@ struct KimiK3FlashAttentionMeta : public DeepSeekV3FlashAttentionMeta {
 
   // For KDA chunked prefill (chunk_kda).
   Tensor chunk_indices_tensor;  // [num_chunks, 2], int32, device — (seq_idx, local_chunk_idx)
-  Tensor chunk_offsets_tensor;  // [batch+1], int32, device — prefix-sum of ceil(seqlen/BT)
+  Tensor chunk_offsets_tensor;  // [B+1], int32, device — one flash batch, prefix-sum of ceil(seqlen/BT)
   std::vector<int32_t> chunk_indices_host;
   std::vector<int32_t> chunk_offsets_host;
   int num_chunks_host{0};  // scalar, host — total chunks across batch
 };
 
 struct KimiK3PagedAttentionMeta : public DeepSeekV3PagedAttentionMeta {
-  // Mamba state indices: per-request mamba_kv_cache_block_id.
+  // Source full-state line selected by request slot and state version.
   Tensor state_indices_tensor;  // [batch], int32, device
   std::vector<int32_t> state_indices_host;
+
+  // Verify-only destination request groups and packed sequence offsets.
+  Tensor state_group_indices_tensor;  // [batch], int32, device
+  std::vector<int32_t> state_group_indices_host;
+  Tensor cu_seqlens_tensor;  // view into verify_cu_seqlens_tensor, [batch + 1]
+  std::vector<uint64_t> cu_seqlens_host;
 };
 
 }  // namespace ksana_llm

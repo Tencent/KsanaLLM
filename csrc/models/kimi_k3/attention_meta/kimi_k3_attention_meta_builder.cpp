@@ -207,14 +207,28 @@ void KimiK3PagedAttentionMetaBuilder::PrepareStateIndices(KimiK3PagedAttentionMe
                        "PrepareStateIndices: slot_resource_ is null "
                        "(WireInflightResources not called).");
   const size_t batch_size = meta.dp_reqs.size();
+  const size_t tokens_per_request = meta.q_seq_len;
+  const size_t state_group_size = kimi_shared.mamba_state_buffer.shape[1];
+  KLLM_CHECK_WITH_INFO(
+      tokens_per_request == 1 || (state_group_size > 1 && tokens_per_request == state_group_size),
+      fmt::format("KDA paged q_seq_len {} is unsupported; expected 1 or {}.", tokens_per_request, state_group_size));
+  // q_seq_len==1: decode, only state_indices.
+  // q_seq_len==S: MTP target-verify, also fill state_group_indices and cu_seqlens.
+  const bool verify = tokens_per_request > 1;
 
   auto& state_indices_host = meta.state_indices_host;
   state_indices_host.resize(batch_size);
+  if (verify) {
+    meta.state_group_indices_host.resize(batch_size);
+  }
 
   for (size_t i = 0; i < batch_size; ++i) {
     const int slot_id = slot_resource->Get(meta.dp_reqs[i]->req_id);
-    state_indices_host[i] =
-        slot_id * kimi_shared.mamba_state_buffer.shape[1];  // [s * decode_token_num, (s + 1) * decode_token_num)
+    const size_t committed_index = static_cast<size_t>(meta.dp_reqs[i]->num_accepted_tokens - 1);
+    state_indices_host[i] = static_cast<int32_t>(static_cast<size_t>(slot_id) * state_group_size + committed_index);
+    if (verify) {
+      meta.state_group_indices_host[i] = slot_id;
+    }
   }
 
   // Slice view from the shared tensor, then upload host data.
@@ -223,6 +237,28 @@ void KimiK3PagedAttentionMetaBuilder::PrepareStateIndices(KimiK3PagedAttentionMe
   kimi_shared.state_indices_tensor.shape[0] += meta.state_indices_tensor.GetElementNumber();
   MemcpyAsync(meta.state_indices_tensor.GetPtr<void>(), state_indices_host.data(),
               state_indices_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+              config_.context->device->GetH2DStream());
+
+  if (!verify) {
+    return;
+  }
+
+  meta.state_group_indices_tensor =
+      kimi_shared.state_group_indices_tensor.GetView({batch_size}, kimi_shared.state_group_indices_tensor.shape[0]);
+  kimi_shared.state_group_indices_tensor.shape[0] += meta.state_group_indices_tensor.GetElementNumber();
+  MemcpyAsync(meta.state_group_indices_tensor.GetPtr<void>(), meta.state_group_indices_host.data(),
+              meta.state_group_indices_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+              config_.context->device->GetH2DStream());
+
+  meta.cu_seqlens_host.resize(batch_size + 1);
+  for (size_t i = 0; i <= batch_size; ++i) {
+    meta.cu_seqlens_host[i] = i * tokens_per_request;
+  }
+  meta.cu_seqlens_tensor =
+      kimi_shared.verify_cu_seqlens_tensor.GetView({batch_size + 1}, kimi_shared.verify_cu_seqlens_tensor.shape[0]);
+  kimi_shared.verify_cu_seqlens_tensor.shape[0] += meta.cu_seqlens_tensor.GetElementNumber();
+  MemcpyAsync(meta.cu_seqlens_tensor.GetPtr<void>(), meta.cu_seqlens_host.data(),
+              meta.cu_seqlens_host.size() * sizeof(uint64_t), MEMCPY_HOST_TO_DEVICE,
               config_.context->device->GetH2DStream());
 }
 
