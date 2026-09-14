@@ -567,7 +567,11 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(const std::vector<std::sh
     }
 
     // Not finished, notify streaming iterator.
-    req->NotifyStep();
+    // Intermediate split-fuse chunks stay in kContext and do not produce a
+    // generated token. NotifyStep would stamp TTFT at the first chunk.
+    if (req->infer_stage != InferStage::kContext) {
+      req->NotifyStep();
+    }
   }
 
   if (batch_state_->async_recomputed_reqs.size() > 0) {

@@ -843,6 +843,87 @@ TEST_F(ContinuousBatchingTest, UpdateRunningRequestsReportsAccessLogLatencyMetri
   EXPECT_EQ(cache->destroyed[0], 4242);
 }
 
+// Split-fuse middle chunk: UpdateAfter keeps kContext, so NotifyStep (TTFT stamp) is skipped.
+TEST_F(ContinuousBatchingTest, UpdateRunningRequestsSkipsNotifyStepOnSplitPrefillChunk) {
+  continuous_batching_strategy_->SetConnectorRole(GroupRole::NONE);
+  auto cache = std::make_shared<FinishPathCacheManager>();
+  continuous_batching_strategy_->SetCacheManager(cache);
+
+  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
+  auto req = std::make_shared<InferRequest>(request, 0);
+  req->req_id = 4301;
+  req->block_token_num = 16;
+  req->attn_dp_group_id = 0;
+  req->input_tokens = {1, 2, 3, 4, 5, 6};
+  req->output_tokens = {1, 2, 3, 4, 5, 6};
+  req->sampling_config.max_new_tokens = 16;
+  req->ResetPrefillingTokens();
+
+  ScheduleTaskWorkload plan;
+  plan.prefill_token_num = 3;
+  plan.prefill_start_offset = 0;
+  plan.sampling_token_num = 1;
+  req->SetPlanningWorkload(plan);
+  req->SetPlanningTask();
+  req->LaunchPlanningTask();
+  ASSERT_TRUE(req->IsSplitPrefillStep());
+  ASSERT_EQ(req->first_token_time_us.load(), 0u);
+
+  // Unfinished reqs reach CheckRequestTimeout, which reads schedule_time_in_ms.
+  continuous_batching_strategy_->batch_state_->ResetInfoBeforeSchedule();
+  continuous_batching_strategy_->UpdateRunningRequests({req});
+
+  EXPECT_FALSE(req->finished);
+  EXPECT_EQ(req->infer_stage, InferStage::kContext);
+  EXPECT_EQ(req->first_token_time_us.load(), 0u);
+}
+
+// Unfinished decode step must still NotifyStep and stamp first_token_time_us.
+TEST_F(ContinuousBatchingTest, UpdateRunningRequestsStampsTtftOnDecodeStep) {
+  continuous_batching_strategy_->SetConnectorRole(GroupRole::NONE);
+  auto cache = std::make_shared<FinishPathCacheManager>();
+  continuous_batching_strategy_->SetCacheManager(cache);
+
+  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
+  auto req = std::make_shared<InferRequest>(request, 0);
+  req->req_id = 4302;
+  req->block_token_num = 16;
+  req->attn_dp_group_id = 0;
+  req->input_tokens = {1, 2, 3};
+  req->output_tokens = {1, 2, 3};
+  req->sampling_config.max_new_tokens = 16;
+  req->sampling_config.stop_token_ids.clear();
+  req->ResetPrefillingTokens();
+
+  ScheduleTaskWorkload remain;
+  remain.prefill_token_num = 0;
+  remain.prefill_start_offset = req->output_tokens.size();
+  req->SetRemainingWorkload(remain);
+
+  req->forwarding_tokens = {1, 2, 3};
+  req->SetKvCachedTokenNum(3);
+  req->generated_tokens = {11};
+  ScheduleTaskWorkload plan;
+  plan.generated_token_num = 1;
+  plan.sampling_token_num = 1;
+  req->SetPlanningWorkload(plan);
+  req->SetPlanningTask();
+  req->LaunchPlanningTask();
+  ASSERT_EQ(req->first_token_time_us.load(), 0u);
+
+  // Unfinished reqs reach CheckRequestTimeout, which reads schedule_time_in_ms.
+  continuous_batching_strategy_->batch_state_->ResetInfoBeforeSchedule();
+  continuous_batching_strategy_->UpdateRunningRequests({req});
+
+  EXPECT_FALSE(req->finished);
+  EXPECT_EQ(req->infer_stage, InferStage::kDecode);
+  EXPECT_NE(req->first_token_time_us.load(), 0u);
+}
+
 // Controllable cache manager for ContinuousBatchingBackend KV-pressure paths.
 class ControllableCacheManager : public CacheManagerInterface {
  public:
