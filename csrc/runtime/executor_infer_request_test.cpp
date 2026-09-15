@@ -495,6 +495,83 @@ TEST_F(ExecutorInferRequestTest, ForwardSwaStaticOnceDynamicSyncedOnChange) {
   EXPECT_EQ(env.swa_allocator->get_block_ptrs_calls(), 1);
 }
 
+// Regression: engine-side prefix-cache invalidation can SHRINK a running/waiting
+// request's kv_cache_blocks (AllocateRequestBlocksInternal truncates req_block_ids
+// to the surviving cached prefix via resize, after the eviction pass), after which
+// the allocator hands out DIFFERENT block ids when the request re-grows. The cached
+// ForwardRequest must not keep stale pointers/ids from the pre-shrink steps.
+TEST_F(ExecutorInferRequestTest, ForwardKvPtrsSurviveShrinkAndRegrow) {
+  auto env = CreateIncrementalReq();
+  auto* req = env.req.get();
+
+  // Step 1: three blocks cached into the forward request.
+  req->kv_cache_blocks = {100, 101, 102};
+  ForwardRequest* fr = req->GetForwardRequest(0, 0, 2);
+  ASSERT_EQ(fr->kv_cache_ptrs.size(), 3u);
+  ASSERT_EQ(fr->atb_kv_cache_base_blk_ids, (std::vector<int32_t>{0, 4, 8}));
+
+  // Step 2: prefix-cache invalidation truncates the tail (block 102 released).
+  req->kv_cache_blocks = {100, 101};
+  fr = req->GetForwardRequest(0, 0, 2);
+
+  // Step 3: re-allocation grows back to 3 blocks, but the third slot now holds
+  // a DIFFERENT block id (103 was reused by another request; this one got 999).
+  req->kv_cache_blocks = {100, 101, 999};
+  fr = req->GetForwardRequest(0, 0, 2);
+
+  // kv_cache_ptrs must reflect the CURRENT block list, not the stale one.
+  ASSERT_EQ(fr->kv_cache_ptrs.size(), 3u);
+  EXPECT_EQ(fr->kv_cache_ptrs[0], FakeDeviceBlockAllocator::PtrFor(100));
+  EXPECT_EQ(fr->kv_cache_ptrs[1], FakeDeviceBlockAllocator::PtrFor(101));
+  EXPECT_EQ(fr->kv_cache_ptrs[2], FakeDeviceBlockAllocator::PtrFor(999))
+      << "stale pointer from before the shrink leaked through";
+  // atb ids likewise: (999 - base 100) * layer 2 * kv 2 = 3596.
+  EXPECT_EQ(fr->atb_kv_cache_base_blk_ids, (std::vector<int32_t>{0, 4, 3596}))
+      << "stale atb block id from before the shrink leaked through";
+}
+
+// Regression: same-size replacement. If the block list is rewritten in place
+// with the same length but different ids (e.g. recompute-style re-allocation
+// landing on an equal-length prefix), the append-only fast path must still
+// detect the divergence instead of short-circuiting on equal sizes.
+TEST_F(ExecutorInferRequestTest, ForwardKvPtrsDetectSameSizeReplacement) {
+  auto env = CreateIncrementalReq();
+  auto* req = env.req.get();
+
+  req->kv_cache_blocks = {100, 101};
+  ForwardRequest* fr = req->GetForwardRequest(0, 0, 2);
+  ASSERT_EQ(fr->kv_cache_ptrs.size(), 2u);
+  ASSERT_EQ(fr->atb_kv_cache_base_blk_ids, (std::vector<int32_t>{0, 4}));
+
+  // Same size, different ids: the engine rebuilt the list.
+  req->kv_cache_blocks = {200, 201};
+  fr = req->GetForwardRequest(0, 0, 2);
+
+  EXPECT_EQ(fr->kv_cache_ptrs[0], FakeDeviceBlockAllocator::PtrFor(200));
+  EXPECT_EQ(fr->kv_cache_ptrs[1], FakeDeviceBlockAllocator::PtrFor(201));
+  // (200-100)*2*2=400, (201-100)*2*2=404.
+  EXPECT_EQ(fr->atb_kv_cache_base_blk_ids, (std::vector<int32_t>{400, 404}));
+}
+
+// SWA window rewritten in place with identical size and front (e.g. engine-side
+// prefix invalidation re-allocates the window) must not be missed by the
+// size+front fast path.
+TEST_F(ExecutorInferRequestTest, ForwardSwaDetectsSameSizeSameFrontRewrite) {
+  auto env = CreateIncrementalReq();
+  auto* req = env.req.get();
+
+  req->swa_kv_cache_blocks = {5, 6};
+  req->swa_kv_cache_block_idx_offsets = {10, 11};
+  ForwardRequest* fr = req->GetForwardRequest(0, 0, 2);
+  ASSERT_EQ(fr->swa_kv_cache_blocks, (std::vector<int>{5, 6}));
+
+  // Same size, same front offset, different block ids.
+  req->swa_kv_cache_blocks = {9, 10};
+  fr = req->GetForwardRequest(0, 0, 2);
+  EXPECT_EQ(fr->swa_kv_cache_blocks, (std::vector<int>{9, 10}))
+      << "same-size/same-front SWA rewrite leaked the stale block list";
+}
+
 // SWA empty <-> non-empty transitions must not leak stale cached state.
 TEST_F(ExecutorInferRequestTest, ForwardSwaEmptyNonEmptyTransitions) {
   auto env = CreateIncrementalReq();

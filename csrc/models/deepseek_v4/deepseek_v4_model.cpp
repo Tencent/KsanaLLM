@@ -215,6 +215,7 @@ Status DeepSeekV4DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
     // operator can't honor it.
     const bool use_dispatch_overlap = (sbo_mode == SboMode::DISPATCH) && using_deepep_runtime_;
     const bool enable_shared_expert_parallel = (sbo_mode == SboMode::FULL);
+    // Routed-expert gate: launched once on the primary stream for ALL SBO paths.
     {
       PROFILE_EVENT_SCOPE(expert_gate, "expert_gate", forwarding_context.GetCurrentRank());
       STATUS_CHECK_RETURN(expert_gate_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0]));
@@ -266,13 +267,7 @@ Status DeepSeekV4DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
 
       const bool shared_expert_async = (hidden_buffer_tensors_0[0].shape[0] < 128);
 
-      // ─── Step 1: launch expert_gate on primary stream FIRST ───
-      {
-        PROFILE_EVENT_SCOPE(expert_gate, "expert_gate", forwarding_context.GetCurrentRank());
-        STATUS_CHECK_RETURN(expert_gate_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0]));
-      }
-
-      // ─── Step 2: launch SharedExpert on secondary (or primary) stream ───
+      // ─── Step 1: launch SharedExpert on secondary (or primary) stream ───
       {
         PROFILE_EVENT_SCOPE(CommonShareMlp, shared_expert_async ? "CommonShareMlp_async" : "CommonShareMlp_sync",
                             forwarding_context.GetCurrentRank());
@@ -295,7 +290,7 @@ Status DeepSeekV4DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
         }
       }
 
-      // ─── Step 3: launch MoE on primary stream ───
+      // ─── Step 2: launch MoE on primary stream ───
       {
         PROFILE_EVENT_SCOPE(moe, "MOE", forwarding_context.GetCurrentRank());
         const Tensor* input_ids_ptr =
@@ -319,11 +314,7 @@ Status DeepSeekV4DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
       }
 
     } else {
-      // ═══ Serial path (original logic): expert_gate → MoE → SharedExpert → Add ═══
-      {
-        PROFILE_EVENT_SCOPE(expert_gate, "expert_gate", forwarding_context.GetCurrentRank());
-        STATUS_CHECK_RETURN(expert_gate_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0]));
-      }
+      // ═══ Serial path (original logic): MoE → SharedExpert → Add ═══
       {
         PROFILE_EVENT_SCOPE(moe, "MOE", forwarding_context.GetCurrentRank());
         const Tensor* input_ids_ptr =

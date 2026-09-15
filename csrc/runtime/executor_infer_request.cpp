@@ -8,6 +8,7 @@
 #include <limits>
 #include <sstream>
 #include <vector>
+
 #include "runtime/fast_path_controller.h"
 #include "runtime/forward_request.h"
 #include "runtime/infer_stage.h"
@@ -200,6 +201,23 @@ ForwardRequest *ExecutorInferRequest::GetForwardRequest(size_t attn_dp_group_id_
 
   // Update kv cache pointers incrementally (skip blocks not belonging to current dp group).
   if (attn_dp_group_id_local == attn_dp_group_id) {
+    // The engine may rewrite kv_cache_blocks in place (prefix-cache invalidation shrinks it via
+    // PrefixCacheManager::AllocateRequestBlocksInternal's resize).
+    // Any divergence from the already-synced prefix invalidates every cached pointer / atb id,
+    // so drop them and rebuild from scratch.
+    if (kv_cache_blocks.size() >= synced_kv_block_ids_.size() &&
+        std::equal(synced_kv_block_ids_.begin(), synced_kv_block_ids_.end(), kv_cache_blocks.begin())) {
+      synced_kv_block_ids_.insert(synced_kv_block_ids_.end(), kv_cache_blocks.begin() + synced_kv_block_ids_.size(),
+                                  kv_cache_blocks.end());
+    } else {
+      KLLM_LOG_DEBUG << "req " << req_id << ": kv_cache_blocks diverged from synced prefix (synced "
+                     << synced_kv_block_ids_.size() << " blocks, now " << kv_cache_blocks.size()
+                     << "), rebuilding kv ptrs / atb ids from scratch";
+      forward_request_->kv_cache_ptrs.clear();
+      forward_request_->atb_kv_cache_base_blk_ids.clear();
+      synced_kv_block_ids_.assign(kv_cache_blocks.begin(), kv_cache_blocks.end());
+    }
+
     AppendBlockPtrs(attn_dp_rank_id);
 
     AppendFlatKVCacheBlkIds(layer_num, attn_dp_rank_id);
@@ -226,13 +244,15 @@ void ExecutorInferRequest::UpdateSwaFields(size_t attn_dp_rank_id) {
   // boundary steps. Most decode steps leave the contents unchanged; sync only on real
   // change to skip the copy. Both empty→non-empty and non-empty→empty transitions are
   // handled here — a stale cache from an earlier non-empty step would otherwise leak through.
+  auto &dst_blocks = forward_request_->swa_kv_cache_blocks;
   auto &dst_offsets = forward_request_->swa_kv_cache_block_idx_offsets;
   const size_t cur_size = swa_kv_cache_block_idx_offsets.size();
   const size_t cur_front = cur_size ? swa_kv_cache_block_idx_offsets.front() : 0;
   const size_t dst_size = dst_offsets.size();
   const size_t dst_front = dst_size ? dst_offsets.front() : 0;
-  if (cur_size != dst_size || cur_front != dst_front) {
-    forward_request_->swa_kv_cache_blocks = swa_kv_cache_blocks;
+  if (cur_size != dst_size || cur_front != dst_front || dst_blocks != swa_kv_cache_blocks ||
+      dst_offsets != swa_kv_cache_block_idx_offsets) {
+    dst_blocks = swa_kv_cache_blocks;
     dst_offsets = swa_kv_cache_block_idx_offsets;
   }
 }

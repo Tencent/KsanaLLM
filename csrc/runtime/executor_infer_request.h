@@ -272,6 +272,9 @@ class ExecutorInferRequest {
   // when this object is destroyed.
   std::unique_ptr<ForwardRequest> forward_request_;
 
+  // The prefix of kv_cache_blocks already synced into forward_request_.
+  std::vector<int> synced_kv_block_ids_;
+
   // Incrementally build ATB KV cache block ids for the cached forward request.
   void AppendFlatKVCacheBlkIds(uint32_t layer_num, size_t attn_dp_rank_id);
 
