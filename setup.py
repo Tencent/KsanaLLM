@@ -340,6 +340,9 @@ class BuildExt(build_ext_orig):
             "libmooncake_store.so",
             "libmooncake_connector.so",
             "libpd_v2_connector_mooncake.so",
+            # etcd HA backend (Go c-shared); DT_NEEDED of libmooncake_store.so
+            # and the packaged mooncake_master binary.
+            "libetcd_wrapper.so",
         ]
 
         # Include endpoint libraries that are enabled
@@ -382,6 +385,7 @@ class BuildExt(build_ext_orig):
             for rel_so in (
                 os.path.join("mooncake-common", "libasio.so"),
                 os.path.join("mooncake-transfer-engine", "tent", "src", "metrics", "libtent_metrics.so"),
+                os.path.join("mooncake-common", "etcd", "libetcd_wrapper.so"),
             ):
                 mc_so = store_root / rel_so
                 if mc_so.is_file():

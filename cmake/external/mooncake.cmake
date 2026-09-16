@@ -130,6 +130,29 @@ if(_mc_bits_rewritten)
     "Rewrote Mooncake #include <bits/stdint-uintn.h> to <cstdint>")
 endif()
 
+# 外层 TU（csrc/global_cache_connector/mooncake_connector.h）无条件 include 真 store 的
+# client_service.h，该头要 <ylt/...>；而 ylt 是子构建 FetchContent 下来的，父工程不该去猜
+# FetchContent 的内部目录布局。所以给子构建的 mooncake-common/FindYLT.cmake 追加一段：
+# 把 ylt 实际的头目录落成清单，父工程在第 5 节读它（见 mooncake_headers 定义处）。
+set(_mc_ylt_cmake "${_mc_vendored_source}/mooncake-common/FindYLT.cmake")
+file(READ "${_mc_ylt_cmake}" _mc_ylt_cmake_content)
+if(NOT _mc_ylt_cmake_content MATCHES "KLLM_YLT_MANIFEST")
+  file(APPEND "${_mc_ylt_cmake}"
+    "\n# KLLM_YLT_MANIFEST: 把 ylt 构建树里的头目录写成清单给父工程（ksana_llm 的\n"
+    "# cmake/external/mooncake.cmake），避免父工程硬编码 FetchContent 的内部布局。\n"
+    "# 父工程 configure 期先用 _kllm_vendor_run 跑完本子构建，之后才定义\n"
+    "# mooncake_headers，所以父工程读这份清单时它一定已经写好了。\n"
+    "file(WRITE \"\${CMAKE_BINARY_DIR}/ylt_include_dirs.txt\" \"\")\n"
+    "foreach(_kllm_ylt_sub \"\" \"/ylt/thirdparty\" \"/ylt/standalone\")\n"
+    "  set(_kllm_ylt_dir \"\${yalantinglibs_SOURCE_DIR}/include\${_kllm_ylt_sub}\")\n"
+    "  if(IS_DIRECTORY \"\${_kllm_ylt_dir}\")\n"
+    "    file(APPEND \"\${CMAKE_BINARY_DIR}/ylt_include_dirs.txt\" \"\${_kllm_ylt_dir}\\n\")\n"
+    "  endif()\n"
+    "endforeach()\n")
+  message(STATUS "Patching Mooncake FindYLT to record ylt include dirs")
+  set(_mc_src_patched TRUE)
+endif()
+
 # ---------------------------------------------------------------------------
 # 2. Dependencies, into one private prefix
 # ---------------------------------------------------------------------------
@@ -370,6 +393,7 @@ set(_mc_monorepo_layout ${_mc_with_store})
     if(WITH_KUNLUN)
       # 独立 build 树，避免沿用 CUDA/旧 ABI 的 Mooncake CMakeCache（会链到 cxx11 yaml）。
       set(MOONCAKE_BUILD_ROOT ${THIRD_PARTY_PATH}/build/mooncake_store_kunlun)
+      # v3 含 STORE_USE_ETCD=ON（HA 选举经 etcd，需 Go 构建的 libetcd_wrapper.so）。
       set(_mc_stamp "${MOONCAKE_BUILD_ROOT}/.mooncake_store_stamp_kunlun_v3")
     else()
       set(MOONCAKE_BUILD_ROOT ${THIRD_PARTY_PATH}/build/mooncake_store)
@@ -424,7 +448,7 @@ set(_mc_monorepo_layout ${_mc_with_store})
         -DWITH_STORE_RUST=OFF -DWITH_STORE_GO=OFF -DWITH_STORE_C_SHARED=OFF
         -DWITH_P2P_STORE=OFF -DWITH_CONDUCTOR=OFF -DWITH_EP=OFF
         -DWITH_RUST_EXAMPLE=OFF
-        -DSTORE_USE_ETCD=OFF -DSTORE_USE_REDIS=OFF -DSTORE_USE_K8S_LEASE=OFF
+        -DSTORE_USE_ETCD=ON -DSTORE_USE_REDIS=OFF -DSTORE_USE_K8S_LEASE=OFF
         -DUSE_ETCD=OFF -DENABLE_KV_EVENTS=OFF -DUSE_NOF=OFF
         -DSTORE_USE_JEMALLOC=OFF)
   else()
@@ -467,6 +491,15 @@ set(_mc_monorepo_layout ${_mc_with_store})
               # 与父工程 CMakeLists.txt 对齐：禁止 imported 目标把 /usr/include
               # 做成 -isystem，避免 GCC 找不到 glibc/libstdc++ 的 #include_next。
               -DCMAKE_NO_SYSTEM_FROM_IMPORTED=TRUE
+              # whl 是 setup.py 用 copy_file 把 master/client 直接搬进 ksana_llm/bin 的，
+              # 不走 cmake --install；而子构建链接 libetcd_wrapper.so 用的是构建树绝对路径，
+              # CMake 默认会把它写进 build RPATH → 包里留下 /data1/.../build/... 这种死路径，
+              # 换机器后这两个入口二进制就找不到 libetcd_wrapper.so（只能靠 LD_LIBRARY_PATH 兜）。
+              # 包内布局是 二进制在 ksana_llm/bin、库在 ksana_llm/lib，所以安装 rpath 取
+              # $ORIGIN:$ORIGIN/../lib；再用 BUILD_WITH_INSTALL_RPATH 让构建期目标也用同一份，
+              # 彻底不写绝对 build 路径。
+              "-DCMAKE_INSTALL_RPATH=$ORIGIN:$ORIGIN/../lib"
+              -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
               ${_mc_extra_args}
               "-DCMAKE_CXX_FLAGS=${_mc_cxx_flags}"
               # tent builds libtent_shared.so / libtent_metrics.so as SHARED
@@ -543,7 +576,10 @@ endif()
 # setup.py does for the whl) or add these dirs to BUILD_RPATH.
 set(MOONCAKE_RUNTIME_SHARED_LIBS
     ${MOONCAKE_BUILD_ROOT}/mooncake-common/libasio.so
-    ${_mc_tent}/src/metrics/libtent_metrics.so)
+    ${_mc_tent}/src/metrics/libtent_metrics.so
+    # etcd HA backend: Go c-shared wrapper, DT_NEEDED by libmooncake_store (and
+    # the master binary). Ship it so consumers find it via $ORIGIN / LD_LIBRARY_PATH.
+    ${MOONCAKE_BUILD_ROOT}/mooncake-common/etcd/libetcd_wrapper.so)
 set(MOONCAKE_RUNTIME_LIB_DIRS
     ${MOONCAKE_BUILD_ROOT}/mooncake-common
     ${_mc_tent}/src/metrics)
@@ -560,7 +596,38 @@ target_include_directories(mooncake_headers INTERFACE
 # Mooncake headers transitively pull in glog (GLOG_USE_GLOG_EXPORT selects the
 # modern symbol export mode upstream uses) and need C++20 for
 # std::string::starts_with.
+# ci-patch: ylt 头目录优先取子构建写的清单（FindYLT.cmake 的 KLLM_YLT_MANIFEST），
+# 不再硬编码 FetchContent 的 _deps 布局；只有清单缺失（旧树 / 源码目录已被别人改过）时
+# 才退化为按约定布局探测。缺这些目录时，没有 host ylt 的干净镜像会编不过：
+# mooncake_connector.h → client_service.h → <ylt/util/tl/expected.hpp>。
+set(_kllm_ylt_dirs "")
+set(_kllm_ylt_manifest "${MOONCAKE_BUILD_ROOT}/ylt_include_dirs.txt")
+if(EXISTS "${_kllm_ylt_manifest}")
+  file(STRINGS "${_kllm_ylt_manifest}" _kllm_ylt_dirs)
+endif()
+if(_kllm_ylt_dirs)
+  message(STATUS "ylt include dirs from sub-build manifest: ${_kllm_ylt_dirs}")
+else()
+  set(_kllm_ylt_src "${MOONCAKE_BUILD_ROOT}/_deps/yalantinglibs-src/include")
+  if(EXISTS "${_kllm_ylt_src}")
+    set(_kllm_ylt_dirs
+        "${_kllm_ylt_src}"
+        "${_kllm_ylt_src}/ylt/thirdparty"
+        "${_kllm_ylt_src}/ylt/standalone")
+    message(STATUS "ylt include dirs from FetchContent layout probe: ${_kllm_ylt_dirs}")
+  endif()
+endif()
+if(_kllm_ylt_dirs)
+  target_include_directories(mooncake_headers INTERFACE ${_kllm_ylt_dirs})
+endif()
+
 target_compile_definitions(mooncake_headers INTERFACE GLOG_USE_GLOG_EXPORT USE_TENT)
+# ha_types.h 的 ValidateHABackendAvailability 是按 STORE_USE_ETCD 编译期开关的 inline
+# 函数；add_compile_definitions 是目录作用域，传不到下游消费者。若 store 侧开了 etcd，
+# 消费方 TU（libmooncake_connector）也必须带同一宏，否则 etcd:// 入口会被判不可用。
+if(_mc_with_store)
+  target_compile_definitions(mooncake_headers INTERFACE STORE_USE_ETCD)
+endif()
 target_compile_features(mooncake_headers INTERFACE cxx_std_20)
 
 # ---- the archives ----
@@ -644,7 +711,10 @@ if(_mc_with_store)
       ${MOONCAKE_DEPS_PREFIX}/lib/libxxhash.a
       ${_mc_system_libs}
       curl
-      ${MOONCAKE_BUILD_ROOT}/mooncake-common/libasio.so)
+      ${MOONCAKE_BUILD_ROOT}/mooncake-common/libasio.so
+      # etcd HA: archive 成员(etcd_helper.o)引用 wrapper 符号,归档不会传递
+      # DT_NEEDED,必须在消费方链表里显式给出,否则 dlopen(RTLD_NOW) 报 undefined symbol。
+      ${MOONCAKE_BUILD_ROOT}/mooncake-common/etcd/libetcd_wrapper.so)
   target_link_options(mooncake_store_real INTERFACE -Wl,--exclude-libs,ALL)
   target_include_directories(mooncake_store_real INTERFACE
       ${MOONCAKE_SOURCE_ROOT}/mooncake-store/include

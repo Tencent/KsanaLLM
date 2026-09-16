@@ -29,6 +29,11 @@ def ensure_mooncake_master(
     if os.environ.get("ENABLE_GLOBAL_CACHE_HOOK", "0") != "1":
         return
 
+    # HA 部署（master 集群由外部拉起，客户端经 etcd:// 寻址）时跳过本地单机 master。
+    if os.environ.get("GLOBAL_CACHE_SKIP_LOCAL_MASTER", "0") == "1":
+        logger.info("[mooncake] skip local master launch (GLOBAL_CACHE_SKIP_LOCAL_MASTER=1)")
+        return
+
     if http_port is None or rpc_port is None or metrics_port is None:
         parser = argparse.ArgumentParser(add_help=False)
         parser.add_argument("--mooncake-http-port", type=int, default=8080)
