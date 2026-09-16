@@ -451,6 +451,33 @@ template int XpuFusedAddRmsNorm<float16, float16>(xdnn::Context*, float16*, floa
 template int XpuFusedAddRmsNorm<bfloat16, bfloat16>(xdnn::Context*, bfloat16*, bfloat16*, const bfloat16*, int64_t,
                                                     int64_t, float);
 
+// Behavior: residual += input; input = layer_norm(residual, weight, bias).
+// LayerNorm counterpart of XpuFusedAddRmsNorm, backed by
+// infer_ops::fused_add_layer_norm — z = layer_norm(x + y) (mean-subtracting,
+// unlike RMSNorm), z_add = x + y. In-place mapping: x/z = input, y/z_add =
+// residual, so the normed result overwrites input and the summed residual
+// overwrites residual.
+template <typename T, typename TW>
+int XpuFusedAddLayerNorm(xdnn::Context* ctx, T* input, T* residual, const TW* weight, const TW* bias, int64_t m,
+                         int64_t n, float eps) {
+  return infer_ops::fused_add_layer_norm<xdnn_t<T>, xdnn_t<TW>, xdnn_t<T>>(ctx,
+                                                                           /*x=*/xcast(input),
+                                                                           /*y=*/xcast(residual),
+                                                                           /*z=*/xcast_m(input), m, n, eps,
+                                                                           /*scale=*/xcast(weight),
+                                                                           /*bias=*/xcast(bias),
+                                                                           /*z_add=*/xcast_m(residual),
+                                                                           /*quant_scale=*/nullptr,
+                                                                           /*interweaved=*/false);
+}
+
+template int XpuFusedAddLayerNorm<float, float>(xdnn::Context*, float*, float*, const float*, const float*, int64_t,
+                                                int64_t, float);
+template int XpuFusedAddLayerNorm<float16, float16>(xdnn::Context*, float16*, float16*, const float16*, const float16*,
+                                                    int64_t, int64_t, float);
+template int XpuFusedAddLayerNorm<bfloat16, bfloat16>(xdnn::Context*, bfloat16*, bfloat16*, const bfloat16*,
+                                                      const bfloat16*, int64_t, int64_t, float);
+
 // ── Utility ops (XSGLANG-aligned) ─────────────────────────────────────────────
 
 template <typename T, typename TACC>

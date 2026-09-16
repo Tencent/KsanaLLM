@@ -89,6 +89,10 @@ class FlashAttentionLayer : public AttentionLayer {
     const Tensor* key_layernorm_weight;
     // HOST int32 cumulative q offsets [batch_size+1] (avoids per-layer D2H cumsum)
     const Tensor* qlod;
+    // DEVICE mirror of qlod.
+    const Tensor* qlod_device;
+    // Whether this prefill batch populates the kv-cache tensors.
+    bool use_cache;
   };
   Status Forward(const KunlunForwardParams& params, Tensor* output, const LayerExecContext& exec_ctx = {});
 #endif

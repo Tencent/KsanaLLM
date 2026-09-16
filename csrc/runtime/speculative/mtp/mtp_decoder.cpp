@@ -126,13 +126,13 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
       // Run forward pipeline: Embed → MTP Layer → SaveNextStepHidden → MHC/Norm →
       // SaveNextStepNormedHidden → LmHeadPost.
       // Step 1: Embed the draft token (skip input_refit and initial MHC).
+      auto& residual_buffer = model_delegate_->GetHiddenUnitBufferTensors(*fwd_ctx);
       Tensor embedding_weight = base_weight->GetModelWeights("model.embed_tokens.weight");
       if (embedding_weight.location == MemoryLocation::LOCATION_DEVICE) {
-        model_delegate_->EmbedTokensUseGpu(embedding_weight, *fwd_ctx);
+        model_delegate_->EmbedTokensUseGpu(embedding_weight, *fwd_ctx, residual_buffer[0]);
       }
 
       // Step 2: MTP decoder layer via DraftModelInterface.
-      auto& residual_buffer = model_delegate_->GetHiddenUnitBufferTensors(*fwd_ctx);
       fwd_ctx->SetIsForwardingLayers(true);
       draft_model_->ForwardLayer(residual_buffer, *fwd_ctx);
       fwd_ctx->SetIsForwardingLayers(false);

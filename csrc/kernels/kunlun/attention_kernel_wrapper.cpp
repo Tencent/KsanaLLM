@@ -86,12 +86,15 @@ int XpuFlashAttentionContext(xdnn::Context* ctx, const T* q, const T* k, const T
                              int64_t max_seq_cache, int64_t head_num, int64_t kv_head_num, int64_t head_dim,
                              bool is_causal, float softmax_scale, const TID* qlod, int qlod_len, const TID* kvlod,
                              int kvlod_len, const TID* cachelod, int cachelod_len, const TID* block_table,
-                             int64_t block_size, int64_t max_blocks_per_seq) {
+                             int64_t block_size, int64_t max_blocks_per_seq, const TID* qlod_device,
+                             const TID* kvlod_device) {
   using xfa_t = xdnn_t<T>;
   using xfa_cache_t = xdnn_t<TCACHE>;
 
-  xdnn::VectorParam<TID> qlod_param = {qlod, qlod_len, nullptr};
-  xdnn::VectorParam<TID> kvlod_param = {kvlod, kvlod_len, nullptr};
+  // Passing the pre-uploaded device lod (qlod_device/kvlod_device) lets VectorParam::to_xpu()
+  // skip its per-forward H2D copy; nullptr falls back to the legacy in-kernel H2D path.
+  xdnn::VectorParam<TID> qlod_param = {qlod, qlod_len, const_cast<TID*>(qlod_device)};
+  xdnn::VectorParam<TID> kvlod_param = {kvlod, kvlod_len, const_cast<TID*>(kvlod_device)};
   std::vector<int64_t> mask_bias_shape = {};
   std::vector<int64_t> alibi_slopes_shape = {};
   int64_t vo_head_dim = head_dim;
@@ -136,7 +139,8 @@ template int XpuFlashAttentionContext<float16, float16, int32_t>(xdnn::Context*,
                                                                  float16*, int64_t, int64_t, int64_t, int64_t, int64_t,
                                                                  int64_t, int64_t, bool, float, const int32_t*, int,
                                                                  const int32_t*, int, const int32_t*, int,
-                                                                 const int32_t*, int64_t, int64_t);
+                                                                 const int32_t*, int64_t, int64_t, const int32_t*,
+                                                                 const int32_t*);
 
 // bf16: align with xsglang FA_CONTEXT<bfloat16> — T_BIAS=float, T_GEMM0/1=float, T_EW=float
 // (full fp32 accumulator; "tfloat32 miss accuracy in xhpc0204" per xsglang comment).
@@ -146,9 +150,11 @@ int XpuFlashAttentionContext<bfloat16, bfloat16, int32_t>(
     const bfloat16* v_cache, bfloat16* output, int64_t batch_num, int64_t max_seq_q, int64_t max_seq_kv,
     int64_t max_seq_cache, int64_t head_num, int64_t kv_head_num, int64_t head_dim, bool is_causal, float softmax_scale,
     const int32_t* qlod, int qlod_len, const int32_t* kvlod, int kvlod_len, const int32_t* /*cachelod*/,
-    int /*cachelod_len*/, const int32_t* block_table, int64_t block_size, int64_t max_blocks_per_seq) {
-  xdnn::VectorParam<int32_t> qlod_param = {qlod, qlod_len, nullptr};
-  xdnn::VectorParam<int32_t> kvlod_param = {kvlod, kvlod_len, nullptr};
+    int /*cachelod_len*/, const int32_t* block_table, int64_t block_size, int64_t max_blocks_per_seq,
+    const int32_t* qlod_device, const int32_t* kvlod_device) {
+  // Passing the pre-uploaded device lod lets VectorParam::to_xpu() skip its per-forward H2D copy.
+  xdnn::VectorParam<int32_t> qlod_param = {qlod, qlod_len, const_cast<int32_t*>(qlod_device)};
+  xdnn::VectorParam<int32_t> kvlod_param = {kvlod, kvlod_len, const_cast<int32_t*>(kvlod_device)};
   std::vector<int64_t> mask_bias_shape = {};
   std::vector<int64_t> alibi_slopes_shape = {};
   int64_t vo_head_dim = head_dim;
@@ -190,7 +196,7 @@ int XpuFlashAttentionContext<float, float, int32_t>(xdnn::Context*, const float*
                                                     const float*, const float*, float*, int64_t, int64_t, int64_t,
                                                     int64_t, int64_t, int64_t, int64_t, bool, float, const int32_t*,
                                                     int, const int32_t*, int, const int32_t*, int, const int32_t*,
-                                                    int64_t, int64_t) {
+                                                    int64_t, int64_t, const int32_t*, const int32_t*) {
   KLLM_LOG_ERROR << "XpuFlashAttentionContext<float>: fp32 attention not supported on Kunlun";
   return -1;
 }

@@ -21,6 +21,7 @@
 
 #include "device/common_device.h"
 #include "device/device_types.h"
+#include "kernels/kunlun/attention_kernel_wrapper.h"
 #include "layers/flash_attention_layer.h"
 #include "layers/kunlun/host_fp_helpers.h"
 #include "layers/paged_attention_layer.h"
@@ -176,13 +177,6 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16) {
     p[1] = kSeqLen1;
   }
 
-  // ── input[6]: forward_shape (CUDA 13D + Kunlun [13]) ────────────────────
-  // Flash test: 2 flash requests, no decode, no prefix.
-  // shape[7] = dp_multi_token_request_num = kBatchSize (read by FlashAttentionLayer).
-  Tensor forward_shape(MemoryLocation::LOCATION_HOST, TYPE_INT32,
-                       {static_cast<size_t>(kBatchSize), static_cast<size_t>(kTotalTokenNum), 0, 0, 0, 0, 0,
-                        static_cast<size_t>(kBatchSize), static_cast<size_t>(kTotalTokenNum), 0, 0, 0, 0, 0});
-
   // ── input[7]: atb_attention_attr [2], uint64, HOST ────────────────────────
   Tensor atb_attr(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2});
   {
@@ -197,9 +191,22 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16) {
 
   StreamSynchronize(context_->device->GetMemoryManageStream());
 
-  // input[8], input[9]: placeholders (MLA qk_norm weights, unused here)
-  Tensor placeholder8(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {0});
-  Tensor placeholder9(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {0});
+  // input[8], input[9]: well-formed QK-norm weights (identity, all 1.0f) — no placeholders,
+  // the layer expects non-null norm inputs.
+  Tensor q_norm_w(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<size_t>(kHeadDim)});
+  {
+    std::vector<float> fw(kHeadDim, 1.0f);
+    auto h = ToFloat16(fw);
+    MemcpyAsync(q_norm_w.GetPtr<void>(), h.data(), h.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+  Tensor k_norm_w(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<size_t>(kHeadDim)});
+  {
+    std::vector<float> fw(kHeadDim, 1.0f);
+    auto h = ToFloat16(fw);
+    MemcpyAsync(k_norm_w.GetPtr<void>(), h.data(), h.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
 
   // input[10]: qlod_host_tensor [batch_size+1], int32, HOST — cumulative token offsets
   Tensor qlod_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
@@ -209,6 +216,15 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16) {
     p[1] = kSeqLen0;
     p[2] = kSeqLen0 + kSeqLen1;
   }
+
+  // Device mirror of qlod (REQUIRED: the layer dereferences qlod_device unconditionally).
+  Tensor qlod_dev(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    std::vector<int32_t> lod = {0, kSeqLen0, kSeqLen0 + kSeqLen1};
+    MemcpyAsync(qlod_dev.GetPtr<void>(), lod.data(), lod.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+  StreamSynchronize(context_->device->GetMemoryManageStream());
 
   TestableFlashAttentionLayer layer;
   layer.SetupForTest(context_, TYPE_FP16);
@@ -227,9 +243,11 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16) {
   params.max_tokens = kTotalTokenNum;
   params.layer_block_num = 0;
   params.atb_attention_attr = &atb_attr;
-  params.query_layernorm_weight = &placeholder8;
-  params.key_layernorm_weight = &placeholder9;
+  params.query_layernorm_weight = &q_norm_w;
+  params.key_layernorm_weight = &k_norm_w;
   params.qlod = &qlod_host;
+  params.qlod_device = &qlod_dev;
+  params.use_cache = true;
 
   Status status = layer.Forward(params, &output_tensor);
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -313,12 +331,6 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16WithQkNorm) {
     p[1] = kSeqLen1;
   }
 
-  // input[6]: forward_shape (CUDA 13D + Kunlun [13])
-  // Flash test with qk_norm: 2 flash requests, no decode, no prefix.
-  Tensor forward_shape(MemoryLocation::LOCATION_HOST, TYPE_INT32,
-                       {static_cast<size_t>(kBatchSize), static_cast<size_t>(kTotalTokenNum), 0, 0, 0, 0, 0,
-                        static_cast<size_t>(kBatchSize), static_cast<size_t>(kTotalTokenNum), 0, 0, 0, 0, 0});
-
   // input[7]: atb_attention_attr
   Tensor atb_attr(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2});
   {
@@ -362,6 +374,15 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16WithQkNorm) {
     p[2] = kSeqLen0 + kSeqLen1;
   }
 
+  // Device mirror of qlod (REQUIRED: the layer dereferences qlod_device unconditionally).
+  Tensor qlod_dev(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    std::vector<int32_t> lod = {0, kSeqLen0, kSeqLen0 + kSeqLen1};
+    MemcpyAsync(qlod_dev.GetPtr<void>(), lod.data(), lod.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
   TestableFlashAttentionLayer layer;
   layer.SetupForTest(context_, TYPE_FP16, /*use_qk_norm=*/true);
 
@@ -379,6 +400,8 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16WithQkNorm) {
   params.query_layernorm_weight = &q_norm_w;
   params.key_layernorm_weight = &k_norm_w;
   params.qlod = &qlod_host;
+  params.qlod_device = &qlod_dev;
+  params.use_cache = true;
 
   Status status = layer.Forward(params, &output_tensor);
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -401,6 +424,269 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16WithQkNorm) {
   EXPECT_GT(nonzero_count, 0) << "All outputs zero — QK-norm FA path likely not running";
   KLLM_LOG_INFO << "FlashAttentionLayer::Forward() FP16 qk_norm=true: tokens=" << kTotalTokenNum
                 << " nonzero=" << nonzero_count;
+}
+
+// ── use_cache gating: KV scatter must be skipped when use_cache=false ────────
+// Pre-fills k_cache/v_cache with a sentinel (7.0f), runs Forward with use_cache=false,
+// then asserts the sentinel is intact (XpuReshapeCachedKV skipped) while the attention
+// output itself is still valid (FA is NOT gated by use_cache).
+TEST_F(KunlunFlashAttentionTest, KVScatterSkippedWhenUseCacheFalse) {
+  constexpr int kQkvDim = (kNumHeads + 2 * kNumKvHeads) * kHeadDim;
+  constexpr int kOutDim = kNumHeads * kHeadDim;
+
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+
+  Tensor qkv_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                    {static_cast<size_t>(kTotalTokenNum), static_cast<size_t>(kQkvDim)});
+  {
+    std::vector<float> f(kTotalTokenNum * kQkvDim);
+    for (auto& v : f) v = dist(rng);
+    auto h = ToFloat16(f);
+    MemcpyAsync(qkv_tensor.GetPtr<void>(), h.data(), h.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  Tensor rotary_pos(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {static_cast<size_t>(kTotalTokenNum)});
+  {
+    std::vector<int64_t> positions = {0, 1, 2, 0, 1, 2, 3, 4};
+    MemcpyAsync(rotary_pos.GetPtr<void>(), positions.data(), positions.size() * sizeof(int64_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  Tensor slot_mapping(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kLayerNum * kSlotMappingDim)});
+  {
+    std::vector<int32_t> slots(kLayerNum * kSlotMappingDim);
+    for (int l = 0; l < kLayerNum; ++l)
+      for (int t = 0; t < kSlotMappingDim; ++t) slots[l * kSlotMappingDim + t] = t;
+    MemcpyAsync(slot_mapping.GetPtr<void>(), slots.data(), slots.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  Tensor k_cache(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                 {static_cast<size_t>(kMaxBlockNum), static_cast<size_t>(kBlockTokenNum),
+                  static_cast<size_t>(kNumKvHeads), static_cast<size_t>(kHeadDim)});
+  Tensor v_cache(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                 {static_cast<size_t>(kMaxBlockNum), static_cast<size_t>(kBlockTokenNum),
+                  static_cast<size_t>(kNumKvHeads), static_cast<size_t>(kHeadDim)});
+  // Sentinel: 7.0f is exactly representable in fp16 and far outside the (-0.3, 0.3) input range,
+  // so any K/V scatter write would be distinguishable from the sentinel.
+  const size_t cache_elems = static_cast<size_t>(kMaxBlockNum) * kBlockTokenNum * kNumKvHeads * kHeadDim;
+  const uint16_t sentinel = Fp32ToHalf<float16>(7.0f);
+  {
+    std::vector<uint16_t> s(cache_elems, sentinel);
+    MemcpyAsync(k_cache.GetPtr<void>(), s.data(), s.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    MemcpyAsync(v_cache.GetPtr<void>(), s.data(), s.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  Tensor seq_len_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize)});
+  {
+    int32_t* p = seq_len_host.GetPtr<int32_t>();
+    p[0] = kSeqLen0;
+    p[1] = kSeqLen1;
+  }
+
+  Tensor atb_attr(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2});
+  {
+    uint64_t* p = atb_attr.GetPtr<uint64_t>();
+    p[0] = static_cast<uint64_t>(kSlotMappingDim);
+    p[1] = 4;
+  }
+
+  Tensor output_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                       {static_cast<size_t>(kTotalTokenNum), static_cast<size_t>(kOutDim)});
+
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  // Well-formed QK-norm weights (identity, all 1.0f) — no placeholders.
+  Tensor q_norm_w(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<size_t>(kHeadDim)});
+  {
+    std::vector<float> fw(kHeadDim, 1.0f);
+    auto h = ToFloat16(fw);
+    MemcpyAsync(q_norm_w.GetPtr<void>(), h.data(), h.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+  Tensor k_norm_w(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<size_t>(kHeadDim)});
+  {
+    std::vector<float> fw(kHeadDim, 1.0f);
+    auto h = ToFloat16(fw);
+    MemcpyAsync(k_norm_w.GetPtr<void>(), h.data(), h.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  Tensor qlod_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    int32_t* p = qlod_host.GetPtr<int32_t>();
+    p[0] = 0;
+    p[1] = kSeqLen0;
+    p[2] = kSeqLen0 + kSeqLen1;
+  }
+
+  // Device mirror of qlod (REQUIRED: the layer dereferences qlod_device unconditionally).
+  Tensor qlod_dev(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    std::vector<int32_t> lod = {0, kSeqLen0, kSeqLen0 + kSeqLen1};
+    MemcpyAsync(qlod_dev.GetPtr<void>(), lod.data(), lod.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  TestableFlashAttentionLayer layer;
+  layer.SetupForTest(context_, TYPE_FP16);
+
+  FlashAttentionLayer::KunlunForwardParams params;
+  params.qkv = &qkv_tensor;
+  params.rotary_embedding_pos = &rotary_pos;
+  params.layers_slot_mapping = &slot_mapping;
+  params.k_cache_blocks_base = &k_cache;
+  params.v_cache_blocks_base = &v_cache;
+  params.seq_len_host = &seq_len_host;
+  params.batch_size = kBatchSize;
+  params.max_tokens = kTotalTokenNum;
+  params.layer_block_num = 0;
+  params.atb_attention_attr = &atb_attr;
+  params.query_layernorm_weight = &q_norm_w;
+  params.key_layernorm_weight = &k_norm_w;
+  params.qlod = &qlod_host;
+  params.qlod_device = &qlod_dev;
+  params.use_cache = false;  // the flag under test
+
+  Status status = layer.Forward(params, &output_tensor);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  ASSERT_TRUE(status.OK()) << "FlashAttentionLayer::Forward(use_cache=false) failed: " << status.ToString();
+
+  // Attention output must still be valid (FA itself is NOT gated by use_cache).
+  std::vector<uint16_t> out_f16(kTotalTokenNum * kOutDim);
+  MemcpyAsync(out_f16.data(), output_tensor.GetPtr<void>(), out_f16.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  int nonzero_count = 0;
+  for (size_t i = 0; i < out_f16.size(); ++i) {
+    float v = HalfToFp32<float16>(out_f16[i]);
+    ASSERT_TRUE(std::isfinite(v)) << "NaN/Inf at output[" << i << "]";
+    if (std::fabs(v) > 1e-7f) ++nonzero_count;
+  }
+  EXPECT_GT(nonzero_count, 0) << "FA output must be unaffected by use_cache=false";
+
+  // KV cache sentinel must be intact: XpuReshapeCachedKV was skipped.
+  std::vector<uint16_t> k_back(cache_elems), v_back(cache_elems);
+  MemcpyAsync(k_back.data(), k_cache.GetPtr<void>(), cache_elems * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  MemcpyAsync(v_back.data(), v_cache.GetPtr<void>(), cache_elems * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  for (size_t i = 0; i < cache_elems; ++i) {
+    ASSERT_EQ(k_back[i], sentinel) << "k_cache overwritten at " << i << " despite use_cache=false";
+    ASSERT_EQ(v_back[i], sentinel) << "v_cache overwritten at " << i << " despite use_cache=false";
+  }
+
+  KLLM_LOG_INFO << "KVScatterSkippedWhenUseCacheFalse: sentinel intact, FA nonzero=" << nonzero_count;
+}
+
+// ── device lod path: wrapper output with qlod_device must match the nullptr fallback ─
+// Calls XpuFlashAttentionContext directly (bypassing the layer, which REQUIRES a non-null
+// qlod_device): run A passes nullptr (legacy kernel-internal H2D), run B passes the
+// pre-uploaded device mirror. The xfa kernel is deterministic on identical inputs, so
+// the outputs must match bit-exactly.
+TEST_F(KunlunFlashAttentionTest, LodDevicePtrPathMatchesFallback) {
+  constexpr int kOutDim = kNumHeads * kHeadDim;
+  constexpr int kMaxSeqLen = kSeqLen1;  // max(kSeqLen0, kSeqLen1)
+
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+
+  // Packed BLHD inputs consumed directly by the wrapper (already split, no RoPE):
+  //   q: [total_tokens, num_heads, head_dim], k/v: [total_tokens, num_kv_heads, head_dim]
+  Tensor q_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                  {static_cast<size_t>(kTotalTokenNum), static_cast<size_t>(kNumHeads),
+                   static_cast<size_t>(kHeadDim)});
+  Tensor k_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                  {static_cast<size_t>(kTotalTokenNum), static_cast<size_t>(kNumKvHeads),
+                   static_cast<size_t>(kHeadDim)});
+  Tensor v_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                  {static_cast<size_t>(kTotalTokenNum), static_cast<size_t>(kNumKvHeads),
+                   static_cast<size_t>(kHeadDim)});
+  {
+    std::vector<float> fq(kTotalTokenNum * kNumHeads * kHeadDim);
+    for (auto& v : fq) v = dist(rng);
+    auto hq = ToFloat16(fq);
+    MemcpyAsync(q_tensor.GetPtr<void>(), hq.data(), hq.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+
+    std::vector<float> fk(kTotalTokenNum * kNumKvHeads * kHeadDim);
+    for (auto& v : fk) v = dist(rng);
+    auto hk = ToFloat16(fk);
+    MemcpyAsync(k_tensor.GetPtr<void>(), hk.data(), hk.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+
+    std::vector<float> fv(kTotalTokenNum * kNumKvHeads * kHeadDim);
+    for (auto& v : fv) v = dist(rng);
+    auto hv = ToFloat16(fv);
+    MemcpyAsync(v_tensor.GetPtr<void>(), hv.data(), hv.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  Tensor out_fallback(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                      {static_cast<size_t>(kTotalTokenNum), static_cast<size_t>(kOutDim)});
+  Tensor out_device(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                    {static_cast<size_t>(kTotalTokenNum), static_cast<size_t>(kOutDim)});
+
+  // Host lod + device mirror (same content).
+  std::vector<int32_t> qlod_host = {0, kSeqLen0, kSeqLen0 + kSeqLen1};
+  Tensor qlod_dev(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  MemcpyAsync(qlod_dev.GetPtr<void>(), qlod_host.data(), qlod_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  void* stream = context_->device->GetPrimaryComputeStream().Get();
+  xdnn::Context* xctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(stream));
+
+  float16* q_ptr = q_tensor.GetPtr<float16>();
+  float16* k_ptr = k_tensor.GetPtr<float16>();
+  float16* v_ptr = v_tensor.GetPtr<float16>();
+  int32_t* qlod_dev_ptr = qlod_dev.GetPtr<int32_t>();
+  const int lod_len = static_cast<int>(qlod_host.size());
+
+  // Run A: legacy fallback (nullptr → kernel-internal H2D).
+  int ret_a = XpuFlashAttentionContext<float16, float16, int32_t>(
+      xctx, q_ptr, k_ptr, v_ptr,
+      /*k_cache=*/nullptr, /*v_cache=*/nullptr, out_fallback.GetPtr<float16>(), kBatchSize, kMaxSeqLen, kMaxSeqLen,
+      /*max_seq_cache=*/0, kNumHeads, kNumKvHeads, kHeadDim, /*is_causal=*/true, /*softmax_scale=*/1.0f,
+      qlod_host.data(), lod_len, qlod_host.data(), lod_len,
+      /*cachelod=*/nullptr, /*cachelod_len=*/0,
+      /*block_table=*/nullptr, /*block_size=*/-1, /*max_blocks_per_seq=*/-1,
+      /*qlod_device=*/nullptr, /*kvlod_device=*/nullptr);
+  ASSERT_EQ(ret_a, 0) << "XpuFlashAttentionContext(fallback lod) failed, ret=" << ret_a;
+
+  // Run B: pre-uploaded device mirror.
+  int ret_b = XpuFlashAttentionContext<float16, float16, int32_t>(
+      xctx, q_ptr, k_ptr, v_ptr,
+      /*k_cache=*/nullptr, /*v_cache=*/nullptr, out_device.GetPtr<float16>(), kBatchSize, kMaxSeqLen, kMaxSeqLen,
+      /*max_seq_cache=*/0, kNumHeads, kNumKvHeads, kHeadDim, /*is_causal=*/true, /*softmax_scale=*/1.0f,
+      qlod_host.data(), lod_len, qlod_host.data(), lod_len,
+      /*cachelod=*/nullptr, /*cachelod_len=*/0,
+      /*block_table=*/nullptr, /*block_size=*/-1, /*max_blocks_per_seq=*/-1,
+      /*qlod_device=*/qlod_dev_ptr, /*kvlod_device=*/qlod_dev_ptr);
+  ASSERT_EQ(ret_b, 0) << "XpuFlashAttentionContext(device lod) failed, ret=" << ret_b;
+
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  std::vector<uint16_t> fb(kTotalTokenNum * kOutDim), dv(kTotalTokenNum * kOutDim);
+  MemcpyAsync(fb.data(), out_fallback.GetPtr<void>(), fb.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  MemcpyAsync(dv.data(), out_device.GetPtr<void>(), dv.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  for (size_t i = 0; i < fb.size(); ++i) {
+    ASSERT_EQ(fb[i], dv[i]) << "device-lod path diverges from fallback at output[" << i << "]";
+  }
+
+  KLLM_LOG_INFO << "LodDevicePtrPathMatchesFallback: bit-exact match over " << fb.size() << " elements";
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

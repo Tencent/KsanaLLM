@@ -9,7 +9,15 @@
 namespace ksana_llm {
 
 FusedAllReduceNormAdd::FusedAllReduceNormAdd(const std::string& weight_name, float norm_eps,
-                                             const LayerCreationContext& creation_context) {
+                                             const LayerCreationContext& creation_context,
+                                             const std::string& norm_type_str) {
+  if (norm_type_str == "rmsnorm") {
+    norm_type_ = NormType::RMSNORM;
+  } else if (norm_type_str == "layernorm") {
+    norm_type_ = NormType::LAYERNORM;
+  } else {
+    KLLM_THROW(fmt::format("Unsupported norm function: {}", norm_type_str));
+  }
   layernorm_weight_ = creation_context.base_weight->GetModelWeights(weight_name);
   all_reduce_residual_add_norm_layer_ = std::make_shared<AllReduceResidualAddNormLayer>();
   all_reduce_residual_add_norm_layer_->Init({norm_eps, layernorm_weight_, tp_comm_}, creation_context.runtime_config,
@@ -17,10 +25,12 @@ FusedAllReduceNormAdd::FusedAllReduceNormAdd(const std::string& weight_name, flo
   tp_comm_ = std::make_shared<TpCommunicator>();
   if (weight_name.find("post_attention") != std::string::npos) {
     reduce_fuse_type_ = ReduceFuseType::kPostAttn;
-    post_attention_add_norm_ = std::make_shared<FusePostAttentionAddNorm>(weight_name, norm_eps, creation_context);
+    post_attention_add_norm_ =
+        std::make_shared<FusePostAttentionAddNorm>(weight_name, norm_eps, creation_context, norm_type_str);
   } else {
     reduce_fuse_type_ = ReduceFuseType::kPreAttn;
-    pre_attention_add_norm_ = std::make_shared<FusePreAttentionAddNorm>(weight_name, norm_eps, creation_context);
+    pre_attention_add_norm_ =
+        std::make_shared<FusePreAttentionAddNorm>(weight_name, norm_eps, creation_context, norm_type_str);
   }
   add_ = std::make_shared<Add>(creation_context);
 }
@@ -53,6 +63,11 @@ Status FusedAllReduceNormAdd::Forward(std::vector<Tensor>& reduce_buffer_tensors
     use_custom = true;
   }
 #endif
+  // The custom fused layer (AllReduceResidualAddNormLayer) applies RMSNorm only.
+  // Gate it last so every use_custom=true path above is constrained; LayerNorm (and
+  // any other norm type) takes the tp_comm + Fuse*AddNorm path below, which supports
+  // both norm flavors via AddNormLayer.
+  use_custom = use_custom && (norm_type_ == NormType::RMSNORM);
   if (use_custom) {
     auto* typed = static_cast<AllReduceResidualAddNormLayer*>(all_reduce_residual_add_norm_layer_.get());
     STATUS_CHECK_RETURN(typed->Forward(&reduce_buffer_tensors[0], &residual_buffer[0], &output_tensors[0]));

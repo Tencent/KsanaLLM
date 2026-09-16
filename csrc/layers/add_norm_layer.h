@@ -21,6 +21,8 @@ class AddNormLayer : public BaseLayer {
                       std::shared_ptr<Context> context, int rank) override;
 
   // input is normed in-place; residual is updated in-place as residual += input before norm.
+  // The norm flavor is selected by norm_type_: RMSNORM (default, legacy behavior) or
+  // LAYERNORM (mean-subtracting, matching the legacy gpt_moe-branch fused kernel).
   Status Forward(const Tensor* input, const Tensor* residual, const Tensor* weight, Tensor* output,
                  const LayerExecContext& exec_ctx = {});
 
@@ -30,6 +32,9 @@ class AddNormLayer : public BaseLayer {
 
  protected:
   float rms_norm_eps_;
+  // Norm type of the fused add+norm kernel. RMSNORM (default) preserves the
+  // legacy add+rmsnorm behavior; LAYERNORM selects the mean-subtracting kernel.
+  NormType norm_type_ = NormType::RMSNORM;
   std::shared_ptr<LayernormLayer> layernorm_layer_;
   std::shared_ptr<AddLayer> add_layer_;
 };

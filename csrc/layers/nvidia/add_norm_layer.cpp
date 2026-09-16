@@ -12,7 +12,11 @@ Status AddNormLayer::Init(const std::vector<std::any>& parameters, const Runtime
   BaseLayer::Init(parameters, runtime_config, context, rank);
   int parameter_index = 0;
   rms_norm_eps_ = std::any_cast<const float>(parameters[parameter_index++]);
-  KLLM_LOG_DEBUG << fmt::format("rms_norm_eps {}", rms_norm_eps_);
+  if (parameter_index < parameters.size()) {
+    // Optional: norm_type. Default RMSNORM keeps the legacy add+rmsnorm behavior.
+    norm_type_ = std::any_cast<const NormType>(parameters[parameter_index++]);
+  }
+  KLLM_LOG_DEBUG << fmt::format("rms_norm_eps {} norm_type {}", rms_norm_eps_, static_cast<int>(norm_type_));
   return Status();
 }
 
@@ -21,10 +25,18 @@ Status AddNormLayer::ForwardT(const Tensor* input, const Tensor* residual, const
   if (input->GetPtr<void>() != output->GetPtr<void>()) {
     KLLM_THROW("AddNormLayer input and output tensors must be the same because it is an inplace operation.");
   }
-  // Step 1: residual[i] += input[i]
-  // Step 2: input[i] = (residual[i] / RMS(residual)) * weight[i]
-  InvokeFusedAddRmsNorm<T>(input->GetPtr<void>(), residual->GetPtr<void>(), weight->GetPtr<void>(), rms_norm_eps_,
-                           input->shape[0], input->shape[1], context_->device->GetPrimaryComputeStream().Get());
+  if (norm_type_ == NormType::LAYERNORM) {
+    // Step 1: residual[i] += input[i]
+    // Step 2: input[i] = ((residual[i] - mean) * rsqrt(var + eps)) * weight[i]  (mean-subtracting LayerNorm)
+    // Legacy gpt_moe-branch fused add-layernorm kernel: no per-channel beta, one-pass statistics.
+    InvokeFusedAddLayerNorm<T>(input->GetPtr<void>(), residual->GetPtr<void>(), weight->GetPtr<void>(), rms_norm_eps_,
+                               input->shape[0], input->shape[1], context_->device->GetPrimaryComputeStream().Get());
+  } else {
+    // Step 1: residual[i] += input[i]
+    // Step 2: input[i] = (residual[i] / RMS(residual)) * weight[i]
+    InvokeFusedAddRmsNorm<T>(input->GetPtr<void>(), residual->GetPtr<void>(), weight->GetPtr<void>(), rms_norm_eps_,
+                             input->shape[0], input->shape[1], context_->device->GetPrimaryComputeStream().Get());
+  }
   output->shape = input->shape;
   output->dtype = input->dtype;
   return Status();

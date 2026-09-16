@@ -40,8 +40,9 @@ class ModelDelegate {
     return empty;
   }
 
-  // GPU embedding lookup for draft tokens.
-  virtual Status EmbedTokensUseGpu(Tensor&, ForwardingContext&) { return Status(); }
+  // GPU embedding lookup for draft tokens. emb_output is the embedding output tensor, owned by
+  // the caller (residual_buffer or a staging scratch buffer).
+  virtual Status EmbedTokensUseGpu(Tensor&, ForwardingContext&, Tensor& emb_output) { return Status(); }
 
   // Save hidden states for speculative decoding (next step input).
   // Called BEFORE MHC squeeze for models that save unnormed hidden.

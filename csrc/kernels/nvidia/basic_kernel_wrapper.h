@@ -334,6 +334,14 @@ void InvokePerTokenGroupQuantFp8E4m3(const void* input, void* output_q, void* ou
 template <typename T>
 void InvokeFusedAddRmsNorm(void* input, void* residual, void* weight, double eps, int m, int n, cudaStream_t stream);
 
+// Fused add + layernorm (mean-subtracting), in-place:
+//   residual[i] += input[i]; input[i] = layernorm(input + residual) * weight[i]
+// LayerNorm counterpart of InvokeFusedAddRmsNorm, aligned with the legacy
+// gpt_moe-branch fused add-layernorm kernel.
+template <typename T>
+void InvokeFusedAddLayerNorm(void* input, void* residual, void* weight, float layernorm_eps, int m, int n,
+                             cudaStream_t stream);
+
 template <typename T>
 void InvokeSplit(const T* __restrict__ input, const std::vector<T*>& output_ptrs, std::vector<int>& col_offsets,
                  int rows, int cols, int num_outputs, cudaStream_t& stream);

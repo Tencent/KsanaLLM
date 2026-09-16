@@ -4,6 +4,7 @@
 #include "layers/layer_test_base.h"
 
 #include "layers/add_layer.h"
+#include "layers/add_norm_layer.h"
 #include "layers/all_reduce_residual_add_norm_layer.h"
 #include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/emb_lookup_layer.h"
@@ -56,7 +57,9 @@ TEST_F(LayerTest, AddLayerTest) {
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
   // 验证结果
   std::vector<dtype> output_host(output[0].GetElementNumber());
-  Memcpy(output_host.data(), output[0].GetPtr<void>(), output[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  MemcpyAsync(output_host.data(), output[0].GetPtr<void>(), output[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
   for (size_t i = 0; i < output[0].GetElementNumber(); ++i) {
     EXPECT_FLOAT_EQ(output_host[i], input_host[i] + bias_a_host[i]);
   }
@@ -65,11 +68,156 @@ TEST_F(LayerTest, AddLayerTest) {
   add_layer.Forward(&input, &bias_b, &output[0]);
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
   // 验证结果
-  Memcpy(output_host.data(), output[0].GetPtr<void>(), output[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  MemcpyAsync(output_host.data(), output[0].GetPtr<void>(), output[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
   const size_t bias_b_elements = bias_b.GetElementNumber();
   for (size_t i = 0; i < output[0].GetElementNumber(); ++i) {
     EXPECT_FLOAT_EQ(output_host[i], input_host[i] + bias_b_host[i % bias_b_elements]);
   }
+#endif
+}
+
+namespace {
+// Host fp32 references for the fused add-norm kernels (FP16 data).
+// residual = input + residual; normed = norm(residual) * gamma,
+// where norm is mean-subtracting LayerNorm or RMSNorm depending on is_layernorm.
+struct AddNormHostRef {
+  std::vector<float> residual;
+  std::vector<float> normed;
+};
+
+AddNormHostRef ComputeAddNormRef(const std::vector<float>& input, const std::vector<float>& residual,
+                                 const std::vector<float>& weight, size_t m, size_t n, float eps, bool is_layernorm) {
+  AddNormHostRef ref;
+  ref.residual.resize(m * n);
+  ref.normed.resize(m * n);
+  for (size_t r = 0; r < m; ++r) {
+    float mean = 0.0f;
+    float sq_sum = 0.0f;
+    for (size_t c = 0; c < n; ++c) {
+      const float sum = input[r * n + c] + residual[r * n + c];
+      ref.residual[r * n + c] = sum;
+      mean += sum;
+      sq_sum += sum * sum;
+    }
+    mean /= static_cast<float>(n);
+    const float ms = sq_sum / static_cast<float>(n);
+    const float rstd = is_layernorm ? 1.0f / std::sqrt(ms - mean * mean + eps) : 1.0f / std::sqrt(ms + eps);
+    for (size_t c = 0; c < n; ++c) {
+      const float centered = is_layernorm ? (ref.residual[r * n + c] - mean) : ref.residual[r * n + c];
+      ref.normed[r * n + c] = centered * rstd * weight[c];
+    }
+  }
+  return ref;
+}
+}  // namespace
+
+// AddNormLayer: FP16 correctness for both norm flavors plus the optional
+// norm_type parameter; verifies the normed output and the in-place residual
+// update, and the in-place (input == output) requirement.
+TEST_F(LayerTest, AddNormLayerTest) {
+#ifndef ENABLE_TOPS
+  constexpr int kDeviceRank = 0;
+  using dtype = half_float::half;
+
+  const size_t m = 32;
+  const size_t n = 64;
+  const float eps = 1e-6f;
+
+  // Random FP16 host data.
+  std::default_random_engine eng;
+  std::uniform_real_distribution<float> random_range(-1, 1);
+  std::vector<float> input_f(m * n);
+  std::vector<float> residual_f(m * n);
+  std::vector<float> weight_f(n);
+  for (size_t i = 0; i < m * n; ++i) {
+    input_f[i] = random_range(eng);
+    residual_f[i] = random_range(eng);
+  }
+  for (size_t i = 0; i < n; ++i) {
+    weight_f[i] = random_range(eng);
+  }
+
+  auto run_and_check = [&](AddNormLayer& add_norm_layer, bool is_layernorm) {
+    Tensor input(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, n});
+    Tensor residual(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, n});
+    Tensor weight(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {n});
+    std::vector<dtype> input_host(m * n);
+    std::vector<dtype> residual_host(m * n);
+    std::vector<dtype> weight_host(n);
+    for (size_t i = 0; i < m * n; ++i) {
+      input_host[i] = static_cast<dtype>(input_f[i]);
+      residual_host[i] = static_cast<dtype>(residual_f[i]);
+    }
+    for (size_t i = 0; i < n; ++i) {
+      weight_host[i] = static_cast<dtype>(weight_f[i]);
+    }
+    MemcpyAsync(input.GetPtr<void>(), input_host.data(), input.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    MemcpyAsync(residual.GetPtr<void>(), residual_host.data(), residual.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    MemcpyAsync(weight.GetPtr<void>(), weight_host.data(), weight.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    // In-place: output tensor must be the input tensor.
+    EXPECT_TRUE(add_norm_layer.Forward(&input, &residual, &weight, &input).OK());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+    std::vector<dtype> normed_host(m * n);
+    std::vector<dtype> residual_out_host(m * n);
+    // Streamless Memcpy is an async copy on the default stream, so the CPU could
+    // read partially-copied data. Issue the D2H copies on the compute stream
+    // (ordered after pending kernels) and wait for completion before asserting.
+    MemcpyAsync(normed_host.data(), input.GetPtr<void>(), input.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+                context_->device->GetPrimaryComputeStream());
+    MemcpyAsync(residual_out_host.data(), residual.GetPtr<void>(), residual.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+                context_->device->GetPrimaryComputeStream());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+    const AddNormHostRef ref = ComputeAddNormRef(input_f, residual_f, weight_f, m, n, eps, is_layernorm);
+    const float atol_norm = 2e-2f;
+    const float atol_residual = 1e-2f;
+    for (size_t i = 0; i < m * n; ++i) {
+      EXPECT_NEAR(static_cast<float>(residual_out_host[i]), ref.residual[i], atol_residual) << "residual idx " << i;
+      EXPECT_NEAR(static_cast<float>(normed_host[i]), ref.normed[i], atol_norm) << "normed idx " << i;
+    }
+  };
+
+  // Case 1: legacy single-parameter Init -> default RMSNORM (backward compatibility).
+  {
+    AddNormLayer add_norm_layer;
+    EXPECT_TRUE(add_norm_layer.Init({eps}, runtime_config, context_, kDeviceRank).OK());
+    run_and_check(add_norm_layer, /*is_layernorm=*/false);
+  }
+
+  // Case 2: explicit RMSNORM, equivalent to the legacy default.
+  {
+    AddNormLayer add_norm_layer;
+    EXPECT_TRUE(add_norm_layer.Init({eps, NormType::RMSNORM}, runtime_config, context_, kDeviceRank).OK());
+    run_and_check(add_norm_layer, /*is_layernorm=*/false);
+  }
+
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+  // Case 3: LAYERNORM selects the mean-subtracting fused kernel.
+  {
+    AddNormLayer add_norm_layer;
+    EXPECT_TRUE(add_norm_layer.Init({eps, NormType::LAYERNORM}, runtime_config, context_, kDeviceRank).OK());
+    run_and_check(add_norm_layer, /*is_layernorm=*/true);
+  }
+
+  // Case 4: output must alias input (in-place requirement), otherwise it throws.
+  {
+    AddNormLayer add_norm_layer;
+    EXPECT_TRUE(add_norm_layer.Init({eps, NormType::LAYERNORM}, runtime_config, context_, kDeviceRank).OK());
+    Tensor input(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, n});
+    Tensor residual(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, n});
+    Tensor weight(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {n});
+    Tensor separate_output(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, n});
+    EXPECT_ANY_THROW(add_norm_layer.Forward(&input, &residual, &weight, &separate_output));
+  }
+#endif
 #endif
 }
 
@@ -130,8 +278,9 @@ TEST_F(LayerTest, AssembleAcceptedTokensHiddenTest) {
 
   // 验证结果
   std::vector<dtype> output_host(output[0].GetElementNumber());
-  Memcpy(output_host.data(), output[0].GetPtr<void>(), output[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
-  StreamSynchronize(context_->device->GetMemoryManageStream());
+  MemcpyAsync(output_host.data(), output[0].GetPtr<void>(), output[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
   for (int sample_idx = 0; sample_idx < batch_size; ++sample_idx) {
     size_t accepted_num = accepted_tokens_num_host[sample_idx];
     for (size_t h = 0; h < hidden_size * accepted_num; ++h) {
@@ -196,7 +345,9 @@ TEST_F(LayerTest, InputRefitLayerTest) {
 
   // 验证结果
   std::vector<dtype> output_host(num_tokens * hidden_size);
-  Memcpy(output_host.data(), output_tensor.GetPtr<void>(), output_tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  MemcpyAsync(output_host.data(), output_tensor.GetPtr<void>(), output_tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
   // 验证位置0应该是0（未被写入）
   for (size_t i = 0; i < hidden_size; ++i) {
@@ -246,7 +397,9 @@ TEST_F(LayerTest, InputRefitLayerTest) {
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
   // 验证类型转换后的结果
-  Memcpy(output_host.data(), output_tensor.GetPtr<void>(), output_tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  MemcpyAsync(output_host.data(), output_tensor.GetPtr<void>(), output_tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
   for (size_t i = 0; i < hidden_size; ++i) {
     // FP32转FP16会有精度损失，使用EXPECT_NEAR
     EXPECT_NEAR(static_cast<float>(output_host[2 * hidden_size + i]), emb_fp32_host[i], 1e-2);
@@ -489,7 +642,9 @@ TEST_F(LayerTest, EmbLookupPositionEncodingTest) {
 
   // Compare against CPU reference: output[i] = emb[ids[i]] + pos[steps[i]].
   std::vector<dtype> output_host(token_num * hidden);
-  Memcpy(output_host.data(), output.GetPtr<void>(), output.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  MemcpyAsync(output_host.data(), output.GetPtr<void>(), output.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
   for (size_t t = 0; t < token_num; ++t) {
     const int32_t id = ids_host[t];
     const int64_t step = steps_host[t];

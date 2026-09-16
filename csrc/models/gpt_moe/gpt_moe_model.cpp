@@ -11,17 +11,20 @@ GptMoeDecoderLayer::GptMoeDecoderLayer(int layer_idx, LayerCreationContext& crea
     : layer_idx_(layer_idx) {
   const std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
 
-  // Common blocks
-  adds_ = std::make_unique<Add>(creation_context);
-  tp_comm_ = std::make_shared<TpCommunicator>();
+  // GPT-style mean-subtracting LayerNorm (no bias); same wiring as SimpleDecoderLayer
+  // with the layernorm flavor.
+  const std::string norm_type_str = "layernorm";
 
-  // LayerNorm without bias
-  input_layernorms_ =
-      std::make_unique<Layernorm>(layer_prefix + ".input_layernorm.weight",
-                                  model_creation_config.layernorm_config.layernorm_eps, creation_context, "layernorm");
-  post_attention_layernorms_ =
-      std::make_unique<Layernorm>(layer_prefix + ".post_attention_layernorm.weight",
-                                  model_creation_config.layernorm_config.layernorm_eps, creation_context, "layernorm");
+  adds_ = std::make_unique<Add>(creation_context);
+  pre_attention_add_norm_ = std::make_unique<FusePreAttentionAddNorm>(
+      layer_prefix + ".input_layernorm.weight", model_creation_config.layernorm_config.layernorm_eps,
+      creation_context, norm_type_str);
+  fused_all_reduce_norm_add_pre_attn_ = std::make_unique<FusedAllReduceNormAdd>(
+      layer_prefix + ".input_layernorm.weight", model_creation_config.layernorm_config.layernorm_eps,
+      creation_context, norm_type_str);
+  fused_all_reduce_norm_add_post_attn_ = std::make_unique<FusedAllReduceNormAdd>(
+      layer_prefix + ".post_attention_layernorm.weight", model_creation_config.layernorm_config.layernorm_eps,
+      creation_context, norm_type_str);
 
   // Mha blocks
   const bool is_neox = true;
@@ -35,6 +38,22 @@ GptMoeDecoderLayer::GptMoeDecoderLayer(int layer_idx, LayerCreationContext& crea
   moes_ = std::make_unique<MoE>(layer_idx, layer_prefix + ".mlp.experts.gate_proj.weight",
                                 layer_prefix + ".mlp.experts.down_proj.weight", creation_context,
                                 MoeScaleNormMode::RE_NORM);
+  tp_comm_ = std::make_shared<TpCommunicator>();
+
+  if (creation_context.weight_type == TYPE_FP16 || creation_context.weight_type == TYPE_BF16) {
+    // determine if it is the first layer, if it is not the first layer
+    // then we need to add the last MoE output of the previous layer
+    // to make a fused pre-attention add_norm
+    if (layer_idx_ != creation_context.pipeline_config.lower_layer_idx) {
+      need_add_residual_before_attn_ = true;
+    }
+    // determine if it is the last layer in the pipeline, if it is not the last layer
+    // then we skip the last layer add operation and add the residual of the last layer
+    // to the start of the next layer
+    if (layer_idx_ != creation_context.pipeline_config.upper_layer_idx) {
+      need_add_residual_after_mlp_ = false;
+    }
+  }
 }
 
 Status GptMoeDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
@@ -42,18 +61,28 @@ Status GptMoeDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const b
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
   CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.GetForwardingBuffers()->shared_buffer);
 
-  input_layernorms_->Forward(residual_buffer[0], hidden_buffer_tensors_0[0]);
+  if (need_add_residual_before_attn_ && forwarding_context.GetModelCommunicator()) {
+    // AllReduce Fused Norm Add (TP>1 only): the cross-layer residual handoff relies
+    // on AllReduce actually moving the previous layer's MoE output (left in the
+    // shared buffer) into hidden_buffer_0. With TP=1 AllReduce is a no-op and the
+    // residual is already complete, so those layers take the plain-layernorm path.
+    STATUS_CHECK_RETURN(fused_all_reduce_norm_add_pre_attn_->Forward(
+        reduce_buffer_tensors, residual_buffer, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
+        need_add_residual_before_attn_));
+  } else {
+    // Fused Norm Add
+    STATUS_CHECK_RETURN(
+        pre_attention_add_norm_->Forward(hidden_buffer_tensors_0, residual_buffer, /*need_add_residual=*/false));
+  }
 
   // MultiHeadAttention
   STATUS_CHECK_RETURN(
       mha_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
-  tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
 
-  // Attn residual add
-  STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
-
-  // Pre layernorm uses layernorm input for residual connection.
-  post_attention_layernorms_->Forward(residual_buffer[0], hidden_buffer_tensors_0[0]);
+  // AllReduce Fused Norm Add
+  STATUS_CHECK_RETURN(fused_all_reduce_norm_add_post_attn_->Forward(
+      reduce_buffer_tensors, residual_buffer, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
+      /*need_add_residual*/ true));
 
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
   STATUS_CHECK_RETURN(expert_gates_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]));
@@ -62,14 +91,17 @@ Status GptMoeDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const b
   STATUS_CHECK_RETURN(moes_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0],
                                      /*unused*/ reduce_buffer_tensors[0], reduce_buffer_tensors));
 
-  if (forwarding_context.GetModelCommunicator()) {
-    tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
-
-    // Moe residual add
-    STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
-  } else {
-    // Moe residual add
-    STATUS_CHECK_RETURN(adds_->Forward(reduce_buffer_tensors[0], residual_buffer[0], residual_buffer));
+  if (need_add_residual_after_mlp_ || !forwarding_context.GetModelCommunicator()) {
+    if (forwarding_context.GetModelCommunicator()) {
+      // AllReduce Fused Add
+      STATUS_CHECK_RETURN(fused_all_reduce_norm_add_pre_attn_->Forward(
+          reduce_buffer_tensors, residual_buffer, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
+          /*need_add_residual*/ true, /*need_apply_norm*/ false));
+    } else {
+      // TP=1: AllReduce is a no-op and the MoE output sits in reduce_buffer_tensors,
+      // fold it into the residual directly (legacy behavior).
+      STATUS_CHECK_RETURN(adds_->Forward(reduce_buffer_tensors[0], residual_buffer[0], residual_buffer));
+    }
   }
   return Status();
 }

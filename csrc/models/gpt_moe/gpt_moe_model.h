@@ -8,7 +8,8 @@
 #include "models/communicator/tp_communicator.h"
 #include "modules/attention/multihead_attention.h"
 #include "modules/basic/add.h"
-#include "modules/basic/layernorm.h"
+#include "modules/basic/all_reduce_fused_norm_add.h"
+#include "modules/basic/fuse_pre_attention_add_norm.h"
 #include "modules/basic/linear.h"
 #include "modules/basic/moe.h"
 
@@ -25,13 +26,21 @@ class GptMoeDecoderLayer {
  private:
   int layer_idx_;
   std::unique_ptr<Add> adds_;
-  std::unique_ptr<Layernorm> input_layernorms_;
-  std::unique_ptr<Layernorm> post_attention_layernorms_;
-  std::shared_ptr<TpCommunicator> tp_comm_;
-
   std::unique_ptr<MultiHeadAttention> mha_;
   std::unique_ptr<MoE> moes_;
   std::unique_ptr<Linear> expert_gates_;
+  std::shared_ptr<TpCommunicator> tp_comm_;
+
+  std::unique_ptr<FusePreAttentionAddNorm> pre_attention_add_norm_;
+  std::unique_ptr<FusedAllReduceNormAdd> fused_all_reduce_norm_add_pre_attn_;
+  std::unique_ptr<FusedAllReduceNormAdd> fused_all_reduce_norm_add_post_attn_;
+
+  // Cross-layer residual handoff, mirroring SimpleDecoderLayer: with fusion-supported
+  // dtypes (fp16/bf16), non-first layers fold the previous layer's MoE output into the
+  // fused pre-attention add+norm, and non-last layers defer the MoE residual add to
+  // the next layer.
+  bool need_add_residual_before_attn_ = false;
+  bool need_add_residual_after_mlp_ = true;
 };
 
 class GptMoe : public ModelInterface {

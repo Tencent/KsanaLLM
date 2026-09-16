@@ -386,6 +386,245 @@ TEST_F(KunlunKernelWrapperTest, FusedAddRmsNormTest) {
   XPU_CHECK(xpu_free(dev_weight));
 }
 
+// in-place: residual += input; input = layer_norm(residual, weight, bias)
+// LayerNorm variant (mean-subtracting), distinct from FusedAddRmsNormTest.
+TEST_F(KunlunKernelWrapperTest, FusedAddLayerNormTest) {
+  constexpr int64_t m = 4, n = 128;
+  constexpr float eps = 1e-5f;
+  std::mt19937 rng(101);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  std::vector<float> host_input(m * n), host_residual(m * n), host_weight(n), host_bias(n);
+  for (auto& v : host_input) v = dist(rng);
+  for (auto& v : host_residual) v = dist(rng);
+  for (int i = 0; i < n; ++i) {
+    host_weight[i] = 0.5f + 0.5f * dist(rng);
+    host_bias[i] = 0.1f * dist(rng);
+  }
+
+  // CPU reference: residual_ref = input + residual; input_ref = layer_norm(residual_ref)
+  std::vector<float> ref_residual(m * n), ref_input(m * n);
+  for (int row = 0; row < m; ++row) {
+    float mean = 0.0f;
+    for (int j = 0; j < n; ++j) {
+      ref_residual[row * n + j] = host_input[row * n + j] + host_residual[row * n + j];
+      mean += ref_residual[row * n + j];
+    }
+    mean /= n;
+    float var = 0.0f;
+    for (int j = 0; j < n; ++j) {
+      float d = ref_residual[row * n + j] - mean;
+      var += d * d;
+    }
+    var /= n;
+    float inv_std = 1.0f / std::sqrt(var + eps);
+    for (int j = 0; j < n; ++j) {
+      ref_input[row * n + j] = (ref_residual[row * n + j] - mean) * inv_std * host_weight[j] + host_bias[j];
+    }
+  }
+
+  float *dev_input, *dev_residual, *dev_weight, *dev_bias;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_input), m * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_residual), m * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_weight), n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_bias), n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_input, host_input.data(), m * n * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_residual, host_residual.data(), m * n * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_weight, host_weight.data(), n * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_bias, host_bias.data(), n * sizeof(float), XPU_HOST_TO_DEVICE));
+
+  {
+    XpuTimer timer("XpuFusedAddLayerNorm", stream);
+    ASSERT_EQ(0, (XpuFusedAddLayerNorm<float, float>(ctx, dev_input, dev_residual, dev_weight, dev_bias, m, n, eps)));
+  }
+
+  std::vector<float> out_input(m * n), out_residual(m * n);
+  XPU_CHECK(xpu_memcpy(out_input.data(), dev_input, m * n * sizeof(float), XPU_DEVICE_TO_HOST));
+  XPU_CHECK(xpu_memcpy(out_residual.data(), dev_residual, m * n * sizeof(float), XPU_DEVICE_TO_HOST));
+
+  for (size_t i = 0; i < static_cast<size_t>(m * n); ++i) {
+    EXPECT_NEAR(out_residual[i], ref_residual[i], 1e-5f) << "residual mismatch at [" << i << "]";
+    EXPECT_NEAR(out_input[i], ref_input[i], 1e-4f) << "normed input mismatch at [" << i << "]";
+  }
+
+  XPU_CHECK(xpu_free(dev_input));
+  XPU_CHECK(xpu_free(dev_residual));
+  XPU_CHECK(xpu_free(dev_weight));
+  XPU_CHECK(xpu_free(dev_bias));
+}
+
+// Same as FusedAddLayerNormTest but bias == nullptr: a weight-only LayerNorm
+// (GPT-style) must still subtract the mean; the fused kernel has to accept a
+// null bias pointer and simply skip the beta add.
+TEST_F(KunlunKernelWrapperTest, FusedAddLayerNormNoBiasTest) {
+  constexpr int64_t m = 4, n = 128;
+  constexpr float eps = 1e-5f;
+  std::mt19937 rng(102);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  std::vector<float> host_input(m * n), host_residual(m * n), host_weight(n);
+  for (auto& v : host_input) v = dist(rng);
+  for (auto& v : host_residual) v = dist(rng);
+  for (int i = 0; i < n; ++i) host_weight[i] = 0.5f + 0.5f * dist(rng);
+
+  // CPU reference: residual_ref = input + residual; input_ref = layer_norm(residual_ref) with no bias
+  std::vector<float> ref_residual(m * n), ref_input(m * n);
+  for (int row = 0; row < m; ++row) {
+    float mean = 0.0f;
+    for (int j = 0; j < n; ++j) {
+      ref_residual[row * n + j] = host_input[row * n + j] + host_residual[row * n + j];
+      mean += ref_residual[row * n + j];
+    }
+    mean /= n;
+    float var = 0.0f;
+    for (int j = 0; j < n; ++j) {
+      float d = ref_residual[row * n + j] - mean;
+      var += d * d;
+    }
+    var /= n;
+    float inv_std = 1.0f / std::sqrt(var + eps);
+    for (int j = 0; j < n; ++j) {
+      ref_input[row * n + j] = (ref_residual[row * n + j] - mean) * inv_std * host_weight[j];
+    }
+  }
+
+  float *dev_input, *dev_residual, *dev_weight;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_input), m * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_residual), m * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_weight), n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_input, host_input.data(), m * n * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_residual, host_residual.data(), m * n * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_weight, host_weight.data(), n * sizeof(float), XPU_HOST_TO_DEVICE));
+
+  {
+    XpuTimer timer("XpuFusedAddLayerNormNoBias", stream);
+    ASSERT_EQ(0, (XpuFusedAddLayerNorm<float, float>(ctx, dev_input, dev_residual, dev_weight, /*bias=*/nullptr, m, n,
+                                                     eps)));
+  }
+
+  std::vector<float> out_input(m * n), out_residual(m * n);
+  XPU_CHECK(xpu_memcpy(out_input.data(), dev_input, m * n * sizeof(float), XPU_DEVICE_TO_HOST));
+  XPU_CHECK(xpu_memcpy(out_residual.data(), dev_residual, m * n * sizeof(float), XPU_DEVICE_TO_HOST));
+
+  for (size_t i = 0; i < static_cast<size_t>(m * n); ++i) {
+    EXPECT_NEAR(out_residual[i], ref_residual[i], 1e-5f) << "residual mismatch at [" << i << "]";
+    EXPECT_NEAR(out_input[i], ref_input[i], 1e-4f) << "normed input mismatch at [" << i << "]";
+  }
+
+  XPU_CHECK(xpu_free(dev_input));
+  XPU_CHECK(xpu_free(dev_residual));
+  XPU_CHECK(xpu_free(dev_weight));
+}
+
+// Perf (FP16): (XpuAdd + XpuLayerNorm) vs fused XpuFusedAddLayerNorm.
+// Shape from /data1/models/gpt_moe_256_12layers_260724 (n_embd=768,
+// layer_norm_epsilon=1e-5, GPT-style => no bias); m swept 128/256/512/1024.
+// Host data is fp32; XpuCast lands it in float16 device buffers so the timed
+// kernels run in fp16 (the model's inference dtype). Reports the numerical
+// agreement of the two paths (fp16 rounding of the intermediate residual makes
+// them close but not bit-identical) alongside the timings.
+// Disabled by default: perf-only benchmark, re-enable via
+// --gtest_also_run_disabled_tests + filter DISABLED_FusedAddLayerNormBenchmark.
+TEST_F(KunlunKernelWrapperTest, DISABLED_FusedAddLayerNormBenchmark) {
+  constexpr int64_t n = 768;    // n_embd
+  constexpr float eps = 1e-5f;  // layer_norm_epsilon
+  constexpr int kWarmup = 20, kIters = 200;
+  const int64_t m_list[] = {128, 256, 512, 1024};
+
+  std::mt19937 rng(2024);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  // Average ms/call: warm up, sync, time kIters launches, sync.
+  auto bench = [&](auto&& fn) -> double {
+    for (int i = 0; i < kWarmup; ++i) fn();
+    XPU_CHECK(xpu_wait(stream));
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIters; ++i) fn();
+    XPU_CHECK(xpu_wait(stream));
+    auto t1 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(t1 - t0).count() / kIters;
+  };
+
+  KLLM_LOG_INFO << fmt::format("=== FusedAddLayerNorm FP16 benchmark (n={}, no bias, iters={}) ===", n, kIters);
+  KLLM_LOG_INFO << fmt::format("{:>6} | {:>16} | {:>16} | {:>8} | {:>10}", "m", "add+layernorm(ms)", "fused(ms)",
+                               "speedup", "max_rel");
+
+  for (int64_t m : m_list) {
+    const int64_t len = m * n;
+    std::vector<float> host_input(len), host_residual(len), host_weight(n);
+    for (auto& v : host_input) v = dist(rng);
+    for (auto& v : host_residual) v = dist(rng);
+    for (auto& v : host_weight) v = 0.5f + 0.5f * dist(rng);
+
+    // fp32 staging (upload + cast source / cast-back scratch) and fp16 work buffers.
+    float *f32_in, *f32_res, *f32_w, *f32_scratch;
+    float16 *in_a, *res_a, *in_b, *res_b, *w;
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&f32_in), len * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&f32_res), len * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&f32_w), n * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&f32_scratch), len * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&in_a), len * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&res_a), len * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&in_b), len * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&res_b), len * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&w), n * sizeof(float16), XPU_MEM_MAIN));
+
+    XPU_CHECK(xpu_memcpy(f32_in, host_input.data(), len * sizeof(float), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_memcpy(f32_res, host_residual.data(), len * sizeof(float), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_memcpy(f32_w, host_weight.data(), n * sizeof(float), XPU_HOST_TO_DEVICE));
+    ASSERT_EQ(0, (XpuCast<float, float16>(xpuctx, f32_w, w, n)));
+
+    // Restore both paths' fp16 inputs from the fp32 staging copies.
+    auto reset = [&]() {
+      ASSERT_EQ(0, (XpuCast<float, float16>(xpuctx, f32_in, in_a, len)));
+      ASSERT_EQ(0, (XpuCast<float, float16>(xpuctx, f32_res, res_a, len)));
+      ASSERT_EQ(0, (XpuCast<float, float16>(xpuctx, f32_in, in_b, len)));
+      ASSERT_EQ(0, (XpuCast<float, float16>(xpuctx, f32_res, res_b, len)));
+    };
+
+    // Path A: residual = input + residual; input = layer_norm(residual, weight, no bias)
+    auto run_a = [&]() {
+      ASSERT_EQ(0, (XpuAdd<float16>(xpuctx, in_a, res_a, res_a, len)));
+      ASSERT_EQ(0, (XpuLayerNorm<float16, float16>(xpuctx, res_a, in_a, m, n, eps, w, /*bias=*/nullptr,
+                                                   /*mean=*/nullptr, /*var=*/nullptr)));
+    };
+    // Path B: the fused kernel does the same in-place.
+    auto run_b = [&]() {
+      ASSERT_EQ(0, (XpuFusedAddLayerNorm<float16, float16>(ctx, in_b, res_b, w, /*bias=*/nullptr, m, n, eps)));
+    };
+
+    // Agreement: one run each on identical inputs; cast fp16 outputs back to fp32.
+    reset();
+    run_a();
+    run_b();
+    std::vector<float> out_a(len), out_b(len);
+    ASSERT_EQ(0, (XpuCast<float16, float>(xpuctx, in_a, f32_scratch, len)));
+    XPU_CHECK(xpu_memcpy(out_a.data(), f32_scratch, len * sizeof(float), XPU_DEVICE_TO_HOST));
+    ASSERT_EQ(0, (XpuCast<float16, float>(xpuctx, in_b, f32_scratch, len)));
+    XPU_CHECK(xpu_memcpy(out_b.data(), f32_scratch, len * sizeof(float), XPU_DEVICE_TO_HOST));
+    float max_rel = 0.0f;
+    for (int64_t i = 0; i < len; ++i) {
+      max_rel = std::max(max_rel, std::fabs(out_a[i] - out_b[i]) / (std::fabs(out_a[i]) + 1e-3f));
+    }
+    EXPECT_LT(max_rel, 5e-2f) << "fp16 path divergence too large at m=" << m;
+
+    reset();
+    double ms_a = bench(run_a);
+    reset();
+    double ms_b = bench(run_b);
+    KLLM_LOG_INFO << fmt::format("{:>6} | {:>16.4f} | {:>16.4f} | {:>7.2f}x | {:>10.4f}", m, ms_a, ms_b, ms_a / ms_b,
+                                 max_rel);
+
+    XPU_CHECK(xpu_free(f32_in));
+    XPU_CHECK(xpu_free(f32_res));
+    XPU_CHECK(xpu_free(f32_w));
+    XPU_CHECK(xpu_free(f32_scratch));
+    XPU_CHECK(xpu_free(in_a));
+    XPU_CHECK(xpu_free(res_a));
+    XPU_CHECK(xpu_free(in_b));
+    XPU_CHECK(xpu_free(res_b));
+    XPU_CHECK(xpu_free(w));
+  }
+}
+
 TEST_F(KunlunKernelWrapperTest, EmbeddingLookupTest) {
   constexpr int64_t token_num = 8, vocab = 32, hidden = 64;
   std::mt19937 rng(55);

@@ -11,9 +11,14 @@
 #  include "device/nvidia/cuda_utils.h"
 #endif
 
+#include <cstring>
 #include <iostream>
 #include <random>
 #include <type_traits>
+
+#if !defined(ENABLE_CUDA) && !defined(ENABLE_ACL)
+#  include "3rdparty/half/include/half.hpp"
+#endif
 
 namespace ksana_llm {
 
@@ -31,8 +36,13 @@ inline void CopyVectorToHostTensor(Tensor host_tensor, DataType dtype, std::vect
         float16* arr = host_tensor.GetPtr<float16>();
 #ifdef ENABLE_ACL
         arr[idx] = aclFloatToFloat16(val);
-#else
+#elif defined(ENABLE_CUDA)
         arr[idx] = __float2half(val);
+#else
+        // Portable host-side fp32->fp16 conversion (Kunlun/TOPS store float16 as int16_t,
+        // bit-compatible with IEEE 754 binary16 produced by half_float::half).
+        const half_float::half h(val);
+        std::memcpy(&arr[idx], &h, sizeof(float16));
 #endif
         break;
       }

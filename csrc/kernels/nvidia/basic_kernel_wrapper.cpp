@@ -201,7 +201,7 @@ void GetFpAIntBGroupCutlassGemmWorkspaceSize(size_t m, size_t n, size_t k, size_
   gemm.GetWorkspaceSize(m, n, k, ws_bytes);
 }
 #define GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(T, WT) \
-  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t & ws_bytes)
+  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t& ws_bytes)
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT4);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT8);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(half, llm_kernels::nvidia::WeightType::INT4);
@@ -828,8 +828,7 @@ void DataToFloat<__nv_bfloat16>(const void* input, const int data_size, const si
                                                              vocab_size));
 }
 
-Status CastInplace(Tensor& tensor, const DataType target_dtype, Stream& stream, void* device_ctx,
-                   void* workspace_ptr) {
+Status CastInplace(Tensor& tensor, const DataType target_dtype, Stream& stream, void* device_ctx, void* workspace_ptr) {
   if (tensor.dtype == DataType::TYPE_BF16 && target_dtype == DataType::TYPE_FP16) {
     CUDA_CHECK_LAST_ERROR(
         llm_kernels::nvidia::BFloat16ToHalf(tensor.GetPtr<void>(), tensor.GetElementNumber(), stream.Get()));
@@ -1253,6 +1252,22 @@ INVOKE_FUSED_ADD_RMS_NORM(float);
 INVOKE_FUSED_ADD_RMS_NORM(half);
 INVOKE_FUSED_ADD_RMS_NORM(__nv_bfloat16);
 #undef INVOKE_FUSED_ADD_RMS_NORM
+
+// Fused add + layernorm (mean-subtracting), in-place:
+//   residual[i] += input[i]; input[i] = layernorm(input + residual) * weight[i]
+template <typename T>
+void InvokeFusedAddLayerNorm(void* input, void* residual, void* weight, float layernorm_eps, int m, int n,
+                             cudaStream_t stream) {
+  CUDA_CHECK_LAST_ERROR(
+      llm_kernels::nvidia::InvokeFusedAddLayerNorm<T>(input, residual, weight, layernorm_eps, m, n, stream));
+}
+#define INVOKE_FUSED_ADD_LAYER_NORM(T)                                                                            \
+  template void InvokeFusedAddLayerNorm<T>(void* input, void* residual, void* weight, float layernorm_eps, int m, \
+                                           int n, cudaStream_t stream)
+INVOKE_FUSED_ADD_LAYER_NORM(float);
+INVOKE_FUSED_ADD_LAYER_NORM(half);
+INVOKE_FUSED_ADD_LAYER_NORM(__nv_bfloat16);
+#undef INVOKE_FUSED_ADD_LAYER_NORM
 
 template <typename T>
 void InvokeSplit(const T* __restrict__ input, const std::vector<T*>& output_ptrs,

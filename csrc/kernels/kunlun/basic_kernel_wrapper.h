@@ -382,6 +382,13 @@ int XpuRmsLayerNorm(xdnn::Context* ctx, const T* x, TY* y, int64_t m, int64_t n,
 template <typename T, typename TW = float>
 int XpuFusedAddRmsNorm(xdnn::Context* ctx, T* input, T* residual, const TW* weight, int64_t m, int64_t n, float eps);
 
+// fused_add_layer_norm (in-place):
+//   residual += input; input = layer_norm(residual, weight, bias)
+// LayerNorm counterpart of XpuFusedAddRmsNorm (mean-subtracting), bias optional.
+template <typename T, typename TW = float>
+int XpuFusedAddLayerNorm(xdnn::Context* ctx, T* input, T* residual, const TW* weight, const TW* bias, int64_t m,
+                         int64_t n, float eps);
+
 }  // namespace ksana_llm
 
 // Custom XPU kernel launchers (defined in custom_kernels_launcher.cpp, compiled with xpu-clang).

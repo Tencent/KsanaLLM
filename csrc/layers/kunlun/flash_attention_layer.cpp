@@ -179,8 +179,10 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
 
   // Use pre-computed qlod host tensor (p.qlod), same pattern as seq_len_host (HOST Tensor).
   int32_t* qlod_ptr = p.qlod->GetPtr<int32_t>();
+  int32_t* qlod_dev_ptr = p.qlod_device->GetPtr<int32_t>();
   int qlod_len = static_cast<int>(p.qlod->shape[0]);
   int32_t* kvlod_ptr = qlod_ptr;
+  int32_t* kvlod_dev_ptr = qlod_dev_ptr;
   int kvlod_len = qlod_len;
 
   int32_t max_seq_len = *std::max_element(seq_len_host, seq_len_host + batch_size);
@@ -193,14 +195,15 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
       /*k_cache=*/nullptr, /*v_cache=*/nullptr, output_ptr, batch_size, max_seq_len, max_seq_len, /*max_seq_cache=*/0,
       num_heads_, num_kv_heads_, head_size_, is_causal_, softmax_scale, qlod_ptr, qlod_len, kvlod_ptr, kvlod_len,
       /*cachelod=*/nullptr, /*cachelod_len=*/0,
-      /*block_table=*/nullptr, /*block_size=*/-1, /*max_blocks_per_seq=*/-1);
+      /*block_table=*/nullptr, /*block_size=*/-1, /*max_blocks_per_seq=*/-1,
+      /*qlod_device=*/qlod_dev_ptr, /*kvlod_device=*/kvlod_dev_ptr);
   if (ret != 0) {
     KLLM_LOG_ERROR << "FlashAttentionLayer: XpuFlashAttentionContext failed, ret=" << ret;
     return Status(RET_RUNTIME_FAILED, "XpuFlashAttentionContext failed");
   }
 
-  // 4. KV cache scatter
-  {
+  // 4. KV cache scatter — gated by use_cache.
+  if (p.use_cache) {
     int64_t num_blocks = p.k_cache_blocks_base->shape[0];
     int kv_ret = XpuReshapeCachedKV<T>(
         xctx, k_cont, v_cont, k_cache, v_cache, slot_mapping, static_cast<int64_t>(total_token_num), num_blocks,

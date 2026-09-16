@@ -242,10 +242,13 @@ class CommonModel : public BaseModel, public ModelDelegate {
     return nullptr;
   }
 
+  // emb_output is the embedding output tensor, owned by the caller (residual_buffer, or the
+  // batch-shared scratch buffer that LookupEmbedding gathers into residual_buffer afterwards).
   Status EmbedTokensUseCpu(Tensor& embedding_weight, std::vector<ForwardRequest>& forward_reqs,
-                           ForwardingContext& forwarding_context);
+                           ForwardingContext& forwarding_context, Tensor& emb_output);
 
-  virtual Status EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContext& forwarding_context) override;
+  virtual Status EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContext& forwarding_context,
+                                   Tensor& emb_output) override;
 
   // Only set by required models
   std::unique_ptr<Mhc> initial_mhc_;

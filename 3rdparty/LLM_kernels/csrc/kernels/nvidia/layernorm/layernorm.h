@@ -26,6 +26,16 @@ template <typename T>
 void InvokeLayerNorm(T* out, const T* input, const T* gamma, const T* beta, float layernorm_eps, int32_t m, int32_t n,
                      cudaStream_t stream);
 
+// Fused add + layernorm (mean-subtracting), in-place:
+//   residual[i] += input[i];
+//   input[i] = ((input[i] + residual[i] - mean) * rsqrt(var + eps)) * gamma[i]
+// Wiring mirrors the legacy gpt_moe-branch fused path of InvokeLayerNormWithBeta:
+// residual_num=2, is_output=false, is_bias=false, beta=nullptr, opt_version=2.
+// Only half/bfloat16 with even n is supported; other configs throw.
+template <typename T>
+void InvokeFusedAddLayerNorm(void* input, void* residual, const void* weight, float layernorm_eps, int32_t m, int32_t n,
+                             cudaStream_t stream);
+
 template <typename T>
 void InvokeRMSNorm(T* out, T* input, T* gamma, float layernorm_eps, int32_t m, int32_t n, cudaStream_t stream);
 

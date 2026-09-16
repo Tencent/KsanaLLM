@@ -9,11 +9,14 @@
 
 namespace ksana_llm {
 
-// Fused Add and RMS Norm operation (currently Layernorm is not supported)
+// Fused Add and Norm operation. norm_type selects the fused kernel flavor:
+// "rmsnorm" (default, legacy behavior) or "layernorm" (mean-subtracting,
+// matching the legacy gpt_moe-branch fused add-layernorm kernel).
 class AddNorm {
  public:
   // Disable a default constructor
-  AddNorm(const std::string& weight_name, float norm_eps, const LayerCreationContext& creation_context);
+  AddNorm(const std::string& weight_name, float norm_eps, const LayerCreationContext& creation_context,
+          const std::string& norm_type_str = "rmsnorm");
 
   ~AddNorm();
 

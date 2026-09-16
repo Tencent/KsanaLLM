@@ -333,19 +333,19 @@ void CommonModel::SetForwardProfileMetrics(ProfileMetrics* pm, ForwardPerfMetric
 }
 
 Status CommonModel::EmbedTokensUseCpu(Tensor& embedding_weight, std::vector<ForwardRequest>& forward_reqs,
-                                      ForwardingContext& forwarding_context) {
+                                      ForwardingContext& forwarding_context, Tensor& emb_output) {
   void* input_tokens_ptr = cpu_input_tokens_tensor_.GetPtr<void>();
   memcpy(input_tokens_ptr, forwarding_context.GetModelInput()->input_ids_cpu.data(),
          forwarding_context.GetModelInput()->input_ids_cpu.size() * sizeof(int));
   cpu_input_tokens_tensor_.shape = {forwarding_context.GetModelInput()->input_ids_cpu.size()};
 
-  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
   auto* typed = static_cast<CpuEmbLookupLayer*>(cpu_emb_lookup_layer_.get());
-  typed->Forward(&cpu_input_tokens_tensor_, &cpu_tokens_emb_tensor_, &embedding_weight, &residual_buffer[0]);
+  typed->Forward(&cpu_input_tokens_tensor_, &cpu_tokens_emb_tensor_, &embedding_weight, &emb_output);
   return Status();
 }
 
-Status CommonModel::EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContext& forwarding_context) {
+Status CommonModel::EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContext& forwarding_context,
+                                      Tensor& emb_output) {
   // Cross-stream waits cannot be recorded into ModeRelaxed graphs; replay re-arms them.
   if (!forwarding_context.IsGraphCapturing()) {
     StreamWaitEvent(context_->device->GetPrimaryComputeStream(), forwarding_context.GetModelInput()->input_ids_event);
@@ -355,10 +355,7 @@ Status CommonModel::EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContex
     }
   }
 
-  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
-
-  KLLM_LOG_DEBUG << "CommonModel::EmbedTokensUseGpu before emb residual_buffer.shape:"
-                 << Vector2Str(residual_buffer[0].shape);
+  KLLM_LOG_DEBUG << "CommonModel::EmbedTokensUseGpu before emb emb_output.shape:" << Vector2Str(emb_output.shape);
   auto* typed_emb = static_cast<EmbLookupLayer*>(emb_lookup_layer_.get());
   if (model_run_config_.emb_lookup_use_rotary_embedding_pos) {
     // NOTE(zhongzhicao): steps 取共享 attention meta 的 rotary_embedding_pos 整段视图，而非
@@ -373,15 +370,13 @@ Status CommonModel::EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContex
     STATUS_CHECK_RETURN(typed_emb->Forward(&forwarding_context.GetModelInput()->input_ids,
                                            &forwarding_context.GetModelInput()->input_offset_uint64_tensor,
                                            &forwarding_context.GetModelInput()->input_prefix_uint64_tensor,
-                                           &embedding_weight, &residual_buffer[0], &shared_rotary_embedding_pos));
-    KLLM_LOG_DEBUG << "CommonModel::EmbedTokensUseGpu after emb residual_buffer.shape:"
-                   << Vector2Str(residual_buffer[0].shape);
+                                           &embedding_weight, &emb_output, &shared_rotary_embedding_pos));
+    KLLM_LOG_DEBUG << "CommonModel::EmbedTokensUseGpu after emb emb_output.shape:" << Vector2Str(emb_output.shape);
   } else {
     STATUS_CHECK_RETURN(typed_emb->Forward(
         &forwarding_context.GetModelInput()->input_ids, &forwarding_context.GetModelInput()->input_offset_uint64_tensor,
-        &forwarding_context.GetModelInput()->input_prefix_uint64_tensor, &embedding_weight, &residual_buffer[0]));
-    KLLM_LOG_DEBUG << "CommonModel::EmbedTokensUseGpu after emb residual_buffer.shape:"
-                   << Vector2Str(residual_buffer[0].shape);
+        &forwarding_context.GetModelInput()->input_prefix_uint64_tensor, &embedding_weight, &emb_output));
+    KLLM_LOG_DEBUG << "CommonModel::EmbedTokensUseGpu after emb emb_output.shape:" << Vector2Str(emb_output.shape);
   }
 
   // NOTE(karlluo): multiple event in nccl will cause preformance regression
@@ -393,8 +388,10 @@ Status CommonModel::EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContex
 
   if (forwarding_context.GetModelCommunicator()) {
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
-    forwarding_context.GetModelCommunicator()->AllGather({residual_buffer[0], hidden_buffer_tensors_1[0]},
-                                                         residual_buffer);
+    std::vector<Tensor> emb_output_tensors{emb_output};
+    forwarding_context.GetModelCommunicator()->AllGather({emb_output, hidden_buffer_tensors_1[0]},
+                                                         emb_output_tensors);
+    emb_output = emb_output_tensors[0];
   }
   return Status();
 }
@@ -629,40 +626,42 @@ Status CommonModel::LookupEmbedding(ForwardingContext& forwarding_context,
                                     std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode) {
   KLLM_LOG_DEBUG << "start lookup embedding, rank=" << rank_ << "";
   PROFILE_EVENT_SCOPE(CommonModel_LookupEmbedding, "CommonModel_LookupEmbedding", forwarding_context.GetCurrentRank());
+  Tensor embedding_weight = base_weight->GetModelWeights("model.embed_tokens.weight");
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
+  const bool batch_shared_active = forwarding_context.GetModelInput()->IsBatchSharedActive();
+
+  // Batch shared: the embedding is staged into the hidden_buffer_0 scratch buffer and
+  // dedup-gathered into `residual_buffer` below.
+  Tensor* emb_output = &residual_buffer[0];
+  if (batch_shared_active) {
+    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
+    emb_output = &hidden_buffer_tensors_0[0];
+  }
+
   // CPU embedding lookup
   // The output is stored in `residual_buffer` for residual connection in common
   // decoder.
-  Tensor embedding_weight = base_weight->GetModelWeights("model.embed_tokens.weight");
   if (embedding_weight.location == MemoryLocation::LOCATION_HOST) {
-    EmbedTokensUseCpu(embedding_weight, forward_reqs, forwarding_context);
+    EmbedTokensUseCpu(embedding_weight, forward_reqs, forwarding_context, *emb_output);
   }
 
   // GPU embedding lookup
   // The output is stored in `residual_buffer` for residual connection in common
   // decoder.
   if (embedding_weight.location == MemoryLocation::LOCATION_DEVICE) {
-    EmbedTokensUseGpu(embedding_weight, forwarding_context);
+    EmbedTokensUseGpu(embedding_weight, forwarding_context, *emb_output);
   }
 
   // Remove the batch shared prefix after embedding lookup
-  if (forwarding_context.GetModelInput()->IsBatchSharedActive()) {
-    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
-    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
-    MemcpyAsync(hidden_buffer_tensors_0[0].template GetPtr<void>(), residual_buffer[0].template GetPtr<void>(),
-                residual_buffer[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
-                context_->device->GetPrimaryComputeStream());
-    hidden_buffer_tensors_0[0].shape = residual_buffer[0].shape;
-    hidden_buffer_tensors_0[0].dtype = residual_buffer[0].dtype;
+  if (batch_shared_active) {
     auto* typed_gather_first_dim_layer = static_cast<GatherFirstDimLayer*>(gather_first_dim_layer_.get());
     STATUS_CHECK_RETURN(typed_gather_first_dim_layer->Forward(
-        &hidden_buffer_tensors_0[0], &forwarding_context.GetModelInput()->shared_idx_from_full_tensor,
-        &residual_buffer[0]));
+        emb_output, &forwarding_context.GetModelInput()->shared_idx_from_full_tensor, &residual_buffer[0]));
   }
 
   // refit input needs to be processed only in the multi-token forwarding.
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
   if (is_multi_token_forward && run_mode == RunMode::kMain) {
-    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
     std::vector<Tensor>& emb_tensors = forwarding_context.GetModelInput()->cpu_input_refit_tensor.emb_tensors;
     const Tensor& pos_tensor = forwarding_context.GetModelInput()->cpu_input_refit_tensor.pos_tensor;
     std::vector<const Tensor*> emb_ptrs;
@@ -674,7 +673,6 @@ Status CommonModel::LookupEmbedding(ForwardingContext& forwarding_context,
   if (initial_mhc_ && run_mode != RunMode::kNextN) {
     // Expand residual_buffer from [t, d] to [t, hc, d]
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
-    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
     MemcpyAsync(hidden_buffer_tensors_1[0].GetPtr<void>(), residual_buffer[0].GetPtr<void>(),
                 residual_buffer[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
                 forwarding_context.GetContext()->device->GetPrimaryComputeStream());

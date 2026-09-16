@@ -15,8 +15,8 @@ namespace ksana_llm {
 class FusePostAttentionAddNorm {
  public:
   // Disable a default constructor
-  FusePostAttentionAddNorm(const std::string& weight_name, float norm_eps,
-                           const LayerCreationContext& creation_context);
+  FusePostAttentionAddNorm(const std::string& weight_name, float norm_eps, const LayerCreationContext& creation_context,
+                           const std::string& norm_type_str = "rmsnorm");
 
   ~FusePostAttentionAddNorm();
 

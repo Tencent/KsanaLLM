@@ -30,14 +30,15 @@ template <typename T>
 int XpuRotaryEmbeddingNeox(xdnn::Context* ctx, const int64_t* positions, T* query, T* key, const T* cos_sin_cache,
                            int rot_dim, int num_heads, int num_kv_heads, int head_size, int num_tokens);
 
-// flash attention (prefill/context): pass qlod/kvlod for prefill, block_table for decode
+// flash attention (prefill/context): pass qlod/kvlod for prefill, block_table for decode.
 template <typename T, typename TCACHE, typename TID = int32_t>
 int XpuFlashAttentionContext(xdnn::Context* ctx, const T* q, const T* k, const T* v, const TCACHE* k_cache,
                              const TCACHE* v_cache, T* output, int64_t batch_num, int64_t max_seq_q, int64_t max_seq_kv,
                              int64_t max_seq_cache, int64_t head_num, int64_t kv_head_num, int64_t head_dim,
                              bool is_causal, float softmax_scale, const TID* qlod, int qlod_len, const TID* kvlod,
                              int kvlod_len, const TID* cachelod, int cachelod_len, const TID* block_table,
-                             int64_t block_size, int64_t max_blocks_per_seq);
+                             int64_t block_size, int64_t max_blocks_per_seq, const TID* qlod_device,
+                             const TID* kvlod_device);
 
 // KV cache scatter via slot_mapping
 template <typename T>

@@ -178,6 +178,8 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
   params.query_layernorm_weight = &query_layernorm_weight;
   params.key_layernorm_weight = &key_layernorm_weight;
   params.qlod = &model_input->dp_prefill_q_offset_int32_host_tensor;
+  params.qlod_device = &model_input->dp_prefill_q_offset_int32_tensor;
+  params.use_cache = forward_context.flag_tensor.GetPtr<bool>()[0];
   STATUS_CHECK_RETURN(typed_flash_layer->Forward(params, &hidden_buffer_tensors_1[0]));
 #endif
   std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);

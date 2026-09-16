@@ -231,6 +231,88 @@ class LlamaNvidiaLayernormTestSuit : public NvidiaTestSuitBase {
     DeleteBuffer(weight_meta);
     DeleteBuffer(input_meta);
   }
+
+  // Fused add + layernorm (mean-subtracting), in-place:
+  //   residual[i] += input[i]; input[i] = layernorm(input + residual) * gamma[i]
+  // Verified against a host fp32 reference (no python dependency), covering both
+  // the normed output and the in-place residual update.
+  template <typename T>
+  void TestFusedAddLayerNorm(const size_t m, const size_t n) {
+    std::string type_str = "half";
+    if (std::is_same<T, __nv_bfloat16>::value) {
+      type_str = "bfloat16";
+    }
+    const float norm_eps = 1e-6f;
+
+    BufferMeta input_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {m, n},
+                                            /*is_random_init*/ true);
+    BufferMeta residual_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {m, n},
+                                               /*is_random_init*/ true);
+    BufferMeta weight_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {n},
+                                             /*is_random_init*/ true);
+    BufferMeta normed_ref_meta = CreateBuffer<T>(MemoryType::MEMORY_CPU, {m, n},
+                                                  /*is_random_init*/ false);
+    BufferMeta residual_ref_meta = CreateBuffer<T>(MemoryType::MEMORY_CPU, {m, n},
+                                                   /*is_random_init*/ false);
+
+    BufferMeta input_host = CopyToHost<T>(input_meta);
+    BufferMeta residual_host = CopyToHost<T>(residual_meta);
+    BufferMeta weight_host = CopyToHost<T>(weight_meta);
+    const T* h_input = reinterpret_cast<const T*>(input_host.data_ptr);
+    const T* h_residual = reinterpret_cast<const T*>(residual_host.data_ptr);
+    const T* h_weight = reinterpret_cast<const T*>(weight_host.data_ptr);
+    T* h_normed_ref = reinterpret_cast<T*>(normed_ref_meta.data_ptr);
+    T* h_residual_ref = reinterpret_cast<T*>(residual_ref_meta.data_ptr);
+
+    for (size_t r = 0; r < m; ++r) {
+      float mean = 0.0f;
+      for (size_t c = 0; c < n; ++c) {
+        const float sum = static_cast<float>(h_input[r * n + c]) + static_cast<float>(h_residual[r * n + c]);
+        h_residual_ref[r * n + c] = static_cast<T>(sum);
+        mean += sum;
+      }
+      mean /= static_cast<float>(n);
+      float var = 0.0f;
+      for (size_t c = 0; c < n; ++c) {
+        const float sum = static_cast<float>(h_residual_ref[r * n + c]);
+        var += (sum - mean) * (sum - mean);
+      }
+      var /= static_cast<float>(n);
+      const float rstd = rsqrtf(var + norm_eps);
+      for (size_t c = 0; c < n; ++c) {
+        const float sum = static_cast<float>(h_residual_ref[r * n + c]);
+        h_normed_ref[r * n + c] = static_cast<T>((sum - mean) * rstd * static_cast<float>(h_weight[c]));
+      }
+    }
+
+    InvokeFusedAddLayerNorm<T>(input_meta.data_ptr, residual_meta.data_ptr, weight_meta.data_ptr, norm_eps,
+                               static_cast<int32_t>(m), static_cast<int32_t>(n), stream);
+    CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
+    CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());
+
+    const std::string shape_str = "_m_" + std::to_string(m) + "_n_" + std::to_string(n);
+    EXPECT_TRUE(CheckResult<T>("fused_add_layernorm_normed_" + type_str + shape_str, input_meta, normed_ref_meta, 1e-3f,
+                               1e-3f));
+    EXPECT_TRUE(CheckResult<T>("fused_add_layernorm_residual_" + type_str + shape_str, residual_meta,
+                               residual_ref_meta, 1e-3f, 1e-3f));
+
+    auto cuda_run = [&]() {
+      InvokeFusedAddLayerNorm<T>(input_meta.data_ptr, residual_meta.data_ptr, weight_meta.data_ptr, norm_eps,
+                                 static_cast<int32_t>(m), static_cast<int32_t>(n), stream);
+    };
+    float milliseconds = MeasureCudaExecutionTime(cuda_run, stream, 10, 100);
+    std::cout << std::left << "Fused Add LayerNorm " << type_str << " m=" << std::setw(6) << m << " n=" << std::setw(6)
+              << n << " execution 1 times " << std::setw(10) << milliseconds << " ms" << std::endl;
+
+    DeleteBuffer(normed_ref_meta);
+    DeleteBuffer(residual_ref_meta);
+    DeleteBuffer(weight_host);
+    DeleteBuffer(residual_host);
+    DeleteBuffer(input_host);
+    DeleteBuffer(weight_meta);
+    DeleteBuffer(residual_meta);
+    DeleteBuffer(input_meta);
+  }
 };
 
 TEST_F(LlamaNvidiaLayernormTestSuit, DISABLED_InvokeFusedQKVRmsNormFloatPerfTest) {
@@ -387,6 +469,44 @@ TEST_F(LlamaNvidiaLayernormTestSuit, FloatLayernormFusedQKVTest) {
 TEST_F(LlamaNvidiaLayernormTestSuit, Bf16LayernormFusedQKVTest) {
   TestLayerNormFusedQKV<__nv_bfloat16>(5, 2, 2, 6);
   TestLayerNormFusedQKV<__nv_bfloat16>(10, 2, 2, 6);
+}
+
+// Correctness of the fused add-layernorm kernel: FP16 only, host fp32 reference.
+TEST_F(LlamaNvidiaLayernormTestSuit, HalfFusedAddLayerNormCommonTest) {
+  for (const auto& m_n_pair : m_n_pairs) {
+    TestFusedAddLayerNorm<half>(static_cast<size_t>(m_n_pair.first), static_cast<size_t>(m_n_pair.second));
+  }
+}
+
+// Unsupported configs (fp32 / odd hidden size) must fail fast instead of
+// silently falling into the per-channel-beta kernel.
+TEST_F(LlamaNvidiaLayernormTestSuit, FusedAddLayerNormUnsupportedConfigTest) {
+  BufferMeta input_meta = CreateBuffer<float>(MemoryType::MEMORY_GPU, {2, 8},
+                                              /*is_random_init*/ true);
+  BufferMeta residual_meta = CreateBuffer<float>(MemoryType::MEMORY_GPU, {2, 8},
+                                                 /*is_random_init*/ true);
+  BufferMeta weight_meta = CreateBuffer<float>(MemoryType::MEMORY_GPU, {8},
+                                               /*is_random_init*/ true);
+  // fp32 is not supported by the fused kernel.
+  EXPECT_ANY_THROW(InvokeFusedAddLayerNorm<float>(input_meta.data_ptr, residual_meta.data_ptr, weight_meta.data_ptr,
+                                                  1e-6f, 2, 8, stream));
+
+  BufferMeta half_input_meta = CreateBuffer<half>(MemoryType::MEMORY_GPU, {2, 7},
+                                                  /*is_random_init*/ true);
+  BufferMeta half_residual_meta = CreateBuffer<half>(MemoryType::MEMORY_GPU, {2, 7},
+                                                     /*is_random_init*/ true);
+  BufferMeta half_weight_meta = CreateBuffer<half>(MemoryType::MEMORY_GPU, {7},
+                                                   /*is_random_init*/ true);
+  // Odd hidden size is not supported by the fused kernel.
+  EXPECT_ANY_THROW(InvokeFusedAddLayerNorm<half>(half_input_meta.data_ptr, half_residual_meta.data_ptr,
+                                                 half_weight_meta.data_ptr, 1e-6f, 2, 7, stream));
+
+  DeleteBuffer(half_weight_meta);
+  DeleteBuffer(half_residual_meta);
+  DeleteBuffer(half_input_meta);
+  DeleteBuffer(weight_meta);
+  DeleteBuffer(residual_meta);
+  DeleteBuffer(input_meta);
 }
 
 }  // namespace test

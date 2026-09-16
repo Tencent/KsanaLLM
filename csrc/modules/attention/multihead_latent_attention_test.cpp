@@ -202,21 +202,29 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
     auto& mi = forwarding_context_->GetModelInput();
     mi->ParseFromRequests(forward_reqs);
 
-    // create forward shape tensor (CUDA 13D + Kunlun [13])
-    forwarding_context_->GetAttentionForwardContext().forward_shape.shape = {mi->multi_token_request_num,
-                                                                             mi->multi_token_request_max_tokens,
-                                                                             mi->context_kv_cache_block_num,
-                                                                             mi->single_token_request_num,
-                                                                             mi->single_token_request_max_tokens,
-                                                                             mi->decode_kv_cache_block_num,
-                                                                             mi->dp_max_forwarding_tokens,
-                                                                             mi->dp_multi_token_request_num,
-                                                                             mi->dp_multi_token_request_max_tokens,
-                                                                             mi->dp_single_token_request_num,
-                                                                             mi->dp_single_token_request_max_tokens,
-                                                                             mi->dp_total_prefix_len,
-                                                                             mi->dp_decode_tokens,
-                                                                             mi->dp_max_prefix_per_req};
+    // create forward shape tensor (CUDA 13D + Kunlun tail slots [13]=dp_max_prefix_per_req,
+    // [14]=max_context_len). Must mirror ForwardingContext::UpdateBeforeForward exactly: the
+    // Kunlun PagedMlaAttentionLayer reads shape[14] as max_context_len (see
+    // layers/kunlun/paged_mla_attention_layer.cpp). Omitting shape[14] leaves the layer reading
+    // one-past-the-end of this vector (UB): the garbage value is random per process, and when it
+    // reads < the real context length the xfa decode kernel returns ret=3, producing an unwritten
+    // output buffer and a flaky numeric-mismatch failure.
+    forwarding_context_->GetAttentionForwardContext().forward_shape.shape = {
+        mi->multi_token_request_num,
+        mi->multi_token_request_max_tokens,
+        mi->context_kv_cache_block_num,
+        mi->single_token_request_num,
+        mi->single_token_request_max_tokens,
+        mi->decode_kv_cache_block_num,
+        mi->dp_max_forwarding_tokens,
+        mi->dp_multi_token_request_num,
+        mi->dp_multi_token_request_max_tokens,
+        mi->dp_single_token_request_num,
+        mi->dp_single_token_request_max_tokens,
+        mi->dp_total_prefix_len,
+        mi->dp_decode_tokens,
+        mi->dp_max_prefix_per_req,                    // index 13
+        static_cast<size_t>(mi->max_context_len)};    // index 14 (consumed by PagedMlaAttentionLayer)
 
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_->buffers_->hidden_buffer_0);
     CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context_->buffers_->shared_buffer);
@@ -240,6 +248,11 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
     AssignFromVector(hidden_buffer_tensors_0[0], input_data, context_);
     Status status = mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, nullptr, is_multi_token_forward,
                                   *forwarding_context_);
+    // Fail fast on a runtime kernel failure (e.g. XpuPagedMlaAttention ret!=0). Without this the
+    // test would proceed to compare an unwritten output buffer against the hardcoded expectation,
+    // surfacing a confusing numeric-mismatch instead of the real error. EXPECT (not ASSERT) because
+    // this function returns Status, not void.
+    EXPECT_TRUE(status.OK()) << "MLA Forward failed: " << status.GetMessage();
     // MultiHeadLatentAttention::Forward routes its final output by whether a ModelCommunicator
     // exists (created iff tensor_para_size > 1), NOT by backend. With a communicator (the Kunlun
     // test runs tp=2) the real MLA output is placed in reduce_buffer_tensors[0] for the caller's

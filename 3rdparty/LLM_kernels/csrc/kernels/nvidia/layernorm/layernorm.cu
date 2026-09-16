@@ -579,6 +579,63 @@ INVOKE_LAYER_NORM(half);
 INVOKE_LAYER_NORM(__nv_bfloat16);
 #undef INVOKE_LAYER_NORM
 
+// Fused add + layernorm (mean-subtracting), in-place:
+//   residual[i] += input[i];
+//   input[i] = ((input[i] + residual[i] - mean) * rsqrt(var + eps)) * gamma[i]
+// This restores the legacy gpt_moe-branch fused wiring of InvokeLayerNormWithBeta:
+//   dispatch(norm_output=input, output=residual, input=input, bias=nullptr,
+//            residual1=input, residual2=residual, gamma=weight, beta=nullptr,
+//            opt_version=2, is_output=false, residual_num=2)
+// so that:
+//   * val = residual1 + residual2 = input + residual
+//   * output[index] = val        -> residual updated in-place
+//   * normed_output[index] = (val - mean) * rstd * gamma -> input normed in-place
+// Notes:
+//   * beta must stay nullptr: the current dispatch chain enables IS_BETA when
+//     beta != nullptr, which would misread the residual as a per-channel bias.
+//   * opt_version=2 selects InvokeAddBiasResLayerNormOpt2Kernel (one-pass
+//     E[x^2]-E[x]^2 statistics), identical to the legacy default path.
+//   * The fused kernels require half/bfloat16 and even n; anything else would
+//     silently fall into the per-channel-beta kernel and corrupt the residual,
+//     so we fail fast instead.
+template <typename T>
+void InvokeFusedAddLayerNorm(void* input, void* residual, const void* weight, float layernorm_eps, int32_t m,
+                             int32_t n, cudaStream_t stream) {
+  if (n % 2 != 0 || (!std::is_same<T, half>::value && !std::is_same<T, __nv_bfloat16>::value)) {
+    throw std::runtime_error("InvokeFusedAddLayerNorm only supports half/bfloat16 with even hidden size (n).");
+  }
+  dim3 grid(m);
+  int32_t half_n = n / 2;
+  int32_t half_n_32 = (half_n + 31) / 32 * 32;
+  dim3 block(min(half_n_32, 512));
+  int32_t rolls_per_thread = half_n / block.x;
+  int32_t unroll_factor = 8;
+  while (unroll_factor > rolls_per_thread && unroll_factor > 1) {
+    unroll_factor /= 2;
+  }
+  using T2 = typename TypeConverter<T>::Type;
+
+  DispatchGeneralAddBiasResidualLayerNormOptUnrollFactor(
+      reinterpret_cast<T2*>(input), reinterpret_cast<T2*>(residual), reinterpret_cast<const T2*>(input),
+      /*bias=*/static_cast<const T2*>(nullptr), reinterpret_cast<const T2*>(input),
+      reinterpret_cast<const T2*>(residual), reinterpret_cast<const T2*>(weight),
+      /*beta=*/static_cast<const T2*>(nullptr), layernorm_eps, m, half_n,
+      /*scale_inter=*/nullptr, /*scale_out=*/nullptr, /*scale=*/nullptr, /*dynamic_scale=*/nullptr,
+      /*int8_mode=*/0, grid, block, stream,
+      /*opt_version=*/2,
+      /*is_output=*/false,
+      /*residual_num=*/2,
+      unroll_factor);
+}
+
+#define INVOKE_FUSED_ADD_LAYER_NORM(T)                                                                                \
+  template void InvokeFusedAddLayerNorm<T>(void* input, void* residual, const void* weight, float layernorm_eps,      \
+                                           int32_t m, int32_t n, cudaStream_t stream)
+INVOKE_FUSED_ADD_LAYER_NORM(float);
+INVOKE_FUSED_ADD_LAYER_NORM(half);
+INVOKE_FUSED_ADD_LAYER_NORM(__nv_bfloat16);
+#undef INVOKE_FUSED_ADD_LAYER_NORM
+
 template <typename T>
 void InvokeRMSNorm(T* out, T* input, T* gamma, float layernorm_eps, int32_t m, int32_t n, cudaStream_t stream) {
 #if defined(ENABLE_FLASHINFER)

@@ -2362,7 +2362,9 @@ TEST_F(KunlunAttentionKernelTest, FlashMlaAttentionWithLseNonCausalFp16Numeric) 
 // error vs fp32 would be O(1)/garbage; a legit 16-bit float shows error on the
 // same order as bf16.
 
-TEST_F(KunlunAttentionKernelTest, PagedMlaDecodePerfSweep) {
+// Disabled by default: perf-only sweep, re-enable via
+// --gtest_also_run_disabled_tests + filter DISABLED_PagedMlaDecodePerfSweep.
+TEST_F(KunlunAttentionKernelTest, DISABLED_PagedMlaDecodePerfSweep) {
   namespace api = baidu::xpu::api;
 
   // ---- fixed MLA decode shape (DeepSeek-V3 style) --------------------------
