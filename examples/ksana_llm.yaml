@@ -166,13 +166,20 @@ setting:
     enable_blocked_multi_token_forwarding_kv: false
     # Flash Attention 实现选择配置
     # 可选值说明：
-    #   auto          - 自动选择最优实现（推荐）：系统会根据GPU架构和可用库自动选择
-    #   fa3           - Flash Attention 3：适用于Hopper架构（SM >= 9.0），性能最优
+    #   auto          - 自动选择最优实现（推荐）：系统会根据GPU架构和可用库自动选择，
+    #                   优先级为 fa3（Hopper）> vllm_v26 > flashattn_v26 > flashattn_v25 > fa4（兜底）
+    #   fa3           - Flash Attention 3：仅适用于Hopper架构（SM90/90a），性能最优；
+    #                   依赖 wgmma 指令，在 SM100/SM120 上不可执行
     #   vllm_v26      - VLLM Flash Attention 2.6+：兼容性好，支持更多特性
     #   flashattn_v26 - 官方Flash Attention 2.6+：标准实现
     #   flashattn_v25 - 官方Flash Attention 2.5+：较老版本，兼容性最好
     #   hpc           - hpc-ops 自研Attention实现：需编译时启用hpc-ops，仅在确认配置受支持时手动开启，
     #                   auto不会自动选择该实现
+    #   fa4           - Flash Attention 4（flash_attn.cute）：Python/JIT 实现，支持 SM80+，
+    #                   是 auto 链的最终兜底；SM120（消费级Blackwell，如Pro 5000）上唯一可用的实现。
+    #                   注意：SM120 上 fa4 不支持 paged KV cache，需同时设置
+    #                   enable_blocked_multi_token_forwarding_kv: false（因此 SM120 暂不支持MTP）；
+    #                   首次推理有 JIT 编译延迟，建议预热覆盖
     # 重要编译说明：
     #   - 如果选择 flashattn_v25，需要在编译时禁用 WITH_FLASH_ATTN_CACHE 选项：
     #     cmake -DWITH_FLASH_ATTN_CACHE=OFF ...

@@ -666,6 +666,8 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
       choice = Choice::FA2_V25;
     } else if (impl_lower == "hpc") {
       choice = Choice::HPC;
+    } else if (impl_lower == "fa4" || impl_lower == "flash_attn_4" || impl_lower == "flashattn_v4") {
+      choice = Choice::FA4;
     } else {
       KLLM_LOG_WARNING << "Unknown setting.attn_backend.flash_attn_impl='" << impl << "', fallback to 'auto'.";
       choice = Choice::AUTO;
@@ -679,6 +681,7 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
                              : (choice == Choice::VLLM_V26) ? "vllm_v26"
                              : (choice == Choice::FA2_V26)  ? "flashattn_v26"
                              : (choice == Choice::FA2_V25)  ? "flashattn_v25"
+                             : (choice == Choice::FA4)      ? "fa4"
                                                             : "hpc";
     KLLM_LOG_INFO << "flash_attn_impl: " << choice_str;
   }

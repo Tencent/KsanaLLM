@@ -240,7 +240,7 @@ if(WITH_CUDA)
   if(NOT DEFINED SM)
     set(SM "90a")  # 默认使用90a
   endif()
-  # 检查是否包含Hopper架构（SM90+），Flash Attention 3需要Hopper架构支持
+  # Check whether Hopper (SM90/90a) is among the requested architectures; Flash Attention 3 needs it
   # 支持多SM模式，如 -DSM=80,86,89,90,90a
   set(_has_hopper FALSE)
   if("${SM}" MATCHES ",")
@@ -249,8 +249,7 @@ if(WITH_CUDA)
     set(_sm_check_list "${SM}")
   endif()
   foreach(_sm_val IN LISTS _sm_check_list)
-    string(SUBSTRING "${_sm_val}" 0 1 _sm_first_char)
-    if(_sm_first_char STREQUAL "9")
+    if(_sm_val STREQUAL "90" OR _sm_val STREQUAL "90a")
       set(_has_hopper TRUE)
     endif()
   endforeach()

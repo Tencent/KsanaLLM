@@ -914,4 +914,34 @@ TEST_F(LayerTest, BlockwiseMatMulLayerBackendSweepTest) {
 #endif
 }
 
+// The SM90 sweep test above drives the full backend search, so on SM90 the Init
+// fallback (deepgemm_enabled_ = false when built without DeepGEMM) is already
+// exercised there. On other archs (e.g. SM120) the DeepGEMM kernels cannot run at
+// all, but Init itself must still succeed and fall back to the Cutlass FP8 path.
+TEST_F(LayerTest, BlockwiseMatMulLayerInitFallbackTest) {
+#ifdef ENABLE_CUDA
+  if (context_->device->ext->GetComputeCapacity() == 90) {
+    GTEST_SKIP() << "covered by BlockwiseMatMulLayerBackendSweepTest on SM90";
+  }
+
+  constexpr int kDeviceRank = 0;
+  constexpr size_t block_size = 128;
+  constexpr size_t max_m = 2048;  // multiple of the 256 alignment Init requires
+  constexpr size_t n = 2048;
+  constexpr size_t k = 4096;
+  runtime_config.inter_data_type = TYPE_BF16;
+
+  // FP8 blockwise weight (+ per-block scales) with shapes only, nothing read in Init.
+  Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {n, k});
+  Tensor weight_scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {n / block_size, k / block_size});
+  weight.weight_scales = &weight_scales;
+
+  BlockwiseMatMulLayer layer;
+  Status st = layer.Init({max_m, n, k, block_size, weight}, runtime_config, context_, kDeviceRank);
+  EXPECT_TRUE(st.OK()) << st.GetMessage();
+#else
+  GTEST_SKIP() << "requires CUDA support";
+#endif
+}
+
 }  // namespace ksana_llm

@@ -43,6 +43,11 @@ struct FlashMlaWorkspaceMap {
   int num_sm_parts = 1;  // Set a default value to avoid invalid values in certain scenarios while disable flash mla
 };
 
+// True if FlashMLA kernels were compiled in (SM90a / ENABLE_FLASH_MLA). Otherwise the entry
+// points below are empty no-ops. A function, not a caller-side macro: ENABLE_FLASH_MLA is
+// directory-scoped and invisible outside flash_mla/.
+bool IsFlashMlaSupported();
+
 void SetFlashMlaAttribute(const int max_batch_size, cudaStream_t stream);
 void InvokeGetMlaMetadata(int *b_seqlen, FlashMlaWorkspaceMap &workspace_param, int tokens_num, cudaStream_t stream);
 void GetNumSmParts(FlashMlaWorkspaceMap &workspace_param, const int num_heads_per_head_k, const int num_heads_k,

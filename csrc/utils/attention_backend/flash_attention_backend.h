@@ -38,7 +38,21 @@ class FlashAttentionBackend {
   bool Initialize();
 
   // CUDA 计算能力检测
-  int GetCudaComputeCapability();
+  static int GetCudaComputeCapability();
+
+  // Process-wide SM version, queried once. Shared by enumeration and dispatch so they cannot drift.
+  static int GetComputeCapability();
+
+  // FA3 is Hopper (sm90a) only; sm100/sm120 use tcgen05 and have no wgmma.
+  // Enumeration and dispatch share this so the range cannot drift.
+  static bool IsFa3ArchSupported(int compute_capability) {
+    return compute_capability >= 90 && compute_capability < 100;
+  }
+
+  // FA2 family is sm80/sm90 only; sm120 throws "Ampere GPUs or newer". Same sharing as FA3.
+  static bool IsFa2ArchSupported(int compute_capability) {
+    return compute_capability >= 80 && compute_capability < 120;
+  }
 
   bool IsInitialized() const { return initialized_; }
 
@@ -68,6 +82,10 @@ class FlashAttentionBackend {
 
   // 库确定 - 返回所有可用的库
   std::vector<LibraryInfo> DetermineAllLibraries(int compute_capability);
+
+  // Init-time resolution: confirm the implementation and write it to flash_attn_impl_choice.
+  // Returns false if the forced impl is unavailable, or no impl exists for this architecture.
+  bool ResolveFlashAttnImpl(int compute_capability);
 
   // 获取不同版本的 FlashAttention 库路径
   std::string GetFlashAttention3LibPath();

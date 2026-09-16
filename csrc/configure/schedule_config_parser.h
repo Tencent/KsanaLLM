@@ -389,8 +389,9 @@ struct AttnBackendConfig {
     FA3,       // FlashAttention 3
     VLLM_V26,  // vLLM FlashAttention 2.6+
     FA2_V26,   // FlashAttention 2.6+
-    FA2_V25,   // FlashAttention 2.5+
-    HPC        // hpc-ops attention (SM90+; enabled by this switch alone, validated on qwen3_moe)
+    FA2_V25,  // FlashAttention 2.5+
+    HPC,      // hpc-ops attention (SM90+; enabled by this switch alone, validated on qwen3_moe)
+    FA4,      // FlashAttention 4 (Python/JIT, flash_attn.cute; SM80+; use only when FA3/FA2 absent)
   };
   FlashAttnImplChoice flash_attn_impl_choice = FlashAttnImplChoice::AUTO;
 };

@@ -1,6 +1,8 @@
 /* Copyright 2025 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
+#include <pybind11/embed.h>
+
 #include <filesystem>
 #include <functional>
 #include <sstream>
@@ -12,10 +14,34 @@
 #  include "device/nvidia/cuda_utils.h"
 #endif
 
+#include "configure/environment.h"
 #include "device/device_utils.h"
 #include "utils/logger.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
+
+namespace py = pybind11;
+
+namespace {
+
+// FA4 is Python/JIT with no .so; import only when it is a real candidate.
+bool IsFa4Importable() {
+  if (!Py_IsInitialized()) {
+    KLLM_LOG_WARNING << "Python interpreter is not initialized, cannot confirm flash_attn.cute availability";
+    return false;
+  }
+  try {
+    py::gil_scoped_acquire gil;
+    py::module::import("flash_attn.cute");
+    return true;
+  } catch (const py::error_already_set& e) {
+    KLLM_LOG_WARNING << "flash-attn-4 (flash_attn.cute) is not importable: " << e.what();
+    return false;
+  }
+}
+
+}  // namespace
 mha_varlen_fwd_vllm_flash_attn_v26_ptr FlashAttentionBackend::mha_varlen_fwd_vllm_flash_attn_v26_ = nullptr;
 mha_fwd_kvcache_vllm_flash_attn_v26_ptr FlashAttentionBackend::mha_fwd_kvcache_vllm_flash_attn_v26_ = nullptr;
 
@@ -36,17 +62,17 @@ bool FlashAttentionBackend::Initialize() {
   }
 
   // 2. 获取并检查 CUDA compute capability
-  int compute_capability = GetCudaComputeCapability();
+  int compute_capability = GetComputeCapability();
   if (compute_capability < 80) {  // SM 8.0 及以上支持 FlashAttention 2
     KLLM_LOG_WARNING << "Compute capability " << compute_capability << " not support FlashAttention 2";
     return false;
   }
 
   // 3. 确定所有可用的库信息
+  // SM120 has no executable FA3/FA2 kernel; attention is served by FA4 (confirmed in step 6).
   std::vector<LibraryInfo> available_libraries = DetermineAllLibraries(compute_capability);
   if (available_libraries.empty()) {
-    KLLM_LOG_WARNING << "No compatible FlashAttention library found";
-    return false;
+    KLLM_LOG_INFO << "No dlopen-able FlashAttention library for compute capability " << compute_capability;
   }
 
   // 4. 尝试加载所有可用的库
@@ -72,15 +98,89 @@ bool FlashAttentionBackend::Initialize() {
                   << " (version: " << lib_info.version << ", path: " << lib_info.path << ")";
   }
 
-  if (loaded_libraries_.empty()) {
-    KLLM_LOG_ERROR << "Failed to load any FlashAttention library";
+  // 6. Resolve which implementation this process uses.
+  if (!ResolveFlashAttnImpl(compute_capability)) {
     return false;
   }
 
-  // 6. 设置初始化状态
+  // 7. Mark as initialized
   initialized_ = true;
   KLLM_LOG_INFO << "FlashAttentionBackend initialized successfully with " << loaded_libraries_.size()
                 << " libraries loaded";
+  return true;
+}
+
+// Resolve the implementation once at init; inference dispatches from
+// attn_backend_config.flash_attn_impl_choice.
+bool FlashAttentionBackend::ResolveFlashAttnImpl(int compute_capability) {
+  using Choice = AttnBackendConfig::FlashAttnImplChoice;
+
+  auto env = Singleton<Environment>::GetInstance();
+  if (!env) {
+    // No Environment (some unit tests construct this backend directly): keep AUTO.
+    KLLM_LOG_WARNING << "Environment singleton is unavailable, flash_attn_impl stays unresolved";
+    return !loaded_libraries_.empty();
+  }
+  AttnBackendConfig attn_backend_config;
+  env->GetAttnBackendConfig(attn_backend_config);
+
+  // Confirm a user-forced impl is actually available; fail init rather than quietly substituting.
+  switch (attn_backend_config.flash_attn_impl_choice) {
+    case Choice::FA3:
+      if (mha_fwd_fa3_ == nullptr) {
+        KLLM_LOG_ERROR << "flash_attn_impl=fa3 is forced but FlashAttention 3 is unavailable on compute capability "
+                       << compute_capability << " (FA3 is a Hopper sm90a-only kernel).";
+        return false;
+      }
+      return true;
+    case Choice::VLLM_V26:
+      if (mha_varlen_fwd_vllm_flash_attn_v26_ == nullptr || mha_fwd_kvcache_vllm_flash_attn_v26_ == nullptr) {
+        KLLM_LOG_ERROR << "flash_attn_impl=vllm_v26 is forced but vLLM FlashAttention 2.6 is unavailable on compute "
+                       << "capability " << compute_capability << ".";
+        return false;
+      }
+      return true;
+    case Choice::FA2_V26:
+      if (mha_varlen_fwd_flash_attn_v26_ == nullptr || mha_fwd_kvcache_flash_attn_v26_ == nullptr) {
+        KLLM_LOG_ERROR << "flash_attn_impl=fa2_v26 is forced but FlashAttention 2.6 is unavailable on compute "
+                       << "capability " << compute_capability << ".";
+        return false;
+      }
+      return true;
+    case Choice::FA2_V25:
+      if (mha_varlen_fwd_flash_attn_v25_ == nullptr || mha_fwd_kvcache_flash_attn_v25_ == nullptr) {
+        KLLM_LOG_ERROR << "flash_attn_impl=fa2_v25 is forced but FlashAttention 2.5 is unavailable on compute "
+                       << "capability " << compute_capability << ".";
+        return false;
+      }
+      return true;
+    case Choice::FA4:
+      if (!IsFa4Importable()) {
+        KLLM_LOG_ERROR << "flash_attn_impl=fa4 is forced but flash-attn-4 (flash_attn.cute) is not installed.";
+        return false;
+      }
+      return true;
+    case Choice::HPC:
+      // hpc-ops has its own attention implementation and does not go through this backend.
+      return true;
+    case Choice::AUTO:
+      break;
+  }
+
+  // AUTO with a native library: leave AUTO so dispatch can still use per-call facts (is_rope /
+  // block_table).
+  if (!loaded_libraries_.empty()) {
+    return true;
+  }
+  // No native library (SM120): pin FA4 once the import succeeds.
+  if (!IsFa4Importable()) {
+    KLLM_LOG_ERROR << "No FlashAttention implementation is available on compute capability " << compute_capability
+                   << ": FA3/FA2 kernels are not executable here and flash-attn-4 (flash_attn.cute) is not installed.";
+    return false;
+  }
+  attn_backend_config.flash_attn_impl_choice = Choice::FA4;
+  env->SetAttnBackendConfig(attn_backend_config);
+  KLLM_LOG_INFO << "flash_attn_impl resolved to fa4 (flash-attn-4) on compute capability " << compute_capability;
   return true;
 }
 
@@ -108,6 +208,11 @@ int FlashAttentionBackend::GetCudaComputeCapability() {
 #else
   return -1;
 #endif
+}
+
+int FlashAttentionBackend::GetComputeCapability() {
+  static const int compute_capability = GetCudaComputeCapability();
+  return compute_capability;
 }
 
 // 辅助函数：检查版本是否大于等于最小版本要求
@@ -160,8 +265,8 @@ bool FlashAttentionBackend::IsVersionGreaterOrEqual(const std::string& version, 
 std::vector<FlashAttentionBackend::LibraryInfo> FlashAttentionBackend::DetermineAllLibraries(int compute_capability) {
   std::vector<LibraryInfo> available_libraries;
 
-  // 1. 检查 FlashAttention 3 (适用于 Hopper 架构)
-  if (compute_capability >= 90 && compute_capability < 100) {
+  // 1. FlashAttention 3 (Hopper only, see IsFa3ArchSupported)
+  if (IsFa3ArchSupported(compute_capability)) {
     LibraryInfo fa3_info = GetFlashAttention3LibInfo();
     if (!fa3_info.path.empty()) {
       KLLM_LOG_DEBUG << "Found FlashAttention 3 library: " << fa3_info.path << ", version: " << fa3_info.version;
@@ -169,7 +274,8 @@ std::vector<FlashAttentionBackend::LibraryInfo> FlashAttentionBackend::Determine
     }
   }
 
-  if (compute_capability >= 80) {
+  // 2/3. The FA2 family (sm80/sm90 only, see IsFa2ArchSupported)
+  if (IsFa2ArchSupported(compute_capability)) {
     // 2. 检查 VLLM FlashAttention 2
     LibraryInfo vllm_info = GetVllmFlashAttentionLibInfo();
     if (!vllm_info.path.empty() && IsVersionGreaterOrEqual(vllm_info.version, "2.6.0")) {

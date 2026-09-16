@@ -94,9 +94,20 @@ if(WITH_CUDA)
     DEPS ${layers_test_common_DEPS})
 endif()
 
+# attention_layers_test drives the flash-attn dispatch, incl. the SM120 FA4 Python fallback in
+# flash_attn_cpp_wrapper.cpp. On CUDA it links tests/test.cpp so the process runs an embedded
+# python interpreter (py::initialize_interpreter) before gtest starts; without it the FA4 path
+# crashes on py::gil_scoped_acquire. Same pattern as module_*_test (csrc/modules/CMakeLists.txt).
+set(attention_layers_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/attention_layer_test.cpp)
+set(attention_layers_test_LIBS "")
+if(WITH_CUDA)
+  list(APPEND attention_layers_test_SRCS ${PROJECT_SOURCE_DIR}/tests/test.cpp)
+  list(APPEND attention_layers_test_LIBS ${TORCH_PYTHON_LIBRARY})
+endif()
 cpp_test(attention_layers_test
-  SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/attention_layer_test.cpp
-  DEPS ${layers_test_common_DEPS})
+  SRCS ${attention_layers_test_SRCS}
+  DEPS ${layers_test_common_DEPS}
+  LIBS ${attention_layers_test_LIBS})
 
 cpp_test(misc_layers_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/misc_layer_test.cpp

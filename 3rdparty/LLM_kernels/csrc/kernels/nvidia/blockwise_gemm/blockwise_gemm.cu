@@ -1,35 +1,66 @@
-/* Copyright 2024 Tencent Inc.  All rights reserved.
+/* Copyright 2026 Tencent Inc.  All rights reserved.
  *
  * ==============================================================================*/
 #include "csrc/utils/nvidia/cuda_bf16_wrapper.h"
 
-#include "csrc/kernels/nvidia/blockwise_gemm/blockwise_gemm.cuh"
 #include "csrc/kernels/nvidia/blockwise_gemm/blockwise_gemm.h"
+#include "csrc/kernels/nvidia/blockwise_gemm/blockwise_gemm_dispatch.h"
+#include "csrc/utils/nvidia/cuda_utils.h"
 
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
 
 namespace llm_kernels {
 namespace nvidia {
 
+namespace {
+
+int CachedSmVersion() {
+  static const int sm = llm_kernels::utils::GetSMVersion();
+  return sm;
+}
+
+[[noreturn]] void ThrowUnsupportedType() {
+  throw std::runtime_error("BlockwiseGemmKernel does not support float");
+}
+
+[[noreturn]] void ThrowUnsupportedSm(int sm) {
+  throw std::runtime_error("BlockwiseGemmKernel requires SM90 or SM120, got SM" + std::to_string(sm));
+}
+
+}  // namespace
+
 template <typename T>
 void BlockwiseGemmKernel(void* a, float* a_scales, void* b, float* b_scales, void* out, int m, int k, int n,
                          cudaStream_t& stream, void* cutlass_buffer, size_t cutlass_buffer_size) {
-#if defined(ENABLE_BLOCKWISE_GEMM)
   if constexpr (std::is_same<T, float>::value) {
-    std::cerr << "BlockwiseGemmKernel do not support float type" << std::endl;
-  } else if constexpr (std::is_same<T, half>::value) {
-    ksana_llm::DispatchCutlassGemmBlockwiseSm90Fp8<cutlass::half_t>(a, a_scales, b, b_scales, out, cutlass_buffer,
-                                                                    cutlass_buffer_size, m, k, n, stream);
-  } else if constexpr (std::is_same<T, __nv_bfloat16>::value) {
-    ksana_llm::DispatchCutlassGemmBlockwiseSm90Fp8<cutlass::bfloat16_t>(a, a_scales, b, b_scales, out, cutlass_buffer,
-                                                                        cutlass_buffer_size, m, k, n, stream);
+    ThrowUnsupportedType();
+  } else {
+    const int sm = CachedSmVersion();
+    if (sm >= 120) {
+      if constexpr (std::is_same<T, half>::value) {
+        ksana_llm::DispatchBlockwiseGemmSm120Fp8Half(a, a_scales, b, b_scales, out, cutlass_buffer, cutlass_buffer_size,
+                                                     m, k, n, stream);
+      } else {
+        ksana_llm::DispatchBlockwiseGemmSm120Fp8Bf16(a, a_scales, b, b_scales, out, cutlass_buffer, cutlass_buffer_size,
+                                                     m, k, n, stream);
+      }
+    } else if (sm >= 90) {
+      if constexpr (std::is_same<T, half>::value) {
+        ksana_llm::DispatchBlockwiseGemmSm90Fp8Half(a, a_scales, b, b_scales, out, cutlass_buffer, cutlass_buffer_size,
+                                                    m, k, n, stream);
+      } else {
+        ksana_llm::DispatchBlockwiseGemmSm90Fp8Bf16(a, a_scales, b, b_scales, out, cutlass_buffer, cutlass_buffer_size,
+                                                    m, k, n, stream);
+      }
+    } else {
+      ThrowUnsupportedSm(sm);
+    }
   }
-#else
-  std::cerr << "SM version is lower than 90. skipping BlockwiseGemm Kernel. This may cause some prefision problems."
-            << std::endl;
-#endif
 }
 #define BLOCKWISE_GEMM_KERNEL(T)                                                                                    \
   template void BlockwiseGemmKernel<T>(void* a, float* a_scales, void* b, float* b_scales, void* out, int m, int k, \
@@ -41,17 +72,26 @@ BLOCKWISE_GEMM_KERNEL(__nv_bfloat16);
 
 template <typename T>
 size_t GetBlockwiseGemmWorkspaceSize(int m, int k, int n) {
-#if defined(ENABLE_BLOCKWISE_GEMM)
   if constexpr (std::is_same<T, float>::value) {
-    std::cerr << "BlockwiseGemmKernel do not support float type" << std::endl;
-  } else if constexpr (std::is_same<T, half>::value) {
-    return ksana_llm::GetCutlassGemmBlockwiseSm90Fp8Workspace<cutlass::half_t>(m, k, n);
-  } else if constexpr (std::is_same<T, __nv_bfloat16>::value) {
-    return ksana_llm::GetCutlassGemmBlockwiseSm90Fp8Workspace<cutlass::bfloat16_t>(m, k, n);
+    ThrowUnsupportedType();
+  } else {
+    const int sm = CachedSmVersion();
+    if (sm >= 120) {
+      if constexpr (std::is_same<T, half>::value) {
+        return ksana_llm::GetBlockwiseGemmSm120Fp8HalfWorkspace(m, k, n);
+      } else {
+        return ksana_llm::GetBlockwiseGemmSm120Fp8Bf16Workspace(m, k, n);
+      }
+    } else if (sm >= 90) {
+      if constexpr (std::is_same<T, half>::value) {
+        return ksana_llm::GetBlockwiseGemmSm90Fp8HalfWorkspace(m, k, n);
+      } else {
+        return ksana_llm::GetBlockwiseGemmSm90Fp8Bf16Workspace(m, k, n);
+      }
+    } else {
+      ThrowUnsupportedSm(sm);
+    }
   }
-#else
-  std::cerr << "SM version is lower than 90. BlockwiseGemmKernel is not supported." << std::endl;
-#endif
   return 0;
 }
 #define GET_BLOCKWISE_GEMM_KERNEL_WORKSPACE(T) template size_t GetBlockwiseGemmWorkspaceSize<T>(int m, int k, int n)

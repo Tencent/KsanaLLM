@@ -50,7 +50,8 @@ CUDA_INLINE uint16_t quant_pair_fp8(float a, float b) {
 template <class TargetType>
 CUDA_INLINE uint8_t quant_pair_fp4(float a, float b) {
   uint16_t out;
-#if __CUDA_ARCH__ >= 1000
+// SM120 has no `cvt.e2m1x2`; software fallback TODO.
+#if __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
   if constexpr (std::is_same<TargetType, Float4E2M1>::value) {
     asm("cvt.rn.satfinite.e2m1x2.f32 %0, %1, %2;" : "=h"(out) : "f"(b), "f"(a));
   } else {

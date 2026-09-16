@@ -106,6 +106,8 @@ void InvokeGetMlaMetadata(int* b_seqlen, FlashMlaWorkspaceMap& workspace_param, 
   llm_kernels::nvidia::GetMlaMetadata(params, stream);
 }
 
+bool IsFlashMlaSupported() { return true; }
+
 void SetFlashMlaAttribute(const int max_batch_size, cudaStream_t stream) {
   llm_kernels::nvidia::SetMlaMetadataKernelAttribute(max_batch_size, stream);
 }
@@ -256,6 +258,9 @@ INVOKE_FLASH_MLA(__nv_bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5
 #  include <device_launch_parameters.h>
 namespace llm_kernels {
 namespace nvidia {
+// Empty no-ops; callers must check IsFlashMlaSupported().
+bool IsFlashMlaSupported() { return false; }
+
 void SetFlashMlaAttribute(const int max_batch_size, cudaStream_t stream) {}
 void InvokeGetMlaMetadata(int* b_seqlen, FlashMlaWorkspaceMap& workspace_param, int tokens_num, cudaStream_t stream) {}
 void GetNumSmParts(FlashMlaWorkspaceMap& workspace_param, const int num_heads_per_head_k, const int num_heads_k,

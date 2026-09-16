@@ -364,7 +364,8 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
     c10::optional<at::Tensor> block_table = c10::nullopt;  // batch_size x max_num_blocks_per_seq
 
     // Only use fp8 inference for FA3
-    // FA3 is only applicable to Hopper architecture, so it is unnecessary to check the compute capability
+    // The architecture check is IsUsingFA3()'s job (it means "FA3 will really be dispatched"), so no
+    // SM check is needed here.
     void* k_scale_ptr = nullptr;
     void* v_scale_ptr = nullptr;
     c10::optional<at::Tensor> k_descale = c10::nullopt;

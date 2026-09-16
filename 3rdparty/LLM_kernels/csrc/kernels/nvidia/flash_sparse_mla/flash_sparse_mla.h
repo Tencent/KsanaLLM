@@ -35,6 +35,9 @@
 namespace llm_kernels {
 namespace nvidia {
 
+// Same SM90a / ENABLE_FLASH_MLA gate as IsFlashMlaSupported() in flash_mla.h.
+bool IsFlashSparseMlaSupported();
+
 int GetNumSmParts(int num_heads_q, int seqlen_q);
 
 int GetDecodingSchedMetaSize();

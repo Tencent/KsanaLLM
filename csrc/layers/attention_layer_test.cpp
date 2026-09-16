@@ -8,6 +8,15 @@
 #include "layers/flashinfer_resource_manager.h"
 #include "layers/paged_attention_layer.h"
 
+#ifdef ENABLE_CUDA
+#  include <ATen/cuda/CUDAContext.h>
+#  include <pybind11/embed.h>
+#  include <torch/torch.h>
+
+#  include "kernels/nvidia/flash_attn_cpp_wrapper.h"
+#  include "utils/attention_backend/flash_attention_backend.h"
+#endif
+
 namespace ksana_llm {
 
 TEST_F(LayerTest, AttentionLayerTest) {
@@ -223,8 +232,10 @@ TEST_F(LayerTest, HpcPagedAttentionLayerTest) {
 #ifndef ENABLE_CUDA
   GTEST_SKIP();
 #else
-  if (GetCurrentDeviceSmVersion() < 90) {
-    GTEST_SKIP() << "hpc-ops attention requires SM90+ (Hopper).";
+  // hpc-ops kernels are Hopper (sm90a) only; Blackwell (sm100/sm120) has no kernel image for
+  // them, same arch boundary IsFa3ArchSupported() applies to the FA3 kernels.
+  if (GetCurrentDeviceSmVersion() < 90 || GetCurrentDeviceSmVersion() >= 100) {
+    GTEST_SKIP() << "hpc-ops attention is compiled for SM90 (Hopper) only.";
   }
 
   // ---- HPC-supported shape: bf16, head_size=128, GQA group=4, block_size=32 ----
@@ -557,5 +568,358 @@ TEST_F(LayerTest, FlashInferResourceManagerTest) {
   GTEST_SKIP() << "FlashInferResourceManager requires CUDA support";
 #endif
 }
+
+#ifdef ENABLE_CUDA
+namespace py = pybind11;
+
+// ---------------------------------------------------------------------------
+// SM120 FA4 (flash-attn-4) fallback dispatch tests.
+//
+// These cover the FA4 path the MR added to flash_attn_cpp_wrapper.cpp: on
+// cc>=120 the AUTO varlen dispatch falls through to CallFA4Varlen(), which
+// imports flash_attn.cute through the embedded python interpreter. The binary
+// links tests/test.cpp so the interpreter is up before gtest runs; the tests
+// still skip when FA4 cannot be imported (no flash-attn-4 in this python env).
+// ---------------------------------------------------------------------------
+
+static bool RunningOnSm120OrNewer() { return GetCurrentDeviceSmVersion() >= 120; }
+
+static bool PythonFa4Importable() {
+  try {
+    py::module::import("flash_attn.cute");
+    return true;
+  } catch (const py::error_already_set&) {
+    return false;
+  }
+}
+
+// Dense-tensor params, mirroring the non-blocked branch of AttenVarlen()
+// (attention_kernel_wrapper.cpp) before its InvokeMhaVarlenFwd() call.
+static MhaVarlenFwdParams MakeFa4VarlenParams(const std::vector<int32_t>& cu, bool preallocate_out) {
+  const int64_t total_q = cu.back();
+  auto opts = torch::TensorOptions().device(torch::kCUDA, 0).dtype(torch::kBFloat16);
+  const int64_t num_heads = 32;
+  const int64_t head_size = 128;
+  MhaVarlenFwdParams params;
+  params.q = torch::randn({total_q, num_heads, head_size}, opts);
+  params.k = torch::randn({total_q, num_heads, head_size}, opts);
+  params.v = torch::randn({total_q, num_heads, head_size}, opts);
+  at::Tensor cu_tensor = torch::tensor(cu, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, 0));
+  params.seqlen_q = cu_tensor;
+  params.seqlen_k = cu_tensor;
+  if (preallocate_out) {
+    params.out = torch::empty_like(params.q);
+  }
+  int64_t longest_seq = 0;
+  for (size_t i = 0; i + 1 < cu.size(); ++i) {
+    longest_seq = std::max(longest_seq, static_cast<int64_t>(cu[i + 1] - cu[i]));
+  }
+  params.max_seqlen_q = longest_seq;
+  params.max_seqlen_k = longest_seq;
+  params.softmax_scale = 1.0 / std::sqrt(static_cast<double>(head_size));
+  params.is_causal = true;
+  params.window_size_left = -1;
+  params.window_size_right = -1;
+  params.softcap = 0.0f;
+  return params;
+}
+
+// AUTO dispatch on a single sequence: exercises the non-split branch of CallFA4Varlen,
+// with and without a caller pre-allocated output buffer.
+TEST_F(LayerTest, Fa4VarlenSingleSeqDispatchTest) {
+#ifndef ENABLE_CUDA
+  GTEST_SKIP();
+#else
+  if (!RunningOnSm120OrNewer()) {
+    GTEST_SKIP() << "FA4 fallback is only reachable on cc>=120";
+  }
+  if (!PythonFa4Importable()) {
+    GTEST_SKIP() << "flash-attn-4 not importable in this python env";
+  }
+  MhaVarlenFwdParams params = MakeFa4VarlenParams({0, 4}, /*preallocate_out=*/true);
+  std::vector<at::Tensor> result = InvokeMhaVarlenFwd(params);
+  ASSERT_EQ(result.size(), 4u);
+  EXPECT_TRUE(result[0].is_cuda());
+  EXPECT_EQ(result[0].size(0), 4);
+
+  MhaVarlenFwdParams params2 = MakeFa4VarlenParams({0, 4}, /*preallocate_out=*/false);
+  std::vector<at::Tensor> result2 = InvokeMhaVarlenFwd(params2);
+  ASSERT_EQ(result2.size(), 4u);
+  EXPECT_EQ(result2[0].size(0), 4);
+#endif
+}
+
+// AUTO dispatch on batch=3 with lens {2,0,3}: batch>1 enters the per-sequence split
+// loop (host D2H of the offset tensors + per-seq rebase), and the empty middle
+// sequence covers the q_len==0 skip. Both the torch::cat and pre-allocated-out
+// write-back variants are exercised.
+TEST_F(LayerTest, Fa4VarlenSplitBatchMultiSeqTest) {
+#ifndef ENABLE_CUDA
+  GTEST_SKIP();
+#else
+  if (!RunningOnSm120OrNewer()) {
+    GTEST_SKIP() << "FA4 fallback is only reachable on cc>=120";
+  }
+  if (!PythonFa4Importable()) {
+    GTEST_SKIP() << "flash-attn-4 not importable in this python env";
+  }
+  for (bool preallocate_out : {false, true}) {
+    MhaVarlenFwdParams params = MakeFa4VarlenParams({0, 2, 2, 5}, preallocate_out);
+    std::vector<at::Tensor> result = InvokeMhaVarlenFwd(params);
+    ASSERT_EQ(result.size(), 4u);
+    EXPECT_EQ(result[0].size(0), 5);
+  }
+#endif
+}
+
+// A batch whose sequences all have q_len == 0 carries no query tokens at all, so the split path
+// has nothing to concatenate. It must say so rather than surfacing torch::cat's "expected a
+// non-empty list of Tensors".
+TEST_F(LayerTest, Fa4RejectsEmptyVarlenBatchTest) {
+#ifndef ENABLE_CUDA
+  GTEST_SKIP();
+#else
+  if (!RunningOnSm120OrNewer()) {
+    GTEST_SKIP() << "FA4 fallback is only reachable on cc>=120";
+  }
+  if (!PythonFa4Importable()) {
+    GTEST_SKIP() << "flash-attn-4 not importable in this python env";
+  }
+  MhaVarlenFwdParams params = MakeFa4VarlenParams({0, 0, 0}, /*preallocate_out=*/false);
+  try {
+    InvokeMhaVarlenFwd(params);
+    FAIL() << "an all-empty varlen batch must not reach torch::cat";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("no query tokens"), std::string::npos) << e.what();
+  }
+#endif
+}
+
+// Blocked (paged-cache) prefill cannot be served by FA4 on SM120 — the params carry a
+// block_table that nothing downstream consumes, so the call must be rejected loudly
+// instead of returning a plausible-looking wrong result.
+TEST_F(LayerTest, Fa4RejectsBlockedVarlenTest) {
+#ifndef ENABLE_CUDA
+  GTEST_SKIP();
+#else
+  if (!RunningOnSm120OrNewer()) {
+    GTEST_SKIP() << "FA4 fallback is only reachable on cc>=120";
+  }
+  if (!PythonFa4Importable()) {
+    GTEST_SKIP() << "flash-attn-4 not importable in this python env";
+  }
+  MhaVarlenFwdParams params = MakeFa4VarlenParams({0, 3}, /*preallocate_out=*/false);
+  params.block_table = torch::zeros({1, 1}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, 0));
+  try {
+    InvokeMhaVarlenFwd(params);
+    FAIL() << "blocked varlen FA4 call must throw";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("paged-KV"), std::string::npos) << e.what();
+  }
+  cudaGetLastError();  // drain any async error latched before the throw
+#endif
+}
+
+// Decode through the paged K/V cache (enable_blocked_multi_token_forwarding_kv) reaches
+// InvokeMhaFwdKvcCache, which must reject the call on SM120 (FA4 has no paged-KV support
+// for this arch) with a clear error instead of returning wrong results.
+TEST_F(LayerTest, Fa4RejectsPagedDecodeKvcacheTest) {
+#ifndef ENABLE_CUDA
+  GTEST_SKIP();
+#else
+  if (!RunningOnSm120OrNewer()) {
+    GTEST_SKIP() << "FA4 paged-KV rejection is only reachable on cc>=120";
+  }
+  if (!PythonFa4Importable()) {
+    GTEST_SKIP() << "flash-attn-4 not importable in this python env";
+  }
+
+  runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
+  runtime_config.attn_backend_config.use_flashinfer_for_decode = false;
+  runtime_config.attn_backend_config.block_token_num = 32;
+  runtime_config.attn_backend_config.block_size = 1 << 20;  // 1 MiB per K/V block
+  runtime_config.inter_data_type = TYPE_BF16;
+
+  const int head_num = 32;
+  const int kv_head_num = 8;
+  const int size_per_head = 128;
+  const int rotary_embedding = 128;
+  const int max_position_embeddings = 2048;
+  const int max_batch_size = 1;
+  const int stride_size = (head_num + kv_head_num * 2) * size_per_head;
+  const int out_cols = head_num * size_per_head;
+  const int context_len = 2;
+  QuantMode quant_mode = QUANT_NONE;
+  RoPEScalingFactor rope_scaling_factor;
+  const float k_scale = 1.0f;
+  const float v_scale = 1.0f;
+  const float rope_theta = 10000.0f;
+  const bool is_neox = true;
+  const bool enable_qk_pre_norm_before_rotary_pos = false;
+
+  Tensor cos_sin_cache_tensor;
+  CreateHalfDataTypeTensor(cos_sin_cache_tensor, {(size_t)rotary_embedding, (size_t)max_position_embeddings},
+                           GetDataType<half>());
+  Tensor empty_mrope_section;
+  Tensor empty_q_norm_weight;
+  Tensor empty_k_norm_weight;
+
+  PagedAttentionLayer paged_attention_layer;
+  std::vector<std::any> init_params = {quant_mode,
+                                       static_cast<float>(0),
+                                       static_cast<bool>(false),
+                                       static_cast<int>(0),  // layer_index
+                                       static_cast<int>(1),  // layer_num
+                                       static_cast<int>(max_position_embeddings),
+                                       head_num,
+                                       kv_head_num,
+                                       static_cast<uint32_t>(size_per_head),
+                                       stride_size,
+                                       static_cast<size_t>(1),
+                                       TYPE_BF16,  // kv_cache_dtype
+                                       k_scale,
+                                       v_scale,
+                                       static_cast<uint32_t>(rotary_embedding),
+                                       rope_theta,
+                                       static_cast<uint32_t>(0),
+                                       static_cast<uint32_t>(0),
+                                       static_cast<uint32_t>(0),
+                                       static_cast<uint32_t>(0),
+                                       static_cast<uint32_t>(0),
+                                       is_neox,
+                                       PositionEncoding::ROPE,
+                                       std::any(cos_sin_cache_tensor.GetPtr<void>()),
+                                       rope_scaling_factor,
+                                       max_batch_size,
+                                       static_cast<size_t>(0),  // attn_temperature_tuning
+                                       static_cast<float>(0),   // attn_scale
+                                       static_cast<size_t>(0),  // floor_scale
+                                       false,                   // is_multi_token_forward
+                                       empty_mrope_section,
+                                       enable_qk_pre_norm_before_rotary_pos};
+  EXPECT_TRUE(paged_attention_layer.Init(init_params, runtime_config, context_, 0).OK());
+
+  // KV blocks aliased by both kv_list (cache-copy write side) and layer_kv_cache_ptr (read side).
+  void* k_block_ptr = nullptr;
+  void* v_block_ptr = nullptr;
+  Malloc(&k_block_ptr, static_cast<size_t>(1) << 20);
+  Malloc(&v_block_ptr, static_cast<size_t>(1) << 20);
+  Memset(k_block_ptr, 0, static_cast<size_t>(1) << 20);
+  Memset(v_block_ptr, 0, static_cast<size_t>(1) << 20);
+  Tensor kv_list;
+  CreateHalfDataTypeTensor(kv_list, {2}, GetDataType<uint64_t>());
+  std::vector<void*> h_kv_list_ptrs = {k_block_ptr, v_block_ptr};
+  Memcpy(kv_list.GetPtr<void>(), h_kv_list_ptrs.data(), h_kv_list_ptrs.size() * sizeof(void*),
+         MEMCPY_HOST_TO_DEVICE);
+  Tensor layer_kv_cache_ptr_tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<uint64_t>(1 + 2)});
+  *layer_kv_cache_ptr_tensor.GetPtr<int64_t>() = static_cast<int64_t>(1);
+  void** layer_kv_cache_ptr = layer_kv_cache_ptr_tensor.GetPtr<void*>() + 1;
+  layer_kv_cache_ptr[0] = k_block_ptr;
+  layer_kv_cache_ptr[1] = v_block_ptr;
+  Tensor block_table(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {1, 1});
+  std::vector<int32_t> block_table_host = {0};
+  Memcpy(block_table.GetPtr<void>(), block_table_host.data(), block_table_host.size() * sizeof(int32_t),
+         MEMCPY_HOST_TO_DEVICE);
+
+  Tensor query, paged_output;
+  CreateHalfDataTypeTensor(query, {1, static_cast<size_t>(stride_size)}, TYPE_BF16);
+  CreateHalfDataTypeTensor(paged_output, {1, static_cast<size_t>(out_cols)}, TYPE_BF16);
+  Memset(query.GetPtr<void>(), 0, query.GetTotalBytes());
+
+  Tensor context_lens;
+  std::vector<int32_t> context_lens_host = {context_len};
+  CreateHalfDataTypeTensor(context_lens, {1}, GetDataType<int>(), sizeof(int));
+  Memcpy(context_lens.GetPtr<void>(), context_lens_host.data(), context_lens_host.size() * sizeof(int32_t),
+         MEMCPY_HOST_TO_DEVICE);
+  Tensor cache_offset;
+  std::vector<int> cache_offset_host = {0, 1};
+  CreateHalfDataTypeTensor(cache_offset, {2}, GetDataType<int>(), sizeof(int));
+  Memcpy(cache_offset.GetPtr<void>(), cache_offset_host.data(), cache_offset_host.size() * sizeof(int),
+         MEMCPY_HOST_TO_DEVICE);
+  Tensor pos, mask;
+  CreateHalfDataTypeTensor(pos, {1}, GetDataType<uint64_t>());
+  CreateHalfDataTypeTensor(mask, {1}, GetDataType<uint64_t>());
+  std::vector<uint64_t> pos_cpu = {static_cast<uint64_t>(context_len)};
+  Memcpy(pos.GetPtr<void>(), pos_cpu.data(), pos_cpu.size() * sizeof(uint64_t), MEMCPY_HOST_TO_DEVICE);
+  std::vector<uint64_t> mask_cpu = {1};
+  Memcpy(mask.GetPtr<void>(), mask_cpu.data(), mask_cpu.size() * sizeof(uint64_t), MEMCPY_HOST_TO_DEVICE);
+  Tensor workspace, qkv_workspace;
+  CreateHalfDataTypeTensor(workspace, {static_cast<size_t>(1 << 20)}, TYPE_UINT8, sizeof(uint8_t));
+  CreateHalfDataTypeTensor(qkv_workspace, {static_cast<size_t>(1 << 20)}, TYPE_UINT8, sizeof(uint8_t));
+
+  Tensor forward_shape(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
+  forward_shape.shape = {0,
+                         0,
+                         0,
+                         1,  // batch
+                         static_cast<size_t>(context_len),
+                         static_cast<size_t>(1),  // layer_block_num
+                         0,
+                         0,
+                         0,
+                         0,
+                         0,
+                         0,
+                         static_cast<size_t>(1)};  // decode tokens
+
+  PagedAttentionInputs inputs;
+  inputs.query = &query;
+  inputs.context_lens = &context_lens;
+  inputs.kv_list = &kv_list;
+  inputs.cache_offset = &cache_offset;
+  inputs.rotary_embedding_pos = &pos;
+  inputs.rotary_embedding_mask = &mask;
+  inputs.workspace = &workspace;
+  inputs.forward_shape = &forward_shape;
+  inputs.qkv_workspace = &qkv_workspace;
+  inputs.query_layernorm_weight = &empty_q_norm_weight;
+  inputs.key_layernorm_weight = &empty_k_norm_weight;
+  inputs.layer_kv_cache_ptr = &layer_kv_cache_ptr_tensor;
+  inputs.block_table = &block_table;
+
+  std::vector<Tensor> paged_outputs = {paged_output};
+  try {
+    paged_attention_layer.Forward(inputs, paged_outputs);
+    FAIL() << "paged decode on SM120 must throw (FA4 has no paged-KV support)";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("paged-KV"), std::string::npos) << e.what();
+  }
+  cudaGetLastError();  // drain any async error latched before the throw
+
+  Free(k_block_ptr);
+  Free(v_block_ptr);
+#endif
+}
+
+// Gate semantics of the MR's backend-selection helpers: IsUsingFA3() must be false on
+// architectures that cannot execute FA3 (the arch check comes first), and
+// IsMlaAttentionAvailable() must agree with whether a backend would actually serve MLA.
+TEST_F(LayerTest, FaBackendSelectionGateTest) {
+#ifndef ENABLE_CUDA
+  GTEST_SKIP();
+#else
+  const int cc = GetCurrentDeviceSmVersion();
+  if (!FlashAttentionBackend::IsFa3ArchSupported(cc)) {
+    EXPECT_FALSE(IsUsingFA3()) << "IsUsingFA3 must be false when the arch cannot run FA3";
+  }
+  // IsMlaAttentionAvailable() semantics (flash_attn_cpp_wrapper.cpp):
+  //   [90,100)         FA3-executable: availability tracks FA3 dispatch (pre-MR gate was IsUsingFA3)
+  //   [80,90) U [100,120)  FA2/vLLM serve varlen on these cc, neither serves MLA
+  //   >=120            FA4 fallback
+  if (cc >= 120) {
+    EXPECT_EQ(IsMlaAttentionAvailable(), PythonFa4Importable())
+        << "cc>=120 MLA availability must track FA4 importability";
+  } else if (cc >= 100) {
+    EXPECT_FALSE(IsMlaAttentionAvailable()) << "MLA cannot be served by FA2/vLLM on cc in [100,120)";
+  } else if (cc >= 90) {
+    EXPECT_EQ(IsMlaAttentionAvailable(), IsUsingFA3())
+        << "MLA availability on cc in [90,100) must track whether FA3 is dispatched";
+  } else if (cc >= 80) {
+    EXPECT_FALSE(IsMlaAttentionAvailable()) << "MLA cannot be served by FA2/vLLM on cc in [80,90)";
+  }
+#endif
+}
+
+#endif  // ENABLE_CUDA
 
 }  // namespace ksana_llm

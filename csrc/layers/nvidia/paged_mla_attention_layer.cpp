@@ -109,6 +109,14 @@ Status PagedMlaAttentionLayer::Init(const std::vector<std::any>& parameters, con
                                     std::shared_ptr<Context> context, int rank) {
   AttentionLayer::Init(parameters, runtime_config, context, rank);
 
+  // FlashMLA is SM90a-only; other archs compile empty bodies. Fail at init, not per-token.
+  if (!llm_kernels::nvidia::IsFlashMlaSupported()) {
+    KLLM_THROW(
+        "MLA paged decode requires the FlashMLA kernels, which are only built for SM90a (Hopper). This build does not "
+        "contain them, so running an MLA model (e.g. DeepSeek-V2/V3) on this GPU would silently produce garbage "
+        "output. This is not a configuration error -- the kernels do not exist for this architecture.");
+  }
+
   // index 25 is max_batch_size in PagedMlaAttention, disgusting code, be careful.
   const size_t max_batch_size = std::any_cast<const size_t>(parameters[25]);
   SetMlaMetadataKernelAttribute(max_batch_size, context->device->GetPrimaryComputeStream().Get());

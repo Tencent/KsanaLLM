@@ -47,6 +47,8 @@ using namespace llm_kernels::utils;
 
 inline constexpr int kMinNumHeads = 64;
 
+bool IsFlashSparseMlaSupported() { return true; }
+
 int GetNumSmParts(int num_heads_q, int seqlen_q) {
   return Decode_Sm90_Impl{}.get_meta(std::max(kMinNumHeads, num_heads_q), seqlen_q).num_sm_parts;
 }
@@ -392,6 +394,9 @@ INVOKE_FLASH_SPARSE_MLA_WITH_KVCACHE(__nv_bfloat16, uint8_t, llm_kernels::utils:
 #else
 namespace llm_kernels {
 namespace nvidia {
+
+// Empty no-ops; callers must check IsFlashSparseMlaSupported().
+bool IsFlashSparseMlaSupported() { return false; }
 
 int GetNumSmParts(int num_heads_q, int seqlen_q) { return 0; }
 

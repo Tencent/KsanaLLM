@@ -33,8 +33,13 @@ Status BlockwiseMatMulLayer::Init(const std::vector<std::any>& parameters, const
                        fmt::format("max_m {} is not aligned to {}, please set it to a multiple of {}", max_m_,
                                    kAlignSize_, kAlignSize_));
 
-  // currently, DeepGEMM only support bfloat16
-  deepgemm_enabled_ = ((inter_data_type_ == DataType::TYPE_BF16) && std::getenv("DISABLE_DEEPGEMM") == nullptr);
+  // currently, DeepGEMM only support bfloat16, and its kernels are compiled only for SM90/90a with
+  // CUDA >= 12.8 (ENABLE_DEEPGEMM=1, see gemm/deepgemm/CMakeLists.txt). On any other build
+  // DeepGEMMWrapper's constructor throws, so keep deepgemm disabled and let Preprocess/Forward fall
+  // back to the Cutlass blockwise FP8 path.
+  constexpr bool kDeepGemmCompiled = (ENABLE_DEEPGEMM != 0);
+  deepgemm_enabled_ = kDeepGemmCompiled && (inter_data_type_ == DataType::TYPE_BF16) &&
+                      std::getenv("DISABLE_DEEPGEMM") == nullptr;
   if (deepgemm_enabled_) {
     trtllm_deepgemm_wrapper_ = std::make_shared<llm_kernels::nvidia::DeepGEMMWrapper>(rank);
     bridge_deepgemm_wrapper_ = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();

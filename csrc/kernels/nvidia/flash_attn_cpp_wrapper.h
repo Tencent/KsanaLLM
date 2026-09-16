@@ -379,8 +379,14 @@ struct MhaFwdKVCacheParams {
 std::vector<at::Tensor> InvokeMhaVarlenFwd(MhaVarlenFwdParams& params);
 void InvokeMhaFwdKvcCache(MhaFwdKVCacheParams& params);
 
-// Helper function to check if FA3 is actually being used
+// Helper function to check if FA3 is actually being used.
+// Means "FA3 will actually be dispatched" (includes the architecture check), not "FA3 is selected
+// in the config".
 bool IsUsingFA3();
+
+// Helper function to check if some backend can serve MLA attention (non-paged varlen).
+// FA3 (Hopper) and FA4 (SM120 fallback) serve it; FA2/vLLM do not.
+bool IsMlaAttentionAvailable();
 
 // Helper function to check if hpc-ops attention is selected by the user.
 bool IsUsingHpcAttention();

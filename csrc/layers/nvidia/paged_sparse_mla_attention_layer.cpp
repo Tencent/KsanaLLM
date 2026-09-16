@@ -16,6 +16,15 @@ namespace ksana_llm {
 
 Status PagedSparseMlaAttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                           std::shared_ptr<Context> context, int rank) {
+  // Same SM90a-only gate as PagedMlaAttentionLayer::Init.
+  if (!llm_kernels::nvidia::IsFlashSparseMlaSupported()) {
+    KLLM_THROW(
+        "Sparse MLA (DSA) paged decode requires the sparse FlashMLA kernels, which are only built for SM90a (Hopper). "
+        "This build does not contain them, so running a DSA model (e.g. DeepSeek-V3.2 / DeepSeek-V4 / GLM-MoE-DSA) on "
+        "this GPU would silently produce garbage output. This is not a configuration error -- the kernels do not exist "
+        "for this architecture.");
+  }
+
   return AttentionLayer::Init(parameters, runtime_config, context, rank);
 }
 

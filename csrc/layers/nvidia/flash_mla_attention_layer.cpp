@@ -208,8 +208,8 @@ void MlaAttenVarlenAbsorb(void* output_buffer, void* q_nope_rope_ptr, void* k_pe
   const auto output_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<SCALAR_T>());
   auto input_options = output_options;
 
-  // Only use FP8 inference for FA3
-  // FA3 is only applicable to Hopper architecture, so it is unnecessary to check the compute capability
+  // FP8 descale is FA3-only; FA4 takes none.
+  // TODO(zezhao): SM120 + fp8 KV cache still hands fp8 tensors to FA4; init should reject, or FA4 needs fp8.
   c10::optional<at::Tensor> k_descale = c10::nullopt;
   c10::optional<at::Tensor> v_descale = c10::nullopt;
   if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
@@ -318,8 +318,12 @@ Status FlashMlaAttentionLayer::Init(const std::vector<std::any>& parameters, con
 #ifndef ENABLE_FLASH_ATTN_WITH_CACHE
   KLLM_THROW("MLA Only support ENABLE_FLASH_ATTN_WITH_CACHE.");
 #endif
-  if (!IsUsingFA3()) {
-    KLLM_THROW("MLA只支持FA3，请在配置中启用FlashAttention 3");
+  // MLA takes the non-paged varlen path (block_table is always nullopt below). FA3 and FA4 serve it,
+  // FA2/vLLM do not, so the gate is by capability rather than by a specific implementation.
+  if (!IsMlaAttentionAvailable()) {
+    KLLM_THROW(
+        "MLA requires FlashAttention 3 (Hopper) or FlashAttention 4 (SM120 fallback): enable "
+        "FlashAttention 3 in the configuration, or install flash-attn-4.");
   }
   max_step_token_num_ = runtime_config.max_step_token_num;
   max_chunked_kv_tokens_ = runtime_config.max_chunked_kv_tokens;
