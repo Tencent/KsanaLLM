@@ -16,6 +16,13 @@
 
 namespace ksana_llm {
 
+// Split-fuse 续块：kContext 且已有 KV（对齐 Batch waiting 里 !kv.empty()）。
+// decode 不当续块：IsRequestAcceptable 与 decode 共用，decode 必须占一次名额。
+// 须在 AllocateRequestBlocks 之前求值，alloc 会填 kv_cache_blocks。
+inline bool IsEdsSplitFuseSlotHolder(const InferRequest& req) {
+  return req.infer_stage == InferStage::kContext && !req.kv_cache_blocks.empty();
+}
+
 // 当前 DP 分组内计划进行的调度操作，主要是正常forward之外的调度操作。
 struct DpScheduleOpsInPlan {
   std::unordered_set<int64_t> stop_req_ids;
@@ -87,8 +94,14 @@ struct DpBatch {
   size_t running_step_token_num = 0;
   // 本 step 累计 logits 数。
   size_t running_step_logits_num = 0;
-  // 请求加入 batch 时记录的 {token, logits} 贡献。
-  std::unordered_map<int64_t, std::pair<size_t, size_t>> req_id_to_contribution;
+  // 请求加入 batch 时记录的贡献，供 RemoveRunningReq 原样回退。
+  struct ReqContribution {
+    size_t tokens = 0;
+    size_t logits = 0;
+    // 加入时是否占了一次 max_batch_size 名额。回退时 kv 已非空，不能重新判定。
+    bool consumed_slot = false;
+  };
+  std::unordered_map<int64_t, ReqContribution> req_id_to_contribution;
 
   // Reset planning state for reuse.
   void Reset() {
@@ -104,7 +117,7 @@ struct DpBatch {
  private:
   // Add a request into running_reqs and mark it as planning task.
   // This helper is only called by PlanningBatch to keep two-level counters consistent.
-  void AddRunningReq(const std::shared_ptr<InferRequest>& req) {
+  void AddRunningReq(const std::shared_ptr<InferRequest>& req, bool consume_slot) {
     KLLM_CHECK(req != nullptr);
     KLLM_CHECK(!IsInBatch(req->req_id));
     // Charge the tokens this step actually forwards.
@@ -112,7 +125,7 @@ struct DpBatch {
     const size_t added_logits = req->GetPlanningSamplingTokenNum();
     running_step_token_num += added_tokens;
     running_step_logits_num += added_logits;
-    req_id_to_contribution[req->req_id] = {added_tokens, added_logits};
+    req_id_to_contribution[req->req_id] = {added_tokens, added_logits, consume_slot};
     req->SetPlanningTask();
     running_reqs.emplace(req->req_id, req);
   }
@@ -128,6 +141,9 @@ struct PlanningBatch {
   size_t running_req_num = 0;
   size_t running_step_token_num = 0;
   size_t running_step_logits_num = 0;
+  // 对齐 Batch step_batch_size：Schedule 开头计入 waiting 续块，之后每个新占名额的请求 +1。
+  // 上限 max_batch_size。
+  size_t slot_occupancy_num = 0;
 
   // 由 ModelPerfBackend::Schedule 置为 true；TryBuildAndLaunchScheduleResult 据此
   // 在 ScheduleOutput 中设置 enable_profile_metrics，通知 Executor 采集 ProfileMetrics。
@@ -140,6 +156,7 @@ struct PlanningBatch {
     running_req_num = 0;
     running_step_token_num = 0;
     running_step_logits_num = 0;
+    slot_occupancy_num = 0;
     enable_profile_metrics = false;
     model_perf_capture_start = false;
     model_perf_capture_stop = false;
@@ -149,7 +166,10 @@ struct PlanningBatch {
   }
 
   // Add one running request into target dp batch and aggregate workload counters.
-  void AddRunningReq(size_t dp_idx, const std::shared_ptr<InferRequest>& req) {
+  // consume_slot：是否占用一次 max_batch_size 名额（对齐 Batch 在 !holds_batch_slot 时
+  // Increase）。须由调用方在 AllocateRequestBlocks 之前传入；此处 kv 已被 alloc 填满，
+  // 不能再判。默认 true：漏传只会少准入。
+  void AddRunningReq(size_t dp_idx, const std::shared_ptr<InferRequest>& req, bool consume_slot = true) {
     KLLM_CHECK(dp_idx < dp_batches.size());
     KLLM_CHECK(req != nullptr);
     KLLM_CHECK(!dp_batches[dp_idx].IsInBatch(req->req_id));
@@ -157,7 +177,10 @@ struct PlanningBatch {
     // Charge the tokens this step actually forwards.
     running_step_token_num += req->GetPlanningQueryLen();
     running_step_logits_num += req->GetPlanningSamplingTokenNum();
-    dp_batches[dp_idx].AddRunningReq(req);
+    if (consume_slot) {
+      ++slot_occupancy_num;
+    }
+    dp_batches[dp_idx].AddRunningReq(req, consume_slot);
   }
 
   // Remove request from target dp batch if exists and update aggregated counters.
@@ -182,8 +205,8 @@ struct PlanningBatch {
     // 3603 + 128003 > max_step_token_num = 131072.
     auto contrib_it = dp_batch.req_id_to_contribution.find(req_id);
     if (contrib_it != dp_batch.req_id_to_contribution.end()) {
-      const size_t tok = contrib_it->second.first;
-      const size_t lgt = contrib_it->second.second;
+      const size_t tok = contrib_it->second.tokens;
+      const size_t lgt = contrib_it->second.logits;
       KLLM_CHECK(dp_batch.running_step_token_num >= tok);
       KLLM_CHECK(dp_batch.running_step_logits_num >= lgt);
       KLLM_CHECK(running_step_token_num >= tok);
@@ -192,6 +215,12 @@ struct PlanningBatch {
       dp_batch.running_step_logits_num -= lgt;
       running_step_token_num -= tok;
       running_step_logits_num -= lgt;
+      // 与 token/logits 一样按加入时的记录回退。Schedule 开头计入的续块没有
+      // contribution，不会被减掉。
+      if (contrib_it->second.consumed_slot) {
+        KLLM_CHECK(slot_occupancy_num > 0);
+        --slot_occupancy_num;
+      }
       dp_batch.req_id_to_contribution.erase(contrib_it);
     }
     // 从 batch 中移除时必须清理 planning_task_，否则该请求被放回队列后，

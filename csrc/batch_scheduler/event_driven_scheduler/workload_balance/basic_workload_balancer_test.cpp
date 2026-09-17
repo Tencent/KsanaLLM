@@ -44,11 +44,19 @@ class BasicWorkloadBalancerTest : public testing::Test {
     return infer_req;
   }
 
+  std::shared_ptr<InferRequest> CreateSplitFuseContinuation(int64_t req_id) {
+    auto infer_req = CreateInferRequest(req_id, /*planning_query_len=*/1, /*sampling_token_num=*/1);
+    infer_req->infer_stage = InferStage::kContext;
+    infer_req->kv_cache_blocks.push_back(1);
+    return infer_req;
+  }
+
  private:
   std::vector<std::shared_ptr<KsanaPythonInput>> input_holders_;
   std::vector<std::shared_ptr<Request>> request_holders_;
 };
 
+// S6: default holding=0; two first chunks fill GPU (and occupancy) cap, third rejected.
 TEST_F(BasicWorkloadBalancerTest, SingleDpBatchAssembleRespectsBatchLimits) {
   BasicWorkloadBalancer balancer(/*dp_num=*/1, /*max_batch_size=*/2, /*max_decode_tokens_per_req=*/4,
                                  /*max_step_token_num=*/10);
@@ -303,9 +311,9 @@ TEST_F(BasicWorkloadBalancerTest, MultiDpRejectWhenGlobalRunningReqNumReachedMax
                                             /*per_dp_step_token_num=*/2));
 }
 
-// 单请求豁免: per-dp quota 只在 dp 本步已有请求时限制(防多请求竞争吃光预算)。dp 空时单个大请求
-// (seq > per-dp quota)应被豁免, 只受全局 max_step_token_num 约束 —— 否则 seq > max_step/dp 的
-// 请求被死拒, 在 EDS 下触发 recompute 活锁(standalone 永久死锁)。
+// 单请求豁免: per-dp quota 只约束「本条装得下却被挤掉」。dp 空，或本条原子块已超过限额时，
+// 只受全局 max_step_token_num 约束 —— 否则 seq > max_step/dp 的请求被死拒，路上有 decode 时
+// split-fuse chunk 进不去，EDS 触发 recompute 活锁(standalone 永久死锁)。
 TEST_F(BasicWorkloadBalancerTest, SingleRequestExemptFromPerDpQuotaWhenDpEmpty) {
   BasicWorkloadBalancer balancer(/*dp_num=*/8, /*max_batch_size=*/8, /*max_decode_tokens_per_req=*/4,
                                  /*max_step_token_num=*/65536);
@@ -321,13 +329,245 @@ TEST_F(BasicWorkloadBalancerTest, SingleRequestExemptFromPerDpQuotaWhenDpEmpty) 
   EXPECT_TRUE(balancer.IsRequestAcceptable(big_req, batch_empty, quota, /*seq_token_num=*/9000,
                                            /*per_dp_step_token_num=*/9000));
 
-  // dp 非空: per-dp quota 生效, dp0 已有 1 token, 1 + 9000 > 8192 → 拒绝(避免挤占同 dp 其它请求)。
+  // dp 非空但本条 9000 已超过限额: 跳过 per-DP, 1 + 9000 < 65536 → 接受。
   PlanningBatch batch_busy;
   batch_busy.dp_batches.resize(8);
   auto occupant = CreateInferRequest(/*req_id=*/4002, /*planning_query_len=*/1, /*sampling_token_num=*/1);
   batch_busy.AddRunningReq(/*dp_idx=*/0, occupant);
-  EXPECT_FALSE(balancer.IsRequestAcceptable(big_req, batch_busy, quota, /*seq_token_num=*/9000,
-                                            /*per_dp_step_token_num=*/9000));
+  EXPECT_TRUE(balancer.IsRequestAcceptable(big_req, batch_busy, quota, /*seq_token_num=*/9000,
+                                           /*per_dp_step_token_num=*/9000));
+}
+
+// (a)(b): 非空 DP 上 8192 原子块放行；同 DP 第二条 8192 由全局门拒绝。
+TEST_F(BasicWorkloadBalancerTest, OversizedChunkAdmittedOnBusyDpUntilGlobalBudgetExhausted) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/2, /*max_batch_size=*/8, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/12288);
+  WorkloadQuota quota{/*dp_idx=*/0, /*step_token_limit=*/6144};
+
+  auto occupant = CreateInferRequest(/*req_id=*/5001, /*planning_query_len=*/330, /*sampling_token_num=*/1);
+  auto first_chunk = CreateInferRequest(/*req_id=*/5002, /*planning_query_len=*/8192, /*sampling_token_num=*/1);
+  auto second_chunk = CreateInferRequest(/*req_id=*/5003, /*planning_query_len=*/8192, /*sampling_token_num=*/1);
+
+  PlanningBatch batch;
+  batch.dp_batches.resize(2);
+  batch.AddRunningReq(/*dp_idx=*/0, occupant);
+
+  EXPECT_TRUE(balancer.IsRequestAcceptable(first_chunk, batch, quota, /*seq_token_num=*/8192,
+                                           /*per_dp_step_token_num=*/8192));
+  batch.AddRunningReq(/*dp_idx=*/0, first_chunk);
+
+  // 跳过 per-DP（8192 > 6144），全局 330+8192+8192 > 12288 → 拒绝。
+  EXPECT_FALSE(balancer.IsRequestAcceptable(second_chunk, batch, quota, /*seq_token_num=*/8192,
+                                            /*per_dp_step_token_num=*/8192));
+}
+
+// 先扫先得：两 DP 都有 decode 后，先准入的 DP 吃下 8k，另一 DP 的 8k 被全局门拒绝。
+TEST_F(BasicWorkloadBalancerTest, OversizedChunkFirstScanWinsAcrossDp) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/2, /*max_batch_size=*/8, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/12288);
+  WorkloadQuota quota_dp0{/*dp_idx=*/0, /*step_token_limit=*/6144};
+  WorkloadQuota quota_dp1{/*dp_idx=*/1, /*step_token_limit=*/6144};
+
+  auto occ0 = CreateInferRequest(/*req_id=*/5101, /*planning_query_len=*/330, /*sampling_token_num=*/1);
+  auto occ1 = CreateInferRequest(/*req_id=*/5102, /*planning_query_len=*/330, /*sampling_token_num=*/1);
+  auto chunk0 = CreateInferRequest(/*req_id=*/5103, /*planning_query_len=*/8192, /*sampling_token_num=*/1);
+  auto chunk1 = CreateInferRequest(/*req_id=*/5104, /*planning_query_len=*/8192, /*sampling_token_num=*/1);
+
+  PlanningBatch batch;
+  batch.dp_batches.resize(2);
+  batch.AddRunningReq(/*dp_idx=*/0, occ0);
+  batch.AddRunningReq(/*dp_idx=*/1, occ1);
+
+  EXPECT_TRUE(balancer.IsRequestAcceptable(chunk0, batch, quota_dp0, /*seq_token_num=*/8192,
+                                           /*per_dp_step_token_num=*/8192));
+  batch.AddRunningReq(/*dp_idx=*/0, chunk0);
+
+  EXPECT_FALSE(balancer.IsRequestAcceptable(chunk1, batch, quota_dp1, /*seq_token_num=*/8192,
+                                            /*per_dp_step_token_num=*/8192));
+}
+
+// (c) 未超限短请求仍走 per-DP：4000 + 3000 > 6144 且 3000 <= 6144 → 拒绝。
+TEST_F(BasicWorkloadBalancerTest, ShortRequestStillRejectedByPerDpPackingQuota) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/2, /*max_batch_size=*/8, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/12288);
+  WorkloadQuota quota{/*dp_idx=*/0, /*step_token_limit=*/6144};
+
+  auto occupant = CreateInferRequest(/*req_id=*/5201, /*planning_query_len=*/4000, /*sampling_token_num=*/1);
+  auto short_req = CreateInferRequest(/*req_id=*/5202, /*planning_query_len=*/3000, /*sampling_token_num=*/1);
+
+  PlanningBatch batch;
+  batch.dp_batches.resize(2);
+  batch.AddRunningReq(/*dp_idx=*/0, occupant);
+
+  EXPECT_FALSE(balancer.IsRequestAcceptable(short_req, batch, quota, /*seq_token_num=*/3000,
+                                            /*per_dp_step_token_num=*/3000));
+}
+
+// S1: waiting 续块已把 max_batch_size 占满后, decode 仍要占名额 → 拒。GetRunningReqNum() 仍是 0。
+TEST_F(BasicWorkloadBalancerTest, DecodeRejectedWhenSlotOccupancyFull) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/1, /*max_batch_size=*/2, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/100);
+  auto decode_req = CreateInferRequest(/*req_id=*/6001, /*planning_query_len=*/1, /*sampling_token_num=*/1);
+  decode_req->infer_stage = InferStage::kDecode;
+
+  PlanningBatch batch;
+  batch.dp_batches.resize(1);
+  batch.slot_occupancy_num = 2;
+  WorkloadQuota quota{/*dp_idx=*/0, /*step_token_limit=*/100};
+
+  EXPECT_EQ(batch.GetRunningReqNum(), 0u);
+  EXPECT_FALSE(balancer.IsRequestAcceptable(decode_req, batch, quota, /*seq_token_num=*/1,
+                                            /*per_dp_step_token_num=*/1));
+}
+
+// S1b: 名额满时新 prefill（alloc 前 kv 空）同样被拒。
+TEST_F(BasicWorkloadBalancerTest, NewPrefillRejectedWhenSlotOccupancyFull) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/1, /*max_batch_size=*/2, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/100);
+  auto new_prefill = CreateInferRequest(/*req_id=*/6011, /*planning_query_len=*/1, /*sampling_token_num=*/1);
+
+  PlanningBatch batch;
+  batch.dp_batches.resize(1);
+  batch.slot_occupancy_num = 2;
+  WorkloadQuota quota{/*dp_idx=*/0, /*step_token_limit=*/100};
+
+  EXPECT_TRUE(new_prefill->kv_cache_blocks.empty());
+  EXPECT_EQ(batch.GetRunningReqNum(), 0u);
+  EXPECT_FALSE(balancer.IsRequestAcceptable(new_prefill, batch, quota, /*seq_token_num=*/1,
+                                            /*per_dp_step_token_num=*/1));
+}
+
+// S2: 续块名额已计入 slot_occupancy_num，满时仍可进，且不占第二次。
+TEST_F(BasicWorkloadBalancerTest, SplitFuseContinuationSkipsSlotOccupancy) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/1, /*max_batch_size=*/2, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/100);
+  auto continuation = CreateSplitFuseContinuation(/*req_id=*/6002);
+
+  PlanningBatch batch;
+  batch.dp_batches.resize(1);
+  batch.slot_occupancy_num = 2;
+  WorkloadQuota quota{/*dp_idx=*/0, /*step_token_limit=*/100};
+
+  EXPECT_TRUE(IsEdsSplitFuseSlotHolder(*continuation));
+  EXPECT_TRUE(balancer.IsRequestAcceptable(continuation, batch, quota, /*seq_token_num=*/1,
+                                           /*per_dp_step_token_num=*/1));
+  batch.AddRunningReq(/*dp_idx=*/0, continuation, /*consume_slot=*/false);
+  EXPECT_EQ(batch.slot_occupancy_num, 2u);
+  EXPECT_EQ(batch.GetRunningReqNum(), 1u);
+}
+
+// S3: 首块 (alloc 前 kv 空) 占一个名额。
+TEST_F(BasicWorkloadBalancerTest, FirstPrefillChunkConsumesSlotOccupancy) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/1, /*max_batch_size=*/2, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/100);
+  auto first_chunk = CreateInferRequest(/*req_id=*/6003, /*planning_query_len=*/1, /*sampling_token_num=*/1);
+
+  PlanningBatch batch;
+  batch.dp_batches.resize(1);
+  WorkloadQuota quota{/*dp_idx=*/0, /*step_token_limit=*/100};
+
+  EXPECT_FALSE(IsEdsSplitFuseSlotHolder(*first_chunk));
+  EXPECT_TRUE(balancer.IsRequestAcceptable(first_chunk, batch, quota, /*seq_token_num=*/1,
+                                           /*per_dp_step_token_num=*/1));
+  const bool consume_slot = !IsEdsSplitFuseSlotHolder(*first_chunk);
+  batch.AddRunningReq(/*dp_idx=*/0, first_chunk, consume_slot);
+  EXPECT_EQ(batch.slot_occupancy_num, 1u);
+}
+
+// S3b: AllocateRequestBlocks 会填 kv_cache_blocks，之后新 prefill 看起来就是续块。
+// consume_slot 必须在 alloc 之前求值，否则新 req_id 不占名额。
+TEST_F(BasicWorkloadBalancerTest, NewPrefillStillConsumesSlotAfterBlocksAllocated) {
+  auto new_prefill = CreateInferRequest(/*req_id=*/6012, /*planning_query_len=*/1, /*sampling_token_num=*/1);
+
+  // alloc 前判定: 空 kv → 占名额。
+  const bool consume_slot = !IsEdsSplitFuseSlotHolder(*new_prefill);
+  EXPECT_TRUE(consume_slot);
+
+  // 模拟 AllocateRequestBlocks 写回 block id, 此后就地判定会误判成 holder。
+  new_prefill->kv_cache_blocks.push_back(1);
+  EXPECT_TRUE(IsEdsSplitFuseSlotHolder(*new_prefill));
+
+  PlanningBatch batch;
+  batch.dp_batches.resize(1);
+  batch.AddRunningReq(/*dp_idx=*/0, new_prefill, consume_slot);
+  EXPECT_EQ(batch.slot_occupancy_num, 1u);
+}
+
+// S4: GPU 单步人数上限对 holder 仍然生效。
+TEST_F(BasicWorkloadBalancerTest, SplitFuseHolderStillRejectedWhenGpuBatchFull) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/1, /*max_batch_size=*/2, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/100);
+  auto holder0 = CreateSplitFuseContinuation(/*req_id=*/6004);
+  auto holder1 = CreateSplitFuseContinuation(/*req_id=*/6005);
+  auto holder2 = CreateSplitFuseContinuation(/*req_id=*/6006);
+
+  PlanningBatch batch;
+  batch.dp_batches.resize(1);
+  WorkloadQuota quota{/*dp_idx=*/0, /*step_token_limit=*/100};
+  batch.AddRunningReq(/*dp_idx=*/0, holder0, /*consume_slot=*/false);
+  batch.AddRunningReq(/*dp_idx=*/0, holder1, /*consume_slot=*/false);
+  EXPECT_EQ(batch.GetRunningReqNum(), 2u);
+  EXPECT_EQ(batch.slot_occupancy_num, 0u);
+  EXPECT_FALSE(balancer.IsRequestAcceptable(holder2, batch, quota, /*seq_token_num=*/1,
+                                            /*per_dp_step_token_num=*/1));
+}
+
+// S4b: 两个 decode 占满 max_batch_size，第三个被拒。
+TEST_F(BasicWorkloadBalancerTest, DecodeFillsSlotOccupancyThenRejectsThird) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/1, /*max_batch_size=*/2, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/100);
+  PlanningBatch batch;
+  batch.dp_batches.resize(1);
+  WorkloadQuota quota{/*dp_idx=*/0, /*step_token_limit=*/100};
+
+  for (int64_t i = 0; i < 2; ++i) {
+    auto decode_req = CreateInferRequest(/*req_id=*/6020 + i, /*planning_query_len=*/1, /*sampling_token_num=*/1);
+    decode_req->infer_stage = InferStage::kDecode;
+    ASSERT_TRUE(balancer.IsRequestAcceptable(decode_req, batch, quota, /*seq_token_num=*/1,
+                                             /*per_dp_step_token_num=*/1));
+    batch.AddRunningReq(/*dp_idx=*/0, decode_req, /*consume_slot=*/true);
+  }
+  EXPECT_EQ(batch.slot_occupancy_num, 2u);
+
+  auto third = CreateInferRequest(/*req_id=*/6022, /*planning_query_len=*/1, /*sampling_token_num=*/1);
+  third->infer_stage = InferStage::kDecode;
+  EXPECT_FALSE(
+      balancer.IsRequestAcceptable(third, batch, quota, /*seq_token_num=*/1, /*per_dp_step_token_num=*/1));
+}
+
+// S4c: stop/recompute 把人拿出 batch 后名额要还回去, 否则同一步重试会少进请求。
+TEST_F(BasicWorkloadBalancerTest, RemoveRunningReqReleasesSlotOccupancy) {
+  PlanningBatch batch;
+  batch.dp_batches.resize(1);
+
+  auto consumer = CreateInferRequest(/*req_id=*/6030, /*planning_query_len=*/1, /*sampling_token_num=*/1);
+  auto holder = CreateSplitFuseContinuation(/*req_id=*/6031);
+  batch.slot_occupancy_num = 1;  // waiting 续块已占一次名额
+  batch.AddRunningReq(/*dp_idx=*/0, holder, /*consume_slot=*/false);
+  batch.AddRunningReq(/*dp_idx=*/0, consumer, /*consume_slot=*/true);
+  EXPECT_EQ(batch.slot_occupancy_num, 2u);
+
+  EXPECT_TRUE(batch.RemoveRunningReq(/*dp_idx=*/0, consumer->req_id));
+  EXPECT_EQ(batch.slot_occupancy_num, 1u);
+
+  // 续块加入时 consume_slot=false，移除不得减掉 Schedule 开头计入的名额。
+  EXPECT_TRUE(batch.RemoveRunningReq(/*dp_idx=*/0, holder->req_id));
+  EXPECT_EQ(batch.slot_occupancy_num, 1u);
+}
+
+// S5: continuation = kContext + nonempty kv (Batch waiting); decode with kv is not a holder.
+TEST_F(BasicWorkloadBalancerTest, SlotHolderIsPrefillWithKvNotDecode) {
+  auto continuation = CreateSplitFuseContinuation(/*req_id=*/6007);
+  EXPECT_TRUE(IsEdsSplitFuseSlotHolder(*continuation));
+
+  auto decode_with_kv = CreateInferRequest(/*req_id=*/6008, /*planning_query_len=*/1, /*sampling_token_num=*/1);
+  decode_with_kv->infer_stage = InferStage::kDecode;
+  decode_with_kv->kv_cache_blocks.push_back(1);
+  EXPECT_FALSE(IsEdsSplitFuseSlotHolder(*decode_with_kv));
+
+  auto first_chunk = CreateInferRequest(/*req_id=*/6009, /*planning_query_len=*/1, /*sampling_token_num=*/1);
+  EXPECT_TRUE(first_chunk->kv_cache_blocks.empty());
+  EXPECT_FALSE(IsEdsSplitFuseSlotHolder(*first_chunk));
 }
 
 }  // namespace

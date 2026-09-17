@@ -37,7 +37,9 @@ class WorkloadBalancerInterface {
   // seq_token_num: tokens counted against the GLOBAL max_step_token_num (kernel/显存 单步上限).
   //   prefill = 整条 seq (含命中 prefix, MLA prefix_kv_buffer); decode = per-step query.
   // per_dp_step_token_num: tokens counted against the per-dp quota (调度公平). prefill = req_step
-  //   (本步新算 token); decode = per-step query. per-dp quota 仅在 dp 本步已有请求时生效。
+  //   (本步新算 token); decode = per-step query. per-dp quota 仅在 dp 本步已有请求时生效，
+  //   且只约束「本条装得下却被挤掉」的请求；若 per_dp_step_token_num 本身已超过限额
+  //   （单条原子块），跳过 per-DP，只受全局 max_step_token_num 约束。
   virtual bool IsRequestAcceptable(const InferRequestPtr& req, const PlanningBatch& batch,
                                    const WorkloadQuota& workload_quota, size_t seq_token_num,
                                    size_t per_dp_step_token_num) const = 0;

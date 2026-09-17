@@ -186,20 +186,31 @@ bool BasicWorkloadBalancer::IsRequestAcceptable(const InferRequestPtr& req, cons
   if (batch.GetRunningReqNum() >= max_batch_size_) {
     return false;
   }
+  // 对齐 Batch holds_batch_slot。GetRunningReqNum 只计本步 forward 人数，split-fuse 续块
+  // 退回 waiting 后归零，但 compressor 槽按 req_id 生命周期占用。续块名额已计入
+  // slot_occupancy_num，本次不占新名额；decode / 新 prefill 要占。
+  // 本函数在 AllocateRequestBlocks 之前调用，新 prefill 的 kv 仍为空。
+  if (!IsEdsSplitFuseSlotHolder(*req) && batch.slot_occupancy_num >= max_batch_size_) {
+    return false;
+  }
   if (dp_batch.running_step_logits_num + req->sampling_token_num > dp_max_logits_num_) {
     return false;
   }
   // per-dp quota 是 round-1/round-2 的公平分配 (max_step_token_num/dp), 用来防止 head dp 在多请求
   // 竞争时吃光全局预算 —— 它约束的是"多个请求挤一个 dp 时各自的份额", 不该约束"单个请求能多大"。
-  // 因此仅在该 dp 本步已有请求 (running_step_token_num > 0) 时才用它限制新请求; 当 dp 空时, 这个
-  // 请求会单独成批, 只受下面的全局 max_step_token_num (kernel/显存单步上限) 约束。否则 seq >
-  // max_step_token_num/dp 的单个大请求会被 per-dp quota 死拒 → backend recompute 活锁
+  // 因此仅在该 dp 本步已有请求 (running_step_token_num > 0) 且本条自身装得下
+  // (per_dp_step_token_num <= step_token_limit) 时才用它限制新请求。
+  // 当 dp 空，或本条原子块已经超过限额时，跳过 per-DP，只受下面的全局 max_step_token_num
+  // (kernel/显存单步上限) 约束。否则 seq > max_step_token_num/dp 的单个大请求会被 per-dp quota
+  // 死拒 → 路上已有 decode 时 split-fuse chunk 进不去，backend recompute 活锁
   // (standalone 无逃逸口直接死锁)。DEFAULT(ContinuousBatching) 调度器用全局共享预算 + ticktok
-  // 轮转, 单请求本就只受全局上限; 这里让 EDS 在"单请求成批"场景与之对齐。
+  // 轮转, 单请求本就只受全局上限; 这里让 EDS 在"单条原子块"场景与之对齐。
   if (dp_batch.running_step_token_num > 0 &&
-      dp_batch.running_step_token_num + per_dp_step_token_num > step_token_limit) {
+      dp_batch.running_step_token_num + per_dp_step_token_num > step_token_limit &&
+      per_dp_step_token_num <= step_token_limit) {
     return false;
   }
+  // per_dp_step_token_num > step_token_limit → 单条原子块超限额，跳过 per-DP，落到下面全局门
   // 全局单步 token 上限 (MLA prefix_kv_buffer 等 kernel/显存约束)。prefill 传整条 seq (含命中
   // prefix), decode 传 per-step query。单个请求 ≤ max_token_len ≤ max_step_token_num (见
   // schedule_config_parser 的重置保证), 故 dp 空时单请求成批总能通过这一关。
