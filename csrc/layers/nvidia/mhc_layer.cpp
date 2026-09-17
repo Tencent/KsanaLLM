@@ -10,7 +10,7 @@
 #include "csrc/utils/nvidia/cuda_utils.h"
 #include "kernels/nvidia/basic_kernel_wrapper.h"
 #include "kernels/nvidia/deepseek_deepgemm_wrapper.h"
-#include "kernels/nvidia/triton_wrapper.h"
+#include "kernels/nvidia/mhc_kernel_wrapper.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
@@ -41,34 +41,6 @@ size_t MhcLayer::GetMhcPreNumSplits(int token_num, int hc_hidden_dim) {
   return *(--it);
 }
 
-// PreForwardT: Down-project input before attn/mlp
-template <typename T>
-Status MhcLayer::PreForwardT(const Tensor& hidden, const Tensor& fn_w, const Tensor& scale_w, const Tensor& base_w,
-                             Tensor& out, Tensor& mix_h, Tensor& norm_buf, Tensor& h_post, Tensor& h_res) {
-  KLLM_CHECK(hidden.shape.size() == 2);
-  KLLM_CHECK(fn_w.shape.size() == 2);
-  KLLM_CHECK(hidden.shape[1] == fn_w.shape[1]);
-
-  const size_t token_num = hidden.shape[0];
-  const size_t num_splits = GetMhcPreNumSplits(token_num, hidden.shape[1]);
-  mix_h.shape = {num_splits, token_num, fn_w.shape[0]};
-  norm_buf.shape = {num_splits, token_num};
-  auto wrapper = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();
-  wrapper->Tf32HcPreNormGemm(hidden, fn_w, mix_h, norm_buf, num_splits, rank_,
-                             context_->device->GetPrimaryComputeStream().Get());
-
-  Singleton<TritonWrapper>::GetInstance()->InvokeMhcPreBigFuseKernel<T>(
-      mix_h.GetPtr<void>(), norm_buf.GetPtr<void>(), scale_w.GetPtr<void>(), base_w.GetPtr<void>(),
-      hidden.GetPtr<void>(), h_post.GetPtr<void>(), h_res.GetPtr<void>(), out.GetPtr<void>(), token_num, hidden_dim_,
-      rms_norm_eps_, hc_eps_, /*hc_sinkhorn_eps*/ hc_eps_,
-      /*hc_post_mult_value*/ 2, hc_sinkhorn_iters_, num_splits, hc_mult_,
-      context_->device->GetPrimaryComputeStream().Get());
-
-  out.shape = {token_num, hidden_dim_};
-  out.dtype = hidden.dtype;
-  return Status();
-}
-
 // PreForwardWithNormT: Down-project + fused RMSNorm
 template <typename T>
 Status MhcLayer::PreForwardWithNormT(const Tensor& hidden, const Tensor& fn_w, const Tensor& scale_w,
@@ -86,12 +58,12 @@ Status MhcLayer::PreForwardWithNormT(const Tensor& hidden, const Tensor& fn_w, c
   wrapper->Tf32HcPreNormGemm(hidden, fn_w, mix_h, norm_buf, num_splits, rank_,
                              context_->device->GetPrimaryComputeStream().Get());
 
-  Singleton<TritonWrapper>::GetInstance()->InvokeMhcPreBigFuseWithNormKernel<T>(
-      mix_h.GetPtr<void>(), norm_buf.GetPtr<void>(), scale_w.GetPtr<void>(), base_w.GetPtr<void>(),
-      hidden.GetPtr<void>(), norm_w.GetPtr<void>(), h_post.GetPtr<void>(), h_res.GetPtr<void>(), out.GetPtr<void>(),
-      token_num, hidden_dim_, rms_norm_eps_, hc_eps_, /*hc_sinkhorn_eps*/ hc_eps_,
-      /*hc_post_mult_value*/ 2, hc_sinkhorn_iters_, num_splits, hc_mult_,
-      context_->device->GetPrimaryComputeStream().Get());
+  InvokeMhcPreBigFuseWithNorm(mix_h.GetPtr<void>(), norm_buf.GetPtr<void>(), scale_w.GetPtr<void>(),
+                              base_w.GetPtr<void>(), hidden.GetPtr<void>(), norm_w.GetPtr<void>(),
+                              h_post.GetPtr<void>(), h_res.GetPtr<void>(), out.GetPtr<void>(), token_num, hidden_dim_,
+                              rms_norm_eps_, hc_eps_, /*hc_sinkhorn_eps*/ hc_eps_,
+                              /*hc_post_mult_value*/ 2, hc_sinkhorn_iters_, num_splits, hc_mult_,
+                              context_->device->GetPrimaryComputeStream().Get());
 
   out.shape = {token_num, hidden_dim_};
   out.dtype = hidden.dtype;
@@ -156,22 +128,14 @@ Status MhcLayer::FinalForwardT(const Tensor& hidden, const Tensor& fn_w, const T
     wrapper->Tf32HcPreNormGemm(hidden, fn_w, mix_h, norm_buf, num_splits, rank_,
                                context_->device->GetPrimaryComputeStream().Get());
 
-    Singleton<TritonWrapper>::GetInstance()->InvokeMhcHeadBigFuseKernel<T>(
-        mix_h.GetPtr<void>(), norm_buf.GetPtr<void>(), scale_w.GetPtr<void>(), base_w.GetPtr<void>(),
-        hidden.GetPtr<void>(), out.GetPtr<void>(), token_num, hidden_dim_, rms_norm_eps_, hc_eps_, num_splits, hc_mult_,
-        context_->device->GetPrimaryComputeStream().Get());
+    InvokeMhcHeadBigFuse(mix_h.GetPtr<void>(), norm_buf.GetPtr<void>(), scale_w.GetPtr<void>(), base_w.GetPtr<void>(),
+                         hidden.GetPtr<void>(), out.GetPtr<void>(), token_num, hidden_dim_, rms_norm_eps_, hc_eps_,
+                         num_splits, hc_mult_, context_->device->GetPrimaryComputeStream().Get());
   }
 
   out.shape = {token_num, hidden_dim_};
   out.dtype = hidden.dtype;
   return Status();
-}
-
-Status MhcLayer::ForwardPre(const Tensor* hidden, const Tensor* fn_w, const Tensor* scale_w, const Tensor* base_w,
-                            Tensor* out, Tensor* mix_h, Tensor* norm_buf, Tensor* h_post, Tensor* h_res,
-                            const LayerExecContext& exec_ctx) {
-  DISPATCH_BY_3_DTYPE(inter_data_type_, PreForwardT, *hidden, *fn_w, *scale_w, *base_w, *out, *mix_h, *norm_buf,
-                      *h_post, *h_res);
 }
 
 Status MhcLayer::ForwardPreWithNorm(const Tensor* hidden, const Tensor* fn_w, const Tensor* scale_w,
@@ -193,6 +157,91 @@ Status MhcLayer::ForwardInitial(const Tensor* hidden, Tensor* output, const Laye
 Status MhcLayer::ForwardFinal(const Tensor* hidden, const Tensor* fn_w, const Tensor* scale_w, const Tensor* base_w,
                               Tensor* out, Tensor* mix_h, Tensor* norm_buf, const LayerExecContext& exec_ctx) {
   DISPATCH_BY_3_DTYPE(inter_data_type_, FinalForwardT, *hidden, *fn_w, *scale_w, *base_w, *out, *mix_h, *norm_buf);
+}
+
+// ===================== Shifted version =====================
+
+// PreShiftForwardT: GEMM + ReduceSinkhorn into h_pre/h_post/h_res; h_pre is stored, not applied
+template <typename T>
+Status MhcLayer::PreShiftForwardT(const Tensor& hidden, const Tensor& fn_w, const Tensor& scale_w, const Tensor& base_w,
+                                  Tensor& h_pre, Tensor& h_post, Tensor& h_res, Tensor& mix_h, Tensor& norm_buf) {
+  KLLM_CHECK(hidden.shape.size() == 2);
+  KLLM_CHECK(fn_w.shape.size() == 2);
+  KLLM_CHECK(hidden.shape[1] == fn_w.shape[1]);
+
+  const size_t token_num = hidden.shape[0];
+  const size_t num_splits = GetMhcPreNumSplits(token_num, hidden.shape[1]);
+  mix_h.shape = {num_splits, token_num, fn_w.shape[0]};
+  norm_buf.shape = {num_splits, token_num};
+  auto wrapper = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();
+  wrapper->Tf32HcPreNormGemm(hidden, fn_w, mix_h, norm_buf, num_splits, rank_,
+                             context_->device->GetPrimaryComputeStream().Get());
+
+  InvokeMhcReduceSinkhorn(mix_h.GetPtr<void>(), norm_buf.GetPtr<void>(), scale_w.GetPtr<void>(), base_w.GetPtr<void>(),
+                          h_pre.GetPtr<void>(), h_post.GetPtr<void>(), h_res.GetPtr<void>(), token_num, hidden_dim_,
+                          rms_norm_eps_, hc_eps_, /*hc_sinkhorn_eps*/ hc_eps_,
+                          /*hc_post_mult_value*/ 2, hc_sinkhorn_iters_, num_splits, hc_mult_,
+                          context_->device->GetPrimaryComputeStream().Get());
+
+  h_pre.shape = {token_num, hc_mult_};
+  h_post.shape = {token_num, hc_mult_};
+  h_res.shape = {token_num, hc_mult_ * hc_mult_};
+  return Status();
+}
+
+// ApplyWithNormShiftForwardT: same collapse with the sublayer RMSNorm fused in.
+template <typename T>
+Status MhcLayer::ApplyWithNormShiftForwardT(const Tensor& residual, const Tensor& prev_pre, const Tensor& norm_w,
+                                            Tensor& out) {
+  KLLM_CHECK(residual.shape.size() == 2);
+  KLLM_CHECK(residual.shape[1] == hc_mult_ * hidden_dim_);
+  KLLM_CHECK(prev_pre.shape.size() == 2);
+  KLLM_CHECK(prev_pre.shape[0] == residual.shape[0]);
+  KLLM_CHECK(prev_pre.shape[1] == hc_mult_);
+
+  const size_t token_num = residual.shape[0];
+  InvokeMhcApplyPreWithNorm(prev_pre.GetPtr<void>(), residual.GetPtr<void>(), norm_w.GetPtr<void>(), out.GetPtr<void>(),
+                            token_num, hidden_dim_, rms_norm_eps_, hc_mult_,
+                            context_->device->GetPrimaryComputeStream().Get());
+
+  out.shape = {token_num, hidden_dim_};
+  out.dtype = residual.dtype;
+  return Status();
+}
+
+// ApplyShiftForwardT: collapse without norm, used by the shifted-scheme head.
+template <typename T>
+Status MhcLayer::ApplyShiftForwardT(const Tensor& residual, const Tensor& prev_pre, Tensor& out) {
+  KLLM_CHECK(residual.shape.size() == 2);
+  KLLM_CHECK(residual.shape[1] == hc_mult_ * hidden_dim_);
+  KLLM_CHECK(prev_pre.shape.size() == 2);
+  KLLM_CHECK(prev_pre.shape[0] == residual.shape[0]);
+  KLLM_CHECK(prev_pre.shape[1] == hc_mult_);
+
+  const size_t token_num = residual.shape[0];
+  InvokeMhcApplyPre(prev_pre.GetPtr<void>(), residual.GetPtr<void>(), out.GetPtr<void>(), token_num, hidden_dim_,
+                    hc_mult_, context_->device->GetPrimaryComputeStream().Get());
+
+  out.shape = {token_num, hidden_dim_};
+  out.dtype = residual.dtype;
+  return Status();
+}
+
+Status MhcLayer::ForwardPreShift(const Tensor* hidden, const Tensor* fn_w, const Tensor* scale_w, const Tensor* base_w,
+                                 Tensor* h_pre, Tensor* h_post, Tensor* h_res, Tensor* mix_h, Tensor* norm_buf,
+                                 const LayerExecContext& exec_ctx) {
+  DISPATCH_BY_3_DTYPE(inter_data_type_, PreShiftForwardT, *hidden, *fn_w, *scale_w, *base_w, *h_pre, *h_post, *h_res,
+                      *mix_h, *norm_buf);
+}
+
+Status MhcLayer::ForwardApplyWithNormShift(const Tensor* residual, const Tensor* prev_pre, const Tensor* norm_w,
+                                           Tensor* out, const LayerExecContext& exec_ctx) {
+  DISPATCH_BY_3_DTYPE(inter_data_type_, ApplyWithNormShiftForwardT, *residual, *prev_pre, *norm_w, *out);
+}
+
+Status MhcLayer::ForwardApplyShift(const Tensor* residual, const Tensor* prev_pre, Tensor* out,
+                                   const LayerExecContext& exec_ctx) {
+  DISPATCH_BY_3_DTYPE(inter_data_type_, ApplyShiftForwardT, *residual, *prev_pre, *out);
 }
 
 }  // namespace ksana_llm

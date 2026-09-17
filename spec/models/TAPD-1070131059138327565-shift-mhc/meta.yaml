@@ -1,0 +1,77 @@
+skill_version: "0.4.1"
+status: draft
+complexity: XL
+work_type: feature
+subdomain: models
+cross_subdomains: []
+
+source:
+  type: tapd
+  id: "1070131059138327565"
+  url: "https://tapd.woa.com/tapd_fe/70131059/story/detail/1070131059138327565"
+  workspace_id: "70131059"
+  fetch_status: degraded   # 本会话无 TAPD MCP，单据内容未拉取；澄清素材取自已合入 commit 8152d8a5
+  upload_status: pending   # sync-tapd.py 实跑失败：缺 TAPD MCP 凭证（missing-credentials），待补配置后重跑
+
+tapd_sync:
+  last_synced: null
+  action: update
+  entry_type: stories
+  entry_id: "1070131059138327565"
+  workspace_id: "70131059"
+  fields: [name, description]
+  artifact: clarification
+  skipped: missing-credentials
+
+execution_env:
+  coding:
+    agent: "opencode"
+    last_active: "2026-09-16T15:30:52+08:00"
+  container:
+    agent: ""
+    last_run: null
+
+models:
+  review: opus
+
+handoff:
+  pending: false
+  manifest: 2-handoff-manifest.json
+  produced_at: null
+  produced_by_commit: null
+  consumed_at: null
+  consumed_by_commit: null
+
+verify_attempts: 0
+max_retries: 3
+
+artifacts:
+  clarification: {produced_at: "2026-09-16T15:30:52+08:00", stale: false, revision: 1, produced_by_env: coding}
+  context-snapshot: {produced_at: "2026-09-16T15:30:52+08:00", stale: false, revision: 1, produced_by_env: coding, updated_by_stages: [clarify]}
+  change-plan: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a}
+  coding-snapshot: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a}
+  verify-report:
+    compile: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    unit: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    integration: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: not_run}
+  reviews:
+    - {produced_at: "2026-09-16T15:42:19+08:00", stale: false, revision: 1, filename: "4-reviews/20260916-1542-go_only.md", mode: go_only, model: "glm-5.3-external (opencode 会话降级，经用户确认)"}
+
+knowledge_base_feedback:
+  status: not_started
+  proposal_count: 0
+  applied_at: null
+
+status_history:
+  - {status: draft, at: "2026-09-16T15:30:52+08:00", by: /ai-clarify, env: coding, reason: "TAPD story 1070131059138327565 关联（内容未拉取，degraded）；以已合入 commit 8152d8a5 [feat] Support Shift mHC 为素材回溯澄清，work_type=feature、子域 models、complexity=XL 已与用户确认"}
+  - {status: draft, at: "2026-09-16T15:31:30+08:00", by: /ai-clarify, env: coding, reason: "Phase 5.5 完成：feature L1 Spec Check PASS（R-STRUCT-01..03 / R-QUAL-01..06 无 error/warning）"}
+  - {status: draft, at: "2026-09-16T15:32:10+08:00", by: /ai-clarify, env: coding, reason: "Phase 7：sync-tapd.py dry-run 解析成功（update stories 1070131059138327565，name+description），实跑因缺 TAPD MCP 凭证失败，upload_status=pending，未做对话内 MCP 补传"}
+  - {status: draft, at: "2026-09-16T15:42:19+08:00", by: /ai-review, env: coding, reason: "Phase 0 进入：go_only 独立 opus 不可用，经用户确认由当前会话模型降级执行；无 coding snapshot，评审范围降级为 commit 8152d8a5 全量 diff"}
+  - {status: draft, at: "2026-09-16T15:42:19+08:00", by: /ai-review, env: coding, reason: "Phase 1-3 完成：核对 clarification §D/E/F 与 snapshot §D；L1+L2 PASS_WITH_WARNINGS；发现 WITH_ACL 链接断裂 P1 与 SPEC_DRIFT minor 1 条"}
+  - {status: draft, at: "2026-09-16T15:42:19+08:00", by: /ai-review, env: coding, reason: "Phase 4 完成：产出 4-reviews/20260916-1542-go_only.md 并登记 artifacts.reviews revision 1；go_only 不推进 status"}
+  - {status: draft, at: "2026-09-16T17:04:00+08:00", by: /ai-go, env: coding, reason: "F6 go_only 迭代：按用户指示修复 FIX-3（新增 PostForwardHiddenSizesBf16Test 覆盖 post kernel 4096/5120/7168 分发）与 FIX-4（注释修正 + pre 上界断言收紧）；FIX-1/FIX-2 用户决定不处理保持 open；module_mhc_test 全量 4/4 PASSED（H20, build-test）"}
+
+skipped_phases: []
+paused_from: null
+blocked_reason: null
+blocked_at: null

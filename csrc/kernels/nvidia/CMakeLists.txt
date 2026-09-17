@@ -75,6 +75,10 @@ if(HAS_SM90 OR HAS_SM90A)
     set(KPOOL_KERNEL_WRAPPER_TEST_SRCS kpool_kernel_wrapper_test.cpp)
     cpp_test(kpool_kernel_wrapper_test SRCS ${KPOOL_KERNEL_WRAPPER_TEST_SRCS} DEPS
         llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LIBS ${TORCH_LIBRARIES})
+
+    set(MHC_KERNEL_WRAPPER_TEST_SRCS mhc_kernel_wrapper_test.cpp)
+    cpp_test(mhc_kernel_wrapper_test SRCS ${MHC_KERNEL_WRAPPER_TEST_SRCS} DEPS
+        llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LIBS ${TORCH_LIBRARIES})
 endif()
 # GDN cubins are generated per-SM at runtime; L40/H20 (SM89/90) run the test,
 # A10 CI (sm86) is not a target platform — the canary skips without artifacts.

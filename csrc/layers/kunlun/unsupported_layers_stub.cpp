@@ -194,10 +194,6 @@ Status MhcLayer::Init(const std::vector<std::any>& parameters, const RuntimeConf
                       std::shared_ptr<Context> context, int rank) {
   return BaseLayer::Init(parameters, runtime_config, context, rank);
 }
-Status MhcLayer::ForwardPre(const Tensor*, const Tensor*, const Tensor*, const Tensor*, Tensor*, Tensor*, Tensor*,
-                            Tensor*, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("MhcLayer not supported on Kunlun.");
-}
 Status MhcLayer::ForwardPreWithNorm(const Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*, Tensor*,
                                     Tensor*, Tensor*, Tensor*, Tensor*, const LayerExecContext&) {
   KLLM_THROW("MhcLayer not supported on Kunlun.");
@@ -210,6 +206,17 @@ Status MhcLayer::ForwardInitial(const Tensor*, Tensor*, const LayerExecContext&)
 }
 Status MhcLayer::ForwardFinal(const Tensor*, const Tensor*, const Tensor*, const Tensor*, Tensor*, Tensor*, Tensor*,
                               const LayerExecContext&) {
+  KLLM_THROW("MhcLayer not supported on Kunlun.");
+}
+Status MhcLayer::ForwardPreShift(const Tensor*, const Tensor*, const Tensor*, const Tensor*, Tensor*, Tensor*, Tensor*,
+                                 Tensor*, Tensor*, const LayerExecContext&) {
+  KLLM_THROW("MhcLayer not supported on Kunlun.");
+}
+Status MhcLayer::ForwardApplyWithNormShift(const Tensor*, const Tensor*, const Tensor*, Tensor*,
+                                           const LayerExecContext&) {
+  KLLM_THROW("MhcLayer not supported on Kunlun.");
+}
+Status MhcLayer::ForwardApplyShift(const Tensor*, const Tensor*, Tensor*, const LayerExecContext&) {
   KLLM_THROW("MhcLayer not supported on Kunlun.");
 }
 

@@ -140,25 +140,6 @@ class TritonWrapper {
                                    std::unordered_map<std::string, int> config, cudaStream_t stream);
 
   template <typename T>
-  void InvokeMhcPreBigFuseKernel(void* gemm_out_mul, void* gemm_out_sqrsum, void* mhc_scale, void* mhc_base,
-                                 void* residual, void* post_mix, void* comb_mix, void* layer_input, int num_tokens,
-                                 int hidden_size, float rms_eps, float mhc_pre_eps, float mhc_sinkhorn_eps,
-                                 float mhc_post_mult_value, int sinkhorn_repeat, int n_splits, int mhc_mult,
-                                 cudaStream_t stream);
-
-  template <typename T>
-  void InvokeMhcPreBigFuseWithNormKernel(void* gemm_out_mul, void* gemm_out_sqrsum, void* mhc_scale, void* mhc_base,
-                                         void* residual, void* norm_weight, void* post_mix, void* comb_mix,
-                                         void* layer_input, int num_tokens, int hidden_size, float rms_eps,
-                                         float mhc_pre_eps, float mhc_sinkhorn_eps, float mhc_post_mult_value,
-                                         int sinkhorn_repeat, int n_splits, int mhc_mult, cudaStream_t stream);
-
-  template <typename T>
-  void InvokeMhcHeadBigFuseKernel(void* gemm_out_mul, void* gemm_out_sqrsum, void* mhc_scale, void* mhc_base,
-                                  void* residual, void* layer_input, int num_tokens, int hidden_size, float rms_eps,
-                                  float mhc_pre_eps, int n_splits, int mhc_mult, cudaStream_t stream);
-
-  template <typename T>
   void InvokeHummingFp8Quant(const T* input, float* scale, void* output, int hidden_size, int num_tokens,
                              cudaStream_t stream);
 

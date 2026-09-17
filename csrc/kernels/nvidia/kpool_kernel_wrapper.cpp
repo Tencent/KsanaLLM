@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "kernels/nvidia/triton_args.h"
 #include "kernels/nvidia/triton_wrapper.h"
 #include "utils/singleton.h"
 
@@ -16,11 +17,6 @@ constexpr int kPreshuffleTile = 0;
 constexpr int kRoundScale = 1;
 constexpr int kHasWriteMask = 0;
 constexpr int kPageSize = 64;  // PGS: BLOCK_SIZE_K baked into the AOT artifact name.
-
-// Shared zero for the Triton >= 3.x implicit scratch param pair.
-CUdeviceptr kTritonScratchZero = 0;
-
-#define KPOOL_TRITON_ARGS(...) __VA_ARGS__, &kTritonScratchZero, &kTritonScratchZero
 }  // namespace
 
 // NOTE: `buf` is passed twice (FP8 K + FP32 scale views of one allocation),
@@ -33,14 +29,15 @@ void InvokeKpoolDecodeUpdate(KpoolDecodeUpdateParams& params, cudaStream_t strea
     return;
   }
 
-  void* args[] = {KPOOL_TRITON_ARGS(
-      &params.buf, &params.buf, &params.tail.k, &params.tail.score, &params.key, &params.slot_score, &params.ape,
-      &params.block_tables, &params.req_pool_indices, &params.seq_lens, &params.tail.stride_req,
-      &params.tail.stride_slot, &params.tail.stride_req, &params.tail.stride_slot, &params.pool.head_dim,
-      &params.pool.head_dim, &params.pool.head_dim, &params.block_tables_stride0, &params.block_tables_stride1,
-      &params.req_pool_size, &params.pool.buf_numel_per_page, &params.block_table_cols)};
+  auto args = TritonArgs(&params.buf, &params.buf, &params.tail.k, &params.tail.score, &params.key, &params.slot_score,
+                         &params.ape, &params.block_tables, &params.req_pool_indices, &params.seq_lens,
+                         &params.tail.stride_req, &params.tail.stride_slot, &params.tail.stride_req,
+                         &params.tail.stride_slot, &params.pool.head_dim, &params.pool.head_dim, &params.pool.head_dim,
+                         &params.block_tables_stride0, &params.block_tables_stride1, &params.req_pool_size,
+                         &params.pool.buf_numel_per_page, &params.block_table_cols);
 
-  Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("_kpool_decode_update_and_maybe_write_cache_kernel", args,
+  Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("_kpool_decode_update_and_maybe_write_cache_kernel",
+                                                              args.data(),
                                                               {{"PS", std::to_string(params.pool.pool_size)},
                                                                {"TS", std::to_string(params.pool.tail_size)},
                                                                {"SPP", std::to_string(params.pool.slots_per_page)},
@@ -56,13 +53,14 @@ void InvokeKpoolAssembleScatter(KpoolAssembleScatterParams& params, cudaStream_t
     return;
   }
 
-  void* args[] = {KPOOL_TRITON_ARGS(&params.buf, &params.buf, &params.chunk.k, &params.chunk.score, &params.tail.k,
-                                    &params.tail.score, &params.req_pool_idx, &params.n_from_tail,
-                                    &params.chunk_src_start, &params.tail_logical_base, &params.ape, &params.loc,
-                                    &params.write_mask, &params.pool.head_dim, &params.tail.stride_req,
-                                    &params.tail.stride_slot, &params.pool.head_dim, &params.pool.buf_numel_per_page)};
+  auto args =
+      TritonArgs(&params.buf, &params.buf, &params.chunk.k, &params.chunk.score, &params.tail.k, &params.tail.score,
+                 &params.req_pool_idx, &params.n_from_tail, &params.chunk_src_start, &params.tail_logical_base,
+                 &params.ape, &params.loc, &params.write_mask, &params.pool.head_dim, &params.tail.stride_req,
+                 &params.tail.stride_slot, &params.pool.head_dim, &params.pool.buf_numel_per_page);
 
-  Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("_kpool_assemble_softmax_rotate_write_cache_kernel", args,
+  Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("_kpool_assemble_softmax_rotate_write_cache_kernel",
+                                                              args.data(),
                                                               {{"PS", std::to_string(params.pool.pool_size)},
                                                                {"TS", std::to_string(params.pool.tail_size)},
                                                                {"SPP", std::to_string(params.pool.slots_per_page)},
@@ -78,19 +76,16 @@ void InvokeScatterKpoolTailUpdates(KpoolScatterTailUpdatesParams& params, cudaSt
     return;
   }
 
-  void* args[] = {KPOOL_TRITON_ARGS(&params.chunk.k, &params.chunk.score, &params.tail.k, &params.tail.score,
-                                    &params.req_pool_idx, &params.dst_logical_start, &params.chunk_src_start,
-                                    &params.n_write, &params.pool.head_dim, &params.tail.stride_req,
-                                    &params.tail.stride_slot)};
+  auto args = TritonArgs(&params.chunk.k, &params.chunk.score, &params.tail.k, &params.tail.score, &params.req_pool_idx,
+                         &params.dst_logical_start, &params.chunk_src_start, &params.n_write, &params.pool.head_dim,
+                         &params.tail.stride_req, &params.tail.stride_slot);
 
-  Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("_scatter_kpool_tail_updates_kernel", args,
+  Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("_scatter_kpool_tail_updates_kernel", args.data(),
                                                               {{"PS", std::to_string(params.pool.pool_size)},
                                                                {"TS", std::to_string(params.pool.tail_size)},
                                                                {"HD", std::to_string(params.pool.head_dim)}},
                                                               params.n_rows, params.pool.pool_size, 1, stream,
                                                               kKpoolAllowPdl);
 }
-
-#undef KPOOL_TRITON_ARGS
 
 }  // namespace ksana_llm

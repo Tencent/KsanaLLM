@@ -16,11 +16,8 @@ class MhcLayer : public BaseLayer {
   virtual Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                       std::shared_ptr<Context> context, int rank) override;
 
-  // PreForward: hidden + 3 weights -> 4 outputs (out, mix_h, norm, h_post, h_res)
-  Status ForwardPre(const Tensor* hidden, const Tensor* fn_w, const Tensor* scale_w, const Tensor* base_w, Tensor* out,
-                    Tensor* mix_h, Tensor* norm_buf, Tensor* h_post, Tensor* h_res,
-                    const LayerExecContext& exec_ctx = {});
-  // PreForwardWithNorm: same as ForwardPre but with additional norm weight.
+  // PreForwardWithNorm: hidden + 4 weights -> 5 outputs (out, mix_h, norm, h_post, h_res);
+  // the RMSNorm on the sublayer input is fused into the collapse kernel.
   Status ForwardPreWithNorm(const Tensor* hidden, const Tensor* fn_w, const Tensor* scale_w, const Tensor* base_w,
                             const Tensor* norm_w, Tensor* out, Tensor* mix_h, Tensor* norm_buf, Tensor* h_post,
                             Tensor* h_res, const LayerExecContext& exec_ctx = {});
@@ -32,6 +29,18 @@ class MhcLayer : public BaseLayer {
   // FinalForward: hidden + 3 weights -> 3 outputs (out, mix_h, norm)
   Status ForwardFinal(const Tensor* hidden, const Tensor* fn_w, const Tensor* scale_w, const Tensor* base_w,
                       Tensor* out, Tensor* mix_h, Tensor* norm_buf, const LayerExecContext& exec_ctx = {});
+  // ForwardPreShift: residual + 3 weights -> 3 outputs (h_pre, h_post, h_res);
+  // h_pre must be passed as prev_pre to the next sublayer's apply call.
+  Status ForwardPreShift(const Tensor* hidden, const Tensor* fn_w, const Tensor* scale_w, const Tensor* base_w,
+                         Tensor* h_pre, Tensor* h_post, Tensor* h_res, Tensor* mix_h, Tensor* norm_buf,
+                         const LayerExecContext& exec_ctx = {});
+  // ForwardApplyWithNormShift: residual + prev_pre + norm weight -> normed
+  // sublayer input (RMSNorm fused into the collapse).
+  Status ForwardApplyWithNormShift(const Tensor* residual, const Tensor* prev_pre, const Tensor* norm_w, Tensor* out,
+                                   const LayerExecContext& exec_ctx = {});
+  // ForwardApplyShift: residual + prev_pre -> collapsed output.
+  Status ForwardApplyShift(const Tensor* residual, const Tensor* prev_pre, Tensor* out,
+                           const LayerExecContext& exec_ctx = {});
 
   // The num_splits used by mhc_pre kernel
   size_t GetMhcPreNumSplits(int token_num, int hc_hidden_dim);
@@ -39,9 +48,6 @@ class MhcLayer : public BaseLayer {
   static constexpr size_t kMaxNumSplits = 64;
 
  private:
-  template <typename T>
-  Status PreForwardT(const Tensor& hidden, const Tensor& fn_w, const Tensor& scale_w, const Tensor& base_w, Tensor& out,
-                     Tensor& mix_h, Tensor& norm_buf, Tensor& h_post, Tensor& h_res);
   template <typename T>
   Status PreForwardWithNormT(const Tensor& hidden, const Tensor& fn_w, const Tensor& scale_w, const Tensor& base_w,
                              const Tensor& norm_w, Tensor& out, Tensor& mix_h, Tensor& norm_buf, Tensor& h_post,
@@ -53,6 +59,13 @@ class MhcLayer : public BaseLayer {
   template <typename T>
   Status FinalForwardT(const Tensor& hidden, const Tensor& fn_w, const Tensor& scale_w, const Tensor& base_w,
                        Tensor& out, Tensor& mix_h, Tensor& norm_buf);
+  template <typename T>
+  Status PreShiftForwardT(const Tensor& hidden, const Tensor& fn_w, const Tensor& scale_w, const Tensor& base_w,
+                          Tensor& h_pre, Tensor& h_post, Tensor& h_res, Tensor& mix_h, Tensor& norm_buf);
+  template <typename T>
+  Status ApplyWithNormShiftForwardT(const Tensor& residual, const Tensor& prev_pre, const Tensor& norm_w, Tensor& out);
+  template <typename T>
+  Status ApplyShiftForwardT(const Tensor& residual, const Tensor& prev_pre, Tensor& out);
 
  private:
   float rms_norm_eps_;

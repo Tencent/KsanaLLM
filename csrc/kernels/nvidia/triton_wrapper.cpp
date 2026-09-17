@@ -2,6 +2,7 @@
 
 ==============================================================================*/
 #include "kernels/nvidia/triton_wrapper.h"
+#include "kernels/nvidia/triton_args.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -35,23 +36,6 @@ namespace ksana_llm {
   } while (0)
 
 template <typename T>
-inline T CeilDiv(T a, T b) {
-  return (a + b - 1) / b;
-}
-
-// Triton >= 3.x appends two implicit CUdeviceptr params (global_scratch,
-// profile_scratch) to the compiled kernel's .param list; supplying NULL is
-// safe for kernels that don't reference them. The value is zero and never
-// modified, so all callers may share a single instance.
-static CUdeviceptr kTritonScratchZero = 0;
-
-// Append the two Triton >= 3.x implicit scratch params to an args[] list.
-// Usage:
-//   void* args[] = { TRITON_ARGS(&a, &b, &n) };
-// Expands in place; no runtime overhead vs. hand-writing the two extra slots.
-#define TRITON_ARGS(...) __VA_ARGS__, &kTritonScratchZero, &kTritonScratchZero
-
-template <typename T>
 inline std::string GetComputeType() {
   if (std::is_same<T, float>::value) {
     return "FP32";
@@ -59,21 +43,6 @@ inline std::string GetComputeType() {
     return "FP16";
   } else if (std::is_same<T, nv_bfloat16>::value) {
     return "BF16";
-  } else {
-    return "Unknown";
-  }
-}
-
-template <typename T>
-inline std::string ConvertToString(const T& value) {
-  if (std::is_same<T, int>::value) {
-    return std::to_string(value);
-  } else if (std::is_same<T, bool>::value) {
-    return value ? "True" : "False";
-  } else if (std::is_same<T, size_t>::value) {
-    return std::to_string(value);
-  } else if (std::is_same<T, float>::value) {
-    return fmt::format("{:g}", value);
   } else {
     return "Unknown";
   }
@@ -105,6 +74,11 @@ TritonWrapper::TritonWrapper() {
       "hidden_size",         "rms_eps",         "mhc_pre_eps", "mhc_sinkhorn_eps",
       "mhc_post_mult_value", "sinkhorn_repeat", "n_splits",    "mhc_mult"};
   kernel_key_map_["mhc_head_big_fuse_kernel"] = {"hidden_size", "rms_eps", "mhc_pre_eps", "n_splits", "mhc_mult"};
+  kernel_key_map_["mhc_reduce_sinkhorn_kernel"] = {
+      "hidden_size",         "rms_eps",         "mhc_pre_eps", "mhc_sinkhorn_eps",
+      "mhc_post_mult_value", "sinkhorn_repeat", "n_splits",    "mhc_mult"};
+  kernel_key_map_["mhc_apply_pre_kernel"] = {"hidden_size", "mhc_mult"};
+  kernel_key_map_["mhc_apply_pre_with_norm_kernel"] = {"hidden_size", "norm_eps", "mhc_mult"};
   kernel_key_map_["_quant_tensor_kernel"] = {"N"};
   kernel_key_map_["_silu_and_mul_quant_kernel"] = {"N"};
   kernel_key_map_["_silu_and_mul_quant_ep_kernel"] = {"N"};
@@ -372,8 +346,8 @@ void TritonWrapper::InvokeFusedMoeKernel(void* a, void* b, void* c, void* a_scal
                                          std::unordered_map<std::string, int> config, cudaStream_t stream) {
   std::string kernel_name = "fused_moe_kernel";
 
-  void* args[] = {TRITON_ARGS(&a, &b, &c, &a_scale, &b_scale, &topk_weights, &sorted_token_ids, &expert_ids,
-                              &num_tokens_post_padded, &n, &k, &max_num_tokens_padded, &numel)};
+  auto args = TritonArgs(&a, &b, &c, &a_scale, &b_scale, &topk_weights, &sorted_token_ids, &expert_ids,
+                         &num_tokens_post_padded, &n, &k, &max_num_tokens_padded, &numel);
   std::unordered_map<std::string, std::string> map = {{"group_n", ConvertToString(block_shape0)},
                                                       {"group_k", ConvertToString(block_shape1)},
                                                       {"BLOCK_SIZE_M", ConvertToString(config["block_size_m"])},
@@ -390,7 +364,7 @@ void TritonWrapper::InvokeFusedMoeKernel(void* a, void* b, void* c, void* a_scal
   // The current fused MoE AOT artifacts do not contain the device-side GDC
   // wait/trigger protocol required by programmatic dependent launch.  Keep
   // ordinary stream serialization until the artifact explicitly supports PDL.
-  InvokeTritonKernel(kernel_name, args, map, grid_x, 1, 1, stream, /*allow_pdl=*/false);
+  InvokeTritonKernel(kernel_name, args.data(), map, grid_x, 1, 1, stream, /*allow_pdl=*/false);
 }
 #define INVOKE_FUSED_MOE_KERNEL(T)                                                                                  \
   template void TritonWrapper::InvokeFusedMoeKernel<T>(                                                             \
@@ -414,8 +388,8 @@ void TritonWrapper::InvokeFusedMoeGptqAwqKernel(
     bool has_zp, int weight_bits, int group_size, std::unordered_map<std::string, int> config, cudaStream_t stream) {
   std::string kernel_name = "fused_moe_gptq_awq_kernel";
 
-  void* args[] = {TRITON_ARGS(&a, &b, &c, &b_scale, &b_zp, &topk_weights, &sorted_token_ids, &expert_ids,
-                              &num_tokens_post_padded, &n, &k, &max_num_tokens_padded, &numel)};
+  auto args = TritonArgs(&a, &b, &c, &b_scale, &b_zp, &topk_weights, &sorted_token_ids, &expert_ids,
+                         &num_tokens_post_padded, &n, &k, &max_num_tokens_padded, &numel);
   std::unordered_map<std::string, std::string> map = {{"BLOCK_SIZE_M", ConvertToString(config["block_size_m"])},
                                                       {"BLOCK_SIZE_N", ConvertToString(config["block_size_n"])},
                                                       {"BLOCK_SIZE_K", ConvertToString(config["block_size_k"])},
@@ -427,7 +401,7 @@ void TritonWrapper::InvokeFusedMoeGptqAwqKernel(
                                                       {"weight_bits", ConvertToString(weight_bits)},
                                                       {"group_size", ConvertToString(group_size)}};
   size_t grid_x = CeilDiv(max_num_tokens_padded, config.at("block_size_m")) * CeilDiv(n, config.at("block_size_n"));
-  InvokeTritonKernel(kernel_name, args, map, grid_x, 1, 1, stream);
+  InvokeTritonKernel(kernel_name, args.data(), map, grid_x, 1, 1, stream);
 }
 #define INVOKE_FUSED_MOE_GPTQ_AWQ_KERNEL(T)                                                                    \
   template void TritonWrapper::InvokeFusedMoeGptqAwqKernel<T>(                                                 \
@@ -452,8 +426,8 @@ void TritonWrapper::InvokeFusedMoeGptqInt4Fp8Kernel(void* a, void* b, void* c, v
   std::string kernel_name = "fused_moe_gptq_int4_fp8_kernel";
   (void)num_experts;
 
-  void* args[] = {TRITON_ARGS(&a, &b, &c, &a_scale, &b_scale, &topk_weights, &sorted_token_ids, &expert_ids,
-                              &num_tokens_post_padded, &n, &k, &max_num_tokens_padded, &numel)};
+  auto args = TritonArgs(&a, &b, &c, &a_scale, &b_scale, &topk_weights, &sorted_token_ids, &expert_ids,
+                         &num_tokens_post_padded, &n, &k, &max_num_tokens_padded, &numel);
   std::unordered_map<std::string, std::string> map = {{"BLOCK_SIZE_M", ConvertToString(config["block_size_m"])},
                                                       {"BLOCK_SIZE_N", ConvertToString(config["block_size_n"])},
                                                       {"BLOCK_SIZE_K", ConvertToString(config["block_size_k"])},
@@ -464,7 +438,7 @@ void TritonWrapper::InvokeFusedMoeGptqInt4Fp8Kernel(void* a, void* b, void* c, v
                                                       {"group_size", ConvertToString(group_size)},
                                                       {"quant_a_per_tensor", ConvertToString(quant_a_per_tensor)}};
   size_t grid_x = CeilDiv(max_num_tokens_padded, config.at("block_size_m")) * CeilDiv(n, config.at("block_size_n"));
-  InvokeTritonKernel(kernel_name, args, map, grid_x, 1, 1, stream);
+  InvokeTritonKernel(kernel_name, args.data(), map, grid_x, 1, 1, stream);
 }
 #define INVOKE_FUSED_MOE_GPTQ_INT4_FP8_KERNEL(T)                                                           \
   template void TritonWrapper::InvokeFusedMoeGptqInt4Fp8Kernel<T>(                                         \
@@ -486,8 +460,8 @@ void TritonWrapper::InvokeFusedMoeWfp4Afp8Kernel(void* a, void* b, void* c, void
                                                  std::unordered_map<std::string, int> config, cudaStream_t stream) {
   std::string kernel_name = "fused_moe_wfp4afp8_kernel";
 
-  void* args[] = {TRITON_ARGS(&a, &b, &c, &a_scale, &b_scale, &topk_weights, &sorted_token_ids, &expert_ids,
-                              &num_tokens_post_padded, &n, &k, &max_num_tokens_padded, &numel)};
+  auto args = TritonArgs(&a, &b, &c, &a_scale, &b_scale, &topk_weights, &sorted_token_ids, &expert_ids,
+                         &num_tokens_post_padded, &n, &k, &max_num_tokens_padded, &numel);
   std::unordered_map<std::string, std::string> map = {{"BLOCK_SIZE_M", ConvertToString(config["block_size_m"])},
                                                       {"BLOCK_SIZE_N", ConvertToString(config["block_size_n"])},
                                                       {"BLOCK_SIZE_K", ConvertToString(config["block_size_k"])},
@@ -498,7 +472,7 @@ void TritonWrapper::InvokeFusedMoeWfp4Afp8Kernel(void* a, void* b, void* c, void
                                                       {"group_size", ConvertToString(group_size)},
                                                       {"quant_a_per_tensor", ConvertToString(quant_a_per_tensor)}};
   size_t grid_x = CeilDiv(max_num_tokens_padded, config.at("block_size_m")) * CeilDiv(n, config.at("block_size_n"));
-  InvokeTritonKernel(kernel_name, args, map, grid_x, 1, 1, stream);
+  InvokeTritonKernel(kernel_name, args.data(), map, grid_x, 1, 1, stream);
 }
 #define INVOKE_FUSED_MOE_WFP4AFP8_KERNEL(T)                                                                \
   template void TritonWrapper::InvokeFusedMoeWfp4Afp8Kernel<T>(                                            \
@@ -523,12 +497,12 @@ void TritonWrapper::InvokeHummingFp8Quant(const T* input, float* scale, void* ou
   void* xq_ptr = output;
   void* scale_ptr = scale;
 
-  void* args[] = {TRITON_ARGS(&x_ptr, &xq_ptr, &scale_ptr, &stride_x, &num_blocks)};
+  auto args = TritonArgs(&x_ptr, &xq_ptr, &scale_ptr, &stride_x, &num_blocks);
 
   std::unordered_map<std::string, std::string> map = {{"N", ConvertToString(hidden_size)}};
 
   size_t grid_x = static_cast<size_t>(num_tokens);
-  InvokeTritonKernel(kernel_name, args, map, grid_x, 1, 1, stream);
+  InvokeTritonKernel(kernel_name, args.data(), map, grid_x, 1, 1, stream);
 }
 
 #define INVOKE_HUMMING_FP8_QUANT(T)                                                                                  \
@@ -552,12 +526,12 @@ void TritonWrapper::InvokeHummingFusedSiluAndMulFp8Quant(const T* input, float* 
   void* xq_ptr = output;
   void* scale_ptr = scale;
 
-  void* args[] = {TRITON_ARGS(&x_ptr, &xq_ptr, &scale_ptr, &stride_x, &num_blocks)};
+  auto args = TritonArgs(&x_ptr, &xq_ptr, &scale_ptr, &stride_x, &num_blocks);
 
   std::unordered_map<std::string, std::string> map = {{"N", ConvertToString(inter_size)}};
 
   size_t grid_x = static_cast<size_t>(num_tokens);
-  InvokeTritonKernel(kernel_name, args, map, grid_x, 1, 1, stream);
+  InvokeTritonKernel(kernel_name, args.data(), map, grid_x, 1, 1, stream);
 }
 
 #define INVOKE_HUMMING_FUSED_SILU_MUL_QUANT(T)                                                                     \
@@ -583,12 +557,12 @@ void TritonWrapper::InvokeHummingFusedSiluAndMulFp8QuantEp(const T* input, float
   void* scale_ptr = scale;
   void* topk_ids_ptr = const_cast<int32_t*>(topk_ids);
 
-  void* args[] = {TRITON_ARGS(&topk_ids_ptr, &x_ptr, &xq_ptr, &scale_ptr, &stride_x, &num_blocks)};
+  auto args = TritonArgs(&topk_ids_ptr, &x_ptr, &xq_ptr, &scale_ptr, &stride_x, &num_blocks);
 
   std::unordered_map<std::string, std::string> map = {{"N", ConvertToString(inter_size)}};
 
   size_t grid_x = static_cast<size_t>(num_tokens);
-  InvokeTritonKernel(kernel_name, args, map, grid_x, 1, 1, stream);
+  InvokeTritonKernel(kernel_name, args.data(), map, grid_x, 1, 1, stream);
 }
 
 #define INVOKE_HUMMING_FUSED_SILU_MUL_QUANT_EP(T)                                                          \
@@ -642,9 +616,7 @@ void TritonWrapper::InvokeHummingMoeFusedMulSum(const void* input, const float* 
   void* outputs_ptr = output;
   int stride_m = topk * hidden_size;
 
-  void* args[] = {
-      TRITON_ARGS(&inputs_ptr, &topk_weights_ptr, &outputs_ptr, &top_ids_ptr, &num_tokens, &stride_m),
-  };
+  auto args = TritonArgs(&inputs_ptr, &topk_weights_ptr, &outputs_ptr, &top_ids_ptr, &num_tokens, &stride_m);
 
   std::unordered_map<std::string, std::string> map = {
       {"is_ep", ConvertToString(static_cast<int>(is_ep))},
@@ -656,7 +628,7 @@ void TritonWrapper::InvokeHummingMoeFusedMulSum(const void* input, const float* 
 
   size_t grid_x = static_cast<size_t>(CeilDiv(hidden_size, blk_k));
   size_t grid_y = static_cast<size_t>(CeilDiv(num_tokens, blk_m));
-  InvokeTritonKernel(kernel_name, args, map, grid_x, grid_y, 1, stream);
+  InvokeTritonKernel(kernel_name, args.data(), map, grid_x, grid_y, 1, stream);
 }
 
 #define INVOKE_HUMMING_MOE_FUSED_MUL_SUM(T)                                                                       \
@@ -693,31 +665,31 @@ void TritonWrapper::InvokeFusedBatchedMoeKernel(void* a, void* b, void* c, void*
                                 a_scale_stride1, a_scale_stride2, b_scale_stride0, b_scale_stride1, b_scale_stride2);
 
   // TODO(zezhao): 折叠不必要的多余参数，释放寄存器
-  void* args[] = {TRITON_ARGS(&a,                  // param_0: a_ptr
-                              &b,                  // param_1: b_ptr
-                              &c,                  // param_2: c_ptr
-                              &expert_num_tokens,  // param_3: expert_num_tokens
-                              &max_num_tokens,     // param_4: max_num_tokens (u32)
-                              &k,                  // param_5: K (u32)
-                              &n,                  // param_6: N (u32)
-                              &a_scale,            // param_7: a_scale_ptr
-                              &b_scale,            // param_8: b_scale_ptr
-                              &b_zp,               // param_9: b_zp_ptr
-                              &a_stride0,          // param_10: stride_ae (u64)
-                              &a_stride1,          // param_11: stride_am (u64)
-                              &a_stride2,          // param_12: stride_ak (u64)
-                              &b_stride0,          // param_13: stride_be (u64)
-                              &b_stride2,          // param_14: stride_bk (u64)
-                              &b_stride1,          // param_15: stride_bn (u64)
-                              &c_stride0,          // param_16: stride_ce (u64)
-                              &c_stride1,          // param_17: stride_cm (u64)
-                              &c_stride2,          // param_18: stride_cn (u64)
-                              &a_scale_stride0,    // param_19: stride_ase (u64)
-                              &a_scale_stride1,    // param_20: stride_asm (u64)
-                              &a_scale_stride2,    // param_21: stride_ask (u64)
-                              &b_scale_stride0,    // param_22: stride_bse (u64)
-                              &b_scale_stride1,    // param_23: stride_bsk (u64)
-                              &b_scale_stride2)};  // param_24: stride_bsn (u64)
+  auto args = TritonArgs(&a,                  // param_0: a_ptr
+                         &b,                  // param_1: b_ptr
+                         &c,                  // param_2: c_ptr
+                         &expert_num_tokens,  // param_3: expert_num_tokens
+                         &max_num_tokens,     // param_4: max_num_tokens (u32)
+                         &k,                  // param_5: K (u32)
+                         &n,                  // param_6: N (u32)
+                         &a_scale,            // param_7: a_scale_ptr
+                         &b_scale,            // param_8: b_scale_ptr
+                         &b_zp,               // param_9: b_zp_ptr
+                         &a_stride0,          // param_10: stride_ae (u64)
+                         &a_stride1,          // param_11: stride_am (u64)
+                         &a_stride2,          // param_12: stride_ak (u64)
+                         &b_stride0,          // param_13: stride_be (u64)
+                         &b_stride2,          // param_14: stride_bk (u64)
+                         &b_stride1,          // param_15: stride_bn (u64)
+                         &c_stride0,          // param_16: stride_ce (u64)
+                         &c_stride1,          // param_17: stride_cm (u64)
+                         &c_stride2,          // param_18: stride_cn (u64)
+                         &a_scale_stride0,    // param_19: stride_ase (u64)
+                         &a_scale_stride1,    // param_20: stride_asm (u64)
+                         &a_scale_stride2,    // param_21: stride_ask (u64)
+                         &b_scale_stride0,    // param_22: stride_bse (u64)
+                         &b_scale_stride1,    // param_23: stride_bsk (u64)
+                         &b_scale_stride2);   // param_24: stride_bsn (u64)
 
   std::unordered_map<std::string, std::string> map = {{"group_n", ConvertToString(block_shape0)},
                                                       {"group_k", ConvertToString(block_shape1)},
@@ -732,7 +704,7 @@ void TritonWrapper::InvokeFusedBatchedMoeKernel(void* a, void* b, void* c, void*
 
   size_t grid_x = num_experts;
   size_t grid_y = CeilDiv(max_num_tokens, config.at("block_size_m")) * CeilDiv(n, config.at("block_size_n"));
-  InvokeTritonKernel(kernel_name, args, map, grid_x, grid_y, 1, stream);
+  InvokeTritonKernel(kernel_name, args.data(), map, grid_x, grid_y, 1, stream);
 }
 
 #define INVOKE_FUSED_BATCHED_MOE_KERNEL(T)                                                                           \
@@ -746,92 +718,6 @@ INVOKE_FUSED_BATCHED_MOE_KERNEL(float);
 INVOKE_FUSED_BATCHED_MOE_KERNEL(half);
 INVOKE_FUSED_BATCHED_MOE_KERNEL(__nv_bfloat16);
 #undef INVOKE_FUSED_BATCHED_MOE_KERNEL
-
-template <typename T>
-void TritonWrapper::InvokeMhcPreBigFuseKernel(void* gemm_out_mul, void* gemm_out_sqrsum, void* mhc_scale,
-                                              void* mhc_base, void* residual, void* post_mix, void* comb_mix,
-                                              void* layer_input, int num_tokens, int hidden_size, float rms_eps,
-                                              float mhc_pre_eps, float mhc_sinkhorn_eps, float mhc_post_mult_value,
-                                              int sinkhorn_repeat, int n_splits, int mhc_mult, cudaStream_t stream) {
-  std::string kernel_name = "mhc_pre_big_fuse_kernel";
-
-  void* args[] = {TRITON_ARGS(&comb_mix, &gemm_out_mul, &gemm_out_sqrsum, &layer_input, &mhc_base, &mhc_scale,
-                              &post_mix, &residual, &num_tokens)};
-  std::unordered_map<std::string, std::string> map = {{"hidden_size", ConvertToString(hidden_size)},
-                                                      {"rms_eps", ConvertToString(rms_eps)},
-                                                      {"mhc_pre_eps", ConvertToString(mhc_pre_eps)},
-                                                      {"mhc_sinkhorn_eps", ConvertToString(mhc_sinkhorn_eps)},
-                                                      {"mhc_post_mult_value", ConvertToString(mhc_post_mult_value)},
-                                                      {"sinkhorn_repeat", ConvertToString(sinkhorn_repeat)},
-                                                      {"n_splits", ConvertToString(n_splits)},
-                                                      {"mhc_mult", ConvertToString(mhc_mult)}};
-  InvokeTritonKernel(kernel_name, args, map, num_tokens, 1, 1, stream, /*allow_pdl=*/true, 96, 1, 1);
-}
-#define INVOKE_MHC_PRE_BIG_FUSE_KERNEL(T)                                                                           \
-  template void TritonWrapper::InvokeMhcPreBigFuseKernel<T>(void*, void*, void*, void*, void*, void*, void*, void*, \
-                                                            int, int, float, float, float, float, int, int, int,    \
-                                                            cudaStream_t)
-INVOKE_MHC_PRE_BIG_FUSE_KERNEL(float);
-INVOKE_MHC_PRE_BIG_FUSE_KERNEL(half);
-INVOKE_MHC_PRE_BIG_FUSE_KERNEL(__nv_bfloat16);
-#undef INVOKE_MHC_PRE_BIG_FUSE_KERNEL
-
-template <typename T>
-void TritonWrapper::InvokeMhcPreBigFuseWithNormKernel(void* gemm_out_mul, void* gemm_out_sqrsum, void* mhc_scale,
-                                                      void* mhc_base, void* residual, void* norm_weight, void* post_mix,
-                                                      void* comb_mix, void* layer_input, int num_tokens,
-                                                      int hidden_size, float rms_eps, float mhc_pre_eps,
-                                                      float mhc_sinkhorn_eps, float mhc_post_mult_value,
-                                                      int sinkhorn_repeat, int n_splits, int mhc_mult,
-                                                      cudaStream_t stream) {
-  std::string kernel_name = "mhc_pre_big_fuse_with_norm_kernel";
-
-  // TileLang lowers `T.prim_func` params in alphabetical order; mirror that.
-  void* args[] = {TRITON_ARGS(&comb_mix, &gemm_out_mul, &gemm_out_sqrsum, &layer_input, &mhc_base, &mhc_scale,
-                              &norm_weight, &post_mix, &residual, &num_tokens)};
-  std::unordered_map<std::string, std::string> map = {{"hidden_size", ConvertToString(hidden_size)},
-                                                      {"rms_eps", ConvertToString(rms_eps)},
-                                                      {"mhc_pre_eps", ConvertToString(mhc_pre_eps)},
-                                                      {"mhc_sinkhorn_eps", ConvertToString(mhc_sinkhorn_eps)},
-                                                      {"mhc_post_mult_value", ConvertToString(mhc_post_mult_value)},
-                                                      {"sinkhorn_repeat", ConvertToString(sinkhorn_repeat)},
-                                                      {"n_splits", ConvertToString(n_splits)},
-                                                      {"mhc_mult", ConvertToString(mhc_mult)}};
-  InvokeTritonKernel(kernel_name, args, map, num_tokens, 1, 1, stream, /*allow_pdl=*/true, 96, 1, 1);
-}
-#define INVOKE_MHC_PRE_BIG_FUSE_WITH_NORM_KERNEL(T)                                                                  \
-  template void TritonWrapper::InvokeMhcPreBigFuseWithNormKernel<T>(void*, void*, void*, void*, void*, void*, void*, \
-                                                                    void*, void*, int, int, float, float, float,     \
-                                                                    float, int, int, int, cudaStream_t)
-INVOKE_MHC_PRE_BIG_FUSE_WITH_NORM_KERNEL(float);
-INVOKE_MHC_PRE_BIG_FUSE_WITH_NORM_KERNEL(half);
-INVOKE_MHC_PRE_BIG_FUSE_WITH_NORM_KERNEL(__nv_bfloat16);
-#undef INVOKE_MHC_PRE_BIG_FUSE_WITH_NORM_KERNEL
-
-template <typename T>
-void TritonWrapper::InvokeMhcHeadBigFuseKernel(void* gemm_out_mul, void* gemm_out_sqrsum, void* mhc_scale,
-                                               void* mhc_base, void* residual, void* layer_input, int num_tokens,
-                                               int hidden_size, float rms_eps, float mhc_pre_eps, int n_splits,
-                                               int mhc_mult, cudaStream_t stream) {
-  std::string kernel_name = "mhc_head_big_fuse_kernel";
-
-  // TileLang lowers `T.prim_func` params in alphabetical order; mirror that.
-  void* args[] = {
-      TRITON_ARGS(&gemm_out_mul, &gemm_out_sqrsum, &layer_input, &mhc_base, &mhc_scale, &residual, &num_tokens)};
-  std::unordered_map<std::string, std::string> map = {{"hidden_size", ConvertToString(hidden_size)},
-                                                      {"rms_eps", ConvertToString(rms_eps)},
-                                                      {"mhc_pre_eps", ConvertToString(mhc_pre_eps)},
-                                                      {"n_splits", ConvertToString(n_splits)},
-                                                      {"mhc_mult", ConvertToString(mhc_mult)}};
-  InvokeTritonKernel(kernel_name, args, map, num_tokens, 1, 1, stream, /*allow_pdl=*/true, 64, 1, 1);
-}
-#define INVOKE_MHC_HEAD_BIG_FUSE_KERNEL(T)                                                                       \
-  template void TritonWrapper::InvokeMhcHeadBigFuseKernel<T>(void*, void*, void*, void*, void*, void*, int, int, \
-                                                             float, float, int, int, cudaStream_t)
-INVOKE_MHC_HEAD_BIG_FUSE_KERNEL(float);
-INVOKE_MHC_HEAD_BIG_FUSE_KERNEL(half);
-INVOKE_MHC_HEAD_BIG_FUSE_KERNEL(__nv_bfloat16);
-#undef INVOKE_MHC_HEAD_BIG_FUSE_KERNEL
 
 template <typename T>
 void TritonWrapper::InvokeAttnResKernel(void* prefix, void* delta, void* blocks, void* norm_weight, void* qk_weight,
@@ -849,7 +735,7 @@ void TritonWrapper::InvokeAttnResKernel(void* prefix, void* delta, void* blocks,
   // the corresponding specialization flag turns them off: `delta` disappears
   // when HAS_DELTA=0, `output_norm_weight` disappears when APPLY_OUTPUT_NORM=0.
   // Assemble the arg list to match the cubin's actual param order (append the
-  // Triton >= 3.x implicit scratch pair via TRITON_ARGS at the end).
+  // Triton >= 3.x implicit scratch pair at the end).
   std::vector<void*> args;
   args.push_back(&prefix);
   if (has_delta) {
