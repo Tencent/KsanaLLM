@@ -259,6 +259,10 @@ class CommonModel : public BaseModel, public ModelDelegate {
   std::unique_ptr<Mhc> nextn_final_mhc_;
   std::unique_ptr<Layernorm> nextn_shared_head_norm_;
   std::unique_ptr<DraftModelInterface> draft_model_;
+  // When set, non-main run modes project logits with this head instead of lm_head_. MTP leaves it null
+  // because it shares the target's head; EAGLE3 sets it, since the draft ships its own lm_head whose
+  // weights differ from the target's.
+  std::shared_ptr<Linear> nextn_lm_head_;
 };
 
 }  // namespace ksana_llm

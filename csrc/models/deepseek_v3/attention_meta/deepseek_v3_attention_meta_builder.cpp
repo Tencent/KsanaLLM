@@ -16,7 +16,10 @@ DeepSeekV3FlashAttentionMetaBuilder::DeepSeekV3FlashAttentionMetaBuilder(const A
 
 void DeepSeekV3FlashAttentionMetaBuilder::OnPrepareKVCacheBlockTable(StandardAttentionMeta& meta,
                                                                      StandardSharedAttentionMeta& shared_meta) {
-  const int layer_factor = config_.model_config.dsa != nullptr ? 1 : config_.layer_num_on_node;
+  const int layer_factor =
+      config_.model_config.dsa != nullptr
+          ? 1
+          : (config_.layer_num_per_block > 0 ? config_.layer_num_per_block : config_.layer_num_on_node);
   const int kv_factor = config_.model_config.mla != nullptr ? 1 : 2;
   PrepareKVCacheBlockTable(meta, shared_meta, config_, layer_factor, kv_factor);
 }
@@ -53,7 +56,10 @@ DeepSeekV3PagedAttentionMetaBuilder::DeepSeekV3PagedAttentionMetaBuilder(const A
 
 void DeepSeekV3PagedAttentionMetaBuilder::OnPrepareKVCacheBlockTable(StandardAttentionMeta& meta,
                                                                      StandardSharedAttentionMeta& shared_meta) {
-  const int layer_factor = config_.model_config.dsa != nullptr ? 1 : config_.layer_num_on_node;
+  const int layer_factor =
+      config_.model_config.dsa != nullptr
+          ? 1
+          : (config_.layer_num_per_block > 0 ? config_.layer_num_per_block : config_.layer_num_on_node);
   const int kv_factor = config_.model_config.mla != nullptr ? 1 : 2;
   PrepareKVCacheBlockTable(meta, shared_meta, config_, layer_factor, kv_factor);
 }

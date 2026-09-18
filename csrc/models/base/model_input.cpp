@@ -131,12 +131,20 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   // so subsequent forward steps can reuse the cached results instead of recomputing them.
   auto kv_block_layout = block_cache_layout_->GetBlockCacheLayout("kv-cache");
   kv_cache_types_ = kv_block_layout->GetActiveKvCacheTypes();
+  const int layer_num_per_block = static_cast<int>(kv_block_layout->GetLayerNumPerBlock());
   for (const auto& kv_cache_type : kv_cache_types_) {
     auto& layer_offsets = kv_cache_layer_offsets_[kv_cache_type];
-    layer_offsets.reserve(layer_num_on_node_);
-    for (int32_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
+    layer_offsets.reserve(layer_num_per_block);
+    for (int32_t layer_idx = 0; layer_idx < layer_num_per_block; ++layer_idx) {
       layer_offsets.push_back(kv_block_layout->GetKvCacheLayerOffsets(layer_idx, kv_cache_type));
     }
+  }
+  if (block_cache_layout_->IsBlockCacheTypeExist("draft-kv-cache")) {
+    const auto draft_layout = block_cache_layout_->GetBlockCacheLayout("draft-kv-cache");
+    draft_block_size_ = draft_layout->GetBlockCacheSize();
+    // The physical Draft pool contains one layer even though it executes at
+    // the Target's nextn layer index.
+    draft_kv_cache_layer_offsets_.push_back(draft_layout->GetKvCacheLayerOffsets(0, "attention"));
   }
 
   attn_dp_group_id_ = rank_ / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
@@ -272,15 +280,18 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   }
 #endif
 
-  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig {
-    *base_cfg_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
-        layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
-        context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
+  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig{
+      *base_cfg_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
+      layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
+      context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
 #if defined(ENABLE_KUNLUN)
-        ,
-        xpu_graph_mode_, &graph_rotary_pos_buf
+      ,
+      xpu_graph_mode_, &graph_rotary_pos_buf
 #endif  // ENABLE_KUNLUN
   });
+  builder_config_->layer_num_per_block = layer_num_per_block;
+  builder_config_->draft_block_size = draft_block_size_;
+  builder_config_->draft_kv_cache_layer_offsets = draft_kv_cache_layer_offsets_;
   flash_builder_ = attention_meta_creator_->CreateFlashBuilder(*builder_config_);
   paged_builder_ = attention_meta_creator_->CreatePagedBuilder(*builder_config_);
 
@@ -364,15 +375,21 @@ void ModelInput::ReplaceAttentionMetaCreator(std::unique_ptr<AttentionMetaCreato
   flash_meta = attention_meta_creator_->CreateFlashAttentionMeta();
   shared_attention_meta = attention_meta_creator_->CreateSharedAttentionMeta();
 
-  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig {
-    *base_cfg_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
-        layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
-        context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
+  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig{
+      *base_cfg_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
+      layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
+      context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
 #if defined(ENABLE_KUNLUN)
-        ,
-        xpu_graph_mode_, &graph_rotary_pos_buf
+      ,
+      xpu_graph_mode_, &graph_rotary_pos_buf
 #endif  // ENABLE_KUNLUN
   });
+  // A replacement creator must receive the same split-pool geometry as the
+  // default creator; otherwise model-specific builders would index layer 61.
+  builder_config_->layer_num_per_block =
+      static_cast<int>(block_cache_layout_->GetBlockCacheLayout("kv-cache")->GetLayerNumPerBlock());
+  builder_config_->draft_block_size = draft_block_size_;
+  builder_config_->draft_kv_cache_layer_offsets = draft_kv_cache_layer_offsets_;
   flash_builder_ = attention_meta_creator_->CreateFlashBuilder(*builder_config_);
   paged_builder_ = attention_meta_creator_->CreatePagedBuilder(*builder_config_);
 }
@@ -421,6 +438,10 @@ void ModelInput::PrepareInputInfo(const std::vector<ForwardRequest>& forward_req
   shared_attention_meta.rotary_embedding_pos.shape = {0};
   shared_attention_meta.rotary_embedding_mask.shape = {0};
   shared_attention_meta.block_table.shape = {0};
+  if (runtime_config_.eagle3_step_num > 0) {
+    shared_attention_meta.eagle3_draft_kv_list.shape = {0};
+    shared_attention_meta.eagle3_draft_block_table.shape = {0};
+  }
   if (base_cfg_->dsa != nullptr) {
     auto& dsa_shared = *shared_attention_meta.GetDSA();
     dsa_shared.expanded_block_table.shape = {0};
@@ -504,7 +525,13 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
 
   PrepareVLRequest(forward_reqs);
   PrepareCutoffLayer(forward_reqs);
-  PrepareMainForwardGather(forward_reqs);
+  // Full-model NextN decoders such as EAGLE3 pass through this normal parse pipeline. Build their gather tensor here
+  // instead of overwriting the positions recorded by the preceding main forward.
+  if (run_mode == RunMode::kNextN) {
+    PrepareDraftGatherIndices(forward_reqs);
+  } else {
+    PrepareMainForwardGather(forward_reqs);
+  }
 
   PreparePrefill();
   PrepareDecode();
@@ -572,16 +599,16 @@ void ModelInput::PrepareVLRequest(const std::vector<ForwardRequest>& forward_req
   }
 }
 
-// is_mtp_step parameter eliminated. Method split into explicit names:
-// - PrepareMainForwardGather: called from main inference path (always is_mtp_step=false).
-// - PrepareMtpDraftGatherIndices: called from MTP path (always is_mtp_step=true).
+// Split from the former is_mtp_step flag:
+// - PrepareMainForwardGather: kMain records per-request hidden rows.
+// - PrepareDraftGatherIndices: kNextN (MTP and EAGLE3) builds the gather tensor from those rows.
 void ModelInput::PrepareMainForwardGather(const std::vector<ForwardRequest>& forward_reqs) {
   if (external_gather_idx_builder_) {
     external_gather_idx_builder_->UpdateMainForward(forward_reqs);
   }
 }
 
-void ModelInput::PrepareMtpDraftGatherIndices(const std::vector<ForwardRequest>& forward_reqs) {
+void ModelInput::PrepareDraftGatherIndices(const std::vector<ForwardRequest>& forward_reqs) {
   if (external_gather_idx_builder_) {
     external_gather_idx_builder_->BuildGatherIndices(forward_reqs);
   }
@@ -691,7 +718,7 @@ void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs
       continue;
     }
     if (forward_reqs[bs_idx].kv_cached_token_num == 0) {  // 首token的prefill情况
-      if (additional_tensors.empty()) {  // This is a plain text input.
+      if (additional_tensors.empty()) {                   // This is a plain text input.
         AppendMRotaryPositions(mrotary_embedding_pos_host, /*first_pos=*/0,
                                forward_reqs[bs_idx].forwarding_tokens->size(), /*offset=*/0);
         continue;
@@ -707,12 +734,11 @@ void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs
       // kv_cached 行 0 占位（kernel 按全局 q 行号读 positions[3 * token_idx]，prefix 行
       // mask=0 跳过），再生成有效行。
       const size_t kv_cached = static_cast<size_t>(forward_reqs[bs_idx].kv_cached_token_num);
-      const size_t first_pos = enable_blocked_multi_token_forwarding_kv_
-                                   ? forward_reqs[bs_idx].forwarding_tokens->size() -
-                                         forward_reqs[bs_idx].GetInputIdsLength()
-                                   : kv_cached;
-      const size_t pad_len =
-          enable_blocked_multi_token_forwarding_kv_ ? 0 : kv_cached * kMRotaryEmbeddingPosFactor;
+      const size_t first_pos =
+          enable_blocked_multi_token_forwarding_kv_
+              ? forward_reqs[bs_idx].forwarding_tokens->size() - forward_reqs[bs_idx].GetInputIdsLength()
+              : kv_cached;
+      const size_t pad_len = enable_blocked_multi_token_forwarding_kv_ ? 0 : kv_cached * kMRotaryEmbeddingPosFactor;
       mrotary_embedding_pos_host.insert(mrotary_embedding_pos_host.end(), pad_len, 0);
       AppendMRotaryPositions(mrotary_embedding_pos_host, first_pos,
                              forward_reqs[bs_idx].forwarding_tokens->size() - first_pos,
@@ -1113,8 +1139,8 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
           for (size_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
             const int32_t seq_len = seq_len_host.GetPtr<int32_t>()[f_req_idx];
             int32_t block_id =
-                forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids[(seq_len - 1) /
-                                                                  runtime_config_.attn_backend_config.block_token_num];
+                forward_reqs[f_req_idx]
+                    .atb_kv_cache_base_blk_ids[(seq_len - 1) / runtime_config_.attn_backend_config.block_token_num];
             int32_t adjusted_blk = block_id;  // K/V factor already baked in by BuildFlatKVCacheBlkIds.
             layers_slot_mapping_host[layer_idx * slot_mapping_dim_1 + f_req_idx] =
                 (adjusted_blk + layer_idx) * runtime_config_.attn_backend_config.block_token_num +

@@ -41,5 +41,6 @@ class FlashAttention {
   bool use_mrotary_ = false;
   bool use_xdrotary_ = false;
   bool enable_blocked_multi_token_forwarding_kv_;
+  bool use_draft_kv_pool_ = false;
 };
 }  // namespace ksana_llm

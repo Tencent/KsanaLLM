@@ -14,9 +14,8 @@ namespace ksana_llm {
 
 class NewModelInput {
  public:
-  // Defaults to kMain since BuildModelInput no longer takes a run_mode parameter for the main
-  // forward path; MtpDecoder::ExecuteForward explicitly overrides this to kNextN after
-  // BuildModelInput returns.
+  // Defaults to kMain. Eagle3DraftDecoder passes kNextN into BuildModelInput so
+  // reorder is skipped; MtpDecoder still overrides this to kNextN after BuildModelInput.
   RunMode run_mode = RunMode::kMain;
 
   // The schedule output.

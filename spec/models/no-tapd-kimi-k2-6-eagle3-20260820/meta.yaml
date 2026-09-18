@@ -1,0 +1,102 @@
+skill_version: "0.4.1"
+status: done
+complexity: XL
+work_type: feature
+subdomain: models
+cross_subdomains:
+  - cache_manager
+  - scheduler
+  - distributed
+
+source:
+  type: tapd
+  id: "136538764"
+  url: "https://tapd.woa.com/tapd_fe/70131059/story/detail/1070131059136538764"
+  workspace_id: "70131059"
+  fetch_status: n/a
+  upload_status: pending
+
+tapd_sync:
+  last_synced: null
+  action: update
+  entry_type: stories
+  entry_id: "136538764"
+  workspace_id: "70131059"
+  fields: [description]
+  artifact: change-plan
+  skipped: mcp-error
+
+execution_env:
+  coding:
+    agent: "codex"
+    last_active: "2026-08-21T12:40:43+08:00"
+  container:
+    agent: "codex"
+    last_run: "2026-08-21T12:40:43+08:00"
+
+models:
+  review: opus
+
+handoff:
+  pending: false
+  manifest: 2-handoff-manifest.json
+  produced_at: "2026-08-21T12:40:43+08:00"
+  produced_by_commit: "9b1e56bd2c599a1bf1d542221e0128293f3e64b1"
+  consumed_at: "2026-08-21T12:40:43+08:00"
+  consumed_by_commit: "9b1e56bd2c599a1bf1d542221e0128293f3e64b1"
+
+verify_attempts: 0
+max_retries: 3
+
+artifacts:
+  clarification: {produced_at: "2026-08-20T21:46:51+08:00", stale: false, revision: 1, produced_by_env: coding}
+  context-snapshot: {produced_at: "2026-08-20T22:13:37+08:00", stale: false, revision: 2, produced_by_env: coding, updated_by_stages: [clarify, design]}
+  change-plan: {produced_at: "2026-08-20T22:13:37+08:00", stale: false, revision: 1, produced_by_env: coding}
+  coding-snapshot: {produced_at: "2026-08-21T12:40:43+08:00", stale: false, revision: 2, produced_by_env: coding}
+  verify-report:
+    compile: {produced_at: "2026-08-21T12:40:43+08:00", stale: false, revision: 2, produced_by_env: container, result: pass}
+    unit: {produced_at: "2026-08-21T12:40:43+08:00", stale: false, revision: 2, produced_by_env: container, result: pass}
+    integration: {produced_at: "2026-08-21T12:40:43+08:00", stale: false, revision: 2, produced_by_env: container, result: not_run}
+  reviews:
+    - {produced_at: "2026-08-21T10:42:43+08:00", stale: false, revision: 2, produced_by_env: coding, mode: verify_informed, model: "gpt-5.6-sol max", result: passed_with_warnings, path: "4-reviews/20260820-2319-verify_informed.md"}
+
+knowledge_base_feedback:
+  status: done
+  proposal_count: 4
+  applied_at: "2026-08-21T10:54:21+08:00"
+
+status_history:
+  - {status: draft, at: "2026-08-20T21:46:51+08:00", by: /ai-clarify, env: coding, reason: "conversation-based feature clarification created"}
+  - {status: draft, at: "2026-08-20T21:55:07+08:00", by: /ai-clarify, env: coding, reason: "associated existing TAPD story; upload pending because TAPD MCP is unavailable"}
+  - {status: draft, at: "2026-08-20T21:59:32+08:00", by: /ai-design, env: coding, reason: "started code projection from validated clarification"}
+  - {status: designing, at: "2026-08-20T22:13:37+08:00", by: /ai-design, env: coding, reason: "completed executable code projection and context supplement; TAPD upload remains pending because TAPD MCP is unavailable"}
+  - {status: designing, at: "2026-08-20T22:24:16+08:00", by: /ai-go, env: coding, reason: "started implementation audit and completion from approved change plan"}
+  - {status: pending_verification, at: "2026-08-20T22:49:39+08:00", by: /ai-go, env: coding, reason: "completed 29/29 change-plan audit, restored sampling_token_num via shared guard, and passed local compile plus 46 focused tests; handoff ready"}
+  - {status: pending_verification, at: "2026-08-20T22:54:40+08:00", by: /ai-verify, env: container, reason: "started cold verification; handoff pending and produced_by_commit checks passed"}
+  - {status: verifying, at: "2026-08-20T22:56:59+08:00", by: /ai-verify, env: container, reason: "container compile passed and all 46 manifest-scoped unit tests passed; integration not run because manifest supplied no executable integration parameters"}
+  - {status: verifying, at: "2026-08-20T23:02:15+08:00", by: /ai-review, env: coding, reason: "started verify-informed review with user-authorized gpt-5.6-sol max one-time model override"}
+  - {status: reviewing, at: "2026-08-20T23:19:59+08:00", by: /ai-review, env: coding, reason: "verify-informed review found P1=1 and P2=2; global cache must be gated before confirmation review"}
+  - {status: developing, at: "2026-08-21T10:09:38+08:00", by: /ai-go --redo, env: coding, reason: "started repair for verify-informed review revision 1; archived coding snapshot revision 1 and marked downstream verification and review artifacts stale"}
+  - {status: pending_verification, at: "2026-08-21T10:20:28+08:00", by: /ai-go --redo, env: coding, reason: "completed review repairs: gated Eagle3 global/remote cache, restored three Kimi plugin guards, and passed local compile plus 47 focused tests; revision 2 handoff ready"}
+  - {status: pending_verification, at: "2026-08-21T10:25:46+08:00", by: /ai-verify, env: container, reason: "entered verification; Phase 0 marker complete and Phase 1 cold-start checks passed: handoff pending, commit matched, retry_count 0/3; entering mandatory compile"}
+  - {status: pending_verification, at: "2026-08-21T10:27:12+08:00", by: /ai-verify, env: container, reason: "Phase 2 compile passed for all 9 manifest-derived targets; entering Phase 3 unit tests"}
+  - {status: pending_verification, at: "2026-08-21T10:28:18+08:00", by: /ai-verify, env: container, reason: "Phase 3 unit tests passed: 47 passed and 0 failed across all 9 manifest commands; entering Phase 4 integration decision"}
+  - {status: pending_verification, at: "2026-08-21T10:28:18+08:00", by: /ai-verify, env: container, reason: "Phase 4 integration requested but not run because the manifest contains no executable integration parameters; entering Phase 5 report and state finalization"}
+  - {status: verifying, at: "2026-08-21T10:30:38+08:00", by: /ai-verify, env: container, reason: "Phase 5/6 complete: compile passed and all 47 manifest-scoped unit tests passed; integration not run because manifest supplied no executable parameters; revision 2 handoff consumed"}
+  - {status: verifying, at: "2026-08-21T10:37:02+08:00", by: /ai-review, env: coding, reason: "Phase 0 started: verify-informed confirmation review using the prior review model gpt-5.6-sol max; reviewing revision 2 verification and redo repairs"}
+  - {status: verifying, at: "2026-08-21T10:37:56+08:00", by: /ai-review, env: coding, reason: "Phase 0/1 complete: model and scope confirmed; revision 2 upstream artifacts are fresh and the prior same-mode review has two resolved fixes; entering findings review"}
+  - {status: verifying, at: "2026-08-21T10:41:18+08:00", by: /ai-review, env: coding, reason: "Phase 2 complete: both prior code findings are confirmed resolved with no new P0/P1; entering L1/L2/L3 spec-compliance checks"}
+  - {status: verifying, at: "2026-08-21T10:42:22+08:00", by: /ai-review, env: coding, reason: "Phase 3 complete: L1/L1-prime/L2 passed and L3 passed with R-TEST-02/R-TEST-03 warnings because production-equivalent integration remains unrun; entering report finalization"}
+  - {status: reviewing, at: "2026-08-21T10:42:43+08:00", by: /ai-review, env: coding, reason: "Phase 4/5 complete: verify-informed confirmation revision 2 passed with P0=0, P1=0, P2=2; both prior fixes confirmed resolved and the workflow may proceed to ai-reflect"}
+  - {status: reviewing, at: "2026-08-21T10:47:12+08:00", by: /ai-reflect, env: coding, reason: "Phase 0 started: reviewing final artifacts and preparing an ai_docs update dry-run; no knowledge-base writes are authorized yet"}
+  - {status: reviewing, at: "2026-08-21T10:48:14+08:00", by: /ai-reflect, env: coding, reason: "Phase 0/1 complete: standard reviewing entry state confirmed; context gap, review summary, and revision 2 verification evidence read"}
+  - {status: reviewing, at: "2026-08-21T10:48:14+08:00", by: /ai-reflect, env: coding, reason: "Phase 2 complete: four non-obvious cross-module ai_docs candidates retained after checking existing documentation for duplication"}
+  - {status: reviewing, at: "2026-08-21T10:48:14+08:00", by: /ai-reflect, env: coding, reason: "Phase 3 dry-run prepared: knowledge-base feedback marked proposed and awaiting explicit go, edit instructions, or skip; ai_docs remains unchanged"}
+  - {status: reviewing, at: "2026-08-21T10:54:21+08:00", by: /ai-reflect, env: coding, reason: "Phase 4 complete: user redirected all four knowledge proposals away from generated ai_docs into docs/design/speculative_decoding/kimi-k2-6-eagle3.md; document written and validated, ai_docs unchanged"}
+  - {status: done, at: "2026-08-21T10:54:21+08:00", by: /ai-reflect, env: coding, reason: "Phase 5 complete: knowledge feedback applied to the maintained design documentation and the Kimi-K2.6 Eagle3 workflow is closed"}
+  - {status: done, at: "2026-08-21T12:40:43+08:00", by: branch-rewrite, env: coding, reason: "rebuilt Eagle3 history on origin/master, retained the required llama_eagle3_layer edit, excluded all Kimi multimodal plugin changes, and reverified 9 build targets plus 47 focused tests"}
+
+skipped_phases: []
+paused_from: null
+blocked_reason: null
+blocked_at: null

@@ -48,6 +48,7 @@ struct DeepSeekV3Config : public BaseModelConfig {
   MlaConfig mla_config;
   // Config for dsa
   DsaConfig dsa_config;
+  Eagle3DraftConfig eagle3_config;
 
   bool load_bias = true;               // Check if load all weights bias.
   bool is_compressed_tensors = false;  // compressed-tensors quant format (weight already transposed)

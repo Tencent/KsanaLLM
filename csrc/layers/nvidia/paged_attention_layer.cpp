@@ -71,8 +71,8 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   const bool multi_bucket = inputs.bucket_batch_size >= 0;
   // In multi-bucket mode `kv_list` is a per-bucket view whose shape[1] is this bucket's block count
   // times 2, so the per-layer stride comes from it; forward_shape[5] is the sum over all buckets.
-  int layer_block_num = multi_bucket ? static_cast<int>(inputs.kv_list->shape[1] / 2)
-                                     : static_cast<int>(inputs.forward_shape->shape[5]);
+  int layer_block_num =
+      multi_bucket ? static_cast<int>(inputs.kv_list->shape[1] / 2) : static_cast<int>(inputs.forward_shape->shape[5]);
   int max_tokens = inputs.forward_shape->shape[4];
   int batch_size = multi_bucket ? inputs.bucket_batch_size : static_cast<int>(inputs.forward_shape->shape[3]);
   // Read the real total decode tokens from forward_shape[12] (dp_decode_tokens).
@@ -85,8 +85,9 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   // Start of this bucket's slice: past the prefill region, then past the preceding buckets.
   size_t skipped_tokens = query.shape[0] - decode_tokens + inputs.bucket_offset_tokens;
 
+  const int cache_layer_index = this->layer_index_;
   void** const k_list_base = kv_list.GetPtr<void*>();
-  void** const k_list = k_list_base + static_cast<size_t>(this->layer_index_ * layer_block_num * 2);
+  void** const k_list = k_list_base + static_cast<size_t>(cache_layer_index * layer_block_num * 2);
   void** const v_list = k_list + layer_block_num;
 
   Tensor& out = output_tensors[0];
@@ -103,8 +104,8 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   if (enable_blocked_multi_token_forwarding_kv_ || use_flashinfer_for_decode_) {
     kv_cache_block_num = *(inputs.layer_kv_cache_ptr->GetPtr<int64_t>());
     layer_kv_cache_ptr = inputs.layer_kv_cache_ptr->GetPtr<void*>() + 1;
-    k_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2];
-    v_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2 + 1];
+    k_cache_ptr = layer_kv_cache_ptr[cache_layer_index * 2];
+    v_cache_ptr = layer_kv_cache_ptr[cache_layer_index * 2 + 1];
     block_table_ptr = inputs.block_table->GetPtr<int32_t>();
     max_blocks_per_seq = inputs.block_table->shape[1];
   }
@@ -143,7 +144,8 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
       shared_pinned_host_workspace_, k_cache_ptr, v_cache_ptr, block_table_ptr, kv_cache_block_num, max_blocks_per_seq,
       this->enable_qk_pre_norm_before_rotary_pos_, this->no_rope_, this->attn_temperature_tuning_, this->attn_scale_,
       this->floor_scale_, this->enable_blocked_multi_token_forwarding_kv_, is_first_layer_on_node,
-      use_flashinfer_for_decode_, use_hpc_attention_, flashinfer_prefill_helper_.get());
+      use_flashinfer_for_decode_, use_hpc_attention_, inputs.allow_paged_fa3,
+      this->workspace_buffer_ ? this->workspace_buffer_->GetPtr<void>() : nullptr, flashinfer_prefill_helper_.get());
 
   return Status();
 }

@@ -20,6 +20,8 @@ class CreateBlockManagerRequest : public IpcRequest {
   virtual Status Deserialize(const void* ptr) override;
 
   BlockAllocatorManagerConfig block_allocator_manager_config;
+  // Optional EAGLE3 Draft allocator config; empty means MHA Draft is disabled.
+  BlockAllocatorManagerConfig draft_block_allocator_manager_config;
   // Optional SWA block allocator config; empty map means SWA is disabled.
   BlockAllocatorManagerConfig swa_block_allocator_manager_config;
   // Optional Mamba block allocator config; empty map means Mamba is disabled.
@@ -42,6 +44,7 @@ class CreateBlockManagerCallable : public IpcCallable {
   virtual Status Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) override;
 
   void SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> block_allocator_manager);
+  void SetDraftBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> draft_block_allocator_manager);
   void SetSwaBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> swa_block_allocator_manager);
   void SetMambaBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> mamba_block_allocator_manager);
 
@@ -65,6 +68,8 @@ class CreateBlockManagerCallable : public IpcCallable {
 
  private:
   std::shared_ptr<BlockAllocatorManagerInterface> block_allocator_manager_ = nullptr;
+  // Draft has a physical allocator but no independent scheduler/cache manager.
+  std::shared_ptr<BlockAllocatorManagerInterface> draft_block_allocator_manager_ = nullptr;
   // Optional SWA block allocator manager; nullptr means SWA is disabled.
   std::shared_ptr<BlockAllocatorManagerInterface> swa_block_allocator_manager_ = nullptr;
   std::shared_ptr<BlockAllocatorManagerInterface> mamba_block_allocator_manager_ = nullptr;

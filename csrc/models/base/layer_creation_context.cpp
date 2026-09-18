@@ -4,6 +4,7 @@
 
 #include "models/base/layer_creation_context.h"
 
+#include "configure/environment.h"
 #include "utils/singleton.h"
 
 namespace ksana_llm {
@@ -11,14 +12,20 @@ namespace ksana_llm {
 void LayerCreationContext::Init(std::shared_ptr<BaseWeight> base_weight_, std::shared_ptr<Context> context_, int rank_,
                                 PipelineConfig& pipeline_config_, const RuntimeConfig& runtime_config,
                                 BufferManager* buffer_mgr) {
-  auto base_cfg_ptr = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
-  this->base_cfg = base_cfg_ptr.get();
+  Init(base_weight_, context_, rank_, pipeline_config_, *Singleton<Environment>::GetInstance()->GetBaseModelConfig(),
+       runtime_config, buffer_mgr);
+}
+
+void LayerCreationContext::Init(std::shared_ptr<BaseWeight> base_weight_, std::shared_ptr<Context> context_, int rank_,
+                                PipelineConfig& pipeline_config_, const BaseModelConfig& model_config,
+                                const RuntimeConfig& runtime_config, BufferManager* buffer_mgr) {
+  this->base_cfg = &model_config;
   // Update runtime config, because runtime_config maybe changed.
   Singleton<Environment>::GetInstance()->GetRuntimeConfig(this->runtime_config);
 
   base_weight = base_weight_;
   matmul_layer_factory = std::make_shared<MatMulLayerFactory>(this->runtime_config, rank_, context_);
-  if (base_cfg_ptr->moe != nullptr) {
+  if (model_config.moe != nullptr) {
     moe_layer_factory = std::make_shared<MoeLayerFactory>(this->runtime_config, rank_, context_);
   }
   workspace_mgr = std::make_shared<LayerWorkspaceManager>(rank_);
@@ -26,7 +33,7 @@ void LayerCreationContext::Init(std::shared_ptr<BaseWeight> base_weight_, std::s
 
   context = context_;
   rank = rank_;
-  weight_type = base_cfg_ptr->weight_data_type;
+  weight_type = model_config.weight_data_type;
   input_type = runtime_config.inter_data_type;  // Same to model_config_.weight_data_type rightnow, may different later
   output_type = runtime_config.inter_data_type;
   pipeline_config = pipeline_config_;
@@ -37,18 +44,25 @@ void ModelCreationConfig::Init(const RuntimeConfig& runtime_config, const Tensor
                                const Tensor& compress_cos_sin_cache_tensor_, PositionEncoding position_encoding,
                                bool reuse_prefix_caching, int layer_num_on_node, const int* mrope_section_ptr,
                                const int* xdrope_section_ptr) {
-  auto env = Singleton<Environment>::GetInstance();
-  auto base_cfg = env->GetBaseModelConfig();
-  const int size_per_head = base_cfg->size_per_head;
-  const int head_num_per_tp = base_cfg->head_num / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
+  Init(*Singleton<Environment>::GetInstance()->GetBaseModelConfig(), runtime_config, cos_sin_cache_tensor_,
+       compress_cos_sin_cache_tensor_, position_encoding, reuse_prefix_caching, layer_num_on_node, mrope_section_ptr,
+       xdrope_section_ptr);
+}
+
+void ModelCreationConfig::Init(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config,
+                               const Tensor& cos_sin_cache_tensor_, const Tensor& compress_cos_sin_cache_tensor_,
+                               PositionEncoding position_encoding, bool reuse_prefix_caching, int layer_num_on_node,
+                               const int* mrope_section_ptr, const int* xdrope_section_ptr) {
+  const int size_per_head = model_config.size_per_head;
+  const int head_num_per_tp = model_config.head_num / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
   const int num_kv_heads_per_tp =
-      DivRoundUp(base_cfg->num_key_value_heads, runtime_config.parallel_basic_config.attn_tensor_parallel_size);
+      DivRoundUp(model_config.num_key_value_heads, runtime_config.parallel_basic_config.attn_tensor_parallel_size);
   BatchSchedulerConfig batch_scheduler_config;
-  env->GetBatchSchedulerConfig(batch_scheduler_config);
+  Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
 
-  layernorm_config.layernorm_eps = base_cfg->layernorm_eps;
+  layernorm_config.layernorm_eps = model_config.layernorm_eps;
 
-  attn_config.layer_info = ConvertModelConfigToLayerCreateInfo(*base_cfg);
+  attn_config.layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
   attn_config.layer_info.layer_num_on_node = layer_num_on_node;
   attn_config.layer_info.head_num_per_tp = head_num_per_tp;
   attn_config.layer_info.num_kv_heads_per_tp = num_kv_heads_per_tp;
@@ -64,11 +78,11 @@ void ModelCreationConfig::Init(const RuntimeConfig& runtime_config, const Tensor
   attn_config.layer_info.mrope_section_ptr = mrope_section_ptr;
   attn_config.layer_info.xdrope_section_ptr = xdrope_section_ptr;
   attn_config.layer_info.reuse_prefix_caching = reuse_prefix_caching;
-  attn_config.layer_info.k_scales_ptr = base_cfg->k_scales.data();
-  attn_config.layer_info.k_scales_size = base_cfg->k_scales.size();
-  attn_config.layer_info.v_scales_ptr = base_cfg->v_scales.data();
-  attn_config.layer_info.v_scales_size = base_cfg->v_scales.size();
-  attn_config.compress_rope_theta = base_cfg->dsv4_attn ? base_cfg->dsv4_attn->compress_rope_theta : 160000.0f;
+  attn_config.layer_info.k_scales_ptr = model_config.k_scales.data();
+  attn_config.layer_info.k_scales_size = model_config.k_scales.size();
+  attn_config.layer_info.v_scales_ptr = model_config.v_scales.data();
+  attn_config.layer_info.v_scales_size = model_config.v_scales.size();
+  attn_config.compress_rope_theta = model_config.dsv4_attn ? model_config.dsv4_attn->compress_rope_theta : 160000.0f;
 }
 
 }  // namespace ksana_llm

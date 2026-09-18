@@ -31,8 +31,7 @@ using mha_fwd_fa3_ptr = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tenso
         seqused_q_,  // b. If given, only this many elements of each batch element's queries and outputs are used.
     std::optional<at::Tensor>
         seqused_k_,  // b. If given, only this many elements of each batch element's keys are used.
-    std::optional<int64_t> max_seqlen_q_,
-    std::optional<int64_t> max_seqlen_k_,
+    std::optional<int64_t> max_seqlen_q_, std::optional<int64_t> max_seqlen_k_,
     std::optional<at::Tensor> page_table_,      // (b_k, max_num_pages_per_seq)
     std::optional<at::Tensor> kv_batch_idx_,    // b. indices to index into the KV cache
     std::optional<at::Tensor> leftpad_k_,       // b
@@ -181,8 +180,7 @@ std::vector<at::Tensor> mha_fwd_fa3(
         seqused_q_,  // b. If given, only this many elements of each batch element's queries and outputs are used.
     std::optional<at::Tensor>
         seqused_k_,  // b. If given, only this many elements of each batch element's keys are used.
-    std::optional<int64_t> max_seqlen_q_,
-    std::optional<int64_t> max_seqlen_k_,
+    std::optional<int64_t> max_seqlen_q_, std::optional<int64_t> max_seqlen_k_,
     std::optional<at::Tensor> page_table_,      // (b_k, max_num_pages_per_seq)
     std::optional<at::Tensor> kv_batch_idx_,    // b. indices to index into the KV cache
     std::optional<at::Tensor> leftpad_k_,       // b
@@ -197,7 +195,6 @@ std::vector<at::Tensor> mha_fwd_fa3(
     bool is_rotary_interleaved,  // if true, rotary combines indices 0 & 1, else indices 0 & rotary_dim / 2
     std::optional<at::Tensor> scheduler_metadata_,  // (b + 1)
     int64_t num_splits, std::optional<bool> pack_gqa_, int64_t sm_margin);
-
 
 std::vector<at::Tensor> mha_varlen_fwd_vllm_flash_attn_v26(
     at::Tensor &q,        // total_q x num_heads x head_size, total_q := \sum_{i=0}^{b} s_i
@@ -336,22 +333,24 @@ struct MhaVarlenFwdParams {
   int num_splits = 1;
   c10::optional<bool> pack_gqa = c10::nullopt;
   int sm_margin = 0;
+  // Paged FA3 opt-in. Forced and AUTO FA3 both require this when block_table is set.
+  bool allow_paged_fa3 = false;
 };
 
 // A struct to hold all possible parameters for mha_fwd_kvcache.
 struct MhaFwdKVCacheParams {
-  at::Tensor q;  // Support both value and reference types
-  at::Tensor k_cache;  // Support both value and reference types
-  at::Tensor v_cache;  // Support both value and reference types
+  at::Tensor q;                                // Support both value and reference types
+  at::Tensor k_cache;                          // Support both value and reference types
+  at::Tensor v_cache;                          // Support both value and reference types
   c10::optional<at::Tensor> k = c10::nullopt;  // Remove const for compatibility
   c10::optional<at::Tensor> v = c10::nullopt;  // Remove const for compatibility
   c10::optional<at::Tensor> qv = c10::nullopt;
-  c10::optional<at::Tensor> seqlens_k;  // Remove const for compatibility
+  c10::optional<at::Tensor> seqlens_k;                  // Remove const for compatibility
   c10::optional<at::Tensor> rotary_cos = c10::nullopt;  // Remove const for compatibility
   c10::optional<at::Tensor> rotary_sin = c10::nullopt;  // Remove const for compatibility
   c10::optional<at::Tensor> rotary_seqlens = c10::nullopt;
   c10::optional<at::Tensor> cache_batch_idx = c10::nullopt;  // Remove const for compatibility
-  c10::optional<at::Tensor> leftpad_k = c10::nullopt;  // Remove const for compatibility
+  c10::optional<at::Tensor> leftpad_k = c10::nullopt;        // Remove const for compatibility
   c10::optional<at::Tensor> block_table = c10::nullopt;
   c10::optional<at::Tensor> seqlen_q = c10::nullopt;  // Add seqlen_q field for FA3
   c10::optional<at::Tensor> cu_seqlens_k_new = c10::nullopt;
@@ -373,11 +372,13 @@ struct MhaFwdKVCacheParams {
   c10::optional<at::Tensor> scheduler_metadata = c10::nullopt;
   c10::optional<bool> pack_gqa = c10::nullopt;
   int sm_margin = 0;
+  // Paged FA3 opt-in. Forced and AUTO FA3 both require this when block_table is set.
+  bool allow_paged_fa3 = false;
 };
 
 // Unified interface functions that handle version selection
-std::vector<at::Tensor> InvokeMhaVarlenFwd(MhaVarlenFwdParams& params);
-void InvokeMhaFwdKvcCache(MhaFwdKVCacheParams& params);
+std::vector<at::Tensor> InvokeMhaVarlenFwd(MhaVarlenFwdParams &params);
+void InvokeMhaFwdKvcCache(MhaFwdKVCacheParams &params);
 
 // Helper function to check if FA3 is actually being used.
 // Means "FA3 will actually be dispatched" (includes the architecture check), not "FA3 is selected

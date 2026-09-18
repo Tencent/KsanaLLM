@@ -11,6 +11,7 @@
 #include <string>
 
 #include "cache_manager/cache_layout/mamba_cache_layout.h"
+#include "configure/global_context.h"
 #include "configure/yaml_reader.h"
 #include "gtest/gtest.h"
 #include "loguru.hpp"
@@ -453,6 +454,73 @@ class ScheduleConfigParserTest : public ::testing::Test {
     file << "    model_dir: \"" << model_dir.string() << "\"\n";
     file.close();
     return temp_file_path.string();
+  }
+
+  std::string CreateEagle3YamlConfig(size_t eagle3_step_num, bool enable_speculative_decoding = false) {
+    const std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    const std::filesystem::path temp_file_path =
+        temp_dir / ("schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml");
+    temp_files_.push_back(temp_file_path.string());
+
+    const std::filesystem::path model_dir = temp_dir / ("test_model_dir_" + std::to_string(test_file_counter_));
+    temp_dirs_.push_back(model_dir.string());
+    if (std::filesystem::exists(model_dir)) {
+      std::filesystem::remove_all(model_dir);
+    }
+    std::filesystem::create_directory(model_dir);
+
+    std::ofstream file(temp_file_path);
+    if (!file.is_open()) {
+      return "";
+    }
+    file << "setting:\n";
+    file << "  global:\n";
+    file << "    tensor_para_size: 1\n";
+    file << "    pipeline_para_size: 1\n";
+    file << "  batch_scheduler:\n";
+    file << "    max_token_len: 4096\n";
+    file << "    max_step_tokens: 4096\n";
+    file << "    max_batch_size: 8\n";
+    file << "    eagle3_step_num: " << eagle3_step_num << "\n";
+    file << "    enable_speculative_decoding: " << (enable_speculative_decoding ? "true" : "false") << "\n";
+    file << "  block_manager:\n";
+    file << "    block_token_num: 16\n";
+    file << "    reserved_device_memory_ratio: 0.01\n";
+    file << "  attn_backend:\n";
+    file << "    enable_blocked_multi_token_forwarding_kv: false\n";
+    file << "model_spec:\n";
+    file << "  base_model:\n";
+    file << "    model_dir: \"" << model_dir.string() << "\"\n";
+    file.close();
+    return temp_file_path.string();
+  }
+
+  bool WriteEagle3DraftConfig(const std::filesystem::path &model_dir) {
+    const std::filesystem::path draft_dir = model_dir / "draft_model";
+    std::filesystem::create_directory(draft_dir);
+    std::ofstream file(draft_dir / "config.json");
+    if (!file.is_open()) {
+      return false;
+    }
+    file << R"({
+  "architectures": ["LlamaForCausalLMEagle3"],
+  "hidden_size": 16,
+  "intermediate_size": 32,
+  "num_attention_heads": 2,
+  "num_key_value_heads": 1,
+  "head_dim": 8,
+  "vocab_size": 64,
+  "max_position_embeddings": 4096,
+  "rms_norm_eps": 0.000001,
+  "rope_theta": 50000.0,
+  "rope_scaling": {
+    "rope_type": "yarn",
+    "factor": 2.0,
+    "original_max_position_embeddings": 2048
+  },
+  "eagle_aux_hidden_state_layer_ids": [1, 5, 10]
+})";
+    return true;
   }
 
   void CleanupTempFiles() {
@@ -1982,6 +2050,28 @@ TEST_F(ScheduleConfigParserTest, MambaLayoutPropagatesBlockSize) {
   EXPECT_EQ(block_config.mamba_device_allocator_config.block_size, 200u);
 }
 
+TEST_F(ScheduleConfigParserTest, KvCacheLayoutPropagatesBlockMetadata) {
+  class TestBlockCacheLayout : public BaseBlockCacheLayout {
+   public:
+    size_t GetBlockCacheSize() override { return 64; }
+    size_t GetLayerNumPerBlock() override { return 17; }
+  };
+
+  class TestModelCacheLayout : public BaseModelCacheLayout {
+   public:
+    TestModelCacheLayout() { RegisterBlockCacheLayout("kv-cache", std::make_shared<TestBlockCacheLayout>()); }
+  };
+
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_layer = 2;
+  ASSERT_TRUE(parser_->InitializeBlockManagerConfig(*model_config, std::make_shared<TestModelCacheLayout>()).OK());
+
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_EQ(runtime_config.attn_backend_config.block_size, 64u);
+  EXPECT_EQ(runtime_config.attn_backend_config.layer_num_per_block, 17u);
+}
+
 TEST_F(ScheduleConfigParserTest, MambaBlockNumRatioReadFromYaml) {
   std::string yaml_path = CreateTempYamlConfigWithSwa(/*swa_block_num_ratio=*/-1.0f,
                                                       /*enable_non_contiguous_swa_mode=*/false,
@@ -2173,8 +2263,7 @@ TEST_F(ScheduleConfigParserTest, EventDrivenPpBatchNumIsDerivedFromPipelineSizeA
       pipeline_config.world_size = pipeline_stage_count;
       parser_->SetPipelineConfig(pipeline_config);
 
-      const size_t expected_max_pp_batch_num =
-          pipeline_stage_count + static_cast<size_t>(enable_build_ahead);
+      const size_t expected_max_pp_batch_num = pipeline_stage_count + static_cast<size_t>(enable_build_ahead);
       BatchSchedulerConfig batch_config;
       ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
       EXPECT_EQ(batch_config.max_pp_batch_num, expected_max_pp_batch_num);
@@ -2664,5 +2753,131 @@ TEST_F(ScheduleConfigParserTest, NonKunlunEnableCudaGraphDoesNotInjectXmlirEnv) 
 }
 
 #endif  // ENABLE_KUNLUN
+
+TEST_F(ScheduleConfigParserTest, Eagle3StepIsDisabledWithoutDiscoveredDraft) {
+  const std::string yaml_path = CreateEagle3YamlConfig(/*eagle3_step_num=*/3);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = MakeDenseModelConfig();
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+
+  BatchSchedulerConfig batch_config;
+  ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
+  EXPECT_EQ(batch_config.eagle3_step_num, 0u);
+}
+
+TEST_F(ScheduleConfigParserTest, Eagle3RejectsCpuSpeculativeDecoding) {
+  const std::string yaml_path = CreateEagle3YamlConfig(/*eagle3_step_num=*/2, /*enable_speculative_decoding=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = MakeDenseModelConfig();
+  model_config->eagle3_config.draft_model_path = "/synthetic/eagle3/draft_model";
+  model_config->eagle3 = &model_config->eagle3_config;
+  EXPECT_ANY_THROW(parser_->ParseScheduleConfig(yaml_reader, *model_config));
+}
+
+TEST_F(ScheduleConfigParserTest, Eagle3ConfiguresRuntimeAndPairedDraftKvPool) {
+  EnvGuard max_blocks_guard("KLLM_MAX_DEVICE_BLOCKS");
+  unsetenv("KLLM_MAX_DEVICE_BLOCKS");
+
+  const std::string yaml_path = CreateEagle3YamlConfig(/*eagle3_step_num=*/2);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  const std::filesystem::path model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+  ASSERT_TRUE(WriteEagle3DraftConfig(model_dir));
+
+  auto model_config = MakeDenseModelConfig();
+  model_config->model_dir = model_dir.string();
+  model_config->type = "deepseek_v3";
+  model_config->num_layer = 10;
+  model_config->hidden_units = 16;
+  model_config->vocab_size = 64;
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+  model_config->weight_data_type = TYPE_BF16;
+  model_config->eagle3_config.draft_model_path = (model_dir / "draft_model").string();
+  model_config->eagle3 = &model_config->eagle3_config;
+
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_TRUE(runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv);
+
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_EQ(runtime_config.eagle3_step_num, 2u);
+  EXPECT_EQ(model_config->eagle3_config.draft_layer_idx, 10);
+  EXPECT_EQ(model_config->eagle3_config.architecture, Eagle3Architecture::kLlamaForCausalLMEagle3);
+  EXPECT_EQ(model_config->eagle3_config.aux_layer_inputs, (std::vector<uint32_t>{1, 5, 10}));
+
+  class TestBlockCacheLayout : public BaseBlockCacheLayout {
+   public:
+    explicit TestBlockCacheLayout(size_t block_size, size_t layer_num)
+        : block_size_(block_size), layer_num_(layer_num) {}
+    size_t GetBlockCacheSize() override { return block_size_; }
+    size_t GetLayerNumPerBlock() override { return layer_num_; }
+
+   private:
+    size_t block_size_;
+    size_t layer_num_;
+  };
+  class TestModelCacheLayout : public BaseModelCacheLayout {
+   public:
+    TestModelCacheLayout() {
+      RegisterBlockCacheLayout("kv-cache", std::make_shared<TestBlockCacheLayout>(64, 10));
+      RegisterBlockCacheLayout("draft-kv-cache", std::make_shared<TestBlockCacheLayout>(32, 1));
+    }
+  };
+
+  ASSERT_TRUE(parser_->InitializeBlockManagerConfig(*model_config, std::make_shared<TestModelCacheLayout>()).OK());
+  PipelineConfig pipeline_config;
+  ASSERT_TRUE(parser_->GetPipelineConfig(pipeline_config).OK());
+  EXPECT_EQ(pipeline_config.lower_nextn_layer_idx, 10);
+  EXPECT_EQ(pipeline_config.upper_nextn_layer_idx, 10);
+
+  BlockManagerConfig block_config;
+  ASSERT_TRUE(parser_->GetBlockManagerConfig(block_config).OK());
+  EXPECT_EQ(block_config.device_allocator_config.block_size, 64u);
+  EXPECT_EQ(block_config.draft_device_allocator_config.block_size, 32u);
+  EXPECT_EQ(block_config.draft_device_allocator_config.block_token_num, 16u);
+  block_config.block_device_memory_ratio = 1.0f;
+  block_config.block_host_memory_factor = 0.0f;
+  parser_->SetBlockManagerConfig(block_config);
+
+  BatchSchedulerConfig batch_config;
+  ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
+  batch_config.launch_block_threshold = 0;
+  batch_config.max_step_token_num = 1;
+  batch_config.max_token_len = 1;
+  batch_config.swa_block_num_ratio = 0.0f;
+  batch_config.mamba_block_num_ratio = 0.0f;
+  parser_->SetBatchSchedulerConfig(batch_config);
+
+  ASSERT_TRUE(parser_->CalculateBlockNumber(/*device_free=*/960, /*device_total=*/960).OK());
+  ASSERT_TRUE(parser_->GetBlockManagerConfig(block_config).OK());
+  EXPECT_EQ(block_config.device_allocator_config.blocks_num, 10u);
+  EXPECT_EQ(block_config.draft_device_allocator_config.blocks_num, 10u);
+}
+
+TEST_F(ScheduleConfigParserTest, GlobalContextCombinesMtpAndEagle3Steps) {
+  auto environment = std::make_shared<Environment>();
+  BatchSchedulerConfig batch_config;
+  batch_config.mtp_step_num = 2;
+  batch_config.eagle3_step_num = 3;
+  environment->SetBatchSchedulerConfig(batch_config);
+
+  GlobalContext global_context(/*tensor_parallel_size=*/1, /*attn_data_parallel_size=*/1,
+                               /*max_multi_batch_size=*/1, environment);
+  EXPECT_EQ(global_context.GetMtpStepNum(), 2u);
+  EXPECT_EQ(global_context.GetEagle3StepNum(), 3u);
+  EXPECT_EQ(global_context.GetDraftStepNum(), 5u);
+}
 
 }  // namespace ksana_llm

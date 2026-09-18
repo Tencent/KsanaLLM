@@ -134,6 +134,7 @@ TEST_F(CreateBlockManagerSerdeTest, RequestRoundTrip) {
   g.host_block_num = 5;
   g.block_size = 4096;
   req.block_allocator_manager_config[0] = g;
+  req.draft_block_allocator_manager_config[3] = g;
   req.swa_block_allocator_manager_config[1] = g;
   req.mamba_block_allocator_manager_config[2] = g;
 
@@ -146,6 +147,7 @@ TEST_F(CreateBlockManagerSerdeTest, RequestRoundTrip) {
   EXPECT_EQ(restored.block_allocator_manager_config[0].device_block_num, 10u);
   EXPECT_EQ(restored.block_allocator_manager_config[0].block_size, 4096u);
   EXPECT_EQ(restored.block_allocator_manager_config[0].devices, std::vector<int>({0, 1}));
+  EXPECT_EQ(restored.draft_block_allocator_manager_config.count(3), 1u);
   EXPECT_EQ(restored.swa_block_allocator_manager_config.count(1), 1u);
   EXPECT_EQ(restored.mamba_block_allocator_manager_config.count(2), 1u);
 }
@@ -169,38 +171,49 @@ class CreateBlockManagerCallableTest : public ::testing::Test {
   CreateBlockManagerRequest req_;
 };
 
-TEST_F(CreateBlockManagerCallableTest, NoConnectorInitializesManagers) {
-  auto mgr = std::make_shared<FakeBlockAllocatorManager>();
-  auto swa = std::make_shared<FakeBlockAllocatorManager>();
-  auto mamba = std::make_shared<FakeBlockAllocatorManager>();
-  callable_.SetBlockAllocatorManager(mgr);
-  callable_.SetSwaBlockAllocatorManager(swa);
-  callable_.SetMambaBlockAllocatorManager(mamba);
-  // SWA config non-empty so the swa Initialize branch runs.
-  req_.swa_block_allocator_manager_config[0] = BlockAllocatorGroupConfig{};
-  req_.mamba_block_allocator_manager_config[0] = BlockAllocatorGroupConfig{};
-
-  CreateBlockManagerResponse rsp;
-  EXPECT_TRUE(callable_.Call(&req_, &rsp, nullptr).OK());
-  EXPECT_EQ(mgr->init_calls, 1);
-  EXPECT_EQ(swa->init_calls, 1);
-  EXPECT_EQ(mamba->init_calls, 1);
-}
-
-TEST_F(CreateBlockManagerCallableTest, InitializesMambaPoolAfterKvAndSwaPools) {
+TEST_F(CreateBlockManagerCallableTest, NoConnectorInitializesConfiguredManagersInOrder) {
   std::vector<std::string> init_order;
   auto kv = std::make_shared<FakeBlockAllocatorManager>("kv", &init_order);
+  auto draft = std::make_shared<FakeBlockAllocatorManager>("draft", &init_order);
   auto swa = std::make_shared<FakeBlockAllocatorManager>("swa", &init_order);
   auto mamba = std::make_shared<FakeBlockAllocatorManager>("mamba", &init_order);
   callable_.SetBlockAllocatorManager(kv);
+  callable_.SetDraftBlockAllocatorManager(draft);
   callable_.SetSwaBlockAllocatorManager(swa);
   callable_.SetMambaBlockAllocatorManager(mamba);
-  req_.swa_block_allocator_manager_config[0] = BlockAllocatorGroupConfig{};
-  req_.mamba_block_allocator_manager_config[0] = BlockAllocatorGroupConfig{};
+  // Optional configs are non-empty so each independent allocator branch runs.
+  req_.draft_block_allocator_manager_config[0].block_size = 128;
+  req_.swa_block_allocator_manager_config[0].block_size = 256;
+  req_.mamba_block_allocator_manager_config[0].block_size = 512;
+
+  CreateBlockManagerResponse rsp;
+  EXPECT_TRUE(callable_.Call(&req_, &rsp, nullptr).OK());
+  EXPECT_EQ(kv->init_calls, 1);
+  EXPECT_EQ(draft->init_calls, 1);
+  EXPECT_EQ(swa->init_calls, 1);
+  EXPECT_EQ(mamba->init_calls, 1);
+  EXPECT_EQ(draft->last_config.at(0).block_size, 128u);
+  EXPECT_EQ(swa->last_config.at(0).block_size, 256u);
+  EXPECT_EQ(mamba->last_config.at(0).block_size, 512u);
+  EXPECT_EQ(init_order, std::vector<std::string>({"kv", "draft", "swa", "mamba"}));
+}
+
+TEST_F(CreateBlockManagerCallableTest, EmptyOptionalConfigsSkipManagers) {
+  auto kv = std::make_shared<FakeBlockAllocatorManager>();
+  auto draft = std::make_shared<FakeBlockAllocatorManager>();
+  auto swa = std::make_shared<FakeBlockAllocatorManager>();
+  auto mamba = std::make_shared<FakeBlockAllocatorManager>();
+  callable_.SetBlockAllocatorManager(kv);
+  callable_.SetDraftBlockAllocatorManager(draft);
+  callable_.SetSwaBlockAllocatorManager(swa);
+  callable_.SetMambaBlockAllocatorManager(mamba);
 
   CreateBlockManagerResponse rsp;
   ASSERT_TRUE(callable_.Call(&req_, &rsp, nullptr).OK());
-  EXPECT_EQ(init_order, std::vector<std::string>({"kv", "swa", "mamba"}));
+  EXPECT_EQ(kv->init_calls, 1);
+  EXPECT_EQ(draft->init_calls, 0);
+  EXPECT_EQ(swa->init_calls, 0);
+  EXPECT_EQ(mamba->init_calls, 0);
 }
 
 TEST_F(CreateBlockManagerCallableTest, MambaExecutorConfigKeepsUsableBlockCount) {

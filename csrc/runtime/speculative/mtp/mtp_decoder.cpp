@@ -113,15 +113,15 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
       // clobbering the end-position that the previous step's BuildGatherIndices just computed —
       // corrupting the gather index for all steps after the first. Detach the external gather
       // index builder for the duration of this call so UpdateMainForward becomes a no-op here,
-      // then re-attach it before PrepareMtpDraftGatherIndices, which is the call that actually
+      // then re-attach it before PrepareDraftGatherIndices, which is the call that actually
       // needs it (to consume the position recorded by the real main forward / previous step).
       auto* gather_idx_builder = fwd_ctx->GetModelInput()->GetExternalGatherIdxBuilder();
       fwd_ctx->GetModelInput()->SetExternalGatherIdxBuilder(nullptr);
       fwd_ctx->UpdateBeforeForward(model_input->reqs, ksana_llm::RunMode::kMain, /*model_input_slot=*/0,
                                    /*gpu_input_already_prepared=*/false);
       fwd_ctx->GetModelInput()->SetExternalGatherIdxBuilder(gather_idx_builder);
-      // Build MTP-specific gather indices (replaces the removed is_mtp_step=true path).
-      fwd_ctx->GetModelInput()->PrepareMtpDraftGatherIndices(model_input->reqs);
+      // Build draft gather indices (replaces the removed is_mtp_step=true path).
+      fwd_ctx->GetModelInput()->PrepareDraftGatherIndices(model_input->reqs);
 
       // Run forward pipeline: Embed → MTP Layer → SaveNextStepHidden → MHC/Norm →
       // SaveNextStepNormedHidden → LmHeadPost.

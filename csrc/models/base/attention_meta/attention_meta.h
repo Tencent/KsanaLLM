@@ -75,10 +75,13 @@ struct StandardAttentionMeta : public AttentionMeta {
   // Their shape is used to locate the offset of each input_meta in the shared tensors.
   Tensor input_length;
   Tensor kv_list;
+  // One-layer K/V pointer list backed by the independent EAGLE3 Draft pool.
+  Tensor eagle3_draft_kv_list;
   Tensor kv_cache_offset;
   Tensor rotary_embedding_pos;
   Tensor rotary_embedding_mask;
   Tensor block_table;
+  Tensor eagle3_draft_block_table;
 };
 
 // Attention input for the flash (prefill) path.

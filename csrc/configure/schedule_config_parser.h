@@ -7,6 +7,7 @@
 #  include <nccl.h>
 #endif
 
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -125,6 +126,8 @@ struct BatchSchedulerConfig {
   // DSpark block size, 0 when DSpark is NOT active.
   size_t dspark_block_size = 0;
 
+  size_t eagle3_step_num = 0;
+
   // The token length for Parallel Token Prediction
   size_t ptp_step_num = 0;
 
@@ -182,6 +185,10 @@ struct BlockManagerConfig {
   // The config of allocator for cpu/gpu/npu.
   AllocatorConfig host_allocator_config;
   AllocatorConfig device_allocator_config;
+
+  // EAGLE3 Draft KV is device-only and has exactly the same usable block
+  // count as the Target allocator so one scheduler block ID addresses both.
+  AllocatorConfig draft_device_allocator_config;
 
   // The config of SWA (Sliding Window Attention) device block allocator.
   // block_size is set from the "SWA-cache" layout; blocks_num is derived from
@@ -379,6 +386,8 @@ struct AttnBackendConfig {
   DataType kv_cache_dtype;    // kv_cache storage type
   size_t block_token_num{0};  // The max token number of one block.
   size_t block_size{0};       // The block size, in bytes.
+  // Layers packed into one "kv-cache" block. Includes MTP nextn; excludes EAGLE3 Draft.
+  size_t layer_num_per_block{0};
 
   // "kv_cache.dtype" specified in the yaml config
   std::string kv_cache_dtype_str = "auto";
@@ -510,6 +519,8 @@ struct RuntimeConfig {
   size_t max_chunked_kv_tokens;  // The max total kv tokens per chunk when chunked KV is enabled
 
   size_t mtp_step_num = 0;
+
+  size_t eagle3_step_num = 0;
 
   bool enable_speculative_decoding = false;
   std::string speculative_method;

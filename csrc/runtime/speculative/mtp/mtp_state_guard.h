@@ -13,9 +13,9 @@ namespace ksana_llm {
 class ExecutorInferRequest;
 
 // RAII guard that saves and restores per-request state modified during MTP forward.
-// Saves 4 fields on construction: forwarding_tokens, kv_cached_token_num,
-// prefix_cache_len, forwarding_tokens_draft_num.
-// Restores all 4 fields on destruction (noexcept) — guaranteeing recovery even if
+// Saves 5 fields on construction: forwarding_tokens, kv_cached_token_num,
+// prefix_cache_len, forwarding_tokens_draft_num, sampling_token_num.
+// Restores all 5 fields on destruction (noexcept) — guaranteeing recovery even if
 // an exception is thrown during the MTP forward loop.
 //
 // Usage:
@@ -43,6 +43,7 @@ class MtpStateGuard {
     size_t kv_cached_token_num = 0;
     size_t prefix_cache_len = 0;
     size_t forwarding_tokens_draft_num = 0;
+    size_t sampling_token_num = 0;
   };
 
   // req_id -> saved state

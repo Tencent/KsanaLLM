@@ -875,9 +875,9 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     size_t req_token_num = runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv
                                ? req_step_token_num
                                : seq_token_num;
-    // Reserve at least mtp_step_num tokens per request to ensure
-    // prefill drafts fit within buffers sized for speculative decoding.
-    req_token_num = std::max(req_token_num, runtime_config_.mtp_step_num);
+    // Use the same registry-derived depth as block reservation so every model-backed decoder, including EAGLE3,
+    // receives enough per-step capacity without adding method-specific scheduler branches.
+    req_token_num = std::max(req_token_num, GetAggregatedSchedulingInfo().extra_kv_tokens);
     // 续块请求的名额已计入上面的 split_fuse_holding_req_num_ 预留，本次准入不占新名额：既不受 batch 上限
     // 阻挡，也不累加计数器。两者缺一不可——若仍受上限阻挡，预留量顶满 max_batch_size 时它会把自己挡在门外，
     // 永远等不到下一块、永不释放资源（死锁）；若仍累加，同一请求会被计两次而虚占名额。

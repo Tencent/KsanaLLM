@@ -128,6 +128,9 @@ struct LayerCreationContext {
 
   void Init(std::shared_ptr<BaseWeight> base_weight_, std::shared_ptr<Context> context_, int rank_,
             PipelineConfig& pipeline_config_, const RuntimeConfig& runtime_config, BufferManager* buffer_mgr);
+  void Init(std::shared_ptr<BaseWeight> base_weight_, std::shared_ptr<Context> context_, int rank_,
+            PipelineConfig& pipeline_config_, const BaseModelConfig& model_config, const RuntimeConfig& runtime_config,
+            BufferManager* buffer_mgr);
 };
 
 // Attention layer creation parameters: a LayerCreateInfo view plus the two
@@ -139,6 +142,8 @@ struct AttentionCreationConfig {
 
   // Caution: idx is an offset of total layer num in current node, not same as layer_id in distributed mode.
   int idx;  // TODO(robertyuan): this param is strange, try to remove later
+  // Set by Eagle3DraftRuntime: this attention instance owns the split Draft KV pool.
+  bool use_draft_kv_pool = false;
 };
 
 struct LayernormCreationConfig {
@@ -153,6 +158,10 @@ struct ModelCreationConfig {
   void Init(const RuntimeConfig& runtime_config, const Tensor& cos_sin_cache_tensor_,
             const Tensor& compress_cos_sin_cache_tensor_, PositionEncoding position_encoding, bool reuse_prefix_caching,
             int layer_num_on_node, const int* mrope_section_ptr, const int* xdrope_section_ptr);
+  void Init(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config,
+            const Tensor& cos_sin_cache_tensor_, const Tensor& compress_cos_sin_cache_tensor_,
+            PositionEncoding position_encoding, bool reuse_prefix_caching, int layer_num_on_node,
+            const int* mrope_section_ptr, const int* xdrope_section_ptr);
 };
 
 }  // namespace ksana_llm

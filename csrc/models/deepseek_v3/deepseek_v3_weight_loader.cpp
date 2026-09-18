@@ -12,6 +12,8 @@
 #include "configure/json_config_utils.h"
 #include "kernels/trans_layout.h"
 #include "model_loader/model_loader_utils.h"
+#include "models/eagle3/eagle3_draft_config.h"
+#include "models/eagle3/eagle3_draft_weight_loader.h"
 #include "models/weight_method/w4a8_klx_method.h"
 #include "utils/indexer_skip_config.h"
 #include "utils/logger.h"
@@ -586,6 +588,12 @@ Status DeepSeekV3WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
     KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [PostProcess] start gptq post process", dev_rank);
     weight_impl_->PostProcessInt4QuantWeights(dev_weights_map, dev_rank, deepseek_v3_config);
     KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [PostProcess] gptq post process done", dev_rank);
+  }
+
+  if (IsEagle3Active(deepseek_v3_config->eagle3, runtime_config_.eagle3_step_num)) {
+    Eagle3DraftWeightLoader draft_loader(*deepseek_v3_config->eagle3, deepseek_v3_config->model_format,
+                                         deepseek_v3_config->weight_data_type, model_config_, env_, context_);
+    STATUS_CHECK_RETURN(draft_loader.Load(dev_weights_map, dev_rank));
   }
 
   KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [PostProcess] complete, total weights: {}", dev_rank,

@@ -11,7 +11,18 @@ namespace ksana_llm {
 
 PagedAttention::PagedAttention(bool is_neox, const LayerCreationContext& creation_context,
                                const AttentionCreationConfig& attn_config) {
+  output_hidden_units_ =
+      static_cast<size_t>(attn_config.layer_info.head_num_per_tp) * attn_config.layer_info.base_cfg->size_per_head;
+  use_draft_kv_pool_ = attn_config.use_draft_kv_pool;
   paged_attention_layer_ = std::make_shared<PagedAttentionLayer>();
+
+  const int scale_idx = attn_config.idx + creation_context.pipeline_config.lower_layer_idx;
+  KLLM_CHECK_WITH_INFO(scale_idx >= 0 && attn_config.layer_info.k_scales_ptr != nullptr &&
+                           attn_config.layer_info.v_scales_ptr != nullptr &&
+                           static_cast<size_t>(scale_idx) <
+                               std::min(attn_config.layer_info.k_scales_size, attn_config.layer_info.v_scales_size),
+                       fmt::format("PagedAttention scale index {} is invalid for K/V scale sizes {}/{}.", scale_idx,
+                                   attn_config.layer_info.k_scales_size, attn_config.layer_info.v_scales_size));
 
   uint32_t zero = 0;
   std::vector<std::any> attention_param;
@@ -27,10 +38,8 @@ PagedAttention::PagedAttention(bool is_neox, const LayerCreationContext& creatio
   attention_param.push_back(attn_config.layer_info.stride_size);
   attention_param.push_back(attn_config.layer_info.tensor_para_size);
   attention_param.push_back(attn_config.layer_info.kv_cache_dtype);
-  attention_param.push_back(
-      attn_config.layer_info.k_scales_ptr[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
-  attention_param.push_back(
-      attn_config.layer_info.v_scales_ptr[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
+  attention_param.push_back(attn_config.layer_info.k_scales_ptr[scale_idx]);
+  attention_param.push_back(attn_config.layer_info.v_scales_ptr[scale_idx]);
   attention_param.push_back(attn_config.layer_info.base_cfg->rotary_embedding);
   attention_param.push_back(attn_config.layer_info.base_cfg->rope_theta);
   // new add for mla
@@ -77,6 +86,12 @@ PagedAttention::PagedAttention(bool is_neox, const LayerCreationContext& creatio
                                   static_cast<size_t>(attn_config.layer_info.max_batch_size) *
                                       static_cast<size_t>(attn_config.layer_info.stride_size) * sizeof(uint16_t));
 #endif
+  if (use_draft_kv_pool_ && attn_config.layer_info.kv_cache_dtype == TYPE_FP8_E4M3) {
+    const size_t q_bytes = creation_context.runtime_config.max_step_token_num *
+                           static_cast<size_t>(attn_config.layer_info.head_num_per_tp) *
+                           attn_config.layer_info.base_cfg->size_per_head * GetTypeSize(TYPE_FP8_E4M3);
+    paged_ws_size = std::max(paged_ws_size, q_bytes);
+  }
   paged_attention_layer_->SetWorkspaceBuffer(creation_context.workspace_mgr->GetWorkspace(paged_ws_size));
 }
 
@@ -100,7 +115,7 @@ Status PagedAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
     PagedAttentionInputs inputs;
     inputs.query = &hidden_buffer_tensors_0[0];
     inputs.context_lens = &input_meta.input_length;
-    inputs.kv_list = &input_meta.kv_list;
+    inputs.kv_list = use_draft_kv_pool_ ? &input_meta.eagle3_draft_kv_list : &input_meta.kv_list;
     inputs.cache_offset = &input_meta.kv_cache_offset;
     inputs.rotary_embedding_pos = &input_meta.rotary_embedding_pos;
     inputs.rotary_embedding_mask = &input_meta.rotary_embedding_mask;
@@ -109,8 +124,11 @@ Status PagedAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
     inputs.qkv_workspace = &paged_buffer_tensors[0];
     inputs.query_layernorm_weight = &query_layernorm_weight;
     inputs.key_layernorm_weight = &key_layernorm_weight;
-    inputs.layer_kv_cache_ptr = &model_input->shared_attention_meta->GetStandard()->layer_kv_cache_ptr;
-    inputs.block_table = &input_meta.block_table;
+    auto* standard_meta = model_input->shared_attention_meta->GetStandard();
+    inputs.layer_kv_cache_ptr =
+        use_draft_kv_pool_ ? &standard_meta->eagle3_draft_layer_kv_cache_ptr : &standard_meta->layer_kv_cache_ptr;
+    inputs.block_table = use_draft_kv_pool_ ? &input_meta.eagle3_draft_block_table : &input_meta.block_table;
+    inputs.allow_paged_fa3 = use_draft_kv_pool_;
     if (multi_bucket) {
       // The buckets must exactly tile the decode region: ModelInput::ParseFromRequests sums
       // dp_decode_tokens over the same kPage requests that BuildAttentionMetas distributes into

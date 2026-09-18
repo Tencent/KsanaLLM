@@ -9,7 +9,6 @@
 #include "profiler/reporter.h"
 #include "runtime/speculative/common/speculative_resource_profile.h"
 #include "utils/logger.h"
-#include "utils/singleton.h"
 #include "utils/string_utils.h"
 
 namespace ksana_llm {
@@ -142,11 +141,11 @@ bool GlobalCacheQueryHook::PrepareRequest(InferRequestPtr& req, std::shared_ptr<
   }
 
   // 计算需要的 block 数量。必须与 ContinuousBatchingBackend::ProcessPrefillingQueue
-  // 的分配口径完全一致（同样的 extra_kv_tokens + draft_tokens.spec），否则 pd_v2
-  // Decode 与 Prefill 两侧 block 数不一致，KV 传输会错位甚至卡死。
+  // 的分配口径完全一致（draft_tokens.spec 计入 input，extra_kv_tokens 走独立 ceil），
+  // 否则 pd_v2 Decode 与 Prefill 两侧 block 数不一致，KV 传输会错位甚至卡死。
   const size_t extra_kv_tokens = SpeculativeRegistry::Get().Aggregate(config_).extra_kv_tokens;
   req_step_block_num = cache_manager->GetRequestStepBlockNumber(
-      req->req_id, seq_token_num + req->draft_tokens.spec.size() + extra_kv_tokens);
+      req->req_id, seq_token_num + req->draft_tokens.spec.size(), extra_kv_tokens);
 
   KLLM_LOG_SCHEDULER << "GlobalCacheQueryHook: req_id=" << req->req_id << ", seq_token_num=" << seq_token_num
                      << ", req_step_block_num=" << req_step_block_num << ", shared_token_num=" << shared_token_num

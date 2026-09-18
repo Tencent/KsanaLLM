@@ -166,6 +166,13 @@ TEST_F(FastPathControllerTest, PtpStepNumDisables) {
   EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 
+TEST_F(FastPathControllerTest, Eagle3StepNumDisables) {
+  FastPathConfigFixture f;
+  f.sched_cfg.eagle3_step_num = 1;
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
+  EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
+}
+
 TEST_F(FastPathControllerTest, XgrammarDisables) {
   FastPathConfigFixture f;
   f.sched_cfg.enable_xgrammar = true;

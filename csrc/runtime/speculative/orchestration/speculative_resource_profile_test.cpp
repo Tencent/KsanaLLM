@@ -87,6 +87,7 @@ TEST_F(SpeculativeRegistryTest, Aggregate_SumsRegisteredEstimators) {
     profile.extra_decode_tokens_per_req = 7;
     profile.workload_multiplier = 11;
     profile.extra_token_capacity = 13;
+    profile.extra_kv_tokens = 17;
     profile.buffer_decls.push_back({"test_buffer", BufferShapeExpr::kSpecHiddenBuffer});
     return profile;
   });
@@ -96,6 +97,7 @@ TEST_F(SpeculativeRegistryTest, Aggregate_SumsRegisteredEstimators) {
   EXPECT_EQ(after.extra_decode_tokens_per_req, baseline.extra_decode_tokens_per_req + 7);
   EXPECT_EQ(after.workload_multiplier, baseline.workload_multiplier + 11);
   EXPECT_EQ(after.extra_token_capacity, baseline.extra_token_capacity + 13);
+  EXPECT_EQ(after.extra_kv_tokens, baseline.extra_kv_tokens + 17);
   EXPECT_EQ(after.buffer_decls.size(), baseline.buffer_decls.size() + 1);
 }
 
@@ -112,6 +114,7 @@ TEST_F(SpeculativeRegistryTest, Aggregate_ZeroProfileEstimatorContributesNothing
   EXPECT_EQ(after.extra_decode_tokens_per_req, baseline.extra_decode_tokens_per_req);
   EXPECT_EQ(after.workload_multiplier, baseline.workload_multiplier);
   EXPECT_EQ(after.extra_token_capacity, baseline.extra_token_capacity);
+  EXPECT_EQ(after.extra_kv_tokens, baseline.extra_kv_tokens);
   EXPECT_EQ(after.buffer_decls.size(), baseline.buffer_decls.size());
 }
 

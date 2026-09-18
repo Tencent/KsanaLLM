@@ -49,6 +49,11 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
   // is_multi_token_forward, mrope_section_ptr/xdrope_section_ptr
   enable_qk_pre_norm_before_rotary_pos_ = std::any_cast<const bool>(parameters[parameter_index + 7]);
 
+  // Vanilla attention scale baseline. Every position-encoding convention that does not rescale the
+  // logits (default/linear/dynamic/llama3/plain-yarn/mrope/xdrope/alibi) relies on this value, so it
+  // must be set before the dispatch below rather than inside individual branches.
+  attn_scale_ = 1.0f / std::sqrt(static_cast<float>(head_size_));
+
   // setting scaling factor and mode
   if (position_encoding == PositionEncoding::ROPE) {
     RoPEScalingFactor rope_scaling_factor_config = std::any_cast<const RoPEScalingFactor>(parameters[parameter_index]);
@@ -107,7 +112,12 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
           attn_scale_ = qk_head_dim_scale * attn_mscale * attn_mscale;
         }
       } else {
-        mscale = common_yarn_get_mscale(scaling_factor) * attn_factor;
+        // A precomputed attention_factor (set by the EAGLE3 draft to honor mscale/mscale_all_dim the
+        // way HF does) overrides the plain-YaRN 0.1*ln(factor)+1 default; otherwise fall back to it.
+        const float common_mscale = rope_scaling_factor_config.yarn_attention_factor >= 0.0f
+                                        ? rope_scaling_factor_config.yarn_attention_factor
+                                        : common_yarn_get_mscale(scaling_factor);
+        mscale = common_mscale * attn_factor;
       }
       rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::YARN_SCALING;
       original_max_position_embeddings = rope_scaling_factor_config.original_max_position_embeddings;
@@ -134,7 +144,7 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
         xdrope_section_ptr = nullptr;
       }
     } else if (rope_scaling_factor_config.type == "default") {
-      attn_scale_ = 1.0f / std::sqrt(head_size_);
+      // Keeps the vanilla attn_scale_ baseline.
     } else {
       KLLM_THROW(fmt::format("Unsupport rope scaling type: {}.", rope_scaling_factor_config.type));
     }
@@ -206,7 +216,10 @@ Status InitYarnRotaryEmbedding(std::optional<llm_kernels::nvidia::RotaryEmbeddin
                  AttentionLayer::deepseek_yarn_get_mscale(scaling_factor, mscale_all_dim) * attn_factor;
       }
     } else {
-      mscale = AttentionLayer::common_yarn_get_mscale(scaling_factor) * attn_factor;
+      const float common_mscale = rope_scaling_factor_config.yarn_attention_factor >= 0.0f
+                                      ? rope_scaling_factor_config.yarn_attention_factor
+                                      : AttentionLayer::common_yarn_get_mscale(scaling_factor);
+      mscale = common_mscale * attn_factor;
     }
     rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::YARN_SCALING;
   } else if (rope_scaling_factor_config.type != "default") {

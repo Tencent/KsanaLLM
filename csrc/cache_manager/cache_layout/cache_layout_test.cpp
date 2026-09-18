@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -12,6 +13,7 @@
 #include "cache_manager/cache_layout/cache_layout_factory.h"
 #include "cache_manager/cache_layout/deepseek_v4_cache_layout.h"
 #include "cache_manager/cache_layout/dsa_cache_layout.h"
+#include "cache_manager/cache_layout/eagle3_cache_layout.h"
 #include "cache_manager/cache_layout/mha_cache_layout.h"
 #include "cache_manager/cache_layout/mla_cache_layout.h"
 #include "configure/model_structures.h"
@@ -1110,6 +1112,123 @@ TEST_F(DeepSeekV4CompressorIndexerStateLayoutTest, MtpLayersBeyondMainLayersAreI
 
 class CacheLayoutFactoryTest : public ::testing::Test {};
 
+TEST(Eagle3CacheLayoutTest, SharedKvDtypeBuildsKimiTargetAndDraftLayouts) {
+  constexpr uint32_t target_layer_num = 61;
+  constexpr size_t block_token_num = 64;
+  auto model_cfg = MakeMlaModelConfig(target_layer_num, 512, 64);
+  model_cfg->eagle3_config.draft_model_path = "/draft_model";
+  model_cfg->eagle3_config.draft_layer_idx = target_layer_num;
+  model_cfg->eagle3_config.architecture = Eagle3Architecture::kLlamaForCausalLMEagle3;
+  model_cfg->eagle3_config.kv_head_num = 64;
+  model_cfg->eagle3_config.size_per_head = 128;
+  model_cfg->eagle3_config.hidden_size = 7168;
+  model_cfg->eagle3_config.aux_layer_inputs = {2, 30, 57};
+  model_cfg->eagle3_config.rope_scaling_factor_config.type = "yarn";
+  model_cfg->eagle3 = &model_cfg->eagle3_config;
+  model_cfg->k_scales.assign(target_layer_num, 0.25f);
+  model_cfg->v_scales.assign(target_layer_num, 0.5f);
+
+  LlamaModelConfig draft_cfg;
+  FillEagle3DraftModelConfig(*model_cfg, draft_cfg);
+  EXPECT_EQ(draft_cfg.num_layer, 1u);
+  ASSERT_EQ(draft_cfg.k_scales.size(), 1u);
+  ASSERT_EQ(draft_cfg.v_scales.size(), 1u);
+  EXPECT_FLOAT_EQ(draft_cfg.k_scales.front(), 1.0f);
+  EXPECT_FLOAT_EQ(draft_cfg.v_scales.front(), 1.0f);
+
+  auto pipeline_cfg = MakePipelineConfigWithMtp(target_layer_num, 1);
+  for (const DataType kv_dtype : {TYPE_BF16, TYPE_FP8_E4M3}) {
+    auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, kv_dtype);
+    runtime_cfg.parallel_basic_config.attn_tensor_parallel_size = 8;
+    Eagle3SplitPoolModelCacheLayout layout;
+    layout.Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
+
+    // Both pools use the configured dtype, but retain their native MLA/MHA page geometry without LCM padding.
+    const size_t target_page_size = (512u + 64u) * block_token_num * GetTypeSize(kv_dtype);
+    const size_t draft_page_size = (64u / 8u) * 128u * block_token_num * GetTypeSize(kv_dtype);
+    auto target_layout = layout.GetBlockCacheLayout("kv-cache");
+    auto draft_layout = layout.GetBlockCacheLayout("draft-kv-cache");
+    EXPECT_EQ(target_layout->GetBlockCacheSize(), target_layer_num * target_page_size);
+    EXPECT_EQ(target_layout->GetLayerNumPerBlock(), target_layer_num);
+    EXPECT_EQ(draft_layout->GetBlockCacheSize(), 2u * draft_page_size);
+    EXPECT_EQ(draft_layout->GetLayerNumPerBlock(), 1u);
+    const auto draft_types = draft_layout->GetActiveKvCacheTypes();
+    ASSERT_EQ(draft_types.size(), 1u);
+    EXPECT_EQ(draft_types[0], "attention");
+
+    const auto draft_offsets = draft_layout->GetKvCacheLayerOffsets(0, "attention");
+    EXPECT_EQ(draft_offsets.k_offset, 0u);
+    EXPECT_EQ(draft_offsets.v_offset, draft_page_size);
+    EXPECT_ANY_THROW(target_layout->GetKvCacheLayerOffsets(target_layer_num, "attention"));
+  }
+}
+
+TEST_F(MlaCacheLayoutTest, MtpNextnIsIncludedInLayerNumPerBlock) {
+  constexpr uint32_t num_layer = 4;
+  constexpr uint32_t nextn_layers = 1;
+  auto model_cfg = MakeMlaModelConfig(num_layer, 512, 64);
+  auto pipeline_cfg = MakePipelineConfigWithMtp(num_layer, nextn_layers);
+  auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
+  MlaBlockCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+  EXPECT_EQ(layout.GetLayerNumPerBlock(), num_layer + nextn_layers);
+  EXPECT_EQ(layout.GetBlockCacheSize(), (num_layer + nextn_layers) * (512u + 64u) * 16u * GetTypeSize(TYPE_FP16));
+}
+
+TEST_F(MlaCacheLayoutTest, PipelineSliceReportsLocalLayerNumPerBlock) {
+  auto model_cfg = MakeMlaModelConfig(/*num_layer=*/8, /*kv_lora_rank=*/512, /*qk_rope_head_dim=*/64);
+  auto pipeline_cfg = MakePipelineConfig(/*num_layer=*/8);
+  pipeline_cfg.lower_layer_idx = 2;
+  pipeline_cfg.upper_layer_idx = 4;
+  auto runtime_cfg = MakeMlaRuntimeConfig(/*block_token_num=*/16, TYPE_FP16);
+
+  MlaBlockCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+  EXPECT_EQ(layout.GetLayerNumPerBlock(), 3u);
+}
+
+TEST_F(CacheLayoutFactoryTest, Eagle3MlaConfigCreatesSplitPools) {
+  constexpr uint32_t target_layer_num = 61;
+  auto model_cfg = MakeMlaModelConfig(target_layer_num, 512, 64);
+  model_cfg->eagle3_config.draft_model_path = "/draft_model";
+  model_cfg->eagle3_config.draft_layer_idx = target_layer_num;
+  model_cfg->eagle3_config.architecture = Eagle3Architecture::kLlamaForCausalLMEagle3;
+  model_cfg->eagle3_config.kv_head_num = 64;
+  model_cfg->eagle3_config.size_per_head = 128;
+  model_cfg->eagle3_config.rope_scaling_factor_config.type = "yarn";
+  model_cfg->eagle3 = &model_cfg->eagle3_config;
+  auto pipeline_cfg = MakePipelineConfigWithMtp(target_layer_num, 1);
+  auto runtime_cfg = MakeMlaRuntimeConfig(64, TYPE_BF16);
+  runtime_cfg.eagle3_step_num = 3;
+  runtime_cfg.parallel_basic_config.attn_tensor_parallel_size = 8;
+  auto layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg, runtime_cfg);
+  layout->Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
+  ASSERT_TRUE(layout->IsBlockCacheTypeExist("draft-kv-cache"));
+  EXPECT_EQ(layout->GetBlockCacheLayout("kv-cache")->GetLayerNumPerBlock(), target_layer_num);
+  EXPECT_EQ(layout->GetBlockCacheLayout("draft-kv-cache")->GetLayerNumPerBlock(), 1u);
+}
+
+TEST_F(CacheLayoutFactoryTest, Eagle3InactiveKeepsTargetOnlyMlaLayout) {
+  auto model_cfg = MakeMlaModelConfig(4, 512, 64);
+  model_cfg->eagle3_config.draft_model_path = "/draft_model";
+  model_cfg->eagle3_config.architecture = Eagle3Architecture::kLlamaForCausalLMEagle3;
+  model_cfg->eagle3 = &model_cfg->eagle3_config;
+  auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
+  runtime_cfg.eagle3_step_num = 0;
+  auto layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg, runtime_cfg);
+  EXPECT_FALSE(layout->IsBlockCacheTypeExist("draft-kv-cache"));
+}
+
+TEST(Eagle3CacheLayoutTest, UnimplementedDraftArchitectureFailsFast) {
+  auto model_cfg = MakeMlaModelConfig(8, 512, 64);
+  model_cfg->eagle3_config.draft_model_path = "/draft_model";
+  model_cfg->eagle3_config.architecture = Eagle3Architecture::kEagle3DeepseekV2ForCausalLM;
+  model_cfg->eagle3_config.rope_scaling_factor_config.type = "yarn";
+  model_cfg->eagle3 = &model_cfg->eagle3_config;
+  auto pipeline_cfg = MakePipelineConfig(8);
+  auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
+  Eagle3SplitPoolModelCacheLayout layout;
+  EXPECT_THROW(layout.Initialize(*model_cfg, pipeline_cfg, runtime_cfg), std::runtime_error);
+}
+
 TEST_F(CacheLayoutFactoryTest, MhaModelConfigCreatesMhaLayout) {
   const uint32_t num_layer = 4;
   auto model_cfg = MakeMhaModelConfig(num_layer, 8, 128);
@@ -1128,6 +1247,7 @@ TEST_F(CacheLayoutFactoryTest, MhaModelConfigCreatesMhaLayout) {
   ASSERT_EQ(types.size(), 1u);
   EXPECT_EQ(types[0], "attention");
   EXPECT_GT(layout->GetBlockCacheSize(), 0u);
+  EXPECT_EQ(layout->GetLayerNumPerBlock(), num_layer);
 }
 
 TEST_F(CacheLayoutFactoryTest, MlaModelConfigCreatesMlaLayout) {
@@ -1150,6 +1270,7 @@ TEST_F(CacheLayoutFactoryTest, MlaModelConfigCreatesMlaLayout) {
   // MLA: K and V share the same offset.
   auto offsets = layout->GetKvCacheLayerOffsets(0, "attention");
   EXPECT_EQ(offsets.k_offset, offsets.v_offset);
+  EXPECT_EQ(layout->GetLayerNumPerBlock(), num_layer);
 }
 
 TEST_F(CacheLayoutFactoryTest, DsaModelConfigCreatesDsaLayout) {
@@ -1201,6 +1322,7 @@ TEST_F(CacheLayoutFactoryTest, DefaultConstructorLayoutThrowsOnVirtualMethods) {
   EXPECT_THROW(base.GetBlockCacheSize(), std::runtime_error);
   EXPECT_THROW(base.GetKvCacheLayerOffsets(0, "attention"), std::runtime_error);
   EXPECT_THROW(base.GetActiveKvCacheTypes(), std::runtime_error);
+  EXPECT_THROW(base.GetLayerNumPerBlock(), std::runtime_error);
 }
 
 }  // namespace ksana_llm

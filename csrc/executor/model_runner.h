@@ -35,6 +35,7 @@ class ModelRunner {
   void SetModelInstance(std::shared_ptr<ModelInstance> model_instance);
   void SetModelWeight(std::shared_ptr<BaseWeight> model_weight);
   void SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager);
+  void SetDraftBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> draft_block_allocator_manager);
   void SetSwaBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> swa_block_allocator_manager);
   void SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool);
   void SetSamplingOutputPool(std::shared_ptr<SamplingOutputPool> sampling_output_pool);

@@ -689,7 +689,7 @@ void Sampler::SelectTopkTokens(const SamplingDeviceParameter& sampling_device_pa
 #ifdef ENABLE_CUDA
     const bool has_multiple_tensor_parallel_ranks = context_->global->GetTensorParallelSize() > 1;
     const bool ranks_need_identical_sampled_tokens =
-        context_->global->GetMtpStepNum() > 0 || FastPathController::GetInstance().IsEnabledAtStartup();
+        context_->global->GetDraftStepNum() > 0 || FastPathController::GetInstance().IsEnabledAtStartup();
     if (has_multiple_tensor_parallel_ranks && ranks_need_identical_sampled_tokens) {
       NCCL_CHECK(ncclBroadcast(dev_out_tokens, dev_out_tokens, sampling_device_parameter.bs, ncclUint32, 0,
                                context_->device->ext->GetNCCLParam().nccl_comm, stream.Get()));

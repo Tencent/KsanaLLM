@@ -69,7 +69,9 @@ class AttentionLayer : public BaseLayer {
   uint32_t qk_nope_head_dim_;
   uint32_t qk_rope_head_dim_;
   uint32_t v_head_dim_;
-  float attn_scale_;
+  // Softmax scale applied to q*k. Defaults to the vanilla 1/sqrt(head_size) baseline in InitT and is
+  // overridden only by conventions that deviate from it (DeepSeek YaRN, NO_ROPE temperature tuning).
+  float attn_scale_ = 0.0f;
   bool attn_scale_initialized_ = false;  // Tracks whether attn_scale_ has been explicitly set
   // TODO(winminkong): the matmul op will be removed from mla attn in the subsequent steps.
   QuantMode mm_quant_mode_;

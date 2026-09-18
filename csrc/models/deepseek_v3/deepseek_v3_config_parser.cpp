@@ -7,6 +7,7 @@
 #include "configure/environment.h"
 #include "configure/json_config_utils.h"
 #include "configure/quant_config_parser.h"
+#include "models/eagle3/eagle3_draft_config.h"
 #include "utils/singleton.h"
 
 namespace ksana_llm {
@@ -146,6 +147,11 @@ Status DeepSeekV3ConfigParser::ParseFields(const nlohmann::json &config_json,
     const nlohmann::json rope_parameters = config_json.value("rope_parameters", nlohmann::json::object());
     deepseek_v3_config->rope_theta = rope_parameters.value("rope_theta", 1000000.0f);
     deepseek_v3_config->rope_scaling_factor_config.type = rope_parameters.value("rope_type", "default");
+  }
+
+  DiscoverEagle3DraftConfig(model_dir, deepseek_v3_config->eagle3_config);
+  if (HasEagle3Draft(deepseek_v3_config->eagle3_config)) {
+    deepseek_v3_config->eagle3 = &deepseek_v3_config->eagle3_config;
   }
 
   // 5. parse quantization config

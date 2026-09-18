@@ -405,8 +405,7 @@ Status DeepSeekV3Model::CreateLayers(LayerCreationContext& creation_context,
                                              creation_context.runtime_config.enable_shared_expert_moe_dispatch_overlap;
   if (enable_shared_expert_parallel) {
     const size_t tp = creation_context.context->global->GetTensorParallelSize();
-    size_t shared_expert_inter_per_rank =
-        model_creation_config.attn_config.layer_info.moe->shared_expert_inter_size;
+    size_t shared_expert_inter_per_rank = model_creation_config.attn_config.layer_info.moe->shared_expert_inter_size;
     if (!creation_context.runtime_config.enable_full_shared_expert) {
       shared_expert_inter_per_rank /= tp;
     }
@@ -430,8 +429,15 @@ Status DeepSeekV3Model::CreateLayers(LayerCreationContext& creation_context,
         shared_expert_inter_buffer_, shared_expert_output_buffer_);
   }
 
-  if (pipeline_config_.lower_nextn_layer_idx >=
-      static_cast<int>(model_creation_config.attn_config.layer_info.base_cfg->num_layer)) {
+  if (creation_context.runtime_config.eagle3_step_num > 0) {
+    eagle3_draft_ = std::make_unique<Eagle3DraftRuntime>();
+    Eagle3DraftHead draft_head;
+    STATUS_CHECK_RETURN(eagle3_draft_->Init(creation_context, model_creation_config,
+                                            model_buffers_.compress_cos_sin_cache_tensor_, draft_head));
+    nextn_shared_head_norm_ = std::move(draft_head.norm);
+    nextn_lm_head_ = std::move(draft_head.lm_head);
+  } else if (pipeline_config_.lower_nextn_layer_idx >=
+             static_cast<int>(model_creation_config.attn_config.layer_info.base_cfg->num_layer)) {
     for (int layer_idx = pipeline_config_.lower_nextn_layer_idx; layer_idx <= pipeline_config_.upper_nextn_layer_idx;
          ++layer_idx) {
       const bool is_moe = layer_idx >= first_k_dense_replace_;
@@ -476,15 +482,37 @@ Status DeepSeekV3Model::LayerForward(ForwardingContext& forwarding_context, cons
     std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
     for (int layer_idx = forwarding_context.GetPipelineConfig().lower_layer_idx;
          layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
+      // `aux_layer_inputs` uses decoder-input semantics: layer_input[k] is the complete output of
+      // decoder layer k - 1. Normally a layer leaves its MLP output unadded and the next layer's fused
+      // pre-attention add absorbs it, so residual_buffer does not hold that complete output. Pull the add
+      // back into layer k - 1, capture it, then tell layer k that the residual is already applied.
+      const int aux_slot = eagle3_draft_ ? eagle3_draft_->GetAuxSlot(layer_idx + 1) : -1;
+      const bool previous_layer_was_aux = eagle3_draft_ && eagle3_draft_->GetAuxSlot(layer_idx) >= 0;
       STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(
           residual_buffer, is_multi_token_forward, forwarding_context,
-          /* need_add_residual_before_attn */ layer_idx != forwarding_context.GetPipelineConfig().lower_layer_idx,
-          /* need_add_residual_after_mlp */ layer_idx == forwarding_context.GetPipelineConfig().upper_layer_idx));
+          /* need_add_residual_before_attn */ layer_idx != forwarding_context.GetPipelineConfig().lower_layer_idx &&
+              !previous_layer_was_aux,
+          /* need_add_residual_after_mlp */ layer_idx == forwarding_context.GetPipelineConfig().upper_layer_idx ||
+              aux_slot >= 0));
+      if (aux_slot >= 0) {
+        STATUS_CHECK_RETURN(eagle3_draft_->CaptureAuxHidden(aux_slot, residual_buffer, forwarding_context));
+      }
+    }
+    // Marks the captures as belonging to this iteration, so the next draft step knows to run `fc` over
+    // them rather than chain from a stale previous draft output.
+    if (eagle3_draft_) {
+      eagle3_draft_->MarkAuxHiddenCaptured();
     }
   } else if (run_mode == RunMode::kNextN) {
     forwarding_context.SetIsForwardingLayers(false);  // Don't record ForwardingLayers event
     std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
-    STATUS_CHECK_RETURN(draft_model_->ForwardLayer(residual_buffer, forwarding_context));
+    if (eagle3_draft_) {
+      STATUS_CHECK_RETURN(eagle3_draft_->Forward(
+          residual_buffer, *forwarding_context.GetModelInput()->GetEffectiveNextNGatherIdxTensor(),
+          is_multi_token_forward, forwarding_context));
+    } else {
+      STATUS_CHECK_RETURN(draft_model_->ForwardLayer(residual_buffer, forwarding_context));
+    }
   }
 
   if (forwarding_context.GetForwardingBuffers()->runtime_config.enable_full_shared_expert) {

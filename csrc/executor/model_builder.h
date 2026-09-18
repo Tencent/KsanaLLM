@@ -13,9 +13,12 @@ class ModelBuilder {
  public:
   explicit ModelBuilder(std::shared_ptr<Context> context);
 
-  Status BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_output, std::shared_ptr<NewModelInput> model_input);
+  Status BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_output, std::shared_ptr<NewModelInput> model_input,
+                         RunMode run_mode = RunMode::kMain);
 
   void SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager);
+
+  void SetDraftBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> draft_block_allocator_manager);
 
   void SetSwaBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> swa_block_allocator_manager);
 
@@ -84,6 +87,8 @@ class ModelBuilder {
 
   std::shared_ptr<ModelInstance> model_instance_ = nullptr;
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager_ = nullptr;
+  // EAGLE3 Draft KV has independent bytes but is indexed by Target-owned IDs.
+  std::shared_ptr<BlockAllocatorManager> draft_block_allocator_manager_ = nullptr;
   // The SWA block allocator manager; nullptr when SWA is disabled.
   std::shared_ptr<BlockAllocatorManager> swa_block_allocator_manager_ = nullptr;
 };

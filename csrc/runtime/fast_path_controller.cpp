@@ -93,6 +93,11 @@ void FastPathController::InitializeAtStartup(const BatchSchedulerConfig& sched_c
                  FormatStr("ptp_step_num must be 0, got %zu", sched_cfg.ptp_step_num));
     return;
   }
+  if (sched_cfg.eagle3_step_num != 0) {
+    MarkDisabled(enabled_at_startup_, disable_reason_,
+                 FormatStr("eagle3_step_num must be 0, got %zu", sched_cfg.eagle3_step_num));
+    return;
+  }
   if (sched_cfg.enable_xgrammar) {
     MarkDisabled(enabled_at_startup_, disable_reason_, "enable_xgrammar must be false");
     return;

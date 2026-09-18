@@ -17,7 +17,7 @@ inline std::shared_ptr<BaseModelCacheLayout> GetTestModelCacheLayout(std::shared
   env->GetPipelineConfig(pipeline_config);
   RuntimeConfig runtime_config;
   env->GetRuntimeConfig(runtime_config);
-  auto layout = CacheLayoutFactory::CreateModelCacheLayout(*base_cfg);
+  auto layout = CacheLayoutFactory::CreateModelCacheLayout(*base_cfg, runtime_config);
   layout->Initialize(*base_cfg, pipeline_config, runtime_config);
   return layout;
 }

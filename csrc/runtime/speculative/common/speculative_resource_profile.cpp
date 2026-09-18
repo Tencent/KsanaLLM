@@ -21,6 +21,8 @@ SpeculativeResourceProfile SpeculativeRegistry::Aggregate(const BatchSchedulerCo
     total.extra_decode_tokens_per_req += profile.extra_decode_tokens_per_req;
     total.workload_multiplier += profile.workload_multiplier;
     total.extra_token_capacity += profile.extra_token_capacity;
+    // KV lookahead is intentionally separate from workload: PTP doubles its workload without consuming
+    // model-backed draft KV, while MTP/DSpark/EAGLE3 need their exact lookahead depth reserved.
     total.extra_kv_tokens += profile.extra_kv_tokens;
     // Append buffer decls directly (no move_iterator needed for clarity).
     total.buffer_decls.insert(total.buffer_decls.end(), profile.buffer_decls.begin(), profile.buffer_decls.end());

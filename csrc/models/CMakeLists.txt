@@ -26,6 +26,7 @@ file(GLOB_RECURSE models_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v4/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/kimi_k3/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/kimi_linear/*.cpp
+  ${PROJECT_SOURCE_DIR}/csrc/models/eagle3/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/glm4_moe/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/hy_v3/*.cpp
@@ -60,7 +61,26 @@ if(WITH_STANDALONE_TEST)
   endif()
 
   # 调用 cpp_test
+  cpp_test(eagle3_draft_config_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/models/eagle3/eagle3_draft_config_test.cpp ${MODEL_TEST_MAIN}
+    DEPS ${MODELS_TEST_DEPS}
+    LIBS ${MODELS_TEST_LIBS})
   if(WITH_CUDA)
+    cpp_test(eagle3_llama_decoder_layer_test
+      SRCS ${PROJECT_SOURCE_DIR}/csrc/models/eagle3/eagle3_llama_decoder_layer_test.cpp ${MODEL_TEST_MAIN}
+      DEPS ${MODELS_TEST_DEPS}
+      LIBS ${MODELS_TEST_LIBS})
+    cpp_test(eagle3_draft_runtime_test
+      SRCS ${PROJECT_SOURCE_DIR}/csrc/models/eagle3/eagle3_draft_runtime_test.cpp ${MODEL_TEST_MAIN}
+      DEPS ${MODELS_TEST_DEPS}
+      LIBS ${MODELS_TEST_LIBS})
+    cpp_test(eagle3_draft_weight_loader_test
+      SRCS ${PROJECT_SOURCE_DIR}/csrc/models/eagle3/eagle3_draft_weight_loader_test.cpp ${MODEL_TEST_MAIN}
+      DEPS ${MODELS_TEST_DEPS}
+      LIBS ${MODELS_TEST_LIBS})
+    get_filename_component(EAGLE3_TEST_TORCH_SITE_PACKAGES "${Torch_DIR}/../../../.." ABSOLUTE)
+    target_compile_definitions(eagle3_draft_weight_loader_test PRIVATE
+      EAGLE3_TEST_TORCH_SITE_PACKAGES="${EAGLE3_TEST_TORCH_SITE_PACKAGES}")
     cpp_test(fake_weight_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/fake_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   endif()
   cpp_test(qwen3_5_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5/qwen3_5_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

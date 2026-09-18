@@ -16,7 +16,17 @@ namespace ksana_llm {
 
 class ExecutorInferRequestTest : public testing::Test {
  protected:
-  void SetUp() override { InitLoguru(); }
+  void SetUp() override {
+    InitLoguru();
+    env_ = Singleton<Environment>::GetInstance();
+    env_->GetRuntimeConfig(previous_runtime_config_);
+    env_->schedule_config_parser_.runtime_config_.attn_backend_config.layer_num_per_block = 0;
+  }
+
+  void TearDown() override { env_->schedule_config_parser_.runtime_config_ = previous_runtime_config_; }
+
+  std::shared_ptr<Environment> env_;
+  RuntimeConfig previous_runtime_config_{};
 };
 
 // Build an ExecutorInferRequest primed with the fields GetSamplingRequest reads.
@@ -446,7 +456,7 @@ TEST_F(ExecutorInferRequestTest, ForwardAtbBlkIdsStandardMapping) {
   EXPECT_EQ(fr->atb_kv_cache_base_blk_ids, (std::vector<int32_t>{0, 4, 8}));
 }
 
-// MLA mapping: id * layer_num (single latent cache, no K+V factor).
+// MLA mapping falls back to id * layer_num when no physical layout stride is configured.
 TEST_F(ExecutorInferRequestTest, ForwardAtbBlkIdsMlaMapping) {
   auto env = CreateIncrementalReq(/*use_mla=*/true);
   auto* req = env.req.get();
@@ -454,6 +464,24 @@ TEST_F(ExecutorInferRequestTest, ForwardAtbBlkIdsMlaMapping) {
   req->kv_cache_blocks = {100, 101, 102};
   ForwardRequest* fr = req->GetForwardRequest(0, 0, 2);
   EXPECT_EQ(fr->atb_kv_cache_base_blk_ids, (std::vector<int32_t>{0, 2, 4}));
+}
+
+// EAGLE3 executes a logical nextn layer that is not stored in the Target MLA block.
+TEST_F(ExecutorInferRequestTest, ForwardAtbBlkIdsMlaUsesPhysicalLayerStride) {
+  constexpr uint32_t kExecutionLayerNum = 62;
+  constexpr size_t kLayerNumPerBlock = 61;
+  env_->schedule_config_parser_.runtime_config_.attn_backend_config.layer_num_per_block = kLayerNumPerBlock;
+
+  auto incremental_env = CreateIncrementalReq(/*use_mla=*/true);
+  auto* req = incremental_env.req.get();
+  req->kv_cache_blocks = {100, 101};
+
+  ForwardRequest* fr = req->GetForwardRequest(0, 0, kExecutionLayerNum);
+  EXPECT_EQ(fr->atb_kv_cache_base_blk_ids, (std::vector<int32_t>{0, 61}));
+
+  req->kv_cache_blocks.push_back(102);
+  fr = req->GetForwardRequest(0, 0, kExecutionLayerNum);
+  EXPECT_EQ(fr->atb_kv_cache_base_blk_ids, (std::vector<int32_t>{0, 61, 122}));
 }
 
 // DSA mapping: raw block id (no layer factor).
@@ -601,6 +629,34 @@ TEST_F(ExecutorInferRequestTest, ForwardSwaEmptyNonEmptyTransitions) {
   // Static part stays cached (fetched exactly once overall).
   EXPECT_EQ(env.swa_allocator->get_block_ptrs_calls(), 1);
   EXPECT_EQ(fr->swa_block_base_addr, FakeDeviceBlockAllocator::PtrFor(0));
+}
+
+TEST_F(ExecutorInferRequestTest, ForwardDraftFieldsSkippedWithoutDraftManager) {
+  auto env = CreateIncrementalReq();
+  auto* req = env.req.get();
+  req->kv_cache_blocks = {100, 101};
+  ForwardRequest* fr = req->GetForwardRequest(0, 0, 2);
+  EXPECT_EQ(fr->draft_block_base_addr, nullptr);
+  EXPECT_EQ(fr->draft_pool_block_num, 0);
+  EXPECT_TRUE(fr->eagle3_draft_kv_page_ids.empty());
+}
+
+TEST_F(ExecutorInferRequestTest, ForwardDraftFieldsStaticOnceAndPageIdsAppended) {
+  auto env = CreateIncrementalReq();
+  auto* req = env.req.get();
+  auto draft_allocator = std::make_shared<FakeDeviceBlockAllocator>(/*base_id=*/200);
+  req->draft_block_allocator_manager = std::make_shared<FakeBlockAllocatorManager>(
+      std::make_shared<FakeBlockAllocatorGroup>(draft_allocator, /*device_block_num=*/32));
+  req->kv_cache_blocks = {100, 101};
+  ForwardRequest* fr = req->GetForwardRequest(0, 0, 2);
+  EXPECT_EQ(fr->draft_block_base_addr, FakeDeviceBlockAllocator::PtrFor(200));
+  EXPECT_EQ(fr->draft_pool_block_num, 32);
+  EXPECT_EQ(fr->eagle3_draft_kv_page_ids, (std::vector<int32_t>{0, 2}));
+  req->kv_cache_blocks.push_back(102);
+  fr = req->GetForwardRequest(0, 0, 2);
+  EXPECT_EQ(fr->eagle3_draft_kv_page_ids, (std::vector<int32_t>{0, 2, 4}));
+  EXPECT_EQ(fr->draft_block_base_addr, FakeDeviceBlockAllocator::PtrFor(200));
+  EXPECT_EQ(fr->draft_pool_block_num, 32);
 }
 
 }  // namespace ksana_llm

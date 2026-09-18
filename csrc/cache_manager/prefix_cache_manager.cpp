@@ -104,16 +104,16 @@ size_t PrefixCacheManager::GetUsedBlockNumber() {
   return BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::GetDeviceUsedBlockNumber() - GetUsableBlockNumber();
 }
 
-size_t PrefixCacheManager::GetRequestStepBlockNumber(int64_t req_id, size_t input_token_lens, size_t mtp_step_num) {
+size_t PrefixCacheManager::GetRequestStepBlockNumber(int64_t req_id, size_t input_token_lens, size_t draft_token_num) {
   const auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
     KLLM_THROW(FormatStr("Get step block number for req %d error, req not exist.", req_id));
   }
   const size_t block_token_num = cache_manager_config_.block_token_num;
-  // 与 DirectCacheManager 保持一致：input 和 mtp_step_num 分别按 block 向上取整。
+  // 与 DirectCacheManager 保持一致：input 和 draft_token_num 分别按 block 向上取整。
   const size_t input_blocks = (input_token_lens + block_token_num) / block_token_num;
-  const size_t mtp_blocks = (mtp_step_num + block_token_num - 1) / block_token_num;
-  const size_t total_require_block_num = input_blocks + mtp_blocks;
+  const size_t draft_blocks = (draft_token_num + block_token_num - 1) / block_token_num;
+  const size_t total_require_block_num = input_blocks + draft_blocks;
   return total_require_block_num - std::min(total_require_block_num, it->second->cached_blocks.size());
 }
 

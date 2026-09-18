@@ -87,6 +87,7 @@ struct BaseModelConfig {
   // === Model-specific sub-config pointers (nullptr = feature not applicable) ===
   const MoeConfig* moe = nullptr;
   const DsparkConfig* dspark = nullptr;
+  const Eagle3DraftConfig* eagle3 = nullptr;
   const MhcConfig* mhc = nullptr;
   const AttnResConfig* attn_res = nullptr;
   const MlaConfig* mla = nullptr;

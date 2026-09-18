@@ -8,6 +8,7 @@
 #include <stdexcept>
 
 #include "configure/environment.h"
+#include "configure/schedule_config_parser.h"
 #include "device/device_types.h"
 #include "device/device_utils.h"
 #include "fmt/core.h"
@@ -48,6 +49,18 @@ size_t GlobalContext::GetMtpStepNum() const {
   BatchSchedulerConfig config;
   env_->GetBatchSchedulerConfig(config);
   return config.mtp_step_num;
+}
+
+size_t GlobalContext::GetEagle3StepNum() const {
+  BatchSchedulerConfig config;
+  env_->GetBatchSchedulerConfig(config);
+  return config.eagle3_step_num;
+}
+
+size_t GlobalContext::GetDraftStepNum() const {
+  BatchSchedulerConfig config;
+  env_->GetBatchSchedulerConfig(config);
+  return config.mtp_step_num + config.eagle3_step_num;
 }
 
 size_t GlobalContext::GetDSparkBlockSize() const {

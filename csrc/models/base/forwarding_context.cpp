@@ -259,8 +259,7 @@ void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const Runtim
   // Exception: DeepSeek YARN models require FP32 cos_sin_cache because the
   // dpsk_*_rotary_embedding kernels only have <T, float, float, TID> instantiations.
   DataType cos_sin_cache_type = runtime_config.inter_data_type;
-  if (base_cfg->rope_scaling_factor_config.type == "yarn" &&
-      base_cfg->rope_scaling_factor_config.use_deepseek_rope) {
+  if (base_cfg->rope_scaling_factor_config.type == "yarn" && base_cfg->rope_scaling_factor_config.use_deepseek_rope) {
     cos_sin_cache_type = DataType::TYPE_FP32;
   }
 

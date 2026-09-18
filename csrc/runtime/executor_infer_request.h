@@ -170,6 +170,11 @@ class ExecutorInferRequest {
 
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager = nullptr;
 
+  // EAGLE3 draft KV pool (nullptr when Eagle3 is disabled). Set by
+  // ModelBuilder::BuildForwardRequests; used to fill draft_block_base_addr /
+  // draft_pool_block_num / eagle3_draft_kv_page_ids on the cached ForwardRequest.
+  std::shared_ptr<BlockAllocatorManager> draft_block_allocator_manager = nullptr;
+
   // DeepSeek-V4 SWA block allocator manager (nullptr when SWA disabled). Set by
   // ModelBuilder::BuildForwardRequests alongside block_allocator_manager; used
   // by GetSWABlockPtrs for the pd_v2 SWA transfer source pointers.
@@ -277,6 +282,10 @@ class ExecutorInferRequest {
 
   // Incrementally build ATB KV cache block ids for the cached forward request.
   void AppendFlatKVCacheBlkIds(uint32_t layer_num, size_t attn_dp_rank_id);
+
+  // Populate EAGLE3 draft pool geometry once, then append draft page ids for
+  // newly allocated Target blocks. No-op when draft_block_allocator_manager is null.
+  void UpdateDraftFields(size_t attn_dp_rank_id);
 
   // Populate SWA fields on the cached ForwardRequest. Static parts (pool base addr,
   // pool block num) are fetched once; dynamic parts (block list and FA offsets) are copied

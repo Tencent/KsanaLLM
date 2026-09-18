@@ -820,7 +820,11 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
   }
 
-  STATUS_CHECK_RETURN(lm_head_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]));
+  if (run_mode != RunMode::kMain && nextn_lm_head_) {
+    STATUS_CHECK_RETURN(nextn_lm_head_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]));
+  } else {
+    STATUS_CHECK_RETURN(lm_head_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]));
+  }
   std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
 
   // NOTE(karlluo): multiple event in nccl will cause preformance regression

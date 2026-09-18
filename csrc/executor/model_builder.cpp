@@ -18,6 +18,11 @@ void ModelBuilder::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManage
   block_allocator_manager_ = block_allocator_manager;
 }
 
+void ModelBuilder::SetDraftBlockAllocatorManager(
+    std::shared_ptr<BlockAllocatorManager> draft_block_allocator_manager) {
+  draft_block_allocator_manager_ = draft_block_allocator_manager;
+}
+
 void ModelBuilder::SetSwaBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> swa_block_allocator_manager) {
   swa_block_allocator_manager_ = swa_block_allocator_manager;
 }
@@ -36,6 +41,8 @@ void ModelBuilder::BuildForwardRequests(std::vector<std::shared_ptr<ExecutorInfe
     // dispatcher can resolve this request's SWA block source pointers via
     // ExecutorInferRequest::GetSWABlockPtrs. nullptr when SWA is disabled.
     req_ptr->swa_block_allocator_manager = swa_block_allocator_manager_;
+    // EAGLE3: independent draft KV pool, indexed by Target-owned block IDs.
+    req_ptr->draft_block_allocator_manager = draft_block_allocator_manager_;
     req_ptr->model_instance = model_instance_;
     req_ptr->step += 1;
 
@@ -48,13 +55,27 @@ void ModelBuilder::BuildForwardRequests(std::vector<std::shared_ptr<ExecutorInfe
 }
 
 Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_output,
-                                     std::shared_ptr<NewModelInput> model_input) {
+                                     std::shared_ptr<NewModelInput> model_input, RunMode run_mode) {
   PROFILE_EVENT_SCOPE(build_model_input, "Exec.BuildModelInput.Total");
   model_input->schedule_output = schedule_output;
+  model_input->run_mode = run_mode;
 
   {
     PROFILE_EVENT_SCOPE(reorder_infer_requests, "Exec.BuildModelInput.Reorder");
-    ReorderInferRequests(model_input->schedule_output->executor_running_reqs);
+    auto& running_reqs = model_input->schedule_output->executor_running_reqs;
+    // Draft hidden is packed in the preceding main-forward row order. Sorting again by
+    // the updated token counts would pair one request's draft with another's hidden.
+    if (run_mode != RunMode::kNextN) {
+      ReorderInferRequests(running_reqs);
+    } else {
+      // ReorderInferRequests also rebuilds logits_offset after the sort. Keep that part:
+      // sampling_token_num is already 1 for this step, so the main-forward offsets are stale.
+      size_t logits_offset = 0;
+      for (auto& req : running_reqs) {
+        req->logits_offset = logits_offset;
+        logits_offset += req->sampling_token_num;
+      }
+    }
   }
   BuildForwardRequests(model_input->schedule_output->executor_running_reqs, model_input->reqs);
 

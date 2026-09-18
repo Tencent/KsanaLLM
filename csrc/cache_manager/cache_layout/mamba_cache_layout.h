@@ -29,6 +29,8 @@ class MambaBlockCacheLayout : public BaseBlockCacheLayout {
 
   size_t GetBlockCacheSize() override { return block_cache_size_; }
 
+  size_t GetLayerNumPerBlock() override { return 0; }
+
   void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {
     block_cache_size_ = 0;

@@ -29,5 +29,7 @@ class PagedAttention {
   std::shared_ptr<PagedAttentionLayer> paged_attention_layer_;
   bool is_cudagraph_enabled_;
   int rank_;
+  size_t output_hidden_units_ = 0;
+  bool use_draft_kv_pool_ = false;
 };
 }  // namespace ksana_llm

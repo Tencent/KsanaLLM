@@ -93,6 +93,8 @@ class InferenceExecutor {
 
   // The block allocator manager, used to manage device memory and kv block.
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager_ = nullptr;
+  // Separate physical pool for the one-layer MHA Draft cache.
+  std::shared_ptr<BlockAllocatorManager> draft_block_allocator_manager_ = nullptr;
   // The SWA block allocator manager; nullptr when SWA is disabled.
   std::shared_ptr<BlockAllocatorManager> swa_block_allocator_manager_ = nullptr;
   std::shared_ptr<BlockAllocatorManager> mamba_block_allocator_manager_ = nullptr;

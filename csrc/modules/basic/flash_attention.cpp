@@ -17,8 +17,17 @@ FlashAttention::FlashAttention(bool is_neox, const LayerCreationContext& creatio
       rank_(creation_context.rank),
       enable_blocked_multi_token_forwarding_kv_(
           creation_context.runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
+  use_draft_kv_pool_ = attn_config.use_draft_kv_pool;
   uint32_t zero = 0;
   flash_attention_layer_ = std::make_shared<FlashAttentionLayer>();
+
+  const int scale_idx = attn_config.idx + creation_context.pipeline_config.lower_layer_idx;
+  KLLM_CHECK_WITH_INFO(scale_idx >= 0 && attn_config.layer_info.k_scales_ptr != nullptr &&
+                           attn_config.layer_info.v_scales_ptr != nullptr &&
+                           static_cast<size_t>(scale_idx) <
+                               std::min(attn_config.layer_info.k_scales_size, attn_config.layer_info.v_scales_size),
+                       fmt::format("FlashAttention scale index {} is invalid for K/V scale sizes {}/{}.", scale_idx,
+                                   attn_config.layer_info.k_scales_size, attn_config.layer_info.v_scales_size));
 
   std::vector<std::any> attention_param;
   attention_param.push_back(attn_config.layer_info.quant_method);             // for quant method
@@ -33,10 +42,8 @@ FlashAttention::FlashAttention(bool is_neox, const LayerCreationContext& creatio
   attention_param.push_back(attn_config.layer_info.stride_size);
   attention_param.push_back(attn_config.layer_info.tensor_para_size);
   attention_param.push_back(attn_config.layer_info.kv_cache_dtype);
-  attention_param.push_back(
-      attn_config.layer_info.k_scales_ptr[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
-  attention_param.push_back(
-      attn_config.layer_info.v_scales_ptr[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
+  attention_param.push_back(attn_config.layer_info.k_scales_ptr[scale_idx]);
+  attention_param.push_back(attn_config.layer_info.v_scales_ptr[scale_idx]);
   attention_param.push_back(attn_config.layer_info.base_cfg->rotary_embedding);
   attention_param.push_back(attn_config.layer_info.base_cfg->rope_theta);
   // new add for mla
@@ -88,6 +95,12 @@ FlashAttention::FlashAttention(bool is_neox, const LayerCreationContext& creatio
 #endif
   // Ensure at least 8MB for safety (covers max_step_tokens * stride * fp16).
   flash_ws_size = std::max(flash_ws_size, static_cast<size_t>(8 * 1024 * 1024));
+  if (use_draft_kv_pool_ && attn_config.layer_info.kv_cache_dtype == TYPE_FP8_E4M3) {
+    const size_t q_bytes = creation_context.runtime_config.max_step_token_num *
+                           static_cast<size_t>(attn_config.layer_info.head_num_per_tp) *
+                           attn_config.layer_info.base_cfg->size_per_head * GetTypeSize(TYPE_FP8_E4M3);
+    flash_ws_size = std::max(flash_ws_size, q_bytes);
+  }
   flash_attention_layer_->SetWorkspaceBuffer(creation_context.workspace_mgr->GetWorkspace(flash_ws_size));
 }
 
@@ -111,7 +124,8 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
   FlashAttentionLayer::CudaForwardParams params;
   params.qkv = &hidden_buffer_tensors_0[0];
   params.token_offset = &model_input->dp_input_offset_uint64_tensor;
-  params.kv_list = &model_input->flash_meta->kv_list;
+  params.kv_list =
+      use_draft_kv_pool_ ? &model_input->flash_meta->eagle3_draft_kv_list : &model_input->flash_meta->kv_list;
   params.prefix_offset = &model_input->dp_input_prefix_uint64_tensor;
   params.kv_cache_offset = &model_input->flash_meta->kv_cache_offset;
   params.rotary_embedding_pos = &rotary_pos;
@@ -134,9 +148,12 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
   params.query_layernorm_weight = &query_layernorm_weight;
   params.key_layernorm_weight = &key_layernorm_weight;
   params.use_cache = forward_context.flag_tensor.GetPtr<bool>()[0];
-  params.kv_cache_base_ptr = &std_meta->layer_kv_cache_ptr;
-  params.block_table = &model_input->flash_meta->block_table;
+  params.kv_cache_base_ptr =
+      use_draft_kv_pool_ ? &std_meta->eagle3_draft_layer_kv_cache_ptr : &std_meta->layer_kv_cache_ptr;
+  params.block_table =
+      use_draft_kv_pool_ ? &model_input->flash_meta->eagle3_draft_block_table : &model_input->flash_meta->block_table;
   params.input_without_prefix_offset = &model_input->dp_prefill_q_offset_uint64_tensor;
+  params.allow_paged_fa3 = use_draft_kv_pool_;
   STATUS_CHECK_RETURN(typed_flash_layer->Forward(params, &hidden_buffer_tensors_1[0]));
 #elif defined(ENABLE_ACL)
   auto* typed_flash_layer = static_cast<FlashAttentionLayer*>(flash_attention_layer_.get());

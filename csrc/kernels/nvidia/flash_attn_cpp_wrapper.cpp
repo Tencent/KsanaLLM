@@ -48,9 +48,7 @@ bool IsUsingFA3() {
 }
 
 // Public function to check if hpc-ops attention is selected by the user.
-bool IsUsingHpcAttention() {
-  return GetFlashAttnImplChoice() == AttnBackendConfig::FlashAttnImplChoice::HPC;
-}
+bool IsUsingHpcAttention() { return GetFlashAttnImplChoice() == AttnBackendConfig::FlashAttnImplChoice::HPC; }
 
 static bool HasVllmV26() {
   return ksana_llm::FlashAttentionBackend::mha_varlen_fwd_vllm_flash_attn_v26_ != nullptr &&
@@ -72,20 +70,20 @@ bool IsMlaAttentionAvailable() {
 
 // One flash_attn_varlen_func call. `cu_q`/`cu_k` are int32 cumulative offsets from 0.
 // FA4 allocates its own output; copy into `out` when it is defined.
-static at::Tensor InvokeFa4VarlenOnce(const py::object& flash_attn_varlen_func, const MhaVarlenFwdParams& params,
-                                      const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
-                                      const at::Tensor& cu_q, const at::Tensor& cu_k, int max_seqlen_q,
-                                      int max_seqlen_k, const at::Tensor& out) {
+static at::Tensor InvokeFa4VarlenOnce(const py::object &flash_attn_varlen_func, const MhaVarlenFwdParams &params,
+                                      const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
+                                      const at::Tensor &cu_q, const at::Tensor &cu_k, int max_seqlen_q,
+                                      int max_seqlen_k, const at::Tensor &out) {
   auto window_size = py::make_tuple(params.window_size_left, params.window_size_right);
   py::object result = flash_attn_varlen_func(
-      q, k, v, py::arg("cu_seqlens_q") = cu_q, py::arg("cu_seqlens_k") = cu_k,
-      py::arg("max_seqlen_q") = max_seqlen_q, py::arg("max_seqlen_k") = max_seqlen_k,
-      py::arg("softmax_scale") = params.softmax_scale, py::arg("causal") = params.is_causal,
-      py::arg("window_size") = window_size, py::arg("softcap") = static_cast<double>(params.softcap));
+      q, k, v, py::arg("cu_seqlens_q") = cu_q, py::arg("cu_seqlens_k") = cu_k, py::arg("max_seqlen_q") = max_seqlen_q,
+      py::arg("max_seqlen_k") = max_seqlen_k, py::arg("softmax_scale") = params.softmax_scale,
+      py::arg("causal") = params.is_causal, py::arg("window_size") = window_size,
+      py::arg("softcap") = static_cast<double>(params.softcap));
 
   // FA4 returns either the output tensor or a (out, softmax_lse, ...) tuple.
-  at::Tensor result_tensor = py::isinstance<py::tuple>(result) ? result.cast<py::tuple>()[0].cast<at::Tensor>()
-                                                              : result.cast<at::Tensor>();
+  at::Tensor result_tensor =
+      py::isinstance<py::tuple>(result) ? result.cast<py::tuple>()[0].cast<at::Tensor>() : result.cast<at::Tensor>();
   if (out.defined()) {
     out.copy_(result_tensor);
     return out;
@@ -94,18 +92,18 @@ static at::Tensor InvokeFa4VarlenOnce(const py::object& flash_attn_varlen_func, 
 }
 
 // One call per sequence; see the dispatch site in CallFA4Varlen.
-static at::Tensor CallFa4VarlenSplit(const py::object& flash_attn_varlen_func, const MhaVarlenFwdParams& params,
-                                     const at::Tensor& q, const at::Tensor& k, const at::Tensor& v) {
-  const at::Tensor& cu_q = params.seqlen_q;
-  const at::Tensor& cu_k = params.seqlen_k;
+static at::Tensor CallFa4VarlenSplit(const py::object &flash_attn_varlen_func, const MhaVarlenFwdParams &params,
+                                     const at::Tensor &q, const at::Tensor &k, const at::Tensor &v) {
+  const at::Tensor &cu_q = params.seqlen_q;
+  const at::Tensor &cu_k = params.seqlen_k;
   const int64_t batch = cu_q.numel() - 1;
 
   // Per-sequence bounds live on the host. Read q/k offsets independently: prefix-cache paths
   // can give them different values.
   at::Tensor cu_q_host = cu_q.to(torch::kCPU);
   at::Tensor cu_k_host = cu_k.data_ptr() == cu_q.data_ptr() ? cu_q_host : cu_k.to(torch::kCPU);
-  const int32_t* q_offsets = cu_q_host.data_ptr<int32_t>();
-  const int32_t* k_offsets = cu_k_host.data_ptr<int32_t>();
+  const int32_t *q_offsets = cu_q_host.data_ptr<int32_t>();
+  const int32_t *k_offsets = cu_k_host.data_ptr<int32_t>();
 
   std::vector<at::Tensor> outs;
   outs.reserve(batch);
@@ -121,9 +119,9 @@ static at::Tensor CallFa4VarlenSplit(const py::object& flash_attn_varlen_func, c
     // Rebase the two-entry slice to start at 0 on the device, avoiding a H2D per sequence.
     at::Tensor sub_cu_q = (cu_q.narrow(0, i, 2) - cu_q.narrow(0, i, 1)).contiguous();
     at::Tensor sub_cu_k = (cu_k.narrow(0, i, 2) - cu_k.narrow(0, i, 1)).contiguous();
-    at::Tensor sub_out = InvokeFa4VarlenOnce(flash_attn_varlen_func, params, q.narrow(0, q_begin, q_len),
-                                             k.narrow(0, k_begin, k_len), v.narrow(0, k_begin, k_len), sub_cu_q,
-                                             sub_cu_k, q_len, k_len, /*out=*/at::Tensor());
+    at::Tensor sub_out =
+        InvokeFa4VarlenOnce(flash_attn_varlen_func, params, q.narrow(0, q_begin, q_len), k.narrow(0, k_begin, k_len),
+                            v.narrow(0, k_begin, k_len), sub_cu_q, sub_cu_k, q_len, k_len, /*out=*/at::Tensor());
     if (params.out.has_value()) {
       params.out.value().narrow(0, q_begin, q_len).copy_(sub_out);
     } else {
@@ -140,7 +138,7 @@ static at::Tensor CallFa4VarlenSplit(const py::object& flash_attn_varlen_func, c
   return torch::cat(outs, 0);
 }
 
-static std::vector<at::Tensor> CallFA4Varlen(const MhaVarlenFwdParams& params) {
+static std::vector<at::Tensor> CallFA4Varlen(const MhaVarlenFwdParams &params) {
   // TODO(zezhao): replace with FlashInfer paged attention. FA4 varlen has no page_table
   // (flash_attn/cute/interface.py:1304); reject paged-KV rather than treat it as dense.
   // Same guard on InvokeMhaFwdKvcCache.
@@ -174,15 +172,14 @@ static std::vector<at::Tensor> CallFA4Varlen(const MhaVarlenFwdParams& params) {
     } else {
       const int max_seqlen_q = params.max_seqlen_q.has_value() ? static_cast<int>(params.max_seqlen_q.value()) : 0;
       const int max_seqlen_k = params.max_seqlen_k.has_value() ? static_cast<int>(params.max_seqlen_k.value()) : 0;
-      out = InvokeFa4VarlenOnce(flash_attn_varlen_func, params, q, k, v, params.seqlen_q, params.seqlen_k,
-                                max_seqlen_q, max_seqlen_k,
-                                params.out.has_value() ? params.out.value() : at::Tensor());
+      out = InvokeFa4VarlenOnce(flash_attn_varlen_func, params, q, k, v, params.seqlen_q, params.seqlen_k, max_seqlen_q,
+                                max_seqlen_k, params.out.has_value() ? params.out.value() : at::Tensor());
     }
     return {out, out, out, out};
-  } catch (py::error_already_set& e) {
+  } catch (py::error_already_set &e) {
     KLLM_LOG_ERROR << "FA4 varlen call failed: " << e.what();
     throw;
-  } catch (const std::exception& e) {
+  } catch (const std::exception &e) {
     // Failures raised on the C++ side of the call rather than by Python: the torch ops above
     // (`.copy_`, the narrows, the tensor casts) throw c10::Error, and a CUDA error latched by an
     // earlier async launch surfaces here as one. Log before rethrowing so the failing call and its
@@ -192,15 +189,34 @@ static std::vector<at::Tensor> CallFA4Varlen(const MhaVarlenFwdParams& params) {
   }
 }
 
+static int GetCachedSm() {
+  static int cached_sm = -1;
+  if (cached_sm < 0) {
+    cached_sm = FlashAttentionBackend{}.GetCudaComputeCapability();
+  }
+  return cached_sm;
+}
+
+// AUTO prefers FA3 on Hopper+RoPE. Paged KV stays on FA2/vLLM unless the caller opts in:
+// page size, prefix cache, and FP8 descale are not validated for general blocked MHA.
+static bool CanAutoSelectFA3(bool is_rope, bool need_blocked, bool allow_paged_fa3) {
+  return GetCachedSm() >= 90 && is_rope && (!need_blocked || allow_paged_fa3);
+}
+
 // Call helpers (wrap type conversions and refs)
 static std::vector<at::Tensor> CallFA3Varlen(const MhaVarlenFwdParams &params) {
   if (params.alibi_slopes.has_value()) {
     KLLM_THROW("Flash Attention 3 does not support alibi_slopes.");
   }
+  // FA3 paged: page_table xor cu_seqlens_k. FA2/vLLM still consume the original cumulative tensor.
+  c10::optional<at::Tensor> fa3_seqlen_k = params.seqlen_k;
+  if (params.block_table.has_value()) {
+    fa3_seqlen_k = c10::nullopt;
+  }
   return mha_fwd_fa3(params.q, params.k, params.v, c10::nullopt, c10::nullopt, params.qv, params.out, params.seqlen_q,
-                     params.seqlen_k, c10::nullopt, params.seqused_q, params.seqused_k, params.max_seqlen_q,
-                     params.max_seqlen_k, c10::nullopt, c10::nullopt, params.leftpad_k, c10::nullopt, c10::nullopt,
-                     c10::nullopt, params.q_descale, params.k_descale, params.v_descale,
+                     fa3_seqlen_k, c10::nullopt, params.seqused_q, params.seqused_k, params.max_seqlen_q,
+                     params.max_seqlen_k, params.block_table, c10::nullopt, params.leftpad_k, c10::nullopt,
+                     c10::nullopt, c10::nullopt, params.q_descale, params.k_descale, params.v_descale,
                      std::optional<double>(params.softmax_scale), params.is_causal, params.window_size_left,
                      params.window_size_right, 0, static_cast<double>(params.softcap), false, c10::nullopt,
                      params.num_splits, params.pack_gqa, params.sm_margin);
@@ -253,7 +269,9 @@ static void CallFA3Kvcache(MhaFwdKVCacheParams &params) {
   if (params.alibi_slopes.has_value()) {
     KLLM_THROW("Flash Attention 3 does not support alibi_slopes.");
   }
-  mha_fwd_fa3(params.q, params.k_cache, params.v_cache, params.k, params.v, params.qv, params.out, params.seqlen_q,
+  // Paged decode keeps 4D Q and must not pair it with cu_seqlens_q.
+  const c10::optional<at::Tensor> fa3_seqlen_q = params.block_table.has_value() ? c10::nullopt : params.seqlen_q;
+  mha_fwd_fa3(params.q, params.k_cache, params.v_cache, params.k, params.v, params.qv, params.out, fa3_seqlen_q,
               c10::nullopt, params.cu_seqlens_k_new, c10::nullopt, params.seqlens_k, params.max_seqlen_q, c10::nullopt,
               params.block_table, params.cache_batch_idx, params.leftpad_k, params.rotary_cos, params.rotary_sin,
               params.rotary_seqlens, params.q_descale, params.k_descale, params.v_descale, params.softmax_scale,
@@ -528,21 +546,18 @@ std::vector<at::Tensor> InvokeMhaVarlenFwd(MhaVarlenFwdParams &params) {
   const bool is_rope = !params.alibi_slopes.has_value();
   const bool need_blocked = params.block_table.has_value();
   auto choice = GetFlashAttnImplChoice();
-  // User-forced selection (non-auto)
   if (choice != AttnBackendConfig::FlashAttnImplChoice::AUTO) {
     switch (choice) {
       case AttnBackendConfig::FlashAttnImplChoice::FA3: {
         if (!HasFA3()) {
           KLLM_THROW("FlashAttention 3 is not available but is forced by configuration.");
         }
-        // FA3 varlen does not support block_table (paged KV cache). When blocked multi-token
-        // forwarding is enabled, fall through to a backend that supports block_table.
-        if (!need_blocked) {
-          return CallFA3Varlen(params);
+        if (need_blocked && !params.allow_paged_fa3) {
+          KLLM_LOG_WARNING << "FA3 forced but block_table required (blocked multi-token forwarding), "
+                           << "falling back to auto selection.";
+          break;
         }
-        KLLM_LOG_WARNING << "FA3 forced but block_table required (blocked multi-token forwarding), "
-                         << "falling back to auto selection.";
-        break;
+        return CallFA3Varlen(params);
       }
       case AttnBackendConfig::FlashAttnImplChoice::VLLM_V26: {
         if (!HasVllmV26()) {
@@ -573,11 +588,15 @@ std::vector<at::Tensor> InvokeMhaVarlenFwd(MhaVarlenFwdParams &params) {
   // AUTO: FA3 (Hopper) -> FA2 family (vLLM / v2.6 / v2.5). Whether each is executable was settled
   // when the libraries were enumerated (IsFa3ArchSupported / IsFa2ArchSupported), and the pointers
   // stay null on architectures that cannot run them. What remains here is availability plus the
-  // per-call facts (is_rope, need_blocked). Architectures with no native library at all (SM120) were
-  // resolved to FA4 at init and never reach AUTO.
-  // TODO(qiannanzhou): fa3是支持block table的方式计算attention的，但是现在没有地方用到，先关闭。
-  if (is_rope && !need_blocked && HasFA3()) {
-    return CallFA3Varlen(params);
+  // per-call facts (is_rope, need_blocked, allow_paged_fa3). Architectures with no native library
+  // at all (SM120) were resolved to FA4 at init and never reach AUTO.
+  if (CanAutoSelectFA3(is_rope, need_blocked, params.allow_paged_fa3)) {
+    if (HasFA3()) {
+      return CallFA3Varlen(params);
+    }
+    if (!need_blocked) {
+      KLLM_THROW("FlashAttention 3 is not available.");
+    }
   }
   if (HasVllmV26()) return CallVllmV26Varlen(params);
   if (HasFA2V26()) return CallFA2V26Varlen(params);
@@ -586,10 +605,10 @@ std::vector<at::Tensor> InvokeMhaVarlenFwd(MhaVarlenFwdParams &params) {
 }
 
 void InvokeMhaFwdKvcCache(MhaFwdKVCacheParams &params) {
+  const bool is_rope = !params.alibi_slopes.has_value();
+  const bool need_blocked = params.block_table.has_value();
   auto choice = GetFlashAttnImplChoice();
-  // User-forced selection (non-auto)
   if (choice != AttnBackendConfig::FlashAttnImplChoice::AUTO) {
-    const bool need_blocked_kvcache = params.block_table.has_value();
     switch (choice) {
       case AttnBackendConfig::FlashAttnImplChoice::FA3: {
         if (!HasFA3()) {
@@ -598,15 +617,13 @@ void InvokeMhaFwdKvcCache(MhaFwdKVCacheParams &params) {
         if (params.alibi_slopes.has_value()) {
           KLLM_THROW("Flash Attention 3 does not support alibi_slopes.");
         }
-        // FA3 kvcache with block_table requires specific Q shape (3D) and max_seqlen_q that
-        // the current blocked multi-token forwarding path does not provide. Fall back to a
-        // compatible backend when block_table is present.
-        if (!need_blocked_kvcache) {
-          CallFA3Kvcache(params);
-          return;
+        if (need_blocked && !params.allow_paged_fa3) {
+          KLLM_LOG_WARNING << "FA3 forced but block_table required (blocked multi-token forwarding), "
+                           << "falling back to auto selection.";
+          break;
         }
-        KLLM_LOG_WARNING << "FA3 forced but block_table is present in kvcache path; using compatible backend.";
-        break;
+        CallFA3Kvcache(params);
+        return;
       }
       case AttnBackendConfig::FlashAttnImplChoice::VLLM_V26: {
         if (!HasVllmV26()) {
@@ -643,11 +660,14 @@ void InvokeMhaFwdKvcCache(MhaFwdKVCacheParams &params) {
 
   // AUTO: priority shared with InvokeMhaVarlenFwd; architecture checks were done at library
   // enumeration time, see the note there.
-  const bool is_rope = !params.alibi_slopes.has_value();
-  const bool need_blocked = params.block_table.has_value();
-  if (is_rope && !need_blocked && HasFA3()) {
-    CallFA3Kvcache(params);
-    return;
+  if (CanAutoSelectFA3(is_rope, need_blocked, params.allow_paged_fa3)) {
+    if (HasFA3()) {
+      CallFA3Kvcache(params);
+      return;
+    }
+    if (!need_blocked) {
+      KLLM_THROW("FlashAttention 3 is not available.");
+    }
   }
   if (HasVllmV26()) {
     CallVllmV26Kvcache(params);
@@ -666,4 +686,3 @@ void InvokeMhaFwdKvcCache(MhaFwdKVCacheParams &params) {
 
 }  // namespace ksana_llm
 #endif
-

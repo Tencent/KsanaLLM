@@ -66,6 +66,8 @@ class GlobalContext {
   uint16_t GetMasterPort() { return master_port_; }
 
   size_t GetMtpStepNum() const;
+  size_t GetEagle3StepNum() const;
+  size_t GetDraftStepNum() const;
   size_t GetDSparkBlockSize() const;
   int GetDSparkNoiseTokenId() const;
 

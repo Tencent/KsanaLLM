@@ -678,6 +678,14 @@ Status IpcFuncWrapper::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorMa
   return Status();
 }
 
+Status IpcFuncWrapper::SetDraftBlockAllocatorManager(
+    std::shared_ptr<BlockAllocatorManagerInterface> draft_block_allocator_manager) {
+  auto block_mgr_callable =
+      ipc_func_proxy_->GetSharedIpcFuncCallable<CreateBlockManagerCallable>(IPC_FUNC_CREATE_BLOCK_ALLOCATOR);
+  block_mgr_callable->SetDraftBlockAllocatorManager(draft_block_allocator_manager);
+  return Status();
+}
+
 Status IpcFuncWrapper::SetSwaBlockAllocatorManager(
     std::shared_ptr<BlockAllocatorManagerInterface> swa_block_allocator_manager) {
   auto block_mgr_callable =
@@ -696,6 +704,7 @@ Status IpcFuncWrapper::SetMambaBlockAllocatorManager(
 
 Status IpcFuncWrapper::CreateBlockAllocatorManager(
     const BlockAllocatorManagerConfig& block_allocator_manager_config,
+    const BlockAllocatorManagerConfig& draft_block_allocator_manager_config,
     const BlockAllocatorManagerConfig& swa_block_allocator_manager_config,
     const BlockAllocatorManagerConfig& mamba_block_allocator_manager_config) {
   auto callback =
@@ -706,6 +715,7 @@ Status IpcFuncWrapper::CreateBlockAllocatorManager(
       CreateBroadcastContext(IPC_FUNC_CREATE_BLOCK_ALLOCATOR, true, false, true, true);
   std::shared_ptr<CreateBlockManagerRequest> request = std::make_shared<CreateBlockManagerRequest>();
   request->block_allocator_manager_config = block_allocator_manager_config;
+  request->draft_block_allocator_manager_config = draft_block_allocator_manager_config;
   request->swa_block_allocator_manager_config = swa_block_allocator_manager_config;
   request->mamba_block_allocator_manager_config = mamba_block_allocator_manager_config;
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));

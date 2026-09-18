@@ -102,6 +102,11 @@ struct ForwardRequest {
   // The kv cache addresses
   std::vector<void*> kv_cache_ptrs;
 
+  // EAGLE3 Draft blocks are derived from the Target-owned block IDs. Carry
+  // only the device pool geometry, never a second request allocation list.
+  void* draft_block_base_addr = nullptr;
+  int64_t draft_pool_block_num = 0;
+
   // The SWA kv cache block IDs for sliding window attention.
   // Empty when SWA is disabled.
   std::vector<int> swa_kv_cache_blocks;
@@ -184,6 +189,9 @@ struct ForwardRequest {
   //    - Therefore, the block ID array for kcache/vcache is [b0 * layer_num * 2 + layer_idx, b1 * layer_num * 2 +
   //    layer_idx, b2 * layer_num * 2 + layer_idx, b3 * layer_num * 2 + layer_idx, b4 * layer_num * 2 + layer_idx].
   std::vector<int32_t> atb_kv_cache_base_blk_ids;
+  // Draft MHA has two flat pages per physical block; these IDs are derived
+  // from the same Target block IDs and index the independent Draft pool.
+  std::vector<int32_t> eagle3_draft_kv_page_ids;
 #endif
 
   // Tokens already in KV / prefix cache. Clamped to forwarding_tokens->size().

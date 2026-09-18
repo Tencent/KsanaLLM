@@ -77,7 +77,9 @@ SpecSchedulingInfo ContinuousBatchingBackend::GetAggregatedSchedulingInfo() cons
   // Speculative resources from registered decoder profiles.
   auto spec_profile = SpeculativeRegistry::Get().Aggregate(batch_scheduler_config_);
 
-  info.extra_kv_tokens = static_cast<size_t>(spec_profile.workload_multiplier);
+  // Keep KV reservation on the registry's dedicated field; workload_multiplier also includes non-KV work such as
+  // PTP placeholders and therefore cannot safely stand in for cache depth.
+  info.extra_kv_tokens = spec_profile.extra_kv_tokens;
   info.extra_token_capacity = spec_profile.extra_token_capacity;
   info.workload_multiplier = static_cast<size_t>(spec_profile.workload_multiplier);
 
@@ -647,13 +649,16 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
       const bool consume_slot = !IsEdsSplitFuseSlotHolder(*req);
 
       // Account for user-provided draft tokens (e.g., ASR custom) not counted in
-      // seq_token_num, plus MTP/DSpark extra KV tokens from aggregated scheduling info.
+      // seq_token_num. Keep model-backed lookahead in the dedicated argument so
+      // input and draft chunks are rounded independently, matching the V1 scheduler
+      // and cache-manager allocation contract.
       KLLM_LOG_SCHEDULER << "req_id=" << req->req_id << ". seq_token_num:" << seq_token_num
                          << ", shared_token_num:" << shared_token_num
                          << ", draft_tokens:" << req->draft_tokens.spec.size()
                          << ", extra_kv_tokens:" << GetAggregatedSchedulingInfo().extra_kv_tokens;
       req_step_block_num = cache_manager->GetRequestStepBlockNumber(
-          req->req_id, seq_token_num + req->draft_tokens.spec.size() + GetAggregatedSchedulingInfo().extra_kv_tokens);
+          req->req_id, seq_token_num + req->draft_tokens.spec.size(),
+          GetAggregatedSchedulingInfo().extra_kv_tokens);
 
       const size_t launch_block_threshold =
           static_cast<size_t>(std::ceil(dp_batch.running_reqs.size() * batch_scheduler_config_.launch_block_threshold));

@@ -37,6 +37,8 @@ struct RoPEScalingFactor {
   float mscale{1.0f};
   float mscale_all_dim{1.0f};
   bool use_deepseek_v4_rope{false};
+  // <0 means unset; EAGLE3 draft writes HF get_mscale(mscale)/get_mscale(mscale_all_dim) here.
+  float yarn_attention_factor{-1.0f};
 };
 
 enum QuantMode {
@@ -222,6 +224,32 @@ struct DsparkConfig {
   uint32_t dspark_noise_token_id = 0;
   std::unordered_set<uint32_t> dspark_target_layer_ids;
   uint32_t dspark_markov_rank = 256;
+};
+
+// EAGLE3 draft head, shipped as <model_dir>/draft_model.
+// Identity is draft_model/config.json architectures[0]. Geometry comes from the draft's own
+// config.json and must not be inherited from the target.
+enum class Eagle3Architecture {
+  kNone,
+  kLlamaForCausalLMEagle3,
+  kEagle3DeepseekV2ForCausalLM,
+};
+
+struct Eagle3DraftConfig {
+  std::string draft_model_path;
+  Eagle3Architecture architecture = Eagle3Architecture::kNone;
+  std::vector<uint32_t> aux_layer_inputs;
+  int32_t draft_layer_idx = -1;
+  uint32_t hidden_size = 0;
+  uint32_t intermediate_size = 0;
+  uint32_t head_num = 0;
+  uint32_t kv_head_num = 0;
+  uint32_t size_per_head = 0;
+  uint32_t vocab_size = 0;
+  int max_position_embeddings = 0;
+  float rms_norm_eps = 1e-6f;
+  float rope_theta = 50000.0f;
+  RoPEScalingFactor rope_scaling_factor_config;
 };
 
 // Kimi-K3 Kimi Linear (KDA) hybrid attention config.

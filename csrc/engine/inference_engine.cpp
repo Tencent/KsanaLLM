@@ -153,6 +153,12 @@ Status InferenceEngine::Initialize() {
     if (base_cfg->num_nextn_predict_layers != 0 && runtime_config.mtp_step_num > 0) {
       pipeline_config.lower_nextn_layer_idx = base_cfg->num_layer;
       pipeline_config.upper_nextn_layer_idx = base_cfg->num_layer + base_cfg->num_nextn_predict_layers - 1;
+    } else if (runtime_config.eagle3_step_num > 0) {
+      // One extra logical layer for the EAGLE3 draft head, mirroring InitializeBlockManagerConfig. The
+      // draft is a single physical layer run once per speculated token, so the range never spans more than
+      // one layer regardless of eagle3_step_num.
+      pipeline_config.lower_nextn_layer_idx = base_cfg->num_layer;
+      pipeline_config.upper_nextn_layer_idx = base_cfg->num_layer;
     }
     env_->SetPipelineConfig(pipeline_config);
     KLLM_LOG_INFO << "InferenceEngine set layer range:[" << pipeline_config.lower_layer_idx << ", "
@@ -161,7 +167,7 @@ Status InferenceEngine::Initialize() {
   }
 
   // Create cache layout — flags are derived from the config inside the factory.
-  block_cache_layout_ = CacheLayoutFactory::CreateModelCacheLayout(*base_cfg);
+  block_cache_layout_ = CacheLayoutFactory::CreateModelCacheLayout(*base_cfg, runtime_config);
   block_cache_layout_->Initialize(*base_cfg, pipeline_config, runtime_config);
 
   // Get block size config of specific layers, runtime_config is changed, get it again.
@@ -277,6 +283,23 @@ Status InferenceEngine::Initialize() {
   const size_t swa_block_size = block_manager_config.swa_device_allocator_config.block_size;
   const size_t main_block_num = block_manager_config.device_allocator_config.blocks_num;
   const size_t main_block_size = block_manager_config.device_allocator_config.block_size;
+  const size_t draft_block_num = block_manager_config.draft_device_allocator_config.blocks_num;
+  const size_t draft_block_size = block_manager_config.draft_device_allocator_config.block_size;
+  BlockAllocatorManagerConfig draft_block_allocator_manager_config;
+  if (draft_block_num > 0 && draft_block_size > 0) {
+    KLLM_LOG_INFO << "InferenceEngine create EAGLE3 Draft block allocator config, draft_block_num="
+                  << draft_block_num << ", draft_block_size=" << draft_block_size;
+    for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
+      BlockAllocatorGroupConfig draft_dp_group_config;
+      draft_dp_group_config.devices = env_->GetDataParaGroupDevices(dp_id);
+      // Draft KV is derived from Target IDs and never swapped independently,
+      // so only the executor-side device pool is required.
+      draft_dp_group_config.device_block_num = draft_block_num;
+      draft_dp_group_config.host_block_num = 0;
+      draft_dp_group_config.block_size = draft_block_size;
+      draft_block_allocator_manager_config[dp_id] = draft_dp_group_config;
+    }
+  }
   BatchSchedulerConfig swa_log_bs_cfg;
   STATUS_CHECK_RETURN(env_->GetBatchSchedulerConfig(swa_log_bs_cfg));
   const float swa_block_num_ratio = swa_log_bs_cfg.swa_block_num_ratio;
@@ -352,9 +375,10 @@ Status InferenceEngine::Initialize() {
     }
   }
 
-  // Create block manager on executors (KV + optional SWA + mamba).
-  STATUS_CHECK_RETURN(model_driver_->CreateBlockManager(
-      block_allocator_manager_config, swa_block_allocator_manager_config, mamba_block_allocator_manager_config));
+  // Create block managers on executors (Target KV + optional Draft/SWA/Mamba).
+  STATUS_CHECK_RETURN(
+      model_driver_->CreateBlockManager(block_allocator_manager_config, draft_block_allocator_manager_config,
+                                        swa_block_allocator_manager_config, mamba_block_allocator_manager_config));
 
   if (!context_->global->IsStandalone()) {
     distributed_control_coordinator_->Barrier();

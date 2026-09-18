@@ -163,15 +163,18 @@ size_t GetDecodeTokenNumThreshold() {
   if (decode_token_num_threshold == 0) {
     const auto env = Singleton<Environment>::GetInstance();
     RuntimeConfig runtime_config;
-    if (env->GetRuntimeConfig(runtime_config).OK() && runtime_config.mtp_step_num > 0 &&
+    if (env->GetRuntimeConfig(runtime_config).OK() &&
+        (runtime_config.mtp_step_num + runtime_config.eagle3_step_num) > 0 &&
         runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
       const auto base_cfg = env->GetBaseModelConfig();
-      // For models with MTP enabled and blocked multi-token forwarding KV (e.g., DeepSeek V3, GLM4-MoE),
-      // the threshold is set to mtp_step_num + 1, corresponding to the number of tokens during the
+      // MTP and EAGLE3 are mutually exclusive; the sum is the active draft step count.
+      const size_t draft_token_num = runtime_config.mtp_step_num + runtime_config.eagle3_step_num;
+      // For models with MTP/EAGLE3 enabled and blocked multi-token forwarding KV (e.g., DeepSeek V3, GLM4-MoE),
+      // the threshold is set to draft_token_num + 1, corresponding to the number of tokens during the
       // validation phase. This allows multi-token decode to use the kPage path instead of falling
       // back to the kFlash prefill path.
       // PTP in steady state needs 2*ptp_step_num (verify + placeholder) + 1 (generated) tokens.
-      decode_token_num_threshold = runtime_config.mtp_step_num + 2 * (base_cfg ? base_cfg->ptp_step_num : 0) + 1;
+      decode_token_num_threshold = draft_token_num + 2 * (base_cfg ? base_cfg->ptp_step_num : 0) + 1;
     } else {
       // Set to one by default
       decode_token_num_threshold = 1;

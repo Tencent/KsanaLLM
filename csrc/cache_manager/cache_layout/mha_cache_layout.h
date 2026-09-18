@@ -32,6 +32,8 @@ class MhaBlockCacheLayout : public BaseBlockCacheLayout {
 
   virtual size_t GetBlockCacheSize() override { return block_cache_size_; }
 
+  virtual size_t GetLayerNumPerBlock() override { return layer_cache_layouts_.size(); }
+
   virtual KvCacheLayerOffsets GetKvCacheLayerOffsets(int32_t layer_index, const std::string& kv_cache_type) override {
     if (layer_index < 0 || layer_index >= static_cast<int>(layer_cache_layouts_.size())) {
       throw std::runtime_error(fmt::format("MhaBlockCacheLayout: The layer_index {} is exceed layerlayout_size {}.",

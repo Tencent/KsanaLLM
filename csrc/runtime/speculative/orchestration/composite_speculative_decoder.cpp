@@ -161,7 +161,10 @@ void CompositeSpeculativeDecoder::VerifyDraftTokens(std::vector<std::shared_ptr<
 bool CompositeSpeculativeDecoder::AreAllCompatible() const {
   for (size_t i = 0; i < decoders_.size(); ++i) {
     for (size_t j = i + 1; j < decoders_.size(); ++j) {
-      if (!decoders_[i]->IsCombinableWith(decoders_[j].get())) {
+      // Compatibility is a pairwise contract. Checking both directions prevents a permissive decoder (MTP currently
+      // accepts every peer) from masking a stricter decoder that must run alone.
+      if (!decoders_[i]->IsCombinableWith(decoders_[j].get()) ||
+          !decoders_[j]->IsCombinableWith(decoders_[i].get())) {
         KLLM_LOG_WARNING << "Decoders " << decoders_[i]->GetName() << " and " << decoders_[j]->GetName()
                          << " are incompatible";
         return false;

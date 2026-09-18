@@ -340,6 +340,7 @@ TEST_F(KunlunKimiLoaderTest, TestKimiK26WeightLoaderAndVerify) {
 
 // Non-Kunlun build: provide a placeholder to keep the test target well-formed.
 #  include <gtest/gtest.h>
-TEST(KunlunKimiLoaderTest, Placeholder) { GTEST_SKIP() << "Kunlun Kimi loader test requires ENABLE_KUNLUN"; }
+class KunlunKimiLoaderTest : public ::testing::Test {};
+TEST_F(KunlunKimiLoaderTest, Placeholder) { GTEST_SKIP() << "Kunlun Kimi loader test requires ENABLE_KUNLUN"; }
 
 #endif  // ENABLE_KUNLUN

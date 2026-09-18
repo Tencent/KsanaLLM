@@ -140,10 +140,13 @@ class IpcFuncWrapper {
   // Engine to executor, blocking.
   Status SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> block_allocator_manager,
                                   int dp_group_id);
+  Status SetDraftBlockAllocatorManager(
+      std::shared_ptr<BlockAllocatorManagerInterface> draft_block_allocator_manager);
   // Register the executor-side SWA block allocator manager so the callable can initialize it.
   Status SetSwaBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> swa_block_allocator_manager);
   Status SetMambaBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> mamba_block_allocator_manager);
   Status CreateBlockAllocatorManager(const BlockAllocatorManagerConfig& block_allocator_manager_config,
+                                     const BlockAllocatorManagerConfig& draft_block_allocator_manager_config = {},
                                      const BlockAllocatorManagerConfig& swa_block_allocator_manager_config = {},
                                      const BlockAllocatorManagerConfig& mamba_block_allocator_manager_config = {});
 

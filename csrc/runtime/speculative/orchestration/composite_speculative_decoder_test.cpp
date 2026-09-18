@@ -105,6 +105,16 @@ TEST_F(CompositeSpeculativeDecoderTest, Register_MultipleDecodersByName) {
   EXPECT_STREQ(decoders[2]->GetName(), "C");
 }
 
+TEST_F(CompositeSpeculativeDecoderTest, CompatibilityIsCheckedInBothDirections) {
+  auto permissive = std::make_unique<MockSpeculativeDecoder>("Permissive");
+  auto restrictive = std::make_unique<MockSpeculativeDecoder>("Restrictive");
+  restrictive->AddIncompatibleWith("Permissive");
+  composite_->Register(std::move(permissive));
+  composite_->Register(std::move(restrictive));
+
+  EXPECT_FALSE(composite_->AreAllCompatible());
+}
+
 // Test: BeforeForward dispatches to all decoders.
 TEST_F(CompositeSpeculativeDecoderTest, BeforeForward_DispatchesToAllDecoders) {
   auto mock1 = new MockSpeculativeDecoder("M1");

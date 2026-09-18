@@ -38,6 +38,11 @@ void ExecutorRuntime::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorMan
   block_allocator_manager_ = block_allocator_manager;
 }
 
+void ExecutorRuntime::SetDraftBlockAllocatorManager(
+    std::shared_ptr<BlockAllocatorManager> draft_block_allocator_manager) {
+  draft_block_allocator_manager_ = draft_block_allocator_manager;
+}
+
 void ExecutorRuntime::SetSwaBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> swa_block_allocator_manager) {
   swa_block_allocator_manager_ = swa_block_allocator_manager;
 }
@@ -105,6 +110,9 @@ Status ExecutorRuntime::Initialize() {
   model_builder_ = std::make_shared<ModelBuilder>(context_);
   model_builder_->SetModelInstance(model_instance_);
   model_builder_->SetBlockAllocatorManager(block_allocator_manager_);
+  if (draft_block_allocator_manager_) {
+    model_builder_->SetDraftBlockAllocatorManager(draft_block_allocator_manager_);
+  }
   if (swa_block_allocator_manager_) {
     model_builder_->SetSwaBlockAllocatorManager(swa_block_allocator_manager_);
     // Resolve MQA SWA/tail base pointers eagerly so that KV-write paths that bypass PrepareMqa

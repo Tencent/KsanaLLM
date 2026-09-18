@@ -7,6 +7,7 @@
 #include "models/base/attention_meta/attention_meta_creator.h"
 #include "models/common/common_model.h"
 #include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta_creator.h"
+#include "models/eagle3/eagle3_draft_runtime.h"
 #include "modules/attention/multihead_latent_attention.h"
 #include "modules/attention/sparse_mla_indexer.h"
 #include "modules/basic/add_norm.h"
@@ -119,6 +120,9 @@ class DeepSeekV3Model : public CommonModel {
 
   // next-step hidden buffer for MTP (owned by model, injected into ForwardingBuffers).
   std::vector<Tensor> next_step_hidden_tensors_;
+  // EAGLE3 owns its auxiliary/chain hidden state inside the target model because it is produced and consumed
+  // across the main and draft forwards; configuration guarantees that this runtime and MTP are mutually exclusive.
+  std::unique_ptr<Eagle3DraftRuntime> eagle3_draft_;
 
   const int first_k_dense_replace_;
   MlaBuffers mla_buffers_;

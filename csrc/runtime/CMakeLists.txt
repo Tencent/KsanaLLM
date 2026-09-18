@@ -59,6 +59,8 @@ cpp_test(mtp_decoder_adapter_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/specul
 
 cpp_test(dspark_decoder_adapter_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/speculative/dspark/dspark_decoder_adapter_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 
+cpp_test(eagle3_decoder_adapter_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/speculative/eagle3/eagle3_decoder_adapter_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+
 # Fast-path controller 启动 check 单测。
 # 虽然 controller 自身只依赖配置层 + ScheduleOutput 头, 但 runtime 库引入了 executor/layer_progress_tracker
 # 等组件的 transitive 依赖 (ipc), 因此 test 链接时需要补齐, 与 generation_controller_test 同模式。

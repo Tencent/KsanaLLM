@@ -30,6 +30,8 @@ struct PagedAttentionInputs {
   int bucket_batch_size = -1;
   int bucket_token_num = -1;
   int bucket_offset_tokens = 0;  // tokens of preceding buckets, relative to the decode region
+  // AUTO paged FA3 opt-in. Only the split Draft cache is validated today.
+  bool allow_paged_fa3 = false;
 #elif defined(ENABLE_ACL)
   const Tensor* qkv_tensor;
   const Tensor* rotary_embedding_pos;

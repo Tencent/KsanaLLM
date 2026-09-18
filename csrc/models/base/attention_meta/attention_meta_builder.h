@@ -45,6 +45,11 @@ struct AttentionBuilderConfig {
   Tensor* graph_rotary_pos_buf_ptr = nullptr;
   // Updated by ForwardingContext while cudaStream capture is active.
   bool graph_capturing = false;
+  // Layers packed into the "kv-cache" block. Includes MTP nextn; excludes EAGLE3 Draft.
+  // Zero keeps callers that only set layer_num_on_node on the execution count.
+  int layer_num_per_block = 0;
+  size_t draft_block_size = 0;
+  std::vector<KvCacheLayerOffsets> draft_kv_cache_layer_offsets;
 };
 
 // Empty base class for all shared attention meta objects.
@@ -73,12 +78,15 @@ struct SharedAttentionMeta {
 struct StandardSharedAttentionMeta : public SharedAttentionMeta {
   Tensor input_length;
   Tensor kv_list;
+  Tensor eagle3_draft_kv_list;
   Tensor kv_cache_offset;
   Tensor rotary_embedding_pos;
   Tensor rotary_embedding_mask;
   Tensor block_table;
+  Tensor eagle3_draft_block_table;
 
   Tensor layer_kv_cache_ptr;
+  Tensor eagle3_draft_layer_kv_cache_ptr;
   bool layer_kv_cache_ptr_initialized = false;
 
   Tensor dp_flexible_rotary_embedding_mask;
@@ -116,11 +124,25 @@ void PrepareKVCacheBlocks(StandardAttentionMeta& meta, StandardSharedAttentionMe
                           const AttentionBuilderConfig& config);
 
 // Prepares the block table and layer_kv_cache_ptr for flashinfer / blocked-multi-token paths.
-// layer_kv_cache_ptr_layer_factor: number of layers encoded per block slot (use 1 for DSA, layer_num_on_node otherwise)
+// layer_kv_cache_ptr_layer_factor: number of flat cache pages encoded per block slot (use 1 for DSA,
+// layer_num_on_node for uniform layouts, or kv-cache layer_num_per_block when it differs from execution layers)
 // layer_kv_cache_ptr_kv_factor: number of pointers per layer slot (1 for MLA, 2 for standard K+V)
 void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttentionMeta& shared_meta,
                               const AttentionBuilderConfig& config, int layer_kv_cache_ptr_layer_factor,
                               int layer_kv_cache_ptr_kv_factor);
+
+// Capacity of the shared kv_cache_offset buffer, used by AttentionMetaCreator allocation.
+//
+// kNextN verify buckets accumulate (bucket_size = reqs+1) into this buffer within ONE
+// BuildModelInput; the verify group can hold up to max_batch_size * threshold rows (one row
+// per draft position per decode request), plus one offset slot per bucket (<= threshold+1
+// distinct q values). The old formula max_batch_size + 1 + threshold only covered a single
+// bucket, so a large kNextN verify group overflowed it.
+inline size_t GetKVCacheOffsetCapacity(const RuntimeConfig& runtime_config) {
+  const size_t decode_token_num_threshold = GetDecodeTokenNumThreshold();
+  return runtime_config.max_batch_size * (decode_token_num_threshold + 1) +
+         decode_token_num_threshold + 1;
+}
 
 }  // namespace attention_meta_builder_detail
 

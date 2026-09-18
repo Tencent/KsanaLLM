@@ -48,8 +48,8 @@ class ModelInput {
   // no-op for other models). Called from ForwardingContext::SetInflightResourceManager.
   void SetInflightResourceManager(InflightResourceManager* mgr);
 
-  // Inject an external gather index builder (owned by MtpDecoder).
-  // When non-null, PrepareNextNGatherIdx delegates all state management to this builder.
+  // Inject an external gather index builder (owned by MtpDecoder or Eagle3Decoder).
+  // When non-null, PrepareMainForwardGather / PrepareDraftGatherIndices delegate to this builder.
   void SetExternalGatherIdxBuilder(GatherIndexBuilderInterface* builder) { external_gather_idx_builder_ = builder; }
 
   // Return the currently injected external gather index builder (nullptr if none).
@@ -62,9 +62,8 @@ class ModelInput {
   // Called by MTP layers (DeepSeekV4MtpLayer, GLM4MoE) via forwarding_context.GetModelInput().
   Tensor* GetEffectiveNextNGatherIdxTensor();
 
-  // Build MTP-specific gather indices from external builder state.
-  // Called by MtpDecoder::ExecuteForward per MTP step.
-  void PrepareMtpDraftGatherIndices(const std::vector<ForwardRequest>& forward_reqs);
+  // Build draft gather indices from external builder state. Shared by MTP and EAGLE3 kNextN.
+  void PrepareDraftGatherIndices(const std::vector<ForwardRequest>& forward_reqs);
 
  private:
   void PrepareInputRefit(const std::vector<ForwardRequest>& forward_reqs);
@@ -90,8 +89,7 @@ class ModelInput {
 
 #if defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
   void PrepareATBKVCache(const std::vector<ForwardRequest>& forward_reqs, bool is_multi_token_forward);
-  bool PrepareMixedDecodeBlockTable(const std::vector<ForwardRequest>& forward_reqs,
-                                    size_t& max_num_blocks_per_query);
+  bool PrepareMixedDecodeBlockTable(const std::vector<ForwardRequest>& forward_reqs, size_t& max_num_blocks_per_query);
 #endif
 
  public:
@@ -383,10 +381,12 @@ class ModelInput {
   // Total bytes occupied by one kv cache block
   int block_size_;
   int layer_num_on_node_;
+  size_t draft_block_size_ = 0;
+  std::vector<KvCacheLayerOffsets> draft_kv_cache_layer_offsets_;
   size_t total_sampling_token_num_;
 
   // External gather index builder injected by speculative decoders.
-  // When non-null, PrepareNextNGatherIdx delegates to this builder.
+  // When non-null, PrepareMainForwardGather / PrepareDraftGatherIndices delegate to this builder.
   GatherIndexBuilderInterface* external_gather_idx_builder_ = nullptr;
 
   // host 侧缓冲，与 cur_batch_pairs_tensor 一一对应，layout [req_id_0, offset_0, ...]。

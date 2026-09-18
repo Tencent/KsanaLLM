@@ -68,8 +68,9 @@ class ModelDriver {
   Status InitializeResultReporter(std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator);
 
   // Create block manager on executor process.
-  // swa_block_allocator_manager_config is optional; empty map means SWA is disabled.
+  // Optional maps are empty when their independent device pool is disabled.
   Status CreateBlockManager(const BlockAllocatorManagerConfig& block_allocator_manager_config,
+                            const BlockAllocatorManagerConfig& draft_block_allocator_manager_config = {},
                             const BlockAllocatorManagerConfig& swa_block_allocator_manager_config = {},
                             const BlockAllocatorManagerConfig& mamba_block_allocator_manager_config = {});
 

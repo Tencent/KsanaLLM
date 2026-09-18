@@ -114,6 +114,8 @@ class DeepSeekV4CacheLayout : public BaseBlockCacheLayout {
 
   virtual size_t GetBlockCacheSize() override { return block_cache_size_; }
 
+  virtual size_t GetLayerNumPerBlock() override { return layer_cache_layouts_.size(); }
+
   virtual KvCacheLayerOffsets GetKvCacheLayerOffsets(int32_t layer_index, const std::string& kv_cache_type) override {
     if (layer_index < 0 || layer_index >= static_cast<int>(layer_cache_layouts_.size())) {
       throw std::runtime_error(fmt::format("DeepSeekV4CacheLayout: The layer_index {} exceeds layerlayout_size {}.",
@@ -254,6 +256,8 @@ class DeepSeekV4SwaWithTailCacheLayout : public BaseBlockCacheLayout {
 
   virtual size_t GetBlockCacheSize() override { return block_cache_size_; }
 
+  virtual size_t GetLayerNumPerBlock() override { return layer_cache_layouts_.size(); }
+
   virtual KvCacheLayerOffsets GetKvCacheLayerOffsets(int32_t layer_index, const std::string& kv_cache_type) override {
     if (layer_index < 0 || layer_index >= static_cast<int>(layer_cache_layouts_.size())) {
       throw std::runtime_error(
@@ -356,6 +360,8 @@ class DeepSeekV4CompressorStateLayout : public BaseBlockCacheLayout {
   virtual ~DeepSeekV4CompressorStateLayout() {}
 
   virtual size_t GetBlockCacheSize() override { return block_cache_size_; }
+
+  virtual size_t GetLayerNumPerBlock() override { return layer_offsets_.size(); }
 
   virtual KvCacheLayerOffsets GetKvCacheLayerOffsets(int32_t layer_index, const std::string& kv_cache_type) override {
     if (layer_index < 0 || layer_index >= static_cast<int>(layer_offsets_.size())) {

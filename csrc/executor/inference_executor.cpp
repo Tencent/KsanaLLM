@@ -168,7 +168,7 @@ Status InferenceExecutor::Initialize() {
   ipc_func_wrapper_->SetModelInstance(model_instance_);
 
   // Create cache layout; flags are derived from the config inside the factory.
-  block_cache_layout_ = CacheLayoutFactory::CreateModelCacheLayout(*base_cfg);
+  block_cache_layout_ = CacheLayoutFactory::CreateModelCacheLayout(*base_cfg, runtime_config);
   model_instance_->SetBlockCacheLayout(block_cache_layout_);
   ipc_func_wrapper_->SetBlockCacheLayout(block_cache_layout_);
 
@@ -221,6 +221,12 @@ Status InferenceExecutor::Initialize() {
   int device_idx_in_dp_group = context_->device->GetDeviceId() % context_->global->GetAttentionTensorParallelSize();
   ipc_func_wrapper_->SetBlockAllocatorManager(block_allocator_manager_, dp_group_id);
 
+  if (runtime_config.eagle3_step_num > 0) {
+    KLLM_LOG_INFO << "InferenceExecutor create EAGLE3 Draft block allocator manager";
+    draft_block_allocator_manager_ = std::make_shared<BlockAllocatorManager>(false, memory_allocator, context_);
+    ipc_func_wrapper_->SetDraftBlockAllocatorManager(draft_block_allocator_manager_);
+  }
+
   // Create and register the SWA block allocator manager only when SWA is enabled,
   // indicated by dsv4_attn_config.sliding_window > 0.
   uint32_t sliding_window = base_cfg->dsv4_attn ? base_cfg->dsv4_attn->sliding_window : 0;
@@ -254,6 +260,9 @@ Status InferenceExecutor::Initialize() {
   model_runner_->SetExecutorRuntime(executor_runtime_);
   model_runner_->SetModelInstance(model_instance_);
   model_runner_->SetBlockAllocatorManager(block_allocator_manager_);
+  if (draft_block_allocator_manager_) {
+    model_runner_->SetDraftBlockAllocatorManager(draft_block_allocator_manager_);
+  }
   if (swa_block_allocator_manager_) {
     model_runner_->SetSwaBlockAllocatorManager(swa_block_allocator_manager_);
   }
@@ -331,8 +340,10 @@ Status InferenceExecutor::Initialize() {
   // For standalone mode, the first argument is nullptr.
   hidden_unit_buffer_pool_ = std::make_shared<HiddenUnitBufferPool>(distributed_data_coordinator_, env_, context_);
   model_runner_->SetHiddenUnitBufferPool(hidden_unit_buffer_pool_);
-  Singleton<LayerProgressTracker>::GetInstance()->Initialize(context_->device->GetDeviceId(),
-                                                             base_cfg->num_layer + context_->global->GetMtpStepNum());
+  Singleton<LayerProgressTracker>::GetInstance()->Initialize(
+      // ModelInstance derives the physical local layer count from the configured main/NextN ranges. Reusing that
+      // source avoids treating EAGLE3's repeated draft steps as distinct layers.
+      context_->device->GetDeviceId(), model_instance_->GetLayerNum());
   Singleton<LayerProgressTracker>::GetInstance()->SetIpcFuncWrapper(ipc_func_wrapper_);
 
   // Initialize global cache connector for this executor's device.

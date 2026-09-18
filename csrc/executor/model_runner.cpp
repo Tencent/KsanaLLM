@@ -53,6 +53,11 @@ void ModelRunner::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager
   executor_runtime_->SetBlockAllocatorManager(block_allocator_manager_);
 }
 
+void ModelRunner::SetDraftBlockAllocatorManager(
+    std::shared_ptr<BlockAllocatorManager> draft_block_allocator_manager) {
+  executor_runtime_->SetDraftBlockAllocatorManager(draft_block_allocator_manager);
+}
+
 void ModelRunner::SetSwaBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> swa_block_allocator_manager) {
   executor_runtime_->SetSwaBlockAllocatorManager(swa_block_allocator_manager);
 }

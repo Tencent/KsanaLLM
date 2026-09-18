@@ -214,15 +214,16 @@ __global__ void FP8WithPrefixReverseCacheCopyFlashAttnLayoutKernel(CACHE_T* k_ds
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE, typename VEC_IN_TYPE,
           typename VEC_OUT_TYPE>
 __global__ void ConvertToCacheTypeKernel(const SCALAR_T* __restrict__ src_ptr, CACHE_T* __restrict__ dst_ptr,
-                                         int total_len, int elems_num, int stride_size, float scale, int vec_size) {
+                                         int total_len, int elems_num, int src_stride_size, int dst_stride_size,
+                                         float scale, int vec_size) {
   int token_idx = blockIdx.x;
   if (token_idx >= total_len) {
     return;
   }
 
-  // 该 token 的起始位置
-  const SCALAR_T* __restrict__ src = src_ptr + 1ul * token_idx * stride_size;
-  CACHE_T* __restrict__ dst = dst_ptr + 1ul * token_idx * stride_size;
+  // A source view and its destination may have different row layouts; advance each with its own token stride.
+  const SCALAR_T* __restrict__ src = src_ptr + 1ul * token_idx * src_stride_size;
+  CACHE_T* __restrict__ dst = dst_ptr + 1ul * token_idx * dst_stride_size;
 
   int vec_idx = blockIdx.y * blockDim.x + threadIdx.x;
   int elem_idx = vec_idx * vec_size;
@@ -269,8 +270,8 @@ void CachePosCopyFlashAttnLayout(SCALAR_T* k_src, SCALAR_T* v_src, void** k_list
 
 // input [total_len, num_heads, head_size]
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
-void ConvertToCacheType(SCALAR_T* src, CACHE_T* dst, int total_len, int num_heads, int head_size, int stride_size,
-                        float scale, cudaStream_t stream) {
+void ConvertToCacheType(SCALAR_T* src, CACHE_T* dst, int total_len, int num_heads, int head_size,
+                        int src_stride_size, int dst_stride_size, float scale, cudaStream_t stream) {
   constexpr int kBlockThreads = 256;
   constexpr int kVecSize = 8;
   constexpr bool is_bfloat16 = std::is_same_v<SCALAR_T, __nv_bfloat16>;
@@ -301,14 +302,23 @@ void ConvertToCacheType(SCALAR_T* src, CACHE_T* dst, int total_len, int num_head
       using VEC_OUT_TYPE = uint2;
 
       auto kernel = ConvertToCacheTypeKernel<SCALAR_T, CACHE_T, KV_DTYPE, VEC_IN_TYPE, VEC_OUT_TYPE>;
-      LAUNCH_KERNEL_WITH_PDL(kernel, grid, block, 0, stream, src, dst, total_len, elems_num, stride_size, scale,
-                             vec_size);
+      LAUNCH_KERNEL_WITH_PDL(kernel, grid, block, 0, stream, src, dst, total_len, elems_num, src_stride_size,
+                             dst_stride_size, scale, vec_size);
       return;
     }
   }
   // For half and float or vec_size==1, use scalar version
   auto kernel = ConvertToCacheTypeKernel<SCALAR_T, CACHE_T, KV_DTYPE, SCALAR_T, CACHE_T>;
-  LAUNCH_KERNEL_WITH_PDL(kernel, grid, block, 0, stream, src, dst, total_len, elems_num, stride_size, scale, vec_size);
+  LAUNCH_KERNEL_WITH_PDL(kernel, grid, block, 0, stream, src, dst, total_len, elems_num, src_stride_size,
+                         dst_stride_size, scale, vec_size);
+}
+
+template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
+void ConvertToCacheType(SCALAR_T* src, CACHE_T* dst, int total_len, int num_heads, int head_size, int stride_size,
+                        float scale, cudaStream_t stream) {
+  // Existing QKV conversion stores into the same layout, so preserve its single-stride contract through the overload.
+  ConvertToCacheType<SCALAR_T, CACHE_T, KV_DTYPE>(src, dst, total_len, num_heads, head_size, stride_size, stride_size,
+                                                  scale, stream);
 }
 
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
@@ -358,7 +368,10 @@ void FP8WithPrefixReverseCacheCopyFlashAttnLayout(CACHE_T* k_src, CACHE_T* v_src
       float k_scale, float v_scale, cudaStream_t stream);                                                              \
   template void ConvertToCacheType<SCALAR_T, CACHE_T, KV_DTYPE>(SCALAR_T * src, CACHE_T * dst, int total_len,          \
                                                                 int num_heads, int head_size, int stride_size,         \
-                                                                float scale, cudaStream_t stream);
+                                                                float scale, cudaStream_t stream);                     \
+  template void ConvertToCacheType<SCALAR_T, CACHE_T, KV_DTYPE>(                                                       \
+      SCALAR_T * src, CACHE_T * dst, int total_len, int num_heads, int head_size, int src_stride_size,                \
+      int dst_stride_size, float scale, cudaStream_t stream);
 
 CACHE_COPY_FLASH_ATTN_LAYOUT_FUNCTION_DECLARATION(float, float, llm_kernels::utils::KVCacheType::kAuto);
 CACHE_COPY_FLASH_ATTN_LAYOUT_FUNCTION_DECLARATION(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);

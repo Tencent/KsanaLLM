@@ -43,6 +43,7 @@ static void DeserializeBlockAllocatorManagerConfig(BlockAllocatorManagerConfig& 
 Status CreateBlockManagerRequest::Serialize(void* ptr, size_t* bytes) const {
   SerializeInit(*bytes);
   SerializeBlockAllocatorManagerConfig(block_allocator_manager_config, ptr, *bytes);
+  SerializeBlockAllocatorManagerConfig(draft_block_allocator_manager_config, ptr, *bytes);
   SerializeBlockAllocatorManagerConfig(swa_block_allocator_manager_config, ptr, *bytes);
   SerializeBlockAllocatorManagerConfig(mamba_block_allocator_manager_config, ptr, *bytes);
   return Status();
@@ -51,6 +52,7 @@ Status CreateBlockManagerRequest::Serialize(void* ptr, size_t* bytes) const {
 Status CreateBlockManagerRequest::Deserialize(const void* ptr) {
   size_t offset = 0;
   DeserializeBlockAllocatorManagerConfig(block_allocator_manager_config, ptr, offset);
+  DeserializeBlockAllocatorManagerConfig(draft_block_allocator_manager_config, ptr, offset);
   DeserializeBlockAllocatorManagerConfig(swa_block_allocator_manager_config, ptr, offset);
   DeserializeBlockAllocatorManagerConfig(mamba_block_allocator_manager_config, ptr, offset);
   return Status();
@@ -71,6 +73,11 @@ Status CreateBlockManagerResponse::Deserialize(const void* ptr) {
 void CreateBlockManagerCallable::SetBlockAllocatorManager(
     std::shared_ptr<BlockAllocatorManagerInterface> block_allocator_manager) {
   block_allocator_manager_ = block_allocator_manager;
+}
+
+void CreateBlockManagerCallable::SetDraftBlockAllocatorManager(
+    std::shared_ptr<BlockAllocatorManagerInterface> draft_block_allocator_manager) {
+  draft_block_allocator_manager_ = draft_block_allocator_manager;
 }
 
 void CreateBlockManagerCallable::SetSwaBlockAllocatorManager(
@@ -95,6 +102,9 @@ void CreateBlockManagerCallable::SetPdV2Connector(std::shared_ptr<pd_v2::PdV2Con
 Status CreateBlockManagerCallable::Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
   const CreateBlockManagerRequest* real_req = reinterpret_cast<const CreateBlockManagerRequest*>(request);
   block_allocator_manager_->Initialize(real_req->block_allocator_manager_config);
+  if (draft_block_allocator_manager_ && !real_req->draft_block_allocator_manager_config.empty()) {
+    draft_block_allocator_manager_->Initialize(real_req->draft_block_allocator_manager_config);
+  }
   // Initialize SWA block allocator manager when SWA is enabled and the manager has been registered.
   if (swa_block_allocator_manager_ && !real_req->swa_block_allocator_manager_config.empty()) {
     swa_block_allocator_manager_->Initialize(real_req->swa_block_allocator_manager_config);
@@ -180,6 +190,12 @@ Status CreateBlockManagerCallable::Call(const IpcRequest* request, IpcResponse* 
                        << "(lower=" << pipeline_config.lower_layer_idx << " upper=" << pipeline_config.upper_layer_idx
                        << "), fallback num_layers=" << num_layers;
     }
+    RuntimeConfig runtime_config;
+    env_for_pd_v2_->GetRuntimeConfig(runtime_config);
+    // The peer derives element_size = block_size / num_layers; EAGLE3's Draft pool is a different size.
+    KLLM_CHECK_WITH_INFO(runtime_config.eagle3_step_num == 0,
+                         "pd_v2 cannot register an EAGLE3 KV pool: the composite block has layers of "
+                         "differing sizes, which RegisterKvPool's uniform num_layers cannot express.");
     Status s = pd_v2_connector_->RegisterKvPool(base, total_bytes, block_size, num_blocks, num_layers);
     if (!s.OK()) {
       KLLM_LOG_ERROR << "pd_v2 RegisterKvPool failed: " << s.GetMessage();

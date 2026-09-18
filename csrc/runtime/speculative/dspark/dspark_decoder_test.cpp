@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <vector>
 
 #include "executor/model_builder.h"
@@ -117,7 +118,7 @@ TEST_F(DSparkDecoderTest, ForwardingTokensPadWithAcceptedTokens) {
 }
 
 TEST_F(DSparkDecoderTest, MtpStateGuardSavesCorrectFields) {
-  // Verify MtpStateGuard saves and restores the 4 fields it tracks.
+  // Verify MtpStateGuard saves and restores the 5 fields it tracks.
   // Save initial state
   std::vector<std::shared_ptr<ExecutorInferRequest>> guard_reqs = {req_};
   MtpStateGuard guard(guard_reqs);
@@ -127,6 +128,7 @@ TEST_F(DSparkDecoderTest, MtpStateGuardSavesCorrectFields) {
   req_->kv_cached_token_num = 999;
   req_->prefix_cache_len = 999;
   req_->spec_state.forwarding_tokens_draft_num = 999;
+  req_->sampling_token_num = 999;
 
   // Guard destructor runs here, restoring state
 }
@@ -137,6 +139,7 @@ TEST_F(DSparkDecoderTest, MtpStateGuardRestoresAfterModification) {
   const auto orig_kv = req_->kv_cached_token_num;
   const auto orig_prefix = req_->prefix_cache_len;
   const auto orig_draft_num = req_->spec_state.forwarding_tokens_draft_num;
+  const auto orig_sampling_token_num = req_->sampling_token_num;
 
   {
     std::vector<std::shared_ptr<ExecutorInferRequest>> guard_reqs = {req_};
@@ -145,6 +148,7 @@ TEST_F(DSparkDecoderTest, MtpStateGuardRestoresAfterModification) {
     req_->kv_cached_token_num = 999;
     req_->prefix_cache_len = 999;
     req_->spec_state.forwarding_tokens_draft_num = 999;
+    req_->sampling_token_num = 999;
   }
 
   // After guard scope, all fields should be restored
@@ -152,6 +156,33 @@ TEST_F(DSparkDecoderTest, MtpStateGuardRestoresAfterModification) {
   EXPECT_EQ(req_->kv_cached_token_num, orig_kv);
   EXPECT_EQ(req_->prefix_cache_len, orig_prefix);
   EXPECT_EQ(req_->spec_state.forwarding_tokens_draft_num, orig_draft_num);
+  EXPECT_EQ(req_->sampling_token_num, orig_sampling_token_num);
+}
+
+TEST_F(DSparkDecoderTest, MtpStateGuardRestoresDuringStackUnwinding) {
+  const auto orig_tokens = req_->forwarding_tokens;
+  const auto orig_kv = req_->kv_cached_token_num;
+  const auto orig_prefix = req_->prefix_cache_len;
+  const auto orig_draft_num = req_->spec_state.forwarding_tokens_draft_num;
+  const auto orig_sampling_token_num = req_->sampling_token_num;
+
+  auto mutate_and_throw = [&]() {
+    std::vector<std::shared_ptr<ExecutorInferRequest>> guard_reqs = {req_};
+    MtpStateGuard guard(guard_reqs);
+    req_->forwarding_tokens.push_back(999);
+    req_->kv_cached_token_num = 999;
+    req_->prefix_cache_len = 999;
+    req_->spec_state.forwarding_tokens_draft_num = 999;
+    req_->sampling_token_num = 999;
+    throw std::runtime_error("abort speculative forward");
+  };
+
+  EXPECT_THROW(mutate_and_throw(), std::runtime_error);
+  EXPECT_EQ(req_->forwarding_tokens, orig_tokens);
+  EXPECT_EQ(req_->kv_cached_token_num, orig_kv);
+  EXPECT_EQ(req_->prefix_cache_len, orig_prefix);
+  EXPECT_EQ(req_->spec_state.forwarding_tokens_draft_num, orig_draft_num);
+  EXPECT_EQ(req_->sampling_token_num, orig_sampling_token_num);
 }
 
 TEST_F(DSparkDecoderTest, SamplingTokenNumSetToBlockSize) {

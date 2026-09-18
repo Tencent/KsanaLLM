@@ -222,6 +222,8 @@ ForwardRequest *ExecutorInferRequest::GetForwardRequest(size_t attn_dp_group_id_
 
     AppendFlatKVCacheBlkIds(layer_num, attn_dp_rank_id);
 
+    UpdateDraftFields(attn_dp_rank_id);
+
     UpdateSwaFields(attn_dp_rank_id);
   }
 
@@ -275,6 +277,17 @@ void ExecutorInferRequest::AppendFlatKVCacheBlkIds(uint32_t layer_num, size_t at
                        ->GetDeviceBlockAllocator(attn_dp_rank_id)
                        ->GetBlocksBaseId();
   const auto *base_cfg = model_instance->GetBaseModelConfig().get();
+  size_t layer_num_per_block = layer_num;
+  if (base_cfg->mla != nullptr && base_cfg->dsa == nullptr) {
+    RuntimeConfig runtime_config;
+    Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config);
+    // ATB MLA page id = block_id × 每 block 层数。EAGLE3 的 layer_num 含逻辑 nextn 层，但 Target MLA block
+    // 只缓存物理层（nextn KV 在 Draft pool）， 必须改用 layout 的 layer_num_per_block，否则 stride 会多乘一层、page
+    // 寻址错位。
+    if (runtime_config.attn_backend_config.layer_num_per_block > 0) {
+      layer_num_per_block = runtime_config.attn_backend_config.layer_num_per_block;
+    }
+  }
 
   // Only append new block ids.
   blk_ids.reserve(kv_cache_blocks.size());
@@ -283,11 +296,44 @@ void ExecutorInferRequest::AppendFlatKVCacheBlkIds(uint32_t layer_num, size_t at
     if (base_cfg->dsa != nullptr) {
       blk_ids.emplace_back(original_block_id);
     } else if (base_cfg->mla != nullptr) {
-      blk_ids.emplace_back(original_block_id * layer_num);
+      blk_ids.emplace_back(original_block_id * layer_num_per_block);
     } else {
       // NOTE(karlluo): only support bfloat16 or float16, so we just dedicate sizeof(float16) here
       blk_ids.emplace_back(original_block_id * layer_num * 2);
     }
+  }
+}
+
+void ExecutorInferRequest::UpdateDraftFields(size_t attn_dp_rank_id) {
+  if (draft_block_allocator_manager == nullptr) {
+    return;
+  }
+  if (!forward_request_->draft_block_base_addr) {
+    const auto draft_group = draft_block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id);
+    const auto draft_allocator = draft_group->GetDeviceBlockAllocator(attn_dp_rank_id);
+    forward_request_->draft_block_base_addr = draft_allocator->GetBlocksBasePtr();
+    forward_request_->draft_pool_block_num =
+        static_cast<int64_t>(draft_group->GetBlockAllocatorGroupConfig().device_block_num);
+  }
+  auto &page_ids = forward_request_->eagle3_draft_kv_page_ids;
+  const size_t exist_blocks = page_ids.size();
+  const size_t total_blocks = kv_cache_blocks.size();
+  if (exist_blocks == total_blocks) {
+    return;
+  }
+  if (total_blocks < exist_blocks) {
+    KLLM_LOG_ERROR << "UpdateDraftFields: req " << req_id << " kv_cache_blocks shrank from " << exist_blocks << " to "
+                   << total_blocks << ", append-only assumption violated, " << (exist_blocks - total_blocks)
+                   << " stale trailing draft page ids kept in eagle3_draft_kv_page_ids";
+    return;
+  }
+  const size_t base_id = block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id)
+                             ->GetDeviceBlockAllocator(attn_dp_rank_id)
+                             ->GetBlocksBaseId();
+  page_ids.reserve(total_blocks);
+  for (size_t i = exist_blocks; i < total_blocks; ++i) {
+    // 1-layer MHA: K page = logical_block * 2, same convention as ATB layer_num * 2.
+    page_ids.emplace_back(static_cast<int32_t>(kv_cache_blocks[i] - base_id) * 2);
   }
 }
 

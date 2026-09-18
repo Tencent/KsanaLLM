@@ -16,6 +16,7 @@
 
 #include "configure/env_setup.h"
 #include "configure/environment.h"
+#include "models/eagle3/eagle3_draft_config.h"
 #include "runtime/speculative/common/speculative_resource_profile.h"
 #include "utils/memory_utils.h"
 
@@ -27,6 +28,7 @@
 #  include "device/nvidia/cuda_utils.h"
 #endif
 #include "layers/base_moe_layer.h"
+#include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/deepseek_v4/deepseek_v4_config.h"
 #include "utils/logger.h"
 #include "utils/optional_file.h"
@@ -431,11 +433,27 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
     batch_scheduler_config_.mtp_step_num = 0;
     KLLM_LOG_WARNING << "There is no MTP layer in the model, mtp_step_num will be set to 0.";
   }
+  // EAGLE3 owns an external draft checkpoint instead of target-model NextN layers, so parse and validate its
+  // step count independently before the registry computes the shared speculative resource budget.
+  batch_scheduler_config_.eagle3_step_num =
+      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.eagle3_step_num", 0);
+  if (!HasEagle3Draft(model_config.eagle3) && batch_scheduler_config_.eagle3_step_num != 0) {
+    batch_scheduler_config_.eagle3_step_num = 0;
+    KLLM_LOG_WARNING << "There is no EAGLE3 draft model in the checkpoint, eagle3_step_num will be set to 0.";
+  }
+  if (batch_scheduler_config_.eagle3_step_num > 0) {
+    const bool has_dspark = model_config.dspark != nullptr && model_config.dspark->dspark_block_size > 0;
+    KLLM_CHECK_WITH_INFO(batch_scheduler_config_.mtp_step_num == 0 && !has_dspark &&
+                             batch_scheduler_config_.ptp_step_num == 0 &&
+                             !batch_scheduler_config_.enable_speculative_decoding,
+                         "EAGLE3 cannot be combined with MTP, DSpark, PTP, or CPU speculative decoding.");
+  }
 
   batch_scheduler_config_.dspark_block_size =
       model_config.dspark != nullptr ? model_config.dspark->dspark_block_size : 0;
 
   KLLM_LOG_INFO << "mtp_step_num: " << batch_scheduler_config_.mtp_step_num
+                << ", eagle3_step_num: " << batch_scheduler_config_.eagle3_step_num
                 << ", model MTP layer: " << model_config.num_nextn_predict_layers
                 << ", dspark_block_size: " << batch_scheduler_config_.dspark_block_size;
 
@@ -616,16 +634,17 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
     KLLM_LOG_INFO
         << "Automatically activate Flash MLA for MLA models, setting enable_blocked_multi_token_forwarding_kv to true.";
   }
-  // For any model with MTP enabled, blocked multi-token forwarding KV is required to correctly
+  // For any model with MTP/EAGLE3 enabled, blocked multi-token forwarding KV is required to correctly
   // handle multi-token decode (speculative decoding verification phase). Without this, the standard
   // flash attention path uses seqlen_q == seqlen_k which ignores KV cache for multi-token decode.
-  // NOTE: runtime_config_.mtp_step_num is not yet assigned at this point (it's copied from
-  // batch_scheduler_config_ later in InitializeRuntimeConfig), so we must use batch_scheduler_config_ here.
-  if (batch_scheduler_config_.mtp_step_num > 0 &&
+  // NOTE: runtime_config_'s draft step counts are not yet assigned at this point (they are copied from
+  // batch_scheduler_config_ later in UpdateModelConfig), so we must use batch_scheduler_config_ here.
+  if ((batch_scheduler_config_.mtp_step_num + batch_scheduler_config_.eagle3_step_num) > 0 &&
       !runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
     runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
-    KLLM_LOG_INFO << "Automatically enable blocked multi-token forwarding KV for MTP models (mtp_step_num="
-                  << batch_scheduler_config_.mtp_step_num << ").";
+    KLLM_LOG_INFO << "Automatically enable blocked multi-token forwarding KV for speculative decoding (mtp_step_num="
+                  << batch_scheduler_config_.mtp_step_num
+                  << ", eagle3_step_num=" << batch_scheduler_config_.eagle3_step_num << ").";
   }
   runtime_config_.attn_backend_config.kv_cache_dtype_str = yaml_reader.GetScalar<std::string>(
       yaml_reader.GetRootNode(), "setting.quantization_config.kv_cache.dtype", "auto");
@@ -1171,6 +1190,17 @@ void ScheduleConfigParser::SetReservedDeviceRatio(float reserved_device_memory_r
 }
 
 Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
+  // Model parsing only discovers an EAGLE3 checkpoint. Resolve its target-dependent geometry after the
+  // schedule switch and JSON target overrides are known, and only when the runtime will actually use it.
+  if (IsEagle3Active(model_config.eagle3, batch_scheduler_config_.eagle3_step_num)) {
+    auto *deepseek_v3_config = dynamic_cast<DeepSeekV3Config *>(&model_config);
+    KLLM_CHECK_WITH_INFO(deepseek_v3_config != nullptr,
+                         "EAGLE3 draft discovery is currently supported only for DeepSeekV3-family targets.");
+    ParseEagle3DraftConfig(model_config.model_dir, model_config.num_layer, model_config.hidden_units,
+                           model_config.vocab_size, deepseek_v3_config->eagle3_config);
+    deepseek_v3_config->eagle3 = &deepseek_v3_config->eagle3_config;
+  }
+
   if (cache_manager_config_.min_flexible_cache_num != 0 && model_config.use_qk_norm) {
     cache_manager_config_.min_flexible_cache_num = 0;
     KLLM_LOG_WARNING << "flexible cache and qk norm cannot be used together, set min_flexible_cache_num to 0";
@@ -1323,6 +1353,7 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
   runtime_config_.max_step_token_num = batch_scheduler_config_.max_step_token_num;
   runtime_config_.max_chunked_kv_tokens = batch_scheduler_config_.max_chunked_kv_tokens;
   runtime_config_.mtp_step_num = batch_scheduler_config_.mtp_step_num;
+  runtime_config_.eagle3_step_num = batch_scheduler_config_.eagle3_step_num;
   runtime_config_.enable_async = batch_scheduler_config_.enable_async;
   runtime_config_.enable_executor_build_ahead = batch_scheduler_config_.enable_executor_build_ahead;
   runtime_config_.enable_speculative_decoding = batch_scheduler_config_.enable_speculative_decoding;
@@ -1372,8 +1403,19 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
 void ScheduleConfigParser::InitializeKVCacheConfigs(const BaseModelConfig &model_config,
                                                     const PipelineConfig &pipeline_config,
                                                     std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
-  runtime_config_.attn_backend_config.block_size =
-      block_cache_layout->GetBlockCacheLayout("kv-cache")->GetBlockCacheSize();
+  const auto kv_cache_layout = block_cache_layout->GetBlockCacheLayout("kv-cache");
+  runtime_config_.attn_backend_config.block_size = kv_cache_layout->GetBlockCacheSize();
+  runtime_config_.attn_backend_config.layer_num_per_block = kv_cache_layout->GetLayerNumPerBlock();
+
+  // The Draft layout is a separate physical pool; keep its block size out of
+  // attn_backend_config.block_size, which describes Target addressing only.
+  if (block_cache_layout->IsBlockCacheTypeExist("draft-kv-cache")) {
+    block_manager_config_.draft_device_allocator_config.block_size =
+        block_cache_layout->GetBlockCacheLayout("draft-kv-cache")->GetBlockCacheSize();
+    block_manager_config_.draft_device_allocator_config.block_token_num =
+        runtime_config_.attn_backend_config.block_token_num;
+    block_manager_config_.draft_device_allocator_config.device = MemoryDevice::MEMORY_DEVICE;
+  }
 
   // Store SWA block size if the "SWA-cache" layout is registered (DeepSeek-V4 models).
   if (block_cache_layout->IsBlockCacheTypeExist("SWA-cache")) {
@@ -1398,6 +1440,13 @@ Status ScheduleConfigParser::InitializeBlockManagerConfig(const BaseModelConfig 
     if (model_config.num_nextn_predict_layers != 0 && batch_scheduler_config_.mtp_step_num > 0) {
       pipeline_config_.lower_nextn_layer_idx = model_config.num_layer;
       pipeline_config_.upper_nextn_layer_idx = model_config.num_layer + model_config.num_nextn_predict_layers - 1;
+    } else if (runtime_config_.eagle3_step_num > 0) {
+      // The draft head occupies the nextn range as a single layer, whatever eagle3_step_num is: the draft
+      // is one physical layer run repeatedly, not one layer per speculated token. Reusing the nextn range
+      // means ModelInput, ModelInstance::GetLayerNum and the attention local-index mapping account for the
+      // draft without changes.
+      pipeline_config_.lower_nextn_layer_idx = model_config.num_layer;
+      pipeline_config_.upper_nextn_layer_idx = model_config.num_layer;
     }
   }
 
@@ -1526,7 +1575,16 @@ Status ScheduleConfigParser::CalculateBlockNumber(size_t device_free, size_t dev
   const size_t swa_block_size = block_manager_config_.swa_device_allocator_config.block_size;
   const float mamba_block_num_ratio = batch_scheduler_config_.mamba_block_num_ratio;
   const size_t mamba_block_size = block_manager_config_.mamba_device_allocator_config.block_size;
+  const size_t draft_block_size = block_manager_config_.draft_device_allocator_config.block_size;
   size_t effective_block_size = block_manager_config_.device_allocator_config.block_size;
+  if (draft_block_size > 0) {
+    // A Draft block is paired one-to-one with every Target block, so capacity
+    // is computed once from the byte cost of the pair.
+    effective_block_size += draft_block_size;
+    KLLM_LOG_INFO << "EAGLE3 split KV pools: target_block_size="
+                  << block_manager_config_.device_allocator_config.block_size
+                  << ", draft_block_size=" << draft_block_size << ", effective_block_size=" << effective_block_size;
+  }
   if (swa_block_num_ratio > 0.0f && swa_block_size > 0) {
     effective_block_size += static_cast<size_t>(swa_block_num_ratio * static_cast<float>(swa_block_size));
     KLLM_LOG_INFO << "SWA enabled: swa_block_num_ratio=" << swa_block_num_ratio << ", swa_block_size=" << swa_block_size
@@ -1580,6 +1638,13 @@ Status ScheduleConfigParser::CalculateBlockNumber(size_t device_free, size_t dev
   block_manager_config_.device_allocator_config.blocks_num = device_blocks_num;
   block_manager_config_.host_allocator_config.blocks_num = host_blocks_num;
 
+  // Derive both pools from the final capped count; calculating them
+  // independently would break the shared block-ID invariant.
+  if (draft_block_size > 0) {
+    block_manager_config_.draft_device_allocator_config.blocks_num = device_blocks_num;
+    KLLM_LOG_INFO << "EAGLE3 Draft device block num: " << device_blocks_num;
+  }
+
   // Compute and store the SWA device block count.
   if (swa_block_num_ratio > 0.0f && swa_block_size > 0) {
     block_manager_config_.swa_device_allocator_config.blocks_num =
@@ -1611,6 +1676,13 @@ Status ScheduleConfigParser::ResetPipelineBlockNumber() {
 
   block_manager_config_.device_allocator_config.blocks_num = device_blocks_num;
   block_manager_config_.host_allocator_config.blocks_num = host_block_num;
+
+  // Pipeline synchronization publishes only the Target count. Re-derive the
+  // paired Draft pool from that synchronized value.
+  if (block_manager_config_.draft_device_allocator_config.block_size > 0) {
+    block_manager_config_.draft_device_allocator_config.blocks_num = device_blocks_num;
+    KLLM_LOG_INFO << "Reset EAGLE3 Draft device block num: " << device_blocks_num;
+  }
 
   // PP sync only updates main KV block count; SWA pool size must be re-derived from the synced
   // main block count so engine cache manager and executor SWA allocators stay consistent.

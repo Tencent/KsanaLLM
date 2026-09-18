@@ -55,6 +55,11 @@ class BaseBlockCacheLayout {
   // The pipeline_config is used for distributed mode.
   virtual size_t GetBlockCacheSize() { throw std::runtime_error("Not implemented"); }
 
+  // Layers packed into one block of this layout. The "kv-cache" pool includes MTP
+  // nextn when those layers share the block, and excludes the EAGLE3 Draft pool
+  // registered as "draft-kv-cache".
+  virtual size_t GetLayerNumPerBlock() { throw std::runtime_error("Not implemented"); }
+
   // Return the K/V byte offsets for the given kv_cache_type and layer_index.
   // Offsets are absolute within one block (already include the layer base offset).
   virtual KvCacheLayerOffsets GetKvCacheLayerOffsets(int32_t layer_index, const std::string& kv_cache_type) {
