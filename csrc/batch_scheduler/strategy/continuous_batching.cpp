@@ -473,6 +473,8 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(const std::vector<std::sh
     }
     // clear flexible cache copy tasks after context stage is finished
     req->flexible_cached_copy_tasks.clear();
+    // clear batch shared prefix after context stage; stale shared_r breaks decode own_token_num layout
+    req->shared_req_ids.clear();
 
     ReportRequestProgressInfo(req);
 

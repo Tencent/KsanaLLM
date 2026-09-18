@@ -134,6 +134,9 @@ class GptMoeTest : public testing::Test {
     forward->request_target = std::make_shared<const decltype(request_target)>(request_target);
     forward->logits_custom_length = input_ids.size();
     forward->sampling_token_num = forward->logits_custom_length;
+    // 打分请求自有 logits 行数 == custom_length（无共享前缀）。生产由 model_builder 计算，
+    // 单测直构请求需显式设置，否则 PrepareInputIds/采样按 own_logits_row_num 索引会越界/取错行。
+    forward->own_logits_row_num = forward->logits_custom_length;
     std::unordered_map<std::string, PythonTensor> response;
     forward->response = &response;
 
@@ -160,6 +163,7 @@ class GptMoeTest : public testing::Test {
     std::vector<int> generated_tokens;
     sample_req.input_tokens = std::make_shared<std::vector<int>>(input_ids);
     sample_req.sampling_token_num = forward_reqs[0].sampling_token_num;
+    sample_req.own_logits_row_num = forward_reqs[0].own_logits_row_num;
     sample_req.logits_custom_length = forward_reqs[0].logits_custom_length;
     sample_req.logits_offset = forward_reqs[0].logits_offset;
     sample_req.sampling_result_tokens = &generated_tokens;

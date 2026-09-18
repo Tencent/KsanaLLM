@@ -69,13 +69,42 @@ class ModelBuilder {
       }
     });
 
+    // 不满足时清空全批 shared_req_ids——它是三处消费者（此处 own 收缩 / model_input shared_r 行登记 / sampler gather）
+    // 的唯一判据来源。 清空后 own==sampling、IsBatchSharedActive off、logits_idx 按 full 登记，全链路自动退化为 full。
+    if (!IsBatchSharedEligible(reqs)) {
+      for (auto &req : reqs) {
+        req->shared_req_ids.clear();
+      }
+    }
+
     // reset logits offset after reorder
+    //
+    // 计算执行阶段的「自有行数」own_logits_row_num（slice 中 i >= shared_r 的自有位置数），logits_offset 随之紧凑累加。
+    //
+    // 字段拆分：
+    //   sampling_token_num  —— 采样输出位置数（逻辑值），打分请求恒为 logits_custom_length，绝不收缩。
+    //                          全复用共享前缀的请求若收缩到 0，会导致 sampling_result_tokens 为空断言失败。
+    //   own_logits_row_num  —— 去重后自有 logits buffer 行数（物理值），此处收缩、logits_offset 按它累加。
     size_t logits_offset = 0;
     for (auto &req : reqs) {
+      req->own_logits_row_num = ComputeExecutionSamplingTokenNum(req);
       req->logits_offset = logits_offset;
-      logits_offset += req->sampling_token_num;
+      logits_offset += req->own_logits_row_num;
     }
   }
+
+  // BatchShared 激活判据（batch 级）：
+  //   1) 无 input-refit 请求：refit 使 token 下标漂移，与 dedup 布局不自洽（per-request 特性，配置期无法排除）。
+  //      判据与 model_input.cpp PrepareInputRefit 填 emb_tensors 的条件对齐（pos 非空）。
+  //   2) 存在打分请求（"logits"+GATHER_TOKEN_ID）时 batch 必须全为打分请求：普通生成请求若先入队会成为共享源，而其
+  //      logits 区只含 last token 行，消费端 gather 共享前缀行会落空。
+  template <typename T>
+  static bool IsBatchSharedEligible(const std::vector<T> &reqs);
+
+  // 计算执行阶段的自有采样位置数（扣掉 BatchShared 共享前缀）。仅对 custom-logits 打分请求收缩，
+  // 其余请求返回原 sampling_token_num（spec-aware，不改）。
+  template <typename T>
+  static size_t ComputeExecutionSamplingTokenNum(const T &req);
 
  private:
   // Build forward request, group by model name and stage.

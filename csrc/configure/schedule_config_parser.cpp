@@ -596,6 +596,14 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
     }
   }
 
+  if (cache_manager_config_.enable_batch_shared) {
+    if (cache_manager_config_.min_flexible_cache_num > 0) {
+      KLLM_LOG_WARNING << "IntraBatchPrefixCaching conflicts with flexible cache (token indices may shift), "
+                          "will change min_flexible_cache_num as 0";
+      cache_manager_config_.min_flexible_cache_num = 0;
+    }
+  }
+
   // TODO(lioshen): support GDN prefix cache
   if (model_config.use_linear_attn && cache_manager_config_.enable_prefix_caching) {
     KLLM_LOG_WARNING << "PrefixCaching not support hybrid linear-attn (GDN) model, will change "

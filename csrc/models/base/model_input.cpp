@@ -506,7 +506,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
         decode_kv_cache_block_num += req.kv_cache_ptrs.size();
       }
     }
-    total_sampling_token_num_ += req.sampling_token_num;
+    total_sampling_token_num_ += req.own_logits_row_num;
     has_request_target |= (req.request_target != nullptr && !req.request_target->empty());
   }
 
@@ -1336,9 +1336,9 @@ void ModelInput::PrepareBatchShared(const std::vector<ForwardRequest>& forward_r
   shared_idx_from_full.clear();
   full_idx_from_shared.clear();
 
-  // If requests have input refit or flexible cache, do not use batch shared, because token indices may change.
-  if (!runtime_config_.enable_batch_shared || runtime_config_.enable_flexible_caching ||
-      !cpu_input_refit_tensor.emb_tensors.empty()) {
+  // If requests have input refit, do not use batch shared, because token indices may change.
+  // refit 批的正确性同时由 ReorderInferRequests 单点决策保证，清空全批 shared_req_ids
+  if (!runtime_config_.enable_batch_shared || !cpu_input_refit_tensor.emb_tensors.empty()) {
     return;
   }
 
@@ -1358,15 +1358,48 @@ void ModelInput::PrepareBatchShared(const std::vector<ForwardRequest>& forward_r
     return;
   }
 
+  // BatchShared 采样 gather 要求"源请求"的 logits slice 为从 0 起的单一连续区间 [(0, R)]，
+  // 源位置 index 的概率行 row = src.logits_offset + (index - src_shared) 才成立；
+  // 带空洞的 slice 会让 index→ordinal 映射非线性。
+  auto is_valid_source = [](const ForwardRequest& req) -> bool {
+    if (req.request_target == nullptr) return false;
+    auto it = req.request_target->find("logits");
+    return it != req.request_target->end() && it->second.slice_pos.size() == 1 &&
+           it->second.slice_pos.front().first == 0;
+  };
+
+  // 消费端（带 shared_req_ids 的请求）是否会在采样阶段真正 gather 共享概率行：仅 custom-logits 打分请求会
+  // （见 sampler.cpp CopyProbsOutput，条件 logits_custom_length>0）。普通生成请求即便带 shared_req_ids，
+  // 也只做隐藏态去重、采样阶段绝不跨请求 gather。仅当消费端会 gather 时才校验。
+  auto consumer_gathers = [](const ForwardRequest& req) -> bool {
+    if (req.logits_custom_length == 0 || req.request_target == nullptr) return false;
+    auto it = req.request_target->find("logits");
+    return it != req.request_target->end() && !it->second.slice_pos.empty();
+  };
+
   int full_index = 0;
   int shared_index = 0;
   // Iterate through all multi-token requests to build prefix sharing mapping
   for (size_t idx = 0; idx < multi_token_request_num; ++idx) {
     const auto& req = forward_reqs[idx];
+    // 消费端是否会 gather：逐 req 不变量，外提出内层逐 token 循环。
+    const bool req_gathers = consumer_gathers(req);
+    // 已校验合法的源索引备忘：一段共享前缀通常指向同一个源，避免逐 token 重复 is_valid_source。
+    int validated_src_index = -1;
     // Process each shared token in current request (from other requests' prefixes)
     const size_t shared_token_len = GetSharedTokenLen(req.shared_req_ids);
     for (size_t shared_token_index = 0; shared_token_index < shared_token_len; ++shared_token_index) {
       const int shared_req_index = req_id_to_index.at((*req.shared_req_ids)[shared_token_index]);
+      // 源请求必须能供出 [0, index] 的连续概率行，否则采样阶段的跨请求 gather 会读到不存在/错位的行。
+      // 仅当本请求（消费端）会 gather 时才约束；普通生成请求只做隐藏态去重，源请求可为任意形态。
+      if (req_gathers && shared_req_index != validated_src_index) {
+        KLLM_CHECK_WITH_INFO(
+            is_valid_source(forward_reqs[shared_req_index]),
+            fmt::format("BatchShared source req {} (prefix pos {} of req {}) must run custom-logits with a single "
+                        "contiguous logits slice from position 0; only [(0, n-2)]-style scoring is supported",
+                        forward_reqs[shared_req_index].req_id, shared_token_index, req.req_id));
+        validated_src_index = shared_req_index;
+      }
       // Calculate shared request's start position in input sequence (excluding prefix and shared parts)
       const int shared_start_index =
           static_cast<int>(input_offset_list_uint64[shared_req_index] - input_prefix_list_uint64[shared_req_index] -
@@ -1436,6 +1469,11 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
 
   std::vector<size_t> logits_idx_list(total_sampling_token_num_);
   size_t logits_idx_list_idx = 0;
+  // BatchShared 采样 gather（性能优化）：residual_buffer 全程保持 dedup 布局，节省 lmhead_proj + softmax计算量。
+  // logits_idx 必须按 dedup 行号登记（而非 full input_ids_cpu 行号），且只登记自有位置 (i >= skip + shared_r)，
+  // 共享前缀不占 lm_head/softmax 行，采样阶段由 CopyProbsOutput 从源请求 gather。
+  // dedup_row_offset 逐请求累加"自有 token 数"(input_ids_len - shared_r)，与 shared_idx_from_full 同序、同计数。
+  size_t dedup_row_offset = 0;
   size_t* dp_prefill_q_offset_uint64_ptr = dp_prefill_q_offset_uint64_host.GetPtr<size_t>();
   dp_prefill_q_offset_uint64_ptr[0] = 0;
   size_t* dp_input_offset_uint64_ptr = dp_input_offset_uint64_host.GetPtr<size_t>();
@@ -1459,8 +1497,9 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
     max_context_len = std::max(max_context_len, static_cast<int64_t>(input_length));
 
     input_ids_cpu.insert(input_ids_cpu.end(), forwarding_tokens.begin() + skip_token_num, forwarding_tokens.end());
-    // Keep ring pairs in the same order as the sampled output.
-    if (fill_cur_batch_pairs && input_ids_len > 0 && req.sampling_token_num > 0) {
+    // Keep ring pairs in the same order as the sampled output (= 自有 logits 行；全复用共享前缀的请求
+    // own_logits_row_num==0，不占输出行，须排除以保持与采样输出对齐）。
+    if (fill_cur_batch_pairs && input_ids_len > 0 && req.own_logits_row_num > 0) {
       const int64_t last_offset = static_cast<int64_t>(input_ids_cpu.size() - 1);
       cur_batch_pairs_cpu_.push_back(req.req_id);
       cur_batch_pairs_cpu_.push_back(last_offset);
@@ -1488,26 +1527,48 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
       }
     }
 
+    // BatchShared 自有前缀长度（共享段 [0, shared_r) 不算自有行）。仅在 batch shared 开启时生效。
+    const size_t shared_r =
+        (runtime_config_.enable_batch_shared && req.shared_req_ids != nullptr) ? req.shared_req_ids->size() : 0;
+
+    // 本请求 dedup 自有 token 数（= residual_buffer dedup 段中本请求占的行数）。
+    const size_t own_token_num = input_ids_len - shared_r;
+
     if (req.GetType() == ForwardRequestType::kFlash &&
         req.logits_custom_length > 0) {  // Specify the range of logits required
       for (const auto& [l, r] : req.request_target->at("logits").slice_pos) {
-        std::iota(logits_idx_list.begin() + logits_idx_list_idx,
-                  logits_idx_list.begin() + logits_idx_list_idx + r - l + 1, input_ids_cpu.size() - input_length + l);
-        logits_idx_list_idx += r - l + 1;
+        for (int i = l; i <= r; ++i) {
+          // 只登记自有位置；共享位置 (i < skip+shared_r) 由源请求负责，采样时 gather。
+          if (static_cast<size_t>(i) >= skip_token_num + shared_r) {
+            logits_idx_list[logits_idx_list_idx++] = dedup_row_offset + (i - skip_token_num - shared_r);
+          }
+        }
       }
     } else {
       // In the standard case, only the logits of the last token are needed
-      // In the case of speculative decoding, logits are required for both the last token and the predicted token
+      // In the case of speculative decoding, logits are required for both the last token and the predicted token.
+      // 采样位置恒为末尾 token（永不共享），普通生成 own_logits_row_num == sampling_token_num。
+      const size_t start_row = dedup_row_offset + (own_token_num - req.own_logits_row_num);
       std::iota(logits_idx_list.begin() + logits_idx_list_idx,
-                logits_idx_list.begin() + logits_idx_list_idx + req.sampling_token_num,
-                input_ids_cpu.size() - req.sampling_token_num);
-      logits_idx_list_idx += req.sampling_token_num;
+                logits_idx_list.begin() + logits_idx_list_idx + req.own_logits_row_num, start_row);
+      logits_idx_list_idx += req.own_logits_row_num;
     }
+    // per-request 推进 dedup 行偏移，保持与 residual_buffer dedup 段同序。
+    dedup_row_offset += own_token_num;
   };
 
   for (const auto& req : forward_reqs) {
     process_func(req);
   }
+
+  // 收尾一致性：logits 行登记数必须恰好走满预留 buffer (total_sampling_token_num_ = Σ own_logits_row_num)。
+  // 此一条断言兜住 own_logits_row_num 的三处口径漂移（model_builder 收缩 / 此处 dedup 行登记 / sampler 换算）。
+  KLLM_CHECK_WITH_INFO(
+      logits_idx_list_idx == logits_idx_list.size(),
+      fmt::format("PrepareInputIds logits row registration mismatch: registered {} rows but reserved {} "
+                  "(= sum of own_logits_row_num); own_logits_row_num accounting drifted across model_builder / "
+                  "PrepareInputIds / sampler, or a custom-logits slice fell before skip_token_num",
+                  logits_idx_list_idx, logits_idx_list.size()));
 
   KLLM_LOG_DEBUG << "input_ids_cpu " << input_ids_cpu;
   KLLM_LOG_DEBUG << "logits_idx_list " << logits_idx_list;
@@ -1530,7 +1591,7 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
   // Standard logits_idx fills batch-major: [req0_steps..., req1_steps..., ...].
   // Transpose to step-major: [step0_all_reqs, step1_all_reqs, ...].
   if (ShouldTransposeDsparkLogitsIdx(run_mode, batch_size, forward_reqs)) {
-    const size_t block_size = forward_reqs.front().sampling_token_num;
+    const size_t block_size = forward_reqs.front().own_logits_row_num;
     KLLM_CHECK_WITH_INFO(logits_idx_list.size() == batch_size * block_size,
                          fmt::format("DSpark logits_idx size mismatch: got {}, expect {} "
                                      "(= batch_size {} * block_size {})",

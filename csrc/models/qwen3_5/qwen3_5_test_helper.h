@@ -218,6 +218,7 @@ model_spec:
     SamplingRequest sample_req;
     sample_req.input_tokens = std::make_shared<std::vector<int>>(input_ids);
     sample_req.sampling_token_num = 1;
+    sample_req.own_logits_row_num = 1;
     sample_req.logits_offset = logits_offset;
     sample_req.sampling_result_tokens = &generated_tokens;
     sample_req.logprobs = logprobs;

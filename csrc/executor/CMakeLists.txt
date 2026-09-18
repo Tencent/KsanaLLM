@@ -55,6 +55,10 @@ cpp_test(model_runner_build_ahead_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/model_runner_build_ahead_test.cpp
   DEPS ${EXECUTOR_TEST_DEPS})
 
+cpp_test(model_builder_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/model_builder_test.cpp
+  DEPS executor utils)
+
 set(CUPTI_LIB_DIR "" CACHE PATH "Directory containing libcupti.so.11.8 (nvidia cuda_cupti conda package)")
 if(WITH_KUNLUN AND NOT DEFINED _CUPTI_LIB_DIR)
   find_file(_CUPTI_LIB_FILE libcupti.so.11.8

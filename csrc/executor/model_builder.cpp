@@ -82,4 +82,61 @@ Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_ou
   return Status();
 }
 
+// BatchShared 激活判据实现（判据说明见 model_builder.h 声明处注释）。
+template <typename T>
+bool ModelBuilder::IsBatchSharedEligible(const std::vector<T> &reqs) {
+  bool has_input_refit = false;
+  bool has_scoring = false;     // 打分请求（"logits"+GATHER_TOKEN_ID，采样阶段跨请求 gather）
+  bool has_nonscoring = false;  // 普通生成（无 target）或带 GATHER_ALL target 的请求
+  for (const auto &req : reqs) {
+    if (!req->input_refit_embedding.pos.empty()) {
+      has_input_refit = true;
+      break;
+    }
+    if (req->request_target.empty()) {
+      has_nonscoring = true;
+      continue;
+    }
+    for (const auto &target : req->request_target) {
+      if (target.second.token_reduce_mode == TokenReduceMode::GATHER_TOKEN_ID) {
+        has_scoring = true;
+      } else {
+        has_nonscoring = true;
+      }
+    }
+  }
+  return !has_input_refit && !(has_scoring && has_nonscoring);
+}
+
+// 自有采样位置数实现（口径说明见 model_builder.h 声明处注释）。
+template <typename T>
+size_t ModelBuilder::ComputeExecutionSamplingTokenNum(const T &req) {
+  if (req->logits_custom_length == 0) {
+    return req->sampling_token_num;
+  }
+  // 无共享前缀 ⇒ 不收缩，直接返回原值（= logits_custom_length）。显式短路使开关判断与 model_input.cpp
+  // 的 shared_r 计算对称，不再依赖「开关关闭时 AddBatchShared 清空 vector」这一跨文件隐式约定。
+  if (req->shared_req_ids.empty()) {
+    return req->sampling_token_num;
+  }
+  const size_t shared_prefix = req->shared_req_ids.size();
+  auto it = req->request_target.find("logits");
+  if (it == req->request_target.end()) {
+    return req->sampling_token_num;
+  }
+  size_t own_num = 0;
+  for (const auto &[l, r] : it->second.slice_pos) {
+    if (static_cast<size_t>(r) >= shared_prefix) {
+      own_num += r - std::max(l, static_cast<int>(shared_prefix)) + 1;
+    }
+  }
+  return own_num;
+}
+
+// 显式实例化：ReorderInferRequests 唯一调用点是 executor_running_reqs。
+template bool ModelBuilder::IsBatchSharedEligible<std::shared_ptr<ExecutorInferRequest>>(
+    const std::vector<std::shared_ptr<ExecutorInferRequest>> &);
+template size_t ModelBuilder::ComputeExecutionSamplingTokenNum<std::shared_ptr<ExecutorInferRequest>>(
+    const std::shared_ptr<ExecutorInferRequest> &);
+
 }  // namespace ksana_llm

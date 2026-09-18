@@ -1931,6 +1931,97 @@ TEST_F(ModelInputTest, PrepareBatchSharedTest) {
 
     ResetModelInputState();
   }
+
+  // consumer_gathers 路径：消费端 logits_custom_length>0 + request_target 含 logits slice，
+  // 源请求有从 0 起的连续 slice → 校验通过，正常构建映射。
+  {
+    // req0: source，slice [0,2]，3 token，无共享前缀
+    // req1: consumer，slice [0,4]，5 token，前 3 个共享自 req0
+    static std::vector<std::vector<int64_t>> shared_storage = {{}, {0, 0, 0}};
+
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10, 20, 30}, {10, 20, 30, 40, 50}}, shared_storage);
+
+    // 设置 source 的 request_target（从 0 起的连续 slice）
+    auto src_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe src_desc;
+    src_desc.slice_pos = {{0, 2}};
+    src_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*src_target)["logits"] = src_desc;
+    forward_reqs[0].request_target = src_target;
+    forward_reqs[0].logits_custom_length = 3;
+
+    // 设置 consumer 的 request_target
+    auto con_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe con_desc;
+    con_desc.slice_pos = {{0, 4}};
+    con_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*con_target)["logits"] = con_desc;
+    forward_reqs[1].request_target = con_target;
+    forward_reqs[1].logits_custom_length = 5;
+
+    SetupModelInputState(2, 0, {0, 3, 8}, {0, 0, 0}, forward_reqs);
+
+    model_input->PrepareBatchShared(forward_reqs);
+
+    // req0: 3 tokens 全为 own → shared_idx_from_full 应包含 3 个索引
+    // req1: 3 shared + 2 own → shared_idx_from_full 应再包含 2 个索引
+    // 合计 shared_idx_from_full.size() == 5, full_idx_from_shared.size() == 8
+    EXPECT_EQ(model_input->shared_idx_from_full.size(), 5u);
+    EXPECT_EQ(model_input->full_idx_from_shared.size(), 8u);
+    EXPECT_TRUE(model_input->IsBatchSharedActive());
+
+    ResetModelInputState();
+  }
+
+  // consumer_gathers 路径：源请求 slice 不从 0 开始 → 校验失败抛出异常
+  {
+    static std::vector<std::vector<int64_t>> shared_storage = {{}, {0, 0}};
+
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10, 20, 30}, {10, 20, 30, 40}}, shared_storage);
+
+    // source 的 slice 从 1 开始（不合法：不是从 0 起的连续区间）
+    auto src_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe src_desc;
+    src_desc.slice_pos = {{1, 2}};
+    src_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*src_target)["logits"] = src_desc;
+    forward_reqs[0].request_target = src_target;
+    forward_reqs[0].logits_custom_length = 2;
+
+    // consumer 有 custom logits + slice → consumer_gathers 为 true，触发 is_valid_source 校验
+    auto con_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe con_desc;
+    con_desc.slice_pos = {{0, 3}};
+    con_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*con_target)["logits"] = con_desc;
+    forward_reqs[1].request_target = con_target;
+    forward_reqs[1].logits_custom_length = 4;
+
+    SetupModelInputState(2, 0, {0, 3, 7}, {0, 0, 0}, forward_reqs);
+
+    EXPECT_THROW(model_input->PrepareBatchShared(forward_reqs), std::runtime_error);
+
+    ResetModelInputState();
+  }
+
+  // consumer 无 logits_custom_length（普通生成请求）即使带 shared_req_ids 也不触发源校验
+  {
+    static std::vector<std::vector<int64_t>> shared_storage = {{}, {0, 0}};
+
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10, 20, 30}, {10, 20, 30}}, shared_storage);
+
+    // source 无 request_target（普通生成），consumer 也无 custom logits
+    // consumer_gathers 为 false → 不检查 is_valid_source
+    forward_reqs[1].logits_custom_length = 0;
+
+    SetupModelInputState(2, 0, {0, 3, 6}, {0, 0, 0}, forward_reqs);
+
+    // 不应抛异常
+    EXPECT_NO_THROW(model_input->PrepareBatchShared(forward_reqs));
+    EXPECT_TRUE(model_input->IsBatchSharedActive());
+
+    ResetModelInputState();
+  }
 }
 
 }  // namespace ksana_llm

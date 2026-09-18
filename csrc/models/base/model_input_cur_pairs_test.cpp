@@ -129,11 +129,13 @@ ForwardRequest MakeDecodeForwardRequest(int64_t req_id, const std::vector<int>& 
 
 // PrepareInputIds 由 ParseFromRequests 调用时会先累加 total_sampling_token_num_；
 // 单测直调时需手动设置，否则 logits_idx_list 长度为 0 会越界。
+// 字段拆分后（logits 布局按 own_logits_row_num 行去重），与生产 ParseFromRequests 一致按
+// own_logits_row_num 累加；普通生成 own == sampling_token_num。
 void InvokePrepareInputIds(ModelInput* model_input, const std::vector<ForwardRequest>& forward_reqs,
                            RunMode run_mode = RunMode::kMain) {
   size_t total_sampling = 0;
   for (const auto& req : forward_reqs) {
-    total_sampling += req.sampling_token_num;
+    total_sampling += req.own_logits_row_num;
   }
   // 测试目标带 -fno-access-control，可直写 ParseFromRequests 才会设置的字段。
   model_input->total_sampling_token_num_ = total_sampling;
@@ -231,6 +233,8 @@ TEST_F(ModelInputCurPairsTest, PrepareInputIdsSkipsUnsampledAndZeroLenRequestsIn
   auto zero_len = MakeDecodeForwardRequest(404, {9, 10, 11}, /*kv_cached=*/3);
   auto middle_chunk = MakeDecodeForwardRequest(454, {1, 2, 3, 6}, /*kv_cached=*/3);
   middle_chunk.sampling_token_num = 0;
+  // 未采样请求 own_logits_row_num==0（不占 logits 输出行），须从 cur_batch_pairs 排除。
+  middle_chunk.own_logits_row_num = 0;
   auto normal = MakeDecodeForwardRequest(505, {1, 2, 3, 7}, /*kv_cached=*/3);
   InvokePrepareInputIds(model_input_.get(), {zero_len, middle_chunk, normal});
 
@@ -365,8 +369,10 @@ TEST_F(ModelInputCurPairsTest, PrepareInputIdsTransposesDsparkLogitsIdx) {
   // Step-major after transpose:   [0, 3, 1, 4, 2, 5]
   auto req0 = MakeDecodeForwardRequest(701, {10, 20, 30, 40, 50}, /*kv_cached=*/2);
   req0.sampling_token_num = 3;
+  req0.own_logits_row_num = 3;
   auto req1 = MakeDecodeForwardRequest(702, {11, 22, 33, 44, 55, 66}, /*kv_cached=*/3);
   req1.sampling_token_num = 3;
+  req1.own_logits_row_num = 3;
 
   InvokePrepareInputIds(model_input_.get(), {req0, req1}, RunMode::kDSpark);
   StreamSynchronize(context_->device->GetH2DStream());

@@ -227,6 +227,49 @@ class ScheduleConfigParserTest : public ::testing::Test {
     return temp_file_path.string();
   }
 
+  // 生成含 enable_intra_batch_prefix_cache 及 flexible cache 开关的临时 YAML，供 BatchShared 冲突拦截
+  // 单测使用。split_fuse / auto prefix cache 参数保留（当前不在配置期拦截，仅写入 YAML 验证不被误改）。
+  std::string CreateBatchSharedYamlConfig(bool enable_batch_shared, size_t min_flexible_cache_num,
+                                          size_t split_fuse_token_num, bool enable_prefix_caching) {
+    std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
+    std::filesystem::path temp_file_path = temp_dir / filename;
+    temp_files_.push_back(temp_file_path.string());
+
+    std::filesystem::path model_dir = temp_dir / ("test_model_dir_" + std::to_string(test_file_counter_));
+    temp_dirs_.push_back(model_dir.string());
+    if (std::filesystem::exists(model_dir)) {
+      std::filesystem::remove_all(model_dir);
+    }
+    std::filesystem::create_directory(model_dir);
+
+    std::ofstream file(temp_file_path);
+    if (!file.is_open()) {
+      return "";
+    }
+
+    file << "setting:\n";
+    file << "  global:\n";
+    file << "    tensor_para_size: 1\n";
+    file << "  batch_scheduler:\n";
+    file << "    max_token_len: 4096\n";
+    file << "    max_step_tokens: 4096\n";
+    file << "    max_batch_size: 32\n";
+    file << "    enable_intra_batch_prefix_cache: " << (enable_batch_shared ? "true" : "false") << "\n";
+    file << "    min_flexible_cache_num: " << min_flexible_cache_num << "\n";
+    file << "    split_fuse_token_num: " << split_fuse_token_num << "\n";
+    file << "    enable_auto_prefix_cache: " << (enable_prefix_caching ? "true" : "false") << "\n";
+    file << "  block_manager:\n";
+    file << "    block_token_num: 16\n";
+    file << "    reserved_device_memory_ratio: 0.01\n";
+    file << "model_spec:\n";
+    file << "  base_model:\n";
+    file << "    model_dir: \"" << model_dir.string() << "\"\n";
+
+    file.close();
+    return temp_file_path.string();
+  }
+
   // 生成含 enable_executor_build_ahead / enable_async 的临时 YAML（fast-path 开关解析单测用）。
   std::string CreateTempYamlConfigWithExecutorBuildAhead(bool enable_executor_build_ahead, bool enable_async = false,
                                                          size_t max_pp_batch_num = 0,
@@ -588,6 +631,63 @@ TEST_F(ScheduleConfigParserTest, VisualModelServesTextOnlyWhenPrefixCachingReque
   BatchSchedulerConfig batch_config;
   parser_->GetBatchSchedulerConfig(batch_config);
   EXPECT_EQ(batch_config.split_fuse_token_num, 256) << "SplitFuse should stay enabled (text-only serving)";
+}
+
+// Test: enable_intra_batch_prefix_cache (BatchShared) 与 min_flexible_cache_num 冲突时，以 BatchShared
+// 为准关闭 flexible cache 并告警（参考 is_visual 的处理方式）。flexible cache 使 token 下标漂移，与
+// BatchShared 的 dedup 布局不自洽。split_fuse / auto prefix cache 不在配置期拦截（断言保持原值），
+// 由运行期单点决策兜底（model_builder.h ReorderInferRequests）。
+TEST_F(ScheduleConfigParserTest, BatchSharedInterceptsFlexibleCache) {
+  std::string yaml_path = CreateBatchSharedYamlConfig(/*enable_batch_shared=*/true, /*min_flexible_cache_num=*/8,
+                                                      /*split_fuse_token_num=*/256, /*enable_prefix_caching=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  // 纯文本、非 MLA 模型：不被上游 is_visual/MLA 分支提前关掉 batch_shared。
+  auto model_config = LoadModelConfig(model_dir, false);
+  ASSERT_FALSE(model_config->is_visual);
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+
+  CacheManagerConfig cache_config;
+  parser_->GetCacheManagerConfig(cache_config);
+  EXPECT_TRUE(cache_config.enable_batch_shared) << "BatchShared 应保留（冲突时以它为准）";
+  EXPECT_EQ(cache_config.min_flexible_cache_num, 0u) << "flexible cache 应被关闭";
+  EXPECT_TRUE(cache_config.enable_prefix_caching) << "auto prefix cache 不在配置期拦截，应保持原值";
+
+  BatchSchedulerConfig batch_config;
+  parser_->GetBatchSchedulerConfig(batch_config);
+  EXPECT_EQ(batch_config.split_fuse_token_num, 256u) << "split_fuse 不在配置期拦截，应保持原值";
+}
+
+// Test（隔离性）: BatchShared 关闭时，不应触碰 min_flexible_cache_num——保持原值。
+TEST_F(ScheduleConfigParserTest, BatchSharedDisabledDoesNotIntercept) {
+  std::string yaml_path = CreateBatchSharedYamlConfig(/*enable_batch_shared=*/false, /*min_flexible_cache_num=*/8,
+                                                      /*split_fuse_token_num=*/256, /*enable_prefix_caching=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  ASSERT_FALSE(model_config->is_visual);
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+
+  CacheManagerConfig cache_config;
+  parser_->GetCacheManagerConfig(cache_config);
+  EXPECT_FALSE(cache_config.enable_batch_shared);
+  EXPECT_EQ(cache_config.min_flexible_cache_num, 8u) << "BatchShared 关闭时 flexible cache 应保持原值";
 }
 
 // ================================================================

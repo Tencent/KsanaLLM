@@ -102,6 +102,9 @@ class SamplerTest : public testing::Test {
     auto request_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
     sample_req.input_tokens = std::make_shared<std::vector<int>>(token_ids_);
     sample_req.sampling_token_num = sampling_token_num_;
+    // 字段拆分后（own_logits_row_num 是 device logits buffer 的物理行数，采样按它逐行索引），
+    // 单测直构请求需显式设置；普通生成 own == sampling_token_num。custom-logits 用例在下方覆盖。
+    sample_req.own_logits_row_num = sampling_token_num_;
     sample_req.sampling_result_tokens = &sampling_result_tokens_;
     std::vector<int> forwarding_tokens = token_ids_;
     sample_req.forwarding_tokens = &forward_token_ids_;
@@ -287,6 +290,9 @@ TEST_F(SamplerTest, PrepareDeviceLogitsRejectsRangePastCapacity) {
   ASSERT_GT(capacity, 0u);
   sample_req.logits_offset = capacity - 1;
   sample_req.sampling_token_num = 2;
+  // 容量检查针对物理 device buffer 行数 own_logits_row_num（logits_offset 按它累加），而非逻辑
+  // 输出位置数 sampling_token_num。字段拆分后需显式让物理行数越界。
+  sample_req.own_logits_row_num = 2;
   std::vector<SamplingRequest> sample_reqs = {sample_req};
 
   float *device_logits = nullptr;
@@ -315,6 +321,8 @@ TEST_F(SamplerTest, LogitsTargetGatherAllTest) {
 
   // 设置 logits_custom_length
   sample_req.logits_custom_length = 2;  // 对应 slice_pos 中的 token 数量
+  // 打分请求自有 logits 行数 == custom_length（无共享前缀），采样按物理行索引 device buffer。
+  sample_req.own_logits_row_num = sample_req.logits_custom_length;
 
   // 初始化 response 成员变量
   std::unordered_map<std::string, PythonTensor> response_map;
@@ -386,6 +394,7 @@ TEST_F(SamplerTest, InputLogprobsSamplerTest) {
   sample_req.request_target = std::make_shared<const std::unordered_map<std::string, TargetDescribe>>(request_target);
   sample_req.logits_custom_length = 3;
   sample_req.sampling_token_num = sample_req.logits_custom_length;
+  sample_req.own_logits_row_num = sample_req.logits_custom_length;
   std::vector<float> logits_buf_cpu = {0.0, 1.0, 2.0, 1.5, 0.7, 1.8};
   SetLogitsBuf(logits_buf_cpu);
 
@@ -452,6 +461,7 @@ TEST_F(SamplerTest, GatherTokenIdProbsTest) {
   sample_req.request_target = std::make_shared<const std::unordered_map<std::string, TargetDescribe>>(request_target);
   sample_req.logits_custom_length = 1;
   sample_req.sampling_token_num = sample_req.logits_custom_length;
+  sample_req.own_logits_row_num = sample_req.logits_custom_length;
 
   // Fully initialize row 0 of logits_buf (size vocab_size_) so the softmax denominator is
   // deterministic: first 6 logits set, the rest zero.
@@ -535,6 +545,124 @@ TEST_F(SamplerTest, MTPSampleTest) {
   for (int token_id : forward_token_ids_) {
     EXPECT_EQ(-std::numeric_limits<float>::infinity(), norepeat_ngrams[token_id]);
   }
+}
+
+// BatchShared 概率 gather：两个 GATHER_TOKEN_ID 打分请求，消费端通过 shared_req_ids 从源请求
+// gather 共享前缀的概率行。验证 CopyProbsOutput + CopyProbsOutputToRequests 的跨请求 gather 逻辑。
+//
+// 全打分批 do_sampling=false，argmax 不运行、sampling_result_tokens 全为 0（by design）。
+// 真正有意义的输出是 response["logits"] 中的概率值——这是 BatchShared 去重后 gather 恢复的核心路径。
+TEST_F(SamplerTest, CopyProbsOutputToRequestsBatchSharedGatherTest) {
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+  // --- Request A (source): 3 own rows, no shared prefix ---
+  SamplingRequest req_a = GetSamlingRequest();
+  req_a.req_id = 100;
+  req_a.sampling_config->temperature = 1.0f;
+  req_a.sampling_config->logprobs_num = 0;
+
+  auto target_a = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+  TargetDescribe desc_a;
+  desc_a.slice_pos = {{0, 2}};
+  desc_a.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  desc_a.input_top_logprobs_num = 0;
+  (*target_a)["logits"] = desc_a;
+  req_a.request_target = target_a;
+  req_a.logits_custom_length = 3;
+  req_a.sampling_token_num = 3;
+  req_a.own_logits_row_num = 3;
+  req_a.logits_offset = 0;
+  req_a.shared_req_ids = nullptr;
+
+  std::unordered_map<std::string, PythonTensor> response_a;
+  req_a.response = &response_a;
+
+  std::vector<int> result_tokens_a;
+  req_a.sampling_result_tokens = &result_tokens_a;
+
+  // --- Request B (consumer): 1 own row, 2 shared from A ---
+  SamplingRequest req_b = GetSamlingRequest();
+  req_b.req_id = 200;
+  req_b.sampling_config->temperature = 1.0f;
+  req_b.sampling_config->logprobs_num = 0;
+
+  auto target_b = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+  TargetDescribe desc_b;
+  desc_b.slice_pos = {{0, 2}};
+  desc_b.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  desc_b.input_top_logprobs_num = 0;
+  (*target_b)["logits"] = desc_b;
+  req_b.request_target = target_b;
+  req_b.logits_custom_length = 3;
+  req_b.sampling_token_num = 3;
+  req_b.own_logits_row_num = 1;
+  req_b.logits_offset = 3;
+
+  std::vector<int64_t> b_shared_ids = {100, 100};
+  req_b.shared_req_ids = &b_shared_ids;
+
+  std::unordered_map<std::string, PythonTensor> response_b;
+  req_b.response = &response_b;
+
+  std::vector<int> result_tokens_b;
+  req_b.sampling_result_tokens = &result_tokens_b;
+
+  // --- Set up logits: 4 rows (3 for A + 1 for B) ---
+  // input_tokens = {1,2,3,4,5}. GATHER_TOKEN_ID takes softmax(row)[input_tokens[index+1]]:
+  //   index 0 → column input_tokens[1]=2
+  //   index 1 → column input_tokens[2]=3
+  //   index 2 → column input_tokens[3]=4
+  //
+  // Row 0: peak at token 3  → softmax(row0)[col 2] = exp(0)/sum (small)
+  // Row 1: peak at token 5  → softmax(row1)[col 3] = exp(0)/sum (small)
+  // Row 2: peak at token 2  → softmax(row2)[col 4] = exp(0)/sum (small)
+  // Row 3: peak at token 4  → softmax(row3)[col 4] = exp(10)/sum (large)
+  std::vector<float> logits_buf_cpu(vocab_size_ * max_batch_size_, 0.0f);
+  logits_buf_cpu[0 * vocab_size_ + 3] = 10.0f;
+  logits_buf_cpu[1 * vocab_size_ + 5] = 10.0f;
+  logits_buf_cpu[2 * vocab_size_ + 2] = 10.0f;
+  logits_buf_cpu[3 * vocab_size_ + 4] = 10.0f;
+  SetLogitsBuf(logits_buf_cpu);
+
+  std::vector<SamplingRequest> sample_reqs = {req_a, req_b};
+  sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream());
+
+  // --- 验证 sampling_result_tokens 数量（全打分批 do_sampling=false → token 值均为 0）---
+  ASSERT_EQ(3u, result_tokens_a.size());
+  ASSERT_EQ(3u, result_tokens_b.size());
+
+  // --- 验证概率 gather：response["logits"] 是 CopyProbsOutputToRequests 的核心输出 ---
+  auto it_a = response_a.find("logits");
+  ASSERT_TRUE(it_a != response_a.end());
+  ASSERT_EQ(3u, it_a->second.shape[0]);
+  ASSERT_EQ(3u * sizeof(float), it_a->second.data.size());
+
+  auto it_b = response_b.find("logits");
+  ASSERT_TRUE(it_b != response_b.end());
+  ASSERT_EQ(3u, it_b->second.shape[0]);
+  ASSERT_EQ(3u * sizeof(float), it_b->second.data.size());
+
+  std::vector<float> probs_a(3), probs_b(3);
+  memcpy(probs_a.data(), it_a->second.data.data(), 3 * sizeof(float));
+  memcpy(probs_b.data(), it_b->second.data.data(), 3 * sizeof(float));
+
+  // B 的共享位置 0,1 应从 A 的 row 0,1 gather，概率值与 A 完全一致。
+  EXPECT_FLOAT_EQ(probs_a[0], probs_b[0]);
+  EXPECT_FLOAT_EQ(probs_a[1], probs_b[1]);
+
+  // B 的自有位置 2 (row 3) gather 的列是 input_tokens[3]=4，恰好命中 row 3 的 peak (token 4)，
+  // 概率远大于 A 位置 2 (row 2, 非 peak 列)。差异至少 1000× 以上。
+  EXPECT_GT(probs_b[2], probs_a[2] * 100.0f);
+
+  // 基本合理性：所有概率都在 (0, 1) 区间。
+  for (int k = 0; k < 3; k++) {
+    EXPECT_GT(probs_a[k], 0.0f);
+    EXPECT_LT(probs_a[k], 1.0f);
+    EXPECT_GT(probs_b[k], 0.0f);
+    EXPECT_LT(probs_b[k], 1.0f);
+  }
+#else
+  GTEST_SKIP_("CopyProbsOutputToRequestsBatchSharedGatherTest requires CUDA or KUNLUN support.");
+#endif
 }
 
 TEST_F(SamplerTest, ApplyTokenBitmaskTest) {

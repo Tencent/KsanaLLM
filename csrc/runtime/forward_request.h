@@ -72,6 +72,9 @@ struct ForwardRequest {
 
   size_t sampling_token_num = 1;
 
+  // BatchShared 去重后本请求实际占用的 logits buffer 自有行数（物理值）。详见 executor_infer_request.h。
+  size_t own_logits_row_num = 1;
+
   size_t last_step_token_num = 1;
 
   // MTP spec decode: 本步含 1 个 real token + 已接受 draft 数，取值 1..1+mtp_step_num。

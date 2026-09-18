@@ -193,6 +193,7 @@ ForwardRequest *ExecutorInferRequest::GetForwardRequest(size_t attn_dp_group_id_
   forward_request_->flexible_cache_len = flexible_cached_copy_tasks.size();
   forward_request_->prefix_cache_len = prefix_cache_len + forward_request_->flexible_cache_len;
   forward_request_->sampling_token_num = sampling_token_num;
+  forward_request_->own_logits_row_num = own_logits_row_num;
   forward_request_->last_step_token_num = last_step_token_num;
   forward_request_->logits_offset = logits_offset;
   forward_request_->mamba_kv_cache_block_id = mamba_kv_cache_block_id;
@@ -356,6 +357,8 @@ SamplingRequest *ExecutorInferRequest::GetSamplingRequest(bool enable_main_layer
     sampling_request_->logprobs = std::shared_ptr<std::vector<std::vector<std::pair<int, float>>>>(
         std::shared_ptr<ExecutorInferRequest>{}, &logprobs);
     sampling_request_->ngram_dict = &ngram_dict;
+    // BatchShared 采样 gather：指向本请求的共享前缀源 id 表（生命周期同 ExecutorInferRequest）。
+    sampling_request_->shared_req_ids = &shared_req_ids;
   }
 
   // Always update dynamic fields that change per sampling pass.
@@ -374,6 +377,7 @@ SamplingRequest *ExecutorInferRequest::GetSamplingRequest(bool enable_main_layer
     sampling_request_->request_target = frozen_forward_req->request_target;
     sampling_request_->logits_offset = frozen_forward_req->logits_offset;
     sampling_request_->sampling_token_num = frozen_forward_req->sampling_token_num;
+    sampling_request_->own_logits_row_num = frozen_forward_req->own_logits_row_num;
     sampling_request_->last_step_token_num = frozen_forward_req->last_step_token_num;
   } else {
     sampling_request_->logits_custom_length = logits_custom_length;
@@ -381,6 +385,7 @@ SamplingRequest *ExecutorInferRequest::GetSamplingRequest(bool enable_main_layer
     sampling_request_->response = &response;
     sampling_request_->logits_offset = logits_offset;
     sampling_request_->sampling_token_num = sampling_token_num;
+    sampling_request_->own_logits_row_num = own_logits_row_num;
     sampling_request_->last_step_token_num = last_step_token_num;
   }
   sampling_request_->enable_mtp_sampler = !enable_main_layers_sampler;

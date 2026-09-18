@@ -399,11 +399,53 @@ void Sampler::CopyProbsOutputToRequests(std::vector<SamplingRequest>& sampling_r
     EventSynchronize(sampling_tokens_ready_event_);
   }
   uint32_t* sampled_tokens_host = host_output_tokens_;
+
+  // req_id_to_index_ 由本步 CopyProbsOutput（在此之前调用）负责 clear 并按需 build；直接复用。
+
   size_t host_probability_offset = 0;
   for (size_t i = 0; i < sampling_reqs.size(); i++) {
     auto& req = sampling_reqs[i];
-    req.sampling_result_tokens->insert(req.sampling_result_tokens->end(), sampled_tokens_host + req.logits_offset,
-                                       sampled_tokens_host + req.logits_offset + req.sampling_token_num);
+
+    // ---- 采样结果 token（lifecycle / finish 用；打分请求客户端只读 logits，token 值不参与对比）----
+    bool gathered = false;
+    if (req.logits_custom_length > 0 && req.request_target != nullptr) {
+      auto it = req.request_target->find("logits");
+      if (it != req.request_target->end() && !it->second.slice_pos.empty()) {
+        // 打分请求：逐逻辑位置登记结果 token，行号换算与 CopyProbsOutput 完全一致（自有位置读本请求连续
+        // 行；共享位置从计算该前缀 token 的源请求行 gather）。产出恰好 logits_custom_length 个 token，与
+        // Strategy-B 一致，全复用请求也非空。
+        const std::vector<int64_t>* shared_req_ids = req.shared_req_ids;
+        const size_t shared_size = shared_req_ids != nullptr ? shared_req_ids->size() : 0;
+        size_t self_own_ordinal = 0;
+        for (auto [l, r] : it->second.slice_pos) {
+          for (auto index = l; index <= r; index++) {
+            size_t row;
+            if (static_cast<size_t>(index) >= shared_size) {
+              row = req.logits_offset + self_own_ordinal;
+              ++self_own_ordinal;
+            } else {
+              const int64_t src_req_id = (*shared_req_ids)[index];
+              auto mit = req_id_to_index_.find(src_req_id);
+              KLLM_CHECK_WITH_INFO(mit != req_id_to_index_.end(),
+                                   fmt::format("BatchShared gather (result tokens): source req {} (prefix pos {} of "
+                                               "req {}) not in this sampling batch",
+                                               src_req_id, index, req.req_id));
+              const SamplingRequest& src = sampling_reqs[mit->second];
+              const size_t src_shared = src.shared_req_ids != nullptr ? src.shared_req_ids->size() : 0;
+              row = src.logits_offset + (index - src_shared);
+            }
+            req.sampling_result_tokens->push_back(sampled_tokens_host[row]);
+          }
+        }
+        gathered = true;
+      }
+    }
+    if (!gathered) {
+      // 常规路径（普通生成 / 无 slice 的请求）：连续读本请求自有物理行。
+      req.sampling_result_tokens->insert(req.sampling_result_tokens->end(), sampled_tokens_host + req.logits_offset,
+                                         sampled_tokens_host + req.logits_offset + req.own_logits_row_num);
+    }
+
     if (req.request_target != nullptr) {
       auto it = req.request_target->find("logits");
       if (it != req.request_target->end()) {
@@ -457,7 +499,10 @@ Status Sampler::SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_r
     float* device_temperatures_ptr = sampling_device_parameter.device_temperatures == nullptr
                                          ? nullptr
                                          : sampling_device_parameter.device_temperatures + offset;
-    for (size_t sampling_index = 0; sampling_index < sampling_req.sampling_token_num; sampling_index++) {
+    // 逐物理行计算 logprobs（device_logits 只含去重后的自有行）。BatchShared 下若打分请求带
+    // logprobs_num>0 且有共享前缀，共享位置的 logprobs 需另行 gather（当前 bench 未用，logprobs_num==0
+    // 已在上方提前 continue）。这里用 own_logits_row_num 避免越界读到相邻请求的行。
+    for (size_t sampling_index = 0; sampling_index < sampling_req.own_logits_row_num; sampling_index++) {
       CalcLogprobs(device_logits + (offset + sampling_index) * vocab_size, device_temperatures_ptr, vocab_size, 1,
                    universal_logprobs_num, logprobs.data(), token_ids.data());
 #endif
@@ -478,6 +523,27 @@ size_t Sampler::CopyProbsOutput(std::vector<SamplingRequest>& sampling_reqs, Str
                                 std::vector<std::vector<float>>& probs_output) {
   // Vectors to hold source and destination pointers for copying.
   std::vector<float*> selected_probability_device_ptrs;
+
+  // BatchShared 采样 gather：本批是否存在共享前缀（任一请求 shared_req_ids 非空）。仅在存在时才建
+  // req_id → 下标 映射，非 batch-shared 的常规打分路径零额外哈希开销（只做一次 O(bs) 指针扫描）。
+  // CopyProbsOutputToRequests（在本函数之后调用）复用此映射；always clear 保证非 batch-shared 步
+  // 的 map 为空，让 CopyProbsOutputToRequests 可以用 empty() 判断 any_shared。
+  req_id_to_index_.clear();
+  bool any_shared = false;
+  for (const auto& req : sampling_reqs) {
+    if (req.shared_req_ids != nullptr && !req.shared_req_ids->empty()) {
+      any_shared = true;
+      break;
+    }
+  }
+  if (any_shared) {
+    // 源请求可能排在本请求之后，必须在 gather 前建好完整映射。
+    req_id_to_index_.reserve(sampling_reqs.size());
+    for (size_t i = 0; i < sampling_reqs.size(); i++) {
+      req_id_to_index_[sampling_reqs[i].req_id] = i;
+    }
+  }
+
   for (size_t i = 0; i < sampling_reqs.size(); i++) {
     if (sampling_reqs[i].logits_custom_length > 0) {
       if (sampling_reqs[i].request_target != nullptr) {
@@ -491,16 +557,44 @@ size_t Sampler::CopyProbsOutput(std::vector<SamplingRequest>& sampling_reqs, Str
       probs_output[i].resize(sampling_reqs[i].logits_custom_length);
       auto& input_tokens = *sampling_reqs[i].input_tokens;
       auto& vocab_size = batch_schedule_config_.max_vocab_size;
-      size_t request_probability_index = 0;
+      // BatchShared：本请求共享前缀长度（连续段 [0, shared_size)）。非 batch-shared 时为 0，下方逻辑
+      // 退化为原「读本请求连续行」行为。
+      const std::vector<int64_t>* shared_req_ids = sampling_reqs[i].shared_req_ids;
+      const size_t shared_size = shared_req_ids != nullptr ? shared_req_ids->size() : 0;
+      // 自有位置在本请求 logits buffer 中的序号（只对 index >= shared_size 递增）。shared_size==0 时
+      // 等价于原 request_probability_index（对任意 slice 保持旧语义）。
+      size_t self_own_ordinal = 0;
       for (auto [l, r] : sampling_reqs[i].request_target->at("logits").slice_pos) {
         for (auto index = l; index <= r; index++) {
-          size_t request_logits_base_offset =
-              (sampling_reqs[i].logits_offset + request_probability_index) * vocab_size;
+          size_t row;
+          if (static_cast<size_t>(index) >= shared_size) {
+            // 自有位置：读本请求连续行。
+            row = sampling_reqs[i].logits_offset + self_own_ordinal;
+            ++self_own_ordinal;
+          } else {
+            // 共享位置：从计算该前缀 token 的源请求 gather 概率行（一次间接寻址，shared_req_ids 已拍平）。
+            const int64_t src_req_id = (*shared_req_ids)[index];
+            auto mit = req_id_to_index_.find(src_req_id);
+            KLLM_CHECK_WITH_INFO(mit != req_id_to_index_.end(),
+                                 fmt::format("BatchShared gather: source req {} (prefix pos {} of req {}) not in "
+                                             "this sampling batch; batch-shared requires same-batch-same-step",
+                                             src_req_id, index, sampling_reqs[i].req_id));
+            const SamplingRequest& src = sampling_reqs[mit->second];
+            const size_t src_shared = src.shared_req_ids != nullptr ? src.shared_req_ids->size() : 0;
+            // R4 不变量：源请求必须把 index 当作自有位置计算（trie 节点创建者语义），否则源行不存在。
+            KLLM_CHECK_WITH_INFO(static_cast<size_t>(index) >= src_shared,
+                                 fmt::format("BatchShared gather: prefix pos {} < source req {} shared_size {}; "
+                                             "shared_req_ids flatten semantics violated",
+                                             index, src_req_id, src_shared));
+            // 源请求 slice 连续自 0（P5 约束）：其位置 index 是第 (index - src_shared) 个自有行。
+            row = src.logits_offset + (index - src_shared);
+          }
+          size_t request_logits_base_offset = row * vocab_size;
           // For any part that exceeds the input token size, directly take the value of the zeroth position.
+          // 列（目标 token）恒用本请求 ground-truth：共享前缀在各请求间相同。
           size_t selected_token_id = (index + 1) < input_tokens.size() ? input_tokens[index + 1] : 0;
           selected_probability_device_ptrs.push_back(sampling_reqs[i].logits_buf + request_logits_base_offset +
                                                      selected_token_id);
-          request_probability_index++;
         }
       }
     }
@@ -599,8 +693,9 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
     STATUS_CHECK_RETURN(sampling_config->VerifyArgs());
     sampling_device_parameter.logits_softmax |= sampling_req.logits_custom_length > 0;
     sampling_device_parameter.do_sampling |= sampling_req.logits_custom_length == 0;
-    // In cases of logits_custom_length and speculative decoding, a single request may correspond to multiple logits
-    sampling_device_parameter.bs += sampling_req.sampling_token_num;
+    // In cases of logits_custom_length and speculative decoding, a single request may correspond to multiple logits.
+    // bs 是 device logits buffer 的物理行数，用去重后的自有行数（BatchShared 共享前缀不占本请求行）。
+    sampling_device_parameter.bs += sampling_req.own_logits_row_num;
     float* const logits = sampling_req.logits_buf;
     if (device_logits != logits && device_logits != nullptr) {
       return Status(RET_SEGMENT_FAULT, "sampling for different logits not implemented");
@@ -608,13 +703,13 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
     device_logits = logits;
     sampling_device_parameter.vocab_size_padded = batch_schedule_config_.max_vocab_size;
     const size_t offset = sampling_req.logits_offset;
-    const size_t sampling_token_num = sampling_req.sampling_token_num;
-    if (offset >= max_logits_num || sampling_token_num > max_logits_num - offset) {
+    const size_t own_logits_row_num = sampling_req.own_logits_row_num;
+    if (offset >= max_logits_num || own_logits_row_num > max_logits_num - offset) {
       return Status(RET_SEGMENT_FAULT,
                     fmt::format("sampling logits range exceeds capacity: offset={}, token_num={}, capacity={}", offset,
-                                sampling_token_num, max_logits_num));
+                                own_logits_row_num, max_logits_num));
     }
-    for (size_t sampling_index = 0; sampling_index < sampling_req.sampling_token_num; sampling_index++) {
+    for (size_t sampling_index = 0; sampling_index < own_logits_row_num; sampling_index++) {
       host_topKs_[offset + sampling_index] = sampling_config->topk;
       host_topPs_[offset + sampling_index] = sampling_config->topp;
       host_temperatures_[offset + sampling_index] = sampling_config->temperature;
@@ -639,7 +734,7 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
 
     const int vocab_size = batch_schedule_config_.max_vocab_size;
     if (sampling_config->repetition_penalty != 1.0f) {
-      for (size_t sampling_index = 0; sampling_index < sampling_req.sampling_token_num; sampling_index++) {
+      for (size_t sampling_index = 0; sampling_index < sampling_req.own_logits_row_num; sampling_index++) {
         ApplyRepetitionPenalty(logits + (offset + sampling_index) * vocab_size, sampling_req.input_tokens.get(),
                                sampling_req.forwarding_tokens, vocab_size, sampling_config->repetition_penalty, stream);
       }

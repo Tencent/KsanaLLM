@@ -86,7 +86,13 @@ class ExecutorInferRequest {
   // The custom length for the logits output, allowing for a specific size of logits to be generated.
   size_t logits_custom_length = 0;
 
+  // 采样输出位置数（逻辑值）：打分请求 == logits_custom_length，普通生成 == kStepGenerateTokenNum+draft。
+  // 供 finish/结果 token、调度预规划语义使用，永不被 BatchShared 去重收缩（否则全复用请求会掉到 0）。
   size_t sampling_token_num = kStepGenerateTokenNum;
+
+  // BatchShared 去重后本请求在 lm_head/softmax logits buffer 中实际占用的「自有行数」（物理值）。
+  // logits_offset 按它累加，所有直接按行索引 logits/device/host buffer 的地方都用它，而不是 sampling_token_num。
+  size_t own_logits_row_num = kStepGenerateTokenNum;
 
   // Record the number of tokens sampled in the previous step.
   size_t last_step_token_num = sampling_token_num;

@@ -739,19 +739,6 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     final_mhc_->FinalForward(input_tensors, input_tensors, &hidden_buffer_tensors_1[0]);
   }
 
-  // Restore the batch shared prefix before updating response.
-  if (forwarding_context.GetModelInput()->IsBatchSharedActive()) {
-    MemcpyAsync(hidden_buffer_tensors_1[0].template GetPtr<void>(), residual_buffer[0].template GetPtr<void>(),
-                residual_buffer[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
-                context_->device->GetPrimaryComputeStream());
-    hidden_buffer_tensors_1[0].shape = residual_buffer[0].shape;
-    hidden_buffer_tensors_1[0].dtype = residual_buffer[0].dtype;
-    auto* typed_gather_first_dim_layer = static_cast<GatherFirstDimLayer*>(gather_first_dim_layer_.get());
-    STATUS_CHECK_RETURN(typed_gather_first_dim_layer->Forward(
-        &hidden_buffer_tensors_1[0], &forwarding_context.GetModelInput()->full_idx_from_shared_tensor,
-        &residual_buffer[0]));
-  }
-
   if (is_multi_token_forward && run_mode == RunMode::kMain) {
     if (UpdateResponse(forward_reqs, residual_buffer[0], "transformer")) {
       StreamSynchronize(context_->device->GetPrimaryComputeStream());

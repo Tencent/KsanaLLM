@@ -244,6 +244,7 @@ class DeepSeekV4TestBase : public testing::Test {
 
     s.input_tokens = std::move(input_tokens);
     s.sampling_token_num = 1;
+    s.own_logits_row_num = 1;
     s.sampling_result_tokens = out_tokens;
     s.logprobs = logprobs;
     s.ngram_dict = ngram_dict;
@@ -300,6 +301,7 @@ class DeepSeekV4TestBase : public testing::Test {
       req.infer_stage = InferStage::kContext;
       req.forwarding_tokens->insert(req.forwarding_tokens->end(), block_size, noise_id);
       req.sampling_token_num = block_size;
+      req.own_logits_row_num = block_size;
 
       const int need_blocks = (static_cast<int>(req.forwarding_tokens->size()) + block_token_num - 1) / block_token_num;
       if (need_blocks > static_cast<int>(req.kv_cache_ptrs.size())) {

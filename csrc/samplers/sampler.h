@@ -3,6 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include <unordered_map>
+
 #include "configure/environment.h"
 #include "runtime/sampling_request.h"
 #include "samplers/base/base_sampling.h"
@@ -142,6 +144,8 @@ class Sampler {
   float* device_repetition_processor_;
   float* device_prob_;
   float** device_prob_ptrs_;
+  // BatchShared 采样 gather：本批 req_id → sampling_reqs 下标。CopyProbsOutput 用它把共享位置的概率行定位到源请求。
+  std::unordered_map<int64_t, size_t> req_id_to_index_;
   RandState* device_curandstates_{nullptr};
   // Pinned host destinations for the asynchronous sampled-token and selected-probability D2H copies.
   uint32_t* host_output_tokens_{nullptr};

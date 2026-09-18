@@ -273,6 +273,7 @@ class DeepSeekV3Test : public testing::Test {
     auto request_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
     sample_req.input_tokens = std::make_shared<std::vector<int>>(input_ids);
     sample_req.sampling_token_num = 1;
+    sample_req.own_logits_row_num = 1;
     sample_req.logits_offset = forward_reqs[0].logits_offset;
     sample_req.sampling_result_tokens = &generated_tokens0;
     sample_req.logprobs = logprobs;

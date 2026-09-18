@@ -1,0 +1,197 @@
+/* Copyright 2025 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "executor/model_builder.h"
+
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "runtime/executor_infer_request.h"
+#include "tests/test.h"
+
+using namespace ksana_llm;
+
+namespace {
+
+std::shared_ptr<ExecutorInferRequest> MakeReq() {
+  auto req = std::make_shared<ExecutorInferRequest>();
+  req->req_id = 0;
+  req->logits_custom_length = 0;
+  req->sampling_token_num = 1;
+  req->own_logits_row_num = 1;
+  return req;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// IsBatchSharedEligible
+// ---------------------------------------------------------------------------
+
+TEST(IsBatchSharedEligibleTest, EmptyBatch) {
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs;
+  EXPECT_TRUE(ModelBuilder::IsBatchSharedEligible(reqs));
+}
+
+TEST(IsBatchSharedEligibleTest, AllNonScoringEligible) {
+  auto r1 = MakeReq();
+  auto r2 = MakeReq();
+  r2->req_id = 1;
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {r1, r2};
+  EXPECT_TRUE(ModelBuilder::IsBatchSharedEligible(reqs));
+}
+
+TEST(IsBatchSharedEligibleTest, AllScoringEligible) {
+  auto r1 = MakeReq();
+  r1->request_target["logits"].token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  auto r2 = MakeReq();
+  r2->req_id = 1;
+  r2->request_target["logits"].token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {r1, r2};
+  EXPECT_TRUE(ModelBuilder::IsBatchSharedEligible(reqs));
+}
+
+TEST(IsBatchSharedEligibleTest, MixedScoringAndNonScoringNotEligible) {
+  auto r1 = MakeReq();
+  r1->request_target["logits"].token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  auto r2 = MakeReq();
+  r2->req_id = 1;
+  // r2 has empty request_target → nonscoring
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {r1, r2};
+  EXPECT_FALSE(ModelBuilder::IsBatchSharedEligible(reqs));
+}
+
+TEST(IsBatchSharedEligibleTest, GatherAllIsNonScoring) {
+  auto r1 = MakeReq();
+  r1->request_target["logits"].token_reduce_mode = TokenReduceMode::GATHER_ALL;
+  auto r2 = MakeReq();
+  r2->req_id = 1;
+  // r2 no target → nonscoring; r1 GATHER_ALL → nonscoring. Both nonscoring → eligible.
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {r1, r2};
+  EXPECT_TRUE(ModelBuilder::IsBatchSharedEligible(reqs));
+}
+
+TEST(IsBatchSharedEligibleTest, GatherAllWithGatherTokenIdNotEligible) {
+  auto r1 = MakeReq();
+  r1->request_target["logits"].token_reduce_mode = TokenReduceMode::GATHER_ALL;
+  auto r2 = MakeReq();
+  r2->req_id = 1;
+  r2->request_target["logits"].token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {r1, r2};
+  // GATHER_ALL → nonscoring, GATHER_TOKEN_ID → scoring. Mixed → not eligible.
+  EXPECT_FALSE(ModelBuilder::IsBatchSharedEligible(reqs));
+}
+
+TEST(IsBatchSharedEligibleTest, InputRefitNotEligible) {
+  auto r1 = MakeReq();
+  r1->input_refit_embedding.pos = {0, 1};
+  auto r2 = MakeReq();
+  r2->req_id = 1;
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {r1, r2};
+  EXPECT_FALSE(ModelBuilder::IsBatchSharedEligible(reqs));
+}
+
+TEST(IsBatchSharedEligibleTest, InputRefitShortCircuitsBeforeScoringCheck) {
+  auto r1 = MakeReq();
+  r1->input_refit_embedding.pos = {0};
+  r1->request_target["logits"].token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {r1};
+  EXPECT_FALSE(ModelBuilder::IsBatchSharedEligible(reqs));
+}
+
+TEST(IsBatchSharedEligibleTest, MultipleTargetsInOneRequest) {
+  auto r1 = MakeReq();
+  r1->request_target["logits"].token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  r1->request_target["embedding_lookup"].token_reduce_mode = TokenReduceMode::GATHER_ALL;
+  // GATHER_TOKEN_ID → scoring, GATHER_ALL → nonscoring. Same req has both → batch mixed.
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {r1};
+  EXPECT_FALSE(ModelBuilder::IsBatchSharedEligible(reqs));
+}
+
+// ---------------------------------------------------------------------------
+// ComputeExecutionSamplingTokenNum
+// ---------------------------------------------------------------------------
+
+TEST(ComputeExecutionSamplingTokenNumTest, NoCustomLogits) {
+  auto req = MakeReq();
+  req->logits_custom_length = 0;
+  req->sampling_token_num = 5;
+  EXPECT_EQ(ModelBuilder::ComputeExecutionSamplingTokenNum(req), 5u);
+}
+
+TEST(ComputeExecutionSamplingTokenNumTest, EmptySharedReqIds) {
+  auto req = MakeReq();
+  req->logits_custom_length = 3;
+  req->sampling_token_num = 3;
+  // shared_req_ids empty → returns sampling_token_num
+  EXPECT_EQ(ModelBuilder::ComputeExecutionSamplingTokenNum(req), 3u);
+}
+
+TEST(ComputeExecutionSamplingTokenNumTest, NoLogitsTarget) {
+  auto req = MakeReq();
+  req->logits_custom_length = 3;
+  req->sampling_token_num = 3;
+  req->shared_req_ids = {100, 200};
+  // no "logits" in request_target → returns sampling_token_num
+  req->request_target["embedding_lookup"].token_reduce_mode = TokenReduceMode::GATHER_ALL;
+  EXPECT_EQ(ModelBuilder::ComputeExecutionSamplingTokenNum(req), 3u);
+}
+
+TEST(ComputeExecutionSamplingTokenNumTest, AllPositionsOwn) {
+  // slice_pos covers positions [2,4], shared_prefix = 2.
+  // Positions 2,3,4 are all >= shared_prefix (2), so own_num = 3.
+  auto req = MakeReq();
+  req->logits_custom_length = 5;
+  req->sampling_token_num = 5;
+  req->shared_req_ids = {100, 200};
+  req->request_target["logits"].slice_pos = {{2, 4}};
+  EXPECT_EQ(ModelBuilder::ComputeExecutionSamplingTokenNum(req), 3u);
+}
+
+TEST(ComputeExecutionSamplingTokenNumTest, MixedSharedAndOwn) {
+  // slice_pos covers [0,4], shared_prefix = 2 (positions 0,1 shared; 2,3,4 own).
+  // own_num = 3.
+  auto req = MakeReq();
+  req->logits_custom_length = 5;
+  req->sampling_token_num = 5;
+  req->shared_req_ids = {100, 200};
+  req->request_target["logits"].slice_pos = {{0, 4}};
+  EXPECT_EQ(ModelBuilder::ComputeExecutionSamplingTokenNum(req), 3u);
+}
+
+TEST(ComputeExecutionSamplingTokenNumTest, AllPositionsShared) {
+  // slice_pos covers [0,1], shared_prefix = 3.
+  // All positions < 3, so own_num = 0.
+  auto req = MakeReq();
+  req->logits_custom_length = 3;
+  req->sampling_token_num = 3;
+  req->shared_req_ids = {100, 200, 300};
+  req->request_target["logits"].slice_pos = {{0, 1}};
+  EXPECT_EQ(ModelBuilder::ComputeExecutionSamplingTokenNum(req), 0u);
+}
+
+TEST(ComputeExecutionSamplingTokenNumTest, MultipleSlices) {
+  // slice_pos: [0,2] and [4,5]. shared_prefix = 3.
+  // [0,2]: r=2 < 3 → 0 own. [4,5]: 4>=3, 5>=3 → 2 own.
+  auto req = MakeReq();
+  req->logits_custom_length = 6;
+  req->sampling_token_num = 6;
+  req->shared_req_ids = {10, 20, 30};
+  req->request_target["logits"].slice_pos = {{0, 2}, {4, 5}};
+  EXPECT_EQ(ModelBuilder::ComputeExecutionSamplingTokenNum(req), 2u);
+}
+
+TEST(ComputeExecutionSamplingTokenNumTest, SliceCrossesSharedBoundary) {
+  // slice_pos: [1,3]. shared_prefix = 2.
+  // Position 1 < 2 (shared). Positions 2,3 >= 2 (own).
+  // own_num = 2.
+  auto req = MakeReq();
+  req->logits_custom_length = 4;
+  req->sampling_token_num = 4;
+  req->shared_req_ids = {10, 20};
+  req->request_target["logits"].slice_pos = {{1, 3}};
+  EXPECT_EQ(ModelBuilder::ComputeExecutionSamplingTokenNum(req), 2u);
+}
