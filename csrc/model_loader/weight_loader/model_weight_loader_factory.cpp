@@ -14,6 +14,7 @@
 #include "models/chatglm/chatglm_model_weight_loader.h"
 #include "models/deepseek_v3/deepseek_v3_weight_loader.h"
 #include "models/deepseek_v4/deepseek_v4_weight_loader.h"
+#include "models/deepseek_v41/deepseek_v41_weight_loader.h"
 #include "models/glm4_moe/glm4_moe_weight_loader.h"
 #include "models/glm5_next/glm5_next_weight_loader.h"
 #include "models/gpt_moe/gpt_moe_weight_loader.h"
@@ -97,6 +98,10 @@ Status ModelWeightLoaderFactory::CreateModelWeightLoader(ModelArchitecture model
     }
     case ModelArchitecture::ARCH_DEEPSEEK_V4: {
       model_weight_loader = std::make_shared<DeepSeekV4WeightLoader>(model_config, env, context);
+      break;
+    }
+    case ModelArchitecture::ARCH_DEEPSEEK_V41: {
+      model_weight_loader = std::make_shared<DeepSeekV41WeightLoader>(model_config, env, context);
       break;
     }
     case ModelArchitecture::ARCH_KIMI_K3: {

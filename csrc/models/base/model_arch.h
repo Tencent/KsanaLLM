@@ -49,6 +49,8 @@ enum class ModelArchitecture {
   ARCH_HY_V3,
   // DeepSeek V4
   ARCH_DEEPSEEK_V4,
+  // DeepSeek V4.1 (V4 backbone + Engram n-gram memory)
+  ARCH_DEEPSEEK_V41,
   // Kimi K3
   ARCH_KIMI_K3,
   // Kimi Linear

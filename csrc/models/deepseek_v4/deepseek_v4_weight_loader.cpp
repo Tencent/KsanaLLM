@@ -29,6 +29,15 @@ DeepSeekV4WeightLoader::DeepSeekV4WeightLoader(std::shared_ptr<BaseModelConfig> 
 
 DeepSeekV4WeightLoader::~DeepSeekV4WeightLoader() {}
 
+size_t DeepSeekV4WeightLoader::GetLayerNumRoutedExperts(int layer_idx) const {
+  const size_t backbone_num_experts = deepseek_v4_config_->moe_config.num_experts;
+  if (static_cast<size_t>(layer_idx) < deepseek_v4_config_->num_layer) {
+    return backbone_num_experts;
+  }
+  // MTP/DSpark stage: it may run a smaller MoE than the backbone (DeepSeek-V4.1: 128 vs 384).
+  return deepseek_v4_config_->dspark_config.RoutedExperts(backbone_num_experts);
+}
+
 // Returns true if the raw weight name belongs to an MTP layer.
 // DSv4 raw weight maps emit MTP weights with prefix "mtp." (no "model." prefix);
 // also accept "model.mtp." in case the weight name has already been remapped (defensive).
@@ -191,12 +200,16 @@ void DeepSeekV4WeightLoader::CombineWeightByRow(const std::string& file_weight_n
 //   up_gate scales: [num_experts, moe_intermediate_size * 2, hidden_size / 32]
 //   down weight:    [num_experts, hidden_size, moe_intermediate_size / 2]
 //   down scales:    [num_experts, hidden_size, moe_intermediate_size / 32]
+// `num_experts` here is the *layer's own* routed expert count on this rank: DSpark stages may route
+// over fewer experts than the backbone, and sizing them from the backbone would waste device memory.
 bool DeepSeekV4WeightLoader::LoadFp4MoeWeight(const std::string& file_weight_name, const Tensor& host_weight_tensor,
                                               int dev_rank, int layer_idx, int expert_idx_,
                                               std::unordered_map<std::string, Tensor>& device_model_weights) {
   ExpertParallelConfig& expert_parallel_config = deepseek_v4_config_->expert_parallel_config;
   size_t global_expert_para_size = expert_parallel_config.expert_world_size * expert_parallel_config.expert_para_size;
-  size_t num_experts_per_rank = DivRoundUp(deepseek_v4_config_->moe_config.num_experts, global_expert_para_size);
+  // Each layer owns `num_experts_per_rank` expert slots on this rank; a DSpark stage owns fewer
+  // experts than the backbone, so size its tensors from the stage's own count.
+  size_t num_experts_per_rank = DivRoundUp(GetLayerNumRoutedExperts(layer_idx), global_expert_para_size);
   size_t moe_inter_size = deepseek_v4_config_->moe_config.moe_inter_size;
   size_t moe_inter_size_per_rank = DivRoundUp(moe_inter_size, deepseek_v4_config_->moe_tensor_para_size);
   size_t hidden_units = deepseek_v4_config_->hidden_units;
@@ -366,13 +379,11 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
   KLLM_LOG_DEBUG << fmt::format("V4: num_layers={}, upper_nextn_layer_idx={}, lower_nextn_layer_idx={}", num_layers,
                                 pipeline_config_.upper_nextn_layer_idx, pipeline_config_.lower_nextn_layer_idx);
 
-  // MoE shape calculations
+  // MoE shape calculations. The expert dimension is resolved per layer inside the expert branch
+  // below, since a DSpark stage owns fewer experts than the backbone.
   size_t moe_inter_size_per_rank =
       DivRoundUp(deepseek_v4_config_->moe_config.moe_inter_size, deepseek_v4_config_->moe_tensor_para_size);
   size_t hidden_units = deepseek_v4_config_->hidden_units;
-  std::vector<size_t> up_gate_experts_shape = {num_experts_per_rank,
-                                               /* up & gate*/ moe_inter_size_per_rank * 2, hidden_units};
-  std::vector<size_t> down_experts_shape = {num_experts_per_rank, hidden_units, moe_inter_size_per_rank};
 
   size_t q_lora_rank = static_cast<size_t>(deepseek_v4_config_->dsv4_attn_config.q_lora_rank);
   size_t o_groups = static_cast<size_t>(deepseek_v4_config_->dsv4_attn_config.o_groups);
@@ -438,6 +449,12 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
       if (expert_idx_ < 0) {
         continue;
       }
+      // This layer's own expert slot count on this rank: a DSpark stage routes over fewer experts
+      // than the backbone, and `layer_idx` is already absolute here (MTP stages were rewritten to
+      // `num_layer + stage` above). Sizing the stage from the backbone would allocate storage the
+      // stage can never fill.
+      const size_t layer_num_experts_per_rank =
+          DivRoundUp(GetLayerNumRoutedExperts(layer_idx), global_expert_para_size);
       if (deepseek_v4_config_->quant_config.expert_dtype == "fp4") {
         if (LoadFp4MoeWeight(file_weight_name, host_weight_tensor, dev_rank, layer_idx, expert_idx_,
                              device_model_weights)) {
@@ -462,6 +479,8 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
         std::string up_gate_experts_name =
             "model.layers." + std::to_string(layer_idx) + ".mlp.experts.up_gate_proj.weight";
         if (device_model_weights.find(up_gate_experts_name) == device_model_weights.end()) {
+          std::vector<size_t> up_gate_experts_shape = {layer_num_experts_per_rank,
+                                                       /* up & gate*/ moe_inter_size_per_rank * 2, hidden_units};
           device_model_weights[up_gate_experts_name] =
               Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, up_gate_experts_shape, nullptr,
                      &(context_->device->GetMemoryManageStream()));
@@ -494,6 +513,7 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
       if (file_weight_name.find(".down_proj.") != std::string::npos) {
         std::string down_experts_name = "model.layers." + std::to_string(layer_idx) + ".mlp.experts.down_proj.weight";
         if (device_model_weights.find(down_experts_name) == device_model_weights.end()) {
+          std::vector<size_t> down_experts_shape = {layer_num_experts_per_rank, hidden_units, moe_inter_size_per_rank};
           device_model_weights[down_experts_name] =
               Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, down_experts_shape, nullptr,
                      &(context_->device->GetMemoryManageStream()));

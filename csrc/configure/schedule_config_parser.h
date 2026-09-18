@@ -506,6 +506,15 @@ struct RuntimeConfig {
   // Shared expert multi-stream parallel (FULL overlap) mode.
   bool enable_shared_expert_moe_overlap = false;
 
+  // DeepSeek-V4.1 only: decoder SWA bounded replay for prefill.
+  // When on, the layers after the last KV source layer only compute the last
+  // sliding-window tokens of each request during prefill, reusing the compressed KV
+  // and index state that the KV source layers produced over the whole prompt.
+  // The skipped rows are never read afterwards, so prompt hidden states / logprobs
+  // must not be requested while this is on.
+  // Registered as setting.global.enable_decoder_swa_bounded_replay (default off).
+  bool enable_decoder_swa_bounded_replay = false;
+
   // Whether to normalize q and k before rotary position embedding in attention.
   // bool enable_qk_pre_norm_before_rotary_pos = false;
 

@@ -18,7 +18,13 @@ Status DeepSeekV4ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
   KLLM_LOG_INFO << "Parse config using deepseek v4 config parser";
   std::shared_ptr<DeepSeekV4Config> deepseek_v4_config = std::make_shared<DeepSeekV4Config>();
   model_config = deepseek_v4_config;
+  return ParseV4Config(config_json, parallel_basic_config, model_dir, deepseek_v4_config);
+}
 
+Status DeepSeekV4ConfigParser::ParseV4Config(const nlohmann::json &config_json,
+                                             const ParallelismBasicConfig &parallel_basic_config,
+                                             const std::string &model_dir,
+                                             std::shared_ptr<DeepSeekV4Config> deepseek_v4_config) {
   deepseek_v4_config->model_dir = model_dir;
 
   auto env = Singleton<Environment>::GetInstance();
@@ -170,6 +176,15 @@ Status DeepSeekV4ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
     deepseek_v4_config->dspark_config.dspark_target_layer_ids = std::unordered_set<uint32_t>(vec.begin(), vec.end());
   }
   deepseek_v4_config->dspark_config.dspark_markov_rank = config_json.value("dspark_markov_rank", 256u);
+  // DeepSeek-V4.1 runs a smaller MoE inside the DSpark stages; DeepSeek-V4-Flash omits the key, in
+  // which case the stage reuses the main model's expert count. Normalize that fallback here (like
+  // the reference `ModelArgs.get_moe_config`) so every downstream consumer — the per-layer expert
+  // window and the expert tensor shapes in the weight loader — reads one concrete number instead of
+  // re-deriving it.
+  const size_t backbone_num_experts = deepseek_v4_config->moe_config.num_experts;
+  deepseek_v4_config->dspark_config.dspark_n_routed_experts =
+      static_cast<uint32_t>(config_json.value("dspark_n_routed_experts", backbone_num_experts));
+  deepseek_v4_config->dspark_config.dspark_num_experts_per_tok = config_json.value("dspark_num_experts_per_tok", 0u);
   if (deepseek_v4_config->dspark_config.dspark_block_size > 0) {
     deepseek_v4_config->dspark = &deepseek_v4_config->dspark_config;
     KLLM_CHECK_WITH_INFO(!deepseek_v4_config->dspark_config.dspark_target_layer_ids.empty(),
@@ -276,7 +291,13 @@ Status DeepSeekV4ConfigParser::ParseQuantConfig(const nlohmann::json &config_jso
       KLLM_THROW(fmt::format("Not support quant_method {}.", yaml_weight_quant_method));
     }
   }
+  // `expert_dtype` is a top-level key in the DeepSeek-V4-Flash checkpoint but lives inside
+  // `quantization_config` in DeepSeek-V4.1. Accept both, preferring the top-level key.
   deepseek_v4_config->quant_config.expert_dtype = config_json.value("expert_dtype", "none");
+  if (deepseek_v4_config->quant_config.expert_dtype == "none" && config_json.contains("quantization_config")) {
+    deepseek_v4_config->quant_config.expert_dtype =
+        config_json["quantization_config"].value("expert_dtype", "none");
+  }
 
   // Deepseek only support machete backend
   if (deepseek_v4_config->quant != nullptr && deepseek_v4_config->ContainGptqWeights()) {

@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -217,6 +218,38 @@ struct Dsv4AttnConfig {
   uint32_t sliding_window = 0;
   float compress_rope_theta{160000.0f};
   std::vector<uint32_t> compress_ratios;
+
+  // DeepSeek-V4.1 only: the released DeepSeek-V4-Flash config.json carries none of these
+  // (its compress_ratios use a different 0/4/128 scheme instead).
+  //
+  // They describe the "source layer" scheme: only `kv_source_layer_ids` layers compress KV
+  // and only `index_source_layer_ids` layers own the sparse indexer, while every other layer
+  // reuses what those produced. `candidate_source_layer_id` publishes the first-level
+  // candidate blocks. Empty means the checkpoint does not use the scheme.
+  //
+  // Note these cannot be derived from `compress_ratios`: V4.1 gives layers 2..39 a non-zero
+  // ratio while only {2, 8, 14, 20} are real KV sources.
+  std::vector<uint32_t> kv_source_layer_ids;
+  std::vector<uint32_t> index_source_layer_ids;
+  uint32_t candidate_source_layer_id = 0;
+
+  bool HasSourceLayerConfig() const { return !kv_source_layer_ids.empty(); }
+
+  // First layer after the last KV source layer: the first "late layer", whose prefill may be
+  // restricted to the sliding-window tail by decoder SWA bounded replay. 0 when the
+  // checkpoint does not use the source-layer scheme.
+  uint32_t LateLayerStart() const {
+    if (kv_source_layer_ids.empty()) {
+      return 0;
+    }
+    uint32_t last = 0;
+    for (uint32_t layer_id : kv_source_layer_ids) {
+      if (layer_id > last) {
+        last = layer_id;
+      }
+    }
+    return last + 1;
+  }
 };
 
 struct DsparkConfig {
@@ -224,6 +257,61 @@ struct DsparkConfig {
   uint32_t dspark_noise_token_id = 0;
   std::unordered_set<uint32_t> dspark_target_layer_ids;
   uint32_t dspark_markov_rank = 256;
+  // DSpark stages may run a smaller MoE than the main layers (DeepSeek-V4.1: 128 routed
+  // experts / topk 3 versus 384 / 6 on the backbone). The V4 config parser normalizes an absent
+  // key to the backbone count, so 0 only remains for hand-built configs and still means
+  // "same as the main model" — see RoutedExperts().
+  uint32_t dspark_n_routed_experts = 0;
+  uint32_t dspark_num_experts_per_tok = 0;
+
+  // Routed experts a DSpark stage routes over. Mirrors the reference `ModelArgs.get_moe_config`
+  // (`dspark_n_routed_experts or n_routed_experts`) so the stage's routing gate and its grouped
+  // expert tensors agree on one number instead of being sized from the backbone.
+  size_t RoutedExperts(size_t backbone_num_experts) const {
+    return dspark_n_routed_experts > 0 ? static_cast<size_t>(dspark_n_routed_experts) : backbone_num_experts;
+  }
+};
+
+// DeepSeek-V4.1 Engram (n-gram hash memory) config.
+// A few decoder layers own an Engram module that hashes the last
+// `engram_max_ngram_size - 1` tokens into `n_hash_cols` bucket lookups and mixes
+// the fetched rows into the residual stream. The hash table (`engram.embed`) is
+// the only weight that is sharded; see the model's weight loader.
+struct EngramConfig {
+  // Layers (0-based, global) that own an Engram module.
+  std::vector<int> engram_layer_ids;
+  // Unpadded table rows per Engram layer, ordered like `engram_layer_ids`.
+  std::vector<size_t> engram_num_embeddings;
+  uint32_t engram_max_ngram_size = 1;
+  // Bucket size each (n-gram size, head) starts searching primes from.
+  uint32_t engram_vocab_size = 0;
+  uint32_t engram_n_heads = 0;
+  uint32_t engram_head_dim = 0;
+  // Token that fills n-gram slots with no history; matches training.
+  uint32_t engram_pad_token_id = 2;
+  // Size of the compressed tokenizer vocab; every hash multiplier derives from it.
+  uint32_t engram_compressed_vocab_size = 0;
+
+  bool Enabled() const { return !engram_layer_ids.empty(); }
+
+  // Number of hash columns fed to `engram.wkv`: (max_ngram_size - 1) * n_heads.
+  size_t NumHashCols() const {
+    return engram_max_ngram_size > 0 ? static_cast<size_t>(engram_max_ngram_size - 1) * engram_n_heads : 0;
+  }
+
+  bool HasLayer(int layer_idx) const {
+    return std::find(engram_layer_ids.begin(), engram_layer_ids.end(), layer_idx) != engram_layer_ids.end();
+  }
+
+  // Table rows for the given layer, or 0 when the layer has no Engram module.
+  size_t NumEmbeddingsForLayer(int layer_idx) const {
+    for (size_t i = 0; i < engram_layer_ids.size(); ++i) {
+      if (engram_layer_ids[i] == layer_idx) {
+        return i < engram_num_embeddings.size() ? engram_num_embeddings[i] : 0;
+      }
+    }
+    return 0;
+  }
 };
 
 // EAGLE3 draft head, shipped as <model_dir>/draft_model.

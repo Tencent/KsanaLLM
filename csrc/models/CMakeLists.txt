@@ -24,6 +24,7 @@ file(GLOB_RECURSE models_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/models/internlmxcomposer2/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v3/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v4/*.cpp
+  ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/kimi_k3/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/kimi_linear/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/eagle3/*.cpp
@@ -99,6 +100,8 @@ if(WITH_STANDALONE_TEST)
     cpp_test(chatglm_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/chatglm/chatglm_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(hy_v3_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/hy_v3/hy_v3_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(kimi_linear_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/kimi_linear/kimi_linear_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(deepseek_v41_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/deepseek_v41_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(deepseek_v41_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/deepseek_v41_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(glm5_next_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/glm5_next_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(kimi_linear_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/kimi_linear/kimi_linear_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(glm5_next_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/glm5_next_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

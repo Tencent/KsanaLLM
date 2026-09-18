@@ -45,6 +45,13 @@ class DeepSeekV4WeightLoader : public DeepSeekV3WeightLoader {
   bool LoadFp4MoeWeight(const std::string& file_weight_name, const Tensor& host_weight_tensor, int dev_rank,
                         int layer_idx, int expert_idx_, std::unordered_map<std::string, Tensor>& device_model_weights);
 
+  // Number of routed experts `layer_idx` routes over. `layer_idx` must be the *absolute* decoder
+  // layer index: ProcessModelWeights rewrites MTP stages to `num_layer + stage` before the expert
+  // tensors are sized, so a DSpark stage resolves to its own (possibly smaller) expert count instead
+  // of the backbone's. Sizing the stage tensors from the backbone would allocate ~3x the memory the
+  // stage can ever use (DeepSeek-V4.1: 128 experts filled into 384 slots).
+  size_t GetLayerNumRoutedExperts(int layer_idx) const;
+
   // Cached V4 config pointer, initialized once in constructor.
   std::shared_ptr<DeepSeekV4Config> deepseek_v4_config_;
 };

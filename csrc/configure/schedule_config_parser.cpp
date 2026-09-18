@@ -30,6 +30,7 @@
 #include "layers/base_moe_layer.h"
 #include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/deepseek_v4/deepseek_v4_config.h"
+#include "models/deepseek_v41/deepseek_v41_config.h"
 #include "utils/logger.h"
 #include "utils/optional_file.h"
 #include "utils/ret_code.h"
@@ -185,6 +186,37 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
     for (const auto &item : cuda_graph_bs_node) {
       runtime_config_.cuda_graph_bs.push_back(item.as<int>());
     }
+  }
+
+  // DeepSeek-V4.1 only: decoder SWA bounded replay. Registered as a yaml field
+  // (not an environment variable) so the optimization stays discoverable and can be
+  // turned off per deployment.
+  runtime_config_.enable_decoder_swa_bounded_replay = yaml_reader.GetScalar<bool>(
+      yaml_reader.GetRootNode(), "setting.global.enable_decoder_swa_bounded_replay", false);
+  if (runtime_config_.enable_decoder_swa_bounded_replay) {
+    // The late-layer tail consumes the compressed KV / index state produced by the
+    // KV source layers, which only DeepSeek-V4.1 has.
+    KLLM_CHECK_WITH_INFO(dynamic_cast<const DeepSeekV41Config *>(&model_config) != nullptr,
+                         "enable_decoder_swa_bounded_replay is only supported by deepseek_v41 models");
+    // A prefill CUDA graph replays a fixed full-sequence shape, while the tail computes
+    // a per-request sliding-window slice, so the two are incompatible.
+    KLLM_CHECK_WITH_INFO(!runtime_config_.enable_cuda_graph,
+                         "enable_decoder_swa_bounded_replay cannot be combined with enable_cuda_graph");
+    // The tail window is per request; DP attention gathers tokens across ranks and
+    // cannot express it.
+    KLLM_CHECK_WITH_INFO(runtime_config_.parallel_basic_config.attn_data_parallel_size <= 1,
+                         fmt::format("enable_decoder_swa_bounded_replay does not support attn_data_para_size {} > 1",
+                                     runtime_config_.parallel_basic_config.attn_data_parallel_size));
+    // The feature is deliberately RESERVED but not implemented yet. Restricting the late
+    // layers' prefill to a per-request sliding-window tail has to narrow the whole prepare
+    // chain (rotary / MLA / DSA / MQA / C4 indexer), which depends on DeepSeek-V4.1's MQA
+    // path landing first. Until then the metadata built for the late layers is exactly
+    // DeepSeek-V4's, so accepting the flag would silently leave the optimization off.
+    // Fail loudly rather than let a deployment believe it is on.
+    KLLM_CHECK_WITH_INFO(false,
+                         "enable_decoder_swa_bounded_replay is reserved but not implemented yet; "
+                         "leave it false. Interfaces: "
+                         "csrc/models/deepseek_v41/attention_meta/deepseek_v41_late_layer_tail.h");
   }
 
   if (runtime_config_.parallel_basic_config.tensor_parallel_size == 0) {

@@ -9,6 +9,7 @@
 #include "models/chatglm/chatglm_config_parser.h"
 #include "models/deepseek_v3/deepseek_v3_config_parser.h"
 #include "models/deepseek_v4/deepseek_v4_config_parser.h"
+#include "models/deepseek_v41/deepseek_v41_config_parser.h"
 #include "models/glm4_moe/glm4_moe_config_parser.h"
 #include "models/glm5_next/glm5_next_config_parser.h"
 #include "models/gpt_moe/gpt_moe_config_parser.h"
@@ -42,6 +43,10 @@ Status ModelConfigParserFactory::CreateModelConfigParser(ModelArchitecture model
     }
     case ModelArchitecture::ARCH_DEEPSEEK_V4: {
       model_config_parser = std::make_shared<DeepSeekV4ConfigParser>();
+      break;
+    }
+    case ModelArchitecture::ARCH_DEEPSEEK_V41: {
+      model_config_parser = std::make_shared<DeepSeekV41ConfigParser>();
       break;
     }
     case ModelArchitecture::ARCH_KIMI_K3: {

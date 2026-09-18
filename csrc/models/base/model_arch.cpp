@@ -43,6 +43,7 @@ static const std::unordered_map<std::string, ModelArchitecture> model_type_to_ar
     {"glm4_moe", ModelArchitecture::ARCH_GLM4_MOE},
     {"hy_v3", ModelArchitecture::ARCH_HY_V3},
     {"deepseek_v4", ModelArchitecture::ARCH_DEEPSEEK_V4},
+    {"deepseek_v41", ModelArchitecture::ARCH_DEEPSEEK_V41},
     {"kimi_k3", ModelArchitecture::ARCH_KIMI_K3},
     {"kimi_linear", ModelArchitecture::ARCH_KIMI_LINEAR},
     {"glm5_next", ModelArchitecture::ARCH_GLM5_NEXT}};
@@ -67,6 +68,7 @@ static const std::unordered_map<ModelArchitecture, std::string> arch_to_model_ty
     {ModelArchitecture::ARCH_GLM4_MOE, "glm4_moe"},
     {ModelArchitecture::ARCH_HY_V3, "hy_v3"},
     {ModelArchitecture::ARCH_DEEPSEEK_V4, "deepseek_v4"},
+    {ModelArchitecture::ARCH_DEEPSEEK_V41, "deepseek_v41"},
     {ModelArchitecture::ARCH_KIMI_K3, "kimi_k3"},
     {ModelArchitecture::ARCH_KIMI_LINEAR, "kimi_linear"},
     {ModelArchitecture::ARCH_GLM5_NEXT, "glm5_next"}};
