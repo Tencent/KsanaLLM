@@ -103,6 +103,7 @@ Status DSparkDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferRe
 
     for (size_t i = 0; i < batch_size; ++i) {
       reqs[i]->sampling_token_num = kStepGenerateTokenNum;
+      reqs[i]->own_logits_row_num = kStepGenerateTokenNum;
       model_output->frozen_logits_offsets[i] = i;
     }
 
