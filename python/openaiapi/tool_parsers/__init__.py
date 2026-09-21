@@ -17,6 +17,7 @@ from .llama_tool_parser import Llama3JsonToolParser
 from .mistral_tool_parser import MistralToolParser
 from .glm47_moe_tool_parser import Glm47MoeToolParser
 from .pythonic_tool_parser import PythonicToolParser
+from .qwen35_tool_parser import Qwen35ToolParser
 from .structural_tag import (
     build_model_tool_structural_tag,
     uses_model_tool_structural_tag,
@@ -29,6 +30,7 @@ __all__ = [
     "PythonicToolParser", "DeepSeekV3ToolParser", 
     "KimiK2ToolParser", "KimiK3ToolParser", "DeepSeekV31ToolParser",
     "DeepSeekV32ToolParser", "DeepSeekV4ToolParser", "Glm47MoeToolParser",
+    "Qwen35ToolParser",
     "build_model_tool_structural_tag",
     "uses_model_tool_structural_tag",
 ]

@@ -1,0 +1,12 @@
+{
+  "spec_dir": "spec/main/no-tapd-qwen35-tool-call-parser-20260918/",
+  "produced_by_commit": "40a089df",
+  "produced_at": "2026-09-18T19:54:12+08:00",
+  "unit_test_targets": [
+    "python/tests/tool_parsers/test_qwen35_tool_parser.py"
+  ],
+  "integration_test_requested": true,
+  "retry_count": 0,
+  "max_retries": 3,
+  "prior_failure_summary": null
+}

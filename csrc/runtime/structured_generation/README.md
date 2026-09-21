@@ -82,6 +82,7 @@ JSON 解析。
 | `deepseek_v31` | `deepseek_v3_1` |
 | `deepseek_v32` | `deepseek_v3_2` |
 | `deepseek_v4` | `deepseek_v4` |
+| `qwen35` | `qwen_3_5` |
 | `kimi_k2` | `kimi` |
 | `kimi_k3` | local `kimi_k3` XTML builder |
 | `glm47` | `glm_4_7` |
