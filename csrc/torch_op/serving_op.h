@@ -6,6 +6,7 @@
 #include <torch/script.h>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "configure/environment.h"
 #include "supervisor/inference_supervisor.h"
@@ -25,7 +26,7 @@ class ServingOp : public torch::jit::CustomClassHolder {
   void InitIpc();
 
   // Initialize the serving server.
-  void InitServing(int think_end_token_id = -1);
+  void InitServing(const std::vector<int>& think_end_token_ids);
 
   // Start the serving executor, never return.
   void StartExecutor();

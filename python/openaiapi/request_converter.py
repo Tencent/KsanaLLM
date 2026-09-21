@@ -542,7 +542,7 @@ class RequestConverter:
 
         # 处理KsanaLLM特定的扩展参数
         extended_params = [
-            'structured_output_regex', 'model_type', 'use_chat_template',
+            'structured_output_regex', 'structural_tag', 'model_type', 'use_chat_template',
             'encoder_no_repeat_ngram_size', 'decoder_no_repeat_ngram_size',
             'stop_strings', 'allowed_token_ids'
         ]
@@ -551,7 +551,7 @@ class RequestConverter:
             if hasattr(request, param):
                 value = getattr(request, param)
                 if value is not None:
-                    if param in ['stop_strings', 'allowed_token_ids']:
+                    if param in ['stop_strings', 'allowed_token_ids', 'structural_tag']:
                         ksana_request["sampling_config"][param] = value
                     else:
                         ksana_request[param] = value
@@ -582,6 +582,7 @@ class RequestConverter:
             
             'logprobs': ('sampling_config', 'logprobs'),
             'structured_output_regex': (None, 'structured_output_regex'),
+            'structural_tag': ('sampling_config', 'structural_tag'),
             
             'model_type': (None, 'model_type'),
             'use_chat_template': (None, 'use_chat_template'),

@@ -1,0 +1,19 @@
+{
+  "spec_dir": "spec/main/TAPD-1070131059137322509-kimi-k3-parser-structural-tag/",
+  "produced_by_commit": "4d12e4bc7f0de4a782c1000f785aafeee00c610d",
+  "produced_at": "2026-08-25T14:32:47+08:00",
+  "unit_test_targets": [
+    "PYTHONPATH=python pytest -q $(rg --files python/tests | rg 'test_kimi_k3|test_xgrammar_request_converter' | sort)",
+    "build/bin/utils_test --gtest_color=no --gtest_filter=RequestTest.StructuredOutputConstraintsAreMutuallyExclusive:RequestTest.CrossNodeReqIdCtorStructuredConstraintTypes",
+    "build/bin/grammar_test --gtest_color=no",
+    "build/bin/xgrammar_generator_test --gtest_color=no",
+    "build/bin/generation_controller_test --gtest_color=no",
+    "build/bin/schedule_output_test --gtest_color=no",
+    "build/bin/pd_v2_wire_test --gtest_color=no",
+    "build/bin/pd_v2_decode_hook_test --gtest_color=no"
+  ],
+  "integration_test_requested": false,
+  "retry_count": 0,
+  "max_retries": 3,
+  "prior_failure_summary": null
+}

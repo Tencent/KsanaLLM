@@ -4,6 +4,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "configure/environment.h"
 #include "executor/inference_executor.h"
@@ -24,7 +25,7 @@ class InferenceSupervisor {
   Status InitIpc();
 
   // Initialize the inference service.
-  Status InitService(const EndpointConfig& endpoint_config, int think_end_token_id = -1);
+  Status InitService(const EndpointConfig& endpoint_config, const std::vector<int>& think_end_token_ids);
 
   // Initialize the inference excutor.
   Status InitExecutor();

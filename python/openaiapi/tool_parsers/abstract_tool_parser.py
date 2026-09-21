@@ -30,8 +30,8 @@ class ToolParser:
     derived classes.
     """
 
-    # XGrammar v0.2.5 model-format key. Parsers opt in only when their output
-    # syntax exactly matches one of XGrammar's native structural-tag builders.
+    # Structural-tag builder key. Parsers opt in only when their output syntax
+    # exactly matches an upstream XGrammar builder or a locally owned builder.
     # See csrc/runtime/structured_generation/README.md before adding a mapping.
     structural_tag_model: Optional[str] = None
 

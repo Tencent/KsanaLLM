@@ -46,7 +46,7 @@ class StructuredGeneratorFactory {
 
   void RegisterCreator(StructuredConstraintType constraint_type, std::unique_ptr<GeneratorCreator> creator);
 
-  // Set vocab info (including think_end_token_id for reasoning mode)
+  // Set vocab info (including think_end_token_ids for reasoning mode)
   void SetVocabInfo(const VocabInfo& vocab_info) { vocab_info_ = vocab_info; }
 
   // Get vocab info
@@ -56,12 +56,12 @@ class StructuredGeneratorFactory {
   void InitializeRegistry();
 
   // Check if reasoning mode is enabled
-  bool IsReasoningModeEnabled() const { return vocab_info_.think_end_token_id >= 0; }
+  bool IsReasoningModeEnabled() const { return !vocab_info_.think_end_token_ids.empty(); }
 
   std::unordered_map<StructuredConstraintType, std::unique_ptr<GeneratorCreator>> creator_registry_;
   std::mutex registry_mutex_;
 
-  // Vocab info (including think_end_token_id for reasoning mode)
+  // Vocab info (including think_end_token_ids for reasoning mode)
   VocabInfo vocab_info_;
 };
 

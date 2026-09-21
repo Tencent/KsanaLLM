@@ -403,15 +403,15 @@ Status InferenceEngine::Initialize() {
                          << ", using defaults";
       }
 
-      // Get think_end_token_id from Environment (set by InitService earlier)
-      vocab_info.think_end_token_id = env_->GetThinkEndTokenId();
+      // Get think_end_token_ids from Environment (set by InitService earlier)
+      vocab_info.think_end_token_ids = env_->GetThinkEndTokenIds();
 
       env_->SetVocabInfo(vocab_info);
       KLLM_LOG_INFO << "Vocab info stored in Environment, vocab_size: " << vocab_info.vocab_size
                     << ", stop_token_ids size: " << vocab_info.stop_token_ids.size()
                     << ", vocab_type: " << vocab_info.vocab_type
                     << ", add_prefix_space: " << vocab_info.add_prefix_space
-                    << ", think_end_token_id: " << vocab_info.think_end_token_id;
+                    << ", think_end_token_ids size: " << vocab_info.think_end_token_ids.size();
     } else {
       KLLM_LOG_WARNING << "Failed to get vocab info: " << vocab_status.GetMessage();
     }
@@ -662,7 +662,7 @@ Status InferenceEngine::Initialize() {
     KLLM_LOG_WARNING << "Failed to get vocab info for executor: " << vocab_status.GetMessage();
   } else {
     KLLM_LOG_INFO << "Passing vocab info to executor, vocab_size: " << vocab_info.vocab_size
-                  << ", think_end_token_id: " << vocab_info.think_end_token_id;
+                  << ", think_end_token_ids size: " << vocab_info.think_end_token_ids.size();
   }
   STATUS_CHECK_RETURN(model_driver_->CreateExecutorRuntime(vocab_info));
 

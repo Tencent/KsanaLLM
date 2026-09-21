@@ -46,7 +46,7 @@ class ArcHunyuanVideoV11ReasoningParser(ReasoningParser):
 
         # Markers are plain text, no token IDs
         self.think_start_token_id = None
-        self.think_end_token_id = None
+        self.think_end_token_ids = None
 
     def is_reasoning_end(self, input_ids: list[int]) -> bool:
         # Multi-token markers, not detectable by single token ID

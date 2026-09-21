@@ -29,6 +29,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from openaiapi.request_converter import RequestConverter
 from openaiapi.encoding_dsv32 import encode_messages
 from openaiapi import encoding_dsv4
+from openaiapi.encoding_kimi_k3 import (
+    apply_kimi_k3_chat_template,
+)
 from openaiapi.tool_parsers import ToolParser
 from openaiapi.utils import is_multimodal_messages
 
@@ -164,6 +167,7 @@ class KsanaOpenAIServing:
         self.use_deepseek_v4_encoding = False
         # Default use dsv4_0731_reasoning_effort
         self.use_dsv4_0731_reasoning_effort = os.environ.get("USE_DSV4_0731_REASONING_EFFORT", "1") != "0"
+        self.use_kimi_k3_encoding = False
 
     def _initialize_tokenizer(self) -> Any:
         """Initialize tokenizer, avoid repeat getting tokenizer"""
@@ -612,17 +616,20 @@ class KsanaOpenAIServing:
 
     def maybe_serialize_tool_calls(self, messages: list[ChatCompletionMessageParam]):
         for i, message in enumerate(messages):
-            if message.get("role") == 'assistant':
-                tool_calls_validator = message.get("tool_calls", ().__iter__())
-                validated_tool_calls = []
-                while True:
-                    try:
-                        tool_call = next(tool_calls_validator)  # type: ignore
-                        validated_tool_calls.append(tool_call)
-                    except StopIteration:
-                        break
-
-                messages[i]["tool_calls"] = validated_tool_calls
+            if message.get("role") != "assistant":
+                continue
+            tool_calls = message.get("tool_calls")
+            if isinstance(tool_calls, list):
+                continue
+            tool_calls_validator = tool_calls if tool_calls is not None else ().__iter__()
+            validated_tool_calls = []
+            while True:
+                try:
+                    tool_call = next(tool_calls_validator)  # type: ignore
+                    validated_tool_calls.append(tool_call)
+                except StopIteration:
+                    break
+            messages[i]["tool_calls"] = validated_tool_calls
 
     async def _preprocess_completion(
         self,
@@ -673,7 +680,8 @@ class KsanaOpenAIServing:
         
         model_config = self.llm_server.engine_args
 
-        # Multimodal request: let plugin handle messages directly
+        # Multimodal requests normally bypass chat-template processing. Some
+        # protocols still own direct token-ID rendering for multimodal input.
         if is_multimodal_messages(messages):
             # Check if model supports multimodal by verifying plugin is loaded
             has_multimodal_plugin = (
@@ -715,6 +723,30 @@ class KsanaOpenAIServing:
                     msg["content"] = ""
 
             mm_data_future = None
+        elif self.use_kimi_k3_encoding:
+            self.maybe_serialize_tool_calls(messages)
+            conversation = [dict(message) for message in messages]
+            for i, msg in enumerate(conversation):
+                if isinstance(msg.get("content"), list):
+                    text_parts = []
+                    for chunk in msg["content"]:
+                        if not isinstance(chunk, dict):
+                            continue
+                        part_type = chunk.get("type")
+                        if part_type == "text":
+                            text_parts.append(chunk.get("text", ""))
+                        else:
+                            raise ValueError(
+                                "Kimi-K3 OpenAI chat currently supports text input only; "
+                                f"got {part_type!r}"
+                            )
+                    conversation[i]["content"] = (
+                        "\n".join(part for part in text_parts if part)
+                    )
+            for msg in conversation:
+                if msg.get("content") is None:
+                    msg["content"] = ""
+            mm_data_future = None
         else:
             resolved_content_format = resolve_chat_template_content_format(
                 chat_template,
@@ -750,7 +782,21 @@ class KsanaOpenAIServing:
 
         request_prompt: Union[str, list[int]]
 
-        if isinstance(tokenizer, MistralTokenizer):
+        if self.use_kimi_k3_encoding:
+            request.skip_special_tokens = False
+            request.spaces_between_special_tokens = False
+            request_prompt = apply_kimi_k3_chat_template(
+                tokenizer,
+                conversation,
+                tools=tool_dicts,
+                tool_choice=request.tool_choice,
+                response_format=request.response_format,
+                reasoning_effort=request.reasoning_effort,
+                chat_template_kwargs=chat_template_kwargs,
+                add_generation_prompt=add_generation_prompt,
+                continue_final_message=continue_final_message,
+            )
+        elif isinstance(tokenizer, MistralTokenizer):
             request_prompt = apply_mistral_chat_template(
                 tokenizer,
                 messages=messages,
@@ -857,9 +903,8 @@ class KsanaOpenAIServing:
             from utilize.utils import is_list_of
             assert is_list_of(request_prompt, int), (
                 "Prompt has to be either a string or a list of token ids")
-            prompt_inputs = TextTokensPrompt(
-                prompt=tokenizer.decode(request_prompt),
-                prompt_token_ids=request_prompt)
+            prompt_inputs = self._normalize_prompt_tokens_to_input(
+                request, tokenizer, request_prompt, truncate_prompt_tokens)
 
         # create engine prompts
         engine_prompt = {

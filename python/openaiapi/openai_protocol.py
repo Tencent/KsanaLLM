@@ -94,6 +94,7 @@ class OpenAIRequestModel(OpenAIBaseModel):
     decoder_no_repeat_ngram_size: Optional[int] = None
     stop_strings: Optional[List[str]] = None
     structured_output_regex: Optional[str] = None
+    structural_tag: Optional[str] = None
     structured_outputs: Optional[StructuredOutputsParams] = None
     model_type: Optional[str] = None
     use_chat_template: Optional[bool] = None
@@ -286,6 +287,7 @@ class ChatCompletionRequest(OpenAIRequestModel):
         Literal["required"],
         ChatCompletionNamedToolChoiceParam,
     ]] = "none"
+    parallel_tool_calls: Optional[bool] = True
 
     top_k: Optional[int] = None
     min_p: Optional[float] = None

@@ -78,6 +78,12 @@ def walk_formats(value):
     ],
 )
 def test_structured_outputs_are_forwarded(structured_outputs, config_key, expected):
+    """【测试场景】：自定义结构化输出 `structured_outputs` 参数（json, regex, grammar）透传。
+
+    【背景与目的】：
+    验证客户端在请求中指定 `structured_outputs` 字段时，转换器将其正确映射为底层
+    `sampling_config` 的对应参数，并开启 `enable_structured_output = True`。
+    """
     converted = RequestConverter().convert_chat_completion(
         make_request(structured_outputs=structured_outputs)
     )
@@ -88,6 +94,12 @@ def test_structured_outputs_are_forwarded(structured_outputs, config_key, expect
 
 
 def test_native_structural_tag_response_format_is_forwarded():
+    """【测试场景】：原生 structural_tag 响应格式直接透传。
+
+    【背景与目的】：
+    当请求的 `response_format` 包含标准 `structural_tag` 格式字典时，
+    验证转换器将其原样 JSON 序列化并写入 `sampling_config["structural_tag"]`。
+    """
     response_format = {
         "type": "structural_tag",
         "format": {"type": "const_string", "value": "ok"},
@@ -101,6 +113,12 @@ def test_native_structural_tag_response_format_is_forwarded():
 
 
 def test_legacy_structural_tag_response_format_is_normalized():
+    """【测试场景】：旧版结构化标签格式 (Legacy Structural Tag) 自动归一化。
+
+    【背景与目的】：
+    兼容旧版本格式（使用 structures 和 triggers 列表声明）。
+    验证转换器能够将其自动归一化为新版基于 `triggered_tags` 的树形结构。
+    """
     converted = RequestConverter().convert_chat_completion(
         make_request(
             response_format={
@@ -126,12 +144,23 @@ def test_legacy_structural_tag_response_format_is_normalized():
 
 
 def test_structured_outputs_reject_multiple_constraints():
+    """【测试场景】：`structured_outputs` 同时指定多种互斥约束（如同时指定 regex 与 grammar）。
+
+    【背景与目的】：
+    结构化输出一次只允许指定一种约束形式。验证当同时传递多种约束时抛出 `ValidationError` 拒绝。
+    """
     with pytest.raises(ValidationError):
         StructuredOutputsParams(regex="[0-9]+", grammar="root ::= [0-9]+")
 
 
 @pytest.mark.parametrize("strict", [True, False])
 def test_response_format_strict_remains_protocol_metadata(strict):
+    """【测试场景】：`response_format.json_schema.strict` 布尔标志保留与 schema 透传。
+
+    【背景与目的】：
+    验证 strict 标志作为上层协议元数据被正确保存在请求对象中，
+    而底层的 `json_schema` 采样配置则准确提取内层的 JSON Schema 字典。
+    """
     request = make_request(response_format={
         "type": "json_schema",
         "json_schema": {
@@ -147,6 +176,11 @@ def test_response_format_strict_remains_protocol_metadata(strict):
 
 
 def test_openai_strict_fields_default_to_false():
+    """【测试场景】：OpenAI `strict` 字段的默认值自检。
+
+    【背景与目的】：
+    在 `json_schema` 和 `tools[i].function` 中未显式指定 `strict` 时，验证其默认值为 False。
+    """
     request = make_request(
         response_format={
             "type": "json_schema",
@@ -169,6 +203,11 @@ def test_openai_strict_fields_default_to_false():
 
 
 def test_legacy_structured_output_regex_is_forwarded():
+    """【测试场景】：旧版顶层 `structured_output_regex` 参数向 sampling_config 透传。
+
+    【背景与目的】：
+    验证向后兼容字段 `structured_output_regex` 被正确转换为 `sampling_config["regex"]`。
+    """
     converted = RequestConverter().convert_chat_completion(
         make_request(structured_output_regex="[a-z]+")
     )
@@ -179,6 +218,11 @@ def test_legacy_structured_output_regex_is_forwarded():
 
 
 def test_completion_structured_outputs_are_forwarded():
+    """【测试场景】：文本补全接口 (CompletionRequest) 结构化输出参数透传。
+
+    【背景与目的】：
+    验证不仅仅是 ChatCompletion，纯文本补全请求中的 `structured_outputs` 同样能被正确解析与透传。
+    """
     converted = RequestConverter().convert_completion(
         CompletionRequest(prompt="hello", structured_outputs={"regex": "[a-z]+"})
     )
@@ -204,6 +248,13 @@ def test_completion_structured_outputs_are_forwarded():
 def test_strict_auto_uses_xgrammar_model_structural_tag(
     tool_parser, expected_trigger
 ):
+    """【测试场景】：各模型在 `strict=True` 且 `tool_choice="auto"` 下自动构建 XGrammar structural_tag。
+
+    【背景与目的】：
+    覆盖所有主流模型工具解析器。验证在开启 auto 工具选择且工具声明为 strict 时，
+    转换器自动为模型输出生成包含触发标签（如 DeepSeek、Kimi、GLM、Llama 对应标签）
+    和 JSON Schema 参数约束的 structural_tag 文法配置。
+    """
     converted = strict_converter(tool_parser).convert_chat_completion(
         make_request(tools=make_tools(strict=True), tool_choice="auto")
     )
@@ -224,6 +275,12 @@ def test_strict_auto_uses_xgrammar_model_structural_tag(
 
 @pytest.mark.parametrize("tool_choice", ["auto", None])
 def test_auto_without_strict_keeps_generation_unconstrained(tool_choice):
+    """【测试场景】：Non-strict 工具在 auto 模式下不添加结构化生成约束。
+
+    【背景与目的】：
+    当 `tool_choice="auto"` 且 tools 未声明 `strict=True` 时，模型拥有自由生成的灵活性。
+    验证此时不会生成 `structural_tag` 或 `json_schema`，`enable_structured_output` 保持关闭。
+    """
     converted = strict_converter("deepseek_v3").convert_chat_completion(
         make_request(tools=make_tools(strict=False), tool_choice=tool_choice)
     )
@@ -235,6 +292,11 @@ def test_auto_without_strict_keeps_generation_unconstrained(tool_choice):
 
 
 def test_implicit_auto_with_strict_uses_model_structural_tag():
+    """【测试场景】：隐式 auto（省略 tool_choice）且包含 strict 工具时启用 structural_tag。
+
+    【背景与目的】：
+    验证省略 tool_choice 时协议自动归一化为 auto，并在存在 strict 工具时正确激活文法引导。
+    """
     request = make_request(tools=make_tools(strict=True))
     assert request.tool_choice == "auto"
 
@@ -247,6 +309,12 @@ def test_implicit_auto_with_strict_uses_model_structural_tag():
     "type": "function", "function": {"name": "get_weather"}
 }])
 def test_forced_choice_uses_native_protocol_even_without_strict(tool_choice):
+    """【测试场景】：强制工具选择（required 或 named）即使 non-strict 也启用模型原生协议文法引导。
+
+    【背景与目的】：
+    当指定必须调用工具时，即使工具未声明 strict，也需要引导模型输出协议起始控制标签。
+    验证生成 `structural_tag` 且包含模型协议标签（如 `<｜tool▁calls▁begin｜>`）。
+    """
     converted = strict_converter("deepseek_v3").convert_chat_completion(
         make_request(tools=make_tools(strict=False), tool_choice=tool_choice)
     )
@@ -258,6 +326,11 @@ def test_forced_choice_uses_native_protocol_even_without_strict(tool_choice):
 
 
 def test_non_strict_tool_is_schema_unconstrained_inside_active_tag():
+    """【测试场景】：混用 strict 与 non-strict 工具时的参数模式隔离。
+
+    【背景与目的】：
+    验证 strict 工具受完整参数 Schema 校验，而同一文法树中的 non-strict 工具在 schema 位置为 True（任意参数）。
+    """
     tools = make_tools(strict=True) + [{
         "type": "function",
         "function": {
@@ -285,6 +358,11 @@ def test_non_strict_tool_is_schema_unconstrained_inside_active_tag():
 
 
 def test_reasoning_mode_is_composed_by_xgrammar_model_api():
+    """【测试场景】：推理思考模式 (`thinking: True`) 与工具调用文法序列复合。
+
+    【背景与目的】：
+    当同时启用思考与工具时，文法顶层构建为 sequence 序列，前置引导闭合思考（`</think>`），后置引导工具通道。
+    """
     converted = strict_converter(
         "deepseek_v3", reasoning_parser="deepseek_v3"
     ).convert_chat_completion(
@@ -300,7 +378,174 @@ def test_reasoning_mode_is_composed_by_xgrammar_model_api():
     assert "</think>" in converted["sampling_config"]["structural_tag"]
 
 
+def test_kimi_k3_strict_auto_uses_local_structural_tag(monkeypatch):
+    """【测试场景】：Kimi-K3 在本地降级实现下的 strict auto 文法构建。
+
+    【背景与目的】：
+    验证在未接入全局 xgrammar 模型工厂时，本地针对 Kimi-K3 的结构化文法构建逻辑能够正确生效，
+    生成包含 `<|open|>tools<|sep|>` 与 `<|close|>think<|sep|>` 的触发式文法。
+    """
+    monkeypatch.setattr(
+        "openaiapi.tool_parsers.structural_tag.get_model_structural_tag",
+        None,
+    )
+    converted = strict_converter(
+        "kimi_k3", reasoning_parser="kimi_k3"
+    ).convert_chat_completion(
+        make_request(tools=make_tools(strict=True), tool_choice="auto")
+    )
+
+    sampling_config = converted["sampling_config"]
+    payload = json.loads(sampling_config["structural_tag"])
+    formats = list(walk_formats(payload))
+
+    assert sampling_config["enable_structured_output"] is True
+    assert "json_schema" not in sampling_config
+    assert payload["format"]["type"] == "sequence"
+    assert any(item.get("type") == "triggered_tags" for item in formats)
+    assert any(item.get("type") == "json_schema" for item in formats)
+    assert "<|open|>tools<|sep|>" in sampling_config["structural_tag"]
+    assert "<|close|>think<|sep|>" in sampling_config["structural_tag"]
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "strict", "expect_structural_tag"),
+    [
+        pytest.param("none", True, False, id="none-strict"),
+        pytest.param("auto", False, False, id="auto-non-strict"),
+        pytest.param("omitted", False, False, id="omitted-non-strict"),
+        pytest.param("auto", True, True, id="auto-strict"),
+        pytest.param("omitted", True, True, id="omitted-strict"),
+    ],
+)
+def test_kimi_k3_tool_choice_constraint_matrix(
+    tool_choice, strict, expect_structural_tag
+):
+    """【测试场景】：Kimi-K3 在各 tool_choice 策略与 strict 标志交叉矩阵下的约束启用判定。
+
+    【背景与目的】：
+    验证：
+    1. tool_choice="none" 绝不启用 structural_tag；
+    2. auto/omitted 仅当 strict=True 时激活 structural_tag。
+    """
+    request_kwargs = {"tools": make_tools(strict=strict)}
+    if tool_choice != "omitted":
+        request_kwargs["tool_choice"] = tool_choice
+    request = make_request(**request_kwargs)
+
+    if tool_choice == "omitted":
+        assert request.tool_choice == "auto"
+
+    converted = strict_converter("kimi_k3").convert_chat_completion(request)
+    sampling_config = converted["sampling_config"]
+
+    assert ("structural_tag" in sampling_config) is expect_structural_tag
+    assert "json_schema" not in sampling_config
+    assert (
+        sampling_config.get("enable_structured_output", False)
+        is expect_structural_tag
+    )
+
+
+def test_kimi_k3_required_uses_native_xtml_without_strict():
+    """【测试场景】：Kimi-K3 在 `tool_choice="required"` 下即使 `strict=False` 也生成原生 XTML 引导。
+
+    【背景与目的】：
+    强制要求调用工具时，文法引导器必须生成 Kimi-K3 的 `<|open|>tools<|sep|>` 标签序列与工具分支。
+    """
+    converted = strict_converter("kimi_k3").convert_chat_completion(
+        make_request(tools=make_tools(strict=False), tool_choice="required")
+    )
+
+    sampling_config = converted["sampling_config"]
+    payload = json.loads(sampling_config["structural_tag"])
+
+    assert "json_schema" not in sampling_config
+    assert payload["type"] == "structural_tag"
+    assert "<|open|>tools<|sep|>" in sampling_config["structural_tag"]
+    assert 'tool=\\"get_weather\\"' in sampling_config["structural_tag"]
+
+
+def test_kimi_k3_named_choice_filters_unselected_tools():
+    """【测试场景】：Kimi-K3 指定命名工具 (Named Tool Choice) 过滤未选工具。
+
+    【背景与目的】：
+    候选包含 get_weather 与 search，指定调用 search。
+    验证生成的 structural_tag 中只包含 search 工具分支，彻底排除 get_weather。
+    """
+    tools = make_tools(strict=False) + [{
+        "type": "function",
+        "function": {
+            "name": "search",
+            "strict": False,
+            "parameters": {"type": "object"},
+        },
+    }]
+    converted = strict_converter("kimi_k3").convert_chat_completion(
+        make_request(
+            tools=tools,
+            tool_choice={
+                "type": "function",
+                "function": {"name": "search"},
+            },
+        )
+    )
+
+    structural_tag = converted["sampling_config"]["structural_tag"]
+
+    assert 'tool=\\"search\\"' in structural_tag
+    assert 'tool=\\"get_weather\\"' not in structural_tag
+
+
+def test_kimi_k3_auto_keeps_non_strict_tool_schema_unconstrained():
+    """【测试场景】：Kimi-K3 在 auto 模式下保持 non-strict 工具的参数自由生成。
+
+    【背景与目的】：
+    请求同时包含 strict 的 get_weather 与 non-strict 的 search。
+    验证文法树中 get_weather 的参数体为受限 sequence，而 search 的参数体为无约束的 any_text。
+    """
+    tools = make_tools(strict=True) + [{
+        "type": "function",
+        "function": {
+            "name": "search",
+            "strict": False,
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
+    }]
+    converted = strict_converter("kimi_k3").convert_chat_completion(
+        make_request(tools=tools, tool_choice="auto")
+    )
+    payload = json.loads(converted["sampling_config"]["structural_tag"])
+    calls = {
+        item["begin"]: item
+        for item in walk_formats(payload)
+        if item.get("type") == "tag"
+        and isinstance(item.get("begin"), str)
+        and item["begin"].startswith("<|open|>call")
+    }
+    strict_body = next(
+        call for begin, call in calls.items() if 'tool="get_weather"' in begin
+    )["content"]["elements"][2]
+    non_strict_body = next(
+        call for begin, call in calls.items() if 'tool="search"' in begin
+    )["content"]["elements"][2]
+
+    assert strict_body["type"] == "sequence"
+    assert non_strict_body["type"] == "any_text"
+
+
 def test_parser_without_xgrammar_model_uses_legacy_required_json():
+    """【测试场景】：无专属模型文法支持的解析器 (如 hermes) 回退至通用 JSON Schema 约束。
+
+    【背景与目的】：
+    对于不支持模型定制 structural_tag 的解析器，当设置 `tool_choice="required"` 时，
+    验证转换器平稳回退到传统 `json_schema` 数组约束模式。
+    """
     converted = strict_converter("hermes").convert_chat_completion(
         make_request(tools=make_tools(strict=True), tool_choice="required")
     )
@@ -368,6 +613,12 @@ def test_parser_without_xgrammar_model_uses_legacy_required_json():
 def test_xgrammar_protocol_is_accepted_by_model_tool_parser(
     monkeypatch, tool_parser, model_output
 ):
+    """【测试场景】：XGrammar 生成的模型原生协议输出被各 ToolParser 准确解析。
+
+    【背景与目的】：
+    验证由 XGrammar 引导生成的数据（涵盖 DeepSeek v3/v3.1/v3.2/v4, Kimi-K2, GLM-4.7, Llama 等）
+    能够被对应的工具解析器无损解析出函数名 `get_weather` 和相应 JSON 参数。
+    """
     parser_cls = ToolParserManager.get_tool_parser(tool_parser)
     for attribute in (
         "tool_calls_start_token_id",
@@ -398,6 +649,12 @@ def test_xgrammar_protocol_is_accepted_by_model_tool_parser(
 ])
 def test_forced_choice_with_structural_tag_model_is_detected(
         tool_choice, monkeypatch):
+    """【测试场景】：强制选择工具模式被正确识别为激活 structural_tag。
+
+    【背景与目的】：
+    验证在 ServingChat 的 `_uses_model_structural_tag` 判定中，
+    `required` 或指名特定函数的 tool_choice 均被判定为 True。
+    """
     monkeypatch.setattr(
         "openaiapi.tool_parsers.structural_tag.get_model_structural_tag",
         object(),
@@ -412,6 +669,14 @@ def test_forced_choice_with_structural_tag_model_is_detected(
 
 def test_structural_tag_eligibility_for_auto_and_unsupported_parsers(
         monkeypatch):
+    """【测试场景】：解析器能力与 strict 标志对 structural_tag 适用性的判定。
+
+    【背景与目的】：
+    验证：
+    1. 不支持 structural_tag 的解析器（如 hermes）即使 required 也返回 False；
+    2. 支持的解析器在 `strict=False` 的 auto 请求下返回 False；
+    3. 支持的解析器在 `strict=True` 的 auto 请求下返回 True。
+    """
     monkeypatch.setattr(
         "openaiapi.tool_parsers.structural_tag.get_model_structural_tag",
         object(),
@@ -441,6 +706,12 @@ def test_structural_tag_eligibility_for_auto_and_unsupported_parsers(
 def test_native_protocol_tokens_are_preserved_for_forced_choices(
     monkeypatch, tool_parser
 ):
+    """【测试场景】：强制选择工具时，请求中的特殊协议 token 不被过滤 (`skip_special_tokens=False`)。
+
+    【背景与目的】：
+    当启用结构化文法生成时，模型必须保留协议特殊 token（如 tool_calls 起始标签），
+    验证 `adjust_request` 自动将 `skip_special_tokens` 重置为 False。
+    """
     monkeypatch.setattr(
         "openaiapi.tool_parsers.structural_tag.get_model_structural_tag",
         object(),
@@ -462,6 +733,11 @@ def test_native_protocol_tokens_are_preserved_for_forced_choices(
 @pytest.mark.parametrize("tool_parser", ["deepseek_v3", "deepseek_v31"])
 def test_native_protocol_tokens_remain_filtered_without_structural_tag(
         monkeypatch, tool_parser):
+    """【测试场景】：未启用 structural_tag 的 non-strict auto 模式下保留原生 `skip_special_tokens=True`。
+
+    【背景与目的】：
+    未受结构化标签引导时，验证 `adjust_request` 不擅自修改客户端的 `skip_special_tokens` 设置。
+    """
     parser_cls = ToolParserManager.get_tool_parser(tool_parser)
     for attribute in ("tool_calls_start_token_id", "tool_calls_end_token_id"):
         monkeypatch.setattr(parser_cls, attribute, 1)
@@ -480,6 +756,12 @@ def test_native_protocol_tokens_remain_filtered_without_structural_tag(
 @pytest.mark.parametrize("tool_parser", ["deepseek_v3", "deepseek_v31"])
 def test_native_protocol_tokens_are_preserved_for_strict_auto(
         monkeypatch, tool_parser):
+    """【测试场景】：strict auto 模式下启用 structural_tag，保留特殊协议 token。
+
+    【背景与目的】：
+    验证在 strict 工具开启时，`adjust_request` 能够检测到 structural_tag 生效，
+    从而将 `skip_special_tokens` 设为 False 确保协议标签能够被解析器捕获。
+    """
     monkeypatch.setattr(
         "openaiapi.tool_parsers.structural_tag.get_model_structural_tag",
         object(),
@@ -513,7 +795,7 @@ def make_eos_test_serving(
     serving.response_role = "assistant"
     serving.config = SimpleNamespace(enable_auto_tool_choice=True)
     serving.tokenizer = SimpleNamespace(
-        decode=lambda _token_ids, skip_special_tokens: decoded_text)
+        decode=lambda _token_ids, skip_special_tokens=False, **_kwargs: decoded_text)
     serving._uses_model_structural_tag = lambda _request: uses_structural_tag
     return serving, parser_cls
 
@@ -521,9 +803,16 @@ def make_eos_test_serving(
 @pytest.mark.asyncio
 async def test_deepseek_v4_non_streaming_response_splits_reasoning_content(
         monkeypatch):
+    """【测试场景】：DeepSeek-V4 非流式完整响应中 reasoning_content 与 content 的切分。
+
+    【背景与目的】：
+    验证服务层 generator 调用 `reasoning_parser` 处理模型解码文本后，
+    能将思考正文赋值给 `message.reasoning_content`，最终回答赋值给 `message.content`，
+    且 content 中不残留 `</think>` 标签。
+    """
     parser_cls = ReasoningParserManager.get_reasoning_parser("deepseek_v4")
     monkeypatch.setattr(parser_cls, "think_start_token_id", 1)
-    monkeypatch.setattr(parser_cls, "think_end_token_id", 2)
+    monkeypatch.setattr(parser_cls, "think_end_token_ids", [2])
 
     serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
     serving.tool_parser = None
@@ -535,7 +824,7 @@ async def test_deepseek_v4_non_streaming_response_splits_reasoning_content(
         reasoning_parser="deepseek_v4",
     )
     serving.tokenizer = SimpleNamespace(
-        decode=lambda _token_ids, skip_special_tokens:
+        decode=lambda _token_ids, skip_special_tokens=False, **_kwargs:
             "reasoning text</think>final answer"
     )
     serving._uses_model_structural_tag = lambda _request: False
@@ -573,6 +862,12 @@ async def test_deepseek_v4_non_streaming_response_splits_reasoning_content(
 @pytest.mark.parametrize("uses_structural_tag", [True, False])
 async def test_full_response_eos_is_scoped_to_structural_tag(
         monkeypatch, tool_parser, uses_structural_tag):
+    """【测试场景】：完整非流式响应中结尾 EOS 标签的裁剪（仅在 structural_tag 启用时剥离末尾 EOS）。
+
+    【背景与目的】：
+    验证当开启 structural_tag 时，由于 `skip_special_tokens=False`，服务端在完成生成时会剥离末尾的
+    `<｜end▁of▁sentence｜>`，而中间出现的 EOS（如果有）不被误伤。
+    """
     eos_token = "<｜end▁of▁sentence｜>"
     decoded_text = f"before{eos_token}after{eos_token}"
     serving, parser_cls = make_eos_test_serving(
@@ -649,6 +944,11 @@ async def test_full_response_eos_is_filtered_for_auto_tool_choice(
 @pytest.mark.parametrize("tool_parser", ["deepseek_v3", "deepseek_v31"])
 async def test_structural_tag_streaming_does_not_emit_trailing_eos(
         monkeypatch, tool_parser):
+    """【测试场景】：流式输出在开启 structural_tag 时不向客户端输出末尾 EOS 标签。
+
+    【背景与目的】：
+    验证流式分块传输时，末尾追加的 `<｜end▁of▁sentence｜>` 会被流式过滤机制正确拦截，客户端只收到纯文本。
+    """
     eos_token = "<｜end▁of▁sentence｜>"
     decoded_text = "plain text" + eos_token
     serving, _ = make_eos_test_serving(
@@ -708,6 +1008,13 @@ async def test_structural_tag_streaming_does_not_emit_trailing_eos(
 )
 def test_structural_tag_streaming_accepts_split_markers_without_token_ids(
         monkeypatch, tool_parser, model_output):
+    """【测试场景】：流式逐字符输入包含被拆分的控制标签，即使没有 token_id 辅助也能准确解析工具调用。
+
+    【背景与目的】：
+    极端压力测试：流式输入被逐字符拆分传入（如 `<`、`｜`、`t` 等）。
+    验证在开启 `model_structural_tag_enabled` 时，解析器状态机即使纯依靠文本匹配，
+    也能缓冲前缀、识别工具名并在结束时拼合出完整的 JSON 参数。
+    """
     parser_cls = ToolParserManager.get_tool_parser(tool_parser)
     for attribute in (
         "tool_calls_start_token_id",
@@ -762,6 +1069,12 @@ def test_structural_tag_streaming_accepts_split_markers_without_token_ids(
 
 
 def test_structural_tag_streaming_flushes_unmatched_marker_prefix(monkeypatch):
+    """【测试场景】：流式生成中疑似控制标签前缀在未匹配成功并结束时被正确 flush 释放。
+
+    【背景与目的】：
+    当模型输出以类似标签开头的内容（如 `plain<`），解析器会暂时暂存 `<`。
+    流式结束调用 `flush_streaming` 时，验证暂存的 `<` 能作为正常文本释放给用户，不发生字符吞吐丢失。
+    """
     parser_cls = ToolParserManager.get_tool_parser("deepseek_v3")
     monkeypatch.setattr(parser_cls, "tool_calls_start_token_id", 999)
     monkeypatch.setattr(parser_cls, "tool_calls_end_token_id", 999)
@@ -784,6 +1097,12 @@ def test_structural_tag_streaming_flushes_unmatched_marker_prefix(monkeypatch):
 
 
 def test_structural_tag_end_marker_search_advances_incrementally(monkeypatch):
+    """【测试场景】：长文本流式传输时结束标签的增量滑动窗口查找，避免 O(N^2) 性能衰退。
+
+    【背景与目的】：
+    流式传输 4096 字符长文本时，验证内部偏移指针 `_structural_tag_end_search_offset` 能够
+    增量滑动推进，避免每一次 delta 都从头重新扫描整个长字符串。
+    """
     parser_cls = ToolParserManager.get_tool_parser("deepseek_v31")
     monkeypatch.setattr(parser_cls, "tool_calls_start_token_id", 999)
     monkeypatch.setattr(parser_cls, "tool_calls_end_token_id", 999)

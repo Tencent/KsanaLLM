@@ -10,6 +10,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "endpoints/endpoint_factory.h"
 #include "endpoints/streaming/streaming_iterator.h"
@@ -65,8 +66,8 @@ ServingOp::~ServingOp() {
 
 void ServingOp::InitIpc() { inference_supervisor_->InitIpc(); }
 
-void ServingOp::InitServing(int think_end_token_id) {
-  STATUS_CHECK_FAILURE(inference_supervisor_->InitService(endpoint_config_, think_end_token_id));
+void ServingOp::InitServing(const std::vector<int>& think_end_token_ids) {
+  STATUS_CHECK_FAILURE(inference_supervisor_->InitService(endpoint_config_, think_end_token_ids));
 }
 
 void ServingOp::StartExecutor() { STATUS_CHECK_FAILURE(inference_supervisor_->InitExecutor()); }
@@ -285,7 +286,8 @@ PYBIND11_MODULE(libtorch_serving, m) {
            py::arg("is_engine"), py::arg("executor_id"), py::arg("json_model_override_args") = "",
            py::arg("model_perf_config") = "", py::arg("model_perf_output_dir") = "")
       .def("init_ipc", &ksana_llm::ServingOp::InitIpc)
-      .def("init_serving", &ksana_llm::ServingOp::InitServing, py::arg("think_end_token_id") = -1)
+      .def("init_serving", &ksana_llm::ServingOp::InitServing,
+           py::arg("think_end_token_ids") = std::vector<int>{})
       .def("start_executor", &ksana_llm::ServingOp::StartExecutor)
       .def_readwrite("endpoint_config", &ksana_llm::ServingOp::endpoint_config_)
       .def("generate",

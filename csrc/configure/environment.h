@@ -46,8 +46,9 @@ struct VocabInfo {
   int vocab_type = 0;  // 0: RAW, 1: BYTE_FALLBACK, 2: BYTE_LEVEL
   bool add_prefix_space = false;
 
-  // Reasoning configuration
-  int think_end_token_id = -1;  // Token ID that marks the end of reasoning phase
+  // Reasoning configuration: canonical token sequence that ends thinking.
+  // An empty sequence disables the reasoning wrapper.
+  std::vector<int> think_end_token_ids;
 };
 
 // The endpoint type.
@@ -237,14 +238,11 @@ class Environment {
 
   void SetVocabInfo(const VocabInfo &vocab_info) { vocab_info_ = vocab_info; }
 
-  // Set think_end_token_id for reasoning mode
-  void SetThinkEndTokenId(int think_end_token_id) {
-    vocab_info_.think_end_token_id = think_end_token_id;
-    KLLM_LOG_INFO << "Set think_end_token_id to " << think_end_token_id << " in Environment";
+  void SetThinkEndTokenIds(const std::vector<int>& think_end_token_ids) {
+    vocab_info_.think_end_token_ids = think_end_token_ids;
   }
 
-  // Get think_end_token_id
-  int GetThinkEndTokenId() const { return vocab_info_.think_end_token_id; }
+  const std::vector<int>& GetThinkEndTokenIds() const { return vocab_info_.think_end_token_ids; }
 
   // Get vocab size from model config
   size_t GetVocabSize() const;

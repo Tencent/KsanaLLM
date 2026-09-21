@@ -46,32 +46,21 @@ class ArcHunyuanVideoReasoningParser(ReasoningParser):
             # Token IDs stay at class defaults; vocab lookup is skipped.
             return
 
-        # Try to locate single-token IDs; set None if unavailable.
+        # Try to locate single-token IDs; set empty if unavailable.
         self.think_start_token_id = self.vocab.get(self.think_start_token)
-        self.think_end_token_id = self.vocab.get(self.think_end_token)
-        if self.think_start_token_id is None or self.think_end_token_id is None:
+        end_id = self.vocab.get(self.think_end_token)
+        self.think_end_token_ids = None if end_id is None else [end_id]
+        if self.think_start_token_id is None or not self.think_end_token_ids:
             logger.warning(
                 "ArcHunyuanVideo: <think>/</ think> are not single tokens in "
                 "this tokenizer. Falling back to string-based matching."
             )
             self.think_start_token_id = None
-            self.think_end_token_id = None
+            self.think_end_token_ids = None
 
     @cached_property
     def vocab(self) -> dict[str, int]:
         return self.model_tokenizer.get_vocab()
-
-    def is_reasoning_end(self, input_ids: list[int]) -> bool:
-        if self.think_end_token_id is not None:
-            return self.think_end_token_id in input_ids
-        return False
-
-    def extract_content_ids(self, input_ids: list[int]) -> list[int]:
-        if self.think_end_token_id is not None:
-            if self.think_end_token_id not in input_ids[:-1]:
-                return []
-            return input_ids[input_ids.index(self.think_end_token_id) + 1 :]
-        return []
 
     # ------------------------------------------------------------------
     # Non-streaming

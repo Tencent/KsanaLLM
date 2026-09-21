@@ -9,30 +9,21 @@ from typing import Any, Iterable, Optional
 MULTIMODAL_CONTENT_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 
 
-def get_enable_thinking_from_request(
-    request: Any, reasoning_parser: Optional[str]
-) -> bool:
-    """Extract request-level thinking mode for a configured reasoning parser.
-
-    Shared by Structural Tag builders and chat serving so prompt rendering and
-    constrained decoding agree on the same thinking flag.
-
-    Reference:
-    https://github.com/sgl-project/sglang/blob/v0.5.9/python/sglang/srt/entrypoints/openai/serving_chat.py#L1210
-    """
-    if not reasoning_parser:
-        return False
-    kwargs = request.chat_template_kwargs or {}
-    if reasoning_parser in ("deepseek_v3", "deepseek_v4"):
-        # Models that require explicit enable thinking (thinking=True)
-        return kwargs.get("thinking") is True
-    if reasoning_parser == "kimi_k2":
-        # Thinking by default; disable with thinking=False
-        return kwargs.get("thinking") is not False
-    if reasoning_parser in ("qwen3", "glm45"):
-        # Thinking by default; disable with enable_thinking=False
-        return kwargs.get("enable_thinking") is not False
-    return True
+def normalize_kimi_k3_thinking_kwargs(kwargs: dict[str, Any], reasoning_effort=None) -> None:
+    """Normalize the Kimi template options used by encoding and thinking checks."""
+    if reasoning_effort is not None:
+        kwargs["reasoning_effort"] = reasoning_effort
+    enable_thinking = kwargs.pop("enable_thinking", None)
+    if enable_thinking is not None:
+        kwargs.setdefault("thinking", enable_thinking)
+    effort = kwargs.pop("reasoning_effort", None)
+    if effort == "none":
+        kwargs.setdefault("thinking", False)
+    elif effort is not None:
+        kwargs.setdefault("thinking_effort", effort)
+    thinking_effort = kwargs.get("thinking_effort")
+    if thinking_effort is not None and thinking_effort not in ("low", "high", "max"):
+        raise ValueError("Kimi-K3 supports thinking_effort values: low, high, max")
 
 
 def is_multimodal_messages(messages: Iterable[Any]) -> bool:
@@ -70,3 +61,37 @@ def is_multimodal_messages(messages: Iterable[Any]) -> bool:
             continue
 
     return False
+
+
+def get_enable_thinking_from_request(
+    request: Any,
+    reasoning_parser_name: Optional[str] = None,
+) -> bool:
+    """Extract the think flag from request chat_template_kwargs.
+
+    This parameter is only useful for models that support enable_thinking
+    (qwen3, glm45, kimi_k3) or thinking (deepseek_v3, kimi_k2, kimi_k3) flags.
+    """
+    if not reasoning_parser_name:
+        return False
+    chat_template_kwargs = getattr(request, "chat_template_kwargs", None)
+    if reasoning_parser_name in ("deepseek_v3", "deepseek_v4"):
+        return (
+            chat_template_kwargs is not None
+            and chat_template_kwargs.get("thinking") is True
+        )
+    if reasoning_parser_name == "kimi_k2":
+        return (
+            not chat_template_kwargs
+            or chat_template_kwargs.get("thinking") is not False
+        )
+    if reasoning_parser_name == "kimi_k3":
+        kwargs = dict(chat_template_kwargs or {})
+        normalize_kimi_k3_thinking_kwargs(kwargs, getattr(request, "reasoning_effort", None))
+        return kwargs.get("thinking") is not False
+    if reasoning_parser_name in ("qwen3", "glm45"):
+        return (
+            not chat_template_kwargs
+            or chat_template_kwargs.get("enable_thinking") is not False
+        )
+    return True

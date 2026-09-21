@@ -11,6 +11,7 @@ from .deepseekv4_tool_parser import DeepSeekV4ToolParser
 from .hermes_tool_parser import Hermes2ProToolParser
 from .internlm2_tool_parser import Internlm2ToolParser
 from .kimi_k2_tool_parser import KimiK2ToolParser
+from .kimi_k3_tool_parser import KimiK3ToolParser
 from .llama4_pythonic_tool_parser import Llama4PythonicToolParser
 from .llama_tool_parser import Llama3JsonToolParser
 from .mistral_tool_parser import MistralToolParser
@@ -26,7 +27,7 @@ __all__ = [
     "Hermes2ProToolParser", "Internlm2ToolParser", 
     "Llama3JsonToolParser", "Llama4PythonicToolParser",
     "PythonicToolParser", "DeepSeekV3ToolParser", 
-    "KimiK2ToolParser", "DeepSeekV31ToolParser",
+    "KimiK2ToolParser", "KimiK3ToolParser", "DeepSeekV31ToolParser",
     "DeepSeekV32ToolParser", "DeepSeekV4ToolParser", "Glm47MoeToolParser",
     "build_model_tool_structural_tag",
     "uses_model_tool_structural_tag",

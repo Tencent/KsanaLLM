@@ -33,6 +33,7 @@ OpenAI 请求中的 `tools[].function.strict` 在 Python API 层处理，完整�
 ChatCompletionRequest.tools[].function.strict
   -> tool_parsers.structural_tag.build_model_tool_structural_tag()
   -> XGrammar v0.2.5 get_model_structural_tag()
+     or the local Kimi-K3 XTML builder
   -> RequestConverter.sampling_config.structural_tag
   -> SamplingConfig / StructuredGeneratorConfig
   -> GrammarBackendNvidia::CompileStructuralTag()
@@ -82,6 +83,7 @@ JSON 解析。
 | `deepseek_v32` | `deepseek_v3_2` |
 | `deepseek_v4` | `deepseek_v4` |
 | `kimi_k2` | `kimi` |
+| `kimi_k3` | local `kimi_k3` XTML builder |
 | `glm47` | `glm_4_7` |
 | `llama3_json` / `llama4_json` | `llama` |
 
@@ -102,8 +104,10 @@ XGrammar v0.2.5 的 Python 包依赖范围与当前项目的 Transformers 版本
 - 调试非标准构建目录时，可设置 `KSANA_XGRAMMAR_PYTHON_PATH` 指向
   `xgrammar/python/xgrammar`。
 
-不要在 KsanaLLM 中复制或手写模型模板，否则会产生第二套协议实现并与 XGrammar
-版本漂移。
+除非固定版本的 XGrammar 尚未提供目标协议，否则不要在 KsanaLLM 中复制或手写模型
+模板。Kimi-K3 是当前唯一例外：XGrammar v0.2.5 registry 只有 Kimi-K2 的 `kimi`
+模板，因此 `python/openaiapi/kimi_k3_structural_tag.py` 在本仓库维护 K3 XTML
+builder，生成结果仍交给同一个 XGrammar `CompileStructuralTag()` 编译。
 
 ## 6. Matcher 生命周期
 
@@ -121,7 +125,8 @@ XGrammar v0.2.5 的 Python 包依赖范围与当前项目的 Transformers 版本
 
 ## 7. 新增模型的步骤
 
-1. 确认固定版本 XGrammar 已存在目标模型模板。
+1. 优先确认固定版本 XGrammar 已存在目标模型模板；缺失时才在中央 Structural Tag
+   路由中接入本地 builder，并记录所有权和版本原因。
 2. 实现或确认 KsanaLLM ToolParser 能解析该模板的准确输出语法。
 3. 在 ToolParser 类上设置 `structural_tag_model`，不要在 `serving_chat.py` 增加
    模型名分支。
@@ -157,5 +162,9 @@ DISABLE_GENERATE_TRITON_KERNEL=1 cmake --build build \
 ./build/bin/grammar_test --gtest_color=no
 ./build/bin/xgrammar_generator_test --gtest_color=no
 
-PYTHONPATH=python pytest -q python/tests/test_xgrammar_request_converter.py
+PYTHONPATH=python:python/tests python -m pytest --noconftest -q \
+  python/tests/entrypoints/openai/test_xgrammar_request_converter.py
 ```
+
+Python 测试的目录约定和 `--noconftest` 的使用原因见
+[Python 测试说明](../../../python/tests/README.md)。

@@ -213,7 +213,6 @@ class EngineArgs:
             return None
 
         pooling_type = detect_pooling_type(model_dir)
-
         # Initialize EngineArgs with default values from the config file
         return cls(
             config_file=config_file,
@@ -293,20 +292,20 @@ class EngineArgs:
             default=None,
             help="Tool call parser to use for parsing tool calls in chat completion. "
                  "Choices: ['mistral', 'internlm2', 'llama3_json', 'llama4_pythonic', "
-                 "'pythonic', 'deepseekv3']",
+                 "'pythonic', 'deepseekv3', 'deepseek_v32', 'kimi_k2', 'kimi_k3']",
         )
         parser.add_argument(
             "--reasoning-parser",
             type=str,
             default=None,
             help="Reasoning parser to use for parsing reasoning content. "
-                 "Choices: ['deepseek_r1', 'granite', 'qwen3']",
+                 "Choices: ['deepseek_r1', 'deepseek_v3', 'qwen3', 'kimi_k2', "
+                 "'kimi_k3']",
         )
         parser.add_argument(
             "--enable-auto-tool-choice",
             action="store_true",
-            default=False,
-            help="Enable auto tool choice for tool calls.",
+            help="Enable automatic tool-call parsing.",
         )
         parser.add_argument(
             "--tool-parser-plugin",
@@ -418,8 +417,7 @@ class EngineArgs:
             engine_args.tool_call_parser = args.tool_call_parser
         if args.reasoning_parser is not None:
             engine_args.reasoning_parser = args.reasoning_parser
-        if args.enable_auto_tool_choice is not None:
-            engine_args.enable_auto_tool_choice = args.enable_auto_tool_choice
+        engine_args.enable_auto_tool_choice = args.enable_auto_tool_choice
         if args.tool_parser_plugin is not None:
             engine_args.tool_parser_plugin = args.tool_parser_plugin
         if args.chat_template is not None:

@@ -449,12 +449,14 @@ TEST(PdV2DecodeHookTest, MakeWireSamplingConfigPtpDrafts) {
   sc.repetition_penalty = 1.1f;
   sc.ptp_token_num = 3;
   sc.stop_token_ids = {2, 3};
+  sc.structural_tag = R"({"type":"structural_tag","format":{"type":"const_string","value":""}})";
   auto w = PdV2DecodeHook::MakeWireSamplingConfig(sc);
   EXPECT_EQ(w.max_new_tokens, 4);  // 1 main + 3 drafts
   EXPECT_EQ(w.topk, 5);
   EXPECT_FLOAT_EQ(w.topp, 0.9f);
   EXPECT_EQ(w.ptp_token_num, 3);
   EXPECT_EQ(w.stop_token_ids, (std::vector<int32_t>{2, 3}));
+  EXPECT_EQ(w.structural_tag, sc.structural_tag);
 }
 
 TEST(PdV2DecodeHookTest, MakeWireSamplingConfigPtpUnsetCollapsesToOne) {

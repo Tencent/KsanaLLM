@@ -21,7 +21,7 @@ class DeepSeekV3ReasoningParser(ReasoningParser):
 
     # Token ID映射：将字符串token转换为对应的token ID用于高效处理
     think_start_token_id: Optional[int] = None  # "<think>"对应的token ID
-    think_end_token_id: Optional[int] = None    # "</think>"对应的token ID
+    think_end_token_ids: Optional[list[int]] = None
 
     # 推理标记的字符串表示
     think_start_token: str = "<think>"   # 推理开始标记
@@ -45,7 +45,7 @@ class DeepSeekV3ReasoningParser(ReasoningParser):
     def __init__(self):
         super().__init__()
 
-        if self.think_start_token_id is None or self.think_end_token_id is None:
+        if self.think_start_token_id is None or not self.think_end_token_ids:
             raise RuntimeError(
                 "DeepSeek V3 reasoning parser could not locate think start/end "
                 "tokens in the tokenizer!")
@@ -72,25 +72,8 @@ class DeepSeekV3ReasoningParser(ReasoningParser):
         # If reasoning has already been confirmed as ended, return True immediately
         if self._reasoning_ended:
             return True
-            
-        if self.think_end_token_id in input_ids:
+        if super().is_reasoning_end(input_ids):
             # NOTE(winminkong): There should not be a "\n" following "deepseek v3.1 </think>"
             self._reasoning_ended = True
             return True
-        
         return False
-
-    def extract_content_ids(self, input_ids: list[int]) -> list[int]:
-        """
-        提取结束token之后的内容token IDs
-        
-        Args:
-            input_ids: 输入的token ID序列
-            
-        Returns:
-            list[int]: 结束token之后的token ID列表
-        """
-        if self.think_end_token_id not in input_ids[:-1]:
-            return []
-        else:
-            return input_ids[input_ids.index(self.think_end_token_id) + 1:]

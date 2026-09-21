@@ -26,7 +26,7 @@ class Qwen3ReasoningParser(ReasoningParser):
 
     # Token ID映射：将字符串token转换为对应的token ID用于高效处理
     think_start_token_id: Optional[int] = None  # "<think>"对应的token ID
-    think_end_token_id: Optional[int] = None    # "</think>"对应的token ID
+    think_end_token_ids: Optional[list[int]] = None
 
     # 推理标记的字符串表示
     think_start_token: str = "<think>"   # 推理开始标记
@@ -36,19 +36,7 @@ class Qwen3ReasoningParser(ReasoningParser):
         super().__init__()
 
         if (self.think_start_token_id is None
-                or self.think_end_token_id is None):
+                or not self.think_end_token_ids):
             raise RuntimeError(
                 "Qwen3 reasoning parser could not locate think start/end "
                 "tokens in the tokenizer!")
-
-    def is_reasoning_end(self, input_ids: list[int]) -> bool:
-        return self.think_end_token_id in input_ids
-
-    def extract_content_ids(self, input_ids: list[int]) -> list[int]:
-        """
-        Extract the content after the end tokens
-        """
-        if self.think_end_token_id not in input_ids[:-1]:
-            return []
-        else:
-            return input_ids[input_ids.index(self.think_end_token_id) + 1:]

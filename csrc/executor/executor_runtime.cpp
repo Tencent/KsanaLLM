@@ -65,10 +65,10 @@ Status ExecutorRuntime::InitializeStructuredGeneratorFactory() {
       return Status(RET_RUNTIME_FAILED, "Vocab info not initialized");
     }
     try {
-      // Create StructuredGeneratorFactory with vocab_info (including think_end_token_id for reasoning mode)
+      // Create StructuredGeneratorFactory with vocab_info (including think_end_token_ids for reasoning mode)
       structured_generator_factory_ = std::make_shared<StructuredGeneratorFactory>(vocab_info);
       KLLM_LOG_INFO << "Created structured generator factory with vocab_size: " << vocab_info.vocab_size
-                    << ", think_end_token_id: " << vocab_info.think_end_token_id;
+                    << ", think_end_token_ids size: " << vocab_info.think_end_token_ids.size();
 
       auto owned_grammar_backend = GrammarBackend::Create(vocab_info);
       if (!owned_grammar_backend) {

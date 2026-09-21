@@ -8,6 +8,7 @@ from .arc_hunyuan_video_v2_reasoning_parser import ArcHunyuanVideoReasoningParse
 from .arc_hunyuan_video_v11_reasoning_parser import ArcHunyuanVideoV11ReasoningParser
 from .deepseek_r1_reasoning_parser import DeepSeekR1ReasoningParser
 from .deepseek_v3_reasoning_parser import DeepSeekV3ReasoningParser
+from .kimi_k3_reasoning_parser import KimiK3ReasoningParser
 from .qwen3_reasoning_parser import Qwen3ReasoningParser
 
 __all__ = [
@@ -17,5 +18,6 @@ __all__ = [
     "ArcHunyuanVideoV11ReasoningParser",
     "DeepSeekR1ReasoningParser",
     "DeepSeekV3ReasoningParser",
+    "KimiK3ReasoningParser",
     "Qwen3ReasoningParser",
 ]

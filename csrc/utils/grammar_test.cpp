@@ -23,7 +23,6 @@ class GrammarBackendTest : public testing::Test {
     vocab_info_.initialized = true;
     vocab_info_.vocab_type = 0;  // RAW
     vocab_info_.add_prefix_space = false;
-    vocab_info_.think_end_token_id = -1;
 
     try {
       grammar_backend_ = GrammarBackend::Create(vocab_info_);
@@ -368,7 +367,6 @@ TEST_F(GrammarBackendTest, GrammarBackendExceptionHandlingTest) {
   invalid_vocab_info.initialized = true;
   invalid_vocab_info.vocab_type = 0;
   invalid_vocab_info.add_prefix_space = false;
-  invalid_vocab_info.think_end_token_id = -1;
 
   try {
     auto large_backend = GrammarBackend::Create(invalid_vocab_info);

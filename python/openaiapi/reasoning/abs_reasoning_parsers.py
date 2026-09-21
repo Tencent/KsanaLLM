@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import os
-from abc import abstractmethod
 from collections.abc import Sequence
 from typing import Callable, Optional, Union
 
@@ -25,6 +24,8 @@ class ReasoningParser:
     It is used to extract reasoning content from the model output.
     """
 
+    think_end_token_ids: Optional[list[int]] = None
+
     def __init__(self):
         self.think_start_token = "<think>"
         self.think_end_token = "</think>"
@@ -33,9 +34,100 @@ class ReasoningParser:
         self._in_reasoning = False
         self.stream_reasoning = True
 
-    # ------------------------------------------------------------------
-    # Tag boundary helpers (shared across reasoning parsers)
-    # ------------------------------------------------------------------
+    def flush_streaming(self) -> Union[DeltaMessage, None]:
+        """Optional end-of-stream hook; legacy parsers keep their current behavior."""
+        return None
+
+    @classmethod
+    def get_engine_think_end_token_ids(cls, tokenizer) -> Optional[list[int]]:
+        """Resolve the canonical engine-side reasoning boundary.
+
+        Legacy parsers keep exact special-token lookup semantics via
+        ``tokenizer.get_vocab().get(think_end_token)``.  A miss stays a miss
+        and is not rewritten as an ordinary-token sequence.  Parsers whose
+        close marker is a multi-token sequence override this method.
+        """
+        think_end_token = getattr(cls, "think_end_token", None)
+        if think_end_token is None:
+            return None
+        get_vocab = getattr(tokenizer, "get_vocab", None)
+        if not callable(get_vocab):
+            return None
+        token_id = get_vocab().get(think_end_token)
+        if token_id is None:
+            return None
+        return [int(token_id)]
+
+    @staticmethod
+    def _first_token_sequence_index(
+        haystack: Sequence[int], needle: Sequence[int]
+    ) -> int:
+        if not needle:
+            return -1
+        hay = list(haystack)
+        needle_list = list(needle)
+        limit = len(hay) - len(needle_list)
+        if limit < 0:
+            return -1
+        for start in range(limit + 1):
+            if hay[start:start + len(needle_list)] == needle_list:
+                return start
+        return -1
+
+    @staticmethod
+    def _last_token_sequence_index(
+        haystack: Sequence[int], needle: Sequence[int]
+    ) -> int:
+        if not needle:
+            return -1
+        hay = list(haystack)
+        needle_list = list(needle)
+        limit = len(hay) - len(needle_list)
+        if limit < 0:
+            return -1
+        last = -1
+        for start in range(limit + 1):
+            if hay[start:start + len(needle_list)] == needle_list:
+                last = start
+        return last
+
+    def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
+        """
+        Check if the reasoning content ends in the input_ids.
+
+        It is used in structured engines like `xgrammar` to check if the
+        reasoning content ends in the model output.
+
+        Parameters:
+        input_ids: list[int]
+            The input_ids of the model output.
+
+        Returns:
+        bool
+            True if the reasoning content ends in the input_ids.
+        """
+        return self._first_token_sequence_index(
+            input_ids, self.think_end_token_ids or []
+        ) != -1
+
+    def extract_content_ids(self, input_ids: list[int]) -> list[int]:
+        """
+        Extract content token ids from the input_ids.
+        Parameters:
+        input_ids: list[int]
+            The input_ids of the model output.
+        Returns:
+        list[int]
+            The extracted content from the input_ids.
+        """
+        needle = self.think_end_token_ids or []
+        if not needle:
+            return []
+        index = self._first_token_sequence_index(input_ids[:-1], needle)
+        if index == -1:
+            return []
+        return input_ids[index + len(needle):]
+
     @staticmethod
     def _is_partial_suffix(text: str, tag: str) -> bool:
         """Check if any non-empty suffix of *text* is a prefix of *tag*."""
@@ -52,35 +144,6 @@ class ReasoningParser:
             if tag.startswith(text[-i:]):
                 return text[:-i], text[-i:]
         return text, ""
-
-    @abstractmethod
-    def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
-        """
-        Check if the reasoning content ends in the input_ids.
-
-        It is used in structured engines like `xgrammar` to check if the
-        reasoning content ends in the model output.
-
-        Parameters:
-        input_ids: list[int]
-            The input_ids of the model output.
-
-        Returns:
-        bool
-            True if the reasoning content ends in the input_ids.
-        """
-
-    @abstractmethod
-    def extract_content_ids(self, input_ids: list[int]) -> list[int]:
-        """
-        Extract content token ids from the input_ids.
-        Parameters:
-        input_ids: list[int]
-            The input_ids of the model output.
-        Returns:
-        list[int]
-            The extracted content from the input_ids.
-        """
 
     # Reference:
     # https://github.com/sgl-project/sglang/blob/v0.5.5.post1/python/sglang/srt/parser/reasoning_parser.py#L36

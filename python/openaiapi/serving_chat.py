@@ -58,7 +58,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
     """
     KsanaLLM Chat Completions API实现
     """
-    
+
     def __init__(self,
                  llm_server,
                  config: Optional[OpenAIConfig] = None,
@@ -78,22 +78,25 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
 
     def _init_parsers(self) -> None:
         self.reasoning_parser: Optional[type[ReasoningParser]] = None
+        self.tool_parser: Optional[type[ToolParser]] = None
         vocab_dict = self.tokenizer.get_vocab()
         if self.config.reasoning_parser is not None:
             try:
                 self.reasoning_parser = (ReasoningParserManager.get_reasoning_parser(self.config.reasoning_parser))
                 assert self.reasoning_parser is not None
                 self.reasoning_parser.think_start_token_id = vocab_dict.get(self.reasoning_parser.think_start_token)
-                self.reasoning_parser.think_end_token_id = vocab_dict.get(self.reasoning_parser.think_end_token)
+                self.reasoning_parser.think_end_token_ids = list(
+                    self.reasoning_parser.get_engine_think_end_token_ids(self.tokenizer) or [])
                 logger.info(f"Reasoning parser '{self.config.reasoning_parser}' initialized successfully")
-            except TypeError as e:
+            except (TypeError, ValueError) as e:
                 logger.error(f"Failed to initialize reasoning parser: {e}")
 
-        self.tool_parser: Optional[type[ToolParser]] = None
         if self.config.enable_auto_tool_choice:
             try:
                 if(self.config.tool_call_parser == 'kimi_k2'):
                     self.tool_call_id_type = 'kimi_k2'
+                if(self.config.tool_call_parser == 'kimi_k3'):
+                    self.tool_call_id_type = 'kimi_k3'
                 self.tool_parser = ToolParserManager.get_tool_parser(self.config.tool_call_parser)
                 if hasattr(self.tool_parser, 'tool_calls_start_token'):
                     self.tool_parser.tool_calls_start_token_id = vocab_dict.get(self.tool_parser.tool_calls_start_token)
@@ -106,7 +109,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 logger.info(f"Tool parser '{self.config.tool_call_parser}' initialized successfully")
             except TypeError as e:
                 logger.error(f"Failed to initialize tool parser {self.config.tool_call_parser}: {e}")
-        
+
         if self.config.tool_call_parser == 'deepseek_v32':
             # NOTE(winminkong): The current support is only for the deepseek-v3.2 OpenAI API
             # released on December 1st, 2025.
@@ -116,12 +119,15 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             # NOTE(winminkong): DeepSeek-V4 uses DSML encoding format with
             # thinking mode, reasoning effort, and task support.
             self.use_deepseek_v4_encoding = True
-    
+
+        if (self.config.tool_call_parser == 'kimi_k3'):
+            self.use_kimi_k3_encoding = True
+
     @lru_cache(maxsize=128)
     def _format_message(self, role: str, content: str) -> str:
         role_map = {"system": "System", "user": "User", "assistant": "Assistant"}
         return f"{role_map.get(role, role.capitalize())}: {content}"
-    
+
     def _messages_to_prompt(self, messages: List[ChatMessage]) -> str:
         formatted_messages = [self._format_message(msg.role, msg.content) for msg in messages]
         formatted_messages.append("Assistant:")
@@ -130,25 +136,25 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
     def _convert_to_ksana_request(self, request: ChatCompletionRequest) -> Dict[str, Any]:
 
         converter = RequestConverter(self.config, self.tokenizer)
-        
+
         # NOTE(jinxcwu) 序列化有warning
         request_dict = request.model_dump(by_alias=True)
-        
+
         # Handle Extra body
         if hasattr(request, '__pydantic_extra__') and request.__pydantic_extra__:
             request_dict.update(request.__pydantic_extra__)
-        
+
         ksana_request = converter.convert_to_ksana_format(
             request_dict,
             api_type="chat",
         )
 
         return ksana_request
-    
+
     def _count_tokens(self, text: str) -> int:
         tokens = self.tokenizer.encode(text)
         return len(tokens)
-    
+
     def _count_messages_tokens(self, messages: List[ChatMessage]) -> int:
         formatted_prompt = self._messages_to_prompt(messages)
         lines = formatted_prompt.split('\n')
@@ -157,7 +163,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         else:
             input_prompt = formatted_prompt
         return self._count_tokens(input_prompt)
-    
+
     async def _generate_stream_chunk(
         self,
         request_id: str,
@@ -174,10 +180,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         current_output_token: Optional[List[int]] = None,
         num_output_top_logprobs: Optional[int] = None,
     ) -> str:
-        
+
         if content is None and finish_reason is None and role is None and delta_message is None:
             return "data: [DONE]\n"
-        
+
         if delta_message is not None and logprobs is None:
             # filter out empty strings from delta_message
             delta_dict = delta_message.model_dump(exclude_unset=True, exclude_none=True)
@@ -266,15 +272,15 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         previous_token_ids = []
         delta_text = ""  # 初始化 delta_text 变量
 
-        all_previous_token_ids: Optional[list[list[int]]]   
+        all_previous_token_ids: Optional[list[list[int]]]
         function_name_returned = [False] * num_choices
-        if self.tool_call_id_type == 'kimi_k2':
+        if self.tool_call_id_type == 'kimi_k2' or self.tool_call_id_type == 'kimi_k3':
             # Due to Kimi K2 tool call ID using functions.{func_name}:{idx} for its ID
             # Get History tool call count from Prompt to avoid duplicated tool call IDs
             history_tool_call_cnt = get_history_tool_calls_cnt(conversation)
         else:
             history_tool_call_cnt = 0
-        
+
         previous_texts = [""] * num_choices
         all_previous_token_ids = [[]] * num_choices
         if tool_choice_auto or uses_model_structural_tag or self.reasoning_parser:
@@ -287,9 +293,17 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             all_previous_token_ids = None
 
         if self.reasoning_parser:
-            reasoning_parser = self.reasoning_parser()
-            reasoning_parser._in_reasoning = (reasoning_parser._in_reasoning or
-                                              get_enable_thinking_from_request(request, self.config.reasoning_parser))
+            enable_thinking = get_enable_thinking_from_request(
+                request, self.config.reasoning_parser)
+            reasoning_parsers: list[Optional[ReasoningParser]] = [
+                self.reasoning_parser() for _ in range(num_choices)
+            ]
+            for reasoning_parser in reasoning_parsers:
+                if hasattr(reasoning_parser, "_thinking_enabled"):
+                    reasoning_parser._thinking_enabled = enable_thinking
+                reasoning_parser._in_reasoning = (
+                    reasoning_parser._in_reasoning or enable_thinking
+                )
 
         if (tool_choice_auto or uses_model_structural_tag) and self.tool_parser:
             tool_parsers: list[Optional[ToolParser]] = []
@@ -343,23 +357,28 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     try:
                         if finish_reason_sent[i]:
                             continue
-                        
+
+                        reasoning_parser = (
+                            reasoning_parsers[i] if self.reasoning_parser else None
+                        )
                         current_token_ids = list(choice_tokens)
                         current_token_length = len(current_token_ids)
-                        
-                        # check token length unchanged 
+
+                        # check token length unchanged
                         if current_token_length == previous_token_lengths[i]:
                             unchanged_count[i] += 1
                             if unchanged_count[i] >= 2:
                                 is_finished = True
                         else:
-                            unchanged_count[i] = 0  
+                            unchanged_count[i] = 0
                             previous_token_lengths[i] = current_token_length
-                        
-                        full_text = self.tokenizer.decode(current_token_ids,
-                                                          skip_special_tokens=request.skip_special_tokens
-                                                         ).rstrip('\ufffd')
-                        
+
+                        full_text = self.tokenizer.decode(
+                            current_token_ids,
+                            skip_special_tokens=request.skip_special_tokens,
+                            spaces_between_special_tokens=request.spaces_between_special_tokens,
+                        ).rstrip('\ufffd')
+
                         delta_text = ""
                         prev_length = len(previous_texts[i])
 
@@ -379,12 +398,12 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                         if full_text and len(full_text) > prev_length:
                             delta_text = full_text[prev_length:]
                             previous_texts[i] = full_text
-                                                
+
                         if not delta_text and not choice_tokens and \
                             not previous_num_tokens[i]:
                             # Chunked prefill case, don't return empty chunks
                             continue
-                        
+
                         delta_message: Optional[DeltaMessage]
 
                         if all_previous_token_ids is not None:
@@ -412,9 +431,9 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
 
                             # NOTE num_choices defaults to 1 so this usually executes
                             # once per request
-                            for i in range(num_choices):
+                            for choice_idx in range(num_choices):
                                 choice_data = ChatCompletionResponseStreamChoice(
-                                    index=i,
+                                    index=choice_idx,
                                     delta=DeltaMessage(
                                         role=role,
                                         content="",
@@ -440,10 +459,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                     last_msg_content = conversation[-1]["content"] or ""
 
                                 if last_msg_content:
-                                    for i in range(num_choices):
+                                    for choice_idx in range(num_choices):
                                         choice_data = (
                                             ChatCompletionResponseStreamChoice(
-                                                index=i,
+                                                index=choice_idx,
                                                 delta=DeltaMessage(
                                                     content=last_msg_content),
                                                 logprobs=None,
@@ -535,7 +554,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                 else:
                                     delta_message = None
                                 content = last_step_delta_content[i]
-                                
+
                             else:
                                 content = current_text
                             logger.debug(f"required content: {content}")
@@ -586,21 +605,29 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                         output_tokenids,
                                     ))
 
-                                # When encountering think end id in delta_token_ids,
-                                # set reasoning status to end.
-                                # Remove the text and token ids related
-                                # to 'reasoning_content'.
-                                if reasoning_parser.is_reasoning_end(
-                                        list(output_tokenids)):
+                                # Leave think when the end token is in this
+                                # delta, or the parser already switched
+                                # channels. is_reasoning_end(delta) misses a
+                                # multi-token close split across chunks.
+                                if (reasoning_parser.is_reasoning_end(
+                                        list(output_tokenids))
+                                        or not reasoning_parser._in_reasoning):
                                     reasoning_end_arr[i] = True
                                     last_step_delta_content_id[i] =  \
                                         reasoning_parser.extract_content_ids(
                                             list(output_tokenids))
+                                    pending = ""
                                     if delta_message and delta_message.content:
-                                        last_step_delta_content[i] = delta_message.content
+                                        pending = delta_message.content
                                         delta_message.content = None
-                                    else:
-                                        last_step_delta_content[i] = ""
+                                    # extract() holds a partial channel open
+                                    # in _buffer. Dropping it leaves the next
+                                    # tool delta starting at "response<|sep|>".
+                                    leftover = getattr(reasoning_parser, "_buffer", "")
+                                    if leftover:
+                                        pending += leftover
+                                        reasoning_parser._buffer = ""
+                                    last_step_delta_content[i] = pending
 
                             # handle tool calls only after reasoning is done,
                             else:
@@ -634,7 +661,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                     if delta_message and delta_message.tool_calls:
                                         logger.debug(f"delta_message.tool_calls: {delta_message.tool_calls}")
                                         self.post_process_tool_calls(delta_message.tool_calls, history_tool_call_cnt)
-                                    
+
                                 else:
                                     delta_message = DeltaMessage(content=delta_text)
 
@@ -664,24 +691,29 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                                 current_token_ids,
                                                 output_tokenids,
                                             ))
-                        
+
+                            if delta_message and delta_message.content and hasattr(
+                                    reasoning_parser, "strip_content_streaming"):
+                                content_delta = reasoning_parser.strip_content_streaming(previous_text, current_text)
+                                delta_message.content = content_delta.content if content_delta else None
+
                         else:
                             delta_message = DeltaMessage(content = delta_text)
 
                         # EOS: emit withheld start-marker prefix as content; incomplete tool sections stay unflushed.
-                        if (is_finished and uses_model_structural_tag):
+                        if is_finished and tool_parser_instance is not None:
                             final_delta = tool_parser_instance.flush_streaming(current_text)
                             if final_delta:
                                 if delta_message and delta_message.content:
                                     delta_message.content += final_delta.content
                                 elif delta_message is None:
                                     delta_message = final_delta
-                        
+
                         previous_num_tokens[i] += len(output_tokenids)
 
                         if delta_message is None:
                             continue
-                        
+
                         logprobs = getattr(ksana_python_output, 'logprobs', None) if request_logprobs else None
 
                         # 当有 logprobs 时，直接使用 delta_message，这样可以保留 reasoning_content 和 content 的区分
@@ -697,7 +729,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                             )
                             if chunk:
                                 yield chunk
-                        
+
                         # if this choice is finished, send finish_reason
                         if is_finished and not finish_reason_sent[i]:
                             finish_reason = "stop"
@@ -706,7 +738,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                 if hasattr(tool_parser_instance, 'prev_tool_call_arr') \
                                     and len(tool_parser_instance.prev_tool_call_arr) > 0:
                                     finish_reason = "tool_calls"
-                            
+
                             # send usage/times info on last choice
                             usage_info = None
                             times_info = None
@@ -767,8 +799,47 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             for i in range(num_choices):
                 if not finish_reason_sent[i]:
                     tool_parser_instance = tool_parsers[i]
+                    # Iterator ended without is_finished (single snapshot).
+                    # last_step is still unconsumed.
+                    pending = ""
+                    if tool_choice_auto or uses_model_structural_tag or self.reasoning_parser:
+                        pending = last_step_delta_content[i]
+                        last_step_delta_content[i] = ""
+                        last_step_delta_content_id[i] = []
+                    if pending and tool_parser_instance is not None:
+                        prev_ids = (
+                            all_previous_token_ids[i]
+                            if all_previous_token_ids is not None else [])
+                        final_tools = tool_parser_instance.extract_tool_calls_streaming(
+                            previous_texts[i], previous_texts[i], pending,
+                            prev_ids, prev_ids, [], request)
+                        if final_tools:
+                            if final_tools.tool_calls:
+                                self.post_process_tool_calls(
+                                    final_tools.tool_calls, history_tool_call_cnt)
+                            yield await self._generate_stream_chunk(
+                                request_id, model_name, tokenizer,
+                                delta_message=final_tools, choice_index=i)
+                    elif pending:
+                        yield await self._generate_stream_chunk(
+                            request_id, model_name, tokenizer,
+                            delta_message=DeltaMessage(content=pending),
+                            choice_index=i)
+                    if self.reasoning_parser:
+                        final_reasoning = reasoning_parsers[i].flush_streaming()
+                        if final_reasoning:
+                            if tool_parser_instance is not None and final_reasoning.content:
+                                final_tools = tool_parser_instance.extract_tool_calls_streaming(
+                                    previous_texts[i], previous_texts[i], final_reasoning.content,
+                                    all_previous_token_ids[i], all_previous_token_ids[i], [], request)
+                                final_reasoning.content = final_tools.content if final_tools else None
+                                final_reasoning.tool_calls = final_tools.tool_calls if final_tools else []
+                                if final_reasoning.tool_calls:
+                                    self.post_process_tool_calls(final_reasoning.tool_calls, history_tool_call_cnt)
+                            yield await self._generate_stream_chunk(
+                                request_id, model_name, tokenizer, delta_message=final_reasoning, choice_index=i)
                     # Same prefix flush if this choice never hit is_finished in the main loop.
-                    if (uses_model_structural_tag):
+                    if tool_parser_instance is not None:
                         final_delta = tool_parser_instance.flush_streaming(previous_texts[i])
                         if final_delta:
                             chunk = await self._generate_stream_chunk(
@@ -785,7 +856,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                         if hasattr(tool_parser_instance, 'prev_tool_call_arr') \
                             and len(tool_parser_instance.prev_tool_call_arr) > 0:
                             finish_reason = "tool_calls"
-                    
+
                     usage_info = None
                     times_info = None
                     if include_usage:
@@ -844,7 +915,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         finally:
             if completed:
                 yield "data: [DONE]\n\n"
-    
+
     async def create_chat_completion(
         self,
         request: ChatCompletionRequest,
@@ -855,11 +926,11 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         tokenizer = self.tokenizer
         if error_check_ret is not None:
             return error_check_ret
-        
+
         try:
             model_name = self._get_model_name(request.model)
             tool_parser = self.tool_parser
-            
+
             if (request.tool_choice == "auto" and
                     not (self.config.enable_auto_tool_choice and tool_parser is not None)):
                 return self.create_error_response(
@@ -910,7 +981,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             for i, engine_prompt in enumerate(engine_prompts):
                 prompt_token_ids = engine_prompt.get("prompt_token_ids", [])
                 prompt_tokens_per_request.append(len(prompt_token_ids))  # laod prompt tokens nums
-                
+
                 ksana_request = self._convert_to_ksana_request(request)
                 ksana_request["input_tokens"] = prompt_token_ids
                 max_new_tokens = request.max_tokens or request.max_completion_tokens or 8192
@@ -925,10 +996,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 #multi_modal_data & mm_processor_kwargs
                 if "multi_modal_data" in engine_prompt:
                     ksana_request["multi_modal_data"] = engine_prompt["multi_modal_data"]
-                
+
                 if "mm_processor_kwargs" in engine_prompt:
                     ksana_request["mm_processor_kwargs"] = engine_prompt["mm_processor_kwargs"]
-                
+
                 # call KsanaLLM generate func, get output
                 status, output, plugin_timing_metrics = await self.llm_server.model.generate(
                     request_dict=ksana_request,
@@ -947,7 +1018,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                         prompt_tokens_per_request[i] = len(output.input_tokens)
 
                 all_outputs.append((status, output, plugin_timing_metrics))
-            
+
             # all output failed
             if not all_outputs:
                 return self.create_error_response(
@@ -955,7 +1026,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     ErrorType.INTERNAL_SERVER_ERROR,
                     HTTPStatus.INTERNAL_SERVER_ERROR
                 )
-        
+
         except ValueError as e:
             logger.exception("Error in request processing")
             return self.create_error_response(
@@ -1027,7 +1098,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
     ) -> ChatCompletionResponse:
 
         choices = []
-        if self.tool_call_id_type == 'kimi_k2':
+        if self.tool_call_id_type == 'kimi_k2' or self.tool_call_id_type == 'kimi_k3':
             history_tool_call_cnt = get_history_tool_calls_cnt(conversation)
         else:
             history_tool_call_cnt = 0
@@ -1080,12 +1151,12 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 if not status.OK():
                     error_message = f"Error: {status.GetMessage()}"
                     logger.warning(f"Output {i+1} has error status: {error_message}")
-                    
+
                     message = ChatMessage(
                         role=role,
                         content=error_message
                     )
-                    
+
                     choice = ChatCompletionResponseChoice(
                         index=i,
                         message=message,
@@ -1098,12 +1169,14 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 for request_output in output.output_tokens:
                     output_tokens.extend(request_output)
                 logger.debug(f"output_tokens: {output_tokens}")
-                full_output_text = self.tokenizer.decode(output_tokens,
-                                                         skip_special_tokens=request.skip_special_tokens
-                                                        ).rstrip('\ufffd')
+                full_output_text = self.tokenizer.decode(
+                    output_tokens,
+                    skip_special_tokens=request.skip_special_tokens,
+                    spaces_between_special_tokens=request.spaces_between_special_tokens,
+                ).rstrip('\ufffd')
                 logger.debug(f"full_output_text: {full_output_text}")
                 finish_reason = "stop"
-                
+
                 # 处理 logprobs（如果请求了）
                 if output.logprobs:
                     try:
@@ -1128,14 +1201,26 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 if self.reasoning_parser is not None:
                     try:
                         reasoning_parser = self.reasoning_parser()
-                        reasoning_parser._in_reasoning = (reasoning_parser._in_reasoning or
-                                                          get_enable_thinking_from_request(request,
-                                                                self.config.reasoning_parser))
+                        reasoning_parser._in_reasoning = (
+                            reasoning_parser._in_reasoning
+                            or get_enable_thinking_from_request(
+                                request, self.config.reasoning_parser)
+                        )
                     except RuntimeError as e:
                         logger.exception("Error in reasoning parser creation.")
                         continue
-                    reasoning_content, content = (
-                        reasoning_parser.extract_reasoning_content(full_output_text))
+                    try:
+                        reasoning_content, content = (
+                            reasoning_parser.extract_reasoning_content(
+                                full_output_text, request
+                            )
+                        )
+                    except TypeError:
+                        reasoning_content, content = (
+                            reasoning_parser.extract_reasoning_content(
+                                full_output_text
+                            )
+                        )
                 else:
                     reasoning_content = None
                     content = full_output_text
@@ -1177,7 +1262,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 elif (request.tool_choice and request.tool_choice == "required"
                       and not uses_model_structural_tag):
                     # temporary tool call class
-                    # TODO(ethanyczeng): support Mistral tool call class 
+                    # TODO(ethanyczeng): support Mistral tool call class
                     if content is not None:
                         tool_calls = TypeAdapter(
                             list[FunctionDefinition]).validate_json(content)
@@ -1207,7 +1292,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                             reasoning_content=reasoning_content,
                             content=""
                         )
-                
+
                 elif not request.tool_choice or request.tool_choice == "none":
                     # dont use any tools
                     message = ChatMessage(
@@ -1249,25 +1334,25 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                 reasoning_content=reasoning_content,
                                 content=tool_call_info.content
                             )
-                
+
                 else:
                     message = ChatMessage(
                         role=role,
                         reasoning_content=reasoning_content,
                         content=content
                     )
-                
+
                 choice = ChatCompletionResponseChoice(
                     index=i,
                     message=message,
                     finish_reason=finish_reason or "stop",
-                    logprobs=output_logprobs 
+                    logprobs=output_logprobs
                 )
                 choices.append(choice)
-                
+
                 completion_tokens = len(output_tokens)
                 total_completion_tokens += completion_tokens
-            
+
             if not choices:
                 message = ChatMessage(
                     role=role,
@@ -1279,7 +1364,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     finish_reason="error"
                 )
                 choices.append(choice)
-                
+
             if request.echo:
                 last_msg_content: Union[str, list[dict[str, str]]] = ""
                 if conversation and "content" in conversation[-1] and conversation[
@@ -1335,10 +1420,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 usage=usage,
                 times=times
             )
-            
+
             response_dict = response.model_dump(exclude_none=True)
             return ChatCompletionResponse(**response_dict)
-            
+
         except (ValueError, TypeError, AttributeError) as e:
             logger.error(f"Error in full response generation: {e}")
             return self.create_error_response(
@@ -1353,23 +1438,23 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
     ):
         """
         Post-process tool calls to ensure proper formatting.
-        
+
         This function handles both full-text ToolCall and streaming DeltaToolCall scenarios.
         For kimi_k2 mode, it regenerates tool_call_id based on function name and history count.
-        
+
         Args:
             tool_calls: List of ToolCall (full-text) or DeltaToolCall (streaming)
             history_tool_call_cnt: Historical tool call count for ID generation
         """
-        if self.tool_call_id_type != 'kimi_k2':
+        if self.tool_call_id_type != 'kimi_k2' and self.tool_call_id_type != 'kimi_k3':
             return
-        
+
         for i, tool_call in enumerate(tool_calls):
             # Check if this is a DeltaToolCall (streaming) or ToolCall (full-text)
             is_delta = isinstance(tool_call, DeltaToolCall)
             id_type = self.tool_call_id_type
             func_name = tool_call.function.name
-            
+
             if is_delta:
                 if tool_call.function and func_name:
                     idx = i + tool_call.index + history_tool_call_cnt
@@ -1417,7 +1502,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             elif c == '}':
                 level -= 1
         return level
-    
+
     @staticmethod
     def _filter_delta_text(delta_text: str,
                            previous_text: str) -> tuple[str, bool]:

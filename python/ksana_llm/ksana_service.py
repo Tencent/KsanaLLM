@@ -99,28 +99,37 @@ class LLMService:
         """
         self.model.init_ipc()
 
+    def _get_think_end_token_ids(self) -> list[int]:
+        """Resolve the engine-side reasoning boundary from the effective parser."""
+        if self.reasoning_parser is None:
+            return []
+        try:
+            from openaiapi.reasoning import ReasoningParserManager
+
+            parser_class = ReasoningParserManager.get_reasoning_parser(
+                self.reasoning_parser
+            )
+            token_ids = parser_class.get_engine_think_end_token_ids(self.tokenizer)
+            if not token_ids:
+                logger.info(
+                    "Reasoning parser %r has no engine think-end token in vocab",
+                    self.reasoning_parser,
+                )
+                return []
+            return [int(token_id) for token_id in token_ids]
+        except (KeyError, ValueError, AttributeError, TypeError) as error:
+            raise RuntimeError(
+                f"Failed to get think_end_token_ids: {error}"
+            ) from error
+
     def initialize(self) -> None:
         """初始化模型"""
         self.tokenizer = self.model.tokenizer
         self.pre_post_processor = self.model.pre_post_processor
-        self.reasoning_parser = getattr(self.engine_args, 'reasoning_parser', None)
-
-        # Prepare think_end_token_id if reasoning_parser is enabled
-        think_end_token_id = None
-        if self.reasoning_parser is not None:
-            try:
-                from openaiapi.reasoning import ReasoningParserManager
-                reasoning_parser_class = ReasoningParserManager.get_reasoning_parser(self.reasoning_parser)
-                if reasoning_parser_class is None:
-                    raise ValueError(f"Failed to create reasoning parser instance for: {self.reasoning_parser}")
-                think_end_token = getattr(reasoning_parser_class, 'think_end_token', None)
-                if think_end_token is None:
-                    raise ValueError(f"Reasoning parser class '{self.reasoning_parser}' does not have think_end_token")
-                vocab_dict = self.tokenizer.get_vocab()
-                think_end_token_id = vocab_dict.get(think_end_token)
-            except (ValueError, AttributeError, TypeError) as e:
-                raise RuntimeError(f"Failed to get think_end_token_id: {e}") from e
-        self.model.initialize(think_end_token_id=think_end_token_id)
+        self.reasoning_parser = getattr(self.engine_args, "reasoning_parser", None)
+        self.model.initialize(
+            think_end_token_ids=self._get_think_end_token_ids()
+        )
 
         if OPENAI_AVAILABLE:
             try:
@@ -130,7 +139,6 @@ class LLMService:
                     reasoning_parser=self.reasoning_parser, 
                     enable_auto_tool_choice=getattr(self.engine_args, 'enable_auto_tool_choice', False), 
                     tool_parser_plugin=getattr(self.engine_args, 'tool_parser_plugin', None))
-
                 chat_template = getattr(self.engine_args, 'chat_template', None)
                 chat_template_content_format = getattr(
                     self.engine_args, 'chat_template_content_format', None)

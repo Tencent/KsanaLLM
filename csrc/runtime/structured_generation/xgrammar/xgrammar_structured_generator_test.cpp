@@ -12,8 +12,10 @@ class GrammarGeneratorCreatorTest : public testing::Test {
  protected:
   void SetUp() override {
     // 创建一个简单的词汇表
-    vocab_ = {"hello", "type", "test", "json", "name", "age",  "value", "\"",   ":",   ",",   "{",   "}",
-              "[",     "]",    " ",    "\n",   "\t",   "true", "false", "null", "123", "456", "abc", "def"};
+    vocab_ = {"hello",  "type",      "test",    "json",       "name",         "age",        "value",
+              "\"",     ":",         ",",       "{",          "}",            "[",          "]",
+              " ",      "\n",        "\t",      "true",       "false",        "null",       "123",
+              "456",    "abc",       "def",     "<|open|>",   "<|close|>",    "<|sep|>",    "<|end_of_msg|>"};
     vocab_size_ = vocab_.size();
 
     // 设置停止token ID
@@ -26,23 +28,29 @@ class GrammarGeneratorCreatorTest : public testing::Test {
     vocab_info_.initialized = true;
     vocab_info_.vocab_type = 0;  // RAW
     vocab_info_.add_prefix_space = false;
-    vocab_info_.think_end_token_id = -1;
 
     try {
       generator_creator_ = std::make_shared<GrammarGeneratorCreator>(vocab_info_);
+      structural_tag_creator_ =
+          std::make_shared<GrammarGeneratorCreator>(vocab_info_, StructuredConstraintType::STRUCTURAL_TAG);
     } catch (const std::exception& e) {
       KLLM_LOG_WARNING << "Failed to initialize GrammarGeneratorCreator in test setup: " << e.what();
       generator_creator_ = nullptr;
+      structural_tag_creator_ = nullptr;
     }
   }
 
-  void TearDown() override { generator_creator_.reset(); }
+  void TearDown() override {
+    generator_creator_.reset();
+    structural_tag_creator_.reset();
+  }
 
   std::vector<std::string> vocab_;
   int vocab_size_;
   std::vector<int> stop_token_ids_;
   VocabInfo vocab_info_;
   std::shared_ptr<GrammarGeneratorCreator> generator_creator_;
+  std::shared_ptr<GrammarGeneratorCreator> structural_tag_creator_;
 };
 
 TEST_F(GrammarGeneratorCreatorTest, CreateGeneratorTest) {
@@ -72,6 +80,107 @@ TEST_F(GrammarGeneratorCreatorTest, CreateGeneratorTest) {
     EXPECT_FALSE(generator->IsTerminated());
     EXPECT_EQ(generator->GetConstraintType(), StructuredConstraintType::JSON);
   }
+}
+
+TEST_F(GrammarGeneratorCreatorTest, CreateKimiK3StructuralTagGeneratorTest) {
+  if (!structural_tag_creator_) {
+    GTEST_SKIP() << "Structural-tag GrammarGeneratorCreator not available, skipping test";
+  }
+
+  EXPECT_EQ(structural_tag_creator_->GetConstraintType(), StructuredConstraintType::STRUCTURAL_TAG);
+
+  // Covers the XGrammar 0.2.5 formats emitted for Kimi-K3 required/named
+  // tool choice, including the reasoning prefix and qwen_xml string content.
+  StructuredGeneratorConfig config;
+  config.constraint_type = StructuredConstraintType::STRUCTURAL_TAG;
+  config.constraint_spec = R"({
+    "type": "structural_tag",
+    "format": {
+      "type": "sequence",
+      "elements": [
+        {
+          "type": "tag",
+          "begin": "",
+          "content": {"type": "any_text"},
+          "end": "<|close|>think<|sep|>"
+        },
+        {
+          "type": "tag",
+          "begin": "<|open|>tools<|sep|>",
+          "content": {
+            "type": "tag",
+            "begin": "<|open|>call tool=\"calc\" index=\"1\"<|sep|>",
+            "content": {
+              "type": "tag",
+              "begin": "<|open|>argument key=\"x\" type=\"string\"<|sep|>",
+              "content": {
+                "type": "json_schema",
+                "json_schema": {"type": "string"},
+                "style": "qwen_xml"
+              },
+              "end": "<|close|>argument<|sep|>"
+            },
+            "end": "<|close|>call<|sep|>"
+          },
+          "end": "<|close|>tools<|sep|>"
+        }
+      ]
+    }
+  })";
+
+  auto generator = structural_tag_creator_->CreateGenerator(config);
+  ASSERT_NE(generator, nullptr);
+  EXPECT_TRUE(generator->IsValid());
+  EXPECT_FALSE(generator->IsTerminated());
+  EXPECT_EQ(generator->GetConstraintType(), StructuredConstraintType::STRUCTURAL_TAG);
+}
+
+TEST_F(GrammarGeneratorCreatorTest, CreateKimiK3TokenAwareStructuralTagGeneratorTest) {
+  if (!structural_tag_creator_) {
+    GTEST_SKIP() << "Structural-tag GrammarGeneratorCreator not available, skipping test";
+  }
+
+  // Kimi-K3 auto tool calling uses token formats so the first <|close|>
+  // control token terminates the free-form argument body.
+  StructuredGeneratorConfig config;
+  config.constraint_type = StructuredConstraintType::STRUCTURAL_TAG;
+  config.constraint_spec = R"({
+    "type": "structural_tag",
+    "format": {
+      "type": "sequence",
+      "elements": [
+        {
+          "type": "tag",
+          "begin": "<|open|>argument key=\"x\" type=\"number\"<|sep|>",
+          "content": {
+            "type": "sequence",
+            "elements": [
+              {"type": "exclude_token"},
+              {"type": "any_tokens"}
+            ]
+          },
+          "end": {"type": "token", "token": "<|close|>"}
+        },
+        {"type": "const_string", "value": "argument<|sep|>"}
+      ]
+    }
+  })";
+
+  auto generator = structural_tag_creator_->CreateGenerator(config);
+  ASSERT_NE(generator, nullptr);
+  EXPECT_TRUE(generator->IsValid());
+  EXPECT_EQ(generator->GetConstraintType(), StructuredConstraintType::STRUCTURAL_TAG);
+}
+
+TEST_F(GrammarGeneratorCreatorTest, InvalidStructuralTagTest) {
+  if (!structural_tag_creator_) {
+    GTEST_SKIP() << "Structural-tag GrammarGeneratorCreator not available, skipping test";
+  }
+
+  StructuredGeneratorConfig config;
+  config.constraint_type = StructuredConstraintType::STRUCTURAL_TAG;
+  config.constraint_spec = R"({"type":"structural_tag","format":{"type":"unknown"}})";
+  EXPECT_THROW(structural_tag_creator_->CreateGenerator(config), std::exception);
 }
 
 TEST_F(GrammarGeneratorCreatorTest, CreateAllConstraintTypesTest) {
@@ -316,7 +425,6 @@ TEST_F(GrammarGeneratorCreatorTest, GeneratorCreatorExceptionHandlingTest) {
   test_vocab_info.initialized = true;
   test_vocab_info.vocab_type = 0;  // RAW
   test_vocab_info.add_prefix_space = false;
-  test_vocab_info.think_end_token_id = -1;
 
   try {
     auto large_creator = std::make_shared<GrammarGeneratorCreator>(test_vocab_info);
