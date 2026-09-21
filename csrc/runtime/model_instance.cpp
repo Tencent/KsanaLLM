@@ -199,4 +199,12 @@ void ModelInstance::SetForwardProfileMetrics(ProfileMetrics* pm, ForwardPerfMetr
   }
 }
 
+void ModelInstance::SetModelPerfTensorSaveContext(const ModelPerfTensorSaveContext& context) {
+  if (model_instance_) {
+    auto context_with_model_shape = context;
+    context_with_model_shape.expected_hidden_size = base_cfg_->hidden_units;
+    model_instance_->SetModelPerfTensorSaveContext(context_with_model_shape);
+  }
+}
+
 }  // namespace ksana_llm

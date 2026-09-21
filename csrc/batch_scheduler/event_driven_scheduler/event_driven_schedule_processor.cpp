@@ -1287,8 +1287,7 @@ bool EventDrivenScheduleProcessor::TryBuildAndLaunchBucketedScheduleResult(Sched
 
     result->schedule_output->schedule_id = schedule_id_++;
     result->schedule_output->enable_profile_metrics = planning_batch->enable_profile_metrics;
-    result->schedule_output->model_perf_capture_start = planning_batch->model_perf_capture_start;
-    result->schedule_output->model_perf_capture_stop = planning_batch->model_perf_capture_stop;
+    result->schedule_output->model_perf_config = planning_batch->model_perf_config;
 
     result->generation_output_group.multi_batch_id = multi_batch_id;
     result->generation_output_group.reqs.resize(dp_num_);
@@ -1375,6 +1374,7 @@ bool EventDrivenScheduleProcessor::TryBuildAndLaunchScheduleResult(ScheduleConte
 
   result->schedule_output->schedule_id = schedule_id_++;
   result->schedule_output->enable_profile_metrics = planning_batch->enable_profile_metrics;
+  result->schedule_output->model_perf_config = planning_batch->model_perf_config;
   result->generation_output_group.multi_batch_id = execution_slot_id;
   result->generation_output_group.reqs.resize(dp_num_);
   for (size_t dp_idx = 0; dp_idx < dp_num_; ++dp_idx) {

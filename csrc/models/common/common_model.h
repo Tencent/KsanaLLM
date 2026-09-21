@@ -121,6 +121,7 @@ class CommonModel : public BaseModel, public ModelDelegate {
 
   // 设置/清除 ForwardingContext 中的 ProfileMetrics 及当前子 metrics 指针。
   void SetForwardProfileMetrics(ProfileMetrics* pm, ForwardPerfMetrics* current) override;
+  void SetModelPerfTensorSaveContext(const ModelPerfTensorSaveContext& context) override;
 
   // Update response. Stop inference when the return value is true.
   bool UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tensor& output, const std::string& stage);

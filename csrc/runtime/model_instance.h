@@ -16,6 +16,7 @@
 #include "runtime/hidden_unit_buffer.h"
 #include "runtime/infer_stage.h"
 #include "runtime/profile_metrics.h"
+#include "runtime/model_perf_tensor_saver.h"
 #include "runtime/threadpool.h"
 #include "utils/search_path.h"
 #include "utils/singleton.h"
@@ -70,6 +71,7 @@ class ModelInstance {
 
   // 将 ProfileMetrics 及当前子 metrics 指针透传到底层 BaseModel。
   void SetForwardProfileMetrics(ProfileMetrics* pm, ForwardPerfMetrics* current);
+  void SetModelPerfTensorSaveContext(const ModelPerfTensorSaveContext& context);
 
   // Get  the data type.
   DataType GetWeightDataType() { return base_cfg_->weight_data_type; }

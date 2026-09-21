@@ -1,6 +1,6 @@
 # ModelPerf demo
 
-可复现的 runtime yaml、`batch_config.json` 与入口 JSON。`batch_config` 路径按规范相对 **build 工作目录** 解析，因此入口 JSON 里写成 `../tools/model_perf/demo/<name>/batch_config.json`。
+可复现的 runtime yaml、`batch_config.json` 与入口 JSON。入口 JSON 中的 `batch_config` 和 `input_token_file` 路径按规范相对 **入口 JSON 所在目录** 解析，因此示例使用 `batch_config.json` 或 `input_tokens.txt`。
 
 ```bash
 cd ${GIT_PROJECT_REPO_ROOT}/build

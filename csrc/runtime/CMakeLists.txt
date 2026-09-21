@@ -45,6 +45,8 @@ cpp_test(executor_infer_request_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/exe
 
 cpp_test(profile_metrics_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/profile_metrics_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 
+cpp_test(model_perf_tensor_saver_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/model_perf_tensor_saver_test.cpp DEPS runtime utils LIBS ${MODELS_TEST_LIBS})
+
 cpp_test(speculative_resource_profile_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/speculative/orchestration/speculative_resource_profile_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 
 cpp_test(composite_speculative_decoder_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/speculative/orchestration/composite_speculative_decoder_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

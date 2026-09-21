@@ -104,6 +104,15 @@ def snapshot_path(config: dict, output_dir: str = "") -> str:
     return os.path.join(parent if parent else os.getcwd(), "model_perf_config.json")
 
 
+def input_tokens_path(config: dict, output_dir: str = "") -> str:
+    """Return the mandatory request-token snapshot path."""
+    if output_dir:
+        return os.path.join(os.path.abspath(output_dir), "input_tokens.json")
+    result = result_json_path(config, "")
+    parent = os.path.dirname(result)
+    return os.path.join(parent if parent else os.getcwd(), "input_tokens.json")
+
+
 def expected_nsys_ranges(
     config: dict, batch_config: dict, max_step_tokens: int
 ) -> Optional[int]:
@@ -324,6 +333,13 @@ def validate_model_perf_artifacts(
     result = result_json_path(config, output_dir)
     if not os.path.isfile(result):
         raise FileNotFoundError("missing result JSON: %s" % result)
+    result_data = load_json(result)
+    config_path = result_data.get("model_perf_config_path")
+    if not isinstance(config_path, str) or not os.path.isabs(config_path):
+        raise ValueError("result JSON must contain an absolute model_perf_config_path")
+    token_snapshot = input_tokens_path(config, output_dir)
+    if not os.path.isfile(token_snapshot):
+        raise FileNotFoundError("missing input token snapshot: %s" % token_snapshot)
     if profile_tool_of(config) != "nsys":
         nsys_dir = os.path.join(os.path.abspath(output_dir), "nsys") if output_dir else ""
         if nsys_dir and os.path.isdir(nsys_dir) and os.listdir(nsys_dir):

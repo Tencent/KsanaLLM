@@ -6,5 +6,5 @@
   "sync_ops": true,
   "profile_tool": "none",
   "capture_stat_range": false,
-  "batch_config": "../tools/model_perf/demo/dsv2_lite_tp2/batch_config.json"
+  "batch_config": "batch_config.json"
 }

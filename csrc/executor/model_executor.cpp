@@ -64,6 +64,8 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
 
   const bool gpu_input_already_prepared = model_input->gpu_input_ready;
   const bool need_profile = model_input->schedule_output && model_input->schedule_output->enable_profile_metrics;
+  const bool need_tensor_save = model_input->schedule_output &&
+                                model_input->schedule_output->model_perf_config.tensor_save.enabled;
   ProfileMetrics* profile_root = ResolveProfileRoot(model_input, model_output);
   ForwardPerfMetrics* current_sub = nullptr;
   int64_t forward_begin_ns = 0;
@@ -78,6 +80,9 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
       }
     }
     model_instance_->SetForwardProfileMetrics(profile_root, current_sub);
+  }
+  if (need_tensor_save) {
+    model_instance_->SetModelPerfTensorSaveContext(model_input->schedule_output->model_perf_config.tensor_save);
   }
   Status result_status = Status();
 #ifdef ENABLE_CUDA
@@ -111,6 +116,10 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
 #endif
     current_sub->forward_time_ns = ModelPerfNowNs() - forward_begin_ns;
     model_instance_->SetForwardProfileMetrics(nullptr, nullptr);
+  }
+  if (need_tensor_save) {
+    ModelPerfTensorSaveContext disabled_context;
+    model_instance_->SetModelPerfTensorSaveContext(disabled_context);
   }
   // 透传本步 (req_id, last_offset) 设备指针, 供 HandlePostprocess 内 WriteRing 写入 ring slot.
   // build-ahead 关闭或尚未 fill 时 GetCurBatchPairs 返回 nullptr/0, WriteRing 不会被调用.

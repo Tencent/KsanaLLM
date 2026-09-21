@@ -97,6 +97,10 @@ struct MoeLayerParameters : public BaseLayerParameters {
 // knowing the concrete subtype.
 class BaseMoeLayer : public BaseLayer {
  public:
+  void SetModelPerfForwardingContext(ForwardingContext* forwarding_context) {
+    model_perf_forwarding_context_ = forwarding_context;
+  }
+
   // Unified typed Forward for all MoE layer variants.
   // eplb_map, e_score_bias, input_ids may be nullptr when unused (e.g., Marlin path).
   virtual Status Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,
@@ -138,6 +142,8 @@ class BaseMoeLayer : public BaseLayer {
   }
 
  protected:
+  void SaveModelPerfTensor(const Tensor& tensor, const std::string& tensor_name);
+
   // Helper: launches SharedExpert on secondary stream (host-async). Called at most
   // once per Forward(), only when all overlap preconditions are met. Implementation
   // lives in base_moe_layer.cpp to keep this header free of heavy includes.
@@ -154,6 +160,7 @@ class BaseMoeLayer : public BaseLayer {
   std::vector<Tensor>* overlap_hidden_in_ = nullptr;
   std::vector<Tensor>* overlap_reduce_buffer_ = nullptr;
   bool overlap_is_multi_token_forward_ = false;
+  ForwardingContext* model_perf_forwarding_context_ = nullptr;
 
  protected:
   MoeLayerParameters params_;

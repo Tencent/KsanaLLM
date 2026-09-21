@@ -11,6 +11,7 @@
 #include "runtime/forward_request.h"
 #include "runtime/hidden_unit_buffer.h"
 #include "runtime/profile_metrics.h"
+#include "runtime/model_perf_tensor_saver.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
 
@@ -80,6 +81,7 @@ class BaseModel {
 
   // 设置 / 清除 ForwardingContext 中的 ProfileMetrics 及当前子 metrics 指针。
   virtual void SetForwardProfileMetrics(ProfileMetrics* pm, ForwardPerfMetrics* current) {}
+  virtual void SetModelPerfTensorSaveContext(const ModelPerfTensorSaveContext& context) {}
 
   BufferManager* GetBufferManager() { return &buffer_mgr_; }
 

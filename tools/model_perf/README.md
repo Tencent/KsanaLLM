@@ -12,7 +12,7 @@ python/serving_server.py [框架原有参数...] \
 ## 前置
 
 - runtime yaml 使用 event-driven scheduler（`scheduler_type: 1`）。
-- 已编译；工作目录为 `${KSANA_BUILD_DIR:-<repo>/build}`，以便加载 `./lib`。相对路径（含 `batch_config`）相对该工作目录解析。
+- 已编译；工作目录为 `${KSANA_BUILD_DIR:-<repo>/build}`，以便加载 `./lib`。入口配置引用的相对路径（含 `batch_config` 和 `input_token_file`）相对该入口 `model_perf_config.json` 所在目录解析。
 - `profile_tool=nsys` 时 PATH 中要有 `nsys`，且必须给出 `--model-perf-output-dir`。
 - `ENABLE_ACL` 路径下不会执行 `StartPerf()`，请在 GPU 环境使用。
 - batch 里 `dp_id > 0` 时，yaml 的 `setting.global.attn_data_para_size` 须覆盖到对应 DP。
@@ -42,7 +42,7 @@ python ../python/serving_server.py \
 
 ```json
 {
-  "batch_config": "../tools/model_perf/demo/dsv2_lite_tp2/batch_config.json",
+  "batch_config": "batch_config.json",
   "output_file": "model_perf_result.json",
   "profile_tool": "none",
   "sync_ops": true
@@ -56,6 +56,7 @@ JSON-only 命令与上一节 demo 相同，入口文件用 `model_perf_config.js
 | 路径 | 内容 |
 | --- | --- |
 | `<output_dir>/model_perf_config.json` | 补齐默认字段后的入口配置快照 |
+| `<output_dir>/input_tokens.json` | 实际执行 request 的 prefix/query token 快照 |
 | `<output_dir>/model_perf_result.json` | 宏观计时 JSON（若 `output_file` 为相对路径） |
 
 此时**不得**出现 nsys 报告，也不得要求 `cudaProfilerApi` 等待。未给出 `--model-perf-output-dir` 时，相对 `output_file` 相对 cwd，快照写到结果文件所在目录。
@@ -66,7 +67,7 @@ JSON-only 命令与上一节 demo 相同，入口文件用 `model_perf_config.js
 
 ```json
 {
-  "batch_config": "../tools/model_perf/demo/dsv2_lite_tp2/batch_config.json",
+  "batch_config": "batch_config.json",
   "output_file": "model_perf_result.json",
   "profile_tool": "nsys",
   "capture_stat_range": true,
@@ -97,6 +98,7 @@ python ../python/serving_server.py \
 
 - 缺 `batch_config`、非法 `profile_tool` / `output_level`
 - `profile_tool=nsys` 但未给 `--model-perf-output-dir`
+- `config_dir` 与 `output_dir` 相同，或 `config_dir` 位于 `output_dir` 内
 - 调度器不支持本模式、OOM、写盘失败、空 batch / 全部 skip
 - `warmup_rounds + stat_rounds == 0`
 

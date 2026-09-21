@@ -11,6 +11,12 @@
 
 namespace ksana_llm {
 
+void BaseMoeLayer::SaveModelPerfTensor(const Tensor& tensor, const std::string& tensor_name) {
+  if (model_perf_forwarding_context_ != nullptr) {
+    model_perf_forwarding_context_->save_tensor(tensor, fmt::format("layer{}", params_.layer_idx), tensor_name);
+  }
+}
+
 // Caller has already verified using_deepep_ && shared_expert_for_overlap_ &&
 // overlap_forwarding_context_. Body is host-async: it only enqueues kernels onto
 // secondary_stream and records an event; primary stream is untouched.

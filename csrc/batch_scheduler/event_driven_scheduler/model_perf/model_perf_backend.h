@@ -24,6 +24,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -67,6 +68,10 @@ struct ProfileMetricsSummary {
 };
 
 struct ModelPerfConfig {
+  std::string model_perf_config_path;
+  std::string config_dir;
+  std::string batch_config_path;
+  std::string input_token_file_path;
   std::string output_file;
   std::string output_dir;
   std::string profile_tool = "none";
@@ -78,6 +83,13 @@ struct ModelPerfConfig {
   bool sync_ops = true;
   // Run N: let the stat rounds drive executor-side cudaProfilerStart/Stop.
   bool capture_stat_range = false;
+  bool generate_input_token_kv_cache = false;
+  uint32_t save_tensor_at_n_round = 0;
+  std::string save_tensor_format = "txt";
+  uint32_t saved_tensor_txt_elemt_size = 10;
+  std::string saved_tensor_dir;
+  std::string input_token_generator = "auto";
+  std::string input_token_file;
 };
 
 struct PerfRequestSpec {
@@ -107,6 +119,21 @@ struct SkippedBatchRecord {
   size_t max_step_token_num = 0;
 };
 
+struct InputTokenRequestSnapshot {
+  size_t request_index = 0;
+  size_t dp_id = 0;
+  size_t input_token_len = 0;
+  size_t query_token_num = 0;
+  std::vector<int> input_tokens;
+  std::vector<int> query_tokens;
+};
+
+struct InputTokenBatchSnapshot {
+  std::string batch_id;
+  size_t json_batch_idx = 0;
+  std::vector<InputTokenRequestSnapshot> requests;
+};
+
 // ENABLE_MODEL_PERF=1。单独为真不得激活 ModelPerf。
 bool ModelPerfEnvEnabled();
 // 双开关：环境变量为 1 且 CLI 配置路径非空。
@@ -117,6 +144,8 @@ bool ModelPerfRequested(const std::string& config_path);
 // ─────────────────────────────────────────────────────────────────────────────
 
 struct PerfReqState {
+  enum class Phase { kQuery, kPrefix };
+
   // 原始 spec
   size_t input_token_len = 0;
   size_t query_token_num = 0;
@@ -127,6 +156,11 @@ struct PerfReqState {
   size_t snap_kv_cached_token_num = 0;
   ScheduleTaskWorkload snap_planning_workload;
   ScheduleTaskWorkload snap_remaining_workload;
+
+  std::vector<int> input_tokens;
+  Phase phase = Phase::kQuery;
+  size_t prefix_tokens_ready = 0;
+  size_t prefix_chunk_token_num = 0;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -185,7 +219,11 @@ class ModelPerfBackend : public ScheduleBackendInterface {
 
   // 写出聚合结果 JSON 文件（失败则 KLLM_THROW）
   void Finalize();
+  void BuildInputTokenSnapshots();
+  void WriteInputTokenSnapshot();
   void WriteEffectiveConfigSnapshot(const std::string& batch_config_path);
+
+  void ValidateAndLoadInputTokenFile(const std::vector<PerfBatchSpec>& batches);
 
   void EmitStopForAllPerfReqs(const ScheduleContext& context, std::vector<ScheduleBackendEvent>& events,
                               const Status& status);
@@ -193,6 +231,8 @@ class ModelPerfBackend : public ScheduleBackendInterface {
   // ── 配置 ───────────────────────────────────────────────────────────────────
   ModelPerfConfig config_;
   std::vector<PerfBatchSpec> batches_;
+  std::vector<std::vector<int>> input_token_file_lines_;
+  std::vector<InputTokenBatchSnapshot> input_token_snapshots_;
   uint32_t vocab_size_ = 0;
   size_t block_token_num_ = 0;
   size_t attn_dp_size_ = 1;

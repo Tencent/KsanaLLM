@@ -4,10 +4,28 @@
 
 #include "models/base/forwarding_context.h"
 
+#include <utility>
+
 #include "runtime/fast_path_controller.h"
 #include "utils/singleton.h"
 
 namespace ksana_llm {
+
+void ForwardingContext::SetModelPerfTensorSaveContext(const ModelPerfTensorSaveContext& context) {
+  model_perf_tensor_saver_.reset();
+  if (context.enabled) {
+    ModelPerfTensorSaveContext rank_context = context;
+    rank_context.rank = rank_;
+    model_perf_tensor_saver_ = std::make_unique<ModelPerfTensorSaver>(std::move(rank_context));
+  }
+}
+
+void ForwardingContext::ClearModelPerfTensorSaveContext() { model_perf_tensor_saver_.reset(); }
+
+void ForwardingContext::save_tensor(const Tensor& tensor, const std::string& layer_name,
+                                    const std::string& tensor_name) {
+  if (model_perf_tensor_saver_ != nullptr) model_perf_tensor_saver_->Save(tensor, layer_name, tensor_name);
+}
 
 size_t ComputeDecodeOnlyStepTokenNum(size_t max_batch_size, size_t max_decode_tokens_per_req,
                                      size_t attn_data_parallel_size) {

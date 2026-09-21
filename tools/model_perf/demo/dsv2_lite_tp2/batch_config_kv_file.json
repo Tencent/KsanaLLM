@@ -1,0 +1,38 @@
+{
+  "batches": [
+    {
+      "batch_id": "file_prefix_2req",
+      "warmup_rounds": 1,
+      "stat_rounds": 1,
+      "dp_batches": [
+        {
+          "dp_id": 0,
+          "requests": [
+            {
+              "input_token_len": 512,
+              "query_token_num": 512,
+              "req_num": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "batch_id": "file_prefix_1req",
+      "warmup_rounds": 1,
+      "stat_rounds": 1,
+      "dp_batches": [
+        {
+          "dp_id": 0,
+          "requests": [
+            {
+              "input_token_len": 256,
+              "query_token_num": 256,
+              "req_num": 1
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

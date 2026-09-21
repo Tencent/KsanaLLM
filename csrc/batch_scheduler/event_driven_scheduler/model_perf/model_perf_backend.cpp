@@ -5,11 +5,15 @@
 
 #include "batch_scheduler/event_driven_scheduler/model_perf/model_perf_backend.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <sstream>
 #include <set>
 #include <unordered_set>
 
@@ -42,6 +46,84 @@ void PrintPerfBatchStart(const std::string& msg) {
 void PrintPerfBatchDone(const std::string& suffix) {
   std::cout << suffix << std::endl;
   std::cout.flush();
+}
+
+bool IsModelPerfWriter() {
+  const char* executor_id = std::getenv("KSANA_EXECUTOR_ID");
+  return executor_id == nullptr || std::string(executor_id) == "0";
+}
+
+void ValidateModelPerfOutputDir(const std::string& config_dir, const std::string& output_dir) {
+  if (output_dir.empty()) {
+    return;
+  }
+
+  std::error_code ec;
+  const std::filesystem::path canonical_config_dir = std::filesystem::weakly_canonical(config_dir, ec);
+  if (ec) {
+    KLLM_THROW(fmt::format("ModelPerfBackend: cannot resolve config directory '{}': {}", config_dir, ec.message()));
+  }
+  const std::filesystem::path canonical_output_dir = std::filesystem::weakly_canonical(output_dir, ec);
+  if (ec) {
+    KLLM_THROW(fmt::format("ModelPerfBackend: cannot resolve output directory '{}': {}", output_dir, ec.message()));
+  }
+
+  if (canonical_config_dir == canonical_output_dir) {
+    KLLM_THROW("ModelPerfBackend: config directory and output directory must be different");
+  }
+
+  const auto normalized_output = canonical_output_dir.lexically_normal();
+  ec.clear();
+  const auto current_dir = std::filesystem::weakly_canonical(std::filesystem::current_path(), ec);
+  const char* home = std::getenv("HOME");
+  ec.clear();
+  const auto home_dir = home == nullptr
+                            ? std::filesystem::path()
+                            : std::filesystem::weakly_canonical(std::filesystem::path(home), ec);
+  if (normalized_output == std::filesystem::path("/") || normalized_output == current_dir ||
+      (!home_dir.empty() && normalized_output == home_dir)) {
+    KLLM_THROW(fmt::format("ModelPerfBackend: refusing to recursively clean dangerous output directory '{}'",
+                           normalized_output.string()));
+  }
+  for (const auto& component : normalized_output) {
+    if (component == ".git") {
+      KLLM_THROW(fmt::format("ModelPerfBackend: refusing to clean output directory inside a git worktree '{}'",
+                             normalized_output.string()));
+    }
+  }
+
+  const std::filesystem::path relative_config =
+      canonical_config_dir.lexically_relative(canonical_output_dir);
+  if (!relative_config.empty() && relative_config != "." && !relative_config.is_absolute() &&
+      *relative_config.begin() != std::filesystem::path("..")) {
+    KLLM_THROW(fmt::format("ModelPerfBackend: config directory '{}' must not be inside output directory '{}'",
+                           canonical_config_dir.string(), canonical_output_dir.string()));
+  }
+}
+
+void CleanModelPerfOutputDir(const std::string& output_dir) {
+  if (output_dir.empty() || !IsModelPerfWriter()) {
+    return;
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(output_dir, ec);
+  if (ec) {
+    KLLM_THROW(fmt::format("ModelPerfBackend: cannot create output directory '{}': {}", output_dir, ec.message()));
+  }
+  size_t removed_entries = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(output_dir, ec)) {
+    if (ec) {
+      KLLM_THROW(fmt::format("ModelPerfBackend: cannot inspect output directory '{}': {}", output_dir, ec.message()));
+    }
+    std::filesystem::remove_all(entry.path(), ec);
+    if (ec) {
+      KLLM_THROW(fmt::format("ModelPerfBackend: cannot clean output entry '{}': {}", entry.path().string(),
+                             ec.message()));
+    }
+    ++removed_entries;
+  }
+  KLLM_LOG_INFO << "ModelPerfBackend: validated config; cleaned " << removed_entries << " output entries from "
+                << output_dir;
 }
 
 MetricMeanStddev ComputeMeanStddev(const std::vector<double>& values) {
@@ -187,10 +269,31 @@ ModelPerfBackend::ModelPerfBackend(const BatchSchedulerConfig& batch_scheduler_c
   if (attn_dp_size_ == 0) {
     KLLM_THROW("ModelPerfBackend: attn_dp_size must be > 0");
   }
+  config_.model_perf_config_path = std::filesystem::absolute(config_path).lexically_normal().string();
+  config_.config_dir = std::filesystem::path(config_.model_perf_config_path).parent_path().string();
   if (!output_dir.empty()) {
     config_.output_dir = std::filesystem::absolute(output_dir).string();
   }
-  LoadConfig(config_path);
+  ValidateModelPerfOutputDir(config_.config_dir, config_.output_dir);
+  LoadConfig(config_.model_perf_config_path);
+
+  // Do not delete an existing output directory until LoadConfig has completed
+  // all model-perf validation, including batch and input-token validation.
+  CleanModelPerfOutputDir(config_.output_dir);
+
+  if (config_.save_tensor_at_n_round != 0) {
+    const std::filesystem::path result_path = std::filesystem::absolute(config_.output_file);
+    config_.saved_tensor_dir = (result_path.parent_path() / "saved_tensors").string();
+    std::error_code ec;
+    std::filesystem::create_directories(config_.saved_tensor_dir, ec);
+    if (ec) {
+      KLLM_THROW(fmt::format("ModelPerfBackend: cannot create tensor output directory '{}': {}",
+                             config_.saved_tensor_dir, ec.message()));
+    }
+  }
+  if (IsModelPerfWriter()) {
+    WriteEffectiveConfigSnapshot(config_.batch_config_path);
+  }
   KLLM_LOG_INFO << "ModelPerfBackend initialized, batches=" << batches_.size()
                 << ", output_file=" << config_.output_file
                 << ", output_level=" << (config_.output_level == ModelPerfOutputLevel::kSummary ? "summary" : "detail")
@@ -208,6 +311,9 @@ void ModelPerfBackend::LoadConfig(const std::string& config_path) {
   nlohmann::json cfg_json;
   cfg_file >> cfg_json;
 
+  const std::string batch_config_ref = cfg_json.value("batch_config", std::string());
+  config_.batch_config_path = batch_config_ref;
+
   std::filesystem::path output_file = cfg_json.value("output_file", "model_perf_result.json");
   if (!config_.output_dir.empty() && output_file.is_relative()) {
     output_file = std::filesystem::path(config_.output_dir) / output_file;
@@ -218,6 +324,31 @@ void ModelPerfBackend::LoadConfig(const std::string& config_path) {
   config_.token_seed = cfg_json.value("token_seed", static_cast<uint32_t>(42));
   config_.sync_ops = cfg_json.value("sync_ops", true);
   config_.profile_tool = cfg_json.value("profile_tool", "none");
+  if (cfg_json.contains("generate_input_token_kv_cache") &&
+      !cfg_json["generate_input_token_kv_cache"].is_boolean()) {
+    KLLM_THROW("ModelPerfBackend: generate_input_token_kv_cache must be a boolean");
+  }
+  if (cfg_json.contains("input_token_generator") && !cfg_json["input_token_generator"].is_string()) {
+    KLLM_THROW("ModelPerfBackend: input_token_generator must be a string");
+  }
+  if (cfg_json.contains("input_token_file") && !cfg_json["input_token_file"].is_string()) {
+    KLLM_THROW("ModelPerfBackend: input_token_file must be a string");
+  }
+  config_.generate_input_token_kv_cache = cfg_json.value("generate_input_token_kv_cache", false);
+  config_.input_token_generator = cfg_json.value("input_token_generator", std::string("auto"));
+  config_.input_token_file = cfg_json.value("input_token_file", std::string());
+  config_.input_token_file_path = config_.input_token_file;
+  if (!config_.input_token_file_path.empty() && !std::filesystem::path(config_.input_token_file_path).is_absolute()) {
+    config_.input_token_file_path =
+        (std::filesystem::path(config_.config_dir) / config_.input_token_file_path).lexically_normal().string();
+  }
+  if (config_.input_token_generator != "auto" && config_.input_token_generator != "file") {
+    KLLM_THROW(fmt::format("ModelPerfBackend: invalid input_token_generator '{}', expected 'auto' or 'file'",
+                           config_.input_token_generator));
+  }
+  if (config_.input_token_generator == "file" && config_.input_token_file.empty()) {
+    KLLM_THROW("ModelPerfBackend: input_token_generator=file requires input_token_file");
+  }
   if (config_.profile_tool != "none" && config_.profile_tool != "nsys") {
     KLLM_THROW(
         fmt::format("ModelPerfBackend: invalid profile_tool '{}', expected 'none' or 'nsys'", config_.profile_tool));
@@ -226,24 +357,42 @@ void ModelPerfBackend::LoadConfig(const std::string& config_path) {
     KLLM_THROW("ModelPerfBackend: profile_tool=nsys requires --model-perf-output-dir");
   }
   config_.capture_stat_range = config_.profile_tool == "nsys" && cfg_json.value("capture_stat_range", false);
-
-  if (!config_.output_dir.empty()) {
-    std::error_code ec;
-    std::filesystem::create_directories(config_.output_dir, ec);
-    if (ec) {
-      KLLM_THROW(
-          fmt::format("ModelPerfBackend: cannot create output directory '{}': {}", config_.output_dir, ec.message()));
-    }
+  if (cfg_json.contains("save_tensor_at_n_round") && !cfg_json["save_tensor_at_n_round"].is_number_unsigned()) {
+    KLLM_THROW("ModelPerfBackend: save_tensor_at_n_round must be an unsigned integer");
+  }
+  if (cfg_json.contains("save_tensor_format") && !cfg_json["save_tensor_format"].is_string()) {
+    KLLM_THROW("ModelPerfBackend: save_tensor_format must be a string");
+  }
+  if (cfg_json.contains("saved_tensor_txt_elemt_size") &&
+      !cfg_json["saved_tensor_txt_elemt_size"].is_number_unsigned()) {
+    KLLM_THROW("ModelPerfBackend: saved_tensor_txt_elemt_size must be an unsigned integer");
+  }
+  config_.save_tensor_at_n_round = cfg_json.value("save_tensor_at_n_round", static_cast<uint32_t>(0));
+  config_.save_tensor_format = cfg_json.value("save_tensor_format", std::string("txt"));
+  config_.saved_tensor_txt_elemt_size =
+      cfg_json.value("saved_tensor_txt_elemt_size", static_cast<uint32_t>(10));
+  if (config_.save_tensor_format != "txt" && config_.save_tensor_format != "safetensors") {
+    KLLM_THROW(fmt::format("ModelPerfBackend: invalid save_tensor_format '{}'", config_.save_tensor_format));
+  }
+  if (config_.save_tensor_at_n_round != 0 && config_.saved_tensor_txt_elemt_size == 0) {
+    KLLM_THROW("ModelPerfBackend: saved_tensor_txt_elemt_size must be > 0");
   }
 
   if (!cfg_json.contains("batch_config")) {
     KLLM_THROW("ModelPerfBackend: model_perf_config.json missing 'batch_config' field");
   }
-  std::string batch_config_path = cfg_json["batch_config"].get<std::string>();
+  if (!cfg_json["batch_config"].is_string() || batch_config_ref.empty()) {
+    KLLM_THROW("ModelPerfBackend: batch_config must be a non-empty string");
+  }
+  std::filesystem::path batch_config_path = batch_config_ref;
+  if (batch_config_path.is_relative()) {
+    batch_config_path = std::filesystem::path(config_.config_dir) / batch_config_path;
+  }
+  batch_config_path = batch_config_path.lexically_normal();
 
   std::ifstream batch_file(batch_config_path);
   if (!batch_file.is_open()) {
-    KLLM_THROW(fmt::format("ModelPerfBackend: cannot open batch_config '{}'", batch_config_path));
+    KLLM_THROW(fmt::format("ModelPerfBackend: cannot open batch_config '{}'", batch_config_path.string()));
   }
   nlohmann::json batch_json;
   batch_file >> batch_json;
@@ -314,12 +463,191 @@ void ModelPerfBackend::LoadConfig(const std::string& config_path) {
     KLLM_LOG_WARNING << "ModelPerfBackend: skipped " << skipped_batch_count
                      << " batch(es) due to max_step_token_num limit=" << max_step_token_num;
   }
-  WriteEffectiveConfigSnapshot(batch_config_path);
+  if (config_.save_tensor_at_n_round != 0) {
+    if (!config_.generate_input_token_kv_cache) {
+      KLLM_THROW("ModelPerfBackend: tensor saving requires generate_input_token_kv_cache=true");
+    }
+    for (const auto& batch : batches_) {
+      const size_t total_rounds = static_cast<size_t>(batch.warmup_rounds + batch.stat_rounds);
+      if (config_.save_tensor_at_n_round > total_rounds) {
+        KLLM_THROW(fmt::format("ModelPerfBackend: save_tensor_at_n_round={} exceeds batch '{}' total rounds {}",
+                               config_.save_tensor_at_n_round, batch.batch_id, total_rounds));
+      }
+      bool has_prefix = false;
+      for (const auto& dp : batch.dp_batches) {
+        for (const auto& req : dp.requests) has_prefix = has_prefix || req.input_token_len > 0;
+      }
+      if (!has_prefix) {
+        KLLM_THROW(fmt::format("ModelPerfBackend: tensor saving requires a positive prefix in batch '{}'",
+                               batch.batch_id));
+      }
+    }
+  }
+  ValidateAndLoadInputTokenFile(batches_);
   KLLM_LOG_INFO << "ModelPerfBackend: loaded " << batches_.size() << " batch spec(s)";
+}
+
+void ModelPerfBackend::ValidateAndLoadInputTokenFile(const std::vector<PerfBatchSpec>& batches) {
+  input_token_file_lines_.clear();
+  if (config_.input_token_generator != "file") {
+    return;
+  }
+
+  std::ifstream token_file(config_.input_token_file_path);
+  if (!token_file.is_open()) {
+    KLLM_THROW(fmt::format("ModelPerfBackend: cannot open input_token_file '{}'", config_.input_token_file_path));
+  }
+  std::string line;
+  size_t line_number = 0;
+  while (std::getline(token_file, line)) {
+    ++line_number;
+    std::istringstream stream(line);
+    std::vector<int> tokens;
+    std::string field;
+    while (stream >> field) {
+      if (!field.empty() && field[0] == '-') {
+        KLLM_THROW(fmt::format("ModelPerfBackend: input_token_file line {} contains negative token '{}'", line_number,
+                               field));
+      }
+      size_t parsed = 0;
+      std::uint64_t value = 0;
+      try {
+        value = std::stoull(field, &parsed, 10);
+      } catch (...) {
+        KLLM_THROW(fmt::format("ModelPerfBackend: input_token_file line {} contains invalid token '{}'", line_number,
+                               field));
+      }
+      if (parsed != field.size() || value > std::numeric_limits<int>::max()) {
+        KLLM_THROW(fmt::format("ModelPerfBackend: input_token_file line {} token '{}' is not a non-negative int",
+                               line_number, field));
+      }
+      tokens.push_back(static_cast<int>(value));
+    }
+    if (!tokens.empty()) {
+      input_token_file_lines_.push_back(std::move(tokens));
+    }
+  }
+  if (input_token_file_lines_.empty()) {
+    KLLM_THROW("ModelPerfBackend: input_token_file has no valid non-empty lines");
+  }
+
+  for (const auto& batch : batches) {
+    // File rows are assigned from the beginning for every executable batch.
+    size_t file_request_index = 0;
+    for (const auto& dp : batch.dp_batches) {
+      for (const auto& request : dp.requests) {
+        const size_t total_token_len = request.input_token_len + request.query_token_num;
+        for (int n = 0; n < request.req_num; ++n, ++file_request_index) {
+          const size_t row_index = file_request_index % input_token_file_lines_.size();
+          if (input_token_file_lines_[row_index].size() < total_token_len) {
+            KLLM_THROW(fmt::format(
+                "ModelPerfBackend: input_token_file line {} has {} tokens, requires {} for batch '{}'",
+                row_index + 1, input_token_file_lines_[row_index].size(), total_token_len, batch.batch_id));
+          }
+        }
+      }
+    }
+  }
+}
+
+void ModelPerfBackend::BuildInputTokenSnapshots() {
+  input_token_snapshots_.clear();
+  input_token_snapshots_.reserve(batches_.size());
+  for (const auto& batch : batches_) {
+    InputTokenBatchSnapshot batch_snapshot;
+    batch_snapshot.batch_id = batch.batch_id;
+    batch_snapshot.json_batch_idx = batch.json_batch_idx;
+    // Keep this mapping identical to ValidateAndLoadInputTokenFile: each batch
+    // starts consuming file rows at row zero, including after a short batch.
+    size_t file_request_index = 0;
+    size_t request_index = 0;
+    for (const auto& dp : batch.dp_batches) {
+      for (const auto& req : dp.requests) {
+        const size_t total_token_len = req.input_token_len + req.query_token_num;
+        for (int n = 0; n < req.req_num; ++n) {
+          std::vector<int> tokens;
+          if (config_.input_token_generator == "file") {
+            const auto& source_line = input_token_file_lines_[file_request_index % input_token_file_lines_.size()];
+            if (source_line.size() < total_token_len) {
+              KLLM_THROW(fmt::format(
+                  "ModelPerfBackend: input_token_file line {} has {} tokens, requires {} for batch '{}'",
+                  file_request_index % input_token_file_lines_.size() + 1, source_line.size(), total_token_len,
+                  batch.batch_id));
+            }
+            tokens.assign(source_line.begin(), source_line.begin() + total_token_len);
+            ++file_request_index;
+          } else {
+            const uint32_t req_seed =
+                config_.token_seed ^ static_cast<uint32_t>(batch.json_batch_idx * 100000u + dp.dp_id * 10000u + n);
+            GenerateTokens(total_token_len, req_seed, vocab_size_, tokens);
+          }
+
+          InputTokenRequestSnapshot request_snapshot;
+          request_snapshot.request_index = request_index++;
+          request_snapshot.dp_id = dp.dp_id;
+          request_snapshot.input_token_len = req.input_token_len;
+          request_snapshot.query_token_num = req.query_token_num;
+          request_snapshot.input_tokens.assign(tokens.begin(), tokens.begin() + req.input_token_len);
+          request_snapshot.query_tokens.assign(tokens.begin() + req.input_token_len, tokens.end());
+          batch_snapshot.requests.push_back(std::move(request_snapshot));
+        }
+      }
+    }
+    input_token_snapshots_.push_back(std::move(batch_snapshot));
+  }
+}
+
+void ModelPerfBackend::WriteInputTokenSnapshot() {
+  // The request-token artifact is emitted directly by the engine-side
+  // ModelPerfBackend. Only the designated writer writes it; all TP ranks still
+  // construct and execute the same frozen request shapes.
+  nlohmann::json snapshot;
+  snapshot["batches"] = nlohmann::json::array();
+  for (const auto& batch : input_token_snapshots_) {
+    nlohmann::json batch_json = {{"batch_id", batch.batch_id}, {"json_batch_idx", batch.json_batch_idx}};
+    batch_json["requests"] = nlohmann::json::array();
+    for (const auto& request : batch.requests) {
+      batch_json["requests"].push_back({
+          {"request_index", request.request_index},
+          {"dp_id", request.dp_id},
+          {"input_token_len", request.input_token_len},
+          {"query_token_num", request.query_token_num},
+          {"input_tokens", request.input_tokens},
+          {"query_tokens", request.query_tokens},
+      });
+    }
+    snapshot["batches"].push_back(std::move(batch_json));
+  }
+
+  std::filesystem::path result_path = std::filesystem::absolute(config_.output_file);
+  const std::filesystem::path snapshot_path =
+      config_.output_dir.empty() ? result_path.parent_path() / "input_tokens.json"
+                                 : std::filesystem::path(config_.output_dir) / "input_tokens.json";
+  std::error_code ec;
+  std::filesystem::create_directories(snapshot_path.parent_path(), ec);
+  if (ec) {
+    KLLM_THROW(fmt::format("ModelPerfBackend: cannot create input token snapshot directory '{}': {}",
+                           snapshot_path.parent_path().string(), ec.message()));
+  }
+
+  std::ofstream snapshot_file(snapshot_path);
+  if (!snapshot_file.is_open()) {
+    KLLM_THROW(fmt::format("ModelPerfBackend: cannot write input token snapshot '{}'", snapshot_path.string()));
+  }
+  snapshot_file << snapshot.dump(2);
+  snapshot_file.flush();
+  if (!snapshot_file.good()) {
+    KLLM_THROW(fmt::format("ModelPerfBackend: failed while writing input token snapshot '{}'", snapshot_path.string()));
+  }
+  snapshot_file.close();
+  if (snapshot_file.fail()) {
+    KLLM_THROW(fmt::format("ModelPerfBackend: failed while closing input token snapshot '{}'", snapshot_path.string()));
+  }
 }
 
 void ModelPerfBackend::WriteEffectiveConfigSnapshot(const std::string& batch_config_path) {
   nlohmann::json snapshot = {
+      {"model_perf_config_path", config_.model_perf_config_path},
       {"batch_config", batch_config_path},
       {"output_file", config_.output_file},
       {"output_level", config_.output_level == ModelPerfOutputLevel::kSummary ? "summary" : "detail"},
@@ -328,6 +656,12 @@ void ModelPerfBackend::WriteEffectiveConfigSnapshot(const std::string& batch_con
       {"profile_tool", config_.profile_tool},
       {"capture_stat_range", config_.capture_stat_range},
       {"metrics_granularity", config_.metrics_granularity},
+      {"generate_input_token_kv_cache", config_.generate_input_token_kv_cache},
+      {"save_tensor_at_n_round", config_.save_tensor_at_n_round},
+      {"save_tensor_format", config_.save_tensor_format},
+      {"saved_tensor_txt_elemt_size", config_.saved_tensor_txt_elemt_size},
+      {"input_token_generator", config_.input_token_generator},
+      {"input_token_file", config_.input_token_file},
   };
 
   std::filesystem::path snapshot_dir;
@@ -455,6 +789,13 @@ void ModelPerfBackend::StartPerf() {
   PrintPerfStdout("[ModelPerf] Starting performance profiling, total_batches=" + std::to_string(batches_.size()) +
                   ", output_file=" + config_.output_file);
 
+  // Construct and persist every request sequence before the first forward. The
+  // scheduler and all warmup/stat rounds then reuse this exact token snapshot.
+  BuildInputTokenSnapshots();
+  if (IsModelPerfWriter()) {
+    WriteInputTokenSnapshot();
+  }
+
   for (size_t batch_idx = 0; batch_idx < batches_.size(); ++batch_idx) {
     if (stopped_.load()) break;
 
@@ -498,6 +839,7 @@ void ModelPerfBackend::StartPerf() {
 
     {
       std::lock_guard<std::mutex> lock(req_spec_mutex_);
+      size_t request_index = 0;
 
       for (const auto& dp_spec : batch_spec.dp_batches) {
         for (const auto& req_spec : dp_spec.requests) {
@@ -510,12 +852,10 @@ void ModelPerfBackend::StartPerf() {
             python_input->sampling_config.max_new_tokens = 1;
             python_input->sampling_config.ignore_eos = true;
             python_input->sampling_config.topk = 1;
-            const size_t total_token_len = req_spec.input_token_len + req_spec.query_token_num;
-            const uint32_t req_seed =
-                config_.token_seed ^
-                static_cast<uint32_t>(batch_spec.json_batch_idx * 100000u + dp_spec.dp_id * 10000u +
-                                      static_cast<size_t>(n));
-            GenerateTokens(total_token_len, req_seed, vocab_size_, python_input->input_tokens);
+            const auto& token_snapshot = input_token_snapshots_[batch_idx].requests[request_index++];
+            python_input->input_tokens = token_snapshot.input_tokens;
+            python_input->input_tokens.insert(python_input->input_tokens.end(), token_snapshot.query_tokens.begin(),
+                                              token_snapshot.query_tokens.end());
 
             auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
             auto req = std::make_shared<Request>(python_input, req_ctx);
@@ -540,10 +880,14 @@ void ModelPerfBackend::StartPerf() {
             // ── 注册 PerfReqState（供 Schedule 使用）─────────────────────
             for (auto& ir : infer_req_group) {
               PerfReqState state;
-              state.input_token_len = req_spec.input_token_len;
-              state.query_token_num = req_spec.query_token_num;
-              state.dp_idx = dp_spec.dp_id;
-              state.kv_allocated = false;
+               state.input_token_len = req_spec.input_token_len;
+               state.query_token_num = req_spec.query_token_num;
+               state.dp_idx = dp_spec.dp_id;
+               state.input_tokens = python_input->input_tokens;
+               state.phase = (config_.generate_input_token_kv_cache && req_spec.input_token_len > 0)
+                                 ? PerfReqState::Phase::kPrefix
+                                 : PerfReqState::Phase::kQuery;
+               state.kv_allocated = false;
               perf_req_states_[ir->req_id] = state;
             }
 
@@ -679,10 +1023,7 @@ void ModelPerfBackend::Schedule(const ScheduleContext& context,
   const size_t schedule_state_row_index = context.GetScheduleStateRowIndex();
 
   std::lock_guard<std::mutex> lock(req_spec_mutex_);
-
-  if (round_idx_ >= stat_start_round_ && stat_start_ms_ == 0) {
-    stat_start_ms_ = ProfileTimer::GetCurrentTimeInMs();
-  }
+  bool prefix_scheduled = false;
 
   for (size_t dp_idx = 0; dp_idx < planning_batch.dp_batches.size(); ++dp_idx) {
     const DpScheduleState& dp_state = context.GetDpScheduleState(schedule_state_row_index, dp_idx);
@@ -701,33 +1042,57 @@ void ModelPerfBackend::Schedule(const ScheduleContext& context,
       const size_t total_token_len = state.input_token_len + state.query_token_num;
 
       if (!state.kv_allocated) {
-        // ── 第 0 轮：设置 workload，分配 KV blocks，保存快照 ─────────────
-        ScheduleTaskWorkload wl;
-        wl.prefill_token_num = state.query_token_num;
-        wl.prefill_start_offset = prefix_len;
-        wl.sampling_token_num = 1;
-        req->SetPlanningWorkload(wl);
-        req->SetRemainingWorkload(wl);
-        req->forwarding_tokens.clear();
-        req->kv_cached_token_num = 0;
-
         if (!AllocateKvBlocksForReq(req, prefix_len, total_token_len, *cache_manager)) {
           KLLM_LOG_ERROR << "ModelPerfBackend: OOM for req_id=" << req->req_id;
           oom_failed_ = true;
           EmitStopForAllPerfReqs(context, events, Status(RET_DEVICE_MEM_ALLOCATE_FAILED, "ModelPerf KV alloc failed"));
           return;
         }
-        req->kv_cached_token_num = prefix_len;
-
-        // 保存快照供后续轮恢复
         state.kv_allocated = true;
+        state.prefix_tokens_ready = 0;
+        KLLM_LOG_DEBUG << "ModelPerfBackend: allocated blocks, req_id=" << req->req_id << " (dp=" << dp_idx
+                       << ", input=" << state.input_token_len << ", query=" << state.query_token_num << ")";
+      }
+
+      if (state.phase == PerfReqState::Phase::kPrefix) {
+        const size_t remaining_prefix = prefix_len - state.prefix_tokens_ready;
+        const size_t chunk_token_num = std::min(remaining_prefix, batch_scheduler_config_.max_step_token_num);
+        if (chunk_token_num == 0) {
+          state.phase = PerfReqState::Phase::kQuery;
+          state.snap_kv_cached_token_num = prefix_len;
+        } else {
+          ScheduleTaskWorkload prefix_workload;
+          prefix_workload.prefill_token_num = chunk_token_num;
+          prefix_workload.prefill_start_offset = state.prefix_tokens_ready;
+          prefix_workload.sampling_token_num = 0;
+          state.prefix_chunk_token_num = chunk_token_num;
+          req->SetPlanningWorkload(prefix_workload);
+          ScheduleTaskWorkload remaining_workload;
+          remaining_workload.prefill_token_num = remaining_prefix + state.query_token_num;
+          remaining_workload.prefill_start_offset = state.prefix_tokens_ready;
+          req->SetRemainingWorkload(remaining_workload);
+          req->forwarding_tokens.clear();
+          req->kv_cached_token_num = state.prefix_tokens_ready;
+          planning_batch.AddRunningReq(dp_idx, req);
+          prefix_scheduled = true;
+          continue;
+        }
+      }
+
+      if (state.phase == PerfReqState::Phase::kQuery && !state.snap_planning_workload.prefill_token_num &&
+          !state.snap_remaining_workload.prefill_token_num) {
+        ScheduleTaskWorkload wl;
+        wl.prefill_token_num = state.query_token_num;
+        wl.prefill_start_offset = prefix_len;
+        wl.sampling_token_num = 1;
         state.snap_kv_cached_token_num = prefix_len;
         state.snap_planning_workload = wl;
         state.snap_remaining_workload = wl;
-
-        KLLM_LOG_DEBUG << "ModelPerfBackend: first round, req_id=" << req->req_id << " (dp=" << dp_idx
-                       << ", input=" << state.input_token_len << ", query=" << state.query_token_num << ")";
-      } else if (needs_reset_) {
+        req->SetPlanningWorkload(wl);
+        req->SetRemainingWorkload(wl);
+        req->forwarding_tokens.clear();
+        req->kv_cached_token_num = prefix_len;
+      } else if (needs_reset_ && state.phase == PerfReqState::Phase::kQuery) {
         // ── 后续轮：恢复快照（KV blocks 已分配，无需重复分配）────────────
         req->infer_stage = InferStage::kContext;
         req->kv_cached_token_num = state.snap_kv_cached_token_num;
@@ -736,6 +1101,8 @@ void ModelPerfBackend::Schedule(const ScheduleContext& context,
         req->forwarding_tokens.clear();
 
         KLLM_LOG_DEBUG << "ModelPerfBackend: reset round=" << round_idx_ << ", req_id=" << req->req_id;
+      } else if (state.phase != PerfReqState::Phase::kQuery) {
+        continue;
       } else {
         // needs_reset_=false 但 kv_allocated=true 说明请求刚被加入、尚未进入第 0 轮后的 Update
         // 不再重复加入
@@ -751,16 +1118,29 @@ void ModelPerfBackend::Schedule(const ScheduleContext& context,
     needs_reset_ = false;
   }
 
-  // 有 running reqs 时启用 profile_metrics
-  if (planning_batch.running_req_num > 0) {
+  if (!prefix_scheduled && round_idx_ >= stat_start_round_ && stat_start_ms_ == 0) {
+    stat_start_ms_ = ProfileTimer::GetCurrentTimeInMs();
+  }
+
+  // 有 running reqs 时启用 profile_metrics；prefix 准备阶段不计入指标或 profiler 窗。
+  if (!prefix_scheduled && planning_batch.running_req_num > 0) {
     planning_batch.enable_profile_metrics = true;
+    if (config_.save_tensor_at_n_round != 0 &&
+        config_.save_tensor_at_n_round == static_cast<uint32_t>(round_idx_ + 1)) {
+      planning_batch.model_perf_config.tensor_save.enabled = true;
+      planning_batch.model_perf_config.tensor_save.batch_id = batches_[current_batch_idx_].batch_id;
+      planning_batch.model_perf_config.tensor_save.round = config_.save_tensor_at_n_round;
+      planning_batch.model_perf_config.tensor_save.output_dir = config_.saved_tensor_dir;
+      planning_batch.model_perf_config.tensor_save.format = config_.save_tensor_format;
+      planning_batch.model_perf_config.tensor_save.txt_elemt_size = config_.saved_tensor_txt_elemt_size;
+    }
     if (config_.profile_tool == "nsys") {
       if (config_.capture_stat_range && total_rounds_ > stat_start_round_) {
-        planning_batch.model_perf_capture_start = (round_idx_ == stat_start_round_);
-        planning_batch.model_perf_capture_stop = (round_idx_ + 1 == total_rounds_);
+        planning_batch.model_perf_config.capture_start = (round_idx_ == stat_start_round_);
+        planning_batch.model_perf_config.capture_stop = (round_idx_ + 1 == total_rounds_);
       } else if (!config_.capture_stat_range) {
-        planning_batch.model_perf_capture_start = (current_batch_idx_ == 0 && round_idx_ == 0);
-        planning_batch.model_perf_capture_stop =
+        planning_batch.model_perf_config.capture_start = (current_batch_idx_ == 0 && round_idx_ == 0);
+        planning_batch.model_perf_config.capture_stop =
             (current_batch_idx_ + 1 == batches_.size() && round_idx_ + 1 == total_rounds_);
       }
     }
@@ -792,6 +1172,7 @@ void ModelPerfBackend::UpdateWithGenerationResult(size_t /*multi_batch_id*/,
   if (!any_req) return;
 
   std::lock_guard<std::mutex> lock(req_spec_mutex_);
+  bool prefix_chunk_completed = false;
 
   // ── 清理每个 req 的 inflight 状态 ───────────────────────────────────────
   for (size_t dp_idx = 0; dp_idx < generation_output.reqs.size(); ++dp_idx) {
@@ -801,16 +1182,41 @@ void ModelPerfBackend::UpdateWithGenerationResult(size_t /*multi_batch_id*/,
       if (req == nullptr || req->IsStopped()) continue;
       if (!perf_req_states_.count(req->req_id)) continue;
 
-      KLLM_CHECK(req->HasInflightTask());
-      req->UpdateAfterInflightTaskFinished();
-      req->ResetInflightTask();
+      if (req->HasInflightTask()) {
+        req->UpdateAfterInflightTaskFinished();
+        req->ResetInflightTask();
+      }
       req->flexible_cached_copy_tasks.clear();
+
+      auto state_it = perf_req_states_.find(req->req_id);
+      if (state_it != perf_req_states_.end() && state_it->second.phase == PerfReqState::Phase::kPrefix) {
+        auto& state = state_it->second;
+        req->kv_cached_token_num = state.prefix_tokens_ready + state.prefix_chunk_token_num;
+        prefix_chunk_completed = true;
+        state.prefix_tokens_ready += state.prefix_chunk_token_num;
+        if (state.prefix_tokens_ready >= state.input_token_len) {
+          state.prefix_tokens_ready = state.input_token_len;
+          state.phase = PerfReqState::Phase::kQuery;
+          ScheduleTaskWorkload query_workload;
+          query_workload.prefill_token_num = state.query_token_num;
+          query_workload.prefill_start_offset = state.input_token_len;
+          query_workload.sampling_token_num = 1;
+          state.snap_kv_cached_token_num = state.input_token_len;
+          state.snap_planning_workload = query_workload;
+          state.snap_remaining_workload = query_workload;
+        }
+      }
 
       bool block_merged = false;
       cache_manager->UpdateRequestTokens(req->req_id, req->forwarding_tokens, req->kv_cached_token_num,
                                          req->kv_cache_blocks, block_merged, req->swa_kv_cache_blocks,
                                          req->swa_kv_cache_block_idx_offsets);
     }
+  }
+
+  if (prefix_chunk_completed) {
+    needs_reset_ = true;
+    return;
   }
 
   // ── 判断当前轮是 warmup 还是 stat ───────────────────────────────────────
@@ -916,7 +1322,11 @@ void ModelPerfBackend::EmitStopForAllPerfReqs(const ScheduleContext& context, st
 }
 
 void ModelPerfBackend::Finalize() {
+  if (!IsModelPerfWriter()) {
+    return;
+  }
   nlohmann::json output_json;
+  output_json["model_perf_config_path"] = config_.model_perf_config_path;
   output_json["timing_mode"] = config_.sync_ops ? "sync" : "unsync";
   output_json["skipped_batches"] = nlohmann::json::array();
   for (const auto& skipped : skipped_batches_) {

@@ -109,6 +109,10 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
 
   const size_t org_token_size = residual_buffer[0].shape[0];
   const size_t token_hidden_stat_bytes = residual_buffer[0].GetTotalBytes() / org_token_size;
+  if (need_add_residual_before_attn && layer_idx_ > 0) {
+    forwarding_context.save_tensor(residual_buffer[0], fmt::format("layer{}", layer_idx_ - 1),
+                                   "layer_output_post_residual");
+  }
   if (!need_add_residual_before_attn) {  // Adding the residual should have been done after mlp in the previous layer
                                          // for better performance.
     input_layernorm_->Forward(residual_buffer[0], hidden_buffer_tensors_0[0]);
@@ -128,6 +132,13 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
     mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, tp_comm_, is_multi_token_forward, forwarding_context);
     MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
   }
+
+  // Save the local attention output before TP all-reduce, residual addition,
+  // and post_attention_layernorm. The saver is a no-op outside the selected
+  // ModelPerf query round.
+  forwarding_context.save_tensor(reduce_buffer_tensors[0], fmt::format("layer{}", layer_idx_),
+                                 "attention_output_pre_tp_reduce");
+
   if (forwarding_context.GetModelCommunicator() && enable_full_shared_expert_) {
     std::swap(reduce_buffer_tensors, hidden_buffer_tensors_0);
     post_attention_add_norm_->Forward(&hidden_buffer_tensors_0[0], &residual_buffer[0], &hidden_buffer_tensors_0[0]);
@@ -196,6 +207,11 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
     }
   }
 
+  if (need_add_residual_after_mlp) {
+    forwarding_context.save_tensor(residual_buffer[0], fmt::format("layer{}", layer_idx_),
+                                   "layer_output_post_residual");
+  }
+
   return Status();
 }
 
@@ -233,6 +249,8 @@ Status DeepSeekV3DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
       PROFILE_EVENT_SCOPE(expert_gate, "expert_gate", forwarding_context.GetCurrentRank());
       STATUS_CHECK_RETURN(expert_gate_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0]));
     }
+    forwarding_context.save_tensor(gated_buffer_[0], fmt::format("layer{}", layer_idx_), "router_logits");
+    moe_->SetModelPerfForwardingContext(&forwarding_context);
 
     if (use_dispatch_overlap) {
       // ═══ DISPATCH-overlap path ═══
@@ -254,6 +272,8 @@ Status DeepSeekV3DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
         STATUS_CHECK_RETURN(
             moe_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], reduce_buffer_tensors[0], moe_buffer_tensors));
       }
+      forwarding_context.save_tensor(reduce_buffer_tensors[0], fmt::format("layer{}", layer_idx_),
+                                     "routed_expert_output_pre_tp_reduce");
 
       // Hygiene: clear transient pointers to prevent stale-pointer reuse on the
       // next step (e.g., if SBO is later disabled mid-run).
@@ -264,6 +284,8 @@ Status DeepSeekV3DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
 
       // Read SharedExpert output from the independent parallel_output_buffer_.
       CREATE_BUFFER_SCOPE(shared_expert_output, shared_expert_->GetParallelOutputBuffer());
+      forwarding_context.save_tensor(shared_expert_output[0], fmt::format("layer{}", layer_idx_),
+                                     "shared_expert_output");
       if (forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_) {
         PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
         STATUS_CHECK_RETURN(add_->Forward(shared_expert_output[0], moe_buffer_tensors[0], reduce_buffer_tensors));
@@ -281,19 +303,27 @@ Status DeepSeekV3DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
         STATUS_CHECK_RETURN(
             moe_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], reduce_buffer_tensors[0], moe_buffer_tensors));
       }
+      forwarding_context.save_tensor(reduce_buffer_tensors[0], fmt::format("layer{}", layer_idx_),
+                                     "routed_expert_output_pre_tp_reduce");
 
       {
         PROFILE_EVENT_SCOPE(CommonShareMlp, "CommonShareMlp", forwarding_context.GetCurrentRank());
         STATUS_CHECK_RETURN(shared_expert_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors,
                                                     is_multi_token_forward, forwarding_context));
+        forwarding_context.save_tensor(reduce_buffer_tensors[0], fmt::format("layer{}", layer_idx_),
+                                       "shared_expert_output");
       }
 
       if (forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_) {
         PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
         STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_tensors[0], moe_buffer_tensors[0], reduce_buffer_tensors));
+        forwarding_context.save_tensor(reduce_buffer_tensors[0], fmt::format("layer{}", layer_idx_),
+                                       "moe_output_pre_tp_reduce");
       } else {
         PROFILE_EVENT_SCOPE(add_layer, "add_layer", forwarding_context.GetCurrentRank());
         STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
+        forwarding_context.save_tensor(hidden_buffer_tensors_0[0], fmt::format("layer{}", layer_idx_),
+                                       "moe_output_pre_tp_reduce");
       }
     }
   }

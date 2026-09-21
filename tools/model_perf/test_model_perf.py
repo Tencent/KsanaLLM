@@ -22,6 +22,7 @@ from lib import (  # noqa: E402
     count_executed_stat_ranges,
     expected_nsys_ranges,
     first_yaml_value,
+    input_tokens_path,
     load_model_perf_config,
     profile_tool_of,
     require_nsys_output_dir,
@@ -91,6 +92,10 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(
             snapshot_path(cfg, "/tmp/mp_out"),
             "/tmp/mp_out/model_perf_config.json",
+        )
+        self.assertEqual(
+            input_tokens_path(cfg, "/tmp/mp_out"),
+            "/tmp/mp_out/input_tokens.json",
         )
 
 
@@ -241,7 +246,17 @@ class TestNsysArtifacts(unittest.TestCase):
             with open(os.path.join(td, "model_perf_config.json"), "w", encoding="utf-8") as f:
                 json.dump(cfg, f)
             with open(os.path.join(td, "model_perf_result.json"), "w", encoding="utf-8") as f:
-                json.dump({"timing_mode": "sync", "skipped_batches": [], "batches": []}, f)
+                json.dump(
+                    {
+                        "model_perf_config_path": os.path.join(td, "model_perf_config.json"),
+                        "timing_mode": "sync",
+                        "skipped_batches": [],
+                        "batches": [],
+                    },
+                    f,
+                )
+            with open(os.path.join(td, "input_tokens.json"), "w", encoding="utf-8") as f:
+                json.dump({"batches": []}, f)
             validate_model_perf_artifacts(cfg, td, require_nsys=False)
 
 
@@ -426,6 +441,8 @@ class TestEngineCliHelper(unittest.TestCase):
                     },
                     f,
                 )
+            with open(os.path.join(td, "batch.json"), "w", encoding="utf-8") as f:
+                json.dump({"batches": [{"batch_id": "b0"}]}, f)
             inactive = (None, None, "none", False)
             with mock.patch("sys.stderr"):
                 self.assertEqual(
@@ -443,17 +460,37 @@ class TestEngineCliHelper(unittest.TestCase):
                 ),
                 inactive,
             )
+            output_dir = os.path.join(td, "output")
             resolved = self.module.resolve_model_perf_args(
                 config_path,
-                td,
+                output_dir,
                 {
                     "ENABLE_MODEL_PERF": "1",
                     "MODEL_PERF_CONFIG": "/legacy/ignored.json",
                 },
             )
             self.assertEqual(resolved[0], os.path.abspath(config_path))
-            self.assertEqual(resolved[1], os.path.abspath(td))
+            self.assertEqual(resolved[1], os.path.realpath(output_dir))
             self.assertEqual(resolved[2:], ("none", False))
+
+            with self.assertRaisesRegex(ValueError, "config_dir must not"):
+                self.module.resolve_model_perf_args(config_path, td, {"ENABLE_MODEL_PERF": "1"})
+
+            nested_config_dir = os.path.join(td, "nested_config")
+            os.makedirs(nested_config_dir)
+            nested_config = os.path.join(nested_config_dir, "model_perf.json")
+            with open(nested_config, "w", encoding="utf-8") as f:
+                json.dump({"batch_config": "batch.json"}, f)
+            with open(os.path.join(nested_config_dir, "batch.json"), "w", encoding="utf-8") as f:
+                json.dump({"batches": [{"batch_id": "b0"}]}, f)
+            with self.assertRaisesRegex(ValueError, "config_dir must not"):
+                self.module.resolve_model_perf_args(nested_config, td, {"ENABLE_MODEL_PERF": "1"})
+
+            allowed_output = os.path.join(td, "allowed_output")
+            resolved_nested = self.module.resolve_model_perf_args(
+                config_path, allowed_output, {"ENABLE_MODEL_PERF": "1"}
+            )
+            self.assertEqual(resolved_nested[1], os.path.realpath(allowed_output))
 
             import io
             from contextlib import redirect_stderr

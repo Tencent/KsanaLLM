@@ -10,6 +10,8 @@
 
 namespace ksana_llm {
 
+class ForwardingContext;
+
 class MoE {
  public:
   // Disable a default constructor
@@ -32,6 +34,9 @@ class MoE {
   const Tensor& GetDownProjWeight() const { return down_proj_weight_; }
 
   BaseMoeLayer* GetMoeLayer() { return moe_layer_.get(); }
+  void SetModelPerfForwardingContext(ForwardingContext* forwarding_context) {
+    moe_layer_->SetModelPerfForwardingContext(forwarding_context);
+  }
 
  private:
   void Init(const std::string& up_gate_proj_weight_name, const std::string& down_proj_weight_name,

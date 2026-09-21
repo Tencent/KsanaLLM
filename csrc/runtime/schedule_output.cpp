@@ -788,7 +788,8 @@ static Status DeserializeInferRequestPatches(std::vector<std::shared_ptr<InferRe
 
 size_t ScheduleOutputParser::GetSerializedSize(const ScheduleOutput* schedule_output) {
   if (!schedule_output->build_ahead_tokens.empty()) {
-    return 2 * sizeof(size_t) + schedule_output->build_ahead_tokens.size() * sizeof(std::pair<int64_t, int>);
+    return 2 * sizeof(uint32_t) + 2 * sizeof(size_t) +
+           schedule_output->build_ahead_tokens.size() * sizeof(std::pair<int64_t, int>);
   }
   // Use a large enough memory temporarily, change to really size layer.
   return 64 * 1024 * 1024;
@@ -904,6 +905,9 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
   PROFILE_EVENT_SCOPE(serialize_schedule_output_total, "Engine.SerializeScheduleOutput.Total");
   SerializeInit(*bytes);
 
+  SerializePod<uint32_t>(kScheduleOutputIpcMagic, ptr, *bytes);
+  SerializePod<uint32_t>(kScheduleOutputIpcVersion, ptr, *bytes);
+
   // schedule_id
   SerializePod<size_t>(schedule_output->schedule_id, ptr, *bytes);
   SerializeVector<std::pair<int64_t, int>>(schedule_output->build_ahead_tokens, ptr, *bytes);
@@ -919,8 +923,14 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
   // enable_profile_metrics + schedule_dispatch_time_ns + ModelPerf capture range
   SerializePod<bool>(schedule_output->enable_profile_metrics, ptr, *bytes);
   SerializePod<int64_t>(schedule_output->schedule_dispatch_time_ns, ptr, *bytes);
-  SerializePod<bool>(schedule_output->model_perf_capture_start, ptr, *bytes);
-  SerializePod<bool>(schedule_output->model_perf_capture_stop, ptr, *bytes);
+  SerializePod<bool>(schedule_output->model_perf_config.capture_start, ptr, *bytes);
+  SerializePod<bool>(schedule_output->model_perf_config.capture_stop, ptr, *bytes);
+  SerializePod<bool>(schedule_output->model_perf_config.tensor_save.enabled, ptr, *bytes);
+  SerializeString(schedule_output->model_perf_config.tensor_save.batch_id, ptr, *bytes);
+  SerializePod<uint32_t>(schedule_output->model_perf_config.tensor_save.round, ptr, *bytes);
+  SerializeString(schedule_output->model_perf_config.tensor_save.output_dir, ptr, *bytes);
+  SerializeString(schedule_output->model_perf_config.tensor_save.format, ptr, *bytes);
+  SerializePod<uint32_t>(schedule_output->model_perf_config.tensor_save.txt_elemt_size, ptr, *bytes);
 
   // finish_req_ids
   SerializeVectorOfVector(schedule_output->finish_req_ids, ptr, *bytes);
@@ -953,6 +963,13 @@ Status ScheduleOutputParser::DeserializeScheduleOutput(const void* ptr, Schedule
   PROFILE_EVENT_SCOPE(deserialize_schedule_output_total, "Executor.DeserializeScheduleOutput.Total");
   size_t offset = 0;
 
+  const uint32_t magic = DeserializePod<uint32_t>(ptr, offset);
+  const uint32_t version = DeserializePod<uint32_t>(ptr, offset);
+  KLLM_CHECK_WITH_INFO(magic == kScheduleOutputIpcMagic,
+                       "ScheduleOutput IPC magic mismatch; engine and executor may be from different builds.");
+  KLLM_CHECK_WITH_INFO(version == kScheduleOutputIpcVersion,
+                       "ScheduleOutput IPC version mismatch; engine and executor must be upgraded together.");
+
   // schedule_id
   schedule_output->schedule_id = DeserializePod<size_t>(ptr, offset);
 
@@ -965,8 +982,14 @@ Status ScheduleOutputParser::DeserializeScheduleOutput(const void* ptr, Schedule
   // enable_profile_metrics + schedule_dispatch_time_ns + ModelPerf capture range
   schedule_output->enable_profile_metrics = DeserializePod<bool>(ptr, offset);
   schedule_output->schedule_dispatch_time_ns = DeserializePod<int64_t>(ptr, offset);
-  schedule_output->model_perf_capture_start = DeserializePod<bool>(ptr, offset);
-  schedule_output->model_perf_capture_stop = DeserializePod<bool>(ptr, offset);
+  schedule_output->model_perf_config.capture_start = DeserializePod<bool>(ptr, offset);
+  schedule_output->model_perf_config.capture_stop = DeserializePod<bool>(ptr, offset);
+  schedule_output->model_perf_config.tensor_save.enabled = DeserializePod<bool>(ptr, offset);
+  schedule_output->model_perf_config.tensor_save.batch_id = DeserializeString(ptr, offset);
+  schedule_output->model_perf_config.tensor_save.round = DeserializePod<uint32_t>(ptr, offset);
+  schedule_output->model_perf_config.tensor_save.output_dir = DeserializeString(ptr, offset);
+  schedule_output->model_perf_config.tensor_save.format = DeserializeString(ptr, offset);
+  schedule_output->model_perf_config.tensor_save.txt_elemt_size = DeserializePod<uint32_t>(ptr, offset);
 
   // finish_req_ids
   DeserializeVectorOfVector(schedule_output->finish_req_ids, ptr, offset);

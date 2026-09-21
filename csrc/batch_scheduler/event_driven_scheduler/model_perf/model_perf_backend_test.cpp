@@ -88,6 +88,13 @@ struct TempConfigDir {
     out << content.dump(2);
     return path.string();
   }
+
+  std::string WriteText(const std::string& filename, const std::string& content) const {
+    const std::filesystem::path path = dir / filename;
+    std::ofstream out(path);
+    out << content;
+    return path.string();
+  }
 };
 
 BatchSchedulerConfig MakeBatchSchedulerConfig(size_t max_step_token_num = 4096) {
@@ -273,6 +280,47 @@ TEST_F(ModelPerfBackendTest, LoadConfigDefaultsSyncOpsTrue) {
   EXPECT_FALSE(backend.config_.capture_stat_range);
 }
 
+TEST_F(ModelPerfBackendTest, LoadConfigDefaultsNewTokenOptions) {
+  TempConfigDir temp_dir("model_perf_new_token_defaults");
+  const std::string config_path =
+      WriteModelPerfConfig(temp_dir, nlohmann::json{{"batches", {MakeBatchJson("b0", 8, 8, 1)}}});
+  ModelPerfBackend backend(MakeBatchSchedulerConfig(), config_path, 128, 16);
+  EXPECT_EQ(backend.config_.input_token_generator, "auto");
+  EXPECT_FALSE(backend.config_.generate_input_token_kv_cache);
+  EXPECT_TRUE(backend.input_token_file_lines_.empty());
+}
+
+TEST_F(ModelPerfBackendTest, FileTokenLinesAreValidatedAndSkipBatchDoesNotConsumeRows) {
+  TempConfigDir temp_dir("model_perf_file_tokens");
+  const std::string token_file = temp_dir.WriteText("input_tokens.txt", "1 2 3 4\n\n5 6 7 8 9\n");
+  nlohmann::json extra = {{"input_token_generator", "file"}, {"input_token_file", token_file}};
+  const std::string config_path = WriteModelPerfConfig(
+      temp_dir, nlohmann::json{{"batches", {MakeBatchJson("skip", 64, 64, 2), MakeBatchJson("valid", 2, 2, 1)}}},
+      "result.json", "detail", &extra);
+  ModelPerfBackend backend(MakeBatchSchedulerConfig(/*max_step_token_num=*/100), config_path, 128, 16);
+  ASSERT_EQ(backend.batches_.size(), 1u);
+  ASSERT_EQ(backend.input_token_file_lines_.size(), 2u);
+  EXPECT_EQ(backend.input_token_file_lines_[0], (std::vector<int>{1, 2, 3, 4}));
+  EXPECT_EQ(backend.input_token_file_lines_[1], (std::vector<int>{5, 6, 7, 8, 9}));
+}
+
+TEST_F(ModelPerfBackendTest, FileTokenLineTooShortFailsBeforeRunAndOutOfVocabularyIsAllowed) {
+  TempConfigDir temp_dir("model_perf_file_token_errors");
+  const std::string short_file = temp_dir.WriteText("short.txt", "1 2\n");
+  nlohmann::json short_extra = {{"input_token_generator", "file"}, {"input_token_file", short_file}};
+  const std::string short_config = WriteModelPerfConfig(
+      temp_dir, nlohmann::json{{"batches", {MakeBatchJson("b0", 3, 1, 1)}}}, "short_result.json", "detail",
+      &short_extra);
+  EXPECT_THROW(ModelPerfBackend(MakeBatchSchedulerConfig(), short_config, 128, 16), std::runtime_error);
+
+  const std::string oob_file = temp_dir.WriteText("oob.txt", "1 128 2 3\n");
+  nlohmann::json oob_extra = {{"input_token_generator", "file"}, {"input_token_file", oob_file}};
+  const std::string oob_config = WriteModelPerfConfig(
+      temp_dir, nlohmann::json{{"batches", {MakeBatchJson("b1", 2, 2, 1)}}}, "oob_result.json", "detail",
+      &oob_extra);
+  EXPECT_NO_THROW(ModelPerfBackend(MakeBatchSchedulerConfig(), oob_config, 128, 16));
+}
+
 TEST_F(ModelPerfBackendTest, LoadConfigProfileToolNoneIgnoresCaptureStatRange) {
   TempConfigDir temp_dir("model_perf_profile_none");
   nlohmann::json extra = {{"profile_tool", "none"}, {"capture_stat_range", true}};
@@ -319,6 +367,27 @@ TEST_F(ModelPerfBackendTest, OutputDirResolvesRelativeResultAndWritesEffectiveCo
   EXPECT_EQ(snapshot["output_file"], backend.config_.output_file);
 }
 
+TEST_F(ModelPerfBackendTest, RejectsConfigDirectoryEqualToOrInsideOutputDirectory) {
+  TempConfigDir temp_dir("model_perf_config_output_overlap");
+  const std::string config_path =
+      WriteModelPerfConfig(temp_dir, nlohmann::json{{"batches", {MakeBatchJson("b0", 8, 8, 1)}}});
+  EXPECT_THROW(ModelPerfBackend(MakeBatchSchedulerConfig(), config_path, 128, 16, 1, temp_dir.dir.string()),
+               std::runtime_error);
+
+  const auto output_dir = temp_dir.dir / "output";
+  const auto nested_config_dir = output_dir / "config";
+  std::filesystem::create_directories(nested_config_dir);
+  {
+    std::ofstream batch_file(nested_config_dir / "batch_config.json");
+    batch_file << nlohmann::json{{"batches", {MakeBatchJson("b1", 8, 8, 1)}}}.dump(2);
+    std::ofstream config_file(nested_config_dir / "model_perf_config.json");
+    config_file << nlohmann::json{{"batch_config", "batch_config.json"}, {"output_file", "result.json"}}.dump(2);
+  }
+  EXPECT_THROW(ModelPerfBackend(MakeBatchSchedulerConfig(), (nested_config_dir / "model_perf_config.json").string(),
+                                128, 16, 1, output_dir.string()),
+               std::runtime_error);
+}
+
 TEST_F(ModelPerfBackendTest, LoadConfigParsesSyncOpsFalseAndWritesTimingMode) {
   TempConfigDir temp_dir("model_perf_sync_ops_false");
   const std::string output_file = (temp_dir.dir / "result.json").string();
@@ -326,7 +395,7 @@ TEST_F(ModelPerfBackendTest, LoadConfigParsesSyncOpsFalseAndWritesTimingMode) {
   const std::string config_path = WriteModelPerfConfig(
       temp_dir, nlohmann::json{{"batches", {MakeBatchJson("b0", 8, 8, 1)}}}, output_file, "detail", &extra);
   BatchSchedulerConfig config = MakeBatchSchedulerConfig();
-  ModelPerfBackend backend(config, config_path, 128, 16, 1, temp_dir.dir.string());
+  ModelPerfBackend backend(config, config_path, 128, 16, 1, (temp_dir.dir / "artifacts").string());
   EXPECT_FALSE(backend.config_.sync_ops);
   EXPECT_TRUE(backend.config_.capture_stat_range);
 
@@ -475,8 +544,84 @@ TEST_F(ModelPerfBackendTest, ScheduleFirstRoundAllocatesKvAndAddsRunningReq) {
   EXPECT_EQ(backend.perf_req_states_[req->req_id].snap_planning_workload.prefill_start_offset, 16u);
   EXPECT_EQ(req->GetRemainingWorkload().prefill_token_num, 0u);
   EXPECT_EQ(req->GetRemainingWorkload().prefill_start_offset, 48u);
-  EXPECT_FALSE(planning_batch->model_perf_capture_start);
-  EXPECT_FALSE(planning_batch->model_perf_capture_stop);
+  EXPECT_FALSE(planning_batch->model_perf_config.capture_start);
+  EXPECT_FALSE(planning_batch->model_perf_config.capture_stop);
+}
+
+TEST_F(ModelPerfBackendTest, PrefixPreparationUsesSeparateWorkloadAndNoProfileMetrics) {
+  TempConfigDir temp_dir("model_perf_prefix_prepare");
+  nlohmann::json extra = {{"generate_input_token_kv_cache", true}};
+  const std::string config_path = WriteModelPerfConfig(
+      temp_dir, nlohmann::json{{"batches", {MakeBatchJson("b0", 16, 32, 1)}}}, "result.json", "detail", &extra);
+  ModelPerfBackend backend(MakeBatchSchedulerConfig(/*max_step_token_num=*/32), config_path, 128, 16);
+
+  auto req = MakePerfInferRequest(/*req_id=*/1004, /*input_token_len=*/16, /*query_token_num=*/32);
+  schedule_state_.schedule_states[0][0].prefilling_reqs.push_back(req);
+  schedule_state_.req_id_to_req_ptr[req->req_id] = req;
+  backend.total_rounds_ = 1;
+  backend.stat_start_round_ = 0;
+  backend.perf_req_states_[req->req_id] = PerfReqState{16, 32, 0, false, 0, {}, {}};
+  backend.perf_req_states_[req->req_id].phase = PerfReqState::Phase::kPrefix;
+
+  auto planning_batch = std::make_shared<PlanningBatch>();
+  planning_batch->dp_batches.resize(1);
+  std::vector<std::shared_ptr<PlanningBatch>> planning_batches = {planning_batch};
+  std::vector<ScheduleBackendEvent> events;
+  backend.Schedule(schedule_context_, planning_batches, events);
+
+  ASSERT_EQ(planning_batch->running_req_num, 1u);
+  EXPECT_EQ(req->GetRemainingWorkload().prefill_token_num, 32u);
+  EXPECT_EQ(req->GetRemainingWorkload().prefill_start_offset, 16u);
+  EXPECT_EQ(req->GetRemainingWorkload().sampling_token_num, 0u);
+  EXPECT_FALSE(planning_batch->enable_profile_metrics);
+  EXPECT_EQ(backend.perf_req_states_[req->req_id].prefix_chunk_token_num, 16u);
+}
+
+TEST_F(ModelPerfBackendTest, TensorSaveOnlyActivatesOnSelectedQueryRound) {
+  TempConfigDir temp_dir("model_perf_tensor_save_round");
+  nlohmann::json extra = {{"generate_input_token_kv_cache", true},
+                          {"save_tensor_at_n_round", 1},
+                          {"save_tensor_format", "txt"},
+                          {"saved_tensor_txt_elemt_size", 2}};
+  const std::string config_path = WriteModelPerfConfig(
+      temp_dir, nlohmann::json{{"batches", {MakeBatchJson("b0", 16, 32, 1, /*warmup_rounds=*/1, /*stat_rounds=*/1)}}},
+      "result.json", "detail", &extra);
+  ModelPerfBackend backend(MakeBatchSchedulerConfig(/*max_step_token_num=*/32), config_path, 128, 16);
+
+  EXPECT_EQ(backend.config_.save_tensor_at_n_round, 1u);
+  EXPECT_EQ(backend.config_.save_tensor_format, "txt");
+  EXPECT_EQ(backend.config_.saved_tensor_txt_elemt_size, 2u);
+
+  auto req = MakePerfInferRequest(/*req_id=*/1005, /*input_token_len=*/16, /*query_token_num=*/32);
+  schedule_state_.schedule_states[0][0].prefilling_reqs.push_back(req);
+  schedule_state_.req_id_to_req_ptr[req->req_id] = req;
+  backend.total_rounds_ = 2;
+  backend.stat_start_round_ = 1;
+  backend.round_idx_ = 0;
+  backend.perf_req_states_[req->req_id] = PerfReqState{16, 32, 0, false, 0, {}, {}};
+  backend.perf_req_states_[req->req_id].phase = PerfReqState::Phase::kPrefix;
+
+  auto prefix_batch = std::make_shared<PlanningBatch>();
+  prefix_batch->dp_batches.resize(1);
+  std::vector<std::shared_ptr<PlanningBatch>> prefix_batches = {prefix_batch};
+  std::vector<ScheduleBackendEvent> events;
+  backend.Schedule(schedule_context_, prefix_batches, events);
+  EXPECT_FALSE(prefix_batch->model_perf_config.tensor_save.enabled);
+
+  backend.perf_req_states_[req->req_id].phase = PerfReqState::Phase::kQuery;
+  backend.perf_req_states_[req->req_id].prefix_tokens_ready = 16;
+  backend.perf_req_states_[req->req_id].snap_planning_workload = {};
+  backend.perf_req_states_[req->req_id].snap_remaining_workload = {};
+  req->ResetPlanningTask();
+  backend.needs_reset_ = false;
+  auto query_batch = std::make_shared<PlanningBatch>();
+  query_batch->dp_batches.resize(1);
+  std::vector<std::shared_ptr<PlanningBatch>> query_batches = {query_batch};
+  backend.Schedule(schedule_context_, query_batches, events);
+  ASSERT_TRUE(query_batch->model_perf_config.tensor_save.enabled);
+  EXPECT_EQ(query_batch->model_perf_config.tensor_save.batch_id, "b0");
+  EXPECT_EQ(query_batch->model_perf_config.tensor_save.round, 1u);
+  EXPECT_EQ(query_batch->model_perf_config.tensor_save.format, "txt");
 }
 
 TEST_F(ModelPerfBackendTest, ScheduleMarksSingleStatRoundCaptureBoundaries) {
@@ -485,7 +630,8 @@ TEST_F(ModelPerfBackendTest, ScheduleMarksSingleStatRoundCaptureBoundaries) {
   const std::string config_path =
       WriteModelPerfConfig(temp_dir, nlohmann::json{{"batches", {MakeBatchJson("b0", 8, 16, 1)}}},
                            "model_perf_result.json", "detail", &extra);
-  ModelPerfBackend backend(MakeBatchSchedulerConfig(), config_path, 128, 16, 1, temp_dir.dir.string());
+  ModelPerfBackend backend(MakeBatchSchedulerConfig(), config_path, 128, 16, 1,
+                           (temp_dir.dir / "artifacts").string());
 
   auto req = MakePerfInferRequest(/*req_id=*/1010, /*input_token_len=*/8, /*query_token_num=*/16);
   schedule_state_.schedule_states[0][0].prefilling_reqs.push_back(req);
@@ -500,8 +646,8 @@ TEST_F(ModelPerfBackendTest, ScheduleMarksSingleStatRoundCaptureBoundaries) {
   std::vector<ScheduleBackendEvent> events;
   backend.Schedule(schedule_context_, planning_batches, events);
 
-  EXPECT_TRUE(planning_batch->model_perf_capture_start);
-  EXPECT_TRUE(planning_batch->model_perf_capture_stop);
+  EXPECT_TRUE(planning_batch->model_perf_config.capture_start);
+  EXPECT_TRUE(planning_batch->model_perf_config.capture_stop);
 }
 
 TEST_F(ModelPerfBackendTest, ScheduleOmitsCaptureWhenStatRoundsZero) {
@@ -510,7 +656,8 @@ TEST_F(ModelPerfBackendTest, ScheduleOmitsCaptureWhenStatRoundsZero) {
   const std::string config_path = WriteModelPerfConfig(
       temp_dir, nlohmann::json{{"batches", {MakeBatchJson("b0", 8, 16, 1, /*warmup_rounds=*/2, /*stat_rounds=*/0)}}},
       "model_perf_result.json", "detail", &extra);
-  ModelPerfBackend backend(MakeBatchSchedulerConfig(), config_path, 128, 16, 1, temp_dir.dir.string());
+  ModelPerfBackend backend(MakeBatchSchedulerConfig(), config_path, 128, 16, 1,
+                           (temp_dir.dir / "artifacts").string());
 
   auto req = MakePerfInferRequest(/*req_id=*/1011, /*input_token_len=*/8, /*query_token_num=*/16);
   schedule_state_.schedule_states[0][0].prefilling_reqs.push_back(req);
@@ -525,8 +672,8 @@ TEST_F(ModelPerfBackendTest, ScheduleOmitsCaptureWhenStatRoundsZero) {
   std::vector<ScheduleBackendEvent> events;
   backend.Schedule(schedule_context_, planning_batches, events);
 
-  EXPECT_FALSE(planning_batch->model_perf_capture_start);
-  EXPECT_FALSE(planning_batch->model_perf_capture_stop);
+  EXPECT_FALSE(planning_batch->model_perf_config.capture_start);
+  EXPECT_FALSE(planning_batch->model_perf_config.capture_stop);
 }
 
 TEST_F(ModelPerfBackendTest, ScheduleMarksCaptureOnlyOnStatRounds) {
@@ -535,7 +682,8 @@ TEST_F(ModelPerfBackendTest, ScheduleMarksCaptureOnlyOnStatRounds) {
   const std::string config_path = WriteModelPerfConfig(
       temp_dir, nlohmann::json{{"batches", {MakeBatchJson("b0", 8, 16, 1, /*warmup_rounds=*/1, /*stat_rounds=*/2)}}},
       "model_perf_result.json", "detail", &extra);
-  ModelPerfBackend backend(MakeBatchSchedulerConfig(), config_path, 128, 16, 1, temp_dir.dir.string());
+  ModelPerfBackend backend(MakeBatchSchedulerConfig(), config_path, 128, 16, 1,
+                           (temp_dir.dir / "artifacts").string());
 
   auto req = MakePerfInferRequest(/*req_id=*/1012, /*input_token_len=*/8, /*query_token_num=*/16);
   schedule_state_.schedule_states[0][0].prefilling_reqs.push_back(req);
@@ -562,16 +710,16 @@ TEST_F(ModelPerfBackendTest, ScheduleMarksCaptureOnlyOnStatRounds) {
   };
 
   auto round0 = schedule_round(0);
-  EXPECT_FALSE(round0->model_perf_capture_start);
-  EXPECT_FALSE(round0->model_perf_capture_stop);
+  EXPECT_FALSE(round0->model_perf_config.capture_start);
+  EXPECT_FALSE(round0->model_perf_config.capture_stop);
 
   auto round1 = schedule_round(1);
-  EXPECT_TRUE(round1->model_perf_capture_start);
-  EXPECT_FALSE(round1->model_perf_capture_stop);
+  EXPECT_TRUE(round1->model_perf_config.capture_start);
+  EXPECT_FALSE(round1->model_perf_config.capture_stop);
 
   auto round2 = schedule_round(2);
-  EXPECT_FALSE(round2->model_perf_capture_start);
-  EXPECT_TRUE(round2->model_perf_capture_stop);
+  EXPECT_FALSE(round2->model_perf_config.capture_start);
+  EXPECT_TRUE(round2->model_perf_config.capture_stop);
 }
 
 TEST_F(ModelPerfBackendTest, ScheduleMarksSingleRunCaptureAcrossBatches) {
@@ -583,7 +731,8 @@ TEST_F(ModelPerfBackendTest, ScheduleMarksSingleRunCaptureAcrossBatches) {
                                            {MakeBatchJson("b0", 8, 16, 1, /*warmup_rounds=*/1, /*stat_rounds=*/1),
                                             MakeBatchJson("b1", 8, 16, 1, /*warmup_rounds=*/0, /*stat_rounds=*/1)}}},
                            "model_perf_result.json", "detail", &extra);
-  ModelPerfBackend backend(MakeBatchSchedulerConfig(), config_path, 128, 16, 1, temp_dir.dir.string());
+  ModelPerfBackend backend(MakeBatchSchedulerConfig(), config_path, 128, 16, 1,
+                           (temp_dir.dir / "artifacts").string());
 
   int64_t req_id = 2000;
   auto schedule_at = [&](size_t batch_idx, int round_idx, int total_rounds) {
@@ -606,16 +755,16 @@ TEST_F(ModelPerfBackendTest, ScheduleMarksSingleRunCaptureAcrossBatches) {
   };
 
   auto first = schedule_at(/*batch_idx=*/0, /*round_idx=*/0, /*total_rounds=*/2);
-  EXPECT_TRUE(first->model_perf_capture_start);
-  EXPECT_FALSE(first->model_perf_capture_stop);
+  EXPECT_TRUE(first->model_perf_config.capture_start);
+  EXPECT_FALSE(first->model_perf_config.capture_stop);
 
   auto middle = schedule_at(/*batch_idx=*/0, /*round_idx=*/1, /*total_rounds=*/2);
-  EXPECT_FALSE(middle->model_perf_capture_start);
-  EXPECT_FALSE(middle->model_perf_capture_stop);
+  EXPECT_FALSE(middle->model_perf_config.capture_start);
+  EXPECT_FALSE(middle->model_perf_config.capture_stop);
 
   auto last = schedule_at(/*batch_idx=*/1, /*round_idx=*/0, /*total_rounds=*/1);
-  EXPECT_FALSE(last->model_perf_capture_start);
-  EXPECT_TRUE(last->model_perf_capture_stop);
+  EXPECT_FALSE(last->model_perf_config.capture_start);
+  EXPECT_TRUE(last->model_perf_config.capture_stop);
 }
 
 TEST_F(ModelPerfBackendTest, ScheduleResetRoundRestoresSnapshot) {

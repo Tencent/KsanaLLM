@@ -658,6 +658,9 @@ Status MoeLayer::ExecuteGroupedTopk(const Tensor* hidden_states, const Tensor* g
     return status;
   }
 
+  SaveModelPerfTensor(topk_weights_tensor, "topk_expert_weights");
+  SaveModelPerfTensor(topk_ids_tensor, "topk_expert_ids");
+
   if (enable_dump_eplb_data_) {
     DumpEplbData(topk_ids_tensor);
   }
@@ -730,6 +733,9 @@ Status MoeLayer::ExecuteTopkSoftplusSqrt(const Tensor* hidden_states, const Tens
     KLLM_LOG_ERROR << "ExecuteTopkSoftplusSqrt ERROR: forward failed";
     return status;
   }
+
+  SaveModelPerfTensor(topk_weights_tensor, "topk_expert_weights");
+  SaveModelPerfTensor(topk_ids_tensor, "topk_expert_ids");
 
   if (enable_dump_eplb_data_) {
     DumpEplbData(topk_ids_tensor);

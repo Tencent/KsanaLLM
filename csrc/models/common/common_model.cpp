@@ -332,6 +332,10 @@ void CommonModel::SetForwardProfileMetrics(ProfileMetrics* pm, ForwardPerfMetric
   }
 }
 
+void CommonModel::SetModelPerfTensorSaveContext(const ModelPerfTensorSaveContext& context) {
+  if (forwarding_context_) forwarding_context_->SetModelPerfTensorSaveContext(context);
+}
+
 Status CommonModel::EmbedTokensUseCpu(Tensor& embedding_weight, std::vector<ForwardRequest>& forward_reqs,
                                       ForwardingContext& forwarding_context, Tensor& emb_output) {
   void* input_tokens_ptr = cpu_input_tokens_tensor_.GetPtr<void>();
@@ -589,6 +593,7 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
 #ifdef ENABLE_KUNLUN
   // Decode XPU graph (embed+layers+lm_head on TP=1). Prefill / profile / CPU-embed stay eager.
   if (!runtime_config_.is_profile_mode && xpu_graph_enabled_ && !graph_replay_disabled_ && !prefix_caching_enabled_ &&
+      !forwarding_context_->IsModelPerfTensorSaveEnabled() &&
       forwarding_context_->GetModelInput()->multi_token_request_num == 0 && !runtime_config_.embed_tokens_use_cpu) {
     STATUS_CHECK_RETURN(DecodeForwardWithGraph(base_weight, forward_reqs, run_mode));
     time_t end_time_ms = ProfileTimer::GetCurrentTimeInMs();

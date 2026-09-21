@@ -146,8 +146,14 @@ TEST(ScheduleOutputTest, SerializeAndDeserializeScheduleOutput) {
   ScheduleOutput src = BuildScheduleOutput();
   src.enable_profile_metrics = true;
   src.schedule_dispatch_time_ns = 123456;
-  src.model_perf_capture_start = true;
-  src.model_perf_capture_stop = true;
+  src.model_perf_config.capture_start = true;
+  src.model_perf_config.capture_stop = true;
+  src.model_perf_config.tensor_save.enabled = true;
+  src.model_perf_config.tensor_save.batch_id = "batch0";
+  src.model_perf_config.tensor_save.round = 2;
+  src.model_perf_config.tensor_save.output_dir = "/tmp/tensors";
+  src.model_perf_config.tensor_save.format = "safetensors";
+  src.model_perf_config.tensor_save.txt_elemt_size = 3;
   size_t bytes = ScheduleOutputParser::GetSerializedSize(&src);
   std::vector<uint8_t> buffer(bytes);
 
@@ -163,8 +169,14 @@ TEST(ScheduleOutputTest, SerializeAndDeserializeScheduleOutput) {
   EXPECT_EQ(src.schedule_id, dst.schedule_id);
   EXPECT_EQ(src.enable_profile_metrics, dst.enable_profile_metrics);
   EXPECT_EQ(src.schedule_dispatch_time_ns, dst.schedule_dispatch_time_ns);
-  EXPECT_EQ(src.model_perf_capture_start, dst.model_perf_capture_start);
-  EXPECT_EQ(src.model_perf_capture_stop, dst.model_perf_capture_stop);
+  EXPECT_EQ(src.model_perf_config.capture_start, dst.model_perf_config.capture_start);
+  EXPECT_EQ(src.model_perf_config.capture_stop, dst.model_perf_config.capture_stop);
+  EXPECT_EQ(src.model_perf_config.tensor_save.enabled, dst.model_perf_config.tensor_save.enabled);
+  EXPECT_EQ(src.model_perf_config.tensor_save.batch_id, dst.model_perf_config.tensor_save.batch_id);
+  EXPECT_EQ(src.model_perf_config.tensor_save.round, dst.model_perf_config.tensor_save.round);
+  EXPECT_EQ(src.model_perf_config.tensor_save.output_dir, dst.model_perf_config.tensor_save.output_dir);
+  EXPECT_EQ(src.model_perf_config.tensor_save.format, dst.model_perf_config.tensor_save.format);
+  EXPECT_EQ(src.model_perf_config.tensor_save.txt_elemt_size, dst.model_perf_config.tensor_save.txt_elemt_size);
   EXPECT_TRUE(CheckVectorsVector(src.finish_req_ids, dst.finish_req_ids));
   EXPECT_TRUE(dst.executor_running_reqs.empty());
   EXPECT_TRUE(dst.running_req_patches.empty());
@@ -562,7 +574,7 @@ TEST(ScheduleOutputTest, CompactBuildAheadTokenSkipsFullPayload) {
   src.build_ahead_dependencies = {{303, 11}};
 
   const size_t capacity = ScheduleOutputParser::GetSerializedSize(&src);
-  EXPECT_EQ(capacity, 2 * sizeof(size_t) + 2 * sizeof(std::pair<int64_t, int>));
+  EXPECT_EQ(capacity, 2 * sizeof(uint32_t) + 2 * sizeof(size_t) + 2 * sizeof(std::pair<int64_t, int>));
   std::vector<uint8_t> buffer(capacity);
   size_t bytes = 0;
   ASSERT_TRUE(ScheduleOutputParser::SerializeScheduleOutput(&src, buffer.data(), &bytes).OK());

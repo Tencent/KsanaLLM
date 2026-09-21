@@ -4,12 +4,14 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
 #include "profiler/profile_event.h"
 #include "runtime/profile_metrics.h"
+#include "runtime/model_perf_tensor_saver.h"
 #include "utils/tensor.h"
 
 #include "models/base/attention_forward_context.h"
@@ -168,12 +170,18 @@ class ForwardingContext {
 
   inline void SetCurrentRank(const int rank) { rank_ = rank; }
 
+  void SetModelPerfTensorSaveContext(const ModelPerfTensorSaveContext& context);
+  void ClearModelPerfTensorSaveContext();
+  bool IsModelPerfTensorSaveEnabled() const { return model_perf_tensor_saver_ != nullptr; }
+  void save_tensor(const Tensor& tensor, const std::string& layer_name, const std::string& tensor_name);
+
  public:
   // step 级 aggregate（整个 decode step 共用，含 main + speculative 子项）
   ProfileMetrics* profile_metrics = nullptr;
 
   // 当前 forward 正在写入的子 metrics（ModelExecutor 在 forward 前设置，结束后清空）
   ForwardPerfMetrics* current_forward_metrics = nullptr;
+  std::unique_ptr<ModelPerfTensorSaver> model_perf_tensor_saver_;
 
   inline const PipelineConfig& GetPipelineConfig() { return pipeline_config_; }
 

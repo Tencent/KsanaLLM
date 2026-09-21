@@ -148,8 +148,7 @@ struct PlanningBatch {
   // 由 ModelPerfBackend::Schedule 置为 true；TryBuildAndLaunchScheduleResult 据此
   // 在 ScheduleOutput 中设置 enable_profile_metrics，通知 Executor 采集 ProfileMetrics。
   bool enable_profile_metrics = false;
-  bool model_perf_capture_start = false;
-  bool model_perf_capture_stop = false;
+  ModelPerfScheduleConfig model_perf_config;
 
   // Reset planning state for reuse.
   void Reset() {
@@ -158,8 +157,7 @@ struct PlanningBatch {
     running_step_logits_num = 0;
     slot_occupancy_num = 0;
     enable_profile_metrics = false;
-    model_perf_capture_start = false;
-    model_perf_capture_stop = false;
+    model_perf_config.Reset();
     for (auto& dp_batch : dp_batches) {
       dp_batch.Reset();
     }

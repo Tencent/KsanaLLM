@@ -1,0 +1,14 @@
+{
+  "output_file": "model_perf_tensor_save_result.json",
+  "output_level": "detail",
+  "metrics_granularity": "batch",
+  "token_seed": 42,
+  "sync_ops": true,
+  "profile_tool": "none",
+  "capture_stat_range": false,
+  "generate_input_token_kv_cache": true,
+  "save_tensor_at_n_round": 1,
+  "save_tensor_format": "txt",
+  "saved_tensor_txt_elemt_size": 2,
+  "batch_config": "batch_config.json"
+}

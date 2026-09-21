@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -12,11 +13,30 @@
 #include "runtime/executor_infer_request.h"
 #include "runtime/infer_request.h"
 #include "runtime/profile_metrics.h"
+#include "runtime/model_perf_tensor_saver.h"
 #include "utils/blocking_queue.h"
 #include "utils/request.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
+
+// The serialized ScheduleOutput is an IPC ABI.  Keep an explicit envelope so
+// an engine/executor built from different revisions fails fast instead of
+// interpreting newly inserted fields with the old layout.
+inline constexpr uint32_t kScheduleOutputIpcMagic = 0x4B534F32;  // "KSO2"
+inline constexpr uint32_t kScheduleOutputIpcVersion = 2;
+
+struct ModelPerfScheduleConfig {
+  bool capture_start = false;
+  bool capture_stop = false;
+  ModelPerfTensorSaveContext tensor_save;
+
+  void Reset() {
+    capture_start = false;
+    capture_stop = false;
+    tensor_save = ModelPerfTensorSaveContext();
+  }
+};
 
 // Launch 时刻的 req 字段快照, 用于消除 LaunchPlanningTask 与异步 IPC 序列化之间的竞争.
 //
@@ -141,10 +161,9 @@ struct ScheduleOutput {
   // 计算 profile_metrics.schedule_forward_interval_ns。
   int64_t schedule_dispatch_time_ns = 0;
 
-  // ModelPerf stat 采集窗口边界。Executor 在 Forward 前 start、最后一轮
-  // Forward 完成并同步后 stop；仅由 ModelPerf Run N 使用。
-  bool model_perf_capture_start = false;
-  bool model_perf_capture_stop = false;
+  // ModelPerf control for profiler capture and selected-round tensor saving.
+  // It is serialized to the executor; its default state is fully disabled.
+  ModelPerfScheduleConfig model_perf_config;
 
   // step 级 ProfileMetrics 聚合区指针（Executor 本地设置，不参与 IPC 序列化）。
   // 主 forward 为 nullptr，MTP postprocess 指向 sampling_output->profile_metrics，供多次 forward 累加 speculative

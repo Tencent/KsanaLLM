@@ -43,6 +43,10 @@ _encoder_processes = []
 def start_executor(i, engine_args: EngineArgs, rank_id: int):
     """ Start executor processes.
     """
+    # Set the writer identity in the child that owns this executor.  Setting it
+    # in the parent spawn loop races with multiprocessing's environment
+    # snapshot and can make every child observe the last rank.
+    os.environ['KSANA_EXECUTOR_ID'] = str(rank_id)
     maybe_reexec_executor_under_nsys(
         i, engine_args, rank_id, os.path.abspath(__file__)
     )
@@ -103,6 +107,17 @@ if __name__ == '__main__':
     # Stable shm name so nsys-wrapped executors (ppid=nsys) still attach to engine.
     os.environ.setdefault("KSANA_IPC_NAME", "ksana_llm_shm_%d" % os.getpid())
 
+    # The engine must always be the designated ModelPerf writer.  A stale
+    # value inherited from a wrapper shell or a previous executor run would
+    # otherwise make the engine silently skip all output files.
+    stale_executor_id = os.environ.pop("KSANA_EXECUTOR_ID", None)
+    if stale_executor_id is not None:
+        print(
+            "[engine] cleared inherited KSANA_EXECUTOR_ID=%s; engine owns ModelPerf output"
+            % stale_executor_id,
+            flush=True,
+        )
+
     # Note: create ipc resource before executors started.
     service = KsanaService(engine_args)
     service.init_ipc()
@@ -135,7 +150,6 @@ if __name__ == '__main__':
     print(f"[engine] num_gpus={num_gpus}, spawning executors...", flush=True)
     processes_list = []
     for rank_id in range(num_gpus):
-        os.environ['KSANA_EXECUTOR_ID'] = str(rank_id)
         processes_list.append(
             mp.spawn(
                 start_executor,
