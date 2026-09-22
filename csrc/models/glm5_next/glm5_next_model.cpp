@@ -4,10 +4,10 @@
 
 #include "models/glm5_next/glm5_next_model.h"
 
-#include "device/device_utils.h"
 #include "executor/inflight_resource.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/glm5_next/glm5_next_config.h"
+#include "models/glm5_next/glm5_next_mtp_draft_model.h"
 #include "profiler/profile_event.h"
 #include "runtime/profile_metrics.h"
 
@@ -26,15 +26,24 @@ Glm5NextDecoderLayer::Glm5NextDecoderLayer(int layer_idx, LayerCreationContext& 
   const auto& layer_info = model_creation_config.attn_config.layer_info;
   const std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
 
-  pre_attention_mhc_ = std::make_unique<Mhc>(layer_prefix + ".hc_attn", creation_context, mhc_buffers_,
-                                             layer_prefix + ".input_layernorm.weight");
-  post_attention_mhc_ = std::make_unique<Mhc>(layer_prefix + ".hc_ffn", creation_context, mhc_buffers_,
-                                              layer_prefix + ".post_attention_layernorm.weight");
+  if (layer_idx < static_cast<int>(layer_info.base_cfg->num_layer)) {
+    pre_attention_mhc_ = std::make_unique<Mhc>(layer_prefix + ".hc_attn", creation_context, mhc_buffers_,
+                                               layer_prefix + ".input_layernorm.weight");
+    post_attention_mhc_ = std::make_unique<Mhc>(layer_prefix + ".hc_ffn", creation_context, mhc_buffers_,
+                                                layer_prefix + ".post_attention_layernorm.weight");
+  } else {
+    // NextN uses ordinary RMSNorm and residual addition instead of mHC.
+    input_layernorm_ = std::make_unique<Layernorm>(layer_prefix + ".input_layernorm.weight",
+                                                   layer_info.base_cfg->layernorm_eps, creation_context, "rmsnorm");
+    post_attention_layernorm_ =
+        std::make_unique<Layernorm>(layer_prefix + ".post_attention_layernorm.weight",
+                                    layer_info.base_cfg->layernorm_eps, creation_context, "rmsnorm");
+  }
 
   add_ = std::make_shared<Add>(creation_context);
 
   // The first `first_k_dense_replace` layers are dense; the rest are MoE.
-  if (layer_idx >= static_cast<int>(layer_info.moe->first_k_dense_replace)) {
+  if (!pre_attention_mhc_ || layer_idx >= static_cast<int>(layer_info.moe->first_k_dense_replace)) {
     shared_expert_ = std::make_shared<SharedExpertLayer>(layer_idx, creation_context, model_creation_config,
                                                          ".mlp.shared_expert.{}.weight");
     expert_gate_ =
@@ -52,7 +61,8 @@ Glm5NextDecoderLayer::Glm5NextDecoderLayer(int layer_idx, LayerCreationContext& 
     mlp_ = std::make_shared<TwoLayeredFFN>(layer_idx, creation_context, model_creation_config);
   }
 
-  if (static_cast<const Glm5NextConfig*>(layer_info.base_cfg)->kimi_linear_config.IsKdaLayer(layer_idx)) {
+  if (pre_attention_mhc_ &&
+      static_cast<const Glm5NextConfig*>(layer_info.base_cfg)->kimi_linear_config.IsKdaLayer(layer_idx)) {
     kda_ = std::make_unique<KimiDeltaAttention>(layer_idx, creation_context, model_creation_config);
   } else {
     mla_ = std::make_unique<MultiHeadLatentAttention>(layer_idx, /*is_neox*/ false, creation_context,
@@ -70,8 +80,12 @@ Status Glm5NextDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const
   CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.GetForwardingBuffers()->shared_buffer);
 
   // ==================== ATTN block start ====================
-  // ATTN mhc pre + fused RMSNorm
-  STATUS_CHECK_RETURN(pre_attention_mhc_->PreForwardWithNorm(residual_buffer, hidden_buffer_tensors_0));
+  // ATTN normalization
+  if (pre_attention_mhc_) {
+    STATUS_CHECK_RETURN(pre_attention_mhc_->PreForwardWithNorm(residual_buffer, hidden_buffer_tensors_0));
+  } else {
+    STATUS_CHECK_RETURN(input_layernorm_->Forward(residual_buffer[0], hidden_buffer_tensors_0[0]));
+  }
 
   // ATTN core
   MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, attn_t);
@@ -81,13 +95,21 @@ Status Glm5NextDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const
       tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context));
   MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
 
-  // ATTN mhc post
-  STATUS_CHECK_RETURN(pre_attention_mhc_->PostForward(hidden_buffer_tensors_0, residual_buffer));
+  // ATTN residual
+  if (pre_attention_mhc_) {
+    STATUS_CHECK_RETURN(pre_attention_mhc_->PostForward(hidden_buffer_tensors_0, residual_buffer));
+  } else {
+    STATUS_CHECK_RETURN(add_->Forward(residual_buffer[0], hidden_buffer_tensors_0[0], residual_buffer));
+  }
   // ==================== ATTN block end ======================
 
   // ==================== FFN block start ====================
-  // FFN mhc pre + fused RMSNorm
-  STATUS_CHECK_RETURN(post_attention_mhc_->PreForwardWithNorm(residual_buffer, hidden_buffer_tensors_0));
+  // FFN normalization
+  if (post_attention_mhc_) {
+    STATUS_CHECK_RETURN(post_attention_mhc_->PreForwardWithNorm(residual_buffer, hidden_buffer_tensors_0));
+  } else {
+    STATUS_CHECK_RETURN(post_attention_layernorm_->Forward(residual_buffer[0], hidden_buffer_tensors_0[0]));
+  }
 
   // FFN core — routed-expert gating + MoE + shared MLP + fusion add.
   MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, ffn_t);
@@ -98,8 +120,12 @@ Status Glm5NextDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const
       tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context));
   MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kFfn, ffn_t);
 
-  // FFN mhc post
-  STATUS_CHECK_RETURN(post_attention_mhc_->PostForward(hidden_buffer_tensors_0, residual_buffer));
+  // FFN residual
+  if (post_attention_mhc_) {
+    STATUS_CHECK_RETURN(post_attention_mhc_->PostForward(hidden_buffer_tensors_0, residual_buffer));
+  } else {
+    STATUS_CHECK_RETURN(add_->Forward(residual_buffer[0], hidden_buffer_tensors_0[0], residual_buffer));
+  }
   // ==================== FFN block end ====================
   return Status();
 }
@@ -159,8 +185,42 @@ Status Glm5NextDecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tensor
 }
 
 /**********************************************************
- * Glm5NextModel
+ * Glm5NextMtpLayer
  ***********************************************************/
+
+Glm5NextMtpLayer::Glm5NextMtpLayer(int layer_idx, LayerCreationContext& creation_context,
+                                   ModelCreationConfig& model_creation_config,
+                                   std::shared_ptr<Glm5NextDecoderLayer> decoder_layer)
+    : decoder_layer_(std::move(decoder_layer)) {
+  const auto& info = model_creation_config.attn_config.layer_info;
+  const std::string prefix = fmt::format("model.layers.{}", layer_idx);
+  eh_norm_ = std::make_unique<Layernorm>(prefix + ".enorm.weight", prefix + ".hnorm.weight",
+                                         info.base_cfg->layernorm_eps, creation_context);
+  eh_proj_ = std::make_unique<Linear>(prefix + ".eh_proj.weight", creation_context, info.quant_backend, true);
+  gather_layer_ = std::make_unique<AssembleTokensHiddenLayer>();
+  gather_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
+  concat_layer_ = std::make_unique<ConcatLayer>();
+  concat_layer_->Init({size_t{1}}, creation_context.runtime_config, creation_context.context, creation_context.rank);
+  tp_comm_ = std::make_shared<TpCommunicator>();
+}
+
+Status Glm5NextMtpLayer::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) {
+  const auto& model_input = forwarding_context.GetModelInput();
+  auto* buffers = forwarding_context.GetForwardingBuffers();
+  {
+    CREATE_BUFFER_SCOPE(gathered, buffers->hidden_buffer_0);
+    CREATE_BUFFER_SCOPE(concatenated, buffers->shared_buffer);
+    // Gather first so both paths share token count for fused RMSNorm.
+    STATUS_CHECK_RETURN(gather_layer_->Forward(&buffers->GetNextStepHiddenBuffer()[0],
+                                               model_input->GetEffectiveNextNGatherIdxTensor(), &gathered[0]));
+    STATUS_CHECK_RETURN(eh_norm_->ForwardParallel(residual_buffer[0], gathered[0], residual_buffer[0], gathered[0]));
+    // Checkpoint ordering is embedding first; history must not be overwritten in place.
+    STATUS_CHECK_RETURN(concat_layer_->Forward(&residual_buffer[0], &gathered[0], &concatenated[0]));
+    STATUS_CHECK_RETURN(eh_proj_->Forward(concatenated[0], residual_buffer[0]));
+    STATUS_CHECK_RETURN(tp_comm_->AllGather(residual_buffer[0], gathered[0], forwarding_context));
+  }
+  return decoder_layer_->Forward(residual_buffer, model_input->multi_token_request_num > 0, forwarding_context);
+}
 
 Glm5NextModel::Glm5NextModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
                              std::shared_ptr<BaseWeight> base_weight,
@@ -170,6 +230,12 @@ Glm5NextModel::Glm5NextModel(const RuntimeConfig& runtime_config, const int rank
   ModelRunConfig model_run_config;
   model_run_config.position_encoding =
       base_model_config_->mla->mla_use_nope ? PositionEncoding::NO_ROPE : PositionEncoding::ROPE;
+
+  if (runtime_config_.mtp_step_num > 0) {
+    KLLM_CHECK_WITH_INFO(base_model_config_->num_nextn_predict_layers == 1,
+                         "GLM MTP requires exactly one NextN layer; set mtp_step_num=0 to disable MTP.");
+    model_run_config.return_hidden_states_before_norm = false;
+  }
 
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
 }
@@ -216,6 +282,22 @@ Status Glm5NextModel::CreateLayers(LayerCreationContext& creation_context, Model
     // GLM5-next has no hc_head weights; the final squeeze averages over the
     // hc axis (x.unflatten(-1, (hc, -1)).mean(dim=-2)).
     final_mhc_ = std::make_unique<Mhc>("", creation_context, mhc_buffers_);
+    if (runtime_config_.mtp_step_num > 0) {
+      const int nextn_idx = pipeline_config_.lower_nextn_layer_idx;
+      const std::string prefix = fmt::format("model.layers.{}", nextn_idx);
+      layers_[nextn_idx] = std::make_shared<Glm5NextDecoderLayer>(nextn_idx, creation_context, model_creation_config,
+                                                                  mhc_buffers_, mla_buffers_, moe_buffer_);
+      nextn_layers_[nextn_idx] =
+          std::make_shared<Glm5NextMtpLayer>(nextn_idx, creation_context, model_creation_config, layers_[nextn_idx]);
+      nextn_shared_head_norm_ = std::make_unique<Layernorm>(
+          prefix + ".shared_head.norm.weight", base_model_config_->layernorm_eps, creation_context, "rmsnorm");
+      next_step_hidden_tensors_.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                                             std::vector<size_t>{max_token_num * base_model_config_->hidden_units});
+      GetForwardingContext()->GetForwardingBuffers()->SetExternalNextStepHiddenBuffer(&next_step_hidden_tensors_);
+      draft_model_ = std::make_unique<Glm5NextMtpDraftModel>(&nextn_layers_, nextn_shared_head_norm_.get(),
+                                                             pipeline_config_.lower_nextn_layer_idx,
+                                                             pipeline_config_.upper_nextn_layer_idx);
+    }
   }
 
   return Status();

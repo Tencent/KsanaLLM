@@ -31,15 +31,9 @@ AttentionMetaCreator::MetaArrays Glm5NextAttentionMetaCreator::BuildAttentionMet
   // Reset kpool shared tensor cursors.
   glm5_shared.kpool.kpool_seq_lens_tensor.shape = {0};
   glm5_shared.kpool.kpool_state_indices_tensor.shape = {0};
-  glm5_shared.kpool.kpool_assemble_req_tensor.shape = {0};
-  glm5_shared.kpool.kpool_assemble_n_from_tail_tensor.shape = {0};
-  glm5_shared.kpool.kpool_assemble_chunk_src_start_tensor.shape = {0};
-  glm5_shared.kpool.kpool_assemble_tail_logical_base_tensor.shape = {0};
-  glm5_shared.kpool.kpool_assemble_write_loc_tensor.shape = {0};
-  glm5_shared.kpool.kpool_tail_req_tensor.shape = {0};
-  glm5_shared.kpool.kpool_tail_dst_logical_start_tensor.shape = {0};
-  glm5_shared.kpool.kpool_tail_chunk_src_start_tensor.shape = {0};
-  glm5_shared.kpool.kpool_tail_n_write_tensor.shape = {0};
+  glm5_shared.kpool.assemble_plan_rows = 0;
+  glm5_shared.kpool.tail_plan_rows = 0;
+  glm5_shared.kpool.write_plan_rows = 0;
 
   return KimiK3AttentionMetaCreator::BuildAttentionMetas(forward_reqs, attn_dp_group_id, shared_meta);
 }

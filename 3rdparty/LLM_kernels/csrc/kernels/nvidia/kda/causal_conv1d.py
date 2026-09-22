@@ -10,11 +10,12 @@
 """AOT causal-conv1d kernels and host launchers for Kimi-K3 KDA.
 
 Computation bodies and Python host wrappers follow the SGLang Triton source.
-KsanaLLM only changes the AOT boundary: layout strides, batch/seqlen and
+KsanaLLM changes the AOT boundary: layout strides, batch/seqlen and
 cache-line counts stay in the cubin runtime ABI via ``do_not_specialize``,
 while Kimi-K3 structural flags (``KERNEL_WIDTH=4``, no bias, SiLU, continuous
 batching, pad slot ``-1``) are baked as constexprs when ``generate_kda.py``
-dumps artifacts.  Production inference launches cubins through the C++
+dumps artifacts. Chain variants optionally commit each context row's final
+window to its canonical line. Production inference launches cubins through the C++
 wrapper; the host functions remain for SGLang-parity maintenance and tests.
 """
 
@@ -517,6 +518,8 @@ def causal_conv1d_update_kernel(
     SAVE_INTERMEDIATE: tl.constexpr,
     HAS_EAGLE_TREE_CUSTOM_ATTN_MASK: tl.constexpr,
     USE_GDC: tl.constexpr = False,
+    commit_dst_indices=None,
+    COMMIT_CONTEXT_STATE: tl.constexpr = False,
 ):
     # ruff: noqa: E501
     if USE_GDC:
@@ -868,6 +871,23 @@ def causal_conv1d_update_kernel(
                 parent_idx_tokens,
                 mask=mask_retrieve,
             )
+
+        # Only this program's channels in the current layer may be committed.
+        if COMMIT_CONTEXT_STATE:
+            if idx_token == seqlen - 1:
+                commit_dst = tl.load(commit_dst_indices + idx_seq).to(tl.int64)
+                if commit_dst >= 0:
+                    p_commit = (
+                        conv_state_ptr
+                        + commit_dst * stride_conv_state_seq
+                        + idx_feats * stride_conv_state_dim
+                    )
+                    if KERNEL_WIDTH >= 2:
+                        tl.store(p_commit, col0, mask=mask_w)
+                    if KERNEL_WIDTH >= 3:
+                        tl.store(p_commit + stride_conv_state_tok, col1, mask=mask_w)
+                    if KERNEL_WIDTH >= 4:
+                        tl.store(p_commit + 2 * stride_conv_state_tok, col2, mask=mask_w)
 
     if USE_GDC:
         tl.extra.cuda.gdc_launch_dependents()

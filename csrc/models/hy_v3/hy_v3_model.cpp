@@ -121,12 +121,10 @@ Status HyV3DecoderLayer::ForwardMlp(std::vector<Tensor>& hidden_buffer_tensors_0
 HyV3MtpLayer::HyV3MtpLayer(int layer_idx, LayerCreationContext& creation_context,
                            ModelCreationConfig& model_creation_config,
                            std::shared_ptr<HyV3DecoderLayer> decoder_layer) {
-  enorm_ = std::make_shared<Layernorm>(fmt::format("model.layers.{}.enorm.weight", layer_idx),
-                                       model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps,
-                                       creation_context);
-  hnorm_ = std::make_shared<Layernorm>(fmt::format("model.layers.{}.hnorm.weight", layer_idx),
-                                       model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps,
-                                       creation_context);
+  eh_norm_ = std::make_shared<Layernorm>(fmt::format("model.layers.{}.enorm.weight", layer_idx),
+                                         fmt::format("model.layers.{}.hnorm.weight", layer_idx),
+                                         model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps,
+                                         creation_context);
 
   concat_layer_ = std::make_shared<ConcatLayer>();
   concat_layer_->Init({size_t{1}}, creation_context.runtime_config, creation_context.context, creation_context.rank);
@@ -147,16 +145,12 @@ Status HyV3MtpLayer::Forward(std::vector<Tensor>& residual_buffer, ForwardingCon
   {
     CREATE_BUFFER_SCOPE(shared_buffer, forwarding_context.GetForwardingBuffers()->shared_buffer);
 
-    // Embedding norm.
-    enorm_->Forward(residual_buffer[0], residual_buffer[0]);
-
-    // Gather last-token hidden.
+    // Gather first so both paths share token count for fused RMSNorm.
     STATUS_CHECK_RETURN(
         static_cast<AssembleTokensHiddenLayer*>(gather_layer_.get())
             ->Forward(&mtp_hidden_buffer[0], model_input->GetEffectiveNextNGatherIdxTensor(), &shared_buffer[0]));
-
-    // Hidden-state norm.
-    hnorm_->Forward(shared_buffer[0], mtp_hidden_buffer[0]);
+    STATUS_CHECK_RETURN(eh_norm_->ForwardParallel(residual_buffer[0], shared_buffer[0], residual_buffer[0],
+                                                  mtp_hidden_buffer[0]));
 
     // Concat [emb_norm, hidden_norm] along last dim.
     static_cast<ConcatLayer*>(concat_layer_.get())

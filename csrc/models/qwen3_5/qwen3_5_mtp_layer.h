@@ -41,10 +41,8 @@ class Qwen3_5MtpLayer {
     // weight loader, so decoder_layer_ (built with layer_idx = num_layer) loads its
     // self_attn / mlp / layernorm normally.
     const float eps = creation_context.base_cfg->layernorm_eps;
-    pre_fc_norm_embedding_ =
-        std::make_shared<Layernorm>("mtp.pre_fc_norm_embedding.weight", eps, creation_context);
-    pre_fc_norm_hidden_ =
-        std::make_shared<Layernorm>("mtp.pre_fc_norm_hidden.weight", eps, creation_context);
+    pre_fc_norm_ = std::make_shared<Layernorm>("mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_hidden.weight",
+                                              eps, creation_context);
 
     concat_layer_ = std::make_shared<ConcatLayer>();
     concat_layer_->Init({size_t{1}}, creation_context.runtime_config, creation_context.context, creation_context.rank);
@@ -68,16 +66,12 @@ class Qwen3_5MtpLayer {
     {
       CREATE_BUFFER_SCOPE(shared_buffer, forwarding_context.GetForwardingBuffers()->shared_buffer);
 
-      // Embedding norm (residual_buffer[0] is the token embedding at kNextN entry).
-      pre_fc_norm_embedding_->Forward(residual_buffer[0], residual_buffer[0]);
-
-      // Gather last-token hidden from the main model's saved next-step hidden buffer.
+      // Gather first so both paths share token count for fused RMSNorm.
       STATUS_CHECK_RETURN(static_cast<AssembleTokensHiddenLayer*>(gather_layer_.get())
                               ->Forward(&mtp_hidden_buffer[0],
                                         model_input->GetEffectiveNextNGatherIdxTensor(), &shared_buffer[0]));
-
-      // Hidden norm.
-      pre_fc_norm_hidden_->Forward(shared_buffer[0], mtp_hidden_buffer[0]);
+      STATUS_CHECK_RETURN(pre_fc_norm_->ForwardParallel(residual_buffer[0], shared_buffer[0], residual_buffer[0],
+                                                        mtp_hidden_buffer[0]));
 
       // Concat [emb_norm || hidden_norm] -> [2H].
       static_cast<ConcatLayer*>(concat_layer_.get())
@@ -104,8 +98,7 @@ class Qwen3_5MtpLayer {
   }
 
  private:
-  std::shared_ptr<Layernorm> pre_fc_norm_embedding_;
-  std::shared_ptr<Layernorm> pre_fc_norm_hidden_;
+  std::shared_ptr<Layernorm> pre_fc_norm_;
   std::shared_ptr<ConcatLayer> concat_layer_;
   std::shared_ptr<Linear> fc_;
   std::shared_ptr<BaseLayer> gather_layer_;

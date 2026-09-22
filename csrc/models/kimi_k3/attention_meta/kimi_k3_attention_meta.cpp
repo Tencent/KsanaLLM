@@ -32,7 +32,8 @@ void KimiK3SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int la
   chunk_offsets_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1});
   chunk_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_num_chunks, 2});
   state_group_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
-  verify_cu_seqlens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1});
+  commit_dst_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
+  verify_cu_seqlens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {2 * max_batch_size});
 
   layer_num_on_node = layer_num_on_node_param;
 

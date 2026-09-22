@@ -347,12 +347,12 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
       assemble.chunk = chunk;
       assemble.tail = tail;
       assemble.ape = p.index_kpool_compress_ape->GetPtr<void>();
-      assemble.req_pool_idx = p.kpool_assemble_req->GetPtr<void>();
-      assemble.n_from_tail = p.kpool_assemble_n_from_tail->GetPtr<void>();
-      assemble.chunk_src_start = p.kpool_assemble_chunk_src_start->GetPtr<void>();
-      assemble.tail_logical_base = p.kpool_assemble_tail_logical_base->GetPtr<void>();
-      assemble.loc = p.kpool_assemble_write_loc->GetPtr<void>();
-      assemble.n_pools = static_cast<int>(p.kpool_assemble_req->shape[0]);
+      assemble.req_pool_idx = p.kpool_assemble_plan->req.GetPtr<void>();
+      assemble.n_from_tail = p.kpool_assemble_plan->n_from_tail.GetPtr<void>();
+      assemble.chunk_src_start = p.kpool_assemble_plan->chunk_src_start.GetPtr<void>();
+      assemble.tail_logical_base = p.kpool_assemble_plan->tail_logical_base.GetPtr<void>();
+      assemble.loc = p.kpool_assemble_plan->write_loc.GetPtr<void>();
+      assemble.n_pools = static_cast<int>(p.kpool_assemble_plan->req.shape[0]);
       assemble.pool = pool;
       InvokeKpoolAssembleScatter(assemble, input_data.stream);
 
@@ -360,11 +360,11 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
       KpoolScatterTailUpdatesParams scatter;
       scatter.chunk = chunk;
       scatter.tail = tail;
-      scatter.req_pool_idx = p.kpool_tail_req->GetPtr<void>();
-      scatter.dst_logical_start = p.kpool_tail_dst_logical_start->GetPtr<void>();
-      scatter.chunk_src_start = p.kpool_tail_chunk_src_start->GetPtr<void>();
-      scatter.n_write = p.kpool_tail_n_write->GetPtr<void>();
-      scatter.n_rows = static_cast<int>(p.kpool_tail_n_write->shape[0]);
+      scatter.req_pool_idx = p.kpool_tail_scatter_plan->req.GetPtr<void>();
+      scatter.dst_logical_start = p.kpool_tail_scatter_plan->dst_logical_start.GetPtr<void>();
+      scatter.chunk_src_start = p.kpool_tail_scatter_plan->chunk_src_start.GetPtr<void>();
+      scatter.n_write = p.kpool_tail_scatter_plan->n_write.GetPtr<void>();
+      scatter.n_rows = static_cast<int>(p.kpool_tail_scatter_plan->n_write.shape[0]);
       scatter.pool = pool;
       InvokeScatterKpoolTailUpdates(scatter, input_data.stream);
     }

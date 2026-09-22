@@ -8,6 +8,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
@@ -30,7 +32,6 @@ class TestGlm5NextFlashBuilder : public Glm5NextFlashAttentionMetaBuilder {
  public:
   using Glm5NextFlashAttentionMetaBuilder::Glm5NextFlashAttentionMetaBuilder;
   using Glm5NextFlashAttentionMetaBuilder::PrepareKpoolSeqLens;
-  using Glm5NextFlashAttentionMetaBuilder::PrepareKpoolTailScatterPlan;
 };
 
 class TestGlm5NextPagedBuilder : public Glm5NextPagedAttentionMetaBuilder {
@@ -38,6 +39,7 @@ class TestGlm5NextPagedBuilder : public Glm5NextPagedAttentionMetaBuilder {
   using Glm5NextPagedAttentionMetaBuilder::Glm5NextPagedAttentionMetaBuilder;
   using Glm5NextPagedAttentionMetaBuilder::PrepareKpoolSeqLens;
   using Glm5NextPagedAttentionMetaBuilder::PrepareKpoolStateIndices;
+  using Glm5NextPagedAttentionMetaBuilder::PrepareKpoolWritePlan;
 };
 
 namespace {
@@ -82,38 +84,97 @@ class FakeModelCacheLayout : public BaseModelCacheLayout {
 // Pre-allocate the shared kpool backing tensors the same way
 // Glm5NextSharedAttentionMeta::Init does, for tests that exercise individual
 // builder steps without standing up the full cache layout.
-Glm5NextSharedAttentionMeta MakeGlm5NextSharedMeta(const RuntimeConfig& runtime_config) {
+Glm5NextSharedAttentionMeta MakeGlm5NextSharedMeta(const RuntimeConfig& runtime_config, size_t max_decode_tokens = 1) {
   Glm5NextSharedAttentionMeta glm5_shared;
   const size_t max_batch_size = runtime_config.max_batch_size;
   const size_t max_token_num = runtime_config.max_step_token_num;
-  const size_t max_plan_pools = max_token_num / runtime_config.attn_backend_config.block_token_num + max_batch_size;
+  const size_t max_plan_pools = max_token_num / 4 + max_batch_size;
+  const size_t max_tail_rows = max_batch_size;
+  const size_t max_closed_pools = (max_decode_tokens + 3) / 4;
   auto& kpool = glm5_shared.kpool;
+  kpool.max_assemble_plan_rows = max_plan_pools;
+  kpool.max_tail_plan_rows = max_tail_rows;
+  kpool.dsa_kpool_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {max_batch_size, 32});
   kpool.kpool_seq_lens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   kpool.kpool_state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
-  kpool.kpool_assemble_req_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
-  kpool.kpool_assemble_n_from_tail_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
-  kpool.kpool_assemble_chunk_src_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
-  kpool.kpool_assemble_tail_logical_base_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
-  kpool.kpool_assemble_write_loc_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
-  kpool.kpool_tail_req_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
-  kpool.kpool_tail_dst_logical_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
-  kpool.kpool_tail_chunk_src_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
-  kpool.kpool_tail_n_write_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
+  kpool.write_plan.req = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
+  kpool.write_plan.write_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
+  kpool.write_plan.write_loc = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size, max_closed_pools});
+  kpool.assemble_plan.req = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
+  kpool.assemble_plan.n_from_tail = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
+  kpool.assemble_plan.chunk_src_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
+  kpool.assemble_plan.tail_logical_base = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
+  kpool.assemble_plan.write_loc = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
+  kpool.tail_scatter_plan.req = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_tail_rows});
+  kpool.tail_scatter_plan.dst_logical_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_tail_rows});
+  kpool.tail_scatter_plan.chunk_src_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_tail_rows});
+  kpool.tail_scatter_plan.n_write = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_tail_rows});
   kpool.kpool_seq_lens_tensor.shape = {0};
   kpool.kpool_state_indices_tensor.shape = {0};
-  kpool.kpool_assemble_req_tensor.shape = {0};
-  kpool.kpool_assemble_n_from_tail_tensor.shape = {0};
-  kpool.kpool_assemble_chunk_src_start_tensor.shape = {0};
-  kpool.kpool_assemble_tail_logical_base_tensor.shape = {0};
-  kpool.kpool_assemble_write_loc_tensor.shape = {0};
-  kpool.kpool_tail_req_tensor.shape = {0};
-  kpool.kpool_tail_dst_logical_start_tensor.shape = {0};
-  kpool.kpool_tail_chunk_src_start_tensor.shape = {0};
-  kpool.kpool_tail_n_write_tensor.shape = {0};
+  kpool.assemble_plan_rows = 0;
+  kpool.tail_plan_rows = 0;
   return glm5_shared;
 }
 
+void PrepareKdaMtpTestBacking(Glm5NextSharedAttentionMeta& shared, size_t state_versions) {
+  const auto device = MemoryLocation::LOCATION_DEVICE;
+  shared.rotary_embedding_pos = Tensor(device, TYPE_INT64, {128});
+  shared.rotary_embedding_mask = Tensor(device, TYPE_INT64, {128});
+  shared.decode_rotary_mask_ones_device = Tensor(device, TYPE_INT64, {128});
+  shared.input_length = Tensor(device, TYPE_INT32, {8});
+  shared.kv_cache_offset = Tensor(device, TYPE_INT32, {16});
+  shared.dp_dst_flexible_kv_cache_tensor.shape = {0};
+  shared.state_indices_tensor = Tensor(device, TYPE_INT32, {8});
+  shared.has_initial_state_tensor = Tensor(device, TYPE_BOOL, {8});
+  shared.chunk_offsets_tensor = Tensor(device, TYPE_INT32, {16});
+  shared.chunk_indices_tensor = Tensor(device, TYPE_INT32, {16, 2});
+  shared.state_group_indices_tensor = Tensor(device, TYPE_INT32, {8});
+  shared.commit_dst_indices_tensor = Tensor(device, TYPE_INT32, {8});
+  shared.verify_cu_seqlens_tensor = Tensor(device, TYPE_UINT64, {16});
+  shared.mamba_state_buffer = Tensor(device, TYPE_BYTES, {8, state_versions, 32});
+  shared.layer_mamba_kv_cache_ptr_initialized = true;
+  for (auto* tensor : {&shared.rotary_embedding_pos, &shared.rotary_embedding_mask, &shared.input_length,
+                       &shared.kv_cache_offset, &shared.state_indices_tensor, &shared.has_initial_state_tensor,
+                       &shared.chunk_offsets_tensor, &shared.chunk_indices_tensor, &shared.state_group_indices_tensor,
+                       &shared.commit_dst_indices_tensor, &shared.verify_cu_seqlens_tensor}) {
+    tensor->shape = {0};
+  }
+}
+
+std::vector<uint8_t> SnapshotKdaMtpTestState(const Glm5NextSharedAttentionMeta& shared) {
+  std::vector<uint8_t> bytes(shared.mamba_state_buffer.GetTotalBytes());
+  Memcpy(bytes.data(), shared.mamba_state_buffer.GetPtr<void>(), bytes.size(), MEMCPY_DEVICE_TO_HOST);
+  return bytes;
+}
+
 }  // namespace
+
+TEST(Glm5NextPagedBuilderValidationTest, RejectsInvalidLengthsAndAcceptanceBeforeParentBuild) {
+  Glm5NextConfig model;
+  RuntimeConfig runtime;
+  std::vector<std::string> kv_cache_types;
+  std::unordered_map<std::string, std::vector<KvCacheLayerOffsets>> kv_cache_layer_offsets;
+  Event event{};
+  AttentionBuilderConfig config{model, runtime, false,   false, 0,    0, 0, kv_cache_types, kv_cache_layer_offsets,
+                                0,     0,       nullptr, event, event};
+  Glm5NextPagedAttentionMetaBuilder builder(config);
+  Glm5NextSharedAttentionMeta shared;
+  Glm5NextPagedAttentionMeta meta;
+  meta.q_seq_len = 0;
+  EXPECT_THROW(builder.Build(meta, shared), std::runtime_error);
+  meta.q_seq_len = GetDecodeTokenNumThreshold() + 1;
+  EXPECT_THROW(builder.Build(meta, shared), std::runtime_error);
+  ForwardRequest req;
+  req.forwarding_tokens = std::make_shared<std::vector<int>>(2, 0);
+  meta.dp_reqs = {&req};
+  meta.q_seq_len = 1;
+  EXPECT_THROW(builder.Build(meta, shared), std::runtime_error);
+  req.forwarding_tokens->resize(1);
+  req.num_accepted_tokens = 0;
+  EXPECT_THROW(builder.Build(meta, shared), std::runtime_error);
+  req.num_accepted_tokens = static_cast<int>(GetDecodeTokenNumThreshold()) + 1;
+  EXPECT_THROW(builder.Build(meta, shared), std::runtime_error);
+}
 
 class Glm5NextAttentionMetaBuilderTest : public testing::Test {
  protected:
@@ -189,140 +250,177 @@ class Glm5NextAttentionMetaBuilderTest : public testing::Test {
   std::vector<ForwardRequest> reqs_;
 };
 
-// ── Flash PrepareKpoolTailScatterPlan ────────────────────────────────────────
-
-// pool_size = 4. req0: prefix=2, extend=9 (seq=11) → 2 complete pools (first
-// one seeded with 2 tail tokens) + 3-token tail; req1: prefix=4, extend=4
-// (seq=8) → exact division, 1 pool, no tail; req2: prefix=6, extend=3 (seq=9)
-// → 1 pool + 1-token tail.
-TEST_F(Glm5NextAttentionMetaBuilderTest, Flash_PrepareKpoolTailScatterPlan_Mixed) {
-  reqs_ = {MakeReq(9, 2, 0), MakeReq(4, 4, 1), MakeReq(3, 6, 2)};
-
-  CompressorSlotResource slot_resource;
-  slot_resource.Init(runtime_config_);
-  slot_resource.Alloc(0);
-  slot_resource.Alloc(1);
-  slot_resource.Alloc(2);
-  Glm5NextSharedAttentionMeta glm5_shared = MakeGlm5NextSharedMeta(runtime_config_);
-  glm5_shared.kpool_slot_resource_ = &slot_resource;
-
-  Glm5NextFlashAttentionMeta meta;
-  for (auto& r : reqs_) {
-    meta.dp_reqs.push_back(&r);
+TEST_F(Glm5NextAttentionMetaBuilderTest, FullDraftFlashBuildPreservesZeroPrefixBackboneState) {
+  CompressorSlotResource slots;
+  slots.Init(runtime_config_);
+  slots.Alloc(7);
+  reqs_ = {MakeReq(5, 0, 7)};
+  auto shared = MakeGlm5NextSharedMeta(runtime_config_);
+  runtime_config_.parallel_basic_config.attn_tensor_parallel_size = 1;
+  runtime_config_.max_chunked_kv_tokens = 64;
+  shared.indexer.Init(runtime_config_, 0);
+  for (auto* tensor : {&shared.indexer.cu_seq_len_start_tensor, &shared.indexer.cu_seq_len_end_tensor,
+                       &shared.indexer.cu_seq_len_k_start_tensor, &shared.indexer.cu_seq_len_k_end_tensor,
+                       &shared.indexer.batch_indices_tensor, &shared.indexer.compressed_seq_len_offset_tensor}) {
+    tensor->shape = {0};
   }
-
+  PrepareKdaMtpTestBacking(shared, 2);
+  shared.slot_resource_ = &slots;
+  shared.kpool_slot_resource_ = &slots;
+  shared.kpool.dsa_kpool_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {8, 32});
+  shared.kpool.layer_kpool_state_ptr_initialized = true;
+  MemsetAsync(shared.mamba_state_buffer.GetPtr<void>(), 0x73, shared.mamba_state_buffer.GetTotalBytes(),
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  auto before = SnapshotKdaMtpTestState(shared);
   auto config = MakeConfig();
-  TestGlm5NextFlashBuilder builder(config);
-  builder.PrepareKpoolTailScatterPlan(meta, glm5_shared);
+  config.run_mode = RunMode::kNextN;
+  Glm5NextFlashAttentionMeta draft;
+  draft.use_cache = false;
+  draft.dp_reqs = {&reqs_[0]};
+  Glm5NextFlashAttentionMetaBuilder builder(config);
+  builder.Build(draft, shared, 0);
   StreamSynchronize(context_->device->GetH2DStream());
-
-  // kpool state slots, looked up per request and echoed as req idx into the plan.
-  const int32_t slot0 = slot_resource.Get(0);
-  const int32_t slot1 = slot_resource.Get(1);
-  const int32_t slot2 = slot_resource.Get(2);
-
-  // Assemble (writes) plan: one row per complete pool.
-  EXPECT_EQ(meta.kpool.kpool_assemble_req_host, (std::vector<int32_t>{slot0, slot0, slot1, slot2}));
-  EXPECT_EQ(meta.kpool.kpool_assemble_n_from_tail_host, (std::vector<int32_t>{2, 0, 0, 2}));
-  EXPECT_EQ(meta.kpool.kpool_assemble_chunk_src_start_host, (std::vector<int32_t>{0, 2, 9, 13}));
-  EXPECT_EQ(meta.kpool.kpool_assemble_tail_logical_base_host, (std::vector<int32_t>{0, 4, 4, 4}));
-  EXPECT_EQ(meta.kpool.kpool_assemble_write_loc_host,
-            (std::vector<int32_t>{10 * 64 + 0, 10 * 64 + 1, 10 * 64 + 1, 10 * 64 + 1}));
-
-  // Tail (scatter) plan: only non-divisible remainders (req0 and req2).
-  EXPECT_EQ(meta.kpool.kpool_tail_req_host, (std::vector<int32_t>{slot0, slot2}));
-  EXPECT_EQ(meta.kpool.kpool_tail_dst_logical_start_host, (std::vector<int32_t>{8, 8}));
-  EXPECT_EQ(meta.kpool.kpool_tail_chunk_src_start_host, (std::vector<int32_t>{6, 15}));
-  EXPECT_EQ(meta.kpool.kpool_tail_n_write_host, (std::vector<int32_t>{3, 1}));
-
-  EXPECT_EQ(meta.kpool.kpool_assemble_req_tensor.shape, (std::vector<size_t>{4}));
-  EXPECT_EQ(meta.kpool.kpool_tail_req_tensor.shape, (std::vector<size_t>{2}));
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  EXPECT_EQ(SnapshotKdaMtpTestState(shared), before);
+  EXPECT_TRUE(draft.state_indices_host.empty());
+  EXPECT_EQ(draft.kpool.kpool_seq_lens_host, (std::vector<int32_t>{1, 2, 3, 4, 5}));
 }
 
-// Long sequences crossing pooled-page boundaries: pool p must land in the
-// p / 64-th block-table row (consecutive rows), NOT the (p / 64) * 4-th one.
-// pool_size = 4, block ids = 10 + row. req0: prefix=254, extend=10 (seq=264)
-// closes pools 63 (row 0, slot 63), 64 and 65 (row 1); req1: prefix=502,
-// extend=16 (seq=518) closes pools 125..127 (row 1) and 128 (row 2) plus a
-// 2-token tail. Pins the write_loc mapping shared with the decode-update
-// write and the gather / paged-logits reads.
-TEST_F(Glm5NextAttentionMetaBuilderTest, Flash_PrepareKpoolTailScatterPlan_LongSeqCrossesPoolPageBoundary) {
-  reqs_ = {MakeReq(10, 254, 0), MakeReq(16, 502, 1)};
-
-  CompressorSlotResource slot_resource;
-  slot_resource.Init(runtime_config_);
-  slot_resource.Alloc(0);
-  slot_resource.Alloc(1);
-  Glm5NextSharedAttentionMeta glm5_shared = MakeGlm5NextSharedMeta(runtime_config_);
-  glm5_shared.kpool_slot_resource_ = &slot_resource;
-
-  Glm5NextFlashAttentionMeta meta;
-  for (auto& r : reqs_) {
-    meta.dp_reqs.push_back(&r);
+TEST_F(Glm5NextAttentionMetaBuilderTest, PagedWritePlanMatchesTokenOracleForEveryPAndE) {
+  for (size_t p = 2; p <= 6; ++p) {
+    for (size_t e = 2; e <= p; ++e) {
+      for (int prefix : {0, 1, 2, 3, 252, 253, 254, 255}) {
+        SCOPED_TRACE("P=" + std::to_string(p) + " E=" + std::to_string(e) + " L=" + std::to_string(prefix));
+        CompressorSlotResource slots;
+        slots.Init(runtime_config_);
+        slots.Alloc(99);
+        slots.Alloc(7);
+        slots.Alloc(11);
+        reqs_ = {MakeReq(e, prefix, 7), MakeReq(e, prefix + 4, 11)};
+        for (auto& req : reqs_) req.atb_kv_cache_base_blk_ids = {13, 4, 29, 7, 41};
+        auto shared = MakeGlm5NextSharedMeta(runtime_config_, p);
+        shared.kpool_slot_resource_ = &slots;
+        Glm5NextPagedAttentionMeta meta;
+        meta.q_seq_len = e;
+        for (auto& req : reqs_) meta.dp_reqs.push_back(&req);
+        TestGlm5NextPagedBuilder(MakeConfig()).PrepareKpoolWritePlan(meta, shared);
+        StreamSynchronize(context_->device->GetH2DStream());
+        const size_t width = (p + 3) / 4;
+        std::vector<int32_t> expected_loc(2 * width, -1);
+        for (size_t b = 0; b < reqs_.size(); ++b) {
+          const auto& req = reqs_[b];
+          const int l = req.kv_cached_token_num;
+          size_t closed = 0;
+          for (int position = l; position < l + static_cast<int>(e); ++position) {
+            if ((position + 1) % 4 != 0) continue;
+            const int pool_id = position / 4;
+            expected_loc[b * width + closed++] = req.atb_kv_cache_base_blk_ids[pool_id / 64] * 64 + pool_id % 64;
+          }
+        }
+        EXPECT_EQ(meta.kpool.kpool_write_req_host, (std::vector<int32_t>{slots.Get(7), slots.Get(11)}));
+        EXPECT_EQ(meta.kpool.kpool_write_start_host, (std::vector<int32_t>{prefix, prefix + 4}));
+        EXPECT_EQ(meta.kpool.kpool_write_loc_host, expected_loc);
+        EXPECT_EQ(meta.kpool.write_plan.write_loc.shape, (std::vector<size_t>{2, width}));
+        EXPECT_EQ(shared.kpool.write_plan_rows, 2u);
+        EXPECT_TRUE(meta.kpool.kpool_assemble_req_host.empty());
+        EXPECT_TRUE(meta.kpool.kpool_tail_req_host.empty());
+        EXPECT_EQ(shared.kpool.assemble_plan_rows, 0u);
+        EXPECT_EQ(shared.kpool.tail_plan_rows, 0u);
+        std::vector<int32_t> actual(expected_loc.size());
+        Memcpy(actual.data(), meta.kpool.write_plan.write_loc.GetPtr<void>(), actual.size() * sizeof(int32_t),
+               MEMCPY_DEVICE_TO_HOST);
+        EXPECT_EQ(actual, expected_loc);
+      }
+    }
   }
-
-  auto config = MakeConfig();
-  TestGlm5NextFlashBuilder builder(config);
-  builder.PrepareKpoolTailScatterPlan(meta, glm5_shared);
-  StreamSynchronize(context_->device->GetH2DStream());
-
-  const int32_t slot0 = slot_resource.Get(0);
-  const int32_t slot1 = slot_resource.Get(1);
-
-  EXPECT_EQ(meta.kpool.kpool_assemble_req_host,
-            (std::vector<int32_t>{slot0, slot0, slot0, slot1, slot1, slot1, slot1}));
-  EXPECT_EQ(meta.kpool.kpool_assemble_n_from_tail_host, (std::vector<int32_t>{2, 0, 0, 2, 0, 0, 0}));
-  EXPECT_EQ(meta.kpool.kpool_assemble_chunk_src_start_host, (std::vector<int32_t>{0, 2, 6, 10, 12, 16, 20}));
-  EXPECT_EQ(meta.kpool.kpool_assemble_tail_logical_base_host,
-            (std::vector<int32_t>{252, 256, 260, 500, 504, 508, 512}));
-
-  // Pool 63 -> row 0 (block 10) slot 63; pools 64..127 -> row 1 (block 11);
-  // pool 128 -> row 2 (block 12). An every-4th-row mapping would instead
-  // route pool 64 to block 14 and pool 128 to block 18.
-  EXPECT_EQ(meta.kpool.kpool_assemble_write_loc_host,
-            (std::vector<int32_t>{10 * 64 + 63, 11 * 64 + 0, 11 * 64 + 1, 11 * 64 + 61, 11 * 64 + 62, 11 * 64 + 63,
-                                  12 * 64 + 0}));
-
-  EXPECT_EQ(meta.kpool.kpool_tail_req_host, (std::vector<int32_t>{slot1}));
-  EXPECT_EQ(meta.kpool.kpool_tail_dst_logical_start_host, (std::vector<int32_t>{516}));
-  EXPECT_EQ(meta.kpool.kpool_tail_chunk_src_start_host, (std::vector<int32_t>{24}));
-  EXPECT_EQ(meta.kpool.kpool_tail_n_write_host, (std::vector<int32_t>{2}));
-
-  EXPECT_EQ(meta.kpool.kpool_assemble_req_tensor.shape, (std::vector<size_t>{7}));
-  EXPECT_EQ(meta.kpool.kpool_tail_req_tensor.shape, (std::vector<size_t>{1}));
 }
 
-// Zero-length extends: no complete pools and no tail rows. The plan tensors
-// must still be well-formed views of their buffers (shape {0}, non-null ptr)
-// instead of default-constructed ones.
-TEST_F(Glm5NextAttentionMetaBuilderTest, Flash_PrepareKpoolTailScatterPlan_Empty) {
-  reqs_ = {MakeReq(0, 4, 0), MakeReq(0, 8, 1)};
-
-  CompressorSlotResource slot_resource;
-  slot_resource.Init(runtime_config_);
-  slot_resource.Alloc(0);
-  slot_resource.Alloc(1);
-  Glm5NextSharedAttentionMeta glm5_shared = MakeGlm5NextSharedMeta(runtime_config_);
-  glm5_shared.kpool_slot_resource_ = &slot_resource;
-
-  Glm5NextFlashAttentionMeta meta;
-  for (auto& r : reqs_) {
-    meta.dp_reqs.push_back(&r);
-  }
-
+TEST_F(Glm5NextAttentionMetaBuilderTest, MixedPlansPreserveEarlierBucketsAndCapacity) {
+  CompressorSlotResource slots;
+  slots.Init(runtime_config_);
+  reqs_ = {MakeReq(6, 3, 11), MakeReq(2, 0, 12)};
+  for (const auto& req : reqs_) slots.Alloc(req.req_id);
+  auto shared = MakeGlm5NextSharedMeta(runtime_config_, 6);
+  shared.kpool_slot_resource_ = &slots;
   auto config = MakeConfig();
-  TestGlm5NextFlashBuilder builder(config);
-  builder.PrepareKpoolTailScatterPlan(meta, glm5_shared);
+  TestGlm5NextPagedBuilder paged_builder(config);
+  Glm5NextPagedAttentionMeta paged, no_pool_paged;
+  paged.dp_reqs = {&reqs_[0]};
+  paged.q_seq_len = 6;
+  no_pool_paged.dp_reqs = {&reqs_[1]};
+  no_pool_paged.q_seq_len = 2;
+  paged_builder.PrepareKpoolWritePlan(paged, shared);
+  paged_builder.PrepareKpoolWritePlan(no_pool_paged, shared);
+  // Flush after building all buckets to catch overlapping views and host lifetimes.
   StreamSynchronize(context_->device->GetH2DStream());
+  EXPECT_EQ(shared.kpool.write_plan_rows, 2u);
+  EXPECT_EQ(shared.kpool.write_plan.req.shape, (std::vector<size_t>{runtime_config_.max_batch_size}));
+  EXPECT_EQ(shared.kpool.write_plan.write_loc.shape, (std::vector<size_t>{runtime_config_.max_batch_size, 2}));
+  auto check = [](const Tensor& view, const Tensor& backing, size_t offset, const std::vector<int32_t>& expected) {
+    EXPECT_EQ(view.GetPtr<int32_t>(), backing.GetPtr<int32_t>() + offset);
+    std::vector<int32_t> actual(expected.size());
+    if (!actual.empty()) {
+      Memcpy(actual.data(), view.GetPtr<void>(), actual.size() * sizeof(int32_t), MEMCPY_DEVICE_TO_HOST);
+    }
+    EXPECT_EQ(actual, expected);
+  };
+  check(paged.kpool.write_plan.req, shared.kpool.write_plan.req, 0, {slots.Get(11)});
+  check(no_pool_paged.kpool.write_plan.req, shared.kpool.write_plan.req, 1, {slots.Get(12)});
+  check(paged.kpool.write_plan.write_start, shared.kpool.write_plan.write_start, 0, {3});
+  check(no_pool_paged.kpool.write_plan.write_start, shared.kpool.write_plan.write_start, 1, {0});
+  check(paged.kpool.write_plan.write_loc, shared.kpool.write_plan.write_loc, 0, paged.kpool.kpool_write_loc_host);
+  check(no_pool_paged.kpool.write_plan.write_loc, shared.kpool.write_plan.write_loc, 2, {-1, -1});
+}
 
-  EXPECT_TRUE(meta.kpool.kpool_assemble_req_host.empty());
-  EXPECT_TRUE(meta.kpool.kpool_tail_n_write_host.empty());
-  EXPECT_EQ(meta.kpool.kpool_assemble_req_tensor.shape, (std::vector<size_t>{0}));
-  EXPECT_EQ(meta.kpool.kpool_assemble_req_tensor.GetElementNumber(), 0u);
-  EXPECT_NE(meta.kpool.kpool_assemble_req_tensor.GetPtr<void>(), nullptr);
-  EXPECT_EQ(meta.kpool.kpool_tail_n_write_tensor.shape, (std::vector<size_t>{0}));
-  EXPECT_EQ(meta.kpool.kpool_tail_n_write_tensor.GetElementNumber(), 0u);
-  EXPECT_NE(meta.kpool.kpool_tail_n_write_tensor.GetPtr<void>(), nullptr);
+TEST_F(Glm5NextAttentionMetaBuilderTest, PagedWritePlanRejectsAccumulatedCapacity) {
+  CompressorSlotResource slots;
+  slots.Init(runtime_config_);
+  slots.Alloc(7);
+  reqs_ = {MakeReq(2, 2, 7)};
+  auto config = MakeConfig();
+  TestGlm5NextPagedBuilder builder(config);
+  auto shared = MakeGlm5NextSharedMeta(runtime_config_, 6);
+  shared.kpool_slot_resource_ = &slots;
+  shared.kpool.write_plan.req.shape[0] = 1;
+  Glm5NextPagedAttentionMeta first, overflow;
+  first.dp_reqs = overflow.dp_reqs = {&reqs_[0]};
+  first.q_seq_len = overflow.q_seq_len = 2;
+  builder.PrepareKpoolWritePlan(first, shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+  EXPECT_THROW(builder.PrepareKpoolWritePlan(overflow, shared), std::runtime_error);
+  EXPECT_EQ(shared.kpool.write_plan_rows, 1u);
+}
+
+TEST_F(Glm5NextAttentionMetaBuilderTest, PagedWritePlanRejectsInvalidSlotsCapacityAndBlockTable) {
+  CompressorSlotResource slots;
+  slots.Init(runtime_config_);
+  slots.Alloc(99);
+  slots.Alloc(7);
+  reqs_ = {MakeReq(2, 2, 7)};
+  auto run = [&](size_t capacity, size_t slot_capacity, bool block_table) {
+    auto shared = MakeGlm5NextSharedMeta(runtime_config_, 6);
+    shared.kpool_slot_resource_ = &slots;
+    shared.kpool.write_plan.req.shape[0] = capacity;
+    shared.kpool.dsa_kpool_state_buffer.shape[0] = slot_capacity;
+    reqs_[0].atb_kv_cache_base_blk_ids = block_table ? std::vector<int32_t>{13} : std::vector<int32_t>{};
+    Glm5NextPagedAttentionMeta meta;
+    meta.q_seq_len = 2;
+    meta.dp_reqs = {&reqs_[0]};
+    TestGlm5NextPagedBuilder(MakeConfig()).PrepareKpoolWritePlan(meta, shared);
+    StreamSynchronize(context_->device->GetH2DStream());
+  };
+  const auto expect_error = [&](size_t capacity, size_t slot_capacity, bool block_table, const char* message) {
+    try {
+      run(capacity, slot_capacity, block_table);
+      FAIL() << "Expected " << message;
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string(e.what()).find(message), std::string::npos);
+    }
+  };
+  expect_error(runtime_config_.max_batch_size, 1, true, "slot is out of range");
+  expect_error(0, 8, true, "write plan capacity exceeded");
+  expect_error(runtime_config_.max_batch_size, 8, false, "outside the block table");
 }
 
 // ── Flash PrepareKpoolSeqLens ────────────────────────────────────────────────
@@ -403,10 +501,10 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, SharedInit_PopulatesKpoolTensorsAndOffs
 
   // kpool plan tensors (formerly per-step allocations in the creator):
   // assemble [max_plan_pools] = 64 / 4 + 8 = 24, tail [max_batch_size] = 8.
-  EXPECT_EQ(glm5_shared.kpool.kpool_assemble_req_tensor.shape, (std::vector<size_t>{24}));
-  EXPECT_EQ(glm5_shared.kpool.kpool_assemble_write_loc_tensor.shape, (std::vector<size_t>{24}));
-  EXPECT_EQ(glm5_shared.kpool.kpool_tail_req_tensor.shape, (std::vector<size_t>{8}));
-  EXPECT_EQ(glm5_shared.kpool.kpool_tail_n_write_tensor.shape, (std::vector<size_t>{8}));
+  EXPECT_EQ(glm5_shared.kpool.assemble_plan.req.shape, (std::vector<size_t>{24}));
+  EXPECT_EQ(glm5_shared.kpool.assemble_plan.write_loc.shape, (std::vector<size_t>{24}));
+  EXPECT_EQ(glm5_shared.kpool.tail_scatter_plan.req.shape, (std::vector<size_t>{8}));
+  EXPECT_EQ(glm5_shared.kpool.tail_scatter_plan.n_write.shape, (std::vector<size_t>{8}));
 
   // layer_kpool_state_ptr_tensor: HOST INT64 [1 + 2 * layer_num_on_node].
   // Slot 0 is lazy (filled later by InitKpoolBasePointersIfNeeded); slots 1..2N hold offsets.

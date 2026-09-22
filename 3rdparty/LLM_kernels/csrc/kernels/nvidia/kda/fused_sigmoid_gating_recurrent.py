@@ -88,6 +88,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     stride_beta_slot: tl.constexpr = 0,
     MAX_CACHE_LEN: tl.constexpr = 0,
     CACHE_RING: tl.constexpr = False,
+    commit_dst_indices=None,
+    COMMIT_CONTEXT_STATE: tl.constexpr = False,
 ):
     """
     Fused kernel that combines sigmoid gating computation with recurrent delta rule update.
@@ -294,6 +296,21 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                     + o_k[:, None]
                 )
                 tl.store(cache_ptr, b_h.to(cache_ptr.dtype.element_ty), mask=mask_h)
+
+        # Commit this tile after its last checkpoint. Keep the store in the
+        # loop: moving it to the epilogue changes BF16 lowering on Triton 3.3.1.
+        if COMMIT_CONTEXT_STATE:
+            if step_idx == T - 1:
+                commit_dst = tl.load(commit_dst_indices + i_n).to(tl.int64)
+                if commit_dst >= 0:
+                    p_commit = (
+                        h0_source
+                        + commit_dst * state_slot_stride
+                        + i_hv * K * V
+                        + o_v[None, :] * K
+                        + o_k[:, None]
+                    )
+                    tl.store(p_commit, b_h.to(p_commit.dtype.element_ty), mask=mask_h)
 
         step_idx += 1
 

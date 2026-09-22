@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include "layers/base_layer.h"
 
@@ -57,6 +58,9 @@ struct KdaVerifyInputs {
   size_t tokens_per_sequence{0};
   // Physical lines per request group, taken from mamba_state_buffer.shape[1].
   size_t state_group_size{0};
+  // Optional DEVICE INT32 [batch]: canonical physical line for context rows,
+  // -1 for verification rows. Null selects the kernel without context commits.
+  const Tensor* commit_dst_indices{nullptr};
 };
 
 struct KdaAttentionLayerParameters : public BaseLayerParameters {

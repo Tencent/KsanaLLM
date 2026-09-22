@@ -6,8 +6,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
@@ -23,6 +26,7 @@ constexpr int kKdaChunkSize = 64;
 #endif
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/kimi_k3/attention_meta/kimi_k3_attention_meta.h"
+#include "models/kimi_k3/attention_meta/kimi_k3_attention_meta_creator.h"
 #include "test.h"
 #include "utils/singleton.h"
 
@@ -62,6 +66,37 @@ KimiK3SharedAttentionMeta MakeKimiK3SharedMeta(const RuntimeConfig& runtime_conf
   kimi_shared.chunk_offsets_tensor.shape = {0};
   kimi_shared.chunk_indices_tensor.shape = {0};
   return kimi_shared;
+}
+
+void PrepareKdaMtpTestBacking(KimiK3SharedAttentionMeta& shared, size_t state_versions) {
+  const auto device = MemoryLocation::LOCATION_DEVICE;
+  shared.rotary_embedding_pos = Tensor(device, TYPE_INT64, {128});
+  shared.rotary_embedding_mask = Tensor(device, TYPE_INT64, {128});
+  shared.decode_rotary_mask_ones_device = Tensor(device, TYPE_INT64, {128});
+  shared.input_length = Tensor(device, TYPE_INT32, {8});
+  shared.kv_cache_offset = Tensor(device, TYPE_INT32, {16});
+  shared.dp_dst_flexible_kv_cache_tensor.shape = {0};
+  shared.state_indices_tensor = Tensor(device, TYPE_INT32, {8});
+  shared.has_initial_state_tensor = Tensor(device, TYPE_BOOL, {8});
+  shared.chunk_offsets_tensor = Tensor(device, TYPE_INT32, {16});
+  shared.chunk_indices_tensor = Tensor(device, TYPE_INT32, {16, 2});
+  shared.state_group_indices_tensor = Tensor(device, TYPE_INT32, {8});
+  shared.commit_dst_indices_tensor = Tensor(device, TYPE_INT32, {8});
+  shared.verify_cu_seqlens_tensor = Tensor(device, TYPE_UINT64, {16});
+  shared.mamba_state_buffer = Tensor(device, TYPE_BYTES, {8, state_versions, 32});
+  shared.layer_mamba_kv_cache_ptr_initialized = true;
+  for (auto* tensor : {&shared.rotary_embedding_pos, &shared.rotary_embedding_mask, &shared.input_length,
+                       &shared.kv_cache_offset, &shared.state_indices_tensor, &shared.has_initial_state_tensor,
+                       &shared.chunk_offsets_tensor, &shared.chunk_indices_tensor, &shared.state_group_indices_tensor,
+                       &shared.commit_dst_indices_tensor, &shared.verify_cu_seqlens_tensor}) {
+    tensor->shape = {0};
+  }
+}
+
+std::vector<uint8_t> SnapshotKdaMtpTestState(const KimiK3SharedAttentionMeta& shared) {
+  std::vector<uint8_t> bytes(shared.mamba_state_buffer.GetTotalBytes());
+  Memcpy(bytes.data(), shared.mamba_state_buffer.GetPtr<void>(), bytes.size(), MEMCPY_DEVICE_TO_HOST);
+  return bytes;
 }
 
 }  // namespace
@@ -156,6 +191,72 @@ class KimiK3AttentionMetaBuilderTest : public testing::Test {
   Event rotary_embedding_event_;
   std::vector<ForwardRequest> reqs_;
 };
+
+TEST_F(KimiK3AttentionMetaBuilderTest, FullFlashBuildDraftPreservesFreshTargetStateAndMainStillResets) {
+  for (size_t versions : {2u, 3u, 6u}) {
+    SCOPED_TRACE(versions);
+    CompressorSlotResource slots;
+    slots.Init(runtime_config_);
+    slots.Alloc(7);
+    reqs_ = {MakeReq(5, 0, 0, 7)};
+    KimiK3SharedAttentionMeta shared;
+    PrepareKdaMtpTestBacking(shared, versions);
+    shared.slot_resource_ = &slots;
+    MemsetAsync(shared.mamba_state_buffer.GetPtr<void>(), 0x5a, shared.mamba_state_buffer.GetTotalBytes(),
+                context_->device->GetPrimaryComputeStream());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    auto before = SnapshotKdaMtpTestState(shared);
+    auto config = MakeConfig();
+    config.run_mode = RunMode::kNextN;
+    KimiK3FlashAttentionMeta draft;
+    draft.use_cache = false;
+    draft.dp_reqs = {&reqs_[0]};
+    KimiK3FlashAttentionMetaBuilder builder(config);
+    builder.Build(draft, shared, 0);
+    StreamSynchronize(context_->device->GetH2DStream());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    EXPECT_EQ(SnapshotKdaMtpTestState(shared), before);
+    EXPECT_TRUE(draft.state_indices_host.empty());
+    EXPECT_TRUE(draft.chunk_indices_host.empty());
+    EXPECT_FALSE(draft.rotary_embedding_pos.shape.empty());
+
+    config.run_mode = RunMode::kMain;
+    KimiK3FlashAttentionMeta main;
+    main.use_cache = false;
+    main.dp_reqs = {&reqs_[0]};
+    builder.Build(main, shared, 0);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    StreamSynchronize(context_->device->GetH2DStream());
+    auto after = SnapshotKdaMtpTestState(shared);
+    const size_t begin = slots.Get(7) * versions * 32;
+    std::vector<uint8_t> expected = before;
+    std::fill(expected.begin() + begin, expected.begin() + begin + versions * 32, 0);
+    EXPECT_EQ(after, expected);
+    EXPECT_EQ(main.has_initial_state_host, (std::vector<uint8_t>{0}));
+  }
+}
+
+TEST_F(KimiK3AttentionMetaBuilderTest, FullPagedDraftSkipsKdaButMainKeepsOneOrPConstraint) {
+  CompressorSlotResource slots;
+  slots.Init(runtime_config_);
+  slots.Alloc(7);
+  reqs_ = {MakeReq(2, 8, 0, 7)};
+  reqs_[0].infer_stage = InferStage::kDecode;
+  KimiK3SharedAttentionMeta shared;
+  PrepareKdaMtpTestBacking(shared, 6);
+  shared.slot_resource_ = &slots;
+  auto config = MakeConfig();
+  config.run_mode = RunMode::kNextN;
+  KimiK3PagedAttentionMeta meta;
+  meta.dp_reqs = {&reqs_[0]};
+  meta.q_seq_len = 2;
+  KimiK3PagedAttentionMetaBuilder builder(config);
+  EXPECT_NO_THROW(builder.Build(meta, shared));
+  StreamSynchronize(context_->device->GetH2DStream());
+  EXPECT_TRUE(meta.state_indices_host.empty());
+  config.run_mode = RunMode::kMain;
+  EXPECT_THROW(builder.Build(meta, shared), std::runtime_error);
+}
 
 // ── Flash PrepareStateIndices ───────────────────────────────────────────────
 
@@ -363,6 +464,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Paged_PrepareStateIndices_Basic) {
 
 TEST_F(KimiK3AttentionMetaBuilderTest, Paged_VerifyUsesPhysicalGroupPitch) {
   reqs_ = {MakeReq(3, 5, 3, 0), MakeReq(3, 9, 7, 1)};
+  for (auto& req : reqs_) req.infer_stage = InferStage::kDecode;
   reqs_[0].num_accepted_tokens = 1;
   reqs_[1].num_accepted_tokens = 3;
 
@@ -399,6 +501,277 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Paged_VerifyUsesPhysicalGroupPitch) {
                                   static_cast<int32_t>(slot_resource.Get(1) * kPhysicalGroupSize + 2)}));
   EXPECT_EQ(meta.state_group_indices_host, (std::vector<int32_t>{slot_resource.Get(0), slot_resource.Get(1)}));
   EXPECT_EQ(meta.cu_seqlens_host, (std::vector<uint64_t>{0, 5, 10}));
+  // A verification defers its commit until the accept count is known, so it plans none here.
+  EXPECT_TRUE(meta.commit_dst_indices_host.empty());
+  EXPECT_EQ(meta.commit_dst_indices_tensor.shape, (std::vector<size_t>{0}));
+}
+
+// ── Paged chain: context tails ──────────────────────────────────────────────
+
+namespace {
+
+// An 8-slot KDA pool with `group_size` lines per slot, sized for the chain metadata.
+KimiK3SharedAttentionMeta MakePagedChainShared(size_t group_size, CompressorSlotResource* slot_resource) {
+  KimiK3SharedAttentionMeta shared;
+  shared.state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
+  shared.state_indices_tensor.shape[0] = 0;
+  shared.state_group_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
+  shared.state_group_indices_tensor.shape[0] = 0;
+  shared.commit_dst_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
+  shared.commit_dst_indices_tensor.shape[0] = 0;
+  shared.verify_cu_seqlens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {16});
+  shared.verify_cu_seqlens_tensor.shape[0] = 0;
+  shared.mamba_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {8, group_size, 16});
+  shared.slot_resource_ = slot_resource;
+  return shared;
+}
+
+}  // namespace
+
+TEST_F(KimiK3AttentionMetaBuilderTest, PagedCommitChecksCapacityBeforeUploadingAnyViews) {
+  CompressorSlotResource slots;
+  slots.Init(runtime_config_);
+  slots.Alloc(7);
+  reqs_ = {MakeReq(3, 9, 6, 7)};
+  reqs_[0].infer_stage = InferStage::kContext;
+  auto shared = MakePagedChainShared(6, &slots);
+  auto config = MakeConfig();
+  TestKimiK3PagedBuilder builder(config);
+  KimiK3PagedAttentionMeta meta;
+  meta.q_seq_len = 3;
+  meta.dp_reqs = {&reqs_[0]};
+  shared.commit_dst_indices_tensor.shape[0] = runtime_config_.max_batch_size - 1;
+  builder.PrepareStateIndices(meta, shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+  EXPECT_EQ(shared.commit_dst_indices_tensor.shape[0], runtime_config_.max_batch_size);
+  const size_t state_cursor = shared.state_indices_tensor.shape[0];
+  const size_t group_cursor = shared.state_group_indices_tensor.shape[0];
+  const size_t seq_cursor = shared.verify_cu_seqlens_tensor.shape[0];
+  try {
+    builder.PrepareStateIndices(meta, shared);
+    FAIL() << "Expected context commit capacity check";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("context commit capacity exceeded"), std::string::npos);
+  }
+  EXPECT_EQ(shared.state_indices_tensor.shape[0], state_cursor);
+  EXPECT_EQ(shared.state_group_indices_tensor.shape[0], group_cursor);
+  EXPECT_EQ(shared.verify_cu_seqlens_tensor.shape[0], seq_cursor);
+}
+
+// Every token of a context tail is final, so it reads its group's canonical line rather than a
+// checkpoint, and tells the chain kernels to commit the final state onto that line.
+TEST_F(KimiK3AttentionMetaBuilderTest, Paged_ContextTailReadsLineZeroAndPlansCommit) {
+  constexpr size_t kGroupSize = 6;
+  for (const size_t tail_tokens : {size_t{2}, size_t{3}, kGroupSize}) {
+    reqs_ = {MakeReq(static_cast<int>(tail_tokens), 8, 3, 0)};
+    // Stale speculative bookkeeping must not shift a context row's read.
+    reqs_[0].num_accepted_tokens = 3;
+
+    CompressorSlotResource slot_resource;
+    slot_resource.Init(runtime_config_);
+    slot_resource.Alloc(0);
+    KimiK3SharedAttentionMeta kimi_shared = MakePagedChainShared(kGroupSize, &slot_resource);
+
+    KimiK3PagedAttentionMeta meta;
+    meta.q_seq_len = tail_tokens;
+    meta.total_dp_input_ids_len = tail_tokens;
+    meta.dp_reqs.push_back(&reqs_[0]);
+
+    auto config = MakeConfig();
+    TestKimiK3PagedBuilder builder(config);
+    builder.PrepareStateIndices(meta, kimi_shared);
+    StreamSynchronize(context_->device->GetH2DStream());
+
+    const int32_t base = static_cast<int32_t>(slot_resource.Get(0) * kGroupSize);
+    EXPECT_EQ(meta.state_indices_host, (std::vector<int32_t>{base}));
+    // Checkpoints stay on while the kernels also write the canonical line.
+    EXPECT_EQ(meta.state_group_indices_host, (std::vector<int32_t>{slot_resource.Get(0)}));
+    EXPECT_EQ(meta.commit_dst_indices_host, (std::vector<int32_t>{base}));
+    int32_t uploaded = -1;
+    Memcpy(&uploaded, meta.commit_dst_indices_tensor.GetPtr<void>(), sizeof(uploaded), MEMCPY_DEVICE_TO_HOST);
+    EXPECT_EQ(uploaded, base);
+  }
+}
+
+// A one-token tail runs packed decode, which updates the canonical line in place.
+TEST_F(KimiK3AttentionMetaBuilderTest, Paged_SingleTokenContextTailNeedsNoCommit) {
+  constexpr size_t kGroupSize = 6;
+  reqs_ = {MakeReq(1, 8, 3, 0)};
+
+  CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  slot_resource.Alloc(0);
+  KimiK3SharedAttentionMeta kimi_shared = MakePagedChainShared(kGroupSize, &slot_resource);
+
+  KimiK3PagedAttentionMeta meta;
+  meta.q_seq_len = 1;
+  meta.total_dp_input_ids_len = 1;
+  meta.dp_reqs.push_back(&reqs_[0]);
+
+  auto config = MakeConfig();
+  TestKimiK3PagedBuilder builder(config);
+  builder.PrepareStateIndices(meta, kimi_shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+
+  EXPECT_EQ(meta.state_indices_host, (std::vector<int32_t>{static_cast<int32_t>(slot_resource.Get(0) * kGroupSize)}));
+  EXPECT_TRUE(meta.commit_dst_indices_host.empty());
+  EXPECT_EQ(meta.commit_dst_indices_tensor.shape, (std::vector<size_t>{0}));
+}
+
+// Only q_seq_len == state_group_size can mix the two kinds, because a verification always spans the
+// full group. The commit plan must name the context row and leave the verification's checkpoints be.
+TEST_F(KimiK3AttentionMetaBuilderTest, Paged_MixedBucketCommitsOnlyTheContextRow) {
+  constexpr size_t kGroupSize = 3;
+  reqs_ = {MakeReq(kGroupSize, 8, 3, 0), MakeReq(kGroupSize, 12, 7, 1)};
+  reqs_[1].infer_stage = InferStage::kDecode;
+  reqs_[1].num_accepted_tokens = 2;
+
+  CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  slot_resource.Alloc(0);
+  slot_resource.Alloc(1);
+  KimiK3SharedAttentionMeta kimi_shared = MakePagedChainShared(kGroupSize, &slot_resource);
+
+  KimiK3PagedAttentionMeta meta;
+  meta.q_seq_len = kGroupSize;
+  meta.total_dp_input_ids_len = reqs_.size() * kGroupSize;
+  for (auto& req : reqs_) {
+    meta.dp_reqs.push_back(&req);
+  }
+
+  auto config = MakeConfig();
+  TestKimiK3PagedBuilder builder(config);
+  builder.PrepareStateIndices(meta, kimi_shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+
+  const int32_t context_base = static_cast<int32_t>(slot_resource.Get(0) * kGroupSize);
+  const int32_t verify_base = static_cast<int32_t>(slot_resource.Get(1) * kGroupSize);
+  EXPECT_EQ(meta.state_indices_host, (std::vector<int32_t>{context_base, verify_base + 1}));
+  EXPECT_EQ(meta.state_group_indices_host, (std::vector<int32_t>{slot_resource.Get(0), slot_resource.Get(1)}));
+  EXPECT_EQ(meta.commit_dst_indices_host, (std::vector<int32_t>{context_base, -1}));
+  std::vector<int32_t> uploaded(2);
+  Memcpy(uploaded.data(), meta.commit_dst_indices_tensor.GetPtr<void>(), 2 * sizeof(int32_t), MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(uploaded, meta.commit_dst_indices_host);
+}
+
+TEST_F(KimiK3AttentionMetaBuilderTest, Paged_CommitViewsStayDistinctAndClearOnReuse) {
+  constexpr size_t kGroupSize = 6;
+  reqs_ = {MakeReq(6, 12, 6, 0), MakeReq(6, 12, 6, 1), MakeReq(3, 12, 9, 2)};
+  reqs_[0].infer_stage = InferStage::kDecode;
+  reqs_[0].num_accepted_tokens = 2;
+
+  CompressorSlotResource slots;
+  slots.Init(runtime_config_);
+  for (int id = 0; id < 3; ++id) slots.Alloc(id);
+  auto shared = MakePagedChainShared(kGroupSize, &slots);
+  auto config = MakeConfig();
+  TestKimiK3PagedBuilder builder(config);
+
+  KimiK3PagedAttentionMeta mixed;
+  mixed.q_seq_len = kGroupSize;
+  mixed.dp_reqs = {&reqs_[0], &reqs_[1]};
+  builder.PrepareStateIndices(mixed, shared);
+  Tensor mixed_view = mixed.commit_dst_indices_tensor;
+
+  KimiK3PagedAttentionMeta tail;
+  tail.q_seq_len = 3;
+  tail.dp_reqs = {&reqs_[2]};
+  builder.PrepareStateIndices(tail, shared);
+  EXPECT_EQ(tail.commit_dst_indices_tensor.GetPtr<int32_t>(), mixed_view.GetPtr<int32_t>() + 2);
+  StreamSynchronize(context_->device->GetH2DStream());
+
+  std::vector<int32_t> uploaded(3);
+  Memcpy(uploaded.data(), shared.commit_dst_indices_tensor.GetPtr<void>(), uploaded.size() * sizeof(int32_t),
+         MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(uploaded, (std::vector<int32_t>{-1, slots.Get(1) * static_cast<int32_t>(kGroupSize),
+                                            slots.Get(2) * static_cast<int32_t>(kGroupSize)}));
+
+  // Reusing the same meta for a pure verification must discard its old commit view.
+  reqs_[1].infer_stage = InferStage::kDecode;
+  reqs_[1].num_accepted_tokens = 1;
+  builder.PrepareStateIndices(mixed, shared);
+  EXPECT_TRUE(mixed.commit_dst_indices_host.empty());
+  EXPECT_EQ(mixed.commit_dst_indices_tensor.shape, (std::vector<size_t>{0}));
+  EXPECT_EQ(shared.commit_dst_indices_tensor.shape, (std::vector<size_t>{3}));
+  StreamSynchronize(context_->device->GetH2DStream());
+
+  AttentionMetaCreator::Config creator_config{model_config_, runtime_config_, 0, 0, 0, kGroupSize, false, 0};
+  KimiK3AttentionMetaCreator creator(creator_config);
+  creator.BuildAttentionMetas({}, 0, shared);
+  EXPECT_EQ(shared.commit_dst_indices_tensor.shape, (std::vector<size_t>{0}));
+  reqs_[0].infer_stage = InferStage::kContext;
+  builder.PrepareStateIndices(mixed, shared);
+  EXPECT_EQ(mixed.commit_dst_indices_tensor.GetPtr<int32_t>(), mixed_view.GetPtr<int32_t>());
+  EXPECT_EQ(shared.commit_dst_indices_tensor.shape, (std::vector<size_t>{2}));
+  StreamSynchronize(context_->device->GetH2DStream());
+}
+
+// Relaxing the length contract for context tails must not relax it for speculative rows: a length
+// strictly between 1 and the group size cannot address a checkpoint chain.
+TEST_F(KimiK3AttentionMetaBuilderTest, Paged_SpeculativeRowKeepsOneOrGroupSizeContract) {
+  constexpr size_t kGroupSize = 6;
+  reqs_ = {MakeReq(2, 8, 3, 0)};
+
+  CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  slot_resource.Alloc(0);
+  KimiK3SharedAttentionMeta kimi_shared = MakePagedChainShared(kGroupSize, &slot_resource);
+
+  KimiK3PagedAttentionMeta meta;
+  meta.q_seq_len = 2;
+  meta.total_dp_input_ids_len = 2;
+  meta.dp_reqs.push_back(&reqs_[0]);
+
+  auto config = MakeConfig();
+  TestKimiK3PagedBuilder builder(config);
+  EXPECT_NO_THROW(builder.PrepareStateIndices(meta, kimi_shared));
+
+  reqs_[0].infer_stage = InferStage::kDecode;
+  EXPECT_THROW(builder.PrepareStateIndices(meta, kimi_shared), std::runtime_error);
+}
+
+// The accept count indexes a checkpoint line, so it must stay inside the group.
+TEST_F(KimiK3AttentionMetaBuilderTest, Paged_SpeculativeRowRejectsOutOfRangeAcceptCount) {
+  constexpr size_t kGroupSize = 3;
+  reqs_ = {MakeReq(kGroupSize, 8, 3, 0)};
+  reqs_[0].infer_stage = InferStage::kDecode;
+
+  CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  slot_resource.Alloc(0);
+  KimiK3SharedAttentionMeta kimi_shared = MakePagedChainShared(kGroupSize, &slot_resource);
+
+  KimiK3PagedAttentionMeta meta;
+  meta.q_seq_len = kGroupSize;
+  meta.total_dp_input_ids_len = kGroupSize;
+  meta.dp_reqs.push_back(&reqs_[0]);
+
+  auto config = MakeConfig();
+  TestKimiK3PagedBuilder builder(config);
+  for (const int accepted : {0, static_cast<int>(kGroupSize) + 1}) {
+    reqs_[0].num_accepted_tokens = accepted;
+    EXPECT_THROW(builder.PrepareStateIndices(meta, kimi_shared), std::runtime_error);
+  }
+}
+
+// A bucket cannot be longer than a state group; the paged classification threshold is that group.
+TEST_F(KimiK3AttentionMetaBuilderTest, Paged_RejectsBucketLongerThanStateGroup) {
+  constexpr size_t kGroupSize = 3;
+  reqs_ = {MakeReq(4, 8, 3, 0)};
+
+  CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  slot_resource.Alloc(0);
+  KimiK3SharedAttentionMeta kimi_shared = MakePagedChainShared(kGroupSize, &slot_resource);
+
+  KimiK3PagedAttentionMeta meta;
+  meta.q_seq_len = kGroupSize + 1;
+  meta.total_dp_input_ids_len = kGroupSize + 1;
+  meta.dp_reqs.push_back(&reqs_[0]);
+
+  auto config = MakeConfig();
+  TestKimiK3PagedBuilder builder(config);
+  EXPECT_THROW(builder.PrepareStateIndices(meta, kimi_shared), std::runtime_error);
 }
 
 // ── KimiK3SharedAttentionMeta::Init ──────────────────────────────────────────
@@ -422,7 +795,8 @@ TEST_F(KimiK3AttentionMetaBuilderTest, SharedInit_PopulatesTensorsAndOffsets) {
   EXPECT_EQ(kimi_shared.state_indices_tensor.dtype, TYPE_INT32);
   EXPECT_EQ(kimi_shared.state_indices_tensor.location, MemoryLocation::LOCATION_DEVICE);
   EXPECT_EQ(kimi_shared.state_group_indices_tensor.shape, (std::vector<size_t>{8}));
-  EXPECT_EQ(kimi_shared.verify_cu_seqlens_tensor.shape, (std::vector<size_t>{9}));
+  EXPECT_EQ(kimi_shared.commit_dst_indices_tensor.shape, (std::vector<size_t>{8}));
+  EXPECT_EQ(kimi_shared.verify_cu_seqlens_tensor.shape, (std::vector<size_t>{16}));
   EXPECT_EQ(kimi_shared.layer_num_on_node, kLayerNum);
 
   EXPECT_EQ(kimi_shared.has_initial_state_tensor.shape, (std::vector<size_t>{8}));

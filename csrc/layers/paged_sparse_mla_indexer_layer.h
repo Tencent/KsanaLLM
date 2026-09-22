@@ -7,6 +7,7 @@
 
 #include "configure/model_structures.h"  // For RoPEScalingFactor
 #include "layers/base_layer.h"
+#include "layers/kpool_types.h"
 
 #ifdef ENABLE_CUDA
 #  include <optional>
@@ -42,9 +43,12 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* gate_score = nullptr;
     const Tensor* index_kpool_compress_ape = nullptr;
     const Tensor* layer_kpool_state_ptr = nullptr;
+    // Exactly one is supplied for a nonempty KPOOL bucket: state_indices for
+    // one K row per request, write_plan for a uniform multi-token bucket.
     const Tensor* kpool_state_indices = nullptr;
     const Tensor* kpool_state_buffer = nullptr;
     const Tensor* kpool_seq_lens = nullptr;
+    const KpoolWritePlan* kpool_write_plan = nullptr;
   };
   Status Forward(const PagedSparseMlaIndexerParams& params, Tensor* output, const LayerExecContext& exec_ctx = {});
 

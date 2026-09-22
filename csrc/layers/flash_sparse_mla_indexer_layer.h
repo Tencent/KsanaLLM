@@ -7,6 +7,7 @@
 
 #include "configure/model_structures.h"  // For RoPEScalingFactor
 #include "layers/base_layer.h"
+#include "layers/kpool_types.h"
 
 #ifdef ENABLE_CUDA
 #  include <optional>
@@ -47,15 +48,8 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* index_kpool_compress_ape = nullptr;
     const Tensor* layer_kpool_state_ptr = nullptr;
     const Tensor* kpool_state_buffer = nullptr;
-    const Tensor* kpool_assemble_req = nullptr;
-    const Tensor* kpool_assemble_n_from_tail = nullptr;
-    const Tensor* kpool_assemble_chunk_src_start = nullptr;
-    const Tensor* kpool_assemble_tail_logical_base = nullptr;
-    const Tensor* kpool_assemble_write_loc = nullptr;
-    const Tensor* kpool_tail_req = nullptr;
-    const Tensor* kpool_tail_dst_logical_start = nullptr;
-    const Tensor* kpool_tail_chunk_src_start = nullptr;
-    const Tensor* kpool_tail_n_write = nullptr;
+    const KpoolAssemblePlan* kpool_assemble_plan = nullptr;
+    const KpoolTailScatterPlan* kpool_tail_scatter_plan = nullptr;
     const Tensor* kpool_seq_lens = nullptr;
   };
   Status Forward(const FlashSparseMlaIndexerParams& params, Tensor* output, const LayerExecContext& exec_ctx = {});

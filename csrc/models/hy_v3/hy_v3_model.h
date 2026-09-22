@@ -65,8 +65,7 @@ class HyV3MtpLayer {
   Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context);
 
  private:
-  std::shared_ptr<Layernorm> enorm_;
-  std::shared_ptr<Layernorm> hnorm_;
+  std::shared_ptr<Layernorm> eh_norm_;
   std::shared_ptr<BaseLayer> concat_layer_;
   std::shared_ptr<Linear> eh_proj_;
   std::shared_ptr<BaseLayer> gather_layer_;

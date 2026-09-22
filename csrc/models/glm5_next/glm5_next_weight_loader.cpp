@@ -70,6 +70,14 @@ Status Glm5NextWeightLoader::FilterWeightNames(std::vector<std::string>& weight_
     // GetLayerIdxFromName regex full-matches "model.layers.N.*" only.
     const std::string canonical = CanonicalizeName(*it);
     const int layer_idx = GetLayerIdxFromName(canonical);
+    // NextN uses RMSNorm (not mHC) and reuses the main embed / lm_head.
+    if (layer_idx >= static_cast<int>(config_->num_layer) &&
+        (runtime_config_.mtp_step_num == 0 || !context_->global->IsSamplingNode() ||
+         layer_idx >= static_cast<int>(config_->num_layer + config_->num_nextn_predict_layers) ||
+         CheckWeightNameMatched(canonical, {".hc_attn_", ".hc_ffn_", ".embed_tokens.", "shared_head.head"}, false))) {
+      it = weight_names.erase(it);
+      continue;
+    }
 
     // Skip some layers in distributed mode.
     if (lower_layer_idx >= 0 && upper_layer_idx >= 0) {

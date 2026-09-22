@@ -7,6 +7,11 @@
 
 namespace ksana_llm {
 
+// Write-tail cubins bake N into the artifact name (kpool_write_tail_creator.sh):
+// P in [2, 6], N in [2, P], TS = pool_size - 1 + P. N=1 uses decode-update.
+constexpr int kKpoolWriteTailMinNumTokens = 2;
+constexpr int kKpoolWriteTailMaxNumTokens = 6;
+
 // DSA kpool kernels wrapping the AOT Triton artifacts of
 // 3rdparty/LLM_kernels/csrc/kernels/nvidia/others/sglang/main/dsa/.
 //
@@ -25,7 +30,10 @@ struct KpoolGeometry {
   int buf_numel_per_page{0};
 };
 
-// Per-request tail ring [request, tail_size, head_dim]: unflushed pool slots.
+// Per-request tail ring [request, tail_size, head_dim]. Multi-token paged writes
+// retain all raw candidates so a rejected suffix can be overwritten and pooled again.
+// k and score are BF16; both strides are in BF16 elements, including other layers
+// in stride_req. These dtypes are fixed in the AOT artifacts, not encoded in the key.
 struct KpoolTailBuffer {
   void* k{nullptr};
   void* score{nullptr};
@@ -33,7 +41,7 @@ struct KpoolTailBuffer {
   int stride_slot{0};
 };
 
-// Contiguous per-chunk K and gate-score rows [tokens, head_dim].
+// Contiguous BF16 K and BF16 gate-score rows [tokens, head_dim].
 struct KpoolChunkBuffer {
   void* k{nullptr};
   void* score{nullptr};
@@ -50,7 +58,7 @@ struct KpoolDecodeUpdateParams {
   // contiguous [rows, head_dim].
   void* key{nullptr};
   void* slot_score{nullptr};
-  void* ape{nullptr};
+  void* ape{nullptr};  // FP32, [pool_size, head_dim]
 
   // Token block table [batch, block_table_cols] (int32); pools are written at
   // the position they are read from.
@@ -64,6 +72,22 @@ struct KpoolDecodeUpdateParams {
   int block_table_cols{0};
   int batch{0};
 
+  KpoolGeometry pool{};
+};
+
+// Fixed-length multi-token paged bucket: write all raw K/score rows first, then
+// compress closed pools from the ring. tail_size >= pool_size - 1 + num_tokens.
+struct KpoolWriteTailParams {
+  void* buf{nullptr};
+  KpoolChunkBuffer chunk{};
+  KpoolTailBuffer tail{};
+  void* ape{nullptr};               // FP32, [pool_size, head_dim]
+  void* req_pool_indices{nullptr};  // INT32, [batch]
+  void* write_start{nullptr};       // INT32, [batch], absolute logical token position within each request
+  void* write_loc{nullptr};         // INT32, [batch, write_loc_stride]
+  int write_loc_stride{0};          // INT32 elements per row, at least ceil(num_tokens / pool_size)
+  int batch{0};
+  int num_tokens{0};  // N: uniform input length in this bucket
   KpoolGeometry pool{};
 };
 
@@ -107,6 +131,7 @@ struct KpoolScatterTailUpdatesParams {
 };
 
 void InvokeKpoolDecodeUpdate(KpoolDecodeUpdateParams& params, cudaStream_t stream);
+void InvokeKpoolWriteTailAndMaybeCompress(KpoolWriteTailParams& params, cudaStream_t stream);
 void InvokeKpoolAssembleScatter(KpoolAssembleScatterParams& params, cudaStream_t stream);
 void InvokeScatterKpoolTailUpdates(KpoolScatterTailUpdatesParams& params, cudaStream_t stream);
 

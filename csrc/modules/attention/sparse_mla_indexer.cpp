@@ -214,17 +214,12 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
 
       auto* shared_kpool = model_input->shared_attention_meta->GetKpool();
       auto* flash_kpool = model_input->flash_meta->GetKpool();
+      KLLM_CHECK_WITH_INFO(shared_kpool != nullptr && flash_kpool != nullptr,
+                           "KPOOL flash requires model-specific shared and flash metadata");
       fparams.layer_kpool_state_ptr = &shared_kpool->layer_kpool_state_ptr_tensor;
       fparams.kpool_state_buffer = &shared_kpool->dsa_kpool_state_buffer;
-      fparams.kpool_assemble_req = &flash_kpool->kpool_assemble_req_tensor;
-      fparams.kpool_assemble_n_from_tail = &flash_kpool->kpool_assemble_n_from_tail_tensor;
-      fparams.kpool_assemble_chunk_src_start = &flash_kpool->kpool_assemble_chunk_src_start_tensor;
-      fparams.kpool_assemble_tail_logical_base = &flash_kpool->kpool_assemble_tail_logical_base_tensor;
-      fparams.kpool_assemble_write_loc = &flash_kpool->kpool_assemble_write_loc_tensor;
-      fparams.kpool_tail_req = &flash_kpool->kpool_tail_req_tensor;
-      fparams.kpool_tail_dst_logical_start = &flash_kpool->kpool_tail_dst_logical_start_tensor;
-      fparams.kpool_tail_chunk_src_start = &flash_kpool->kpool_tail_chunk_src_start_tensor;
-      fparams.kpool_tail_n_write = &flash_kpool->kpool_tail_n_write_tensor;
+      fparams.kpool_assemble_plan = &flash_kpool->assemble_plan;
+      fparams.kpool_tail_scatter_plan = &flash_kpool->tail_scatter_plan;
       fparams.kpool_seq_lens = &flash_kpool->kpool_seq_lens_tensor;
     }
     STATUS_CHECK_RETURN(typed->Forward(fparams, &context_output_tensors[0]));
@@ -275,10 +270,16 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
 
         auto* shared_kpool = model_input->shared_attention_meta->GetKpool();
         auto* paged_kpool = model_input->page_metas[i]->GetKpool();
+        KLLM_CHECK_WITH_INFO(shared_kpool != nullptr && paged_kpool != nullptr,
+                             "KPOOL paged requires model-specific shared and paged metadata");
         pparams.layer_kpool_state_ptr = &shared_kpool->layer_kpool_state_ptr_tensor;
-        pparams.kpool_state_indices = &paged_kpool->kpool_state_indices_tensor;
         pparams.kpool_state_buffer = &shared_kpool->dsa_kpool_state_buffer;
         pparams.kpool_seq_lens = &paged_kpool->kpool_seq_lens_tensor;
+        if (model_input->page_metas[i]->q_seq_len == 1) {
+          pparams.kpool_state_indices = &paged_kpool->kpool_state_indices_tensor;
+        } else {
+          pparams.kpool_write_plan = &paged_kpool->write_plan;
+        }
       }
       STATUS_CHECK_RETURN(typed->Forward(pparams, &current_output_tensors[0]));
       page_dsa.paged_schedule_meta.shape[2] = 1;

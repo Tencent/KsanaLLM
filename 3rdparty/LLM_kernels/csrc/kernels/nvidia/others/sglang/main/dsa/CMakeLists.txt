@@ -97,3 +97,44 @@ if(KPOOL_ASSEMBLE_SCATTER_NEED_REGENERATE)
     COMMAND bash kpool_assemble_scatter_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${TRITON_KERNEL_PATH})
 endif()
 endif()
+
+# Triton AOT kernel for kpool_write_tail; SM90+ only.
+if(HAS_SM90 OR HAS_SM90A)
+file(GLOB_RECURSE KPOOL_WRITE_TAIL_FILES
+  kpool_write_tail_creator.sh
+  generate_kpool_write_tail.py
+  kpool_write_tail_kernel.py
+  kpool_assemble_scatter_kernel.py # shared quantization helper
+)
+
+ksana_triton_kernel_md5_file(kpool_write_tail KPOOL_WRITE_TAIL_MD5_FILE)
+
+set(KPOOL_WRITE_TAIL_NEED_REGENERATE TRUE)
+
+if(DEFINED ENV{DISABLE_GENERATE_TRITON_KERNEL})
+  set(KPOOL_WRITE_TAIL_NEED_REGENERATE FALSE)
+  message(STATUS "DISABLE_GENERATE_TRITON_KERNEL is set, skipping kpool_write_tail kernel generation")
+endif()
+
+if(EXISTS ${KPOOL_WRITE_TAIL_MD5_FILE})
+  file(READ ${KPOOL_WRITE_TAIL_MD5_FILE} PREV_MD5)
+  calculate_files_md5("${KPOOL_WRITE_TAIL_FILES}" CURRENT_MD5)
+  if(PREV_MD5 STREQUAL CURRENT_MD5)
+    set(KPOOL_WRITE_TAIL_NEED_REGENERATE FALSE)
+    message(STATUS "kpool_write_tail files MD5 unchanged, skipping regeneration")
+  else()
+    message(STATUS "kpool_write_tail files MD5 changed, regenerating")
+  endif()
+endif()
+
+if(KPOOL_WRITE_TAIL_NEED_REGENERATE)
+  message(STATUS "Queue generate kpool_write_tail triton kernel")
+  calculate_files_md5("${KPOOL_WRITE_TAIL_FILES}" NEW_MD5)
+  ksana_enqueue_triton_gen(
+    NAME kpool_write_tail
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    MD5_FILE ${KPOOL_WRITE_TAIL_MD5_FILE}
+    MD5_VALUE ${NEW_MD5}
+    COMMAND bash kpool_write_tail_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${TRITON_KERNEL_PATH})
+endif()
+endif()

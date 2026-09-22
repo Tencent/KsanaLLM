@@ -166,29 +166,41 @@ void InvokeCausalConv1dFn(KdaCausalConv1dParams& params, cudaStream_t stream) {
 
 void InvokeCausalConv1dUpdate(KdaCausalConv1dUpdateParams& params, cudaStream_t stream) {
   const bool tree = params.mode == KdaForwardMode::kTargetVerifyTree;
+  const bool commit = params.commit_dst_indices != nullptr;
+  KLLM_CHECK_WITH_INFO(!commit || params.mode == KdaForwardMode::kTargetVerifyChain,
+                       "KDA context commits require verify-chain mode.");
 
-  auto args = TritonArgs(
-      &params.x, &params.weight, &params.conv_state, &params.cache_seqlens, &params.state_indices,
-      &params.intermediate_conv_window, &params.intermediate_state_indices, &params.retrieve_next_token,
-      &params.retrieve_next_sibling, &params.retrieve_parent_token, &params.output, &params.batch_size, &params.seqlen,
-      &params.num_cache_lines, &params.x_strides.seq, &params.x_strides.dim, &params.x_strides.token,
-      &params.weight_strides.dim, &params.weight_strides.width, &params.state_strides.seq, &params.state_strides.dim,
-      &params.state_strides.token, &params.stride_state_indices, &params.intermediate_strides.seq,
-      &params.intermediate_strides.step, &params.intermediate_strides.dim, &params.intermediate_strides.window,
-      &params.stride_intermediate_state_indices, &params.retrieve_next_token_strides.seq,
-      &params.retrieve_next_token_strides.token, &params.retrieve_next_sibling_strides.seq,
-      &params.retrieve_next_sibling_strides.token, &params.retrieve_parent_token_strides.seq,
-      &params.retrieve_parent_token_strides.token, &params.output_strides.seq, &params.output_strides.dim,
-      &params.output_strides.token);
-  Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-      "causal_conv1d_update_kernel", args.data(),
-      {{"D", std::to_string(params.num_channels)},
-       {"W", std::to_string(kKdaConvWidth)},
-       {"MODE", GetModeName(params.mode)},
-       // Only the tree walk needs a power-of-two token tile; the linear modes
-       // step through tokens one by one.
-       {"NP2", std::to_string(tree ? NextPowerOfTwo(params.seqlen) : 1)}},
-      params.batch_size, CeilDiv(params.num_channels, kConvBlockN), 1, stream, kKdaAllowPdl);
+  // None removes the commit pointer from the AOT ABI; append it only for COMMIT=1.
+  auto launch = [&](auto*... commit_args) {
+    auto args = TritonArgs(
+        &params.x, &params.weight, &params.conv_state, &params.cache_seqlens, &params.state_indices,
+        &params.intermediate_conv_window, &params.intermediate_state_indices, &params.retrieve_next_token,
+        &params.retrieve_next_sibling, &params.retrieve_parent_token, &params.output, &params.batch_size,
+        &params.seqlen, &params.num_cache_lines, &params.x_strides.seq, &params.x_strides.dim, &params.x_strides.token,
+        &params.weight_strides.dim, &params.weight_strides.width, &params.state_strides.seq, &params.state_strides.dim,
+        &params.state_strides.token, &params.stride_state_indices, &params.intermediate_strides.seq,
+        &params.intermediate_strides.step, &params.intermediate_strides.dim, &params.intermediate_strides.window,
+        &params.stride_intermediate_state_indices, &params.retrieve_next_token_strides.seq,
+        &params.retrieve_next_token_strides.token, &params.retrieve_next_sibling_strides.seq,
+        &params.retrieve_next_sibling_strides.token, &params.retrieve_parent_token_strides.seq,
+        &params.retrieve_parent_token_strides.token, &params.output_strides.seq, &params.output_strides.dim,
+        &params.output_strides.token, commit_args...);
+    Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
+        "causal_conv1d_update_kernel", args.data(),
+        {{"D", std::to_string(params.num_channels)},
+         {"W", std::to_string(kKdaConvWidth)},
+         {"MODE", GetModeName(params.mode)},
+         // Only the tree walk needs a power-of-two token tile; the linear modes
+         // step through tokens one by one.
+         {"NP2", std::to_string(tree ? NextPowerOfTwo(params.seqlen) : 1)},
+         {"COMMIT", commit ? "1" : "0"}},
+        params.batch_size, CeilDiv(params.num_channels, kConvBlockN), 1, stream, kKdaAllowPdl);
+  };
+  if (commit) {
+    launch(&params.commit_dst_indices);
+  } else {
+    launch();
+  }
 }
 
 void InvokeChunkKda(KdaChunkParams& params, cudaStream_t stream) {
@@ -355,6 +367,9 @@ void InvokeFusedRecurrentKdaPackedDecode(KdaPackedDecodeParams& params, cudaStre
 void InvokeFusedSigmoidGatingDeltaRuleUpdate(KdaRecurrentUpdateParams& params, cudaStream_t stream) {
   const bool verify = IsVerifyMode(params.mode);
   const bool tree = params.mode == KdaForwardMode::kTargetVerifyTree;
+  const bool commit = params.commit_dst_indices != nullptr;
+  KLLM_CHECK_WITH_INFO(!commit || params.mode == KdaForwardMode::kTargetVerifyChain,
+                       "KDA context commits require verify-chain mode.");
   const int token_head_dim = params.num_heads * kKdaHeadDim;
   int stride_forget_gate = token_head_dim;
   // Verify reads Q/K/V out of the interleaved [T, 3*H*D] conv output, decode out
@@ -376,7 +391,8 @@ void InvokeFusedSigmoidGatingDeltaRuleUpdate(KdaRecurrentUpdateParams& params, c
       {"BV", std::to_string(kRecurrentBlockV)},
       // LB picks the gate activation.
       {"LB", params.gate_lower_bound.has_value() ? "1" : "0"},
-      {"SSM", GetSsmDtypeName(params.ssm_dtype)}};
+      {"SSM", GetSsmDtypeName(params.ssm_dtype)},
+      {"COMMIT", commit ? "1" : "0"}};
   const size_t grid_x = CeilDiv(kKdaHeadDim, kRecurrentBlockK);
   const size_t grid_y = CeilDiv(kKdaHeadDim, kRecurrentBlockV);
   const size_t grid_z = params.num_sequences * params.num_heads;
@@ -400,15 +416,22 @@ void InvokeFusedSigmoidGatingDeltaRuleUpdate(KdaRecurrentUpdateParams& params, c
   }
 
   if (!tree) {
-    auto args = TritonArgs(
-        &params.a_log, &params.forget_gate, &params.dt_bias, &kSoftplusBeta, &kSoftplusThreshold, &lower_bound,
-        &params.q, &params.k, &params.v, &params.beta, &params.output, &params.state, &params.state_indices,
-        &params.cu_seqlens, &params.intermediate_states, &params.intermediate_state_indices, &params.cache_steps,
-        &state_slot_stride, &params.tree_metadata_stride, &params.stride_parent_token, &kAttentionScale,
-        &params.num_tokens, &stride_forget_gate, &stride_qkv, &stride_qkv, &stride_qkv, &stride_beta);
-    Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("fused_sigmoid_gating_delta_rule_update_kernel",
-                                                                args.data(), key, grid_x, grid_y, grid_z, stream,
-                                                                kKdaAllowPdl);
+    auto launch = [&](auto*... commit_args) {
+      auto args = TritonArgs(
+          &params.a_log, &params.forget_gate, &params.dt_bias, &kSoftplusBeta, &kSoftplusThreshold, &lower_bound,
+          &params.q, &params.k, &params.v, &params.beta, &params.output, &params.state, &params.state_indices,
+          &params.cu_seqlens, &params.intermediate_states, &params.intermediate_state_indices, &params.cache_steps,
+          &state_slot_stride, &params.tree_metadata_stride, &params.stride_parent_token, &kAttentionScale,
+          &params.num_tokens, &stride_forget_gate, &stride_qkv, &stride_qkv, &stride_qkv, &stride_beta, commit_args...);
+      Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("fused_sigmoid_gating_delta_rule_update_kernel",
+                                                                  args.data(), key, grid_x, grid_y, grid_z, stream,
+                                                                  kKdaAllowPdl);
+    };
+    if (commit) {
+      launch(&params.commit_dst_indices);
+    } else {
+      launch();
+    }
     return;
   }
 

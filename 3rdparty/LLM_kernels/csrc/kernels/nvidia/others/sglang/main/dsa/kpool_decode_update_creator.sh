@@ -18,9 +18,10 @@ OUTPUT_DIR=$2
 #   tail_size                = index_kpool - 1 + decode_token_num_threshold
 #                            = 4 - 1 + 1 = 4  (no MTP: 1-token decode step)
 #                            = 4 - 1 + 2 = 5  (MTP step 1: 2-token verify step)
+#                            = 4 - 1 + P, P=1..6 (MTP K=0..5)
 #   preshuffle_tile          = 0    (CUDA; preshuffle is a HIP/ROCm-only layout)
 # ROUND_SCALE is fixed to True inside the generator.
-for TAIL_SIZE in 4 5; do
+for TAIL_SIZE in {4..9}; do
     python "${DIR}/generate_kpool_decode_update.py" \
         --pool-size 4 \
         --tail-size ${TAIL_SIZE} \

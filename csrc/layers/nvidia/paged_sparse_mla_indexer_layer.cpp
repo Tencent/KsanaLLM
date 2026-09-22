@@ -17,7 +17,7 @@
 #include "layers/attention_layer.h"  // For yarn mscale functions and InitYarnRotaryEmbedding
 #include "layers/topk_layer.h"
 #include "utils/logger.h"
-#include "utils/memory_utils.h"  // For DivRoundUp
+#include "utils/memory_utils.h"  // For RoundUp
 
 namespace ksana_llm {
 
@@ -315,34 +315,64 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
           /*m=*/static_cast<int32_t>(input_data.total_k_tokens),
           /*n=*/static_cast<int32_t>(head_dim_), input_data.stream);
 
-      // K-pool decode update: softmax over pool slots + FP8 quant + write cache
-      KLLM_CHECK_WITH_INFO(input_data.total_k_tokens == input_data.batch_size,
-                           "kpool decode update only supports next_n==1 (one k token per request)");
       int64_t* kpool_meta = p.layer_kpool_state_ptr->template GetPtr<int64_t>();
-      KpoolDecodeUpdateParams params;
-      params.buf = cache_ptr;
-      params.tail.k = reinterpret_cast<void*>(kpool_meta[1 + layer_index_ * 2]);
-      params.tail.score = reinterpret_cast<void*>(kpool_meta[1 + layer_index_ * 2 + 1]);
-      params.tail.stride_req =
-          static_cast<int>(p.kpool_state_buffer->shape[1] / sizeof(__nv_bfloat16));  // element stride
-      params.tail.stride_slot = head_dim_;
-      params.key = reinterpret_cast<void*>(input_data.k_ptr);
-      params.slot_score = p.gate_score->GetPtr<void>();
-      params.ape = p.index_kpool_compress_ape->GetPtr<void>();
-      params.block_tables = input_data.block_table_tensor->template GetPtr<void>();
-      params.req_pool_indices = p.kpool_state_indices->GetPtr<void>();
-      params.seq_lens = input_data.kpool_seq_lens_tensor->template GetPtr<void>();
-      params.block_tables_stride0 = static_cast<int>(input_data.block_table_tensor->shape[1]);
-      params.block_tables_stride1 = 1;
-      params.req_pool_size = static_cast<int>(kpool_meta[0]);
-      params.block_table_cols = static_cast<int>(input_data.block_table_tensor->shape[1]);
-      params.batch = static_cast<int>(input_data.batch_size);
-      params.pool.pool_size = static_cast<int>(compress_ratio_);
-      params.pool.tail_size = static_cast<int>(compress_ratio_) - 1 + max_decode_tokens_per_req_;
-      params.pool.head_dim = head_dim_;
-      params.pool.slots_per_page = block_size_;
-      params.pool.buf_numel_per_page = block_stride_;
-      InvokeKpoolDecodeUpdate(params, input_data.stream);
+      KpoolTailBuffer tail;
+      tail.k = reinterpret_cast<void*>(kpool_meta[1 + layer_index_ * 2]);
+      tail.score = reinterpret_cast<void*>(kpool_meta[1 + layer_index_ * 2 + 1]);
+      tail.stride_req = static_cast<int>(p.kpool_state_buffer->shape[1] / sizeof(__nv_bfloat16));  // element stride
+      tail.stride_slot = head_dim_;
+      KpoolChunkBuffer chunk;
+      chunk.k = reinterpret_cast<void*>(input_data.k_ptr);
+      chunk.score = p.gate_score->GetPtr<void>();
+      KpoolGeometry pool;
+      pool.pool_size = static_cast<int>(compress_ratio_);
+      pool.tail_size = static_cast<int>(compress_ratio_) - 1 + max_decode_tokens_per_req_;
+      pool.head_dim = head_dim_;
+      pool.slots_per_page = block_size_;
+      pool.buf_numel_per_page = block_stride_;
+
+      if (input_data.total_k_tokens == input_data.batch_size) {
+        KpoolDecodeUpdateParams params;
+        params.buf = cache_ptr;
+        params.tail = tail;
+        params.key = chunk.k;
+        params.slot_score = chunk.score;
+        params.ape = p.index_kpool_compress_ape->GetPtr<void>();
+        params.block_tables = input_data.block_table_tensor->template GetPtr<void>();
+        params.req_pool_indices = p.kpool_state_indices->GetPtr<void>();
+        params.seq_lens = input_data.kpool_seq_lens_tensor->template GetPtr<void>();
+        params.block_tables_stride0 = static_cast<int>(input_data.block_table_tensor->shape[1]);
+        params.block_tables_stride1 = 1;
+        params.req_pool_size = static_cast<int>(kpool_meta[0]);
+        params.block_table_cols = static_cast<int>(input_data.block_table_tensor->shape[1]);
+        params.batch = static_cast<int>(input_data.batch_size);
+        params.pool = pool;
+        InvokeKpoolDecodeUpdate(params, input_data.stream);
+      } else {
+        const auto& plan = *p.kpool_write_plan;
+        KpoolWriteTailParams params;
+        params.buf = cache_ptr;
+        params.chunk = chunk;
+        params.tail = tail;
+        params.ape = p.index_kpool_compress_ape->GetPtr<void>();
+        params.req_pool_indices = plan.req.GetPtr<void>();
+        params.write_start = plan.write_start.GetPtr<void>();
+        params.write_loc = plan.write_loc.GetPtr<void>();
+        params.write_loc_stride = static_cast<int>(plan.write_loc.shape[1]);
+        params.batch = static_cast<int>(input_data.batch_size);
+        KLLM_CHECK_WITH_INFO(
+            input_data.batch_size > 0 && input_data.total_k_tokens % input_data.batch_size == 0,
+            fmt::format("kpool write-tail requires uniform tokens per request, got total_k_tokens={} batch_size={}",
+                        input_data.total_k_tokens, input_data.batch_size));
+        const int num_tokens = static_cast<int>(input_data.total_k_tokens / input_data.batch_size);
+        KLLM_CHECK_WITH_INFO(num_tokens >= kKpoolWriteTailMinNumTokens && num_tokens <= max_decode_tokens_per_req_ &&
+                                 max_decode_tokens_per_req_ <= kKpoolWriteTailMaxNumTokens,
+                             fmt::format("kpool write-tail AOT N must be in [2, P] with P in [2, {}], got N={} P={}",
+                                         kKpoolWriteTailMaxNumTokens, num_tokens, max_decode_tokens_per_req_));
+        params.num_tokens = num_tokens;
+        params.pool = pool;
+        InvokeKpoolWriteTailAndMaybeCompress(params, input_data.stream);
+      }
     }
   }
 
@@ -383,7 +413,7 @@ size_t PagedSparseMlaIndexerLayer::GetWorkspaceSize() {
   KLLM_LOG_DEBUG << fmt::format("PagedSparseMlaIndexerLayer GetWorkspaceSize: max_decode_tokens={}, logits={}",
                                 max_decode_tokens, logits_bytes);
 
-  return logits_bytes;
+  return logits_bytes + (max_decode_tokens + 1) * kTopkV2MetadataIntsPerBatch * sizeof(int32_t);
 }
 
 Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p, Tensor* output,

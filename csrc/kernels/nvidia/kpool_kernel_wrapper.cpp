@@ -4,8 +4,6 @@
 
 #include "kernels/nvidia/kpool_kernel_wrapper.h"
 
-#include <cstdint>
-
 #include "kernels/nvidia/triton_args.h"
 #include "kernels/nvidia/triton_wrapper.h"
 #include "utils/singleton.h"
@@ -44,6 +42,25 @@ void InvokeKpoolDecodeUpdate(KpoolDecodeUpdateParams& params, cudaStream_t strea
                                                                {"PGS", std::to_string(kPageSize)},
                                                                {"HD", std::to_string(params.pool.head_dim)},
                                                                {"PT", std::to_string(kPreshuffleTile)},
+                                                               {"RS", std::to_string(kRoundScale)}},
+                                                              params.batch, 1, 1, stream, kKpoolAllowPdl);
+}
+
+void InvokeKpoolWriteTailAndMaybeCompress(KpoolWriteTailParams& params, cudaStream_t stream) {
+  if (params.batch == 0) {
+    return;
+  }
+  auto args = TritonArgs(&params.buf, &params.buf, &params.chunk.k, &params.chunk.score, &params.tail.k,
+                         &params.tail.score, &params.req_pool_indices, &params.write_start, &params.write_loc,
+                         &params.ape, &params.pool.head_dim, &params.tail.stride_req, &params.tail.stride_slot,
+                         &params.pool.head_dim, &params.write_loc_stride, &params.pool.buf_numel_per_page);
+  Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("_kpool_write_tail_and_maybe_compress_kernel",
+                                                              args.data(),
+                                                              {{"N", std::to_string(params.num_tokens)},
+                                                               {"PS", std::to_string(params.pool.pool_size)},
+                                                               {"TS", std::to_string(params.pool.tail_size)},
+                                                               {"SPP", std::to_string(params.pool.slots_per_page)},
+                                                               {"HD", std::to_string(params.pool.head_dim)},
                                                                {"RS", std::to_string(kRoundScale)}},
                                                               params.batch, 1, 1, stream, kKpoolAllowPdl);
 }

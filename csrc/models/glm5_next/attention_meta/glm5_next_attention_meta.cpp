@@ -28,19 +28,27 @@ void Glm5NextSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int 
   const size_t max_batch_size = runtime_config.max_batch_size;
   const size_t max_token_num = runtime_config.max_step_token_num;
   const size_t max_plan_pools = max_token_num / base_cfg->dsa->index_kpool + max_batch_size;
+  const size_t max_tail_plan_rows = max_batch_size;
+  const size_t max_closed_pools =
+      DivRoundUp(static_cast<size_t>(GetDecodeTokenNumThreshold()), static_cast<size_t>(base_cfg->dsa->index_kpool));
+  kpool.max_assemble_plan_rows = max_plan_pools;
+  kpool.max_tail_plan_rows = max_tail_plan_rows;
 
   // Shared tensor for kpool slicing.
   kpool.kpool_seq_lens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   kpool.kpool_state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
-  kpool.kpool_assemble_req_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
-  kpool.kpool_assemble_n_from_tail_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
-  kpool.kpool_assemble_chunk_src_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
-  kpool.kpool_assemble_tail_logical_base_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
-  kpool.kpool_assemble_write_loc_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
-  kpool.kpool_tail_req_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
-  kpool.kpool_tail_dst_logical_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
-  kpool.kpool_tail_chunk_src_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
-  kpool.kpool_tail_n_write_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
+  kpool.write_plan.req = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
+  kpool.write_plan.write_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
+  kpool.write_plan.write_loc = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size, max_closed_pools});
+  kpool.assemble_plan.req = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
+  kpool.assemble_plan.n_from_tail = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
+  kpool.assemble_plan.chunk_src_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
+  kpool.assemble_plan.tail_logical_base = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
+  kpool.assemble_plan.write_loc = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
+  kpool.tail_scatter_plan.req = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_tail_plan_rows});
+  kpool.tail_scatter_plan.dst_logical_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_tail_plan_rows});
+  kpool.tail_scatter_plan.chunk_src_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_tail_plan_rows});
+  kpool.tail_scatter_plan.n_write = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_tail_plan_rows});
 
   // slot 0 = total_block_num (lazy), slots 1..2N = per-layer k/score offsets.
   kpool.layer_kpool_state_ptr_tensor =

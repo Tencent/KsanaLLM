@@ -64,20 +64,29 @@ bfloat16 MakePseudoBf16(size_t index) {
   return static_cast<bfloat16>(1.0f / (index % 97 * 0.1f + 1.0f) * ((index % 7) % 2 ? -1.0f : 1.0f));
 }
 
+// Tolerance is atol + rtol*max|expected|. Two runs of the same kernel agree far below one bf16 step
+// and need only atol, but comparing results produced by different kernels does not: at a hidden
+// magnitude of 38 a single bf16 step is already 0.25, so such a comparison must pass an rtol.
 void ExpectHiddenTokenClose(const std::vector<float>& actual, size_t actual_token, const std::vector<float>& expected,
-                            size_t expected_token, size_t hidden, float atol, const char* label) {
+                            size_t expected_token, size_t hidden, float atol, const char* label, float rtol = 0.0f) {
   ASSERT_GE(actual.size(), (actual_token + 1) * hidden) << label;
   ASSERT_GE(expected.size(), (expected_token + 1) * hidden) << label;
   float max_abs_err = 0.0f;
+  float max_abs_expected = 0.0f;
   size_t worst_dim = 0;
   for (size_t i = 0; i < hidden; ++i) {
-    const float err = std::abs(actual[actual_token * hidden + i] - expected[expected_token * hidden + i]);
+    const float reference = expected[expected_token * hidden + i];
+    max_abs_expected = std::max(max_abs_expected, std::abs(reference));
+    const float err = std::abs(actual[actual_token * hidden + i] - reference);
     if (err > max_abs_err) {
       max_abs_err = err;
       worst_dim = i;
     }
   }
-  EXPECT_LE(max_abs_err, atol) << label << " worst dim=" << worst_dim << " err=" << max_abs_err;
+  EXPECT_LE(max_abs_err, atol + rtol * max_abs_expected)
+      << label << " worst dim=" << worst_dim << " err=" << max_abs_err << " max|expected|=" << max_abs_expected
+      << " actual=" << actual[actual_token * hidden + worst_dim]
+      << " expected=" << expected[expected_token * hidden + worst_dim];
 }
 
 }  // namespace
@@ -113,8 +122,19 @@ class KimiDeltaAttentionTestModel : public CommonModel {
     return Status();
   }
 
+  // Bucket shape of the last RunKda, so a test can assert which kernel path its requests took.
+  struct KdaRouting {
+    size_t flash_tokens = 0;
+    std::vector<size_t> paged_q_seq_lens;
+  };
+
   Status RunKda(const std::vector<ForwardRequest>& forward_reqs, std::vector<float>* hidden_out = nullptr) {
     forwarding_context_->GetModelInput()->ParseFromRequests(forward_reqs);
+    last_routing_.flash_tokens = forwarding_context_->GetModelInput()->dp_context_tokens;
+    last_routing_.paged_q_seq_lens.clear();
+    for (const auto& page_meta : forwarding_context_->GetModelInput()->page_metas) {
+      last_routing_.paged_q_seq_lens.push_back(page_meta->q_seq_len);
+    }
 
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_->buffers_->hidden_buffer_0);
     const size_t hidden_units = base_model_config_->hidden_units;
@@ -158,6 +178,11 @@ class KimiDeltaAttentionTestModel : public CommonModel {
     }
     return status;
   }
+
+  const KdaRouting& GetLastRouting() const { return last_routing_; }
+
+ private:
+  KdaRouting last_routing_;
 };
 
 class KimiDeltaAttentionWeight : public BaseWeight {
@@ -445,6 +470,7 @@ TEST_F(KimiDeltaAttentionTest, VerifyThenSelectedDecodeMatchesSequentialOracle) 
   ASSERT_TRUE(test_model->RunKda({mtp_req}).OK());
 
   std::vector<std::vector<float>> sequential(decode_tokens.size());
+  oracle_req.infer_stage = InferStage::kDecode;
   for (size_t step = 0; step < decode_tokens.size(); ++step) {
     oracle_req.forwarding_tokens->push_back(decode_tokens[step]);
     oracle_req.kv_cached_token_num = static_cast<int>(prompt.size() + step);
@@ -454,6 +480,7 @@ TEST_F(KimiDeltaAttentionTest, VerifyThenSelectedDecodeMatchesSequentialOracle) 
   }
 
   mtp_req.num_accepted_tokens = 1;
+  mtp_req.infer_stage = InferStage::kDecode;
   for (size_t i = 0; i < kVerifyTokens; ++i) {
     mtp_req.forwarding_tokens->push_back(decode_tokens[i]);
   }
@@ -490,6 +517,78 @@ TEST_F(KimiDeltaAttentionTest, VerifyThenSelectedDecodeMatchesSequentialOracle) 
                          "decode from committed line vs sequential");
   ExpectHiddenTokenClose(selected_hidden, 0, verify_hidden, kAcceptedDrafts + 1, hidden, 5e-3f,
                          "decode from committed line vs prior verify step");
+}
+
+// A split prefill whose tail is short enough to classify as a decode runs the chain in a paged
+// bucket. Its tokens are all final, so the tail must leave the slot in the same state as a single
+// flash prefill covering the whole prompt, which only holds if the chain's last checkpoint is
+// committed to the group's canonical line.
+TEST_F(KimiDeltaAttentionTest, PagedContextTailMatchesSingleFlashPrefill) {
+  SetDevice(0);
+  constexpr size_t kPromptTokens = 10;
+  // One token runs packed decode, kVerifyTokens fills a whole state group, and the value between
+  // them exercises a chain shorter than the group it checkpoints into.
+  for (const size_t tail_tokens : {size_t{1}, size_t{2}, kVerifyTokens}) {
+    SCOPED_TRACE("tail_tokens=" + std::to_string(tail_tokens));
+    auto base_weight = std::make_shared<KimiDeltaAttentionWeight>(*model_config, runtime_config, 0, context);
+    base_weight->AddKdaWeights();
+    std::shared_ptr<BaseWeight> bs1 = base_weight;
+    auto test_model =
+        std::make_shared<KimiDeltaAttentionTestModel>(runtime_config, 0, context, bs1, block_cache_layout_);
+    auto inflight_mgr = std::make_shared<InflightResourceManager>();
+    auto slot_res = std::make_shared<CompressorSlotResource>();
+    slot_res->Init(runtime_config);
+    inflight_mgr->RegisterResource("mamba_slot", slot_res);
+    test_model->SetInflightResourceManager(inflight_mgr.get());
+
+    const size_t hidden = model_config->hidden_units;
+    std::vector<int> prompt(kPromptTokens);
+    for (size_t i = 0; i < kPromptTokens; ++i) {
+      prompt[i] = static_cast<int>(400 + i);
+    }
+    std::vector<int> storage = prompt;
+    storage.push_back(555);
+
+    std::vector<int> whole_storage = storage;
+    std::vector<FlexibleCachedCopyTask> whole_flex;
+    EmbeddingSlice whole_embedding;
+    ForwardRequest whole = MakeRequest(whole_storage, whole_flex, whole_embedding, /*req_id=*/1);
+    whole.forwarding_tokens->assign(prompt.begin(), prompt.end());
+    slot_res->Alloc(whole.req_id);
+    ASSERT_TRUE(test_model->RunKda({whole}).OK());
+
+    std::vector<int> split_storage = storage;
+    std::vector<FlexibleCachedCopyTask> split_flex;
+    EmbeddingSlice split_embedding;
+    ForwardRequest split = MakeRequest(split_storage, split_flex, split_embedding, /*req_id=*/2);
+    split.forwarding_tokens->assign(prompt.begin(), prompt.end() - tail_tokens);
+    slot_res->Alloc(split.req_id);
+    ASSERT_TRUE(test_model->RunKda({split}).OK());
+    split.forwarding_tokens->assign(prompt.begin(), prompt.end());
+    split.kv_cached_token_num = static_cast<int>(kPromptTokens - tail_tokens);
+    split.prefix_cache_len = split.kv_cached_token_num;
+    ASSERT_TRUE(test_model->RunKda({split}).OK());
+    // The point of the test: the tail must really take the paged path. If routing ever sends it back
+    // to flash, the commit under test stops running and the comparison below would pass vacuously.
+    EXPECT_EQ(test_model->GetLastRouting().flash_tokens, 0u);
+    EXPECT_EQ(test_model->GetLastRouting().paged_q_seq_lens, (std::vector<size_t>{tail_tokens}));
+
+    std::vector<float> whole_decode, split_decode;
+    for (auto* req : {&whole, &split}) {
+      req->infer_stage = InferStage::kDecode;
+      req->forwarding_tokens->push_back(555);
+      req->kv_cached_token_num = static_cast<int>(kPromptTokens);
+      req->prefix_cache_len = req->kv_cached_token_num;
+    }
+    ASSERT_TRUE(test_model->RunKda({whole}, &whole_decode).OK());
+    ASSERT_TRUE(test_model->RunKda({split}, &split_decode).OK());
+    ASSERT_EQ(whole_decode.size(), hidden);
+    ASSERT_EQ(split_decode.size(), hidden);
+    // The two decodes run the same kernel, but the states they read were produced by different ones,
+    // so this needs the relative term.
+    ExpectHiddenTokenClose(split_decode, 0, whole_decode, 0, hidden, /*atol=*/2e-2f,
+                           "decode after paged context tail vs after single flash prefill", /*rtol=*/2e-2f);
+  }
 }
 
 }  // namespace ksana_llm

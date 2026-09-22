@@ -151,6 +151,11 @@ struct KdaCausalConv1dUpdateParams {
   // rejected. Null in decode mode.
   __nv_bfloat16* intermediate_conv_window{nullptr};
   const int32_t* intermediate_state_indices{nullptr};
+  // Chain-only device INT32 [batch_size], physical lines in conv_state; -1 skips
+  // a row, otherwise the index must be < num_cache_lines. The caller owns the
+  // length/range checks. Non-null selects COMMIT=1; no commits must pass nullptr,
+  // not the data pointer of a zero-length Tensor view.
+  const int32_t* commit_dst_indices{nullptr};
   // Eagle tree topology; only the verify-tree mode reads them. next/sibling are
   // inputs, parent_token is written by the kernel for the recurrent stage.
   const int32_t* retrieve_next_token{nullptr};
@@ -266,6 +271,11 @@ struct KdaRecurrentUpdateParams {
   // Verify-only per-step state checkpoints and Eagle tree parent links.
   void* intermediate_states{nullptr};
   const int32_t* intermediate_state_indices{nullptr};
+  // Chain-only device INT32 [num_sequences], physical lines in state; -1 skips
+  // a row, otherwise the caller must ensure the index lies in the state pool.
+  // Non-null selects COMMIT=1; no commits must pass nullptr, not the data pointer
+  // of a zero-length Tensor view. Indices use the full physical state_slot_stride.
+  const int32_t* commit_dst_indices{nullptr};
   const int32_t* retrieve_parent_token{nullptr};
 
   // Physical checkpoint slots per request group; zero in decode mode.

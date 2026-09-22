@@ -87,10 +87,11 @@ TritonWrapper::TritonWrapper() {
   // (pool_size PS, tail_size TS, slots_per_page SPP, page_size PGS, head_dim
   //  HD, preshuffle_tile PT, round_scale RS, has_write_mask HWM).
   kernel_key_map_["_kpool_decode_update_and_maybe_write_cache_kernel"] = {"PS", "TS", "SPP", "PGS", "HD", "PT", "RS"};
+  kernel_key_map_["_kpool_write_tail_and_maybe_compress_kernel"] = {"N", "PS", "TS", "SPP", "HD", "RS"};
   kernel_key_map_["_kpool_assemble_softmax_rotate_write_cache_kernel"] = {"PS", "TS", "SPP", "HD", "PT", "RS", "HWM"};
   kernel_key_map_["_scatter_kpool_tail_updates_kernel"] = {"PS", "TS", "HD"};
   kernel_key_map_["causal_conv1d_fwd_kernel"] = {"D", "W"};
-  kernel_key_map_["causal_conv1d_update_kernel"] = {"D", "W", "MODE", "NP2"};
+  kernel_key_map_["causal_conv1d_update_kernel"] = {"D", "W", "MODE", "NP2", "COMMIT"};
   kernel_key_map_["layer_norm_gated_fwd_kernel"] = {"D", "BT", "ACT"};
   kernel_key_map_["l2norm_fwd_kernel"] = {"D", "BT"};
   // LB selects the forget-gate activation: 1 for the safe gate, 0 for softplus.
@@ -103,7 +104,8 @@ TritonWrapper::TritonWrapper() {
   kernel_key_map_["chunk_gated_delta_rule_fwd_kernel_h_blockdim64"] = {"H", "NTB", "BV", "SSM"};
   kernel_key_map_["chunk_gla_fwd_kernel_o"] = {"H", "BK", "BV"};
   kernel_key_map_["fused_recurrent_kda_packed_decode_kernel"] = {"H", "BK", "BV", "LB", "SSM"};
-  kernel_key_map_["fused_sigmoid_gating_delta_rule_update_kernel"] = {"H", "MODE", "NP2", "BK", "BV", "LB", "SSM"};
+  kernel_key_map_["fused_sigmoid_gating_delta_rule_update_kernel"] = {"H",  "MODE", "NP2", "BK",
+                                                                      "BV", "LB",   "SSM", "COMMIT"};
 
   // GDN kernel 集合。chunk_h / recompute_w_u 与 KDA 重名，以 gdn_ 前缀隔离
   // （文件名与 cubin 符号均带前缀）。

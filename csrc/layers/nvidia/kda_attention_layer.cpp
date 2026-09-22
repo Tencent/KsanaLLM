@@ -115,6 +115,7 @@ void RunVerifyConv(const KdaVerifyInputs& inputs, const KdaShape& shape, __nv_bf
   // Same pool as conv_state: next decode reads slot*P+D in place.
   conv.intermediate_conv_window = static_cast<__nv_bfloat16*>(common.conv_state);
   conv.intermediate_state_indices = inputs.state_group_indices->GetPtr<int32_t>();
+  conv.commit_dst_indices = inputs.commit_dst_indices ? inputs.commit_dst_indices->GetPtr<int32_t>() : nullptr;
   conv.output = conv_qkv;
   conv.batch_size = shape.num_sequences;
   conv.seqlen = static_cast<int>(inputs.tokens_per_sequence);
@@ -202,6 +203,7 @@ void RunVerifyCore(const KdaVerifyInputs& inputs, const KdaShape& shape, const _
   // Same pool as state: next decode reads slot*P+D in place.
   verify.intermediate_states = common.ssm_state;
   verify.intermediate_state_indices = inputs.state_group_indices->GetPtr<int32_t>();
+  verify.commit_dst_indices = inputs.commit_dst_indices ? inputs.commit_dst_indices->GetPtr<int32_t>() : nullptr;
   verify.cache_steps = static_cast<int>(inputs.state_group_size);
   verify.state_slot_stride = shape.ssm_state_slot_stride;
   verify.qkv_token_stride = shape.qkv_dim;

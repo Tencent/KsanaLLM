@@ -115,9 +115,9 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
       // index builder for the duration of this call so UpdateMainForward becomes a no-op here,
       // then re-attach it before PrepareDraftGatherIndices, which is the call that actually
       // needs it (to consume the position recorded by the real main forward / previous step).
-      auto* gather_idx_builder = fwd_ctx->GetModelInput()->GetExternalGatherIdxBuilder();
-      fwd_ctx->GetModelInput()->SetExternalGatherIdxBuilder(nullptr);
-      fwd_ctx->UpdateBeforeForward(model_input->reqs, ksana_llm::RunMode::kMain, /*model_input_slot=*/0,
+      auto* gather_idx_builder = fwd_ctx->GetModelInput(0)->GetExternalGatherIdxBuilder();
+      fwd_ctx->GetModelInput(0)->SetExternalGatherIdxBuilder(nullptr);
+      fwd_ctx->UpdateBeforeForward(model_input->reqs, model_input->run_mode, /*model_input_slot=*/0,
                                    /*gpu_input_already_prepared=*/false);
       fwd_ctx->GetModelInput()->SetExternalGatherIdxBuilder(gather_idx_builder);
       // Build draft gather indices (replaces the removed is_mtp_step=true path).

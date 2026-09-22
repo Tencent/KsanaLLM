@@ -17,7 +17,7 @@ class Glm5NextFlashAttentionMetaBuilder : public KimiK3FlashAttentionMetaBuilder
   void Build(FlashAttentionMeta& meta, SharedAttentionMeta& shared_meta, size_t dp_total_prefix_len) override;
 
  private:
-  void PrepareKpoolTailScatterPlan(Glm5NextFlashAttentionMeta& meta, Glm5NextSharedAttentionMeta& glm5_shared);
+  void PrepareKpoolPlan(Glm5NextFlashAttentionMeta& meta, Glm5NextSharedAttentionMeta& glm5_shared);
   void PrepareKpoolSeqLens(Glm5NextFlashAttentionMeta& meta, Glm5NextSharedAttentionMeta& glm5_shared);
 };
 
@@ -30,6 +30,7 @@ class Glm5NextPagedAttentionMetaBuilder : public KimiK3PagedAttentionMetaBuilder
   void Build(PagedAttentionMeta& meta, SharedAttentionMeta& shared_meta) override;
 
  private:
+  void PrepareKpoolWritePlan(Glm5NextPagedAttentionMeta& meta, Glm5NextSharedAttentionMeta& glm5_shared);
   void PrepareKpoolStateIndices(Glm5NextPagedAttentionMeta& meta, Glm5NextSharedAttentionMeta& glm5_shared);
   void PrepareKpoolSeqLens(Glm5NextPagedAttentionMeta& meta, Glm5NextSharedAttentionMeta& glm5_shared);
 };

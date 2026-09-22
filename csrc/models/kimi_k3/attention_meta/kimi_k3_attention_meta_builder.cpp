@@ -60,6 +60,10 @@ void KimiK3FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, SharedAtte
   // Inherit full DeepSeekV3 flash build: MLA + DSA + Indexer prepare steps.
   DeepSeekV3FlashAttentionMetaBuilder::Build(meta, shared_meta, dp_total_prefix_len);
 
+  // kNextN is the extra MTP layer, not backbone verify. Do not reset or
+  // cursor-advance the KDA mamba slots owned by kMain.
+  if (config_.run_mode == RunMode::kNextN) return;
+
   auto& kimi_shared = static_cast<KimiK3SharedAttentionMeta&>(shared_meta);
   InitMambaBasePointersIfNeeded(kimi_shared);
 
@@ -190,6 +194,8 @@ void KimiK3PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, SharedAtte
   // Inherit full DeepSeekV3 paged build: MLA + DSA + Indexer prepare steps.
   DeepSeekV3PagedAttentionMetaBuilder::Build(meta, shared_meta);
 
+  if (config_.run_mode == RunMode::kNextN) return;
+
   auto& kimi_shared = static_cast<KimiK3SharedAttentionMeta&>(shared_meta);
   InitMambaBasePointersIfNeeded(kimi_shared);
 
@@ -209,11 +215,15 @@ void KimiK3PagedAttentionMetaBuilder::PrepareStateIndices(KimiK3PagedAttentionMe
   const size_t batch_size = meta.dp_reqs.size();
   const size_t tokens_per_request = meta.q_seq_len;
   const size_t state_group_size = kimi_shared.mamba_state_buffer.shape[1];
+  // A paged row never exceeds its state group: state_group_size is GetDecodeTokenNumThreshold(), and
+  // paged classification requires input_ids_len <= that same threshold.
   KLLM_CHECK_WITH_INFO(
-      tokens_per_request == 1 || (state_group_size > 1 && tokens_per_request == state_group_size),
-      fmt::format("KDA paged q_seq_len {} is unsupported; expected 1 or {}.", tokens_per_request, state_group_size));
-  // q_seq_len==1: decode, only state_indices.
-  // q_seq_len==S: MTP target-verify, also fill state_group_indices and cu_seqlens.
+      tokens_per_request >= 1 && tokens_per_request <= state_group_size,
+      fmt::format("KDA paged q_seq_len {} is out of range; expected [1, {}].", tokens_per_request, state_group_size));
+  // q_seq_len==1: decode or a one-token context tail, only state_indices.
+  // q_seq_len>1: the verify chain kernel, which also needs state_group_indices and cu_seqlens. This
+  // names the kernel path, not the kind of request: such a bucket holds target verifications when
+  // q_seq_len==state_group_size, and context tails otherwise.
   const bool verify = tokens_per_request > 1;
 
   auto& state_indices_host = meta.state_indices_host;
@@ -221,14 +231,56 @@ void KimiK3PagedAttentionMetaBuilder::PrepareStateIndices(KimiK3PagedAttentionMe
   if (verify) {
     meta.state_group_indices_host.resize(batch_size);
   }
+  meta.commit_dst_indices_host.clear();
+  meta.commit_dst_indices_tensor.shape = {0};
 
   for (size_t i = 0; i < batch_size; ++i) {
-    const int slot_id = slot_resource->Get(meta.dp_reqs[i]->req_id);
-    const size_t committed_index = static_cast<size_t>(meta.dp_reqs[i]->num_accepted_tokens - 1);
-    state_indices_host[i] = static_cast<int32_t>(static_cast<size_t>(slot_id) * state_group_size + committed_index);
-    if (verify) {
-      meta.state_group_indices_host[i] = slot_id;
+    const ForwardRequest* req = meta.dp_reqs[i];
+    const int slot_id = slot_resource->Get(req->req_id);
+    const size_t group_base = static_cast<size_t>(slot_id) * state_group_size;
+    const bool is_context = req->infer_stage == InferStage::kContext;
+    // Every token of a context request is final, so it reads the group's line 0. Only a speculative
+    // request carries an accept count, which addresses one of the previous step's checkpoint lines.
+    size_t committed_index = 0;
+    if (!is_context) {
+      KLLM_CHECK_WITH_INFO(tokens_per_request == 1 || (state_group_size > 1 && tokens_per_request == state_group_size),
+                           fmt::format("KDA paged speculative q_seq_len {} is unsupported; expected 1 or {}.",
+                                       tokens_per_request, state_group_size));
+      KLLM_CHECK_WITH_INFO(
+          req->num_accepted_tokens >= 1 && static_cast<size_t>(req->num_accepted_tokens) <= state_group_size,
+          fmt::format("KDA paged num_accepted_tokens {} is out of range; expected [1, {}].", req->num_accepted_tokens,
+                      state_group_size));
+      committed_index = static_cast<size_t>(req->num_accepted_tokens - 1);
     }
+    state_indices_host[i] = static_cast<int32_t>(group_base + committed_index);
+    if (!verify) {
+      continue;
+    }
+    // Keep checkpoints for every row; context rows also commit their final state.
+    meta.state_group_indices_host[i] = slot_id;
+    if (is_context) {
+      if (meta.commit_dst_indices_host.empty()) {
+        meta.commit_dst_indices_host.assign(batch_size, -1);
+      }
+      meta.commit_dst_indices_host[i] = static_cast<int32_t>(group_base);
+    }
+  }
+
+  // The shared shape is an append cursor, not the allocation capacity. Check
+  // all paged views before submitting any H2D copy for this bucket.
+  const size_t max_batch = config_.runtime_config.max_batch_size;
+  const auto fits = [](size_t offset, size_t rows, size_t capacity) {
+    return offset <= capacity && rows <= capacity - offset;
+  };
+  KLLM_CHECK_WITH_INFO(fits(kimi_shared.state_indices_tensor.shape[0], batch_size, max_batch),
+                       "KDA paged state index capacity exceeded");
+  if (verify) {
+    KLLM_CHECK_WITH_INFO(fits(kimi_shared.state_group_indices_tensor.shape[0], batch_size, max_batch) &&
+                             fits(kimi_shared.verify_cu_seqlens_tensor.shape[0], batch_size + 1, 2 * max_batch),
+                         "KDA paged chain metadata capacity exceeded");
+    KLLM_CHECK_WITH_INFO(meta.commit_dst_indices_host.empty() ||
+                             fits(kimi_shared.commit_dst_indices_tensor.shape[0], batch_size, max_batch),
+                         "KDA context commit capacity exceeded");
   }
 
   // Slice view from the shared tensor, then upload host data.
@@ -241,6 +293,14 @@ void KimiK3PagedAttentionMetaBuilder::PrepareStateIndices(KimiK3PagedAttentionMe
 
   if (!verify) {
     return;
+  }
+
+  if (!meta.commit_dst_indices_host.empty()) {
+    meta.commit_dst_indices_tensor =
+        kimi_shared.commit_dst_indices_tensor.GetView({batch_size}, kimi_shared.commit_dst_indices_tensor.shape[0]);
+    kimi_shared.commit_dst_indices_tensor.shape[0] += batch_size;
+    MemcpyAsync(meta.commit_dst_indices_tensor.GetPtr<void>(), meta.commit_dst_indices_host.data(),
+                batch_size * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, config_.context->device->GetH2DStream());
   }
 
   meta.state_group_indices_tensor =

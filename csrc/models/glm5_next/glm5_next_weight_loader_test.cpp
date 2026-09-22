@@ -90,6 +90,9 @@ class Glm5NextWeightLoaderIntegrationTest : public testing::Test {
   void SetUp() override {
     InitLoguru();
     const auto& env = Singleton<Environment>::GetInstance();
+    env->schedule_config_parser_.runtime_config_ = RuntimeConfig{};
+    env->schedule_config_parser_.runtime_config_.parallel_basic_config.tensor_parallel_size = kAttnTpSize;
+    env->schedule_config_parser_.runtime_config_.parallel_basic_config.attn_tensor_parallel_size = kAttnTpSize;
     context_ = std::make_shared<Context>();
     context_->global.reset(new GlobalContext(kAttnTpSize, 1, 1, env));
     context_->global->InitDistributedConfig();
@@ -201,6 +204,65 @@ TEST_F(Glm5NextWeightLoaderIntegrationTest, FilterWeightNamesSkipsVisionAndRotar
   EXPECT_EQ(names, (std::vector<std::string>{"model.layers.0.input_layernorm.weight", "model.embed_tokens.weight"}));
 }
 
+TEST_F(Glm5NextWeightLoaderIntegrationTest, NextNWhiteListAndDisabledFiltering) {
+  config_->num_nextn_predict_layers = 1;
+  const std::vector<std::string> names = {"model.layers.0.input_layernorm.weight",
+                                          "model.layers.2.enorm.weight",
+                                          "model.layers.2.hnorm.weight",
+                                          "model.layers.2.eh_proj.weight",
+                                          "model.layers.2.shared_head.norm.weight",
+                                          "model.layers.2.self_attn.indexer.index_kpool_compress_gate",
+                                          "model.layers.2.self_attn.indexer.wk.weight",
+                                          "model.layers.2.mlp.shared_experts.up_proj.weight",
+                                          "model.layers.2.hc_attn_fn",
+                                          "model.layers.2.embed_tokens.weight",
+                                          "model.layers.3.enorm.weight",
+                                          "model.layers.2.hc_ffn_fn",
+                                          "model.layers.2.shared_head.head.weight"};
+  auto loader = MakeLoader();
+  loader->runtime_config_.mtp_step_num = 0;
+  auto filtered = names;
+  ASSERT_TRUE(loader->FilterWeightNames(filtered).OK());
+  EXPECT_EQ(filtered, (std::vector<std::string>{names[0]}));
+  loader->runtime_config_.mtp_step_num = 1;
+  filtered = names;
+  ASSERT_TRUE(loader->FilterWeightNames(filtered).OK());
+  EXPECT_EQ(filtered, (std::vector<std::string>(names.begin(), names.begin() + 8)));
+  context_->global->is_standalone_ = false;
+  context_->global->is_distributed_last_worker_ = false;
+  filtered = names;
+  ASSERT_TRUE(loader->FilterWeightNames(filtered).OK());
+  EXPECT_EQ(filtered, (std::vector<std::string>{names[0]}));
+}
+
+TEST_F(Glm5NextWeightLoaderIntegrationTest, NextNProjectionShardsCheckpointOutputAxis) {
+  config_->num_nextn_predict_layers = 1;
+  const std::string name = "model.layers.2.eh_proj.weight";
+  Tensor host = MakeSequenceHostTensor(TYPE_BF16, {kHiddenUnits, 2 * kHiddenUnits});
+  for (bool transb : {false, true}) {
+    auto loader = MakeLoader();
+    loader->runtime_config_.mtp_step_num = 1;
+    loader->fc_use_transb_layout_ = transb;
+    for (int rank = 0; rank < static_cast<int>(kAttnTpSize); ++rank) {
+      std::unordered_map<std::string, Tensor> dev, left;
+      ASSERT_TRUE(loader->ProcessModelWeights({{name, host}}, rank, dev, left).OK());
+      ASSERT_TRUE(loader->PostProcessModelWeights(dev, rank).OK());
+      const auto& shard = dev.at(name);
+      EXPECT_EQ(shard.dtype, TYPE_BF16);
+      EXPECT_EQ(shard.shape, (transb ? std::vector<size_t>{kHiddenUnits / kAttnTpSize, 2 * kHiddenUnits}
+                                     : std::vector<size_t>{2 * kHiddenUnits, kHiddenUnits / kAttnTpSize}));
+      const auto values = CopyToHost<bfloat16>(shard);
+      for (size_t out = 0; out < kHiddenUnits / kAttnTpSize; ++out) {
+        for (size_t in = 0; in < 2 * kHiddenUnits; ++in) {
+          const size_t index = transb ? out * 2 * kHiddenUnits + in : in * kHiddenUnits / kAttnTpSize + out;
+          const size_t host_index = (rank * kHiddenUnits / kAttnTpSize + out) * 2 * kHiddenUnits + in;
+          EXPECT_EQ(static_cast<float>(values[index]), static_cast<float>(host.GetPtr<bfloat16>()[host_index]));
+        }
+      }
+    }
+  }
+}
+
 // Hyper-connection weights: GLM ships hc_* in bf16 but the mhc kernels require
 // fp32; they are replicated (no TP split / transpose).
 TEST_F(Glm5NextWeightLoaderIntegrationTest, HyperConnectionWeightsCastToFp32) {
@@ -236,6 +298,29 @@ TEST_F(Glm5NextWeightLoaderIntegrationTest, KpoolCompressApeCastToFp32) {
   EXPECT_EQ(it->second.dtype, TYPE_FP32);
   EXPECT_EQ(it->second.shape, (std::vector<size_t>{2, 4}));
   EXPECT_FLOAT_EQ(CopyToHost<float>(it->second)[0], 2.5f);
+}
+
+TEST_F(Glm5NextWeightLoaderIntegrationTest, KpoolApeFullPostProcessPreservesFp32WithoutRoundTrip) {
+  config_->num_nextn_predict_layers = 1;
+  for (size_t k : {size_t{0}, size_t{1}}) {
+    auto loader = MakeLoader();
+    loader->runtime_config_.mtp_step_num = k;
+    std::unordered_map<std::string, Tensor> dev, left;
+    for (int layer : {1, 2}) {
+      const std::string name = fmt::format("model.layers.{}.self_attn.indexer.index_kpool_compress_ape", layer);
+      ASSERT_TRUE(
+          loader->ProcessModelWeights({{name, MakeFilledHostTensor(TYPE_FP32, {4, 4}, 1.234567f)}}, 0, dev, left).OK());
+    }
+    ASSERT_TRUE(loader->PostProcessModelWeights(dev, 0).OK());
+    for (int layer : {1, 2}) {
+      const std::string name = fmt::format("model.layers.{}.self_attn.indexer.index_kpool_compress_ape", layer);
+      const auto it = dev.find(name);
+      ASSERT_NE(it, dev.end()) << name;
+      const auto& tensor = it->second;
+      EXPECT_EQ(tensor.dtype, TYPE_FP32);
+      EXPECT_FLOAT_EQ(CopyToHost<float>(tensor)[0], 1.234567f);
+    }
+  }
 }
 
 // DSA indexer k-pool gate: the checkpoint ships [head_dim, hidden] without a

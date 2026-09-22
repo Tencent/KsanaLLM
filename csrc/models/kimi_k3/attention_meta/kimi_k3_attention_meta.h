@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include "layers/kda_attention_layer.h"
 #include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta.h"
 
 namespace ksana_llm {
@@ -22,7 +23,8 @@ struct KimiK3SharedAttentionMeta : public DeepSeekV3SharedAttentionMeta {
   Tensor chunk_offsets_tensor;        // DEVICE, INT32, [B+1]
   Tensor chunk_indices_tensor;        // DEVICE, INT32, [max_num_chunks, 2]
   Tensor state_group_indices_tensor;  // DEVICE, INT32, [B]
-  Tensor verify_cu_seqlens_tensor;    // DEVICE, UINT64, [B+1]
+  Tensor commit_dst_indices_tensor;   // DEVICE, INT32, [B], only buckets with context commits
+  Tensor verify_cu_seqlens_tensor;    // DEVICE, UINT64, [2B], one [N+1] run per multi-token bucket
 
   int layer_num_on_node = 0;
   bool layer_mamba_kv_cache_ptr_initialized = false;
@@ -63,11 +65,16 @@ struct KimiK3PagedAttentionMeta : public DeepSeekV3PagedAttentionMeta {
   Tensor state_indices_tensor;  // [batch], int32, device
   std::vector<int32_t> state_indices_host;
 
-  // Verify-only destination request groups and packed sequence offsets.
+  // Chain destination request groups and packed sequence offsets.
   Tensor state_group_indices_tensor;  // [batch], int32, device
   std::vector<int32_t> state_group_indices_host;
   Tensor cu_seqlens_tensor;  // view into verify_cu_seqlens_tensor, [batch + 1]
   std::vector<uint64_t> cu_seqlens_host;
+
+  // Physical canonical line per context row, -1 per verification row. Empty
+  // for buckets without context commits; the chain kernels commit on the last step.
+  Tensor commit_dst_indices_tensor;  // DEVICE, INT32, [batch] or [0]
+  std::vector<int32_t> commit_dst_indices_host;
 };
 
 }  // namespace ksana_llm

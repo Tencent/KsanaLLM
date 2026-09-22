@@ -157,8 +157,9 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
     token_offset += prefill_tokens;
   }
 
-  // Paged buckets are homogeneous by q_seq_len: one token is ordinary decode,
-  // while S=mtp_step_num+1 tokens are target verification.
+  // Paged buckets are homogeneous by q_seq_len: one token runs ordinary decode, and more than one
+  // runs the chain. A chain bucket holds target verifications when q_seq_len==S=mtp_step_num+1, and
+  // short context tails otherwise; the builder tells the layer which of its rows commit immediately.
   for (const auto& page_meta_base : model_input->page_metas) {
     auto& page_meta = static_cast<KimiK3PagedAttentionMeta&>(*page_meta_base);
     const size_t bucket_tokens = page_meta.total_dp_input_ids_len;
@@ -186,6 +187,8 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
       inputs.cu_seqlens = &page_meta.cu_seqlens_tensor;
       inputs.tokens_per_sequence = page_meta.q_seq_len;
       inputs.state_group_size = state_group_size;
+      inputs.commit_dst_indices =
+          page_meta.commit_dst_indices_host.empty() ? nullptr : &page_meta.commit_dst_indices_tensor;
       STATUS_CHECK_RETURN(kda_attention_layer_->ForwardVerify(inputs, &segment_output));
     }
     token_offset += bucket_tokens;

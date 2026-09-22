@@ -471,6 +471,9 @@ void ModelInput::SetInflightResourceManager(InflightResourceManager* mgr) {
 }
 
 void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode) {
+  // Builders reference this config during PreparePrefill/PrepareDecode. Refresh the
+  // mode before any builder runs; the next Parse overwrites it for this input slot.
+  builder_config_->run_mode = run_mode;
   // NOTE(karlluo): check batch size
   PROFILE_EVENT_SCOPE(StartPrepareReqs, "StartPrepareReqs", rank_);
   batch_size = forward_reqs.size();

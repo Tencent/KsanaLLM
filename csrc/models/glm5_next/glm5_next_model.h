@@ -3,6 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include "layers/assemble_tokens_hidden_layer.h"
+#include "layers/concat_layer.h"
 #include "models/base/attention_meta/attention_meta_creator.h"
 #include "models/common/common_model.h"
 #include "models/glm5_next/attention_meta/glm5_next_attention_meta_creator.h"
@@ -40,10 +42,12 @@ class Glm5NextDecoderLayer {
  private:
   std::unique_ptr<Mhc> pre_attention_mhc_;
   std::unique_ptr<Mhc> post_attention_mhc_;
+  std::unique_ptr<Layernorm> input_layernorm_;
+  std::unique_ptr<Layernorm> post_attention_layernorm_;
   std::shared_ptr<Add> add_;
   std::shared_ptr<TpCommunicator> tp_comm_;
 
-  // Either mla_ or kda_ is non-null, per kimi_linear_config.kda_layers.
+  // Backbone follows kimi_linear_config.kda_layers; NextN always uses MLA.
   std::unique_ptr<MultiHeadLatentAttention> mla_;
   std::unique_ptr<KimiDeltaAttention> kda_;
 
@@ -58,6 +62,22 @@ class Glm5NextDecoderLayer {
   MhcBuffers& mhc_buffers_;
   MlaBuffers& mla_buffers_;
   TensorBuffer* const moe_buffer_;
+};
+
+class Glm5NextMtpLayer {
+ public:
+  Glm5NextMtpLayer(int layer_idx, LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config,
+                   std::shared_ptr<Glm5NextDecoderLayer> decoder_layer);
+
+  Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context);
+
+ private:
+  std::unique_ptr<Layernorm> eh_norm_;
+  std::unique_ptr<Linear> eh_proj_;
+  std::unique_ptr<AssembleTokensHiddenLayer> gather_layer_;
+  std::unique_ptr<ConcatLayer> concat_layer_;
+  std::shared_ptr<TpCommunicator> tp_comm_;
+  std::shared_ptr<Glm5NextDecoderLayer> decoder_layer_;
 };
 
 class Glm5NextModel : public CommonModel {
@@ -81,6 +101,8 @@ class Glm5NextModel : public CommonModel {
   }
 
   std::unordered_map<int, std::shared_ptr<Glm5NextDecoderLayer>> layers_;
+  std::unordered_map<int, std::shared_ptr<Glm5NextMtpLayer>> nextn_layers_;
+  std::vector<Tensor> next_step_hidden_tensors_;
 
   const int first_k_dense_replace_;
 

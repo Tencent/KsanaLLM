@@ -543,11 +543,12 @@ Status DeepSeekV3WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
       continue;
     }
 
-    // KDA kernel ABI: conv / A_log / dt_bias are consumed as raw float*. DeepSeek
-    // checkpoints do not contain these names; Linear reuses this post-process.
+    // Raw float* kernel inputs. DeepSeek checkpoints do not contain these names;
+    // Kimi-Linear (conv / A_log / dt_bias) and GLM kpool APE reuse this post-process.
     if (weight_name.find(".self_attn.qkv_conv1d.weight") != std::string::npos ||
         weight_name.find(".self_attn.A_log") != std::string::npos ||
-        weight_name.find(".self_attn.dt_bias") != std::string::npos) {
+        weight_name.find(".self_attn.dt_bias") != std::string::npos ||
+        weight_name.find(".self_attn.indexer.index_kpool_compress_ape") != std::string::npos) {
       if (weight_tensor.dtype != TYPE_FP32) {
         KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [PostProcess] cast {} from {} to {}", dev_rank, weight_name,
                                       weight_tensor.dtype, TYPE_FP32);

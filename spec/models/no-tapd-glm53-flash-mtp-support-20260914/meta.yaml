@@ -1,0 +1,110 @@
+skill_version: 0.4.1
+status: developing
+complexity: XL
+work_type: feature
+subdomain: models
+cross_subdomains:
+- cache_manager
+- scheduler
+source:
+  type: conversation
+  id: ''
+  url: ''
+  workspace_id: ''
+  fetch_status: n/a
+  upload_status: n/a
+tapd_sync:
+  last_synced:
+  action:
+  entry_type:
+  entry_id: ''
+  workspace_id: ''
+  fields: []
+  artifact:
+  skipped: user
+execution_env:
+  coding:
+    agent: codex
+    last_active: '2026-09-18T16:36:05+08:00'
+  container:
+    agent: ''
+    last_run: null
+models:
+  review: opus
+handoff:
+  pending: true
+  ready_for_implementation: false
+  implementation_verified: false
+  manifest: 2-handoff-manifest.json
+  produced_at: '2026-09-18T16:36:05+08:00'
+  produced_by_commit: 5383ca9edf02f699ecbacdeff5772f4a360aca93
+  consumed_at:
+  consumed_by_commit:
+  purpose: review_and_validation
+  implementation_present: true
+verify_attempts: 0
+max_retries: 3
+design_revision: 8
+implementation_baseline: 5383ca9edf02f699ecbacdeff5772f4a360aca93
+
+artifacts:
+  clarification: {"produced_at":"2026-09-18T16:36:05+08:00","stale":false,"revision":8,"produced_by_env":"coding"}
+  context-snapshot: {"produced_at":"2026-09-18T16:36:05+08:00","stale":false,"revision":8,"produced_by_env":"coding","updated_by_stages":["implementation_alignment","review"]}
+  change-plan: {"produced_at":"2026-09-18T16:36:05+08:00","stale":false,"revision":8,"produced_by_env":"coding"}
+  reference-evidence: {"artifact":"4-reviews/20260914-reference-investigation.md","produced_at":"2026-09-18T16:36:05+08:00","revision":8,"result":"source_inventory_external_reports_unavailable"}
+  implementation-handoff: {"artifact":"2-implementation-handoff.md","produced_at":"2026-09-18T16:36:05+08:00","revision":8,"result":"review_and_validation_pending"}
+  coding-snapshot: {"produced_at":"2026-09-18T16:36:05+08:00","stale":false,"revision":8,"produced_by_env":"coding","baseline_commit":"5383ca9edf02f699ecbacdeff5772f4a360aca93","result":"local_review_fixes_cpu_shim_validated_gpu_pending"}
+  verify-report:
+    compile: {"produced_at":null,"stale":false,"revision":0,"produced_by_env":"n/a","result":"not_run_in_this_revision"}
+    unit: {"produced_at":null,"stale":false,"revision":0,"produced_by_env":"n/a","result":"not_run_in_this_revision"}
+    integration: {"produced_at":null,"stale":false,"revision":0,"produced_by_env":"n/a","result":"not_run_in_this_revision"}
+  reviews:
+    - {"artifact":"4-reviews/20260914-design-review.md","produced_at":"2026-09-18T16:36:05+08:00","produced_by_env":"coding","reviewer":"codex","revision":8,"result":"small_review_fixes_implemented_gpu_validation_pending"}
+
+knowledge_base_feedback: {"status":"not_started","proposal_count":0,"applied_at":null}
+
+status_history_note: "r1-r7 entries are historical; r8 includes local review fixes, with GPU verification pending."
+status_history:
+  - {status: draft, at: "2026-09-14T00:00:00+08:00", by: /ai-clarify, env: coding, reason: "会话口述需求：GLM-5.3-Flash（glm5_next）MTP/NextN 层未支持，澄清模型侧支持范围与非目标"}
+  - {status: designing, at: "2026-09-14T00:00:00+08:00", by: /ai-design, env: coding, reason: "Phase 0-3 完成：定位唯一阻塞点为 Glm5NextModel 缺 draft 模型导致 MtpDecoderAdapter 后置初始化跳过；核对权重加载、Cache Layout、KDA verify 与 kpool 多 token 均已就绪"}
+  - {status: designing, at: "2026-09-14T00:00:00+08:00", by: /ai-design, env: coding, reason: "Phase 4-5 完成：产出 change plan（Phase A-D）与 context snapshot；确定 MTP 层为非 mHC + hc mean-squeeze + concat eh_proj 方案，排除照抄 DeepSeekV4MtpLayer 的 hc 展开路线"}
+  - {status: designing, at: "2026-09-14T00:00:00+08:00", by: /ai-design, env: coding, reason: "Phase 6 待办：§K 仍有 4 条待定（含 1 条 [BLOCK]：enable_auto_prefix_cache 与 MTP 的组合），编码前需闭环"}
+  - {status: designing, at: "2026-09-14T00:00:00+08:00", by: /ai-design, env: coding, reason: "r2 §K 闭环（用户确认）：prefix cache 项确认 KDA state 无 snapshot-restore，首期 fail-fast + 配置关闭；验收步数定为 mtp_step_num=1 为合入门槛、5 为覆盖性用例（S=6 是 index_kpool=4 下唯一覆盖单步关闭 ≥2 个 pool 的配置）；§K 7 条全部确认、0 条待定"}
+  - {status: designing, at: "2026-09-14T00:00:00+08:00", by: /ai-design, env: coding, reason: "r2 代码调研查实 block_token_num 问题：kpool 路径硬要求 block_token_num==64（paged_sparse_mla_indexer_layer.cpp:112-113,:121），schedule_config_parser.cpp:487-503 对 mla!=nullptr 强制置 64，故 glm53flash.yaml 的 block_token_num:16 不生效，与 index_kpool:4 无整除关系；缺口关闭"}
+  - {status: designing, at: "2026-09-14T00:00:00+08:00", by: /ai-design, env: coding, reason: "r2 自查修正（重要）：r1 误判 kpool 多 token verify 已支持（混淆元数据形状就绪与 kernel 能力就绪）。实证 paged_sparse_mla_indexer_layer.cpp:319-320 断言 total_k_tokens==batch_size 且 paged builder 无 assemble/tail-scatter 计划。需求由 1 个实施缺口改为 2 个，Phase C 从 fail-fast 栅栏升级为实施阶段（paged 计划构建 + next_n>1 分流到 extend 路径 kernel），新增 T06 三路逐字节等价测试；复杂度维持 XL，工作量上调"}
+  - {status: designing, at: "2026-09-14T00:00:00+08:00", by: /ai-design, env: coding, reason: "r2 验收口径升级（用户要求）：端到端验收拆为 T09 正确性（合入门槛）与 T10 性能报告（必交付不设门槛），T10 覆盖 mtp_step_num=0/1/5 × batch 1/8/32/128，记录 TPS/TPOT/TTFT/吞吐/τ/可分配 kv block 数/显存，并给出「建议开启区间」结论；测试点由 T01-T08 重编号为 T01-T10"}
+
+  - {status: designing, at: "2026-09-14T15:56:30+08:00", by: codex-review, env: coding, reason: "r3 用户授权按 Review 修订：verify 全 token tail 与分段 scatter/metadata 容量、连续 draft HD/D 协议、module 参数链、真实驱动与公共非 main 入口保护、模型限定 prefix 禁令、K=0 重启回滚；纠正 K=4 亦可关闭两池。候选数学定义与已知权重事实分开，D01/D02 待补证据；CPU 地址双轮模拟 20800 组通过，未实现或运行 GPU/E2E。历史 r1/r2 判断仅作审计，当前以 r3 为准。"}
+
+  - {status: designing, at: "2026-09-14T16:17:41+08:00", by: codex-review, env: coding, reason: "r4 按用户补充意见修正文档：统一模型调用 Mhc::FinalForward 并解释内部模板链；明确 eh_proj 按 checkpoint axis=0 输出维 column-parallel、TP4 分片/后置转置与 AllGather；撤销 T02 无来源固定阈值，待 D01 独立参考后冻结判据；注明 KDA 沿用 mamba_state_buffer 实际字段与 mamba-state/mamba_slot 资源命名。仅源码核对与文档修改，D01/D02 仍待证据。"}
+
+  - {status: designing, at: "2026-09-14T17:15:18+08:00", by: codex-review, env: coding, reason: "r5 用户源码复核后三项修订：以本次 RunMode 派生作用域 is_mtp_draft，保留旧 builder run_mode/DSv4 行为；Kimi flash/paged 两处隔离 draft KDA 准备，target {1,P} 不变；GLM kpool 接受 1..P，paged 统一全 token tail，容量不增；MTP Status/局部及整轮 RAII、failed+Stop/Wait 消费、成功才发布、失败终止实例，并补最后 H2D 完成事件。T08 加 A=1/3/6，新增 T11 prefix=0 状态隔离及 T12 失败注入。仅文档修订与源码核对，未实现/GPU 验收，D01/D02 仍待证据。"}
+
+  - {status: designing, at: "2026-09-14T18:16:46+08:00", by: codex-handoff, env: coding, reason: "r6 用户要求可直接交执行模型：固定 SGLang 参考确认 norm 后 D 宽 hidden，撤销 norm 前/HD 外部缓冲；提供源码/权重 SHA、真实权重 bridge golden 与比较器、float64 kpool oracle/84 个 H20 JIT 用例、S0-S6 文件/命令/验收/停止规则和 manifest。D01/D02 设计与局部参考已闭环，完整 decoder/C++/E2E 仍未执行；交接 ready，不宣称实现完成。"}
+  - {"status":"developing","at":"2026-09-18T14:39:45+08:00","by":"codex","env":"coding","reason":"r7 按 5383ca9e 已有实现反向校准：直接 run_mode/DSv4 C4、复用 decoder、KDA context commit、paged fused KPOOL/新 AOT；保留多 NextN 准入、Status/失败协议等 G01-G06，移除缺失 reference 依赖和未核实 PASS。此次仅文档与源码核对，未执行 GPU/E2E。"}
+
+  - {"status":"developing","at":"2026-09-18T16:36:05+08:00","by":"codex","env":"coding","reason":"r8 按用户授权完成简单 Review 修复：测试 loc 越界、单层准入、KPOOL 参数/容量防护、KDA metadata 容量、独立 K 进程测试和弱测试修正。实际函数 CPU 替身/ASan/UBSan 与 CMake 注册通过，未运行 CUDA/GPU；MTP 完整失败协议和 DSv4 阶段专项仍待处理。"}
+
+open_evidence:
+  - {"id":"D01","status":"implemented_contract_external_reference_pending","description":"norm 后 D 宽已实现；真实权重 bridge/完整 decoder-head/TP4 外部参考证据未交付"}
+  - {"id":"D02","status":"test_sources_present_execution_pending","description":"KPOOL float64 参考和 C++ 测试源码存在；当前 AOT/GPU/module/拒绝重算报告未交付"}
+
+open_items:
+  - {"id":"G01","status":"implemented_validation_pending","description":"K>0 模型构造已要求恰好一个 NextN；负向用例已增加，待目标环境执行"}
+  - {"id":"G02","status":"open","description":"公共非 main 入口与 MTP hidden 宽度专用保护缺失"}
+  - {"id":"G03","status":"open","description":"Status/Wait 消费、异常清理、失败发布与终止协议不完整"}
+  - {"id":"G04","status":"open","description":"单层已检查，其余 GLM 使用边界未由完整配置准入实现"}
+  - {"id":"G05","status":"validation_pending","description":"DSv4 阶段兼容与 metadata/gather 上传同步待验证"}
+  - {"id":"G06","status":"validation_pending","description":"外部参考、CUDA/AOT/GPU、真实 TP4/E2E/性能/回退报告未交付"}
+
+skipped_phases: []
+paused_from: null
+blocked_reason: null
+blocked_at: null
+
+local_review_fixes:
+  revision: 8
+  produced_at: "2026-09-18T16:36:05+08:00"
+  committed: false
+  cpu_validation: actual_functions_with_stubs_passed
+  cuda_validation: not_run
