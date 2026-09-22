@@ -320,10 +320,10 @@ class PrefixCacheManager : public CacheManagerInterface,
   void AppendCachedBlockToTimedList(PrefixCachedBlock* cached_block);
   void RemoveCachedBlockFromTimedList(PrefixCachedBlock* cached_block);
 
-  // Append specific filled block to the tree.
+  // Append specific filled block to the tree. snapshot_ready_block：只有这块的快照真实、会盖章；SIZE_MAX = 全标。
   Status AppendFilledCachedBlock(PrefixCachedRequest* cached_request, size_t block_index,
                                  PrefixCachedBlock* cached_block, std::vector<int>& req_block_ids, bool& block_merged,
-                                 bool defer_merged_block_recycle);
+                                 bool defer_merged_block_recycle, size_t snapshot_ready_block);
 
   void RecycleDeferredBlocks(PrefixCachedRequest* cached_request);
 
@@ -358,6 +358,9 @@ class PrefixCacheManager : public CacheManagerInterface,
  private:
   // SWA cache manager; null when SWA is not configured.
   std::unique_ptr<SWACacheManager> swa_cache_manager_;
+
+  // GDN（linear attn）：SWA 块是 state 快照槽、不是注意力窗口（滑出算式按此分支）。
+  bool use_linear_attn_ = false;
 
   // Requests with an in-flight global cache put; their SWA blocks are parked on slide-out
   // rather than reclaimed. See BeginSwaPutHold.

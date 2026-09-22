@@ -19,7 +19,7 @@
 
 namespace ksana_llm {
 
-Qwen3_5WeightLoader::Qwen3_5WeightLoader(std::shared_ptr<BaseModelConfig> model_config,
+Qwen35WeightLoader::Qwen35WeightLoader(std::shared_ptr<BaseModelConfig> model_config,
                                          std::shared_ptr<Environment> env, std::shared_ptr<Context> context)
     : BaseModelWeightLoader(model_config, env, context),
       common_weight_loader_(std::make_shared<CommonModelWeightLoader>(model_config, env, context)) {
@@ -30,10 +30,14 @@ Qwen3_5WeightLoader::Qwen3_5WeightLoader(std::shared_ptr<BaseModelConfig> model_
   weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_);
 }
 
-Status Qwen3_5WeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
+Status Qwen35WeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
   // 仅 MTP 启用且为本采样节点时保留 mtp.* 权重（重映射为 model.layers.{num_layer}.*）。
   const bool mtp_enabled = pipeline_config_.lower_nextn_layer_idx >= 0;
   const bool is_sampling_node = context_->global->IsSamplingNode();
+  auto qwen3_5_config = std::dynamic_pointer_cast<Qwen35Config>(model_config_);
+  const bool tie_word_embeddings = qwen3_5_config && qwen3_5_config->tie_word_embeddings;
+  // 采样节点（尾节点）保留 embed_tokens：tie 时由它物化 lm_head，MTP 草稿模型的 embedding 也读它。
+  const bool tail_keeps_embed = context_->global->IsDistributedLastWorker() && (tie_word_embeddings || mtp_enabled);
   const std::vector<std::string> skip_list = {"model.visual."};
   const std::vector<std::string> master_only_list = {"model.embed_tokens.weight",
                                                      "model.language_model.embed_tokens.weight"};
@@ -66,7 +70,7 @@ Status Qwen3_5WeightLoader::FilterWeightNames(std::vector<std::string>& weight_n
 
     if (!context_->global->IsStandalone()) {
       if (context_->global->IsDistributedWorker()) {
-        if (CheckWeightNameMatched(*it, master_only_list, false)) {
+        if (!tail_keeps_embed && CheckWeightNameMatched(*it, master_only_list, false)) {
           it = weight_names.erase(it);
           continue;
         }
@@ -83,13 +87,13 @@ Status Qwen3_5WeightLoader::FilterWeightNames(std::vector<std::string>& weight_n
   return Status();
 }
 
-Status Qwen3_5WeightLoader::PreProcessModelWeights(
+Status Qwen35WeightLoader::PreProcessModelWeights(
     const std::unordered_map<std::string, Tensor>& host_model_weights) {
   (void)host_model_weights;
   return Status();
 }
 
-std::string Qwen3_5WeightLoader::StripLanguageModelPrefix(const std::string& key) {
+std::string Qwen35WeightLoader::StripLanguageModelPrefix(const std::string& key) {
   constexpr const char* kLmPrefix = "model.language_model.";
   if (key.compare(0, std::strlen(kLmPrefix), kLmPrefix) == 0) {
     return std::string("model.") + key.substr(std::strlen(kLmPrefix));
@@ -97,8 +101,8 @@ std::string Qwen3_5WeightLoader::StripLanguageModelPrefix(const std::string& key
   return key;
 }
 
-std::string Qwen3_5WeightLoader::RemapMtpLayers(const std::string& key) {
-  auto qwen3_5_config = std::dynamic_pointer_cast<Qwen3_5Config>(model_config_);
+std::string Qwen35WeightLoader::RemapMtpLayers(const std::string& key) {
+  auto qwen3_5_config = std::dynamic_pointer_cast<Qwen35Config>(model_config_);
   if (!qwen3_5_config) {
     return key;
   }
@@ -111,7 +115,7 @@ std::string Qwen3_5WeightLoader::RemapMtpLayers(const std::string& key) {
   return key;
 }
 
-Status Qwen3_5WeightLoader::ProcessCommonWeights(
+Status Qwen35WeightLoader::ProcessCommonWeights(
     const std::string& canonical_name, const Tensor& host_weight_tensor, int dev_rank,
     std::unordered_map<std::string, Tensor>& device_model_weights) {
   // FP8 scale 随权重同 TP 方式分裂；GDN scale 走 LoadLinearAttnWeight，其余按 key 分裂。
@@ -169,12 +173,17 @@ Status Qwen3_5WeightLoader::ProcessCommonWeights(
   }
 
   if (canonical_name == "model.embed_tokens.weight") {
-    weight_method_->GetCommonMethod()->load_embed_tokens(device_model_weights, canonical_name, host_weight_tensor,
-                                                          dev_rank);
+    // embed 只在 master 落地；尾节点只在 MTP 草稿模型需要时保留。
+    if (!context_->global->IsDistributedWorker() ||
+        (context_->global->IsDistributedLastWorker() && pipeline_config_.lower_nextn_layer_idx >= 0)) {
+      weight_method_->GetCommonMethod()->load_embed_tokens(device_model_weights, canonical_name, host_weight_tensor,
+                                                            dev_rank);
+    }
 
-    // tie_word_embeddings：lm_head 复用同一 host 张量。
-    auto qwen3_5_config = std::dynamic_pointer_cast<Qwen3_5Config>(model_config_);
-    if (qwen3_5_config && qwen3_5_config->tie_word_embeddings) {
+    // tie：lm_head 复用同一 host 张量，只有采样节点（尾节点）用它。
+    auto qwen3_5_config = std::dynamic_pointer_cast<Qwen35Config>(model_config_);
+    if (qwen3_5_config && qwen3_5_config->tie_word_embeddings &&
+        (context_->global->IsDistributedLastWorker() || context_->global->IsStandalone())) {
       weight_method_->GetCommonMethod()->load_lm_head(device_model_weights, "lm_head.weight", host_weight_tensor,
                                                        dev_rank);
     }
@@ -203,7 +212,7 @@ Status Qwen3_5WeightLoader::ProcessCommonWeights(
   return Status(RET_MODEL_LOAD_FAILED, "unhandled");
 }
 
-Status Qwen3_5WeightLoader::LoadShiftedNormWeight(const std::string& canonical_name,
+Status Qwen35WeightLoader::LoadShiftedNormWeight(const std::string& canonical_name,
                                                   const Tensor& host_weight_tensor, int dev_rank,
                                                   std::unordered_map<std::string, Tensor>& device_model_weights) {
   // host 权重可能是 safetensors 只读 mmap 视图，不能原地 +1：拷贝进 shifted_host_tensors_
@@ -216,10 +225,10 @@ Status Qwen3_5WeightLoader::LoadShiftedNormWeight(const std::string& canonical_n
   return Status();
 }
 
-Status Qwen3_5WeightLoader::LoadLinearAttnWeight(
+Status Qwen35WeightLoader::LoadLinearAttnWeight(
     const std::string& weight_name, const Tensor& weight_tensor,
     std::unordered_map<std::string, Tensor>& device_model_weights, int dev_rank) {
-  auto qwen_cfg = std::dynamic_pointer_cast<Qwen3_5Config>(model_config_);
+  auto qwen_cfg = std::dynamic_pointer_cast<Qwen35Config>(model_config_);
   const int num_kh = static_cast<int>(qwen_cfg ? qwen_cfg->linear_num_key_heads : 16);
   const int num_vh = static_cast<int>(qwen_cfg ? qwen_cfg->linear_num_value_heads : 48);
   const int hk = static_cast<int>(qwen_cfg ? qwen_cfg->linear_key_head_dim : 128);
@@ -287,7 +296,7 @@ Status Qwen3_5WeightLoader::LoadLinearAttnWeight(
   return Status();
 }
 
-Status Qwen3_5WeightLoader::CastGdnFp32ParamsAndTargetDtype(
+Status Qwen35WeightLoader::CastGdnFp32ParamsAndTargetDtype(
     std::unordered_map<std::string, Tensor>& dev_weights_map, int dev_rank, DataType target_dtype) {
   for (auto& [name, dev_tensor] : dev_weights_map) {
     if (!(dev_tensor.dtype == DataType::TYPE_FP16 || dev_tensor.dtype == DataType::TYPE_BF16 ||
@@ -314,7 +323,7 @@ Status Qwen3_5WeightLoader::CastGdnFp32ParamsAndTargetDtype(
   return Status();
 }
 
-Status Qwen3_5WeightLoader::BindFp8WeightScales(std::unordered_map<std::string, Tensor>& weights) {
+Status Qwen35WeightLoader::BindFp8WeightScales(std::unordered_map<std::string, Tensor>& weights) {
   for (auto& [name, tensor] : weights) {
     if (tensor.dtype != DataType::TYPE_FP8_E4M3) continue;
     auto scale_it = weights.find(name + "_scale_inv");
@@ -327,7 +336,7 @@ Status Qwen3_5WeightLoader::BindFp8WeightScales(std::unordered_map<std::string, 
   return Status();
 }
 
-bool Qwen3_5WeightLoader::RegisterFaLayerNormAlias(
+bool Qwen35WeightLoader::RegisterFaLayerNormAlias(
     const std::string& canonical_name, std::unordered_map<std::string, Tensor>& device_model_weights) {
   if (CheckWeightNameMatched(canonical_name, {".self_attn.q_norm", ".self_attn.k_norm"},
                              MatchMode::PartialMatch)) {
@@ -406,9 +415,9 @@ static Status PostProcessFaLayerFp8(std::unordered_map<std::string, Tensor>& wei
 #endif
 }
 
-Status Qwen3_5WeightLoader::PostProcessFaLayer(std::unordered_map<std::string, Tensor>& dev_weights_map,
+Status Qwen35WeightLoader::PostProcessFaLayer(std::unordered_map<std::string, Tensor>& dev_weights_map,
                                                int layer_idx, int dev_rank) {
-  auto qwen3_5_config = std::dynamic_pointer_cast<Qwen3_5Config>(model_config_);
+  auto qwen3_5_config = std::dynamic_pointer_cast<Qwen35Config>(model_config_);
   const size_t size_per_head = qwen3_5_config ? qwen3_5_config->size_per_head : 256;
   const std::string q_key = fmt::format("model.layers.{}.self_attn.q_proj.weight", layer_idx);
   auto q_it = dev_weights_map.find(q_key);
@@ -486,7 +495,7 @@ Status Qwen3_5WeightLoader::PostProcessFaLayer(std::unordered_map<std::string, T
   return Status();
 }
 
-Status Qwen3_5WeightLoader::PostProcessSharedExpert(std::unordered_map<std::string, Tensor>& dev_weights_map,
+Status Qwen35WeightLoader::PostProcessSharedExpert(std::unordered_map<std::string, Tensor>& dev_weights_map,
                                                     int layer_idx, int dev_rank) {
   const std::string g_key = fmt::format("model.layers.{}.mlp.shared_expert.gate_proj.weight", layer_idx);
   const std::string u_key = fmt::format("model.layers.{}.mlp.shared_expert.up_proj.weight", layer_idx);
@@ -509,7 +518,7 @@ Status Qwen3_5WeightLoader::PostProcessSharedExpert(std::unordered_map<std::stri
   return Status();
 }
 
-Status Qwen3_5WeightLoader::PostProcessInProjBA(std::unordered_map<std::string, Tensor>& dev_weights_map,
+Status Qwen35WeightLoader::PostProcessInProjBA(std::unordered_map<std::string, Tensor>& dev_weights_map,
                                                 int layer_idx, int dev_rank) {
   const std::string b_key = fmt::format("model.layers.{}.linear_attn.in_proj_b.weight", layer_idx);
   const std::string a_key = fmt::format("model.layers.{}.linear_attn.in_proj_a.weight", layer_idx);
@@ -532,7 +541,7 @@ Status Qwen3_5WeightLoader::PostProcessInProjBA(std::unordered_map<std::string, 
   return Status();
 }
 
-Status Qwen3_5WeightLoader::ProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights,
+Status Qwen35WeightLoader::ProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights,
                                                 int dev_rank,
                                                 std::unordered_map<std::string, Tensor>& device_model_weights,
                                                 std::unordered_map<std::string, Tensor>& left_host_weights) {
@@ -567,9 +576,9 @@ Status Qwen3_5WeightLoader::ProcessModelWeights(const std::unordered_map<std::st
   return Status();
 }
 
-Status Qwen3_5WeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
+Status Qwen35WeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
                                                     int dev_rank) {
-  auto qwen3_5_config = std::dynamic_pointer_cast<Qwen3_5Config>(model_config_);
+  auto qwen3_5_config = std::dynamic_pointer_cast<Qwen35Config>(model_config_);
 
   // 转成 weight_data_type，避免磁盘 FP32 权重显存翻倍且 dtype 不匹配。
   STATUS_CHECK_RETURN(CastGdnFp32ParamsAndTargetDtype(dev_weights_map, dev_rank,

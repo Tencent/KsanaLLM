@@ -7,14 +7,14 @@
 
 namespace ksana_llm {
 
-Status Qwen3_5MoeConfigParser::ParseModelConfig(const nlohmann::json& config_json,
+Status Qwen35MoeConfigParser::ParseModelConfig(const nlohmann::json& config_json,
                                                 const ParallelismBasicConfig& parallel_basic_config,
                                                 const std::string& model_dir,
                                                 std::shared_ptr<BaseModelConfig>& model_config) {
-  // 基类解析 GDN/FA 主干（CreateConfig 已产出 Qwen3_5MoeConfig，直接填充）。
+  // 基类解析 GDN/FA 主干（CreateConfig 已产出 Qwen35MoeConfig，直接填充）。
   STATUS_CHECK_RETURN(
-      Qwen3_5ConfigParser::ParseModelConfig(config_json, parallel_basic_config, model_dir, model_config));
-  auto moe_cfg = std::dynamic_pointer_cast<Qwen3_5MoeConfig>(model_config);
+      Qwen35ConfigParser::ParseModelConfig(config_json, parallel_basic_config, model_dir, model_config));
+  auto moe_cfg = std::dynamic_pointer_cast<Qwen35MoeConfig>(model_config);
 
   // Bind the MoE sub-config pointer before parsing MoE-specific fields below.
   moe_cfg->moe = &moe_cfg->moe_config;

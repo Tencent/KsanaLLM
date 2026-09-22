@@ -82,11 +82,11 @@ Status ModelConfigParserFactory::CreateModelConfigParser(ModelArchitecture model
       break;
     }
     case ModelArchitecture::ARCH_QWEN3_5: {
-      model_config_parser = std::make_shared<Qwen3_5ConfigParser>();
+      model_config_parser = std::make_shared<Qwen35ConfigParser>();
       break;
     }
     case ModelArchitecture::ARCH_QWEN3_5_MOE: {
-      model_config_parser = std::make_shared<Qwen3_5MoeConfigParser>();
+      model_config_parser = std::make_shared<Qwen35MoeConfigParser>();
       break;
     }
     case ModelArchitecture::ARCH_MIXTRAL: {

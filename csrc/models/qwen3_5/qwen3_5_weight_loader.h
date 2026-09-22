@@ -133,9 +133,9 @@ inline void AddOneToRmsNormWeightInPlace(const Tensor& w) {
 
 // Qwen3.5/3.6 weight loader：混合布局（linear_attn.* + self_attn.*），
 // 按 TP 分裂加载；跳过 visual 权重。
-class Qwen3_5WeightLoader : public BaseModelWeightLoader {
+class Qwen35WeightLoader : public BaseModelWeightLoader {
  public:
-  Qwen3_5WeightLoader(std::shared_ptr<BaseModelConfig> model_config, std::shared_ptr<Environment> env,
+  Qwen35WeightLoader(std::shared_ptr<BaseModelConfig> model_config, std::shared_ptr<Environment> env,
                       std::shared_ptr<Context> context);
 
   Status FilterWeightNames(std::vector<std::string>& weight_names) override;

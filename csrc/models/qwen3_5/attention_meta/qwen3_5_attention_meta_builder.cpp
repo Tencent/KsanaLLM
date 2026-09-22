@@ -7,21 +7,26 @@
 #include <algorithm>
 
 #include "device/device_utils.h"
-#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "kernels/nvidia/gdn_kernel_wrapper.h"
+#include "models/qwen3_5/attention_meta/qwen3_5_compressor_slot_resource.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/ret_code.h"
 
 namespace ksana_llm {
 
-void Qwen3_5FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, SharedAttentionMeta& shared_meta,
+void Qwen35FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, SharedAttentionMeta& shared_meta,
                                              size_t dp_total_prefix_len) {
   // 标准 flash 构建（FA 层 meta：rotary / kv-cache / block_table）。
   StandardFlashAttentionMetaBuilder::Build(meta, shared_meta, dp_total_prefix_len);
 
-  auto& qwen3_5_meta = static_cast<Qwen3_5FlashAttentionMeta&>(meta);
-  auto& qwen3_5_shared = static_cast<Qwen3_5SharedAttentionMeta&>(shared_meta);
+  auto& qwen3_5_meta = static_cast<Qwen35FlashAttentionMeta&>(meta);
+  auto& qwen3_5_shared = static_cast<Qwen35SharedAttentionMeta&>(shared_meta);
+  // kNextN 草稿步只跑 nextn 层、不读 GDN 元数据：整体跳过（否则草稿请求 kv_cached=0
+  // 会被判成 fresh prefill，清掉主请求刚写好的 conv 行）。paged 侧不 gate。
+  if (qwen3_5_shared.run_mode == RunMode::kNextN) {
+    return;
+  }
   PrepareGdnPrefillMeta(qwen3_5_meta, qwen3_5_shared);
 #ifdef ENABLE_CUDA
   if (qwen3_5_meta.HasPrefill()) {
@@ -41,21 +46,77 @@ static void ResetFreshGdnSlot(const GdnBlockLayout& layout, const Tensor& state_
   }
 }
 
-void Qwen3_5FlashAttentionMetaBuilder::PrepareGdnPrefillMeta(Qwen3_5FlashAttentionMeta& meta,
-                                                             Qwen3_5SharedAttentionMeta& shared) {
+namespace {
+// FA 全局块号 → 快照池 mem block id（取 SWA 窗口绑定表）；不在窗口返回 -1。
+int32_t LookupSwaMemId(const ForwardRequest& req, size_t fa_block) {
+  const auto& offs = req.swa_kv_cache_block_idx_offsets;
+  const auto& blks = req.swa_kv_cache_blocks;
+  const size_t n = std::min(offs.size(), blks.size());
+  for (size_t i = 0; i < n; ++i) {
+    if (offs[i] == fa_block) return static_cast<int32_t>(blks[i]);
+  }
+  return -1;
+}
+
+// 快照任务表填充（flash/paged 两个 builder 共用）。恢复：首个 forward 且 skip>0（prefix cache 命中首轮）。
+// 发布：位置 ≡ 0 mod 64 才发布，目标槽 = pos/64-1 绑定的快照槽；非 MTP/prefill 只物化末态一行
+// （位置 = end_state_pos、源行 0），MTP decode 物化 T=1+mtp 行（行 j 位置 = skip+1+j、源行 j）。
+// content-fixed 章由 prefix_cache_manager 按提交长度盖（见 UpdateRequestTokens）。
+void FillGdnSnapshotTasks(Qwen35SharedAttentionMeta& shared, const ForwardRequest& req, int32_t slot,
+                          size_t end_state_pos, int mtp_decode_rows, bool publish_enabled) {
+  if (shared.snapshot_layout == nullptr) return;
+  if (req.swa_block_base_addr != nullptr) shared.swa_snapshot_base = req.swa_block_base_addr;
+  const size_t skip = req.GetSkipTokenNum();
+  // 首个 forward 询问一次即消费；先取再看 skip，避免短路漏掉这一次。
+  if (shared.slot_resource->TakeFirstForward(req.req_id) && skip > 0) {
+    const int32_t mem = LookupSwaMemId(req, skip / kGdnChunkSize - 1);
+    if (mem >= 0 && slot > 0) {
+      shared.snapshot_restore_tasks.push_back({slot, mem, /*src_row=*/0});
+    }
+  }
+  if (!publish_enabled) return;  // prefix cache 关：池仍注册给 FA 层 KV 用，但没有消费者
+
+  if (mtp_decode_rows > 0) {
+    for (int j = 0; j < mtp_decode_rows; ++j) {
+      const size_t pos = skip + 1 + static_cast<size_t>(j);
+      if (pos % kGdnChunkSize != 0) continue;
+      const int32_t mem = LookupSwaMemId(req, pos / kGdnChunkSize - 1);
+      if (mem >= 0 && slot > 0) {
+        shared.snapshot_publish_tasks.push_back({slot, mem, /*src_row=*/j});
+      }
+    }
+    return;
+  }
+  if (end_state_pos > 0 && end_state_pos % kGdnChunkSize == 0) {
+    const int32_t mem = LookupSwaMemId(req, end_state_pos / kGdnChunkSize - 1);
+    if (mem >= 0 && slot > 0) {
+      shared.snapshot_publish_tasks.push_back({slot, mem, /*src_row=*/0});
+    }
+  }
+}
+}  // namespace
+
+void Qwen35FlashAttentionMetaBuilder::PrepareGdnPrefillMeta(Qwen35FlashAttentionMeta& meta,
+                                                             Qwen35SharedAttentionMeta& shared) {
   GdnBlockLayout* block_layout = shared.block_layout;
   KLLM_CHECK_WITH_INFO(shared.state_buffer.GetPtr<void>() != nullptr,
-                       "Qwen3_5SharedAttentionMeta::state_buffer not allocated (meta InitGdnStatePool).");
+                       "Qwen35SharedAttentionMeta::state_buffer not allocated (meta InitGdnStatePool).");
 
   // prefill slot 由 slot_resource 按 req_id 分配（+1 跳过 slot 0 = NULL 哨兵）。
   // prefill 在前、decode 在后，与 hidden 布局一致。
-  // 清零契约：无 restore（不接 mamba prefix cache），恒清零从头重算 state。
+  // 清零契约：skip>0（prefix cache 命中 / chunk 续）不清——working 槽已有有效 state，has_initial=1
+  // 让 chunk kernel 从断点续算；skip==0（fresh）清零从头重算。
   // decode 永不清零（状态每步累积）——decode 侧在 paged builder。
   std::vector<uint8_t> host_needs_clear;
   for (const auto* req : meta.dp_reqs) {
     if (req == nullptr) continue;
-    meta.host_slots.push_back(static_cast<int32_t>(shared.slot_resource->Get(req->req_id)) + 1);
-    host_needs_clear.push_back(1);
+    const int32_t slot = static_cast<int32_t>(shared.slot_resource->Get(req->req_id)) + 1;
+    const size_t skip = req->GetSkipTokenNum();
+    meta.host_slots.push_back(slot);
+    host_needs_clear.push_back(skip > 0 ? 0 : 1);
+    // 快照任务表：prefill 只物化末态一行（判定见 FillGdnSnapshotTasks）。
+    FillGdnSnapshotTasks(shared, *req, slot, /*end_state_pos=*/skip + req->GetInputIdsLength(), /*mtp_decode_rows=*/0,
+                         /*publish_enabled=*/config_.runtime_config.linear_attn_snapshot_enabled);
     meta.host_cu_seqlens.push_back(meta.host_cu_seqlens.back() +
                                    static_cast<int32_t>(req->GetInputIdsLength()));
     ++meta.prefill_request_count;
@@ -123,8 +184,8 @@ void Qwen3_5FlashAttentionMetaBuilder::PrepareGdnPrefillMeta(Qwen3_5FlashAttenti
 }
 
 #ifdef ENABLE_CUDA
-void Qwen3_5FlashAttentionMetaBuilder::PreparePrefillKernelMeta(Qwen3_5FlashAttentionMeta& meta,
-                                                                Qwen3_5SharedAttentionMeta& shared) {
+void Qwen35FlashAttentionMetaBuilder::PreparePrefillKernelMeta(Qwen35FlashAttentionMeta& meta,
+                                                                Qwen35SharedAttentionMeta& shared) {
   GdnBlockLayout* block_layout = shared.block_layout;
   const int num_seqs = meta.prefill_request_count;
   const int num_tokens = meta.prefill_token_count;
@@ -221,16 +282,16 @@ void Qwen3_5FlashAttentionMetaBuilder::PreparePrefillKernelMeta(Qwen3_5FlashAtte
 
 // ── Paged builder（decode 侧）─────────────────────────────────────────────
 
-void Qwen3_5PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, SharedAttentionMeta& shared_meta) {
+void Qwen35PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, SharedAttentionMeta& shared_meta) {
   StandardPagedAttentionMetaBuilder::Build(meta, shared_meta);
-  PrepareGdnDecodeMeta(meta, static_cast<Qwen3_5SharedAttentionMeta&>(shared_meta));
+  PrepareGdnDecodeMeta(meta, static_cast<Qwen35SharedAttentionMeta&>(shared_meta));
 }
 
-void Qwen3_5PagedAttentionMetaBuilder::PrepareGdnDecodeMeta(PagedAttentionMeta& meta,
-                                                            Qwen3_5SharedAttentionMeta& shared) {
+void Qwen35PagedAttentionMetaBuilder::PrepareGdnDecodeMeta(PagedAttentionMeta& meta,
+                                                            Qwen35SharedAttentionMeta& shared) {
   GdnBlockLayout* block_layout = shared.block_layout;
   KLLM_CHECK_WITH_INFO(shared.state_buffer.GetPtr<void>() != nullptr,
-                       "Qwen3_5SharedAttentionMeta::state_buffer not allocated (meta InitGdnStatePool).");
+                       "Qwen35SharedAttentionMeta::state_buffer not allocated (meta InitGdnStatePool).");
 
   auto stream = config_.context->device->GetPrimaryComputeStream();
   // slot_indices = [prefill np | decode nd]，本 bucket 从 (np + d0) 追加。
@@ -242,7 +303,15 @@ void Qwen3_5PagedAttentionMetaBuilder::PrepareGdnDecodeMeta(PagedAttentionMeta& 
   slots_host.reserve(bs);
   for (const auto* req : meta.dp_reqs) {
     if (req == nullptr) continue;
-    slots_host.push_back(static_cast<int32_t>(shared.slot_resource->Get(req->req_id)) + 1);
+    const int32_t slot = static_cast<int32_t>(shared.slot_resource->Get(req->req_id)) + 1;
+    slots_host.push_back(slot);
+    // 快照任务表：decode 段逐 token 物化版本行（判定见 FillGdnSnapshotTasks）。
+    const int versions = block_layout->StateVersionNum();
+    FillGdnSnapshotTasks(shared, *req, slot,
+                         /*end_state_pos=*/static_cast<size_t>(std::max(req->kv_cached_token_num, 0)) +
+                             req->GetInputIdsLength(),
+                         /*mtp_decode_rows=*/versions > 1 ? static_cast<int>(req->GetInputIdsLength()) : 0,
+                         /*publish_enabled=*/config_.runtime_config.linear_attn_snapshot_enabled);
     ++shared.decode_request_count;
   }
 
@@ -267,7 +336,7 @@ void Qwen3_5PagedAttentionMetaBuilder::PrepareGdnDecodeMeta(PagedAttentionMeta& 
   // decode 永不清零（状态每步累积）；spec 行按 bucket 追加，前缀和跨 bucket 拼接。
   if (shared.spec_capacity > 0 && !slots_host.empty()) {
     const int num_slots = static_cast<int>(block_layout->GetNumSlots());
-    // 列数 = 1+mtp（Qwen3_5SharedAttentionMeta::Init 按 mtp_step_num 分配；
+    // 列数 = 1+mtp（Qwen35SharedAttentionMeta::Init 按 mtp_step_num 分配；
     // 行 flat 索引 = step*num_slots + slot，per-layer 连续布局）。
     const size_t spec_cols = shared.rec_state_indices_buf.shape[1];
     std::vector<int32_t> num_accepted_host;

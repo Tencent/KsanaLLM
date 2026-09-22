@@ -39,7 +39,7 @@ using namespace ksana_llm;
 #ifdef ENABLE_CUDA
 
 // Shared fixture: TP1 + single-layer pipeline, no config file needed.
-class Qwen3_5LoaderTestBase : public testing::Test {
+class Qwen35LoaderTestBase : public testing::Test {
  protected:
   void SetUpBase() {
     InitLoguru();
@@ -99,12 +99,12 @@ class Qwen3_5LoaderTestBase : public testing::Test {
 // Dense block-FP8: FA q/gate deinterleave, QKV/scale concat and scale binding.
 // Requires CUDA but no FP8 tensor-core support (sm86 CI runs it).
 // ---------------------------------------------------------------------------
-class Qwen3_5DenseFp8LoaderTest : public Qwen3_5LoaderTestBase {
+class Qwen35DenseFp8LoaderTest : public Qwen35LoaderTestBase {
  protected:
   void SetUp() override {
     SetUpBase();
 
-    auto cfg = std::make_shared<Qwen3_5Config>();
+    auto cfg = std::make_shared<Qwen35Config>();
     cfg->num_layer = 1;
     cfg->hidden_units = kHidden;
     cfg->size_per_head = kHeadDim;
@@ -117,7 +117,7 @@ class Qwen3_5DenseFp8LoaderTest : public Qwen3_5LoaderTestBase {
     cfg->quant_config.weight_block_size = {kBlock, kBlock};
     model_config_ = cfg;
 
-    loader_ = std::make_shared<Qwen3_5WeightLoader>(model_config_, env_, context_);
+    loader_ = std::make_shared<Qwen35WeightLoader>(model_config_, env_, context_);
   }
 
   void TearDown() override { TearDownBase(); }
@@ -160,10 +160,10 @@ class Qwen3_5DenseFp8LoaderTest : public Qwen3_5LoaderTestBase {
   static constexpr size_t kBlock = 128;
 
   std::shared_ptr<BaseModelConfig> model_config_{nullptr};
-  std::shared_ptr<Qwen3_5WeightLoader> loader_{nullptr};
+  std::shared_ptr<Qwen35WeightLoader> loader_{nullptr};
 };
 
-TEST_F(Qwen3_5DenseFp8LoaderTest, PostProcessFaLayerFp8) {
+TEST_F(Qwen35DenseFp8LoaderTest, PostProcessFaLayerFp8) {
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
   AddFaHostWeights(host_weights);
@@ -218,12 +218,12 @@ TEST_F(Qwen3_5DenseFp8LoaderTest, PostProcessFaLayerFp8) {
 // bound by pointer. Order contract: gate rows before up rows (both weight
 // and scale), matching the [gate|up] fused-GEMM layout.
 // ---------------------------------------------------------------------------
-class Qwen3_5MoeExpertsFp8LoaderTest : public Qwen3_5LoaderTestBase {
+class Qwen35MoeExpertsFp8LoaderTest : public Qwen35LoaderTestBase {
  protected:
   void SetUp() override {
     SetUpBase();
 
-    auto cfg = std::make_shared<Qwen3_5MoeConfig>();
+    auto cfg = std::make_shared<Qwen35MoeConfig>();
     cfg->num_layer = 1;
     cfg->hidden_units = kHidden;
     cfg->moe_config.num_experts = kExperts;
@@ -239,7 +239,7 @@ class Qwen3_5MoeExpertsFp8LoaderTest : public Qwen3_5LoaderTestBase {
     cfg->quant_config.weight_block_size = {kBlock, kBlock};
     model_config_ = cfg;
 
-    loader_ = std::make_shared<Qwen3_5MoeWeightLoader>(model_config_, env_, context_);
+    loader_ = std::make_shared<Qwen35MoeWeightLoader>(model_config_, env_, context_);
   }
 
   void TearDown() override { TearDownBase(); }
@@ -290,10 +290,10 @@ class Qwen3_5MoeExpertsFp8LoaderTest : public Qwen3_5LoaderTestBase {
   static constexpr size_t kBlock = 128;
 
   std::shared_ptr<BaseModelConfig> model_config_{nullptr};
-  std::shared_ptr<Qwen3_5MoeWeightLoader> loader_{nullptr};
+  std::shared_ptr<Qwen35MoeWeightLoader> loader_{nullptr};
 };
 
-TEST_F(Qwen3_5MoeExpertsFp8LoaderTest, ProcessExpertsProjFp8) {
+TEST_F(Qwen35MoeExpertsFp8LoaderTest, ProcessExpertsProjFp8) {
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
   AddExpertHostWeights(host_weights);
@@ -364,12 +364,12 @@ TEST_F(Qwen3_5MoeExpertsFp8LoaderTest, ProcessExpertsProjFp8) {
 // Dense BF16 GDN path: linear_attn.* TP dispatch, norm +1 shift, A_log/dt_bias
 // FP32 forcing, in_proj b+a merge, FA q_norm/k_norm alias registration.
 // ---------------------------------------------------------------------------
-class Qwen3_5DenseGdnLoaderTest : public Qwen3_5LoaderTestBase {
+class Qwen35DenseGdnLoaderTest : public Qwen35LoaderTestBase {
  protected:
   void SetUp() override {
     SetUpBase();
 
-    auto cfg = std::make_shared<Qwen3_5Config>();
+    auto cfg = std::make_shared<Qwen35Config>();
     cfg->num_layer = 1;
     cfg->hidden_units = kHidden;
     cfg->head_num = 4;
@@ -382,7 +382,7 @@ class Qwen3_5DenseGdnLoaderTest : public Qwen3_5LoaderTestBase {
     cfg->weight_data_type = DataType::TYPE_BF16;
     model_config_ = cfg;
 
-    loader_ = std::make_shared<Qwen3_5WeightLoader>(model_config_, env_, context_);
+    loader_ = std::make_shared<Qwen35WeightLoader>(model_config_, env_, context_);
   }
 
   void TearDown() override { TearDownBase(); }
@@ -430,10 +430,10 @@ class Qwen3_5DenseGdnLoaderTest : public Qwen3_5LoaderTestBase {
   static constexpr size_t kHidden = 256;
 
   std::shared_ptr<BaseModelConfig> model_config_{nullptr};
-  std::shared_ptr<Qwen3_5WeightLoader> loader_{nullptr};
+  std::shared_ptr<Qwen35WeightLoader> loader_{nullptr};
 };
 
-TEST_F(Qwen3_5DenseGdnLoaderTest, GdnWeightsShiftAndAlias) {
+TEST_F(Qwen35DenseGdnLoaderTest, GdnWeightsShiftAndAlias) {
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
   AddGdnHostWeights(host_weights);
@@ -485,7 +485,7 @@ TEST_F(Qwen3_5DenseGdnLoaderTest, GdnWeightsShiftAndAlias) {
 
 // AddOneToRmsNormWeightInPlace 的 FP32/FP16 分支：拷贝 +1 上卡后
 // CastGdnFp32ParamsAndTargetDtype 转回 weight_data_type（BF16）。
-TEST_F(Qwen3_5DenseGdnLoaderTest, NormShiftFp32AndFp16Branches) {
+TEST_F(Qwen35DenseGdnLoaderTest, NormShiftFp32AndFp16Branches) {
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
   host_weights["model.layers.0.input_layernorm.weight"] = HostScalarTensor(DataType::TYPE_FP32, {kHidden}, 1.5f);
@@ -503,18 +503,18 @@ TEST_F(Qwen3_5DenseGdnLoaderTest, NormShiftFp32AndFp16Branches) {
 // Key remapping: language_model.* prefix strip, mtp.layers.0.* -> layer
 // num_layer remap, tied lm_head materialization, mtp.fc transpose.
 // ---------------------------------------------------------------------------
-class Qwen3_5RemapTest : public Qwen3_5LoaderTestBase {
+class Qwen35RemapTest : public Qwen35LoaderTestBase {
  protected:
   void SetUp() override {
     SetUpBase();
 
-    auto cfg = std::make_shared<Qwen3_5Config>();
+    auto cfg = std::make_shared<Qwen35Config>();
     cfg->num_layer = 2;
     cfg->hidden_units = kHidden;
     cfg->tie_word_embeddings = true;
     cfg->weight_data_type = DataType::TYPE_BF16;
     model_config_ = cfg;
-    loader_ = std::make_shared<Qwen3_5WeightLoader>(model_config_, env_, context_);
+    loader_ = std::make_shared<Qwen35WeightLoader>(model_config_, env_, context_);
   }
 
   void TearDown() override { TearDownBase(); }
@@ -522,10 +522,10 @@ class Qwen3_5RemapTest : public Qwen3_5LoaderTestBase {
   static constexpr size_t kHidden = 256;
 
   std::shared_ptr<BaseModelConfig> model_config_{nullptr};
-  std::shared_ptr<Qwen3_5WeightLoader> loader_{nullptr};
+  std::shared_ptr<Qwen35WeightLoader> loader_{nullptr};
 };
 
-TEST_F(Qwen3_5RemapTest, LanguageModelStripMtpRemapAndTiedLmHead) {
+TEST_F(Qwen35RemapTest, LanguageModelStripMtpRemapAndTiedLmHead) {
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
   host_weights["model.language_model.embed_tokens.weight"] = HostBf16({16, kHidden}, 0.125f);
@@ -577,13 +577,13 @@ TEST_F(Qwen3_5RemapTest, LanguageModelStripMtpRemapAndTiedLmHead) {
 // TP>1 GDN in_proj_qkv: Q/K/V row-block re-slicing into [kl*2+vl] merged rows
 // for the local rank, and the kg/vg % tp divisibility guard.
 // ---------------------------------------------------------------------------
-class Qwen3_5TpSplitTest : public Qwen3_5LoaderTestBase {
+class Qwen35TpSplitTest : public Qwen35LoaderTestBase {
  protected:
   void SetUp() override {
     SetUpBase();
     SetTp(2);
 
-    auto cfg = std::make_shared<Qwen3_5Config>();
+    auto cfg = std::make_shared<Qwen35Config>();
     cfg->num_layer = 1;
     cfg->hidden_units = kHidden;
     cfg->linear_num_key_heads = kNumKh;
@@ -593,7 +593,7 @@ class Qwen3_5TpSplitTest : public Qwen3_5LoaderTestBase {
     cfg->linear_conv_kernel_dim = 4;
     cfg->weight_data_type = DataType::TYPE_BF16;
     model_config_ = cfg;
-    loader_ = std::make_shared<Qwen3_5WeightLoader>(model_config_, env_, context_);
+    loader_ = std::make_shared<Qwen35WeightLoader>(model_config_, env_, context_);
   }
 
   void TearDown() override { TearDownBase(); }
@@ -633,10 +633,10 @@ class Qwen3_5TpSplitTest : public Qwen3_5LoaderTestBase {
   static constexpr size_t kHidden = 256;
 
   std::shared_ptr<BaseModelConfig> model_config_{nullptr};
-  std::shared_ptr<Qwen3_5WeightLoader> loader_{nullptr};
+  std::shared_ptr<Qwen35WeightLoader> loader_{nullptr};
 };
 
-TEST_F(Qwen3_5TpSplitTest, InProjQkvTp2MergedRowBlocks) {
+TEST_F(Qwen35TpSplitTest, InProjQkvTp2MergedRowBlocks) {
   // conv_dim = 2*2*128 + 4*128 = 768; kg = num_kh*hk = 256, vg = 512.
   // Rank 1 (rank_off=1) keeps Q rows [128, 256), K rows [384, 512),
   // V rows [768, 1024) (2kg + rank_off*vl = 512 + 256), merged as [Q|K|V]
@@ -657,10 +657,10 @@ TEST_F(Qwen3_5TpSplitTest, InProjQkvTp2MergedRowBlocks) {
   EXPECT_FLOAT_EQ(ReadBf16(merged, (kl * 2) * kHidden), 768.0f);  // V seg: host rows [768, 1024)
 }
 
-TEST_F(Qwen3_5TpSplitTest, KgNotDivisibleByTpThrows) {
+TEST_F(Qwen35TpSplitTest, KgNotDivisibleByTpThrows) {
   // tp=3 with a single key head: kg = 1*128 = 128, 128 % 3 != 0.
   SetTp(3);
-  auto cfg = std::make_shared<Qwen3_5Config>();
+  auto cfg = std::make_shared<Qwen35Config>();
   cfg->num_layer = 1;
   cfg->hidden_units = kHidden;
   cfg->linear_num_key_heads = 1;
@@ -669,7 +669,7 @@ TEST_F(Qwen3_5TpSplitTest, KgNotDivisibleByTpThrows) {
   cfg->linear_value_head_dim = kHeadV;
   cfg->linear_conv_kernel_dim = 4;
   cfg->weight_data_type = DataType::TYPE_BF16;
-  auto loader3 = std::make_shared<Qwen3_5WeightLoader>(cfg, env_, context_);
+  auto loader3 = std::make_shared<Qwen35WeightLoader>(cfg, env_, context_);
 
   const size_t conv_dim = 2 * 1 * kHeadK + kNumVh * kHeadV;  // 768
   std::unordered_map<std::string, Tensor> host_weights;
@@ -680,19 +680,19 @@ TEST_F(Qwen3_5TpSplitTest, KgNotDivisibleByTpThrows) {
 }
 
 // Dense MLP：gate+up 合并转置为 gate_up_proj，down 转置，FP32->目标 dtype（scale 保持 FP32）。
-class Qwen3_5MlpMergeTest : public Qwen3_5LoaderTestBase {
+class Qwen35MlpMergeTest : public Qwen35LoaderTestBase {
  protected:
   void SetUp() override {
     SetUpBase();
 
-    auto cfg = std::make_shared<Qwen3_5Config>();
+    auto cfg = std::make_shared<Qwen35Config>();
     cfg->num_layer = 1;
     cfg->hidden_units = kHidden;
     cfg->head_num = 4;
     cfg->size_per_head = 128;
     cfg->weight_data_type = DataType::TYPE_FP16;  // FP32 disk weights cast down
     model_config_ = cfg;
-    loader_ = std::make_shared<Qwen3_5WeightLoader>(model_config_, env_, context_);
+    loader_ = std::make_shared<Qwen35WeightLoader>(model_config_, env_, context_);
   }
 
   void TearDown() override { TearDownBase(); }
@@ -707,10 +707,10 @@ class Qwen3_5MlpMergeTest : public Qwen3_5LoaderTestBase {
   static constexpr size_t kInter = 512;
 
   std::shared_ptr<BaseModelConfig> model_config_{nullptr};
-  std::shared_ptr<Qwen3_5WeightLoader> loader_{nullptr};
+  std::shared_ptr<Qwen35WeightLoader> loader_{nullptr};
 };
 
-TEST_F(Qwen3_5MlpMergeTest, GateUpMergedTransposedAndCast) {
+TEST_F(Qwen35MlpMergeTest, GateUpMergedTransposedAndCast) {
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
   host_weights["model.layers.0.mlp.gate_proj.weight"] = HostF32({kInter, kHidden}, 0.25f);
@@ -745,12 +745,12 @@ TEST_F(Qwen3_5MlpMergeTest, GateUpMergedTransposedAndCast) {
 }
 
 // FP8 GDN：in_proj b+a 合并并携带合并后 FP32 scale；FP8 权重跳过 gate_up 合并。
-class Qwen3_5Fp8GdnMergeTest : public Qwen3_5LoaderTestBase {
+class Qwen35Fp8GdnMergeTest : public Qwen35LoaderTestBase {
  protected:
   void SetUp() override {
     SetUpBase();
 
-    auto cfg = std::make_shared<Qwen3_5Config>();
+    auto cfg = std::make_shared<Qwen35Config>();
     cfg->num_layer = 1;
     cfg->hidden_units = kHidden;
     cfg->head_num = 4;
@@ -766,7 +766,7 @@ class Qwen3_5Fp8GdnMergeTest : public Qwen3_5LoaderTestBase {
     cfg->quant_config.is_fp8_blockwise = true;
     cfg->quant_config.weight_block_size = {128, 128};
     model_config_ = cfg;
-    loader_ = std::make_shared<Qwen3_5WeightLoader>(model_config_, env_, context_);
+    loader_ = std::make_shared<Qwen35WeightLoader>(model_config_, env_, context_);
   }
 
   void TearDown() override { TearDownBase(); }
@@ -789,10 +789,10 @@ class Qwen3_5Fp8GdnMergeTest : public Qwen3_5LoaderTestBase {
   static constexpr size_t kScaleCols = 2;  // kHidden / 128
 
   std::shared_ptr<BaseModelConfig> model_config_{nullptr};
-  std::shared_ptr<Qwen3_5WeightLoader> loader_{nullptr};
+  std::shared_ptr<Qwen35WeightLoader> loader_{nullptr};
 };
 
-TEST_F(Qwen3_5Fp8GdnMergeTest, InProjBaScaleMergedAndDenseMlpFp8Skipped) {
+TEST_F(Qwen35Fp8GdnMergeTest, InProjBaScaleMergedAndDenseMlpFp8Skipped) {
   const std::string g = "model.layers.0.linear_attn.";
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
@@ -842,32 +842,32 @@ TEST_F(Qwen3_5Fp8GdnMergeTest, InProjBaScaleMergedAndDenseMlpFp8Skipped) {
 }
 
 // Wiring: weight-loader factory resolves both archs to their concrete loaders.
-class Qwen3_5WeightLoaderFactoryTest : public Qwen3_5LoaderTestBase {
+class Qwen35WeightLoaderFactoryTest : public Qwen35LoaderTestBase {
  protected:
   void SetUp() override {
     SetUpBase();
-    auto cfg = std::make_shared<Qwen3_5Config>();
+    auto cfg = std::make_shared<Qwen35Config>();
     cfg->num_layer = 2;
     model_config_ = cfg;
   }
 
   void TearDown() override { TearDownBase(); }
 
-  std::shared_ptr<Qwen3_5Config> model_config_{nullptr};
+  std::shared_ptr<Qwen35Config> model_config_{nullptr};
 };
 
-TEST_F(Qwen3_5WeightLoaderFactoryTest, ResolvesDenseAndMoe) {
+TEST_F(Qwen35WeightLoaderFactoryTest, ResolvesDenseAndMoe) {
   std::shared_ptr<BaseModelWeightLoader> loader;
   ASSERT_TRUE(ModelWeightLoaderFactory::CreateModelWeightLoader(ModelArchitecture::ARCH_QWEN3_5, model_config_, env_,
                                                                 context_, loader)
                   .OK());
-  EXPECT_NE(std::dynamic_pointer_cast<Qwen3_5WeightLoader>(loader), nullptr);
+  EXPECT_NE(std::dynamic_pointer_cast<Qwen35WeightLoader>(loader), nullptr);
 
-  auto moe_cfg = std::make_shared<Qwen3_5MoeConfig>();
+  auto moe_cfg = std::make_shared<Qwen35MoeConfig>();
   ASSERT_TRUE(ModelWeightLoaderFactory::CreateModelWeightLoader(ModelArchitecture::ARCH_QWEN3_5_MOE, moe_cfg, env_,
                                                                 context_, loader)
                   .OK());
-  EXPECT_NE(std::dynamic_pointer_cast<Qwen3_5MoeWeightLoader>(loader), nullptr);
+  EXPECT_NE(std::dynamic_pointer_cast<Qwen35MoeWeightLoader>(loader), nullptr);
 }
 
 #endif  // ENABLE_CUDA
@@ -875,7 +875,7 @@ TEST_F(Qwen3_5WeightLoaderFactoryTest, ResolvesDenseAndMoe) {
 // ============ CPU-only tests（不依赖 CUDA；昆仑 CI 无 ENABLE_CUDA 也能跑）============
 
 // CPU 基类：纯配置状态（env + GlobalContext），无 device/nccl。
-class Qwen3_5LoaderCpuBase : public testing::Test {
+class Qwen35LoaderCpuBase : public testing::Test {
  protected:
   void SetUp() override {
     InitLoguru();
@@ -905,28 +905,28 @@ class Qwen3_5LoaderCpuBase : public testing::Test {
 
   std::shared_ptr<Environment> env_;
   std::shared_ptr<Context> context_;
-  std::shared_ptr<Qwen3_5WeightLoader> loader_;
+  std::shared_ptr<Qwen35WeightLoader> loader_;
 };
 
 // 暴露基类 protected 的 BindFp8WeightScales 供单测使用。
-class Qwen3_5WeightScaleExpose : public Qwen3_5WeightLoader {
+class Qwen35WeightScaleExpose : public Qwen35WeightLoader {
  public:
-  using Qwen3_5WeightLoader::Qwen3_5WeightLoader;
+  using Qwen35WeightLoader::Qwen35WeightLoader;
   Status BindScales(std::unordered_map<std::string, Tensor>& weights) { return BindFp8WeightScales(weights); }
 };
 
 // BindFp8WeightScales：FP8 权重须有指针绑定的 scale 兄弟项（纯 host map 逻辑）。
-class Qwen3_5WeightScaleTest : public Qwen3_5LoaderCpuBase {
+class Qwen35WeightScaleTest : public Qwen35LoaderCpuBase {
  protected:
   void SetUp() override {
-    Qwen3_5LoaderCpuBase::SetUp();
-    auto cfg = std::make_shared<Qwen3_5Config>();
-    loader_ = std::make_shared<Qwen3_5WeightScaleExpose>(cfg, env_, context_);
+    Qwen35LoaderCpuBase::SetUp();
+    auto cfg = std::make_shared<Qwen35Config>();
+    loader_ = std::make_shared<Qwen35WeightScaleExpose>(cfg, env_, context_);
   }
-  std::shared_ptr<Qwen3_5WeightScaleExpose> loader_;
+  std::shared_ptr<Qwen35WeightScaleExpose> loader_;
 };
 
-TEST_F(Qwen3_5WeightScaleTest, MissingFp8ScaleFails) {
+TEST_F(Qwen35WeightScaleTest, MissingFp8ScaleFails) {
   std::unordered_map<std::string, Tensor> weights;
   weights["model.layers.0.linear_attn.in_proj_qkv.weight"].dtype = DataType::TYPE_FP8_E4M3;
 
@@ -935,7 +935,7 @@ TEST_F(Qwen3_5WeightScaleTest, MissingFp8ScaleFails) {
   EXPECT_EQ(status.GetCode(), RET_MODEL_LOAD_FAILED);
 }
 
-TEST_F(Qwen3_5WeightScaleTest, BindsFp32Scale) {
+TEST_F(Qwen35WeightScaleTest, BindsFp32Scale) {
   std::unordered_map<std::string, Tensor> weights;
   const std::string weight_name = "model.layers.0.linear_attn.in_proj_qkv.weight";
   weights[weight_name].dtype = DataType::TYPE_FP8_E4M3;
@@ -952,18 +952,18 @@ TEST_F(Qwen3_5WeightScaleTest, BindsFp32Scale) {
 // only), distributed master/tail slices, pipeline layer slicing. Pure config
 // logic over env + GlobalContext; no device tensors.
 // ---------------------------------------------------------------------------
-class Qwen3_5FilterWeightNamesTest : public Qwen3_5LoaderCpuBase {
+class Qwen35FilterWeightNamesTest : public Qwen35LoaderCpuBase {
  protected:
   void SetUp() override {
-    Qwen3_5LoaderCpuBase::SetUp();
+    Qwen35LoaderCpuBase::SetUp();
     SetPipeline(1, 0, false, 0, 1);
-    auto cfg = std::make_shared<Qwen3_5Config>();
+    auto cfg = std::make_shared<Qwen35Config>();
     cfg->num_layer = 2;
     model_config_ = cfg;
     Reload();
   }
 
-  void Reload() { loader_ = std::make_shared<Qwen3_5WeightLoader>(model_config_, env_, context_); }
+  void Reload() { loader_ = std::make_shared<Qwen35WeightLoader>(model_config_, env_, context_); }
 
   // One name from every family FilterWeightNames can route.
   std::vector<std::string> AllNames() const {
@@ -981,7 +981,7 @@ class Qwen3_5FilterWeightNamesTest : public Qwen3_5LoaderCpuBase {
   std::shared_ptr<BaseModelConfig> model_config_{nullptr};
 };
 
-TEST_F(Qwen3_5FilterWeightNamesTest, StandaloneKeepsAllExceptVisualAndMtp) {
+TEST_F(Qwen35FilterWeightNamesTest, StandaloneKeepsAllExceptVisualAndMtp) {
   // Default SetUp: world=1, MTP off. visual skipped, mtp dropped, rest kept.
   auto names = AllNames();
   loader_->FilterWeightNames(names);
@@ -990,7 +990,7 @@ TEST_F(Qwen3_5FilterWeightNamesTest, StandaloneKeepsAllExceptVisualAndMtp) {
                                              "model.layers.1.mlp.gate_proj.weight", "lm_head.weight"}));
 }
 
-TEST_F(Qwen3_5FilterWeightNamesTest, MtpKeptOnStandaloneSamplingNode) {
+TEST_F(Qwen35FilterWeightNamesTest, MtpKeptOnStandaloneSamplingNode) {
   // world=1 with MTP on: standalone is always the sampling node, mtp.* kept.
   SetPipeline(1, 0, true, 0, 1);
   Reload();
@@ -1002,7 +1002,7 @@ TEST_F(Qwen3_5FilterWeightNamesTest, MtpKeptOnStandaloneSamplingNode) {
                        "mtp.layers.0.self_attn.q_proj.weight", "mtp.fc.weight", "mtp.norm.weight", "lm_head.weight"}));
 }
 
-TEST_F(Qwen3_5FilterWeightNamesTest, WorkerDropsMasterOnlyWeights) {
+TEST_F(Qwen35FilterWeightNamesTest, WorkerDropsMasterOnlyWeights) {
   // world=2, rank=1 (worker + last worker): embed dropped, lm_head kept.
   SetPipeline(2, 1, false, 0, 1);
   Reload();
@@ -1012,7 +1012,7 @@ TEST_F(Qwen3_5FilterWeightNamesTest, WorkerDropsMasterOnlyWeights) {
                                              "model.layers.1.mlp.gate_proj.weight", "lm_head.weight"}));
 }
 
-TEST_F(Qwen3_5FilterWeightNamesTest, MasterDropsTailWeights) {
+TEST_F(Qwen35FilterWeightNamesTest, MasterDropsTailWeights) {
   // world=2, rank=0 (master, not last worker): lm_head dropped, embed kept.
   SetPipeline(2, 0, false, 0, 1);
   Reload();
@@ -1023,7 +1023,7 @@ TEST_F(Qwen3_5FilterWeightNamesTest, MasterDropsTailWeights) {
                                              "model.layers.1.mlp.gate_proj.weight"}));
 }
 
-TEST_F(Qwen3_5FilterWeightNamesTest, MtpDroppedOnNonSamplingWorker) {
+TEST_F(Qwen35FilterWeightNamesTest, MtpDroppedOnNonSamplingWorker) {
   // world=3, rank=1 (worker but not last): even with MTP on, mtp.* dropped.
   SetPipeline(3, 1, true, 0, 1);
   Reload();
@@ -1033,7 +1033,36 @@ TEST_F(Qwen3_5FilterWeightNamesTest, MtpDroppedOnNonSamplingWorker) {
                                              "model.layers.1.mlp.gate_proj.weight"}));
 }
 
-TEST_F(Qwen3_5FilterWeightNamesTest, LayerSliceDropsOutOfRangeLayers) {
+TEST_F(Qwen35FilterWeightNamesTest, TailWorkerKeepsEmbedWhenTied) {
+  // world=2, rank=1（采样节点）+ tie：embed 必须留，否则 tie 不出 lm_head（首前向会崩）。
+  auto cfg = std::make_shared<Qwen35Config>();
+  cfg->num_layer = 2;
+  cfg->tie_word_embeddings = true;
+  model_config_ = cfg;
+  SetPipeline(2, 1, false, 0, 1);
+  Reload();
+  auto names = AllNames();
+  loader_->FilterWeightNames(names);
+  EXPECT_EQ(names, (std::vector<std::string>{"model.embed_tokens.weight", "model.language_model.embed_tokens.weight",
+                                             "model.layers.0.self_attn.q_proj.weight",
+                                             "model.layers.1.mlp.gate_proj.weight", "lm_head.weight"}));
+}
+
+TEST_F(Qwen35FilterWeightNamesTest, NonTailWorkerDropsEmbedEvenWhenTied) {
+  // world=3, rank=1（worker 但不是尾节点）：tie 与否都删 embed，只有采样节点需要它。
+  auto cfg = std::make_shared<Qwen35Config>();
+  cfg->num_layer = 2;
+  cfg->tie_word_embeddings = true;
+  model_config_ = cfg;
+  SetPipeline(3, 1, false, 0, 1);
+  Reload();
+  auto names = AllNames();
+  loader_->FilterWeightNames(names);
+  EXPECT_EQ(names, (std::vector<std::string>{"model.layers.0.self_attn.q_proj.weight",
+                                             "model.layers.1.mlp.gate_proj.weight"}));
+}
+
+TEST_F(Qwen35FilterWeightNamesTest, LayerSliceDropsOutOfRangeLayers) {
   // Only layer 0 survives the [0, 0] slice; layer 1 dropped, non-layer kept.
   SetPipeline(1, 0, false, 0, 0);
   Reload();
@@ -1044,15 +1073,15 @@ TEST_F(Qwen3_5FilterWeightNamesTest, LayerSliceDropsOutOfRangeLayers) {
 }
 
 // ---------------------------------------------------------------------------
-// MoE FilterWeightNames routing: same config logic over Qwen3_5MoeWeightLoader
+// MoE FilterWeightNames routing: same config logic over Qwen35MoeWeightLoader
 // (构造 + FilterWeightNames 分支，与 dense 版对拍)。
 // ---------------------------------------------------------------------------
-class Qwen3_5MoeFilterWeightNamesTest : public Qwen3_5LoaderCpuBase {
+class Qwen35MoeFilterWeightNamesTest : public Qwen35LoaderCpuBase {
  protected:
   void SetUp() override {
-    Qwen3_5LoaderCpuBase::SetUp();
+    Qwen35LoaderCpuBase::SetUp();
     SetPipeline(1, 0, false, 0, 1);
-    auto cfg = std::make_shared<Qwen3_5MoeConfig>();
+    auto cfg = std::make_shared<Qwen35MoeConfig>();
     cfg->num_layer = 2;
     cfg->moe = &cfg->moe_config;
     cfg->has_shared_experts = true;
@@ -1060,7 +1089,7 @@ class Qwen3_5MoeFilterWeightNamesTest : public Qwen3_5LoaderCpuBase {
     Reload();
   }
 
-  void Reload() { loader_ = std::make_shared<Qwen3_5MoeWeightLoader>(model_config_, env_, context_); }
+  void Reload() { loader_ = std::make_shared<Qwen35MoeWeightLoader>(model_config_, env_, context_); }
 
   std::vector<std::string> AllNames() const {
     return {"model.visual.patch_embed.weight",
@@ -1077,7 +1106,7 @@ class Qwen3_5MoeFilterWeightNamesTest : public Qwen3_5LoaderCpuBase {
   std::shared_ptr<BaseModelConfig> model_config_{nullptr};
 };
 
-TEST_F(Qwen3_5MoeFilterWeightNamesTest, StandaloneKeepsAllExceptVisualAndMtp) {
+TEST_F(Qwen35MoeFilterWeightNamesTest, StandaloneKeepsAllExceptVisualAndMtp) {
   auto names = AllNames();
   loader_->FilterWeightNames(names);
   EXPECT_EQ(names, (std::vector<std::string>{"model.embed_tokens.weight", "model.language_model.embed_tokens.weight",
@@ -1085,7 +1114,7 @@ TEST_F(Qwen3_5MoeFilterWeightNamesTest, StandaloneKeepsAllExceptVisualAndMtp) {
                                              "model.layers.1.mlp.gate_proj.weight", "lm_head.weight"}));
 }
 
-TEST_F(Qwen3_5MoeFilterWeightNamesTest, MtpKeptOnStandaloneSamplingNode) {
+TEST_F(Qwen35MoeFilterWeightNamesTest, MtpKeptOnStandaloneSamplingNode) {
   SetPipeline(1, 0, true, 0, 1);
   Reload();
   auto names = AllNames();
@@ -1096,7 +1125,7 @@ TEST_F(Qwen3_5MoeFilterWeightNamesTest, MtpKeptOnStandaloneSamplingNode) {
                        "mtp.layers.0.self_attn.q_proj.weight", "mtp.fc.weight", "mtp.norm.weight", "lm_head.weight"}));
 }
 
-TEST_F(Qwen3_5MoeFilterWeightNamesTest, LayerSliceDropsOutOfRangeLayers) {
+TEST_F(Qwen35MoeFilterWeightNamesTest, LayerSliceDropsOutOfRangeLayers) {
   // 注：MoE Filter 目前无 dense 版的 master/tail 权重分发（embed/lm_head），
   // 只保留 visual/mtp/层范围三个路由。
   SetPipeline(1, 0, false, 0, 0);
@@ -1108,32 +1137,32 @@ TEST_F(Qwen3_5MoeFilterWeightNamesTest, LayerSliceDropsOutOfRangeLayers) {
 }
 
 // 暴露 protected 字符串工具给 CPU 测试（纯字符串逻辑，不碰 CUDA）。
-class TestableQwen3_5WeightLoader : public Qwen3_5WeightLoader {
+class TestableQwen35WeightLoader : public Qwen35WeightLoader {
  public:
-  using Qwen3_5WeightLoader::Qwen3_5WeightLoader;
-  using Qwen3_5WeightLoader::RegisterFaLayerNormAlias;
-  using Qwen3_5WeightLoader::RemapMtpLayers;
-  using Qwen3_5WeightLoader::StripLanguageModelPrefix;
+  using Qwen35WeightLoader::Qwen35WeightLoader;
+  using Qwen35WeightLoader::RegisterFaLayerNormAlias;
+  using Qwen35WeightLoader::RemapMtpLayers;
+  using Qwen35WeightLoader::StripLanguageModelPrefix;
 };
 
 // 纯 CPU fixture：构造 env/context（无 device/nccl）。
-class Qwen3_5LoaderCpuTest : public Qwen3_5LoaderCpuBase {
+class Qwen35LoaderCpuTest : public Qwen35LoaderCpuBase {
  protected:
   void SetUp() override {
-    Qwen3_5LoaderCpuBase::SetUp();
-    config_ = std::make_shared<Qwen3_5Config>();
+    Qwen35LoaderCpuBase::SetUp();
+    config_ = std::make_shared<Qwen35Config>();
     config_->num_layer = 8;
-    test_loader_ = std::make_shared<TestableQwen3_5WeightLoader>(config_, env_, context_);
-    moe_loader_ = std::make_shared<Qwen3_5MoeWeightLoader>(config_, env_, context_);
+    test_loader_ = std::make_shared<TestableQwen35WeightLoader>(config_, env_, context_);
+    moe_loader_ = std::make_shared<Qwen35MoeWeightLoader>(config_, env_, context_);
   }
 
-  std::shared_ptr<Qwen3_5Config> config_;
-  std::shared_ptr<TestableQwen3_5WeightLoader> test_loader_;
-  std::shared_ptr<Qwen3_5MoeWeightLoader> moe_loader_;
+  std::shared_ptr<Qwen35Config> config_;
+  std::shared_ptr<TestableQwen35WeightLoader> test_loader_;
+  std::shared_ptr<Qwen35MoeWeightLoader> moe_loader_;
 };
 
 // IsNormWeightName 纯字符串路由（norm shift 的判定行）。
-TEST_F(Qwen3_5LoaderCpuTest, IsNormWeightNameRouting) {
+TEST_F(Qwen35LoaderCpuTest, IsNormWeightNameRouting) {
   EXPECT_TRUE(IsNormWeightName("model.layers.0.input_layernorm.weight"));
   EXPECT_TRUE(IsNormWeightName("model.layers.0.post_attention_layernorm.weight"));
   EXPECT_TRUE(IsNormWeightName("model.layers.0.self_attn.q_norm.weight"));
@@ -1149,7 +1178,7 @@ TEST_F(Qwen3_5LoaderCpuTest, IsNormWeightNameRouting) {
 }
 
 // StripLanguageModelPrefix / RemapMtpLayers 纯字符串逻辑。
-TEST_F(Qwen3_5LoaderCpuTest, StripAndRemapNameRouting) {
+TEST_F(Qwen35LoaderCpuTest, StripAndRemapNameRouting) {
   EXPECT_EQ(test_loader_->StripLanguageModelPrefix("model.language_model.embed_tokens.weight"),
             "model.embed_tokens.weight");
   EXPECT_EQ(test_loader_->StripLanguageModelPrefix("model.embed_tokens.weight"), "model.embed_tokens.weight");
@@ -1164,7 +1193,7 @@ TEST_F(Qwen3_5LoaderCpuTest, StripAndRemapNameRouting) {
 }
 
 // 位转换（loader shift + 测试造数共用）：BF16/FP16 与 float 往返（CPU 侧回归）。
-TEST_F(Qwen3_5LoaderCpuTest, BitConversionRoundTrip) {
+TEST_F(Qwen35LoaderCpuTest, BitConversionRoundTrip) {
   for (float v : {0.0f, 1.0f, -1.0f, 0.5f, 3.25f}) {
     EXPECT_FLOAT_EQ(Bf16BitsToFloat(FloatToBf16Bits(v)), v);
     EXPECT_FLOAT_EQ(Fp16BitsToFloat(FloatToFp16Bits(v)), v);
@@ -1172,7 +1201,7 @@ TEST_F(Qwen3_5LoaderCpuTest, BitConversionRoundTrip) {
 }
 
 // norm (w-1) → w host 还原：FP32/BF16/FP16 三分支各自 +1（CPU 侧回归）。
-TEST_F(Qwen3_5LoaderCpuTest, AddOneToNormWeightAllDtypes) {
+TEST_F(Qwen35LoaderCpuTest, AddOneToNormWeightAllDtypes) {
   Tensor fp32(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {3});
   float* fp32_p = fp32.GetPtr<float>();
   fp32_p[0] = 0.5f;
@@ -1201,7 +1230,7 @@ TEST_F(Qwen3_5LoaderCpuTest, AddOneToNormWeightAllDtypes) {
 }
 
 // q_norm/k_norm 注册 MHA 别名（query/key_layernorm），非 norm 名不注册。
-TEST_F(Qwen3_5LoaderCpuTest, RegisterFaLayerNormAliasRouting) {
+TEST_F(Qwen35LoaderCpuTest, RegisterFaLayerNormAliasRouting) {
   std::unordered_map<std::string, Tensor> weights;
   const std::string q_norm = "model.layers.0.self_attn.q_norm.weight";
   const std::string k_norm = "model.layers.0.self_attn.k_norm.weight";
@@ -1224,14 +1253,14 @@ TEST_F(Qwen3_5LoaderCpuTest, RegisterFaLayerNormAliasRouting) {
 // rank0 owns [0,2), rank1 owns [2,4); moe_tensor_para_size stays 1 (no inter
 // split) which matches the deployment case expert_para_size == tensor_para_size.
 // ---------------------------------------------------------------------------
-class Qwen3_5MoeEpLoaderTest : public Qwen3_5LoaderTestBase {
+class Qwen35MoeEpLoaderTest : public Qwen35LoaderTestBase {
  protected:
   void SetUp() override {
     SetUpBase();
     // Must precede loader construction: the ctor copies the runtime config.
     env_->SetExpertParallelSize(2);
 
-    auto cfg = std::make_shared<Qwen3_5MoeConfig>();
+    auto cfg = std::make_shared<Qwen35MoeConfig>();
     cfg->num_layer = 1;
     cfg->hidden_units = kHidden;
     cfg->moe_config.num_experts = kExperts;
@@ -1240,7 +1269,7 @@ class Qwen3_5MoeEpLoaderTest : public Qwen3_5LoaderTestBase {
     cfg->weight_data_type = DataType::TYPE_BF16;
     model_config_ = cfg;
 
-    loader_ = std::make_shared<Qwen3_5MoeWeightLoader>(model_config_, env_, context_);
+    loader_ = std::make_shared<Qwen35MoeWeightLoader>(model_config_, env_, context_);
   }
 
   void TearDown() override { TearDownBase(); }
@@ -1268,10 +1297,10 @@ class Qwen3_5MoeEpLoaderTest : public Qwen3_5LoaderTestBase {
   static constexpr size_t kHidden = 64;
 
   std::shared_ptr<BaseModelConfig> model_config_{nullptr};
-  std::shared_ptr<Qwen3_5MoeWeightLoader> loader_{nullptr};
+  std::shared_ptr<Qwen35MoeWeightLoader> loader_{nullptr};
 };
 
-TEST_F(Qwen3_5MoeEpLoaderTest, Rank0StoresLowerExpertHalfDirectly) {
+TEST_F(Qwen35MoeEpLoaderTest, Rank0StoresLowerExpertHalfDirectly) {
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
   AddExpertHostWeights(host_weights);
@@ -1306,7 +1335,7 @@ TEST_F(Qwen3_5MoeEpLoaderTest, Rank0StoresLowerExpertHalfDirectly) {
             (std::vector<size_t>{kExperts, kHidden}));
 }
 
-TEST_F(Qwen3_5MoeEpLoaderTest, Rank1StoresUpperExpertHalf) {
+TEST_F(Qwen35MoeEpLoaderTest, Rank1StoresUpperExpertHalf) {
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
   AddExpertHostWeights(host_weights);
@@ -1328,7 +1357,7 @@ TEST_F(Qwen3_5MoeEpLoaderTest, Rank1StoresUpperExpertHalf) {
   EXPECT_FLOAT_EQ(ReadBf16(down, DownBlock(1)), 33.0f);
 }
 
-TEST_F(Qwen3_5MoeEpLoaderTest, Fused3DStoresLocalExpertsOnly) {
+TEST_F(Qwen35MoeEpLoaderTest, Fused3DStoresLocalExpertsOnly) {
   // Fused checkpoint keys carry no ".weight" suffix (the loader appends it on store).
   Tensor fused_gate_up(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {kExperts, 2 * kMoeInter, kHidden});
   Tensor fused_down(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {kExperts, kHidden, kMoeInter});
@@ -1362,13 +1391,13 @@ TEST_F(Qwen3_5MoeEpLoaderTest, Fused3DStoresLocalExpertsOnly) {
 
 // EP + block-FP8: weights and per-expert block scales are direct-stored by moe_tp
 // (no inter split here), then bound by BindFp8WeightScales after the FP32 cast.
-class Qwen3_5MoeEpFp8LoaderTest : public Qwen3_5MoeEpLoaderTest {
+class Qwen35MoeEpFp8LoaderTest : public Qwen35MoeEpLoaderTest {
  protected:
   void SetUp() override {
     SetUpBase();
     env_->SetExpertParallelSize(2);
 
-    auto cfg = std::make_shared<Qwen3_5MoeConfig>();
+    auto cfg = std::make_shared<Qwen35MoeConfig>();
     cfg->num_layer = 1;
     cfg->hidden_units = kHidden;
     cfg->moe_config.num_experts = kExperts;
@@ -1381,10 +1410,10 @@ class Qwen3_5MoeEpFp8LoaderTest : public Qwen3_5MoeEpLoaderTest {
     cfg->quant_config.weight_block_size = {kBlock, kBlock};
     model_config_ = cfg;
 
-    loader_ = std::make_shared<Qwen3_5MoeWeightLoader>(model_config_, env_, context_);
+    loader_ = std::make_shared<Qwen35MoeWeightLoader>(model_config_, env_, context_);
   }
 
-  // Same sentinel scheme as Qwen3_5MoeExpertsFp8LoaderTest, with 4 experts.
+  // Same sentinel scheme as Qwen35MoeExpertsFp8LoaderTest, with 4 experts.
   void AddFp8ExpertHostWeights(std::unordered_map<std::string, Tensor>& host) {
     const std::string p = "model.layers.0.mlp.experts.";
     const size_t scale_cols = kHidden / kBlock;
@@ -1417,7 +1446,7 @@ class Qwen3_5MoeEpFp8LoaderTest : public Qwen3_5MoeEpLoaderTest {
   static constexpr size_t kBlock = 128;
 };
 
-TEST_F(Qwen3_5MoeEpFp8LoaderTest, Rank0DirectStoresWeightsAndScales) {
+TEST_F(Qwen35MoeEpFp8LoaderTest, Rank0DirectStoresWeightsAndScales) {
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
   AddFp8ExpertHostWeights(host_weights);

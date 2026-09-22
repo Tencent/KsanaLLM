@@ -67,8 +67,9 @@ bool IsDpBatchFull(const DpBatch& dp_batch, const BatchSchedulerConfig& config) 
 
 }  // namespace
 
-ContinuousBatchingBackend::ContinuousBatchingBackend(const BatchSchedulerConfig& batch_scheduler_config)
-    : ScheduleBackendInterface(batch_scheduler_config) {
+ContinuousBatchingBackend::ContinuousBatchingBackend(const BatchSchedulerConfig& batch_scheduler_config,
+                                                     const RuntimeConfig& runtime_config)
+    : ScheduleBackendInterface(batch_scheduler_config), runtime_config_(runtime_config) {
   KLLM_CHECK(batch_scheduler_config.max_pp_batch_num > 0);
 }
 
@@ -604,6 +605,18 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
       }
 
       size_t req_step_token_num = seq_token_num - shared_token_num;
+
+      const size_t snapshot_block = runtime_config_.attn_backend_config.block_token_num;
+      const size_t snapshot_boundary = (seq_token_num / snapshot_block) * snapshot_block;
+      if (runtime_config_.linear_attn_snapshot_enabled && snapshot_boundary > shared_token_num &&
+          snapshot_boundary < seq_token_num) {
+        is_last_prefill_step = false;
+        planning_workload.prefill_token_num -= seq_token_num - snapshot_boundary;
+        req->SetPlanningWorkload(planning_workload);
+        req_step_token_num = snapshot_boundary - shared_token_num;
+        seq_token_num = snapshot_boundary;
+      }
+
       if (batch_scheduler_config_.split_fuse_token_num > 0 &&
           req_step_token_num > batch_scheduler_config_.split_fuse_token_num) {
         // not the last prefill step, adjust planning workload

@@ -2524,3 +2524,58 @@ TEST_F(PrefixCacheManagerRemoteCacheTest, DestroyFinishedRequest_kRemoteLoading_
   size_t fa_free_after_destroy = cache_manager_->GetUsableBlockNumber();
   EXPECT_EQ(fa_free_after_destroy, fa_free_before_destroy);
 }
+
+// ── GDN（linear attn）：SWA 块 = state 快照槽 -------------------------------
+// use_linear_attn_ 在构造时读 Environment 的模型配置 ⇒ 先注入 linear-attn 配置再建 manager。
+class PrefixCacheManagerGdnTest : public PrefixCacheManagerSWATest {
+ protected:
+  void SetUp() override {
+    const auto& env = Singleton<Environment>::GetInstance();
+    prev_model_cfg_ = env->GetBaseModelConfig();
+    // manager 只消费 use_linear_attn 一个字段（几何/层数走调用方），无需模型专属 config。
+    gdn_cfg_ = std::make_shared<BaseModelConfig>();
+    gdn_cfg_->use_linear_attn = true;
+    env->SetBaseModelConfig(gdn_cfg_);
+    PrefixCacheManagerSWATest::SetUp();
+  }
+  void TearDown() override {
+    PrefixCacheManagerSWATest::TearDown();
+    Singleton<Environment>::GetInstance()->SetBaseModelConfig(prev_model_cfg_);
+  }
+  std::shared_ptr<BaseModelConfig> prev_model_cfg_;
+  std::shared_ptr<BaseModelConfig> gdn_cfg_;
+};
+
+// 盖章判据：提交长度"跨过"块边界（4*block_token_num + 1）时，最末新满块也要盖 content-fixed 章。
+TEST_F(PrefixCacheManagerGdnTest, CrossingBoundaryStampsLastFilledBlock) {
+  const int64_t req_id = 77;
+  std::vector<int> token_ids(static_cast<size_t>(block_token_num) * 6, 7);
+  size_t shared_block_num = 0, unique_block_num = 0, shared_token_num = 0;
+  cache_manager_->GetRequestPrefixBlockNumber(req_id, token_ids, token_ids.size(), shared_block_num, unique_block_num,
+                                              shared_token_num);
+  std::vector<int> req_block_ids, swa_req_block_ids;
+  std::vector<size_t> swa_block_idx_offset;
+  int mamba_kv_cache_block_id = -1;
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_id, unique_block_num, req_block_ids, swa_req_block_ids,
+                                          swa_block_idx_offset, mamba_kv_cache_block_id)
+                  .OK());
+
+  bool block_merged = false;
+  const size_t shareable = static_cast<size_t>(block_token_num) * 4 + 1;  // 跨过第 4 块末端
+  ASSERT_TRUE(cache_manager_
+                  ->UpdateRequestTokens(req_id, token_ids, shareable, req_block_ids, block_merged, swa_req_block_ids,
+                                        swa_block_idx_offset)
+                  .OK());
+
+  auto* swa = cache_manager_->swa_cache_manager_.get();
+  ASSERT_NE(swa, nullptr);
+  auto* cached_req = cache_manager_->cached_requests_[req_id].get();
+  ASSERT_NE(cached_req, nullptr);
+  const size_t last_filled = shareable / static_cast<size_t>(block_token_num) - 1;
+  // 先确认 GDN 分支真的生效：否则（use_linear_attn_=false）盖章退化为无条件语义，本用例假绿。
+  EXPECT_TRUE(cache_manager_->use_linear_attn_);
+  EXPECT_TRUE(swa->IsSWABlockValid(cached_req->cached_blocks[last_filled]->block_id));
+  // 反向锁定：非末块没有快照，不得盖章（无条件语义下这条会红）。
+  EXPECT_FALSE(swa->IsSWABlockValid(cached_req->cached_blocks[last_filled - 1]->block_id));
+}

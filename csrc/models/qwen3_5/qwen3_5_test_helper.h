@@ -32,7 +32,7 @@ namespace ksana_llm {
 // block allocators and cache layout, and drives a prefill + decode forward pass
 // followed by greedy sampling. Dense and MoE tests only differ in which model
 // type and weights they feed into RunForward().
-class Qwen3_5TestBase : public testing::Test {
+class Qwen35TestBase : public testing::Test {
  protected:
   void SetUp() override { InitLoguru(); }
 

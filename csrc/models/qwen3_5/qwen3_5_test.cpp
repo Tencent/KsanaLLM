@@ -7,7 +7,8 @@
 
 #include "cache_manager/cache_layout/gdn_block_layout.h"
 #include "models/base/fake_weight_for_test.h"
-#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "models/qwen3_5/attention_meta/qwen3_5_attention_meta_builder.h"
+#include "models/qwen3_5/attention_meta/qwen3_5_compressor_slot_resource.h"
 #include "models/qwen3_5/qwen3_5_config.h"
 #include "models/qwen3_5/qwen3_5_model.h"
 #include "models/qwen3_5/qwen3_5_test_helper.h"
@@ -24,18 +25,18 @@ using namespace ksana_llm;
 
 // GDN 用 slot_resource 分配 [0, capacity) 的 slot，meta_builder 传给 kernel 时 +1
 // 跳过 slot 0（NULL 哨兵）。校验分配/回收语义与 slot 落在合法区间内。
-TEST(Qwen3_5GdnStateSlotTest, SlotResourceLifecycle) {
+TEST(Qwen35GdnStateSlotTest, SlotResourceLifecycle) {
   RuntimeConfig runtime_config;
   runtime_config.max_batch_size = 4;
   runtime_config.max_pp_batch_num = 1;
 
-  CompressorSlotResource slot_resource;
+  Qwen35CompressorSlotResource slot_resource;
   slot_resource.Init(runtime_config);
 
   // 池容量 = max_batch_size * max_pp_batch_num = 4，与模型侧 state buffer 同口径。
   // Layout 纯几何（KDAStateLayout 模式，Initialize 从 config 现算）；几何经
-  // Qwen3_5Config::gdn_config 持有并绑到 BaseModelConfig::gdn（与 parser 同构）。
-  auto layout_model_config = std::make_shared<Qwen3_5Config>();
+  // Qwen35Config::gdn_config 持有并绑到 BaseModelConfig::gdn（与 parser 同构）。
+  auto layout_model_config = std::make_shared<Qwen35Config>();
   layout_model_config->num_layer = 2;
   layout_model_config->gdn_config.num_key_heads = 2;
   layout_model_config->gdn_config.num_value_heads = 2;
@@ -74,18 +75,340 @@ TEST(Qwen3_5GdnStateSlotTest, SlotResourceLifecycle) {
   EXPECT_LE(reused, usable);
 }
 
-class Qwen3_5DenseTest : public Qwen3_5TestBase {};
+// --- D2D 快照任务执行（InvokeGdnSnapshotTasks）-----------------------------
+// 非 MTP 与 MTP 两套布局的 publish（working → 快照）/ restore（快照 → working）
+// 拷贝语义。几何手工构造（同 slot 测试），按"列号写入字节值"落图案，逐列可校验。
+#ifdef ENABLE_CUDA
+namespace {
+struct GdnSnapGeom {
+  std::shared_ptr<Qwen35Config> cfg;
+  PipelineConfig pipeline;
+  RuntimeConfig runtime;
+  GdnBlockLayout pool;
+  GdnBlockLayout snap;  // 快照池几何（is_snapshot=true），不注册 layout
+};
+
+GdnSnapGeom MakeGdnSnapGeom(int mtp_step_num) {
+  GdnSnapGeom g;
+  g.cfg = std::make_shared<Qwen35Config>();
+  g.cfg->num_layer = 2;
+  g.cfg->gdn_config.num_key_heads = 2;   // conv_dim = 2*4*2 + 2*4 = 24（元素）
+  g.cfg->gdn_config.num_value_heads = 2;
+  g.cfg->gdn_config.head_k_dim = 4;
+  g.cfg->gdn_config.head_v_dim = 4;
+  g.cfg->gdn_config.conv_kernel_dim = 4;  // KW-1 = 3 个 tap 列
+  g.cfg->gdn = &g.cfg->gdn_config;
+  g.pipeline.lower_layer_idx = 0;
+  g.pipeline.upper_layer_idx = 1;
+  g.runtime.max_batch_size = 4;
+  g.runtime.max_pp_batch_num = 1;
+  g.runtime.mtp_step_num = mtp_step_num;
+  g.pool = GdnBlockLayout(*g.cfg, g.pipeline, g.runtime);
+  g.snap = GdnBlockLayout(*g.cfg, g.pipeline, g.runtime, /*is_snapshot=*/true);
+  return g;
+}
+
+// working 池图案：全池 ramp（i%251+1，非零、逐字节可辨）。
+void FillWorkPool(Qwen35SharedAttentionMeta& shared, GdnSnapGeom& g, Stream& stream) {
+  const size_t total = g.pool.TotalBytes();
+  std::vector<uint8_t> host(total, 0);
+  for (size_t i = 0; i < total; ++i) host[i] = static_cast<uint8_t>(i % 251 + 1);
+  MemcpyAsync(shared.state_buffer.GetPtr<void>(), host.data(), total, MEMCPY_HOST_TO_DEVICE, stream);
+  StreamSynchronize(stream);
+}
+
+std::vector<uint8_t> ReadPool(void* base, size_t bytes, Stream& stream) {
+  std::vector<uint8_t> host(bytes, 0);
+  MemcpyAsync(host.data(), base, bytes, MEMCPY_DEVICE_TO_HOST, stream);
+  StreamSynchronize(stream);
+  return host;
+}
+}  // namespace
+
+// 装置同 Qwen35DenseFp8LoaderTest（Context/NCCL/TP 尺寸/PipelineConfig 都要先就位，
+// 否则 device Tensor 分配阻塞）。
+class Qwen35GdnSnapshotTaskTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    InitLoguru();
+    const auto& env = Singleton<Environment>::GetInstance();
+    context_ = std::make_shared<Context>();
+    context_->global.reset(new GlobalContext(1, 1, 1, env));
+    context_->global->InitDistributedConfig();
+    ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
+    context_->device = std::make_shared<DeviceContext>(1);
+    context_->device->ext->InitNcclParam(nccl_uid);
+    env->SetTensorParallelSize(1);
+    PipelineConfig pc;
+    pc.lower_layer_idx = 0;
+    pc.upper_layer_idx = 1;
+    env->SetPipelineConfig(pc);
+  }
+  std::shared_ptr<Context> context_{nullptr};
+};
+
+TEST_F(Qwen35GdnSnapshotTaskTest, PublishRestoreBothLayouts) {
+  Stream& stream = context_->device->GetPrimaryComputeStream();
+
+  for (const int mtp : {0, 1}) {
+    GdnSnapGeom g = MakeGdnSnapGeom(mtp);
+    Qwen35SharedAttentionMeta shared;
+    shared.block_layout = &g.pool;
+    shared.snapshot_layout = &g.snap;
+    shared.state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_BYTES, {g.pool.TotalBytes()});
+    Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_BYTES, {g.snap.GetBlockCacheSize() * 2});
+    shared.swa_snapshot_base = snap_pool.GetPtr<void>();
+    FillWorkPool(shared, g, stream);
+
+    Qwen35SharedAttentionMeta::GdnSnapshotTask task{/*working_slot=*/1, /*swa_mem_id=*/0, /*src_row=*/mtp};
+    const auto work = ReadPool(shared.state_buffer.GetPtr<void>(), g.pool.TotalBytes(), stream);
+    InvokeGdnSnapshotTasks(shared, {task}, /*restore=*/false, stream);  // publish：working → 快照块 0
+    const auto pub = ReadPool(shared.swa_snapshot_base, g.snap.GetBlockCacheSize(), stream);
+
+    const size_t conv_bytes = g.pool.ConvSlotBytes();
+    const size_t pitch = static_cast<size_t>(g.pool.ConvStateLen()) * sizeof(uint16_t);
+    const size_t tap_bytes = pitch - static_cast<size_t>(mtp) * sizeof(uint16_t);  // (KW-1) 个 tap 列
+    const size_t conv_dim = conv_bytes / pitch;
+    const size_t num_slots = g.pool.GetNumSlots();
+    const size_t rec_region = num_slots * conv_bytes;
+    const size_t snap_conv = g.snap.ConvLayerOffset(0);
+    const size_t snap_rec = g.snap.RecLayerOffset(0);
+    const size_t wconv = g.pool.ConvLayerOffset(0) + conv_bytes;  // working slot 1 的 conv 行
+    auto wrec = [&](int v) {
+      return g.pool.ConvLayerOffset(0) + rec_region + (static_cast<size_t>(v) * num_slots + 1) * g.pool.RecRowStride();
+    };
+
+    if (mtp == 0) {
+      // 非 MTP：整槽 layer0 的 [conv|rec] 连续段 ↔ 快照 layer0。
+      EXPECT_EQ(std::memcmp(pub.data() + snap_conv, work.data() + g.pool.SlotStride(), g.pool.PerLayerStride()), 0);
+    } else {
+      // MTP 发布：rec 取 src_row 行 → 快照行 0；conv 取列 [src_row, src_row+KW-2] → 快照列 [0..KW-2]。
+      EXPECT_EQ(std::memcmp(pub.data() + snap_rec, work.data() + wrec(mtp), g.pool.RecRowStride()), 0);
+      for (size_t d = 0; d < conv_dim; ++d) {
+        EXPECT_EQ(std::memcmp(pub.data() + snap_conv + d * pitch,
+                              work.data() + wconv + d * pitch + static_cast<size_t>(mtp) * sizeof(uint16_t),
+                              tap_bytes),
+                  0)
+            << "d=" << d;
+      }
+    }
+
+    // restore：清空 working 后回写，应回到 publish 的源（非 MTP 整段 / MTP 行 0 + 列 [0..KW-2]）。
+    std::vector<uint8_t> zeros(g.pool.TotalBytes(), 0);
+    MemcpyAsync(shared.state_buffer.GetPtr<void>(), zeros.data(), zeros.size(), MEMCPY_HOST_TO_DEVICE, stream);
+    StreamSynchronize(stream);
+    InvokeGdnSnapshotTasks(shared, {task}, /*restore=*/true, stream);
+    const auto back = ReadPool(shared.state_buffer.GetPtr<void>(), g.pool.TotalBytes(), stream);
+    if (mtp == 0) {
+      EXPECT_EQ(std::memcmp(back.data() + g.pool.SlotStride(), pub.data() + snap_conv, g.pool.PerLayerStride()), 0);
+    } else {
+      EXPECT_EQ(std::memcmp(back.data() + wrec(0), pub.data() + snap_rec, g.pool.RecRowStride()), 0);
+      for (size_t d = 0; d < conv_dim; ++d) {
+        EXPECT_EQ(std::memcmp(back.data() + wconv + d * pitch, pub.data() + snap_conv + d * pitch, tap_bytes), 0)
+            << "d=" << d;
+      }
+    }
+  }
+}
+
+// --- 快照任务表填充（FillGdnSnapshotTasks）-----------------------------------
+// private 方法经测试子类 using 暴露后直接驱动（同 kimi_k3_attention_meta_builder_test）。
+// 覆盖 restore（prefix cache 命中首轮 skip>0）/ publish（终点落 64 块边界）两条判定。
+class TestQwen35FlashBuilder : public Qwen35FlashAttentionMetaBuilder {
+ public:
+  using Qwen35FlashAttentionMetaBuilder::Qwen35FlashAttentionMetaBuilder;
+  using Qwen35FlashAttentionMetaBuilder::PrepareGdnPrefillMeta;
+};
+
+class TestQwen35PagedBuilder : public Qwen35PagedAttentionMetaBuilder {
+ public:
+  using Qwen35PagedAttentionMetaBuilder::Qwen35PagedAttentionMetaBuilder;
+  using Qwen35PagedAttentionMetaBuilder::PrepareGdnDecodeMeta;
+};
+
+TEST_F(Qwen35GdnSnapshotTaskTest, PrefillFillsSnapshotTaskTables) {
+  Event kvcache_offset_event, rotary_embedding_event;
+  EventCreateWithFlags(&kvcache_offset_event, EVENT_DISABLE_TIMING);
+  EventCreateWithFlags(&rotary_embedding_event, EVENT_DISABLE_TIMING);
+
+  GdnSnapGeom g = MakeGdnSnapGeom(/*mtp_step_num=*/0);
+
+  RuntimeConfig runtime_config;
+  runtime_config.max_batch_size = 4;
+  runtime_config.max_pp_batch_num = 1;
+  runtime_config.mtp_step_num = 0;
+  runtime_config.linear_attn_snapshot_enabled = true;
+
+  BaseModelConfig model_config;
+  std::vector<std::string> kv_cache_types;
+  std::unordered_map<std::string, std::vector<KvCacheLayerOffsets>> kv_cache_layer_offsets;
+  TestQwen35FlashBuilder builder(AttentionBuilderConfig{
+      model_config, runtime_config, /*enable_blocked_multi_token_forwarding_kv=*/false,
+      /*use_flashinfer_for_decode=*/false, /*rank=*/0, /*layer_num_on_node=*/0, /*block_size=*/0, kv_cache_types,
+      kv_cache_layer_offsets, /*attn_dp_group_id=*/0, /*attn_dp_rank_id=*/0, context_, kvcache_offset_event,
+      rotary_embedding_event});
+
+  Qwen35CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config);
+  const int64_t fresh_req = 7;
+  const int64_t resumed_req = 8;
+  slot_resource.Alloc(fresh_req);
+  slot_resource.Alloc(resumed_req);
+
+  Qwen35SharedAttentionMeta shared;
+  shared.block_layout = &g.pool;
+  shared.snapshot_layout = &g.snap;
+  shared.state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_BYTES, {g.pool.TotalBytes()});
+  shared.slot_resource = &slot_resource;
+  shared.slot_capacity = 8;
+  shared.cu_seqlens_capacity = 8;
+  shared.slot_indices_buf = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32, {8});
+  shared.cu_seqlens_buf = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32, {8});
+  Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_BYTES, {g.snap.GetBlockCacheSize()});
+
+  // FA 块 0 绑到快照池 mem id 0；publish 查 pos/64-1、restore 查 skip/64-1。
+  const auto bind_swa = [](ForwardRequest& req, void* base) {
+    req.swa_kv_cache_blocks = {0};
+    req.swa_kv_cache_block_idx_offsets = {0};
+    req.swa_block_base_addr = base;
+  };
+
+  // 用例 1：fresh prefill（skip=0，64 token）→ 终点 64 落在块边界 ⇒ 只发布。
+  ForwardRequest fresh;
+  fresh.req_id = fresh_req;
+  fresh.forwarding_tokens = std::make_shared<std::vector<int>>(64, 0);
+  bind_swa(fresh, snap_pool.GetPtr<void>());
+  Qwen35FlashAttentionMeta fresh_meta;
+  fresh_meta.dp_reqs.push_back(&fresh);
+  builder.PrepareGdnPrefillMeta(fresh_meta, shared);
+  EXPECT_EQ(shared.swa_snapshot_base, snap_pool.GetPtr<void>());
+  ASSERT_EQ(shared.snapshot_publish_tasks.size(), 1u);
+  EXPECT_EQ(shared.snapshot_publish_tasks[0].working_slot, slot_resource.Get(fresh_req) + 1);
+  EXPECT_EQ(shared.snapshot_publish_tasks[0].swa_mem_id, 0);
+  EXPECT_EQ(shared.snapshot_publish_tasks[0].src_row, 0);
+  EXPECT_TRUE(shared.snapshot_restore_tasks.empty());  // skip==0 ⇒ 不恢复
+
+  // 用例 2：prefix cache 命中首轮（skip=64，input=64）⇒ 恢复块 0；终点 128 查块 1（未绑定）⇒ 不发布。
+  shared.snapshot_publish_tasks.clear();
+  shared.snapshot_restore_tasks.clear();
+  ForwardRequest resumed;
+  resumed.req_id = resumed_req;
+  resumed.forwarding_tokens = std::make_shared<std::vector<int>>(128, 0);
+  resumed.kv_cached_token_num = 64;
+  resumed.prefix_cache_len = 64;
+  ASSERT_EQ(resumed.GetSkipTokenNum(), 64u);
+  bind_swa(resumed, snap_pool.GetPtr<void>());
+  Qwen35FlashAttentionMeta resumed_meta;
+  resumed_meta.dp_reqs.push_back(&resumed);
+  builder.PrepareGdnPrefillMeta(resumed_meta, shared);
+  ASSERT_EQ(shared.snapshot_restore_tasks.size(), 1u);
+  EXPECT_EQ(shared.snapshot_restore_tasks[0].working_slot, slot_resource.Get(resumed_req) + 1);
+  EXPECT_EQ(shared.snapshot_restore_tasks[0].swa_mem_id, 0);
+  EXPECT_EQ(shared.snapshot_restore_tasks[0].src_row, 0);
+  EXPECT_TRUE(shared.snapshot_publish_tasks.empty());
+
+  // 用例 3：prefix cache 关（publish_enabled=false）⇒ 恢复仍发，发布全停。
+  shared.snapshot_publish_tasks.clear();
+  shared.snapshot_restore_tasks.clear();
+  RuntimeConfig no_publish_config = runtime_config;
+  no_publish_config.linear_attn_snapshot_enabled = false;
+  TestQwen35FlashBuilder no_publish_builder(AttentionBuilderConfig{
+      model_config, no_publish_config, /*enable_blocked_multi_token_forwarding_kv=*/false,
+      /*use_flashinfer_for_decode=*/false, /*rank=*/0, /*layer_num_on_node=*/0, /*block_size=*/0, kv_cache_types,
+      kv_cache_layer_offsets, /*attn_dp_group_id=*/0, /*attn_dp_rank_id=*/0, context_, kvcache_offset_event,
+      rotary_embedding_event});
+  const int64_t nc_req = 9;
+  slot_resource.Alloc(nc_req);
+  ForwardRequest no_cache;
+  no_cache.req_id = nc_req;
+  no_cache.forwarding_tokens = std::make_shared<std::vector<int>>(64, 0);
+  bind_swa(no_cache, snap_pool.GetPtr<void>());
+  Qwen35FlashAttentionMeta no_cache_meta;
+  no_cache_meta.dp_reqs.push_back(&no_cache);
+  no_publish_builder.PrepareGdnPrefillMeta(no_cache_meta, shared);
+  EXPECT_TRUE(shared.snapshot_publish_tasks.empty());
+  EXPECT_TRUE(shared.snapshot_restore_tasks.empty());
+
+  EventDestroy(kvcache_offset_event);
+  EventDestroy(rotary_embedding_event);
+}
+
+// MTP decode 侧：StateVersionNum>1 时按 token 步物化版本行（行 j 的位置 = skip+1+j）。
+TEST_F(Qwen35GdnSnapshotTaskTest, DecodeFillsMtpVersionRows) {
+  Event kvcache_offset_event, rotary_embedding_event;
+  EventCreateWithFlags(&kvcache_offset_event, EVENT_DISABLE_TIMING);
+  EventCreateWithFlags(&rotary_embedding_event, EVENT_DISABLE_TIMING);
+
+  GdnSnapGeom g = MakeGdnSnapGeom(/*mtp_step_num=*/1);  // StateVersionNum = 2
+
+  RuntimeConfig runtime_config;
+  runtime_config.max_batch_size = 4;
+  runtime_config.max_pp_batch_num = 1;
+  runtime_config.mtp_step_num = 1;
+  runtime_config.linear_attn_snapshot_enabled = true;
+
+  BaseModelConfig model_config;
+  std::vector<std::string> kv_cache_types;
+  std::unordered_map<std::string, std::vector<KvCacheLayerOffsets>> kv_cache_layer_offsets;
+  TestQwen35PagedBuilder builder(AttentionBuilderConfig{
+      model_config, runtime_config, /*enable_blocked_multi_token_forwarding_kv=*/false,
+      /*use_flashinfer_for_decode=*/false, /*rank=*/0, /*layer_num_on_node=*/0, /*block_size=*/0, kv_cache_types,
+      kv_cache_layer_offsets, /*attn_dp_group_id=*/0, /*attn_dp_rank_id=*/0, context_, kvcache_offset_event,
+      rotary_embedding_event});
+
+  Qwen35CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config);
+  const int64_t req_id = 11;
+  slot_resource.Alloc(req_id);
+
+  Qwen35SharedAttentionMeta shared;
+  shared.block_layout = &g.pool;
+  shared.snapshot_layout = &g.snap;
+  shared.state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_BYTES, {g.pool.TotalBytes()});
+  shared.slot_resource = &slot_resource;
+  shared.slot_capacity = 8;
+  shared.cu_seqlens_capacity = 8;
+  shared.spec_capacity = 0;  // 跳过 spec 元数据段
+  shared.slot_indices_buf = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32, {8});
+  shared.cu_seqlens_buf = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32, {8});
+  Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_BYTES, {g.snap.GetBlockCacheSize()});
+
+  // kv_cached=63、本步 2 token（1 真实 + 1 草稿）：行 0 的位置 63+1=64 落在块边界。
+  ForwardRequest req;
+  req.req_id = req_id;
+  req.forwarding_tokens = std::make_shared<std::vector<int>>(65, 0);
+  req.kv_cached_token_num = 63;
+  req.swa_kv_cache_blocks = {0};
+  req.swa_kv_cache_block_idx_offsets = {0};
+  req.swa_block_base_addr = snap_pool.GetPtr<void>();
+
+  PagedAttentionMeta paged_meta;
+  paged_meta.dp_reqs.push_back(&req);
+  builder.PrepareGdnDecodeMeta(paged_meta, shared);
+
+  ASSERT_EQ(shared.snapshot_publish_tasks.size(), 1u);
+  EXPECT_EQ(shared.snapshot_publish_tasks[0].working_slot, slot_resource.Get(req_id) + 1);
+  EXPECT_EQ(shared.snapshot_publish_tasks[0].swa_mem_id, 0);
+  EXPECT_EQ(shared.snapshot_publish_tasks[0].src_row, 0);
+  EXPECT_TRUE(shared.snapshot_restore_tasks.empty());
+
+  EventDestroy(kvcache_offset_event);
+  EventDestroy(rotary_embedding_event);
+}
+#endif  // ENABLE_CUDA
+
+class Qwen35DenseTest : public Qwen35TestBase {};
 
 // Qwen3.5 dense forward. Always runs against the real /model/Qwen3.5-4B
 // checkpoint (available on every CI GPU node); skips when it is absent.
-TEST_F(Qwen3_5DenseTest, ForwardTest) {
+TEST_F(Qwen35DenseTest, ForwardTest) {
 #ifdef ENABLE_CUDA
   // yaml 启用 mtp_step_num=1：同时覆盖 nextn 层构建、draft model 与 spec 元数据路径。
   // 4B 几何：H_key=16, HV=32, D=8192。
   if (!EnsureGdnCubinsForTest(16, 32, 8192)) {
     GTEST_SKIP() << "GDN cubin ensure failed (triton not available); skipping.";
   }
-  RunRealForward<Qwen3_5Model>("/model/Qwen3.5-4B", WriteTestYaml("/model/Qwen3.5-4B"),
+  RunRealForward<Qwen35Model>("/model/Qwen3.5-4B", WriteTestYaml("/model/Qwen3.5-4B"),
                                /*assert_mtp=*/true);
 #else
   GTEST_SKIP() << "CUDA is disabled.";
@@ -95,7 +418,7 @@ TEST_F(Qwen3_5DenseTest, ForwardTest) {
 // Covers block-FP8 FA q/gate deinterleave, QKV/scale concat and scale binding.
 // This loader-only path requires CUDA but no FP8 tensor-core support.
 #ifdef ENABLE_CUDA
-class Qwen3_5DenseFp8LoaderTest : public testing::Test {
+class Qwen35DenseFp8LoaderTest : public testing::Test {
  protected:
   void SetUp() override {
     InitLoguru();
@@ -115,7 +438,7 @@ class Qwen3_5DenseFp8LoaderTest : public testing::Test {
     pc.upper_layer_idx = 0;
     env_->SetPipelineConfig(pc);
 
-    auto cfg = std::make_shared<Qwen3_5Config>();
+    auto cfg = std::make_shared<Qwen35Config>();
     cfg->num_layer = 1;
     cfg->hidden_units = kHidden;
     cfg->size_per_head = kHeadDim;
@@ -128,7 +451,7 @@ class Qwen3_5DenseFp8LoaderTest : public testing::Test {
     cfg->quant_config.weight_block_size = {kBlock, kBlock};
     model_config_ = cfg;
 
-    loader_ = std::make_shared<Qwen3_5WeightLoader>(model_config_, env_, context_);
+    loader_ = std::make_shared<Qwen35WeightLoader>(model_config_, env_, context_);
   }
 
   void TearDown() override {
@@ -184,11 +507,11 @@ class Qwen3_5DenseFp8LoaderTest : public testing::Test {
   std::shared_ptr<Context> context_{nullptr};
   std::shared_ptr<Environment> env_{nullptr};
   std::shared_ptr<BaseModelConfig> model_config_{nullptr};
-  std::shared_ptr<Qwen3_5WeightLoader> loader_{nullptr};
+  std::shared_ptr<Qwen35WeightLoader> loader_{nullptr};
   std::unordered_map<std::string, Tensor> device_weights_;
 };
 
-TEST_F(Qwen3_5DenseFp8LoaderTest, MissingFp8ScaleFails) {
+TEST_F(Qwen35DenseFp8LoaderTest, MissingFp8ScaleFails) {
   std::unordered_map<std::string, Tensor> weights;
   weights["model.layers.0.linear_attn.in_proj_qkv.weight"].dtype = DataType::TYPE_FP8_E4M3;
 
@@ -197,7 +520,7 @@ TEST_F(Qwen3_5DenseFp8LoaderTest, MissingFp8ScaleFails) {
   EXPECT_EQ(status.GetCode(), RET_MODEL_LOAD_FAILED);
 }
 
-TEST_F(Qwen3_5DenseFp8LoaderTest, BindsFp32Scale) {
+TEST_F(Qwen35DenseFp8LoaderTest, BindsFp32Scale) {
   std::unordered_map<std::string, Tensor> weights;
   const std::string weight_name = "model.layers.0.linear_attn.in_proj_qkv.weight";
   weights[weight_name].dtype = DataType::TYPE_FP8_E4M3;
@@ -209,7 +532,7 @@ TEST_F(Qwen3_5DenseFp8LoaderTest, BindsFp32Scale) {
   EXPECT_EQ(weight.weight_scales, &scale);
 }
 
-TEST_F(Qwen3_5DenseFp8LoaderTest, PostProcessFaLayerFp8) {
+TEST_F(Qwen35DenseFp8LoaderTest, PostProcessFaLayerFp8) {
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
   AddFaHostWeights(host_weights);
@@ -258,9 +581,9 @@ TEST_F(Qwen3_5DenseFp8LoaderTest, PostProcessFaLayerFp8) {
   }
 }
 
-class FakeQwen3_5DenseFp8Weight : public FakeSimpleWeight {
+class FakeQwen35DenseFp8Weight : public FakeSimpleWeight {
  public:
-  FakeQwen3_5DenseFp8Weight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, int rank)
+  FakeQwen35DenseFp8Weight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, int rank)
       : FakeSimpleWeight(model_config, runtime_config, rank, false, false, false) {
     OverwriteFp8(model_config);
   }
@@ -339,12 +662,12 @@ class FakeQwen3_5DenseFp8Weight : public FakeSimpleWeight {
   }
 };
 
-class Qwen3_5DenseFp8ForwardTest : public Qwen3_5TestBase {};
+class Qwen35DenseFp8ForwardTest : public Qwen35TestBase {};
 
-TEST_F(Qwen3_5DenseFp8ForwardTest, ForwardTest) {
+TEST_F(Qwen35DenseFp8ForwardTest, ForwardTest) {
   // 虚拟模型几何：FakeWeight 供数，仅需 config.json 驱动 parser 建几何 + FP8 量化配置。
   const std::string model_dir = WriteVirtualModelConfig(R"JSON({
-    "architectures": ["Qwen3_5ForConditionalGeneration"],
+    "architectures": ["Qwen35ForConditionalGeneration"],
     "bos_token_id": 1,
     "eos_token_id": 2,
     "head_dim": 256,
@@ -375,7 +698,7 @@ TEST_F(Qwen3_5DenseFp8ForwardTest, ForwardTest) {
     GTEST_SKIP() << "Block-fp8 GEMM requires SM90 (Hopper); skipping on this GPU.";
   }
 
-  auto weight = std::make_shared<FakeQwen3_5DenseFp8Weight>(*model_config, runtime_config, 0);
-  RunForward<Qwen3_5Model>(weight);
+  auto weight = std::make_shared<FakeQwen35DenseFp8Weight>(*model_config, runtime_config, 0);
+  RunForward<Qwen35Model>(weight);
 }
 #endif  // ENABLE_CUDA

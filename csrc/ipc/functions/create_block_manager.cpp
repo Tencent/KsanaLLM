@@ -108,6 +108,11 @@ Status CreateBlockManagerCallable::Call(const IpcRequest* request, IpcResponse* 
   // Initialize SWA block allocator manager when SWA is enabled and the manager has been registered.
   if (swa_block_allocator_manager_ && !real_req->swa_block_allocator_manager_config.empty()) {
     swa_block_allocator_manager_->Initialize(real_req->swa_block_allocator_manager_config);
+  } else if (!swa_block_allocator_manager_ && !real_req->swa_block_allocator_manager_config.empty()) {
+    // Engine created a SWA group but this executor has no manager: SWA block ids will not
+    // resolve to device pointers and the GDN/DSA snapshot path degrades to a no-op.
+    KLLM_LOG_ERROR << "Executor has no SWA block allocator manager; the SWA pool sent by the engine is dropped. "
+                      "SWA block ids will not resolve to device pointers.";
   }
   // Initialize the Mamba state pool allocator manager (after FA/SWA, aligned with their order).
   if (mamba_block_allocator_manager_ && !real_req->mamba_block_allocator_manager_config.empty()) {

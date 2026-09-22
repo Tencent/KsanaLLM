@@ -20,6 +20,7 @@
 #include "pd_v2/public/pd_v2_connector.h"
 #include "runtime/hidden_unit_buffer_pool.h"
 #include "runtime/model_instance.h"
+#include "utils/memory_allocator_interface.h"
 
 #ifdef ENABLE_CUDA
 #  include "executor/nccl_executor_handler.h"
@@ -52,6 +53,9 @@ class InferenceExecutor {
 
   // Load model weights. Called by IPC LoadWeight callback.
   void LoadWeights();
+
+  // 幂等补建 SWA 块分配管理器：布局在模型加载期才注册、晚于 Initialize()，故 LoadWeights() 再问一次。
+  void EnsureSwaBlockAllocatorManager();
 
  private:
   // pd_v2 引导：委托 pd_v2 层完成 dlopen + connector 创建/初始化
@@ -90,6 +94,9 @@ class InferenceExecutor {
 
   // The loaded model weight.
   std::shared_ptr<BaseWeight> weight_ = nullptr;
+
+  // The allocator shared by the block allocator managers (KV / SWA / mamba).
+  std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = nullptr;
 
   // The block allocator manager, used to manage device memory and kv block.
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager_ = nullptr;

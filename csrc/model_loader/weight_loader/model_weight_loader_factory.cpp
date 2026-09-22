@@ -121,11 +121,11 @@ Status ModelWeightLoaderFactory::CreateModelWeightLoader(ModelArchitecture model
       break;
     }
     case ModelArchitecture::ARCH_QWEN3_5: {
-      model_weight_loader = std::make_shared<Qwen3_5WeightLoader>(model_config, env, context);
+      model_weight_loader = std::make_shared<Qwen35WeightLoader>(model_config, env, context);
       break;
     }
     case ModelArchitecture::ARCH_QWEN3_5_MOE: {
-      model_weight_loader = std::make_shared<Qwen3_5MoeWeightLoader>(model_config, env, context);
+      model_weight_loader = std::make_shared<Qwen35MoeWeightLoader>(model_config, env, context);
       break;
     }
     default: {

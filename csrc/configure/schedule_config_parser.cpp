@@ -548,6 +548,11 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
       KLLM_LOG_INFO << "Automatically activate Flash MLA for MLA models, setting block_token_num to 64 for flash_mla";
     }
   }
+  // linear-attn：block_token_num 必须 = 快照边界 64（FA 块满即发布一个快照）。
+  if (model_config.use_linear_attn) {
+    block_manager_config_.device_allocator_config.block_token_num = 64;
+    KLLM_LOG_INFO << "Automatically set block_token_num to 64 for linear-attn (FA block = state snapshot block)";
+  }
   block_manager_config_.host_allocator_config.block_token_num =
       block_manager_config_.device_allocator_config.block_token_num;
   runtime_config_.attn_backend_config.block_token_num = block_manager_config_.device_allocator_config.block_token_num;
@@ -634,13 +639,6 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
                           "will change min_flexible_cache_num as 0";
       cache_manager_config_.min_flexible_cache_num = 0;
     }
-  }
-
-  // TODO(lioshen): support GDN prefix cache
-  if (model_config.use_linear_attn && cache_manager_config_.enable_prefix_caching) {
-    KLLM_LOG_WARNING << "PrefixCaching not support hybrid linear-attn (GDN) model, will change "
-                        "enable_prefix_caching as false";
-    cache_manager_config_.enable_prefix_caching = false;
   }
 
   // DSv4 模型要求 split_fuse_token_num 必须是 block_token_num 的整数倍, 原因:
@@ -1423,6 +1421,19 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
   runtime_config_.enable_prefix_caching =
       cache_manager_config_.enable_prefix_caching || batch_scheduler_config_.split_fuse_token_num > 0;
   runtime_config_.enable_flexible_caching = cache_manager_config_.min_flexible_cache_num > 0;
+  // D2D 快照开关：linear-attn 且 cache_manager 的 prefix cache 开（runtime 口径含 split-fuse，更宽）。
+  runtime_config_.linear_attn_snapshot_enabled =
+      model_config.use_linear_attn && cache_manager_config_.enable_prefix_caching;
+
+  // 快照只在块末发布 ⇒ split_fuse 必须按块对齐，否则 chunk 停在块中间、快照发不出去（报错不 round-down）。
+  if (runtime_config_.linear_attn_snapshot_enabled && batch_scheduler_config_.split_fuse_token_num > 0) {
+    const size_t block_token_num = block_manager_config_.device_allocator_config.block_token_num;
+    KLLM_CHECK_WITH_INFO(batch_scheduler_config_.split_fuse_token_num % block_token_num == 0,
+                         fmt::format("linear-attn prefix cache requires split_fuse_token_num ({}) to be a multiple of "
+                                     "block_token_num ({}); set yaml setting.batch_scheduler.split_fuse_token_num "
+                                     "to {} or any multiple.",
+                                     batch_scheduler_config_.split_fuse_token_num, block_token_num, block_token_num));
+  }
 
   // Prefix is finalized here (includes split-fuse). Same mutex as ParseScheduleConfig.
   if (runtime_config_.enable_cuda_graph && runtime_config_.enable_prefix_caching) {
@@ -1435,6 +1446,9 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
   // Propagate SWA sliding_window_size from DeepSeek v4 model config.
   if (model_config.dsv4_attn != nullptr) {
     cache_manager_config_.sliding_window_size = model_config.dsv4_attn->sliding_window;
+  } else if (model_config.use_linear_attn) {
+    // linear-attn：SWA 块存 state 快照、不是滑动窗口，故窗口取 1。
+    cache_manager_config_.sliding_window_size = 1;
   }
 
   return Status();
@@ -1446,6 +1460,12 @@ void ScheduleConfigParser::InitializeKVCacheConfigs(const BaseModelConfig &model
   const auto kv_cache_layout = block_cache_layout->GetBlockCacheLayout("kv-cache");
   runtime_config_.attn_backend_config.block_size = kv_cache_layout->GetBlockCacheSize();
   runtime_config_.attn_backend_config.layer_num_per_block = kv_cache_layout->GetLayerNumPerBlock();
+  // The flat KV block id is scaled by the *occupied* planes (see AppendFlatKVCacheBlkIds).
+  runtime_config_.attn_backend_config.full_attention_layer_num = kv_cache_layout->FullAttentionLayerNum();
+  KLLM_LOG_INFO << fmt::format("kv-cache layout: block_size={}, layer_num_per_block={}, full_attention_layer_num={}",
+                               runtime_config_.attn_backend_config.block_size,
+                               runtime_config_.attn_backend_config.layer_num_per_block,
+                               runtime_config_.attn_backend_config.full_attention_layer_num);
 
   // The Draft layout is a separate physical pool; keep its block size out of
   // attn_backend_config.block_size, which describes Target addressing only.

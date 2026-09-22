@@ -389,6 +389,9 @@ struct AttnBackendConfig {
   // Layers packed into one "kv-cache" block. Includes MTP nextn; excludes EAGLE3 Draft.
   size_t layer_num_per_block{0};
 
+  // Layers that occupy KV slots; linear-attn layers have no cache and are not counted.
+  size_t full_attention_layer_num{0};
+
   // "kv_cache.dtype" specified in the yaml config
   std::string kv_cache_dtype_str = "auto";
 
@@ -486,6 +489,8 @@ struct RuntimeConfig {
   bool enable_prefix_caching = false;
   bool enable_flexible_caching = false;
   bool enable_batch_shared = false;
+  // D2D 快照开关（linear-attn + prefix cache 开，UpdateModelConfig 派生）：截断与发布以此为准。
+  bool linear_attn_snapshot_enabled = false;
 
   // EPLB related configurations
   bool enable_dump_eplb_data = false;  // Whether to dump EPLB topk_ids data

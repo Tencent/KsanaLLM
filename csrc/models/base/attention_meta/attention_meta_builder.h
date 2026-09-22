@@ -72,6 +72,9 @@ struct SharedAttentionMeta {
   virtual const IndexerSharedAttentionMeta* GetIndexer() const { return nullptr; }
   virtual KpoolSharedAttentionMeta* GetKpool() { return nullptr; }
   virtual const KpoolSharedAttentionMeta* GetKpool() const { return nullptr; }
+
+  // 每步下发的 forward 类型（主 forward / MTP 草稿步 / …）：只有需要它的模型 override。
+  virtual void SetRunMode(RunMode) {}
 };
 
 // Shared attention tensors and reusable host scratch buffers owned by ModelInput.

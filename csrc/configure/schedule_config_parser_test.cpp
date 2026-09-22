@@ -2980,4 +2980,83 @@ TEST_F(ScheduleConfigParserTest, GlobalContextCombinesMtpAndEagle3Steps) {
   EXPECT_EQ(global_context.GetDraftStepNum(), 5u);
 }
 
+// ── GDN prefix cache: split_fuse_token_num 必须是 block_token_num (GDN 下钉成 64) 的整数倍 ──
+// 校验在 UpdateModelConfig 里（linear_attn_snapshot_enabled = linear-attn 模型 && prefix cache 开 才算出来），
+// 故 ParseScheduleConfig 通过后还要看 UpdateModelConfig 是否抛。
+// 合法: split_fuse_token_num == block_token_num (64), 必须通过。
+TEST_F(ScheduleConfigParserTest, GdnChunkPrefillAcceptsAlignedSplitFuse) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, /*split_fuse_token_num=*/64);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;  // 绕开 UpdateModelConfig 的 tp 整除检查（它在本用例要走的路径上）
+  model_config->use_linear_attn = true;  // 真实模型由 config parser 置位
+
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  EXPECT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+}
+
+// 非法: 100 不是 64 的倍数, UpdateModelConfig 必须抛。
+TEST_F(ScheduleConfigParserTest, GdnChunkPrefillRejectsNonAlignedSplitFuse) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, /*split_fuse_token_num=*/100);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;  // 绕开 UpdateModelConfig 的 tp 整除检查（它在本用例要走的路径上）
+  model_config->use_linear_attn = true;  // 真实模型由 config parser 置位
+
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  EXPECT_ANY_THROW(parser_->UpdateModelConfig(*model_config));
+}
+
+// 边界: split_fuse_token_num == 0（禁用 split-fuse）跳过校验。
+TEST_F(ScheduleConfigParserTest, GdnChunkPrefillSkipsCheckWhenSplitFuseDisabled) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, /*split_fuse_token_num=*/0);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;  // 绕开 UpdateModelConfig 的 tp 整除检查（它在本用例要走的路径上）
+  model_config->use_linear_attn = true;  // 真实模型由 config parser 置位
+
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  EXPECT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+}
+
+// 隔离性: GDN 模型但 prefix cache 关（gdn_snapshot=false）时, 非对齐的 split_fuse 不触发该 check。
+TEST_F(ScheduleConfigParserTest, GdnWithoutPrefixCacheSkipsCheck) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/false, /*split_fuse_token_num=*/100);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;  // 绕开 UpdateModelConfig 的 tp 整除检查（它在本用例要走的路径上）
+  model_config->use_linear_attn = true;  // 真实模型由 config parser 置位
+
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  EXPECT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+}
+
 }  // namespace ksana_llm

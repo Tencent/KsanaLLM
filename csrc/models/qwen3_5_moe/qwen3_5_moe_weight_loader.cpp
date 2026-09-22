@@ -16,15 +16,15 @@
 #include "utils/memory_utils.h"
 
 namespace ksana_llm {
-Qwen3_5MoeWeightLoader::Qwen3_5MoeWeightLoader(std::shared_ptr<BaseModelConfig> model_config,
+Qwen35MoeWeightLoader::Qwen35MoeWeightLoader(std::shared_ptr<BaseModelConfig> model_config,
                                                std::shared_ptr<Environment> env,
                                                std::shared_ptr<Context> context)
-    : Qwen3_5WeightLoader(model_config, env, context) {
-  // 工厂按 model_type=qwen3_5_moe 分发，model_config_ 必为 Qwen3_5Config。
-  has_shared_experts_ = std::static_pointer_cast<Qwen3_5Config>(model_config_)->has_shared_experts;
+    : Qwen35WeightLoader(model_config, env, context) {
+  // 工厂按 model_type=qwen3_5_moe 分发，model_config_ 必为 Qwen35Config。
+  has_shared_experts_ = std::static_pointer_cast<Qwen35Config>(model_config_)->has_shared_experts;
 }
 
-Status Qwen3_5MoeWeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
+Status Qwen35MoeWeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
   int lower_layer_idx = pipeline_config_.lower_layer_idx;
   int upper_layer_idx = pipeline_config_.upper_layer_idx;
   const bool mtp_enabled = pipeline_config_.lower_nextn_layer_idx >= 0;
@@ -65,7 +65,7 @@ static int ParseExpertIdx(const std::string& weight_name) {
   return std::stoi(weight_name.substr(pos, end - pos));
 }
 
-Status Qwen3_5MoeWeightLoader::ProcessModelWeights(
+Status Qwen35MoeWeightLoader::ProcessModelWeights(
     const std::unordered_map<std::string, Tensor>& host_model_weights, int dev_rank,
     std::unordered_map<std::string, Tensor>& device_model_weights,
     std::unordered_map<std::string, Tensor>& left_host_weights) {
@@ -75,7 +75,7 @@ Status Qwen3_5MoeWeightLoader::ProcessModelWeights(
 
   // EP 切分（K3/DSv3 同式）：本 rank 持有的全局 expert 区间 + expert_map；
   // 专家 inter 维按 moe_tensor_para_size（= tp / ep）切，moe_tp_rank = dev_rank / ep。
-  auto cfg = std::dynamic_pointer_cast<Qwen3_5Config>(model_config_);
+  auto cfg = std::dynamic_pointer_cast<Qwen35Config>(model_config_);
   const size_t num_experts = cfg ? cfg->moe_config.num_experts : 256;
   const size_t expert_world_size = runtime_config_.parallel_basic_config.expert_world_size;
   const size_t expert_para_size = runtime_config_.parallel_basic_config.expert_parallel_size;
@@ -303,7 +303,7 @@ Status Qwen3_5MoeWeightLoader::ProcessModelWeights(
   return Status();
 }
 
-Status Qwen3_5MoeWeightLoader::ProcessExpertsProj(
+Status Qwen35MoeWeightLoader::ProcessExpertsProj(
     std::unordered_map<std::string, Tensor>& device_model_weights,
     const std::string& weight_prefix_name, int dev_rank) {
   // 已 fused 3D（ProcessModelWeights 存为 up_gate_proj.weight）则跳过合并。
@@ -312,7 +312,7 @@ Status Qwen3_5MoeWeightLoader::ProcessExpertsProj(
     return Status();
   }
 
-  auto cfg = std::dynamic_pointer_cast<Qwen3_5Config>(model_config_);
+  auto cfg = std::dynamic_pointer_cast<Qwen35Config>(model_config_);
   size_t num_experts = cfg ? cfg->moe_config.num_experts : 256;
   size_t moe_inter = cfg ? cfg->moe_config.moe_inter_size : 512;
   size_t hidden = cfg ? cfg->hidden_units : 2048;
@@ -387,7 +387,7 @@ Status Qwen3_5MoeWeightLoader::ProcessExpertsProj(
   return Status();
 }
 
-Status Qwen3_5MoeWeightLoader::PostProcessModelWeights(
+Status Qwen35MoeWeightLoader::PostProcessModelWeights(
     std::unordered_map<std::string, Tensor>& dev_weights_map, int dev_rank) {
   KLLM_LOG_DEBUG << "PostProcessModelWeights START, dev_rank=" << dev_rank
                 << ", layer_range=[" << pipeline_config_.lower_layer_idx
@@ -395,7 +395,7 @@ Status Qwen3_5MoeWeightLoader::PostProcessModelWeights(
 
   // 层循环前统一 cast（fp8 blockgemm 按 float* 读 scale，需先转 FP32）。
   {
-    auto cfg = std::dynamic_pointer_cast<Qwen3_5Config>(model_config_);
+    auto cfg = std::dynamic_pointer_cast<Qwen35Config>(model_config_);
     if (cfg) {
       STATUS_CHECK_RETURN(CastGdnFp32ParamsAndTargetDtype(dev_weights_map, dev_rank, cfg->weight_data_type));
     }
@@ -480,7 +480,7 @@ Status Qwen3_5MoeWeightLoader::PostProcessModelWeights(
   return Status();
 }
 
-Status Qwen3_5MoeWeightLoader::InitExpertMap(const size_t num_experts, const size_t expert_start_id,
+Status Qwen35MoeWeightLoader::InitExpertMap(const size_t num_experts, const size_t expert_start_id,
                                              const size_t expert_end_id, int dev_rank,
                                              std::vector<std::vector<int>>& expert_map,
                                              std::unordered_map<std::string, Tensor>& device_model_weights) {

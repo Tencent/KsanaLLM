@@ -205,7 +205,7 @@ Status GatedDeltaNetLayer::ForwardT(const GdnPrefillInputs& inputs, bfloat16* ga
   bfloat16* gated_o_out = gated_o != nullptr ? gated_o : plan.gated_o;
   float* rstd = plan.rstd;
   // Multi-sequence varlen 元数据（chunk_offsets/chunk_indices/conv1d helper/
-  // h0_offsets）由 builder 构建于 Qwen3_5SharedAttentionMeta 的缓存，本层直接
+  // h0_offsets）由 builder 构建于 Qwen35SharedAttentionMeta 的缓存，本层直接
   // 消费 device 指针（同一次 forward 全层一致）。
   KLLM_CHECK_WITH_INFO(common.state_base != nullptr,
                        "GatedDeltaNetLayer::ForwardT requires state pool base (inputs.common.state_base).");

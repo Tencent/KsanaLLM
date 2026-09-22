@@ -279,14 +279,15 @@ void ExecutorInferRequest::AppendFlatKVCacheBlkIds(uint32_t layer_num, size_t at
                        ->GetBlocksBaseId();
   const auto *base_cfg = model_instance->GetBaseModelConfig().get();
   size_t layer_num_per_block = layer_num;
-  if (base_cfg->mla != nullptr && base_cfg->dsa == nullptr) {
+  {
     RuntimeConfig runtime_config;
     Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config);
-    // ATB MLA page id = block_id × 每 block 层数。EAGLE3 的 layer_num 含逻辑 nextn 层，但 Target MLA block
-    // 只缓存物理层（nextn KV 在 Draft pool）， 必须改用 layout 的 layer_num_per_block，否则 stride 会多乘一层、page
-    // 寻址错位。
-    if (runtime_config.attn_backend_config.layer_num_per_block > 0) {
-      layer_num_per_block = runtime_config.attn_backend_config.layer_num_per_block;
+    const auto &attn_cfg = runtime_config.attn_backend_config;
+    // 页号 = 块号 × 每块层数（EAGLE3 草稿层、linear-attn 层不占块）。
+    if (base_cfg->mla != nullptr && base_cfg->dsa == nullptr) {
+      if (attn_cfg.layer_num_per_block > 0) layer_num_per_block = attn_cfg.layer_num_per_block;
+    } else if (attn_cfg.full_attention_layer_num > 0) {
+      layer_num_per_block = attn_cfg.full_attention_layer_num;
     }
   }
 
@@ -300,7 +301,7 @@ void ExecutorInferRequest::AppendFlatKVCacheBlkIds(uint32_t layer_num, size_t at
       blk_ids.emplace_back(original_block_id * layer_num_per_block);
     } else {
       // NOTE(karlluo): only support bfloat16 or float16, so we just dedicate sizeof(float16) here
-      blk_ids.emplace_back(original_block_id * layer_num * 2);
+      blk_ids.emplace_back(static_cast<int32_t>(original_block_id * layer_num_per_block * 2));
     }
   }
 }

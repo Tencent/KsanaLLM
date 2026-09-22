@@ -127,6 +127,27 @@ void InferenceExecutor::LoadWeights() {
   weight_ = dev_weight;
   model_runner_->SetModelWeight(weight_);
   model_instance_->SetModelWeight(weight_);
+  // 此刻 SWA 布局已注册且早于引擎下发 CreateBlockManager（见函数注释），补建一次。
+  EnsureSwaBlockAllocatorManager();
+}
+
+// SWA 布局在模型加载期（ResetPipelineConfig IPC）才注册，晚于 Initialize()；引擎在 LoadWeights 返回后才建组下发。
+void InferenceExecutor::EnsureSwaBlockAllocatorManager() {
+  if (swa_block_allocator_manager_ != nullptr) return;  // 幂等：已建则跳过
+  CacheManagerConfig cache_manager_config;
+  BlockManagerConfig block_manager_config;
+  if (!env_->GetCacheManagerConfig(cache_manager_config).OK() ||
+      !env_->GetBlockManagerConfig(block_manager_config).OK()) {
+    return;
+  }
+  // 与 engine 建 SWA 组同条件：布局已注册（swa_block_size > 0）且 SWA 开启。
+  if (cache_manager_config.sliding_window_size > 0 && block_manager_config.swa_device_allocator_config.block_size > 0) {
+    KLLM_LOG_INFO << "InferenceExecutor create SWA block allocator manager, sliding_window="
+                  << cache_manager_config.sliding_window_size;
+    swa_block_allocator_manager_ = std::make_shared<BlockAllocatorManager>(false, memory_allocator_, context_);
+    ipc_func_wrapper_->SetSwaBlockAllocatorManager(swa_block_allocator_manager_);
+    model_runner_->SetSwaBlockAllocatorManager(swa_block_allocator_manager_);
+  }
 }
 
 Status InferenceExecutor::Initialize() {
@@ -215,29 +236,23 @@ Status InferenceExecutor::Initialize() {
 #endif
 
   // Set block manager, created in ipc function.
-  std::shared_ptr<MemoryAllocatorInterface> memory_allocator = std::make_shared<MemoryAllocator>();
-  block_allocator_manager_ = std::make_shared<BlockAllocatorManager>(false, memory_allocator, context_);
+  memory_allocator_ = std::make_shared<MemoryAllocator>();
+  block_allocator_manager_ = std::make_shared<BlockAllocatorManager>(false, memory_allocator_, context_);
   int dp_group_id = context_->device->GetDeviceId() / context_->global->GetAttentionTensorParallelSize();
   int device_idx_in_dp_group = context_->device->GetDeviceId() % context_->global->GetAttentionTensorParallelSize();
   ipc_func_wrapper_->SetBlockAllocatorManager(block_allocator_manager_, dp_group_id);
 
   if (runtime_config.eagle3_step_num > 0) {
     KLLM_LOG_INFO << "InferenceExecutor create EAGLE3 Draft block allocator manager";
-    draft_block_allocator_manager_ = std::make_shared<BlockAllocatorManager>(false, memory_allocator, context_);
+    draft_block_allocator_manager_ = std::make_shared<BlockAllocatorManager>(false, memory_allocator_, context_);
     ipc_func_wrapper_->SetDraftBlockAllocatorManager(draft_block_allocator_manager_);
   }
 
-  // Create and register the SWA block allocator manager only when SWA is enabled,
-  // indicated by dsv4_attn_config.sliding_window > 0.
-  uint32_t sliding_window = base_cfg->dsv4_attn ? base_cfg->dsv4_attn->sliding_window : 0;
-  if (sliding_window > 0) {
-    KLLM_LOG_INFO << "InferenceExecutor create SWA block allocator manager, sliding_window=" << sliding_window;
-    swa_block_allocator_manager_ = std::make_shared<BlockAllocatorManager>(false, memory_allocator, context_);
-    ipc_func_wrapper_->SetSwaBlockAllocatorManager(swa_block_allocator_manager_);
-  }
+  // SWA 管理器：这里布局可能还没注册，LoadWeights 里会再问一次（见函数注释）。
+  EnsureSwaBlockAllocatorManager();
 
   if (base_cfg->use_linear_attn) {
-    mamba_block_allocator_manager_ = std::make_shared<BlockAllocatorManager>(false, memory_allocator, context_);
+    mamba_block_allocator_manager_ = std::make_shared<BlockAllocatorManager>(false, memory_allocator_, context_);
     ipc_func_wrapper_->SetMambaBlockAllocatorManager(mamba_block_allocator_manager_);
   }
 

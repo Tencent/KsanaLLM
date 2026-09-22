@@ -26,16 +26,16 @@
 
 namespace ksana_llm {
 
-class Qwen3_5MoeDecoderLayer {
+class Qwen35MoeDecoderLayer {
  public:
-  Qwen3_5MoeDecoderLayer(int layer_idx, bool is_full_attn, TensorBuffer* moe_buffer,
+  Qwen35MoeDecoderLayer(int layer_idx, bool is_full_attn, TensorBuffer* moe_buffer,
                          TensorBuffer* share_gating_buffer, LayerCreationContext& creation_context,
                          ModelCreationConfig& model_creation_config);
-  ~Qwen3_5MoeDecoderLayer() = default;
+  ~Qwen35MoeDecoderLayer() = default;
 
   Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
-                 ForwardingContext& forwarding_context, Qwen3_5SharedAttentionMeta& shared,
-                 Qwen3_5FlashAttentionMeta& flash);
+                 ForwardingContext& forwarding_context, Qwen35SharedAttentionMeta& shared,
+                 Qwen35FlashAttentionMeta& flash);
 
  private:
   int layer_idx_;
@@ -67,12 +67,12 @@ class Qwen3_5MoeDecoderLayer {
   TensorBuffer* share_gating_buffer_;
 };
 
-class Qwen3_5MoeModel : public CommonModel {
+class Qwen35MoeModel : public CommonModel {
  public:
-  Qwen3_5MoeModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+  Qwen35MoeModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
                   std::shared_ptr<BaseWeight> base_weight,
                   std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
-  ~Qwen3_5MoeModel() = default;
+  ~Qwen35MoeModel() = default;
 
  private:
   Status CreateLayers(LayerCreationContext& creation_context,
@@ -92,7 +92,7 @@ class Qwen3_5MoeModel : public CommonModel {
       const AttentionMetaCreator::Config& config) override;
 
  private:
-  std::vector<std::shared_ptr<Qwen3_5MoeDecoderLayer>> layers_;
+  std::vector<std::shared_ptr<Qwen35MoeDecoderLayer>> layers_;
   TensorBuffer* moe_buffer_ = nullptr;
   TensorBuffer* share_gating_buffer_ = nullptr;
   int num_layers_ = 0;
@@ -100,7 +100,7 @@ class Qwen3_5MoeModel : public CommonModel {
   // MTP layer (kNextN path via MtpDecoder / DraftModelInterface). kNextN runs
   // only this FA+MoE layer, skipping the main GDN backbone. Draft verification
   // on the next kMain feeds draft tokens into the main GDN spec-decode path.
-  std::unordered_map<int, std::shared_ptr<Qwen3_5MtpLayer<Qwen3_5MoeDecoderLayer>>> nextn_layers_;
+  std::unordered_map<int, std::shared_ptr<Qwen35MtpLayer<Qwen35MoeDecoderLayer>>> nextn_layers_;
 
   // Next-step hidden buffer for MTP (owned by the model; injected into the
   // forwarding buffers so the main LmHead saves the last-token hidden).

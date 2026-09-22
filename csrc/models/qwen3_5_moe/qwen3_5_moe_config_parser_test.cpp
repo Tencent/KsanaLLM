@@ -17,10 +17,10 @@ using namespace ksana_llm;
 
 namespace ksana_llm {
 
-// Qwen3_5MoeConfigParser 单测：主干委托 Dense parser，再叠加 MoE FFN 字段，纯 CPU。
-class Qwen3_5MoeConfigParserTest : public testing::Test {
+// Qwen35MoeConfigParser 单测：主干委托 Dense parser，再叠加 MoE FFN 字段，纯 CPU。
+class Qwen35MoeConfigParserTest : public testing::Test {
  protected:
-  void SetUp() override { parser_ = std::make_unique<Qwen3_5MoeConfigParser>(); }
+  void SetUp() override { parser_ = std::make_unique<Qwen35MoeConfigParser>(); }
 
   void TearDown() override { parser_.reset(); }
 
@@ -54,21 +54,21 @@ class Qwen3_5MoeConfigParserTest : public testing::Test {
             {"shared_expert_intermediate_size", 512}};
   }
 
-  // Parse and downcast to Qwen3_5MoeConfig; asserts the parse succeeded.
-  std::shared_ptr<Qwen3_5MoeConfig> ParseConfig(const nlohmann::json &config_json) {
+  // Parse and downcast to Qwen35MoeConfig; asserts the parse succeeded.
+  std::shared_ptr<Qwen35MoeConfig> ParseConfig(const nlohmann::json &config_json) {
     ParallelismBasicConfig parallel_basic_config;
     parallel_basic_config.tensor_parallel_size = 1;
     std::shared_ptr<BaseModelConfig> model_config;
     Status status = parser_->ParseModelConfig(config_json, parallel_basic_config, "", model_config);
     EXPECT_TRUE(status.OK()) << status.GetMessage();
-    return std::dynamic_pointer_cast<Qwen3_5MoeConfig>(model_config);
+    return std::dynamic_pointer_cast<Qwen35MoeConfig>(model_config);
   }
 
-  std::unique_ptr<Qwen3_5MoeConfigParser> parser_;
+  std::unique_ptr<Qwen35MoeConfigParser> parser_;
 };
 
-// Dense backbone fields are inherited via delegation to Qwen3_5ConfigParser.
-TEST_F(Qwen3_5MoeConfigParserTest, InheritsDenseBackboneFields) {
+// Dense backbone fields are inherited via delegation to Qwen35ConfigParser.
+TEST_F(Qwen35MoeConfigParserTest, InheritsDenseBackboneFields) {
   auto cfg = ParseConfig(CreateBaseConfig());
   ASSERT_NE(cfg, nullptr);
 
@@ -88,7 +88,7 @@ TEST_F(Qwen3_5MoeConfigParserTest, InheritsDenseBackboneFields) {
 }
 
 // MoE FFN fields are parsed from an explicit config.
-TEST_F(Qwen3_5MoeConfigParserTest, ParseMoeFieldsExplicit) {
+TEST_F(Qwen35MoeConfigParserTest, ParseMoeFieldsExplicit) {
   auto cfg = ParseConfig(CreateBaseConfig());
   ASSERT_NE(cfg, nullptr);
 
@@ -103,7 +103,7 @@ TEST_F(Qwen3_5MoeConfigParserTest, ParseMoeFieldsExplicit) {
 }
 
 // MoE fields fall back to documented defaults when absent.
-TEST_F(Qwen3_5MoeConfigParserTest, ParseMoeFieldsDefaults) {
+TEST_F(Qwen35MoeConfigParserTest, ParseMoeFieldsDefaults) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json.erase("num_experts");
   cfg_json.erase("num_experts_per_tok");
@@ -123,7 +123,7 @@ TEST_F(Qwen3_5MoeConfigParserTest, ParseMoeFieldsDefaults) {
 }
 
 // When shared_expert_intermediate_size is absent it falls back to moe_inter_size.
-TEST_F(Qwen3_5MoeConfigParserTest, SharedExpertInterSizeFallsBackToMoeInter) {
+TEST_F(Qwen35MoeConfigParserTest, SharedExpertInterSizeFallsBackToMoeInter) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json.erase("shared_expert_intermediate_size");
   cfg_json["moe_intermediate_size"] = 1024;
@@ -135,7 +135,7 @@ TEST_F(Qwen3_5MoeConfigParserTest, SharedExpertInterSizeFallsBackToMoeInter) {
 }
 
 // Explicit num_shared_experts=0 disables shared experts (gate mirrors kimi_k3).
-TEST_F(Qwen3_5MoeConfigParserTest, ZeroSharedExpertsDisablesSharedExperts) {
+TEST_F(Qwen35MoeConfigParserTest, ZeroSharedExpertsDisablesSharedExperts) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json["num_shared_experts"] = 0;
 
@@ -146,14 +146,14 @@ TEST_F(Qwen3_5MoeConfigParserTest, ZeroSharedExpertsDisablesSharedExperts) {
 }
 
 // use_vllm_moe is unconditionally true (block-fp8 registers only on the vLLM backend).
-TEST_F(Qwen3_5MoeConfigParserTest, UseVllmMoeAlwaysTrue) {
+TEST_F(Qwen35MoeConfigParserTest, UseVllmMoeAlwaysTrue) {
   auto cfg = ParseConfig(CreateBaseConfig());
   ASSERT_NE(cfg, nullptr);
   EXPECT_TRUE(cfg->moe_config.use_vllm_moe);
 }
 
 // Block-fp8 quant is parsed via delegation to the dense parser.
-TEST_F(Qwen3_5MoeConfigParserTest, ParseBlockFp8QuantConfig) {
+TEST_F(Qwen35MoeConfigParserTest, ParseBlockFp8QuantConfig) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json["quantization_config"] = {
       {"quant_method", "fp8"}, {"activation_scheme", "dynamic"}, {"weight_block_size", {128, 128}}};
@@ -166,7 +166,7 @@ TEST_F(Qwen3_5MoeConfigParserTest, ParseBlockFp8QuantConfig) {
 }
 
 // MoE 覆盖项 + 委托 Dense 主干（executor 端 parser 路径）。
-TEST_F(Qwen3_5MoeConfigParserTest, ParseMoeFieldsWithDelegatedGdn) {
+TEST_F(Qwen35MoeConfigParserTest, ParseMoeFieldsWithDelegatedGdn) {
   nlohmann::json cfg_json = CreateBaseConfig();
   auto cfg = ParseConfig(cfg_json);
 

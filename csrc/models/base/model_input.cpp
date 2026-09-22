@@ -489,6 +489,9 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
 
   infer_stage = forward_reqs.front().infer_stage;  // for NPU
 
+  // 本步 forward 类型下发；需要它的模型（GDN）据此区分主 forward 与 MTP 草稿步。
+  shared_attention_meta->SetRunMode(run_mode);
+
   PrepareInputInfo(forward_reqs);
 
   dp_context_tokens = 0;

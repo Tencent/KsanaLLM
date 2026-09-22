@@ -740,7 +740,8 @@ std::unique_ptr<PdV2SimNode> MultiNodeTopology::BuildNode(NodeRole role, const s
   auto eds = std::make_shared<EventDrivenScheduleProcessor>(attn_dp_size, /*pipeline_stage_count=*/1,
                                                             node->batch_scheduler_config.max_pp_batch_num,
                                                             node->batch_scheduler_config.enable_executor_build_ahead);
-  eds->SetScheduleBackend(std::make_shared<ContinuousBatchingBackend>(node->batch_scheduler_config));
+  eds->SetScheduleBackend(
+      std::make_shared<ContinuousBatchingBackend>(node->batch_scheduler_config, node->runtime_config));
   eds->SetCacheManagers({node->cache_manager});
   auto hook_manager = std::make_shared<ScheduleHookManager>();
 

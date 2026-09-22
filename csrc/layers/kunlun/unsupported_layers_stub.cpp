@@ -251,7 +251,7 @@ GatedDeltaNetAttention::GatedDeltaNetAttention(int, LayerCreationContext&, Model
     : layer_(std::make_unique<GatedDeltaNetLayer>()) {}
 
 Status GatedDeltaNetAttention::Forward(std::vector<Tensor>&, std::vector<Tensor>&, ForwardingContext&,
-                                       Qwen3_5SharedAttentionMeta&, Qwen3_5FlashAttentionMeta&) {
+                                       Qwen35SharedAttentionMeta&, Qwen35FlashAttentionMeta&) {
   KLLM_THROW("GatedDeltaNetAttention not supported on Kunlun.");
 }
 

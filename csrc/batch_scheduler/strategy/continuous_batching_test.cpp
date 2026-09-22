@@ -123,6 +123,11 @@ class ContinuousBatchingTest : public testing::Test {
     if (test_name.find("ProcessMTPDecodeTransferQueueTest") != std::string::npos) {
       runtime_config.mtp_step_num = 1;
     }
+    // GDN 截断用例：打开 runtime 侧开关（生产由 parser 派生）。
+    if (test_name.find("GdnPrefill") != std::string::npos) {
+      runtime_config.linear_attn_snapshot_enabled = true;
+      runtime_config.attn_backend_config.block_token_num = 64;
+    }
 
     continuous_batching_strategy_ =
         std::make_shared<ContinuousBatchingStrategyTest>(batch_scheduler_config, runtime_config);
@@ -997,7 +1002,18 @@ class ContinuousBatchingBackendKvPressureTest : public testing::Test {
     schedule_context_.SetDpCacheManagers(&dp_cache_managers_);
     schedule_context_.SetCurrentMultiBatchId(0);
 
-    backend_ = std::make_shared<ContinuousBatchingBackend>(cfg_);
+    // GDN 截断用例：打开 runtime 侧开关（生产由 parser 派生）。
+    const auto* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
+    if (test_info != nullptr && std::string(test_info->name()).find("GdnPrefill") != std::string::npos) {
+      runtime_config_.linear_attn_snapshot_enabled = true;
+      runtime_config_.attn_backend_config.block_token_num = 64;
+      // 关掉 split-fuse：fixture 默认 256 会把 448 再截一刀，看不到 GDN 自己的边界。
+      cfg_.split_fuse_token_num = 0;
+      // 给足块数：usable_blocks=0 时请求被跳过，is_last_prefill_step 停在默认 true。
+      cache_manager_->usable_blocks = 1024;
+    }
+
+    backend_ = std::make_shared<ContinuousBatchingBackend>(cfg_, runtime_config_);
     backend_->SetWorkloadBalancer(std::make_shared<BasicWorkloadBalancer>(
         /*dp_num=*/1, static_cast<size_t>(cfg_.max_batch_size), static_cast<size_t>(cfg_.max_decode_tokens_per_req),
         static_cast<size_t>(cfg_.max_step_token_num)));
@@ -1058,6 +1074,7 @@ class ContinuousBatchingBackendKvPressureTest : public testing::Test {
   }
 
   BatchSchedulerConfig cfg_;
+  RuntimeConfig runtime_config_;
   std::shared_ptr<ControllableCacheManager> cache_manager_;
   std::vector<std::shared_ptr<CacheManagerInterface>> dp_cache_managers_;
   ScheduleState schedule_state_;
@@ -1199,4 +1216,99 @@ TEST_F(ContinuousBatchingBackendKvPressureTest, PrefillSelfRecomputeSoleSurvivor
   EXPECT_TRUE(FilterRecompute(events).empty());
   EXPECT_FALSE(planning_batch_->dp_batches[0].running_reqs.empty());
   EXPECT_EQ(planning_batch_->dp_batches[0].running_reqs.count(sole->req_id), 1u);
+}
+
+TEST_F(ContinuousBatchingBackendKvPressureTest, GdnPrefillTruncatedToSnapshotBoundary) {
+  cache_manager_->allocate_ok = true;
+
+  auto prefill_req = MakeRequest(/*req_id=*/3001, /*token_len=*/500);
+  prefill_req->block_token_num = 64;  // GDN 下 = 快照边界
+  ArmPartialPrefill(prefill_req, /*kv_blocks=*/0, /*prefill_start_offset=*/0, /*remaining_prefill_tokens=*/500);
+
+  auto& dp_state = schedule_state_.schedule_states[0][0];
+  dp_state.prefilling_reqs.push_back(prefill_req);
+
+  std::vector<ScheduleBackendEvent> events;
+  backend_->Schedule(schedule_context_, planning_batches_, events);
+
+  // AddRunningReq 走 SetPlanningTask（工作量移交 task 并 Reset planning_workload_），故断言看 task 侧。
+  EXPECT_EQ(prefill_req->GetPlanningTask().workload.prefill_token_num, 448u);
+  EXPECT_EQ(prefill_req->GetRemainingWorkload().prefill_start_offset, 448u);
+  EXPECT_EQ(prefill_req->GetRemainingWorkload().prefill_token_num, 52u);
+  EXPECT_FALSE(prefill_req->is_last_prefill_step);
+}
+
+TEST_F(ContinuousBatchingBackendKvPressureTest, GdnPrefillSkipsTruncationWhenItWouldLeaveNothing) {
+  cache_manager_->allocate_ok = true;
+
+  auto prefill_req = MakeRequest(/*req_id=*/3002, /*token_len=*/500);
+  prefill_req->block_token_num = 64;
+  ArmPartialPrefill(prefill_req, /*kv_blocks=*/8, /*prefill_start_offset=*/448, /*remaining_prefill_tokens=*/52);
+
+  auto& dp_state = schedule_state_.schedule_states[0][0];
+  dp_state.prefilling_reqs.push_back(prefill_req);
+
+  std::vector<ScheduleBackendEvent> events;
+  backend_->Schedule(schedule_context_, planning_batches_, events);
+
+  EXPECT_EQ(prefill_req->GetPlanningTask().workload.prefill_start_offset, 448u);
+  EXPECT_EQ(prefill_req->GetPlanningTask().workload.prefill_token_num, 52u);
+  EXPECT_EQ(prefill_req->GetRemainingWorkload().prefill_token_num, 0u);
+  EXPECT_TRUE(prefill_req->is_last_prefill_step);
+}
+
+TEST_F(ContinuousBatchingTest, GdnPrefillTruncatedToSnapshotBoundary) {
+  continuous_batching_strategy_->SetSplitFuseTokenNum(0);  // 隔离 split-fuse，只看 GDN 截断
+
+  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
+  ksana_python_input->input_tokens.assign(500, 1);
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
+  auto req = std::make_shared<InferRequest>(request, 0);
+  req->cache_manager = continuous_batching_strategy_->GetCacheManager();
+  req->block_token_num = 16;
+  req->output_tokens.assign(500, 1);
+  req->ResetPrefillingTokens();
+  ScheduleTaskWorkload wl;
+  wl.prefill_start_offset = 0;
+  wl.prefill_token_num = 500;
+  wl.sampling_token_num = 1;
+  req->SetRemainingWorkload(wl);
+  req->SetPlanningWorkload(wl);
+
+  continuous_batching_strategy_->batch_state_->ResetInfoBeforeSchedule();
+  continuous_batching_strategy_->batch_state_->waiting_queue.push_back(req);
+  continuous_batching_strategy_->ProcessWaitingQueue();
+
+  EXPECT_EQ(req->GetPlanningSequenceLen(), 448u);  // 7×64
+  EXPECT_FALSE(req->is_last_prefill_step);
+}
+
+TEST_F(ContinuousBatchingTest, GdnPrefillSkipsTruncationWhenItWouldLeaveNothing) {
+  continuous_batching_strategy_->SetSplitFuseTokenNum(0);
+  // prefill_start_offset>0（续块）：真 CM 里该请求没注册过，GetRequestStepBlockNumber 会抛；换 no-op stub。
+  continuous_batching_strategy_->SetCacheManager(std::make_shared<FinishPathCacheManager>());
+
+  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
+  ksana_python_input->input_tokens.assign(500, 1);
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
+  auto req = std::make_shared<InferRequest>(request, 0);
+  req->cache_manager = continuous_batching_strategy_->GetCacheManager();
+  req->block_token_num = 16;
+  req->output_tokens.assign(500, 1);
+  req->ResetPrefillingTokens();
+  ScheduleTaskWorkload wl;
+  wl.prefill_start_offset = 448;
+  wl.prefill_token_num = 52;
+  wl.sampling_token_num = 1;
+  req->SetRemainingWorkload(wl);
+  req->SetPlanningWorkload(wl);
+
+  continuous_batching_strategy_->batch_state_->ResetInfoBeforeSchedule();
+  continuous_batching_strategy_->batch_state_->waiting_queue.push_back(req);
+  continuous_batching_strategy_->ProcessWaitingQueue();
+
+  EXPECT_EQ(req->GetPlanningSequenceLen(), 500u);
+  EXPECT_TRUE(req->is_last_prefill_step);
 }

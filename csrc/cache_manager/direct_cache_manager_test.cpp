@@ -334,7 +334,7 @@ TEST_F(DirectCacheManagerTest, Factory_InjectsMambaAllocatorIntoDirectCacheManag
   EXPECT_EQ(mamba_block_id, 1);
 }
 
-TEST_F(DirectCacheManagerTest, Factory_RejectsMambaAllocatorWithPrefixCaching) {
+TEST_F(DirectCacheManagerTest, Factory_AllowsMambaAllocatorWithPrefixCaching) {
   SetUpNoSwa(/*device_block_num=*/2, /*block_token_num=*/16, /*mamba_block_num=*/1);
 
   CacheManagerConfig config;
@@ -342,9 +342,8 @@ TEST_F(DirectCacheManagerTest, Factory_RejectsMambaAllocatorWithPrefixCaching) {
   config.tensor_para_size = 1;
   config.enable_prefix_caching = true;
 
-  EXPECT_THROW(
-      CacheManagerFactory::CreateCacheManager(config, block_allocator_group_, nullptr, mamba_block_allocator_group_),
-      std::runtime_error);
+  EXPECT_NO_THROW(
+      CacheManagerFactory::CreateCacheManager(config, block_allocator_group_, nullptr, mamba_block_allocator_group_));
 }
 
 // AllocateRequestBlocks: requesting more blocks than available returns an error.

@@ -21,8 +21,8 @@ class ForwardingContext;
  * GatedDeltaNet attention module：模型侧投影壳。
  * 四个投影（in_proj_qkv / in_proj_z / in_proj_ba / out_proj）走 Linear；
  * core 交给 GatedDeltaNetLayer（kernel 调度）。
- * 每 forward 的 slot/cu_seqlens/spec 元数据由 Qwen3_5FlashAttentionMetaBuilder
- * 构建，经 Qwen3_5Shared/FlashAttentionMeta 传递；本 module 只消费。
+ * 每 forward 的 slot/cu_seqlens/spec 元数据由 Qwen35FlashAttentionMetaBuilder
+ * 构建，经 Qwen35Shared/FlashAttentionMeta 传递；本 module 只消费。
  * GEMM 输出切在自身 workspace（conv_dim > hidden_size，不能复用 hidden buffer）。
  */
 class GatedDeltaNetAttention {
@@ -32,8 +32,8 @@ class GatedDeltaNetAttention {
   ~GatedDeltaNetAttention() = default;
 
   Status Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
-                 ForwardingContext& forwarding_context, Qwen3_5SharedAttentionMeta& shared,
-                 Qwen3_5FlashAttentionMeta& flash);
+                 ForwardingContext& forwarding_context, Qwen35SharedAttentionMeta& shared,
+                 Qwen35FlashAttentionMeta& flash);
 
   GatedDeltaNetLayer* GetLayer() { return layer_.get(); }
 

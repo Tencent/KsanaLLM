@@ -72,7 +72,7 @@ struct GdnDecodeInputs {
   int num_tokens = 0;       // decode 段 token 数（legacy = nd；spec 可 > nd）
   int num_decode_reqs = 0;  // 请求数
   const Tensor* slot_indices = nullptr;  // [np+nd] allocator slot indices
-  // spec decode（layout->StateVersions() > 1 时读）：
+  // spec decode（layout->StateVersionNum() > 1 时读）：
   const Tensor* num_accepted = nullptr;        // [nd] int32
   const Tensor* rec_state_indices = nullptr;   // [nd, 1+mtp] int32
   const Tensor* decode_query_start_loc = nullptr;  // [nd+1] int32

@@ -6,15 +6,18 @@
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_set>
 
 #include "cache_manager/base_cache_manager.h"
+#include "configure/environment.h"
 #include "runtime/request_state.h"
 #include "utils/memory_utils.h"
 #include "utils/ret_code.h"
+#include "utils/singleton.h"
 #include "utils/status.h"
 #include "utils/string_utils.h"
 
@@ -25,6 +28,10 @@ PrefixCacheManager::PrefixCacheManager(const CacheManagerConfig& cache_manager_c
                                        std::shared_ptr<BlockAllocatorGroupInterface> swa_block_allocator_group)
     : BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>(cache_manager_config, block_allocator_group) {
   cache_manager_config_ = cache_manager_config;
+
+  // GDN（linear attn）语义标记（= use_linear_attn，prefix cache 关也成立）。
+  const auto& model_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
+  use_linear_attn_ = model_cfg != nullptr && model_cfg->use_linear_attn;
 
   root_cached_block_ = new PrefixCachedBlock();
   root_cached_block_->is_root = true;
@@ -698,9 +705,9 @@ bool PrefixCacheManager::FreeCachedBlocks(size_t block_num, size_t& free_block_n
     }
 
     if (cb->active_requests.empty()) {
-      // Take it and all its children from tree.
+      // Take it and all its children from tree（同名键可能已被新节点占用，只删自己）。
       auto it2 = cb->parent->children.find(cb->token_ids);
-      if (it2 != cb->parent->children.end()) {
+      if (it2 != cb->parent->children.end() && it2->second == cb) {
         cb->parent->children.erase(it2);
       }
       FreeCachedBlockRecursively(cb, free_blocks, free_block_num);
@@ -1345,13 +1352,16 @@ Status PrefixCacheManager::MergeFilledCachedBlocks(PrefixCachedRequest* cached_r
 
 Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_request, size_t block_index,
                                                    PrefixCachedBlock* cached_block, std::vector<int>& req_block_ids,
-                                                   bool& block_merged, bool defer_merged_block_recycle) {
+                                                   bool& block_merged, bool defer_merged_block_recycle,
+                                                   size_t snapshot_ready_block) {
   PrefixCachedBlock* shadow_parent =
       (block_index == 0) ? root_cached_block_ : cached_request->cached_blocks[block_index - 1];
 
   // Try to find a brother block that have same data
   auto it = shadow_parent->children.find(cached_block->token_ids);
-  if (it != shadow_parent->children.end()) {
+  // linear-attn 块 = KV + 边界 state：dst 快照无效不可复用，否则请求读到 state 与位置对不上的上下文。
+  if (it != shadow_parent->children.end() && (!use_linear_attn_ || swa_cache_manager_ == nullptr ||
+                                              swa_cache_manager_->IsSWABlockValid(it->second->block_id))) {
     PrefixCachedBlock* dst_cached_block = it->second;
     // Found it, merge to existed block.
     MergeFilledCachedBlocks(cached_request, block_index, dst_cached_block, cached_block, req_block_ids);
@@ -1373,8 +1383,7 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
       const auto& idxs = cached_request->swa_window_block_idxs;
 
       if (dst_mem_id < 0) {
-        // dst 尚无 SWA 绑定（例如历史节点或 SWA 曾被驱逐）：将 src 的 SWA 内存转交给 dst，
-        // 避免 Free 后 dst 无可用 SWA block。
+        // dst 无 SWA 绑定（历史/被驱逐）：转交 src 的 SWA 内存。linear-attn 到不了这里（守卫要求快照有效）。
         const bool transferred = swa_cache_manager_->Transfer(src_fa_block_id, dst_fa_block_id, block_index);
         KLLM_CHECK_WITH_INFO(transferred, FormatStr("Transfer SWA block from fa_block_id %zu to %zu failed on merge.",
                                                     src_fa_block_id, dst_fa_block_id));
@@ -1416,8 +1425,10 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
   cached_block->is_shareable = true;
   cached_block->active_requests[cached_request->req_id] = std::make_pair(block_index, cached_request);
 
-  // Mark the associated SWA block as content-fixed (fully written, can be reused).
-  if (swa_cache_manager_ != nullptr) {
+  // 只有真有快照的块才标 content-fixed（GDN 每批只发布一块，见 snapshot_ready_block）；SIZE_MAX = 全标。
+  const bool snapshot_ready =
+      snapshot_ready_block == SIZE_MAX || block_index == snapshot_ready_block;
+  if (swa_cache_manager_ != nullptr && snapshot_ready) {
     swa_cache_manager_->SetSWABlockContentFixed(cached_block->block_id);
   }
 
@@ -1480,6 +1491,8 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
     }
 
     // Maybe there are more than one blocks should be process.
+    // GDN：这批新满的块里只有最末那块有快照（MTP 跨边界提交亦然，见 snapshot_ready_block）。
+    const bool linear_attn_snapshot = use_linear_attn_ && swa_cache_manager_ != nullptr;
     for (size_t i = cached_request->shared_block_num; i < filled_block_num; ++i) {
       // Fill token ids
       memcpy(cached_request->cached_blocks[i]->token_ids.data(), kvcached_token_ids.data() + (i * block_token_num),
@@ -1487,7 +1500,8 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
 
       // Append new filled block to tree.
       AppendFilledCachedBlock(cached_request, i, cached_request->cached_blocks[i], req_block_ids, block_merged,
-                              defer_merged_block_recycle);
+                              defer_merged_block_recycle,
+                              linear_attn_snapshot ? filled_block_num - 1 : SIZE_MAX);
     }
     cached_request->shared_block_num = filled_block_num;
   }

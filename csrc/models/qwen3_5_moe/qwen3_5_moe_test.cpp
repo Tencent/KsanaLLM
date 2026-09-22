@@ -16,9 +16,9 @@ namespace ksana_llm {
 // Fake weights for a Qwen3.5-MoE backbone: base layers + MoE FFN experts, plus
 // the GDN linear-attention projections that the hybrid backbone needs. Lets the
 // MoE forward path run on hardware without the real checkpoint.
-class FakeQwen3_5MoeWeight : public FakeWeight {
+class FakeQwen35MoeWeight : public FakeWeight {
  public:
-  FakeQwen3_5MoeWeight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, int rank)
+  FakeQwen35MoeWeight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, int rank)
       : FakeWeight(rank) {
     MergeWeight(std::make_shared<FakeBaseLayersWeight>(model_config, runtime_config, rank));
     MergeWeight(std::make_shared<FakeMoeLayersWeight>(model_config, runtime_config, rank, true));
@@ -93,9 +93,9 @@ class FakeQwen3_5MoeWeight : public FakeWeight {
   }
 };
 
-class Qwen3_5MoeTest : public Qwen3_5TestBase {};
+class Qwen35MoeTest : public Qwen35TestBase {};
 
-TEST_F(Qwen3_5MoeTest, ForwardTest) {
+TEST_F(Qwen35MoeTest, ForwardTest) {
 #ifndef ENABLE_CUDA
   GTEST_SKIP() << "CUDA is disabled.";
 #else
@@ -106,7 +106,7 @@ TEST_F(Qwen3_5MoeTest, ForwardTest) {
   }
   // 虚拟模型几何：FakeWeight 供数，仅需 config.json 驱动 parser 建几何 + MoE 超参。
   const std::string model_dir = WriteVirtualModelConfig(R"JSON({
-    "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+    "architectures": ["Qwen35MoeForConditionalGeneration"],
     "bos_token_id": 1,
     "eos_token_id": 2,
     "head_dim": 256,
@@ -162,8 +162,8 @@ TEST_F(Qwen3_5MoeTest, ForwardTest) {
   }
   InitializeTestEnvironment(model_dir, config_path);
 
-  auto weight = std::make_shared<FakeQwen3_5MoeWeight>(*model_config, runtime_config, 0);
-  RunForward<Qwen3_5MoeModel>(weight);
+  auto weight = std::make_shared<FakeQwen35MoeWeight>(*model_config, runtime_config, 0);
+  RunForward<Qwen35MoeModel>(weight);
 #endif
 }
 

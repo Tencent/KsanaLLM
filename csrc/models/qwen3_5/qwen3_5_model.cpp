@@ -11,12 +11,10 @@
 #include <utility>
 #include <vector>
 
-#include "cache_manager/cache_layout/gdn_block_layout.h"
 #include "configure/context.h"
-#include "device/device_utils.h"
 #include "executor/inflight_resource.h"
-#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/qwen3_5/attention_meta/qwen3_5_attention_meta_creator.h"
+#include "models/qwen3_5/attention_meta/qwen3_5_compressor_slot_resource.h"
 #include "models/qwen3_5/qwen3_5_config.h"
 #include "models/qwen3_5/qwen3_5_mtp_draft_model.h"
 #include "utils/logger.h"
@@ -25,9 +23,9 @@
 
 namespace ksana_llm {
 
-// ===== Qwen3_5DecoderLayer =====
+// ===== Qwen35DecoderLayer =====
 
-Qwen3_5DecoderLayer::Qwen3_5DecoderLayer(int layer_idx, bool is_full_attn,
+Qwen35DecoderLayer::Qwen35DecoderLayer(int layer_idx, bool is_full_attn,
                                          LayerCreationContext& creation_context,
                                          ModelCreationConfig& model_creation_config)
     : layer_idx_(layer_idx), is_full_attn_(is_full_attn) {
@@ -70,10 +68,10 @@ Qwen3_5DecoderLayer::Qwen3_5DecoderLayer(int layer_idx, bool is_full_attn,
   }
 }
 
-Status Qwen3_5DecoderLayer::Forward(std::vector<Tensor>& residual_buffer,
+Status Qwen35DecoderLayer::Forward(std::vector<Tensor>& residual_buffer,
                                     const bool is_multi_token_forward,
-                                    ForwardingContext& forwarding_context, Qwen3_5SharedAttentionMeta& shared,
-                                    Qwen3_5FlashAttentionMeta& flash) {
+                                    ForwardingContext& forwarding_context, Qwen35SharedAttentionMeta& shared,
+                                    Qwen35FlashAttentionMeta& flash) {
   if (is_full_attn_) {
     return full_attention_->Forward(residual_buffer, is_multi_token_forward, forwarding_context);
   }
@@ -111,9 +109,9 @@ Status Qwen3_5DecoderLayer::Forward(std::vector<Tensor>& residual_buffer,
   return Status();
 }
 
-// ===== Qwen3_5Model =====
+// ===== Qwen35Model =====
 
-Qwen3_5Model::Qwen3_5Model(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+Qwen35Model::Qwen35Model(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
                            std::shared_ptr<BaseWeight> base_weight,
                            std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
     : CommonModel(runtime_config, rank, context) {
@@ -123,32 +121,32 @@ Qwen3_5Model::Qwen3_5Model(const RuntimeConfig& runtime_config, const int rank, 
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
 }
 
-void Qwen3_5Model::RegisterInflightResources(InflightResourceManager& mgr) {
-  auto slot_res = std::make_shared<CompressorSlotResource>();
+void Qwen35Model::RegisterInflightResources(InflightResourceManager& mgr) {
+  auto slot_res = std::make_shared<Qwen35CompressorSlotResource>();
   slot_res->Init(runtime_config_);
   mgr.RegisterResource("mamba_slot", std::move(slot_res));
 }
 
-std::unique_ptr<AttentionMetaCreator> Qwen3_5Model::CreateCustomAttentionMetaCreator(
+std::unique_ptr<AttentionMetaCreator> Qwen35Model::CreateCustomAttentionMetaCreator(
     const AttentionMetaCreator::Config& config) {
   // GDN 布局 + state 池随 shared meta 构建（InitGdnStatePool，KimiK3 同款）；
   // CreateLayers 从 shared meta 取 layout 指针装配各 GDN layer。
-  return std::make_unique<Qwen3_5AttentionMetaCreator>(config);
+  return std::make_unique<Qwen35AttentionMetaCreator>(config);
 }
 
-Status Qwen3_5Model::CreateLayers(LayerCreationContext& creation_context,
+Status Qwen35Model::CreateLayers(LayerCreationContext& creation_context,
                                   ModelCreationConfig& model_creation_config) {
   const BaseModelConfig& model_config = *creation_context.base_cfg;
 
   // GDN geometry + layer_types from BaseModelConfig::gdn, normalized by
-  // PrepareQwen3_5Attributes (missing keys fall back to the largest family
+  // PrepareQwen35Attributes (missing keys fall back to the largest family
   // config at parse time; wrong-length layer_types fail loudly below).
   num_layers_ = static_cast<int>(model_config.num_layer);
   // GDN head 切分跟 FA 同源用 attn_tp（= tp/attn_dp，layer_creation_context 同款），
   // attn_dp>1 时 dp 组内各 rank 持相同 head 子集；MLP 仍按全局 tp 切。
   // 几何由消费方（module / meta）从 BaseModelConfig::gdn + attn_tp 现算。
   KLLM_CHECK_WITH_INFO(model_config.gdn != nullptr,
-                       "Qwen3_5Model: BaseModelConfig::gdn is not bound (qwen3_5 parser must run first).");
+                       "Qwen35Model: BaseModelConfig::gdn is not bound (qwen3_5 parser must run first).");
   const GdnConfig& gdn = *model_config.gdn;
   const int attn_tp = static_cast<int>(
       creation_context.runtime_config.parallel_basic_config.attn_tensor_parallel_size);
@@ -156,7 +154,7 @@ Status Qwen3_5Model::CreateLayers(LayerCreationContext& creation_context,
   KLLM_CHECK_WITH_INFO(gdn.num_key_heads % attn_tp == 0 && gdn.num_value_heads % attn_tp == 0,
                        fmt::format("GDN heads ({}/{}) must be divisible by attn_tp ({})",
                                    gdn.num_key_heads, gdn.num_value_heads, attn_tp));
-  // 混合层调度表由 PrepareQwen3_5Attributes 归一化进 full_attention_layers 集合
+  // 混合层调度表由 PrepareQwen35Attributes 归一化进 full_attention_layers 集合
   // （缺失回退 interval 模式，集合恒有效）。
   layers_.resize(num_layers_);
 
@@ -166,7 +164,7 @@ Status Qwen3_5Model::CreateLayers(LayerCreationContext& creation_context,
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
        layer_idx <= creation_context.pipeline_config.upper_layer_idx; ++layer_idx) {
     const bool is_full_attn = gdn.IsFullAttentionLayer(layer_idx);
-    layers_[layer_idx] = std::make_shared<Qwen3_5DecoderLayer>(layer_idx, is_full_attn, creation_context,
+    layers_[layer_idx] = std::make_shared<Qwen35DecoderLayer>(layer_idx, is_full_attn, creation_context,
                                                                model_creation_config);
   }
 
@@ -188,7 +186,7 @@ Status Qwen3_5Model::CreateLayers(LayerCreationContext& creation_context,
     // pipeline. Residual strategy 由 SimpleDecoderLayer 内部按 nextn range
     // 推导（standalone 默认 before=false / after=true），无需外部覆盖。
     nextn_layers_[mtp_idx] =
-        std::make_shared<Qwen3_5MtpLayer<SimpleDecoderLayer>>(creation_context, model_creation_config, mtp_decoder);
+        std::make_shared<Qwen35MtpLayer<SimpleDecoderLayer>>(creation_context, model_creation_config, mtp_decoder);
 
     // mtp.norm -> CommonModel::nextn_shared_head_norm_ (applied in LmHead for kNextN).
     if (context_->global->IsSamplingNode()) {
@@ -204,13 +202,13 @@ Status Qwen3_5Model::CreateLayers(LayerCreationContext& creation_context,
                {max_token_num * static_cast<size_t>(model_config.hidden_units)})};
     forwarding_context_->GetForwardingBuffers()->SetExternalNextStepHiddenBuffer(&next_step_hidden_tensors_);
 
-    draft_model_ = std::make_unique<Qwen3_5MtpDraftModel<Qwen3_5MtpLayer<SimpleDecoderLayer>>>(
+    draft_model_ = std::make_unique<Qwen35MtpDraftModel<Qwen35MtpLayer<SimpleDecoderLayer>>>(
         &nextn_layers_, static_cast<int16_t>(creation_context.pipeline_config.lower_nextn_layer_idx),
         static_cast<int16_t>(creation_context.pipeline_config.upper_nextn_layer_idx));
 
     // 观测点：MTP 装配成功信号——nextn 层、next-step hidden 注入。
     KLLM_LOG_INFO << fmt::format(
-        "Qwen3_5Model MTP assembled: mtp_step_num={} nextn_idx={} nextn_layers={} "
+        "Qwen35Model MTP assembled: mtp_step_num={} nextn_idx={} nextn_layers={} "
         "next_step_hidden_bytes={}",
         creation_context.runtime_config.mtp_step_num, mtp_idx, nextn_layers_.size(),
         next_step_hidden_tensors_[0].GetTotalBytes());
@@ -218,7 +216,7 @@ Status Qwen3_5Model::CreateLayers(LayerCreationContext& creation_context,
   return Status();
 }
 
-Status Qwen3_5Model::LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode) {
+Status Qwen35Model::LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode) {
   // kNextN 只跑 nextn 层（draft 跳过主 GDN backbone，见 CreateLayers 的装配说明）。
   if (run_mode == RunMode::kNextN) {
     if (nextn_layers_.empty()) {
@@ -232,13 +230,14 @@ Status Qwen3_5Model::LayerForward(ForwardingContext& forwarding_context, const R
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
 
-  // GDN meta 由 Qwen3_5FlashAttentionMetaBuilder 构建（slot/cu_seqlens/spec/
+  // GDN meta 由 Qwen35FlashAttentionMetaBuilder 构建（slot/cu_seqlens/spec/
   // prefill kernel 元数据），每层 module 消费同一份；block layout 由 creator
-  // 在 BuildAttentionMetas 注入（见 Qwen3_5AttentionMetaCreator）。
+  // 在 BuildAttentionMetas 注入（见 Qwen35AttentionMetaCreator）。
   auto* shared_meta =
-      static_cast<Qwen3_5SharedAttentionMeta*>(forwarding_context.GetModelInput()->shared_attention_meta.get());
-  auto* flash_meta = static_cast<Qwen3_5FlashAttentionMeta*>(forwarding_context.GetModelInput()->flash_meta.get());
+      static_cast<Qwen35SharedAttentionMeta*>(forwarding_context.GetModelInput()->shared_attention_meta.get());
+  auto* flash_meta = static_cast<Qwen35FlashAttentionMeta*>(forwarding_context.GetModelInput()->flash_meta.get());
 
+  // 快照 D2D 已下移到 GDN 层：首个 GDN 层 restore、末个 GDN 层 publish（见 GatedDeltaNetAttention::Forward）。
   for (int layer_idx = forwarding_context.GetPipelineConfig().lower_layer_idx;
        layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
     STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward,

@@ -18,9 +18,9 @@
 
 namespace ksana_llm {
 
-class Qwen3_5MoeDecoderLayer;  // forward decl; complete at instantiation (qwen3_5_moe_model.h)
+class Qwen35MoeDecoderLayer;  // forward decl; complete at instantiation (qwen3_5_moe_model.h)
 
-// Qwen3_5MtpLayer — single MTP (multi-token prediction) layer for Qwen3.5/3.6
+// Qwen35MtpLayer — single MTP (multi-token prediction) layer for Qwen3.5/3.6
 // (dense or MoE decoder). Mirrors DeepSeekV3MtpLayer structure, adapted to
 // Qwen3.5 weight naming:
 //   pre_fc_norm_embedding / pre_fc_norm_hidden / mtp.fc / mtp.layers.0 (FA) / mtp.norm.
@@ -28,12 +28,12 @@ class Qwen3_5MoeDecoderLayer;  // forward decl; complete at instantiation (qwen3
 // kNextN), so this layer returns after the FA decoder layer; the final norm +
 // lm_head projection run in CommonModel::LmHead like the main model.
 //
-// DecoderLayerT = SimpleDecoderLayer (dense) or Qwen3_5MoeDecoderLayer (MoE);
+// DecoderLayerT = SimpleDecoderLayer (dense) or Qwen35MoeDecoderLayer (MoE);
 // only the trailing decoder-layer call differs, dispatched via if constexpr.
 template <typename DecoderLayerT>
-class Qwen3_5MtpLayer {
+class Qwen35MtpLayer {
  public:
-  Qwen3_5MtpLayer(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config,
+  Qwen35MtpLayer(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config,
                   std::shared_ptr<DecoderLayerT> decoder_layer) {
     // Qwen3.5 MTP weight naming (kept under mtp.*, not remapped to model.layers.*):
     //   mtp.pre_fc_norm_embedding / mtp.pre_fc_norm_hidden / mtp.fc / mtp.norm.
@@ -58,7 +58,7 @@ class Qwen3_5MtpLayer {
     tp_comm_ = std::make_shared<TpCommunicator>();
   }
 
-  ~Qwen3_5MtpLayer() = default;
+  ~Qwen35MtpLayer() = default;
 
   Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) {
     auto& mtp_hidden_buffer = forwarding_context.GetForwardingBuffers()->GetNextStepHiddenBuffer();
@@ -89,8 +89,8 @@ class Qwen3_5MtpLayer {
       // MoE decoder is is_full_attn=true: the GDN branch never runs, but the
       // Forward signature still requires the GDN meta (取 model_input 的实例)。
       auto* shared_meta =
-          static_cast<Qwen3_5SharedAttentionMeta*>(model_input->shared_attention_meta.get());
-      auto* flash_meta = static_cast<Qwen3_5FlashAttentionMeta*>(model_input->flash_meta.get());
+          static_cast<Qwen35SharedAttentionMeta*>(model_input->shared_attention_meta.get());
+      auto* flash_meta = static_cast<Qwen35FlashAttentionMeta*>(model_input->flash_meta.get());
       STATUS_CHECK_RETURN(decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context,
                                                   *shared_meta, *flash_meta));
     }

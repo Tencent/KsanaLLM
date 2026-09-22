@@ -15,10 +15,10 @@
 namespace ksana_llm {
 
 // Qwen3.5/3.6 共用配置（Qwen3.6 仅后训练不同），text_config 已由 pytorch parser 展平。
-// 混合层调度表（layer_types）由 GdnConfig 持有（Qwen3_5ConfigParser），消费方见
+// 混合层调度表（layer_types）由 GdnConfig 持有（Qwen35ConfigParser），消费方见
 // GdnConfig::IsFullAttentionLayer。
-struct Qwen3_5Config : public QwenConfig {
-  virtual ~Qwen3_5Config() {}
+struct Qwen35Config : public QwenConfig {
+  virtual ~Qwen35Config() {}
 
   // GDN (GatedDeltaNet / linear-attention) value member, bound to BaseModelConfig::gdn.
   GdnConfig gdn_config;

@@ -24,10 +24,10 @@ using namespace ksana_llm;
 
 namespace ksana_llm {
 
-// Qwen3_5ConfigParser 单测：直接喂已展平的顶层 JSON 字面量，纯 CPU 逻辑。
-class Qwen3_5ConfigParserTest : public testing::Test {
+// Qwen35ConfigParser 单测：直接喂已展平的顶层 JSON 字面量，纯 CPU 逻辑。
+class Qwen35ConfigParserTest : public testing::Test {
  protected:
-  void SetUp() override { parser_ = std::make_unique<Qwen3_5ConfigParser>(); }
+  void SetUp() override { parser_ = std::make_unique<Qwen35ConfigParser>(); }
 
   void TearDown() override { parser_.reset(); }
 
@@ -60,21 +60,21 @@ class Qwen3_5ConfigParserTest : public testing::Test {
               {"mrope_section", {11, 11, 10}}}}};
   }
 
-  // Parse and downcast to Qwen3_5Config; asserts the parse succeeded.
-  std::shared_ptr<Qwen3_5Config> ParseConfig(const nlohmann::json &config_json) {
+  // Parse and downcast to Qwen35Config; asserts the parse succeeded.
+  std::shared_ptr<Qwen35Config> ParseConfig(const nlohmann::json &config_json) {
     ParallelismBasicConfig parallel_basic_config;
     parallel_basic_config.tensor_parallel_size = 1;
     std::shared_ptr<BaseModelConfig> model_config;
     Status status = parser_->ParseModelConfig(config_json, parallel_basic_config, "", model_config);
     EXPECT_TRUE(status.OK()) << status.GetMessage();
-    return std::dynamic_pointer_cast<Qwen3_5Config>(model_config);
+    return std::dynamic_pointer_cast<Qwen35Config>(model_config);
   }
 
-  std::unique_ptr<Qwen3_5ConfigParser> parser_;
+  std::unique_ptr<Qwen35ConfigParser> parser_;
 };
 
 // Basic field parsing from an explicit config.
-TEST_F(Qwen3_5ConfigParserTest, ParseModelConfigBasic) {
+TEST_F(Qwen35ConfigParserTest, ParseModelConfigBasic) {
   auto cfg = ParseConfig(CreateBaseConfig());
   ASSERT_NE(cfg, nullptr);
 
@@ -117,7 +117,7 @@ TEST_F(Qwen3_5ConfigParserTest, ParseModelConfigBasic) {
 }
 
 // Minimal config falls back to documented defaults.
-TEST_F(Qwen3_5ConfigParserTest, ParseModelConfigDefaults) {
+TEST_F(Qwen35ConfigParserTest, ParseModelConfigDefaults) {
   nlohmann::json minimal = {{"num_hidden_layers", 4}};
   auto cfg = ParseConfig(minimal);
   ASSERT_NE(cfg, nullptr);
@@ -140,7 +140,7 @@ TEST_F(Qwen3_5ConfigParserTest, ParseModelConfigDefaults) {
 }
 
 // safe_int: explicit null values must fall back rather than propagate null.
-TEST_F(Qwen3_5ConfigParserTest, SafeIntHandlesExplicitNull) {
+TEST_F(Qwen35ConfigParserTest, SafeIntHandlesExplicitNull) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json["bos_token_id"] = nullptr;
   cfg_json["eos_token_id"] = nullptr;
@@ -157,7 +157,7 @@ TEST_F(Qwen3_5ConfigParserTest, SafeIntHandlesExplicitNull) {
 }
 
 // pad_token_id present overrides the eos-derived default.
-TEST_F(Qwen3_5ConfigParserTest, PadTokenIdExplicit) {
+TEST_F(Qwen35ConfigParserTest, PadTokenIdExplicit) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json["pad_token_id"] = 42;
   auto cfg = ParseConfig(cfg_json);
@@ -166,7 +166,7 @@ TEST_F(Qwen3_5ConfigParserTest, PadTokenIdExplicit) {
 }
 
 // tie_word_embeddings present (true) => flag set and param marked existing.
-TEST_F(Qwen3_5ConfigParserTest, TieWordEmbeddingsPresentTrue) {
+TEST_F(Qwen35ConfigParserTest, TieWordEmbeddingsPresentTrue) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json["tie_word_embeddings"] = true;
   auto cfg = ParseConfig(cfg_json);
@@ -176,7 +176,7 @@ TEST_F(Qwen3_5ConfigParserTest, TieWordEmbeddingsPresentTrue) {
 }
 
 // tie_word_embeddings absent => param marked non-existing, flag false.
-TEST_F(Qwen3_5ConfigParserTest, TieWordEmbeddingsAbsent) {
+TEST_F(Qwen35ConfigParserTest, TieWordEmbeddingsAbsent) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json.erase("tie_word_embeddings");
   auto cfg = ParseConfig(cfg_json);
@@ -186,7 +186,7 @@ TEST_F(Qwen3_5ConfigParserTest, TieWordEmbeddingsAbsent) {
 }
 
 // Older configs may inline rope_theta instead of nesting it under rope_parameters.
-TEST_F(Qwen3_5ConfigParserTest, RopeThetaInlineFallback) {
+TEST_F(Qwen35ConfigParserTest, RopeThetaInlineFallback) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json.erase("rope_parameters");
   cfg_json["rope_theta"] = 500000.0;
@@ -200,7 +200,7 @@ TEST_F(Qwen3_5ConfigParserTest, RopeThetaInlineFallback) {
 }
 
 // top-level partial_rotary_factor is honored when rope_parameters is absent.
-TEST_F(Qwen3_5ConfigParserTest, PartialRotaryFactorTopLevel) {
+TEST_F(Qwen35ConfigParserTest, PartialRotaryFactorTopLevel) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json.erase("rope_parameters");
   cfg_json["partial_rotary_factor"] = 0.5;
@@ -213,7 +213,7 @@ TEST_F(Qwen3_5ConfigParserTest, PartialRotaryFactorTopLevel) {
 
 // The hybrid layer table is normalized into BaseModelConfig::gdn (K3-style set:
 // only full-attention layer indices are stored; the parser does not re-parse it).
-TEST_F(Qwen3_5ConfigParserTest, LayerTableExplicitArray) {
+TEST_F(Qwen35ConfigParserTest, LayerTableExplicitArray) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json["num_hidden_layers"] = 4;
   cfg_json["layer_types"] = {"linear_attention", "linear_attention", "full_attention", "linear_attention"};
@@ -228,7 +228,7 @@ TEST_F(Qwen3_5ConfigParserTest, LayerTableExplicitArray) {
 }
 
 // Missing layer_types falls back to the interval pattern: every Nth layer is full.
-TEST_F(Qwen3_5ConfigParserTest, LayerTableIntervalFallback) {
+TEST_F(Qwen35ConfigParserTest, LayerTableIntervalFallback) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json["num_hidden_layers"] = 8;
   cfg_json["full_attention_interval"] = 4;
@@ -247,7 +247,7 @@ TEST_F(Qwen3_5ConfigParserTest, LayerTableIntervalFallback) {
 }
 
 // Interval of 1 makes every layer full attention (interval clamped to >=1).
-TEST_F(Qwen3_5ConfigParserTest, LayerTableIntervalOne) {
+TEST_F(Qwen35ConfigParserTest, LayerTableIntervalOne) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json["num_hidden_layers"] = 3;
   cfg_json["full_attention_interval"] = 1;
@@ -261,7 +261,7 @@ TEST_F(Qwen3_5ConfigParserTest, LayerTableIntervalOne) {
   EXPECT_FALSE(cfg->use_linear_attn);
 }
 
-TEST_F(Qwen3_5ConfigParserTest, ParseBlockFp8QuantConfig) {
+TEST_F(Qwen35ConfigParserTest, ParseBlockFp8QuantConfig) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json["quantization_config"] = {
       {"quant_method", "fp8"}, {"activation_scheme", "dynamic"}, {"weight_block_size", {128, 128}}};
@@ -276,7 +276,7 @@ TEST_F(Qwen3_5ConfigParserTest, ParseBlockFp8QuantConfig) {
   EXPECT_EQ(cfg->quant_config.weight_block_size, (std::vector<size_t>{128, 128}));
 }
 
-TEST_F(Qwen3_5ConfigParserTest, UnsupportedQuantConfigFails) {
+TEST_F(Qwen35ConfigParserTest, UnsupportedQuantConfigFails) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json["quantization_config"] = {{"quant_method", "modelopt"}, {"quant_algo", "W4A8_AWQ"}};
 
@@ -288,7 +288,7 @@ TEST_F(Qwen3_5ConfigParserTest, UnsupportedQuantConfigFails) {
   EXPECT_EQ(status.GetCode(), RET_MODEL_LOAD_FAILED);
 }
 
-TEST_F(Qwen3_5ConfigParserTest, QuantConfigMissingQuantMethodFails) {
+TEST_F(Qwen35ConfigParserTest, QuantConfigMissingQuantMethodFails) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json["quantization_config"] = {{"activation_scheme", "dynamic"}};
 
@@ -300,7 +300,7 @@ TEST_F(Qwen3_5ConfigParserTest, QuantConfigMissingQuantMethodFails) {
   EXPECT_EQ(status.GetCode(), RET_INVALID_ARGUMENT);
 }
 
-TEST_F(Qwen3_5ConfigParserTest, IsVisualFromVisionConfig) {
+TEST_F(Qwen35ConfigParserTest, IsVisualFromVisionConfig) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json["vision_config"] = {{"depth", 16}};
   auto cfg = ParseConfig(cfg_json);
@@ -309,7 +309,7 @@ TEST_F(Qwen3_5ConfigParserTest, IsVisualFromVisionConfig) {
 }
 
 // HF 键名 mtp_num_hidden_layers is parsed into num_nextn_predict_layers when present.
-TEST_F(Qwen3_5ConfigParserTest, MtpNumHiddenLayers) {
+TEST_F(Qwen35ConfigParserTest, MtpNumHiddenLayers) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json["mtp_num_hidden_layers"] = 2;
   auto cfg = ParseConfig(cfg_json);
@@ -320,10 +320,10 @@ TEST_F(Qwen3_5ConfigParserTest, MtpNumHiddenLayers) {
 // Wiring: model_arch <-> model_type mapping, config-parser factory resolution,
 // and PytorchConfigParser text_config flattening for the Qwen3.5 wrapper.
 // Pure CPU logic (env + GlobalContext only); no CUDA, no device tensors.
-class Qwen3_5WiringTest : public testing::Test {};
+class Qwen35WiringTest : public testing::Test {};
 
 // model_type <-> architecture mapping for the two new Qwen3.5 archs.
-TEST_F(Qwen3_5WiringTest, ModelArchMapping) {
+TEST_F(Qwen35WiringTest, ModelArchMapping) {
   ModelArchitecture arch;
   ASSERT_TRUE(GetModelArchitectureFromString("qwen3_5", arch).OK());
   EXPECT_EQ(arch, ModelArchitecture::ARCH_QWEN3_5);
@@ -338,22 +338,22 @@ TEST_F(Qwen3_5WiringTest, ModelArchMapping) {
 }
 
 // Config-parser factory resolves both archs to their concrete parsers.
-TEST_F(Qwen3_5WiringTest, ConfigParserFactory) {
+TEST_F(Qwen35WiringTest, ConfigParserFactory) {
   std::shared_ptr<BaseModelConfigParser> parser;
   ASSERT_TRUE(ModelConfigParserFactory::CreateModelConfigParser(ModelArchitecture::ARCH_QWEN3_5, parser).OK());
-  EXPECT_NE(std::dynamic_pointer_cast<Qwen3_5ConfigParser>(parser), nullptr);
+  EXPECT_NE(std::dynamic_pointer_cast<Qwen35ConfigParser>(parser), nullptr);
 
   ASSERT_TRUE(ModelConfigParserFactory::CreateModelConfigParser(ModelArchitecture::ARCH_QWEN3_5_MOE, parser).OK());
-  EXPECT_NE(std::dynamic_pointer_cast<Qwen3_5MoeConfigParser>(parser), nullptr);
+  EXPECT_NE(std::dynamic_pointer_cast<Qwen35MoeConfigParser>(parser), nullptr);
 }
 
 // GetJsonConfig flattens the multimodal text_config for qwen3_5 wrappers.
-TEST_F(Qwen3_5WiringTest, GetJsonConfigFlattensTextConfig) {
+TEST_F(Qwen35WiringTest, GetJsonConfigFlattensTextConfig) {
   const std::string dir = "/tmp/qwen3_5_config_parser_test";
   std::filesystem::create_directories(dir);
   nlohmann::json wrapper = {
       {"model_type", "qwen3_5"},
-      {"architectures", {"Qwen3_5ForConditionalGeneration"}},
+      {"architectures", {"Qwen35ForConditionalGeneration"}},
       {"vision_config", {{"depth", 16}}},
       {"text_config",
        {{"model_type", "qwen3_5"}, {"num_hidden_layers", 4}, {"hidden_size", 5120}, {"tie_word_embeddings", true}}}};

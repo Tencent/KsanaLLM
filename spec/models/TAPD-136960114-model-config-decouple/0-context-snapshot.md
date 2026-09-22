@@ -17,7 +17,7 @@
 - `CacheLayoutFactory.CreateModelCacheLayout` 依赖 ModelConfig 特性开关，重构后 cache_manager 侧需改用新的 config 接口（属 cross_subdomains=cache_manager）
 
 ## C. 待确认缺口（ai_docs 未覆盖，凭经验假设的点）
-- ai_docs 未描述「按模型独立 config 继承体系」的具体类结构与迁移步骤 — 假设：保留 BaseModelConfig 基类，各模型派生专属 config — 影响：若假设的继承粒度与团队预期不符，重构结构需返工 — **[design 已确认]** 实际结构：`BaseModelConfig` + 各模型 `XxxConfig` 子类，且存在二级继承（`DeepSeekV4Config : DeepSeekV3Config`、`Qwen3_5Config : QwenConfig`），与假设一致
+- ai_docs 未描述「按模型独立 config 继承体系」的具体类结构与迁移步骤 — 假设：保留 BaseModelConfig 基类，各模型派生专属 config — 影响：若假设的继承粒度与团队预期不符，重构结构需返工 — **[design 已确认]** 实际结构：`BaseModelConfig` + 各模型 `XxxConfig` 子类，且存在二级继承（`DeepSeekV4Config : DeepSeekV3Config`、`Qwen35Config : QwenConfig`），与假设一致
 - ai_docs 未明确 `weight_instance` 移除后权重在 models 内部的传递路径 — 假设：权重改由模型实例/权重容器直接持有 — 影响：影响 models 内部接口设计与 layer 构造注入方式 — **[design 已确认]** 实际路径：`BaseWeight` 直接持有 `weights_map_`，经 `InferenceExecutor::weight_` → `ModelRunner::model_weight_` → `ExecutorRuntime::model_weight_` → `ModelExecutor::model_weight_` 传递
 
 ## D. 供 review 核对的约束清单

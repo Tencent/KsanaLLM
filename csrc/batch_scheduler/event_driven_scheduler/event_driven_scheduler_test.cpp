@@ -28,7 +28,7 @@ class EventDrivenSchedulerTest : public BaseSchedulerTest {
         batch_scheduler_config_.enable_executor_build_ahead);
 
     event_driven_schedule_processor->SetScheduleBackend(
-        std::make_shared<ContinuousBatchingBackend>(batch_scheduler_config_));
+        std::make_shared<ContinuousBatchingBackend>(batch_scheduler_config_, runtime_config_));
 
     event_driven_schedule_processor->SetCacheManagers({cache_manager});
     event_driven_schedule_processor->SetScheduleHookManager(std::make_shared<ScheduleHookManager>());

@@ -24,15 +24,15 @@ namespace ksana_llm {
 // Single decoder layer for the Qwen3.5/3.6 hybrid backbone: dispatched on its
 // `layer_types[i]` tag — "linear_attention" → GatedDeltaNetAttention + norm/residual/MLP,
 // "full_attention" → SimpleDecoderLayer (standard GQA + SwiGLU MLP).
-class Qwen3_5DecoderLayer {
+class Qwen35DecoderLayer {
  public:
-  Qwen3_5DecoderLayer(int layer_idx, bool is_full_attn, LayerCreationContext& creation_context,
+  Qwen35DecoderLayer(int layer_idx, bool is_full_attn, LayerCreationContext& creation_context,
                       ModelCreationConfig& model_creation_config);
-  ~Qwen3_5DecoderLayer() = default;
+  ~Qwen35DecoderLayer() = default;
 
   Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
-                 ForwardingContext& forwarding_context, Qwen3_5SharedAttentionMeta& shared,
-                 Qwen3_5FlashAttentionMeta& flash);
+                 ForwardingContext& forwarding_context, Qwen35SharedAttentionMeta& shared,
+                 Qwen35FlashAttentionMeta& flash);
 
  private:
   int layer_idx_;
@@ -53,15 +53,15 @@ class Qwen3_5DecoderLayer {
   std::shared_ptr<SimpleDecoderLayer> full_attention_;
 };
 
-// Qwen3_5Model — text backbone for Qwen3.5 / Qwen3.6 (model_type == "qwen3_5").
+// Qwen35Model — text backbone for Qwen3.5 / Qwen3.6 (model_type == "qwen3_5").
 // Hybrid architecture: each layer dispatched on its `layer_types[i]` tag —
-//   "linear_attention" → Qwen3_5DecoderLayer (DeltaNet path)
-//   "full_attention"   → Qwen3_5DecoderLayer (SimpleDecoderLayer path)
-class Qwen3_5Model : public CommonModel {
+//   "linear_attention" → Qwen35DecoderLayer (DeltaNet path)
+//   "full_attention"   → Qwen35DecoderLayer (SimpleDecoderLayer path)
+class Qwen35Model : public CommonModel {
  public:
-  Qwen3_5Model(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+  Qwen35Model(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
                std::shared_ptr<BaseWeight> base_weight, std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
-  ~Qwen3_5Model() = default;
+  ~Qwen35Model() = default;
 
  private:
   Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) override;
@@ -78,7 +78,7 @@ class Qwen3_5Model : public CommonModel {
       const AttentionMetaCreator::Config& config) override;
 
  private:
-  std::vector<std::shared_ptr<Qwen3_5DecoderLayer>> layers_;
+  std::vector<std::shared_ptr<Qwen35DecoderLayer>> layers_;
 
   int num_layers_ = 0;
 
@@ -86,7 +86,7 @@ class Qwen3_5Model : public CommonModel {
   // when lower_nextn_layer_idx >= num_layer. MtpDecoder drives it via
   // draft_model_ (DraftModelInterface); the draft tokens are verified on the
   // next kMain step, which feeds [t0, d1] into the main GDN spec-decode path.
-  std::unordered_map<int, std::shared_ptr<Qwen3_5MtpLayer<SimpleDecoderLayer>>> nextn_layers_;
+  std::unordered_map<int, std::shared_ptr<Qwen35MtpLayer<SimpleDecoderLayer>>> nextn_layers_;
 
   // Next-step hidden buffer for MTP (owned by the model; injected into the
   // forwarding buffers so the main LmHead saves the last-token hidden).

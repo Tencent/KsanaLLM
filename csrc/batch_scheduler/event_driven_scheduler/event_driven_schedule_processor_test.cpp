@@ -363,6 +363,7 @@ class EventDrivenScheduleProcessorWhiteBox : public testing::Test {
   }
 
   BatchSchedulerConfig cfg_;
+  RuntimeConfig runtime_config_;
   std::shared_ptr<NoopCacheManager> cache_;
   std::shared_ptr<FakeHookManager> hook_;
   std::shared_ptr<FakeBackend> backend_;
@@ -1280,7 +1281,7 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, BackendPendingGenerationResultBlock
   EnablePpOneBuildAhead();
   auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
   workload_balancer->scheduling_order = {{0, 4096}};
-  ContinuousBatchingBackend backend(cfg_);
+  ContinuousBatchingBackend backend(cfg_, runtime_config_);
   backend.SetWorkloadBalancer(workload_balancer);
 
   auto req = MakeReq(100, 3);
@@ -1305,7 +1306,7 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, BackendSkipsBuildAheadAtMaxNewToken
   auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
   workload_balancer->scheduling_order = {{0, 4096}};
   BatchSchedulerConfig backend_cfg = cfg_;
-  ContinuousBatchingBackend backend(backend_cfg);
+  ContinuousBatchingBackend backend(backend_cfg, runtime_config_);
   backend.SetWorkloadBalancer(workload_balancer);
 
   auto req = MakeReq(101, 3);
@@ -1329,7 +1330,7 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, BackendSkipsBuildAheadAtMaxTokenLen
   workload_balancer->scheduling_order = {{0, 4096}};
   BatchSchedulerConfig backend_cfg = cfg_;
   backend_cfg.max_token_len = 4;
-  ContinuousBatchingBackend backend(backend_cfg);
+  ContinuousBatchingBackend backend(backend_cfg, runtime_config_);
   backend.SetWorkloadBalancer(workload_balancer);
 
   auto req = MakeReq(102, 3);

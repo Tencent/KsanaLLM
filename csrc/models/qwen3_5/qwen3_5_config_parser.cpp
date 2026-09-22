@@ -21,11 +21,11 @@
 
 namespace ksana_llm {
 
-Status Qwen3_5ConfigParser::ParseModelConfig(const nlohmann::json &config_json,
+Status Qwen35ConfigParser::ParseModelConfig(const nlohmann::json &config_json,
                                              const ParallelismBasicConfig &parallel_basic_config,
                                              const std::string &model_dir,
                                              std::shared_ptr<BaseModelConfig> &model_config) {
-  std::shared_ptr<Qwen3_5Config> qwen3_5_config = CreateConfig();
+  std::shared_ptr<Qwen35Config> qwen3_5_config = CreateConfig();
   model_config = qwen3_5_config;
 
   qwen3_5_config->weight_data_type = GetModelDataType(config_json);
@@ -179,7 +179,7 @@ Status Qwen3_5ConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   }
 
   KLLM_LOG_INFO << fmt::format(
-      "Qwen3_5 config parsed: layers={}, hidden={}, deltanet_qk_h={} v_h={} hd={}, "
+      "Qwen35 config parsed: layers={}, hidden={}, deltanet_qk_h={} v_h={} hd={}, "
       "rope_theta={}, partial_rotary={:.3f}, attn_output_gate={}, mamba_state_dtype={}",
       qwen3_5_config->num_layer, qwen3_5_config->hidden_units, qwen3_5_config->linear_num_key_heads,
       qwen3_5_config->linear_num_value_heads, qwen3_5_config->linear_key_head_dim, qwen3_5_config->rope_theta,

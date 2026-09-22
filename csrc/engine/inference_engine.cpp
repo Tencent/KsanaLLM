@@ -275,8 +275,6 @@ Status InferenceEngine::Initialize() {
     block_allocator_manager_config[dp_id] = dp_group_config;
   }
 
-  // Build SWA block allocator manager config when SWA is enabled
-  // (indicated by base_cfg->dsv4_attn->sliding_window > 0).
   BlockManagerConfig block_manager_config;
   STATUS_CHECK_RETURN(env_->GetBlockManagerConfig(block_manager_config));
   const size_t swa_block_num = block_manager_config.swa_device_allocator_config.blocks_num;
@@ -304,9 +302,13 @@ Status InferenceEngine::Initialize() {
   STATUS_CHECK_RETURN(env_->GetBatchSchedulerConfig(swa_log_bs_cfg));
   const float swa_block_num_ratio = swa_log_bs_cfg.swa_block_num_ratio;
   BlockAllocatorManagerConfig swa_block_allocator_manager_config;
-  if (base_cfg->dsv4_attn != nullptr && base_cfg->dsv4_attn->sliding_window > 0) {
+  // 要建 SWA 池 = sliding_window_size>0；swa_block_size>0 = 布局已注册（防御）
+  CacheManagerConfig cache_manager_config;
+  STATUS_CHECK_RETURN(env_->GetCacheManagerConfig(cache_manager_config));
+  if (cache_manager_config.sliding_window_size > 0 && swa_block_size > 0) {
     KLLM_LOG_INFO << "InferenceEngine create SWA block allocator group, sliding_window="
-                  << base_cfg->dsv4_attn->sliding_window << ", swa_block_num_ratio=" << swa_block_num_ratio
+                  << cache_manager_config.sliding_window_size
+                  << ", swa_block_num_ratio=" << swa_block_num_ratio
                   << ", swa_block_num=" << swa_block_num << ", swa_block_size=" << swa_block_size
                   << ", main_block_num=" << main_block_num << ", main_block_size=" << main_block_size;
     for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
@@ -353,9 +355,6 @@ Status InferenceEngine::Initialize() {
       mamba_block_allocator_manager = std::make_unique<BlockAllocatorManager>(
           true, mamba_block_allocator_manager_config, memory_allocator_, context_);
     }
-
-    CacheManagerConfig cache_manager_config;
-    STATUS_CHECK_RETURN(env_->GetCacheManagerConfig(cache_manager_config));
 
     KLLM_LOG_INFO << "InferenceEngine create cache manager.";
     for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
@@ -491,7 +490,7 @@ Status InferenceEngine::Initialize() {
       const bool use_model_perf_backend = InitModelPerfBackend(event_driven_schedule_processor, batch_scheduler_config);
       if (!use_model_perf_backend) {
         event_driven_schedule_processor->SetScheduleBackend(
-            std::make_shared<ContinuousBatchingBackend>(batch_scheduler_config));
+            std::make_shared<ContinuousBatchingBackend>(batch_scheduler_config, runtime_config));
       }
       event_driven_schedule_processor->SetCacheManagers(cache_managers_);
 
@@ -531,12 +530,7 @@ Status InferenceEngine::Initialize() {
           coord->SetGlobalCacheFetcher(global_cache_fetcher);
         }
         // SWA 命中边界要按窗口覆盖的 block 数对齐，公式与本地 prefix 命中判据保持一致。
-        {
-          CacheManagerConfig fetcher_cache_config;
-          if (env_->GetCacheManagerConfig(fetcher_cache_config).OK()) {
-            global_cache_fetcher->SetSlidingWindowSize(fetcher_cache_config.sliding_window_size);
-          }
-        }
+        global_cache_fetcher->SetSlidingWindowSize(cache_manager_config.sliding_window_size);
         global_cache_fetcher->Start();
 
         const bool is_pd_v2_decode = (fetcher_role == "pd_v2_decode");

@@ -57,10 +57,10 @@ void ModelInstance::Load() {
     CreateModelInstance<LlamaModel>(runtime_config_, context_, model_instance_, weight_, block_cache_layout_);
   } else if (unified_model_type.find("qwen3_5_moe") != std::string::npos) {
     type = "qwen3_5_moe";
-    CreateModelInstance<Qwen3_5MoeModel>(runtime_config_, context_, model_instance_, weight_, block_cache_layout_);
+    CreateModelInstance<Qwen35MoeModel>(runtime_config_, context_, model_instance_, weight_, block_cache_layout_);
   } else if (unified_model_type.find("qwen3_5") != std::string::npos) {
     type = "qwen3_5";
-    CreateModelInstance<Qwen3_5Model>(runtime_config_, context_, model_instance_, weight_, block_cache_layout_);
+    CreateModelInstance<Qwen35Model>(runtime_config_, context_, model_instance_, weight_, block_cache_layout_);
   } else if (unified_model_type.find("qwen3_moe") != std::string::npos) {
     type = "qwen3_moe";
     CreateModelInstance<Qwen3MoeModel>(runtime_config_, context_, model_instance_, weight_, block_cache_layout_);

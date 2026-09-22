@@ -6,7 +6,9 @@
 
 #include <fmt/core.h>
 
+#include "device/device_utils.h"
 #include "kernels/nvidia/gdn_kernel_wrapper.h"
+#include "layers/nvidia/gdn_snapshot.h"
 #include "models/base/forwarding_context.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
@@ -15,6 +17,56 @@
 namespace ksana_llm {
 
 #ifdef ENABLE_CUDA
+namespace {
+// GDN 快照搬运：几何取自 working/快照 layout，任务表 H2D 到常驻 buffer 后下发 kernel。
+void InvokeGdnSnapshotCopyFor(Qwen35SharedAttentionMeta& shared, bool restore, Stream& stream) {
+  auto& tasks = restore ? shared.snapshot_restore_tasks : shared.snapshot_publish_tasks;
+  if (tasks.empty() || shared.block_layout == nullptr || shared.snapshot_layout == nullptr ||
+      shared.swa_snapshot_base == nullptr) {
+    return;  // 空表 / 特性未启用
+  }
+  GdnBlockLayout* work = shared.block_layout;
+  GdnBlockLayout* snap = shared.snapshot_layout;  // 非 const：GetBlockCacheSize() 非 const
+
+  const size_t num_tasks = tasks.size();
+  KLLM_CHECK_WITH_INFO(
+      num_tasks <= shared.snapshot_tasks_buf.shape[0],
+      fmt::format("Gdn snapshot tasks {} exceed capacity {}.", num_tasks, shared.snapshot_tasks_buf.shape[0]));
+  std::vector<int32_t> host_tasks(num_tasks * 3);
+  for (size_t i = 0; i < num_tasks; ++i) {
+    host_tasks[i * 3 + 0] = tasks[i].working_slot;
+    host_tasks[i * 3 + 1] = tasks[i].swa_mem_id;
+    host_tasks[i * 3 + 2] = tasks[i].src_row;
+  }
+  MemcpyAsync(shared.snapshot_tasks_buf.GetPtr<void>(), host_tasks.data(), host_tasks.size() * sizeof(int32_t),
+              MEMCPY_HOST_TO_DEVICE, stream);
+
+  const size_t conv_pitch_elems = static_cast<size_t>(work->ConvStateLen());
+  const size_t versions = static_cast<size_t>(work->StateVersionNum());
+  GdnSnapshotCopyParams params;
+  params.work_base = shared.state_buffer.GetPtr<uint8_t>();
+  params.snap_base = static_cast<uint8_t*>(shared.swa_snapshot_base);
+  params.tasks = shared.snapshot_tasks_buf.GetPtr<int32_t>();
+  params.num_tasks = static_cast<int>(num_tasks);
+  params.num_layers = snap->NumLayers();
+  params.state_versions = static_cast<int>(versions);
+  params.num_slots = static_cast<int>(work->GetNumSlots());
+  params.conv_dim = static_cast<int>(work->ConvSlotBytes() / (conv_pitch_elems * sizeof(uint16_t)));
+  params.taps = static_cast<int>(conv_pitch_elems - (versions - 1));  // 非 MTP 与 MTP 同为 KW-1
+  params.work_slot_stride = work->SlotStride();
+  params.work_layer_stride = work->PerLayerStride();
+  params.work_conv_slot_stride = work->ConvSlotBytes();
+  params.work_conv_region = work->RecLayerOffset(0);  // MTP：层内 conv 区（num_slots 行）
+  params.work_rec_row = work->RecRowStride();
+  params.work_conv_pitch = conv_pitch_elems * sizeof(uint16_t);
+  params.snap_block = snap->GetBlockCacheSize();
+  params.snap_layer_stride = snap->PerLayerStride();
+  params.snap_conv_pitch = static_cast<size_t>(snap->ConvStateLen()) * sizeof(uint16_t);
+  params.snap_rec_offset_in_layer = snap->RecLayerOffset(0);
+  InvokeGdnSnapshotCopy(params, restore, stream.Get());
+}
+}  // namespace
+
 GatedDeltaNetAttention::GatedDeltaNetAttention(int layer_idx, LayerCreationContext& creation_context,
                                                ModelCreationConfig& model_creation_config)
     : layer_idx_(layer_idx) {
@@ -123,13 +175,20 @@ GatedDeltaNetAttention::GatedDeltaNetAttention(int layer_idx, LayerCreationConte
 
 Status GatedDeltaNetAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                        std::vector<Tensor>& reduce_buffer_tensors,
-                                       ForwardingContext& forwarding_context, Qwen3_5SharedAttentionMeta& shared,
-                                       Qwen3_5FlashAttentionMeta& flash) {
+                                       ForwardingContext& forwarding_context, Qwen35SharedAttentionMeta& shared,
+                                       Qwen35FlashAttentionMeta& flash) {
   const Tensor& hidden = hidden_buffer_tensors_0[0];
   const int num_tokens = static_cast<int>(hidden.shape[0]);
   KLLM_CHECK_WITH_INFO(num_tokens <= max_step_token_num_,
                        fmt::format("GDN num_tokens {} exceeds max_step_token_num {}.", num_tokens,
                                    max_step_token_num_));
+
+  // 首个 GDN 层 restore、末个 GDN 层 publish（其余层不触发）：restore 须早于任何层读 state，publish 须晚于写完。
+  Stream& snapshot_stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+  const int gdn_layer_idx = shared.block_layout != nullptr ? shared.block_layout->GdnLayerIndexOf(layer_idx_) : -1;
+  if (gdn_layer_idx == 0) {
+    InvokeGdnSnapshotCopyFor(shared, /*restore=*/true, snapshot_stream);
+  }
 
   // 投影输出切在 hidden_buffer_1 上（单块连续布局，从 0 起）。每 token 宽度
   // conv_dim+value_dim+2HV 由 inter_size_per_tp*2 撑大的 hidden_buffer 容量覆盖。
@@ -226,6 +285,10 @@ Status GatedDeltaNetAttention::Forward(std::vector<Tensor>& hidden_buffer_tensor
   Tensor& out_target = forwarding_context.GetModelCommunicator() ? reduce_buffer_tensors[0]
                                                                  : hidden_buffer_tensors_0[0];
   STATUS_CHECK_RETURN(out_proj_->Forward(gated_o, out_target));
+
+  if (shared.block_layout != nullptr && gdn_layer_idx == shared.block_layout->NumLayers() - 1) {
+    InvokeGdnSnapshotCopyFor(shared, /*restore=*/false, snapshot_stream);
+  }
   return Status();
 }
 

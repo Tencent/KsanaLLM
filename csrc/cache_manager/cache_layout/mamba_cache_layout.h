@@ -98,17 +98,21 @@ class MambaModelCacheLayout : public BaseModelCacheLayout {
     }
 
     // --- "mamba-state"：(conv + recurrent) ----------------------
+    // linear-attn 模型各一套 state 几何（本类只在 use_linear_attn 时构造）：KDA(Kimi)/GDN(state 池自管)/空占位。
     if (model_config.kimi_linear != nullptr && !model_config.kimi_linear->kda_layers.empty()) {
       RegisterBlockCacheLayout("mamba-state",
                                std::make_shared<KDAStateLayout>(model_config, pipeline_config, runtime_config));
-    } else if (model_config.gdn != nullptr &&
-               (!model_config.gdn->full_attention_layers.empty() || model_config.gdn->num_key_heads > 0)) {
-      // Qwen3.5/3.6 GDN（use_linear_attn 且非 KDA）：state 池自管，这里只注册
-      // 静态几何供 meta 消费（KDAStateLayout 同链路）。
+    } else if (model_config.gdn != nullptr) {
       RegisterBlockCacheLayout("mamba-state",
                                std::make_shared<GdnBlockLayout>(model_config, pipeline_config, runtime_config));
     } else {
       RegisterBlockCacheLayout("mamba-state", std::make_shared<MambaBlockCacheLayout>(0));
+    }
+
+    // GDN 的 "SWA-cache" 池与 prefix cache 开关无关，必须注册：FA 层 KV 也用它，按开关门控会让 KV 分配踩空。
+    if (model_config.gdn != nullptr) {
+      RegisterBlockCacheLayout("SWA-cache", std::make_shared<GdnBlockLayout>(model_config, pipeline_config,
+                                                                             runtime_config, /*is_snapshot=*/true));
     }
   }
 };

@@ -13,9 +13,9 @@
 
 namespace ksana_llm {
 
-class Qwen3_5MoeWeightLoader : public Qwen3_5WeightLoader {
+class Qwen35MoeWeightLoader : public Qwen35WeightLoader {
  public:
-  Qwen3_5MoeWeightLoader(std::shared_ptr<BaseModelConfig> model_config, std::shared_ptr<Environment> env,
+  Qwen35MoeWeightLoader(std::shared_ptr<BaseModelConfig> model_config, std::shared_ptr<Environment> env,
                          std::shared_ptr<Context> context);
 
   Status FilterWeightNames(std::vector<std::string>& weight_names) override;

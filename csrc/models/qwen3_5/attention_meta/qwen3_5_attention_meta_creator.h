@@ -12,10 +12,10 @@
 namespace ksana_llm {
 
 // Qwen3.5/3.6 AttentionMetaCreator：标准 flash 路径 + GDN 扩展
-// （Qwen3_5SharedAttentionMeta / Qwen3_5FlashAttentionMeta / 专属 builder）。
-class Qwen3_5AttentionMetaCreator : public AttentionMetaCreator {
+// （Qwen35SharedAttentionMeta / Qwen35FlashAttentionMeta / 专属 builder）。
+class Qwen35AttentionMetaCreator : public AttentionMetaCreator {
  public:
-  explicit Qwen3_5AttentionMetaCreator(const Config& config) : AttentionMetaCreator(config) {}
+  explicit Qwen35AttentionMetaCreator(const Config& config) : AttentionMetaCreator(config) {}
 
   // slot 资源从 InflightResourceManager 取（KimiK3/DeepSeekV4 同款）。
   void WireInflightResources(InflightResourceManager* mgr, SharedAttentionMeta* shared_meta) override;

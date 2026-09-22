@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <algorithm>
 #include <memory>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
@@ -34,6 +35,11 @@ class MhaBlockCacheLayout : public BaseBlockCacheLayout {
 
   virtual size_t GetLayerNumPerBlock() override { return layer_cache_layouts_.size(); }
 
+  virtual size_t FullAttentionLayerNum() override {
+    return std::count_if(layer_cache_layouts_.begin(), layer_cache_layouts_.end(),
+                         [](const auto& layer) { return layer->cache_size > 0; });
+  }
+
   virtual KvCacheLayerOffsets GetKvCacheLayerOffsets(int32_t layer_index, const std::string& kv_cache_type) override {
     if (layer_index < 0 || layer_index >= static_cast<int>(layer_cache_layouts_.size())) {
       throw std::runtime_error(fmt::format("MhaBlockCacheLayout: The layer_index {} is exceed layerlayout_size {}.",
@@ -58,13 +64,19 @@ class MhaBlockCacheLayout : public BaseBlockCacheLayout {
     const size_t node_layer_num =
         pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1 + node_nextn_layer_num;
 
+    // nextn/MTP layers follow the main window and are full attention by design.
+    const size_t main_layer_num = pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1;
     size_t mla_layer_base_offset = 0;
     for (size_t layer_index = 0; layer_index < node_layer_num; ++layer_index) {
       std::shared_ptr<MhaLayerCacheLayout> mha_layer_cache_layout = std::make_shared<MhaLayerCacheLayout>();
       mha_layer_cache_layout->base_offset = mla_layer_base_offset;
       mha_layer_cache_layout->layer_index = layer_index;
 
-      if (!model_config.IsFullLayer(static_cast<uint32_t>(pipeline_config.lower_layer_idx + layer_index))) {
+      // Only full-attention layers get a slot; without one the nextn/draft layer aliases layer 0.
+      const bool is_full_layer =
+          layer_index >= main_layer_num ||
+          model_config.IsFullLayer(static_cast<uint32_t>(pipeline_config.lower_layer_idx + layer_index));
+      if (!is_full_layer) {
         mha_layer_cache_layout->k_offset = 0;
         mha_layer_cache_layout->v_offset = 0;
         mha_layer_cache_layout->cache_size = 0;

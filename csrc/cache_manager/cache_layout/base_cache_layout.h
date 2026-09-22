@@ -60,6 +60,9 @@ class BaseBlockCacheLayout {
   // registered as "draft-kv-cache".
   virtual size_t GetLayerNumPerBlock() { throw std::runtime_error("Not implemented"); }
 
+  // Layers holding a KV slot (others have cache_size == 0).
+  virtual size_t FullAttentionLayerNum() { return 0; }
+
   // Return the K/V byte offsets for the given kv_cache_type and layer_index.
   // Offsets are absolute within one block (already include the layer base offset).
   virtual KvCacheLayerOffsets GetKvCacheLayerOffsets(int32_t layer_index, const std::string& kv_cache_type) {

@@ -17,7 +17,8 @@ namespace ksana_llm {
 
 class ContinuousBatchingBackend : public ScheduleBackendInterface {
  public:
-  explicit ContinuousBatchingBackend(const BatchSchedulerConfig& batch_scheduler_config = {});
+  explicit ContinuousBatchingBackend(const BatchSchedulerConfig& batch_scheduler_config,
+                                     const RuntimeConfig& runtime_config);
   ~ContinuousBatchingBackend() override = default;
   void Schedule(const ScheduleContext& context, std::vector<std::shared_ptr<PlanningBatch>>& planning_batches,
                 std::vector<ScheduleBackendEvent>& events) override;
@@ -49,6 +50,7 @@ class ContinuousBatchingBackend : public ScheduleBackendInterface {
   SpecSchedulingInfo GetAggregatedSchedulingInfo() const;
 
  private:
+  RuntimeConfig runtime_config_;
   std::atomic<bool> stopped_{false};
 };
 

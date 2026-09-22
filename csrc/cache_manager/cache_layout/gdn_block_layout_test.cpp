@@ -20,9 +20,9 @@ namespace {
 // 固定小几何便于手算（attn_tp=1）：nk=2, nv=2, K=2, V=2, KW=4。
 // conv_dim = 2*2*2 + 2*2 = 12；CSL=3；conv_slot=12*3*2=72；rec_slot=2*2*2*4=32；
 // layer_stride=104；L=2 → slot_stride=208；N=4 → S=5 → total=5*208=1040。
-// 几何经 Qwen3_5Config::gdn_config 持有并绑到 BaseModelConfig::gdn（与 parser 同构）。
+// 几何经 Qwen35Config::gdn_config 持有并绑到 BaseModelConfig::gdn（与 parser 同构）。
 std::shared_ptr<BaseModelConfig> MakeLayoutConfig(int num_layer = 2, int mtp_nextn = 0) {
-  auto cfg = std::make_shared<Qwen3_5Config>();
+  auto cfg = std::make_shared<Qwen35Config>();
   cfg->num_layer = num_layer;
   cfg->num_nextn_predict_layers = mtp_nextn;
   cfg->gdn_config.num_key_heads = 2;
@@ -76,7 +76,7 @@ TEST_F(GdnBlockLayoutTest, GeometryMatchesHandCalc) {
   GdnBlockLayout pool;
   pool.Initialize(*MakeLayoutConfig(), MakeLayoutPipeline(), MakeLayoutRuntime(/*max_batch=*/4));
   EXPECT_EQ(pool.NumLayers(), 2);
-  EXPECT_EQ(pool.StateVersions(), 1);
+  EXPECT_EQ(pool.StateVersionNum(), 1);
   EXPECT_EQ(pool.ConvStateLen(), 3);
   EXPECT_EQ(pool.GetNumSlots(), 5u);  // N + 1
   EXPECT_EQ(pool.ConvSlotBytes(), 72u);
@@ -133,7 +133,7 @@ TEST_F(GdnBlockLayoutTest, GetKvCacheLayerOffsetsLocalIndex) {
 // 占位——GDN 层表是 int 序号 -1 哨兵，访问侧守卫在 GdnLayerIndexOf，接口语义
 // 不同但都不静默给错 offset）。
 TEST_F(GdnBlockLayoutTest, GetKvCacheLayerOffsetsFullAttnLayerThrows) {
-  auto cfg = std::static_pointer_cast<Qwen3_5Config>(MakeLayoutConfig(/*num_layer=*/4));
+  auto cfg = std::static_pointer_cast<Qwen35Config>(MakeLayoutConfig(/*num_layer=*/4));
   cfg->gdn_config.full_attention_layers = {1};
   GdnBlockLayout pool;
   pool.Initialize(*cfg, MakeLayoutPipeline(0, 3), MakeLayoutRuntime(4));
@@ -167,7 +167,7 @@ TEST_F(GdnBlockLayoutTest, GetKvCacheLayerOffsetsPpWindow) {
 
 TEST_F(GdnBlockLayoutTest, GdnLayerIndexOfHybridWindow) {
   // 混合窗口：layer 1 是 FA → LA 序号 [0, -1, 1, 2]。
-  auto cfg = std::static_pointer_cast<Qwen3_5Config>(MakeLayoutConfig(/*num_layer=*/4));
+  auto cfg = std::static_pointer_cast<Qwen35Config>(MakeLayoutConfig(/*num_layer=*/4));
   cfg->gdn_config.full_attention_layers = {1};
   GdnBlockLayout pool;
   pool.Initialize(*cfg, MakeLayoutPipeline(0, 3), MakeLayoutRuntime(4));
@@ -186,7 +186,7 @@ TEST_F(GdnBlockLayoutTest, MtpGeometryMatchesHandCalc) {
   // slot_stride=L*800=1600（= TotalBytes：MTP 全池）。
   GdnBlockLayout pool;
   pool.Initialize(*MakeLayoutConfig(), MakeLayoutPipeline(), MakeLayoutRuntime(4, /*mtp=*/1));
-  EXPECT_EQ(pool.StateVersions(), 2);
+  EXPECT_EQ(pool.StateVersionNum(), 2);
   EXPECT_EQ(pool.ConvStateLen(), 4);
   EXPECT_EQ(pool.PerLayerStride(), 800u);
   EXPECT_EQ(pool.SlotStride(), 1600u);
