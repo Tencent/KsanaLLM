@@ -67,18 +67,9 @@ struct KernelVariantId {
 };
 
 KernelVariantId MakeVariantId(const llm_kernels::nvidia::humming::KernelMeta* meta) {
-  return KernelVariantId{meta->kernel_name,
-                         meta->block_m,
-                         meta->block_n,
-                         meta->block_k,
-                         meta->num_stages,
-                         meta->num_ctas_per_sm,
-                         meta->use_stream_k,
-                         meta->use_tma_a,
-                         meta->use_tma_b,
-                         meta->use_tma_c,
-                         meta->use_tma_bs,
-                         meta->use_warp_spec};
+  return KernelVariantId{meta->kernel_name, meta->block_m,         meta->block_n,      meta->block_k,
+                         meta->num_stages,  meta->num_ctas_per_sm, meta->use_stream_k, meta->use_tma_a,
+                         meta->use_tma_b,   meta->use_tma_c,       meta->use_tma_bs,   meta->use_warp_spec};
 }
 
 // Canonical one-line identity. Also the per-candidate cache-key material:
@@ -91,18 +82,11 @@ std::string VariantKey(const KernelVariantId& v) {
 }
 
 nlohmann::json VariantToJson(const KernelVariantId& v) {
-  return nlohmann::json{{"kernel_name", v.kernel_name},
-                        {"block_m", v.block_m},
-                        {"block_n", v.block_n},
-                        {"block_k", v.block_k},
-                        {"num_stages", v.num_stages},
-                        {"num_ctas_per_sm", v.num_ctas_per_sm},
-                        {"use_stream_k", v.use_stream_k},
-                        {"use_tma_a", v.use_tma_a},
-                        {"use_tma_b", v.use_tma_b},
-                        {"use_tma_c", v.use_tma_c},
-                        {"use_tma_bs", v.use_tma_bs},
-                        {"use_warp_spec", v.use_warp_spec}};
+  return nlohmann::json{
+      {"kernel_name", v.kernel_name},   {"block_m", v.block_m},       {"block_n", v.block_n},
+      {"block_k", v.block_k},           {"num_stages", v.num_stages}, {"num_ctas_per_sm", v.num_ctas_per_sm},
+      {"use_stream_k", v.use_stream_k}, {"use_tma_a", v.use_tma_a},   {"use_tma_b", v.use_tma_b},
+      {"use_tma_c", v.use_tma_c},       {"use_tma_bs", v.use_tma_bs}, {"use_warp_spec", v.use_warp_spec}};
 }
 
 // Strict: every field must be present and type-correct; a missing/mistyped
@@ -209,10 +193,15 @@ std::string HummingMoeSearchCache::ComputeCacheKey(const HummingSearchCacheKeyPa
   // name (H20 vs generic Sm90) and stream-K scheduling depends on SM count, so two
   // GPUs with identical candidate names but different SM counts must not share a
   // cache (e.g. H100 PCIe 114 SM vs H200 132 SM — same generic Sm90 heuristic).
-  const std::string material =
-      fmt::format("humming_search|n={}|k={}|e={}|dt={}|gt={}|topk={}|mult={}|ep={}|deepep={}|gpu={}|sm={}|kernels={}",
-                  params.n, params.k, params.e, params.dt, params.gt, params.top_k, params.size_m_multiplier,
-                  params.ep_size, params.using_deepep, params.gpu_name, params.sm_count, JoinNames(keys));
+  // hv=<humming version>: isolates search-cache entries across humming-kernels
+  // upgrades, mirroring the cubin cache's hv<version> tag. Without it, a version
+  // bump leaves stale profiling results loadable — a pure-perf regression that
+  // passes every consistency check (same class of bug as the v1->v2 format fix).
+  const std::string material = fmt::format(
+      "humming_search|hv={}|n={}|k={}|e={}|dt={}|gt={}|topk={}|mult={}|ep={}|deepep={}|gpu={}|sm={}|kernels={}",
+      llm_kernels::nvidia::humming::kHummingTargetVersion, params.n, params.k, params.e, params.dt, params.gt,
+      params.top_k, params.size_m_multiplier, params.ep_size, params.using_deepep, params.gpu_name, params.sm_count,
+      JoinNames(keys));
   return Sha256Hex(material);
 }
 
@@ -329,10 +318,9 @@ bool HummingMoeSearchCache::TryLoad(const HummingSearchCacheKeyParams& params, c
       VariantFromJson(entry.at("variant"), &vid);
       auto it = by_variant.find(VariantKey(vid));
       if (it == by_variant.end()) {
-        KLLM_LOG_WARNING << "HummingMoeSearchCache: kernel variant '" << vid.kernel_name
-                         << "' (bm=" << vid.block_m << " bn=" << vid.block_n << " bk=" << vid.block_k
-                         << " stages=" << vid.num_stages << " ctas=" << vid.num_ctas_per_sm
-                         << ") not in current table, miss: " << path;
+        KLLM_LOG_WARNING << "HummingMoeSearchCache: kernel variant '" << vid.kernel_name << "' (bm=" << vid.block_m
+                         << " bn=" << vid.block_n << " bk=" << vid.block_k << " stages=" << vid.num_stages
+                         << " ctas=" << vid.num_ctas_per_sm << ") not in current table, miss: " << path;
         return false;
       }
       if (!sched.size_ms.empty() && size_m <= sched.size_ms.back()) {

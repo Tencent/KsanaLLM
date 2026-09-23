@@ -30,35 +30,49 @@ int32_t GetSmCount() {
 inline void* ToVoidPtr(void* ptr) { return ptr; }
 
 /// Build TMA descriptor for weight B.
-/// Matches original humming make_tma_desc_b: the repacked weight tensor is
-/// [E, K/pack_size_k, N * pack_size_k * b_num_bits / 32] as UINT32, which is
-/// flattened to [E*K/pack_size_k, N*b_num_bits*pack_size_k/32] and then
-/// reshaped to [E*K/pack_size_k, N/8, b_num_bits*pack_size_k] as UINT32.
-/// pack_size_k = 256 / a_num_bits (32 for FP8 activation).
-/// Smem box: [b_num_bits*pack_size_k, block_n/32, block_k/pack_size_k], swizzle=0.
+/// Matches humming 0.1.13 make_tma_desc_b (csrc/launcher/tensor.h): the
+/// repacked weight tensor is viewed as [E*K/pack_size_k, N*b_num_bits/32,
+/// pack_size_k] in UINT32 units (flattened first, then reshaped with
+/// pack_size_k as the innermost dimension).
+///   - pack_size_k = 256 / a_num_bits (32 for FP8, 16 for BF16 activation).
+///   - smem box (innermost-first): [pack_size_k, block_n*b_num_bits/32,
+///     block_k/pack_size_k], swizzle=0.
+/// 0.1.5 used innermost = b_num_bits*pack_size_k (=128 for FP4/FP8) with
+/// middle = block_n/32; 0.1.13 switched to a finer pack_size_k granularity
+/// (smem tile layout of B changed accordingly in g2s/s2r loaders).
 void BuildTmaB(CUtensorMap* tmap, const void* b_ptr, int64_t num_experts, int64_t size_n, int64_t size_k,
                int32_t block_n, int32_t block_k, uint32_t a_num_bits, uint32_t b_num_bits) {
-  const uint32_t pack_size_k = 256 / a_num_bits;                   // 32 for FP8
-  const uint32_t inner_dim = b_num_bits * pack_size_k;             // 128 for FP4/FP8
-  const int64_t k_packed = size_k / pack_size_k;                   // K/32
-  const int64_t n_inner = size_n * pack_size_k * b_num_bits / 32;  // 4N (in UINT32 units)
-  const int64_t middle_dim = n_inner / inner_dim;                  // N/32
+  // 0.1.13 adds use_packed_k_layout (pack_size_k=64 override, upstream
+  // csrc/launcher/tensor.h); KsanaLLM has no such field in KernelMeta and
+  // always takes this branch (use_packed_k_layout is false). Enabling it
+  // requires adding the field + adjusting pack_size_k here.
+  const uint32_t pack_size_k = 256 / a_num_bits;                        // 32 for FP8, 16 for BF16
+  // Guard against silent truncation: upstream uses torch_view_shape which
+  // errors on non-divisible shapes; integer division here would silently
+  // produce a descriptor misaligned with the repacked weight layout.
+  KLLM_KERNEL_CHECK_WITH_INFO(size_k % pack_size_k == 0,
+      "BuildTmaB: size_k=%ld not divisible by pack_size_k=%u", size_k, pack_size_k);
+  KLLM_KERNEL_CHECK_WITH_INFO((size_n * b_num_bits) % 32 == 0,
+      "BuildTmaB: size_n*b_num_bits not divisible by 32");
+  const int64_t k_packed = size_k / pack_size_k;                        // K/pack
+  const int64_t n_inner = size_n * pack_size_k * b_num_bits / 32;       // in UINT32 units
+  const int64_t middle_dim = n_inner / pack_size_k;                     // N*b_num_bits/32
 
-  // 3D dimensions (outermost first): [E * k_packed, middle_dim, inner_dim]
+  // 3D dimensions (outermost first): [E * k_packed, middle_dim, pack_size_k]
   uint64_t gmem_dims[3] = {static_cast<uint64_t>(num_experts * k_packed), static_cast<uint64_t>(middle_dim),
-                           static_cast<uint64_t>(inner_dim)};
+                           static_cast<uint64_t>(pack_size_k)};
 
   // Strides in bytes (outermost first):
-  // stride[0] = n_inner * sizeof(uint32) = 4N * 4 = 16N
-  // stride[1] = inner_dim * sizeof(uint32) = 128 * 4 = 512
-  uint64_t gmem_strides[2] = {static_cast<uint64_t>(n_inner * 4), static_cast<uint64_t>(inner_dim * 4)};
+  // stride[0] = n_inner * sizeof(uint32) = N*pack*b_bits/32 * 4
+  // stride[1] = pack_size_k * sizeof(uint32)
+  uint64_t gmem_strides[2] = {static_cast<uint64_t>(n_inner * 4), static_cast<uint64_t>(pack_size_k * 4)};
 
   // Smem box (outermost first, BuildTmaDescriptor will reverse to innermost-first):
-  // After reversal: [inner_dim, block_n/32, block_k/pack_size_k] (innermost first)
+  // After reversal: [pack_size_k, block_n*b_num_bits/32, block_k/pack_size_k] (innermost first)
   uint32_t smem_box[3] = {
-      static_cast<uint32_t>(block_k / pack_size_k),  // outermost: block_k/32
-      static_cast<uint32_t>(block_n / 32),           // middle: block_n/32
-      inner_dim                                      // innermost: 128
+      static_cast<uint32_t>(block_k / pack_size_k),              // outermost: block_k/pack
+      static_cast<uint32_t>(block_n * b_num_bits / 32),          // middle: block_n*b_bits/32
+      pack_size_k                                                 // innermost: pack_size_k
   };
 
   BuildTmaDescriptor(tmap, b_ptr, CU_TENSOR_MAP_DATA_TYPE_UINT32, 3, gmem_dims, gmem_strides, smem_box, 0);
@@ -220,11 +234,11 @@ void launch_kernel(const KernelMeta* meta, const void* a, const void* b, void* c
       meta->use_tma_a ? ToVoidPtr(&tensor_map_a) : ToVoidPtr(&a_ptr),     // 0: A
       meta->use_tma_b ? ToVoidPtr(&tensor_map_b) : ToVoidPtr(&b_ptr),     // 1: B
       meta->use_tma_c ? ToVoidPtr(&tensor_map_c) : ToVoidPtr(&c_ptr),     // 2: C
-      &as_ptr,                                                            // 3: AS (activation scale)
+      &as_ptr,  // 3: AS. 0.1.13 TMA-ified (kUseTmaAS); host packs non-TMA void* only (no use_tma_as field)
       meta->use_tma_bs ? ToVoidPtr(&tensor_map_bs) : ToVoidPtr(&bs_ptr),  // 4: BS
       ToVoidPtr(&bzp_ptr),                                                // 5: BZP
       ToVoidPtr(&bias_ptr),                                               // 6: Bias
-      &gs_ptr,                                                            // 7: GS (global scale)
+      &gs_ptr,  // 7: BS2 (0.1.5: GS/global scale; 0.1.13 renamed BS2, TMA-ified via kUseTmaBS2); host packs non-TMA void* only
       &sorted_ids_ptr,                                                    // 8: sorted_ids
       &expert_ids_ptr,                                                    // 9: expert_ids
       &num_tokens_padded_ptr,                                             // 10: num_tokens_padded

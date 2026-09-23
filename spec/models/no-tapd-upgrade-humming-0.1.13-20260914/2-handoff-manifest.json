@@ -1,0 +1,13 @@
+{
+  "spec_dir": "spec/models/no-tapd-upgrade-humming-0.1.13-20260914/",
+  "produced_by_commit": "46d3ff103068d6b239dede2c955a6550f054f508",
+  "produced_at": "2026-09-14T12:12:38Z",
+  "unit_test_targets": [
+    "wfp4_moe_layers_test",
+    "humming_tool_test"
+  ],
+  "integration_test_requested": false,
+  "retry_count": 0,
+  "max_retries": 3,
+  "prior_failure_summary": null
+}

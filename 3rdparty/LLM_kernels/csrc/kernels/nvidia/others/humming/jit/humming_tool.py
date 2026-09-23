@@ -18,7 +18,7 @@ import json
 import os
 import sys
 import types
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Tuple
 
 # ════════════════════════════════════════════════════════════════════════════════
 # Pre-import: block humming.ops from loading.
@@ -62,6 +62,7 @@ def _import_humming():
         return _humming_imports
 
     try:
+        import humming
         from humming.kernel.humming import HummingKernel, KernelRuntime
         from humming.config.enum import GemmType, MmaType, WeightScaleType
         from humming import dtypes
@@ -81,18 +82,28 @@ def _import_humming():
         "dtypes": dtypes,
         "get_heuristics_class": get_heuristics_class,
         "HummingLayerMeta": HummingLayerMeta,
+        # humming 0.1.13 __init__.py guarantees __version__ always exists
+        # (_version.py → importlib.metadata → "0.0.0+unknown"); the "unknown"
+        # default here is unreachable, but kept defensive.
+        "humming_version": getattr(humming, "__version__", "unknown"),
     }
     return _humming_imports
 
 
 def _get_dtype_config(compute_dtype: int) -> Tuple[Any, bool, Any]:
-    """Map compute_dtype (0=BF16, 1=FP8) to (a_dtype, use_fused_e8m0_scale, weight_scale_type)."""
+    """Map compute_dtype (0=BF16, 1=FP8) to (a_dtype, use_fused_e8m0_scale, weight_scale_type).
+
+    FP8 uses WeightScaleType.GROUP + use_fused_e8m0_scale=True: humming 0.1.13
+    auto-derives weight_scale_2_type=TENSOR from use_fused_e8m0_scale (the
+    0.1.5 GROUP_TENSOR enum was removed), which is the exact same semantics —
+    group E8M0 scale + per-expert (tensor) secondary FP32 scale.
+    """
     m = _import_humming()
     if compute_dtype == 1:
         return (
             m["dtypes"].float8e4m3,
             True,
-            m["WeightScaleType"].GROUP_TENSOR,
+            m["WeightScaleType"].GROUP,
         )
     else:
         return (
@@ -131,6 +142,14 @@ def _monkey_patch_kernel_runtime():
     m["KernelRuntime"].init_sm_version = lambda self: (
         setattr(self, "sm_version", 90) or setattr(self, "sm_version_str", "90a")
     )
+    # humming 0.1.13: KernelRuntime.__new__ calls cuCtxGetCurrent (via
+    # current_context) for the instance-cache key, which asserts
+    # CUDA_ERROR_NOT_INITIALIZED when the driver was never initialized in this
+    # process.  The `generate` subcommand constructs HummingKernel without any
+    # prior torch.cuda call, so patch it to return 0 — source rendering needs
+    # no CUDA context.  (query-configs incidentally initializes CUDA earlier
+    # via get_heuristics_class -> torch.cuda.get_device_capability.)
+    m["KernelRuntime"].current_context = staticmethod(lambda: 0)
 
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -272,8 +291,16 @@ def _add_query_configs_args(subparsers):
 
 def _make_cache_key(cfg: Dict, size_n: int, size_k: int, num_experts: int,
                     compute_dtype: int, gemm_type: int) -> str:
-    """Generate a unique cache key string for a kernel config."""
+    """Generate a unique cache key string for a kernel config.
+
+    Embeds the humming package version so that a version bump automatically
+    invalidates stale cubins in $KSANA_HUMMING_KERNEL_PATH — the rendered
+    kernel source (template + .cuh headers) changes across humming versions
+    even when the config fields are identical.
+    """
+    m = _import_humming()
     parts = [
+        f"hv{m['humming_version']}",
         f"n{size_n}", f"k{size_k}", f"e{num_experts}",
         f"dt{compute_dtype}", f"gt{gemm_type}",
         f"bm{cfg['block_m']}", f"bn{cfg['block_n']}", f"bk{cfg['block_k']}",
@@ -322,43 +349,6 @@ def _normalize_config(cfg: Dict, min_m: int, max_m: int) -> Dict:
     }
 
 
-def _fix_block_k_divisibility(cfg: Dict, size_k: int, compute_dtype: int) -> Optional[Dict]:
-    """Ensure block_k divides size_k, fixing the config in-place if needed.
-
-    This is a fallback (兜底) for heuristic configs whose block_k does not divide
-    size_k.  The generic Sm90Heuristics.get_config1 (used on H200, where the
-    "H20"-specific heuristic is not selected) lacks a K-divisibility while-loop
-    in its N>4096 branch, so for FP8 small-K large-N shapes (e.g. K=384) it can
-    produce block_k=256 even though 384 % 256 != 0.  Such kernels are unusable
-    (the WGMMA loop iterates block_k/warp_k times assuming K is a multiple of
-    block_k) and fail to compile, leaving no valid kernel for the affected
-    M-range at runtime.
-
-    Fix strategy (mirrors Sm90H20Heuristics' while-loop at sm90_h20.py:196-199):
-      - Halve block_k until size_k % block_k == 0.
-      - Set warp_shape[2] to 512 // a_num_bits if it no longer divides block_k.
-      - If block_k cannot be made to divide size_k (would drop below min warp_k),
-        return None to signal the caller to drop this config.
-    """
-    a_num_bits = 8 if compute_dtype == 1 else 16
-    min_warp_k = 512 // a_num_bits
-    bk = cfg["block_k"]
-    if size_k % bk == 0:
-        return cfg
-    new_bk = bk
-    while size_k % new_bk != 0:
-        new_bk = new_bk // 2
-        if new_bk < min_warp_k:
-            return None  # cannot fix; caller should drop this config
-    cfg = dict(cfg)
-    cfg["block_k"] = new_bk
-    wk = cfg["warp_shape"][2]
-    if new_bk % wk != 0:
-        wk = min_warp_k
-        cfg["warp_shape"] = [cfg["warp_shape"][0], cfg["warp_shape"][1], wk]
-    return cfg
-
-
 def _apply_override(base: Dict, stream_k_override=None, block_n_override=None,
                     stages_override=None, block_k_override=None,
                     num_ctas_per_sm_override=None) -> Dict:
@@ -369,10 +359,12 @@ def _apply_override(base: Dict, stream_k_override=None, block_n_override=None,
         result["use_stream_k"] = stream_k_override
     if block_n_override is not None:
         result["block_n"] = block_n_override
-        # warp_shape[1] must divide block_shape[1]; cap it to block_n_override
-        # so configs like base block_n=256 → override 128 don't end up with
-        # warp_shape_n=256 > block_n=128 (invalid, silently dropped by validator).
-        result["warp_shape"][1] = min(block_n_override, base["warp_shape"][1])
+        # WGMMA requires complete four-warp groups along N (humming >= 0.1.13
+        # asserts block_n // warp_n % 4 == 0).  Cap warp_shape[1] so the
+        # quotient stays a multiple of 4: warp_n = min(base_warp_n, bn // 4).
+        # humming 0.1.13 heuristics may produce warp_n=64 (wide indexed tiles),
+        # where the old min(bn, base_warp_n) cap yielded n_warps=2 for bn=128.
+        result["warp_shape"][1] = min(base["warp_shape"][1], block_n_override // 4)
     if stages_override is not None:
         result["num_stages"] = stages_override
     if block_k_override is not None:
@@ -407,7 +399,7 @@ def _validate_config(cfg: Dict, size_n: int, size_k: int, num_experts: int,
             num_stages=cfg["num_stages"],
             num_ctas_per_sm=cfg["num_ctas_per_sm"],
             use_f16_accum=cfg["use_f16_accum"],
-            use_tma=cfg.get("use_tma"),
+            use_tma=bool(cfg["use_tma_a"] or cfg["use_tma_b"] or cfg["use_tma_c"] or cfg["use_tma_bs"]),
             use_tma_a=cfg["use_tma_a"],
             use_tma_b=cfg["use_tma_b"],
             use_tma_c=cfg["use_tma_c"],
@@ -422,16 +414,28 @@ def _validate_config(cfg: Dict, size_n: int, size_k: int, num_experts: int,
 
 def _inject_gemm2_configs(heuristic_configs: list, size_n: int, size_k: int,
                           compute_dtype: int, num_experts: int) -> list:
-    """Inject optimized configs for GEMM2 small-K large-N shapes.
+    """Inject optimized configs for GEMM2 small-K large-N shapes (W4A8 only).
 
     Migrated from C++ QueryKernelConfigs (humming_jit_compiler.cpp:850-873).
-    The Python heuristic disables stream-K for K<=1024 and always uses block_n=128,
-    both suboptimal for GEMM2's (small K, large N) shape at small-medium M.
+    The Python heuristic disables stream-K for K<=1024 and uses block_n=128 only
+    in the shape_n<=4096 && block_m<=64 branch (bn=256 otherwise).  For GEMM2's
+    (small K, large N) shape at small-medium M, the injection provides additional
+    S3 + stream-K + K-divisible block_k combinations the heuristic may not.
 
     For each injected block_m, inherit the correct block_k, num_ctas_per_sm,
     warp_shape, and tma flags from the heuristic config with that block_m.
     Fall back to querying get_config for block_m values not in heuristic configs.
+
+    W4A16 (compute_dtype == 0) skips injection: humming 0.1.13's
+    select_indexed_a16 policy already covers this space natively (and better —
+    wide bn=512/bk=64 tiles, CTA-residency-based num_ctas tuning, stream-K
+    disabled when tiles >= num_sms).  Running the injection's filter (which
+    drops heuristic configs with max_shape_m <= 3072) would only remove those
+    upstream candidates.  W4A8 has no indexed-A16 policy upstream (8-bit
+    activations take the plain seed path), so the injection still adds value.
     """
+    if compute_dtype != 1:
+        return heuristic_configs
     if not (size_k <= 512 and size_n >= 4096):
         return heuristic_configs
 
@@ -475,8 +479,8 @@ def _inject_gemm2_configs(heuristic_configs: list, size_n: int, size_k: int,
 
     # Choose block_k so the WGMMA pipeline has enough K-iterations to fill:
     # S3 needs (stages+1)=4 K-iterations.  The heuristic block_k=256 leaves only
-    # 2 iterations for K=512 and (after _fix_block_k_divisibility) 3 for K=384,
-    # starving the pipeline and making small-block_m kernels artificially slow.
+    # 2 iterations for K=512 and 3 for K=384, starving the pipeline and making
+    # small-block_m kernels artificially slow.
     # Pick the largest power-of-2 block_k in {256,128,64} with K/block_k >= 4
     # and K % block_k == 0.
     #
@@ -549,14 +553,14 @@ def _generate_variants(heuristic_configs: list, size_n: int, size_k: int,
         # get the new variant, doubling N-parallelism (e.g. N=768: 3→6 N-blocks).
         # The warp_shape[1] fix in _apply_override keeps these configs valid.
         variants.append(_apply_override(base, block_n_override=128))
-        # 3. stages variants (try 2, 3, 4, 5 as alternatives)
-        # R4: stages=2 added for GEMM2 small-K pipeline fill/drain optimization.
-        # S2 has fill/drain (S-1)/K_BLOCKS = 1/16 = 6.3% (vs S5 25%), but only 1 stage
-        # overlap — w4a8 transform_b may block compute. High risk, profiler decides.
-        for stages in [2, 3, 4, 5]:
+        # 3. stages variants (try 3, 4, 5 as alternatives)
+        # R4 note: humming 0.1.13 asserts num_stages >= 3 for WGMMA
+        # ("WGMMA requires at least three pipeline stages"), so stage-2
+        # variants were removed — they are rejected by _validate_config.
+        for stages in [3, 4, 5]:
             variants.append(_apply_override(base, stages_override=stages))
-        # 4. block_k variant (try 64 for FP8 with K>64)
-        if compute_dtype == 1 and size_k > 64:
+        # 4. block_k variant (try 64 for FP8 with K divisible by 64)
+        if compute_dtype == 1 and size_k > 64 and size_k % 64 == 0:
             variants.append(_apply_override(base, block_k_override=64))
         # 5. num_ctas_per_sm variants (try 1, 2, 3, 4)
         for ctas in [1, 2, 3, 4]:
@@ -580,7 +584,10 @@ def _generate_variants(heuristic_configs: list, size_n: int, size_k: int,
         # the 64x256x128 tile from block_m=64 bases (heuristic block_n=128,
         # block_k=256). M-util analysis shows block_m=64 (100% M-util) should
         # outperform block_m=72/152 (56-79% M-util) at large tokens.
-        if size_k >= 128 and size_k % 128 == 0:
+        # W4A8 only (compute_dtype==1): BF16 activation (kBits=16) gives
+        # kSwizzleSizeK=64 < warp_k=128, tripping wgmma.cuh static_assert —
+        # uncompilable, silently dropped by JIT. Mirrors 6e's guard.
+        if compute_dtype == 1 and size_k >= 128 and size_k % 128 == 0:
             variants.append(_apply_override(base, block_n_override=256, block_k_override=128))
         # 6e. stages=3 + block_k=128 (pipeline fill for small-K GEMM2)
         if compute_dtype == 1 and size_k >= 128 and size_k % 128 == 0:
@@ -705,20 +712,17 @@ def _cmd_query_configs(args):
                 deduped_heuristic.append(c)
         heuristic_configs = deduped_heuristic
 
-        # 2. GEMM2 injection (migrated from C++)
+        # 2. GEMM2 injection (migrated from C++; W4A8 only — see below)
         heuristic_configs = _inject_gemm2_configs(
             heuristic_configs, args.size_n, args.size_k, args.compute_dtype, args.num_experts)
 
-        # 2.5. Fix block_k divisibility (兜底): the generic Sm90 heuristic (used on
-        # H200) may produce block_k values that do not divide size_k (e.g. FP8
-        # K=384 with block_k=256).  Fix or drop such configs before variants are
-        # generated from them, so variants inherit valid block_k.
-        fixed_heuristic = []
-        for c in heuristic_configs:
-            fixed = _fix_block_k_divisibility(c, args.size_k, args.compute_dtype)
-            if fixed is not None:
-                fixed_heuristic.append(fixed)
-        heuristic_configs = fixed_heuristic
+        # 2.5. block_k divisibility: no longer fixed here.  humming >= 0.1.13
+        # guarantees size_k % block_k == 0 in every heuristic branch
+        # (build_sm90_seed_config while-loop), and any variant override that
+        # breaks divisibility is rejected by _validate_config (HummingKernel
+        # check_shape asserts problem_shape_k % block_shape_k == 0), so simply
+        # dropping it is safe — the base heuristic configs still cover all
+        # M-ranges.
 
         # 3. Variant generation (migrated from C++)
         # Opt 10: hard_cap truncation removed entirely.  Previously the cap
@@ -729,14 +733,8 @@ def _cmd_query_configs(args):
         extend_configs = _generate_variants(
             heuristic_configs, args.size_n, args.size_k, args.compute_dtype)
 
-        # 3.5. Fix block_k divisibility for variants too (block_k_override may
-        # introduce values that don't divide size_k for some K).
-        fixed_extend = []
-        for c in extend_configs:
-            fixed = _fix_block_k_divisibility(c, args.size_k, args.compute_dtype)
-            if fixed is not None:
-                fixed_extend.append(fixed)
-        extend_configs = fixed_extend
+        # 3.5. block_k divisibility for variants: see step 2.5 note — invalid
+        # overrides are dropped by _validate_config below.
 
         # 4. Validate extend configs (construct HummingKernel under monkey-patch)
         valid_extend = []
@@ -762,6 +760,13 @@ def _cmd_query_configs(args):
         # Fallback: return default configs
         sys.stderr.write(f"Warning: humming heuristic query failed: {e}\n")
         sys.stderr.write("Falling back to default configs\n")
+        # Valid under humming 0.1.13 constraints for INDEXED kernels:
+        #   - no TMA (indexed GEMM asserts use_tma_a/c/as are off; heuristic
+        #     INDEXED configs are likewise all-cp.async)
+        #   - warp_n=32 so block_n // warp_n == 4 (complete four-warp WGMMA
+        #     group; the old warp [16,128,64] gave n_warps=1 and is rejected)
+        #   - num_stages=3 (WGMMA asserts >= 3)
+        #   - block_k=64 divides the typical model hidden/inter sizes
         fallback_cfgs = []
         for bm, min_m, max_m in [(64, 1, 64), (128, 65, 1073741824)]:
             cfg = {
@@ -769,10 +774,10 @@ def _cmd_query_configs(args):
                 "is_heuristic": True,
                 "min_shape_m": min_m, "max_shape_m": max_m,
                 "block_m": bm, "block_n": 128, "block_k": 64,
-                "warp_shape": [16, 128, 64],
+                "warp_shape": [16, 32, 64],
                 "use_stream_k": True, "num_stages": 3, "num_ctas_per_sm": 1,
-                "use_tma_a": True, "use_tma_b": True, "use_tma_c": True, "use_tma_bs": True,
-                "use_mbarrier": True, "use_warp_spec": False, "use_f16_accum": False,
+                "use_tma_a": False, "use_tma_b": False, "use_tma_c": False, "use_tma_bs": False,
+                "use_mbarrier": False, "use_warp_spec": False, "use_f16_accum": False,
             }
             cfg["cache_key"] = _make_cache_key(
                 cfg, args.size_n, args.size_k, args.num_experts, args.compute_dtype, 1)

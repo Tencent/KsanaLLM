@@ -29,7 +29,7 @@ set(CUSTOM_CUDA_FLAGS
 -U__CUDA_NO_HALF_OPERATORS__ -U__CUDA_NO_HALF_CONVERSIONS__ \
 -U__CUDA_NO_HALF2_OPERATORS__ -U__CUDA_NO_BFLOAT16_CONVERSIONS__ \
 --expt-relaxed-constexpr --expt-extended-lambda --use_fast_math \
---ptxas-options=-v,--register-usage-level=10 \
+--ptxas-options=--register-usage-level=10 \
 ${CUDA_FLASH_MLA_FLAGS} --threads 16")
 
 # Convert the string to a list of arguments

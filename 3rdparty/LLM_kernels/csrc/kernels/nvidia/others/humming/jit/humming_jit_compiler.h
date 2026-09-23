@@ -29,6 +29,14 @@ namespace llm_kernels {
 namespace nvidia {
 namespace humming {
 
+/// humming-kernels version this tree was migrated to.  Must match:
+///   - requirements.txt install pin
+///   - preprocess/CMakeLists.txt HUMMING_KERNELS_VERSION check
+///   - the local include/ .cuh copy
+/// Used to version-tag C++-side fallback cache keys (Python-side keys embed
+/// humming.__version__ at query time; the C++ fallback never reaches Python).
+inline constexpr const char* kHummingTargetVersion = "0.1.13";
+
 /// Resolve the shared kernel-cache root directory: $KSANA_HUMMING_KERNEL_PATH,
 /// or ~/.cache/KsanaLLM/humming_kernel_files. Pure resolution, no side effects
 /// (directory creation is the caller's responsibility). Shared by the JIT
@@ -53,17 +61,20 @@ class HummingJitCompiler {
 
     // Complete kernel construction parameters (returned by Python, C++ does not
     // understand override semantics — these are the final values).
+    // Defaults form a valid humming 0.1.13 INDEXED config: no TMA (indexed GEMM
+    // forbids tma_a/c/as), warp_n=32 keeps block_n/warp_n == 4 four-warp WGMMA
+    // groups, num_stages >= 3.
     int block_n = 128;
     int block_k = 64;
-    std::array<int, 3> warp_shape = {16, 128, 64};
+    std::array<int, 3> warp_shape = {16, 32, 64};
     bool use_stream_k = false;
     int num_stages = 3;
     int num_ctas_per_sm = 1;
-    bool use_tma_a = true;
-    bool use_tma_b = true;
-    bool use_tma_c = true;
-    bool use_tma_bs = true;
-    bool use_mbarrier = true;
+    bool use_tma_a = false;
+    bool use_tma_b = false;
+    bool use_tma_c = false;
+    bool use_tma_bs = false;
+    bool use_mbarrier = false;
     bool use_warp_spec = false;
     bool use_f16_accum = false;
 
@@ -117,6 +128,14 @@ class HummingJitCompiler {
   /// Falls back to block_m={64,128} if the Python query fails.
   std::vector<KernelConfig> QueryKernelConfigs(int64_t size_n, int64_t size_k, int64_t num_experts,
                                                ComputeDtype compute_dtype, GemmType gemm_type);
+
+  /// Build the block_m={64,128} fallback configs used when the Python
+  /// heuristic query fails or returns unparseable JSON.  Single source of
+  /// truth for the fallback config + cache_key (called by two sites in
+  /// QueryKernelConfigs).  Key is generated from cfg fields, not a hardcoded
+  /// literal, so it can never drift from the field values.
+  static std::vector<KernelConfig> BuildFallbackConfigs(int64_t size_n, int64_t size_k, int64_t num_experts,
+                                                        ComputeDtype compute_dtype, GemmType gemm_type);
 
   /// Step 1: Render .cu sources for all uncached configs in ONE python
   /// process (humming_tool.py generate-batch; torch import dominates

@@ -20,11 +20,18 @@ void pack_weight_fp4(cudaStream_t stream, const void* input, void* output,
   // Kernel: each block processes 32 threads x 32 values = 1024 values
   //         output: 32 threads x 4 ints (kNumBits=4) = 128 ints
   int64_t total_elements = num_experts * size_n * size_k;
-  int64_t num_blocks = total_elements / (32 * 32);
+  // ceil to cover the tail block (matches humming pack_weight.py); the
+  // kernel's num_elements bound check guards out-of-range lanes.
+  int64_t num_blocks = (total_elements + 32 * 32 - 1) / (32 * 32);
 
+  // humming 0.1.13 added a num_elements bound-check parameter to
+  // pack_weight_kernel (matches humming pack_weight.py: num_elements is the
+  // INPUT element count — one int32 per low-4-bit value — and guards the tail
+  // when total_elements is not a multiple of the per-block 1024 values).
   pack_weight_kernel<4><<<num_blocks, 32, 0, stream>>>(
       reinterpret_cast<const uint32_t*>(input),
-      reinterpret_cast<uint32_t*>(output));
+      reinterpret_cast<uint32_t*>(output),
+      total_elements);
 }
 
 }  // namespace humming

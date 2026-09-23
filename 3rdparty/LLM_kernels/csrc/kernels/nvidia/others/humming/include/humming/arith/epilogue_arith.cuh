@@ -6,32 +6,45 @@
 #include <humming/datatype/dtypes.cuh>
 #include <humming/utils/all.cuh>
 
-template <
-    class MmaOpClass,
-    class BlockShape, class WarpShape,
-    class ElementA, class ElementB, class ElementC, class ElementBS,
-    class LayerConfig, class TuningConfig>
-class EpilogueArithmetic : F16Conversion<ElementC> {
+template <class Ctx>
+class EpilogueArithmetic : F16Conversion<typename Ctx::ElementC> {
 private:
+  using MmaOpClass = typename Ctx::MmaOpClass;
+  using BlockShape = typename Ctx::BlockShape;
+  using WarpShape = typename Ctx::WarpShape;
+  using ElementA = typename Ctx::ElementA;
+  using ElementB = typename Ctx::ElementB;
+  using ElementC = typename Ctx::ElementC;
+  using ElementBS = typename Ctx::ElementBS;
+
   using scalar_t = typename F16Conversion<ElementC>::scalar_t;
   using scalar_t2 = typename F16Conversion<ElementC>::scalar_t2;
 
-  static constexpr bool kUseStreamK = TuningConfig::kUseStreamK;
+  static constexpr bool kUseStreamK = Ctx::kUseStreamK;
   static constexpr bool kIsF16Accum = MmaOpClass::kCTypeBits == 16;
-  static constexpr bool kHasBias = LayerConfig::kHasBias;
+  static constexpr bool kHasBias = Ctx::kHasBias;
   static constexpr bool kHasInputScale = ElementA::kBits != 16;
-  static constexpr bool kIsGroupInputScale = kHasInputScale && LayerConfig::kInputScaleGroupSize > 0;
-  static constexpr bool kIsChannelInputScale = kHasInputScale && LayerConfig::kInputScaleGroupSize == 0;
-  static constexpr bool kIsGroupWeightScale = LayerConfig::kIsGroupWeightScale;
-  static constexpr bool kIsBlockWeightScale = LayerConfig::kIsBlockWeightScale;
-  static constexpr bool kIsChannelWeightScale = LayerConfig::kIsChannelWeightScale;
-  static constexpr bool kIsTensorWeightScale = LayerConfig::kIsTensorWeightScale;
+  static constexpr bool kIsGroupInputScale = kHasInputScale && Ctx::kInputScaleGroupSize > 0;
+  static constexpr bool kIsChannelInputScale = kHasInputScale && Ctx::kInputScaleGroupSize == 0;
+  static constexpr bool kIsGroupWeightScale = Ctx::kIsGroupWeightScale;
+  static constexpr bool kIsBlockWeightScale = Ctx::kIsBlockWeightScale;
+  static constexpr bool kIsChannelWeightScale = Ctx::kIsChannelWeightScale;
+  static constexpr bool kIsChannelWeightScale2 = Ctx::kIsChannelWeightScale2;
   static constexpr bool kIsGroupOrBlockWeightScale = kIsGroupWeightScale || kIsBlockWeightScale;
-  static constexpr bool kHasZeroPoint = LayerConfig::kHasZeroPoint;
+  static constexpr bool kHasChannelWeightScale = Ctx::kHasChannelWeightScale;
+  static constexpr bool kHasTensorWeightScale = Ctx::kHasTensorWeightScale;
+  static constexpr bool kHasZeroPoint = Ctx::kHasZeroPoint;
+  static constexpr bool kUseNativeDequantB =
+      Ctx::kUseNativeDequant && kUseNativeWeightDequant<ElementB, ElementA>;
+  static constexpr bool kUseNativeDequantBS =
+      Ctx::kUseNativeDequant && kIsGroupWeightScale && !Ctx::kUseFusedE8m0Scale &&
+      kNativeDequantSupported<ElementBS, ElementA>;
 
   static constexpr uint2 kExpOffset = get_epilogue_exp_offset<
       ElementA, ElementB, ElementC, ElementBS, kHasZeroPoint,
-      kIsF16Accum, kIsGroupInputScale, kIsGroupOrBlockWeightScale>();
+      kIsF16Accum, kIsGroupInputScale,
+      kIsGroupOrBlockWeightScale && !Ctx::kUseFusedE8m0Scale,
+      MmaOpClass::kNativeMixed, kUseNativeDequantB, kUseNativeDequantBS>();
 
   static constexpr uint32_t kSizeAS = WarpShape::M / 8;
   static constexpr uint32_t kSizeBS = WarpShape::N / 4 * ElementBS::kBits / 32;
@@ -43,12 +56,13 @@ public:
   uint32_t bs[MAX(kSizeBS, 2)];
   uint32_t dq_bs[MAX(kSizeDequantBS, 4)];
   uint32_t bias[kSizeBias];
+  uint32_t bs2[kSizeBias];
   uint32_t gs = 0;
   uint32_t _dummy;
 
   CUDA_INLINE
   void may_process_f32_on_smem_write(uint32_t row, uint32_t col) {
-    if (kIsTensorWeightScale && row == 0 && col == 0) {
+    if (kHasTensorWeightScale && row == 0 && col == 0) {
       float &gs_f32 = *reinterpret_cast<float *>(&gs);
       if constexpr (kExpOffset.x) gs_f32 *= prepare_exp_scale_factor<float, kExpOffset.x>();
       float *as_f32_ptr = reinterpret_cast<float *>(as);
@@ -69,7 +83,7 @@ public:
       float *as_f32_ptr = reinterpret_cast<float *>(as);
       regs.x = regs.x * as_f32_ptr[row];
       regs.y = regs.y * as_f32_ptr[row];
-    } else if constexpr (kIsTensorWeightScale && !kIsF16Accum) {
+    } else if constexpr (kHasTensorWeightScale && !kIsF16Accum) {
       float &gs_f32 = *reinterpret_cast<float *>(&gs);
       regs.x = regs.x * gs_f32;
       regs.y = regs.y * gs_f32;
@@ -78,7 +92,7 @@ public:
 
   CUDA_INLINE
   void may_process_on_smem_write(uint32_t row, uint32_t col) {
-    if (kIsTensorWeightScale && kIsF16Accum && row == 0 && col == 0) {
+    if (kHasTensorWeightScale && kIsF16Accum && row == 0 && col == 0) {
       scalar_t2 &gs_scalar2 = *reinterpret_cast<scalar_t2 *>(&gs);
       gs_scalar2 = this->float2num2(*reinterpret_cast<float *>(&gs));
 
@@ -92,7 +106,7 @@ public:
         PRAGMA_UNROLL
         for (uint32_t i = 0; i < kSizeAS; i++) {
           reinterpret_cast<scalar_t2 *>(as)[i] = this->float2num2(reinterpret_cast<float *>(as)[i]);
-          if constexpr (kIsTensorWeightScale)
+          if constexpr (kHasTensorWeightScale)
             reinterpret_cast<scalar_t2 *>(as)[i] = __hmul2(reinterpret_cast<scalar_t2 *>(as)[i], gs_scalar2);
         };
       };
@@ -129,7 +143,7 @@ public:
     may_process_on_smem_write(row, col);
 
     auto apply_exp_offset = [&]() {
-      if constexpr (kExpOffset.x && !kIsTensorWeightScale) {
+      if constexpr (kExpOffset.x && !kHasTensorWeightScale) {
         const scalar_t2 scale_factor = prepare_exp_scale_factor<scalar_t2, kExpOffset.x>();
         scalar_t2 *b_f16_ptr = reinterpret_cast<scalar_t2 *>(&regs);
         b_f16_ptr[0] = __hmul2(b_f16_ptr[0], scale_factor);
@@ -143,17 +157,18 @@ public:
     scalar_t2 *bs_half2 = reinterpret_cast<scalar_t2 *>(ElementBS::kBits == 8 ? dq_bs : bs);
     scalar_t2 *bias_half2 = reinterpret_cast<scalar_t2 *>(bias);
     scalar_t2 *regs_half2 = reinterpret_cast<scalar_t2 *>(&regs);
+    scalar_t2 *cs_half2 = kIsChannelWeightScale2 ? reinterpret_cast<scalar_t2 *>(bs2) : bs_half2;
 
     if constexpr (kIsChannelInputScale && kIsF16Accum) {
       regs_half2[0] = __hmul2(regs_half2[0], as_half2[row]);
-    } else if constexpr (kIsTensorWeightScale && kIsF16Accum) {
+    } else if constexpr (kHasTensorWeightScale && kIsF16Accum) {
       regs_half2[0] = __hmul2(regs_half2[0], gs_half2[0]);
     }
 
-    if constexpr (kIsChannelWeightScale && kHasBias && !kIsF16Accum) {
-      regs_half2[0] = __hfma2(regs_half2[0], bs_half2[col], bias_half2[col]);
-    } else if constexpr (kIsChannelWeightScale) {
-      regs_half2[0] = __hmul2(regs_half2[0], bs_half2[col]);
+    if constexpr (kHasChannelWeightScale && kHasBias && !kIsF16Accum) {
+      regs_half2[0] = __hfma2(regs_half2[0], cs_half2[col], bias_half2[col]);
+    } else if constexpr (kHasChannelWeightScale) {
+      regs_half2[0] = __hmul2(regs_half2[0], cs_half2[col]);
     } else if constexpr (kHasBias) {
       regs_half2[0] = __hadd2(regs_half2[0], bias_half2[col]);
     };
@@ -178,5 +193,10 @@ public:
   template <class T = uint32_t>
   CUDA_INLINE T *regs_bias_as_ptr() {
     return reinterpret_cast<T *>(bias);
+  };
+
+  template <class T = uint32_t>
+  CUDA_INLINE T *regs_bs2_as_ptr() {
+    return reinterpret_cast<T *>(bs2);
   };
 };

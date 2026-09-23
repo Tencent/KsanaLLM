@@ -12,12 +12,16 @@ import tempfile
 
 TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "humming_tool.py")
 
+# Valid humming 0.1.13 config: INDEXED gemm forbids use_tma_a/c/as (check_config
+# asserts), and WGMMA requires block_n // warp_n to be a multiple of 4, so
+# warp_n=32 with block_n=128.  use_tma_b/bs remain legal for INDEXED and keep
+# the TMA flag plumbing covered; mbarrier must be true when use_tma is true.
 VALID = {
     "size_n": 1024, "size_k": 4096, "num_experts": 256,
     "compute_dtype": 1, "gemm_type": 1,
-    "block_shape": [64, 128, 64], "warp_shape": [64, 64, 64],
+    "block_shape": [64, 128, 64], "warp_shape": [64, 32, 64],
     "use_stream_k": True, "num_stages": 3, "num_ctas_per_sm": 1,
-    "use_tma_a": True, "use_tma_b": True, "use_tma_c": True, "use_tma_bs": True,
+    "use_tma_a": False, "use_tma_b": True, "use_tma_c": False, "use_tma_bs": True,
     "use_mbarrier": True, "use_warp_spec": False, "use_f16_accum": False,
 }
 
@@ -30,9 +34,9 @@ def test_generate_single_still_works():
              "--size_n", "1024", "--size_k", "4096", "--num_experts", "256",
              "--compute_dtype", "1", "--gemm_type", "1",
              "--block_m", "64", "--block_n", "128", "--block_k", "64",
-             "--warp_shape_m", "64", "--warp_shape_n", "64", "--warp_shape_k", "64",
+             "--warp_shape_m", "64", "--warp_shape_n", "32", "--warp_shape_k", "64",
              "--use_stream_k", "1", "--num_stages", "3", "--num_ctas_per_sm", "1",
-             "--use_tma_a", "1", "--use_tma_b", "1", "--use_tma_c", "1", "--use_tma_bs", "1",
+             "--use_tma_a", "0", "--use_tma_b", "1", "--use_tma_c", "0", "--use_tma_bs", "1",
              "--use_mbarrier", "1", "--use_warp_spec", "0", "--use_f16_accum", "0",
              "--output", out],
             capture_output=True, text=True, timeout=300)

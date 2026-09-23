@@ -494,12 +494,16 @@ void TritonWrapper::InvokeHummingFp8Quant(const T* input, float* scale, void* ou
 
   int stride_x = hidden_size;
   int num_blocks = num_tokens;
+  // humming >= 0.1.13 _quant_tensor_kernel has a 6th runtime param M_ROWS
+  // (scale-buffer row count; only read by the M_MAJOR/MX_PACK store paths,
+  // which are constexpr-compiled out, but the launch slot still exists).
+  int m_rows = num_tokens;
 
   void* x_ptr = const_cast<T*>(input);
   void* xq_ptr = output;
   void* scale_ptr = scale;
 
-  auto args = TritonArgs(&x_ptr, &xq_ptr, &scale_ptr, &stride_x, &num_blocks);
+  auto args = TritonArgs(&x_ptr, &xq_ptr, &scale_ptr, &stride_x, &num_blocks, &m_rows);
 
   std::unordered_map<std::string, std::string> map = {{"N", ConvertToString(hidden_size)}};
 
