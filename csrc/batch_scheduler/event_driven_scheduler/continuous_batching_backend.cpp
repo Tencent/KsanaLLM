@@ -236,7 +236,11 @@ void ContinuousBatchingBackend::UpdateWithGenerationResult(size_t multi_batch_id
         continue;
       }
 
-      req->NotifyStep();
+      // Intermediate split-fuse chunks stay in kContext and do not produce a
+      // generated token. NotifyStep would stamp TTFT at the first chunk.
+      if (req->infer_stage != InferStage::kContext) {
+        req->NotifyStep();
+      }
     }
   }
 }
@@ -567,7 +571,13 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
       if (req->GetNextEligibleScheduleStep() > context.GetScheduleStep()) {
         continue;
       }
-      if (req->HasInflightTask() || req->pd_v2.awaiting_prefill) {
+      if (req->pd_v2.awaiting_prefill) {
+        continue;
+      }
+      // M>1 still skips inflight prefills so a continuation cannot dual-launch
+      // via IsLaunchable(2). M=1 must still see the queue-head inflight prefill
+      // so its next chunk can be grouped while the current SO is in flight.
+      if (batch_scheduler_config_.max_pp_batch_num > 1 && req->HasInflightTask()) {
         continue;
       }
 

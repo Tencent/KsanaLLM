@@ -171,6 +171,9 @@ class FakeBackend : public ScheduleBackendInterface {
     if (launch_req != nullptr && !launched_once && launch_step_matches) {
       planning_batches[context.GetCurrentMultiBatchId()]->AddRunningReq(0, launch_req);
       launched_once = true;
+    } else if (followup_req != nullptr && launched_once &&
+               planning_batches[context.GetCurrentMultiBatchId()]->GetRunningReqNum() == 0) {
+      planning_batches[context.GetCurrentMultiBatchId()]->AddRunningReq(0, followup_req);
     }
     for (auto& e : schedule_events) events.push_back(e);
     schedule_events.clear();
@@ -188,6 +191,8 @@ class FakeBackend : public ScheduleBackendInterface {
   std::vector<ScheduleBackendEvent> schedule_events;
   std::vector<ScheduleBackendEvent> update_events;
   std::shared_ptr<InferRequest> launch_req = nullptr;
+  // Injected on a later Schedule() after launch_req was launched and the cell Reset.
+  std::shared_ptr<InferRequest> followup_req = nullptr;
   bool launched_once = false;
   // Optional test gate: inject launch_req only when Schedule() evaluates this logical step.
   bool launch_at_specific_step = false;
@@ -1166,6 +1171,24 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, NotifyRetiresSplitPrefillWithoutWai
   EXPECT_EQ(req->GetPlanningWorkload().prefill_token_num, 4u);
 }
 
+TEST_F(EventDrivenScheduleProcessorWhiteBox, NotifyKeepsSplitPrefillInflightWhenMaxPpIsOne) {
+  auto req = MakeReq(1, /*token_num=*/6);
+  RegisterReq(req);
+  ScheduleTaskWorkload workload;
+  workload.prefill_token_num = 2;
+  req->SetPlanningWorkload(workload);
+  Planning()[0]->AddRunningReq(0, req);
+
+  ASSERT_TRUE(TryBuild());
+  auto result = TakeResult();
+  ASSERT_NE(result, nullptr);
+  ASSERT_TRUE(req->IsSplitPrefillStep());
+
+  proc_->NotifyNextPPMultiBatch(0, result->schedule_output);
+
+  EXPECT_TRUE(req->HasInflightTask());
+}
+
 TEST_F(EventDrivenScheduleProcessorWhiteBox, MiddlePrefillIsEligibleOnNextLogicalStep) {
   ResetProcessor(/*max_pp_batch_num=*/5, /*pipeline_stage_count=*/4);
   auto req = MakeReq(200, /*token_num=*/6);
@@ -1275,6 +1298,71 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, RunScheduleResourceReleasedLoops) {
   EXPECT_TRUE(req->IsStopped());
 }
 
+TEST_F(EventDrivenScheduleProcessorWhiteBox, M1LookaheadSchedulesFollowupWithoutSecondLaunch) {
+  auto first = MakeReq(1);
+  auto followup = MakeReq(2);
+  RegisterReq(first);
+  RegisterReq(followup);
+  backend_->launch_req = first;
+  Pending() = true;
+
+  RunSched();
+
+  ASSERT_NE(PopResult(), nullptr);
+  EXPECT_EQ(PipelineDepth(), 1u);
+  EXPECT_EQ(PopResult(), nullptr);
+
+  const int calls_after_launch = backend_->schedule_calls;
+  backend_->followup_req = followup;
+  RunSched();
+
+  EXPECT_GT(backend_->schedule_calls, calls_after_launch);
+  EXPECT_EQ(PopResult(), nullptr);
+  EXPECT_EQ(PipelineDepth(), 1u);
+  EXPECT_TRUE(Planning()[0]->dp_batches[0].IsInBatch(followup->req_id));
+}
+
+// With more than one slot the cursor can be moved by a peer's generation result,
+// so a plan grouped into an in-flight cell would stay parked while its requests
+// already hold a planning task. Keep multi-PP on the pre-lookahead timing.
+TEST_F(EventDrivenScheduleProcessorWhiteBox, MultiPpDoesNotGroupIntoInflightSlotAtMaxDepth) {
+  ResetProcessor(/*max_pp_batch_num=*/2, /*pipeline_stage_count=*/2);
+  for (size_t slot = 0; slot < 2; ++slot) {
+    auto req = MakeReq(static_cast<int64_t>(30 + slot));
+    RegisterReq(req);
+    Planning()[slot]->AddRunningReq(0, req);
+    SetCurrentSlotAndStep(slot, slot);
+    ASSERT_TRUE(TryBuild());
+  }
+  ASSERT_EQ(PipelineDepth(), 2u);
+  SetSchedulerCursor(/*logical_step=*/2, /*execution_slot_id=*/1);
+  Pending() = true;
+
+  const int calls_before = backend_->schedule_calls;
+  RunSched();
+
+  EXPECT_EQ(backend_->schedule_calls, calls_before);
+  EXPECT_EQ(Planning()[1]->GetRunningReqNum(), 0u);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, TryBuildWaitsForGenerationBeforeSecondLaunch) {
+  auto req = MakeReq(1);
+  RegisterReq(req);
+  Planning()[0]->AddRunningReq(0, req);
+  PipelineDepth() = 1;
+
+  EXPECT_FALSE(TryBuild());
+  EXPECT_TRUE(Pending());
+
+  auto info = std::make_shared<EventUpdateAfterGenerationInfo>();
+  info->gen_results.multi_batch_id = 0;
+  OnUpdate(info);
+  EXPECT_EQ(PipelineDepth(), 0u);
+
+  RunSched();
+  ASSERT_NE(PopResult(), nullptr);
+}
+
 // ========================= ContinuousBatchingBackend build-ahead eligibility =========================
 
 TEST_F(EventDrivenScheduleProcessorWhiteBox, BackendPendingGenerationResultBlocksBuildAhead) {
@@ -1346,6 +1434,118 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, BackendSkipsBuildAheadAtMaxTokenLen
 
   EXPECT_EQ(Planning()[0]->GetRunningReqNum(), 0u);
   EXPECT_FALSE(req->HasPlanningTask());
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, LookaheadPrefillAdmitsQueueHeadInflightContinuation) {
+  auto inflight_prefill = MakeReq(1, /*token_num=*/6);
+  auto later_waiter = MakeReq(2, /*token_num=*/6);
+  RegisterReq(inflight_prefill);
+  RegisterReq(later_waiter);
+
+  ScheduleTaskWorkload workload;
+  workload.prefill_token_num = 2;
+  inflight_prefill->SetPlanningWorkload(workload);
+  inflight_prefill->SetPlanningTask();
+  inflight_prefill->LaunchPlanningTask();
+  ASSERT_TRUE(inflight_prefill->HasInflightTask());
+  ASSERT_TRUE(inflight_prefill->IsSplitPrefillStep());
+
+  DpState().prefilling_reqs.push_back(inflight_prefill);
+  DpState().prefilling_reqs.push_back(later_waiter);
+
+  auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
+  workload_balancer->scheduling_order = {{0, 4096}};
+  auto real_backend = std::make_shared<ContinuousBatchingBackend>(cfg_);
+  real_backend->SetWorkloadBalancer(workload_balancer);
+  proc_->SetScheduleBackend(real_backend);
+
+  PipelineDepth() = 1;
+  RunSched();
+
+  EXPECT_TRUE(Planning()[0]->dp_batches[0].IsInBatch(inflight_prefill->req_id));
+  EXPECT_FALSE(Planning()[0]->dp_batches[0].IsInBatch(later_waiter->req_id));
+  EXPECT_NE(inflight_prefill->scheduled_time_us.load(), 0u);
+  EXPECT_EQ(PopResult(), nullptr);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, MultiPpPrefillStillSkipsInflightContinuation) {
+  ResetProcessor(/*max_pp_batch_num=*/2);
+  auto inflight_prefill = MakeReq(1, /*token_num=*/6);
+  auto later_waiter = MakeReq(2, /*token_num=*/6);
+  RegisterReq(inflight_prefill);
+  RegisterReq(later_waiter);
+
+  ScheduleTaskWorkload workload;
+  workload.prefill_token_num = 2;
+  inflight_prefill->SetPlanningWorkload(workload);
+  inflight_prefill->SetPlanningTask();
+  inflight_prefill->LaunchPlanningTask();
+  ASSERT_TRUE(inflight_prefill->HasInflightTask());
+  ASSERT_TRUE(inflight_prefill->IsSplitPrefillStep());
+
+  DpState().prefilling_reqs.push_back(inflight_prefill);
+  DpState().prefilling_reqs.push_back(later_waiter);
+
+  auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
+  workload_balancer->scheduling_order = {{0, 4096}};
+  auto real_backend = std::make_shared<ContinuousBatchingBackend>(cfg_);
+  real_backend->SetWorkloadBalancer(workload_balancer);
+  proc_->SetScheduleBackend(real_backend);
+
+  PipelineDepth() = 1;
+  RunSched();
+
+  EXPECT_FALSE(Planning()[0]->dp_batches[0].IsInBatch(inflight_prefill->req_id));
+  EXPECT_TRUE(Planning()[0]->dp_batches[0].IsInBatch(later_waiter->req_id));
+  EXPECT_NE(later_waiter->scheduled_time_us.load(), 0u);
+  EXPECT_EQ(PopResult(), nullptr);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, UpdateWithGenerationResultSkipsNotifyStepOnSplitPrefillChunk) {
+  ContinuousBatchingBackend backend(cfg_);
+
+  auto middle = MakeReq(4301, /*token_num=*/6);
+  ScheduleTaskWorkload middle_plan;
+  middle_plan.prefill_token_num = 2;
+  middle_plan.prefill_start_offset = 0;
+  middle_plan.sampling_token_num = 1;
+  middle->SetPlanningWorkload(middle_plan);
+  middle->SetPlanningTask();
+  middle->LaunchPlanningTask();
+  ASSERT_TRUE(middle->IsSplitPrefillStep());
+  ASSERT_EQ(middle->first_token_time_us.load(), 0u);
+  ASSERT_EQ(middle->infer_stage, InferStage::kContext);
+
+  GenerationOutputGroup middle_out;
+  middle_out.reqs = {{middle}};
+  std::vector<ScheduleBackendEvent> events;
+  backend.UpdateWithGenerationResult(/*multi_batch_id=*/0, middle_out, proc_->schedule_context_, events);
+  EXPECT_EQ(middle->infer_stage, InferStage::kContext);
+  EXPECT_EQ(middle->first_token_time_us.load(), 0u);
+
+  auto decode = MakeReq(4302, /*token_num=*/3);
+  decode->sampling_config.max_new_tokens = 16;
+  decode->sampling_config.stop_token_ids.clear();
+  ScheduleTaskWorkload remain;
+  remain.prefill_token_num = 0;
+  remain.prefill_start_offset = decode->output_tokens.size();
+  decode->SetRemainingWorkload(remain);
+  decode->forwarding_tokens = decode->output_tokens;
+  decode->SetKvCachedTokenNum(3);
+  decode->generated_tokens = {11};
+  ScheduleTaskWorkload decode_plan;
+  decode_plan.generated_token_num = 1;
+  decode_plan.sampling_token_num = 1;
+  decode->SetPlanningWorkload(decode_plan);
+  decode->SetPlanningTask();
+  decode->LaunchPlanningTask();
+  ASSERT_EQ(decode->first_token_time_us.load(), 0u);
+
+  GenerationOutputGroup decode_out;
+  decode_out.reqs = {{decode}};
+  backend.UpdateWithGenerationResult(/*multi_batch_id=*/0, decode_out, proc_->schedule_context_, events);
+  EXPECT_EQ(decode->infer_stage, InferStage::kDecode);
+  EXPECT_NE(decode->first_token_time_us.load(), 0u);
 }
 
 TEST_F(EventDrivenScheduleProcessorWhiteBox, BuildAheadDisabledDoesNotCrossIdleStepsBeforeCompletion) {

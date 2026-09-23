@@ -653,6 +653,11 @@ void EventDrivenScheduleProcessor::NotifyNextPPMultiBatch(size_t,
   if (schedule_output->enable_profile_metrics) {
     return;
   }
+  // Align Batch ScheduleProcessor: M<=1 has no neighbor slot to wake.
+  // Continuation at M=1 is admitted by not skipping HasInflightTask, not by Retire.
+  if (max_pp_batch_num_ <= 1) {
+    return;
+  }
   std::lock_guard<std::mutex> guard(infer_request_mutex_);
   for (const auto& req : schedule_output->running_reqs) {
     if (req->HasInflightTask() && req->IsSplitPrefillStep()) {
@@ -1156,10 +1161,18 @@ void EventDrivenScheduleProcessor::RunScheduleForBatches() {
     RunBucketedSchedule();
     return;
   }
-  if (pipeline_depth_ >= max_pp_batch_num_) {
+  // Grouping into a cell whose slot is still in flight is only safe at M=1,
+  // where next_execution_slot_id_ cannot move. With more slots, a peer's
+  // generation result steals the cursor (see OnEventUpdateAfterGeneration) and
+  // the plan stays parked while its requests already hold a planning task, so
+  // they can no longer join the slot that launches next.
+  if (pipeline_depth_ >= max_pp_batch_num_ && max_pp_batch_num_ > 1) {
     return;
   }
-  if (execution_slot_inflight_[next_execution_slot_id_]) {
+  // pipeline_depth_ caps launched SOs, not CPU grouping. At M=1 the only slot
+  // stays in flight while we Schedule() into the cell it Reset on launch;
+  // FindAvailableExecutionSlot would throw there.
+  if (pipeline_depth_ < max_pp_batch_num_ && execution_slot_inflight_[next_execution_slot_id_]) {
     next_execution_slot_id_ = FindAvailableExecutionSlot(next_execution_slot_id_);
   }
 
@@ -1172,11 +1185,12 @@ void EventDrivenScheduleProcessor::RunScheduleForBatches() {
   ApplyBackendEventsToState(pre_schedule_events);
   ProcessDelayedBackendEvents();
 
-  // One pass satisfies the pending pull; a second pass preserves EDS's
-  // existing asynchronous PL by preparing the following plan without
-  // launching it. Always Schedule() an existing unlaunched plan first, so
-  // newly eligible requests can join it before the plan is frozen.
-  for (size_t pass = 0; pass < 2 && pipeline_depth_ < max_pp_batch_num_; ++pass) {
+  // Pass 0 satisfies the pending pull. Pass 1 fills the cell Reset by the launch
+  // without launching again (pending is cleared after launch); at M=1 that cell
+  // belongs to the in-flight slot, which is why depth alone no longer gates it.
+  // Always Schedule() an existing unlaunched plan first, so newly eligible
+  // requests can join it before the plan is frozen.
+  for (size_t pass = 0; pass < 2 && (pipeline_depth_ < max_pp_batch_num_ || max_pp_batch_num_ == 1); ++pass) {
     PlanningBatch* planning_batch = planning_batches_[next_execution_slot_id_].get();
 
     bool plan_created = false;

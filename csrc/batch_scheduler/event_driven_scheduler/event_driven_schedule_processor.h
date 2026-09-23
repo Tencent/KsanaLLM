@@ -202,10 +202,13 @@ class EventDrivenScheduleProcessor : public ScheduleProcessorInterface {
   // 外部 Lock/Unlock 与主线程修改 InferRequest 的互斥控制。
   std::mutex infer_request_mutex_;
 
-  // Global number of in-flight ScheduleResult batches.
+  // Number of launched ScheduleResults whose generation has not returned.
+  // Capped at max_pp_batch_num_ (M). At M=1 it does not block Schedule() into
+  // the Reset planning cell while that slot is still in flight.
   // Protected by the single-threaded AsyncSchedulerLoop — no atomic needed.
-  static constexpr size_t kMaxPipelineDepth = 2;
   size_t pipeline_depth_{0};
+  // Bucketed launch path only (TryBuildAndLaunchBucketedScheduleResult).
+  static constexpr size_t kMaxPipelineDepth = 2;
   // One flag per planning_batches_ entry; true means that physical execution
   // slot has a ScheduleResult whose generation result has not returned yet.
   std::vector<bool> execution_slot_inflight_;
