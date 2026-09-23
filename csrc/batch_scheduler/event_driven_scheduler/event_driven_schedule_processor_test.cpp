@@ -1455,7 +1455,7 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, LookaheadPrefillAdmitsQueueHeadInfl
 
   auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
   workload_balancer->scheduling_order = {{0, 4096}};
-  auto real_backend = std::make_shared<ContinuousBatchingBackend>(cfg_);
+  auto real_backend = std::make_shared<ContinuousBatchingBackend>(cfg_, runtime_config_);
   real_backend->SetWorkloadBalancer(workload_balancer);
   proc_->SetScheduleBackend(real_backend);
 
@@ -1488,7 +1488,7 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, MultiPpPrefillStillSkipsInflightCon
 
   auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
   workload_balancer->scheduling_order = {{0, 4096}};
-  auto real_backend = std::make_shared<ContinuousBatchingBackend>(cfg_);
+  auto real_backend = std::make_shared<ContinuousBatchingBackend>(cfg_, runtime_config_);
   real_backend->SetWorkloadBalancer(workload_balancer);
   proc_->SetScheduleBackend(real_backend);
 
@@ -1502,7 +1502,7 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, MultiPpPrefillStillSkipsInflightCon
 }
 
 TEST_F(EventDrivenScheduleProcessorWhiteBox, UpdateWithGenerationResultSkipsNotifyStepOnSplitPrefillChunk) {
-  ContinuousBatchingBackend backend(cfg_);
+  ContinuousBatchingBackend backend(cfg_, runtime_config_);
 
   auto middle = MakeReq(4301, /*token_num=*/6);
   ScheduleTaskWorkload middle_plan;
