@@ -121,6 +121,11 @@ cpp_test(wfp4_moe_layers_test
 cpp_test(humming_search_cache_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/tests/humming_search_cache_test.cpp
   DEPS ${layers_test_common_DEPS})
+if(TARGET humming_search_cache_test AND WITH_CUDA AND (HAS_SM90 OR HAS_SM90A))
+  # The default-directory test may call the real Humming resolver even when CI
+  # runs this CPU test without a GPU. Non-SM90 builds link a throwing stub.
+  target_compile_definitions(humming_search_cache_test PRIVATE HUMMING_SEARCH_REAL_BACKEND=1)
+endif()
 
 # topk_layers_test and grouped_topk_layer_test are CUDA-only: they include nvtx / cuda_runtime.h
 # and use cudaStream APIs + CUDA-only GroupedTopkLayer, so they only build under WITH_CUDA.

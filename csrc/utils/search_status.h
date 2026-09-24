@@ -142,10 +142,15 @@ class HummingMoeSearchStatus {
  public:
   // A profiled schedule: parallel arrays of size_m → best KernelMeta*.
   // size_ms is sorted ascending. To add search points, just push to both vectors.
+  // attempted_buckets records the raw bucket size_m values that were actually
+  // profiled (regardless of whether a kernel was selected), used to verify
+  // search completeness — a self-consistent but partial schedule must not be
+  // treated as a complete search result.
   struct ProfiledSchedule {
     std::vector<int64_t> size_ms;
     std::vector<const llm_kernels::nvidia::humming::KernelMeta*> metas;
     std::vector<int> block_ms;  // parallel to metas: block_m of each profiled kernel (for tile-waste calc)
+    std::vector<int64_t> attempted_buckets;  // raw bucket values attempted (completeness evidence)
   };
 
   bool IsProfiled(int64_t n, int64_t k, int64_t e, int dt, int gt) const {

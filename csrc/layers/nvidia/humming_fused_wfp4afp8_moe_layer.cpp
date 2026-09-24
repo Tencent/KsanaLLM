@@ -4,12 +4,16 @@
 #include "layers/humming_fused_wfp4afp8_moe_layer.h"
 #include "layers/nvidia/humming_jit_cache.h"
 #include "layers/nvidia/humming_search_cache.h"
+#include "layers/nvidia/humming_search_schedule.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/torch.h>
 
 #include <algorithm>
 #include <array>
+#include <cassert>
+#include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <memory>
@@ -38,6 +42,173 @@ namespace ksana_llm {
 // (vs 64 on H20 where Sm90H20Heuristics is used), so the align buffer must be sized for
 // the actual max block_m rather than a hardcoded constant.
 static constexpr int64_t kHummingMoeMaxBlockSize = 8;
+
+// Total budget for the entire multirank search (all three rendezvous stages
+// share this single deadline, not 3×). Configurable via env for debugging.
+static std::chrono::milliseconds GetMultirankSearchWait() {
+  const char* v = std::getenv("HUMMING_MULTIRANK_SEARCH_WAIT_SEC");
+  if (v) {
+    try {
+      int sec = std::stoi(v);
+      if (sec > 0) return std::chrono::seconds(sec);
+    } catch (...) {
+    }
+  }
+  return std::chrono::minutes(10);
+}
+
+namespace humming_search_internal {
+
+int GetBucketOwner(int bucket_index, int num_buckets, int shard_world_size) {
+  assert(shard_world_size > 0);
+  const int descending_index = num_buckets - 1 - bucket_index;
+  const int snake_pos = descending_index % (2 * shard_world_size);
+  return snake_pos < shard_world_size ? snake_pos : 2 * shard_world_size - 1 - snake_pos;
+}
+
+HummingMoeSearchStatus::ProfiledSchedule MergeProfiledSchedules(
+    const std::vector<HummingMoeSearchStatus::ProfiledSchedule>& shards) {
+  std::map<int64_t, const llm_kernels::nvidia::humming::KernelMeta*> entries;
+  std::set<int64_t> attempted_union;
+  for (const auto& shard : shards) {
+    if (shard.size_ms.size() != shard.metas.size()) return {};
+    for (size_t i = 0; i < shard.size_ms.size(); ++i) {
+      auto [it, inserted] = entries.emplace(shard.size_ms[i], shard.metas[i]);
+      if (!inserted && it->second != shard.metas[i]) return {};
+    }
+    for (int64_t b : shard.attempted_buckets) attempted_union.insert(b);
+  }
+
+  // Completeness: the union of all shards' attempted_buckets must cover the
+  // full kSearchBuckets set. A partial merge (missing owners) returns empty
+  // so the caller falls back to a local full search.
+  for (auto b : kSearchBuckets) {
+    if (attempted_union.find(b) == attempted_union.end()) return {};
+  }
+
+  HummingMoeSearchStatus::ProfiledSchedule merged;
+  merged.size_ms.reserve(entries.size());
+  merged.metas.reserve(entries.size());
+  merged.block_ms.reserve(entries.size());
+  merged.attempted_buckets.assign(kSearchBuckets.begin(), kSearchBuckets.end());
+  for (const auto& [size_m, meta] : entries) {
+    if (meta == nullptr) continue;
+    merged.size_ms.push_back(size_m);
+    merged.metas.push_back(meta);
+    merged.block_ms.push_back(meta->block_m);
+  }
+  return merged;
+}
+
+HummingMoeSearchStatus::ProfiledSchedule SearchOrLoadSchedule(HummingMoeSearchCache& cache,
+                                                              const HummingSearchCacheKeyParams& params,
+                                                              const HummingMoeSearchCache::KernelCandidates& candidates,
+                                                              int world_size, std::chrono::milliseconds wait,
+                                                              const ProfileBuckets& profile, const char* tag) {
+  const int rank = params.rank;
+
+  // Log bucket count and save only non-empty schedules — never persist an
+  // empty schedule, it would poison the cache for all future loads.
+  auto save_profiled = [&](const HummingMoeSearchStatus::ProfiledSchedule& schedule) {
+    if (schedule.size_ms.empty()) {
+      KLLM_LOG_WARNING << fmt::format("Rank[{}] {} profiled 0 buckets (N={},K={}), skipping cache save", rank, tag,
+                                      params.n, params.k);
+    } else {
+      KLLM_LOG_INFO << fmt::format("Rank[{}] {} profiled {} buckets (N={},K={})", rank, tag, schedule.size_ms.size(),
+                                   params.n, params.k);
+      if (!candidates.empty() && cache.Enabled()) cache.Save(params, candidates, schedule);
+    }
+  };
+
+  // Verify attempted_buckets covers the full kSearchBuckets set.
+  auto is_complete = [](const std::vector<int64_t>& attempted) {
+    if (attempted.size() != kSearchBuckets.size()) return false;
+    auto sorted = attempted;
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t i = 0; i < kSearchBuckets.size(); ++i) {
+      if (sorted[i] != static_cast<int64_t>(kSearchBuckets[i])) return false;
+    }
+    return true;
+  };
+
+  // 1. Try persistent cache (this rank first, then peers).
+  HummingMoeSearchStatus::ProfiledSchedule cached_schedule;
+  int cached_rank = -1;
+  if (cache.TryLoadAnyRank(params, candidates, world_size, cached_schedule, cached_rank)) {
+    if (is_complete(cached_schedule.attempted_buckets)) {
+      if (cached_rank != rank) cache.Save(params, candidates, cached_schedule);
+      KLLM_LOG_INFO << fmt::format("Rank[{}] {} search cache hit from rank {} (N={},K={})", rank, tag, cached_rank,
+                                   params.n, params.k);
+      return cached_schedule;
+    }
+    KLLM_LOG_WARNING << fmt::format("Rank[{}] {} incomplete cache ({} of {} buckets), re-searching (N={},K={})", rank,
+                                    tag, cached_schedule.attempted_buckets.size(), kSearchBuckets.size(), params.n,
+                                    params.k);
+  }
+
+  const bool use_multirank = cache.Enabled() && !candidates.empty() && world_size > 1 && rank >= 0 && rank < world_size;
+  if (!use_multirank) {
+    auto schedule = profile(-1, 1);
+    save_profiled(schedule);
+    return schedule;
+  }
+
+  // Total budget shared across all three rendezvous stages (not 3× wait).
+  const auto start = std::chrono::steady_clock::now();
+  auto remaining = [&]() {
+    const auto used =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+    return std::max(std::chrono::milliseconds(0), wait - used);
+  };
+
+  KLLM_LOG_INFO << fmt::format("Rank[{}] {} multirank rendezvous: key_prefix={} candidates={} (N={},K={})", rank, tag,
+                               cache.ComputeCacheKey(params, candidates).substr(0, 16), candidates.size(), params.n,
+                               params.k);
+
+  HummingMultirankSearchSession session;
+  if (!cache.StartOrJoinMultirankSession(params, candidates, world_size, remaining(), session) ||
+      !cache.PublishMultirankCacheStatus(session, params, candidates)) {
+    KLLM_LOG_WARNING << fmt::format("Rank[{}] {} multirank rendezvous failed; falling back to local search", rank, tag);
+    auto schedule = profile(-1, 1);
+    save_profiled(schedule);
+    return schedule;
+  }
+
+  // Arrival barrier: wait for all ranks to publish their status.
+  if (!cache.WaitForMultirankCacheStatuses(session, params, candidates, remaining())) {
+    KLLM_LOG_WARNING << fmt::format("Rank[{}] {} cache-status wait failed; falling back to local search", rank, tag);
+    auto schedule = profile(-1, 1);
+    save_profiled(schedule);
+    return schedule;
+  }
+
+  auto local_shard = profile(rank, world_size);
+  if (!cache.PublishMultirankShard(session, params, candidates, local_shard)) {
+    KLLM_LOG_WARNING << fmt::format("Rank[{}] {} failed to publish shard; falling back to local search", rank, tag);
+    auto schedule = profile(-1, 1);
+    save_profiled(schedule);
+    return schedule;
+  }
+
+  std::vector<HummingMoeSearchStatus::ProfiledSchedule> shards;
+  std::vector<bool> present;
+  const bool all_shards = cache.CollectMultirankShards(session, params, candidates, remaining(), shards, present);
+  if (!all_shards) {
+    KLLM_LOG_WARNING << fmt::format("Rank[{}] {} shard wait timed out; profiling missing owners locally", rank, tag);
+    for (int owner = 0; owner < world_size; ++owner) {
+      if (!present[owner]) shards[owner] = profile(owner, world_size);
+    }
+  }
+  auto schedule = MergeProfiledSchedules(shards);
+  if (schedule.size_ms.empty()) {
+    KLLM_LOG_WARNING << fmt::format("Rank[{}] {} shard merge failed; falling back to local search", rank, tag);
+    schedule = profile(-1, 1);
+  }
+  save_profiled(schedule);
+  return schedule;
+}
+
+}  // namespace humming_search_internal
 
 Status HummingFusedWfp4Afp8MoeLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                           std::shared_ptr<Context> context, int rank) {
@@ -291,20 +462,14 @@ Status HummingFusedWfp4Afp8MoeLayer::Preprocess(const LayerCreateInfo& layer_inf
         .cc = fmt::format("{}", context_->device->ext->GetComputeCapacity()),
     };
 
-    if (!candidates.empty() && search_cache.Enabled() && !search_cache.Regenerate()) {
-      HummingMoeSearchStatus::ProfiledSchedule sched;
-      if (search_cache.TryLoad(kp, candidates, sched)) {
-        Singleton<HummingMoeSearchStatus>::GetInstance()->AddProfiledSchedule(n, k, E, dt, gt, sched);
-        KLLM_LOG_INFO << fmt::format("Rank[{}] {} search cache hit (N={},K={})", rank_, tag, n, k);
-        return;
-      }
-    }
-
-    auto schedule = ProfileAllBuckets(n, k, E, top_k, warmup_iters_, profile_iters_, mult);
-    Singleton<HummingMoeSearchStatus>::GetInstance()->AddProfiledSchedule(n, k, E, dt, gt, schedule);
-    KLLM_LOG_INFO << fmt::format("Rank[{}] {} profiled (N={},K={})", rank_, tag, n, k);
-    if (!candidates.empty() && search_cache.Enabled()) {
-      search_cache.Save(kp, candidates, schedule);
+    const int search_world_size = static_cast<int>(context_->global->GetTensorParallelSize());
+    auto profile = [&](int shard_rank, int shard_world_size) {
+      return ProfileAllBuckets(n, k, E, top_k, warmup_iters_, profile_iters_, mult, shard_rank, shard_world_size);
+    };
+    auto schedule = humming_search_internal::SearchOrLoadSchedule(search_cache, kp, candidates, search_world_size,
+                                                                  GetMultirankSearchWait(), profile, tag);
+    if (!schedule.size_ms.empty()) {
+      Singleton<HummingMoeSearchStatus>::GetInstance()->AddProfiledSchedule(n, k, E, dt, gt, schedule);
     }
   };
 
@@ -605,7 +770,8 @@ const llm_kernels::nvidia::humming::KernelMeta* HummingFusedWfp4Afp8MoeLayer::Pr
 }
 
 HummingMoeSearchStatus::ProfiledSchedule HummingFusedWfp4Afp8MoeLayer::ProfileAllBuckets(
-    int64_t n, int64_t k, int64_t e, int64_t top_k, size_t warmup, size_t profile_iters, int64_t size_m_multiplier) {
+    int64_t n, int64_t k, int64_t e, int64_t top_k, size_t warmup, size_t profile_iters, int64_t size_m_multiplier,
+    int shard_rank, int shard_world_size) {
   using llm_kernels::nvidia::humming::FormatKernelMeta;
   HummingMoeSearchStatus::ProfiledSchedule result;
   cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
@@ -615,18 +781,30 @@ HummingMoeSearchStatus::ProfiledSchedule HummingFusedWfp4Afp8MoeLayer::ProfileAl
   // midpoints (192, 384, 768, 1536, 3072, 6144) halve the right-align gap.
   // Extended buckets (10240, 12288, 14336, 16384) cover 8K–16K token range for
   // accurate config selection at large batch sizes.
-  static constexpr std::array<int64_t, 30> kBuckets = {1,    2,    3,    4,    6,    8,    12,    16,    24,    32,
-                                                       48,   64,   96,   128,  192,  256,  384,   512,   768,   1024,
-                                                       1536, 2048, 3072, 4096, 6144, 8192, 10240, 12288, 14336, 16384};
+  // Search points are defined in humming_search_schedule.h (kSearchBuckets),
+  // shared with MergeProfiledSchedules and SearchOrLoadSchedule for completeness
+  // checks. When the list changes, kSearchCacheFormatVersion must be bumped.
+  const auto& kBuckets = humming_search_internal::kSearchBuckets;
   int num_buckets = static_cast<int>(kBuckets.size());
 
-  KLLM_LOG_INFO << fmt::format("Rank[{}] HummingFusedWfp4Afp8MoeLayer profiling {} buckets for N={} K={}", rank_,
-                               num_buckets, n, k);
+  KLLM_LOG_INFO << fmt::format("Rank[{}] HummingFusedWfp4Afp8MoeLayer profiling bucket shard {}/{} for N={} K={}",
+                               rank_, shard_rank, shard_world_size, n, k);
 
   // Prepare dummy weights once — repack/process is expensive and only depends on (N, K, E, dtype).
   ProfWeights weights = PrepareDummyWeights(n, k, e, stream);
 
-  for (int64_t bucket : kBuckets) {
+  for (int bucket_index = 0; bucket_index < num_buckets; ++bucket_index) {
+    // shard_rank < 0 means "no sharding — profile all buckets" (local full
+    // search fallback). Otherwise only profile buckets assigned to this rank
+    // by the descending snake distribution.
+    if (shard_rank >= 0) {
+      const int owner = humming_search_internal::GetBucketOwner(bucket_index, num_buckets, shard_world_size);
+      if (owner != shard_rank) continue;
+    }
+    const int64_t bucket = kBuckets[bucket_index];
+    // Record the raw bucket value as attempted (completeness evidence),
+    // regardless of whether a kernel is selected below.
+    result.attempted_buckets.push_back(bucket);
     int64_t rep_m = bucket * size_m_multiplier;
 
     // Tiered profile iters: full iters for small rep_m, reduced for large rep_m

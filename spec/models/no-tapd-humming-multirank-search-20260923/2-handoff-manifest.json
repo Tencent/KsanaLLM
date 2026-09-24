@@ -1,0 +1,10 @@
+{
+  "spec_dir": "spec/models/no-tapd-humming-multirank-search-20260923/",
+  "produced_by_commit": "6acac3f6e33e9bd0cdd1da81c47e47f3a420de9f",
+  "produced_at": "2026-09-23T09:00:21Z",
+  "unit_test_targets": ["humming_search_cache_test"],
+  "integration_test_requested": true,
+  "retry_count": 0,
+  "max_retries": 3,
+  "prior_failure_summary": null
+}

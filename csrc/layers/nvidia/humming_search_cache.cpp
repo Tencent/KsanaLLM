@@ -4,13 +4,19 @@
 #include "layers/nvidia/humming_search_cache.h"
 
 #include <unistd.h>
+#include <fcntl.h>
 
+#include <signal.h>
 #include <algorithm>
+#include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 #include <unordered_map>
 
 #include "csrc/kernels/nvidia/others/humming/jit/humming_jit_compiler.h"
@@ -155,6 +161,122 @@ nlohmann::json ScheduleToJson(const HummingMoeSearchStatus::ProfiledSchedule& sc
   return arr;
 }
 
+// Atomic write with fsync: creates parent dirs, writes to a temp file,
+// fsyncs the fd (so cross-process readers never see a half-written file),
+// then renames. Returns false on any failure and logs a WARNING with
+// log_context for diagnosis. Does not throw.
+bool AtomicWriteFile(const std::filesystem::path& path, const std::string& contents,
+                     const std::string& log_context) {
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  if (ec) {
+    KLLM_LOG_WARNING << fmt::format("HummingMoeSearchCache: {}: cannot create dir '{}': {}", log_context,
+                                    path.parent_path().string(), ec.message());
+    return false;
+  }
+  const std::string tmp = fmt::format("{}.tmp.{}", path.string(), ::getpid());
+  {
+    std::ofstream output(tmp, std::ios::trunc);
+    if (!output) {
+      KLLM_LOG_WARNING << fmt::format("HummingMoeSearchCache: {}: cannot open tmp file '{}'", log_context, tmp);
+      return false;
+    }
+    output << contents;
+    if (!output) {
+      KLLM_LOG_WARNING << fmt::format("HummingMoeSearchCache: {}: write failed '{}'", log_context, tmp);
+      return false;
+    }
+  }
+  // fsync before rename: manifest/status/shard files are read cross-process.
+  // Without fsync, rename can complete while page cache is dirty, causing
+  // peers to read an empty/truncated file and time out.
+  int fd = ::open(tmp.c_str(), O_WRONLY);
+  if (fd >= 0) {
+    if (::fsync(fd) != 0) {
+      ::close(fd);
+      std::filesystem::remove(tmp, ec);
+      KLLM_LOG_WARNING << fmt::format("HummingMoeSearchCache: {}: fsync failed '{}': {}", log_context, tmp,
+                                      std::strerror(errno));
+      return false;
+    }
+    ::close(fd);
+  }
+  std::filesystem::rename(tmp, path, ec);
+  if (!ec) return true;
+  std::filesystem::remove(tmp, ec);
+  KLLM_LOG_WARNING << fmt::format("HummingMoeSearchCache: {}: rename failed '{}': {}", log_context, tmp, ec.message());
+  return false;
+}
+
+bool ProcessIsAlive(pid_t pid) {
+  if (pid <= 0) return false;
+  if (::kill(pid, 0) == 0) return true;
+  return errno == EPERM;
+}
+
+template <typename Predicate>
+bool WaitUntil(std::chrono::milliseconds timeout, Predicate&& predicate) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  do {
+    if (predicate()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  } while (std::chrono::steady_clock::now() < deadline);
+  return predicate();
+}
+
+// Best-effort cleanup of old generation directories under problem_dir.
+// Keeps the most recent K (by ticks in the directory name), plus the current
+// generation (always skipped). K defaults to 2, configurable via
+// HUMMING_MULTIRANK_KEEP_GENERATIONS (0 = disable cleanup). Failures are
+// logged but do not affect the search.
+void CleanupOldGenerations(const std::filesystem::path& problem_dir, const std::string& current_generation) {
+  const char* env = std::getenv("HUMMING_MULTIRANK_KEEP_GENERATIONS");
+  int keep = 2;
+  if (env) {
+    try {
+      keep = std::stoi(env);
+    } catch (...) {
+      return;
+    }
+  }
+  if (keep <= 0) return;
+
+  std::error_code ec;
+  if (!std::filesystem::exists(problem_dir, ec)) return;
+
+  struct GenEntry {
+    std::string name;
+    int64_t ticks;
+  };
+  std::vector<GenEntry> generations;
+  for (const auto& entry : std::filesystem::directory_iterator(problem_dir, ec)) {
+    if (ec) break;
+    if (!entry.is_directory()) continue;
+    const std::string name = entry.path().filename().string();
+    // Generation dirs are named {pid}_{ticks} — both numeric, '_' separated.
+    const auto pos = name.find_last_of('_');
+    if (pos == std::string::npos) continue;
+    try {
+      generations.push_back({name, std::stoll(name.substr(pos + 1))});
+    } catch (...) {
+      continue;
+    }
+  }
+  // Sort by ticks descending (most recent first).
+  std::sort(generations.begin(), generations.end(),
+            [](const GenEntry& a, const GenEntry& b) { return a.ticks > b.ticks; });
+  // Keep the first `keep` (most recent); delete the rest, always skipping
+  // current_generation.
+  for (size_t i = keep; i < generations.size(); ++i) {
+    if (generations[i].name == current_generation) continue;
+    std::filesystem::remove_all(problem_dir / generations[i].name, ec);
+    if (ec) {
+      KLLM_LOG_WARNING << fmt::format("Humming multirank search: cleanup failed for '{}': {}", generations[i].name,
+                                      ec.message());
+    }
+  }
+}
+
 }  // namespace
 
 HummingMoeSearchCache::HummingMoeSearchCache(const std::string& cache_dir) {
@@ -232,48 +354,67 @@ bool HummingMoeSearchCache::Save(const HummingSearchCacheKeyParams& params, cons
   }
 
   const std::vector<std::string> names = CandidateNames(candidates);
-  const nlohmann::json payload =
-      nlohmann::json{{"params", ParamsToJson(params, names)}, {"schedule", ScheduleToJson(schedule)}};
-  const nlohmann::json doc{{"format_version", kSearchCacheFormatVersion},
-                           {"cache_key", ComputeCacheKey(params, candidates)},
-                           {"rank", params.rank},
-                           {"created_at", IsoNowUtc()},
-                           {"params", payload["params"]},
-                           {"schedule", payload["schedule"]},
-                           {"payload_sha256", Sha256Hex(payload.dump())}};
-
-  const std::string path = CacheFilePath(params, candidates);
-  const std::string tmp = fmt::format("{}.tmp.{}", path, ::getpid());
+  // attempted_buckets is part of the payload (covered by payload_sha256) so
+  // that a tampered or partial bucket list is detectable on load.
+  const nlohmann::json payload = nlohmann::json{{"params", ParamsToJson(params, names)},
+                                                 {"schedule", ScheduleToJson(schedule)},
+                                                 {"attempted_buckets", schedule.attempted_buckets}};
+  std::string contents;
   try {
-    {
-      std::ofstream ofs(tmp, std::ios::trunc);
-      if (!ofs) {
-        KLLM_LOG_WARNING << "HummingMoeSearchCache: cannot open tmp file " << tmp;
-        return false;
-      }
-      ofs << doc.dump();
-      if (!ofs) {
-        KLLM_LOG_WARNING << "HummingMoeSearchCache: write failed " << tmp;
-        return false;
-      }
-    }
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-      KLLM_LOG_WARNING << fmt::format("HummingMoeSearchCache: rename failed '{}': {}", tmp, ec.message());
-      std::filesystem::remove(tmp, ec);
-      return false;
-    }
+    const nlohmann::json doc{{"format_version", kSearchCacheFormatVersion},
+                             {"cache_key", ComputeCacheKey(params, candidates)},
+                             {"rank", params.rank},
+                             {"created_at", IsoNowUtc()},
+                             {"params", payload["params"]},
+                             {"schedule", payload["schedule"]},
+                             {"attempted_buckets", payload["attempted_buckets"]},
+                             {"payload_sha256", Sha256Hex(payload.dump())}};
+    contents = doc.dump();
   } catch (const std::exception& e) {
     KLLM_LOG_WARNING << fmt::format("HummingMoeSearchCache: Save exception: {}", e.what());
     return false;
   }
-  return true;
+  return AtomicWriteFile(CacheFilePath(params, candidates), contents, "Save");
 }
 
 bool HummingMoeSearchCache::TryLoad(const HummingSearchCacheKeyParams& params, const KernelCandidates& candidates,
                                     HummingMoeSearchStatus::ProfiledSchedule& out_schedule) const {
+  return TryLoadImpl(params, candidates, out_schedule, /*honor_regenerate=*/true);
+}
+
+bool HummingMoeSearchCache::TryLoadAnyRank(const HummingSearchCacheKeyParams& params,
+                                           const KernelCandidates& candidates, int world_size,
+                                           HummingMoeSearchStatus::ProfiledSchedule& out_schedule,
+                                           int& source_rank) const {
   out_schedule = {};
-  if (!Enabled() || Regenerate()) return false;
+  source_rank = -1;
+  if (!Enabled() || Regenerate() || candidates.empty() || world_size <= 0 || params.rank < 0 ||
+      params.rank >= world_size) {
+    return false;
+  }
+
+  auto try_rank = [&](int rank) {
+    HummingSearchCacheKeyParams source_params = params;
+    source_params.rank = rank;
+    HummingMoeSearchStatus::ProfiledSchedule schedule;
+    if (!TryLoad(source_params, candidates, schedule) || schedule.size_ms.empty()) return false;
+    out_schedule = std::move(schedule);
+    source_rank = rank;
+    return true;
+  };
+
+  if (try_rank(params.rank)) return true;
+  for (int rank = 0; rank < world_size; ++rank) {
+    if (rank != params.rank && try_rank(rank)) return true;
+  }
+  return false;
+}
+
+bool HummingMoeSearchCache::TryLoadImpl(const HummingSearchCacheKeyParams& params, const KernelCandidates& candidates,
+                                        HummingMoeSearchStatus::ProfiledSchedule& out_schedule,
+                                        bool honor_regenerate) const {
+  out_schedule = {};
+  if (!Enabled() || (honor_regenerate && Regenerate())) return false;
   const std::string path = CacheFilePath(params, candidates);
   std::error_code ec;
   if (!std::filesystem::exists(path, ec)) return false;  // common miss, no log
@@ -293,7 +434,9 @@ bool HummingMoeSearchCache::TryLoad(const HummingSearchCacheKeyParams& params, c
       KLLM_LOG_WARNING << "HummingMoeSearchCache: cache_key mismatch, miss: " << path;
       return false;
     }
-    const nlohmann::json payload = nlohmann::json{{"params", doc.at("params")}, {"schedule", doc.at("schedule")}};
+    const nlohmann::json payload = nlohmann::json{{"params", doc.at("params")},
+                                                   {"schedule", doc.at("schedule")},
+                                                   {"attempted_buckets", doc.at("attempted_buckets")}};
     if (doc.at("payload_sha256").get<std::string>() != Sha256Hex(payload.dump())) {
       KLLM_LOG_WARNING << "HummingMoeSearchCache: payload_sha256 mismatch, miss: " << path;
       return false;
@@ -331,12 +474,189 @@ bool HummingMoeSearchCache::TryLoad(const HummingSearchCacheKeyParams& params, c
       sched.metas.push_back(it->second);
       sched.block_ms.push_back(it->second->block_m);
     }
+    sched.attempted_buckets = doc.at("attempted_buckets").get<std::vector<int64_t>>();
     out_schedule = std::move(sched);
     return true;
   } catch (const std::exception& e) {
     KLLM_LOG_WARNING << fmt::format("HummingMoeSearchCache: load failed '{}': {}", path, e.what());
     return false;
   }
+}
+
+bool HummingMoeSearchCache::StartOrJoinMultirankSession(const HummingSearchCacheKeyParams& params,
+                                                        const KernelCandidates& candidates, int world_size,
+                                                        std::chrono::milliseconds timeout,
+                                                        HummingMultirankSearchSession& out_session) const {
+  out_session = {};
+  const int rank = params.rank;
+  if (rank < 0 || rank >= world_size || world_size <= 1) return false;
+
+  const std::string cache_key = ComputeCacheKey(params, candidates);
+  const std::filesystem::path problem_dir =
+      std::filesystem::path(cache_dir_) / ".multirank" / fmt::format("{}_n{}_k{}", cache_key, params.n, params.k);
+  const std::filesystem::path manifest_path = problem_dir / "active.json";
+
+  if (rank == 0) {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    const int64_t ticks = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+    const int64_t leader_pid = static_cast<int64_t>(::getpid());
+    const std::string generation = fmt::format("{}_{}", leader_pid, ticks);
+    const nlohmann::json manifest{{"format_version", 1},
+                                  {"cache_key", cache_key},
+                                  {"world_size", world_size},
+                                  {"leader_pid", leader_pid},
+                                  {"generation", generation}};
+    if (!AtomicWriteFile(manifest_path, manifest.dump(), "manifest")) {
+      KLLM_LOG_WARNING << "Humming multirank search: failed to publish " << manifest_path;
+      return false;
+    }
+    out_session = {generation, (problem_dir / generation).string(), world_size};
+    std::error_code ec;
+    std::filesystem::create_directories(out_session.directory, ec);
+    if (ec) {
+      KLLM_LOG_WARNING << fmt::format("Humming multirank search: cannot create generation dir '{}': {}",
+                                      out_session.directory, ec.message());
+      return false;
+    }
+    // Best-effort cleanup of old generation directories.
+    CleanupOldGenerations(problem_dir, generation);
+    return true;
+  }
+
+  // Non-rank-0: probe writability before waiting to avoid a full timeout
+  // when the cache directory is read-only (rank 0's manifest write will
+  // have already failed, but this rank doesn't know that yet).
+  {
+    std::error_code probe_ec;
+    std::filesystem::create_directories(problem_dir, probe_ec);
+    if (probe_ec) {
+      KLLM_LOG_WARNING << fmt::format("Humming multirank search: cache dir not writable '{}': {}",
+                                      problem_dir.string(), probe_ec.message());
+      return false;
+    }
+  }
+
+  // Distinguish "manifest not yet written" (keep waiting) from "manifest
+  // exists but incompatible" (fast-fail if leader is alive, otherwise keep
+  // waiting for a fresh one from a new rank 0).
+  enum class ManifestState { kWaiting, kJoined, kMismatch };
+  ManifestState state = ManifestState::kWaiting;
+  WaitUntil(timeout, [&]() {
+    try {
+      std::ifstream input(manifest_path);
+      if (!input) return false;  // manifest doesn't exist yet
+      nlohmann::json manifest;
+      input >> manifest;
+      if (manifest.value("format_version", -1) != 1 || manifest.value("cache_key", std::string()) != cache_key ||
+          manifest.value("world_size", -1) != world_size) {
+        // Manifest exists but is incompatible. If the leader is alive, the
+        // key mismatch means rendezvous is mathematically impossible — fail
+        // fast. Otherwise it's a stale manifest from a dead leader — keep
+        // waiting for a fresh one.
+        const pid_t leader_pid = static_cast<pid_t>(manifest.value("leader_pid", int64_t{-1}));
+        if (ProcessIsAlive(leader_pid)) {
+          KLLM_LOG_WARNING << fmt::format(
+              "Humming multirank search: manifest mismatch (expected key_prefix={}, world_size={}), "
+              "leader pid {} alive — rendezvous impossible",
+              cache_key.substr(0, 16), world_size, leader_pid);
+          state = ManifestState::kMismatch;
+          return true;  // stop waiting
+        }
+        return false;  // stale manifest, keep waiting
+      }
+      const pid_t leader_pid = static_cast<pid_t>(manifest.value("leader_pid", int64_t{-1}));
+      if (!ProcessIsAlive(leader_pid)) return false;
+      const std::string generation = manifest.value("generation", std::string());
+      if (generation.empty()) return false;
+      const std::filesystem::path generation_dir = problem_dir / generation;
+      // A marker for this rank means this process generation already ran. Do
+      // not attach a new launch to a stale active manifest while rank 0 is
+      // about to publish its fresh automatic generation.
+      std::error_code ec;
+      if (std::filesystem::exists(generation_dir / fmt::format("status_rank{}.json", rank), ec)) return false;
+      out_session = {generation, generation_dir.string(), world_size};
+      state = ManifestState::kJoined;
+      return true;
+    } catch (const std::exception&) {
+      return false;
+    }
+  });
+  if (state != ManifestState::kJoined) {
+    if (state == ManifestState::kWaiting) {
+      KLLM_LOG_WARNING << "Humming multirank search: timed out waiting for rank 0 manifest";
+    }
+    return false;
+  }
+  return true;
+}
+
+bool HummingMoeSearchCache::PublishMultirankCacheStatus(
+    const HummingMultirankSearchSession& session, const HummingSearchCacheKeyParams& params,
+    const KernelCandidates& candidates) const {
+  (void)candidates;  // arrival barrier does not inspect candidates
+  const int rank = params.rank;
+  if (rank < 0 || rank >= session.world_size) return false;
+  const nlohmann::json status{{"generation", session.generation}, {"rank", rank}};
+  return AtomicWriteFile(std::filesystem::path(session.directory) / fmt::format("status_rank{}.json", rank),
+                         status.dump(), "status");
+}
+
+bool HummingMoeSearchCache::WaitForMultirankCacheStatuses(
+    const HummingMultirankSearchSession& session, const HummingSearchCacheKeyParams& params,
+    const KernelCandidates& candidates, std::chrono::milliseconds timeout) const {
+  (void)params;
+  (void)candidates;  // arrival barrier: only checks status file presence
+  return WaitUntil(timeout, [&]() {
+    int ready = 0;
+    for (int rank = 0; rank < session.world_size; ++rank) {
+      try {
+        std::ifstream input(std::filesystem::path(session.directory) / fmt::format("status_rank{}.json", rank));
+        if (!input) continue;
+        nlohmann::json status;
+        input >> status;
+        if (status.value("generation", std::string()) != session.generation || status.value("rank", -1) != rank) {
+          continue;
+        }
+        ++ready;
+      } catch (const std::exception&) {
+        continue;
+      }
+    }
+    return ready == session.world_size;
+  });
+}
+
+bool HummingMoeSearchCache::PublishMultirankShard(const HummingMultirankSearchSession& session,
+                                                  const HummingSearchCacheKeyParams& params,
+                                                  const KernelCandidates& candidates,
+                                                  const HummingMoeSearchStatus::ProfiledSchedule& shard) const {
+  HummingMoeSearchCache shard_cache((std::filesystem::path(session.directory) / "shards").string());
+  return shard_cache.Save(params, candidates, shard);
+}
+
+bool HummingMoeSearchCache::CollectMultirankShards(const HummingMultirankSearchSession& session,
+                                                   const HummingSearchCacheKeyParams& params,
+                                                   const KernelCandidates& candidates,
+                                                   std::chrono::milliseconds timeout,
+                                                   std::vector<HummingMoeSearchStatus::ProfiledSchedule>& shards,
+                                                   std::vector<bool>& present) const {
+  shards.assign(session.world_size, {});
+  present.assign(session.world_size, false);
+  HummingMoeSearchCache shard_cache((std::filesystem::path(session.directory) / "shards").string());
+  auto load_available = [&]() {
+    for (int rank = 0; rank < session.world_size; ++rank) {
+      if (present[rank]) continue;
+      HummingSearchCacheKeyParams shard_params = params;
+      shard_params.rank = rank;
+      HummingMoeSearchStatus::ProfiledSchedule shard;
+      if (shard_cache.TryLoadImpl(shard_params, candidates, shard, /*honor_regenerate=*/false)) {
+        shards[rank] = std::move(shard);
+        present[rank] = true;
+      }
+    }
+    return std::all_of(present.begin(), present.end(), [](bool value) { return value; });
+  };
+  return WaitUntil(timeout, load_available);
 }
 
 }  // namespace ksana_llm

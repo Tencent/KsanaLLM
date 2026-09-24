@@ -206,9 +206,13 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
                                                                     const ProfWeights& weights);
 
   // Profile all token buckets for one GEMM shape, returning size_m→KernelMeta* schedule.
+  // With shard_world_size > 1 and shard_rank >= 0, only the buckets assigned to
+  // shard_rank by the deterministic descending snake distribution are profiled.
+  // shard_rank < 0 means "no sharding — profile all buckets" (local full search).
   HummingMoeSearchStatus::ProfiledSchedule ProfileAllBuckets(int64_t n, int64_t k, int64_t e, int64_t top_k,
                                                              size_t warmup, size_t profile_iters,
-                                                             int64_t size_m_multiplier);
+                                                             int64_t size_m_multiplier, int shard_rank = 0,
+                                                             int shard_world_size = 1);
 
  protected:
   bool set_workspace_buffer_info_ = true;
