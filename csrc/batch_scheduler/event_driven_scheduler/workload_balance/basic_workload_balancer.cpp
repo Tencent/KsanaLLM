@@ -186,13 +186,6 @@ bool BasicWorkloadBalancer::IsRequestAcceptable(const InferRequestPtr& req, cons
   if (batch.GetRunningReqNum() >= max_batch_size_) {
     return false;
   }
-  // 对齐 Batch holds_batch_slot。GetRunningReqNum 只计本步 forward 人数，split-fuse 续块
-  // 退回 waiting 后归零，但 compressor 槽按 req_id 生命周期占用。续块名额已计入
-  // slot_occupancy_num，本次不占新名额；decode / 新 prefill 要占。
-  // 本函数在 AllocateRequestBlocks 之前调用，新 prefill 的 kv 仍为空。
-  if (!IsEdsSplitFuseSlotHolder(*req) && batch.slot_occupancy_num >= max_batch_size_) {
-    return false;
-  }
   if (dp_batch.running_step_logits_num + req->sampling_token_num > dp_max_logits_num_) {
     return false;
   }

@@ -65,6 +65,31 @@ bool IsDpBatchFull(const DpBatch& dp_batch, const BatchSchedulerConfig& config) 
   return dp_batch.running_reqs.size() >= static_cast<size_t>(config.max_batch_size);
 }
 
+// 已经拿着 compressor slot 的人数：未停的 decode（含在飞、没进格子的）和已有 KV 的续块。
+// aborted / stopped 不计入：它们和本拍新 prefill 进同一份 ScheduleOutput，executor 先 Free 再 Alloc。
+size_t CountLiveCompressorSlotHolders(const ScheduleContext& context, size_t dp_num) {
+  size_t holding = 0;
+  const size_t row_n = context.GetScheduleStateRowCount();
+  for (size_t row = 0; row < row_n; ++row) {
+    for (size_t dp = 0; dp < dp_num; ++dp) {
+      const DpScheduleState& state = context.GetDpScheduleState(row, dp);
+      for (const auto& req : state.decoding_reqs) {
+        if (req == nullptr || req->aborted || req->IsStopped()) {
+          continue;
+        }
+        ++holding;
+      }
+      for (const auto& req : state.prefilling_reqs) {
+        if (req == nullptr || req->aborted || req->IsStopped() || !IsEdsSplitFuseSlotHolder(*req)) {
+          continue;
+        }
+        ++holding;
+      }
+    }
+  }
+  return holding;
+}
+
 }  // namespace
 
 ContinuousBatchingBackend::ContinuousBatchingBackend(const BatchSchedulerConfig& batch_scheduler_config,
@@ -108,27 +133,6 @@ void ContinuousBatchingBackend::Schedule(const ScheduleContext& context,
   size_t multi_batch_id = context.GetCurrentMultiBatchId();
   KLLM_CHECK(multi_batch_id < planning_batches.size());
   PlanningBatch& planning_batch = *planning_batches[multi_batch_id];
-
-  // 对齐 Batch：waiting（prefilling_reqs）里已有 KV 的 split-fuse 续块先计入
-  // slot_occupancy_num，再让 decode/prefill 消耗剩余的 max_batch_size。
-  // 本 PlanningBatch 已有人时不重计（同一步未 Reset 的重入）。只扫 prefilling_reqs：
-  // decoding_reqs 准入时会自己 +1。max_pp>1 时把所有 row 算进同一个 max_batch_size，
-  // 偏保守（池容量是 max_batch_size * max_pp）；默认 EDS 请求在 row 0，现场 max_pp=1。
-  if (planning_batch.GetRunningReqNum() == 0) {
-    size_t holding = 0;
-    const size_t row_n = context.GetScheduleStateRowCount();
-    const size_t dp_n = planning_batch.dp_batches.size();
-    for (size_t row = 0; row < row_n; ++row) {
-      for (size_t dp = 0; dp < dp_n; ++dp) {
-        for (const auto& prefill_req : context.GetDpScheduleState(row, dp).prefilling_reqs) {
-          if (prefill_req != nullptr && IsEdsSplitFuseSlotHolder(*prefill_req)) {
-            ++holding;
-          }
-        }
-      }
-    }
-    planning_batch.slot_occupancy_num = holding;
-  }
 
   std::unordered_set<uint64_t> emitted_event_keys;
   // pd_v2: scan preprocessing_reqs for client abort (defer stop when awaiting prefill).
@@ -393,7 +397,6 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
       if (!request_acceptable) {
         KLLM_LOG_SCHEDULER << "Skip decoding req_id=" << req->req_id << ", dp_idx=" << dp_idx
                            << ": IsRequestAcceptable=false, running_req_num=" << planning_batch.GetRunningReqNum()
-                           << ", slot_occupancy_num=" << planning_batch.slot_occupancy_num
                            << ", max_batch_size=" << batch_scheduler_config_.max_batch_size
                            << ", max_required_token_num=" << max_required_token_num
                            << ", step_query_token_num=" << step_query_token_num
@@ -406,16 +409,13 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
 
       KLLM_LOG_SCHEDULER << "req_id=" << req->req_id << ", max_required_token_num=" << max_required_token_num
                          << ", step_query_token_num=" << step_query_token_num;
-      // AllocateRequestBlocks 会填 kv_cache_blocks，之后新 prefill 与续块无法区分，
-      // 所以占不占名额必须在 alloc 之前判定。
-      const bool consume_slot = !IsEdsSplitFuseSlotHolder(*req);
       const size_t req_step_block_num = cache_manager->GetRequestStepBlockNumber(req->req_id, max_required_token_num);
       Status status = cache_manager->AllocateRequestBlocks(
           req->req_id, req_step_block_num, req->kv_cache_blocks, req->swa_kv_cache_blocks,
           req->swa_kv_cache_block_idx_offsets, req->mamba_kv_cache_block_id);
       if (status.OK()) {
         agg.has_scheduled_req = true;
-        planning_batch.AddRunningReq(dp_idx, req, consume_slot);
+        planning_batch.AddRunningReq(dp_idx, req);
         // T4: first entry into the running batch = scheduled (decode compute start on the pd_v2
         // Decode node). Revives waiting_ms = scheduled - arrive in the access log.
         StampOnce(req->scheduled_time_us);
@@ -505,6 +505,10 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
     Status last_failed_status;
   };
   std::unordered_map<size_t, PrefillDpAggregate> agg_by_dp;
+  size_t live_slot_holders = CountLiveCompressorSlotHolders(context, planning_batch.dp_batches.size());
+  // 与 CompressorSlotResource::Init 的容量一致。
+  const size_t slot_capacity = static_cast<size_t>(batch_scheduler_config_.max_batch_size) *
+                               static_cast<size_t>(batch_scheduler_config_.max_pp_batch_num);
   // dp_first_seen_order: 保序去重的 dp_idx 索引，与 agg_by_dp 配套使用。
   // 同一 dp_idx 在 dp_scheduling_order 中会出现多次（round-1 small_quota +
   // round-2 large_quota），这里仅在首次遇到某 dp_idx 时记录一次，记录的是它
@@ -663,13 +667,17 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
       if (!request_acceptable) {
         KLLM_LOG_SCHEDULER << "Skip prefilling req_id=" << req->req_id
                            << ": IsRequestAcceptable=false, running_req_num=" << planning_batch.GetRunningReqNum()
-                           << ", slot_occupancy_num=" << planning_batch.slot_occupancy_num
                            << ", req_step_token_num=" << req_step_token_num;
         continue;
       }
 
       // 与准入同一时点：此处 kv 仍是 alloc 前状态。alloc 之后取会把新 prefill 判成续块。
       const bool consume_slot = !IsEdsSplitFuseSlotHolder(*req);
+      if (consume_slot && live_slot_holders >= slot_capacity) {
+        KLLM_LOG_SCHEDULER << "Skip prefilling req_id=" << req->req_id << ", dp_idx=" << dp_idx
+                           << ": compressor slots held=" << live_slot_holders << ", slot_capacity=" << slot_capacity;
+        continue;
+      }
 
       // Account for user-provided draft tokens (e.g., ASR custom) not counted in
       // seq_token_num. Keep model-backed lookahead in the dedicated argument so
@@ -736,7 +744,10 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
       req->SetCacheHitStatus(shared_token_num, planning_workload.prefill_start_offset == 0);
       // pd_v2 split-fuse: whether this forward is the final prefill chunk.
       req->is_last_prefill_step = is_last_prefill_step;
-      planning_batch.AddRunningReq(dp_idx, req, consume_slot);
+      planning_batch.AddRunningReq(dp_idx, req);
+      if (consume_slot) {
+        ++live_slot_holders;
+      }
       // T4 (aggregate/prefill path): first entry into the running batch = scheduled.
       StampOnce(req->scheduled_time_us);
       KLLM_LOG_SCHEDULER << "req_id=" << req->req_id << ", shared_token_num=" << shared_token_num << ", "

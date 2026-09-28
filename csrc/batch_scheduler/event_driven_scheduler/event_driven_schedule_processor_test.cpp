@@ -1501,6 +1501,49 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, MultiPpPrefillStillSkipsInflightCon
   EXPECT_EQ(PopResult(), nullptr);
 }
 
+TEST_F(EventDrivenScheduleProcessorWhiteBox, PrefillRejectedWhenLiveCompressorSlotsFull) {
+  cfg_.max_batch_size = 2;
+  ContinuousBatchingBackend backend(cfg_, runtime_config_);
+  auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
+  workload_balancer->scheduling_order = {{0, 4096}};
+  backend.SetWorkloadBalancer(workload_balancer);
+
+  // Two decode reqs still in flight: build-ahead is off, so they stay out of the
+  // batch (skipped in ProcessDecodingQueue) but keep holding their compressor slots.
+  for (int64_t id = 1; id <= 2; ++id) {
+    auto decode = MakeReq(id, /*token_num=*/3);
+    RegisterReq(decode);
+    MakeInflight(decode);
+    decode->infer_stage = InferStage::kDecode;
+    decode->sampling_config.max_new_tokens = 100;
+    DpState().decoding_reqs.push_back(decode);
+  }
+
+  // A split-fuse continuation (has KV) and a fresh new prefill (no KV) both wait.
+  auto continuation = MakeReq(3, /*token_num=*/6);
+  continuation->kv_cache_blocks.push_back(1);
+  ASSERT_TRUE(IsEdsSplitFuseSlotHolder(*continuation));
+  auto new_prefill = MakeReq(4, /*token_num=*/6);
+  ASSERT_FALSE(IsEdsSplitFuseSlotHolder(*new_prefill));
+  RegisterReq(continuation);
+  RegisterReq(new_prefill);
+  ScheduleTaskWorkload workload;
+  workload.prefill_token_num = 2;
+  continuation->SetPlanningWorkload(workload);
+  new_prefill->SetPlanningWorkload(workload);
+  DpState().prefilling_reqs.push_back(new_prefill);
+  DpState().prefilling_reqs.push_back(continuation);
+
+  SetCurrentSlotAndStep(/*batch_id=*/0, /*step=*/0);
+  std::vector<ScheduleBackendEvent> events;
+  backend.Schedule(proc_->schedule_context_, Planning(), events);
+
+  // 2 in-flight decode + 1 continuation already hold slots = max_batch_size, so the
+  // new prefill must be rejected; the continuation reuses its own slot and still joins.
+  EXPECT_FALSE(Planning()[0]->dp_batches[0].IsInBatch(new_prefill->req_id));
+  EXPECT_TRUE(Planning()[0]->dp_batches[0].IsInBatch(continuation->req_id));
+}
+
 TEST_F(EventDrivenScheduleProcessorWhiteBox, UpdateWithGenerationResultSkipsNotifyStepOnSplitPrefillChunk) {
   ContinuousBatchingBackend backend(cfg_, runtime_config_);
 
