@@ -1,0 +1,18 @@
+{
+  "spec_dir": "spec/cache_manager/no-tapd-swa-encoder-replay-prefix-20260916/",
+  "produced_by_commit": "49c0b710489076bf21090ce38554509514a0c2a5",
+  "produced_at": "2026-09-16T16:00:00+08:00",
+  "unit_test_targets": [
+    "cache_manager_test",
+    "schedule_config_parser_test",
+    "global_cache_fetcher_test",
+    "global_cache_put_worker_test",
+    "global_cache_connector_test",
+    "infer_request_test",
+    "executor_infer_request_test"
+  ],
+  "integration_test_requested": true,
+  "retry_count": 0,
+  "max_retries": 3,
+  "prior_failure_summary": null
+}

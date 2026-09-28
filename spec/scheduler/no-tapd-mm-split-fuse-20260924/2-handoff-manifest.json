@@ -1,0 +1,12 @@
+{
+  "spec_dir": "spec/scheduler/no-tapd-mm-split-fuse-20260924/",
+  "produced_by_commit": "18c9093540761769a46004695b169a7fba03d14f",
+  "produced_at": "2026-09-24T10:45:00+08:00",
+  "unit_test_targets": [
+    "schedule_config_parser_test"
+  ],
+  "integration_test_requested": true,
+  "retry_count": 0,
+  "max_retries": 3,
+  "prior_failure_summary": null
+}

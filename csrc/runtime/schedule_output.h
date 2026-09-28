@@ -47,6 +47,7 @@ struct ModelPerfScheduleConfig {
 struct InferRequestSerializationSnapshot {
   std::vector<int> forwarding_tokens;
   size_t kv_cached_token_num = 0;
+  size_t fa_cached_token_num = 0;
   size_t forwarding_tokens_draft_num = 0;
   size_t sampling_token_num = 0;
   std::vector<int> kv_cache_blocks;
@@ -115,6 +116,7 @@ struct ScheduleOutput {
       auto& snap = req_serialization_snapshots[req->req_id];
       snap.forwarding_tokens = req->forwarding_tokens;
       snap.kv_cached_token_num = req->kv_cached_token_num;
+      snap.fa_cached_token_num = req->fa_cached_token_num;
       snap.forwarding_tokens_draft_num = req->forwarding_tokens_draft_num;
       snap.sampling_token_num = req->sampling_token_num;
       snap.kv_cache_blocks = req->kv_cache_blocks;

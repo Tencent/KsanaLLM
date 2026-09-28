@@ -77,14 +77,6 @@ float kAttentionScale = 1.0f / std::sqrt(static_cast<float>(kKdaHeadDim));
 float kSoftplusBeta = 1.0f;
 float kSoftplusThreshold = 20.0f;
 
-int NextPowerOfTwo(int value) {
-  int result = 1;
-  while (result < value) {
-    result <<= 1;
-  }
-  return result;
-}
-
 bool IsVerifyMode(KdaForwardMode mode) {
   return mode == KdaForwardMode::kTargetVerifyChain || mode == KdaForwardMode::kTargetVerifyTree;
 }

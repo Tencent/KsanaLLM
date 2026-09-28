@@ -54,15 +54,8 @@ class MhaBlockCacheLayout : public BaseBlockCacheLayout {
   // calc the block cache layout, invoked only once.
   void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {
-    // MTP part.
-    const bool predict_nextn =
-        static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config.num_layer);
-    const size_t node_nextn_layer_num =
-        predict_nextn ? pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1 : 0;
-
     // all layers including mtp.
-    const size_t node_layer_num =
-        pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1 + node_nextn_layer_num;
+    const size_t node_layer_num = ComputeNodeLayerNum(model_config, pipeline_config);
 
     // nextn/MTP layers follow the main window and are full attention by design.
     const size_t main_layer_num = pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1;

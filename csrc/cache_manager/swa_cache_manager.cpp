@@ -113,9 +113,11 @@ int SWACacheManager::AllocateSWABlock(int64_t req_id, size_t fa_block_id, size_t
 void SWACacheManager::SetSWABlockContentFixed(size_t fa_block_id) {
   auto it = swa_blocks_.find(fa_block_id);
   if (it == swa_blocks_.end()) {
+    KLLM_LOG_DEBUG << "set SWA content-fixed skipped missing fa_block_id=" << fa_block_id;
     return;
   }
   it->second->is_content_fixed = true;
+  KLLM_LOG_DEBUG << "set SWA content-fixed fa_block_id=" << fa_block_id;
 }
 
 void SWACacheManager::ReuseSWABlock(int64_t req_id, size_t fa_block_id) {

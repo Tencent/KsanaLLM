@@ -4,12 +4,12 @@
 #include "kernels/nvidia/triton_wrapper.h"
 #include "kernels/nvidia/triton_args.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -67,6 +67,8 @@ TritonWrapper::TritonWrapper() {
   kernel_key_map_["fused_batched_moe_kernel"] = {"group_n",      "group_k",       "BLOCK_SIZE_M", "BLOCK_SIZE_N",
                                                  "BLOCK_SIZE_K", "GROUP_SIZE_M",  "top_k",        "compute_type",
                                                  "use_fp8_w8a8", "use_int8_w8a16"};
+  kernel_key_map_["w8a8_block_fp8_matmul"] = {"group_n",      "group_k",      "BLOCK_SIZE_M",  "BLOCK_SIZE_N",
+                                              "BLOCK_SIZE_K", "GROUP_SIZE_M", "needs_masking", "compute_type"};
   kernel_key_map_["mhc_pre_big_fuse_kernel"] = {
       "hidden_size",         "rms_eps",         "mhc_pre_eps", "mhc_sinkhorn_eps",
       "mhc_post_mult_value", "sinkhorn_repeat", "n_splits",    "mhc_mult"};
@@ -90,6 +92,11 @@ TritonWrapper::TritonWrapper() {
   kernel_key_map_["_kpool_write_tail_and_maybe_compress_kernel"] = {"N", "PS", "TS", "SPP", "HD", "RS"};
   kernel_key_map_["_kpool_assemble_softmax_rotate_write_cache_kernel"] = {"PS", "TS", "SPP", "HD", "PT", "RS", "HWM"};
   kernel_key_map_["_scatter_kpool_tail_updates_kernel"] = {"PS", "TS", "HD"};
+  // (candidate block size G, logits dtype LD, seq_lens dtype LI). Dtypes are
+  // baked into the cubin's pointer params, so they are part of the file name.
+  kernel_key_map_["_candidate_scores_kernel"] = {"G", "LD", "LI"};
+  kernel_key_map_["_candidate_flags_kernel"] = {"G", "K"};
+  kernel_key_map_["_mask_candidates_kernel"] = {"G", "LD", "LI"};
   kernel_key_map_["causal_conv1d_fwd_kernel"] = {"D", "W"};
   kernel_key_map_["causal_conv1d_update_kernel"] = {"D", "W", "MODE", "NP2", "COMMIT"};
   kernel_key_map_["layer_norm_gated_fwd_kernel"] = {"D", "BT", "ACT"};
@@ -380,6 +387,56 @@ INVOKE_FUSED_MOE_KERNEL(float);
 INVOKE_FUSED_MOE_KERNEL(half);
 INVOKE_FUSED_MOE_KERNEL(__nv_bfloat16);
 #undef INVOKE_FUSED_MOE_KERNEL
+
+template <typename T>
+void TritonWrapper::InvokeW8a8BlockFp8Matmul(void* a, void* b, void* c, void* a_scale, void* b_scale, int m, int n,
+                                             int k, int stride_as_k, int group_n, int group_k, cudaStream_t stream) {
+  // Tile config must stay in sync with the generated cubin variants
+  // (gemm/w8a8_block_fp8_matmul/w8a8_block_fp8_matmul.py).
+  const int kBlockSizeM = 64;
+  const int kBlockSizeN = 128;
+  const int kGroupSizeM = 32;
+  // One k-tile per scale group; the generated variants use BLOCK_SIZE_K == group_k.
+  const int block_size_k = group_k;
+  KLLM_CHECK_WITH_INFO(
+      group_k % block_size_k == 0 && block_size_k <= group_k,
+      fmt::format("w8a8_block_fp8_matmul: BLOCK_SIZE_K {} must divide group_k {}", block_size_k, group_k));
+
+  int stride_am = k, stride_ak = 1;
+  int stride_bk = 1, stride_bn = k;
+  int stride_cm = n, stride_cn = 1;
+  // a_scale is column-major: scale(t, g) lives at a_scale[g * stride_as_k + t].
+  int stride_as_m = 1;
+  int stride_bs_k = 1, stride_bs_n = k / group_k;
+  const bool needs_masking = (k % block_size_k) != 0;
+
+  // Param order follows the kernel signature (see w8a8_block_fp8_matmul.py), minus the five
+  // strides that are always 1 (stride_ak/bk/cn/as_m/bs_k for the contiguous / column-major
+  // layouts): triton bakes equal-to-1 ints into the cubin and drops them from the .param list
+  // (visible in the generated .ptx), so the launch must skip them too.
+  auto args = TritonArgs(&a, &b, &c, &a_scale, &b_scale, &m, &n, &k, &group_n, &group_k, &stride_am, &stride_bn,
+                         &stride_cm, &stride_as_k, &stride_bs_n);
+  std::unordered_map<std::string, std::string> map = {{"group_n", ConvertToString(group_n)},
+                                                      {"group_k", ConvertToString(group_k)},
+                                                      {"BLOCK_SIZE_M", ConvertToString(kBlockSizeM)},
+                                                      {"BLOCK_SIZE_N", ConvertToString(kBlockSizeN)},
+                                                      {"BLOCK_SIZE_K", ConvertToString(block_size_k)},
+                                                      {"GROUP_SIZE_M", ConvertToString(kGroupSizeM)},
+                                                      {"needs_masking", ConvertToString(needs_masking)},
+                                                      {"compute_type", GetComputeType<T>()}};
+  size_t grid_x = CeilDiv(static_cast<size_t>(m), static_cast<size_t>(kBlockSizeM)) *
+                  CeilDiv(static_cast<size_t>(n), static_cast<size_t>(kBlockSizeN));
+  // The AOT artifact has no grid-dependency wait/trigger protocol, keep PDL off.
+  InvokeTritonKernel("w8a8_block_fp8_matmul", args.data(), map, grid_x, 1, 1, stream, /*allow_pdl=*/false);
+}
+#define INVOKE_W8A8_BLOCK_FP8_MATMUL(T)                                                                             \
+  template void TritonWrapper::InvokeW8a8BlockFp8Matmul<T>(void* a, void* b, void* c, void* a_scale, void* b_scale, \
+                                                           int m, int n, int k, int stride_as_k, int group_n,       \
+                                                           int group_k, cudaStream_t stream)
+INVOKE_W8A8_BLOCK_FP8_MATMUL(float);
+INVOKE_W8A8_BLOCK_FP8_MATMUL(half);
+INVOKE_W8A8_BLOCK_FP8_MATMUL(__nv_bfloat16);
+#undef INVOKE_W8A8_BLOCK_FP8_MATMUL
 
 template <typename T>
 void TritonWrapper::InvokeFusedMoeGptqAwqKernel(
@@ -772,5 +829,81 @@ void TritonWrapper::InvokeAttnResKernel(void* prefix, void* delta, void* blocks,
       void* output, int num_tokens, int hidden_size, int num_blocks, bool write_block, cudaStream_t stream)
 INVOKE_ATTN_RES_KERNEL(__nv_bfloat16);
 #undef INVOKE_ATTN_RES_KERNEL
+
+void TritonWrapper::InvokeCandidateBlockScoresKernel(void* logits, const int32_t* seq_lens, void* masked_logits,
+                                                     void* block_scores, int rows, int width, int logits_stride,
+                                                     int group, cudaStream_t stream) {
+  if (rows <= 0 || width <= 0) {
+    return;
+  }
+  const std::string kernel_name = "_candidate_scores_kernel";
+
+  // Mirror of the generator's tile table: TILE = max(1, 1024 // next_pow2(GROUP)).
+  const int tile = std::max(1, 1024 / NextPowerOfTwo(group));
+  int blocks = static_cast<int>(CeilDiv(static_cast<size_t>(width), static_cast<size_t>(group)));
+  const int32_t* seq_lens_ptr = seq_lens;
+
+  // Param order matches _candidate_scores_kernel's runtime signature; the
+  // baked constexprs (GROUP/GROUP_PAD/TILE) and Triton's implicit scratch
+  // pair are appended by TRITON_ARGS.
+  auto args = TritonArgs(&logits, &seq_lens_ptr, &masked_logits, &block_scores, &width, &logits_stride, &blocks);
+
+  std::unordered_map<std::string, std::string> map = {{"G", ConvertToString(group)}, {"LD", "f32"}, {"LI", "i32"}};
+
+  // The kernel has no grid-dependency wait/trigger, so PDL must stay off.
+  InvokeTritonKernel(kernel_name, args.data(), map, rows, CeilDiv(blocks, tile), 1, stream, /*allow_pdl=*/false);
+}
+
+void TritonWrapper::InvokeCandidateFlagsKernel(const int32_t* candidates, uint8_t* flags, int rows, int topk_blocks,
+                                               int num_blocks, int candidates_stride, int width, int group,
+                                               cudaStream_t stream) {
+  if (rows <= 0 || num_blocks <= 0) {
+    return;
+  }
+  const std::string kernel_name = "_candidate_flags_kernel";
+
+  const int32_t* candidates_ptr = candidates;
+  const int32_t* starts_ptr = nullptr;  // dead arg (HAS_STARTS baked false)
+  int stride_col = 1;
+  int stride_start = 0;
+
+  // Param order matches _candidate_flags_kernel's runtime signature; BLOCK_SIZE,
+  // K, HAS_STARTS and ROW_REPEAT are baked constexprs (one cubin per topk_blocks).
+  auto args = TritonArgs(&candidates_ptr, &starts_ptr, &flags, &candidates_stride, &stride_col, &stride_start, &width,
+                         &num_blocks);
+
+  std::unordered_map<std::string, std::string> map = {{"G", ConvertToString(group)},
+                                                      {"K", ConvertToString(topk_blocks)}};
+
+  InvokeTritonKernel(kernel_name, args.data(), map, rows, 1, 1, stream, /*allow_pdl=*/false);
+}
+
+void TritonWrapper::InvokeCandidateMaskKernel(void* logits, const int32_t* ends, const uint8_t* flags, int rows,
+                                              int width, int logits_stride, int num_blocks, int group,
+                                              cudaStream_t stream) {
+  if (rows <= 0 || width <= 0) {
+    return;
+  }
+  const std::string kernel_name = "_mask_candidates_kernel";
+
+  const int32_t* starts_ptr = nullptr;  // dead arg (HAS_STARTS baked false)
+  const int32_t* ends_ptr = ends;
+  const uint8_t* flags_ptr = flags;
+  int stride_col = 1;
+  int stride_start = 0;
+  int stride_end = 1;
+
+  // Param order matches _mask_candidates_kernel's runtime signature; BLOCK_SIZE,
+  // HAS_STARTS, ROW_REPEAT and TILE are baked constexprs.
+  constexpr int kMaskTile = 1024;
+  auto args = TritonArgs(&logits, &starts_ptr, &ends_ptr, &flags_ptr, &logits_stride, &stride_col, &stride_start,
+                         &stride_end, &width, &num_blocks);
+
+  std::unordered_map<std::string, std::string> map = {{"G", ConvertToString(group)}, {"LD", "f32"}, {"LI", "i32"}};
+
+  InvokeTritonKernel(kernel_name, args.data(), map, rows,
+                     CeilDiv(static_cast<size_t>(width), static_cast<size_t>(kMaskTile)), 1, stream,
+                     /*allow_pdl=*/false);
+}
 
 }  // namespace ksana_llm

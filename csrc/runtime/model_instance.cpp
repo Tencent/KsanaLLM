@@ -18,6 +18,7 @@
 #include "models/chatglm/chatglm_model.h"
 #include "models/deepseek_v3/deepseek_v3_model.h"
 #include "models/deepseek_v4/deepseek_v4_model.h"
+#include "models/deepseek_v41/deepseek_v41_model.h"
 #include "models/glm4_moe/glm4_moe_model.h"
 #include "models/glm5_next/glm5_next_model.h"
 #include "models/gpt_moe/gpt_moe_model.h"
@@ -32,9 +33,9 @@
 #include "models/qwen/qwen_embedding_model.h"
 #include "models/qwen/qwen_model.h"
 #include "models/qwen2_moe/qwen2_moe_model.h"
-#include "models/qwen3_moe/qwen3_moe_model.h"
 #include "models/qwen3_5/qwen3_5_model.h"
 #include "models/qwen3_5_moe/qwen3_5_moe_model.h"
+#include "models/qwen3_moe/qwen3_moe_model.h"
 
 namespace ksana_llm {
 
@@ -110,6 +111,9 @@ void ModelInstance::Load() {
   } else if (unified_model_type.find("hy_v3") != std::string::npos) {
     type = "hy_v3";
     CreateModelInstance<HyV3Model>(runtime_config_, context_, model_instance_, weight_, block_cache_layout_);
+  } else if (unified_model_type.find("deepseek_v41") != std::string::npos) {
+    type = "deepseek_v41";
+    CreateModelInstance<DeepSeekV41Model>(runtime_config_, context_, model_instance_, weight_, block_cache_layout_);
   } else if (unified_model_type.find("deepseek_v4") != std::string::npos) {
     type = "deepseek_v4";
     CreateModelInstance<DeepSeekV4Model>(runtime_config_, context_, model_instance_, weight_, block_cache_layout_);

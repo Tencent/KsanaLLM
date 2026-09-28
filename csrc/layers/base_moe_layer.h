@@ -108,6 +108,9 @@ class BaseMoeLayer : public BaseLayer {
                          const Tensor* e_score_bias = nullptr, const Tensor* input_ids = nullptr,
                          const LayerExecContext& exec_ctx = {}) = 0;
 
+  // Only backends that consume LayerExecContext::vl_correction_bias may opt in.
+  virtual bool SupportsVlRouting() const { return false; }
+
   // Default no-op. Subclasses with expert parallel support override this.
   virtual void SetExpertParallelManager(std::shared_ptr<ExpertParallelManager> expert_parallel_manager) {}
 

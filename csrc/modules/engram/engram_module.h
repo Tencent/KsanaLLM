@@ -1,0 +1,219 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "models/base/forwarding_context.h"
+#include "models/base/layer_creation_context.h"
+#include "modules/engram/engram_meta.h"
+#include "utils/status.h"
+#include "utils/tensor.h"
+
+namespace ksana_llm {
+
+// Configuration for the engram module.
+struct EngramModuleConfig {
+  // Engram parameters read out of config.json. Use ParseEngramMetaSpec to fill this in;
+  // it drives both the static hash parameters and the expected table geometry.
+  EngramMetaSpec meta_spec;
+
+  // Where the hash tables live. Host keeps the caller's buffer (the checkpoint is mmap'ed
+  // already, so nothing is copied) and gathers on CPU; device uploads this rank's row shard
+  // and gathers with a kernel.
+  bool embed_on_device = false;
+
+  // Worker threads for the host-side gather.
+  int gather_thread_num = 4;
+
+  // Largest token count the scheduler can produce in one step. Sizes the reusable buffers:
+  // per token the module holds n_hash_cols * head_dim gathered bytes (fp8) plus the same
+  // again dequantized to bf16, i.e. 3 * 24 * 256 = ~18KB per token. At max_token_num = 16384
+  // that is about 300MB, and the buffers are shared across layers rather than per layer.
+  size_t max_token_num = 0;
+};
+
+// One engram layer's weights, handed to the module by the caller.
+//
+// The module never reads weights by name: a table is ~98GB, so how it is loaded (mmap,
+// staged, sharded) is a decision for the model-integration owner, not for this module.
+//
+// Location and lifetime:
+//   embed_weight / embed_scale must be host tensors. In host mode the module keeps a view of
+//   them instead of copying 98GB, so the underlying memory has to stay valid for as long as
+//   the module is used -- in practice, keep the checkpoint mapping alive for the process
+//   lifetime. In device mode the module uploads its own row shard, after which the original
+//   buffer is never touched again.
+//   wkv / q_weight / k_weight are taken as the weight loader produced them (typically already
+//   on device and sharded); the module does not move them.
+struct EngramLayerWeights {
+  // N-gram hash table and its per-block fp8 scales. Shapes [rows, head_dim] and
+  // [rows, head_dim / block_size], rows being engram_num_embeddings for this layer.
+  // Injected explicitly because at ~98GB the loading strategy has to be the caller's call.
+  Tensor embed_weight;
+  Tensor embed_scale;
+
+  // Per-hc-copy gate parameters, [hc_mult, hidden_units] each.
+  Tensor q_weight;
+  Tensor k_weight;
+
+  // Not carried here: the wkv projection is ~157MB and is fetched by name as
+  //   model.layers.{id}.engram.wkv.weight
+  // from the weight registry, the same way every other Linear in the model is built. Naming
+  // 98GB of table implicitly would be reckless; naming a small projection is the convention.
+};
+
+// One request's contribution to a step.
+struct EngramStepRequest {
+  // Identifies the request for logging and for the per-request hash cache (P1-3).
+  int64_t req_id = 0;
+
+  // Tokens to hash in this step, in sequence order. Raw (uncompressed) token ids.
+  const int32_t* token_ids = nullptr;
+  size_t token_num = 0;
+
+  // Number of tokens that already precede this step in the sequence. Used only to decide
+  // n-gram boundaries, so callers may pass min(start_pos, max_ngram_size - 1).
+  size_t start_pos = 0;
+
+  // Up to max_ngram_size - 1 tokens immediately preceding `token_ids`, oldest first.
+  // May be null when start_pos == 0. Only the trailing entries are read.
+  const int32_t* history = nullptr;
+  size_t history_size = 0;
+  const int32_t* history_tags = nullptr;
+
+  // Optional per-token tags.  When non-null, token_tags[i] == kDeadToken marks position i
+  // as a token that n-grams must not span (e.g. image tokens in VL models).  Size must
+  // equal token_num when non-null.  Null means all tokens are normal text tokens.
+  const int32_t* token_tags = nullptr;
+};
+
+// Facade over the engram n-gram embedding path.
+//
+// Setup: Init once, then AddLayer once per engram layer this rank owns.
+// Per step:
+//   1. SubmitStep(requests, ctx)   - once, as early as possible; returns immediately
+//   2. ApplyLayer(layer_idx, ...)  - once per engram layer, just before that decoder layer
+//   3. EndStep()                   - once, after the last engram layer of the step
+//
+// SubmitStep only launches the CPU-side hash and gather; ApplyLayer waits for the result it
+// needs. Placing SubmitStep before the first decoder layer is what lets the table lookup
+// overlap with GPU forward: layer 1 gets the input-preparation window, later layers get all
+// the intervening decoder work.
+//
+// Which layers to add:
+//   Only add the engram layers this rank is responsible for. Under pipeline parallelism that
+//   means the layers inside this stage's range -- a table is ~98GB, so loading every layer's
+//   table on every stage would not fit. Under tensor parallelism each rank holds a row shard
+//   of the tables it adds; callers may pass the full tensor and let the module shard it.
+//
+// Token ordering (read this before wiring it up):
+//   The requests handed to SubmitStep must describe every token of the residual buffer, in
+//   the same order -- the sum of token_num must equal residual[0].shape[0]. The module does
+//   not slice by data-parallel group: under DP it also computes the positions owned by other
+//   groups, which is wasted work but harmless, because those slots are cleared afterwards
+//   anyway. Getting this correspondence wrong produces wrong output with no error, so
+//   ApplyLayer checks the token count against the residual buffer and fails loudly.
+//
+// Streams:
+//   SubmitStep and ApplyLayer both take the forwarding context so the module can pick its own
+//   streams: host-to-device copies go on the h2d stream, compute on the primary compute
+//   stream, and the module inserts the event synchronization between them. Callers do not
+//   need to order anything themselves.
+//
+// Scope / not supported:
+//   - Main-model layers only; engram is not applied on MTP or DSpark draft layers.
+//   - Image-span handling: the V4.1 adapter marks image tokens with kDeadToken so n-grams
+//     cannot cross image spans, and passes input_ids to ApplyLayer so image rows receive no
+//     Engram residual increment.
+//   - Not CUDA-graph compatible: SubmitStep issues asynchronous host-to-device copies, which
+//     cannot be captured. Calling it while capturing is an error.
+//
+// Not thread safe. All calls are expected from the model-execution thread.
+class EngramModule {
+ public:
+  EngramModule();
+  ~EngramModule();
+
+  EngramModule(const EngramModule&) = delete;
+  EngramModule& operator=(const EngramModule&) = delete;
+
+  // Resolve the static hash parameters (generating them with the python helper on first use)
+  // and allocate the reusable step buffers. Does not touch any weights.
+  //
+  // The module keeps a reference to `creation_context` because AddLayer needs it again, so
+  // the caller must keep it alive for as long as the module is used.
+  Status Init(const EngramModuleConfig& config, LayerCreationContext& creation_context);
+
+  // Register one engram layer and build its table and projections. Must be called after Init
+  // and before the first SubmitStep. Only add layers this rank owns (see "Which layers").
+  //
+  // Shapes are checked against the parsed config and a mismatch is an error: embed rows must
+  // equal engram_num_embeddings for this layer, embed width must equal engram_head_dim, and
+  // q_weight / k_weight must be [hc_mult, hidden_units]. Handing in another layer's table is
+  // an easy mistake -- the two tables differ by only ~10k rows -- and would otherwise hash
+  // into the wrong buckets with no visible symptom.
+  Status AddLayer(int layer_idx, const EngramLayerWeights& weights);
+
+  // Stage this step's hash and gather. Non-blocking: token data is copied into internal
+  // staging first, so caller buffers only need to stay valid for the duration of this call.
+  //
+  // Fails if the previous step was not closed with EndStep, if no layers were added, or if
+  // the module is capturing a CUDA graph.
+  Status SubmitStep(const std::vector<EngramStepRequest>& requests, ForwardingContext& forwarding_context);
+
+  // Apply the engram update for `layer_idx` onto `residual`, in place.
+  //
+  // `residual` is the model's residual buffer, shaped [token_num, hc_mult * hidden_units].
+  // Blocks until this layer's gathered rows are ready, then dequantizes them, runs the wkv
+  // projection and fuses the gated value into the residual.
+  //
+  // Fails if `layer_idx` was not added, if SubmitStep was not called, or if the token count
+  // does not match the residual buffer.
+  Status ApplyLayer(int layer_idx, std::vector<Tensor>& residual, ForwardingContext& forwarding_context,
+                    const Tensor* input_ids = nullptr, int32_t image_token_id = -1);
+
+  // Wait for every outstanding gather to finish, then release the step's staging and buffers.
+  //
+  // This blocks rather than abandoning the work: gathers run on worker threads that write into
+  // buffers owned by this module, so releasing early would leave them writing into memory that
+  // has already been freed.
+  //
+  // Call this even when an ApplyLayer failed. It is idempotent, and skipping it makes the next
+  // SubmitStep fail, which would wedge the step loop.
+  Status EndStep();
+
+  // Diagnostics. All of them are safe to call before Init and return defaults (false / 0)
+  // when the module has not been set up, so they can be used on failure paths.
+  bool IsInitialized() const;
+
+  // Whether this rank owns an engram layer with the given id.
+  bool HasLayer(int layer_idx) const;
+
+  // Number of engram layers added to this module.
+  size_t num_layers() const;
+
+  // Table lookups per token per layer: (max_ngram_size - 1) * n_heads. Zero before Init.
+  size_t n_hash_cols() const;
+
+  bool embed_on_device() const;
+
+  // TEST-ONLY. When set before AddLayer, AddLayer skips building the wkv projection and
+  // ApplyLayer skips dequant/wkv/gate entirely -- it still waits for the real prefetch (the
+  // actual table gather runs unchanged), but returns without touching the residual. This lets
+  // the asynchronous submit/apply plumbing be exercised without constructing a full fp8 Linear,
+  // whose kernel autotuning needs a fully initialized model runtime that this module does not
+  // own (see engram_prefetch_test.cpp for what that takes). Never call this in production code:
+  // it silently makes ApplyLayer a no-op.
+  void SetSkipComputeForTest(bool skip);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace ksana_llm

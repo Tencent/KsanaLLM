@@ -20,11 +20,7 @@ namespace ksana_llm {
 // -----------------------------------------------------------------------------
 // CompressorLayer
 // -----------------------------------------------------------------------------
-// Fused gated-pooling token compressor for Deepseek-V4
-// One forward pass:
-//   1. [Prefill] plan_prefill_compress → flash_c4/c128_prefill
-//      [Decode ] flash_c4/c128_decode
-//   2. compress_fused_norm_rope_inplace (RMSNorm + RoPE in-place)
+// Fused gated-pooling token compressor for Deepseek-V4/V4.1
 class CompressorLayer : public BaseLayer {
  public:
   virtual Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -54,9 +50,27 @@ class CompressorLayer : public BaseLayer {
                            const Tensor* indices, const Tensor* seq_lens, const Tensor* norm_weight,
                            const Tensor* layer_kv_cache_ptr, const Tensor* compressed_out_loc, Tensor* output);
 
+  // compress_ratio_ == 1.
+  Status ForwardC1(const Tensor* kv_score_input, const Tensor* norm_weight, const Tensor* positions,
+                   const Tensor* layer_kv_cache_ptr, const Tensor* compressed_out_loc, Tensor* output);
+
+  // Prefill path – compress_ratio_ == 2.
+  Status ForwardC2Prefill(const Tensor* kv_score_input, const Tensor* positions, const Tensor* indices,
+                          const Tensor* layer_state_ptr, uint32_t ring_size, const Tensor* norm_weight,
+                          const Tensor* layer_kv_cache_ptr, const Tensor* compressed_out_loc, Tensor* output);
+
+  // Decode path – compress_ratio_ == 2.
+  Status ForwardC2Decode(const Tensor* kv_score_input, const Tensor* positions, const Tensor* indices,
+                         const Tensor* layer_state_ptr, uint32_t ring_size, const Tensor* norm_weight,
+                         const Tensor* layer_kv_cache_ptr, const Tensor* compressed_out_loc, Tensor* output);
+
+  // Indexer K store - compress_ratio- == 1/2.
+  Status ForwardIndexerStore(const Tensor* k_input, const Tensor* norm_weight, float norm_eps, const Tensor* positions,
+                             const Tensor* layer_indexer_kv_cache_ptr, const Tensor* compressed_out_loc);
+
  private:
   // Model/layer config
-  uint32_t compress_ratio_;  // 4 or 128
+  uint32_t compress_ratio_;  // 1 or 2 (V4.1), 4 or 128 (V4)
   int head_dim_;             // head dimension (128 or 512)
   float rms_norm_eps_;
   int layer_idx_;              // local layer index
@@ -68,7 +82,8 @@ class CompressorLayer : public BaseLayer {
   uint32_t compressed_page_bits_{0};  // log2(block_token_num / compress_ratio)
   int64_t page_stride_{0};            // bytes per page in paged cache
 
-  void* freqs_cis_{nullptr};  // for rotary embedding
+  void* freqs_cis_{nullptr};          // for rotary embedding
+  void* indexer_freqs_cis_{nullptr};  // for indexer rotary embedding
 #ifdef ENABLE_CUDA
   // RoPE embedding
   std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda> rotary_embedding_cuda_;

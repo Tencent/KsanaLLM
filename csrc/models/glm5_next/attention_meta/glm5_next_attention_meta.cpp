@@ -71,8 +71,7 @@ void Glm5NextSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int 
   }
 
   // Kpool state buffer: per-request contiguous slot pool.
-  const size_t max_pp_batch_num = std::max<size_t>(runtime_config.max_pp_batch_num, 1);
-  const size_t slot_pool_capacity = max_batch_size * max_pp_batch_num;
+  const size_t slot_pool_capacity = runtime_config.SlotPoolCapacity();
   const size_t state_block_size = tail_cache_layout->GetBlockCacheSize();
 
   kpool.dsa_kpool_state_buffer =
@@ -81,7 +80,8 @@ void Glm5NextSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int 
   KLLM_LOG_INFO << fmt::format(
       "Glm5NextSharedAttentionMeta kpool init: layer_num_on_node={} slot_pool_capacity={} "
       "(= max_batch_size={} * max_pp_batch_num={}) state_block_size={}",
-      layer_num_on_node, slot_pool_capacity, max_batch_size, max_pp_batch_num, state_block_size);
+      layer_num_on_node, slot_pool_capacity, runtime_config.max_batch_size, runtime_config.max_pp_batch_num,
+      state_block_size);
 }
 
 }  // namespace ksana_llm

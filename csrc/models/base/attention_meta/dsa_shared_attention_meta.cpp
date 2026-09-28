@@ -46,6 +46,11 @@ void DSASharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer
     expanded_block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
                                   {max_batch_size * max_table_block_num * decode_token_num_threshold});
   }
+
+  if (const auto* dsv41_cfg = base_cfg->dsv41_attn; dsv41_cfg != nullptr && dsv41_cfg->IsHierarchicalIndexerEnabled()) {
+    hierarchical_candidate_blocks =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num, dsv41_cfg->candidate_topk_blocks});
+  }
 }
 
 }  // namespace ksana_llm

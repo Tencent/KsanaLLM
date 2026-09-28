@@ -91,6 +91,33 @@ Status PytorchConfigParser::GetJsonConfig(const std::string& model_dir, nlohmann
     }
   }
 
+  // DeepSeek V4.1-Flash：展平 text_config 供下游 parser 使用。
+  // V4.1 config.json 顶层包含 quantization_config / vision_config，核心 LLM 参数在 text_config 中。
+  if (model_type == "deepseek_v41") {
+    if (config_json.contains("text_config")) {
+      KLLM_LOG_INFO << "Flatten deepseek_v41 text_config into top-level config_json";
+      nlohmann::json text_cfg = config_json["text_config"];
+      // 回填 text_config 中缺失的字段
+      if (!text_cfg.contains("quantization_config") && config_json.contains("quantization_config")) {
+        text_cfg["quantization_config"] = config_json["quantization_config"];
+      }
+      if (!text_cfg.contains("vision_config") && config_json.contains("vision_config")) {
+        text_cfg["vision_config"] = config_json["vision_config"];
+      }
+      // V4.1 的 dtype / torch_dtype 和特殊 token id 都在 config.json 顶层（text_config 之外）
+      for (const char* key :
+           {"torch_dtype", "dtype", "bos_token_id", "eos_token_id", "pad_token_id", "image_token_id",
+            "tie_word_embeddings"}) {
+        if (!text_cfg.contains(key) && config_json.contains(key)) {
+          text_cfg[key] = config_json[key];
+        }
+      }
+      // 保持 model_type 为 "deepseek_v41" 以便工厂路由
+      text_cfg["model_type"] = "deepseek_v41";
+      config_json = std::move(text_cfg);
+    }
+  }
+
   // Kimi-K2.5 is a multimodal model whose LLM backbone is kimi_k2 (DeepSeek V3 variant).
   // Extract text_config which contains the actual LLM parameters.
   if (model_type == "kimi_k25") {

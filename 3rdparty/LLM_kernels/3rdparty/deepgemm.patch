@@ -1,3 +1,42 @@
+diff --git a/csrc/jit_kernels/impls/sm90_fp8_mqa_logits.hpp b/csrc/jit_kernels/impls/sm90_fp8_mqa_logits.hpp
+index a2b9e0f..7793791 100644
+--- a/csrc/jit_kernels/impls/sm90_fp8_mqa_logits.hpp
++++ b/csrc/jit_kernels/impls/sm90_fp8_mqa_logits.hpp
+@@ -332,6 +332,8 @@ static void sm90_fp8_paged_mqa_logits(const torch::Tensor& q,
+     constexpr int num_q_stages = 3, num_kv_stages = 3;
+     DG_HOST_ASSERT(device_runtime->get_arch_major() == 9);
+     DG_HOST_ASSERT(split_kv % mma_m == 0 and logits_stride % split_kv == 0);
++    // A page larger than `mma_m` is processed in `mma_m`-token chunks inside the kernel.
++    DG_HOST_ASSERT(block_kv % mma_m == 0 and block_kv >= mma_m and block_kv <= 256);
+ 
+     const int next_n_atom = (is_varlen or next_n >= 2) ? 2 : 1;
+     const auto tensor_map_q = make_tma_2d_desc(q, head_dim, batch_size * next_n * num_heads,
+@@ -339,12 +341,12 @@ static void sm90_fp8_paged_mqa_logits(const torch::Tensor& q,
+                                                static_cast<int>(q.stride(2)),
+                                                head_dim);
+     const auto tensor_map_kv = make_tma_3d_desc(kv_cache, head_dim, block_kv, num_kv_blocks,
+-                                                head_dim, block_kv, 1,
++                                                head_dim, mma_m, 1,
+                                                 static_cast<int>(kv_cache.stride(1)),
+                                                 static_cast<int>(kv_cache.stride(0)),
+                                                 head_dim);
+     const auto tensor_map_kv_scales = make_tma_2d_desc(kv_cache_scales, block_kv, num_kv_blocks,
+-                                                       block_kv, 1,
++                                                       mma_m, 1,
+                                                        static_cast<int>(kv_cache_scales.stride(0)), 0);
+     const auto tensor_map_weights = make_tma_2d_desc(weights, num_heads, batch_size * next_n,
+                                                      num_heads, next_n_atom,
+@@ -354,8 +356,8 @@ static void sm90_fp8_paged_mqa_logits(const torch::Tensor& q,
+     const int smem_q_size_per_stage = next_n * num_heads * head_dim * static_cast<int>(q.element_size());
+     const int aligned_smem_weight_size_per_stage = align(next_n * num_heads * static_cast<int>(weights.element_size()), swizzle_alignment);
+     const int smem_q_pipe_size = num_q_stages * (smem_q_size_per_stage + aligned_smem_weight_size_per_stage) + align(num_q_stages * 8 * 2, swizzle_alignment);
+-    const int smem_kv_size_per_stage = block_kv * head_dim * static_cast<int>(kv_cache.element_size());
+-    const int aligned_smem_kv_scale_size_per_stage = align(block_kv * static_cast<int>(kv_cache_scales.element_size()), swizzle_alignment);
++    const int smem_kv_size_per_stage = mma_m * head_dim * static_cast<int>(kv_cache.element_size());
++    const int aligned_smem_kv_scale_size_per_stage = align(mma_m * static_cast<int>(kv_cache_scales.element_size()), swizzle_alignment);
+     const int smem_kv_pipe_size = num_kv_stages * (smem_kv_size_per_stage + aligned_smem_kv_scale_size_per_stage) + align(num_kv_stages * 8 * 2, swizzle_alignment);
+     const int smem_umma_barriers = num_math_warp_groups * 2 * 8;
+     const int smem_tmem_ptr = 4;
 diff --git a/csrc/utils/lazy_init.hpp b/csrc/utils/lazy_init.hpp
 index 386b1b4..7d04a76 100644
 --- a/csrc/utils/lazy_init.hpp
@@ -13,3 +52,99 @@ index 386b1b4..7d04a76 100644
  private:
      std::shared_ptr<T> ptr;
      std::function<std::shared_ptr<T>()> factory;
+diff --git a/deep_gemm/include/deep_gemm/impls/sm90_fp8_paged_mqa_logits.cuh b/deep_gemm/include/deep_gemm/impls/sm90_fp8_paged_mqa_logits.cuh
+index f388b98..b78fea8 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm90_fp8_paged_mqa_logits.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm90_fp8_paged_mqa_logits.cuh
+@@ -42,6 +42,15 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
+     using WGMMA = typename mma::sm90::FP8MMASelector<kNextN * kNumHeads>::type;
+     using Barrier = cutlass::arch::ClusterTransactionBarrier;
+ 
++    // A cache page (BLOCK_KV compressed tokens) is processed in fixed 64-token
++    // chunks: the SM90 FP8 WGMMA has a hard-coded M dimension of 64, so every
++    // math warpgroup consumes one 64-token chunk per task, and larger pages
++    // (128/256) are covered via the chunk's row offset inside its page, both in
++    // the block-table lookup and in the TMA coordinates.
++    static constexpr uint32_t kMmaM = 64;
++    DG_STATIC_ASSERT(BLOCK_KV == 64 or BLOCK_KV == 128 or BLOCK_KV == 256, "Invalid `BLOCK_KV`");
++    static constexpr uint32_t kChunksPerPage = BLOCK_KV / kMmaM;
++
+     // NOTES: use `__shfl_sync` to encourage NVCC to use unified registers
+     const auto warp_idx = __shfl_sync(0xffffffff, threadIdx.x / 32, 0);
+     const auto warpgroup_idx = warp_idx / 4;
+@@ -50,7 +59,7 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
+     // Prefetch TMA descriptors
+     static constexpr uint32_t kNumMathWarpGroups = kNumMathThreads / 128;
+     DG_STATIC_ASSERT(kNumTMAThreads == 128 and kNumMathThreads % 128 == 0, "Invalid threads");
+-    DG_STATIC_ASSERT(SPLIT_KV == BLOCK_KV * kNumMathWarpGroups, "Invalid `SPLIT_KV`");
++    DG_STATIC_ASSERT(SPLIT_KV == kMmaM * kNumMathWarpGroups, "Invalid `SPLIT_KV`");
+     if (warp_idx == kNumMathThreads / 32 and cute::elect_one_sync()) {
+         cute::prefetch_tma_descriptor(&tensor_map_q);
+         cute::prefetch_tma_descriptor(&tensor_map_kv);
+@@ -67,8 +76,8 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
+     static constexpr uint32_t SMEM_Q_PIPE_SIZE = kNumQStages * (SMEM_Q_SIZE_PER_STAGE + ALIGNED_SMEM_WEIGHT_SIZE_PER_STAGE) +
+                                                  math::constexpr_align(kNumQStages * 8 * 2, kSwizzleAlignment);
+ 
+-    static constexpr uint32_t SMEM_KV_SIZE_PER_STAGE = BLOCK_KV * kHeadDim * sizeof(__nv_fp8_e4m3);
+-    static constexpr uint32_t SMEM_KV_SCALE_SIZE_PER_STAGE = BLOCK_KV * sizeof(float);
++    static constexpr uint32_t SMEM_KV_SIZE_PER_STAGE = kMmaM * kHeadDim * sizeof(__nv_fp8_e4m3);
++    static constexpr uint32_t SMEM_KV_SCALE_SIZE_PER_STAGE = kMmaM * sizeof(float);
+     static constexpr uint32_t ALIGNED_SMEM_KV_SCALE_SIZE_PER_STAGE = math::constexpr_align(SMEM_KV_SCALE_SIZE_PER_STAGE, kSwizzleAlignment);
+     static constexpr uint32_t SMEM_KV_PIPE_SIZE = kNumKVStages * (SMEM_KV_SIZE_PER_STAGE + ALIGNED_SMEM_KV_SCALE_SIZE_PER_STAGE) +
+                                                   math::constexpr_align(kNumKVStages * 8 * 2, kSwizzleAlignment);
+@@ -135,9 +144,9 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
+     cudaGridDependencySynchronize();
+ 
+     // Scheduler
+-    auto scheduler = sched::SM90PagedMQALogitsScheduler<kNextN, kIsContextLens2D, kIsVarlen, BLOCK_KV, kNumMathWarpGroups, 1>(
++    auto scheduler = sched::SM90PagedMQALogitsScheduler<kNextN, kIsContextLens2D, kIsVarlen, kMmaM, kNumMathWarpGroups, 1>(
+         blockIdx.x, batch_size, context_lens, schedule_meta, indices);
+-    DG_STATIC_ASSERT(SPLIT_KV % BLOCK_KV == 0, "Unaligned SPLIT_KV");
++    DG_STATIC_ASSERT(SPLIT_KV % kMmaM == 0, "Unaligned SPLIT_KV");
+ 
+     // Q and KV pipeline
+     const auto get_q_pipeline = [=](const uint32_t& q_iter_idx) -> cute::tuple<uint32_t, uint32_t> {
+@@ -193,7 +202,7 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
+             if (kv_idx == 0 or kv_block_idx_ptr == 32) {
+                 kv_block_idx_ptr = 0;
+                 kv_block_idx_storage = (kv_idx + kv_group_idx + lane_idx * kNumMathWarpGroups < num_kv ?
+-                    block_table[q_idx * static_cast<uint64_t>(block_table_stride) + (kv_idx + kv_group_idx + lane_idx * kNumMathWarpGroups)] : 0);
++                    block_table[q_idx * static_cast<uint64_t>(block_table_stride) + (kv_idx + kv_group_idx + lane_idx * kNumMathWarpGroups) / kChunksPerPage] : 0);
+             }
+             const auto kv_block_idx = __shfl_sync(0xffffffff, kv_block_idx_storage, kv_block_idx_ptr ++);
+ 
+@@ -203,10 +212,12 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
+ 
+             // Issue TMA KV
+             if (cute::elect_one_sync()) {
+-                tma::copy<kHeadDim, BLOCK_KV, 0, __nv_fp8_e4m3, true>(&tensor_map_kv, full_kv_barriers[kv_stage_idx],
+-                                                                      smem_kv[kv_stage_idx], 0, 0, 1, kv_block_idx);
+-                tma::copy<BLOCK_KV, 1, 0>(&tensor_map_kv_scales, full_kv_barriers[kv_stage_idx],
+-                                          smem_kv_scales[kv_stage_idx], 0, kv_block_idx);
++                // Row offset of this 64-token chunk inside its cache page.
++                const auto kv_row_offset = ((kv_idx + kv_group_idx) % kChunksPerPage) * kMmaM;
++                tma::copy<kHeadDim, kMmaM, 0, __nv_fp8_e4m3, true>(&tensor_map_kv, full_kv_barriers[kv_stage_idx],
++                                                                    smem_kv[kv_stage_idx], 0, kv_row_offset, 1, kv_block_idx);
++                tma::copy<kMmaM, 1, 0>(&tensor_map_kv_scales, full_kv_barriers[kv_stage_idx],
++                                        smem_kv_scales[kv_stage_idx], kv_row_offset, kv_block_idx);
+                 full_kv_barriers[kv_stage_idx]->arrive_and_expect_tx(SMEM_KV_SIZE_PER_STAGE + SMEM_KV_SCALE_SIZE_PER_STAGE);
+             }
+ 
+@@ -252,15 +263,14 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
+             kv_idx = next_kv_idx;
+ 
+             // Calculate KV offset in advance
+-            auto kv_offset = q_idx * kNextN * static_cast<uint64_t>(logits_stride) + ((kv_idx + kv_group_idx) * BLOCK_KV + sub_warp_offset);
++            auto kv_offset = q_idx * kNextN * static_cast<uint64_t>(logits_stride) + ((kv_idx + kv_group_idx) * kMmaM + sub_warp_offset);
+ 
+-            // Compute `[kNextN * kNumHeads, kHeadDim] @ [BLOCK_KV, kHeadDim] -> [kNextN, BLOCK_KV]`
++            // Compute `[kNextN * kNumHeads, kHeadDim] @ [kMmaM, kHeadDim] -> [kNextN, kMmaM]`
+             // Wait TMA KV arrival
+             CUTE_TIE_DECL(get_kv_pipeline(kv_iter_idx ++), kv_stage_idx, kv_phase);
+             full_kv_barriers[kv_stage_idx]->wait(kv_phase);
+ 
+             // Issue WGMMA
+-            DG_STATIC_ASSERT(BLOCK_KV == 64, "Invalid block size");
+             DG_STATIC_ASSERT(kHeadDim % WGMMA::K == 0, "Invalid head dim");
+             #pragma unroll
+             for (uint32_t i = 0; i < WGMMA::kNumAccum; ++ i)

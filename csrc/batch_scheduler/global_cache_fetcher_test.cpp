@@ -9,10 +9,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "batch_scheduler/global_cache_fetcher.h"
 #include "cache_manager/cache_manager_interface.h"
+#include "configure/environment.h"
 #include "distributed/control_message.h"
 #include "distributed/packet_type.h"
 #include "distributed/packet_util.h"
@@ -24,6 +26,7 @@
 #include "runtime/infer_request.h"
 #include "utils/request.h"
 #include "utils/ret_code.h"
+#include "utils/singleton.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
@@ -1563,6 +1566,78 @@ TEST(GlobalCachePutDoneControlPacketTest, BodyLayoutMatchesRemapFormula) {
   EXPECT_EQ(body->fa_put_blocks, 4);
   EXPECT_EQ(body->swa_put_blocks, 2);
   free(put);
+}
+
+TEST(EncoderReplayFetcherTest, FaOnlyHitAdoptedWhenSwaPhaseDisabled) {
+  auto fetcher = std::make_unique<GlobalCacheFetcher>(/*device_count=*/2, /*ipc_func_wrapper=*/nullptr);
+  fetcher->Start();
+  auto req = MakeFetcherTestRequest(6100, InferStage::kContext, 48);
+  req->swa_kv_cache_blocks = {1, 2, 3};
+  req->swa_kv_cache_block_idx_offsets = {0, 1, 2};
+
+  GlobalCacheFetcher::PendingRequest pending;
+  pending.req = req;
+  pending.total_devices = 2;
+  pending.devices_completed = 0;
+  pending.device_done_us.assign(2, -1);
+  pending.swa_enabled = false;
+  fetcher->pending_requests_[6100] = std::move(pending);
+
+  auto complete = [&](int device_id) {
+    GlobalCacheQueryResult result;
+    result.req_id = 6100;
+    result.device_id = device_id;
+    result.success = true;
+    result.matched_ranges = {0, 31};
+    result.swa_aligned_hit_len = 0;
+    fetcher->OnDeviceComplete(result);
+  };
+  complete(0);
+  complete(1);
+
+  ASSERT_EQ(fetcher->TakeCompletedRequests().size(), 1u);
+  EXPECT_EQ(req->GetPlanningWorkload().prefill_start_offset, 32u);
+  fetcher->Stop();
+}
+
+// 从 SubmitRequest 生产入口推导 swa_enabled，不手工置位。
+TEST(EncoderReplayFetcherTest, SubmitDisablesSwaPhaseWhenSwitchOn) {
+  auto env = Singleton<Environment>::GetInstance();
+  CacheManagerConfig old_cfg;
+  env->GetCacheManagerConfig(old_cfg);
+  CacheManagerConfig cfg = old_cfg;
+  cfg.enable_swa_encoder_replay = true;
+  env->SetCacheManagerConfig(cfg);
+
+  auto wrapper = std::make_shared<IpcFuncWrapper>(/*executor_num=*/1, /*is_engine=*/true, /*executor_id=*/0);
+  auto fetcher = std::make_unique<GlobalCacheFetcher>(/*device_count=*/2, wrapper, "", /*fetch_thread_num=*/1,
+                                                      /*fetch_timeout_ms=*/5000);
+  fetcher->Start();
+  auto req = MakeFetcherTestRequest(6200, InferStage::kContext, 48);
+  req->swa_kv_cache_blocks = {1, 2, 3};
+  req->swa_kv_cache_block_idx_offsets = {0, 1, 2};
+  fetcher->SubmitRequest(req);
+  {
+    std::lock_guard<std::mutex> lock(fetcher->mutex_);
+    ASSERT_EQ(fetcher->pending_requests_.count(6200), 1u);
+    EXPECT_FALSE(fetcher->pending_requests_[6200].swa_enabled);
+  }
+
+  cfg.enable_swa_encoder_replay = false;
+  env->SetCacheManagerConfig(cfg);
+  auto req_off = MakeFetcherTestRequest(6201, InferStage::kContext, 48);
+  req_off->swa_kv_cache_blocks = {1, 2, 3};
+  req_off->swa_kv_cache_block_idx_offsets = {0, 1, 2};
+  fetcher->SubmitRequest(req_off);
+  {
+    std::lock_guard<std::mutex> lock(fetcher->mutex_);
+    ASSERT_EQ(fetcher->pending_requests_.count(6201), 1u);
+    EXPECT_TRUE(fetcher->pending_requests_[6201].swa_enabled);
+  }
+
+  env->SetCacheManagerConfig(old_cfg);
+  fetcher->Stop();
+  wrapper->GetIpcFuncProxy()->UnlinkIpcResource();
 }
 
 }  // namespace

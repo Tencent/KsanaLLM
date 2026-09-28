@@ -6,10 +6,13 @@
 #include <memory>
 #include <vector>
 
+#include "cache_manager/cache_manager_interface.h"
+#include "configure/environment.h"
 #include "runtime/forward_request.h"
 #include "runtime/infer_request.h"
 #include "runtime/infer_stage.h"
 #include "utils/request.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -606,6 +609,104 @@ TEST(ForwardRequestSkipTest, GetInputIdsLengthDoesNotUnderflow) {
   req.kv_cached_token_num = 0;
   EXPECT_EQ(req.GetSkipTokenNum(), 16u);
   EXPECT_EQ(req.GetInputIdsLength(), 0u);
+}
+
+TEST(ForwardRequestSkipTest, FaCachedDoesNotChangeInputIdsLength) {
+  InitLoguru();
+  ForwardRequest req;
+  req.forwarding_tokens = std::make_shared<std::vector<int>>(512, 1);
+  req.kv_cached_token_num = 256;
+  req.prefix_cache_len = 256;
+  req.fa_cached_token_num = 512;
+  EXPECT_EQ(req.GetInputIdsLength(), 256u);
+}
+
+class PersistStubCacheManager : public CacheManagerInterface {
+ public:
+  std::vector<uint8_t> persist;
+  void InitializeCachedBlocks() override {}
+  std::shared_ptr<BlockAllocatorGroupInterface> GetBlockAllocatorGroup() const override { return nullptr; }
+  size_t GetUsableBlockNumber() override { return 0; }
+  size_t GetHostFreeBlockNumber() override { return 0; }
+  size_t GetUsedBlockNumber() override { return 0; }
+  size_t GetRequestStepBlockNumber(int64_t, size_t, size_t) override { return 0; }
+  size_t GetRequestStepBlockNumberForOneNextToken(int64_t) override { return 0; }
+  size_t GetRequestUsableBlockNumber(int64_t) override { return 0; }
+  Status GetRequestPrefixBlockNumber(int64_t, const std::vector<int>&, size_t, size_t&, size_t&, size_t&) override {
+    return Status();
+  }
+  Status GetRequestPrefixBlockNumberBeforeRemoteCacheLoading(int64_t, const std::vector<int>&, size_t, size_t&, size_t&,
+                                                             size_t&, size_t&, size_t&, size_t&) override {
+    return Status();
+  }
+  Status AllocateBlocksForRemoteCache(int64_t, std::vector<int>&, size_t, size_t, std::vector<int>&,
+                                      std::vector<int>&) override {
+    return Status();
+  }
+  Status ConfirmRemoteCacheLoadingResult(int64_t, const std::vector<int>&, size_t,
+                                         const std::vector<size_t>&) override {
+    return Status();
+  }
+  Status AllocateRequestBlocks(int64_t, size_t, std::vector<int>&, std::vector<int>&, std::vector<size_t>&,
+                               int&) override {
+    return Status();
+  }
+  void UpdateFlexibleCache(int64_t, const std::vector<int>&, int, std::vector<FlexibleCachedCopyTask>&,
+                           size_t&) override {}
+  Status UpdateRequestTokens(int64_t, const std::vector<int>&, size_t, std::vector<int>&, bool&, std::vector<int>&,
+                             std::vector<size_t>&, bool) override {
+    return Status();
+  }
+  Status DropUnbackedSwaBlocks(int64_t, size_t, std::vector<int>&, std::vector<size_t>&) override { return Status(); }
+  void SetSwaBlockPersist(int64_t, const std::vector<uint8_t>& p) override { persist = p; }
+  void BeginSwaPutHold(int64_t) override {}
+  void EndSwaPutHold(int64_t) override {}
+  void DestroyFinishedRequest(int64_t) override {}
+  bool IsPrefixCachingEnabled() override { return false; }
+  void AddBatchShared(int64_t, const std::vector<int>&, const size_t, const size_t, std::vector<int64_t>&) override {}
+  void ClearBatchShared() override {}
+};
+
+TEST_F(InferRequestTest, ApplySwaEncoderReplaySetsFaCachedOnFirstPrefill) {
+  auto req = CreateInferRequest({1, 2, 3});
+  req->block_token_num = 256;
+  req->swa_kv_cache_blocks = {10, 20, 30};
+  auto cache = std::make_shared<PersistStubCacheManager>();
+  auto env = Singleton<Environment>::GetInstance();
+  CacheManagerConfig old_cfg;
+  env->GetCacheManagerConfig(old_cfg);
+  CacheManagerConfig cfg = old_cfg;
+  cfg.enable_swa_encoder_replay = true;
+  env->SetCacheManagerConfig(cfg);
+
+  req->ApplySwaEncoderReplayAfterAllocate(cache, /*shared_block_num=*/2, /*is_first_prefill_step=*/true);
+  EXPECT_EQ(req->fa_cached_token_num, 512u);
+  EXPECT_EQ(req->swa_block_persist, (std::vector<uint8_t>{0, 0, 0}));
+  EXPECT_EQ(cache->persist, (std::vector<uint8_t>{0, 0, 0}));
+
+  req->ApplySwaEncoderReplayAfterAllocate(cache, /*shared_block_num=*/2, /*is_first_prefill_step=*/false);
+  EXPECT_EQ(req->fa_cached_token_num, 0u);
+  env->SetCacheManagerConfig(old_cfg);
+}
+
+TEST_F(InferRequestTest, ResetPrefillingTokensClearsFaCached) {
+  auto req = CreateInferRequest({1, 2, 3, 4});
+  req->output_tokens = {1, 2, 3, 4};
+  req->fa_cached_token_num = 256;
+  req->ResetPrefillingTokens();
+  EXPECT_EQ(req->fa_cached_token_num, 0u);
+}
+
+TEST_F(InferRequestTest, SubsequentLaunchClearsFaCached) {
+  auto req = CreateInferRequest({1, 2, 3, 4, 5, 6});
+  req->output_tokens = {1, 2, 3, 4, 5, 6};
+  req->ResetPrefillingTokens();
+  req->fa_cached_token_num = 256;
+  SetupInflightPrefillTask(req, /*prefill_token_num=*/2, /*prefill_start_offset=*/0);
+  EXPECT_EQ(req->fa_cached_token_num, 256u);
+  req->RetireChunkedReqs();
+  SetupInflightPrefillTask(req, /*prefill_token_num=*/2, /*prefill_start_offset=*/2);
+  EXPECT_EQ(req->fa_cached_token_num, 0u);
 }
 
 }  // namespace ksana_llm

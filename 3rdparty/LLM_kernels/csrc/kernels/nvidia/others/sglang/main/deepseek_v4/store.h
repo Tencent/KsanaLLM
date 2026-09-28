@@ -73,6 +73,9 @@ void fused_gather_indexer_cache(void* k_fp8, void* k_scale, const void* cache, c
     case 6:                                                            \
       CUDA_CHECK_LAST_ERROR(func<SCALAR_T, int32_t, 6>(__VA_ARGS__));  \
       break;                                                           \
+    case 7:                                                            \
+      CUDA_CHECK_LAST_ERROR(func<SCALAR_T, int32_t, 7>(__VA_ARGS__));  \
+      break;                                                           \
     case 8:                                                            \
       CUDA_CHECK_LAST_ERROR(func<SCALAR_T, int32_t, 8>(__VA_ARGS__));  \
       break;                                                           \

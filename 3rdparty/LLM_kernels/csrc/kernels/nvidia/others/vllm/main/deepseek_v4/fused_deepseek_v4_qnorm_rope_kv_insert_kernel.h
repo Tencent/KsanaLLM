@@ -43,13 +43,14 @@ namespace nvidia {
  * @param num_heads_q    Number of Q heads (must be <= 64)
  * @param page_stride    Stride in bytes between pages in swa_kv_cache
  * @param page_bits      log2(page_size): 1, 6, or 8
+ * @param q_head_norm    Normalize each 512-dim Q head
  * @param stream         CUDA stream
  */
 template <llm_kernels::utils::KVCacheType KV_DTYPE = llm_kernels::utils::KVCacheType::kFp8DsMla>
 void InvokeFusedQNormRopeKVInsert(const __nv_bfloat16* q_in, const __nv_bfloat16* kv_in, void* q_out,
                                   void* swa_kv_cache, const int64_t* positions, const __nv_bfloat16* cos_sin_cache,
                                   const int32_t* raw_out_loc, float eps, int num_tokens, int num_heads_q,
-                                  int64_t page_stride, int page_bits, cudaStream_t stream);
+                                  int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream);
 
 }  // namespace nvidia
 }  // namespace llm_kernels

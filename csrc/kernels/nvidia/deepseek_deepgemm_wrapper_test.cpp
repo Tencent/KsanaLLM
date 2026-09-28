@@ -153,6 +153,63 @@ TEST_F(DeepSeekDeepGEMMWrapperTest, Fp8MqaLogitsCanCompute) {
   EXPECT_TRUE(has_finite) << "Fp8MqaLogits should produce finite values in valid region";
 }
 
+// Numerical semantics check: kernel must compute sum_h relu(q·k) * weights (relu BEFORE the
+// signed per-head weight, matching the reference indexer), NOT relu(sum_h q·k * weights).
+// A sign/magnitude failure here silently corrupts the sparse-attention top-k selection.
+TEST_F(DeepSeekDeepGEMMWrapperTest, Fp8MqaLogitsMatchesReluThenWeightSemantics) {
+  auto wrapper = DeepSeekDeepGEMMWrapper::GetInstance();
+
+  constexpr int seq_len = 256;
+  constexpr int seq_len_kv = 256;
+  constexpr int num_heads = 32;
+  constexpr int head_dim = 128;
+
+  auto q_bf16 = (torch::randn({seq_len, num_heads, head_dim}) * 0.5).to(torch::kBFloat16).to(device_);
+  auto kv_bf16 = (torch::randn({seq_len_kv, head_dim}) * 0.5).to(torch::kBFloat16).to(device_);
+  // Signed, realistically-scaled weights (weights_proj output * 1/sqrt(hd) * 1/sqrt(heads)).
+  auto weights = (torch::randn({seq_len, num_heads}) * 0.05).to(torch::kFloat32).to(device_);
+
+  auto cu_start = torch::zeros({seq_len}, torch::kInt32).to(device_);
+  auto cu_end = torch::arange(1, seq_len + 1, torch::kInt32).to(device_);  // token t sees [0, t+1)
+
+  auto [kv_fp8, kv_scales] = CastToFp8PerRow(kv_bf16);
+  kv_fp8 = kv_fp8.to(device_);
+  kv_scales = kv_scales.to(device_);
+  auto q_fp8 = q_bf16.to(torch::kFloat8_e4m3fn);  // q kept in fp8 range by the *0.5 scaling
+
+  const int max_seqlen_k = seq_len_kv;
+  const int stride_logits = GetFp8MqaLogitsStrideLogits(max_seqlen_k);
+  const int aligned_seq_len = GetFp8MqaLogitsAlignedSeqLen(seq_len, num_heads);
+  auto logits = torch::full({aligned_seq_len, stride_logits}, NAN, torch::kFloat32).to(device_);
+
+  wrapper->Fp8MqaLogits(q_fp8, {kv_fp8, kv_scales}, weights, cu_start, cu_end, logits, max_seqlen_k,
+                       at::cuda::getCurrentCUDAStream().stream());
+  cudaDeviceSynchronize();
+
+  auto out = logits.narrow(0, 0, seq_len).narrow(1, 0, max_seqlen_k).to(torch::kCPU).to(torch::kFloat32);
+  auto q_cpu = q_bf16.to(torch::kCPU).to(torch::kFloat32);
+  auto kv_cpu = (kv_fp8.to(torch::kFloat32).to(torch::kCPU) * kv_scales.to(torch::kCPU).unsqueeze(-1));
+  auto w_cpu = weights.to(torch::kCPU);
+
+  for (int t : {1, 7, 63, 255}) {
+    for (int g : {0, t / 2, t}) {
+      if (g > t) continue;
+      auto qk = torch::matmul(q_cpu.select(0, t), kv_cpu.select(0, g));  // [h]
+      // reference semantics: relu per head, THEN signed weight, THEN sum
+      auto expect = (torch::relu(qk) * w_cpu.select(0, t)).sum().item<float>();
+      // wrong semantics (relu after weighted sum) for contrast
+      auto wrong = std::max(torch::dot(qk, w_cpu.select(0, t)).item<float>(), 0.0f);
+      auto got = out.select(0, t).select(0, g).item<float>();
+      EXPECT_NEAR(got, expect, 2e-2 + 0.05 * std::abs(expect)) << "t=" << t << " g=" << g;
+      // if the kernel implemented the wrong order, most rows would differ; assert the
+      // contrast exists at least once so this test can actually catch the bug
+      if (t == 255 && g == 128) {
+        EXPECT_NE(wrong, expect);  // sanity: the two semantics differ on this input
+      }
+    }
+  }
+}
+
 TEST_F(DeepSeekDeepGEMMWrapperTest, Fp8MqaLogitsWithContextParallelism) {
   auto wrapper = DeepSeekDeepGEMMWrapper::GetInstance();
 

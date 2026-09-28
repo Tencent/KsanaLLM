@@ -15,7 +15,12 @@ void C4IndexerSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int
   }
 
   // Allocate base tensors with C4 compress ratio (bypasses dsa guard in base Init).
-  IndexerSharedAttentionMeta::InitCore(runtime_config, rank, /*compress_ratio_val=*/4);
+  IndexerSharedAttentionMeta::InitCore(runtime_config, rank, static_cast<int>(kC4Ratio));
+}
+
+void C4IndexerSharedAttentionMeta::ResetCursor() {
+  IndexerSharedAttentionMeta::ResetCursor();
+  dp_context_kv_tokens = 0;
 }
 
 }  // namespace ksana_llm

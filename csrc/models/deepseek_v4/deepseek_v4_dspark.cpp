@@ -36,7 +36,6 @@ DeepSeekV4DSparkLayer::DeepSeekV4DSparkLayer(const int layer_idx, LayerCreationC
   const std::string attn_prefix = fmt::format("model.layers.{}.self_attn", layer_idx);
   wkv_proj_ = std::make_unique<Linear>(attn_prefix + ".wkv.weight", creation_context,
                                        model_creation_config.attn_config.layer_info.quant_backend);
-
   kv_norm_weight_ = creation_context.base_weight->GetModelWeights(attn_prefix + ".kv_norm.weight");
 
   // Inject-KV parameters setup.
@@ -61,9 +60,7 @@ Status DeepSeekV4DSparkLayer::Forward(std::vector<Tensor>& residual_buffer, Forw
                       forwarding_context.GetCurrentRank());
 
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
-  STATUS_CHECK_RETURN(decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context));
-
-  return Status();
+  return decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context);
 }
 
 Status DeepSeekV4DSparkLayer::InjectKVForward(ForwardingContext& forwarding_context) {
@@ -96,10 +93,9 @@ Status DeepSeekV4DSparkLayer::InjectKV(Tensor& kv_buffer, ForwardingContext& for
   // Packed batch is [DP0 | DP1 | ...]; raw_out_loc / positions are this DP only.
   // Slice the same range Dsv4Mqa uses, otherwise DP>0 writes the leading (other-DP) rows.
   const size_t attn_dp_group_id = model_input->attn_dp_group_id_;
-  const size_t dp_token_offset =
-      (attn_dp_group_id < model_input->attn_dp_group_offsets_.size())
-          ? static_cast<size_t>(model_input->attn_dp_group_offsets_[attn_dp_group_id])
-          : 0;
+  const size_t dp_token_offset = (attn_dp_group_id < model_input->attn_dp_group_offsets_.size())
+                                     ? static_cast<size_t>(model_input->attn_dp_group_offsets_[attn_dp_group_id])
+                                     : 0;
   const size_t dp_total_tokens = model_input->dp_context_tokens + model_input->dp_decode_tokens;
   if (dp_total_tokens == 0) {
     return Status();
@@ -117,10 +113,9 @@ Status DeepSeekV4DSparkLayer::InjectKV(Tensor& kv_buffer, ForwardingContext& for
   const int64_t* positions_ptr =
       model_input->shared_attention_meta->GetStandard()->rotary_embedding_pos.GetPtr<int64_t>();
 
-  STATUS_CHECK_RETURN(dspark_layer_->ForwardInjectKV(
-      kv_local.GetPtr<void>(), kv_norm_weight_.GetPtr<void>(), kcache_ptr, positions_ptr, cos_sin_cache_ptr_,
-      raw_out_loc_ptr, layernorm_eps_, dp_total_tokens, swa_block_size, page_bits_, kv_cache_dtype_));
-  return Status();
+  return dspark_layer_->ForwardInjectKV(kv_local.GetPtr<void>(), kv_norm_weight_.GetPtr<void>(), kcache_ptr,
+                                        positions_ptr, cos_sin_cache_ptr_, raw_out_loc_ptr, layernorm_eps_,
+                                        dp_total_tokens, swa_block_size, page_bits_, kv_cache_dtype_);
 }
 
 }  // namespace ksana_llm

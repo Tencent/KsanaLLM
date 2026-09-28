@@ -367,6 +367,7 @@ static Status SerializeInferRequests(
 
     // kv_cached_token_num
     SerializePod<int>(snap ? snap->kv_cached_token_num : req->kv_cached_token_num, ptr, offset);
+    SerializePod<size_t>(snap ? snap->fa_cached_token_num : req->fa_cached_token_num, ptr, offset);
     // kv_from_remote (pd_v2). Mirrors the patch path; see SerializeInferRequestPatches.
     // Without this, the FIRST-time send of a PD request lands on the
     // Executor with kv_from_remote=false, which routes ForwardRequest::GetType
@@ -574,6 +575,7 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
 
     // kv_cached_token_num
     req->kv_cached_token_num = DeserializePod<int>(ptr, offset);
+    req->fa_cached_token_num = DeserializePod<size_t>(ptr, offset);
 
     // kv_from_remote (pd_v2). See SerializeInferRequests for rationale.
     req->kv_from_remote = DeserializePod<bool>(ptr, offset);
@@ -682,6 +684,7 @@ static Status SerializeInferRequestPatches(const std::vector<std::shared_ptr<Inf
 
     // kv_cached_token_num
     SerializePod<size_t>(req->kv_cached_token_num, ptr, offset);
+    SerializePod<size_t>(req->fa_cached_token_num, ptr, offset);
 
     // kv_from_remote (pd_v2)
     SerializePod<bool>(req->kv_from_remote, ptr, offset);
@@ -744,6 +747,7 @@ static Status DeserializeInferRequestPatches(std::vector<std::shared_ptr<InferRe
 
     // kv_cached_token_num
     req_patch->kv_cached_token_num = DeserializePod<size_t>(ptr, offset);
+    req_patch->fa_cached_token_num = DeserializePod<size_t>(ptr, offset);
 
     // kv_from_remote (pd_v2)
     req_patch->kv_from_remote = DeserializePod<bool>(ptr, offset);
@@ -863,6 +867,7 @@ Status ScheduleOutputParser::SnapshotTransferState(ScheduleOutput* schedule_outp
         kv_cached_token_num = snap.kv_cached_token_num;
         patch_req->infer_stage = snap.infer_stage;
         patch_req->kv_cached_token_num = snap.kv_cached_token_num;
+        patch_req->fa_cached_token_num = snap.fa_cached_token_num;
         patch_req->forwarding_tokens_draft_num = snap.forwarding_tokens_draft_num;
         patch_req->sampling_token_num = snap.sampling_token_num;
         patch_req->delta_kv_cache_blocks = snap.kv_cache_blocks;
@@ -874,6 +879,7 @@ Status ScheduleOutputParser::SnapshotTransferState(ScheduleOutput* schedule_outp
         patch_req->is_last_prefill_step = snap.is_last_prefill_step;
       } else {
         patch_req->kv_cached_token_num = req->kv_cached_token_num;
+        patch_req->fa_cached_token_num = req->fa_cached_token_num;
         patch_req->forwarding_tokens_draft_num = req->forwarding_tokens_draft_num;
         patch_req->sampling_token_num = req->sampling_token_num;
         patch_req->delta_kv_cache_blocks = req->kv_cache_blocks;

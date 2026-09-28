@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "cache_manager/cache_layout/cache_layout_factory.h"
+#include "cache_manager/cache_layout/deepseek_v41_cache_layout.h"
 #include "cache_manager/cache_layout/deepseek_v4_cache_layout.h"
 #include "cache_manager/cache_layout/dsa_cache_layout.h"
 #include "cache_manager/cache_layout/eagle3_cache_layout.h"
@@ -21,6 +22,7 @@
 #include "device/device_types.h"
 #include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/deepseek_v4/deepseek_v4_config.h"
+#include "models/deepseek_v41/deepseek_v41_config.h"
 #include "models/llama/llama_model_config.h"
 
 namespace ksana_llm {
@@ -126,6 +128,31 @@ static std::shared_ptr<DeepSeekV4Config> MakeDsv4ModelConfig(uint32_t num_layer,
   cfg->mla_config.qk_rope_head_dim = qk_rope_head_dim;
   cfg->dsa_config.index_head_dim = index_head_dim;
   cfg->dsv4_attn_config.compress_ratios = compress_ratios;
+  return cfg;
+}
+
+// Build a minimal DeepSeekV4.1 config on top of the V4 fields.
+// kv_source_layers / index_source_layers: global layer ids registered in dsv41_attn.
+static std::shared_ptr<DeepSeekV41Config> MakeDsv41ModelConfig(
+    uint32_t num_layer, const std::vector<uint32_t>& compress_ratios, const std::vector<uint32_t>& kv_source_layers,
+    const std::vector<uint32_t>& index_source_layers, uint32_t kv_lora_rank = 512, uint32_t qk_rope_head_dim = 64,
+    uint32_t index_head_dim = 256) {
+  auto cfg = std::make_shared<DeepSeekV41Config>();
+  cfg->num_layer = num_layer;
+  cfg->weight_data_type = TYPE_FP16;
+  cfg->size_per_head = kv_lora_rank + qk_rope_head_dim;
+  cfg->mla = &cfg->mla_config;
+  cfg->dsa = &cfg->dsa_config;
+  cfg->mla_config.kv_lora_rank = kv_lora_rank;
+  cfg->mla_config.qk_rope_head_dim = qk_rope_head_dim;
+  cfg->dsa_config.index_head_dim = index_head_dim;
+  cfg->dsv4_attn = &cfg->dsv4_attn_config;
+  cfg->dsv4_attn_config.compress_ratios = compress_ratios;
+  cfg->dsv41_attn = &cfg->dsv41_attn_config;
+  cfg->dsv41_attn_config.kv_source_layer_ids =
+      std::unordered_set<uint32_t>(kv_source_layers.begin(), kv_source_layers.end());
+  cfg->dsv41_attn_config.index_source_layer_ids =
+      std::unordered_set<uint32_t>(index_source_layers.begin(), index_source_layers.end());
   return cfg;
 }
 
@@ -939,6 +966,15 @@ TEST_F(DeepSeekV4CompressorStateLayoutTest, MtpLayersBeyondMainLayersAreInactive
   EXPECT_EQ(layout_no_mtp.GetBlockCacheSize(), layout_with_mtp.GetBlockCacheSize());
 }
 
+// ComputeC4SlotNum / ComputeC128SlotNum: the test env doesn't enable spec
+// decode (GetDecodeTokenNumThreshold() defaults to 1), so both must return
+// their non-spec base values.
+TEST(DeepSeekV4CompressorSlotNumTest, NonSpecDecodeReturnsBaseValues) {
+  EXPECT_EQ(GetDecodeTokenNumThreshold(), 1u);
+  EXPECT_EQ(ComputeC4SlotNum(), 2u);
+  EXPECT_EQ(ComputeC128SlotNum(), 1u);
+}
+
 // ============================================================
 // DeepSeekV4CompressorStateLayout (indexer mode) tests
 // ============================================================
@@ -1107,6 +1143,496 @@ TEST_F(DeepSeekV4CompressorIndexerStateLayoutTest, MtpLayersBeyondMainLayersAreI
 }
 
 // ============================================================
+// DeepSeekV41CompressorStateLayout tests
+// ============================================================
+
+class DeepSeekV41CompressorStateLayoutTest : public ::testing::Test {};
+
+TEST_F(DeepSeekV41CompressorStateLayoutTest, OnlyRatio2LayersAreActive) {
+  // Ring row (c2.cu): | kv (head_dim) | score (head_dim) | in the state dtype.
+  // The layout covers ONE ring row; head_dim = 576; BF16 state.
+  const uint32_t num_layer = 4;
+  std::vector<uint32_t> ratios = {1u, 2u, 0u, 2u};
+
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, ratios, /*kv_source=*/{1u, 3u}, {});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
+
+  DeepSeekV41CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  const size_t head_dim = 576;
+  const size_t per_layer = 2 * head_dim * GetTypeSize(TYPE_BF16);
+  EXPECT_EQ(layout.GetBlockCacheSize(), 2u * per_layer);
+
+  // Layers 1 and 3 (ratio 2) are active; layer 1 at base, layer 3 after layer 1's segment.
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(1, "attention").k_offset, 0u);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(3, "attention").k_offset, per_layer);
+  // Inactive layers (ratio 1 C1 / ratio 0) get the 0 placeholder.
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(0, "attention").k_offset, 0u);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(2, "attention").k_offset, 0u);
+}
+
+TEST_F(DeepSeekV41CompressorStateLayoutTest, RingWidthIsTwoWithoutSpeculation) {
+  // The ring width (slot_num) is derived from the decode token threshold by
+  // ComputeC2RingSize; the layout itself is ring-width agnostic. The test env
+  // has no MTP config, so the threshold is 1 and the ring is 2.
+  EXPECT_EQ(ComputeC2RingSize(), 2u);
+}
+
+TEST_F(DeepSeekV41CompressorStateLayoutTest, BlockSizeScalesWithStateDtype) {
+  // One ring row is | kv (head_dim) | score (head_dim) | in the compressor
+  // state dtype, so the block size scales with sizeof(state_dtype).
+  const uint32_t num_layer = 2;
+  std::vector<uint32_t> ratios = {2u, 2u};
+
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, ratios, /*kv_source=*/{0u, 1u}, {});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
+
+  DeepSeekV41CompressorStateLayout layout_bf16(*model_cfg, pipeline_cfg, runtime_cfg);
+  const size_t head_dim = 576;
+  EXPECT_EQ(layout_bf16.GetBlockCacheSize(), 2 * head_dim * GetTypeSize(TYPE_BF16) * num_layer);
+
+  runtime_cfg.compressor_config.state_dtype = TYPE_FP32;
+  DeepSeekV41CompressorStateLayout layout_fp32(*model_cfg, pipeline_cfg, runtime_cfg);
+  EXPECT_EQ(layout_fp32.GetBlockCacheSize(), 2 * head_dim * GetTypeSize(TYPE_FP32) * num_layer);
+}
+
+TEST_F(DeepSeekV41CompressorStateLayoutTest, AllInactiveLayersGivesZeroBlockSize) {
+  // No ratio-2 layer: no layer owns ring state, block size must be 0.
+  const uint32_t num_layer = 4;
+  std::vector<uint32_t> ratios = {1u, 1u, 0u, 0u};
+
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, ratios, /*kv_source=*/{0u, 1u}, {});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
+
+  DeepSeekV41CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+  EXPECT_EQ(layout.GetBlockCacheSize(), 0u);
+}
+
+TEST_F(DeepSeekV41CompressorStateLayoutTest, KvShareSameOffsetAndActiveTypes) {
+  const uint32_t num_layer = 2;
+  std::vector<uint32_t> ratios = {2u, 2u};
+
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, ratios, /*kv_source=*/{0u, 1u}, {});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
+
+  DeepSeekV41CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  // MLA property: K and V share the same offset.
+  for (uint32_t layer = 0; layer < num_layer; ++layer) {
+    auto offsets = layout.GetKvCacheLayerOffsets(layer, "attention");
+    EXPECT_EQ(offsets.k_offset, offsets.v_offset);
+  }
+
+  auto types = layout.GetActiveKvCacheTypes();
+  ASSERT_EQ(types.size(), 1u);
+  EXPECT_EQ(types[0], "attention");
+}
+
+TEST_F(DeepSeekV41CompressorStateLayoutTest, OutOfRangeLayerIndexThrows) {
+  const uint32_t num_layer = 2;
+  std::vector<uint32_t> ratios = {2u, 2u};
+
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, ratios, /*kv_source=*/{0u}, {});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
+
+  DeepSeekV41CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+  EXPECT_THROW(layout.GetKvCacheLayerOffsets(num_layer, "attention"), std::runtime_error);
+  EXPECT_THROW(layout.GetKvCacheLayerOffsets(-1, "attention"), std::runtime_error);
+}
+
+TEST_F(DeepSeekV41CompressorStateLayoutTest, MtpRatio2LayersContribute) {
+  // A ratio-2 MTP layer appended after the main layers also owns ring state.
+  const uint32_t num_layer = 4;
+  const uint32_t nextn_layers = 1;
+  std::vector<uint32_t> ratios = {2u, 1u, 2u, 0u, 2u};  // last entry covers the MTP layer
+
+  // kv_source covers exactly the ratio-2 layers (main 0, 2 and MTP 4);
+  // num_layer stays at 4 so the pipeline MTP detection still applies.
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, ratios, /*kv_source=*/{0u, 2u, 4u}, {});
+  model_cfg->num_nextn_predict_layers = nextn_layers;
+
+  auto pipeline_no_mtp = MakePipelineConfig(num_layer);
+  auto pipeline_with_mtp = MakePipelineConfigWithMtp(num_layer, nextn_layers);
+  auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
+
+  DeepSeekV41CompressorStateLayout layout_no_mtp(*model_cfg, pipeline_no_mtp, runtime_cfg);
+  DeepSeekV41CompressorStateLayout layout_with_mtp(*model_cfg, pipeline_with_mtp, runtime_cfg);
+
+  // Without MTP: layers 0 and 2 active. With MTP: + 1 ratio-2 MTP layer.
+  const size_t per_layer = 2 * 576 * GetTypeSize(TYPE_BF16);
+  EXPECT_EQ(layout_no_mtp.GetBlockCacheSize(), 2u * per_layer);
+  EXPECT_EQ(layout_with_mtp.GetBlockCacheSize(), 3u * per_layer);
+}
+
+TEST_F(DeepSeekV41CompressorStateLayoutTest, NonKvSourceRatio2LayersAreInactive) {
+  // Only kv-source ratio-2 layers own ring state (CompressorV41 is created on
+  // kv-source layers only); non-kv-source ratio-2 layers take no space.
+  const uint32_t num_layer = 4;
+  std::vector<uint32_t> ratios = {2u, 2u, 1u, 2u};
+
+  // Only layer 1 is kv-source among the ratio-2 layers {0, 1, 3}.
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, ratios, /*kv_source=*/{1u}, /*index_source=*/{0u});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
+
+  DeepSeekV41CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  const size_t head_dim = 576;
+  const size_t per_layer = 2 * head_dim * GetTypeSize(TYPE_BF16);
+  EXPECT_EQ(layout.GetBlockCacheSize(), per_layer);
+
+  // The kv-source ratio-2 layer owns the only ring row.
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(1, "attention").k_offset, 0u);
+  // Non-kv-source ratio-2 layers get the 0 placeholder.
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(0, "attention").k_offset, 0u);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(3, "attention").k_offset, 0u);
+  // Ratio-1 layer: inactive either way.
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(2, "attention").k_offset, 0u);
+}
+
+// ============================================================
+// DeepSeekV41CacheLayout tests
+// ============================================================
+
+class DeepSeekV41CacheLayoutTest : public ::testing::Test {};
+
+TEST_F(DeepSeekV41CacheLayoutTest, SourceLayerAllocatesIndexerAndAttention) {
+  // A kv-source ratio-1 layer allocates [indexer | attention],
+  // both sized for block_token_num (uncompressed) entries.
+  const uint32_t num_layer = 1;
+  const size_t block_token_num = 64;
+  const uint32_t kv_lora_rank = 512;
+  const uint32_t qk_rope_head_dim = 64;
+  const uint32_t index_head_dim = 256;
+  constexpr size_t QUANT_BLOCK_SIZE = 128;
+
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, {1u}, /*kv_source=*/{0u}, /*index_source=*/{0u}, kv_lora_rank,
+                                        qk_rope_head_dim, index_head_dim);
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
+
+  DeepSeekV41CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  const size_t indexer_key_bytes = index_head_dim * GetTypeSize(TYPE_FP8_E4M3) * block_token_num;
+  const size_t indexer_value_bytes = index_head_dim / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32) * block_token_num;
+  const size_t indexer_size = indexer_key_bytes + indexer_value_bytes;
+  const size_t attn_size = (kv_lora_rank + qk_rope_head_dim) * GetTypeSize(TYPE_FP16) * block_token_num;
+
+  EXPECT_EQ(layout.GetBlockCacheSize(), indexer_size + attn_size);
+
+  auto idx = layout.GetKvCacheLayerOffsets(0, "indexer");
+  auto attn = layout.GetKvCacheLayerOffsets(0, "attention");
+  EXPECT_EQ(idx.k_offset, 0u);
+  EXPECT_EQ(idx.v_offset, indexer_key_bytes);
+  EXPECT_EQ(attn.k_offset, indexer_size);
+  EXPECT_EQ(attn.v_offset, attn.k_offset);
+}
+
+TEST_F(DeepSeekV41CacheLayoutTest, Ratio2SourceLayerSizesAreHalved) {
+  // A ratio-2 source layer holds block_token_num / 2 entries per region.
+  const uint32_t num_layer = 1;
+  const size_t block_token_num = 64;
+
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, {2u}, {0u}, {0u});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
+
+  DeepSeekV41CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  const size_t compressed = block_token_num / 2;
+  const size_t indexer_size = (256 * GetTypeSize(TYPE_FP8_E4M3) + 256 / 128 * GetTypeSize(TYPE_FP32)) * compressed;
+  const size_t attn_size = 576 * GetTypeSize(TYPE_FP16) * compressed;
+
+  EXPECT_EQ(layout.GetBlockCacheSize(), indexer_size + attn_size);
+}
+
+TEST_F(DeepSeekV41CacheLayoutTest, NonSourceLayersReuseSourceLayerRegions) {
+  // Only kv-source layers store cache; all other layers reuse the previous
+  // layer's offsets. index-source alone does not allocate anything.
+  // L0 (ratio 1, kv-source) owns [indexer | attention].
+  // L1 (ratio 1, non-source) reuses L0's regions (offsets alias, size 0).
+  // L2 (ratio 2, kv-source) owns fresh half-size [indexer | attention] regions.
+  // L3 (ratio 1, index-source only, non-kv-source) reuses L2's regions.
+  const uint32_t num_layer = 4;
+  const size_t block_token_num = 64;
+  const size_t size_per_head = 576;
+  constexpr size_t QUANT_BLOCK_SIZE = 128;
+  const size_t index_head_dim = 256;
+
+  std::vector<uint32_t> ratios = {1u, 1u, 2u, 1u};
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, ratios, /*kv_source=*/{0u, 2u}, /*index_source=*/{0u, 3u});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
+
+  DeepSeekV41CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  // L0 region sizes (ratio 1: full block).
+  const size_t indexer_key_bytes = index_head_dim * GetTypeSize(TYPE_FP8_E4M3) * block_token_num;
+  const size_t indexer_size =
+      (index_head_dim * GetTypeSize(TYPE_FP8_E4M3) + index_head_dim / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32)) *
+      block_token_num;
+  const size_t attn_full = size_per_head * GetTypeSize(TYPE_FP16) * block_token_num;
+  const size_t layer0_size = indexer_size + attn_full;
+  // L2 region sizes (ratio 2: half block).
+  const size_t indexer_key_bytes_half = index_head_dim * GetTypeSize(TYPE_FP8_E4M3) * (block_token_num / 2);
+  const size_t indexer_size_half =
+      (index_head_dim * GetTypeSize(TYPE_FP8_E4M3) + index_head_dim / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32)) *
+      (block_token_num / 2);
+  const size_t attn_half = size_per_head * GetTypeSize(TYPE_FP16) * (block_token_num / 2);
+  const size_t layer2_size = indexer_size_half + attn_half;
+
+  EXPECT_EQ(layout.GetBlockCacheSize(), layer0_size + layer2_size);
+
+  // L0: kv-source, owns both regions.
+  {
+    auto idx = layout.GetKvCacheLayerOffsets(0, "indexer");
+    auto attn = layout.GetKvCacheLayerOffsets(0, "attention");
+    EXPECT_EQ(idx.k_offset, 0u);
+    EXPECT_EQ(idx.v_offset, indexer_key_bytes);
+    EXPECT_EQ(attn.k_offset, indexer_size);
+    EXPECT_EQ(attn.v_offset, attn.k_offset);
+  }
+  // L1: non-source, aliases L0's offsets.
+  {
+    auto idx = layout.GetKvCacheLayerOffsets(1, "indexer");
+    auto attn = layout.GetKvCacheLayerOffsets(1, "attention");
+    EXPECT_EQ(idx.k_offset, 0u);
+    EXPECT_EQ(idx.v_offset, indexer_key_bytes);
+    EXPECT_EQ(attn.k_offset, indexer_size);
+    EXPECT_EQ(attn.v_offset, attn.k_offset);
+  }
+  // L2: kv-source, owns fresh indexer+attention regions at its base.
+  {
+    auto idx = layout.GetKvCacheLayerOffsets(2, "indexer");
+    auto attn = layout.GetKvCacheLayerOffsets(2, "attention");
+    EXPECT_EQ(idx.k_offset, layer0_size);
+    EXPECT_EQ(idx.v_offset, layer0_size + indexer_key_bytes_half);
+    EXPECT_EQ(attn.k_offset, layer0_size + indexer_size_half);
+    EXPECT_EQ(attn.v_offset, attn.k_offset);
+  }
+  // L3: index-source only (non-kv-source), aliases L2's offsets.
+  {
+    auto idx = layout.GetKvCacheLayerOffsets(3, "indexer");
+    auto attn = layout.GetKvCacheLayerOffsets(3, "attention");
+    EXPECT_EQ(idx.k_offset, layer0_size);
+    EXPECT_EQ(idx.v_offset, layer0_size + indexer_key_bytes_half);
+    EXPECT_EQ(attn.k_offset, layer0_size + indexer_size_half);
+    EXPECT_EQ(attn.v_offset, attn.k_offset);
+  }
+}
+
+TEST_F(DeepSeekV41CacheLayoutTest, NextnRatioZeroLayerOffsetsPointToBase) {
+  // MTP (ratio 0) layers take no main-KV footprint; their offsets point to the
+  // layer base (V4 convention; these layers only access the SWA pool).
+  const uint32_t num_layer = 1;
+  const uint32_t nextn_layers = 1;
+  const size_t block_token_num = 64;
+
+  // ratios: 1 main layer + 1 ratio-0 MTP layer.
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, {1u, 0u}, {0u}, {0u});
+  model_cfg->num_nextn_predict_layers = nextn_layers;
+  auto pipeline_cfg = MakePipelineConfigWithMtp(num_layer, nextn_layers);
+  auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
+
+  DeepSeekV41CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  const size_t indexer_size = (256 * GetTypeSize(TYPE_FP8_E4M3) + 256 / 128 * GetTypeSize(TYPE_FP32)) * block_token_num;
+  const size_t layer0_size = indexer_size + 576 * GetTypeSize(TYPE_FP16) * block_token_num;
+
+  // Only the main layer allocates; the MTP layer adds nothing.
+  EXPECT_EQ(layout.GetBlockCacheSize(), layer0_size);
+
+  auto idx = layout.GetKvCacheLayerOffsets(1, "indexer");
+  auto attn = layout.GetKvCacheLayerOffsets(1, "attention");
+  EXPECT_EQ(idx.k_offset, layer0_size);
+  EXPECT_EQ(idx.v_offset, layer0_size);
+  EXPECT_EQ(attn.k_offset, layer0_size);
+  EXPECT_EQ(attn.v_offset, layer0_size);
+}
+
+TEST_F(DeepSeekV41CacheLayoutTest, GetActiveKvCacheTypesReturnsIndexerAndAttention) {
+  const uint32_t num_layer = 2;
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, {1u, 1u}, {0u}, {0u});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(64, TYPE_FP16);
+
+  DeepSeekV41CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  auto types = layout.GetActiveKvCacheTypes();
+  ASSERT_EQ(types.size(), 2u);
+  EXPECT_EQ(types[0], "indexer");
+  EXPECT_EQ(types[1], "attention");
+}
+
+TEST_F(DeepSeekV41CacheLayoutTest, InvalidLayerIndexThrows) {
+  const uint32_t num_layer = 2;
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, {1u, 1u}, {0u}, {0u});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(64, TYPE_FP16);
+
+  DeepSeekV41CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  EXPECT_THROW(layout.GetKvCacheLayerOffsets(static_cast<int32_t>(num_layer), "attention"), std::runtime_error);
+  EXPECT_THROW(layout.GetKvCacheLayerOffsets(-1, "indexer"), std::runtime_error);
+}
+
+TEST_F(DeepSeekV41CacheLayoutTest, InvalidKvCacheTypeThrows) {
+  // Only "indexer" and "attention" are valid kv_cache_types for the main kv-cache layout.
+  const uint32_t num_layer = 2;
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, {1u, 1u}, {0u}, {0u});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(64, TYPE_FP16);
+
+  DeepSeekV41CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  EXPECT_THROW(layout.GetKvCacheLayerOffsets(0, "swa"), std::runtime_error);
+  EXPECT_THROW(layout.GetKvCacheLayerOffsets(0, "tail_attn"), std::runtime_error);
+  EXPECT_THROW(layout.GetKvCacheLayerOffsets(0, "tail_indexer"), std::runtime_error);
+  EXPECT_THROW(layout.GetKvCacheLayerOffsets(0, "unknown"), std::runtime_error);
+}
+
+// ============================================================
+// DeepSeekV41SwaCacheLayout tests
+// ============================================================
+
+class DeepSeekV41SwaCacheLayoutTest : public ::testing::Test {};
+
+TEST_F(DeepSeekV41SwaCacheLayoutTest, BlockCacheSizeIsUniformPerLayer) {
+  // Every layer — source or not, MTP included — holds one full-size MLA swa
+  // region; the block size is simply swa_size * layer_num.
+  const uint32_t num_layer = 4;
+  const size_t block_token_num = 64;
+
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, {1u, 2u, 0u, 1u}, {0u}, {0u});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
+
+  DeepSeekV41SwaCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  const size_t per_layer = 576 * GetTypeSize(TYPE_FP16) * block_token_num;
+  EXPECT_EQ(layout.GetBlockCacheSize(), per_layer * num_layer);
+}
+
+TEST_F(DeepSeekV41SwaCacheLayoutTest, PerLayerOffsetsWithMtp) {
+  // MTP layers get a swa region too (uniform stride addressing).
+  const uint32_t num_layer = 2;
+  const uint32_t nextn_layers = 1;
+  const size_t block_token_num = 64;
+
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, {1u, 2u, 0u}, {0u}, {0u});
+  model_cfg->num_nextn_predict_layers = nextn_layers;
+  auto pipeline_cfg = MakePipelineConfigWithMtp(num_layer, nextn_layers);
+  auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
+
+  DeepSeekV41SwaCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  const size_t per_layer = 576 * GetTypeSize(TYPE_FP16) * block_token_num;
+  EXPECT_EQ(layout.GetBlockCacheSize(), per_layer * (num_layer + nextn_layers));
+
+  for (uint32_t layer = 0; layer < num_layer + nextn_layers; ++layer) {
+    auto swa = layout.GetKvCacheLayerOffsets(layer, "swa");
+    EXPECT_EQ(swa.k_offset, per_layer * layer);
+    EXPECT_EQ(swa.v_offset, per_layer * layer);  // MLA: K/V share offset
+  }
+}
+
+TEST_F(DeepSeekV41SwaCacheLayoutTest, TailAndInvalidTypesThrow) {
+  // V4.1 has no tail regions; only "swa" is a valid kv_cache_type.
+  const uint32_t num_layer = 2;
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, {1u, 1u}, {0u}, {0u});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(64, TYPE_FP16);
+
+  DeepSeekV41SwaCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  EXPECT_THROW(layout.GetKvCacheLayerOffsets(0, "tail_attn"), std::runtime_error);
+  EXPECT_THROW(layout.GetKvCacheLayerOffsets(0, "tail_indexer"), std::runtime_error);
+  EXPECT_THROW(layout.GetKvCacheLayerOffsets(0, "attention"), std::runtime_error);
+  EXPECT_THROW(layout.GetKvCacheLayerOffsets(static_cast<int32_t>(num_layer), "swa"), std::runtime_error);
+  EXPECT_THROW(layout.GetKvCacheLayerOffsets(-1, "swa"), std::runtime_error);
+}
+
+TEST_F(DeepSeekV41SwaCacheLayoutTest, GetActiveKvCacheTypesIsEmpty) {
+  // The SWA pool does not participate in PrepareKVCacheBlocks.
+  const uint32_t num_layer = 2;
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, {1u, 1u}, {0u}, {0u});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(64, TYPE_FP16);
+
+  DeepSeekV41SwaCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+  EXPECT_TRUE(layout.GetActiveKvCacheTypes().empty());
+}
+
+// ============================================================
+// DeepSeekV41ModelCacheLayout tests
+// ============================================================
+
+class DeepSeekV41ModelCacheLayoutTest : public ::testing::Test {};
+
+TEST_F(DeepSeekV41ModelCacheLayoutTest, RegistersC2StateKvCacheAndSwaLayouts) {
+  // The V41 model layout registers "kv-cache", "SWA-cache" and "C2-state".
+  const uint32_t num_layer = 4;
+  std::vector<uint32_t> ratios = {1u, 2u, 2u, 0u};
+
+  // kv-source includes both ratio-2 layers so they own C2 ring state.
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, ratios, /*kv_source=*/{0u, 1u, 2u}, /*index_source=*/{0u});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
+
+  DeepSeekV41ModelCacheLayout model_layout;
+  model_layout.Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  EXPECT_TRUE(model_layout.IsBlockCacheTypeExist("C2-state"));
+  EXPECT_TRUE(model_layout.IsBlockCacheTypeExist("kv-cache"));
+  EXPECT_TRUE(model_layout.IsBlockCacheTypeExist("SWA-cache"));
+  // 2 ratio-2 layers * 2 * head_dim(576) * sizeof(bf16) per ring row.
+  EXPECT_EQ(model_layout.GetBlockCacheLayout("C2-state")->GetBlockCacheSize(), 2u * 2 * 576 * GetTypeSize(TYPE_BF16));
+
+  auto types = model_layout.GetBlockCacheLayout("kv-cache")->GetActiveKvCacheTypes();
+  ASSERT_EQ(types.size(), 2u);
+  EXPECT_EQ(types[0], "indexer");
+  EXPECT_EQ(types[1], "attention");
+}
+
+TEST_F(DeepSeekV41ModelCacheLayoutTest, SwaCacheLayoutUniformPerLayer) {
+  // The SWA pool is V4.1-specific: every layer (source or not, MTP included)
+  // gets a uniform full-size MLA swa region; there are no tail regions.
+  const uint32_t num_layer = 3;
+  std::vector<uint32_t> ratios = {1u, 2u, 0u};
+
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, ratios, /*kv_source=*/{0u}, /*index_source=*/{0u});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(64, TYPE_FP16);
+
+  DeepSeekV41ModelCacheLayout model_layout;
+  model_layout.Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  auto swa_layout = model_layout.GetBlockCacheLayout("SWA-cache");
+  ASSERT_NE(swa_layout, nullptr);
+
+  const size_t per_layer = 576 * GetTypeSize(TYPE_FP16) * 64;
+  EXPECT_EQ(swa_layout->GetBlockCacheSize(), per_layer * num_layer);
+
+  for (uint32_t layer = 0; layer < num_layer; ++layer) {
+    auto swa = swa_layout->GetKvCacheLayerOffsets(layer, "swa");
+    EXPECT_EQ(swa.k_offset, per_layer * layer);
+    EXPECT_EQ(swa.v_offset, per_layer * layer);  // MLA: K/V share offset
+  }
+
+  // V4.1 has no tail regions; those queries must throw.
+  EXPECT_THROW(swa_layout->GetKvCacheLayerOffsets(0, "tail_attn"), std::runtime_error);
+  EXPECT_THROW(swa_layout->GetKvCacheLayerOffsets(0, "tail_indexer"), std::runtime_error);
+
+  // The SWA pool does not participate in PrepareKVCacheBlocks.
+  EXPECT_TRUE(swa_layout->GetActiveKvCacheTypes().empty());
+}
+
+// ============================================================
 // CacheLayoutFactory tests
 // ============================================================
 
@@ -1235,9 +1761,7 @@ TEST_F(CacheLayoutFactoryTest, MhaModelConfigCreatesMhaLayout) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMhaRuntimeConfig(16);
 
-  auto model_layout =
-      CacheLayoutFactory::CreateModelCacheLayout(model_cfg->dsv4_attn != nullptr, model_cfg->dsa != nullptr,
-                                                 model_cfg->use_linear_attn, model_cfg->mla != nullptr);
+  auto model_layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg);
   model_layout->Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
   auto layout = model_layout->GetBlockCacheLayout("kv-cache");
   ASSERT_NE(layout, nullptr);
@@ -1256,9 +1780,7 @@ TEST_F(CacheLayoutFactoryTest, MlaModelConfigCreatesMlaLayout) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  auto model_layout =
-      CacheLayoutFactory::CreateModelCacheLayout(model_cfg->dsv4_attn != nullptr, model_cfg->dsa != nullptr,
-                                                 model_cfg->use_linear_attn, model_cfg->mla != nullptr);
+  auto model_layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg);
   model_layout->Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
   auto layout = model_layout->GetBlockCacheLayout("kv-cache");
   ASSERT_NE(layout, nullptr);
@@ -1279,9 +1801,7 @@ TEST_F(CacheLayoutFactoryTest, DsaModelConfigCreatesDsaLayout) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  auto model_layout =
-      CacheLayoutFactory::CreateModelCacheLayout(model_cfg->dsv4_attn != nullptr, model_cfg->dsa != nullptr,
-                                                 model_cfg->use_linear_attn, model_cfg->mla != nullptr);
+  auto model_layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg);
   model_layout->Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
   auto layout = model_layout->GetBlockCacheLayout("kv-cache");
   ASSERT_NE(layout, nullptr);
@@ -1299,9 +1819,7 @@ TEST_F(CacheLayoutFactoryTest, Dsv4ModelConfigCreatesDsv4Layout) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(128, TYPE_FP16);
 
-  auto model_layout =
-      CacheLayoutFactory::CreateModelCacheLayout(model_cfg->dsv4_attn != nullptr, model_cfg->dsa != nullptr,
-                                                 model_cfg->use_linear_attn, model_cfg->mla != nullptr);
+  auto model_layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg);
   model_layout->Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
   auto layout = model_layout->GetBlockCacheLayout("kv-cache");
   ASSERT_NE(layout, nullptr);
@@ -1310,6 +1828,29 @@ TEST_F(CacheLayoutFactoryTest, Dsv4ModelConfigCreatesDsv4Layout) {
   ASSERT_EQ(types.size(), 2u);
   EXPECT_EQ(types[0], "indexer");
   EXPECT_EQ(types[1], "attention");
+}
+
+TEST_F(CacheLayoutFactoryTest, Dsv41ModelConfigCreatesDsv41Layout) {
+  const uint32_t num_layer = 4;
+  std::vector<uint32_t> ratios = {1u, 1u, 2u, 1u};
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, ratios, /*kv_source=*/{0u}, /*index_source=*/{0u});
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(64, TYPE_FP16);
+
+  // The config-based overload must prefer the V4.1 layout when dsv41_attn is
+  // set, even though dsv4_attn is also non-null.
+  auto model_layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg);
+  EXPECT_NE(std::dynamic_pointer_cast<DeepSeekV41ModelCacheLayout>(model_layout), nullptr);
+  model_layout->Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
+  auto layout = model_layout->GetBlockCacheLayout("kv-cache");
+  ASSERT_NE(layout, nullptr);
+  EXPECT_TRUE(model_layout->IsBlockCacheTypeExist("SWA-cache"));
+
+  auto types = layout->GetActiveKvCacheTypes();
+  ASSERT_EQ(types.size(), 2u);
+  EXPECT_EQ(types[0], "indexer");
+  EXPECT_EQ(types[1], "attention");
+  EXPECT_GT(layout->GetBlockCacheSize(), 0u);
 }
 
 TEST_F(CacheLayoutFactoryTest, DefaultConstructorLayoutThrowsOnVirtualMethods) {

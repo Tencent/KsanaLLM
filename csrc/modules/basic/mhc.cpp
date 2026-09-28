@@ -49,19 +49,21 @@ Status Mhc::CreateBuffers(BufferManager* buffer_mgr, const MhcConfig& mhc_config
       buffer_mgr->CreateBufferTensor("mhc_buffers.h_post_buffer", {max_token_num, mhc_config.hc_mult}, TYPE_FP32);
   mhc_buffers.h_res_buffer = buffer_mgr->CreateBufferTensor(
       "mhc_buffers.h_res_buffer", {max_token_num, mhc_config.hc_mult * mhc_config.hc_mult}, TYPE_FP32);
-  mhc_buffers.h_pre_buffer =
-      buffer_mgr->CreateBufferTensor("mhc_buffers.h_pre_buffer", {max_token_num, mhc_config.hc_mult}, TYPE_FP32);
-  mhc_buffers.h_pre_identity_buffer = buffer_mgr->CreateBufferTensor("mhc_buffers.h_pre_identity_buffer",
-                                                                     {max_token_num, mhc_config.hc_mult}, TYPE_FP32);
+  if (mhc_config.hc_use_shift) {
+    mhc_buffers.h_pre_buffer =
+        buffer_mgr->CreateBufferTensor("mhc_buffers.h_pre_buffer", {max_token_num, mhc_config.hc_mult}, TYPE_FP32);
+    mhc_buffers.h_pre_identity_buffer = buffer_mgr->CreateBufferTensor("mhc_buffers.h_pre_identity_buffer",
+                                                                       {max_token_num, mhc_config.hc_mult}, TYPE_FP32);
 
-  // One-hot pre mix for the first sublayer: each row [1, 0, ..., 0].
-  std::vector<float> identity_host(max_token_num * mhc_config.hc_mult, 0.0f);
-  for (size_t t = 0; t < max_token_num; ++t) {
-    identity_host[t * mhc_config.hc_mult] = 1.0f;
+    // One-hot pre mix for the first sublayer: each row [1, 0, ..., 0].
+    std::vector<float> identity_host(max_token_num * mhc_config.hc_mult, 0.0f);
+    for (size_t t = 0; t < max_token_num; ++t) {
+      identity_host[t * mhc_config.hc_mult] = 1.0f;
+    }
+    CREATE_BUFFER_SCOPE(h_pre_identity_tensors, mhc_buffers.h_pre_identity_buffer);
+    Memcpy(h_pre_identity_tensors[0].GetPtr<void>(), identity_host.data(), identity_host.size() * sizeof(float),
+           MEMCPY_HOST_TO_DEVICE);
   }
-  CREATE_BUFFER_SCOPE(h_pre_identity_tensors, mhc_buffers.h_pre_identity_buffer);
-  Memcpy(h_pre_identity_tensors[0].GetPtr<void>(), identity_host.data(), identity_host.size() * sizeof(float),
-         MEMCPY_HOST_TO_DEVICE);
   return Status();
 }
 
@@ -153,6 +155,11 @@ Status Mhc::FinalShiftForward(const std::vector<Tensor>& input_tensors, std::vec
 
   CREATE_BUFFER_SCOPE(h_pre_buffer_tensors, mhc_buffers_.h_pre_buffer);
   const size_t token_num = input_tensors[0].shape[0];
+  KLLM_CHECK_WITH_INFO(
+      h_pre_buffer_tensors[0].shape[0] == token_num,
+      fmt::format("Mhc::FinalShiftForward: h_pre rows ({}) != hidden rows ({}); the shift-mHC fold requires "
+                  "per-token alignment between the pre coefficients and the residual stream",
+                  h_pre_buffer_tensors[0].shape[0], token_num));
   h_pre_buffer_tensors[0].shape = {token_num, mhc_config_.hc_mult};
   auto* typed = static_cast<MhcLayer*>(mhc_layer_.get());
   return typed->ForwardApplyShift(&input_tensors[0], &h_pre_buffer_tensors[0], &output_tensors[0]);

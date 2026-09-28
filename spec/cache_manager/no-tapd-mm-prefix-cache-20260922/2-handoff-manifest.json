@@ -1,0 +1,13 @@
+{
+  "spec_dir": "spec/cache_manager/no-tapd-mm-prefix-cache-20260922/",
+  "produced_by_commit": "ac40d4b3a1bbde94721da0e978c76e5fd2f2c6fa",
+  "produced_at": "2026-09-23T10:22:42+08:00",
+  "unit_test_targets": [
+    "schedule_config_parser_test",
+    "python -m unittest python.tests.test_mm_prefix_cache"
+  ],
+  "integration_test_requested": true,
+  "retry_count": 0,
+  "max_retries": 3,
+  "prior_failure_summary": null
+}

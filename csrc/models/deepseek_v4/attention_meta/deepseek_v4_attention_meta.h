@@ -3,8 +3,6 @@
 ==============================================================================*/
 #pragma once
 
-#include <queue>
-#include <unordered_map>
 #include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
@@ -63,11 +61,7 @@ struct CompressorSharedAttentionMeta {
   int c128_slot_num = 1;
   int c4_layer_num_on_node = 0;
   int c128_layer_num_on_node = 0;
-  int layer_num_on_node = 0;
-  int layer_start_on_node = 0;
   int block_token_num = 0;
-  uint32_t attn_dp_group_id = 0;
-  uint32_t attn_dp_rank_id = 0;
 
   // Cached at registration time; used directly by PrepareCompressor / PrepareIndices
   // to avoid map lookup + dynamic_cast on every forward step.
@@ -81,7 +75,7 @@ struct CompressorSharedAttentionMeta {
 
   // Allocates all tensors and initialises slot management.
   // No-op when dsv4_attn is nullptr.
-  void Init(const RuntimeConfig& runtime_config, int layer_num_on_node, int layer_start_on_node, int rank,
+  void Init(const RuntimeConfig& runtime_config, int layer_num_on_node, int layer_start_on_node,
             std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 };
 
@@ -91,17 +85,17 @@ struct CompressorSharedAttentionMeta {
 struct MqaSharedAttentionMeta {
   // Kernel-defined layout constants (tightly coupled to flash_sparse_mla kernel)
   static constexpr size_t kSwaSize = 128;
-  static constexpr size_t kC4Ratio = 4;
+  static constexpr size_t kC4Ratio = C4IndexerSharedAttentionMeta::kC4Ratio;
   static constexpr size_t kC128Ratio = 128;
   static constexpr size_t kTopkBlockSize = 64;  // FlashMLA kernel performs block-style index reads
   static_assert(kSwaSize % kTopkBlockSize == 0, "kSwaSize must be a multiple of kTopkBlockSize");
   static constexpr size_t kFallbackWriteAllThreshold = 9;  // for compressor kernel
 
   // Pre-allocated backing tensors (per-batch views are sliced from these)
-  Tensor raw_out_loc_tensor;                // DEVICE, INT32, [max_token_num]
-  Tensor swa_block_indices_tensor;          // DEVICE, INT32, [max_token_num, kSwaSize]
-  Tensor c128_block_indices_tensor;         // DEVICE, INT32, [max_token_num, aligned_max_c128_seq_len]
-  Tensor c128_topk_lengths_tensor;          // DEVICE, INT32, [max_batch_size]
+  Tensor raw_out_loc_tensor;         // DEVICE, INT32, [max_token_num]
+  Tensor swa_block_indices_tensor;   // DEVICE, INT32, [max_token_num, kSwaSize]
+  Tensor c128_block_indices_tensor;  // DEVICE, INT32, [max_token_num, aligned_max_c128_seq_len]
+  Tensor c128_topk_lengths_tensor;   // DEVICE, INT32, [max_batch_size]
 
   // tile_scheduler_metadatas (one entry per q_seq_len [1..threshold], plus one extra for flash prefill)
   std::vector<Tensor> c4_tile_scheduler_metadatas;
@@ -147,12 +141,8 @@ struct MqaSharedAttentionMeta {
 
   // Configuration (set by Init, read-only during Prepare*)
   int layer_num_on_node = 0;
-  int block_size = 0;
   int swa_block_size = 0;
   int block_token_num = 0;
-  int index_topk = 0;
-  uint32_t attn_dp_group_id = 0;
-  uint32_t attn_dp_rank_id = 0;
 
   // Persistent cross-batch state: SWA / tail base addresses are resolved eagerly at executor
   // startup via ResolveSwaBasePointers (no longer on first Prepare).
@@ -161,6 +151,9 @@ struct MqaSharedAttentionMeta {
   // Allocates all tensors and initialises configuration. No-op when dsv4_attn is nullptr.
   void Init(const RuntimeConfig& runtime_config, int layer_num_on_node, int rank,
             std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+
+  // Resets shared tensor write cursors before each batch.
+  void ResetCursor();
 
   // Resolves SWA pool base addresses eagerly: converts the per-layer offsets written by Init()
   // in layer_swa_kv_cache_ptr_tensor (slots 2..2+N-1), layer_tail_attn_cache_ptr_tensor and
@@ -174,12 +167,7 @@ struct MqaSharedAttentionMeta {
   Status ResolveSwaBasePointers(const void* pool_base, int64_t pool_block_num);
 };
 
-// Eagerly resolves MQA SWA/tail base pointers on every ModelInput slot's shared attention meta
-// of the given forwarding context, using the SWA device block pool addressed by each meta's
-// attn_dp_group_id / attn_dp_rank_id. Called once at executor startup (and by tests mirroring
-// that startup step), so KV-write paths that bypass PrepareMqa (e.g. DSpark InjectKV) never
-// observe raw per-layer offsets. No-op when any slot has no MQA SWA meta or it is already
-// resolved.
+// Eagerly resolves MQA SWA base pointers on every ModelInput slot's shared attention meta.
 Status ResolveMqaSwaBasePointers(ForwardingContext* forwarding_context,
                                  const std::shared_ptr<BlockAllocatorManager>& swa_block_allocator_manager);
 

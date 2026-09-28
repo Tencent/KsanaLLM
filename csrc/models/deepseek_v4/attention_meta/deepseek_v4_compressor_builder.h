@@ -7,22 +7,23 @@
 #include <vector>
 
 #include "configure/context.h"
+#include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/plan.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta.h"
 #include "runtime/forward_request.h"
 
 namespace ksana_llm {
 
+// Host 生成 compress/write plan；write 丢掉 position < fa_cached。仅测试与 PreparePrefillPlan 共用。
+void AppendPrefillPlans(const std::vector<const ForwardRequest*>& dp_reqs, int compress_ratio, bool is_overlap,
+                        std::vector<llm_kernels::nvidia::PrefillPlan>* compress_plans,
+                        std::vector<llm_kernels::nvidia::PrefillPlan>* write_plans);
+
+// encoder-replay 首步 skip 前缀没有有效 SWA tail；pd_v2 远程 KV 也不能用 tail-READ 覆盖 slot。
+bool ShouldSkipCompressorTailRead(const ForwardRequest& req);
+
 // Prepares per-batch compressor metadata for a single forward step.
-//
-// Replaces CompressorMeta::Prepare(). Must be called after request categorisation
-// (i.e. flash_compressor.dp_reqs is NOT used here; categorisation is re-derived from
-// forward_reqs using the same GetForwardRequestType logic) and before any kernel
-// that consumes flash_compressor / paged_compressor fields.
-//
-// Slot management is handled by InflightResourceManager::ProcessScheduleOutput in the
-// preprocess thread; PrepareCompressor only verifies that every required slot is present.
-void PrepareCompressor(const std::vector<ForwardRequest>& forward_reqs,
+void PrepareCompressor(const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id,
                        CompressorSharedAttentionMeta& compressor_shared, CompressorAttentionMeta& flash_compressor,
-                       CompressorAttentionMeta& paged_compressor, std::shared_ptr<Context> context);
+                       CompressorAttentionMeta* paged_compressor, std::shared_ptr<Context> context);
 
 }  // namespace ksana_llm

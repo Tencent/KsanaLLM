@@ -11,12 +11,11 @@ namespace ksana_llm {
 CompressorSlotResource::~CompressorSlotResource() = default;
 
 void CompressorSlotResource::Init(const RuntimeConfig& runtime_config) {
-  const size_t max_batch_size = static_cast<size_t>(runtime_config.max_batch_size);
-  const size_t max_pp_batch_num = std::max<size_t>(runtime_config.max_pp_batch_num, 1);
-  slot_pool_capacity_ = max_batch_size * max_pp_batch_num;
+  slot_pool_capacity_ = runtime_config.SlotPoolCapacity();
 
   KLLM_LOG_INFO << "CompressorSlotResource init: slot_pool_capacity=" << slot_pool_capacity_
-                << " (= max_batch_size=" << max_batch_size << " * max_pp_batch_num=" << max_pp_batch_num << ")";
+                << " (= max_batch_size=" << runtime_config.max_batch_size
+                << " * max_pp_batch_num=" << runtime_config.max_pp_batch_num << ")";
 
   // The pool is initially full: all indices are free.
   free_slot_.reserve(slot_pool_capacity_);

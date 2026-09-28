@@ -22,6 +22,7 @@ namespace ksana_llm {
 
 struct StandardSharedAttentionMeta;  // forward declaration for SharedAttentionMeta::GetStandard()
 struct MqaSharedAttentionMeta;       // forward declaration for SharedAttentionMeta::GetMqa()
+struct MqaV41SharedAttentionMeta;    // forward declaration for SharedAttentionMeta::GetMqaV41()
 struct IndexerSharedAttentionMeta;   // forward declaration for SharedAttentionMeta::GetIndexer()
 struct KpoolSharedAttentionMeta;     // forward declaration for SharedAttentionMeta::GetKpool()
 
@@ -68,6 +69,8 @@ struct SharedAttentionMeta {
   virtual const DSASharedAttentionMeta* GetDSA() const { return nullptr; }
   virtual MqaSharedAttentionMeta* GetMqa() { return nullptr; }
   virtual const MqaSharedAttentionMeta* GetMqa() const { return nullptr; }
+  virtual MqaV41SharedAttentionMeta* GetMqaV41() { return nullptr; }
+  virtual const MqaV41SharedAttentionMeta* GetMqaV41() const { return nullptr; }
   virtual IndexerSharedAttentionMeta* GetIndexer() { return nullptr; }
   virtual const IndexerSharedAttentionMeta* GetIndexer() const { return nullptr; }
   virtual KpoolSharedAttentionMeta* GetKpool() { return nullptr; }
@@ -143,8 +146,7 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
 // bucket, so a large kNextN verify group overflowed it.
 inline size_t GetKVCacheOffsetCapacity(const RuntimeConfig& runtime_config) {
   const size_t decode_token_num_threshold = GetDecodeTokenNumThreshold();
-  return runtime_config.max_batch_size * (decode_token_num_threshold + 1) +
-         decode_token_num_threshold + 1;
+  return runtime_config.max_batch_size * (decode_token_num_threshold + 1) + decode_token_num_threshold + 1;
 }
 
 }  // namespace attention_meta_builder_detail

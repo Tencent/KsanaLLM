@@ -245,6 +245,7 @@ class KsanaLLMEngine:
         json_model_override_args: str = None,
         model_perf_config: str = None,
         model_perf_output_dir: str = None,
+        enable_auto_prefix_cache: bool = False,
     ):
         """Initialize a KsanaLLMEngine instance.
 
@@ -257,6 +258,7 @@ class KsanaLLMEngine:
                 e.g. '{"num_layer":32,"rope_theta":500000.0}'.
         """
         self._config_file = config_file
+        self._enable_mm_prefix_cache = enable_auto_prefix_cache
 
         import os
 
@@ -367,6 +369,7 @@ class KsanaLLMEngine:
             json_model_override_args=args.json_model_override_args,
             model_perf_config=args.model_perf_config,
             model_perf_output_dir=args.model_perf_output_dir,
+            enable_auto_prefix_cache=args.enable_auto_prefix_cache,
         )
 
     def _build_generator_config(
@@ -462,6 +465,9 @@ class KsanaLLMEngine:
         # `additonal_params` are model specific params packed in a dict, e.g.,
         # `max_pixels`, `fps` for imgs and videos
         messages: Optional[List[Dict]] = request_dict.pop("messages", None)
+        multimodal_data: Optional[Dict[str, Any]] = request_dict.pop(
+            "multimodal_data", None
+        )
         use_chat_template = request_dict.pop("use_chat_template", False)
 
         if input_tokens is None and prompt_text:
@@ -471,10 +477,9 @@ class KsanaLLMEngine:
             input_tokens = self.pre_post_processor.encode(prompt_text)
 
         # Reject empty inputs early so we never feed an empty token vector into the
-        # C++ inference path (which historically segfaults on empty input).
-        # Common cause: clients posting an unsupported schema (e.g. sglang's
-        # {"text": ..., "sampling_params": {...}}) — Ksana /generate only
-        # understands "prompt" / "input_tokens" / "messages".
+        # C++ inference path (which historically segfaults on empty input). A request may
+        # defer tokenization to a plugin only when it carries raw messages; normalized image
+        # metadata by itself is not a substitute for prompt tokens.
         if (input_tokens is None or len(input_tokens) == 0) and messages is None:
             raise KsanaEngineError(
                 "Empty input: request must contain non-empty 'prompt', 'input_tokens', "
@@ -492,7 +497,7 @@ class KsanaLLMEngine:
         # Set input tokens to the ksana_python_input
         if input_tokens is not None:
             ksana_python_input.input_tokens = input_tokens
-
+        logger.debug(f"prepare ksana_python_input.input_tokens: {ksana_python_input.input_tokens}")    
         # Set the generation parameters to the ksana_python_input
         # sampling_config
         sampling_config = ksana_python_input.sampling_config
@@ -631,14 +636,19 @@ class KsanaLLMEngine:
         plugin_timing_metrics = PluginTimingMetrics()
         plugin_kwargs = {
             "messages": messages,
+            "multimodal_data": multimodal_data,
             "additional_params": request_dict.get("additional_params", {}),
             "prompt": prompt_text,
             "plugin_timing_metrics": plugin_timing_metrics,
+            "enable_mm_prefix_cache": self._enable_mm_prefix_cache,
         }
 
         # First exec preprocessing of ksana plugin before inference
         self._ksana_plugin.preprocess(ksana_python_input, **plugin_kwargs)
-
+        logger.debug(
+            "_ksana_plugin.preprocess ksana_python_input.input_tokens: "
+            f"{ksana_python_input.input_tokens}"
+        )
         return ksana_python_input, plugin_timing_metrics
 
     def _call_serving_generate(self, ksana_python_input, req_ctx):

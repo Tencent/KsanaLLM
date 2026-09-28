@@ -204,6 +204,7 @@ struct MhcConfig {
   uint32_t hc_mult = 1;
   uint32_t hc_sinkhorn_iters = 0;
   float hc_eps = 0.0f;
+  bool hc_use_shift = false;
 };
 
 struct AttnResConfig {
@@ -218,22 +219,29 @@ struct Dsv4AttnConfig {
   uint32_t sliding_window = 0;
   float compress_rope_theta{160000.0f};
   std::vector<uint32_t> compress_ratios;
+};
 
-  // DeepSeek-V4.1 only: the released DeepSeek-V4-Flash config.json carries none of these
-  // (its compress_ratios use a different 0/4/128 scheme instead).
-  //
-  // They describe the "source layer" scheme: only `kv_source_layer_ids` layers compress KV
-  // and only `index_source_layer_ids` layers own the sparse indexer, while every other layer
-  // reuses what those produced. `candidate_source_layer_id` publishes the first-level
-  // candidate blocks. Empty means the checkpoint does not use the scheme.
-  //
-  // Note these cannot be derived from `compress_ratios`: V4.1 gives layers 2..39 a non-zero
-  // ratio while only {2, 8, 14, 20} are real KV sources.
-  std::vector<uint32_t> kv_source_layer_ids;
-  std::vector<uint32_t> index_source_layer_ids;
-  uint32_t candidate_source_layer_id = 0;
+// V4.1-specific attention config. Whenever dsv41_attn is set, dsv4_attn is
+// guaranteed to be set as well; shared fields (e.g. compress_ratios) live in
+// Dsv4AttnConfig and only the V4.1-only fields live here.
+struct Dsv41AttnConfig {
+  std::unordered_set<uint32_t> kv_source_layer_ids;
+  std::unordered_set<uint32_t> index_source_layer_ids;
 
-  bool HasSourceLayerConfig() const { return !kv_source_layer_ids.empty(); }
+  int candidate_source_layer_id = -1;
+  uint32_t candidate_topk_blocks = 0;
+  uint32_t candidate_block_size = 0;
+
+  bool IsKvSourceLayer(uint32_t layer_idx) const { return kv_source_layer_ids.count(layer_idx) > 0; }
+  bool IsIndexSourceLayer(uint32_t layer_idx) const { return index_source_layer_ids.count(layer_idx) > 0; }
+
+  bool IsHierarchicalIndexerEnabled() const { return candidate_source_layer_id >= 0; }
+  bool IsCandidateSourceLayer(uint32_t layer_idx) const {
+    return static_cast<int>(layer_idx) == candidate_source_layer_id;
+  }
+  bool UsesCandidates(uint32_t layer_idx) const {
+    return candidate_source_layer_id >= 0 && static_cast<int>(layer_idx) > candidate_source_layer_id;
+  }
 
   // First layer after the last KV source layer: the first "late layer", whose prefill may be
   // restricted to the sliding-window tail by decoder SWA bounded replay. 0 when the
@@ -244,9 +252,7 @@ struct Dsv4AttnConfig {
     }
     uint32_t last = 0;
     for (uint32_t layer_id : kv_source_layer_ids) {
-      if (layer_id > last) {
-        last = layer_id;
-      }
+      last = std::max(last, layer_id);
     }
     return last + 1;
   }
@@ -260,15 +266,18 @@ struct DsparkConfig {
   // DSpark stages may run a smaller MoE than the main layers (DeepSeek-V4.1: 128 routed
   // experts / topk 3 versus 384 / 6 on the backbone). The V4 config parser normalizes an absent
   // key to the backbone count, so 0 only remains for hand-built configs and still means
-  // "same as the main model" — see RoutedExperts().
+  // "same as the main model".
   uint32_t dspark_n_routed_experts = 0;
   uint32_t dspark_num_experts_per_tok = 0;
 
-  // Routed experts a DSpark stage routes over. Mirrors the reference `ModelArgs.get_moe_config`
-  // (`dspark_n_routed_experts or n_routed_experts`) so the stage's routing gate and its grouped
-  // expert tensors agree on one number instead of being sized from the backbone.
+  // Routed experts a DSpark stage routes over.
   size_t RoutedExperts(size_t backbone_num_experts) const {
     return dspark_n_routed_experts > 0 ? static_cast<size_t>(dspark_n_routed_experts) : backbone_num_experts;
+  }
+
+  // Experts per token a DSpark stage routes to.
+  size_t ExpertsPerTok(size_t backbone_experts_topk) const {
+    return dspark_num_experts_per_tok > 0 ? static_cast<size_t>(dspark_num_experts_per_tok) : backbone_experts_topk;
   }
 };
 

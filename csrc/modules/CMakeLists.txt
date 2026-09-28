@@ -13,7 +13,8 @@ set(kernels_nvidia_LIBS "")
 set(kernels_ascend_LIBS "")
 
 if(WITH_CUDA)
-  list(APPEND kernels_nvidia_LIBS llm_kernels_nvidia_kernel_asymmetric_gemm)
+  # gather: engram embedding table lookup on device.
+  list(APPEND kernels_nvidia_LIBS llm_kernels_nvidia_kernel_asymmetric_gemm llm_kernels_nvidia_kernel_gather)
 endif()
 
 if(WITH_ACL)
@@ -42,9 +43,16 @@ if(WITH_STANDALONE_TEST)
       cpp_test(module_dsv4_mqa_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/attention/dsv4_mqa_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
       cpp_test(module_sparse_mla_indexer_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/attention/sparse_mla_indexer_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
       cpp_test(module_compressor_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/attention/compressor_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+      cpp_test(module_compressor_v41_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/attention/compressor_v41_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
       cpp_test(module_mhc_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/basic/mhc_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
       cpp_test(module_attn_res_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/basic/attn_res_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     endif()
+    # 这几项源文件直接包含 cuda_bf16.h / nccl.h，只能在 CUDA 构建里编。
+    cpp_test(module_engram_compute_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_compute_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(module_engram_prefetch_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_prefetch_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(module_engram_integration_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_integration_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(module_engram_real_weights_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_real_weights_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(module_engram_error_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_module_error_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   endif()
 
   if(WITH_KUNLUN)
@@ -54,4 +62,11 @@ if(WITH_STANDALONE_TEST)
     cpp_test(module_sparse_mla_indexer_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/attention/sparse_mla_indexer_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(module_add_norm_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/basic/add_norm_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   endif()
+
+  # 主机侧 Engram：不包含 CUDA / NCCL 头，昆仑和 CUDA 都会编。
+  set(MODELS_TEST_LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
+  cpp_test(module_engram_meta_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_meta_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(module_engram_hash_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_hash_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(module_engram_table_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_embedding_table_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(module_engram_interface_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_module_interface_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 endif()

@@ -37,7 +37,8 @@ class TopKSoftplusSqrtLayer : public BaseLayer {
   size_t GetWorkspaceSize() override;
 
   // aux1: input_ids (use_hash) or correction_bias (use_correction_bias), nullptr otherwise.
-  // aux2: tid2eid (use_hash only), nullptr otherwise.
+  // aux2: tid2eid (use_hash only), nullptr otherwise. For VL score routing,
+  // exec_ctx carries a second correction bias and aux2 carries input_ids.
   Status Forward(const Tensor* router_logits, Tensor* topk_weights, Tensor* topk_ids, const Tensor* aux1 = nullptr,
                  const Tensor* aux2 = nullptr, const LayerExecContext& exec_ctx = {});
 

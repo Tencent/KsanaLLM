@@ -1,0 +1,67 @@
+skill_version: "0.4.1"
+status: done
+complexity: L
+work_type: feature
+subdomain: scheduler
+cross_subdomains: [models]
+
+source:
+  type: tapd
+  id: "1070131059138612186"
+  url: "https://tapd.woa.com/tapd_fe/70131059/story/detail/1070131059138612186"
+  workspace_id: "70131059"
+  fetch_status: n/a
+  upload_status: ok
+
+execution_env:
+  coding:
+    agent: "cursor-grok-4.7"
+    last_active: "2026-09-24T10:26:00+08:00"
+  container:
+    agent: ""
+    last_run: null
+
+models:
+  review: opus
+
+handoff:
+  pending: true
+  manifest: 2-handoff-manifest.json
+  produced_at: "2026-09-24T10:45:00+08:00"
+  produced_by_commit: "18c9093540761769a46004695b169a7fba03d14f"
+  consumed_at: null
+  consumed_by_commit: null
+
+verify_attempts: 0
+max_retries: 3
+
+artifacts:
+  clarification:      {produced_at: "2026-09-24T10:26:00+08:00", stale: false, revision: 1, produced_by_env: coding}
+  context-snapshot:    {produced_at: "2026-09-24T10:30:00+08:00", stale: false, revision: 2, produced_by_env: coding, updated_by_stages: [clarify, design]}
+  change-plan:         {produced_at: "2026-09-24T10:30:00+08:00", stale: false, revision: 1, produced_by_env: coding}
+  coding-snapshot:      {produced_at: "2026-09-24T10:45:00+08:00", stale: false, revision: 1, produced_by_env: coding}
+  verify-report:
+    compile:     {produced_at: "2026-09-24T10:47:17+08:00", stale: false, revision: 1, produced_by_env: container, result: pass}
+    unit:        {produced_at: "2026-09-24T10:48:00+08:00", stale: false, revision: 1, produced_by_env: container, result: blocked}
+    integration: {produced_at: "2026-09-24T10:48:00+08:00", stale: false, revision: 1, produced_by_env: container, result: not_run}
+  reviews:
+    - {produced_at: "2026-09-24T11:53:00+08:00", stale: false, revision: 1, filename: 4-reviews/20260924-1153-verify_informed.md, mode: verify_informed, model: grok-4.7}
+
+knowledge_base_feedback:
+  status: proposed
+  proposal_count: 2
+  applied_at: null
+
+status_history:
+  - {status: draft, at: "2026-09-24T10:26:00+08:00", by: /ai-clarify, env: coding, reason: "oral; visual split fuse slices refit embeddings with the text chunk"}
+  - {status: draft, at: "2026-09-24T10:29:00+08:00", by: /ai-clarify, env: coding, reason: "section K confirmed; TAPD title and description deferred until MR"}
+  - {status: designing, at: "2026-09-24T10:30:00+08:00", by: /ai-design, env: coding, reason: "clip refit to the current split-fuse window; keep batch shared demotion"}
+  - {status: pending_verification, at: "2026-09-24T10:45:00+08:00", by: /ai-go, env: coding, reason: "serving build ok; inline window asserts pass; gtest blocked by mooncake CMakeCache path"}
+  - {status: blocked, at: "2026-09-24T10:48:00+08:00", by: /ai-verify, env: container, reason: "test_infra_issue: dpv3_mn_test mooncake CMakeCache generated under dpv3_mn_build; verify_attempts not incremented"}
+  - {status: blocked, at: "2026-09-24T11:53:00+08:00", by: /ai-review, env: coding, reason: "verify_informed; status stays blocked because unit verify is blocked, not verifying"}
+  - {status: done, at: "2026-09-24T11:55:00+08:00", by: /ai-reflect, env: coding, reason: "user skipped ai_docs writes and asked to mark done"}
+
+skipped_phases: []
+paused_from: null
+blocked_reason: null
+blocked_at: null

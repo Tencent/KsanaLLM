@@ -21,6 +21,16 @@ inline T CeilDiv(T a, T b) {
   return (a + b - 1) / b;
 }
 
+// Smallest power of two >= v, mirroring triton.next_power_of_2.
+template <typename T>
+inline T NextPowerOfTwo(T v) {
+  T p = 1;
+  while (p < v) {
+    p <<= 1;
+  }
+  return p;
+}
+
 // Triton >= 3.x appends two implicit CUdeviceptr params (global_scratch,
 // profile_scratch) to the compiled kernel's .param list; supplying NULL is
 // safe for kernels that don't reference them. The value is zero and never

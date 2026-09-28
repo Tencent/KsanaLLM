@@ -52,9 +52,20 @@ inline const std::set<uint32_t> kTopkSoftplusSqrtSupportedNumExperts = {1,   2, 
  */
 void InvokeTopkSoftplusSqrt(const void* gating_output, void* topk_weights, void* topk_indices,
                             void* token_expert_indices, int num_tokens, int num_experts, int topk, bool renormalize,
-                            double routed_scaling_factor, const float* correction_bias, const void* input_ids,
-                            const void* tid2eid, tensorrt_llm::dev::ScalarType input_dtype,
+                            double routed_scaling_factor, const float* correction_bias,
+                            const float* correction_bias_vl, const void* input_ids, const void* tid2eid,
+                            int64_t image_token_id, tensorrt_llm::dev::ScalarType input_dtype,
                             tensorrt_llm::dev::ScalarType index_dtype, cudaStream_t stream);
+
+inline void InvokeTopkSoftplusSqrt(
+    const void* gating_output, void* topk_weights, void* topk_indices, void* token_expert_indices, int num_tokens,
+    int num_experts, int topk, bool renormalize, double routed_scaling_factor, const float* correction_bias,
+    const void* input_ids, const void* tid2eid, tensorrt_llm::dev::ScalarType input_dtype,
+    tensorrt_llm::dev::ScalarType index_dtype, cudaStream_t stream) {
+  InvokeTopkSoftplusSqrt(gating_output, topk_weights, topk_indices, token_expert_indices, num_tokens, num_experts, topk,
+                         renormalize, routed_scaling_factor, correction_bias, nullptr, input_ids, tid2eid, -1,
+                         input_dtype, index_dtype, stream);
+}
 
 }  // namespace nvidia
 }  // namespace llm_kernels

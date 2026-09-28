@@ -77,20 +77,18 @@ TEST(MambaModelCacheLayoutTest, MlaLinearHybridRegistersMlaKvCache) {
   const auto pipeline_cfg = MakePipelineConfig(model_cfg->num_layer);
   const auto runtime_cfg = MakeRuntimeConfig();
 
-  auto layout = CacheLayoutFactory::CreateModelCacheLayout(model_cfg->dsv4_attn != nullptr, model_cfg->dsa != nullptr,
-                                                           model_cfg->use_linear_attn, model_cfg->mla != nullptr);
+  auto layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg);
   layout->Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
   ASSERT_TRUE(layout->IsBlockCacheTypeExist("kv-cache"));
   ASSERT_TRUE(layout->IsBlockCacheTypeExist("mamba-state"));
   EXPECT_NE(std::dynamic_pointer_cast<MlaBlockCacheLayout>(layout->GetBlockCacheLayout("kv-cache")), nullptr);
 }
 
-TEST(MambaModelCacheLayoutTest, NoConfigOverloadRegistersFlagOnly) {
-  // The inference-executor path creates the layout without configs; it must
-  // still report both cache types so the mamba allocator manager is created.
+TEST(MambaModelCacheLayoutTest, FactoryRegistersPlaceholdersWithoutInitialize) {
+  // The factory output before Initialize must still report both cache types so
+  // the mamba allocator manager is created.
   const auto model_cfg = MakeMambaModelConfig(/*num_layer=*/10);
-  auto layout = CacheLayoutFactory::CreateModelCacheLayout(model_cfg->dsv4_attn != nullptr, model_cfg->dsa != nullptr,
-                                                           model_cfg->use_linear_attn, model_cfg->mla != nullptr);
+  auto layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg);
   ASSERT_TRUE(layout->IsBlockCacheTypeExist("kv-cache"));
   ASSERT_TRUE(layout->IsBlockCacheTypeExist("mamba-state"));
   auto mamba_layout = std::dynamic_pointer_cast<MambaBlockCacheLayout>(layout->GetBlockCacheLayout("mamba-state"));
@@ -98,7 +96,7 @@ TEST(MambaModelCacheLayoutTest, NoConfigOverloadRegistersFlagOnly) {
   EXPECT_EQ(mamba_layout->GetBlockCacheSize(), 0u);
 }
 
-TEST(MambaModelCacheLayoutTest, NoConfigOverloadPicksMlaWhenUseMla) {
+TEST(MambaModelCacheLayoutTest, FactoryPicksMlaPlaceholderWhenMlaSet) {
   // MLA+LA 混合模型走单参工厂路径（inference-executor）：kv-cache 占位必须与
   // RegisterLayouts 一致（即 Mla），避免 Initialize 之前
   // dynamic_pointer_cast<MlaBlockCacheLayout> 误判为 nullptr。
@@ -125,8 +123,7 @@ TEST(MambaModelCacheLayoutTest, NonHybridModelsUnchanged) {
   model_cfg->weight_data_type = TYPE_FP16;
   model_cfg->use_linear_attn = false;
 
-  auto layout = CacheLayoutFactory::CreateModelCacheLayout(model_cfg->dsv4_attn != nullptr, model_cfg->dsa != nullptr,
-                                                           model_cfg->use_linear_attn, model_cfg->mla != nullptr);
+  auto layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg);
   EXPECT_FALSE(layout->IsBlockCacheTypeExist("mamba-state"));
   EXPECT_NE(layout->GetBlockCacheLayout("kv-cache"), nullptr);
 }

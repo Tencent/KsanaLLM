@@ -235,6 +235,9 @@ class ExecutorInferRequest {
   // The number of tokens for which kv caches have been generated.
   size_t kv_cached_token_num = 0;
 
+  // compressor/indexer write_plan 过滤下限；decode 步必须为 0。
+  size_t fa_cached_token_num = 0;
+
   // The kv cache blocks this request used, shared across devices.
   // The key and value are stored in same blocks.
   std::vector<int> kv_cache_blocks;
@@ -316,6 +319,9 @@ class InferRequestPatch {
 
   // The number of tokens for which kv caches have been generated.
   size_t kv_cached_token_num = 0;
+
+  // compressor/indexer write_plan 过滤下限；0 表示不额外过滤。
+  size_t fa_cached_token_num = 0;
 
   // pd_v2: mirrors InferRequest::kv_from_remote on the patch side so
   // executor_request_manager applies the flag. See InferRequest.

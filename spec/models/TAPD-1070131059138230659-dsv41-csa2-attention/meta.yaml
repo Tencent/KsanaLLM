@@ -1,0 +1,81 @@
+skill_version: "0.4.1"
+status: draft
+complexity: XL
+work_type: feature
+subdomain: models
+cross_subdomains:
+  - cache_manager
+
+source:
+  type: conversation          # F1 降级：TAPD 拉取超时，素材改为 commit 回溯；单号保留在 id 供事后核对与同步
+  id: "1070131059138230659"
+  url: "https://tapd.woa.com/tapd_fe/70131059/story/detail/1070131059138230659"
+  workspace_id: "70131059"
+  fetch_status: degraded
+  upload_status: pending
+
+tapd_sync:
+  last_synced: null
+  action: null
+  entry_type: null
+  entry_id: ""
+  workspace_id: ""
+  fields: []
+  artifact: null
+  skipped: missing-credentials
+
+execution_env:
+  coding:
+    agent: "opencode"
+    last_active: "2026-09-17T19:45:00+08:00"
+  container:
+    agent: ""
+    last_run: null
+
+models:
+  review: opus
+
+handoff:
+  pending: false
+  manifest: 2-handoff-manifest.json
+  produced_at: null
+  produced_by_commit: null
+  consumed_at: null
+  consumed_by_commit: null
+
+verify_attempts: 0
+max_retries: 3
+
+artifacts:
+  clarification: {produced_at: "2026-09-17T19:45:00+08:00", stale: false, revision: 1, produced_by_env: coding}
+  context-snapshot: {produced_at: "2026-09-17T19:45:00+08:00", stale: false, revision: 1, produced_by_env: coding, updated_by_stages: [clarify]}
+  change-plan: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a}
+  coding-snapshot: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a}
+  verify-report:
+    compile: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    unit: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    integration: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: not_run}
+  reviews:
+    - {produced_at: "2026-09-17T20:02:00+08:00", stale: false, revision: 1, filename: "4-reviews/20260917-2002-go_only.md", mode: go_only, model: "GLM(会话模型, opus 不可用降级)"}
+
+knowledge_base_feedback:
+  status: not_started
+  proposal_count: 0
+  applied_at: null
+
+status_history:
+  - {status: draft, at: "2026-09-17T19:45:00+08:00", by: /ai-clarify, env: coding, reason: "commit a949f4b 回溯澄清：DeepSeek-V4.1 CSA2 压缩稀疏注意力支持；TAPD story 1070131059138230659 拉取超时按 F1 降级为 commit 素材，用户确认 work_type=feature、子域 models"}
+  - {status: draft, at: "2026-09-17T19:48:00+08:00", by: /ai-clarify, env: coding, reason: "Phase 5.5 完成：feature L1 Spec Check PASS_WITH_WARNINGS（R-QUAL-06 正文 3 处待定均已在 §K 点名）；§K 待确认 BLOCK=2 / [?]=3 / [AUTO?]=1"}
+  - {status: draft, at: "2026-09-17T19:50:00+08:00", by: /ai-clarify, env: coding, reason: "Phase 7：sync-tapd.py 失败（缺 TAPD MCP 凭证，F2 missing-credentials），upload_status=pending；本会话无 TAPD MCP 工具，凭证就绪后重跑脚本即可，不阻塞进入 /ai-design"}
+  - {status: draft, at: "2026-09-17T19:55:00+08:00", by: /ai-review, env: coding, reason: "Phase 0 进入：--mode=go_only；无 2-coding-snapshot（回溯场景），经用户确认降级以单个 commit a949f4b 为评审范围；models.review=opus 本环境不可切换，经用户确认由会话模型执行并记录降级"}
+  - {status: draft, at: "2026-09-17T20:01:00+08:00", by: /ai-review, env: coding, reason: "Phase 1-3 完成：深读 c1/c2 kernel、compressor_v41、cache_layout、builder、indexer/triton wrapper；§E 8 条不变量全 MATCH，§D 约束 6/6 遵守；L1+L2 跑毕（change-plan 缺失按回溯降级）"}
+  - {status: draft, at: "2026-09-17T20:02:00+08:00", by: /ai-review, env: coding, reason: "Phase 4 完成：产出 4-reviews/20260917-2002-go_only.md 并登记 artifacts.reviews revision 1；go_only 不推进 status；P0=0、P1=2、P2=6、SPEC_DRIFT minor=1"}
+  - {status: draft, at: "2026-09-17T20:35:00+08:00", by: /ai-review, env: coding, reason: "F6 迭代：按用户指示修复 FIX-1~5/7/8/9（跳过 FIX-6）；c2_layer_num 统计口径对齐布局、indexer head_dim 校验、判空/dynamic_cast、dtype 与 ratio 校验、注释修正；增量编译通过，cache_layout_test 100 例 / module_compressor_v41_test 3 例 / module_sparse_mla_indexer_test 1 例 / candidate_blocks_test 2 例全部 PASSED，改动未提交"}
+  - {status: draft, at: "2026-09-17T20:36:00+08:00", by: /ai-review, env: coding, reason: "--reconcile #1/3：按 SR-1 修订 0-clarification.md §D/§E/§J 与 0-context-snapshot.md §D 的 swa_topk_idxs 措辞（死代码清理而非调用点迁移）；就地编辑未归档、未标 stale"}
+  - {status: draft, at: "2026-09-17T20:55:00+08:00", by: /ai-review, env: coding, reason: "F6 二轮（用户裁定）：FIX-3/4 改为统一 static_cast（compressor_v41.cpp shared/flash/paged 三处 + creator paged 一处，类型由 V41 creator 虚方法构造保证）；FIX-8 compressor_v41.cpp 侧 GetV41CompressRatio helper 移除（上游 dsv4_mqa ctor 已校验，冗余），layout 侧 KLLM_CHECK 保留；重编译 + module_compressor_v41_test 3 例 PASSED，改动未提交"}
+  - {status: draft, at: "2026-09-17T21:10:00+08:00", by: /ai-review, env: coding, reason: "F6 三轮（用户裁定）：FIX-5 定稿为 ForwardC1 固定校验 kv_score_input->dtype==TYPE_BF16（C1 输入恒为投影 bf16 输出，state dtype 无关）；用户回退 Init dtype 块与各 Forward ratio 校验（含原 ForwardC2Decode 既有 ratio 校验）；重编译 + module_compressor_v41_test 3 例 PASSED，改动未提交"}
+
+skipped_phases: []
+paused_from: null
+blocked_reason: null
+blocked_at: null

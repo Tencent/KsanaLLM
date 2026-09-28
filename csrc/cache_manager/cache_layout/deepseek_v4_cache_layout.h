@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
+#include "configure/environment.h"
 #include "configure/schedule_config_parser.h"
 #include "utils/logger.h"
 
@@ -144,15 +145,8 @@ class DeepSeekV4CacheLayout : public BaseBlockCacheLayout {
   // Calculate the block cache layout; invoked only once.
   void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {
-    // MTP part.
-    const bool predict_nextn = static_cast<int>(pipeline_config.lower_nextn_layer_idx) >=
-                               static_cast<int>(model_config.num_layer);
-    const size_t node_nextn_layer_num =
-        predict_nextn ? pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1 : 0;
-
     // All layers including MTP.
-    const size_t node_layer_num =
-        pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1 + node_nextn_layer_num;
+    const size_t node_layer_num = ComputeNodeLayerNum(model_config, pipeline_config);
 
     size_t layer_base_offset = 0;
     for (size_t layer_index = pipeline_config.lower_layer_idx;
@@ -286,12 +280,7 @@ class DeepSeekV4SwaWithTailCacheLayout : public BaseBlockCacheLayout {
 
   void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {
-    const bool predict_nextn = static_cast<int>(pipeline_config.lower_nextn_layer_idx) >=
-                               static_cast<int>(model_config.num_layer);
-    const size_t node_nextn_layer_num =
-        predict_nextn ? pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1 : 0;
-    const size_t node_layer_num =
-        pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1 + node_nextn_layer_num;
+    const size_t node_layer_num = ComputeNodeLayerNum(model_config, pipeline_config);
 
     const size_t block_token_num = runtime_config.attn_backend_config.block_token_num;
     const DataType& mla_kv_cache_dtype = runtime_config.attn_backend_config.kv_cache_dtype;
@@ -344,6 +333,21 @@ class DeepSeekV4SwaWithTailCacheLayout : public BaseBlockCacheLayout {
   std::vector<std::shared_ptr<DeepSeekV4SwaLayerCacheLayout>> layer_cache_layouts_;
 };
 
+// Sub-slot count of the C4 compressor state pool per request slot.
+inline uint32_t ComputeC4SlotNum() {
+  const size_t threshold = GetDecodeTokenNumThreshold();
+  uint32_t slot_num = 2u;
+  if (threshold > 2u) {
+    slot_num += static_cast<uint32_t>((threshold + 1) / 4u);
+  }
+  return slot_num;
+}
+
+// Sub-slot count of the C128 compressor state pool per request slot.
+inline uint32_t ComputeC128SlotNum() {
+  return GetDecodeTokenNumThreshold() > 2u ? 2u : 1u;
+}
+
 // The block-level cache layout for a single compressor state in DeepSeek-V4.
 // Each layer's cache size is determined by ComputeKeyValueHeadBytes, filtered by block_compress_ratio:
 //   block_compress_ratio == 0 : every layer is allocated ComputeKeyValueHeadBytes bytes (no filtering)
@@ -378,15 +382,8 @@ class DeepSeekV4CompressorStateLayout : public BaseBlockCacheLayout {
   // Calculate the block cache layout for the given block_compress_ratio; invoked only once.
   void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config, uint32_t block_compress_ratio, bool is_in_indexer) {
-    // MTP part.
-    const bool predict_nextn = static_cast<int>(pipeline_config.lower_nextn_layer_idx) >=
-                               static_cast<int>(model_config.num_layer);
-    const size_t node_nextn_layer_num =
-        predict_nextn ? pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1 : 0;
-
     // All layers including MTP.
-    const size_t node_layer_num =
-        pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1 + node_nextn_layer_num;
+    const size_t node_layer_num = ComputeNodeLayerNum(model_config, pipeline_config);
 
     const int coff = 1 + (block_compress_ratio == 4u);
     const uint32_t head_dim =

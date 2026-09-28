@@ -59,8 +59,6 @@ class Glm5NextDecoderLayer {
   std::shared_ptr<Linear> expert_gate_;
   std::shared_ptr<MoE> moe_;
 
-  MhcBuffers& mhc_buffers_;
-  MlaBuffers& mla_buffers_;
   TensorBuffer* const moe_buffer_;
 };
 

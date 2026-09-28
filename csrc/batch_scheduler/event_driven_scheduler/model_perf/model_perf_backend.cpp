@@ -954,36 +954,41 @@ void ModelPerfBackend::StartPerf() {
 // ─────────────────────────────────────────────────────────────────────────────
 // AllocateKvBlocksForReq：两步分配（prefix + query）
 // ─────────────────────────────────────────────────────────────────────────────
+// skip 仍用 ModelPerf 入参 prefix_len；Apply 只负责 persist / fa_cached，避免开关开时漏打标入库。
 bool ModelPerfBackend::AllocateKvBlocksForReq(const std::shared_ptr<InferRequest>& req, size_t prefix_len,
-                                              size_t total_token_len, CacheManagerInterface& cache_manager) {
+                                              size_t total_token_len,
+                                              std::shared_ptr<CacheManagerInterface> cache_manager) {
   req->kv_cache_blocks.clear();
   req->swa_kv_cache_blocks.clear();
   req->swa_kv_cache_block_idx_offsets.clear();
   req->kv_cached_token_num = 0;
+  if (cache_manager == nullptr) {
+    return false;
+  }
 
-  // 向 cache manager 注册本请求
-  {
-    size_t shared_block_num = 0, unique_block_num = 0, shared_token_num = 0;
-    const std::vector<int>& prefill_toks = req->GetPrefillingTokens();
-    Status st = cache_manager.GetRequestPrefixBlockNumber(req->req_id, prefill_toks, prefill_toks.size(),
-                                                          shared_block_num, unique_block_num, shared_token_num);
-    if (!st.OK()) {
-      KLLM_LOG_ERROR << "ModelPerfBackend: GetRequestPrefixBlockNumber failed for req_id=" << req->req_id << ": "
-                     << st.GetMessage();
-      return false;
-    }
+  size_t shared_block_num = 0;
+  size_t unique_block_num = 0;
+  size_t shared_token_num = 0;
+  const std::vector<int>& prefill_toks = req->GetPrefillingTokens();
+  Status st = cache_manager->GetRequestPrefixBlockNumber(req->req_id, prefill_toks, prefill_toks.size(),
+                                                         shared_block_num, unique_block_num, shared_token_num);
+  (void)unique_block_num;
+  (void)shared_token_num;
+  if (!st.OK()) {
+    KLLM_LOG_ERROR << "GetRequestPrefixBlockNumber failed for req_id=" << req->req_id << ": " << st.GetMessage();
+    return false;
   }
 
   // Step 1：分配 prefix 部分的 blocks
   if (prefix_len > 0) {
-    const size_t prefix_block_num = cache_manager.GetRequestStepBlockNumber(req->req_id, prefix_len);
+    const size_t prefix_block_num = cache_manager->GetRequestStepBlockNumber(req->req_id, prefix_len);
     if (prefix_block_num > 0) {
-      Status st = cache_manager.AllocateRequestBlocks(req->req_id, prefix_block_num, req->kv_cache_blocks,
-                                                      req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets,
-                                                      req->mamba_kv_cache_block_id);
+      st = cache_manager->AllocateRequestBlocks(req->req_id, prefix_block_num, req->kv_cache_blocks,
+                                                req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets,
+                                                req->mamba_kv_cache_block_id);
       if (!st.OK()) {
-        KLLM_LOG_ERROR << "ModelPerfBackend: failed to alloc prefix blocks for req_id=" << req->req_id
-                       << ", prefix_len=" << prefix_len << ": " << st.GetMessage();
+        KLLM_LOG_ERROR << "failed to alloc prefix blocks for req_id=" << req->req_id << ", prefix_len=" << prefix_len
+                       << ": " << st.GetMessage();
         return false;
       }
     }
@@ -991,18 +996,19 @@ bool ModelPerfBackend::AllocateKvBlocksForReq(const std::shared_ptr<InferRequest
   }
 
   // Step 2：分配 query 部分的 blocks（total_token_len 为 prefix + query 总长）
-  const size_t total_block_num = cache_manager.GetRequestStepBlockNumber(req->req_id, total_token_len);
+  const size_t total_block_num = cache_manager->GetRequestStepBlockNumber(req->req_id, total_token_len);
   if (total_block_num > 0) {
-    Status st = cache_manager.AllocateRequestBlocks(req->req_id, total_block_num, req->kv_cache_blocks,
-                                                    req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets,
-                                                    req->mamba_kv_cache_block_id);
+    st = cache_manager->AllocateRequestBlocks(req->req_id, total_block_num, req->kv_cache_blocks,
+                                              req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets,
+                                              req->mamba_kv_cache_block_id);
     if (!st.OK()) {
-      KLLM_LOG_ERROR << "ModelPerfBackend: failed to alloc query blocks for req_id=" << req->req_id
+      KLLM_LOG_ERROR << "failed to alloc query blocks for req_id=" << req->req_id
                      << ", total_token_len=" << total_token_len << ": " << st.GetMessage();
       return false;
     }
   }
 
+  req->ApplySwaEncoderReplayAfterAllocate(cache_manager, shared_block_num, /*is_first_prefill_step=*/true);
   return true;
 }
 
@@ -1042,7 +1048,17 @@ void ModelPerfBackend::Schedule(const ScheduleContext& context,
       const size_t total_token_len = state.input_token_len + state.query_token_num;
 
       if (!state.kv_allocated) {
-        if (!AllocateKvBlocksForReq(req, prefix_len, total_token_len, *cache_manager)) {
+        // 第 0 轮：设置 workload，分配 KV blocks，保存快照。
+        ScheduleTaskWorkload wl;
+        wl.prefill_token_num = state.query_token_num;
+        wl.prefill_start_offset = prefix_len;
+        wl.sampling_token_num = 1;
+        req->SetPlanningWorkload(wl);
+        req->SetRemainingWorkload(wl);
+        req->forwarding_tokens.clear();
+        req->kv_cached_token_num = 0;
+
+        if (!AllocateKvBlocksForReq(req, prefix_len, total_token_len, cache_manager)) {
           KLLM_LOG_ERROR << "ModelPerfBackend: OOM for req_id=" << req->req_id;
           oom_failed_ = true;
           EmitStopForAllPerfReqs(context, events, Status(RET_DEVICE_MEM_ALLOCATE_FAILED, "ModelPerf KV alloc failed"));

@@ -18,24 +18,13 @@ std::unique_ptr<SharedAttentionMeta> DeepSeekV4AttentionMetaCreator::CreateShare
   const BaseModelConfig& model_config = config_.model_config;
   const RuntimeConfig& runtime_config = config_.runtime_config;
 
+  meta->mla.Init(runtime_config, config_.decode_token_num_threshold, config_.rank);
   meta->dsa.Init(runtime_config, config_.layer_num_on_node, config_.max_table_block_num, config_.max_token_num,
                  config_.decode_token_num_threshold);
-  meta->mla.Init(runtime_config, config_.decode_token_num_threshold, config_.rank);
-  meta->compressor.Init(runtime_config, config_.layer_num_on_node, config_.layer_start_on_node, config_.rank,
+  meta->compressor.Init(runtime_config, config_.layer_num_on_node, config_.layer_start_on_node,
                         config_.block_cache_layout);
   meta->mqa.Init(runtime_config, config_.layer_num_on_node, config_.rank, config_.block_cache_layout);
   meta->c4_indexer.Init(runtime_config, config_.rank);
-
-  if (runtime_config.enable_flexible_caching && model_config.mla != nullptr) {
-    meta->dp_dst_flexible_rotary_embedding_pos =
-        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {config_.max_token_num});
-  }
-
-  if (!runtime_config.enable_flexible_caching && config_.enable_blocked_multi_token_forwarding_kv &&
-      model_config.mla != nullptr) {
-    meta->dp_flexible_offset_uint64_tensor =
-        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {runtime_config.max_batch_size + 1});
-  }
 
   return meta;
 }
@@ -50,25 +39,10 @@ std::unique_ptr<PagedAttentionMeta> DeepSeekV4AttentionMetaCreator::CreatePagedA
 
 AttentionMetaCreator::MetaArrays DeepSeekV4AttentionMetaCreator::BuildAttentionMetas(
     const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id, SharedAttentionMeta& shared_meta) {
-  // Reset MQA shared tensor shapes; must happen before the builders inspect them.
   auto& dsv4_shared = static_cast<DeepSeekV4SharedAttentionMeta&>(shared_meta);
-  dsv4_shared.mqa.raw_out_loc_tensor.shape = {0};
-  dsv4_shared.mqa.swa_block_indices_tensor.shape = {0};
-  dsv4_shared.mqa.c128_block_indices_tensor.shape = {0};
-  dsv4_shared.mqa.c128_topk_lengths_tensor.shape = {0};
-  dsv4_shared.mqa.c4_num_splits_tensor.shape = {0};
-  dsv4_shared.mqa.c128_num_splits_tensor.shape = {0};
-
-  // Reset C4 indexer shared tensor shapes and statistics.
-  dsv4_shared.c4_indexer.cu_seq_len_start_tensor.shape = {0};
-  dsv4_shared.c4_indexer.cu_seq_len_end_tensor.shape = {0};
-  dsv4_shared.c4_indexer.cu_seq_len_k_start_tensor.shape = {0};
-  dsv4_shared.c4_indexer.cu_seq_len_k_end_tensor.shape = {0};
-  dsv4_shared.c4_indexer.batch_indices_tensor.shape = {0};
-  dsv4_shared.c4_indexer.compressed_seq_len_offset_tensor.shape = {0};
-  dsv4_shared.c4_indexer.dp_context_tokens = 0;
-  dsv4_shared.c4_indexer.dp_decode_tokens = 0;
-  dsv4_shared.c4_indexer.dp_context_kv_tokens = 0;
+  // Reset shared tensor cursors and statistics before each batch.
+  dsv4_shared.mqa.ResetCursor();
+  dsv4_shared.c4_indexer.ResetCursor();
 
   // Use standard routing (ForwardRequestType::kFlash / kPage) for flash_meta / page_metas.
   // C4IndexerMeta, MQA and other modules all depend on page_metas following standard bucketing.
@@ -80,24 +54,18 @@ AttentionMetaCreator::MetaArrays DeepSeekV4AttentionMetaCreator::BuildAttentionM
   // from the standard kFlash/kPage bucketing above.
   auto& dsv4_flash = static_cast<DeepSeekV4FlashAttentionMeta&>(*result.flash_meta);
 
-  // Find the q_seq_len==1 paged bucket for the paged compressor path.
+  // The single-token decode page_meta (q_seq_len == 1). page_metas are
+  // decode-descending, so the last bucket carries the smallest q_seq_len.
   DeepSeekV4PagedAttentionMeta* dsv4_paged = nullptr;
-  for (auto& pi : result.page_metas) {
-    if (pi->q_seq_len == 1) {
-      dsv4_paged = static_cast<DeepSeekV4PagedAttentionMeta*>(pi.get());
-      break;
+  if (!result.page_metas.empty()) {
+    auto* last_paged = static_cast<DeepSeekV4PagedAttentionMeta*>(result.page_metas.back().get());
+    if (last_paged->q_seq_len == 1) {
+      dsv4_paged = last_paged;
     }
   }
 
-  if (dsv4_paged) {
-    PrepareCompressor(forward_reqs, dsv4_shared.compressor, dsv4_flash.compressor, dsv4_paged->compressor,
-                      config_.context);
-  } else {
-    // Pure prefill batch: no q_seq_len==1 decode requests; sink paged output into a temporary.
-    DeepSeekV4PagedAttentionMeta tmp_paged;
-    PrepareCompressor(forward_reqs, dsv4_shared.compressor, dsv4_flash.compressor, tmp_paged.compressor,
-                      config_.context);
-  }
+  PrepareCompressor(forward_reqs, attn_dp_group_id, dsv4_shared.compressor, dsv4_flash.compressor,
+                    dsv4_paged ? &dsv4_paged->compressor : nullptr, config_.context);
 
   return result;
 }

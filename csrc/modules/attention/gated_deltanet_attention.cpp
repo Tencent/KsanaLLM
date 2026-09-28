@@ -78,8 +78,7 @@ GatedDeltaNetAttention::GatedDeltaNetAttention(int layer_idx, LayerCreationConte
   KLLM_CHECK_WITH_INFO(model_config.gdn != nullptr,
                        "GatedDeltaNetAttention: BaseModelConfig::gdn is not bound (qwen3_5 parser must run first).");
   const GdnConfig& gdn = *model_config.gdn;
-  const int attn_tp =
-      static_cast<int>(creation_context.runtime_config.parallel_basic_config.attn_tensor_parallel_size);
+  const int attn_tp = static_cast<int>(creation_context.runtime_config.parallel_basic_config.attn_tensor_parallel_size);
   KLLM_CHECK_WITH_INFO(gdn.num_key_heads % attn_tp == 0 && gdn.num_value_heads % attn_tp == 0,
                        fmt::format("GDN heads ({}/{}) must be divisible by attn_tp ({})", gdn.num_key_heads,
                                    gdn.num_value_heads, attn_tp));
@@ -133,16 +132,14 @@ GatedDeltaNetAttention::GatedDeltaNetAttention(int layer_idx, LayerCreationConte
       }
       return n;
     }();
-    const int num_slots = static_cast<int>(creation_context.runtime_config.max_batch_size) *
-                              std::max(static_cast<int>(creation_context.runtime_config.max_pp_batch_num), 1) +
-                          1;  // +1 NULL slot
+    const int num_slots = static_cast<int>(creation_context.runtime_config.SlotPoolCapacity()) + 1;  // +1 NULL slot
     const size_t conv_slot_bytes = static_cast<size_t>(conv_dim_) * static_cast<size_t>(conv_state_len) * 2;
-    const size_t rec_slot_bytes = static_cast<size_t>(local_num_value_heads) *
-                                  static_cast<size_t>(gdn.head_v_dim) * static_cast<size_t>(gdn.head_k_dim) * 4;
-    const size_t layer_stride = (state_versions == 1)
-                                    ? conv_slot_bytes + rec_slot_bytes
-                                    : static_cast<size_t>(num_slots) *
-                                          (conv_slot_bytes + static_cast<size_t>(state_versions) * rec_slot_bytes);
+    const size_t rec_slot_bytes = static_cast<size_t>(local_num_value_heads) * static_cast<size_t>(gdn.head_v_dim) *
+                                  static_cast<size_t>(gdn.head_k_dim) * 4;
+    const size_t layer_stride =
+        (state_versions == 1)
+            ? conv_slot_bytes + rec_slot_bytes
+            : static_cast<size_t>(num_slots) * (conv_slot_bytes + static_cast<size_t>(state_versions) * rec_slot_bytes);
     const size_t slot_stride = static_cast<size_t>(num_gdn_layers) * layer_stride;
     params.num_gdn_layers = num_gdn_layers;
     params.gdn_layer_idx = [&] {
@@ -168,8 +165,7 @@ GatedDeltaNetAttention::GatedDeltaNetAttention(int layer_idx, LayerCreationConte
   init_any.push_back(params);
   const Status init_status =
       layer_->Init(init_any, creation_context.runtime_config, creation_context.context, creation_context.rank);
-  KLLM_CHECK_WITH_INFO(init_status.OK(),
-                       fmt::format("GatedDeltaNetLayer Init failed: {}", init_status.GetMessage()));
+  KLLM_CHECK_WITH_INFO(init_status.OK(), fmt::format("GatedDeltaNetLayer Init failed: {}", init_status.GetMessage()));
   layer_->SetWorkspaceBuffer(creation_context.workspace_mgr->GetWorkspace(layer_->GetWorkspaceSize()));
 }
 
@@ -179,9 +175,9 @@ Status GatedDeltaNetAttention::Forward(std::vector<Tensor>& hidden_buffer_tensor
                                        Qwen35FlashAttentionMeta& flash) {
   const Tensor& hidden = hidden_buffer_tensors_0[0];
   const int num_tokens = static_cast<int>(hidden.shape[0]);
-  KLLM_CHECK_WITH_INFO(num_tokens <= max_step_token_num_,
-                       fmt::format("GDN num_tokens {} exceeds max_step_token_num {}.", num_tokens,
-                                   max_step_token_num_));
+  KLLM_CHECK_WITH_INFO(
+      num_tokens <= max_step_token_num_,
+      fmt::format("GDN num_tokens {} exceeds max_step_token_num {}.", num_tokens, max_step_token_num_));
 
   // 首个 GDN 层 restore、末个 GDN 层 publish（其余层不触发）：restore 须早于任何层读 state，publish 须晚于写完。
   Stream& snapshot_stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
@@ -194,18 +190,18 @@ Status GatedDeltaNetAttention::Forward(std::vector<Tensor>& hidden_buffer_tensor
   // conv_dim+value_dim+2HV 由 inter_size_per_tp*2 撑大的 hidden_buffer 容量覆盖。
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
   Tensor& hidden1 = hidden_buffer_tensors_1[0];
-  proj_ws_ = hidden1.GetView({static_cast<size_t>(num_tokens),
-                              static_cast<size_t>(conv_dim_) + static_cast<size_t>(value_dim_) +
-                                  static_cast<size_t>(2) * static_cast<size_t>(num_value_heads_)},
-                             0);
+  proj_ws_ = hidden1.GetView(
+      {static_cast<size_t>(num_tokens), static_cast<size_t>(conv_dim_) + static_cast<size_t>(value_dim_) +
+                                            static_cast<size_t>(2) * static_cast<size_t>(num_value_heads_)},
+      0);
 
   // 投影输出视图（按 num_tokens 切）。
   Tensor mixed_qkv = proj_ws_.GetView({static_cast<size_t>(num_tokens), static_cast<size_t>(conv_dim_)}, 0);
   Tensor z = proj_ws_.GetView({static_cast<size_t>(num_tokens), static_cast<size_t>(value_dim_)},
                               static_cast<size_t>(num_tokens) * static_cast<size_t>(conv_dim_));
-  Tensor ba = proj_ws_.GetView({static_cast<size_t>(num_tokens), static_cast<size_t>(2) * num_value_heads_},
-                               static_cast<size_t>(num_tokens) *
-                                   (static_cast<size_t>(conv_dim_) + static_cast<size_t>(value_dim_)));
+  Tensor ba = proj_ws_.GetView(
+      {static_cast<size_t>(num_tokens), static_cast<size_t>(2) * num_value_heads_},
+      static_cast<size_t>(num_tokens) * (static_cast<size_t>(conv_dim_) + static_cast<size_t>(value_dim_)));
 
   // 输入投影。
   STATUS_CHECK_RETURN(in_proj_qkv_->Forward(hidden, mixed_qkv));
@@ -213,11 +209,11 @@ Status GatedDeltaNetAttention::Forward(std::vector<Tensor>& hidden_buffer_tensor
   STATUS_CHECK_RETURN(in_proj_ba_->Forward(hidden, ba));
 
   // ── 投影整批一次，prefill/decode 分段调 layer ──
-  const int np = flash.prefill_request_count;           // prefill 请求数
-  const int nd = shared.decode_request_count;           // decode 请求数
+  const int np = flash.prefill_request_count;                             // prefill 请求数
+  const int nd = shared.decode_request_count;                             // decode 请求数
   const size_t pre_tok = static_cast<size_t>(flash.prefill_token_count);  // prefill 段边界
   const size_t total_tok = static_cast<size_t>(num_tokens);
-  const size_t dec_tok = total_tok - pre_tok;           // decode 段 token 数
+  const size_t dec_tok = total_tok - pre_tok;  // decode 段 token 数
 
   // gated_o 输出 buffer：整批 [total_tok, value_dim]（module 预建，layer 只写）。
   // 切在 hidden1 的 proj_ws_ 之后（方案 B）：out_proj 读 hidden1 gated_o、写
@@ -258,8 +254,7 @@ Status GatedDeltaNetAttention::Forward(std::vector<Tensor>& hidden_buffer_tensor
     // decode 段：投影输出切 [pre_tok, total)，slot/spec 元数据来自 shared。
     Tensor dec_qkv = mixed_qkv.GetView({dec_tok, static_cast<size_t>(conv_dim_)}, pre_tok * conv_dim_);
     Tensor dec_z = z.GetView({dec_tok, static_cast<size_t>(value_dim_)}, pre_tok * value_dim_);
-    Tensor dec_ba = ba.GetView({dec_tok, static_cast<size_t>(2 * num_value_heads_)},
-                               pre_tok * (2 * num_value_heads_));
+    Tensor dec_ba = ba.GetView({dec_tok, static_cast<size_t>(2 * num_value_heads_)}, pre_tok * (2 * num_value_heads_));
     GdnDecodeInputs dec;
     dec.common = common;
     dec.common.mixed_qkv = &dec_qkv;
@@ -282,8 +277,8 @@ Status GatedDeltaNetAttention::Forward(std::vector<Tensor>& hidden_buffer_tensor
   }
 
   // 输出投影：读 hidden1 的 gated_o，写 hidden0（TP1）或 reduce buffer（TP>1）。
-  Tensor& out_target = forwarding_context.GetModelCommunicator() ? reduce_buffer_tensors[0]
-                                                                 : hidden_buffer_tensors_0[0];
+  Tensor& out_target =
+      forwarding_context.GetModelCommunicator() ? reduce_buffer_tensors[0] : hidden_buffer_tensors_0[0];
   STATUS_CHECK_RETURN(out_proj_->Forward(gated_o, out_target));
 
   if (shared.block_layout != nullptr && gdn_layer_idx == shared.block_layout->NumLayers() - 1) {

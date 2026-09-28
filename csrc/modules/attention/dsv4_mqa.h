@@ -57,7 +57,7 @@ struct Dsv4AttnBuffer {
  */
 class Dsv4Mqa {
  public:
-  Dsv4Mqa(int layer_idx, bool is_neox, bool add_qkv_bias, bool use_qk_norm, LayerCreationContext& creation_context,
+  Dsv4Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_context,
           ModelCreationConfig& model_creation_config, Dsv4AttnBuffer& dsv4_attn_buffer);
   ~Dsv4Mqa() = default;
 

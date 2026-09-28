@@ -32,8 +32,7 @@ file(GLOB_RECURSE models_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/hy_v3/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/hunyuan_turbo/*.cpp
-  ${PROJECT_SOURCE_DIR}/csrc/models/arc_hunyuan_video/*.cpp
-  ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v4/*.cpp)
+  ${PROJECT_SOURCE_DIR}/csrc/models/arc_hunyuan_video/*.cpp)
 
 list(FILTER models_SRCS EXCLUDE REGEX ".*test.cpp")
 
@@ -102,6 +101,8 @@ if(WITH_STANDALONE_TEST)
     cpp_test(kimi_linear_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/kimi_linear/kimi_linear_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(deepseek_v41_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/deepseek_v41_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(deepseek_v41_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/deepseek_v41_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(deepseek_v41_model_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/deepseek_v41_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(deepseek_v41_late_layer_tail_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/attention_meta/deepseek_v41_late_layer_tail_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(glm5_next_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/glm5_next_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(kimi_linear_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/kimi_linear/kimi_linear_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(glm5_next_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/glm5_next_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

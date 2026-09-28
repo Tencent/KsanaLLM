@@ -14,6 +14,7 @@
 #include "profiler/timer.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
+#include "utils/singleton.h"
 #include "utils/string_utils.h"
 
 namespace ksana_llm {
@@ -212,7 +213,11 @@ Status GlobalCacheQueryCallable::Call(const IpcRequest* request, IpcResponse* re
   // SWA 上下文：只有拿到 SWA block 指针才启用对齐相位。缺任何一项就退回纯主 KV 行为，
   // 此时 swa_aligned_hit_len 保持 0，fetcher 会按「无 SWA 对齐结果」处理。
   GlobalCacheSwaContext swa_ctx;
-  bool use_swa = swa_block_allocator_manager_ != nullptr && !real_req->swa_kv_cache_block_ids.empty() &&
+  CacheManagerConfig cache_cfg;
+  Singleton<Environment>::GetInstance()->GetCacheManagerConfig(cache_cfg);
+  // encoder replay 只认 FA，不传 SWA context。
+  bool use_swa = !cache_cfg.enable_swa_encoder_replay && swa_block_allocator_manager_ != nullptr &&
+                 !real_req->swa_kv_cache_block_ids.empty() &&
                  real_req->swa_kv_cache_block_ids.size() == real_req->swa_block_idx_offsets.size();
   if (use_swa) {
     std::call_once(swa_block_allocator_group_once_, [this]() {

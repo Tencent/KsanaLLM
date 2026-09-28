@@ -11,12 +11,14 @@
 
 #include "cache_manager/block_allocator/block_allocator_interface.h"
 #include "cache_manager/block_allocator/block_allocator_manager.h"
+#include "configure/environment.h"
 #include "executor/global_cache_put_worker.h"
 #include "global_cache_connector/global_cache_connector_interface.h"
 #include "loguru.hpp"
 #include "runtime/executor_infer_request.h"
 #include "runtime/infer_stage.h"
 #include "utils/ret_code.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 namespace {
@@ -546,6 +548,30 @@ TEST_F(PutWorkerSwaTest, NoPutWhenOffsetsSizeMismatch) {
   worker.SubmitBatchPut({req});
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   worker.Stop();
+}
+
+TEST_F(PutWorkerSwaTest, EncoderReplaySkipsPutSwaBlocks) {
+  EXPECT_CALL(*mock_connector_, PutSwaBlocks(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_,
+                                             testing::_, testing::_))
+      .Times(0);
+  EXPECT_CALL(*mock_connector_, PutGlobalCacheBlocks(testing::_, testing::_, testing::_, testing::_, testing::_,
+                                                     testing::_, testing::_, testing::_, testing::_))
+      .WillOnce(testing::Return(Status()));
+
+  auto env = Singleton<Environment>::GetInstance();
+  CacheManagerConfig old_cfg;
+  env->GetCacheManagerConfig(old_cfg);
+  CacheManagerConfig cfg = old_cfg;
+  cfg.enable_swa_encoder_replay = true;
+  env->SetCacheManagerConfig(cfg);
+
+  GlobalCachePutWorker worker(mock_connector_, bam_, 0, 0, nullptr);
+  worker.SetSwaConfig(bam_, 2, 5);
+  worker.Start();
+  worker.SubmitBatchPut({MakeSwaReq(1600, 4)});
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  worker.Stop();
+  env->SetCacheManagerConfig(old_cfg);
 }
 
 }  // namespace

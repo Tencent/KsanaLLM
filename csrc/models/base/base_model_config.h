@@ -93,6 +93,7 @@ struct BaseModelConfig {
   const MlaConfig* mla = nullptr;
   const DsaConfig* dsa = nullptr;
   const Dsv4AttnConfig* dsv4_attn = nullptr;
+  const Dsv41AttnConfig* dsv41_attn = nullptr;
   const GdnConfig* gdn = nullptr;
   const KimiLinearAttnConfig* kimi_linear = nullptr;
   const QuantConfig* quant = nullptr;
@@ -108,6 +109,28 @@ struct BaseModelConfig {
     return true;
   }
 
+  // Routed experts the given layer routes over: the backbone's `moe->num_experts` everywhere except
+  // V4.1's DSpark draft stages, which run a smaller MoE (128 vs 384); `layer_idx` is the absolute
+  // decoder layer index (loading rewrites the stages from `mtp.<k>` to `layers.<num_layer + k>`).
+  size_t NumRoutedExpertsForLayer(int layer_idx) const {
+    const size_t backbone = moe != nullptr ? moe->num_experts : 0;
+    if (dspark == nullptr || layer_idx < 0 || static_cast<size_t>(layer_idx) < num_layer) {
+      return backbone;
+    }
+    return dspark->RoutedExperts(backbone);
+  }
+
+  // Experts per token for the given layer: the backbone's `moe->experts_topk` everywhere except
+  // V4.1's DSpark draft stages, which route to fewer experts per token (3 vs 6). Same layer-index
+  // convention and fallback semantics as NumRoutedExpertsForLayer.
+  size_t NumExpertsPerTokForLayer(int layer_idx) const {
+    const size_t backbone = moe != nullptr ? moe->experts_topk : 0;
+    if (dspark == nullptr || layer_idx < 0 || static_cast<size_t>(layer_idx) < num_layer) {
+      return backbone;
+    }
+    return dspark->ExpertsPerTok(backbone);
+  }
+
   // KV scales are required by every model (unconditionally dereferenced during
   // layer creation), so they are value members instead of optional pointers.
   std::vector<float> k_scales;
@@ -118,6 +141,9 @@ struct BaseModelConfig {
   float swiglu_limit = 0.0f;
   uint32_t num_hash_layers = 0;
   bool is_visual = false;
+  // 词表外的多模态 pad 在查表副本里夹回这个占位。-1 表示夹到 vocab_size-1。
+  // DeepSeek-V4.1 的 MoE 用 input_ids == image_token_id 选择视觉 bias，不能夹成词表末位。
+  int mm_prefix_image_token_id = -1;
 };
 
 }  // namespace ksana_llm

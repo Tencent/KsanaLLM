@@ -44,6 +44,8 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
 
   virtual Status Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) override;
 
+  bool SupportsVlRouting() const override { return true; }
+
   // eplb_map/e_score_bias/input_ids are nullptr when unused.
   virtual Status Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,
                          const Tensor* eplb_map, Tensor* output, Tensor* workspace,
@@ -81,11 +83,12 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
   template <typename T>
   Status ForwardT(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,
                   const Tensor* eplb_map, Tensor* output, Tensor* workspace, const Tensor* e_score_bias,
-                  const Tensor* input_ids);
+                  const Tensor* input_ids, const LayerExecContext& exec_ctx);
 
   template <typename T>
   Status ExecuteTopkSoftplusSqrt(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* eplb_map,
-                                 Tensor* workspace, const Tensor* e_score_bias, const Tensor* input_ids);
+                                 Tensor* workspace, const Tensor* e_score_bias, const Tensor* input_ids,
+                                 const LayerExecContext& exec_ctx);
 
   Status Dispatch(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors);
   Status Combine(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors);

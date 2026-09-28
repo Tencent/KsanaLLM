@@ -53,6 +53,7 @@ struct FusedQNormRopeKVInsertParam {
   int num_tokens;
   int num_heads_q;
   int64_t page_stride;
+  bool q_head_norm;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -183,7 +184,7 @@ __global__ void fused_qnorm_rope_kv_insert_kernel(const __grid_constant__ FusedQ
   using deepseek_v4::fp8::inv_scale_ue8m0;
 
   const auto& [q_in, kv_in, q_out, swa_kv_cache, positions, cos_sin_cache, raw_out_loc, eps, num_tokens, num_heads_q,
-               page_stride] = param;
+               page_stride, q_head_norm] = param;
 
   // KV_DTYPE-dependent compile-time constant
   constexpr int kTokenDataBytes = (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) ? 512 : 576;
@@ -218,17 +219,19 @@ __global__ void fused_qnorm_rope_kv_insert_kernel(const __grid_constant__ FusedQ
         q_in + (static_cast<int64_t>(token_idx) * num_heads_q + slot_idx) * kHeadDim + dim_base;
     load_bf16_to_fp32(q_head_ptr, elements);
 
-    // ── Step 1: Per-head no-weight RMSNorm ──────────────────────────────
-    float sum_sq = 0.0f;
+    // ── Step 1: Per-head no-weight RMSNorm (optional) ────────────────────
+    if (q_head_norm) {
+      float sum_sq = 0.0f;
 #pragma unroll
-    for (int i = 0; i < kElemsPerLane; ++i) {
-      sum_sq += elements[i] * elements[i];
-    }
-    sum_sq = warp::reduce_sum(sum_sq);
-    const float rms_rcp = math::rsqrt(sum_sq / static_cast<float>(kHeadDim) + eps);
+      for (int i = 0; i < kElemsPerLane; ++i) {
+        sum_sq += elements[i] * elements[i];
+      }
+      sum_sq = warp::reduce_sum(sum_sq);
+      const float rms_rcp = math::rsqrt(sum_sq / static_cast<float>(kHeadDim) + eps);
 #pragma unroll
-    for (int i = 0; i < kElemsPerLane; ++i) {
-      elements[i] *= rms_rcp;
+      for (int i = 0; i < kElemsPerLane; ++i) {
+        elements[i] *= rms_rcp;
+      }
     }
 
     // ── Step 2: Apply RoPE (GPT-J style) on dims [448, 512) ──────────────
@@ -366,10 +369,10 @@ template <llm_kernels::utils::KVCacheType KV_DTYPE>
 void InvokeFusedQNormRopeKVInsert(const __nv_bfloat16* q_in, const __nv_bfloat16* kv_in, void* q_out,
                                   void* swa_kv_cache, const int64_t* positions, const __nv_bfloat16* cos_sin_cache,
                                   const int32_t* raw_out_loc, float eps, int num_tokens, int num_heads_q,
-                                  int64_t page_stride, int page_bits, cudaStream_t stream) {
+                                  int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream) {
   const FusedQNormRopeKVInsertParam param{
       q_in,        kv_in, q_out,      swa_kv_cache, positions,   cos_sin_cache,
-      raw_out_loc, eps,   num_tokens, num_heads_q,  page_stride,
+      raw_out_loc, eps,   num_tokens, num_heads_q,  page_stride, q_head_norm,
   };
 
   switch (page_bits) {
@@ -392,7 +395,7 @@ void InvokeFusedQNormRopeKVInsert(const __nv_bfloat16* q_in, const __nv_bfloat16
   template void InvokeFusedQNormRopeKVInsert<KV_DTYPE>(                                                    \
       const __nv_bfloat16* q_in, const __nv_bfloat16* kv_in, void* q_out, void* swa_kv_cache,              \
       const int64_t* positions, const __nv_bfloat16* cos_sin_cache, const int32_t* raw_out_loc, float eps, \
-      int num_tokens, int num_heads_q, int64_t page_stride, int page_bits, cudaStream_t stream);
+      int num_tokens, int num_heads_q, int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream);
 INVOKE_FUSED_DSV4_QNORM_ROPE_KV_INSERT_DECLARATION(llm_kernels::utils::KVCacheType::kFp8DsMla);
 INVOKE_FUSED_DSV4_QNORM_ROPE_KV_INSERT_DECLARATION(llm_kernels::utils::KVCacheType::kFp8E4M3);
 #undef INVOKE_FUSED_DSV4_QNORM_ROPE_KV_INSERT_DECLARATION

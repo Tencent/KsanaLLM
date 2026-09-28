@@ -336,7 +336,7 @@ def build_mhc_reduce_sinkhorn(output_dir):
     def get_input_configs():
         iter_params = dict(
             hidden_size=[4096, 5120, 7168],
-            rms_eps=[1e-06],
+            rms_eps=[1e-06, 1e-20],
             mhc_pre_eps=[1e-06],
             mhc_sinkhorn_eps=[1e-06],
             mhc_post_mult_value=[2.0],
@@ -455,7 +455,7 @@ def build_mhc_apply_pre_with_norm(output_dir):
     def get_input_configs():
         iter_params = dict(
             hidden_size=[4096, 5120, 7168],
-            norm_eps=[1e-06],
+            norm_eps=[1e-06, 1e-20],
             mhc_mult=[4],
         )
         return [dict(zip(iter_params, values)) for values in itertools.product(*iter_params.values())]

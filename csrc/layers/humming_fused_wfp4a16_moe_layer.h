@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 
@@ -71,7 +72,7 @@ class HummingFusedWfp4A16MoeLayer : public BaseMoeLayer {
   // The table contains all JIT-compiled kernel variants for all shapes/dtypes compiled
   // by any HummingFusedWfp4A16MoeLayer instance (compiler is the process-global singleton
   // from humming_jit_cache.h, shared across instances).
-  static const std::vector<llm_kernels::nvidia::humming::KernelMeta>* GetJitKernelTable();
+  static const std::deque<llm_kernels::nvidia::humming::KernelMeta>* GetJitKernelTable();
 
  private:
   template <typename T>

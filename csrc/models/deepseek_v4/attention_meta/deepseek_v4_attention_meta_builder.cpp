@@ -36,8 +36,8 @@ void DeepSeekV4FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Shared
     PrepareStoreOutLoc(dsv4_meta.dsa, *shared_meta.GetDSA(), meta, config_);
     PrepareDSAExpandedBlockTable(dsv4_meta.dsa, *shared_meta.GetDSA(), meta, config_);
   }
-  // Chunked-KV offset tensors for the MLA flash path (pure-MLA and MLA+DSA).
-  if (config_.model_config.mla != nullptr && !meta.dp_reqs.empty()) {
+  // CSA2 之后带 DSA 的 dsv4 不再准备 chunked-KV；纯 MLA（dsa == nullptr）仍按块打包。
+  if (config_.model_config.mla != nullptr && config_.model_config.dsa == nullptr && !meta.dp_reqs.empty()) {
     PrepareChunkKV(*shared_meta.GetMLA(), meta, config_);
   }
   if (config_.model_config.dsv4_attn != nullptr) {

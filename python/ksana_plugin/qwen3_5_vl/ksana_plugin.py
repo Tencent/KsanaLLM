@@ -26,6 +26,7 @@ from transformers import AutoProcessor, AutoConfig
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.abspath(os.path.join(current_dir, os.pardir))
 sys.path.append(parent_dir)
+from mm_prefix_cache import hash_image_vision_infos, maybe_replace_image_prefix  # noqa: E402
 grandparent_dir = os.path.abspath(os.path.join(current_dir, os.pardir, os.pardir))
 sys.path.append(grandparent_dir)
 if current_dir not in sys.path:
@@ -143,11 +144,15 @@ class KsanaPlugin:
             rh, rw = smart_resize(
                 ele["resized_height"], ele["resized_width"], factor=size_factor)
         else:
+            # 未配置时不要传入 None，否则会盖掉 smart_resize 的默认上下限并在比较时失败。
             min_pixels = ele.get("min_pixels", None)
             max_pixels = ele.get("max_pixels", None)
-            rh, rw = smart_resize(
-                h_orig, w_orig, factor=size_factor,
-                min_pixels=min_pixels, max_pixels=max_pixels)
+            resize_kwargs = {"factor": size_factor}
+            if min_pixels is not None:
+                resize_kwargs["min_pixels"] = min_pixels
+            if max_pixels is not None:
+                resize_kwargs["max_pixels"] = max_pixels
+            rh, rw = smart_resize(h_orig, w_orig, **resize_kwargs)
 
         if (h_orig, w_orig) != (rh, rw):
             img_rgb = cv2.resize(img_rgb, (rw, rh), interpolation=cv2.INTER_CUBIC)
@@ -320,7 +325,7 @@ class KsanaPlugin:
             text[i] = text[i].replace("<|placeholder|>", image_token)
         return text
 
-    def _prepare_inputs(self, messages, additional_params):
+    def _prepare_inputs(self, messages, additional_params, enable_mm_prefix_cache=False):
         config = self.config
         messages = KsanaPlugin.convert_openai_messages(messages, additional_params)
 
@@ -332,6 +337,15 @@ class KsanaPlugin:
         vision_infos = extract_vision_info(messages)
         image_vision_infos = [
             vi for vi in vision_infos if "image" in vi or "image_url" in vi]
+        video_vision_infos = [
+            vi for vi in vision_infos if "video" in vi or "video_url" in vi]
+        # 开关关闭时不读媒体字节。打开时哈希必须在 resize / ViT 之前完成。
+        image_content_hashes = (
+            hash_image_vision_infos(image_vision_infos) if enable_mm_prefix_cache else None
+        )
+        video_content_hashes = (
+            hash_image_vision_infos(video_vision_infos) if enable_mm_prefix_cache else None
+        )
         has_video = any("video" in vi for vi in vision_infos)
 
         if has_video:
@@ -394,7 +408,10 @@ class KsanaPlugin:
 
         image_grid_thw = inputs.get("image_grid_thw", [])
         video_grid_thw = inputs.get("video_grid_thw", [])
-        return inputs, input_tokens, vision_srt, vision_end, image_grid_thw, video_grid_thw
+        return (
+            inputs, input_tokens, vision_srt, vision_end, image_grid_thw, video_grid_thw,
+            image_content_hashes, video_content_hashes,
+        )
 
     def _scatter_embeds(self, encode_output, input_tokens, vision_srt, vision_end,
                         image_grid_thw, video_grid_thw, inputs):
@@ -467,8 +484,12 @@ class KsanaPlugin:
             return {}, None
         additional_params = kwargs.get("additional_params", {})
 
-        inputs, input_tokens, vision_srt, vision_end, image_grid_thw, video_grid_thw = (
-            self._prepare_inputs(messages, additional_params))
+        (
+            inputs, input_tokens, vision_srt, vision_end, image_grid_thw, video_grid_thw,
+            image_content_hashes, video_content_hashes,
+        ) = self._prepare_inputs(
+            messages, additional_params,
+            enable_mm_prefix_cache=bool(kwargs.get("enable_mm_prefix_cache")))
 
         encode_input = {}
         if "pixel_values" in inputs:
@@ -487,6 +508,8 @@ class KsanaPlugin:
             "image_grid_thw": image_grid_thw,
             "video_grid_thw": video_grid_thw,
             "inputs": inputs,
+            "image_content_hashes": image_content_hashes,
+            "video_content_hashes": video_content_hashes,
         }
         return encode_input, context
 
@@ -498,6 +521,24 @@ class KsanaPlugin:
             encode_output, context["input_tokens"], context["vision_srt"],
             context["vision_end"], context["image_grid_thw"],
             context["video_grid_thw"], context["inputs"],
+        )
+        # scatter 仍按 image/video token id 找区间，替换必须在它之后。
+        enabled = bool(kwargs.get("enable_mm_prefix_cache"))
+        input_tokens = maybe_replace_image_prefix(
+            enabled,
+            input_tokens,
+            vision_srt,
+            context["vision_end"],
+            self.config.image_token_id,
+            context.get("image_content_hashes"),
+        )
+        input_tokens = maybe_replace_image_prefix(
+            enabled,
+            input_tokens,
+            vision_srt,
+            context["vision_end"],
+            self.config.video_token_id,
+            context.get("video_content_hashes"),
         )
         self._write_to_ksana_input(
             ksana_python_input, input_tokens, vision_srt, embeds, additional_tensors)

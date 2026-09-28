@@ -75,7 +75,7 @@ def get_enable_thinking_from_request(
     if not reasoning_parser_name:
         return False
     chat_template_kwargs = getattr(request, "chat_template_kwargs", None)
-    if reasoning_parser_name in ("deepseek_v3", "deepseek_v4"):
+    if reasoning_parser_name in ("deepseek_v3", "deepseek_v4", "deepseek_v41"):
         return (
             chat_template_kwargs is not None
             and chat_template_kwargs.get("thinking") is True

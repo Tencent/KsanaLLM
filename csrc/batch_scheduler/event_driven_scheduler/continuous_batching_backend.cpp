@@ -706,6 +706,11 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
       }
       agg.has_scheduled_req = true;
 
+      // hook 已在准入时写过 persist / fa_cached；此处只覆盖本路径自己 Allocate 的请求。
+      if (!prepared_by_hook) {
+        req->ApplySwaEncoderReplayAfterAllocate(cache_manager, shared_block_num, is_first_prefill_step);
+      }
+
       // Prefix/flexible 命中硬上限 seq-1，shared_token_num 恒小于 seq_token_num，不再走 FullHit 回退。
       if (shared_token_num > 0) {
         size_t planning_prefill_token_num =

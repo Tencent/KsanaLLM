@@ -30,7 +30,6 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
       enable_shared_expert_moe_dispatch_overlap_(
           creation_context.runtime_config.enable_shared_expert_moe_dispatch_overlap),
       enable_shared_expert_moe_overlap_(creation_context.runtime_config.enable_shared_expert_moe_overlap),
-      mla_buffers_(mla_buffers),
       moe_buffer_(moe_buffer) {
   MoeScaleNormMode moe_scale_norm_mode;
   if (model_creation_config.attn_config.layer_info.mla->q_lora_rank != 0) {
@@ -96,7 +95,7 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
 
   // mla should be init after linear, because mla will reuse workspace buffer which is created by linear layers
   mla_ = std::make_shared<MultiHeadLatentAttention>(layer_idx, /*is_neox*/ false, creation_context,
-                                                    model_creation_config, mla_buffers_);
+                                                    model_creation_config, mla_buffers);
 
   tp_comm_ = std::make_shared<TpCommunicator>();
 }

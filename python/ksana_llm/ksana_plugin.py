@@ -21,6 +21,33 @@ from ksana_encoder.multimodal_cache import MultimodalCache
 logger = get_logger(__name__)
 
 
+def mm_prefix_cache_candidates(package_dir):
+    """wheel 把 ksana_plugin 放在包内；源码树则在 python/ksana_plugin。"""
+    package_dir = os.path.abspath(package_dir)
+    return [
+        os.path.join(package_dir, "ksana_plugin", "mm_prefix_cache.py"),
+        os.path.abspath(os.path.join(package_dir, os.pardir, "ksana_plugin", "mm_prefix_cache.py")),
+    ]
+
+
+def load_mm_prefix_cache_module(package_dir):
+    """按文件加载，避免 import ksana_plugin 包时执行各个 VL 插件。"""
+    for path in mm_prefix_cache_candidates(package_dir):
+        if not os.path.isfile(path):
+            continue
+        spec = importlib.util.spec_from_file_location("mm_prefix_cache_standalone", path)
+        if spec is None or spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    raise ImportError("mm_prefix_cache.py was not found next to ksana_llm or in the source tree")
+
+
+_mm_prefix_mod = load_mm_prefix_cache_module(os.path.dirname(os.path.abspath(__file__)))
+should_reraise_preprocess_error = _mm_prefix_mod.should_reraise_preprocess_error
+
+
 @dataclass
 class PluginTimingMetrics:
     """Timing metrics collected during plugin processing."""
@@ -78,7 +105,13 @@ class KsanaPlugin(object):
         self._ksana_plugin = None
         plugin_path = KsanaPlugin.search_plugin_path(config.model_dir, config.plugin_name)
         if plugin_path is None:
+            logger.debug(
+                "Plugin not found: model_dir=%s, plugin_name=%s",
+                config.model_dir,
+                config.plugin_name,
+            )
             return
+        logger.debug("Loading plugin %s from %s", config.plugin_name, plugin_path)
 
         self.remote_mode = config.encoder_url is not None
         if not self.remote_mode:
@@ -215,6 +248,9 @@ class KsanaPlugin(object):
                     plugin_timing_metrics.preprocess_time_ms = (time.time() - start) * 1000
             except Exception as e:  # pylint: disable=broad-except
                 logger.error(f"Plugin preprocess failed: {e}")
+                # 缺 content hash 必须失败到请求入口，不能带着原 image_token_id 入队。
+                if should_reraise_preprocess_error(e):
+                    raise
 
     def _preprocess_before_encode(self, submit_time, router_id, **kwargs):
         """Phase 1 of decoupled preprocessing (in preprocess thread pool): CPU work only.
@@ -234,6 +270,8 @@ class KsanaPlugin(object):
                 return router_id, encode_input, context
             except Exception as e:  # pylint: disable=broad-except
                 logger.error(f"Plugin preprocess_before_encode failed: {e}")
+                if should_reraise_preprocess_error(e):
+                    raise
                 return router_id, None, None
 
     def _encode_remote(self, router_id, encode_input, plugin_timing_metrics):
@@ -282,11 +320,17 @@ class KsanaPlugin(object):
                 encode_output=encode_output, context=context, **kwargs)
         except Exception as e:  # pylint: disable=broad-except
             logger.error(f"Plugin preprocess_after_encode failed: {e}")
+            if should_reraise_preprocess_error(e):
+                raise
 
     @staticmethod
     def _needs_plugin_preprocess(kwargs) -> bool:
-        """Skip plugin scheduling for plain-text requests (no messages / prompt)."""
-        return kwargs.get("messages") is not None or kwargs.get("prompt") is not None
+        """Run only when a plugin owns messages, prompt text, or normalized media."""
+        return (
+            kwargs.get("messages") is not None
+            or kwargs.get("prompt") is not None
+            or kwargs.get("multimodal_data") is not None
+        )
 
     def _preprocess_coupled(self, **kwargs):
         """Coupled preprocessing: submit the full preprocess as a single task to the thread pool."""
@@ -308,8 +352,8 @@ class KsanaPlugin(object):
                    **kwargs):
         """Plugin preprocess entry point.
 
-        Normalizes remote URL / base64 resources in ``messages`` to local
-        temp files (auto-cleaned after the request), then dispatches to the
+        Normalizes remote URL / base64 resources in ``messages`` or
+        ``multimodal_data`` to local temporary files, then dispatches to the
         appropriate preprocessing path.
         """
         # Skip when no plugin loaded, or when request is plain-text.
@@ -320,6 +364,12 @@ class KsanaPlugin(object):
             messages = kwargs.get("messages")
             if messages is not None:
                 kwargs["messages"] = rm.resolve(messages)
+            multimodal_data = kwargs.get("multimodal_data")
+            if multimodal_data and multimodal_data.get("images"):
+                kwargs["multimodal_data"] = {
+                    **multimodal_data,
+                    "images": rm.resolve_images(multimodal_data["images"]),
+                }
 
             return self._preprocess_dispatch(ksana_python_input, **kwargs)
 

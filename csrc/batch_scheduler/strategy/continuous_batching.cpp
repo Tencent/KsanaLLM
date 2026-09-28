@@ -788,6 +788,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     bool is_last_prefill_step = true;
     size_t req_step_block_num = 0;  // block number to be allocated in this step
     size_t shared_token_num = 0;
+    size_t shared_block_num = 0;
     size_t seq_token_num = req->GetPlanningSequenceLen();  // Trying to process remaining prefilling tokens
 
     // Reject empty requests early to prevent size_t underflow in prefix cache logic.
@@ -811,7 +812,6 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
       KLLM_LOG_SCHEDULER << "req_id: " << req->req_id << ", seq token num = " << seq_token_num
                          << ", prepared for prefix cached token num = " << prepared_shared_token_num;
       // Find shared blocks in first step
-      size_t shared_block_num = 0;
       cache_manager_->GetRequestPrefixBlockNumber(req->req_id, req->GetPrefillingTokens(), prepared_shared_token_num,
                                                   shared_block_num, req_step_block_num, shared_token_num);
       if (shared_token_num > 0) {
@@ -914,6 +914,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
           req->req_id, req_step_block_num, req->kv_cache_blocks, req->swa_kv_cache_blocks,
           req->swa_kv_cache_block_idx_offsets, req->mamba_kv_cache_block_id);
       if (status.OK()) {
+        req->ApplySwaEncoderReplayAfterAllocate(cache_manager_, shared_block_num, is_first_prefill_step);
         step_not_kv_cached_token_num += seq_token_num - shared_token_num;
 
         // Prefix/flexible 命中硬上限 seq-1，shared_token_num 恒小于 seq_token_num，不再走 FullHit 回退。

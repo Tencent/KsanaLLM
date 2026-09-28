@@ -137,18 +137,18 @@ inline void GdnBlockLayout::Initialize(const BaseModelConfig& model_config, cons
   }
 
   const int state_version_num = mtp_step_num + 1;
-  // state 池容量与 slot_resource 同口径（max_batch_size * max_pp_batch_num），
+  // state 池容量与 slot_resource 同口径（RuntimeConfig::SlotPoolCapacity()），
   // +1 个 slot 0 = NULL 哨兵。
-  const size_t num_usable_blocks =
-      static_cast<size_t>(runtime_config.max_batch_size) * std::max<size_t>(runtime_config.max_pp_batch_num, 1);
+  const size_t num_usable_blocks = runtime_config.SlotPoolCapacity();
 
   if (num_gdn_layers <= 0 || conv_dim <= 0 || gdn.conv_kernel_dim - 1 <= 0 || num_value_heads <= 0 ||
       gdn.head_v_dim <= 0 || gdn.head_k_dim <= 0 || state_version_num < 1 || num_usable_blocks < 1) {
-    KLLM_THROW(fmt::format("GdnBlockLayout::Initialize invalid geometry: num_gdn_layers={} "
-                              "conv_dim={} conv_state_len={} HV={} V={} K={} state_version_num={} "
-                              "num_usable_blocks={}",
-                              num_gdn_layers, conv_dim, gdn.conv_kernel_dim - 1, num_value_heads, gdn.head_v_dim,
-                              gdn.head_k_dim, state_version_num, num_usable_blocks));
+    KLLM_THROW(
+        fmt::format("GdnBlockLayout::Initialize invalid geometry: num_gdn_layers={} "
+                    "conv_dim={} conv_state_len={} HV={} V={} K={} state_version_num={} "
+                    "num_usable_blocks={}",
+                    num_gdn_layers, conv_dim, gdn.conv_kernel_dim - 1, num_value_heads, gdn.head_v_dim, gdn.head_k_dim,
+                    state_version_num, num_usable_blocks));
   }
 
   lower_layer_idx_ = layer_start_on_node;

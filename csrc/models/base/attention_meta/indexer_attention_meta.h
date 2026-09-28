@@ -18,6 +18,7 @@ struct IndexerAttentionMeta {
   Tensor cu_seq_len_end_tensor;             // view
   Tensor cu_seq_len_k_start_tensor;         // view
   Tensor cu_seq_len_k_end_tensor;           // view
+  Tensor cu_seq_len_blocks_tensor;          // view
   Tensor batch_indices_tensor;              // view
   Tensor compressed_seq_len_offset_tensor;  // view
 
@@ -26,6 +27,7 @@ struct IndexerAttentionMeta {
   std::vector<int> cu_seq_len_end_host;
   std::vector<int> cu_seq_len_k_start_host;
   std::vector<int> cu_seq_len_k_end_host;
+  std::vector<int> cu_seq_len_blocks_host;
   std::vector<int> batch_indices_host;
   // Cumulative compressed lengths: [i] = sum_{j<i} floor(seq_len_j / compress_ratio).
   std::vector<size_t> compressed_seq_len_offset_host;
@@ -43,6 +45,7 @@ struct IndexerAttentionMeta {
     cu_seq_len_end_host.clear();
     cu_seq_len_k_start_host.clear();
     cu_seq_len_k_end_host.clear();
+    cu_seq_len_blocks_host.clear();
     batch_indices_host.clear();
     compressed_seq_len_offset_host.clear();
     total_dp_input_ids_len = 0;

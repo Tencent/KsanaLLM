@@ -57,6 +57,8 @@ class EngineArgs:
     # /health endpoint to detect a pd_v2 Decode node without re-reading the YAML.
     connector_backend: Optional[str] = None
     connector_group_role: Optional[str] = None
+    # 视觉 prefix cache：前处理据此把图像占位换成 pad id。缺省关闭。
+    enable_auto_prefix_cache: bool = False
     # Mooncake master 端口（serving 命令行）；须与 yaml connector 地址对齐（默认 8080/50051）
     mooncake_http_port: int = 8080
     mooncake_rpc_port: int = 50051
@@ -129,9 +131,9 @@ class EngineArgs:
         connector_backend = connector_config.get("backend", None)
         connector_group_role = connector_config.get("group_role", None)
 
-        max_token_len = yaml_config["setting"]["batch_scheduler"].get(
-            "max_token_len", 2048
-        )
+        batch_scheduler = yaml_config["setting"]["batch_scheduler"]
+        max_token_len = batch_scheduler.get("max_token_len", 2048)
+        enable_auto_prefix_cache = bool(batch_scheduler.get("enable_auto_prefix_cache", False))
         # Temporary workaround for DeepSeek-V3.2 compatibility
         # Use the same config class as DeepSeek-V3
         # Can be removed once hf-transformers adds support
@@ -144,6 +146,12 @@ class EngineArgs:
                 # transformers has no hy_v3 config class and the checkpoint ships no remote code.
                 # The C++ engine parses config.json itself; the Python front-end only needs the
                 # raw dict to pick the model type and set up the tokenizer.
+                with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
+                    model_config = json.load(f)
+            elif "deepseek_v41" in str(e):
+                # DeepseekV3Config normalizes model_type to deepseek_v3 and drops the
+                # top-level vision fields. Keep the raw V4.1 config so plugin discovery
+                # uses deepseek_v41 and the multimodal capability remains visible.
                 with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
                     model_config = json.load(f)
             elif "deepseek_v32" in str(e) or "deepseek_v4" in str(e):
@@ -236,6 +244,7 @@ class EngineArgs:
             pooling_type=pooling_type,
             connector_backend=connector_backend,
             connector_group_role=connector_group_role,
+            enable_auto_prefix_cache=enable_auto_prefix_cache,
         )
 
     @classmethod

@@ -8,11 +8,13 @@
 #include <unordered_set>
 
 #include "cache_manager/block_allocator/block_allocator_manager.h"
+#include "configure/environment.h"
 #include "device/device_utils.h"
 #include "global_cache_connector/global_cache_connector_interface.h"
 #include "ipc/ipc_func_wrapper.h"
 #include "runtime/executor_infer_request.h"
 #include "utils/logger.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -91,7 +93,10 @@ void GlobalCachePutWorker::SubmitBatchPut(const std::vector<std::shared_ptr<Exec
     thread_pool_->Submit([this, req_copy, token_snapshot, swa_snapshot, ipc, device_id]() {
       SetDevice(device_id);
       const int fa_put_blocks = PutRequestKVCache(req_copy, *token_snapshot);
-      const int swa_put_blocks = PutRequestSwaCache(req_copy, *token_snapshot, *swa_snapshot);
+      CacheManagerConfig cache_cfg;
+      Singleton<Environment>::GetInstance()->GetCacheManagerConfig(cache_cfg);
+      const int swa_put_blocks =
+          cache_cfg.enable_swa_encoder_replay ? 0 : PutRequestSwaCache(req_copy, *token_snapshot, *swa_snapshot);
       if (ipc) {
         Status status = ipc->ReportGlobalCachePutDone(device_id, req_copy->req_id, fa_put_blocks, swa_put_blocks);
         if (!status.OK()) {

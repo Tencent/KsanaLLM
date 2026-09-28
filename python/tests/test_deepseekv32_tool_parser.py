@@ -1,12 +1,17 @@
 # Copyright 2026 Tencent Inc.  All rights reserved.
 #
 # ==============================================================================
-"""Regression tests for DeepSeek V3.2 / V4 streaming tool parser.
+"""Regression tests for the DeepSeek V3.2 / V4 / V4.1 streaming tool parser.
 
 Locks the withhold/flush buffer semantics of
 ``DeepSeekV32ToolParser.extract_tool_calls_streaming`` (inherited by
-``DeepSeekV4ToolParser``), which previously lost content when a delta ended
-with a potential DSML tag prefix (e.g. "<").
+``DeepSeekV4ToolParser`` and ``DeepSeekV41ToolParser``), which previously lost
+content when a delta ended with a potential DSML tag prefix (e.g. "<").
+
+The three formats differ only in their tag names -- V3.2 uses
+``function_calls``, V4 renames the outer block to ``tool_calls``, and V4.1 adds a
+leading space to every name -- so the tag spellings are derived from the parser
+class attributes instead of being hardcoded per format.
 
 Run from the repository ``python/`` directory:
     PYTHONPATH=. python3 -m pytest tests/test_deepseekv32_tool_parser.py -q
@@ -19,11 +24,7 @@ from openaiapi.tool_parsers.abstract_tool_parser import ToolParserManager
 # package __init__, which imports all parser modules and runs their
 # @register_module decorators, so get_tool_parser() can find them.
 
-# Outer DSML wrapper per parser: V3.2 uses function_calls, V4 uses tool_calls.
-DSML_WRAPPERS = {
-    "deepseek_v32": ("<｜DSML｜function_calls>", "</｜DSML｜function_calls>"),
-    "deepseek_v4": ("<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"),
-}
+DSML_PARSERS = ["deepseek_v32", "deepseek_v4", "deepseek_v41"]
 
 REQUEST = ChatCompletionRequest(
     messages=[],
@@ -37,6 +38,18 @@ REQUEST = ChatCompletionRequest(
 
 def make_parser(parser_name: str):
     return ToolParserManager.get_tool_parser(parser_name)()
+
+
+def dsml_tags(parser_name: str):
+    """Return (bot, eot, invoke, parameter) tag spellings for a DSML parser."""
+    parser = make_parser(parser_name)
+    dsml = parser.dsml_token
+    return (
+        parser.bot_token,
+        parser.eot_token,
+        f"<{dsml}{parser.invoke_tag_name}",
+        f"<{dsml}{parser.parameter_tag_name}",
+    )
 
 
 def drive(parser, chunks):
@@ -80,7 +93,7 @@ def tool_call_blobs(tool_calls):
     return blobs
 
 
-@pytest.mark.parametrize("parser_name", list(DSML_WRAPPERS))
+@pytest.mark.parametrize("parser_name", DSML_PARSERS)
 class TestStreamingWithholdFlush:
     def test_plain_text_with_tag_like_prefix_is_not_lost(self, parser_name):
         """Replay of the incident log: deltas ending with '<' were withheld
@@ -101,14 +114,14 @@ class TestStreamingWithholdFlush:
     def test_pre_tag_text_with_tool_call(self, parser_name):
         """Plain text withheld at '<' followed by a real DSML tool call:
         the pre-tag text must be flushed and the tool call parsed."""
-        bot, eot = DSML_WRAPPERS[parser_name]
+        bot, eot, invoke, _ = dsml_tags(parser_name)
         parser = make_parser(parser_name)
         chunks = [
             "让我查一下",
             "天气。<",  # withheld: may start a DSML tag
-            f"{bot[1:]}\n<｜DSML｜invoke name=\"get_weather\">\n",
+            f"{bot[1:]}\n{invoke} name=\"get_weather\">\n",
             "{\"city\": \"San Francisco\"}\n",
-            "</｜DSML｜invoke>\n",
+            f"</{invoke[1:]}>\n",
             eot,
         ]
         content, tool_calls = drive(parser, chunks)
@@ -120,10 +133,11 @@ class TestStreamingWithholdFlush:
     def test_trailing_text_after_tool_call(self, parser_name):
         """Text after the tool-call section must not be withheld forever by
         the leftover end tag."""
-        bot, eot = DSML_WRAPPERS[parser_name]
+        bot, eot, invoke, _ = dsml_tags(parser_name)
         parser = make_parser(parser_name)
         chunks = [
-            f"{bot}\n<｜DSML｜invoke name=\"get_weather\">\n{{}}\n</｜DSML｜invoke>\n{eot}",
+            f"{bot}\n{invoke} name=\"get_weather\">\n{{}}\n</{invoke[1:]}>"
+            f"\n{eot}",
             "调用完成。",
             "以上。",
         ]
@@ -132,12 +146,13 @@ class TestStreamingWithholdFlush:
         assert len(tool_calls) == 2
 
     def test_xml_parameter_tool_call(self, parser_name):
-        bot, eot = DSML_WRAPPERS[parser_name]
+        bot, eot, invoke, parameter = dsml_tags(parser_name)
         parser = make_parser(parser_name)
         chunks = [
-            f"{bot}\n<｜DSML｜invoke name=\"get_spot\">\n",
-            "<｜DSML｜parameter name=\"city\" string=\"true\">SF</｜DSML｜parameter>\n",
-            f"</｜DSML｜invoke>\n{eot}",
+            f"{bot}\n{invoke} name=\"get_spot\">\n",
+            f"{parameter} name=\"city\" string=\"true\">SF"
+            f"</{parameter[1:]}>\n",
+            f"</{invoke[1:]}>\n{eot}",
         ]
         content, tool_calls = drive(parser, chunks)
         assert content == ""

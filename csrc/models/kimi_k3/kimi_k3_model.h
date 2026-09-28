@@ -67,7 +67,6 @@ class KimiK3DecoderLayer {
   std::shared_ptr<Layernorm> routed_expert_norm_;
   std::shared_ptr<Linear> routed_expert_up_proj_;
 
-  MlaBuffers& mla_buffers_;
   TensorBuffer* const moe_buffer_;
 };
 

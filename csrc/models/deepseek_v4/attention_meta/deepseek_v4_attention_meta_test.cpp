@@ -5,9 +5,13 @@
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta.h"
 
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
+#include <vector>
 
 #include "gtest/gtest.h"
+#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_builder.h"
+#include "runtime/forward_request.h"
 
 namespace ksana_llm {
 
@@ -26,8 +30,6 @@ class MqaSharedAttentionMetaTest : public testing::Test {
   void SetUp() override {
     meta_.layer_num_on_node = kLayers;
     meta_.swa_block_size = kSwaBlockSize;
-    meta_.attn_dp_group_id = 1;
-    meta_.attn_dp_rank_id = 0;
 
     meta_.layer_swa_kv_cache_ptr_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {2ul + kLayers});
     meta_.layer_tail_attn_cache_ptr_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1ul + kLayers});
@@ -80,6 +82,111 @@ TEST_F(MqaSharedAttentionMetaTest, InvalidPoolBlockNumThrows) {
   EXPECT_THROW(meta_.ResolveSwaBasePointers(pool_base, 0), std::runtime_error);
   EXPECT_THROW(meta_.ResolveSwaBasePointers(pool_base, -1), std::runtime_error);
   EXPECT_FALSE(meta_.layer_kv_cache_ptr_initialized);
+}
+
+// T04：c4 overlap 短 suffix 时 start_write_pos 会落到已缓存 FA 末 4 token；host write_plan 必须丢掉。
+TEST(CompressorPrefillPlanTest, C4ShortSuffixWritePlanSkipsFaCached) {
+  constexpr int kC4Ratio = 4;
+  constexpr int kSeqLen = 1027;
+  constexpr int kSkip = 768;
+  constexpr int kFaCached = 1024;
+
+  auto tokens = std::make_shared<std::vector<int>>(kSeqLen, 1);
+  ForwardRequest req;
+  req.forwarding_tokens = tokens;
+  req.kv_cached_token_num = kSkip;
+  req.prefix_cache_len = kSkip;
+  req.fa_cached_token_num = kFaCached;
+
+  EXPECT_EQ(req.GetInputIdsLength(), static_cast<size_t>(kSeqLen - kSkip));
+  EXPECT_TRUE(ShouldSkipCompressorTailRead(req));
+
+  std::vector<const ForwardRequest*> dp_reqs = {&req};
+  std::vector<llm_kernels::nvidia::PrefillPlan> compress_plans;
+  std::vector<llm_kernels::nvidia::PrefillPlan> write_plans;
+  AppendPrefillPlans(dp_reqs, kC4Ratio, /*is_overlap=*/true, &compress_plans, &write_plans);
+
+  ASSERT_FALSE(write_plans.empty());
+  for (const auto& plan : write_plans) {
+    EXPECT_GE(plan.position, static_cast<uint32_t>(kFaCached));
+  }
+  bool compress_covers_replay_window = false;
+  for (const auto& plan : compress_plans) {
+    if (plan.position >= static_cast<uint32_t>(kSkip) && plan.position < static_cast<uint32_t>(kFaCached)) {
+      compress_covers_replay_window = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(compress_covers_replay_window);
+
+  req.fa_cached_token_num = 0;
+  EXPECT_FALSE(ShouldSkipCompressorTailRead(req));
+  compress_plans.clear();
+  write_plans.clear();
+  AppendPrefillPlans(dp_reqs, kC4Ratio, /*is_overlap=*/true, &compress_plans, &write_plans);
+  bool wrote_cached_fa_tail = false;
+  for (const auto& plan : write_plans) {
+    if (plan.position < static_cast<uint32_t>(kFaCached)) {
+      wrote_cached_fa_tail = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(wrote_cached_fa_tail);
+}
+
+// 混批：fa_cached>0 会切整批 host plan；fa_cached==0 请求的条目必须与单独建 plan 一致。
+TEST(CompressorPrefillPlanTest, MixedBatchFaCachedZeroMatchesSoloHostPlan) {
+  constexpr int kC4Ratio = 4;
+  constexpr int kSeqLen = 1027;
+  constexpr int kSkip = 768;
+  constexpr int kFaCached = 1024;
+
+  auto replay_tokens = std::make_shared<std::vector<int>>(kSeqLen, 1);
+  ForwardRequest replay_req;
+  replay_req.forwarding_tokens = replay_tokens;
+  replay_req.kv_cached_token_num = kSkip;
+  replay_req.prefix_cache_len = kSkip;
+  replay_req.fa_cached_token_num = kFaCached;
+
+  auto normal_tokens = std::make_shared<std::vector<int>>(kSeqLen, 2);
+  ForwardRequest normal_req;
+  normal_req.forwarding_tokens = normal_tokens;
+  normal_req.kv_cached_token_num = kSkip;
+  normal_req.prefix_cache_len = kSkip;
+  normal_req.fa_cached_token_num = 0;
+
+  std::vector<llm_kernels::nvidia::PrefillPlan> solo_compress;
+  std::vector<llm_kernels::nvidia::PrefillPlan> solo_write;
+  AppendPrefillPlans({&normal_req}, kC4Ratio, /*is_overlap=*/true, &solo_compress, &solo_write);
+
+  std::vector<llm_kernels::nvidia::PrefillPlan> mixed_compress;
+  std::vector<llm_kernels::nvidia::PrefillPlan> mixed_write;
+  AppendPrefillPlans({&replay_req, &normal_req}, kC4Ratio, /*is_overlap=*/true, &mixed_compress, &mixed_write);
+
+  std::vector<uint32_t> mixed_normal_write_pos;
+  for (const auto& plan : mixed_write) {
+    if (plan.batch_id == 1) {
+      mixed_normal_write_pos.push_back(plan.position);
+    }
+  }
+  std::vector<uint32_t> solo_write_pos;
+  for (const auto& plan : solo_write) {
+    EXPECT_EQ(plan.batch_id, 0u);
+    solo_write_pos.push_back(plan.position);
+  }
+  EXPECT_EQ(mixed_normal_write_pos, solo_write_pos);
+
+  std::vector<uint32_t> mixed_normal_compress_pos;
+  for (const auto& plan : mixed_compress) {
+    if (plan.batch_id == 1) {
+      mixed_normal_compress_pos.push_back(plan.position);
+    }
+  }
+  std::vector<uint32_t> solo_compress_pos;
+  for (const auto& plan : solo_compress) {
+    solo_compress_pos.push_back(plan.position);
+  }
+  EXPECT_EQ(mixed_normal_compress_pos, solo_compress_pos);
 }
 
 }  // namespace ksana_llm

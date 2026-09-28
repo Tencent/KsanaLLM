@@ -12,7 +12,9 @@ logger = get_logger(__name__)
 
 
 # Qwen3 and GLM versions 4.5, 4.7, 5, etc. all share the same reasoning parser.
-@ReasoningParserManager.register_module(["qwen3", "glm45", "deepseek_v4"])
+# DeepSeek-V4 / V4.1 also delimit their reasoning with <think>...</think>.
+@ReasoningParserManager.register_module(
+    ["qwen3", "glm45", "deepseek_v4", "deepseek_v41"])
 class Qwen3ReasoningParser(ReasoningParser):
     """
     Reasoning parser for the Qwen3 model.

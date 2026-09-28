@@ -504,5 +504,41 @@ TEST_F(QueryHookTest, LocalPrefixHitUsesPartialWorkload) {
   EXPECT_EQ(req->GetPlanningWorkload().prefill_token_num, 1u);
 }
 
+// T08：shared_token_num 与 FA block 乘积脱钩时，skip 用 token，fa_cached 用 FA 块数。
+TEST_F(QueryHookTest, EncoderReplaySkipUsesSharedTokenNotBlockProduct) {
+  auto env = Singleton<Environment>::GetInstance();
+  CacheManagerConfig old_cfg;
+  env->GetCacheManagerConfig(old_cfg);
+  CacheManagerConfig cfg = old_cfg;
+  cfg.enable_swa_encoder_replay = true;
+  env->SetCacheManagerConfig(cfg);
+
+  ON_CALL(*mock_cm_,
+          GetRequestPrefixBlockNumber(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+      .WillByDefault([](int64_t, const std::vector<int>&, size_t, size_t& shared_block_num, size_t& req_step_block_num,
+                        size_t& shared_token_num) {
+        shared_block_num = 4;
+        shared_token_num = 768;
+        req_step_block_num = 2;
+        return Status();
+      });
+  ON_CALL(*mock_cm_, AllocateRequestBlocks(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+      .WillByDefault([](int64_t, size_t, std::vector<int>& kv, std::vector<int>& swa, std::vector<size_t>& off, int&) {
+        kv = {1, 2, 3, 4, 5};
+        swa = {10, 11};
+        off = {0, 1};
+        return Status();
+      });
+
+  auto req = MakeHookTestRequest(960, 2000);
+  req->block_token_num = 256;
+  hook_->Process({req}, context_);
+
+  EXPECT_EQ(req->GetPlanningWorkload().prefill_start_offset, 768u);
+  EXPECT_NE(req->GetPlanningWorkload().prefill_start_offset, 4u * 256u);
+  EXPECT_EQ(req->fa_cached_token_num, 1024u);
+  env->SetCacheManagerConfig(old_cfg);
+}
+
 }  // namespace
 }  // namespace ksana_llm

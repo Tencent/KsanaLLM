@@ -1,0 +1,874 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "models/deepseek_v41/deepseek_v41_model.h"
+
+#include <algorithm>
+#include <filesystem>
+
+#include "configure/environment.h"
+#include "device/device_utils.h"
+#include "layers/assemble_tokens_hidden_layer.h"
+#include "layers/emb_lookup_layer.h"
+#include "models/base/model_input.h"
+#include "models/base/utils.h"
+#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "models/deepseek_v41/deepseek_v41_config_parser.h"
+#include "models/deepseek_v41/deepseek_v41_dspark.h"
+#include "models/deepseek_v41/deepseek_v41_mtp_draft_model.h"
+#include "modules/engram/engram_hash.h"
+#include "profiler/profile_event.h"
+#include "runtime/profile_metrics.h"
+#include "utils/logger.h"
+#include "utils/singleton.h"
+#include "utils/status.h"
+#include "utils/utils.h"
+
+namespace ksana_llm {
+
+/**************************************************************************
+ * DeepSeekV41DecoderLayer
+ **************************************************************************/
+
+DeepSeekV41DecoderLayer::DeepSeekV41DecoderLayer(int layer_idx, bool is_moe, LayerCreationContext& creation_context,
+                                                 ModelCreationConfig& model_creation_config, MhcBuffers& mhc_buffers,
+                                                 Dsv41AttnBuffer& dsv41_attn_buffer, TensorBuffer* moe_buffer)
+    : layer_idx_(layer_idx),
+      rank_(creation_context.rank),
+      is_moe_(is_moe),
+      is_first_global_sublayer_(layer_idx == 0),
+      enable_full_shared_expert_(creation_context.runtime_config.enable_full_shared_expert),
+      moe_buffer_(moe_buffer) {
+  const auto* v41_config = dynamic_cast<const DeepSeekV41Config*>(creation_context.base_cfg);
+  KLLM_CHECK_WITH_INFO(v41_config != nullptr, "DeepSeekV41DecoderLayer requires DeepSeekV41Config");
+  image_token_id_ = v41_config->image_token_id;
+  vision_enabled_ = v41_config->vision_enabled;
+  MoeScaleNormMode moe_scale_norm_mode = MoeScaleNormMode::RE_NORM;
+  const std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
+
+  // Shift-mHC: the pre coefficients of this sublayer are published for the *next* one, so
+  // the fold-in of layer 0's attention uses the one-hot identity mix (is_first_sublayer).
+  pre_attention_mhc_ = std::make_unique<Mhc>(layer_prefix + ".hc_attn", creation_context, mhc_buffers,
+                                             layer_prefix + ".input_layernorm.weight");
+  post_attention_mhc_ = std::make_unique<Mhc>(layer_prefix + ".hc_ffn", creation_context, mhc_buffers,
+                                              layer_prefix + ".post_attention_layernorm.weight");
+
+  add_ = std::make_shared<Add>(creation_context);
+
+  if (is_moe) {
+    shared_expert_ = std::make_shared<SharedExpertLayer>(layer_idx, creation_context, model_creation_config,
+                                                         ".mlp.shared_expert.{}.weight");
+    expert_gate_ = std::make_shared<Linear>(layer_prefix + ".mlp.gate.weight", creation_context,
+                                            model_creation_config.attn_config.layer_info.quant_backend);
+
+    // DeepSeek-V4.1 gates every layer with a learned router plus a per-layer correction bias.
+    // For image-span tokens the VL checkpoint supplies a second bias. TopK selects experts from
+    // scores + selected_bias, while routing weights still come from the unbiased scores.
+    // `image_token_id` and the aligned input-id view select the bias per token downstream.
+    //
+    // TODO(winminkong): the DSv4 hash-routing variant (`mlp.gate.tid2eid` +
+    // `input_ids`-driven expert lookup) is not ported: the v41 config parser forces
+    // num_hash_layers to 0 and the checkpoint ships no tid2eid tensor.
+    KLLM_CHECK_WITH_INFO(model_creation_config.attn_config.layer_info.moe != nullptr,
+                         "DeepSeekV41 MoE layer requires a non-null moe config");
+    if (model_creation_config.attn_config.layer_info.moe->use_e_score_correction_bias) {
+      if (vision_enabled_) {
+        moe_ = std::make_shared<MoE>(
+            layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight",
+            layer_prefix + ".mlp.experts.down_proj.weight", layer_prefix + ".mlp.gate.e_score_correction_bias",
+            layer_prefix + ".mlp.gate.e_score_correction_bias_vl", image_token_id_, creation_context,
+            moe_scale_norm_mode);
+      } else {
+        moe_ = std::make_shared<MoE>(layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight",
+                                     layer_prefix + ".mlp.experts.down_proj.weight",
+                                     layer_prefix + ".mlp.gate.e_score_correction_bias", creation_context,
+                                     moe_scale_norm_mode);
+      }
+    } else {
+      KLLM_LOG_WARNING << "DeepSeekV41 layer " << layer_idx
+                       << ": use_e_score_correction_bias is off; the checkpoint always ships gate.bias";
+      moe_ =
+          std::make_shared<MoE>(layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight",
+                                layer_prefix + ".mlp.experts.down_proj.weight", creation_context, moe_scale_norm_mode);
+    }
+  } else {
+    mlp_ = std::make_shared<TwoLayeredFFN>(layer_idx, creation_context, model_creation_config);
+  }
+
+  mqa_ = std::make_shared<Dsv41Mqa>(layer_idx, /*is_neox*/ false, creation_context, model_creation_config,
+                                    dsv41_attn_buffer);
+
+  tp_comm_ = std::make_shared<TpCommunicator>();
+}
+
+Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
+                                        ForwardingContext& forwarding_context) {
+  PROFILE_EVENT_SCOPE(decoder_layer_forward,
+                      fmt::format("dsv41_decoder_layer{}_seq{}", layer_idx_, residual_buffer[0].shape[0]), rank_);
+  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
+  CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.GetForwardingBuffers()->shared_buffer);
+
+  // ==================== ATTN block start ====================
+  // ATTN Shift-mHC pre + fused RMSNorm
+  STATUS_CHECK_RETURN(
+      pre_attention_mhc_->PreShiftForwardWithNorm(residual_buffer, hidden_buffer_tensors_0, is_first_global_sublayer_));
+
+  // ATTN core
+  {
+    PROFILE_EVENT_SCOPE(attn, "attn", forwarding_context.GetCurrentRank());
+    MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, attn_t);
+    STATUS_CHECK_RETURN(mqa_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context));
+    tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
+    MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
+  }
+
+  // ATTN mhc post
+  STATUS_CHECK_RETURN(pre_attention_mhc_->PostForward(hidden_buffer_tensors_0, residual_buffer));
+  // ==================== ATTN block end ======================
+
+  // ==================== FFN block start ====================
+  // FFN Shift-mHC pre + fused RMSNorm
+  STATUS_CHECK_RETURN(post_attention_mhc_->PreShiftForwardWithNorm(residual_buffer, hidden_buffer_tensors_0,
+                                                                   /*is_first_sublayer=*/false));
+
+  const size_t dp_group_id = forwarding_context.GetModelInput()->attn_dp_group_id_;
+  const int dp_token_offset = forwarding_context.GetModelInput()->attn_dp_group_offsets_[dp_group_id];
+  const size_t dp_context_tokens = forwarding_context.GetModelInput()->dp_context_tokens;
+  const size_t dp_decode_tokens = forwarding_context.GetModelInput()->dp_decode_tokens;
+  const size_t dp_token_size = std::max(dp_context_tokens + dp_decode_tokens, 1ul);
+  const size_t org_token_size = residual_buffer[0].shape[0];
+  const size_t token_hidden_stat_bytes = residual_buffer[0].GetTotalBytes() / org_token_size;
+  const size_t dp_bytes_offset = dp_token_offset * token_hidden_stat_bytes;
+  const size_t dp_bytes = dp_token_size * token_hidden_stat_bytes;
+
+  KLLM_LOG_DEBUG << fmt::format(
+      "rank: {}, dp_group_id: {}, dp_token_offset: {}, dp_context_tokens: {}, dp_decode_tokens: {}, dp_token_size: {}, "
+      "dp_bytes_offset: {}, dp_bytes: {}",
+      forwarding_context.GetCurrentRank(), dp_group_id, dp_token_offset, dp_context_tokens, dp_decode_tokens,
+      dp_token_size, dp_bytes_offset, dp_bytes);
+
+  // EP + DP data exchange: with expert parallelism the MoE only sees this DP group's tokens,
+  // so the slice has to be moved in before the FFN and restored after it. This is a
+  // correctness requirement of EP+DP, not one of the multi-stream optimizations skipped below.
+  const bool ep_dp_memcpy_active = forwarding_context.GetModelCommunicator() && enable_full_shared_expert_;
+  if (ep_dp_memcpy_active) {
+    PROFILE_EVENT_SCOPE(Dsv41LayerForward, fmt::format("Dsv41LayerForward_Memcpy_seq{}", residual_buffer[0].shape[0]),
+                        rank_);
+    std::swap(reduce_buffer_tensors, hidden_buffer_tensors_0);
+    Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+    MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>(), reduce_buffer_tensors[0].GetPtr<void>() + dp_bytes_offset,
+                dp_bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
+    hidden_buffer_tensors_0[0].shape = {dp_token_size, reduce_buffer_tensors[0].shape[1]};
+    reduce_buffer_tensors[0].shape = hidden_buffer_tensors_0[0].shape;
+  }
+
+  // FFN core — routed-expert gating + MoE + shared MLP + fusion add.
+  {
+    PROFILE_EVENT_SCOPE(ffn, "ffn", forwarding_context.GetCurrentRank());
+    MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, ffn_t);
+    STATUS_CHECK_RETURN(
+        CommonMlp(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
+
+    if (ep_dp_memcpy_active) {
+      PROFILE_EVENT_SCOPE(Dsv41LayerForward, fmt::format("Dsv41LayerForward_Memcpy_seq{}", residual_buffer[0].shape[0]),
+                          rank_);
+      std::swap(reduce_buffer_tensors, hidden_buffer_tensors_0);
+      Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+      MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>() + dp_bytes_offset, reduce_buffer_tensors[0].GetPtr<void>(),
+                  dp_bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
+      hidden_buffer_tensors_0[0].shape = {residual_buffer[0].shape[0], reduce_buffer_tensors[0].shape[1]};
+      reduce_buffer_tensors[0].shape = hidden_buffer_tensors_0[0].shape;
+      residual_buffer[0].shape = hidden_buffer_tensors_0[0].shape;
+    }
+
+    tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
+    MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kFfn, ffn_t);
+  }
+
+  // FFN mhc post
+  STATUS_CHECK_RETURN(post_attention_mhc_->PostForward(hidden_buffer_tensors_0, residual_buffer));
+  // ==================== FFN block end ====================
+  return Status();
+}
+
+Status DeepSeekV41DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_0,
+                                          std::vector<Tensor>& reduce_buffer_tensors, const bool is_multi_token_forward,
+                                          ForwardingContext& forwarding_context) {
+  size_t seq_len = hidden_buffer_tensors_0[0].shape[0];
+  size_t hidden_units = hidden_buffer_tensors_0[0].shape[1];
+
+  PROFILE_EVENT_SCOPE(DS_CommonMlp_seq_len_,
+                      fmt::format("DS_CommonMlp_seq_len_{}_hidden_units_{}", seq_len, hidden_units),
+                      forwarding_context.GetCurrentRank());
+
+  if (!is_moe_) {
+    PROFILE_EVENT_SCOPE(CommonMlp, "CommonMlp", forwarding_context.GetCurrentRank());
+    mlp_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context);
+  } else {
+    // TODO(winminkong): SERIAL only. DeepSeekV4DecoderLayer::CommonMlp additionally implements
+    // FULL (shared expert on a secondary stream, enable_shared_expert_moe_overlap) and
+    // DISPATCH (DeepEP dispatch overlap, enable_shared_expert_moe_dispatch_overlap +
+    // BindOverlapForwardContext). Neither is built for DeepSeek-V4.1 in this round, which is
+    // why no multi-stream buffers are allocated in CreateLayers() and
+    // AttachSharedExpertForOverlap() is never called.
+    CREATE_BUFFER_SCOPE(moe_buffer_tensors, moe_buffer_);
+    auto& gated_buffer_ = moe_buffer_tensors;
+
+    {
+      PROFILE_EVENT_SCOPE(expert_gate, "expert_gate", forwarding_context.GetCurrentRank());
+      STATUS_CHECK_RETURN(expert_gate_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0]));
+    }
+    {
+      PROFILE_EVENT_SCOPE(moe, "MOE", forwarding_context.GetCurrentRank());
+      Tensor routing_input_ids;
+      const Tensor* routing_input_ids_ptr = nullptr;
+      if (vision_enabled_) {
+        const Tensor& all_input_ids = forwarding_context.GetModelInput()->input_ids;
+        size_t token_offset = 0;
+        if (forwarding_context.GetModelCommunicator() && enable_full_shared_expert_) {
+          const size_t dp_group_id = forwarding_context.GetModelInput()->attn_dp_group_id_;
+          token_offset = forwarding_context.GetModelInput()->attn_dp_group_offsets_[dp_group_id];
+        }
+        routing_input_ids = all_input_ids.GetView({seq_len}, token_offset);
+        routing_input_ids_ptr = &routing_input_ids;
+      }
+      STATUS_CHECK_RETURN(moe_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], reduce_buffer_tensors[0],
+                                        moe_buffer_tensors, routing_input_ids_ptr));
+    }
+    {
+      PROFILE_EVENT_SCOPE(CommonShareMlp, "CommonShareMlp", forwarding_context.GetCurrentRank());
+      STATUS_CHECK_RETURN(shared_expert_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors,
+                                                  is_multi_token_forward, forwarding_context));
+    }
+
+    if (forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_) {
+      PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
+      STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_tensors[0], moe_buffer_tensors[0], reduce_buffer_tensors));
+    } else {
+      PROFILE_EVENT_SCOPE(add_layer, "add_layer", forwarding_context.GetCurrentRank());
+      STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
+    }
+  }
+  return Status();
+}
+
+/**************************************************************************
+ * DeepSeekV41Model
+ **************************************************************************/
+
+DeepSeekV41Model::DeepSeekV41Model(const RuntimeConfig& runtime_config, const int rank,
+                                   std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
+                                   std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
+    : CommonModel(runtime_config, rank, context),
+      first_k_dense_replace_(base_model_config_->moe ? base_model_config_->moe->first_k_dense_replace : 0) {
+  ModelRunConfig model_run_config;
+  model_run_config.position_encoding = PositionEncoding::ROPE;
+
+  CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
+}
+
+Status DeepSeekV41Model::Forward(std::shared_ptr<BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
+                                 HiddenUnitDeviceBuffer* hidden_unit, RunMode run_mode, size_t model_input_slot,
+                                 const int64_t* prev_ring_dev, bool gpu_input_already_prepared) {
+  struct ForwardRequestsGuard {
+    std::vector<ForwardRequest>*& slot;
+    ~ForwardRequestsGuard() { slot = nullptr; }
+  } guard{forward_reqs_};
+  forward_reqs_ = &forward_reqs;
+  return CommonModel::Forward(base_weight, forward_reqs, hidden_unit, run_mode, model_input_slot, prev_ring_dev,
+                              gpu_input_already_prepared);
+}
+
+void DeepSeekV41Model::RegisterInflightResources(InflightResourceManager& mgr) {
+  // V4.1 reuses the V4 "compressor_slot" pool for the ratio-2 ring state; the V4.1
+  // attention meta creator wires it into compressor_v41 (see WireInflightResources).
+  auto slot_res = std::make_shared<CompressorSlotResource>();
+  slot_res->Init(runtime_config_);
+  mgr.RegisterResource("compressor_slot", std::move(slot_res));
+}
+
+Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
+                                      ModelCreationConfig& model_creation_config) {
+  const DataType weight_type = model_creation_config.attn_config.layer_info.base_cfg->weight_data_type;
+  const size_t max_token_num = creation_context.runtime_config.max_step_token_num;
+  const size_t hidden_units = model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
+  const size_t moe_buffer_size = max_token_num * hidden_units;
+
+  KLLM_CHECK_WITH_INFO(creation_context.base_cfg->mhc != nullptr, "DeepSeekV41 requires a non-null mhc config");
+  // The shift-mHC scheme carries `H^pre` between sublayers through a shared device buffer, so
+  // every sublayer of the model must run in one process. Under pipeline parallelism the first
+  // sublayer of a non-first rank would fold with a stale/absent buffer.
+  // TODO(winminkong): supporting PP needs the coefficients to travel with the pipeline
+  // payload (sglang passes `pre_mix` through PPProxyTensors and seeds each stage with an
+  // identity mix). Until then, fail loudly instead of producing wrong numbers.
+  KLLM_CHECK_WITH_INFO(pipeline_config_.lower_layer_idx == 0,
+                       "deepseek_v41 shift-mHC does not support pipeline parallelism yet "
+                       "(pipeline_config_.lower_layer_idx must be 0)");
+
+  v41_config_ = std::dynamic_pointer_cast<DeepSeekV41Config>(base_model_config_);
+  KLLM_CHECK_WITH_INFO(v41_config_ != nullptr, "DeepSeekV41Model requires a DeepSeekV41Config");
+
+  Mhc::CreateBuffers(CommonModel::GetBufferManager(), *creation_context.base_cfg->mhc, creation_context.runtime_config,
+                     mhc_buffers_);
+  moe_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
+
+  // Pre-allocate the shared Dsv41AttnBuffer (kv_compressed_output, topk_indices).
+  STATUS_CHECK_RETURN(Dsv41Mqa::CreateBuffers(CommonModel::GetBufferManager(), model_creation_config.attn_config,
+                                              creation_context.runtime_config, dsv41_attn_buffer_));
+
+  initial_mhc_ = std::make_unique<Mhc>("", creation_context, mhc_buffers_);
+
+  for (int layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= pipeline_config_.upper_layer_idx; ++layer_idx) {
+    const bool is_moe = layer_idx >= first_k_dense_replace_;
+    layers_[layer_idx] = std::make_shared<DeepSeekV41DecoderLayer>(
+        layer_idx, is_moe, creation_context, model_creation_config, mhc_buffers_, dsv41_attn_buffer_, moe_buffer_);
+  }
+
+  if (context_->global->IsSamplingNode()) {
+    nextn_final_shift_mhc_ = std::make_unique<Mhc>("", creation_context, mhc_buffers_);
+  }
+
+  // `late_layer_start` (the first layer after the last KV source layer) is the boundary
+  // decoder SWA bounded replay will switch on: the layers from here on only "owe" their own
+  // sliding-window KV during prefill, because the compressed KV and the index keys were
+  // already produced over the whole prompt by the source layers. 21 for this checkpoint
+  // (max(kv_source_layer_ids) + 1).
+  //
+  // Reserved interface: the flag itself is rejected at config parse time until the tail meta
+  // can be built (see csrc/models/deepseek_v41/attention_meta/deepseek_v41_late_layer_tail.h).
+  // Deriving the boundary here anyway keeps the config plumbing exercised and gives the
+  // forward path a value to switch on once the tail lands.
+  late_layer_start_ = static_cast<int>(v41_config_->dsv41_attn ? v41_config_->dsv41_attn->LateLayerStart() : 0);
+  KLLM_LOG_DEBUG << "deepseek_v41: late_layer_start=" << late_layer_start_
+                 << " (decoder SWA bounded replay reserved, not active)";
+
+  // Engram (n-gram hash memory) on the layers listed in `engram_layer_ids`.
+  if (EngramActive()) {
+    STATUS_CHECK_RETURN(CreateEngram(creation_context, *v41_config_));
+  }
+
+  if (pipeline_config_.lower_nextn_layer_idx >=
+      static_cast<int>(model_creation_config.attn_config.layer_info.base_cfg->num_layer)) {
+    // DSpark is enabled by a non-zero block size; match the runtime clearing of
+    // dspark_block_size (which does not reset the dspark pointer) when mtp_step_num==0.
+    const bool enable_dspark = base_model_config_->dspark != nullptr &&
+                               base_model_config_->dspark->dspark_block_size > 0 &&
+                               creation_context.runtime_config.mtp_step_num > 0;
+
+    // TODO(winminkong): only the DSpark draft head is ported. The classic MTP layer
+    // (e_proj / h_proj / enorm / hnorm, i.e. DeepSeekV4MtpLayer) has no weights in the V4.1
+    // checkpoint, so when DSpark is off (mtp_step_num == 0 clears dspark_block_size at
+    // config time) there is nothing to build — deliberately no fallback path.
+    if (!enable_dspark) {
+      KLLM_LOG_INFO << "deepseek_v41: DSpark draft head is disabled (dspark_block_size="
+                    << (base_model_config_->dspark ? base_model_config_->dspark->dspark_block_size : 0)
+                    << ", mtp_step_num=" << creation_context.runtime_config.mtp_step_num
+                    << "); no speculative layer is created";
+      return Status();
+    }
+
+    const size_t num_target = base_model_config_->dspark->dspark_target_layer_ids.size();
+    dspark_hidden_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, base_model_config_->weight_data_type,
+                                   {creation_context.runtime_config.max_step_token_num * hidden_units * num_target});
+
+    for (int layer_idx = pipeline_config_.lower_nextn_layer_idx; layer_idx <= pipeline_config_.upper_nextn_layer_idx;
+         ++layer_idx) {
+      const bool is_moe = layer_idx >= first_k_dense_replace_;
+      layers_[layer_idx] = std::make_shared<DeepSeekV41DecoderLayer>(
+          layer_idx, is_moe, creation_context, model_creation_config, mhc_buffers_, dsv41_attn_buffer_, moe_buffer_);
+      dspark_layers_[layer_idx] = std::make_shared<DeepSeekV41DSparkLayer>(
+          layer_idx, creation_context, model_creation_config, layers_[layer_idx], /*is_embed_layer=*/
+          layer_idx == pipeline_config_.lower_nextn_layer_idx,                    /*is_head_layer=*/
+          layer_idx == pipeline_config_.upper_nextn_layer_idx, &dspark_hidden_tensor_);
+    }
+    nextn_layer_idx_ = pipeline_config_.lower_nextn_layer_idx;
+
+    if (context_->global->IsSamplingNode()) {
+      // Draft head weights: the last stage owns `norm.weight` (mapped to the internal
+      // `shared_head.norm` name) plus markov_head / confidence_head.
+      const std::string layer_prefix = fmt::format("model.layers.{}", pipeline_config_.upper_nextn_layer_idx);
+      nextn_shared_head_norm_ = std::make_unique<Layernorm>(
+          layer_prefix + ".shared_head.norm.weight",
+          model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps, creation_context);
+
+      dspark_markov_head_ = std::make_unique<DSparkMarkovHead>(
+          layer_prefix + ".markov_head.markov_w1.weight", layer_prefix + ".markov_head.markov_w2.weight",
+          creation_context, model_creation_config.attn_config.layer_info.quant_backend);
+
+      dspark_step_token_ids_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT32,
+                                      {static_cast<size_t>(creation_context.runtime_config.max_batch_size)});
+      dspark_step_token_ids_host_.resize(creation_context.runtime_config.max_batch_size);
+      dspark_block_size_ = base_model_config_->dspark->dspark_block_size;
+
+      dspark_layer_ = std::make_unique<DSparkLayer>();
+      dspark_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
+    }
+
+    // DraftModel for MTP/DSpark speculative decoding (non-owning refs, layers stay owned by
+    // the model).
+    draft_model_ = std::make_unique<DeepSeekV41MtpDraftModel>(
+        &dspark_layers_, nextn_shared_head_norm_.get(), nextn_final_shift_mhc_.get(),
+        pipeline_config_.lower_nextn_layer_idx, pipeline_config_.upper_nextn_layer_idx);
+  }
+
+  return Status();
+}
+
+Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_context,
+                                              std::vector<Tensor>& residual_buffer, bool is_multi_token_forward,
+                                              size_t& dspark_slot_out) {
+  const bool use_dspark = base_model_config_->dspark != nullptr && dspark_layer_ != nullptr;
+  const size_t num_target_layers = use_dspark ? base_model_config_->dspark->dspark_target_layer_ids.size() : 0;
+  const size_t token_num = residual_buffer[0].shape[0];
+  const size_t hidden_bytes = base_model_config_->hidden_units * GetTypeSize(residual_buffer[0].dtype);
+  const size_t dst_pitch = num_target_layers * hidden_bytes;
+  size_t dspark_slot = 0;
+
+  for (int layer_idx = forwarding_context.GetPipelineConfig().lower_layer_idx;
+       layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
+    // Engram first: it adds this layer's gathered n-gram bias to the residual stream before
+    // anything reads that residual. The gather itself was kicked off by SubmitStep at the top
+    // of LayerForward.
+    if (engram_module_.HasLayer(layer_idx)) {
+      const Tensor* input_ids = v41_config_->vision_enabled ? &forwarding_context.GetModelInput()->input_ids : nullptr;
+      STATUS_CHECK_RETURN(engram_module_.ApplyLayer(layer_idx, residual_buffer, forwarding_context, input_ids,
+                                                    v41_config_->image_token_id));
+    }
+
+    // Then capture the hidden states of the DSpark target layers, reduce-mean over the hc axis
+    // on the fly.
+    if (use_dspark && base_model_config_->dspark->dspark_target_layer_ids.count(layer_idx) > 0) {
+      STATUS_CHECK_RETURN(dspark_layer_->ForwardCaptureMeanReduce(
+          dspark_hidden_tensor_.template GetPtr<uint8_t>() + dspark_slot * hidden_bytes,
+          residual_buffer[0].template GetPtr<void>(), token_num, base_model_config_->mhc->hc_mult,
+          base_model_config_->hidden_units, dst_pitch, residual_buffer[0].dtype));
+      ++dspark_slot;
+    }
+
+    STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context));
+  }
+
+  dspark_slot_out = dspark_slot;
+  return Status();
+}
+
+Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode) {
+  PROFILE_EVENT_SCOPE(DS_LayerForward_, "DS_LayerForward", forwarding_context.GetCurrentRank());
+  const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
+
+  if (run_mode == RunMode::kMain) {
+    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
+
+    // Engram SubmitStep: async hash + gather for every engram layer of this step. Only the
+    // main path hashes: the DSpark stages have no engram layers.
+    const bool engram_active = EngramActive() && engram_module_.IsInitialized();
+    if (engram_active) {
+      std::vector<EngramStepRequest> requests;
+      if (forward_reqs_ != nullptr) {
+        requests = BuildEngramRequests(*forward_reqs_,
+                                       static_cast<int>(v41_config_->engram_config.engram_max_ngram_size),
+                                       v41_config_->vision_enabled ? v41_config_->image_token_id : -1,
+                                       &engram_token_tags_);
+      }
+      STATUS_CHECK_RETURN(engram_module_.SubmitStep(requests, forwarding_context));
+    }
+
+    // EndStep must run even when a decoder layer fails, otherwise the next request sees an
+    // open Engram step and stale asynchronous buffers.
+    size_t dspark_slot = 0;
+    Status decoder_status =
+        ForwardDecoderLayers(forwarding_context, residual_buffer, is_multi_token_forward, dspark_slot);
+    Status engram_end_status;
+    if (engram_active) {
+      engram_end_status = engram_module_.EndStep();
+    }
+    if (!decoder_status.OK()) {
+      return decoder_status;
+    }
+    STATUS_CHECK_RETURN(engram_end_status);
+
+    const bool use_dspark = base_model_config_->dspark != nullptr && dspark_layer_ != nullptr;
+    const size_t num_target_layers = use_dspark ? base_model_config_->dspark->dspark_target_layer_ids.size() : 0;
+    if (context_->global->IsSamplingNode() && num_target_layers > 0) {
+      const size_t token_num = residual_buffer[0].shape[0];
+      dspark_hidden_tensor_.shape = {token_num, num_target_layers * base_model_config_->hidden_units};
+      dspark_hidden_tensor_.dtype = residual_buffer[0].dtype;
+      dspark_step_logits_ptr_ = nullptr;  // Reset DSpark step logits ptr
+
+      for (int layer_idx = forwarding_context.GetPipelineConfig().lower_nextn_layer_idx;
+           layer_idx <= forwarding_context.GetPipelineConfig().upper_nextn_layer_idx; ++layer_idx) {
+        STATUS_CHECK_RETURN(dspark_layers_[layer_idx]->InjectKVForward(forwarding_context));
+      }
+    }
+  } else if (run_mode == RunMode::kNextN && draft_model_) {
+    forwarding_context.SetIsForwardingLayers(false);  // Don't record ForwardingLayers event
+    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
+    STATUS_CHECK_RETURN(draft_model_->ForwardLayer(residual_buffer, forwarding_context));
+  } else if (run_mode == RunMode::kDSpark && !dspark_layers_.empty()) {
+    forwarding_context.SetIsForwardingLayers(false);  // Don't record ForwardingLayers event
+    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
+    for (int layer_idx = forwarding_context.GetPipelineConfig().lower_nextn_layer_idx;
+         layer_idx <= forwarding_context.GetPipelineConfig().upper_nextn_layer_idx; ++layer_idx) {
+      STATUS_CHECK_RETURN(dspark_layers_[layer_idx]->Forward(residual_buffer, forwarding_context));
+    }
+  }
+
+  if (forwarding_context.GetForwardingBuffers()->runtime_config.enable_full_shared_expert) {
+    // EP 开启时，需要清除其他 DP 的脏数据
+    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
+    const size_t org_token_size = residual_buffer[0].shape[0];
+    const size_t token_hidden_stat_bytes = residual_buffer[0].GetTotalBytes() / org_token_size;
+    const size_t dp_group_id = forwarding_context.GetModelInput()->attn_dp_group_id_;
+    const int dp_token_offset = forwarding_context.GetModelInput()->attn_dp_group_offsets_[dp_group_id];
+    const size_t dp_token_size =
+        forwarding_context.GetModelInput()->dp_context_tokens + forwarding_context.GetModelInput()->dp_decode_tokens;
+
+    if (dp_token_offset > 0) {
+      MemsetAsync(residual_buffer[0].GetPtr<void>(), 0, dp_token_offset * token_hidden_stat_bytes,
+                  forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+    }
+
+    if (dp_token_offset + dp_token_size < org_token_size) {
+      MemsetAsync(residual_buffer[0].GetPtr<void>() + (dp_token_offset + dp_token_size) * token_hidden_stat_bytes, 0,
+                  (org_token_size - dp_token_offset - dp_token_size) * token_hidden_stat_bytes,
+                  forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+    }
+  }
+  return Status();
+}
+
+void DeepSeekV41Model::FoldHiddenBeforeLmHead(std::vector<Tensor>& input_tensors,
+                                              std::vector<Tensor>& workspace_tensors, const RunMode run_mode) {
+  nextn_final_shift_mhc_->FinalShiftForward(input_tensors, input_tensors, &workspace_tensors[0]);
+}
+
+Status DeepSeekV41Model::ForwardHead(std::vector<ForwardRequest>& forward_reqs, size_t step_index,
+                                     const uint32_t* prev_step_tokens_dev) {
+  std::lock_guard<std::mutex> forward_lock(forward_mutex_);
+  PROFILE_EVENT_SCOPE(DSparkMarkovApply, "DSparkMarkovApply", forwarding_context_->GetCurrentRank());
+
+  // 1) Pull this step's per-req token from forwarding_tokens.
+  const size_t batch_size = forward_reqs.size();
+  const uint32_t* token_ids_dev = prev_step_tokens_dev;
+  if (token_ids_dev == nullptr) {
+    for (size_t r = 0; r < batch_size; ++r) {
+      const auto& tokens = *forward_reqs[r].forwarding_tokens;
+      dspark_step_token_ids_host_[r] = static_cast<uint32_t>(tokens[tokens.size() - dspark_block_size_ + step_index]);
+    }
+    dspark_step_token_ids_.shape = {batch_size};
+    MemcpyAsync(dspark_step_token_ids_.GetPtr<void>(), dspark_step_token_ids_host_.data(),
+                batch_size * sizeof(uint32_t), MEMCPY_HOST_TO_DEVICE, context_->device->GetPrimaryComputeStream());
+    token_ids_dev = dspark_step_token_ids_.GetPtr<uint32_t>();
+  }
+
+  // 2) Slice this step's [B, V] logits row out of the model's whole logits_tensor [block_size, B, V].
+  const Tensor& logits_tensor = forwarding_context_->GetModelOutput()->logits_tensor;
+  const size_t vocab_size = logits_tensor.shape[1];
+  Tensor logits_row = logits_tensor.GetView({batch_size, vocab_size}, /*offset=*/step_index * batch_size * vocab_size);
+
+  // 3) Markov bias correction (embed → matmul → add).
+  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_->GetForwardingBuffers()->hidden_buffer_0);
+  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context_->GetForwardingBuffers()->hidden_buffer_1);
+  STATUS_CHECK_RETURN(dspark_markov_head_->Forward(token_ids_dev, batch_size, logits_row, hidden_buffer_tensors_0,
+                                                   hidden_buffer_tensors_1));
+
+  // Publish this step's [B, V] row base.
+  dspark_step_logits_ptr_ = logits_row.GetPtr<float>();
+  return Status();
+}
+
+/**************************************************************************
+ * Engram
+ **************************************************************************/
+
+Status DeepSeekV41Model::CreateEngram(LayerCreationContext& creation_context, const DeepSeekV41Config& v41_config) {
+  const auto& engram_config = v41_config.engram_config;
+
+  std::string layer_list;
+  for (size_t i = 0; i < engram_config.engram_layer_ids.size(); ++i) {
+    layer_list += fmt::format("{}{}", engram_config.engram_layer_ids[i],
+                              i + 1 == engram_config.engram_layer_ids.size() ? "" : ", ");
+  }
+  KLLM_LOG_INFO << "deepseek_v41: Engram layers [" << layer_list << "], n_hash_cols=" << engram_config.NumHashCols()
+                << ", head_dim=" << engram_config.engram_head_dim;
+
+  // TP > 1: the embedding table is row-sharded and each rank gathers only its
+  // own shard.  An all-reduce (inside ApplyLayer, after Dequant) reconstructs
+  // the full embedding before the wkv projection.  The wkv weight, q_weight,
+  // and k_weight are NOT TP-split (their names do not match any TP pattern in
+  // the weight loader), so every rank has full copies.  Residual is replicated
+  // by per-layer AllReduce.  Therefore all gate inputs are identical across
+  // ranks — no gate scalar all-reduce is needed.
+  const int tp = static_cast<int>(creation_context.context->global->GetTensorParallelSize());
+  if (tp > 1) {
+    KLLM_LOG_INFO << fmt::format(
+        "Engram module running under TP={}.  "
+        "Embedding all-reduce is active; gate inputs are replicated so no scalar all-reduce is needed.",
+        tp);
+  }
+
+  const auto& engram_layer_ids = engram_config.engram_layer_ids;
+
+  // Mmap safetensors files that hold engram tables so LoadEngramLayerWeights can
+  // create zero-copy Tensor views into them.  Scan all *.safetensors files under
+  // the model directory — the FilterWeightNames pass already removed embed
+  // weights from the normal loading path, and the header parsing here is cheap
+  // (a single JSON parse per file).
+  const std::string& model_dir = v41_config.path;
+  if (!model_dir.empty()) {
+    for (const auto& entry : std::filesystem::directory_iterator(model_dir)) {
+      if (!entry.is_regular_file()) continue;
+      const auto& path = entry.path();
+      if (path.extension() != ".safetensors") continue;
+
+      auto m = std::make_unique<SafetensorMmap>(path.string());
+      if (!m->IsValid()) {
+        KLLM_LOG_WARNING << "Failed to mmap safetensors file: " << path;
+        continue;
+      }
+      if (!m->ParseHeader()) {
+        KLLM_LOG_WARNING << "Failed to parse safetensors header: " << path;
+        continue;
+      }
+
+      // Only keep files that actually contain engram embed weights.  Each layer's
+      // table (~98GB) lives in its own safetensors file; the model directory can
+      // contain dozens of non-engram files that should not be mmap'd here.
+      bool has_engram_tensor = false;
+      for (int lid : engram_layer_ids) {
+        const std::string ls = std::to_string(lid);
+        if (m->HasTensor("model.layers." + ls + ".engram.embed.weight") ||
+            m->HasTensor("layers." + ls + ".engram.embed.weight")) {
+          has_engram_tensor = true;
+          break;
+        }
+      }
+      if (!has_engram_tensor) continue;
+
+      engram_mmaps_.push_back(std::move(m));
+    }
+    KLLM_LOG_INFO << fmt::format("Mmap'd {} safetensors files for engram tables", engram_mmaps_.size());
+  }
+
+  auto module_config = BuildEngramConfig(creation_context);
+  STATUS_CHECK_RETURN(engram_module_.Init(module_config, creation_context));
+
+  const int lower = pipeline_config_.lower_layer_idx;
+  const int upper = pipeline_config_.upper_layer_idx;
+  for (int layer_idx : engram_layer_ids) {
+    if (layer_idx < lower || layer_idx > upper) {
+      continue;
+    }
+    EngramLayerWeights weights;
+    STATUS_CHECK_RETURN(LoadEngramLayerWeights(layer_idx, creation_context, weights));
+    STATUS_CHECK_RETURN(engram_module_.AddLayer(layer_idx, weights));
+  }
+
+  return Status();
+}
+
+EngramModuleConfig DeepSeekV41Model::BuildEngramConfig(LayerCreationContext& creation_context) {
+  EngramModuleConfig config;
+  config.embed_on_device = false;
+  config.gather_thread_num = 4;
+  config.max_token_num = creation_context.runtime_config.max_step_token_num;
+
+  const auto& e = v41_config_->engram_config;
+
+  auto& spec = config.meta_spec;
+  spec.model_dir = v41_config_->path;
+  spec.vocab_size = static_cast<int>(v41_config_->vocab_size);
+  spec.max_ngram_size = static_cast<int>(e.engram_max_ngram_size);
+  spec.engram_vocab_size = static_cast<int>(e.engram_vocab_size);
+  spec.n_heads = static_cast<int>(e.engram_n_heads);
+  spec.head_dim = static_cast<int>(e.engram_head_dim);
+  spec.pad_token_id = static_cast<int>(e.engram_pad_token_id);
+  spec.compressed_vocab_size = static_cast<int>(e.engram_compressed_vocab_size);
+  spec.layer_ids = e.engram_layer_ids;
+  spec.num_embeddings.assign(e.engram_num_embeddings.begin(), e.engram_num_embeddings.end());
+
+  return config;
+}
+
+// 图像占位和 prefix cache 的 pad 都标成 dead token，n-gram 不吃内容哈希。
+std::vector<EngramStepRequest> BuildEngramRequests(const std::vector<ForwardRequest>& forward_reqs,
+                                                   const int max_ngram, const int32_t image_token_id,
+                                                   std::vector<std::vector<int32_t>>* token_tags_storage) {
+  // prefix cache 打开后 forwarding_tokens 里是 pad，不再等于 image_token_id。两者都是图像段。
+  const auto is_image_placeholder = [image_token_id](int token_id) {
+    return token_id == image_token_id || IsMmPrefixPadId(token_id);
+  };
+  std::vector<EngramStepRequest> requests;
+  requests.reserve(forward_reqs.size());
+  size_t storage_slots = 0;
+  if (image_token_id >= 0 && token_tags_storage != nullptr) {
+    for (const auto& req : forward_reqs) {
+      if (req.forwarding_tokens && !req.forwarding_tokens->empty()) {
+        storage_slots += req.GetSkipTokenNum() > 0 ? 2 : 1;
+      }
+    }
+    token_tags_storage->clear();
+    token_tags_storage->reserve(storage_slots);
+  }
+
+  for (const auto& req : forward_reqs) {
+    if (!req.forwarding_tokens || req.forwarding_tokens->empty()) {
+      continue;
+    }
+
+    const auto& tokens = *req.forwarding_tokens;
+    const size_t total_tokens = tokens.size();
+    // The cached/new split must be the one the rest of the forward uses, i.e.
+    // GetSkipTokenNum() / GetInputIdsLength(). Under the flexible cache `prefix_cache_len`
+    // is raised above `kv_cached_token_num` (see ForwardRequest::GetSkipTokenNum), so reading
+    // the raw field would under-count the prefix and stage a different token count than the
+    // model computes. EngramModule::ApplyLayer cross-checks the staged count against the
+    // residual's row count, so such a mismatch fails the step loudly instead of biasing the
+    // wrong positions.
+    const size_t skip = std::min(req.GetSkipTokenNum(), total_tokens);
+
+    EngramStepRequest r;
+    r.req_id = req.req_id;
+
+    // All cached: nothing new to hash.
+    if (skip >= total_tokens) {
+      continue;
+    }
+
+    // EngramModule keys n-gram boundaries off `history` / `history_size`; `start_pos` is not
+    // read by the module today, so it stays 0.
+    const size_t history_cap = max_ngram > 0 ? static_cast<size_t>(max_ngram - 1) : 0;
+
+    if (skip > 0) {
+      // Decode or split-fuse chunk: the cached prefix is in forwarding_tokens.
+      // Use its tail as history so n-grams bridge the prefix/new-token boundary.
+      const size_t history_size = std::min(skip, history_cap);
+      r.history = tokens.data() + skip - history_size;
+      r.history_size = history_size;
+      if (image_token_id >= 0 && token_tags_storage != nullptr) {
+        token_tags_storage->emplace_back(history_size, 0);
+        auto& history_tags = token_tags_storage->back();
+        bool has_image_token = false;
+        for (size_t i = 0; i < history_size; ++i) {
+          if (is_image_placeholder(r.history[i])) {
+            history_tags[i] = EngramHashMap::kDeadToken;
+            has_image_token = true;
+          }
+        }
+        if (has_image_token) {
+          r.history_tags = history_tags.data();
+        }
+      }
+      r.token_ids = tokens.data() + skip;
+      r.token_num = total_tokens - skip;
+      r.start_pos = 0;
+    } else {
+      // Prefill first step: no prefix, n-grams are self-contained within the batch.
+      r.history = nullptr;
+      r.history_size = 0;
+      r.token_ids = tokens.data();
+      r.token_num = total_tokens;
+      r.start_pos = 0;
+    }
+
+    if (image_token_id >= 0 && token_tags_storage != nullptr) {
+      token_tags_storage->emplace_back(r.token_num, 0);
+      auto& tags = token_tags_storage->back();
+      bool has_image_token = false;
+      for (size_t i = 0; i < r.token_num; ++i) {
+        if (is_image_placeholder(r.token_ids[i])) {
+          tags[i] = EngramHashMap::kDeadToken;
+          has_image_token = true;
+        }
+      }
+      if (has_image_token) {
+        r.token_tags = tags.data();
+      }
+    }
+    requests.push_back(r);
+  }
+
+  return requests;
+}
+
+Status DeepSeekV41Model::LoadEngramLayerWeights(int layer_idx, LayerCreationContext& creation_context,
+                                                EngramLayerWeights& weights) {
+  weights = EngramLayerWeights();
+
+  // 1. Load q_weight and k_weight from the normal weight registry (small tensors).
+  std::string prefix = "model.layers." + std::to_string(layer_idx) + ".engram.";
+  if (creation_context.base_weight) {
+    weights.q_weight = creation_context.base_weight->GetModelWeights(prefix + "q_weight");
+    weights.k_weight = creation_context.base_weight->GetModelWeights(prefix + "k_weight");
+  }
+
+  // 2. Load embed/embed_scale from mmap'd safetensors (~98GB per layer).
+  //    These were filtered out of the normal weight-loading path by
+  //    DeepSeekV41WeightLoader::FilterWeightNames, so we reach directly into the
+  //    safetensors files that contain them.
+  //
+  //    Raw safetensors keys may use either the full model.layers.N.engram.embed.* form
+  //    or the shorter layers.N.engram.embed.* form; probe both.
+  const std::string layer_str = std::to_string(layer_idx);
+  const std::vector<std::string> embed_name_candidates = {
+      "model.layers." + layer_str + ".engram.embed.weight",
+      "layers." + layer_str + ".engram.embed.weight",
+  };
+  const std::vector<std::string> scale_name_candidates = {
+      "model.layers." + layer_str + ".engram.embed.scale",
+      "model.layers." + layer_str + ".engram.embed_scale.weight",
+      "layers." + layer_str + ".engram.embed.scale",
+      "layers." + layer_str + ".engram.embed_scale.weight",
+  };
+
+  for (auto& mptr : engram_mmaps_) {
+    if (!mptr || !mptr->IsValid()) continue;
+    if (!weights.embed_weight.shape.empty() && !weights.embed_scale.shape.empty()) break;
+
+    if (weights.embed_weight.shape.empty()) {
+      for (const auto& name : embed_name_candidates) {
+        if (mptr->HasTensor(name)) {
+          weights.embed_weight = mptr->CreateTensorView(name);
+          break;
+        }
+      }
+    }
+
+    if (weights.embed_scale.shape.empty()) {
+      for (const auto& name : scale_name_candidates) {
+        if (mptr->HasTensor(name)) {
+          weights.embed_scale = mptr->CreateTensorView(name);
+          break;
+        }
+      }
+    }
+  }
+
+  // embed.weight and embed.scale are mandatory: without them the table has nothing to
+  // gather and the model-forward gate produces wrong results.  Fail before AddLayer
+  // so the error is surfaced at startup rather than silently at runtime.
+  if (weights.embed_weight.shape.empty()) {
+    return Status(RetCode::RET_MODEL_INVALID,
+                  fmt::format("Engram embed.weight not found via mmap for layer {}.  "
+                              "The engram table (~98GB) lives in *.safetensors under the model directory "
+                              "and is filtered out of the normal weight loader – "
+                              "check that the safetensors files are present and mmap-able.",
+                              layer_idx));
+  }
+  if (weights.embed_scale.shape.empty()) {
+    return Status(RetCode::RET_MODEL_INVALID,
+                  fmt::format("Engram embed.scale not found via mmap for layer {}.  "
+                              "See embed.weight error above – the scale tensor must be in the same safetensors file.",
+                              layer_idx));
+  }
+
+  KLLM_LOG_INFO << fmt::format("Loaded engram embed.weight for layer {} via mmap (shape=[{}, {}])", layer_idx,
+                               weights.embed_weight.shape[0], weights.embed_weight.shape[1]);
+  KLLM_LOG_INFO << fmt::format("Loaded engram embed.scale for layer {} via mmap (shape=[{}, {}])", layer_idx,
+                               weights.embed_scale.shape[0], weights.embed_scale.shape[1]);
+
+  return Status();
+}
+
+}  // namespace ksana_llm

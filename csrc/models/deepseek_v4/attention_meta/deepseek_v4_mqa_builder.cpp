@@ -55,12 +55,11 @@ template <typename ReqPtrContainer>
 void InitSwaBasePointersIfNeeded(MqaSharedAttentionMeta& mqa_shared, const ReqPtrContainer& dp_reqs) {
   if (mqa_shared.layer_kv_cache_ptr_initialized) return;
 
-  KLLM_CHECK_WITH_INFO(false, fmt::format(
-                                "MqaSharedAttentionMeta SWA/tail base pointers not resolved before first use "
-                                "(attn_dp_group_id={} attn_dp_rank_id={} dp_reqs={}). Expected "
-                                "MqaSharedAttentionMeta::ResolveSwaBasePointers to be called at executor startup; "
-                                "unit tests must invoke it explicitly during setup.",
-                                mqa_shared.attn_dp_group_id, mqa_shared.attn_dp_rank_id, dp_reqs.size()));
+  KLLM_THROW(
+      fmt::format("MqaSharedAttentionMeta SWA/tail base pointers not resolved before first use "
+                  "(dp_reqs={}). Expected MqaSharedAttentionMeta::ResolveSwaBasePointers to be "
+                  "called at executor startup; unit tests must invoke it explicitly during setup.",
+                  dp_reqs.size()));
 }
 
 // ── Helper: SWA cache buffer range ───────────────────────────────────────────

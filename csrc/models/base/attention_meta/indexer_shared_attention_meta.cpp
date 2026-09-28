@@ -35,8 +35,21 @@ void IndexerSharedAttentionMeta::InitCore(const RuntimeConfig& runtime_config, i
   cu_seq_len_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   cu_seq_len_k_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   cu_seq_len_k_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  cu_seq_len_blocks_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   batch_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   compressed_seq_len_offset_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1});
+}
+
+void IndexerSharedAttentionMeta::ResetCursor() {
+  cu_seq_len_start_tensor.shape = {0};
+  cu_seq_len_end_tensor.shape = {0};
+  cu_seq_len_k_start_tensor.shape = {0};
+  cu_seq_len_k_end_tensor.shape = {0};
+  cu_seq_len_blocks_tensor.shape = {0};
+  batch_indices_tensor.shape = {0};
+  compressed_seq_len_offset_tensor.shape = {0};
+  dp_context_tokens = 0;
+  dp_decode_tokens = 0;
 }
 
 }  // namespace ksana_llm

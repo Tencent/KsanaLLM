@@ -393,8 +393,7 @@ Status CommonModel::EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContex
   if (forwarding_context.GetModelCommunicator()) {
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
     std::vector<Tensor> emb_output_tensors{emb_output};
-    forwarding_context.GetModelCommunicator()->AllGather({emb_output, hidden_buffer_tensors_1[0]},
-                                                         emb_output_tensors);
+    forwarding_context.GetModelCommunicator()->AllGather({emb_output, hidden_buffer_tensors_1[0]}, emb_output_tensors);
     emb_output = emb_output_tensors[0];
   }
   return Status();
@@ -708,7 +707,9 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
   }
 
   // Assemble early when there is no need to save next-step hidden and no need for request_target
-  const bool assemble_early = (!save_next_step_hidden || model_run_config_.return_hidden_states_before_norm) &&
+  // and without shift-mHC.
+  const bool assemble_early = (base_model_config_->mhc == nullptr || !base_model_config_->mhc->hc_use_shift) &&
+                              (!save_next_step_hidden || model_run_config_.return_hidden_states_before_norm) &&
                               !forwarding_context.GetModelInput()->has_request_target;
 
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
@@ -736,13 +737,10 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
   auto& input_tensors = assemble_early ? hidden_buffer_tensors_0 : residual_buffer;
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
 
-  // Squeeze residual_buffer from [t, hc, d] to [t, d]
-  if (run_mode != RunMode::kMain && nextn_final_mhc_) {
-    // Use spec-specific hc_head for non-main run modes (MTP/DSpark).
-    nextn_final_mhc_->FinalForward(input_tensors, input_tensors, &hidden_buffer_tensors_1[0]);
-  } else if (final_mhc_) {
-    final_mhc_->FinalForward(input_tensors, input_tensors, &hidden_buffer_tensors_1[0]);
-  }
+  // Squeeze residual_buffer from [t, hc, d] to [t, d].
+  // Model-specific: the default is the learned hc_head fold, DeepSeek-V4.1 reuses the
+  // shift-mHC coefficients because its checkpoint ships no hc_head weights.
+  FoldHiddenBeforeLmHead(input_tensors, hidden_buffer_tensors_1, run_mode);
 
   if (is_multi_token_forward && run_mode == RunMode::kMain) {
     if (UpdateResponse(forward_reqs, residual_buffer[0], "transformer")) {

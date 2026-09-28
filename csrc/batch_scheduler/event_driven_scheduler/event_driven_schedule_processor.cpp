@@ -351,6 +351,7 @@ void EventDrivenScheduleProcessor::HandlePdV2DecodeRestart(const std::shared_ptr
   req->pd_v2.pending_stop = false;
   req->infer_stage = InferStage::kContext;
   req->kv_cached_token_num = 0;
+  req->fa_cached_token_num = 0;
   req->prefix_cache_len = 0;
   req->need_recreate_generator = true;
   req->pd_v2.restart_resubmit = true;

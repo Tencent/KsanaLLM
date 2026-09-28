@@ -161,6 +161,7 @@ bool GlobalCacheQueryHook::PrepareRequest(InferRequestPtr& req, std::shared_ptr<
                        << ", msg=" << status.GetMessage();
     return false;
   }
+  req->ApplySwaEncoderReplayAfterAllocate(cache_manager, shared_block_num, /*is_first_prefill_step=*/true);
   // T1 (pd_v2 Decode access log): KV blocks allocated = admission done. The arrive→here gap is
   // the admission / block-quota wait, where a starved Decode pool stalls disaggregated requests.
   StampOnce(req->pd_v2.blocks_allocated_time_us);

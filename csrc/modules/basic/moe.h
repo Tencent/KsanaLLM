@@ -22,6 +22,11 @@ class MoE {
       const std::string& e_score_correction_bias_weight_name, const LayerCreationContext& creation_context,
       MoeScaleNormMode moe_scale_norm_mode);
 
+  MoE(const int& layer_idx, const std::string& up_gate_proj_weight_name, const std::string& down_proj_weight_name,
+      const std::string& e_score_correction_bias_weight_name,
+      const std::string& e_score_correction_bias_vl_weight_name, int64_t image_token_id,
+      const LayerCreationContext& creation_context, MoeScaleNormMode moe_scale_norm_mode);
+
   ~MoE();
 
   // input_ids is optional and used only for DSv4 MoE layers with hash-based
@@ -56,5 +61,8 @@ class MoE {
   //   - DSv4 hash layers: gate.tid2eid (int32 [vocab, topk])
   // MoeLayer disambiguates via scoring_func_ + use_hash_. See MoE::Forward slot-5 comment.
   Tensor e_score_correction_bias_weight_;
+  Tensor e_score_correction_bias_vl_weight_;
+  bool use_vl_correction_bias_{false};
+  int64_t image_token_id_{-1};
 };
 }  // namespace ksana_llm

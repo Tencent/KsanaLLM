@@ -2525,6 +2525,196 @@ TEST_F(PrefixCacheManagerRemoteCacheTest, DestroyFinishedRequest_kRemoteLoading_
   EXPECT_EQ(fa_free_after_destroy, fa_free_before_destroy);
 }
 
+// ============================================================================
+// SWA encoder replay
+// ============================================================================
+
+class PrefixCacheManagerEncoderReplayTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    block_allocator_creation_fn_ = [](MemoryLocation location, size_t block_num, size_t block_size, int rank,
+                                      std::shared_ptr<MemoryAllocatorInterface> memory_allocator,
+                                      std::shared_ptr<Context> context) {
+      return std::make_shared<FakedBlockAllocator>(location, block_num, block_size, rank, memory_allocator, context);
+    };
+    context_ = std::make_shared<Context>();
+    memory_allocator_ = std::make_shared<FakedMemoryAllocator>();
+
+    BlockAllocatorGroupConfig fa_group_config;
+    fa_group_config.devices = {0, 1};
+    fa_group_config.device_block_num = 100;
+    fa_group_config.host_block_num = 100;
+    fa_group_config.block_size = block_token_num * 1024 * 1024;
+    fa_block_allocator_group_ = std::make_shared<FakedBlockAllocatorGroup>(fa_group_config, memory_allocator_, context_,
+                                                                           block_allocator_creation_fn_);
+
+    BlockAllocatorGroupConfig swa_group_config;
+    swa_group_config.devices = {0};
+    swa_group_config.device_block_num = 50;
+    swa_group_config.host_block_num = 0;
+    swa_group_config.block_size = block_token_num * 1024 * 1024;
+    swa_block_allocator_group_ = std::make_shared<FakedBlockAllocatorGroup>(swa_group_config, memory_allocator_,
+                                                                            context_, block_allocator_creation_fn_);
+
+    cache_manager_config_.block_token_num = block_token_num;
+    cache_manager_config_.tensor_para_size = 2;
+    cache_manager_config_.enable_prefix_caching = true;
+    cache_manager_config_.sliding_window_size = sliding_window_size;
+    cache_manager_config_.enable_swa_encoder_replay = true;
+    cache_manager_ =
+        NewPrefixCacheManager(cache_manager_config_, fa_block_allocator_group_, swa_block_allocator_group_);
+    cache_manager_->InitializeCachedBlocks();
+    faked_token_generator_ = new FakedTokenGenerator();
+  }
+
+  void TearDown() override {
+    delete faked_token_generator_;
+    delete cache_manager_;
+  }
+
+  const size_t block_token_num = 256;
+  const size_t sliding_window_size = 128;
+  CacheManagerConfig cache_manager_config_;
+  PrefixCacheManager* cache_manager_ = nullptr;
+  FakedTokenGenerator* faked_token_generator_ = nullptr;
+  std::shared_ptr<Context> context_ = nullptr;
+  std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = nullptr;
+  BlockAllocatorCreationFunc block_allocator_creation_fn_ = nullptr;
+  std::shared_ptr<BlockAllocatorGroupInterface> fa_block_allocator_group_ = nullptr;
+  std::shared_ptr<BlockAllocatorGroupInterface> swa_block_allocator_group_ = nullptr;
+};
+
+TEST_F(PrefixCacheManagerSWATest, EncoderReplayOffKeepsSwaAlignedSkip) {
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{7, 80}}, token_ids);
+  int64_t req_a = 1;
+  RunFullRequest(req_a, token_ids);
+
+  int64_t req_b = 2;
+  size_t shared_block_num = 0, unique_block_num = 0, shared_token_num = 0;
+  ASSERT_TRUE(cache_manager_
+                  ->GetRequestPrefixBlockNumber(req_b, token_ids, token_ids.size(), shared_block_num, unique_block_num,
+                                                shared_token_num)
+                  .OK());
+  EXPECT_EQ(shared_token_num, shared_block_num * block_token_num);
+}
+
+// T01：关开关时 FA 树上有命中，但复用终点 SWA 全无效 → 截断到 last_swa=0，与现网一致。
+TEST_F(PrefixCacheManagerSWATest, EncoderReplayOffInvalidSwaEndpointDropsSkipToZero) {
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{7, 80}}, token_ids);
+  RunFullRequest(1, token_ids);
+
+  int64_t probe = 99;
+  size_t shared_block_num = 0, unique_block_num = 0, shared_token_num = 0;
+  ASSERT_TRUE(cache_manager_
+                  ->GetRequestPrefixBlockNumber(probe, token_ids, token_ids.size(), shared_block_num, unique_block_num,
+                                                shared_token_num)
+                  .OK());
+  ASSERT_GT(shared_block_num, 0u);
+  const auto cached_blocks = cache_manager_->cached_requests_[probe]->cached_blocks;
+  for (const PrefixCachedBlock* block : cached_blocks) {
+    cache_manager_->swa_cache_manager_->SetReclaimable(probe, block->block_id);
+    cache_manager_->swa_cache_manager_->FreeSWABlock(block->block_id);
+  }
+  cache_manager_->DestroyFinishedRequest(probe);
+
+  int64_t req_b = 2;
+  shared_block_num = 0;
+  unique_block_num = 0;
+  shared_token_num = 0;
+  ASSERT_TRUE(cache_manager_
+                  ->GetRequestPrefixBlockNumber(req_b, token_ids, token_ids.size(), shared_block_num, unique_block_num,
+                                                shared_token_num)
+                  .OK());
+  EXPECT_EQ(shared_block_num, 0u);
+  EXPECT_EQ(shared_token_num, 0u);
+  cache_manager_->DestroyFinishedRequest(req_b);
+}
+
+TEST_F(PrefixCacheManagerEncoderReplayTest, SkipIsOneBlockLessThanFaHit) {
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{11, 600}}, token_ids);
+  int64_t req_a = 1;
+  size_t sb = 0, ub = 0, st = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_a, token_ids, token_ids.size(), sb, ub, st).OK());
+  std::vector<int> req_block_ids, swa_ids;
+  std::vector<size_t> swa_off;
+  int mamba_id = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_a, ub, req_block_ids, swa_ids, swa_off, mamba_id).OK());
+  std::vector<uint8_t> persist(cache_manager_->cached_requests_[req_a]->cached_blocks.size(), 0);
+  cache_manager_->SetSwaBlockPersist(req_a, persist);
+  bool merged = false;
+  ASSERT_TRUE(
+      cache_manager_->UpdateRequestTokens(req_a, token_ids, token_ids.size(), req_block_ids, merged, swa_ids, swa_off)
+          .OK());
+  cache_manager_->DestroyFinishedRequest(req_a);
+
+  int64_t req_b = 2;
+  size_t shared_block_num = 0, unique_block_num = 0, shared_token_num = 0;
+  ASSERT_TRUE(cache_manager_
+                  ->GetRequestPrefixBlockNumber(req_b, token_ids, token_ids.size(), shared_block_num, unique_block_num,
+                                                shared_token_num)
+                  .OK());
+  ASSERT_GE(shared_block_num, 1u);
+  EXPECT_EQ(shared_token_num, (shared_block_num - 1) * block_token_num);
+  EXPECT_EQ(cache_manager_->cached_requests_[req_b]->cached_blocks.size(), shared_block_num);
+  EXPECT_NE(shared_token_num, shared_block_num * block_token_num);
+}
+
+TEST_F(PrefixCacheManagerEncoderReplayTest, SuccessorHitsFaWithoutPersistedSwa) {
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{13, 600}}, token_ids);
+  int64_t req_a = 1;
+  size_t sb = 0, ub = 0, st = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_a, token_ids, token_ids.size(), sb, ub, st).OK());
+  std::vector<int> req_block_ids, swa_ids;
+  std::vector<size_t> swa_off;
+  int mamba_id = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_a, ub, req_block_ids, swa_ids, swa_off, mamba_id).OK());
+  std::vector<uint8_t> persist(cache_manager_->cached_requests_[req_a]->cached_blocks.size(), 0);
+  cache_manager_->SetSwaBlockPersist(req_a, persist);
+  bool merged = false;
+  ASSERT_TRUE(
+      cache_manager_->UpdateRequestTokens(req_a, token_ids, token_ids.size(), req_block_ids, merged, swa_ids, swa_off)
+          .OK());
+  std::vector<size_t> fa_ids;
+  for (auto* block : cache_manager_->cached_requests_[req_a]->cached_blocks) {
+    fa_ids.push_back(block->block_id);
+    EXPECT_FALSE(cache_manager_->swa_cache_manager_->IsSWABlockValid(block->block_id));
+  }
+  cache_manager_->DestroyFinishedRequest(req_a);
+
+  int64_t req_b = 2;
+  size_t shared_block_num = 0, unique_block_num = 0, shared_token_num = 0;
+  ASSERT_TRUE(cache_manager_
+                  ->GetRequestPrefixBlockNumber(req_b, token_ids, token_ids.size(), shared_block_num, unique_block_num,
+                                                shared_token_num)
+                  .OK());
+  EXPECT_GE(shared_block_num, 1u);
+  EXPECT_GT(shared_token_num, 0u);
+}
+
+// encoder replay 未打 persist 掩码时不得 SetSWABlockContentFixed。
+TEST_F(PrefixCacheManagerEncoderReplayTest, EmptyPersistMaskDoesNotFixSwa) {
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{11, 600}}, token_ids);
+  int64_t req_a = 1;
+  size_t sb = 0, ub = 0, st = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_a, token_ids, token_ids.size(), sb, ub, st).OK());
+  std::vector<int> req_block_ids, swa_ids;
+  std::vector<size_t> swa_off;
+  int mamba_id = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_a, ub, req_block_ids, swa_ids, swa_off, mamba_id).OK());
+  bool merged = false;
+  ASSERT_TRUE(
+      cache_manager_->UpdateRequestTokens(req_a, token_ids, token_ids.size(), req_block_ids, merged, swa_ids, swa_off)
+          .OK());
+  for (auto* block : cache_manager_->cached_requests_[req_a]->cached_blocks) {
+    EXPECT_FALSE(cache_manager_->swa_cache_manager_->IsSWABlockValid(block->block_id));
+  }
+  cache_manager_->DestroyFinishedRequest(req_a);
+}
 // ── GDN（linear attn）：SWA 块 = state 快照槽 -------------------------------
 // use_linear_attn_ 在构造时读 Environment 的模型配置 ⇒ 先注入 linear-attn 配置再建 manager。
 class PrefixCacheManagerGdnTest : public PrefixCacheManagerSWATest {

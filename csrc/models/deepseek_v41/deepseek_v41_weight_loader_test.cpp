@@ -32,7 +32,7 @@ std::vector<uint32_t> ReferenceCompressRatios() {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// Vision / aligner filtering (text-only adaptation)
+// Python vision ownership and C++ routing-bias retention
 // ---------------------------------------------------------------------------
 
 TEST(V41VlmWeightFilterTest, DropsVisionAndAlignerTensors) {
@@ -45,10 +45,9 @@ TEST(V41VlmWeightFilterTest, DropsVisionAndAlignerTensors) {
   EXPECT_TRUE(IsV41VlmWeightName("image_newline"));
 }
 
-TEST(V41VlmWeightFilterTest, DropsVisionRoutingBias) {
-  EXPECT_TRUE(IsV41VlmWeightName("layers.0.ffn.gate.bias_vl"));
-  EXPECT_TRUE(IsV41VlmWeightName("mtp.2.ffn.gate.bias_vl"));
-  // The text routing bias must survive.
+TEST(V41VlmWeightFilterTest, KeepsRoutingBiases) {
+  EXPECT_FALSE(IsV41VlmWeightName("layers.0.ffn.gate.bias_vl"));
+  EXPECT_FALSE(IsV41VlmWeightName("mtp.2.ffn.gate.bias_vl"));
   EXPECT_FALSE(IsV41VlmWeightName("layers.0.ffn.gate.bias"));
 }
 
@@ -77,10 +76,11 @@ TEST(V41EngramWeightTest, NonEngramWeightsAreNotDetected) {
   EXPECT_FALSE(IsV41EngramWeightName("model.embed_tokens.weight"));
 }
 
-TEST(V41EngramWeightTest, OnlyTheEmbedTableIsSharded) {
+TEST(V41EngramWeightTest, OnlyTheEmbedTableStaysOnHost) {
   EXPECT_TRUE(IsV41EngramEmbedWeightName("model.layers.1.engram.embed.weight"));
   EXPECT_TRUE(IsV41EngramEmbedWeightName("model.layers.1.engram.embed.weight_scale_inv"));
-  // The remaining Engram weights are replicated, so they must not be treated as the table.
+  EXPECT_TRUE(IsV41EngramEmbedWeightName("layers.1.engram.embed.scale"));
+  // The remaining Engram weights are replicated onto device, so they must not be dropped.
   EXPECT_FALSE(IsV41EngramEmbedWeightName("model.layers.1.engram.wkv.weight"));
   EXPECT_FALSE(IsV41EngramEmbedWeightName("model.layers.1.engram.wkv.weight_scale_inv"));
   EXPECT_FALSE(IsV41EngramEmbedWeightName("model.layers.1.engram.q_weight"));
@@ -162,84 +162,20 @@ TEST(V41DsparkRoutedExpertsTest, FallsBackToBackboneWhenUnset) {
   EXPECT_EQ(dspark.RoutedExperts(384), 384u);
 }
 
-// ---------------------------------------------------------------------------
-// Engram row-range sharding math (pure helper, no device needed)
-// ---------------------------------------------------------------------------
-
-TEST(V41EngramRowShardTest, EvenSplit) {
-  // 100 rows over 4 ranks: every rank stores 25 rows, no padding.
-  for (size_t rank = 0; rank < 4; ++rank) {
-    const RowShard shard = ComputeRowShard(100, 4, rank);
-    EXPECT_EQ(shard.part_rows, 25u);
-    EXPECT_EQ(shard.row_start, rank * 25u);
-    EXPECT_EQ(shard.local_rows, 25u);
-  }
+TEST(V41DsparkExpertsPerTokTest, UsesStageTopkWhenDeclared) {
+  DsparkConfig dspark;
+  dspark.dspark_num_experts_per_tok = 3;
+  // DeepSeek-V4.1: the DSpark stages route to 3 experts per token while the backbone selects 6,
+  // so the stage's gating / workspace must be sized from 3 (not from the backbone topk).
+  EXPECT_EQ(dspark.ExpertsPerTok(6), 3u);
 }
 
-TEST(V41EngramRowShardTest, UnevenSplitPadsTheLastRankTail) {
-  // 10 rows over 4 ranks: part_rows = 3, so the last rank has 1 real row + 2 padding rows and
-  // ranks 2 and 3 start at 6 and 9.
-  const RowShard rank0 = ComputeRowShard(10, 4, 0);
-  EXPECT_EQ(rank0.part_rows, 3u);
-  EXPECT_EQ(rank0.row_start, 0u);
-  EXPECT_EQ(rank0.local_rows, 3u);
-
-  const RowShard rank2 = ComputeRowShard(10, 4, 2);
-  EXPECT_EQ(rank2.part_rows, 3u);
-  EXPECT_EQ(rank2.row_start, 6u);
-  EXPECT_EQ(rank2.local_rows, 3u);
-
-  const RowShard rank3 = ComputeRowShard(10, 4, 3);
-  EXPECT_EQ(rank3.part_rows, 3u);
-  EXPECT_EQ(rank3.row_start, 9u);
-  EXPECT_EQ(rank3.local_rows, 1u);
-
-  // Every source row is covered exactly once and the padding rows are never counted as real.
-  size_t covered = 0;
-  for (size_t rank = 0; rank < 4; ++rank) {
-    covered += ComputeRowShard(10, 4, rank).local_rows;
-  }
-  EXPECT_EQ(covered, 10u);
-}
-
-TEST(V41EngramRowShardTest, TotalRowsSmallerThanPartRows) {
-  // 2 rows over 8 ranks: part_rows = 1, so only ranks 0 and 1 hold data and the rest are pure
-  // padding (row_start >= total_rows).
-  EXPECT_EQ(ComputeRowShard(2, 8, 0).local_rows, 1u);
-  EXPECT_EQ(ComputeRowShard(2, 8, 1).local_rows, 1u);
-  for (size_t rank = 2; rank < 8; ++rank) {
-    const RowShard shard = ComputeRowShard(2, 8, rank);
-    EXPECT_EQ(shard.part_rows, 1u);
-    EXPECT_EQ(shard.row_start, rank);
-    EXPECT_EQ(shard.local_rows, 0u);
-  }
-}
-
-TEST(V41EngramRowShardTest, RowStartBeyondTotalRowsIsFullyPadded) {
-  const RowShard shard = ComputeRowShard(10, 4, 7);
-  EXPECT_EQ(shard.part_rows, 3u);
-  EXPECT_EQ(shard.row_start, 21u);
-  EXPECT_EQ(shard.local_rows, 0u);
-}
-
-TEST(V41EngramRowShardTest, EdgeCases) {
-  // A zero-row table still allocates `part_rows == 0` on every rank.
-  const RowShard zero_rows = ComputeRowShard(0, 4, 2);
-  EXPECT_EQ(zero_rows.part_rows, 0u);
-  EXPECT_EQ(zero_rows.row_start, 0u);
-  EXPECT_EQ(zero_rows.local_rows, 0u);
-
-  // tp == 1 keeps the whole table on the single rank.
-  const RowShard single = ComputeRowShard(100, 1, 0);
-  EXPECT_EQ(single.part_rows, 100u);
-  EXPECT_EQ(single.row_start, 0u);
-  EXPECT_EQ(single.local_rows, 100u);
-
-  // Defensive: a zero tp size must not divide by zero.
-  const RowShard no_tp = ComputeRowShard(100, 0, 0);
-  EXPECT_EQ(no_tp.part_rows, 0u);
-  EXPECT_EQ(no_tp.row_start, 0u);
-  EXPECT_EQ(no_tp.local_rows, 0u);
+TEST(V41DsparkExpertsPerTokTest, FallsBackToBackboneWhenUnset) {
+  // 0 still means "same as the main model": the parser normalizes an absent key, this covers
+  // hand-built configs and keeps the MoE layer factory's per-layer topk safe either way.
+  const DsparkConfig dspark;
+  EXPECT_EQ(dspark.ExpertsPerTok(6), 6u);
+  EXPECT_EQ(dspark.ExpertsPerTok(8), 8u);
 }
 
 // ---------------------------------------------------------------------------
@@ -267,6 +203,7 @@ TEST(V41OwnedWeightTest, ClaimsEngramAndUnfusedCompressorOnly) {
   EXPECT_FALSE(IsV41OwnedWeightName("model.layers.0.self_attn.wq_a.weight_scale_inv", ratios));
   EXPECT_FALSE(IsV41OwnedWeightName("model.layers.0.self_attn.attn_sink", ratios));
   EXPECT_FALSE(IsV41OwnedWeightName("model.layers.0.mlp.gate.e_score_correction_bias", ratios));
+  EXPECT_FALSE(IsV41OwnedWeightName("model.layers.0.mlp.gate.e_score_correction_bias_vl", ratios));
   EXPECT_FALSE(IsV41OwnedWeightName("model.layers.0.mlp.experts.0.up_proj.weight", ratios));
   EXPECT_FALSE(IsV41OwnedWeightName("model.layers.0.hc_attn_fn", ratios));
   // Real internal spellings of the DSpark stage weights (the weight map rewrites `mtp.N.*` into

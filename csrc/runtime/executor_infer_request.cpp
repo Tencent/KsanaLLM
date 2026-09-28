@@ -185,6 +185,9 @@ ForwardRequest *ExecutorInferRequest::GetForwardRequest(size_t attn_dp_group_id_
   forward_request_->step = step;
   forward_request_->is_last_prefill_step = is_last_prefill_step;
   forward_request_->kv_cached_token_num = kv_cached_token_num;
+  // decode 不得沿用首步 prefill 的 FA write skip。
+  forward_request_->fa_cached_token_num =
+      (infer_stage == InferStage::kDecode) ? 0 : static_cast<int>(fa_cached_token_num);
   forward_request_->kv_from_remote = kv_from_remote;
   // pd_v2 Prefill node: non-empty decode targets means this req must RDMA its
   // K/V to a Decode peer, so it must run the flash/context kernel (which holds

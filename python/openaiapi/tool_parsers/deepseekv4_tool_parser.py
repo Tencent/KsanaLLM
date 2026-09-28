@@ -30,8 +30,5 @@ class DeepSeekV4ToolParser(DeepSeekV32ToolParser):
 
     structural_tag_model = "deepseek_v4"
 
-    def __init__(self):
-        super().__init__()
-        self.bot_token = "<｜DSML｜tool_calls>"
-        self.eot_token = "</｜DSML｜tool_calls>"
-        self.function_calls_regex = r"<｜DSML｜tool_calls>(.*?)</｜DSML｜tool_calls>"
+    # Every token and regex is derived from this name in the parent __init__.
+    tool_calls_block_name = "tool_calls"

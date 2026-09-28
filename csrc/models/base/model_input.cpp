@@ -669,11 +669,27 @@ void ModelInput::PrepareInputRefit(const std::vector<ForwardRequest>& forward_re
       KLLM_CHECK_WITH_INFO(input_refit_pos.size() == input_refit_embedding_tensors.size(),
                            "`input_refit_pos.size()` should be equal to `input_refit_embedding_tensors.size()`.");
 
-      // Iterate over the input_refit positions and embeddings
+      // 本次 forward 只算 [已缓存长度, 本块 forwarding_tokens 长度)。prefix 命中或上一块 split fuse
+      // 已写入的向量不再写；跨过本块右端的部分留给下一块。
+      const size_t win_begin = forward_req.GetSkipTokenNum();
+      const size_t win_end = forward_req.forwarding_tokens->size();
       for (size_t input_refit_idx = 0; input_refit_idx < input_refit_pos.size(); input_refit_idx++) {
-        int64_t input_refit_pos_offset = input_refit_pos[input_refit_idx] + pos_offset;
-        cpu_input_refit_pos_pair[cpu_input_refit_pos_idx++] = input_refit_pos_offset;
-        emb_tensors.push_back(input_refit_embedding_tensors[input_refit_idx]);
+        const Tensor& emb = input_refit_embedding_tensors[input_refit_idx];
+        KLLM_CHECK_WITH_INFO(!emb.shape.empty() && emb.shape[0] > 0, "input refit embedding has empty shape");
+        const size_t emb_tokens = emb.shape[0];
+        const size_t stride = emb.GetElementNumber() / emb_tokens;
+        const RefitTailSlice slice = ClipRefitToTail(input_refit_pos[input_refit_idx], emb_tokens, win_begin, win_end);
+        if (slice.drop || slice.keep_tokens == 0) {
+          continue;
+        }
+        std::vector<size_t> view_shape = emb.shape;
+        view_shape[0] = slice.keep_tokens;
+        const int64_t dst = static_cast<int64_t>(slice.dst_token + pos_offset);
+        cpu_input_refit_pos_pair[cpu_input_refit_pos_idx++] = dst;
+        emb_tensors.push_back(emb.GetView(view_shape, slice.src_token * stride));
+        KLLM_LOG_INFO << "mm_split_refit win_begin=" << win_begin << " win_end=" << win_end
+                      << " abs_pos=" << input_refit_pos[input_refit_idx] << " dst_in_req=" << slice.dst_token
+                      << " kept_tokens=" << slice.keep_tokens;
       }
     }
     pos_offset += forward_req.GetInputIdsLength();
@@ -729,8 +745,11 @@ void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs
                                forward_reqs[bs_idx].forwarding_tokens->size(), /*offset=*/0);
         continue;
       } else {  // This is a input with visual information.
-        int64_t tensor_size = additional_tensors[0].GetElementNumber();
-        int64_t mrotart_embedding_pos_index = mrotary_embedding_pos_host.size();
+        // split fuse 首块只算前 forwarding_tokens 个 token；插件给的是整段位置，只取本块那一截。
+        const size_t tensor_size =
+            FirstChunkMRopeElems(additional_tensors[0].GetElementNumber(),
+                                 forward_reqs[bs_idx].forwarding_tokens->size(), kMRotaryEmbeddingPosFactor);
+        const size_t mrotart_embedding_pos_index = mrotary_embedding_pos_host.size();
         mrotary_embedding_pos_host.resize(mrotary_embedding_pos_host.size() + tensor_size);
         std::memcpy(mrotary_embedding_pos_host.data() + mrotart_embedding_pos_index,
                     additional_tensors[0].GetPtr<void>(), sizeof(int64_t) * tensor_size);
@@ -738,17 +757,33 @@ void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs
     } else {  // decode/续传情况，对应get_next_input_positions
       // blocked 不展开 prefix（kernel 只读 GetInputIdsLength() 行）；非 blocked 需先补
       // kv_cached 行 0 占位（kernel 按全局 q 行号读 positions[3 * token_idx]，prefix 行
-      // mask=0 跳过），再生成有效行。
-      const size_t kv_cached = static_cast<size_t>(forward_reqs[bs_idx].kv_cached_token_num);
-      const size_t first_pos =
-          enable_blocked_multi_token_forwarding_kv_
-              ? forward_reqs[bs_idx].forwarding_tokens->size() - forward_reqs[bs_idx].GetInputIdsLength()
-              : kv_cached;
-      const size_t pad_len = enable_blocked_multi_token_forwarding_kv_ ? 0 : kv_cached * kMRotaryEmbeddingPosFactor;
-      mrotary_embedding_pos_host.insert(mrotary_embedding_pos_host.end(), pad_len, 0);
-      AppendMRotaryPositions(mrotary_embedding_pos_host, first_pos,
-                             forward_reqs[bs_idx].forwarding_tokens->size() - first_pos,
-                             *forward_reqs[bs_idx].mrotary_embedding_pos_offset);
+      // mask=0 跳过），再生成有效行。视觉请求的尾段含图像时，位置必须从插件算好的
+      // 3D 序列里按 skip 截取，不能改用 1D 续传。
+      const size_t token_len = forward_reqs[bs_idx].forwarding_tokens->size();
+      const size_t skip = forward_reqs[bs_idx].GetSkipTokenNum();
+      const size_t full_pos_elems = token_len * static_cast<size_t>(kMRotaryEmbeddingPosFactor);
+      const bool has_visual_pos =
+          !additional_tensors.empty() && additional_tensors[0].GetElementNumber() >= full_pos_elems && skip < token_len;
+      if (has_visual_pos) {
+        const size_t pad_len = enable_blocked_multi_token_forwarding_kv_ ? 0 : skip * kMRotaryEmbeddingPosFactor;
+        mrotary_embedding_pos_host.insert(mrotary_embedding_pos_host.end(), pad_len, 0);
+        const size_t src_off = skip * static_cast<size_t>(kMRotaryEmbeddingPosFactor);
+        const size_t tail_elems = (token_len - skip) * static_cast<size_t>(kMRotaryEmbeddingPosFactor);
+        const int64_t* src = additional_tensors[0].GetPtr<int64_t>();
+        mrotary_embedding_pos_host.insert(mrotary_embedding_pos_host.end(), src + src_off, src + src_off + tail_elems);
+        KLLM_LOG_INFO << "mm_prefix_mrope skip=" << skip << " tail_tokens=" << (token_len - skip);
+      } else {
+        const size_t kv_cached = static_cast<size_t>(forward_reqs[bs_idx].kv_cached_token_num);
+        const size_t first_pos =
+            enable_blocked_multi_token_forwarding_kv_
+                ? forward_reqs[bs_idx].forwarding_tokens->size() - forward_reqs[bs_idx].GetInputIdsLength()
+                : kv_cached;
+        const size_t pad_len = enable_blocked_multi_token_forwarding_kv_ ? 0 : kv_cached * kMRotaryEmbeddingPosFactor;
+        mrotary_embedding_pos_host.insert(mrotary_embedding_pos_host.end(), pad_len, 0);
+        AppendMRotaryPositions(mrotary_embedding_pos_host, first_pos,
+                               forward_reqs[bs_idx].forwarding_tokens->size() - first_pos,
+                               *forward_reqs[bs_idx].mrotary_embedding_pos_offset);
+      }
     }
   }
   MemcpyAsync(dp_mrotary_embedding_pos.GetPtr<void>(), mrotary_embedding_pos_host.data(),
@@ -796,27 +831,33 @@ void ModelInput::PrepareDeepstack(const std::vector<ForwardRequest>& forward_req
         }
       }
 
-      // Collect segments with global offsets.
-      int embed_row_offset = 0;
+      // 段起点是整段绝对下标；只保留与本次 forward 窗口相交的部分，按块内下标注入。
+      const size_t win_begin = req.GetSkipTokenNum();
+      const size_t win_end = req.forwarding_tokens->size();
+      size_t src_row_offset = 0;
+      size_t kept_rows = 0;
       for (size_t seg_idx = 0; seg_idx < num_segments; ++seg_idx) {
-        deepstack_data.segments.push_back({static_cast<int>(batch_offset) + seg_starts[seg_idx],
-                                           static_cast<int>(global_embed_rows) + embed_row_offset,
-                                           seg_lengths[seg_idx]});
-        embed_row_offset += seg_lengths[seg_idx];
+        const size_t seg_len = static_cast<size_t>(seg_lengths[seg_idx]);
+        const RefitTailSlice slice = ClipRefitToTail(seg_starts[seg_idx], seg_len, win_begin, win_end);
+        if (!slice.drop && slice.keep_tokens > 0) {
+          const size_t src_row = src_row_offset + slice.src_token;
+          const size_t dst_row = global_embed_rows + kept_rows;
+          deepstack_data.segments.push_back({static_cast<int>(batch_offset + slice.dst_token),
+                                             static_cast<int>(dst_row), static_cast<int>(slice.keep_tokens)});
+          for (size_t layer_idx = 0; layer_idx < num_deepstack_layers; ++layer_idx) {
+            const Tensor& embed_tensor = additional_tensors[5 + layer_idx];
+            KLLM_CHECK(embed_tensor.shape.size() == 2 && embed_tensor.shape[1] == hidden_size);
+            const size_t row_bytes = hidden_size * embed_tensor.GetDTypeSize();
+            Tensor& gpu_tensor = deepstack_data.layer_embeds[layer_idx];
+            MemcpyAsync(reinterpret_cast<uint8_t*>(gpu_tensor.GetPtr<void>()) + dst_row * row_bytes,
+                        reinterpret_cast<const uint8_t*>(embed_tensor.GetPtr<void>()) + src_row * row_bytes,
+                        slice.keep_tokens * row_bytes, MEMCPY_HOST_TO_DEVICE, context_->device->GetD2HStream());
+          }
+          kept_rows += slice.keep_tokens;
+        }
+        src_row_offset += seg_len;
       }
-
-      // Copy per-layer embeds directly to pre-allocated GPU buffers.
-      size_t total_visual_tokens = static_cast<size_t>(embed_row_offset);
-      for (size_t layer_idx = 0; layer_idx < num_deepstack_layers; ++layer_idx) {
-        const Tensor& embed_tensor = additional_tensors[5 + layer_idx];
-        KLLM_CHECK(embed_tensor.shape.size() == 2 && embed_tensor.shape[1] == hidden_size);
-        Tensor& gpu_tensor = deepstack_data.layer_embeds[layer_idx];
-        MemcpyAsync(reinterpret_cast<uint8_t*>(gpu_tensor.GetPtr<void>()) +
-                        global_embed_rows * hidden_size * embed_tensor.GetDTypeSize(),
-                    embed_tensor.GetPtr<void>(), embed_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-                    context_->device->GetD2HStream());
-      }
-      global_embed_rows += total_visual_tokens;
+      global_embed_rows += kept_rows;
     }
     batch_offset += req.GetInputIdsLength();
   }
@@ -1451,10 +1492,19 @@ void ModelInput::PrepareBatchShared(const std::vector<ForwardRequest>& forward_r
               GetParseH2DStream());
 }
 
+// 组 embedding 用的 input_ids。词表外的多模态 pad 在这里夹回词表，不改 forwarding_tokens。
 void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode) {
   PROFILE_EVENT_SCOPE(PrepareInputIds, "PrepareInputIds", rank_);
   BatchSchedulerConfig batch_scheduler_config;
   Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
+  uint32_t vocab_size = 0;
+  const std::shared_ptr<BaseModelConfig>& base_model_config =
+      Singleton<Environment>::GetInstance()->GetBaseModelConfig();
+  int mm_prefix_image_token_id = -1;
+  if (base_model_config) {
+    vocab_size = base_model_config->vocab_size;
+    mm_prefix_image_token_id = base_model_config->mm_prefix_image_token_id;
+  }
   const bool fill_cur_batch_pairs = FastPathController::GetInstance().IsEnabledAtStartup();
 
   input_ids_cpu.clear();
@@ -1502,7 +1552,11 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
     // here so PagedMlaAttentionLayer skips its per-forward O(batch) host loop).
     max_context_len = std::max(max_context_len, static_cast<int64_t>(input_length));
 
-    input_ids_cpu.insert(input_ids_cpu.end(), forwarding_tokens.begin() + skip_token_num, forwarding_tokens.end());
+    // 只夹查表副本。prefix 匹配仍读未夹紧的 forwarding_tokens。
+    const auto token_begin = forwarding_tokens.begin() + static_cast<std::ptrdiff_t>(skip_token_num);
+    for (auto token_it = token_begin; token_it != forwarding_tokens.end(); ++token_it) {
+      input_ids_cpu.push_back(ClampEmbeddingTokenId(*token_it, vocab_size, mm_prefix_image_token_id));
+    }
     // Keep ring pairs in the same order as the sampled output (= 自有 logits 行；全复用共享前缀的请求
     // own_logits_row_num==0，不占输出行，须排除以保持与采样输出对齐）。
     if (fill_cur_batch_pairs && input_ids_len > 0 && req.own_logits_row_num > 0) {

@@ -129,6 +129,7 @@ TEST_F(DeepSeekV4ConfigParserTest, FieldCompleteness) {
   EXPECT_EQ(cfg->dsv4_attn->qk_rope_head_dim, 64u);
   EXPECT_EQ(cfg->dsv4_attn->sliding_window, 128u);
   EXPECT_FALSE(cfg->dsv4_attn->compress_ratios.empty());
+  EXPECT_TRUE(cfg->use_qk_norm);
 
   // MHC 字段
   ASSERT_NE(cfg->mhc, nullptr);

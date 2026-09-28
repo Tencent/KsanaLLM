@@ -2,6 +2,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -41,6 +42,8 @@ std::vector<const llm_kernels::nvidia::humming::KernelMeta*> GetHummingKernelCan
 // Safe access to the FULL JIT kernel table (nullptr when the compiler is not
 // initialized). Used for cross-shape aggregation such as workspace sizing —
 // intentionally unfiltered by (n, k); see GetHummingKernelCandidates note.
-const std::vector<llm_kernels::nvidia::humming::KernelMeta>* GetJitKernelTable();
+// The table is a deque: stored KernelMeta* stay valid when later layers append
+// more kernels.
+const std::deque<llm_kernels::nvidia::humming::KernelMeta>* GetJitKernelTable();
 
 }  // namespace ksana_llm

@@ -10,6 +10,7 @@
 #include "layers/compressor_layer.h"
 #include "layers/concat_layer.h"
 #include "layers/dspark_layer.h"
+#include "layers/engram_compute.h"
 #include "layers/flash_dsv4_attention_layer.h"
 #include "layers/flash_sparse_mla_attention_layer.h"
 #include "layers/flash_sparse_mla_indexer_layer.h"
@@ -173,6 +174,21 @@ Status CompressorLayer::ForwardDecodeC128(const Tensor*, const Tensor*, const Te
                                           const Tensor*, const Tensor*, const Tensor*, Tensor*) {
   KLLM_THROW("CompressorLayer not supported on Kunlun.");
 }
+Status CompressorLayer::ForwardC1(const Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*, Tensor*) {
+  KLLM_THROW("CompressorLayer not supported on Kunlun.");
+}
+Status CompressorLayer::ForwardC2Prefill(const Tensor*, const Tensor*, const Tensor*, const Tensor*, uint32_t,
+                                         const Tensor*, const Tensor*, const Tensor*, Tensor*) {
+  KLLM_THROW("CompressorLayer not supported on Kunlun.");
+}
+Status CompressorLayer::ForwardC2Decode(const Tensor*, const Tensor*, const Tensor*, const Tensor*, uint32_t,
+                                        const Tensor*, const Tensor*, const Tensor*, Tensor*) {
+  KLLM_THROW("CompressorLayer not supported on Kunlun.");
+}
+Status CompressorLayer::ForwardIndexerStore(const Tensor*, const Tensor*, float, const Tensor*, const Tensor*,
+                                            const Tensor*) {
+  KLLM_THROW("CompressorLayer not supported on Kunlun.");
+}
 
 // DSparkLayer
 Status DSparkLayer::ForwardCaptureMeanReduce(void*, const void*, int, int, int, int64_t, DataType) {
@@ -253,6 +269,20 @@ GatedDeltaNetAttention::GatedDeltaNetAttention(int, LayerCreationContext&, Model
 Status GatedDeltaNetAttention::Forward(std::vector<Tensor>&, std::vector<Tensor>&, ForwardingContext&,
                                        Qwen35SharedAttentionMeta&, Qwen35FlashAttentionMeta&) {
   KLLM_THROW("GatedDeltaNetAttention not supported on Kunlun.");
+}
+
+// CUDA 实现在 layers/nvidia/engram_compute.cu，不进昆仑构建。符号必须在
+// libtorch_serving.so 里，否则加载该 so 的单测在进入 gtest 前就 lookup error。
+// 真正走到 Engram 计算时再失败，避免静默算出错误结果。
+void LaunchEngramDequant(const void* /*fp8_data*/, const void* /*e8m0_scale*/, void* /*bf16_out*/,
+                         int64_t /*element_num*/, int /*block_size*/, void* /*stream*/) {
+  KLLM_THROW("LaunchEngramDequant not supported on Kunlun.");
+}
+
+void LaunchEngramGate(const void* /*residual*/, const void* /*kv*/, const void* /*q_weight*/, const void* /*k_weight*/,
+                      void* /*out*/, int /*token_num*/, int /*hc_mult*/, int /*hidden_dim*/, float /*eps*/,
+                      void* /*stream*/, const int32_t* /*input_ids*/, int32_t /*image_token_id*/) {
+  KLLM_THROW("LaunchEngramGate not supported on Kunlun.");
 }
 
 }  // namespace ksana_llm

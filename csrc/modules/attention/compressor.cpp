@@ -81,6 +81,7 @@ Compressor::Compressor(int layer_idx, bool is_in_indexer, const LayerCreationCon
   params.push_back(attn_config.layer_info.position_encoding);                              // position_encoding
   params.push_back(attn_config.compress_rope_theta);                                       // compress_rope_theta
   params.push_back(attn_config.layer_info.compress_cos_sin_cache_ptr);                     // freqs_cis
+  params.push_back(static_cast<void*>(nullptr));                                           // indexer_freqs_cis
   params.push_back(base_cfg->rope_scaling_factor_config);                                  // rope_scaling
   params.push_back(attn_config.layer_info.base_cfg->max_position_embeddings);              // max_position_embeddings
   params.push_back(static_cast<int>(runtime_config.attn_backend_config.block_token_num));  // block_token_num
@@ -132,13 +133,13 @@ Status Compressor::Forward(const Tensor& x, const Tensor& workspace, Tensor& kv_
   CompressorSharedAttentionMeta& compressor_shared = dsv4_shared.compressor;
   CompressorAttentionMeta& flash_compressor = dsv4_flash_meta.compressor;
 
-  // Find the single-token decode page_meta (q_seq_len == 1) for the paged compressor path.
-  // In MTP scenarios there may be higher-q_seq_len buckets before it.
+  // The single-token decode page_meta (q_seq_len == 1). page_metas are
+  // decode-descending, so the last bucket carries the smallest q_seq_len.
   DeepSeekV4PagedAttentionMeta* dsv4_paged_ptr = nullptr;
-  for (auto& pi : model_input->page_metas) {
-    if (pi->q_seq_len == 1) {
-      dsv4_paged_ptr = dynamic_cast<DeepSeekV4PagedAttentionMeta*>(pi.get());
-      break;
+  if (!model_input->page_metas.empty()) {
+    auto* last_paged = static_cast<DeepSeekV4PagedAttentionMeta*>(model_input->page_metas.back().get());
+    if (last_paged->q_seq_len == 1) {
+      dsv4_paged_ptr = last_paged;
     }
   }
 
@@ -178,7 +179,7 @@ Status Compressor::Forward(const Tensor& x, const Tensor& workspace, Tensor& kv_
     Tensor context_kv_score_input = kv_score_input.GetView({flash_tokens, kv_score_input.shape[1]});
     Tensor context_output = kv_compressed_output.GetView({flash_tokens, head_dim_});
     if (compress_ratio_ == 4) {
-      // ForwardPrefillC4
+      // ForwardPrefillC4。shape[2]!=0 表示 plan 已就绪（含 host 按 fa_cached 过滤后的 write_plan）。
       const bool plan_initialized = (compressor_shared.c4_compress_plan_tensor.shape[2] != 0);
       Tensor* kv_score_buf_tensor = is_in_indexer_ ? &compressor_shared.layer_c4_indexer_state_ptr_tensor
                                                    : &compressor_shared.layer_c4_state_ptr_tensor;
@@ -208,7 +209,7 @@ Status Compressor::Forward(const Tensor& x, const Tensor& workspace, Tensor& kv_
     }
   }
 
-  if (paged_tokens > 0 && dsv4_paged_ptr != nullptr) {
+  if (paged_tokens > 0) {
     CompressorAttentionMeta& paged_compressor = dsv4_paged_ptr->compressor;
     Tensor decode_kv_score_input =
         kv_score_input.GetView({paged_tokens, kv_score_input.shape[1]}, flash_tokens * kv_score_input.shape[1]);
@@ -271,9 +272,6 @@ Status Compressor::Forward(const Tensor& x, const Tensor& workspace, Tensor& kv_
     }
   }
 #endif  // ENABLE_CUDA
-
-  // Correctly set the output shape
-  kv_compressed_output.shape = {total_tokens, head_dim_};  // Uncompressed tokens remain in place
 
   KLLM_LOG_DEBUG << fmt::format("Compressor Forward completed: layer={}", layer_idx_);
 

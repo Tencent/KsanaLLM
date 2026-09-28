@@ -34,7 +34,7 @@
 
 namespace ksana_llm {
 
-const std::vector<llm_kernels::nvidia::humming::KernelMeta>* HummingFusedWfp4A16MoeLayer::GetJitKernelTable() {
+const std::deque<llm_kernels::nvidia::humming::KernelMeta>* HummingFusedWfp4A16MoeLayer::GetJitKernelTable() {
   auto& compiler = GetHummingFp4JitCompiler();
   if (!compiler) return nullptr;
   return &compiler->GetKernelTable();

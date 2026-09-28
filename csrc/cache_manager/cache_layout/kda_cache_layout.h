@@ -68,14 +68,8 @@ class KDAStateLayout : public BaseBlockCacheLayout {
   void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config, DataType recurrent_state_dtype) {
     recurrent_state_dtype_ = recurrent_state_dtype;
-    // MTP part.
-    const bool predict_nextn =
-        static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config.num_layer);
-    const size_t node_nextn_layer_num =
-        predict_nextn ? pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1 : 0;
     // All layers including MTP.
-    const size_t node_layer_num =
-        pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1 + node_nextn_layer_num;
+    const size_t node_layer_num = ComputeNodeLayerNum(model_config, pipeline_config);
 
     const size_t attn_tp = runtime_config.parallel_basic_config.attn_tensor_parallel_size;
     const uint32_t head_dim = model_config.kimi_linear->head_dim;

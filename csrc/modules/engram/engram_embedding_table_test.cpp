@@ -1,0 +1,317 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "modules/engram/engram_embedding_table.h"
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "configure/environment.h"
+#include "device/device_context.h"
+#include "device/device_utils.h"
+#ifdef ENABLE_CUDA
+#  include "device/nvidia/nccl_utils.h"
+#endif
+#include "utils/singleton.h"
+#include "tests/test.h"
+#include "utils/logger.h"
+#include "utils/memory_utils.h"
+
+namespace ksana_llm {
+namespace {
+
+constexpr size_t kTestRows = 4096;
+constexpr size_t kTestHeadDim = 256;
+constexpr size_t kTestBlockSize = 32;
+constexpr size_t kTestScaleDim = kTestHeadDim / kTestBlockSize;
+
+std::string FindTestWeightScript() {
+  const std::string relative = "csrc/modules/engram/engram_test_weight.py";
+  for (const std::string prefix : {"", "../", "../../", "../../../"}) {
+    const std::string candidate = prefix + relative;
+    if (access(candidate.c_str(), F_OK) == 0) {
+      return candidate;
+    }
+  }
+  return "";
+}
+
+struct SyntheticTable {
+  std::vector<uint8_t> weight;
+  std::vector<uint8_t> scale;
+};
+
+bool ReadSyntheticTable(const std::string& path, SyntheticTable& out) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    return false;
+  }
+  std::string blob((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+  if (blob.size() < 24) {
+    return false;
+  }
+  uint32_t version = 0, rows = 0, head_dim = 0, block_size = 0;
+  std::memcpy(&version, blob.data() + 8, 4);
+  std::memcpy(&rows, blob.data() + 12, 4);
+  std::memcpy(&head_dim, blob.data() + 16, 4);
+  std::memcpy(&block_size, blob.data() + 20, 4);
+  if (std::memcmp(blob.data(), "ENGRAMWT", 8) != 0 || version != 1) {
+    return false;
+  }
+  const size_t weight_bytes = static_cast<size_t>(rows) * head_dim;
+  const size_t scale_bytes = static_cast<size_t>(rows) * (head_dim / block_size);
+  if (blob.size() != 24 + weight_bytes + scale_bytes) {
+    return false;
+  }
+  out.weight.assign(blob.begin() + 24, blob.begin() + 24 + weight_bytes);
+  out.scale.assign(blob.begin() + 24 + weight_bytes, blob.end());
+  return true;
+}
+
+class EngramEmbeddingTableTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+#ifdef ENABLE_CUDA
+    // Host tensors are allocated as pinned memory, so a CUDA context has to exist first.
+    int device_count = 0;
+    GetDeviceCount(&device_count);
+    if (device_count > 0) {
+      SetDevice(0);
+    }
+#endif
+    const std::string script = FindTestWeightScript();
+    if (script.empty()) {
+      GTEST_SKIP() << "engram_test_weight.py not found";
+    }
+    root_ = std::filesystem::temp_directory_path() / ("engram_table_test_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(root_);
+    std::filesystem::create_directories(root_);
+    const std::string weight_path = (root_ / "weight.bin").string();
+    const std::string command = "python3 '" + script + "' --out '" + weight_path + "' --rows " +
+                                std::to_string(kTestRows) + " --head_dim " + std::to_string(kTestHeadDim) +
+                                " --block_size " + std::to_string(kTestBlockSize);
+    if (std::system(command.c_str()) != 0) {
+      GTEST_SKIP() << "cannot generate the synthetic table: " << command;
+    }
+    ASSERT_TRUE(ReadSyntheticTable(weight_path, table_));
+
+    weight_tensor_ = Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP8_E4M3, {kTestRows, kTestHeadDim});
+    scale_tensor_ = Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP8_E8M0, {kTestRows, kTestScaleDim});
+    std::memcpy(weight_tensor_.GetPtr<void>(), table_.weight.data(), table_.weight.size());
+    std::memcpy(scale_tensor_.GetPtr<void>(), table_.scale.data(), table_.scale.size());
+  }
+
+  void TearDown() override {
+    std::error_code ec;
+    std::filesystem::remove_all(root_, ec);
+  }
+
+  EngramTableConfig MakeConfig(int rank, int tp, bool on_device) const {
+    EngramTableConfig config;
+    config.rank = rank;
+    config.tensor_parallel_size = tp;
+    config.embed_on_device = on_device;
+    config.block_size = kTestBlockSize;
+    config.gather_thread_num = 4;
+    return config;
+  }
+
+  std::filesystem::path root_;
+  SyntheticTable table_;
+  Tensor weight_tensor_;
+  Tensor scale_tensor_;
+};
+
+TEST_F(EngramEmbeddingTableTest, ShardCoversEveryRowExactlyOnce) {
+  const int tp = 4;
+  size_t covered = 0;
+  for (int rank = 0; rank < tp; ++rank) {
+    EngramEmbeddingTable table;
+    ASSERT_TRUE(table.Init(weight_tensor_, scale_tensor_, MakeConfig(rank, tp, false), nullptr).OK());
+    EXPECT_EQ(table.rows_total(), kTestRows);
+    covered += table.rows_local();
+  }
+  EXPECT_EQ(covered, kTestRows);
+}
+
+TEST_F(EngramEmbeddingTableTest, LocalIndicesMapOutOfShardToSentinel) {
+  const int tp = 2;
+  EngramEmbeddingTable table;
+  ASSERT_TRUE(table.Init(weight_tensor_, scale_tensor_, MakeConfig(1, tp, false), nullptr).OK());
+
+  const std::vector<int64_t> hash_ids = {0, 1, static_cast<int64_t>(table.row_offset() - 1),
+                                         static_cast<int64_t>(table.row_offset()),
+                                         static_cast<int64_t>(table.row_offset() + table.rows_local() - 1),
+                                         static_cast<int64_t>(table.row_offset() + table.rows_local()),
+                                         static_cast<int64_t>(kTestRows - 1)};
+  std::vector<int32_t> local;
+  table.BuildLocalIndices(hash_ids.data(), hash_ids.size(), local);
+  ASSERT_EQ(local.size(), hash_ids.size());
+
+  const int32_t sentinel = static_cast<int32_t>(table.rows_local());
+  EXPECT_EQ(local[0], sentinel);
+  EXPECT_EQ(local[1], sentinel);
+  EXPECT_EQ(local[2], sentinel);
+  EXPECT_EQ(local[3], 0);
+  EXPECT_EQ(local[4], static_cast<int32_t>(table.rows_local() - 1));
+  EXPECT_EQ(local[5], sentinel);
+  EXPECT_EQ(local[6], static_cast<int32_t>(kTestRows - 1 - table.row_offset()))
+      << "4096 splits evenly over 2 ranks, so the last row belongs to the last shard";
+}
+
+TEST_F(EngramEmbeddingTableTest, LastShardClampsToTheRealTableSize) {
+  const int tp = 3;  // 4096 % 3 != 0, so the tail shard is short.
+  EngramEmbeddingTable table;
+  ASSERT_TRUE(table.Init(weight_tensor_, scale_tensor_, MakeConfig(tp - 1, tp, false), nullptr).OK());
+
+  const size_t part = (kTestRows + tp - 1) / tp;
+  EXPECT_LT(table.rows_local(), part) << "the tail shard must not overrun the table";
+  EXPECT_EQ(table.row_offset() + table.rows_local(), kTestRows);
+
+  // The row just past the end is out of range even though it is inside the unclamped part.
+  const std::vector<int64_t> hash_ids = {static_cast<int64_t>(kTestRows - 1), static_cast<int64_t>(kTestRows)};
+  std::vector<int32_t> local;
+  table.BuildLocalIndices(hash_ids.data(), hash_ids.size(), local);
+  EXPECT_EQ(local[0], static_cast<int32_t>(table.rows_local() - 1));
+  EXPECT_EQ(local[1], static_cast<int32_t>(table.rows_local()));
+}
+
+TEST_F(EngramEmbeddingTableTest, HostGatherMatchesDirectCopy) {
+  EngramEmbeddingTable table;
+  ASSERT_TRUE(table.Init(weight_tensor_, scale_tensor_, MakeConfig(0, 1, false), nullptr).OK());
+
+  const size_t count = 64;
+  std::vector<int64_t> hash_ids(count);
+  for (size_t i = 0; i < count; ++i) {
+    hash_ids[i] = static_cast<int64_t>((i * 37 + 5) % kTestRows);
+  }
+  std::vector<int32_t> local;
+  table.BuildLocalIndices(hash_ids.data(), count, local);
+
+  std::vector<uint8_t> gathered(count * kTestHeadDim);
+  ASSERT_TRUE(table.GatherWeight(local.data(), count, gathered.data()).OK());
+
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t* expected = table_.weight.data() + hash_ids[i] * kTestHeadDim;
+    EXPECT_EQ(std::memcmp(gathered.data() + i * kTestHeadDim, expected, kTestHeadDim), 0)
+        << "row " << hash_ids[i] << " was gathered incorrectly";
+  }
+
+  std::vector<uint8_t> gathered_scale(count * kTestScaleDim);
+  ASSERT_TRUE(table.GatherScale(local.data(), count, gathered_scale.data()).OK());
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t* expected = table_.scale.data() + hash_ids[i] * kTestScaleDim;
+    EXPECT_EQ(std::memcmp(gathered_scale.data() + i * kTestScaleDim, expected, kTestScaleDim), 0);
+  }
+}
+
+TEST_F(EngramEmbeddingTableTest, OutOfShardRowsGatherAsZeros) {
+  EngramEmbeddingTable table;
+  ASSERT_TRUE(table.Init(weight_tensor_, scale_tensor_, MakeConfig(1, 2, false), nullptr).OK());
+
+  // Mix ids from both shards; the foreign ones must come back zeroed.
+  std::vector<int64_t> hash_ids;
+  for (int64_t id = 0; id < 16; ++id) {
+    hash_ids.push_back(id);
+    hash_ids.push_back(static_cast<int64_t>(table.row_offset()) + id);
+  }
+  std::vector<int32_t> local;
+  table.BuildLocalIndices(hash_ids.data(), hash_ids.size(), local);
+
+  std::vector<uint8_t> gathered(hash_ids.size() * kTestHeadDim, 0xAB);
+  ASSERT_TRUE(table.GatherWeight(local.data(), hash_ids.size(), gathered.data()).OK());
+
+  for (size_t i = 0; i < hash_ids.size(); ++i) {
+    const bool in_shard = hash_ids[i] >= static_cast<int64_t>(table.row_offset()) &&
+                          hash_ids[i] < static_cast<int64_t>(table.row_offset() + table.rows_local());
+    std::vector<uint8_t> expected(kTestHeadDim, 0);
+    if (in_shard) {
+      const uint8_t* row = table_.weight.data() + hash_ids[i] * kTestHeadDim;
+      expected.assign(row, row + kTestHeadDim);
+    }
+    EXPECT_EQ(std::memcmp(gathered.data() + i * kTestHeadDim, expected.data(), kTestHeadDim), 0)
+        << "row " << hash_ids[i] << " in_shard=" << in_shard;
+  }
+}
+
+TEST_F(EngramEmbeddingTableTest, ThreadedGatherMatchesSingleThreaded) {
+  EngramTableConfig multi = MakeConfig(0, 1, false);
+  multi.gather_thread_num = 4;
+  EngramTableConfig single = MakeConfig(0, 1, false);
+  single.gather_thread_num = 1;
+
+  EngramEmbeddingTable threaded;
+  EngramEmbeddingTable serial;
+  ASSERT_TRUE(threaded.Init(weight_tensor_, scale_tensor_, multi, nullptr).OK());
+  ASSERT_TRUE(serial.Init(weight_tensor_, scale_tensor_, single, nullptr).OK());
+
+  const size_t count = 1000;
+  std::vector<int64_t> hash_ids(count);
+  for (size_t i = 0; i < count; ++i) {
+    hash_ids[i] = static_cast<int64_t>((i * 61 + 11) % kTestRows);
+  }
+  std::vector<int32_t> local;
+  threaded.BuildLocalIndices(hash_ids.data(), count, local);
+
+  std::vector<uint8_t> from_threads(count * kTestHeadDim);
+  std::vector<uint8_t> from_single(count * kTestHeadDim);
+  ASSERT_TRUE(threaded.GatherWeight(local.data(), count, from_threads.data()).OK());
+  ASSERT_TRUE(serial.GatherWeight(local.data(), count, from_single.data()).OK());
+  EXPECT_EQ(from_threads, from_single);
+}
+
+#if defined(ENABLE_CUDA)
+TEST_F(EngramEmbeddingTableTest, DeviceGatherAgreesWithHostGather) {
+  int device_count = 0;
+  GetDeviceCount(&device_count);
+  if (device_count <= 0) {
+    GTEST_SKIP() << "no CUDA device available";
+  }
+
+  std::shared_ptr<Context> context = std::make_shared<Context>();
+  context->global.reset(new GlobalContext(1, 1, 1, Singleton<Environment>::GetInstance()));
+  context->global->InitDistributedConfig();
+  context->device = std::make_shared<DeviceContext>(1);
+  // DeviceContext::Destroy waits for the async nccl init, so it has to be primed here even
+  // though gathering needs no collective.
+  context->device->ext->InitNcclParam(GenerateNCCLUniqueID());
+
+  EngramEmbeddingTable host_table;
+  EngramEmbeddingTable dev_table;
+  ASSERT_TRUE(host_table.Init(weight_tensor_, scale_tensor_, MakeConfig(0, 1, false), nullptr).OK());
+  ASSERT_TRUE(dev_table.Init(weight_tensor_, scale_tensor_, MakeConfig(0, 1, true), context).OK());
+  EXPECT_TRUE(dev_table.on_device());
+
+  const size_t count = 128;
+  std::vector<int64_t> hash_ids(count);
+  for (size_t i = 0; i < count; ++i) {
+    hash_ids[i] = static_cast<int64_t>((i * 97 + 3) % kTestRows);
+  }
+  std::vector<int32_t> local;
+  host_table.BuildLocalIndices(hash_ids.data(), count, local);
+
+  std::vector<uint8_t> from_host(count * kTestHeadDim);
+  ASSERT_TRUE(host_table.GatherWeight(local.data(), count, from_host.data()).OK());
+
+  Tensor dev_out(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {count * kTestHeadDim});
+  auto& stream = context->device->GetPrimaryComputeStream();
+  ASSERT_TRUE(dev_table.GatherWeight(local.data(), count, dev_out.GetPtr<void>(), &stream).OK());
+  StreamSynchronize(stream);
+
+  std::vector<uint8_t> from_device(count * kTestHeadDim);
+  MemcpyAsync(from_device.data(), dev_out.GetPtr<void>(), from_device.size(), MEMCPY_DEVICE_TO_HOST, stream);
+  StreamSynchronize(stream);
+  EXPECT_EQ(from_host, from_device);
+}
+#endif
+
+}  // namespace
+}  // namespace ksana_llm

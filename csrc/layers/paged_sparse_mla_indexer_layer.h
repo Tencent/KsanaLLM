@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
 #include <memory>
 
 #include "configure/model_structures.h"  // For RoPEScalingFactor
@@ -48,6 +49,8 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* kpool_state_indices = nullptr;
     const Tensor* kpool_state_buffer = nullptr;
     const Tensor* kpool_seq_lens = nullptr;
+    const Tensor* hierarchical_candidate_blocks = nullptr;
+    const Tensor* cu_seq_len_blocks = nullptr;
     const KpoolWritePlan* kpool_write_plan = nullptr;
   };
   Status Forward(const PagedSparseMlaIndexerParams& params, Tensor* output, const LayerExecContext& exec_ctx = {});
@@ -55,30 +58,54 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
   // Get workspace size needed for this layer
   virtual size_t GetWorkspaceSize() override;
 
+  // Workspace layout.
+  struct PagedWorkspace {
+    // Region sizes (static; set by GetWorkspaceSize)
+    size_t head_bytes = 0;  // topkv2_metadata
+    size_t hier_bytes = 0;
+    // Per call: views into the caller-provided quant workspace, plus the
+    // dynamic logits column count.
+    uint8_t* topkv2_ws_ptr;
+    uint8_t* q_fp8_ptr;
+    float* q_scale_ptr;
+    int64_t dynamic_aligned_max_seq_len;  // RoundUp(max compressed seq len, 256)
+    // Persistent: [topkv2_metadata | hierarchical scratch | logits], logits
+    // pinned at the end.
+    uint8_t* topkv2_metadata_ptr;
+    float* block_scores_ptr;          // hierarchical source only
+    uint8_t* hierarchical_flags_ptr;  // hierarchical consumer only
+    float* logits_ptr;                // pinned at the workspace end
+  };
+
  private:
   template <typename SCALAR_T>
   Status ForwardT(const PagedSparseMlaIndexerParams& p, Tensor* output);
 
  private:
   // Model parameters
-  int n_heads_;                    // number of index heads
-  int head_dim_;                   // index head dimension
-  int rope_head_dim_;              // rope head dimension
-  int index_topk_;                 // top-k value
-  int block_size_;                 // kv block size: number of tokens in one block
-  int page_bits_;                  // log2(block_size)
-  float n_heads_inv_sqrt_;         // n_heads ** -0.5
-  float softmax_scale_;            // head_dim ** -0.5
-  int max_batch_size_;             // max batch size
-  int max_seq_len_;                // max sequence length
-  int layer_index_;                // layer index
-  int layer_num_;                  // number of layers on this node
-  int max_decode_tokens_per_req_;  // number of tokens per request requiring decode computation
-  bool scale_ue8m0_;               // use ue8m0 format for fp8 scales
-  bool is_neox_;                   // true: NeoX style rotary, false: GPT-J interleaved style
-  size_t compress_ratio_;          // for indexer using compressor
-  bool use_kpool_;                 // kpool path, inferred from (index_topk == 2048 && compress_ratio == 4)
-  int block_stride_;               // stride of kv block
+  int n_heads_;                        // number of index heads
+  int head_dim_;                       // index head dimension
+  int rope_head_dim_;                  // rope head dimension
+  int index_topk_;                     // top-k value
+  int block_size_;                     // kv block size: number of tokens in one block
+  int page_bits_;                      // log2(block_size)
+  float n_heads_inv_sqrt_;             // n_heads ** -0.5
+  float softmax_scale_;                // head_dim ** -0.5
+  int max_batch_size_;                 // max batch size
+  int max_seq_len_;                    // max sequence length
+  int layer_index_;                    // layer index
+  int layer_num_;                      // number of layers on this node
+  int max_decode_tokens_per_req_;      // number of tokens per request requiring decode computation
+  bool scale_ue8m0_;                   // use ue8m0 format for fp8 scales
+  bool is_neox_;                       // true: NeoX style rotary, false: GPT-J interleaved style
+  size_t compress_ratio_;              // for indexer using compressor
+  bool use_kpool_;                     // kpool path, inferred from (index_topk == 2048 && compress_ratio == 4)
+  int block_stride_;                   // stride of kv block
+  int hierarchical_mode_;              // two-level top-k: 0 = off, 1 = source, 2 = consumer
+  uint32_t hierarchical_topk_blocks_;  // level-one top-k over blocks, source only
+  uint32_t hierarchical_block_size_;   // compressed positions per block
+
+  PagedWorkspace ws_;
 
   std::unique_ptr<BaseLayer> topk_layer_;  // shared topk dispatch logic
 

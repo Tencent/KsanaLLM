@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "batch_scheduler/event_driven_scheduler/schedule_backend_interface.h"
+#include "cache_manager/cache_manager_interface.h"
 #include "runtime/profile_metrics.h"
 
 namespace ksana_llm {
@@ -214,8 +215,9 @@ class ModelPerfBackend : public ScheduleBackendInterface {
   // 为单个请求分配 KV blocks（两步：prefix + query）。
   // prefix_len = input_token_len，total_token_len = input_token_len + query_token_num。
   // 返回 false 表示 OOM 或其他分配失败（已打印日志）。
+  // encoder replay 开启时 Allocate 后打 persist 全 0，避免近似 SWA 入库。
   bool AllocateKvBlocksForReq(const std::shared_ptr<InferRequest>& req, size_t prefix_len, size_t total_token_len,
-                              CacheManagerInterface& cache_manager);
+                              std::shared_ptr<CacheManagerInterface> cache_manager);
 
   // 写出聚合结果 JSON 文件（失败则 KLLM_THROW）
   void Finalize();

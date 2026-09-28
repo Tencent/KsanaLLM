@@ -239,6 +239,11 @@ def test_completion_structured_outputs_are_forwarded():
         ("deepseek_v31", "<｜tool▁calls▁begin｜>"),
         ("deepseek_v32", "<｜DSML｜function_calls>"),
         ("deepseek_v4", "<｜DSML｜tool_calls>"),
+        # DeepSeek-V4.1 is deliberately absent: the pinned XGrammar v0.2.5 ships
+        # no template for its spaced DSML names, so it gets no structural tag.
+        # Re-add ("deepseek_v41", "<｜DSML｜ calls>") once the FetchContent pin in
+        # cmake/external/xgrammar.cmake is bumped and
+        # DeepSeekV41ToolParser.structural_tag_model is set to "deepseek_v4_1".
         ("glm47", "<tool_call>"),
         ("kimi_k2", "<|tool_calls_section_begin|>"),
         ("llama3_json", '{\\"name\\": '),
@@ -590,6 +595,15 @@ def test_parser_without_xgrammar_model_uses_legacy_required_json():
             "</｜DSML｜tool_calls>",
         ),
         (
+            "deepseek_v41",
+            '\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n'
+            '<｜DSML｜ parameter name="city" string="true">Beijing'
+            "</｜DSML｜ parameter>"
+            '<｜DSML｜ parameter name="unit" string="true">celsius'
+            "</｜DSML｜ parameter></｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>",
+        ),
+        (
             "kimi_k2",
             "<|tool_calls_section_begin|><|tool_call_begin|>"
             "functions.get_weather:0<|tool_call_argument_begin|>"
@@ -700,7 +714,7 @@ def test_structural_tag_eligibility_for_auto_and_unsupported_parsers(
     "tool_parser",
     [
         "deepseek_v3", "deepseek_v31", "deepseek_v32", "deepseek_v4",
-        "glm47", "kimi_k2"
+        "deepseek_v41", "glm47", "kimi_k2"
     ],
 )
 def test_native_protocol_tokens_are_preserved_for_forced_choices(
@@ -902,7 +916,8 @@ async def test_full_response_eos_is_scoped_to_structural_tag(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_parser", ["deepseek_v32", "deepseek_v4"])
+@pytest.mark.parametrize(
+    "tool_parser", ["deepseek_v32", "deepseek_v4", "deepseek_v41"])
 @pytest.mark.parametrize("tool_choice", ["auto", None])
 async def test_full_response_eos_is_filtered_for_auto_tool_choice(
         monkeypatch, tool_parser, tool_choice):
@@ -921,6 +936,7 @@ async def test_full_response_eos_is_filtered_for_auto_tool_choice(
         preprocess_time_ms=0,
         waiting_time_ms=0,
         encoder_time_ms=0,
+        encoder_send_time_ms=0,
         encoder_queue_time_ms=0,
         encoder_encode_time_ms=0,
         encoder_recv_time_ms=0,

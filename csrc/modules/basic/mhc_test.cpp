@@ -66,6 +66,7 @@ class MhcTest : public testing::Test {
     model_config->mhc_config.hc_mult = 4;
     model_config->mhc_config.hc_sinkhorn_iters = 20;
     model_config->mhc_config.hc_eps = 1e-6;
+    model_config->mhc_config.hc_use_shift = true;
 
     runtime_config.max_step_token_num = 10;
 

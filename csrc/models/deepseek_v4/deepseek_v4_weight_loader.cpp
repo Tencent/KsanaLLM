@@ -30,12 +30,12 @@ DeepSeekV4WeightLoader::DeepSeekV4WeightLoader(std::shared_ptr<BaseModelConfig> 
 DeepSeekV4WeightLoader::~DeepSeekV4WeightLoader() {}
 
 size_t DeepSeekV4WeightLoader::GetLayerNumRoutedExperts(int layer_idx) const {
-  const size_t backbone_num_experts = deepseek_v4_config_->moe_config.num_experts;
-  if (static_cast<size_t>(layer_idx) < deepseek_v4_config_->num_layer) {
-    return backbone_num_experts;
-  }
-  // MTP/DSpark stage: it may run a smaller MoE than the backbone (DeepSeek-V4.1: 128 vs 384).
-  return deepseek_v4_config_->dspark_config.RoutedExperts(backbone_num_experts);
+  // The rule itself lives on BaseModelConfig so that the runtime MoE layer factory applies the
+  // very same one (BaseModelConfig::NumRoutedExpertsForLayer). A DeepSeek-V4.1 DSpark stage routes
+  // over fewer experts than the backbone (128 vs 384), and the loader (tensor shapes + per-rank
+  // expert window) and the runtime (gate width + expert-map kernel range) must agree on that
+  // number or the stage silently uses the backbone's slice.
+  return deepseek_v4_config_->NumRoutedExpertsForLayer(layer_idx);
 }
 
 // Returns true if the raw weight name belongs to an MTP layer.
@@ -356,20 +356,68 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
   ExpertParallelConfig& expert_parallel_config = deepseek_v4_config_->expert_parallel_config;
   size_t expert_node_rank = expert_parallel_config.expert_node_rank;
   size_t global_expert_para_size = expert_parallel_config.expert_world_size * expert_parallel_config.expert_para_size;
-  size_t num_experts_per_rank = DivRoundUp(num_experts, global_expert_para_size);
+  // Contiguous global-id window [start, end) this rank owns for a layer routing over `count`
+  // experts. Contiguous (not interleaved) to match the local slot numbering used everywhere else.
+  auto expert_window = [&](size_t count, size_t& start, size_t& end) {
+    const size_t per_rank = DivRoundUp(count, global_expert_para_size);
+    const size_t rank_expert_offset = expert_node_rank * expert_parallel_config.expert_para_size * per_rank;
+    const size_t expert_offset =
+        (global_expert_para_size > 1) ? ((dev_rank % deepseek_v4_config_->expert_para_size) * per_rank) : 0;
+    start = rank_expert_offset + expert_offset;
+    end = std::min(count, start + per_rank);
+  };
+  size_t expert_start_id = 0, expert_end_id = 0;
+  expert_window(num_experts, expert_start_id, expert_end_id);
 
-  // Init expert map
-  size_t rank_expert_offset = expert_node_rank * expert_parallel_config.expert_para_size * num_experts_per_rank;
-  size_t expert_offset =
-      (global_expert_para_size > 1) ? ((dev_rank % deepseek_v4_config_->expert_para_size) * num_experts_per_rank) : 0;
-  size_t expert_start_id = rank_expert_offset + expert_offset;
-  size_t expert_end_id = std::min(num_experts, expert_start_id + num_experts_per_rank);
   size_t num_layers = deepseek_v4_config_->num_layer;
   if (pipeline_config_.lower_nextn_layer_idx >= num_layers) {
     num_layers += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
   }
+
+  // A layer's window is derived from *that layer's* routed-expert count, because a DeepSeek-V4.1
+  // DSpark stage owns fewer experts than the backbone (128 vs 384). A single backbone-wide window
+  // would slice such a stage by backbone ids — and since the stage's tensors are sized from its
+  // own count, it would even be written past.
+  bool uniform_expert_count = true;
+  for (size_t layer = 0; layer < num_layers; ++layer) {
+    if (GetLayerNumRoutedExperts(static_cast<int>(layer)) != num_experts) {
+      uniform_expert_count = false;
+      break;
+    }
+  }
+
   std::vector<std::vector<int>> expert_map(num_layers, std::vector<int>(num_experts, -1));
-  InitExpertMap(num_experts, expert_start_id, expert_end_id, dev_rank, expert_map, device_model_weights);
+  if (uniform_expert_count) {
+    // Unchanged path: every layer routes over the backbone count, so one window describes the
+    // whole model. V4.1 without a DSpark head, and every non-V4 model, come through here.
+    InitExpertMap(num_experts, expert_start_id, expert_end_id, dev_rank, expert_map, device_model_weights);
+  } else {
+    // Per-layer windows. EPLB cannot express this: its device map is a dense [layer, num_experts]
+    // table and the MoE layer reads its row width as the layer's expert count
+    // (ExecuteTopkSoftplusSqrt uses eplb_map->shape[1]), which one width cannot serve for rows of
+    // different lengths. Refuse rather than silently mix two conventions.
+    KLLM_CHECK_WITH_INFO(!runtime_config_.enable_load_eplb_config,
+                         "this model has layers routing over different expert counts (a DeepSeek-V4.1 "
+                         "DSpark stage owns fewer experts than the backbone), which the EPLB expert-map "
+                         "table cannot express; turn EPLB off (setting.global.enable_load_eplb_config)");
+    for (size_t layer = 0; layer < num_layers; ++layer) {
+      size_t layer_start = 0, layer_end = 0;
+      expert_window(GetLayerNumRoutedExperts(static_cast<int>(layer)), layer_start, layer_end);
+      for (size_t i = layer_start; i < layer_end; ++i) {
+        expert_map[layer][i] = static_cast<int>(i - layer_start);
+      }
+    }
+    // Same placeholder the no-EPLB branch of InitExpertMap installs: the tensor is only consulted
+    // when EPLB is enabled, and that combination is rejected above.
+    Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {0}, nullptr,
+                               &(context_->device->GetMemoryManageStream()), "expert_map");
+    device_model_weights["expert_map"] = dev_tensor;
+    KLLM_LOG_INFO << fmt::format(
+        "Per-layer expert windows in effect ({} layers, {} backbone experts, {} experts on draft "
+        "stages): rank {} node_rank {} owns [{}, {}) on the backbone",
+        num_layers, num_experts, GetLayerNumRoutedExperts(static_cast<int>(num_layers - 1)), dev_rank,
+        expert_node_rank, expert_start_id, expert_end_id);
+  }
 
   KLLM_LOG_DEBUG << fmt::format("expert_world_size = {}, expert_para_size = {}, global_expert_para_size = {}",
                                 expert_parallel_config.expert_world_size, expert_parallel_config.expert_para_size,
@@ -402,7 +450,6 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
   // size_t head_num_tp = static_cast<size_t>(DivRoundUp(deepseek_v4_config_->head_num, attn_tp_size));
   size_t hc_mult = static_cast<size_t>(deepseek_v4_config_->mhc_config.hc_mult);
 
-  // TODO(winminkong): support GPTQ weight if need
   for (auto& [origin_file_weight_name, host_weight_tensor] : host_model_weights) {
     std::string file_weight_name = origin_file_weight_name;
 
@@ -681,6 +728,11 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
           CopyToDevice(host_weight_tensor, dev_tensor, context_);
         }
         if (file_weight_name.find("attn.indexer.weights_proj") != std::string::npos) {
+          weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
+        }
+        if (file_weight_name.find("attn.indexer.wk.weight") != std::string::npos &&
+            host_weight_tensor.dtype != DataType::TYPE_FP8_E4M3 &&
+            host_weight_tensor.dtype != DataType::TYPE_BLOCK_FP8_E4M3) {
           weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
         }
         device_model_weights[file_weight_name] = dev_tensor;

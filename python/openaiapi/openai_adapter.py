@@ -29,6 +29,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from openaiapi.request_converter import RequestConverter
 from openaiapi.encoding_dsv32 import encode_messages
 from openaiapi import encoding_dsv4
+from openaiapi import encoding_dsv41
 from openaiapi.encoding_kimi_k3 import (
     apply_kimi_k3_chat_template,
 )
@@ -165,6 +166,7 @@ class KsanaOpenAIServing:
 
         self.use_deepseek_v32_encoding = False
         self.use_deepseek_v4_encoding = False
+        self.use_deepseek_v41_encoding = False
         # Default use dsv4_0731_reasoning_effort
         self.use_dsv4_0731_reasoning_effort = os.environ.get("USE_DSV4_0731_REASONING_EFFORT", "1") != "0"
         self.use_kimi_k3_encoding = False
@@ -680,9 +682,10 @@ class KsanaOpenAIServing:
         
         model_config = self.llm_server.engine_args
 
-        # Multimodal requests normally bypass chat-template processing. Some
-        # protocols still own direct token-ID rendering for multimodal input.
-        if is_multimodal_messages(messages):
+        # Other multimodal models delegate the complete request to their plugin. DeepSeek-V4.1
+        # uses the same encoding path for text and vision requests; its plugin only expands the
+        # already-tokenized image placeholders and computes visual embeddings.
+        if is_multimodal_messages(messages) and not self.use_deepseek_v41_encoding:
             # Check if model supports multimodal by verifying plugin is loaded
             has_multimodal_plugin = (
                 hasattr(self.llm_server, 'model')
@@ -702,21 +705,25 @@ class KsanaOpenAIServing:
             }
             return messages, [], [engine_prompt]
 
-        if self.use_deepseek_v32_encoding or self.use_deepseek_v4_encoding:
+        if (self.use_deepseek_v32_encoding or self.use_deepseek_v4_encoding
+                or self.use_deepseek_v41_encoding):
             self.maybe_serialize_tool_calls(messages)
             conversation = messages
 
             # dsv4/dsv32 are text-only and consume string content; flatten
             # OpenAI parts-list content here so the encoder sees a plain string.
-            for i, msg in enumerate(conversation):
-                if isinstance(msg.get("content"), list):
-                    text_parts = []
-                    for chunk in msg["content"]:
-                        if isinstance(chunk, dict) and chunk.get("type") == "text":
-                            text_parts.append(chunk.get("text", ""))
-                    conversation[i]["content"] = (
-                        " ".join(text_parts) if text_parts else ""
-                    )
+            # DeepSeek-V4.1 consumes the parts list itself (image blocks become
+            # placeholders), so it must be left untouched.
+            if not self.use_deepseek_v41_encoding:
+                for i, msg in enumerate(conversation):
+                    if isinstance(msg.get("content"), list):
+                        text_parts = []
+                        for chunk in msg["content"]:
+                            if isinstance(chunk, dict) and chunk.get("type") == "text":
+                                text_parts.append(chunk.get("text", ""))
+                        conversation[i]["content"] = (
+                            " ".join(text_parts) if text_parts else ""
+                        )
 
             for msg in conversation:
                 if msg.get("content") is None:
@@ -856,6 +863,64 @@ class KsanaOpenAIServing:
                 reasoning_effort=v4_reasoning_effort,
                 use_three_tier_reasoning_effort=self.use_dsv4_0731_reasoning_effort,
             )
+        elif self.use_deepseek_v41_encoding:
+            # DeepSeek-V4.1 encoding with thinking mode, numeric reasoning effort,
+            # mid-conversation system messages, and task support.
+            thinking_requested = (request.chat_template_kwargs or {}).get("thinking", False)
+            thinking_mode = "thinking" if thinking_requested else "chat"
+
+            # An empty system message hosts the request tools. Unlike V4, the V4.1
+            # encoder renders a <｜System｜> token even for empty content, so one is
+            # only inserted when tools actually need the host.
+            tools = getattr(request, "tools", None)
+            tool_choice = getattr(request, "tool_choice", None)
+            if tool_choice == "none":
+                tools = None
+            response_format = getattr(request, "response_format", None)
+            needs_system_host = bool(tools) or response_format is not None
+            if conversation[0]["role"] not in ("system", "developer") and needs_system_host:
+                conversation.insert(0, {"role": "system", "content": ""})
+            if tools:
+                # Render only what the client sent, in OpenAI field order: the
+                # encoder copies these dicts verbatim into the system prompt.
+                conversation[0]["tools"] = [
+                    encoding_dsv41.tool_payload_for_encoding(tool) for tool in tools
+                ]
+            if response_format is not None:
+                if hasattr(response_format, "model_dump"):
+                    response_format = response_format.model_dump(exclude_none=True)
+                conversation[0]["response_format"] = response_format
+
+            # V4.1 takes "low" / "high" / "max" or an integer budget in [1, 100].
+            reasoning_effort = getattr(request, "reasoning_effort", None)
+            v41_reasoning_effort = encoding_dsv41.resolve_reasoning_effort(
+                reasoning_effort
+            )
+            if v41_reasoning_effort is None and reasoning_effort is not None:
+                logger.warning(
+                    "DeepSeek-V4.1 does not support reasoning_effort=%r; using the "
+                    "default %r (low/high/max or an integer budget in [1, 100])",
+                    reasoning_effort,
+                    encoding_dsv41.DEFAULT_REASONING_EFFORT,
+                )
+
+            # V4.1 task support
+            task = getattr(request, "task", None)
+            if task is not None:
+                encoding_dsv41.attach_task_to_last_user_message(conversation, task)
+
+            has_images = is_multimodal_messages(conversation)
+            encoded = encoding_dsv41.encode_messages(
+                conversation,
+                thinking_mode=thinking_mode,
+                reasoning_effort=v41_reasoning_effort,
+                return_multi_modal_data=has_images,
+            )
+            if has_images:
+                request_prompt, multimodal_data = encoded
+                mm_data_future = multimodal_data
+            else:
+                request_prompt = encoded
         else:
             request_prompt = apply_hf_chat_template(
                 tokenizer,
@@ -867,9 +932,14 @@ class KsanaOpenAIServing:
             logger.info(f"original messages: {messages}")
             logger.info(f"apply hf chat template Prompt text: {request_prompt}")
 
-        # TODO(ethanyczeng): Multi Modal Data Support
-        # now, it is temporarily set to None
-        mm_data = [] if mm_data_future is None else await mm_data_future
+        # Standard processors return an awaitable; DeepSeek-V4.1 already normalizes image
+        # records synchronously in encoding_dsv41 so the plugin can consume them directly.
+        if mm_data_future is None:
+            mm_data = []
+        elif hasattr(mm_data_future, "__await__"):
+            mm_data = await mm_data_future
+        else:
+            mm_data = mm_data_future
 
         # tool parsing is done only if a tool_parser has been set and if
         # tool_choice is not "none" (if tool_choice is "none" but a tool_parser

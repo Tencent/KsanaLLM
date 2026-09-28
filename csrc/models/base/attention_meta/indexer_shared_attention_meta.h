@@ -19,6 +19,7 @@ struct IndexerSharedAttentionMeta {
   Tensor cu_seq_len_end_tensor;             // DEVICE, INT32, [max_token_num]
   Tensor cu_seq_len_k_start_tensor;         // DEVICE, INT32, [max_token_num]
   Tensor cu_seq_len_k_end_tensor;           // DEVICE, INT32, [max_token_num]
+  Tensor cu_seq_len_blocks_tensor;          // DEVICE, INT32, [max_token_num]
   Tensor batch_indices_tensor;              // DEVICE, INT32, [max_token_num]
   Tensor compressed_seq_len_offset_tensor;  // DEVICE, UINT64, [max_batch_size + 1]
 
@@ -43,10 +44,11 @@ struct IndexerSharedAttentionMeta {
 
   virtual ~IndexerSharedAttentionMeta() = default;
 
- protected:
   // Core allocation without the use_dsa guard; also called by derived class Init().
-  // compress_ratio_val: 1 for DSV3 (base), 4 for DSV4 (C4 derived).
   void InitCore(const RuntimeConfig& runtime_config, int rank, int compress_ratio_val);
+
+  // Resets shared tensor write cursors and running statistics before each batch.
+  virtual void ResetCursor();
 };
 
 }  // namespace ksana_llm

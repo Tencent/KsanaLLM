@@ -23,6 +23,40 @@
 
 namespace ksana_llm {
 
+// skip = align_down(FA命中token − window, block)。FA 不足 window 时为 0。
+static size_t AlignDownSwaEncoderReplaySkip(size_t fa_tokens, size_t sliding_window_size, size_t block_token_num) {
+  if (block_token_num == 0 || fa_tokens <= sliding_window_size) {
+    return 0;
+  }
+  return ((fa_tokens - sliding_window_size) / block_token_num) * block_token_num;
+}
+
+// 现网空 mask=全入库。encoder replay 空 mask=不入库，避免漏打标把近似 SWA 写进共享池。
+static bool ShouldPersistSwaBlock(const PrefixCachedRequest* request, size_t block_index, bool encoder_replay) {
+  if (request->swa_block_persist.empty()) {
+    return !encoder_replay;
+  }
+  if (block_index >= request->swa_block_persist.size()) {
+    return false;
+  }
+  return request->swa_block_persist[block_index] != 0;
+}
+
+// persist=false 时不得 SetSWABlockContentFixed，否则后续查询会把 SWA 当命中终点。
+static void MaybePersistSwaBlock(SWACacheManager* swa_cache_manager, PrefixCachedRequest* request, size_t block_index,
+                                 size_t fa_block_id, bool encoder_replay) {
+  if (swa_cache_manager == nullptr) {
+    return;
+  }
+  const bool persist = ShouldPersistSwaBlock(request, block_index, encoder_replay);
+  KLLM_LOG_DEBUG << "SWA persist decision req_id=" << request->req_id << " block_index=" << block_index
+                 << " persist_len=" << request->swa_block_persist.size() << " persist=" << persist
+                 << " fa_block_id=" << fa_block_id;
+  if (persist) {
+    swa_cache_manager->SetSWABlockContentFixed(fa_block_id);
+  }
+}
+
 PrefixCacheManager::PrefixCacheManager(const CacheManagerConfig& cache_manager_config,
                                        std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group,
                                        std::shared_ptr<BlockAllocatorGroupInterface> swa_block_allocator_group)
@@ -278,10 +312,11 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
   // last_fa_valid_idx: the full FA-matched count before any SWA truncation.
   const size_t last_fa_valid_idx = request->cached_blocks.size();
 
+  const bool encoder_replay = cache_manager_config_.enable_swa_encoder_replay && sliding_window_blocks > 0;
+
   if (need_swa_align) {
-    // Truncate cached_blocks to the furthest fully-valid SWA position.
-    // When SWA is disabled the full FA-matched set is kept unchanged.
-    if (sliding_window_blocks > 0) {
+    // encoder replay 保全部 FA 命中，不截断、不进 remote loading。
+    if (sliding_window_blocks > 0 && !encoder_replay) {
       request->cached_blocks.resize(last_swa_valid_idx);
     }
   } else {
@@ -314,7 +349,7 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
     // For need_swa_align=false, cached_blocks.size() == last_fa_valid_idx >= last_swa_valid_idx.
     request->swa_window_fa_block_ids.clear();
     request->swa_window_block_idxs.clear();
-    if (last_swa_valid_idx > 0) {
+    if (last_swa_valid_idx > 0 && !encoder_replay) {
       // 查询已硬上限 match_token_num=check-1，无需为全命中回退额外扩展窗口。
       const size_t win_start =
           (last_swa_valid_idx >= sliding_window_blocks) ? last_swa_valid_idx - sliding_window_blocks : 0;
@@ -335,6 +370,9 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
   // number of matched blocks from the FA tree instead.
   swa_shared_block_num = (sliding_window_blocks == 0) ? last_fa_valid_idx : last_swa_valid_idx;
   fa_shared_block_num = (need_swa_align || sliding_window_blocks == 0) ? swa_shared_block_num : last_fa_valid_idx;
+  if (encoder_replay && need_swa_align) {
+    fa_shared_block_num = last_fa_valid_idx;
+  }
 
   const size_t total_blocks_needed = (check_token_num + block_token_num - 1) / block_token_num;
   fa_unique_block_num = total_blocks_needed - std::min(total_blocks_needed, fa_shared_block_num);
@@ -342,6 +380,27 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
   fa_shared_token_num = fa_shared_block_num * block_token_num;
   swa_shared_token_num = swa_shared_block_num * block_token_num;
   request->shared_block_num = swa_shared_block_num;
+  if (encoder_replay && need_swa_align) {
+    fa_shared_token_num = AlignDownSwaEncoderReplaySkip(last_fa_valid_idx * block_token_num,
+                                                        cache_manager_config_.sliding_window_size, block_token_num);
+    request->shared_block_num = last_fa_valid_idx;
+  }
+
+  // last_swa>0 才是 SWA 树命中；encoder replay skip 来自 last_fa，两者必须拆开看。
+  if (encoder_replay) {
+    size_t swa_valid_block_num = 0;
+    if (swa_cache_manager_ != nullptr) {
+      for (const PrefixCachedBlock* block : request->cached_blocks) {
+        if (swa_cache_manager_->IsSWABlockValid(block->block_id)) {
+          ++swa_valid_block_num;
+        }
+      }
+    }
+    KLLM_LOG_DEBUG << "encoder replay prefix query req_id=" << req_id
+                   << " encoder_replay=1 last_fa=" << last_fa_valid_idx << " last_swa=" << last_swa_valid_idx
+                   << " swa_valid_blocks=" << swa_valid_block_num << " skip_tokens=" << fa_shared_token_num
+                   << " shared_blocks=" << request->shared_block_num;
+  }
 
   return Status();
 }
@@ -349,8 +408,8 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
 Status PrefixCacheManager::GetRequestPrefixBlockNumber(int64_t req_id, const std::vector<int>& input_token_ids,
                                                        size_t check_token_num, size_t& shared_block_num,
                                                        size_t& unique_block_num, size_t& shared_token_num) {
-  // need_swa_align=true: fa_shared_block_num == swa_shared_block_num after the call.
-  // Expose FA-side values as the canonical shared/unique/token counts.
+  // 现网：shared_token_num == shared_block_num * block_token_num。
+  // encoder replay：shared_block_num 为 FA 块数，shared_token_num 为 skip（少一个末窗 block）。
   size_t swa_shared_block_num = 0;
   size_t swa_unique_block_num = 0;
   size_t swa_shared_token_num = 0;
@@ -368,6 +427,15 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberBeforeRemoteCacheLoading(
                                              /*need_swa_align=*/false, fa_shared_block_num, fa_unique_block_num,
                                              fa_shared_token_num, swa_shared_block_num, swa_unique_block_num,
                                              swa_shared_token_num);
+}
+
+void PrefixCacheManager::SetSwaBlockPersist(int64_t req_id, const std::vector<uint8_t>& persist) {
+  // 找不到请求时忽略：调度可能在 Destroy 之后补一次空 persist。
+  auto it = cached_requests_.find(req_id);
+  if (it == cached_requests_.end()) {
+    return;
+  }
+  it->second->swa_block_persist = persist;
 }
 
 bool PrefixCacheManager::CheckSameTokens(const PrefixCachedBlock* block, const int* start, size_t len) {
@@ -1231,8 +1299,9 @@ Status PrefixCacheManager::ConfirmRemoteCacheLoadingResult(int64_t req_id, const
       // Transfer re-keys the SWA block from the remote FA block to the prefix-tree FA block.
       swa_cache_manager_->Transfer(old_fa_block_id, dst_fa_block_id, shareable_block_num - 1);
     } else {
-      // The remote FA block is already the correct prefix-tree FA block; just mark it fixed.
-      swa_cache_manager_->SetSWABlockContentFixed(dst_fa_block_id);
+      // 与本地 AppendFilled 共用 persist 门控；encoder replay persist=0 时不得 content-fixed。
+      MaybePersistSwaBlock(swa_cache_manager_.get(), cached_request, shareable_block_num - 1, dst_fa_block_id,
+                           cache_manager_config_.enable_swa_encoder_replay);
     }
 
     // Rebuild the SWA window pointing to the new rightmost FA block.
@@ -1387,7 +1456,8 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
         const bool transferred = swa_cache_manager_->Transfer(src_fa_block_id, dst_fa_block_id, block_index);
         KLLM_CHECK_WITH_INFO(transferred, FormatStr("Transfer SWA block from fa_block_id %zu to %zu failed on merge.",
                                                     src_fa_block_id, dst_fa_block_id));
-        swa_cache_manager_->SetSWABlockContentFixed(dst_fa_block_id);
+        MaybePersistSwaBlock(swa_cache_manager_.get(), cached_request, block_index, dst_fa_block_id,
+                             cache_manager_config_.enable_swa_encoder_replay);
         for (size_t k = 0; k < idxs.size(); ++k) {
           if (idxs[k] == block_index) {
             ids[k] = dst_fa_block_id;
@@ -1425,11 +1495,11 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
   cached_block->is_shareable = true;
   cached_block->active_requests[cached_request->req_id] = std::make_pair(block_index, cached_request);
 
-  // 只有真有快照的块才标 content-fixed（GDN 每批只发布一块，见 snapshot_ready_block）；SIZE_MAX = 全标。
-  const bool snapshot_ready =
-      snapshot_ready_block == SIZE_MAX || block_index == snapshot_ready_block;
-  if (swa_cache_manager_ != nullptr && snapshot_ready) {
-    swa_cache_manager_->SetSWABlockContentFixed(cached_block->block_id);
+  // GDN 每批只有 snapshot_ready 的块有快照；encoder replay 再按 persist 掩码决定是否盖章。
+  const bool snapshot_ready = snapshot_ready_block == SIZE_MAX || block_index == snapshot_ready_block;
+  if (snapshot_ready) {
+    MaybePersistSwaBlock(swa_cache_manager_.get(), cached_request, block_index, cached_block->block_id,
+                         cache_manager_config_.enable_swa_encoder_replay);
   }
 
   // add to tree block.

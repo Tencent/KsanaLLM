@@ -74,6 +74,9 @@ C4Indexer::C4Indexer(int layer_idx, const LayerCreationContext& creation_context
   indexer_param.push_back(base_cfg->dsa->indexer_rope_interleave);                              // rope_interleave
   indexer_param.push_back(base_cfg->quant ? base_cfg->quant->scale_fmt : std::string("none"));  // scale_fmt
   indexer_param.push_back(compress_ratio);                                                      // compress_ratio
+  indexer_param.push_back(0);                                                                   // hierarchical_mode
+  indexer_param.push_back(0u);  // hierarchical_topk_blocks
+  indexer_param.push_back(0u);  // hierarchical_block_size
   flash_sparse_mla_indexer_layer_->Init(indexer_param, creation_context.runtime_config, creation_context.context,
                                         creation_context.rank);
   flash_sparse_mla_indexer_layer_->SetWorkspaceBuffer(

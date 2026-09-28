@@ -24,7 +24,6 @@ KimiK3DecoderLayer::KimiK3DecoderLayer(int layer_idx, LayerCreationContext& crea
       enable_full_shared_expert_(creation_context.runtime_config.enable_full_shared_expert),
       layer_idx_(layer_idx),
       rank_(creation_context.rank),
-      mla_buffers_(mla_buffers),
       moe_buffer_(moe_buffer) {
   MoeScaleNormMode moe_scale_norm_mode = MoeScaleNormMode::RE_NORM;
 
@@ -75,7 +74,7 @@ KimiK3DecoderLayer::KimiK3DecoderLayer(int layer_idx, LayerCreationContext& crea
     kda_ = std::make_unique<KimiDeltaAttention>(layer_idx, creation_context, model_creation_config);
   } else {
     mla_ = std::make_unique<MultiHeadLatentAttention>(layer_idx, /*is_neox*/ false, creation_context,
-                                                      model_creation_config, mla_buffers_);
+                                                      model_creation_config, mla_buffers);
   }
 
   tp_comm_ = std::make_shared<TpCommunicator>();

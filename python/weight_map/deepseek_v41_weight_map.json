@@ -32,6 +32,7 @@
 
     "^layers\\.(\\d+)\\.ffn\\.gate\\.weight$": "model.layers.$1.mlp.gate.weight",
     "^layers\\.(\\d+)\\.ffn\\.gate\\.bias$": "model.layers.$1.mlp.gate.e_score_correction_bias",
+    "^layers\\.(\\d+)\\.ffn\\.gate\\.bias_vl$": "model.layers.$1.mlp.gate.e_score_correction_bias_vl",
     "^layers\\.(\\d+)\\.ffn\\.gate\\.tid2eid$": "model.layers.$1.mlp.gate.tid2eid",
 
     "^layers\\.(\\d+)\\.attn\\.indexer\\.wq_b\\.weight$": "model.layers.$1.self_attn.indexer.wq_b.weight",
@@ -97,6 +98,7 @@
     "^mtp\\.(\\d+)\\.ffn\\.shared_experts\\.w3\\.scale$": "model.mtp.$1.mlp.shared_expert.up_proj.weight_scale_inv",
     "^mtp\\.(\\d+)\\.ffn\\.gate\\.weight$": "model.mtp.$1.mlp.gate.weight",
     "^mtp\\.(\\d+)\\.ffn\\.gate\\.bias$": "model.mtp.$1.mlp.gate.e_score_correction_bias",
+    "^mtp\\.(\\d+)\\.ffn\\.gate\\.bias_vl$": "model.mtp.$1.mlp.gate.e_score_correction_bias_vl",
 
     "^mtp\\.(\\d+)\\.e_proj\\.weight$": "model.mtp.$1.e_proj.weight",
     "^mtp\\.(\\d+)\\.e_proj\\.scale$": "model.mtp.$1.e_proj.weight_scale_inv",

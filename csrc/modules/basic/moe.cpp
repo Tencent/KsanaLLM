@@ -22,6 +22,20 @@ MoE::MoE(const int& layer_idx, const std::string& up_gate_proj_weight_name, cons
   e_score_correction_bias_weight_ = creation_context.base_weight->GetModelWeights(e_score_correction_bias_weight_name);
 }
 
+MoE::MoE(const int& layer_idx, const std::string& up_gate_proj_weight_name, const std::string& down_proj_weight_name,
+         const std::string& e_score_correction_bias_weight_name,
+         const std::string& e_score_correction_bias_vl_weight_name, int64_t image_token_id,
+         const LayerCreationContext& creation_context, MoeScaleNormMode moe_scale_norm_mode)
+    : use_e_score_correction_bias_(true),
+      layer_idx_(layer_idx),
+      use_vl_correction_bias_(true),
+      image_token_id_(image_token_id) {
+  Init(up_gate_proj_weight_name, down_proj_weight_name, creation_context, moe_scale_norm_mode);
+  e_score_correction_bias_weight_ = creation_context.base_weight->GetModelWeights(e_score_correction_bias_weight_name);
+  e_score_correction_bias_vl_weight_ =
+      creation_context.base_weight->GetModelWeights(e_score_correction_bias_vl_weight_name);
+}
+
 void MoE::Init(const std::string& up_gate_proj_weight_name, const std::string& down_proj_weight_name,
                const LayerCreationContext& creation_context, MoeScaleNormMode moe_scale_norm_mode) {
   moe_layer_ = creation_context.moe_layer_factory->AutoCreateMoeLayer(
@@ -44,8 +58,19 @@ Status MoE::Forward(Tensor hidden_states, Tensor gating_output, Tensor workspace
                     std::vector<Tensor>& output_tensors, const Tensor* input_ids) {
   const Tensor* e_score_bias_ptr = use_e_score_correction_bias_ ? &e_score_correction_bias_weight_ : nullptr;
   Tensor output = output_tensors[0];
+  LayerExecContext exec_ctx;
+  if (use_vl_correction_bias_) {
+    KLLM_CHECK_WITH_INFO(moe_layer_->SupportsVlRouting(),
+                         "DeepSeek-V4.1 VL routing currently requires the Humming W4A8 MoE backend");
+    KLLM_CHECK_WITH_INFO(input_ids != nullptr, "DeepSeek-V4.1 VL routing requires input_ids");
+    KLLM_CHECK_WITH_INFO(!e_score_correction_bias_vl_weight_.shape.empty(),
+                         "DeepSeek-V4.1 VL routing bias is missing");
+    exec_ctx.vl_correction_bias = &e_score_correction_bias_vl_weight_;
+    exec_ctx.image_token_id = image_token_id_;
+  }
   STATUS_CHECK_RETURN(moe_layer_->Forward(&hidden_states, &gating_output, &up_gate_proj_weight_, &down_proj_weight_,
-                                          &eplb_expert_map_, &output, &workspace_tensor, e_score_bias_ptr, input_ids));
+                                          &eplb_expert_map_, &output, &workspace_tensor, e_score_bias_ptr, input_ids,
+                                          exec_ctx));
   output_tensors[0].shape = output.shape;
   return Status();
 }

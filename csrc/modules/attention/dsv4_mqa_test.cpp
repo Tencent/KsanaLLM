@@ -6,8 +6,8 @@
 #include <cstdlib>
 #include <filesystem>
 
-#include "cache_manager/prefix_cache_manager.h"
 #include "cache_manager/default_cache_manager.h"
+#include "cache_manager/prefix_cache_manager.h"
 #include "executor/inflight_resource.h"
 #include "helpers/block_cache_layout_helper.h"
 #include "helpers/model_test_helper.h"
@@ -52,8 +52,8 @@ class Dsv4MqaTestModel : public CommonModel {
   Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) override {
     Dsv4Mqa::CreateBuffers(CommonModel::GetBufferManager(), model_creation_config.attn_config,
                            creation_context.runtime_config, dsv4_attn_buffer_);
-    mqa_ = std::make_unique<Dsv4Mqa>(/*layer_idx*/ 0, /*is_neox=*/false, /*add_qkv_bias=*/false,
-                                     /*use_qk_norm=*/false, creation_context, model_creation_config, dsv4_attn_buffer_);
+    mqa_ = std::make_unique<Dsv4Mqa>(/*layer_idx*/ 0, /*is_neox=*/false, creation_context, model_creation_config,
+                                     dsv4_attn_buffer_);
     return Status();
   }
 
@@ -246,6 +246,7 @@ class Dsv4MqaTest : public testing::Test {
     model_config->num_key_value_heads = 1;
     model_config->rope_theta = 10000.0f;
     model_config->rotary_embedding = model_config->dsv4_attn_config.qk_rope_head_dim;
+    model_config->use_qk_norm = true;
 
     // Set kv_cache_dtype based on test name
     if (test_name.find("FP8DsMla") != std::string::npos) {

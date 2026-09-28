@@ -15,6 +15,7 @@
 #include <array>
 #include <climits>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -121,7 +122,7 @@ class HummingJitCompiler {
                                  ComputeDtype compute_dtype) const;
 
   /// Get all loaded kernels (for debugging/testing).
-  const std::vector<KernelMeta>& GetKernelTable() const { return kernel_table_; }
+  const std::deque<KernelMeta>& GetKernelTable() const { return kernel_table_; }
 
  private:
   /// Query humming heuristic for optimal kernel configs for a given problem.
@@ -179,7 +180,8 @@ class HummingJitCompiler {
   std::string nvcc_path_;
   bool force_regenerate_;
 
-  std::vector<KernelMeta> kernel_table_;
+  // deque for pointer stability across push_back.
+  std::deque<KernelMeta> kernel_table_;
   std::vector<CUmodule> modules_;
   mutable std::mutex mutex_;
   mutable std::mutex log_mutex_;  // serializes std::cout output from parallel threads

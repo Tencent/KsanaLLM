@@ -1,0 +1,40 @@
+spec_version: "1"
+spec_type: change
+id: "1070131059138276683"
+status: designing
+subdomain: main
+cross_subdomains: []
+complexity: M
+work_type: feature
+source:
+  type: tapd
+  workspace_id: "70131059"
+  story_id: "1070131059138276683"
+  title: "支持deepseek-v4-flash模块-engram适配"
+  url: "https://tapd.woa.com/tapd_fe/70131059/story/detail/1070131059138276683"
+models:
+  review: opus
+skill_version: "0.0.0"
+artifacts:
+  clarification:
+    path: 0-clarification.md
+    revision: 1
+  context-snapshot:
+    path: 0-context-snapshot.md
+    revision: 2
+  change-plan:
+    path: 1-change-plan.md
+    revision: 1
+  reviews:
+    - mode: go_only
+      model: opus
+      path: 4-reviews/20260918-2300-go_only.md
+      findings: {P0: 0, P1: 1, P2: 4}
+      spec_reconciliation: {minor: 0, major: 0}
+status_history:
+  - status: draft
+    by: /ai-clarify
+    env: coding
+  - status: designing
+    by: /ai-design
+    env: coding

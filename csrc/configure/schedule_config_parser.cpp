@@ -529,6 +529,12 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
   batch_scheduler_config_.max_decode_tokens_per_req = 1 + spec_profile.extra_decode_tokens_per_req;
 }
 
+// 这些插件会在入队前把图像占位换成 pad。model_type 与 config.json / 插件名对齐。
+static bool VisualModelRewritesImagePrefix(const std::string &model_type) {
+  return model_type == "qwen2_vl" || model_type == "qwen2_5_vl" || model_type == "qwen3_vl" ||
+         model_type == "qwen3_5" || model_type == "qwen3_5_vl" || model_type == "deepseek_v41";
+}
+
 Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseModelConfig &model_config) {
   ParseRuntimeConfig(yaml_reader, model_config);
   ParseBatchSchedulerConfig(yaml_reader, model_config);
@@ -585,6 +591,8 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_auto_prefix_cache", false);
   cache_manager_config_.enable_non_contiguous_swa_mode = yaml_reader.GetScalar<bool>(
       yaml_reader.GetRootNode(), "setting.cache_manager.enable_non_contiguous_swa_mode", false);
+  cache_manager_config_.enable_swa_encoder_replay = yaml_reader.GetScalar<bool>(
+      yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_swa_encoder_replay", false);
   cache_manager_config_.enable_batch_shared = yaml_reader.GetScalar<bool>(
       yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_intra_batch_prefix_cache", false);
   cache_manager_config_.kunlun_dummy_block_num =
@@ -600,24 +608,26 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
     KLLM_LOG_WARNING << "prefix caching not support NPU, will change enable_prefix_caching as false";
   }
 #endif
-  // Text-only serving of vision-capable checkpoints (Qwen3.5/3.6 config.json always
-  // carries vision_config): when prefix-cache-like features are requested, treat the
-  // checkpoint as text-only (is_visual=false) with a warning instead of disabling the
-  // features — keeps serving config minimal (no per-model yaml switch).
+  // 只有会改写图像占位的模型能同时开视觉和 prefix cache。其余视觉模型仍降成纯文本，
+  // 避免不同图共用同一串 image_token_id 的 KV。
+  if (model_config.is_visual && cache_manager_config_.enable_prefix_caching &&
+      !VisualModelRewritesImagePrefix(model_config.type)) {
+    KLLM_LOG_WARNING << "Vision checkpoint has no image-token rewrite; serving as text-only so prefix cache does not "
+                        "share image KV. model_type="
+                     << model_config.type;
+    model_config.is_visual = false;
+  }
+  // intra-batch prefix cache 仍把视觉 checkpoint 降成纯文本，并保留该项。
+  // split fuse 只对会改写并按块裁 refit 的模型放开；其余视觉模型仍降成纯文本。
   if (model_config.is_visual &&
-      (cache_manager_config_.enable_prefix_caching || cache_manager_config_.enable_batch_shared ||
-       batch_scheduler_config_.split_fuse_token_num > 0)) {
-    KLLM_LOG_WARNING
-        << "Vision-capable checkpoint served as text-only: prefix-cache-like features requested, "
-           "setting is_visual=false (multimodal input disabled for this run)";
+      (cache_manager_config_.enable_batch_shared ||
+       (batch_scheduler_config_.split_fuse_token_num > 0 && !VisualModelRewritesImagePrefix(model_config.type)))) {
+    KLLM_LOG_WARNING << "Vision-capable checkpoint served as text-only: split-fuse or intra-batch prefix cache "
+                        "requested, setting is_visual=false (multimodal input disabled for this run)";
     model_config.is_visual = false;
   }
   if (model_config.is_visual) {
-    if (cache_manager_config_.enable_prefix_caching) {
-      KLLM_LOG_WARNING << "PrefixCaching not support Visual Model, will change enable_prefix_caching as false";
-      cache_manager_config_.enable_prefix_caching = false;
-    }
-    if (batch_scheduler_config_.split_fuse_token_num > 0) {
+    if (batch_scheduler_config_.split_fuse_token_num > 0 && !VisualModelRewritesImagePrefix(model_config.type)) {
       KLLM_LOG_WARNING << "SplitFuse not support Visual Model, will change split_fuse_token_num as 0";
       batch_scheduler_config_.split_fuse_token_num = 0;
     }
@@ -625,6 +635,14 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
       KLLM_LOG_WARNING << "IntraBatchPrefixCaching not support Visual Model, will change enable_batch_shared as false";
       cache_manager_config_.enable_batch_shared = false;
     }
+  }
+  // 与 python/ksana_plugin/mm_prefix_cache.py 的 MM_PAD_SHIFT_VALUE 一致。
+  // pad = 2^30 + (hash % 2^30)，最大为 2^31-1。词表盖住起点时会和真实 token 撞号。
+  constexpr uint32_t kMmPadShiftValue = 1u << 30;
+  if (model_config.is_visual && cache_manager_config_.enable_prefix_caching &&
+      model_config.vocab_size >= kMmPadShiftValue) {
+    KLLM_CHECK_WITH_INFO(false, fmt::format("vocab_size ({}) must be < {} when visual prefix cache is enabled",
+                                            model_config.vocab_size, kMmPadShiftValue));
   }
   if (model_config.mla != nullptr) {
     if (cache_manager_config_.enable_batch_shared) {
@@ -1450,8 +1468,29 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
     // linear-attn：SWA 块存 state 快照、不是滑动窗口，故窗口取 1。
     cache_manager_config_.sliding_window_size = 1;
   }
+  FinalizeSwaEncoderReplayConfig();
 
   return Status();
+}
+
+void ScheduleConfigParser::FinalizeSwaEncoderReplayConfig() {
+  // 缺 prefix / window / block 或两个近似算法同时开时强制关闭，进程不 abort。
+  if (!cache_manager_config_.enable_swa_encoder_replay) {
+    return;
+  }
+  const bool both_approx =
+      cache_manager_config_.enable_swa_encoder_replay && cache_manager_config_.enable_swa_approx_alt;
+  if (!cache_manager_config_.enable_prefix_caching || cache_manager_config_.sliding_window_size == 0 ||
+      cache_manager_config_.block_token_num == 0 || both_approx) {
+    KLLM_LOG_WARNING << "disable swa encoder replay, prefix_caching=" << cache_manager_config_.enable_prefix_caching
+                     << ", sliding_window_size=" << cache_manager_config_.sliding_window_size
+                     << ", block_token_num=" << cache_manager_config_.block_token_num
+                     << ", enable_swa_approx_alt=" << cache_manager_config_.enable_swa_approx_alt;
+    cache_manager_config_.enable_swa_encoder_replay = false;
+    if (both_approx) {
+      cache_manager_config_.enable_swa_approx_alt = false;
+    }
+  }
 }
 
 void ScheduleConfigParser::InitializeKVCacheConfigs(const BaseModelConfig &model_config,

@@ -15,35 +15,26 @@
 #include "configure/environment.h"
 #include "device/device_utils.h"
 #include "models/base/forwarding_context.h"
+#include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
-#include "utils/status.h"
 #include "utils/singleton.h"
+#include "utils/status.h"
 
 namespace ksana_llm {
 
 void CompressorSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer_num_on_node_param,
-                                         int layer_start_on_node_param, int rank,
+                                         int layer_start_on_node_param,
                                          std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
   const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
-
   if (base_cfg->dsv4_attn == nullptr) {
     return;
   }
 
-  layer_num_on_node = layer_num_on_node_param;
-  layer_start_on_node = layer_start_on_node_param;
   block_token_num = runtime_config.attn_backend_config.block_token_num;
-  attn_dp_group_id = static_cast<uint32_t>(rank / runtime_config.parallel_basic_config.attn_tensor_parallel_size);
-  attn_dp_rank_id = static_cast<uint32_t>(rank % runtime_config.parallel_basic_config.attn_tensor_parallel_size);
 
   const size_t max_batch_size = runtime_config.max_batch_size;
   const size_t max_token_num = runtime_config.max_step_token_num;
-  // The slot pool must hold every concurrently in-flight request across all PP batches.
-  // Under max_pp_batch_num > 1, the same CompressorSharedAttentionMeta is shared between PP
-  // batches, and slots are reclaimed by InflightResourceManager::ProcessScheduleOutput.
-  const size_t max_pp_batch_num = std::max<size_t>(runtime_config.max_pp_batch_num, 1);
-  const size_t slot_pool_capacity = max_batch_size * max_pp_batch_num;
 
   c4_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
   c128_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
@@ -72,11 +63,11 @@ void CompressorSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, in
   c128_write_plan_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {max_token_num, kPrefillPlanDim, 1});
 
   layer_c4_state_ptr_tensor =
-      Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<size_t>(layer_num_on_node)});
+      Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<size_t>(layer_num_on_node_param)});
   layer_c4_indexer_state_ptr_tensor =
-      Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<size_t>(layer_num_on_node)});
+      Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<size_t>(layer_num_on_node_param)});
   layer_c128_state_ptr_tensor =
-      Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<size_t>(layer_num_on_node)});
+      Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<size_t>(layer_num_on_node_param)});
 
   // Pre-compute per-layer state base pointers from the cache layout.
   // The layout is fixed at startup; these pointers are reused across all forward steps.
@@ -89,7 +80,7 @@ void CompressorSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, in
   const auto c128_state_layout = block_cache_layout->GetBlockCacheLayout("C128-state");
   const auto& compress_ratios = base_cfg->dsv4_attn->compress_ratios;
 
-  for (int layer_idx = 0; layer_idx < layer_num_on_node; ++layer_idx) {
+  for (int layer_idx = 0; layer_idx < layer_num_on_node_param; ++layer_idx) {
     const auto c4_offsets = c4_state_layout->GetKvCacheLayerOffsets(layer_idx, "attention");
     KLLM_CHECK_WITH_INFO(c4_offsets.k_offset == c4_offsets.v_offset,
                          "CompressorSharedAttentionMeta requires k_offset == v_offset");
@@ -104,9 +95,9 @@ void CompressorSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, in
     *layer_c4_indexer_state_ptr++ = c4_indexer_offsets.k_offset;
     *layer_c128_state_ptr++ = c128_offsets.k_offset;
 
-    if (compress_ratios[layer_start_on_node + layer_idx] == 4) {
+    if (compress_ratios[layer_start_on_node_param + layer_idx] == 4) {
       ++c4_layer_num_on_node;
-    } else if (compress_ratios[layer_start_on_node + layer_idx] == 128) {
+    } else if (compress_ratios[layer_start_on_node_param + layer_idx] == 128) {
       ++c128_layer_num_on_node;
     }
   }
@@ -115,11 +106,10 @@ void CompressorSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, in
   KLLM_CHECK_WITH_INFO(GetDecodeTokenNumThreshold() <= MqaSharedAttentionMeta::kFallbackWriteAllThreshold,
                        fmt::format("Compressor kernel only supports at most {} decode tokens",
                                    MqaSharedAttentionMeta::kFallbackWriteAllThreshold));
-  if (GetDecodeTokenNumThreshold() > 2) {
-    c4_slot_num += (GetDecodeTokenNumThreshold() + 1) / MqaSharedAttentionMeta::kC4Ratio;
-    ++c128_slot_num;
-  }
+  c4_slot_num = static_cast<int>(ComputeC4SlotNum());
+  c128_slot_num = static_cast<int>(ComputeC128SlotNum());
 
+  const size_t slot_pool_capacity = runtime_config.SlotPoolCapacity();
   c4_state_buffer =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES,
              {slot_pool_capacity, static_cast<size_t>(c4_slot_num), c4_state_layout->GetBlockCacheSize()});
@@ -135,23 +125,19 @@ void CompressorSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, in
       "c128_layer_num_on_node={} c128_slot_num={} "
       "slot_pool_capacity={} (= max_batch_size={} * max_pp_batch_num={})",
       c4_layer_num_on_node, c4_slot_num, c128_layer_num_on_node, c128_slot_num, slot_pool_capacity, max_batch_size,
-      max_pp_batch_num);
+      runtime_config.max_pp_batch_num);
 }
 
 void MqaSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer_num_on_node_param, int rank,
                                   std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
   const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
-
   if (base_cfg->dsv4_attn == nullptr) {
     return;
   }
 
   layer_num_on_node = layer_num_on_node_param;
-  attn_dp_group_id = static_cast<uint32_t>(rank / runtime_config.parallel_basic_config.attn_tensor_parallel_size);
-  attn_dp_rank_id = static_cast<uint32_t>(rank % runtime_config.parallel_basic_config.attn_tensor_parallel_size);
-  block_size = runtime_config.attn_backend_config.block_size;
   block_token_num = runtime_config.attn_backend_config.block_token_num;
-  index_topk = base_cfg->dsa->index_topk;
+  const int index_topk = base_cfg->dsa->index_topk;
 
   KLLM_CHECK_WITH_INFO(block_token_num % static_cast<int>(kC4Ratio) == 0, "block_token_num must be a multiple of 4");
   KLLM_CHECK_WITH_INFO(block_token_num % static_cast<int>(kC128Ratio) == 0,
@@ -168,7 +154,7 @@ void MqaSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer
 
   KLLM_LOG_INFO << fmt::format(
       "MqaSharedAttentionMeta init: rank={} layer_num_on_node={} block_size={} swa_block_size={}", rank,
-      layer_num_on_node, block_size, swa_block_size);
+      layer_num_on_node, runtime_config.attn_backend_config.block_size, swa_block_size);
 
   const size_t max_token_num = runtime_config.max_step_token_num;
   const size_t max_seq_len = runtime_config.max_seq_len;
@@ -294,19 +280,23 @@ void MqaSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer
 #endif
 }
 
+void MqaSharedAttentionMeta::ResetCursor() {
+  raw_out_loc_tensor.shape = {0};
+  swa_block_indices_tensor.shape = {0};
+  c128_block_indices_tensor.shape = {0};
+  c128_topk_lengths_tensor.shape = {0};
+  c4_num_splits_tensor.shape = {0};
+  c128_num_splits_tensor.shape = {0};
+}
+
 Status MqaSharedAttentionMeta::ResolveSwaBasePointers(const void* pool_base, int64_t pool_block_num) {
   if (layer_num_on_node == 0) {
     // MQA not in use on this rank (use_dsv4_attn was false at Init).
     return Status();
   }
-  KLLM_CHECK_WITH_INFO(
-      !layer_kv_cache_ptr_initialized,
-      "MqaSharedAttentionMeta::ResolveSwaBasePointers: already initialized (attn_dp_group_id=" +
-          std::to_string(attn_dp_group_id) + ", attn_dp_rank_id=" + std::to_string(attn_dp_rank_id) + ")");
-  KLLM_CHECK_WITH_INFO(pool_base != nullptr,
-                       "MqaSharedAttentionMeta::ResolveSwaBasePointers: pool_base is nullptr (attn_dp_group_id=" +
-                           std::to_string(attn_dp_group_id) + ", attn_dp_rank_id=" + std::to_string(attn_dp_rank_id) +
-                           ")");
+  KLLM_CHECK_WITH_INFO(!layer_kv_cache_ptr_initialized,
+                       "MqaSharedAttentionMeta::ResolveSwaBasePointers: already initialized");
+  KLLM_CHECK_WITH_INFO(pool_base != nullptr, "MqaSharedAttentionMeta::ResolveSwaBasePointers: pool_base is nullptr");
   KLLM_CHECK_WITH_INFO(pool_block_num > 0, "MqaSharedAttentionMeta::ResolveSwaBasePointers: invalid pool_block_num=" +
                                                std::to_string(pool_block_num));
 
@@ -338,50 +328,61 @@ Status MqaSharedAttentionMeta::ResolveSwaBasePointers(const void* pool_base, int
   layer_kv_cache_ptr_initialized = true;
 
   KLLM_LOG_INFO << fmt::format(
-      "Resolved MQA SWA pool base at startup, base_ptr={} pool_block_num={} swa_block_size={} layers={} "
-      "attn_dp_group_id={} attn_dp_rank_id={}",
-      static_cast<const void*>(cache_base_ptr), pool_block_num, swa_block_size, layer_num_on_node, attn_dp_group_id,
-      attn_dp_rank_id);
+      "Resolved MQA SWA pool base at startup, base_ptr={} pool_block_num={} swa_block_size={} layers={}",
+      static_cast<const void*>(cache_base_ptr), pool_block_num, swa_block_size, layer_num_on_node);
   return Status();
 }
 
+namespace {
+
+// Fetches this rank's SWA pool base (block 0) and device block count from the SWA allocator
+// group addressed by (attn_dp_group_id, attn_dp_rank_id). Shared by the V4 and V4.1 MQA
+// resolve branches below.
+Status GetSwaPoolBase(const std::shared_ptr<BlockAllocatorManager>& swa_block_allocator_manager,
+                      uint32_t attn_dp_group_id, uint32_t attn_dp_rank_id, void** pool_base, int64_t* pool_block_num) {
+  auto swa_group = swa_block_allocator_manager->GetBlockAllocatorGroup(static_cast<int>(attn_dp_group_id));
+  auto dev_allocator = swa_group->GetDeviceBlockAllocator(static_cast<int>(attn_dp_rank_id));
+
+  std::vector<void*> block_ptrs;
+  STATUS_CHECK_RETURN(dev_allocator->GetBlockPtrs({0}, block_ptrs));
+  KLLM_CHECK_WITH_INFO(!block_ptrs.empty() && block_ptrs[0] != nullptr,
+                       "ResolveMqaSwaBasePointers: SWA block 0 pointer is null (pool not preallocated yet?)");
+  *pool_base = block_ptrs[0];
+  *pool_block_num = static_cast<int64_t>(swa_group->GetBlockAllocatorGroupConfig().device_block_num);
+  return Status();
+}
+
+}  // namespace
+
 Status ResolveMqaSwaBasePointers(ForwardingContext* forwarding_context,
                                  const std::shared_ptr<BlockAllocatorManager>& swa_block_allocator_manager) {
-  if (forwarding_context == nullptr) {
-    KLLM_LOG_INFO << "ResolveMqaSwaBasePointers: forwarding context not ready, skip";
-    return Status();
-  }
-
   const size_t slot_num = forwarding_context->HasDoubleModelInput() ? 2 : 1;
   for (size_t slot = 0; slot < slot_num; ++slot) {
     auto& model_input = forwarding_context->GetModelInput(slot);
     if (!model_input || !model_input->shared_attention_meta) {
       continue;
     }
-    MqaSharedAttentionMeta* mqa = model_input->shared_attention_meta->GetMqa();
-    if (mqa == nullptr || mqa->layer_num_on_node == 0 || mqa->layer_kv_cache_ptr_initialized) {
-      continue;
+    SharedAttentionMeta& shared_meta = *model_input->shared_attention_meta;
+    const uint32_t attn_dp_group_id = static_cast<uint32_t>(model_input->attn_dp_group_id_);
+    const uint32_t attn_dp_rank_id = static_cast<uint32_t>(model_input->attn_dp_rank_id_);
+
+    if (MqaSharedAttentionMeta* mqa = shared_meta.GetMqa();
+        mqa != nullptr && mqa->layer_num_on_node > 0 && !mqa->layer_kv_cache_ptr_initialized) {
+      void* pool_base = nullptr;
+      int64_t pool_block_num = 0;
+      STATUS_CHECK_RETURN(
+          GetSwaPoolBase(swa_block_allocator_manager, attn_dp_group_id, attn_dp_rank_id, &pool_base, &pool_block_num));
+      STATUS_CHECK_RETURN(mqa->ResolveSwaBasePointers(pool_base, pool_block_num));
     }
 
-    std::shared_ptr<BlockAllocatorGroupInterface> swa_group =
-        swa_block_allocator_manager->GetBlockAllocatorGroup(static_cast<int>(mqa->attn_dp_group_id));
-    KLLM_CHECK_WITH_INFO(swa_group != nullptr,
-                         "ResolveMqaSwaBasePointers: no SWA block allocator group for attn_dp_group_id=" +
-                             std::to_string(mqa->attn_dp_group_id));
-    std::shared_ptr<BlockAllocatorInterface> dev_allocator =
-        swa_group->GetDeviceBlockAllocator(static_cast<int>(mqa->attn_dp_rank_id));
-    KLLM_CHECK_WITH_INFO(dev_allocator != nullptr,
-                         "ResolveMqaSwaBasePointers: no SWA device block allocator for attn_dp_rank_id=" +
-                             std::to_string(mqa->attn_dp_rank_id) + " (attn_dp_group_id=" +
-                             std::to_string(mqa->attn_dp_group_id) + ")");
-
-    std::vector<void*> block_ptrs;
-    STATUS_CHECK_RETURN(dev_allocator->GetBlockPtrs({0}, block_ptrs));
-    KLLM_CHECK_WITH_INFO(!block_ptrs.empty() && block_ptrs[0] != nullptr,
-                         "ResolveMqaSwaBasePointers: SWA block 0 pointer is null (pool not preallocated yet?)");
-    const int64_t pool_block_num =
-        static_cast<int64_t>(swa_group->GetBlockAllocatorGroupConfig().device_block_num);
-    STATUS_CHECK_RETURN(mqa->ResolveSwaBasePointers(block_ptrs[0], pool_block_num));
+    if (MqaV41SharedAttentionMeta* mqa_v41 = shared_meta.GetMqaV41();
+        mqa_v41 != nullptr && mqa_v41->layer_num_on_node > 0 && !mqa_v41->layer_kv_cache_ptr_initialized) {
+      void* pool_base = nullptr;
+      int64_t pool_block_num = 0;
+      STATUS_CHECK_RETURN(
+          GetSwaPoolBase(swa_block_allocator_manager, attn_dp_group_id, attn_dp_rank_id, &pool_base, &pool_block_num));
+      STATUS_CHECK_RETURN(mqa_v41->ResolveSwaBasePointers(pool_base, pool_block_num));
+    }
   }
   return Status();
 }

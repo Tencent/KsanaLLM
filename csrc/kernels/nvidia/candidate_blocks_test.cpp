@@ -1,0 +1,291 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+===============================================================================*/
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <vector>
+
+#include "device/nvidia/cuda_utils.h"
+#include "kernels/nvidia/candidate_blocks.h"
+#include "kernels/nvidia/triton_wrapper.h"
+#include "test.h"
+#include "utils/singleton.h"
+
+namespace ksana_llm {
+namespace {
+
+constexpr int kGroup = 8;          // must match the generated candidate kernel artifacts
+constexpr int kTopkBlocks = 2048;  // the only supported topk_blocks
+
+// The AOT cubins live in per-job subdirectories of the triton kernel dir.
+bool HasCandidateArtifacts() {
+  const std::string kernels_dir = Singleton<TritonWrapper>::GetInstance()->GetKernelsDir();
+  const std::string stems[] = {"_candidate_scores_kernel_G_8_LD_f32_LI_i32", "_candidate_flags_kernel_G_8_K_2048",
+                               "_mask_candidates_kernel_G_8_LD_f32_LI_i32"};
+  std::error_code ec;
+  for (const std::string& stem : stems) {
+    bool found = false;
+    for (const auto& entry : std::filesystem::directory_iterator(kernels_dir, ec)) {
+      if (entry.is_directory() && std::filesystem::is_regular_file(entry.path() / (stem + ".cubin"))) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Host reference of the source path: causal-masked logits plus the set of
+// kept blocks (best kTopkBlocks blocks per row by visible max score, the
+// newest visible block pinned to +inf).
+void ReferenceSource(const std::vector<float>& logits, const std::vector<int32_t>& lens, int rows, int width,
+                     std::vector<float>& masked, std::vector<uint8_t>& keep) {
+  const int num_blocks = (width + kGroup - 1) / kGroup;
+  const float kNegInf = -std::numeric_limits<float>::infinity();
+  masked.assign(static_cast<size_t>(rows) * width, 0.f);
+  keep.assign(static_cast<size_t>(rows) * num_blocks, 0);
+
+  for (int r = 0; r < rows; ++r) {
+    const int len = lens[r];
+    std::vector<float> scores(num_blocks, kNegInf);
+    for (int b = 0; b < num_blocks; ++b) {
+      for (int c = b * kGroup; c < std::min((b + 1) * kGroup, len); ++c) {
+        scores[b] = std::max(scores[b], logits[static_cast<size_t>(r) * width + c]);
+      }
+    }
+    if (len > 0) {
+      scores[(len - 1) / kGroup] = std::numeric_limits<float>::infinity();
+    }
+
+    // Sorted descending, so the -inf picks (unreachable blocks) sit at the tail.
+    std::vector<int> order(num_blocks);
+    std::iota(order.begin(), order.end(), 0);
+    const int k = std::min(kTopkBlocks, num_blocks);
+    std::partial_sort(order.begin(), order.begin() + k, order.end(),
+                      [&](int a, int b) { return scores[a] > scores[b]; });
+    for (int i = 0; i < k && scores[order[i]] != kNegInf; ++i) {
+      keep[static_cast<size_t>(r) * num_blocks + order[i]] = 1;
+    }
+
+    for (int c = 0; c < width; ++c) {
+      masked[static_cast<size_t>(r) * width + c] = (c < len) ? logits[static_cast<size_t>(r) * width + c] : kNegInf;
+    }
+  }
+}
+
+// Host reference of the consumer path: own logits restricted to the published
+// candidate blocks.
+void ReferenceConsumer(const std::vector<float>& logits, const std::vector<int32_t>& lens,
+                       const std::vector<uint8_t>& keep, int rows, int width, std::vector<float>& masked) {
+  const int num_blocks = (width + kGroup - 1) / kGroup;
+  const float kNegInf = -std::numeric_limits<float>::infinity();
+  masked.assign(static_cast<size_t>(rows) * width, kNegInf);
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < lens[r]; ++c) {
+      if (keep[static_cast<size_t>(r) * num_blocks + c / kGroup]) {
+        masked[static_cast<size_t>(r) * width + c] = logits[static_cast<size_t>(r) * width + c];
+      }
+    }
+  }
+}
+
+}  // namespace
+
+class CandidateBlocksTest : public testing::Test {
+ protected:
+  void SetUp() override {
+#ifndef ENABLE_CUDA
+    GTEST_SKIP();
+#else
+    CUDA_CHECK(cudaFree(0));
+    if (!HasCandidateArtifacts()) {
+      GTEST_SKIP() << "candidate block triton artifacts not generated";
+    }
+    CUDA_CHECK(cudaStreamCreate(&stream_));
+#endif
+  }
+
+  void TearDown() override {
+#ifdef ENABLE_CUDA
+    if (stream_ != nullptr) {
+      cudaStreamDestroy(stream_);
+      stream_ = nullptr;
+    }
+#endif
+  }
+
+#ifdef ENABLE_CUDA
+  cudaStream_t stream_ = nullptr;
+
+  struct DeviceBuffers {
+    float* logits = nullptr;
+    int32_t* lens = nullptr;
+    int32_t* row_starts = nullptr;
+    int32_t* row_lens = nullptr;
+    int32_t* candidates = nullptr;
+    uint8_t* flags = nullptr;
+    float* block_scores = nullptr;
+
+    ~DeviceBuffers() {
+      cudaFree(logits);
+      cudaFree(lens);
+      cudaFree(row_starts);
+      cudaFree(row_lens);
+      cudaFree(candidates);
+      cudaFree(flags);
+      cudaFree(block_scores);
+    }
+  };
+
+  // min_len lets radix-focused callers push every row past the topk window
+  // (ceil(min_len / kGroup) > kTopkBlocks) so the radix branch is guaranteed.
+  void RunSourceThenConsumer(int rows, int width, uint32_t seed, int min_len = 1) {
+    const int num_blocks = (width + kGroup - 1) / kGroup;
+    std::mt19937 gen(seed);
+    std::uniform_real_distribution<float> score_dist(-2.f, 2.f);
+    std::uniform_int_distribution<int> len_dist(min_len, width);
+
+    std::vector<float> logits(static_cast<size_t>(rows) * width);
+    for (auto& v : logits) {
+      v = score_dist(gen);
+    }
+    std::vector<int32_t> lens(rows);
+    for (auto& v : lens) {
+      v = len_dist(gen);
+    }
+    // Meta-prepared input: per-row block counts (row_starts stays all-zero).
+    std::vector<int32_t> row_lens(lens.size());
+    for (size_t i = 0; i < lens.size(); ++i) {
+      row_lens[i] = (lens[i] + kGroup - 1) / kGroup;
+    }
+    // Fail fast if this ever stops feeding radix-length rows: the radix branch
+    // needs row_lens > kTopkBlocks to be exercised at all.
+    if (min_len > kTopkBlocks * kGroup) {
+      ASSERT_GT(*std::min_element(row_lens.begin(), row_lens.end()), kTopkBlocks);
+    }
+
+    DeviceBuffers buf;
+    CUDA_CHECK(cudaMalloc(&buf.logits, logits.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&buf.lens, lens.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&buf.row_starts, lens.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&buf.row_lens, row_lens.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&buf.candidates, static_cast<size_t>(rows) * kTopkBlocks * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&buf.flags, static_cast<size_t>(rows) * (num_blocks + 1)));
+    CUDA_CHECK(cudaMalloc(&buf.block_scores, static_cast<size_t>(rows) * num_blocks * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(buf.logits, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(buf.lens, lens.data(), lens.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(buf.row_starts, 0, lens.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpy(buf.row_lens, row_lens.data(), row_lens.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    // Source: publish the candidate table, causally mask the logits in place.
+    CandidateFilterArgs src_args{
+        .logits = buf.logits,
+        .seq_lens = buf.lens,
+        .candidate_blocks = buf.candidates,
+        .row_starts = buf.row_starts,
+        .block_scores = buf.block_scores,
+        .row_lens = buf.row_lens,
+        .rows = rows,
+        .width = width,
+        .block_size = kGroup,
+        .topk_blocks = kTopkBlocks,
+        .is_source = true,
+        .stream = stream_,
+    };
+    EXPECT_TRUE(ApplyCandidateFilter(src_args).OK());
+
+    std::vector<float> src_masked;
+    std::vector<uint8_t> keep_ref;
+    ReferenceSource(logits, lens, rows, width, src_masked, keep_ref);
+
+    std::vector<float> src_masked_dev(static_cast<size_t>(rows) * width);
+    std::vector<int32_t> candidates_dev(static_cast<size_t>(rows) * kTopkBlocks, -2);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(
+        cudaMemcpy(src_masked_dev.data(), buf.logits, src_masked_dev.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(candidates_dev.data(), buf.candidates, candidates_dev.size() * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < src_masked_dev.size(); ++i) {
+      EXPECT_EQ(src_masked_dev[i], src_masked[i]) << "source logits mismatch at " << i;
+    }
+    // The published table: per row the picked blocks must equal the reference's kept blocks.
+    for (int r = 0; r < rows; ++r) {
+      std::vector<int32_t> got, want;
+      for (int j = 0; j < kTopkBlocks; ++j) {
+        const int32_t b = candidates_dev[static_cast<size_t>(r) * kTopkBlocks + j];
+        if (b >= 0) {
+          got.push_back(b);
+        }
+      }
+      for (int b = 0; b < num_blocks; ++b) {
+        if (keep_ref[static_cast<size_t>(r) * num_blocks + b]) {
+          want.push_back(b);
+        }
+      }
+      std::sort(got.begin(), got.end());
+      EXPECT_EQ(got, want) << "candidate table mismatch at row " << r;
+    }
+
+    // Consumer: fresh logits masked to the published candidate blocks.
+    std::vector<float> logits2(static_cast<size_t>(rows) * width);
+    for (auto& v : logits2) {
+      v = score_dist(gen);
+    }
+    CUDA_CHECK(cudaMemcpy(buf.logits, logits2.data(), logits2.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CandidateFilterArgs dst_args{
+        .logits = buf.logits,
+        .seq_lens = buf.lens,
+        .candidate_blocks = buf.candidates,
+        .flags = buf.flags,
+        .rows = rows,
+        .width = width,
+        .block_size = kGroup,
+        .topk_blocks = kTopkBlocks,
+        .is_source = false,
+        .stream = stream_,
+    };
+    EXPECT_TRUE(ApplyCandidateFilter(dst_args).OK());
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> dst_masked_ref;
+    ReferenceConsumer(logits2, lens, keep_ref, rows, width, dst_masked_ref);
+    std::vector<float> dst_masked_dev(static_cast<size_t>(rows) * width);
+    CUDA_CHECK(
+        cudaMemcpy(dst_masked_dev.data(), buf.logits, dst_masked_dev.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < dst_masked_dev.size(); ++i) {
+      EXPECT_EQ(dst_masked_dev[i], dst_masked_ref[i]) << "consumer logits mismatch at " << i;
+    }
+  }
+#endif  // ENABLE_CUDA
+};
+
+#ifdef ENABLE_CUDA
+
+TEST_F(CandidateBlocksTest, NaivePath) {
+  // Fewer blocks than topk_blocks and width not divisible by the group: every
+  // reachable block is kept, the naive path -1 pads past each row's count and
+  // the last block is partially kept.
+  RunSourceThenConsumer(/*rows=*/5, /*width=*/516, /*seed=*/4);
+}
+
+TEST_F(CandidateBlocksTest, RadixFiltering) {
+  // More blocks than topk_blocks and every row longer than the topk window
+  // (row_lens >= kTopkBlocks + 1), so every row takes the radix branch and the
+  // top-2048 selection really filters.
+  RunSourceThenConsumer(/*rows=*/8, /*width=*/16448, /*seed=*/5,
+                        /*min_len=*/kTopkBlocks * kGroup + 1);
+}
+
+#endif  // ENABLE_CUDA
+
+}  // namespace ksana_llm

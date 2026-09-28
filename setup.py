@@ -490,6 +490,13 @@ class BuildExt(build_ext_orig):
             dst_dir = extdir.parent / "ksana_llm"
             copy_file(str(src_file), str(dst_dir))
 
+        # Engram meta generator. The C++ loader (FindGeneratorScript in
+        # csrc/modules/engram/engram_meta.cpp) looks it up by the relative path
+        # "tools/gen_engram_meta.py", so keep that same layout inside the wheel.
+        engram_tool_dir = extdir.parent / "ksana_llm" / "tools"
+        engram_tool_dir.mkdir(parents=True, exist_ok=True)
+        copy_file(str(cwd / "tools" / "gen_engram_meta.py"), str(engram_tool_dir))
+
         # Default YAML config + env-override helper (also under utilize/ via need_dirs)
         package_root = extdir.parent / "ksana_llm"
         src_yaml = cwd / "examples" / "ksana_llm.yaml"
@@ -550,6 +557,7 @@ setup(
             'bin/mooncake_client',
             'ksana_llm.yaml',
             'yaml_env_override.py',
+            'tools/*.py',
             'utilize/**/*',
             'triton_kernel_files/**/*',
             # Stamp files are dotfiles under <NAME>/md5_sum/; **/* does not match them.

@@ -50,6 +50,9 @@ struct ForwardRequest {
   // The number of tokens whose kv caches have been generated.
   int kv_cached_token_num = 0;
 
+  // compressor/indexer write_plan 过滤下限；0 表示不额外过滤。
+  int fa_cached_token_num = 0;
+
   // pd_v2: peer Prefill RDMA-wrote the K/V for the cached prefix; trust
   // the InferRequest's kv_cached_token_num + infer_stage as set by the
   // hook and route straight to kPage. Mirrors InferRequest::kv_from_remote;

@@ -59,8 +59,7 @@ void KimiK3SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int la
 
   // Mamba state buffer: per-request contiguous slot pool.
   // Total slots = slot_pool_capacity * decode_token_num.
-  const size_t max_pp_batch_num = std::max<size_t>(runtime_config.max_pp_batch_num, 1);
-  const size_t slot_pool_capacity = max_batch_size * max_pp_batch_num;
+  const size_t slot_pool_capacity = runtime_config.SlotPoolCapacity();
   const size_t decode_token_num = GetDecodeTokenNumThreshold();
   const size_t state_block_size = mamba_state_layout->GetBlockCacheSize();
   mamba_state_buffer =
@@ -69,7 +68,8 @@ void KimiK3SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int la
   KLLM_LOG_INFO << fmt::format(
       "KimiK3SharedAttentionMeta init: layer_num_on_node={} slot_pool_capacity={} "
       "(= max_batch_size={} * max_pp_batch_num={}) decode_token_num={} state_block_size={}",
-      layer_num_on_node, slot_pool_capacity, max_batch_size, max_pp_batch_num, decode_token_num, state_block_size);
+      layer_num_on_node, slot_pool_capacity, runtime_config.max_batch_size, runtime_config.max_pp_batch_num,
+      decode_token_num, state_block_size);
 }
 
 }  // namespace ksana_llm

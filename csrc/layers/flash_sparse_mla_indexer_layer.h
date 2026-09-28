@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
 #include <memory>
 
 #include "configure/model_structures.h"  // For RoPEScalingFactor
@@ -51,11 +52,32 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     const KpoolAssemblePlan* kpool_assemble_plan = nullptr;
     const KpoolTailScatterPlan* kpool_tail_scatter_plan = nullptr;
     const Tensor* kpool_seq_lens = nullptr;
+    const Tensor* hierarchical_candidate_blocks = nullptr;
+    const Tensor* cu_seq_len_blocks = nullptr;
   };
   Status Forward(const FlashSparseMlaIndexerParams& params, Tensor* output, const LayerExecContext& exec_ctx = {});
 
   // Get workspace size needed for this layer
   virtual size_t GetWorkspaceSize() override;
+
+  // Workspace layout.
+  struct FlashWorkspace {
+    // Region sizes (static; set by GetWorkspaceSize)
+    size_t k_fp8_bytes = 0;
+    size_t head_bytes = 0;  // max(k_fp8 + k_scale, topkv2_metadata)
+    size_t hier_bytes = 0;
+    // Per call: views into the caller-provided quant workspace.
+    uint8_t* topkv2_ws_ptr;
+    uint8_t* q_fp8_ptr;
+    float* q_scale_ptr;
+    // Re-based every Forward from base + sizes.
+    uint8_t* topkv2_metadata_ptr;
+    uint8_t* k_fp8_ptr;
+    float* k_scale_ptr;
+    float* block_scores_ptr;          // hierarchical source only
+    uint8_t* hierarchical_flags_ptr;  // hierarchical consumer only
+    float* logits_ptr;                // pinned at the workspace end
+  };
 
  private:
   template <typename SCALAR_T>
@@ -63,25 +85,30 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
 
  private:
   // Model parameters
-  int n_heads_;                   // number of index heads
-  int head_dim_;                  // index head dimension
-  int rope_head_dim_;             // rope head dimension
-  int index_topk_;                // top-k value
-  int block_size_;                // kv block size: number of tokens in one block
-  int page_bits_;                 // log2(block_size)
-  float n_heads_inv_sqrt_;        // n_heads ** -0.5
-  float softmax_scale_;           // head_dim ** -0.5
-  int max_seq_len_;               // max sequence length
-  int layer_index_;               // layer index
-  int layer_num_;                 // number of layers on this node
-  size_t max_step_token_num_;     // max step token num from runtime_config
-  size_t max_chunked_q_tokens_;   // max Q tokens per logits chunk
-  size_t max_chunked_kv_tokens_;  // max KV tokens per chunk
-  bool scale_ue8m0_;              // use ue8m0 format for fp8 scales
-  bool is_neox_;                  // true: NeoX style rotary, false: GPT-J interleaved style
-  size_t compress_ratio_;         // for indexer using compressor
-  bool use_kpool_;                // kpool path, inferred from (index_topk == 2048 && compress_ratio == 4)
-  int block_stride_;              // stride of kv block
+  int n_heads_;                        // number of index heads
+  int head_dim_;                       // index head dimension
+  int rope_head_dim_;                  // rope head dimension
+  int index_topk_;                     // top-k value
+  int block_size_;                     // kv block size: number of tokens in one block
+  int page_bits_;                      // log2(block_size)
+  float n_heads_inv_sqrt_;             // n_heads ** -0.5
+  float softmax_scale_;                // head_dim ** -0.5
+  int max_seq_len_;                    // max sequence length
+  int layer_index_;                    // layer index
+  int layer_num_;                      // number of layers on this node
+  size_t max_step_token_num_;          // max step token num from runtime_config
+  size_t max_chunked_q_tokens_;        // max Q tokens per logits chunk
+  size_t max_chunked_kv_tokens_;       // max KV tokens per chunk
+  bool scale_ue8m0_;                   // use ue8m0 format for fp8 scales
+  bool is_neox_;                       // true: NeoX style rotary, false: GPT-J interleaved style
+  size_t compress_ratio_;              // for indexer using compressor
+  bool use_kpool_;                     // kpool path, inferred from (index_topk == 2048 && compress_ratio == 4)
+  int block_stride_;                   // stride of kv block
+  int hierarchical_mode_;              // two-level top-k: 0 = off, 1 = source, 2 = consumer
+  uint32_t hierarchical_topk_blocks_;  // level-one top-k over blocks, source only
+  uint32_t hierarchical_block_size_;   // compressed positions per block
+
+  FlashWorkspace ws_;
 
   std::unique_ptr<BaseLayer> topk_layer_;  // shared topk dispatch logic
 

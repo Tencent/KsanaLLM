@@ -45,7 +45,7 @@ from openaiapi.transformers_utils.chat_utils import ChatTemplateContentFormatOpt
 from openaiapi.tool_parsers import ToolParser, ToolParserManager
 from openaiapi.tool_parsers.structural_tag import uses_model_tool_structural_tag
 from openaiapi.reasoning import ReasoningParser, ReasoningParserManager
-from openaiapi.utils import get_enable_thinking_from_request
+from openaiapi.utils import get_enable_thinking_from_request, is_multimodal_messages
 from openaiapi.transformers_utils.chat_utils import (
     AnyTokenizer, make_tool_call_id, get_history_tool_calls_cnt)
 from utilize.utils import partial_json_loads
@@ -120,7 +120,12 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             # thinking mode, reasoning effort, and task support.
             self.use_deepseek_v4_encoding = True
 
-        if (self.config.tool_call_parser == 'kimi_k3'):
+        if self.config.tool_call_parser == 'deepseek_v41':
+            # NOTE(winminkong): DeepSeek-V4.1 uses the V4 DSML encoding format with
+            # spaced tag names and a numeric reasoning-effort budget.
+            self.use_deepseek_v41_encoding = True
+
+        if self.config.tool_call_parser == 'kimi_k3':
             self.use_kimi_k3_encoding = True
 
     @lru_cache(maxsize=128)
@@ -420,7 +425,8 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                 num_prompt_tokens = 0
                             # For multimodal requests, prompt_token_ids is empty (plugin does tokenization).
                             # Use input_tokens from engine output which reflects the real token count.
-                            if num_prompt_tokens == 0 and hasattr(ksana_python_output, 'input_tokens') \
+                            if is_multimodal_messages(request.messages) and \
+                                    hasattr(ksana_python_output, 'input_tokens') \
                                     and ksana_python_output.input_tokens:
                                 num_prompt_tokens = len(ksana_python_output.input_tokens)
                             role = self.get_chat_request_role(request)
@@ -984,6 +990,19 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
 
                 ksana_request = self._convert_to_ksana_request(request)
                 ksana_request["input_tokens"] = prompt_token_ids
+                if self.use_deepseek_v41_encoding:
+                    # V4.1 input tokens always come from the unified adapter encoding. Do not
+                    # let RequestConverter's raw multimodal messages trigger a second encoding.
+                    ksana_request.pop("messages", None)
+                if is_multimodal_messages(request.messages):
+                    multimodal_data = engine_prompt.get("multi_modal_data")
+                    if self.use_deepseek_v41_encoding:
+                        # V4.1 prompt encoding is complete; the plugin only needs image records.
+                        if multimodal_data:
+                            ksana_request["multimodal_data"] = multimodal_data
+                    else:
+                        # Other multimodal plugins still own prompt/message processing.
+                        ksana_request["messages"] = conversation
                 max_new_tokens = request.max_tokens or request.max_completion_tokens or 8192
                 max_new_tokens = max_new_tokens
                 ksana_request["sampling_config"]["max_new_tokens"] = max_new_tokens if max_new_tokens > 0 else 0
@@ -1013,7 +1032,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
 
                 # For multimodal requests, prompt_token_ids is empty (plugin does tokenization).
                 # Update prompt_tokens from the engine's input_tokens after plugin preprocessing.
-                if prompt_tokens_per_request[i] == 0 and not request.stream:
+                if is_multimodal_messages(request.messages) and not request.stream:
                     if hasattr(output, 'input_tokens') and output.input_tokens:
                         prompt_tokens_per_request[i] = len(output.input_tokens)
 

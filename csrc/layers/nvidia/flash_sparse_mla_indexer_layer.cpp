@@ -12,6 +12,7 @@
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/fused_rope_quant_scale.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/rope.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/store.h"
+#include "kernels/nvidia/candidate_blocks.h"
 #include "kernels/nvidia/deepseek_deepgemm_wrapper.h"
 #include "kernels/nvidia/kpool_kernel_wrapper.h"
 #include "layers/attention_layer.h"  // For yarn mscale functions and InitYarnRotaryEmbedding
@@ -55,17 +56,6 @@ struct FlashMlaInputData {
   cudaStream_t stream;
 };
 
-// FP8 quantization workspace layout
-struct FlashQuantWorkspace {
-  uint8_t* q_fp8_ptr;
-  float* q_scale_ptr;
-  uint8_t* k_fp8_ptr;
-  float* k_scale_ptr;
-  float* logits_ptr;
-  uint8_t* topkv2_ws_ptr;
-  uint8_t* topkv2_metadata_ptr;
-};
-
 Status FlashSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                         std::shared_ptr<Context> context, int rank) {
   BaseLayer::Init(parameters, runtime_config, context, rank);
@@ -107,8 +97,17 @@ Status FlashSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   scale_ue8m0_ = (std::any_cast<std::string>(parameters[param_idx++]) == "ue8m0");
 
   compress_ratio_ = static_cast<size_t>(std::any_cast<uint32_t>(parameters[param_idx++]));
-  KLLM_CHECK_WITH_INFO(compress_ratio_ == 1 || compress_ratio_ == 4,
-                       "FlashSparseMlaIndexerLayer requires compress_ratio in {1, 4}");
+  KLLM_CHECK_WITH_INFO(compress_ratio_ == 1 || compress_ratio_ == 2 || compress_ratio_ == 4,
+                       "FlashSparseMlaIndexerLayer requires compress_ratio in {1, 2, 4}");
+
+  hierarchical_mode_ = std::any_cast<int>(parameters[param_idx++]);
+  hierarchical_topk_blocks_ = std::any_cast<uint32_t>(parameters[param_idx++]);
+  hierarchical_block_size_ = std::any_cast<uint32_t>(parameters[param_idx++]);
+  KLLM_CHECK_WITH_INFO(hierarchical_mode_ == 0 || hierarchical_block_size_ == 8,
+                       "FlashSparseMlaIndexerLayer hierarchical top-k requires hierarchical_block_size == 8");
+  KLLM_CHECK_WITH_INFO(hierarchical_mode_ == 0 || hierarchical_topk_blocks_ == 2048,
+                       "FlashSparseMlaIndexerLayer hierarchical top-k requires topk_blocks == 2048");
+
   max_seq_len_ = runtime_config.max_seq_len / compress_ratio_;
   // GLM kpool path is inferred from (index_topk == 2048 && compress_ratio == 4);
   // DSV4 C4 keeps index_topk == 512, so the two compress_ratio-4 paths never collide.
@@ -126,7 +125,8 @@ Status FlashSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
     block_size_ /= compress_ratio_;
   }
   KLLM_CHECK(block_size_ > 0 && (block_size_ & (block_size_ - 1)) == 0);
-  KLLM_CHECK_WITH_INFO(block_size_ == 64, "FlashSparseMlaIndexerLayer requires block_size == 64");
+  KLLM_CHECK_WITH_INFO(block_size_ == 64 || block_size_ == 128 || block_size_ == 256,
+                       "FlashSparseMlaIndexerLayer requires block_size in {64, 128, 256}");
   page_bits_ = __builtin_ctz(block_size_);
 
   max_step_token_num_ = runtime_config.max_step_token_num;        // Save max_step_token_num from runtime_config
@@ -149,32 +149,10 @@ Status FlashSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   return Status();
 }
 
-static void PrepareQuantWorkspace(size_t total_q_tokens, size_t max_chunked_kv_tokens, size_t max_seq_len,
-                                  FlashQuantWorkspace& workspace, uint8_t* quant_workspace_ptr,
-                                  float* layer_workspace_ptr, int n_heads, int head_dim) {
-  // Calculate FP8 quantization buffer sizes
-  size_t q_fp8_bytes = total_q_tokens * n_heads * head_dim;
-  // K/V buffers sized to max_chunked_kv_tokens (reused per chunk), placed at front of layer_workspace
-  size_t k_fp8_bytes = max_chunked_kv_tokens * head_dim;
-  size_t k_scale_bytes = max_chunked_kv_tokens * sizeof(float);
-
-  size_t topkv2_metadata_bytes = (total_q_tokens + 1) * kTopkV2MetadataIntsPerBatch * sizeof(int32_t);
-  size_t max_k_topkmeta_bytes = std::max(k_fp8_bytes + k_scale_bytes, topkv2_metadata_bytes);
-
-  // Setup workspace pointers
-  workspace.topkv2_ws_ptr = quant_workspace_ptr;
-  workspace.q_fp8_ptr = quant_workspace_ptr;
-  workspace.q_scale_ptr = reinterpret_cast<float*>(quant_workspace_ptr + q_fp8_bytes);
-  uint8_t* layer_base = reinterpret_cast<uint8_t*>(layer_workspace_ptr);
-  workspace.topkv2_metadata_ptr = layer_base;
-  workspace.k_fp8_ptr = layer_base;
-  workspace.k_scale_ptr = reinterpret_cast<float*>(layer_base + k_fp8_bytes);
-  workspace.logits_ptr = reinterpret_cast<float*>(layer_base + max_k_topkmeta_bytes);
-}
-
 template <typename SCALAR_T>
-static Status ComputeMqaLogits(const FlashMlaInputData<SCALAR_T>& input_data, FlashQuantWorkspace& workspace, int rank,
-                               int n_heads, int head_dim, size_t chunk_start, size_t chunk_size, int64_t chunk_kv_size,
+static Status ComputeMqaLogits(const FlashMlaInputData<SCALAR_T>& input_data,
+                               FlashSparseMlaIndexerLayer::FlashWorkspace& workspace, int rank, int n_heads,
+                               int head_dim, size_t chunk_start, size_t chunk_size, int64_t chunk_kv_size,
                                int64_t dynamic_aligned_seq_len_kv) {
   constexpr int kBlockQH = 128;
   const int block_q = kBlockQH / n_heads;
@@ -224,8 +202,8 @@ static Status ComputeMqaLogits(const FlashMlaInputData<SCALAR_T>& input_data, Fl
 
 template <typename SCALAR_T>
 static Status SelectTopK(BaseLayer* topk_layer, const FlashMlaInputData<SCALAR_T>& input_data,
-                         FlashQuantWorkspace& workspace, Tensor& topk_indices, int index_topk, size_t chunk_start,
-                         size_t chunk_size, int64_t dynamic_aligned_seq_len_kv, bool use_kpool) {
+                         FlashSparseMlaIndexerLayer::FlashWorkspace& workspace, Tensor& topk_indices, int index_topk,
+                         size_t chunk_start, size_t chunk_size, int64_t dynamic_aligned_seq_len_kv, bool use_kpool) {
   Tensor scores(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32,
                 {chunk_size, static_cast<size_t>(dynamic_aligned_seq_len_kv)}, workspace.logits_ptr);
   Tensor row_ends_chunk = input_data.cu_seq_len_end_tensor->GetView({chunk_size}, chunk_start);
@@ -288,10 +266,23 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
   // When context_use_dsa is false, only the KV needs to be stored
   const bool context_use_dsa = (input_data.weights_ptr != nullptr);
 
-  // Step 2: Prepare workspace (K buffers sized to max_chunked_kv_tokens_)
-  FlashQuantWorkspace workspace;
-  PrepareQuantWorkspace(input_data.total_q_tokens, max_chunked_kv_tokens_, max_seq_len_, workspace,
-                        input_data.quant_workspace_ptr, workspace_buffer_->GetPtr<float>(), n_heads_, head_dim_);
+  // Step 2: Re-base the workspace pointers.
+  FlashWorkspace& workspace = ws_;
+  uint8_t* base = reinterpret_cast<uint8_t*>(workspace_buffer_->GetPtr<float>());
+  workspace.topkv2_metadata_ptr = base;
+  workspace.k_fp8_ptr = base;
+  workspace.k_scale_ptr = reinterpret_cast<float*>(base + workspace.k_fp8_bytes);
+  if (hierarchical_mode_ == 1) {
+    workspace.block_scores_ptr = reinterpret_cast<float*>(base + workspace.head_bytes);
+  } else if (hierarchical_mode_ == 2) {
+    workspace.hierarchical_flags_ptr = base + workspace.head_bytes;
+  }
+  workspace.logits_ptr = reinterpret_cast<float*>(base + workspace.head_bytes + workspace.hier_bytes);
+
+  size_t q_fp8_bytes = input_data.total_q_tokens * n_heads_ * head_dim_;
+  workspace.topkv2_ws_ptr = input_data.quant_workspace_ptr;
+  workspace.q_fp8_ptr = input_data.quant_workspace_ptr;
+  workspace.q_scale_ptr = reinterpret_cast<float*>(input_data.quant_workspace_ptr + q_fp8_bytes);
 
   // Step 3: K processing
   if (input_data.total_k_tokens > 0) {
@@ -372,9 +363,10 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
 
   if (context_use_dsa) {
     // Step 5: Fused RoPE + FP8 quantization + weight scaling for Q
-    // rope_offset: DSA has [rope, nope] layout (offset=0), C4 has [nope, rope] layout (offset=64)
-    const uint32_t rope_offset = (compress_ratio_ == 1) ? 0u : static_cast<uint32_t>(head_dim_ - rope_head_dim_);
-
+    // rope_offset: DSA (V3.2) has the [rope, nope] layout (offset=0) at ratio 1; every
+    // other path — C4, and V4.1 at any ratio — keeps the checkpoint's [nope, rope] layout.
+    const uint32_t rope_offset =
+        (compress_ratio_ == 1 && hierarchical_mode_ == 0) ? 0u : static_cast<uint32_t>(head_dim_ - rope_head_dim_);
     llm_kernels::nvidia::fused_rope_quant_scale(
         /*q=*/input_data.q_ptr,
         /*weights=*/input_data.weights_ptr,
@@ -418,6 +410,27 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
       ComputeMqaLogits<SCALAR_T>(input_data, workspace, rank_, n_heads_, head_dim_, chunk_q_start, chunk_q_tokens,
                                  chunk_kv_tokens, dynamic_aligned_seq_len_kv);
 
+      // Apply hierarchical top-k
+      if (hierarchical_mode_ != 0) {
+        CandidateFilterArgs cargs{
+            .logits = workspace.logits_ptr,
+            .seq_lens = input_data.cu_seq_len_end_tensor->template GetPtr<int32_t>() + chunk_q_start,
+            .candidate_blocks = p.hierarchical_candidate_blocks->template GetPtr<int32_t>() +
+                                static_cast<int64_t>(chunk_q_start) * hierarchical_topk_blocks_,
+            .row_starts = input_data.cu_seq_len_start_tensor->template GetPtr<int32_t>() + chunk_q_start,
+            .block_scores = workspace.block_scores_ptr,
+            .row_lens = p.cu_seq_len_blocks->template GetPtr<int32_t>() + chunk_q_start,
+            .flags = workspace.hierarchical_flags_ptr,
+            .rows = static_cast<int>(chunk_q_tokens),
+            .width = static_cast<int>(dynamic_aligned_seq_len_kv),
+            .block_size = hierarchical_block_size_,
+            .topk_blocks = hierarchical_topk_blocks_,
+            .is_source = (hierarchical_mode_ == 1),
+            .stream = input_data.stream,
+        };
+        STATUS_CHECK_RETURN(ApplyCandidateFilter(cargs));
+      }
+
       // 6c. TopK selection
       SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_, chunk_q_start,
                            chunk_q_tokens, dynamic_aligned_seq_len_kv, use_kpool_);
@@ -428,24 +441,38 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
 }
 
 size_t FlashSparseMlaIndexerLayer::GetWorkspaceSize() {
-  // K buffers at front of layer workspace: [k_fp8 | k_scale | logits]
-  size_t k_fp8_bytes = max_chunked_kv_tokens_ * head_dim_;
-  size_t k_scale_bytes = max_chunked_kv_tokens_ * sizeof(float);
-
-  // Logits buffer: [aligned_q_chunk, aligned_seq_len_kv] * sizeof(float)
-  constexpr int kBlockQH = 128;
-  const int block_q = kBlockQH / n_heads_;
-  constexpr size_t kBlockKV = 256;
+  // Workspace layout: [k_fp8 | k_scale (overlapping topkv2_metadata) |
+  // hierarchical scratch | logits], logits pinned at the end, every region at
+  // its static upper bound. The region sizes are cached for ForwardT to
+  // re-base the ws_ pointers.
+  constexpr int64_t kBlockQH = 128;
+  constexpr int64_t kBlockKV = 256;
   // Compute max_chunked_q_tokens_ via shared utility (respects env override).
   max_chunked_q_tokens_ = ComputeIndexerMaxQChunkSize(static_cast<size_t>(max_seq_len_), max_step_token_num_);
-  const size_t aligned_seq_len = RoundUp(max_chunked_q_tokens_, block_q);
-  const size_t aligned_seq_len_kv = RoundUp(static_cast<size_t>(max_seq_len_), kBlockKV);
-  const size_t logits_bytes = aligned_seq_len * aligned_seq_len_kv * sizeof(float);
+  const int64_t aligned_q = RoundUp(static_cast<int64_t>(max_chunked_q_tokens_), kBlockQH / n_heads_);
+  const int64_t aligned_kv = RoundUp(static_cast<int64_t>(max_seq_len_), kBlockKV);
+  const size_t k_fp8_bytes = max_chunked_kv_tokens_ * head_dim_;
+  const size_t k_scale_bytes = max_chunked_kv_tokens_ * sizeof(float);
+  const size_t metadata_bytes = (max_step_token_num_ + 1) * kTopkV2MetadataIntsPerBatch * sizeof(int32_t);
+  const size_t head_bytes = std::max(k_fp8_bytes + k_scale_bytes, metadata_bytes);
+  ws_.k_fp8_bytes = k_fp8_bytes;
+  ws_.head_bytes = head_bytes;
 
-  size_t total_bytes = k_fp8_bytes + k_scale_bytes + logits_bytes;
+  const size_t logits_bytes = static_cast<size_t>(aligned_q * aligned_kv) * sizeof(float);
 
+  // Hierarchical top-k:
+  // block scores [aligned_q, blocks] fp32 (source) or block flags [aligned_q, blocks + 1] uint8 (consumer).
+  // Round up to 16B so logits_ptr keeps its 16B alignment.
+  const int64_t blocks =
+      hierarchical_block_size_ > 0 ? DivRoundUp(aligned_kv, static_cast<int64_t>(hierarchical_block_size_)) : 0;
+  const size_t hier_bytes_raw = hierarchical_mode_ == 1 ? static_cast<size_t>(aligned_q * blocks) * sizeof(float)
+                                : hierarchical_mode_ == 2
+                                    ? static_cast<size_t>(aligned_q) * static_cast<size_t>(blocks + 1)
+                                    : 0;
+  ws_.hier_bytes = RoundUp(hier_bytes_raw, size_t{16});
+
+  const size_t total_bytes = head_bytes + ws_.hier_bytes + logits_bytes;
   KLLM_LOG_DEBUG << fmt::format("FlashSparseMlaIndexerLayer GetWorkspaceSize={}", total_bytes);
-
   return total_bytes;
 }
 

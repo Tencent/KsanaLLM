@@ -50,6 +50,17 @@ _pkg_kernel_dir = os.path.dirname(os.path.abspath(__file__))
 if os.path.isdir(os.path.join(_pkg_kernel_dir, "triton_kernel_files")):
     os.environ.setdefault("KSANA_TRITON_KERNEL_PATH", _pkg_kernel_dir)
 
+# Point the native engram meta loader at the wheel-bundled generator script.
+# EngramMetaLoader::FindGeneratorScript (csrc/modules/engram/engram_meta.cpp) only
+# checks $KSANA_ENGRAM_META_GENERATOR and a few cwd-relative "tools/gen_engram_meta.py"
+# paths, which an installed wheel (started via `python -m ksana_llm.serving_server`
+# from an arbitrary cwd) never matches unless the env var is exported by hand.
+# Source-tree dev has no ksana_llm/tools/, so the guard skips and the existing
+# cwd-relative resolution keeps working.
+_engram_meta_generator = os.path.join(_pkg_kernel_dir, "tools", "gen_engram_meta.py")
+if os.path.isfile(_engram_meta_generator):
+    os.environ.setdefault("KSANA_ENGRAM_META_GENERATOR", _engram_meta_generator)
+
 # pd_v2 forks ksana_executor child processes that dlopen
 # libpd_v2_connector_mooncake.so via inference_executor.cpp. The .so has
 # undefined references to IpcFuncWrapper::PdV2GetKvPoolBaseVa etc. that

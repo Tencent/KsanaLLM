@@ -14,8 +14,9 @@ namespace ksana_llm {
 // Manages the lifecycle of compressor state slots for DeepSeek V4.
 // Each in-flight request that requires compressor attention gets assigned a
 // unique slot index (int). Slots are recycled when the request finishes or is
-// recomputed. The pool capacity is max_batch_size * max_pp_batch_num so that
-// all concurrently in-flight requests across PP batches can be accommodated.
+// recomputed. The pool capacity is RuntimeConfig::SlotPoolCapacity()
+// (max_batch_size * max(max_pp_batch_num, 1)) so that all concurrently
+// in-flight requests across PP batches can be accommodated.
 //
 // Thread safety: Alloc/Free (called from the preprocess thread) acquire a
 // unique_lock via LockForWrite(); Get/Has (called from the execute thread via

@@ -143,6 +143,17 @@ class ResourceManager:
 
     # -- public API --------------------------------------------------------
 
+    def resolve_images(self, images: List[Dict]) -> List[Dict]:
+        """Resolve normalized ``{"type": "image", "url": ...}`` records."""
+        resolved = []
+        for image in images:
+            image = dict(image)
+            url = image.get("url")
+            if isinstance(url, str) and url:
+                image["url"] = self._resolve_url(url)
+            resolved.append(image)
+        return resolved
+
     def resolve(self, messages: List[Dict]) -> List[Dict]:
         """Return a **shallow copy** of *messages* with remote URLs / base64
         data URIs replaced by local temporary file paths.

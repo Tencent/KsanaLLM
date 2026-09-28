@@ -30,15 +30,14 @@ DeepSeekV4DecoderLayer::DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, Layer
       enable_shared_expert_moe_dispatch_overlap_(
           creation_context.runtime_config.enable_shared_expert_moe_dispatch_overlap),
       enable_shared_expert_moe_overlap_(creation_context.runtime_config.enable_shared_expert_moe_overlap),
-      mhc_buffers_(mhc_buffers),
       moe_buffer_(moe_buffer) {
   MoeScaleNormMode moe_scale_norm_mode = MoeScaleNormMode::RE_NORM;
 
   const std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
 
-  pre_attention_mhc_ = std::make_unique<Mhc>(layer_prefix + ".hc_attn", creation_context, mhc_buffers_,
+  pre_attention_mhc_ = std::make_unique<Mhc>(layer_prefix + ".hc_attn", creation_context, mhc_buffers,
                                              layer_prefix + ".input_layernorm.weight");
-  post_attention_mhc_ = std::make_unique<Mhc>(layer_prefix + ".hc_ffn", creation_context, mhc_buffers_,
+  post_attention_mhc_ = std::make_unique<Mhc>(layer_prefix + ".hc_ffn", creation_context, mhc_buffers,
                                               layer_prefix + ".post_attention_layernorm.weight");
 
   add_ = std::make_shared<Add>(creation_context);
@@ -83,8 +82,8 @@ DeepSeekV4DecoderLayer::DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, Layer
     mlp_ = std::make_shared<TwoLayeredFFN>(layer_idx, creation_context, model_creation_config);
   }
 
-  mqa_ = std::make_shared<Dsv4Mqa>(layer_idx, /*is_neox*/ false, /*add_qkv_bias*/ false,
-                                   /*use_qk_norm*/ false, creation_context, model_creation_config, dsv4_attn_buffer);
+  mqa_ = std::make_shared<Dsv4Mqa>(layer_idx, /*is_neox*/ false, creation_context, model_creation_config,
+                                   dsv4_attn_buffer);
 
   tp_comm_ = std::make_shared<TpCommunicator>();
 }

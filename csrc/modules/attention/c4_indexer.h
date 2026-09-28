@@ -45,8 +45,6 @@ class C4Indexer {
   size_t index_topk_;  // top-k value (dsa_config.index_topk)
   size_t block_size_;  // block size for KV cache
 
-  static constexpr size_t kC4Ratio = 4;
-
   // Linear layers
   std::unique_ptr<Linear> wq_b_;          // Query projection (q_lora_rank -> n_heads * head_dim)
   std::unique_ptr<Linear> weights_proj_;  // Weights projection (dim -> n_heads)

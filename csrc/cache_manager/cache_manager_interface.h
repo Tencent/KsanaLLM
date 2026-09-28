@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
 #include <list>
 #include <mutex>
 #include <unordered_map>
@@ -59,7 +60,8 @@ class CacheManagerInterface {
   // shared_block_num: number of FA blocks matched (= last_fa_valid_idx, which equals last_swa_valid_idx when aligned).
   //                   When SWA is disabled this is simply the full FA-matched count.
   // unique_block_num: remaining FA blocks needed beyond shared_block_num to cover check_token_num.
-  // shared_token_num: shared_block_num * block_token_num.
+  // shared_token_num: 现网等于 shared_block_num * block_token_num；encoder replay
+  //                   为 skip=align_down(FA − window, block)，与 shared_block_num 不再成比例。
   // The request can enter inference immediately after this call.
   virtual Status GetRequestPrefixBlockNumber(int64_t req_id, const std::vector<int>& input_token_ids,
                                              size_t check_token_num, size_t& shared_block_num, size_t& unique_block_num,
@@ -179,6 +181,10 @@ class CacheManagerInterface {
   // No-op returning OK when SWA is not enabled.
   virtual Status DropUnbackedSwaBlocks(int64_t req_id, size_t keep_start_block_idx, std::vector<int>& swa_req_block_ids,
                                        std::vector<size_t>& swa_block_idx_offsets) = 0;
+
+  // 调度在 Allocate 成功后写入：persist[i]=0 时 AppendFilled 不得 SetSWABlockContentFixed。
+  // Direct / mock 默认空实现。
+  virtual void SetSwaBlockPersist(int64_t /*req_id*/, const std::vector<uint8_t>& /*persist*/) {}
 
   // Park SWA blocks that slide out of the window instead of reclaiming them, until EndSwaPutHold.
   //

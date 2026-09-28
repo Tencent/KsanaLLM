@@ -87,6 +87,7 @@ class IndexerAttentionMetaTest : public testing::Test {
     indexer_shared_.cu_seq_len_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
     indexer_shared_.cu_seq_len_k_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
     indexer_shared_.cu_seq_len_k_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+    indexer_shared_.cu_seq_len_blocks_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
     indexer_shared_.batch_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
     indexer_shared_.compressed_seq_len_offset_tensor =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1});
@@ -94,16 +95,7 @@ class IndexerAttentionMetaTest : public testing::Test {
     ResetSharedOffsets();
   }
 
-  void ResetSharedOffsets() {
-    indexer_shared_.cu_seq_len_start_tensor.shape = {0};
-    indexer_shared_.cu_seq_len_end_tensor.shape = {0};
-    indexer_shared_.cu_seq_len_k_start_tensor.shape = {0};
-    indexer_shared_.cu_seq_len_k_end_tensor.shape = {0};
-    indexer_shared_.batch_indices_tensor.shape = {0};
-    indexer_shared_.compressed_seq_len_offset_tensor.shape = {0};
-    indexer_shared_.dp_context_tokens = 0;
-    indexer_shared_.dp_decode_tokens = 0;
-  }
+  void ResetSharedOffsets() { indexer_shared_.ResetCursor(); }
 
   AttentionBuilderConfig MakeConfig() {
     return AttentionBuilderConfig{*model_config_,
@@ -120,6 +112,16 @@ class IndexerAttentionMetaTest : public testing::Test {
                                   context_,
                                   kvcache_offset_event_,
                                   rotary_embedding_event_};
+  }
+
+  // Bind a fixture-owned Dsv41AttnConfig so PrepareCuSeqLen takes the
+  // hierarchical branch; model_config_ is rebuilt by ParseConfig in every
+  // SetUp, so the pointer never leaks across tests.
+  void EnableHierarchicalIndexer() {
+    dsv41_attn_cfg_.candidate_source_layer_id = 0;
+    dsv41_attn_cfg_.candidate_block_size = 8;
+    dsv41_attn_cfg_.candidate_topk_blocks = 2048;
+    model_config_->dsv41_attn = &dsv41_attn_cfg_;
   }
 
   // Build a FlashAttentionMeta with dp_reqs populated from extend/prefix arrays.
@@ -147,6 +149,7 @@ class IndexerAttentionMetaTest : public testing::Test {
   std::vector<ForwardRequest> reqs_;
   std::shared_ptr<Context> context_;
   std::shared_ptr<BaseModelConfig> model_config_;
+  Dsv41AttnConfig dsv41_attn_cfg_;
   RuntimeConfig runtime_config_;
   std::vector<std::string> kv_cache_types_;
   std::unordered_map<std::string, std::vector<KvCacheLayerOffsets>> kv_cache_layer_offsets_;
@@ -410,6 +413,71 @@ TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Flash_CompressRatio4MultiReqs) 
   EXPECT_EQ(k_end[23], 6);
 }
 
+TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Flash_CompressRatio2MultiReqs) {
+  // compress_ratio=2 (V4.1 C2): entries count complete (even, odd) pairs, so
+  // end = (prefix + i) / 2 counts the pairs stored after 0-based position
+  // prefix + i - 1.
+  InitIndexerShared(/*compress_ratio=*/2, runtime_config_);
+  ResetSharedOffsets();
+  // req0: 6 tokens → 3 compressed entries; req1: 4 tokens → 2.
+  BuildFlashInput(/*extend_lens=*/{6, 4}, /*prefix_lens=*/{0, 0});
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+
+  const auto& start = indexer_meta_.cu_seq_len_start_host;
+  const auto& end = indexer_meta_.cu_seq_len_end_host;
+  const auto& k_start = indexer_meta_.cu_seq_len_k_start_host;
+  const auto& k_end = indexer_meta_.cu_seq_len_k_end_host;
+  ASSERT_EQ(k_start.size(), 10u);
+  ASSERT_EQ(k_end.size(), 10u);
+  // req0 rows [0,3); req1 rows [3,5).
+  for (int i = 0; i < 6; ++i) {
+    EXPECT_EQ(k_start[i], 0) << "k_start i=" << i;
+    EXPECT_EQ(start[i], 0) << "start i=" << i;
+  }
+  for (int i = 6; i < 10; ++i) {
+    EXPECT_EQ(k_start[i], 3) << "k_start i=" << i;
+  }
+  // req0 tokens i=[1..6]: end = i/2 = {0,1,1,2,2,3}; req1: 3 + i/2.
+  std::vector<int> expected_end = {0, 1, 1, 2, 2, 3, 0, 1, 1, 2};
+  std::vector<int> expected_k_end = {0, 1, 1, 2, 2, 3, 3, 4, 4, 5};
+  for (size_t i = 0; i < 10u; ++i) {
+    EXPECT_EQ(end[i], expected_end[i]) << "end i=" << i;
+    EXPECT_EQ(k_end[i], expected_k_end[i]) << "k_end i=" << i;
+  }
+}
+
+TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Flash_HierarchicalBlocks) {
+  // Hierarchical indexer (dsv41_attn with candidate_block_size=8): each token
+  // additionally records DivRoundUp(visible, 8) candidate blocks.
+  // req0: prefix=32, i=[1..4] → visible={16,17,17,18} → blocks={2,3,3,3}
+  // req1: prefix=0,  i=[1..8] → visible={0,1,1,2,2,3,3,4} → blocks={0,1,1,1,1,1,1,1}
+  InitIndexerShared(/*compress_ratio=*/2, runtime_config_);
+  ResetSharedOffsets();
+  EnableHierarchicalIndexer();
+  BuildFlashInput(/*extend_lens=*/{4, 8}, /*prefix_lens=*/{32, 0});
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+
+  const std::vector<int> expected_blocks = {2, 3, 3, 3, 0, 1, 1, 1, 1, 1, 1, 1};
+  ASSERT_EQ(indexer_meta_.cu_seq_len_blocks_host.size(), 12u);
+  for (size_t i = 0; i < 12u; ++i) {
+    EXPECT_EQ(indexer_meta_.cu_seq_len_blocks_host[i], expected_blocks[i]) << "blocks i=" << i;
+  }
+  EXPECT_EQ(indexer_shared_.cu_seq_len_blocks_tensor.shape[0], 12u);
+  EXPECT_EQ(indexer_meta_.cu_seq_len_blocks_tensor.shape[0], 12u);
+
+  // Second batch: the cursor reset must rewind the shared write offset, so the
+  // new blocks view starts at element 0 again instead of past batch one.
+  ResetSharedOffsets();
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+  ASSERT_EQ(indexer_meta_.cu_seq_len_blocks_host.size(), 12u);
+  for (size_t i = 0; i < 12u; ++i) {
+    EXPECT_EQ(indexer_meta_.cu_seq_len_blocks_host[i], expected_blocks[i]) << "blocks2 i=" << i;
+  }
+  EXPECT_EQ(indexer_shared_.cu_seq_len_blocks_tensor.shape[0], 12u);
+  EXPECT_EQ(indexer_meta_.cu_seq_len_blocks_tensor.GetPtr<void>(),
+            indexer_shared_.cu_seq_len_blocks_tensor.GetPtr<void>());
+}
+
 // ── PrepareCuSeqLen paged path (exercised via PreparePagedIndexer) ─────────────
 
 TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Paged) {
@@ -443,6 +511,90 @@ TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Paged) {
     EXPECT_EQ(end[i], expected_end[i]) << "end i=" << i;
   }
   EXPECT_EQ(indexer_shared_.dp_decode_tokens, 4u);
+}
+
+TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Paged_CompressRatio2) {
+  // compress_ratio=2, paged: end = (prefix + i) / 2 counts stored pairs; both
+  // tokens of an incomplete trailing pair report the same entry count.
+  InitIndexerShared(/*compress_ratio=*/2, runtime_config_);
+  ResetSharedOffsets();
+  ForwardRequest req0, req1;
+  req0.forwarding_tokens = std::make_shared<std::vector<int>>(5, 0);  // seq=5, extend=2, prefix=3
+  req0.kv_cached_token_num = 3;
+  req0.prefix_cache_len = 3;
+  req1.forwarding_tokens = std::make_shared<std::vector<int>>(11, 0);  // seq=11, extend=2, prefix=9
+  req1.kv_cached_token_num = 9;
+  req1.prefix_cache_len = 9;
+
+  PagedAttentionMeta page_meta;
+  page_meta.dp_reqs = {&req0, &req1};
+  page_meta.q_seq_len = 2;
+  page_meta.total_dp_input_ids_len = 4;
+
+  PreparePagedIndexer(indexer_meta_, indexer_shared_, page_meta, MakeConfig());
+
+  const auto& start = indexer_meta_.cu_seq_len_start_host;
+  const auto& end = indexer_meta_.cu_seq_len_end_host;
+  ASSERT_EQ(start.size(), 4u);
+  ASSERT_EQ(end.size(), 4u);
+  // req0: prefix=3, tokens i=[1,2] → (3+i)/2 = {2, 2}
+  // req1: prefix=9, tokens i=[1,2] → (9+i)/2 = {5, 5}
+  std::vector<int> expected_end = {2, 2, 5, 5};
+  for (size_t i = 0; i < 4u; ++i) {
+    EXPECT_EQ(start[i], 0) << "start i=" << i;
+    EXPECT_EQ(end[i], expected_end[i]) << "end i=" << i;
+  }
+  EXPECT_EQ(indexer_shared_.dp_decode_tokens, 4u);
+}
+
+TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Paged_HierarchicalBlocks) {
+  // Hierarchical indexer (dsv41_attn with candidate_block_size=8), paged path:
+  // blocks = DivRoundUp((prefix + i) / 2, 8). Prefixes 16/32/64 straddle block
+  // boundaries 8/16/32 so the values exercise every ceil step.
+  InitIndexerShared(/*compress_ratio=*/2, runtime_config_);
+  ResetSharedOffsets();
+  EnableHierarchicalIndexer();
+  ForwardRequest req0, req1, req2;
+  // req0: prefix=16, i=[1,2] → visible={8,9} → blocks={1,2}
+  req0.forwarding_tokens = std::make_shared<std::vector<int>>(18, 0);  // seq=18, extend=2, prefix=16
+  req0.kv_cached_token_num = 16;
+  req0.prefix_cache_len = 16;
+  // req1: prefix=32, i=[1,2] → visible={16,17} → blocks={2,3}
+  req1.forwarding_tokens = std::make_shared<std::vector<int>>(34, 0);  // seq=34, extend=2, prefix=32
+  req1.kv_cached_token_num = 32;
+  req1.prefix_cache_len = 32;
+  // req2: prefix=64, i=[1,2] → visible={32,33} → blocks={4,5}
+  req2.forwarding_tokens = std::make_shared<std::vector<int>>(66, 0);  // seq=66, extend=2, prefix=64
+  req2.kv_cached_token_num = 64;
+  req2.prefix_cache_len = 64;
+
+  PagedAttentionMeta page_meta;
+  page_meta.dp_reqs = {&req0, &req1, &req2};
+  page_meta.q_seq_len = 2;
+  page_meta.total_dp_input_ids_len = 6;
+
+  PreparePagedIndexer(indexer_meta_, indexer_shared_, page_meta, MakeConfig());
+
+  const std::vector<int> expected_blocks = {1, 2, 2, 3, 4, 5};
+  const auto& blocks = indexer_meta_.cu_seq_len_blocks_host;
+  ASSERT_EQ(blocks.size(), 6u);
+  for (size_t i = 0; i < 6u; ++i) {
+    EXPECT_EQ(blocks[i], expected_blocks[i]) << "blocks i=" << i;
+  }
+  EXPECT_EQ(indexer_shared_.cu_seq_len_blocks_tensor.shape[0], 6u);
+  EXPECT_EQ(indexer_meta_.cu_seq_len_blocks_tensor.shape[0], 6u);
+
+  // Second batch: cursor reset must restart the shared blocks view at offset 0.
+  ResetSharedOffsets();
+  PreparePagedIndexer(indexer_meta_, indexer_shared_, page_meta, MakeConfig());
+  ASSERT_EQ(indexer_meta_.cu_seq_len_blocks_host.size(), 6u);
+  for (size_t i = 0; i < 6u; ++i) {
+    EXPECT_EQ(indexer_meta_.cu_seq_len_blocks_host[i], expected_blocks[i]) << "blocks2 i=" << i;
+  }
+  EXPECT_EQ(indexer_shared_.cu_seq_len_blocks_tensor.shape[0], 6u);
+  EXPECT_EQ(indexer_meta_.cu_seq_len_blocks_tensor.GetPtr<void>(),
+            indexer_shared_.cu_seq_len_blocks_tensor.GetPtr<void>());
+  EXPECT_EQ(indexer_shared_.dp_decode_tokens, 6u);
 }
 
 // ── PrepareCompressedSeqLenOffset (exercised via PrepareFlashIndexer) ──────────
@@ -488,6 +640,24 @@ TEST_F(IndexerAttentionMetaTest, PrepareCompressedSeqLenOffset_NonDivisibleCarry
   EXPECT_EQ(off[0], 0u);
   EXPECT_EQ(off[1], 1u);
   EXPECT_EQ(off[2], 1u);
+}
+
+TEST_F(IndexerAttentionMetaTest, PrepareCompressedSeqLenOffset_CompressRatio2) {
+  // compress_ratio=2, lens {6, 4}: per-request floors {3, 2} → {0, 3, 5}; the
+  // final chunk KV end must live in the same halved entry space.
+  InitIndexerShared(/*compress_ratio=*/2, runtime_config_);
+  ResetSharedOffsets();
+  BuildFlashInput(/*extend_lens=*/{6, 4}, /*prefix_lens=*/{0, 0});
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+
+  const auto& off = indexer_meta_.compressed_seq_len_offset_host;
+  ASSERT_EQ(off.size(), 3u);
+  EXPECT_EQ(off[0], 0u);
+  EXPECT_EQ(off[1], 3u);
+  EXPECT_EQ(off[2], 5u);
+  const int* kv_ranges = indexer_shared_.chunk_kv_token_ranges_host.GetPtr<int>();
+  const size_t num_chunks = indexer_shared_.chunk_kv_token_ranges_host.shape[0] / 2;
+  EXPECT_EQ(static_cast<size_t>(kv_ranges[2 * (num_chunks - 1) + 1]), off.back());
 }
 
 TEST_F(IndexerAttentionMetaTest, PrepareCompressedSeqLenOffset_WithPrefix) {

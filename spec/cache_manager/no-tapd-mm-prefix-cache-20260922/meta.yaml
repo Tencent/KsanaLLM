@@ -1,0 +1,68 @@
+skill_version: "0.4.1"
+status: done
+complexity: L
+work_type: feature
+subdomain: cache_manager
+cross_subdomains: [scheduler]
+
+source:
+  type: conversation
+  id: ""
+  url: ""
+  workspace_id: ""
+  fetch_status: n/a
+  upload_status: n/a
+
+execution_env:
+  coding:
+    agent: "cursor-grok-4.7"
+    last_active: "2026-09-23T17:22:00+08:00"
+  container:
+    agent: "cursor-grok-4.7"
+    last_run: "2026-09-23T10:48:19+08:00"
+
+models:
+  review: opus
+
+handoff:
+  pending: false
+  manifest: 2-handoff-manifest.json
+  produced_at: "2026-09-23T10:22:42+08:00"
+  produced_by_commit: "ac40d4b3a1bbde94721da0e978c76e5fd2f2c6fa"
+  consumed_at: "2026-09-23T10:48:19+08:00"
+  consumed_by_commit: "ac40d4b3a1bbde94721da0e978c76e5fd2f2c6fa"
+
+verify_attempts: 0
+max_retries: 3
+
+artifacts:
+  clarification:      {produced_at: "2026-09-22T19:50:00+08:00", stale: false, revision: 1, produced_by_env: coding}
+  context-snapshot:    {produced_at: "2026-09-22T19:55:00+08:00", stale: false, revision: 2, produced_by_env: coding, updated_by_stages: [clarify, design]}
+  change-plan:         {produced_at: "2026-09-22T19:55:00+08:00", stale: false, revision: 1, produced_by_env: coding}
+  coding-snapshot:      {produced_at: "2026-09-23T10:22:42+08:00", stale: false, revision: 1, produced_by_env: coding}
+  verify-report:
+    compile:     {produced_at: "2026-09-23T10:48:19+08:00", stale: false, revision: 1, produced_by_env: container, result: fail}
+    unit:        {produced_at: "2026-09-23T10:48:19+08:00", stale: false, revision: 1, produced_by_env: container, result: skipped_due_to_compile_fail}
+    integration: {produced_at: "2026-09-23T10:48:19+08:00", stale: false, revision: 1, produced_by_env: container, result: not_run}
+  reviews:
+    - {produced_at: "2026-09-23T16:00:00+08:00", stale: false, revision: 1, filename: 4-reviews/20260923-1600-verify_informed.md, mode: verify_informed, model: opus}
+    - {produced_at: "2026-09-24T09:35:00+08:00", stale: false, revision: 1, filename: 4-reviews/20260924-0935-go_only.md, mode: go_only, model: grok-4.7}
+
+knowledge_base_feedback:
+  status: proposed
+  proposal_count: 3
+  applied_at: null
+
+status_history:
+  - {status: draft, at: "2026-09-22T19:50:00+08:00", by: /ai-clarify, env: coding, reason: "session oral; multimodal prefix cache for visual models, verify on Qwen"}
+  - {status: designing, at: "2026-09-22T19:55:00+08:00", by: /ai-design, env: coding, reason: "pad on request tokens; clamp only input_ids; lift visual/prefix exclusion"}
+  - {status: pending_verification, at: "2026-09-23T10:22:42+08:00", by: /ai-go, env: coding, reason: "code+handoff ready; gtest not linked, mooncake cmake cache path mismatch"}
+  - {status: blocked, at: "2026-09-23T10:48:19+08:00", by: /ai-verify, env: container, reason: "test_infra_issue: mooncake CMakeCache path mismatch; incremental so relink undefined PrepareMtpDraftGatherIndices"}
+  - {status: blocked, at: "2026-09-23T16:00:00+08:00", by: /ai-review, env: coding, reason: "verify_informed report written; status stays blocked because current state is blocked not verifying"}
+  - {status: done, at: "2026-09-23T17:22:00+08:00", by: /ai-reflect, env: coding, reason: "user skipped ai_docs writes and asked to mark done"}
+  - {status: done, at: "2026-09-24T09:35:00+08:00", by: /ai-review, env: coding, reason: "go_only on uncommitted V4.1 prefix adapt; user kept grok-4.7, status unchanged"}
+
+skipped_phases: []
+paused_from: null
+blocked_reason: null
+blocked_at: null

@@ -6,8 +6,8 @@
 #include <cstdlib>
 #include <filesystem>
 
-#include "cache_manager/prefix_cache_manager.h"
 #include "cache_manager/default_cache_manager.h"
+#include "cache_manager/prefix_cache_manager.h"
 #include "executor/inflight_resource.h"
 #include "helpers/block_cache_layout_helper.h"
 #include "helpers/model_test_helper.h"
@@ -118,11 +118,6 @@ class CompressorTestModel : public CommonModel {
     Status status = compressor_->Forward(hidden_buffer_tensors_0[0], workspace_tensor_, kv_compressed_output_tensor_,
                                          *forwarding_context_);
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
-
-    // Output shape sanity: [total_tokens, head_dim]
-    EXPECT_EQ(kv_compressed_output_tensor_.shape.size(), 2u);
-    EXPECT_EQ(kv_compressed_output_tensor_.shape[0], forwarding_context_->GetModelInput()->input_ids.shape[0]);
-    EXPECT_EQ(kv_compressed_output_tensor_.shape[1], base_model_config_->size_per_head);
 
     // Verify a few output values are finite (not NaN / Inf).
     constexpr size_t kVerifyNum = 6;

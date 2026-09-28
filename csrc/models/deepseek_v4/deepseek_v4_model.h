@@ -64,7 +64,6 @@ class DeepSeekV4DecoderLayer {
   const bool enable_shared_expert_moe_dispatch_overlap_;
   const bool enable_shared_expert_moe_overlap_;
 
-  MhcBuffers& mhc_buffers_;
   TensorBuffer* const moe_buffer_;
 };
 

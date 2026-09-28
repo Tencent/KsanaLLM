@@ -51,12 +51,6 @@ constexpr size_t kGdnAlign = 256;
 
 inline size_t AlignUp(size_t off, size_t a) { return (off + a - 1) & ~(a - 1); }
 
-inline size_t NextPowerOfTwo(size_t value) {
-  size_t result = 1;
-  while (result < value) result <<= 1;
-  return result;
-}
-
 // AOT cubin 未实现 grid-dependency 协议，GDN 全部 kernel 关闭 PDL。
 constexpr bool kGdnAllowPdl = false;
 

@@ -16,9 +16,19 @@
 #include "profiler/reporter.h"
 #include "profiler/timer.h"
 #include "utils/logger.h"
+#include "utils/singleton.h"
 #include "utils/string_utils.h"
 
 namespace ksana_llm {
+
+// encoder replay 仍会分配空 SWA 块，不能再用「有 SWA 块」推断要走 SWA 相位。
+static bool IsSwaEncoderReplayEnabled() {
+  CacheManagerConfig cfg;
+  if (!Singleton<Environment>::GetInstance()->GetCacheManagerConfig(cfg).OK()) {
+    return false;
+  }
+  return cfg.enable_swa_encoder_replay;
+}
 
 GlobalCacheFetcher::GlobalCacheFetcher(int device_count, std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper,
                                        const std::string& role, int fetch_thread_num, int fetch_timeout_ms)
@@ -112,7 +122,8 @@ void GlobalCacheFetcher::SubmitRequest(std::shared_ptr<InferRequest> req) {
   const size_t device_slots = static_cast<size_t>(std::max(device_count_, 0));
   pending.device_done_us.assign(device_slots, -1);
   pending.swa_enabled = !req->swa_kv_cache_blocks.empty() &&
-                        req->swa_kv_cache_blocks.size() == req->swa_kv_cache_block_idx_offsets.size();
+                        req->swa_kv_cache_blocks.size() == req->swa_kv_cache_block_idx_offsets.size() &&
+                        !IsSwaEncoderReplayEnabled();
   {
     const size_t planning_seq_len = req->GetPlanningSequenceLen();
     const size_t token_seq_len = req->GetPrefillingTokens().size();

@@ -14,8 +14,6 @@
 namespace ksana_llm {
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
-// These mirror IndexerMeta::PrepareChunk/PrepareCuSeqLen/PrepareBatchIndices/PrepareSeqLen
-// but work on free-function arguments instead of class members.
 
 // Macro-less equivalent of HOST_TO_SHARED_DEVICE: creates a view from `shared_tensor`,
 // advances its shape[0], and issues an async H2D memcpy of `host_vec` to the view.
@@ -112,8 +110,12 @@ static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAtt
                             const std::vector<ForwardRequest*>& dp_reqs, bool is_paged,
                             const AttentionBuilderConfig& config) {
   const int compress_ratio = indexer_shared.compress_ratio;
+  const auto* dsv41_cfg = config.model_config.dsv41_attn;
+  const bool hierarchical = dsv41_cfg != nullptr && dsv41_cfg->IsHierarchicalIndexerEnabled();
+  const int candidate_group = hierarchical ? static_cast<int>(dsv41_cfg->candidate_block_size) : 0;
   indexer_meta.cu_seq_len_start_host.clear();
   indexer_meta.cu_seq_len_end_host.clear();
+  indexer_meta.cu_seq_len_blocks_host.clear();
   indexer_meta.cu_seq_len_k_start_host.clear();
   indexer_meta.cu_seq_len_k_end_host.clear();
 
@@ -142,10 +144,14 @@ static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAtt
       if (overlap_start < overlap_end) {
         const int req_kv_start = cu_compressed_seq_len - kv_token_ranges_ptr[2 * c];
         for (int i = overlap_start - cu_extend_len + 1; i <= overlap_end - cu_extend_len; ++i) {
+          const int visible = (prefix_len + i) / compress_ratio;
           indexer_meta.cu_seq_len_start_host.push_back(0);
-          indexer_meta.cu_seq_len_end_host.push_back((prefix_len + i) / compress_ratio);
+          indexer_meta.cu_seq_len_end_host.push_back(visible);
+          if (hierarchical) {
+            indexer_meta.cu_seq_len_blocks_host.push_back(DivRoundUp(visible, candidate_group));
+          }
           indexer_meta.cu_seq_len_k_start_host.push_back(req_kv_start);
-          indexer_meta.cu_seq_len_k_end_host.push_back(req_kv_start + (prefix_len + i) / compress_ratio);
+          indexer_meta.cu_seq_len_k_end_host.push_back(req_kv_start + visible);
         }
       }
 
@@ -163,8 +169,12 @@ static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAtt
       const int extend_len = static_cast<int>(req->GetInputIdsLength());
       const int prefix_len = seq_len - extend_len;
       for (int i = 1; i <= extend_len; ++i) {
+        const int visible = (prefix_len + i) / compress_ratio;
         indexer_meta.cu_seq_len_start_host.push_back(0);
-        indexer_meta.cu_seq_len_end_host.push_back((prefix_len + i) / compress_ratio);
+        indexer_meta.cu_seq_len_end_host.push_back(visible);
+        if (hierarchical) {
+          indexer_meta.cu_seq_len_blocks_host.push_back(DivRoundUp(visible, candidate_group));
+        }
       }
     }
   }
@@ -181,6 +191,11 @@ static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAtt
   KLLM_LOG_DEBUG << "cu_seq_len_k_end_host: " << indexer_meta.cu_seq_len_k_end_host;
   HostToSharedDevice(indexer_meta.cu_seq_len_k_end_host, indexer_shared.cu_seq_len_k_end_tensor,
                      indexer_meta.cu_seq_len_k_end_tensor, config);
+  if (hierarchical) {
+    KLLM_LOG_DEBUG << "cu_seq_len_blocks_host: " << indexer_meta.cu_seq_len_blocks_host;
+    HostToSharedDevice(indexer_meta.cu_seq_len_blocks_host, indexer_shared.cu_seq_len_blocks_tensor,
+                       indexer_meta.cu_seq_len_blocks_tensor, config);
+  }
 }
 
 // Builds per-token batch index array.

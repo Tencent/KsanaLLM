@@ -76,15 +76,36 @@ class DeepSeekV32ToolParser(ToolParser):
 
     structural_tag_model = "deepseek_v3_2"
 
+    # Tag names after the DSML marker; subclasses override them for newer formats
+    # (V4 renames the outer block, V4.1 additionally adds a leading space to every
+    # name). Everything below -- regexes, start/end tokens and the structural tag --
+    # is derived from these in __init__, so a subclass only changes the names.
+    dsml_token = "｜DSML｜"
+    tool_calls_block_name = "function_calls"
+    invoke_tag_name = "invoke"
+    parameter_tag_name = "parameter"
+
     def __init__(self):
         super().__init__()
+        dsml = self.dsml_token
+        block = f"{dsml}{self.tool_calls_block_name}"
+        invoke = f"{dsml}{self.invoke_tag_name}"
+        parameter = f"{dsml}{self.parameter_tag_name}"
         self.eos_token = "<｜end▁of▁sentence｜>"
-        self.bot_token = "<｜DSML｜function_calls>"
-        self.eot_token = "</｜DSML｜function_calls>"
-        self.function_calls_regex = r"<｜DSML｜function_calls>(.*?)</｜DSML｜function_calls>"
-        self.invoke_begin_regex = r'<｜DSML｜invoke\s+name="([^"]+)"\s*>'
-        self.invoke_end_token = "</｜DSML｜invoke>"
-        self.parameter_regex = r'<｜DSML｜parameter\s+name="([^"]+)"\s+string="([^"]+)"\s*>(.*?)</｜DSML｜parameter>'
+        self.bot_token = f"<{block}>"
+        self.eot_token = f"</{block}>"
+        self.invoke_start_token = f"<{invoke}"
+        self.invoke_end_token = f"</{invoke}>"
+        self.function_calls_regex = rf"<{block}>(.*?)</{block}>"
+        self.invoke_begin_regex = rf'<{invoke}\s+name="([^"]+)"\s*>'
+        # Complete invoke block, used by the one-shot parser.
+        self.invoke_regex = rf'<{invoke}\s+name="([^"]+)"\s*>(.*?)</{invoke}>'
+        # Same, but tolerating a still-streaming tail (group 3 stays empty until
+        # the closing tag arrives), used by the streaming parser.
+        self.invoke_streaming_regex = (
+            rf'<{invoke}\s+name="([^"]+)"\s*>(.*?)(</{invoke}>|$)'
+        )
+        self.parameter_regex = rf'<{parameter}\s+name="([^"]+)"\s+string="([^"]+)"\s*>(.*?)</{parameter}>'
         self._last_arguments = ""
         self.current_tool_id = -1
         self._buffer = ""
@@ -179,11 +200,8 @@ class DeepSeekV32ToolParser(ToolParser):
 
             function_calls_content = function_calls_match.group(1)
             # Find all invoke blocks
-            invoke_pattern = (
-                r'<｜DSML｜invoke\s+name="([^"]+)"\s*>(.*?)</｜DSML｜invoke>'
-            )
             invoke_matches = re.findall(
-                invoke_pattern, function_calls_content, re.DOTALL
+                self.invoke_regex, function_calls_content, re.DOTALL
             )
 
             for func_name, invoke_content in invoke_matches:
@@ -249,7 +267,7 @@ class DeepSeekV32ToolParser(ToolParser):
         # Key insight: DSML tags contain distinctive markers like "｜DSML｜"
         # If we see these markers anywhere, we should keep buffering
         has_tool_call = (
-            self.bot_token in current_text or "<｜DSML｜invoke" in current_text
+            self.bot_token in current_text or self.invoke_start_token in current_text
         )
         # Check if buffer contains any DSML markers or ends with potential tag prefix
         # This handles partial/streaming DSML content
@@ -285,7 +303,7 @@ class DeepSeekV32ToolParser(ToolParser):
         if has_tool_call:
             bot_idx = current_text.find(self.bot_token)
             if bot_idx == -1:
-                bot_idx = current_text.find("<｜DSML｜invoke")
+                bot_idx = current_text.find(self.invoke_start_token)
             if bot_idx > 0:
                 pre_tag_content = current_text[:bot_idx]
                 self._buffer = current_text[bot_idx:]
@@ -297,7 +315,7 @@ class DeepSeekV32ToolParser(ToolParser):
             while True:
                 # Try to match an invoke block (may be partial)
                 invoke_match = re.search(
-                    pattern=r'<｜DSML｜invoke\s+name="([^"]+)"\s*>(.*?)(</｜DSML｜invoke>|$)',
+                    pattern=self.invoke_streaming_regex,
                     string=current_text,
                     flags=re.DOTALL,
                 )
@@ -402,7 +420,7 @@ class DeepSeekV32ToolParser(ToolParser):
             # inside the tool-call section, so trailing normal text is not
             # mistaken for DSML content and withheld forever.
             eot_idx = current_text.find(self.eot_token)
-            if eot_idx != -1 and "<｜DSML｜invoke" not in current_text[:eot_idx]:
+            if eot_idx != -1 and self.invoke_start_token not in current_text[:eot_idx]:
                 self._buffer = current_text[eot_idx + len(self.eot_token):]
                 current_text = self._buffer
 

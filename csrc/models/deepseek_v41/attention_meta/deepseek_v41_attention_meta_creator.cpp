@@ -1,0 +1,89 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+===============================================================================*/
+
+#include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_creator.h"
+
+#include "executor/inflight_resource.h"
+#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_builder.h"
+#include "utils/logger.h"
+
+namespace ksana_llm {
+
+std::unique_ptr<SharedAttentionMeta> DeepSeekV41AttentionMetaCreator::CreateSharedAttentionMeta() {
+  auto meta = std::make_unique<DeepSeekV41SharedAttentionMeta>();
+  InitStandardSharedAttentionMeta(*meta);
+
+  const BaseModelConfig& model_config = config_.model_config;
+  const RuntimeConfig& runtime_config = config_.runtime_config;
+
+  meta->mla.Init(runtime_config, config_.decode_token_num_threshold, config_.rank);
+  meta->dsa.Init(runtime_config, config_.layer_num_on_node, config_.max_table_block_num, config_.max_token_num,
+                 config_.decode_token_num_threshold);
+  meta->c1_indexer.InitCore(runtime_config, config_.rank, /*compress_ratio_val=*/1);
+  meta->c2_indexer.InitCore(runtime_config, config_.rank, /*compress_ratio_val=*/2);
+  meta->compressor_v41.Init(runtime_config, config_.layer_num_on_node, config_.layer_start_on_node,
+                            config_.block_cache_layout);
+  meta->mqa_v41.Init(runtime_config, config_.layer_num_on_node, config_.rank, config_.block_cache_layout);
+
+  return meta;
+}
+
+std::unique_ptr<FlashAttentionMeta> DeepSeekV41AttentionMetaCreator::CreateFlashAttentionMeta() {
+  return std::make_unique<DeepSeekV41FlashAttentionMeta>();
+}
+
+std::unique_ptr<PagedAttentionMeta> DeepSeekV41AttentionMetaCreator::CreatePagedAttentionMeta() {
+  return std::make_unique<DeepSeekV41PagedAttentionMeta>();
+}
+
+AttentionMetaCreator::MetaArrays DeepSeekV41AttentionMetaCreator::BuildAttentionMetas(
+    const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id, SharedAttentionMeta& shared_meta) {
+  auto& dsv41_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(shared_meta);
+  // Reset shared tensor cursors and statistics before each batch.
+  dsv41_shared.mqa_v41.ResetCursor();
+  dsv41_shared.c1_indexer.ResetCursor();
+  dsv41_shared.c2_indexer.ResetCursor();
+
+  MetaArrays result = AttentionMetaCreator::BuildAttentionMetas(forward_reqs, attn_dp_group_id, shared_meta);
+
+  auto& dsv41_flash = static_cast<DeepSeekV41FlashAttentionMeta&>(*result.flash_meta);
+
+  // The single-token decode page_meta (q_seq_len == 1). page_metas are
+  // decode-descending, so the last bucket carries the smallest q_seq_len.
+  DeepSeekV41PagedAttentionMeta* dsv41_paged = nullptr;
+  if (!result.page_metas.empty()) {
+    auto* last_paged = static_cast<DeepSeekV41PagedAttentionMeta*>(result.page_metas.back().get());
+    if (last_paged->q_seq_len == 1) {
+      dsv41_paged = last_paged;
+    }
+  }
+
+  PrepareCompressorV41(forward_reqs, attn_dp_group_id, dsv41_shared.compressor_v41, dsv41_flash.compressor_v41,
+                       dsv41_paged ? &dsv41_paged->compressor_v41 : nullptr, config_.context);
+
+  return result;
+}
+
+std::unique_ptr<FlashAttentionMetaBuilder> DeepSeekV41AttentionMetaCreator::CreateFlashBuilder(
+    const AttentionBuilderConfig& config) {
+  return std::make_unique<DeepSeekV41FlashAttentionMetaBuilder>(config);
+}
+
+std::unique_ptr<PagedAttentionMetaBuilder> DeepSeekV41AttentionMetaCreator::CreatePagedBuilder(
+    const AttentionBuilderConfig& config) {
+  return std::make_unique<DeepSeekV41PagedAttentionMetaBuilder>(config);
+}
+
+void DeepSeekV41AttentionMetaCreator::WireInflightResources(InflightResourceManager* mgr,
+                                                            SharedAttentionMeta* shared_meta) {
+  if (!mgr || !shared_meta) {
+    return;
+  }
+  // V4.1 reuses the V4 "compressor_slot" pool for the ratio-2 ring state.
+  auto* dsv41 = static_cast<DeepSeekV41SharedAttentionMeta*>(shared_meta);
+  dsv41->compressor_v41.slot_resource_ = mgr->GetTypedResource<CompressorSlotResource>("compressor_slot");
+}
+
+}  // namespace ksana_llm

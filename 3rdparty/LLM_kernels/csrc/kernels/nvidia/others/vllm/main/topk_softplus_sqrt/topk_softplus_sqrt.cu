@@ -80,7 +80,8 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
     void topkGatingSoftplusSqrt(const InputType* input, const bool* finished, float* output, const int num_rows,
                                 IndType* indices, int* source_rows, const int k, const int start_expert,
                                 const int end_expert, const bool renormalize, double routed_scaling_factor,
-                                const float* correction_bias, const IndType* input_ids, const IndType* tid2eid) {
+                                const float* correction_bias, const float* correction_bias_vl,
+                                const IndType* input_ids, const IndType* tid2eid, int64_t image_token_id) {
   static_assert(
       std::is_same_v<InputType, float> || std::is_same_v<InputType, __nv_bfloat16> || std::is_same_v<InputType, __half>,
       "InputType must be float, __nv_bfloat16, or __half");
@@ -117,6 +118,12 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
     return;
   }
   const bool row_is_active = finished ? !finished[thread_row] : true;
+  const float* row_bias = correction_bias;
+  if constexpr (!USE_HASH) {
+    if (correction_bias_vl != nullptr && input_ids != nullptr && input_ids[thread_row] == image_token_id) {
+      row_bias = correction_bias_vl;
+    }
+  }
 
   const InputType* thread_row_ptr = input + thread_row * ELTS_PER_ROW;
 
@@ -247,11 +254,11 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
     float val_b = val * beta;
     val = (val_b > threshold) ? val : (__logf(1.0f + __expf(val_b))) / beta;
     val = sqrtf(val);
-    if (correction_bias) {
+    if (row_bias) {
       const int group_id = ii / ELTS_PER_LDG;
       const int local_id = ii % ELTS_PER_LDG;
       const int expert_idx = first_elt_read_by_thread + group_id * THREADS_PER_ROW * ELTS_PER_LDG + local_id;
-      val = val + correction_bias[expert_idx];
+      val = val + row_bias[expert_idx];
     }
     row_chunk[ii] = val;
   }
@@ -291,8 +298,8 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
       const bool should_process_row = row_is_active && node_uses_expert;
 
       const int idx = k * thread_row + k_idx;
-      if (correction_bias != nullptr) {
-        max_val -= correction_bias[expert];
+      if (row_bias != nullptr) {
+        max_val -= row_bias[expert];
       }
       output[idx] = max_val;
       indices[idx] = should_process_row ? (expert - start_expert) : NUM_EXPERTS;
@@ -357,8 +364,9 @@ template <int EXPERTS, int WARPS_PER_TB, int WARP_SIZE_PARAM, int MAX_BYTES_PER_
 void topkGatingSoftplusSqrtLauncherHelper(const InputType* input, const bool* finished, float* output, IndType* indices,
                                           int* source_row, const int num_rows, const int k, const int start_expert,
                                           const int end_expert, const bool renormalize, double routed_scaling_factor,
-                                          const float* correction_bias, const bool use_hash, const IndType* input_ids,
-                                          const IndType* tid2eid, cudaStream_t stream) {
+                                          const float* correction_bias, const float* correction_bias_vl,
+                                          const bool use_hash, const IndType* input_ids, const IndType* tid2eid,
+                                          int64_t image_token_id, cudaStream_t stream) {
   static constexpr int BYTES_PER_LDG = MIN(MAX_BYTES_PER_LDG, sizeof(InputType) * EXPERTS);
   using Constants = detail::TopkConstants<EXPERTS, BYTES_PER_LDG, WARP_SIZE_PARAM, InputType>;
   static constexpr int VPT = Constants::VPT;
@@ -380,21 +388,24 @@ void topkGatingSoftplusSqrtLauncherHelper(const InputType* input, const bool* fi
     config.numAttrs = 1;
     config.attrs = attrs;
     cudaLaunchKernelEx(&config, kernel, input, finished, output, num_rows, indices, source_row, k, start_expert,
-                       end_expert, renormalize, routed_scaling_factor, correction_bias, input_ids, tid2eid);
+                       end_expert, renormalize, routed_scaling_factor, correction_bias, correction_bias_vl, input_ids,
+                       tid2eid, image_token_id);
   })
 }
 
 #define LAUNCH_SOFTPLUS_SQRT(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES)                                                \
   topkGatingSoftplusSqrtLauncherHelper<NUM_EXPERTS, WARPS_PER_TB, 32, MAX_BYTES>(                                 \
-      gating_output, nullptr, topk_weights, topk_indices, token_expert_indices, num_tokens, topk, 0, num_experts, \
-      renormalize, routed_scaling_factor, correction_bias, use_hash, input_ids, tid2eid, stream);
+      gating_output, nullptr, topk_weights, topk_indices, token_expert_indices, num_tokens, topk, 0, num_experts,       \
+      renormalize, routed_scaling_factor, correction_bias, correction_bias_vl, use_hash, input_ids, tid2eid,            \
+      image_token_id, stream);
 
 template <typename IndType, typename InputType>
 void topkGatingSoftplusSqrtKernelLauncher(const InputType* gating_output, float* topk_weights, IndType* topk_indices,
                                           int* token_expert_indices, const int num_tokens, const int num_experts,
                                           const int topk, const bool renormalize, double routed_scaling_factor,
-                                          const float* correction_bias, const bool use_hash, const IndType* input_ids,
-                                          const IndType* tid2eid, cudaStream_t stream) {
+                                          const float* correction_bias, const float* correction_bias_vl,
+                                          const bool use_hash, const IndType* input_ids, const IndType* tid2eid,
+                                          int64_t image_token_id, cudaStream_t stream) {
   static constexpr int WARPS_PER_TB = 4;
   static constexpr int BYTES_PER_LDG_POWER_OF_2 = 16;
   // For bfloat16/half dtype, we need 4 bytes loading to make sure num_experts
@@ -455,23 +466,24 @@ void topkGatingSoftplusSqrtKernelLauncher(const InputType* gating_output, float*
 template <typename InputType>
 void dispatchIndexType(const InputType* gating_output, void* topk_weights, void* topk_indices,
                        void* token_expert_indices, int num_tokens, int num_experts, int topk, bool renormalize,
-                       double routed_scaling_factor, const float* correction_bias, const void* input_ids,
-                       const void* tid2eid, tensorrt_llm::dev::ScalarType index_dtype, cudaStream_t stream) {
+                       double routed_scaling_factor, const float* correction_bias, const float* correction_bias_vl,
+                       const void* input_ids, const void* tid2eid, int64_t image_token_id,
+                       tensorrt_llm::dev::ScalarType index_dtype, cudaStream_t stream) {
   const bool use_hash = (tid2eid != nullptr);
   switch (index_dtype) {
     case tensorrt_llm::dev::ScalarType::Int:
       topkGatingSoftplusSqrtKernelLauncher<int32_t, InputType>(
           gating_output, static_cast<float*>(topk_weights), static_cast<int32_t*>(topk_indices),
           static_cast<int*>(token_expert_indices), num_tokens, num_experts, topk, renormalize, routed_scaling_factor,
-          correction_bias, use_hash, static_cast<const int32_t*>(input_ids), static_cast<const int32_t*>(tid2eid),
-          stream);
+          correction_bias, correction_bias_vl, use_hash, static_cast<const int32_t*>(input_ids),
+          static_cast<const int32_t*>(tid2eid), image_token_id, stream);
       break;
     case tensorrt_llm::dev::ScalarType::Long:
       topkGatingSoftplusSqrtKernelLauncher<int64_t, InputType>(
           gating_output, static_cast<float*>(topk_weights), static_cast<int64_t*>(topk_indices),
           static_cast<int*>(token_expert_indices), num_tokens, num_experts, topk, renormalize, routed_scaling_factor,
-          correction_bias, use_hash, static_cast<const int64_t*>(input_ids), static_cast<const int64_t*>(tid2eid),
-          stream);
+          correction_bias, correction_bias_vl, use_hash, static_cast<const int64_t*>(input_ids),
+          static_cast<const int64_t*>(tid2eid), image_token_id, stream);
       break;
     default:
       KLLM_KERNEL_THROW("InvokeTopkSoftplusSqrt: unsupported index_dtype %d (expected Int or Long)",
@@ -483,8 +495,9 @@ void dispatchIndexType(const InputType* gating_output, void* topk_weights, void*
 
 void InvokeTopkSoftplusSqrt(const void* gating_output, void* topk_weights, void* topk_indices,
                             void* token_expert_indices, int num_tokens, int num_experts, int topk, bool renormalize,
-                            double routed_scaling_factor, const float* correction_bias, const void* input_ids,
-                            const void* tid2eid, tensorrt_llm::dev::ScalarType input_dtype,
+                            double routed_scaling_factor, const float* correction_bias,
+                            const float* correction_bias_vl, const void* input_ids, const void* tid2eid,
+                            int64_t image_token_id, tensorrt_llm::dev::ScalarType input_dtype,
                             tensorrt_llm::dev::ScalarType index_dtype, cudaStream_t stream) {
   if (num_tokens == 0) return;
 
@@ -492,17 +505,20 @@ void InvokeTopkSoftplusSqrt(const void* gating_output, void* topk_weights, void*
     case tensorrt_llm::dev::ScalarType::Float:
       dispatchIndexType<float>(static_cast<const float*>(gating_output), topk_weights, topk_indices,
                                token_expert_indices, num_tokens, num_experts, topk, renormalize, routed_scaling_factor,
-                               correction_bias, input_ids, tid2eid, index_dtype, stream);
+                               correction_bias, correction_bias_vl, input_ids, tid2eid, image_token_id, index_dtype,
+                               stream);
       break;
     case tensorrt_llm::dev::ScalarType::Float16:
       dispatchIndexType<__half>(static_cast<const __half*>(gating_output), topk_weights, topk_indices,
                                 token_expert_indices, num_tokens, num_experts, topk, renormalize, routed_scaling_factor,
-                                correction_bias, input_ids, tid2eid, index_dtype, stream);
+                                correction_bias, correction_bias_vl, input_ids, tid2eid, image_token_id, index_dtype,
+                                stream);
       break;
     case tensorrt_llm::dev::ScalarType::BFloat16:
       dispatchIndexType<__nv_bfloat16>(static_cast<const __nv_bfloat16*>(gating_output), topk_weights, topk_indices,
                                        token_expert_indices, num_tokens, num_experts, topk, renormalize,
-                                       routed_scaling_factor, correction_bias, input_ids, tid2eid, index_dtype, stream);
+                                       routed_scaling_factor, correction_bias, correction_bias_vl, input_ids, tid2eid,
+                                       image_token_id, index_dtype, stream);
       break;
     default:
       KLLM_KERNEL_THROW("InvokeTopkSoftplusSqrt: unsupported input_dtype %d (expected Float / Float16 / BFloat16)",

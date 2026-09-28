@@ -24,7 +24,8 @@ Status PagedDsv4AttentionLayer::Init(const std::vector<std::any>& parameters, co
   KLLM_CHECK_WITH_INFO(page_bits_ == 1 || page_bits_ == 6 || page_bits_ == 8,
                        "PagedDsv4AttentionLayer expects page_bits in {1, 6, 8}");
   const uint32_t compress_ratio = std::any_cast<const uint32_t>(parameters.back());
-  KLLM_CHECK(compress_ratio == 0 || compress_ratio == 4u || compress_ratio == 128u);
+  KLLM_CHECK(compress_ratio == 0 || compress_ratio == 1u || compress_ratio == 2u || compress_ratio == 4u ||
+             compress_ratio == 128u);
   compressed_block_token_num_ = static_cast<uint32_t>(block_token_num_) / (compress_ratio == 0 ? 1u : compress_ratio);
   KLLM_CHECK(compressed_block_token_num_ > 0 && (compressed_block_token_num_ & (compressed_block_token_num_ - 1)) == 0);
 
@@ -93,7 +94,7 @@ Status PagedDsv4AttentionLayer::ForwardT(const Dsv4AttentionInputs& inputs, Tens
     const Tensor& layer_extra_kv_cache_ptr_tensor = *inputs.layer_extra_kv_cache;
     const Tensor& extra_indices_tensor = *inputs.extra_indices;
     extra_indices_ptr = extra_indices_tensor.GetPtr<int>();
-    // extra_topk_length is optional (provided for c128, not for c4)
+    // extra_topk_length is optional (provided for c128, not for c1/c2/c4)
     if (inputs.extra_topk_length != nullptr) {
       extra_topk_length_ptr = inputs.extra_topk_length->GetPtr<int>();
     }
@@ -132,7 +133,8 @@ Status PagedDsv4AttentionLayer::ForwardT(const Dsv4AttentionInputs& inputs, Tens
   llm_kernels::nvidia::InvokeFusedQNormRopeKVInsert<KV_DTYPE>(
       reinterpret_cast<const SCALAR_T*>(q_ptr), reinterpret_cast<const SCALAR_T*>(kv_ptr), expanded_q_ptr, kcache_ptr,
       rotary_embedding_pos_ptr, reinterpret_cast<const SCALAR_T*>(this->rotary_embedding_cuda_->cos_sin_cache_),
-      raw_out_loc_ptr, this->layernorm_eps_, token_num, this->num_heads_, swa_block_size, this->page_bits_, stream);
+      raw_out_loc_ptr, this->layernorm_eps_, token_num, this->num_heads_, swa_block_size, this->page_bits_,
+      /*q_head_norm=*/this->use_qk_norm_, stream);
 
   // Invoke sparse mla kernel to compute the output [token_num, num_heads_q, head_dim]
   // primary stride = swa_block_size (SWA pool); extra stride = main KV block_size_ (compressed KV in main pool)

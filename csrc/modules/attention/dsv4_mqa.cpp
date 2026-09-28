@@ -8,9 +8,9 @@
 #include <string>
 #include <vector>
 
+#include "device/device_utils.h"
 #include "layers/flash_dsv4_attention_layer.h"
 #include "layers/paged_dsv4_attention_layer.h"
-#include "device/device_utils.h"
 #include "models/base/attention_meta/attention_meta.h"
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "pd_v2/prefill/pd_v2_layer_event_tracker.h"
@@ -24,9 +24,8 @@ namespace ksana_llm {
 // ─────────────────────────────────────────────────────────────────────────────
 // Constructor
 // ─────────────────────────────────────────────────────────────────────────────
-Dsv4Mqa::Dsv4Mqa(int layer_idx, bool is_neox, bool add_qkv_bias, bool use_qk_norm,
-                 LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config,
-                 Dsv4AttnBuffer& dsv4_attn_buffer)
+Dsv4Mqa::Dsv4Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_context,
+                 ModelCreationConfig& model_creation_config, Dsv4AttnBuffer& dsv4_attn_buffer)
     : dsv4_attn_buffer_(dsv4_attn_buffer) {
   layer_idx_ = layer_idx;
   const std::string attn_prefix = fmt::format("model.layers.{}.self_attn", layer_idx);
@@ -212,15 +211,14 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
   // attention-output AllReduce spans the full TP group, so rows outside the own range must
   // contribute zeros to reduce_buffer.
   const size_t attn_dp_group_id = model_input->attn_dp_group_id_;
-  const size_t dp_token_offset =
-      (attn_dp_group_id < model_input->attn_dp_group_offsets_.size())
-          ? static_cast<size_t>(model_input->attn_dp_group_offsets_[attn_dp_group_id])
-          : 0;
+  const size_t dp_token_offset = (attn_dp_group_id < model_input->attn_dp_group_offsets_.size())
+                                     ? static_cast<size_t>(model_input->attn_dp_group_offsets_[attn_dp_group_id])
+                                     : 0;
   const size_t dp_context_tokens = model_input->dp_context_tokens;
   const size_t dp_decode_tokens = model_input->dp_decode_tokens;
   const size_t dp_total_tokens = dp_context_tokens + dp_decode_tokens;
-  const bool need_zero_padding = forwarding_context.GetModelCommunicator() != nullptr &&
-                                 (dp_token_offset > 0 || dp_total_tokens < total_tokens);
+  const bool need_zero_padding =
+      forwarding_context.GetModelCommunicator() != nullptr && (dp_token_offset > 0 || dp_total_tokens < total_tokens);
 
   // Idle rank (no own-group tokens in this batch): contribute zeros to the AllReduce and skip
   // all attention computation. (wo_a/wo_b on the raw input would otherwise inject garbage.)

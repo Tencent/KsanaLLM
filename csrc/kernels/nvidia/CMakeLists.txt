@@ -88,6 +88,11 @@ if(HAS_SM89 OR HAS_SM90 OR HAS_SM90A)
         llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LIBS ${TORCH_LIBRARIES})
 endif()
 
+set(CANDIDATE_BLOCKS_TEST_SRCS candidate_blocks_test.cpp)
+cpp_test(candidate_blocks_test SRCS ${CANDIDATE_BLOCKS_TEST_SRCS} DEPS
+    llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton llm_kernels_nvidia_kernel_sglang_topk
+    LIBS ${TORCH_LIBRARIES})
+
 if(ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
     file(GLOB_RECURSE DEEPSEEK_DEEPGEMM_WRAPPER_TEST_SRCS deepseek_deepgemm_wrapper_test.cpp)
     cpp_test(deepseek_deepgemm_wrapper_test SRCS ${DEEPSEEK_DEEPGEMM_WRAPPER_TEST_SRCS} DEPS

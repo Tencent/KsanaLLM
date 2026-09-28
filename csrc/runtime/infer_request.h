@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <sstream>
@@ -246,6 +247,10 @@ class InferRequest {
 
   void SetCacheHitStatus(size_t shared_token_num, bool is_first_prefill_step = true);
 
+  // Allocate 成功后：encoder replay 时 persist 全 0；仅第一次 prefill 写 fa_cached。
+  void ApplySwaEncoderReplayAfterAllocate(std::shared_ptr<CacheManagerInterface> cache_manager, size_t shared_block_num,
+                                          bool is_first_prefill_step);
+
  public:
   // The req id of the user's request.
   int64_t req_id;
@@ -395,6 +400,9 @@ class InferRequest {
   // The number of tokens for which kv caches have been generated.
   size_t kv_cached_token_num = 0;
 
+  // compressor/indexer write_plan 过滤下限；0 表示不额外过滤。仅 encoder-replay 首步 prefill 非 0。
+  size_t fa_cached_token_num = 0;
+
   // The kv cache blocks this request used, shared across devices.
   // The key and value are stored in same blocks.
   std::vector<int> kv_cache_blocks;
@@ -411,6 +419,9 @@ class InferRequest {
   // global index corresponding to swa_kv_cache_blocks[i].
   // Must have the same length as swa_kv_cache_blocks.
   std::vector<size_t> swa_kv_cache_block_idx_offsets;
+
+  // 与 FA cached_blocks 按下标对齐；encoder replay 全 0。不进 ForwardRequest。
+  std::vector<uint8_t> swa_block_persist;
 
   int mamba_kv_cache_block_id = -1;
 

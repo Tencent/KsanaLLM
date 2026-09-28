@@ -12,6 +12,7 @@
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/fused_rope_quant_scale.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/rope.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/store.h"
+#include "kernels/nvidia/candidate_blocks.h"
 #include "kernels/nvidia/deepseek_deepgemm_wrapper.h"
 #include "kernels/nvidia/kpool_kernel_wrapper.h"
 #include "layers/attention_layer.h"  // For yarn mscale functions and InitYarnRotaryEmbedding
@@ -20,6 +21,9 @@
 #include "utils/memory_utils.h"  // For RoundUp
 
 namespace ksana_llm {
+
+// DeepGEMM paged MQA logits column alignment: num math warp groups per block.
+constexpr int kNumMathWarpGroups = 4;
 
 template <typename SCALAR_T>
 struct PagedMlaInputData {
@@ -46,16 +50,6 @@ struct PagedMlaInputData {
   size_t batch_size;
   int64_t max_compressed_seq_len;  // max(seq_len / compress_ratio) across decode requests in this group
   cudaStream_t stream;
-};
-
-// FP8 量化工作空间布局
-struct PagedQuantWorkspace {
-  uint8_t* q_fp8_ptr;
-  float* q_scale_ptr;
-  float* logits_ptr;
-  uint8_t* topkv2_ws_ptr;
-  uint8_t* topkv2_metadata_ptr;
-  int64_t dynamic_aligned_max_seq_len;
 };
 
 Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -99,8 +93,17 @@ Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   scale_ue8m0_ = (std::any_cast<std::string>(parameters[param_idx++]) == "ue8m0");
 
   compress_ratio_ = static_cast<size_t>(std::any_cast<uint32_t>(parameters[param_idx++]));
-  KLLM_CHECK_WITH_INFO(compress_ratio_ == 1 || compress_ratio_ == 4,
-                       "PagedSparseMlaIndexerLayer requires compress_ratio in {1, 4}");
+  KLLM_CHECK_WITH_INFO(compress_ratio_ == 1 || compress_ratio_ == 2 || compress_ratio_ == 4,
+                       "PagedSparseMlaIndexerLayer requires compress_ratio in {1, 2, 4}");
+
+  hierarchical_mode_ = std::any_cast<int>(parameters[param_idx++]);
+  hierarchical_topk_blocks_ = std::any_cast<uint32_t>(parameters[param_idx++]);
+  hierarchical_block_size_ = std::any_cast<uint32_t>(parameters[param_idx++]);
+  KLLM_CHECK_WITH_INFO(hierarchical_mode_ == 0 || hierarchical_block_size_ == 8,
+                       "PagedSparseMlaIndexerLayer hierarchical top-k requires hierarchical_block_size == 8");
+  KLLM_CHECK_WITH_INFO(hierarchical_mode_ == 0 || hierarchical_topk_blocks_ == 2048,
+                       "PagedSparseMlaIndexerLayer hierarchical top-k requires topk_blocks == 2048");
+
   max_seq_len_ = runtime_config.max_seq_len / compress_ratio_;
   // GLM kpool path is inferred from (index_topk == 2048 && compress_ratio == 4);
   // DSV4 C4 keeps index_topk == 512, so the two compress_ratio-4 paths never collide.
@@ -118,7 +121,8 @@ Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
     block_size_ /= compress_ratio_;
   }
   KLLM_CHECK(block_size_ > 0 && (block_size_ & (block_size_ - 1)) == 0);
-  KLLM_CHECK_WITH_INFO(block_size_ == 64, "PagedSparseMlaIndexerLayer requires block_size == 64");
+  KLLM_CHECK_WITH_INFO(block_size_ == 64 || block_size_ == 128 || block_size_ == 256,
+                       "PagedSparseMlaIndexerLayer requires block_size in {64, 128, 256}");
   page_bits_ = __builtin_ctz(block_size_);
 
   // Paged only params
@@ -141,30 +145,10 @@ Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   return Status();
 }
 
-static void PrepareQuantWorkspace(size_t total_q_tokens, PagedQuantWorkspace& workspace, uint8_t* quant_workspace_ptr,
-                                  float* layer_workspace_ptr, int n_heads, int head_dim, int max_seq_len,
-                                  int64_t max_compressed_seq_len, int block_size) {
-  // Calculate FP8 quantization buffer sizes
-  size_t q_fp8_bytes = total_q_tokens * n_heads * head_dim;
-
-  // Setup workspace pointers
-  workspace.topkv2_ws_ptr = quant_workspace_ptr;
-  workspace.q_fp8_ptr = quant_workspace_ptr;
-  workspace.q_scale_ptr = reinterpret_cast<float*>(quant_workspace_ptr + q_fp8_bytes);
-  uint8_t* layer_base = reinterpret_cast<uint8_t*>(layer_workspace_ptr);
-  workspace.topkv2_metadata_ptr = layer_base;
-  size_t topkv2_metadata_bytes = (total_q_tokens + 1) * kTopkV2MetadataIntsPerBatch * sizeof(int32_t);
-  workspace.logits_ptr = reinterpret_cast<float*>(layer_base + topkv2_metadata_bytes);
-
-  constexpr int num_math_warp_groups = 4;
-  workspace.dynamic_aligned_max_seq_len =
-      RoundUp(max_compressed_seq_len, static_cast<int64_t>(num_math_warp_groups * block_size));
-}
-
 template <typename SCALAR_T>
-static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data, PagedQuantWorkspace& workspace, int rank,
-                               int n_heads, int head_dim, int block_size, int block_stride, int layer_index,
-                               int max_seq_len) {
+static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data,
+                               PagedSparseMlaIndexerLayer::PagedWorkspace& workspace, int rank, int n_heads,
+                               int head_dim, int block_size, int block_stride, int layer_index, int max_seq_len) {
   const int next_n = input_data.total_q_tokens / input_data.batch_size;
   const Tensor* block_table_tensor = next_n > ksana_llm::nvidia::kDeepGemmMaxQSeqLen
                                          ? input_data.expanded_block_table_tensor
@@ -232,7 +216,8 @@ static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data, Pa
 
 template <typename SCALAR_T>
 static Status SelectTopK(BaseLayer* topk_layer, const PagedMlaInputData<SCALAR_T>& input_data,
-                         PagedQuantWorkspace& workspace, Tensor& topk_indices, int index_topk, bool use_kpool) {
+                         PagedSparseMlaIndexerLayer::PagedWorkspace& workspace, Tensor& topk_indices, int index_topk,
+                         bool use_kpool) {
   Tensor scores(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32,
                 {input_data.total_q_tokens, static_cast<size_t>(workspace.dynamic_aligned_max_seq_len)},
                 workspace.logits_ptr);
@@ -280,11 +265,23 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
   };
   Tensor& topk_indices = *output;
 
-  // Step 2: Prepare workspace
-  PagedQuantWorkspace workspace;
-  PrepareQuantWorkspace(input_data.total_q_tokens, workspace, input_data.quant_workspace_ptr,
-                        workspace_buffer_->GetPtr<float>(), n_heads_, head_dim_, max_seq_len_,
-                        input_data.max_compressed_seq_len, block_size_);
+  // Step 2: Re-base the workspace pointers.
+  PagedWorkspace& workspace = ws_;
+  uint8_t* base = reinterpret_cast<uint8_t*>(workspace_buffer_->GetPtr<float>());
+  workspace.topkv2_metadata_ptr = base;
+  if (hierarchical_mode_ == 1) {
+    workspace.block_scores_ptr = reinterpret_cast<float*>(base + workspace.head_bytes);
+  } else if (hierarchical_mode_ == 2) {
+    workspace.hierarchical_flags_ptr = base + workspace.head_bytes;
+  }
+  workspace.logits_ptr = reinterpret_cast<float*>(base + workspace.head_bytes + workspace.hier_bytes);
+
+  size_t q_fp8_bytes = input_data.total_q_tokens * n_heads_ * head_dim_;
+  workspace.topkv2_ws_ptr = input_data.quant_workspace_ptr;
+  workspace.q_fp8_ptr = input_data.quant_workspace_ptr;
+  workspace.q_scale_ptr = reinterpret_cast<float*>(input_data.quant_workspace_ptr + q_fp8_bytes);
+  workspace.dynamic_aligned_max_seq_len =
+      RoundUp(input_data.max_compressed_seq_len, static_cast<int64_t>(kNumMathWarpGroups * block_size_));
 
   // K processing
   if (input_data.total_k_tokens > 0) {
@@ -377,9 +374,10 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
   }
 
   // Step 3: Fused RoPE + FP8 quantization + weight scaling for Q (both paths)
-  // rope_offset: DSA has [rope, nope] layout (offset=0), C4 has [nope, rope] layout (offset=64)
-  const uint32_t rope_offset = (compress_ratio_ == 1) ? 0u : static_cast<uint32_t>(head_dim_ - rope_head_dim_);
-
+  // rope_offset: DSA (V3.2) has the [rope, nope] layout (offset=0) at ratio 1; every
+  // other path — C4, and V4.1 at any ratio — keeps the checkpoint's [nope, rope] layout.
+  const uint32_t rope_offset =
+      (compress_ratio_ == 1 && hierarchical_mode_ == 0) ? 0u : static_cast<uint32_t>(head_dim_ - rope_head_dim_);
   llm_kernels::nvidia::fused_rope_quant_scale(
       /*q=*/input_data.q_ptr,
       /*weights=*/input_data.weights_ptr,
@@ -393,6 +391,26 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
   ComputeMqaLogits<SCALAR_T>(input_data, workspace, rank_, n_heads_, head_dim_, block_size_, block_stride_,
                              layer_index_, max_seq_len_);
 
+  // Apply hierarchical top-k
+  if (hierarchical_mode_ != 0) {
+    CandidateFilterArgs cargs{
+        .logits = workspace.logits_ptr,
+        .seq_lens = input_data.cu_seq_len_end_tensor->template GetPtr<int32_t>(),
+        .candidate_blocks = p.hierarchical_candidate_blocks->template GetPtr<int32_t>(),
+        .row_starts = input_data.cu_seq_len_start_tensor->template GetPtr<int32_t>(),
+        .block_scores = workspace.block_scores_ptr,
+        .row_lens = p.cu_seq_len_blocks->template GetPtr<int32_t>(),
+        .flags = workspace.hierarchical_flags_ptr,
+        .rows = static_cast<int>(input_data.total_q_tokens),
+        .width = static_cast<int>(workspace.dynamic_aligned_max_seq_len),
+        .block_size = hierarchical_block_size_,
+        .topk_blocks = hierarchical_topk_blocks_,
+        .is_source = (hierarchical_mode_ == 1),
+        .stream = input_data.stream,
+    };
+    STATUS_CHECK_RETURN(ApplyCandidateFilter(cargs));
+  }
+
   // Step 5: TopK selection
   SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_, use_kpool_);
 
@@ -400,20 +418,34 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
 }
 
 size_t PagedSparseMlaIndexerLayer::GetWorkspaceSize() {
-  // Calculate workspace size needed for logits (with alignment)
-  // Layout: [logits(aligned to 256 bytes)]
-  const size_t max_decode_tokens = max_batch_size_ * max_decode_tokens_per_req_;
+  // Workspace layout: [topkv2_metadata | hierarchical scratch | logits],
+  // logits pinned at the end, every region at its static upper bound. The
+  // region sizes are cached for ForwardT to re-base the ws_ pointers.
+  const size_t max_decode_tokens =
+      static_cast<size_t>(max_batch_size_) * static_cast<size_t>(max_decode_tokens_per_req_);
+  const int64_t aligned_max_seq_len =
+      RoundUp(static_cast<int64_t>(max_seq_len_), static_cast<int64_t>(kNumMathWarpGroups * block_size_));
+  const size_t metadata_bytes = (max_decode_tokens + 1) * kTopkV2MetadataIntsPerBatch * sizeof(int32_t);
+  ws_.head_bytes = metadata_bytes;
 
-  // Logits data: [max_total_tokens, aligned_max_seq_len] * sizeof(float), aligned to 256 bytes
-  constexpr int num_math_warp_groups = 4;
-  const size_t aligned_max_seq_len =
-      RoundUp(static_cast<size_t>(max_seq_len_), static_cast<size_t>(num_math_warp_groups * block_size_));
-  const size_t logits_bytes = max_decode_tokens * aligned_max_seq_len * sizeof(float);
+  const size_t logits_bytes = max_decode_tokens * static_cast<size_t>(aligned_max_seq_len) * sizeof(float);
 
-  KLLM_LOG_DEBUG << fmt::format("PagedSparseMlaIndexerLayer GetWorkspaceSize: max_decode_tokens={}, logits={}",
-                                max_decode_tokens, logits_bytes);
+  // Hierarchical top-k:
+  // block scores [max_decode_tokens, blocks] fp32 (source) or block flags
+  // [max_decode_tokens, blocks + 1] uint8 (consumer).
+  // Round up to 16B so logits_ptr keeps its 16B alignment.
+  const int64_t blocks = hierarchical_block_size_ > 0
+                             ? DivRoundUp(aligned_max_seq_len, static_cast<int64_t>(hierarchical_block_size_))
+                             : 0;
+  const size_t hier_bytes_raw = hierarchical_mode_ == 1
+                                    ? max_decode_tokens * static_cast<size_t>(blocks) * sizeof(float)
+                                : hierarchical_mode_ == 2 ? max_decode_tokens * static_cast<size_t>(blocks + 1)
+                                                          : 0;
+  ws_.hier_bytes = RoundUp(hier_bytes_raw, size_t{16});
 
-  return logits_bytes + (max_decode_tokens + 1) * kTopkV2MetadataIntsPerBatch * sizeof(int32_t);
+  const size_t total_bytes = metadata_bytes + ws_.hier_bytes + logits_bytes;
+  KLLM_LOG_DEBUG << fmt::format("PagedSparseMlaIndexerLayer GetWorkspaceSize={}", total_bytes);
+  return total_bytes;
 }
 
 Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p, Tensor* output,

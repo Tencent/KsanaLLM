@@ -31,6 +31,8 @@ namespace topk {
 //   row_starts       : [num_works]                int32_t  (device)
 //   row_ends         : [num_works]                int32_t  (device)
 //   page_table       : [num_batches, page_table_stride] int32_t (device)
+//                      Optional; pass nullptr to skip the page-table transform
+//                      (page_indices_out then receives the raw indices).
 //   page_indices_out : [num_works, 512]           int32_t  (device, contiguous)
 //   raw_indices_out  : [num_works, 512]           int32_t  (device, contiguous)
 //                      Optional; pass nullptr to skip. When non-null, stores

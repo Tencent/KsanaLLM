@@ -698,6 +698,13 @@ TEST_F(Qwen35DenseFp8ForwardTest, ForwardTest) {
     GTEST_SKIP() << "Block-fp8 GEMM requires SM90 (Hopper); skipping on this GPU.";
   }
 
+  // wrapper 在 forward 里按 D = H_key * head_k * 2 + HV * head_v 调 ensure。
+  // 本配置是 16*128*2 + 16*128 = 6144。Triton 超出 [3.2, 3.6) 时 python 直接断言，
+  // 不在这里跳过的话 KLLM_CHECK 会把用例打成失败。
+  if (!EnsureGdnCubinsForTest(16, 16, 6144)) {
+    GTEST_SKIP() << "GDN cubin ensure failed (triton not available); skipping.";
+  }
+
   auto weight = std::make_shared<FakeQwen35DenseFp8Weight>(*model_config, runtime_config, 0);
   RunForward<Qwen35Model>(weight);
 }

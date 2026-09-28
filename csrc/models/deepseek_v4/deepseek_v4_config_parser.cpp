@@ -144,6 +144,7 @@ Status DeepSeekV4ConfigParser::ParseV4Config(const nlohmann::json &config_json,
 
   // 5. Parse dsv4 attn config
   deepseek_v4_config->dsv4_attn = &deepseek_v4_config->dsv4_attn_config;
+  deepseek_v4_config->use_qk_norm = true;
   deepseek_v4_config->dsv4_attn_config.o_groups = config_json.value("o_groups", 8);
   deepseek_v4_config->dsv4_attn_config.o_lora_rank = config_json.value("o_lora_rank", 1024);
   deepseek_v4_config->dsv4_attn_config.q_lora_rank = config_json.value("q_lora_rank", 1024);
@@ -177,14 +178,12 @@ Status DeepSeekV4ConfigParser::ParseV4Config(const nlohmann::json &config_json,
   }
   deepseek_v4_config->dspark_config.dspark_markov_rank = config_json.value("dspark_markov_rank", 256u);
   // DeepSeek-V4.1 runs a smaller MoE inside the DSpark stages; DeepSeek-V4-Flash omits the key, in
-  // which case the stage reuses the main model's expert count. Normalize that fallback here (like
-  // the reference `ModelArgs.get_moe_config`) so every downstream consumer — the per-layer expert
-  // window and the expert tensor shapes in the weight loader — reads one concrete number instead of
-  // re-deriving it.
+  // which case the stage reuses the main model's expert count.
   const size_t backbone_num_experts = deepseek_v4_config->moe_config.num_experts;
   deepseek_v4_config->dspark_config.dspark_n_routed_experts =
       static_cast<uint32_t>(config_json.value("dspark_n_routed_experts", backbone_num_experts));
-  deepseek_v4_config->dspark_config.dspark_num_experts_per_tok = config_json.value("dspark_num_experts_per_tok", 0u);
+  deepseek_v4_config->dspark_config.dspark_num_experts_per_tok = static_cast<uint32_t>(
+      config_json.value("dspark_num_experts_per_tok", deepseek_v4_config->moe_config.experts_topk));
   if (deepseek_v4_config->dspark_config.dspark_block_size > 0) {
     deepseek_v4_config->dspark = &deepseek_v4_config->dspark_config;
     KLLM_CHECK_WITH_INFO(!deepseek_v4_config->dspark_config.dspark_target_layer_ids.empty(),
@@ -295,8 +294,7 @@ Status DeepSeekV4ConfigParser::ParseQuantConfig(const nlohmann::json &config_jso
   // `quantization_config` in DeepSeek-V4.1. Accept both, preferring the top-level key.
   deepseek_v4_config->quant_config.expert_dtype = config_json.value("expert_dtype", "none");
   if (deepseek_v4_config->quant_config.expert_dtype == "none" && config_json.contains("quantization_config")) {
-    deepseek_v4_config->quant_config.expert_dtype =
-        config_json["quantization_config"].value("expert_dtype", "none");
+    deepseek_v4_config->quant_config.expert_dtype = config_json["quantization_config"].value("expert_dtype", "none");
   }
 
   // Deepseek only support machete backend

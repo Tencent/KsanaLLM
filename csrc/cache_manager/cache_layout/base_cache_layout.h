@@ -17,6 +17,15 @@
 
 namespace ksana_llm {
 
+// Compute the number of layers hosted by the current node, including the MTP(nextn) layers.
+inline size_t ComputeNodeLayerNum(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config) {
+  const bool predict_nextn =
+      static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config.num_layer);
+  const size_t node_nextn_layer_num =
+      predict_nextn ? pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1 : 0;
+  return pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1 + node_nextn_layer_num;
+}
+
 // Per-layer K/V byte offsets within one block (absolute, already include the layer base offset).
 struct KvCacheLayerOffsets {
   size_t k_offset = 0;

@@ -240,6 +240,12 @@ struct CacheManagerConfig {
   // blocks.  When false (default), every new FA block gets an SWA cache block.
   bool enable_non_contiguous_swa_mode = false;
 
+  // SWA encoder replay：prefix 不对齐仍复用 FA，末窗本地重建 SWA。默认关；启动校验失败会强制 false。
+  bool enable_swa_encoder_replay = false;
+
+  // 第二种 SWA 近似算法占位，不上 yaml；与 encoder replay 同时为 true 时两者都强制关闭。
+  bool enable_swa_approx_alt = false;
+
   // Whether enable intra batch prefix caching.
   bool enable_batch_shared = false;
 
@@ -401,9 +407,9 @@ struct AttnBackendConfig {
     FA3,       // FlashAttention 3
     VLLM_V26,  // vLLM FlashAttention 2.6+
     FA2_V26,   // FlashAttention 2.6+
-    FA2_V25,  // FlashAttention 2.5+
-    HPC,      // hpc-ops attention (SM90+; enabled by this switch alone, validated on qwen3_moe)
-    FA4,      // FlashAttention 4 (Python/JIT, flash_attn.cute; SM80+; use only when FA3/FA2 absent)
+    FA2_V25,   // FlashAttention 2.5+
+    HPC,       // hpc-ops attention (SM90+; enabled by this switch alone, validated on qwen3_moe)
+    FA4,       // FlashAttention 4 (Python/JIT, flash_attn.cute; SM80+; use only when FA3/FA2 absent)
   };
   FlashAttnImplChoice flash_attn_impl_choice = FlashAttnImplChoice::AUTO;
 };
@@ -539,6 +545,11 @@ struct RuntimeConfig {
   bool enable_speculative_decoding = false;
   std::string speculative_method;
 
+  // Single source of truth for the per-request state slot pool capacity.
+  size_t SlotPoolCapacity() const {
+    return static_cast<size_t>(max_batch_size) * (max_pp_batch_num > 0 ? max_pp_batch_num : 1);
+  }
+
   bool enable_async = false;
 
   // Executor 端 build-ahead + device 侧 token 替换总开关（配置意图）。
@@ -603,6 +614,9 @@ class ScheduleConfigParser {
   Status GetCacheManagerConfig(CacheManagerConfig &cache_manager_config);
 
   void SetCacheManagerConfig(CacheManagerConfig &cache_manager_config);
+
+  // 在 sliding_window_size 写回之后调用：缺 prefix / window / block，或两个近似开关同时开，则关掉 encoder replay。
+  void FinalizeSwaEncoderReplayConfig();
 
   Status GetRuntimeConfig(RuntimeConfig &runtime_config);
 

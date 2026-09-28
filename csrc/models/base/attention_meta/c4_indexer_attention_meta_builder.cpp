@@ -8,12 +8,14 @@
 
 namespace ksana_llm {
 
-static constexpr size_t kC4Ratio = 4;
+namespace {
+constexpr size_t kC4Ratio = C4IndexerSharedAttentionMeta::kC4Ratio;
+}  // namespace
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
 void PrepareFlashC4Indexer(C4IndexerAttentionMeta& indexer_meta, C4IndexerSharedAttentionMeta& indexer_shared,
-                            const FlashAttentionMeta& flash_meta, const AttentionBuilderConfig& config) {
+                           const FlashAttentionMeta& flash_meta, const AttentionBuilderConfig& config) {
   // Base path: prepares cu_seq_len_{start,end}, batch_indices, chunk data.
   PrepareFlashIndexer(indexer_meta, indexer_shared, flash_meta, config);
 
@@ -30,7 +32,7 @@ void PrepareFlashC4Indexer(C4IndexerAttentionMeta& indexer_meta, C4IndexerShared
 }
 
 void PreparePagedC4Indexer(C4IndexerAttentionMeta& indexer_meta, C4IndexerSharedAttentionMeta& indexer_shared,
-                            const PagedAttentionMeta& page_meta, const AttentionBuilderConfig& config) {
+                           const PagedAttentionMeta& page_meta, const AttentionBuilderConfig& config) {
   // Base path: prepares cu_seq_len_{start,end} (paged)
   PreparePagedIndexer(indexer_meta, indexer_shared, page_meta, config);
 

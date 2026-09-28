@@ -220,6 +220,7 @@ TEST_F(ExecutorInferRequestTest, ForwardDynamicFieldsRefreshEveryCall) {
 
   EXPECT_EQ(fr->infer_stage, InferStage::kContext);
   EXPECT_EQ(fr->kv_cached_token_num, 0);
+  EXPECT_EQ(fr->fa_cached_token_num, 0);
   EXPECT_FALSE(fr->kv_from_remote);
   EXPECT_EQ(fr->sampling_token_num, 2u);
   EXPECT_EQ(fr->logits_offset, 5u);
@@ -227,6 +228,7 @@ TEST_F(ExecutorInferRequestTest, ForwardDynamicFieldsRefreshEveryCall) {
   // Mutate the req like a scheduler patch would, then re-pull the cache.
   req->infer_stage = InferStage::kDecode;
   req->kv_cached_token_num = 5;
+  req->fa_cached_token_num = 256;
   req->kv_from_remote = true;
   req->sampling_token_num = 4;
   req->logits_offset = 11;
@@ -236,6 +238,7 @@ TEST_F(ExecutorInferRequestTest, ForwardDynamicFieldsRefreshEveryCall) {
   EXPECT_EQ(fr, fr2);
   EXPECT_EQ(fr2->infer_stage, InferStage::kDecode);
   EXPECT_EQ(fr2->kv_cached_token_num, 5);
+  EXPECT_EQ(fr2->fa_cached_token_num, 0);
   EXPECT_TRUE(fr2->kv_from_remote);
   EXPECT_EQ(fr2->sampling_token_num, 4u);
   EXPECT_EQ(fr2->logits_offset, 11u);

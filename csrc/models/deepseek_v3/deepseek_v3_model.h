@@ -65,7 +65,6 @@ class DeepSeekV3DecoderLayer {
   const bool enable_shared_expert_moe_dispatch_overlap_;
   const bool enable_shared_expert_moe_overlap_;
 
-  MlaBuffers& mla_buffers_;
   TensorBuffer* const moe_buffer_;
 
   std::vector<Tensor> distributed_device_buffer_;

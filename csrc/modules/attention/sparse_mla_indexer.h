@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "layers/base_layer.h"
+#include "layers/compressor_layer.h"
 #include "models/base/forwarding_context.h"
 #include "models/base/layer_creation_context.h"
 #include "modules/basic/linear.h"
@@ -29,18 +30,24 @@ class SparseMlaIndexer {
 
   // Forward pass
   // Inputs:
-  //   - x: hidden states [batch, seq_len, hidden_dim]
-  //   - qr: query lora output [batch, seq_len, q_lora_rank]
+  //   - x: hidden states [total_tokens, hidden_dim]
+  //   - qr: query lora output [total_tokens, q_lora_rank]
   //   - workspace: store intermediate results
   //   - context_use_dsa: whether to use DSA for context tokens,
   //                      if not, only need to store K into the KV cache of indexer
+  //   - latent: optional [total_tokens, head_dim]; when given it replaces x
+  //     as wk's input (the compressor's published latent on kv-source layers);
+  //     when null, wk consumes x instead
   // Outputs:
-  //   - topk_indices: top-k indices [batch, seq_len, n_heads, index_topk]
+  //   - topk_indices: top-k indices [total_tokens, topk_cols]
   Status Forward(const Tensor& x, const Tensor& qr, const Tensor& workspace, const bool context_use_dsa,
-                 Tensor& topk_indices, ForwardingContext& forwarding_context);
+                 Tensor& topk_indices, ForwardingContext& forwarding_context, const Tensor* latent = nullptr);
 
  private:
   const int layer_idx_;
+  // False on a pure index-source layer: skip wk and the K store, read
+  // the shared indexer cache. True everywhere else.
+  bool is_kv_source_ = true;
 
   // Model parameters (actively used)
   size_t n_heads_;            // number of index heads
@@ -65,6 +72,14 @@ class SparseMlaIndexer {
   // Flash and paged indexer layers
   std::unique_ptr<BaseLayer> flash_sparse_mla_indexer_layer_;
   std::unique_ptr<BaseLayer> paged_sparse_mla_indexer_layer_;
+
+  // This layer's V4.1 compress ratio (1 or 2); 0 when not V4.1.
+  uint32_t v41_compress_ratio_ = 0;
+  std::unique_ptr<CompressorLayer> compressor_layer_;
+
+  // Hierarchical top-k mode: 0 = off, 1 = source (publish the keep mask),
+  // 2 = consumer (restrict scores to the published candidate blocks).
+  int hierarchical_mode_ = 0;
 };
 
 }  // namespace ksana_llm

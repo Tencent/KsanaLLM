@@ -4,10 +4,13 @@
 
 #include "runtime/infer_request.h"
 
+#include <algorithm>
 #include <atomic>
 #include <limits>
 #include <sstream>
 #include <vector>
+
+#include "configure/environment.h"
 #include "profiler/timer.h"
 #include "runtime/infer_stage.h"
 #include "utils/memory_utils.h"
@@ -186,6 +189,28 @@ void InferRequest::SetKvCachedTokenNum(size_t num) {
   prefix_cache_len = num;
 }
 
+// 关开关时零开销返回。persist 全 0；仅第一次 prefill 把 fa_cached 写成 FA 命中 token 数。
+void InferRequest::ApplySwaEncoderReplayAfterAllocate(std::shared_ptr<CacheManagerInterface> cache_manager,
+                                                      size_t shared_block_num, bool is_first_prefill_step) {
+  // 关开关时零开销返回，调用方不必先读 CacheManagerConfig。
+  if (cache_manager == nullptr) {
+    return;
+  }
+  CacheManagerConfig cfg;
+  Singleton<Environment>::GetInstance()->GetCacheManagerConfig(cfg);
+  if (!cfg.enable_swa_encoder_replay) {
+    return;
+  }
+  // persist 与 FA cached_blocks 下标对齐；只按 SWA 块数会在 hit>0 时越界回落到现网入库。
+  const size_t persist_len = std::max(kv_cache_blocks.size(), swa_kv_cache_blocks.size());
+  swa_block_persist.assign(persist_len, 0);
+  cache_manager->SetSwaBlockPersist(req_id, swa_block_persist);
+  fa_cached_token_num = is_first_prefill_step ? shared_block_num * block_token_num : 0;
+  KLLM_LOG_DEBUG << "encoder replay after allocate req_id=" << req_id << " persist_len=" << persist_len
+                 << " persist_ones=0 fa_cached=" << fa_cached_token_num << " shared_blocks=" << shared_block_num
+                 << " fa_blocks=" << kv_cache_blocks.size() << " swa_blocks=" << swa_kv_cache_blocks.size();
+}
+
 void InferRequest::SetCacheHitStatus(size_t shared_token_num, bool is_first_prefill_step) {
   if (!return_cache_stat || infer_stage != InferStage::kContext || !is_first_prefill_step) {
     return;
@@ -245,6 +270,7 @@ void InferRequest::ResetPrefillingTokens() {
   infer_stage = InferStage::kContext;
   prefilling_tokens_ = output_tokens;
   kv_cached_token_num = 0;
+  fa_cached_token_num = 0;
   step = 0;
   suggested_draft_num = 0;
   prefix_cache_len = 0;
@@ -449,6 +475,11 @@ void InferRequest::LaunchPlanningTask(bool use_placeholder_for_last_token, size_
     KLLM_CHECK_WITH_INFO(inflight_count_ > 0, "Placeholder launch requires existing inflight" + ScheduleStateToStr());
   }
   assert(planning_task_.workload.GetTokenNum() > 0);
+
+  // 首步 kv_cached 仍为 0，保留 Allocate 写入的 FA write skip；后续 launch 必须清掉。
+  if (kv_cached_token_num > 0) {
+    fa_cached_token_num = 0;
+  }
 
   // 选取要写入的 inflight slot.
   ScheduleTask &new_inflight = inflight_tasks_[inflight_count_];

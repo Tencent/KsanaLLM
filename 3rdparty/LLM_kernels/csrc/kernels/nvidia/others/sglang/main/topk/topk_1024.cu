@@ -81,6 +81,9 @@ __device__ __forceinline__ uint32_t convert_to_uint32(float x) {
 
 __device__ __forceinline__ int32_t page_to_indices(const int32_t* __restrict__ page_table, uint32_t i,
                                                    uint32_t page_bits) {
+  if (page_table == nullptr) {
+    return static_cast<int32_t>(i);  // no page table: skip the transform
+  }
   const uint32_t mask = (1u << page_bits) - 1u;
   return (page_table[i >> page_bits] << page_bits) | (i & mask);
 }
@@ -285,7 +288,7 @@ __global__ void topk_1024_transform(const __grid_constant__ TopK1024Params param
   const int32_t end = row_ends[work_id];
   const uint32_t seq_len = (end > start) ? static_cast<uint32_t>(end - start) : 0u;
   const auto score_ptr = scores + work_id * score_stride + start;
-  const auto page_ptr = page_table + batch_id * page_table_stride;
+  const auto page_ptr = page_table != nullptr ? page_table + batch_id * page_table_stride : nullptr;
   const auto indices_ptr = page_indices + work_id * kTopK;
   const auto raw_indices_ptr = raw_indices != nullptr ? raw_indices + work_id * kTopK : nullptr;
 

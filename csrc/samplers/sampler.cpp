@@ -210,11 +210,17 @@ void Sampler::ApplyRepetitionPenalty(float* logits, std::vector<int>* input_toke
   std::fill(repetition_penalties_.begin(), repetition_penalties_.end(), 1.0f);
   // If a token has appeared before, repetition_penalty is applied.
   const int input_tokens_size = input_tokens->size();
-  repetition_penalties_[input_tokens->back()] = repetition_penalty;
+  // pad id 在词表外，不能当 repetition 数组下标。
+  auto penalize = [&](int token_id) {
+    if (token_id >= 0 && token_id < vocab_size) {
+      repetition_penalties_[token_id] = repetition_penalty;
+    }
+  };
+  penalize(input_tokens->back());
 
-  if (forwarding_tokens->size() > input_tokens_size) {
-    for (size_t i = input_tokens_size; i < forwarding_tokens->size(); ++i) {
-      repetition_penalties_[forwarding_tokens->at(i)] = repetition_penalty;
+  if (forwarding_tokens->size() > static_cast<size_t>(input_tokens_size)) {
+    for (size_t i = static_cast<size_t>(input_tokens_size); i < forwarding_tokens->size(); ++i) {
+      penalize(forwarding_tokens->at(i));
     }
   }
 
@@ -267,6 +273,9 @@ void Sampler::BanRepeatTokens(float* logits, const int ngram_size, const int cur
   if (repeat_ids.size() > 0) {
     std::fill(norepeat_ngrams_.begin(), norepeat_ngrams_.end(), 0.0f);
     for (size_t i = 0; i < repeat_ids.size(); ++i) {
+      if (repeat_ids[i] < 0 || repeat_ids[i] >= vocab_size) {
+        continue;
+      }
       norepeat_ngrams_[repeat_ids[i]] = -std::numeric_limits<float>::infinity();
     }
     MemcpyAsync(device_repetition_processor_, norepeat_ngrams_.data(), sizeof(float) * vocab_size,
@@ -593,6 +602,10 @@ size_t Sampler::CopyProbsOutput(std::vector<SamplingRequest>& sampling_reqs, Str
           // For any part that exceeds the input token size, directly take the value of the zeroth position.
           // 列（目标 token）恒用本请求 ground-truth：共享前缀在各请求间相同。
           size_t selected_token_id = (index + 1) < input_tokens.size() ? input_tokens[index + 1] : 0;
+          // 图像 pad 不是 logits 列号，越界读取会踩到别的请求。
+          if (selected_token_id >= static_cast<size_t>(vocab_size)) {
+            selected_token_id = 0;
+          }
           selected_probability_device_ptrs.push_back(sampling_reqs[i].logits_buf + request_logits_base_offset +
                                                      selected_token_id);
         }

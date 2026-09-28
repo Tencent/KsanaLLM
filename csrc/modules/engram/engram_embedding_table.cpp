@@ -1,0 +1,187 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "modules/engram/engram_embedding_table.h"
+
+#include <algorithm>
+#include <cstring>
+#include <future>
+
+#include "utils/logger.h"
+#include "utils/memory_utils.h"
+
+#ifdef ENABLE_CUDA
+#  include "layers/engram_gather.h"
+#endif
+
+namespace ksana_llm {
+namespace {
+
+// Below this many rows the thread pool overhead outweighs the copy itself.
+constexpr size_t kMinParallelRows = 64;
+
+}  // namespace
+
+EngramEmbeddingTable::~EngramEmbeddingTable() {
+  if (gather_threads_) {
+    gather_threads_->Stop();
+  }
+}
+
+Status EngramEmbeddingTable::Init(const Tensor& weight, const Tensor& scale, const EngramTableConfig& config,
+                                  std::shared_ptr<Context> context) {
+  if (weight.shape.size() != 2 || scale.shape.size() != 2) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "engram table expects 2-D weight and scale tensors");
+  }
+  if (weight.location != MemoryLocation::LOCATION_HOST || scale.location != MemoryLocation::LOCATION_HOST) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "engram table must be initialized from host tensors");
+  }
+  if (config.block_size <= 0) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "engram block_size must be positive");
+  }
+  const size_t tp = config.tensor_parallel_size > 0 ? static_cast<size_t>(config.tensor_parallel_size) : 1;
+  if (static_cast<size_t>(config.rank) >= tp) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "engram rank is outside the tensor parallel group");
+  }
+
+  on_device_ = config.embed_on_device;
+  rows_total_ = weight.shape[0];
+  head_dim_ = weight.shape[1];
+  scale_dim_ = scale.shape[1];
+  context_ = context;
+
+  if (head_dim_ == 0 || scale_dim_ == 0 || rows_total_ == 0) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "engram table has an empty dimension");
+  }
+  if (scale.shape[0] != rows_total_ || scale.shape[1] != head_dim_ / static_cast<size_t>(config.block_size)) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "engram scale shape does not match weight and block_size");
+  }
+
+  const size_t part = (rows_total_ + tp - 1) / tp;
+  row_offset_ = static_cast<size_t>(config.rank) * part;
+  rows_local_ = std::min(part, rows_total_ - row_offset_);
+
+  if (!on_device_) {
+    weight_host_ = weight.GetPtr<uint8_t>() + row_offset_ * head_dim_;
+    scale_host_ = scale.GetPtr<uint8_t>() + row_offset_ * scale_dim_;
+    gather_threads_ = std::make_unique<ThreadPool>(std::max(1, config.gather_thread_num));
+    gather_threads_->Start();
+    return Status();
+  }
+
+  if (context_ == nullptr) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "engram device table needs a context");
+  }
+  auto& stream = context_->device->GetMemoryManageStream();
+
+  // One extra row so the out-of-shard sentinel can be gathered like any other index.
+  weight_dev_ = Tensor(MemoryLocation::LOCATION_DEVICE, weight.dtype, {rows_local_ + 1, head_dim_});
+  scale_dev_ = Tensor(MemoryLocation::LOCATION_DEVICE, scale.dtype, {rows_local_ + 1, scale_dim_});
+  MemcpyAsync(weight_dev_.GetPtr<void>(), weight.GetPtr<uint8_t>() + row_offset_ * head_dim_, rows_local_ * head_dim_,
+              MEMCPY_HOST_TO_DEVICE, stream);
+  MemcpyAsync(scale_dev_.GetPtr<void>(), scale.GetPtr<uint8_t>() + row_offset_ * scale_dim_, rows_local_ * scale_dim_,
+              MEMCPY_HOST_TO_DEVICE, stream);
+  MemsetAsync(weight_dev_.GetPtr<uint8_t>() + rows_local_ * head_dim_, 0, head_dim_, stream);
+  MemsetAsync(scale_dev_.GetPtr<uint8_t>() + rows_local_ * scale_dim_, 0, scale_dim_, stream);
+  StreamSynchronize(stream);
+
+  KLLM_LOG_INFO << fmt::format("Engram table on device: rank {}/{}, rows {}..{} of {}", config.rank, tp, row_offset_,
+                               row_offset_ + rows_local_, rows_total_);
+  return Status();
+}
+
+void EngramEmbeddingTable::BuildLocalIndices(const int64_t* hash_ids, size_t count,
+                                             std::vector<int32_t>& local_indices) const {
+  local_indices.resize(count);
+  const int64_t begin = static_cast<int64_t>(row_offset_);
+  const int64_t end = begin + static_cast<int64_t>(rows_local_);
+  for (size_t i = 0; i < count; ++i) {
+    const int64_t id = hash_ids[i];
+    local_indices[i] = (id < begin || id >= end) ? static_cast<int32_t>(rows_local_) : static_cast<int32_t>(id - begin);
+  }
+}
+
+Status EngramEmbeddingTable::GatherWeight(const int32_t* local_indices, size_t count, void* out, Stream* stream) {
+  const uint8_t* table = on_device_ ? weight_dev_.GetPtr<uint8_t>() : weight_host_;
+  return GatherImpl(table, head_dim_, local_indices, count, out, stream);
+}
+
+Status EngramEmbeddingTable::GatherScale(const int32_t* local_indices, size_t count, void* out, Stream* stream) {
+  const uint8_t* table = on_device_ ? scale_dev_.GetPtr<uint8_t>() : scale_host_;
+  return GatherImpl(table, scale_dim_, local_indices, count, out, stream);
+}
+
+Status EngramEmbeddingTable::GatherImpl(const uint8_t* table, size_t row_bytes, const int32_t* local_indices,
+                                        size_t count, void* out, Stream* stream) {
+  if (table == nullptr) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "engram table is not initialized");
+  }
+  if (count == 0) {
+    return Status();
+  }
+  return on_device_ ? GatherDevice(table, row_bytes, local_indices, count, out, stream)
+                    : GatherHost(table, row_bytes, local_indices, count, out);
+}
+
+Status EngramEmbeddingTable::GatherHost(const uint8_t* table, size_t row_bytes, const int32_t* local_indices,
+                                        size_t count, void* out) {
+  auto copy_range = [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+      uint8_t* dst = static_cast<uint8_t*>(out) + i * row_bytes;
+      const int32_t index = local_indices[i];
+      if (index < 0 || static_cast<size_t>(index) >= rows_local_) {
+        std::memset(dst, 0, row_bytes);
+      } else {
+        std::memcpy(dst, table + static_cast<size_t>(index) * row_bytes, row_bytes);
+      }
+    }
+  };
+
+  const size_t thread_num = gather_threads_ ? gather_threads_->Size() : 1;
+  if (thread_num <= 1 || count < kMinParallelRows) {
+    copy_range(0, count);
+    return Status();
+  }
+
+  const size_t chunk = (count + thread_num - 1) / thread_num;
+  std::vector<std::future<void>> futures;
+  futures.reserve(thread_num);
+  for (size_t t = 0; t < thread_num; ++t) {
+    const size_t begin = t * chunk;
+    if (begin >= count) {
+      break;
+    }
+    futures.push_back(gather_threads_->Submit(copy_range, begin, std::min(count, begin + chunk)));
+  }
+  for (auto& future : futures) {
+    future.get();
+  }
+  return Status();
+}
+
+Status EngramEmbeddingTable::GatherDevice(const uint8_t* table, size_t row_bytes, const int32_t* local_indices,
+                                          size_t count, void* out, Stream* stream) {
+#ifdef ENABLE_CUDA
+  if (stream == nullptr) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "engram device gather needs a stream");
+  }
+  if (indices_dev_.GetPtr<void>() == nullptr || indices_dev_.shape[0] < count) {
+    indices_dev_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {count});
+  }
+  MemcpyAsync(indices_dev_.GetPtr<void>(), local_indices, count * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, *stream);
+  LaunchEngramGather(table, indices_dev_.GetPtr<int32_t>(), static_cast<int64_t>(count),
+                     static_cast<int64_t>(row_bytes), out, stream->Get());
+  return Status();
+#else
+  (void)table;
+  (void)row_bytes;
+  (void)local_indices;
+  (void)count;
+  (void)out;
+  (void)stream;
+  return Status(RetCode::RET_INVALID_ARGUMENT, "engram device gather requires a CUDA build");
+#endif
+}
+
+}  // namespace ksana_llm

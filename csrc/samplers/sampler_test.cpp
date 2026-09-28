@@ -130,7 +130,9 @@ class SamplerTest : public testing::Test {
   }
 
   void SetupNoRepeatInputs() {
-    vocab_size_ = 6;
+    // 用例会 push token 6，再检查 norepeat_ngrams[6]。BanRepeatTokens 会跳过
+    // id >= vocab_size（图像 pad 不在 logits 列里），所以词表必须盖住 6。
+    vocab_size_ = 7;
     ngram_size_ = 1;
     output_tokens_ = {1, 2, 3, 4, 5};
     ngram_logits_buf_cpu_.resize(vocab_size_, 0.0f);

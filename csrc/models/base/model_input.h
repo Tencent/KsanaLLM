@@ -3,6 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -20,6 +22,64 @@
 #include "utils/tensor.h"
 
 namespace ksana_llm {
+
+// 插件给出的多模态下标是整段请求上的绝对位置。本次 forward 只算 [win_begin, win_end)：
+// win_begin 是已缓存长度（prefix 命中或上一块 split fuse），win_end 是本块 forwarding_tokens 长度。
+// 与窗口不相交的段丢弃；相交时只保留窗口内那一截，dst_token 相对 win_begin。
+struct RefitTailSlice {
+  bool drop = true;
+  size_t dst_token = 0;
+  size_t src_token = 0;
+  size_t keep_tokens = 0;
+};
+
+inline RefitTailSlice ClipRefitToTail(int64_t abs_pos, size_t emb_tokens, size_t win_begin, size_t win_end) {
+  RefitTailSlice slice;
+  if (abs_pos < 0 || emb_tokens == 0 || win_end <= win_begin) {
+    return slice;
+  }
+  const size_t abs_start = static_cast<size_t>(abs_pos);
+  const size_t abs_end = abs_start + emb_tokens;
+  if (abs_end <= win_begin || abs_start >= win_end) {
+    return slice;
+  }
+  const size_t keep_begin = abs_start < win_begin ? win_begin : abs_start;
+  const size_t keep_end = abs_end < win_end ? abs_end : win_end;
+  slice.drop = false;
+  slice.src_token = keep_begin - abs_start;
+  slice.dst_token = keep_begin - win_begin;
+  slice.keep_tokens = keep_end - keep_begin;
+  return slice;
+}
+
+// 视觉请求首块（无缓存）只取本块 token 对应的 3 行/token mrope 位置，不拷整段。
+inline size_t FirstChunkMRopeElems(size_t tensor_elems, size_t chunk_tokens, size_t pos_factor) {
+  const size_t chunk_elems = chunk_tokens * pos_factor;
+  return tensor_elems < chunk_elems ? tensor_elems : chunk_elems;
+}
+
+// 与 python/ksana_plugin/mm_prefix_cache.py 的 MM_PAD_SHIFT_VALUE 一致。
+constexpr int kMmPrefixPadShift = 1 << 30;
+
+// prefix cache 写入的图像 pad 都落在 [2^30, 2^31) 。真实词表小于这个起点。
+inline bool IsMmPrefixPadId(int token_id) { return token_id >= kMmPrefixPadShift; }
+
+// 多模态 prefix cache 的 pad id 在词表外。embedding 查表前必须夹回词表内。
+// image_token_id >= 0 时，pad 夹回图像占位，供 V4.1 MoE 识别视觉 bias；其它越界仍夹到词表末位。
+// vocab_size==0 表示配置未就绪，不夹，避免把全部 id 收成 -1。
+inline int ClampEmbeddingTokenId(int token_id, uint32_t vocab_size, int image_token_id = -1) {
+  if (vocab_size == 0 || vocab_size > static_cast<uint32_t>(INT32_MAX)) {
+    return token_id;
+  }
+  if (static_cast<int64_t>(token_id) >= static_cast<int64_t>(vocab_size)) {
+    if (image_token_id >= 0 && IsMmPrefixPadId(token_id) &&
+        static_cast<int64_t>(image_token_id) < static_cast<int64_t>(vocab_size)) {
+      return image_token_id;
+    }
+    return static_cast<int>(vocab_size) - 1;
+  }
+  return token_id;
+}
 
 // Forward declaration for gather index builder injection
 class GatherIndexBuilderInterface;

@@ -22,13 +22,13 @@
 #include <vector>
 
 #include "configure/schedule_config_parser.h"
-#include "models/deepseek_v4/deepseek_v4_config.h"
 #include "executor/inflight_resource.h"
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta_builder.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta_creator.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "models/deepseek_v4/deepseek_v4_config.h"
 #include "pd_v2/public/pd_v2_connector.h"
 
 namespace ksana_llm {
@@ -270,10 +270,11 @@ TEST_F(DeepSeekV4AttentionMetaCreatorTest, WireInflightResourcesRegistersAllocat
   mgr.RegisterResource("compressor_slot", slot_res);
 
   DeepSeekV4SharedAttentionMeta meta;
-  // Allocate host-backed buffers: 2 slots x 8 bytes each.
-  meta.compressor.c128_state_buffer = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT8, {2, 8});
-  meta.compressor.c4_state_buffer = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT8, {2, 8});
-  meta.compressor.c4_indexer_state_buffer = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT8, {2, 8});
+  // Allocate host-backed buffers: 1 slot x 8 bytes each. First dim must match
+  // the compressor_slot resource capacity (max_batch_size=1 * max_pp_batch_num=1).
+  meta.compressor.c128_state_buffer = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT8, {1, 8});
+  meta.compressor.c4_state_buffer = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT8, {1, 8});
+  meta.compressor.c4_indexer_state_buffer = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT8, {1, 8});
 
   creator_->WireInflightResources(&mgr, &meta);
   EXPECT_EQ(conn.c128_registers, 1);

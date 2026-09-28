@@ -1,0 +1,74 @@
+skill_version: "0.4.1"
+status: draft
+complexity: XL
+work_type: feature
+subdomain: main
+cross_subdomains: []
+
+source:
+  type: conversation
+  id: ""
+  url: ""
+  workspace_id: ""
+  fetch_status: n/a
+  upload_status: n/a   # 本会话未提供 TAPD；若实际有单据，需改 type=tapd 并重命名需求目录
+
+tapd_sync:
+  last_synced: null
+  action: null
+  entry_type: null
+  entry_id: ""
+  workspace_id: ""
+  fields: []
+  artifact: null
+  skipped: user
+
+execution_env:
+  coding:
+    agent: "codebuddy"
+    last_active: "2026-09-18T21:05:00+08:00"
+  container:
+    agent: ""
+    last_run: null
+
+models:
+  review: opus
+
+handoff:
+  pending: false
+  manifest: 2-handoff-manifest.json
+  produced_at: null
+  produced_by_commit: null
+  consumed_at: null
+  consumed_by_commit: null
+
+verify_attempts: 0
+max_retries: 3
+
+artifacts:
+  clarification: {produced_at: "2026-09-18T21:05:00+08:00", stale: false, revision: 1, produced_by_env: coding}
+  context-snapshot: {produced_at: "2026-09-18T21:05:00+08:00", stale: false, revision: 1, produced_by_env: coding, updated_by_stages: [clarify]}
+  change-plan: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a}
+  coding-snapshot: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a}
+  verify-report:
+    compile: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    unit: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    integration: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: not_run}
+  reviews:
+    - {produced_at: "2026-09-18T21:05:00+08:00", stale: false, revision: 1, filename: "4-reviews/20260918-2105-go_only.md", mode: go_only, model: "deepseek-v4.1-flash-official (会话模型降级；meta.yaml.models.review: opus 在本环境不可用，经用户指示直接生成，同 shift-mhc / dsv41-flash 先例)"}
+
+knowledge_base_feedback:
+  status: not_started
+  proposal_count: 0
+  applied_at: null
+
+status_history:
+  - {status: draft, at: "2026-09-18T21:05:00+08:00", by: /ai-clarify, env: coding, reason: "会话口述需求（无 TAPD）：为 DeepSeek-V4.1 补齐 OpenAI-API 的 chat_template 与 tool parser 支持；以分支 support_dsv41_openai-api 的 commit e281482b + 126f6a0a 为素材回溯澄清，work_type=feature、子域 main（openaiapi 解析器与模板，不属 models/scheduler/cache/distributed 四类，按 modules.md 兜底走 main，同 dsv4 reasoning parser 先例）、complexity=XL 按影响面 ≥6 模块就高定档"}
+  - {status: draft, at: "2026-09-18T21:05:00+08:00", by: /ai-clarify, env: coding, reason: "Phase 5.5 完成：feature L1 Spec Check PASS（R-STRUCT-01..03 / R-QUAL-01..05 无 error）"}
+  - {status: draft, at: "2026-09-18T21:05:00+08:00", by: /ai-review, env: coding, reason: "Phase 0 进入：go_only 独立 opus 不可用，经用户指示由当前会话模型完成；无 2-coding-snapshot.md，评审范围降级为 648c64f2..126f6a0a 全量 diff"}
+  - {status: draft, at: "2026-09-18T21:05:00+08:00", by: /ai-review, env: coding, reason: "Phase 1-3 完成：核对 clarification §D/E/F 与 snapshot §D；L1+L2 PASS_WITH_WARNINGS；产出 4-reviews/20260918-2105-go_only.md，findings P0=0/P1=1/P2=3；go_only 不推进 status"}
+
+skipped_phases: []
+paused_from: null
+blocked_reason: null
+blocked_at: null

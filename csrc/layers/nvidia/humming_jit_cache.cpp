@@ -20,7 +20,7 @@ std::vector<const llm_kernels::nvidia::humming::KernelMeta*> GetHummingKernelCan
   return candidates;
 }
 
-const std::vector<llm_kernels::nvidia::humming::KernelMeta>* GetJitKernelTable() {
+const std::deque<llm_kernels::nvidia::humming::KernelMeta>* GetJitKernelTable() {
   auto& compiler = GetHummingFp4JitCompiler();
   if (!compiler) return nullptr;
   return &compiler->GetKernelTable();

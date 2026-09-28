@@ -224,6 +224,7 @@ inline void fused_gather_indexer_cache(void* k_fp8, void* k_scale, const void* c
                                                                        int32_t, int32_t, cudaStream_t)
 INSTANTIATE_STORE(__nv_bfloat16, int32_t, 1);
 INSTANTIATE_STORE(__nv_bfloat16, int32_t, 6);
+INSTANTIATE_STORE(__nv_bfloat16, int32_t, 7);
 INSTANTIATE_STORE(__nv_bfloat16, int32_t, 8);
 #undef INSTANTIATE_STORE
 

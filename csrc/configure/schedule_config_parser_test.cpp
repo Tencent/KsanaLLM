@@ -15,6 +15,7 @@
 #include "configure/yaml_reader.h"
 #include "gtest/gtest.h"
 #include "loguru.hpp"
+#include "models/base/model_input.h"
 #include "models/deepseek_v4/deepseek_v4_config.h"
 
 namespace ksana_llm {
@@ -176,8 +177,8 @@ class ScheduleConfigParserTest : public ::testing::Test {
   // Helper function to create a temporary YAML configuration file
   std::string CreateTempYamlConfig(bool enable_prefix_caching = false, size_t split_fuse_token_num = 0,
                                    bool use_flashinfer_for_decode = false, size_t max_chunked_kv_tokens = 0,
-                                   size_t max_step_tokens = 4096,
-                                   bool enable_blocked_multi_token_forwarding_kv = false) {
+                                   size_t max_step_tokens = 4096, bool enable_blocked_multi_token_forwarding_kv = false,
+                                   bool enable_swa_encoder_replay = false) {
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
     std::filesystem::path temp_file_path = temp_dir / filename;
@@ -208,6 +209,9 @@ class ScheduleConfigParserTest : public ::testing::Test {
     file << "    max_step_tokens: " << max_step_tokens << "\n";
     file << "    max_batch_size: 32\n";
     file << "    enable_auto_prefix_cache: " << (enable_prefix_caching ? "true" : "false") << "\n";
+    if (enable_swa_encoder_replay) {
+      file << "    enable_swa_encoder_replay: true\n";
+    }
     file << "    split_fuse_token_num: " << split_fuse_token_num << "\n";
     if (max_chunked_kv_tokens > 0) {
       file << "    max_chunked_kv_tokens: " << max_chunked_kv_tokens << "\n";
@@ -631,6 +635,223 @@ TEST_F(ScheduleConfigParserTest, VisualModelServesTextOnlyWhenPrefixCachingReque
   BatchSchedulerConfig batch_config;
   parser_->GetBatchSchedulerConfig(batch_config);
   EXPECT_EQ(batch_config.split_fuse_token_num, 256) << "SplitFuse should stay enabled (text-only serving)";
+}
+
+// 只开 prefix cache 时视觉模型保持 is_visual，不再被降成纯文本，也不再关掉 prefix cache。
+TEST_F(ScheduleConfigParserTest, VisualPrefixCacheKeepsVisual) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, /*split_fuse_token_num=*/0);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  auto model_config = LoadModelConfig(model_dir, true);
+  model_config->type = "qwen2_5_vl";
+  ASSERT_TRUE(model_config->is_visual);
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+  EXPECT_TRUE(model_config->is_visual);
+
+  CacheManagerConfig cache_config;
+  parser_->GetCacheManagerConfig(cache_config);
+  EXPECT_TRUE(cache_config.enable_prefix_caching);
+  EXPECT_FALSE(cache_config.enable_batch_shared);
+}
+
+// DeepSeek-V4.1 插件会改写图像占位，开 prefix cache 时不能降成纯文本。
+TEST_F(ScheduleConfigParserTest, DeepseekV41PrefixCacheKeepsVisual) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, /*split_fuse_token_num=*/0);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  auto model_config = LoadModelConfig(model_dir, true);
+  model_config->type = "deepseek_v41";
+  ASSERT_TRUE(model_config->is_visual);
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+  EXPECT_TRUE(model_config->is_visual);
+
+  CacheManagerConfig cache_config;
+  parser_->GetCacheManagerConfig(cache_config);
+  EXPECT_TRUE(cache_config.enable_prefix_caching);
+}
+
+// 未改写图像占位的视觉模型开 prefix cache 时仍降成纯文本，避免不同图共享 KV。
+TEST_F(ScheduleConfigParserTest, UnwiredVisualPrefixCacheDemotesToTextOnly) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, /*split_fuse_token_num=*/0);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  auto model_config = LoadModelConfig(model_dir, true);
+  model_config->type = "internvl_chat";
+  ASSERT_TRUE(model_config->is_visual);
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+  EXPECT_FALSE(model_config->is_visual);
+
+  CacheManagerConfig cache_config;
+  parser_->GetCacheManagerConfig(cache_config);
+  EXPECT_TRUE(cache_config.enable_prefix_caching);
+}
+
+// 会改写并按块裁 refit 的视觉模型可以同时开 split fuse 与 prefix cache。
+TEST_F(ScheduleConfigParserTest, RewritingVisualModelKeepsSplitFuse) {
+  for (const char *model_type : {"qwen2_5_vl", "deepseek_v41"}) {
+    std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, /*split_fuse_token_num=*/256);
+    ASSERT_FALSE(yaml_path.empty());
+
+    YamlReader yaml_reader;
+    ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+    std::string model_dir =
+        yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+    auto model_config = LoadModelConfig(model_dir, true);
+    model_config->type = model_type;
+
+    Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
+    EXPECT_TRUE(status.OK()) << status.GetMessage();
+    EXPECT_TRUE(model_config->is_visual) << model_type;
+
+    BatchSchedulerConfig batch_config;
+    parser_->GetBatchSchedulerConfig(batch_config);
+    EXPECT_EQ(batch_config.split_fuse_token_num, 256u) << model_type;
+
+    CacheManagerConfig cache_config;
+    parser_->GetCacheManagerConfig(cache_config);
+    EXPECT_TRUE(cache_config.enable_prefix_caching) << model_type;
+  }
+}
+
+// 会改写的视觉模型开 batch shared 时仍降成纯文本。
+TEST_F(ScheduleConfigParserTest, RewritingVisualBatchSharedStillTextOnly) {
+  std::string yaml_path = CreateBatchSharedYamlConfig(/*enable_batch_shared=*/true, /*min_flexible_cache_num=*/0,
+                                                      /*split_fuse_token_num=*/0, /*enable_prefix_caching=*/false);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  auto model_config = LoadModelConfig(model_dir, true);
+  model_config->type = "qwen2_5_vl";
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+  EXPECT_FALSE(model_config->is_visual);
+
+  CacheManagerConfig cache_config;
+  parser_->GetCacheManagerConfig(cache_config);
+  EXPECT_TRUE(cache_config.enable_batch_shared);
+}
+
+// 未改写的视觉模型开 split fuse 仍降成纯文本，split fuse 本身保留。
+TEST_F(ScheduleConfigParserTest, VisualSplitFuseStillTextOnly) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/false, /*split_fuse_token_num=*/256);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  auto model_config = LoadModelConfig(model_dir, true);
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+  EXPECT_FALSE(model_config->is_visual);
+
+  BatchSchedulerConfig batch_config;
+  parser_->GetBatchSchedulerConfig(batch_config);
+  EXPECT_EQ(batch_config.split_fuse_token_num, 256u);
+
+  CacheManagerConfig cache_config;
+  parser_->GetCacheManagerConfig(cache_config);
+  EXPECT_FALSE(cache_config.enable_prefix_caching);
+}
+
+// intra-batch prefix cache 与视觉仍互斥：降成纯文本，batch shared 本身保留。
+TEST_F(ScheduleConfigParserTest, VisualBatchSharedStillTextOnly) {
+  std::string yaml_path = CreateBatchSharedYamlConfig(/*enable_batch_shared=*/true, /*min_flexible_cache_num=*/0,
+                                                      /*split_fuse_token_num=*/0, /*enable_prefix_caching=*/false);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  auto model_config = LoadModelConfig(model_dir, true);
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+  EXPECT_FALSE(model_config->is_visual);
+
+  CacheManagerConfig cache_config;
+  parser_->GetCacheManagerConfig(cache_config);
+  EXPECT_TRUE(cache_config.enable_batch_shared);
+  EXPECT_FALSE(cache_config.enable_prefix_caching);
+}
+
+TEST(ClipRefitToTailTest, DropsCachedSpanAndShiftsTail) {
+  const RefitTailSlice covered = ClipRefitToTail(180, 4, 176, 200);
+  EXPECT_FALSE(covered.drop);
+  EXPECT_EQ(covered.dst_token, 4u);
+  EXPECT_EQ(covered.src_token, 0u);
+  EXPECT_EQ(covered.keep_tokens, 4u);
+
+  const RefitTailSlice cached = ClipRefitToTail(10, 4, 176, 200);
+  EXPECT_TRUE(cached.drop);
+
+  const RefitTailSlice partial = ClipRefitToTail(170, 16, 176, 200);
+  EXPECT_FALSE(partial.drop);
+  EXPECT_EQ(partial.src_token, 6u);
+  EXPECT_EQ(partial.dst_token, 0u);
+  EXPECT_EQ(partial.keep_tokens, 10u);
+}
+
+TEST(ClipRefitToTailTest, ClipsToSplitFuseWindowEnd) {
+  // span [100,140) 被块 [80,112) 切开：只保留块内 12 个 token，写在块内第 20 位。
+  const RefitTailSlice head = ClipRefitToTail(100, 40, 80, 112);
+  EXPECT_FALSE(head.drop);
+  EXPECT_EQ(head.src_token, 0u);
+  EXPECT_EQ(head.dst_token, 20u);
+  EXPECT_EQ(head.keep_tokens, 12u);
+
+  // 下一块 [112,144)：接着写剩下的 28 个，源偏移 12，写在块首。
+  const RefitTailSlice tail = ClipRefitToTail(100, 40, 112, 144);
+  EXPECT_FALSE(tail.drop);
+  EXPECT_EQ(tail.src_token, 12u);
+  EXPECT_EQ(tail.dst_token, 0u);
+  EXPECT_EQ(tail.keep_tokens, 28u);
+
+  EXPECT_TRUE(ClipRefitToTail(0, 40, 80, 112).drop);
+  EXPECT_TRUE(ClipRefitToTail(200, 8, 80, 112).drop);
+  EXPECT_TRUE(ClipRefitToTail(112, 8, 80, 112).drop);
+  EXPECT_TRUE(ClipRefitToTail(100, 8, 112, 112).drop);
+}
+
+TEST(FirstChunkMRopeElemsTest, TakesOnlyFirstChunkPositions) {
+  EXPECT_EQ(FirstChunkMRopeElems(300, 64, 3), 192u);
+  EXPECT_EQ(FirstChunkMRopeElems(300, 100, 3), 300u);
+  EXPECT_EQ(FirstChunkMRopeElems(300, 200, 3), 300u);
+}
+
+TEST(ClampEmbeddingTokenIdTest, ClampsOutOfVocabAndLeavesForwardingIdsToCaller) {
+  EXPECT_EQ(ClampEmbeddingTokenId(3, 100), 3);
+  EXPECT_EQ(ClampEmbeddingTokenId(100, 100), 99);
+  EXPECT_EQ(ClampEmbeddingTokenId(1000000, 151936), 151935);
+  EXPECT_EQ(ClampEmbeddingTokenId(1000000, 0), 1000000);
+  // V4.1 的 pad 夹回 image_token_id；低于起点的越界 id 仍夹到词表末位。
+  EXPECT_EQ(ClampEmbeddingTokenId(kMmPrefixPadShift + 7, 129280, 129264), 129264);
+  EXPECT_EQ(ClampEmbeddingTokenId(1000000, 151936, 129264), 151935);
+  EXPECT_EQ(ClampEmbeddingTokenId(kMmPrefixPadShift + 7, 129280, -1), 129279);
 }
 
 // Test: enable_intra_batch_prefix_cache (BatchShared) 与 min_flexible_cache_num 冲突时，以 BatchShared
@@ -2427,6 +2648,24 @@ TEST_F(ScheduleConfigParserTest, ExplicitPpBatchNumOverridesAutomaticDerivation)
   EXPECT_EQ(runtime_config.max_pp_batch_num, 2u);
 }
 
+// SlotPoolCapacity is the single formula backing CompressorSlotResource and
+// every GPU state buffer indexed by its slot ids: max_batch_size *
+// max(max_pp_batch_num, 1). max_pp_batch_num == 0 (hand-built configs) must
+// degrade to a factor of 1 instead of zeroing the pool.
+TEST(RuntimeConfigSlotPoolCapacityTest, FormulaAndZeroPpBatchNumFallback) {
+  RuntimeConfig rc;
+  rc.max_batch_size = 8;
+
+  rc.max_pp_batch_num = 1;
+  EXPECT_EQ(rc.SlotPoolCapacity(), 8u);
+
+  rc.max_pp_batch_num = 4;
+  EXPECT_EQ(rc.SlotPoolCapacity(), 32u);
+
+  rc.max_pp_batch_num = 0;
+  EXPECT_EQ(rc.SlotPoolCapacity(), 8u);
+}
+
 // --- PdV2RuntimeConfig tests ---
 //
 // Build a yaml fixture with backend=v2 + EVENT_DRIVEN scheduler (the latter
@@ -2980,6 +3219,62 @@ TEST_F(ScheduleConfigParserTest, GlobalContextCombinesMtpAndEagle3Steps) {
   EXPECT_EQ(global_context.GetDraftStepNum(), 5u);
 }
 
+TEST_F(ScheduleConfigParserTest, SwaEncoderReplayAndApproxAltBothForcedOff) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, 0, false, 0, 4096, false,
+                                               /*enable_swa_encoder_replay=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->dsv4_attn = &model_config->dsv4_attn_config;
+  model_config->dsv4_attn_config.sliding_window = 128;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  ASSERT_TRUE(cache_config.enable_swa_encoder_replay);
+  cache_config.enable_swa_approx_alt = true;
+  parser_->SetCacheManagerConfig(cache_config);
+  parser_->FinalizeSwaEncoderReplayConfig();
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_FALSE(cache_config.enable_swa_encoder_replay);
+  EXPECT_FALSE(cache_config.enable_swa_approx_alt);
+}
+
+TEST_F(ScheduleConfigParserTest, SwaEncoderReplayForcedOffWhenPrefixDisabled) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/false, 0, false, 0, 4096, false,
+                                               /*enable_swa_encoder_replay=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->dsv4_attn = &model_config->dsv4_attn_config;
+  model_config->dsv4_attn_config.sliding_window = 128;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_FALSE(cache_config.enable_swa_encoder_replay);
+}
+
+TEST_F(ScheduleConfigParserTest, SwaEncoderReplayForcedOffWhenSlidingWindowZero) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, 0, false, 0, 4096, false,
+                                               /*enable_swa_encoder_replay=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->dsv4_attn = nullptr;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_FALSE(cache_config.enable_swa_encoder_replay);
+}
 // ── GDN prefix cache: split_fuse_token_num 必须是 block_token_num (GDN 下钉成 64) 的整数倍 ──
 // 校验在 UpdateModelConfig 里（linear_attn_snapshot_enabled = linear-attn 模型 && prefix cache 开 才算出来），
 // 故 ParseScheduleConfig 通过后还要看 UpdateModelConfig 是否抛。

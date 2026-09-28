@@ -142,14 +142,23 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
       base_cfg_->moe->routed_expert_hidden_size > 0 ? base_cfg_->moe->routed_expert_hidden_size : hidden_size;
   size_t moe_inter_size_per_rank = static_cast<size_t>(
       DivRoundUp(base_cfg_->moe->moe_inter_size, runtime_config_.parallel_basic_config.moe_tensor_para_size));
-  size_t expert_num_per_node =
-      base_cfg_->moe->num_experts / (runtime_config_.parallel_basic_config.expert_parallel_size *
-                                     runtime_config_.parallel_basic_config.expert_world_size);
   // Expert count check
   size_t up_gate_experts_num = base_weight->GetModelWeights(weight_names[0]).shape[0];
   size_t down_experts_num = base_weight->GetModelWeights(weight_names[1]).shape[0];
   KLLM_CHECK_WITH_INFO(up_gate_experts_num == down_experts_num,
                        fmt::format("up_gate experts {} != down_experts {}", up_gate_experts_num, down_experts_num));
+  // Taken from the loaded weight rather than re-derived from the config, so a V4.1 DSpark stage (128
+  // experts) never gets the backbone's 384-wide gate; the warning below only reports a disagreement.
+  const size_t global_expert_para_size = runtime_config_.parallel_basic_config.expert_parallel_size *
+                                         runtime_config_.parallel_basic_config.expert_world_size;
+  const size_t layer_expert_num = base_cfg_->NumRoutedExpertsForLayer(layer_idx);
+  size_t expert_num_per_node = DivRoundUp(layer_expert_num, global_expert_para_size);
+  if (up_gate_experts_num != expert_num_per_node) {
+    KLLM_LOG_ERROR << fmt::format(
+        "moe layer {}: weight holds {} experts per rank but the config implies {} (layer routes over {} "
+        "experts, global expert parallel size {}); using the loaded value",
+        layer_idx, up_gate_experts_num, expert_num_per_node, layer_expert_num, global_expert_para_size);
+  }
   // Parse enable_moe_int4
   bool enable_moe_int4 = false;
   if (quant_cfg->method == QUANT_GPTQ && quant_cfg->bits == 4) {
@@ -227,7 +236,7 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
   moe_params.expert_num_per_node = expert_num_per_node;
   moe_params.expert_hidden_size = moe_hidden_size;
   moe_params.expert_inter_size = moe_inter_size_per_rank;
-  moe_params.expert_topk = base_cfg_->moe->experts_topk;
+  moe_params.expert_topk = base_cfg_->NumExpertsPerTokForLayer(layer_idx);
   moe_params.tp_size = runtime_config_.parallel_basic_config.tensor_parallel_size;
   moe_params.use_vllm_moe = use_vllm_moe;
   moe_params.num_expert_group = base_cfg_->moe->num_expert_group;

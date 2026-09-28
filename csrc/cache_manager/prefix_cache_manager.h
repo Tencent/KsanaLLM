@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
 #include <unordered_set>
 
 #include "cache_manager/base_cache_manager.h"
@@ -69,6 +70,9 @@ struct PrefixCachedRequest {
 
   // Used to update filled cached block, increased only if one block is full.
   size_t shared_block_num = 0;
+
+  // 与 FA cached_blocks 按下标对齐；长度由调度取 max(FA,SWA)。空向量：现网全入库，encoder replay 不入库。
+  std::vector<uint8_t> swa_block_persist;
 
   // The cached blocks associated with this request, not include root node.
   // Contain all blocks even when request is waiting, or blocks that haved been swapped.
@@ -167,7 +171,7 @@ class PrefixCacheManager : public CacheManagerInterface,
   // shared_block_num: number of FA blocks matched (= last_fa_valid_idx, which equals last_swa_valid_idx when aligned).
   //                   When SWA is disabled this is simply the full FA-matched count.
   // unique_block_num: remaining FA blocks needed beyond shared_block_num to cover check_token_num.
-  // shared_token_num: shared_block_num * block_token_num.
+  // shared_token_num: 现网等于 shared_block_num * block_token_num；encoder replay 为 skip。
   Status GetRequestPrefixBlockNumber(int64_t req_id, const std::vector<int>& input_token_ids, size_t check_token_num,
                                      size_t& shared_block_num, size_t& unique_block_num,
                                      size_t& shared_token_num) override;
@@ -209,6 +213,9 @@ class PrefixCacheManager : public CacheManagerInterface,
   // See CacheManagerInterface::DropUnbackedSwaBlocks for the full contract.
   Status DropUnbackedSwaBlocks(int64_t req_id, size_t keep_start_block_idx, std::vector<int>& swa_req_block_ids,
                                std::vector<size_t>& swa_block_idx_offsets) override;
+
+  // 覆盖 PrefixCachedRequest::swa_block_persist；找不到 req 则忽略。
+  void SetSwaBlockPersist(int64_t req_id, const std::vector<uint8_t>& persist) override;
 
   // Park / release SWA blocks sliding out of the window while a global cache put is in flight.
   // See CacheManagerInterface for why this is required.

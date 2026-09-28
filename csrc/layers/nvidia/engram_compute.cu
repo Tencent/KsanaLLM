@@ -1,0 +1,122 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "layers/engram_compute.h"
+
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+
+namespace ksana_llm {
+namespace {
+
+constexpr int kDequantThreads = 256;
+
+// One warp per (token, hc copy): the reduction is over the hidden dim only, so a warp-wide
+// shuffle is enough and no block-level synchronization is needed.
+constexpr int kGateThreads = 256;
+
+// Host code cannot name `warpSize` (a device built-in variable), so the launch arithmetic uses
+// the literal width while the kernels themselves keep using warpSize.
+constexpr int kWarpSize = 32;
+
+__global__ void EngramDequantKernel(const __nv_fp8_e4m3* __restrict__ data, const uint8_t* __restrict__ scale,
+                                    __nv_bfloat16* __restrict__ out, int64_t element_num, int block_size) {
+  const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= element_num) {
+    return;
+  }
+  const float factor = exp2f(static_cast<float>(scale[index / block_size]) - 127.0f);
+  out[index] = __float2bfloat16(static_cast<float>(data[index]) * factor);
+}
+
+__global__ void EngramGateKernel(const __nv_bfloat16* __restrict__ hidden, const __nv_bfloat16* __restrict__ kv,
+                                 const __nv_bfloat16* __restrict__ q_weight, const __nv_bfloat16* __restrict__ k_weight,
+                                 __nv_bfloat16* __restrict__ out, int total_pairs, int hc_mult, int hidden_dim,
+                                 float eps, const int32_t* __restrict__ input_ids, int32_t image_token_id) {
+  const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
+  const int lane = threadIdx.x & (warpSize - 1);
+  if (warp_id >= total_pairs) {
+    return;
+  }
+
+  const int token = warp_id / hc_mult;
+  const int copy = warp_id % hc_mult;
+  const size_t kv_row = static_cast<size_t>(hc_mult + 1) * hidden_dim;
+  const __nv_bfloat16* key = kv + static_cast<size_t>(token) * kv_row + copy * hidden_dim;
+  const __nv_bfloat16* value = kv + static_cast<size_t>(token) * kv_row + hc_mult * hidden_dim;
+  const __nv_bfloat16* h_in = hidden + (static_cast<size_t>(token) * hc_mult + copy) * hidden_dim;
+  __nv_bfloat16* h_out = out + (static_cast<size_t>(token) * hc_mult + copy) * hidden_dim;
+  const __nv_bfloat16* w_q = q_weight + copy * hidden_dim;
+  const __nv_bfloat16* w_k = k_weight + copy * hidden_dim;
+
+  if (input_ids != nullptr && input_ids[token] == image_token_id) {
+    for (int i = lane; i < hidden_dim; i += warpSize) {
+      h_out[i] = h_in[i];
+    }
+    return;
+  }
+
+  float sum_h2 = 0.0f;
+  float sum_key2 = 0.0f;
+  float dot = 0.0f;
+  for (int i = lane; i < hidden_dim; i += warpSize) {
+    const float h = __bfloat162float(h_in[i]);
+    const float key_value = __bfloat162float(key[i]);
+    const float weight = __bfloat162float(w_q[i]) * __bfloat162float(w_k[i]);
+    sum_h2 += h * h;
+    sum_key2 += key_value * key_value;
+    dot += h * weight * key_value;
+  }
+  for (int offset = warpSize / 2; offset > 0; offset >>= 1) {
+    sum_h2 += __shfl_down_sync(0xffffffffu, sum_h2, offset);
+    sum_key2 += __shfl_down_sync(0xffffffffu, sum_key2, offset);
+    dot += __shfl_down_sync(0xffffffffu, dot, offset);
+  }
+
+  float gate = 0.0f;
+  if (lane == 0) {
+    const float rstd = rsqrtf(sum_h2 / hidden_dim + eps) * rsqrtf(sum_key2 / hidden_dim + eps);
+    const float score = dot * rstd * rsqrtf(static_cast<float>(hidden_dim));
+    // Signed sqrt before the sigmoid, matching the training-time kernel.
+    const float magnitude = copysignf(sqrtf(fmaxf(fabsf(score), 1e-6f)), score);
+    gate = 1.0f / (1.0f + __expf(-magnitude));
+  }
+  gate = __shfl_sync(0xffffffffu, gate, 0);
+
+  for (int i = lane; i < hidden_dim; i += warpSize) {
+    h_out[i] = __float2bfloat16(__bfloat162float(h_in[i]) + gate * __bfloat162float(value[i]));
+  }
+}
+
+}  // namespace
+
+void LaunchEngramDequant(const void* fp8_data, const void* e8m0_scale, void* bf16_out, int64_t element_num,
+                         int block_size, void* stream) {
+  if (element_num <= 0 || block_size <= 0) {
+    return;
+  }
+  const int blocks = static_cast<int>((element_num + kDequantThreads - 1) / kDequantThreads);
+  auto cuda_stream = static_cast<cudaStream_t>(stream);
+  EngramDequantKernel<<<blocks, kDequantThreads, 0, cuda_stream>>>(
+      static_cast<const __nv_fp8_e4m3*>(fp8_data), static_cast<const uint8_t*>(e8m0_scale),
+      static_cast<__nv_bfloat16*>(bf16_out), element_num, block_size);
+}
+
+void LaunchEngramGate(const void* residual, const void* kv, const void* q_weight, const void* k_weight, void* out,
+                      int token_num, int hc_mult, int hidden_dim, float eps, void* stream, const int32_t* input_ids,
+                      int32_t image_token_id) {
+  const int total_pairs = token_num * hc_mult;
+  if (total_pairs <= 0 || hidden_dim <= 0) {
+    return;
+  }
+  auto cuda_stream = static_cast<cudaStream_t>(stream);
+  // One warp handles one (token, hc copy) pair, so a block of kGateThreads covers 8 pairs.
+  const int blocks = (total_pairs * kWarpSize + kGateThreads - 1) / kGateThreads;
+  EngramGateKernel<<<blocks, kGateThreads, 0, cuda_stream>>>(
+      static_cast<const __nv_bfloat16*>(residual), static_cast<const __nv_bfloat16*>(kv),
+      static_cast<const __nv_bfloat16*>(q_weight), static_cast<const __nv_bfloat16*>(k_weight),
+      static_cast<__nv_bfloat16*>(out), total_pairs, hc_mult, hidden_dim, eps, input_ids, image_token_id);
+}
+
+}  // namespace ksana_llm

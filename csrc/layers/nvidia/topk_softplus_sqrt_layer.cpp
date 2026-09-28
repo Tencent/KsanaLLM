@@ -88,6 +88,7 @@ Status TopKSoftplusSqrtLayer::Forward(const Tensor* router_logits, Tensor* topk_
   const void* input_ids = nullptr;
   const void* tid2eid = nullptr;
   const float* bias = nullptr;
+  const float* bias_vl = nullptr;
   if (params_.use_hash) {
     KLLM_CHECK_WITH_INFO(aux1 != nullptr && aux2 != nullptr,
                          "TopKSoftplusSqrtLayer: use_hash requires aux1 (input_ids) and aux2 (tid2eid)");
@@ -96,11 +97,21 @@ Status TopKSoftplusSqrtLayer::Forward(const Tensor* router_logits, Tensor* topk_
   } else if (params_.use_correction_bias) {
     KLLM_CHECK_WITH_INFO(aux1 != nullptr, "TopKSoftplusSqrtLayer: use_correction_bias requires aux1");
     bias = aux1->GetPtr<float>();
+    if (exec_ctx.vl_correction_bias != nullptr) {
+      KLLM_CHECK_WITH_INFO(aux2 != nullptr, "TopKSoftplusSqrtLayer: VL routing requires input_ids");
+      KLLM_CHECK_WITH_INFO(aux2->dtype == TYPE_INT32 && aux2->shape[0] == num_tokens,
+                           "TopKSoftplusSqrtLayer: VL input_ids must be int32 and token-aligned");
+      KLLM_CHECK_WITH_INFO(exec_ctx.image_token_id >= 0, "TopKSoftplusSqrtLayer: invalid image_token_id");
+      input_ids = aux2->GetPtr<void>();
+      bias_vl = exec_ctx.vl_correction_bias->GetPtr<float>();
+    }
   }
 
   const bool use_sglang_path =
       (backend_ == SqrtSoftplusBackend::kSglang) || (backend_ == SqrtSoftplusBackend::kHybrid && params_.use_hash);
   if (use_sglang_path) {
+    KLLM_CHECK_WITH_INFO(bias_vl == nullptr,
+                         "DeepSeek-V4.1 VL routing is not supported by the sglang gate backend");
     KLLM_CHECK_WITH_INFO(
         router_logits->dtype == TYPE_FP32 || router_logits->dtype == TYPE_BF16,
         fmt::format("sglang backend requires fp32 or bf16 router_logits, got dtype={}", router_logits->dtype));
@@ -117,9 +128,9 @@ Status TopKSoftplusSqrtLayer::Forward(const Tensor* router_logits, Tensor* topk_
     llm_kernels::nvidia::InvokeTopkSoftplusSqrt(
         router_logits->GetPtr<void>(), topk_weights->GetPtr<void>(), topk_ids->GetPtr<void>(), token_expert_indices,
         static_cast<int>(num_tokens), static_cast<int>(params_.num_experts), static_cast<int>(params_.topk),
-        params_.renormalize, static_cast<double>(params_.routed_scaling_factor), bias, input_ids, tid2eid,
-        DataTypeToScalarTypeMap.at(router_logits->dtype), DataTypeToScalarTypeMap.at(params_.topk_ids_dtype),
-        context_->device->GetPrimaryComputeStream().Get());
+        params_.renormalize, static_cast<double>(params_.routed_scaling_factor), bias, bias_vl, input_ids, tid2eid,
+        exec_ctx.image_token_id, DataTypeToScalarTypeMap.at(router_logits->dtype),
+        DataTypeToScalarTypeMap.at(params_.topk_ids_dtype), context_->device->GetPrimaryComputeStream().Get());
   }
   return Status();
 }

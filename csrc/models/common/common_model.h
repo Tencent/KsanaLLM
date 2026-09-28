@@ -243,6 +243,22 @@ class CommonModel : public BaseModel, public ModelDelegate {
     return nullptr;
   }
 
+  // Squeezes the Hyper-Connections residual stream from [t, hc, d] to [t, d] right
+  // before the final norm / lm_head, using `workspace_tensors[0]` as scratch when it
+  // runs in place. Called from LmHead() after the optional early assemble.
+  // The default implementation is the original learned hc_head fold: nextn_final_mhc_
+  // for speculative run modes (MTP/DSpark), otherwise final_mhc_. Models whose
+  // checkpoint has no hc_head weights override this instead of duplicating LmHead().
+  virtual void FoldHiddenBeforeLmHead(std::vector<Tensor>& input_tensors, std::vector<Tensor>& workspace_tensors,
+                                      const RunMode run_mode) {
+    if (run_mode != RunMode::kMain && nextn_final_mhc_) {
+      // Use spec-specific hc_head for non-main run modes (MTP/DSpark).
+      nextn_final_mhc_->FinalForward(input_tensors, input_tensors, &workspace_tensors[0]);
+    } else if (final_mhc_) {
+      final_mhc_->FinalForward(input_tensors, input_tensors, &workspace_tensors[0]);
+    }
+  }
+
   // emb_output is the embedding output tensor, owned by the caller (residual_buffer, or the
   // batch-shared scratch buffer that LookupEmbedding gathers into residual_buffer afterwards).
   Status EmbedTokensUseCpu(Tensor& embedding_weight, std::vector<ForwardRequest>& forward_reqs,

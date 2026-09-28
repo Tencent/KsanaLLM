@@ -16,20 +16,16 @@ namespace ksana_llm {
 Glm5NextDecoderLayer::Glm5NextDecoderLayer(int layer_idx, LayerCreationContext& creation_context,
                                            ModelCreationConfig& model_creation_config, MhcBuffers& mhc_buffers,
                                            MlaBuffers& mla_buffers, TensorBuffer* moe_buffer)
-    : layer_idx_(layer_idx),
-      rank_(creation_context.rank),
-      mhc_buffers_(mhc_buffers),
-      mla_buffers_(mla_buffers),
-      moe_buffer_(moe_buffer) {
+    : layer_idx_(layer_idx), rank_(creation_context.rank), moe_buffer_(moe_buffer) {
   MoeScaleNormMode moe_scale_norm_mode = MoeScaleNormMode::RE_NORM;
 
   const auto& layer_info = model_creation_config.attn_config.layer_info;
   const std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
 
   if (layer_idx < static_cast<int>(layer_info.base_cfg->num_layer)) {
-    pre_attention_mhc_ = std::make_unique<Mhc>(layer_prefix + ".hc_attn", creation_context, mhc_buffers_,
+    pre_attention_mhc_ = std::make_unique<Mhc>(layer_prefix + ".hc_attn", creation_context, mhc_buffers,
                                                layer_prefix + ".input_layernorm.weight");
-    post_attention_mhc_ = std::make_unique<Mhc>(layer_prefix + ".hc_ffn", creation_context, mhc_buffers_,
+    post_attention_mhc_ = std::make_unique<Mhc>(layer_prefix + ".hc_ffn", creation_context, mhc_buffers,
                                                 layer_prefix + ".post_attention_layernorm.weight");
   } else {
     // NextN uses ordinary RMSNorm and residual addition instead of mHC.
@@ -66,7 +62,7 @@ Glm5NextDecoderLayer::Glm5NextDecoderLayer(int layer_idx, LayerCreationContext& 
     kda_ = std::make_unique<KimiDeltaAttention>(layer_idx, creation_context, model_creation_config);
   } else {
     mla_ = std::make_unique<MultiHeadLatentAttention>(layer_idx, /*is_neox*/ false, creation_context,
-                                                      model_creation_config, mla_buffers_);
+                                                      model_creation_config, mla_buffers);
   }
 
   tp_comm_ = std::make_shared<TpCommunicator>();

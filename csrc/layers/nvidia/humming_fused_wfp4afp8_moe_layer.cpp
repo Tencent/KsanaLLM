@@ -859,7 +859,7 @@ template <typename T>
 Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const Tensor* gating_output,
                                               const Tensor* w1, const Tensor* w2, const Tensor* eplb_map,
                                               Tensor* output, Tensor* workspace, const Tensor* e_score_bias,
-                                              const Tensor* input_ids) {
+                                              const Tensor* input_ids, const LayerExecContext& exec_ctx) {
   // Lazy creation of profiling CUDA events (created once, reused across forwards)
   bool do_profile = (perf_stats_ != nullptr);
   if (do_profile) {
@@ -911,8 +911,8 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
     cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
     RecordEvent(Evt::GateStart, stream);
   }
-  STATUS_CHECK_RETURN(
-      ExecuteTopkSoftplusSqrt<T>(hidden_states, gating_output, eplb_map, workspace, e_score_bias, input_ids));
+  STATUS_CHECK_RETURN(ExecuteTopkSoftplusSqrt<T>(hidden_states, gating_output, eplb_map, workspace, e_score_bias,
+                                                 input_ids, exec_ctx));
   if (do_profile) {
     cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
     RecordEvent(Evt::GateEnd, stream);
@@ -1248,7 +1248,8 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
 template <typename T>
 Status HummingFusedWfp4Afp8MoeLayer::ExecuteTopkSoftplusSqrt(const Tensor* hidden_states, const Tensor* gating_output,
                                                              const Tensor* eplb_map, Tensor* workspace,
-                                                             const Tensor* e_score_bias, const Tensor* input_ids) {
+                                                             const Tensor* e_score_bias, const Tensor* input_ids,
+                                                             const LayerExecContext& exec_ctx) {
   const size_t num_tokens = hidden_states->shape[0];
 
   // aux1: input_ids (hash) or correction_bias; aux2: tid2eid (hash only).
@@ -1261,14 +1262,17 @@ Status HummingFusedWfp4Afp8MoeLayer::ExecuteTopkSoftplusSqrt(const Tensor* hidde
     aux2_ptr = e_score_bias;  // tid2eid
   } else if (params_.use_e_score_correction_bias) {
     aux1_ptr = e_score_bias;  // correction_bias
+    if (exec_ctx.vl_correction_bias != nullptr) {
+      aux2_ptr = input_ids;  // token ids used to select text/VL bias per row
+    }
   }
 
   Tensor topk_weights_tensor(gating_output->location, TYPE_FP32, {num_tokens, static_cast<size_t>(params_.expert_topk)},
                              ws_.gating.topk_weights);
   Tensor topk_ids_tensor(gating_output->location, TYPE_INT32, {num_tokens, static_cast<size_t>(params_.expert_topk)},
                          ws_.gating.topk_ids);
-  Status status =
-      topk_softplus_sqrt_layer_->Forward(gating_output, &topk_weights_tensor, &topk_ids_tensor, aux1_ptr, aux2_ptr);
+  Status status = topk_softplus_sqrt_layer_->Forward(gating_output, &topk_weights_tensor, &topk_ids_tensor, aux1_ptr,
+                                                      aux2_ptr, exec_ctx);
   if (!status.OK()) {
     KLLM_LOG_ERROR << "HummingFusedWfp4Afp8MoeLayer::ExecuteTopkSoftplusSqrt ERROR: forward failed";
     return status;
@@ -1323,7 +1327,7 @@ Status HummingFusedWfp4Afp8MoeLayer::Forward(const Tensor* hidden_states, const 
                                              Tensor* workspace, const Tensor* e_score_bias, const Tensor* input_ids,
                                              const LayerExecContext& exec_ctx) {
   DISPATCH_BY_3_DTYPE(inter_data_type_, ForwardT, hidden_states, gating_output, w1, w2, eplb_map, output, workspace,
-                      e_score_bias, input_ids);
+                      e_score_bias, input_ids, exec_ctx);
 }
 
 }  // namespace ksana_llm

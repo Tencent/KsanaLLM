@@ -8,6 +8,7 @@
 #  include <fmt/ranges.h>
 
 #  include "kernels/nvidia/kernel_wrapper.h"
+#  include "kernels/nvidia/triton_wrapper.h"
 #  include "profiler/timer.h"
 #  include "utils/singleton.h"
 #  include "utils/utils.h"
@@ -32,6 +33,16 @@ Status BlockwiseMatMulLayer::Init(const std::vector<std::any>& parameters, const
   KLLM_CHECK_WITH_INFO(max_m_ % kAlignSize_ == 0,
                        fmt::format("max_m {} is not aligned to {}, please set it to a multiple of {}", max_m_,
                                    kAlignSize_, kAlignSize_));
+
+  // The DeepGEMM/Cutlass/Bridge paths all consume scales at a fixed 128 granularity.
+  // Route non-128 blocks to the triton w8a8 kernel, whose group size is a runtime parameter.
+  if (block_size_ != 128) {
+    KLLM_CHECK_WITH_INFO(inter_data_type_ == DataType::TYPE_BF16 || inter_data_type_ == DataType::TYPE_FP16,
+                         fmt::format("BlockwiseMatMulLayer: block size {} is only supported on the triton path, "
+                                     "which requires a bf16/fp16 compute type (got {})",
+                                     block_size_, GetTypeString(inter_data_type_)));
+    SetGemmType(BlockwiseMatMulLayer::Fp8GemmType::Triton);
+  }
 
   // currently, DeepGEMM only support bfloat16, and its kernels are compiled only for SM90/90a with
   // CUDA >= 12.8 (ENABLE_DEEPGEMM=1, see gemm/deepgemm/CMakeLists.txt). On any other build
@@ -73,6 +84,9 @@ size_t BlockwiseMatMulLayer::GetCachedCutlassBufferSize() {
 }
 
 Status BlockwiseMatMulLayer::Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) {
+  if (gemm_type_ == BlockwiseMatMulLayer::Fp8GemmType::Triton) {
+    return Status();  // the triton path needs no per-shape kernel search
+  }
   if (!deepgemm_enabled_) {
     SetGemmType(BlockwiseMatMulLayer::Fp8GemmType::Cutlass);
     return Status();
@@ -277,7 +291,9 @@ size_t BlockwiseMatMulLayer::GetWorkspaceSizeT() {
   size_t input_size = max_m_ * k_ * GetTypeSize(TYPE_FP8_E4M3);
   size_t scale_size = max_m_ * DivRoundUp(k_, block_size_) * GetTypeSize(TYPE_FP32);
   input_buffer_size_ = input_size + scale_size;
-  cutlass_gemm_workspace_size_ = GetCachedCutlassBufferSize<T>();
+  if (gemm_type_ != BlockwiseMatMulLayer::Fp8GemmType::Triton) {
+    cutlass_gemm_workspace_size_ = GetCachedCutlassBufferSize<T>();
+  }
   size_t deepgemm_workspace_size = 0;
   workspace_size_ = input_size + scale_size + std::max(cutlass_gemm_workspace_size_, deepgemm_workspace_size);
   KLLM_LOG_DEBUG << fmt::format("Rank[{}] Request {} for BlockwiseMatMulLayer", rank_, workspace_size_);
@@ -312,6 +328,12 @@ Status BlockwiseMatMulLayer::ForwardT(const Tensor& input, const Tensor& weight,
   void* out = output.GetPtr<void>();
 
   switch (gemm_type) {
+    case BlockwiseMatMulLayer::Fp8GemmType::Triton:
+      Singleton<TritonWrapper>::GetInstance()->InvokeW8a8BlockFp8Matmul<T>(
+          a_q, b, out, a_s, b_s, static_cast<int>(m), static_cast<int>(n_), static_cast<int>(k_),
+          static_cast<int>(cur_m), static_cast<int>(n_ / weight.weight_scales->shape[0]),
+          static_cast<int>(block_size_), compute_stream);
+      break;
     case BlockwiseMatMulLayer::Fp8GemmType::DeepGemmSwapAB:
       trtllm_deepgemm_wrapper_->GemmSwapAB(a_q, a_s, b, b_s, out, cur_m, n_, k_, compute_stream);
       break;

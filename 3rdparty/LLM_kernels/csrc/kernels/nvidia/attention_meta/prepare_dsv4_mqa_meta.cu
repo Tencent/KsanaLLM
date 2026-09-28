@@ -169,10 +169,12 @@ __global__ void PrepareDsv4MqaMetaKernel(
     const bool fill_topk_with_stride, const bool noncausal) {
   extern __shared__ int32_t row_template[];
 
-  if (blockIdx.z == 0) {
+  // c128_block_indices == nullptr selects SWA-only mode: the grid is
+  // launched with z == 1 and every block runs the SWA path.
+  if (blockIdx.z == 0 && c128_block_indices != nullptr) {
     RunC128Path(cu_extend_lens, cu_prefix_lens, block_table, block_token_num_bits, block_table_stride,
                 c128_block_indices, c128_topk_lengths, c128_block_indices_stride, fill_topk_with_stride, row_template);
-  } else {
+  } else if (blockIdx.z == 1 || c128_block_indices == nullptr) {
     if (noncausal) {
       RunSwaNonCausalPath(cu_extend_lens, raw_out_loc, swa_prefix_tail_block_indices, swa_block_indices, swa_size);
     } else {
@@ -205,16 +207,23 @@ void InvokePrepareDsv4MqaMeta(const int32_t* cu_extend_lens, const int32_t* cu_p
     return;
   }
 
+  const bool run_c128 = (c128_block_indices != nullptr);
+  assert((run_c128 || c128_topk_lengths == nullptr) &&
+         "c128_topk_lengths must be null when c128_block_indices is null");
+
   const int block_token_num_bits = Log2IfPow2(block_token_num);
-  assert(block_token_num_bits >= kC128RatioBits && "block_token_num must be a power of two and >= kC128Ratio (128)");
-  assert((c128_block_indices_stride & 3) == 0 && "c128_block_indices_stride must be a multiple of 4");
+  assert(block_token_num_bits > 0 && "block_token_num must be a power of two");
+  if (run_c128) {
+    assert(block_token_num_bits >= kC128RatioBits && "block_token_num must be a power of two and >= kC128Ratio (128)");
+    assert((c128_block_indices_stride & 3) == 0 && "c128_block_indices_stride must be a multiple of 4");
+  }
   // Causal path requires swa_size = kThreadsX; non-causal loops over columns.
   assert(swa_size > 0 && (noncausal || swa_size == kThreadsX) && "causal swa_size must be kThreadsX (128)");
 
   const int y_tiles = (max_extend_len + kTokensPerBlock - 1) / kTokensPerBlock;
-  dim3 grid(batch_size, y_tiles, 2);
+  dim3 grid(batch_size, y_tiles, run_c128 ? 2 : 1);
   dim3 block(kThreadsX, kTokensPerBlock);
-  const size_t smem_bytes = static_cast<size_t>(c128_block_indices_stride) * sizeof(int32_t);
+  const size_t smem_bytes = run_c128 ? static_cast<size_t>(c128_block_indices_stride) * sizeof(int32_t) : 0;
   PrepareDsv4MqaMetaKernel<<<grid, block, smem_bytes, stream>>>(
       cu_extend_lens, cu_prefix_lens, block_table, raw_out_loc, swa_prefix_tail_block_indices, block_token_num_bits,
       block_table_stride, swa_block_indices, c128_block_indices, c128_topk_lengths, swa_size, c128_block_indices_stride,

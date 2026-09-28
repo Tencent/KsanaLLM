@@ -83,6 +83,8 @@ class DeepSeekV41ConfigParserTest : public testing::Test {
             {"kv_source_layer_ids", {2, 8, 14, 20}},
             {"index_source_layer_ids", {2, 8, 14, 20, 24, 28, 32, 36}},
             {"candidate_source_layer_id", 20},
+            {"candidate_topk_blocks", 2048},
+            {"candidate_block_size", 8},
             {"index_n_heads", 32},
             {"index_head_dim", 128},
             {"index_topk", 512},
@@ -158,6 +160,9 @@ TEST_F(DeepSeekV41ConfigParserTest, FlattensNestedTextConfigAndTopLevelKeys) {
   ASSERT_EQ(cfg->end_ids.size(), 1u);
   EXPECT_EQ(cfg->end_ids[0], 1u);
   EXPECT_EQ(cfg->pad_id, 2u);
+  EXPECT_EQ(cfg->image_token_id, 129264);
+  EXPECT_TRUE(cfg->vision_enabled);
+  EXPECT_EQ(cfg->mm_prefix_image_token_id, 129264);
 
   // model_type is normalized to the checkpoint's model_type (not text_config's)
   EXPECT_EQ(cfg->type, "deepseek_v41");
@@ -180,7 +185,8 @@ TEST_F(DeepSeekV41ConfigParserTest, FlattensNestedTextConfigAndTopLevelKeys) {
   EXPECT_EQ(cfg->num_nextn_predict_layers, 3u);
 }
 
-// Two V4 defaults must be overridden: no hash layers and the correction bias is live.
+// Three V4 defaults must be overridden: no hash layers, the correction bias is live,
+// and no qk_norm.
 TEST_F(DeepSeekV41ConfigParserTest, OverridesV4HashLayerAndCorrectionBiasDefaults) {
   auto cfg = ParseConfig(CreateVlConfig());
   ASSERT_NE(cfg, nullptr);
@@ -188,6 +194,7 @@ TEST_F(DeepSeekV41ConfigParserTest, OverridesV4HashLayerAndCorrectionBiasDefault
   EXPECT_EQ(cfg->num_hash_layers, 0u);
   ASSERT_NE(cfg->moe, nullptr);
   EXPECT_TRUE(cfg->moe_config.use_e_score_correction_bias);
+  EXPECT_FALSE(cfg->use_qk_norm);
 }
 
 // `kv_lora_rank > 0` is what keeps `dsv4_attn` bound in ConvertModelConfigToLayerCreateInfo now
@@ -223,6 +230,33 @@ TEST_F(DeepSeekV41ConfigParserTest, DsparkExpertCountDefaultsToBackboneWhenAbsen
   EXPECT_EQ(cfg->dspark_config.RoutedExperts(cfg->moe_config.num_experts), 384u);
 }
 
+// `dspark_num_experts_per_tok` is normalized at parse time the same way as the expert count: an
+// absent key means the DSpark stages keep the backbone topk.
+TEST_F(DeepSeekV41ConfigParserTest, DsparkExpertsPerTokDefaultsToBackboneWhenAbsent) {
+  nlohmann::json config = CreateVlConfig();
+  config["text_config"].erase("dspark_num_experts_per_tok");
+
+  auto cfg = ParseConfig(config);
+  ASSERT_NE(cfg, nullptr);
+  ASSERT_NE(cfg->moe, nullptr);
+  EXPECT_EQ(cfg->moe_config.experts_topk, 6u);
+  EXPECT_EQ(cfg->dspark_config.dspark_num_experts_per_tok, 6u);
+  EXPECT_EQ(cfg->dspark_config.ExpertsPerTok(cfg->moe_config.experts_topk), 6u);
+}
+
+// The per-layer topk resolution used by the MoE layer factory: backbone layers keep the backbone
+// topk, the DSpark stages (absolute layer index >= num_layer) route to their own smaller topk.
+TEST_F(DeepSeekV41ConfigParserTest, NumExpertsPerTokForLayerSplitsBackboneAndDsparkStages) {
+  auto cfg = ParseConfig(CreateVlConfig());
+  ASSERT_NE(cfg, nullptr);
+  ASSERT_NE(cfg->moe, nullptr);
+
+  EXPECT_EQ(cfg->NumExpertsPerTokForLayer(0), 6u);
+  EXPECT_EQ(cfg->NumExpertsPerTokForLayer(39), 6u);
+  EXPECT_EQ(cfg->NumExpertsPerTokForLayer(40), 3u);
+  EXPECT_EQ(cfg->NumExpertsPerTokForLayer(42), 3u);
+}
+
 // The V4 sub-configs must all be bound, otherwise the shared V4 loading path silently misbehaves.
 TEST_F(DeepSeekV41ConfigParserTest, BindsV4SubConfigs) {
   auto cfg = ParseConfig(CreateVlConfig());
@@ -255,44 +289,94 @@ TEST_F(DeepSeekV41ConfigParserTest, BindsV4SubConfigs) {
 
   ASSERT_NE(cfg->mhc, nullptr);
   EXPECT_EQ(cfg->mhc->hc_mult, 4u);
+  EXPECT_TRUE(cfg->mhc->hc_use_shift);
 }
 
-// The source-layer lists place decoder SWA bounded replay's boundary. They are V4.1 only and
-// cannot be derived from compress_ratios: layers 2..39 all carry a non-zero ratio, while only
-// {2, 8, 14, 20} are real KV sources, so the parser has to read them.
+// The source-layer lists place the V4.1 CSA2 attention's per-layer roles. They are V4.1 only
+// and cannot be derived from compress_ratios: layers 2..39 all carry a non-zero ratio, while
+// only {2, 8, 14, 20} are real KV sources, so the parser has to read them.
 TEST_F(DeepSeekV41ConfigParserTest, ParsesSourceLayerConfig) {
   auto cfg = ParseConfig(CreateVlConfig());
   ASSERT_NE(cfg, nullptr);
 
-  const Dsv4AttnConfig& attn = cfg->dsv4_attn_config;
-  EXPECT_TRUE(attn.HasSourceLayerConfig());
-  EXPECT_EQ(attn.kv_source_layer_ids, (std::vector<uint32_t>{2, 8, 14, 20}));
-  EXPECT_EQ(attn.index_source_layer_ids, (std::vector<uint32_t>{2, 8, 14, 20, 24, 28, 32, 36}));
-  EXPECT_EQ(attn.candidate_source_layer_id, 20u);
+  const Dsv41AttnConfig& attn = cfg->dsv41_attn_config;
+  EXPECT_EQ(attn.kv_source_layer_ids.size(), 4u);
+  for (const uint32_t layer_id : {2u, 8u, 14u, 20u}) {
+    EXPECT_TRUE(attn.IsKvSourceLayer(layer_id));
+  }
+  EXPECT_FALSE(attn.IsKvSourceLayer(21u));
 
-  // The late layers start right after the last KV source layer.
-  EXPECT_EQ(attn.LateLayerStart(), 21u);
+  EXPECT_EQ(attn.index_source_layer_ids.size(), 8u);
+  for (const uint32_t layer_id : {2u, 8u, 14u, 20u, 24u, 28u, 32u, 36u}) {
+    EXPECT_TRUE(attn.IsIndexSourceLayer(layer_id));
+  }
+  EXPECT_FALSE(attn.IsIndexSourceLayer(21u));
+
+  EXPECT_EQ(attn.candidate_source_layer_id, 20);
+  EXPECT_TRUE(attn.IsCandidateSourceLayer(20u));
+  EXPECT_TRUE(attn.UsesCandidates(21u));
+
+  EXPECT_EQ(attn.candidate_topk_blocks, 2048u);
+  EXPECT_EQ(attn.candidate_block_size, 8u);
+  EXPECT_TRUE(attn.IsHierarchicalIndexerEnabled());
+
+  // The dsv41_attn pointer is bound so the CSA2 paths activate for this config.
+  EXPECT_EQ(cfg->dsv41_attn, &cfg->dsv41_attn_config);
 
   // Confirms the comment above: compress_ratios is non-zero well past layer 20.
-  ASSERT_EQ(attn.compress_ratios.size(), 43u);
-  EXPECT_EQ(attn.compress_ratios[21], 1u);
+  ASSERT_EQ(cfg->dsv4_attn_config.compress_ratios.size(), 43u);
+  EXPECT_EQ(cfg->dsv4_attn_config.compress_ratios[21], 1u);
 }
 
-// Without the lists the boundary stays 0, i.e. bounded replay is unavailable and the runtime
-// flag must be rejected rather than silently ignored.
-TEST_F(DeepSeekV41ConfigParserTest, SourceLayerConfigAbsentDisablesBoundedReplay) {
+// The candidate source layer feeds both the KV and the indexer scores for the layers above it,
+// so it must appear in both source-layer lists; a config that omits it from either must fail.
+TEST_F(DeepSeekV41ConfigParserTest, CandidateLayerMustBeKvAndIndexSource) {
   nlohmann::json config = CreateVlConfig();
-  config["text_config"].erase("kv_source_layer_ids");
-  config["text_config"].erase("index_source_layer_ids");
-  config["text_config"].erase("candidate_source_layer_id");
+  config["text_config"]["kv_source_layer_ids"] = {2, 8, 14};
+  EXPECT_THROW(ParseConfig(config), std::runtime_error);
 
+  config = CreateVlConfig();
+  config["text_config"]["index_source_layer_ids"] = {2, 8, 14, 24, 28, 32, 36};
+  EXPECT_THROW(ParseConfig(config), std::runtime_error);
+}
+
+// The candidate source layer must keep its KV uncompressed: compress_ratios[id] exactly 1. A
+// layer with a different ratio (layer 2 compresses by 2), or an id outside compress_ratios,
+// must fail fast.
+TEST_F(DeepSeekV41ConfigParserTest, CandidateSourceLayerMustHaveCompressRatioOne) {
+  nlohmann::json config = CreateVlConfig();
+  config["text_config"]["candidate_source_layer_id"] = 2;
+  EXPECT_THROW(ParseConfig(config), std::runtime_error);
+
+  config = CreateVlConfig();
+  config["text_config"]["candidate_source_layer_id"] = 100;
+  config["text_config"]["kv_source_layer_ids"] = {2, 8, 14, 20, 100};
+  config["text_config"]["index_source_layer_ids"] = {2, 8, 14, 20, 24, 28, 32, 36, 100};
+  EXPECT_THROW(ParseConfig(config), std::runtime_error);
+}
+
+// With the hierarchical indexer enabled, the candidate selection geometry is pinned to 2048
+// top-k blocks of 8 tokens; anything else must fail fast.
+TEST_F(DeepSeekV41ConfigParserTest, CandidateGeometryPinnedWhenEnabled) {
+  nlohmann::json config = CreateVlConfig();
+  config["text_config"]["candidate_topk_blocks"] = 1024;
+  EXPECT_THROW(ParseConfig(config), std::runtime_error);
+
+  config = CreateVlConfig();
+  config["text_config"]["candidate_block_size"] = 16;
+  EXPECT_THROW(ParseConfig(config), std::runtime_error);
+}
+
+// All candidate validations are scoped to the hierarchical indexer being enabled: an id of -1
+// disables them entirely.
+TEST_F(DeepSeekV41ConfigParserTest, CandidateValidationsSkippedWhenDisabled) {
+  nlohmann::json config = CreateVlConfig();
+  config["text_config"]["candidate_source_layer_id"] = -1;
+  config["text_config"]["candidate_topk_blocks"] = 0;
+  config["text_config"]["candidate_block_size"] = 0;
   auto cfg = ParseConfig(config);
   ASSERT_NE(cfg, nullptr);
-  EXPECT_FALSE(cfg->dsv4_attn_config.HasSourceLayerConfig());
-  EXPECT_TRUE(cfg->dsv4_attn_config.kv_source_layer_ids.empty());
-  EXPECT_TRUE(cfg->dsv4_attn_config.index_source_layer_ids.empty());
-  EXPECT_EQ(cfg->dsv4_attn_config.candidate_source_layer_id, 0u);
-  EXPECT_EQ(cfg->dsv4_attn_config.LateLayerStart(), 0u);
+  EXPECT_FALSE(cfg->dsv41_attn_config.IsHierarchicalIndexerEnabled());
 }
 
 // Engram is the only other config section V4.1 adds.
@@ -361,6 +445,8 @@ TEST_F(DeepSeekV41ConfigParserTest, AcceptsAlreadyFlatConfig) {
   EXPECT_EQ(cfg->type, "deepseek_v41");
   EXPECT_EQ(cfg->quant_config.expert_dtype, "fp4");
   EXPECT_TRUE(cfg->engram_config.Enabled());
+  EXPECT_FALSE(cfg->vision_enabled);
+  EXPECT_EQ(cfg->mm_prefix_image_token_id, -1);
 }
 
 // The parser must be reachable through the registered architecture.

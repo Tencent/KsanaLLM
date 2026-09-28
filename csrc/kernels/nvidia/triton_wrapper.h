@@ -50,8 +50,8 @@ class TritonWrapper {
   // ints are not bound to allow_pdl.
   void InvokeTritonKernel(const std::string& kernel_base_name, void* args[],
                           const std::unordered_map<std::string, std::string>& map, size_t grid_x, size_t grid_y,
-                          size_t grid_z, cudaStream_t stream, bool allow_pdl = true, int block_x = -1,
-                          int block_y = -1, int block_z = -1);
+                          size_t grid_z, cudaStream_t stream, bool allow_pdl = true, int block_x = -1, int block_y = -1,
+                          int block_z = -1);
 
   // The directory chosen by InitKernelsDir() (or overridden by SetKernelsDir()).
   // Exposed primarily so the directory-resolution priority can be unit tested.
@@ -63,8 +63,17 @@ class TritonWrapper {
                             int max_num_tokens_padded, int numel, int a_stride0, int a_stride1, int b_stride0,
                             int b_stride2, int b_stride1, int c_stride1, int c_stride2, int a_scale_stride0,
                             int a_scale_stride1, int b_scale_stride0, int b_scale_stride2, int b_scale_stride1,
-                            int block_shape0, int block_shape1, bool mul_routed_weight, int topk, bool use_fp8_w8a8,
+                            int block_shape0, int block_shape1, bool mul_routed_weight, int top_k, bool use_fp8_w8a8,
                             bool use_int8_w8a16, std::unordered_map<std::string, int> config, cudaStream_t stream);
+
+  // W8A8 block-fp8 gemm with a runtime scale group size.
+  // a: fp8 [stride_as_k, k] row-major; a_scale: fp32 column-major [ceil(k/group_k), stride_as_k]
+  //    as written by InvokePerTokenGroupQuantFp8E4m3 (scale(t, g) at [g*stride_as_k + t]);
+  // b: fp8 [n, k] row-major; b_scale: fp32 [ceil(n/group_n), ceil(k/group_k)] row-major;
+  // c: T [m, n] row-major.
+  template <typename T>
+  void InvokeW8a8BlockFp8Matmul(void* a, void* b, void* c, void* a_scale, void* b_scale, int m, int n, int k,
+                                int stride_as_k, int group_n, int group_k, cudaStream_t stream);
 
   /**
    * @brief 执行融合的MoE GPTQ AWQ内核计算
@@ -157,11 +166,18 @@ class TritonWrapper {
                            void* output_norm_weight, void* output, int num_tokens, int hidden_size, int num_blocks,
                            bool write_block, cudaStream_t stream);
 
+  void InvokeCandidateBlockScoresKernel(void* logits, const int32_t* seq_lens, void* masked_logits, void* block_scores,
+                                        int rows, int width, int logits_stride, int group, cudaStream_t stream);
+
+  void InvokeCandidateFlagsKernel(const int32_t* candidates, uint8_t* flags, int rows, int topk_blocks, int num_blocks,
+                                  int candidates_stride, int width, int group, cudaStream_t stream);
+
+  void InvokeCandidateMaskKernel(void* logits, const int32_t* ends, const uint8_t* flags, int rows, int width,
+                                 int logits_stride, int num_blocks, int group, cudaStream_t stream);
+
   template <typename T>
-  void InvokeHummingMoeFusedMulSum(const void* input, const float* topk_weights,
-                                    const void* topk_ids, void* output,
-                                    int num_tokens, int topk, int hidden_size,
-                                    bool is_ep, cudaStream_t stream);
+  void InvokeHummingMoeFusedMulSum(const void* input, const float* topk_weights, const void* topk_ids, void* output,
+                                   int num_tokens, int topk, int hidden_size, bool is_ep, cudaStream_t stream);
 
  private:
   std::optional<std::string> ConstructKernelName(const std::string& kernel_base_name,
