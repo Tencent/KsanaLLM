@@ -1,0 +1,45 @@
+skill_version: "0.4.1"
+status: reviewing
+complexity: M
+work_type: bugfix
+subdomain: main
+cross_subdomains: []
+
+source:
+  type: conversation
+  id: null
+  url: null
+  workspace_id: null
+  fetch_status: n/a
+  upload_status: skipped
+
+tapd_sync:
+  last_synced: null
+  action: null
+  entry_type: stories
+  entry_id: null
+  workspace_id: null
+  fields: []
+  artifact: null
+  skipped: user
+
+execution_env:
+  coding:
+    agent: "claude-code"
+    last_active: "2026-09-25T13:10:40+08:00"
+  container:
+    agent: "claude-code"
+    last_run: "2026-09-25T13:10:40+08:00"
+
+models:
+  review: opus
+
+handoff:
+  pending: false
+  manifest: 2-handoff-manifest.json
+  produced_at: "2026-09-25T13:10:40+08:00"
+  produced_by_commit: "19e02ed4"
+  consumed_at: "2026-09-25T13:10:40+08:00"
+  consumed_by_commit: "19e02ed4"
+
+verify_attempts: 1

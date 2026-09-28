@@ -27,12 +27,6 @@ import triton.language as tl
 import triton.language.extra.libdevice as tldevice  # noqa: F401  (re-exported)
 
 import torch
-from packaging.version import Version
-
-# 锁 Triton [3.2, 3.6)：新版本 value-1 特化剥签名槽，C++ 侧 ABI 错位
-_triton_version = Version(triton.__version__)
-assert (3, 2) <= _triton_version.release[:2] < (3, 6), \
-    f"GDN cubins require Triton [3.2, 3.6), got {triton.__version__}"
 
 
 # ---------------------------------------------------------------------------

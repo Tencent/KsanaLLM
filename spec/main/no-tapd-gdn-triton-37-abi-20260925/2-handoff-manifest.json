@@ -1,0 +1,16 @@
+{
+  "spec_dir": "spec/main/no-tapd-gdn-triton-37-abi-20260925/",
+  "produced_by_commit": "19e02ed4",
+  "produced_at": "2026-09-25T13:10:40+08:00",
+  "unit_test_targets": [
+    "gdn_kernel_launch_test",
+    "qwen3_5_test",
+    "qwen3_5_moe_test",
+    "qwen3_5_config_parser_test",
+    "qwen3_5_moe_config_parser_test"
+  ],
+  "integration_test_requested": true,
+  "retry_count": 0,
+  "max_retries": 3,
+  "prior_failure_summary": null
+}
