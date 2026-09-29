@@ -51,6 +51,19 @@ class BasicWorkloadBalancerTest : public testing::Test {
     return infer_req;
   }
 
+  std::shared_ptr<InferRequest> CreateDecodeRequest(int64_t req_id, size_t query_len = 1) {
+    auto infer_req = CreateInferRequest(req_id, query_len, /*sampling_token_num=*/1);
+    infer_req->infer_stage = InferStage::kDecode;
+    ScheduleTaskWorkload remaining;
+    remaining.prefill_start_offset = infer_req->GetPrefillingTokens().size();
+    infer_req->SetRemainingWorkload(remaining);
+    ScheduleTaskWorkload planning;
+    planning.generated_token_num = query_len;
+    planning.sampling_token_num = 1;
+    infer_req->SetPlanningWorkload(planning);
+    return infer_req;
+  }
+
  private:
   std::vector<std::shared_ptr<KsanaPythonInput>> input_holders_;
   std::vector<std::shared_ptr<Request>> request_holders_;
@@ -456,6 +469,76 @@ TEST_F(BasicWorkloadBalancerTest, SlotHolderIsPrefillWithKvNotDecode) {
   auto first_chunk = CreateInferRequest(/*req_id=*/6009, /*planning_query_len=*/1, /*sampling_token_num=*/1);
   EXPECT_TRUE(first_chunk->kv_cache_blocks.empty());
   EXPECT_FALSE(IsEdsSplitFuseSlotHolder(*first_chunk));
+}
+
+TEST_F(BasicWorkloadBalancerTest, ArmedSmallPrefillRejectsLargerChunk) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/1, /*max_batch_size=*/8, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/12288);
+  auto tail = CreateInferRequest(/*req_id=*/7002, /*planning_query_len=*/108, /*sampling_token_num=*/1);
+  auto chunk = CreateInferRequest(/*req_id=*/7003, /*planning_query_len=*/8192, /*sampling_token_num=*/1);
+  PlanningBatch batch;
+  batch.dp_batches.resize(1);
+  WorkloadQuota quota{/*dp_idx=*/0, /*step_token_limit=*/12288};
+  batch.AddRunningReq(/*dp_idx=*/0, tail);
+  batch.dp_batches[0].arm_prefill_size_join_guard = true;
+  EXPECT_FALSE(balancer.IsRequestAcceptable(chunk, batch, quota, /*seq_token_num=*/8192,
+                                            /*per_dp_step_token_num=*/8192));
+}
+
+TEST_F(BasicWorkloadBalancerTest, ArmedLargePrefillAdmitsSmallerChunk) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/1, /*max_batch_size=*/8, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/12288);
+  auto large = CreateInferRequest(/*req_id=*/7004, /*planning_query_len=*/8192, /*sampling_token_num=*/1);
+  auto tail = CreateInferRequest(/*req_id=*/7005, /*planning_query_len=*/108, /*sampling_token_num=*/1);
+  PlanningBatch batch;
+  batch.dp_batches.resize(1);
+  WorkloadQuota quota{/*dp_idx=*/0, /*step_token_limit=*/12288};
+  batch.AddRunningReq(/*dp_idx=*/0, large);
+  batch.dp_batches[0].arm_prefill_size_join_guard = true;
+  EXPECT_TRUE(balancer.IsRequestAcceptable(tail, batch, quota, /*seq_token_num=*/108,
+                                           /*per_dp_step_token_num=*/108));
+}
+
+TEST_F(BasicWorkloadBalancerTest, DecodeOnlyPlanAdmitsPrefillChunk) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/1, /*max_batch_size=*/8, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/12288);
+  auto decode = CreateDecodeRequest(/*req_id=*/7006);
+  auto chunk = CreateInferRequest(/*req_id=*/7007, /*planning_query_len=*/8192, /*sampling_token_num=*/1);
+  PlanningBatch batch;
+  batch.dp_batches.resize(1);
+  WorkloadQuota quota{/*dp_idx=*/0, /*step_token_limit=*/12288};
+  batch.AddRunningReq(/*dp_idx=*/0, decode);
+  EXPECT_TRUE(balancer.IsRequestAcceptable(chunk, batch, quota, /*seq_token_num=*/8192,
+                                           /*per_dp_step_token_num=*/8192));
+}
+
+// 闸只看本 dp：dp0 的小 prefill 不影响 dp1 收 8k。否则 dp1 的候选会被全灭，
+// 把这个 dp 推进 ProcessPrefillingQueue 末尾为 OOM 准备的 recompute 兜底。
+TEST_F(BasicWorkloadBalancerTest, ArmedDpDoesNotBlockLargerChunkOnOtherDp) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/2, /*max_batch_size=*/8, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/12288);
+  auto tail = CreateInferRequest(/*req_id=*/7008, /*planning_query_len=*/108, /*sampling_token_num=*/1);
+  auto chunk = CreateInferRequest(/*req_id=*/7009, /*planning_query_len=*/8192, /*sampling_token_num=*/1);
+  PlanningBatch batch;
+  batch.dp_batches.resize(2);
+  WorkloadQuota quota_dp1{/*dp_idx=*/1, /*step_token_limit=*/6144};
+  batch.AddRunningReq(/*dp_idx=*/0, tail);
+  batch.dp_batches[0].arm_prefill_size_join_guard = true;
+  EXPECT_TRUE(balancer.IsRequestAcceptable(chunk, batch, quota_dp1, /*seq_token_num=*/8192,
+                                           /*per_dp_step_token_num=*/8192));
+}
+
+TEST_F(BasicWorkloadBalancerTest, UnarmedSameRoundStillMixesSmallThenLargePrefill) {
+  BasicWorkloadBalancer balancer(/*dp_num=*/1, /*max_batch_size=*/8, /*max_decode_tokens_per_req=*/4,
+                                 /*max_step_token_num=*/12288);
+  auto tail = CreateInferRequest(/*req_id=*/7010, /*planning_query_len=*/108, /*sampling_token_num=*/1);
+  auto chunk = CreateInferRequest(/*req_id=*/7011, /*planning_query_len=*/8192, /*sampling_token_num=*/1);
+  PlanningBatch batch;
+  batch.dp_batches.resize(1);
+  WorkloadQuota quota{/*dp_idx=*/0, /*step_token_limit=*/12288};
+  batch.AddRunningReq(/*dp_idx=*/0, tail);
+  EXPECT_TRUE(balancer.IsRequestAcceptable(chunk, batch, quota, /*seq_token_num=*/8192,
+                                           /*per_dp_step_token_num=*/8192));
 }
 
 }  // namespace

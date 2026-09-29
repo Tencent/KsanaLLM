@@ -40,6 +40,7 @@ class WorkloadBalancerInterface {
   //   (本步新算 token); decode = per-step query. per-dp quota 仅在 dp 本步已有请求时生效，
   //   且只约束「本条装得下却被挤掉」的请求；若 per_dp_step_token_num 本身已超过限额
   //   （单条原子块），跳过 per-DP，只受全局 max_step_token_num 约束。
+  // Basic 实现另拒：Schedule 开头本 dp 已有 prefill 的未发射格，不再吃更大的 prefill 块。
   virtual bool IsRequestAcceptable(const InferRequestPtr& req, const PlanningBatch& batch,
                                    const WorkloadQuota& workload_quota, size_t seq_token_num,
                                    size_t per_dp_step_token_num) const = 0;

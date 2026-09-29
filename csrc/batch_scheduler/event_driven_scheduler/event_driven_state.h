@@ -93,6 +93,8 @@ struct DpBatch {
   size_t running_step_token_num = 0;
   // 本 step 累计 logits 数。
   size_t running_step_logits_num = 0;
+  // Schedule() 开头快照：本 DP 的未发射格里已经有 prefill 时，拒绝再挤进更大的 prefill 块。
+  bool arm_prefill_size_join_guard = false;
   // 请求加入 batch 时记录的贡献，供 RemoveRunningReq 原样回退。
   struct ReqContribution {
     size_t tokens = 0;
@@ -105,6 +107,7 @@ struct DpBatch {
     running_reqs.clear();
     running_step_token_num = 0;
     running_step_logits_num = 0;
+    arm_prefill_size_join_guard = false;
     req_id_to_contribution.clear();
   }
 

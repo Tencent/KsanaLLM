@@ -210,6 +210,12 @@ bool BasicWorkloadBalancer::IsRequestAcceptable(const InferRequestPtr& req, cons
   if (batch.running_step_token_num + seq_token_num > max_step_token_num_) {
     return false;
   }
+  // GPU 还在执行上一拍时，Schedule() 会改写尚未发射的计划。本 DP 已有 prefill 时，
+  // 拒绝本步 token 更大的 prefill，避免和小块绑在同一拍拉高 TTFT。更小的块和 decode 仍可加入。
+  if (dp_batch.arm_prefill_size_join_guard && req->GetPlanningWorkload().prefill_token_num > 0 &&
+      per_dp_step_token_num > dp_batch.running_step_token_num) {
+    return false;
+  }
   return true;
 }
 

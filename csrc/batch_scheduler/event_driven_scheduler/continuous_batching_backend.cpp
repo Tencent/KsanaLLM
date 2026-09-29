@@ -65,6 +65,15 @@ bool IsDpBatchFull(const DpBatch& dp_batch, const BatchSchedulerConfig& config) 
   return dp_batch.running_reqs.size() >= static_cast<size_t>(config.max_batch_size);
 }
 
+bool DpBatchHasPrefill(const DpBatch& dp_batch) {
+  for (const auto& item : dp_batch.running_reqs) {
+    if (item.second->GetPlanningTask().workload.prefill_token_num > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // 已经拿着 compressor slot 的人数：未停的 decode（含在飞、没进格子的）和已有 KV 的续块。
 // aborted / stopped 不计入：它们和本拍新 prefill 进同一份 ScheduleOutput，executor 先 Free 再 Alloc。
 size_t CountLiveCompressorSlotHolders(const ScheduleContext& context, size_t dp_num) {
@@ -133,6 +142,9 @@ void ContinuousBatchingBackend::Schedule(const ScheduleContext& context,
   size_t multi_batch_id = context.GetCurrentMultiBatchId();
   KLLM_CHECK(multi_batch_id < planning_batches.size());
   PlanningBatch& planning_batch = *planning_batches[multi_batch_id];
+  for (auto& dp_batch : planning_batch.dp_batches) {
+    dp_batch.arm_prefill_size_join_guard = DpBatchHasPrefill(dp_batch);
+  }
 
   std::unordered_set<uint64_t> emitted_event_keys;
   // pd_v2: scan preprocessing_reqs for client abort (defer stop when awaiting prefill).
