@@ -32,6 +32,9 @@ class CacheManagerInterface {
   // Get all used block number
   virtual size_t GetUsedBlockNumber() = 0;
 
+  // Physical blocks reserved by the backend rather than held by requests.
+  virtual size_t GetDummyReservedBlockNumber() const { return 0; }
+
   // Calculate the actual number of unallocated blocks by passing the input length and obtaining the required block
   // number for the specific request.
   //

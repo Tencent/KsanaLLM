@@ -3,8 +3,10 @@
 ==============================================================================*/
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "cache_manager/default_cache_manager.h"
 #include "cache_manager/prefix_cache_manager_test_helper.h"
@@ -317,9 +319,9 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   EXPECT_EQ(cache_manager->cached_requests_[req_id_2]->cached_blocks[2],
             cache_manager->cached_requests_[req_id_3]->cached_blocks[2]);
 
-  // No reusable should be 1, and timeline should be 4.
+  // One reusable block remains among four timestamped filled blocks.
   EXPECT_EQ(cache_manager->reusable_cached_blocks_.size(), 1);
-  EXPECT_EQ(cache_manager->timed_cached_blocks_.size(), 4);
+  EXPECT_EQ(cache_manager->timestamped_cached_blocks_.size(), 4);
 
   cache_manager->DestroyFinishedRequest(req_id_2);
   cache_manager->DestroyFinishedRequest(req_id_3);
@@ -2768,4 +2770,246 @@ TEST_F(PrefixCacheManagerGdnTest, CrossingBoundaryStampsLastFilledBlock) {
   EXPECT_TRUE(swa->IsSWABlockValid(cached_req->cached_blocks[last_filled]->block_id));
   // 反向锁定：非末块没有快照，不得盖章（无条件语义下这条会红）。
   EXPECT_FALSE(swa->IsSWABlockValid(cached_req->cached_blocks[last_filled - 1]->block_id));
+}
+
+TEST_F(PrefixCacheManagerTest, FaLruTouchesMatchedPathAndEvictsOnlyLeaves) {
+  cache_manager->InitializeCachedBlocks();
+  std::vector<int> prompt_a(33, 1);
+  std::fill(prompt_a.begin() + 16, prompt_a.begin() + 32, 2);
+  prompt_a.back() = 3;
+  std::vector<int> prompt_b(33, 1);
+  std::fill(prompt_b.begin() + 16, prompt_b.begin() + 32, 4);
+  prompt_b.back() = 5;
+  std::vector<int> prompt_c(33, 1);
+  std::fill(prompt_c.begin() + 16, prompt_c.begin() + 32, 6);
+  prompt_c.back() = 7;
+
+  // Three branches share the first block. After touching the oldest branch A,
+  // LRU must evict B; scanning from either end without touch picks A or C.
+  for (const auto& [req_id, prompt] :
+       std::vector<std::pair<int64_t, std::vector<int>>>{{1, prompt_a}, {2, prompt_b}, {3, prompt_c}}) {
+    size_t shared_blocks = 0, unique_blocks = 0, shared_tokens = 0;
+    ASSERT_TRUE(
+        cache_manager
+            ->GetRequestPrefixBlockNumber(req_id, prompt, prompt.size(), shared_blocks, unique_blocks, shared_tokens)
+            .OK());
+    std::vector<int> fa_ids, swa_ids;
+    std::vector<size_t> swa_offsets;
+    int mamba_id = -1;
+    ASSERT_TRUE(
+        cache_manager->AllocateRequestBlocks(req_id, unique_blocks, fa_ids, swa_ids, swa_offsets, mamba_id).OK());
+    bool merged = false;
+    ASSERT_TRUE(
+        cache_manager->UpdateRequestTokens(req_id, prompt, prompt.size(), fa_ids, merged, swa_ids, swa_offsets).OK());
+    cache_manager->DestroyFinishedRequest(req_id);
+  }
+
+  size_t shared_blocks = 0, unique_blocks = 0, shared_tokens = 0;
+  ASSERT_TRUE(
+      cache_manager
+          ->GetRequestPrefixBlockNumber(4, prompt_a, prompt_a.size(), shared_blocks, unique_blocks, shared_tokens)
+          .OK());
+  ASSERT_EQ(shared_blocks, 2);
+  cache_manager->DestroyFinishedRequest(4);
+
+  size_t freed = 0;
+  EXPECT_TRUE(cache_manager->FreeCachedBlocks(1, freed));
+  EXPECT_EQ(freed, 1);
+  // A was touched, so the older B leaf is evicted first. Its common
+  // ancestor must survive even though only one block was requested.
+  ASSERT_TRUE(
+      cache_manager
+          ->GetRequestPrefixBlockNumber(5, prompt_b, prompt_b.size(), shared_blocks, unique_blocks, shared_tokens)
+          .OK());
+  EXPECT_EQ(shared_blocks, 1);
+  cache_manager->DestroyFinishedRequest(5);
+  ASSERT_TRUE(
+      cache_manager
+          ->GetRequestPrefixBlockNumber(6, prompt_a, prompt_a.size(), shared_blocks, unique_blocks, shared_tokens)
+          .OK());
+  EXPECT_EQ(shared_blocks, 2);
+  cache_manager->DestroyFinishedRequest(6);
+  ASSERT_TRUE(
+      cache_manager
+          ->GetRequestPrefixBlockNumber(7, prompt_c, prompt_c.size(), shared_blocks, unique_blocks, shared_tokens)
+          .OK());
+  EXPECT_EQ(shared_blocks, 2);
+  cache_manager->DestroyFinishedRequest(7);
+
+  // An admitted request pins its matched prefix. Its leaf becomes reclaimable
+  // again only after the request releases that path.
+  ASSERT_TRUE(
+      cache_manager
+          ->GetRequestPrefixBlockNumber(8, prompt_a, prompt_a.size(), shared_blocks, unique_blocks, shared_tokens)
+          .OK());
+  ASSERT_EQ(shared_blocks, 2);
+  std::vector<int> pinned_fa_ids, pinned_swa_ids;
+  std::vector<size_t> pinned_swa_offsets;
+  int pinned_mamba_id = -1;
+  ASSERT_TRUE(
+      cache_manager
+          ->AllocateRequestBlocks(8, unique_blocks, pinned_fa_ids, pinned_swa_ids, pinned_swa_offsets, pinned_mamba_id)
+          .OK());
+  EXPECT_TRUE(cache_manager->FreeCachedBlocks(1, freed));
+  EXPECT_EQ(freed, 1);
+  // With C gone, A is the only leaf and remains pinned by request 8.
+  EXPECT_FALSE(cache_manager->FreeCachedBlocks(1, freed));
+  EXPECT_EQ(freed, 0);
+  cache_manager->DestroyFinishedRequest(8);
+
+  EXPECT_TRUE(cache_manager->FreeCachedBlocks(1, freed));
+  EXPECT_EQ(freed, 1);
+  ASSERT_TRUE(
+      cache_manager
+          ->GetRequestPrefixBlockNumber(9, prompt_a, prompt_a.size(), shared_blocks, unique_blocks, shared_tokens)
+          .OK());
+  EXPECT_EQ(shared_blocks, 1);
+  cache_manager->DestroyFinishedRequest(9);
+
+  EXPECT_TRUE(cache_manager->FreeCachedBlocks(1, freed));
+  EXPECT_EQ(freed, 1);
+  EXPECT_TRUE(cache_manager->root_cached_block_->children.empty());
+}
+
+TEST_F(PrefixCacheManagerTest, FaLruSingleBlockReclaimSkipsReservedOldestLeaf) {
+  cache_manager->InitializeCachedBlocks();
+  auto cache_prompt = [this](int64_t req_id, int token) {
+    std::vector<int> prompt(17, token);
+    prompt.back() = token + 10;
+    size_t shared = 0, unique = 0, shared_tokens = 0;
+    ASSERT_TRUE(
+        cache_manager->GetRequestPrefixBlockNumber(req_id, prompt, prompt.size(), shared, unique, shared_tokens).OK());
+    std::vector<int> fa_ids, swa_ids;
+    std::vector<size_t> swa_offsets;
+    int mamba_id = -1;
+    ASSERT_TRUE(cache_manager->AllocateRequestBlocks(req_id, unique, fa_ids, swa_ids, swa_offsets, mamba_id).OK());
+    bool merged = false;
+    ASSERT_TRUE(
+        cache_manager->UpdateRequestTokens(req_id, prompt, prompt.size(), fa_ids, merged, swa_ids, swa_offsets).OK());
+    cache_manager->DestroyFinishedRequest(req_id);
+  };
+  cache_prompt(1, 1);
+  cache_prompt(2, 2);
+
+  const std::vector<int> oldest_key(16, 1);
+  const std::vector<int> newer_key(16, 2);
+  PrefixCachedBlock* reserved = cache_manager->root_cached_block_->children.at(oldest_key);
+  size_t freed = 0;
+  EXPECT_TRUE(cache_manager->FreeCachedBlocks(1, freed, {reserved}));
+  EXPECT_EQ(freed, 1);
+  EXPECT_EQ(cache_manager->root_cached_block_->children.count(oldest_key), 1);
+  EXPECT_EQ(cache_manager->root_cached_block_->children.count(newer_key), 0);
+
+  EXPECT_FALSE(cache_manager->FreeCachedBlocks(1, freed, {reserved}));
+  EXPECT_EQ(freed, 0);
+  EXPECT_TRUE(cache_manager->FreeCachedBlocks(1, freed));
+  EXPECT_EQ(freed, 1);
+  EXPECT_TRUE(cache_manager->root_cached_block_->children.empty());
+}
+
+// Builds a prompt whose first two blocks are distinct: tokens[0..15] = head,
+// tokens[16..31] = body, then a trailing partial block that stays off the tree.
+static std::vector<int> MakeFaBranchPrompt(int head, int body, int tail) {
+  std::vector<int> prompt(33, head);
+  std::fill(prompt.begin() + 16, prompt.begin() + 32, body);
+  prompt.back() = tail;
+  return prompt;
+}
+
+// Caches one two-block branch: the first two blocks land on the tree, the trailing
+// partial block does not.
+static void CacheFaBranch(PrefixCacheManager* cache_manager, int64_t req_id, const std::vector<int>& prompt) {
+  size_t shared = 0, unique = 0, shared_tokens = 0;
+  ASSERT_TRUE(
+      cache_manager->GetRequestPrefixBlockNumber(req_id, prompt, prompt.size(), shared, unique, shared_tokens).OK());
+  std::vector<int> fa_ids, swa_ids;
+  std::vector<size_t> swa_offsets;
+  int mamba_id = -1;
+  ASSERT_TRUE(cache_manager->AllocateRequestBlocks(req_id, unique, fa_ids, swa_ids, swa_offsets, mamba_id).OK());
+  bool merged = false;
+  ASSERT_TRUE(
+      cache_manager->UpdateRequestTokens(req_id, prompt, prompt.size(), fa_ids, merged, swa_ids, swa_offsets).OK());
+  cache_manager->DestroyFinishedRequest(req_id);
+}
+
+TEST_F(PrefixCacheManagerTest, FaLruMultiBlockReclaimPromotesParentInSeqOrder) {
+  cache_manager->InitializeCachedBlocks();
+  // A and B share their first block; C is a separate branch. Caching in A, B, C
+  // order makes the leaf ages A2 < B2 < C2, and B's match re-touches the shared A1.
+  const std::vector<int> prompt_a = MakeFaBranchPrompt(1, 2, 3);
+  const std::vector<int> prompt_c = MakeFaBranchPrompt(6, 7, 8);
+  CacheFaBranch(cache_manager, 1, prompt_a);
+  CacheFaBranch(cache_manager, 2, MakeFaBranchPrompt(1, 4, 5));
+  CacheFaBranch(cache_manager, 3, prompt_c);
+
+  const std::vector<int> branch_a_key(16, 1);
+  const std::vector<int> branch_c_key(16, 6);
+  ASSERT_EQ(cache_manager->root_cached_block_->children.count(branch_a_key), 1);
+  ASSERT_EQ(cache_manager->root_cached_block_->children.count(branch_c_key), 1);
+
+  // Reclaim three blocks in one call. The heap path must take A2 and B2 by age,
+  // then promote A1 once its last child is gone and still take it ahead of the
+  // younger C2: a candidate list that appended the promoted parent instead would
+  // reach the target on C2 and leave A1 behind.
+  size_t freed = 0;
+  EXPECT_TRUE(cache_manager->FreeCachedBlocks(3, freed));
+  EXPECT_EQ(freed, 3);
+  EXPECT_EQ(cache_manager->root_cached_block_->children.count(branch_a_key), 0);
+  EXPECT_EQ(cache_manager->root_cached_block_->children.count(branch_c_key), 1);
+
+  size_t shared = 0, unique = 0, shared_tokens = 0;
+  ASSERT_TRUE(
+      cache_manager->GetRequestPrefixBlockNumber(4, prompt_c, prompt_c.size(), shared, unique, shared_tokens).OK());
+  EXPECT_EQ(shared, 2);
+  cache_manager->DestroyFinishedRequest(4);
+
+  ASSERT_TRUE(
+      cache_manager->GetRequestPrefixBlockNumber(5, prompt_a, prompt_a.size(), shared, unique, shared_tokens).OK());
+  EXPECT_EQ(shared, 0);
+  cache_manager->DestroyFinishedRequest(5);
+
+  // C2 is the only leaf left, so the next single-block call takes it and stops:
+  // the promoted C1 must not be released past the requested count.
+  EXPECT_TRUE(cache_manager->FreeCachedBlocks(1, freed));
+  EXPECT_EQ(freed, 1);
+  EXPECT_EQ(cache_manager->root_cached_block_->children.count(branch_c_key), 1);
+  ASSERT_TRUE(
+      cache_manager->GetRequestPrefixBlockNumber(6, prompt_c, prompt_c.size(), shared, unique, shared_tokens).OK());
+  EXPECT_EQ(shared, 1);
+  cache_manager->DestroyFinishedRequest(6);
+}
+
+TEST_F(PrefixCacheManagerTest, FaLruMultiBlockReclaimKeepsReservedParentInTree) {
+  cache_manager->InitializeCachedBlocks();
+  const std::vector<int> prompt_a = MakeFaBranchPrompt(1, 2, 3);
+  const std::vector<int> prompt_c = MakeFaBranchPrompt(6, 7, 8);
+  CacheFaBranch(cache_manager, 1, prompt_a);
+  CacheFaBranch(cache_manager, 2, MakeFaBranchPrompt(1, 4, 5));
+  CacheFaBranch(cache_manager, 3, prompt_c);
+
+  const std::vector<int> branch_a_key(16, 1);
+  const std::vector<int> branch_c_key(16, 6);
+  PrefixCachedBlock* reserved_parent = cache_manager->root_cached_block_->children.at(branch_a_key);
+
+  // A1 becomes a reclaimable leaf once both children are gone, but it sits on the
+  // requesting request's path for this call. The loop must not push it back onto
+  // the heap: the third block has to come from the younger C2 instead. A missing
+  // reserved check would free A1 and leave C2 behind, so the pair of queries below
+  // tells the two apart (A1 alive with its child gone, C1 alive with its child gone).
+  size_t freed = 0;
+  EXPECT_TRUE(cache_manager->FreeCachedBlocks(3, freed, {reserved_parent}));
+  EXPECT_EQ(freed, 3);
+  EXPECT_EQ(cache_manager->root_cached_block_->children.count(branch_a_key), 1);
+  EXPECT_EQ(cache_manager->root_cached_block_->children.count(branch_c_key), 1);
+
+  size_t shared = 0, unique = 0, shared_tokens = 0;
+  ASSERT_TRUE(
+      cache_manager->GetRequestPrefixBlockNumber(4, prompt_a, prompt_a.size(), shared, unique, shared_tokens).OK());
+  EXPECT_EQ(shared, 1);
+  cache_manager->DestroyFinishedRequest(4);
+
+  ASSERT_TRUE(
+      cache_manager->GetRequestPrefixBlockNumber(5, prompt_c, prompt_c.size(), shared, unique, shared_tokens).OK());
+  EXPECT_EQ(shared, 1);
+  cache_manager->DestroyFinishedRequest(5);
 }

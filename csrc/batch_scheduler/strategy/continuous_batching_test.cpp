@@ -83,6 +83,7 @@ class ContinuousBatchingStrategyTest : public ContinuousBatchingStrategy {
   using ContinuousBatchingStrategy::AddTransferMeta;
   using ContinuousBatchingStrategy::ContinuousBatchingStrategy;
   using ContinuousBatchingStrategy::GetSplitFuseHoldingReqNum;
+  using ContinuousBatchingStrategy::ProcessDecodingQueue;
   using ContinuousBatchingStrategy::ProcessDecodeTransferQueue;
   using ContinuousBatchingStrategy::ProcessPrefillTransferQueue;
   using ContinuousBatchingStrategy::ProcessWaitingQueue;
@@ -936,7 +937,8 @@ class ControllableCacheManager : public CacheManagerInterface {
   std::shared_ptr<BlockAllocatorGroupInterface> GetBlockAllocatorGroup() const override { return nullptr; }
   size_t GetUsableBlockNumber() override { return usable_blocks; }
   size_t GetHostFreeBlockNumber() override { return 0; }
-  size_t GetUsedBlockNumber() override { return 0; }
+  size_t GetUsedBlockNumber() override { return used_blocks; }
+  size_t GetDummyReservedBlockNumber() const override { return dummy_reserved_blocks; }
   size_t GetRequestStepBlockNumber(int64_t, size_t, size_t) override { return step_blocks; }
   size_t GetRequestStepBlockNumberForOneNextToken(int64_t) override { return 1; }
   size_t GetRequestUsableBlockNumber(int64_t) override { return usable_blocks; }
@@ -978,10 +980,98 @@ class ControllableCacheManager : public CacheManagerInterface {
   void ClearBatchShared() override {}
 
   size_t usable_blocks = 0;
+  size_t used_blocks = 0;
+  size_t dummy_reserved_blocks = 0;
   size_t step_blocks = 1;
   bool allocate_ok = false;
   size_t allocate_calls = 0;
 };
+
+std::shared_ptr<InferRequest> MakeBlockedDecodeRequest(int64_t req_id,
+                                                       const std::shared_ptr<CacheManagerInterface>& cache_manager) {
+  auto input = std::make_shared<KsanaPythonInput>();
+  input->input_tokens.assign(32, 1);
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request = std::make_shared<Request>(input, req_ctx);
+  auto req = std::make_shared<InferRequest>(request, 0);
+  req->req_id = req_id;
+  req->cache_manager = cache_manager;
+  req->block_token_num = 16;
+  req->attn_dp_group_id = 0;
+  req->output_tokens = req->input_tokens;
+  req->ResetPrefillingTokens();
+  req->forwarding_tokens = req->output_tokens;
+  req->SetKvCachedTokenNum(req->output_tokens.size());
+  req->kv_cache_blocks = {1, 2};
+  req->infer_stage = InferStage::kDecode;
+
+  ScheduleTaskWorkload workload;
+  workload.generated_token_num = 1;
+  workload.sampling_token_num = 1;
+  req->SetRemainingWorkload(workload);
+  req->SetPlanningWorkload(workload);
+  return req;
+}
+
+class ContinuousBatchingStrategyKvPressureTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    InitLoguru();
+    BatchSchedulerConfig config;
+    config.split_fuse_token_num = 256;
+    strategy_ = std::make_shared<ContinuousBatchingStrategyTest>(config, RuntimeConfig{});
+    strategy_->SetConnectorRole(GroupRole::NONE);
+
+    output_pool_ = std::make_shared<ScheduleOutputPool>();
+    state_ = std::make_shared<BatchState>(0, config, output_pool_);
+    strategy_->SetBatchState(state_);
+    cache_ = std::make_shared<ControllableCacheManager>();
+    strategy_->SetCacheManager(cache_);
+    strategy_->SetSharedCounter(std::make_shared<SchedulerSharedCounter>(1));
+    strategy_->SetSchedulerTickTok(std::make_shared<SchedulerTickTok>(1));
+    strategy_->SetDataParaGroupId(0);
+  }
+
+  std::shared_ptr<ScheduleOutputPool> output_pool_;
+  std::shared_ptr<BatchState> state_;
+  std::shared_ptr<ControllableCacheManager> cache_;
+  std::shared_ptr<ContinuousBatchingStrategyTest> strategy_;
+};
+
+// The other_cache_holder branch belongs to ContinuousBatchingStrategy, not ContinuousBatchingBackend.
+TEST_F(ContinuousBatchingStrategyKvPressureTest, DecodeBlockedWithOnlyDummyReservedDoesNotRecompute) {
+  cache_->used_blocks = 3;  // Two request blocks and one Kunlun dummy page.
+  cache_->dummy_reserved_blocks = 1;
+
+  auto req = MakeBlockedDecodeRequest(/*req_id=*/1201, cache_);
+  state_->ResetInfoBeforeSchedule();
+  state_->decoding_queue.push_back(req);
+
+  strategy_->ProcessDecodingQueue();
+
+  EXPECT_EQ(cache_->allocate_calls, 1u);
+  ASSERT_EQ(state_->decoding_queue.size(), 1u);
+  EXPECT_EQ(state_->decoding_queue.front(), req);
+  EXPECT_EQ(req->kv_cache_blocks.size(), 2u);
+  EXPECT_TRUE(state_->schedule_output->recompute_req_ids.empty());
+}
+
+TEST_F(ContinuousBatchingStrategyKvPressureTest, DecodeBlockedWithOtherCacheHolderRecomputes) {
+  cache_->used_blocks = 4;  // Two request blocks, one dummy page, one block held in another PP slot.
+  cache_->dummy_reserved_blocks = 1;
+
+  auto req = MakeBlockedDecodeRequest(/*req_id=*/1202, cache_);
+  state_->ResetInfoBeforeSchedule();
+  state_->decoding_queue.push_back(req);
+
+  strategy_->ProcessDecodingQueue();
+
+  EXPECT_EQ(cache_->allocate_calls, 1u);
+  EXPECT_TRUE(state_->decoding_queue.empty());
+  EXPECT_TRUE(req->kv_cache_blocks.empty());
+  ASSERT_EQ(state_->schedule_output->recompute_req_ids.size(), 1u);
+  EXPECT_EQ(state_->schedule_output->recompute_req_ids[0], std::vector<int64_t>{req->req_id});
+}
 
 class ContinuousBatchingBackendKvPressureTest : public testing::Test {
  protected:

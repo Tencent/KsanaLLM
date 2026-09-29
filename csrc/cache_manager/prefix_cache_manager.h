@@ -4,7 +4,9 @@
 #pragma once
 
 #include <cstdint>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "cache_manager/base_cache_manager.h"
 #include "cache_manager/cache_manager_interface.h"
@@ -38,6 +40,9 @@ struct PrefixCachedBlock {
 
   // The hash code of this block's content.
   size_t hash_code = 0;
+
+  // Last FA prefix access; zero means this block has not entered the tree.
+  uint64_t last_access_seq = 0;
 
   // Whether it is the root node.
   bool is_root = false;
@@ -241,7 +246,7 @@ class PrefixCacheManager : public CacheManagerInterface,
   void ClearBatchShared() override;
 
   // 作为 xfa dummy 扣下的物理页数。非昆仑派生类为 0。
-  virtual size_t GetDummyReservedBlockNumber() const { return 0; }
+  size_t GetDummyReservedBlockNumber() const override { return 0; }
 
  protected:
   // KunlunPrefixCacheManager 预留物理 [0, n) 作为 xfa dummy page。
@@ -323,9 +328,13 @@ class PrefixCacheManager : public CacheManagerInterface,
   void FreeCachedBlockRecursively(PrefixCachedBlock* cached_block, std::vector<PrefixCachedBlock*>& free_blocks,
                                   size_t& free_num);
 
-  // Append or remove cached block to/from time block list.
-  void AppendCachedBlockToTimedList(PrefixCachedBlock* cached_block);
-  void RemoveCachedBlockFromTimedList(PrefixCachedBlock* cached_block);
+  // Maintain the set of reclaimable tree leaves used as FA LRU candidates.
+  void RefreshEvictableLeaf(PrefixCachedBlock* cached_block);
+
+  // Timestamp a filled or matched block; leaves are ordered only at eviction.
+  void TouchCachedBlock(PrefixCachedBlock* cached_block);
+  // Drop a freed block from both bookkeeping sets.
+  void ForgetCachedBlock(PrefixCachedBlock* cached_block);
 
   // Append specific filled block to the tree. snapshot_ready_block：只有这块的快照真实、会盖章；SIZE_MAX = 全标。
   Status AppendFilledCachedBlock(PrefixCachedRequest* cached_request, size_t block_index,
@@ -381,10 +390,14 @@ class PrefixCacheManager : public CacheManagerInterface,
   // The cached blocks that have filled, but no request referenced it.
   std::unordered_set<PrefixCachedBlock*> reusable_cached_blocks_;
 
-  // All the cached block in tree, sort by time when that node added into the tree.
-  // Not contain the cached block that not in node tree.
-  std::list<PrefixCachedBlock*> timed_cached_blocks_;
-  std::unordered_map<PrefixCachedBlock*, std::list<PrefixCachedBlock*>::iterator> timed_cached_block_iters_;
+  // Source of PrefixCachedBlock::last_access_seq, stamped by TouchCachedBlock.
+  uint64_t next_cached_block_lru_seq_ = 0;
+  // Blocks that have entered the tree at least once. Logs and tests only:
+  // eviction does not order by this set, and ResetCachedBlock leaves it alone.
+  std::unordered_set<PrefixCachedBlock*> timestamped_cached_blocks_;
+  // Membership changes only when a leaf becomes reclaimable or protected;
+  // eviction orders these leaves only when memory needs to be reclaimed.
+  std::unordered_set<PrefixCachedBlock*> evictable_cached_leaves_;
 };
 
 }  // namespace ksana_llm

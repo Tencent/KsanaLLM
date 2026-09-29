@@ -327,6 +327,13 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
     request->is_remote_loading = true;
   }
 
+  // A prefix lookup is a real FA cache hit. Refresh every block on the usable
+  // matched path, including blocks retained from a previous lookup of this
+  // waiting request. This does not reserve KV; allocation still does that.
+  for (PrefixCachedBlock* cb : request->cached_blocks) {
+    TouchCachedBlock(cb);
+  }
+
   // Phase 2: Populate swa_window_fa_block_ids with the FA block ids in the SWA window
   // and increment hit_count for each window block that is a prefix-cache hit.
   //
@@ -470,8 +477,10 @@ PrefixCachedBlock* PrefixCacheManager::CreateCachedBlock(size_t block_id) {
 }
 
 void PrefixCacheManager::ResetCachedBlock(PrefixCachedBlock* cached_block) {
-  // Keep block id unchanged, reset hashcode.
+  // A tree block must leave evictable_cached_leaves_ before its sequence is reset.
+  // FreeCachedBlocks removes the candidate first and calls ForgetCachedBlock after reset.
 
+  cached_block->last_access_seq = 0;
   cached_block->is_shareable = false;
   cached_block->is_device_location = true;
   EraseFlexibleCacheMap(cached_block);
@@ -747,48 +756,87 @@ void PrefixCacheManager::ClearAllCachedBlocksForTest(size_t& freed_fa_block_num,
 bool PrefixCacheManager::FreeCachedBlocks(size_t block_num, size_t& free_block_num,
                                           const std::vector<PrefixCachedBlock*>& reserved_blocks) {
   free_block_num = 0;
+  if (block_num == 0) {
+    return true;
+  }
   std::vector<PrefixCachedBlock*> free_blocks;
 
-  // Build an O(1) lookup set for reserved blocks. The reserved vector is a full copy of the
-  // requesting request's cached_blocks (~1000 ptrs for a 16k-token req); a per-scanned-block
-  // std::find made FreeCachedBlocks O(scanned x reserved), which collapsed decode throughput
-  // once the free pool stayed exhausted under a large awaiting-prefill backlog.
-  std::unordered_set<PrefixCachedBlock*> reserved_set(reserved_blocks.begin(), reserved_blocks.end());
+  // Only build the reserved lookup when needed. The vector may be a full copy of
+  // the requesting request's cached_blocks; repeated linear membership checks
+  // made FreeCachedBlocks O(scanned x reserved) under Decode pressure.
+  std::unordered_set<PrefixCachedBlock*> reserved_set;
 
-  // Loop timeline from end to begin.
-  for (auto it = timed_cached_blocks_.rbegin(); it != timed_cached_blocks_.rend(); ++it) {
-    PrefixCachedBlock* cb = *it;
-
-    // Skip reserved blocks.
-    if (!reserved_set.empty()) {
-      if (reserved_set.count(cb) != 0) {
-        continue;
+  // Evict the least recently used reclaimable leaf. Removing an internal node
+  // would discard its entire suffix subtree, often freeing far more than the
+  // requested number of blocks and losing shared prefixes. Build the heap
+  // only on eviction: a prefix hit updates each matched block's timestamp
+  // in O(1) time instead of reordering a tree on every touch.
+  using EvictableLeafKey = std::pair<uint64_t, PrefixCachedBlock*>;
+  auto more_recent = [](const EvictableLeafKey& a, const EvictableLeafKey& b) { return a.first > b.first; };
+  std::vector<EvictableLeafKey> eviction_heap;
+  if (block_num == 1) {
+    // Usually the oldest leaf is not reserved. Check it once before building
+    // either a heap or a reserved lookup set.
+    const auto it = std::min_element(
+        evictable_cached_leaves_.begin(), evictable_cached_leaves_.end(),
+        [](const PrefixCachedBlock* a, const PrefixCachedBlock* b) { return a->last_access_seq < b->last_access_seq; });
+    PrefixCachedBlock* oldest = it == evictable_cached_leaves_.end() ? nullptr : *it;
+    if (oldest != nullptr &&
+        std::find(reserved_blocks.begin(), reserved_blocks.end(), oldest) != reserved_blocks.end()) {
+      reserved_set.insert(reserved_blocks.begin(), reserved_blocks.end());
+      oldest = nullptr;
+      for (PrefixCachedBlock* cb : evictable_cached_leaves_) {
+        if (reserved_set.count(cb) == 0 && (oldest == nullptr || cb->last_access_seq < oldest->last_access_seq)) {
+          oldest = cb;
+        }
       }
     }
-
-    // Skip if unfilled, unexpected, all block in timeline should be filled.
-    if (!cb->is_shareable) {
-      KLLM_LOG_DEBUG << "FreeCachedBlocks should not arrive here, unfilled block in timeline.";
-      continue;
+    if (oldest != nullptr) {
+      eviction_heap.emplace_back(oldest->last_access_seq, oldest);
     }
-
-    if (cb->active_requests.empty()) {
-      // Take it and all its children from tree（同名键可能已被新节点占用，只删自己）。
-      auto it2 = cb->parent->children.find(cb->token_ids);
-      if (it2 != cb->parent->children.end() && it2->second == cb) {
-        cb->parent->children.erase(it2);
+  } else {
+    reserved_set.insert(reserved_blocks.begin(), reserved_blocks.end());
+    eviction_heap.reserve(evictable_cached_leaves_.size());
+    for (PrefixCachedBlock* cb : evictable_cached_leaves_) {
+      if (reserved_set.count(cb) == 0) {
+        eviction_heap.emplace_back(cb->last_access_seq, cb);
       }
-      FreeCachedBlockRecursively(cb, free_blocks, free_block_num);
     }
-
-    if (free_block_num >= block_num) {
-      break;
-    }
+    std::make_heap(eviction_heap.begin(), eviction_heap.end(), more_recent);
   }
 
-  // Remove from timed block list here, because could not erase in itself's loop.
-  for (PrefixCachedBlock* cb : free_blocks) {
-    RemoveCachedBlockFromTimedList(cb);
+  while (free_block_num < block_num && !eviction_heap.empty()) {
+    std::pop_heap(eviction_heap.begin(), eviction_heap.end(), more_recent);
+    PrefixCachedBlock* cb = eviction_heap.back().second;
+    eviction_heap.pop_back();
+    if (evictable_cached_leaves_.erase(cb) == 0) {
+      continue;
+    }
+    KLLM_CHECK_WITH_INFO(cb->is_shareable && cb->children.empty() && cb->active_requests.empty(),
+                         "FA LRU selected a non-reclaimable leaf.");
+    PrefixCachedBlock* parent = cb->parent;
+    KLLM_CHECK_WITH_INFO(parent != nullptr, "FA LRU selected a block without a parent.");
+    // A same-key child may already have replaced this entry. Only detach the
+    // selected block if it is still the mapped child.
+    auto child_it = parent->children.find(cb->token_ids);
+    if (child_it != parent->children.end() && child_it->second == cb) {
+      parent->children.erase(child_it);
+    }
+    FreeCachedBlockRecursively(cb, free_blocks, free_block_num);
+    for (PrefixCachedBlock* freed : free_blocks) {
+      ForgetCachedBlock(freed);
+    }
+    // Scratch buffer: cleared so each pass forgets only the blocks it freed.
+    free_blocks.clear();
+    // The parent only joins the candidate set after its last child is gone.
+    RefreshEvictableLeaf(parent);
+    // Only the multi-block path reaches this point: one reclaimed block already
+    // satisfies block_num == 1, and that path is the one that fills reserved_set,
+    // so the reserved check below is reliable.
+    if (free_block_num < block_num && evictable_cached_leaves_.count(parent) != 0 && reserved_set.count(parent) == 0) {
+      eviction_heap.emplace_back(parent->last_access_seq, parent);
+      std::push_heap(eviction_heap.begin(), eviction_heap.end(), more_recent);
+    }
   }
 
   return free_block_num >= block_num;
@@ -851,11 +899,13 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
     size_t reusable_blocked_by_active = 0;
     size_t reusable_truly_free = 0;
     size_t reusable_in_reserved = 0;
+    size_t evictable_reserved = 0;
     for (PrefixCachedBlock* cb : reusable_cached_blocks_) {
       const bool in_reserved = !reserved_blocks.empty() &&
                                std::find(reserved_blocks.begin(), reserved_blocks.end(), cb) != reserved_blocks.end();
       if (in_reserved) {
         ++reusable_in_reserved;
+        evictable_reserved += evictable_cached_leaves_.count(cb);
       } else if (!cb->active_requests.empty()) {
         ++reusable_blocked_by_active;
       } else {
@@ -873,7 +923,10 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
                      << ", reusable_truly_free=" << reusable_truly_free
                      << ", reusable_blocked_by_active=" << reusable_blocked_by_active
                      << ", reusable_in_reserved=" << reusable_in_reserved
-                     << " | timed_total=" << timed_cached_blocks_.size()
+                     << ", evictable_leaves=" << evictable_cached_leaves_.size()
+                     << ", evictable_reserved=" << evictable_reserved
+                     << " | timed_total=" << timestamped_cached_blocks_.size()
+                     << ", dummy_reserved=" << GetDummyReservedBlockNumber()
                      << ", reserved_blocks=" << reserved_blocks.size() << ", cached_reqs=" << cached_requests_.size()
                      << ", host_free=" << host_free;
     return Status(RET_OUT_OF_DEVICE_MEMORY, FormatStr("AllocateRequestBlocksInternal: not enough FA blocks "
@@ -916,6 +969,7 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
 
     // Associate request to prefill cached block.
     cb->active_requests[req_id] = std::make_pair(i, cached_request);
+    RefreshEvictableLeaf(cb);
   }
 
   // Build a fast lookup set from the positions returned by GetAllocatableSWACache.
@@ -1152,6 +1206,7 @@ void PrefixCacheManager::TruncateRequestBlocks(PrefixCachedRequest* cached_reque
     if (cb->active_requests.empty()) {
       reusable_cached_blocks_.insert(cb);
     }
+    RefreshEvictableLeaf(cb);
   }
   cached_request->cached_blocks.resize(trunc_start_offset);
 }
@@ -1399,7 +1454,7 @@ void PrefixCacheManager::DestroyFinishedRequest(int64_t req_id) {
   cached_requests_.erase(it);
   KLLM_LOG_SCHEDULER << "DestroyFinishedRequest req " << req_id << " released, blocks=" << released_block_count
                      << ", free=" << free_cached_blocks_.size() << ", reusable=" << reusable_cached_blocks_.size()
-                     << ", timed=" << timed_cached_blocks_.size() << ", cached_reqs=" << cached_requests_.size()
+                     << ", timed=" << timestamped_cached_blocks_.size() << ", cached_reqs=" << cached_requests_.size()
                      << ", usable=" << GetUsableBlockNumber() << ", device_used=" << GetDeviceUsedBlockNumber();
 }
 
@@ -1408,7 +1463,12 @@ Status PrefixCacheManager::MergeFilledCachedBlocks(PrefixCachedRequest* cached_r
                                                    PrefixCachedBlock* src_cached_block,
                                                    std::vector<int>& req_block_ids) {
   // No children, no requests, just update request which reference src cached block.
+  // The merged node gains a reference, so it is no longer reclaimable, and the
+  // merge itself counts as a hit on it.
+  reusable_cached_blocks_.erase(dst_cached_block);
   dst_cached_block->active_requests[cached_request->req_id] = std::make_pair(block_index, cached_request);
+  RefreshEvictableLeaf(dst_cached_block);
+  TouchCachedBlock(dst_cached_block);
 
   // Update request's block to new one.
   cached_request->cached_blocks[block_index] = dst_cached_block;
@@ -1505,9 +1565,10 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
   // add to tree block.
   cached_block->parent = shadow_parent;
   cached_block->parent->children[cached_block->token_ids] = cached_block;
+  // The parent has a child now, so it must leave the candidate set.
+  RefreshEvictableLeaf(shadow_parent);
   InsertFlexibleCacheMap(cached_block);
-  // Record timeline.
-  AppendCachedBlockToTimedList(cached_block);
+  TouchCachedBlock(cached_block);
 
   // Not reusable now.
   reusable_cached_blocks_.erase(cached_block);
@@ -1735,22 +1796,28 @@ void PrefixCacheManager::EndSwaPutHold(int64_t req_id) {
   }
 }
 
-void PrefixCacheManager::AppendCachedBlockToTimedList(PrefixCachedBlock* cached_block) {
-  auto it = timed_cached_block_iters_.find(cached_block);
-  if (it != timed_cached_block_iters_.end()) {
-    timed_cached_blocks_.erase(it->second);
+void PrefixCacheManager::RefreshEvictableLeaf(PrefixCachedBlock* cached_block) {
+  if (cached_block == nullptr || cached_block->is_root) {
+    return;
   }
-
-  timed_cached_blocks_.push_back(cached_block);
-  timed_cached_block_iters_[cached_block] = --timed_cached_blocks_.end();
+  if (cached_block->last_access_seq != 0 && reusable_cached_blocks_.count(cached_block) != 0 &&
+      cached_block->is_shareable && cached_block->active_requests.empty() && cached_block->children.empty()) {
+    evictable_cached_leaves_.insert(cached_block);
+  } else {
+    evictable_cached_leaves_.erase(cached_block);
+  }
 }
 
-void PrefixCacheManager::RemoveCachedBlockFromTimedList(PrefixCachedBlock* cached_block) {
-  auto it = timed_cached_block_iters_.find(cached_block);
-  if (it != timed_cached_block_iters_.end()) {
-    timed_cached_blocks_.erase(it->second);
-    timed_cached_block_iters_.erase(it);
+void PrefixCacheManager::TouchCachedBlock(PrefixCachedBlock* cached_block) {
+  if (cached_block->last_access_seq == 0) {
+    timestamped_cached_blocks_.insert(cached_block);
   }
+  cached_block->last_access_seq = ++next_cached_block_lru_seq_;
+}
+
+void PrefixCacheManager::ForgetCachedBlock(PrefixCachedBlock* cached_block) {
+  evictable_cached_leaves_.erase(cached_block);
+  timestamped_cached_blocks_.erase(cached_block);
 }
 
 bool PrefixCacheManager::IsPrefixCachingEnabled() {

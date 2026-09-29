@@ -653,15 +653,27 @@ void ContinuousBatchingStrategy::ProcessDecodingQueue() {
     // If waiting queue cannot release any blocks and no asyn recopmute/stop tasks, try to recompute some decoding
     // tasks;
     // TODO(robertyuan): optimize choice to balance wasted computing and decoding in future
+    // PP batch slots share one cache manager. A slot may have only one decoding
+    // request while another slot holds the blocks it needs. In that case both
+    // slots must be allowed to recompute; otherwise neither can make progress.
+    const size_t used_block_num = cache_manager_->GetUsedBlockNumber();
+    const size_t dummy_reserved_block_num = cache_manager_->GetDummyReservedBlockNumber();
+    const size_t request_used_block_num = used_block_num > dummy_reserved_block_num
+                                              ? used_block_num - dummy_reserved_block_num
+                                              : 0;
+    const bool other_cache_holder = request_used_block_num > req->kv_cache_blocks.size();
     if ((recomputing_waiting_task_num == 0) && (batch_state_->async_stoped_reqs.size() == 0) &&
-        (batch_state_->async_recomputed_reqs.size() == 0) && (batch_state_->decoding_queue.size() > 1)) {
+        (batch_state_->async_recomputed_reqs.size() == 0) &&
+        (batch_state_->decoding_queue.size() > 1 || other_cache_holder)) {
       // 触发 preempt（recompute）：打印决策上下文，便于事后分析"为什么调度器选择 preempt"。
       KLLM_LOG_WARNING << "ProcessRunningQueue PREEMPT triggered: req_id=" << req->req_id
                        << ", req_step_block_num=" << req_step_block_num
                        << ", planning_seq_len=" << req->GetPlanningSequenceLen()
                        << ", alloc_msg=" << status.GetMessage()
                        << " | usable=" << cache_manager_->GetUsableBlockNumber()
-                       << ", decoding_q=" << batch_state_->decoding_queue.size()
+                       << ", decoding_q=" << batch_state_->decoding_queue.size() << ", used_blocks=" << used_block_num
+                       << ", dummy_reserved=" << dummy_reserved_block_num
+                       << ", req_blocks=" << req->kv_cache_blocks.size()
                        << ", waiting_q=" << batch_state_->waiting_queue.size()
                        << ", running=" << batch_state_->schedule_output->running_reqs.size();
       RecomputeRequest(req);

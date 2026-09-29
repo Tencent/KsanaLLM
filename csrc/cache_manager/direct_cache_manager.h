@@ -156,7 +156,7 @@ class DirectCacheManager : public CacheManagerInterface,
   void ClearBatchShared() override;
 
   // 作为 xfa dummy 扣下的物理页数。非昆仑派生类为 0。
-  virtual size_t GetDummyReservedBlockNumber() const { return 0; }
+  size_t GetDummyReservedBlockNumber() const override { return 0; }
 
  protected:
   // KunlunDirectCacheManager 预留物理 [0, n) 作为 xfa dummy page。
