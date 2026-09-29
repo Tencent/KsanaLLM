@@ -363,11 +363,17 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
   // side PdV2PrefillCompletion never gets barrier_done → SendPrefillComplete is
   // never sent → the Decode peer hangs forever in preprocessing. IsActive()
   // gates this to Prefill-role executors that wired the PdV2 tracker; it is a
-  // no-op on Decode / non-pd_v2 processes. layer_idx_ is the global layer index
-  // (0..num_layer-1), matching the tracker's Initialize(num_layer).
+  // no-op on Decode / non-pd_v2 processes. The PdV2 dispatcher's OnLayerComplete
+  // gates on the NODE-LOCAL layer count (resolved_config_.num_layers), so the hook
+  // must report the node-local index — NOT the global layer_idx_. On the entry
+  // stage (lower_layer_idx=0) local == global so this is a no-op there, but on a PP
+  // worker stage the global index (e.g. 2) is >= the node-local count and would be
+  // silently dropped by OnLayerComplete, so its KV/compressor state would never be
+  // dispatched and the kv-done barrier would never fire (matches flash_mla, which
+  // reports its layer's node-local layer_index_).
   auto pd_v2_tracker = Singleton<pd_v2::PdV2LayerEventTracker>::GetInstance();
   if (pd_v2_tracker->IsActive()) {
-    pd_v2_tracker->RecordLayerProgress(rank, layer_idx_,
+    pd_v2_tracker->RecordLayerProgress(rank, local_layer_idx_,
                                        forwarding_context.GetContext()->device->GetPrimaryComputeStream());
   }
 

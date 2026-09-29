@@ -88,7 +88,8 @@ struct PdV2SwaC128Submit {
   uint32_t swa_cached_block_count = 0;
 
   // Decode 侧经 ReserveCompressorSlot 预留的 compressor slot id 序列，按
-  // Decode attn_TP rank 排列（size == attn_TP_decode，与 decode_targets 对齐）。
+  // Decode attn_TP rank 排列（size == attn_tp_decode，与每个 stage 的
+  // kv_pool_base_va 下标对齐）。
   // 每个元素 < 0 表示该 rank 无 compressor-state 传输；整体为空表示不传输。
   std::vector<int> decode_compressor_slot_ids;
 };
@@ -162,6 +163,21 @@ class PdV2ConnectorInterface {
   virtual Status RegisterKvPool(void* kv_pool_base, size_t total_bytes, size_t block_size, size_t num_blocks,
                                 size_t num_layers) = 0;
 
+  // [executor] Publish this node's per-layer KV byte offsets inside one block, as a
+  // prefix sum over the node's LOCAL layers (size num_layers + 1, [0] == 0,
+  // back() == block_size). This is the non-uniform generalisation of the
+  // `element_size = block_size / num_layers` stride that RegisterKvPool implies:
+  // DeepSeek-V4's per-layer KV size follows compress_ratios[global_layer], so it
+  // differs layer to layer and no single stride exists even inside one PP stage.
+  //
+  // Separate from RegisterKvPool (rather than an extra parameter) on purpose: the
+  // table is optional and every backend / test fake already implements the pure
+  // virtual above. Callers invoke this right after RegisterKvPool succeeds and
+  // ignore the default no-op — a backend that doesn't store the table simply keeps
+  // reporting an empty table from GetLocalKvLayerOffsets and both sides fall back
+  // to the uniform stride.
+  virtual Status RegisterKvLayerOffsets(const std::vector<uint64_t>& /*layer_offsets*/) { return Status(); }
+
   // [engine] Look up the (kv_pool_base_va, total_bytes) for a given
   // local rank. Engine-side implementation runs an IpcFuncWrapper RPC
   // to the executor process for that rank (which answers from the
@@ -169,8 +185,8 @@ class PdV2ConnectorInterface {
   // a local map, and returns. First call per rank pays the IPC
   // round-trip; subsequent calls hit the cache.
   // Called by PdV2DecodeHook at SubmitPrefillRequest time to populate
-  // decode_targets[]. Returns error on RPC failure or executor not
-  // ready (RegisterKvPool not yet called on that rank).
+  // DecodeTopology::stages[].kv_pool_base_va[]. Returns error on RPC failure
+  // or executor not ready (RegisterKvPool not yet called on that rank).
   // Returns error if the connector is executor-deployed.
   virtual Status GetKvBufferVa(int rank, uint64_t* out_kv_pool_base_va, uint64_t* out_total_bytes) = 0;
 
@@ -301,27 +317,18 @@ class PdV2ConnectorInterface {
   // attn_dp_group_id: which Decode attn_dp group this request belongs to
   // (BasicWorkloadBalancer assigns it at admission; req->attn_dp_group_id
   // on the InferRequest). Drives which executors' KV pools we look up
-  // when packing decode_targets[]: the r-th target's base_va is fetched
+  // when packing DecodeTopology::stages[].kv_pool_base_va[]: the r-th
+  // entry's base_va is fetched
   // via GetKvBufferVa(attn_dp_group_id * attn_TP + r). Without this,
   // Decode TP > attn_TP (i.e. attn_DP > 1) silently routes every
   // request to attn_dp_group=0's KV pool.
   virtual Status SubmitPrefillRequest(uint64_t req_id, const std::vector<int>& input_tokens,
                                       const std::vector<int>& kv_pool_block_ids,
-                                      const SamplingConfigWire& sampling_config, uint32_t attn_dp_group_id,
-                                      // pd_v2 prefix-cache awareness. Decode side computes hit length
-                                      // (= req->prefix_cache_len) before calling. cached_block_count is
-                                      // the block-level form (= prefix_cache_len / block_token_num);
-                                      // the dispatcher iterates kv_pool_block_ids[cached_block_count..]
-                                      // for RDMA writes (skipping leading cached blocks). See
-                                      // wire DecodeTarget for full rationale. Both default 0 = no
-                                      // prefix cache hit, all blocks transferred (current behavior).
-                                      uint32_t cached_block_count, uint32_t decode_prefix_cache_offset,
-                                      PdRequestCompleteCb on_complete, void* ctx,
-                                      // DeepSeek-V4 SWA + c128_state 传输目标（M1）。默认空 =
-                                      // 无 SWA / 无 c128_state（非 v4 或未启用），行为与原有一致。
-                                      // 调用方走 PdV2ConnectorInterface* 基类指针，故此默认值生效；
-                                      // 各 override 需带上该参数（不重复默认值）。
-                                      const PdV2SwaC128Submit& swa_c128 = PdV2SwaC128Submit{}) = 0;
+                                      const SamplingConfigWire& sampling_config,
+                                      const DecodeTopologyLite& decode_topology, PdRequestCompleteCb on_complete,
+                                      void* ctx) = 0;
+
+  virtual void SetCachedDecodeTopology(DecodeTopologyLite /*topology*/) {}
 
   // [Decode role] Health: whether at least one Prefill peer is currently
   // healthy (selectable) in the PeerSelector table. Used by the Decode node's
@@ -347,7 +354,7 @@ class PdV2ConnectorInterface {
   // IncomingPrefillRequest.sampling_config_wire and submits it to Prefill
   // EDS. There is no per-request setup IPC to the executor; the executor
   // connector subscribes to ModelExecutor per-layer events at boot and
-  // dispatches based on the wire-supplied decode_targets.
+  // dispatches based on the wire-supplied DecodeTopology.
   virtual void RegisterIncomingHook(PdIncomingReqCb on_incoming, void* ctx) = 0;
 
   // Reply path called by the application after Prefill's first-step
@@ -384,6 +391,14 @@ class PdV2ConnectorInterface {
                                    size_t* /*out_num_layers*/) const {
     return false;
   }
+
+  // Read back the local per-layer KV offset table registered via
+  // RegisterKvLayerOffsets (prefix sum, size num_layers + 1, back() == block_size).
+  // Consumed by PdV2KvDispatcher as the SOURCE-side layer addressing table, and by
+  // the Decode engine to advertise this node's stage layout in the topology.
+  // Default returns false (no table published) → callers fall back to the uniform
+  // element_size stride. `out` is only written when returning true.
+  virtual bool GetLocalKvLayerOffsets(std::vector<uint64_t>* /*out*/) const { return false; }
 
   // Read back the local SWA pool shape registered via RegisterSwaPool.
   // PdV2KvDispatcher consumes swa_block_size to compute per-SWA-block
@@ -438,14 +453,11 @@ class PdV2ConnectorInterface {
     size_t length = 0;
   };
 
-  // Batched variant of SubmitWriteAsyncForRequest: submit all `entries`
-  // (all to the same peer `target_server_name`) as ONE Mooncake batch —
-  // a single openSegment + allocateBatchID + submitTransfer — and track
-  // the single returned BatchID for `req_id`. This collapses the
-  // previous per-block submit (O(blocks) syscalls/locks on the caller's
-  // thread, O(blocks) batch ids for the barrier to poll) into O(1) per
-  // (req, chunk). *out_batch_id is the BatchID on success, 0 on failure
-  // or when `entries` is empty. No-op default.
+  // Submit all `entries` (same peer `target_server_name`) as ONE Mooncake
+  // batch — a single openSegment + allocateBatchID + submitTransfer —
+  // and track the returned BatchID for `req_id`. *out_batch_id is the
+  // BatchID on success, 0 on failure or when `entries` is empty. No-op
+  // default.
   virtual Status SubmitWriteBatchAsyncForRequest(const std::string& /*target_server_name*/,
                                                  const std::vector<KvWriteEntry>& /*entries*/, uint64_t /*req_id*/,
                                                  uint64_t* out_batch_id) {

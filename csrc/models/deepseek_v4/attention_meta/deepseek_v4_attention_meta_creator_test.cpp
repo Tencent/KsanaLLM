@@ -162,8 +162,8 @@ TEST_F(DeepSeekV4AttentionMetaCreatorTest, WireInflightResourcesWithConnectorEmp
     Status GetKvBufferVa(int, uint64_t*, uint64_t*) override { return Status(); }
     bool CanAccept(uint64_t, uint32_t) override { return true; }
     Status SubmitPrefillRequest(uint64_t, const std::vector<int>&, const std::vector<int>&,
-                                const pd_v2::SamplingConfigWire&, uint32_t, uint32_t, uint32_t,
-                                pd_v2::PdRequestCompleteCb, void*, const pd_v2::PdV2SwaC128Submit&) override {
+                                const pd_v2::SamplingConfigWire&, const pd_v2::DecodeTopologyLite&,
+                                pd_v2::PdRequestCompleteCb, void*) override {
       return Status();
     }
     Status Release(uint64_t) override { return Status(); }
@@ -229,8 +229,8 @@ TEST_F(DeepSeekV4AttentionMetaCreatorTest, WireInflightResourcesRegistersAllocat
     Status GetKvBufferVa(int, uint64_t*, uint64_t*) override { return Status(); }
     bool CanAccept(uint64_t, uint32_t) override { return true; }
     Status SubmitPrefillRequest(uint64_t, const std::vector<int>&, const std::vector<int>&,
-                                const pd_v2::SamplingConfigWire&, uint32_t, uint32_t, uint32_t,
-                                pd_v2::PdRequestCompleteCb, void*, const pd_v2::PdV2SwaC128Submit&) override {
+                                const pd_v2::SamplingConfigWire&, const pd_v2::DecodeTopologyLite&,
+                                pd_v2::PdRequestCompleteCb, void*) override {
       return Status();
     }
     Status Release(uint64_t) override { return Status(); }

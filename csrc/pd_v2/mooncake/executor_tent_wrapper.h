@@ -62,21 +62,6 @@ class ExecutorTentWrapper {
   // lives in device memory.
   Status RegisterKvPool(void* base, size_t total_bytes, const std::string& location);
 
-  // Submit an RDMA WRITE batch to a remote KV pool buffer. Called from
-  // PrefillIntakeWrapper / Prefill executor on this connector.
-  // `target_server_name` resolves via openSegment internally;
-  // `target_va` is the absolute remote VA (= remote_kv_pool_base_va +
-  // block_id * block_size + chunk_layer_offset).
-  Status SubmitWrite(const std::string& target_server_name, uint64_t target_va, void* source, size_t length);
-
-  // Async variant: submit one-Request batch and return the BatchID
-  // immediately without polling. Caller (PdV2KvDispatcher) tracks the
-  // BatchID via MooncakeExecutorConnector::TrackInflightBatch and a
-  // background barrier thread polls GetBatchStatus until COMPLETED.
-  // 0 returned in *out_batch_id on failure with non-OK status.
-  Status SubmitWriteAsync(const std::string& target_server_name, uint64_t target_va, void* source, size_t length,
-                          uint64_t* out_batch_id);
-
   // One entry in a coalesced WRITE batch (see SubmitWriteBatchAsync).
   // All entries of a batch share the same target_server_name; only the
   // remote VA / local source / length differ per block.
@@ -86,17 +71,14 @@ class ExecutorTentWrapper {
     size_t length = 0;
   };
 
-  // Batched async variant of SubmitWriteAsync: resolve the segment ONCE,
-  // allocate a single BatchID sized to entries.size(), and submit all
-  // TransferRequests in one submitTransfer. Replaces N per-block
-  // (openSegment + allocateBatchID + submitTransfer) sequences with a
-  // single set of calls. Returns the BatchID immediately (no poll); the
-  // batch reaches COMPLETED only when every request in it completes.
-  // 0 in *out_batch_id on failure or empty input.
+  // Submit all `entries` (same peer `target_server_name`) as ONE Mooncake
+  // batch: a single openSegment + allocateBatchID + submitTransfer.
+  // Returns the BatchID immediately (no poll); COMPLETED only when every
+  // request in the batch completes. 0 in *out_batch_id on failure or empty.
   Status SubmitWriteBatchAsync(const std::string& target_server_name, const std::vector<BatchWriteEntry>& entries,
                                uint64_t* out_batch_id);
 
-  // Non-blocking status query for a batch returned from SubmitWriteAsync.
+  // Non-blocking status query for a batch returned from SubmitWriteBatchAsync.
   // *out_completed is true when the batch reached COMPLETED;
   // *out_failed is true on FAILED / TIMEOUT / CANCELED / INVALID. Both
   // can be false simultaneously (still in flight).

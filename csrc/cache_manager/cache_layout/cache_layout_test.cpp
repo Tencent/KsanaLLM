@@ -8,6 +8,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cache_manager/cache_layout/cache_layout_factory.h"
@@ -547,6 +548,132 @@ TEST_F(DeepSeekV4CacheLayoutTest, MixedCompressRatiosBlockSizeIsSum) {
   EXPECT_THROW(layout.GetKvCacheLayerOffsets(2, "swa"), std::runtime_error);
   EXPECT_THROW(layout.GetKvCacheLayerOffsets(2, "tail_attn"), std::runtime_error);
   EXPECT_THROW(layout.GetKvCacheLayerOffsets(2, "tail_indexer"), std::runtime_error);
+}
+
+// pd_v2 addresses a decode stage's KV with base + block_id * block_size +
+// layer_offsets[local_layer], so the table must be a prefix sum over exactly this
+// node's layers with back() == GetBlockCacheSize(). Nothing downstream can detect
+// a table that is off by one entry: it would just write a layer into a neighbour's
+// bytes.
+TEST_F(DeepSeekV4CacheLayoutTest, GetLayerBaseOffsetsIsPrefixSumOverLocalLayers) {
+  const uint32_t num_layer = 4;
+  std::vector<uint32_t> ratios = {0u, 128u, 4u, 0u};
+  const size_t block_token_num = 128;
+
+  auto model_cfg = MakeDsv4ModelConfig(num_layer, ratios, 512, 64, 256);
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
+
+  DeepSeekV4CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+  const std::vector<uint64_t> table = layout.GetLayerBaseOffsets();
+
+  ASSERT_EQ(table.size(), num_layer + 1u);
+  EXPECT_EQ(table.front(), 0u);
+  EXPECT_EQ(table.back(), layout.GetBlockCacheSize());
+  for (size_t i = 1; i < table.size(); ++i) {
+    EXPECT_GE(table[i], table[i - 1]) << "table must be monotonic at " << i;
+  }
+  // Each entry equals the layer's own base offset, and its delta is the layer size.
+  for (uint32_t l = 0; l < num_layer; ++l) {
+    EXPECT_EQ(table[l], layout.GetKvCacheLayerOffsets(l, "indexer").k_offset) << "layer " << l;
+  }
+  EXPECT_EQ(table[1] - table[0], 0u) << "ratio 0 layer caches nothing";
+  EXPECT_EQ(table[4] - table[3], 0u) << "ratio 0 layer caches nothing";
+  EXPECT_GT(table[2] - table[1], 0u) << "ratio 128 layer has attention only";
+  EXPECT_GT(table[3] - table[2], table[2] - table[1]) << "ratio 4 layer adds the indexer";
+}
+
+// A PP stage's table is built from ITS OWN layer range, and compress_ratios is
+// indexed globally, so stage 1's first entry is layer 22's size — not layer 0's.
+// This is exactly the case the scalar element_size stride got wrong: the two
+// stages of DeepSeek-V4-Flash have different per-block strides (422400 vs 463616
+// bytes as observed in the tp=4 pp=2 topology logs) because the 43 main layers
+// split 10/11 across the ratio-4 layers.
+TEST_F(DeepSeekV4CacheLayoutTest, GetLayerBaseOffsetsPerPpStageOnV4FlashRatios) {
+  // DeepSeek-V4-Flash compress_ratios: 44 entries (43 main + 1 MTP), ratio 0 at
+  // 0/1/43, then 4 and 128 alternating from index 2.
+  const uint32_t num_layer = 43;
+  std::vector<uint32_t> ratios(num_layer + 1, 0u);
+  for (uint32_t l = 2; l <= 42; ++l) ratios[l] = (l % 2 == 0) ? 4u : 128u;
+
+  auto model_cfg = MakeDsv4ModelConfig(num_layer, ratios, /*kv_lora_rank=*/512, /*qk_rope_head_dim=*/0,
+                                       /*index_head_dim=*/256);
+  auto runtime_cfg = MakeMlaRuntimeConfig(/*block_token_num=*/128, TYPE_FP16);
+
+  // stage 0: main layers [0,21], no MTP.
+  PipelineConfig stage0_cfg;
+  stage0_cfg.lower_layer_idx = 0;
+  stage0_cfg.upper_layer_idx = 21;
+  stage0_cfg.lower_nextn_layer_idx = -1;
+  stage0_cfg.upper_nextn_layer_idx = -1;
+  // stage 1: main layers [22,42] plus the MTP layer 43.
+  PipelineConfig stage1_cfg;
+  stage1_cfg.lower_layer_idx = 22;
+  stage1_cfg.upper_layer_idx = 42;
+  stage1_cfg.lower_nextn_layer_idx = 43;
+  stage1_cfg.upper_nextn_layer_idx = 43;
+
+  DeepSeekV4CacheLayout stage0(*model_cfg, stage0_cfg, runtime_cfg);
+  DeepSeekV4CacheLayout stage1(*model_cfg, stage1_cfg, runtime_cfg);
+  const std::vector<uint64_t> t0 = stage0.GetLayerBaseOffsets();
+  const std::vector<uint64_t> t1 = stage1.GetLayerBaseOffsets();
+
+  // Both stages own 22 layers, so 23 entries each — but different totals.
+  ASSERT_EQ(t0.size(), 23u);
+  ASSERT_EQ(t1.size(), 23u);
+  EXPECT_EQ(t0.back(), stage0.GetBlockCacheSize());
+  EXPECT_EQ(t1.back(), stage1.GetBlockCacheSize());
+  EXPECT_NE(t0.back(), t1.back()) << "the two stages must NOT share a per-block stride";
+
+  // Per-layer sizes take exactly three values, keyed on the GLOBAL ratio.
+  const uint64_t ratio128_bytes = t0[4] - t0[3];  // global layer 3
+  const uint64_t ratio4_bytes = t0[3] - t0[2];    // global layer 2
+  EXPECT_GT(ratio4_bytes, ratio128_bytes);
+  // Byte-exact against the production DeepSeek-V4-Flash-FP8 run (head_dim 512,
+  // index_head_dim 256, block_token_num 128, bf16 KV): a ratio-4 layer is
+  // indexer 8448 + attention 32768 B, a ratio-128 layer is attention only.
+  EXPECT_EQ(ratio4_bytes, 41216u);
+  EXPECT_EQ(ratio128_bytes, 1024u);
+  EXPECT_EQ(t0.back(), 422400u) << "stage 0 per-block stride from the tp=4 pp=2 topology log";
+  EXPECT_EQ(t1.back(), 463616u) << "stage 1 per-block stride from the tp=4 pp=2 topology log";
+  auto check_deltas = [&](const std::vector<uint64_t>& t, uint32_t lo, uint32_t n_zero_expected) {
+    uint32_t zeros = 0, r4 = 0, r128 = 0;
+    for (size_t i = 0; i + 1 < t.size(); ++i) {
+      const uint64_t d = t[i + 1] - t[i];
+      const uint32_t global = lo + static_cast<uint32_t>(i);
+      if (d == 0) {
+        ++zeros;
+        EXPECT_EQ(ratios[global], 0u) << "zero-size layer " << global;
+      } else if (d == ratio4_bytes) {
+        ++r4;
+        EXPECT_EQ(ratios[global], 4u) << "ratio-4-size layer " << global;
+      } else if (d == ratio128_bytes) {
+        ++r128;
+        EXPECT_EQ(ratios[global], 128u) << "ratio-128-size layer " << global;
+      } else {
+        ADD_FAILURE() << "layer " << global << " size " << d << " is none of the three per-ratio sizes";
+      }
+    }
+    EXPECT_EQ(zeros, n_zero_expected);
+    return std::make_pair(r4, r128);
+  };
+  // stage 0 owns global 0..21: ratio 0 at 0/1, then 10 ratio-4 and 10 ratio-128.
+  EXPECT_EQ(check_deltas(t0, 0, 2), std::make_pair(10u, 10u));
+  // stage 1 owns global 22..43: 11 ratio-4, 10 ratio-128, and the MTP layer 43 at ratio 0.
+  EXPECT_EQ(check_deltas(t1, 22, 1), std::make_pair(11u, 10u));
+
+  // The asymmetry the scalar stride could not express.
+  EXPECT_EQ(t0.back(), 10u * ratio4_bytes + 10u * ratio128_bytes);
+  EXPECT_EQ(t1.back(), 11u * ratio4_bytes + 10u * ratio128_bytes);
+  EXPECT_EQ(t1.back() - t0.back(), ratio4_bytes);
+  // block_size / node_layer_num is divisible here (422400 / 22 == 19200), which is
+  // exactly why the legacy scalar path failed silently: the quotient is a clean
+  // number that matches no layer's actual size.
+  ASSERT_EQ(t0.back() % 22u, 0u);
+  const uint64_t legacy_element_size = t0.back() / 22u;
+  EXPECT_NE(legacy_element_size, ratio4_bytes);
+  EXPECT_NE(legacy_element_size, ratio128_bytes);
+  EXPECT_NE(legacy_element_size, 0u);
 }
 
 TEST_F(DeepSeekV4CacheLayoutTest, ZeroRatioLayerOffsetsAllPointToBase) {

@@ -20,8 +20,8 @@
 #include "executor/layer_progress_tracker.h"
 #include "global_cache_connector/global_cache_connector_factory.h"
 #include "ipc/functions/create_block_manager.h"
-#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "model_loader/weight_loader/model_weight_loader.h"
+#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "pd_v2/configure/pd_v2_connector_config_builder.h"
 #include "pd_v2/public/pd_v2_connector_bootstrap.h"
 #include "profiler/profiler.h"
@@ -455,9 +455,11 @@ void InferenceExecutor::BootstrapPdV2Connector() {
   // shared with inference_engine through the pd_v2 layer
   // (BuildExecutorConnectorConfig + CreateAndInitConnector); the executor only
   // keeps the KV-pool / per-layer wiring below.
-  const pd_v2::PdV2ConnectorConfig pd_cfg = pd_v2::BuildExecutorConnectorConfig(pd_v2_rt, executor_id_);
-  pd_v2_connector_ = pd_v2::CreateAndInitConnector(pd_cfg, pd_v2_rt.redis_password, ipc_func_wrapper_.get(),
-                                                   &pd_v2_dlopen_handle_, /*context_hint=*/"executor");
+  if (pd_v2_connector_ == nullptr) {
+    const pd_v2::PdV2ConnectorConfig pd_cfg = pd_v2::BuildExecutorConnectorConfig(pd_v2_rt, executor_id_);
+    pd_v2_connector_ = pd_v2::CreateAndInitConnector(pd_cfg, pd_v2_rt.redis_password, ipc_func_wrapper_.get(),
+                                                     &pd_v2_dlopen_handle_, /*context_hint=*/"executor");
+  }
 
   // Publish this process's executor connector so the model's attention-meta
   // wiring (WireInflightResources) can lazily register the compressor-state
@@ -472,24 +474,27 @@ void InferenceExecutor::BootstrapPdV2Connector() {
   // reserve (op=0) → Alloc(req_id) (idempotent) + Get slot id; release (op=1) → Free.
   {
     std::weak_ptr<ExecutorRuntime> rt_weak = executor_runtime_;
-    ipc_func_wrapper_->SetPdV2CompressorSlotFn(
-        [rt_weak](uint32_t op, uint64_t req_id, int64_t* out_slot_id) -> bool {
-          if (out_slot_id) *out_slot_id = -1;
-          auto rt = rt_weak.lock();
-          if (rt == nullptr) return false;
-          auto mgr = rt->GetInflightResourceManager();
-          if (mgr == nullptr) return false;
-          auto* res = mgr->GetTypedResource<CompressorSlotResource>("compressor_slot");
-          if (res == nullptr) return false;  // model without compressor state
-          const int64_t rid = static_cast<int64_t>(req_id);
-          if (op == 0) {  // reserve
-            res->Alloc(rid);
-            if (out_slot_id) *out_slot_id = static_cast<int64_t>(res->Get(rid));
-          } else {  // release
-            res->Free(rid);
-          }
-          return true;
-        });
+    ipc_func_wrapper_->SetPdV2CompressorSlotFn([rt_weak](uint32_t op, uint64_t req_id, int64_t *out_slot_id) -> bool {
+      if (out_slot_id) *out_slot_id = -1;
+      auto rt = rt_weak.lock();
+      if (rt == nullptr) return false;
+      auto mgr = rt->GetInflightResourceManager();
+      if (mgr == nullptr) return false;
+      auto *res = mgr->GetTypedResource<CompressorSlotResource>("compressor_slot");
+      if (res == nullptr) return false;  // model without compressor state
+      const int64_t rid = static_cast<int64_t>(req_id);
+      if (op == 0) {  // reserve
+        // TryAlloc, not Alloc: this runs in the IPC dispatch thread
+        // (IpcFuncProxy::ExecuteIpcPacketsImpl), which has no try/catch, so a throw on
+        // pool exhaustion would abort the whole executor process. Reporting failure lets
+        // SubmitPrefillRequest fail just this request.
+        if (!res->TryAlloc(rid)) return false;
+        if (out_slot_id) *out_slot_id = static_cast<int64_t>(res->Get(rid));
+      } else {  // release
+        res->Free(rid);
+      }
+      return true;
+    });
   }
 
   // Wire the connector into CreateBlockManagerCallable so RegisterKvPool
@@ -515,8 +520,16 @@ void InferenceExecutor::BootstrapPdV2Connector() {
 
 void InferenceExecutor::SetupPdV2PrefillKvWrite(const PdV2RuntimeConfig &pd_v2_rt) {
   auto base_cfg = env_->GetBaseModelConfig();
-  const uint32_t num_layers = base_cfg ? base_cfg->num_layer : 0;
   bool use_mla = base_cfg && base_cfg->mla != nullptr;
+  const uint32_t base_num_layer = base_cfg ? base_cfg->num_layer : 0;
+  PipelineConfig pipeline_config;
+  env_->GetPipelineConfig(pipeline_config);
+  uint32_t num_layers =
+      pd_v2::ComputeNodeLayerNum(pipeline_config.lower_layer_idx, pipeline_config.upper_layer_idx,
+                                 pipeline_config.lower_nextn_layer_idx, pipeline_config.upper_nextn_layer_idx);
+  if (num_layers == 0) {
+    num_layers = base_num_layer;
+  }
   const uint32_t prefill_tp = static_cast<uint32_t>(context_->global->GetAttentionTensorParallelSize());
   uint32_t chunk_size = pd_v2_rt.transfer_layer_chunk_size;
   // DeepSeek-V4: per-layer KV block sizes differ (c0/c4/c128 + indexer), so the
@@ -530,8 +543,13 @@ void InferenceExecutor::SetupPdV2PrefillKvWrite(const PdV2RuntimeConfig &pd_v2_r
     chunk_size = 0;
   }
 
+  // Attention layers report a node-local index. The PP slice is not known yet,
+  // so size the event vector to the whole model; oversizing is harmless because
+  // the monitor stops at max_recorded.
+  const uint32_t mtp = static_cast<uint32_t>(context_->global->GetMtpStepNum());
+  const int tracker_size = static_cast<int>(base_num_layer + mtp);
   pd_v2_layer_tracker_ = Singleton<pd_v2::PdV2LayerEventTracker>::GetInstance();
-  pd_v2_layer_tracker_->Initialize(executor_id_, static_cast<int>(num_layers));
+  pd_v2_layer_tracker_->Initialize(executor_id_, tracker_size);
 
   pd_v2::PdV2KvBarrier::Deps barrier_deps;
   barrier_deps.connector = pd_v2_connector_.get();
@@ -543,6 +561,18 @@ void InferenceExecutor::SetupPdV2PrefillKvWrite(const PdV2RuntimeConfig &pd_v2_r
   disp_deps.request_manager = executor_runtime_->GetExecutorRequestManager();
   disp_deps.transfer_layer_chunk_size = chunk_size;
   disp_deps.num_layers = num_layers;
+  disp_deps.pf_lower_layer_idx =
+      pipeline_config.lower_layer_idx < 0 ? 0 : static_cast<uint32_t>(pipeline_config.lower_layer_idx);
+  disp_deps.pf_upper_layer_idx = pipeline_config.upper_layer_idx < 0
+                                     ? (num_layers == 0 ? 0 : num_layers - 1)
+                                     : static_cast<uint32_t>(pipeline_config.upper_layer_idx);
+  if (pipeline_config.lower_nextn_layer_idx >= 0 &&
+      pipeline_config.upper_nextn_layer_idx >= pipeline_config.lower_nextn_layer_idx) {
+    disp_deps.pf_nextn_lo = static_cast<uint32_t>(pipeline_config.lower_nextn_layer_idx);
+    disp_deps.pf_nextn_hi = static_cast<uint32_t>(pipeline_config.upper_nextn_layer_idx);
+  }
+  disp_deps.pf_pp_rank = static_cast<uint32_t>(context_->global->GetNodeRank());
+  disp_deps.pf_pp_world_size = static_cast<uint32_t>(context_->global->GetWorldSize());
   disp_deps.prefill_tp = prefill_tp;
   // attn_TP per Prefill DP group; dispatcher needs this to compute each rank's
   // local DeviceBlockAllocator slot. Already equals
@@ -553,8 +583,32 @@ void InferenceExecutor::SetupPdV2PrefillKvWrite(const PdV2RuntimeConfig &pd_v2_r
   // DeepSeek-V4: give the dispatcher this Prefill executor's inflight resource
   // manager so it can resolve the request's local compressor slot id (source)
   // for the c128_state RDMA write. nullptr on non-DSv4 → c128 write skipped.
-  disp_deps.inflight_resource_mgr =
-      executor_runtime_ ? executor_runtime_->GetInflightResourceManager().get() : nullptr;
+  disp_deps.inflight_resource_mgr = executor_runtime_ ? executor_runtime_->GetInflightResourceManager().get() : nullptr;
+  // Lazy post-PP-sync layer bounds. The eager fields above are captured at
+  // t=9s, BEFORE the engine's SynchronizeNodeLayers + ResetPipelineConfig, so
+  // under PP they hold the whole-model fallback (pf_lower=0/pf_upper=26,
+  // num_layers=27) rather than this node's real slice. The dispatcher calls
+  // this provider once on first OnLayerComplete (real inference time, after
+  // reset) to read the now-synced pipeline_config. Captures env_ (shared_ptr,
+  // outlives the dispatcher) — keeps pd_v2_prefill decoupled from Environment.
+  auto env_for_cfg = env_;
+  disp_deps.layer_config_provider = [env_for_cfg]() -> pd_v2::PdV2KvDispatcher::LayerConfig {
+    pd_v2::PdV2KvDispatcher::LayerConfig cfg;
+    PipelineConfig pc;
+    if (!env_for_cfg->GetPipelineConfig(pc).OK()) return cfg;  // valid=false
+    uint32_t n = pd_v2::ComputeNodeLayerNum(pc.lower_layer_idx, pc.upper_layer_idx, pc.lower_nextn_layer_idx,
+                                            pc.upper_nextn_layer_idx);
+    if (n == 0 || pc.lower_layer_idx < 0 || pc.upper_layer_idx < 0) return cfg;  // not yet synced
+    cfg.num_layers = n;
+    cfg.pf_lower_layer_idx = static_cast<uint32_t>(pc.lower_layer_idx);
+    cfg.pf_upper_layer_idx = static_cast<uint32_t>(pc.upper_layer_idx);
+    if (pc.lower_nextn_layer_idx >= 0 && pc.upper_nextn_layer_idx >= pc.lower_nextn_layer_idx) {
+      cfg.pf_nextn_lo = static_cast<uint32_t>(pc.lower_nextn_layer_idx);
+      cfg.pf_nextn_hi = static_cast<uint32_t>(pc.upper_nextn_layer_idx);
+    }
+    cfg.valid = true;
+    return cfg;
+  };
   pd_v2_kv_dispatcher_ = std::make_unique<pd_v2::PdV2KvDispatcher>(disp_deps);
 
   auto *dispatcher_raw = pd_v2_kv_dispatcher_.get();

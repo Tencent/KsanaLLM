@@ -355,12 +355,14 @@ TEST_F(ModelDriverTest, EnqueuePdV2PrefillCopiesFields) {
   auto req = std::make_shared<Request>(ksana_input, req_ctx);
 
   req->is_pd_v2_prefill = true;
-  pd_v2::DecodeTargetLite tgt;
-  tgt.decode_attn_tp_rank_in_group = 2;
-  tgt.kv_pool_base_va = 0xdeadbeefULL;
-  req->pd_v2_decode_targets = {tgt};
-  req->pd_v2_decode_peer_addr = "1.2.3.4:5000";
-  req->pd_v2_decode_attn_dp_group_id = 7;
+  pd_v2::DecodeTopologyLite topo;
+  topo.attn_tp_decode = 1;
+  topo.attn_dp_group_id = 7;
+  pd_v2::DecodeStagePlacementLite st;
+  st.inference_addr = "1.2.3.4:5000";
+  st.kv_pool_base_va = {0xdeadbeefULL};
+  topo.stages.push_back(st);
+  req->pd_v2_decode_topology = std::move(topo);
   auto destroyed = std::make_shared<bool>(false);
   req->pd_v2_on_destroy = [destroyed]() { *destroyed = true; };
 
@@ -369,11 +371,10 @@ TEST_F(ModelDriverTest, EnqueuePdV2PrefillCopiesFields) {
 
   ASSERT_EQ(stub->last_group_.size(), 1u);
   std::shared_ptr<InferRequest> ir = stub->last_group_[0];
-  ASSERT_EQ(ir->pd_v2.decode_targets.size(), 1u);
-  EXPECT_EQ(ir->pd_v2.decode_targets[0].decode_attn_tp_rank_in_group, 2u);
-  EXPECT_EQ(ir->pd_v2.decode_targets[0].kv_pool_base_va, 0xdeadbeefULL);
-  EXPECT_EQ(ir->pd_v2.decode_engine_inference_addr, "1.2.3.4:5000");
-  EXPECT_EQ(ir->pd_v2.decode_attn_dp_group_id, 7u);
+  ASSERT_EQ(ir->pd_v2.decode_topology.stages.size(), 1u);
+  EXPECT_EQ(ir->pd_v2.decode_topology.stages[0].kv_pool_base_va[0], 0xdeadbeefULL);
+  EXPECT_EQ(ir->pd_v2.decode_topology.stages[0].inference_addr, "1.2.3.4:5000");
+  EXPECT_EQ(ir->pd_v2.decode_topology.attn_dp_group_id, 7u);
 
   // on_destroy fires once the last reference drops. The InferRequest holds a
   // shared_ptr to itself via req_group (SetReqGroup), so break that cycle first.
@@ -405,9 +406,7 @@ TEST_F(ModelDriverTest, EnqueueNonPdV2LeavesFieldsDefault) {
 
   ASSERT_EQ(stub->last_group_.size(), 1u);
   std::shared_ptr<InferRequest> ir = stub->last_group_[0];
-  EXPECT_TRUE(ir->pd_v2.decode_targets.empty());
-  EXPECT_TRUE(ir->pd_v2.decode_engine_inference_addr.empty());
-  EXPECT_EQ(ir->pd_v2.decode_attn_dp_group_id, 0u);
+  EXPECT_TRUE(ir->pd_v2.decode_topology.empty());
 
   stub->last_group_.clear();
   ir->ClearReqGroup();

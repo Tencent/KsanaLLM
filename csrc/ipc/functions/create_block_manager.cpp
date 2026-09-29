@@ -99,6 +99,60 @@ void CreateBlockManagerCallable::SetPdV2Connector(std::shared_ptr<pd_v2::PdV2Con
   device_idx_in_dp_group_ = device_idx_in_dp_group;
 }
 
+void CreateBlockManagerCallable::SetBlockCacheLayout(std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
+  block_cache_layout_ = std::move(block_cache_layout);
+}
+
+// Publish this node's per-layer KV offset table (prefix sum over local layers) to
+// the pd_v2 connector, so peer Prefill can address a block whose layers differ in
+// size. Best-effort: any missing piece just leaves the connector without a table,
+// and both sides fall back to the uniform element_size = block_size / num_layers.
+void CreateBlockManagerCallable::RegisterKvLayerOffsets(size_t num_layers, size_t block_size) {
+  if (block_cache_layout_ == nullptr) {
+    return;
+  }
+  // Resolve "kv-cache" lazily: ResetPipelineConfigCallable REPLACES every block
+  // layout on each Initialize, so a pointer cached at bind time could describe a
+  // stale pipeline config. IsBlockCacheTypeExist first — GetBlockCacheLayout throws.
+  if (!block_cache_layout_->IsBlockCacheTypeExist("kv-cache")) {
+    return;
+  }
+  std::vector<uint64_t> layer_offsets;
+  try {
+    layer_offsets = block_cache_layout_->GetBlockCacheLayout("kv-cache")->GetLayerBaseOffsets();
+  } catch (const std::exception& e) {
+    KLLM_LOG_WARNING << "pd_v2 RegisterKvLayerOffsets skipped: GetLayerBaseOffsets threw: " << e.what();
+    return;
+  }
+  if (layer_offsets.empty()) {
+    // Uniform model: the layout publishes no table. Not a problem — the scalar
+    // stride is exact there.
+    return;
+  }
+  // Cross-check against the shape just registered before handing the table over.
+  // A mismatch means the layout and the allocator disagree about this node's block;
+  // registering it anyway would make peer Prefill write outside the layer it means
+  // to, silently. Refuse and keep the (also wrong, but at least already-diagnosed)
+  // uniform path.
+  if (layer_offsets.size() != num_layers + 1 || layer_offsets.front() != 0 || layer_offsets.back() != block_size) {
+    KLLM_LOG_ERROR << "pd_v2 RegisterKvLayerOffsets skipped: layout table does not match the registered pool "
+                      "(table size="
+                   << layer_offsets.size() << " expected=" << (num_layers + 1)
+                   << ", table front=" << layer_offsets.front() << " back=" << layer_offsets.back()
+                   << " block_size=" << block_size
+                   << "). Peer Prefill will fall back to a uniform per-layer stride, which is WRONG for "
+                      "models with non-uniform per-layer KV (DeepSeek-V4).";
+    return;
+  }
+  Status s = pd_v2_connector_->RegisterKvLayerOffsets(layer_offsets);
+  if (!s.OK()) {
+    KLLM_LOG_ERROR << "pd_v2 RegisterKvLayerOffsets failed: " << s.GetMessage();
+    return;
+  }
+  KLLM_LOG_INFO << "pd_v2 RegisterKvLayerOffsets: " << layer_offsets.size() << " entries for " << num_layers
+                << " local layers, block_size=" << block_size << " (first layer bytes=" << layer_offsets[1] << ")";
+}
+
 Status CreateBlockManagerCallable::Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
   const CreateBlockManagerRequest* real_req = reinterpret_cast<const CreateBlockManagerRequest*>(request);
   block_allocator_manager_->Initialize(real_req->block_allocator_manager_config);
@@ -159,37 +213,23 @@ Status CreateBlockManagerCallable::Call(const IpcRequest* request, IpcResponse* 
       KLLM_LOG_ERROR << "pd_v2 model config not initialized";
       return Status(RET_MODEL_INVALID, "pd_v2 model config not initialized");
     }
-    // pd_v2 注册的 num_layers 必须与本地 KV cache block 布局的层数【严格一致】，因为
-    // PdV2KvDispatcher 用 element_size = block_size / num_layers 反推每层字节数，再乘以
-    // 传输层数得到整块字节。block 布局层数由 pipeline_config 决定（见
-    // DeepSeekV4CacheLayout::Initialize 与 InferenceEngine 的 layer range 设置）：
-    //   本节点主层数 = upper_layer_idx - lower_layer_idx + 1
-    //   nextn/MTP 层数 = 仅当 predict_nextn(lower_nextn_layer_idx >= num_layer) 时才计入
-    // 而 MTP 层只有在运行时 mtp_step_num>0 时才会被 pipeline_config 计入。
-    //
-    // 【修复】此前用 model_config.num_layer + num_nextn_predict_layers 是错的：
-    // num_nextn_predict_layers 是模型“结构”参数（模型带 MTP 权重即 >0），与运行时是否启用
-    // MTP 无关。当 mtp_step_num=0 时，本地布局只有 num_layer 层，却被注册成 num_layer+1，
-    // 使 dispatcher 的 element_size 偏小；整块传输时 chunk_bytes = element_size * 主层数 <
-    // block_size，导致每个 FA block 尾部约 1/N 的 KV 少传 → Decode 高层 KV 为脏值 →
-    // decode 乱码/重复。改为按 pipeline_config 的实际层数计算（同时天然兼容 pipeline 并行
-    // 下本节点只持有部分层、以及 mtp_step_num=0 关闭 MTP 的情形）。
+    // pd_v2 注册的 num_layers 必须与本地 KV cache block 布局的层数【严格一致】：它既是
+    // 下面 layer_offsets 表长度的校验基准，也是无表时 PdV2KvDispatcher 的
+    // element_size = block_size / num_layers 回退路径的分母。布局层数由 pipeline_config
+    // 决定（本节点主层数 + 仅在运行时启用 MTP 时计入的 nextn 层，见
+    // DeepSeekV4CacheLayout::Initialize），故用 ComputeNodeLayerNum 统一计算 —— 同时天然
+    // 兼容 PP 下本节点只持有部分层、以及 mtp_step_num=0 关闭 MTP 的情形。
     PipelineConfig pipeline_config;
     env_for_pd_v2_->GetPipelineConfig(pipeline_config);
-    size_t num_layers = 0;
-    if (pipeline_config.lower_layer_idx >= 0 && pipeline_config.upper_layer_idx >= 0) {
-      const size_t main_layer_num =
-          static_cast<size_t>(pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1);
-      const bool predict_nextn =
-          static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config->num_layer);
-      const size_t nextn_layer_num =
-          predict_nextn
-              ? static_cast<size_t>(pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1)
-              : 0;
-      num_layers = main_layer_num + nextn_layer_num;
-    } else {
-      // pipeline range 未初始化（异常兜底）：退回全模型主层数。此路径下 MTP 层未知，
-      // 不纳入（与 mtp 关闭时布局一致），至少保证不多算 MTP 层导致 element_size 偏小。
+    size_t num_layers =
+        pd_v2::ComputeNodeLayerNum(pipeline_config.lower_layer_idx, pipeline_config.upper_layer_idx,
+                                   pipeline_config.lower_nextn_layer_idx, pipeline_config.upper_nextn_layer_idx);
+    if (num_layers == 0) {
+      // pipeline range 未初始化（异常兜底）：退回全模型主层数，【不】加
+      // num_nextn_predict_layers。后者是模型“结构”参数（带 MTP 权重即 >0），与运行时是否
+      // 启用 MTP 无关；mtp_step_num=0 时本地布局只有 num_layer 层，多算 MTP 会让
+      // element_size 偏小，整块传输时每个 block 尾部约 1/N 的 KV 少传 → Decode 高层 KV
+      // 为脏值 → 输出乱码。宁可少算也不能多算。
       num_layers = model_config->num_layer;
       KLLM_LOG_WARNING << "pd_v2 RegisterKvPool: pipeline_config layer range uninitialized "
                        << "(lower=" << pipeline_config.lower_layer_idx << " upper=" << pipeline_config.upper_layer_idx
@@ -210,6 +250,7 @@ Status CreateBlockManagerCallable::Call(const IpcRequest* request, IpcResponse* 
     } else {
       KLLM_LOG_INFO << "pd_v2 RegisterKvPool: base=" << base << " total_bytes=" << total_bytes
                     << " block_size=" << block_size << " num_blocks=" << num_blocks << " num_layers=" << num_layers;
+      RegisterKvLayerOffsets(num_layers, block_size);
     }
 
     // pd_v2 SWA pool 注册 (DeepSeek-V4)：SWA pool 与主 KV pool 同构 —— 独立的连续显存池，

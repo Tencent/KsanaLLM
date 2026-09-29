@@ -22,6 +22,42 @@ namespace ksana_llm {
 namespace pd_v2 {
 namespace mooncake_backend {
 
+namespace {
+
+// The boot-time cached topology indexes each stage's per-rank arrays by decode
+// device_id (attn_dp * attn_tp entries). The wire, and the Prefill dispatcher,
+// index them by the attn-TP rank inside the request's DP group, so keep only
+// [dp * attn_tp, (dp + 1) * attn_tp). Fails closed rather than falling back to
+// DP group 0's pools, which live in different executor processes.
+Status SliceCachedTopologyToDpGroup(uint32_t attn_dp_group_id, DecodeTopologyLite* topo) {
+  const size_t attn_tp = topo->attn_tp_decode == 0 ? 1 : topo->attn_tp_decode;
+  const size_t begin = static_cast<size_t>(attn_dp_group_id) * attn_tp;
+  const size_t end = begin + attn_tp;
+  for (auto& st : topo->stages) {
+    if (st.kv_pool_base_va.size() < end) {
+      return Status(RET_RUNTIME_FAILED,
+                    fmt::format("cached decode topology stage {} ({}) has {} kv_pool_base_va entries, need [{}, {}) "
+                                "for attn_dp_group_id={} attn_tp={}",
+                                st.stage_idx, st.inference_addr, st.kv_pool_base_va.size(), begin, end,
+                                attn_dp_group_id, attn_tp));
+    }
+    st.kv_pool_base_va = std::vector<uint64_t>(st.kv_pool_base_va.begin() + begin, st.kv_pool_base_va.begin() + end);
+    if (st.state_targets.empty()) continue;
+    if (st.state_targets.size() < end) {
+      return Status(
+          RET_RUNTIME_FAILED,
+          fmt::format("cached decode topology stage {} ({}) has {} state_targets, need [{}, {}) for "
+                      "attn_dp_group_id={} attn_tp={}",
+                      st.stage_idx, st.inference_addr, st.state_targets.size(), begin, end, attn_dp_group_id, attn_tp));
+    }
+    st.state_targets =
+        std::vector<DecodeRankStateTargetLite>(st.state_targets.begin() + begin, st.state_targets.begin() + end);
+  }
+  return Status();
+}
+
+}  // namespace
+
 bool MooncakeEngineConnector::CanAccept(uint64_t req_id, uint32_t /*input_token_count*/) {
   if (peer_selector_ == nullptr) {
     KLLM_LOG_ERROR << "CanAccept before Initialize, req=" << req_id;
@@ -150,144 +186,226 @@ std::optional<RouteArm> MooncakeEngineConnector::RouteRequest(uint64_t req_id, c
   return RouteArm::kRemotePeer;
 }
 
+void MooncakeEngineConnector::SetCachedDecodeTopology(DecodeTopologyLite topology) {
+  cached_decode_topology_ = std::move(topology);
+}
+
+const DecodeTopologyLite& MooncakeEngineConnector::CachedDecodeTopology() const { return cached_decode_topology_; }
+
 Status MooncakeEngineConnector::BuildPrefillRequest(uint64_t req_id, const SamplingConfigWire& sampling_config,
-                                                    uint32_t attn_dp_group_id, uint32_t cached_block_count,
-                                                    uint32_t decode_prefix_cache_offset,
-                                                    const PdV2SwaC128Submit& swa_c128, PrefillRequest* req) {
-  // decode_targets[].kv_pool_base_va is filled here per local Decode
-  // attn-TP rank via GetKvBufferVa (IPC RPC to the per-rank executor
-  // process, cached after first miss).
+                                                    const DecodeTopologyLite& decode_topology, PrefillRequest* req) {
   req->decode_engine_inference_addr = config_.inference_addr;
   req->req_id = req_id;
   req->sampling_config = sampling_config;
-  req->decode_attn_dp_group_id = attn_dp_group_id;
 
-  // DeepSeek-V4: this request carries SWA / c128_state targets when the hook
-  // supplied SWA blocks. Non-v4 / non-SWA requests leave swa_c128 empty → all
-  // aux fields stay 0. c128 is needed by DeepSeek-V4 (SWA ⟹ compressor), so we
-  // gate it on SWA presence and reserve the Decode-side compressor slot here
-  // (BuildPrefillRequest already enumerates the exact per-rank device_ids).
-  const bool has_swa = !swa_c128.swa_kv_block_ids.empty();
-  std::vector<int> reserved_devices;  // device_ids whose compressor slot we reserved (for rollback / Release)
-
-  const uint32_t attn_tp = config_.engine.attn_tp_decode == 0 ? 1 : config_.engine.attn_tp_decode;
-  req->decode_targets.reserve(attn_tp);
-  for (uint32_t r = 0; r < attn_tp; ++r) {
-    DecodeTarget t;
-    t.decode_attn_tp_rank_in_group = r;
-    // Each request belongs to exactly one attn_dp_group
-    // (BasicWorkloadBalancer assigns it at admission). The r-th
-    // DecodeTarget addresses the executor that owns rank
-    // (attn_dp_group_id * attn_tp + r) — i.e. the r-th attn rank inside
-    // this request's DP group. Without folding the DP-group offset in,
-    // every request would be routed to attn_dp_group=0 since
-    // GetKvBufferVa(rank) routes IPC by executor_id == device_id.
-    const int device_id = static_cast<int>(attn_dp_group_id) * static_cast<int>(attn_tp) + static_cast<int>(r);
-    uint64_t base_va = 0, total = 0;
-
-    // 所以这里 SubmitPrefillRequest 每次调用 GetKvBufferVa，但语义上是“获取可用地址”，
-    // 实际实现是 先查 Engine 本地缓存，miss 才 IPC。steady state 下基本都是内存 map 查询，
-    // 不会每个请求都跨进程。
-    Status s = GetKvBufferVa(device_id, &base_va, &total);
+  DecodeTopologyLite topo = decode_topology;
+  if (topo.empty() && !cached_decode_topology_.empty()) {
+    topo = cached_decode_topology_;
+    topo.attn_dp_group_id = decode_topology.attn_dp_group_id;
+    topo.cached_block_count = decode_topology.cached_block_count;
+    topo.decode_prefix_cache_offset = decode_topology.decode_prefix_cache_offset;
+    Status s = SliceCachedTopologyToDpGroup(decode_topology.attn_dp_group_id, &topo);
     if (!s.OK()) {
-      KLLM_LOG_ERROR << "SubmitPrefillRequest: GetKvBufferVa(device_id=" << device_id
-                     << " attn_dp_group_id=" << attn_dp_group_id << " r=" << r << ") failed: " << s.GetMessage()
-                     << ", aborting req " << req_id;
+      KLLM_LOG_ERROR << "SubmitPrefillRequest: " << s.GetMessage() << ", aborting req " << req_id;
       return s;
     }
-    t.kv_pool_base_va = base_va;
-    // kv_block_ids no longer carried per-target on the wire — moved to
-    // PrefillStagePayload to stay under the 64 KB Tent notify limit.
-    // Prefill receiver populates each target's kv_block_ids from the
-    // stage payload after RDMA read.
-    // pd_v2 prefix-cache hint (block-level + token-level). Hook computed
-    // these from req->prefix_cache_len; we just propagate to wire so the
-    // peer Prefill dispatcher can skip re-writing the leading cached
-    // blocks. Same value applies to all decode_targets (every rank
-    // shares the same block layout for a single request).
-    t.cached_block_count = cached_block_count;
-    t.decode_prefix_cache_offset = decode_prefix_cache_offset;
-
-    // DeepSeek-V4 SWA target: this rank's Decode SWA pool base VA. swa_kv_block_ids
-    // are shared across ranks and travel in the stage payload (filled below in
-    // ProcessSubmit), so only the base VA is per-target here.
-    if (has_swa) {
-      uint64_t swa_base = 0, swa_total = 0;
-      Status ss = GetSwaBufferVa(device_id, &swa_base, &swa_total);
-      if (!ss.OK()) {
-        KLLM_LOG_ERROR << "SubmitPrefillRequest: GetSwaBufferVa(device_id=" << device_id << ") failed: "
-                       << ss.GetMessage() << ", aborting req " << req_id;
-        return ss;
+  }
+  if (topo.empty()) {
+    const uint32_t attn_tp = config_.engine.attn_tp_decode == 0 ? 1 : config_.engine.attn_tp_decode;
+    DecodeStagePlacementLite st;
+    st.stage_idx = 0;
+    st.inference_addr = config_.inference_addr;
+    st.kv_pool_base_va.resize(attn_tp);
+    for (uint32_t r = 0; r < attn_tp; ++r) {
+      const int device_id =
+          static_cast<int>(decode_topology.attn_dp_group_id) * static_cast<int>(attn_tp) + static_cast<int>(r);
+      uint64_t base_va = 0, total = 0;
+      Status s = GetKvBufferVa(device_id, &base_va, &total);
+      if (!s.OK()) {
+        KLLM_LOG_ERROR << "SubmitPrefillRequest: GetKvBufferVa(device_id=" << device_id
+                       << ") failed: " << s.GetMessage() << ", aborting req " << req_id;
+        return s;
       }
-      t.swa_kv_pool_base_va = swa_base;
-      // prefix-cache 命中的 SWA 前缀 block 数量。所有 rank 共享同一 block 布局，
-      // 故每个 target 取同一值。peer Prefill 分发器据此跳过对共享前缀 SWA block 的
-      // 全量整块写，避免覆盖其他请求正在 decode 的滑窗 KV。
-      t.swa_cached_block_count = swa_c128.swa_cached_block_count;
+      st.kv_pool_base_va[r] = base_va;
+    }
+    uint64_t base_va = 0, total = 0;
+    size_t block_size = 0, num_blocks = 0, num_layers = 0;
+    if (GetLocalKvPoolShape(&base_va, &total, &block_size, &num_blocks, &num_layers) && num_layers > 0 &&
+        block_size > 0) {
+      st.block_size = block_size;
+      st.node_layer_num = static_cast<uint32_t>(num_layers);
+      topo.element_size = block_size / num_layers;
+    }
+    topo.attn_tp_decode = attn_tp;
+    topo.attn_dp_group_id = decode_topology.attn_dp_group_id;
+    topo.cached_block_count = decode_topology.cached_block_count;
+    topo.decode_prefix_cache_offset = decode_topology.decode_prefix_cache_offset;
+    topo.stages.push_back(std::move(st));
+  }
+
+  // DeepSeek-V4: fold SWA + compressor-state (c128/c4/c4-indexer) transfer targets
+  // into the topology. swa_kv_block_ids + swa_cached_block_count are shared across ranks
+  // (the Decode hook supplied them on decode_topology). The per-rank physical pool bases
+  // for EVERY PP stage are already carried by the boot-time decode-topology all-gather
+  // (Part A: inference_engine.cpp populates each node's own SWA + compressor base VAs into
+  // its stage's state_targets — local via Get*BufferVa, remote via the PP worker's
+  // PdV2GetKvPoolBaseVa). SWA is block-addressed so the base VA is all Prefill needs.
+  // Compressor state is slot-addressed and needs a per-request slot chosen below.
+  // Non-v4 / non-SWA requests have empty swa_kv_block_ids → the block is skipped.
+  topo.swa_kv_block_ids = decode_topology.swa_kv_block_ids;
+  topo.swa_block_idx_offsets = decode_topology.swa_block_idx_offsets;
+  topo.swa_cached_block_count = decode_topology.swa_cached_block_count;
+  const bool has_swa = !decode_topology.swa_kv_block_ids.empty();
+  if (has_swa) {
+    const uint32_t attn_tp = topo.attn_tp_decode != 0
+                                 ? topo.attn_tp_decode
+                                 : (config_.engine.attn_tp_decode == 0 ? 1 : config_.engine.attn_tp_decode);
+
+    // Best-effort fill of the LOCAL stage's base VAs from this node's executors, ONLY
+    // where the gather left them zero (degenerate cached-empty fallback). This is pure
+    // insurance — when the gather ran, bases are already non-zero so every Get* is
+    // skipped. Crucially it is NON-fatal on a pool this stage does not host (a stage
+    // with only the c4 layer has no c128 pool): a not-OK / zero result just leaves the
+    // field 0 and the dispatcher skips that pool. (The previous code ABORTED the request
+    // on GetC128StateBufferVa failure, which broke any stage lacking a c128 layer.)
+    for (auto& st : topo.stages) {
+      const bool is_local_stage = st.inference_addr.empty() || st.inference_addr == config_.inference_addr;
+      if (!is_local_stage) {
+        continue;
+      }
+      const uint32_t nranks = static_cast<uint32_t>(st.kv_pool_base_va.size());
+      // Grow-only: the boot-time all-gather may already have filled state_targets for
+      // this stage while kv_pool_base_va is (transiently) empty. A plain resize(nranks)
+      // would then TRUNCATE the gathered targets to zero, any_compressor would go false,
+      // and the whole compressor transfer chain would switch itself off silently.
+      if (st.state_targets.size() < nranks) {
+        st.state_targets.resize(nranks);
+      }
+      for (uint32_t r = 0; r < nranks; ++r) {
+        const int device_id = static_cast<int>(topo.attn_dp_group_id) * static_cast<int>(attn_tp) + static_cast<int>(r);
+        DecodeRankStateTargetLite& t = st.state_targets[r];
+        uint64_t b = 0, s = 0;
+        if (t.swa_kv_pool_base_va == 0 && GetSwaBufferVa(device_id, &b, &s).OK() && b != 0) {
+          t.swa_kv_pool_base_va = b;
+        }
+        b = 0, s = 0;
+        if (t.c128_state_base_va == 0 && GetC128StateBufferVa(device_id, &b, &s).OK() && b != 0) {
+          t.c128_state_base_va = b;
+          t.c128_slot_stride_bytes = s;
+        }
+        b = 0, s = 0;
+        if (t.c4_state_base_va == 0 && GetC4StateBufferVa(device_id, &b, &s).OK() && b != 0) {
+          t.c4_state_base_va = b;
+          t.c4_slot_stride_bytes = s;
+        }
+        b = 0, s = 0;
+        if (t.c4_indexer_state_base_va == 0 && GetC4IndexerStateBufferVa(device_id, &b, &s).OK() && b != 0) {
+          t.c4_indexer_state_base_va = b;
+          t.c4_indexer_slot_stride_bytes = s;
+        }
+      }
     }
 
-    // DeepSeek-V4 c128_state target: this rank's c128 pool base VA + slot stride,
-    // plus a freshly reserved Decode-side compressor slot id (M1). Reserving here
-    // (before PrefillComplete) makes the slot id known so peer Prefill can
-    // RDMA-write c128_state; CompressorSlotResource::Alloc is idempotent so the
-    // later decode-step ProcessScheduleOutput reuses this same slot.
-    if (has_swa) {
-      uint64_t c128_base = 0, c128_stride = 0;
-      Status cs = GetC128StateBufferVa(device_id, &c128_base, &c128_stride);
-      if (!cs.OK()) {
-        // SWA present but c128 pool missing on the executor is a setup error for
-        // DeepSeek-V4 — roll back any slots reserved so far and fail the request.
-        for (int dev : reserved_devices) ReleaseCompressorSlot(dev, req_id).GetMessage();
-        KLLM_LOG_ERROR << "SubmitPrefillRequest: GetC128StateBufferVa(device_id=" << device_id
-                       << ") failed: " << cs.GetMessage() << ", aborting req " << req_id;
-        return cs;
+    // Does ANY gathered stage carry a compressor pool (c128 / c4 / c4-indexer)?
+    bool any_compressor = false;
+    for (const auto& st : topo.stages) {
+      for (const auto& t : st.state_targets) {
+        if (t.c128_state_base_va != 0 || t.c4_state_base_va != 0 || t.c4_indexer_state_base_va != 0) {
+          any_compressor = true;
+          break;
+        }
       }
-      int slot_id = -1;
-      Status rs = ReserveCompressorSlot(device_id, req_id, &slot_id);
-      if (!rs.OK()) {
-        for (int dev : reserved_devices) ReleaseCompressorSlot(dev, req_id).GetMessage();
-        KLLM_LOG_ERROR << "SubmitPrefillRequest: ReserveCompressorSlot(device_id=" << device_id
-                       << ") failed: " << rs.GetMessage() << ", aborting req " << req_id;
-        return rs;
+      if (any_compressor) {
+        break;
       }
-      reserved_devices.push_back(device_id);
-      t.c128_state_base_va = c128_base;
-      t.c128_slot_stride_bytes = c128_stride;
-      t.decode_compressor_slot_id = slot_id;
-
-      // DeepSeek-V4 c4 / c4-indexer_state targets: same rank, same reserved
-      // slot_id; only base VA + slot stride differ per pool. Missing on the
-      // executor while SWA is present is the same setup error as c128 — roll
-      // back reserved slots and fail.
-      uint64_t c4_base = 0, c4_stride = 0;
-      Status c4s = GetC4StateBufferVa(device_id, &c4_base, &c4_stride);
-      if (!c4s.OK()) {
-        for (int dev : reserved_devices) ReleaseCompressorSlot(dev, req_id).GetMessage();
-        KLLM_LOG_ERROR << "SubmitPrefillRequest: GetC4StateBufferVa(device_id=" << device_id
-                       << ") failed: " << c4s.GetMessage() << ", aborting req " << req_id;
-        return c4s;
-      }
-      uint64_t c4i_base = 0, c4i_stride = 0;
-      Status c4is = GetC4IndexerStateBufferVa(device_id, &c4i_base, &c4i_stride);
-      if (!c4is.OK()) {
-        for (int dev : reserved_devices) ReleaseCompressorSlot(dev, req_id).GetMessage();
-        KLLM_LOG_ERROR << "SubmitPrefillRequest: GetC4IndexerStateBufferVa(device_id=" << device_id
-                       << ") failed: " << c4is.GetMessage() << ", aborting req " << req_id;
-        return c4is;
-      }
-      t.c4_state_base_va = c4_base;
-      t.c4_slot_stride_bytes = c4_stride;
-      t.c4_indexer_state_base_va = c4i_base;
-      t.c4_indexer_slot_stride_bytes = c4i_stride;
     }
-    req->decode_targets.push_back(std::move(t));
+
+    // Chief-authority slot: reserve ONE slot K for this request on the LOCAL stage's
+    // rank-0 executor and advertise the SAME K to every stage/rank that carries a
+    // compressor pool. Every remote decode executor ADOPTS K at preprocess
+    // (CompressorSlotResource::AllocWithSlot) instead of self-allocating, so the slot it
+    // later reads (Get) equals the slot Prefill RDMA-wrote to. rank-0 is the SOLE
+    // assigner, so K is globally free ⇒ free in every rank's pool when adopted — one K
+    // for all attn-TP ranks (the adopt side, inflight_resource.cpp, has no per-rank
+    // context and stamps the first advertised slot into whichever rank's pool it owns).
+    // SWA-only models (no compressor pool anywhere) skip reservation; slots stay -1.
+    int authority_slot = -1;
+    std::vector<int> reserved_devices;
+    if (any_compressor) {
+      const int authority_device = static_cast<int>(topo.attn_dp_group_id) * static_cast<int>(attn_tp) + 0;
+      // No throttle here: concurrency is bounded upstream by GlobalCacheQueryHook, which
+      // clamps its in-flight admitted set to the executor's allocatable slot count for
+      // models with a state slot pool, and every request passes that gate before reaching
+      // this submit path. ReserveCompressorSlot absorbs the executor-side free lag with a
+      // bounded retry of its own.
+      Status rs = ReserveCompressorSlot(authority_device, req_id, &authority_slot);
+      if (!rs.OK() || authority_slot < 0) {
+        KLLM_LOG_ERROR << "SubmitPrefillRequest: ReserveCompressorSlot(authority_device=" << authority_device
+                       << ") failed: " << rs.GetMessage()
+                       << " — the entry (stage-0) executor must host a compressor_slot authority to drive "
+                          "cross-stage compressor transfer. Aborting req "
+                       << req_id;
+        // The reserve may have succeeded on the executor side while still reporting an
+        // unusable slot; release unconditionally so a slot cannot leak until process exit.
+        ReleaseCompressorSlot(authority_device, req_id).GetMessage();
+        return rs.OK() ? Status(RET_RUNTIME_FAILED, fmt::format("ReserveCompressorSlot returned slot {} for req {}",
+                                                                authority_slot, req_id))
+                       : rs;
+      }
+      reserved_devices.push_back(authority_device);
+    }
+
+    // Stamp the adopted slot onto every stage/rank that carries a compressor pool. Base
+    // VAs are already in place (gather + local fallback); a stage with no compressor pool
+    // keeps slot -1 so the Prefill dispatcher skips its compressor writes (correct).
+    if (authority_slot >= 0) {
+      for (auto& st : topo.stages) {
+        for (auto& t : st.state_targets) {
+          const bool stage_has_compressor =
+              t.c128_state_base_va != 0 || t.c4_state_base_va != 0 || t.c4_indexer_state_base_va != 0;
+          if (stage_has_compressor) {
+            t.decode_compressor_slot_id = authority_slot;
+          }
+        }
+      }
+    }
+    // Remember the reserved authority slot so Release(req_id) can free it if the request
+    // fails / is cancelled before it ever reaches the decode step, and stash K on the
+    // admission state so the completion path can hand it back to the Decode hook
+    // (PdPrefillMetrics) → the remote PP worker adopts the SAME slot Prefill RDMA-wrote
+    // to (otherwise it self-allocates a different slot and reads stale state).
+    //
+    // The in_flight_ check and the reserved_c128_devices_ insert share one state_mu_
+    // critical section: Release erases in_flight_ under state_mu_ BEFORE it scans
+    // reserved_c128_devices_, so either we see the req gone and roll back here, or our
+    // insert lands before Release's scan and Release frees it. Lock order is
+    // state_mu_ → c128_reserve_mu_ (nowhere nests them the other way).
+    if (!reserved_devices.empty()) {
+      bool released_meanwhile = false;
+      {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        auto it = in_flight_.find(req_id);
+        if (it == in_flight_.end()) {
+          released_meanwhile = true;
+        } else {
+          it->second.reserved_compressor_slot = authority_slot;
+          std::lock_guard<std::mutex> rl(c128_reserve_mu_);
+          reserved_c128_devices_[req_id] = reserved_devices;
+        }
+      }
+      if (released_meanwhile) {
+        // ReleaseCompressorSlot is a sync IPC round-trip: keep it outside state_mu_.
+        KLLM_LOG_WARNING << "SubmitPrefillRequest: req " << req_id << " released while reserving compressor slot "
+                         << authority_slot << "; rolling the reservation back";
+        for (int dev : reserved_devices) {
+          ReleaseCompressorSlot(dev, req_id).GetMessage();
+        }
+        return Status(RET_RUNTIME_FAILED, fmt::format("req {} released during compressor slot reservation", req_id));
+      }
+    }
   }
-  // Remember the reserved slots so Release(req_id) can free them if the request
-  // fails / is cancelled before it ever reaches the Decode executor decode step.
-  if (!reserved_devices.empty()) {
-    std::lock_guard<std::mutex> lk(c128_reserve_mu_);
-    reserved_c128_devices_[req_id] = std::move(reserved_devices);
-  }
+
+  req->decode_topology = DecodeTopology::FromLite(topo);
   return Status();
 }
 
@@ -565,10 +683,8 @@ void MooncakeEngineConnector::HandleSendFailure(uint64_t req_id, const std::stri
 Status MooncakeEngineConnector::SubmitPrefillRequest(uint64_t req_id, const std::vector<int>& input_tokens,
                                                      const std::vector<int>& kv_pool_block_ids,
                                                      const SamplingConfigWire& sampling_config,
-                                                     uint32_t attn_dp_group_id, uint32_t cached_block_count,
-                                                     uint32_t decode_prefix_cache_offset,
-                                                     PdRequestCompleteCb on_complete, void* ctx,
-                                                     const PdV2SwaC128Submit& swa_c128) {
+                                                     const DecodeTopologyLite& decode_topology,
+                                                     PdRequestCompleteCb on_complete, void* ctx) {
   // Phase 1 (on the EDS scheduling thread, fast + non-blocking): admission
   // lookup + register the completion callback. The heavy, potentially
   // blocking pipeline (build wire frame → acquire stage slots → RDMA-WRITE
@@ -607,10 +723,7 @@ Status MooncakeEngineConnector::SubmitPrefillRequest(uint64_t req_id, const std:
   task.input_tokens = input_tokens;
   task.kv_pool_block_ids = kv_pool_block_ids;
   task.sampling_config = sampling_config;
-  task.attn_dp_group_id = attn_dp_group_id;
-  task.cached_block_count = cached_block_count;
-  task.decode_prefix_cache_offset = decode_prefix_cache_offset;
-  task.swa_c128 = swa_c128;
+  task.decode_topology = decode_topology;
   {
     std::lock_guard<std::mutex> lk(submit_mu_);
     submit_queue_.push_back(std::move(task));
@@ -682,8 +795,7 @@ void MooncakeEngineConnector::ProcessSubmit(const PendingSubmit& task) {
   // Phase 2: build the lightweight PrefillRequest wire frame (the stage
   // slot reference is stamped after the write drains).
   PrefillRequest req;
-  Status bs = BuildPrefillRequest(req_id, task.sampling_config, task.attn_dp_group_id, task.cached_block_count,
-                                  task.decode_prefix_cache_offset, task.swa_c128, &req);
+  Status bs = BuildPrefillRequest(req_id, task.sampling_config, task.decode_topology, &req);
   if (!bs.OK()) {
     FailSubmit(req_id, bs);
     return;
@@ -695,10 +807,9 @@ void MooncakeEngineConnector::ProcessSubmit(const PendingSubmit& task) {
   PrefillStagePayload stage_payload;
   stage_payload.input_tokens = task.input_tokens;
   stage_payload.kv_block_ids = task.kv_pool_block_ids;
-  // DeepSeek-V4: SWA block ids ride the stage payload (shared across targets).
-  stage_payload.swa_kv_block_ids = task.swa_c128.swa_kv_block_ids;
-  // 并列的 FA 全局索引：Prefill 按索引相等语义配对，不依赖两端 SWA 窗口位置一致。
-  stage_payload.swa_block_idx_offsets = task.swa_c128.swa_block_idx_offsets;
+  // DeepSeek-V4: SWA block ids ride the stage payload (shared across ranks).
+  stage_payload.swa_kv_block_ids = task.decode_topology.swa_kv_block_ids;
+  stage_payload.swa_block_idx_offsets = task.decode_topology.swa_block_idx_offsets;
   std::vector<uint8_t> stage_buf;
   SerializePrefillStagePayload(stage_payload, &stage_buf);
 
@@ -876,6 +987,7 @@ void MooncakeEngineConnector::OnPrefillComplete(const Notification& n) {
   int64_t submit_time_ms = 0;
   LinUCBVec router_feat{};
   bool has_router_feat = false;
+  int reserved_compressor_slot = -1;
   {
     std::lock_guard<std::mutex> lk(state_mu_);
     if (peer_selector_ != nullptr && msg.snapshot.segment_id != 0) {
@@ -893,6 +1005,7 @@ void MooncakeEngineConnector::OnPrefillComplete(const Notification& n) {
     submit_time_ms = it->second.submit_time_ms;
     router_feat = it->second.router_arm_features;
     has_router_feat = it->second.has_router_features;
+    reserved_compressor_slot = it->second.reserved_compressor_slot;
     in_flight_.erase(it);
   }
 
@@ -930,6 +1043,9 @@ void MooncakeEngineConnector::OnPrefillComplete(const Notification& n) {
     prefill_metrics.queue_us = msg.pf_queue_us;
     prefill_metrics.compute_us = msg.pf_compute_us;
     prefill_metrics.send_us = msg.pf_send_us;
+    // DeepSeek-V4 PP cross-stage: relay the chief-reserved compressor slot so the hook can
+    // stamp it onto the request's topology and the remote PP worker adopts the same slot.
+    prefill_metrics.decode_compressor_slot = reserved_compressor_slot;
     cb(msg.req_id, msg.status, msg.generated_tokens, prefill_metrics, peer_server_name, ctx);
   } else {
     KLLM_LOG_WARNING << "OnPrefillComplete: cb=null for req_id=" << msg.req_id;

@@ -442,43 +442,56 @@ static Status SerializeInferRequests(
       SerializeStructuredGeneratorConfig(req->structured_generator_config, ptr, offset);
     }
 
-    // pd_v2: Decode-side KV pool routing. Travels with the **first**
-    // (full) ExecutorInferRequest only — same convention as
-    // structured_generator_config above. Subsequent patches don't
-    // re-transmit. Empty vector = non-pd_v2, no overhead.
-    // 【维护提示】DecodeTargetLite 新增/删除字段时，必须同步修改 4 处，否则字段会静默丢失：
-    //   1) pd_v2/public/pd_v2_types.h        —— DecodeTargetLite 结构体本身
-    //   2) pd_v2/wire/prefill_request_wire.h —— DecodeTarget 的 MSGPACK_DEFINE_MAP（跨节点 wire）
-    //   3) pd_v2/wire/prefill_request_wire.h —— DecodeTarget::ToLite()（wire → runtime）
-    //   4) 本文件的序列化 + 反序列化（engine → executor 进程内 IPC，必须严格对称）
-    // SerializePod/DeserializePod 是顺序字节流，任何一侧漏写/多写都会让后续字段整段串位。
-    SerializePod<size_t>(req->pd_v2.decode_targets.size(), ptr, offset);
-    for (const auto& t : req->pd_v2.decode_targets) {
-      SerializePod<uint32_t>(t.decode_attn_tp_rank_in_group, ptr, offset);
-      SerializePod<uint64_t>(t.kv_pool_base_va, ptr, offset);
-      SerializeVector<int>(t.kv_block_ids, ptr, offset);
-      // pd_v2 prefix-cache 提示（FA）：Decode 侧命中的前缀 block 数与命中 token 偏移。
-      // KV dispatcher 跑在 executor 进程，靠这两个字段跳过 Decode 已命中的前缀 block；
-      // 此前漏传导致 executor 侧恒为 0 —— Decode 开启 prefix cache 后 FA 无法跳过任何块。
-      SerializePod<uint32_t>(t.cached_block_count, ptr, offset);
-      SerializePod<uint32_t>(t.decode_prefix_cache_offset, ptr, offset);
-      // DeepSeek-V4 SWA + c128_state targets (mirror deserialize side below).
-      SerializePod<uint64_t>(t.swa_kv_pool_base_va, ptr, offset);
-      SerializeVector<int>(t.swa_kv_block_ids, ptr, offset);
-      // SWA block 的 FA 全局索引：dispatcher 在 executor 进程按索引相等配对本地 SWA block，
-      // 漏传会退化为无法配对（写不出 SWA 或写错块）。
-      SerializeVector<uint32_t>(t.swa_block_idx_offsets, ptr, offset);
-      SerializePod<uint32_t>(t.swa_cached_block_count, ptr, offset);
-      SerializePod<uint64_t>(t.c128_state_base_va, ptr, offset);
-      SerializePod<int32_t>(t.decode_compressor_slot_id, ptr, offset);
-      SerializePod<uint64_t>(t.c128_slot_stride_bytes, ptr, offset);
-      SerializePod<uint64_t>(t.c4_state_base_va, ptr, offset);
-      SerializePod<uint64_t>(t.c4_slot_stride_bytes, ptr, offset);
-      SerializePod<uint64_t>(t.c4_indexer_state_base_va, ptr, offset);
-      SerializePod<uint64_t>(t.c4_indexer_slot_stride_bytes, ptr, offset);
+    // pd_v2 DecodeTopology: Decode-side KV pool routing (folds DeepSeek-V4
+    // SWA/compressor-state targets into the PP stages model). Travels with
+    // the **first** (full) ExecutorInferRequest only — same convention as
+    // structured_generator_config above. Empty stages = non-pd_v2, no overhead.
+    const auto& topo = req->pd_v2.decode_topology;
+    SerializePod<uint32_t>(topo.attn_tp_decode, ptr, offset);
+    SerializePod<uint32_t>(topo.attn_dp_group_id, ptr, offset);
+    SerializePod<uint64_t>(topo.element_size, ptr, offset);
+    SerializePod<uint32_t>(topo.cached_block_count, ptr, offset);
+    SerializePod<uint32_t>(topo.decode_prefix_cache_offset, ptr, offset);
+    SerializeVector<int>(topo.kv_block_ids, ptr, offset);
+    // DeepSeek-V4 SWA shared fields (mirror deserialize side below).
+    SerializeVector<int>(topo.swa_kv_block_ids, ptr, offset);
+    SerializeVector<uint32_t>(topo.swa_block_idx_offsets, ptr, offset);
+    SerializePod<uint32_t>(topo.swa_cached_block_count, ptr, offset);
+    // DeepSeek-V4 PP cross-stage compressor slot (chief-authority). The ONLY channel that
+    // carries the adopted slot to the remote PP-worker decode executor (the per-stage
+    // state_targets slot lives only in the Prefill-bound topology). -1 when absent.
+    SerializePod<int32_t>(topo.pd_v2_compressor_slot, ptr, offset);
+    SerializePod<size_t>(topo.stages.size(), ptr, offset);
+    for (const auto& st : topo.stages) {
+      SerializePod<uint32_t>(st.stage_idx, ptr, offset);
+      SerializePod<uint32_t>(st.layer_lo, ptr, offset);
+      SerializePod<uint32_t>(st.layer_hi, ptr, offset);
+      SerializePod<uint32_t>(st.nextn_lo, ptr, offset);
+      SerializePod<uint32_t>(st.nextn_hi, ptr, offset);
+      SerializePod<uint32_t>(st.node_layer_num, ptr, offset);
+      SerializeString(st.inference_addr, ptr, offset);
+      SerializePod<uint64_t>(st.block_size, ptr, offset);
+      SerializePod<size_t>(st.kv_pool_base_va.size(), ptr, offset);
+      for (uint64_t va : st.kv_pool_base_va) {
+        SerializePod<uint64_t>(va, ptr, offset);
+      }
+      // Per-layer prefix-sum KV offsets inside one block (non-uniform models;
+      // empty ⇒ legacy element_size stride). Both ends of this IPC are the same
+      // build, so no schema-evolution concern — only keep the two sides in sync.
+      SerializeVector<uint64_t>(st.layer_offsets, ptr, offset);
+      // DeepSeek-V4 per-rank SWA/compressor-state targets.
+      SerializePod<size_t>(st.state_targets.size(), ptr, offset);
+      for (const auto& t : st.state_targets) {
+        SerializePod<uint64_t>(t.swa_kv_pool_base_va, ptr, offset);
+        SerializePod<uint64_t>(t.c128_state_base_va, ptr, offset);
+        SerializePod<int32_t>(t.decode_compressor_slot_id, ptr, offset);
+        SerializePod<uint64_t>(t.c128_slot_stride_bytes, ptr, offset);
+        SerializePod<uint64_t>(t.c4_state_base_va, ptr, offset);
+        SerializePod<uint64_t>(t.c4_slot_stride_bytes, ptr, offset);
+        SerializePod<uint64_t>(t.c4_indexer_state_base_va, ptr, offset);
+        SerializePod<uint64_t>(t.c4_indexer_slot_stride_bytes, ptr, offset);
+      }
     }
-    SerializeString(req->pd_v2.decode_engine_inference_addr, ptr, offset);
-    SerializePod<uint32_t>(req->pd_v2.decode_attn_dp_group_id, ptr, offset);
   }
 
   return Status();
@@ -630,32 +643,54 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
       DeserializeStructuredGeneratorConfig(req->structured_generator_config, ptr, offset);
     }
 
-    // pd_v2: Decode-side KV pool routing (mirror of serialize side above).
     {
-      const size_t target_count = DeserializePod<size_t>(ptr, offset);
-      req->pd_v2_decode_targets.resize(target_count);
-      for (size_t i = 0; i < target_count; ++i) {
-        req->pd_v2_decode_targets[i].decode_attn_tp_rank_in_group = DeserializePod<uint32_t>(ptr, offset);
-        req->pd_v2_decode_targets[i].kv_pool_base_va = DeserializePod<uint64_t>(ptr, offset);
-        DeserializeVector<int>(req->pd_v2_decode_targets[i].kv_block_ids, ptr, offset);
-        // pd_v2 prefix-cache 提示（FA），顺序必须与序列化侧严格一致（见上方维护提示）。
-        req->pd_v2_decode_targets[i].cached_block_count = DeserializePod<uint32_t>(ptr, offset);
-        req->pd_v2_decode_targets[i].decode_prefix_cache_offset = DeserializePod<uint32_t>(ptr, offset);
-        // DeepSeek-V4 SWA + c128_state targets (mirror serialize side above).
-        req->pd_v2_decode_targets[i].swa_kv_pool_base_va = DeserializePod<uint64_t>(ptr, offset);
-        DeserializeVector<int>(req->pd_v2_decode_targets[i].swa_kv_block_ids, ptr, offset);
-        DeserializeVector<uint32_t>(req->pd_v2_decode_targets[i].swa_block_idx_offsets, ptr, offset);
-        req->pd_v2_decode_targets[i].swa_cached_block_count = DeserializePod<uint32_t>(ptr, offset);
-        req->pd_v2_decode_targets[i].c128_state_base_va = DeserializePod<uint64_t>(ptr, offset);
-        req->pd_v2_decode_targets[i].decode_compressor_slot_id = DeserializePod<int32_t>(ptr, offset);
-        req->pd_v2_decode_targets[i].c128_slot_stride_bytes = DeserializePod<uint64_t>(ptr, offset);
-        req->pd_v2_decode_targets[i].c4_state_base_va = DeserializePod<uint64_t>(ptr, offset);
-        req->pd_v2_decode_targets[i].c4_slot_stride_bytes = DeserializePod<uint64_t>(ptr, offset);
-        req->pd_v2_decode_targets[i].c4_indexer_state_base_va = DeserializePod<uint64_t>(ptr, offset);
-        req->pd_v2_decode_targets[i].c4_indexer_slot_stride_bytes = DeserializePod<uint64_t>(ptr, offset);
+      auto& topo = req->pd_v2_decode_topology;
+      topo.attn_tp_decode = DeserializePod<uint32_t>(ptr, offset);
+      topo.attn_dp_group_id = DeserializePod<uint32_t>(ptr, offset);
+      topo.element_size = DeserializePod<uint64_t>(ptr, offset);
+      topo.cached_block_count = DeserializePod<uint32_t>(ptr, offset);
+      topo.decode_prefix_cache_offset = DeserializePod<uint32_t>(ptr, offset);
+      DeserializeVector<int>(topo.kv_block_ids, ptr, offset);
+      // DeepSeek-V4 SWA shared fields (mirror serialize side above).
+      DeserializeVector<int>(topo.swa_kv_block_ids, ptr, offset);
+      DeserializeVector<uint32_t>(topo.swa_block_idx_offsets, ptr, offset);
+      topo.swa_cached_block_count = DeserializePod<uint32_t>(ptr, offset);
+      // DeepSeek-V4 PP cross-stage compressor slot (chief-authority) — mirror serialize.
+      topo.pd_v2_compressor_slot = DeserializePod<int32_t>(ptr, offset);
+      const size_t stage_count = DeserializePod<size_t>(ptr, offset);
+      topo.stages.resize(stage_count);
+      for (size_t i = 0; i < stage_count; ++i) {
+        auto& st = topo.stages[i];
+        st.stage_idx = DeserializePod<uint32_t>(ptr, offset);
+        st.layer_lo = DeserializePod<uint32_t>(ptr, offset);
+        st.layer_hi = DeserializePod<uint32_t>(ptr, offset);
+        st.nextn_lo = DeserializePod<uint32_t>(ptr, offset);
+        st.nextn_hi = DeserializePod<uint32_t>(ptr, offset);
+        st.node_layer_num = DeserializePod<uint32_t>(ptr, offset);
+        st.inference_addr = DeserializeString(ptr, offset);
+        st.block_size = DeserializePod<uint64_t>(ptr, offset);
+        const size_t va_count = DeserializePod<size_t>(ptr, offset);
+        st.kv_pool_base_va.resize(va_count);
+        for (size_t j = 0; j < va_count; ++j) {
+          st.kv_pool_base_va[j] = DeserializePod<uint64_t>(ptr, offset);
+        }
+        // Per-layer prefix-sum KV offsets inside one block (see serialize side).
+        DeserializeVector<uint64_t>(st.layer_offsets, ptr, offset);
+        // DeepSeek-V4 per-rank SWA/compressor-state targets.
+        const size_t state_count = DeserializePod<size_t>(ptr, offset);
+        st.state_targets.resize(state_count);
+        for (size_t k = 0; k < state_count; ++k) {
+          auto& t = st.state_targets[k];
+          t.swa_kv_pool_base_va = DeserializePod<uint64_t>(ptr, offset);
+          t.c128_state_base_va = DeserializePod<uint64_t>(ptr, offset);
+          t.decode_compressor_slot_id = DeserializePod<int32_t>(ptr, offset);
+          t.c128_slot_stride_bytes = DeserializePod<uint64_t>(ptr, offset);
+          t.c4_state_base_va = DeserializePod<uint64_t>(ptr, offset);
+          t.c4_slot_stride_bytes = DeserializePod<uint64_t>(ptr, offset);
+          t.c4_indexer_state_base_va = DeserializePod<uint64_t>(ptr, offset);
+          t.c4_indexer_slot_stride_bytes = DeserializePod<uint64_t>(ptr, offset);
+        }
       }
-      req->pd_v2_decode_engine_inference_addr = DeserializeString(ptr, offset);
-      req->pd_v2_decode_attn_dp_group_id = DeserializePod<uint32_t>(ptr, offset);
     }
 
     infer_reqs.push_back(req);

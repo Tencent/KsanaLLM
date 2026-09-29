@@ -196,9 +196,7 @@ class ExecutorInferRequest {
   // RDMA write. Mirrored from engine InferRequest via ScheduleOutput on
   // first transmission only. Empty = non-pd_v2 request, KV-write hook
   // is a no-op for this req.
-  std::vector<pd_v2::DecodeTargetLite> pd_v2_decode_targets;
-  std::string pd_v2_decode_engine_inference_addr;
-  uint32_t pd_v2_decode_attn_dp_group_id = 0;
+  pd_v2::DecodeTopologyLite pd_v2_decode_topology;
 
   /*******************************************************************
    * State info used in generation

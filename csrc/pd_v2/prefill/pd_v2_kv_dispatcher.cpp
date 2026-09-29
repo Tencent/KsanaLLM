@@ -11,15 +11,18 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include "executor/executor_request_manager.h"
 #include "executor/inflight_resource.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "pd_v2/prefill/pd_v2_kv_barrier.h"
 #include "pd_v2/public/pd_v2_debug_utils.h"
+#include "pd_v2/public/pd_v2_device_checksum.h"
 #include "pd_v2/public/pd_v2_model_traits.h"
 #include "runtime/executor_infer_request.h"
 #include "runtime/infer_stage.h"
@@ -27,6 +30,69 @@
 
 namespace ksana_llm {
 namespace pd_v2 {
+
+namespace {
+
+// Number of leading / trailing entries kept when eliding a long index array.
+constexpr size_t kLogArrayEdgeEntries = 8;
+
+// Bounded rendering of a block-index array for a single log line.
+//
+// The shared Vector2Str() prints the whole array. That is fine for the DEBUG dumps it
+// was written for, but the SWA `missing > 0` ERROR below prints TWO full offset arrays
+// whose length grows with the request length, and its trigger (the two ends' SWA config
+// or version disagreeing) is systemic — once hit it fires for every request, on every
+// layer-range-matching stage. Cap the rendered size instead: head/tail entries are what
+// diagnosis actually needs, and the elided count keeps the line honest.
+//
+// Deliberately local to this TU: utils/string_utils.h's Vector2Str has ~20 unrelated
+// call sites (batch_scheduler/, cache_manager/, engine/, utils/tensor.cpp) that must
+// keep printing in full.
+template <typename T>
+std::string VectorHeadTailStr(const std::vector<T>& vec) {
+  if (vec.size() <= 2 * kLogArrayEdgeEntries) {
+    return Vector2Str(vec);
+  }
+  std::stringstream ss;
+  ss << "(";
+  for (size_t i = 0; i < kLogArrayEdgeEntries; ++i) {
+    ss << vec[i] << ", ";
+  }
+  ss << "...(" << vec.size() << " total)";
+  for (size_t i = vec.size() - kLogArrayEdgeEntries; i < vec.size(); ++i) {
+    ss << ", " << vec[i];
+  }
+  ss << ")";
+  return ss.str();
+}
+
+constexpr size_t kMaxEntriesPerBatch = 256;
+
+// Offset of GLOBAL layer global_l inside decode stage st's KV block; nextn layers
+// sit after the stage's main layers.
+uint32_t DecodeStageLocalOffset(const DecodeStagePlacementLite& st, uint32_t global_l) {
+  if (global_l >= st.layer_lo && global_l <= st.layer_hi) {
+    return global_l - st.layer_lo;
+  }
+  if (st.nextn_lo <= st.nextn_hi && global_l >= st.nextn_lo && global_l <= st.nextn_hi) {
+    const uint32_t main_n = (st.layer_hi >= st.layer_lo) ? (st.layer_hi - st.layer_lo + 1) : 0;
+    return main_n + (global_l - st.nextn_lo);
+  }
+  return 0;
+}
+
+// Intersection of closed ranges [a0, a1] and [b0, b1]; b0 > b1 means b is empty.
+bool IntersectLayerRange(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1, uint32_t* o0, uint32_t* o1) {
+  if (b0 > b1) return false;
+  const uint32_t lo = std::max(a0, b0);
+  const uint32_t hi = std::min(a1, b1);
+  if (lo > hi) return false;
+  *o0 = lo;
+  *o1 = hi;
+  return true;
+}
+
+}  // namespace
 
 PdV2KvDispatcher::PdV2KvDispatcher(Deps deps) : deps_(std::move(deps)) {
   if (deps_.connector == nullptr) {
@@ -68,28 +134,56 @@ void PdV2KvDispatcher::WorkerLoop() {
   }
 }
 
-bool PdV2KvDispatcher::IsChunkEndLayer(uint32_t layer_index) const {
-  if (deps_.num_layers == 0) return false;
-  const uint32_t last_layer = deps_.num_layers - 1;
-  if (layer_index == last_layer) return true;
+const PdV2KvDispatcher::LayerConfig& PdV2KvDispatcher::ResolveConfig() {
+  if (config_resolved_.load(std::memory_order_acquire)) return resolved_config_;
+  std::lock_guard<std::mutex> lk(config_mu_);
+  if (config_resolved_.load(std::memory_order_relaxed)) return resolved_config_;
+
+  LayerConfig cfg;
+  if (deps_.layer_config_provider) {
+    cfg = deps_.layer_config_provider();
+  }
+  if (!cfg.valid || cfg.num_layers == 0) {
+    // Provider unset/invalid (standalone/tests): keep eager Deps values.
+    cfg.num_layers = deps_.num_layers;
+    cfg.pf_lower_layer_idx = deps_.pf_lower_layer_idx;
+    cfg.pf_upper_layer_idx = deps_.pf_upper_layer_idx;
+    cfg.pf_nextn_lo = deps_.pf_nextn_lo;
+    cfg.pf_nextn_hi = deps_.pf_nextn_hi;
+    cfg.valid = true;
+  }
+  resolved_config_ = cfg;
+  config_resolved_.store(true, std::memory_order_release);
+  KLLM_LOG_INFO << "PdV2KvDispatcher: resolved layer config num_layers=" << cfg.num_layers
+                << " pf_lower=" << cfg.pf_lower_layer_idx << " pf_upper=" << cfg.pf_upper_layer_idx << " nextn=["
+                << cfg.pf_nextn_lo << "," << cfg.pf_nextn_hi << "]";
+  return resolved_config_;
+}
+
+bool PdV2KvDispatcher::IsChunkEndLayer(uint32_t local_offset) const {
+  const uint32_t num_layers = resolved_config_.num_layers;
+  if (num_layers == 0) return false;
+  const uint32_t last_layer = num_layers - 1;
+  if (local_offset == last_layer) return true;
   // chunk_size == 0 → "transfer once at final layer only"
   if (deps_.transfer_layer_chunk_size == 0) return false;
-  // (layer_index + 1) % chunk_size == 0 means we just finished a chunk
-  return ((layer_index + 1) % deps_.transfer_layer_chunk_size) == 0;
+  // (local_offset + 1) % chunk_size == 0 means we just finished a chunk
+  return ((local_offset + 1) % deps_.transfer_layer_chunk_size) == 0;
 }
 
-uint32_t PdV2KvDispatcher::ChunkStartOffset(uint32_t layer_index) const {
+uint32_t PdV2KvDispatcher::ChunkStartOffset(uint32_t local_offset) const {
   if (deps_.transfer_layer_chunk_size == 0) return 0;
-  return (layer_index / deps_.transfer_layer_chunk_size) * deps_.transfer_layer_chunk_size;
+  return (local_offset / deps_.transfer_layer_chunk_size) * deps_.transfer_layer_chunk_size;
 }
 
-uint32_t PdV2KvDispatcher::ChunkSize(uint32_t layer_index) const {
-  const uint32_t start = ChunkStartOffset(layer_index);
+uint32_t PdV2KvDispatcher::ChunkSize(uint32_t local_offset) const {
+  const uint32_t start = ChunkStartOffset(local_offset);
+  const uint32_t num_layers = resolved_config_.num_layers;
   if (deps_.transfer_layer_chunk_size == 0) {
     // Whole-model in one shot at final layer
-    return deps_.num_layers;
+    return num_layers;
   }
-  return std::min(deps_.transfer_layer_chunk_size, deps_.num_layers - start);
+  return std::min(deps_.transfer_layer_chunk_size, num_layers - start);
 }
 
 bool PdV2KvDispatcher::TryGetKvShape(size_t* out_block_size, size_t* out_element_size) {
@@ -105,6 +199,26 @@ bool PdV2KvDispatcher::TryGetKvShape(size_t* out_block_size, size_t* out_element
     }
     cached_block_size_ = block_size;
     cached_element_size_ = block_size / num_layers_local;
+    // Non-uniform models (DeepSeek-V4: per-layer KV size follows
+    // compress_ratios[global_layer]) publish an explicit per-layer prefix-sum
+    // table; cached_element_size_ is meaningless for them. An absent table is the
+    // normal answer for a uniform model, so this is best-effort. Validate against
+    // the shape we just read and drop a table that does not match rather than
+    // misaddress every layer.
+    std::vector<uint64_t> offsets;
+    if (deps_.connector->GetLocalKvLayerOffsets(&offsets) && !offsets.empty()) {
+      if (offsets.size() == num_layers_local + 1 && offsets.front() == 0 && offsets.back() == block_size) {
+        cached_layer_offsets_ = std::move(offsets);
+        KLLM_LOG_INFO << "PdV2KvDispatcher: local per-layer KV offset table entries=" << cached_layer_offsets_.size()
+                      << " block_size=" << block_size;
+      } else {
+        KLLM_LOG_ERROR << "PdV2KvDispatcher: local per-layer KV offset table inconsistent with the pool shape "
+                          "(entries="
+                       << offsets.size() << " num_layers=" << num_layers_local << " front=" << offsets.front()
+                       << " back=" << offsets.back() << " block_size=" << block_size
+                       << ") — ignoring it and using the uniform stride";
+      }
+    }
     kv_shape_cached_ = true;
   }
   if (out_block_size) *out_block_size = cached_block_size_;
@@ -112,15 +226,24 @@ bool PdV2KvDispatcher::TryGetKvShape(size_t* out_block_size, size_t* out_element
   return true;
 }
 
+const std::vector<uint64_t>* PdV2KvDispatcher::TryGetKvLayerOffsets() {
+  // Populate the cache (and validate the table) through the shape path so the two
+  // never disagree; a shape that is not ready yet means no table either.
+  if (!TryGetKvShape(nullptr, nullptr)) return nullptr;
+  std::lock_guard<std::mutex> lk(kv_shape_mu_);
+  return cached_layer_offsets_.empty() ? nullptr : &cached_layer_offsets_;
+}
+
 std::vector<PdV2KvDispatcher::ReqDispatchPlan> PdV2KvDispatcher::BuildDispatchPlans(int rank, uint64_t epoch_id) const {
   std::vector<ReqDispatchPlan> plans;
   const std::vector<std::shared_ptr<ExecutorInferRequest>>* live_reqs_ptr = nullptr;
   auto reqs_it = reqs_by_epoch_.find(epoch_id);
   if (reqs_it != reqs_by_epoch_.end()) live_reqs_ptr = &reqs_it->second;
-  if (live_reqs_ptr == nullptr) return plans;  // batch not captured / already cleaned
+  if (live_reqs_ptr == nullptr) return plans;
   for (auto& req : *live_reqs_ptr) {
     if (req == nullptr) continue;
-    if (req->pd_v2_decode_targets.empty()) continue;
+    const auto& topo = req->pd_v2_decode_topology;
+    if (topo.empty()) continue;
     if (req->infer_stage != InferStage::kContext && req->step != 0) continue;
     if (!req->is_last_prefill_step) {
       KLLM_LOG_DEBUG << "PdV2KvDispatcher[split_fuse_defer] req=" << req->req_id << " my_rank=" << rank
@@ -128,69 +251,95 @@ std::vector<PdV2KvDispatcher::ReqDispatchPlan> PdV2KvDispatcher::BuildDispatchPl
       continue;
     }
 
-    const uint32_t d_attn_tp = static_cast<uint32_t>(req->pd_v2_decode_targets.size());
-    const DecodeTargetLite* picked = nullptr;
-    uint32_t target_device_id = 0;
-    for (const auto& t : req->pd_v2_decode_targets) {
-      const uint32_t did = req->pd_v2_decode_attn_dp_group_id * d_attn_tp + t.decode_attn_tp_rank_in_group;
-      if (static_cast<int>(did) == rank) {
-        picked = &t;
-        target_device_id = did;
-        break;
-      }
-    }
-    if (picked == nullptr) {
-      // Not this Prefill rank's DecodeTarget.
+    const uint32_t d_attn_tp = topo.attn_tp_decode == 0 ? 1 : topo.attn_tp_decode;
+    const int base = static_cast<int>(topo.attn_dp_group_id * d_attn_tp);
+    if (rank < base || rank >= base + static_cast<int>(d_attn_tp)) {
       KLLM_LOG_DEBUG << "PdV2KvDispatcher[skip] req=" << req->req_id << " my_rank=" << rank
-                     << " d_gid=" << req->pd_v2_decode_attn_dp_group_id << " d_attn_tp=" << d_attn_tp
-                     << " prefill_tp=" << deps_.prefill_tp;
+                     << " d_gid=" << topo.attn_dp_group_id << " d_attn_tp=" << d_attn_tp;
       continue;
     }
-    KLLM_LOG_DEBUG << "PdV2KvDispatcher[route] req=" << req->req_id << " my_rank=" << rank
-                   << " d_gid=" << req->pd_v2_decode_attn_dp_group_id << " d_attn_tp=" << d_attn_tp
-                   << " r=" << picked->decode_attn_tp_rank_in_group << " target_device_id=" << target_device_id;
+    const uint32_t tp_rank = static_cast<uint32_t>(rank - base);
+    const uint32_t target_device_id = topo.attn_dp_group_id * d_attn_tp + tp_rank;
 
     ReqDispatchPlan plan;
     plan.req = req;
-    plan.picked = picked;
-    plan.target_server_name = req->pd_v2_decode_engine_inference_addr + ".exec.r" + std::to_string(target_device_id);
+    plan.cached = topo.cached_block_count;
     const int attn_dp_rank_id =
         deps_.prefill_attn_tp_per_dp == 0 ? 0 : (rank % static_cast<int>(deps_.prefill_attn_tp_per_dp));
     plan.block_ptrs = req->GetBlockPtrs(attn_dp_rank_id);
-    plan.cached = picked->cached_block_count;
-    if (plan.cached > 0) {
-      KLLM_LOG_DEBUG << "PdV2KvDispatcher[prefix_cache_skip] req=" << req->req_id
-                     << " cached_block_count=" << plan.cached
-                     << " (decode_prefix_cache_offset_tokens=" << picked->decode_prefix_cache_offset
-                     << ") total_blocks=" << picked->kv_block_ids.size() << " writing_from=" << plan.cached;
-    }
-    if (plan.block_ptrs.size() < picked->kv_block_ids.size()) {
+    if (plan.block_ptrs.size() < topo.kv_block_ids.size()) {
       KLLM_LOG_ERROR << "PdV2KvDispatcher: kv_cache_blocks size " << plan.block_ptrs.size()
-                     << " < target.kv_block_ids size " << picked->kv_block_ids.size() << " for req " << req->req_id;
-      continue;  // malformed — skip (matches prior per-layer behavior)
+                     << " < topology.kv_block_ids size " << topo.kv_block_ids.size() << " for req " << req->req_id;
+      continue;
     }
+    // Build per-stage KV targets (PP: one StageTarget per decode PP stage;
+    // exactly one in phase A).
+    for (const auto& st : topo.stages) {
+      if (tp_rank >= st.kv_pool_base_va.size()) {
+        KLLM_LOG_ERROR << "PdV2KvDispatcher: stage " << st.stage_idx << " kv_pool_base_va size "
+                       << st.kv_pool_base_va.size() << " <= tp_rank " << tp_rank;
+        continue;
+      }
+      // Fail closed on a stage that cannot be addressed. block_size is the
+      // per-block stride of the FA target formula below; a zero stride (Decode's
+      // GetLocalKvPoolShape failed at topology-sync time, see
+      // inference_engine.cpp SyncPdV2DecodeTopology*) stacks EVERY block onto
+      // block 0, and a zero base VA sends the whole request's KV to remote VA 0.
+      // Both corrupt silently: no crash, no log, just a wrong generation. Drop
+      // the stage instead — with no usable stage the plan is skipped below and
+      // the request fails at the KV-done barrier rather than decoding garbage.
+      if (st.block_size == 0 || st.kv_pool_base_va[tp_rank] == 0) {
+        KLLM_LOG_ERROR << "PdV2KvDispatcher: stage " << st.stage_idx << " unaddressable for req " << req->req_id
+                       << " (block_size=" << st.block_size << " kv_pool_base_va[" << tp_rank
+                       << "]=" << Hex(st.kv_pool_base_va[tp_rank]) << "); dropping stage";
+        continue;
+      }
+      StageTarget tgt;
+      tgt.stage = &st;
+      tgt.kv_pool_base_va = st.kv_pool_base_va[tp_rank];
+      tgt.block_size = st.block_size;
+      tgt.target_server_name = st.inference_addr + ".exec.r" + std::to_string(target_device_id);
+      // DeepSeek-V4 per-rank SWA/compressor-state target for this stage.
+      tgt.state = tp_rank < st.state_targets.size() ? &st.state_targets[tp_rank] : nullptr;
+      plan.stages.push_back(std::move(tgt));
+    }
+    if (plan.stages.empty()) continue;
 
     // DeepSeek-V4 SWA source pointers: this Prefill rank's own SWA blocks.
-    // 注意：Prefill 侧的 SWA 块数/覆盖区间与 Decode 侧【可以不同】—— Decode 已把目标收敛为 decode
-    // 滑窗需要的尾部 W 块，而 Prefill 侧持有自己完整的 SWA 窗口，两端 prefix 命中范围与预留块数
-    // 也未必一致。emit_swa_c128 按 FA 全局索引【语义配对】写入，数量/位置不等是正常情形，绝不能
-    // "数量不等就整段丢弃"（那会让 Decode 的滑窗 SWA 全为脏数据 → decode 乱码）。
-    // 这里只校验 swa_block_ptrs 与 Prefill【自身】的 offset 数组长度一致（二者同源于
-    // swa_kv_cache_blocks，GetSWABlockPtrs 逐块解析），不一致才是真正的内部异常并丢弃。
-    if (!picked->swa_kv_block_ids.empty()) {
+    // 注意：P 与 D **各自**复用自己的 prefix cache（上游 MR !2036 起 D 也自查 prefix cache），
+    // 因此两端持有的 SWA block 集合在【数量和位置上都可能不同】：P 侧受自身滑窗有效性截断，
+    // D 侧则跳过了 swa_cached_block_count 个共享前缀块。所以不能按数组下标或尾部对齐，
+    // EmitStateTransfers 一律按 FA 全局 block 索引配对（p_offsets ↔ d_offsets），D 侧配不上的位置
+    // 计入 missing 并让请求显式失败。
+    // 这里只校验 swa_block_ptrs 与 P 自身的 offset 数组长度一致（二者同源于 swa_kv_cache_blocks，
+    // GetSWABlockPtrs 逐块解析）。不一致说明本 rank 的 SWA 源数据自相矛盾，是真正的异常：
+    // 清空指针数组并置 swa_broken，由 EmitStateTransfers 在层区间 gate 通过后判请求失败
+    // （不能在这里直接判失败——本 stage 可能本就不该收 SWA，那是合法情形）。
+    // swa_kv_block_ids 现为 topology 级字段（所有 attn-TP rank 共享同一逻辑块布局）。
+    if (!topo.swa_kv_block_ids.empty()) {
       plan.swa_block_ptrs = req->GetSWABlockPtrs(attn_dp_rank_id);
       if (plan.swa_block_ptrs.size() != req->swa_kv_cache_block_idx_offsets.size()) {
         KLLM_LOG_ERROR << "PdV2KvDispatcher: swa_block_ptrs size " << plan.swa_block_ptrs.size()
                        << " != swa_kv_cache_block_idx_offsets size " << req->swa_kv_cache_block_idx_offsets.size()
-                       << " for req " << req->req_id << " — skipping SWA transfer for this req";
-        plan.swa_block_ptrs.clear();  // fail-safe: drop SWA (barrier still fires on FA)
+                       << " for req " << req->req_id << " — SWA source is inconsistent, request will fail";
+        plan.swa_block_ptrs.clear();
+        plan.swa_broken = true;  // EmitStateTransfers turns this into any_failed after the layer-range gate
       }
     }
 
-    // DeepSeek-V4 c128_state source: resolve this Prefill executor's local c128
-    // slot pointer for the request (base + prefill_slot_id * slot_stride).
-    if (picked->decode_compressor_slot_id >= 0 && deps_.inflight_resource_mgr != nullptr &&
-        deps_.connector != nullptr) {
+    // DeepSeek-V4 c128/c4/c4-indexer_state SOURCE (this Prefill executor's local
+    // slot pointers). Gated on the Decode side having reserved a compressor slot
+    // — i.e. some stage's per-rank state target carries decode_compressor_slot_id
+    // >= 0. The physical target (Decode slot VA) lives in that state target and
+    // is consumed by EmitStateTransfers.
+    bool decode_reserved_slot = false;
+    for (const auto& tgt : plan.stages) {
+      if (tgt.state != nullptr && tgt.state->decode_compressor_slot_id >= 0) {
+        decode_reserved_slot = true;
+        break;
+      }
+    }
+    if (decode_reserved_slot && deps_.inflight_resource_mgr != nullptr && deps_.connector != nullptr) {
       auto* slot_res = deps_.inflight_resource_mgr->GetTypedResource<CompressorSlotResource>("compressor_slot");
       const bool slot_ready = slot_res != nullptr && slot_res->Has(static_cast<int64_t>(req->req_id));
       // Under-scheduler-invariant read is safe here: the executor is still
@@ -236,25 +385,22 @@ std::vector<PdV2KvDispatcher::ReqDispatchPlan> PdV2KvDispatcher::BuildDispatchPl
     }
 
     // ===== PD 传输前 (P传输前 / Prefill 侧解析出的传输计划) 详细日志 =====
-    // 每个 epoch 每个 req 每个 rank 打一次，汇总本 rank 将要 RDMA 写给 Decode 的全部内容。
+    // 每个 epoch 每个 req 每个 rank 打一次。SWA/state 目标取首个 stage 的 per-rank state
+    // target（phase A 只有一个 decode stage）。
+    const DecodeRankStateTargetLite* dbg_state = plan.stages.front().state;
     KLLM_LOG_DEBUG << "[PD-DUMP][P传输前] rank=" << rank << " req=" << req->req_id
-                   << " peer=" << plan.target_server_name << " | FA: local_block_ptrs=" << plan.block_ptrs.size()
-                   << " kv_block_ids(" << Vector2Str(picked->kv_block_ids) << ") cached_block_count=" << plan.cached
-                   << " decode_prefix_cache_offset=" << picked->decode_prefix_cache_offset << " will_write_blocks="
-                   << (picked->kv_block_ids.size() > plan.cached ? picked->kv_block_ids.size() - plan.cached : 0)
-                   << " kv_pool_base_va=" << Hex(picked->kv_pool_base_va)
+                   << " peer=" << plan.stages.front().target_server_name
+                   << " | FA: local_block_ptrs=" << plan.block_ptrs.size() << " kv_block_ids("
+                   << Vector2Str(topo.kv_block_ids) << ") cached_block_count=" << plan.cached
+                   << " decode_prefix_cache_offset=" << topo.decode_prefix_cache_offset << " will_write_blocks="
+                   << (topo.kv_block_ids.size() > plan.cached ? topo.kv_block_ids.size() - plan.cached : 0)
                    << " | SWA: local_swa_block_ptrs=" << plan.swa_block_ptrs.size() << " swa_kv_block_ids("
-                   << Vector2Str(picked->swa_kv_block_ids)
-                   << ") swa_cached_block_count=" << picked->swa_cached_block_count
-                   << " swa_kv_pool_base_va=" << Hex(picked->swa_kv_pool_base_va)
-                   << " | STATE: decode_compressor_slot_id=" << picked->decode_compressor_slot_id
+                   << Vector2Str(topo.swa_kv_block_ids) << ") swa_cached_block_count=" << topo.swa_cached_block_count
+                   << " swa_kv_pool_base_va=" << Hex(dbg_state ? dbg_state->swa_kv_pool_base_va : 0)
+                   << " | STATE: decode_compressor_slot_id=" << (dbg_state ? dbg_state->decode_compressor_slot_id : -1)
                    << " c128_src=" << (plan.c128_src ? "Y" : "N") << " c128_len=" << plan.c128_len
-                   << " c128_base=" << Hex(picked->c128_state_base_va)
-                   << " c128_stride=" << picked->c128_slot_stride_bytes << " c4_src=" << (plan.c4_src ? "Y" : "N")
-                   << " c4_len=" << plan.c4_len << " c4_base=" << Hex(picked->c4_state_base_va)
-                   << " c4_stride=" << picked->c4_slot_stride_bytes << " c4i_src=" << (plan.c4_indexer_src ? "Y" : "N")
-                   << " c4i_len=" << plan.c4_indexer_len << " c4i_base=" << Hex(picked->c4_indexer_state_base_va)
-                   << " c4i_stride=" << picked->c4_indexer_slot_stride_bytes;
+                   << " c4_src=" << (plan.c4_src ? "Y" : "N") << " c4_len=" << plan.c4_len
+                   << " c4i_src=" << (plan.c4_indexer_src ? "Y" : "N") << " c4i_len=" << plan.c4_indexer_len;
 
     plans.push_back(std::move(plan));
   }
@@ -263,326 +409,519 @@ std::vector<PdV2KvDispatcher::ReqDispatchPlan> PdV2KvDispatcher::BuildDispatchPl
 
 void PdV2KvDispatcher::OnLayerComplete(int rank, uint64_t epoch_id, int layer_index) {
   if (deps_.connector == nullptr || deps_.request_manager == nullptr) return;
-  if (layer_index < 0 || static_cast<uint32_t>(layer_index) >= deps_.num_layers) return;
-  const uint32_t li = static_cast<uint32_t>(layer_index);
-  if (!IsChunkEndLayer(li)) return;
+  if (layer_index < 0) return;
+  // Resolve THIS node's post-PP-sync layer bounds once (real inference time is
+  // well after ResetPipelineConfig, so the provider now sees the synced range).
+  ResolveConfig();
+  // The attention layer reports a NODE-LOCAL 0-based layer index (flash_mla uses
+  // layer_index_ as a per-node KV-pool offset), so treat it as local directly.
+  // Under PP each stage records only its own [0, num_layers) slice; ignore any
+  // index outside this node's local range.
+  const uint32_t local_off = static_cast<uint32_t>(layer_index);
+  if (local_off >= resolved_config_.num_layers) return;
+  if (!IsChunkEndLayer(local_off)) return;
 
   KLLM_LOG_DEBUG << "PdV2KvDispatcher::OnLayerComplete rank=" << rank << " epoch=" << epoch_id
-                 << " layer=" << layer_index << " chunk-end -> enqueue";
+                 << " local_layer=" << local_off << " chunk-end -> enqueue";
   submitted_tasks_.fetch_add(1, std::memory_order_relaxed);
+  // Queue payload carries the LOCAL index; DispatchChunkEnd consumes it as-is.
   submit_queue_.Put(SubmitTask{SubmitTask::Kind::kChunkEnd, rank, epoch_id, layer_index});
 }
 
 void PdV2KvDispatcher::DispatchChunkEnd(int rank, uint64_t epoch_id, int layer_index) {
-  const uint32_t li = static_cast<uint32_t>(layer_index);
-  size_t block_size = 0, element_size = 0;
-  if (!TryGetKvShape(&block_size, &element_size)) {
+  const LayerConfig& cfg = resolved_config_;
+  const uint32_t li = static_cast<uint32_t>(layer_index);  // node-local 0-based offset
+  if (li >= cfg.num_layers) return;
+  // Each PP stage fires the KV-done barrier at ITS OWN last local layer; the
+  // entry's expected_node_reports == pp_world_size is only satisfied when every
+  // stage reports, so gate on the resolved node-local count (not a global idx).
+  const bool is_node_last = (li == cfg.num_layers - 1);
+  size_t element_size = 0;
+  if (!TryGetKvShape(nullptr, &element_size)) {
     KLLM_LOG_WARNING << "PdV2KvDispatcher: KV pool shape unavailable, skipping layer " << layer_index;
     return;
   }
+  // This node's per-layer main-KV offset table, or null for a uniform model. Paired
+  // per stage with the peer's table; the uniform element_size stride is used only
+  // when BOTH sides lack a table.
+  const std::vector<uint64_t>* src_tbl = TryGetKvLayerOffsets();
   const uint32_t chunk_start = ChunkStartOffset(li);
   const uint32_t chunk_size = ChunkSize(li);
-  const size_t chunk_bytes = element_size * static_cast<size_t>(chunk_size);
-  const size_t chunk_byte_offset = element_size * static_cast<size_t>(chunk_start);
+  const std::vector<GlobalSpan> chunk_spans = BuildChunkSpans(chunk_start, chunk_size);
+  const std::shared_ptr<std::vector<ReqDispatchPlan>> plans = GetOrBuildEpochPlans(rank, epoch_id);
 
-  // Build plans once per epoch (routing/blocks are forward-invariant); strong
-  // refs keep reqs alive after EraseRequest. Erased on final layer.
-  std::shared_ptr<std::vector<ReqDispatchPlan>> plans;
-  {
-    std::lock_guard<std::mutex> lk(batch_reqs_mu_);
-    auto it = dispatch_plans_by_epoch_.find(epoch_id);
-    if (it == dispatch_plans_by_epoch_.end()) {
-      auto built = std::make_shared<std::vector<ReqDispatchPlan>>(BuildDispatchPlans(rank, epoch_id));
-      it = dispatch_plans_by_epoch_.emplace(epoch_id, std::move(built)).first;
-      constexpr size_t kPendingEpochWarnThreshold = 64;
-      if (dispatch_plans_by_epoch_.size() >= kPendingEpochWarnThreshold) {
-        KLLM_LOG_WARNING << "PdV2KvDispatcher: dispatch_plans_by_epoch_ size=" << dispatch_plans_by_epoch_.size()
-                         << " exceeds threshold; epochs may be leaking (OnEpochEnd not firing?)";
-      }
-    }
-    plans = it->second;  // copy shared_ptr; submit outside lock
-  }
-  for (auto& plan : *plans) {
+  for (const auto& plan : *plans) {
     const auto& req = plan.req;
-    const DecodeTargetLite* picked = plan.picked;
-    const std::string& target_server_name = plan.target_server_name;
-    const std::vector<void*>& block_ptrs = plan.block_ptrs;
-    const uint32_t cached = plan.cached;
+    const uint64_t req_id = static_cast<uint64_t>(req->req_id);
+    const auto& topo = req->pd_v2_decode_topology;
 
-    // 在模型最后一层，写入本请求的 SWA block（源 = 本地 SWA block 指针，
-    // 目标 = Decode SWA pool）以及 c128 / c4 / c4-indexer state slot（源 = 本地 slot，
-    // 目标 = Decode slot）。
-    // SWA 按 FA 全局索引语义配对、至多 W 块（decode 滑窗所需），并跳过 Decode 已命中的共享块；
-    // 三份 compressor state 仍整 slot 直传。该段在最终层触发一次，与 FA 的 prefix-cache
-    // 跳过分支相互独立。返回 true 表示存在提交失败的写入。
-    // 当 plan 未携带 SWA / c128 源（非 DSv4 请求）时为空操作。
-    auto emit_swa_c128 = [&](const ReqDispatchPlan& p) -> bool {
-      constexpr size_t kMaxSwaEntriesPerBatch = 256;
-      const DecodeTargetLite* pk = p.picked;
-      const uint64_t rid = static_cast<uint64_t>(p.req->req_id);
-      bool any_failed = false;
-
-      // ---- SWA 整块写入：按 FA 全局索引精确配对，至多写 W 块 ----
-      if (!p.swa_block_ptrs.empty() && pk->swa_kv_pool_base_va != 0) {
-        uint64_t swa_base = 0, swa_total = 0;
-        size_t swa_block_size = 0, swa_num = 0;
-        if (deps_.connector->GetLocalSwaPoolShape(&swa_base, &swa_total, &swa_block_size, &swa_num) &&
-            swa_block_size > 0) {
-          // 【寻址方式：按 FA 全局 block 索引精确配对】
-          // Decode 侧在派发前已把 SWA 收敛为 decode 滑窗真正需要的尾部 W 块（见 pd_v2_decode_hook.cpp
-          // 的 DropUnbackedSwaBlocks 调用），并把每块的 FA 全局索引随 stage payload 一并送来
-          // （pk->swa_block_idx_offsets，与 pk->swa_kv_block_ids 一一对应）。本地侧
-          // p.req->swa_kv_cache_block_idx_offsets 是同一语义的 FA 全局索引，故按【索引相等】配对。
-          //
-          // 【为什么不能按数组尾部对齐 —— 已实测的乱码根因】
-          // 两端 SWA 窗口覆盖的 FA 区间【不保证相同】：各自的 prefix 命中范围、为将生成 token 预留
-          // 的块数都可能不同（mtp/DSpark 开启时尤其明显）。实测 input=1014 时 Prefill 侧
-          // offsets={0,1,2,3,4}、Decode 目标 offsets={2,3}：尾部对齐会把 Prefill 的 offset 4 写进
-          // Decode 的 offset 3（decode 首步滑窗最关键的块），SWA KV 整体错位一块 → 从第二个 token
-          // 起乱码。按 FA 索引配对与两端块数/位置关系完全解耦，是唯一稳妥的语义。
-          // 【也不能用 offset 直接索引 Decode 数组】：pk->swa_kv_block_ids 是紧凑数组（下标 0..d_n-1），
-          // 用 FA offset 索引必然越界（历史上导致 SWA 一块都没传出去）。
-          //
-          // 【必须跳过头部 swa_cached 个共享块】它们是 Decode prefix cache 命中的块，内容有效且与
-          // 其它请求【物理共享】(content_fixed)。整块重写会覆盖别人正在 decode 的滑窗 KV，立即乱码。
-          const std::vector<size_t>& p_offsets = p.req->swa_kv_cache_block_idx_offsets;
-          const size_t p_n = std::min(p.swa_block_ptrs.size(), p_offsets.size());
-          const size_t d_n = pk->swa_kv_block_ids.size();
-          const size_t d_off_n = pk->swa_block_idx_offsets.size();
-          const size_t swa_cached = static_cast<size_t>(pk->swa_cached_block_count);
-          const size_t swa_window_block_num = SwaWindowBlockNum();
-
-          // 本地 FA 索引 → swa_block_ptrs 下标，供按语义查找。规模 ≤ 本地 SWA 窗口块数。
-          std::unordered_map<uint32_t, size_t> p_offset_to_idx;
-          p_offset_to_idx.reserve(p_n);
-          for (size_t i = 0; i < p_n; ++i) {
-            p_offset_to_idx.emplace(static_cast<uint32_t>(p_offsets[i]), i);
-          }
-
-          // 目标数组按 FA 索引升序：头部 swa_cached 个是 Decode 命中的共享块，不可覆写；
-          // 其余从尾部往前取 decode 滑窗真正需要的最近 W 块。
-          const size_t d_begin = std::min(swa_cached, d_n);
-          const size_t d_writable = d_n - d_begin;
-          const size_t d_want = (swa_window_block_num > 0) ? std::min(d_writable, swa_window_block_num) : d_writable;
-
-          std::vector<PdV2ConnectorInterface::KvWriteEntry> sw_entries;
-          sw_entries.reserve(std::min(kMaxSwaEntriesPerBatch, d_want));
-          auto flush_sw = [&]() {
-            if (sw_entries.empty()) return;
-            uint64_t batch_id = 0;
-            Status s =
-                deps_.connector->SubmitWriteBatchAsyncForRequest(p.target_server_name, sw_entries, rid, &batch_id);
-            if (!s.OK()) {
-              any_failed = true;
-              KLLM_LOG_WARNING << "PdV2KvDispatcher: SWA SubmitWriteBatchAsync failed req=" << rid
-                               << " blocks=" << sw_entries.size() << " err=" << s.GetMessage();
-            }
-            sw_entries.clear();
-          };
-
-          size_t wrote = 0, missing = 0;
-          for (size_t k = 0; k < d_want; ++k) {
-            const size_t di = d_n - 1 - k;  // 目标下标：从最新块往前
-            if (di >= d_off_n) {
-              // Decode 未提供该块的 FA 索引（对端版本过旧 / payload 异常）：无法安全配对，跳过而
-              // 不是猜一个位置写 —— 写错块会立刻造成乱码，留空则由 content_fixed 机制兜住。
-              ++missing;
-              continue;
-            }
-            const auto it = p_offset_to_idx.find(pk->swa_block_idx_offsets[di]);
-            if (it == p_offset_to_idx.end()) {
-              // 本地没有该 FA 索引对应的 SWA block（Decode 需要但 Prefill 侧窗口未覆盖）。
-              ++missing;
-              continue;
-            }
-            void* source = p.swa_block_ptrs[it->second];
-            const uint64_t target = pk->swa_kv_pool_base_va + static_cast<uint64_t>(pk->swa_kv_block_ids[di]) *
-                                                                  static_cast<uint64_t>(swa_block_size);
-            sw_entries.push_back({target, source, swa_block_size});
-            ++wrote;
-            if (sw_entries.size() >= kMaxSwaEntriesPerBatch) flush_sw();
-          }
-          flush_sw();
-          // 正常路径下 missing 恒为 0：Decode 需要的每个 FA 索引，Prefill 都算过并持有对应 SWA block。
-          // 非 0 说明 Decode 有滑窗位置拿不到 KV（留下从未写入的脏 SWA）——这是功能性错误而非可
-          // 忽略的降级：decode 下一步滑窗读到空块就是乱码。典型诱因：两端 sliding_window /
-          // block_token_num 配置不一致、对端为旧版本未携带 swa_block_idx_offsets（d_off_n==0 ⇒
-          // 全部 missing，混部升级场景）、或本地 SWA 指针被 fail-safe 清空。
-          // 因此必须计入 any_failed（barrier 会带 dispatch_failed 上报，Decode 端收到 kFailed、
-          // 请求显式失败并可重试），而不是静默留脏块等乱码。
-          if (missing > 0) {
-            any_failed = true;
-            KLLM_LOG_ERROR << "PdV2KvDispatcher: SWA offset match missing req=" << rid << " missing=" << missing
-                           << " wrote=" << wrote << " p_swa=" << p_n << " d_swa=" << d_n
-                           << " swa_cached=" << swa_cached << " d_want=" << d_want
-                           << " W=" << swa_window_block_num << " p_offsets(" << Vector2Str(p_offsets)
-                           << ") d_offsets(" << Vector2Str(pk->swa_block_idx_offsets)
-                           << ") → Decode 侧有 SWA 位置未收到 KV，本次传输标记失败；"
-                              "请检查两端 SWA 配置/版本是否一致（PD 双端需同版本升级）";
-          }
-          KLLM_LOG_DEBUG << "[PD-DUMP][P传输前-SWA] req=" << rid << " peer=" << p.target_server_name
-                         << " wrote_blocks=" << wrote << " missing=" << missing << " p_swa=" << p_n
-                         << " d_swa=" << d_n << " swa_cached=" << swa_cached << " d_want=" << d_want
-                         << " W=" << swa_window_block_num << " swa_block_size=" << swa_block_size
-                         << " swa_kv_pool_base_va=" << Hex(pk->swa_kv_pool_base_va) << " p_offsets("
-                         << Vector2Str(p_offsets) << ") d_offsets(" << Vector2Str(pk->swa_block_idx_offsets)
-                         << ") target_swa_block_ids(" << Vector2Str(pk->swa_kv_block_ids) << ")";
-        } else {
-          any_failed = true;
-          KLLM_LOG_WARNING << "PdV2KvDispatcher: SWA pool shape unavailable, skipping SWA write req=" << rid;
-        }
-      }
-
-      // ---- c128_state whole-slot write ----
-      if (p.c128_src != nullptr && p.c128_len > 0 && pk->decode_compressor_slot_id >= 0 &&
-          pk->c128_state_base_va != 0 && pk->c128_slot_stride_bytes > 0) {
-        const uint64_t target =
-            pk->c128_state_base_va + static_cast<uint64_t>(pk->decode_compressor_slot_id) * pk->c128_slot_stride_bytes;
-        const size_t len = std::min(p.c128_len, static_cast<size_t>(pk->c128_slot_stride_bytes));
-        std::vector<PdV2ConnectorInterface::KvWriteEntry> c128_entries;
-        c128_entries.push_back({target, p.c128_src, len});
-        uint64_t batch_id = 0;
-        Status s = deps_.connector->SubmitWriteBatchAsyncForRequest(p.target_server_name, c128_entries, rid, &batch_id);
-        if (!s.OK()) {
-          any_failed = true;
-          KLLM_LOG_WARNING << "PdV2KvDispatcher: c128 SubmitWriteBatchAsync failed req=" << rid
-                           << " err=" << s.GetMessage();
-        } else {
-          KLLM_LOG_DEBUG << "[PD-DUMP][P传输前-c128] req=" << rid << " peer=" << p.target_server_name
-                         << " slot=" << pk->decode_compressor_slot_id << " len=" << len << " src_len=" << p.c128_len
-                         << " target_va=" << Hex(target) << " base=" << Hex(pk->c128_state_base_va)
-                         << " stride=" << pk->c128_slot_stride_bytes;
-        }
-      }
-
-      // ---- c4_state whole-slot write (same slot id; independent base/stride) ----
-      if (p.c4_src != nullptr && p.c4_len > 0 && pk->decode_compressor_slot_id >= 0 && pk->c4_state_base_va != 0 &&
-          pk->c4_slot_stride_bytes > 0) {
-        const uint64_t target =
-            pk->c4_state_base_va + static_cast<uint64_t>(pk->decode_compressor_slot_id) * pk->c4_slot_stride_bytes;
-        const size_t len = std::min(p.c4_len, static_cast<size_t>(pk->c4_slot_stride_bytes));
-        std::vector<PdV2ConnectorInterface::KvWriteEntry> c4_entries;
-        c4_entries.push_back({target, p.c4_src, len});
-        uint64_t batch_id = 0;
-        Status s = deps_.connector->SubmitWriteBatchAsyncForRequest(p.target_server_name, c4_entries, rid, &batch_id);
-        if (!s.OK()) {
-          any_failed = true;
-          KLLM_LOG_WARNING << "PdV2KvDispatcher: c4 SubmitWriteBatchAsync failed req=" << rid
-                           << " err=" << s.GetMessage();
-        } else {
-          KLLM_LOG_DEBUG << "[PD-DUMP][P传输前-c4] req=" << rid << " peer=" << p.target_server_name
-                         << " slot=" << pk->decode_compressor_slot_id << " len=" << len << " src_len=" << p.c4_len
-                         << " target_va=" << Hex(target) << " base=" << Hex(pk->c4_state_base_va)
-                         << " stride=" << pk->c4_slot_stride_bytes;
-        }
-      }
-
-      // ---- c4-indexer_state whole-slot write (same slot id; independent base/stride) ----
-      if (p.c4_indexer_src != nullptr && p.c4_indexer_len > 0 && pk->decode_compressor_slot_id >= 0 &&
-          pk->c4_indexer_state_base_va != 0 && pk->c4_indexer_slot_stride_bytes > 0) {
-        const uint64_t target = pk->c4_indexer_state_base_va +
-                                static_cast<uint64_t>(pk->decode_compressor_slot_id) * pk->c4_indexer_slot_stride_bytes;
-        const size_t len = std::min(p.c4_indexer_len, static_cast<size_t>(pk->c4_indexer_slot_stride_bytes));
-        std::vector<PdV2ConnectorInterface::KvWriteEntry> c4i_entries;
-        c4i_entries.push_back({target, p.c4_indexer_src, len});
-        uint64_t batch_id = 0;
-        Status s = deps_.connector->SubmitWriteBatchAsyncForRequest(p.target_server_name, c4i_entries, rid, &batch_id);
-        if (!s.OK()) {
-          any_failed = true;
-          KLLM_LOG_WARNING << "PdV2KvDispatcher: c4-indexer SubmitWriteBatchAsync failed req=" << rid
-                           << " err=" << s.GetMessage();
-        } else {
-          KLLM_LOG_DEBUG << "[PD-DUMP][P传输前-c4indexer] req=" << rid << " peer=" << p.target_server_name
-                         << " slot=" << pk->decode_compressor_slot_id << " len=" << len
-                         << " src_len=" << p.c4_indexer_len << " target_va=" << Hex(target)
-                         << " base=" << Hex(pk->c4_indexer_state_base_va)
-                         << " stride=" << pk->c4_indexer_slot_stride_bytes;
-        }
-      }
-      return any_failed;
-    };
-
-    // pd_v2 prefix-cache aware: skip the leading `cached` blocks (Decode
-    // already has valid K/V there from a shared-prefix request). Source
-    // (Prefill local pool) and target (Decode pool) indices advance in
-    // lockstep, so iteration starts at `cached` instead of 0.
-    if (cached >= picked->kv_block_ids.size()) {
-      // Full prefix hit: nothing to write; still notify barrier on final layer.
-      if (li == deps_.num_layers - 1 && deps_.barrier != nullptr) {
-        // SWA / c128 are full-transferred regardless of FA prefix-cache hit.
-        if (emit_swa_c128(plan)) MarkDispatchFailed(static_cast<uint64_t>(req->req_id));
-        const bool dispatch_failed = TakeDispatchFailed(static_cast<uint64_t>(req->req_id));
-        deps_.barrier->WaitAndNotify(static_cast<uint64_t>(req->req_id), dispatch_failed);
+    if (topo.element_size != 0 && topo.element_size != static_cast<uint64_t>(element_size)) {
+      KLLM_LOG_ERROR << "PdV2KvDispatcher: element_size mismatch req=" << req->req_id
+                     << " topology=" << topo.element_size << " local=" << element_size;
+      MarkDispatchFailed(req_id);
+      if (is_node_last && deps_.barrier != nullptr) {
+        deps_.barrier->WaitAndNotify(req_id, /*dispatch_failed=*/true);
       }
       continue;
     }
-    // Coalesce blocks into Mooncake batches (bounded by kMaxEntriesPerBatch).
-    constexpr size_t kMaxEntriesPerBatch = 256;
-    const size_t to_write = picked->kv_block_ids.size() - static_cast<size_t>(cached);
-    std::vector<PdV2ConnectorInterface::KvWriteEntry> entries;
-    entries.reserve(std::min(kMaxEntriesPerBatch, to_write));
-    size_t submitted = 0;
-    bool any_submit_failed = false;
+    const uint64_t used_elem = topo.element_size != 0 ? topo.element_size : static_cast<uint64_t>(element_size);
 
-    auto flush_entries = [&]() {
-      if (entries.empty()) return;
-      uint64_t batch_id = 0;
-      Status s = deps_.connector->SubmitWriteBatchAsyncForRequest(target_server_name, entries,
-                                                                  static_cast<uint64_t>(req->req_id), &batch_id);
-      if (!s.OK()) {
-        KLLM_LOG_WARNING << "PdV2KvDispatcher: SubmitWriteBatchAsync failed req=" << req->req_id
-                         << " blocks=" << entries.size() << " err=" << s.GetMessage();
-        // 任一 sub-batch 提交失败都标记整个请求 dispatch_failed，避免 Decode 读取半写入的 KV。
-        any_submit_failed = true;
-      } else {
-        submitted += entries.size();
+    // pd_v2 prefix-cache aware: the leading `cached` blocks are skipped (Decode
+    // already has valid K/V there). On a full FA prefix hit there is no FA block
+    // to write, but SWA/state still goes out and the barrier is still notified.
+    if (plan.cached < topo.kv_block_ids.size()) {
+      size_t submitted = 0;
+      if (EmitMainKv(plan, chunk_spans, src_tbl, used_elem, &submitted)) {
+        MarkDispatchFailed(req_id);
       }
-      entries.clear();
-    };
+      KLLM_LOG_DEBUG << "PdV2KvDispatcher: req=" << req->req_id << " layer=" << layer_index
+                     << " chunk_start=" << chunk_start << " chunk_size=" << chunk_size << " submitted=" << submitted
+                     << "/" << topo.kv_block_ids.size();
+    }
 
-    for (size_t i = static_cast<size_t>(cached); i < picked->kv_block_ids.size(); ++i) {
-      void* source = static_cast<uint8_t*>(block_ptrs[i]) + chunk_byte_offset;
-      // Same in-block offset on both sides (identical KV layout).
+    if (is_node_last) {
+      FinishRequestOnNodeLast(rank, plan);
+    }
+  }
+
+  if (is_node_last) {
+    ReclaimEpoch(epoch_id);
+  }
+}
+
+std::shared_ptr<std::vector<PdV2KvDispatcher::ReqDispatchPlan>> PdV2KvDispatcher::GetOrBuildEpochPlans(
+    int rank, uint64_t epoch_id) {
+  // Routing/blocks are forward-invariant; strong refs keep reqs alive after
+  // EraseRequest. Erased on final layer / SealEpoch.
+  std::lock_guard<std::mutex> lk(batch_reqs_mu_);
+  auto it = dispatch_plans_by_epoch_.find(epoch_id);
+  if (it == dispatch_plans_by_epoch_.end()) {
+    auto built = std::make_shared<std::vector<ReqDispatchPlan>>(BuildDispatchPlans(rank, epoch_id));
+    it = dispatch_plans_by_epoch_.emplace(epoch_id, std::move(built)).first;
+    constexpr size_t kPendingEpochWarnThreshold = 64;
+    if (dispatch_plans_by_epoch_.size() >= kPendingEpochWarnThreshold) {
+      KLLM_LOG_WARNING << "PdV2KvDispatcher: dispatch_plans_by_epoch_ size=" << dispatch_plans_by_epoch_.size()
+                       << " exceeds threshold; epochs may be leaking (OnEpochEnd not firing?)";
+    }
+  }
+  return it->second;  // caller submits outside the lock
+}
+
+std::vector<PdV2KvDispatcher::GlobalSpan> PdV2KvDispatcher::BuildChunkSpans(uint32_t chunk_start,
+                                                                            uint32_t chunk_size) const {
+  const LayerConfig& cfg = resolved_config_;
+  const uint32_t main_count =
+      (cfg.pf_upper_layer_idx >= cfg.pf_lower_layer_idx) ? (cfg.pf_upper_layer_idx - cfg.pf_lower_layer_idx + 1) : 0;
+  const uint32_t chunk_end = chunk_start + chunk_size;
+  std::vector<GlobalSpan> spans;
+  if (main_count > 0) {
+    const uint32_t a = chunk_start;
+    const uint32_t b = std::min(chunk_end, main_count);
+    if (a < b) {
+      spans.push_back({cfg.pf_lower_layer_idx + a, cfg.pf_lower_layer_idx + b - 1, a});
+    }
+  }
+  if (cfg.pf_nextn_lo <= cfg.pf_nextn_hi) {
+    const uint32_t a = std::max(chunk_start, main_count);
+    const uint32_t b = std::min(chunk_end, cfg.num_layers);
+    if (a < b) {
+      spans.push_back({cfg.pf_nextn_lo + (a - main_count), cfg.pf_nextn_lo + (b - main_count) - 1, a});
+    }
+  }
+  return spans;
+}
+
+bool PdV2KvDispatcher::EmitMainKv(const ReqDispatchPlan& plan, const std::vector<GlobalSpan>& chunk_spans,
+                                  const std::vector<uint64_t>* src_tbl, uint64_t used_elem, size_t* submitted) {
+  bool any_failed = false;
+  for (const auto& tgt : plan.stages) {
+    if (tgt.stage == nullptr) continue;
+    if (EmitMainKvToStage(plan, tgt, chunk_spans, src_tbl, used_elem, submitted)) {
+      any_failed = true;
+    }
+  }
+  return any_failed;
+}
+
+bool PdV2KvDispatcher::EmitMainKvToStage(const ReqDispatchPlan& plan, const StageTarget& tgt,
+                                         const std::vector<GlobalSpan>& chunk_spans,
+                                         const std::vector<uint64_t>* src_tbl, uint64_t used_elem, size_t* submitted) {
+  const auto& req = plan.req;
+  const auto& kv_block_ids = req->pd_v2_decode_topology.kv_block_ids;
+  const auto& st = *tgt.stage;
+  // Peer stage's per-layer table. Present ⇔ the decode node published one
+  // (non-uniform model, e.g. DeepSeek-V4 whose per-layer KV bytes follow
+  // compress_ratios[global_layer]). Table addressing needs BOTH sides: the
+  // source offset comes from our table, the destination from theirs.
+  const std::vector<uint64_t>* dst_tbl = st.layer_offsets.empty() ? nullptr : &st.layer_offsets;
+  const bool use_tables = (src_tbl != nullptr && dst_tbl != nullptr);
+  if ((src_tbl != nullptr) != (dst_tbl != nullptr)) {
+    // One side non-uniform, the other not: no addressing scheme is valid for
+    // both, and the uniform stride would misplace every layer. Fail closed.
+    KLLM_LOG_ERROR << "PdV2KvDispatcher: per-layer offset table present on only one side for req=" << req->req_id
+                   << " stage=" << st.stage_idx << " (local=" << (src_tbl != nullptr)
+                   << " peer=" << (dst_tbl != nullptr) << ") — cannot address this stage's KV";
+    return true;
+  }
+
+  bool submit_failed = false;
+  // Set when THIS stage cannot be addressed; its queued entries are dropped and
+  // the request is failed, but the remaining stages still get their (correct)
+  // writes — the barrier reports the failure either way.
+  bool addr_failed = false;
+  std::vector<PdV2ConnectorInterface::KvWriteEntry> entries;
+  entries.reserve(kMaxEntriesPerBatch);
+  auto flush_entries = [&]() {
+    if (entries.empty()) return;
+    uint64_t batch_id = 0;
+    Status s = deps_.connector->SubmitWriteBatchAsyncForRequest(tgt.target_server_name, entries,
+                                                                static_cast<uint64_t>(req->req_id), &batch_id);
+    if (!s.OK()) {
+      KLLM_LOG_WARNING << "PdV2KvDispatcher: SubmitWriteBatchAsync failed req=" << req->req_id
+                       << " blocks=" << entries.size() << " err=" << s.GetMessage();
+      submit_failed = true;
+    } else {
+      *submitted += entries.size();
+    }
+    entries.clear();
+  };
+
+  auto emit_range = [&](const GlobalSpan& span, uint32_t glo, uint32_t ghi) {
+    if (addr_failed) return;  // stage already unaddressable: emit nothing more for it
+    const uint32_t n = ghi - glo + 1;
+    const uint32_t local_sub = span.local_lo + (glo - span.glo);
+    const uint32_t dst_sub = DecodeStageLocalOffset(st, glo);
+    uint64_t src_off = 0, dst_layer_off = 0, len = 0;
+    if (use_tables) {
+      // Layers are laid out contiguously inside a block, so a run of
+      // consecutive layers is still ONE contiguous byte range on both sides:
+      // one RDMA entry per block, exactly as with the uniform stride.
+      if (static_cast<size_t>(local_sub) + n >= src_tbl->size() ||
+          static_cast<size_t>(dst_sub) + n >= dst_tbl->size()) {
+        KLLM_LOG_ERROR << "PdV2KvDispatcher: layer range [" << glo << "," << ghi
+                       << "] out of table bounds req=" << req->req_id << " stage=" << st.stage_idx
+                       << " (local_sub=" << local_sub << " src_entries=" << src_tbl->size() << " dst_sub=" << dst_sub
+                       << " dst_entries=" << dst_tbl->size() << ")";
+        addr_failed = true;
+        return;
+      }
+      src_off = (*src_tbl)[local_sub];
+      dst_layer_off = (*dst_tbl)[dst_sub];
+      len = (*src_tbl)[local_sub + n] - src_off;
+      const uint64_t dst_len = (*dst_tbl)[dst_sub + n] - dst_layer_off;
+      if (len != dst_len) {
+        // Both sides derive a layer's KV size from compress_ratios[global_layer],
+        // so the same global layers must span the same byte count. A mismatch
+        // means the two nodes disagree on the model config: writing anyway would
+        // either truncate or overrun the peer's layer.
+        KLLM_LOG_ERROR << "PdV2KvDispatcher: layer range [" << glo << "," << ghi
+                       << "] byte length differs across nodes req=" << req->req_id << " stage=" << st.stage_idx
+                       << " src_len=" << len << " dst_len=" << dst_len;
+        addr_failed = true;
+        return;
+      }
+      if (len == 0) return;  // e.g. a compress_ratio == 0 layer: nothing to send
+    } else {
+      src_off = static_cast<uint64_t>(local_sub) * used_elem;
+      dst_layer_off = static_cast<uint64_t>(dst_sub) * used_elem;
+      len = static_cast<uint64_t>(n) * used_elem;
+    }
+    for (size_t i = static_cast<size_t>(plan.cached); i < kv_block_ids.size(); ++i) {
+      void* source = static_cast<uint8_t*>(plan.block_ptrs[i]) + src_off;
       const uint64_t target_offset =
-          picked->kv_pool_base_va + static_cast<uint64_t>(picked->kv_block_ids[i]) * static_cast<uint64_t>(block_size) +
-          static_cast<uint64_t>(chunk_byte_offset);
-
-      entries.push_back({target_offset, source, chunk_bytes});
+          tgt.kv_pool_base_va + static_cast<uint64_t>(kv_block_ids[i]) * tgt.block_size + dst_layer_off;
+      entries.push_back({target_offset, source, static_cast<size_t>(len)});
       if (entries.size() >= kMaxEntriesPerBatch) flush_entries();
     }
-    flush_entries();
+  };
 
-    if (any_submit_failed) {
-      MarkDispatchFailed(static_cast<uint64_t>(req->req_id));
+  for (const auto& span : chunk_spans) {
+    uint32_t mlo = 0, mhi = 0;
+    if (IntersectLayerRange(span.glo, span.ghi, st.layer_lo, st.layer_hi, &mlo, &mhi)) {
+      emit_range(span, mlo, mhi);
     }
-    if (layer_index == 0) {
-      KLLM_LOG_DEBUG << "PdV2KvDispatcher[send] req=" << req->req_id << " peer_segment=" << target_server_name
-                     << " submitted_blocks=" << submitted << "/" << to_write
-                     << " first_dst_block_id=" << picked->kv_block_ids[cached] << " chunk_bytes=" << chunk_bytes;
+    uint32_t nlo = 0, nhi = 0;
+    if (IntersectLayerRange(span.glo, span.ghi, st.nextn_lo, st.nextn_hi, &nlo, &nhi)) {
+      emit_range(span, nlo, nhi);
     }
-    KLLM_LOG_DEBUG << "PdV2KvDispatcher: req=" << req->req_id << " layer=" << layer_index
-                   << " chunk_start=" << chunk_start << " chunk_size=" << chunk_size << " submitted=" << submitted
-                   << "/" << picked->kv_block_ids.size();
+  }
+  if (addr_failed) {
+    // Discard this stage's queued writes: a partially-written stage is no
+    // better than an unwritten one, and the request is failed either way.
+    entries.clear();
+    return true;
+  }
+  flush_entries();
+  return submit_failed;
+}
 
-    // Final layer: notify barrier (with dispatch_failed if any submit failed).
-    if (li == deps_.num_layers - 1 && deps_.barrier != nullptr) {
-      // DeepSeek-V4: whole-transfer SWA blocks + c128_state slot at the final
-      // layer (once), tracked into the same barrier batch set as FA.
-      if (emit_swa_c128(plan)) MarkDispatchFailed(static_cast<uint64_t>(req->req_id));
-      const bool dispatch_failed = TakeDispatchFailed(static_cast<uint64_t>(req->req_id));
-      if (dispatch_failed) {
-        KLLM_LOG_WARNING << "PdV2KvDispatcher: WaitAndNotify with dispatch_failed=true rank=" << rank
-                         << " req=" << req->req_id;
+void PdV2KvDispatcher::FinishRequestOnNodeLast(int rank, const ReqDispatchPlan& plan) {
+  if (deps_.barrier == nullptr) return;
+  const uint64_t req_id = static_cast<uint64_t>(plan.req->req_id);
+  // SWA / compressor state are full-transferred regardless of FA prefix hit,
+  // tracked into the same barrier batch set as FA.
+  if (EmitStateTransfers(plan)) MarkDispatchFailed(req_id);
+  const bool dispatch_failed = TakeDispatchFailed(req_id);
+  if (dispatch_failed) {
+    KLLM_LOG_WARNING << "PdV2KvDispatcher: WaitAndNotify with dispatch_failed=true rank=" << rank << " req=" << req_id;
+  }
+  deps_.barrier->WaitAndNotify(req_id, dispatch_failed);
+}
+
+void PdV2KvDispatcher::ReclaimEpoch(uint64_t epoch_id) {
+  std::lock_guard<std::mutex> lk(batch_reqs_mu_);
+  dispatch_plans_by_epoch_.erase(epoch_id);
+  reqs_by_epoch_.erase(epoch_id);
+}
+
+// DeepSeek-V4: whole-transfer the request's SWA blocks (src = local SWA block
+// ptrs, dst = each decode stage's per-rank SWA pool) and its compressor-state
+// slots (c128 / c4 / c4-indexer). No prefix-cache skip this phase. No-op when the
+// plan carries no SWA / state source (non-DSv4 request).
+bool PdV2KvDispatcher::EmitStateTransfers(const ReqDispatchPlan& p) {
+  const LayerConfig& cfg = resolved_config_;
+  const uint64_t rid = static_cast<uint64_t>(p.req->req_id);
+  const std::vector<int>& d_swa_ids = p.req->pd_v2_decode_topology.swa_kv_block_ids;
+  bool any_failed = false;
+
+  // Layer-range gate bookkeeping (see the gate itself below). `state_capable_stages`
+  // counts the decode stages that advertise a per-rank state target at all;
+  // `matched_layer_range` records whether at least one of them covers exactly this
+  // prefill node's layer range. If this node holds SWA / compressor state but nothing
+  // matched, the state is silently dropped — that must be reported, not swallowed.
+  size_t state_capable_stages = 0;
+  bool matched_layer_range = false;
+  // Set when a layer-range-matching decode stage allocated SWA blocks for this request —
+  // i.e. it IS expecting SWA blocks from this node. Deliberately ignores the peer's SWA
+  // base VA and swa_block_ptrs, so it stays true when either is missing (EmitSwaBlocks
+  // fails a zero base itself). Used to fail the request on inconsistent SWA source data
+  // without misfiring on requests that carry no SWA.
+  bool peer_expects_swa = false;
+  std::string decode_ranges;
+
+  // SWA + compressor state are whole-request attention state (not layer-
+  // sliced within a node), but under PP they ARE partitioned across nodes:
+  // this prefill node computed layers [pf_lower, pf_upper], so its local SWA
+  // block and compressor slots are laid out for exactly those layers. Write
+  // state ONLY to the decode stage covering the same layer range. A stage
+  // with a different layer set has an incompatible SWA block layout (its
+  // block spans a different number of layers → different stride), so writing
+  // this node's block there scatters garbage into that pool. Compressor pools
+  // already self-gate on base_va (a stage without a c128/c4 layer advertises a
+  // zero base), but the SWA base is non-zero on EVERY stage, so this explicit
+  // layer-range gate is what prevents cross-stage SWA corruption. (MTP/nextn
+  // layers are matched by the main [layer_lo, layer_hi] range here; a stage
+  // that holds only nextn layers is out of scope for this phase.)
+  for (const auto& tgt : p.stages) {
+    const DecodeRankStateTargetLite* pk = tgt.state;
+    if (pk == nullptr) continue;
+    ++state_capable_stages;
+    if (tgt.stage == nullptr || tgt.stage->layer_lo != cfg.pf_lower_layer_idx ||
+        tgt.stage->layer_hi != cfg.pf_upper_layer_idx) {
+      if (tgt.stage != nullptr) {
+        decode_ranges += "[" + std::to_string(tgt.stage->layer_lo) + "," + std::to_string(tgt.stage->layer_hi) + "]";
       }
-      deps_.barrier->WaitAndNotify(static_cast<uint64_t>(req->req_id), dispatch_failed);
+      continue;
     }
+    matched_layer_range = true;
+    if (!d_swa_ids.empty()) peer_expects_swa = true;
+
+    if (EmitSwaBlocks(p, *pk, tgt.target_server_name)) any_failed = true;
+    if (EmitCompressorStates(p, *pk, tgt.target_server_name)) any_failed = true;
   }
-  // Final layer: reclaim after all WaitAndNotify calls.
-  if (li == deps_.num_layers - 1) {
-    std::lock_guard<std::mutex> lk(batch_reqs_mu_);
-    dispatch_plans_by_epoch_.erase(epoch_id);
-    reqs_by_epoch_.erase(epoch_id);
+
+  // No decode stage covers this prefill node's layer range, yet this node holds SWA
+  // and/or compressor state for the request. The gate above dropped ALL of it. Fail
+  // the request loudly instead of letting decode read uninitialised state and emit
+  // garbage with a fully green log: SWA blocks and compressor slots are laid out for
+  // exactly [pf_lower, pf_upper], so there is no correct place to write them here.
+  // (Main KV is unaffected — it uses the global addressing formula and supports
+  // asymmetric P/D PP splits. SWA + compressor do not; see 0-context-snapshot §D.)
+  // `swa_broken` counts as state to send: BuildDispatchPlans already cleared
+  // swa_block_ptrs, so without it a request whose SWA source array was
+  // self-inconsistent AND whose layer range matches no stage AND that carries no
+  // compressor source slips through both gates (this one reads false, the
+  // swa_broken gate below needs matched_layer_range) and finishes green with no
+  // SWA sent at all.
+  const bool has_state_to_send = !p.swa_block_ptrs.empty() || p.swa_broken ||
+                                 (p.c128_src != nullptr && p.c128_len > 0) || (p.c4_src != nullptr && p.c4_len > 0) ||
+                                 (p.c4_indexer_src != nullptr && p.c4_indexer_len > 0);
+  // Deliberately NOT conditioned on state_capable_stages > 0: a peer whose stages carry no
+  // state_targets at all (e.g. the PP all-gather missed a remote stage) is the worse
+  // variant of the same drop, not a reason to let the request finish green.
+  if (!matched_layer_range && has_state_to_send) {
+    any_failed = true;
+    // ERROR, not WARNING: all three failure sources of the state transfer (layer-range
+    // mismatch, SWA missing>0, swa_broken) end in the same outcome — the request is
+    // failed — so they must all be visible under the same log-level filter.
+    KLLM_LOG_ERROR << "PdV2KvDispatcher: no decode stage matches this prefill node's layer range req=" << rid
+                   << " prefill=[" << cfg.pf_lower_layer_idx << "," << cfg.pf_upper_layer_idx
+                   << "] state_capable_stages=" << state_capable_stages << "/" << p.stages.size()
+                   << " decode_stages=" << (decode_ranges.empty() ? "(none)" : decode_ranges)
+                   << " — SWA + compressor state dropped, marking the request failed. SWA/compressor transfer "
+                      "requires the Prefill and Decode PP layer splits to match exactly.";
   }
+
+  // This rank's SWA source data was self-inconsistent, so BuildDispatchPlans cleared
+  // swa_block_ptrs (see plan.swa_broken). The clear alone is invisible: the SWA write gate
+  // skips on an empty array, `has_state_to_send` reads false, and the request would
+  // finish green while Decode reads SWA blocks that were never written. Fail it — but only
+  // when a layer-range-matching decode stage actually expects SWA from us, so a stage that
+  // legitimately carries no SWA layers is not failed by a source array it never needed.
+  if (p.swa_broken && matched_layer_range && peer_expects_swa) {
+    any_failed = true;
+    KLLM_LOG_ERROR << "PdV2KvDispatcher: SWA source inconsistent for req=" << rid
+                   << " (swa_block_ptrs vs swa_kv_cache_block_idx_offsets length mismatch, see the earlier ERROR "
+                      "for both lengths); a decode stage covering prefill=["
+                   << cfg.pf_lower_layer_idx << "," << cfg.pf_upper_layer_idx << "] expects " << d_swa_ids.size()
+                   << " SWA blocks but none were sent — marking the request failed instead of letting decode read "
+                      "uninitialised SWA blocks.";
+  }
+  return any_failed;
+}
+
+bool PdV2KvDispatcher::EmitSwaBlocks(const ReqDispatchPlan& p, const DecodeRankStateTargetLite& state,
+                                     const std::string& peer) {
+  const uint64_t rid = static_cast<uint64_t>(p.req->req_id);
+  const std::vector<int>& d_swa_ids = p.req->pd_v2_decode_topology.swa_kv_block_ids;
+  if (p.swa_block_ptrs.empty() || d_swa_ids.empty()) return false;
+  if (state.swa_kv_pool_base_va == 0) {
+    const LayerConfig& cfg = resolved_config_;
+    KLLM_LOG_ERROR << "PdV2KvDispatcher: decode stage [" << cfg.pf_lower_layer_idx << "," << cfg.pf_upper_layer_idx
+                   << "] peer=" << peer << " expects " << d_swa_ids.size()
+                   << " SWA blocks but advertises no SWA pool base (0) req=" << rid
+                   << " — SWA cannot be written; failing the request";
+    return true;
+  }
+
+  uint64_t swa_base = 0, swa_total = 0;
+  size_t swa_block_size = 0, swa_num = 0;
+  if (!deps_.connector->GetLocalSwaPoolShape(&swa_base, &swa_total, &swa_block_size, &swa_num) || swa_block_size == 0) {
+    KLLM_LOG_ERROR << "PdV2KvDispatcher: SWA pool shape unavailable, skipping SWA write req=" << rid;
+    return true;
+  }
+
+  // Match compact Decode SWA targets to Prefill sources by FA-global
+  // block index. Array positions can differ after prefix reuse and
+  // Decode-side window trimming.
+  const auto& p_offsets = p.req->swa_kv_cache_block_idx_offsets;
+  const auto& d_offsets = p.req->pd_v2_decode_topology.swa_block_idx_offsets;
+  const size_t p_n = std::min(p.swa_block_ptrs.size(), p_offsets.size());
+  const size_t d_n = d_swa_ids.size();
+  const size_t d_begin = std::min(static_cast<size_t>(p.req->pd_v2_decode_topology.swa_cached_block_count), d_n);
+  const size_t d_writable = d_n - d_begin;
+  const size_t window = SwaWindowBlockNum();
+  const size_t d_want = window > 0 ? std::min(d_writable, window) : d_writable;
+
+  std::unordered_map<uint32_t, size_t> p_offset_to_idx;
+  p_offset_to_idx.reserve(p_n);
+  for (size_t i = 0; i < p_n; ++i) {
+    p_offset_to_idx.emplace(static_cast<uint32_t>(p_offsets[i]), i);
+  }
+
+  bool any_failed = false;
+  std::vector<PdV2ConnectorInterface::KvWriteEntry> sw_entries;
+  sw_entries.reserve(std::min(kMaxEntriesPerBatch, d_want));
+  auto flush_sw = [&]() {
+    if (sw_entries.empty()) return;
+    uint64_t batch_id = 0;
+    Status s = deps_.connector->SubmitWriteBatchAsyncForRequest(peer, sw_entries, rid, &batch_id);
+    if (!s.OK()) {
+      any_failed = true;
+      KLLM_LOG_WARNING << "PdV2KvDispatcher: SWA SubmitWriteBatchAsync failed req=" << rid
+                       << " blocks=" << sw_entries.size() << " err=" << s.GetMessage();
+    }
+    sw_entries.clear();
+  };
+
+  size_t wrote = 0;
+  size_t missing = 0;
+  for (size_t k = 0; k < d_want; ++k) {
+    const size_t di = d_n - 1 - k;
+    if (di >= d_offsets.size()) {
+      ++missing;
+      continue;
+    }
+    const auto it = p_offset_to_idx.find(d_offsets[di]);
+    if (it == p_offset_to_idx.end()) {
+      ++missing;
+      continue;
+    }
+    void* source = p.swa_block_ptrs[it->second];
+    const uint64_t target =
+        state.swa_kv_pool_base_va + static_cast<uint64_t>(d_swa_ids[di]) * static_cast<uint64_t>(swa_block_size);
+    sw_entries.push_back({target, source, swa_block_size});
+    ++wrote;
+    if (sw_entries.size() >= kMaxEntriesPerBatch) flush_sw();
+  }
+  flush_sw();
+  if (missing > 0) {
+    any_failed = true;
+    // This is the only line visible in production (the DEBUG dump below is normally
+    // off), and it fails the request — so it must carry everything needed to
+    // diagnose the mismatch on the spot. Both offset arrays go through
+    // VectorHeadTailStr: this ERROR is systemic once triggered, so the line has to
+    // stay bounded no matter how long the request is.
+    KLLM_LOG_ERROR << "PdV2KvDispatcher: SWA offset match missing req=" << rid << " missing=" << missing
+                   << " wrote=" << wrote << " p_swa=" << p_n << " d_swa=" << d_n << " d_want=" << d_want
+                   << " swa_cached=" << d_begin << " W=" << window << " p_offsets(" << VectorHeadTailStr(p_offsets)
+                   << ") d_offsets(" << VectorHeadTailStr(d_offsets)
+                   << ") — Decode 侧有 SWA 位置未收到 KV，本次传输标记失败；请检查两端 SWA 配置/版本是否"
+                      "一致（PD 双端需同版本升级）";
+  }
+  KLLM_LOG_DEBUG << "[PD-DUMP][P传输前-SWA] req=" << rid << " peer=" << peer << " wrote_blocks=" << wrote
+                 << " missing=" << missing << " p_swa=" << p_n << " d_swa=" << d_n
+                 << " swa_block_size=" << swa_block_size << " swa_kv_pool_base_va=" << Hex(state.swa_kv_pool_base_va)
+                 << " p_offsets(" << VectorHeadTailStr(p_offsets) << ") d_offsets(" << VectorHeadTailStr(d_offsets)
+                 << ") target_swa_block_ids(" << VectorHeadTailStr(d_swa_ids) << ")";
+  return any_failed;
+}
+
+bool PdV2KvDispatcher::EmitCompressorStates(const ReqDispatchPlan& p, const DecodeRankStateTargetLite& state,
+                                            const std::string& peer) {
+  const uint64_t rid = static_cast<uint64_t>(p.req->req_id);
+  const int slot = state.decode_compressor_slot_id;
+  bool any_failed = false;
+
+  // Whole-slot write of one compressor-state pool (c128 / c4 / c4-indexer share the
+  // slot id but have independent base/stride). No-op when either side lacks the pool.
+  auto emit_slot = [&](const char* name, void* src, size_t src_len, uint64_t dst_base, uint64_t dst_stride) {
+    if (src == nullptr || src_len == 0 || slot < 0 || dst_base == 0 || dst_stride == 0) return;
+    if (src_len != dst_stride) {
+      // Both sides size a slot from the same model config, so a mismatch means the
+      // nodes disagree on it. Writing min(len) would leave stale tail bytes in the
+      // peer slot (or drop ours) and Decode would run on a half-old state.
+      any_failed = true;
+      KLLM_LOG_ERROR << "PdV2KvDispatcher: " << name << " slot stride differs across nodes req=" << rid
+                     << " peer=" << peer << " src_len=" << src_len << " dst_stride=" << dst_stride
+                     << " — refusing to write a partial compressor state";
+      return;
+    }
+    const uint64_t target = dst_base + static_cast<uint64_t>(slot) * dst_stride;
+    std::vector<PdV2ConnectorInterface::KvWriteEntry> entries;
+    entries.push_back({target, src, src_len});
+    uint64_t batch_id = 0;
+    Status s = deps_.connector->SubmitWriteBatchAsyncForRequest(peer, entries, rid, &batch_id);
+    if (!s.OK()) {
+      any_failed = true;
+      KLLM_LOG_WARNING << "PdV2KvDispatcher: " << name << " SubmitWriteBatchAsync failed req=" << rid
+                       << " err=" << s.GetMessage();
+      return;
+    }
+    KLLM_LOG_DEBUG << "[PD-DUMP][P传输前-" << name << "] req=" << rid << " peer=" << peer << " slot=" << slot
+                   << " len=" << src_len << " target_va=" << Hex(target) << " base=" << Hex(dst_base)
+                   << " stride=" << dst_stride;
+    if (PdKvChecksumEnabled()) {
+      KLLM_LOG_DEBUG << "[PD-CHK][P-" << name << "] req=" << rid << " peer=" << peer << " slot=" << slot
+                     << " len=" << src_len << " chk=" << Hex(DeviceChecksumFNV(src, src_len));
+    }
+  };
+
+  emit_slot("c128", p.c128_src, p.c128_len, state.c128_state_base_va, state.c128_slot_stride_bytes);
+  emit_slot("c4", p.c4_src, p.c4_len, state.c4_state_base_va, state.c4_slot_stride_bytes);
+  emit_slot("c4i", p.c4_indexer_src, p.c4_indexer_len, state.c4_indexer_state_base_va,
+            state.c4_indexer_slot_stride_bytes);
+  return any_failed;
 }
 
 void PdV2KvDispatcher::OnEpochEnd(int rank, uint64_t epoch_id) {

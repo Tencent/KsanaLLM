@@ -62,7 +62,7 @@ struct ForwardRequest {
   bool kv_from_remote = false;
 
   // pd_v2 Prefill node: this req must RDMA-write its K/V to a Decode peer
-  // (set iff InferRequest::pd_v2_decode_targets is non-empty). The per-layer
+  // (set iff InferRequest::pd_v2_decode_topology is non-empty). The per-layer
   // KV-dispatch hook (RecordLayerProgress) lives ONLY in the flash/context
   // attention path; without forcing kFlash, a full-prefix-hit req
   // (input_ids_len <= GetDecodeTokenNumThreshold(), kv_cached_token_num > 0)

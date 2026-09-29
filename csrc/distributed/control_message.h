@@ -151,4 +151,27 @@ struct EPCommunicationConfigResponse {
   char aggregated_ep_comm_configs[kMaxEPConfigPayloadSize];
 };
 
+// pd_v2: worker-stage KV-done report, keyed by req_id (not epoch_id). node_rank
+// identifies the reporting PP stage so the entry can de-duplicate per stage
+// instead of counting raw messages.
+struct PdV2KvDoneRequest {
+  uint64_t req_id = 0;
+  uint32_t node_rank = 0;
+  uint8_t status = 0;
+};
+
+// pd_v2: one decode PP stage placement blob (msgpack body in payload).
+constexpr int kMaxPdV2TopologyPayloadSize = 8192;
+struct PdV2DecodeTopologyRequest {
+  size_t node_rank = 0;
+  size_t data_size = 0;
+  char payload[kMaxPdV2TopologyPayloadSize];
+};
+
+struct PdV2DecodeTopologyResponse {
+  size_t node_rank = 0;
+  size_t data_size = 0;
+  char payload[kMaxPdV2TopologyPayloadSize];
+};
+
 }  // namespace ksana_llm

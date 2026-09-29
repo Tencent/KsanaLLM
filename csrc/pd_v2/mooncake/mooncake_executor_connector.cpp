@@ -174,8 +174,8 @@ void MooncakeExecutorConnector::SetIpcFuncWrapper(IpcFuncWrapper* ipc_func_wrapp
   // outlives the IpcFuncWrapper (both owned by InferenceExecutor and
   // torn down LIFO in its destructor).
   ipc_func_wrapper->SetPdV2KvPoolQueryFn([this](uint32_t pool_type, uint64_t* base_va, uint64_t* total_bytes,
-                                                uint64_t* block_size, uint64_t* num_blocks,
-                                                uint64_t* num_layers) -> bool {
+                                                uint64_t* block_size, uint64_t* num_blocks, uint64_t* num_layers,
+                                                std::vector<uint64_t>* layer_offsets) -> bool {
     size_t a = 0, b = 0, c = 0;
     bool ok = false;
     switch (static_cast<PdV2PoolType>(pool_type)) {
@@ -198,6 +198,11 @@ void MooncakeExecutorConnector::SetIpcFuncWrapper(IpcFuncWrapper* ipc_func_wrapp
       case PdV2PoolType::kMainKv:
       default:
         ok = this->GetLocalKvPool(base_va, total_bytes, &a, &b, &c);
+        // Non-uniform per-layer addressing table. Only the main KV pool has one;
+        // absence is normal (uniform model) → leave the out vector empty.
+        if (ok && layer_offsets != nullptr) {
+          this->GetLocalKvLayerOffsets(layer_offsets);
+        }
         break;
     }
     if (block_size) *block_size = a;
@@ -214,6 +219,12 @@ Status MooncakeExecutorConnector::RegisterKvPool(void* kv_pool_base, size_t tota
   }
   if (kv_pool_base == nullptr || total_bytes == 0) {
     return Status(RET_INVALID_ARGUMENT, "RegisterKvPool: invalid args");
+  }
+  // A zero shape would make peer Prefill write every block onto block 0; refuse it
+  // so the pool stays unregistered and the engine-side query fails loudly.
+  if (block_size == 0 || num_layers == 0) {
+    return Status(RET_INVALID_ARGUMENT,
+                  fmt::format("RegisterKvPool: invalid shape block_size={} num_layers={}", block_size, num_layers));
   }
   // location 必须匹配 KV pool 所在的真实 CUDA 设备。每个 executor rank 绑定一个 logical device，
   // Mooncake 接收侧会按该 location 执行 cudaMemcpy。
@@ -250,6 +261,43 @@ bool MooncakeExecutorConnector::GetLocalKvPoolShape(uint64_t* out_kv_pool_base_v
                                                     size_t* out_block_size, size_t* out_num_blocks,
                                                     size_t* out_num_layers) const {
   return GetLocalKvPool(out_kv_pool_base_va, out_total_bytes, out_block_size, out_num_blocks, out_num_layers);
+}
+
+Status MooncakeExecutorConnector::RegisterKvLayerOffsets(const std::vector<uint64_t>& layer_offsets) {
+  std::lock_guard<std::mutex> lk(kv_state_mu_);
+  if (!kv_pool_registered_) {
+    return Status(RET_INVALID_ARGUMENT, "RegisterKvLayerOffsets before RegisterKvPool");
+  }
+  // Fail closed on a table that does not describe THIS pool. A table whose tail
+  // disagrees with block_size_ would make peer Prefill address past the end of a
+  // block (or leave a hole), and the corruption is silent — no transport error,
+  // just wrong KV. Refusing keeps the uniform-stride fallback in place instead.
+  if (layer_offsets.size() != num_layers_ + 1) {
+    return Status(RET_INVALID_ARGUMENT, fmt::format("RegisterKvLayerOffsets: size {} != num_layers + 1 ({})",
+                                                    layer_offsets.size(), num_layers_ + 1));
+  }
+  if (layer_offsets.front() != 0 || layer_offsets.back() != block_size_) {
+    return Status(RET_INVALID_ARGUMENT,
+                  fmt::format("RegisterKvLayerOffsets: table must span [0, block_size]; got [{}, {}] vs block_size {}",
+                              layer_offsets.front(), layer_offsets.back(), block_size_));
+  }
+  for (size_t i = 1; i < layer_offsets.size(); ++i) {
+    if (layer_offsets[i] < layer_offsets[i - 1]) {
+      return Status(RET_INVALID_ARGUMENT, fmt::format("RegisterKvLayerOffsets: not monotonic at index {} ({} < {})", i,
+                                                      layer_offsets[i], layer_offsets[i - 1]));
+    }
+  }
+  kv_layer_offsets_ = layer_offsets;
+  KLLM_LOG_INFO << "MooncakeExecutorConnector::RegisterKvLayerOffsets stored " << layer_offsets.size()
+                << " entries for " << num_layers_ << " local layers, block_size=" << block_size_;
+  return Status();
+}
+
+bool MooncakeExecutorConnector::GetLocalKvLayerOffsets(std::vector<uint64_t>* out) const {
+  std::lock_guard<std::mutex> lk(kv_state_mu_);
+  if (!kv_pool_registered_ || kv_layer_offsets_.empty()) return false;
+  if (out) *out = kv_layer_offsets_;
+  return true;
 }
 
 Status MooncakeExecutorConnector::RegisterSwaPool(void* swa_pool_base, size_t total_bytes, size_t swa_block_size,
@@ -396,10 +444,8 @@ Status MooncakeExecutorConnector::GetKvBufferVa(int /*rank*/, uint64_t* /*out_kv
 Status MooncakeExecutorConnector::SubmitPrefillRequest(uint64_t /*req_id*/, const std::vector<int>& /*input_tokens*/,
                                                        const std::vector<int>& /*kv_pool_block_ids*/,
                                                        const SamplingConfigWire& /*sampling_config*/,
-                                                       uint32_t /*attn_dp_group_id*/, uint32_t /*cached_block_count*/,
-                                                       uint32_t /*decode_prefix_cache_offset*/,
-                                                       PdRequestCompleteCb /*on_complete*/, void* /*ctx*/,
-                                                       const PdV2SwaC128Submit& /*swa_c128*/) {
+                                                       const DecodeTopologyLite& /*decode_topology*/,
+                                                       PdRequestCompleteCb /*on_complete*/, void* /*ctx*/) {
   return Status(RET_INVALID_ARGUMENT, kInvalidEngineSide);
 }
 
@@ -447,26 +493,6 @@ void MooncakeExecutorConnector::EraseInflightBatch(uint64_t req_id, uint64_t bat
   if (v.empty()) inflight_batches_.erase(it);
 }
 
-Status MooncakeExecutorConnector::SubmitWriteAsyncForRequest(const std::string& target_server_name, uint64_t target_va,
-                                                             void* source, size_t length, uint64_t req_id,
-                                                             uint64_t* out_batch_id) {
-  if (out_batch_id) *out_batch_id = 0;
-  if (tent_ == nullptr) {
-    return Status(RET_INVALID_ARGUMENT, "SubmitWriteAsyncForRequest before Initialize");
-  }
-  // target_server_name MUST already include the per-rank suffix
-  // (".exec.r<N>") set by the Prefill-side dispatcher. The executor
-  // connector registers its KV pool under that name in Initialize();
-  // peers must address the same name back. Caller responsibility, no
-  // re-suffixing here — see pd_v2_kv_dispatcher.cpp.
-  uint64_t batch_id = 0;
-  Status s = tent_->SubmitWriteAsync(target_server_name, target_va, source, length, &batch_id);
-  if (!s.OK()) return s;
-  TrackInflightBatch(req_id, batch_id);
-  if (out_batch_id) *out_batch_id = batch_id;
-  return Status();
-}
-
 Status MooncakeExecutorConnector::SubmitWriteBatchAsyncForRequest(const std::string& target_server_name,
                                                                   const std::vector<KvWriteEntry>& entries,
                                                                   uint64_t req_id, uint64_t* out_batch_id) {
@@ -478,6 +504,11 @@ Status MooncakeExecutorConnector::SubmitWriteBatchAsyncForRequest(const std::str
     // Nothing to write — caller treats this as "no batch tracked".
     return Status();
   }
+  // target_server_name MUST already include the per-rank suffix
+  // (".exec.r<N>") set by the Prefill-side dispatcher. The executor
+  // connector registers its KV pool under that name in Initialize();
+  // peers must address the same name back. Caller responsibility, no
+  // re-suffixing here — see pd_v2_kv_dispatcher.cpp.
   std::vector<ExecutorTentWrapper::BatchWriteEntry> tent_entries;
   tent_entries.reserve(entries.size());
   for (const auto& e : entries) {
@@ -546,7 +577,7 @@ void MooncakeExecutorConnector::EpochPollLoop() {
         }
       }
       // Decode that disappeared from Redis: also invalidate so a stale
-      // SubmitWrite doesn't reuse it (the in-flight batch already
+      // SubmitWriteBatchAsync doesn't reuse it (the in-flight batch already
       // submitted will complete or fail on its own; this prevents the
       // NEXT write).
       for (auto it = decode_epoch_cache_.begin(); it != decode_epoch_cache_.end();) {
@@ -577,7 +608,7 @@ void MooncakeExecutorConnector::InvalidatePeerSegments(const std::string& decode
   // (kMaxProbeRanksPerPeer). For each `<addr>.exec.r{N}` the dance
   // openSegment+closeSegment forces a refresh:
   //   - if Mooncake had it cached → closeSegment drops it; next
-  //     SubmitWrite re-fetches fresh SegmentDesc from Redis
+  //     SubmitWriteBatchAsync re-fetches fresh SegmentDesc from Redis
   //   - if Mooncake didn't (rank doesn't exist, or never written here
   //     yet) → openSegment may succeed (Mooncake fetches metadata
   //     anyway since Redis has it for live ranks) or fail (rank gone);

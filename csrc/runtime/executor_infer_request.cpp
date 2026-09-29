@@ -192,7 +192,7 @@ ForwardRequest *ExecutorInferRequest::GetForwardRequest(size_t attn_dp_group_id_
   // pd_v2 Prefill node: non-empty decode targets means this req must RDMA its
   // K/V to a Decode peer, so it must run the flash/context kernel (which holds
   // the RecordLayerProgress KV-dispatch hook) even for a 1-token full-hit.
-  forward_request_->kv_to_remote = !pd_v2_decode_targets.empty();
+  forward_request_->kv_to_remote = !pd_v2_decode_topology.empty();
   forward_request_->flexible_cache_len = flexible_cached_copy_tasks.size();
   forward_request_->prefix_cache_len = prefix_cache_len + forward_request_->flexible_cache_len;
   forward_request_->sampling_token_num = sampling_token_num;

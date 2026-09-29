@@ -4,6 +4,7 @@
 #include "pd_v2/decode/peer_selector.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <vector>
 
 namespace ksana_llm {
@@ -76,11 +77,56 @@ std::optional<PeerHealth> PeerSelector::GetSnapshot(uint64_t segment_id) const {
   return it->second;
 }
 
+namespace {
+
+uint64_t GroupKey(const PeerHealth& h) {
+  if (h.pp_world_size <= 1) return h.segment_id;
+  return h.pp_group_id;
+}
+
+bool GroupIsHealthy(const std::vector<const PeerHealth*>& members) {
+  if (members.empty()) return false;
+  const uint32_t expected = members[0]->pp_world_size;
+  bool has_entry = false;
+  for (const auto* m : members) {
+    if (!m->healthy) return false;
+    if (expected > 1 && m->pp_world_size != expected) return false;
+    if (m->pp_stage_idx == 0) has_entry = true;
+  }
+  // A PP-prefill group is selectable once its entry (stage 0) is present and
+  // healthy. Decode only ever receives the entry's snapshot — PP workers
+  // (stage>0) run their connector heartbeat inside the chief-only engine block
+  // and never broadcast to Decode, so requiring all pp_world_size stages to be
+  // registered here would never be satisfiable and Decode would report "no
+  // healthy peer". The entry represents the whole prefill PP group: Decode
+  // routes KV to the entry's HostStagePool partition and Prefill fans out to
+  // its own stages over NCCL internally. Requiring a stage-0 member (rather
+  // than accepting any lone member) guards against routing to a stray
+  // worker-only registration.
+  if (expected > 1 && !has_entry) return false;
+  return true;
+}
+
+const PeerHealth* GroupMaster(const std::vector<const PeerHealth*>& members) {
+  const PeerHealth* master = members[0];
+  for (const auto* m : members) {
+    if (m->pp_stage_idx == 0) return m;
+    if (m->pp_stage_idx < master->pp_stage_idx) master = m;
+  }
+  return master;
+}
+
+}  // namespace
+
 size_t PeerSelector::HealthyPeerCount() const {
   std::lock_guard<std::mutex> lk(mu_);
-  size_t n = 0;
+  std::unordered_map<uint64_t, std::vector<const PeerHealth*>> groups;
   for (const auto& kv : peers_) {
-    if (kv.second.healthy) ++n;
+    groups[GroupKey(kv.second)].push_back(&kv.second);
+  }
+  size_t n = 0;
+  for (const auto& g : groups) {
+    if (GroupIsHealthy(g.second)) ++n;
   }
   return n;
 }
@@ -92,10 +138,14 @@ size_t PeerSelector::RegisteredPeerCount() const {
 
 std::vector<uint64_t> PeerSelector::HealthyPeers() const {
   std::lock_guard<std::mutex> lk(mu_);
-  std::vector<uint64_t> out;
-  out.reserve(peers_.size());
+  std::unordered_map<uint64_t, std::vector<const PeerHealth*>> groups;
   for (const auto& kv : peers_) {
-    if (kv.second.healthy) out.push_back(kv.first);
+    groups[GroupKey(kv.second)].push_back(&kv.second);
+  }
+  std::vector<uint64_t> out;
+  for (const auto& g : groups) {
+    if (!GroupIsHealthy(g.second)) continue;
+    out.push_back(GroupMaster(g.second)->segment_id);
   }
   std::sort(out.begin(), out.end());
   return out;
@@ -103,15 +153,22 @@ std::vector<uint64_t> PeerSelector::HealthyPeers() const {
 
 std::optional<uint64_t> PeerSelector::Select() {
   std::lock_guard<std::mutex> lk(mu_);
-  if (peers_.empty()) return std::nullopt;
-
-  // Build the candidate list (healthy peers only) under the lock.
-  std::vector<const PeerHealth*> healthy;
-  healthy.reserve(peers_.size());
-  for (const auto& kv : peers_) {
-    if (kv.second.healthy) healthy.push_back(&kv.second);
+  if (peers_.empty()) {
+    return std::nullopt;
   }
-  if (healthy.empty()) return std::nullopt;
+
+  std::unordered_map<uint64_t, std::vector<const PeerHealth*>> groups;
+  for (const auto& kv : peers_) {
+    groups[GroupKey(kv.second)].push_back(&kv.second);
+  }
+  std::vector<const PeerHealth*> masters;
+  for (const auto& g : groups) {
+    if (!GroupIsHealthy(g.second)) continue;
+    masters.push_back(GroupMaster(g.second));
+  }
+  if (masters.empty()) {
+    return std::nullopt;
+  }
 
   switch (policy_) {
     case SelectorPolicy::kLinUCB:
@@ -119,11 +176,10 @@ std::optional<uint64_t> PeerSelector::Select() {
       break;
   }
 
-  // Stable ordering by segment_id ascending; cursor wraps around.
-  std::sort(healthy.begin(), healthy.end(),
+  std::sort(masters.begin(), masters.end(),
             [](const PeerHealth* a, const PeerHealth* b) { return a->segment_id < b->segment_id; });
-  uint64_t idx = rr_cursor_.fetch_add(1, std::memory_order_relaxed) % healthy.size();
-  return healthy[idx]->segment_id;
+  uint64_t idx = rr_cursor_.fetch_add(1, std::memory_order_relaxed) % masters.size();
+  return masters[idx]->segment_id;
 }
 
 }  // namespace pd_v2

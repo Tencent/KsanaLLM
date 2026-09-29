@@ -5,6 +5,8 @@
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_builder.h"
 
 #include <fmt/core.h>
+#include <algorithm>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -14,6 +16,8 @@
 #include "executor/inflight_resource.h"
 #include "models/base/attention_meta/common.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "pd_v2/public/pd_v2_debug_utils.h"
+#include "pd_v2/public/pd_v2_device_checksum.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 
@@ -312,6 +316,50 @@ static void PrepareIndices(CompressorAttentionMeta& compressor, CompressorShared
     const int prefix_len = seq_len - extend_len;
 
     const int slot_id = slot_resource->Get(req->req_id);
+
+    // pd_v2 KV-migration byte-equality probe (decode/read side). On the FIRST decode
+    // step of a pd_v2 request the compressor slot still holds exactly the bytes Prefill
+    // RDMA-wrote (decode has not yet appended its own chunk), so its digest must match
+    // the Prefill write-side [PD-CHK][P-c128]/[P-c4] digest for the same (req, slot).
+    // Per-slot stride = total_bytes / slot_pool_capacity (buffer shape
+    // {slot_pool_capacity, *_slot_num, block_cache_size}). Gated by KLLM_PD_KVCHK=1;
+    // once-per-req so later decode steps (which legitimately mutate the slot) don't spam.
+    //
+    // Second gate: DEBUG logging must actually be on. Each digest is a synchronous D2H
+    // copy of a whole slot and its ONLY consumers are the KLLM_LOG_DEBUG lines below,
+    // which are dropped at any higher level — computing it then costs the copy for nothing.
+    static const bool kPdChkDebugLogOn = [] {
+      const std::vector<std::string> levels = GetLogLevels();
+      return std::any_of(levels.begin(), levels.end(), [](const std::string& s) { return s == "DEBUG"; });
+    }();
+    if (is_paged && slot_id >= 0 && pd_v2::PdKvChecksumEnabled() && kPdChkDebugLogOn) {
+      // Bounded once-per-req set: the probe is best-effort debug bookkeeping, so dropping
+      // the history wholesale at the cap only lets a very old request print one extra
+      // line — cheaper than unbounded growth over a long KLLM_PD_KVCHK run.
+      constexpr size_t kPdChkSeenMax = 4096;
+      thread_local std::unordered_set<int64_t> pd_chk_seen;
+      if (pd_chk_seen.size() >= kPdChkSeenMax) {
+        pd_chk_seen.clear();
+      }
+      if (pd_chk_seen.insert(req->req_id).second) {
+        const auto slot_digest = [slot_id](const Tensor& buf) -> uint64_t {
+          if (buf.shape.empty() || buf.shape[0] == 0) return 0;
+          const size_t stride = buf.GetTotalBytes() / buf.shape[0];
+          const uint8_t* base = buf.GetPtr<uint8_t>();
+          if (base == nullptr || stride == 0) return 0;
+          return pd_v2::DeviceChecksumFNV(base + static_cast<size_t>(slot_id) * stride, stride);
+        };
+        const Tensor& c128_buf = compressor_shared.c128_state_buffer;
+        const Tensor& c4_buf = compressor_shared.c4_state_buffer;
+        const size_t c128_stride = c128_buf.shape.empty() ? 0 : c128_buf.GetTotalBytes() / c128_buf.shape[0];
+        const size_t c4_stride = c4_buf.shape.empty() ? 0 : c4_buf.GetTotalBytes() / c4_buf.shape[0];
+        KLLM_LOG_DEBUG << "[PD-CHK][D-c128] req=" << req->req_id << " slot=" << slot_id << " len=" << c128_stride
+                       << " chk=" << pd_v2::Hex(slot_digest(c128_buf));
+        KLLM_LOG_DEBUG << "[PD-CHK][D-c4] req=" << req->req_id << " slot=" << slot_id << " len=" << c4_stride
+                       << " chk=" << pd_v2::Hex(slot_digest(c4_buf));
+      }
+    }
+
     const int c4_curr_slot_id = GetSubSlotId(seq_len, kC4Ratio, c4_slot_num, c128_slot_num);
     const int c4_prev_slot_id = GetC4PrevSlotId(c4_curr_slot_id, c4_slot_num);
     const int c4_curr_page =

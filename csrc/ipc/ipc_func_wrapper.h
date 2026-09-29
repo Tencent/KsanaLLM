@@ -4,6 +4,7 @@
 #pragma once
 
 #include <functional>
+#include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
 #include "configure/environment.h"
@@ -13,6 +14,7 @@
 #include "executor/executor_runtime.h"
 #include "ipc/core/ipc_func_proxy.h"
 #include "ipc/core/ipc_func_types.h"
+#include "ipc/functions/get_kv_pool_base_va.h"
 #include "ipc/functions/global_cache_put_done.h"
 #include "ipc/functions/report_layer_progress.h"
 #include "runtime/sampling_output.h"
@@ -84,7 +86,7 @@ class IpcFuncWrapper {
   // 收包线程是否 SetDevice；fork 后无 GPU 的路径应传 false。
   // long_task_thread_num: heavy IPC 出队并行度，默认 4（应由 yaml 对齐后的值传入）。
   IpcFuncWrapper(size_t executor_num, bool is_engine, int executor_id, bool initialize_device = true,
-                 size_t long_task_thread_num = 4);
+                 size_t long_task_thread_num = 4, bool initialize_ipc = true);
   ~IpcFuncWrapper();
 
   // Engine to executors.
@@ -212,12 +214,18 @@ class IpcFuncWrapper {
   // GetC128StateBufferVa.
   Status PdV2GetKvPoolBaseVa(int rank, uint32_t pool_type, uint64_t* kv_pool_base_va, uint64_t* total_bytes,
                              uint64_t* block_size, uint64_t* num_blocks, uint64_t* num_layers);
+  // Same, plus the main-KV per-layer prefix-sum offset table (pool_type 0 only;
+  // left empty for every other pool and for models whose cache layout publishes
+  // no table — an empty table is NOT an error, the caller falls back to the
+  // uniform block_size / num_layers stride).
+  Status PdV2GetKvPoolBaseVa(int rank, uint32_t pool_type, uint64_t* kv_pool_base_va, uint64_t* total_bytes,
+                             uint64_t* block_size, uint64_t* num_blocks, uint64_t* num_layers,
+                             std::vector<uint64_t>* layer_offsets);
   // Bind the executor-side answerer (called by the pd_v2 executor
   // connector during its SetIpcFuncWrapper override). The fn takes a
   // pool_type and dispatches to the matching GetLocal*Shape. Engine-side
   // process must NOT call this.
-  void SetPdV2KvPoolQueryFn(
-      std::function<bool(uint32_t, uint64_t*, uint64_t*, uint64_t*, uint64_t*, uint64_t*)> fn);
+  void SetPdV2KvPoolQueryFn(GetKvPoolBaseVaQueryFn fn);
 
   // pd_v2 (DeepSeek-V4) M1: engine reserves/releases a compressor slot on
   // executor[rank]. Reserve returns the executor-local slot id via

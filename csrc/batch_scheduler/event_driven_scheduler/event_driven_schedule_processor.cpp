@@ -85,7 +85,7 @@ void EventDrivenScheduleProcessor::HandleStopRequest(const std::shared_ptr<Infer
   // Access-log latency + pd_v2 phase metrics (same derivations as the Python access log)
   const size_t output_token_num =
       req->output_tokens.size() > req->input_tokens.size() ? req->output_tokens.size() - req->input_tokens.size() : 0;
-  if (ret_status.OK() && output_token_num > 0 && req->pd_v2.decode_targets.empty()) {
+  if (ret_status.OK() && output_token_num > 0 && req->pd_v2.decode_topology.empty()) {
     const uint64_t arrive = req->timestamp_in_us;
     const uint64_t scheduled = req->scheduled_time_us.load();
     const uint64_t first_token = req->first_token_time_us.load();

@@ -49,6 +49,8 @@ PdV2KvDispatcher::Deps MakeDeps() {
   deps.request_manager = nullptr;
   deps.barrier = nullptr;
   deps.num_layers = 4;
+  deps.pf_lower_layer_idx = 0;
+  deps.pf_upper_layer_idx = 3;
   deps.prefill_tp = 8;
   deps.prefill_attn_tp_per_dp = 8;
   deps.transfer_layer_chunk_size = 1;
@@ -64,11 +66,16 @@ std::shared_ptr<ExecutorInferRequest> MakeReqRoutingTo(int64_t req_id, uint32_t 
   req->infer_stage = InferStage::kContext;
   req->step = 0;
   req->block_allocator_manager = nullptr;
-  req->pd_v2_decode_attn_dp_group_id = device_id;  // d_attn_tp==1 → target == device_id
-  req->pd_v2_decode_engine_inference_addr = "127.0.0.1:9000";
-  DecodeTargetLite t;
-  t.decode_attn_tp_rank_in_group = 0;
-  req->pd_v2_decode_targets = {t};
+  DecodeTopologyLite topo;
+  topo.attn_tp_decode = 1;
+  topo.attn_dp_group_id = device_id;
+  DecodeStagePlacementLite st;
+  st.stage_idx = 0;
+  st.inference_addr = "127.0.0.1:9000";
+  st.kv_pool_base_va = {0x1000};
+  st.block_size = 64;
+  topo.stages.push_back(st);
+  req->pd_v2_decode_topology = std::move(topo);
   return req;
 }
 

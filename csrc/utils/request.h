@@ -329,9 +329,7 @@ class Request {
 
   // pd_v2 Prefill admission (PdV2PrefillEndpoint → ModelDriver::Enqueue).
   bool is_pd_v2_prefill = false;
-  std::vector<pd_v2::DecodeTargetLite> pd_v2_decode_targets;
-  std::string pd_v2_decode_peer_addr;
-  uint32_t pd_v2_decode_attn_dp_group_id = 0;
+  pd_v2::DecodeTopologyLite pd_v2_decode_topology;
   std::function<void()> pd_v2_on_destroy;
 
   // Whether the request contains stop strings

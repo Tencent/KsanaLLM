@@ -8,7 +8,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
+#include <functional>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 #include "batch_scheduler/batch_scheduler.h"
@@ -28,15 +31,18 @@
 #include "configure/environment.h"
 #include "connector/config.h"
 #include "connector/connector.h"
+#include "endpoints/pd_v2/pd_v2_prefill_completion.h"
 #include "endpoints/pd_v2/pd_v2_prefill_endpoint.h"
 #include "engine/model_driver.h"
 #include "executor/layer_progress_tracker.h"
 #include "global_cache_connector/global_cache_connector_factory.h"
 #include "ipc/core/ipc_process_watchdog.h"
 #include "ipc/functions/report_layer_progress.h"
+#include "models/base/base_model_config.h"
 #include "pd_v2/configure/pd_v2_connector_config_builder.h"
 #include "pd_v2/configure/pd_v2_runtime_config.h"
 #include "pd_v2/decode/pd_v2_decode_hook.h"
+#include "pd_v2/decode/pd_v2_decode_topology_sync.h"
 #include "pd_v2/public/pd_v2_connector.h"
 #include "pd_v2/public/pd_v2_connector_bootstrap.h"
 #include "periphery/version_reporter.h"
@@ -556,7 +562,7 @@ Status InferenceEngine::Initialize() {
       // pd_v2 cross-node Prefill/Decode bootstrap.
       // 详见 BootstrapPdV2Connector：dlopen 后端 .so、创建 connector 并按角色注册
       // Decode hook / Prefill endpoint。非 pd_v2 Prefill/Decode 节点为 no-op。
-      BootstrapPdV2Connector(event_driven_schedule_processor, hook_manager);
+      STATUS_CHECK_RETURN(BootstrapPdV2Connector(event_driven_schedule_processor, hook_manager));
 
       // 创建 GlobalCachePutTracker，防止 put 进行中释放 block 导致 use-after-free
       if (global_cache_connector_) {
@@ -643,6 +649,18 @@ Status InferenceEngine::Initialize() {
     // For locking with scheduler thread.
     ScheduleOutputParser::SetScheduleProcessor(schedule_processor_);
   }
+
+  // PD 分离 v2 + PP：分布式 worker（node_rank>0）不进入 chief-only 块，因此不会调用
+  // BootstrapPdV2Connector 里的 decode topology all-gather。若不让 worker 参与，chief
+  // (node_rank==0) 会在 SynchronizeDecodeTopology 处等到 300s 后 Initialize 失败。
+  // 这里让 worker 轻量地把自己 stage 的 KV pool 拓扑注入 all-gather，解开死锁。
+  STATUS_CHECK_RETURN(SyncPdV2DecodeTopologyWorker());
+
+  // PD 分离 v2 + PP：prefill 分布式 worker（node_rank>0）同样不进入 chief-only 块，因此
+  // RegisterPdV2PrefillEndpoint（含 SetPdV2BarrierDoneCallback + report_kv_done_fn 接线）从不在
+  // worker 上运行 —— worker 完成的 barrier 被 PdV2BarrierDoneCallable "no callback registered" 丢弃，
+  // entry 的 expected_node_reports 永远收不齐 → 30s kv-done 超时。这里补 worker→entry 的 KV-done 回流。
+  SyncPdV2PrefillWorker();
 
   if (env_->IsReportVersion()) {
     VersionReporter::GetInstance().Init();
@@ -820,8 +838,8 @@ std::string InferenceEngine::DetermineGlobalCacheFetcherRole(const ConnectorConf
   return "";
 }
 
-void InferenceEngine::BootstrapPdV2Connector(const std::shared_ptr<EventDrivenScheduleProcessor> &schedule_processor,
-                                             const std::shared_ptr<ScheduleHookManager> &hook_manager) {
+Status InferenceEngine::BootstrapPdV2Connector(const std::shared_ptr<EventDrivenScheduleProcessor> &schedule_processor,
+                                               const std::shared_ptr<ScheduleHookManager> &hook_manager) {
   // Both Decode and Prefill engines dlopen the same backend .so; the role is
   // selected via PdV2ConnectorConfig.node_role at factory time. Decode side
   // adds PdV2DecodeHook to the EDS hook chain; Prefill side constructs
@@ -833,7 +851,7 @@ void InferenceEngine::BootstrapPdV2Connector(const std::shared_ptr<EventDrivenSc
   const bool pd_v2_rt_ok = env_->GetPdV2RuntimeConfig(pd_v2_rt).OK();
   if (!pd_v2_rt_ok || !pd_v2_rt.is_pd_v2 ||
       (pd_v2_rt.group_role != GroupRole::DECODE && pd_v2_rt.group_role != GroupRole::PREFILL)) {
-    return;
+    return Status();
   }
 
   // Config-mapping + dlopen/create/init are pushed down into the pd_v2 layer
@@ -845,15 +863,15 @@ void InferenceEngine::BootstrapPdV2Connector(const std::shared_ptr<EventDrivenSc
                                                    &pd_v2_dlopen_handle_, /*context_hint=*/"engine");
 
   if (pd_v2_rt.group_role == GroupRole::DECODE) {
-    RegisterPdV2DecodeHook(schedule_processor, hook_manager, pd_cfg);
-  } else {
-    RegisterPdV2PrefillEndpoint(schedule_processor, pd_cfg);
+    return RegisterPdV2DecodeHook(schedule_processor, hook_manager, pd_cfg);
   }
+  RegisterPdV2PrefillEndpoint(schedule_processor, pd_cfg);
+  return Status();
 }
 
-void InferenceEngine::RegisterPdV2DecodeHook(const std::shared_ptr<EventDrivenScheduleProcessor> &schedule_processor,
-                                             const std::shared_ptr<ScheduleHookManager> &hook_manager,
-                                             const pd_v2::PdV2ConnectorConfig &pd_cfg) {
+Status InferenceEngine::RegisterPdV2DecodeHook(const std::shared_ptr<EventDrivenScheduleProcessor> &schedule_processor,
+                                               const std::shared_ptr<ScheduleHookManager> &hook_manager,
+                                               const pd_v2::PdV2ConnectorConfig &pd_cfg) {
   // pd_v2 Decode-side preempt path (swap removal): under memory pressure a
   // kv_from_remote req is preempted via recompute, which HandleRecomputeRequest
   // turns into a full PD restart (release local KV + re-fetch from a peer
@@ -876,10 +894,365 @@ void InferenceEngine::RegisterPdV2DecodeHook(const std::shared_ptr<EventDrivenSc
       std::make_shared<pd_v2::PdV2DecodeHook>(pd_v2_connector_, /*hook_idx=*/1, pd_cfg.engine.local_complete_threshold,
                                               pd_cfg.engine.selector_policy, std::move(load_stat_fn));
   hook_manager->AddHook(pd_v2_hook);
+
+  PipelineConfig pipeline_config;
+  env_->GetPipelineConfig(pipeline_config);
+  const auto &base_cfg = env_->GetBaseModelConfig();
+  pd_v2::DecodeTopologySyncInput sync_in;
+  sync_in.attn_tp_decode = pd_cfg.engine.attn_tp_decode == 0 ? 1 : pd_cfg.engine.attn_tp_decode;
+  sync_in.world_size = static_cast<uint32_t>(context_->global->GetWorldSize());
+  sync_in.node_rank = static_cast<uint32_t>(context_->global->GetNodeRank());
+  sync_in.num_layer = base_cfg->num_layer > 0 ? static_cast<uint32_t>(base_cfg->num_layer) : 0;
+  sync_in.local.stage_idx = sync_in.node_rank;
+  sync_in.local.inference_addr = pd_cfg.inference_addr;
+  if (pipeline_config.lower_layer_idx >= 0 && pipeline_config.upper_layer_idx >= pipeline_config.lower_layer_idx) {
+    sync_in.local.layer_lo = static_cast<uint32_t>(pipeline_config.lower_layer_idx);
+    sync_in.local.layer_hi = static_cast<uint32_t>(pipeline_config.upper_layer_idx);
+  } else if (base_cfg->num_layer > 0) {
+    sync_in.local.layer_hi = base_cfg->num_layer - 1;
+  }
+  if (pipeline_config.lower_nextn_layer_idx >= 0 &&
+      pipeline_config.upper_nextn_layer_idx >= pipeline_config.lower_nextn_layer_idx) {
+    sync_in.local.nextn_lo = static_cast<uint32_t>(pipeline_config.lower_nextn_layer_idx);
+    sync_in.local.nextn_hi = static_cast<uint32_t>(pipeline_config.upper_nextn_layer_idx);
+  }
+  sync_in.local.node_layer_num =
+      pd_v2::ComputeNodeLayerNum(pipeline_config.lower_layer_idx, pipeline_config.upper_layer_idx,
+                                 pipeline_config.lower_nextn_layer_idx, pipeline_config.upper_nextn_layer_idx);
+  // Per-rank arrays are gathered for EVERY decode device (attn_dp * attn_tp) and
+  // indexed by device_id; BuildPrefillRequest slices out the request's DP group.
+  // Gathering only attn_tp ranks would advertise DP group 0's pools for every group.
+  const uint32_t decode_num_ranks = sync_in.attn_tp_decode * static_cast<uint32_t>(std::max<size_t>(
+                                                                 1, context_->global->GetAttentionDataParallelSize()));
+  sync_in.local.kv_pool_base_va.resize(decode_num_ranks);
+  for (uint32_t r = 0; r < decode_num_ranks; ++r) {
+    const int device_id = static_cast<int>(r);
+    uint64_t base_va = 0, total = 0;
+    Status va_s;
+    // The executor's RegisterKvPool may not have run yet when Decode chief
+    // reaches here (boot-order race). GetKvBufferVa has only 1 internal retry,
+    // so add a bounded outer retry mirroring the worker path
+    // (SyncPdV2DecodeTopologyWorker) instead of silently baking in VA 0 — a
+    // zero base_va would make every RDMA KV write target remote VA 0 for this
+    // rank for the whole process lifetime (topology is cached once at boot).
+    for (int attempt = 0; attempt < 40; ++attempt) {  // up to ~2s
+      va_s = pd_v2_connector_->GetKvBufferVa(device_id, &base_va, &total);
+      if (va_s.OK() && base_va != 0) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (va_s.OK() && base_va != 0) {
+      sync_in.local.kv_pool_base_va[r] = base_va;
+    } else {
+      // Fail loud: do not silently proceed with a zero VA. Prefill would RDMA
+      // this rank's KV to remote VA 0.
+      KLLM_LOG_ERROR << "pd_v2 Decode chief: GetKvBufferVa rank=" << r << " returned zero/failed after retries ("
+                     << va_s.GetMessage()
+                     << ") — this stage will advertise a zero base_va and KV writes to it will be invalid";
+    }
+  }
+  uint64_t shape_base = 0, shape_total = 0;
+  size_t block_size = 0, num_blocks = 0, num_layers = 0;
+  if (pd_v2_connector_->GetLocalKvPoolShape(&shape_base, &shape_total, &block_size, &num_blocks, &num_layers) &&
+      num_layers > 0 && block_size > 0) {
+    sync_in.local.block_size = block_size;
+    if (sync_in.local.node_layer_num == 0) {
+      sync_in.local.node_layer_num = static_cast<uint32_t>(num_layers);
+    }
+    // Prefer the per-layer prefix-sum offset table over the uniform stride.
+    // DeepSeek-V4's per-layer KV size is driven by compress_ratios[global_layer]
+    // (0 / 4 / 128 → 0 / 41216 / 1024 bytes), so block_size / num_layers is not a
+    // real stride for this model; under PP the stages do not even agree on it.
+    // A table makes element_size meaningless, so zero it: every element_size
+    // consumer (validators + dispatcher) is `!= 0`-guarded, so zeroing disables
+    // the whole legacy uniform-stride path in one move.
+    std::vector<uint64_t> layer_offsets;
+    if (pd_v2_connector_->GetLocalKvLayerOffsets(&layer_offsets) && !layer_offsets.empty()) {
+      sync_in.local.layer_offsets = std::move(layer_offsets);
+      sync_in.element_size = 0;
+      KLLM_LOG_INFO << "pd_v2 Decode chief: using per-layer KV offset table, entries="
+                    << sync_in.local.layer_offsets.size() << " back=" << sync_in.local.layer_offsets.back()
+                    << " block_size=" << block_size;
+    } else {
+      sync_in.element_size = block_size / num_layers;
+    }
+  } else {
+    // Fail loud. block_size is the per-block stride peer Prefill's
+    // PdV2KvDispatcher uses to address THIS node's KV pool; leaving it 0 makes
+    // every block of every request land on block 0 — no crash, no transport
+    // error, just wrong generated tokens. The dispatcher drops an
+    // unaddressable stage, so the symptom becomes a failed request instead.
+    KLLM_LOG_ERROR << "pd_v2 Decode chief: GetLocalKvPoolShape failed (block_size=" << block_size
+                   << " num_layers=" << num_layers
+                   << ") — this stage would advertise a zero per-block stride and its KV writes would all target "
+                      "block 0; peer Prefill will drop the stage";
+  }
+  // DeepSeek-V4 / SWA (PP): advertise this node's SWA KV pool base VA per rank
+  // in the local stage so the all-gathered topology carries the CORRECT per-node
+  // SWA target for cross-node PP decode. SWA KV is block-addressed
+  // (target = swa_kv_pool_base_va + swa_block_id * swa_block_size), so the static
+  // base VA is all Prefill needs — no per-request slot. Compressor state
+  // (c128/c4/c4-indexer) is slot-addressed; its per-rank STATIC base VA + stride
+  // are gathered here too so the topology carries the correct cross-node target
+  // for whichever PP stage holds each compressor layer. The per-request slot is
+  // chosen at submit time (BuildPrefillRequest) and stamped onto every stage.
+  // Non-SWA / non-compressor models: the Get*BufferVa calls fail / return 0 →
+  // state_targets stay default → unchanged.
+  sync_in.local.state_targets.resize(decode_num_ranks);
+  for (uint32_t r = 0; r < decode_num_ranks; ++r) {
+    auto &st = sync_in.local.state_targets[r];
+    uint64_t swa_base = 0, swa_total = 0;
+    if (pd_v2_connector_->GetSwaBufferVa(static_cast<int>(r), &swa_base, &swa_total).OK() && swa_base != 0) {
+      st.swa_kv_pool_base_va = swa_base;
+    }
+    // Compressor-state pools (c128 / c4 / c4-indexer) are slot-addressed. Advertise
+    // this node's per-rank STATIC base VA + slot stride so the all-gathered topology
+    // carries the correct cross-node compressor target for whichever PP stage physically
+    // holds each compressor layer. The per-request slot is chosen later at submit time
+    // (BuildPrefillRequest reserves ONE authority slot and stamps it onto every stage
+    // that carries a pool). A stage lacking a given pool returns not-OK / 0 → left
+    // default → the dispatcher skips it. Base VAs are static (registered once at boot),
+    // so gathering them here is sufficient — no per-request refresh needed.
+    uint64_t c_base = 0, c_stride = 0;
+    if (pd_v2_connector_->GetC128StateBufferVa(static_cast<int>(r), &c_base, &c_stride).OK() && c_base != 0) {
+      st.c128_state_base_va = c_base;
+      st.c128_slot_stride_bytes = c_stride;
+    }
+    c_base = 0, c_stride = 0;
+    if (pd_v2_connector_->GetC4StateBufferVa(static_cast<int>(r), &c_base, &c_stride).OK() && c_base != 0) {
+      st.c4_state_base_va = c_base;
+      st.c4_slot_stride_bytes = c_stride;
+    }
+    c_base = 0, c_stride = 0;
+    if (pd_v2_connector_->GetC4IndexerStateBufferVa(static_cast<int>(r), &c_base, &c_stride).OK() && c_base != 0) {
+      st.c4_indexer_state_base_va = c_base;
+      st.c4_indexer_slot_stride_bytes = c_stride;
+    }
+  }
+  pd_v2::DecodeTopologyLite cached;
+  STATUS_CHECK_RETURN(pd_v2::SynchronizeDecodeTopology(sync_in, distributed_control_coordinator_.get(), &cached));
+  pd_v2_connector_->SetCachedDecodeTopology(std::move(cached));
+
   KLLM_LOG_INFO << "pd_v2 Decode hook registered, cluster=" << pd_cfg.cluster_name
                 << " inference_addr=" << pd_cfg.inference_addr
                 << " local_complete_threshold=" << pd_cfg.engine.local_complete_threshold
                 << " selector_policy=" << static_cast<int>(pd_cfg.engine.selector_policy);
+  return Status();
+}
+
+Status InferenceEngine::SyncPdV2DecodeTopologyWorker() {
+  // Chief 侧的 topology all-gather（control_channel.cpp SynchronizeDecodeTopology）会阻塞等到
+  // rank_pd_v2_decode_topology_.size() == world_size_。PP worker 的 engine 从不进入 chief-only
+  // 调度器分支，因此不会经 RegisterPdV2DecodeHook 上报本 stage —— 若不在此补一次上报，chief 会
+  // 等到 300s 后 Initialize 失败。这里走轻量路径：worker 不建 engine connector（runtime 不需要
+  // hook/endpoint），仅用 IpcFuncWrapper 直接向本进程 executor 查询已 RegisterKvPool 的 KV pool
+  // VA + shape，构造本 stage 后调用同一个 SynchronizeDecodeTopology（node_rank!=0 分支只发送、
+  // 不聚合），聚合结果丢弃。
+  if (context_->global->IsStandalone() || !context_->global->IsDistributedWorker()) {
+    return Status();
+  }
+  PdV2RuntimeConfig pd_v2_rt;
+  if (!env_->GetPdV2RuntimeConfig(pd_v2_rt).OK() || !pd_v2_rt.is_pd_v2 || pd_v2_rt.group_role != GroupRole::DECODE) {
+    return Status();
+  }
+  if (ipc_func_wrapper_ == nullptr || distributed_control_coordinator_ == nullptr) {
+    return Status(RET_RUNTIME_FAILED,
+                  "pd_v2 Decode PP worker: missing ipc_func_wrapper_/coordinator, cannot report topology");
+  }
+
+  PipelineConfig pipeline_config;
+  env_->GetPipelineConfig(pipeline_config);
+  const auto &base_cfg = env_->GetBaseModelConfig();
+  const uint32_t attn_tp = static_cast<uint32_t>(context_->global->GetAttentionTensorParallelSize());
+
+  pd_v2::DecodeTopologySyncInput sync_in;
+  sync_in.attn_tp_decode = attn_tp == 0 ? 1 : attn_tp;
+  sync_in.world_size = static_cast<uint32_t>(context_->global->GetWorldSize());
+  sync_in.node_rank = static_cast<uint32_t>(context_->global->GetNodeRank());
+  sync_in.num_layer = base_cfg->num_layer > 0 ? static_cast<uint32_t>(base_cfg->num_layer) : 0;
+  sync_in.local.stage_idx = sync_in.node_rank;
+  sync_in.local.inference_addr = pd_v2_rt.inference_addr;
+  if (pipeline_config.lower_layer_idx >= 0 && pipeline_config.upper_layer_idx >= pipeline_config.lower_layer_idx) {
+    sync_in.local.layer_lo = static_cast<uint32_t>(pipeline_config.lower_layer_idx);
+    sync_in.local.layer_hi = static_cast<uint32_t>(pipeline_config.upper_layer_idx);
+  } else if (base_cfg->num_layer > 0) {
+    sync_in.local.layer_hi = base_cfg->num_layer - 1;
+  }
+  if (pipeline_config.lower_nextn_layer_idx >= 0 &&
+      pipeline_config.upper_nextn_layer_idx >= pipeline_config.lower_nextn_layer_idx) {
+    sync_in.local.nextn_lo = static_cast<uint32_t>(pipeline_config.lower_nextn_layer_idx);
+    sync_in.local.nextn_hi = static_cast<uint32_t>(pipeline_config.upper_nextn_layer_idx);
+  }
+  sync_in.local.node_layer_num =
+      pd_v2::ComputeNodeLayerNum(pipeline_config.lower_layer_idx, pipeline_config.upper_layer_idx,
+                                 pipeline_config.lower_nextn_layer_idx, pipeline_config.upper_nextn_layer_idx);
+
+  // Query THIS worker's per-rank KV pool VA + shape straight from its executor
+  // via IPC (the engine-side connector, which normally proxies this, is not
+  // built on a worker). Executor RegisterKvPool has run by now (CreateBlockManager
+  // during Initialize); PdV2GetKvPoolBaseVa retries internally are not present
+  // here, so tolerate a not-yet-registered rank with a short bounded retry.
+  // Every decode device (attn_dp * attn_tp), indexed by device_id — see the chief path.
+  const uint32_t decode_num_ranks = sync_in.attn_tp_decode * static_cast<uint32_t>(std::max<size_t>(
+                                                                 1, context_->global->GetAttentionDataParallelSize()));
+  sync_in.local.kv_pool_base_va.resize(decode_num_ranks);
+  uint64_t block_size = 0, num_blocks = 0, num_layers = 0;
+  std::vector<uint64_t> layer_offsets;
+  for (uint32_t r = 0; r < decode_num_ranks; ++r) {
+    uint64_t base_va = 0, total = 0, bs = 0, nb = 0, nl = 0;
+    std::vector<uint64_t> offs;
+    Status va_s;
+    for (int attempt = 0; attempt < 40; ++attempt) {  // up to ~2s
+      offs.clear();
+      va_s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(static_cast<int>(r), /*pool_type=*/0, &base_va, &total, &bs, &nb,
+                                                    &nl, &offs);
+      if (va_s.OK()) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (!va_s.OK()) {
+      KLLM_LOG_ERROR << "pd_v2 Decode PP worker: PdV2GetKvPoolBaseVa rank=" << r << " failed: " << va_s.GetMessage()
+                     << " — chief topology all-gather will use a zero VA for this stage";
+      continue;
+    }
+    sync_in.local.kv_pool_base_va[r] = base_va;
+    block_size = bs;
+    num_layers = nl;
+    (void)num_blocks;
+    num_blocks = nb;
+    // The per-layer offset table describes the block layout, which is identical
+    // across TP ranks of this stage (same layout object, same layer set). Take the
+    // first one published and fail loud if a later rank disagrees — a mismatch means
+    // the ranks are not running the same layout and any single table would misaddress
+    // the others.
+    if (!offs.empty()) {
+      if (layer_offsets.empty()) {
+        layer_offsets = std::move(offs);
+      } else if (layer_offsets != offs) {
+        KLLM_LOG_ERROR << "pd_v2 Decode PP worker: rank=" << r
+                       << " published a per-layer KV offset table differing from rank 0's — dropping the table and "
+                          "falling back to the uniform stride";
+        layer_offsets.clear();
+        break;
+      }
+    }
+  }
+  if (num_layers > 0 && block_size > 0) {
+    sync_in.local.block_size = block_size;
+    if (sync_in.local.node_layer_num == 0) {
+      sync_in.local.node_layer_num = static_cast<uint32_t>(num_layers);
+    }
+    // Table wins over the uniform stride; zeroing element_size disables every
+    // `!= 0`-guarded legacy stride path at once (see the chief path above).
+    if (!layer_offsets.empty()) {
+      sync_in.local.layer_offsets = std::move(layer_offsets);
+      sync_in.element_size = 0;
+      KLLM_LOG_INFO << "pd_v2 Decode PP worker: using per-layer KV offset table, entries="
+                    << sync_in.local.layer_offsets.size() << " back=" << sync_in.local.layer_offsets.back()
+                    << " block_size=" << block_size;
+    } else {
+      sync_in.element_size = block_size / num_layers;
+    }
+  }
+
+  // DeepSeek-V4 / SWA (PP): advertise this worker node's SWA + compressor pool base
+  // VAs per rank in its local stage (symmetric with the chief path). SWA KV is
+  // block-addressed so only the base VA matters; compressor pools (c128/c4/c4-indexer)
+  // are slot-addressed — gather base VA + slot stride, the per-request slot is stamped
+  // at submit time by the chief. pool_type: 1=kSwa, 2=kC128State, 3=kC4State,
+  // 4=kC4IndexerState. A pool absent on this stage returns not-OK / 0 → left default.
+  sync_in.local.state_targets.resize(decode_num_ranks);
+  for (uint32_t r = 0; r < decode_num_ranks; ++r) {
+    auto &st = sync_in.local.state_targets[r];
+    uint64_t swa_base = 0, swa_total = 0, sbs = 0, snb = 0, snl = 0;
+    Status ss = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(static_cast<int>(r), /*pool_type=*/1, &swa_base, &swa_total,
+                                                       &sbs, &snb, &snl);
+    if (ss.OK() && swa_base != 0) {
+      st.swa_kv_pool_base_va = swa_base;
+    }
+    // Compressor pools: total/num_blocks/num_layers outs are unused; the slot stride
+    // is returned in the block_size out (bs), mirroring the connector's C*StateBufferVa.
+    uint64_t c_base = 0, c_total = 0, c_stride = 0, cnb = 0, cnl = 0;
+    if (ipc_func_wrapper_
+            ->PdV2GetKvPoolBaseVa(static_cast<int>(r), /*pool_type=*/2, &c_base, &c_total, &c_stride, &cnb, &cnl)
+            .OK() &&
+        c_base != 0) {
+      st.c128_state_base_va = c_base;
+      st.c128_slot_stride_bytes = c_stride;
+    }
+    c_base = 0, c_total = 0, c_stride = 0, cnb = 0, cnl = 0;
+    if (ipc_func_wrapper_
+            ->PdV2GetKvPoolBaseVa(static_cast<int>(r), /*pool_type=*/3, &c_base, &c_total, &c_stride, &cnb, &cnl)
+            .OK() &&
+        c_base != 0) {
+      st.c4_state_base_va = c_base;
+      st.c4_slot_stride_bytes = c_stride;
+    }
+    c_base = 0, c_total = 0, c_stride = 0, cnb = 0, cnl = 0;
+    if (ipc_func_wrapper_
+            ->PdV2GetKvPoolBaseVa(static_cast<int>(r), /*pool_type=*/4, &c_base, &c_total, &c_stride, &cnb, &cnl)
+            .OK() &&
+        c_base != 0) {
+      st.c4_indexer_state_base_va = c_base;
+      st.c4_indexer_slot_stride_bytes = c_stride;
+    }
+  }
+
+  pd_v2::DecodeTopologyLite discard;
+  STATUS_CHECK_RETURN(pd_v2::SynchronizeDecodeTopology(sync_in, distributed_control_coordinator_.get(), &discard));
+  KLLM_LOG_INFO << "pd_v2 Decode PP worker topology reported, stage_idx=" << sync_in.local.stage_idx
+                << " inference_addr=" << sync_in.local.inference_addr << " layer_lo=" << sync_in.local.layer_lo
+                << " layer_hi=" << sync_in.local.layer_hi << " attn_tp=" << sync_in.attn_tp_decode;
+  return Status();
+}
+
+void InferenceEngine::SyncPdV2PrefillWorker() {
+  // 见 inference_engine.h 的说明：worker 侧轻量 KV-done 回流。不建 connector/endpoint，只建
+  // is_entry=false 的 completion 并把 IPC barrier-done 接到它。completion 的 worker 路径
+  // （pd_v2_prefill_completion.cpp OnBarrierDone !is_entry 分支）首个 barrier-done 自 admit、
+  // 聚合本节点 attn_tp 份后 fire report_kv_done_fn；connector/snapshot_fn 在该路径不使用，可空。
+  if (context_->global->IsStandalone() || !context_->global->IsDistributedWorker()) {
+    return;
+  }
+  PdV2RuntimeConfig pd_v2_rt;
+  if (!env_->GetPdV2RuntimeConfig(pd_v2_rt).OK() || !pd_v2_rt.is_pd_v2 || pd_v2_rt.group_role != GroupRole::PREFILL) {
+    return;
+  }
+  if (ipc_func_wrapper_ == nullptr || distributed_control_coordinator_ == nullptr) {
+    KLLM_LOG_WARNING << "pd_v2 Prefill PP worker: missing ipc_func_wrapper_/coordinator, skip KV-done relay "
+                        "(entry will time out on this node's barrier)";
+    return;
+  }
+
+  auto *coord = distributed_control_coordinator_.get();
+  pd_v2::PdV2PrefillCompletion::Deps completion_deps;
+  completion_deps.connector = nullptr;  // worker 路径不发 SendPrefillComplete
+  completion_deps.snapshot_fn = {};
+  completion_deps.is_entry = false;
+  BatchSchedulerConfig batch_scheduler_config;
+  Status batch_config_status = env_->GetBatchSchedulerConfig(batch_scheduler_config);
+  if (!batch_config_status.OK()) {
+    KLLM_THROW(
+        fmt::format("pd_v2 Prefill worker failed to get BatchSchedulerConfig: {}", batch_config_status.GetMessage()));
+  }
+  completion_deps.overall_timeout = std::chrono::milliseconds(batch_scheduler_config.waiting_timeout_in_ms);
+  completion_deps.report_kv_done_fn = [coord](uint64_t req_id, uint8_t status) {
+    Status s = coord->ReportPdV2KvDone(req_id, status);
+    if (!s.OK()) {
+      KLLM_LOG_WARNING << "pd_v2 Prefill PP worker ReportPdV2KvDone failed req_id=" << req_id
+                       << " err=" << s.GetMessage();
+    }
+  };
+  const uint32_t attn_tp = static_cast<uint32_t>(context_->global->GetAttentionTensorParallelSize());
+  const uint32_t expected_local = attn_tp == 0 ? 1 : attn_tp;
+  completion_deps.expected_local_barrier_reports = expected_local;
+  pd_v2_prefill_worker_completion_ = std::make_shared<pd_v2::PdV2PrefillCompletion>(std::move(completion_deps));
+
+  std::weak_ptr<pd_v2::PdV2PrefillCompletion> weak_completion = pd_v2_prefill_worker_completion_;
+  ipc_func_wrapper_->SetPdV2BarrierDoneCallback([weak_completion](int64_t req_id, uint8_t status) {
+    if (auto p = weak_completion.lock()) p->OnBarrierDone(req_id, status);
+  });
+
+  KLLM_LOG_INFO << "pd_v2 Prefill PP worker KV-done relay registered, node_rank=" << context_->global->GetNodeRank()
+                << " expected_local_barrier_reports=" << expected_local;
 }
 
 void InferenceEngine::RegisterPdV2PrefillEndpoint(
@@ -891,6 +1264,13 @@ void InferenceEngine::RegisterPdV2PrefillEndpoint(
   endpoint_deps.local_endpoint = local_endpoint_;
   endpoint_deps.connector = pd_v2_connector_;
   endpoint_deps.prefill_attn_tp = static_cast<uint32_t>(context_->global->GetAttentionTensorParallelSize());
+  BatchSchedulerConfig batch_scheduler_config;
+  Status batch_config_status = env_->GetBatchSchedulerConfig(batch_scheduler_config);
+  if (!batch_config_status.OK()) {
+    KLLM_THROW(
+        fmt::format("pd_v2 Prefill endpoint failed to get BatchSchedulerConfig: {}", batch_config_status.GetMessage()));
+  }
+  endpoint_deps.overall_timeout = std::chrono::milliseconds(batch_scheduler_config.waiting_timeout_in_ms);
 
   // pd_v2 Prefill load-snapshot provider: produces a PeerHealth that reflects
   // this Prefill engine's real load. Fed to BOTH snapshot paths — the
@@ -903,8 +1283,21 @@ void InferenceEngine::RegisterPdV2PrefillEndpoint(
   std::weak_ptr<EventDrivenScheduleProcessor> weak_eds = schedule_processor;
   auto snapshot_cache_mgrs = cache_managers_;
   const std::string snapshot_server_name = pd_cfg.inference_addr;
-  std::function<pd_v2::PeerHealth()> snapshot_fn = [weak_eds, snapshot_cache_mgrs,
-                                                    snapshot_server_name]() -> pd_v2::PeerHealth {
+  const uint32_t snapshot_pp_world_size = static_cast<uint32_t>(context_->global->GetWorldSize());
+  const uint32_t snapshot_pp_stage_idx = static_cast<uint32_t>(context_->global->GetNodeRank());
+  // Per-replica PP-group identity. Decode groups Prefill peers by pp_group_id
+  // (peer_selector.cpp GroupKey) when pp_world_size>1; a constant would collapse
+  // every PP-prefill replica into one group so only one replica ever gets
+  // selected. Only the entry (stage 0) broadcasts its snapshot to Decode — PP
+  // workers never do (see peer_selector GroupIsHealthy) — so hashing this
+  // entry's (cluster_name, inference_addr) yields a stable id that is unique per
+  // replica (distinct entry addr) yet identical across a restart of the same
+  // entry. Truncated to uint32_t to fit PeerHealth.pp_group_id.
+  const uint32_t snapshot_pp_group_id =
+      static_cast<uint32_t>(std::hash<std::string>{}(pd_cfg.cluster_name + "|" + pd_cfg.inference_addr));
+  std::function<pd_v2::PeerHealth()> snapshot_fn = [weak_eds, snapshot_cache_mgrs, snapshot_server_name,
+                                                    snapshot_pp_world_size, snapshot_pp_stage_idx,
+                                                    snapshot_pp_group_id]() -> pd_v2::PeerHealth {
     pd_v2::PeerHealth h;
     h.server_name = snapshot_server_name;
     h.healthy = true;
@@ -927,12 +1320,23 @@ void InferenceEngine::RegisterPdV2PrefillEndpoint(
       h.step_token_num = ld.step_token_num;
       h.step_latency_us = ld.step_latency_us;
     }
+    h.pp_world_size = snapshot_pp_world_size;
+    h.pp_stage_idx = snapshot_pp_stage_idx;
+    h.pp_group_id = snapshot_pp_group_id;
     return h;
   };
   endpoint_deps.snapshot_fn = snapshot_fn;
+  endpoint_deps.prefill_pp_world_size = static_cast<uint32_t>(context_->global->GetWorldSize());
 
   pd_v2_prefill_endpoint_ = std::make_shared<pd_v2::PdV2PrefillEndpoint>(std::move(endpoint_deps));
   pd_v2_prefill_endpoint_->Register();
+  if (distributed_control_coordinator_ != nullptr) {
+    std::weak_ptr<pd_v2::PdV2PrefillEndpoint> weak_kv = pd_v2_prefill_endpoint_;
+    distributed_control_coordinator_->SetPdV2KvDoneCallback(
+        [weak_kv](uint64_t req_id, uint32_t node_rank, uint8_t status) {
+          if (auto p = weak_kv.lock()) p->OnWorkerKvDone(req_id, node_rank, status);
+        });
+  }
   // Periodic heartbeat path: the connector's BroadcastSnapshot uses the same
   // provider to fill PeerHealth load fields each cycle.
   pd_v2_connector_->SetSnapshotProvider(snapshot_fn);

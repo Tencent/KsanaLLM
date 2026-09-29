@@ -29,6 +29,7 @@ class LocalEndpoint;
 
 namespace pd_v2 {
 class PdV2PrefillEndpoint;
+class PdV2PrefillCompletion;
 }  // namespace pd_v2
 
 // The serving engine define.
@@ -78,21 +79,41 @@ class InferenceEngine {
   // dlopen + connector 创建/初始化（pd_v2::BuildEngineConnectorConfig +
   // CreateAndInitConnector），随后按角色把 connector 接入本引擎的调度器 hook 链 /
   // Prefill endpoint。当本进程不是 pd_v2 Prefill/Decode 节点时为 no-op。
-  void BootstrapPdV2Connector(const std::shared_ptr<EventDrivenScheduleProcessor>& schedule_processor,
-                              const std::shared_ptr<ScheduleHookManager>& hook_manager);
+  Status BootstrapPdV2Connector(const std::shared_ptr<EventDrivenScheduleProcessor>& schedule_processor,
+                                const std::shared_ptr<ScheduleHookManager>& hook_manager);
 
   // 注册 pd_v2 Decode 侧 hook 到调度器 hook 链（内部构造 LinUCB 所需的 load 快照回调）。
-  void RegisterPdV2DecodeHook(const std::shared_ptr<EventDrivenScheduleProcessor>& schedule_processor,
-                              const std::shared_ptr<ScheduleHookManager>& hook_manager,
-                              const pd_v2::PdV2ConnectorConfig& pd_cfg);
+  Status RegisterPdV2DecodeHook(const std::shared_ptr<EventDrivenScheduleProcessor>& schedule_processor,
+                                const std::shared_ptr<ScheduleHookManager>& hook_manager,
+                                const pd_v2::PdV2ConnectorConfig& pd_cfg);
 
   // 注册 pd_v2 Prefill 侧 endpoint 及 snapshot / barrier 回调。
+  // 仅在 chief（node_rank==0）调用；PP worker 的 KV-done 回流走 SyncPdV2PrefillWorker。
   void RegisterPdV2PrefillEndpoint(const std::shared_ptr<EventDrivenScheduleProcessor>& schedule_processor,
                                    const pd_v2::PdV2ConnectorConfig& pd_cfg);
 
   // pd_v2 Decode warmup 前置：轮询等待本地 PeerSelector 出现健康的 Prefill peer。
   // 仅在本进程为 pd_v2 Decode 节点时生效，其余场景为 no-op。
   void WaitForPdV2DecodePeer();
+
+  // pd_v2 Decode PP worker（NODE_RANK>0）参与 topology all-gather。
+  // Chief（NODE_RANK==0）在 RegisterPdV2DecodeHook 内经 engine connector 上报本 stage 并阻塞聚合；
+  // worker 不建 engine connector（无需 hook/endpoint/keepalive），仅需把自身 stage 的 layer 范围 +
+  // KV pool VA（经 IpcFuncWrapper 直接向本进程 executor 查询）发给 chief，否则 chief 的 all-gather
+  // 永远等不齐 world_size 而在 300s 后 Initialize 失败。聚合结果 worker 不消费（不 dispatch），丢弃即可。
+  // 仅在本进程为 pd_v2 Decode 分布式 worker 时生效，其余场景为 no-op。
+  Status SyncPdV2DecodeTopologyWorker();
+
+  // pd_v2 Prefill PP worker（NODE_RANK>0）的 barrier-done → KV-done 回流。
+  // Chief（NODE_RANK==0）在 RegisterPdV2PrefillEndpoint 内建 PdV2PrefillEndpoint + completion，
+  // 并把本进程 executor 上报的 barrier-done（IPC SetPdV2BarrierDoneCallback）接到 completion。
+  // worker 从不进入 chief-only 调度块，故上述接线从不发生，worker 的 barrier-done 被
+  // PdV2BarrierDoneCallable 以 "no callback registered" 丢弃 → entry 的 expected_node_reports
+  // 永远收不齐 → 30s kv-done 超时。这里走轻量逃生口：worker 不建 connector/endpoint（不广播、
+  // 不收 incoming prefill），仅建一个 is_entry=false 的 PdV2PrefillCompletion（首个 barrier-done
+  // 自 admit、聚合本节点 attn_tp 份后 fire report_kv_done_fn = coord->ReportPdV2KvDone 给 entry），
+  // 并把 IPC barrier-done 接到它。仅在本进程为 pd_v2 Prefill 分布式 worker 时生效，其余为 no-op。
+  void SyncPdV2PrefillWorker();
 
  private:
   std::shared_ptr<Environment> env_;
@@ -143,6 +164,10 @@ class InferenceEngine {
   std::shared_ptr<LocalEndpoint> local_endpoint_ = nullptr;
   // pd_v2 Prefill side: connector → PdV2PrefillEndpoint → request_queue_.
   std::shared_ptr<pd_v2::PdV2PrefillEndpoint> pd_v2_prefill_endpoint_ = nullptr;
+
+  // pd_v2 Prefill PP worker(NODE_RANK>0) 侧的轻量 completion（无 endpoint/connector）：
+  // 聚合本节点 barrier-done → coord->ReportPdV2KvDone 回流给 entry。见 SyncPdV2PrefillWorker。
+  std::shared_ptr<pd_v2::PdV2PrefillCompletion> pd_v2_prefill_worker_completion_ = nullptr;
 
   // Whether the handle loop terminated.
   std::atomic<bool> terminated_ = false;

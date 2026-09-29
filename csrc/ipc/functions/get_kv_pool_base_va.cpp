@@ -31,6 +31,7 @@ Status GetKvPoolBaseVaResponse::Serialize(void* ptr, size_t* bytes) const {
   SerializePod<uint64_t>(block_size, ptr, *bytes);
   SerializePod<uint64_t>(num_blocks, ptr, *bytes);
   SerializePod<uint64_t>(num_layers, ptr, *bytes);
+  SerializeVector<uint64_t>(layer_offsets, ptr, *bytes);
   return Status();
 }
 
@@ -42,6 +43,7 @@ Status GetKvPoolBaseVaResponse::Deserialize(const void* ptr) {
   block_size = DeserializePod<uint64_t>(ptr, offset);
   num_blocks = DeserializePod<uint64_t>(ptr, offset);
   num_layers = DeserializePod<uint64_t>(ptr, offset);
+  DeserializeVector<uint64_t>(layer_offsets, ptr, offset);
   return Status();
 }
 
@@ -50,13 +52,19 @@ void GetKvPoolBaseVaCallable::SetQueryFn(GetKvPoolBaseVaQueryFn fn) { query_fn_ 
 Status GetKvPoolBaseVaCallable::Call(const IpcRequest* request, IpcResponse* response, IpcContext* /*context*/) {
   const GetKvPoolBaseVaRequest* real_req = reinterpret_cast<const GetKvPoolBaseVaRequest*>(request);
   GetKvPoolBaseVaResponse* real_rsp = reinterpret_cast<GetKvPoolBaseVaResponse*>(response);
+  // The response object is long-lived and shared across calls (IpcFuncInfo owns
+  // one per func id), and the query fn only WRITES this table for the main KV
+  // pool — it never clears it. Without the reset, a query for SWA / c128 / c4
+  // right after a main-KV query would ship the stale main-KV offset table, and
+  // the peer would address that pool's blocks with the wrong per-layer strides.
+  real_rsp->layer_offsets.clear();
   if (!query_fn_) {
     real_rsp->registered = false;
     return Status();
   }
   const uint32_t pool_type = real_req ? real_req->pool_type : 0u;
-  real_rsp->registered = query_fn_(pool_type, &real_rsp->kv_pool_base_va, &real_rsp->total_bytes,
-                                   &real_rsp->block_size, &real_rsp->num_blocks, &real_rsp->num_layers);
+  real_rsp->registered = query_fn_(pool_type, &real_rsp->kv_pool_base_va, &real_rsp->total_bytes, &real_rsp->block_size,
+                                   &real_rsp->num_blocks, &real_rsp->num_layers, &real_rsp->layer_offsets);
   return Status();
 }
 

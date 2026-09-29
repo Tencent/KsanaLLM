@@ -21,7 +21,7 @@ target_link_libraries(pd_v2_decode PUBLIC pd_v2_public pd_v2_wire utils)
 # PdV2DecodeHook depends on ScheduleHookInterface (batch_scheduler) and
 # InferRequest (runtime). Header-only consumption at compile time via the
 # global csrc/ include dir; static link resolves vtable / member-fn symbols.
-target_link_libraries(pd_v2_decode PRIVATE batch_scheduler runtime)
+target_link_libraries(pd_v2_decode PRIVATE batch_scheduler runtime distributed)
 
 if(WITH_STANDALONE_TEST)
     cpp_test(pd_v2_peer_selector_test
@@ -48,4 +48,8 @@ if(WITH_STANDALONE_TEST)
     cpp_test(pd_v2_decode_hook_test
         SRCS ${CMAKE_CURRENT_SOURCE_DIR}/pd_v2_decode_hook_test.cpp
         DEPS pd_v2_decode batch_scheduler runtime)
+
+    cpp_test(pd_v2_decode_topology_sync_test
+        SRCS ${CMAKE_CURRENT_SOURCE_DIR}/pd_v2_decode_topology_sync_test.cpp
+        DEPS pd_v2_decode)
 endif()

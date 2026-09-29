@@ -48,16 +48,17 @@ class MockDecodeConnector : public PdV2ConnectorInterface {
   bool CanAccept(uint64_t, uint32_t) override { return route_result.has_value(); }
   std::optional<RouteArm> RouteRequest(uint64_t, const LocalArmContext&) override { return route_result; }
   Status SubmitPrefillRequest(uint64_t req_id, const std::vector<int>&, const std::vector<int>&,
-                              const SamplingConfigWire&, uint32_t, uint32_t cached_block_count,
-                              uint32_t decode_prefix_cache_offset, PdRequestCompleteCb on_complete, void* ctx,
-                              const PdV2SwaC128Submit& swa_c128) override {
+                              const SamplingConfigWire&, const DecodeTopologyLite& decode_topology,
+                              PdRequestCompleteCb on_complete, void* ctx) override {
     ++submit_calls;
     captured_cb = on_complete;
     captured_ctx = ctx;
     last_req_id = req_id;
-    last_swa_c128 = swa_c128;
-    last_cached_block_count = cached_block_count;
-    last_decode_prefix_cache_offset = decode_prefix_cache_offset;
+    last_swa_c128.swa_kv_block_ids = decode_topology.swa_kv_block_ids;
+    last_swa_c128.swa_block_idx_offsets = decode_topology.swa_block_idx_offsets;
+    last_swa_c128.swa_cached_block_count = decode_topology.swa_cached_block_count;
+    last_cached_block_count = decode_topology.cached_block_count;
+    last_decode_prefix_cache_offset = decode_topology.decode_prefix_cache_offset;
     return submit_ok ? Status() : Status(RET_RUNTIME_FAILED, "mock submit fail");
   }
   Status Release(uint64_t) override {

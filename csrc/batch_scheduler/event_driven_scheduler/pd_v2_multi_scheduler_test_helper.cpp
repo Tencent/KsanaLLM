@@ -74,10 +74,9 @@ bool FakePdV2Connector::CanAccept(uint64_t req_id, uint32_t /*input_token_count*
 
 Status FakePdV2Connector::SubmitPrefillRequest(uint64_t req_id, const std::vector<int>& input_tokens,
                                                const std::vector<int>& kv_pool_block_ids,
-                                               const SamplingConfigWire& sampling_config, uint32_t attn_dp_group_id,
-                                               uint32_t cached_block_count, uint32_t decode_prefix_cache_offset,
-                                               PdRequestCompleteCb on_complete, void* ctx,
-                                               const PdV2SwaC128Submit& swa_c128) {
+                                               const SamplingConfigWire& sampling_config,
+                                               const DecodeTopologyLite& decode_topology,
+                                               PdRequestCompleteCb on_complete, void* ctx) {
   std::string peer_addr;
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -99,8 +98,8 @@ Status FakePdV2Connector::SubmitPrefillRequest(uint64_t req_id, const std::vecto
     std::lock_guard<std::mutex> lk(mu_);
     SubmitPrefillRecord record;
     record.req_id = req_id;
-    record.cached_block_count = cached_block_count;
-    record.decode_prefix_cache_offset = decode_prefix_cache_offset;
+    record.cached_block_count = decode_topology.cached_block_count;
+    record.decode_prefix_cache_offset = decode_topology.decode_prefix_cache_offset;
     record.input_token_num = input_tokens.size();
     submit_records_.push_back(record);
   }
@@ -109,29 +108,38 @@ Status FakePdV2Connector::SubmitPrefillRequest(uint64_t req_id, const std::vecto
   // posted lambda keeps them alive until DispatchIncoming (called
   // synchronously inside the lambda) returns. No byte-level serialization --
   // see class doc.
+  //
+  // Emulate the real connector's BuildPrefillRequest: fold this Decode node's
+  // physical KV pool VA into a single decode PP stage (Phase A) so the peer
+  // Prefill gets a fully-resolved DecodeTopology wire frame.
   auto wire = std::make_shared<SamplingConfigWire>(sampling_config);
-  auto targets = std::make_shared<std::vector<DecodeTarget>>();
-  DecodeTarget target_entry;
-  target_entry.decode_attn_tp_rank_in_group = 0;
-  target_entry.kv_pool_base_va = reinterpret_cast<uint64_t>(local_kv_pool_);
-  target_entry.kv_block_ids = kv_pool_block_ids;
-  target_entry.cached_block_count = cached_block_count;
-  target_entry.decode_prefix_cache_offset = decode_prefix_cache_offset;
-  targets->push_back(std::move(target_entry));
+  DecodeTopologyLite topo = decode_topology;
+  if (topo.attn_tp_decode == 0) topo.attn_tp_decode = 1;
+  topo.kv_block_ids = kv_pool_block_ids;
+  if (topo.stages.empty()) {
+    DecodeStagePlacementLite st;
+    st.inference_addr = config_.inference_addr;
+    st.kv_pool_base_va = {reinterpret_cast<uint64_t>(local_kv_pool_)};
+    topo.stages.push_back(std::move(st));
+  }
+  auto topo_wire = std::make_shared<DecodeTopology>(DecodeTopology::FromLite(topo));
 
   const std::string self_addr = config_.inference_addr;
   const std::vector<int> tokens_copy = input_tokens;
-  registry_->Post([target, self_addr, req_id, tokens_copy, wire, targets, attn_dp_group_id]() {
-    IncomingPrefillRequest req;
-    req.decode_engine_inference_addr = self_addr;
-    req.req_id = req_id;
-    req.input_tokens = tokens_copy;
-    req.sampling_config_wire = wire.get();
-    req.decode_targets_wire = targets->data();
-    req.num_decode_targets = static_cast<uint32_t>(targets->size());
-    req.decode_attn_dp_group_id = attn_dp_group_id;
-    target->DispatchIncoming(req);
-  });
+  const std::vector<int> kv_block_ids_copy = kv_pool_block_ids;
+  const std::vector<int> swa_kv_block_ids_copy = decode_topology.swa_kv_block_ids;
+  registry_->Post(
+      [target, self_addr, req_id, tokens_copy, wire, topo_wire, kv_block_ids_copy, swa_kv_block_ids_copy]() {
+        IncomingPrefillRequest req;
+        req.decode_engine_inference_addr = self_addr;
+        req.req_id = req_id;
+        req.input_tokens = tokens_copy;
+        req.sampling_config_wire = wire.get();
+        req.decode_topology_wire = topo_wire.get();
+        req.kv_block_ids = kv_block_ids_copy;
+        req.swa_kv_block_ids = swa_kv_block_ids_copy;
+        target->DispatchIncoming(req);
+      });
   return Status();
 }
 
@@ -454,19 +462,16 @@ void PdV2PrefillIntakeAdapter::OnIncoming(const IncomingPrefillRequest& req) {
   request->sampling_config = sc;
   request->waiter = std::make_shared<Waiter>(/*num_wait=*/1, [this, req_id]() { this->OnPrefillFinished(req_id); });
 
-  std::vector<DecodeTargetLite> targets_lite;
-  if (req.decode_targets_wire != nullptr && req.num_decode_targets > 0) {
-    const auto* targets_wire = static_cast<const DecodeTarget*>(req.decode_targets_wire);
-    targets_lite.reserve(req.num_decode_targets);
-    for (uint32_t i = 0; i < req.num_decode_targets; ++i) {
-      targets_lite.push_back(targets_wire[i].ToLite());
-    }
-  }
+  const DecodeTopology* topo_wire = static_cast<const DecodeTopology*>(req.decode_topology_wire);
 
   request->is_pd_v2_prefill = true;
-  request->pd_v2_decode_targets = targets_lite;
-  request->pd_v2_decode_peer_addr = req.decode_engine_inference_addr;
-  request->pd_v2_decode_attn_dp_group_id = req.decode_attn_dp_group_id;
+  if (topo_wire != nullptr) {
+    request->pd_v2_decode_topology = topo_wire->ToLite();
+    request->pd_v2_decode_topology.kv_block_ids = req.kv_block_ids;
+    // DeepSeek-V4 SWA block ids ride IncomingPrefillRequest (off the wire
+    // DecodeTopology). Fold onto the topology-lite for the dispatcher.
+    request->pd_v2_decode_topology.swa_kv_block_ids = req.swa_kv_block_ids;
+  }
 
   auto& infer_req = group[0];
   infer_req->kv_cache_blocks.clear();
@@ -474,19 +479,19 @@ void PdV2PrefillIntakeAdapter::OnIncoming(const IncomingPrefillRequest& req) {
   infer_req->infer_stage = InferStage::kContext;
   infer_req->step = 0;
   infer_req->kv_cached_token_num = 0;
-  infer_req->pd_v2.decode_targets = request->pd_v2_decode_targets;
-  infer_req->pd_v2.decode_engine_inference_addr = request->pd_v2_decode_peer_addr;
-  infer_req->pd_v2.decode_attn_dp_group_id = request->pd_v2_decode_attn_dp_group_id;
+  infer_req->pd_v2.decode_topology = request->pd_v2_decode_topology;
   infer_req->SetReqGroup(group);
 
   {
     std::lock_guard<std::mutex> lk(mu_);
-    alive_intakes_[req_id] = std::move(intake);
+    // Populate PendingMeta before moving intake: `request` is a reference to
+    // intake.request, which becomes null after std::move(intake).
     PendingMeta meta;
-    meta.decode_targets = targets_lite;
+    meta.decode_topology = request->pd_v2_decode_topology;
     meta.decode_engine_inference_addr = req.decode_engine_inference_addr;
     meta.input_token_num = static_cast<uint32_t>(req.input_tokens.size());
     pending_meta_[req_id] = std::move(meta);
+    alive_intakes_[req_id] = std::move(intake);
     ++admitted_count_;
   }
 
@@ -550,14 +555,17 @@ void PdV2PrefillIntakeAdapter::OnPrefillFinished(uint64_t req_id) {
     // precedes SendPrefillComplete dispatch) holds by construction. The KV
     // values come from SnapshotPrefillKv (taken while the Prefill blocks were
     // still allocated), not from a read of the now-released blocks.
-    for (const auto& target : meta.decode_targets) {
-      auto* decode_group = reinterpret_cast<FakedBlockAllocatorGroup*>(target.kv_pool_base_va);
-      const bool ok =
-          deps_.kv_bridge->WriteBack(decode_group, target.kv_block_ids, meta.prefill_kv_snapshot, request->input_tokens,
-                                     target.decode_prefix_cache_offset, deps_.block_token_num, req_id);
-      if (!ok) {
-        KLLM_LOG_ERROR << "PdV2PrefillIntakeAdapter: SimulatedKvWriteBridge::WriteBack failed req_id=" << req_id;
-        status = PdCompleteStatus::kFailed;
+    const auto& topo = meta.decode_topology;
+    for (const auto& stage : topo.stages) {
+      for (uint64_t base_va : stage.kv_pool_base_va) {
+        auto* decode_group = reinterpret_cast<FakedBlockAllocatorGroup*>(base_va);
+        const bool ok =
+            deps_.kv_bridge->WriteBack(decode_group, topo.kv_block_ids, meta.prefill_kv_snapshot, request->input_tokens,
+                                       topo.decode_prefix_cache_offset, deps_.block_token_num, req_id);
+        if (!ok) {
+          KLLM_LOG_ERROR << "PdV2PrefillIntakeAdapter: SimulatedKvWriteBridge::WriteBack failed req_id=" << req_id;
+          status = PdCompleteStatus::kFailed;
+        }
       }
     }
   }

@@ -46,12 +46,16 @@
 namespace ksana_llm {
 
 IpcFuncWrapper::IpcFuncWrapper(size_t executor_num, bool is_engine, int executor_id, bool initialize_device,
-                               size_t long_task_thread_num) {
+                               size_t long_task_thread_num, bool initialize_ipc) {
   executor_id_ = executor_id;
   executor_num_ = executor_num;
-  ipc_func_proxy_ =
-      std::make_shared<IpcFuncProxy>(executor_num, is_engine, executor_id, initialize_device, long_task_thread_num);
+  // 先注册 func info 再启动 ipc 收包线程，避免收包线程取到尚未注册的 func id。
+  ipc_func_proxy_ = std::make_shared<IpcFuncProxy>(executor_num, is_engine, executor_id, initialize_device,
+                                                   long_task_thread_num, /*initialize_ipc=*/false);
   SetIpcFunctions();
+  if (initialize_ipc) {
+    ipc_func_proxy_->Initialize();
+  }
 }
 
 IpcFuncWrapper::~IpcFuncWrapper() {
@@ -372,6 +376,13 @@ Status IpcFuncWrapper::GetDeviceMemory(size_t* device_free, size_t* device_total
 Status IpcFuncWrapper::PdV2GetKvPoolBaseVa(int rank, uint32_t pool_type, uint64_t* kv_pool_base_va,
                                            uint64_t* total_bytes, uint64_t* block_size, uint64_t* num_blocks,
                                            uint64_t* num_layers) {
+  return PdV2GetKvPoolBaseVa(rank, pool_type, kv_pool_base_va, total_bytes, block_size, num_blocks, num_layers,
+                             /*layer_offsets=*/nullptr);
+}
+
+Status IpcFuncWrapper::PdV2GetKvPoolBaseVa(int rank, uint32_t pool_type, uint64_t* kv_pool_base_va,
+                                           uint64_t* total_bytes, uint64_t* block_size, uint64_t* num_blocks,
+                                           uint64_t* num_layers, std::vector<uint64_t>* layer_offsets) {
   // share_callable=true: SetPdV2KvPoolQueryFn binds query_fn_ on the
   // shared (executor_id=-1) callable, so IPC dispatch must look it up
   // there too. Without this, the per-executor callable runs with an
@@ -393,11 +404,13 @@ Status IpcFuncWrapper::PdV2GetKvPoolBaseVa(int rank, uint32_t pool_type, uint64_
   if (block_size) *block_size = response->block_size;
   if (num_blocks) *num_blocks = response->num_blocks;
   if (num_layers) *num_layers = response->num_layers;
+  // Non-uniform per-layer offset table (main KV only). Empty is normal — uniform
+  // model, or an executor that publishes no table — so it is NOT an error here.
+  if (layer_offsets) *layer_offsets = response->layer_offsets;
   return Status();
 }
 
-void IpcFuncWrapper::SetPdV2KvPoolQueryFn(
-    std::function<bool(uint32_t, uint64_t*, uint64_t*, uint64_t*, uint64_t*, uint64_t*)> fn) {
+void IpcFuncWrapper::SetPdV2KvPoolQueryFn(GetKvPoolBaseVaQueryFn fn) {
   auto callable =
       ipc_func_proxy_->GetSharedIpcFuncCallable<GetKvPoolBaseVaCallable>(IPC_FUNC_PD_V2_GET_KV_POOL_BASE_VA);
   callable->SetQueryFn(std::move(fn));
@@ -413,8 +426,9 @@ Status IpcFuncWrapper::PdV2ReserveCompressorSlot(int rank, uint64_t req_id, int6
   auto response = std::make_shared<PdV2CompressorSlotResponse>();
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), response.get(), ipc_context.get()));
   if (!response->finished) {
-    return Status(RET_RUNTIME_FAILED,
-                  "pd_v2 executor[" + std::to_string(rank) + "] reserve compressor slot failed (no resource?)");
+    return Status(RET_RUNTIME_FAILED, "pd_v2 executor[" + std::to_string(rank) +
+                                          "] reserve compressor slot failed (slot pool exhausted, or no "
+                                          "compressor_slot resource registered) — see the executor log for which");
   }
   if (out_slot_id) *out_slot_id = response->slot_id;
   return Status();
@@ -606,6 +620,14 @@ void IpcFuncWrapper::SetBlockCacheLayout(std::shared_ptr<BaseModelCacheLayout> b
   auto pipeline_callable =
       ipc_func_proxy_->GetSharedIpcFuncCallable<ResetPipelineConfigCallable>(IPC_FUNC_RESET_PIPELINE_CONFIG);
   pipeline_callable->SetBlockCacheLayout(block_cache_layout);
+
+  // Also inject into CreateBlockManager: pd_v2 reads the per-layer KV offset table
+  // off this layout right after RegisterKvPool. Same object on purpose —
+  // ResetPipelineConfig re-Initializes it (replacing the per-type block layouts)
+  // before CreateBlockManager runs, so the table matches the pool being registered.
+  auto block_mgr_callable =
+      ipc_func_proxy_->GetSharedIpcFuncCallable<CreateBlockManagerCallable>(IPC_FUNC_CREATE_BLOCK_ALLOCATOR);
+  block_mgr_callable->SetBlockCacheLayout(block_cache_layout);
 }
 
 Status IpcFuncWrapper::SetWeightLoader(std::function<void()> load_fn) {

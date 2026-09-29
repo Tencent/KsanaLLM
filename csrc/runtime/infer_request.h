@@ -107,24 +107,9 @@ struct PdV2RequestContext {
   PdV2RequestContext(PdV2RequestContext &&) = delete;
   PdV2RequestContext &operator=(PdV2RequestContext &&) = delete;
 
-  // Decode-side KV pool routing for cross-node Prefill→Decode KV RDMA write.
-  // Populated on the Prefill engine by PdV2PrefillIntakeWrapper when it
-  // deserializes an IncomingPrefillRequest, then carried down to the Prefill
-  // executor via ScheduleOutput. Empty vector means "not a pd_v2 request,
-  // executor's per-layer KV-write hook is a no-op".
-  std::vector<pd_v2::DecodeTargetLite> decode_targets;
-
-  // Mooncake server_name of the originating Decode engine. Used by the Prefill
-  // executor as the openSegment() target in submitTransfer. Empty when
-  // decode_targets is empty.
-  std::string decode_engine_inference_addr;
-
-  // Decode-side attn_dp_group_id this request belongs to. The Prefill executor
-  // needs it to compose the per-rank server_name suffix `.exec.r<device_id>`
-  // where device_id = decode_attn_dp_group_id * attn_TP_decode +
-  // decode_attn_tp_rank_in_group. Default 0 is the historical behavior (single
-  // attn_dp group), so non-pd_v2 paths and Decode attn_DP=1 are unaffected.
-  uint32_t decode_attn_dp_group_id = 0;
+  // Decode-cluster topology for Prefill→Decode KV RDMA. Empty stages means
+  // not a pd_v2 request (executor KV-write hook is a no-op).
+  pd_v2::DecodeTopologyLite decode_topology;
 
   // When true, this request's K/V for the prompt has been written by a peer
   // Prefill node (Mooncake RDMA into the local KV pool) and the hook has

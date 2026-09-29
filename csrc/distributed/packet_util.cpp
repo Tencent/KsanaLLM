@@ -130,6 +130,27 @@ Packet* GetPacketObject(PacketType packet_type, size_t body_size) {
       }
       break;
     }
+    case PacketType::CONTROL_REQ_PD_V2_KV_DONE: {
+      packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet) + sizeof(PdV2KvDoneRequest)));
+      if (packet != nullptr) {
+        packet->size = sizeof(PdV2KvDoneRequest);
+      }
+      break;
+    }
+    case PacketType::CONTROL_REQ_PD_V2_DECODE_TOPOLOGY: {
+      packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet) + sizeof(PdV2DecodeTopologyRequest)));
+      if (packet != nullptr) {
+        packet->size = sizeof(PdV2DecodeTopologyRequest);
+      }
+      break;
+    }
+    case PacketType::CONTROL_RSP_PD_V2_DECODE_TOPOLOGY: {
+      packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet) + sizeof(PdV2DecodeTopologyResponse)));
+      if (packet != nullptr) {
+        packet->size = sizeof(PdV2DecodeTopologyResponse);
+      }
+      break;
+    }
     case PacketType::CONTROL_REQ_HEARTBEAT: {
       packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet) + sizeof(HeartbeatRequest)));
       if (packet != nullptr) {

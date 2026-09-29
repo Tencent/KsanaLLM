@@ -495,8 +495,8 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, HandleStopRequestPdV2SkipsKvTransfe
 TEST_F(EventDrivenScheduleProcessorWhiteBox, HandleStopRequestSkipsMetricsForPrefillDecodeTargets) {
   auto req = MakeReq(3, /*token_num=*/4);
   RegisterReq(req);
-  // Prefill-side requests carry decode_targets; metrics gate requires empty.
-  req->pd_v2.decode_targets.push_back(pd_v2::DecodeTargetLite{});
+  // Prefill-side requests carry a decode topology; metrics gate requires empty.
+  req->pd_v2.decode_topology.stages.push_back(pd_v2::DecodeStagePlacementLite{});
   req->pd_v2.prefill_dispatched_time_us.store(12345);
 
   HandleStop(req, Status(RET_SUCCESS), 0);

@@ -206,98 +206,58 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
 
     SamplingConfigWire wire = MakeWireSamplingConfig(req->sampling_config);
 
-    // ==== SWA 尾部收敛：只保留 decode 滑窗真正需要的尾部 W 个 SWA block ====
-    // decode 阶段的 sliding-window attention 只读最近 sliding_window_size 个 token 的 SWA KV，
-    // 即最多尾部 W 个 block（W = SwaWindowBlockNum()，DSv4 下为 2）。更早的 SWA block 在 Decode
-    // 上永远读不到，却会让 peer Prefill 白传整块数据。在派发前把它们释放掉，收益有三：
-    //   1) Prefill 只需回传 ≤W 块 SWA，传输量从 O(请求总块数) 降到 O(1)；
-    //   2) wire 上携带的 swa_kv_block_ids 本身就等于「Prefill 应写入的目标集合」，配合并列的
-    //      FA 全局索引（swa_block_idx_offsets），Prefill 侧按索引相等精确配对即可（该紧凑数组
-    //      下标 0..n-1 与 FA 索引无对应关系，直接用 FA offset 索引会越界），
-    //      swa_kv_cache_block_idx_offsets 默认为升序排列(note)；
-    //   3) 被释放的 SWA block 同时解除了与 FA block 的绑定：后续首个 decode step 的
-    //      AppendFilledCachedBlock 对这些 FA block 调 SetSWABlockContentFixed 时会因查不到而跳过，
-    //      不会把「从未写入过内容」的 SWA 误标成有效可复用（否则别的请求 prefix 命中会读到脏数据）。
-    //
-    // DropUnbackedSwaBlocks 一次调用完成：释放/归还 + 解绑 + 重建出参数组 + 同步 cache manager
-    // 内部窗口状态。prefix cache 路径下树上共享块只 SetReclaimable（不误释放其它请求仍在用的块），
-    // direct cache 路径下全部归还池 —— 两条路径实现同一虚接口，此处无需按 cache 类型分支。
-    //
-    // 位置约束：必须在【路由确定为 kRemotePeer 之后】（本地 bypass / LinUCB kLocal 的请求走本地
-    // prefill，其 SWA 状态不能动），且在【swa_c128.swa_kv_block_ids 赋值之前】（否则 wire 带的是
-    // 裁剪前的旧列表）。此刻请求在 Decode 上尚未 forward，不存在在飞的 SWA put 快照，与
-    // BeginSwaPutHold/EndSwaPutHold 无交集。
     const size_t swa_window_block_num = SwaWindowBlockNum();
     const size_t swa_total_before = req->swa_kv_cache_block_idx_offsets.size();
     if (swa_window_block_num > 0 && swa_total_before > swa_window_block_num && req->cache_manager != nullptr) {
-      // 保留尾部 swa_window_block_num 个 ⇒ 其中第一个块的 FA 全局索引即 keep_start_block_idx，
-      // 该索引之前的所有 SWA 绑定都会被释放。
       const size_t keep_start_block_idx = req->swa_kv_cache_block_idx_offsets[swa_total_before - swa_window_block_num];
       Status drop_status = req->cache_manager->DropUnbackedSwaBlocks(
           req->req_id, keep_start_block_idx, req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets);
       if (!drop_status.OK()) {
-        // 退化为不裁剪：SWA 走全量传输，功能仍正确（只是传输量回到优化前），不阻断请求。
         KLLM_LOG_WARNING << "PdV2DecodeHook: DropUnbackedSwaBlocks failed req_id=" << req->req_id
                          << " keep_start_block_idx=" << keep_start_block_idx << ", msg=" << drop_status.GetMessage()
                          << " → fall back to full SWA transfer";
       } else {
-        // 裁剪后的完整数组由下方 [PD-DUMP][D传输前] 统一打印，此处只记数量变化，避免重复打大数组。
         KLLM_LOG_DEBUG << "[PD-DUMP][D-SWA裁剪] req=" << req->req_id << " W=" << swa_window_block_num
                        << " keep_start_block_idx=" << keep_start_block_idx << " swa_blocks=" << swa_total_before
                        << " → " << req->swa_kv_cache_block_idx_offsets.size();
       }
     }
 
-    // SWA 模型：携带该请求（裁剪后）的 SWA blocks，让 peer Prefill 按【FA 全局索引】配对后整块
-    // （swa_block_size）写入 Decode SWA pool。
-    // 【SWA 与 compressor state 是两条相互独立的传输】—— c128 / c4 / c4-indexer 三份 compressor
-    // state 【不随 SWA block 传输】（SWA pool 的 tail_attn / tail_indexer 是 block 内的 c4 overlap
-    // tail，不是 compressor state），而是各自按 slot 整 slot 直传：同一 decode_compressor_slot_id
-    // 复用于三池，各池用【自己的】base_va + slot_stride_bytes 寻址；该 slot id 由 BuildPrefillRequest
-    // 侧按 per-rank device_ids 预留并随 wire 下发，与 SWA 裁剪 / prefix 命中均无关。
+    // SWA 模型：携带该请求的 SWA blocks 让 peer Prefill 全量传输（c4 /
+    // c4-indexer compressor state 随 SWA block tail 一起传）。c128 compressor
+    // slot 由 BuildPrefillRequest 侧预留（它知道 per-rank device_ids）。
     // swa_kv_cache_blocks 为空 ⇒ 非 SWA 模型 ⇒ 连接器按纯 FA 传输处理（不变）。
-    PdV2SwaC128Submit swa_c128;
-    swa_c128.swa_kv_block_ids = req->swa_kv_cache_blocks;
-    // 并列携带每个 SWA block 的 FA 全局索引：Prefill 侧据此【按索引相等语义配对】本地 SWA block，
-    // 而不是按数组尾部对齐。两端 SWA 窗口覆盖的 FA 区间【不保证相同】—— 各自的 prefix 命中范围、
-    // 为将生成 token 预留的块数都可能不同；尾部对齐会把 Prefill 的某一块写进 Decode 的另一块位置，
-    // 使 SWA KV 整体错位（Decode 滑窗读到错位 KV → 乱码）。
-    swa_c128.swa_block_idx_offsets.reserve(req->swa_kv_cache_block_idx_offsets.size());
-    for (size_t off : req->swa_kv_cache_block_idx_offsets) {
-      swa_c128.swa_block_idx_offsets.push_back(static_cast<uint32_t>(off));
-    }
-    // 防漂移断言：两个数组必须严格一一对应（同长同序）。DropUnbackedSwaBlocks 重建出参时
-    // 保证该不变量；一旦未来有人改动裁剪/重建逻辑破坏对应关系，这里立即暴露而不是让
-    // Prefill 端静默漏写部分 SWA 块（decode 滑窗读空 → 乱码，极难定位）。
-    KLLM_CHECK_WITH_INFO(swa_c128.swa_kv_block_ids.size() == swa_c128.swa_block_idx_offsets.size(),
-                         FormatStr("PdV2DecodeHook: req_id=%ld swa_kv_block_ids.size=%zu != "
-                                   "swa_block_idx_offsets.size=%zu — SWA 列表与 FA 索引错位",
-                                   req->req_id, swa_c128.swa_kv_block_ids.size(),
-                                   swa_c128.swa_block_idx_offsets.size()));
+    // 逻辑字段折进下面的 DecodeTopologyLite（swa_kv_block_ids /
+    // swa_cached_block_count），per-rank 物理 target 由连接器 BuildPrefillRequest 解析。
 
-    // pd_v2 prefix-cache hint to peer Prefill：告诉 Prefill「Decode 已经有前多少 token / 多少
-    // block 的 KV」，Prefill 的 KV dispatcher 据此跳过这些前缀 block，不重算也不 RDMA 覆盖。
-    // 命中长度取两个来源的最大值：
-    //   - planning_workload.prefill_start_offset：权威值。本地 prefix cache 命中由
-    //     GlobalCacheQueryHook 写入（= shared_token_num）；global cache fetcher 命中由
-    //     UpdateRequestWorkload 写入（含本地 + global 的连续 prefix 长度）。
-    //   - req->prefix_cache_len：兜底。注意它由 SetKvCachedTokenNum 写入，而该调用发生在
-    //     调度落地之后，故在本 hook（admission 阶段）读到的通常是 0；保留取 max 只为防御，
-    //     真正的命中值来自上面的 prefill_start_offset。
+    // pd_v2 prefix-cache hint to peer Prefill. The cached prefix length combines:
+    //   - 本地 prefix cache 命中 (req->prefix_cache_len)
+    //   - global cache 部分命中 (planning_workload.prefill_start_offset 由 fetcher
+    //     UpdateRequestWorkload 写入, 已包含本地 + global 的连续 prefix 长度)
+    // 取两者最大值: planning_workload.prefill_start_offset 在 fetcher 跑完后是权威值;
+    // 当 fetcher 没跑或返回 0 命中时, 退回到 prefix_cache_len. peer Prefill 用这个 offset
+    // 跳过已经被 fetcher / 本地 prefix 写好的 block, 避免重算 + RDMA 覆盖.
     const int local_prefix = std::max(0, req->prefix_cache_len);
     const int fetcher_prefix = static_cast<int>(req->GetPlanningWorkload().prefill_start_offset);
-    const uint32_t decode_prefix_cache_offset = static_cast<uint32_t>(std::max(local_prefix, fetcher_prefix));
+    uint32_t decode_prefix_cache_offset = static_cast<uint32_t>(std::max(local_prefix, fetcher_prefix));
     const uint32_t block_token_num = req->block_token_num > 0 ? static_cast<uint32_t>(req->block_token_num) : 1u;
-    const uint32_t cached_block_count = decode_prefix_cache_offset / block_token_num;
+    uint32_t cached_block_count = decode_prefix_cache_offset / block_token_num;
 
-    // SWA prefix-cache 跳过块数：统计落在 FA prefix 命中区间内的前缀 SWA block 数。
+    // 注意: 这里对 DeepSeek-V4 / SWA 模型不做任何特殊处理, 上报的是真实 prefix 提示。
+    // 历史上曾对 ModelUsesDsv4Attention() 强制清零 offset/cached_block_count, 让 peer
+    // Prefill 全量重传, 其前提是 GlobalCacheQueryHook 对这类 pd_v2 Decode 请求跳过 prefix
+    // 查询、全新分配 block。上游 MR !2036 (D 节点自查 prefix cache) 已删除那个短路, D 侧
+    // 现在照常做前缀匹配并可能持有 is_shareable 的共享块 —— 此时再上报 cached=0 会让
+    // dispatcher 从 i=0 全量整块覆写别的请求正在 decode 的 KV。跳过共享前缀块的保护改由
+    // Prefill 侧承担: FA 从 i=cached_block_count 起写, SWA 按下面统计出的
+    // swa_cached_block_count 跳过头部, 并按 FA 全局索引配对。
+    //
+    // DeepSeek-V4 SWA prefix-cache 对称跳过：统计落在 prefix 命中区间内的前缀 SWA block 数。
     // swa_kv_cache_block_idx_offsets[i] 是第 i 个 SWA block 对应的 FA 全局 block 索引；
     // FA 前 cached_block_count 个 block 属于 prefix 命中 ⇒ offset < cached_block_count 的 SWA
-    // block 即为命中、且与其它请求【物理共享】的块。数组按 FA 索引升序，命中块必为最前面的连续
-    // 段，遇首个非命中即停。peer Prefill 必须跳过这前 N 个 SWA block 的整块写，否则会覆盖其它
-    // 请求正在 decode 的滑窗 KV（立即乱码 / 重复输出）。
-    // 注意：本统计必须在上方 SWA 尾部裁剪【之后】进行 —— 裁剪会重建 swa_kv_cache_block_idx_offsets，
-    // 若在裁剪前统计，得到的是旧数组的头部命中数，与 wire 上实际携带的 SWA 列表不匹配。
+    // block 即为 prefix-cache 命中、与其他请求物理共享的块。SWA 数组按 FA 索引升序排列，命中的
+    // 前缀块必为最前面的连续段，遇到首个非命中即停。peer Prefill 会跳过这前 N 个 SWA block 的
+    // 全量整块写，避免覆盖其他请求正在 decode 的滑窗 KV（否则 decode 立即乱码/重复输出）。
     uint32_t swa_cached_block_count = 0;
     for (size_t i = 0; i < req->swa_kv_cache_block_idx_offsets.size(); ++i) {
       if (req->swa_kv_cache_block_idx_offsets[i] < static_cast<size_t>(cached_block_count)) {
@@ -306,13 +266,10 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
         break;
       }
     }
-    swa_c128.swa_cached_block_count = swa_cached_block_count;
 
     // ===== PD 传输前 (D传输前 / Decode 派发给 peer Prefill) 详细日志 =====
-    // 汇总 Decode 侧计算出的、要告诉 Prefill 的全部前缀/块信息。核对要点：
-    //   - cached_block_count > 0 ⇒ Decode prefix cache 命中生效，Prefill 会跳过这些 FA block；
-    //   - swa_blocks 应 ≤ W（尾部裁剪生效），且 swa_cached_block_count ≤ swa_blocks；
-    //   - 与 Prefill 侧 [PD-DUMP][P传输前] / [P传输前-SWA] 逐字段对照，可端到端定位链路丢字段。
+    // 汇总 Decode 侧计算出的、要告诉 Prefill 的全部前缀/块信息。重点看 FA 与 SWA 的
+    // 前缀命中块数是否一致（swa_cached 是否 <= cached），以及 offsets 分布。
     KLLM_LOG_DEBUG << "[PD-DUMP][D传输前] req=" << req->req_id << " attn_dp_group_id=" << req->attn_dp_group_id
                    << " prefill_tokens(" << Vector2Str(prefill_tokens) << ")"
                    << " | prefix: prefix_cache_len=" << req->prefix_cache_len
@@ -320,9 +277,7 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
                    << " decode_prefix_cache_offset=" << decode_prefix_cache_offset
                    << " block_token_num=" << block_token_num << " cached_block_count=" << cached_block_count
                    << " | FA kv_cache_blocks(" << Vector2Str(req->kv_cache_blocks) << ")"
-                   << " | SWA W=" << swa_window_block_num << " swa_blocks=" << swa_total_before << "→"
-                   << req->swa_kv_cache_block_idx_offsets.size() << " swa_kv_cache_blocks("
-                   << Vector2Str(req->swa_kv_cache_blocks) << ")"
+                   << " | SWA swa_kv_cache_blocks(" << Vector2Str(req->swa_kv_cache_blocks) << ")"
                    << " swa_kv_cache_block_idx_offsets(" << Vector2Str(req->swa_kv_cache_block_idx_offsets) << ")"
                    << " swa_cached_block_count=" << swa_cached_block_count;
 
@@ -338,10 +293,25 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
       continue;
     }
 
+    DecodeTopologyLite topo;
+    topo.attn_dp_group_id = static_cast<uint32_t>(req->attn_dp_group_id);
+    topo.cached_block_count = cached_block_count;
+    topo.decode_prefix_cache_offset = decode_prefix_cache_offset;
+    // DeepSeek-V4 logical SWA fields fold onto the topology: block ids ride the
+    // stage payload, swa_cached_block_count rides the topology header; per-rank
+    // physical SWA/compressor bases are resolved in BuildPrefillRequest.
+    topo.swa_kv_block_ids = req->swa_kv_cache_blocks;
+    topo.swa_block_idx_offsets.reserve(req->swa_kv_cache_block_idx_offsets.size());
+    for (size_t offset : req->swa_kv_cache_block_idx_offsets) {
+      topo.swa_block_idx_offsets.push_back(static_cast<uint32_t>(offset));
+    }
+    KLLM_CHECK_WITH_INFO(topo.swa_kv_block_ids.size() == topo.swa_block_idx_offsets.size(),
+                         FormatStr("PdV2DecodeHook: req_id=%ld SWA ids/offsets size mismatch: %zu != %zu", req->req_id,
+                                   topo.swa_kv_block_ids.size(), topo.swa_block_idx_offsets.size()));
+    topo.swa_cached_block_count = swa_cached_block_count;
     Status s = connector_->SubmitPrefillRequest(static_cast<uint64_t>(req->req_id), prefill_tokens,
-                                                req->kv_cache_blocks, wire, req->attn_dp_group_id, cached_block_count,
-                                                decode_prefix_cache_offset, &PdV2DecodeHook::OnPrefillComplete,
-                                                /*ctx=*/this, swa_c128);
+                                                req->kv_cache_blocks, wire, topo, &PdV2DecodeHook::OnPrefillComplete,
+                                                /*ctx=*/this);
 
     if (!s.OK()) {
       KLLM_LOG_ERROR << "PdV2DecodeHook: SubmitPrefillRequest failed for req_id=" << req->req_id << ": "
@@ -474,6 +444,17 @@ ReqIdToNextStep PdV2DecodeHook::UpdateAsyncResult(const std::vector<AsyncTaskRes
     // KsanaPythonOutput reads it back for the access log.
     if (req->req_ctx && !pr.prefill_peer.empty()) {
       (*req->req_ctx)["pd_v2_prefill_peer"] = pr.prefill_peer;
+    }
+
+    // DeepSeek-V4 PP cross-stage compressor slot: stamp the chief-reserved slot K onto the
+    // request's own decode topology BEFORE it re-enters EDS for its first decode forward.
+    // This is the ONLY moment K reaches the remote PP worker: the entry decode InferRequest's
+    // topology is otherwise empty (model_driver only populates it on the Prefill path), so
+    // the ScheduleOutput serialized to the worker carries K solely via this header scalar.
+    // The worker's inflight_resource adopts it (AllocWithSlot) instead of self-allocating a
+    // divergent slot, which would read stale compressor state Prefill never wrote (garble).
+    if (pr.prefill_metrics.decode_compressor_slot >= 0) {
+      req->pd_v2.decode_topology.pd_v2_compressor_slot = pr.prefill_metrics.decode_compressor_slot;
     }
 
     // User cancel / EDS timeout while WAITING_KVCACHE, or non-OK Prefill status.

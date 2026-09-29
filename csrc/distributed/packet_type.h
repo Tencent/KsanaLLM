@@ -70,6 +70,13 @@ enum PacketType {
   CONTROL_REQ_GLOBAL_CACHE_PUT_DONE = 30,
   CONTROL_RSP_GLOBAL_CACHE_PUT_DONE = 31,
 
+  // pd_v2 prefill worker → entry KV-done (oneway, no response).
+  CONTROL_REQ_PD_V2_KV_DONE = 32,
+
+  // pd_v2 decode topology all-gather.
+  CONTROL_REQ_PD_V2_DECODE_TOPOLOGY = 33,
+  CONTROL_RSP_PD_V2_DECODE_TOPOLOGY = 34,
+
   // unknown type.
   PACKET_TYPE_UNKNOWN = 255
 };

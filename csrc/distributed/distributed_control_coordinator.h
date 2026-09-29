@@ -4,7 +4,9 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "distributed/control_channel.h"
@@ -88,6 +90,10 @@ class DistributedControlCoordinator {
   // 这里报的是本机卡号，不是全局卡号；master 收包后再换成全局编号。
   Status ReportGlobalCachePutDone(int node_rank, int local_device_id, int64_t req_id, int fa_put_blocks,
                                   int swa_put_blocks);
+
+  Status ReportPdV2KvDone(uint64_t req_id, uint8_t status);
+  void SetPdV2KvDoneCallback(std::function<void(uint64_t req_id, uint32_t node_rank, uint8_t status)> cb);
+  Status SynchronizeDecodeTopology(const char* local_payload, size_t local_size, std::string* aggregated_payload);
 
  private:
   // Global context.

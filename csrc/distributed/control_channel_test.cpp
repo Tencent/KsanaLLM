@@ -5,6 +5,8 @@
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -379,6 +381,218 @@ TEST_F(GlobalCachePpControlTest, BroadcastNoWorkersFails) {
   std::vector<uint8_t> body(8, 1);
   std::vector<int> sent;
   EXPECT_FALSE(ctrl_channel_master_->BroadcastGlobalCacheQuery(body, &sent).OK());
+}
+
+TEST_F(GlobalCachePpControlTest, PdV2TopologySyncRejectsInvalidArguments) {
+  std::string aggregated;
+  EXPECT_EQ(ctrl_channel_master_->SynchronizeDecodeTopology(nullptr, 1, &aggregated).GetCode(), RET_INVALID_ARGUMENT);
+  EXPECT_EQ(ctrl_channel_master_->SynchronizeDecodeTopology("x", 1, nullptr).GetCode(), RET_INVALID_ARGUMENT);
+
+  std::string oversized(kMaxPdV2TopologyPayloadSize + 1, 'x');
+  EXPECT_EQ(ctrl_channel_master_->SynchronizeDecodeTopology(oversized.data(), oversized.size(), &aggregated).GetCode(),
+            RET_INVALID_ARGUMENT);
+}
+
+TEST_F(GlobalCachePpControlTest, PdV2TopologySyncSingleNodeEchoesLocalPayload) {
+  ctrl_channel_master_->world_size_ = 1;
+  const std::string local = "local-topology";
+  std::string aggregated;
+  ASSERT_TRUE(ctrl_channel_master_->SynchronizeDecodeTopology(local.data(), local.size(), &aggregated).OK());
+  EXPECT_EQ(aggregated, local);
+}
+
+TEST_F(GlobalCachePpControlTest, PdV2ReportBeforeInitializationFails) {
+  EXPECT_EQ(ctrl_channel_worker_->ReportPdV2KvDone(42, 1).GetCode(), RET_RUNTIME_FAILED);
+}
+
+TEST_F(GlobalCachePpControlTest, PdV2KvDoneRequestInvokesCallback) {
+  uint64_t callback_req_id = 0;
+  uint32_t callback_node_rank = 0;
+  uint8_t callback_status = 0;
+  ctrl_channel_master_->SetPdV2KvDoneCallback([&](uint64_t req_id, uint32_t node_rank, uint8_t status) {
+    callback_req_id = req_id;
+    callback_node_rank = node_rank;
+    callback_status = status;
+  });
+
+  Packet* packet = GetPacketObject(PacketType::CONTROL_REQ_PD_V2_KV_DONE, 0);
+  ASSERT_NE(packet, nullptr);
+  auto* body = reinterpret_cast<PdV2KvDoneRequest*>(packet->body);
+  body->req_id = 123;
+  body->node_rank = 3;
+  body->status = 7;
+
+  // The handler owns and frees the packet (same contract as the raw-socket recv loop).
+  EXPECT_TRUE(ctrl_channel_master_->HandlePacketFromWorker(nullptr, packet).OK());
+  EXPECT_EQ(callback_req_id, 123u);
+  EXPECT_EQ(callback_node_rank, 3u);
+  EXPECT_EQ(callback_status, 7u);
+}
+
+TEST_F(GlobalCachePpControlTest, PdV2TopologyRequestValidatesAndStoresPayload) {
+  Packet* oversized = GetPacketObject(PacketType::CONTROL_REQ_PD_V2_DECODE_TOPOLOGY, 0);
+  ASSERT_NE(oversized, nullptr);
+  auto* oversized_body = reinterpret_cast<PdV2DecodeTopologyRequest*>(oversized->body);
+  oversized_body->node_rank = 1;
+  oversized_body->data_size = kMaxPdV2TopologyPayloadSize + 1;
+  EXPECT_EQ(ctrl_channel_master_->HandlePacketFromWorker(nullptr, oversized).GetCode(), RET_INVALID_ARGUMENT);
+
+  Packet* valid = GetPacketObject(PacketType::CONTROL_REQ_PD_V2_DECODE_TOPOLOGY, 0);
+  ASSERT_NE(valid, nullptr);
+  auto* valid_body = reinterpret_cast<PdV2DecodeTopologyRequest*>(valid->body);
+  valid_body->node_rank = 1;
+  const std::string payload = "worker-stage";
+  valid_body->data_size = payload.size();
+  std::memcpy(valid_body->payload, payload.data(), payload.size());
+  EXPECT_TRUE(ctrl_channel_master_->HandlePacketFromWorker(nullptr, valid).OK());
+  EXPECT_EQ(ctrl_channel_master_->rank_pd_v2_decode_topology_.at(1), payload);
+}
+
+TEST_F(GlobalCachePpControlTest, PdV2TopologyResponseValidatesAndStoresPayload) {
+  Packet* oversized = GetPacketObject(PacketType::CONTROL_RSP_PD_V2_DECODE_TOPOLOGY, 0);
+  ASSERT_NE(oversized, nullptr);
+  auto* oversized_body = reinterpret_cast<PdV2DecodeTopologyResponse*>(oversized->body);
+  oversized_body->data_size = kMaxPdV2TopologyPayloadSize + 1;
+  EXPECT_EQ(ctrl_channel_worker_->HandlePacketFromMaster(nullptr, oversized).GetCode(), RET_INVALID_ARGUMENT);
+
+  Packet* valid = GetPacketObject(PacketType::CONTROL_RSP_PD_V2_DECODE_TOPOLOGY, 0);
+  ASSERT_NE(valid, nullptr);
+  auto* valid_body = reinterpret_cast<PdV2DecodeTopologyResponse*>(valid->body);
+  const std::string payload = "all-stages";
+  valid_body->data_size = payload.size();
+  std::memcpy(valid_body->payload, payload.data(), payload.size());
+  EXPECT_TRUE(ctrl_channel_worker_->HandlePacketFromMaster(nullptr, valid).OK());
+  EXPECT_TRUE(ctrl_channel_worker_->pd_v2_decode_topology_synchronized_);
+  EXPECT_EQ(ctrl_channel_worker_->aggregated_pd_v2_decode_topology_, payload);
+}
+
+// PP=2 决策面全量：worker 发自己那段 → master 收齐 world_size 段 → 按 rank 顺序拼
+// [u32 len][payload] → 回播给每个 worker。两端最终必须拿到同一份聚合结果，否则各
+// stage 看到的 decode 拓扑不一致，Prefill 会把 KV 写到别的 stage 的偏移上。
+TEST_F(GlobalCachePpControlTest, PdV2TopologySyncTwoNodeAllGather) {
+  ASSERT_TRUE(BringUpCluster());
+
+  const std::string master_payload = "master-stage-0";
+  const std::string worker_payload = "worker-stage-1";
+
+  std::string master_aggregated;
+  std::string worker_aggregated;
+  Status master_st;
+  Status worker_st;
+  std::thread master_thread([&]() {
+    master_st = ctrl_channel_master_->SynchronizeDecodeTopology(master_payload.data(), master_payload.size(),
+                                                                &master_aggregated);
+  });
+  std::thread worker_thread([&]() {
+    worker_st = ctrl_channel_worker_->SynchronizeDecodeTopology(worker_payload.data(), worker_payload.size(),
+                                                                &worker_aggregated);
+  });
+  master_thread.join();
+  worker_thread.join();
+
+  ASSERT_TRUE(master_st.OK()) << master_st.GetMessage();
+  ASSERT_TRUE(worker_st.OK()) << worker_st.GetMessage();
+
+  std::string expected;
+  for (const std::string& payload : {master_payload, worker_payload}) {
+    const uint32_t n = static_cast<uint32_t>(payload.size());
+    expected.append(reinterpret_cast<const char*>(&n), sizeof(n));
+    expected.append(payload);
+  }
+  EXPECT_EQ(master_aggregated, expected);
+  EXPECT_EQ(worker_aggregated, expected) << "worker must see the same aggregate the master built";
+
+  TearDownCluster();
+}
+
+// master 收齐了 world_size 段，但某个 rank 的地址不在 rank_nodes_ 里（AddNode 没跑
+// 完/连接已拆）：回播无处可发，必须报错，而不是自己拿着完整拓扑往下走 —— 那样 worker
+// 会一直空拓扑等到超时。
+TEST_F(GlobalCachePpControlTest, PdV2TopologySyncMasterMissingNodeAddressFails) {
+  ASSERT_TRUE(ctrl_channel_master_->Listen().OK());
+
+  // 直接塞进 rank 1 的那段（worker 从未 AddNode，所以 rank_nodes_ 里没有它）。
+  Packet* worker_seg = GetPacketObject(PacketType::CONTROL_REQ_PD_V2_DECODE_TOPOLOGY, 0);
+  ASSERT_NE(worker_seg, nullptr);
+  auto* seg_body = reinterpret_cast<PdV2DecodeTopologyRequest*>(worker_seg->body);
+  seg_body->node_rank = 1;
+  const std::string worker_payload = "orphan-stage";
+  seg_body->data_size = worker_payload.size();
+  std::memcpy(seg_body->payload, worker_payload.data(), worker_payload.size());
+  ASSERT_TRUE(ctrl_channel_master_->ProcessPdV2DecodeTopologyRequest(nullptr, worker_seg).OK());
+
+  const std::string local = "master-stage";
+  std::string aggregated;
+  Status st = ctrl_channel_master_->SynchronizeDecodeTopology(local.data(), local.size(), &aggregated);
+  EXPECT_EQ(st.GetCode(), RET_RUNTIME_FAILED);
+  EXPECT_NE(st.GetMessage().find("missing node address"), std::string::npos) << st.GetMessage();
+
+  ctrl_channel_master_->Close();
+}
+
+// Coordinator 上的三个 pd_v2 转发方法（ReportPdV2KvDone / SetPdV2KvDoneCallback /
+// SynchronizeDecodeTopology）走真实 socket：worker 报 kv-done，master 回调收到同一
+// 组 (req_id, status)；拓扑 all-gather 经 coordinator 也能拿到聚合结果。
+TEST_F(GlobalCachePpControlTest, CoordinatorForwardsPdV2KvDoneAndTopology) {
+  ASSERT_TRUE(BringUpCluster());
+
+  DistributedControlCoordinator master_coord(GetPacketObject, master_schedule_output_pool_,
+                                             master_sampling_output_pool_, master_context_);
+  DistributedControlCoordinator worker_coord(GetPacketObject, worker_schedule_output_pool_,
+                                             worker_sampling_output_pool_, worker_context_);
+  master_coord.control_channel_ = ctrl_channel_master_;
+  worker_coord.control_channel_ = ctrl_channel_worker_;
+
+  std::mutex cb_mutex;
+  std::condition_variable cb_cv;
+  bool cb_fired = false;
+  uint64_t cb_req_id = 0;
+  uint32_t cb_node_rank = 0;
+  uint8_t cb_status = 0;
+  master_coord.SetPdV2KvDoneCallback([&](uint64_t req_id, uint32_t node_rank, uint8_t status) {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    cb_req_id = req_id;
+    cb_node_rank = node_rank;
+    cb_status = status;
+    cb_fired = true;
+    cb_cv.notify_all();
+  });
+
+  ASSERT_TRUE(worker_coord.ReportPdV2KvDone(/*req_id=*/2026, /*status=*/1).OK());
+  {
+    std::unique_lock<std::mutex> lock(cb_mutex);
+    ASSERT_TRUE(cb_cv.wait_for(lock, std::chrono::seconds(10), [&]() { return cb_fired; }))
+        << "master never received the worker's pd_v2 kv-done report";
+  }
+  EXPECT_EQ(cb_req_id, 2026u);
+  EXPECT_EQ(cb_node_rank, static_cast<uint32_t>(ctrl_channel_worker_->node_rank_))
+      << "the report must carry the sender's own node rank";
+  EXPECT_EQ(cb_status, 1u);
+
+  const std::string master_payload = "coord-master";
+  const std::string worker_payload = "coord-worker";
+  std::string master_aggregated;
+  std::string worker_aggregated;
+  Status master_st;
+  Status worker_st;
+  std::thread master_thread([&]() {
+    master_st =
+        master_coord.SynchronizeDecodeTopology(master_payload.data(), master_payload.size(), &master_aggregated);
+  });
+  std::thread worker_thread([&]() {
+    worker_st =
+        worker_coord.SynchronizeDecodeTopology(worker_payload.data(), worker_payload.size(), &worker_aggregated);
+  });
+  master_thread.join();
+  worker_thread.join();
+  ASSERT_TRUE(master_st.OK()) << master_st.GetMessage();
+  ASSERT_TRUE(worker_st.OK()) << worker_st.GetMessage();
+  EXPECT_EQ(master_aggregated, worker_aggregated);
+  EXPECT_NE(master_aggregated.find(worker_payload), std::string::npos);
+
+  worker_coord.control_channel_.reset();
+  master_coord.control_channel_.reset();
+  TearDownCluster();
 }
 
 TEST_F(GlobalCachePpControlTest, FrozenDoesNotStopQueryRecvQueue) {

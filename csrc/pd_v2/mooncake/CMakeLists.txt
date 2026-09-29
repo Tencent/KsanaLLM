@@ -208,4 +208,35 @@ if(WITH_STANDALONE_TEST)
     # ../prefill/ but include the mooncake headers unqualified.
     pd_v2_fake_test_setup(pd_v2_split_fuse_transfer_fake_test
         ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # Phase B: end-to-end Decode→Prefill KV pipeline. Drives the REAL Decode
+    # topology production chain (engine connector pool query → topology sync →
+    # BuildPrefillRequest merge → msgpack) into the REAL PdV2KvDispatcher +
+    # MooncakeExecutorConnector over the fake tent, and verifies the Decode KV
+    # pool at byte level. Links both the engine-side and executor-side
+    # connectors, so its SRCS is the union of the two targets above.
+    cpp_test(pd_v2_pd_kv_pipeline_fake_test
+        SRCS
+            ${CMAKE_CURRENT_SOURCE_DIR}/pd_v2_pd_kv_pipeline_fake_test.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/mooncake_engine_connector.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/mooncake_engine_connector_decode.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/mooncake_engine_connector_prefill.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/mooncake_engine_connector_discovery.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/mooncake_executor_connector.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/engine_tent_wrapper.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/executor_tent_wrapper.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/host_stage_pool.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/peer_credits.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/redis_alive_store.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/fake_tent/fake_tent_engine.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/../prefill/pd_v2_kv_dispatcher.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/../prefill/pd_v2_kv_barrier.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/../decode/pd_v2_decode_topology_sync.cpp
+            ${PROJECT_SOURCE_DIR}/csrc/executor/executor_request_manager.cpp
+            ${PROJECT_SOURCE_DIR}/csrc/executor/inflight_resource.cpp
+            ${PROJECT_SOURCE_DIR}/csrc/runtime/executor_infer_request.cpp
+            ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.cpp
+        DEPS pd_v2_public pd_v2_wire pd_v2_layer_event_tracker utils device cache_manager
+        LIBS ${MOONCAKE_HIREDIS_LIB} numa)
+    pd_v2_fake_test_setup(pd_v2_pd_kv_pipeline_fake_test)
 endif()

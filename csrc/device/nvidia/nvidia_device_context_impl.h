@@ -112,6 +112,7 @@ class NvidiaDeviceContextExtension {
   // The helper for providing the best performance gemm algo
   llm_kernels::nvidia::GPUGemmAlgoHelper gpu_gemm_algo_helper_;
 
+  std::atomic_bool nccl_init_started_{false};
   std::atomic_bool init_done_{false};
 
   bool is_p2p_supported_{false};

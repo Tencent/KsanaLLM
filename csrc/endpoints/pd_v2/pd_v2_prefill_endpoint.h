@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -26,6 +27,8 @@ class PdV2PrefillEndpoint {
     std::shared_ptr<PdV2ConnectorInterface> connector = nullptr;
     std::function<PeerHealth()> snapshot_fn = {};
     uint32_t prefill_attn_tp = 0;
+    uint32_t prefill_pp_world_size = 1;
+    std::chrono::milliseconds overall_timeout{std::chrono::milliseconds::max()};
   };
 
   explicit PdV2PrefillEndpoint(Deps deps);
@@ -40,6 +43,7 @@ class PdV2PrefillEndpoint {
   void OnIncoming(const IncomingPrefillRequest& req);
 
   void OnBarrierDone(int64_t req_id, uint8_t status);
+  void OnWorkerKvDone(uint64_t req_id, uint32_t node_rank, uint8_t status);
 
   size_t NumIncomingAdmittedForTest() const;
   size_t NumCompletedForTest() const;

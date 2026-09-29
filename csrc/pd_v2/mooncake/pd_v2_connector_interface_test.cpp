@@ -43,9 +43,8 @@ class FakeBackend : public PdV2ConnectorInterface {
   Status GetKvBufferVa(int, uint64_t*, uint64_t*) override { return Status(); }
 
   bool CanAccept(uint64_t, uint32_t) override { return can_accept_; }
-  Status SubmitPrefillRequest(uint64_t, const std::vector<int>&, const std::vector<int>&,
-                              const SamplingConfigWire&, uint32_t, uint32_t, uint32_t, PdRequestCompleteCb, void*,
-                              const PdV2SwaC128Submit&) override {
+  Status SubmitPrefillRequest(uint64_t, const std::vector<int>&, const std::vector<int>&, const SamplingConfigWire&,
+                              const DecodeTopologyLite&, PdRequestCompleteCb, void*) override {
     return Status();
   }
   Status Release(uint64_t) override { return Status(); }

@@ -356,9 +356,7 @@ Status ModelDriver::Enqueue(std::shared_ptr<Request>& req) {
       // PD-V2 prefill 的 Request 生命周期由 PdV2PrefillCompletion 全程持有（admit 时存入
       // alive map，发送 SendPrefillComplete 时 erase 释放），因此 InferRequest 无需再额外
       // pin 住 Request。释放点恒晚于 in-flight 任务 drain，详见 pd_v2_prefill_completion.cpp。
-      infer_req->pd_v2.decode_targets = req->pd_v2_decode_targets;
-      infer_req->pd_v2.decode_engine_inference_addr = req->pd_v2_decode_peer_addr;
-      infer_req->pd_v2.decode_attn_dp_group_id = req->pd_v2_decode_attn_dp_group_id;
+      infer_req->pd_v2.decode_topology = req->pd_v2_decode_topology;
       if (req->pd_v2_on_destroy) {
         infer_req->AddOnDestroy(req->pd_v2_on_destroy);
       }

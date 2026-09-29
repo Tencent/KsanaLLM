@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -82,6 +83,21 @@ class BaseBlockCacheLayout {
   // The order matches the layout creation order in InitializeKVCacheConfigs:
   // indexer (lower offset) is processed before attention (higher offset).
   virtual std::vector<std::string> GetActiveKvCacheTypes() { throw std::runtime_error("Not implemented"); }
+
+  // Per-layer base offsets inside ONE block as a prefix sum over this node's LOCAL
+  // layers: size == node_layer_num + 1, [0] == 0, back() == GetBlockCacheSize(), and
+  // [i+1] - [i] == the byte size of local layer i (all kv_cache_types of that layer
+  // together, since layers are laid out contiguously).
+  //
+  // Used by pd_v2 to describe a stage's KV block layout to a peer node without
+  // assuming a uniform per-layer stride: DeepSeek-V4's per-layer size is driven by
+  // compress_ratios[global_layer] and is non-uniform even within one PP stage.
+  //
+  // Returns an empty vector by default (and for any layout that has not overridden
+  // it) — callers must treat empty as "no table available" and fall back, NOT as an
+  // error, so non-DSv4 layouts keep working unchanged. Unlike the accessors above
+  // this does not throw: it is queried opportunistically at pool-registration time.
+  virtual std::vector<uint64_t> GetLayerBaseOffsets() { return {}; }
 };
 
 class BaseModelCacheLayout {

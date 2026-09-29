@@ -296,14 +296,14 @@ TEST_F(ExecutorInferRequestTest, ForwardKvPathSkippedForOtherDpGroup) {
   EXPECT_TRUE(fr->kv_cache_ptrs.empty());
 }
 
-// kv_to_remote is derived from pd_v2_decode_targets on every call.
-TEST_F(ExecutorInferRequestTest, ForwardKvToRemoteDerivedFromDecodeTargets) {
+// kv_to_remote is derived from pd_v2_decode_topology on every call.
+TEST_F(ExecutorInferRequestTest, ForwardKvToRemoteDerivedFromDecodeTopology) {
   auto req = CreateReq();
 
   ForwardRequest* fr = req->GetForwardRequest(kOtherDpGroup, 0, 2);
   EXPECT_FALSE(fr->kv_to_remote);
 
-  req->pd_v2_decode_targets.emplace_back();
+  req->pd_v2_decode_topology.stages.emplace_back();
   fr = req->GetForwardRequest(kOtherDpGroup, 0, 2);
   EXPECT_TRUE(fr->kv_to_remote);
 }

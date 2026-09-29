@@ -1413,6 +1413,12 @@ Status ControlChannel::HandlePacketFromWorker(NodeInfo* node_info, Packet* packe
     case PacketType::CONTROL_REQ_GLOBAL_CACHE_PUT_DONE: {
       return ProcessGlobalCachePutDoneRequest(node_info, packet);
     }
+    case PacketType::CONTROL_REQ_PD_V2_KV_DONE: {
+      return ProcessPdV2KvDoneRequest(node_info, packet);
+    }
+    case PacketType::CONTROL_REQ_PD_V2_DECODE_TOPOLOGY: {
+      return ProcessPdV2DecodeTopologyRequest(node_info, packet);
+    }
     default: {
       KLLM_LOG_ERROR << "Not supported packet type:" << packet->type;
       return Status(RET_RUNTIME_FAILED, FormatStr("Not supported packet type %d", packet->type));
@@ -1468,12 +1474,184 @@ Status ControlChannel::HandlePacketFromMaster(NodeInfo* node_info, Packet* packe
     case PacketType::CONTROL_REQ_EXPERT_PARALLEL: {
       return ProcessExpertParallelRequest(node_info, packet);
     }
+    case PacketType::CONTROL_RSP_PD_V2_DECODE_TOPOLOGY: {
+      return ProcessPdV2DecodeTopologyResponse(node_info, packet);
+    }
     default: {
       KLLM_LOG_ERROR << "Not supported packet type:" << packet->type;
       return Status(RET_RUNTIME_FAILED, FormatStr("Not supported packet type %d", packet->type));
     }
   }
 
+  return Status();
+}
+
+void ControlChannel::SetPdV2KvDoneCallback(
+    std::function<void(uint64_t req_id, uint32_t node_rank, uint8_t status)> cb) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  pd_v2_kv_done_cb_ = std::move(cb);
+}
+
+Status ControlChannel::ReportPdV2KvDone(uint64_t req_id, uint8_t status) {
+  if (raw_socket_ == nullptr) {
+    return Status(RET_RUNTIME_FAILED, "ControlChannel not initialized");
+  }
+  Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_PD_V2_KV_DONE, 0);
+  if (req_packet == nullptr) {
+    return Status(RET_RUNTIME_FAILED, "ControlChannel::ReportPdV2KvDone allocate memory error");
+  }
+  auto* body = reinterpret_cast<PdV2KvDoneRequest*>(req_packet->body);
+  body->req_id = req_id;
+  body->node_rank = static_cast<uint32_t>(node_rank_);
+  body->status = status;
+  Status send_status = raw_socket_->Send({master_host_, master_port_}, req_packet);
+  free(req_packet);
+  return send_status;
+}
+
+Status ControlChannel::ProcessPdV2KvDoneRequest(NodeInfo* /*node_info*/, Packet* req_packet) {
+  auto* body = reinterpret_cast<PdV2KvDoneRequest*>(req_packet->body);
+  std::function<void(uint64_t, uint32_t, uint8_t)> cb;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cb = pd_v2_kv_done_cb_;
+  }
+  if (cb) {
+    cb(body->req_id, body->node_rank, body->status);
+  }
+  free(req_packet);
+  return Status();
+}
+
+// Initialize-only: bound the decode-topology all-gather so a dead/stuck stage
+// cannot hang engine startup forever. Timeout is a hard failure (Initialize
+// returns error), not a partial-topology degrade. Healthy runs finish well
+// under a second once every stage has called in; the 300s budget only covers
+// remaining skew after cluster Barrier (layer-sync and weight load already
+// happened).
+static constexpr std::chrono::seconds kPdV2DecodeTopologyGatherTimeout{300};
+
+Status ControlChannel::SynchronizeDecodeTopology(const char* local_payload, size_t local_size,
+                                                 std::string* aggregated_payload) {
+  if (local_payload == nullptr || aggregated_payload == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "SynchronizeDecodeTopology null argument");
+  }
+  if (local_size > kMaxPdV2TopologyPayloadSize) {
+    return Status(RET_INVALID_ARGUMENT, "SynchronizeDecodeTopology payload too large");
+  }
+  if (world_size_ <= 1 || raw_socket_ == nullptr) {
+    aggregated_payload->assign(local_payload, local_size);
+    return Status();
+  }
+
+  if (node_rank_ != 0) {
+    Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_PD_V2_DECODE_TOPOLOGY, 0);
+    if (req_packet == nullptr) {
+      return Status(RET_RUNTIME_FAILED, "SynchronizeDecodeTopology allocate memory error");
+    }
+    auto* body = reinterpret_cast<PdV2DecodeTopologyRequest*>(req_packet->body);
+    body->node_rank = static_cast<size_t>(node_rank_);
+    body->data_size = local_size;
+    memcpy(body->payload, local_payload, local_size);
+    Status status = raw_socket_->Send({master_host_, master_port_}, req_packet);
+    free(req_packet);
+    if (!status.OK()) return status;
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!pd_v2_decode_topology_cv_.wait_for(lock, kPdV2DecodeTopologyGatherTimeout,
+                                            [this]() { return pd_v2_decode_topology_synchronized_; })) {
+      return Status(RET_RUNTIME_FAILED, "SynchronizeDecodeTopology worker timed out waiting for master aggregation");
+    }
+    *aggregated_payload = aggregated_pd_v2_decode_topology_;
+    return Status();
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    rank_pd_v2_decode_topology_[0] = std::string(local_payload, local_size);
+  }
+  std::unique_lock<std::mutex> lock(mutex_);
+  const bool complete = pd_v2_decode_topology_cv_.wait_for(
+      lock, kPdV2DecodeTopologyGatherTimeout, [this]() { return rank_pd_v2_decode_topology_.size() == world_size_; });
+  if (!complete) {
+    KLLM_LOG_ERROR << "SynchronizeDecodeTopology master timed out: got " << rank_pd_v2_decode_topology_.size() << "/"
+                   << world_size_ << " stages — Initialize fails rather than serving a partial topology";
+    return Status(RET_RUNTIME_FAILED, "SynchronizeDecodeTopology master timed out waiting for all stages");
+  }
+  aggregated_pd_v2_decode_topology_.clear();
+  for (size_t r = 0; r < world_size_; ++r) {
+    auto rit = rank_pd_v2_decode_topology_.find(static_cast<int>(r));
+    if (rit == rank_pd_v2_decode_topology_.end()) {
+      return Status(RET_RUNTIME_FAILED, "SynchronizeDecodeTopology missing stage in complete gather");
+    }
+    const std::string& blob = rit->second;
+    uint32_t n = static_cast<uint32_t>(blob.size());
+    aggregated_pd_v2_decode_topology_.append(reinterpret_cast<const char*>(&n), sizeof(n));
+    aggregated_pd_v2_decode_topology_.append(blob);
+  }
+  for (size_t r = 1; r < world_size_; ++r) {
+    auto nit = rank_nodes_.find(static_cast<int>(r));
+    if (nit == rank_nodes_.end()) {
+      return Status(RET_RUNTIME_FAILED, "SynchronizeDecodeTopology missing node address for a reported stage");
+    }
+    Packet* rsp_packet = GetPacketObject(PacketType::CONTROL_RSP_PD_V2_DECODE_TOPOLOGY, 0);
+    if (rsp_packet == nullptr) {
+      return Status(RET_RUNTIME_FAILED, "SynchronizeDecodeTopology allocate rsp error");
+    }
+    auto* body = reinterpret_cast<PdV2DecodeTopologyResponse*>(rsp_packet->body);
+    body->node_rank = r;
+    body->data_size = aggregated_pd_v2_decode_topology_.size();
+    if (body->data_size > kMaxPdV2TopologyPayloadSize) {
+      free(rsp_packet);
+      return Status(RET_INVALID_ARGUMENT, "aggregated decode topology too large");
+    }
+    memcpy(body->payload, aggregated_pd_v2_decode_topology_.data(), body->data_size);
+    Status status = raw_socket_->Send(nit->second, rsp_packet);
+    free(rsp_packet);
+    if (!status.OK()) return status;
+  }
+  *aggregated_payload = aggregated_pd_v2_decode_topology_;
+  return Status();
+}
+
+Status ControlChannel::ProcessPdV2DecodeTopologyRequest(NodeInfo* /*node_info*/, Packet* req_packet) {
+  auto* body = reinterpret_cast<PdV2DecodeTopologyRequest*>(req_packet->body);
+  // Bound the wire-supplied size before reading the fixed-capacity payload[]:
+  // a version-mismatched/corrupt peer could otherwise trigger an OOB read.
+  // The send side is already bounded (kMaxPdV2TopologyPayloadSize); mirror it here.
+  if (body->data_size > static_cast<size_t>(kMaxPdV2TopologyPayloadSize)) {
+    KLLM_LOG_ERROR << "PdV2DecodeTopology request data_size=" << body->data_size << " exceeds capacity "
+                   << kMaxPdV2TopologyPayloadSize << " from rank " << body->node_rank << "; dropping";
+    free(req_packet);
+    return Status(RET_INVALID_ARGUMENT, "PdV2DecodeTopology request payload too large");
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    rank_pd_v2_decode_topology_[static_cast<int>(body->node_rank)] = std::string(body->payload, body->data_size);
+    if (rank_pd_v2_decode_topology_.size() == world_size_) {
+      pd_v2_decode_topology_cv_.notify_all();
+    }
+  }
+  free(req_packet);
+  return Status();
+}
+
+Status ControlChannel::ProcessPdV2DecodeTopologyResponse(NodeInfo* /*node_info*/, Packet* rsp_packet) {
+  auto* body = reinterpret_cast<PdV2DecodeTopologyResponse*>(rsp_packet->body);
+  // Bound the wire-supplied size before reading the fixed-capacity payload[]
+  // (symmetric with the send side and the request handler above).
+  if (body->data_size > static_cast<size_t>(kMaxPdV2TopologyPayloadSize)) {
+    KLLM_LOG_ERROR << "PdV2DecodeTopology response data_size=" << body->data_size << " exceeds capacity "
+                   << kMaxPdV2TopologyPayloadSize << "; dropping";
+    free(rsp_packet);
+    return Status(RET_INVALID_ARGUMENT, "PdV2DecodeTopology response payload too large");
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    aggregated_pd_v2_decode_topology_.assign(body->payload, body->data_size);
+    pd_v2_decode_topology_synchronized_ = true;
+    pd_v2_decode_topology_cv_.notify_all();
+  }
+  free(rsp_packet);
   return Status();
 }
 

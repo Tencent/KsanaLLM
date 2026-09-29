@@ -4,7 +4,38 @@
 
 #include "executor/inflight_resource.h"
 
+#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "runtime/executor_infer_request.h"
+
 namespace ksana_llm {
+
+namespace {
+// Extract the chief-chosen compressor slot advertised for this request in its pd_v2
+// decode topology. Under the chief-authority cross-stage design (BuildPrefillRequest)
+// every PP stage that carries a compressor pool advertises the SAME slot K, so the
+// first state_targets entry with slot >= 0 is authoritative. Returns -1 when no stage
+// advertises a slot (non-pd_v2, non-compressor, or SWA-only model) → plain Alloc.
+int ExtractPdV2CompressorSlot(const std::shared_ptr<ExecutorInferRequest>& req) {
+  // PP cross-stage: the entry decode node stamps the chief-chosen slot onto the topology
+  // header (pd_v2_compressor_slot) at kv-done. On a remote PP worker this scalar is the
+  // ONLY carrier of K — the per-stage state_targets slot is populated only in the
+  // Prefill-bound topology, never in the topology forwarded to the worker. Prefer it.
+  if (req->pd_v2_decode_topology.pd_v2_compressor_slot >= 0) {
+    return req->pd_v2_decode_topology.pd_v2_compressor_slot;
+  }
+  // Fallback (entry/local stage, or older wire): scan per-stage state_targets. Under the
+  // chief-authority design every stage that carries a compressor pool advertises the SAME
+  // slot K, so the first entry with slot >= 0 is authoritative. -1 → plain Alloc.
+  for (const auto& stage : req->pd_v2_decode_topology.stages) {
+    for (const auto& tgt : stage.state_targets) {
+      if (tgt.decode_compressor_slot_id >= 0) {
+        return tgt.decode_compressor_slot_id;
+      }
+    }
+  }
+  return -1;
+}
+}  // namespace
 
 void InflightResourceManager::RegisterResource(const std::string& name,
                                                std::shared_ptr<InflightResourceInterface> resource) {
@@ -76,8 +107,38 @@ void InflightResourceManager::ProcessScheduleOutput(const ScheduleOutput& schedu
 
   // ---- Alloc second: ensure every running request owns each registered resource ----
   // Alloc() is idempotent (returns early if already allocated), so no Has() guard needed.
+  //
+  // pd_v2 PP cross-stage compressor: the resource named exactly "compressor_slot"
+  // (DeepSeek-V4) must ADOPT the chief-chosen slot advertised in the request's decode
+  // topology instead of popping this node's own free-list — otherwise a remote decode
+  // executor would pick a different slot than the one Prefill RDMA-wrote to. The reused
+  // CompressorSlotResource registered as "mamba_slot" (qwen3_5 / kimi) is NOT pd_v2 and
+  // keeps plain free-list Alloc. On the chief/stage-0 node AllocWithSlot is an idempotent
+  // no-op (the slot is already reserved by BuildPrefillRequest).
   for (auto& [name, resource] : resources_) {
+    // Resolve the name guard + concrete type ONCE per resource, not per request.
+    auto* compressor = (name == "compressor_slot") ? dynamic_cast<CompressorSlotResource*>(resource.get()) : nullptr;
     for (const auto& req : schedule_output.executor_running_reqs) {
+      if (compressor != nullptr) {
+        const int compressor_slot = ExtractPdV2CompressorSlot(req);
+        if (compressor_slot >= 0) {
+          if (compressor->AllocWithSlot(req->req_id, compressor_slot)) {
+            continue;
+          }
+          // Adopt refused ⇒ the free-sets already diverged (AllocWithSlot logged why and
+          // bumped AdoptConflictCount). Refusal alone must not kill the executor: this runs
+          // in the preprocess thread, whose caller (model_runner.cpp) has no try/catch. Fall
+          // through to a plain Alloc so the request still owns an in-range slot and the
+          // downstream Get()/addressing stays memory-safe; its compressor state is already
+          // wrong regardless, and that is now on the record. Pool exhaustion is NOT covered:
+          // Alloc still KLLM_CHECKs, same as for every non-pd_v2 request below — skipping the
+          // req instead would only move the crash to Get() in PrepareCompressor.
+          KLLM_LOG_ERROR << "InflightResourceManager: req " << req->req_id
+                         << " could not adopt the chief compressor slot " << compressor_slot
+                         << "; falling back to a local slot. This request's compressor state is NOT the state "
+                            "Prefill transferred (expect garbled output for it).";
+        }
+      }
       resource->Alloc(req->req_id);
     }
   }

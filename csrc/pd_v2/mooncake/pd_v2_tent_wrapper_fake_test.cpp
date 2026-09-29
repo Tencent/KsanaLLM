@@ -123,24 +123,7 @@ TEST_F(TentWrapperFakeTest, EngineStageWriteSubmitFailureSurfaces) {
 
 // ---- ExecutorTentWrapper ----
 
-TEST_F(TentWrapperFakeTest, ExecutorRegisterAndWrite) {
-  ExecutorTentWrapper recv;  // acts as the remote KV-pool owner
-  ASSERT_TRUE(recv.Initialize("redis://x", "rank0", /*rpc_port=*/21000).OK());
-  std::vector<uint8_t> kv(128, 0);
-  ASSERT_TRUE(recv.RegisterKvPool(kv.data(), kv.size(), "cpu:0").OK());
-
-  ExecutorTentWrapper sender;
-  ASSERT_TRUE(sender.Initialize("redis://x", "rank1", /*rpc_port=*/21001).OK());
-
-  std::vector<uint8_t> src(32);
-  for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(0xA0 + (i & 0x0f));
-
-  // Synchronous write.
-  ASSERT_TRUE(sender.SubmitWrite("rank0", reinterpret_cast<uint64_t>(kv.data()), src.data(), src.size()).OK());
-  EXPECT_EQ(std::memcmp(kv.data(), src.data(), src.size()), 0);
-}
-
-TEST_F(TentWrapperFakeTest, ExecutorSubmitWriteAsyncAndPoll) {
+TEST_F(TentWrapperFakeTest, ExecutorSubmitWriteBatchAsyncAndPoll) {
   ExecutorTentWrapper recv, sender;
   ASSERT_TRUE(recv.Initialize("redis://x", "rank0", 21000).OK());
   ASSERT_TRUE(sender.Initialize("redis://x", "rank1", 21001).OK());
@@ -148,9 +131,12 @@ TEST_F(TentWrapperFakeTest, ExecutorSubmitWriteAsyncAndPoll) {
   ASSERT_TRUE(recv.RegisterKvPool(kv.data(), kv.size(), "cpu:0").OK());
 
   uint64_t batch = 0;
-  ASSERT_TRUE(
-      sender.SubmitWriteAsync("rank0", reinterpret_cast<uint64_t>(kv.data()), src.data(), src.size(), &batch).OK());
+  std::vector<ExecutorTentWrapper::BatchWriteEntry> entries = {
+      {reinterpret_cast<uint64_t>(kv.data()), src.data(), src.size()},
+  };
+  ASSERT_TRUE(sender.SubmitWriteBatchAsync("rank0", entries, &batch).OK());
   EXPECT_NE(batch, 0u);
+  EXPECT_EQ(std::memcmp(kv.data(), src.data(), src.size()), 0);
   bool completed = false, failed = false;
   ASSERT_TRUE(sender.GetBatchStatus(batch, &completed, &failed).OK());
   EXPECT_TRUE(completed);
@@ -176,7 +162,6 @@ TEST_F(TentWrapperFakeTest, ExecutorSubmitWriteBatchAsync) {
   EXPECT_EQ(std::memcmp(kv.data(), b0.data(), 16), 0);
   EXPECT_EQ(std::memcmp(kv.data() + 16, b1.data(), 16), 0);
 
-  // Empty entries -> batch id 0, OK (no-op).
   uint64_t empty_batch = 99;
   sender.SubmitWriteBatchAsync("rank0", {}, &empty_batch);
   EXPECT_EQ(empty_batch, 0u);
@@ -187,7 +172,8 @@ TEST_F(TentWrapperFakeTest, ExecutorWriteToUnknownPeerFails) {
   ASSERT_TRUE(sender.Initialize("redis://x", "rank1", 21001).OK());
   std::vector<uint8_t> src(8, 1);
   uint64_t batch = 7;
-  EXPECT_FALSE(sender.SubmitWriteAsync("ghost", 0x1000, src.data(), src.size(), &batch).OK());
+  std::vector<ExecutorTentWrapper::BatchWriteEntry> entries = {{0x1000, src.data(), src.size()}};
+  EXPECT_FALSE(sender.SubmitWriteBatchAsync("ghost", entries, &batch).OK());
   EXPECT_EQ(batch, 0u);
 }
 
@@ -196,7 +182,8 @@ TEST_F(TentWrapperFakeTest, ExecutorMethodsBeforeInitRejected) {
   std::vector<uint8_t> buf(8, 0);
   EXPECT_FALSE(w.RegisterKvPool(buf.data(), buf.size(), "cpu:0").OK());
   uint64_t batch = 5;
-  EXPECT_FALSE(w.SubmitWriteAsync("rank0", 0x10, buf.data(), buf.size(), &batch).OK());
+  std::vector<ExecutorTentWrapper::BatchWriteEntry> entries = {{0x10, buf.data(), buf.size()}};
+  EXPECT_FALSE(w.SubmitWriteBatchAsync("rank0", entries, &batch).OK());
 }
 
 }  // namespace mooncake_backend

@@ -142,6 +142,23 @@ class DeepSeekV4CacheLayout : public BaseBlockCacheLayout {
   // matching the layout creation order in InitializeKVCacheConfigs.
   virtual std::vector<std::string> GetActiveKvCacheTypes() override { return {"indexer", "attention"}; }
 
+  // Per-layer prefix sum over this node's local layers; back() == block_cache_size_.
+  // Initialize() lays the layers out contiguously (layer_base_offset += cache_size),
+  // so entry i is exactly local layer i's base offset and the deltas are its sizes.
+  //
+  // pd_v2 needs this because a DSv4 block has NO uniform per-layer stride: cache_size
+  // follows compress_ratios[global_layer] and takes three distinct values (ratio 4 with
+  // indexer, ratio 128 without, and 0 for a layer that caches nothing).
+  virtual std::vector<uint64_t> GetLayerBaseOffsets() override {
+    std::vector<uint64_t> offsets;
+    offsets.reserve(layer_cache_layouts_.size() + 1);
+    for (const auto& layer : layer_cache_layouts_) {
+      offsets.push_back(static_cast<uint64_t>(layer->base_offset));
+    }
+    offsets.push_back(static_cast<uint64_t>(block_cache_size_));
+    return offsets;
+  }
+
   // Calculate the block cache layout; invoked only once.
   void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {

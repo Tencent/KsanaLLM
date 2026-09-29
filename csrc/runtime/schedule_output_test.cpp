@@ -197,6 +197,23 @@ TEST(ScheduleOutputTest, SerializeInferRequestAndPatch) {
   // value survives both the full-req and patch serialize/deserialize paths.
   full_req->is_last_prefill_step = false;
   patch_req->is_last_prefill_step = false;
+  full_req->pd_v2.decode_topology.attn_tp_decode = 2;
+  full_req->pd_v2.decode_topology.attn_dp_group_id = 3;
+  full_req->pd_v2.decode_topology.element_size = 128;
+  full_req->pd_v2.decode_topology.cached_block_count = 1;
+  full_req->pd_v2.decode_topology.decode_prefix_cache_offset = 4;
+  full_req->pd_v2.decode_topology.kv_block_ids = {9, 10};
+  pd_v2::DecodeStagePlacementLite topo_st;
+  topo_st.stage_idx = 0;
+  topo_st.layer_lo = 0;
+  topo_st.layer_hi = 7;
+  topo_st.nextn_lo = 8;
+  topo_st.nextn_hi = 9;
+  topo_st.node_layer_num = 10;
+  topo_st.inference_addr = "decode-pp0";
+  topo_st.block_size = 1280;
+  topo_st.kv_pool_base_va = {0x1000, 0x2000};
+  full_req->pd_v2.decode_topology.stages.push_back(topo_st);
   patch_req->forwarding_tokens = {901, 903};
   patch_req->kv_cache_blocks = {31, 33};
   patch_req->kv_cached_token_num = 3;
@@ -264,6 +281,16 @@ TEST(ScheduleOutputTest, SerializeInferRequestAndPatch) {
   EXPECT_EQ(exec_req->sampling_config.stop_token_ids, full_req->sampling_config.stop_token_ids);
   EXPECT_EQ(exec_req->sampling_config.structural_tag, full_req->sampling_config.structural_tag);
   EXPECT_EQ(exec_req->sampling_config.enable_structured_output, full_req->sampling_config.enable_structured_output);
+  EXPECT_EQ(exec_req->pd_v2_decode_topology.attn_tp_decode, 2u);
+  EXPECT_EQ(exec_req->pd_v2_decode_topology.attn_dp_group_id, 3u);
+  EXPECT_EQ(exec_req->pd_v2_decode_topology.element_size, 128u);
+  EXPECT_EQ(exec_req->pd_v2_decode_topology.cached_block_count, 1u);
+  EXPECT_EQ(exec_req->pd_v2_decode_topology.decode_prefix_cache_offset, 4u);
+  EXPECT_EQ(exec_req->pd_v2_decode_topology.kv_block_ids, (std::vector<int>{9, 10}));
+  ASSERT_EQ(exec_req->pd_v2_decode_topology.stages.size(), 1u);
+  EXPECT_EQ(exec_req->pd_v2_decode_topology.stages[0].inference_addr, "decode-pp0");
+  EXPECT_EQ(exec_req->pd_v2_decode_topology.stages[0].block_size, 1280u);
+  EXPECT_EQ(exec_req->pd_v2_decode_topology.stages[0].kv_pool_base_va, (std::vector<uint64_t>{0x1000, 0x2000}));
 
   const auto& patch = dst.running_req_patches[0];
   EXPECT_EQ(patch->req_id, patch_req->req_id);
@@ -282,12 +309,12 @@ TEST(ScheduleOutputTest, SerializeInferRequestAndPatch) {
   EXPECT_FALSE(patch->is_last_prefill_step);
 }
 
-// DeepSeek-V4 SWA + c128/c4/c4-indexer transfer targets round-trip through the
-// full InferRequest (engine) → ExecutorInferRequest (executor) serialization.
-// Covers SerializeInferRequests (schedule_output.cpp:434-443) and
-// DeserializeInferRequests (schedule_output.cpp:602-611), including the
-// multi-target loop and the disabled-compressor-slot (id=-1) case.
-TEST(ScheduleOutputTest, SerializePdV2DecodeTargetsRoundTrip) {
+// DeepSeek-V4 SWA + c128/c4/c4-indexer transfer targets, folded into the PP
+// DecodeTopology/stages model, round-trip through the full InferRequest (engine)
+// → ExecutorInferRequest (executor) serialization. Covers SerializeInferRequests
+// (schedule_output.cpp topology block) and DeserializeInferRequests, including
+// the per-rank state_targets loop and the disabled-compressor-slot (id=-1) case.
+TEST(ScheduleOutputTest, SerializePdV2DecodeTopologyRoundTrip) {
   auto scheduler = std::make_shared<DummyBatchScheduler>();
   auto schedule_processor = std::make_shared<DummyScheduleProcessor>();
   schedule_processor->Initialize(scheduler);
@@ -297,51 +324,65 @@ TEST(ScheduleOutputTest, SerializePdV2DecodeTargetsRoundTrip) {
   auto request = BuildRequest(input);
   auto full_req = BuildInferRequest(request, 3001, /*patch_transfer=*/false);
 
+  // Single-stage decode topology with two attn-TP ranks. Topology-level fields
+  // carry the SWA block ids / cached counts; per-rank physical VAs + compressor
+  // slot targets live in the stage's kv_pool_base_va[] / state_targets[].
+  pd_v2::DecodeTopologyLite topo;
+  topo.attn_tp_decode = 2;
+  topo.attn_dp_group_id = 7;
+  topo.element_size = 2;
+  topo.cached_block_count = 4;
+  topo.decode_prefix_cache_offset = 3;
+  topo.kv_block_ids = {10, 11, 12};
+  topo.swa_kv_block_ids = {20, 21};
+  topo.swa_block_idx_offsets = {10, 11};
+  topo.swa_cached_block_count = 1;
+  // pd_v2 PP cross-stage: the chief-chosen compressor slot. This topology-level scalar is
+  // the ONLY carrier of K to a remote PP worker (the per-stage state_targets slot is set
+  // only in the Prefill-bound topology), so its round-trip must be asserted explicitly.
+  topo.pd_v2_compressor_slot = 11;
+
+  pd_v2::DecodeStagePlacementLite stage;
+  stage.stage_idx = 0;
+  stage.layer_lo = 0;
+  stage.layer_hi = 3;
+  stage.nextn_lo = 1;
+  stage.nextn_hi = 0;
+  stage.node_layer_num = 4;
+  stage.inference_addr = "dec-engine:12345";
+  stage.block_size = 512;
+  stage.kv_pool_base_va = {0xABCD0000ull, 0xDCBA0000ull};
+  // Non-uniform per-layer KV: prefix-sum byte offsets of this stage's 4 layers
+  // inside one block (last entry == block_size). The Prefill dispatcher addresses
+  // each layer through this table, so losing it in the engine→executor hop would
+  // silently fall the request back to a stride that does not exist for this model.
+  stage.layer_offsets = {0, 0, 128, 384, 512};
+
   // rank 0: full transfer (SWA + c128 + c4 + c4-indexer all enabled).
-  pd_v2::DecodeTargetLite t0;
-  t0.decode_attn_tp_rank_in_group = 0;
-  t0.kv_pool_base_va = 0xABCD0000ull;
-  t0.kv_block_ids = {10, 11, 12};
-  // pd_v2 prefix-cache 提示（FA）：Decode 命中 2 个 block / 512 token。KV dispatcher 跑在
-  // executor 进程，必须靠 IPC 拿到这两个值才能跳过已命中的前缀 block。
-  t0.cached_block_count = 2;
-  t0.decode_prefix_cache_offset = 512;
-  t0.swa_kv_pool_base_va = 0x11110000ull;
-  t0.swa_kv_block_ids = {20, 21};
-  // SWA block 的 FA 全局索引（Decode 裁剪后的尾部 2 块落在 FA offset 10/11）。
-  t0.swa_block_idx_offsets = {10, 11};
-  t0.swa_cached_block_count = 1;
-  t0.c128_state_base_va = 0x22220000ull;
-  t0.decode_compressor_slot_id = 5;
-  t0.c128_slot_stride_bytes = 256;
-  t0.c4_state_base_va = 0x33330000ull;
-  t0.c4_slot_stride_bytes = 128;
-  t0.c4_indexer_state_base_va = 0x44440000ull;
-  t0.c4_indexer_slot_stride_bytes = 64;
+  pd_v2::DecodeRankStateTargetLite s0;
+  s0.swa_kv_pool_base_va = 0x11110000ull;
+  s0.c128_state_base_va = 0x22220000ull;
+  s0.decode_compressor_slot_id = 5;
+  s0.c128_slot_stride_bytes = 256;
+  s0.c4_state_base_va = 0x33330000ull;
+  s0.c4_slot_stride_bytes = 128;
+  s0.c4_indexer_state_base_va = 0x44440000ull;
+  s0.c4_indexer_slot_stride_bytes = 64;
 
-  // rank 1: compressor-slot transfer disabled (id=-1), SWA only.
-  pd_v2::DecodeTargetLite t1;
-  t1.decode_attn_tp_rank_in_group = 1;
-  t1.kv_pool_base_va = 0xDCBA0000ull;
-  t1.kv_block_ids = {30};
-  // 未命中（Decode 关 prefix cache 或无命中）：两个字段保持 0，Prefill 全量回传 FA。
-  t1.cached_block_count = 0;
-  t1.decode_prefix_cache_offset = 0;
-  t1.swa_kv_pool_base_va = 0x55550000ull;
-  t1.swa_kv_block_ids = {40, 41, 42};
-  t1.swa_block_idx_offsets = {0, 1, 2};
-  t1.swa_cached_block_count = 0;
-  t1.c128_state_base_va = 0x66660000ull;
-  t1.decode_compressor_slot_id = -1;
-  t1.c128_slot_stride_bytes = 0;
-  t1.c4_state_base_va = 0x77770000ull;
-  t1.c4_slot_stride_bytes = 32;
-  t1.c4_indexer_state_base_va = 0x88880000ull;
-  t1.c4_indexer_slot_stride_bytes = 16;
+  // rank 1: compressor-slot transfer disabled (id=-1).
+  pd_v2::DecodeRankStateTargetLite s1;
+  s1.swa_kv_pool_base_va = 0x55550000ull;
+  s1.c128_state_base_va = 0x66660000ull;
+  s1.decode_compressor_slot_id = -1;
+  s1.c128_slot_stride_bytes = 0;
+  s1.c4_state_base_va = 0x77770000ull;
+  s1.c4_slot_stride_bytes = 32;
+  s1.c4_indexer_state_base_va = 0x88880000ull;
+  s1.c4_indexer_slot_stride_bytes = 16;
 
-  full_req->pd_v2.decode_targets = {t0, t1};
-  full_req->pd_v2.decode_engine_inference_addr = "dec-engine:12345";
-  full_req->pd_v2.decode_attn_dp_group_id = 7;
+  stage.state_targets = {s0, s1};
+  topo.stages = {stage};
+  full_req->pd_v2.decode_topology = topo;
 
   ScheduleOutput src = BuildScheduleOutput();
   src.running_reqs = {full_req};
@@ -363,20 +404,33 @@ TEST(ScheduleOutputTest, SerializePdV2DecodeTargetsRoundTrip) {
   ASSERT_EQ(dst.executor_running_reqs.size(), 1u);
   const auto& exec_req = dst.executor_running_reqs[0];
 
-  ASSERT_EQ(exec_req->pd_v2_decode_targets.size(), 2u);
-  const auto& dt0 = exec_req->pd_v2_decode_targets[0];
-  EXPECT_EQ(dt0.decode_attn_tp_rank_in_group, 0u);
-  EXPECT_EQ(dt0.kv_pool_base_va, 0xABCD0000ull);
-  EXPECT_EQ(dt0.kv_block_ids, (std::vector<int>{10, 11, 12}));
-  // 回归保护：这两个字段曾漏传，导致 executor 侧命中数恒为 0、FA 无法跳过前缀 block。
-  EXPECT_EQ(dt0.cached_block_count, 2u);
-  EXPECT_EQ(dt0.decode_prefix_cache_offset, 512u);
+  const auto& dtopo = exec_req->pd_v2_decode_topology;
+  EXPECT_EQ(dtopo.attn_tp_decode, 2u);
+  EXPECT_EQ(dtopo.attn_dp_group_id, 7u);
+  EXPECT_EQ(dtopo.element_size, 2ull);
+  EXPECT_EQ(dtopo.cached_block_count, 4u);
+  EXPECT_EQ(dtopo.decode_prefix_cache_offset, 3u);
+  EXPECT_EQ(dtopo.kv_block_ids, (std::vector<int>{10, 11, 12}));
+  EXPECT_EQ(dtopo.swa_kv_block_ids, (std::vector<int>{20, 21}));
+  EXPECT_EQ(dtopo.swa_block_idx_offsets, (std::vector<uint32_t>{10, 11}));
+  EXPECT_EQ(dtopo.swa_cached_block_count, 1u);
+  EXPECT_EQ(dtopo.pd_v2_compressor_slot, 11);
+
+  ASSERT_EQ(dtopo.stages.size(), 1u);
+  const auto& dstage = dtopo.stages[0];
+  EXPECT_EQ(dstage.stage_idx, 0u);
+  EXPECT_EQ(dstage.layer_hi, 3u);
+  EXPECT_EQ(dstage.node_layer_num, 4u);
+  EXPECT_EQ(dstage.inference_addr, "dec-engine:12345");
+  EXPECT_EQ(dstage.block_size, 512ull);
+  ASSERT_EQ(dstage.kv_pool_base_va.size(), 2u);
+  EXPECT_EQ(dstage.kv_pool_base_va[0], 0xABCD0000ull);
+  EXPECT_EQ(dstage.kv_pool_base_va[1], 0xDCBA0000ull);
+  EXPECT_EQ(dstage.layer_offsets, (std::vector<uint64_t>{0, 0, 128, 384, 512}));
+
+  ASSERT_EQ(dstage.state_targets.size(), 2u);
+  const auto& dt0 = dstage.state_targets[0];
   EXPECT_EQ(dt0.swa_kv_pool_base_va, 0x11110000ull);
-  EXPECT_EQ(dt0.swa_kv_block_ids, (std::vector<int>{20, 21}));
-  // 回归保护：FA 全局索引必须随 IPC 传到 executor —— dispatcher 靠它按索引相等配对本地 SWA block，
-  // 漏传会导致无法配对（写不出 SWA），错传会写错块（decode 滑窗错位 → 乱码）。
-  EXPECT_EQ(dt0.swa_block_idx_offsets, (std::vector<uint32_t>{10, 11}));
-  EXPECT_EQ(dt0.swa_cached_block_count, 1u);
   EXPECT_EQ(dt0.c128_state_base_va, 0x22220000ull);
   EXPECT_EQ(dt0.decode_compressor_slot_id, 5);
   EXPECT_EQ(dt0.c128_slot_stride_bytes, 256ull);
@@ -385,16 +439,8 @@ TEST(ScheduleOutputTest, SerializePdV2DecodeTargetsRoundTrip) {
   EXPECT_EQ(dt0.c4_indexer_state_base_va, 0x44440000ull);
   EXPECT_EQ(dt0.c4_indexer_slot_stride_bytes, 64ull);
 
-  const auto& dt1 = exec_req->pd_v2_decode_targets[1];
-  EXPECT_EQ(dt1.decode_attn_tp_rank_in_group, 1u);
-  EXPECT_EQ(dt1.kv_pool_base_va, 0xDCBA0000ull);
-  EXPECT_EQ(dt1.kv_block_ids, (std::vector<int>{30}));
-  EXPECT_EQ(dt1.cached_block_count, 0u);
-  EXPECT_EQ(dt1.decode_prefix_cache_offset, 0u);
+  const auto& dt1 = dstage.state_targets[1];
   EXPECT_EQ(dt1.swa_kv_pool_base_va, 0x55550000ull);
-  EXPECT_EQ(dt1.swa_kv_block_ids, (std::vector<int>{40, 41, 42}));
-  EXPECT_EQ(dt1.swa_block_idx_offsets, (std::vector<uint32_t>{0, 1, 2}));
-  EXPECT_EQ(dt1.swa_cached_block_count, 0u);
   EXPECT_EQ(dt1.c128_state_base_va, 0x66660000ull);
   EXPECT_EQ(dt1.decode_compressor_slot_id, -1);
   EXPECT_EQ(dt1.c128_slot_stride_bytes, 0ull);
@@ -402,9 +448,6 @@ TEST(ScheduleOutputTest, SerializePdV2DecodeTargetsRoundTrip) {
   EXPECT_EQ(dt1.c4_slot_stride_bytes, 32ull);
   EXPECT_EQ(dt1.c4_indexer_state_base_va, 0x88880000ull);
   EXPECT_EQ(dt1.c4_indexer_slot_stride_bytes, 16ull);
-
-  EXPECT_EQ(exec_req->pd_v2_decode_engine_inference_addr, "dec-engine:12345");
-  EXPECT_EQ(exec_req->pd_v2_decode_attn_dp_group_id, 7u);
 }
 
 // =============================================================================

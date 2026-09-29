@@ -61,12 +61,13 @@ class PdV2KvBarrier {
   // Decode side, dispatcher skipped all blocks). Empty inflight batches still need a report,
   // otherwise Decode side can wait forever at kWaitAsyncResult.
   //
-  // dispatch_failed: dispatcher passes true when any SubmitWriteAsync
-  // for this req returned non-OK. Barrier seeds its status with
-  // kBarrierStatusFailed in that case, so partial-submit failures
-  // (some blocks tracked-by-connector, one block silently skipped due
-  // to submit failure) surface as kFailed instead of false-OK kOk.
-  // Default false preserves the normal "no submit-side failure" path.
+  // dispatch_failed: dispatcher passes true when any
+  // SubmitWriteBatchAsyncForRequest for this req returned non-OK. Barrier
+  // seeds its status with kBarrierStatusFailed in that case, so
+  // partial-submit failures (some blocks tracked-by-connector, one block
+  // silently skipped due to submit failure) surface as kFailed instead
+  // of false-OK kOk. Default false preserves the normal "no submit-side
+  // failure" path.
   void WaitAndNotify(uint64_t req_id, bool dispatch_failed = false);
 
   // Test access.

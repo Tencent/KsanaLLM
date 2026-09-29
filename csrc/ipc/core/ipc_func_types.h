@@ -40,6 +40,10 @@ struct IpcContext {
   // Whether it is a response packet.
   bool is_response = false;
 
+  // Whether it is an error response: the callee threw before producing a response,
+  // so the packet carries only this context and no response body.
+  bool is_error = false;
+
   // Whehter it is a one-way invocation, no waiting and skip result if it is true.
   bool is_oneway = false;
 
@@ -124,6 +128,9 @@ struct IpcNotifier {
 
   // Whether rpc function is finished.
   bool finished = false;
+
+  // Whether the callee replied with an error response; `response` is left untouched.
+  bool failed = false;
 };
 
 }  // namespace ksana_llm

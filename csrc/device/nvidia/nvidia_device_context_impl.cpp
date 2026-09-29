@@ -66,6 +66,7 @@ void NvidiaDeviceContextExtension<T>::InitCublasHandle() {
 template <int T>
 void NvidiaDeviceContextExtension<T>::InitNcclParam(ncclUniqueId nccl_uid) {
   KLLM_LOG_DEBUG << "Init nvidia nccl param.";
+  nccl_init_started_.store(true, std::memory_order_relaxed);
   nccl_uid_ = nccl_uid;
 
   // Init nccl
@@ -161,15 +162,19 @@ void NvidiaDeviceContextExtension<T>::Initialize() {
 
 template <int T>
 void NvidiaDeviceContextExtension<T>::Destroy() {
-  // wait nccl async init finish
-  GetNCCLParam();
-
   // Finalize DeepGEMM runtime before destroying other resources
   deepseek::FinalizeDeepGemm();
 
   CUDA_CHECK(cublasDestroy(cublas_handle_));
   CUDA_CHECK(cublasLtDestroy(cublaslt_handle_));
-  NCCL_CHECK(DestroyNCCLParam(nccl_param_));
+
+  // Only wait for async NCCL init and destroy comm if InitNcclParam was called.
+  // Skipping the spin avoids an infinite loop in unit-test contexts where no
+  // NCCL cluster is set up and InitNcclParam is never invoked.
+  if (nccl_init_started_.load(std::memory_order_relaxed)) {
+    GetNCCLParam();
+    NCCL_CHECK(DestroyNCCLParam(nccl_param_));
+  }
 }
 
 template <>

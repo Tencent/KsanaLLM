@@ -59,6 +59,16 @@ TEST_F(ExecutorConnectorFakeTest, RegisterBeforeInitializeRejected) {
   EXPECT_FALSE(conn.RegisterKvPool(buf.data(), buf.size(), 32, 2, 4).OK());
 }
 
+TEST_F(ExecutorConnectorFakeTest, RegisterKvPoolRejectsZeroShape) {
+  MooncakeExecutorConnector conn;
+  ASSERT_TRUE(conn.Initialize(ExecConfig("decode0", /*rank=*/0, 21000)).OK());
+  std::vector<uint8_t> kv(1024, 0);
+  EXPECT_EQ(conn.RegisterKvPool(kv.data(), kv.size(), /*block_size=*/0, 4, 8).GetCode(), RET_INVALID_ARGUMENT);
+  EXPECT_EQ(conn.RegisterKvPool(kv.data(), kv.size(), 256, 4, /*num_layers=*/0).GetCode(), RET_INVALID_ARGUMENT);
+  EXPECT_FALSE(conn.GetLocalKvPool(nullptr, nullptr, nullptr, nullptr, nullptr));
+  ASSERT_TRUE(conn.Shutdown().OK());
+}
+
 TEST_F(ExecutorConnectorFakeTest, RegisterKvPoolAndQuery) {
   MooncakeExecutorConnector conn;
   ASSERT_TRUE(conn.Initialize(ExecConfig("decode0", /*rank=*/0, 21000)).OK());
@@ -121,44 +131,10 @@ TEST_F(ExecutorConnectorFakeTest, EngineOnlyMethodsReturnInvalid) {
   EXPECT_FALSE(conn.GetKvBufferVa(0, &a, &b).OK());
   EXPECT_FALSE(conn.Release(1).OK());
   SamplingConfigWire sc;
-  EXPECT_FALSE(conn.SubmitPrefillRequest(1, {}, {}, sc, 0, 0, 0, nullptr, nullptr, {}).OK());
+  EXPECT_FALSE(conn.SubmitPrefillRequest(1, {}, {}, sc, DecodeTopologyLite{}, nullptr, nullptr).OK());
   PeerHealth h;
   PdPrefillMetrics m;
   EXPECT_FALSE(conn.SendPrefillComplete("addr", 1, PdCompleteStatus::kOk, {}, h, m).OK());
-}
-
-TEST_F(ExecutorConnectorFakeTest, SubmitWriteAsyncForRequestTracksAndWrites) {
-  // Remote (receiver) connector registers a KV pool under "remote.exec.r0".
-  MooncakeExecutorConnector remote;
-  ASSERT_TRUE(remote.Initialize(ExecConfig("remote", /*rank=*/0, 22000)).OK());
-  std::vector<uint8_t> remote_kv(256, 0);
-  ASSERT_TRUE(remote.RegisterKvPool(remote_kv.data(), remote_kv.size(), 64, 4, 4).OK());
-
-  // Sender (Prefill executor) writes into the remote KV pool.
-  MooncakeExecutorConnector sender;
-  ASSERT_TRUE(sender.Initialize(ExecConfig("sender", /*rank=*/0, 22001)).OK());
-
-  std::vector<uint8_t> src(64);
-  for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(i ^ 0x3c);
-
-  uint64_t batch = 0;
-  ASSERT_TRUE(sender
-                  .SubmitWriteAsyncForRequest("remote.exec.r0", reinterpret_cast<uint64_t>(remote_kv.data()),
-                                              src.data(), src.size(), /*req_id=*/42, &batch)
-                  .OK());
-  EXPECT_NE(batch, 0u);
-  EXPECT_EQ(std::memcmp(remote_kv.data(), src.data(), src.size()), 0);
-
-  // Barrier surface: in-flight ids, poll, erase.
-  auto ids = sender.GetInflightBatchIds(42);
-  ASSERT_EQ(ids.size(), 1u);
-  EXPECT_EQ(ids[0], batch);
-  bool completed = false, failed = false;
-  ASSERT_TRUE(sender.PollBatchStatus(batch, &completed, &failed).OK());
-  EXPECT_TRUE(completed);
-  EXPECT_FALSE(failed);
-  sender.EraseInflightBatch(42, batch);
-  EXPECT_TRUE(sender.GetInflightBatchIds(42).empty());
 }
 
 TEST_F(ExecutorConnectorFakeTest, SubmitWriteBatchAsyncForRequest) {
@@ -178,9 +154,17 @@ TEST_F(ExecutorConnectorFakeTest, SubmitWriteBatchAsyncForRequest) {
   EXPECT_NE(batch, 0u);
   EXPECT_EQ(std::memcmp(remote_kv.data(), b0.data(), 32), 0);
   EXPECT_EQ(std::memcmp(remote_kv.data() + 32, b1.data(), 32), 0);
-  ASSERT_EQ(sender.GetInflightBatchIds(7).size(), 1u);
 
-  // Empty entries: OK, nothing tracked.
+  auto ids = sender.GetInflightBatchIds(7);
+  ASSERT_EQ(ids.size(), 1u);
+  EXPECT_EQ(ids[0], batch);
+  bool completed = false, failed = false;
+  ASSERT_TRUE(sender.PollBatchStatus(batch, &completed, &failed).OK());
+  EXPECT_TRUE(completed);
+  EXPECT_FALSE(failed);
+  sender.EraseInflightBatch(7, batch);
+  EXPECT_TRUE(sender.GetInflightBatchIds(7).empty());
+
   uint64_t empty_batch = 5;
   EXPECT_TRUE(sender.SubmitWriteBatchAsyncForRequest("remote.exec.r0", {}, /*req_id=*/8, &empty_batch).OK());
   EXPECT_EQ(empty_batch, 0u);
@@ -192,7 +176,8 @@ TEST_F(ExecutorConnectorFakeTest, SubmitToUnknownPeerFailsAndTracksNothing) {
   ASSERT_TRUE(sender.Initialize(ExecConfig("sender", 0, 22001)).OK());
   std::vector<uint8_t> src(16, 1);
   uint64_t batch = 9;
-  EXPECT_FALSE(sender.SubmitWriteAsyncForRequest("ghost.exec.r0", 0x1000, src.data(), src.size(), 1, &batch).OK());
+  std::vector<PdV2ConnectorInterface::KvWriteEntry> entries = {{0x1000, src.data(), src.size()}};
+  EXPECT_FALSE(sender.SubmitWriteBatchAsyncForRequest("ghost.exec.r0", entries, 1, &batch).OK());
   EXPECT_EQ(batch, 0u);
   EXPECT_TRUE(sender.GetInflightBatchIds(1).empty());
 }
@@ -204,7 +189,8 @@ TEST_F(ExecutorConnectorFakeTest, BarrierSurfaceBeforeInitialize) {
   EXPECT_FALSE(conn.PollBatchStatus(1, &c, &f).OK());
   uint64_t batch = 3;
   std::vector<uint8_t> src(8, 0);
-  EXPECT_FALSE(conn.SubmitWriteAsyncForRequest("x", 0, src.data(), src.size(), 1, &batch).OK());
+  std::vector<PdV2ConnectorInterface::KvWriteEntry> entries = {{0, src.data(), src.size()}};
+  EXPECT_FALSE(conn.SubmitWriteBatchAsyncForRequest("x", entries, 1, &batch).OK());
 }
 
 // ---- DeepSeek-V4 SWA / c128 / c4 / c4-indexer pool registration -----------

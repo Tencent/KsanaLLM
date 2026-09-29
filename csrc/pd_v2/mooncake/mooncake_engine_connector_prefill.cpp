@@ -88,23 +88,11 @@ void MooncakeEngineConnector::OnPrefillReq(const Notification& n) {
       stage_err = 1;  // deserialization failed
     } else if (!stage_payload.swa_kv_block_ids.empty() &&
                stage_payload.swa_kv_block_ids.size() != stage_payload.swa_block_idx_offsets.size()) {
-      // SWA 列表非空但 FA 索引缺失/长度不一致（对端版本过旧未携带 offsets，或 payload 异常）：
-      // dispatcher 无法安全配对（按索引找不到目标只能全部跳过 → Decode 滑窗读空 → 乱码）。
-      // 拒绝该 stage（走 kFailed 路径让 Decode 显式失败可重试），而不是带病下发。
       KLLM_LOG_ERROR << "OnPrefillReq: SWA ids/offsets size mismatch req=" << req.req_id
                      << " swa_kv_block_ids=" << stage_payload.swa_kv_block_ids.size()
-                     << " swa_block_idx_offsets=" << stage_payload.swa_block_idx_offsets.size()
-                     << " — payload from an incompatible Decode version or corrupted; rejecting stage";
+                     << " swa_block_idx_offsets=" << stage_payload.swa_block_idx_offsets.size();
       stage_err = 1;
     } else {
-      for (auto& t : req.decode_targets) {
-        t.kv_block_ids = stage_payload.kv_block_ids;
-        // DeepSeek-V4: SWA block ids are shared across all targets (identical
-        // logical ids per rank), same as kv_block_ids. Empty when no SWA.
-        t.swa_kv_block_ids = stage_payload.swa_kv_block_ids;
-        // 与 swa_kv_block_ids 一一对应的 FA 全局索引，dispatcher 据此按索引相等配对本地 SWA block。
-        t.swa_block_idx_offsets = stage_payload.swa_block_idx_offsets;
-      }
     }
   }
 
@@ -160,14 +148,15 @@ void MooncakeEngineConnector::OnPrefillReq(const Notification& n) {
   in.req_id = req.req_id;
   in.input_tokens = std::move(stage_payload.input_tokens);
   in.sampling_config_wire = static_cast<const void*>(&req.sampling_config);
-  in.decode_targets_wire = req.decode_targets.empty() ? nullptr : static_cast<const void*>(req.decode_targets.data());
-  in.num_decode_targets = static_cast<uint32_t>(req.decode_targets.size());
-  in.decode_attn_dp_group_id = req.decode_attn_dp_group_id;
-  // PD 链路关键点[3/4]: Prefill 收到 decode 发来的请求并派发给 hook (保留 INFO 便于阻塞定位)。
-  KLLM_LOG_DEBUG << "MooncakeEngineConnector::OnPrefillReq dispatching to hook: "
+  in.decode_topology_wire = static_cast<const void*>(&req.decode_topology);
+  in.kv_block_ids = std::move(stage_payload.kv_block_ids);
+  // DeepSeek-V4: SWA block ids to the hook alongside kv_block_ids (empty for
+  // non-v4 / non-SWA → hook skips SWA/compressor transfer).
+  in.swa_kv_block_ids = std::move(stage_payload.swa_kv_block_ids);
+  in.swa_block_idx_offsets = std::move(stage_payload.swa_block_idx_offsets);
+  KLLM_LOG_INFO << "MooncakeEngineConnector::OnPrefillReq dispatching to hook: "
                 << "req_id=" << req.req_id << " decode_addr=" << req.decode_engine_inference_addr
-                << " input_tokens=" << in.input_tokens.size() << " decode_targets=" << req.decode_targets.size()
-                << " decode_attn_dp_group_id=" << req.decode_attn_dp_group_id;
+                << " input_tokens=" << in.input_tokens.size() << " decode_stages=" << req.decode_topology.stages.size();
   cb(in, ctx);
 }
 

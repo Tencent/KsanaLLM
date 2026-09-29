@@ -48,6 +48,8 @@ PdV2PrefillEndpoint::PdV2PrefillEndpoint(Deps deps) : deps_(std::move(deps)) {
   PdV2PrefillCompletion::Deps completion_deps;
   completion_deps.connector = deps_.connector;
   completion_deps.snapshot_fn = deps_.snapshot_fn;
+  completion_deps.expected_local_barrier_reports = deps_.prefill_attn_tp == 0 ? 1 : deps_.prefill_attn_tp;
+  completion_deps.overall_timeout = deps_.overall_timeout;
   completion_ = std::make_shared<PdV2PrefillCompletion>(std::move(completion_deps));
 
   if (deps_.local_endpoint == nullptr) {
@@ -77,12 +79,7 @@ void PdV2PrefillEndpoint::OnIncoming(const IncomingPrefillRequest& req) {
     return;
   }
 
-  if (deps_.prefill_attn_tp > 0 && req.num_decode_targets > deps_.prefill_attn_tp) {
-    KLLM_LOG_ERROR << "PdV2PrefillEndpoint::OnIncoming: unsupported topology"
-                   << " req_id=" << req.req_id << " d_attn_tp=" << req.num_decode_targets
-                   << " > prefill_attn_tp=" << deps_.prefill_attn_tp
-                   << " (matrix §6 'p_attn_TP < d_attn_TP' TBD slice/replicate"
-                   << " row); rejecting with kFailed";
+  auto reject = [this, &req]() {
     PeerHealth health;
     if (deps_.snapshot_fn) {
       health = deps_.snapshot_fn();
@@ -91,6 +88,29 @@ void PdV2PrefillEndpoint::OnIncoming(const IncomingPrefillRequest& req) {
     }
     deps_.connector->SendPrefillComplete(req.decode_engine_inference_addr, req.req_id, PdCompleteStatus::kFailed,
                                          /*generated_tokens=*/{}, health, /*prefill_metrics=*/{});
+  };
+
+  const DecodeTopology* topo_wire = static_cast<const DecodeTopology*>(req.decode_topology_wire);
+  // Decode always sends at least one stage, so an empty topology means a
+  // mixed-version peer (pre-PP frame without decode_topology) or a malformed
+  // frame. Admitting it would prefill normally but write no KV, leaving Decode
+  // to attend over stale pool bytes.
+  if (topo_wire == nullptr || topo_wire->stages.empty()) {
+    KLLM_LOG_ERROR << "PdV2PrefillEndpoint::OnIncoming: empty decode topology"
+                   << " req_id=" << req.req_id << " peer=" << req.decode_engine_inference_addr
+                   << " (mixed-version Decode or malformed PrefillRequest); rejecting with kFailed";
+    reject();
+    return;
+  }
+
+  const uint32_t attn_tp = topo_wire->attn_tp_decode != 0 ? topo_wire->attn_tp_decode : 1;
+  if (deps_.prefill_attn_tp > 0 && attn_tp > deps_.prefill_attn_tp) {
+    KLLM_LOG_ERROR << "PdV2PrefillEndpoint::OnIncoming: unsupported topology"
+                   << " req_id=" << req.req_id << " d_attn_tp=" << attn_tp
+                   << " > prefill_attn_tp=" << deps_.prefill_attn_tp
+                   << " (matrix §6 'p_attn_TP < d_attn_TP' TBD slice/replicate"
+                   << " row); rejecting with kFailed";
+    reject();
     return;
   }
 
@@ -108,39 +128,22 @@ void PdV2PrefillEndpoint::OnIncoming(const IncomingPrefillRequest& req) {
   // 确认tokens已经全部返回后，调用回调函数
   request->waiter = std::make_shared<Waiter>(/*num_wait=*/1, completion_->MakeRequestFinishedCallback(req.req_id));
 
-  std::vector<DecodeTargetLite> targets_lite;
-  if (req.decode_targets_wire != nullptr && req.num_decode_targets > 0) {
-    const auto* targets_wire = static_cast<const DecodeTarget*>(req.decode_targets_wire);
-    targets_lite.reserve(req.num_decode_targets);
-    for (uint32_t i = 0; i < req.num_decode_targets; ++i) {
-      targets_lite.push_back(targets_wire[i].ToLite());
-    }
-  }
-
-  // ===== PD 接收后 (P接收后 / Prefill 收到 PrefillRequest 并解析出 decode targets) 详细日志 =====
+  // ===== PD 接收后 (P接收后 / Prefill 收到 PrefillRequest 并解析出 topology) 详细日志 =====
   KLLM_LOG_DEBUG << "[PD-DUMP][P接收后] req=" << req.req_id << " peer=" << peer_addr << " input_tokens("
-                 << Vector2Str(req.input_tokens) << ") num_decode_targets=" << req.num_decode_targets
-                 << " decode_attn_dp_group_id=" << req.decode_attn_dp_group_id
+                 << Vector2Str(req.input_tokens) << ") stages=" << topo_wire->stages.size()
+                 << " attn_dp_group_id=" << topo_wire->attn_dp_group_id << " kv_block_ids=" << req.kv_block_ids.size()
+                 << " swa_kv_block_ids=" << req.swa_kv_block_ids.size()
+                 << " swa_cached_block_count=" << topo_wire->swa_cached_block_count
                  << " max_new_tokens=" << wire_sc->max_new_tokens;
-  for (size_t i = 0; i < targets_lite.size(); ++i) {
-    const auto& t = targets_lite[i];
-    KLLM_LOG_DEBUG << "[PD-DUMP][P接收后] req=" << req.req_id << " target[" << i << "]"
-                   << " rank_in_group=" << t.decode_attn_tp_rank_in_group << " | FA kv_block_ids("
-                   << Vector2Str(t.kv_block_ids) << ") cached_block_count=" << t.cached_block_count
-                   << " decode_prefix_cache_offset=" << t.decode_prefix_cache_offset
-                   << " kv_pool_base_va=" << Hex(t.kv_pool_base_va) << " | SWA swa_kv_block_ids("
-                   << Vector2Str(t.swa_kv_block_ids) << ") swa_cached_block_count=" << t.swa_cached_block_count
-                   << " swa_kv_pool_base_va=" << Hex(t.swa_kv_pool_base_va)
-                   << " | STATE slot_id=" << t.decode_compressor_slot_id << " c128_base=" << Hex(t.c128_state_base_va)
-                   << " c128_stride=" << t.c128_slot_stride_bytes << " c4_base=" << Hex(t.c4_state_base_va)
-                   << " c4_stride=" << t.c4_slot_stride_bytes << " c4i_base=" << Hex(t.c4_indexer_state_base_va)
-                   << " c4i_stride=" << t.c4_indexer_slot_stride_bytes;
-  }
 
   request->is_pd_v2_prefill = true;
-  request->pd_v2_decode_targets = std::move(targets_lite);
-  request->pd_v2_decode_peer_addr = peer_addr;
-  request->pd_v2_decode_attn_dp_group_id = req.decode_attn_dp_group_id;
+  request->pd_v2_decode_topology = topo_wire->ToLite();
+  request->pd_v2_decode_topology.kv_block_ids = req.kv_block_ids;
+  // DeepSeek-V4 SWA block ids ride IncomingPrefillRequest (off the wire
+  // DecodeTopology, which carries only per-rank state_targets + the shared
+  // swa_cached_block_count). Fold onto the topology-lite for the dispatcher.
+  request->pd_v2_decode_topology.swa_kv_block_ids = req.swa_kv_block_ids;
+  request->pd_v2_decode_topology.swa_block_idx_offsets = req.swa_block_idx_offsets;
 
   if (deps_.connector != nullptr) {
     auto* connector_raw = deps_.connector.get();
@@ -150,7 +153,8 @@ void PdV2PrefillEndpoint::OnIncoming(const IncomingPrefillRequest& req) {
 
   // 在alive map 中绑定 Request 和 调用回调函数，回调函数会先查询请求是否活着然后
   // 调用回调
-  completion_->Admit(req.req_id, request, peer_addr, req.num_decode_targets);
+  const uint32_t pp_ws = deps_.prefill_pp_world_size == 0 ? 1 : deps_.prefill_pp_world_size;
+  completion_->Admit(req.req_id, request, peer_addr, pp_ws, attn_tp);
 
   Status submit_status = deps_.local_endpoint->SubmitAsync(request);
   if (!submit_status.OK()) {
@@ -168,6 +172,10 @@ void PdV2PrefillEndpoint::OnIncoming(const IncomingPrefillRequest& req) {
 }
 
 void PdV2PrefillEndpoint::OnBarrierDone(int64_t req_id, uint8_t status) { completion_->OnBarrierDone(req_id, status); }
+
+void PdV2PrefillEndpoint::OnWorkerKvDone(uint64_t req_id, uint32_t node_rank, uint8_t status) {
+  completion_->OnWorkerKvDone(req_id, node_rank, status);
+}
 
 size_t PdV2PrefillEndpoint::NumIncomingAdmittedForTest() const { return completion_->NumAdmittedForTest(); }
 

@@ -323,26 +323,31 @@ Status MooncakeEngineConnector::GetKvBufferVa(int rank, uint64_t* out_kv_pool_ba
                   "call SetIpcFuncWrapper at boot");
   }
   uint64_t base_va = 0, total = 0, block_size = 0, num_blocks = 0, num_layers = 0;
+  // Per-layer offset table (main KV only). Empty when the executor's cache layout
+  // has no table to publish, i.e. a uniform-per-layer model — not an error here.
+  std::vector<uint64_t> layer_offsets;
   // First-attempt may race with executor RegisterKvPool during boot
   // (engine handles its first decode request before the executor has
   // finished registering the contiguous KV pool). Retry once with a
   // short backoff before failing the request — under steady state both
   // calls hit the cache and never enter this path.
   Status s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(rank, /*pool_type=*/0, &base_va, &total, &block_size, &num_blocks,
-                                                    &num_layers);
+                                                    &num_layers, &layer_offsets);
   if (!s.OK()) {
     KLLM_LOG_WARNING << "GetKvBufferVa first attempt failed for rank=" << rank << ": " << s.GetMessage()
                      << "; retrying in 50ms";
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    layer_offsets.clear();
     s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(rank, /*pool_type=*/0, &base_va, &total, &block_size, &num_blocks,
-                                               &num_layers);
+                                               &num_layers, &layer_offsets);
     if (!s.OK()) {
       return s;
     }
   }
   {
     std::lock_guard<std::mutex> lk(kv_va_cache_mu_);
-    rank_kv_va_cache_[rank] = {base_va, total};
+    rank_kv_va_cache_[rank] = {base_va,    total,      /*slot_stride_bytes=*/0, block_size,
+                               num_blocks, num_layers, std::move(layer_offsets)};
   }
   *out_kv_pool_base_va = base_va;
   *out_total_bytes = total;
@@ -350,6 +355,86 @@ Status MooncakeEngineConnector::GetKvBufferVa(int rank, uint64_t* out_kv_pool_ba
                  << std::dec << " total=" << total << " block_size=" << block_size << " num_blocks=" << num_blocks
                  << " num_layers=" << num_layers;
   return Status();
+}
+
+bool MooncakeEngineConnector::GetLocalKvPoolShape(uint64_t* out_kv_pool_base_va, uint64_t* out_total_bytes,
+                                                  size_t* out_block_size, size_t* out_num_blocks,
+                                                  size_t* out_num_layers) const {
+  // Served from the rank-0 entry of the same cache GetKvBufferVa fills. The
+  // shape (block_size / num_blocks / num_layers) is identical across attn-TP
+  // ranks of one node — they are all carved from the same block-manager
+  // config — so rank 0 is representative.
+  //
+  // Callers on the Decode boot path always query every rank's base VA before
+  // asking for the shape, so the cache is warm. If it isn't, or the cached shape
+  // is unusable, drop the entry and re-run the IPC rather than reporting a zero
+  // stride: see the header comment for why a zero block_size is worse than a
+  // hard failure. The entry must be dropped first — GetKvBufferVa returns a
+  // cache hit without re-querying.
+  auto read_cached = [&](bool* found) -> KvVaCacheEntry {
+    std::lock_guard<std::mutex> lk(kv_va_cache_mu_);
+    auto it = rank_kv_va_cache_.find(0);
+    *found = it != rank_kv_va_cache_.end();
+    return *found ? it->second : KvVaCacheEntry{};
+  };
+  bool found = false;
+  KvVaCacheEntry e = read_cached(&found);
+  const char* source = "cache";
+  if (!found || e.block_size == 0 || e.num_layers == 0) {
+    auto* self = const_cast<MooncakeEngineConnector*>(this);
+    if (found) {
+      std::lock_guard<std::mutex> lk(kv_va_cache_mu_);
+      self->rank_kv_va_cache_.erase(0);
+    }
+    source = "ipc";
+    uint64_t base = 0, total = 0;
+    Status s = self->GetKvBufferVa(/*rank=*/0, &base, &total);
+    if (!s.OK()) {
+      KLLM_LOG_ERROR << "MooncakeEngineConnector::GetLocalKvPoolShape: KV pool query via IPC failed for rank 0: "
+                     << s.GetMessage();
+      return false;
+    }
+    e = read_cached(&found);
+    if (!found) return false;
+  }
+  if (e.block_size == 0 || e.num_layers == 0) {
+    KLLM_LOG_ERROR << "MooncakeEngineConnector::GetLocalKvPoolShape: executor reported an unusable KV pool shape "
+                      "(source="
+                   << source << " base_va=0x" << std::hex << e.kv_pool_base_va << std::dec
+                   << " block_size=" << e.block_size << " num_blocks=" << e.num_blocks << " num_layers=" << e.num_layers
+                   << ") — Decode topology would advertise a zero per-block stride";
+    return false;
+  }
+  if (out_kv_pool_base_va) *out_kv_pool_base_va = e.kv_pool_base_va;
+  if (out_total_bytes) *out_total_bytes = e.total_bytes;
+  if (out_block_size) *out_block_size = static_cast<size_t>(e.block_size);
+  if (out_num_blocks) *out_num_blocks = static_cast<size_t>(e.num_blocks);
+  if (out_num_layers) *out_num_layers = static_cast<size_t>(e.num_layers);
+  return true;
+}
+
+bool MooncakeEngineConnector::GetLocalKvLayerOffsets(std::vector<uint64_t>* out) const {
+  // Same rank-0 cache entry as GetLocalKvPoolShape: the block layout (and hence
+  // the table) is identical across attn-TP ranks of one node. Callers reach here
+  // right after GetLocalKvPoolShape on the Decode boot path, so the cache is warm;
+  // an absent entry means the executor was never queried and there is nothing to
+  // report — return false and let the caller fall back to the uniform stride.
+  std::lock_guard<std::mutex> lk(kv_va_cache_mu_);
+  auto it = rank_kv_va_cache_.find(0);
+  if (it == rank_kv_va_cache_.end() || it->second.layer_offsets.empty()) return false;
+  const auto& tbl = it->second.layer_offsets;
+  // Fail closed rather than hand back a table that does not describe this pool:
+  // a wrong table misaddresses every layer of every block, silently.
+  if (tbl.size() != static_cast<size_t>(it->second.num_layers) + 1 || tbl.front() != 0 ||
+      tbl.back() != it->second.block_size) {
+    KLLM_LOG_ERROR << "MooncakeEngineConnector::GetLocalKvLayerOffsets: executor published a table inconsistent with "
+                      "the pool shape (entries="
+                   << tbl.size() << " num_layers=" << it->second.num_layers << " front=" << tbl.front()
+                   << " back=" << tbl.back() << " block_size=" << it->second.block_size << ") — ignoring the table";
+    return false;
+  }
+  if (out) *out = tbl;
+  return true;
 }
 
 Status MooncakeEngineConnector::GetSwaBufferVa(int rank, uint64_t* out_swa_pool_base_va, uint64_t* out_total_bytes) {
@@ -507,11 +592,57 @@ Status MooncakeEngineConnector::ReserveCompressorSlot(int rank, uint64_t req_id,
   if (ipc_func_wrapper_ == nullptr) {
     return Status(RET_INVALID_ARGUMENT, "ReserveCompressorSlot: IpcFuncWrapper not bound");
   }
-  int64_t slot = -1;
-  Status s = ipc_func_wrapper_->PdV2ReserveCompressorSlot(rank, req_id, &slot);
-  if (!s.OK()) return s;
-  if (out_decode_slot_id) *out_decode_slot_id = static_cast<int>(slot);
-  return Status();
+
+  // Bounded retry on reserve failure. Two different causes share this one error, and the
+  // retry only helps with the first.
+  //
+  // 1. A transient disagreement between the scheduler's in-flight set and the executor's
+  //    free-list. The two move at different times: the scheduler drops a request as soon as
+  //    it stops it (kRequestExited, or InferRequest destruction), while the executor's
+  //    CompressorSlotResource::Free only runs when the matching ScheduleOutput reaches the
+  //    preprocess thread one dispatch round later. When several requests finish at once, a
+  //    newly admitted request can win that race and find the pool still full. Retrying rides
+  //    out that lag instead of failing the request outright.
+  // 2. Genuine oversubscription. The scheduler's admission cap (GlobalCacheQueryHook's
+  //    max_inflight_reqs_ = 2 * max_batch_size) is sized for the KV block pool and is NOT
+  //    clamped to this pool's size, so with a slot pool of max_batch_size * max_pp_batch_num
+  //    (CompressorSlotResource::Init) the in-flight set can legitimately exceed the slot
+  //    pool when max_pp_batch_num == 1. Retrying cannot conjure a slot in that case; the
+  //    spin below just delays the inevitable error. Aligning the two capacities is tracked
+  //    as a separate, non-PP change against master — see 1-change-plan.md section G.
+  //
+  // Either way the failure is loud: after kReserveMaxAttempts the error is returned and the
+  // request fails explicitly. Each attempt is a synchronous IPC round-trip and this runs on
+  // the PD submit worker, which is allowed to block.
+  //
+  // Retrying unconditionally is safe: the sole caller reserves only under `any_compressor`
+  // (BuildPrefillRequest, derived from the gathered stage topology), so the "no
+  // compressor_slot resource registered" variant of the same error cannot normally reach
+  // here. If it somehow does, the cost is the bounded spin below before the error surfaces.
+  static constexpr int kReserveMaxAttempts = 8;
+  static constexpr int kReserveRetryDelayMs = 20;
+
+  Status s;
+  for (int attempt = 1; attempt <= kReserveMaxAttempts; ++attempt) {
+    int64_t slot = -1;
+    s = ipc_func_wrapper_->PdV2ReserveCompressorSlot(rank, req_id, &slot);
+    if (s.OK()) {
+      if (attempt > 1) {
+        KLLM_LOG_INFO << "ReserveCompressorSlot: req " << req_id << " rank " << rank << " succeeded on attempt "
+                      << attempt << "/" << kReserveMaxAttempts << " after waiting out the executor-side free lag.";
+      }
+      if (out_decode_slot_id) *out_decode_slot_id = static_cast<int>(slot);
+      return Status();
+    }
+    if (attempt < kReserveMaxAttempts) {
+      KLLM_LOG_WARNING << "ReserveCompressorSlot: req " << req_id << " rank " << rank << " attempt " << attempt << "/"
+                       << kReserveMaxAttempts << " failed (" << s.GetMessage()
+                       << "); the executor has probably not freed the slots of just-finished requests yet, retrying in "
+                       << kReserveRetryDelayMs << "ms";
+      std::this_thread::sleep_for(std::chrono::milliseconds(kReserveRetryDelayMs));
+    }
+  }
+  return s;
 }
 
 Status MooncakeEngineConnector::ReleaseCompressorSlot(int rank, uint64_t req_id) {

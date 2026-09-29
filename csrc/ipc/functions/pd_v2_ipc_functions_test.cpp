@@ -10,12 +10,14 @@
 
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "cache_manager/block_allocator/block_allocator_interface.h"
 #include "cache_manager/block_allocator/block_allocator_manager.h"
+#include "cache_manager/cache_layout/base_cache_layout.h"
 #include "configure/environment.h"
 #include "ipc/functions/create_block_manager.h"
 #include "ipc/functions/get_kv_pool_base_va.h"
@@ -97,8 +99,8 @@ class FakePdV2Connector : public pd_v2::PdV2ConnectorInterface {
   Status GetKvBufferVa(int, uint64_t*, uint64_t*) override { return Status(); }
   bool CanAccept(uint64_t, uint32_t) override { return true; }
   Status SubmitPrefillRequest(uint64_t, const std::vector<int>&, const std::vector<int>&,
-                              const pd_v2::SamplingConfigWire&, uint32_t, uint32_t, uint32_t,
-                              pd_v2::PdRequestCompleteCb, void*, const pd_v2::PdV2SwaC128Submit&) override {
+                              const pd_v2::SamplingConfigWire&, const pd_v2::DecodeTopologyLite&,
+                              pd_v2::PdRequestCompleteCb, void*) override {
     return Status();
   }
   Status Release(uint64_t) override { return Status(); }
@@ -108,11 +110,42 @@ class FakePdV2Connector : public pd_v2::PdV2ConnectorInterface {
     return Status();
   }
 
+  Status RegisterKvLayerOffsets(const std::vector<uint64_t>& layer_offsets) override {
+    ++register_layer_offsets_calls;
+    last_layer_offsets = layer_offsets;
+    return register_layer_offsets_status;
+  }
+
   int register_calls = 0;
   void* last_base = nullptr;
   size_t last_total_bytes = 0;
   size_t last_num_layers = 0;
   Status register_status = Status();
+
+  int register_layer_offsets_calls = 0;
+  std::vector<uint64_t> last_layer_offsets;
+  Status register_layer_offsets_status = Status();
+};
+
+// A block layout that publishes whatever offset table the test hands it, or throws
+// like a layout queried before Initialize would.
+class FakeBlockCacheLayout : public BaseBlockCacheLayout {
+ public:
+  std::vector<uint64_t> GetLayerBaseOffsets() override {
+    if (throws_) {
+      throw std::runtime_error("layout not initialized");
+    }
+    return offsets_;
+  }
+  std::vector<uint64_t> offsets_;
+  bool throws_ = false;
+};
+
+class FakeModelCacheLayout : public BaseModelCacheLayout {
+ public:
+  void Register(const std::string& block_cache_type, std::shared_ptr<BaseBlockCacheLayout> layout) {
+    RegisterBlockCacheLayout(block_cache_type, std::move(layout));
+  }
 };
 
 }  // namespace
@@ -313,6 +346,132 @@ TEST_F(CreateBlockManagerCallableTest, ConnectorRegisterKvPoolFailureSwallowed) 
   EXPECT_EQ(conn->register_calls, 1);
 }
 
+// ================= CreateBlockManagerCallable per-layer KV offset table =================
+
+// The table published here is what peer Prefill uses to address individual layers of a
+// block. Every skip branch below must leave the connector without a table (peers then
+// fall back to the uniform stride) instead of handing over one that disagrees with the
+// pool that was just registered.
+class CreateBlockManagerLayerOffsetsTest : public ::testing::Test {
+ protected:
+  static constexpr size_t kNumLayers = 4;
+  static constexpr size_t kBlockSize = 1024;
+  static constexpr size_t kNumBlocks = 8;
+
+  void SetUp() override {
+    dev_->base_ = &pool_byte_;
+    group_->dev_ = dev_;
+    group_->cfg_.device_block_num = kNumBlocks;
+    group_->cfg_.block_size = kBlockSize;
+    mgr_->group_ = group_;
+
+    env_->SetBaseModelConfig(std::make_shared<BaseModelConfig>());
+    PipelineConfig pipeline_config;
+    pipeline_config.lower_layer_idx = 0;
+    pipeline_config.upper_layer_idx = static_cast<int16_t>(kNumLayers - 1);
+    env_->SetPipelineConfig(pipeline_config);
+
+    callable_.SetBlockAllocatorManager(mgr_);
+    callable_.SetPdV2Connector(conn_, env_, 0, 0);
+  }
+
+  void BindLayout(const std::string& block_cache_type, std::shared_ptr<BaseBlockCacheLayout> layout) {
+    auto model_layout = std::make_shared<FakeModelCacheLayout>();
+    model_layout->Register(block_cache_type, std::move(layout));
+    callable_.SetBlockCacheLayout(model_layout);
+  }
+
+  // Bind a "kv-cache" layout publishing `offsets`, then run the callable.
+  void BindKvCacheOffsetsAndCall(std::vector<uint64_t> offsets) {
+    auto layout = std::make_shared<FakeBlockCacheLayout>();
+    layout->offsets_ = std::move(offsets);
+    BindLayout("kv-cache", layout);
+    Call();
+  }
+
+  void Call() {
+    CreateBlockManagerResponse rsp;
+    ASSERT_TRUE(callable_.Call(&req_, &rsp, nullptr).OK());
+  }
+
+  CreateBlockManagerCallable callable_;
+  CreateBlockManagerRequest req_;
+  std::shared_ptr<FakeBlockAllocator> dev_ = std::make_shared<FakeBlockAllocator>();
+  std::shared_ptr<FakeBlockAllocatorGroup> group_ = std::make_shared<FakeBlockAllocatorGroup>();
+  std::shared_ptr<FakeBlockAllocatorManager> mgr_ = std::make_shared<FakeBlockAllocatorManager>();
+  std::shared_ptr<FakePdV2Connector> conn_ = std::make_shared<FakePdV2Connector>();
+  std::shared_ptr<Environment> env_ = std::make_shared<Environment>();
+  int pool_byte_ = 0;
+};
+
+TEST_F(CreateBlockManagerLayerOffsetsTest, PublishesNonUniformTableMatchingPool) {
+  const std::vector<uint64_t> offsets = {0, 100, 356, 500, kBlockSize};
+  BindKvCacheOffsetsAndCall(offsets);
+
+  ASSERT_EQ(conn_->register_calls, 1);
+  EXPECT_EQ(conn_->last_num_layers, kNumLayers);
+  EXPECT_EQ(conn_->register_layer_offsets_calls, 1);
+  EXPECT_EQ(conn_->last_layer_offsets, offsets);
+}
+
+TEST_F(CreateBlockManagerLayerOffsetsTest, NoLayoutBoundSkipsTable) {
+  Call();  // SetBlockCacheLayout never called
+  EXPECT_EQ(conn_->register_calls, 1);
+  EXPECT_EQ(conn_->register_layer_offsets_calls, 0);
+}
+
+TEST_F(CreateBlockManagerLayerOffsetsTest, MissingKvCacheTypeSkipsTable) {
+  auto layout = std::make_shared<FakeBlockCacheLayout>();
+  layout->offsets_ = {0, 256, 512, 768, kBlockSize};
+  BindLayout("swa-cache", layout);  // "kv-cache" absent -> GetBlockCacheLayout would throw
+  Call();
+  EXPECT_EQ(conn_->register_layer_offsets_calls, 0);
+}
+
+TEST_F(CreateBlockManagerLayerOffsetsTest, LayoutThrowSkipsTable) {
+  auto layout = std::make_shared<FakeBlockCacheLayout>();
+  layout->throws_ = true;
+  BindLayout("kv-cache", layout);
+  Call();  // must not propagate the exception out of Call
+  EXPECT_EQ(conn_->register_calls, 1);
+  EXPECT_EQ(conn_->register_layer_offsets_calls, 0);
+}
+
+// Uniform models publish no table; the scalar stride is exact there.
+TEST_F(CreateBlockManagerLayerOffsetsTest, EmptyTableSkipsTable) {
+  BindKvCacheOffsetsAndCall({});
+  EXPECT_EQ(conn_->register_layer_offsets_calls, 0);
+}
+
+TEST_F(CreateBlockManagerLayerOffsetsTest, TableSizeMismatchSkipsTable) {
+  BindKvCacheOffsetsAndCall({0, 512, kBlockSize});  // 2 layers, pool registered 4
+  EXPECT_EQ(conn_->register_layer_offsets_calls, 0);
+}
+
+TEST_F(CreateBlockManagerLayerOffsetsTest, TableFrontNotZeroSkipsTable) {
+  BindKvCacheOffsetsAndCall({8, 100, 356, 500, kBlockSize});
+  EXPECT_EQ(conn_->register_layer_offsets_calls, 0);
+}
+
+TEST_F(CreateBlockManagerLayerOffsetsTest, TableBackNotBlockSizeSkipsTable) {
+  BindKvCacheOffsetsAndCall({0, 100, 356, 500, kBlockSize / 2});
+  EXPECT_EQ(conn_->register_layer_offsets_calls, 0);
+}
+
+TEST_F(CreateBlockManagerLayerOffsetsTest, RegisterTableFailureSwallowed) {
+  conn_->register_layer_offsets_status = Status(RET_RUNTIME_FAILED, "register table failed");
+  BindKvCacheOffsetsAndCall({0, 100, 356, 500, kBlockSize});  // Call() asserts OK
+  EXPECT_EQ(conn_->register_layer_offsets_calls, 1);
+}
+
+// No pool means no shape to validate the table against, so it must not be published.
+TEST_F(CreateBlockManagerLayerOffsetsTest, KvPoolRegistrationFailureSkipsTable) {
+  conn_->register_status = Status(RET_RUNTIME_FAILED, "register failed");
+  BindKvCacheOffsetsAndCall({0, 100, 356, 500, kBlockSize});
+  EXPECT_EQ(conn_->register_calls, 1);
+  EXPECT_EQ(conn_->register_layer_offsets_calls, 0);
+}
+
 TEST(CreateBlockManagerCallbackTest, OkResponseNoError) {
   CreateBlockManagerCallback cb;
   CreateBlockManagerResponse rsp;  // default OK
@@ -398,15 +557,16 @@ TEST(GetKvPoolBaseVaCallableTest, NoQueryFnReturnsUnregistered) {
 
 TEST(GetKvPoolBaseVaCallableTest, QueryFnPopulatesFields) {
   GetKvPoolBaseVaCallable callable;
-  callable.SetQueryFn(
-      [](uint32_t /*pool_type*/, uint64_t* base, uint64_t* total, uint64_t* bs, uint64_t* nb, uint64_t* nl) {
-        *base = 0x1000;
-        *total = 8192;
-        *bs = 512;
-        *nb = 16;
-        *nl = 60;
-        return true;
-      });
+  callable.SetQueryFn([](uint32_t /*pool_type*/, uint64_t* base, uint64_t* total, uint64_t* bs, uint64_t* nb,
+                         uint64_t* nl, std::vector<uint64_t>* offsets) {
+    *base = 0x1000;
+    *total = 8192;
+    *bs = 512;
+    *nb = 16;
+    *nl = 60;
+    if (offsets) *offsets = {0, 128, 512};
+    return true;
+  });
   GetKvPoolBaseVaRequest req;
   GetKvPoolBaseVaResponse rsp;
   EXPECT_TRUE(callable.Call(&req, &rsp, nullptr).OK());
@@ -414,6 +574,47 @@ TEST(GetKvPoolBaseVaCallableTest, QueryFnPopulatesFields) {
   EXPECT_EQ(rsp.kv_pool_base_va, 0x1000u);
   EXPECT_EQ(rsp.total_bytes, 8192u);
   EXPECT_EQ(rsp.num_layers, 60u);
+  EXPECT_EQ(rsp.layer_offsets, std::vector<uint64_t>({0, 128, 512}));
+}
+
+// The per-layer offset table must survive the POD wire round-trip; the engine
+// falls back to the uniform stride when it arrives empty, so a serde bug would
+// silently downgrade a non-uniform model instead of failing.
+TEST(GetKvPoolBaseVaSerdeTest, ResponseLayerOffsetsRoundTrip) {
+  std::vector<uint8_t> buf(4096, 0);
+  GetKvPoolBaseVaResponse rsp;
+  rsp.registered = true;
+  rsp.kv_pool_base_va = 0xdead0000;
+  rsp.total_bytes = 1 << 20;
+  rsp.block_size = 422400;
+  rsp.num_blocks = 32;
+  rsp.num_layers = 22;
+  rsp.layer_offsets = {0, 0, 41216, 42240, 83456, 422400};
+
+  size_t bytes = 0;
+  ASSERT_TRUE(rsp.Serialize(buf.data(), &bytes).OK());
+
+  GetKvPoolBaseVaResponse restored;
+  ASSERT_TRUE(restored.Deserialize(buf.data()).OK());
+  EXPECT_EQ(restored.block_size, rsp.block_size);
+  EXPECT_EQ(restored.num_layers, rsp.num_layers);
+  EXPECT_EQ(restored.layer_offsets, rsp.layer_offsets);
+}
+
+TEST(GetKvPoolBaseVaSerdeTest, ResponseEmptyLayerOffsetsRoundTrip) {
+  std::vector<uint8_t> buf(1024, 0);
+  GetKvPoolBaseVaResponse rsp;
+  rsp.registered = true;
+  rsp.block_size = 4096;
+  rsp.num_layers = 4;
+
+  size_t bytes = 0;
+  ASSERT_TRUE(rsp.Serialize(buf.data(), &bytes).OK());
+
+  GetKvPoolBaseVaResponse restored;
+  restored.layer_offsets = {1, 2, 3};  // must be cleared by Deserialize
+  ASSERT_TRUE(restored.Deserialize(buf.data()).OK());
+  EXPECT_TRUE(restored.layer_offsets.empty());
 }
 
 // ================= PdV2BarrierDone =================

@@ -28,7 +28,10 @@
 #ifdef ENABLE_MULTICAST
 #  include "ipc/functions/init_multicast_communication.h"
 #endif
+#include "ipc/functions/create_block_manager.h"
+#include "ipc/functions/get_kv_pool_base_va.h"
 #include "ipc/functions/pd_v2_compressor_slot.h"
+#include "ipc/functions/reset_pipeline_config.h"
 #include "ipc/ipc_func_wrapper.h"
 #include "profiler/timer.h"
 #include "runtime/infer_request.h"
@@ -66,6 +69,44 @@ class IpcFuncWrapperCommunicationTest : public ::testing::Test {
 #endif
 };
 
+// executor 只 attach 共享内存不创建，且 engine 初始化通道时会清空 meta：子进程抢先构造会
+// attach 失败或丢掉已写入的 AddExecutor 包，父进程随即永久卡在 WaitAllExecutorsReady。
+// 父进程构造完 engine 后 Signal，子进程 Wait 通过后再构造 executor。
+class EngineReadyGate {
+ public:
+  EngineReadyGate() {
+    if (pipe(fds_) != 0) {
+      fds_[0] = fds_[1] = -1;
+    }
+  }
+
+  // Child side, before constructing the executor wrapper.
+  bool Wait() {
+    close(fds_[1]);
+    char ready = 0;
+    const bool ok = read(fds_[0], &ready, sizeof(ready)) == sizeof(ready);
+    close(fds_[0]);
+    return ok;
+  }
+
+  // Parent side, after constructing the engine wrapper. One byte per child.
+  void Signal(size_t child_num) {
+    close(fds_[0]);
+    const char ready = 1;
+    for (size_t i = 0; i < child_num; ++i) {
+      if (write(fds_[1], &ready, sizeof(ready)) != sizeof(ready)) {
+        break;
+      }
+    }
+    close(fds_[1]);
+  }
+
+  bool Valid() const { return fds_[0] >= 0; }
+
+ private:
+  int fds_[2];
+};
+
 // ============================================================================
 // pd_v2 (DeepSeek-V4) compressor-slot IPC round-trip tests (fork-based)
 // ============================================================================
@@ -81,8 +122,13 @@ class IpcFuncWrapperCommunicationTest : public ::testing::Test {
 // asserts the executor's reply round-trips (slot id + ok flag).
 TEST(IpcFuncWrapperPdV2CompressorSlotTest, ReserveAndReleaseRoundTripOverIpc) {
   const size_t executor_num = 1;
+  EngineReadyGate gate;
+  ASSERT_TRUE(gate.Valid());
 
   auto ExecutorFunc = [&](const int executor_id) {
+    if (!gate.Wait()) {
+      std::exit(3);
+    }
     auto executor_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, false, executor_id);
     // Answerer: reserve (op=0) returns slot 5; release (op=1) ok.
     executor_wrapper->SetPdV2CompressorSlotFn([](uint32_t op, uint64_t /*req_id*/, int64_t* out_slot) -> bool {
@@ -102,6 +148,7 @@ TEST(IpcFuncWrapperPdV2CompressorSlotTest, ReserveAndReleaseRoundTripOverIpc) {
 
   auto EngineFunc = [&]() {
     auto engine_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, true, -1);
+    gate.Signal(executor_num);
     std::vector<int64_t> executor_pids;
     engine_wrapper->WaitAllExecutorsReady(executor_pids);
     EXPECT_EQ(executor_pids.size(), executor_num);
@@ -146,8 +193,13 @@ TEST(IpcFuncWrapperPdV2CompressorSlotTest, ReserveAndReleaseRoundTripOverIpc) {
 // the "executor not booted with CompressorSlotResource" degradation path.
 TEST(IpcFuncWrapperPdV2CompressorSlotTest, ReserveWithoutAnswererReturnsFailure) {
   const size_t executor_num = 1;
+  EngineReadyGate gate;
+  ASSERT_TRUE(gate.Valid());
 
   auto ExecutorFunc = [&](const int executor_id) {
+    if (!gate.Wait()) {
+      std::exit(3);
+    }
     // NOTE: no SetPdV2CompressorSlotFn — the callable stays unbound, so the
     // executor replies ok=false / slot=-1.
     auto executor_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, false, executor_id);
@@ -158,6 +210,7 @@ TEST(IpcFuncWrapperPdV2CompressorSlotTest, ReserveWithoutAnswererReturnsFailure)
 
   auto EngineFunc = [&]() {
     auto engine_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, true, -1);
+    gate.Signal(executor_num);
     std::vector<int64_t> executor_pids;
     engine_wrapper->WaitAllExecutorsReady(executor_pids);
     EXPECT_EQ(executor_pids.size(), executor_num);
@@ -695,6 +748,193 @@ TEST(IpcFuncWrapperGlobalCacheWiringTest, PutDoneForwarderIsSetOnCallable) {
   EXPECT_EQ(seen_req, 22);
   EXPECT_EQ(seen_fa, 4);
   EXPECT_EQ(seen_swa, 2);
+
+  engine.GetIpcFuncProxy()->Destroy();
+  engine.GetIpcFuncProxy()->UnlinkIpcResource();
+}
+
+// ============================================================================
+// pd_v2 KV-pool query: per-layer offset table over IPC
+// ============================================================================
+
+// The 7-arg PdV2GetKvPoolBaseVa overload carries the main-KV per-layer offset
+// table from the executor to the engine. That table is what lets a peer node
+// address a non-uniform DeepSeek-V4 block: with an empty/dropped table the
+// reader falls back to a uniform block_size/num_layers stride and every layer
+// past the first lands at the wrong offset. So the table must survive the
+// serialize → IPC → deserialize hop byte-for-byte, not merely arrive non-empty.
+TEST(IpcFuncWrapperPdV2KvPoolTest, GetKvPoolBaseVaCarriesLayerOffsetsOverIpc) {
+  constexpr size_t kExecutorNum = 1;
+  // Deliberately non-uniform: a uniform-stride fallback cannot reproduce it.
+  const std::vector<uint64_t> kLayerOffsets = {0, 300, 700, 900, 1024};
+
+  PrepareUniqueIpcShmName("kvpool");
+  EngineReadyGate gate;
+  ASSERT_TRUE(gate.Valid());
+  pid_t pid = fork();
+  ASSERT_NE(pid, -1);
+
+  if (pid == 0) {
+    try {
+      if (!gate.Wait()) {
+        _exit(3);
+      }
+      IpcFuncWrapper executor(kExecutorNum, /*is_engine=*/false, /*executor_id=*/0, /*initialize_device=*/false);
+      executor.SetPdV2KvPoolQueryFn([kLayerOffsets](uint32_t pool_type, uint64_t* base, uint64_t* total, uint64_t* bs,
+                                                    uint64_t* nb, uint64_t* nl,
+                                                    std::vector<uint64_t>* layer_offsets) -> bool {
+        if (pool_type == 0) {  // main KV: publishes the offset table
+          if (base) *base = 0x0A000000ULL;
+          if (total) *total = 1ULL << 20;
+          if (bs) *bs = 1024;
+          if (nb) *nb = 16;
+          if (nl) *nl = 4;
+          if (layer_offsets) *layer_offsets = kLayerOffsets;
+          return true;
+        }
+        if (pool_type == 1) {  // SWA: registered, but no table (normal)
+          if (base) *base = 0x5A000000ULL;
+          if (total) *total = 1ULL << 18;
+          if (bs) *bs = 512;
+          if (nb) *nb = 8;
+          return true;
+        }
+        return false;  // pool 2 (c128 state) not registered on this executor
+      });
+      if (!executor.AddExecutor().OK()) {
+        DestroyIpcAndExit(executor, 1);
+      }
+      std::this_thread::sleep_for(std::chrono::seconds(5));
+      DestroyIpcAndExit(executor, 0);
+    } catch (...) {
+      _exit(2);
+    }
+  }
+
+  IpcFuncWrapper engine(kExecutorNum, /*is_engine=*/true, /*executor_id=*/-1, /*initialize_device=*/false);
+  gate.Signal(kExecutorNum);
+  std::vector<int64_t> executor_pids;
+  engine.WaitAllExecutorsReady(executor_pids);
+  ASSERT_EQ(executor_pids.size(), kExecutorNum);
+
+  // Main KV through the 7-arg overload: shape + the exact offset table.
+  {
+    uint64_t base = 0, total = 0, bs = 0, nb = 0, nl = 0;
+    std::vector<uint64_t> layer_offsets;
+    Status s = engine.PdV2GetKvPoolBaseVa(/*rank=*/0, /*pool_type=*/0, &base, &total, &bs, &nb, &nl, &layer_offsets);
+    EXPECT_TRUE(s.OK()) << s.GetMessage();
+    EXPECT_EQ(base, 0x0A000000ULL);
+    EXPECT_EQ(total, 1ULL << 20);
+    EXPECT_EQ(bs, 1024u);
+    EXPECT_EQ(nb, 16u);
+    EXPECT_EQ(nl, 4u);
+    EXPECT_EQ(layer_offsets, kLayerOffsets);
+  }
+
+  // SWA through the same overload: registered, table legitimately empty. The
+  // caller must be able to tell this apart from a failure.
+  {
+    uint64_t base = 0, bs = 0;
+    std::vector<uint64_t> layer_offsets = {9, 9, 9};  // must be overwritten, not appended to
+    Status s = engine.PdV2GetKvPoolBaseVa(0, /*pool_type=*/1, &base, nullptr, &bs, nullptr, nullptr, &layer_offsets);
+    EXPECT_TRUE(s.OK()) << s.GetMessage();
+    EXPECT_EQ(base, 0x5A000000ULL);
+    EXPECT_EQ(bs, 512u);
+    EXPECT_TRUE(layer_offsets.empty());
+  }
+
+  // Legacy 5-out-arg overload still works — it delegates to the 7-arg one with a
+  // null table, so a null layer_offsets must not be dereferenced.
+  {
+    uint64_t base = 0, total = 0, bs = 0, nb = 0, nl = 0;
+    Status s = engine.PdV2GetKvPoolBaseVa(0, /*pool_type=*/0, &base, &total, &bs, &nb, &nl);
+    EXPECT_TRUE(s.OK()) << s.GetMessage();
+    EXPECT_EQ(base, 0x0A000000ULL);
+    EXPECT_EQ(nl, 4u);
+  }
+
+  // Unregistered pool: the executor replies registered=false and the wrapper
+  // turns that into RET_RUNTIME_FAILED (the engine connector retries on it).
+  {
+    uint64_t base = 0xDEADBEEFULL;
+    std::vector<uint64_t> layer_offsets;
+    Status s =
+        engine.PdV2GetKvPoolBaseVa(0, /*pool_type=*/2, &base, nullptr, nullptr, nullptr, nullptr, &layer_offsets);
+    EXPECT_FALSE(s.OK());
+    EXPECT_EQ(s.GetCode(), RET_RUNTIME_FAILED);
+    EXPECT_EQ(base, 0xDEADBEEFULL) << "out params must be left untouched when the pool is not registered";
+  }
+
+  int status = 0;
+  ASSERT_TRUE(WaitPidWithTimeout(pid, &status, /*timeout_ms=*/15000));
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+
+  engine.GetIpcFuncProxy()->Destroy();
+  engine.GetIpcFuncProxy()->UnlinkIpcResource();
+}
+
+// ============================================================================
+// SetBlockCacheLayout fan-out
+// ============================================================================
+
+namespace {
+
+// Minimal block layout that publishes an offset table.
+class FakeBlockCacheLayoutWithOffsets : public BaseBlockCacheLayout {
+ public:
+  std::vector<uint64_t> GetLayerBaseOffsets() override { return {0, 10, 30}; }
+};
+
+// Minimal block layout that does NOT override GetLayerBaseOffsets — exercises
+// the base-class default, whose empty return is the documented "no table
+// available, fall back to the uniform stride" signal for every non-DSv4 model.
+class FakeBlockCacheLayoutWithoutOffsets : public BaseBlockCacheLayout {};
+
+class FakeModelCacheLayout : public BaseModelCacheLayout {
+ public:
+  FakeModelCacheLayout() {
+    RegisterBlockCacheLayout("kv-cache", std::make_shared<FakeBlockCacheLayoutWithOffsets>());
+    RegisterBlockCacheLayout("no-offsets", std::make_shared<FakeBlockCacheLayoutWithoutOffsets>());
+  }
+};
+
+}  // namespace
+
+// A layout that has not overridden GetLayerBaseOffsets must return an empty
+// table, NOT throw like the other accessors — it is queried opportunistically at
+// pool-registration time for every model, including non-DSv4 ones.
+TEST(BaseCacheLayoutTest, DefaultLayerBaseOffsetsIsEmptyAndDoesNotThrow) {
+  FakeModelCacheLayout layout;
+  ASSERT_TRUE(layout.IsBlockCacheTypeExist("no-offsets"));
+  EXPECT_TRUE(layout.GetBlockCacheLayout("no-offsets")->GetLayerBaseOffsets().empty());
+  EXPECT_EQ(layout.GetBlockCacheLayout("kv-cache")->GetLayerBaseOffsets(), (std::vector<uint64_t>{0, 10, 30}));
+}
+
+// SetBlockCacheLayout must reach BOTH callables. ResetPipelineConfig alone was
+// the old behaviour; CreateBlockManager also needs it because pd_v2 reads the
+// per-layer offset table off this layout right after RegisterKvPool, and without
+// the injection that table is silently empty (peers fall back to a uniform
+// stride and address DeepSeek-V4 blocks wrongly).
+TEST(IpcFuncWrapperPdV2KvPoolTest, SetBlockCacheLayoutReachesCreateBlockManagerCallable) {
+  PrepareUniqueIpcShmName("layout");
+  IpcFuncWrapper engine(/*executor_num=*/1, /*is_engine=*/true, /*executor_id=*/-1, /*initialize_device=*/false);
+
+  auto block_mgr_callable =
+      engine.GetIpcFuncProxy()->GetSharedIpcFuncCallable<CreateBlockManagerCallable>(IPC_FUNC_CREATE_BLOCK_ALLOCATOR);
+  auto pipeline_callable =
+      engine.GetIpcFuncProxy()->GetSharedIpcFuncCallable<ResetPipelineConfigCallable>(IPC_FUNC_RESET_PIPELINE_CONFIG);
+  ASSERT_NE(block_mgr_callable, nullptr);
+  ASSERT_NE(pipeline_callable, nullptr);
+  EXPECT_EQ(block_mgr_callable->block_cache_layout_, nullptr);
+
+  auto layout = std::make_shared<FakeModelCacheLayout>();
+  engine.SetBlockCacheLayout(layout);
+
+  // Same object in both, on purpose: ResetPipelineConfig re-Initializes it before
+  // CreateBlockManager runs, so the table matches the pool being registered.
+  EXPECT_EQ(block_mgr_callable->block_cache_layout_, layout);
+  EXPECT_EQ(pipeline_callable->block_cache_layout_, layout);
 
   engine.GetIpcFuncProxy()->Destroy();
   engine.GetIpcFuncProxy()->UnlinkIpcResource();

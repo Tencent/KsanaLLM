@@ -56,15 +56,24 @@ if(WITH_KUNLUN)
   set(MOONCAKE_DEPS_PREFIX ${THIRD_PARTY_PATH}/install/mooncake_pd_v2_deps_kunlun)
 endif()
 
-FetchContent_Populate(download_mooncake_pd_v2
-    GIT_REPOSITORY https://github.com/kvcache-ai/Mooncake.git
-    GIT_TAG ${PD_V2_MOONCAKE_REF}
-    GIT_SHALLOW TRUE
-    # Skip the per-configure git fetch: slow, and it fails behind proxies the
-    # child process doesn't inherit. To refresh, bump the ref and delete the
-    # source dir.
-    UPDATE_DISCONNECTED TRUE
-    SOURCE_DIR ${_mc_vendored_source})
+# Clone on first bootstrap only. Never let ExternalProject touch an existing
+# tree: UPDATE_DISCONNECTED does NOT skip the update for a FetchContent
+# sub-build — the `*-populate-update_disconnected` step is still part of its
+# default target, and it runs `git stash` + `git checkout ${GIT_TAG}` +
+# `git stash pop`. While HEAD already equals the ref that is a no-op, so it
+# looks harmless; the first time the ref is bumped the checkout rewrites the
+# worktree and the pop conflicts, leaving the vendored source half-stashed and
+# failing configure with a raw git conflict message. Every later configure then
+# fails the same way, so the tree can only be recovered by deleting it — taking
+# any local mooncake patches with it. Populate once, verify from here on.
+if(NOT EXISTS "${_mc_vendored_source}/.git")
+  FetchContent_Populate(download_mooncake_pd_v2
+      GIT_REPOSITORY https://github.com/kvcache-ai/Mooncake.git
+      GIT_TAG ${PD_V2_MOONCAKE_REF}
+      GIT_SHALLOW TRUE
+      UPDATE_DISCONNECTED TRUE
+      SOURCE_DIR ${_mc_vendored_source})
+endif()
 
 execute_process(
   COMMAND git -C ${_mc_vendored_source} rev-parse HEAD
@@ -81,9 +90,14 @@ execute_process(
 if(NOT _mc_head_rc EQUAL 0 OR NOT _mc_ref_rc EQUAL 0
    OR NOT _mc_head STREQUAL _mc_ref_commit)
   message(FATAL_ERROR
-    "Mooncake source at ${_mc_vendored_source} is not at "
-    "PD_V2_MOONCAKE_REF=${PD_V2_MOONCAKE_REF}. Delete that source directory "
-    "or check it out manually before reconfiguring.")
+    "Mooncake source at ${_mc_vendored_source} is at '${_mc_head}', not "
+    "PD_V2_MOONCAKE_REF=${PD_V2_MOONCAKE_REF} ('${_mc_ref_commit}').\n"
+    "  * to move to the pinned ref, check it out in place (`git -C "
+    "${_mc_vendored_source} fetch origin ${PD_V2_MOONCAKE_REF} && git -C "
+    "${_mc_vendored_source} checkout FETCH_HEAD`), or delete the directory and "
+    "reconfigure to re-clone -- both discard local modifications to that tree;\n"
+    "  * to keep building against the current checkout, pass "
+    "-DPD_V2_MOONCAKE_REF=${_mc_head}.")
 endif()
 
 # Upstream TENT adds its tests unconditionally; we need only the libraries, and

@@ -16,6 +16,8 @@
 #include <functional>
 #include <utility>
 
+#include <vector>
+
 #include "utils/ret_code.h"
 #include "utils/status.h"
 
@@ -23,20 +25,30 @@ namespace ksana_llm {
 
 class IpcFuncWrapper {
  public:
-  using KvQueryFn = std::function<bool(uint32_t, uint64_t*, uint64_t*, uint64_t*, uint64_t*, uint64_t*)>;
+  using KvQueryFn =
+      std::function<bool(uint32_t, uint64_t*, uint64_t*, uint64_t*, uint64_t*, uint64_t*, std::vector<uint64_t>*)>;
 
   void SetPdV2KvPoolQueryFn(KvQueryFn fn) { kv_query_fn_ = std::move(fn); }
 
   Status PdV2GetKvPoolBaseVa(int /*rank*/, uint32_t pool_type, uint64_t* kv_pool_base_va, uint64_t* total_bytes,
                              uint64_t* block_size, uint64_t* num_blocks, uint64_t* num_layers) {
+    return PdV2GetKvPoolBaseVa(0, pool_type, kv_pool_base_va, total_bytes, block_size, num_blocks, num_layers, nullptr);
+  }
+
+  // Overload carrying the main-KV per-layer offset table (mirrors the real wrapper).
+  Status PdV2GetKvPoolBaseVa(int /*rank*/, uint32_t pool_type, uint64_t* kv_pool_base_va, uint64_t* total_bytes,
+                             uint64_t* block_size, uint64_t* num_blocks, uint64_t* num_layers,
+                             std::vector<uint64_t>* layer_offsets) {
     if (!kv_query_fn_) return Status(RET_RUNTIME_FAILED, "fake ipc: no kv query fn registered");
     uint64_t b = 0, t = 0, s = 0, n = 0, l = 0;
-    bool ok = kv_query_fn_(pool_type, &b, &t, &s, &n, &l);
+    std::vector<uint64_t> offs;
+    bool ok = kv_query_fn_(pool_type, &b, &t, &s, &n, &l, &offs);
     if (kv_pool_base_va) *kv_pool_base_va = b;
     if (total_bytes) *total_bytes = t;
     if (block_size) *block_size = s;
     if (num_blocks) *num_blocks = n;
     if (num_layers) *num_layers = l;
+    if (layer_offsets) *layer_offsets = std::move(offs);
     return ok ? Status() : Status(RET_RUNTIME_FAILED, "fake ipc: kv pool not ready");
   }
 

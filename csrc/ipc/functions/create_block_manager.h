@@ -4,6 +4,7 @@
 #pragma once
 
 #include "cache_manager/block_allocator/block_allocator_manager.h"
+#include "cache_manager/cache_layout/base_cache_layout.h"
 
 #include "configure/environment.h"
 #include "ipc/core/ipc_func_types.h"
@@ -66,7 +67,21 @@ class CreateBlockManagerCallable : public IpcCallable {
   void SetPdV2Connector(std::shared_ptr<pd_v2::PdV2ConnectorInterface> connector, std::shared_ptr<Environment> env,
                         int dp_group_id, int device_idx_in_dp_group);
 
+  // Bound alongside SetPdV2Connector. Source of this node's per-layer KV offset
+  // table, published to the connector right after RegisterKvPool so peer Prefill
+  // can address a non-uniform block (DeepSeek-V4). The model-level layout is held
+  // (not the "kv-cache" block layout) because ResetPipelineConfigCallable REPLACES
+  // the block layouts on every Initialize — resolving "kv-cache" lazily inside Call
+  // guarantees the table matches the pipeline config the pool was just built from.
+  // No-op when nullptr or when the layout publishes no table.
+  void SetBlockCacheLayout(std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+
  private:
+  // Best-effort publish of the per-layer KV offset table right after RegisterKvPool.
+  // `num_layers` / `block_size` are the values just registered, used to validate the
+  // table before it is handed to the connector. Only called with a non-null connector.
+  void RegisterKvLayerOffsets(size_t num_layers, size_t block_size);
+
   std::shared_ptr<BlockAllocatorManagerInterface> block_allocator_manager_ = nullptr;
   // Draft has a physical allocator but no independent scheduler/cache manager.
   std::shared_ptr<BlockAllocatorManagerInterface> draft_block_allocator_manager_ = nullptr;
@@ -75,6 +90,7 @@ class CreateBlockManagerCallable : public IpcCallable {
   std::shared_ptr<BlockAllocatorManagerInterface> mamba_block_allocator_manager_ = nullptr;
   std::shared_ptr<pd_v2::PdV2ConnectorInterface> pd_v2_connector_ = nullptr;
   std::shared_ptr<Environment> env_for_pd_v2_ = nullptr;
+  std::shared_ptr<BaseModelCacheLayout> block_cache_layout_ = nullptr;
   int dp_group_id_ = 0;
   int device_idx_in_dp_group_ = 0;
 };

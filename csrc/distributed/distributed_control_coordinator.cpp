@@ -138,6 +138,20 @@ void DistributedControlCoordinator::Frozen() {
 
 Status DistributedControlCoordinator::Barrier() { return control_channel_->Barrier(); }
 
+Status DistributedControlCoordinator::ReportPdV2KvDone(uint64_t req_id, uint8_t status) {
+  return control_channel_->ReportPdV2KvDone(req_id, status);
+}
+
+void DistributedControlCoordinator::SetPdV2KvDoneCallback(
+    std::function<void(uint64_t req_id, uint32_t node_rank, uint8_t status)> cb) {
+  control_channel_->SetPdV2KvDoneCallback(std::move(cb));
+}
+
+Status DistributedControlCoordinator::SynchronizeDecodeTopology(const char* local_payload, size_t local_size,
+                                                                std::string* aggregated_payload) {
+  return control_channel_->SynchronizeDecodeTopology(local_payload, local_size, aggregated_payload);
+}
+
 void DistributedControlCoordinator::DestroyCluster() {
   if (control_channel_) {
     // 关连接前先唤醒 Query 阻塞 Get。

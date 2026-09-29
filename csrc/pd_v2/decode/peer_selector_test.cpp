@@ -162,6 +162,82 @@ TEST(PeerSelectorTest, HealthyPeersEmptyWhenNoneHealthy) {
   EXPECT_TRUE(sel.HealthyPeers().empty());
 }
 
+TEST(PeerSelectorTest, PpGroupSelectsStage0OnlyWhenAllMembersHealthy) {
+  PeerSelector sel;
+  auto make_pp = [](uint64_t seg, const char* name, uint32_t stage, bool healthy) {
+    PeerHealth h = MakeHealth(seg, name, 100, healthy);
+    h.pp_world_size = 2;
+    h.pp_stage_idx = stage;
+    h.pp_group_id = 7;
+    return h;
+  };
+  sel.UpdateSnapshot(10, make_pp(10, "pp-stage0", 0, true));
+  sel.UpdateSnapshot(11, make_pp(11, "pp-stage1", 1, false));
+  EXPECT_FALSE(sel.Select().has_value());
+  EXPECT_EQ(sel.HealthyPeerCount(), 0u);
+
+  sel.UpdateSnapshot(11, make_pp(11, "pp-stage1", 1, true));
+  ASSERT_TRUE(sel.Select().has_value());
+  EXPECT_EQ(*sel.Select(), 10u);
+  EXPECT_EQ(sel.HealthyPeers(), std::vector<uint64_t>({10}));
+}
+
+TEST(PeerSelectorTest, PpGroupSelectableWhenOnlyEntryStageRegistered) {
+  // Decode only ever receives the prefill entry (stage 0) snapshot: PP workers
+  // (stage>0) run their connector heartbeat inside the chief-only engine block
+  // and never broadcast to Decode. The entry represents the whole prefill PP
+  // group, so a group with just a healthy stage-0 member must be selectable.
+  PeerSelector sel;
+  PeerHealth entry = MakeHealth(10, "pp-entry", 100, /*healthy=*/true);
+  entry.pp_world_size = 2;  // group of 2, but Decode only sees stage 0
+  entry.pp_stage_idx = 0;
+  entry.pp_group_id = 7;
+  sel.UpdateSnapshot(10, entry);
+  ASSERT_TRUE(sel.Select().has_value());
+  EXPECT_EQ(*sel.Select(), 10u);
+  EXPECT_EQ(sel.HealthyPeerCount(), 1u);
+  EXPECT_EQ(sel.HealthyPeers(), std::vector<uint64_t>({10}));
+}
+
+TEST(PeerSelectorTest, PpGroupNotSelectableWhenOnlyWorkerStageRegistered) {
+  // A lone worker-only (stage>0) registration must not be selectable: Decode
+  // must route to the entry, never a stray non-entry stage.
+  PeerSelector sel;
+  PeerHealth worker = MakeHealth(11, "pp-worker", 100, /*healthy=*/true);
+  worker.pp_world_size = 2;
+  worker.pp_stage_idx = 1;
+  worker.pp_group_id = 7;
+  sel.UpdateSnapshot(11, worker);
+  EXPECT_FALSE(sel.Select().has_value());
+  EXPECT_EQ(sel.HealthyPeerCount(), 0u);
+}
+
+TEST(PeerSelectorTest, DistinctPpGroupIdsFormSeparateSelectableReplicas) {
+  // Two PP-prefill replicas: each broadcasts only its own entry (stage 0) with a
+  // DISTINCT pp_group_id (engine derives it from hash(cluster_name,inference_addr)).
+  // They must remain two independent selectable groups and round-robin between
+  // both — a constant pp_group_id would collapse them into one group so only a
+  // single replica ever gets traffic (the P1 this guards).
+  PeerSelector sel;
+  PeerHealth ra = MakeHealth(30, "replica-a", 100, /*healthy=*/true);
+  ra.pp_world_size = 2;
+  ra.pp_stage_idx = 0;
+  ra.pp_group_id = 1001;
+  PeerHealth rb = MakeHealth(31, "replica-b", 100, /*healthy=*/true);
+  rb.pp_world_size = 2;
+  rb.pp_stage_idx = 0;
+  rb.pp_group_id = 2002;
+  sel.UpdateSnapshot(30, ra);
+  sel.UpdateSnapshot(31, rb);
+  EXPECT_EQ(sel.HealthyPeerCount(), 2u);
+  EXPECT_EQ(sel.HealthyPeers(), std::vector<uint64_t>({30, 31}));
+  // Round-robin visits both segment ids (stable ascending order).
+  auto s0 = sel.Select();
+  auto s1 = sel.Select();
+  ASSERT_TRUE(s0.has_value() && s1.has_value());
+  EXPECT_NE(*s0, *s1);
+}
+
 TEST(PeerSelectorTest, GetSnapshotReturnsCurrentView) {
   PeerSelector sel;
   sel.RegisterPeer(11, "n11");
