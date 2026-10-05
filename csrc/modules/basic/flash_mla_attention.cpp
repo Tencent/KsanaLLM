@@ -144,10 +144,10 @@ Status FlashMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
     //
     // Unified buffer placement (both prefix and no-prefix): kv_b_proj output → output_tensors
     // (hidden_buffer_0). The layer's Step1 then reads kv from hidden_buffer_0 and writes new_k to
-    // hidden_buffer_1 (k_buffer) / new_v to reduce_buffer. Attention outputs (o_new/o_prefix) live
-    // in the layer_workspace, and the final merge output goes back to hidden_buffer_0. This removes
-    // the old prefix/no-prefix divergence and makes hidden_buffer_1 free for the xbf16 cast chain
-    // (q_xbf16) when enable_fast_xbfp16_attn_ is on. See flash_mla_attention_layer.cpp header.
+    // reduce_buffer (v_buffer) / new_v to hidden_buffer_1's front half (k_buffer) — the k/v output
+    // targets are swapped so hb1's back half stays free for the attention outputs. o_new/o_prefix
+    // live in hidden_buffer_1 (front/back halves), all xbf16 casts run in-place, and the final
+    // merge output goes back to hidden_buffer_0. See flash_mla_attention_layer.cpp header.
     output_tensors[0].shape = {output_tensors[0].shape[0], kv_b_proj_output_dim_};
     STATUS_CHECK_RETURN(kv_b_proj_combined_->Forward(kv_buffer_tensor, output_tensors));
 #else

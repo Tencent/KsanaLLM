@@ -37,41 +37,43 @@ namespace ksana_llm {
 //   hidden_buffer_1 = k_buffer             (from multihead_latent_attention.cpp hidden_buffer_tensors_1)
 //   reduce_buffer   = v_buffer             (from multihead_latent_attention.cpp reduce_buffer_tensors / shared_buffer)
 //
-// layer_workspace (workspace_buffer_) — one contiguous buffer, two regions (see GetWorkspaceSize):
-//   [ Region A: prefix temporaries | Region B: o_new_ws (front) + o_prefix_ws (back) ]
-//   (No Region C: the prefix pipeline runs entirely in xbf16, so there is no bf16→xbf16 prefix cast.)
+// layer_workspace (workspace_buffer_) — one contiguous buffer, single region (see GetWorkspaceSize):
+//   [ Region A: prefix temporaries ]
 //
 // Step 0 (flash_mla_attention.cpp, before layer) — UNIFIED:
 //   kv_b_proj_combined_(kv_compressed → hidden_buffer_0)   (both prefix and no-prefix)
 //
 // Step 1 (ForwardT, rope) — UNIFIED (no prefix/no-prefix divergence):
 //   Input:  kv (hidden_buffer_0), q_ptr, latent_cache (independent)
-//   Output: new_k → hidden_buffer_1, new_v → reduce_buffer
-//   Constraint: kv input (hidden_buffer_0) ≠ k/v output (hidden_buffer_1 / reduce_buffer) ✓
-//   hidden_buffer_0 is freed after the RoPE read and stays free until the final merge output — the
-//   xbf16 cast chain deliberately keeps out of it (k_xbf16 goes to reduce_buffer, not hb0).
+//   Output: new_k → reduce_buffer, new_v → hidden_buffer_1 FRONT half
+//   (k/v output targets are SWAPPED vs. the module-side k_buffer/v_buffer naming: k fits reduce's
+//    H*(qk_nope+qk_rope)/token floor; v takes half of hb1's H*(qk_nope+v_head)/token capacity,
+//    leaving hb1's BACK half free for o_new. XpuDpskPrefillRotaryEmbedding takes independent
+//    k/v out pointers, so the swap is just a call-site change.)
+//   Constraint: kv input (hidden_buffer_0) ≠ k/v output (reduce_buffer / hidden_buffer_1) ✓
+//   hidden_buffer_0 is freed after the RoPE read and stays free until the final attention output
+//   (no-prefix self-attn / prefix merge) — the in-place cast chain never touches it.
 //
 // Step 2 (ForwardT, cache write):
 //   Input:  latent_cache (independent, roped)   Output: paged cache blocks (independent)
 //
 // ── xbf16 "fast bf16" cast chain (ForwardT, bf16 template only, enable_fast_xbfp16_attn_) ──
-//   Casts the full-batch new q/k/v bf16 → xbf16 in a reuse order where each cast frees the next's
-//   destination (xbf16 shares bf16's 2-byte width, so xbf16 lands in these T*(=bf16) buffers). The
-//   chain rotates v→o_prefix_ws, k→v's slot, q→k's slot (so only "which buffer holds v" is special):
-//     ① new_v (reduce_buffer)   → o_prefix_ws (Region B back)  [v_xbf16]
-//     ② new_k (hidden_buffer_1) → reduce_buffer (new_v slot)   [k_xbf16]  (reduce free: new_v consumed by ①)
-//     ③ q     (q_nope_rope)     → hidden_buffer_1 (k_buffer)   [q_xbf16]  (hb1 free: new_k consumed by ②)
-//   Resolved attention inputs — non-fast: q_ptr / new_k(hb1) / new_v(reduce);
-//                               fast:     q_xbf16(hb1) / k_xbf16(reduce) / v_xbf16(o_prefix_ws).
-//   The whole cast chain stays out of hidden_buffer_0: hb0 holds only the Step-1 kv input (dead after
-//   RoPE) and, later, the final merge output — no cast output ever aliases the output buffer.
+//   Casts the full-batch new q/k/v bf16 → xbf16, ALL IN-PLACE (input == output pointer).
+//   Every buffer keeps its address and simply becomes xbf16 — no rotation, no workspace:
+//     ① q     (q_nope_rope buffer)     → q_xbf16 (same buffer)
+//     ② new_k (reduce_buffer)          → k_xbf16 (same buffer)
+//     ③ new_v (hidden_buffer_1 front)  → v_xbf16 (same buffer)
+//   Resolved attention inputs — non-fast: q_ptr / new_k(reduce) / new_v(hb1 front);
+//                               fast:     q_xbf16(q_ptr) / k_xbf16(reduce) / v_xbf16(hb1 front).
+//   The cast chain never touches hidden_buffer_0: hb0 holds only the Step-1 kv input (dead after
+//   RoPE) and, later, the final attention output — no cast output ever aliases the output buffer.
 //
 // ── No prefix path (Step 2.5) ──
-//   non-fast: q_ptr × new_k(hb1) × new_v(reduce) → output (hidden_buffer_0)  [XpuFlashMlaAttention<T>]
-//   fast:     q/k/v xbf16 → o_new_ws (Region B, xbf16) [XpuFlashMlaAttention<xbf16>], then
-//             XpuXbf16ToBf16(o_new_ws → output).
-//   Constraint: q/k/v inputs (hb1/reduce/o_prefix_ws) ≠ output (hb0) ✓ — the cast chain never touches
-//               hb0, so the xbf16→bf16 write to output cannot alias a live attention input.
+//   non-fast: q_ptr × new_k(reduce) × new_v(hb1 front) → output (hidden_buffer_0)  [XpuFlashMlaAttention<T>]
+//   fast:     q/k/v xbf16 → output (hidden_buffer_0) directly in xbf16 [XpuFlashMlaAttention<xbf16>],
+//             then XpuXbf16ToBf16 IN-PLACE on output (Step-1 kv input is dead after RoPE).
+//   Constraint: q/k/v inputs (q_ptr/reduce/hb1 front) ≠ output (hb0) ✓ — no aliasing anywhere.
+//   This path uses NO layer workspace at all.
 //
 // ── Prefix path (self-attn + merge full-batch in ForwardT; cross-attn per-chunk in ForwardMlaChunk) ──
 //   Self-attention (new Q × new K/V) and the final merge do NOT depend on the prefix/KV chunking, so
@@ -85,14 +87,23 @@ namespace ksana_llm {
 //   2-byte layout of float16); Phase 6 kpe uses the native xbf16 instance. prefix_k/prefix_v are
 //   therefore xbf16 (fast) or bf16 (non-fast) in Region A.
 //
+//   Attention outputs o_new / o_prefix BOTH live in hidden_buffer_1 (XpuAttentionMergeState is not
+//   in-place, so they must not share hidden_buffer_0 with the merge output):
+//       hb1 = [ o_prefix (front, total_q*H*v_head) | o_new (back, total_q*H*v_head) ]
+//   Capacity: 2*total_q*H*v_head ≤ hb1's max_step_token_num*H*(qk_nope+v_head) size floor
+//   because total_q ≤ max_step_token_num and this MLA prefill path requires qk_nope == v_head
+//   (XpuDpskPrefillRotaryEmbedding sizes v by (qk_nope+v_head)/2).
+//   The pair is contiguous, so the fast path casts o_prefix‖o_new back to bf16 in ONE kernel.
+//
 //   LSE lives in latent_cache (float view), 4 full-batch zones of total_q*H floats each:
 //       [0] lse_new [H,total_q]     [1] lse_new_T [total_q,H]     (ForwardT: self-attn + 1 permute)
 //       [2] lse_prefix (per-chunk)  [3] lse_prefix_T (per-chunk)  (ForwardMlaChunk, at token offset)
 //
 //   ForwardT (full batch, BEFORE the chunk loop):
-//     Self-attention with LSE (causal): attn_q/attn_k/attn_v → o_new_ws (Region B front) + lse_new [0].
-//       KV side uses qlod (self-attn KV = NEW tokens), NOT kvlod (which includes the prefix). Then ONE
-//       permute lse_new [0] → lse_new_T [1].
+//     Self-attention with LSE (causal): attn_q/attn_k/attn_v → o_new (hb1 back) + lse_new [0].
+//       Inputs sit in q_ptr / reduce / hb1 FRONT — none overlaps o_new (hb1 back). KV side uses
+//       qlod (self-attn KV = NEW tokens), NOT kvlod (which includes the prefix). Then ONE permute
+//       lse_new [0] → lse_new_T [1].
 //
 //   ForwardMlaChunk (per chunk):
 //     Phase 3 (Gather):  paged cache → Region A [prefix_kv_c: T_p_ch*kv_lora_rank][prefix_k_pe: T_p_ch*qk_rope]
@@ -103,21 +114,17 @@ namespace ksana_llm {
 //                        fast: XpuCopy2d<float16> (reinterpret); non-fast: <T>
 //     Phase 6 (k_pe expand): prefix_k_pe → fills prefix_k gap at offset qk_nope
 //                        fast: XpuKpeExpand<xbf16> (native); non-fast: <T>
-//     Phase 8 (Cross-attention with LSE, non-causal): chunk_attn_q × prefix_k / prefix_v →
-//                        chunk_o_prefix → Region B back (o_prefix_ws) + lse_prefix [2], both at this
-//                        chunk's token offset. (fast) o_prefix_ws aliases v_xbf16, but ForwardT's
-//                        full-batch self-attention already consumed ALL of v_xbf16 before the loop, so
-//                        overwriting it per chunk is safe.
+//     Phase 8 (Cross-attention with LSE, non-causal): chunk_attn_q (q_nope_rope buffer) × prefix_k / prefix_v
+//                        → chunk_o_prefix → o_prefix (hb1 FRONT, at this chunk's token offset) + lse_prefix [2].
+//                        (fast) hb1 front held v_new, but ForwardT's full-batch self-attention already consumed
+//                        ALL of v_new before the loop, so overwriting it per chunk is safe.
 //     Phase 9 (Permute lse_prefix [H,q_i]→[q_i,H]): lse_prefix [2] → lse_prefix_T [3] (at token offset).
 //
 //   ForwardT (full batch, AFTER the chunk loop) — deferred merge (all paths):
-//     non-fast: XpuAttentionMergeState<T>(o_new_ws, lse_new_T, o_prefix_ws, lse_prefix_T) → output.
-//     fast:     o_prefix_ws is packed right after o_new_ws, so the two xbf16 outputs are one contiguous
-//               2*total_q*H*v_head block — cast them to bf16 in a SINGLE kernel into hidden_buffer_1
-//               (o_new_bf16 front + o_prefix_bf16 back), then XpuAttentionMergeState<bf16> →
-//               hidden_buffer_0 (= output).
-//     By here q_xbf16 (hb1) is dead (consumed by the loop's last cross-attn) and k_xbf16 (reduce) is
-//     dead (consumed by the full-batch self-attn before the loop), so hb0 / hb1 / reduce are all free.
+//     non-fast: XpuAttentionMergeState<T>(o_new, lse_new_T, o_prefix, lse_prefix_T) → output.
+//     fast:     o_prefix (hb1 front) ‖ o_new (hb1 back) are one contiguous 2*total_q*H*v_head xbf16 block
+//               — cast them back to bf16 in a SINGLE IN-PLACE kernel on hb1, then XpuAttentionMergeState<bf16>
+//               (o_new_bf16 = hb1 back, o_prefix_bf16 = hb1 front) → hidden_buffer_0 (= output).
 // ════════════════════════════════════════════════════════════════════════════
 
 Status FlashMlaAttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -128,15 +135,15 @@ Status FlashMlaAttentionLayer::Init(const std::vector<std::any>& parameters, con
 }
 
 size_t FlashMlaAttentionLayer::GetWorkspaceSize() {
-  // The layer workspace is one contiguous buffer split into two regions:
+  // The layer workspace is one contiguous buffer holding ONLY the prefix-cache temporaries:
   //
-  //   [ Region A: prefix temporaries ][ Region B: attention outputs ]
+  //   [ Region A: prefix temporaries ]
   //
-  // No cast scratch is needed on the xbf16 fast path: the prefix pipeline (Phase 3-6) runs entirely
-  // in xbf16 (the paged KV cache is written as xbf16, and gather/kv_b_proj/split/kpe consume it in
-  // place), and the deferred full-batch merge casts the (contiguously packed) xbf16 attention outputs
-  // back to bf16 into the already-dead hidden_buffer_1 (no extra workspace). Element size = inter_data_type_;
-  // xbf16 shares bf16's 2-byte width, so the fast path reuses these T*(=bf16) regions bit-for-bit.
+  // No attention-output workspace (the old Region B) is needed on ANY path: o_new/o_prefix live in
+  // hidden_buffer_1's front/back halves, and the xbf16 cast chain runs in-place (the paged KV cache
+  // is written as xbf16 in Step 2 and Phase 3-6 consume it in place). Element size =
+  // inter_data_type_; xbf16 shares bf16's 2-byte width, so the fast path reuses these T*(=bf16)
+  // regions bit-for-bit.
   size_t elem_size = GetTypeSize(inter_data_type_);
   const size_t qk_head_dim = static_cast<size_t>(qk_nope_head_dim_) + qk_rope_head_dim_;
 
@@ -152,15 +159,7 @@ size_t FlashMlaAttentionLayer::GetWorkspaceSize() {
                                             v_head_dim_);                      // prefix_v
   size_t region_a_elems = max_chunked_kv_tokens_ * region_a_per_token;
 
-  // ── Region B: attention outputs o_new + o_prefix ──────────────────────────────────────────────
-  // UNCONDITIONAL. After the module-side buffer unification (kv_b_proj → hidden_buffer_0, new_k →
-  // hidden_buffer_1), Step-1's new_k occupies hidden_buffer_1 for the WHOLE batch, so the prefix
-  // path can no longer stash o_new/o_prefix there — both live here regardless of the fast path.
-  // Sized for the worst case (2 * max_step_token_num_ * H * v_head); at runtime ForwardT packs them
-  // contiguously by total_q (o_prefix right after o_new), which is ≤ this reservation.
-  size_t region_b_elems = 2 * max_step_token_num_ * num_heads_ * v_head_dim_;
-
-  return (region_a_elems + region_b_elems) * elem_size;
+  return region_a_elems * elem_size;
 }
 
 namespace {
@@ -171,12 +170,12 @@ namespace {
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 Status ForwardMlaChunk(const FlashMlaAttentionInputs& inputs, int chunk_start, int chunk_end, int batch_size,
                        int max_tokens, int total_prefix_tokens, int max_prefix_per_req, int total_q_tokens,
-                       SCALAR_T* q_ptr, SCALAR_T* latent_cache_ptr, SCALAR_T* k_workspace, SCALAR_T* v_workspace,
-                       xdnn::Context* xctx, SCALAR_T* kv_cache_layer_ptr, SCALAR_T* output_ptr,
-                       const std::shared_ptr<Context>& context_, const std::shared_ptr<Tensor>& workspace_buffer_,
-                       int num_heads_, uint32_t qk_nope_head_dim_, uint32_t qk_rope_head_dim_, uint32_t v_head_dim_,
+                       SCALAR_T* q_ptr, SCALAR_T* latent_cache_ptr, xdnn::Context* xctx,
+                       SCALAR_T* kv_cache_layer_ptr, const std::shared_ptr<Context>& context_,
+                       const std::shared_ptr<Tensor>& workspace_buffer_, int num_heads_,
+                       uint32_t qk_nope_head_dim_, uint32_t qk_rope_head_dim_, uint32_t v_head_dim_,
                        uint32_t kv_lora_rank_, int block_token_num_, float attn_scale_, bool enable_fast_xbfp16_attn,
-                       SCALAR_T* o_new_ws, SCALAR_T* o_prefix_ws);
+                       SCALAR_T* o_prefix);
 }  // namespace
 
 Status FlashMlaAttentionLayer::Forward(const FlashMlaAttentionInputs& inputs, Tensor* output) {
@@ -211,41 +210,45 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
       context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
 
   // ── Step 1 input/output buffer assignment (UNIFIED) ────────────────────
-  // The module (flash_mla_attention.cpp) now always writes kv_b_proj_combined's output to
+  // The module (flash_mla_attention.cpp) always writes kv_b_proj_combined's output to
   // hidden_buffer_0 (= output tensor). So Step 1 always reads kv from hidden_buffer_0 and writes
-  // new_k to hidden_buffer_1 (k_buffer), new_v to reduce_buffer — no prefix/no-prefix divergence.
+  // new_k to reduce_buffer / new_v to hidden_buffer_1 — no prefix/no-prefix divergence.
   // hidden_buffer_0 is freed after the RoPE read and stays free through the xbf16 cast chain and
-  // attention; it is written again only by the final merge output (see the cast chain below).
+  // attention; it is written again only by the final output.
+  // k/v output SWAP (vs. the module-side k_buffer/v_buffer naming): XpuDpskPrefillRotaryEmbedding's
+  // k lands in reduce_buffer (fits: reduce_buffer ≥ H*(qk_nope+qk_rope)/token) and v lands in
+  // hidden_buffer_1's FRONT half (H*v_head/token = half of hb1's H*(qk_nope+v_head)/token
+  // capacity). This keeps hb1's BACK half free for o_new: the attention inputs q(k_buffer-
+  // independent)/k(reduce)/v(hb1 front) never overlap o_new, and after self-attn consumes v,
+  // o_prefix takes over hb1's front — putting both merge inputs contiguous in hb1.
   T* q_ptr = q_nope_rope_tensor.GetPtr<T>();
   T* latent_cache_ptr = k_rope_buffer.GetPtr<T>();
   int64_t* positions = rotary_embedding_pos.GetPtr<int64_t>();
-  T* v_workspace = v_buffer.GetPtr<T>();  // reduce_buffer: new_v
-  T* kv_ptr = output->GetPtr<T>();        // hidden_buffer_0: Step 1 input (升维 new kv)
-  T* k_workspace = k_buffer.GetPtr<T>();  // hidden_buffer_1: Step 1 output (new k)
+  T* k_out = v_buffer.GetPtr<T>();  // reduce_buffer: new_k
+  T* v_out = k_buffer.GetPtr<T>();  // hidden_buffer_1 FRONT: new_v
+  T* kv_ptr = output->GetPtr<T>();  // hidden_buffer_0: Step 1 input (升维 new kv)
 
-  // ── layer_workspace region pointers (must match GetWorkspaceSize layout exactly) ──────────────
+  // ── Attention outputs inside hidden_buffer_1 (merge is NOT in-place → never in hb0) ───────────
+  // hb1 = [ o_prefix (front, total_q*H*v_head) | o_new (back, total_q*H*v_head) ].
+  // Capacity: 2*total_q*H*v_head ≤ hb1's max_step_token_num*H*(qk_nope+v_head) size floor
+  // (forwarding_context.cpp) because total_q ≤ max_step_token_num and this MLA prefill path
+  // requires qk_nope == v_head (XpuDpskPrefillRotaryEmbedding sizes v by (qk_nope+v_head)/2).
+  // o_prefix reuses new_v's slot (hb1 front) after self-attn consumed v; the contiguous
+  // o_prefix‖o_new pair lets the fast path cast both back to bf16 in ONE in-place kernel.
   const int64_t qk_head_dim = static_cast<int64_t>(qk_nope_head_dim_) + qk_rope_head_dim_;
-  T* ws = workspace_buffer_->GetPtr<T>();
-  const size_t region_a_elems =
-      max_chunked_kv_tokens_ *
-      (kv_lora_rank_ + qk_rope_head_dim_ +
-       num_heads_ * (qk_nope_head_dim_ + v_head_dim_ + static_cast<uint32_t>(qk_head_dim) + v_head_dim_));
-  T* o_new_ws = ws + region_a_elems;  // Region B front: o_new  [total_q * H * v_head]
-  // Region B back: o_prefix / v_xbf16. Packed immediately after o_new's live data (total_q, NOT the
-  // max_step half-boundary Region B is sized for) so the deferred fast-path merge can cast the
-  // o_new‖o_prefix xbf16 pair back to bf16 in ONE contiguous kernel. Worst case 2*total_q ≤ 2*max_step
-  // still fits Region B. All o_prefix_ws consumers index relative to this base, so the offset is safe.
-  T* o_prefix_ws = o_new_ws + static_cast<size_t>(total_q_tokens) * num_heads_ * v_head_dim_;
+  const int64_t merge_elems = static_cast<int64_t>(total_q_tokens) * num_heads_ * v_head_dim_;
+  T* o_prefix = v_out;      // hb1 front (new_v's slot, reused after self-attn)
+  T* o_new = o_prefix + merge_elems;  // hb1 back
 
   const float* cos_sin_cache = reinterpret_cast<const float*>(cos_sin_cache_ptr_);
 
   // ── Step 1: dpsk_prefill_rotary_embedding (full batch) ─────────────────
   // Input:  kv_ptr (升维 kv), q_ptr, latent_cache_ptr (all independent or different buffer)
-  // Output: k_workspace (new_k), v_workspace (new_v, reduce_buffer)
-  // Constraint 1: kv input ≠ k/v output ✓ (hidden_buffer_0 ≠ hidden_buffer_1 / reduce_buffer)
+  // Output: k_out (new_k, reduce_buffer), v_out (new_v, hidden_buffer_1 front)
+  // Constraint 1: kv input ≠ k/v output ✓ (hidden_buffer_0 ≠ reduce_buffer / hidden_buffer_1)
   const int64_t mla_kv_head_dim = (qk_nope_head_dim_ + v_head_dim_) / 2;
   XPU_CHECK(XpuDpskPrefillRotaryEmbedding<T, float, int64_t>(
-      xctx, kv_ptr, cos_sin_cache, q_ptr, latent_cache_ptr, k_workspace, v_workspace, positions,
+      xctx, kv_ptr, cos_sin_cache, q_ptr, latent_cache_ptr, k_out, v_out, positions,
       static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_heads_), static_cast<int64_t>(qk_nope_head_dim_),
       mla_kv_head_dim, static_cast<int64_t>(kv_lora_rank_), static_cast<int64_t>(qk_rope_head_dim_),
       static_cast<int64_t>(total_q_tokens)));
@@ -315,35 +318,30 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
   }
 
   // ── xbf16 fast-path cast chain (full batch; dormant unless enable_fast_xbfp16_attn_) ───────────
-  // Cast new q/k/v bf16 → xbf16. Only the bf16 template instantiates this (fp16/fp32 discard it via
-  // `if constexpr`, since XpuBf16ToXbf16<float16/float,...> do not exist). Buffer-reuse order
-  // matters — the chain rotates v→o_prefix_ws, k→v's slot, q→k's slot, so each cast frees the buffer
-  // the next overwrites (and only "which buffer holds v" is special to remember):
-  //   ① new_v (reduce_buffer)   → o_prefix_ws (Region B back)  [v_xbf16]
-  //   ② new_k (hidden_buffer_1) → reduce_buffer (new_v slot)   [k_xbf16]  (reduce free: new_v consumed by ①)
-  //   ③ q     (q_nope_rope)     → hidden_buffer_1 (k_buffer)   [q_xbf16]  (hb1 free: new_k consumed by ②)
-  // xbf16 shares bf16's 2-byte width, so xbf16 data lands in these T*(=bf16) buffers via
-  // reinterpret_cast. The cast chain deliberately never writes hidden_buffer_0, which holds only the
-  // Step-1 kv input (dead after RoPE) and later the final merge output — so no cast output can alias
-  // the output buffer. attn_* below are the resolved attention inputs (bf16 buffers normally;
-  // xbf16-in-bf16 buffers on the fast path).
+  // Cast new q/k/v bf16 → xbf16, ALL IN-PLACE (input == output pointer).
+  // Every buffer keeps its address and simply becomes xbf16 — no rotation, no workspace:
+  //   ① q     (q_nope_rope buffer)     → q_xbf16 (same buffer)
+  //   ② new_k (reduce_buffer)          → k_xbf16 (same buffer)
+  //   ③ new_v (hidden_buffer_1 front)  → v_xbf16 (same buffer)
+  // xbf16 shares bf16's 2-byte width, so xbf16 data stays in these T*(=bf16) buffers via
+  // reinterpret_cast. The cast chain never touches hidden_buffer_0, which holds only the Step-1
+  // kv input (dead after RoPE) and later the final attention output — so no cast can alias the
+  // output buffer. attn_* below are the resolved attention inputs; on the fast path they point at
+  // the SAME addresses (now holding xbf16), so no reassignment is needed.
   // All kernel params use reinterpret_cast to fixed types (bfloat16*/xbfloat16_t*), so plain if
   // suffices — no if constexpr needed.
   T* attn_q = q_ptr;
-  T* attn_k = k_workspace;
-  T* attn_v = v_workspace;
+  T* attn_k = k_out;
+  T* attn_v = v_out;
   if (enable_fast_xbfp16_attn_) {
-    const int64_t q_elems = static_cast<int64_t>(total_q_tokens) * num_heads_ * qk_head_dim;
+    const int64_t qk_elems = static_cast<int64_t>(total_q_tokens) * num_heads_ * qk_head_dim;
     const int64_t v_elems = static_cast<int64_t>(total_q_tokens) * num_heads_ * v_head_dim_;
-    XPU_CHECK(XpuBf16ToXbf16<bfloat16, xbfloat16_t>(xctx, reinterpret_cast<const bfloat16*>(v_workspace),
-                                                    reinterpret_cast<xbfloat16_t*>(o_prefix_ws), v_elems));
-    XPU_CHECK(XpuBf16ToXbf16<bfloat16, xbfloat16_t>(xctx, reinterpret_cast<const bfloat16*>(k_workspace),
-                                                    reinterpret_cast<xbfloat16_t*>(v_workspace), q_elems));
     XPU_CHECK(XpuBf16ToXbf16<bfloat16, xbfloat16_t>(xctx, reinterpret_cast<const bfloat16*>(q_ptr),
-                                                    reinterpret_cast<xbfloat16_t*>(k_workspace), q_elems));
-    attn_q = k_workspace;  // q_xbf16 (hidden_buffer_1)
-    attn_k = v_workspace;  // k_xbf16 (reduce_buffer, new_v slot)
-    attn_v = o_prefix_ws;  // v_xbf16 (Region B back)
+                                                    reinterpret_cast<xbfloat16_t*>(q_ptr), qk_elems));
+    XPU_CHECK(XpuBf16ToXbf16<bfloat16, xbfloat16_t>(xctx, reinterpret_cast<const bfloat16*>(k_out),
+                                                    reinterpret_cast<xbfloat16_t*>(k_out), qk_elems));
+    XPU_CHECK(XpuBf16ToXbf16<bfloat16, xbfloat16_t>(xctx, reinterpret_cast<const bfloat16*>(v_out),
+                                                    reinterpret_cast<xbfloat16_t*>(v_out), v_elems));
   }
 
   // qlod/kvlod (full batch, for no-prefix path)
@@ -358,11 +356,11 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
 
   if (total_prefix_tokens == 0) {
     // ── Step 2.5: No prefix cache — single self-attention ─────────────────
-    // Input:  attn_q (independent), attn_k (new_k), attn_v (new_v)  — all resolved above
-    // Output: hidden_buffer_0 (output)
-    // ── Unified: if-branch only selects the attention template type (xbf16 vs T) and output ──
-    // target. Fast path writes xbf16 to o_new_ws then casts back to bf16 output; non-fast writes
-    // T directly to output. The XpuFlashMlaAttention call itself is identical apart from T.
+    // Input:  attn_q (q_nope_rope buffer), attn_k (reduce_buffer), attn_v (hb1 front) — resolved above
+    // Output: hidden_buffer_0 (output). hb0 held only the Step-1 kv input, dead after RoPE — free.
+    // ── Unified: if-branch only selects the attention template type (xbf16 vs T) and the fast ──
+    // path's in-place output cast. Non-fast writes T directly to output; fast writes xbf16
+    // straight into output and casts back IN-PLACE (same pointer). No workspace on this path.
     auto run_self_attn = [&](auto* q_p, auto* k_p, auto* v_p, auto* out_p) {
       using AttnDType = std::remove_pointer_t<decltype(q_p)>;
       XPU_CHECK(XpuFlashMlaAttention<AttnDType, int32_t>(
@@ -375,10 +373,10 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
     // suffices — no if constexpr needed. Upper layer guarantees enable_fast_xbfp16_attn_ is true
     // only when T == bfloat16, so fp16/fp32 instantiations never execute this branch at runtime.
     if (enable_fast_xbfp16_attn_) {
-      // xbf16 self-attention → o_new_ws (Region B front, xbf16), then cast xbf16 → bf16 output.
+      // xbf16 self-attention → output (hidden_buffer_0) directly, then IN-PLACE cast xbf16 → bf16.
       run_self_attn(reinterpret_cast<xbfloat16_t*>(attn_q), reinterpret_cast<xbfloat16_t*>(attn_k),
-                    reinterpret_cast<xbfloat16_t*>(attn_v), reinterpret_cast<xbfloat16_t*>(o_new_ws));
-      XPU_CHECK(XpuXbf16ToBf16<xbfloat16_t, bfloat16>(xctx, reinterpret_cast<xbfloat16_t*>(o_new_ws),
+                    reinterpret_cast<xbfloat16_t*>(attn_v), reinterpret_cast<xbfloat16_t*>(output->GetPtr<T>()));
+      XPU_CHECK(XpuXbf16ToBf16<xbfloat16_t, bfloat16>(xctx, reinterpret_cast<xbfloat16_t*>(output->GetPtr<T>()),
                                                       reinterpret_cast<bfloat16*>(output->GetPtr<T>()),
                                                       static_cast<int64_t>(total_q_tokens) * num_heads_ * v_head_dim_));
     } else {
@@ -403,9 +401,10 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
     float* lse_prefix_T_all = lse_base + 3 * total_q_H;
 
     // ── Full-batch self-attention with LSE (new Q × new K/V, causal) ──────
-    // Output: o_new_ws (Region B front) + lse_new (zone [0]). KV side uses qlod (self-attention KV is
+    // Output: o_new (hb1 back) + lse_new (zone [0]). KV side uses qlod (self-attention KV is
     // the NEW tokens, NOT kvlod which includes the prefix). attn_q/attn_k/attn_v were resolved above —
-    // xbf16 on the fast path, bf16 otherwise.
+    // xbf16 on the fast path, bf16 otherwise. Inputs sit in q_ptr / reduce / hb1 FRONT; o_new in
+    // hb1 BACK — same buffer, disjoint halves, no overlap.
     {
       // ── Unified: if-branch only selects the attention template type (xbf16 vs T). ──
       // The XpuFlashMlaAttentionWithLse call itself is identical apart from T (all scalar args
@@ -422,9 +421,9 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
       // XpuFlashMlaAttentionWithLse<xbfloat16_t> is explicitly instantiated.
       if (enable_fast_xbfp16_attn_) {
         run_self_attn_lse(reinterpret_cast<xbfloat16_t*>(attn_q), reinterpret_cast<xbfloat16_t*>(attn_k),
-                          reinterpret_cast<xbfloat16_t*>(attn_v), reinterpret_cast<xbfloat16_t*>(o_new_ws));
+                          reinterpret_cast<xbfloat16_t*>(attn_v), reinterpret_cast<xbfloat16_t*>(o_new));
       } else {
-        run_self_attn_lse(attn_q, attn_k, attn_v, o_new_ws);
+        run_self_attn_lse(attn_q, attn_k, attn_v, o_new);
       }
     }
 
@@ -440,7 +439,7 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
     }
 
     // ── Chunk loop: prefix pipeline (Phase 3-6) + cross-attention (Phase 8) + lse_prefix permute ──
-    // Each chunk writes its o_prefix slice (Region B back) and lse_prefix_T slice (zone [3]) at its
+    // Each chunk writes its o_prefix slice (hb1 front) and lse_prefix_T slice (zone [3]) at its
     // own token offset; together they tile the full batch in token order, ready for the merge below.
     const Tensor& chunk_kv_batch_starts_host = *inputs.chunk_kv_batch_starts_host;
     const int* chunk_kv_batch_starts_ptr = chunk_kv_batch_starts_host.GetPtr<int>();
@@ -450,49 +449,41 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
     if (num_chunks == 0) {
       // Fallback: single chunk = entire batch
         STATUS_CHECK_RETURN((ForwardMlaChunk<SCALAR_T, CACHE_T, KV_DTYPE>(
-          inputs, 0, batch_size, batch_size, max_tokens, total_prefix_tokens, max_prefix_per_req, total_q_tokens, q_ptr,
-          latent_cache_ptr, k_workspace, v_workspace, xctx, kv_cache_layer_ptr, output->GetPtr<T>(), context_,
-          workspace_buffer_, num_heads_, qk_nope_head_dim_, qk_rope_head_dim_, v_head_dim_, kv_lora_rank_,
-          block_token_num_, attn_scale_, enable_fast_xbfp16_attn_, o_new_ws, o_prefix_ws)));
+          inputs, 0, batch_size, batch_size, max_tokens, total_prefix_tokens, max_prefix_per_req, total_q_tokens,
+          q_ptr, latent_cache_ptr, xctx, kv_cache_layer_ptr, context_, workspace_buffer_, num_heads_,
+          qk_nope_head_dim_, qk_rope_head_dim_, v_head_dim_, kv_lora_rank_, block_token_num_, attn_scale_,
+          enable_fast_xbfp16_attn_, o_prefix)));
     } else {
       for (size_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
         const int chunk_start = chunk_kv_batch_starts_ptr[chunk_idx];
         const int chunk_end = chunk_kv_batch_starts_ptr[chunk_idx + 1];
         STATUS_CHECK_RETURN((ForwardMlaChunk<SCALAR_T, CACHE_T, KV_DTYPE>(
             inputs, chunk_start, chunk_end, batch_size, max_tokens, total_prefix_tokens, max_prefix_per_req,
-            total_q_tokens, q_ptr, latent_cache_ptr, k_workspace, v_workspace, xctx, kv_cache_layer_ptr,
-            output->GetPtr<T>(), context_, workspace_buffer_, num_heads_, qk_nope_head_dim_, qk_rope_head_dim_,
-            v_head_dim_, kv_lora_rank_, block_token_num_, attn_scale_, enable_fast_xbfp16_attn_, o_new_ws,
-            o_prefix_ws)));
+            total_q_tokens, q_ptr, latent_cache_ptr, xctx, kv_cache_layer_ptr, context_, workspace_buffer_,
+            num_heads_, qk_nope_head_dim_, qk_rope_head_dim_, v_head_dim_, kv_lora_rank_, block_token_num_,
+            attn_scale_, enable_fast_xbfp16_attn_, o_prefix)));
       }
     }
 
     // ── Deferred full-batch merge (o_new ⊕ o_prefix, weighted by LSE) ─────
-    // By here the fast-path scratch buffers are all dead: the full-batch self-attention consumed
-    // k_xbf16 (reduce_buffer) before the loop, and the loop's last cross-attention consumed q_xbf16
-    // (hb1 = k_workspace). Since o_prefix_ws is packed right after o_new_ws, the two xbf16 outputs are
-    // one contiguous block — the fast path casts them back to bf16 in a SINGLE kernel into
-    // hidden_buffer_1 (k_workspace; q_xbf16 dead), o_new_bf16 front + o_prefix_bf16 back, then merges
-    // into hidden_buffer_0 (= output). Merge runs in bf16. Non-fast merges the bf16 outputs directly.
-    // The merge reads o_new_ws + lse_new_T (this function) and o_prefix_ws + lse_prefix_T_all (loop).
+    // By here the attention inputs are all dead: the full-batch self-attention consumed k_xbf16
+    // (reduce_buffer) and v_xbf16 (hb1 front) before the loop, and the loop's last cross-attention
+    // consumed q_xbf16 (q_nope_rope buffer). o_prefix (hb1 front) ‖ o_new (hb1 back) are contiguous
+    // xbf16 — the fast path casts the pair back to bf16 in a SINGLE IN-PLACE kernel on hb1 itself,
+    // then merges (bf16) from hb1 into hidden_buffer_0 (= output). Non-fast merges the T outputs
+    // directly. The merge reads o_new + lse_new_T (this function) and o_prefix + lse_prefix_T_all.
     {
-      const int64_t merge_elems = static_cast<int64_t>(total_q_tokens) * num_heads_ * v_head_dim_;
-      // ── Unified: if-branch only sets the merge input pointers. ──
-      // Fast path casts the contiguous xbf16 o_new_ws‖o_prefix_ws pair back to bf16 into
-      // hidden_buffer_1 (k_workspace; q_xbf16 dead), then merges from there. Non-fast merges
-      // the T outputs in place. The XpuAttentionMergeState call is identical apart from T.
-      // Plain if — all pointers are reinterpret_cast into the lambda's auto*
+      // ── Unified: if-branch only casts the contiguous xbf16 pair in-place. ──
+      // merge inputs stay at their hb1 addresses; the XpuAttentionMergeState call is identical
+      // apart from T. Plain if — all pointers are reinterpret_cast into the lambda's auto*
       // params and XpuXbf16ToBf16's params, and both template instantiations exist in the wrapper .cpp.
-      T* merge_a = o_new_ws;
-      T* merge_b = o_prefix_ws;
+      T* merge_a = o_new;     // hb1 back  (o_new)
+      T* merge_b = o_prefix;  // hb1 front (o_prefix)
       if (enable_fast_xbfp16_attn_) {
-        // o_new_ws‖o_prefix_ws are contiguous xbf16 (o_prefix_ws packed right after o_new_ws), so a
-        // SINGLE cast of 2*merge_elems lands both outputs in hidden_buffer_1 (q_xbf16 dead):
-        // o_new_bf16 front, o_prefix_bf16 back — the fused output cast the plan calls for.
-        merge_a = k_workspace;                // hidden_buffer_1 front (o_new_bf16)
-        merge_b = k_workspace + merge_elems;  // hidden_buffer_1 back  (o_prefix_bf16)
-        XPU_CHECK(XpuXbf16ToBf16<xbfloat16_t, bfloat16>(xctx, reinterpret_cast<xbfloat16_t*>(o_new_ws),
-                                                        reinterpret_cast<bfloat16*>(merge_a), 2 * merge_elems));
+        // SINGLE in-place cast of the contiguous pair: o_prefix_bf16 (hb1 front) + o_new_bf16 (hb1
+        // back). Nothing in hb1 is live anymore, so overwriting it in place is safe.
+        XPU_CHECK(XpuXbf16ToBf16<xbfloat16_t, bfloat16>(xctx, reinterpret_cast<xbfloat16_t*>(o_prefix),
+                                                        reinterpret_cast<bfloat16*>(o_prefix), 2 * merge_elems));
       }
       // Common merge call — merge_a/merge_b were resolved above (xbf16-cast or direct T).
       // Fast path always merges as bfloat16 (cast just happened); non-fast merges as T.
@@ -519,26 +510,26 @@ namespace {
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 Status ForwardMlaChunk(const FlashMlaAttentionInputs& inputs, int chunk_start, int chunk_end, int batch_size,
                        int max_tokens, int total_prefix_tokens, int max_prefix_per_req, int total_q_tokens,
-                       SCALAR_T* q_ptr, SCALAR_T* latent_cache_ptr, SCALAR_T* k_workspace, SCALAR_T* v_workspace,
-                       xdnn::Context* xctx, SCALAR_T* kv_cache_layer_ptr, SCALAR_T* output_ptr,
-                       const std::shared_ptr<Context>& context_, const std::shared_ptr<Tensor>& workspace_buffer_,
-                       int num_heads_, uint32_t qk_nope_head_dim_, uint32_t qk_rope_head_dim_, uint32_t v_head_dim_,
+                       SCALAR_T* q_ptr, SCALAR_T* latent_cache_ptr, xdnn::Context* xctx,
+                       SCALAR_T* kv_cache_layer_ptr, const std::shared_ptr<Context>& context_,
+                       const std::shared_ptr<Tensor>& workspace_buffer_, int num_heads_,
+                       uint32_t qk_nope_head_dim_, uint32_t qk_rope_head_dim_, uint32_t v_head_dim_,
                        uint32_t kv_lora_rank_, int block_token_num_, float attn_scale_, bool enable_fast_xbfp16_attn,
-                       SCALAR_T* o_new_ws, SCALAR_T* o_prefix_ws) {
+                       SCALAR_T* o_prefix) {
   using T = SCALAR_T;
 
   // On the xbf16 fast path (bf16 template only), ForwardT has already cast the full-batch q to xbf16
-  // and left it in k_workspace (hidden_buffer_1) [total_q, H, qk_head]; this chunk reads only that
-  // query (chunk_attn_q below) for the prefix cross-attention. new_k / new_v (k_xbf16 in v_workspace /
-  // reduce_buffer, v_xbf16 in o_prefix_ws) were already consumed by ForwardT's full-batch self-
-  // attention, so they are NOT read here — the cross-attention output simply overwrites o_prefix_ws
-  // (the now-dead v_xbf16). o_new_ws / v_workspace / output_ptr are unused in this function (self-
-  // attention and the merge are hoisted to ForwardT). fp16/fp32 discard the fast-path branches entirely.
-  // Upper layer guarantees enable_fast_xbfp16_attn is true only when T == bfloat16, so fast_path is
-  // always false for fp16/fp32 instantiations at runtime. The if (fast_path) branches below use
-  // reinterpret_cast into auto* lambda params (or explicitly instantiated xbf16/float16 templates),
-  // so they compile cleanly under all instantiations — no if constexpr needed in the chunk body.
-  // All kernel params use reinterpret_cast to fixed types (xbfloat16_t*/float16*/bfloat16*).
+  // IN-PLACE in the q_nope_rope buffer — this chunk reads only that query (chunk_attn_q below) for
+  // the prefix cross-attention. new_k / new_v (k_xbf16 in reduce_buffer, v_xbf16 in hidden_buffer_1's
+  // front) were already consumed by ForwardT's full-batch self-attention, so they are NOT read here —
+  // the cross-attention output simply overwrites o_prefix (hb1 front, the now-dead v_xbf16). The
+  // prefix pipeline temporaries live in the layer_workspace (Region A). fp16/fp32 discard the
+  // fast-path branches entirely. Upper layer guarantees enable_fast_xbfp16_attn is true only when
+  // T == bfloat16, so fast_path is always false for fp16/fp32 instantiations at runtime. The
+  // if (fast_path) branches below use reinterpret_cast into auto* lambda params (or explicitly
+  // instantiated xbf16/float16 templates), so they compile cleanly under all instantiations — no if
+  // constexpr needed in the chunk body. All kernel params use reinterpret_cast to fixed types
+  // (xbfloat16_t*/float16*/bfloat16*).
   bool fast_path = enable_fast_xbfp16_attn;
 
   // ── Chunk-scoped offsets ───────────────────────────────────────────────
@@ -595,16 +586,15 @@ Status ForwardMlaChunk(const FlashMlaAttentionInputs& inputs, int chunk_start, i
   // ── Buffer pointers (chunk-local offsets) ──────────────────────────────
   // This chunk runs ONLY the prefix cross-attention (Phase 8). Self-attention (new Q × new K/V) and
   // the final merge are hoisted to full-batch calls in ForwardT, so new_k/new_v (k_xbf16/v_xbf16) are
-  // never read here — only the new-token query. Non-fast: new_q in q_nope_rope (q_ptr). Fast: q_xbf16
-  // left by ForwardT's cast chain in hidden_buffer_1 (k_workspace). Both share the qk_head per-token
-  // stride, so the same chunk offset indexes either.
-  T* chunk_attn_q = fast_path ? (k_workspace + chunk_q_tokens_offset * num_heads_ * qk_head_dim)  // q_xbf16 (hb1)
-                              : (q_ptr + chunk_q_tokens_offset * num_heads_ * qk_head_dim);       // new_q
+  // never read here — only the new-token query. q was cast to xbf16 IN-PLACE on the fast path, so
+  // q_xbf16 sits in the SAME q_nope_rope buffer as bf16 q (no hidden_buffer_1 detour): fast and
+  // non-fast index the same q_ptr with the same per-token qk_head stride.
+  T* chunk_attn_q = q_ptr + chunk_q_tokens_offset * num_heads_ * qk_head_dim;
 
-  // Cross-attention output → Region B back (o_prefix_ws), at this chunk's token offset. On the fast
-  // path this buffer aliases v_xbf16, but ForwardT's full-batch self-attention has ALREADY consumed
+  // Cross-attention output → o_prefix (hidden_buffer_1 FRONT), at this chunk's token offset. On the
+  // fast path this region held v_xbf16, but ForwardT's full-batch self-attention has ALREADY consumed
   // all of v_xbf16 before this loop begins, so overwriting it per chunk is safe.
-  T* chunk_o_prefix = o_prefix_ws + chunk_q_tokens_offset * num_heads_ * v_head_dim_;
+  T* chunk_o_prefix = o_prefix + chunk_q_tokens_offset * num_heads_ * v_head_dim_;
 
   // ── layer_workspace layout (sequential, per chunk) ─────────────────────
   // [prefix_kv_c][prefix_k_pe][prefix_kv_proj][prefix_k][prefix_v]
@@ -747,7 +737,7 @@ Status ForwardMlaChunk(const FlashMlaAttentionInputs& inputs, int chunk_start, i
 
   // ── Phase 8: Cross-attention with LSE (new Q × prefix K/V, non-causal) ─
   // Input:  chunk_attn_q, prefix_k/prefix_v (layer_workspace Region A; xbf16 on the fast path)
-  // Output: chunk_o_prefix → Region B back [T_q_ch * H * v_head]
+  // Output: chunk_o_prefix → o_prefix (hb1 front) [T_q_ch * H * v_head]
   //         lse_prefix → latent_cache zone [2] (float, at this chunk's token offset)
   // ── Unified: if-branch only selects the attention template type (xbf16 vs T). ──
   // The XpuFlashMlaAttentionWithLse call is identical apart from T — all scalar args and the

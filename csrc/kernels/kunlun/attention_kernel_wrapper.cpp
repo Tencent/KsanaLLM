@@ -387,7 +387,7 @@ template int XpuDpskDecodeRotaryEmbeddingV2<bfloat16, xbfloat16_t, float, int64_
                                                                                    int64_t, int64_t, int64_t);
 
 // ── xbfloat16 ("fast bf16") cast helpers ─────────────────────────────────────
-// Both wrap xdnn::init_te (baidu::xpu::api::init_te<TX, TY>), out-of-place.
+// Both wrap xdnn::init_te (baidu::xpu::api::init_te<TX, TY>), in-place.
 
 template <typename T_IN, typename T_OUT>
 int XpuBf16ToXbf16(xdnn::Context* ctx, const T_IN* in, T_OUT* out, int64_t len) {

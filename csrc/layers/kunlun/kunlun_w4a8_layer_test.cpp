@@ -252,6 +252,16 @@ class TestableFlashMlaAttentionLayer : public FlashMlaAttentionLayer {
     block_size_ = kBlockTokenNum * (kKvLoraRank + kQkRopeHeadDim) * sizeof(uint16_t);
 
     size_t ws_bytes = GetWorkspaceSize();
+    // Region-A-only workspace (Region B removed with the in-place xbf16 casts): the size must be
+    // exactly the prefix-temporary budget — Region A sized by max_chunked_kv_tokens_, nothing else.
+    {
+      const size_t kQkHeadDim = kQkNopeHeadDim + kQkRopeHeadDim;
+      const size_t elem_size = (dtype == DataType::TYPE_FP32) ? 4 : 2;
+      const size_t region_a_elems =
+          max_chunked_kv_tokens_ * (kKvLoraRank + kQkRopeHeadDim +
+                                    kNumHeads * (kQkNopeHeadDim + kVHeadDim + kQkHeadDim + kVHeadDim));
+      EXPECT_EQ(ws_bytes, region_a_elems * elem_size) << "workspace must be Region A only (no Region B)";
+    }
     workspace_buffer_ =
         std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, std::vector<size_t>{ws_bytes});
   }
@@ -1281,8 +1291,11 @@ TEST_F(KunlunW4A8LayerTest, FlashMlaAttentionBf16) {
   size_t k_ws_size = kTotalTokens * kNumHeads * kQHeadDim;
   Tensor k_buffer(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {k_ws_size});
 
-  // [27] v_buffer workspace
-  size_t v_ws_size = kTotalTokens * kNumHeads * kVHeadDim;
+  // [27] v_buffer workspace (= reduce_buffer). Since the layer SWAPS the RoPE k/v targets — new_k
+  // (H*qk_head_dim) lands in v_buffer, new_v (H*v_head_dim) lands in k_buffer — v_buffer must be
+  // sized for new_k. This mirrors production, where reduce_buffer's per-token capacity is
+  // head_num * max(qk_head_dim, v_head_dim) (forwarding_context.cpp), i.e. H*qk_head_dim here.
+  size_t v_ws_size = kTotalTokens * kNumHeads * kQHeadDim;
   Tensor v_buffer(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {v_ws_size});
 
   // [28] qlod HOST: [batch+1] int32
@@ -1396,16 +1409,17 @@ TEST_F(KunlunW4A8LayerTest, FlashMlaAttentionBf16) {
   EXPECT_EQ(batch0_finite, kSeqLen0 * kOutDim) << "Batch0 outputs contain NaN/Inf";
 
   // ── CPU naive causal attention reference for batch0 ──
-  // After Forward, k_buffer=[tokens, heads, qk_head_dim], v_buffer=[tokens, heads, v_head_dim]
-  // q_tensor has been modified in-place (RoPE applied to rope portion).
-  // Read them back and compute naive attention for batch0 (seq_len=3).
+  // After Forward, the layer SWAPS the RoPE k/v targets: new_k=[tokens, heads, qk_head_dim] lands in
+  // v_buffer (reduce_buffer) and new_v=[tokens, heads, v_head_dim] lands in k_buffer (hidden_buffer_1).
+  // q_tensor has been modified in-place (RoPE applied to rope portion). Read them back from the
+  // swapped buffers and compute naive attention for batch0 (seq_len=3).
   const int kQkHeadDim = kQkNopeHeadDim + kQkRopeHeadDim;  // 192
   std::vector<uint16_t> h_q_after(kTotalTokens * kNumHeads * kQkHeadDim);
   std::vector<uint16_t> h_k(kTotalTokens * kNumHeads * kQkHeadDim);
   std::vector<uint16_t> h_v(kTotalTokens * kNumHeads * kVHeadDim);
   Memcpy(h_q_after.data(), q_tensor.GetPtr<void>(), h_q_after.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
-  Memcpy(h_k.data(), k_buffer.GetPtr<void>(), h_k.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
-  Memcpy(h_v.data(), v_buffer.GetPtr<void>(), h_v.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(h_k.data(), v_buffer.GetPtr<void>(), h_k.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(h_v.data(), k_buffer.GetPtr<void>(), h_v.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
 
   // Naive causal attention for batch0 (tokens 0..kSeqLen0-1), first head only (spot-check)
   float prefill_alpha = (1.0f / std::sqrt(static_cast<float>(kQkHeadDim))) *
@@ -1717,13 +1731,15 @@ TEST_F(KunlunW4A8LayerTest, FlashMlaAttentionFastBf16) {
   Memcpy(h_out_ref.data(), output.GetPtr<void>(), h_out_ref.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
 
   // Confirm the golden output via CPU-naive causal attention (batch0, head 0, last token).
+  // The layer SWAPS the RoPE k/v targets: new_k lands in v_buffer (reduce_buffer), new_v in k_buffer
+  // (hidden_buffer_1) — read them back from the swapped buffers.
   const int kQkHeadDim = kQkNopeHeadDim + kQkRopeHeadDim;
   std::vector<uint16_t> h_q_after(kTotalTokens * kNumHeads * kQkHeadDim);
   std::vector<uint16_t> h_k(kTotalTokens * kNumHeads * kQkHeadDim);
   std::vector<uint16_t> h_v(kTotalTokens * kNumHeads * kVHeadDim);
   Memcpy(h_q_after.data(), q_tensor.GetPtr<void>(), h_q_after.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
-  Memcpy(h_k.data(), k_buffer.GetPtr<void>(), h_k.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
-  Memcpy(h_v.data(), v_buffer.GetPtr<void>(), h_v.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(h_k.data(), v_buffer.GetPtr<void>(), h_k.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(h_v.data(), k_buffer.GetPtr<void>(), h_v.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
 
   float softmax_scale = 1.0f / std::sqrt(static_cast<float>(kQkHeadDim));
   int check_token = kSeqLen0 - 1;
@@ -1972,8 +1988,13 @@ TEST_F(KunlunW4A8LayerTest, FlashMlaAttentionPrefixBf16) {
   }
 
   // ── Shared scratch / metadata ──
-  size_t k_ws = static_cast<size_t>(La) * kNumHeads * kQkHeadDim;
-  size_t v_ws = static_cast<size_t>(La) * kNumHeads * kVHeadDim;
+  // The layer SWAPS the RoPE k/v targets: new_k (H*qk_head_dim) lands in v_buffer (reduce_buffer),
+  // new_v (H*v_head_dim) in k_buffer (hidden_buffer_1) — v_buffer must be sized for new_k (mirrors
+  // production reduce capacity H*max(qk_head_dim, v_head_dim)). In the prefix phase k_buffer also
+  // holds o_new in its back half (v front + o_new back = 2*total_q*H*v_head), mirroring production
+  // hb1's per-token capacity H*(qk_nope+v_head) at max_step=La.
+  size_t k_ws = static_cast<size_t>(La) * kNumHeads * kMlaKvHeadDim;
+  size_t v_ws = static_cast<size_t>(La) * kNumHeads * kQkHeadDim;
   Tensor k_buffer(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {k_ws});
   Tensor v_buffer(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {v_ws});
   Tensor kv_list(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {1});
@@ -2316,11 +2337,15 @@ TEST_F(KunlunW4A8LayerTest, FlashMlaAttentionPrefixFastBf16) {
     std::copy_n(&kpe_bf[static_cast<size_t>(t) * kR], kR, &latentA_bf[static_cast<size_t>(t) * kLatentDim + kK]);
   }
 
-  // Scratch sized for the fast cast chain: k_xbf16 (width qk_head_dim) rotates through v_buffer, so both
-  // k_buffer and v_buffer must carry the wider qk_head_dim layout to avoid an OOB write.
-  size_t ws = static_cast<size_t>(La) * kNumHeads * kQkHeadDim;
-  Tensor k_buffer(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {ws});
-  Tensor v_buffer(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {ws});
+  // The layer SWAPS the RoPE k/v targets and casts in-place: new_k (H*qk_head_dim) lands in
+  // v_buffer (reduce_buffer) — v_buffer must be sized for new_k (mirrors production reduce capacity
+  // H*max(qk_head_dim, v_head_dim)). k_buffer (hidden_buffer_1) holds new_v in its front half and,
+  // in the prefix phase, o_new in its back half (v front + o_new back = 2*total_q*H*v_head),
+  // mirroring production hb1's per-token capacity H*(qk_nope+v_head) at max_step=La.
+  size_t k_ws = static_cast<size_t>(La) * kNumHeads * kMlaKvHeadDim;
+  size_t v_ws = static_cast<size_t>(La) * kNumHeads * kQkHeadDim;
+  Tensor k_buffer(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {k_ws});
+  Tensor v_buffer(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {v_ws});
   Tensor kv_list(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {1});
   Tensor kv_cache_offset(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {1});
   Tensor rotary_mask(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {1});

@@ -82,17 +82,16 @@ int XpuSplitRopeNeox(xdnn::Context* ctx, const T* qkv, const T* cos_sin_cache, c
 
 // ── xbfloat16 ("fast bf16") cast helpers ─────────────────────────────────────
 
-// bf16 → xbf16 cast (out-of-place; in and out must NOT alias).
-// Wraps xdnn::init_te (baidu::xpu::api::init_te<TX, TY>). Used at the attention
-// entry to cast q/k/v from bf16 to xbf16 in the fast-bf16 path.
+// bf16 → xbf16 cast. Wraps xdnn::init_te (baidu::xpu::api::init_te<TX, TY>).
+// Used at the attention entry to cast q/k/v from bf16 to xbf16 in the fast-bf16 path.
+// Equal-width (2-byte) cast: supports in-place (in == out).
 // Explicit instantiation: <bfloat16, xbfloat16_t>.
 template <typename T_IN, typename T_OUT>
 int XpuBf16ToXbf16(xdnn::Context* ctx, const T_IN* in, T_OUT* out, int64_t len);
 
-// xbf16 → bf16 cast (out-of-place; in and out must NOT alias).
-// Wraps xdnn::init_te (baidu::xpu::api::init_te<TX, TY>), symmetric with
-// XpuBf16ToXbf16. NOTE: the SDK has no cus_cast<xbfloat16, bfloat16> instance —
-// init_te is the linked path. Used before prefill merge, which runs in bf16.
+// xbf16 → bf16 cast. Wraps xdnn::init_te (baidu::xpu::api::init_te<TX, TY>), symmetric with XpuBf16ToXbf16.
+// Used before prefill merge to cast o_new/o_prefix from xbf16 to bf16 in the fast-bf16 path.
+// Equal-width (2-byte) cast: supports in-place (in == out). Used before prefill merge, which runs in bf16.
 // Explicit instantiation: <xbfloat16_t, bfloat16>.
 template <typename T_IN, typename T_OUT>
 int XpuXbf16ToBf16(xdnn::Context* ctx, const T_IN* in, T_OUT* out, int64_t len);

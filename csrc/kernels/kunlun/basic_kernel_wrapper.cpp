@@ -136,10 +136,9 @@ template int XpuCast<bfloat16, bfloat16>(xpukernel::Context*, const bfloat16*, b
 template int XpuCast<int32_t, int64_t>(xpukernel::Context*, const int32_t*, int64_t*, int64_t);
 template int XpuCast<int64_t, int32_t>(xpukernel::Context*, const int64_t*, int32_t*, int64_t);
 
-// Dispatch out-of-place device cast by runtime (src_dtype, dst_dtype) to the
-// matching XpuCast<TX,TY> instantiation. ctx/src/dst/dtypes follow the header
-// contract; returns 0 on success, -1 if the pair is not one of the 6 supported
-// directions (fp32/fp16/bf16 pairwise).
+// Dispatch device cast by runtime (src_dtype, dst_dtype) to the matching XpuCast<TX,TY> instantiation.
+// ctx/src/dst/dtypes follow the header contract; supports 6 directions (fp32/fp16/bf16 pairwise).
+// Equal-width 2-byte directions (fp16<->bf16) accept src == dst (in-place, bit-identical).
 int XpuCastDeviceTensor(xpukernel::Context* ctx, const void* src, DataType src_dtype, void* dst, DataType dst_dtype,
                         int64_t len) {
   if (src_dtype == DataType::TYPE_FP32 && dst_dtype == DataType::TYPE_FP16) {

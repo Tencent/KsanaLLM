@@ -437,16 +437,26 @@ Status CommonModelWeightLoader::CastDeviceTensorType(Tensor& input_tensor, DataT
   }
 #endif
 #ifdef ENABLE_KUNLUN
-  // Kunlun has no in-place cast kernel: always allocate a new tensor and cast
-  // out-of-place via XpuCast (device-side). Note bf16<->fp16 here diverges from
-  // the CUDA branch (which casts in-place) — callers must use the rewritten
-  // input_tensor reference, not a cached pointer to the old buffer.
-  Tensor new_tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape);
   auto* ctx = static_cast<xpytorch::xpu::api::Context*>(
       GetXpuKernelCtxPtr(context_->device.get(), context_->device->GetMemoryManageStream()));
-  XPU_CHECK(XpuCastDeviceTensor(ctx, input_tensor.GetPtr<void>(), input_tensor.dtype, new_tensor.GetPtr<void>(),
-                                new_dtype, input_tensor.GetElementNumber()));
-  input_tensor = new_tensor;
+  if ((input_tensor.dtype == DataType::TYPE_BF16 && new_dtype == DataType::TYPE_FP16) ||
+      (input_tensor.dtype == DataType::TYPE_FP16 && new_dtype == DataType::TYPE_BF16)) {
+    // Equal-width (2-byte) bf16<->fp16 cast: in-place with the SAME pointer.
+    XPU_CHECK(XpuCastDeviceTensor(ctx, input_tensor.GetPtr<void>(), input_tensor.dtype, input_tensor.GetPtr<void>(),
+                                  new_dtype, input_tensor.GetElementNumber()));
+    input_tensor.dtype = new_dtype;
+  } else if ((input_tensor.dtype == DataType::TYPE_FP32 && new_dtype == DataType::TYPE_FP16) ||
+             (input_tensor.dtype == DataType::TYPE_FP16 && new_dtype == DataType::TYPE_FP32) ||
+             (input_tensor.dtype == DataType::TYPE_FP32 && new_dtype == DataType::TYPE_BF16) ||
+             (input_tensor.dtype == DataType::TYPE_BF16 && new_dtype == DataType::TYPE_FP32)) {
+    // Width-changing fp32 <-> fp16/bf16: out-of-place into a new tensor.
+    Tensor new_tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape);
+    XPU_CHECK(XpuCastDeviceTensor(ctx, input_tensor.GetPtr<void>(), input_tensor.dtype, new_tensor.GetPtr<void>(),
+                                  new_dtype, input_tensor.GetElementNumber()));
+    input_tensor = new_tensor;
+  } else {
+    KLLM_THROW(fmt::format("Unsupported tensor cast from type {} to {}", input_tensor.dtype, new_dtype));
+  }
 #endif
   return Status();
 }

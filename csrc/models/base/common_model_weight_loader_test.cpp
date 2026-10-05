@@ -4,6 +4,7 @@
 
 #include "models/base/common_model_weight_loader.h"
 
+#include <cmath>
 #include <memory>
 #include <random>
 #include <vector>
@@ -526,6 +527,81 @@ TEST_F(CommonModelWeightLoaderTest, CastDeviceTensorTypeTest) {
     EXPECT_THROW(weight_loader.CastDeviceTensorType(device_tensor, TYPE_UINT8, kDeviceRank), std::exception);
   }
 
+#endif
+}
+
+// Kunlun branch of CastDeviceTensorType: equal-width bf16<->fp16 directions cast IN-PLACE (the
+// tensor keeps its device pointer, only dtype is rewritten), matching the CUDA branch semantics;
+// width-changing fp32 directions stay out-of-place (new device buffer). The pointer-identity
+// assertion mirrors the CUDA cases 5/6 above.
+TEST_F(CommonModelWeightLoaderTest, CastDeviceTensorTypeKunlunInPlaceTest) {
+#ifdef ENABLE_KUNLUN
+  constexpr int kDeviceRank = 0;
+  CommonModelWeightLoader weight_loader(model_config_, env_, context_);
+
+  // bf16 -> fp16: in-place — same pointer, dtype rewritten.
+  {
+    const size_t rows = 16, cols = 40;
+    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {rows, cols});
+    void* original_ptr = device_tensor.GetPtr<void>();
+
+    Status status = weight_loader.CastDeviceTensorType(device_tensor, TYPE_FP16, kDeviceRank);
+    EXPECT_TRUE(status.OK());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    EXPECT_EQ(device_tensor.dtype, TYPE_FP16);
+    EXPECT_EQ(device_tensor.GetPtr<void>(), original_ptr) << "bf16->fp16 must keep the same pointer (in-place)";
+  }
+
+  // fp16 -> bf16: in-place — same pointer, dtype rewritten.
+  {
+    const size_t rows = 16, cols = 40;
+    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {rows, cols});
+    void* original_ptr = device_tensor.GetPtr<void>();
+
+    Status status = weight_loader.CastDeviceTensorType(device_tensor, TYPE_BF16, kDeviceRank);
+    EXPECT_TRUE(status.OK());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    EXPECT_EQ(device_tensor.dtype, TYPE_BF16);
+    EXPECT_EQ(device_tensor.GetPtr<void>(), original_ptr) << "fp16->bf16 must keep the same pointer (in-place)";
+  }
+
+  // Numerical anchor: fp32 -> fp16 -> (in-place) bf16 -> fp32 round-trip must track the input —
+  // catches a silent bit-copy / no-op that would make the pointer checks above pass trivially.
+  {
+    const size_t n = 256;
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    std::vector<float> host_f32(n);
+    for (auto& v : host_f32) v = dist(rng);
+
+    Tensor cast_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {n});
+    MemcpyAsync(cast_tensor.GetPtr<void>(), host_f32.data(), cast_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    ASSERT_TRUE(weight_loader.CastDeviceTensorType(cast_tensor, TYPE_FP16, kDeviceRank).OK());
+    ASSERT_TRUE(weight_loader.CastDeviceTensorType(cast_tensor, TYPE_BF16, kDeviceRank).OK());  // in-place
+    ASSERT_TRUE(weight_loader.CastDeviceTensorType(cast_tensor, TYPE_FP32, kDeviceRank).OK());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    std::vector<float> round_trip(n);
+    MemcpyAsync(round_trip.data(), cast_tensor.GetPtr<void>(), cast_tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+    for (size_t i = 0; i < n; ++i) {
+      EXPECT_NEAR(round_trip[i], host_f32[i], 3e-2f * (std::fabs(host_f32[i]) + 1.0f))
+          << "fp32->fp16->bf16(in-place)->fp32 round-trip diverged at [" << i << "]";
+    }
+  }
+
+  // Unsupported dtype pair must throw explicitly (mirrors the CUDA case 8): anything outside the
+  // fp32/fp16/bf16 pairwise set is rejected up front with a clear message, before any allocation.
+  {
+    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {10, 20});
+    EXPECT_THROW(weight_loader.CastDeviceTensorType(device_tensor, TYPE_UINT8, kDeviceRank), std::exception);
+  }
 #endif
 }
 

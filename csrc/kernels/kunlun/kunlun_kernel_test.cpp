@@ -496,8 +496,8 @@ TEST_F(KunlunKernelWrapperTest, FusedAddLayerNormNoBiasTest) {
 
   {
     XpuTimer timer("XpuFusedAddLayerNormNoBias", stream);
-    ASSERT_EQ(0, (XpuFusedAddLayerNorm<float, float>(ctx, dev_input, dev_residual, dev_weight, /*bias=*/nullptr, m, n,
-                                                     eps)));
+    ASSERT_EQ(
+        0, (XpuFusedAddLayerNorm<float, float>(ctx, dev_input, dev_residual, dev_weight, /*bias=*/nullptr, m, n, eps)));
   }
 
   std::vector<float> out_input(m * n), out_residual(m * n);
@@ -808,6 +808,211 @@ TEST_F(KunlunKernelWrapperTest, CastDeviceTensorDispatchTest) {
   XPU_CHECK(xpu_free(dev_bf16));
   XPU_CHECK(xpu_free(dev_f16_ref));
   XPU_CHECK(xpu_free(dev_f32_out));
+}
+
+// XpuCastDeviceTensor dispatch layer IN-PLACE: the equal-width fp16<->bf16 directions must accept
+// src == dst (the entry point CastDeviceTensorType's Kunlun in-place branch relies on). Method per
+// CastFp16Bf16InPlaceTest: identical source bits through an out-of-place golden and an aliased
+// in-place run must be BIT-IDENTICAL; a raw uint16 mismatch is an aliasing hazard.
+TEST_F(KunlunKernelWrapperTest, CastDeviceTensorDispatchInPlaceTest) {
+  constexpr int64_t n = 256;
+  std::mt19937 rng(1717);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::vector<float> host_f32(n);
+  for (auto& v : host_f32) v = dist(rng);
+
+  float* dev_f32;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_f32), n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_f32, host_f32.data(), n * sizeof(float), XPU_HOST_TO_DEVICE));
+
+  // fp16 → bf16 in-place through the dispatch layer.
+  {
+    float16* dev_src;
+    bfloat16* dev_golden;
+    uint16_t* dev_io;
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_src), n * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_golden), n * sizeof(bfloat16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_io), n * sizeof(uint16_t), XPU_MEM_MAIN));
+
+    ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_f32, DataType::TYPE_FP32, reinterpret_cast<float16*>(dev_src),
+                                     DataType::TYPE_FP16, n));
+    ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_f32, DataType::TYPE_FP32, reinterpret_cast<float16*>(dev_io),
+                                     DataType::TYPE_FP16, n));
+    ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_src, DataType::TYPE_FP16, dev_golden, DataType::TYPE_BF16, n));
+    ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_io, DataType::TYPE_FP16, dev_io, DataType::TYPE_BF16, n));
+    XPU_CHECK(xpu_wait(stream));
+
+    std::vector<uint16_t> h_golden(n), h_inplace(n);
+    XPU_CHECK(xpu_memcpy(h_golden.data(), dev_golden, n * sizeof(uint16_t), XPU_DEVICE_TO_HOST));
+    XPU_CHECK(xpu_memcpy(h_inplace.data(), dev_io, n * sizeof(uint16_t), XPU_DEVICE_TO_HOST));
+    for (int64_t i = 0; i < n; ++i) {
+      EXPECT_EQ(h_golden[i], h_inplace[i]) << "dispatch fp16->bf16 in-place diverged from golden at [" << i << "]";
+    }
+    XPU_CHECK(xpu_free(dev_src));
+    XPU_CHECK(xpu_free(dev_golden));
+    XPU_CHECK(xpu_free(dev_io));
+  }
+
+  // bf16 → fp16 in-place through the dispatch layer.
+  {
+    bfloat16* dev_src;
+    float16* dev_golden;
+    uint16_t* dev_io;
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_src), n * sizeof(bfloat16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_golden), n * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_io), n * sizeof(uint16_t), XPU_MEM_MAIN));
+
+    ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_f32, DataType::TYPE_FP32, reinterpret_cast<bfloat16*>(dev_src),
+                                     DataType::TYPE_BF16, n));
+    ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_f32, DataType::TYPE_FP32, reinterpret_cast<bfloat16*>(dev_io),
+                                     DataType::TYPE_BF16, n));
+    ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_src, DataType::TYPE_BF16, dev_golden, DataType::TYPE_FP16, n));
+    ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_io, DataType::TYPE_BF16, dev_io, DataType::TYPE_FP16, n));
+    XPU_CHECK(xpu_wait(stream));
+
+    std::vector<uint16_t> h_golden(n), h_inplace(n);
+    XPU_CHECK(xpu_memcpy(h_golden.data(), dev_golden, n * sizeof(uint16_t), XPU_DEVICE_TO_HOST));
+    XPU_CHECK(xpu_memcpy(h_inplace.data(), dev_io, n * sizeof(uint16_t), XPU_DEVICE_TO_HOST));
+    for (int64_t i = 0; i < n; ++i) {
+      EXPECT_EQ(h_golden[i], h_inplace[i]) << "dispatch bf16->fp16 in-place diverged from golden at [" << i << "]";
+    }
+    XPU_CHECK(xpu_free(dev_src));
+    XPU_CHECK(xpu_free(dev_golden));
+    XPU_CHECK(xpu_free(dev_io));
+  }
+
+  XPU_CHECK(xpu_free(dev_f32));
+}
+
+// ── XpuCast fp16 ↔ bf16 in-place (input pointer == output pointer) ────────────
+// Question under test: does XpuCast survive aliasing the input and output at the
+// SAME device address when converting between the two 2-byte float types? fp16
+// (int16_t) and bf16 (uint16_t) have identical element width, so one allocation
+// can serve as both the source and the destination.
+//
+// Method (per direction): build an fp16/bf16 source from an fp32 host vector,
+// take an OUT-OF-PLACE golden conversion into a separate buffer, then re-run the
+// SAME conversion IN-PLACE on an aliased buffer initialized to the identical
+// source bits. Both runs feed identical inputs through identical kernels, so if
+// in-place is supported the two device buffers must be BIT-IDENTICAL. A raw
+// uint16 mismatch is therefore an aliasing hazard (a read-after-write clobber),
+// not a rounding artifact. Green = in-place supported; red = not supported.
+TEST_F(KunlunKernelWrapperTest, CastFp16Bf16InPlaceTest) {
+  static_assert(sizeof(float16) == 2 && sizeof(bfloat16) == 2, "fp16/bf16 must be 2-byte to alias in-place");
+  constexpr int64_t n = 256;
+  std::mt19937 rng(4242);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::vector<float> host_f32(n);
+  for (auto& v : host_f32) v = dist(rng);
+
+  float* dev_f32;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_f32), n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_f32, host_f32.data(), n * sizeof(float), XPU_HOST_TO_DEVICE));
+
+  // ---- Direction 1: fp16 → bf16 in-place ----
+  {
+    float16* dev_f16_src;
+    bfloat16* dev_bf_golden;
+    uint16_t* dev_io;  // aliased fp16-in / bf16-out buffer
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_f16_src), n * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_bf_golden), n * sizeof(bfloat16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_io), n * sizeof(uint16_t), XPU_MEM_MAIN));
+
+    // fp16 source, and an identical copy in the aliased buffer (same deterministic cast).
+    ASSERT_EQ(0, (XpuCast<float, float16>(xpuctx, dev_f32, dev_f16_src, n)));
+    ASSERT_EQ(0, (XpuCast<float, float16>(xpuctx, dev_f32, reinterpret_cast<float16*>(dev_io), n)));
+    // Out-of-place golden: fp16 → bf16 into a distinct buffer.
+    ASSERT_EQ(0, (XpuCast<float16, bfloat16>(xpuctx, dev_f16_src, dev_bf_golden, n)));
+    // In-place: fp16 → bf16 with x and y pointing at the same allocation.
+    {
+      XpuTimer timer("XpuCast<float16,bfloat16> in-place", stream);
+      ASSERT_EQ(0, (XpuCast<float16, bfloat16>(xpuctx, reinterpret_cast<const float16*>(dev_io),
+                                               reinterpret_cast<bfloat16*>(dev_io), n)));
+    }
+    XPU_CHECK(xpu_wait(stream));
+
+    std::vector<uint16_t> h_golden(n), h_inplace(n);
+    XPU_CHECK(xpu_memcpy(h_golden.data(), dev_bf_golden, n * sizeof(uint16_t), XPU_DEVICE_TO_HOST));
+    XPU_CHECK(xpu_memcpy(h_inplace.data(), dev_io, n * sizeof(uint16_t), XPU_DEVICE_TO_HOST));
+    int mismatches = 0;
+    for (int64_t i = 0; i < n; ++i) {
+      if (h_golden[i] != h_inplace[i]) ++mismatches;
+    }
+    KLLM_LOG_INFO << fmt::format("XpuCast fp16→bf16 in-place: {}/{} bit mismatches vs out-of-place golden", mismatches,
+                                 n);
+    EXPECT_EQ(mismatches, 0)
+        << "XpuCast<float16,bfloat16> in-place diverged from out-of-place (aliasing not supported)";
+
+    // Independent correctness anchor: the out-of-place golden must be a REAL,
+    // value-preserving conversion. fp16 and bf16 have different bit layouts, so a
+    // no-op or a silent bit-copy (which would make in-place==golden trivially and
+    // pass the check above) lands far from the input here and is caught.
+    float* dev_golden_f32;
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_golden_f32), n * sizeof(float), XPU_MEM_MAIN));
+    ASSERT_EQ(0, (XpuCast<bfloat16, float>(xpuctx, dev_bf_golden, dev_golden_f32, n)));
+    std::vector<float> h_golden_f32(n);
+    XPU_CHECK(xpu_memcpy(h_golden_f32.data(), dev_golden_f32, n * sizeof(float), XPU_DEVICE_TO_HOST));
+    for (int64_t i = 0; i < n; ++i) {
+      EXPECT_NEAR(h_golden_f32[i], host_f32[i], 3e-2f * (std::fabs(host_f32[i]) + 1.0f))
+          << "fp16→bf16 golden is not a value-preserving conversion at [" << i << "]";
+    }
+    XPU_CHECK(xpu_free(dev_golden_f32));
+
+    XPU_CHECK(xpu_free(dev_f16_src));
+    XPU_CHECK(xpu_free(dev_bf_golden));
+    XPU_CHECK(xpu_free(dev_io));
+  }
+
+  // ---- Direction 2: bf16 → fp16 in-place ----
+  {
+    bfloat16* dev_bf_src;
+    float16* dev_f16_golden;
+    uint16_t* dev_io;  // aliased bf16-in / fp16-out buffer
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_bf_src), n * sizeof(bfloat16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_f16_golden), n * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_io), n * sizeof(uint16_t), XPU_MEM_MAIN));
+
+    ASSERT_EQ(0, (XpuCast<float, bfloat16>(xpuctx, dev_f32, dev_bf_src, n)));
+    ASSERT_EQ(0, (XpuCast<float, bfloat16>(xpuctx, dev_f32, reinterpret_cast<bfloat16*>(dev_io), n)));
+    ASSERT_EQ(0, (XpuCast<bfloat16, float16>(xpuctx, dev_bf_src, dev_f16_golden, n)));
+    {
+      XpuTimer timer("XpuCast<bfloat16,float16> in-place", stream);
+      ASSERT_EQ(0, (XpuCast<bfloat16, float16>(xpuctx, reinterpret_cast<const bfloat16*>(dev_io),
+                                               reinterpret_cast<float16*>(dev_io), n)));
+    }
+    XPU_CHECK(xpu_wait(stream));
+
+    std::vector<uint16_t> h_golden(n), h_inplace(n);
+    XPU_CHECK(xpu_memcpy(h_golden.data(), dev_f16_golden, n * sizeof(uint16_t), XPU_DEVICE_TO_HOST));
+    XPU_CHECK(xpu_memcpy(h_inplace.data(), dev_io, n * sizeof(uint16_t), XPU_DEVICE_TO_HOST));
+    int mismatches = 0;
+    for (int64_t i = 0; i < n; ++i) {
+      if (h_golden[i] != h_inplace[i]) ++mismatches;
+    }
+    KLLM_LOG_INFO << fmt::format("XpuCast bf16→fp16 in-place: {}/{} bit mismatches vs out-of-place golden", mismatches,
+                                 n);
+    EXPECT_EQ(mismatches, 0)
+        << "XpuCast<bfloat16,float16> in-place diverged from out-of-place (aliasing not supported)";
+
+    // Independent correctness anchor (see Direction 1): golden fp16 back to fp32
+    // must track the input, else a silent bit-copy / no-op would pass unnoticed.
+    float* dev_golden_f32;
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_golden_f32), n * sizeof(float), XPU_MEM_MAIN));
+    ASSERT_EQ(0, (XpuCast<float16, float>(xpuctx, dev_f16_golden, dev_golden_f32, n)));
+    std::vector<float> h_golden_f32(n);
+    XPU_CHECK(xpu_memcpy(h_golden_f32.data(), dev_golden_f32, n * sizeof(float), XPU_DEVICE_TO_HOST));
+    for (int64_t i = 0; i < n; ++i) {
+      EXPECT_NEAR(h_golden_f32[i], host_f32[i], 3e-2f * (std::fabs(host_f32[i]) + 1.0f))
+          << "bf16→fp16 golden is not a value-preserving conversion at [" << i << "]";
+    }
+    XPU_CHECK(xpu_free(dev_golden_f32));
+
+    XPU_CHECK(xpu_free(dev_bf_src));
+    XPU_CHECK(xpu_free(dev_f16_golden));
+    XPU_CHECK(xpu_free(dev_io));
+  }
+
+  XPU_CHECK(xpu_free(dev_f32));
 }
 
 // y[m,i] = (x[m,i] - mean(x[m,:])) / sqrt(var(x[m,:]) + eps) * scale[i] + bias[i]

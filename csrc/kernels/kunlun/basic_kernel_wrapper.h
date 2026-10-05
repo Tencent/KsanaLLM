@@ -114,12 +114,9 @@ int XpuAdd(xpytorch::xpu::api::Context* ctx, const T* x, const T* y, T* z, int64
 template <typename TX, typename TY>
 int XpuCast(xpytorch::xpu::api::Context* ctx, const TX* x, TY* y, int64_t len);
 
-// Out-of-place weight-load-time dtype cast (FP32/FP16/BF16 互转). Dispatches the
-// runtime (src_dtype, dst_dtype) pair to the matching XpuCast<TX,TY>. `src`/`dst`
-// are device buffers of `len` elements. Returns 0 on success, -1 for an
-// unsupported dtype pair (caller should KLLM_THROW). Covers the same 6 directions
-// as the CUDA branch of CastDeviceTensorType; always out-of-place (Kunlun has no
-// in-place cast kernel).
+// Weight-load-time dtype cast (FP32/FP16/BF16 互转). Dispatches the runtime (src_dtype, dst_dtype) pair to
+// the matching XpuCast<TX,TY>. Covers the same 6 directions. Equal-width 2-byte directions (fp16<->bf16)
+// support in-place (src == dst); fp32-related directions change element width and must NOT alias.
 int XpuCastDeviceTensor(xpytorch::xpu::api::Context* ctx, const void* src, DataType src_dtype, void* dst,
                         DataType dst_dtype, int64_t len);
 
