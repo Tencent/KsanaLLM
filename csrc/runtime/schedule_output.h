@@ -24,16 +24,18 @@ namespace ksana_llm {
 // an engine/executor built from different revisions fails fast instead of
 // interpreting newly inserted fields with the old layout.
 inline constexpr uint32_t kScheduleOutputIpcMagic = 0x4B534F32;  // "KSO2"
-inline constexpr uint32_t kScheduleOutputIpcVersion = 2;
+inline constexpr uint32_t kScheduleOutputIpcVersion = 3;
 
 struct ModelPerfScheduleConfig {
   bool capture_start = false;
   bool capture_stop = false;
+  bool sync_ops = true;
   ModelPerfTensorSaveContext tensor_save;
 
   void Reset() {
     capture_start = false;
     capture_stop = false;
+    sync_ops = true;
     tensor_save = ModelPerfTensorSaveContext();
   }
 };

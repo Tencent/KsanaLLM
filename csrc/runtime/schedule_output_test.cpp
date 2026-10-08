@@ -148,6 +148,7 @@ TEST(ScheduleOutputTest, SerializeAndDeserializeScheduleOutput) {
   src.schedule_dispatch_time_ns = 123456;
   src.model_perf_config.capture_start = true;
   src.model_perf_config.capture_stop = true;
+  src.model_perf_config.sync_ops = false;
   src.model_perf_config.tensor_save.enabled = true;
   src.model_perf_config.tensor_save.batch_id = "batch0";
   src.model_perf_config.tensor_save.round = 2;
@@ -171,6 +172,7 @@ TEST(ScheduleOutputTest, SerializeAndDeserializeScheduleOutput) {
   EXPECT_EQ(src.schedule_dispatch_time_ns, dst.schedule_dispatch_time_ns);
   EXPECT_EQ(src.model_perf_config.capture_start, dst.model_perf_config.capture_start);
   EXPECT_EQ(src.model_perf_config.capture_stop, dst.model_perf_config.capture_stop);
+  EXPECT_EQ(src.model_perf_config.sync_ops, dst.model_perf_config.sync_ops);
   EXPECT_EQ(src.model_perf_config.tensor_save.enabled, dst.model_perf_config.tensor_save.enabled);
   EXPECT_EQ(src.model_perf_config.tensor_save.batch_id, dst.model_perf_config.tensor_save.batch_id);
   EXPECT_EQ(src.model_perf_config.tensor_save.round, dst.model_perf_config.tensor_save.round);

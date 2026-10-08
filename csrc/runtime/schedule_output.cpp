@@ -966,6 +966,7 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
   SerializePod<int64_t>(schedule_output->schedule_dispatch_time_ns, ptr, *bytes);
   SerializePod<bool>(schedule_output->model_perf_config.capture_start, ptr, *bytes);
   SerializePod<bool>(schedule_output->model_perf_config.capture_stop, ptr, *bytes);
+  SerializePod<bool>(schedule_output->model_perf_config.sync_ops, ptr, *bytes);
   SerializePod<bool>(schedule_output->model_perf_config.tensor_save.enabled, ptr, *bytes);
   SerializeString(schedule_output->model_perf_config.tensor_save.batch_id, ptr, *bytes);
   SerializePod<uint32_t>(schedule_output->model_perf_config.tensor_save.round, ptr, *bytes);
@@ -1025,6 +1026,7 @@ Status ScheduleOutputParser::DeserializeScheduleOutput(const void* ptr, Schedule
   schedule_output->schedule_dispatch_time_ns = DeserializePod<int64_t>(ptr, offset);
   schedule_output->model_perf_config.capture_start = DeserializePod<bool>(ptr, offset);
   schedule_output->model_perf_config.capture_stop = DeserializePod<bool>(ptr, offset);
+  schedule_output->model_perf_config.sync_ops = DeserializePod<bool>(ptr, offset);
   schedule_output->model_perf_config.tensor_save.enabled = DeserializePod<bool>(ptr, offset);
   schedule_output->model_perf_config.tensor_save.batch_id = DeserializeString(ptr, offset);
   schedule_output->model_perf_config.tensor_save.round = DeserializePod<uint32_t>(ptr, offset);

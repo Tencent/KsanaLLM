@@ -1141,6 +1141,7 @@ void ModelPerfBackend::Schedule(const ScheduleContext& context,
   // 有 running reqs 时启用 profile_metrics；prefix 准备阶段不计入指标或 profiler 窗。
   if (!prefix_scheduled && planning_batch.running_req_num > 0) {
     planning_batch.enable_profile_metrics = true;
+    planning_batch.model_perf_config.sync_ops = config_.sync_ops;
     if (config_.save_tensor_at_n_round != 0 &&
         config_.save_tensor_at_n_round == static_cast<uint32_t>(round_idx_ + 1)) {
       planning_batch.model_perf_config.tensor_save.enabled = true;

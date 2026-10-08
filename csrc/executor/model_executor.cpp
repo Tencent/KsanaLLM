@@ -64,6 +64,9 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
 
   const bool gpu_input_already_prepared = model_input->gpu_input_ready;
   const bool need_profile = model_input->schedule_output && model_input->schedule_output->enable_profile_metrics;
+  if (need_profile) {
+    SetModelPerfSyncOps(model_input->schedule_output->model_perf_config.sync_ops);
+  }
   const bool need_tensor_save = model_input->schedule_output &&
                                 model_input->schedule_output->model_perf_config.tensor_save.enabled;
   ProfileMetrics* profile_root = ResolveProfileRoot(model_input, model_output);
