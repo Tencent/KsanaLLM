@@ -259,9 +259,9 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, FullDraftFlashBuildPreservesZeroPrefixB
   runtime_config_.parallel_basic_config.attn_tensor_parallel_size = 1;
   runtime_config_.max_chunked_kv_tokens = 64;
   shared.indexer.Init(runtime_config_, 0);
-  for (auto* tensor : {&shared.indexer.cu_seq_len_start_tensor, &shared.indexer.cu_seq_len_end_tensor,
-                       &shared.indexer.cu_seq_len_k_start_tensor, &shared.indexer.cu_seq_len_k_end_tensor,
-                       &shared.indexer.batch_indices_tensor, &shared.indexer.compressed_seq_len_offset_tensor}) {
+  for (auto* tensor : {&shared.indexer.cu_seq_len_end_tensor, &shared.indexer.cu_seq_len_k_start_tensor,
+                       &shared.indexer.cu_seq_len_k_end_tensor, &shared.indexer.batch_indices_tensor,
+                       &shared.indexer.compressed_seq_len_offset_tensor}) {
     tensor->shape = {0};
   }
   PrepareKdaMtpTestBacking(shared, 2);

@@ -2,11 +2,7 @@
 
 ==============================================================================*/
 
-// Unit tests for TopKLayer (smoke tests).
-//
-// Tests exercise Init, ForwardRadix, ForwardV2 and ForwardKPool paths.
-// Tensors are allocated on GPU, the layer is initialised, and Forward()
-// is called to confirm the kernel launches without error.
+// Unit tests for TopKLayer (smoke tests, unified topk_v2 + KPool paths).
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -72,16 +68,13 @@ class TopKLayerTest : public testing::Test {
   }
 
   // ---------------------------------------------------------------------------
-  // Build input tensors for TopKLayer Forward:
+  // Build topk_v2 input tensors:
   //   [0] scores      [num_works, score_stride]                    float
-  //   [1] row_starts  [num_works]                                  int32_t
-  //   [2] row_ends    [num_works]                                  int32_t
-  //   [3] page_table  [num_batches, page_table_stride]             int32_t
-  //   [4] workspace   [num_works, kWrokspaceIntsPerBatch]          int32_t
-  //   [5] metadata    [num_works+1, kTopkV2MetadataIntsPerBatch]   int32_t
+  //   [1] seq_lens    [num_works]                                  int32_t (cu_seq_len_end)
+  //   [2] page_table  [num_batches, page_table_stride]             int32_t
+  //   [3] metadata    [num_works+1, kTopkV2MetadataIntsPerBatch]   int32_t
   // ---------------------------------------------------------------------------
-  std::vector<Tensor> MakeRadixInputs(uint32_t num_batches, uint32_t seq_len, uint32_t page_size) {
-    // For simplicity: num_works == num_batches (one work item per batch).
+  std::vector<Tensor> MakeInputs(uint32_t num_batches, uint32_t seq_len, uint32_t page_size) {
     const uint32_t num_works = num_batches;
     const uint32_t score_stride = seq_len;
     const uint32_t page_table_stride = (seq_len + page_size - 1) / page_size;
@@ -91,19 +84,16 @@ class TopKLayerTest : public testing::Test {
     // [0] scores
     inputs.push_back(MakeDeviceTensor(TYPE_FP32, {num_works, score_stride}));
 
-    // [1] row_starts: all zeros (each row starts at 0)
-    inputs.push_back(MakeDeviceTensor(TYPE_INT32, {num_works}));
-
-    // [2] row_ends: each row ends at seq_len
-    Tensor row_ends_t = MakeDeviceTensor(TYPE_INT32, {num_works});
+    // [1] seq_lens
+    Tensor seq_lens_t = MakeDeviceTensor(TYPE_INT32, {num_works});
     {
       std::vector<int32_t> ends_h(num_works, static_cast<int32_t>(seq_len));
       CUDA_CHECK(
-          cudaMemcpy(row_ends_t.GetPtr<void>(), ends_h.data(), num_works * sizeof(int32_t), cudaMemcpyHostToDevice));
+          cudaMemcpy(seq_lens_t.GetPtr<void>(), ends_h.data(), num_works * sizeof(int32_t), cudaMemcpyHostToDevice));
     }
-    inputs.push_back(row_ends_t);
+    inputs.push_back(seq_lens_t);
 
-    // [3] page_table (identity mapping)
+    // [2] page_table (identity mapping)
     Tensor pt_t = MakeDeviceTensor(TYPE_INT32, {num_batches, page_table_stride});
     {
       std::vector<int32_t> pt_h(num_batches * page_table_stride);
@@ -112,10 +102,7 @@ class TopKLayerTest : public testing::Test {
     }
     inputs.push_back(pt_t);
 
-    // [4] workspace (for V2 path)
-    inputs.push_back(MakeDeviceTensor(TYPE_INT32, {num_works, kWrokspaceIntsPerBatch}));
-
-    // [5] metadata (for V2 path)
+    // [3] metadata
     inputs.push_back(MakeDeviceTensor(TYPE_INT32, {num_works + 1, kTopkV2MetadataIntsPerBatch}));
 
     return inputs;
@@ -186,9 +173,6 @@ class TopKLayerTest : public testing::Test {
 // Tests
 // ===========================================================================
 
-// ---------------------------------------------------------------------------
-// Init tests
-// ---------------------------------------------------------------------------
 TEST_F(TopKLayerTest, InitK512) {
 #ifndef ENABLE_CUDA
   GTEST_SKIP();
@@ -205,59 +189,14 @@ TEST_F(TopKLayerTest, InitK1024) {
   EXPECT_TRUE(layer.Init(MakeInitParams(1024u), runtime_config_, context_, 0).OK());
 }
 
-// ---------------------------------------------------------------------------
-// Forward – k=512
-// ---------------------------------------------------------------------------
-TEST_F(TopKLayerTest, ForwardK512) {
+TEST_F(TopKLayerTest, InitK2048) {
 #ifndef ENABLE_CUDA
   GTEST_SKIP();
 #endif
-  constexpr uint32_t num_batches = 2;
-  constexpr uint32_t seq_len = 2048;
-  constexpr uint32_t page_size = 16;
-  constexpr uint32_t k = 512;
-
   TopKLayer layer;
-  ASSERT_TRUE(
-      layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0).OK());
-
-  auto inputs = MakeRadixInputs(num_batches, seq_len, page_size);
-
-  Tensor output = MakeDeviceTensor(TYPE_INT32, {num_batches, k});
-
-  EXPECT_TRUE(layer.ForwardRadix(&inputs[0], &inputs[1], &inputs[2], &inputs[3], &output).OK());
-  CUDA_CHECK(cudaStreamSynchronize(context_->device->GetPrimaryComputeStream().Get()));
-  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+  EXPECT_TRUE(layer.Init(MakeInitParams(2048u), runtime_config_, context_, 0).OK());
 }
 
-// ---------------------------------------------------------------------------
-// Forward – k=1024
-// ---------------------------------------------------------------------------
-TEST_F(TopKLayerTest, ForwardK1024) {
-#ifndef ENABLE_CUDA
-  GTEST_SKIP();
-#endif
-  constexpr uint32_t num_batches = 2;
-  constexpr uint32_t seq_len = 4096;
-  constexpr uint32_t page_size = 16;
-  constexpr uint32_t k = 1024;
-
-  TopKLayer layer;
-  ASSERT_TRUE(
-      layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0).OK());
-
-  auto inputs = MakeRadixInputs(num_batches, seq_len, page_size);
-
-  Tensor output = MakeDeviceTensor(TYPE_INT32, {num_batches, k});
-
-  EXPECT_TRUE(layer.ForwardRadix(&inputs[0], &inputs[1], &inputs[2], &inputs[3], &output).OK());
-  CUDA_CHECK(cudaStreamSynchronize(context_->device->GetPrimaryComputeStream().Get()));
-  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
-}
-
-// ---------------------------------------------------------------------------
-// Init with non-power-of-two page_size must throw.
-// ---------------------------------------------------------------------------
 TEST_F(TopKLayerTest, InvalidPageSizeThrows) {
 #ifndef ENABLE_CUDA
   GTEST_SKIP();
@@ -267,36 +206,18 @@ TEST_F(TopKLayerTest, InvalidPageSizeThrows) {
                std::runtime_error);
 }
 
-// ---------------------------------------------------------------------------
-// Init with unsupported k must throw.
-// ---------------------------------------------------------------------------
 TEST_F(TopKLayerTest, InvalidKThrows) {
 #ifndef ENABLE_CUDA
   GTEST_SKIP();
 #endif
   TopKLayer layer;
-  EXPECT_THROW(layer.Init(MakeInitParams(/*k=*/256u), runtime_config_, context_, 0), std::runtime_error);
+  EXPECT_THROW(layer.Init(MakeInitParams(/*k=*/4096u), runtime_config_, context_, 0), std::runtime_error);
 }
 
-// ===========================================================================
-// V2 path tests
-// ===========================================================================
-
 // ---------------------------------------------------------------------------
-// Build V2 input tensors:
-//   [0] scores       [num_works, score_stride]        float
-//   [1] row_starts   [num_works]                      int32_t (cu_seq_len_start, zeros)
-//   [2] row_ends     [num_works]                      int32_t (cu_seq_len_end = seq_lens)
-//   [3] page_table   [num_batches, page_table_stride] int32_t
-//   [4] workspace    [num_works, kWrokspaceIntsPerBatch] int32_t
-//   [5] metadata     [num_works+1, kTopkV2MetadataIntsPerBatch] int32_t
-//   [6] batch_indices [num_works] int32_t (optional, for prefill)
+// Forward smoke tests
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// ForwardV2 smoke test – k=512
-// ---------------------------------------------------------------------------
-TEST_F(TopKLayerTest, ForwardV2K512) {
+TEST_F(TopKLayerTest, ForwardK512) {
 #ifndef ENABLE_CUDA
   GTEST_SKIP();
 #endif
@@ -309,19 +230,15 @@ TEST_F(TopKLayerTest, ForwardV2K512) {
   ASSERT_TRUE(
       layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0).OK());
 
-  auto inputs = MakeRadixInputs(num_batches, seq_len, page_size);
+  auto inputs = MakeInputs(num_batches, seq_len, page_size);
 
   Tensor output = MakeDeviceTensor(TYPE_INT32, {num_batches, k});
-  const int64_t ws_stride = static_cast<int64_t>(inputs[4].shape[1]) * sizeof(int32_t);
-  EXPECT_TRUE(layer.ForwardV2(&inputs[0], &inputs[2], &inputs[3], &inputs[4], ws_stride, &inputs[5], &output).OK());
+  EXPECT_TRUE(layer.Forward(&inputs[0], &inputs[1], &inputs[2], &inputs[3], &output).OK());
   CUDA_CHECK(cudaStreamSynchronize(context_->device->GetPrimaryComputeStream().Get()));
   EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 }
 
-// ---------------------------------------------------------------------------
-// ForwardV2 smoke test – k=1024
-// ---------------------------------------------------------------------------
-TEST_F(TopKLayerTest, ForwardV2K1024) {
+TEST_F(TopKLayerTest, ForwardK1024) {
 #ifndef ENABLE_CUDA
   GTEST_SKIP();
 #endif
@@ -334,19 +251,15 @@ TEST_F(TopKLayerTest, ForwardV2K1024) {
   ASSERT_TRUE(
       layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0).OK());
 
-  auto inputs = MakeRadixInputs(num_batches, seq_len, page_size);
+  auto inputs = MakeInputs(num_batches, seq_len, page_size);
 
   Tensor output = MakeDeviceTensor(TYPE_INT32, {num_batches, k});
-  const int64_t ws_stride = static_cast<int64_t>(inputs[4].shape[1]) * sizeof(int32_t);
-  EXPECT_TRUE(layer.ForwardV2(&inputs[0], &inputs[2], &inputs[3], &inputs[4], ws_stride, &inputs[5], &output).OK());
+  EXPECT_TRUE(layer.Forward(&inputs[0], &inputs[1], &inputs[2], &inputs[3], &output).OK());
   CUDA_CHECK(cudaStreamSynchronize(context_->device->GetPrimaryComputeStream().Get()));
   EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 }
 
-// ---------------------------------------------------------------------------
-// k=2048 should fall back to Radix path (V2 only supports up to 1024)
-// ---------------------------------------------------------------------------
-TEST_F(TopKLayerTest, ForwardK2048FallbackRadix) {
+TEST_F(TopKLayerTest, ForwardK2048) {
 #ifndef ENABLE_CUDA
   GTEST_SKIP();
 #endif
@@ -359,92 +272,37 @@ TEST_F(TopKLayerTest, ForwardK2048FallbackRadix) {
   ASSERT_TRUE(
       layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0).OK());
 
-  // Radix path only needs [0..3] (no workspace/metadata)
-  auto inputs = MakeRadixInputs(num_batches, seq_len, page_size);
+  auto inputs = MakeInputs(num_batches, seq_len, page_size);
 
   Tensor output = MakeDeviceTensor(TYPE_INT32, {num_batches, k});
-  EXPECT_TRUE(layer.ForwardRadix(&inputs[0], &inputs[1], &inputs[2], &inputs[3], &output).OK());
+  EXPECT_TRUE(layer.Forward(&inputs[0], &inputs[1], &inputs[2], &inputs[3], &output).OK());
   CUDA_CHECK(cudaStreamSynchronize(context_->device->GetPrimaryComputeStream().Get()));
   EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 }
 
-// ---------------------------------------------------------------------------
-// Compare Radix vs V2 results for k=512 — correctness check.
-// Fills scores with known pattern and verifies both paths produce the same
-// top-K page indices.
-// ---------------------------------------------------------------------------
-TEST_F(TopKLayerTest, RadixVsV2ConsistencyK512) {
+// ===========================================================================
+// Long-sequence Forward smoke test: rows beyond the old cluster capacity
+// (262144) must route through the streaming/cluster paths without faulting.
+// ===========================================================================
+TEST_F(TopKLayerTest, ForwardK2048LongSeq) {
 #ifndef ENABLE_CUDA
   GTEST_SKIP();
 #endif
-  constexpr uint32_t num_batches = 1;
-  constexpr uint32_t seq_len = 2048;
+  constexpr uint32_t num_batches = 2;
+  constexpr uint32_t seq_len = 262144 + 256;  // just past the historical 256K limit
   constexpr uint32_t page_size = 64;
-  constexpr uint32_t k = 512;
+  constexpr uint32_t k = 2048;
 
-  // Build scores: descending pattern so top-K indices are deterministic.
-  std::vector<float> scores_h(num_batches * seq_len);
-  for (uint32_t i = 0; i < seq_len; ++i) {
-    scores_h[i] = static_cast<float>(seq_len - i);
-  }
-  Tensor scores_t = MakeDeviceTensor(TYPE_FP32, {num_batches, seq_len});
-  CUDA_CHECK(
-      cudaMemcpy(scores_t.GetPtr<void>(), scores_h.data(), scores_h.size() * sizeof(float), cudaMemcpyHostToDevice));
-
-  // Common inputs
-  Tensor row_starts = MakeDeviceTensor(TYPE_INT32, {num_batches});
-  Tensor row_ends = MakeDeviceTensor(TYPE_INT32, {num_batches});
-  {
-    std::vector<int32_t> ends_h(num_batches, static_cast<int32_t>(seq_len));
-    CUDA_CHECK(
-        cudaMemcpy(row_ends.GetPtr<void>(), ends_h.data(), num_batches * sizeof(int32_t), cudaMemcpyHostToDevice));
-  }
-  const uint32_t page_table_stride = (seq_len + page_size - 1) / page_size;
-  Tensor page_table = MakeDeviceTensor(TYPE_INT32, {num_batches, page_table_stride});
-  {
-    std::vector<int32_t> pt_h(num_batches * page_table_stride);
-    std::iota(pt_h.begin(), pt_h.end(), 0);
-    CUDA_CHECK(
-        cudaMemcpy(page_table.GetPtr<void>(), pt_h.data(), pt_h.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-  }
-
-  Tensor workspace = MakeDeviceTensor(TYPE_INT32, {num_batches, kWrokspaceIntsPerBatch});
-  Tensor metadata = MakeDeviceTensor(TYPE_INT32, {num_batches + 1, kTopkV2MetadataIntsPerBatch});
-  std::vector<Tensor> inputs = {scores_t, row_starts, row_ends, page_table, workspace, metadata};
-
-  // --- Radix path (force via SetUseV2(false)) ---
-  TopKLayer radix_layer;
+  TopKLayer layer;
   ASSERT_TRUE(
-      radix_layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0)
-          .OK());
-  radix_layer.SetUseV2(false);
+      layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0).OK());
 
-  Tensor radix_output = MakeDeviceTensor(TYPE_INT32, {num_batches, k});
-  ASSERT_TRUE(radix_layer.ForwardRadix(&inputs[0], &inputs[1], &inputs[2], &inputs[3], &radix_output).OK());
+  auto inputs = MakeInputs(num_batches, seq_len, page_size);
 
-  // --- V2 path (default use_v2_=true) ---
-  TopKLayer v2_layer;
-  ASSERT_TRUE(
-      v2_layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0).OK());
-
-  Tensor v2_output = MakeDeviceTensor(TYPE_INT32, {num_batches, k});
-  const int64_t ws_stride = static_cast<int64_t>(inputs[4].shape[1]) * sizeof(int32_t);
-  ASSERT_TRUE(
-      v2_layer.ForwardV2(&inputs[0], &inputs[2], &inputs[3], &inputs[4], ws_stride, &inputs[5], &v2_output).OK());
-
+  Tensor output = MakeDeviceTensor(TYPE_INT32, {num_batches, k});
+  EXPECT_TRUE(layer.Forward(&inputs[0], &inputs[1], &inputs[2], &inputs[3], &output).OK());
   CUDA_CHECK(cudaStreamSynchronize(context_->device->GetPrimaryComputeStream().Get()));
-
-  // Copy results back and compare (sort both since ordering may differ)
-  std::vector<int32_t> radix_res(k), v2_res(k);
-  CUDA_CHECK(cudaMemcpy(radix_res.data(), radix_output.GetPtr<void>(), k * sizeof(int32_t), cudaMemcpyDeviceToHost));
-  CUDA_CHECK(cudaMemcpy(v2_res.data(), v2_output.GetPtr<void>(), k * sizeof(int32_t), cudaMemcpyDeviceToHost));
-
-  std::sort(radix_res.begin(), radix_res.end());
-  std::sort(v2_res.begin(), v2_res.end());
-
-  for (uint32_t i = 0; i < k; ++i) {
-    EXPECT_EQ(radix_res[i], v2_res[i]) << "Mismatch at index " << i;
-  }
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 }
 
 // ===========================================================================

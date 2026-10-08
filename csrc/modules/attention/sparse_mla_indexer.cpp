@@ -270,7 +270,6 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
     fparams.store_out_loc = &flash_dsa.store_out_loc;
     fparams.seq_len_offset = &flash_indexer->compressed_seq_len_offset_tensor;
     fparams.block_table = &model_input->flash_meta->block_table;
-    fparams.cu_seq_len_start = &flash_indexer->cu_seq_len_start_tensor;
     fparams.cu_seq_len_end = &flash_indexer->cu_seq_len_end_tensor;
     fparams.cu_seq_len_k_start = &flash_indexer->cu_seq_len_k_start_tensor;
     fparams.cu_seq_len_k_end = &flash_indexer->cu_seq_len_k_end_tensor;
@@ -339,7 +338,6 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       pparams.store_out_loc = &page_dsa.store_out_loc;
       pparams.block_table = &model_input->page_metas[i]->block_table;
       pparams.expanded_block_table = &page_dsa.expanded_block_table;
-      pparams.cu_seq_len_start = &page_indexer->cu_seq_len_start_tensor;
       pparams.cu_seq_len_end = &page_indexer->cu_seq_len_end_tensor;
       pparams.layer_kv_cache_ptr = &model_input->shared_attention_meta->GetDSA()->layer_indexer_kv_cache_ptr;
       pparams.schedule_meta = &page_dsa.paged_schedule_meta;

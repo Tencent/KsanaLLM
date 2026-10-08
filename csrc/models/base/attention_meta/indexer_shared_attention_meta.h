@@ -15,7 +15,6 @@ namespace ksana_llm {
 // persistent host staging buffers. Mirrors the shared-tensor half of IndexerMeta.
 struct IndexerSharedAttentionMeta {
   // ── Shared device backing tensors ─────────────────────────────────────────
-  Tensor cu_seq_len_start_tensor;           // DEVICE, INT32, [max_token_num]
   Tensor cu_seq_len_end_tensor;             // DEVICE, INT32, [max_token_num]
   Tensor cu_seq_len_k_start_tensor;         // DEVICE, INT32, [max_token_num]
   Tensor cu_seq_len_k_end_tensor;           // DEVICE, INT32, [max_token_num]

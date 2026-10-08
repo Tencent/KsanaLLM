@@ -1,0 +1,72 @@
+skill_version: "0.4.1"
+status: draft
+complexity: L
+work_type: bugfix
+subdomain: models
+cross_subdomains: []
+
+source:
+  type: conversation          # F1 降级：本会话无 TAPD MCP 工具，素材取自 commit c847f07e 回溯；单号保留在 id 供事后核对与同步
+  id: "1070131059138623274"
+  url: "https://tapd.woa.com/tapd_fe/70131059/story/detail/1070131059138623274"
+  workspace_id: "70131059"
+  fetch_status: degraded
+  upload_status: pending
+
+tapd_sync:
+  last_synced: null
+  action: null
+  entry_type: null
+  entry_id: ""
+  workspace_id: ""
+  fields: []
+  artifact: null
+  skipped: missing-credentials
+
+execution_env:
+  coding:
+    agent: "opencode"
+    last_active: "2026-09-29T19:12:00+08:00"
+  container:
+    agent: ""
+    last_run: null
+
+models:
+  review: opus
+
+handoff:
+  pending: false
+  manifest: 2-handoff-manifest.json
+  produced_at: null
+  produced_by_commit: null
+  consumed_at: null
+  consumed_by_commit: null
+
+verify_attempts: 0
+max_retries: 3
+
+artifacts:
+  clarification: {produced_at: "2026-09-29T19:12:00+08:00", stale: false, revision: 1, produced_by_env: coding}
+  context-snapshot: {produced_at: "2026-09-29T19:12:00+08:00", stale: false, revision: 1, produced_by_env: coding, updated_by_stages: [clarify]}
+  change-plan: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a}
+  coding-snapshot: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a}
+  verify-report:
+    compile: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    unit: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    integration: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: not_run}
+  reviews: []
+
+knowledge_base_feedback:
+  status: not_started
+  proposal_count: 0
+  applied_at: null
+
+status_history:
+  - {status: draft, at: "2026-09-29T19:12:00+08:00", by: /ai-clarify, env: coding, reason: "commit c847f07e 回溯澄清：统一切换最新 topk_v2 修复超长序列（>262144）top-k 崩溃；本会话无 TAPD MCP 工具按 F1 降级为 commit 素材（单号 1070131059138623274 保留），用户确认 work_type=bugfix、子域 models、complexity=L"}
+  - {status: draft, at: "2026-09-29T19:13:00+08:00", by: /ai-clarify, env: coding, reason: "Phase 5.5 完成：bugfix L1 Spec Check PASS_WITH_WARNINGS（R-QUAL-06 正文 2 处待定、R-QUAL-07 bugfix 占位模板提醒，均已在确认清单点名）"}
+  - {status: draft, at: "2026-09-29T19:14:00+08:00", by: /ai-clarify, env: coding, reason: "Phase 7：TAPD 同步跳过（missing-credentials，F2）——TAPD_MCP_URL 未设且无 ~/.cursor/mcp.json，脚本无法执行；upload_status=pending，凭证就绪后重跑 sync-tapd.py 即可，不阻塞进入 /ai-design"}
+
+skipped_phases: []
+paused_from: null
+blocked_reason: null
+blocked_at: null

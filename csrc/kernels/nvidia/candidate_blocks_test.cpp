@@ -10,6 +10,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include "device/nvidia/cuda_utils.h"
@@ -130,20 +131,20 @@ class CandidateBlocksTest : public testing::Test {
   struct DeviceBuffers {
     float* logits = nullptr;
     int32_t* lens = nullptr;
-    int32_t* row_starts = nullptr;
     int32_t* row_lens = nullptr;
     int32_t* candidates = nullptr;
     uint8_t* flags = nullptr;
     float* block_scores = nullptr;
+    int32_t* metadata = nullptr;
 
     ~DeviceBuffers() {
       cudaFree(logits);
       cudaFree(lens);
-      cudaFree(row_starts);
       cudaFree(row_lens);
       cudaFree(candidates);
       cudaFree(flags);
       cudaFree(block_scores);
+      cudaFree(metadata);
     }
   };
 
@@ -163,7 +164,7 @@ class CandidateBlocksTest : public testing::Test {
     for (auto& v : lens) {
       v = len_dist(gen);
     }
-    // Meta-prepared input: per-row block counts (row_starts stays all-zero).
+    // Meta-prepared input: per-row block counts (search windows start at 0).
     std::vector<int32_t> row_lens(lens.size());
     for (size_t i = 0; i < lens.size(); ++i) {
       row_lens[i] = (lens[i] + kGroup - 1) / kGroup;
@@ -177,14 +178,13 @@ class CandidateBlocksTest : public testing::Test {
     DeviceBuffers buf;
     CUDA_CHECK(cudaMalloc(&buf.logits, logits.size() * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&buf.lens, lens.size() * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&buf.row_starts, lens.size() * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&buf.row_lens, row_lens.size() * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&buf.candidates, static_cast<size_t>(rows) * kTopkBlocks * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&buf.flags, static_cast<size_t>(rows) * (num_blocks + 1)));
     CUDA_CHECK(cudaMalloc(&buf.block_scores, static_cast<size_t>(rows) * num_blocks * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&buf.metadata, static_cast<size_t>(rows + 1) * 2 * sizeof(int32_t)));
     CUDA_CHECK(cudaMemcpy(buf.logits, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(buf.lens, lens.data(), lens.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemset(buf.row_starts, 0, lens.size() * sizeof(int32_t)));
     CUDA_CHECK(cudaMemcpy(buf.row_lens, row_lens.data(), row_lens.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
 
     // Source: publish the candidate table, causally mask the logits in place.
@@ -192,9 +192,9 @@ class CandidateBlocksTest : public testing::Test {
         .logits = buf.logits,
         .seq_lens = buf.lens,
         .candidate_blocks = buf.candidates,
-        .row_starts = buf.row_starts,
         .block_scores = buf.block_scores,
         .row_lens = buf.row_lens,
+        .metadata = buf.metadata,
         .rows = rows,
         .width = width,
         .block_size = kGroup,
@@ -274,8 +274,9 @@ class CandidateBlocksTest : public testing::Test {
 TEST_F(CandidateBlocksTest, NaivePath) {
   // Fewer blocks than topk_blocks and width not divisible by the group: every
   // reachable block is kept, the naive path -1 pads past each row's count and
-  // the last block is partially kept.
-  RunSourceThenConsumer(/*rows=*/5, /*width=*/516, /*seed=*/4);
+  // the last block is partially kept. The block count must also be a multiple
+  // of 4 (topk_v2's vectorized score loads).
+  RunSourceThenConsumer(/*rows=*/5, /*width=*/510, /*seed=*/4);
 }
 
 TEST_F(CandidateBlocksTest, RadixFiltering) {
@@ -284,6 +285,21 @@ TEST_F(CandidateBlocksTest, RadixFiltering) {
   // top-2048 selection really filters.
   RunSourceThenConsumer(/*rows=*/8, /*width=*/16448, /*seed=*/5,
                         /*min_len=*/kTopkBlocks * kGroup + 1);
+}
+
+TEST_F(CandidateBlocksTest, RejectsMisalignedBlockCount) {
+  // ceil(516 / 8) = 65 blocks is not a multiple of 4: topk_v2's 16 B
+  // vectorized score loads would read across block_scores rows, so the API
+  // boundary check must fail before any kernel runs.
+  CandidateFilterArgs args{
+      .rows = 1,
+      .width = 516,
+      .block_size = kGroup,
+      .topk_blocks = kTopkBlocks,
+      .is_source = true,
+      .stream = stream_,
+  };
+  EXPECT_THROW(ApplyCandidateFilter(args), std::runtime_error);
 }
 
 #endif  // ENABLE_CUDA

@@ -113,7 +113,6 @@ static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAtt
   const auto* dsv41_cfg = config.model_config.dsv41_attn;
   const bool hierarchical = dsv41_cfg != nullptr && dsv41_cfg->IsHierarchicalIndexerEnabled();
   const int candidate_group = hierarchical ? static_cast<int>(dsv41_cfg->candidate_block_size) : 0;
-  indexer_meta.cu_seq_len_start_host.clear();
   indexer_meta.cu_seq_len_end_host.clear();
   indexer_meta.cu_seq_len_blocks_host.clear();
   indexer_meta.cu_seq_len_k_start_host.clear();
@@ -145,7 +144,6 @@ static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAtt
         const int req_kv_start = cu_compressed_seq_len - kv_token_ranges_ptr[2 * c];
         for (int i = overlap_start - cu_extend_len + 1; i <= overlap_end - cu_extend_len; ++i) {
           const int visible = (prefix_len + i) / compress_ratio;
-          indexer_meta.cu_seq_len_start_host.push_back(0);
           indexer_meta.cu_seq_len_end_host.push_back(visible);
           if (hierarchical) {
             indexer_meta.cu_seq_len_blocks_host.push_back(DivRoundUp(visible, candidate_group));
@@ -170,7 +168,6 @@ static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAtt
       const int prefix_len = seq_len - extend_len;
       for (int i = 1; i <= extend_len; ++i) {
         const int visible = (prefix_len + i) / compress_ratio;
-        indexer_meta.cu_seq_len_start_host.push_back(0);
         indexer_meta.cu_seq_len_end_host.push_back(visible);
         if (hierarchical) {
           indexer_meta.cu_seq_len_blocks_host.push_back(DivRoundUp(visible, candidate_group));
@@ -179,9 +176,6 @@ static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAtt
     }
   }
 
-  KLLM_LOG_DEBUG << "cu_seq_len_start_host: " << indexer_meta.cu_seq_len_start_host;
-  HostToSharedDevice(indexer_meta.cu_seq_len_start_host, indexer_shared.cu_seq_len_start_tensor,
-                     indexer_meta.cu_seq_len_start_tensor, config);
   KLLM_LOG_DEBUG << "cu_seq_len_end_host: " << indexer_meta.cu_seq_len_end_host;
   HostToSharedDevice(indexer_meta.cu_seq_len_end_host, indexer_shared.cu_seq_len_end_tensor,
                      indexer_meta.cu_seq_len_end_tensor, config);

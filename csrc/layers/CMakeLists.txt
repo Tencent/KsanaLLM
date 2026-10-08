@@ -65,13 +65,8 @@ target_link_libraries(layers PUBLIC
 )
 
 # for test
-set(layers_test_nvidia_SRCS "")
 set(layers_test_ascend_SRCS "")
 set(layers_test_zixiao_SRCS "")
-
-if(WITH_CUDA)
-  file(GLOB_RECURSE layers_test_nvidia_SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/*test.cpp)
-endif()
 
 if(WITH_ACL)
   file(GLOB_RECURSE layers_test_ascend_SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/ascend/*test.cpp)
@@ -83,10 +78,29 @@ cpp_test(matmul_layers_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/matmul_layer_test.cpp
   DEPS ${layers_test_common_DEPS})
 
+set(moe_layers_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/moe_layer_test.cpp)
+if(WITH_CUDA)
+  list(APPEND moe_layers_test_SRCS
+    ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/moe_layer_test.cpp
+    ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/cutlass_group_wint4afp8_moe_layer_test.cpp)
+endif()
 cpp_test(moe_layers_test
-  SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/moe_layer_test.cpp
-       ${layers_test_nvidia_SRCS}
+  SRCS ${moe_layers_test_SRCS}
   DEPS ${layers_test_common_DEPS})
+
+if(WITH_CUDA)
+  cpp_test(kda_attention_layer_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/kda_attention_layer_test.cpp
+    DEPS ${layers_test_common_DEPS})
+
+  cpp_test(replace_last_token_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/replace_last_token_test.cpp
+    DEPS ${layers_test_common_DEPS})
+
+  cpp_test(dsv4_tail_copy_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/dsv4_tail_copy_test.cpp
+    DEPS ${layers_test_common_DEPS})
+endif()
 
 if(WITH_CUDA)
   cpp_test(gated_deltanet_layers_test

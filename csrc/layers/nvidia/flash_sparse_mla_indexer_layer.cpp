@@ -36,7 +36,6 @@ struct FlashMlaInputData {
   const int* store_out_loc_ptr;
   const Tensor& seq_len_offset_tensor;  // compressed seq_len cumsum
   const Tensor* block_table_tensor;
-  const Tensor* cu_seq_len_start_tensor;
   const Tensor* cu_seq_len_end_tensor;
   const Tensor* cu_seq_len_k_start_tensor;
   const Tensor* cu_seq_len_k_end_tensor;
@@ -218,14 +217,10 @@ static Status SelectTopK(BaseLayer* topk_layer, const FlashMlaInputData<SCALAR_T
                                &topk_indices_chunk, &batch_indices_chunk);
   }
 
-  Tensor topkv2_workspace(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32, {chunk_size, kWrokspaceIntsPerBatch},
-                          workspace.topkv2_ws_ptr);
   Tensor topkv2_metadata(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32,
                          {chunk_size + 1, kTopkV2MetadataIntsPerBatch}, workspace.topkv2_metadata_ptr);
-  Tensor row_starts_chunk = input_data.cu_seq_len_start_tensor->GetView({chunk_size}, chunk_start);
-
-  return typed->ForwardDispatch(&scores, &row_starts_chunk, &row_ends_chunk, input_data.block_table_tensor,
-                                &topkv2_workspace, &topkv2_metadata, &topk_indices_chunk, &batch_indices_chunk);
+  return typed->Forward(&scores, &row_ends_chunk, input_data.block_table_tensor, &topkv2_metadata, &topk_indices_chunk,
+                        &batch_indices_chunk);
 }
 
 template <typename SCALAR_T>
@@ -243,7 +238,6 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
       .store_out_loc_ptr = p.store_out_loc ? p.store_out_loc->GetPtr<int>() : nullptr,
       .seq_len_offset_tensor = *p.seq_len_offset,
       .block_table_tensor = p.block_table,
-      .cu_seq_len_start_tensor = p.cu_seq_len_start,
       .cu_seq_len_end_tensor = p.cu_seq_len_end,
       .cu_seq_len_k_start_tensor = p.cu_seq_len_k_start,
       .cu_seq_len_k_end_tensor = p.cu_seq_len_k_end,
@@ -280,7 +274,6 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
   workspace.logits_ptr = reinterpret_cast<float*>(base + workspace.head_bytes + workspace.hier_bytes);
 
   size_t q_fp8_bytes = input_data.total_q_tokens * n_heads_ * head_dim_;
-  workspace.topkv2_ws_ptr = input_data.quant_workspace_ptr;
   workspace.q_fp8_ptr = input_data.quant_workspace_ptr;
   workspace.q_scale_ptr = reinterpret_cast<float*>(input_data.quant_workspace_ptr + q_fp8_bytes);
 
@@ -417,10 +410,10 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
             .seq_lens = input_data.cu_seq_len_end_tensor->template GetPtr<int32_t>() + chunk_q_start,
             .candidate_blocks = p.hierarchical_candidate_blocks->template GetPtr<int32_t>() +
                                 static_cast<int64_t>(chunk_q_start) * hierarchical_topk_blocks_,
-            .row_starts = input_data.cu_seq_len_start_tensor->template GetPtr<int32_t>() + chunk_q_start,
             .block_scores = workspace.block_scores_ptr,
             .row_lens = p.cu_seq_len_blocks->template GetPtr<int32_t>() + chunk_q_start,
             .flags = workspace.hierarchical_flags_ptr,
+            .metadata = reinterpret_cast<int32_t*>(workspace.topkv2_metadata_ptr),
             .rows = static_cast<int>(chunk_q_tokens),
             .width = static_cast<int>(dynamic_aligned_seq_len_kv),
             .block_size = hierarchical_block_size_,

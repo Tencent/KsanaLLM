@@ -34,7 +34,6 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* store_out_loc = nullptr;
     const Tensor* block_table;
     const Tensor* expanded_block_table;
-    const Tensor* cu_seq_len_start;
     const Tensor* cu_seq_len_end;
     const Tensor* layer_kv_cache_ptr;
     const Tensor* schedule_meta;
@@ -65,7 +64,6 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     size_t hier_bytes = 0;
     // Per call: views into the caller-provided quant workspace, plus the
     // dynamic logits column count.
-    uint8_t* topkv2_ws_ptr;
     uint8_t* q_fp8_ptr;
     float* q_scale_ptr;
     int64_t dynamic_aligned_max_seq_len;  // RoundUp(max compressed seq len, 256)

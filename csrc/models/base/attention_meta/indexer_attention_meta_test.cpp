@@ -83,7 +83,6 @@ class IndexerAttentionMetaTest : public testing::Test {
     indexer_shared_.chunk_max_compressed_kv_lens_host =
         Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {max_batch_size});
     // Pre-allocate device backing tensors at full capacity.
-    indexer_shared_.cu_seq_len_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
     indexer_shared_.cu_seq_len_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
     indexer_shared_.cu_seq_len_k_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
     indexer_shared_.cu_seq_len_k_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
@@ -283,13 +282,10 @@ TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Flash_NoChunking) {
   BuildFlashInput(/*extend_lens=*/{3, 2}, /*prefix_lens=*/{0, 0});
   PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
 
-  const auto& start = indexer_meta_.cu_seq_len_start_host;
   const auto& end = indexer_meta_.cu_seq_len_end_host;
-  ASSERT_EQ(start.size(), 5u);
   ASSERT_EQ(end.size(), 5u);
   std::vector<int> expected_end = {1, 2, 3, 1, 2};
   for (size_t i = 0; i < 5; ++i) {
-    EXPECT_EQ(start[i], 0) << "start i=" << i;
     EXPECT_EQ(end[i], expected_end[i]) << "end i=" << i;
   }
 }
@@ -303,13 +299,10 @@ TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Flash_WithChunking) {
   BuildFlashInput(/*extend_lens=*/{3, 2}, /*prefix_lens=*/{0, 8});
   PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
 
-  const auto& start = indexer_meta_.cu_seq_len_start_host;
   const auto& end = indexer_meta_.cu_seq_len_end_host;
-  ASSERT_EQ(start.size(), 5u);
   ASSERT_EQ(end.size(), 5u);
   std::vector<int> expected_end = {1, 2, 3, 9, 10};
   for (size_t i = 0; i < 5; ++i) {
-    EXPECT_EQ(start[i], 0) << "start i=" << i;
     EXPECT_EQ(end[i], expected_end[i]) << "end i=" << i;
   }
 }
@@ -321,22 +314,17 @@ TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Flash_MultiReqsSameChunk) {
   BuildFlashInput(/*extend_lens=*/{5, 3}, /*prefix_lens=*/{0, 0});
   PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
 
-  const auto& start = indexer_meta_.cu_seq_len_start_host;
   const auto& end = indexer_meta_.cu_seq_len_end_host;
   const auto& k_start = indexer_meta_.cu_seq_len_k_start_host;
   const auto& k_end = indexer_meta_.cu_seq_len_k_end_host;
-  ASSERT_EQ(start.size(), 8u);
   ASSERT_EQ(end.size(), 8u);
   ASSERT_EQ(k_start.size(), 8u);
   ASSERT_EQ(k_end.size(), 8u);
-  // topk-facing arrays keep the compacted [0, own_pos) semantics.
-  std::vector<int> expected_start = {0, 0, 0, 0, 0, 0, 0, 0};
   std::vector<int> expected_end = {1, 2, 3, 4, 5, 1, 2, 3};
   // GEMM-facing arrays: req0 occupies chunk-KV rows [0,5), req1 rows [5,8).
   std::vector<int> expected_k_start = {0, 0, 0, 0, 0, 5, 5, 5};
   std::vector<int> expected_k_end = {1, 2, 3, 4, 5, 6, 7, 8};
   for (size_t i = 0; i < 8; ++i) {
-    EXPECT_EQ(start[i], expected_start[i]) << "start i=" << i;
     EXPECT_EQ(end[i], expected_end[i]) << "end i=" << i;
     EXPECT_EQ(k_start[i], expected_k_start[i]) << "k_start i=" << i;
     EXPECT_EQ(k_end[i], expected_k_end[i]) << "k_end i=" << i;
@@ -423,7 +411,6 @@ TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Flash_CompressRatio2MultiReqs) 
   BuildFlashInput(/*extend_lens=*/{6, 4}, /*prefix_lens=*/{0, 0});
   PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
 
-  const auto& start = indexer_meta_.cu_seq_len_start_host;
   const auto& end = indexer_meta_.cu_seq_len_end_host;
   const auto& k_start = indexer_meta_.cu_seq_len_k_start_host;
   const auto& k_end = indexer_meta_.cu_seq_len_k_end_host;
@@ -432,7 +419,6 @@ TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Flash_CompressRatio2MultiReqs) 
   // req0 rows [0,3); req1 rows [3,5).
   for (int i = 0; i < 6; ++i) {
     EXPECT_EQ(k_start[i], 0) << "k_start i=" << i;
-    EXPECT_EQ(start[i], 0) << "start i=" << i;
   }
   for (int i = 6; i < 10; ++i) {
     EXPECT_EQ(k_start[i], 3) << "k_start i=" << i;
@@ -499,15 +485,12 @@ TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Paged) {
 
   PreparePagedIndexer(indexer_meta_, indexer_shared_, page_meta, MakeConfig());
 
-  const auto& start = indexer_meta_.cu_seq_len_start_host;
   const auto& end = indexer_meta_.cu_seq_len_end_host;
-  ASSERT_EQ(start.size(), 4u);
   ASSERT_EQ(end.size(), 4u);
   // req0: prefix=3, tokens i=[1,2] → end=[4, 5]
   // req1: prefix=9, tokens i=[1,2] → end=[10, 11]
   std::vector<int> expected_end = {4, 5, 10, 11};
   for (size_t i = 0; i < 4; ++i) {
-    EXPECT_EQ(start[i], 0) << "start i=" << i;
     EXPECT_EQ(end[i], expected_end[i]) << "end i=" << i;
   }
   EXPECT_EQ(indexer_shared_.dp_decode_tokens, 4u);
@@ -533,15 +516,12 @@ TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Paged_CompressRatio2) {
 
   PreparePagedIndexer(indexer_meta_, indexer_shared_, page_meta, MakeConfig());
 
-  const auto& start = indexer_meta_.cu_seq_len_start_host;
   const auto& end = indexer_meta_.cu_seq_len_end_host;
-  ASSERT_EQ(start.size(), 4u);
   ASSERT_EQ(end.size(), 4u);
   // req0: prefix=3, tokens i=[1,2] → (3+i)/2 = {2, 2}
   // req1: prefix=9, tokens i=[1,2] → (9+i)/2 = {5, 5}
   std::vector<int> expected_end = {2, 2, 5, 5};
   for (size_t i = 0; i < 4u; ++i) {
-    EXPECT_EQ(start[i], 0) << "start i=" << i;
     EXPECT_EQ(end[i], expected_end[i]) << "end i=" << i;
   }
   EXPECT_EQ(indexer_shared_.dp_decode_tokens, 4u);

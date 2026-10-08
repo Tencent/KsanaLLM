@@ -37,6 +37,16 @@ SGL_DEVICE T reduce_sum(T value, uint32_t active_mask = kFullMask) {
   return value;
 }
 
+template <typename T>
+SGL_DEVICE T inclusive_sum(T value, uint32_t lane_id) {
+#pragma unroll
+  for (uint32_t offset = 1; offset < kWarpThreads; offset *= 2) {
+    T n = __shfl_up_sync(kFullMask, value, offset);
+    if (lane_id >= offset) value = value + n;
+  }
+  return value;
+}
+
 template <uint32_t kThreads = kWarpThreads, typename T>
 SGL_DEVICE T reduce_max(T value, uint32_t active_mask = kFullMask) {
 #pragma unroll

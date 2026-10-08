@@ -33,7 +33,6 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* store_out_loc = nullptr;
     const Tensor* seq_len_offset;
     const Tensor* block_table;
-    const Tensor* cu_seq_len_start;
     const Tensor* cu_seq_len_end;
     const Tensor* cu_seq_len_k_start;
     const Tensor* cu_seq_len_k_end;
@@ -67,7 +66,6 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     size_t head_bytes = 0;  // max(k_fp8 + k_scale, topkv2_metadata)
     size_t hier_bytes = 0;
     // Per call: views into the caller-provided quant workspace.
-    uint8_t* topkv2_ws_ptr;
     uint8_t* q_fp8_ptr;
     float* q_scale_ptr;
     // Re-based every Forward from base + sizes.

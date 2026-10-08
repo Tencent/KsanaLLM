@@ -31,7 +31,6 @@ void IndexerSharedAttentionMeta::InitCore(const RuntimeConfig& runtime_config, i
   chunk_kv_token_ranges_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {max_batch_size * 2});
   chunk_max_compressed_kv_lens_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {max_batch_size});
 
-  cu_seq_len_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   cu_seq_len_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   cu_seq_len_k_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   cu_seq_len_k_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
@@ -41,7 +40,6 @@ void IndexerSharedAttentionMeta::InitCore(const RuntimeConfig& runtime_config, i
 }
 
 void IndexerSharedAttentionMeta::ResetCursor() {
-  cu_seq_len_start_tensor.shape = {0};
   cu_seq_len_end_tensor.shape = {0};
   cu_seq_len_k_start_tensor.shape = {0};
   cu_seq_len_k_end_tensor.shape = {0};

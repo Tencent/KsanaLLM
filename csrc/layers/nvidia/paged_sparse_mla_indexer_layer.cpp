@@ -38,7 +38,6 @@ struct PagedMlaInputData {
   const int* store_out_loc_ptr;
   const Tensor* block_table_tensor;
   const Tensor* expanded_block_table_tensor;
-  const Tensor* cu_seq_len_start_tensor;
   const Tensor* cu_seq_len_end_tensor;
   const Tensor* kpool_seq_lens_tensor;
   const Tensor* layer_indexer_kv_cache_ptr_tensor;
@@ -228,13 +227,11 @@ static Status SelectTopK(BaseLayer* topk_layer, const PagedMlaInputData<SCALAR_T
                                input_data.block_table_tensor, &topk_indices);
   }
 
-  Tensor topkv2_workspace(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32,
-                          {input_data.total_q_tokens, kWrokspaceIntsPerBatch}, workspace.topkv2_ws_ptr);
   Tensor topkv2_metadata(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32,
                          {input_data.total_q_tokens + 1, kTopkV2MetadataIntsPerBatch}, workspace.topkv2_metadata_ptr);
 
-  return typed->ForwardDispatch(&scores, input_data.cu_seq_len_start_tensor, input_data.cu_seq_len_end_tensor,
-                                input_data.block_table_tensor, &topkv2_workspace, &topkv2_metadata, &topk_indices);
+  return typed->Forward(&scores, input_data.cu_seq_len_end_tensor, input_data.block_table_tensor, &topkv2_metadata,
+                        &topk_indices);
 }
 
 template <typename SCALAR_T>
@@ -251,7 +248,6 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
       .store_out_loc_ptr = p.store_out_loc ? p.store_out_loc->GetPtr<int>() : nullptr,
       .block_table_tensor = p.block_table,
       .expanded_block_table_tensor = p.expanded_block_table,
-      .cu_seq_len_start_tensor = p.cu_seq_len_start,
       .cu_seq_len_end_tensor = p.cu_seq_len_end,
       .kpool_seq_lens_tensor = p.kpool_seq_lens,
       .layer_indexer_kv_cache_ptr_tensor = p.layer_kv_cache_ptr,
@@ -277,7 +273,6 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
   workspace.logits_ptr = reinterpret_cast<float*>(base + workspace.head_bytes + workspace.hier_bytes);
 
   size_t q_fp8_bytes = input_data.total_q_tokens * n_heads_ * head_dim_;
-  workspace.topkv2_ws_ptr = input_data.quant_workspace_ptr;
   workspace.q_fp8_ptr = input_data.quant_workspace_ptr;
   workspace.q_scale_ptr = reinterpret_cast<float*>(input_data.quant_workspace_ptr + q_fp8_bytes);
   workspace.dynamic_aligned_max_seq_len =
@@ -397,10 +392,10 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
         .logits = workspace.logits_ptr,
         .seq_lens = input_data.cu_seq_len_end_tensor->template GetPtr<int32_t>(),
         .candidate_blocks = p.hierarchical_candidate_blocks->template GetPtr<int32_t>(),
-        .row_starts = input_data.cu_seq_len_start_tensor->template GetPtr<int32_t>(),
         .block_scores = workspace.block_scores_ptr,
         .row_lens = p.cu_seq_len_blocks->template GetPtr<int32_t>(),
         .flags = workspace.hierarchical_flags_ptr,
+        .metadata = reinterpret_cast<int32_t*>(workspace.topkv2_metadata_ptr),
         .rows = static_cast<int>(input_data.total_q_tokens),
         .width = static_cast<int>(workspace.dynamic_aligned_max_seq_len),
         .block_size = hierarchical_block_size_,
