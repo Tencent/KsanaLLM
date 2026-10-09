@@ -373,7 +373,11 @@ set(PYTHON_PATH "python" CACHE STRING "Python path")
 
 # Kunlun: TORCH_INCLUDE_DIRS / TORCH_LIBRARIES / Python3 set in cmake/kunlun.cmake (included above).
 if(WITH_KUNLUN)
-  include_directories(${TORCH_INCLUDE_DIRS})
+  # Use SYSTEM so torch's bundled headers (torch 2.9 ships fmt v11 and protobuf
+  # v3.13 .pb.h under torch/include) go on the -isystem path and do NOT shadow
+  # the project's own fmt/protobuf deps, which are on the plain -I path. Mirrors
+  # the non-Kunlun branch below.
+  include_directories(SYSTEM ${TORCH_INCLUDE_DIRS})
   include_directories(${Python3_INCLUDE_DIRS})
 else() # ---- 以下为原有 CUDA/ACL/TOPS 路径，不改动 ----
 

@@ -51,6 +51,15 @@ void InjectEnvVars(const RuntimeConfig &runtime_config, const BaseModelConfig &m
                    const std::vector<EnvVar> &platform_generic = {},
                    const std::unordered_map<std::string, std::vector<EnvVar>> &model_specific = {});
 
+// Overload taking the model type string directly instead of a BaseModelConfig.
+// Only the type is ever used for model-specific lookup, so entry points that
+// have no parsed model config (e.g. test harnesses injecting platform defaults)
+// can call this without linking the model_base library.
+void InjectEnvVars(const RuntimeConfig &runtime_config, const std::string &model_type,
+                   const YamlReader &yaml_reader, const std::string &section_name,
+                   const std::vector<EnvVar> &platform_generic = {},
+                   const std::unordered_map<std::string, std::vector<EnvVar>> &model_specific = {});
+
 // Runtime environment setup (env vars injection).
 //
 // Each platform's env_setup.cpp provides its own implementation of this
@@ -64,5 +73,9 @@ void InjectEnvVars(const RuntimeConfig &runtime_config, const BaseModelConfig &m
 // setenv uses overwrite=0 so shell-exported values always win.
 void SetupRuntimeEnv(const RuntimeConfig &runtime_config, const BaseModelConfig &model_config,
                      const YamlReader &yaml_reader);
+
+// Injects ONLY the platform's UNCONDITIONAL defaults, for entry points that
+// touch the device but never parse a schedule config.
+void SetupDefaultRuntimeEnv();
 
 }  // namespace ksana_llm

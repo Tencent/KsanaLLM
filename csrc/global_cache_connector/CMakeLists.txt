@@ -167,9 +167,14 @@ if(WITH_TESTING)
     target_link_libraries(global_cache_connector_test
         global_cache_connector loguru gtest_main gtest -pthread)
     if(WITH_CUDA)
-        target_link_libraries(global_cache_connector_test -lcudart)
+        target_link_libraries(global_cache_connector_test -lcudart device configure ${TORCH_LIBRARIES})
     elseif(WITH_KUNLUN)
+        # 测试 TU 现在经 device_utils.h 直接用设备抽象 (Malloc/Memcpy/Memset)，
+        # 需显式链 device 库及 torch(device_types.h 内联引用 c10)。
+        # configure: 提供 SetupDefaultRuntimeEnv/SetupRuntimeEnv —— 本测试经全局
+        # Environment 注入 CUDART_DUMMY_REGISTER，让 compat Runtime-API memset 容忍 801。
         target_link_libraries(global_cache_connector_test
+            device configure ${TORCH_LIBRARIES}
             -L${XMLIR_DIR}/xre/so -lcudart
             ${KUNLUN_PYTHON_LIBS})
         target_link_directories(global_cache_connector_test PRIVATE ${_CUPTI_LIB_DIR})

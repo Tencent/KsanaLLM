@@ -19,4 +19,7 @@ void SetupRuntimeEnv(const RuntimeConfig &runtime_config, const BaseModelConfig 
   InjectEnvVars(runtime_config, model_config, yaml_reader, "zixiao", kPlatformGenericEnvs, kModelSpecificEnvs);
 }
 
+// No unconditional platform defaults on ZiXiao → nothing to inject without a config.
+void SetupDefaultRuntimeEnv() {}
+
 }  // namespace ksana_llm

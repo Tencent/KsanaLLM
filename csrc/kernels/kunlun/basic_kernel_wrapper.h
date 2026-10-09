@@ -269,7 +269,7 @@ int XpuLeScalar(xpytorch::xpu::api::Context* ctx, const T* x, bool* y, T other, 
 
 // stable_sort: stable sort each row of x[m,n]; y = sorted values, index = sorted indices
 template <typename T, typename TID = int64_t>
-int XpuStableSort(xpytorch::xpu::api::Context* ctx, const T* x, T* y, TID* index, int64_t m, int64_t n,
+int XpuStableSort(xdnn::Context* ctx, const T* x, T* y, TID* index, int64_t m, int64_t n,
                   bool compare = false);
 
 // unique_count: count unique elements in array

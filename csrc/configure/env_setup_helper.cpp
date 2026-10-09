@@ -106,7 +106,7 @@ inline std::unordered_map<std::string, std::string> parse_yaml_env_overrides(con
 
 // ----------------------------------------------------------------------------
 
-void InjectEnvVars(const RuntimeConfig &runtime_config, const BaseModelConfig &model_config,
+void InjectEnvVars(const RuntimeConfig &runtime_config, const std::string &model_type,
                    const YamlReader &yaml_reader, const std::string &section_name,
                    const std::vector<EnvVar> &platform_generic,
                    const std::unordered_map<std::string, std::vector<EnvVar>> &model_specific) {
@@ -115,7 +115,7 @@ void InjectEnvVars(const RuntimeConfig &runtime_config, const BaseModelConfig &m
 
   // Step 2: Merge platform generic + model-specific into effective_envs.
   std::vector<EnvVar> effective_envs = platform_generic;
-  auto model_specific_it = model_specific.find(model_config.type);
+  auto model_specific_it = model_specific.find(model_type);
   if (model_specific_it != model_specific.end()) {
     effective_envs.insert(effective_envs.end(), model_specific_it->second.begin(), model_specific_it->second.end());
   }
@@ -234,8 +234,19 @@ void InjectEnvVars(const RuntimeConfig &runtime_config, const BaseModelConfig &m
   KLLM_LOG_INFO << fmt::format(
       "[Env Setup] platform={}, model_type={}, {} env vars processed "
       "(defaults={}, yaml-only={}, yaml-overrides={})",
-      section_name, model_config.type, injected_defaults + yaml_only_count, injected_defaults, yaml_only_count,
+      section_name, model_type, injected_defaults + yaml_only_count, injected_defaults, yaml_only_count,
       yaml_override_count);
+}
+
+// Thin forwarder: existing callers pass a parsed BaseModelConfig; only its
+// .type is needed. Kept separate so entry points without a model config can use
+// the string overload above without pulling in the model_base library (where
+// BaseModelConfig's out-of-line dtor/vtable live).
+void InjectEnvVars(const RuntimeConfig &runtime_config, const BaseModelConfig &model_config,
+                   const YamlReader &yaml_reader, const std::string &section_name,
+                   const std::vector<EnvVar> &platform_generic,
+                   const std::unordered_map<std::string, std::vector<EnvVar>> &model_specific) {
+  InjectEnvVars(runtime_config, model_config.type, yaml_reader, section_name, platform_generic, model_specific);
 }
 
 }  // namespace ksana_llm

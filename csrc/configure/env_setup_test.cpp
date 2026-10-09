@@ -55,6 +55,8 @@ class EnvSetupTest : public ::testing::Test {
       "XPU_FLASH_ATTENTION_DECODER_DYNAMIC_PARTITION",
       // cuda_graph conditional injection (Kunlun).
       "XMLIR_FORCE_USE_XPU_GRAPH", "XMLIR_DIST_SINGLETON_STREAM", "DIST_MULTI_STREAM", "XPU_USE_DEFAULT_CTX",
+      // Kunlun CUDA12-compat unconditional default.
+      "CUDART_DUMMY_REGISTER",
       // Test-specific vars used by InjectEnvVars direct-call tests.
       "TEST_VAR_A", "TEST_VAR_B", "TEST_VAR_C", "TEST_VAR_D", "TEST_YAML_ONLY"};
 
@@ -506,6 +508,34 @@ TEST_F(EnvSetupTest, KunlunCudaGraphOffShellResidualPreserved) {
   EXPECT_EQ(GetEnvOr("XMLIR_FORCE_USE_XPU_GRAPH", ""), "1");
   // Other cuda_graph vars also not injected.
   EXPECT_FALSE(EnvIsSet("XMLIR_DIST_SINGLETON_STREAM"));
+}
+
+// CUDART_DUMMY_REGISTER must be injected UNCONDITIONALLY — it is gated on the
+// CUDA-12 compat Runtime-API 801, not on cuda_graph, so it must appear even when
+// the graph switch is off.
+TEST_F(EnvSetupTest, KunlunInjectsCudartDummyRegisterUnconditionally) {
+  YamlReader yaml_reader;
+  RuntimeConfig runtime_config;
+  runtime_config.enable_cuda_graph = false;  // must NOT gate this var
+  BaseModelConfig model_config;
+  model_config.type = "kimi_k2";
+
+  SetupRuntimeEnv(runtime_config, model_config, yaml_reader);
+
+  EXPECT_EQ(GetEnvOr("CUDART_DUMMY_REGISTER", ""), "1");
+}
+
+// SetupDefaultRuntimeEnv() is the no-config entry point used by test harnesses
+// that touch device memory without parsing a schedule config. It must inject the
+// unconditional platform defaults (CUDART_DUMMY_REGISTER) and nothing gated.
+TEST_F(EnvSetupTest, KunlunSetupDefaultRuntimeEnvInjectsCudartDummyRegister) {
+  SetupDefaultRuntimeEnv();
+
+  EXPECT_EQ(GetEnvOr("CUDART_DUMMY_REGISTER", ""), "1");
+  // Conditional cuda_graph vars must NOT be injected (default enable_cuda_graph=false).
+  EXPECT_FALSE(EnvIsSet("XMLIR_FORCE_USE_XPU_GRAPH"));
+  // Model-specific vars must NOT be injected (default empty model type).
+  EXPECT_FALSE(EnvIsSet("XMLIR_ENABLE_FAST_FC"));
 }
 
 #else  // NVIDIA / Ascend / ZiXiao: SetupRuntimeEnv is a no-op placeholder.

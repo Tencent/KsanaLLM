@@ -27,4 +27,6 @@ endif()
 message(STATUS "Fmt source directory: ${fmt_SOURCE_DIR}")
 message(STATUS "Fmt binary directory: ${fmt_BINARY_DIR}")
 
-include_directories(${fmt_SOURCE_DIR}/include)
+# Use BEFORE to ensure the project's own fmt (9.1.0) takes priority over the fmt
+# headers bundled inside torch/include.
+include_directories(BEFORE ${fmt_SOURCE_DIR}/include)

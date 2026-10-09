@@ -35,7 +35,8 @@ int XpuBroadcastMul(xdnn::Context* ctx, const T* x, const T* y, T* z, const std:
 // moe_softmax_topk_norm: 路由 + TopK + 归一化 (Qwen3-MoE 等需要 norm)
 // gating [m, expert_num] → topk_score [m, topk], topk_idx [m, topk],
 // block_statistic [block_num * expert_num]
-template <typename T, typename TS, typename TID>
+// TBIAS: correct_bias 元素类型，与算子新增模板参对齐，默认 float；wrapper 不使用 correct_bias。
+template <typename T, typename TS, typename TID, typename TBIAS = float>
 int XpuMoeSoftmaxTopkNorm(xdnn::Context* ctx, const T* gating, TS* topk_score, TID* topk_idx, int32_t* block_statistic,
                           int64_t m, int64_t expert_num, int64_t topk, int64_t block_num, bool stable = true);
 

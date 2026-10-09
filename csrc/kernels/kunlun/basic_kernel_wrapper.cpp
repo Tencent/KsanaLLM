@@ -836,15 +836,15 @@ template int XpuLeScalar<int64_t>(xpukernel::Context*, const int64_t*, bool*, in
 // ── Stable sort ───────────────────────────────────────────────────────────────
 
 template <typename T, typename TID>
-int XpuStableSort(xpukernel::Context* ctx, const T* x, T* y, TID* index, int64_t m, int64_t n, bool compare) {
-  return xpukernel::stable_sort<xdnn_t<T>, TID>(ctx, xcast(x), xcast_m(y), index, m, n, compare);
+int XpuStableSort(xdnn::Context* ctx, const T* x, T* y, TID* index, int64_t m, int64_t n, bool compare) {
+  return xdnn::stable_sort<xdnn_t<T>, TID>(ctx, xcast(x), xcast_m(y), index, m, n, compare);
 }
 
-template int XpuStableSort<float, int64_t>(xpukernel::Context*, const float*, float*, int64_t*, int64_t, int64_t, bool);
-template int XpuStableSort<float, int32_t>(xpukernel::Context*, const float*, float*, int32_t*, int64_t, int64_t, bool);
-template int XpuStableSort<float16, int64_t>(xpukernel::Context*, const float16*, float16*, int64_t*, int64_t, int64_t,
+template int XpuStableSort<float, int64_t>(xdnn::Context*, const float*, float*, int64_t*, int64_t, int64_t, bool);
+template int XpuStableSort<float, int32_t>(xdnn::Context*, const float*, float*, int32_t*, int64_t, int64_t, bool);
+template int XpuStableSort<float16, int64_t>(xdnn::Context*, const float16*, float16*, int64_t*, int64_t, int64_t,
                                              bool);
-template int XpuStableSort<bfloat16, int64_t>(xpukernel::Context*, const bfloat16*, bfloat16*, int64_t*, int64_t,
+template int XpuStableSort<bfloat16, int64_t>(xdnn::Context*, const bfloat16*, bfloat16*, int64_t*, int64_t,
                                               int64_t, bool);
 
 // ── Unique ────────────────────────────────────────────────────────────────────

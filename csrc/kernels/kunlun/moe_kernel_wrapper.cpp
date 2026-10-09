@@ -181,11 +181,15 @@ template int XpuMoeSoftmaxTopk<float16, float, int>(xdnn::Context*, const float1
 template int XpuMoeSoftmaxTopk<bfloat16, float, int>(xdnn::Context*, const bfloat16*, float*, int*, int32_t*, int64_t,
                                                      int64_t, int64_t, int64_t);
 
-template <typename TI, typename TO, typename TID>
+// TBIAS: correct_bias 的元素类型。算子库 D20260908 起给 moe_softmax_topk_norm_fusion
+// 新增了第 4 个模板参数 TBIAS（默认 float），correct_bias 形参类型随之由 const float* 变为
+// const TBIAS*。此处透传 TBIAS 与算子对齐（而非写死 float），但本 wrapper 不使用
+// correct_bias（传 nullptr），因此下方仅实例化 TBIAS=float。默认值写在头文件声明处。
+template <typename TI, typename TO, typename TID, typename TBIAS>
 int XpuMoeSoftmaxTopkNorm(xdnn::Context* ctx, const TI* gate, TO* norm_score, TID* topk_index, int32_t* block_statistic,
                           int64_t m, int64_t expert_num, int64_t topk, int64_t block_num, bool stable) {
   // softmax + topk WITH normalization (for models with norm_topk_prob=true, e.g. Qwen3-MoE)
-  return infer_ops::moe_softmax_topk_norm_fusion<xdnn_t<TI>, xdnn_t<TO>, TID>(
+  return infer_ops::moe_softmax_topk_norm_fusion<xdnn_t<TI>, xdnn_t<TO>, TID, TBIAS>(
       ctx, xcast(gate), reinterpret_cast<xdnn_t<TO>*>(norm_score), topk_index, block_statistic, m, expert_num, topk,
       block_num, nullptr, stable);
 }

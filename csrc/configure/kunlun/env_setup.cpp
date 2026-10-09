@@ -12,13 +12,14 @@ namespace ksana_llm {
 // ---- Kunlun platform env var definitions (defaults) ----
 
 // Platform-generic defaults: injected for ALL models on Kunlun.
-// Only cuda_graph conditional vars — they are XPU runtime level, not
-// model-specific.
+// 大部分是 cuda_graph 条件变量 —— 它们是 XPU runtime 级别、与具体模型无关。
+// TODO(zhongzhicao): 提供关闭 CUDART_DUMMY_REGISTER 环境变量的 yaml 配置开关，需显式调用unset。
 static const std::vector<EnvVar> kPlatformGenericEnvs = {
     {"XMLIR_FORCE_USE_XPU_GRAPH", "1", "enable_cuda_graph", "XMLIR: XPU graph capture/replay"},
     {"XMLIR_DIST_SINGLETON_STREAM", "true", "enable_cuda_graph", "XMLIR: singleton stream for capture"},
     {"DIST_MULTI_STREAM", "true", "enable_cuda_graph", "XMLIR: compute/comm overlap"},
     {"XPU_USE_DEFAULT_CTX", "1", "enable_cuda_graph", "XPU: single context for graph replay"},
+    {"CUDART_DUMMY_REGISTER", "1", "", "CUDA12 libcudart: tolerate cudaErrorNotSupported(801) on external context"},
 };
 
 // DeepSeek-V3 MLA architecture算子库 tuning variables, originating from kimi.sh.
@@ -45,6 +46,16 @@ static const std::unordered_map<std::string, std::vector<EnvVar>> kModelSpecific
 void SetupRuntimeEnv(const RuntimeConfig &runtime_config, const BaseModelConfig &model_config,
                      const YamlReader &yaml_reader) {
   InjectEnvVars(runtime_config, model_config, yaml_reader, "kunlun", kPlatformGenericEnvs, kModelSpecificEnvs);
+}
+
+void SetupDefaultRuntimeEnv() {
+  // No parsed config: inject only the UNCONDITIONAL platform-generic defaults
+  // (i.e. CUDART_DUMMY_REGISTER). Default RuntimeConfig keeps enable_cuda_graph
+  // false so the cuda_graph vars stay out; empty model type skips model-specific.
+  // Uses the string overload of InjectEnvVars to avoid pulling model_base.
+  RuntimeConfig runtime_config;
+  YamlReader yaml_reader;
+  InjectEnvVars(runtime_config, std::string(), yaml_reader, "kunlun", kPlatformGenericEnvs);
 }
 
 }  // namespace ksana_llm

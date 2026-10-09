@@ -18,6 +18,7 @@ namespace ksana_llm {
 
 namespace {
 
+// Error check for CUDA Runtime API (cudaError_t) calls used on Kunlun.
 inline void CheckCudaCompatError(cudaError_t result, const char* operation) {
   if (result != cudaSuccess) {
     throw std::runtime_error(std::string(operation) + " failed: " + cudaGetErrorString(result));
@@ -274,6 +275,10 @@ void FreeAsyncT<DEVICE_TYPE_KUNLUN>(void* dev_ptr, StreamT<DEVICE_TYPE_KUNLUN> s
 template <>
 void MemsetAsyncT<DEVICE_TYPE_KUNLUN>(void* dev_ptr, int value, size_t count, StreamT<DEVICE_TYPE_KUNLUN> stream) {
   if (count > 0) {
+    // CUDA-12 compat 运行时在 torch_xmlir/XMLIR 建立的外部 context 上，首次运行期内存
+    // 操作会因 "incompatible driver context" 返回 cudaErrorNotSupported(801)。该容忍由
+    // 环境变量 CUDART_DUMMY_REGISTER 开启（在 configure/kunlun/env_setup.cpp 中默认注入，
+    // 值无关、只看是否设置）。详见 docs/kunlun/cuda_compat_memset.md。
     CheckCudaCompatError(cudaMemsetAsync(dev_ptr, value, count, static_cast<cudaStream_t>(stream.Get())),
                          "cudaMemsetAsync");
   }
@@ -282,6 +287,7 @@ void MemsetAsyncT<DEVICE_TYPE_KUNLUN>(void* dev_ptr, int value, size_t count, St
 template <>
 void MemsetT<DEVICE_TYPE_KUNLUN>(void* dev_ptr, int value, size_t count) {
   if (count > 0) {
+    // 同 MemsetAsyncT：依赖 CUDART_DUMMY_REGISTER。详见 docs/kunlun/cuda_compat_memset.md。
     CheckCudaCompatError(cudaMemset(dev_ptr, value, count), "cudaMemset");
   }
 }

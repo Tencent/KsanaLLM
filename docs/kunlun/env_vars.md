@@ -33,6 +33,9 @@ Kunlun 平台环境变量分两层注入：
 | `XINFER_SIGMOID_GROUP_TOPK_UNSTABLE` | `1` | XInfer sigmoid 算子 | MoE topk 分数相同时选取顺序无需保证顺序不变 |
 | `XPU_FLASH_ATTENTION_DECODER_USE_BALANCE` | `1` | xflash-attention 库 | decode 使用负载均衡分区，按照分区大小切分kv序列 |
 | `XPU_FLASH_ATTENTION_DECODER_DYNAMIC_PARTITION` | `1` | xflash-attention 库 | decode 动态分区模式，面向小batch动态调整分区大小 |
+| `CUDART_DUMMY_REGISTER` | `1` | compat libcudart | CUDA 12.6 compat 适配：让 Runtime-API 内存操作容忍外部 context 下的 `cudaErrorNotSupported`(801)。详见 [cuda_compat_memset.md](cuda_compat_memset.md)[^1] |
+
+[^1]: `CUDART_DUMMY_REGISTER` 只看是否设置、不看值（设 `0` 同样生效，仅 `unset` 关闭），故不能用 `=0` 关闭。
 
 #### 条件注入（`enable_cuda_graph=true` 时）
 

@@ -1846,7 +1846,7 @@ TEST_F(KunlunKernelWrapperTest, StableSortTest) {
 
   {
     XpuTimer timer("XpuStableSort", stream);
-    ASSERT_EQ(0, (XpuStableSort<float, int64_t>(xpuctx, dev_x, dev_y, dev_idx, m, n)));
+    ASSERT_EQ(0, (XpuStableSort<float, int64_t>(ctx, dev_x, dev_y, dev_idx, m, n)));
   }
   XPU_CHECK(xpu_memcpy(host_y.data(), dev_y, m * n * sizeof(float), XPU_DEVICE_TO_HOST));
   XPU_CHECK(xpu_memcpy(host_idx.data(), dev_idx, m * n * sizeof(int64_t), XPU_DEVICE_TO_HOST));

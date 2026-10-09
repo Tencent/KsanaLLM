@@ -372,7 +372,7 @@ TEST_F(KunlunMoeMlpTest, RouterExpertTest) {
   ASSERT_EQ(ret, 0) << "router gate failed";
 
   // Step 2: softmax + topk + normalize
-  ret = infer_ops::moe_softmax_topk_norm_fusion<float, float, int>(
+  ret = infer_ops::moe_softmax_topk_norm_fusion<float, float, int, float>(
       ctx(), d_router_logits, d_topk_scores, d_topk_indices, d_block_statistic, M, E, K, B, nullptr, true);
   ASSERT_EQ(ret, 0) << "moe_softmax_topk_norm_fusion failed";
 
@@ -546,7 +546,7 @@ TEST_F(KunlunMoeMlpTest, RouterExpertGeluTest) {
   ASSERT_EQ(ret, 0) << "router gate failed";
 
   // Step 2: softmax + topk + normalize
-  ret = infer_ops::moe_softmax_topk_norm_fusion<float, float, int>(
+  ret = infer_ops::moe_softmax_topk_norm_fusion<float, float, int, float>(
       ctx(), d_router_logits, d_topk_scores, d_topk_indices, d_block_statistic, M, E, K, B, nullptr, true);
   ASSERT_EQ(ret, 0) << "moe_softmax_topk_norm_fusion failed";
 
@@ -742,8 +742,8 @@ TEST_F(KunlunMoeMlpTest, FullMoeMlpTest) {
   ret = XpuFc<float, float, float, int16_t>(xpuctx(), d_input, d_router_weight, d_rl, M, E, H, false, true, nullptr,
                                             nullptr, nullptr);
   ASSERT_EQ(ret, 0);
-  ret = infer_ops::moe_softmax_topk_norm_fusion<float, float, int>(ctx(), d_rl, d_ts, d_ti, d_bs, M, E, K, B, nullptr,
-                                                                   true);
+  ret = infer_ops::moe_softmax_topk_norm_fusion<float, float, int, float>(ctx(), d_rl, d_ts, d_ti, d_bs, M, E, K, B,
+                                                                          nullptr, true);
   ASSERT_EQ(ret, 0);
   ret = infer_ops::moe_ffn_pre_sorted<float, int>(ctx(), d_input, d_ti, d_bs, d_sx, d_mi, d_em, d_lod, M, H, E, K, B);
   ASSERT_EQ(ret, 0);

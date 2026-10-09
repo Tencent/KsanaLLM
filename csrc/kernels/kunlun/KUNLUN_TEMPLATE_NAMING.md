@@ -19,6 +19,7 @@
 | `TCACHE` | KV cache 存储类型 | paged / flash attention 的 KV cache | attention |
 | `TR` | rotary_pos_emb 类型 (rotary) | RoPE 旋转位置编码张量 | attention |
 | `TS` | score / scale 类型 | MoE softmax-topk 输出 score | moe |
+| `TBIAS` | correct_bias 偏置类型 | MoE softmax-topk-norm 融合算子的 `correct_bias` 元素类型，与算子模板参对齐，默认 `= float`；wrapper 不使用该偏置（传 nullptr），仅实例化 `float` | moe |
 | `TI` / `TO` | input / output 类型（内部实现） | MoE softmax-topk 的 `.cpp` 内部实现 | moe (.cpp) |
 | `TWEIGHT` | topk 权重类型（内部固定 fp16） | MoE 融合内部 `using TWEIGHT = xdnn_fp16` | moe (.cpp) |
 | `TOutput` | 输出类型（内部实现） | batched matmul `.cpp` 内部 | batched_matmul (.cpp) |

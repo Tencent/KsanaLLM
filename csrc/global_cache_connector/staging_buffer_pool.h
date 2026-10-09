@@ -3,12 +3,11 @@
 ==============================================================================*/
 #pragma once
 
-#include <cuda_runtime.h>
-
 #include <cstring>
 #include <stdexcept>
 #include <vector>
 
+#include "device/device_utils.h"
 #include "utils/blocking_queue.h"
 #include "utils/logger.h"
 
@@ -30,18 +29,21 @@ class StagingBufferPool {
  public:
   StagingBufferPool(size_t block_count, size_t block_size)
       : block_size_(block_size), total_bytes_(block_count * block_size) {
-    int cur_dev = -1;
-    cudaGetDevice(&cur_dev);
-
-    cudaError_t err = cudaHostAlloc(&base_ptr_, total_bytes_, cudaHostAllocDefault);
-    if (err != cudaSuccess || base_ptr_ == nullptr) {
-      const cudaError_t peek_after = cudaPeekAtLastError();
-      KLLM_LOG_ERROR << "cudaHostAlloc failed, block_count=" << block_count << " block_size=" << block_size
-                     << " total_bytes=" << total_bytes_ << " cur_dev=" << cur_dev << " err=" << static_cast<int>(err)
-                     << "(" << cudaGetErrorString(err) << ")"
-                     << " peek_after=" << cudaGetErrorString(peek_after) << " base_ptr=" << base_ptr_
-                     << " flag=cudaHostAllocDefault";
-      throw std::runtime_error("StagingBufferPool: cudaHostAlloc failed");
+    // 走设备抽象 HostAlloc 分配 pinned host memory，而非直接 cudaHostAlloc：
+    // 后者在昆仑的 torch_xmlir context 上返回 cudaErrorNotSupported(801)。
+    // HostAllocT<NVIDIA> 即 cudaHostAlloc(cudaHostAllocDefault)，NVIDIA 行为不变；
+    // 昆仑走原生 xpu_host_alloc。详见 docs/kunlun/cuda_compat_memset.md。
+    try {
+      HostAlloc(&base_ptr_, total_bytes_);
+    } catch (const std::exception& e) {
+      KLLM_LOG_ERROR << "HostAlloc failed, block_count=" << block_count << " block_size=" << block_size
+                     << " total_bytes=" << total_bytes_ << " err=" << e.what();
+      throw std::runtime_error("StagingBufferPool: HostAlloc failed");
+    }
+    if (base_ptr_ == nullptr) {
+      KLLM_LOG_ERROR << "HostAlloc returned null, block_count=" << block_count << " block_size=" << block_size
+                     << " total_bytes=" << total_bytes_;
+      throw std::runtime_error("StagingBufferPool: HostAlloc failed");
     }
     memset(base_ptr_, 0, total_bytes_);
 
@@ -56,7 +58,7 @@ class StagingBufferPool {
   ~StagingBufferPool() {
     free_queue_.Stop();
     if (base_ptr_) {
-      cudaFreeHost(base_ptr_);
+      HostFree(base_ptr_);
     }
   }
 

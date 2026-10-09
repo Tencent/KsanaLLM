@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "configure/env_setup.h"
+#include "device/device_utils.h"
 #include "global_cache_connector/global_cache_connector_factory.h"
 #include "global_cache_connector/global_cache_key_utils.h"
 #include "global_cache_connector/mooncake_mock_connector.h"
@@ -21,19 +23,38 @@
 
 namespace ksana_llm {
 
-// GPU 内存 RAII 管理，自动分配和释放
+namespace {
+// 本测试用 gtest_main(无自定义 main),且不链 torch_serving,故不走 tests/test.cpp
+// 的平台 env 注入。这里注册一个全局 Environment,在任何用例分配/memset 设备内存前
+// 经 env_setup 注入平台级环境变量 —— 昆仑上即 CUDART_DUMMY_REGISTER(让 compat
+// Runtime-API memset 容忍 801),非昆仑为 no-op。详见 docs/kunlun/cuda_compat_memset.md。
+class PlatformRuntimeEnv : public ::testing::Environment {
+ public:
+  void SetUp() override { SetupDefaultRuntimeEnv(); }
+};
+const bool kPlatformRuntimeEnvRegistered = [] {
+  ::testing::AddGlobalTestEnvironment(new PlatformRuntimeEnv());
+  return true;
+}();
+}  // namespace
+
+// GPU 内存 RAII 管理，自动分配和释放。
+// 走设备抽象 (device_utils.h)：昆仑上即原生 xpu_malloc / xpu_memcpy /
+// cuMemsetD8，与被测 connector 的原生 xpu_memcpy 同一指针域；若此处用裸
+// cudaMalloc，cu126 compat 下该指针喂给原生 xpu_memcpy 会报 -707。
+// NVIDIA 上这些抽象即对应的 cuda* 调用，行为不变。
 class GpuBuffer {
  public:
-  explicit GpuBuffer(size_t byte_size) : byte_size_(byte_size) { cudaMalloc(&ptr_, byte_size_); }
+  explicit GpuBuffer(size_t byte_size) : byte_size_(byte_size) { Malloc(&ptr_, byte_size_); }
   ~GpuBuffer() {
-    if (ptr_) cudaFree(ptr_);
+    if (ptr_) Free(ptr_);
   }
   void* ptr() const { return ptr_; }
   size_t size() const { return byte_size_; }
 
-  void Upload(const void* host_data) { cudaMemcpy(ptr_, host_data, byte_size_, cudaMemcpyHostToDevice); }
-  void Download(void* host_data) const { cudaMemcpy(host_data, ptr_, byte_size_, cudaMemcpyDeviceToHost); }
-  void Clear() { cudaMemset(ptr_, 0, byte_size_); }
+  void Upload(const void* host_data) { Memcpy(ptr_, host_data, byte_size_, MEMCPY_HOST_TO_DEVICE); }
+  void Download(void* host_data) const { Memcpy(host_data, ptr_, byte_size_, MEMCPY_DEVICE_TO_HOST); }
+  void Clear() { Memset(ptr_, 0, byte_size_); }
 
  private:
   void* ptr_ = nullptr;
@@ -1258,18 +1279,20 @@ TEST(StagingBufferPoolTest, CudaMemcpyWithPinnedMemory) {
   auto* block = pool.Get();
   ASSERT_NE(block, nullptr);
 
-  // Host→Device→Host round-trip 验证 pinned memory 可用于 CUDA 传输
+  // Host→Device→Host round-trip 验证 pinned memory 可用于设备传输。
+  // 走设备抽象(昆仑=xpu，NVIDIA=cuda)，与 StagingBufferPool 的 HostAlloc 同域；
+  // 不可用裸 cudaMalloc：昆仑上会失败返回 NULL。
   std::vector<uint8_t> src(1024, 0xCD);
   memcpy(block->ptr, src.data(), 1024);
 
   void* d_ptr = nullptr;
-  cudaMalloc(&d_ptr, 1024);
+  Malloc(&d_ptr, 1024);
   ASSERT_NE(d_ptr, nullptr);
-  cudaMemcpy(d_ptr, block->ptr, 1024, cudaMemcpyHostToDevice);
+  Memcpy(d_ptr, block->ptr, 1024, MEMCPY_HOST_TO_DEVICE);
 
   std::vector<uint8_t> dst(1024, 0);
-  cudaMemcpy(dst.data(), d_ptr, 1024, cudaMemcpyDeviceToHost);
-  cudaFree(d_ptr);
+  Memcpy(dst.data(), d_ptr, 1024, MEMCPY_DEVICE_TO_HOST);
+  Free(d_ptr);
 
   EXPECT_EQ(src, dst);
   pool.Put(block);

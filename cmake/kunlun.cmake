@@ -74,9 +74,10 @@ set(XPU_LIB_DIRS
   ${XMLIR_DIR}/xre/so                   # libxpurt / libcudart (XPU runtime)
 )
 
-# --- 3.1 infer_ops (xtorch_ops) ---
+# --- 3.1 infer_ops (xflashinfer_ops) ---
 # 头文件由镜像提供，默认位于 /opt/klx_deps/infer_ops/include/。
-# libapiinfer.so 由 xtorch_ops pip 包提供，通过 find_spec 自动定位。
+# libapiinfer.so 由 xflashinfer_ops pip 包提供（原 xtorch_ops，镜像升级后更名），
+# 通过 find_spec 自动定位。
 # 逃生口：export INFER_OPS_INC_DIR=/path/to/infer_ops/include
 #         export INFER_OPS_LIB_DIR=/path/to/dir/containing/libapiinfer.so
 
@@ -93,14 +94,14 @@ if(NOT "$ENV{INFER_OPS_LIB_DIR}" STREQUAL "")
 else()
   execute_process(
     COMMAND ${_PYBIN} -c
-      "import importlib.util; spec=importlib.util.find_spec('xtorch_ops'); print(spec.submodule_search_locations[0],end='')"
+      "import importlib.util; spec=importlib.util.find_spec('xflashinfer_ops'); print(spec.submodule_search_locations[0],end='')"
     OUTPUT_VARIABLE _xtorch_ops_dir
     RESULT_VARIABLE _xtorch_ops_rc
     ERROR_QUIET
   )
   if(_xtorch_ops_rc EQUAL 0 AND NOT "${_xtorch_ops_dir}" STREQUAL "")
     set(_INFER_OPS_LIB_DIR "${_xtorch_ops_dir}")
-    message(STATUS "Kunlun: detected xtorch_ops at ${_xtorch_ops_dir}")
+    message(STATUS "Kunlun: detected xflashinfer_ops at ${_xtorch_ops_dir}")
   endif()
 endif()
 
@@ -112,7 +113,7 @@ if(EXISTS "${_INFER_OPS_INC}/infer_ops.h"
   message(STATUS "Kunlun: enabled infer_ops (headers=${_INFER_OPS_INC}, so=${_INFER_OPS_LIB_DIR})")
 else()
   message(FATAL_ERROR
-    "Kunlun: libapiinfer.so not found. Run: pip install xtorch_ops\n"
+    "Kunlun: libapiinfer.so not found. Run: pip install xflashinfer_ops\n"
     "  or set INFER_OPS_LIB_DIR=/path/to/dir/containing/libapiinfer.so")
 endif()
 
@@ -142,6 +143,18 @@ add_definitions(
   "-DXHPC_VERSION_DATE=${XHPC_VERSION_DATE}"
 )
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# 让 libstdc++ 的 NEEDED 排到 libtorch 之前，使可执行文件里的
+# std::filesystem::remove_all 绑定到 libstdc++ 的完整实现，而非升级后的
+# libtorch.so 里那份内部 __erase 为 WEAK-UND(解析为 NULL) 的无版本副本——
+# 否则对非空目录调用 remove_all 会 call 0x0 直接 SIGSEGV。
+#
+# 根因：torch 2.9/cu126 的 libtorch.so 导出了无版本号的 remove_all，且在
+# 可执行文件的 NEEDED 中先于 libstdc++，主程序未定义符号按装载顺序解析即命中
+# 它。仅影响独立可执行文件(含全部 gtest exe)；python 侧 libtorch_serving.so
+# 经 dlopen 加载，会优先匹配带版本号的 libstdc++ 定义，不受影响。
+# 详见 docs/kunlun/cuda_compat_memset.md 的同源排查方法。
+string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,--push-state,--no-as-needed -lstdc++ -Wl,--pop-state")
 
 message(STATUS "Kunlun: XPU_INC_DIRS    = ${XPU_INC_DIRS}")
 message(STATUS "Kunlun: XPU_LIB_DIRS    = ${XPU_LIB_DIRS}")
