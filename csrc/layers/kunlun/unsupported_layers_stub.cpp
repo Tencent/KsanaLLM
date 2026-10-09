@@ -201,7 +201,7 @@ Status DSparkLayer::ForwardInjectKV(const void*, const void*, void*, const int64
 Status DSparkLayer::ForwardMarkovEmbedLookup(void*, const uint32_t*, const void*, int, int, DataType) {
   KLLM_THROW("DSparkLayer not supported on Kunlun.");
 }
-Status DSparkLayer::ForwardLogitsAdd(float*, const void*, int, int, DataType) {
+Status DSparkLayer::ForwardLogitsAdd(const void*, const void*, float*, int, int, DataType) {
   KLLM_THROW("DSparkLayer not supported on Kunlun.");
 }
 

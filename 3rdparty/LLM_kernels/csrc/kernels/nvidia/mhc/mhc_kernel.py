@@ -100,8 +100,11 @@ def _mhc_pre_big_fuse(
 
                 ##################################################################
                 # _mhc_sinkhorn_fwd
+                # Reciprocal-multiply normalization.
                 row_sum = T.alloc_fragment(mhc_mult, T.float32)
                 col_sum = T.alloc_fragment(mhc_mult, T.float32)
+                inv_row = T.alloc_fragment(mhc_mult, T.float32)
+                inv_col = T.alloc_fragment(mhc_mult, T.float32)
 
                 # comb = comb.softmax(-1) + eps
                 row_max = T.alloc_fragment(mhc_mult, T.float32)
@@ -109,24 +112,32 @@ def _mhc_pre_big_fuse(
                 for j, k in T.Parallel(mhc_mult, mhc_mult):
                     cm[j, k] = T.exp(cm[j, k] - row_max[j])
                 T.reduce_sum(cm, row_sum, dim=1)
+                for j in T.Parallel(mhc_mult):
+                    inv_row[j] = 1.0 / row_sum[j]
                 for j, k in T.Parallel(mhc_mult, mhc_mult):
-                    cm[j, k] = cm[j, k] / row_sum[j] + mhc_sinkhorn_eps
+                    cm[j, k] = cm[j, k] * inv_row[j] + mhc_sinkhorn_eps
 
                 # comb = comb / (comb.sum(-2) + eps)
                 T.reduce_sum(cm, col_sum, dim=0)
+                for k in T.Parallel(mhc_mult):
+                    inv_col[k] = 1.0 / (col_sum[k] + mhc_sinkhorn_eps)
                 for j, k in T.Parallel(mhc_mult, mhc_mult):
-                    cm[j, k] = cm[j, k] / (col_sum[k] + mhc_sinkhorn_eps)
+                    cm[j, k] = cm[j, k] * inv_col[k]
 
                 for _ in T.serial(sinkhorn_repeat - 1):
                     # comb = comb / (comb.sum(-1) + eps)
                     T.reduce_sum(cm, row_sum, dim=1)
+                    for j in T.Parallel(mhc_mult):
+                        inv_row[j] = 1.0 / (row_sum[j] + mhc_sinkhorn_eps)
                     for j, k in T.Parallel(mhc_mult, mhc_mult):
-                        cm[j, k] = cm[j, k] / (row_sum[j] + mhc_sinkhorn_eps)
+                        cm[j, k] = cm[j, k] * inv_row[j]
 
                     # comb = comb / (comb.sum(-2) + eps)
                     T.reduce_sum(cm, col_sum, dim=0)
+                    for k in T.Parallel(mhc_mult):
+                        inv_col[k] = 1.0 / (col_sum[k] + mhc_sinkhorn_eps)
                     for j, k in T.Parallel(mhc_mult, mhc_mult):
-                        cm[j, k] = cm[j, k] / (col_sum[k] + mhc_sinkhorn_eps)
+                        cm[j, k] = cm[j, k] * inv_col[k]
 
                 # save comb_mix to global memory
                 for j, k in T.Parallel(mhc_mult, mhc_mult):
@@ -160,6 +171,8 @@ def _mhc_pre_big_fuse(
 
                     T.copy(ol, layer_input[pid, i0_h * hidden_block], disable_tma=True)
 
+            T.pdl_trigger()
+
     return mhc_pre_big_fuse
 
 
@@ -189,7 +202,13 @@ def _mhc_pre_big_fuse_with_norm(
     """
     num_tokens = T.dynamic('num_tokens')
     mhc_mult3 = mhc_mult * (2 + mhc_mult)
-    hidden_block = math.gcd(1024, hidden_size)
+    # Per-hidden launch config, tuned on H20/SM90:
+    #   hidden 4096/5120: (threads=96, hidden_block=512, stages=2).
+    #   hidden 7168 (and other sizes): (threads=96, hidden_block=gcd(1024), stages=3)
+    if hidden_size in (4096, 5120):
+        threads, hidden_block, num_stages = 96, 512, 2
+    else:
+        threads, hidden_block, num_stages = 96, math.gcd(1024, hidden_size), 3
 
     @T.prim_func
     def mhc_pre_big_fuse_with_norm(
@@ -204,7 +223,7 @@ def _mhc_pre_big_fuse_with_norm(
         comb_mix: T.Tensor[(num_tokens, mhc_mult * mhc_mult), T.float32],
         layer_input: T.Tensor[(num_tokens, hidden_size), T.bfloat16],
     ) -> None:
-        with T.Kernel(num_tokens, threads=96) as pid:
+        with T.Kernel(num_tokens, threads=threads) as pid:
             ##################################################################
             # _mhc_pre_norm_fn_fwd_norm
             mixes_shared = T.alloc_shared(mhc_mult3, T.float32)
@@ -241,8 +260,11 @@ def _mhc_pre_big_fuse_with_norm(
 
                 ##################################################################
                 # _mhc_sinkhorn_fwd
+                # Reciprocal-multiply normalization.
                 row_sum = T.alloc_fragment(mhc_mult, T.float32)
                 col_sum = T.alloc_fragment(mhc_mult, T.float32)
+                inv_row = T.alloc_fragment(mhc_mult, T.float32)
+                inv_col = T.alloc_fragment(mhc_mult, T.float32)
 
                 # comb = comb.softmax(-1) + eps
                 row_max = T.alloc_fragment(mhc_mult, T.float32)
@@ -250,24 +272,32 @@ def _mhc_pre_big_fuse_with_norm(
                 for j, k in T.Parallel(mhc_mult, mhc_mult):
                     cm[j, k] = T.exp(cm[j, k] - row_max[j])
                 T.reduce_sum(cm, row_sum, dim=1)
+                for j in T.Parallel(mhc_mult):
+                    inv_row[j] = 1.0 / row_sum[j]
                 for j, k in T.Parallel(mhc_mult, mhc_mult):
-                    cm[j, k] = cm[j, k] / row_sum[j] + mhc_sinkhorn_eps
+                    cm[j, k] = cm[j, k] * inv_row[j] + mhc_sinkhorn_eps
 
                 # comb = comb / (comb.sum(-2) + eps)
                 T.reduce_sum(cm, col_sum, dim=0)
+                for k in T.Parallel(mhc_mult):
+                    inv_col[k] = 1.0 / (col_sum[k] + mhc_sinkhorn_eps)
                 for j, k in T.Parallel(mhc_mult, mhc_mult):
-                    cm[j, k] = cm[j, k] / (col_sum[k] + mhc_sinkhorn_eps)
+                    cm[j, k] = cm[j, k] * inv_col[k]
 
                 for _ in T.serial(sinkhorn_repeat - 1):
                     # comb = comb / (comb.sum(-1) + eps)
                     T.reduce_sum(cm, row_sum, dim=1)
+                    for j in T.Parallel(mhc_mult):
+                        inv_row[j] = 1.0 / (row_sum[j] + mhc_sinkhorn_eps)
                     for j, k in T.Parallel(mhc_mult, mhc_mult):
-                        cm[j, k] = cm[j, k] / (row_sum[j] + mhc_sinkhorn_eps)
+                        cm[j, k] = cm[j, k] * inv_row[j]
 
                     # comb = comb / (comb.sum(-2) + eps)
                     T.reduce_sum(cm, col_sum, dim=0)
+                    for k in T.Parallel(mhc_mult):
+                        inv_col[k] = 1.0 / (col_sum[k] + mhc_sinkhorn_eps)
                     for j, k in T.Parallel(mhc_mult, mhc_mult):
-                        cm[j, k] = cm[j, k] / (col_sum[k] + mhc_sinkhorn_eps)
+                        cm[j, k] = cm[j, k] * inv_col[k]
 
                 # save comb_mix to global memory
                 for j, k in T.Parallel(mhc_mult, mhc_mult):
@@ -292,7 +322,7 @@ def _mhc_pre_big_fuse_with_norm(
 
                 ###################################################################
                 # Pass 1: compute weighted sum and accumulate sum-of-squares
-                for i0_h in T.Pipelined(hidden_size // hidden_block, num_stages=3):
+                for i0_h in T.Pipelined(hidden_size // hidden_block, num_stages=num_stages):
                     xs = T.alloc_shared((mhc_mult, hidden_block), T.bfloat16)
                     xl = T.alloc_fragment((mhc_mult, hidden_block), T.float32)
                     T.copy(residual[pid, 0, i0_h * hidden_block], xs, disable_tma=True)
@@ -333,6 +363,8 @@ def _mhc_pre_big_fuse_with_norm(
                         )
 
                     T.copy(ol, layer_input[pid, i0_h * hidden_block], disable_tma=True)
+
+            T.pdl_trigger()
 
     return mhc_pre_big_fuse_with_norm
 
@@ -411,6 +443,8 @@ def _mhc_head_big_fuse(
                         ol[i1_h] += pre * xl[i_mhc, i1_h]
 
                 T.copy(ol, layer_input[pid, i0_h * hidden_block], disable_tma=True)
+
+            T.pdl_trigger()
 
     return mhc_head_big_fuse
 
@@ -491,8 +525,11 @@ def _mhc_reduce_sinkhorn(
 
             ##################################################################
             # _mhc_sinkhorn_fwd
+            # Reciprocal-multiply normalization.
             row_sum = T.alloc_fragment(mhc_mult, T.float32)
             col_sum = T.alloc_fragment(mhc_mult, T.float32)
+            inv_row = T.alloc_fragment(mhc_mult, T.float32)
+            inv_col = T.alloc_fragment(mhc_mult, T.float32)
 
             # comb = comb.softmax(-1) + eps
             row_max = T.alloc_fragment(mhc_mult, T.float32)
@@ -500,28 +537,38 @@ def _mhc_reduce_sinkhorn(
             for j, k in T.Parallel(mhc_mult, mhc_mult):
                 cm[j, k] = T.exp(cm[j, k] - row_max[j])
             T.reduce_sum(cm, row_sum, dim=1)
+            for j in T.Parallel(mhc_mult):
+                inv_row[j] = 1.0 / row_sum[j]
             for j, k in T.Parallel(mhc_mult, mhc_mult):
-                cm[j, k] = cm[j, k] / row_sum[j] + mhc_sinkhorn_eps
+                cm[j, k] = cm[j, k] * inv_row[j] + mhc_sinkhorn_eps
 
             # comb = comb / (comb.sum(-2) + eps)
             T.reduce_sum(cm, col_sum, dim=0)
+            for k in T.Parallel(mhc_mult):
+                inv_col[k] = 1.0 / (col_sum[k] + mhc_sinkhorn_eps)
             for j, k in T.Parallel(mhc_mult, mhc_mult):
-                cm[j, k] = cm[j, k] / (col_sum[k] + mhc_sinkhorn_eps)
+                cm[j, k] = cm[j, k] * inv_col[k]
 
             for _ in T.serial(sinkhorn_repeat - 1):
                 # comb = comb / (comb.sum(-1) + eps)
                 T.reduce_sum(cm, row_sum, dim=1)
+                for j in T.Parallel(mhc_mult):
+                    inv_row[j] = 1.0 / (row_sum[j] + mhc_sinkhorn_eps)
                 for j, k in T.Parallel(mhc_mult, mhc_mult):
-                    cm[j, k] = cm[j, k] / (row_sum[j] + mhc_sinkhorn_eps)
+                    cm[j, k] = cm[j, k] * inv_row[j]
 
                 # comb = comb / (comb.sum(-2) + eps)
                 T.reduce_sum(cm, col_sum, dim=0)
+                for k in T.Parallel(mhc_mult):
+                    inv_col[k] = 1.0 / (col_sum[k] + mhc_sinkhorn_eps)
                 for j, k in T.Parallel(mhc_mult, mhc_mult):
-                    cm[j, k] = cm[j, k] / (col_sum[k] + mhc_sinkhorn_eps)
+                    cm[j, k] = cm[j, k] * inv_col[k]
 
             # save comb_mix to global memory
             for j, k in T.Parallel(mhc_mult, mhc_mult):
                 comb_mix[pid, j * mhc_mult + k] = cm[j, k]
+
+            T.pdl_trigger()
 
     return mhc_reduce_sinkhorn
 
@@ -545,8 +592,8 @@ def _mhc_apply_pre(
         layer_input: T.Tensor[(num_tokens, hidden_size), T.bfloat16],
     ) -> None:
         with T.Kernel(num_tokens, threads=64) as pid:
-            T.pdl_sync()
             pre_mix_shared = T.alloc_shared(mhc_mult, T.float32)
+            T.pdl_sync()
             for j in T.Parallel(mhc_mult):
                 pre_mix_shared[j] = pre_mix[pid, j]
             ###################################################################
@@ -566,6 +613,8 @@ def _mhc_apply_pre(
                         ol[i1_h] += pre * xl[i_mhc, i1_h]
 
                 T.copy(ol, layer_input[pid, i0_h * hidden_block], disable_tma=True)
+
+            T.pdl_trigger()
 
     return mhc_apply_pre
 
@@ -595,8 +644,8 @@ def _mhc_apply_pre_with_norm(
         layer_input: T.Tensor[(num_tokens, hidden_size), T.bfloat16],
     ) -> None:
         with T.Kernel(num_tokens, threads=64) as pid:
-            T.pdl_sync()
             pre_mix_shared = T.alloc_shared(mhc_mult, T.float32)
+            T.pdl_sync()
             for j in T.Parallel(mhc_mult):
                 pre_mix_shared[j] = pre_mix[pid, j]
 
@@ -649,5 +698,7 @@ def _mhc_apply_pre_with_norm(
                     )
 
                 T.copy(ol, layer_input[pid, i0_h * hidden_block], disable_tma=True)
+
+            T.pdl_trigger()
 
     return mhc_apply_pre_with_norm

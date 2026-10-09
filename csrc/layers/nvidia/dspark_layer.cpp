@@ -71,18 +71,19 @@ Status DSparkLayer::ForwardMarkovEmbedLookup(void* output, const uint32_t* token
 }
 
 // =============================================================================
-// LogitsAdd (float logits += cast<float>(bias<BiasT>))
+// LogitsAdd (cast<float>(logits) + cast<float>(bias<BiasT>) -> fp32 out)
 // =============================================================================
 template <typename BiasT>
-Status DSparkLayer::ForwardLogitsAddT(float* logits, const void* bias, int batch_size, int vocab_size) {
-  llm_kernels::nvidia::InvokeDSparkLogitsAdd<BiasT>(logits, bias, batch_size, vocab_size,
+Status DSparkLayer::ForwardLogitsAddT(const void* logits, const void* bias, float* out, int batch_size,
+                                      int vocab_size) {
+  llm_kernels::nvidia::InvokeDSparkLogitsAdd<BiasT>(logits, bias, out, batch_size, vocab_size,
                                                     context_->device->GetPrimaryComputeStream().Get());
   return Status();
 }
 
-Status DSparkLayer::ForwardLogitsAdd(float* logits, const void* bias, int batch_size, int vocab_size,
+Status DSparkLayer::ForwardLogitsAdd(const void* logits, const void* bias, float* out, int batch_size, int vocab_size,
                                      DataType bias_dtype) {
-  DISPATCH_BY_2_DTYPE(bias_dtype, ForwardLogitsAddT, logits, bias, batch_size, vocab_size);
+  DISPATCH_BY_2_DTYPE(bias_dtype, ForwardLogitsAddT, logits, bias, out, batch_size, vocab_size);
 }
 
 }  // namespace ksana_llm

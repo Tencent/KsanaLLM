@@ -24,9 +24,9 @@ class DSparkMarkovHead {
 
   ~DSparkMarkovHead() = default;
 
-  // Full markov bias correction: embed lookup -> w2 matmul -> logits += bias.
-  Status Forward(const uint32_t* token_ids_dev, size_t batch_size, Tensor& logits_row,
-                 std::vector<Tensor>& embed_tensors, std::vector<Tensor>& bias_tensors);
+  // Full markov bias correction: embed lookup -> w2 matmul -> out = cast<float>(logits) + bias.
+  Status Forward(const uint32_t* token_ids_dev, size_t batch_size, const Tensor& logits_row, Tensor& out_logits_row,
+                 Tensor& scratch);
 
  private:
   // markov_w1 lookup
@@ -35,6 +35,7 @@ class DSparkMarkovHead {
   std::shared_ptr<Context> context_;
 
   Tensor markov_w1_weight_;
+  Tensor markov_w2_weight_;
   std::unique_ptr<Linear> markov_w2_;
   std::unique_ptr<DSparkLayer> dspark_layer_;
 };

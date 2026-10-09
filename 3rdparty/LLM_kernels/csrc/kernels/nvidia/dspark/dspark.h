@@ -33,11 +33,13 @@ template <typename T>
 void InvokeDSparkMarkovEmbedLookup(void* output, const uint32_t* token_ids, const void* emb_table, int batch_size,
                                    int hidden_dim, cudaStream_t stream);
 
-// DSpark logits += bias with mixed precision.
+// DSpark logits bias-add with mixed precision.
 //
-// logits (fp32, [B, V]) is updated in place:  logits[b, v] += static_cast<float>(bias[b, v]).
+//   out[b, v] = static_cast<float>(logits[b, v]) + static_cast<float>(bias[b, v]);
+// logits is bf16 [B, V] (must not alias out), bias is bf16/fp16 [B, V], out is fp32 [B, V].
 template <typename BiasT>
-void InvokeDSparkLogitsAdd(float* logits, const void* bias, int batch_size, int vocab_size, cudaStream_t stream);
+void InvokeDSparkLogitsAdd(const void* logits, const void* bias, float* out, int batch_size, int vocab_size,
+                           cudaStream_t stream);
 
 }  // namespace nvidia
 }  // namespace llm_kernels

@@ -121,7 +121,8 @@ void DeepSeekDeepGEMMWrapper::Fp8MqaLogits(const torch::Tensor& q_fp8,
   const int stride_logits = RoundUp(max_seqlen_k, block_kv);
 
   KLLM_CHECK_WITH_INFO(logits.device() == q_fp8.device(), "logits tensor must be on the same device as q");
-  KLLM_CHECK_WITH_INFO(logits.scalar_type() == torch::kFloat, "logits tensor must be float32");
+  KLLM_CHECK_WITH_INFO(logits.scalar_type() == torch::kFloat || logits.scalar_type() == torch::kBFloat16,
+                       "logits tensor must be float32 or bfloat16");
   KLLM_CHECK_WITH_INFO(logits.dim() == 2, "logits tensor must have rank 2");
   KLLM_CHECK_WITH_INFO(static_cast<int>(logits.size(0)) >= aligned_seq_len,
                        "logits rows must be at least the aligned sequence length");
@@ -222,7 +223,8 @@ void DeepSeekDeepGEMMWrapper::Fp8PagedMqaLogits(const torch::Tensor& q_fp8, cons
   const int aligned_max_context_len = RoundUp(max_context_len, split_kv);
 
   KLLM_CHECK_WITH_INFO(logits.device() == q_fp8.device(), "logits tensor must be on the same device as q");
-  KLLM_CHECK_WITH_INFO(logits.scalar_type() == torch::kFloat, "logits tensor must be float32");
+  KLLM_CHECK_WITH_INFO(logits.scalar_type() == torch::kFloat || logits.scalar_type() == torch::kBFloat16,
+                       "logits tensor must be float32 or bfloat16");
   KLLM_CHECK_WITH_INFO(logits.dim() == 2, "logits tensor must have rank 2");
   KLLM_CHECK_WITH_INFO(static_cast<int>(logits.size(0)) >= batch_size * next_n,
                        "logits rows must be at least batch_size * next_n");

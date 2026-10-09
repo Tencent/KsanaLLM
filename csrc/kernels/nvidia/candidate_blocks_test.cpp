@@ -46,14 +46,13 @@ bool HasCandidateArtifacts() {
   return true;
 }
 
-// Host reference of the source path: causal-masked logits plus the set of
-// kept blocks (best kTopkBlocks blocks per row by visible max score, the
-// newest visible block pinned to +inf).
+// Host reference of the source path: the set of kept blocks (best kTopkBlocks
+// blocks per row by visible max score, the newest visible block pinned to +inf).
 void ReferenceSource(const std::vector<float>& logits, const std::vector<int32_t>& lens, int rows, int width,
-                     std::vector<float>& masked, std::vector<uint8_t>& keep) {
+                     std::vector<float>& scores_out, std::vector<uint8_t>& keep) {
   const int num_blocks = (width + kGroup - 1) / kGroup;
   const float kNegInf = -std::numeric_limits<float>::infinity();
-  masked.assign(static_cast<size_t>(rows) * width, 0.f);
+  scores_out.assign(static_cast<size_t>(rows) * width, 0.f);
   keep.assign(static_cast<size_t>(rows) * num_blocks, 0);
 
   for (int r = 0; r < rows; ++r) {
@@ -78,8 +77,13 @@ void ReferenceSource(const std::vector<float>& logits, const std::vector<int32_t
       keep[static_cast<size_t>(r) * num_blocks + order[i]] = 1;
     }
 
+    // The kernel reuses the logits row in place: block scores land at column
+    // b (the row head), the rest of the row is untouched.
     for (int c = 0; c < width; ++c) {
-      masked[static_cast<size_t>(r) * width + c] = (c < len) ? logits[static_cast<size_t>(r) * width + c] : kNegInf;
+      scores_out[static_cast<size_t>(r) * width + c] = logits[static_cast<size_t>(r) * width + c];
+    }
+    for (int b = 0; b < num_blocks; ++b) {
+      scores_out[static_cast<size_t>(r) * width + b] = scores[b];
     }
   }
 }
@@ -134,7 +138,6 @@ class CandidateBlocksTest : public testing::Test {
     int32_t* row_lens = nullptr;
     int32_t* candidates = nullptr;
     uint8_t* flags = nullptr;
-    float* block_scores = nullptr;
     int32_t* metadata = nullptr;
 
     ~DeviceBuffers() {
@@ -143,7 +146,6 @@ class CandidateBlocksTest : public testing::Test {
       cudaFree(row_lens);
       cudaFree(candidates);
       cudaFree(flags);
-      cudaFree(block_scores);
       cudaFree(metadata);
     }
   };
@@ -181,18 +183,18 @@ class CandidateBlocksTest : public testing::Test {
     CUDA_CHECK(cudaMalloc(&buf.row_lens, row_lens.size() * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&buf.candidates, static_cast<size_t>(rows) * kTopkBlocks * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&buf.flags, static_cast<size_t>(rows) * (num_blocks + 1)));
-    CUDA_CHECK(cudaMalloc(&buf.block_scores, static_cast<size_t>(rows) * num_blocks * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&buf.metadata, static_cast<size_t>(rows + 1) * 2 * sizeof(int32_t)));
     CUDA_CHECK(cudaMemcpy(buf.logits, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(buf.lens, lens.data(), lens.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(buf.row_lens, row_lens.data(), row_lens.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
 
-    // Source: publish the candidate table, causally mask the logits in place.
+    // Source: publish the candidate table. The kernel rewrites the logits
+    // rows in place (block b's score at column b, the row head); production
+    // calls this only after the row's position top-k has consumed the logits.
     CandidateFilterArgs src_args{
         .logits = buf.logits,
         .seq_lens = buf.lens,
         .candidate_blocks = buf.candidates,
-        .block_scores = buf.block_scores,
         .row_lens = buf.row_lens,
         .metadata = buf.metadata,
         .rows = rows,
@@ -204,19 +206,19 @@ class CandidateBlocksTest : public testing::Test {
     };
     EXPECT_TRUE(ApplyCandidateFilter(src_args).OK());
 
-    std::vector<float> src_masked;
+    std::vector<float> src_rows_ref;
     std::vector<uint8_t> keep_ref;
-    ReferenceSource(logits, lens, rows, width, src_masked, keep_ref);
+    ReferenceSource(logits, lens, rows, width, src_rows_ref, keep_ref);
 
-    std::vector<float> src_masked_dev(static_cast<size_t>(rows) * width);
+    std::vector<float> src_rows_dev(static_cast<size_t>(rows) * width);
     std::vector<int32_t> candidates_dev(static_cast<size_t>(rows) * kTopkBlocks, -2);
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(
-        cudaMemcpy(src_masked_dev.data(), buf.logits, src_masked_dev.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        cudaMemcpy(src_rows_dev.data(), buf.logits, src_rows_dev.size() * sizeof(float), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(candidates_dev.data(), buf.candidates, candidates_dev.size() * sizeof(int32_t),
                           cudaMemcpyDeviceToHost));
-    for (size_t i = 0; i < src_masked_dev.size(); ++i) {
-      EXPECT_EQ(src_masked_dev[i], src_masked[i]) << "source logits mismatch at " << i;
+    for (size_t i = 0; i < src_rows_dev.size(); ++i) {
+      EXPECT_EQ(src_rows_dev[i], src_rows_ref[i]) << "source rows (in-place block scores) mismatch at " << i;
     }
     // The published table: per row the picked blocks must equal the reference's kept blocks.
     for (int r = 0; r < rows; ++r) {
@@ -274,26 +276,29 @@ class CandidateBlocksTest : public testing::Test {
 TEST_F(CandidateBlocksTest, NaivePath) {
   // Fewer blocks than topk_blocks and width not divisible by the group: every
   // reachable block is kept, the naive path -1 pads past each row's count and
-  // the last block is partially kept. The block count must also be a multiple
-  // of 4 (topk_v2's vectorized score loads).
-  RunSourceThenConsumer(/*rows=*/5, /*width=*/510, /*seed=*/4);
+  // the last block is partially kept.
+  RunSourceThenConsumer(/*rows=*/5, /*width=*/516, /*seed=*/4);
 }
 
 TEST_F(CandidateBlocksTest, RadixFiltering) {
   // More blocks than topk_blocks and every row longer than the topk window
   // (row_lens >= kTopkBlocks + 1), so every row takes the radix branch and the
-  // top-2048 selection really filters.
+  // top-2048 selection really filters. This width also spans several
+  // score-kernel rounds, exercising the in-row read-then-reuse aliasing
+  // (round t's score stores at columns [t*512, (t+1)*512) overwrite columns
+  // earlier rounds already consumed; the barrier bounds warp skew).
   RunSourceThenConsumer(/*rows=*/8, /*width=*/16448, /*seed=*/5,
                         /*min_len=*/kTopkBlocks * kGroup + 1);
 }
 
-TEST_F(CandidateBlocksTest, RejectsMisalignedBlockCount) {
-  // ceil(516 / 8) = 65 blocks is not a multiple of 4: topk_v2's 16 B
-  // vectorized score loads would read across block_scores rows, so the API
-  // boundary check must fail before any kernel runs.
+TEST_F(CandidateBlocksTest, RejectsMisalignedWidth) {
+  // width 518 is not a multiple of 4: topk_v2's 16 B vectorized score loads
+  // require a multiple-of-4 score stride, and the stride is the width now
+  // that the block scores live in the logits rows. The API boundary check
+  // must fail before any kernel runs.
   CandidateFilterArgs args{
       .rows = 1,
-      .width = 516,
+      .width = 518,
       .block_size = kGroup,
       .topk_blocks = kTopkBlocks,
       .is_source = true,

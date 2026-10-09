@@ -6,9 +6,9 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 #include <stdlib.h>
 #include <cub/cub.cuh>
-#include <math_constants.h>
 
 #include "csrc/utils/nvidia/cuda_utils.h"
 
@@ -72,6 +72,11 @@ __global__ void InvokeNewArgMaxReduceKernel(const T* input, const int32_t batch_
   // Coalesced vocab chunk scan with software unrolling (4x)
   const uint32_t threads = blockDim.x;
   constexpr uint32_t kTileSize = 4;
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
+
   for (uint32_t vocab_chunk_offset = 0u; vocab_chunk_offset < static_cast<uint32_t>(vocab_size);
        vocab_chunk_offset += threads * kTileSize) {
     uint32_t idx_0 = vocab_chunk_offset + threadIdx.x;
@@ -247,7 +252,8 @@ void InvokeArgMaxReduce(const T* input, const int32_t batch_size, const int32_t 
     InvokeOldArgMaxReduceKernel<<<grid, block, s_mem_size, stream>>>(input, batch_size, vocab_size, result);
   } else {
     const uint32_t s_mem_size = block.x * (sizeof(T) + sizeof(uint32_t));
-    InvokeNewArgMaxReduceKernel<<<grid, block, s_mem_size, stream>>>(input, batch_size, vocab_size, result);
+    constexpr auto kernel = InvokeNewArgMaxReduceKernel<T>;
+    LAUNCH_KERNEL_WITH_PDL(kernel, grid, block, s_mem_size, stream, input, batch_size, vocab_size, result);
   }
 }
 

@@ -402,12 +402,11 @@ void TritonWrapper::InvokeW8a8BlockFp8Matmul(void* a, void* b, void* c, void* a_
       group_k % block_size_k == 0 && block_size_k <= group_k,
       fmt::format("w8a8_block_fp8_matmul: BLOCK_SIZE_K {} must divide group_k {}", block_size_k, group_k));
 
-  int stride_am = k, stride_ak = 1;
-  int stride_bk = 1, stride_bn = k;
-  int stride_cm = n, stride_cn = 1;
+  int stride_am = k;
+  int stride_bn = k;
+  int stride_cm = n;
   // a_scale is column-major: scale(t, g) lives at a_scale[g * stride_as_k + t].
-  int stride_as_m = 1;
-  int stride_bs_k = 1, stride_bs_n = k / group_k;
+  int stride_bs_n = k / group_k;
   const bool needs_masking = (k % block_size_k) != 0;
 
   // Param order follows the kernel signature (see w8a8_block_fp8_matmul.py), minus the five
@@ -830,28 +829,29 @@ void TritonWrapper::InvokeAttnResKernel(void* prefix, void* delta, void* blocks,
 INVOKE_ATTN_RES_KERNEL(__nv_bfloat16);
 #undef INVOKE_ATTN_RES_KERNEL
 
-void TritonWrapper::InvokeCandidateBlockScoresKernel(void* logits, const int32_t* seq_lens, void* masked_logits,
-                                                     void* block_scores, int rows, int width, int logits_stride,
-                                                     int group, cudaStream_t stream) {
+void TritonWrapper::InvokeCandidateBlockScoresKernel(void* logits, const int32_t* seq_lens, int rows, int width,
+                                                     int logits_stride, int group, cudaStream_t stream) {
   if (rows <= 0 || width <= 0) {
     return;
   }
   const std::string kernel_name = "_candidate_scores_kernel";
 
-  // Mirror of the generator's tile table: TILE = max(1, 1024 // next_pow2(GROUP)).
-  const int tile = std::max(1, 1024 / NextPowerOfTwo(group));
   int blocks = static_cast<int>(CeilDiv(static_cast<size_t>(width), static_cast<size_t>(group)));
   const int32_t* seq_lens_ptr = seq_lens;
 
-  // Param order matches _candidate_scores_kernel's runtime signature; the
-  // baked constexprs (GROUP/GROUP_PAD/TILE) and Triton's implicit scratch
-  // pair are appended by TRITON_ARGS.
-  auto args = TritonArgs(&logits, &seq_lens_ptr, &masked_logits, &block_scores, &width, &logits_stride, &blocks);
+  // Param order matches _candidate_scores_kernel's runtime signature (OUT
+  // aliases X: block b's score lands at column b, both strided by
+  // logits_stride); the baked constexprs (GROUP/GROUP_PAD/TILE) and Triton's
+  // implicit scratch pair are appended by TRITON_ARGS. The kernel is one
+  // program per row walking its column tiles sequentially — the in-row
+  // read-then-reuse makes it safe to alias the dead logits row.
+  auto args = TritonArgs(&logits, &seq_lens_ptr, &logits, &width, &logits_stride, &blocks);
 
   std::unordered_map<std::string, std::string> map = {{"G", ConvertToString(group)}, {"LD", "f32"}, {"LI", "i32"}};
 
-  // The kernel has no grid-dependency wait/trigger, so PDL must stay off.
-  InvokeTritonKernel(kernel_name, args.data(), map, rows, CeilDiv(blocks, tile), 1, stream, /*allow_pdl=*/false);
+  // The artifact bakes the griddepcontrol wait/trigger protocol (USE_PDL in
+  // candidate_blocks_kernel.py), so PDL follows the global switch.
+  InvokeTritonKernel(kernel_name, args.data(), map, rows, 1, 1, stream);
 }
 
 void TritonWrapper::InvokeCandidateFlagsKernel(const int32_t* candidates, uint8_t* flags, int rows, int topk_blocks,
@@ -875,7 +875,9 @@ void TritonWrapper::InvokeCandidateFlagsKernel(const int32_t* candidates, uint8_
   std::unordered_map<std::string, std::string> map = {{"G", ConvertToString(group)},
                                                       {"K", ConvertToString(topk_blocks)}};
 
-  InvokeTritonKernel(kernel_name, args.data(), map, rows, 1, 1, stream, /*allow_pdl=*/false);
+  // The artifact bakes the griddepcontrol wait/trigger protocol (USE_PDL in
+  // candidate_blocks_kernel.py), so PDL follows the global switch.
+  InvokeTritonKernel(kernel_name, args.data(), map, rows, 1, 1, stream);
 }
 
 void TritonWrapper::InvokeCandidateMaskKernel(void* logits, const int32_t* ends, const uint8_t* flags, int rows,
@@ -901,9 +903,10 @@ void TritonWrapper::InvokeCandidateMaskKernel(void* logits, const int32_t* ends,
 
   std::unordered_map<std::string, std::string> map = {{"G", ConvertToString(group)}, {"LD", "f32"}, {"LI", "i32"}};
 
+  // The artifact bakes the griddepcontrol wait/trigger protocol (USE_PDL in
+  // candidate_blocks_kernel.py), so PDL follows the global switch.
   InvokeTritonKernel(kernel_name, args.data(), map, rows,
-                     CeilDiv(static_cast<size_t>(width), static_cast<size_t>(kMaskTile)), 1, stream,
-                     /*allow_pdl=*/false);
+                     CeilDiv(static_cast<size_t>(width), static_cast<size_t>(kMaskTile)), 1, stream);
 }
 
 }  // namespace ksana_llm

@@ -56,7 +56,7 @@ class DSparkMarkovHeadTest : public testing::Test {
 };
 
 // Full-path Forward with tp=1 (model_comm_ is null so AllGathers are skipped).
-// Verifies embed lookup + w2 matmul + logits += bias against a CPU reference.
+// Verifies embed lookup + w2 matmul + out = cast<float>(bf16 logits) + bias against a CPU reference.
 TEST_F(DSparkMarkovHeadTest, ForwardBf16Tp1) {
   SetDevice(0);
   buffer_mgr.SetRank(0);
@@ -99,23 +99,25 @@ TEST_F(DSparkMarkovHeadTest, ForwardBf16Tp1) {
   std::vector<uint32_t> token_ids_host = {0, 3, 7, static_cast<uint32_t>(V - 1)};
   Memcpy(token_ids.GetPtr<void>(), token_ids_host.data(), token_ids.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
 
-  Tensor logits(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {B, V});
+  // The kDSpark LmHead path skips the fp32 cast, so the markov head consumes the bf16 row
+  // and writes the corrected fp32 row into a separate output tensor. The embed/bias scratch
+  // is a single buffer carved up internally (embed [B, R] then bias [B, V]).
+  Tensor logits(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {B, V});
   std::vector<float> logits_init(B * V);
   for (size_t i = 0; i < logits_init.size(); i++) logits_init[i] = 0.01f * static_cast<float>(i);
-  Memcpy(logits.GetPtr<void>(), logits_init.data(), logits.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+  FillDevice<bfloat16>(logits, logits_init);
+  Tensor logits_out(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {B, V});
+  Tensor scratch(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {B, R + V});
 
-  // Two scratch buffers: embed [B, R], bias [B, V].
-  std::vector<Tensor> embed{Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {B, R})};
-  std::vector<Tensor> bias{Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {B, V})};
-
-  EXPECT_TRUE(head.Forward(token_ids.GetPtr<uint32_t>(), B, logits, embed, bias).OK());
+  EXPECT_TRUE(head.Forward(token_ids.GetPtr<uint32_t>(), B, logits, logits_out, scratch).OK());
 
   StreamSynchronize(context->device->GetPrimaryComputeStream());
 
-  std::vector<float> logits_out(B * V);
-  Memcpy(logits_out.data(), logits.GetPtr<void>(), logits.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  std::vector<float> out(B * V);
+  Memcpy(out.data(), logits_out.GetPtr<void>(), logits_out.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
 
-  // CPU reference: bias[b, v] = sum_r bf16(w1[tok, r]) * bf16(w2[v, r]); logits[b, v] += bias.
+  // CPU reference: bias[b, v] = sum_r bf16(w1[tok, r]) * bf16(w2[v, r]);
+  // out[b, v] = bf16(logits[b, v]) + bias.
   auto to_bf16 = [](float f) { return static_cast<float>(static_cast<bfloat16>(f)); };
   for (size_t b = 0; b < B; b++) {
     uint32_t tok = token_ids_host[b];
@@ -124,8 +126,8 @@ TEST_F(DSparkMarkovHeadTest, ForwardBf16Tp1) {
       for (size_t r = 0; r < R; r++) {
         acc += to_bf16(w1_host[tok * R + r]) * to_bf16(w2_host[v * R + r]);
       }
-      float expected = logits_init[b * V + v] + to_bf16(acc);
-      EXPECT_NEAR(expected, logits_out[b * V + v], 5e-3f) << "b=" << b << " v=" << v;
+      float expected = to_bf16(logits_init[b * V + v]) + to_bf16(acc);
+      EXPECT_NEAR(expected, out[b * V + v], 5e-3f) << "b=" << b << " v=" << v;
     }
   }
 }

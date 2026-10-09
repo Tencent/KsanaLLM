@@ -39,7 +39,11 @@ DeepSeekV41DSparkLayer::DeepSeekV41DSparkLayer(const int layer_idx, LayerCreatio
   }
 
   const std::string attn_prefix = fmt::format("model.layers.{}.self_attn", layer_idx);
-  wkv_proj_ = std::make_unique<Linear>(attn_prefix + ".wkv.weight", creation_context, quant_backend);
+  // Every stage's wkv_proj reads the same post-main_norm dspark_hidden, and all Linears share the
+  // single LayerWorkspaceManager buffer. The embed stage's wkv_proj quantizes that input into the
+  // workspace; the later stages skip the redundant activation quant and reuse the result.
+  wkv_proj_ = std::make_unique<Linear>(attn_prefix + ".wkv.weight", creation_context, quant_backend,
+                                       /*skip_quant=*/!is_embed_layer);
   kv_norm_weight_ = creation_context.base_weight->GetModelWeights(attn_prefix + ".kv_norm.weight");
 
   // Inject-KV parameters setup.

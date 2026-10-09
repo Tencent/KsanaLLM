@@ -166,8 +166,8 @@ class TritonWrapper {
                            void* output_norm_weight, void* output, int num_tokens, int hidden_size, int num_blocks,
                            bool write_block, cudaStream_t stream);
 
-  void InvokeCandidateBlockScoresKernel(void* logits, const int32_t* seq_lens, void* masked_logits, void* block_scores,
-                                        int rows, int width, int logits_stride, int group, cudaStream_t stream);
+  void InvokeCandidateBlockScoresKernel(void* logits, const int32_t* seq_lens, int rows, int width, int logits_stride,
+                                        int group, cudaStream_t stream);
 
   void InvokeCandidateFlagsKernel(const int32_t* candidates, uint8_t* flags, int rows, int topk_blocks, int num_blocks,
                                   int candidates_stride, int width, int group, cudaStream_t stream);

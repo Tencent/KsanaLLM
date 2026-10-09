@@ -18,9 +18,18 @@ cubin serves any rows/width/stride combination:
   * _candidate_flags_kernel:   STRIDE_ROW, STRIDE_COL, NBLOCKS
   * _mask_candidates_kernel:   WIDTH, STRIDE_ROW, STRIDE_COL, NBLOCKS
 
-The scores kernel's grid is (rows, cdiv(BLOCKS, TILE)) with TILE derived
-from GROUP as max(1, 1024 // next_power_of_2(GROUP)); the C++ wrapper
-mirrors that table. The mask kernel uses a fixed TILE of 1024 (MASK_TILE, as in vLLM).
+The scores kernel runs one program per row and walks its column tiles
+sequentially; TILE covers SCORES_TILE_COLUMNS logits columns (4096 -> 512
+blocks at GROUP=8) and the artifact is built with SCORES_NUM_WARPS warps.
+Block scores are written back into the logits row itself (score of block b
+at column b), so the logits row is consumed in place: the caller must finish
+its top-k over the raw logits before launching this kernel. The mask kernel
+uses a fixed TILE of 1024 (MASK_TILE, as in vLLM).
+
+All kernels bake the PDL grid-dependency protocol (USE_PDL constexpr +
+launch_pdl): gdc_wait before the first dependent load, gdc_launch_dependents
+after the last store. The C++ launcher follows with allow_pdl=true, gated by
+GetEnablePDL() at runtime (KLLM_DISABLE_PDL makes the attribute a no-op).
 """
 
 import argparse
@@ -51,6 +60,9 @@ FLAGS_K_VARIANTS = [512, 1024, 2048]
 FIXED_NUM_WARPS = 4
 FIXED_NUM_STAGES = 2
 
+SCORES_TILE_COLUMNS = 4096
+SCORES_NUM_WARPS = 8
+
 # The mask kernel's column tile is fixed, in this generator and in C++.
 MASK_TILE = 1024
 
@@ -64,34 +76,35 @@ _DTYPE_TAGS = {
 
 def scores_tile(group: int) -> int:
     group_pad = triton.next_power_of_2(group)
-    return max(1, 1024 // group_pad)
+    return max(1, SCORES_TILE_COLUMNS // group_pad)
 
 
 def _launch_scores(rows, width, group, logits_dtype, lens_dtype):
     blocks = triton.cdiv(width, group)
+    # OUT aliases X on purpose: this is the production layout (block scores
+    # written back into the dead logits row after the caller's top-k).
     logits = torch.randn(rows, width, device="cuda", dtype=logits_dtype)
     lens = torch.randint(
         1, width + 1, (rows,), device="cuda", dtype=lens_dtype
     )
-    out = torch.empty_like(logits, dtype=torch.float32)
-    scores = torch.empty((rows, blocks), device="cuda", dtype=torch.float32)
     tile = scores_tile(group)
 
-    kernel = _candidate_scores_kernel[(rows, triton.cdiv(blocks, tile))](
+    kernel = _candidate_scores_kernel[(rows,)](
         logits,
         lens,
-        out,
-        scores,
+        logits,
         width,  # WIDTH
         logits.stride(0),  # STRIDE
         blocks,  # BLOCKS
         GROUP=group,
         GROUP_PAD=triton.next_power_of_2(group),
         TILE=tile,
-        num_warps=FIXED_NUM_WARPS,
+        num_warps=SCORES_NUM_WARPS,
         num_stages=FIXED_NUM_STAGES,
+        launch_pdl=True,
+        USE_PDL=True,
     )
-    return out, kernel
+    return logits, kernel
 
 
 def _launch_flags(rows, width, group, k):
@@ -125,6 +138,8 @@ def _launch_flags(rows, width, group, k):
         ROW_REPEAT=1,
         num_warps=FIXED_NUM_WARPS,
         num_stages=FIXED_NUM_STAGES,
+        launch_pdl=True,
+        USE_PDL=True,
     )
     return flags, kernel
 
@@ -163,6 +178,8 @@ def _launch_mask(rows, width, group, logits_dtype, lens_dtype):
         TILE=MASK_TILE,
         num_warps=FIXED_NUM_WARPS,
         num_stages=FIXED_NUM_STAGES,
+        launch_pdl=True,
+        USE_PDL=True,
     )
     return logits_strided, kernel
 
@@ -217,10 +234,10 @@ def main():
     }
 
     jobs = [
-        (_candidate_scores_kernel.fn.__name__, _launch_scores),
-        (_mask_candidates_kernel.fn.__name__, _launch_mask),
+        (_candidate_scores_kernel.fn.__name__, _launch_scores, SCORES_NUM_WARPS),
+        (_mask_candidates_kernel.fn.__name__, _launch_mask, FIXED_NUM_WARPS),
     ]
-    for base, launch in jobs:
+    for base, launch, num_warps in jobs:
         def fn(launch=launch):
             out, k = launch(
                 args.rows, args.width, args.group, logits_dtype, lens_dtype
@@ -229,7 +246,12 @@ def main():
 
         compiled, us, _ = performance_kernel(fn)
         name = _kernel_name(base, args.group, logits_tag, lens_tag)
-        dump_kernel(compiled, args.output_dir, name, config)
+        # The json's num_warps drives the C++ launch block dim, so it must
+        # match what the kernel was actually compiled with.
+        kernel_config = {
+            "config": {"num_warps": num_warps, "num_stages": FIXED_NUM_STAGES}
+        }
+        dump_kernel(compiled, args.output_dir, name, kernel_config)
         print(
             f"Generated {name}.{{cubin,json,ptx}} in {args.output_dir}"
             f" (kernel_time={us:.1f} us)"

@@ -652,19 +652,27 @@ Status DeepSeekV4Model::ForwardHead(std::vector<ForwardRequest>& forward_reqs, s
     token_ids_dev = dspark_step_token_ids_.GetPtr<uint32_t>();
   }
 
-  // 2) Slice this step's [B, V] logits row out of the model's whole logits_tensor [block_size, B, V].
+  // 2) Markov bias correction (embed → matmul → bf16 add + fp32 write).
   const Tensor& logits_tensor = forwarding_context_->GetModelOutput()->logits_tensor;
-  const size_t vocab_size = logits_tensor.shape[1];
-  Tensor logits_row = logits_tensor.GetView({batch_size, vocab_size}, /*offset=*/step_index * batch_size * vocab_size);
-
-  // 3) Markov bias correction (embed → matmul → add).
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_->GetForwardingBuffers()->hidden_buffer_0);
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context_->GetForwardingBuffers()->hidden_buffer_1);
-  STATUS_CHECK_RETURN(dspark_markov_head_->Forward(token_ids_dev, batch_size, logits_row, hidden_buffer_tensors_0,
-                                                   hidden_buffer_tensors_1));
+  const size_t vocab_size = hidden_buffer_tensors_0[0].shape[1];
+  KLLM_CHECK_WITH_INFO(
+      vocab_size == logits_tensor.shape[1] && (step_index + 1) * batch_size <= hidden_buffer_tensors_0[0].shape[0] &&
+          (step_index + 1) * batch_size <= logits_tensor.shape[0],
+      fmt::format(
+          "DSpark ForwardHead buffer mismatch: hidden_buffer_0 [{} x {}] vs logits_tensor [{} x {}], step {} batch {} "
+          "needs {} rows",
+          hidden_buffer_tensors_0[0].shape[0], vocab_size, logits_tensor.shape[0], logits_tensor.shape[1], step_index,
+          batch_size, (step_index + 1) * batch_size));
+  const size_t offset = step_index * batch_size * vocab_size;
+  Tensor logits_row = hidden_buffer_tensors_0[0].GetView({batch_size, vocab_size}, offset);
+  Tensor corrected_row = logits_tensor.GetView({batch_size, vocab_size}, offset);
+  STATUS_CHECK_RETURN(dspark_markov_head_->Forward(token_ids_dev, batch_size, logits_row, corrected_row,
+                                                   /*scratch=*/hidden_buffer_tensors_1[0]));
 
   // Publish this step's [B, V] row base.
-  dspark_step_logits_ptr_ = logits_row.GetPtr<float>();
+  dspark_step_logits_ptr_ = corrected_row.GetPtr<float>();
   return Status();
 }
 

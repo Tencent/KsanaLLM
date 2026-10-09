@@ -72,7 +72,6 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     uint8_t* topkv2_metadata_ptr;
     uint8_t* k_fp8_ptr;
     float* k_scale_ptr;
-    float* block_scores_ptr;          // hierarchical source only
     uint8_t* hierarchical_flags_ptr;  // hierarchical consumer only
     float* logits_ptr;                // pinned at the workspace end
   };

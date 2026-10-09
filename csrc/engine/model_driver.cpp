@@ -169,10 +169,9 @@ Status ModelDriver::CreateBlockManager(const BlockAllocatorManagerConfig& block_
                                        const BlockAllocatorManagerConfig& draft_block_allocator_manager_config,
                                        const BlockAllocatorManagerConfig& swa_block_allocator_manager_config,
                                        const BlockAllocatorManagerConfig& mamba_block_allocator_manager_config) {
-  return ipc_func_wrapper_->CreateBlockAllocatorManager(block_allocator_manager_config,
-                                                        draft_block_allocator_manager_config,
-                                                        swa_block_allocator_manager_config,
-                                                        mamba_block_allocator_manager_config);
+  return ipc_func_wrapper_->CreateBlockAllocatorManager(
+      block_allocator_manager_config, draft_block_allocator_manager_config, swa_block_allocator_manager_config,
+      mamba_block_allocator_manager_config);
 }
 
 Status ModelDriver::CreateExecutorRuntime(const VocabInfo& vocab_info) {
@@ -495,7 +494,7 @@ Status ModelDriver::HandleSchedule() {
             // Also add to ScheduleOutput level for backward compatibility
             schedule_output->structured_generator_configs[req->req_id] = req->structured_generator_config;
             schedule_output->need_create_generator_req_ids.insert(req->req_id);
-            KLLM_LOG_INFO << "Marked req_id " << req->req_id << " for generator creation";
+            KLLM_LOG_DEBUG << "Marked req_id " << req->req_id << " for generator creation";
           } else {
             req->need_recreate_generator = false;
             KLLM_LOG_DEBUG << "req_id " << req->req_id << " already has output tokens, skipping generator creation";

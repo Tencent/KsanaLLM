@@ -12,6 +12,7 @@
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/fused_rope_quant_scale.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/rope.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/store.h"
+#include "device/nvidia/cuda_utils.h"
 #include "kernels/nvidia/candidate_blocks.h"
 #include "kernels/nvidia/deepseek_deepgemm_wrapper.h"
 #include "kernels/nvidia/kpool_kernel_wrapper.h"
@@ -266,9 +267,7 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
   workspace.topkv2_metadata_ptr = base;
   workspace.k_fp8_ptr = base;
   workspace.k_scale_ptr = reinterpret_cast<float*>(base + workspace.k_fp8_bytes);
-  if (hierarchical_mode_ == 1) {
-    workspace.block_scores_ptr = reinterpret_cast<float*>(base + workspace.head_bytes);
-  } else if (hierarchical_mode_ == 2) {
+  if (hierarchical_mode_ == 2) {
     workspace.hierarchical_flags_ptr = base + workspace.head_bytes;
   }
   workspace.logits_ptr = reinterpret_cast<float*>(base + workspace.head_bytes + workspace.hier_bytes);
@@ -283,19 +282,19 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
       // DSA: fused LayerNorm(k) + RoPE(k) + FP8 quant + paged store
       void* cache_ptr = input_data.layer_indexer_kv_cache_ptr_tensor->template GetPtr<void*>()[1 + layer_index_ * 2];
 
-      llm_kernels::nvidia::fused_k_indexer_norm_rope_store(
+      CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::fused_k_indexer_norm_rope_store(
           /*k_input=*/input_data.k_ptr,
           /*cache=*/cache_ptr,
           /*indices=*/input_data.store_out_loc_ptr,
           /*weight=*/input_data.k_norm_weight_ptr,
           /*bias=*/input_data.k_norm_bias_ptr,
-          /*freqs_cis=*/rotary_embedding_cuda_->cos_sin_cache_,
+          /*freqs_cis=*/rope_head_dim_ > 0 ? rotary_embedding_cuda_->cos_sin_cache_ : nullptr,
           /*positions=*/input_data.rotary_pos.template GetPtr<int64_t>(),
           /*k_input_stride_batch=*/static_cast<int64_t>(head_dim_),
           /*batch_size=*/static_cast<uint32_t>(input_data.total_k_tokens),
           /*page_bits=*/static_cast<uint32_t>(page_bits_),
           /*page_stride=*/static_cast<int64_t>(block_stride_),
-          /*eps=*/input_data.k_norm_eps, input_data.stream, is_neox_);
+          /*eps=*/input_data.k_norm_eps, input_data.stream, is_neox_));
     } else if (use_kpool_) {
       // DSAKpool: k needs LayerNorm first.
       llm_kernels::nvidia::InvokeLayerNorm<__nv_bfloat16>(
@@ -360,14 +359,14 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
     // other path — C4, and V4.1 at any ratio — keeps the checkpoint's [nope, rope] layout.
     const uint32_t rope_offset =
         (compress_ratio_ == 1 && hierarchical_mode_ == 0) ? 0u : static_cast<uint32_t>(head_dim_ - rope_head_dim_);
-    llm_kernels::nvidia::fused_rope_quant_scale(
+    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::fused_rope_quant_scale(
         /*q=*/input_data.q_ptr,
         /*weights=*/input_data.weights_ptr,
         /*freqs_cis=*/rope_head_dim_ > 0 ? rotary_embedding_cuda_->cos_sin_cache_ : nullptr,
         /*positions=*/input_data.rotary_pos.template GetPtr<int64_t>(),
         /*output_q_fp8=*/workspace.q_fp8_ptr,
         /*output_scale=*/workspace.q_scale_ptr, n_heads_inv_sqrt_, softmax_scale_, static_cast<uint32_t>(n_heads_),
-        static_cast<uint32_t>(input_data.total_q_tokens), rope_offset, input_data.stream, is_neox_);
+        static_cast<uint32_t>(input_data.total_q_tokens), rope_offset, input_data.stream, is_neox_));
 
     // Step 6: Per-chunk loop — gather KV, compute MQA, select TopK
     const int* token_starts = input_data.chunk_token_starts_host->template GetPtr<int>();
@@ -403,14 +402,19 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
       ComputeMqaLogits<SCALAR_T>(input_data, workspace, rank_, n_heads_, head_dim_, chunk_q_start, chunk_q_tokens,
                                  chunk_kv_tokens, dynamic_aligned_seq_len_kv);
 
-      // Apply hierarchical top-k
+      // 6c. TopK selection over the raw logits.
+      SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_, chunk_q_start,
+                           chunk_q_tokens, dynamic_aligned_seq_len_kv, use_kpool_);
+
+      // 6d. Apply hierarchical top-k. Source mode must run after SelectTopK:
+      // the block-score kernel repurposes the (now consumed) logits rows in
+      // place as the block-score matrix.
       if (hierarchical_mode_ != 0) {
         CandidateFilterArgs cargs{
             .logits = workspace.logits_ptr,
             .seq_lens = input_data.cu_seq_len_end_tensor->template GetPtr<int32_t>() + chunk_q_start,
             .candidate_blocks = p.hierarchical_candidate_blocks->template GetPtr<int32_t>() +
                                 static_cast<int64_t>(chunk_q_start) * hierarchical_topk_blocks_,
-            .block_scores = workspace.block_scores_ptr,
             .row_lens = p.cu_seq_len_blocks->template GetPtr<int32_t>() + chunk_q_start,
             .flags = workspace.hierarchical_flags_ptr,
             .metadata = reinterpret_cast<int32_t*>(workspace.topkv2_metadata_ptr),
@@ -423,10 +427,6 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
         };
         STATUS_CHECK_RETURN(ApplyCandidateFilter(cargs));
       }
-
-      // 6c. TopK selection
-      SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_, chunk_q_start,
-                           chunk_q_tokens, dynamic_aligned_seq_len_kv, use_kpool_);
     }
   }
 
@@ -447,21 +447,20 @@ size_t FlashSparseMlaIndexerLayer::GetWorkspaceSize() {
   const size_t k_fp8_bytes = max_chunked_kv_tokens_ * head_dim_;
   const size_t k_scale_bytes = max_chunked_kv_tokens_ * sizeof(float);
   const size_t metadata_bytes = (max_step_token_num_ + 1) * kTopkV2MetadataIntsPerBatch * sizeof(int32_t);
-  const size_t head_bytes = std::max(k_fp8_bytes + k_scale_bytes, metadata_bytes);
+  // Round up to 16 B so logits_ptr keeps its 16 B alignment (the raw max of
+  // the two regions only guarantees 8 B when the metadata side wins).
+  const size_t head_bytes = RoundUp(std::max(k_fp8_bytes + k_scale_bytes, metadata_bytes), size_t{16});
   ws_.k_fp8_bytes = k_fp8_bytes;
   ws_.head_bytes = head_bytes;
 
   const size_t logits_bytes = static_cast<size_t>(aligned_q * aligned_kv) * sizeof(float);
 
-  // Hierarchical top-k:
-  // block scores [aligned_q, blocks] fp32 (source) or block flags [aligned_q, blocks + 1] uint8 (consumer).
-  // Round up to 16B so logits_ptr keeps its 16B alignment.
+  // Hierarchical top-k: only the consumer keeps scratch here (block flags
+  // [aligned_q, blocks + 1] uint8). Round up to 16B so logits_ptr keeps its 16B alignment.
   const int64_t blocks =
       hierarchical_block_size_ > 0 ? DivRoundUp(aligned_kv, static_cast<int64_t>(hierarchical_block_size_)) : 0;
-  const size_t hier_bytes_raw = hierarchical_mode_ == 1 ? static_cast<size_t>(aligned_q * blocks) * sizeof(float)
-                                : hierarchical_mode_ == 2
-                                    ? static_cast<size_t>(aligned_q) * static_cast<size_t>(blocks + 1)
-                                    : 0;
+  const size_t hier_bytes_raw =
+      hierarchical_mode_ == 2 ? static_cast<size_t>(aligned_q) * static_cast<size_t>(blocks + 1) : 0;
   ws_.hier_bytes = RoundUp(hier_bytes_raw, size_t{16});
 
   const size_t total_bytes = head_bytes + ws_.hier_bytes + logits_bytes;

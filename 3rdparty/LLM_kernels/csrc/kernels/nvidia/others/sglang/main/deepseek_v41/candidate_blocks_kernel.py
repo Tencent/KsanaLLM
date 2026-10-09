@@ -21,29 +21,35 @@ def _candidate_scores_kernel(
     X,
     LENS,
     OUT,
-    SCORES,
     WIDTH,
     STRIDE,
     BLOCKS,
     GROUP: tl.constexpr,
     GROUP_PAD: tl.constexpr,
     TILE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
-    blocks = tl.program_id(1) * TILE + tl.arange(0, TILE)
-    offsets = tl.arange(0, GROUP_PAD)
-    cols = blocks[:, None] * GROUP + offsets[None, :]
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     length = tl.load(LENS + row)
-    in_bounds = (cols < WIDTH) & (offsets[None, :] < GROUP)
-    values = tl.load(
-        X + row * STRIDE + cols, in_bounds & (cols < length), other=-float("inf")
-    ).to(tl.float32)
-    tl.store(OUT + row * WIDTH + cols, values, in_bounds)
-    scores = tl.reduce(values, axis=1, combine_fn=_maximum_with_nan)
-    scores = tl.where(
-        (length > 0) & (blocks == (length - 1) // GROUP), float("inf"), scores
-    )
-    tl.store(SCORES + row * BLOCKS + blocks, scores, blocks < BLOCKS)
+    offsets = tl.arange(0, GROUP_PAD)
+    num_tiles = tl.cdiv(BLOCKS, TILE)
+    for tile in range(num_tiles):
+        blocks = tile * TILE + tl.arange(0, TILE)
+        cols = blocks[:, None] * GROUP + offsets[None, :]
+        in_bounds = (cols < WIDTH) & (offsets[None, :] < GROUP)
+        values = tl.load(
+            X + row * STRIDE + cols, in_bounds & (cols < length), other=-float("inf")
+        ).to(tl.float32)
+        scores = tl.reduce(values, axis=1, combine_fn=_maximum_with_nan)
+        scores = tl.where(
+            (length > 0) & (blocks == (length - 1) // GROUP), float("inf"), scores
+        )
+        tl.debug_barrier()
+        tl.store(OUT + row * STRIDE + blocks, scores, blocks < BLOCKS)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit(do_not_specialize=["width", "nblocks"])
@@ -60,8 +66,11 @@ def _candidate_flags_kernel(
     K: tl.constexpr,
     HAS_STARTS: tl.constexpr,
     ROW_REPEAT: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     offsets = tl.arange(0, 1024)
     for tile in range(tl.cdiv(nblocks + 1, 1024)):
         slots = tile * 1024 + offsets
@@ -75,6 +84,8 @@ def _candidate_flags_kernel(
     block = tl.where(start + block * BLOCK_SIZE >= width, nblocks, block)
     tl.debug_barrier()
     tl.store(flags + row * (nblocks + 1) + block, 1, (cols < K) & (block >= 0))
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit(do_not_specialize=["width", "nblocks"])
@@ -93,9 +104,12 @@ def _mask_candidates_kernel(
     HAS_STARTS: tl.constexpr,
     ROW_REPEAT: tl.constexpr,
     TILE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     start = tl.load(starts + row // ROW_REPEAT * stride_start) if HAS_STARTS else 0
     end = tl.load(ends + row // ROW_REPEAT * stride_end)
     valid = (cols >= start) & (cols < end) & (cols < width)
@@ -108,3 +122,5 @@ def _mask_candidates_kernel(
         -float("inf"),
         (cols < width) & ~(valid & keep),
     )
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()

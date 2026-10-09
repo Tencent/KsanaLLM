@@ -77,7 +77,13 @@ __global__ void AddBiasVecKernel(T* __restrict__ output, const T* __restrict__ i
 template <typename T, int32_t kVecSize>
 __global__ void AddResidualKernel(T* __restrict__ output, const T* __restrict__ input, const T* __restrict__ residual,
                                   const int32_t total_element_num) {
-  if (const int32_t index = kVecSize * (blockIdx.x * blockDim.x + threadIdx.x); index < total_element_num) {
+  const int32_t index = kVecSize * (blockIdx.x * blockDim.x + threadIdx.x);
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
+
+  if (index < total_element_num) {
     vec_t<T, kVecSize> input_vec;
     input_vec.load(input + index);
     vec_t<T, kVecSize> residual_vec;
@@ -122,7 +128,8 @@ void InvokeAddBiasResidual(T* output, const T* input, const T* residual1, const 
       const uint32_t block_num = (total_element_num + vec_size_per_grid - 1) / vec_size_per_grid;
       dim3 grid(block_num);
       dim3 block(BLOCK_SIZE);
-      AddResidualKernel<T, kVecSize><<<grid, block, 0, stream>>>(output, input, residual1, total_element_num);
+      constexpr auto kernel = AddResidualKernel<T, kVecSize>;
+      LAUNCH_KERNEL_WITH_PDL(kernel, grid, block, 0, stream, output, input, residual1, total_element_num);
     } else if (can_vectorize && residual1 == nullptr && residual2 == nullptr) {
       // Bias-only broadcast with stride
       const int32_t vec_size_per_grid = kVecSize * BLOCK_SIZE;

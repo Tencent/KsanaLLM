@@ -308,10 +308,10 @@ __global__ void sgl_moe_align_block_size_kernel(
     const scalar_t* __restrict__ topk_ids, int32_t* __restrict__ sorted_token_ids, int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ total_tokens_post_pad, const int32_t max_num_tokens_padded, const int32_t num_experts,
     const int32_t block_size, const size_t numel, int32_t* __restrict__ cumsum, const int32_t scan_size) {
-#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  asm volatile("griddepcontrol.wait;");
-#endif
-  // Threads in blocks with indices `> 0` just perform `sorted_ids.fill_(numel)`
+  // Threads in blocks with indices `> 0` just perform `sorted_ids.fill_(numel)`.
+  // The fill only writes this kernel's own output buffer (nothing produced by
+  // the preceding grid is consumed), so it runs before griddepcontrol.wait and
+  // overlaps with the tail of the preceding kernel under PDL.
   if (blockIdx.x > 0) {
     const int32_t fill_val = static_cast<int32_t>(numel);
     vec4_t<int32_t> fill_vec;
@@ -335,6 +335,10 @@ __global__ void sgl_moe_align_block_size_kernel(
 #endif
     return;
   }
+
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  asm volatile("griddepcontrol.wait;");
+#endif
 
   extern __shared__ int32_t smem[];
   int32_t* shared_counts = smem;                  // [num_experts]
@@ -462,10 +466,10 @@ __global__ void sgl_moe_align_block_size_merged_kernel(
     const int32_t max_num_tokens_padded1, const int32_t max_num_tokens_padded2, const int32_t num_experts,
     const int32_t block_size1, const int32_t block_size2, const size_t numel, int32_t* __restrict__ cumsum1,
     int32_t* __restrict__ cumsum2, const int32_t scan_size) {
-#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  asm volatile("griddepcontrol.wait;");
-#endif
-  // Threads in blocks with indices `> 0` just perform fill for both outputs
+  // Threads in blocks with indices `> 0` just perform fill for both outputs.
+  // The fill only writes this kernel's own output buffers (nothing produced by
+  // the preceding grid is consumed), so it runs before griddepcontrol.wait and
+  // overlaps with the tail of the preceding kernel under PDL.
   if (blockIdx.x > 0) {
     const int32_t fill_val = static_cast<int32_t>(numel);
     vec4_t<int32_t> fill_vec;
@@ -500,6 +504,10 @@ __global__ void sgl_moe_align_block_size_merged_kernel(
 #endif
     return;
   }
+
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  asm volatile("griddepcontrol.wait;");
+#endif
 
   extern __shared__ int32_t smem[];
   int32_t* shared_counts = smem;                   // [num_experts] — shared between both block_m

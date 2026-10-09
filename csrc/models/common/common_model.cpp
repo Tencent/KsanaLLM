@@ -391,9 +391,9 @@ Status CommonModel::EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContex
   }
 
   if (forwarding_context.GetModelCommunicator()) {
-    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
+    CREATE_BUFFER_SCOPE(shared_buffer_tensors, forwarding_context.GetForwardingBuffers()->shared_buffer);
     std::vector<Tensor> emb_output_tensors{emb_output};
-    forwarding_context.GetModelCommunicator()->AllGather({emb_output, hidden_buffer_tensors_1[0]}, emb_output_tensors);
+    forwarding_context.GetModelCommunicator()->AllGather({emb_output, shared_buffer_tensors[0]}, emb_output_tensors);
     emb_output = emb_output_tensors[0];
   }
   return Status();
@@ -634,9 +634,17 @@ Status CommonModel::LookupEmbedding(ForwardingContext& forwarding_context,
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
   const bool batch_shared_active = forwarding_context.GetModelInput()->IsBatchSharedActive();
 
+  // The initial mhc expand consumes the [t, d] embedding from hidden_buffer_1;
+  // staging it there directly in the main/DSpark passes avoids the D2D copy.
+  Tensor* emb_dest = &residual_buffer[0];
+  if (initial_mhc_ && run_mode != RunMode::kNextN) {
+    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
+    emb_dest = &hidden_buffer_tensors_1[0];
+  }
+
   // Batch shared: the embedding is staged into the hidden_buffer_0 scratch buffer and
-  // dedup-gathered into `residual_buffer` below.
-  Tensor* emb_output = &residual_buffer[0];
+  // dedup-gathered into `emb_dest` below.
+  Tensor* emb_output = emb_dest;
   if (batch_shared_active) {
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
     emb_output = &hidden_buffer_tensors_0[0];
@@ -660,7 +668,7 @@ Status CommonModel::LookupEmbedding(ForwardingContext& forwarding_context,
   if (batch_shared_active) {
     auto* typed_gather_first_dim_layer = static_cast<GatherFirstDimLayer*>(gather_first_dim_layer_.get());
     STATUS_CHECK_RETURN(typed_gather_first_dim_layer->Forward(
-        emb_output, &forwarding_context.GetModelInput()->shared_idx_from_full_tensor, &residual_buffer[0]));
+        emb_output, &forwarding_context.GetModelInput()->shared_idx_from_full_tensor, emb_dest));
   }
 
   // refit input needs to be processed only in the multi-token forwarding.
@@ -671,17 +679,12 @@ Status CommonModel::LookupEmbedding(ForwardingContext& forwarding_context,
     std::vector<const Tensor*> emb_ptrs;
     emb_ptrs.reserve(emb_tensors.size());
     for (const Tensor& t : emb_tensors) emb_ptrs.push_back(&t);
-    input_refit_layer_->Forward(emb_ptrs, &pos_tensor, &residual_buffer[0]);
+    input_refit_layer_->Forward(emb_ptrs, &pos_tensor, emb_dest);
   }
 
   if (initial_mhc_ && run_mode != RunMode::kNextN) {
-    // Expand residual_buffer from [t, d] to [t, hc, d]
+    // Expand the [t, d] embedding to [t, hc, d]
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
-    MemcpyAsync(hidden_buffer_tensors_1[0].GetPtr<void>(), residual_buffer[0].GetPtr<void>(),
-                residual_buffer[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
-                forwarding_context.GetContext()->device->GetPrimaryComputeStream());
-    hidden_buffer_tensors_1[0].shape = residual_buffer[0].shape;
-    hidden_buffer_tensors_1[0].dtype = residual_buffer[0].dtype;
     initial_mhc_->InitialForward(hidden_buffer_tensors_1, residual_buffer);
   }
   return Status();
@@ -836,13 +839,15 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     }
   }
 
-  PROFILE_EVENT_SCOPE(CommonModel_Cast_, fmt::format("CommonModel_Cast"), forwarding_context.GetCurrentRank());
   forwarding_context.UpdateAfterForward(forward_reqs);
-  std::vector<Tensor> logits_buffer{forwarding_context.GetModelOutput()->logits_tensor};
-  const auto& fs = forwarding_context.GetAttentionForwardContext().forward_shape;
-  auto* typed_cast_layer = static_cast<CastLayer*>(cast_layer_.get());
-  STATUS_CHECK_RETURN(
-      typed_cast_layer->Forward(&hidden_buffer_tensors_0[0], fs.shape[0], fs.shape[1], fs.shape[2], &logits_buffer[0]));
+  if (run_mode != RunMode::kDSpark) {
+    PROFILE_EVENT_SCOPE(CommonModel_Cast_, fmt::format("CommonModel_Cast"), forwarding_context.GetCurrentRank());
+    std::vector<Tensor> logits_buffer{forwarding_context.GetModelOutput()->logits_tensor};
+    const auto& fs = forwarding_context.GetAttentionForwardContext().forward_shape;
+    auto* typed_cast_layer = static_cast<CastLayer*>(cast_layer_.get());
+    STATUS_CHECK_RETURN(typed_cast_layer->Forward(&hidden_buffer_tensors_0[0], fs.shape[0], fs.shape[1], fs.shape[2],
+                                                  &logits_buffer[0]));
+  }
 
 #ifndef ENABLE_CUDA
   if (!forwarding_context.IsGraphCapturing()) {

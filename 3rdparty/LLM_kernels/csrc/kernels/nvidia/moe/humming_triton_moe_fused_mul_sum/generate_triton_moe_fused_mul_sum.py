@@ -59,6 +59,7 @@ def moe_fused_mul_sum_kernel(
     routed_scaling_factor: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     pid_k = tl.program_id(0)
     pid_m = tl.program_id(1).to(tl.int64)
@@ -72,6 +73,9 @@ def moe_fused_mul_sum_kernel(
 
     a_base = inputs_ptr + (offs_m * stride_m)[:, None] + offs_k[None, :]
     b_base = topk_weights_ptr + offs_m * top_k
+
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
 
     acc = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.float32)
 
@@ -109,6 +113,9 @@ def moe_fused_mul_sum_kernel(
         acc.to(outputs_ptr.dtype.element_ty),
         mask=mask,
     )
+
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def _heuristic_config_sm90(size: int, block_m: int, block_k: int):
@@ -169,6 +176,8 @@ def generate_moe_fused_mul_sum_kernel(
         block_k,
         num_warps=num_warps,
         num_stages=num_stages,
+        launch_pdl=True,
+        USE_PDL=True,
     )
 
     return outputs, kernel

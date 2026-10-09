@@ -74,11 +74,11 @@ DeepSeekV41DecoderLayer::DeepSeekV41DecoderLayer(int layer_idx, bool is_moe, Lay
                          "DeepSeekV41 MoE layer requires a non-null moe config");
     if (model_creation_config.attn_config.layer_info.moe->use_e_score_correction_bias) {
       if (vision_enabled_) {
-        moe_ = std::make_shared<MoE>(
-            layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight",
-            layer_prefix + ".mlp.experts.down_proj.weight", layer_prefix + ".mlp.gate.e_score_correction_bias",
-            layer_prefix + ".mlp.gate.e_score_correction_bias_vl", image_token_id_, creation_context,
-            moe_scale_norm_mode);
+        moe_ = std::make_shared<MoE>(layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight",
+                                     layer_prefix + ".mlp.experts.down_proj.weight",
+                                     layer_prefix + ".mlp.gate.e_score_correction_bias",
+                                     layer_prefix + ".mlp.gate.e_score_correction_bias_vl", image_token_id_,
+                                     creation_context, moe_scale_norm_mode);
       } else {
         moe_ = std::make_shared<MoE>(layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight",
                                      layer_prefix + ".mlp.experts.down_proj.weight",
@@ -466,10 +466,9 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
     if (engram_active) {
       std::vector<EngramStepRequest> requests;
       if (forward_reqs_ != nullptr) {
-        requests = BuildEngramRequests(*forward_reqs_,
-                                       static_cast<int>(v41_config_->engram_config.engram_max_ngram_size),
-                                       v41_config_->vision_enabled ? v41_config_->image_token_id : -1,
-                                       &engram_token_tags_);
+        requests =
+            BuildEngramRequests(*forward_reqs_, static_cast<int>(v41_config_->engram_config.engram_max_ngram_size),
+                                v41_config_->vision_enabled ? v41_config_->image_token_id : -1, &engram_token_tags_);
       }
       STATUS_CHECK_RETURN(engram_module_.SubmitStep(requests, forwarding_context));
     }
@@ -562,19 +561,27 @@ Status DeepSeekV41Model::ForwardHead(std::vector<ForwardRequest>& forward_reqs, 
     token_ids_dev = dspark_step_token_ids_.GetPtr<uint32_t>();
   }
 
-  // 2) Slice this step's [B, V] logits row out of the model's whole logits_tensor [block_size, B, V].
+  // 2) Markov bias correction (embed → matmul → bf16 add + fp32 write).
   const Tensor& logits_tensor = forwarding_context_->GetModelOutput()->logits_tensor;
-  const size_t vocab_size = logits_tensor.shape[1];
-  Tensor logits_row = logits_tensor.GetView({batch_size, vocab_size}, /*offset=*/step_index * batch_size * vocab_size);
-
-  // 3) Markov bias correction (embed → matmul → add).
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_->GetForwardingBuffers()->hidden_buffer_0);
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context_->GetForwardingBuffers()->hidden_buffer_1);
-  STATUS_CHECK_RETURN(dspark_markov_head_->Forward(token_ids_dev, batch_size, logits_row, hidden_buffer_tensors_0,
-                                                   hidden_buffer_tensors_1));
+  const size_t vocab_size = hidden_buffer_tensors_0[0].shape[1];
+  KLLM_CHECK_WITH_INFO(
+      vocab_size == logits_tensor.shape[1] && (step_index + 1) * batch_size <= hidden_buffer_tensors_0[0].shape[0] &&
+          (step_index + 1) * batch_size <= logits_tensor.shape[0],
+      fmt::format(
+          "DSpark ForwardHead buffer mismatch: hidden_buffer_0 [{} x {}] vs logits_tensor [{} x {}], step {} batch {} "
+          "needs {} rows",
+          hidden_buffer_tensors_0[0].shape[0], vocab_size, logits_tensor.shape[0], logits_tensor.shape[1], step_index,
+          batch_size, (step_index + 1) * batch_size));
+  const size_t offset = step_index * batch_size * vocab_size;
+  Tensor logits_row = hidden_buffer_tensors_0[0].GetView({batch_size, vocab_size}, offset);
+  Tensor corrected_row = logits_tensor.GetView({batch_size, vocab_size}, offset);
+  STATUS_CHECK_RETURN(dspark_markov_head_->Forward(token_ids_dev, batch_size, logits_row, corrected_row,
+                                                   /*scratch=*/hidden_buffer_tensors_1[0]));
 
   // Publish this step's [B, V] row base.
-  dspark_step_logits_ptr_ = logits_row.GetPtr<float>();
+  dspark_step_logits_ptr_ = corrected_row.GetPtr<float>();
   return Status();
 }
 
@@ -692,8 +699,8 @@ EngramModuleConfig DeepSeekV41Model::BuildEngramConfig(LayerCreationContext& cre
 }
 
 // 图像占位和 prefix cache 的 pad 都标成 dead token，n-gram 不吃内容哈希。
-std::vector<EngramStepRequest> BuildEngramRequests(const std::vector<ForwardRequest>& forward_reqs,
-                                                   const int max_ngram, const int32_t image_token_id,
+std::vector<EngramStepRequest> BuildEngramRequests(const std::vector<ForwardRequest>& forward_reqs, const int max_ngram,
+                                                   const int32_t image_token_id,
                                                    std::vector<std::vector<int32_t>>* token_tags_storage) {
   // prefix cache 打开后 forwarding_tokens 里是 pad，不再等于 image_token_id。两者都是图像段。
   const auto is_image_placeholder = [image_token_id](int token_id) {

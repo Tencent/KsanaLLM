@@ -10,7 +10,6 @@
 
 #include "executor/model_builder.h"
 #include "executor/model_executor.h"
-#include "executor/model_sampler.h"
 #include "models/base/base_model.h"
 #include "models/base/model_delegate.h"
 #include "runtime/executor_infer_request.h"
@@ -44,7 +43,7 @@ class DSparkDecoderTest : public ::testing::Test {
 };
 
 TEST_F(DSparkDecoderTest, EarlyReturnWhenBlockSizeZero) {
-  DSparkDecoder decoder(/*dspark_block_size=*/0, kNoiseTokenId, /*model_delegate=*/nullptr, &infer_req_mutex_);
+  DSparkDecoder decoder(/*dspark_block_size=*/0, kNoiseTokenId, &infer_req_mutex_, /*serialize_dspark=*/false);
   std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {req_};
   auto status = decoder.ExecuteForward(reqs, /*hidden_unit=*/nullptr, /*schedule_output=*/nullptr,
                                        /*model_executor=*/nullptr, /*model_sampler=*/nullptr,
@@ -55,7 +54,7 @@ TEST_F(DSparkDecoderTest, EarlyReturnWhenBlockSizeZero) {
 }
 
 TEST_F(DSparkDecoderTest, EarlyReturnWhenRequestsEmpty) {
-  DSparkDecoder decoder(kBlockSize, kNoiseTokenId, /*model_delegate=*/nullptr, &infer_req_mutex_);
+  DSparkDecoder decoder(kBlockSize, kNoiseTokenId, &infer_req_mutex_, /*serialize_dspark=*/false);
   std::vector<std::shared_ptr<ExecutorInferRequest>> reqs;
   auto status = decoder.ExecuteForward(reqs, /*hidden_unit=*/nullptr, /*schedule_output=*/nullptr,
                                        /*model_executor=*/nullptr, /*model_sampler=*/nullptr,

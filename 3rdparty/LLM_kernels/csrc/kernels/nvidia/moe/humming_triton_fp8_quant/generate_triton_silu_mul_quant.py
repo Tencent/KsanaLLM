@@ -42,10 +42,14 @@ def _silu_and_mul_quant_kernel(
     GROUPS_PER_BLOCK: tl.constexpr,
     dtype: tl.constexpr,
     SWIGLU_LIMIT: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     block_id = tl.program_id(0).to(tl.int64)
 
     row_num_blocks = N // GROUP_SIZE
+
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
 
     for g in tl.static_range(GROUPS_PER_BLOCK):
         group_id = block_id * GROUPS_PER_BLOCK + g
@@ -81,6 +85,9 @@ def _silu_and_mul_quant_kernel(
         if is_dynamic:
             tl.store(scale_ptr + row_id * row_num_blocks + col_block_id, scale, mask=in_range)
 
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
 
 @triton.jit
 def _silu_and_mul_quant_ep_kernel(
@@ -97,8 +104,12 @@ def _silu_and_mul_quant_ep_kernel(
     GROUPS_PER_BLOCK: tl.constexpr,
     dtype: tl.constexpr,
     SWIGLU_LIMIT: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     block_id = tl.program_id(0).to(tl.int64)
+
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
 
     if tl.load(topk_ids_ptr + block_id) < 0:
         return
@@ -138,6 +149,9 @@ def _silu_and_mul_quant_ep_kernel(
 
         if is_dynamic:
             tl.store(scale_ptr + row_id * row_num_blocks + col_block_id, scale, mask=in_range)
+
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def generate_silu_mul_quant_kernel(
@@ -181,6 +195,8 @@ def generate_silu_mul_quant_kernel(
         swiglu_limit,
         num_warps=num_warps,
         num_stages=num_stages,
+        launch_pdl=True,
+        USE_PDL=True,
     )
 
     return outputs, scales, kernel
@@ -229,6 +245,8 @@ def generate_silu_mul_quant_ep_kernel(
         swiglu_limit,
         num_warps=num_warps,
         num_stages=num_stages,
+        launch_pdl=True,
+        USE_PDL=True,
     )
 
     return outputs, scales, kernel

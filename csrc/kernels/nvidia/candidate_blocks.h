@@ -17,11 +17,10 @@
 namespace ksana_llm {
 
 struct CandidateFilterArgs {
-  float* logits = nullptr;              // [rows, width]
+  float* logits = nullptr;              // [rows, width]; source mode overwrites it with block scores after top-k
   const int32_t* seq_lens = nullptr;    // [rows]
   int32_t* candidate_blocks = nullptr;  // [rows, topk_blocks]
   // Source-only inputs.
-  float* block_scores = nullptr;      // [rows, ceil(width / block_size)]
   const int32_t* row_lens = nullptr;  // [rows] ceil(seq_lens / block_size)
   // Consumer-only inputs.
   uint8_t* flags = nullptr;  // [rows, ceil(width / block_size) + 1]
@@ -36,29 +35,30 @@ struct CandidateFilterArgs {
   cudaStream_t stream = nullptr;
 };
 
-// Runs one level of the hierarchical sparse indexer over a logits tile:
+// Runs one level of the hierarchical sparse indexer over a logits tile.
 inline Status ApplyCandidateFilter(const CandidateFilterArgs& args) {
   const int group = static_cast<int>(args.block_size);
   const int num_blocks = (args.width + group - 1) / group;
-  KLLM_CHECK_WITH_INFO(num_blocks % 4 == 0,
-                       fmt::format("ApplyCandidateFilter: width={} block_size={} gives num_blocks={}, which must be a "
-                                   "multiple of 4 (topk_v2's 16 B vectorized score loads)",
-                                   args.width, args.block_size, num_blocks));
+  KLLM_CHECK_WITH_INFO(args.width % 4 == 0,
+                       fmt::format("ApplyCandidateFilter: width={} must be a multiple of 4 (topk_v2's 16 B vectorized "
+                                   "score loads over the in-row block scores)",
+                                   args.width));
   auto triton = Singleton<TritonWrapper>::GetInstance();
 
   if (args.is_source) {
-    // Level one: causal-mask the logits in place and reduce every candidate
-    // block to its best position score (newest visible block pinned to +inf).
-    CUDA_CHECK_LAST_ERROR(triton->InvokeCandidateBlockScoresKernel(args.logits, args.seq_lens, args.logits,
-                                                                   args.block_scores, args.rows, args.width, args.width,
-                                                                   group, args.stream));
+    // Level one: reduce every candidate block of the (already consumed)
+    // logits tile to its best position score in place (newest visible block
+    // pinned to +inf).
+    CUDA_CHECK_LAST_ERROR(
+        triton->InvokeCandidateBlockScoresKernel(args.logits, args.seq_lens, args.rows, args.width, args.width, group,
+                                                 args.stream));
 
     // Top `topk_blocks` blocks by score over the meta-prepared search domain
     // [0, row_lens), written directly into the shared table.
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::topk::TopKWrapper<float, int32_t>::TransformV2(
-        args.row_lens, args.block_scores,
+        args.row_lens, args.logits,
         /*page_table=*/nullptr, args.candidate_blocks, args.metadata,
-        /*score_stride=*/num_blocks, /*page_table_stride=*/0, static_cast<uint32_t>(args.rows), /*page_bits=*/0,
+        /*score_stride=*/args.width, /*page_table_stride=*/0, static_cast<uint32_t>(args.rows), /*page_bits=*/0,
         /*max_seq_len=*/static_cast<uint32_t>(num_blocks),
         /*static_cluster_threshold=*/-1, /*batch_indices=*/nullptr, /*extend_len=*/1, args.topk_blocks, args.stream));
   } else {
