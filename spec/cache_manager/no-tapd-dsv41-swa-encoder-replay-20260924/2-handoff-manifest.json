@@ -1,0 +1,22 @@
+{
+  "spec_dir": "spec/cache_manager/no-tapd-dsv41-swa-encoder-replay-20260924/",
+  "produced_by_commit": "08556cb28",
+  "produced_at": "2026-09-29T13:10:00+08:00",
+  "unit_test_targets": [
+    "deepseek_v41_compressor_builder_test",
+    "deepseek_v41_mqa_builder_test",
+    "cache_manager_test",
+    "schedule_config_parser_test",
+    "infer_request_test",
+    "executor_infer_request_test",
+    "global_cache_fetcher_test",
+    "global_cache_put_worker_test",
+    "module_compressor_v41_test"
+  ],
+  "integration_test_requested": true,
+  "retry_count": 1,
+  "max_retries": 3,
+  "prior_failure_summary": "unit-side code_bug: deepseek_v41_compressor_builder_test fixture indexed atb_kv_cache_base_blk_ids by request-local block offset instead of the global FA block index, so positions 768..1281 read out of bounds (3/3 cases failed). Also two manifest target-name defects: prefix_cache_manager_test does not exist (cache-manager tests are aggregated as cache_manager_test via GLOB csrc/cache_manager/*test.cpp) and compressor_v41_test is registered as module_compressor_v41_test (GPU). Compile itself passed; the cache_manager / parser / infer / executor / global-cache targets all passed.",
+  "verified_commit": "08556cb28",
+  "verification_note": "verified on the rebased head (origin/master 536551183 + 08556cb28, the feature commit); the spec package itself is added by the immediately following docs-only commit on the same branch (MR !2103 head). Local-only scaffolding under scripts/ is intentionally not committed."
+}

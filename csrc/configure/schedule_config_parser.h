@@ -616,7 +616,8 @@ class ScheduleConfigParser {
   void SetCacheManagerConfig(CacheManagerConfig &cache_manager_config);
 
   // 在 sliding_window_size 写回之后调用：缺 prefix / window / block，或两个近似开关同时开，则关掉 encoder replay。
-  void FinalizeSwaEncoderReplayConfig();
+  // V4.1 额外校验（非连续 SWA 模式、block_token_num 偶数），失败同样只关功能、不 abort。
+  void FinalizeSwaEncoderReplayConfig(const BaseModelConfig &model_config);
 
   Status GetRuntimeConfig(RuntimeConfig &runtime_config);
 

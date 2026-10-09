@@ -667,7 +667,7 @@ class PersistStubCacheManager : public CacheManagerInterface {
   void ClearBatchShared() override {}
 };
 
-TEST_F(InferRequestTest, ApplySwaEncoderReplaySetsFaCachedOnFirstPrefill) {
+TEST_F(InferRequestTest, ApplySwaEncoderReplayKeepsFaCachedAcrossPrefillSteps) {
   auto req = CreateInferRequest({1, 2, 3});
   req->block_token_num = 256;
   req->swa_kv_cache_blocks = {10, 20, 30};
@@ -684,7 +684,15 @@ TEST_F(InferRequestTest, ApplySwaEncoderReplaySetsFaCachedOnFirstPrefill) {
   EXPECT_EQ(req->swa_block_persist, (std::vector<uint8_t>{0, 0, 0}));
   EXPECT_EQ(cache->persist, (std::vector<uint8_t>{0, 0, 0}));
 
-  req->ApplySwaEncoderReplayAfterAllocate(cache, /*shared_block_num=*/2, /*is_first_prefill_step=*/false);
+  // A later prefill chunk may still cover positions inside the FA prefix (chunked prefill with a first
+  // chunk smaller than the SWA window), so the boundary is kept for the whole prefill stage rather than
+  // being recomputed (shared_block_num is 0 for those steps) or zeroed per step.
+  req->ApplySwaEncoderReplayAfterAllocate(cache, /*shared_block_num=*/0, /*is_first_prefill_step=*/false);
+  EXPECT_EQ(req->fa_cached_token_num, 512u);
+
+  // decode/draft steps carry no boundary: their positions are past the cached prefix.
+  req->infer_stage = InferStage::kDecode;
+  req->ApplySwaEncoderReplayAfterAllocate(cache, /*shared_block_num=*/0, /*is_first_prefill_step=*/false);
   EXPECT_EQ(req->fa_cached_token_num, 0u);
   env->SetCacheManagerConfig(old_cfg);
 }

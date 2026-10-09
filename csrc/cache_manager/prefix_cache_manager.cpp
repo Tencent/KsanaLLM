@@ -356,6 +356,9 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
     // For need_swa_align=false, cached_blocks.size() == last_fa_valid_idx >= last_swa_valid_idx.
     request->swa_window_fa_block_ids.clear();
     request->swa_window_block_idxs.clear();
+    // 窗口重算：绑定标志必须跟随窗口内容复位，否则后续 Allocate 会误判"已绑定"而跳过重绑，
+    // replay 窗口的行会退回 -1（本功能要修的空洞）；反之窗口已空而标志仍为真也会漏算 holder。
+    request->replay_tail_swa_bound = false;
     if (last_swa_valid_idx > 0 && !encoder_replay) {
       // 查询已硬上限 match_token_num=check-1，无需为全命中回退额外扩展窗口。
       const size_t win_start =
@@ -975,6 +978,134 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
   // Build a fast lookup set from the positions returned by GetAllocatableSWACache.
   const std::unordered_set<int> swa_positions(new_swa_fa_offsets.begin(), new_swa_fa_offsets.end());
 
+  // ── encoder replay: bind the shared tail blocks the replayed window lands in ──────────────────
+  // The replay window [skip, fa_cached) sits inside FA blocks matched from the prefix tree, so no
+  // newly allocated block covers it and its rows would otherwise have no destination (raw_out_loc
+  // stays -1) and no reader. Binding SWA to those blocks gives the replayed KV a home and puts the
+  // window floor at the replay start. Nothing is marked content-fixed here, so this never turns into
+  // a cross-request SWA hit. A block already bound by another in-flight request with the same prefix
+  // is acquired instead of re-allocated: same prefix and same FA length imply the same skip and
+  // therefore byte-identical rows, and AllocateSWABlock refuses blocks that still have holders.
+  //
+  // Idempotency is decided by the window *content*, not by `replay_tail_swa_bound`: shared_block_num
+  // also grows through paths that do not recompute the window (the decode-step fill after the request
+  // left prefill), so entries bound earlier can still be in the list while the flag is false.
+  // Re-binding them would append a duplicate index and break the strictly-ascending contract that
+  // V41SwaPoolTokenPos (offsets[0] + i) and the window front-trim rely on.
+  if (swa_cache_manager_ != nullptr && cache_manager_config_.enable_swa_encoder_replay) {
+    const size_t replay_block_token_num = cache_manager_config_.block_token_num;
+    const size_t fa_tokens = cached_request->shared_block_num * replay_block_token_num;
+    const size_t skip_tokens =
+        AlignDownSwaEncoderReplaySkip(fa_tokens, cache_manager_config_.sliding_window_size, replay_block_token_num);
+    const size_t skip_block = skip_tokens / replay_block_token_num;
+    const size_t replay_end_block = std::min(cached_request->shared_block_num, cached_request->cached_blocks.size());
+
+    auto& window_ids = cached_request->swa_window_fa_block_ids;
+    auto& window_idxs = cached_request->swa_window_block_idxs;
+    const std::unordered_set<size_t> window_idx_set(window_idxs.begin(), window_idxs.end());
+
+    if (skip_block < replay_end_block && window_idx_set.count(skip_block) == 0) {
+      size_t missing_num = 0;
+      for (size_t idx = skip_block; idx < replay_end_block; ++idx) {
+        if (window_idx_set.count(idx) != 0) {
+          continue;
+        }
+        if (swa_cache_manager_->GetSWAMemoryBlockId(cached_request->cached_blocks[idx]->block_id) < 0) {
+          ++missing_num;
+        }
+      }
+      if (missing_num > swa_cache_manager_->GetAvailableBlockCount(cached_request->swa_window_fa_block_ids)) {
+        return Status(RET_OUT_OF_DEVICE_MEMORY,
+                      FormatStr("AllocateRequestBlocksInternal: no SWA block for the encoder-replay window of req %d "
+                                "(missing=%zu, fa_tokens=%zu, skip=%zu).",
+                                req_id, missing_num, fa_tokens, skip_tokens));
+      }
+
+      std::vector<size_t> bound_ids;
+      std::vector<size_t> bound_idxs;
+      std::vector<size_t> allocated_ids;
+      std::vector<size_t> acquired_ids;
+      Status bind_status;
+      for (size_t idx = skip_block; idx < replay_end_block && bind_status.OK(); ++idx) {
+        if (window_idx_set.count(idx) != 0) {
+          // 该下标早前步骤已绑定并登记过 holder，重复绑定会多加一次引用。
+          continue;
+        }
+        const size_t fa_block_id = cached_request->cached_blocks[idx]->block_id;
+        if (swa_cache_manager_->GetSWAMemoryBlockId(fa_block_id) >= 0) {
+          swa_cache_manager_->AcquireSWABlock(req_id, fa_block_id);
+          acquired_ids.push_back(fa_block_id);
+        } else if (swa_cache_manager_->AllocateSWABlock(req_id, fa_block_id, idx) < 0) {
+          bind_status = Status(RET_OUT_OF_DEVICE_MEMORY,
+                               FormatStr("AllocateRequestBlocksInternal: failed to bind SWA for the encoder-replay "
+                                         "window of req %d (fa_block_id=%zu).",
+                                         req_id, fa_block_id));
+        } else {
+          allocated_ids.push_back(fa_block_id);
+        }
+        if (bind_status.OK()) {
+          bound_ids.push_back(fa_block_id);
+          bound_idxs.push_back(idx);
+        }
+      }
+      if (!bind_status.OK()) {
+        // Roll back only this step's bindings: no FA block has been popped yet at this point.
+        for (size_t fa_block_id : acquired_ids) {
+          swa_cache_manager_->SetReclaimable(req_id, fa_block_id);
+        }
+        for (size_t fa_block_id : allocated_ids) {
+          // 本步新分配、尚未进入窗口列表：与全文件其它清理路径一致，先置 reclaimable 再释放，
+          // 否则会命中 FreeSWABlock 的 lifecycle 告警分支（该告警用于指示调用方生命周期 bug）。
+          swa_cache_manager_->SetReclaimable(req_id, fa_block_id);
+          swa_cache_manager_->FreeSWABlock(fa_block_id);
+        }
+        return bind_status;
+      }
+
+      // 按下标归并插入（而非无脑前插）：列表里可能已含 replay 起点之后的条目（例如 prefill 阶段
+      // 绑定并随窗口前向裁剪保留下来的尾块），归并后窗口下标保持严格升序。
+      if (!bound_idxs.empty()) {
+        std::vector<std::pair<size_t, size_t>> merged;
+        merged.reserve(window_idxs.size() + bound_idxs.size());
+        for (size_t i = 0; i < window_idxs.size(); ++i) {
+          merged.emplace_back(window_idxs[i], window_ids[i]);
+        }
+        for (size_t i = 0; i < bound_idxs.size(); ++i) {
+          merged.emplace_back(bound_idxs[i], bound_ids[i]);
+        }
+        std::stable_sort(merged.begin(), merged.end(),
+                         [](const std::pair<size_t, size_t>& lhs, const std::pair<size_t, size_t>& rhs) {
+                           return lhs.first < rhs.first;
+                         });
+        window_ids.clear();
+        window_idxs.clear();
+        for (const auto& entry : merged) {
+          window_idxs.push_back(entry.first);
+          window_ids.push_back(entry.second);
+        }
+      }
+      cached_request->replay_tail_swa_bound = true;
+      KLLM_LOG_DEBUG << "encoder replay swa window bound req=" << req_id << " fa_tokens=" << fa_tokens
+                     << " skip=" << skip_tokens << " skip_block=" << skip_block << " bound_blocks=" << bound_ids.size()
+                     << " window_size=" << cached_request->swa_window_fa_block_ids.size();
+    } else if (window_idx_set.count(skip_block) != 0) {
+      // 起点已在窗口内：绑定早前已完成（标志可能因窗口重算丢失），这里只把标志补回一致。
+      cached_request->replay_tail_swa_bound = true;
+    }
+
+    // 可执行不变量：模型侧按 offsets[0] + i 定位 SWA 行，窗口下标必须与数组等长且严格升序连续。
+    const auto& check_ids = cached_request->swa_window_fa_block_ids;
+    const auto& check_idxs = cached_request->swa_window_block_idxs;
+    bool window_ok = check_ids.size() == check_idxs.size();
+    for (size_t i = 0; window_ok && i < check_idxs.size(); ++i) {
+      window_ok = (check_idxs[i] == check_idxs[0] + i);
+    }
+    KLLM_CHECK_WITH_INFO(
+        window_ok, FormatStr("AllocateRequestBlocksInternal: req %d SWA window offsets must be strictly "
+                             "ascending and contiguous (ids=%zu, idxs=%zu, first=%zu).",
+                             req_id, check_ids.size(), check_idxs.size(), check_idxs.empty() ? 0 : check_idxs[0]));
+  }
+
   new_fa_block_ids.clear();
   new_fa_block_ids.reserve(fa_block_num);
 
@@ -1416,6 +1547,7 @@ void PrefixCacheManager::DestroyFinishedRequest(int64_t req_id) {
       // Just clear the list references to avoid stale FA block IDs after truncation.
       cached_request.remote_cache_swa_fa_block_ids.clear();
       cached_request.swa_window_fa_block_ids.clear();
+      cached_request.replay_tail_swa_bound = false;
       cached_request.req_state = RequestState::kRunning;
       TruncateRequestBlocks(&cached_request, 0);
     } else {
@@ -1427,6 +1559,7 @@ void PrefixCacheManager::DestroyFinishedRequest(int64_t req_id) {
           swa_cache_manager_->SetReclaimable(req_id, fa_block_id);
         }
         cached_request.swa_window_fa_block_ids.clear();
+        cached_request.replay_tail_swa_bound = false;
       }
       cached_request.cached_blocks.clear();
     }
@@ -1441,6 +1574,7 @@ void PrefixCacheManager::DestroyFinishedRequest(int64_t req_id) {
         swa_cache_manager_->SetReclaimable(req_id, fa_block_id);
       }
       cached_request.swa_window_fa_block_ids.clear();
+      cached_request.replay_tail_swa_bound = false;
     }
 
     // If not waiting, remove request from associated cache blocks and return non-shareable
@@ -1534,7 +1668,16 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
         for (size_t k = 0; k < idxs.size(); ++k) {
           if (idxs[k] == block_index) {
             ids[k] = dst_fa_block_id;
-            swa_cache_manager_->ReuseSWABlock(cached_request->req_id, dst_fa_block_id);
+            // A destination that is a replay-window binding is never content-fixed: ReuseSWABlock would
+            // push it onto the content-fixed LFU list while AcquireSWABlock only clears
+            // reclaimable_non_content_fixed_, leaving a stale LFU entry that could later evict the block
+            // while other requests still hold it. Decide by the destination's own state so ordinary
+            // content-fixed destinations keep accumulating hit_count and LFU order.
+            if (swa_cache_manager_->IsSWABlockValid(dst_fa_block_id)) {
+              swa_cache_manager_->ReuseSWABlock(cached_request->req_id, dst_fa_block_id);
+            } else {
+              swa_cache_manager_->AcquireSWABlock(cached_request->req_id, dst_fa_block_id);
+            }
             break;
           }
         }
@@ -1691,6 +1834,23 @@ Status PrefixCacheManager::DropUnbackedSwaBlocks(int64_t req_id, size_t keep_sta
   }
   PrefixCachedRequest* cached_request = it->second.get();
 
+  // encoder replay: the entries of the replay window [skip, fa_cached) are bound by this request and are
+  // never backed by remote SWA content, so the index-based trim below must not remove them — doing so
+  // would reopen the window hole this feature exists to close. Only those entries are protected: other
+  // entries keep the original trimming semantics, and requests that never bound a replay window
+  // (replay_tail_swa_bound false, e.g. plain decode or PD-v2 requests on a replay-enabled deployment)
+  // are trimmed exactly as before.
+  bool has_replay_floor = false;
+  size_t replay_floor_idx = 0;
+  if (cache_manager_config_.enable_swa_encoder_replay && cached_request->replay_tail_swa_bound) {
+    const size_t replay_block_token_num = cache_manager_config_.block_token_num;
+    const size_t fa_tokens = cached_request->shared_block_num * replay_block_token_num;
+    const size_t skip_tokens =
+        AlignDownSwaEncoderReplaySkip(fa_tokens, cache_manager_config_.sliding_window_size, replay_block_token_num);
+    replay_floor_idx = skip_tokens / replay_block_token_num;
+    has_replay_floor = true;
+  }
+
   auto& ids = cached_request->swa_window_fa_block_ids;
   auto& idxs = cached_request->swa_window_block_idxs;
   if (ids.size() != idxs.size()) {
@@ -1704,7 +1864,7 @@ Status PrefixCacheManager::DropUnbackedSwaBlocks(int64_t req_id, size_t keep_sta
   size_t freed_num = 0;
   size_t released_num = 0;
   for (size_t i = 0; i < idxs.size(); ++i) {
-    if (idxs[i] >= keep_start_block_idx) {
+    if (idxs[i] >= keep_start_block_idx || (has_replay_floor && idxs[i] >= replay_floor_idx)) {
       kept_ids.push_back(ids[i]);
       kept_idxs.push_back(idxs[i]);
       continue;

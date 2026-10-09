@@ -1468,12 +1468,12 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
     // linear-attn：SWA 块存 state 快照、不是滑动窗口，故窗口取 1。
     cache_manager_config_.sliding_window_size = 1;
   }
-  FinalizeSwaEncoderReplayConfig();
+  FinalizeSwaEncoderReplayConfig(model_config);
 
   return Status();
 }
 
-void ScheduleConfigParser::FinalizeSwaEncoderReplayConfig() {
+void ScheduleConfigParser::FinalizeSwaEncoderReplayConfig(const BaseModelConfig &model_config) {
   // 缺 prefix / window / block 或两个近似算法同时开时强制关闭，进程不 abort。
   if (!cache_manager_config_.enable_swa_encoder_replay) {
     return;
@@ -1489,6 +1489,24 @@ void ScheduleConfigParser::FinalizeSwaEncoderReplayConfig() {
     cache_manager_config_.enable_swa_encoder_replay = false;
     if (both_approx) {
       cache_manager_config_.enable_swa_approx_alt = false;
+    }
+    return;
+  }
+
+  // DeepSeek-V4.1: ratio-1/2 compression pairs tokens, so the replay window must start on an even
+  // boundary; non-contiguous SWA mode is rejected by the V4.1 MQA flash path (KLLM_CHECK). Neither
+  // can be repaired at runtime, so the feature is switched off instead of aborting the process.
+  // Read the *effective* runtime flag: FORCE_NON_CONTIGUOUS_SWA=1 forces it on in the runtime config
+  // (assigned before this finalize step), so a yaml-only read would keep the switch on and let the
+  // MQA KLLM_CHECK abort the process instead of degrading gracefully.
+  if (model_config.dsv41_attn != nullptr) {
+    const bool odd_block = cache_manager_config_.block_token_num % 2 != 0;
+    const bool non_contiguous = runtime_config_.enable_non_contiguous_swa_mode;
+    if (odd_block || non_contiguous) {
+      KLLM_LOG_WARNING << "disable swa encoder replay for deepseek_v41, block_token_num="
+                       << cache_manager_config_.block_token_num << ", enable_non_contiguous_swa_mode=" << non_contiguous
+                       << ", force_non_contiguous_swa_mode=" << runtime_config_.force_non_contiguous_swa_mode;
+      cache_manager_config_.enable_swa_encoder_replay = false;
     }
   }
 }

@@ -189,7 +189,7 @@ void InferRequest::SetKvCachedTokenNum(size_t num) {
   prefix_cache_len = num;
 }
 
-// 关开关时零开销返回。persist 全 0；仅第一次 prefill 把 fa_cached 写成 FA 命中 token 数。
+// 关开关时零开销返回。persist 全 0；prefill 阶段把 fa_cached 写成 FA 命中 token 数并在后续 chunk 沿用。
 void InferRequest::ApplySwaEncoderReplayAfterAllocate(std::shared_ptr<CacheManagerInterface> cache_manager,
                                                       size_t shared_block_num, bool is_first_prefill_step) {
   // 关开关时零开销返回，调用方不必先读 CacheManagerConfig。
@@ -205,7 +205,14 @@ void InferRequest::ApplySwaEncoderReplayAfterAllocate(std::shared_ptr<CacheManag
   const size_t persist_len = std::max(kv_cache_blocks.size(), swa_kv_cache_blocks.size());
   swa_block_persist.assign(persist_len, 0);
   cache_manager->SetSwaBlockPersist(req_id, swa_block_persist);
-  fa_cached_token_num = is_first_prefill_step ? shared_block_num * block_token_num : 0;
+  // FA 边界对同一请求恒定：分块 prefill 的后续 chunk 起点可能仍落在 FA 前缀内（首个 chunk 推进不足一个
+  // SWA 窗口时），若这些步把 fa_cached 归零，compressor 会重写共享前缀树的 FA 行。因此 prefill 阶段沿用
+  // 首次算出的边界，离开 prefill（decode/draft）后清零，避免影响边界之外的位置。
+  if (is_first_prefill_step) {
+    fa_cached_token_num = shared_block_num * block_token_num;
+  } else if (infer_stage != InferStage::kContext) {
+    fa_cached_token_num = 0;
+  }
   KLLM_LOG_DEBUG << "encoder replay after allocate req_id=" << req_id << " persist_len=" << persist_len
                  << " persist_ones=0 fa_cached=" << fa_cached_token_num << " shared_blocks=" << shared_block_num
                  << " fa_blocks=" << kv_cache_blocks.size() << " swa_blocks=" << swa_kv_cache_blocks.size();

@@ -389,4 +389,73 @@ TEST_F(CompressorV41Test, ForwardC2Fp32State) {
   TestCompressorForward();
 }
 
+// encoder replay 的核心不变量（I13）在真实 kernel 上验证：fa_cached 以下的 KV 行必须保持原内容，
+// fa_cached 及以上的行照常写入。用哨兵字节填充 cache，再对比「过滤」与「不过滤」两次前向。
+TEST_F(CompressorV41Test, EncoderReplaySkipsCachedStoreRows) {
+  InitWithRatio(1);
+  SetupBf16Config();
+  SetDevice(0);
+
+  auto base_weight = std::make_shared<CompressorV41Weight>(*model_config, runtime_config, 0, context);
+  base_weight->AddCompressorWeights();
+  std::shared_ptr<BaseWeight> bs1 = base_weight;
+  auto test_model = std::make_shared<CompressorV41TestModel>(runtime_config, 0, context, bs1, block_cache_layout_);
+
+  auto inflight_mgr = std::make_shared<InflightResourceManager>();
+  auto slot_res = std::make_shared<CompressorSlotResource>();
+  slot_res->Init(runtime_config);
+  inflight_mgr->RegisterResource("compressor_slot", slot_res);
+  test_model->SetInflightResourceManager(inflight_mgr.get());
+  ASSERT_TRUE(ResolveMqaSwaBasePointers(test_model->forwarding_context_.get(), executor_block_manager).OK());
+
+  // The fixture sizes its buffers from runtime_config.max_step_token_num (small), so keep the probe
+  // sequence well inside one FA block.
+  constexpr int kSeqLen = 32;
+  constexpr int kFaCached = 16;
+  // V4.1 MLA fp8 存储行 = head_dim(512) 字节；同一 block 内 slot 与 token 位置一一对应。
+  const size_t row_bytes = model_config->size_per_head;
+  const size_t probe_bytes = static_cast<size_t>(kSeqLen) * row_bytes;
+
+  std::vector<int> input_ids(kSeqLen, 233);
+  std::vector<FlexibleCachedCopyTask> flex_tasks;
+  EmbeddingSlice slice;
+  ForwardRequest forward = MakeRequest(input_ids, flex_tasks, slice);
+  slot_res->Alloc(forward.req_id);
+  forward.prefix_cache_len = 0;
+  forward.kv_cached_token_num = 0;
+
+  void* cache_ptr = forward.kv_cache_ptrs[0];
+  ASSERT_NE(cache_ptr, nullptr);
+  std::vector<uint8_t> sentinel(probe_bytes, 0xAB);
+  std::vector<uint8_t> after(probe_bytes, 0);
+
+  auto count_changed = [](const std::vector<uint8_t>& buf, size_t begin, size_t end) {
+    size_t n = 0;
+    for (size_t i = begin; i < end; ++i) {
+      if (buf[i] != 0xAB) ++n;
+    }
+    return n;
+  };
+
+  // 过滤跑：fa_cached=kFaCached → [0,kFaCached) 不该被写，[kFaCached,kSeqLen) 照常写。
+  Memcpy(cache_ptr, sentinel.data(), probe_bytes, MEMCPY_HOST_TO_DEVICE);
+  forward.fa_cached_token_num = kFaCached;
+  test_model->RunCompressor({forward});
+  Memcpy(after.data(), cache_ptr, probe_bytes, MEMCPY_DEVICE_TO_HOST);
+
+  const size_t cached_region_bytes = static_cast<size_t>(kFaCached) * row_bytes;
+  EXPECT_EQ(count_changed(after, 0, cached_region_bytes), 0u)
+      << "rows below fa_cached must keep their content under encoder replay";
+  EXPECT_GT(count_changed(after, cached_region_bytes, probe_bytes), 0u)
+      << "rows at/after fa_cached must still be written";
+
+  // 对照跑：fa_cached=0 → [0,kFaCached) 也会被写，证明上面的“未变”来自过滤而不是没写。
+  Memcpy(cache_ptr, sentinel.data(), probe_bytes, MEMCPY_HOST_TO_DEVICE);
+  forward.fa_cached_token_num = 0;
+  test_model->RunCompressor({forward});
+  Memcpy(after.data(), cache_ptr, probe_bytes, MEMCPY_DEVICE_TO_HOST);
+  EXPECT_GT(count_changed(after, 0, cached_region_bytes), 0u)
+      << "control run without fa_cached must write the same rows";
+}
+
 }  // namespace ksana_llm

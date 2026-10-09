@@ -83,6 +83,17 @@ struct PrefixCachedRequest {
   // Contain all blocks even when request is waiting, or blocks that haved been swapped.
   std::vector<PrefixCachedBlock*> cached_blocks;
 
+  // encoder replay only: set once the SWA blocks covering the replayed window of the shared prefix
+  // have been bound. Keeps the binding step idempotent — AllocateRequestBlocks runs on every step,
+  // including decode steps that allocate no new FA block.
+  //
+  // Lifecycle: set after a successful bind, reset wherever swa_window_fa_block_ids is cleared (window
+  // recompute in the query phase, remote-loading cancel, request teardown), so the flag never claims a
+  // binding the list no longer holds. The binding itself also decides idempotency from the window
+  // content (whether swa_window_block_idxs already contains the replay floor), and keeps the offsets
+  // strictly ascending — V41SwaPoolTokenPos maps a token to its SWA row by offsets[0] + i.
+  bool replay_tail_swa_bound = false;
+
   // FA block ids that are currently inside this request's SWA window.
   // The list is ordered by block index (smallest index first).
   // Used to:

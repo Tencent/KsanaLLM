@@ -178,7 +178,8 @@ class ScheduleConfigParserTest : public ::testing::Test {
   std::string CreateTempYamlConfig(bool enable_prefix_caching = false, size_t split_fuse_token_num = 0,
                                    bool use_flashinfer_for_decode = false, size_t max_chunked_kv_tokens = 0,
                                    size_t max_step_tokens = 4096, bool enable_blocked_multi_token_forwarding_kv = false,
-                                   bool enable_swa_encoder_replay = false) {
+                                   bool enable_swa_encoder_replay = false,
+                                   bool enable_non_contiguous_swa_mode = false) {
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
     std::filesystem::path temp_file_path = temp_dir / filename;
@@ -223,6 +224,10 @@ class ScheduleConfigParserTest : public ::testing::Test {
     file << "    use_flashinfer_for_decode: " << (use_flashinfer_for_decode ? "true" : "false") << "\n";
     file << "    enable_blocked_multi_token_forwarding_kv: "
          << (enable_blocked_multi_token_forwarding_kv ? "true" : "false") << "\n";
+    if (enable_non_contiguous_swa_mode) {
+      file << "  cache_manager:\n";
+      file << "    enable_non_contiguous_swa_mode: true\n";
+    }
     file << "model_spec:\n";
     file << "  base_model:\n";
     file << "    model_dir: \"" << model_dir.string() << "\"\n";
@@ -3237,7 +3242,7 @@ TEST_F(ScheduleConfigParserTest, SwaEncoderReplayAndApproxAltBothForcedOff) {
   ASSERT_TRUE(cache_config.enable_swa_encoder_replay);
   cache_config.enable_swa_approx_alt = true;
   parser_->SetCacheManagerConfig(cache_config);
-  parser_->FinalizeSwaEncoderReplayConfig();
+  parser_->FinalizeSwaEncoderReplayConfig(*model_config);
   ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
   EXPECT_FALSE(cache_config.enable_swa_encoder_replay);
   EXPECT_FALSE(cache_config.enable_swa_approx_alt);
@@ -3352,6 +3357,124 @@ TEST_F(ScheduleConfigParserTest, GdnWithoutPrefixCacheSkipsCheck) {
 
   ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
   EXPECT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+}
+
+// DeepSeek-V4.1 rejects non-contiguous SWA mode in its MQA flash path, so encoder replay must be
+// switched off at parse time instead of aborting the process on the first prefill.
+TEST_F(ScheduleConfigParserTest, SwaEncoderReplayForcedOffForV41WithNonContiguousSwa) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, 0, false, 0, 4096, false,
+                                               /*enable_swa_encoder_replay=*/true,
+                                               /*enable_non_contiguous_swa_mode=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->dsv4_attn = &model_config->dsv4_attn_config;
+  model_config->dsv4_attn_config.sliding_window = 128;
+  Dsv41AttnConfig v41_attn_config;
+  model_config->dsv41_attn = &v41_attn_config;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_FALSE(cache_config.enable_swa_encoder_replay);
+}
+
+// The same YAML stays enabled for DeepSeek-V4: the new validation only applies to V4.1.
+TEST_F(ScheduleConfigParserTest, SwaEncoderReplayKeptForV4WithNonContiguousSwa) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, 0, false, 0, 4096, false,
+                                               /*enable_swa_encoder_replay=*/true,
+                                               /*enable_non_contiguous_swa_mode=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->dsv4_attn = &model_config->dsv4_attn_config;
+  model_config->dsv4_attn_config.sliding_window = 128;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_TRUE(cache_config.enable_swa_encoder_replay);
+}
+
+// V4.1 with the default (contiguous) SWA layout and an even block size keeps the feature enabled — the
+// V4.1 validation must not disable it unconditionally.
+TEST_F(ScheduleConfigParserTest, SwaEncoderReplayKeptForV41WithEvenBlock) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, 0, false, 0, 4096, false,
+                                               /*enable_swa_encoder_replay=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->dsv4_attn = &model_config->dsv4_attn_config;
+  model_config->dsv4_attn_config.sliding_window = 128;
+  Dsv41AttnConfig v41_attn_config;
+  model_config->dsv41_attn = &v41_attn_config;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_TRUE(cache_config.enable_swa_encoder_replay);
+}
+
+// V4.1 ratio-1/2 compression pairs tokens, so an odd block size is rejected by the finalize step. The
+// parser forces block_token_num=256 for any dsv4 model, so the odd value is injected directly to cover
+// the defensive branch.
+TEST_F(ScheduleConfigParserTest, SwaEncoderReplayForcedOffForV41WithOddBlockTokenNum) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, 0, false, 0, 4096, false,
+                                               /*enable_swa_encoder_replay=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->dsv4_attn = &model_config->dsv4_attn_config;
+  model_config->dsv4_attn_config.sliding_window = 128;
+  Dsv41AttnConfig v41_attn_config;
+  model_config->dsv41_attn = &v41_attn_config;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  ASSERT_TRUE(cache_config.enable_swa_encoder_replay);
+  cache_config.block_token_num = 15;
+  parser_->SetCacheManagerConfig(cache_config);
+  parser_->FinalizeSwaEncoderReplayConfig(*model_config);
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_FALSE(cache_config.enable_swa_encoder_replay);
+}
+
+// The env-forced non-contiguous SWA path only sets the runtime flag, so the V4.1 finalize step must read
+// the effective runtime value; with a yaml-only read the switch would stay on and the V4.1 MQA
+// KLLM_CHECK would abort the process instead of degrading gracefully.
+TEST_F(ScheduleConfigParserTest, SwaEncoderReplayForcedOffForV41WhenNonContiguousForcedByEnv) {
+  EnvGuard g_force("FORCE_NON_CONTIGUOUS_SWA");
+  setenv("FORCE_NON_CONTIGUOUS_SWA", "1", 1);
+
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, 0, false, 0, 4096, false,
+                                               /*enable_swa_encoder_replay=*/true,
+                                               /*enable_non_contiguous_swa_mode=*/false);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->dsv4_attn = &model_config->dsv4_attn_config;
+  model_config->dsv4_attn_config.sliding_window = 128;
+  Dsv41AttnConfig v41_attn_config;
+  model_config->dsv41_attn = &v41_attn_config;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_FALSE(cache_config.enable_non_contiguous_swa_mode) << "yaml keeps the mode off";
+  EXPECT_FALSE(cache_config.enable_swa_encoder_replay) << "env-forced mode must switch replay off";
 }
 
 }  // namespace ksana_llm

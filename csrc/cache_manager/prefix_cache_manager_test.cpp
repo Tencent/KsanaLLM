@@ -3013,3 +3013,456 @@ TEST_F(PrefixCacheManagerTest, FaLruMultiBlockReclaimKeepsReservedParentInTree) 
   EXPECT_EQ(shared, 1);
   cache_manager->DestroyFinishedRequest(5);
 }
+// T11: the replay window [skip, fa_cached) sits in shared prefix blocks, so the request must bind an
+// SWA block to that tail block or the replayed rows have nowhere to land. The binding is prepended so
+// that swa_block_idx_offsets[0] == skip_block, which is what puts the window floor at the replay start.
+TEST_F(PrefixCacheManagerEncoderReplayTest, ReplayWindowBindsSharedTailBlock) {
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{13, 600}}, token_ids);
+
+  int64_t req_a = 1;
+  size_t sb = 0, ub = 0, st = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_a, token_ids, token_ids.size(), sb, ub, st).OK());
+  std::vector<int> a_req_blocks, a_swa_ids;
+  std::vector<size_t> a_swa_off;
+  int a_mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_a, ub, a_req_blocks, a_swa_ids, a_swa_off, a_mamba).OK());
+  std::vector<uint8_t> persist(cache_manager_->cached_requests_[req_a]->cached_blocks.size(), 0);
+  cache_manager_->SetSwaBlockPersist(req_a, persist);
+  bool merged = false;
+  ASSERT_TRUE(cache_manager_
+                  ->UpdateRequestTokens(req_a, token_ids, token_ids.size(), a_req_blocks, merged, a_swa_ids, a_swa_off)
+                  .OK());
+  cache_manager_->DestroyFinishedRequest(req_a);
+
+  int64_t req_b = 2;
+  size_t sb_b = 0, ub_b = 0, st_b = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_b, token_ids, token_ids.size(), sb_b, ub_b, st_b).OK());
+  ASSERT_GE(sb_b, 1u);
+  const size_t expected_skip_block = (sb_b * block_token_num <= sliding_window_size) ? 0 : (sb_b - 1);
+
+  std::vector<int> b_req_blocks, b_swa_ids;
+  std::vector<size_t> b_swa_off;
+  int b_mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_b, ub_b, b_req_blocks, b_swa_ids, b_swa_off, b_mamba).OK());
+  ASSERT_FALSE(b_swa_off.empty());
+  // Leading entry is the replayed tail block; the remaining entries stay ascending.
+  EXPECT_EQ(b_swa_off[0], expected_skip_block);
+  EXPECT_EQ(b_swa_ids.size(), b_swa_off.size());
+  for (size_t i = 1; i < b_swa_off.size(); ++i) {
+    EXPECT_LT(b_swa_off[i - 1], b_swa_off[i]);
+  }
+
+  const size_t tail_fa_id = cache_manager_->cached_requests_[req_b]->cached_blocks[expected_skip_block]->block_id;
+  EXPECT_GE(cache_manager_->swa_cache_manager_->GetSWAMemoryBlockId(tail_fa_id), 0);
+  // Never content-fixed: the binding must not become a cross-request SWA hit.
+  EXPECT_FALSE(cache_manager_->swa_cache_manager_->IsSWABlockValid(tail_fa_id));
+
+  // A second request with the same prefix shares the binding instead of hitting AllocateSWABlock's
+  // "refusing to replace" path (which would fail the allocation).
+  int64_t req_c = 3;
+  size_t sb_c = 0, ub_c = 0, st_c = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_c, token_ids, token_ids.size(), sb_c, ub_c, st_c).OK());
+  std::vector<int> c_req_blocks, c_swa_ids;
+  std::vector<size_t> c_swa_off;
+  int c_mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_c, ub_c, c_req_blocks, c_swa_ids, c_swa_off, c_mamba).OK());
+  ASSERT_FALSE(c_swa_off.empty());
+  EXPECT_EQ(c_swa_off[0], expected_skip_block);
+  EXPECT_EQ(c_swa_ids[0], b_swa_ids[0]);
+
+  // Idempotent: a later step (decode, no new FA block) must not re-bind or drop the window entries.
+  std::vector<int> d_req_blocks, d_swa_ids;
+  std::vector<size_t> d_swa_off;
+  int d_mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_b, 0, d_req_blocks, d_swa_ids, d_swa_off, d_mamba).OK());
+  EXPECT_EQ(d_swa_off.size(), b_swa_off.size());
+  EXPECT_EQ(d_swa_ids.size(), b_swa_ids.size());
+  ASSERT_FALSE(d_swa_off.empty());
+  EXPECT_EQ(d_swa_off[0], expected_skip_block);
+
+  cache_manager_->DestroyFinishedRequest(req_b);
+  cache_manager_->DestroyFinishedRequest(req_c);
+  // Reference counted release: the shared binding is reclaimable, not force-freed while req_c held it.
+  EXPECT_GE(cache_manager_->swa_cache_manager_->GetSWAMemoryBlockId(tail_fa_id), 0);
+}
+
+// T11b: encoder replay must not let the global-cache path drop the replay-window bindings, since they
+// are not backed by remote SWA content.
+TEST_F(PrefixCacheManagerEncoderReplayTest, DropUnbackedSwaBlocksKeepsReplayWindow) {
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{13, 600}}, token_ids);
+
+  int64_t req_a = 1;
+  size_t sb = 0, ub = 0, st = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_a, token_ids, token_ids.size(), sb, ub, st).OK());
+  std::vector<int> a_req_blocks, a_swa_ids;
+  std::vector<size_t> a_swa_off;
+  int a_mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_a, ub, a_req_blocks, a_swa_ids, a_swa_off, a_mamba).OK());
+  std::vector<uint8_t> persist(cache_manager_->cached_requests_[req_a]->cached_blocks.size(), 0);
+  cache_manager_->SetSwaBlockPersist(req_a, persist);
+  bool merged = false;
+  ASSERT_TRUE(cache_manager_
+                  ->UpdateRequestTokens(req_a, token_ids, token_ids.size(), a_req_blocks, merged, a_swa_ids, a_swa_off)
+                  .OK());
+  cache_manager_->DestroyFinishedRequest(req_a);
+
+  int64_t req_b = 2;
+  size_t sb_b = 0, ub_b = 0, st_b = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_b, token_ids, token_ids.size(), sb_b, ub_b, st_b).OK());
+  std::vector<int> b_req_blocks, b_swa_ids;
+  std::vector<size_t> b_swa_off;
+  int b_mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_b, ub_b, b_req_blocks, b_swa_ids, b_swa_off, b_mamba).OK());
+  ASSERT_FALSE(b_swa_off.empty());
+
+  const std::vector<int> swa_ids_before = b_swa_ids;
+  const std::vector<size_t> swa_off_before = b_swa_off;
+  ASSERT_TRUE(
+      cache_manager_->DropUnbackedSwaBlocks(req_b, /*keep_start_block_idx=*/b_swa_off.back() + 1, b_swa_ids, b_swa_off)
+          .OK());
+  EXPECT_EQ(b_swa_ids, swa_ids_before);
+  EXPECT_EQ(b_swa_off, swa_off_before);
+
+  cache_manager_->DestroyFinishedRequest(req_b);
+}
+
+// A request without a prefix hit has no replay window: the binding step must stay out of the way and
+// leave the ordinary per-new-block SWA binding untouched.
+TEST_F(PrefixCacheManagerEncoderReplayTest, FreshRequestBindsNoReplayWindow) {
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{13, 600}}, token_ids);
+
+  int64_t req = 7;
+  size_t sb = 0, ub = 0, st = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req, token_ids, token_ids.size(), sb, ub, st).OK());
+  EXPECT_EQ(sb, 0u);
+
+  std::vector<int> req_blocks, swa_ids;
+  std::vector<size_t> swa_off;
+  int mamba_id = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req, ub, req_blocks, swa_ids, swa_off, mamba_id).OK());
+  EXPECT_FALSE(cache_manager_->cached_requests_[req]->replay_tail_swa_bound);
+  ASSERT_FALSE(swa_off.empty());
+  // Ordinary binding starts at the first new FA block.
+  EXPECT_EQ(swa_off[0], 0u);
+  for (size_t i = 1; i < swa_off.size(); ++i) {
+    EXPECT_LT(swa_off[i - 1], swa_off[i]);
+  }
+  cache_manager_->DestroyFinishedRequest(req);
+}
+
+// With the switch off the replay-window binding must not run at all: the request keeps the legacy
+// SWA-window behaviour.
+TEST_F(PrefixCacheManagerSWATest, SwitchOffSkipsReplayWindowBinding) {
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{7, 600}}, token_ids);
+  RunFullRequest(/*req_id=*/1, token_ids);
+
+  int64_t req_b = 2;
+  size_t sb = 0, ub = 0, st = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_b, token_ids, token_ids.size(), sb, ub, st).OK());
+  ASSERT_GE(sb, 1u);
+  std::vector<int> req_blocks, swa_ids;
+  std::vector<size_t> swa_off;
+  int mamba_id = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_b, ub, req_blocks, swa_ids, swa_off, mamba_id).OK());
+  EXPECT_FALSE(cache_manager_->cached_requests_[req_b]->replay_tail_swa_bound);
+  cache_manager_->DestroyFinishedRequest(req_b);
+}
+
+// Regression for the switch-off path: DropUnbackedSwaBlocks must still trim the window as before
+// (the encoder-replay early return is gated on the switch).
+TEST_F(PrefixCacheManagerSWATest, SwitchOffDropUnbackedStillTrimsWindow) {
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{7, 600}}, token_ids);
+  RunFullRequest(/*req_id=*/1, token_ids);
+
+  int64_t req_b = 2;
+  size_t sb = 0, ub = 0, st = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_b, token_ids, token_ids.size(), sb, ub, st).OK());
+  std::vector<int> req_blocks, swa_ids;
+  std::vector<size_t> swa_off;
+  int mamba_id = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_b, ub, req_blocks, swa_ids, swa_off, mamba_id).OK());
+
+  const size_t expected_kept =
+      static_cast<size_t>(std::count_if(swa_off.begin(), swa_off.end(), [](size_t idx) { return idx >= 1u; }));
+  ASSERT_TRUE(cache_manager_->DropUnbackedSwaBlocks(req_b, /*keep_start_block_idx=*/1u, swa_ids, swa_off).OK());
+  EXPECT_EQ(swa_off.size(), expected_kept);
+  EXPECT_EQ(swa_ids.size(), swa_off.size());
+  for (size_t idx : swa_off) {
+    EXPECT_GE(idx, 1u);
+  }
+  cache_manager_->DestroyFinishedRequest(req_b);
+}
+
+// encoder replay with a window wider than one block (block_token_num=16, sliding_window=128): the
+// binding must cover every shared block the window spans, not just the last one.
+class PrefixCacheManagerEncoderReplaySmallBlockTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    block_allocator_creation_fn_ = [](MemoryLocation location, size_t block_num, size_t block_size, int rank,
+                                      std::shared_ptr<MemoryAllocatorInterface> memory_allocator,
+                                      std::shared_ptr<Context> context) {
+      return std::make_shared<FakedBlockAllocator>(location, block_num, block_size, rank, memory_allocator, context);
+    };
+    context_ = std::make_shared<Context>();
+    memory_allocator_ = std::make_shared<FakedMemoryAllocator>();
+
+    BlockAllocatorGroupConfig fa_group_config;
+    fa_group_config.devices = {0, 1};
+    fa_group_config.device_block_num = 200;
+    fa_group_config.host_block_num = 200;
+    fa_group_config.block_size = block_token_num * 1024 * 1024;
+    fa_block_allocator_group_ = std::make_shared<FakedBlockAllocatorGroup>(fa_group_config, memory_allocator_, context_,
+                                                                           block_allocator_creation_fn_);
+
+    BlockAllocatorGroupConfig swa_group_config;
+    swa_group_config.devices = {0};
+    swa_group_config.device_block_num = 200;
+    swa_group_config.host_block_num = 0;
+    swa_group_config.block_size = block_token_num * 1024 * 1024;
+    swa_block_allocator_group_ = std::make_shared<FakedBlockAllocatorGroup>(swa_group_config, memory_allocator_,
+                                                                            context_, block_allocator_creation_fn_);
+
+    cache_manager_config_.block_token_num = block_token_num;
+    cache_manager_config_.tensor_para_size = 2;
+    cache_manager_config_.enable_prefix_caching = true;
+    cache_manager_config_.sliding_window_size = sliding_window_size;
+    cache_manager_config_.enable_swa_encoder_replay = true;
+    cache_manager_ =
+        NewPrefixCacheManager(cache_manager_config_, fa_block_allocator_group_, swa_block_allocator_group_);
+    cache_manager_->InitializeCachedBlocks();
+    faked_token_generator_ = new FakedTokenGenerator();
+  }
+
+  void TearDown() override {
+    delete faked_token_generator_;
+    delete cache_manager_;
+  }
+
+  const size_t block_token_num = 16;
+  const size_t sliding_window_size = 128;
+  CacheManagerConfig cache_manager_config_;
+  PrefixCacheManager* cache_manager_ = nullptr;
+  FakedTokenGenerator* faked_token_generator_ = nullptr;
+  std::shared_ptr<Context> context_ = nullptr;
+  std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = nullptr;
+  BlockAllocatorCreationFunc block_allocator_creation_fn_ = nullptr;
+  std::shared_ptr<BlockAllocatorGroupInterface> fa_block_allocator_group_ = nullptr;
+  std::shared_ptr<BlockAllocatorGroupInterface> swa_block_allocator_group_ = nullptr;
+};
+
+TEST_F(PrefixCacheManagerEncoderReplaySmallBlockTest, ReplayWindowSpansMultipleBlocks) {
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{11, 600}}, token_ids);
+
+  int64_t req_a = 1;
+  size_t sb = 0, ub = 0, st = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_a, token_ids, token_ids.size(), sb, ub, st).OK());
+  std::vector<int> a_req_blocks, a_swa_ids;
+  std::vector<size_t> a_swa_off;
+  int a_mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_a, ub, a_req_blocks, a_swa_ids, a_swa_off, a_mamba).OK());
+  std::vector<uint8_t> persist(cache_manager_->cached_requests_[req_a]->cached_blocks.size(), 0);
+  cache_manager_->SetSwaBlockPersist(req_a, persist);
+  bool merged = false;
+  ASSERT_TRUE(cache_manager_
+                  ->UpdateRequestTokens(req_a, token_ids, token_ids.size(), a_req_blocks, merged, a_swa_ids, a_swa_off)
+                  .OK());
+  cache_manager_->DestroyFinishedRequest(req_a);
+
+  int64_t req_b = 2;
+  size_t sb_b = 0, ub_b = 0, st_b = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_b, token_ids, token_ids.size(), sb_b, ub_b, st_b).OK());
+  ASSERT_GT(sb_b, sliding_window_size / block_token_num);
+  const size_t window_blocks = sliding_window_size / block_token_num;  // 8
+  const size_t expected_skip_block = sb_b - window_blocks;
+
+  std::vector<int> b_req_blocks, b_swa_ids;
+  std::vector<size_t> b_swa_off;
+  int b_mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_b, ub_b, b_req_blocks, b_swa_ids, b_swa_off, b_mamba).OK());
+  EXPECT_TRUE(cache_manager_->cached_requests_[req_b]->replay_tail_swa_bound);
+  ASSERT_GE(b_swa_off.size(), window_blocks);
+  EXPECT_EQ(b_swa_ids.size(), b_swa_off.size());
+  // The whole replayed window is bound, ascending, and starts at the replay start.
+  for (size_t i = 0; i < window_blocks; ++i) {
+    EXPECT_EQ(b_swa_off[i], expected_skip_block + i);
+  }
+  for (size_t i = 1; i < b_swa_off.size(); ++i) {
+    EXPECT_LT(b_swa_off[i - 1], b_swa_off[i]);
+  }
+  cache_manager_->DestroyFinishedRequest(req_b);
+}
+
+// Real decode-step sequence reproduced: the prefill step allocated without a prefix hit and filled the
+// window with this request's own FA blocks (then UpdateRequestTokens trimmed it to the trailing SWA
+// window), and a later step grows the FA boundary because the request now matches its own blocks. The
+// binding must recognise the entries it already owns and merge instead of prepending a duplicate index —
+// offsets are read back as offsets[0] + i by V41SwaPoolTokenPos, so a duplicate silently redirects a
+// whole block of tokens to the wrong SWA row.
+TEST_F(PrefixCacheManagerEncoderReplayTest, ReplayWindowMergeKeepsAscendingOffsets) {
+  const size_t available_before = cache_manager_->swa_cache_manager_->GetAvailableBlockCount();
+
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{17, 600}}, token_ids);
+
+  int64_t req = 1;
+  size_t sb = 0, ub = 0, st = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req, token_ids, token_ids.size(), sb, ub, st).OK());
+  ASSERT_EQ(sb, 0u);
+  std::vector<int> req_blocks, swa_ids;
+  std::vector<size_t> swa_off;
+  int mamba_id = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req, ub, req_blocks, swa_ids, swa_off, mamba_id).OK());
+
+  std::vector<uint8_t> persist(cache_manager_->cached_requests_[req]->cached_blocks.size(), 0);
+  cache_manager_->SetSwaBlockPersist(req, persist);
+  bool merged = false;
+  ASSERT_TRUE(
+      cache_manager_->UpdateRequestTokens(req, token_ids, token_ids.size(), req_blocks, merged, swa_ids, swa_off).OK());
+  ASSERT_GE(swa_off.size(), 2u);
+  const size_t window_back_idx = swa_off.back();
+  ASSERT_LT(swa_off.front(), window_back_idx);
+
+  // The decode-step fill advances the FA boundary without recomputing the window (this is what makes the
+  // binding run again with replay_tail_swa_bound still false).
+  cache_manager_->cached_requests_[req]->shared_block_num = window_back_idx + 1;
+
+  std::vector<int> d_req_blocks, d_swa_ids;
+  std::vector<size_t> d_swa_off;
+  int d_mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req, 0, d_req_blocks, d_swa_ids, d_swa_off, d_mamba).OK());
+
+  // The replay floor is already inside the window: no duplicate entry, still strictly ascending.
+  ASSERT_FALSE(d_swa_off.empty());
+  EXPECT_TRUE(cache_manager_->cached_requests_[req]->replay_tail_swa_bound);
+  for (size_t i = 1; i < d_swa_off.size(); ++i) {
+    EXPECT_LT(d_swa_off[i - 1], d_swa_off[i]) << "offsets must stay strictly ascending at index " << i;
+  }
+  EXPECT_EQ(static_cast<size_t>(std::count(d_swa_off.begin(), d_swa_off.end(), window_back_idx)), 1u);
+
+  // Repeating the same step must be idempotent: no extra entry, no re-acquire of the same block.
+  std::vector<int> e_req_blocks, e_swa_ids;
+  std::vector<size_t> e_swa_off;
+  int e_mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req, 0, e_req_blocks, e_swa_ids, e_swa_off, e_mamba).OK());
+  EXPECT_EQ(e_swa_off, d_swa_off);
+
+  // No holder leaked: after the request ends every bound block is reclaimable again.
+  cache_manager_->DestroyFinishedRequest(req);
+  EXPECT_EQ(cache_manager_->swa_cache_manager_->GetAvailableBlockCount(), available_before);
+}
+
+// The replay binding must survive the state a retracted/re-entered request is put back into: the window
+// lists are released and cleared (retract path) and the flag is reset with them, so the next allocate has
+// to rebuild the window instead of leaving the replay rows unbound. Re-querying a *running* request is
+// rejected by the state guard, which is why this test reproduces the post-retract state directly.
+TEST_F(PrefixCacheManagerEncoderReplayTest, ReplayWindowRebindsAfterWindowReset) {
+  const size_t available_before = cache_manager_->swa_cache_manager_->GetAvailableBlockCount();
+
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{19, 600}}, token_ids);
+
+  int64_t req = 1;
+  size_t sb = 0, ub = 0, st = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req, token_ids, token_ids.size(), sb, ub, st).OK());
+  std::vector<int> req_blocks, swa_ids;
+  std::vector<size_t> swa_off;
+  int mamba_id = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req, ub, req_blocks, swa_ids, swa_off, mamba_id).OK());
+  std::vector<uint8_t> persist(cache_manager_->cached_requests_[req]->cached_blocks.size(), 0);
+  cache_manager_->SetSwaBlockPersist(req, persist);
+  bool merged = false;
+  ASSERT_TRUE(
+      cache_manager_->UpdateRequestTokens(req, token_ids, token_ids.size(), req_blocks, merged, swa_ids, swa_off).OK());
+
+  // The request now matches its own blocks: bind the replay window on the next step.
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req, 0, req_blocks, swa_ids, swa_off, mamba_id).OK());
+  ASSERT_TRUE(cache_manager_->cached_requests_[req]->replay_tail_swa_bound);
+
+  // Retract/re-entry state: release the holders, clear the window and reset the binding flag together.
+  auto* cached_request = cache_manager_->cached_requests_[req].get();
+  for (size_t fa_block_id : cached_request->swa_window_fa_block_ids) {
+    cache_manager_->swa_cache_manager_->SetReclaimable(req, fa_block_id);
+  }
+  cached_request->swa_window_fa_block_ids.clear();
+  cached_request->swa_window_block_idxs.clear();
+  cached_request->replay_tail_swa_bound = false;
+
+  std::vector<int> f_req_blocks, f_swa_ids;
+  std::vector<size_t> f_swa_off;
+  int f_mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req, 0, f_req_blocks, f_swa_ids, f_swa_off, f_mamba).OK());
+  EXPECT_TRUE(cache_manager_->cached_requests_[req]->replay_tail_swa_bound)
+      << "an unbound request must re-bind the replay window instead of leaving the rows at -1";
+  ASSERT_FALSE(f_swa_off.empty());
+  for (size_t i = 1; i < f_swa_off.size(); ++i) {
+    EXPECT_LT(f_swa_off[i - 1], f_swa_off[i]);
+  }
+
+  cache_manager_->DestroyFinishedRequest(req);
+  EXPECT_EQ(cache_manager_->swa_cache_manager_->GetAvailableBlockCount(), available_before);
+}
+
+// Binding OOM must fail closed: the request stays unbound (never silently degraded to -1 window rows,
+// which would reopen the hole this feature closes) and no holder is leaked. The pool is exhausted through
+// the manager itself so that only the replay-window binding cannot be satisfied — the request's FA side is
+// a full prefix hit and needs at most one new block.
+TEST_F(PrefixCacheManagerEncoderReplaySmallBlockTest, ReplayWindowOomKeepsWindowUnbound) {
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{23, 600}}, token_ids);
+
+  // Fill the prefix tree with a first request, then release it so its SWA blocks turn reclaimable.
+  int64_t req_a = 1;
+  size_t sb = 0, ub = 0, st = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_a, token_ids, token_ids.size(), sb, ub, st).OK());
+  std::vector<int> a_req_blocks, a_swa_ids;
+  std::vector<size_t> a_swa_off;
+  int a_mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_a, ub, a_req_blocks, a_swa_ids, a_swa_off, a_mamba).OK());
+  std::vector<uint8_t> persist(cache_manager_->cached_requests_[req_a]->cached_blocks.size(), 0);
+  cache_manager_->SetSwaBlockPersist(req_a, persist);
+  bool merged = false;
+  ASSERT_TRUE(cache_manager_
+                  ->UpdateRequestTokens(req_a, token_ids, token_ids.size(), a_req_blocks, merged, a_swa_ids, a_swa_off)
+                  .OK());
+  cache_manager_->DestroyFinishedRequest(req_a);
+
+  // Exhaust the pool through the manager (synthetic holders) until fewer than one replay window is free.
+  const size_t window_blocks = sliding_window_size / block_token_num;
+  ASSERT_GT(window_blocks, 0u);
+  const int64_t synthetic_req = 9000;
+  size_t synthetic_fa_id = 100000;
+  while (cache_manager_->swa_cache_manager_->GetAvailableBlockCount() >= window_blocks) {
+    if (cache_manager_->swa_cache_manager_->AllocateSWABlock(synthetic_req, synthetic_fa_id, 0) < 0) {
+      break;
+    }
+    ++synthetic_fa_id;
+  }
+  ASSERT_LT(cache_manager_->swa_cache_manager_->GetAvailableBlockCount(), window_blocks);
+
+  int64_t req_b = 2;
+  size_t sb_b = 0, ub_b = 0, st_b = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_b, token_ids, token_ids.size(), sb_b, ub_b, st_b).OK());
+  ASSERT_GT(sb_b, window_blocks);
+
+  std::vector<int> b_req_blocks, b_swa_ids;
+  std::vector<size_t> b_swa_off;
+  int b_mamba = -1;
+  const Status status = cache_manager_->AllocateRequestBlocks(req_b, ub_b, b_req_blocks, b_swa_ids, b_swa_off, b_mamba);
+  EXPECT_FALSE(status.OK()) << "a window that cannot be bound must fail instead of degrading to -1 rows";
+  EXPECT_EQ(status.GetCode(), RET_OUT_OF_DEVICE_MEMORY);
+  EXPECT_FALSE(cache_manager_->cached_requests_[req_b]->replay_tail_swa_bound);
+  EXPECT_TRUE(cache_manager_->cached_requests_[req_b]->swa_window_fa_block_ids.empty());
+  cache_manager_->DestroyFinishedRequest(req_b);
+
+  // Release the synthetic holders (same order as the production cleanup paths).
+  for (size_t fa_id = 100000; fa_id < synthetic_fa_id; ++fa_id) {
+    cache_manager_->swa_cache_manager_->SetReclaimable(synthetic_req, fa_id);
+    cache_manager_->swa_cache_manager_->FreeSWABlock(fa_id);
+  }
+}

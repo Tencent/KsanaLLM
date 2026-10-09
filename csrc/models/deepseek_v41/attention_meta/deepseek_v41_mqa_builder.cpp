@@ -15,22 +15,16 @@ namespace ksana_llm {
 
 namespace {
 
-// Map a logical token position to its physical slot in the SWA pool.
-// Assumes swa_kv_cache_block_idx_offsets are contiguous (offsets[i] == offsets[0] + i).
-// Returns -1 when token_pos falls outside the allocated SWA window (kernel skips -1).
-inline int GetSwaPoolTokenPos(const std::vector<int>& swa_block_ids, const std::vector<size_t>& swa_block_idx_offsets,
-                              int token_pos, int block_token_num) {
-  if (token_pos < 0) return -1;
-  if (swa_block_idx_offsets.empty()) return -1;
-  const int global_block_idx = token_pos / block_token_num;
-  const int local_swa_idx = global_block_idx - static_cast<int>(swa_block_idx_offsets[0]);
-  if (local_swa_idx < 0 || local_swa_idx >= static_cast<int>(swa_block_ids.size())) return -1;
-  return swa_block_ids[local_swa_idx] * block_token_num + (token_pos % block_token_num);
-}
-
 template <typename ReqPtrContainer>
 void PrepareV41OutLoc(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttentionMeta& mqa_shared,
                       const ReqPtrContainer& dp_reqs, const AttentionBuilderConfig& config) {
+  // V41SwaPoolTokenPos maps a token to its SWA row by offsets[0] + i, which only holds while the SWA
+  // offsets are contiguous. Non-contiguous SWA mode breaks that assumption and would silently map
+  // tokens to the wrong rows, so reject it at this common entry (flash and paged both land here)
+  // instead of only on the flash path.
+  KLLM_CHECK_WITH_INFO(!config.runtime_config.enable_non_contiguous_swa_mode,
+                       "MqaV41SharedAttentionMeta does not support non-contiguous SWA mode yet");
+
   const int block_token_num = mqa_shared.block_token_num;
   for (const auto* req : dp_reqs) {
     const int seq_len = static_cast<int>(req->forwarding_tokens->size());
@@ -38,7 +32,7 @@ void PrepareV41OutLoc(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttentionMeta& 
     const auto& swa_block_ids = req->swa_kv_cache_blocks;
     const auto& swa_block_idx_offsets = req->swa_kv_cache_block_idx_offsets;
     for (int i = prefix_len; i < seq_len; ++i) {
-      mqa_meta.raw_out_loc_host.push_back(GetSwaPoolTokenPos(swa_block_ids, swa_block_idx_offsets, i, block_token_num));
+      mqa_meta.raw_out_loc_host.push_back(V41SwaPoolTokenPos(swa_block_ids, swa_block_idx_offsets, i, block_token_num));
     }
   }
 
@@ -83,7 +77,7 @@ void PrepareV41BlockIndices(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttention
     const auto& swa_block_ids = req->swa_kv_cache_blocks;
     const auto& swa_block_idx_offsets = req->swa_kv_cache_block_idx_offsets;
     for (int m = 0; m < kTailStride; ++m) {
-      row[m] = GetSwaPoolTokenPos(swa_block_ids, swa_block_idx_offsets, tail_first_j + m, mqa_shared.block_token_num);
+      row[m] = V41SwaPoolTokenPos(swa_block_ids, swa_block_idx_offsets, tail_first_j + m, mqa_shared.block_token_num);
     }
     ++r;
   }
@@ -146,9 +140,6 @@ void PrepareMqaV41Flash(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttentionMeta
   if (flash_meta.dp_reqs.empty()) return;
 
   mqa_meta.Reset();
-
-  KLLM_CHECK_WITH_INFO(!config.runtime_config.enable_non_contiguous_swa_mode,
-                       "MqaV41SharedAttentionMeta does not support non-contiguous SWA mode yet");
 
   PrepareV41OutLoc(mqa_meta, mqa_shared, flash_meta.dp_reqs, config);
   PrepareV41BlockIndices(mqa_meta, mqa_shared, flash_meta.dp_reqs, flash_meta.total_dp_input_ids_len,

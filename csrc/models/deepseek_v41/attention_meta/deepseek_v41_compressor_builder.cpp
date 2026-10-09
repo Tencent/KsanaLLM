@@ -49,15 +49,19 @@ void PrepareV41Tokens(CompressorV41AttentionMeta& compressor, CompressorV41Share
     // kernel resolves the ring row as indices[t] * c2_slot_num + pos % c2_slot_num.
     const int flat_slot = slot_id * compressor_shared.c2_layer_num_on_node;
     const auto& block_ids = req->atb_kv_cache_base_blk_ids;
+    // Encoder replay: the FA boundary of a request is constant, so prefill keeps it across chunked
+    // steps and only decode/draft steps carry 0 (see InferRequest::ApplySwaEncoderReplayAfterAllocate).
+    const uint32_t fa_cached = static_cast<uint32_t>(req->fa_cached_token_num);
 
     for (int pos = prefix_len; pos < seq_len; ++pos) {
       compressor.positions_host.push_back(pos);
       compressor.indices_host.push_back(flat_slot);
       // ratio 1: every token stores its own latent.
-      compressor.c1_out_loc_host.push_back(GetPhysicalTokenPos(block_ids, pos, 1, compressor_shared.block_token_num));
+      compressor.c1_out_loc_host.push_back(
+          ResolveV41StoreLoc(block_ids, pos, 1, compressor_shared.block_token_num, fa_cached));
       // ratio 2: only odd positions complete a pair and store.
       compressor.c2_out_loc_host.push_back(
-          (pos & 1) == 1 ? GetPhysicalTokenPos(block_ids, pos, 2, compressor_shared.block_token_num) : -1);
+          ResolveV41C2StoreLoc(block_ids, pos, compressor_shared.block_token_num, fa_cached));
     }
   }
 
@@ -67,6 +71,25 @@ void PrepareV41Tokens(CompressorV41AttentionMeta& compressor, CompressorV41Share
   HOST_TO_SHARED_DEVICE(c2_out_loc, compressor);
 }
 }  // namespace
+
+int32_t ResolveV41StoreLoc(const std::vector<int32_t>& block_ids, int pos, int compress_ratio, int block_token_num,
+                           uint32_t fa_cached) {
+  // encoder replay: rows below the FA-cached boundary belong to shared prefix-tree blocks and must keep
+  // their content. -1 only skips the store: the C1 store kernel still publishes the pre-RoPE latent
+  // (index-source layers consume it in the same forward) and the C2 pooling/parking passes never read
+  // out_loc, so the ratio-2 state ring keeps ingesting the whole replay window.
+  if (fa_cached > 0 && static_cast<uint32_t>(pos) < fa_cached) {
+    return -1;
+  }
+  return GetPhysicalTokenPos(block_ids, pos, compress_ratio, block_token_num);
+}
+
+int32_t ResolveV41C2StoreLoc(const std::vector<int32_t>& block_ids, int pos, int block_token_num, uint32_t fa_cached) {
+  // ratio 2 pools token pairs: only the odd position completes a pair and stores, so even positions are
+  // never written regardless of the FA boundary. Kept as its own pure function so the pair gate and the
+  // replay filter can be asserted together at unit-test level.
+  return (pos & 1) == 1 ? ResolveV41StoreLoc(block_ids, pos, 2, block_token_num, fa_cached) : -1;
+}
 
 void PrepareCompressorV41(const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id,
                           CompressorV41SharedAttentionMeta& compressor_shared,
