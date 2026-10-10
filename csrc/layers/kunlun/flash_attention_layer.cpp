@@ -172,7 +172,6 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
   }
 
   // 3. Flash Attention
-  StreamSynchronize(context_->device->GetPrimaryComputeStream());
   // Reuse the xdnn Context already obtained at function top (xctx): GetXdnnContext on the
   // primary compute stream returns the same handle, so the previous separate xctx_attn was
   // a redundant re-fetch.

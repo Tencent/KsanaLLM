@@ -180,6 +180,11 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_fast_xbfp16_attn", true);
   runtime_config_.enable_cuda_graph =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_cuda_graph", false);
+  // Kunlun gpt_moe INT8 (W8A8) experts. Registered as a yaml field (setting.global.enable_moe_int8)
+  // rather than an environment variable, so it stays discoverable and is applied consistently to both
+  // the load-time expert quantization and the forward path.
+  runtime_config_.enable_moe_int8 =
+      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_moe_int8", false);
   ParseKunlunFastBfp16Fc(yaml_reader);
   YAML::Node cuda_graph_bs_node = yaml_reader.GetSequence(yaml_reader.GetRootNode(), "setting.global.cuda_graph_bs");
   if (cuda_graph_bs_node.IsSequence()) {

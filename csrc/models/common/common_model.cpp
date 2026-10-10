@@ -319,7 +319,7 @@ Status CommonModel::LmHeadPost(ForwardingContext& forwarding_context,
   STATUS_CHECK_RETURN(
       typed_cast_layer->Forward(&hidden_buffer_tensors_0[0], fs.shape[0], fs.shape[1], fs.shape[2], &logits_buffer[0]));
 
-#ifndef ENABLE_CUDA
+#if !defined(ENABLE_CUDA) && !defined(ENABLE_KUNLUN)
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
 #endif
   return Status();
@@ -849,7 +849,7 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
                                                   &logits_buffer[0]));
   }
 
-#ifndef ENABLE_CUDA
+#if !defined(ENABLE_CUDA) && !defined(ENABLE_KUNLUN)
   if (!forwarding_context.IsGraphCapturing()) {
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
   }

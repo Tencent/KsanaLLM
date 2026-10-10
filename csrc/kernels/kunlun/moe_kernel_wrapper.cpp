@@ -169,6 +169,7 @@ template <typename TI, typename TO, typename TID>
 int XpuMoeSoftmaxTopk(xdnn::Context* ctx, const TI* gate, TO* topk_score, TID* topk_index, int32_t* block_statistic,
                       int64_t m, int64_t expert_num, int64_t topk, int64_t block_num) {
   // softmax + topk WITHOUT normalization (for models with norm_topk_prob=false, e.g. Qwen2-MoE)
+  xdnn::ctx_guard guard(ctx);
   return infer_ops::moe_softmax_topk<xdnn_t<TI>, xdnn_t<TO>, TID>(ctx, xcast(gate),
                                                                   reinterpret_cast<xdnn_t<TO>*>(topk_score), topk_index,
                                                                   block_statistic, m, expert_num, topk, block_num);
@@ -213,6 +214,7 @@ template <typename T, typename TID>
 int XpuMoeFfnPreSorted(xdnn::Context* ctx, const T* x, const TID* index, const int32_t* block_statistic, T* sorted_x,
                        TID* moe_index, TID* expert_m, TID* sorted_tokens_num_lod, int64_t m, int64_t n,
                        int64_t expert_num, int64_t topk, int64_t block_num) {
+  xdnn::ctx_guard guard(ctx);
   return infer_ops::moe_ffn_pre_sorted<xdnn_t<T>, TID>(ctx, xcast(x), index, block_statistic, xcast_m(sorted_x),
                                                        moe_index, expert_m, sorted_tokens_num_lod, m, n, expert_num,
                                                        topk, block_num);
@@ -268,7 +270,7 @@ int XpuMoeFfnPostFusionF32Score(xdnn::Context* ctx, const T* expert_hidden, cons
         infer_ops::moe_ffn_post_fusion<XT, TID, float>(ctx, xcast(expert_hidden), moe_index, score_cast,
                                                        /*dequant_score=*/(const float*)nullptr, xcast_m(y), m, n, topk);
     // 同步：确保 kernel 完成后再让 ctx_guard 析构释放 workspace
-    xpu_wait(ctx->xpu_stream);
+    // xpu_wait(ctx->xpu_stream);
     return ret;
   }
 }
@@ -279,6 +281,29 @@ template int XpuMoeFfnPostFusionF32Score<float16, int>(xdnn::Context*, const flo
                                                        float16*, int64_t, int64_t, int64_t);
 template int XpuMoeFfnPostFusionF32Score<bfloat16, int>(xdnn::Context*, const bfloat16*, const int*, const float*,
                                                         bfloat16*, int64_t, int64_t, int64_t);
+
+// Same as XpuMoeFfnPostFusionF32Score but with no float->T cast: the float scores go straight to the
+// (T, TID, TD=float, TN=float) instantiation. Kept separate on purpose — XpuMoeFfnPostFusionF32Score is
+// shared by every Kunlun MoE model, so only gpt_moe (which calls this one) changes numerics.
+// The three instantiations are confirmed present in libapiinfer.so:
+//   <float,int,float,float> <float16,int,float,float> <bfloat16,int,float,float>
+template <typename T, typename TID>
+int XpuMoeFfnPostFusionFloatScore(xdnn::Context* ctx, const T* expert_hidden, const TID* moe_index,
+                                  const float* topk_score, T* y, int64_t m, int64_t n, int64_t topk) {
+  using XT = xdnn_t<T>;
+  xdnn::ctx_guard guard(ctx);
+  int ret = infer_ops::moe_ffn_post_fusion<XT, TID, float, float>(
+      ctx, xcast(expert_hidden), moe_index, topk_score, /*dequant_score=*/(const float*)nullptr, xcast_m(y), m, n,
+      topk);
+  return ret;
+}
+
+template int XpuMoeFfnPostFusionFloatScore<float, int>(xdnn::Context*, const float*, const int*, const float*, float*,
+                                                       int64_t, int64_t, int64_t);
+template int XpuMoeFfnPostFusionFloatScore<float16, int>(xdnn::Context*, const float16*, const int*, const float*,
+                                                         float16*, int64_t, int64_t, int64_t);
+template int XpuMoeFfnPostFusionFloatScore<bfloat16, int>(xdnn::Context*, const bfloat16*, const int*, const float*,
+                                                          bfloat16*, int64_t, int64_t, int64_t);
 
 // ── xblas MoE FC wrapper ─────────────────────────────────────────────────────
 
@@ -374,8 +399,7 @@ int XpuMoeFcFusion(xdnn::Context* ctx, const T* sorted_x, const T* weight, T* ou
 
   int ret = xblas::moe_fc_fusion<XT, XT, XT, XT, TGEMM, TGEMM_O, TINTER_RES, TWEIGHT, TID, TBIAS, TSCALE>(
       ctx, a, b, c, d, desc, epilogue);
-  // 同步：moe_fc_fusion 内部可能使用 context workspace，确保完成后再被下一个 kernel 复用
-  xpu_wait(ctx->xpu_stream);
+
   return ret;
 }
 
@@ -386,6 +410,120 @@ template int XpuMoeFcFusion<float16, int>(xdnn::Context*, const float16*, const 
 // bfloat16 instantiation — matches libxpu_blas.so symbol
 template int XpuMoeFcFusion<bfloat16, int>(xdnn::Context*, const bfloat16*, const bfloat16*, bfloat16*, int64_t,
                                            int64_t, int64_t, int64_t, int64_t, int64_t, const int*, const int*);
+
+// ── xblas MoE FC wrapper — current (non-deprecated) entry ────────────────────
+//
+// Binds to the MoeDescV5 + MoeEpilogueV2 + NdScaleTensor overload instead of the deprecated
+// MoeDesc + MoeEpilogue one used by XpuMoeFcFusion above. Verified against the XHPC 20260426 headers
+// (xblas_legacy_api.h:112): that overload takes 19 template parameters — five (rank, type,
+// scale-type) triples for a/b/c/d followed by TGEMM..TSMOOTH — and every one of them is deducible
+// from the arguments, so no explicit template arguments are needed.
+//
+// xsglang's MoE impls all use this entry (klx_fused_moe.cc / klx_fused_experts.cc via
+// klx_moe_common.h); the deprecated overload has no xsglang coverage at all and mishandles a fused
+// activation on bf16 — which is why the fused GELU below is only offered here.
+constexpr size_t kMoeActRank = 2;     // a / c / d : [rows, cols]
+constexpr size_t kMoeWeightRank = 3;  // b         : [experts, n, k]
+
+// apply_gelu: fold GELU into the FC1 GEMM epilogue, i.e. the non-gated GELU path writes the
+// activated result straight into the caller's activation buffer and no separate activation kernel
+// runs. Mirrors xsglang's klx_fused_experts.cc (`fuse_fc_activation = !is_gated`, `fc_activation =
+// Activation_t::GELU`). Only valid when FC1's output width is already the expert intermediate size
+// (n = I, i.e. non-gated), and never for the gated SwiGLU path or for FC2.
+//
+// The caller must pass an `out` that does not alias `sorted_x`: the GEMM reads its input A and writes
+// its output D, so overlapping them is a read-after-write hazard inside the kernel (observed as
+// non-deterministic results). KunlunMoeLayer's buffer roles take care of this.
+//
+// No scales are used on this path, so every derived scale layout is the identity ({...}, {1,..,1},
+// {1,..,1}) — exactly what the deprecated overload computes internally when scale_a/scale_b are null.
+template <typename T, typename TID>
+int XpuMoeFcFusionV5(xdnn::Context* ctx, const T* sorted_x, const T* weight, T* out, int64_t tokens, int64_t topk,
+                     int64_t m_total, int64_t n, int64_t k, int64_t num_experts, const TID* sorted_tokens_ids,
+                     const TID* sorted_tokens_num_lod, bool apply_gelu) {
+  using XT = xdnn_t<T>;
+  using Traits = MoeFcTypeTraits<T>;
+  using TGEMM = typename Traits::TGEMM;
+  using TGEMM_O = typename Traits::TGEMM_O;
+  using TINTER_RES = typename Traits::TINTER_RES;
+  using TWEIGHT = typename Traits::TWEIGHT;
+  using TBIAS = float;
+  using TSCALE = float;
+
+  xdnn::ctx_guard guard(ctx);
+
+  // a: activations [m_total, k] (flattened sorted tokens), row-major, unscaled.
+  xblas::NdScaleTensor<kMoeActRank, const XT, const TSCALE> a{
+      xcast(sorted_x), nullptr, {m_total, k}, {k, 1}, nullptr, {m_total, k}, {1, 1}, {1, 1}};
+
+  // b: per-expert weight [num_experts, n, k], row-major, unscaled.
+  xblas::NdScaleTensor<kMoeWeightRank, const XT, const TSCALE> b{xcast(weight),
+                                                                nullptr,
+                                                                {num_experts, n, k},
+                                                                {n * k, k, 1},
+                                                                nullptr,
+                                                                {num_experts, n, k},
+                                                                {1, 1, 1},
+                                                                {1, 1, 1}};
+
+  // c: unused (empty shape, as in xsglang).
+  xblas::NdScaleTensor<kMoeActRank, const XT, const TSCALE> c{
+      nullptr, nullptr, {0, 0}, {0, 1}, nullptr, {}, {}, {}};
+
+  // d: output [m_total, n].
+  xblas::NdScaleTensor<kMoeActRank, XT, const TSCALE> d{
+      xcast_m(out), nullptr, {m_total, n}, {n, 1}, nullptr, {}, {}, {}};
+
+  xblas::MoeDescV5<TGEMM, TGEMM_O, TINTER_RES, TID> desc{
+      false,                                                 // trans_a
+      true,                                                  // trans_b
+      1.0f,                                                  // alpha
+      0.0f,                                                  // beta
+      tokens,                                                // tokens
+      topk,                                                  // topk
+      sorted_tokens_ids,                                     // topk_ids
+      sorted_tokens_num_lod,                                 // sorted_tokens_num_lod
+      sorted_tokens_ids,                                     // sorted_tokens_ids
+      nullptr,                                               // sorted_tokens_num
+      xblas::SortMode::SortedByExpert,                       // a_sort_mode
+      xblas::SortMode::Normal,                               // c_sort_mode
+      xblas::SortMode::SortedByExpert,                       // d_sort_mode
+      -1,                                                    // recommended_tokens (struct default)
+      xblas::GroupMode::DYNAMIC_SORT_TWO_GROUP_BY_M_BOUNDARY  // groupmode (struct default)
+  };
+
+  // topk_weights is null (the weighted combine happens later in moe_ffn_post_fusion), so
+  // topk_weights_sort_mode is inert; Normal matches xsglang's non-xbf16 core.
+  xblas::MoeEpilogueV2<TBIAS, TWEIGHT, TSCALE> epilogue{
+      apply_gelu ? xdnn::Activation_t::GELU : xdnn::Activation_t::LINEAR,  // act
+      nullptr,                                                             // bias
+      nullptr,                                                             // topk_weights
+      nullptr,                                                             // smooth
+      0,                                                                   // bias_mode
+      nullptr,                                                             // res_maxptr
+      xblas::SortMode::Normal                                              // topk_weights_sort_mode
+  };
+
+  // Deduces the 19-parameter modern overload from the NdScaleTensor / MoeDescV5 / MoeEpilogueV2 args.
+  int ret = xblas::moe_fc_fusion(ctx, a, b, c, d, desc, epilogue);
+  return ret;
+}
+
+template int XpuMoeFcFusionV5<float16, int>(xdnn::Context*, const float16*, const float16*, float16*, int64_t, int64_t,
+                                            int64_t, int64_t, int64_t, int64_t, const int*, const int*, bool);
+template int XpuMoeFcFusionV5<bfloat16, int>(xdnn::Context*, const bfloat16*, const bfloat16*, bfloat16*, int64_t,
+                                             int64_t, int64_t, int64_t, int64_t, int64_t, const int*, const int*, bool);
+
+// float32: ForwardT's BF16 branch is compiled for TYPE_FP32 as well (DISPATCH_BY_3_DTYPE), so this
+// stub is required for the same reason as XpuMoeFcFusion's.
+template <>
+int XpuMoeFcFusionV5<float, int>(xdnn::Context* /*ctx*/, const float* /*sorted_x*/, const float* /*weight*/,
+                                 float* /*out*/, int64_t /*tokens*/, int64_t /*topk*/, int64_t /*m_total*/,
+                                 int64_t /*n*/, int64_t /*k*/, int64_t /*num_experts*/,
+                                 const int* /*sorted_tokens_ids*/, const int* /*sorted_tokens_num_lod*/,
+                                 bool /*apply_gelu*/) {
+  return -1;  // unsupported: xblas::moe_fc_fusion has no fp32 instantiation in SDK
+}
 
 // float32: no xblas::moe_fc_fusion<float,...> exists in libxpu_blas.so.
 // Use per-expert xdnn::fc loop as fallback (Plan C, implemented in test code).
@@ -514,6 +652,102 @@ template int XpuMoeW4A8FcFusion<float16, int>(xdnn::Context*, const int8_t*, con
 template int XpuMoeW4A8FcFusion<bfloat16, int>(xdnn::Context*, const int8_t*, const void*, bfloat16*, const float*,
                                                const float*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                                                const int*, const int*);
+
+// ── INT8 (W8A8) MoE FC fusion ───────────────────────────────────────────────
+//
+// Bound to the current MoeDescV5 + MoeEpilogueV2 + NdScaleTensor entry (the same one
+// XpuMoeFcFusionV5 uses), NOT the deprecated MoeDesc + MoeEpilogue overload: the SDK exports no
+// int8 instantiation of the deprecated overload, so a build that referenced one failed at load with
+//   undefined symbol: ...xblas::moe_fc_fusion<signed char, signed char, bfloat16, bfloat16,
+//                       signed char, float, bfloat16, bfloat16, int, float, float>(...)
+// whereas xsglang's use_int8_w8a8 path (klx_fused_moe.cc) drives the modern entry and therefore
+// exercises (and requires) it.
+//
+// The type choices below mirror xsglang's use_int8_w8a8 instantiation exactly, so the symbol we
+// request is one the SDK actually exports:
+//   TGEMM = int8_t, TGEMM_O = float, TINTER_RES = XT (the activation dtype; xsglang passes TA),
+//   TWEIGHT (MoeEpilogueV2's topk_weights dtype) = MoeFcTypeTraits<T>::TWEIGHT (fp16 -> float16,
+//   bf16 -> float, matching xsglang's MOE_FC_T<TA, int8_t>::TWEIGHT).
+// The scale layouts reproduce, verbatim, what xsglang's make_moe_scale_a / make_moe_scale_b
+// (klx_moe_common.h) derive for (scale_a_mode=1, trans_a=false) and (scale_b_mode=2, trans_b=true):
+//   a: block {1,k},    shape {m_total,1}, stride {1,1}
+//   b: block {1,1,k},  shape {E,n,1},     stride {n,1,1}
+// i.e. one fp32 per-token scale for the activation and one fp32 per-output-channel scale per expert
+// for the weight ([E*n] flat, row-major) — exactly what the load-time quantizer writes.
+template <typename T, typename TID>
+int XpuMoeFcFusionInt8(xdnn::Context* ctx, const int8_t* input, const int8_t* weight, T* output, const float* act_scale,
+                       const float* weight_scale, int64_t tokens, int64_t topk, int64_t m_total, int64_t n, int64_t k,
+                       int64_t num_experts, const TID* sorted_tokens_ids, const TID* sorted_tokens_num_lod,
+                       bool apply_gelu) {
+  if constexpr (std::is_same_v<T, float>) {
+    return -1;  // INT8 MoE is only reachable for float16/bfloat16 (see the caller's if constexpr)
+  } else {
+    using XT = xdnn_t<T>;
+    using TGEMM_O = float;
+    using TWEIGHT = typename MoeFcTypeTraits<T>::TWEIGHT;  // topk_weights dtype (unused: nullptr below)
+    using TBIAS = float;
+    using TSCALE = float;
+
+    xdnn::ctx_guard guard(ctx);
+
+    // a: INT8 activations [m_total, k], row-major, per-token scale.
+    xblas::NdScaleTensor<kMoeActRank, const int8_t, const TSCALE> a{
+        input, nullptr, {m_total, k}, {k, 1}, act_scale, {1, k}, {m_total, 1}, {1, 1}};
+
+    // b: INT8 per-expert weight [num_experts, n, k], row-major with trans_b=true, per-output-channel
+    //    scale.
+    xblas::NdScaleTensor<kMoeWeightRank, const int8_t, const TSCALE> b{
+        weight, nullptr, {num_experts, n, k}, {n * k, k, 1}, weight_scale, {1, 1, k}, {num_experts, n, 1}, {n, 1, 1}};
+
+    // c: unused (empty shape, as in xsglang).
+    xblas::NdScaleTensor<kMoeActRank, const XT, const TSCALE> c{nullptr, nullptr, {0, 0}, {0, 1}, nullptr, {}, {}, {}};
+
+    // d: output [m_total, n].
+    xblas::NdScaleTensor<kMoeActRank, XT, const TSCALE> d{
+        xcast_m(output), nullptr, {m_total, n}, {n, 1}, nullptr, {}, {}, {}};
+
+    xblas::MoeDescV5<int8_t, TGEMM_O, XT, TID> desc{
+        false,                                                 // trans_a
+        true,                                                  // trans_b
+        1.0f,                                                  // alpha
+        0.0f,                                                  // beta
+        tokens,                                                // tokens
+        topk,                                                  // topk
+        sorted_tokens_ids,                                     // topk_ids
+        sorted_tokens_num_lod,                                 // sorted_tokens_num_lod
+        sorted_tokens_ids,                                     // sorted_tokens_ids
+        nullptr,                                               // sorted_tokens_num
+        xblas::SortMode::SortedByExpert,                       // a_sort_mode
+        xblas::SortMode::Normal,                               // c_sort_mode
+        xblas::SortMode::SortedByExpert,                       // d_sort_mode
+        -1,                                                    // recommended_tokens (struct default)
+        xblas::GroupMode::DYNAMIC_SORT_TWO_GROUP_BY_M_BOUNDARY  // groupmode (struct default)
+    };
+
+    // topk_weights is null (the weighted combine happens later in moe_ffn_post_fusion), so
+    // topk_weights_sort_mode is inert; Normal matches xsglang's non-xbf16 core.
+    // `act` is a runtime member, so folding GELU here costs no extra SDK instantiation.
+    xblas::MoeEpilogueV2<TBIAS, TWEIGHT, TSCALE> epilogue{
+        apply_gelu ? xdnn::Activation_t::GELU : xdnn::Activation_t::LINEAR,  // act
+        nullptr,                                                             // bias
+        nullptr,                                                             // topk_weights
+        nullptr,                                                             // smooth
+        0,                                                                   // bias_mode
+        nullptr,                                                             // res_maxptr
+        xblas::SortMode::Normal                                              // topk_weights_sort_mode
+    };
+
+    // Deduces the 19-parameter modern overload from the NdScaleTensor / MoeDescV5 / MoeEpilogueV2 args.
+    return xblas::moe_fc_fusion(ctx, a, b, c, d, desc, epilogue);
+  }
+}
+
+template int XpuMoeFcFusionInt8<float16, int>(xdnn::Context*, const int8_t*, const int8_t*, float16*, const float*,
+                                              const float*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                              const int*, const int*, bool);
+template int XpuMoeFcFusionInt8<bfloat16, int>(xdnn::Context*, const int8_t*, const int8_t*, bfloat16*, const float*,
+                                               const float*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                               const int*, const int*, bool);
 
 // ── Fused SwiGLU + INT8 quant ────────────────────────────────────────────────
 
