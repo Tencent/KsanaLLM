@@ -408,8 +408,9 @@ class KsanaPlugin(object):
         if os.path.isfile(target_file):
             return target_file
 
-        # 2. Search within the current working directory
-        python_dir = sys_path[0]
+        # 2. Search relative to this file's location (python/ksana_llm/ksana_plugin.py
+        #    -> python/ksana_plugin/{name}/ksana_plugin.py)
+        python_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         target_file = os.path.join(python_dir, "ksana_plugin", plugin_name, "ksana_plugin.py")
         if os.path.isfile(target_file):
             return target_file

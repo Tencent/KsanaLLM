@@ -15,6 +15,15 @@ import threading
 import time
 import zmq
 
+# Configure CUDA devices before any torch import.
+# start_encoder_processes passes ENCODER_GPU (physical GPU id);
+# retain it so pre_configure_cuda() during ksana_llm import also selects
+# the encoder device instead of the LLM device from the shared YAML.
+_encoder_gpu = os.environ.get("ENCODER_GPU")
+if _encoder_gpu is not None:
+    os.environ["CUDA_VISIBLE_DEVICES"] = _encoder_gpu
+    os.environ["XPU_VISIBLE_DEVICES"] = _encoder_gpu
+
 try:
     import ksana_llm
 except ImportError:

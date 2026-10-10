@@ -41,6 +41,13 @@ def pre_configure_cuda():
     happen before importing torch, as CUDA runtime caches device count at
     first initialization.
     """
+    # Encoder subprocesses must not inherit the LLM device from the shared YAML.
+    encoder_gpu = os.environ.get("ENCODER_GPU")
+    if encoder_gpu is not None:
+        os.environ["CUDA_VISIBLE_DEVICES"] = encoder_gpu
+        os.environ["XPU_VISIBLE_DEVICES"] = encoder_gpu
+        return
+
     config_file = None
     for i, arg in enumerate(sys.argv):
         if arg == "--config_file" and i + 1 < len(sys.argv):
@@ -114,6 +121,7 @@ def start_encoder_processes(engine_args):
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = gpu_id
         env["XPU_VISIBLE_DEVICES"] = gpu_id
+        env["ENCODER_GPU"] = gpu_id
 
         cmd = [
             sys.executable, "-u", encoder_script,
