@@ -1,6 +1,7 @@
 # Copyright 2026 Tencent Inc.  All rights reserved.
 #
 # ==============================================================================
+import argparse
 import math
 import os
 import sys
@@ -482,14 +483,18 @@ def build_mhc_apply_pre_with_norm(output_dir):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        print(f"Usage: {sys.argv[0]} <output_dir>")
-        sys.exit(1)
-    output_dir = sys.argv[1]
-
-    build_mhc_pre_big_fuse(output_dir)
-    build_mhc_pre_big_fuse_with_norm(output_dir)
-    build_mhc_head_big_fuse(output_dir)
-    build_mhc_reduce_sinkhorn(output_dir)
-    build_mhc_apply_pre(output_dir)
-    build_mhc_apply_pre_with_norm(output_dir)
+    builders = {
+        "pre_big_fuse": build_mhc_pre_big_fuse,
+        "pre_big_fuse_with_norm": build_mhc_pre_big_fuse_with_norm,
+        "head_big_fuse": build_mhc_head_big_fuse,
+        "reduce_sinkhorn": build_mhc_reduce_sinkhorn,
+        "apply_pre": build_mhc_apply_pre,
+        "apply_pre_with_norm": build_mhc_apply_pre_with_norm,
+    }
+    parser = argparse.ArgumentParser()
+    parser.add_argument("output_dir")
+    parser.add_argument("--operator", choices=builders)
+    args = parser.parse_args()
+    selected = [builders[args.operator]] if args.operator else builders.values()
+    for build in selected:
+        build(args.output_dir)

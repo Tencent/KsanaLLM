@@ -5,6 +5,7 @@
 if(HAS_SM90 OR HAS_SM90A)
 file(GLOB_RECURSE MHC_ALL_FILES
   mhc_compile.py
+  mhc_compile_parallel.py
   mhc_kernel.py
   autotuner.py
 )
@@ -62,18 +63,20 @@ if(MHC_NEED_REGENERATE)
     message(STATUS "MHC compile with LD_PRELOAD=${MHC_LD_PRELOAD}")
     ksana_enqueue_triton_gen(
       NAME mhc
+      MULTI_GPU
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
       MD5_FILE ${MHC_MD5_FILE}
       MD5_VALUE ${NEW_MD5}
       ENV "LD_PRELOAD=${MHC_LD_PRELOAD}"
-      COMMAND ${MHC_PYTHON_EXECUTABLE} mhc_compile.py ${TRITON_KERNEL_PATH})
+      COMMAND ${MHC_PYTHON_EXECUTABLE} mhc_compile_parallel.py ${TRITON_KERNEL_PATH})
   else()
     ksana_enqueue_triton_gen(
       NAME mhc
+      MULTI_GPU
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
       MD5_FILE ${MHC_MD5_FILE}
       MD5_VALUE ${NEW_MD5}
-      COMMAND ${MHC_PYTHON_EXECUTABLE} mhc_compile.py ${TRITON_KERNEL_PATH})
+      COMMAND ${MHC_PYTHON_EXECUTABLE} mhc_compile_parallel.py ${TRITON_KERNEL_PATH})
   endif()
 endif()
 endif()
