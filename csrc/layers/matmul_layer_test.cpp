@@ -944,4 +944,103 @@ TEST_F(LayerTest, BlockwiseMatMulLayerInitFallbackTest) {
 #endif
 }
 
+// 32x32-block FP8: block-32 blockwise matmul is forced onto the patched
+// official DeepGEMM bridge (sm90_fp8_gemm_1d2d SF_GRAN=32). Verifies forced
+// routing (no search, every m picks BridgeDeepGemm) and bridge correctness
+// across decode/prefill m buckets (including K not divisible by 128).
+TEST_F(LayerTest, BlockwiseMatMulLayerW32A32Test) {
+#ifdef ENABLE_CUDA
+  if (context_->device->ext->GetComputeCapacity() != 90) {
+    GTEST_SKIP() << "BlockwiseMatMulLayer requires SM90 (Hopper) architecture";
+  }
+
+  constexpr int kDeviceRank = 0;
+  constexpr size_t block_size = 32;
+  constexpr size_t n = 512;
+  constexpr size_t k = 768;
+  constexpr size_t max_m = 1024;
+  runtime_config.inter_data_type = TYPE_BF16;
+
+  auto run_block32_case = [&](size_t n_case, size_t k_case, size_t max_m_case) {
+    const size_t n_g = (n_case + block_size - 1) / block_size;
+    const size_t k_g = (k_case + block_size - 1) / block_size;
+    Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {n_case, k_case});
+    Tensor weight_scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {n_g, k_g});
+    weight.weight_scales = &weight_scales;
+    auto dev = torch::Device(torch::kCUDA, kDeviceRank);
+    auto w = torch::randint(-100, 100, {static_cast<int64_t>(n_case), static_cast<int64_t>(k_case)},
+                            torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+    auto w_fp8 = w.to(torch::kFloat8_e4m3fn);
+    MemcpyAsync(weight.GetPtr<void>(), w_fp8.data_ptr(), weight.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    auto ws = torch::rand({static_cast<int64_t>(n_g), static_cast<int64_t>(k_g)},
+                          torch::TensorOptions().dtype(torch::kFloat32).device(dev)) *
+              0.1f;
+    MemcpyAsync(weight_scales.GetPtr<void>(), ws.data_ptr(), weight_scales.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    BlockwiseMatMulLayer layer;
+    layer.Init({max_m_case, n_case, k_case, block_size, weight}, runtime_config, context_, kDeviceRank);
+    std::shared_ptr<LayerWorkspaceManager> wm = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
+    layer.SetWorkspaceBuffer(wm->GetWorkspace(layer.GetWorkspaceSize()));
+    auto layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
+    // Forced routing: Preprocess only warms the bridge JIT (no search) and every m must
+    // pick the bridge backend.
+    layer.Preprocess(layer_info, runtime_config);
+    layer.SetGemmType(BlockwiseMatMulLayer::Fp8GemmType::BridgeDeepGemm);
+    for (size_t m : {size_t(1), size_t(4), size_t(64), size_t(512), size_t(max_m_case)}) {
+      auto picked = layer.PickGemmType(m);
+      EXPECT_EQ(picked, BlockwiseMatMulLayer::Fp8GemmType::BridgeDeepGemm)
+          << "n=" << n_case << " k=" << k_case << " m=" << m << " picked=" << static_cast<int>(picked);
+    }
+
+    Tensor input = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {max_m_case, k_case});
+    Tensor output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {max_m_case, n_case});
+    for (size_t m : {size_t(1), size_t(4), size_t(37), size_t(128), size_t(1000)}) {
+      if (m > max_m_case) continue;
+      auto act = torch::randn({static_cast<int64_t>(m), static_cast<int64_t>(k_case)},
+                              torch::TensorOptions().dtype(torch::kBFloat16).device(dev));
+      MemcpyAsync(input.GetPtr<void>(), act.data_ptr(), m * k_case * GetTypeSize(TYPE_BF16), MEMCPY_DEVICE_TO_DEVICE,
+                  context_->device->GetMemoryManageStream());
+      StreamSynchronize(context_->device->GetMemoryManageStream());
+      input.shape = {m, k_case};
+      output.shape = {m, n_case};
+
+      EXPECT_TRUE(layer.Forward(&input, &weight, &output).OK());
+      StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+      // Reference: emulate the layer's per-token-group fp8 activation quant,
+      // then dequantized block matmul in fp32.
+      auto act_f = act.to(torch::kFloat32);
+      auto act_g = act_f.view({static_cast<int64_t>(m), static_cast<int64_t>(k_g), static_cast<int64_t>(block_size)});
+      auto absmax = std::get<0>(act_g.abs().max(/*dim=*/-1));
+      auto a_scale = (absmax / 448.0f).clamp_min(1e-10f);
+      auto a_q = ((act_g / a_scale.unsqueeze(-1)).clamp(-448.0f, 448.0f)).to(torch::kFloat8_e4m3fn).to(torch::kFloat32);
+      auto a_deq = a_q * a_scale.unsqueeze(-1);
+      auto w_deq = w_fp8.to(torch::kFloat32) * ws.repeat_interleave(static_cast<int64_t>(block_size), /*dim=*/0)
+                                                   .repeat_interleave(static_cast<int64_t>(block_size), /*dim=*/1);
+      auto ref = torch::zeros({static_cast<int64_t>(m), static_cast<int64_t>(n_case)},
+                              torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+      for (int64_t g = 0; g < static_cast<int64_t>(k_g); ++g) {
+        ref += a_deq.select(1, g).matmul(
+            w_deq.narrow(1, g * static_cast<int64_t>(block_size), static_cast<int64_t>(block_size)).transpose(0, 1));
+      }
+
+      auto out = torch::from_blob(output.GetPtr<void>(), {static_cast<int64_t>(m), static_cast<int64_t>(n_case)},
+                                  torch::TensorOptions().dtype(torch::kBFloat16).device(dev))
+                     .to(torch::kFloat32);
+      const float ref_max = ref.abs().max().item<float>();
+      auto within_tol = (out - ref).abs() <= (0.02f * ref.abs() + 0.01f * ref_max);
+      EXPECT_TRUE(within_tol.all().item<bool>()) << "bridge n=" << n_case << " k=" << k_case << " m=" << m;
+    }
+  };
+
+  // Regular shape (K % 128 == 0) and a K that only satisfies K % 32 == 0
+  // (800 = 32 * 25), which only the patched bridge kernel supports.
+  run_block32_case(n, k, max_m);
+  run_block32_case(n, 800, 512);
+#endif
+}
+
 }  // namespace ksana_llm

@@ -108,10 +108,10 @@ void Sm90Tf32HcPreNormGemm(const torch::Tensor& a, const torch::Tensor& b, const
 }
 
 void Sm90Fp8Gemm1D2D(const torch::Tensor& a, const torch::Tensor& sfa, const torch::Tensor& b, const torch::Tensor& sfb,
-                     const torch::Tensor& d, const int& m, const int& n, const int& k,
-                     const std::string& compiled_dims) {
+                     const torch::Tensor& d, const int& m, const int& n, const int& k, const std::string& compiled_dims,
+                     const int sf_granularity) {
   deep_gemm::sm90_fp8_gemm_1d2d(a, sfa, b, sfb, std::nullopt, d, m, n, k, cute::UMMA::Major::K, cute::UMMA::Major::K,
-                                cute::UMMA::Major::K, compiled_dims);
+                                cute::UMMA::Major::K, compiled_dims, std::nullopt, sf_granularity);
 }
 
 }  // namespace deepseek
@@ -131,12 +131,11 @@ void SmxxFp8PagedMqaLogits(const torch::Tensor&, const torch::Tensor&, const tor
                            int, int, int, int, int, int, int, int, int, int, bool, int) {}
 void SmxxPagedMqaLogitsMetadata(const torch::Tensor&, const torch::Tensor&, int, int, int) {}
 
-void Sm90Tf32HcPreNormGemm(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
-                           const torch::Tensor& sqr_sum, const int& m, const int& n, const int& k,
-                           const int& num_splits) {}
+void Sm90Tf32HcPreNormGemm(const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
+                           const int&, const int&, const int&, const int&) {}
 
 void Sm90Fp8Gemm1D2D(const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
-                     const torch::Tensor&, const int&, const int&, const int&, const std::string&) {}
+                     const torch::Tensor&, const int&, const int&, const int&, const std::string&, const int) {}
 
 }  // namespace deepseek
 #endif  // ENABLE_DEEPSEEK_DEEPGEMM

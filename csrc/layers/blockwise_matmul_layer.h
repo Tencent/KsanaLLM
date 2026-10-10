@@ -14,7 +14,7 @@ namespace ksana_llm {
 
 class BlockwiseMatMulLayer : public MatMulBaseLayer {
  public:
-  enum class Fp8GemmType : int32_t { Dynamic, Cutlass, DeepGemm, DeepGemmSwapAB, BridgeDeepGemm, Triton };
+  enum class Fp8GemmType : int32_t { Dynamic, Cutlass, DeepGemm, DeepGemmSwapAB, BridgeDeepGemm };
 
   virtual Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                       std::shared_ptr<Context> context, int rank) override;
@@ -51,6 +51,8 @@ class BlockwiseMatMulLayer : public MatMulBaseLayer {
   size_t GetCachedCutlassBufferSize();
 
   void BuildDeepGemmKernels();
+
+  void BuildBridgeDeepGemmKernel();
 
  private:
   size_t max_m_;

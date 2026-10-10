@@ -66,15 +66,6 @@ class TritonWrapper {
                             int block_shape0, int block_shape1, bool mul_routed_weight, int top_k, bool use_fp8_w8a8,
                             bool use_int8_w8a16, std::unordered_map<std::string, int> config, cudaStream_t stream);
 
-  // W8A8 block-fp8 gemm with a runtime scale group size.
-  // a: fp8 [stride_as_k, k] row-major; a_scale: fp32 column-major [ceil(k/group_k), stride_as_k]
-  //    as written by InvokePerTokenGroupQuantFp8E4m3 (scale(t, g) at [g*stride_as_k + t]);
-  // b: fp8 [n, k] row-major; b_scale: fp32 [ceil(n/group_n), ceil(k/group_k)] row-major;
-  // c: T [m, n] row-major.
-  template <typename T>
-  void InvokeW8a8BlockFp8Matmul(void* a, void* b, void* c, void* a_scale, void* b_scale, int m, int n, int k,
-                                int stride_as_k, int group_n, int group_k, cudaStream_t stream);
-
   /**
    * @brief 执行融合的MoE GPTQ AWQ内核计算
    *

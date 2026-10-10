@@ -7,8 +7,10 @@
 
 #  include <fmt/ranges.h>
 
+#  include <mutex>
+#  include <unordered_set>
+
 #  include "kernels/nvidia/kernel_wrapper.h"
-#  include "kernels/nvidia/triton_wrapper.h"
 #  include "profiler/timer.h"
 #  include "utils/singleton.h"
 #  include "utils/utils.h"
@@ -34,26 +36,33 @@ Status BlockwiseMatMulLayer::Init(const std::vector<std::any>& parameters, const
                        fmt::format("max_m {} is not aligned to {}, please set it to a multiple of {}", max_m_,
                                    kAlignSize_, kAlignSize_));
 
-  // The DeepGEMM/Cutlass/Bridge paths all consume scales at a fixed 128 granularity.
-  // Route non-128 blocks to the triton w8a8 kernel, whose group size is a runtime parameter.
-  if (block_size_ != 128) {
-    KLLM_CHECK_WITH_INFO(inter_data_type_ == DataType::TYPE_BF16 || inter_data_type_ == DataType::TYPE_FP16,
-                         fmt::format("BlockwiseMatMulLayer: block size {} is only supported on the triton path, "
-                                     "which requires a bf16/fp16 compute type (got {})",
-                                     block_size_, GetTypeString(inter_data_type_)));
-    SetGemmType(BlockwiseMatMulLayer::Fp8GemmType::Triton);
-  }
-
   // currently, DeepGEMM only support bfloat16, and its kernels are compiled only for SM90/90a with
   // CUDA >= 12.8 (ENABLE_DEEPGEMM=1, see gemm/deepgemm/CMakeLists.txt). On any other build
   // DeepGEMMWrapper's constructor throws, so keep deepgemm disabled and let Preprocess/Forward fall
   // back to the Cutlass blockwise FP8 path.
   constexpr bool kDeepGemmCompiled = (ENABLE_DEEPGEMM != 0);
-  deepgemm_enabled_ = kDeepGemmCompiled && (inter_data_type_ == DataType::TYPE_BF16) &&
-                      std::getenv("DISABLE_DEEPGEMM") == nullptr;
+  deepgemm_enabled_ =
+      kDeepGemmCompiled && (inter_data_type_ == DataType::TYPE_BF16) && std::getenv("DISABLE_DEEPGEMM") == nullptr;
   if (deepgemm_enabled_) {
     trtllm_deepgemm_wrapper_ = std::make_shared<llm_kernels::nvidia::DeepGEMMWrapper>(rank);
     bridge_deepgemm_wrapper_ = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();
+  }
+
+  if (block_size_ == 128) {
+    // No DeepGEMM at block 128: fix the Cutlass fallback.
+    if (!deepgemm_enabled_) {
+      SetGemmType(BlockwiseMatMulLayer::Fp8GemmType::Cutlass);
+    }
+  } else {
+    // Non-128 blocks are forced onto the patched official DeepGEMM bridge.
+    KLLM_CHECK_WITH_INFO(
+        (block_size_ == 32) && deepgemm_enabled_ && (k_ % 32 == 0) && (n_ % 8 == 0),
+        fmt::format("BlockwiseMatMulLayer: block size {} requires the patched DeepGEMM bridge kernel: block 32 with "
+                    "bf16 compute type (got {}), DeepGEMM enabled (SM90 with CUDA >= 12.8 and no DISABLE_DEEPGEMM), "
+                    "K % 32 == 0 (got K={}) and N % 8 == 0 (got N={})",
+                    block_size_, GetTypeString(inter_data_type_), k_, n_));
+    // Forced routing: no per-shape search, every m goes to the bridge kernel.
+    SetGemmType(BlockwiseMatMulLayer::Fp8GemmType::BridgeDeepGemm);
   }
 
   KLLM_LOG_INFO << fmt::format("Rank[{}] BlockwiseMatMulLayer Init done, n={}, k={}", rank_, n_, k_);
@@ -84,17 +93,21 @@ size_t BlockwiseMatMulLayer::GetCachedCutlassBufferSize() {
 }
 
 Status BlockwiseMatMulLayer::Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) {
-  if (gemm_type_ == BlockwiseMatMulLayer::Fp8GemmType::Triton) {
-    return Status();  // the triton path needs no per-shape kernel search
+  if (gemm_type_ == BlockwiseMatMulLayer::Fp8GemmType::BridgeDeepGemm) {
+    // Block-32 skips the profiling search; pre-build the bridge kernels instead.
+    BuildBridgeDeepGemmKernel();
+    return Status();
   }
-  if (!deepgemm_enabled_) {
-    SetGemmType(BlockwiseMatMulLayer::Fp8GemmType::Cutlass);
+  if (gemm_type_ != BlockwiseMatMulLayer::Fp8GemmType::Dynamic) {
+    // Init already fixed the routing; nothing to search.
     return Status();
   }
 
   const auto start_time = ProfileTimer::GetCurrentTimeInMs();
   const size_t kPerfIters = GetEnvAsPositiveInt("QUANT_PROFILE", 20);
   if (kPerfIters == 0) {
+    // QUANT_PROFILE=0 requests no profiling: keep the search-free backends.
+    // (blockwise_matmul_layer_test relies on SetGemmType overrides after this.)
     SetGemmType(BlockwiseMatMulLayer::Fp8GemmType::Cutlass);
     return Status();
   }
@@ -125,7 +138,7 @@ Status BlockwiseMatMulLayer::Preprocess(const LayerCreateInfo& layer_info, const
   // Strategy (validated in upstream):
   //   1. Start from m=kAlignSize_, increase step size adaptively
   //   2. For each m, measure Cutlass, DeepGemm, DeepGemmSwapAB
-  //   3. Early termination: stop when Cutlass beats both DeepGemm variants
+  //   3. Early termination: stop when Cutlass beats both DeepGEMM variants
   //   4. deepgemm_max_m_threshold = largest m where DeepGEMM is better
   //   5. swap_ab_max_m_thresholds: per-64-block threshold for SwapAB vs DeepGemm
   {
@@ -134,25 +147,15 @@ Status BlockwiseMatMulLayer::Preprocess(const LayerCreateInfo& layer_info, const
       std::vector<Tensor> input_tensors = {input_tensor, weight_};
       std::vector<Tensor> output_tensors = {output_tensor};
 
-      auto cutlass_kernel = [&]() {
-        SetGemmType(Fp8GemmType::Cutlass);
-        this->Forward(&input_tensor, &weight_, &output_tensor);
-      };
-      auto deepgemm_kernel = [&]() {
-        SetGemmType(Fp8GemmType::DeepGemm);
-        this->Forward(&input_tensor, &weight_, &output_tensor);
-      };
-      auto swap_ab_kernel = [&]() {
-        SetGemmType(Fp8GemmType::DeepGemmSwapAB);
-        this->Forward(&input_tensor, &weight_, &output_tensor);
+      auto time_one = [&](Fp8GemmType type) -> float {
+        SetGemmType(type);
+        return MeasureCudaExecutionTime([&] { this->Forward(&input_tensor, &weight_, &output_tensor); },
+                                        context_->device->GetPrimaryComputeStream().Get(), kWarmupIters, kPerfIters);
       };
 
-      float ct = MeasureCudaExecutionTime(cutlass_kernel, context_->device->GetPrimaryComputeStream().Get(),
-                                          kWarmupIters, kPerfIters);
-      float dt = MeasureCudaExecutionTime(deepgemm_kernel, context_->device->GetPrimaryComputeStream().Get(),
-                                          kWarmupIters, kPerfIters);
-      float st = MeasureCudaExecutionTime(swap_ab_kernel, context_->device->GetPrimaryComputeStream().Get(),
-                                          kWarmupIters, kPerfIters);
+      float ct = time_one(Fp8GemmType::Cutlass);
+      float dt = time_one(Fp8GemmType::DeepGemm);
+      float st = time_one(Fp8GemmType::DeepGemmSwapAB);
       return {ct, dt, st};
     };
 
@@ -196,12 +199,14 @@ Status BlockwiseMatMulLayer::Preprocess(const LayerCreateInfo& layer_info, const
       std::vector<Tensor> input_tensors = {input_tensor, weight_};
       std::vector<Tensor> output_tensors = {output_tensor};
 
-      SetGemmType(Fp8GemmType::Cutlass);
-      float ct = MeasureCudaExecutionTime([&] { this->Forward(&input_tensor, &weight_, &output_tensor); },
-                                          context_->device->GetPrimaryComputeStream().Get(), kWarmupIters, kPerfIters);
-      SetGemmType(Fp8GemmType::BridgeDeepGemm);
-      float bt = MeasureCudaExecutionTime([&] { this->Forward(&input_tensor, &weight_, &output_tensor); },
-                                          context_->device->GetPrimaryComputeStream().Get(), kWarmupIters, kPerfIters);
+      auto time_one = [&](Fp8GemmType type) -> float {
+        SetGemmType(type);
+        return MeasureCudaExecutionTime([&] { this->Forward(&input_tensor, &weight_, &output_tensor); },
+                                        context_->device->GetPrimaryComputeStream().Get(), kWarmupIters, kPerfIters);
+      };
+
+      float ct = time_one(Fp8GemmType::Cutlass);
+      float bt = time_one(Fp8GemmType::BridgeDeepGemm);
       return ct < bt ? Fp8GemmType::Cutlass : Fp8GemmType::BridgeDeepGemm;
     };
 
@@ -261,6 +266,42 @@ void BlockwiseMatMulLayer::BuildDeepGemmKernels() {
                                ProfileTimer::GetCurrentTimeInMs() - start_time);
 }
 
+void BlockwiseMatMulLayer::BuildBridgeDeepGemmKernel() {
+  if (!deepgemm_enabled_) {
+    return;
+  }
+
+  const auto start_time = ProfileTimer::GetCurrentTimeInMs();
+
+  // Build kernel
+  static std::mutex g_mtx;
+  std::lock_guard<std::mutex> guard(g_mtx);
+
+  static std::unordered_set<std::string> built_shapes;
+  if (!built_shapes.insert(fmt::format("{}_{}_{}_{}", rank_, block_size_, n_, k_)).second) {
+    return;
+  }
+
+  cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
+  // The bridge bakes N/K into the cubin ("nk" specialization) but the tile config
+  // (block_m/block_n) still varies with m: the heuristic winner only flips at
+  // m = 16, 32 (candidate set changes) and at multiples of kWgmmaBlockM_ (block
+  // count flips, see DeepGEMM heuristics/sm90.hpp). Probe one m per region; repeat
+  // configs hit the JIT cache.
+  for (size_t m : {size_t(16), size_t(32)}) {
+    if (m > max_m_) {
+      break;
+    }
+    bridge_deepgemm_wrapper_->BuildFp8BlockGemmKernel(m, n_, k_, block_size_, stream);
+  }
+  for (size_t m = kWgmmaBlockM_; m <= max_m_; m += kWgmmaBlockM_) {
+    bridge_deepgemm_wrapper_->BuildFp8BlockGemmKernel(m, n_, k_, block_size_, stream);
+  }
+
+  KLLM_LOG_INFO << fmt::format("Rank[{}] BlockwiseMatMulLayer BuildBridgeDeepGemmKernel cost time: {} ms", rank_,
+                               ProfileTimer::GetCurrentTimeInMs() - start_time);
+}
+
 void BlockwiseMatMulLayer::SetGemmType(BlockwiseMatMulLayer::Fp8GemmType gemm_type) { gemm_type_ = gemm_type; }
 
 BlockwiseMatMulLayer::Fp8GemmType BlockwiseMatMulLayer::PickGemmType(size_t m) {
@@ -278,7 +319,7 @@ BlockwiseMatMulLayer::Fp8GemmType BlockwiseMatMulLayer::PickGemmType(size_t m) {
     return Fp8GemmType::DeepGemmSwapAB;
   }
 
-  // Phase 2: large m — Cutlass vs BridgeDeepGemm (point-based from search)
+  // Phase 2: large m — point-based from search (Cutlass vs BridgeDeepGemm)
   auto it = std::lower_bound(search_cache_.phase2_keys.begin(), search_cache_.phase2_keys.end(), aligned_m);
   if (it != search_cache_.phase2_keys.end()) {
     return search_cache_.phase2_types[it - search_cache_.phase2_keys.begin()];
@@ -291,11 +332,14 @@ size_t BlockwiseMatMulLayer::GetWorkspaceSizeT() {
   size_t input_size = max_m_ * k_ * GetTypeSize(TYPE_FP8_E4M3);
   size_t scale_size = max_m_ * DivRoundUp(k_, block_size_) * GetTypeSize(TYPE_FP32);
   input_buffer_size_ = input_size + scale_size;
-  if (gemm_type_ != BlockwiseMatMulLayer::Fp8GemmType::Triton) {
+  if (block_size_ == 32) {
+    // The bridge JIT-compiles and caches its own kernels; no extra workspace
+    // beyond the quant buffers is needed.
+    workspace_size_ = input_buffer_size_;
+  } else {
     cutlass_gemm_workspace_size_ = GetCachedCutlassBufferSize<T>();
+    workspace_size_ = input_buffer_size_ + cutlass_gemm_workspace_size_;
   }
-  size_t deepgemm_workspace_size = 0;
-  workspace_size_ = input_size + scale_size + std::max(cutlass_gemm_workspace_size_, deepgemm_workspace_size);
   KLLM_LOG_DEBUG << fmt::format("Rank[{}] Request {} for BlockwiseMatMulLayer", rank_, workspace_size_);
   return workspace_size_;
 }
@@ -328,12 +372,6 @@ Status BlockwiseMatMulLayer::ForwardT(const Tensor& input, const Tensor& weight,
   void* out = output.GetPtr<void>();
 
   switch (gemm_type) {
-    case BlockwiseMatMulLayer::Fp8GemmType::Triton:
-      Singleton<TritonWrapper>::GetInstance()->InvokeW8a8BlockFp8Matmul<T>(
-          a_q, b, out, a_s, b_s, static_cast<int>(m), static_cast<int>(n_), static_cast<int>(k_),
-          static_cast<int>(cur_m), static_cast<int>(n_ / weight.weight_scales->shape[0]),
-          static_cast<int>(block_size_), compute_stream);
-      break;
     case BlockwiseMatMulLayer::Fp8GemmType::DeepGemmSwapAB:
       trtllm_deepgemm_wrapper_->GemmSwapAB(a_q, a_s, b, b_s, out, cur_m, n_, k_, compute_stream);
       break;
@@ -347,7 +385,8 @@ Status BlockwiseMatMulLayer::ForwardT(const Tensor& input, const Tensor& weight,
       break;
     }
     case BlockwiseMatMulLayer::Fp8GemmType::BridgeDeepGemm:
-      bridge_deepgemm_wrapper_->Fp8BlockGemm(a_q, a_s, b, b_s, out, cur_m, n_, k_, compute_stream);
+      bridge_deepgemm_wrapper_->Fp8BlockGemm(a_q, a_s, b, b_s, out, cur_m, n_, k_, compute_stream,
+                                             static_cast<int>(block_size_));
       break;
     default:
       KLLM_THROW(fmt::format("Invalid or unsupported gemm type: {}", static_cast<int>(gemm_type)));

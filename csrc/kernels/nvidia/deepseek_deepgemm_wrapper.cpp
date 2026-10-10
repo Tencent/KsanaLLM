@@ -358,15 +358,15 @@ void DeepSeekDeepGEMMWrapper::Tf32HcPreNormGemm(const Tensor& a_tensor, const Te
 }
 
 void DeepSeekDeepGEMMWrapper::Fp8BlockGemm(void* a_q, void* a_s, void* b, void* b_s, void* out, int m, int n, int k,
-                                           cudaStream_t stream) {
+                                           cudaStream_t stream, int block_size) {
 #if ENABLE_DEEPSEEK_DEEPGEMM
   auto original_stream = at::cuda::getCurrentCUDAStream();
   at::cuda::setCurrentCUDAStream(at::cuda::getStreamFromExternal(stream, original_stream.device_index()));
 
   KLLM_CHECK_WITH_INFO(m % 4 == 0, "M must be a multiple of 4 for TMA alignment");
 
-  const int k_groups = k / 128;
-  const int n_groups = n / 128;
+  const int k_groups = k / block_size;
+  const int n_groups = (n + block_size - 1) / block_size;
 
   const auto device = torch::Device(torch::kCUDA, original_stream.device_index());
   const auto fp8_opts = torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(device);
@@ -379,9 +379,36 @@ void DeepSeekDeepGEMMWrapper::Fp8BlockGemm(void* a_q, void* a_s, void* b, void* 
   auto sfb_tensor = torch::from_blob(b_s, {n_groups, k_groups}, {k_groups, 1}, f32_opts);
   auto d_tensor = torch::from_blob(out, {m, n}, {n, 1}, bf16_opts);
 
-  CUDA_CHECK_LAST_ERROR(deepseek::Sm90Fp8Gemm1D2D(a_tensor, sfa_tensor, b_tensor, sfb_tensor, d_tensor, m, n, k, "nk"));
+  CUDA_CHECK_LAST_ERROR(
+      deepseek::Sm90Fp8Gemm1D2D(a_tensor, sfa_tensor, b_tensor, sfb_tensor, d_tensor, m, n, k, "nk", block_size));
 
   at::cuda::setCurrentCUDAStream(original_stream);
+#else
+  KLLM_KERNEL_THROW("ENABLE_DEEPSEEK_DEEPGEMM=0, skipping DeepSeek DeepGEMM kernel.");
+#endif
+}
+
+void DeepSeekDeepGEMMWrapper::BuildFp8BlockGemmKernel(int m, int n, int k, int block_size, cudaStream_t stream) {
+#if ENABLE_DEEPSEEK_DEEPGEMM
+  const int k_groups = k / block_size;
+  const int n_groups = (n + block_size - 1) / block_size;
+
+  int device = -1;
+  cudaGetDevice(&device);
+  const auto opts = [&](torch::ScalarType dtype) {
+    return torch::TensorOptions().dtype(dtype).device(torch::Device(torch::kCUDA, device));
+  };
+  auto a_q = torch::empty({m, k}, opts(torch::kFloat8_e4m3fn));
+  auto a_s = torch::ones({m, k_groups}, opts(torch::kFloat32));
+  auto b = torch::empty({n, k}, opts(torch::kFloat8_e4m3fn));
+  auto b_s = torch::ones({n_groups, k_groups}, opts(torch::kFloat32));
+  auto out = torch::empty({m, n}, opts(torch::kBFloat16));
+
+  Fp8BlockGemm(a_q.data_ptr(), a_s.data_ptr(), b.data_ptr(), b_s.data_ptr(), out.data_ptr(), m, n, k, stream,
+               block_size);
+  // The dummies die at scope exit; wait for the launch so their memory is not
+  // recycled while the kernel still reads it.
+  cudaStreamSynchronize(stream);
 #else
   KLLM_KERNEL_THROW("ENABLE_DEEPSEEK_DEEPGEMM=0, skipping DeepSeek DeepGEMM kernel.");
 #endif

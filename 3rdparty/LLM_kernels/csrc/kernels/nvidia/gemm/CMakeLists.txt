@@ -2,7 +2,6 @@
 
 add_subdirectory(deepgemm)
 add_subdirectory(finegrained_mixed_dtype_gemm)
-add_subdirectory(w8a8_block_fp8_matmul)
 
 # Create a unified interface target that includes sub-targets
 add_library(llm_kernels_nvidia_kernel_gemm INTERFACE)

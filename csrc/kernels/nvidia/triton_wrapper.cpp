@@ -67,8 +67,6 @@ TritonWrapper::TritonWrapper() {
   kernel_key_map_["fused_batched_moe_kernel"] = {"group_n",      "group_k",       "BLOCK_SIZE_M", "BLOCK_SIZE_N",
                                                  "BLOCK_SIZE_K", "GROUP_SIZE_M",  "top_k",        "compute_type",
                                                  "use_fp8_w8a8", "use_int8_w8a16"};
-  kernel_key_map_["w8a8_block_fp8_matmul"] = {"group_n",      "group_k",      "BLOCK_SIZE_M",  "BLOCK_SIZE_N",
-                                              "BLOCK_SIZE_K", "GROUP_SIZE_M", "needs_masking", "compute_type"};
   kernel_key_map_["mhc_pre_big_fuse_kernel"] = {
       "hidden_size",         "rms_eps",         "mhc_pre_eps", "mhc_sinkhorn_eps",
       "mhc_post_mult_value", "sinkhorn_repeat", "n_splits",    "mhc_mult"};
@@ -387,55 +385,6 @@ INVOKE_FUSED_MOE_KERNEL(float);
 INVOKE_FUSED_MOE_KERNEL(half);
 INVOKE_FUSED_MOE_KERNEL(__nv_bfloat16);
 #undef INVOKE_FUSED_MOE_KERNEL
-
-template <typename T>
-void TritonWrapper::InvokeW8a8BlockFp8Matmul(void* a, void* b, void* c, void* a_scale, void* b_scale, int m, int n,
-                                             int k, int stride_as_k, int group_n, int group_k, cudaStream_t stream) {
-  // Tile config must stay in sync with the generated cubin variants
-  // (gemm/w8a8_block_fp8_matmul/w8a8_block_fp8_matmul.py).
-  const int kBlockSizeM = 64;
-  const int kBlockSizeN = 128;
-  const int kGroupSizeM = 32;
-  // One k-tile per scale group; the generated variants use BLOCK_SIZE_K == group_k.
-  const int block_size_k = group_k;
-  KLLM_CHECK_WITH_INFO(
-      group_k % block_size_k == 0 && block_size_k <= group_k,
-      fmt::format("w8a8_block_fp8_matmul: BLOCK_SIZE_K {} must divide group_k {}", block_size_k, group_k));
-
-  int stride_am = k;
-  int stride_bn = k;
-  int stride_cm = n;
-  // a_scale is column-major: scale(t, g) lives at a_scale[g * stride_as_k + t].
-  int stride_bs_n = k / group_k;
-  const bool needs_masking = (k % block_size_k) != 0;
-
-  // Param order follows the kernel signature (see w8a8_block_fp8_matmul.py), minus the five
-  // strides that are always 1 (stride_ak/bk/cn/as_m/bs_k for the contiguous / column-major
-  // layouts): triton bakes equal-to-1 ints into the cubin and drops them from the .param list
-  // (visible in the generated .ptx), so the launch must skip them too.
-  auto args = TritonArgs(&a, &b, &c, &a_scale, &b_scale, &m, &n, &k, &group_n, &group_k, &stride_am, &stride_bn,
-                         &stride_cm, &stride_as_k, &stride_bs_n);
-  std::unordered_map<std::string, std::string> map = {{"group_n", ConvertToString(group_n)},
-                                                      {"group_k", ConvertToString(group_k)},
-                                                      {"BLOCK_SIZE_M", ConvertToString(kBlockSizeM)},
-                                                      {"BLOCK_SIZE_N", ConvertToString(kBlockSizeN)},
-                                                      {"BLOCK_SIZE_K", ConvertToString(block_size_k)},
-                                                      {"GROUP_SIZE_M", ConvertToString(kGroupSizeM)},
-                                                      {"needs_masking", ConvertToString(needs_masking)},
-                                                      {"compute_type", GetComputeType<T>()}};
-  size_t grid_x = CeilDiv(static_cast<size_t>(m), static_cast<size_t>(kBlockSizeM)) *
-                  CeilDiv(static_cast<size_t>(n), static_cast<size_t>(kBlockSizeN));
-  // The AOT artifact has no grid-dependency wait/trigger protocol, keep PDL off.
-  InvokeTritonKernel("w8a8_block_fp8_matmul", args.data(), map, grid_x, 1, 1, stream, /*allow_pdl=*/false);
-}
-#define INVOKE_W8A8_BLOCK_FP8_MATMUL(T)                                                                             \
-  template void TritonWrapper::InvokeW8a8BlockFp8Matmul<T>(void* a, void* b, void* c, void* a_scale, void* b_scale, \
-                                                           int m, int n, int k, int stride_as_k, int group_n,       \
-                                                           int group_k, cudaStream_t stream)
-INVOKE_W8A8_BLOCK_FP8_MATMUL(float);
-INVOKE_W8A8_BLOCK_FP8_MATMUL(half);
-INVOKE_W8A8_BLOCK_FP8_MATMUL(__nv_bfloat16);
-#undef INVOKE_W8A8_BLOCK_FP8_MATMUL
 
 template <typename T>
 void TritonWrapper::InvokeFusedMoeGptqAwqKernel(
