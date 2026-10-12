@@ -49,6 +49,7 @@ class LayerTest : public testing::Test {
     model_config.layernorm_eps = 1e-6;
     runtime_config.max_batch_size = 128;
     runtime_config.max_seq_len = 1024;
+    runtime_config.max_step_token_num = 4096;
     model_config.rotary_embedding = 128;
     model_config.max_position_embeddings = 2048;
     model_config.rope_theta = 10000.0f;
