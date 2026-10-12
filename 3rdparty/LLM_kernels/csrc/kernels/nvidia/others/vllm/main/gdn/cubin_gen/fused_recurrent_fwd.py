@@ -33,7 +33,7 @@ from common import dump_kernel, set_global_seed  # noqa: E402
 
 import triton  # noqa: E402
 
-from gdn.dtype_contract import resolve  # noqa: E402
+from gdn.dtype_contract import STATE_DTYPE_TOKEN, resolve  # noqa: E402
 
 from gdn.ops.fused_recurrent import (  # noqa: E402
     fused_recurrent_gated_delta_rule_fwd_kernel as _wrapped,
@@ -98,12 +98,14 @@ def main() -> int:
     g = torch.randn((T, HV), dtype=g_dtype, device=device)
     beta = torch.randn((T, HV), dtype=beta_dtype, device=device)
 
-    # Flat state pool [state_versions*num_slots, HV, V, K] fp32. 行距是运行时 ABI
-    # （C++ 按 RecRowStride 传入），池形状不影响产物。step-major rows:
+    # Flat state pool [state_versions*num_slots, HV, V, K]（池恒 bf16）。行距是运行时
+    # ABI（C++ 按 RecRowStride 传入），池形状不影响产物。step-major rows:
     # slotX/stepS = S*num_slots + slotX. slot 0 = null.
     num_slots = 3
     state_versions = 2
-    initial_state = torch.zeros((state_versions * num_slots, HV, V, K), dtype=torch.float32, device=device)
+    initial_state = torch.zeros((state_versions * num_slots, HV, V, K),
+                                dtype=resolve("fused_recurrent_fwd", "h0", dtype),
+                                device=device)
     # per-seq [step0_row, ..., step_mtp_row] = [slot, num_slots+slot, ...]。
     # 列数 = args.SISQ（烘焙 stride_indices_seq），行值仅作占位。
     ssm_state_indices = torch.arange(
@@ -152,6 +154,7 @@ def main() -> int:
         f"_UIS_1_INP_1_IBH_0_L2N_0_VAR_1_CB_1_SPEC_1_KDA_0"
         f"_W_{args.num_warps}_S_{args.num_stages}"
         f"_compute_type_{args.compute_type}"
+        f"_SSM_{STATE_DTYPE_TOKEN}"
     )
 
     os.makedirs(args.output_dir, exist_ok=True)

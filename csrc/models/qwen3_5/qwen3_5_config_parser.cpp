@@ -22,9 +22,9 @@
 namespace ksana_llm {
 
 Status Qwen35ConfigParser::ParseModelConfig(const nlohmann::json &config_json,
-                                             const ParallelismBasicConfig &parallel_basic_config,
-                                             const std::string &model_dir,
-                                             std::shared_ptr<BaseModelConfig> &model_config) {
+                                            const ParallelismBasicConfig &parallel_basic_config,
+                                            const std::string &model_dir,
+                                            std::shared_ptr<BaseModelConfig> &model_config) {
   std::shared_ptr<Qwen35Config> qwen3_5_config = CreateConfig();
   model_config = qwen3_5_config;
 
@@ -108,7 +108,7 @@ Status Qwen35ConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   qwen3_5_config->linear_key_head_dim = config_json.value("linear_key_head_dim", 128u);
   qwen3_5_config->linear_value_head_dim = config_json.value("linear_value_head_dim", 128u);
   qwen3_5_config->linear_conv_kernel_dim = config_json.value("linear_conv_kernel_dim", 4u);
-  qwen3_5_config->mamba_ssm_dtype = config_json.value("mamba_ssm_dtype", std::string{"float32"});
+  // GDN rec state 池固定为 bf16，checkpoint 的 mamba_ssm_dtype 不参与运行时配置。
 
   qwen3_5_config->num_nextn_predict_layers = config_json.value("mtp_num_hidden_layers", 0u);
 
@@ -120,7 +120,6 @@ Status Qwen35ConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   gdn.head_k_dim = static_cast<int>(qwen3_5_config->linear_key_head_dim);
   gdn.head_v_dim = static_cast<int>(qwen3_5_config->linear_value_head_dim);
   gdn.conv_kernel_dim = static_cast<int>(qwen3_5_config->linear_conv_kernel_dim);
-  gdn.ssm_dtype = qwen3_5_config->mamba_ssm_dtype;
   gdn.full_attention_interval = config_json.value("full_attention_interval", 4);
   gdn.partial_rotary_factor = qwen3_5_config->partial_rotary_factor;
   gdn.attn_output_gate = qwen3_5_config->attn_output_gate;
@@ -180,10 +179,10 @@ Status Qwen35ConfigParser::ParseModelConfig(const nlohmann::json &config_json,
 
   KLLM_LOG_INFO << fmt::format(
       "Qwen35 config parsed: layers={}, hidden={}, deltanet_qk_h={} v_h={} hd={}, "
-      "rope_theta={}, partial_rotary={:.3f}, attn_output_gate={}, mamba_state_dtype={}",
+      "rope_theta={}, partial_rotary={:.3f}, attn_output_gate={}, rec_state_dtype=bf16",
       qwen3_5_config->num_layer, qwen3_5_config->hidden_units, qwen3_5_config->linear_num_key_heads,
       qwen3_5_config->linear_num_value_heads, qwen3_5_config->linear_key_head_dim, qwen3_5_config->rope_theta,
-      qwen3_5_config->partial_rotary_factor, qwen3_5_config->attn_output_gate, qwen3_5_config->mamba_ssm_dtype);
+      qwen3_5_config->partial_rotary_factor, qwen3_5_config->attn_output_gate);
 
   return Status();
 }

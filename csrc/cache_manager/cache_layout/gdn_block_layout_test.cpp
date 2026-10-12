@@ -18,8 +18,8 @@ using namespace ksana_llm;
 namespace {
 
 // 固定小几何便于手算（attn_tp=1）：nk=2, nv=2, K=2, V=2, KW=4。
-// conv_dim = 2*2*2 + 2*2 = 12；CSL=3；conv_slot=12*3*2=72；rec_slot=2*2*2*4=32；
-// layer_stride=104；L=2 → slot_stride=208；N=4 → S=5 → total=5*208=1040。
+// conv_dim = 2*2*2 + 2*2 = 12；CSL=3；conv_slot=12*3*2=72；rec_slot=2*2*2*2=16（bf16）；
+// layer_stride=88；L=2 → slot_stride=176；N=4 → S=5 → total=5*176=880。
 // 几何经 Qwen35Config::gdn_config 持有并绑到 BaseModelConfig::gdn（与 parser 同构）。
 std::shared_ptr<BaseModelConfig> MakeLayoutConfig(int num_layer = 2, int mtp_nextn = 0) {
   auto cfg = std::make_shared<Qwen35Config>();
@@ -80,12 +80,12 @@ TEST_F(GdnBlockLayoutTest, GeometryMatchesHandCalc) {
   EXPECT_EQ(pool.ConvStateLen(), 3);
   EXPECT_EQ(pool.GetNumSlots(), 5u);  // N + 1
   EXPECT_EQ(pool.ConvSlotBytes(), 72u);
-  EXPECT_EQ(pool.RecSlotBytes(), 32u);
-  EXPECT_EQ(pool.PerLayerStride(), 104u);
-  EXPECT_EQ(pool.SlotStride(), 208u);          // L * layer_stride
-  EXPECT_EQ(pool.ConvSlotStride(), 208u);      // versions==1: conv 行距 = slot_stride
-  EXPECT_EQ(pool.RecRowStride(), 208u);
-  EXPECT_EQ(pool.TotalBytes(), 5u * 208u);     // S * slot_stride
+  EXPECT_EQ(pool.RecSlotBytes(), 16u);
+  EXPECT_EQ(pool.PerLayerStride(), 88u);
+  EXPECT_EQ(pool.SlotStride(), 176u);      // L * layer_stride
+  EXPECT_EQ(pool.ConvSlotStride(), 176u);  // versions==1: conv 行距 = slot_stride
+  EXPECT_EQ(pool.RecRowStride(), 176u);
+  EXPECT_EQ(pool.TotalBytes(), 5u * 176u);  // S * slot_stride
 }
 
 // slot 容量随 max_batch 缩放（max_pp=1 时 N = max_batch）。
@@ -94,7 +94,7 @@ TEST_F(GdnBlockLayoutTest, SlotsScaleWithBatch) {
     GdnBlockLayout pool;
     pool.Initialize(*MakeLayoutConfig(), MakeLayoutPipeline(), MakeLayoutRuntime(max_batch));
     EXPECT_EQ(pool.GetNumSlots(), max_batch + 1) << "max_batch=" << max_batch;
-    EXPECT_EQ(pool.TotalBytes(), (max_batch + 1) * 208u) << "max_batch=" << max_batch;
+    EXPECT_EQ(pool.TotalBytes(), (max_batch + 1) * 176u) << "max_batch=" << max_batch;
   }
 }
 
@@ -105,8 +105,8 @@ TEST_F(GdnBlockLayoutTest, LayerOffsetsMatchHandCalc) {
   pool.Initialize(*MakeLayoutConfig(), MakeLayoutPipeline(), MakeLayoutRuntime(4));
   // conv 区在 layer 区开头；rec 区紧跟 conv 区（versions==1）。
   for (int l = 0; l < 2; ++l) {
-    EXPECT_EQ(pool.ConvLayerOffset(l), static_cast<size_t>(l) * 104u);
-    EXPECT_EQ(pool.RecLayerOffset(l), static_cast<size_t>(l) * 104u + 72u);
+    EXPECT_EQ(pool.ConvLayerOffset(l), static_cast<size_t>(l) * 88u);
+    EXPECT_EQ(pool.RecLayerOffset(l), static_cast<size_t>(l) * 88u + 72u);
   }
   // 越界显式报错。
   EXPECT_ANY_THROW(pool.ConvLayerOffset(2));
@@ -120,11 +120,10 @@ TEST_F(GdnBlockLayoutTest, GetKvCacheLayerOffsetsLocalIndex) {
   pool.Initialize(*MakeLayoutConfig(), MakeLayoutPipeline(), MakeLayoutRuntime(4));
   // versions==1：conv 区在 layer 开头、rec 紧跟（各 1 slot 行）。
   for (int l = 0; l < 2; ++l) {
-    EXPECT_EQ(pool.GetKvCacheLayerOffsets(l, "conv").k_offset, static_cast<size_t>(l) * 104u);
-    EXPECT_EQ(pool.GetKvCacheLayerOffsets(l, "recurrent").k_offset, static_cast<size_t>(l) * 104u + 72u);
+    EXPECT_EQ(pool.GetKvCacheLayerOffsets(l, "conv").k_offset, static_cast<size_t>(l) * 88u);
+    EXPECT_EQ(pool.GetKvCacheLayerOffsets(l, "recurrent").k_offset, static_cast<size_t>(l) * 88u + 72u);
     // K/V 共用同一 offset（GDN 单 state，KDA 同款）。
-    EXPECT_EQ(pool.GetKvCacheLayerOffsets(l, "conv").k_offset,
-              pool.GetKvCacheLayerOffsets(l, "conv").v_offset);
+    EXPECT_EQ(pool.GetKvCacheLayerOffsets(l, "conv").k_offset, pool.GetKvCacheLayerOffsets(l, "conv").v_offset);
   }
   EXPECT_EQ(pool.GetActiveKvCacheTypes(), (std::vector<std::string>{"conv", "recurrent"}));
 }
@@ -145,8 +144,8 @@ TEST_F(GdnBlockLayoutTest, GetKvCacheLayerOffsetsFullAttnLayerThrows) {
 TEST_F(GdnBlockLayoutTest, GetKvCacheLayerOffsetsThrowsOnInvalid) {
   GdnBlockLayout pool;
   pool.Initialize(*MakeLayoutConfig(), MakeLayoutPipeline(), MakeLayoutRuntime(4));
-  EXPECT_ANY_THROW(pool.GetKvCacheLayerOffsets(2, "conv"));   // 超出 LA 窗口
-  EXPECT_ANY_THROW(pool.GetKvCacheLayerOffsets(-1, "conv"));  // 负索引
+  EXPECT_ANY_THROW(pool.GetKvCacheLayerOffsets(2, "conv"));       // 超出 LA 窗口
+  EXPECT_ANY_THROW(pool.GetKvCacheLayerOffsets(-1, "conv"));      // 负索引
   EXPECT_ANY_THROW(pool.GetKvCacheLayerOffsets(0, "attention"));  // 非法 type
 }
 
@@ -161,8 +160,8 @@ TEST_F(GdnBlockLayoutTest, GetKvCacheLayerOffsetsPpWindow) {
   EXPECT_EQ(pool.GdnLayerIndexOf(3), 1);
   // local 直命中（KDA 同款；旧实现误减 lower 会越界）。
   EXPECT_EQ(pool.GetKvCacheLayerOffsets(0, "conv").k_offset, 0u);
-  EXPECT_EQ(pool.GetKvCacheLayerOffsets(1, "conv").k_offset, 104u);
-  EXPECT_EQ(pool.GetKvCacheLayerOffsets(1, "recurrent").k_offset, 176u);
+  EXPECT_EQ(pool.GetKvCacheLayerOffsets(1, "conv").k_offset, 88u);
+  EXPECT_EQ(pool.GetKvCacheLayerOffsets(1, "recurrent").k_offset, 160u);  // 88 + conv 72
 }
 
 TEST_F(GdnBlockLayoutTest, GdnLayerIndexOfHybridWindow) {
@@ -182,15 +181,15 @@ TEST_F(GdnBlockLayoutTest, GdnLayerIndexOfHybridWindow) {
 // --- MTP（versions>1）几何 ---------------------------------------------------
 
 TEST_F(GdnBlockLayoutTest, MtpGeometryMatchesHandCalc) {
-  // mtp=1 → versions=2, CSL'=4；conv'=12*4*2=96；layer_stride=5*(96+2*32)=800；
-  // slot_stride=L*800=1600（= TotalBytes：MTP 全池）。
+  // mtp=1 → versions=2, CSL'=4；conv'=12*4*2=96；layer_stride=5*(96+2*16)=640；
+  // slot_stride=L*640=1280（= TotalBytes：MTP 全池）。
   GdnBlockLayout pool;
   pool.Initialize(*MakeLayoutConfig(), MakeLayoutPipeline(), MakeLayoutRuntime(4, /*mtp=*/1));
   EXPECT_EQ(pool.StateVersionNum(), 2);
   EXPECT_EQ(pool.ConvStateLen(), 4);
-  EXPECT_EQ(pool.PerLayerStride(), 800u);
-  EXPECT_EQ(pool.SlotStride(), 1600u);
-  EXPECT_EQ(pool.TotalBytes(), 1600u);  // MTP：slot_stride 即全池
+  EXPECT_EQ(pool.PerLayerStride(), 640u);
+  EXPECT_EQ(pool.SlotStride(), 1280u);
+  EXPECT_EQ(pool.TotalBytes(), 1280u);  // MTP：slot_stride 即全池
   // rec 区在 conv 区（全部 S 行）之后。
   EXPECT_EQ(pool.ConvLayerOffset(0), 0u);
   EXPECT_EQ(pool.RecLayerOffset(0), 5u * 96u);

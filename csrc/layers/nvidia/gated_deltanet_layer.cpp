@@ -8,17 +8,17 @@
 
 #include <algorithm>
 #include <cmath>
-#include <numeric>
 #include <cstdint>
 #include <cstdlib>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
 
+#include "cache_manager/cache_layout/gdn_block_layout.h"
 #include "csrc/kernels/nvidia/expand/expand.h"
 #include "device/nvidia/cuda_utils.h"
-#include "cache_manager/cache_layout/gdn_block_layout.h"
 #include "kernels/nvidia/gdn_kernel_wrapper.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
@@ -88,7 +88,6 @@ Status GatedDeltaNetLayer::Init(const std::vector<std::any>& parameters, const R
 
   // Init 期缓存 layout 派生的几何（layer 不再持 layout）。
   gdn_layer_idx_ = params.gdn_layer_idx;
-  num_gdn_layers_ = params.num_gdn_layers;
   num_slots_ = params.num_slots;
   layer_stride_ = params.layer_stride;
   conv_slot_bytes_ = params.conv_slot_bytes;
@@ -104,8 +103,8 @@ Status GatedDeltaNetLayer::Init(const std::vector<std::any>& parameters, const R
   KLLM_LOG_DEBUG << fmt::format(
       "GatedDeltaNetLayer layer_idx={}: H={} HV={} K={} V={} KW={} BT={} hs={} "
       "key_dim={} value_dim={} conv_dim={} max_step_tokens={}",
-      layer_idx_, num_key_heads_, num_value_heads_, head_k_, head_v_, conv_kernel_size_, chunk_size_,
-      hidden_size_, key_dim_, value_dim_, conv_dim_, max_step_token_num_);
+      layer_idx_, num_key_heads_, num_value_heads_, head_k_, head_v_, conv_kernel_size_, chunk_size_, hidden_size_,
+      key_dim_, value_dim_, conv_dim_, max_step_token_num_);
   return Status();
 }
 
@@ -155,7 +154,6 @@ Status GatedDeltaNetLayer::ForwardDecode(const GdnDecodeInputs& inputs, Tensor* 
   return ForwardTDecode(inputs, output->GetPtr<bfloat16>());
 }
 
-
 Status GatedDeltaNetLayer::ForwardT(const GdnPrefillInputs& inputs, bfloat16* gated_o) {
   cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
   KLLM_LOG_DEBUG << "GDN ForwardT layer_idx=" << layer_idx_ << " num_tokens=" << inputs.num_tokens;
@@ -179,15 +177,14 @@ Status GatedDeltaNetLayer::ForwardT(const GdnPrefillInputs& inputs, bfloat16* ga
   // Lay out scratch buffers inside the externally-provided workspace
   // （布局由 gdn_kernel_wrapper 解析，与 GetWorkspaceSize 同源）。
   uint8_t* ws = workspace_buffer_->GetPtr<uint8_t>();
-  const GdnWorkspaceLayout plan =
-      BuildGdnWorkspaceLayout(ws, Dims(), static_cast<size_t>(num_tokens), kGdnElemSize,
-                              static_cast<size_t>(std::max(max_batch_size_, 1)));
+  const GdnWorkspaceLayout plan = BuildGdnWorkspaceLayout(ws, Dims(), static_cast<size_t>(num_tokens), kGdnElemSize,
+                                                          static_cast<size_t>(std::max(max_batch_size_, 1)));
 
   // 投影输出（module 的 GEMM 结果）作为 kernel 输入。
   bfloat16* mixed_qkv = reinterpret_cast<bfloat16*>(common.mixed_qkv->GetPtr<void>());
   bfloat16* z = reinterpret_cast<bfloat16*>(common.z->GetPtr<void>());
   bfloat16* ba = reinterpret_cast<bfloat16*>(common.ba->GetPtr<void>());
-  bfloat16* b = ba;                  // vstack(b,a): b at offset 0
+  bfloat16* b = ba;                     // vstack(b,a): b at offset 0
   bfloat16* a = ba + num_value_heads_;  // a at offset HV
   bfloat16* q_tmp = plan.q_tmp;
   bfloat16* k_tmp = plan.k_tmp;
@@ -212,7 +209,7 @@ Status GatedDeltaNetLayer::ForwardT(const GdnPrefillInputs& inputs, bfloat16* ga
   int32_t* cu_seqlens = const_cast<int32_t*>(inputs.cu_seqlens);
   int32_t* chunk_offsets = const_cast<int32_t*>(inputs.chunk_offsets);  // chunk_h final_state 链消费
   int32_t* chunk_indices = const_cast<int32_t*>(inputs.chunk_indices);
-  int64_t* h0_offsets = const_cast<int64_t*>(inputs.h0_offsets);        // chunk_h 直写池行的行偏移
+  int64_t* h0_offsets = const_cast<int64_t*>(inputs.h0_offsets);  // chunk_h 直写池行的行偏移
   uint8_t* conv_has_initial = const_cast<uint8_t*>(inputs.conv_has_initial);
   int32_t* conv_cache_indices = const_cast<int32_t*>(inputs.conv_cache_indices);
 
@@ -222,8 +219,8 @@ Status GatedDeltaNetLayer::ForwardT(const GdnPrefillInputs& inputs, bfloat16* ga
   uint8_t* pool_base = static_cast<uint8_t*>(common.state_base);
   const size_t layer_base = static_cast<size_t>(gdn_layer_idx_) * static_cast<size_t>(layer_stride_);
   void* conv_pool_ptr = pool_base + layer_base;
-  float* rec_state = reinterpret_cast<float*>(pool_base + layer_base +
-                                              ConvRegionOffset(state_versions_, num_slots_, conv_slot_bytes_));
+  // 池基址（元素类型 bf16，仅 kernel 侧关心）。
+  void* rec_state = pool_base + layer_base + ConvRegionOffset(state_versions_, num_slots_, conv_slot_bytes_);
 
   // 输入投影（mixed_qkv/z/ba）由 module 完成，此处直接消费。
 
@@ -266,7 +263,6 @@ Status GatedDeltaNetLayer::ForwardT(const GdnPrefillInputs& inputs, bfloat16* ga
     InvokeGdnFusedConvC1Boundary(cp, dims, stream);
   }
 
-
   // No GQA expansion: fused_post_conv wrote q/k at num_heads stride into
   // q_tmp/k_tmp. The chunk kernels read them directly with Hg=num_heads
   // (native group indexing i_h//(HV/Hg)), bit-identical to repeat_interleave.
@@ -294,8 +290,8 @@ Status GatedDeltaNetLayer::ForwardT(const GdnPrefillInputs& inputs, bfloat16* ga
     chk.v = v;
     chk.w = w;
     chk.u = u;
-    chk.v_new = v;        // SAVE=1: v_new 写回 v 供 chunk_o 消费
-    chk.h = h;            // h_old 快照（o 不用，仅满足 kernel 契约）
+    chk.v_new = v;  // SAVE=1: v_new 写回 v 供 chunk_o 消费
+    chk.h = h;      // h_old 快照（o 不用，仅满足 kernel 契约）
     chk.h0 = rec_state;
     chk.ht = rec_state;
     chk.h0_offsets = h0_offsets;
@@ -332,7 +328,6 @@ Status GatedDeltaNetLayer::ForwardT(const GdnPrefillInputs& inputs, bfloat16* ga
     // chunk_o: combine q/k/v/h/g into the per-token output o_delta.
     InvokeGdnChunkO(chk, dims, stream);
   }
-
 
   // RMSNormGated — RMSNorm(o_delta) * SiLU(z)。输出写到调用方传入的 gated_o。
   {
@@ -372,15 +367,15 @@ Status GatedDeltaNetLayer::ForwardTDecode(const GdnDecodeInputs& inputs, bfloat1
 
   // Reuse prefill workspace layout — decode only touches the first few sub-buffers.
   uint8_t* ws = workspace_buffer_->GetPtr<uint8_t>();
-  const GdnWorkspaceLayout plan = BuildGdnWorkspaceLayout(
-      ws, Dims(), static_cast<size_t>(max_step_token_num_), kGdnElemSize,
-      static_cast<size_t>(std::max(max_batch_size_, 1)));
+  const GdnWorkspaceLayout plan =
+      BuildGdnWorkspaceLayout(ws, Dims(), static_cast<size_t>(max_step_token_num_), kGdnElemSize,
+                              static_cast<size_t>(std::max(max_batch_size_, 1)));
 
   // 投影输出（module 的 GEMM 结果）作为 kernel 输入。
   bfloat16* mixed_qkv = reinterpret_cast<bfloat16*>(common.mixed_qkv->GetPtr<void>());
   bfloat16* z = reinterpret_cast<bfloat16*>(common.z->GetPtr<void>());
   bfloat16* ba = reinterpret_cast<bfloat16*>(common.ba->GetPtr<void>());
-  bfloat16* b = ba;                  // vstack(b,a): b at offset 0
+  bfloat16* b = ba;                     // vstack(b,a): b at offset 0
   bfloat16* a = ba + num_value_heads_;  // a at offset HV
   // Spec path reuses the prefill fused_post_conv buffers (q/k at num_heads
   // stride, v/g/beta at num_val_heads stride) before the recurrent fwd kernel.
@@ -397,8 +392,7 @@ Status GatedDeltaNetLayer::ForwardTDecode(const GdnDecodeInputs& inputs, bfloat1
   uint8_t* pool_base = static_cast<uint8_t*>(common.state_base);
   const size_t layer_base = static_cast<size_t>(gdn_layer_idx_) * static_cast<size_t>(layer_stride_);
   void* conv_state_ptr = pool_base + layer_base;
-  float* rec_state_fp32 = reinterpret_cast<float*>(pool_base + layer_base +
-                                                   ConvRegionOffset(state_versions_, num_slots_, conv_slot_bytes_));
+  void* rec_state = pool_base + layer_base + ConvRegionOffset(state_versions_, num_slots_, conv_slot_bytes_);
 
   // Single-step causal conv1d update (FLA Triton). conv_state bf16 pool
   // [num_slots, conv_dim, state_len] bf16; slot 0 is NULL and slot_indices
@@ -406,9 +400,9 @@ Status GatedDeltaNetLayer::ForwardTDecode(const GdnDecodeInputs& inputs, bfloat1
   if (conv_state_ptr != nullptr) {
     const GdnKernelDims dims = Dims();
     GdnConvUpdateParams cup;
-    cup.x = mixed_qkv;                                    // in == out (in-place)
+    cup.x = mixed_qkv;  // in == out (in-place)
     cup.w = conv1d_weight_.GetPtr<void>();
-    cup.state = conv_state_ptr;                           // bf16 pool base
+    cup.state = conv_state_ptr;                            // bf16 pool base
     cup.indices = inputs.slot_indices->GetPtr<int32_t>();  // allocator slot indices
     cup.o = mixed_qkv;
     cup.slot_stride_elems = dims.conv_slot_stride_elems;
@@ -416,15 +410,15 @@ Status GatedDeltaNetLayer::ForwardTDecode(const GdnDecodeInputs& inputs, bfloat1
     if (state_versions_ > 1) {
       // Spec conv (SPEC1/VL1): varlen (1+mtp)-token decode, num_accepted selects
       // the conv-state step (state_len = SL = KW-1 + mtp)。
-      cup.num_accepted = inputs.num_accepted->GetPtr<int32_t>();       // num_accepted per req
+      cup.num_accepted = inputs.num_accepted->GetPtr<int32_t>();               // num_accepted per req
       cup.query_start_loc = inputs.decode_query_start_loc->GetPtr<int32_t>();  // [nd+1]
       cup.batch = nd;
       cup.spec = true;
       // 调试日志：num_tokens = nd + draft 数（draft token 计入 decode）；
       // SL/SISQ 与 cubin 名一致证明几何匹配（MTP-N 参数化生效）。
       KLLM_LOG_DEBUG << fmt::format(
-          "GDN spec decode: layer={} num_tokens={} nd={} SL={} SISQ={} conv_row_stride_elems={}",
-          gdn_layer_idx_, num_tokens, nd, dims.conv_state_len, dims.state_versions, dims.conv_slot_stride_elems);
+          "GDN spec decode: layer={} num_tokens={} nd={} SL={} SISQ={} conv_row_stride_elems={}", gdn_layer_idx_,
+          num_tokens, nd, dims.conv_state_len, dims.state_versions, dims.conv_slot_stride_elems);
     } else {
       // --- Non-spec path: SPEC0/VL0 single-token conv (legacy) ---
       cup.batch = num_tokens;  // == 1
@@ -448,7 +442,7 @@ Status GatedDeltaNetLayer::ForwardTDecode(const GdnDecodeInputs& inputs, bfloat1
   // load-into-register before store, single token - no race). o=gated_o feeds
   // RMSNormGated directly. PTX 10 params (9 ptr + f32 scale); keys below are
   // constexpr baked into the cubin. grid=(NV, B*HV, 1), block=(32,1,1), shm=64.
-  if (rec_state_fp32 != nullptr) {
+  if (rec_state != nullptr) {
     const GdnKernelDims dims = Dims();
     if (state_versions_ > 1) {
       // Spec recurrent (fused_recurrent_fwd): varlen + num_accepted + 2D state
@@ -473,7 +467,7 @@ Status GatedDeltaNetLayer::ForwardTDecode(const GdnDecodeInputs& inputs, bfloat1
 
       // Step 2: fused_recurrent_fwd — varlen + num_accepted + 2D state indices.
       // q/k = q_tmp/k_tmp [T, H, K]; v/g/beta = v/g/beta [T, HV]; o = gated_o;
-      // h0/ht = rec pool (INPLACE, stride = RecRowStride fp32 elems).
+      // h0/ht = rec pool (INPLACE, stride = RecRowStride bf16 elems).
       // cu_seqlens = decode_query_start_loc; state_indices = rec_state_indices;
       // num_accepted = num_accepted。
       GdnFusedRecurrentFwdParams fr;
@@ -483,15 +477,15 @@ Status GatedDeltaNetLayer::ForwardTDecode(const GdnDecodeInputs& inputs, bfloat1
       fr.g = g;
       fr.beta = beta;
       fr.o = gated_o_out;
-      fr.h0 = rec_state_fp32;
-      fr.ht = rec_state_fp32;
+      fr.h0 = rec_state;
+      fr.ht = rec_state;
       fr.cu_seqlens = inputs.decode_query_start_loc->GetPtr<int32_t>();
       fr.state_indices = inputs.rec_state_indices->GetPtr<int32_t>();
       fr.num_accepted = inputs.num_accepted->GetPtr<int32_t>();
       fr.scale = scale;
       fr.num_seqs = nd;
       fr.num_tokens = num_tokens;
-      // rec 行距（fp32 元素数）为运行时 ABI（init/final 相同；MTP 下 =
+      // rec 行距（bf16 元素数）为运行时 ABI（init/final 相同；MTP 下 =
       // rec_slot_bytes，行 flat 索引 = step*num_slots + slot）。
       fr.rec_row_stride = dims.rec_row_stride_elems;
       InvokeGdnFusedRecurrentFwd(fr, dims, stream);
@@ -505,12 +499,12 @@ Status GatedDeltaNetLayer::ForwardTDecode(const GdnDecodeInputs& inputs, bfloat1
       pd.a_log = A_log_.GetPtr<void>();
       pd.dt_bias = dt_bias_.GetPtr<void>();
       pd.o = gated_o_out;
-      pd.h0 = rec_state_fp32;
-      pd.ht = rec_state_fp32;
+      pd.h0 = rec_state;
+      pd.ht = rec_state;
       pd.state_indices = inputs.slot_indices->GetPtr<int32_t>();  // allocator slot indices (same as conv1d_update)
       pd.scale = scale;
       pd.num_tokens = num_tokens;
-      pd.slot_stride = dims.rec_row_stride_elems;  // fp32 元素（init/final 相同）
+      pd.slot_stride = dims.rec_row_stride_elems;  // bf16 元素（init/final 相同）
       InvokeGdnPackedDecode(pd, dims, stream);
     }
   }

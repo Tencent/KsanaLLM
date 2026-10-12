@@ -16,7 +16,7 @@
 namespace ksana_llm {
 
 void Qwen35FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, SharedAttentionMeta& shared_meta,
-                                             size_t dp_total_prefix_len) {
+                                            size_t dp_total_prefix_len) {
   // 标准 flash 构建（FA 层 meta：rotary / kv-cache / block_table）。
   StandardFlashAttentionMetaBuilder::Build(meta, shared_meta, dp_total_prefix_len);
 
@@ -59,17 +59,22 @@ int32_t LookupSwaMemId(const ForwardRequest& req, size_t fa_block) {
 }
 
 // 快照任务表填充（flash/paged 两个 builder 共用）。恢复：首个 forward 且 skip>0（prefix cache 命中首轮）。
-// 发布：位置 ≡ 0 mod 64 才发布，目标槽 = pos/64-1 绑定的快照槽；非 MTP/prefill 只物化末态一行
+// 发布：只在 FA 块末发布，目标槽 = pos/block_token_num-1 绑定的快照槽；GDN 算子分块仍为 64。
+// 非 MTP/prefill 只物化末态一行
 // （位置 = end_state_pos、源行 0），MTP decode 物化 T=1+mtp 行（行 j 位置 = skip+1+j、源行 j）。
 // content-fixed 章由 prefix_cache_manager 按提交长度盖（见 UpdateRequestTokens）。
 void FillGdnSnapshotTasks(Qwen35SharedAttentionMeta& shared, const ForwardRequest& req, int32_t slot,
-                          size_t end_state_pos, int mtp_decode_rows, bool publish_enabled) {
+                          size_t block_token_num, size_t end_state_pos, int mtp_decode_rows, bool publish_enabled) {
   if (shared.snapshot_layout == nullptr) return;
+  KLLM_CHECK_WITH_INFO(block_token_num > 0, "GDN snapshot requires a positive FA block_token_num.");
   if (req.swa_block_base_addr != nullptr) shared.swa_snapshot_base = req.swa_block_base_addr;
   const size_t skip = req.GetSkipTokenNum();
   // 首个 forward 询问一次即消费；先取再看 skip，避免短路漏掉这一次。
   if (shared.slot_resource->TakeFirstForward(req.req_id) && skip > 0) {
-    const int32_t mem = LookupSwaMemId(req, skip / kGdnChunkSize - 1);
+    KLLM_CHECK_WITH_INFO(
+        skip % block_token_num == 0,
+        fmt::format("GDN prefix cache hit length {} must align with block_token_num {}.", skip, block_token_num));
+    const int32_t mem = LookupSwaMemId(req, skip / block_token_num - 1);
     if (mem >= 0 && slot > 0) {
       shared.snapshot_restore_tasks.push_back({slot, mem, /*src_row=*/0});
     }
@@ -79,16 +84,16 @@ void FillGdnSnapshotTasks(Qwen35SharedAttentionMeta& shared, const ForwardReques
   if (mtp_decode_rows > 0) {
     for (int j = 0; j < mtp_decode_rows; ++j) {
       const size_t pos = skip + 1 + static_cast<size_t>(j);
-      if (pos % kGdnChunkSize != 0) continue;
-      const int32_t mem = LookupSwaMemId(req, pos / kGdnChunkSize - 1);
+      if (pos % block_token_num != 0) continue;
+      const int32_t mem = LookupSwaMemId(req, pos / block_token_num - 1);
       if (mem >= 0 && slot > 0) {
         shared.snapshot_publish_tasks.push_back({slot, mem, /*src_row=*/j});
       }
     }
     return;
   }
-  if (end_state_pos > 0 && end_state_pos % kGdnChunkSize == 0) {
-    const int32_t mem = LookupSwaMemId(req, end_state_pos / kGdnChunkSize - 1);
+  if (end_state_pos > 0 && end_state_pos % block_token_num == 0) {
+    const int32_t mem = LookupSwaMemId(req, end_state_pos / block_token_num - 1);
     if (mem >= 0 && slot > 0) {
       shared.snapshot_publish_tasks.push_back({slot, mem, /*src_row=*/0});
     }
@@ -97,7 +102,7 @@ void FillGdnSnapshotTasks(Qwen35SharedAttentionMeta& shared, const ForwardReques
 }  // namespace
 
 void Qwen35FlashAttentionMetaBuilder::PrepareGdnPrefillMeta(Qwen35FlashAttentionMeta& meta,
-                                                             Qwen35SharedAttentionMeta& shared) {
+                                                            Qwen35SharedAttentionMeta& shared) {
   GdnBlockLayout* block_layout = shared.block_layout;
   KLLM_CHECK_WITH_INFO(shared.state_buffer.GetPtr<void>() != nullptr,
                        "Qwen35SharedAttentionMeta::state_buffer not allocated (meta InitGdnStatePool).");
@@ -115,10 +120,10 @@ void Qwen35FlashAttentionMetaBuilder::PrepareGdnPrefillMeta(Qwen35FlashAttention
     meta.host_slots.push_back(slot);
     host_needs_clear.push_back(skip > 0 ? 0 : 1);
     // 快照任务表：prefill 只物化末态一行（判定见 FillGdnSnapshotTasks）。
-    FillGdnSnapshotTasks(shared, *req, slot, /*end_state_pos=*/skip + req->GetInputIdsLength(), /*mtp_decode_rows=*/0,
+    FillGdnSnapshotTasks(shared, *req, slot, config_.runtime_config.attn_backend_config.block_token_num,
+                         /*end_state_pos=*/skip + req->GetInputIdsLength(), /*mtp_decode_rows=*/0,
                          /*publish_enabled=*/config_.runtime_config.linear_attn_snapshot_enabled);
-    meta.host_cu_seqlens.push_back(meta.host_cu_seqlens.back() +
-                                   static_cast<int32_t>(req->GetInputIdsLength()));
+    meta.host_cu_seqlens.push_back(meta.host_cu_seqlens.back() + static_cast<int32_t>(req->GetInputIdsLength()));
     ++meta.prefill_request_count;
   }
   meta.prefill_token_count = meta.host_cu_seqlens.back();
@@ -126,12 +131,12 @@ void Qwen35FlashAttentionMetaBuilder::PrepareGdnPrefillMeta(Qwen35FlashAttention
   shared.prefill_request_count = meta.prefill_request_count;
 
   if (std::max<size_t>(meta.host_slots.size(), 1) > shared.slot_capacity) {
-    KLLM_THROW(fmt::format("GDN prefill request count {} exceeds slot_indices capacity {}.",
-                           meta.host_slots.size(), shared.slot_capacity));
+    KLLM_THROW(fmt::format("GDN prefill request count {} exceeds slot_indices capacity {}.", meta.host_slots.size(),
+                           shared.slot_capacity));
   }
   if (meta.host_cu_seqlens.size() > shared.cu_seqlens_capacity) {
-    KLLM_THROW(fmt::format("GDN cu_seqlens size {} exceeds capacity {}.",
-                           meta.host_cu_seqlens.size(), shared.cu_seqlens_capacity));
+    KLLM_THROW(fmt::format("GDN cu_seqlens size {} exceeds capacity {}.", meta.host_cu_seqlens.size(),
+                           shared.cu_seqlens_capacity));
   }
 
   // block_id 越池（> N，物理可用 block 数）会越界读，直接报错而非静默跳过。
@@ -140,8 +145,7 @@ void Qwen35FlashAttentionMetaBuilder::PrepareGdnPrefillMeta(Qwen35FlashAttention
   for (size_t i = 0; i < meta.host_slots.size(); ++i) {
     KLLM_CHECK_WITH_INFO(
         meta.host_slots[i] <= block_capacity,
-        fmt::format("GDN state slot {} exceeds block layout capacity {}.", meta.host_slots[i],
-                    block_capacity));
+        fmt::format("GDN state slot {} exceeds block layout capacity {}.", meta.host_slots[i], block_capacity));
   }
   if (meta.host_slots.empty()) meta.host_slots.push_back(0);
   if (meta.host_cu_seqlens.size() == 1) meta.host_cu_seqlens.push_back(0);
@@ -149,8 +153,7 @@ void Qwen35FlashAttentionMetaBuilder::PrepareGdnPrefillMeta(Qwen35FlashAttention
   if (meta.prefill_request_count > 0) {
     KLLM_CHECK_WITH_INFO(meta.host_slots.size() >= static_cast<size_t>(meta.prefill_request_count),
                          "GDN host_slots too short for prefill metadata.");
-    meta.prefill_host_slots.assign(meta.host_slots.begin(),
-                                   meta.host_slots.begin() + meta.prefill_request_count);
+    meta.prefill_host_slots.assign(meta.host_slots.begin(), meta.host_slots.begin() + meta.prefill_request_count);
   }
 
   // 续传 = prefill 且 cached > 0（块已具备 H@cached，从断点继续）。
@@ -168,8 +171,8 @@ void Qwen35FlashAttentionMetaBuilder::PrepareGdnPrefillMeta(Qwen35FlashAttention
   }
 
   auto stream = config_.context->device->GetPrimaryComputeStream();
-  MemcpyAsync(shared.slot_indices_buf.GetPtr<void>(), meta.host_slots.data(),
-              meta.host_slots.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, stream);
+  MemcpyAsync(shared.slot_indices_buf.GetPtr<void>(), meta.host_slots.data(), meta.host_slots.size() * sizeof(int32_t),
+              MEMCPY_HOST_TO_DEVICE, stream);
   MemcpyAsync(shared.cu_seqlens_buf.GetPtr<void>(), meta.host_cu_seqlens.data(),
               meta.host_cu_seqlens.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, stream);
   for (size_t i = 0; i < meta.host_slots.size() && i < host_needs_clear.size(); ++i) {
@@ -185,7 +188,7 @@ void Qwen35FlashAttentionMetaBuilder::PrepareGdnPrefillMeta(Qwen35FlashAttention
 
 #ifdef ENABLE_CUDA
 void Qwen35FlashAttentionMetaBuilder::PreparePrefillKernelMeta(Qwen35FlashAttentionMeta& meta,
-                                                                Qwen35SharedAttentionMeta& shared) {
+                                                               Qwen35SharedAttentionMeta& shared) {
   GdnBlockLayout* block_layout = shared.block_layout;
   const int num_seqs = meta.prefill_request_count;
   const int num_tokens = meta.prefill_token_count;
@@ -203,8 +206,8 @@ void Qwen35FlashAttentionMetaBuilder::PreparePrefillKernelMeta(Qwen35FlashAttent
   if (!meta_hit) {
     const int chunk_size = kGdnChunkSize;
     cache.cu_seqlens_dev.realloc_i32(num_seqs + 1);
-    MemcpyAsync(cache.cu_seqlens_dev.p, cu_seqlens_host.data(), (num_seqs + 1) * sizeof(int32_t),
-                MEMCPY_HOST_TO_DEVICE, stream);
+    MemcpyAsync(cache.cu_seqlens_dev.p, cu_seqlens_host.data(), (num_seqs + 1) * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                stream);
 
     std::vector<int32_t> chunk_offsets_host = {0};
     std::vector<int32_t> chunk_indices_host;
@@ -243,7 +246,7 @@ void Qwen35FlashAttentionMetaBuilder::PreparePrefillKernelMeta(Qwen35FlashAttent
     // positive = seq has prior state (read + write)，negative = fresh seq whose
     // final state must still land in the pool row (write only)，0 = slot<=0 has
     // no pool row (skip both)。
-    const size_t rec_row_stride_elems = block_layout->RecRowStride() / sizeof(float);
+    const size_t rec_row_stride_elems = block_layout->RecRowStrideElems();
     std::vector<int64_t> h0_offsets_host(static_cast<size_t>(num_seqs), 0);
     for (int s = 0; s < num_seqs; ++s) {
       if (slots_host[s] > 0) {
@@ -252,8 +255,8 @@ void Qwen35FlashAttentionMetaBuilder::PreparePrefillKernelMeta(Qwen35FlashAttent
       }
     }
     cache.h0_offsets_dev.realloc_i64(num_seqs);
-    MemcpyAsync(cache.h0_offsets_dev.p, h0_offsets_host.data(), num_seqs * sizeof(int64_t),
-                MEMCPY_HOST_TO_DEVICE, stream);
+    MemcpyAsync(cache.h0_offsets_dev.p, h0_offsets_host.data(), num_seqs * sizeof(int64_t), MEMCPY_HOST_TO_DEVICE,
+                stream);
 
     cache.valid = true;
     cache.num_tokens = num_tokens;
@@ -288,7 +291,7 @@ void Qwen35PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, SharedAtte
 }
 
 void Qwen35PagedAttentionMetaBuilder::PrepareGdnDecodeMeta(PagedAttentionMeta& meta,
-                                                            Qwen35SharedAttentionMeta& shared) {
+                                                           Qwen35SharedAttentionMeta& shared) {
   GdnBlockLayout* block_layout = shared.block_layout;
   KLLM_CHECK_WITH_INFO(shared.state_buffer.GetPtr<void>() != nullptr,
                        "Qwen35SharedAttentionMeta::state_buffer not allocated (meta InitGdnStatePool).");
@@ -307,24 +310,23 @@ void Qwen35PagedAttentionMetaBuilder::PrepareGdnDecodeMeta(PagedAttentionMeta& m
     slots_host.push_back(slot);
     // 快照任务表：decode 段逐 token 物化版本行（判定见 FillGdnSnapshotTasks）。
     const int versions = block_layout->StateVersionNum();
-    FillGdnSnapshotTasks(shared, *req, slot,
-                         /*end_state_pos=*/static_cast<size_t>(std::max(req->kv_cached_token_num, 0)) +
-                             req->GetInputIdsLength(),
-                         /*mtp_decode_rows=*/versions > 1 ? static_cast<int>(req->GetInputIdsLength()) : 0,
-                         /*publish_enabled=*/config_.runtime_config.linear_attn_snapshot_enabled);
+    FillGdnSnapshotTasks(
+        shared, *req, slot, config_.runtime_config.attn_backend_config.block_token_num,
+        /*end_state_pos=*/static_cast<size_t>(std::max(req->kv_cached_token_num, 0)) + req->GetInputIdsLength(),
+        /*mtp_decode_rows=*/versions > 1 ? static_cast<int>(req->GetInputIdsLength()) : 0,
+        /*publish_enabled=*/config_.runtime_config.linear_attn_snapshot_enabled);
     ++shared.decode_request_count;
   }
 
   if (static_cast<size_t>(np + shared.decode_request_count) > shared.slot_capacity) {
-    KLLM_THROW(fmt::format("GDN request count {} exceeds slot_indices capacity {}.",
-                           np + shared.decode_request_count, shared.slot_capacity));
+    KLLM_THROW(fmt::format("GDN request count {} exceeds slot_indices capacity {}.", np + shared.decode_request_count,
+                           shared.slot_capacity));
   }
   // block_id 越池/封顶校验，与 prefill 侧同口径（量纲 = layout 的 N）。
   const int64_t block_capacity = static_cast<int64_t>(block_layout->GetNumSlots()) - 1;
   for (const int32_t slot : slots_host) {
-    KLLM_CHECK_WITH_INFO(
-        slot <= block_capacity,
-        fmt::format("GDN state slot {} exceeds block layout capacity {}.", slot, block_capacity));
+    KLLM_CHECK_WITH_INFO(slot <= block_capacity,
+                         fmt::format("GDN state slot {} exceeds block layout capacity {}.", slot, block_capacity));
   }
   if (!slots_host.empty()) {
     MemcpyAsync(shared.slot_indices_buf.GetPtr<int32_t>() + np + d0, slots_host.data(),

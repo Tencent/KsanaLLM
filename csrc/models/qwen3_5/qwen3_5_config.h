@@ -41,8 +41,6 @@ struct Qwen35Config : public QwenConfig {
   uint32_t linear_key_head_dim = 128;
   uint32_t linear_value_head_dim = 128;
   uint32_t linear_conv_kernel_dim = 4;
-  // 循环 SSM state 的 dtype：Qwen3.6 强制 FP32（即使激活是 BF16/FP16）。
-  std::string mamba_ssm_dtype{"float32"};
 
   // num_nextn_predict_layers (MTP 头层数, HF 键名 mtp_num_hidden_layers) 继承自
   // BaseModelConfig；dense loader 将 mtp.layers.0.* 重映射为 model.layers.{num_layer}.*。

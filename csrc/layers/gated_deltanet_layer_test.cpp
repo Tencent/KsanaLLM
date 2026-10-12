@@ -6,8 +6,8 @@
 #include <filesystem>
 #include <vector>
 
-#include "layers/gated_deltanet_layer.h"
 #include "cache_manager/cache_layout/gdn_block_layout.h"
+#include "layers/gated_deltanet_layer.h"
 #include "layers/layer_test_base.h"
 #include "models/qwen3_5/qwen3_5_config.h"
 
@@ -68,7 +68,7 @@ void InitGdnLayerTestEnv(const std::shared_ptr<Context>& context, RuntimeConfig&
 
   env.conv_slot_bytes = static_cast<size_t>(kGdnTestConvDim) * kGdnTestSL * sizeof(uint16_t);
   env.rec_slot_bytes = static_cast<size_t>(kGdnTestNumValHeads) * static_cast<size_t>(kGdnTestHeadV) *
-                       static_cast<size_t>(kGdnTestHeadK) * sizeof(float);
+                       static_cast<size_t>(kGdnTestHeadK) * sizeof(uint16_t);
 
   GdnAttentionLayerParameters init_params;
   init_params.layer_idx = 0;
@@ -83,7 +83,6 @@ void InitGdnLayerTestEnv(const std::shared_ptr<Context>& context, RuntimeConfig&
   init_params.A_log = a_log;
   init_params.dt_bias = dt_bias;
   init_params.norm_weight = norm_w;
-  init_params.num_gdn_layers = 1;
   init_params.gdn_layer_idx = 0;
   init_params.num_slots = 5;  // N=4 + NULL
   init_params.conv_state_len = static_cast<int>(kGdnTestSL);
@@ -92,7 +91,7 @@ void InitGdnLayerTestEnv(const std::shared_ptr<Context>& context, RuntimeConfig&
   init_params.layer_stride = static_cast<int>(env.conv_slot_bytes + env.rec_slot_bytes);
   init_params.conv_slot_bytes = static_cast<int>(env.conv_slot_bytes);
   init_params.conv_slot_stride_elems = init_params.layer_stride / 2;  // 非 MTP: conv 行距 = slot_stride(bf16)
-  init_params.rec_row_stride_elems = init_params.layer_stride / 4;    // 非 MTP: rec 行距 = slot_stride(fp32)
+  init_params.rec_row_stride_elems = init_params.layer_stride / 2;    // 非 MTP: rec 行距 = slot_stride(bf16)
 
   std::vector<std::any> init_any{init_params};
   ASSERT_TRUE(env.layer.Init(init_any, runtime_config, context, 0).OK());

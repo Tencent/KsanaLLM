@@ -213,6 +213,13 @@ void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, 
 
   buffers_shape_map["prefix_residual_buffer"] = {
       (base_cfg->attn_res && base_cfg->attn_res->attn_res_block_size > 0) ? max_token_num * base_cfg->hidden_units : 0};
+
+  // attn_output_gate 的 gate_proj 输出，跨层共享一份。不适用时给 0，保证 buffer 始终存在。
+  const size_t attn_gate_dim =
+      (base_cfg->use_linear_attn && base_cfg->gdn != nullptr && base_cfg->gdn->attn_output_gate)
+          ? head_num_per_tp * size_per_head
+          : 0;
+  buffers_shape_map["attn_gate_buffer"] = {max_token_num, attn_gate_dim};
 }
 
 void ForwardingBuffers::Init(std::shared_ptr<Context> context, const int rank, const RuntimeConfig& runtime_config,
@@ -248,6 +255,9 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, const int rank, c
   prefix_residual_buffer =
       buffer_mgr->CreateBufferTensor("prefix_residual_buffer", buffers_shape_map["prefix_residual_buffer"], weight_type,
                                      MemoryLocation::LOCATION_DEVICE, stream);
+
+  attn_gate_buffer = buffer_mgr->CreateBufferTensor("attn_gate_buffer", buffers_shape_map["attn_gate_buffer"],
+                                                    weight_type, MemoryLocation::LOCATION_DEVICE, stream);
 
   StreamSynchronize(*stream);
 }

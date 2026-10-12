@@ -392,12 +392,11 @@ struct KimiK3VisionConfig {
 // linear-attention family (Qwen3.5/3.6 hybrid, future K3). Parsed from HF
 // config.json; consumers read BaseModelConfig::gdn directly.
 struct GdnConfig {
-  int num_key_heads = 16;             // linear_num_key_heads
-  int num_value_heads = 48;           // linear_num_value_heads
-  int head_k_dim = 128;               // linear_key_head_dim
-  int head_v_dim = 128;               // linear_value_head_dim
-  int conv_kernel_dim = 4;            // linear_conv_kernel_dim
-  std::string ssm_dtype = "float32";  // mamba_ssm_dtype
+  int num_key_heads = 16;    // linear_num_key_heads
+  int num_value_heads = 48;  // linear_num_value_heads
+  int head_k_dim = 128;      // linear_key_head_dim
+  int head_v_dim = 128;      // linear_value_head_dim
+  int conv_kernel_dim = 4;   // linear_conv_kernel_dim
   int full_attention_interval = 4;
   float partial_rotary_factor = 0.25f;
   bool attn_output_gate = true;

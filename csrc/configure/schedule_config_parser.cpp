@@ -191,8 +191,8 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
   // DeepSeek-V4.1 only: decoder SWA bounded replay. Registered as a yaml field
   // (not an environment variable) so the optimization stays discoverable and can be
   // turned off per deployment.
-  runtime_config_.enable_decoder_swa_bounded_replay = yaml_reader.GetScalar<bool>(
-      yaml_reader.GetRootNode(), "setting.global.enable_decoder_swa_bounded_replay", false);
+  runtime_config_.enable_decoder_swa_bounded_replay =
+      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_decoder_swa_bounded_replay", false);
   if (runtime_config_.enable_decoder_swa_bounded_replay) {
     // The late-layer tail consumes the compressed KV / index state produced by the
     // KV source layers, which only DeepSeek-V4.1 has.
@@ -377,7 +377,7 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
   // yaml-cpp's const operator[] creates an InvalidNode for a missing key.
   YAML::Node max_pp_batch_num_node;
   if (batch_scheduler_node.IsMap()) {
-    for (const auto& kv : batch_scheduler_node) {
+    for (const auto &kv : batch_scheduler_node) {
       if (kv.first.IsScalar() && kv.first.as<std::string>() == "max_pp_batch_num") {
         max_pp_batch_num_node = kv.second;
         break;
@@ -554,7 +554,8 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
       KLLM_LOG_INFO << "Automatically activate Flash MLA for MLA models, setting block_token_num to 64 for flash_mla";
     }
   }
-  // linear-attn：block_token_num 必须 = 快照边界 64（FA 块满即发布一个快照）。
+  // linear-attn：默认 FA 块大小为 64，快照随最终 FA 块边界发布。若 blocked multi-token
+  // forwarding 生效，FA2 paged 路径要求 %256==0，在开关定稿后校正（见下方 Raise block_token_num）。
   if (model_config.use_linear_attn) {
     block_manager_config_.device_allocator_config.block_token_num = 64;
     KLLM_LOG_INFO << "Automatically set block_token_num to 64 for linear-attn (FA block = state snapshot block)";
@@ -702,6 +703,20 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
                   << batch_scheduler_config_.mtp_step_num
                   << ", eagle3_step_num=" << batch_scheduler_config_.eagle3_step_num << ").";
   }
+
+  // linear-attn + blocked multi-token forwarding：FA2 paged 路径要求 block_token_num %256==0。
+  // 该开关可能被上面的 MLA / MTP 分支自动置位，故只在此（定稿后）校正一次，并同步各派生副本。
+  constexpr size_t kFa2PagedBlockTokenAlignment = 256;
+  if (model_config.use_linear_attn && runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv &&
+      block_manager_config_.device_allocator_config.block_token_num % kFa2PagedBlockTokenAlignment != 0) {
+    block_manager_config_.device_allocator_config.block_token_num = kFa2PagedBlockTokenAlignment;
+    block_manager_config_.host_allocator_config.block_token_num = kFa2PagedBlockTokenAlignment;
+    cache_manager_config_.block_token_num = kFa2PagedBlockTokenAlignment;
+    runtime_config_.attn_backend_config.block_token_num = kFa2PagedBlockTokenAlignment;
+    KLLM_LOG_INFO << "Raise block_token_num to " << kFa2PagedBlockTokenAlignment
+                  << " for linear-attn: FA2 paged requires %" << kFa2PagedBlockTokenAlignment << "==0";
+  }
+
   runtime_config_.attn_backend_config.kv_cache_dtype_str = yaml_reader.GetScalar<std::string>(
       yaml_reader.GetRootNode(), "setting.quantization_config.kv_cache.dtype", "auto");
 

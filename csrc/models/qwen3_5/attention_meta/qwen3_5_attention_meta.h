@@ -62,7 +62,7 @@ struct GdnPrefillMetaCache {
   GdnPrefillMetaDevBuf conv_has_initial_dev;
   GdnPrefillMetaDevBuf conv_cache_indices_dev;
   // per-seq recurrent-state pool row offsets for chunk_h（int64 elems；
-  // slot * RecRowStride / sizeof(float)，符号区分读写，0 = 无池行）。全层一致。
+  // slot * RecRowStride / sizeof(uint16_t)，符号区分读写，0 = 无池行）。全层一致。
   GdnPrefillMetaDevBuf h0_offsets_dev;
 #endif
 };
@@ -70,10 +70,10 @@ struct GdnPrefillMetaCache {
 // Qwen3.5/3.6 GDN 共享 meta：StandardSharedAttentionMeta + GDN 运行时缓冲
 // （slot 索引 / cu_seqlens / spec-decode），全层共用，builder 每 forward 填充。
 struct Qwen35SharedAttentionMeta : public StandardSharedAttentionMeta {
-  Tensor slot_indices_buf;            // DEVICE INT32 [max_batch_size]
-  Tensor cu_seqlens_buf;              // DEVICE INT32 [max_batch_size + 1]
-  Tensor num_accepted_buf;            // spec（mtp > 0）[max_batch_size]
-  Tensor rec_state_indices_buf;       // spec [max_batch_size, 1+mtp]
+  Tensor slot_indices_buf;       // DEVICE INT32 [max_batch_size]
+  Tensor cu_seqlens_buf;         // DEVICE INT32 [max_batch_size + 1]
+  Tensor num_accepted_buf;       // spec（mtp > 0）[max_batch_size]
+  Tensor rec_state_indices_buf;  // spec [max_batch_size, 1+mtp]
   // 快照搬运任务表 [max_batch_size, 3] = {working_slot, swa_mem_id, src_row}，GDN 层每步 H2D。
   Tensor snapshot_tasks_buf;
   Tensor decode_query_start_loc_buf;  // spec [max_batch_size + 1]
@@ -89,7 +89,7 @@ struct Qwen35SharedAttentionMeta : public StandardSharedAttentionMeta {
   struct GdnSnapshotTask {
     int32_t working_slot;  // working 槽（>0，NULL 哨兵跳过）
     int32_t swa_mem_id;    // 快照池 mem block id（>=0）
-    int32_t src_row = 0;   // MTP：working 源版本行（行位置 skip+1+j ≡ 0 mod 64；非 MTP 恒 0）
+    int32_t src_row = 0;   // MTP：FA 块末对应的 working 源版本行（非 MTP 恒 0）
   };
   std::vector<GdnSnapshotTask> snapshot_restore_tasks;  // forward 开头：快照 → working
   std::vector<GdnSnapshotTask> snapshot_publish_tasks;  // forward 末尾：working → 快照
@@ -117,8 +117,9 @@ struct Qwen35SharedAttentionMeta : public StandardSharedAttentionMeta {
   void Init(const RuntimeConfig& runtime_config, int mtp_step_num);
   // GDN 几何/池初始化（KimiK3 SharedAttentionMeta::Init 同款：几何从
   // block_cache_layout 的 "mamba-state" 注册布局取，state 池在此分配）。
+  // allocate_state_buffer=false 供 build-ahead 的 secondary 槽：它只要几何，池由 primary 槽共享。
   void InitGdnStatePool(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config,
-                        std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+                        std::shared_ptr<BaseModelCacheLayout> block_cache_layout, bool allocate_state_buffer = true);
 };
 
 // Qwen3.5 GDN per-forward 元数据：host prefill slot/cu_seqlens + prefill
@@ -157,8 +158,8 @@ struct Qwen35FlashAttentionMeta : public FlashAttentionMeta {
 // 列语义依据：decode causal_conv1d 从 num_accepted-1 起读 KW-1 列，prefill boundary 的
 // prior tap 同样读列 [0..KW-2]（列 0 = 最旧）；首轮整行覆盖 ⇒ 其余版本行/尾列不必拷。
 inline void InvokeGdnSnapshotTasks(Qwen35SharedAttentionMeta& shared,
-                                   const std::vector<Qwen35SharedAttentionMeta::GdnSnapshotTask>& tasks,
-                                   bool restore, Stream& stream) {
+                                   const std::vector<Qwen35SharedAttentionMeta::GdnSnapshotTask>& tasks, bool restore,
+                                   Stream& stream) {
   if (tasks.empty() || shared.snapshot_layout == nullptr || shared.swa_snapshot_base == nullptr) return;
   const GdnBlockLayout* work = shared.block_layout;
   GdnBlockLayout* snap = shared.snapshot_layout;  // 非 const：GetBlockCacheSize() 非 const

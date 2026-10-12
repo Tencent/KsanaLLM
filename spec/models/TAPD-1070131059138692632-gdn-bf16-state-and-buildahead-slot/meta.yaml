@@ -1,0 +1,84 @@
+skill_version: "0.4.1"
+status: reviewing
+complexity: L
+work_type: feature
+subdomain: models
+cross_subdomains: [cache_manager]
+
+source:
+  type: tapd
+  id: "1070131059138692632"
+  url: "https://tapd.woa.com/tapd_fe/70131059/story/detail/1070131059138692632"
+  workspace_id: "70131059"
+  fetch_status: n/a
+  upload_status: n/a
+
+tapd_sync:
+  last_synced: 2026-09-29T04:32:31Z
+  action: null          # 需求单由用户在 TAPD 侧创建，非脚本创建
+  entry_type: stories
+  entry_id: "1070131059138692632"
+  workspace_id: "70131059"
+  fields: []
+  artifact: null
+  skipped: user   # 脚本侧未执行（无 TAPD MCP 凭证）；用户已手工建单并在 MR 上关联
+
+execution_env:
+  coding:
+    agent: "claude-code"
+    last_active: 2026-09-29T03:07:12Z
+  container:
+    agent: "claude-code (同机容器, 本机 8xH20)"
+    last_run: 2026-09-29T02:28:00Z
+
+models:
+  review: opus
+
+handoff:
+  pending: false
+  manifest: 2-handoff-manifest.json
+  produced_at: 2026-09-29T03:07:12Z
+  produced_by_commit: 1f5bcac5b180c1ae029e134360b4bb17c2194617
+  consumed_at: 2026-09-29T03:07:12Z
+  consumed_by_commit: 1f5bcac5b180c1ae029e134360b4bb17c2194617
+  sha_note: "上面两个 sha 是 spec 落盘时的历史版本；其后进行了 squash 和追加修复。当前实现以本分支最终提交为准。"
+
+verify_attempts: 1
+max_retries: 3
+
+artifacts:
+  clarification:      {produced_at: "2026-09-29T03:07:12Z", stale: false, revision: 1, produced_by_env: coding}
+  context-snapshot:   {produced_at: "2026-09-29T03:07:12Z", stale: false, revision: 1, produced_by_env: coding, updated_by_stages: [clarify, design]}
+  change-plan:        {produced_at: "2026-09-29T03:07:12Z", stale: false, revision: 1, produced_by_env: coding}
+  coding-snapshot:    {produced_at: "2026-09-29T03:07:12Z", stale: false, revision: 1, produced_by_env: coding}
+  reviews:
+    - produced_at: "2026-09-29T11:15:00+08:00"
+      stale: true
+      revision: 1
+      filename: 4-reviews/20260929-1115-go_only.md
+      mode: go_only
+      model: opus
+      findings: {p0: 0, p1: 0, p2: 2}
+      spec_drift: {minor: 2, major: 0}
+      spec_check_result: FAIL   # L1 PASS / L1' 1 error（change-plan §E 未映射 §G T04，纯文档映射缺失）/ L2 PASS
+      spec_check_result_after_fix: PASS
+      fix_resolved: [FIX-1, FIX-3, FIX-4, FIX-5]
+      fix_open: ["FIX-2 部分：C++ 侧 6 处 {\"SSM\",\"bf16\"} 字面量未收敛（刻意留作后续，收敛会引入新的公共头依赖）"]
+
+knowledge_base_feedback:
+  status: not_started
+  proposal_count: 0
+  applied_at: null
+
+status_history:
+  - {status: draft, at: "2026-09-29T03:07:12Z", by: /ai-clarify, env: coding, reason: "回溯补齐（代码已先于本流程完成）。需求源=会话口述（无 TAPD）。work_type=feature（用户确认）：主体为 GDN rec state 池 bf16 化 + attn_gate_buffer 跨层共享；build-ahead 双槽越界/死锁修复作为附带 bugfix 写入 §B。子域=models（关键词命中 models 的 model/layer/forward/算子），cross=[scheduler, cache_manager]。complexity=L（跨 3 子域、改动含 state 池布局 + 调度器接口）。"}
+  - {status: designing, at: "2026-09-29T03:07:12Z", by: /ai-design, env: coding, reason: "落 1-change-plan.md：按 §B 改动点 4 组（bf16 / 双槽 meta / gate buffer / block_token_num 校正）给代码定位与调用链影响。"}
+  - {status: developing, at: "2026-09-29T03:07:12Z", by: /ai-go, env: coding, reason: "代码改动已在 rebase 后的 1f5bcac5 上完成（34 文件 +246/−153）；落 2-coding-snapshot.md + 2-handoff-manifest.json。"}
+  - {status: pending_verification, at: "2026-09-29T03:07:12Z", by: /ai-go, env: coding, reason: "交接包落盘。"}
+  - {status: verifying, at: "2026-09-29T03:07:12Z", by: /ai-verify, env: container, reason: "本机容器侧完成 compile（.so 重建，除已知 curl 测试外零错误）+ unit（7 个受影响测试全过）+ integration（220 bench 双模型四指标全落区间，PC on 口径）。落 3-verify-report.md。"}
+  - {status: reviewing, at: "2026-09-29T03:20:00Z", by: "/ai-review --mode=go_only", env: coding, reason: "opus 独立评审：P0=0 / P1=0 / P2=2，spec 偏离 minor=2 / major=0；spec check L1 PASS / L1' FAIL（1 error = change-plan §E 未映射 §G T04）/ L2 PASS。5 条待修全部在同一 review_mode 内回写 resolved（3 条 spec 侧就地修订 + 2 条代码侧修复）。评审另指出一处口径问题已据实更正：『改动前 3 个 launch 测试是坏的』实指本会话工作区的中间态，父提交 SSM 命中数为 0、不存在该既有缺陷，已在 2-coding-snapshot.md 与 3-verify-report.md 更正。"}
+
+skipped_phases: []
+paused_from: null
+blocked_reason: null
+blocked_at: null

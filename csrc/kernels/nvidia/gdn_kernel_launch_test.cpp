@@ -106,8 +106,8 @@ struct PrefillBuffers {
   DeviceBuffer a_mat;           // [NT, HV, 64, 64] fp32 (KKT A)
   DeviceBuffer a_inv;           // [NT, HV, 64, 64] bf16 (solve_tril result)
   DeviceBuffer h;               // [NT, HV, V, K] bf16 (chunk states; model dtype per vendored contract)
-  DeviceBuffer h0;              // [N, HV, V, K] fp32 (initial state)
-  DeviceBuffer ht;              // [N, HV, V, K] fp32 (final state)
+  DeviceBuffer h0;              // [N, HV, V, K] bf16 (initial state)
+  DeviceBuffer ht;              // [N, HV, V, K] bf16 (final state)
   DeviceBuffer o_delta;         // [L, HV, V] bf16 (chunk_o output)
   DeviceBuffer z;               // [L*HV, V] fp32 (gate, row-major [M, N]; layer_norm_fwd_kernel reads full rows)
   DeviceBuffer rstd;            // [L, HV] fp32
@@ -136,8 +136,8 @@ struct PrefillBuffers {
         a_mat(static_cast<size_t>(kNumChunks) * kNumValueHeads * 64 * 64 * kFp32Bytes),
         a_inv(static_cast<size_t>(kNumChunks) * kNumValueHeads * 64 * 64 * kBf16Bytes),
         h(static_cast<size_t>(kNumChunks) * kNumValueHeads * kHeadV * kHeadK * kBf16Bytes),
-        h0(static_cast<size_t>(kNumSeqs) * kNumValueHeads * kHeadV * kHeadK * kFp32Bytes),
-        ht(static_cast<size_t>(kNumSeqs) * kNumValueHeads * kHeadV * kHeadK * kFp32Bytes),
+        h0(static_cast<size_t>(kNumSeqs) * kNumValueHeads * kHeadV * kHeadK * kBf16Bytes),
+        ht(static_cast<size_t>(kNumSeqs) * kNumValueHeads * kHeadV * kHeadK * kBf16Bytes),
         o_delta(static_cast<size_t>(kNumTokens) * kNumValueHeads * kHeadV * kBf16Bytes),
         z(static_cast<size_t>(kNumTokens) * kNumValueHeads * kHeadV * kFp32Bytes),
         rstd(static_cast<size_t>(kNumTokens) * kNumValueHeads * kFp32Bytes),
@@ -150,7 +150,7 @@ struct DecodeBuffers {
   DeviceBuffer conv_w;        // conv1d weight [D, KW] bf16
   DeviceBuffer state;         // conv state pool [slots, D, state_len] bf16
   DeviceBuffer slot_indices;  // [1] int32 (live slot = 1)
-  DeviceBuffer rec_state;     // recurrent state pool [slots, HV, V, K] fp32
+  DeviceBuffer rec_state;     // recurrent state pool [slots, HV, V, K] bf16
   DeviceBuffer a;             // [1, HV] fp32
   DeviceBuffer b;             // [1, HV] fp32
   DeviceBuffer a_log;         // [HV] fp32
@@ -165,8 +165,8 @@ struct DecodeBuffers {
         conv_w(static_cast<size_t>(kConvDim) * kConvKernelWidth * kBf16Bytes),
         state(static_cast<size_t>(kNumSlots) * kConvDim * kStateLen * kBf16Bytes),
         slot_indices(1 * kInt32Bytes),
-        // rec pool [slots, HV, V, K] fp32; 2*kNumSlots rows (MTP1 headroom).
-        rec_state(static_cast<size_t>(2 * kNumSlots) * kNumValueHeads * kHeadV * kHeadK * kFp32Bytes),
+        // rec pool [slots, HV, V, K] bf16; 2*kNumSlots rows (MTP1 headroom).
+        rec_state(static_cast<size_t>(2 * kNumSlots) * kNumValueHeads * kHeadV * kHeadK * kBf16Bytes),
         a(static_cast<size_t>(kNumValueHeads) * kFp32Bytes),
         b(static_cast<size_t>(kNumValueHeads) * kFp32Bytes),
         a_log(static_cast<size_t>(kNumValueHeads) * kFp32Bytes),
@@ -261,7 +261,7 @@ class GdnKernelLaunchTest : public testing::Test {
     DeviceBuffer cu(2 * kInt32Bytes);
     DeviceBuffer ssm_indices(static_cast<size_t>(1 + mtp) * (1 + mtp) * kInt32Bytes);  // [1, 1+mtp]
     DeviceBuffer num_accepted(1 * kInt32Bytes);
-    DeviceBuffer rec_pool(static_cast<size_t>(1 + mtp) * kNumSlots * kNumValueHeads * kHeadV * kHeadK * kFp32Bytes);
+    DeviceBuffer rec_pool(static_cast<size_t>(1 + mtp) * kNumSlots * kNumValueHeads * kHeadV * kHeadK * kBf16Bytes);
 
     std::vector<int32_t> cu_host = {0, static_cast<int32_t>(num_tokens)};
     std::vector<int32_t> indices_host(1 + mtp);
@@ -285,9 +285,9 @@ class GdnKernelLaunchTest : public testing::Test {
     void* num_acc_ptr = num_accepted.data();
     float scale_val = 1.0f / std::sqrt(static_cast<float>(kHeadK));
     int64_t num_seqs = 1;
-    int32_t rec_row_stride = static_cast<int32_t>(kNumValueHeads) * kHeadV * kHeadK;  // fp32 elems
-    void* fwd_args[18] = {&q_ptr,    &k_ptr,      &v_ptr,          &g_ptr,         &beta_ptr,    &o_ptr,
-                          &h0_ptr,   &ht_ptr,     &cu_ptr,         &ssm_ptr,       &num_acc_ptr, &scale_val,
+    int32_t rec_row_stride = static_cast<int32_t>(kNumValueHeads) * kHeadV * kHeadK;  // bf16 elems
+    void* fwd_args[18] = {&q_ptr,    &k_ptr,      &v_ptr,          &g_ptr,          &beta_ptr,     &o_ptr,
+                          &h0_ptr,   &ht_ptr,     &cu_ptr,         &ssm_ptr,        &num_acc_ptr,  &scale_val,
                           &num_seqs, &num_tokens, &rec_row_stride, &rec_row_stride, &kScratchZero, &kScratchZero};
 
     std::unordered_map<std::string, std::string> fwd_map = {{"H", std::to_string(kNumKeyHeads)},
@@ -308,7 +308,8 @@ class GdnKernelLaunchTest : public testing::Test {
                                                             {"KDA", "0"},
                                                             {"W", "1"},
                                                             {"S", "3"},
-                                                            {"compute_type", "BF16"}};
+                                                            {"compute_type", "BF16"},
+                                                            {"SSM", "bf16"}};  // 池恒 bf16（同 STATE_DTYPE_TOKEN）
 
     const size_t fwd_nv = (static_cast<size_t>(kHeadV) + 31) / 32;
     ExpectLaunchOk(
@@ -347,10 +348,10 @@ TEST_F(GdnKernelLaunchTest, FusedPostConvLaunches) {
   void* beta_ptr = b.beta.data();
   int num_tokens = kNumTokens;
 
-  void* fps_args[19] = {&mx_ptr,       &a_ptr,        &b_ptr,        &Alog_ptr,     &dt_ptr,       &q_ptr,
-                        &k_ptr,        &v_ptr,        &g_ptr,        &beta_ptr,     &stride_x_tok, &stride_a_tok,
-                        &stride_b_tok, &stride_q_tok, &stride_k_tok, &stride_v_tok, &num_tokens,
-                        &kScratchZero, &kScratchZero};
+  void* fps_args[19] = {&mx_ptr,       &a_ptr,        &b_ptr,        &Alog_ptr,     &dt_ptr,
+                        &q_ptr,        &k_ptr,        &v_ptr,        &g_ptr,        &beta_ptr,
+                        &stride_x_tok, &stride_a_tok, &stride_b_tok, &stride_q_tok, &stride_k_tok,
+                        &stride_v_tok, &num_tokens,   &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> fps_map = {{"H", std::to_string(kNumKeyHeads)},
                                                           {"HV", std::to_string(kNumValueHeads)},
@@ -406,10 +407,10 @@ TEST_F(GdnKernelLaunchTest, FusedConvPostC1Launches) {
   int32_t dim = kConvDim;
   int32_t seqlen = kNumTokens;
   int32_t num_cache_lines = kGdnNumCacheLines;
-  void* c1_args[27] = {&x_ptr,           &w_ptr,       &pool_ptr,     &cidx_ptr,       &hin_ptr,      &qsl_ptr,
-                       &a_ptr,           &b_ptr,       &alog_ptr,     &dtb_ptr,        &q_ptr,        &k_ptr,
-                       &v_ptr,           &g_ptr,       &beta_ptr,     &stride_x_token, &stride_w_dim, &stride_pool_seq,
-                       &stride_pool_dim, &stride_cidx, &stride_a_tok, &stride_b_tok,   &dim,          &seqlen,
+  void* c1_args[27] = {&x_ptr,           &w_ptr,        &pool_ptr,     &cidx_ptr,       &hin_ptr,      &qsl_ptr,
+                       &a_ptr,           &b_ptr,        &alog_ptr,     &dtb_ptr,        &q_ptr,        &k_ptr,
+                       &v_ptr,           &g_ptr,        &beta_ptr,     &stride_x_token, &stride_w_dim, &stride_pool_seq,
+                       &stride_pool_dim, &stride_cidx,  &stride_a_tok, &stride_b_tok,   &dim,          &seqlen,
                        &num_cache_lines, &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> c1_map = {{"H", std::to_string(kNumKeyHeads)},
@@ -456,10 +457,9 @@ TEST_F(GdnKernelLaunchTest, FusedConvPostC1BoundaryLaunches) {
   int32_t stride_pool_dim = kStateLen;
   int32_t stride_cidx = 8;
   int32_t seqlen = kNumTokens;
-  void* c1b_args[17] = {&x_ptr,        &w_ptr,           &pool_ptr,        &cidx_ptr,    &hin_ptr,
-                        &qsl_ptr,      &q_ptr,           &k_ptr,           &v_ptr,       &stride_x_token,
-                        &stride_w_dim, &stride_pool_seq, &stride_pool_dim, &stride_cidx, &seqlen,
-                        &kScratchZero, &kScratchZero};
+  void* c1b_args[17] = {&x_ptr,           &w_ptr,       &pool_ptr, &cidx_ptr,       &hin_ptr,      &qsl_ptr,
+                        &q_ptr,           &k_ptr,       &v_ptr,    &stride_x_token, &stride_w_dim, &stride_pool_seq,
+                        &stride_pool_dim, &stride_cidx, &seqlen,   &kScratchZero,   &kScratchZero};
 
   std::unordered_map<std::string, std::string> c1b_map = {{"H", std::to_string(kNumKeyHeads)},
                                                           {"HV", std::to_string(kNumValueHeads)},
@@ -525,8 +525,8 @@ TEST_F(GdnKernelLaunchTest, ChunkScaledDotKktLaunches) {
   void* cu_seqlens_ptr = b.cu_seqlens.data();
   void* conv_batch_ptr = b.conv_batch.data();
   int num_tokens = kNumTokens;
-  void* csd_args[9] = {&k_ptr, &beta_ptr, &g_ptr, &A_ptr, &cu_seqlens_ptr, &conv_batch_ptr, &num_tokens,
-                       &kScratchZero, &kScratchZero};
+  void* csd_args[9] = {&k_ptr,          &beta_ptr,   &g_ptr,        &A_ptr,       &cu_seqlens_ptr,
+                       &conv_batch_ptr, &num_tokens, &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> csd_map = {{"H", std::to_string(kNumValueHeads)},
                                                           {"Hg", std::to_string(kNumKeyHeads)},
@@ -595,8 +595,8 @@ TEST_F(GdnKernelLaunchTest, WyFastRecomputeLaunches) {
   void* cu_seqlens_ptr = b.cu_seqlens.data();
   void* conv_batch_ptr = b.conv_batch.data();
   int num_tokens = kNumTokens;
-  void* wyr_args[12] = {&k_ptr, &v_ptr, &beta_ptr,       &w_ptr,          &u_ptr,
-                        &A_ptr, &g_ptr, &cu_seqlens_ptr, &conv_batch_ptr, &num_tokens, &kScratchZero, &kScratchZero};
+  void* wyr_args[12] = {&k_ptr, &v_ptr,          &beta_ptr,       &w_ptr,      &u_ptr,        &A_ptr,
+                        &g_ptr, &cu_seqlens_ptr, &conv_batch_ptr, &num_tokens, &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> wyr_map = {{"H", std::to_string(kNumValueHeads)},
                                                           {"Hg", std::to_string(kNumKeyHeads)},
@@ -626,9 +626,9 @@ TEST_F(GdnKernelLaunchTest, ChunkHLaunches) {
   b.cu_seqlens.Upload<int32_t>({0, kNumTokens});
   b.conv_chunk_off.Upload<int32_t>({0, kNumChunks});
   // H0OFF=1: h0/ht point at the rec-state pool base; per-seq h0_offsets
-  // (int64, float elems) pick the pool row — positive = read initial + write
+  // (int64, bf16 elems) pick the pool row — positive = read initial + write
   // final. Row 0 is the NULL_BLOCK_ID reserve, so aim at row 1 of a 2-row pool.
-  DeviceBuffer pool(static_cast<size_t>(2) * kNumValueHeads * kHeadV * kHeadK * kFp32Bytes);
+  DeviceBuffer pool(static_cast<size_t>(2) * kNumValueHeads * kHeadV * kHeadK * kBf16Bytes);
   DeviceBuffer h0o(static_cast<size_t>(kNumSeqs) * sizeof(int64_t));
   h0o.Upload<int64_t>({static_cast<int64_t>(kNumValueHeads) * kHeadV * kHeadK});
   void* k_ptr = b.k_tmp.data();
@@ -654,7 +654,9 @@ TEST_F(GdnKernelLaunchTest, ChunkHLaunches) {
                        &h0o_ptr,
                        &cu_seqlens_ptr,
                        &conv_chunk_off_ptr,
-                       &num_tokens, &kScratchZero, &kScratchZero};
+                       &num_tokens,
+                       &kScratchZero,
+                       &kScratchZero};
 
   std::unordered_map<std::string, std::string> ch_map = {{"H", std::to_string(kNumValueHeads)},
                                                          {"Hg", std::to_string(kNumKeyHeads)},
@@ -671,7 +673,8 @@ TEST_F(GdnKernelLaunchTest, ChunkHLaunches) {
                                                          {"W", "4"},
                                                          {"S", "3"},
                                                          {"H0OFF", "1"},
-                                                         {"compute_type", "BF16"}};
+                                                         {"compute_type", "BF16"},
+                                                         {"SSM", "bf16"}};
 
   ExpectLaunchOk(
       [&] {
@@ -699,8 +702,8 @@ TEST_F(GdnKernelLaunchTest, ChunkOLaunches) {
   void* conv_batch_ptr = b.conv_batch.data();
   float scale = 1.0f / std::sqrt(static_cast<float>(kHeadK));
   int num_tokens = kNumTokens;
-  void* co_args[12] = {&q_ptr, &k_ptr,          &v_ptr,          &h_ptr, &g_ptr,
-                       &o_ptr, &cu_seqlens_ptr, &conv_batch_ptr, &scale, &num_tokens, &kScratchZero, &kScratchZero};
+  void* co_args[12] = {&q_ptr,          &k_ptr,          &v_ptr, &h_ptr,      &g_ptr,        &o_ptr,
+                       &cu_seqlens_ptr, &conv_batch_ptr, &scale, &num_tokens, &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> co_map = {{"H", std::to_string(kNumValueHeads)},
                                                          {"Hg", std::to_string(kNumKeyHeads)},
@@ -740,8 +743,8 @@ TEST_F(GdnKernelLaunchTest, RmsNormGatedLaunches) {
   // generator keeps them in the signature (dummy placeholders), so the slots must
   // carry a valid address — never nullptr, which cuLaunchKernelEx rejects.
   int dead_zero = 0;
-  void* rng_args[14] = {&x_ptr,    &y_ptr,    &w_ptr,    &dead_zero, &z_ptr, &dead_zero,
-                        &rstd_ptr, &stride_v, &stride_v, &stride_v,  &m,     &eps, &kScratchZero, &kScratchZero};
+  void* rng_args[14] = {&x_ptr,    &y_ptr,    &w_ptr,    &dead_zero, &z_ptr, &dead_zero,    &rstd_ptr,
+                        &stride_v, &stride_v, &stride_v, &m,         &eps,   &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> rng_map = {{"N", std::to_string(kHeadV)},
                                                           {"BN", "128"},
@@ -805,7 +808,9 @@ TEST_F(GdnKernelLaunchTest, CausalConv1dUpdateLaunches) {
                       &slot_stride_elems,
                       &state_dim_stride,
                       &state_tok_stride,
-                      &stride_o_token, &kScratchZero, &kScratchZero};
+                      &stride_o_token,
+                      &kScratchZero,
+                      &kScratchZero};
   static_assert(sizeof(c1d_args) / sizeof(void*) == 19, "conv1d_update ABI = 19 slots");
 
   std::unordered_map<std::string, std::string> c1d_map = {{"D", std::to_string(kConvDim)},
@@ -899,7 +904,9 @@ TEST_F(GdnKernelLaunchTest, SpecCausalConv1dUpdateLaunches) {
                       &slot_stride_elems,
                       &state_dim_stride,
                       &state_tok_stride,
-                      &stride_o_token, &kScratchZero, &kScratchZero};
+                      &stride_o_token,
+                      &kScratchZero,
+                      &kScratchZero};
   static_assert(sizeof(c1d_args) / sizeof(void*) == 19, "conv1d_update ABI = 19 slots");
 
   std::unordered_map<std::string, std::string> c1d_map = {{"D", std::to_string(kConvDim)},
@@ -970,7 +977,8 @@ TEST_F(GdnKernelLaunchTest, PackedDecodeLaunches) {
                                                          {"L2N", "1"},
                                                          {"W", "1"},
                                                          {"S", "3"},
-                                                         {"compute_type", "BF16"}};
+                                                         {"compute_type", "BF16"},
+                                                         {"SSM", "bf16"}};
 
   const size_t pd_nv = (static_cast<size_t>(kHeadV) + 31) / 32;
   ExpectLaunchOk(

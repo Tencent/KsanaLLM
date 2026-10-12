@@ -395,7 +395,8 @@ void InvokeGdnChunkH(GdnChunkKernelParams& params, const GdnKernelDims& dims, cu
                                                          {"W", std::to_string(kGdnNormW)},
                                                          {"S", std::to_string(kGdnNormS3)},
                                                          {"H0OFF", "1"},
-                                                         {"compute_type", "BF16"}};
+                                                         {"compute_type", "BF16"},
+                                                         {"SSM", "bf16"}};
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
       "gdn_chunk_gated_delta_rule_fwd_kernel_h_blockdim64", ch_args.data(), ch_map, /*grid_x=*/2,
       static_cast<size_t>(params.num_seqs) * dims.num_value_heads, 1, stream, kGdnAllowPdl);
@@ -596,7 +597,8 @@ void InvokeGdnFusedRecurrentFwd(GdnFusedRecurrentFwdParams& params, const GdnKer
       {"KDA", "0"},
       {"W", std::to_string(kGdnRecurrentW)},
       {"S", std::to_string(kGdnNormS3)},
-      {"compute_type", "BF16"}};
+      {"compute_type", "BF16"},
+      {"SSM", "bf16"}};
   const size_t fwd_nv = DivRoundUp(static_cast<size_t>(dims.head_v), static_cast<size_t>(32));
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
       "fused_recurrent_gated_delta_rule_fwd_kernel", fwd_args.data(), fwd_map, 1, fwd_nv,
@@ -633,7 +635,8 @@ void InvokeGdnPackedDecode(GdnPackedDecodeParams& params, const GdnKernelDims& d
                                                          {"L2N", "1"},  // SOFTPLUS_THRESHOLD, USE_QK_L2NORM
                                                          {"W", std::to_string(kGdnRecurrentW)},
                                                          {"S", std::to_string(kGdnNormS3)},
-                                                         {"compute_type", "BF16"}};
+                                                         {"compute_type", "BF16"},
+                                                         {"SSM", "bf16"}};
   // grid = (NV, B*HV, 1); NV = cdiv(V, BV=32). block = num_warps*32 = 32.
   const size_t pd_nv = DivRoundUp(static_cast<size_t>(dims.head_v), static_cast<size_t>(32));
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(

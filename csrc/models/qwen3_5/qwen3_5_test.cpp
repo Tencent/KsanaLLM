@@ -92,7 +92,7 @@ GdnSnapGeom MakeGdnSnapGeom(int mtp_step_num) {
   GdnSnapGeom g;
   g.cfg = std::make_shared<Qwen35Config>();
   g.cfg->num_layer = 2;
-  g.cfg->gdn_config.num_key_heads = 2;   // conv_dim = 2*4*2 + 2*4 = 24（元素）
+  g.cfg->gdn_config.num_key_heads = 2;  // conv_dim = 2*4*2 + 2*4 = 24（元素）
   g.cfg->gdn_config.num_value_heads = 2;
   g.cfg->gdn_config.head_k_dim = 4;
   g.cfg->gdn_config.head_v_dim = 4;
@@ -186,8 +186,7 @@ TEST_F(Qwen35GdnSnapshotTaskTest, PublishRestoreBothLayouts) {
       EXPECT_EQ(std::memcmp(pub.data() + snap_rec, work.data() + wrec(mtp), g.pool.RecRowStride()), 0);
       for (size_t d = 0; d < conv_dim; ++d) {
         EXPECT_EQ(std::memcmp(pub.data() + snap_conv + d * pitch,
-                              work.data() + wconv + d * pitch + static_cast<size_t>(mtp) * sizeof(uint16_t),
-                              tap_bytes),
+                              work.data() + wconv + d * pitch + static_cast<size_t>(mtp) * sizeof(uint16_t), tap_bytes),
                   0)
             << "d=" << d;
       }
@@ -213,20 +212,23 @@ TEST_F(Qwen35GdnSnapshotTaskTest, PublishRestoreBothLayouts) {
 
 // --- 快照任务表填充（FillGdnSnapshotTasks）-----------------------------------
 // private 方法经测试子类 using 暴露后直接驱动（同 kimi_k3_attention_meta_builder_test）。
-// 覆盖 restore（prefix cache 命中首轮 skip>0）/ publish（终点落 64 块边界）两条判定。
+// 覆盖 restore（prefix cache 命中首轮 skip>0）/ publish（终点落 FA 块边界）两条判定。
 class TestQwen35FlashBuilder : public Qwen35FlashAttentionMetaBuilder {
  public:
-  using Qwen35FlashAttentionMetaBuilder::Qwen35FlashAttentionMetaBuilder;
   using Qwen35FlashAttentionMetaBuilder::PrepareGdnPrefillMeta;
+  using Qwen35FlashAttentionMetaBuilder::Qwen35FlashAttentionMetaBuilder;
 };
 
 class TestQwen35PagedBuilder : public Qwen35PagedAttentionMetaBuilder {
  public:
-  using Qwen35PagedAttentionMetaBuilder::Qwen35PagedAttentionMetaBuilder;
   using Qwen35PagedAttentionMetaBuilder::PrepareGdnDecodeMeta;
+  using Qwen35PagedAttentionMetaBuilder::Qwen35PagedAttentionMetaBuilder;
 };
 
-TEST_F(Qwen35GdnSnapshotTaskTest, PrefillFillsSnapshotTaskTables) {
+class Qwen35GdnSnapshotBlockSizeTest : public Qwen35GdnSnapshotTaskTest, public testing::WithParamInterface<size_t> {};
+
+TEST_P(Qwen35GdnSnapshotBlockSizeTest, PrefillFillsSnapshotTaskTables) {
+  const size_t block_token_num = GetParam();
   Event kvcache_offset_event, rotary_embedding_event;
   EventCreateWithFlags(&kvcache_offset_event, EVENT_DISABLE_TIMING);
   EventCreateWithFlags(&rotary_embedding_event, EVENT_DISABLE_TIMING);
@@ -238,15 +240,16 @@ TEST_F(Qwen35GdnSnapshotTaskTest, PrefillFillsSnapshotTaskTables) {
   runtime_config.max_pp_batch_num = 1;
   runtime_config.mtp_step_num = 0;
   runtime_config.linear_attn_snapshot_enabled = true;
+  runtime_config.attn_backend_config.block_token_num = block_token_num;
 
   BaseModelConfig model_config;
   std::vector<std::string> kv_cache_types;
   std::unordered_map<std::string, std::vector<KvCacheLayerOffsets>> kv_cache_layer_offsets;
-  TestQwen35FlashBuilder builder(AttentionBuilderConfig{
-      model_config, runtime_config, /*enable_blocked_multi_token_forwarding_kv=*/false,
-      /*use_flashinfer_for_decode=*/false, /*rank=*/0, /*layer_num_on_node=*/0, /*block_size=*/0, kv_cache_types,
-      kv_cache_layer_offsets, /*attn_dp_group_id=*/0, /*attn_dp_rank_id=*/0, context_, kvcache_offset_event,
-      rotary_embedding_event});
+  TestQwen35FlashBuilder builder(
+      AttentionBuilderConfig{model_config, runtime_config, /*enable_blocked_multi_token_forwarding_kv=*/false,
+                             /*use_flashinfer_for_decode=*/false, /*rank=*/0, /*layer_num_on_node=*/0, /*block_size=*/0,
+                             kv_cache_types, kv_cache_layer_offsets, /*attn_dp_group_id=*/0, /*attn_dp_rank_id=*/0,
+                             context_, kvcache_offset_event, rotary_embedding_event});
 
   Qwen35CompressorSlotResource slot_resource;
   slot_resource.Init(runtime_config);
@@ -266,17 +269,32 @@ TEST_F(Qwen35GdnSnapshotTaskTest, PrefillFillsSnapshotTaskTables) {
   shared.cu_seqlens_buf = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32, {8});
   Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_BYTES, {g.snap.GetBlockCacheSize()});
 
-  // FA 块 0 绑到快照池 mem id 0；publish 查 pos/64-1、restore 查 skip/64-1。
+  // FA 块 0 绑到快照池 mem id 0；快照寻址随 block_token_num，与算子的 64-token chunk 解耦。
   const auto bind_swa = [](ForwardRequest& req, void* base) {
     req.swa_kv_cache_blocks = {0};
     req.swa_kv_cache_block_idx_offsets = {0};
     req.swa_block_base_addr = base;
   };
 
-  // 用例 1：fresh prefill（skip=0，64 token）→ 终点 64 落在块边界 ⇒ 只发布。
+  // 256-token FA 块的第一个 GDN chunk 完成时，尚未到快照发布边界。
+  if (block_token_num == 256) {
+    const int64_t partial_req = 10;
+    slot_resource.Alloc(partial_req);
+    ForwardRequest partial;
+    partial.req_id = partial_req;
+    partial.forwarding_tokens = std::make_shared<std::vector<int>>(64, 0);
+    bind_swa(partial, snap_pool.GetPtr<void>());
+    Qwen35FlashAttentionMeta partial_meta;
+    partial_meta.dp_reqs.push_back(&partial);
+    builder.PrepareGdnPrefillMeta(partial_meta, shared);
+    EXPECT_TRUE(shared.snapshot_publish_tasks.empty());
+    EXPECT_TRUE(shared.snapshot_restore_tasks.empty());
+  }
+
+  // 用例 1：fresh prefill（skip=0，整块 token）⇒ 发布到 FA 块 0，不恢复。
   ForwardRequest fresh;
   fresh.req_id = fresh_req;
-  fresh.forwarding_tokens = std::make_shared<std::vector<int>>(64, 0);
+  fresh.forwarding_tokens = std::make_shared<std::vector<int>>(block_token_num, 0);
   bind_swa(fresh, snap_pool.GetPtr<void>());
   Qwen35FlashAttentionMeta fresh_meta;
   fresh_meta.dp_reqs.push_back(&fresh);
@@ -288,15 +306,15 @@ TEST_F(Qwen35GdnSnapshotTaskTest, PrefillFillsSnapshotTaskTables) {
   EXPECT_EQ(shared.snapshot_publish_tasks[0].src_row, 0);
   EXPECT_TRUE(shared.snapshot_restore_tasks.empty());  // skip==0 ⇒ 不恢复
 
-  // 用例 2：prefix cache 命中首轮（skip=64，input=64）⇒ 恢复块 0；终点 128 查块 1（未绑定）⇒ 不发布。
+  // 用例 2：prefix cache 命中整块前缀 ⇒ 恢复块 0；再处理一块，块 1 未绑定 ⇒ 不发布。
   shared.snapshot_publish_tasks.clear();
   shared.snapshot_restore_tasks.clear();
   ForwardRequest resumed;
   resumed.req_id = resumed_req;
-  resumed.forwarding_tokens = std::make_shared<std::vector<int>>(128, 0);
-  resumed.kv_cached_token_num = 64;
-  resumed.prefix_cache_len = 64;
-  ASSERT_EQ(resumed.GetSkipTokenNum(), 64u);
+  resumed.forwarding_tokens = std::make_shared<std::vector<int>>(2 * block_token_num, 0);
+  resumed.kv_cached_token_num = static_cast<int>(block_token_num);
+  resumed.prefix_cache_len = block_token_num;
+  ASSERT_EQ(resumed.GetSkipTokenNum(), block_token_num);
   bind_swa(resumed, snap_pool.GetPtr<void>());
   Qwen35FlashAttentionMeta resumed_meta;
   resumed_meta.dp_reqs.push_back(&resumed);
@@ -312,16 +330,16 @@ TEST_F(Qwen35GdnSnapshotTaskTest, PrefillFillsSnapshotTaskTables) {
   shared.snapshot_restore_tasks.clear();
   RuntimeConfig no_publish_config = runtime_config;
   no_publish_config.linear_attn_snapshot_enabled = false;
-  TestQwen35FlashBuilder no_publish_builder(AttentionBuilderConfig{
-      model_config, no_publish_config, /*enable_blocked_multi_token_forwarding_kv=*/false,
-      /*use_flashinfer_for_decode=*/false, /*rank=*/0, /*layer_num_on_node=*/0, /*block_size=*/0, kv_cache_types,
-      kv_cache_layer_offsets, /*attn_dp_group_id=*/0, /*attn_dp_rank_id=*/0, context_, kvcache_offset_event,
-      rotary_embedding_event});
+  TestQwen35FlashBuilder no_publish_builder(
+      AttentionBuilderConfig{model_config, no_publish_config, /*enable_blocked_multi_token_forwarding_kv=*/false,
+                             /*use_flashinfer_for_decode=*/false, /*rank=*/0, /*layer_num_on_node=*/0, /*block_size=*/0,
+                             kv_cache_types, kv_cache_layer_offsets, /*attn_dp_group_id=*/0, /*attn_dp_rank_id=*/0,
+                             context_, kvcache_offset_event, rotary_embedding_event});
   const int64_t nc_req = 9;
   slot_resource.Alloc(nc_req);
   ForwardRequest no_cache;
   no_cache.req_id = nc_req;
-  no_cache.forwarding_tokens = std::make_shared<std::vector<int>>(64, 0);
+  no_cache.forwarding_tokens = std::make_shared<std::vector<int>>(block_token_num, 0);
   bind_swa(no_cache, snap_pool.GetPtr<void>());
   Qwen35FlashAttentionMeta no_cache_meta;
   no_cache_meta.dp_reqs.push_back(&no_cache);
@@ -334,7 +352,8 @@ TEST_F(Qwen35GdnSnapshotTaskTest, PrefillFillsSnapshotTaskTables) {
 }
 
 // MTP decode 侧：StateVersionNum>1 时按 token 步物化版本行（行 j 的位置 = skip+1+j）。
-TEST_F(Qwen35GdnSnapshotTaskTest, DecodeFillsMtpVersionRows) {
+TEST_P(Qwen35GdnSnapshotBlockSizeTest, DecodeFillsMtpVersionRows) {
+  const size_t block_token_num = GetParam();
   Event kvcache_offset_event, rotary_embedding_event;
   EventCreateWithFlags(&kvcache_offset_event, EVENT_DISABLE_TIMING);
   EventCreateWithFlags(&rotary_embedding_event, EVENT_DISABLE_TIMING);
@@ -346,20 +365,23 @@ TEST_F(Qwen35GdnSnapshotTaskTest, DecodeFillsMtpVersionRows) {
   runtime_config.max_pp_batch_num = 1;
   runtime_config.mtp_step_num = 1;
   runtime_config.linear_attn_snapshot_enabled = true;
+  runtime_config.attn_backend_config.block_token_num = block_token_num;
 
   BaseModelConfig model_config;
   std::vector<std::string> kv_cache_types;
   std::unordered_map<std::string, std::vector<KvCacheLayerOffsets>> kv_cache_layer_offsets;
-  TestQwen35PagedBuilder builder(AttentionBuilderConfig{
-      model_config, runtime_config, /*enable_blocked_multi_token_forwarding_kv=*/false,
-      /*use_flashinfer_for_decode=*/false, /*rank=*/0, /*layer_num_on_node=*/0, /*block_size=*/0, kv_cache_types,
-      kv_cache_layer_offsets, /*attn_dp_group_id=*/0, /*attn_dp_rank_id=*/0, context_, kvcache_offset_event,
-      rotary_embedding_event});
+  TestQwen35PagedBuilder builder(
+      AttentionBuilderConfig{model_config, runtime_config, /*enable_blocked_multi_token_forwarding_kv=*/false,
+                             /*use_flashinfer_for_decode=*/false, /*rank=*/0, /*layer_num_on_node=*/0, /*block_size=*/0,
+                             kv_cache_types, kv_cache_layer_offsets, /*attn_dp_group_id=*/0, /*attn_dp_rank_id=*/0,
+                             context_, kvcache_offset_event, rotary_embedding_event});
 
   Qwen35CompressorSlotResource slot_resource;
   slot_resource.Init(runtime_config);
   const int64_t req_id = 11;
   slot_resource.Alloc(req_id);
+  // decode 前已有 prefill，首次恢复标记已在该轮消费。
+  ASSERT_TRUE(slot_resource.TakeFirstForward(req_id));
 
   Qwen35SharedAttentionMeta shared;
   shared.block_layout = &g.pool;
@@ -373,11 +395,13 @@ TEST_F(Qwen35GdnSnapshotTaskTest, DecodeFillsMtpVersionRows) {
   shared.cu_seqlens_buf = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32, {8});
   Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_BYTES, {g.snap.GetBlockCacheSize()});
 
-  // kv_cached=63、本步 2 token（1 真实 + 1 草稿）：行 0 的位置 63+1=64 落在块边界。
+  // 本步 2 token：64 配置保留 63→65（行 0）；256 配置覆盖 254→256（行 1）。
+  const int32_t expected_row = block_token_num == 256 ? 1 : 0;
+  const size_t cached_tokens = block_token_num - 1 - static_cast<size_t>(expected_row);
   ForwardRequest req;
   req.req_id = req_id;
-  req.forwarding_tokens = std::make_shared<std::vector<int>>(65, 0);
-  req.kv_cached_token_num = 63;
+  req.forwarding_tokens = std::make_shared<std::vector<int>>(cached_tokens + 2, 0);
+  req.kv_cached_token_num = static_cast<int>(cached_tokens);
   req.swa_kv_cache_blocks = {0};
   req.swa_kv_cache_block_idx_offsets = {0};
   req.swa_block_base_addr = snap_pool.GetPtr<void>();
@@ -389,12 +413,13 @@ TEST_F(Qwen35GdnSnapshotTaskTest, DecodeFillsMtpVersionRows) {
   ASSERT_EQ(shared.snapshot_publish_tasks.size(), 1u);
   EXPECT_EQ(shared.snapshot_publish_tasks[0].working_slot, slot_resource.Get(req_id) + 1);
   EXPECT_EQ(shared.snapshot_publish_tasks[0].swa_mem_id, 0);
-  EXPECT_EQ(shared.snapshot_publish_tasks[0].src_row, 0);
+  EXPECT_EQ(shared.snapshot_publish_tasks[0].src_row, expected_row);
   EXPECT_TRUE(shared.snapshot_restore_tasks.empty());
 
   EventDestroy(kvcache_offset_event);
   EventDestroy(rotary_embedding_event);
 }
+INSTANTIATE_TEST_SUITE_P(FaBlockTokenNum, Qwen35GdnSnapshotBlockSizeTest, testing::Values(size_t{64}, size_t{256}));
 #endif  // ENABLE_CUDA
 
 class Qwen35DenseTest : public Qwen35TestBase {};
@@ -409,7 +434,7 @@ TEST_F(Qwen35DenseTest, ForwardTest) {
     GTEST_SKIP() << "GDN cubin ensure failed (triton not available); skipping.";
   }
   RunRealForward<Qwen35Model>("/model/Qwen3.5-4B", WriteTestYaml("/model/Qwen3.5-4B"),
-                               /*assert_mtp=*/true);
+                              /*assert_mtp=*/true);
 #else
   GTEST_SKIP() << "CUDA is disabled.";
 #endif

@@ -24,16 +24,15 @@ struct GdnAttentionLayerParameters : public BaseLayerParameters {
   int head_v = 0;
   int conv_kernel_size = 0;
   int chunk_size = 0;
-  int num_gdn_layers = 0;   // 本 rank 池内 GDN 层数（gdn_layer_idx 上界）
-  int gdn_layer_idx = 0;    // 本 layer 在池内的序号（FA 层不进 GDN，恒 ≥0）
-  int conv_state_len = 0;   // SL = KW-1 + mtp
-  int state_versions = 0;   // 1 + mtp
-  int num_cache_lines = 0;  // conv pool slot 数（含 slot 0）
-  int num_slots = 0;        // N+1（MTP conv_region 用）
-  int layer_stride = 0;     // 层基址步长（字节）
-  int conv_slot_bytes = 0;  // 单 slot conv 字节
+  int gdn_layer_idx = 0;           // 本 layer 在池内的序号（FA 层不进 GDN，恒 ≥0）
+  int conv_state_len = 0;          // SL = KW-1 + mtp
+  int state_versions = 0;          // 1 + mtp
+  int num_cache_lines = 0;         // conv pool slot 数（含 slot 0）
+  int num_slots = 0;               // N+1（MTP conv_region 用）
+  int layer_stride = 0;            // 层基址步长（字节）
+  int conv_slot_bytes = 0;         // 单 slot conv 字节
   int conv_slot_stride_elems = 0;  // ConvSlotStride / sizeof(uint16_t)
-  int rec_row_stride_elems = 0;    // RecRowStride / sizeof(float)
+  int rec_row_stride_elems = 0;    // RecRowStride / sizeof(uint16_t)（池恒 bf16）
   Tensor conv1d_weight;
   Tensor A_log;
   Tensor dt_bias;
@@ -56,7 +55,7 @@ struct GdnPrefillInputs {
   GdnAttentionInputs common;
   int num_tokens = 0;
   int num_seqs = 0;
-  int num_chunks = 0;  // NT
+  int num_chunks = 0;                           // NT
   const int32_t* cu_seqlens = nullptr;          // DEV
   const int32_t* cu_seqlens_host = nullptr;     // host（入口校验用）
   const int32_t* chunk_offsets = nullptr;       // DEV
@@ -69,12 +68,12 @@ struct GdnPrefillInputs {
 // Decode 段输入：common + decode/spec 元数据。
 struct GdnDecodeInputs {
   GdnAttentionInputs common;
-  int num_tokens = 0;       // decode 段 token 数（legacy = nd；spec 可 > nd）
-  int num_decode_reqs = 0;  // 请求数
+  int num_tokens = 0;                    // decode 段 token 数（legacy = nd；spec 可 > nd）
+  int num_decode_reqs = 0;               // 请求数
   const Tensor* slot_indices = nullptr;  // [np+nd] allocator slot indices
   // spec decode（layout->StateVersionNum() > 1 时读）：
-  const Tensor* num_accepted = nullptr;        // [nd] int32
-  const Tensor* rec_state_indices = nullptr;   // [nd, 1+mtp] int32
+  const Tensor* num_accepted = nullptr;            // [nd] int32
+  const Tensor* rec_state_indices = nullptr;       // [nd, 1+mtp] int32
   const Tensor* decode_query_start_loc = nullptr;  // [nd+1] int32
 };
 
@@ -110,15 +109,15 @@ class GatedDeltaNetLayer : public BaseLayer {
   GdnKernelDims Dims() const;
 
   // --- Dimensions (set from `parameters` during Init) ---
-  int num_key_heads_ = 16;        // H  — linear_num_key_heads
+  int num_key_heads_ = 16;      // H  — linear_num_key_heads
   int num_value_heads_ = 16;    // HV — linear_num_value_heads
-  int head_k_ = 128;          // K  — linear_key_head_dim
-  int head_v_ = 128;          // V  — linear_value_head_dim
-  int conv_kernel_size_ = 4;  // KW — linear_conv_kernel_dim
-  int chunk_size_ = 64;       // BT — chunk size for chunk-wise delta rule
-  int hidden_size_ = 1024;    // Overridden by Init()
+  int head_k_ = 128;            // K  — linear_key_head_dim
+  int head_v_ = 128;            // V  — linear_value_head_dim
+  int conv_kernel_size_ = 4;    // KW — linear_conv_kernel_dim
+  int chunk_size_ = 64;         // BT — chunk size for chunk-wise delta rule
+  int hidden_size_ = 1024;      // Overridden by Init()
   int max_step_token_num_ = 0;  // From RuntimeConfig::max_step_token_num at Init.
-  int max_batch_size_ = 0;       // workspace margin (batch-scheduler metadata), not state layout.
+  int max_batch_size_ = 0;      // workspace margin (batch-scheduler metadata), not state layout.
 
   // Derived dimensions (computed in Init)。
   int key_dim_ = 2048;    // num_key_heads_ * head_k_
@@ -140,15 +139,14 @@ class GatedDeltaNetLayer : public BaseLayer {
   // --- Internal state ---
   int layer_idx_ = 0;
   int gdn_layer_idx_ = 0;
-  int num_gdn_layers_ = 0;
   int num_slots_ = 0;
-  int layer_stride_ = 0;      // 层基址步长（字节）
-  int conv_slot_bytes_ = 0;   // 单 slot conv 字节
-  int conv_state_len_ = 0;    // SL = KW-1 + mtp
-  int state_versions_ = 1;    // 1 + mtp（spec-decode 路由 = >1）
-  int num_cache_lines_ = 0;   // conv pool slot 数（含 slot 0）
+  int layer_stride_ = 0;            // 层基址步长（字节）
+  int conv_slot_bytes_ = 0;         // 单 slot conv 字节
+  int conv_state_len_ = 0;          // SL = KW-1 + mtp
+  int state_versions_ = 1;          // 1 + mtp（spec-decode 路由 = >1）
+  int num_cache_lines_ = 0;         // conv pool slot 数（含 slot 0）
   int conv_slot_stride_elems_ = 0;  // ConvSlotStride / sizeof(uint16_t)
-  int rec_row_stride_elems_ = 0;    // RecRowStride / sizeof(float)
+  int rec_row_stride_elems_ = 0;    // RecRowStride / sizeof(uint16_t)（池恒 bf16）
 };
 
 }  // namespace ksana_llm

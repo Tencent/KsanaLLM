@@ -11,6 +11,9 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 GDN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # gdn/ dir
+sys.path.insert(0, os.path.dirname(GDN))
+
+from gdn.dtype_contract import STATE_DTYPE_TOKEN  # noqa: E402
 
 
 # Output dir must match triton_wrapper.cpp InitKernelsDir()：优先
@@ -37,6 +40,8 @@ OUT = _resolve_out_dir()
 PY = sys.executable
 # Qwen3.5/3.6 GDN 只跑 BF16；FP16 无调用方，不生成。
 DTYPES = ("BF16",)
+# rec state 池恒 bf16：产物名末尾的 _SSM_ 段，与 triton_wrapper.cpp 的 SSM 键一致。
+SSM_TOKEN = STATE_DTYPE_TOKEN
 
 CONFIGS = {
     "0.8B_tp1": {"H_key": 16, "HV": 16, "D": 6144},
@@ -101,7 +106,7 @@ def _model_cmds(H_key, HV, D, mtp, dts=None):
         chunk_h = (
             f"gdn_chunk_gated_delta_rule_fwd_kernel_h_blockdim64_H_{HV}_Hg_"
             f"{H_key}_K_128_V_128_BT_64_BV_64_G_1_GK_0_INIT_1_STORE_1_SAVE_"
-            f"1_VL_1_W_4_S_3_H0OFF_1_compute_type_{dt}.cubin"
+            f"1_VL_1_W_4_S_3_H0OFF_1_compute_type_{dt}_SSM_{SSM_TOKEN}.cubin"
         )
         cmds.append((f"{PY} {GDN}/cubin_gen/chunk_h.py --output_dir {OUT} "
                      f"--H {HV} --Hg {H_key} --K 128 --V 128 --BT 64 --BV 64 --USE_G True "
@@ -172,7 +177,7 @@ def _model_cmds(H_key, HV, D, mtp, dts=None):
             f"fused_recurrent_gated_delta_rule_packed_decode_kernel_SMQ_"
             f"{smq}_SA_{2 * HV}_SB_{2 * HV}_SISQ_1_H_{H_key}_HV_{HV}_K_128_"
             f"V_128_BK_128_BV_32_SPT_20_L2N_1_W_1_S_3_compute_type_"
-            f"{dt}.cubin"
+            f"{dt}_SSM_{SSM_TOKEN}.cubin"
         )
         cmds.append((f"{PY} {GDN}/cubin_gen/packed_decode.py --output_dir {OUT} "
                      f"--B 1 --H {H_key} --HV {HV} --K 128 --V 128 --BK 128 --BV 32 "
@@ -184,7 +189,7 @@ def _model_cmds(H_key, HV, D, mtp, dts=None):
         if mtp > 0:
             rec = (f"fused_recurrent_gated_delta_rule_fwd_kernel_H_{H_key}_HV_{HV}_K_128_V_128_"
                    f"BK_128_BV_32_SISQ_{1 + mtp}_SIT_1_UIS_1_INP_1_IBH_0_L2N_0_VAR_1_CB_1_"
-                   f"SPEC_1_KDA_0_W_1_S_3_compute_type_{dt}.cubin")
+                   f"SPEC_1_KDA_0_W_1_S_3_compute_type_{dt}_SSM_{SSM_TOKEN}.cubin")
             cmds.append((f"{PY} {GDN}/cubin_gen/fused_recurrent_fwd.py --output_dir {OUT} "
                          f"--H {H_key} --HV {HV} --K 128 --V 128 --BK 128 --BV 32 "
                          f"--SISQ {1 + mtp} --num_warps 1 --num_stages 3 --compute_type {dt}",

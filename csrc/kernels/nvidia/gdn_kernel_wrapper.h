@@ -23,13 +23,13 @@ struct GdnKernelDims {
   int num_value_heads = 0;
   int head_k = 0;
   int head_v = 0;
-  int conv_kernel_size = 0;  // KW = 4
-  int chunk_size = 0;        // BT = 64
-  int conv_state_len = 0;    // SL = KW-1+mtp（pool 实际 state 列数）
-  int state_versions = 0;    // 1+mtp（rec_state_indices 列数 / SISQ）
-  int num_cache_lines = 0;   // conv pool 总 slot 数（含 slot 0）
+  int conv_kernel_size = 0;        // KW = 4
+  int chunk_size = 0;              // BT = 64
+  int conv_state_len = 0;          // SL = KW-1+mtp（pool 实际 state 列数）
+  int state_versions = 0;          // 1+mtp（rec_state_indices 列数 / SISQ）
+  int num_cache_lines = 0;         // conv pool 总 slot 数（含 slot 0）
   int conv_slot_stride_elems = 0;  // ConvSlotStride / sizeof(uint16_t)
-  int rec_row_stride_elems = 0;    // RecRowStride / sizeof(float)
+  int rec_row_stride_elems = 0;    // RecRowStride / sizeof(uint16_t)（池恒 bf16）
 };
 
 // GDN 前向 scratch 切片（由 BuildGdnWorkspaceLayout 从调用方缓冲区切出）。
@@ -39,25 +39,25 @@ struct GdnWorkspaceLayout {
   bfloat16* q_tmp = nullptr;
   bfloat16* k_tmp = nullptr;
   bfloat16* v = nullptr;
-  float* g = nullptr;      // fp32
-  float* beta = nullptr;   // fp32
-  float* A = nullptr;      // fp32 [NT, HV, 64, 64]
+  float* g = nullptr;         // fp32
+  float* beta = nullptr;      // fp32
+  float* A = nullptr;         // fp32 [NT, HV, 64, 64]
   bfloat16* A_inv = nullptr;  // [NT, HV, 64, 64]
   bfloat16* w = nullptr;      // [NT, HV, 64, 128]
   bfloat16* u = nullptr;      // [NT, HV, 64, V]
   bfloat16* h = nullptr;      // [NT, HV, V, K]
-  float* cumsum = nullptr;  // fp32 [nt_pad, HV]
+  float* cumsum = nullptr;    // fp32 [nt_pad, HV]
   bfloat16* o_delta = nullptr;
   bfloat16* gated_o = nullptr;
-  float* rstd = nullptr;   // fp32
+  float* rstd = nullptr;  // fp32
 };
 
 // 前向 scratch 大小。
 size_t GetGdnWorkspaceSize(const GdnKernelDims& dims, size_t num_tokens, size_t elem_size, size_t batch_margin);
 
 // 解析前向 scratch 布局。batch_margin 为 varlen 部分块数上界。
-GdnWorkspaceLayout BuildGdnWorkspaceLayout(void* base, const GdnKernelDims& dims, size_t num_tokens,
-                                           size_t elem_size, size_t batch_margin);
+GdnWorkspaceLayout BuildGdnWorkspaceLayout(void* base, const GdnKernelDims& dims, size_t num_tokens, size_t elem_size,
+                                           size_t batch_margin);
 
 // ── prefill 六链 ──────────────────────────────────────────────────────────
 
@@ -119,8 +119,8 @@ struct GdnChunkKernelParams {
   const void* h0 = nullptr;
   const void* ht = nullptr;
   const int64_t* h0_offsets = nullptr;
-  void* o = nullptr;      // chunk_o 输出
-  float scale = 0.0f;     // chunk_o 的 1/sqrt(K)
+  void* o = nullptr;   // chunk_o 输出
+  float scale = 0.0f;  // chunk_o 的 1/sqrt(K)
 };
 void InvokeGdnChunkCumsum(GdnChunkKernelParams& params, const GdnKernelDims& dims, cudaStream_t stream);
 void InvokeGdnChunkKkt(GdnChunkKernelParams& params, const GdnKernelDims& dims, cudaStream_t stream);
@@ -166,7 +166,7 @@ void InvokeGdnFusedPostConv(GdnFusedPostConvParams& params, const GdnKernelDims&
 
 // conv1d_update（spec=VL1/SPEC1 与 legacy=VL0/SPEC0 共用，constexpr 选 cubin 名）。
 struct GdnConvUpdateParams {
-  const void* x = nullptr;   // in == out (in-place)
+  const void* x = nullptr;  // in == out (in-place)
   const void* w = nullptr;
   const void* state = nullptr;
   const int32_t* indices = nullptr;
@@ -196,7 +196,7 @@ struct GdnFusedRecurrentFwdParams {
   float scale = 0.0f;
   int num_seqs = 0;
   int num_tokens = 0;
-  int rec_row_stride = 0;  // fp32 元素（init/final 相同）
+  int rec_row_stride = 0;  // bf16 元素（init/final 相同）
 };
 void InvokeGdnFusedRecurrentFwd(GdnFusedRecurrentFwdParams& params, const GdnKernelDims& dims, cudaStream_t stream);
 
@@ -213,7 +213,7 @@ struct GdnPackedDecodeParams {
   const int32_t* state_indices = nullptr;
   float scale = 0.0f;
   int num_tokens = 0;
-  int slot_stride = 0;  // fp32 元素
+  int slot_stride = 0;  // bf16 元素
 };
 void InvokeGdnPackedDecode(GdnPackedDecodeParams& params, const GdnKernelDims& dims, cudaStream_t stream);
 

@@ -51,7 +51,6 @@ class Qwen35ConfigParserTest : public testing::Test {
             {"linear_key_head_dim", 128},
             {"linear_value_head_dim", 128},
             {"linear_conv_kernel_dim", 4},
-            {"mamba_ssm_dtype", "float32"},
             {"full_attention_interval", 4},
             {"rope_parameters",
              {{"rope_theta", 10000000.0},
@@ -109,7 +108,6 @@ TEST_F(Qwen35ConfigParserTest, ParseModelConfigBasic) {
   EXPECT_EQ(cfg->linear_key_head_dim, 128u);
   EXPECT_EQ(cfg->linear_value_head_dim, 128u);
   EXPECT_EQ(cfg->linear_conv_kernel_dim, 4u);
-  EXPECT_EQ(cfg->mamba_ssm_dtype, "float32");
 
   // Full-attention output gate.
   EXPECT_TRUE(cfg->attn_output_gate);
@@ -135,7 +133,6 @@ TEST_F(Qwen35ConfigParserTest, ParseModelConfigDefaults) {
   // DeltaNet defaults.
   EXPECT_EQ(cfg->linear_num_key_heads, 16u);
   EXPECT_EQ(cfg->linear_num_value_heads, 48u);
-  EXPECT_EQ(cfg->mamba_ssm_dtype, "float32");
   EXPECT_EQ(cfg->num_nextn_predict_layers, 0u);
 }
 

@@ -129,17 +129,19 @@ TritonWrapper::TritonWrapper() {
   kernel_key_map_["chunk_scaled_dot_kkt_fwd_kernel"] = {"H",  "Hg", "K", "BT", "BK",
                                                         "VL", "G",  "W", "S",  "compute_type"};
   // H0OFF 键：缺它会拼出旧 ABI cubin 的文件名，参数错位。
+  // SSM（rec state 池 dtype）置于末尾：键序决定 cubin 文件名，须与 gen_gdn_cubins.py 一致。
   kernel_key_map_["gdn_chunk_gated_delta_rule_fwd_kernel_h_blockdim64"] = {
-      "H", "Hg", "K", "V", "BT", "BV", "G", "GK", "INIT", "STORE", "SAVE", "VL", "W", "S", "H0OFF", "compute_type"};
+      "H",    "Hg", "K", "V", "BT",    "BV",           "G",  "GK", "INIT", "STORE",
+      "SAVE", "VL", "W", "S", "H0OFF", "compute_type", "SSM"};
   kernel_key_map_["chunk_fwd_kernel_o"] = {"H", "Hg", "K", "V", "BT", "BK", "BV", "G", "VL", "W", "S", "compute_type"};
   kernel_key_map_["merge_16x16_to_64x64_inverse_kernel"] = {"H", "BT", "TMA", "VL", "DP", "W", "S", "compute_type"};
   kernel_key_map_["gdn_recompute_w_u_fwd_kernel"] = {"H",  "Hg", "K", "V", "BT",          "BK",
                                                      "BV", "VL", "W", "S", "compute_type"};
   kernel_key_map_["fused_recurrent_gated_delta_rule_packed_decode_kernel"] = {
-      "SMQ", "SA", "SB", "SISQ", "H", "HV", "K", "V", "BK", "BV", "SPT", "L2N", "W", "S", "compute_type"};
+      "SMQ", "SA", "SB", "SISQ", "H", "HV", "K", "V", "BK", "BV", "SPT", "L2N", "W", "S", "compute_type", "SSM"};
   kernel_key_map_["fused_recurrent_gated_delta_rule_fwd_kernel"] = {
-      "H",   "HV",  "K",   "V",  "BK",   "BV",  "SISQ", "SIT", "UIS",         "INP",
-      "IBH", "L2N", "VAR", "CB", "SPEC", "KDA", "W",    "S",   "compute_type"};
+      "H",   "HV",  "K",   "V",  "BK",   "BV",  "SISQ", "SIT", "UIS",          "INP",
+      "IBH", "L2N", "VAR", "CB", "SPEC", "KDA", "W",    "S",   "compute_type", "SSM"};
 
   kernel_key_map_["moe_fused_mul_sum_kernel"] = {"is_ep", "top_k", "size", "BLOCK_M", "BLOCK_K"};
 }

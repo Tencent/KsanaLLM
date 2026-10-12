@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "executor/inflight_resource.h"
+#include "models/base/forwarding_context.h"
 #include "models/qwen3_5/attention_meta/qwen3_5_compressor_slot_resource.h"
 
 namespace ksana_llm {
@@ -24,10 +25,8 @@ void Qwen35SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int mt
     num_accepted_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {spec_capacity});
     // 1+mtp 列：列 j = step j 的状态行（MTP-N 通用）。
     rec_state_indices_buf =
-        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-               {spec_capacity, static_cast<size_t>(mtp_step_num) + 1});
-    decode_query_start_loc_buf =
-        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {spec_capacity + 1});
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {spec_capacity, static_cast<size_t>(mtp_step_num) + 1});
+    decode_query_start_loc_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {spec_capacity + 1});
   }
 }
 
@@ -37,24 +36,27 @@ std::unique_ptr<SharedAttentionMeta> Qwen35AttentionMetaCreator::CreateSharedAtt
   meta->Init(config_.runtime_config, static_cast<int>(config_.runtime_config.mtp_step_num));
   // GDN 布局 + state 池随 meta 构建（KimiK3 同款：几何从 block_cache_layout 的
   // "mamba-state" 注册布局取，mamba_state_buffer 在 SharedAttentionMeta::Init 分配）。
-  meta->InitGdnStatePool(config_.model_config, config_.runtime_config, config_.block_cache_layout);
+  meta->InitGdnStatePool(config_.model_config, config_.runtime_config, config_.block_cache_layout,
+                         allocate_state_pool_);
   return meta;
 }
 
 void Qwen35SharedAttentionMeta::InitGdnStatePool(const BaseModelConfig& model_config,
-                                                  const RuntimeConfig& runtime_config,
-                                                  std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
+                                                 const RuntimeConfig& runtime_config,
+                                                 std::shared_ptr<BaseModelCacheLayout> block_cache_layout,
+                                                 bool allocate_state_buffer) {
   // KimiK3SharedAttentionMeta::Init 同款：mamba-state 注册布局（mamba_cache_layout.h
   // 的 GDN 分支注册 GdnBlockLayout），meta 消费其几何并分配 state 池。
   KLLM_CHECK_WITH_INFO(block_cache_layout != nullptr && block_cache_layout->IsBlockCacheTypeExist("mamba-state"),
                        "Qwen35SharedAttentionMeta::InitGdnStatePool: mamba-state layout not registered.");
   block_layout = static_cast<GdnBlockLayout*>(block_cache_layout->GetBlockCacheLayout("mamba-state").get());
   const size_t total_bytes = block_layout->TotalBytes();
-  state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {total_bytes});
+  if (allocate_state_buffer) {
+    state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {total_bytes});
+  }
   // 快照池几何（D2D prefix cache）：未注册 "SWA-cache" 布局时保持 null = 特性关。
   if (block_cache_layout->IsBlockCacheTypeExist("SWA-cache")) {
-    snapshot_layout =
-        static_cast<GdnBlockLayout*>(block_cache_layout->GetBlockCacheLayout("SWA-cache").get());
+    snapshot_layout = static_cast<GdnBlockLayout*>(block_cache_layout->GetBlockCacheLayout("SWA-cache").get());
     KLLM_LOG_INFO << fmt::format("Qwen35 GDN snapshot pool (meta): layers={} block_bytes={}",
                                  snapshot_layout->NumLayers(), snapshot_layout->GetBlockCacheSize());
   }
@@ -91,13 +93,40 @@ std::unique_ptr<PagedAttentionMetaBuilder> Qwen35AttentionMetaCreator::CreatePag
   return std::make_unique<Qwen35PagedAttentionMetaBuilder>(config);
 }
 
-void Qwen35AttentionMetaCreator::WireInflightResources(InflightResourceManager* mgr,
-                                                        SharedAttentionMeta* shared_meta) {
+void Qwen35AttentionMetaCreator::WireInflightResources(InflightResourceManager* mgr, SharedAttentionMeta* shared_meta) {
   if (!mgr || !shared_meta) {
     return;
   }
-  auto* qwen3_5 = static_cast<Qwen35SharedAttentionMeta*>(shared_meta);
+  auto* qwen3_5 = dynamic_cast<Qwen35SharedAttentionMeta*>(shared_meta);
+  KLLM_CHECK_WITH_INFO(qwen3_5 != nullptr,
+                       "Qwen35: expected Qwen35SharedAttentionMeta when wiring inflight resources.");
   qwen3_5->slot_resource = mgr->GetTypedResource<Qwen35CompressorSlotResource>("mamba_slot");
+  KLLM_CHECK_WITH_INFO(qwen3_5->slot_resource != nullptr, "Qwen35: mamba_slot resource is not registered.");
+}
+
+void AttachQwen35SharedMetaToAllSlots(ForwardingContext* forwarding_context) {
+  if (forwarding_context == nullptr || !forwarding_context->HasDoubleModelInput()) {
+    return;
+  }
+  auto& primary_model_input = forwarding_context->GetModelInput(0);
+  auto& secondary_model_input = forwarding_context->GetModelInput(1);
+  if (primary_model_input == nullptr || secondary_model_input == nullptr) {
+    return;
+  }
+  auto* primary_shared_meta =
+      dynamic_cast<Qwen35SharedAttentionMeta*>(primary_model_input->shared_attention_meta.get());
+  KLLM_CHECK_WITH_INFO(primary_shared_meta != nullptr, "Qwen35: slot 0 requires Qwen35SharedAttentionMeta.");
+
+  // 只借几何：池不在这里分配，下面直接共享 primary 的，避免瞬时空建一整份 pool。
+  secondary_model_input->ReplaceAttentionMetaCreator(std::make_unique<Qwen35AttentionMetaCreator>(
+      secondary_model_input->GetCreatorConfig(), /*allocate_state_pool=*/false));
+
+  // GDN state 跨 forward 累积、按 mamba_slot 索引，而两槽相邻两拍轮换使用；各持一份会让请求
+  // 读到另一个槽的空池。Tensor 拷贝共享 reference_，故直接赋值即可同池且生命周期正确。
+  auto* secondary_shared_meta =
+      dynamic_cast<Qwen35SharedAttentionMeta*>(secondary_model_input->shared_attention_meta.get());
+  KLLM_CHECK_WITH_INFO(secondary_shared_meta != nullptr, "Qwen35: slot 1 requires Qwen35SharedAttentionMeta.");
+  secondary_shared_meta->state_buffer = primary_shared_meta->state_buffer;
 }
 
 }  // namespace ksana_llm

@@ -8,6 +8,7 @@
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
 #include "configure/schedule_config_parser.h"  // RuntimeConfig
+#include "device/device_types.h"               // GetTypeSize
 #include "models/base/base_model_config.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
@@ -29,8 +30,10 @@ class GdnBlockLayout : public BaseBlockCacheLayout {
  public:
   GdnBlockLayout() = default;
   // is_snapshot：注册为快照池（"SWA-cache"），每层只存一份 state。
+  // quiet：只跳过 geometry 日志（调用方临时构造实例取几何时置 true，避免每层重复打印）。
   GdnBlockLayout(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
-                 const RuntimeConfig& runtime_config, bool is_snapshot = false) : is_snapshot_(is_snapshot) {
+                 const RuntimeConfig& runtime_config, bool is_snapshot = false, bool quiet = false)
+      : is_snapshot_(is_snapshot), quiet_(quiet) {
     Initialize(model_config, pipeline_config, runtime_config);
   }
   virtual ~GdnBlockLayout() = default;
@@ -46,18 +49,17 @@ class GdnBlockLayout : public BaseBlockCacheLayout {
   // layer_index 为 local（0..n-1，model_input 调用语义）。
   // 非 LA（full-attn hybrid）层返回 offset 0（GdnLayerIndexOf == -1，访问侧守卫）。
   KvCacheLayerOffsets GetKvCacheLayerOffsets(int32_t layer_index, const std::string& kv_cache_type) override {
-    KLLM_CHECK_WITH_INFO(layer_index >= 0 && static_cast<size_t>(layer_index) < gdn_index_.size() &&
-                             gdn_index_[layer_index] >= 0,
-                         fmt::format("GdnBlockLayout: layer {} is outside the LA window or is a full-attn layer.",
-                                     layer_index));
+    KLLM_CHECK_WITH_INFO(
+        layer_index >= 0 && static_cast<size_t>(layer_index) < gdn_index_.size() && gdn_index_[layer_index] >= 0,
+        fmt::format("GdnBlockLayout: layer {} is outside the LA window or is a full-attn layer.", layer_index));
     if (kv_cache_type == "conv") {
       return {ConvLayerOffset(gdn_index_[layer_index]), ConvLayerOffset(gdn_index_[layer_index])};
     }
     if (kv_cache_type == "recurrent") {
       return {RecLayerOffset(gdn_index_[layer_index]), RecLayerOffset(gdn_index_[layer_index])};
     }
-    KLLM_THROW(fmt::format("GdnBlockLayout: kv_cache_type '{}' not supported (expected conv / recurrent).",
-                           kv_cache_type));
+    KLLM_THROW(
+        fmt::format("GdnBlockLayout: kv_cache_type '{}' not supported (expected conv / recurrent).", kv_cache_type));
   }
 
   std::vector<std::string> GetActiveKvCacheTypes() override { return {"conv", "recurrent"}; }
@@ -79,6 +81,9 @@ class GdnBlockLayout : public BaseBlockCacheLayout {
   // kernel 的 conv/rec 行距：slot-major 均为 slot_stride；MTP 为各自行宽。
   size_t ConvSlotStride() const { return conv_slot_stride_; }
   size_t RecRowStride() const { return rec_row_stride_; }
+  // 同上，换算成池元素个数（kernel 参数按元素数传）。池恒 bf16。
+  size_t ConvSlotStrideElems() const { return conv_slot_stride_ / GetTypeSize(TYPE_BF16); }
+  size_t RecRowStrideElems() const { return rec_row_stride_ / GetTypeSize(TYPE_BF16); }
 
   // KDA 的 GetKvCacheLayerOffsets 等价物：per-layer 纯字节 offset（无 base）。
   size_t ConvLayerOffset(int gdn_layer_idx) const;
@@ -92,17 +97,18 @@ class GdnBlockLayout : public BaseBlockCacheLayout {
   // slot-major（每层一份 state，块 = slot 的全层快照）：MTP 关或快照池。
   bool SlotMajor() const { return is_snapshot_ || state_version_num_ == 1; }
 
-  int conv_state_len_ = 0;       // conv_kernel_size - 1
-  int state_version_num_ = 1;    // 1 + mtp_step_num
-  int num_gdn_layers_ = 0;       // 本 rank 窗口内的 LA 层数（nextn 层是 FA，不占 state 池）
-  int lower_layer_idx_ = 0;      // 序号表起点（pipeline 窗口下界）
-  std::vector<int> gdn_index_;   // [lower..upper] 每层的 LA 序号（FA = -1）
-  bool initialized_ = false;     // Initialize() 幂等守卫（重复调用报错）
-  bool is_snapshot_ = false;     // 注册为快照池（"SWA-cache"）
-  size_t num_slots_ = 0;         // N + 1
+  int conv_state_len_ = 0;      // conv_kernel_size - 1
+  int state_version_num_ = 1;   // 1 + mtp_step_num
+  int num_gdn_layers_ = 0;      // 本 rank 窗口内的 LA 层数（nextn 层是 FA，不占 state 池）
+  int lower_layer_idx_ = 0;     // 序号表起点（pipeline 窗口下界）
+  std::vector<int> gdn_index_;  // [lower..upper] 每层的 LA 序号（FA = -1）
+  bool initialized_ = false;    // Initialize() 幂等守卫（重复调用报错）
+  bool is_snapshot_ = false;    // 注册为快照池（"SWA-cache"）
+  bool quiet_ = false;          // 跳过 geometry 日志（仅供取几何的临时实例）
+  size_t num_slots_ = 0;        // N + 1
 
   size_t conv_slot_bytes_ = 0;   // 每层 conv 区字节（conv_dim × conv_state_len × 2B）
-  size_t rec_slot_bytes_ = 0;    // 每层单版本 rec 区字节（HV × V × K × 4B）
+  size_t rec_slot_bytes_ = 0;    // 每层单版本 rec 区字节（HV × V × K × 2B，bf16）
   size_t layer_stride_ = 0;      // 层基址步长
   size_t slot_stride_ = 0;       // 槽（块）步长 = num_gdn_layers_ × layer_stride_
   size_t conv_slot_stride_ = 0;  // kernel conv 行距（字节）
@@ -155,9 +161,10 @@ inline void GdnBlockLayout::Initialize(const BaseModelConfig& model_config, cons
   conv_state_len_ = gdn.conv_kernel_dim - 1;
   state_version_num_ = state_version_num;
   num_gdn_layers_ = num_gdn_layers;
-  conv_slot_bytes_ = static_cast<size_t>(conv_dim) * static_cast<size_t>(ConvStateLen()) * sizeof(uint16_t);
+  conv_slot_bytes_ = static_cast<size_t>(conv_dim) * static_cast<size_t>(ConvStateLen()) * GetTypeSize(TYPE_BF16);
+  // rec state 与 conv 同按 bf16 存（kernel 内部 fp32 累加，按池 dtype 回写）。
   rec_slot_bytes_ = static_cast<size_t>(num_value_heads) * static_cast<size_t>(gdn.head_v_dim) *
-                    static_cast<size_t>(gdn.head_k_dim) * sizeof(float);
+                    static_cast<size_t>(gdn.head_k_dim) * GetTypeSize(TYPE_BF16);
   num_slots_ = num_usable_blocks + 1;  // +1 for slot 0 = NULL
   if (SlotMajor()) {
     // 非 MTP 与快照池：block b = slot b 的全层快照（1D 操作可整块拷贝）。
@@ -174,11 +181,13 @@ inline void GdnBlockLayout::Initialize(const BaseModelConfig& model_config, cons
   }
   initialized_ = true;
 
-  KLLM_LOG_INFO << fmt::format(
-      "GdnBlockLayout geometry: L={} conv=[{},{}] rec=[{},{},{}] state_version_num={} "
-      "blocks={} slots={} slot_stride={} total_bytes={}",
-      num_gdn_layers_, conv_dim, ConvStateLen(), num_value_heads, gdn.head_v_dim,
-      gdn.head_k_dim, state_version_num, num_usable_blocks, num_slots_, slot_stride_, TotalBytes());
+  if (!quiet_) {
+    KLLM_LOG_INFO << fmt::format(
+        "GdnBlockLayout geometry: L={} conv=[{},{}] rec=[{},{},{}] state_version_num={} "
+        "blocks={} slots={} slot_stride={} total_bytes={}",
+        num_gdn_layers_, conv_dim, ConvStateLen(), num_value_heads, gdn.head_v_dim, gdn.head_k_dim, state_version_num,
+        num_usable_blocks, num_slots_, slot_stride_, TotalBytes());
+  }
 }
 
 inline size_t GdnBlockLayout::ConvLayerOffset(int gdn_layer_idx) const {

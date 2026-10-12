@@ -10,8 +10,8 @@
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
 #include "profiler/profile_event.h"
-#include "runtime/profile_metrics.h"
 #include "runtime/model_perf_tensor_saver.h"
+#include "runtime/profile_metrics.h"
 #include "utils/tensor.h"
 
 #include "models/base/attention_forward_context.h"
@@ -65,6 +65,11 @@ struct ForwardingBuffers {
 
   // Partial block prefix buffer for attn_res [max_token_num, hidden_units].
   TensorBuffer* prefix_residual_buffer = nullptr;
+
+  // attn_output_gate 的 gate_proj 输出 [max_token_num, head_num_per_tp * size_per_head]。
+  // 跨层共享：每层 Forward 内独占（TensorBuffer 的 in_use 保证），下一层开始前已释放。
+  // 仅 use_linear_attn && gdn->attn_output_gate 时非零。
+  TensorBuffer* attn_gate_buffer = nullptr;
 
   // External hidden buffer for speculative decoding (injected by model).
   // When non-null, CommonModel writes hidden states here for the next speculative step.

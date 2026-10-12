@@ -6,6 +6,7 @@
 
 #include <fmt/core.h>
 
+#include "cache_manager/cache_layout/gdn_block_layout.h"
 #include "device/device_utils.h"
 #include "kernels/nvidia/gdn_kernel_wrapper.h"
 #include "layers/nvidia/gdn_snapshot.h"
@@ -103,9 +104,6 @@ GatedDeltaNetAttention::GatedDeltaNetAttention(int layer_idx, LayerCreationConte
   norm_weight_ = creation_context.base_weight->GetModelWeights(prefix + "norm.weight");
 
   // Kernel layer：几何 + 布局派生量收进 GdnAttentionLayerParameters。
-  // layout 纯几何（GdnBlockLayout 公式）在此自算：conv_state_len/state_versions/
-  // num_cache_lines 只依赖 mtp + max_batch（runtime_config），layer_stride 由
-  // conv_dim/head 现算；gdn_layer_idx 按 gdn.IsFullAttentionLayer 逐层数。
   layer_ = std::make_unique<GatedDeltaNetLayer>();
   GdnAttentionLayerParameters params;
   params.layer_idx = layer_idx;
@@ -120,46 +118,18 @@ GatedDeltaNetAttention::GatedDeltaNetAttention(int layer_idx, LayerCreationConte
   params.A_log = A_log_;
   params.dt_bias = dt_bias_;
   params.norm_weight = norm_weight_;
-  {
-    const int mtp = static_cast<int>(creation_context.runtime_config.mtp_step_num);
-    const int state_versions = mtp + 1;
-    const int conv_state_len = gdn.conv_kernel_dim - 1 + mtp;
-    const int num_gdn_layers = [&] {
-      int n = 0;
-      for (int l = creation_context.pipeline_config.lower_layer_idx;
-           l <= creation_context.pipeline_config.upper_layer_idx; ++l) {
-        if (!gdn.IsFullAttentionLayer(static_cast<uint32_t>(l))) ++n;
-      }
-      return n;
-    }();
-    const int num_slots = static_cast<int>(creation_context.runtime_config.SlotPoolCapacity()) + 1;  // +1 NULL slot
-    const size_t conv_slot_bytes = static_cast<size_t>(conv_dim_) * static_cast<size_t>(conv_state_len) * 2;
-    const size_t rec_slot_bytes = static_cast<size_t>(local_num_value_heads) * static_cast<size_t>(gdn.head_v_dim) *
-                                  static_cast<size_t>(gdn.head_k_dim) * 4;
-    const size_t layer_stride =
-        (state_versions == 1)
-            ? conv_slot_bytes + rec_slot_bytes
-            : static_cast<size_t>(num_slots) * (conv_slot_bytes + static_cast<size_t>(state_versions) * rec_slot_bytes);
-    const size_t slot_stride = static_cast<size_t>(num_gdn_layers) * layer_stride;
-    params.num_gdn_layers = num_gdn_layers;
-    params.gdn_layer_idx = [&] {
-      int idx = 0;
-      for (int l = creation_context.pipeline_config.lower_layer_idx; l <= layer_idx; ++l) {
-        if (!gdn.IsFullAttentionLayer(static_cast<uint32_t>(l))) ++idx;
-      }
-      return idx - 1;  // layer_idx 本身是 GDN 层时含自己
-    }();
-    params.conv_state_len = conv_state_len;
-    params.state_versions = state_versions;
-    params.num_cache_lines = num_slots;
-    params.num_slots = num_slots;
-    params.layer_stride = static_cast<int>(layer_stride);
-    params.conv_slot_bytes = static_cast<int>(conv_slot_bytes);
-    params.conv_slot_stride_elems =
-        (state_versions == 1) ? static_cast<int>(slot_stride / 2) : static_cast<int>(conv_slot_bytes / 2);
-    params.rec_row_stride_elems =
-        (state_versions == 1) ? static_cast<int>(slot_stride / 4) : static_cast<int>(rec_slot_bytes / 4);
-  }
+  // 几何取自 GdnBlockLayout（与 state 池分配、meta builder 同源），不在此重算。
+  const GdnBlockLayout layout(*creation_context.base_cfg, creation_context.pipeline_config,
+                              creation_context.runtime_config, /*is_snapshot=*/false, /*quiet=*/true);
+  params.gdn_layer_idx = layout.GdnLayerIndexOf(layer_idx);
+  params.conv_state_len = layout.ConvStateLen();
+  params.state_versions = layout.StateVersionNum();
+  params.num_cache_lines = static_cast<int>(layout.GetNumSlots());
+  params.num_slots = static_cast<int>(layout.GetNumSlots());
+  params.layer_stride = static_cast<int>(layout.PerLayerStride());
+  params.conv_slot_bytes = static_cast<int>(layout.ConvSlotBytes());
+  params.conv_slot_stride_elems = static_cast<int>(layout.ConvSlotStrideElems());
+  params.rec_row_stride_elems = static_cast<int>(layout.RecRowStrideElems());
   // 构造函数不能 return；Init 失败直接诊断终止。
   std::vector<std::any> init_any;
   init_any.push_back(params);
