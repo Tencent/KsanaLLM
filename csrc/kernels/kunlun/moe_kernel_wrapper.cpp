@@ -269,8 +269,6 @@ int XpuMoeFfnPostFusionF32Score(xdnn::Context* ctx, const T* expert_hidden, cons
     ret =
         infer_ops::moe_ffn_post_fusion<XT, TID, float>(ctx, xcast(expert_hidden), moe_index, score_cast,
                                                        /*dequant_score=*/(const float*)nullptr, xcast_m(y), m, n, topk);
-    // 同步：确保 kernel 完成后再让 ctx_guard 析构释放 workspace
-    // xpu_wait(ctx->xpu_stream);
     return ret;
   }
 }
