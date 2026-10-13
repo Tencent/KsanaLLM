@@ -18,8 +18,7 @@ void ModelBuilder::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManage
   block_allocator_manager_ = block_allocator_manager;
 }
 
-void ModelBuilder::SetDraftBlockAllocatorManager(
-    std::shared_ptr<BlockAllocatorManager> draft_block_allocator_manager) {
+void ModelBuilder::SetDraftBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> draft_block_allocator_manager) {
   draft_block_allocator_manager_ = draft_block_allocator_manager;
 }
 
@@ -68,12 +67,13 @@ Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_ou
     if (run_mode != RunMode::kNextN) {
       ReorderInferRequests(running_reqs);
     } else {
-      // ReorderInferRequests also rebuilds logits_offset after the sort. Keep that part:
-      // sampling_token_num is already 1 for this step, so the main-forward offsets are stale.
+      // ReorderInferRequests also rebuilds own_logits_row_num and logits_offset after the sort. Keep that part:
+      // sampling_token_num is already 1 for this step, so the main-forward row counts and offsets are stale.
       size_t logits_offset = 0;
       for (auto& req : running_reqs) {
+        req->own_logits_row_num = ComputeExecutionSamplingTokenNum(req);
         req->logits_offset = logits_offset;
-        logits_offset += req->sampling_token_num;
+        logits_offset += req->own_logits_row_num;
       }
     }
   }
@@ -84,11 +84,11 @@ Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_ou
 
 // BatchShared 激活判据实现（判据说明见 model_builder.h 声明处注释）。
 template <typename T>
-bool ModelBuilder::IsBatchSharedEligible(const std::vector<T> &reqs) {
+bool ModelBuilder::IsBatchSharedEligible(const std::vector<T>& reqs) {
   bool has_input_refit = false;
   bool has_scoring = false;     // 打分请求（"logits"+GATHER_TOKEN_ID，采样阶段跨请求 gather）
   bool has_nonscoring = false;  // 普通生成（无 target）或带 GATHER_ALL target 的请求
-  for (const auto &req : reqs) {
+  for (const auto& req : reqs) {
     if (!req->input_refit_embedding.pos.empty()) {
       has_input_refit = true;
       break;
@@ -97,7 +97,7 @@ bool ModelBuilder::IsBatchSharedEligible(const std::vector<T> &reqs) {
       has_nonscoring = true;
       continue;
     }
-    for (const auto &target : req->request_target) {
+    for (const auto& target : req->request_target) {
       if (target.second.token_reduce_mode == TokenReduceMode::GATHER_TOKEN_ID) {
         has_scoring = true;
       } else {
@@ -110,7 +110,7 @@ bool ModelBuilder::IsBatchSharedEligible(const std::vector<T> &reqs) {
 
 // 自有采样位置数实现（口径说明见 model_builder.h 声明处注释）。
 template <typename T>
-size_t ModelBuilder::ComputeExecutionSamplingTokenNum(const T &req) {
+size_t ModelBuilder::ComputeExecutionSamplingTokenNum(const T& req) {
   if (req->logits_custom_length == 0) {
     return req->sampling_token_num;
   }
@@ -125,7 +125,7 @@ size_t ModelBuilder::ComputeExecutionSamplingTokenNum(const T &req) {
     return req->sampling_token_num;
   }
   size_t own_num = 0;
-  for (const auto &[l, r] : it->second.slice_pos) {
+  for (const auto& [l, r] : it->second.slice_pos) {
     if (static_cast<size_t>(r) >= shared_prefix) {
       own_num += r - std::max(l, static_cast<int>(shared_prefix)) + 1;
     }
@@ -135,8 +135,8 @@ size_t ModelBuilder::ComputeExecutionSamplingTokenNum(const T &req) {
 
 // 显式实例化：ReorderInferRequests 唯一调用点是 executor_running_reqs。
 template bool ModelBuilder::IsBatchSharedEligible<std::shared_ptr<ExecutorInferRequest>>(
-    const std::vector<std::shared_ptr<ExecutorInferRequest>> &);
+    const std::vector<std::shared_ptr<ExecutorInferRequest>>&);
 template size_t ModelBuilder::ComputeExecutionSamplingTokenNum<std::shared_ptr<ExecutorInferRequest>>(
-    const std::shared_ptr<ExecutorInferRequest> &);
+    const std::shared_ptr<ExecutorInferRequest>&);
 
 }  // namespace ksana_llm

@@ -20,6 +20,7 @@
 #include "models/base/gather_index_builder_interface.h"
 #include "models/base/model_delegate.h"
 #include "models/base/model_input.h"
+#include "models/eagle3/eagle3_llama_decoder_layer.h"
 #include "runtime/speculative/eagle3/eagle3_decoder.h"
 #include "test.h"
 #include "utils/memory_utils.h"
@@ -208,7 +209,7 @@ class Eagle3DraftRuntimeCudaTest : public testing::Test {
 
   std::shared_ptr<FakeWeight> MakeWeights() {
     auto weights = std::make_shared<FakeWeight>(0);
-    const std::string prefix = "model.layers.0.";
+    const std::string prefix = "eagle3.model.layers.0.";
     weights->CreateWeight("eagle3.fc.weight", {3 * kHiddenSize, kHiddenSize}, TYPE_BF16,
                           MemoryLocation::LOCATION_DEVICE);
     weights->CreateWeight("eagle3.norm.weight", {kHiddenSize}, TYPE_BF16, MemoryLocation::LOCATION_DEVICE);
@@ -254,6 +255,13 @@ class Eagle3DraftRuntimeCudaTest : public testing::Test {
 
 TEST_F(Eagle3DraftRuntimeCudaTest, InitBuildsDraftModulesAndRightSizedStorageWithoutCheckpoint) {
   auto weights = MakeWeights();
+  // Target layer 0 owns the same local names with the same shapes; the draft must not bind them.
+  weights->CreateWeight("model.layers.0.input_layernorm.weight", {kHiddenSize}, TYPE_BF16,
+                        MemoryLocation::LOCATION_DEVICE);
+  weights->CreateWeight("model.layers.0.self_attn.o_proj.weight", {kHiddenSize, kHiddenSize}, TYPE_BF16,
+                        MemoryLocation::LOCATION_DEVICE);
+  weights->CreateWeight("model.layers.0.mlp.gate_up_proj.weight", {kHiddenSize, 2 * kIntermediateSize}, TYPE_BF16,
+                        MemoryLocation::LOCATION_DEVICE);
   LayerCreationContext target_creation_context;
   target_creation_context.Init(weights, context_, 0, pipeline_config_, *target_config_, runtime_config_,
                                &buffer_manager_);
@@ -276,6 +284,14 @@ TEST_F(Eagle3DraftRuntimeCudaTest, InitBuildsDraftModulesAndRightSizedStorageWit
   EXPECT_NE(runtime.gather_layer_, nullptr);
   EXPECT_NE(draft_head.norm, nullptr);
   EXPECT_NE(draft_head.lm_head, nullptr);
+  auto draft_layer = std::dynamic_pointer_cast<Eagle3LlamaDecoderLayer>(runtime.layer_);
+  ASSERT_NE(draft_layer, nullptr);
+  EXPECT_EQ(draft_layer->input_layernorm_->weight_.GetPtr<void>(),
+            weights->GetModelWeights("eagle3.model.layers.0.input_layernorm.weight").GetPtr<void>());
+  EXPECT_EQ(draft_layer->mha_->attentions_->attn_o_projs_->weight_.GetPtr<void>(),
+            weights->GetModelWeights("eagle3.model.layers.0.self_attn.o_proj.weight").GetPtr<void>());
+  EXPECT_EQ(draft_layer->mlp_->mlp_gate_up_projs_->weight_.GetPtr<void>(),
+            weights->GetModelWeights("eagle3.model.layers.0.mlp.gate_up_proj.weight").GetPtr<void>());
   EXPECT_EQ(runtime.aux_storage_.shape, (std::vector<size_t>{runtime_config_.max_step_token_num, 3 * kHiddenSize}));
   EXPECT_EQ(runtime.gathered_storage_.shape,
             (std::vector<size_t>{runtime_config_.max_step_token_num, 3 * kHiddenSize}));

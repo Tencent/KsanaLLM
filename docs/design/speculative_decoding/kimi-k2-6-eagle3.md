@@ -25,6 +25,7 @@ Kimi-K2.6 Target 由 61 层 MLA 组成，Eagle3 checkpoint 在 Target 之外提�
 | 无 `draft_model/`，或架构不是 `LlamaForCausalLMEagle3` | 保持 Target-only，不创建 Eagle3 执行链 |
 | `eagle3_step_num=0` | 保持 Target-only，不创建 Draft allocator |
 | 有效 Eagle3 checkpoint 且 `eagle3_step_num>0` | 启用 Eagle3 |
+| Eagle3 与自定义 logits 打分请求 | 保留 Target 打分；Draft 前向和采样副本只生成候选 token，不输出打分结果 |
 | 已识别 Eagle3、`eagle3_step_num>0`，但 shape、RoPE、hidden、vocab 或残差配置不兼容 | 启动失败，不静默降级 |
 | `kv_cache.dtype=auto` | 使用解析后的默认 KV dtype |
 | `kv_cache.dtype=fp8_e4m3` | Target/Draft 两池使用 E4M3 KV；Draft Q 使用连续 FP8 workspace |
@@ -101,12 +102,15 @@ Draft 第一步执行 `3H -> H` 的 FC，并与当前 token embedding 组合；�
 
 ### 5.2 层号契约
 
-Draft 权重和执行逻辑层号保持 61，用于模型层路由和进度语义；Draft KV cache 的物理层号固定为 0，用于单层 MHA pool 寻址。两种层号不能合并：
+Draft 逻辑层号 `draft_layer_idx` 保持 61，用于 aux 抓取和日志；Draft 模块的本地层号与 Draft KV cache 的物理层号固定为 0，用于单层 MHA pool 寻址。两种层号不能合并：
 
 ```text
-logical execution layer = 61
+logical Draft layer     = 61
+local Draft layer       = 0
 physical Draft KV layer = 0
 ```
+
+Draft 与 Target 共用一张权重表，而本地层号 0 生成的 `model.layers.0.*` 也是 Target 第 0 层的权重名。因此 Draft 层权重存为 `eagle3.model.layers.0.*`，Draft 模块查权重时经过 `Eagle3DraftWeight`（`eagle3_draft_weight.h`）：本地 `model.layers.0.*` 转到 `eagle3.model.layers.0.*`；FC、norm 和 lm_head 本身就是 `eagle3.*`，原样透传。它只转发查询，不复制显存，也不修改 Target 权重表。
 
 ### 5.3 Target 验证顺序
 
@@ -149,6 +153,10 @@ Draft forward 会临时改写请求字段。共享的 `MtpStateGuard` 在构造�
 5. `sampling_token_num`。
 
 `sampling_token_num` 必须恢复到进入 Draft forward 前的 Target 验证容量。该 guard 同时被 MTP、DSpark 和 Eagle3 使用，新增字段时必须验证三个调用方的语义，并覆盖正常退出与栈展开恢复。
+
+`own_logits_row_num` 和 `logits_offset` 不由 guard 恢复。Eagle3 Draft forward 不重排请求（Draft hidden 按上一轮主 forward 的行序打包），但 `ModelBuilder` 仍按当前 `sampling_token_num` 重算这两项，不能沿用主 forward 的采样行数。
+
+自定义 logits 的 slice 只描述 Target 打分位置。Draft 的 `ForwardRequest` 副本（`ModelBuilder` kNextN）和 `SamplingRequest` 副本（`ModelSampler` 非 main 采样）将 `logits_custom_length` 置零、`request_target` 换成空 map；原请求及其缓存保留 Target 打分配置。混合 batch 的普通生成请求照常执行 Draft，保持配对的 Draft KV 更新。
 
 ## 7. Target/Draft 双 KV 池
 
@@ -244,6 +252,8 @@ revision 2 在 8 卡 H20 容器中完成：
 - 覆盖 global-cache 启动门禁、五字段状态恢复、Eagle3 独占、双向兼容、资源聚合、cache layout、FP8 stride、allocator IPC 和基础 attention 参数契约；
 - `LayerTest.AttentionLayerTest` 加载到 `flash_attn_3` 3.0.0b1。
 
+自定义 logits 修复另有 2 个 CUDA 定向用例（`model_sampler_test`）：打分与普通生成混合 batch 的 Draft 前向/采样副本，以及 Draft 采样后 Target 概率和 input logprobs 不被覆盖；两者在修复前的代码上均失败。
+
 这些结果证明编译、单元契约和基础 FA3 依赖可用，但不等价于真实 Kimi paged FA3 服务验收。
 
 ### 10.2 尚未完成
@@ -254,6 +264,8 @@ revision 2 在 8 卡 H20 容器中完成：
 - Eagle3 与全部冲突机制的完整启动矩阵；
 - `auto` 和 `fp8_e4m3` 下 GSM8K、32K-64K、64K-128K 请求全部成功；
 - 真实长上下文稳定性、精度和接受率；
+- 同一真实模型开启/关闭 Eagle3 的 Target 打分一致性（`not_run`）；
+- 同一真实模型 `topk=1` 的生成 token 序列一致性（`not_run`）；
 - 相同口径下 KsanaLLM 与线上 SGLang 的性能比较。
 
 性能比较不预设数值门槛，但必须保留双方版本、镜像、模型、硬件、请求集、并发、采样参数、吞吐、延迟和精度记录，缺任一侧配置或结果都不能称为同口径比较。
@@ -282,6 +294,7 @@ revision 2 在 8 卡 H20 容器中完成：
 - global/remote cache 是否仍被启动门禁保护；
 - FA3 参数改写是否只发生在 Eagle3 Draft 边界；
 - E4M3 Q 的 source/destination stride 是否分别传递；
+- 新增 Target 架构或放宽 BatchShared 时，Draft 自有行数和共享前缀布局是否仍然一致；
 - 单测结果是否被错误表述为真实模型 Integration 结果。
 
 ## 13. 参考

@@ -13,6 +13,7 @@
 #include "models/base/forwarding_context.h"
 #include "models/eagle3/eagle3_decoder_layer.h"
 #include "models/eagle3/eagle3_draft_config.h"
+#include "models/eagle3/eagle3_draft_weight.h"
 #include "models/llama/llama_model_config.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
@@ -43,9 +44,9 @@ Status Eagle3DraftRuntime::Init(LayerCreationContext& target_creation_context,
   draft_pipeline_config.upper_layer_idx = kEagle3DraftLocalLayerIdx;
   draft_pipeline_config.lower_nextn_layer_idx = -1;
   draft_pipeline_config.upper_nextn_layer_idx = -1;
-  creation_context.Init(target_creation_context.base_weight, target_creation_context.context,
-                        target_creation_context.rank, draft_pipeline_config, *draft_cfg_,
-                        target_creation_context.runtime_config, target_creation_context.buffer_mgr_);
+  creation_context.Init(std::make_shared<Eagle3DraftWeight>(target_creation_context.base_weight),
+                        target_creation_context.context, target_creation_context.rank, draft_pipeline_config,
+                        *draft_cfg_, target_creation_context.runtime_config, target_creation_context.buffer_mgr_);
   ModelCreationConfig creation_config;
   creation_config.Init(*draft_cfg_, target_creation_context.runtime_config, cos_sin_cache_, compress_cos_sin_cache,
                        PositionEncoding::ROPE, false, 1, nullptr, nullptr);

@@ -19,9 +19,11 @@ for BM in "${Candidate_BLOCK_SIZE_M[@]}"; do
     for CT in "${Candidate_Types[@]}"; do
         for CQ in "${Candidate_Quant[@]}"; do
             for GS in "${Candidate_GROUP_SIZE[@]}"; do
+                # Match UpdateMoeWna16BlockConfig: BLOCK_SIZE_K = min(128, group_size) for correct scale indexing.
+                BK=$(( GS < 128 ? GS : 128 ))
                 for TK in "${Candidate_TOP_K[@]}"; do
                     python $DIR/fused_moe_gptq_int4_fp8_kernel.py \
-                        --BLOCK_SIZE_M $BM --BLOCK_SIZE_N 128 --BLOCK_SIZE_K 128 --GROUP_SIZE_M 1 \
+                        --BLOCK_SIZE_M $BM --BLOCK_SIZE_N 128 --BLOCK_SIZE_K $BK --GROUP_SIZE_M 1 \
                         --MUL_ROUTED_WEIGHT "False" --top_k $TK \
                         --compute_type $CT \
                         --group_size $GS \
@@ -30,7 +32,7 @@ for BM in "${Candidate_BLOCK_SIZE_M[@]}"; do
                         --output_dir $OUTPUT_DIR --tune
 
                     python $DIR/fused_moe_gptq_int4_fp8_kernel.py \
-                        --BLOCK_SIZE_M $BM --BLOCK_SIZE_N 128 --BLOCK_SIZE_K 128 --GROUP_SIZE_M 1 \
+                        --BLOCK_SIZE_M $BM --BLOCK_SIZE_N 128 --BLOCK_SIZE_K $BK --GROUP_SIZE_M 1 \
                         --MUL_ROUTED_WEIGHT "True" --top_k 1 \
                         --compute_type $CT \
                         --group_size $GS \

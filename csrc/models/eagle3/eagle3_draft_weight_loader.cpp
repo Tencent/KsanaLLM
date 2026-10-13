@@ -43,7 +43,7 @@ Status FuseQkv(const std::unordered_map<std::string, Tensor>& host_draft_weights
   STATUS_CHECK_RETURN(weight_loader.PermuteWeight(fused_tensor, {1, 0}, dev_rank));
 
   const std::string runtime_name =
-      "model.layers." + std::to_string(kEagle3DraftLocalLayerIdx) + ".self_attn.query_key_value.weight";
+      "eagle3.model.layers." + std::to_string(kEagle3DraftLocalLayerIdx) + ".self_attn.query_key_value.weight";
   dev_weights_map[runtime_name] = fused_tensor;
   return Status();
 }
@@ -88,7 +88,9 @@ Status Eagle3DraftWeightLoader::Load(std::unordered_map<std::string, Tensor>& de
                        fmt::format("EAGLE3 attention dimensions q={} and kv={} must divide attention TP {}.", q_dim,
                                    kv_dim, attn_tp_size));
 
-  const std::string layer_prefix = "model.layers." + std::to_string(kEagle3DraftLocalLayerIdx) + ".";
+  // This is the Target's weight table, which already holds Target layer 0 as `model.layers.0.*`. Keep the draft
+  // layer under `eagle3.` so it cannot overwrite them; Eagle3DraftWeight redirects the draft's lookups here.
+  const std::string layer_prefix = "eagle3.model.layers." + std::to_string(kEagle3DraftLocalLayerIdx) + ".";
   STATUS_CHECK_RETURN(
       FuseQkv(host_draft_weights, common_weight_loader_, context_, attn_tp_size, dev_rank, dev_weights_map));
   std::vector<std::string> loaded_runtime_names = {layer_prefix + "self_attn.query_key_value.weight"};

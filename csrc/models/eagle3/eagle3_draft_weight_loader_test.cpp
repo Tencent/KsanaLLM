@@ -145,7 +145,7 @@ TEST_F(Eagle3DraftWeightLoaderTest, LoadsSyntheticCheckpointAndPublishesRuntimeL
 
   ASSERT_TRUE(loader->Load(device_weights_, /*dev_rank=*/0).OK());
   ASSERT_EQ(device_weights_.size(), 10u);
-  const std::string prefix = "model.layers.0.";
+  const std::string prefix = "eagle3.model.layers.0.";
   const std::string qkv_name = prefix + "self_attn.query_key_value.weight";
   const std::string gate_up_name = prefix + "mlp.gate_up_proj.weight";
 
@@ -175,6 +175,39 @@ TEST_F(Eagle3DraftWeightLoaderTest, LoadsSyntheticCheckpointAndPublishesRuntimeL
   EXPECT_EQ(device_weights_.count("embed_tokens.weight"), 0u);
   EXPECT_EQ(device_weights_.count("unused.weight"), 0u);
   EXPECT_EQ(device_weights_.count(prefix + "unused.weight"), 0u);
+}
+
+TEST_F(Eagle3DraftWeightLoaderTest, PreservesTargetWeightsInSharedMap) {
+  SaveCheckpoint(/*include_unknown=*/false);
+  const std::vector<std::string> target_names = {"model.layers.0.self_attn.query_key_value.weight",
+                                                 "model.layers.0.self_attn.o_proj.weight",
+                                                 "model.layers.0.input_layernorm.weight",
+                                                 "model.layers.0.hidden_norm.weight",
+                                                 "model.layers.0.post_attention_layernorm.weight",
+                                                 "model.layers.0.mlp.gate_proj.weight",
+                                                 "model.layers.0.mlp.up_proj.weight",
+                                                 "model.layers.0.mlp.gate_up_proj.weight",
+                                                 "model.layers.0.mlp.down_proj.weight",
+                                                 "model.embed_tokens.weight",
+                                                 "model.norm.weight",
+                                                 "lm_head.weight"};
+  Tensor target_weight(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1, 1});
+  const float sentinel = 42.0f;
+  Memcpy(target_weight.GetPtr<void>(), &sentinel, sizeof(sentinel), MEMCPY_HOST_TO_DEVICE);
+  for (const auto& name : target_names) {
+    device_weights_.emplace(name, target_weight);
+  }
+
+  auto loader = MakeLoader();
+  ASSERT_TRUE(loader->Load(device_weights_, /*dev_rank=*/0).OK());
+  EXPECT_EQ(device_weights_.size(), target_names.size() + 10u);
+  for (const auto& name : target_names) {
+    ASSERT_EQ(device_weights_.count(name), 1u) << name;
+    const Tensor& weight = device_weights_.at(name);
+    EXPECT_EQ(weight.GetPtr<void>(), target_weight.GetPtr<void>()) << name;
+    EXPECT_EQ(weight.shape, target_weight.shape) << name;
+    EXPECT_FLOAT_EQ(ReadFloat(weight, 0, 0), sentinel) << name;
+  }
 }
 
 TEST_F(Eagle3DraftWeightLoaderTest, CastsAllPublishedWeightsToRequestedType) {
