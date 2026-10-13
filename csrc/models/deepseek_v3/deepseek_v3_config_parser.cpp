@@ -260,8 +260,7 @@ Status DeepSeekV3ConfigParser::ParseQuantConfig(const nlohmann::json &config_jso
       // Look for the pattern: a layer has both .weight and .weight_scale entries
       bool has_int8_with_scale = false;
       for (auto it = weight_map.begin(); it != weight_map.end(); ++it) {
-        const std::string &name = it.key();
-        if (name.find(".weight_scale") != std::string::npos && name.find("norm") == std::string::npos) {
+        if (IsW4A8KlxWeightScaleKey(it.key())) {
           has_int8_with_scale = true;
           break;
         }

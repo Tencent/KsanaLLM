@@ -238,6 +238,13 @@ Status DeepSeekV4ConfigParser::ParseQuantConfig(const nlohmann::json &config_jso
       ParseCompressedTensorsQuantConfig(quantization_config, deepseek_v4_config->moe != nullptr,
                                         deepseek_v4_config->quant_config, deepseek_v4_config->sub_quant_configs);
       deepseek_v4_config->is_compressed_tensors = true;
+    } else if (quant_method == "w4a8_int4") {
+      // Kunlun checkpoint format: INT8 weights with per-row fp32 scales, dynamic per-token activation.
+#ifndef ENABLE_KUNLUN
+      // Fail at configuration, before any weight name or tensor is read. The loader repeats this check as a backstop.
+      KLLM_THROW("w4a8_int4 (W4A8_KLX) checkpoint requires a Kunlun build");
+#endif  // ENABLE_KUNLUN
+      ParseW4A8KlxQuantConfig(deepseek_v4_config->quant_config);
     } else if (quant_method == "mixed") {
       auto configs = quantization_config["configs"];
       for (auto it = configs.begin(); it != configs.end(); ++it) {

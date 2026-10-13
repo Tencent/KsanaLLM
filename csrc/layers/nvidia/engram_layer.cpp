@@ -1,0 +1,33 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "layers/engram_layer.h"
+
+#include "layers/engram_compute.h"
+
+namespace ksana_llm {
+
+// CUDA kernels take the raw stream directly, so the layer forwards it to the launcher without a context lookup.
+Status EngramLayer::Dequant(const void* fp8_data, const void* e8m0_scale, void* bf16_out, int64_t element_num,
+                            int block_size, Stream& stream) {
+  LaunchEngramDequant(fp8_data, e8m0_scale, bf16_out, element_num, block_size, stream.Get());
+  return Status();
+}
+
+// Same stream forwarding as Dequant.
+Status EngramLayer::CastF16ToBf16(const void* fp16_in, void* bf16_out, int64_t element_num, Stream& stream) {
+  LaunchEngramCastF16ToBf16(fp16_in, bf16_out, element_num, stream.Get());
+  return Status();
+}
+
+// Same stream forwarding as Dequant; the CUDA gate applies the image-token mask itself.
+Status EngramLayer::Gate(const void* residual, const void* kv, const void* q_weight, const void* k_weight, void* out,
+                         int token_num, int hc_mult, int hidden_dim, float eps, Stream& stream,
+                         const int32_t* input_ids, int32_t image_token_id) {
+  LaunchEngramGate(residual, kv, q_weight, k_weight, out, token_num, hc_mult, hidden_dim, eps, stream.Get(),
+                   input_ids, image_token_id);
+  return Status();
+}
+
+}  // namespace ksana_llm

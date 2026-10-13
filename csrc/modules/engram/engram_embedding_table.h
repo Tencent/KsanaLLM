@@ -23,8 +23,12 @@ struct EngramTableConfig {
   // so nothing is copied); device uploads only this rank's shard.
   bool embed_on_device = false;
 
+  // fp8 scale granularity along the embedding dim. Named so callers can keep a non-zero value for fp16
+  // tables, which carry no scale: two sites treat 0 as "geometry not known yet" and reject the layer.
+  static constexpr int kDefaultBlockSize = 32;
+
   // fp8 scale granularity along the embedding dim.
-  int block_size = 32;
+  int block_size = kDefaultBlockSize;
 
   // Worker threads used for the host-side gather.
   int gather_thread_num = 4;
@@ -38,9 +42,10 @@ class EngramEmbeddingTable {
  public:
   ~EngramEmbeddingTable();
 
-  // `weight` is [rows_total, head_dim] fp8 e4m3, `scale` is [rows_total, head_dim / block_size]
-  // fp8 e8m0; both live on the host and are unsharded. The host buffers must outlive this object
-  // in host mode, since only a view of them is kept.
+  // `weight` is [rows_total, head_dim], either fp8 e4m3 with a `scale` of [rows_total, head_dim / block_size]
+  // fp8 e8m0, or fp16 with no scale (pass an empty `scale`; the checkpoint's Engram tables are fp16). Both live
+  // on the host and are unsharded. The host buffers must outlive this object in host mode, since only a view of
+  // them is kept.
   Status Init(const Tensor& weight, const Tensor& scale, const EngramTableConfig& config,
               std::shared_ptr<Context> context);
 
@@ -50,6 +55,11 @@ class EngramEmbeddingTable {
   size_t row_offset() const { return row_offset_; }
   size_t head_dim() const { return head_dim_; }
   size_t scale_dim() const { return scale_dim_; }
+  // Bytes per gathered weight row (head_dim * element size).
+  size_t row_bytes() const { return row_bytes_; }
+  DataType weight_dtype() const { return weight_dtype_; }
+  // False for an fp16 table, which carries no per-block scale and must not call GatherScale.
+  bool has_scale() const { return has_scale_; }
 
   // Translate global hash ids into this rank's row numbers. Ids owned by another shard map to
   // rows_local(), the sentinel zero row.
@@ -75,6 +85,9 @@ class EngramEmbeddingTable {
   size_t row_offset_ = 0;
   size_t head_dim_ = 0;
   size_t scale_dim_ = 0;
+  DataType weight_dtype_ = TYPE_FP8_E4M3;
+  size_t row_bytes_ = 0;
+  bool has_scale_ = true;
 
   // Host mode: views into the caller's buffers, starting at this rank's shard.
   const uint8_t* weight_host_ = nullptr;

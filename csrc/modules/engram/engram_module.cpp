@@ -8,7 +8,7 @@
 #include <unordered_map>
 
 #include "device/device_utils.h"
-#include "layers/engram_compute.h"
+#include "layers/engram_layer.h"
 #include "layers/layer_exec_context.h"
 #include "modules/basic/linear.h"
 #include "modules/engram/engram_embedding_table.h"
@@ -52,6 +52,8 @@ struct EngramModule::Impl {
   // (SubmitStep, ApplyLayer, AllReduceInPlace) must use the ForwardingContext
   // parameter instead, which identifies the active inference context.
   LayerCreationContext* creation_context = nullptr;
+  // The backend compute steps (dequant, cast, gate). Created in Init; the module never calls a device kernel directly.
+  std::shared_ptr<EngramLayer> compute_layer;
   int hc_mult = 1;
   size_t hidden_units = 0;
   float layernorm_eps = 1e-6f;
@@ -196,17 +198,24 @@ void EngramModule::Impl::PrefetchAllLayers(Stream& h2d_stream) {
     }
     layer.table.BuildLocalIndices(layer_hashes.data(), lookup_num, layer.local_indices);
 
+    // fp16 tables carry no scale: only the weight rows are gathered and copied.
+    const bool has_scale = layer.table.has_scale();
+    const size_t row_bytes = layer.table.row_bytes();
     if (config.embed_on_device) {
       layer.table.GatherWeight(layer.local_indices.data(), lookup_num, layer.dev_gathered.GetPtr<void>(), &h2d_stream);
-      layer.table.GatherScale(layer.local_indices.data(), lookup_num, layer.dev_gathered_scale.GetPtr<void>(),
-                              &h2d_stream);
+      if (has_scale) {
+        layer.table.GatherScale(layer.local_indices.data(), lookup_num, layer.dev_gathered_scale.GetPtr<void>(),
+                                &h2d_stream);
+      }
     } else {
       layer.table.GatherWeight(layer.local_indices.data(), lookup_num, layer.host_gathered.GetPtr<void>());
-      layer.table.GatherScale(layer.local_indices.data(), lookup_num, layer.host_gathered_scale.GetPtr<void>());
-      MemcpyAsync(layer.dev_gathered.GetPtr<void>(), layer.host_gathered.GetPtr<void>(), lookup_num * head_dim,
+      MemcpyAsync(layer.dev_gathered.GetPtr<void>(), layer.host_gathered.GetPtr<void>(), lookup_num * row_bytes,
                   MEMCPY_HOST_TO_DEVICE, h2d_stream);
-      MemcpyAsync(layer.dev_gathered_scale.GetPtr<void>(), layer.host_gathered_scale.GetPtr<void>(),
-                  lookup_num * scale_dim, MEMCPY_HOST_TO_DEVICE, h2d_stream);
+      if (has_scale) {
+        layer.table.GatherScale(layer.local_indices.data(), lookup_num, layer.host_gathered_scale.GetPtr<void>());
+        MemcpyAsync(layer.dev_gathered_scale.GetPtr<void>(), layer.host_gathered_scale.GetPtr<void>(),
+                    lookup_num * scale_dim, MEMCPY_HOST_TO_DEVICE, h2d_stream);
+      }
     }
   }
 
@@ -289,6 +298,9 @@ Status EngramModule::Init(const EngramModuleConfig& config, LayerCreationContext
     EventCreateWithFlags(&impl_->ar_ready_event_, EVENT_DISABLE_TIMING);
   }
 
+  impl_->compute_layer = std::make_shared<EngramLayer>();
+  impl_->compute_layer->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
+
   impl_->initialized = true;
   return Status();
 }
@@ -334,9 +346,12 @@ Status EngramModule::AddLayer(int layer_idx, const EngramLayerWeights& weights) 
                   fmt::format("engram layer {}: embed_weight must be [{}, {}], got {}", layer_idx, expected_rows,
                               head_dim, Vector2Str(weights.embed_weight.shape)));
   }
-  const size_t scale_dim = weights.embed_scale.shape.size() == 2 ? weights.embed_scale.shape[1] : 0;
-  if (weights.embed_scale.shape.size() != 2 || weights.embed_scale.shape[0] != static_cast<size_t>(expected_rows) ||
-      weights.embed_scale.shape[1] != scale_dim) {
+  // fp16 tables are unscaled (empty embed_scale); fp8 tables must carry a [rows, head_dim / block] e8m0 scale.
+  const bool has_scale = weights.embed_weight.dtype == TYPE_FP8_E4M3;
+  const size_t scale_dim = has_scale && weights.embed_scale.shape.size() == 2 ? weights.embed_scale.shape[1] : 0;
+  if (has_scale && (weights.embed_scale.shape.size() != 2 ||
+                    weights.embed_scale.shape[0] != static_cast<size_t>(expected_rows) ||
+                    weights.embed_scale.shape[1] != scale_dim)) {
     return Status(RetCode::RET_INVALID_ARGUMENT,
                   fmt::format("engram layer {}: embed_scale must be [{}, {}], got {}", layer_idx, expected_rows,
                               scale_dim, Vector2Str(weights.embed_scale.shape)));
@@ -353,7 +368,11 @@ Status EngramModule::AddLayer(int layer_idx, const EngramLayerWeights& weights) 
   table_config.tensor_parallel_size =
       static_cast<int>(impl_->creation_context->context->global->GetTensorParallelSize());
   table_config.embed_on_device = impl_->config.embed_on_device;
-  table_config.block_size = scale_dim > 0 ? static_cast<int>(head_dim / scale_dim) : 0;
+  // block_size is the fp8 scale granularity, so only a table that has a scale can derive it. An fp16 table keeps
+  // the config default: 0 is not a valid value here, because Impl::block_size feeds both EnsureStepBuffers (which
+  // rejects 0 as "not known yet") and PrefetchAllLayers' unconditional head_dim / block_size.
+  const int block_size = scale_dim > 0 ? static_cast<int>(head_dim / scale_dim) : EngramTableConfig::kDefaultBlockSize;
+  table_config.block_size = block_size;
   table_config.gather_thread_num = impl_->config.gather_thread_num;
   STATUS_CHECK_RETURN(
       state->table.Init(weights.embed_weight, weights.embed_scale, table_config, impl_->creation_context->context));
@@ -371,20 +390,29 @@ Status EngramModule::AddLayer(int layer_idx, const EngramLayerWeights& weights) 
   state->q_weight = weights.q_weight;
   state->k_weight = weights.k_weight;
 
-  impl_->block_size = scale_dim > 0 ? head_dim / scale_dim : 0;
+  // Same value as table_config.block_size, kept on Impl because the shared step buffers and the per-layer launches
+  // are sized from it. Non-zero for fp16 tables too -- see the derivation above.
+  impl_->block_size = static_cast<size_t>(block_size);
   STATUS_CHECK_RETURN(impl_->EnsureStepBuffers());
 
   const size_t max_tokens = impl_->config.max_token_num;
   const size_t n_cols = static_cast<size_t>(impl_->meta.n_hash_cols());
-  state->dev_gathered = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {max_tokens * n_cols * head_dim});
-  state->dev_gathered_scale = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E8M0, {max_tokens * n_cols * scale_dim});
+  // Gather buffers are sized in the table's element width: fp8 rows are 1 byte per value, fp16 rows 2.
+  const DataType gather_dtype = weights.embed_weight.dtype;
+  state->dev_gathered = Tensor(MemoryLocation::LOCATION_DEVICE, gather_dtype, {max_tokens * n_cols * head_dim});
+  if (has_scale) {
+    state->dev_gathered_scale =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E8M0, {max_tokens * n_cols * scale_dim});
+  }
   // In host mode the gather happens on CPU first and the result is copied to device later,
   // so both host and device buffers are needed.  In device mode the table is on GPU and the
   // gather writes directly to dev_gathered — the host buffers are unused.
   if (!impl_->config.embed_on_device) {
-    state->host_gathered = Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP8_E4M3, {max_tokens * n_cols * head_dim});
-    state->host_gathered_scale =
-        Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP8_E8M0, {max_tokens * n_cols * scale_dim});
+    state->host_gathered = Tensor(MemoryLocation::LOCATION_HOST, gather_dtype, {max_tokens * n_cols * head_dim});
+    if (has_scale) {
+      state->host_gathered_scale =
+          Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP8_E8M0, {max_tokens * n_cols * scale_dim});
+    }
   }
 
   impl_->layers.emplace(layer_idx, std::move(state));
@@ -621,9 +649,30 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
     return Status();
   }
 
-  LaunchEngramDequant(layer.dev_gathered.GetPtr<void>(), layer.dev_gathered_scale.GetPtr<void>(),
-                      impl_->dev_dequantized.GetPtr<void>(), static_cast<int64_t>(lookup_num * head_dim),
-                      static_cast<int>(impl_->block_size), stream.Get());
+#ifdef ENABLE_KUNLUN
+  // The Kunlun dequant kernel is written for a fixed 256-wide row: it derives its row count as
+  // element_num / 256 (kEngramHeadDim in kernels/kunlun/engram_kernel_wrapper.cpp), and this call passes only
+  // `lookup_num * head_dim`, never the row width. A head_dim of 128 whose product still divides by 256 would
+  // therefore be read as half as many, twice-as-wide rows and silently dequantize only part of the data. The
+  // fp16 cast in the else branch makes no row-width assumption itself, but the geometry is pinned for both so a
+  // non-256 config fails loudly on whichever path runs first instead of corrupting only the fp8 layers.
+  // engram_head_dim comes from config.json and is only checked for `> 0` on the way in
+  // (deepseek_v41_config_parser.cpp:47, engram_meta.cpp:187), so the geometry has to be pinned here.
+  KLLM_CHECK_WITH_INFO(head_dim == 256,
+                       fmt::format("engram head_dim must be 256 for the Kunlun kernels, got {}", head_dim));
+#endif  // ENABLE_KUNLUN
+
+  // fp8 rows are dequantized with their per-block scale; fp16 rows (checkpoint format) only need a cast.
+  if (layer.table.has_scale()) {
+    STATUS_CHECK_RETURN(impl_->compute_layer->Dequant(
+        layer.dev_gathered.GetPtr<void>(), layer.dev_gathered_scale.GetPtr<void>(),
+        impl_->dev_dequantized.GetPtr<void>(), static_cast<int64_t>(lookup_num * head_dim),
+        static_cast<int>(impl_->block_size), stream));
+  } else {
+    STATUS_CHECK_RETURN(impl_->compute_layer->CastF16ToBf16(layer.dev_gathered.GetPtr<void>(),
+                                                            impl_->dev_dequantized.GetPtr<void>(),
+                                                            static_cast<int64_t>(lookup_num * head_dim), stream));
+  }
 
   Tensor dequantized_view(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {tokens, n_cols * head_dim},
                           impl_->dev_dequantized.GetPtr<void>());
@@ -649,10 +698,11 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
 
   KLLM_CHECK_WITH_INFO(input_ids == nullptr || (input_ids->dtype == TYPE_INT32 && input_ids->shape[0] == tokens),
                        "Engram VL input_ids must be int32 and token-aligned");
-  LaunchEngramGate(residual[0].GetPtr<void>(), impl_->dev_kv.GetPtr<void>(), layer.q_weight.GetPtr<void>(),
-                   layer.k_weight.GetPtr<void>(), residual[0].GetPtr<void>(), static_cast<int>(tokens), impl_->hc_mult,
-                   static_cast<int>(impl_->hidden_units), impl_->layernorm_eps, stream.Get(),
-                   input_ids == nullptr ? nullptr : input_ids->GetPtr<int32_t>(), image_token_id);
+  STATUS_CHECK_RETURN(impl_->compute_layer->Gate(
+      residual[0].GetPtr<void>(), impl_->dev_kv.GetPtr<void>(), layer.q_weight.GetPtr<void>(),
+      layer.k_weight.GetPtr<void>(), residual[0].GetPtr<void>(), static_cast<int>(tokens), impl_->hc_mult,
+      static_cast<int>(impl_->hidden_units), impl_->layernorm_eps, stream,
+      input_ids == nullptr ? nullptr : input_ids->GetPtr<int32_t>(), image_token_id));
   return Status();
 }
 

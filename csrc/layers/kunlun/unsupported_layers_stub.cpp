@@ -205,37 +205,6 @@ Status DSparkLayer::ForwardLogitsAdd(const void*, const void*, float*, int, int,
   KLLM_THROW("DSparkLayer not supported on Kunlun.");
 }
 
-// MhcLayer
-Status MhcLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
-                      std::shared_ptr<Context> context, int rank) {
-  return BaseLayer::Init(parameters, runtime_config, context, rank);
-}
-Status MhcLayer::ForwardPreWithNorm(const Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*, Tensor*,
-                                    Tensor*, Tensor*, Tensor*, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("MhcLayer not supported on Kunlun.");
-}
-Status MhcLayer::ForwardPost(const Tensor*, const Tensor*, const Tensor*, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("MhcLayer not supported on Kunlun.");
-}
-Status MhcLayer::ForwardInitial(const Tensor*, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("MhcLayer not supported on Kunlun.");
-}
-Status MhcLayer::ForwardFinal(const Tensor*, const Tensor*, const Tensor*, const Tensor*, Tensor*, Tensor*, Tensor*,
-                              const LayerExecContext&) {
-  KLLM_THROW("MhcLayer not supported on Kunlun.");
-}
-Status MhcLayer::ForwardPreShift(const Tensor*, const Tensor*, const Tensor*, const Tensor*, Tensor*, Tensor*, Tensor*,
-                                 Tensor*, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("MhcLayer not supported on Kunlun.");
-}
-Status MhcLayer::ForwardApplyWithNormShift(const Tensor*, const Tensor*, const Tensor*, Tensor*,
-                                           const LayerExecContext&) {
-  KLLM_THROW("MhcLayer not supported on Kunlun.");
-}
-Status MhcLayer::ForwardApplyShift(const Tensor*, const Tensor*, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("MhcLayer not supported on Kunlun.");
-}
-
 // MlaOutputGateLayer
 Status MlaOutputGateLayer::Forward(const Tensor*, const Tensor*, Tensor*, const LayerExecContext&) {
   KLLM_THROW("MlaOutputGateLayer not supported on Kunlun.");
@@ -271,18 +240,5 @@ Status GatedDeltaNetAttention::Forward(std::vector<Tensor>&, std::vector<Tensor>
   KLLM_THROW("GatedDeltaNetAttention not supported on Kunlun.");
 }
 
-// CUDA 实现在 layers/nvidia/engram_compute.cu，不进昆仑构建。符号必须在
-// libtorch_serving.so 里，否则加载该 so 的单测在进入 gtest 前就 lookup error。
-// 真正走到 Engram 计算时再失败，避免静默算出错误结果。
-void LaunchEngramDequant(const void* /*fp8_data*/, const void* /*e8m0_scale*/, void* /*bf16_out*/,
-                         int64_t /*element_num*/, int /*block_size*/, void* /*stream*/) {
-  KLLM_THROW("LaunchEngramDequant not supported on Kunlun.");
-}
-
-void LaunchEngramGate(const void* /*residual*/, const void* /*kv*/, const void* /*q_weight*/, const void* /*k_weight*/,
-                      void* /*out*/, int /*token_num*/, int /*hc_mult*/, int /*hidden_dim*/, float /*eps*/,
-                      void* /*stream*/, const int32_t* /*input_ids*/, int32_t /*image_token_id*/) {
-  KLLM_THROW("LaunchEngramGate not supported on Kunlun.");
-}
 
 }  // namespace ksana_llm

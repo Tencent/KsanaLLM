@@ -313,5 +313,56 @@ TEST_F(EngramEmbeddingTableTest, DeviceGatherAgreesWithHostGather) {
 }
 #endif
 
+// An fp16 table carries no scale, so block_size describes nothing it uses. Requiring a positive value here
+// rejected every fp16 checkpoint, which is the format the Engram tables are actually stored in.
+TEST_F(EngramEmbeddingTableTest, Fp16TableAcceptsUnusedBlockSize) {
+  Tensor fp16_weight(MemoryLocation::LOCATION_HOST, TYPE_FP16, {kTestRows, kTestHeadDim});
+
+  EngramTableConfig config = MakeConfig(0, 1, false);
+  config.block_size = 0;
+  EngramEmbeddingTable table;
+  ASSERT_TRUE(table.Init(fp16_weight, Tensor(), config, nullptr).OK()) << "block_size is fp8-only state";
+  EXPECT_FALSE(table.has_scale());
+  EXPECT_EQ(table.scale_dim(), 0u);
+  EXPECT_EQ(table.head_dim(), kTestHeadDim);
+  EXPECT_EQ(table.rows_total(), kTestRows);
+}
+
+// The same zero block_size is still invalid for an fp8 table, where it is what divides the scale width.
+TEST_F(EngramEmbeddingTableTest, Fp8TableStillRequiresPositiveBlockSize) {
+  EngramTableConfig config = MakeConfig(0, 1, false);
+  config.block_size = 0;
+  EngramEmbeddingTable table;
+  EXPECT_FALSE(table.Init(weight_tensor_, scale_tensor_, config, nullptr).OK());
+}
+
+// GatherWeight must work on an fp16 table; GatherScale is never called for one (the module branches on
+// has_scale() first), so scale_dim staying 0 keeps that branch honest.
+TEST_F(EngramEmbeddingTableTest, Fp16TableGathersWeightRows) {
+  std::vector<uint16_t> rows(kTestRows * kTestHeadDim);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    rows[i] = static_cast<uint16_t>(i % 1024);
+  }
+  Tensor fp16_weight(MemoryLocation::LOCATION_HOST, TYPE_FP16, {kTestRows, kTestHeadDim});
+  std::memcpy(fp16_weight.GetPtr<void>(), rows.data(), rows.size() * sizeof(uint16_t));
+
+  EngramEmbeddingTable table;
+  ASSERT_TRUE(table.Init(fp16_weight, Tensor(), MakeConfig(0, 1, false), nullptr).OK());
+  EXPECT_EQ(table.row_bytes(), kTestHeadDim * sizeof(uint16_t)) << "fp16 rows are 2 bytes per value, not 1";
+
+  const std::vector<int64_t> hash_ids = {0, 7, 11};
+  std::vector<int32_t> local;
+  table.BuildLocalIndices(hash_ids.data(), hash_ids.size(), local);
+
+  std::vector<uint16_t> gathered(hash_ids.size() * kTestHeadDim);
+  ASSERT_TRUE(table.GatherWeight(local.data(), local.size(), gathered.data()).OK());
+  for (size_t i = 0; i < hash_ids.size(); ++i) {
+    const size_t src_row = static_cast<size_t>(hash_ids[i]);
+    EXPECT_EQ(0, std::memcmp(gathered.data() + i * kTestHeadDim, rows.data() + src_row * kTestHeadDim,
+                             kTestHeadDim * sizeof(uint16_t)))
+        << "row " << hash_ids[i] << " must gather verbatim";
+  }
+}
+
 }  // namespace
 }  // namespace ksana_llm

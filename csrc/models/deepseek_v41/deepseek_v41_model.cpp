@@ -852,9 +852,9 @@ Status DeepSeekV41Model::LoadEngramLayerWeights(int layer_idx, LayerCreationCont
     }
   }
 
-  // embed.weight and embed.scale are mandatory: without them the table has nothing to
-  // gather and the model-forward gate produces wrong results.  Fail before AddLayer
-  // so the error is surfaced at startup rather than silently at runtime.
+  // embed.weight is mandatory: without it the table has nothing to gather. embed.scale is only required for
+  // fp8 tables; fp16 tables (the checkpoint format) carry no per-block scale. Fail before AddLayer so the error
+  // is surfaced at startup rather than silently at runtime.
   if (weights.embed_weight.shape.empty()) {
     return Status(RetCode::RET_MODEL_INVALID,
                   fmt::format("Engram embed.weight not found via mmap for layer {}.  "
@@ -863,17 +863,26 @@ Status DeepSeekV41Model::LoadEngramLayerWeights(int layer_idx, LayerCreationCont
                               "check that the safetensors files are present and mmap-able.",
                               layer_idx));
   }
-  if (weights.embed_scale.shape.empty()) {
+  const bool embed_is_fp8 = weights.embed_weight.dtype == TYPE_FP8_E4M3;
+  if (embed_is_fp8 && weights.embed_scale.shape.empty()) {
     return Status(RetCode::RET_MODEL_INVALID,
                   fmt::format("Engram embed.scale not found via mmap for layer {}.  "
-                              "See embed.weight error above – the scale tensor must be in the same safetensors file.",
+                              "fp8 engram tables need their scale in the same safetensors file.",
                               layer_idx));
   }
+  if (!embed_is_fp8 && weights.embed_weight.dtype != TYPE_FP16) {
+    return Status(RetCode::RET_MODEL_INVALID,
+                  fmt::format("Engram embed.weight for layer {} must be fp8 e4m3 or fp16, got dtype {}", layer_idx,
+                              static_cast<int>(weights.embed_weight.dtype)));
+  }
 
-  KLLM_LOG_INFO << fmt::format("Loaded engram embed.weight for layer {} via mmap (shape=[{}, {}])", layer_idx,
-                               weights.embed_weight.shape[0], weights.embed_weight.shape[1]);
-  KLLM_LOG_INFO << fmt::format("Loaded engram embed.scale for layer {} via mmap (shape=[{}, {}])", layer_idx,
-                               weights.embed_scale.shape[0], weights.embed_scale.shape[1]);
+  KLLM_LOG_INFO << fmt::format("Loaded engram embed.weight for layer {} via mmap (shape=[{}, {}], dtype={})",
+                               layer_idx, weights.embed_weight.shape[0], weights.embed_weight.shape[1],
+                               embed_is_fp8 ? "fp8_e4m3" : "fp16");
+  if (embed_is_fp8) {
+    KLLM_LOG_INFO << fmt::format("Loaded engram embed.scale for layer {} via mmap (shape=[{}, {}])", layer_idx,
+                                 weights.embed_scale.shape[0], weights.embed_scale.shape[1]);
+  }
 
   return Status();
 }

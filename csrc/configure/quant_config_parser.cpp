@@ -68,6 +68,32 @@ void ParseW4A8KlxQuantConfig(QuantConfig &quant_config) {
   KLLM_LOG_INFO << "using quant model, quant method W4A8_KLX (Kunlun format)";
 }
 
+bool IsW4A8KlxWeightScaleKey(const std::string &weight_name) {
+  // Must contain a literal ".weight_scale" component and not be a block-wise FP8 "_inv" scale, whose name
+  // ("...weight_scale_inv") contains ".weight_scale" as a substring.
+  const std::string marker = ".weight_scale";
+  const size_t pos = weight_name.find(marker);
+  if (pos == std::string::npos) {
+    return false;
+  }
+  // A norm scale (`.q_norm.weight_scale`, `..._norm.weight_scale`) is never a W8 weight scale. Test only the
+  // component the marker attaches to, so a name that merely contains "norm" elsewhere -- e.g. a module named
+  // `normalize_attn` -- is not rejected: a whole-name find("norm") would misclassify those as non-W4A8_KLX.
+  {
+    const size_t component_end = pos;
+    const size_t component_begin = weight_name.rfind('.', component_end - 1);
+    const size_t begin = (component_begin == std::string::npos) ? 0 : component_begin + 1;
+    const std::string component = weight_name.substr(begin, component_end - begin);
+    const size_t norm_pos = component.rfind("norm");
+    if (norm_pos != std::string::npos && norm_pos + 4 == component.size()) {
+      return false;
+    }
+  }
+  const std::string tail = weight_name.substr(pos + marker.size());
+  // Accept only a bare suffix or a non-"_inv" suffix (e.g. a file-level ".weight_scale"), never "_inv".
+  return tail.empty() || tail.rfind("_inv", 0) != 0;
+}
+
 void ParseCompressedTensorsQuantConfig(const nlohmann::json &quantization_config, bool is_moe,
                                        QuantConfig &quant_config, std::vector<QuantConfig> &sub_quant_configs) {
   KLLM_LOG_INFO << "Parsing compressed-tensors quantization config";

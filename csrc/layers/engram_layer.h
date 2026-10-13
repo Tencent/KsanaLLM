@@ -1,0 +1,31 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+#pragma once
+
+#include <cstdint>
+
+#include "layers/base_layer.h"
+
+namespace ksana_llm {
+
+// Engram compute steps for one layer. The shared module calls only these methods; each backend supplies its own
+// implementation (layers/kunlun/engram_layer.cpp, layers/nvidia/engram_layer.cpp). The layer owns the device-specific
+// lookup of the kernel context, the same way the other layers do, so the module never reaches into device ext.
+class EngramLayer : public BaseLayer {
+ public:
+  // Dequantize FP8 e4m3 rows with UE8M0 per-block scales into bf16. `element_num` counts values, not bytes; the
+  // scale buffer holds element_num / block_size bytes.
+  Status Dequant(const void* fp8_data, const void* e8m0_scale, void* bf16_out, int64_t element_num, int block_size,
+                 Stream& stream);
+
+  // Convert gathered fp16 table rows to bf16. fp16 checkpoints carry no per-block scale, so there is no dequant.
+  Status CastF16ToBf16(const void* fp16_in, void* bf16_out, int64_t element_num, Stream& stream);
+
+  // Post-wkv gate, out = residual + gate * value over [token_num, hc_mult, hidden_dim]. `out` may alias `residual`.
+  Status Gate(const void* residual, const void* kv, const void* q_weight, const void* k_weight, void* out,
+              int token_num, int hc_mult, int hidden_dim, float eps, Stream& stream, const int32_t* input_ids,
+              int32_t image_token_id);
+};
+
+}  // namespace ksana_llm

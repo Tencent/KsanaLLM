@@ -4,9 +4,16 @@
 
 #include "models/deepseek_v4/deepseek_v4_weight_loader.h"
 
+#include <unordered_map>
+
 #include "configure/json_config_utils.h"
+#ifdef ENABLE_KUNLUN
+#  include "kernels/kunlun/basic_kernel_wrapper.h"
+#endif  // ENABLE_KUNLUN
 #include "kernels/trans_layout.h"
 #include "model_loader/model_loader_utils.h"
+#include "models/weight_method/w4a8_klx_expert_names.h"
+#include "models/weight_method/w4a8_klx_method.h"
 #include "utils/indexer_skip_config.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
@@ -311,6 +318,104 @@ bool DeepSeekV4WeightLoader::LoadFp4MoeWeight(const std::string& file_weight_nam
   return false;
 }
 
+void DeepSeekV4WeightLoader::LoadW4A8KlxMoeWeight(const std::string& file_weight_name,
+                                                  const Tensor& host_weight_tensor, int dev_rank, int layer_idx,
+                                                  int expert_idx_, size_t layer_num_experts_per_rank,
+                                                  std::unordered_map<std::string, Tensor>& device_model_weights) {
+  ExpertParallelConfig& expert_parallel_config = deepseek_v4_config_->expert_parallel_config;
+  const size_t moe_tp_size = deepseek_v4_config_->moe_tensor_para_size;
+  const size_t moe_inter_size_per_rank = DivRoundUp(deepseek_v4_config_->moe_config.moe_inter_size, moe_tp_size);
+  const size_t hidden_units = deepseek_v4_config_->hidden_units;
+  const size_t moe_tp_rank = (moe_tp_size > 1) ? (dev_rank / expert_parallel_config.expert_para_size) : 0;
+  const size_t elem = GetTypeSize(host_weight_tensor.dtype);
+
+  // Name classification lives in w4a8_klx_expert_names.h, shared with the unit test.
+  const W4A8KlxExpertSlot slot = ClassifyW4A8KlxExpertTensor(file_weight_name);
+  if (!slot.is_weight && !slot.is_scale) {
+    KLLM_LOG_DEBUG << fmt::format("V4 W4A8_KLX: skip non-weight expert tensor: {}", file_weight_name);
+    return;
+  }
+  const std::string suffix = slot.is_weight ? "weight" : "weight_scale_inv";
+
+  if (slot.is_up_gate) {
+    // gate and up stack along the output rows: [experts, 2 * inter_per_rank, cols]. TP splits those rows, so each
+    // rank's slice is contiguous in the source.
+    KLLM_CHECK_WITH_INFO(host_weight_tensor.shape[0] >= (moe_tp_rank + 1) * moe_inter_size_per_rank,
+                         fmt::format("V4 W4A8_KLX: expert tensor {} has too few rows for moe_tp", file_weight_name));
+    const size_t cols = host_weight_tensor.shape[1];
+    // Routed experts are INT4 packed: the weight holds half of hidden_size columns. Checked on the weight only,
+    // because a per-row scale has a single column by design.
+    KLLM_CHECK_WITH_INFO(!slot.is_weight || cols * 2 == hidden_units,
+                         fmt::format("V4 W4A8_KLX: {} is not INT4 packed (cols {}, hidden {})", file_weight_name, cols,
+                                     hidden_units));
+    const size_t expert_pitch = moe_inter_size_per_rank * cols * elem;
+    const std::string up_gate_name = fmt::format("model.layers.{}.mlp.experts.up_gate_proj.{}", layer_idx, suffix);
+    if (device_model_weights.find(up_gate_name) == device_model_weights.end()) {
+      device_model_weights[up_gate_name] =
+          Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype,
+                 {layer_num_experts_per_rank, moe_inter_size_per_rank * 2, cols}, nullptr,
+                 &(context_->device->GetMemoryManageStream()));
+    }
+    Tensor& up_gate_tensor = device_model_weights.at(up_gate_name);
+    // gate fills the first half of each expert, up the second, i.e. the slot is [gate, up]. That is the order the
+    // Kunlun MoE kernel reads: XpuSwiglu / XpuSiluAndMulQuantUnt both pass turn=true, documented as "layout is
+    // [gate|up] (first half is gate, second half is up)" (kernels/kunlun/moe_kernel_wrapper.cpp:62, :80). xsglang
+    // feeds the same kernels the same way (its _silu_and_mul_kernel reads the first half as gate).
+    //
+    // Unlike the generic `.up_proj.` / `.gate_proj.` path further down, this placement does not consult
+    // use_vllm_moe: `use_vllm_moe == true` is what makes a [gate, up] slot the correct convention, and DeepSeek-V4.1
+    // always sets it (config_parser sets it whenever n_routed_experts > 1). If a future config turns it off, the
+    // expected layout flips and this hardcoded half would be silently transposed, so fail loudly instead of
+    // producing wrong weights. The check is a guard, not a layout switch: the placement below is unchanged.
+    KLLM_CHECK_WITH_INFO(deepseek_v4_config_->moe_config.use_vllm_moe,
+                         fmt::format("V4 W4A8_KLX: {} requires use_vllm_moe=true, which is what fixes the "
+                                     "up_gate_proj layout as [gate, up]",
+                                     file_weight_name));
+    const size_t half = slot.is_gate ? 0 : 1;
+    MemcpyAsync(up_gate_tensor.GetPtr<uint8_t>() + static_cast<size_t>(expert_idx_) * 2 * expert_pitch +
+                    half * expert_pitch,
+                host_weight_tensor.GetPtr<uint8_t>() + moe_tp_rank * expert_pitch, expert_pitch,
+                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+    return;
+  }
+
+  if (slot.is_down) {
+    // down is [hidden, K] with K INT4 packed. TP splits K for the weight only: the per-row scale is shared by every K
+    // shard, so it is copied whole.
+    const size_t src_cols = host_weight_tensor.shape[1];
+    // Weight only, as above: the packed K is half of the full moe_inter_size, and the TP split of that K must be exact,
+    // or the last rank's Memcpy2D would read past the end of a row.
+    KLLM_CHECK_WITH_INFO(!slot.is_weight || src_cols * 2 == deepseek_v4_config_->moe_config.moe_inter_size,
+                         fmt::format("V4 W4A8_KLX: {} is not INT4 packed (cols {}, moe_inter {})", file_weight_name,
+                                     src_cols, deepseek_v4_config_->moe_config.moe_inter_size));
+    KLLM_CHECK_WITH_INFO(!slot.is_weight || src_cols % moe_tp_size == 0,
+                         fmt::format("V4 W4A8_KLX: packed K {} is not divisible by moe_tp {}", src_cols, moe_tp_size));
+    const size_t cols_per_rank = slot.is_weight ? DivRoundUp(src_cols, moe_tp_size) : src_cols;
+    const size_t src_col_offset = slot.is_weight ? moe_tp_rank * cols_per_rank * elem : 0;
+    const size_t dst_row_bytes = cols_per_rank * elem;
+    const size_t src_row_bytes = src_cols * elem;
+    const size_t expert_pitch = hidden_units * dst_row_bytes;
+    const std::string down_name = fmt::format("model.layers.{}.mlp.experts.down_proj.{}", layer_idx, suffix);
+    if (device_model_weights.find(down_name) == device_model_weights.end()) {
+      device_model_weights[down_name] =
+          Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype,
+                 {layer_num_experts_per_rank, hidden_units, cols_per_rank}, nullptr,
+                 &(context_->device->GetMemoryManageStream()));
+    }
+    Tensor& down_tensor = device_model_weights.at(down_name);
+    Memcpy2DAsync(down_tensor.GetPtr<uint8_t>() + static_cast<size_t>(expert_idx_) * expert_pitch, dst_row_bytes,
+                  host_weight_tensor.GetPtr<uint8_t>() + src_col_offset, src_row_bytes, dst_row_bytes, hidden_units,
+                  MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+    return;
+  }
+
+  // A routed expert tensor classified as a weight or scale but matching neither up_gate nor down is a
+  // checkpoint-format change: ProcessMoeExpertWeight marks the tensor handled unconditionally on this branch, so
+  // no later section will pick it up. Failing the load is the only outcome that surfaces the mistake -- a warning
+  // here leaves the corresponding device slot holding uninitialised memory while the model still loads.
+  KLLM_THROW(fmt::format("V4 W4A8_KLX: unrecognized routed expert tensor, refusing to load: {}", file_weight_name));
+}
+
 Status DeepSeekV4WeightLoader::PreProcessModelWeights(
     const std::unordered_map<std::string, Tensor>& host_model_weights) {
   // Convert all weight_scale_inv tensors from TYPE_FP8_E8M0 to TYPE_FP32 in-place.
@@ -335,27 +440,15 @@ Status DeepSeekV4WeightLoader::PreProcessModelWeights(
   return Status();
 }
 
-Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights,
-                                                   int dev_rank,
-                                                   std::unordered_map<std::string, Tensor>& device_model_weights,
-                                                   std::unordered_map<std::string, Tensor>& left_host_weights) {
-  if (!deepseek_v4_config_->quant_config.is_fp8_blockwise) {
-    KLLM_THROW("DeepSeekV4 only supports fp8_blockwise quantization");
-  }
-  size_t attn_tp_size = context_->global->GetAttentionTensorParallelSize();
-  // For passing to weight_impl_ functions that take std::shared_ptr<DeepSeekV3Config>&
-  // (non-const ref cannot bind to implicit conversion temporary).
-  std::shared_ptr<DeepSeekV3Config> base_config = deepseek_v4_config_;
-
-  int32_t layer_idx = -1, expert_idx = -1;
-  size_t num_experts = deepseek_v4_config_->moe_config.num_experts;
-  bool use_vllm_moe = deepseek_v4_config_->moe_config.use_vllm_moe;
-  KLLM_LOG_DEBUG << fmt::format("num_experts = {}, use_vllm_moe = {}", num_experts, use_vllm_moe);
-  KLLM_LOG_DEBUG << "is_fp8_blockwise: " << deepseek_v4_config_->quant_config.is_fp8_blockwise;
-  // Expert parallel config
+// Builds expert_map and this rank's expert window. Layers that route over the backbone count share one window
+// (the unchanged path); a DSpark stage with fewer routed experts gets per-layer windows instead.
+void DeepSeekV4WeightLoader::BuildExpertMap(int dev_rank, size_t num_layers,
+                                            std::vector<std::vector<int>>& expert_map,
+                                            std::unordered_map<std::string, Tensor>& device_model_weights) {
   ExpertParallelConfig& expert_parallel_config = deepseek_v4_config_->expert_parallel_config;
   size_t expert_node_rank = expert_parallel_config.expert_node_rank;
   size_t global_expert_para_size = expert_parallel_config.expert_world_size * expert_parallel_config.expert_para_size;
+  size_t num_experts = deepseek_v4_config_->moe_config.num_experts;
   // Contiguous global-id window [start, end) this rank owns for a layer routing over `count`
   // experts. Contiguous (not interleaved) to match the local slot numbering used everywhere else.
   auto expert_window = [&](size_t count, size_t& start, size_t& end) {
@@ -369,11 +462,6 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
   size_t expert_start_id = 0, expert_end_id = 0;
   expert_window(num_experts, expert_start_id, expert_end_id);
 
-  size_t num_layers = deepseek_v4_config_->num_layer;
-  if (pipeline_config_.lower_nextn_layer_idx >= num_layers) {
-    num_layers += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
-  }
-
   // A layer's window is derived from *that layer's* routed-expert count, because a DeepSeek-V4.1
   // DSpark stage owns fewer experts than the backbone (128 vs 384). A single backbone-wide window
   // would slice such a stage by backbone ids — and since the stage's tensors are sized from its
@@ -386,7 +474,7 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
     }
   }
 
-  std::vector<std::vector<int>> expert_map(num_layers, std::vector<int>(num_experts, -1));
+  expert_map.assign(num_layers, std::vector<int>(num_experts, -1));
   if (uniform_expert_count) {
     // Unchanged path: every layer routes over the backbone count, so one window describes the
     // whole model. V4.1 without a DSpark head, and every non-V4 model, come through here.
@@ -424,11 +512,535 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
                                 global_expert_para_size);
   KLLM_LOG_DEBUG << fmt::format("In rank {} node_rank {}, valid experts is [{}, {})", dev_rank, expert_node_rank,
                                 expert_start_id, expert_end_id);
+}
+
+Status DeepSeekV4WeightLoader::ProcessMoeExpertWeight(const std::string& file_weight_name,
+                                                      const Tensor& host_weight_tensor, int dev_rank,
+                                                      size_t moe_inter_size_per_rank, size_t hidden_units,
+                                                      bool use_vllm_moe,
+                                                      const std::vector<std::vector<int>>& expert_map,
+                                                      std::unordered_map<std::string, Tensor>& device_model_weights,
+                                                      bool& handled) {
+  // Expert-parallel layout and this tensor's expert slot, shared by the expert branches below.
+  std::shared_ptr<DeepSeekV3Config> base_config = deepseek_v4_config_;
+  ExpertParallelConfig& expert_parallel_config = deepseek_v4_config_->expert_parallel_config;
+  size_t global_expert_para_size = expert_parallel_config.expert_world_size * expert_parallel_config.expert_para_size;
+  int32_t layer_idx = -1, expert_idx = -1;
+
+  STATUS_CHECK_RETURN(weight_impl_->GetExpertsIdx(file_weight_name, layer_idx, expert_idx));
+  if (layer_idx < 0 || expert_idx < 0) {
+    handled = true;
+    return Status();
+  }
+  int expert_idx_ = expert_map[layer_idx][expert_idx];
+  if (expert_idx_ < 0) {
+    handled = true;
+    return Status();
+  }
+  // This layer's own expert slot count on this rank: a DSpark stage routes over fewer experts
+  // than the backbone, and `layer_idx` is already absolute here (MTP stages were rewritten to
+  // `num_layer + stage` above). Sizing the stage from the backbone would allocate storage the
+  // stage can never fill.
+  const size_t layer_num_experts_per_rank =
+      DivRoundUp(GetLayerNumRoutedExperts(layer_idx), global_expert_para_size);
+  if (deepseek_v4_config_->quant_config.method == QUANT_W4A8_KLX) {
+    LoadW4A8KlxMoeWeight(file_weight_name, host_weight_tensor, dev_rank, layer_idx, expert_idx_,
+                         layer_num_experts_per_rank, device_model_weights);
+    handled = true;
+    return Status();
+  }
+  if (deepseek_v4_config_->quant_config.expert_dtype == "fp4") {
+    if (LoadFp4MoeWeight(file_weight_name, host_weight_tensor, dev_rank, layer_idx, expert_idx_,
+                         device_model_weights)) {
+      handled = true;
+      return Status();
+    }
+  }
+#ifdef ENABLE_FP8
+  if (deepseek_v4_config_->quant_config.is_fp8_blockwise &&
+      weight_impl_->LoadMoeFp8E4m3BlockWiseScale(file_weight_name, host_weight_tensor, dev_rank, base_config,
+                                                 device_model_weights, expert_idx_)) {
+    handled = true;
+    return Status();
+  }
+#endif
+  if (deepseek_v4_config_->quant_config.method == QUANT_FP8_E4M3 &&
+      (file_weight_name.find("input_scale") != std::string::npos ||
+       file_weight_name.find("weight_scale") != std::string::npos)) {
+    handled = true;
+    return Status();
+  }
+
+  if (file_weight_name.find(".up_proj.") != std::string::npos ||
+      file_weight_name.find(".gate_proj.") != std::string::npos) {
+    std::string up_gate_experts_name =
+        "model.layers." + std::to_string(layer_idx) + ".mlp.experts.up_gate_proj.weight";
+    if (device_model_weights.find(up_gate_experts_name) == device_model_weights.end()) {
+      std::vector<size_t> up_gate_experts_shape = {layer_num_experts_per_rank,
+                                                   /* up & gate*/ moe_inter_size_per_rank * 2, hidden_units};
+      device_model_weights[up_gate_experts_name] =
+          Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, up_gate_experts_shape, nullptr,
+                 &(context_->device->GetMemoryManageStream()));
+    }
+
+    size_t expert_pitch = moe_inter_size_per_rank * hidden_units * GetTypeSize(host_weight_tensor.dtype);
+    size_t double_expert_pitch = expert_pitch * 2;
+    size_t src_upgate_offset = deepseek_v4_config_->moe_tensor_para_size > 1
+                                   ? (dev_rank / expert_parallel_config.expert_para_size) * expert_pitch
+                                   : 0;
+
+    Tensor& up_gate_experts_tensor = device_model_weights.at(up_gate_experts_name);
+    if (file_weight_name.find(".up_proj.") != std::string::npos) {
+      MemcpyAsync(up_gate_experts_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * double_expert_pitch +
+                      (use_vllm_moe ? expert_pitch : 0),
+                  host_weight_tensor.GetPtr<void>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
+                  context_->device->GetMemoryManageStream());
+    } else if (file_weight_name.find(".gate_proj.") != std::string::npos) {
+      MemcpyAsync(up_gate_experts_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * double_expert_pitch +
+                      (use_vllm_moe ? 0 : expert_pitch),
+                  host_weight_tensor.GetPtr<void>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
+                  context_->device->GetMemoryManageStream());
+    }
+    KLLM_LOG_DEBUG << fmt::format(
+        "V4: Dev_rank: {}, [MoE up_gate] stored: {}, shape: {}, dtype: {}", dev_rank, up_gate_experts_name,
+        Vector2Str(std::vector<size_t>(up_gate_experts_tensor.shape)), up_gate_experts_tensor.dtype);
+    handled = true;
+    return Status();
+  }
+
+  if (file_weight_name.find(".down_proj.") != std::string::npos) {
+    std::string down_experts_name = "model.layers." + std::to_string(layer_idx) + ".mlp.experts.down_proj.weight";
+    if (device_model_weights.find(down_experts_name) == device_model_weights.end()) {
+      std::vector<size_t> down_experts_shape = {layer_num_experts_per_rank, hidden_units, moe_inter_size_per_rank};
+      device_model_weights[down_experts_name] =
+          Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, down_experts_shape, nullptr,
+                 &(context_->device->GetMemoryManageStream()));
+    }
+
+    size_t dst_pitch = moe_inter_size_per_rank * GetTypeSize(host_weight_tensor.dtype);
+    size_t src_pitch =
+        moe_inter_size_per_rank * deepseek_v4_config_->moe_tensor_para_size * GetTypeSize(host_weight_tensor.dtype);
+    size_t expert_pitch = moe_inter_size_per_rank * hidden_units * GetTypeSize(host_weight_tensor.dtype);
+    size_t src_down_offset = deepseek_v4_config_->moe_tensor_para_size > 1
+                                 ? (dev_rank / expert_parallel_config.expert_para_size) * dst_pitch
+                                 : 0;
+    Tensor& down_expert_tensor = device_model_weights.at(down_experts_name);
+    Memcpy2DAsync(down_expert_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * expert_pitch, dst_pitch,
+                  host_weight_tensor.GetPtr<void>() + src_down_offset, src_pitch, dst_pitch, hidden_units,
+                  MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+    KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [MoE down] stored: {}, shape: {}, dtype: {}", dev_rank,
+                                  down_experts_name, Vector2Str(std::vector<size_t>(down_expert_tensor.shape)),
+                                  down_expert_tensor.dtype);
+    handled = true;
+    return Status();
+  }
+  return Status();
+}
+
+void DeepSeekV4WeightLoader::ProcessSharedExpertGateUpWeight(const std::string& file_weight_name,
+    const Tensor& host_weight_tensor, int dev_rank, std::unordered_map<std::string, Tensor>& device_model_weights) {
+  Tensor dev_tensor;
+  size_t mlp_tensor_para_size =
+      runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetTensorParallelSize();
+  bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
+  weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, mlp_tensor_para_size,
+                              !is_this_weight_quant);
+  KLLM_LOG_DEBUG << fmt::format(
+      "V4: Dev_rank: {}, [shared expert gate_up fused] processed: {}, shape: {}, dtype: {}", dev_rank,
+      file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)), dev_tensor.dtype);
+  // Combine gate & up proj
+  weight_impl_->ProcessGateUpProjWeight(file_weight_name, dev_tensor, device_model_weights, dev_rank,
+                                        is_this_weight_quant);
+}
+
+void DeepSeekV4WeightLoader::ProcessSharedExpertDownWeight(const std::string& file_weight_name,
+    const Tensor& host_weight_tensor, int dev_rank, std::unordered_map<std::string, Tensor>& device_model_weights) {
+  Tensor dev_tensor;
+  size_t mlp_tensor_para_size =
+      runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetTensorParallelSize();
+  bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
+  weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, mlp_tensor_para_size,
+                                   is_this_weight_quant);
+  device_model_weights[file_weight_name] = dev_tensor;
+  KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [shared expert down] stored: {}, shape: {}, dtype: {}", dev_rank,
+                                file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
+                                dev_tensor.dtype);
+}
+
+void DeepSeekV4WeightLoader::ProcessWqAWkvWeight(const std::string& file_weight_name, const Tensor& host_weight_tensor,
+                                                 int dev_rank, size_t q_lora_rank, size_t head_dim, bool has_block_size,
+                                                 size_t block_n, int extracted_layer_idx,
+                                                 std::unordered_map<std::string, Tensor>& device_model_weights) {
+  // Fuse attn.wq_a and attn.wkv along dim=0 into attn.wqkv_a
+  size_t loaded_first_dim = q_lora_rank + head_dim;
+  // FP8 blockwise scales have one row per block_n weight rows; W4A8_KLX scales are per-row (shape [N, 1]),
+  // so the row count is unchanged.
+  if (file_weight_name.find("scale") != std::string::npos && has_block_size) {
+    loaded_first_dim /= block_n;
+  }
+  CombineWeightByRow(file_weight_name, host_weight_tensor, "attn.wq_a", "attn.wkv", "attn.wqkv_a",
+                     device_model_weights, dev_rank, loaded_first_dim);
+
+  // For DSpark MTP layers (layer_id >= num_layer), after fusing wqkv_a, also expose
+  // attn.wkv as a separate entry pointing to the wkv portion inside the fused wqkv_a tensor.
+  // This avoids extra device memory allocation — the wkv view shares the same
+  // underlying buffer as wqkv_a, offset by the wq_a portion's byte size.
+  if (deepseek_v4_config_->dspark_config.dspark_block_size > 0 &&
+      file_weight_name.find("attn.wkv") != std::string::npos &&
+      extracted_layer_idx >= static_cast<int>(deepseek_v4_config_->num_layer)) {
+    // Construct the fused name to look up the already-allocated wqkv_a tensor.
+    std::string fused_name = file_weight_name;
+    auto wkv_pos = fused_name.find("attn.wkv.");
+    if (wkv_pos != std::string::npos) {
+      fused_name.replace(wkv_pos, strlen("attn.wkv."), "attn.wqkv_a.");
+      auto fused_it = device_model_weights.find(fused_name);
+      if (fused_it != device_model_weights.end()) {
+        const Tensor& fused_tensor = fused_it->second;
+        // wkv portion starts after the wq_a portion: offset in bytes = fused_total - wkv_size
+        size_t wkv_bytes = host_weight_tensor.GetTotalBytes();
+        size_t fused_total_bytes = fused_tensor.GetTotalBytes();
+        size_t offset_bytes = fused_total_bytes - wkv_bytes;
+        size_t elem_size = GetTypeSize(host_weight_tensor.dtype);
+        size_t offset_elems = offset_bytes / elem_size;
+        // Create a view with the original wkv shape, sharing the fused tensor's memory.
+        Tensor wkv_view = fused_tensor.GetView(host_weight_tensor.shape, offset_elems);
+        // Construct the wkv name from the original file_weight_name (it already contains attn.wkv).
+        device_model_weights[file_weight_name] = wkv_view;
+        KLLM_LOG_DEBUG << fmt::format(
+            "V4: Dev_rank: {}, [DSpark wkv view] stored: {}, shape: {}, offset_bytes: {}, dtype: {}", dev_rank,
+            file_weight_name, Vector2Str(std::vector<size_t>(wkv_view.shape)), offset_bytes, wkv_view.dtype);
+      }
+    }
+  }
+}
+
+void DeepSeekV4WeightLoader::ProcessWqBWoAWeight(const std::string& file_weight_name, const Tensor& host_weight_tensor,
+                                                 int dev_rank, size_t attn_tp_size, size_t o_local_groups,
+                                                 size_t o_lora_rank,
+                                                 std::unordered_map<std::string, Tensor>& device_model_weights) {
+  Tensor dev_tensor;
+  bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
+  weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, attn_tp_size, !is_this_weight_quant);
+  if (file_weight_name.find("attn.wo_a") != std::string::npos &&
+      (dev_tensor.dtype == DataType::TYPE_FP16 || dev_tensor.dtype == DataType::TYPE_BF16)) {
+    KLLM_CHECK_WITH_INFO(o_local_groups * o_lora_rank == dev_tensor.shape[0],
+                         "o_local_groups * o_lora_rank != wo_a shape[0]");
+    dev_tensor.shape = {o_local_groups, o_lora_rank, dev_tensor.shape[1]};
+    weights_to_permute_[dev_rank].insert(file_weight_name);
+  }
+  device_model_weights[file_weight_name] = dev_tensor;
+  KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [attn q_b or wo_a fused] processed: {}, shape: {}, dtype: {}",
+                                dev_rank, file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
+                                dev_tensor.dtype);
+}
+
+void DeepSeekV4WeightLoader::ProcessWoBWeight(const std::string& file_weight_name, const Tensor& host_weight_tensor,
+                                              int dev_rank, size_t attn_tp_size,
+                                              std::unordered_map<std::string, Tensor>& device_model_weights) {
+  Tensor dev_tensor;
+  bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
+  weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, attn_tp_size, is_this_weight_quant);
+  device_model_weights[file_weight_name] = dev_tensor;
+  KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [attn wo_b] stored: {}, shape: {}, dtype: {}", dev_rank,
+                                file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
+                                dev_tensor.dtype);
+}
+
+void DeepSeekV4WeightLoader::ProcessGateWeight(const std::string& file_weight_name, const Tensor& host_weight_tensor,
+                                               int dev_rank,
+                                               std::unordered_map<std::string, Tensor>& device_model_weights) {
+  Tensor dev_tensor;
+  // tid2eid on disk is int64 shape [vocab, topk], but the hash topk kernel reads it
+  // as int32. Expert IDs fit in int32, so narrow at load time. Without this, every
+  // other output slot of topk_ids gets the high 32 bits of the int64 (= 0 for small
+  // expert IDs), producing a [id, 0, id, 0, ...] pattern.
+  const bool is_tid2eid = file_weight_name.find("gate.tid2eid") != std::string::npos;
+  if (is_tid2eid && host_weight_tensor.dtype == TYPE_INT64) {
+    const int64_t* src = static_cast<const int64_t*>(host_weight_tensor.GetPtr<void>());
+    const size_t n = host_weight_tensor.GetTotalBytes() / sizeof(int64_t);
+    Tensor host_i32(MemoryLocation::LOCATION_HOST, TYPE_INT32, host_weight_tensor.shape);
+    int32_t* dst = static_cast<int32_t*>(host_i32.GetPtr<void>());
+    for (size_t i = 0; i < n; ++i) {
+      dst[i] = static_cast<int32_t>(src[i]);
+    }
+    CopyToDevice(host_i32, dev_tensor, context_);
+    KLLM_LOG_DEBUG << fmt::format("V4: tid2eid narrowed int64 -> int32 at load ({} elements)", n);
+  } else {
+    CopyToDevice(host_weight_tensor, dev_tensor, context_);
+  }
+  if (file_weight_name.find("gate.weight") != std::string::npos) {
+    weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
+  }
+  device_model_weights[file_weight_name] = dev_tensor;
+  KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [gate] stored: {}, shape: {}, dtype: {}", dev_rank,
+                                file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
+                                dev_tensor.dtype);
+}
+
+void DeepSeekV4WeightLoader::ProcessHcWeight(const std::string& file_weight_name, const Tensor& host_weight_tensor,
+                                             int dev_rank, size_t hc_mult,
+                                             std::unordered_map<std::string, Tensor>& device_model_weights) {
+  Tensor dev_tensor;
+  if (file_weight_name.find("hc_head_fn") != std::string::npos) {
+    // For hc_head_fn, allocate a device tensor with shape[0]*2 to reserve space for the second half.
+    // Copy the original data into the first half.
+    std::vector<size_t> expanded_shape = host_weight_tensor.shape;
+    expanded_shape[0] = expanded_shape[0] * 2;
+    dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, expanded_shape, nullptr,
+                        &(context_->device->GetMemoryManageStream()));
+    // Copy original host data to the first half of the expanded device tensor
+    MemcpyAsync(dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>(), host_weight_tensor.GetTotalBytes(),
+                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+    if (expanded_shape[0] != hc_mult * 2) {
+      KLLM_THROW(fmt::format("V4: hc_head_fn expanded shape[0]={} does not equal hc_mult*2={}, weight: {}",
+                             expanded_shape[0], hc_mult * 2, file_weight_name));
+    }
+    KLLM_LOG_DEBUG << fmt::format(
+        "V4: Dev_rank: {}, [hc_head_fn] expanded: {}, shape: {} (original shape[0]={}), dtype: {}", dev_rank,
+        file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)), host_weight_tensor.shape[0],
+        dev_tensor.dtype);
+  } else {
+    CopyToDevice(host_weight_tensor, dev_tensor, context_);
+    KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [hc_*] stored: {}, shape: {}, dtype: {}", dev_rank,
+                                  file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
+                                  dev_tensor.dtype);
+  }
+  device_model_weights[file_weight_name] = dev_tensor;
+}
+
+void DeepSeekV4WeightLoader::ProcessEmbedTokensWeight(const std::string& file_weight_name,
+                                                      const Tensor& host_weight_tensor, int dev_rank,
+                                                      std::unordered_map<std::string, Tensor>& device_model_weights) {
+  Tensor dev_tensor;
+  weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank,
+                                   context_->global->GetTensorParallelSize(), true);
+  device_model_weights[file_weight_name] = dev_tensor;
+  KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [embed_tokens] stored: {}, shape: {}, dtype: {}", dev_rank,
+                                file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
+                                dev_tensor.dtype);
+}
+
+void DeepSeekV4WeightLoader::ProcessLmHeadWeight(const std::string& file_weight_name, const Tensor& host_weight_tensor,
+                                                 int dev_rank,
+                                                 std::unordered_map<std::string, Tensor>& device_model_weights) {
+  Tensor permute_dev_tensor;
+  weight_impl_->SplitOptTrans(host_weight_tensor, permute_dev_tensor, dev_rank,
+                              context_->global->GetTensorParallelSize(), true);
+  device_model_weights[file_weight_name] = permute_dev_tensor;
+  KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [lm_head] stored: {}, shape: {}, dtype: {}", dev_rank,
+                                file_weight_name, Vector2Str(std::vector<size_t>(permute_dev_tensor.shape)),
+                                permute_dev_tensor.dtype);
+}
+
+void DeepSeekV4WeightLoader::ProcessMtpProjWeight(const std::string& file_weight_name, const Tensor& host_weight_tensor,
+                                                  int dev_rank,
+                                                  std::unordered_map<std::string, Tensor>& device_model_weights) {
+  Tensor dev_tensor;
+  CopyToDevice(host_weight_tensor, dev_tensor, context_);
+  device_model_weights[file_weight_name] = dev_tensor;
+  KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [MTP e/h_proj] stored: {}, shape: {}, dtype: {}", dev_rank,
+                                file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
+                                dev_tensor.dtype);
+}
+
+void DeepSeekV4WeightLoader::ProcessDsparkMainProjWeight(const std::string& file_weight_name,
+    const Tensor& host_weight_tensor, int dev_rank, std::unordered_map<std::string, Tensor>& device_model_weights) {
+  Tensor dev_tensor;
+  CopyToDevice(host_weight_tensor, dev_tensor, context_);
+  device_model_weights[file_weight_name] = dev_tensor;
+  KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [DSpark main_proj] stored: {}, shape: {}, dtype: {}", dev_rank,
+                                file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
+                                dev_tensor.dtype);
+}
+
+void DeepSeekV4WeightLoader::ProcessDsparkMarkovW1Weight(const std::string& file_weight_name,
+    const Tensor& host_weight_tensor, int dev_rank, std::unordered_map<std::string, Tensor>& device_model_weights) {
+  Tensor dev_tensor;
+  CopyToDevice(host_weight_tensor, dev_tensor, context_);
+  device_model_weights[file_weight_name] = dev_tensor;
+  KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [DSpark markov_w1] stored: {}, shape: {}, dtype: {}", dev_rank,
+                                file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
+                                dev_tensor.dtype);
+}
+
+void DeepSeekV4WeightLoader::ProcessDsparkMarkovW2Weight(const std::string& file_weight_name,
+    const Tensor& host_weight_tensor, int dev_rank, std::unordered_map<std::string, Tensor>& device_model_weights) {
+  Tensor dev_tensor;
+  CopyToDevice(host_weight_tensor, dev_tensor, context_);
+  weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
+  device_model_weights[file_weight_name] = dev_tensor;
+  KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [DSpark markov_w2] stored: {}, shape: {}, dtype: {}", dev_rank,
+                                file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
+                                dev_tensor.dtype);
+}
+
+void DeepSeekV4WeightLoader::ProcessDsparkConfidenceHeadWeight(const std::string& file_weight_name,
+    const Tensor& host_weight_tensor, int dev_rank, std::unordered_map<std::string, Tensor>& device_model_weights) {
+  Tensor dev_tensor;
+  CopyToDevice(host_weight_tensor, dev_tensor, context_);
+  weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
+  device_model_weights[file_weight_name] = dev_tensor;
+  KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [DSpark confidence_head] stored: {}, shape: {}, dtype: {}",
+                                dev_rank, file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
+                                dev_tensor.dtype);
+}
+
+void DeepSeekV4WeightLoader::ProcessApeWeight(const std::string& file_weight_name, const Tensor& host_weight_tensor,
+                                              int dev_rank,
+                                              std::unordered_map<std::string, Tensor>& device_model_weights) {
+  // Apply APE hotfix: equivalent to Python apply_ape_hotfix().
+  // ape shape: [ratio, coff * head_dim], where coff = 1 + (ratio == 4).
+  // When overlap (ratio == 4, coff == 2):
+  //   1. chunk(ape, 2, dim=-1) → left [ratio, head_dim], right [ratio, head_dim]
+  //   2. cat([left, right], dim=0) → [2*ratio, head_dim]
+  //   3. view(ratio, -1) → [ratio, 2*head_dim]
+  // For ratio != 4 (no overlap), just copy as-is.
+  const size_t ratio = host_weight_tensor.shape[0];
+  const size_t last_dim = host_weight_tensor.shape[1];
+  const bool overlap = (ratio == 4);
+  if (overlap) {
+    const size_t half_dim = last_dim / 2;  // = head_dim
+    const size_t elem_size = GetTypeSize(host_weight_tensor.dtype);
+
+    // Create a host buffer for the transformed ape
+    Tensor host_ape_transformed(MemoryLocation::LOCATION_HOST, host_weight_tensor.dtype,
+                                host_weight_tensor.shape);
+    const char* src = static_cast<const char*>(host_weight_tensor.GetPtr<void>());
+    char* dst = static_cast<char*>(host_ape_transformed.GetPtr<void>());
+
+    // orders = [0, 1] (is_model_2604 = true)
+    // concat([left, right], dim=0) → [2*ratio, half_dim], then view(ratio, last_dim)
+    // Result row i = [concat_row[2*i], concat_row[2*i+1]]
+    // concat_row[j] for j < ratio: left[j] = src[j * last_dim ... j * last_dim + half_dim - 1]
+    // concat_row[j] for j >= ratio: right[j-ratio] = src[(j-ratio) * last_dim + half_dim ... ]
+    for (size_t i = 0; i < ratio; ++i) {
+      size_t concat_row_0 = 2 * i;  // index into [2*ratio, half_dim]
+      size_t concat_row_1 = 2 * i + 1;
+
+      // First half of dst row i ← concat_row_0
+      const char* src_ptr_0;
+      if (concat_row_0 < ratio) {
+        // from left: src[concat_row_0 * last_dim], length half_dim
+        src_ptr_0 = src + concat_row_0 * last_dim * elem_size;
+      } else {
+        // from right: src[(concat_row_0 - ratio) * last_dim + half_dim], length half_dim
+        src_ptr_0 = src + (concat_row_0 - ratio) * last_dim * elem_size + half_dim * elem_size;
+      }
+      memcpy(dst + i * last_dim * elem_size, src_ptr_0, half_dim * elem_size);
+
+      // Second half of dst row i ← concat_row_1
+      const char* src_ptr_1;
+      if (concat_row_1 < ratio) {
+        src_ptr_1 = src + concat_row_1 * last_dim * elem_size;
+      } else {
+        src_ptr_1 = src + (concat_row_1 - ratio) * last_dim * elem_size + half_dim * elem_size;
+      }
+      memcpy(dst + i * last_dim * elem_size + half_dim * elem_size, src_ptr_1, half_dim * elem_size);
+    }
+
+    Tensor dev_tensor;
+    CopyToDevice(host_ape_transformed, dev_tensor, context_);
+    device_model_weights[file_weight_name] = dev_tensor;
+  } else {
+    // No overlap, just copy as-is
+    Tensor dev_tensor;
+    CopyToDevice(host_weight_tensor, dev_tensor, context_);
+    device_model_weights[file_weight_name] = dev_tensor;
+  }
+  KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [APE hotfix] {}, shape: {}, overlap: {}", dev_rank,
+                                file_weight_name, Vector2Str(std::vector<size_t>(host_weight_tensor.shape)),
+                                overlap);
+}
+
+void DeepSeekV4WeightLoader::ProcessCsaHcaWeight(const std::string& file_weight_name, const Tensor& host_weight_tensor,
+                                                 int dev_rank, size_t attn_tp_size,
+                                                 std::unordered_map<std::string, Tensor>& device_model_weights) {
+  // Fuse compressor.wkv and compressor.wgate along dim=0 into compressor.wkv_gate
+  if (file_weight_name.find("compressor.wkv") != std::string::npos ||
+      file_weight_name.find("compressor.wgate") != std::string::npos) {
+    CombineWeightByRow(file_weight_name, host_weight_tensor, "compressor.wkv", "compressor.wgate",
+                       "compressor.wkv_gate", device_model_weights, dev_rank);
+  } else {
+    Tensor dev_tensor;
+    if (file_weight_name.find("attn_sink") != std::string::npos && attn_tp_size > 1) {
+      // Rotate attn_sink so this rank's local heads are at the front.
+      // The attention kernel reads the first n_local_heads entries.
+      const size_t head_num = host_weight_tensor.shape[0];
+      const size_t n_local_heads = head_num / attn_tp_size;
+      const size_t attn_dev_rank = dev_rank % attn_tp_size;
+      const size_t elem_size = GetTypeSize(host_weight_tensor.dtype);
+      KLLM_CHECK_WITH_INFO(
+          head_num % attn_tp_size == 0,
+          fmt::format("attn_sink head_num {} not divisible by attn_tp_size {}", head_num, attn_tp_size));
+
+      Tensor host_reordered(MemoryLocation::LOCATION_HOST, host_weight_tensor.dtype, host_weight_tensor.shape);
+      const char* src = static_cast<const char*>(host_weight_tensor.GetPtr<void>());
+      char* dst = static_cast<char*>(host_reordered.GetPtr<void>());
+
+      const size_t local_bytes = n_local_heads * elem_size;
+      const size_t rank_offset = attn_dev_rank * local_bytes;
+      memcpy(dst, src + rank_offset, local_bytes);
+      memcpy(dst + local_bytes, src, rank_offset);
+      memcpy(dst + local_bytes + rank_offset, src + rank_offset + local_bytes,
+             head_num * elem_size - local_bytes - rank_offset);
+
+      CopyToDevice(host_reordered, dev_tensor, context_);
+      KLLM_LOG_DEBUG << fmt::format(
+          "V4: Dev_rank: {}, [attn_sink reorder] head_num={}, n_local_heads={}, attn_dev_rank={}", dev_rank,
+          head_num, n_local_heads, attn_dev_rank);
+    } else {
+      CopyToDevice(host_weight_tensor, dev_tensor, context_);
+    }
+    if (file_weight_name.find("attn.indexer.weights_proj") != std::string::npos) {
+      weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
+    }
+    if (file_weight_name.find("attn.indexer.wk.weight") != std::string::npos &&
+        host_weight_tensor.dtype != DataType::TYPE_FP8_E4M3 &&
+        host_weight_tensor.dtype != DataType::TYPE_BLOCK_FP8_E4M3) {
+      weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
+    }
+    device_model_weights[file_weight_name] = dev_tensor;
+    KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [CSA/HCA *] stored: {}, shape: {}, dtype: {}", dev_rank,
+                                  file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
+                                  dev_tensor.dtype);
+  }
+}
+
+Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights,
+                                                   int dev_rank,
+                                                   std::unordered_map<std::string, Tensor>& device_model_weights,
+                                                   std::unordered_map<std::string, Tensor>& left_host_weights) {
+  // The W4A8_KLX checkpoint is not FP8 blockwise, but shares the V4 loader: its INT8 / INT4 weights carry
+  // per-row fp32 scales, handled by the W4A8_KLX branch in PostProcessModelWeights.
+  const bool is_w4a8_klx = deepseek_v4_config_->quant_config.method == QUANT_W4A8_KLX;
+  if (!deepseek_v4_config_->quant_config.is_fp8_blockwise && !is_w4a8_klx) {
+    KLLM_THROW("DeepSeekV4 only supports fp8_blockwise or w4a8_int4 (Kunlun) quantization");
+  }
+  // Backstop for the check in the config parser: W4A8_KLX scales are only converted under ENABLE_KUNLUN.
+#ifndef ENABLE_KUNLUN
+  if (is_w4a8_klx) {
+    KLLM_THROW("W4A8_KLX requires a Kunlun build");
+  }
+#endif  // ENABLE_KUNLUN
+  size_t attn_tp_size = context_->global->GetAttentionTensorParallelSize();
+
+  size_t num_experts = deepseek_v4_config_->moe_config.num_experts;
+  bool use_vllm_moe = deepseek_v4_config_->moe_config.use_vllm_moe;
+  KLLM_LOG_DEBUG << fmt::format("num_experts = {}, use_vllm_moe = {}", num_experts, use_vllm_moe);
+  KLLM_LOG_DEBUG << "is_fp8_blockwise: " << deepseek_v4_config_->quant_config.is_fp8_blockwise;
+  size_t num_layers = deepseek_v4_config_->num_layer;
+  if (pipeline_config_.lower_nextn_layer_idx >= num_layers) {
+    num_layers += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
+  }
+
+  // Expert map and this rank's expert window; see BuildExpertMap.
+  std::vector<std::vector<int>> expert_map;
+  BuildExpertMap(dev_rank, num_layers, expert_map, device_model_weights);
   KLLM_LOG_DEBUG << fmt::format("V4: num_layers={}, upper_nextn_layer_idx={}, lower_nextn_layer_idx={}", num_layers,
                                 pipeline_config_.upper_nextn_layer_idx, pipeline_config_.lower_nextn_layer_idx);
 
-  // MoE shape calculations. The expert dimension is resolved per layer inside the expert branch
-  // below, since a DSpark stage owns fewer experts than the backbone.
+  // MoE shape calculations. The expert dimension is resolved per layer inside ProcessMoeExpertWeight,
+  // since a DSpark stage owns fewer experts than the backbone.
   size_t moe_inter_size_per_rank =
       DivRoundUp(deepseek_v4_config_->moe_config.moe_inter_size, deepseek_v4_config_->moe_tensor_para_size);
   size_t hidden_units = deepseek_v4_config_->hidden_units;
@@ -438,8 +1050,11 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
   size_t o_local_groups = DivRoundUp(o_groups, attn_tp_size);
   size_t o_lora_rank = static_cast<size_t>(deepseek_v4_config_->dsv4_attn_config.o_lora_rank);
   size_t head_dim = static_cast<size_t>(deepseek_v4_config_->size_per_head);
-  size_t block_n = deepseek_v4_config_->quant_config.weight_block_size[0];
-  size_t block_k = deepseek_v4_config_->quant_config.weight_block_size[1];
+  // Only FP8 blockwise carries a 2-D block size. W4A8_KLX scales are per-row and leave it empty, so reading
+  // [0]/[1] unconditionally would be out of bounds there.
+  const bool has_block_size = deepseek_v4_config_->quant_config.weight_block_size.size() == 2;
+  size_t block_n = has_block_size ? deepseek_v4_config_->quant_config.weight_block_size[0] : 0;
+  size_t block_k = has_block_size ? deepseek_v4_config_->quant_config.weight_block_size[1] : 0;
   KLLM_LOG_DEBUG << fmt::format("V4: block_n={}, block_k={}", block_n, block_k);
   // Attention config (V4 uses CSA, not MLA — no kv_lora_rank or v_head_dim)
   // size_t attn_tp_size = context_->global->GetAttentionTensorParallelSize();
@@ -488,98 +1103,11 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
     // 1. MoE expert weights (gate_proj, up_proj, down_proj + their FP8 scales)
     // =====================================================================
     if (file_weight_name.find(".experts.") != std::string::npos) {
-      STATUS_CHECK_RETURN(weight_impl_->GetExpertsIdx(file_weight_name, layer_idx, expert_idx));
-      if (layer_idx < 0 || expert_idx < 0) {
-        continue;
-      }
-      int expert_idx_ = expert_map[layer_idx][expert_idx];
-      if (expert_idx_ < 0) {
-        continue;
-      }
-      // This layer's own expert slot count on this rank: a DSpark stage routes over fewer experts
-      // than the backbone, and `layer_idx` is already absolute here (MTP stages were rewritten to
-      // `num_layer + stage` above). Sizing the stage from the backbone would allocate storage the
-      // stage can never fill.
-      const size_t layer_num_experts_per_rank =
-          DivRoundUp(GetLayerNumRoutedExperts(layer_idx), global_expert_para_size);
-      if (deepseek_v4_config_->quant_config.expert_dtype == "fp4") {
-        if (LoadFp4MoeWeight(file_weight_name, host_weight_tensor, dev_rank, layer_idx, expert_idx_,
-                             device_model_weights)) {
-          continue;
-        }
-      }
-#ifdef ENABLE_FP8
-      if (deepseek_v4_config_->quant_config.is_fp8_blockwise &&
-          weight_impl_->LoadMoeFp8E4m3BlockWiseScale(file_weight_name, host_weight_tensor, dev_rank, base_config,
-                                                     device_model_weights, expert_idx_)) {
-        continue;
-      }
-#endif
-      if (deepseek_v4_config_->quant_config.method == QUANT_FP8_E4M3 &&
-          (file_weight_name.find("input_scale") != std::string::npos ||
-           file_weight_name.find("weight_scale") != std::string::npos)) {
-        continue;
-      }
-
-      if (file_weight_name.find(".up_proj.") != std::string::npos ||
-          file_weight_name.find(".gate_proj.") != std::string::npos) {
-        std::string up_gate_experts_name =
-            "model.layers." + std::to_string(layer_idx) + ".mlp.experts.up_gate_proj.weight";
-        if (device_model_weights.find(up_gate_experts_name) == device_model_weights.end()) {
-          std::vector<size_t> up_gate_experts_shape = {layer_num_experts_per_rank,
-                                                       /* up & gate*/ moe_inter_size_per_rank * 2, hidden_units};
-          device_model_weights[up_gate_experts_name] =
-              Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, up_gate_experts_shape, nullptr,
-                     &(context_->device->GetMemoryManageStream()));
-        }
-
-        size_t expert_pitch = moe_inter_size_per_rank * hidden_units * GetTypeSize(host_weight_tensor.dtype);
-        size_t double_expert_pitch = expert_pitch * 2;
-        size_t src_upgate_offset = deepseek_v4_config_->moe_tensor_para_size > 1
-                                       ? (dev_rank / expert_parallel_config.expert_para_size) * expert_pitch
-                                       : 0;
-
-        Tensor& up_gate_experts_tensor = device_model_weights.at(up_gate_experts_name);
-        if (file_weight_name.find(".up_proj.") != std::string::npos) {
-          MemcpyAsync(up_gate_experts_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * double_expert_pitch +
-                          (use_vllm_moe ? expert_pitch : 0),
-                      host_weight_tensor.GetPtr<void>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
-                      context_->device->GetMemoryManageStream());
-        } else if (file_weight_name.find(".gate_proj.") != std::string::npos) {
-          MemcpyAsync(up_gate_experts_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * double_expert_pitch +
-                          (use_vllm_moe ? 0 : expert_pitch),
-                      host_weight_tensor.GetPtr<void>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
-                      context_->device->GetMemoryManageStream());
-        }
-        KLLM_LOG_DEBUG << fmt::format(
-            "V4: Dev_rank: {}, [MoE up_gate] stored: {}, shape: {}, dtype: {}", dev_rank, up_gate_experts_name,
-            Vector2Str(std::vector<size_t>(up_gate_experts_tensor.shape)), up_gate_experts_tensor.dtype);
-        continue;
-      }
-
-      if (file_weight_name.find(".down_proj.") != std::string::npos) {
-        std::string down_experts_name = "model.layers." + std::to_string(layer_idx) + ".mlp.experts.down_proj.weight";
-        if (device_model_weights.find(down_experts_name) == device_model_weights.end()) {
-          std::vector<size_t> down_experts_shape = {layer_num_experts_per_rank, hidden_units, moe_inter_size_per_rank};
-          device_model_weights[down_experts_name] =
-              Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, down_experts_shape, nullptr,
-                     &(context_->device->GetMemoryManageStream()));
-        }
-
-        size_t dst_pitch = moe_inter_size_per_rank * GetTypeSize(host_weight_tensor.dtype);
-        size_t src_pitch =
-            moe_inter_size_per_rank * deepseek_v4_config_->moe_tensor_para_size * GetTypeSize(host_weight_tensor.dtype);
-        size_t expert_pitch = moe_inter_size_per_rank * hidden_units * GetTypeSize(host_weight_tensor.dtype);
-        size_t src_down_offset = deepseek_v4_config_->moe_tensor_para_size > 1
-                                     ? (dev_rank / expert_parallel_config.expert_para_size) * dst_pitch
-                                     : 0;
-        Tensor& down_expert_tensor = device_model_weights.at(down_experts_name);
-        Memcpy2DAsync(down_expert_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * expert_pitch, dst_pitch,
-                      host_weight_tensor.GetPtr<void>() + src_down_offset, src_pitch, dst_pitch, hidden_units,
-                      MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
-        KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [MoE down] stored: {}, shape: {}, dtype: {}", dev_rank,
-                                      down_experts_name, Vector2Str(std::vector<size_t>(down_expert_tensor.shape)),
-                                      down_expert_tensor.dtype);
+      bool handled = false;
+      STATUS_CHECK_RETURN(ProcessMoeExpertWeight(file_weight_name, host_weight_tensor, dev_rank,
+                                                 moe_inter_size_per_rank, hidden_units, use_vllm_moe, expert_map,
+                                                 device_model_weights, handled));
+      if (handled) {
         continue;
       }
     }
@@ -590,32 +1118,12 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
     // =====================================================================
     if (CheckWeightNameMatched(file_weight_name, {".mlp.shared_expert.gate_proj", ".mlp.shared_expert.up_proj"},
                                false)) {
-      Tensor dev_tensor;
-      size_t mlp_tensor_para_size =
-          runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetTensorParallelSize();
-      bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
-      weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, mlp_tensor_para_size,
-                                  !is_this_weight_quant);
-      KLLM_LOG_DEBUG << fmt::format(
-          "V4: Dev_rank: {}, [shared expert gate_up fused] processed: {}, shape: {}, dtype: {}", dev_rank,
-          file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)), dev_tensor.dtype);
-      // Combine gate & up proj
-      weight_impl_->ProcessGateUpProjWeight(file_weight_name, dev_tensor, device_model_weights, dev_rank,
-                                            is_this_weight_quant);
+      ProcessSharedExpertGateUpWeight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights);
       continue;
     }
 
     if (CheckWeightNameMatched(file_weight_name, {".mlp.shared_expert.down_proj"}, false)) {
-      Tensor dev_tensor;
-      size_t mlp_tensor_para_size =
-          runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetTensorParallelSize();
-      bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
-      weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, mlp_tensor_para_size,
-                                       is_this_weight_quant);
-      device_model_weights[file_weight_name] = dev_tensor;
-      KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [shared expert down] stored: {}, shape: {}, dtype: {}", dev_rank,
-                                    file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
-                                    dev_tensor.dtype);
+      ProcessSharedExpertDownWeight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights);
       continue;
     }
 
@@ -627,193 +1135,29 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
         file_weight_name.find("attn.compressor") != std::string::npos ||
         file_weight_name.find("attn_sink") != std::string::npos || file_weight_name.find("norm") != std::string::npos) {
       if (file_weight_name.find(".ape") != std::string::npos) {
-        // Apply APE hotfix: equivalent to Python apply_ape_hotfix().
-        // ape shape: [ratio, coff * head_dim], where coff = 1 + (ratio == 4).
-        // When overlap (ratio == 4, coff == 2):
-        //   1. chunk(ape, 2, dim=-1) → left [ratio, head_dim], right [ratio, head_dim]
-        //   2. cat([left, right], dim=0) → [2*ratio, head_dim]
-        //   3. view(ratio, -1) → [ratio, 2*head_dim]
-        // For ratio != 4 (no overlap), just copy as-is.
-        const size_t ratio = host_weight_tensor.shape[0];
-        const size_t last_dim = host_weight_tensor.shape[1];
-        const bool overlap = (ratio == 4);
-        if (overlap) {
-          const size_t half_dim = last_dim / 2;  // = head_dim
-          const size_t elem_size = GetTypeSize(host_weight_tensor.dtype);
-
-          // Create a host buffer for the transformed ape
-          Tensor host_ape_transformed(MemoryLocation::LOCATION_HOST, host_weight_tensor.dtype,
-                                      host_weight_tensor.shape);
-          const char* src = static_cast<const char*>(host_weight_tensor.GetPtr<void>());
-          char* dst = static_cast<char*>(host_ape_transformed.GetPtr<void>());
-
-          // orders = [0, 1] (is_model_2604 = true)
-          // concat([left, right], dim=0) → [2*ratio, half_dim], then view(ratio, last_dim)
-          // Result row i = [concat_row[2*i], concat_row[2*i+1]]
-          // concat_row[j] for j < ratio: left[j] = src[j * last_dim ... j * last_dim + half_dim - 1]
-          // concat_row[j] for j >= ratio: right[j-ratio] = src[(j-ratio) * last_dim + half_dim ... ]
-          for (size_t i = 0; i < ratio; ++i) {
-            size_t concat_row_0 = 2 * i;  // index into [2*ratio, half_dim]
-            size_t concat_row_1 = 2 * i + 1;
-
-            // First half of dst row i ← concat_row_0
-            const char* src_ptr_0;
-            if (concat_row_0 < ratio) {
-              // from left: src[concat_row_0 * last_dim], length half_dim
-              src_ptr_0 = src + concat_row_0 * last_dim * elem_size;
-            } else {
-              // from right: src[(concat_row_0 - ratio) * last_dim + half_dim], length half_dim
-              src_ptr_0 = src + (concat_row_0 - ratio) * last_dim * elem_size + half_dim * elem_size;
-            }
-            memcpy(dst + i * last_dim * elem_size, src_ptr_0, half_dim * elem_size);
-
-            // Second half of dst row i ← concat_row_1
-            const char* src_ptr_1;
-            if (concat_row_1 < ratio) {
-              src_ptr_1 = src + concat_row_1 * last_dim * elem_size;
-            } else {
-              src_ptr_1 = src + (concat_row_1 - ratio) * last_dim * elem_size + half_dim * elem_size;
-            }
-            memcpy(dst + i * last_dim * elem_size + half_dim * elem_size, src_ptr_1, half_dim * elem_size);
-          }
-
-          Tensor dev_tensor;
-          CopyToDevice(host_ape_transformed, dev_tensor, context_);
-          device_model_weights[file_weight_name] = dev_tensor;
-        } else {
-          // No overlap, just copy as-is
-          Tensor dev_tensor;
-          CopyToDevice(host_weight_tensor, dev_tensor, context_);
-          device_model_weights[file_weight_name] = dev_tensor;
-        }
-        KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [APE hotfix] {}, shape: {}, overlap: {}", dev_rank,
-                                      file_weight_name, Vector2Str(std::vector<size_t>(host_weight_tensor.shape)),
-                                      overlap);
-        continue;
-      }
-      // Fuse compressor.wkv and compressor.wgate along dim=0 into compressor.wkv_gate
-      if (file_weight_name.find("compressor.wkv") != std::string::npos ||
-          file_weight_name.find("compressor.wgate") != std::string::npos) {
-        CombineWeightByRow(file_weight_name, host_weight_tensor, "compressor.wkv", "compressor.wgate",
-                           "compressor.wkv_gate", device_model_weights, dev_rank);
+        ProcessApeWeight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights);
       } else {
-        Tensor dev_tensor;
-        if (file_weight_name.find("attn_sink") != std::string::npos && attn_tp_size > 1) {
-          // Rotate attn_sink so this rank's local heads are at the front.
-          // The attention kernel reads the first n_local_heads entries.
-          const size_t head_num = host_weight_tensor.shape[0];
-          const size_t n_local_heads = head_num / attn_tp_size;
-          const size_t attn_dev_rank = dev_rank % attn_tp_size;
-          const size_t elem_size = GetTypeSize(host_weight_tensor.dtype);
-          KLLM_CHECK_WITH_INFO(
-              head_num % attn_tp_size == 0,
-              fmt::format("attn_sink head_num {} not divisible by attn_tp_size {}", head_num, attn_tp_size));
-
-          Tensor host_reordered(MemoryLocation::LOCATION_HOST, host_weight_tensor.dtype, host_weight_tensor.shape);
-          const char* src = static_cast<const char*>(host_weight_tensor.GetPtr<void>());
-          char* dst = static_cast<char*>(host_reordered.GetPtr<void>());
-
-          const size_t local_bytes = n_local_heads * elem_size;
-          const size_t rank_offset = attn_dev_rank * local_bytes;
-          memcpy(dst, src + rank_offset, local_bytes);
-          memcpy(dst + local_bytes, src, rank_offset);
-          memcpy(dst + local_bytes + rank_offset, src + rank_offset + local_bytes,
-                 head_num * elem_size - local_bytes - rank_offset);
-
-          CopyToDevice(host_reordered, dev_tensor, context_);
-          KLLM_LOG_DEBUG << fmt::format(
-              "V4: Dev_rank: {}, [attn_sink reorder] head_num={}, n_local_heads={}, attn_dev_rank={}", dev_rank,
-              head_num, n_local_heads, attn_dev_rank);
-        } else {
-          CopyToDevice(host_weight_tensor, dev_tensor, context_);
-        }
-        if (file_weight_name.find("attn.indexer.weights_proj") != std::string::npos) {
-          weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
-        }
-        if (file_weight_name.find("attn.indexer.wk.weight") != std::string::npos &&
-            host_weight_tensor.dtype != DataType::TYPE_FP8_E4M3 &&
-            host_weight_tensor.dtype != DataType::TYPE_BLOCK_FP8_E4M3) {
-          weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
-        }
-        device_model_weights[file_weight_name] = dev_tensor;
-        KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [CSA/HCA *] stored: {}, shape: {}, dtype: {}", dev_rank,
-                                      file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
-                                      dev_tensor.dtype);
+        ProcessCsaHcaWeight(file_weight_name, host_weight_tensor, dev_rank, attn_tp_size, device_model_weights);
       }
       continue;
     }
 
     if (file_weight_name.find("attn.wq_a") != std::string::npos ||
         file_weight_name.find("attn.wkv") != std::string::npos) {
-      // Fuse attn.wq_a and attn.wkv along dim=0 into attn.wqkv_a
-      size_t loaded_first_dim = q_lora_rank + head_dim;
-      if (file_weight_name.find("scale") != std::string::npos) {
-        loaded_first_dim /= block_n;
-      }
-      CombineWeightByRow(file_weight_name, host_weight_tensor, "attn.wq_a", "attn.wkv", "attn.wqkv_a",
-                         device_model_weights, dev_rank, loaded_first_dim);
-
-      // For DSpark MTP layers (layer_id >= num_layer), after fusing wqkv_a, also expose
-      // attn.wkv as a separate entry pointing to the wkv portion inside the fused wqkv_a tensor.
-      // This avoids extra device memory allocation — the wkv view shares the same
-      // underlying buffer as wqkv_a, offset by the wq_a portion's byte size.
-      if (deepseek_v4_config_->dspark_config.dspark_block_size > 0 &&
-          file_weight_name.find("attn.wkv") != std::string::npos &&
-          extracted_layer_idx >= static_cast<int>(deepseek_v4_config_->num_layer)) {
-        // Construct the fused name to look up the already-allocated wqkv_a tensor.
-        std::string fused_name = file_weight_name;
-        auto wkv_pos = fused_name.find("attn.wkv.");
-        if (wkv_pos != std::string::npos) {
-          fused_name.replace(wkv_pos, strlen("attn.wkv."), "attn.wqkv_a.");
-          auto fused_it = device_model_weights.find(fused_name);
-          if (fused_it != device_model_weights.end()) {
-            const Tensor& fused_tensor = fused_it->second;
-            // wkv portion starts after the wq_a portion: offset in bytes = fused_total - wkv_size
-            size_t wkv_bytes = host_weight_tensor.GetTotalBytes();
-            size_t fused_total_bytes = fused_tensor.GetTotalBytes();
-            size_t offset_bytes = fused_total_bytes - wkv_bytes;
-            size_t elem_size = GetTypeSize(host_weight_tensor.dtype);
-            size_t offset_elems = offset_bytes / elem_size;
-            // Create a view with the original wkv shape, sharing the fused tensor's memory.
-            Tensor wkv_view = fused_tensor.GetView(host_weight_tensor.shape, offset_elems);
-            // Construct the wkv name from the original file_weight_name (it already contains attn.wkv).
-            device_model_weights[file_weight_name] = wkv_view;
-            KLLM_LOG_DEBUG << fmt::format(
-                "V4: Dev_rank: {}, [DSpark wkv view] stored: {}, shape: {}, offset_bytes: {}, dtype: {}", dev_rank,
-                file_weight_name, Vector2Str(std::vector<size_t>(wkv_view.shape)), offset_bytes, wkv_view.dtype);
-          }
-        }
-      }
+      ProcessWqAWkvWeight(file_weight_name, host_weight_tensor, dev_rank, q_lora_rank, head_dim, has_block_size,
+                          block_n, extracted_layer_idx, device_model_weights);
       continue;
     }
 
     if (file_weight_name.find("attn.wq_b") != std::string::npos ||
         file_weight_name.find("attn.wo_a") != std::string::npos) {
-      Tensor dev_tensor;
-      bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
-      weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, attn_tp_size, !is_this_weight_quant);
-      if (file_weight_name.find("attn.wo_a") != std::string::npos &&
-          (dev_tensor.dtype == DataType::TYPE_FP16 || dev_tensor.dtype == DataType::TYPE_BF16)) {
-        KLLM_CHECK_WITH_INFO(o_local_groups * o_lora_rank == dev_tensor.shape[0],
-                             "o_local_groups * o_lora_rank != wo_a shape[0]");
-        dev_tensor.shape = {o_local_groups, o_lora_rank, dev_tensor.shape[1]};
-        weights_to_permute_[dev_rank].insert(file_weight_name);
-      }
-      device_model_weights[file_weight_name] = dev_tensor;
-      KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [attn q_b or wo_a fused] processed: {}, shape: {}, dtype: {}",
-                                    dev_rank, file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
-                                    dev_tensor.dtype);
+      ProcessWqBWoAWeight(file_weight_name, host_weight_tensor, dev_rank, attn_tp_size, o_local_groups, o_lora_rank,
+                          device_model_weights);
       continue;
     }
 
     if (file_weight_name.find("attn.wo_b") != std::string::npos) {
-      Tensor dev_tensor;
-      bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
-      weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, attn_tp_size, is_this_weight_quant);
-      device_model_weights[file_weight_name] = dev_tensor;
-      KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [attn wo_b] stored: {}, shape: {}, dtype: {}", dev_rank,
-                                    file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
-                                    dev_tensor.dtype);
+      ProcessWoBWeight(file_weight_name, host_weight_tensor, dev_rank, attn_tp_size, device_model_weights);
       continue;
     }
 
@@ -823,32 +1167,7 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
     if (file_weight_name.find("gate.weight") != std::string::npos ||
         file_weight_name.find("gate.e_score_correction_bias") != std::string::npos ||
         file_weight_name.find("gate.tid2eid") != std::string::npos) {
-      Tensor dev_tensor;
-      // tid2eid on disk is int64 shape [vocab, topk], but the hash topk kernel reads it
-      // as int32. Expert IDs fit in int32, so narrow at load time. Without this, every
-      // other output slot of topk_ids gets the high 32 bits of the int64 (= 0 for small
-      // expert IDs), producing a [id, 0, id, 0, ...] pattern.
-      const bool is_tid2eid = file_weight_name.find("gate.tid2eid") != std::string::npos;
-      if (is_tid2eid && host_weight_tensor.dtype == TYPE_INT64) {
-        const int64_t* src = static_cast<const int64_t*>(host_weight_tensor.GetPtr<void>());
-        const size_t n = host_weight_tensor.GetTotalBytes() / sizeof(int64_t);
-        Tensor host_i32(MemoryLocation::LOCATION_HOST, TYPE_INT32, host_weight_tensor.shape);
-        int32_t* dst = static_cast<int32_t*>(host_i32.GetPtr<void>());
-        for (size_t i = 0; i < n; ++i) {
-          dst[i] = static_cast<int32_t>(src[i]);
-        }
-        CopyToDevice(host_i32, dev_tensor, context_);
-        KLLM_LOG_DEBUG << fmt::format("V4: tid2eid narrowed int64 -> int32 at load ({} elements)", n);
-      } else {
-        CopyToDevice(host_weight_tensor, dev_tensor, context_);
-      }
-      if (file_weight_name.find("gate.weight") != std::string::npos) {
-        weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
-      }
-      device_model_weights[file_weight_name] = dev_tensor;
-      KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [gate] stored: {}, shape: {}, dtype: {}", dev_rank,
-                                    file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
-                                    dev_tensor.dtype);
+      ProcessGateWeight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights);
       continue;
     }
 
@@ -858,32 +1177,7 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
     // =====================================================================
     // NOTICE(winminkong): mhc中的权重可能也有需要转置的权重
     if (file_weight_name.find("hc_") != std::string::npos) {
-      Tensor dev_tensor;
-      if (file_weight_name.find("hc_head_fn") != std::string::npos) {
-        // For hc_head_fn, allocate a device tensor with shape[0]*2 to reserve space for the second half.
-        // Copy the original data into the first half.
-        std::vector<size_t> expanded_shape = host_weight_tensor.shape;
-        expanded_shape[0] = expanded_shape[0] * 2;
-        dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, expanded_shape, nullptr,
-                            &(context_->device->GetMemoryManageStream()));
-        // Copy original host data to the first half of the expanded device tensor
-        MemcpyAsync(dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>(), host_weight_tensor.GetTotalBytes(),
-                    MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
-        if (expanded_shape[0] != hc_mult * 2) {
-          KLLM_THROW(fmt::format("V4: hc_head_fn expanded shape[0]={} does not equal hc_mult*2={}, weight: {}",
-                                 expanded_shape[0], hc_mult * 2, file_weight_name));
-        }
-        KLLM_LOG_DEBUG << fmt::format(
-            "V4: Dev_rank: {}, [hc_head_fn] expanded: {}, shape: {} (original shape[0]={}), dtype: {}", dev_rank,
-            file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)), host_weight_tensor.shape[0],
-            dev_tensor.dtype);
-      } else {
-        CopyToDevice(host_weight_tensor, dev_tensor, context_);
-        KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [hc_*] stored: {}, shape: {}, dtype: {}", dev_rank,
-                                      file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
-                                      dev_tensor.dtype);
-      }
-      device_model_weights[file_weight_name] = dev_tensor;
+      ProcessHcWeight(file_weight_name, host_weight_tensor, dev_rank, hc_mult, device_model_weights);
       continue;
     }
 
@@ -891,13 +1185,7 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
     // 6. model.embed_tokens.weight: transpose, split by TP, transpose back
     // =====================================================================
     if (CheckWeightNameMatched(file_weight_name, {"model.embed_tokens.weight"}, true)) {
-      Tensor dev_tensor;
-      weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank,
-                                       context_->global->GetTensorParallelSize(), true);
-      device_model_weights[file_weight_name] = dev_tensor;
-      KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [embed_tokens] stored: {}, shape: {}, dtype: {}", dev_rank,
-                                    file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
-                                    dev_tensor.dtype);
+      ProcessEmbedTokensWeight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights);
       continue;
     }
 
@@ -905,13 +1193,7 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
     // 7. lm_head.weight: split along axis=0, then transpose
     // =====================================================================
     if (CheckWeightNameMatched(file_weight_name, {"lm_head.weight"}, true)) {
-      Tensor permute_dev_tensor;
-      weight_impl_->SplitOptTrans(host_weight_tensor, permute_dev_tensor, dev_rank,
-                                  context_->global->GetTensorParallelSize(), true);
-      device_model_weights[file_weight_name] = permute_dev_tensor;
-      KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [lm_head] stored: {}, shape: {}, dtype: {}", dev_rank,
-                                    file_weight_name, Vector2Str(std::vector<size_t>(permute_dev_tensor.shape)),
-                                    permute_dev_tensor.dtype);
+      ProcessLmHeadWeight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights);
       continue;
     }
 
@@ -921,12 +1203,7 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
     // =====================================================================
     if (file_weight_name.find("e_proj.weight") != std::string::npos ||
         file_weight_name.find("h_proj.weight") != std::string::npos) {
-      Tensor dev_tensor;
-      CopyToDevice(host_weight_tensor, dev_tensor, context_);
-      device_model_weights[file_weight_name] = dev_tensor;
-      KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [MTP e/h_proj] stored: {}, shape: {}, dtype: {}", dev_rank,
-                                    file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
-                                    dev_tensor.dtype);
+      ProcessMtpProjWeight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights);
       continue;
     }
 
@@ -935,47 +1212,25 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
     // =====================================================================
     // main_proj: direct copy to each device, no TP split
     if (file_weight_name.find("main_proj.weight") != std::string::npos) {
-      Tensor dev_tensor;
-      CopyToDevice(host_weight_tensor, dev_tensor, context_);
-      device_model_weights[file_weight_name] = dev_tensor;
-      KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [DSpark main_proj] stored: {}, shape: {}, dtype: {}", dev_rank,
-                                    file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
-                                    dev_tensor.dtype);
+      ProcessDsparkMainProjWeight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights);
       continue;
     }
 
     // markov_head.markov_w1: replicate full weight on every rank.
     if (file_weight_name.find("markov_head.markov_w1.weight") != std::string::npos) {
-      Tensor dev_tensor;
-      CopyToDevice(host_weight_tensor, dev_tensor, context_);
-      device_model_weights[file_weight_name] = dev_tensor;
-      KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [DSpark markov_w1] stored: {}, shape: {}, dtype: {}", dev_rank,
-                                    file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
-                                    dev_tensor.dtype);
+      ProcessDsparkMarkovW1Weight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights);
       continue;
     }
 
     // markov_head.markov_w2: replicate full weight on every rank, transpose [V, R] -> [R, V] for Linear.
     if (file_weight_name.find("markov_head.markov_w2.weight") != std::string::npos) {
-      Tensor dev_tensor;
-      CopyToDevice(host_weight_tensor, dev_tensor, context_);
-      weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
-      device_model_weights[file_weight_name] = dev_tensor;
-      KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [DSpark markov_w2] stored: {}, shape: {}, dtype: {}", dev_rank,
-                                    file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
-                                    dev_tensor.dtype);
+      ProcessDsparkMarkovW2Weight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights);
       continue;
     }
 
     // confidence_head.proj: no TP split, copy then transpose
     if (file_weight_name.find("confidence_head.proj.weight") != std::string::npos) {
-      Tensor dev_tensor;
-      CopyToDevice(host_weight_tensor, dev_tensor, context_);
-      weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
-      device_model_weights[file_weight_name] = dev_tensor;
-      KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [DSpark confidence_head] stored: {}, shape: {}, dtype: {}",
-                                    dev_rank, file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
-                                    dev_tensor.dtype);
+      ProcessDsparkConfidenceHeadWeight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights);
       continue;
     }
 
@@ -1000,6 +1255,54 @@ Status DeepSeekV4WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
   std::shared_ptr<DeepSeekV3Config> base_config = deepseek_v4_config_;
 
   std::unordered_set<std::string> post_processed_weights;
+
+  if (deepseek_v4_config_->quant_config.method == QUANT_W4A8_KLX) {
+    // W4A8_KLX: each INT8 weight carries a per-row fp32 scale (`<name>_scale_inv`, shape [n, 1]) holding the
+    // dequant scale. KunlunInt8MatMulLayer and the MoE kernel expect the max-abs form, so the scale is converted
+    // once, in place, by the factor that matches how the weight was quantized:
+    //   - routed experts are INT4 packed into INT8 (K halved)  -> * 7   (same rule as the V3 W4A8_KLX loader)
+    //   - shared experts, attention and the rest are true INT8  -> * 127
+    // The 2-D/3-D split matches the V3 loader: stacked expert tensors are 3-D and are converted by name.
+    //
+    // The multiply is in place and not idempotent, so a second pass would square the factor instead of being a
+    // no-op. `w4a8_klx_scales_converted_` makes that explicit: the pass runs once per loader instance, and a
+    // repeat is a programming error rather than something to absorb silently.
+    KLLM_CHECK_WITH_INFO(!w4a8_klx_scales_converted_,
+                         "V4: W4A8_KLX scale conversion already ran on this loader; the in-place multiply would "
+                         "compound the factor");
+    w4a8_klx_scales_converted_ = true;
+    for (auto& [weight_name, weight_tensor] : dev_weights_map) {
+      if (weight_tensor.dtype != DataType::TYPE_INT8) {
+        continue;
+      }
+      const std::string weight_scale_name = weight_name + "_scale_inv";
+      auto scale_iter = dev_weights_map.find(weight_scale_name);
+      if (scale_iter == dev_weights_map.end()) {
+        // Same as the V3 loader: a weight without a scale is left unbound rather than failing the load.
+        continue;
+      }
+      Tensor& scale_tensor = scale_iter->second;
+      KLLM_CHECK_WITH_INFO(scale_tensor.dtype == DataType::TYPE_FP32,
+                           fmt::format("V4: W4A8_KLX weight scale must be fp32: {}", weight_scale_name));
+      // Each `_scale_inv` belongs to exactly one weight, so it is converted once per pass. Invariant: this pass runs
+      // once per freshly loaded weight map (model_weight_loader.cpp:106 is the only call site). The in-place multiply
+      // is not guarded across calls, so reusing a map would compound it; do not reuse weights_map_.
+      const float factor = W4A8KlxScaleFactor(weight_name);
+#ifdef ENABLE_KUNLUN
+      auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(
+          context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
+      float* scale_ptr = scale_tensor.GetPtr<float>();
+      const int64_t scale_len = static_cast<int64_t>(scale_tensor.GetElementNumber());
+      KLLM_CHECK_WITH_INFO(XpuMulScalar<float>(xpuctx, scale_ptr, scale_ptr, factor, scale_len) == 0,
+                           fmt::format("V4: W4A8_KLX scale conversion failed: {}", weight_scale_name));
+#else
+      (void)factor;
+#endif  // ENABLE_KUNLUN
+      weight_tensor.weight_scales = &scale_tensor;
+      post_processed_weights.insert(weight_scale_name);
+      post_processed_weights.insert(weight_name);
+    }
+  }
 
   if (deepseek_v4_config_->quant_config.is_fp8_blockwise) {
     // Bind FP8 weight scales for all FP8 weights

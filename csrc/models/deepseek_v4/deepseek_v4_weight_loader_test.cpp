@@ -11,6 +11,7 @@
 
 #include "models/deepseek_v4/deepseek_v4_config.h"
 #include "models/deepseek_v4/deepseek_v4_weight_loader.h"
+#include "models/weight_method/w4a8_klx_expert_names.h"
 #include "nlohmann/json.hpp"
 #include "test.h"
 #include "utils/logger.h"
@@ -852,6 +853,96 @@ TEST(AttnSinkReorderTest, ReorderHeads) {
       EXPECT_FLOAT_EQ(dst[i], static_cast<float>(rank_offset + i));
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// W4A8_KLX expert-name rules. Host-side only: the header under test is free of
+// device, context and tensor dependencies, so these cases are deliberately
+// placed outside the ENABLE_CUDA guard below and run on every backend.
+// The same rules are also exercised by the Kunlun-path test in
+// csrc/kernels/kunlun/w4a8_klx_expert_names_test.cpp; that one is guarded by
+// WITH_KUNLUN and therefore does not execute in the CUDA (H20) build, so the
+// two are complementary rather than duplicates.
+// ---------------------------------------------------------------------------
+
+TEST(W4A8KlxExpertNameRulesTest, RoutedExpertNamesTakeFactorSeven) {
+  // Per-expert routed names, as they appear after the V4 weight-map rename.
+  EXPECT_TRUE(IsW4A8KlxRoutedExpertName("model.layers.0.mlp.experts.0.gate_proj.weight"));
+  EXPECT_TRUE(IsW4A8KlxRoutedExpertName("model.layers.0.mlp.experts.0.up_proj.weight"));
+  EXPECT_TRUE(IsW4A8KlxRoutedExpertName("model.layers.0.mlp.experts.0.down_proj.weight"));
+  EXPECT_TRUE(IsW4A8KlxRoutedExpertName("model.layers.255.mlp.experts.255.gate_proj.weight_scale_inv"));
+  // Stacked names, as they exist after the loader has merged the per-expert tensors.
+  EXPECT_TRUE(IsW4A8KlxRoutedExpertName("model.layers.40.mlp.experts.up_gate_proj.weight"));
+  EXPECT_TRUE(IsW4A8KlxRoutedExpertName("model.layers.40.mlp.experts.down_proj.weight_scale_inv"));
+
+  // Routed experts are INT4 packed into INT8 and the kernel divides by 7.
+  EXPECT_FLOAT_EQ(W4A8KlxScaleFactor("model.layers.0.mlp.experts.0.gate_proj.weight"), 7.0f);
+  EXPECT_FLOAT_EQ(W4A8KlxScaleFactor("model.layers.0.mlp.experts.0.down_proj.weight_scale_inv"), 7.0f);
+  EXPECT_FLOAT_EQ(W4A8KlxScaleFactor("model.layers.40.mlp.experts.up_gate_proj.weight"), 7.0f);
+}
+
+TEST(W4A8KlxExpertNameRulesTest, SharedAndDenseNamesTakeFactor127) {
+  // Shared experts do not match the routed pattern: the leading dot in ".experts." keeps
+  // "shared_expert." and "shared_experts." out, so these stay true INT8 and divide by 127.
+  EXPECT_FALSE(IsW4A8KlxRoutedExpertName("model.layers.1.mlp.shared_expert.gate_proj.weight_scale_inv"));
+  EXPECT_FALSE(IsW4A8KlxRoutedExpertName("model.layers.1.mlp.shared_experts.gate_proj.weight"));
+  EXPECT_FLOAT_EQ(W4A8KlxScaleFactor("model.layers.1.mlp.shared_expert.gate_proj.weight_scale_inv"), 127.0f);
+  EXPECT_FLOAT_EQ(W4A8KlxScaleFactor("model.layers.1.mlp.shared_experts.down_proj.weight"), 127.0f);
+
+  // Attention and other dense tensors are never routed.
+  EXPECT_FALSE(IsW4A8KlxRoutedExpertName("model.layers.0.self_attn.wqkv_a.weight_scale_inv"));
+  EXPECT_FLOAT_EQ(W4A8KlxScaleFactor("model.layers.0.self_attn.wqkv_a.weight_scale_inv"), 127.0f);
+  EXPECT_FLOAT_EQ(W4A8KlxScaleFactor("model.layers.0.self_attn.wo_b.weight_scale_inv"), 127.0f);
+}
+
+TEST(W4A8KlxExpertNameRulesTest, ClassificationSeparatesScaleWeightAndProjection) {
+  // A per-row scale also contains ".weight", so it must land in the scale slot only.
+  const W4A8KlxExpertSlot gate_scale =
+      ClassifyW4A8KlxExpertTensor("model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv");
+  EXPECT_TRUE(gate_scale.is_scale);
+  EXPECT_FALSE(gate_scale.is_weight);
+  EXPECT_TRUE(gate_scale.is_gate);
+  EXPECT_TRUE(gate_scale.is_up_gate);
+  EXPECT_FALSE(gate_scale.is_down);
+
+  const W4A8KlxExpertSlot gate_weight = ClassifyW4A8KlxExpertTensor("model.layers.0.mlp.experts.0.gate_proj.weight");
+  EXPECT_TRUE(gate_weight.is_weight);
+  EXPECT_FALSE(gate_weight.is_scale);
+  EXPECT_TRUE(gate_weight.is_gate);
+  EXPECT_TRUE(gate_weight.is_up_gate);
+
+  // up_proj shares the up_gate_proj slot but is not the gate half.
+  const W4A8KlxExpertSlot up_weight = ClassifyW4A8KlxExpertTensor("model.layers.0.mlp.experts.0.up_proj.weight");
+  EXPECT_TRUE(up_weight.is_weight);
+  EXPECT_TRUE(up_weight.is_up_gate);
+  EXPECT_FALSE(up_weight.is_gate);
+
+  const W4A8KlxExpertSlot down_scale =
+      ClassifyW4A8KlxExpertTensor("model.layers.0.mlp.experts.0.down_proj.weight_scale_inv");
+  EXPECT_TRUE(down_scale.is_scale);
+  EXPECT_TRUE(down_scale.is_down);
+  EXPECT_FALSE(down_scale.is_up_gate);
+  EXPECT_FALSE(down_scale.is_gate);
+
+  // An already-stacked down_proj name classifies as down as well.
+  const W4A8KlxExpertSlot stacked_down = ClassifyW4A8KlxExpertTensor("model.layers.40.mlp.experts.down_proj.weight");
+  EXPECT_TRUE(stacked_down.is_weight);
+  EXPECT_TRUE(stacked_down.is_down);
+  EXPECT_FALSE(stacked_down.is_up_gate);
+
+  // Names without ".experts." are not routed at all: every slot stays false.
+  const W4A8KlxExpertSlot shared =
+      ClassifyW4A8KlxExpertTensor("model.layers.1.mlp.shared_expert.gate_proj.weight_scale_inv");
+  EXPECT_FALSE(shared.is_weight);
+  EXPECT_FALSE(shared.is_scale);
+  EXPECT_FALSE(shared.is_gate);
+  EXPECT_FALSE(shared.is_up_gate);
+  EXPECT_FALSE(shared.is_down);
+
+  const W4A8KlxExpertSlot attn = ClassifyW4A8KlxExpertTensor("model.layers.0.self_attn.wkv.weight");
+  EXPECT_FALSE(attn.is_weight);
+  EXPECT_FALSE(attn.is_scale);
+  EXPECT_FALSE(attn.is_down);
 }
 
 // ---------------------------------------------------------------------------

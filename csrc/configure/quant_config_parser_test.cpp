@@ -189,4 +189,27 @@ TEST(QuantConfigParser, ParseFP8_MissingActivationScheme) {
   EXPECT_FALSE(quant_config.is_activation_scheme_static);
 }
 
+// The no-quantization_config auto-detection must not treat a block-wise FP8 checkpoint as W4A8_KLX:
+// "weight_scale_inv" contains ".weight_scale" as a substring, so a plain substring match misfires.
+TEST(QuantConfigParser, W4A8KlxAutoDetectRejectsFp8WeightScaleInv) {
+  EXPECT_TRUE(IsW4A8KlxWeightScaleKey("model.layers.0.self_attn.q_proj.weight_scale"));
+  EXPECT_TRUE(IsW4A8KlxWeightScaleKey("layers.1.mlp.shared_experts.w1.weight_scale"));
+  // Block-wise FP8 scales: must not trigger W4A8_KLX.
+  EXPECT_FALSE(IsW4A8KlxWeightScaleKey("model.layers.0.self_attn.q_proj.weight_scale_inv"));
+  EXPECT_FALSE(IsW4A8KlxWeightScaleKey("layers.1.ffn.experts.0.w1.weight_scale_inv"));
+  // Norm scales and unrelated names.
+  EXPECT_FALSE(IsW4A8KlxWeightScaleKey("model.layers.0.attn_norm.weight"));
+  EXPECT_FALSE(IsW4A8KlxWeightScaleKey("model.layers.0.self_attn.q_proj.weight"));
+}
+
+// The explicit "w4a8_int4" checkpoint format maps to QUANT_W4A8_KLX. It must not set is_fp8_blockwise: the V4 loader
+// gates the W4A8_KLX path on the method instead, and FP8-only consumers rely on that flag staying false.
+TEST(QuantConfigParser, W4A8KlxParseSetsMethodWithoutFp8Blockwise) {
+  QuantConfig quant_config;
+  ParseW4A8KlxQuantConfig(quant_config);
+  EXPECT_EQ(quant_config.method, QUANT_W4A8_KLX);
+  EXPECT_FALSE(quant_config.is_fp8_blockwise);
+  EXPECT_TRUE(quant_config.weight_block_size.empty());
+}
+
 }  // namespace ksana_llm

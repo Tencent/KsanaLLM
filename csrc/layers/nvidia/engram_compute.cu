@@ -5,6 +5,7 @@
 #include "layers/engram_compute.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
 namespace ksana_llm {
@@ -89,7 +90,26 @@ __global__ void EngramGateKernel(const __nv_bfloat16* __restrict__ hidden, const
   }
 }
 
+// fp16 -> bf16, one element per thread. Used for the fp16 Engram table, which has no scale to dequantize with.
+__global__ void EngramCastF16ToBf16Kernel(const __half* __restrict__ in, __nv_bfloat16* __restrict__ out,
+                                          int64_t element_num) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < element_num) {
+    out[i] = __float2bfloat16(__half2float(in[i]));
+  }
+}
+
 }  // namespace
+
+void LaunchEngramCastF16ToBf16(const void* fp16_in, void* bf16_out, int64_t element_num, void* stream) {
+  if (element_num <= 0) {
+    return;
+  }
+  const int blocks = static_cast<int>((element_num + kDequantThreads - 1) / kDequantThreads);
+  auto cuda_stream = static_cast<cudaStream_t>(stream);
+  EngramCastF16ToBf16Kernel<<<blocks, kDequantThreads, 0, cuda_stream>>>(
+      static_cast<const __half*>(fp16_in), static_cast<__nv_bfloat16*>(bf16_out), element_num);
+}
 
 void LaunchEngramDequant(const void* fp8_data, const void* e8m0_scale, void* bf16_out, int64_t element_num,
                          int block_size, void* stream) {

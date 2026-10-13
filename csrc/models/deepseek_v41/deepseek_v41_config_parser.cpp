@@ -5,6 +5,7 @@
 #include "models/deepseek_v41/deepseek_v41_config_parser.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -66,6 +67,22 @@ Status DeepSeekV41ConfigParser::ParseEngramConfig(const nlohmann::json &config_j
       KLLM_LOG_WARNING << "Engram is disabled (no engram_layer_ids in config.json)";
     }
     return Status();
+  }
+
+  // A layer count at or below an Engram layer id leaves that layer without its Engram module. That is expected for a
+  // truncated load (for example a num_hidden_layers override for a partial test). A full model has num_hidden_layers
+  // above every Engram layer id, so this warning is never printed for it.
+  std::string dropped_engram_layers;
+  for (const int layer_id : engram.engram_layer_ids) {
+    if (static_cast<int64_t>(layer_id) >= static_cast<int64_t>(config->num_layer)) {
+      dropped_engram_layers += (dropped_engram_layers.empty() ? "" : ",") + std::to_string(layer_id);
+    }
+  }
+  if (!dropped_engram_layers.empty()) {
+    KLLM_LOG_WARNING << fmt::format(
+        "deepseek_v41: num_hidden_layers={} is at or below Engram layer id(s) {}; those Engram modules are not built. "
+        "This is expected for a truncated load and is not a complete model.",
+        config->num_layer, dropped_engram_layers);
   }
 
   // `engram_num_embeddings` is indexed by the position of the layer inside `engram_layer_ids`;

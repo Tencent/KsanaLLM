@@ -359,4 +359,23 @@ TEST_F(TensorHostMemorySourceTest, ConcurrentAllocationAndFree) {
   EXPECT_EQ(pool->GetUsedSize(), initial_used);
 }
 
+// An absent weight is represented by a default-constructed Tensor, not by one built with an explicit
+// empty shape. The latter throws, because the constructor rejects an empty shape for any real dtype
+// (csrc/utils/tensor.cpp: "Tensor could not be created with empty shape"). This is the distinction the
+// MhcLayer empty-fn_w path relies on: MhcLayer::FinalForwardT branches on fn_w.shape.empty(), and Mhc
+// passes a default-constructed Tensor when weight_name is empty (csrc/modules/basic/mhc.cpp).
+TEST(TensorConstructionTest, DefaultConstructedTensorIsEmptyWhileExplicitEmptyShapeThrows) {
+  // Default construction leaves location/dtype/shape at their member defaults: dtype TYPE_INVALID
+  // (tensor.h) and shape empty (tensor.h), and the explicit constructor returns early for TYPE_INVALID
+  // (tensor.cpp), so nothing is allocated.
+  Tensor dummy;
+  EXPECT_TRUE(dummy.shape.empty());
+  EXPECT_EQ(dummy.dtype, DataType::TYPE_INVALID);
+
+  // A real dtype with an explicit empty shape is rejected at construction time.
+  // Extra parentheses: EXPECT_THROW splits its arguments on top-level commas, and the Tensor call has its own.
+  EXPECT_THROW((Tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, std::vector<size_t>{})),
+               std::runtime_error);
+}
+
 }  // namespace ksana_llm

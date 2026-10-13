@@ -31,14 +31,24 @@ EngramEmbeddingTable::~EngramEmbeddingTable() {
 
 Status EngramEmbeddingTable::Init(const Tensor& weight, const Tensor& scale, const EngramTableConfig& config,
                                   std::shared_ptr<Context> context) {
-  if (weight.shape.size() != 2 || scale.shape.size() != 2) {
-    return Status(RetCode::RET_INVALID_ARGUMENT, "engram table expects 2-D weight and scale tensors");
+  if (weight.shape.size() != 2) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "engram table expects a 2-D weight tensor");
   }
-  if (weight.location != MemoryLocation::LOCATION_HOST || scale.location != MemoryLocation::LOCATION_HOST) {
+  if (weight.dtype != TYPE_FP8_E4M3 && weight.dtype != TYPE_FP16) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "engram table weight must be fp8 e4m3 or fp16");
+  }
+  // fp16 tables are stored unscaled; fp8 tables need a per-block e8m0 scale.
+  has_scale_ = weight.dtype == TYPE_FP8_E4M3;
+  if (has_scale_ && scale.shape.size() != 2) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "engram fp8 table expects a 2-D scale tensor");
+  }
+  if (weight.location != MemoryLocation::LOCATION_HOST ||
+      (has_scale_ && scale.location != MemoryLocation::LOCATION_HOST)) {
     return Status(RetCode::RET_INVALID_ARGUMENT, "engram table must be initialized from host tensors");
   }
-  if (config.block_size <= 0) {
-    return Status(RetCode::RET_INVALID_ARGUMENT, "engram block_size must be positive");
+  // fp16 tables carry no scale, so block_size does not describe them and is not required to be set.
+  if (has_scale_ && config.block_size <= 0) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "engram fp8 table block_size must be positive");
   }
   const size_t tp = config.tensor_parallel_size > 0 ? static_cast<size_t>(config.tensor_parallel_size) : 1;
   if (static_cast<size_t>(config.rank) >= tp) {
@@ -48,13 +58,16 @@ Status EngramEmbeddingTable::Init(const Tensor& weight, const Tensor& scale, con
   on_device_ = config.embed_on_device;
   rows_total_ = weight.shape[0];
   head_dim_ = weight.shape[1];
-  scale_dim_ = scale.shape[1];
+  weight_dtype_ = weight.dtype;
+  row_bytes_ = head_dim_ * GetTypeSize(weight_dtype_);
+  scale_dim_ = has_scale_ ? scale.shape[1] : 0;
   context_ = context;
 
-  if (head_dim_ == 0 || scale_dim_ == 0 || rows_total_ == 0) {
+  if (head_dim_ == 0 || rows_total_ == 0 || (has_scale_ && scale_dim_ == 0)) {
     return Status(RetCode::RET_INVALID_ARGUMENT, "engram table has an empty dimension");
   }
-  if (scale.shape[0] != rows_total_ || scale.shape[1] != head_dim_ / static_cast<size_t>(config.block_size)) {
+  if (has_scale_ &&
+      (scale.shape[0] != rows_total_ || scale.shape[1] != head_dim_ / static_cast<size_t>(config.block_size))) {
     return Status(RetCode::RET_INVALID_ARGUMENT, "engram scale shape does not match weight and block_size");
   }
 
@@ -63,8 +76,8 @@ Status EngramEmbeddingTable::Init(const Tensor& weight, const Tensor& scale, con
   rows_local_ = std::min(part, rows_total_ - row_offset_);
 
   if (!on_device_) {
-    weight_host_ = weight.GetPtr<uint8_t>() + row_offset_ * head_dim_;
-    scale_host_ = scale.GetPtr<uint8_t>() + row_offset_ * scale_dim_;
+    weight_host_ = weight.GetPtr<uint8_t>() + row_offset_ * row_bytes_;
+    scale_host_ = has_scale_ ? scale.GetPtr<uint8_t>() + row_offset_ * scale_dim_ : nullptr;
     gather_threads_ = std::make_unique<ThreadPool>(std::max(1, config.gather_thread_num));
     gather_threads_->Start();
     return Status();
@@ -77,13 +90,15 @@ Status EngramEmbeddingTable::Init(const Tensor& weight, const Tensor& scale, con
 
   // One extra row so the out-of-shard sentinel can be gathered like any other index.
   weight_dev_ = Tensor(MemoryLocation::LOCATION_DEVICE, weight.dtype, {rows_local_ + 1, head_dim_});
-  scale_dev_ = Tensor(MemoryLocation::LOCATION_DEVICE, scale.dtype, {rows_local_ + 1, scale_dim_});
-  MemcpyAsync(weight_dev_.GetPtr<void>(), weight.GetPtr<uint8_t>() + row_offset_ * head_dim_, rows_local_ * head_dim_,
+  MemcpyAsync(weight_dev_.GetPtr<void>(), weight.GetPtr<uint8_t>() + row_offset_ * row_bytes_, rows_local_ * row_bytes_,
               MEMCPY_HOST_TO_DEVICE, stream);
-  MemcpyAsync(scale_dev_.GetPtr<void>(), scale.GetPtr<uint8_t>() + row_offset_ * scale_dim_, rows_local_ * scale_dim_,
-              MEMCPY_HOST_TO_DEVICE, stream);
-  MemsetAsync(weight_dev_.GetPtr<uint8_t>() + rows_local_ * head_dim_, 0, head_dim_, stream);
-  MemsetAsync(scale_dev_.GetPtr<uint8_t>() + rows_local_ * scale_dim_, 0, scale_dim_, stream);
+  MemsetAsync(weight_dev_.GetPtr<uint8_t>() + rows_local_ * row_bytes_, 0, row_bytes_, stream);
+  if (has_scale_) {
+    scale_dev_ = Tensor(MemoryLocation::LOCATION_DEVICE, scale.dtype, {rows_local_ + 1, scale_dim_});
+    MemcpyAsync(scale_dev_.GetPtr<void>(), scale.GetPtr<uint8_t>() + row_offset_ * scale_dim_,
+                rows_local_ * scale_dim_, MEMCPY_HOST_TO_DEVICE, stream);
+    MemsetAsync(scale_dev_.GetPtr<uint8_t>() + rows_local_ * scale_dim_, 0, scale_dim_, stream);
+  }
   StreamSynchronize(stream);
 
   KLLM_LOG_INFO << fmt::format("Engram table on device: rank {}/{}, rows {}..{} of {}", config.rank, tp, row_offset_,
@@ -104,10 +119,13 @@ void EngramEmbeddingTable::BuildLocalIndices(const int64_t* hash_ids, size_t cou
 
 Status EngramEmbeddingTable::GatherWeight(const int32_t* local_indices, size_t count, void* out, Stream* stream) {
   const uint8_t* table = on_device_ ? weight_dev_.GetPtr<uint8_t>() : weight_host_;
-  return GatherImpl(table, head_dim_, local_indices, count, out, stream);
+  return GatherImpl(table, row_bytes_, local_indices, count, out, stream);
 }
 
 Status EngramEmbeddingTable::GatherScale(const int32_t* local_indices, size_t count, void* out, Stream* stream) {
+  if (!has_scale_) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "engram fp16 table has no scale to gather");
+  }
   const uint8_t* table = on_device_ ? scale_dev_.GetPtr<uint8_t>() : scale_host_;
   return GatherImpl(table, scale_dim_, local_indices, count, out, stream);
 }

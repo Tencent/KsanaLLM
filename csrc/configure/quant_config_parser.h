@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <string>
+
 #include "configure/model_structures.h"
 #include "nlohmann/json.hpp"
 
@@ -26,6 +28,12 @@ void ParseModelOptQuantConfig(const nlohmann::json &config_json, bool is_moe, Qu
 // Parse W4A8_KLX quantization configuration (Kunlun format)
 // Used for Kimi-K2.6-klx-w4a8-gptq style models: INT8 per-channel weights, no activation scales.
 void ParseW4A8KlxQuantConfig(QuantConfig &quant_config);
+
+// True when `weight_name` looks like a Kunlun W4A8_KLX per-channel weight scale entry, used by the
+// no-quantization_config auto-detection heuristic. Requires a literal ".weight_scale" suffix component and
+// rejects block-wise FP8 names ending in "_inv" (`weight_scale_inv` contains ".weight_scale" as a substring,
+// so a plain `find` would misfire on every FP8 blockwise checkpoint) and norm scales.
+bool IsW4A8KlxWeightScaleKey(const std::string &weight_name);
 
 // Parse compressed-tensors quantization configuration
 // Extracts GPTQ-equivalent parameters from config_groups and handles MoE ignore list.
