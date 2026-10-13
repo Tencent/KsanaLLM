@@ -66,7 +66,8 @@ void PdV2PrefillCompletion::MaybeMarkNodeDone(PendingEntry* entry, uint8_t statu
   }
 }
 
-void PdV2PrefillCompletion::OnBarrierDone(int64_t req_id, uint8_t status) {
+void PdV2PrefillCompletion::OnBarrierDone(int64_t req_id, uint8_t status,
+                                           uint32_t expected_local_barrier_reports) {
   std::shared_ptr<Request> request;
   std::string peer_addr;
   PdCompleteStatus final_status = PdCompleteStatus::kOk;
@@ -87,7 +88,9 @@ void PdV2PrefillCompletion::OnBarrierDone(int64_t req_id, uint8_t status) {
         }
         PendingEntry entry;
         entry.expected_node_reports = 1;
-        entry.expected_local_barrier_reports = deps_.expected_local_barrier_reports;
+        entry.expected_local_barrier_reports = expected_local_barrier_reports == 0
+                                                   ? deps_.expected_local_barrier_reports
+                                                   : expected_local_barrier_reports;
         entry.admit_time = std::chrono::steady_clock::now();
         // A worker has no sampler gate (no waiter), so its first local barrier report —
         // emitted at forward's last layer, i.e. compute-finish — arms the KV-done window.
@@ -103,6 +106,12 @@ void PdV2PrefillCompletion::OnBarrierDone(int64_t req_id, uint8_t status) {
       }
     }
     auto& entry = it->second;
+    if (expected_local_barrier_reports > 0 && entry.expected_local_barrier_reports != expected_local_barrier_reports) {
+      KLLM_LOG_ERROR << "PdV2PrefillCompletion::OnBarrierDone: inconsistent local expected count req_id=" << req_id
+                     << " current=" << entry.expected_local_barrier_reports
+                     << " incoming=" << expected_local_barrier_reports;
+      entry.barrier_status = PdCompleteStatus::kFailed;
+    }
     ++entry.received_local_barrier_reports;
     if (status != 0) {
       entry.barrier_status = PdCompleteStatus::kFailed;

@@ -29,6 +29,15 @@ namespace pd_v2 {
 
 class PdV2KvBarrier;
 
+inline bool IsReplicaTargetOwnedBySource(uint32_t decode_rank_in_group, uint32_t source_rank_in_group,
+                                         uint32_t prefill_attn_tp) {
+  return prefill_attn_tp > 0 && decode_rank_in_group % prefill_attn_tp == source_rank_in_group;
+}
+
+inline uint32_t ReplicaActiveSourceCount(uint32_t prefill_attn_tp, uint32_t decode_attn_tp) {
+  return std::min(prefill_attn_tp, decode_attn_tp);
+}
+
 // Per-rank KV-write dispatcher. OnLayerComplete enqueues chunk-end work to a
 // submit worker; OnEpochEnd enqueues kSeal for ordered reclaim.
 class PdV2KvDispatcher {
@@ -115,6 +124,7 @@ class PdV2KvDispatcher {
   // Per-req plan resolved once per epoch (routing + blocks + prefix skip).
   struct StageTarget {
     const DecodeStagePlacementLite* stage = nullptr;
+    uint32_t decode_rank_in_group = 0;
     uint64_t kv_pool_base_va = 0;
     uint64_t block_size = 0;
     std::string target_server_name;
@@ -128,6 +138,7 @@ class PdV2KvDispatcher {
     std::shared_ptr<ExecutorInferRequest> req;
     std::vector<StageTarget> stages;
     std::vector<void*> block_ptrs;
+    uint32_t decode_rank_in_group = 0;
     uint32_t cached = 0;
 
     // DeepSeek-V4 SWA source block pointers (this Prefill rank's own SWA blocks),

@@ -1,0 +1,24 @@
+{
+  "spec_dir": "spec/scheduler/TAPD-1070131059138214967-pdv2-dsv4-adp/",
+  "produced_by_commit": "f207de025b86b3db56ba10f39abdf83161a5e931",
+  "produced_at": "2026-09-21T15:02:46+08:00",
+  "produced_by_commit_note": "2026-09-17 纠正：旧值 9aa9127f 只存在于分支 pdv2_dsv4_support_adp_temp，不是本 MR 分支的祖先，导致 ai-verify 按 F5 拒绝执行。2026-09-21 二次刷新：首轮 verify 失败后的修复链 f9dcc7b7 / 05bbc7db / 544ce349 / f207de02 已推送到 pdv2_dsv4_support_adp，现对齐其 HEAD。",
+  "unit_test_targets": [
+    "pd_v2_kv_dispatcher_routing_test",
+    "pd_v2_prefill_endpoint_test",
+    "pd_v2_engine_connector_fake_test",
+    "pd_v2_split_fuse_transfer_fake_test",
+    "pd_v2_kv_dispatcher_epoch_test",
+    "pd_v2_prefill_completion_test",
+    "pd_v2_transfer_hold_test",
+    "pd_v2_wire_test",
+    "schedule_output_test",
+    "schedule_config_parser_test",
+    "pd_v2_multi_scheduler_test"
+  ],
+  "unit_test_targets_note": "2026-09-17 纠正三处：1) pd_v2_kv_dispatcher_split_fuse_fake_test 是源文件名，真实 target 为 pd_v2_split_fuse_transfer_fake_test（csrc/pd_v2/mooncake/CMakeLists.txt:192）；2) prefill_request_wire_test 是源文件名，真实 target 为 pd_v2_wire_test（csrc/pd_v2/wire/CMakeLists.txt:17）；3) 补登记新增的 pd_v2_transfer_hold_test（csrc/batch_scheduler/CMakeLists.txt:57）。实测按旧清单原样执行时 make 会在不存在的 target 上硬失败并中断（MAKE_EXIT=2），排在后面的 schedule_output_test / schedule_config_parser_test 不会被编译。2026-09-21 追加 pd_v2_multi_scheduler_test：本轮修复其 helper 的 Environment 初始化与 transfer hold 释放，必须纳入回归范围。",
+  "integration_test_requested": true,
+  "retry_count": 1,
+  "max_retries": 3,
+  "prior_failure_summary": "已解决（revision 1 记录）。2026-09-17 首轮 verify（commit e5eb3c1d）compile=pass、unit=fail（218/1），唯一失败 ScheduleConfigParserTest.AttentionDataParallelRejectsOddValueOtherThanOne，归因 code_bug——实现缺『仅允许 1 或正偶数』ADP 校验。修复链：f9dcc7b7 补 adp==1||adp%2==0（并前移正数校验避免零除）；05bbc7db/544ce349 修 pd_v2_multi_scheduler_test 的 Environment 初始化与 fake transfer hold 释放；f207de02 让两条 ADP 用例按真实设备数推导 topology 并校验异常来源。2026-09-21 revision 2 复验：11/11 目标编译通过，228/228 用例通过。详见 3-verify-report.md。"
+}

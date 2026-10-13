@@ -241,12 +241,13 @@ class IpcFuncWrapper {
   // 1 = kFailed (any in-flight batch terminated FAILED/TIMEOUT/CANCELED).
   // Called by PdV2KvBarrier post-forward when all batches have drained.
   // Fire-and-forget (is_async=true, is_oneway=true).
-  Status ReportPdV2BarrierDone(int64_t req_id, uint8_t status);
+  Status ReportPdV2BarrierDone(int64_t req_id, uint8_t status, uint32_t expected_local_barrier_reports = 1);
 
   // Engine-side: register the callback that PdV2BarrierDoneCallable
   // invokes when an executor reports barrier-done. Wired in
   // inference_engine.cpp from PdV2PrefillIntakeWrapper.
-  void SetPdV2BarrierDoneCallback(std::function<void(int64_t /*req_id*/, uint8_t /*status*/)> cb);
+  void SetPdV2BarrierDoneCallback(
+      std::function<void(int64_t /*req_id*/, uint8_t /*status*/, uint32_t /*expected_local_barrier_reports*/)> cb);
 
 #ifdef ENABLE_CUDA
   // Connector NCCL operations through IPC - Engine to executor

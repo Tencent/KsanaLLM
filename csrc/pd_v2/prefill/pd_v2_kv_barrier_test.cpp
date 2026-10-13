@@ -27,7 +27,10 @@ namespace ksana_llm {
 // purely to satisfy the linker for the one symbol kv_barrier.cpp references.
 class IpcFuncWrapper {
  public:
-  Status ReportPdV2BarrierDone(int64_t /*req_id*/, uint8_t /*status*/) { return Status(); }
+  Status ReportPdV2BarrierDone(int64_t /*req_id*/, uint8_t /*status*/,
+                               uint32_t /*expected_local_barrier_reports*/ = 1) {
+    return Status();
+  }
 };
 
 namespace pd_v2 {

@@ -484,7 +484,9 @@ Status MooncakeEngineConnector::GetC128StateBufferVa(int rank, uint64_t* out_bas
     if (it != rank_c128_va_cache_.end()) {
       *out_base_va = it->second.kv_pool_base_va;
       *out_slot_stride_bytes = it->second.slot_stride_bytes;
-      return Status();
+      return *out_base_va != 0 && *out_slot_stride_bytes != 0
+                 ? Status()
+                 : Status(RET_RUNTIME_FAILED, "c128 state pool is not registered");
     }
   }
   if (ipc_func_wrapper_ == nullptr) {
@@ -497,7 +499,11 @@ Status MooncakeEngineConnector::GetC128StateBufferVa(int rank, uint64_t* out_bas
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(rank, static_cast<uint32_t>(PdV2PoolType::kC128State), &base_va, &total,
                                                &slot_stride, &slot_num, &unused);
-    if (!s.OK()) return s;
+    if (!s.OK()) {
+      // 未注册与瞬时 IPC 失败当前共享 RET_RUNTIME_FAILED，无法安全区分；不要负缓存，
+      // 让后续请求可以在 executor 完成注册或 IPC 恢复后重新探测。
+      return s;
+    }
   }
   {
     std::lock_guard<std::mutex> lk(kv_va_cache_mu_);
@@ -507,7 +513,8 @@ Status MooncakeEngineConnector::GetC128StateBufferVa(int rank, uint64_t* out_bas
   *out_slot_stride_bytes = slot_stride;
   KLLM_LOG_DEBUG << "MooncakeEngineConnector::GetC128StateBufferVa rank=" << rank << " base_va=0x" << std::hex
                  << base_va << std::dec << " slot_stride_bytes=" << slot_stride << " slot_num=" << slot_num;
-  return Status();
+  return base_va != 0 && slot_stride != 0 ? Status()
+                                         : Status(RET_RUNTIME_FAILED, "c128 state pool is not registered");
 }
 
 Status MooncakeEngineConnector::GetC4StateBufferVa(int rank, uint64_t* out_base_va, uint64_t* out_slot_stride_bytes) {
@@ -520,7 +527,9 @@ Status MooncakeEngineConnector::GetC4StateBufferVa(int rank, uint64_t* out_base_
     if (it != rank_c4_va_cache_.end()) {
       *out_base_va = it->second.kv_pool_base_va;
       *out_slot_stride_bytes = it->second.slot_stride_bytes;
-      return Status();
+      return *out_base_va != 0 && *out_slot_stride_bytes != 0
+                 ? Status()
+                 : Status(RET_RUNTIME_FAILED, "c4 state pool is not registered");
     }
   }
   if (ipc_func_wrapper_ == nullptr) {
@@ -543,7 +552,8 @@ Status MooncakeEngineConnector::GetC4StateBufferVa(int rank, uint64_t* out_base_
   *out_slot_stride_bytes = slot_stride;
   KLLM_LOG_DEBUG << "MooncakeEngineConnector::GetC4StateBufferVa rank=" << rank << " base_va=0x" << std::hex << base_va
                  << std::dec << " slot_stride_bytes=" << slot_stride << " slot_num=" << slot_num;
-  return Status();
+  return base_va != 0 && slot_stride != 0 ? Status()
+                                         : Status(RET_RUNTIME_FAILED, "c4 state pool is not registered");
 }
 
 Status MooncakeEngineConnector::GetC4IndexerStateBufferVa(int rank, uint64_t* out_base_va,
@@ -557,7 +567,9 @@ Status MooncakeEngineConnector::GetC4IndexerStateBufferVa(int rank, uint64_t* ou
     if (it != rank_c4_indexer_va_cache_.end()) {
       *out_base_va = it->second.kv_pool_base_va;
       *out_slot_stride_bytes = it->second.slot_stride_bytes;
-      return Status();
+      return *out_base_va != 0 && *out_slot_stride_bytes != 0
+                 ? Status()
+                 : Status(RET_RUNTIME_FAILED, "c4-indexer state pool is not registered");
     }
   }
   if (ipc_func_wrapper_ == nullptr) {
@@ -580,7 +592,9 @@ Status MooncakeEngineConnector::GetC4IndexerStateBufferVa(int rank, uint64_t* ou
   *out_slot_stride_bytes = slot_stride;
   KLLM_LOG_DEBUG << "MooncakeEngineConnector::GetC4IndexerStateBufferVa rank=" << rank << " base_va=0x" << std::hex
                  << base_va << std::dec << " slot_stride_bytes=" << slot_stride << " slot_num=" << slot_num;
-  return Status();
+  return base_va != 0 && slot_stride != 0
+             ? Status()
+             : Status(RET_RUNTIME_FAILED, "c4-indexer state pool is not registered");
 }
 
 void MooncakeEngineConnector::SetIpcFuncWrapper(IpcFuncWrapper* ipc_func_wrapper) {

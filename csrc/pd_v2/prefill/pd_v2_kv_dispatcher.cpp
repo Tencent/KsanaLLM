@@ -68,6 +68,19 @@ std::string VectorHeadTailStr(const std::vector<T>& vec) {
 
 constexpr size_t kMaxEntriesPerBatch = 256;
 
+uint32_t ExpectedLocalBarrierReports(const DecodeTopologyLite& topo, uint32_t prefill_attn_tp) {
+  const uint32_t p_attn_tp = prefill_attn_tp == 0 ? 1 : prefill_attn_tp;
+  const uint32_t d_attn_tp = topo.attn_tp_decode == 0 ? 1 : topo.attn_tp_decode;
+  const bool use_replica_route = !topo.swa_kv_block_ids.empty() ||
+                                 std::any_of(topo.stages.begin(), topo.stages.end(), [](const auto& stage) {
+                                   return std::any_of(stage.state_targets.begin(), stage.state_targets.end(),
+                                                      [](const auto& state) {
+                                                        return state.decode_compressor_slot_id >= 0;
+                                                      });
+                                 });
+  return use_replica_route ? ReplicaActiveSourceCount(p_attn_tp, d_attn_tp) : d_attn_tp;
+}
+
 // Offset of GLOBAL layer global_l inside decode stage st's KV block; nextn layers
 // sit after the stage's main layers.
 uint32_t DecodeStageLocalOffset(const DecodeStagePlacementLite& st, uint32_t global_l) {
@@ -252,56 +265,75 @@ std::vector<PdV2KvDispatcher::ReqDispatchPlan> PdV2KvDispatcher::BuildDispatchPl
     }
 
     const uint32_t d_attn_tp = topo.attn_tp_decode == 0 ? 1 : topo.attn_tp_decode;
-    const int base = static_cast<int>(topo.attn_dp_group_id * d_attn_tp);
-    if (rank < base || rank >= base + static_cast<int>(d_attn_tp)) {
+    const uint32_t p_attn_tp = deps_.prefill_attn_tp_per_dp;
+    if (p_attn_tp == 0) {
+      KLLM_LOG_ERROR << "PdV2KvDispatcher: prefill_attn_tp_per_dp=0 req=" << req->req_id;
+      continue;
+    }
+    const uint32_t source_dp_group = static_cast<uint32_t>(rank) / p_attn_tp;
+    const uint32_t source_rank_in_group = static_cast<uint32_t>(rank) % p_attn_tp;
+    const bool needs_swa_transfer = !topo.swa_kv_block_ids.empty();
+    const bool needs_state_transfer = std::any_of(topo.stages.begin(), topo.stages.end(), [](const auto& stage) {
+      return std::any_of(stage.state_targets.begin(), stage.state_targets.end(), [](const auto& state) {
+        return state.decode_compressor_slot_id >= 0;
+      });
+    });
+    const bool use_replica_route = needs_swa_transfer || needs_state_transfer;
+    if (use_replica_route && source_dp_group != req->attn_dp_group_id) {
+      continue;
+    }
+
+    std::vector<uint32_t> owned_decode_ranks;
+    for (uint32_t d_rank = 0; d_rank < d_attn_tp; ++d_rank) {
+      const uint32_t target_device_id = topo.attn_dp_group_id * d_attn_tp + d_rank;
+      const bool owned = use_replica_route
+                             ? IsReplicaTargetOwnedBySource(d_rank, source_rank_in_group, p_attn_tp)
+                             : static_cast<int>(target_device_id) == rank;
+      if (owned) owned_decode_ranks.push_back(d_rank);
+    }
+    if (owned_decode_ranks.empty()) {
       KLLM_LOG_DEBUG << "PdV2KvDispatcher[skip] req=" << req->req_id << " my_rank=" << rank
+                     << " p_gid=" << source_dp_group << " p_rank=" << source_rank_in_group
                      << " d_gid=" << topo.attn_dp_group_id << " d_attn_tp=" << d_attn_tp;
       continue;
     }
-    const uint32_t tp_rank = static_cast<uint32_t>(rank - base);
-    const uint32_t target_device_id = topo.attn_dp_group_id * d_attn_tp + tp_rank;
 
     ReqDispatchPlan plan;
     plan.req = req;
     plan.cached = topo.cached_block_count;
-    const int attn_dp_rank_id =
-        deps_.prefill_attn_tp_per_dp == 0 ? 0 : (rank % static_cast<int>(deps_.prefill_attn_tp_per_dp));
-    plan.block_ptrs = req->GetBlockPtrs(attn_dp_rank_id);
+    plan.decode_rank_in_group = owned_decode_ranks.front();
+    plan.block_ptrs = req->GetBlockPtrs(static_cast<int>(source_rank_in_group));
     if (plan.block_ptrs.size() < topo.kv_block_ids.size()) {
       KLLM_LOG_ERROR << "PdV2KvDispatcher: kv_cache_blocks size " << plan.block_ptrs.size()
                      << " < topology.kv_block_ids size " << topo.kv_block_ids.size() << " for req " << req->req_id;
       continue;
     }
-    // Build per-stage KV targets (PP: one StageTarget per decode PP stage;
-    // exactly one in phase A).
+    // Build the cartesian product of PP stages and this source's owned Decode
+    // attention ranks. PP chooses the remote layer slice; ADP ownership is
+    // evaluated independently inside every stage.
     for (const auto& st : topo.stages) {
-      if (tp_rank >= st.kv_pool_base_va.size()) {
-        KLLM_LOG_ERROR << "PdV2KvDispatcher: stage " << st.stage_idx << " kv_pool_base_va size "
-                       << st.kv_pool_base_va.size() << " <= tp_rank " << tp_rank;
-        continue;
+      for (uint32_t d_rank : owned_decode_ranks) {
+        if (d_rank >= st.kv_pool_base_va.size()) {
+          KLLM_LOG_ERROR << "PdV2KvDispatcher: stage " << st.stage_idx << " kv_pool_base_va size "
+                         << st.kv_pool_base_va.size() << " <= decode rank " << d_rank;
+          continue;
+        }
+        if (st.block_size == 0 || st.kv_pool_base_va[d_rank] == 0) {
+          KLLM_LOG_ERROR << "PdV2KvDispatcher: stage " << st.stage_idx << " unaddressable for req " << req->req_id
+                         << " (block_size=" << st.block_size << " kv_pool_base_va[" << d_rank
+                         << "]=" << Hex(st.kv_pool_base_va[d_rank]) << "); dropping target";
+          continue;
+        }
+        const uint32_t target_device_id = topo.attn_dp_group_id * d_attn_tp + d_rank;
+        StageTarget tgt;
+        tgt.stage = &st;
+        tgt.decode_rank_in_group = d_rank;
+        tgt.kv_pool_base_va = st.kv_pool_base_va[d_rank];
+        tgt.block_size = st.block_size;
+        tgt.target_server_name = st.inference_addr + ".exec.r" + std::to_string(target_device_id);
+        tgt.state = d_rank < st.state_targets.size() ? &st.state_targets[d_rank] : nullptr;
+        plan.stages.push_back(std::move(tgt));
       }
-      // Fail closed on a stage that cannot be addressed. block_size is the
-      // per-block stride of the FA target formula below; a zero stride (Decode's
-      // GetLocalKvPoolShape failed at topology-sync time, see
-      // inference_engine.cpp SyncPdV2DecodeTopology*) stacks EVERY block onto
-      // block 0, and a zero base VA sends the whole request's KV to remote VA 0.
-      // Both corrupt silently: no crash, no log, just a wrong generation. Drop
-      // the stage instead — with no usable stage the plan is skipped below and
-      // the request fails at the KV-done barrier rather than decoding garbage.
-      if (st.block_size == 0 || st.kv_pool_base_va[tp_rank] == 0) {
-        KLLM_LOG_ERROR << "PdV2KvDispatcher: stage " << st.stage_idx << " unaddressable for req " << req->req_id
-                       << " (block_size=" << st.block_size << " kv_pool_base_va[" << tp_rank
-                       << "]=" << Hex(st.kv_pool_base_va[tp_rank]) << "); dropping stage";
-        continue;
-      }
-      StageTarget tgt;
-      tgt.stage = &st;
-      tgt.kv_pool_base_va = st.kv_pool_base_va[tp_rank];
-      tgt.block_size = st.block_size;
-      tgt.target_server_name = st.inference_addr + ".exec.r" + std::to_string(target_device_id);
-      // DeepSeek-V4 per-rank SWA/compressor-state target for this stage.
-      tgt.state = tp_rank < st.state_targets.size() ? &st.state_targets[tp_rank] : nullptr;
-      plan.stages.push_back(std::move(tgt));
     }
     if (plan.stages.empty()) continue;
 
@@ -317,7 +349,7 @@ std::vector<PdV2KvDispatcher::ReqDispatchPlan> PdV2KvDispatcher::BuildDispatchPl
     // （不能在这里直接判失败——本 stage 可能本就不该收 SWA，那是合法情形）。
     // swa_kv_block_ids 现为 topology 级字段（所有 attn-TP rank 共享同一逻辑块布局）。
     if (!topo.swa_kv_block_ids.empty()) {
-      plan.swa_block_ptrs = req->GetSWABlockPtrs(attn_dp_rank_id);
+      plan.swa_block_ptrs = req->GetSWABlockPtrs(static_cast<int>(source_rank_in_group));
       if (plan.swa_block_ptrs.size() != req->swa_kv_cache_block_idx_offsets.size()) {
         KLLM_LOG_ERROR << "PdV2KvDispatcher: swa_block_ptrs size " << plan.swa_block_ptrs.size()
                        << " != swa_kv_cache_block_idx_offsets size " << req->swa_kv_cache_block_idx_offsets.size()
@@ -385,11 +417,11 @@ std::vector<PdV2KvDispatcher::ReqDispatchPlan> PdV2KvDispatcher::BuildDispatchPl
     }
 
     // ===== PD 传输前 (P传输前 / Prefill 侧解析出的传输计划) 详细日志 =====
-    // 每个 epoch 每个 req 每个 rank 打一次。SWA/state 目标取首个 stage 的 per-rank state
-    // target（phase A 只有一个 decode stage）。
+    // 每个 epoch 每个 req 每个 source rank 打一次；targets 包含 PP stage × owned D rank。
     const DecodeRankStateTargetLite* dbg_state = plan.stages.front().state;
     KLLM_LOG_DEBUG << "[PD-DUMP][P传输前] rank=" << rank << " req=" << req->req_id
-                   << " peer=" << plan.stages.front().target_server_name
+                   << " peer=" << plan.stages.front().target_server_name << " owned_targets=" << plan.stages.size()
+                   << " first_decode_rank=" << plan.stages.front().decode_rank_in_group
                    << " | FA: local_block_ptrs=" << plan.block_ptrs.size() << " kv_block_ids("
                    << Vector2Str(topo.kv_block_ids) << ") cached_block_count=" << plan.cached
                    << " decode_prefix_cache_offset=" << topo.decode_prefix_cache_offset << " will_write_blocks="
@@ -460,7 +492,9 @@ void PdV2KvDispatcher::DispatchChunkEnd(int rank, uint64_t epoch_id, int layer_i
                      << " topology=" << topo.element_size << " local=" << element_size;
       MarkDispatchFailed(req_id);
       if (is_node_last && deps_.barrier != nullptr) {
-        deps_.barrier->WaitAndNotify(req_id, /*dispatch_failed=*/true);
+        deps_.barrier->WaitAndNotify(
+            req_id, /*dispatch_failed=*/true,
+            ExpectedLocalBarrierReports(topo, deps_.prefill_attn_tp_per_dp));
       }
       continue;
     }
@@ -665,7 +699,9 @@ void PdV2KvDispatcher::FinishRequestOnNodeLast(int rank, const ReqDispatchPlan& 
   if (dispatch_failed) {
     KLLM_LOG_WARNING << "PdV2KvDispatcher: WaitAndNotify with dispatch_failed=true rank=" << rank << " req=" << req_id;
   }
-  deps_.barrier->WaitAndNotify(req_id, dispatch_failed);
+  const uint32_t expected_local_reports =
+      ExpectedLocalBarrierReports(plan.req->pd_v2_decode_topology, deps_.prefill_attn_tp_per_dp);
+  deps_.barrier->WaitAndNotify(req_id, dispatch_failed, expected_local_reports);
 }
 
 void PdV2KvDispatcher::ReclaimEpoch(uint64_t epoch_id) {
@@ -961,7 +997,9 @@ void PdV2KvDispatcher::SealEpoch(int rank, uint64_t epoch_id) {
     // dispatch_failed=true so the Decode side learns the Prefill gave up
     // instead of blocking forever on the completion signal.
     if (deps_.barrier != nullptr) {
-      deps_.barrier->WaitAndNotify(req_id, /*dispatch_failed=*/true);
+      deps_.barrier->WaitAndNotify(
+          req_id, /*dispatch_failed=*/true,
+          ExpectedLocalBarrierReports(plan.req->pd_v2_decode_topology, deps_.prefill_attn_tp_per_dp));
     }
   }
 }

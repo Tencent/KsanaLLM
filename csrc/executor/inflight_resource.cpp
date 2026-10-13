@@ -94,14 +94,10 @@ void InflightResourceManager::ProcessScheduleOutput(const ScheduleOutput& schedu
   // A req appearing in both finish_req_ids and recompute_req_ids is handled safely.
   for (auto& [name, resource] : resources_) {
     for (const auto& per_dp_vec : schedule_output.finish_req_ids) {
-      for (const auto req_id : per_dp_vec) {
-        resource->Free(req_id);
-      }
+      for (const auto req_id : per_dp_vec) resource->Free(req_id);
     }
     for (const auto& per_dp_vec : schedule_output.recompute_req_ids) {
-      for (const auto req_id : per_dp_vec) {
-        resource->Free(req_id);
-      }
+      for (const auto req_id : per_dp_vec) resource->Free(req_id);
     }
   }
 
@@ -143,5 +139,6 @@ void InflightResourceManager::ProcessScheduleOutput(const ScheduleOutput& schedu
     }
   }
 }
+
 
 }  // namespace ksana_llm

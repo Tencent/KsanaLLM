@@ -625,6 +625,7 @@ TEST(PdV2BarrierDoneSerdeTest, RequestRoundTrip) {
   PdV2BarrierDoneRequest req;
   req.req_id = 777;
   req.status = 1;
+  req.expected_local_barrier_reports = 3;
 
   size_t bytes = 0;
   ASSERT_TRUE(req.Serialize(buf, &bytes).OK());
@@ -633,24 +634,29 @@ TEST(PdV2BarrierDoneSerdeTest, RequestRoundTrip) {
   ASSERT_TRUE(restored.Deserialize(buf).OK());
   EXPECT_EQ(restored.req_id, 777);
   EXPECT_EQ(restored.status, 1);
+  EXPECT_EQ(restored.expected_local_barrier_reports, 3u);
 }
 
 TEST(PdV2BarrierDoneCallableTest, DispatchesToCallback) {
   PdV2BarrierDoneCallable callable;
   int64_t seen_id = -1;
   uint8_t seen_status = 0;
-  callable.SetCallback([&](int64_t id, uint8_t status) {
+  uint32_t seen_expected = 0;
+  callable.SetCallback([&](int64_t id, uint8_t status, uint32_t expected_local_barrier_reports) {
     seen_id = id;
     seen_status = status;
+    seen_expected = expected_local_barrier_reports;
   });
 
   PdV2BarrierDoneRequest req;
   req.req_id = 555;
   req.status = 1;
+  req.expected_local_barrier_reports = 2;
   PdV2BarrierDoneResponse rsp;
   EXPECT_TRUE(callable.Call(&req, &rsp, nullptr).OK());
   EXPECT_EQ(seen_id, 555);
   EXPECT_EQ(seen_status, 1);
+  EXPECT_EQ(seen_expected, 2u);
 }
 
 TEST(PdV2BarrierDoneCallableTest, NoCallbackDropsAndWarns) {

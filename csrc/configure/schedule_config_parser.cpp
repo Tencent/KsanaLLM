@@ -413,33 +413,30 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
   bool shared_expert_parallel = GetEnvAsPositiveInt("SHARED_EXPERT_PARALLEL", 0) != 0;
   runtime_config_.enable_shared_expert_moe_overlap = shared_expert_parallel;
 
+  const size_t tensor_parallel_size = runtime_config_.parallel_basic_config.tensor_parallel_size;
+  const size_t attn_data_parallel_size = runtime_config_.parallel_basic_config.attn_data_parallel_size;
   KLLM_CHECK_WITH_INFO(
-      runtime_config_.parallel_basic_config.tensor_parallel_size >=
-          runtime_config_.parallel_basic_config.attn_data_parallel_size,
+      tensor_parallel_size > 0 && attn_data_parallel_size > 0,
+      fmt::format("Tensor Para Size {}, Data Para Size {} should > 0", tensor_parallel_size, attn_data_parallel_size));
+  KLLM_CHECK_WITH_INFO(
+      attn_data_parallel_size == 1 || attn_data_parallel_size % 2 == 0,
+      fmt::format("Attention Data Para Size(attn_data_para_size) {} should be 1 or a positive even number",
+                  attn_data_parallel_size));
+  KLLM_CHECK_WITH_INFO(
+      tensor_parallel_size >= attn_data_parallel_size,
       fmt::format("Tensor Para Size(tensor_para_size) {} should >= Attention Data Para Size(attn_data_para_size) {}",
-                  runtime_config_.parallel_basic_config.tensor_parallel_size,
-                  runtime_config_.parallel_basic_config.attn_data_parallel_size));
-
+                  tensor_parallel_size, attn_data_parallel_size));
   KLLM_CHECK_WITH_INFO(
-      runtime_config_.parallel_basic_config.tensor_parallel_size %
-              runtime_config_.parallel_basic_config.attn_data_parallel_size ==
-          0,
+      tensor_parallel_size % attn_data_parallel_size == 0,
       fmt::format("Tensor Para Size(tensor_para_size) {} % Attention Data Para Size(attn_data_para_size) {} != 0",
-                  runtime_config_.parallel_basic_config.tensor_parallel_size,
-                  runtime_config_.parallel_basic_config.attn_data_parallel_size));
+                  tensor_parallel_size, attn_data_parallel_size));
 
 #if (defined(ENABLE_ACL) || defined(ENABLE_TOPS))
-  if (runtime_config_.parallel_basic_config.attn_data_parallel_size > 1) {
+  if (attn_data_parallel_size > 1) {
     KLLM_THROW(
         fmt::format("Huawei Ascend does not support data parallelism, please set attn_data_parallel_size to 1."));
   }
 #endif
-  if (!(runtime_config_.parallel_basic_config.tensor_parallel_size > 0 &&
-        runtime_config_.parallel_basic_config.attn_data_parallel_size > 0)) {
-    KLLM_THROW(fmt::format("Tensor Para Size {}, Data Para Size {} should > 0",
-                           runtime_config_.parallel_basic_config.tensor_parallel_size,
-                           runtime_config_.parallel_basic_config.attn_data_parallel_size));
-  }
 
   int device_num;
   GetDeviceCount(&device_num);

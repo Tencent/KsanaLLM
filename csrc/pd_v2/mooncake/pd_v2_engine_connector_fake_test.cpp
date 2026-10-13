@@ -311,6 +311,34 @@ TEST_F(EngineConnectorFakeTest, AuxPoolVaQueriesFailWhenNotReady) {
   ASSERT_TRUE(conn.Shutdown().OK());
 }
 
+TEST_F(EngineConnectorFakeTest, StatePoolProbeFailureIsNotCached) {
+  MooncakeEngineConnector conn;
+  ASSERT_TRUE(conn.Initialize(EngineConfig(NodeRole::kDecode, "dec:1", "P2PHANDSHAKE")).OK());
+  IpcFuncWrapper ipc;
+  std::atomic<int> query_calls{0};
+  ipc.kv_query_fn_ = [&](uint32_t pool_type, uint64_t* base, uint64_t* total, uint64_t* size,
+                         uint64_t* count, uint64_t* layers, std::vector<uint64_t>*) -> bool {
+    const int call = query_calls.fetch_add(1);
+    if (call < 2) return false;  // first GetC128StateBufferVa exhausts its retry
+    if (pool_type != static_cast<uint32_t>(PdV2PoolType::kC128State)) return false;
+    *base = 0xC1280000;
+    *total = 4096;
+    *size = 128;
+    *count = 32;
+    *layers = 0;
+    return true;
+  };
+  conn.SetIpcFuncWrapper(&ipc);
+
+  uint64_t base = 0, stride = 0;
+  EXPECT_FALSE(conn.GetC128StateBufferVa(0, &base, &stride).OK());
+  ASSERT_TRUE(conn.GetC128StateBufferVa(0, &base, &stride).OK());
+  EXPECT_EQ(base, 0xC1280000u);
+  EXPECT_EQ(stride, 128u);
+  EXPECT_EQ(query_calls.load(), 3);
+  ASSERT_TRUE(conn.Shutdown().OK());
+}
+
 TEST_F(EngineConnectorFakeTest, AuxPoolVaQueriesRejectNullOutParams) {
   MooncakeEngineConnector conn;
   ASSERT_TRUE(conn.Initialize(EngineConfig(NodeRole::kDecode, "dec:1", "P2PHANDSHAKE")).OK());
@@ -353,6 +381,43 @@ TEST_F(EngineConnectorFakeTest, ReserveCompressorSlotWithoutIpcFails) {
   EXPECT_EQ(slot, -1);
   // Release without IPC is a benign no-op.
   EXPECT_TRUE(conn.ReleaseCompressorSlot(0, 1).OK());
+  ASSERT_TRUE(conn.Shutdown().OK());
+}
+
+
+TEST_F(EngineConnectorFakeTest, BuildPrefillRequestWithoutSwaSkipsStateQueries) {
+  class TestConnector : public MooncakeEngineConnector {
+   public:
+    using MooncakeEngineConnector::BuildPrefillRequest;
+  };
+  TestConnector conn;
+  PdV2ConnectorConfig cfg = EngineConfig(NodeRole::kDecode, "dec:1", "P2PHANDSHAKE");
+  cfg.engine.attn_tp_decode = 1;
+  ASSERT_TRUE(conn.Initialize(cfg).OK());
+  IpcFuncWrapper ipc;
+  std::atomic<int> state_query_calls{0};
+  ipc.kv_query_fn_ = [&state_query_calls](uint32_t pool_type, uint64_t* base, uint64_t* total, uint64_t* size,
+                                          uint64_t* count, uint64_t* layers,
+                                          std::vector<uint64_t>* layer_offsets) -> bool {
+    if (pool_type == static_cast<uint32_t>(PdV2PoolType::kMainKv)) {
+      *base = 0x100000;
+      *total = 4096;
+      *size = 256;
+      *count = 16;
+      *layers = 4;
+      if (layer_offsets) *layer_offsets = {0, 64, 128, 192, 256};
+      return true;
+    }
+    state_query_calls.fetch_add(1);
+    return false;
+  };
+  conn.SetIpcFuncWrapper(&ipc);
+
+  PrefillRequest req;
+  ASSERT_TRUE(conn.BuildPrefillRequest(102, SamplingConfigWire{}, DecodeTopologyLite{}, &req).OK());
+  ASSERT_EQ(req.decode_topology.stages.size(), 1u);
+  EXPECT_TRUE(req.decode_topology.stages[0].state_targets.empty());
+  EXPECT_EQ(state_query_calls.load(), 0);
   ASSERT_TRUE(conn.Shutdown().OK());
 }
 

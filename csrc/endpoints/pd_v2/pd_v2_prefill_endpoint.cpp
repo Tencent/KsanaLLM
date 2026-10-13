@@ -3,6 +3,7 @@
 ==============================================================================*/
 #include "endpoints/pd_v2/pd_v2_prefill_endpoint.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "endpoints/local/local_endpoint.h"
+#include "pd_v2/prefill/pd_v2_kv_dispatcher.h"
 #include "pd_v2/public/pd_v2_debug_utils.h"
 #include "pd_v2/wire/prefill_request_wire.h"
 #include "pd_v2/wire/sampling_config_wire.h"
@@ -104,12 +106,17 @@ void PdV2PrefillEndpoint::OnIncoming(const IncomingPrefillRequest& req) {
   }
 
   const uint32_t attn_tp = topo_wire->attn_tp_decode != 0 ? topo_wire->attn_tp_decode : 1;
-  if (deps_.prefill_attn_tp > 0 && attn_tp > deps_.prefill_attn_tp) {
-    KLLM_LOG_ERROR << "PdV2PrefillEndpoint::OnIncoming: unsupported topology"
+  const bool has_swa = !req.swa_kv_block_ids.empty();
+  const bool has_state = std::any_of(topo_wire->stages.begin(), topo_wire->stages.end(), [](const auto& stage) {
+    return std::any_of(stage.state_targets.begin(), stage.state_targets.end(), [](const auto& state) {
+      return state.decode_compressor_slot_id >= 0;
+    });
+  });
+  const bool use_replica_route = has_swa || has_state;
+  if (!use_replica_route && deps_.prefill_attn_tp > 0 && attn_tp > deps_.prefill_attn_tp) {
+    KLLM_LOG_ERROR << "PdV2PrefillEndpoint::OnIncoming: FA-only rank-sharded topology requires d_attn_tp <= p_attn_tp"
                    << " req_id=" << req.req_id << " d_attn_tp=" << attn_tp
-                   << " > prefill_attn_tp=" << deps_.prefill_attn_tp
-                   << " (matrix §6 'p_attn_TP < d_attn_TP' TBD slice/replicate"
-                   << " row); rejecting with kFailed";
+                   << " p_attn_tp=" << deps_.prefill_attn_tp;
     reject();
     return;
   }
@@ -154,7 +161,10 @@ void PdV2PrefillEndpoint::OnIncoming(const IncomingPrefillRequest& req) {
   // 在alive map 中绑定 Request 和 调用回调函数，回调函数会先查询请求是否活着然后
   // 调用回调
   const uint32_t pp_ws = deps_.prefill_pp_world_size == 0 ? 1 : deps_.prefill_pp_world_size;
-  completion_->Admit(req.req_id, request, peer_addr, pp_ws, attn_tp);
+  const uint32_t p_attn_tp = deps_.prefill_attn_tp == 0 ? 1 : deps_.prefill_attn_tp;
+  const uint32_t expected_local_reports =
+      use_replica_route ? ReplicaActiveSourceCount(p_attn_tp, attn_tp) : attn_tp;
+  completion_->Admit(req.req_id, request, peer_addr, pp_ws, expected_local_reports);
 
   Status submit_status = deps_.local_endpoint->SubmitAsync(request);
   if (!submit_status.OK()) {
@@ -171,7 +181,10 @@ void PdV2PrefillEndpoint::OnIncoming(const IncomingPrefillRequest& req) {
                  << " max_new_tokens=" << wire_sc->max_new_tokens;
 }
 
-void PdV2PrefillEndpoint::OnBarrierDone(int64_t req_id, uint8_t status) { completion_->OnBarrierDone(req_id, status); }
+void PdV2PrefillEndpoint::OnBarrierDone(int64_t req_id, uint8_t status,
+                                         uint32_t expected_local_barrier_reports) {
+  completion_->OnBarrierDone(req_id, status, expected_local_barrier_reports);
+}
 
 void PdV2PrefillEndpoint::OnWorkerKvDone(uint64_t req_id, uint32_t node_rank, uint8_t status) {
   completion_->OnWorkerKvDone(req_id, node_rank, status);

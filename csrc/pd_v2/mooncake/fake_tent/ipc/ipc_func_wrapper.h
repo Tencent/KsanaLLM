@@ -55,9 +55,11 @@ class IpcFuncWrapper {
   // Barrier report sink. PdV2KvBarrier calls this once a request's in-flight
   // KV batches drain; the fake just records the last report for assertions.
   // Matches the real signature (csrc/ipc/ipc_func_wrapper.h).
-  Status ReportPdV2BarrierDone(int64_t req_id, uint8_t status) {
+  Status ReportPdV2BarrierDone(int64_t req_id, uint8_t status,
+                               uint32_t expected_local_barrier_reports = 1) {
     last_barrier_req_id_ = req_id;
     last_barrier_status_ = status;
+    last_expected_local_barrier_reports_ = expected_local_barrier_reports;
     ++barrier_report_count_;
     return Status();
   }
@@ -68,6 +70,7 @@ class IpcFuncWrapper {
   // Test-visible: last barrier report (see ReportPdV2BarrierDone).
   int64_t last_barrier_req_id_ = -1;
   uint8_t last_barrier_status_ = 0;
+  uint32_t last_expected_local_barrier_reports_ = 1;
   int barrier_report_count_ = 0;
 
   // pd_v2 M1 compressor-slot reserve/release stubs. The fake resolves reserve

@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -68,7 +69,8 @@ class PdV2KvBarrier {
   // silently skipped due to submit failure) surface as kFailed instead
   // of false-OK kOk. Default false preserves the normal "no submit-side
   // failure" path.
-  void WaitAndNotify(uint64_t req_id, bool dispatch_failed = false);
+  void WaitAndNotify(uint64_t req_id, bool dispatch_failed = false,
+                     uint32_t expected_local_barrier_reports = 1);
 
   // Test access.
   size_t CompletedCountForTest() const { return completed_count_.load(std::memory_order_relaxed); }
@@ -80,7 +82,7 @@ class PdV2KvBarrier {
 
  private:
   void WorkerLoop();
-  void ProcessOne(uint64_t req_id, bool dispatch_failed);
+  void ProcessOne(uint64_t req_id, bool dispatch_failed, uint32_t expected_local_barrier_reports);
 
   // Periodically (interval-gated) log current queue backlog so operators can
   // detect head-of-line buildup without a metrics pipeline. Only ever called
@@ -96,6 +98,7 @@ class PdV2KvBarrier {
   struct QueueEntry {
     uint64_t req_id;
     bool dispatch_failed;
+    uint32_t expected_local_barrier_reports;
     // Wall time the req entered the queue; the worker computes in-queue wait
     // latency from it when it picks the entry up. That wait is the direct
     // measure of head-of-line blocking and is included in the periodic LOG.

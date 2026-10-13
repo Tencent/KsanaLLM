@@ -1247,9 +1247,12 @@ void InferenceEngine::SyncPdV2PrefillWorker() {
   pd_v2_prefill_worker_completion_ = std::make_shared<pd_v2::PdV2PrefillCompletion>(std::move(completion_deps));
 
   std::weak_ptr<pd_v2::PdV2PrefillCompletion> weak_completion = pd_v2_prefill_worker_completion_;
-  ipc_func_wrapper_->SetPdV2BarrierDoneCallback([weak_completion](int64_t req_id, uint8_t status) {
-    if (auto p = weak_completion.lock()) p->OnBarrierDone(req_id, status);
-  });
+  ipc_func_wrapper_->SetPdV2BarrierDoneCallback(
+      [weak_completion](int64_t req_id, uint8_t status, uint32_t expected_local_barrier_reports) {
+        if (auto p = weak_completion.lock()) {
+          p->OnBarrierDone(req_id, status, expected_local_barrier_reports);
+        }
+      });
 
   KLLM_LOG_INFO << "pd_v2 Prefill PP worker KV-done relay registered, node_rank=" << context_->global->GetNodeRank()
                 << " expected_local_barrier_reports=" << expected_local;
@@ -1342,9 +1345,12 @@ void InferenceEngine::RegisterPdV2PrefillEndpoint(
   pd_v2_connector_->SetSnapshotProvider(snapshot_fn);
   {
     std::weak_ptr<pd_v2::PdV2PrefillEndpoint> weak_endpoint = pd_v2_prefill_endpoint_;
-    ipc_func_wrapper_->SetPdV2BarrierDoneCallback([weak_endpoint](int64_t req_id, uint8_t status) {
-      if (auto p = weak_endpoint.lock()) p->OnBarrierDone(req_id, status);
-    });
+    ipc_func_wrapper_->SetPdV2BarrierDoneCallback(
+        [weak_endpoint](int64_t req_id, uint8_t status, uint32_t expected_local_barrier_reports) {
+          if (auto p = weak_endpoint.lock()) {
+            p->OnBarrierDone(req_id, status, expected_local_barrier_reports);
+          }
+        });
   }
   KLLM_LOG_INFO << "pd_v2 Prefill endpoint registered, cluster=" << pd_cfg.cluster_name
                 << " inference_addr=" << pd_cfg.inference_addr;

@@ -157,7 +157,8 @@ void EventDrivenScheduleProcessor::HandleStopRequest(const std::shared_ptr<Infer
     }
   }
 
-  if (!global_cache_put_tracker_ || !global_cache_put_tracker_->DeferDestructionIfNeeded(req->req_id, dp_idx)) {
+  if (!global_cache_put_tracker_ ||
+      !global_cache_put_tracker_->DeferDestructionIfNeeded(req->req_id, dp_idx)) {
     KLLM_LOG_SCHEDULER << "HandleStopRequest: immediate release, req_id=" << req->req_id << ", dp_idx=" << dp_idx;
     dp_cache_managers_[dp_idx]->DestroyFinishedRequest(req->req_id);
   } else {
@@ -216,6 +217,8 @@ void EventDrivenScheduleProcessor::HandleHookFailAndEnd(const std::shared_ptr<In
     req->finish_status = Status(RET_RUNTIME_FAILED, reason);
   }
   StampOnce(req->finish_time_us);
+  // GlobalCacheQueryHook 的准入失败（P 侧 block 耗尽 / hook 出错）发生在 prefill 前向之前，
+  // 此时没有在途传输；仅需遵守 global-cache put 的既有生命周期约束。
   if (!global_cache_put_tracker_ || !global_cache_put_tracker_->DeferDestructionIfNeeded(req_id, dp_idx)) {
     KLLM_LOG_SCHEDULER << "HandleHookFailAndEnd: immediate release, req_id=" << req_id << ", dp_idx=" << dp_idx;
     dp_cache_managers_[dp_idx]->DestroyFinishedRequest(req_id);
@@ -799,8 +802,9 @@ void EventDrivenScheduleProcessor::AsyncSchedulerLoop() {
         global_cache_put_tracker_ != nullptr && global_cache_put_tracker_->HasPendingCompletions();
     {
       PROFILE_EVENT_SCOPE(sched_loop_wait, "Engine.AsyncSchedulerLoop.Wait");
-      event = (pending_get_schedule_result_ || put_has_pending_completions) ? event_queue_.Get(kPendingSchedulePollMs)
-                                                                            : event_queue_.Get();
+      event = (pending_get_schedule_result_ || put_has_pending_completions)
+                  ? event_queue_.Get(kPendingSchedulePollMs)
+                  : event_queue_.Get();
     }
     if (terminated_) {
       break;

@@ -33,12 +33,6 @@ namespace pd_v2 {
 // 由本类全程持有 —— Admit() 时把 shared_ptr<Request> 存入 alive 表，直到 barrier 与 sampler
 // 两个 gate 都就绪后，在 TryCompleteUnlocked() 中连同发送一起 erase 释放。因此 InferRequest
 // 不再需要额外 pin 住 Request（原 SetRequestOwner 已删除）。
-//
-// 释放时机的安全性：tokens_ready 由 request 的 waiter 回调触发，而 waiter->Notify 经
-// 调度器 StopRequest 的 HasInflightTask 延迟，恒在 in-flight 执行任务（含 ModelDriver
-// 的采样/IPC drain，如 UpdateSamplingOutput 写 logprobs）全部 drain 之后才触发；barrier
-// gate 在 forward 末层即上报，必早于 tokens_ready。两 gate 取较晚者，故 erase（释放
-// Request）恒晚于最后一次对 InferRequest 引用成员的访问，无 UAF。
 class PdV2PrefillCompletion {
  public:
   struct Deps {
@@ -46,6 +40,10 @@ class PdV2PrefillCompletion {
     std::function<PeerHealth()> snapshot_fn = {};
     bool is_entry = true;
     std::function<void(uint64_t req_id, uint8_t status)> report_kv_done_fn = {};
+    // Fallback used by PP worker stages that receive barrier reports before an
+    // entry-side Admit. Request-specific counts are supplied by the topology
+    // on the entry node; workers use the same P/D attention-TP formula injected
+    // by InferenceEngine.
     uint32_t expected_local_barrier_reports = 1;
     // KV-done window measured from prefill compute-finish (tokens_ready), NOT
     // from Admit. This bounds only the post-compute barrier/worker-KV-done
@@ -66,7 +64,7 @@ class PdV2PrefillCompletion {
   void Admit(uint64_t req_id, const std::shared_ptr<Request>& request, const std::string& peer_addr,
              uint32_t expected_node_reports, uint32_t expected_local_barrier_reports);
 
-  void OnBarrierDone(int64_t req_id, uint8_t status);
+  void OnBarrierDone(int64_t req_id, uint8_t status, uint32_t expected_local_barrier_reports = 0);
   // A PP worker stage's KV-done report. node_rank must be in [1, expected_node_reports)
   // (rank 0 is the entry itself, reported via OnBarrierDone). Each stage counts once:
   // a repeated or out-of-range report is logged and ignored, so a replay cannot close

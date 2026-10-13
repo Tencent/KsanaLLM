@@ -42,7 +42,8 @@ struct ScheduleLoadStat {
                                         // very next decision instead of lagging behind the EWMA
 };
 
-class EventDrivenScheduleProcessor : public ScheduleProcessorInterface {
+class EventDrivenScheduleProcessor : public ScheduleProcessorInterface,
+                                     public std::enable_shared_from_this<EventDrivenScheduleProcessor> {
  public:
   EventDrivenScheduleProcessor(size_t dp_num, size_t pipeline_stage_count, size_t max_pp_batch_num,
                                bool enable_executor_build_ahead);

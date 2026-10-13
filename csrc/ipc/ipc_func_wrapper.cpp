@@ -452,18 +452,20 @@ void IpcFuncWrapper::SetPdV2CompressorSlotFn(std::function<bool(uint32_t, uint64
   callable->SetSlotFn(std::move(fn));
 }
 
-Status IpcFuncWrapper::ReportPdV2BarrierDone(int64_t req_id, uint8_t status) {
+Status IpcFuncWrapper::ReportPdV2BarrierDone(int64_t req_id, uint8_t status,
+                                             uint32_t expected_local_barrier_reports) {
   std::shared_ptr<IpcContext> ipc_context =
       CreateExecutor2EngineContext(IPC_FUNC_PD_V2_BARRIER_DONE, executor_id_, /*is_async=*/true, /*is_oneway=*/true,
                                    /*share_callable=*/false, /*share_callback=*/false);
   auto request = std::make_shared<PdV2BarrierDoneRequest>();
   request->req_id = req_id;
   request->status = status;
+  request->expected_local_barrier_reports = expected_local_barrier_reports;
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
   return Status();
 }
 
-void IpcFuncWrapper::SetPdV2BarrierDoneCallback(std::function<void(int64_t, uint8_t)> cb) {
+void IpcFuncWrapper::SetPdV2BarrierDoneCallback(std::function<void(int64_t, uint8_t, uint32_t)> cb) {
   for (size_t executor_id = 0; executor_id < executor_num_; ++executor_id) {
     auto callable =
         ipc_func_proxy_->GetIpcFuncCallable<PdV2BarrierDoneCallable>(IPC_FUNC_PD_V2_BARRIER_DONE, executor_id);

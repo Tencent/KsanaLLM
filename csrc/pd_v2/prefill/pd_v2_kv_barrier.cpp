@@ -31,7 +31,8 @@ PdV2KvBarrier::~PdV2KvBarrier() {
   if (worker_.joinable()) worker_.join();
 }
 
-void PdV2KvBarrier::WaitAndNotify(uint64_t req_id, bool dispatch_failed) {
+void PdV2KvBarrier::WaitAndNotify(uint64_t req_id, bool dispatch_failed,
+                                  uint32_t expected_local_barrier_reports) {
   if (deps_.connector == nullptr) return;
   // WaitAndNotify 只会由 dispatcher 针对本 rank 参与的 pd_v2 请求调用。即使没有 inflight batch
   // （例如 Decode 侧全 prefix cache 命中，无需 RDMA 写），也必须入队上报；ProcessOne 会把空 batch
@@ -39,7 +40,8 @@ void PdV2KvBarrier::WaitAndNotify(uint64_t req_id, bool dispatch_failed) {
   size_t depth = 0;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    queue_.push_back({req_id, dispatch_failed, std::chrono::steady_clock::now()});
+    queue_.push_back(
+        {req_id, dispatch_failed, std::max(1u, expected_local_barrier_reports), std::chrono::steady_clock::now()});
     depth = queue_.size();
   }
   // Track peak backlog (lock-free max). The single worker drains FIFO, so a
@@ -69,11 +71,12 @@ void PdV2KvBarrier::WorkerLoop() {
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - entry.enqueue_time)
             .count());
     MaybeLogBacklog(entry.req_id);
-    ProcessOne(entry.req_id, entry.dispatch_failed);
+    ProcessOne(entry.req_id, entry.dispatch_failed, entry.expected_local_barrier_reports);
   }
 }
 
-void PdV2KvBarrier::ProcessOne(uint64_t req_id, bool dispatch_failed) {
+void PdV2KvBarrier::ProcessOne(uint64_t req_id, bool dispatch_failed,
+                               uint32_t expected_local_barrier_reports) {
   const auto start = std::chrono::steady_clock::now();
   // dispatcher 已标记提交失败时，barrier 直接以 kFailed 为初始状态，避免最终误报 kOk。
   uint8_t status = dispatch_failed ? kBarrierStatusFailed : kBarrierStatusOk;
@@ -132,7 +135,8 @@ void PdV2KvBarrier::ProcessOne(uint64_t req_id, bool dispatch_failed) {
   }
 
   if (deps_.ipc_func_wrapper != nullptr) {
-    Status s = deps_.ipc_func_wrapper->ReportPdV2BarrierDone(static_cast<int64_t>(req_id), status);
+    Status s = deps_.ipc_func_wrapper->ReportPdV2BarrierDone(
+        static_cast<int64_t>(req_id), status, expected_local_barrier_reports);
     if (!s.OK()) {
       KLLM_LOG_WARNING << "PdV2KvBarrier: ReportPdV2BarrierDone failed req_id=" << req_id << " err=" << s.GetMessage();
     }
