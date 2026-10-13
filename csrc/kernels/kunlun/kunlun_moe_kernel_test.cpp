@@ -1261,8 +1261,8 @@ void CheckMoeFcFusionV5(xdnn::Context* ctx, xpytorch::xpu::api::Context* xpuctx,
 
   {
     XpuTimer timer(tag, stream);
-    ASSERT_EQ(0, (XpuMoeFcFusionV5<T, int>(ctx, dev_x, dev_w, dev_out, m, topk, m_total, n, k, expert_num, dev_moe_index,
-                                           dev_lod, apply_gelu)));
+    ASSERT_EQ(0, (XpuMoeFcFusionV5<T, int>(ctx, dev_x, dev_w, dev_out, m, topk, m_total, n, k, expert_num,
+                                           dev_moe_index, dev_lod, apply_gelu)));
   }
   if (cross_check_legacy) {
     ASSERT_EQ(0, (XpuMoeFcFusion<T, int>(ctx, dev_x, dev_w, dev_out_legacy, m, topk, m_total, n, k, expert_num,

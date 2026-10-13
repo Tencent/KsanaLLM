@@ -1586,7 +1586,8 @@ void RunMoeEpFunctionalScenario(const std::shared_ptr<Context>& context, DataTyp
 // quantized exactly the way GptMoeWeightLoader does it at load time — per-output-channel scales over
 // the flattened [E*n, k] view of the merged expert tensor — so this covers the loader's contract too.
 // Only ep=1 non-gated GELU is supported on that path, so gated is fixed to false.
-void RunMoeInt8NumericalScenario(const std::shared_ptr<Context>& context, DataType dtype, float rel_tol, uint32_t seed) {
+void RunMoeInt8NumericalScenario(const std::shared_ptr<Context>& context, DataType dtype,
+                                 float rel_tol, uint32_t seed) {
   constexpr int64_t kM = 8;
   constexpr int64_t kH = 64;
   constexpr int64_t kI = 128;
