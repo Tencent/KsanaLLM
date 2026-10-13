@@ -71,7 +71,8 @@ async def capture(args):
             ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip(),
         "source_diff_sha256": hashlib.sha256(subprocess.check_output(["git", "-C", str(checkout), "diff"])).hexdigest(),
         "model_path": str(Path(args.model).resolve()), "transformers_version": transformers.__version__,
-        "tokenizer_config_sha256": hashlib.sha256((Path(args.model) / "tokenizer_config.json").read_bytes()).hexdigest(),
+        "tokenizer_config_sha256": hashlib.sha256(
+            (Path(args.model) / "tokenizer_config.json").read_bytes()).hexdigest(),
         "mode": "real tokenizer and KsanaLLM preprocessing; no inference engine",
         "reasoning_chars": len(reasoning), "content_chars": len(content),
         "prompt_chars": len(prompt), "input_id_count": len(input_ids), "expected_input_id_count": len(expected_ids),
