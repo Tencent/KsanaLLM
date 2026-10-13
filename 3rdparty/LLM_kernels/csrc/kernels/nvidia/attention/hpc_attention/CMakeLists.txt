@@ -1,8 +1,11 @@
 # Copyright 2026 Tencent Inc.  All rights reserved.
 #
 # hpc-ops attention kernels (decode + prefill).
-# Source: https://github.com/Tencent/hpc-ops (submodule pinned to 8d300e1)
-# Compiled with hpc's own cutlass 4.4.2 (PRIVATE include, isolated from KsanaLLM's cutlass).
+# Source: https://github.com/Tencent/hpc-ops (submodule pinned to 1cd3329)
+# Compiled with hpc's own cutlass (PRIVATE include, isolated from KsanaLLM's cutlass).
+#
+# The bridges (hpc_*_impl.cu) call hpc-ops' low-level *_async symbols directly rather than its
+# torch-dependent entry points, so only the specific kernel sources they reach are compiled.
 # ==============================================================================
 
 set(HPC_OPS_ROOT "${PROJECT_SOURCE_DIR}/3rdparty/hpc-ops")
@@ -10,13 +13,24 @@ set(HPC_OPS_ROOT "${PROJECT_SOURCE_DIR}/3rdparty/hpc-ops")
 set(HPC_ATTN_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/hpc_decode_impl.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/hpc_paged_prefill_impl.cu
-  ${HPC_OPS_ROOT}/src/attention/decode/smallm_splitk_dim128.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/hpc_decode_fp8_impl.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/hpc_paged_prefill_fp8_impl.cu
+  # bf16 decode (static split-k).
+  ${HPC_OPS_ROOT}/src/attention/decode/sm90/static/smallm_bf16_dim128_static.cu
+  # fp8 (E4M3) per-tensor decode (dynamic split-k, the only fp8 decode schedule) + its task
+  # scheduler. The dynamic kernel and assign_attention_decode_task_async live here.
+  ${HPC_OPS_ROOT}/src/attention/decode/sm90/dynamic/smallm_fp8_qpertoken_perhead_kvpertensor_dim128_dynamic.cu
+  ${HPC_OPS_ROOT}/src/attention/decode/assign_task.cu
+  # prefill (bf16 + fp8 per-tensor kernels live in warp_spec_with_kvcache_fp8_dim128.cu).
   ${HPC_OPS_ROOT}/src/attention/prefill/prefill.cc
   ${HPC_OPS_ROOT}/src/attention/prefill/warp_spec_dim128.cu
   ${HPC_OPS_ROOT}/src/attention/prefill/multi_stage_dim128.cu
   ${HPC_OPS_ROOT}/src/attention/prefill/warp_spec_with_kvcache_dim128.cu
   ${HPC_OPS_ROOT}/src/attention/prefill/multi_stage_with_kvcache_dim128.cu
   ${HPC_OPS_ROOT}/src/attention/prefill/warp_spec_with_kvcache_fp8_dim128.cu
+  # prefill.cc is a monolithic dispatcher that also references the block-sparse fp8 kernels,
+  # so this source must be linked even though no path here calls it.
+  ${HPC_OPS_ROOT}/src/attention/prefill/warp_spec_with_kvcache_blocksparse_fp8_dim128.cu
   ${HPC_OPS_ROOT}/src/utils/utils.cc
 )
 
@@ -41,7 +55,7 @@ target_compile_options(llm_kernels_nvidia_kernel_hpc_attention PRIVATE
     -std=c++17
     -DCUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED
     -DNDEBUG
-    -DHPC_GIT_HASH_STR="8d300e1"
+    -DHPC_GIT_HASH_STR="1cd3329"
     -DHPC_VERSION_STR="external"
   >
   $<$<COMPILE_LANGUAGE:CXX>:
@@ -51,3 +65,8 @@ target_compile_options(llm_kernels_nvidia_kernel_hpc_attention PRIVATE
 
 target_link_libraries(llm_kernels_nvidia_kernel_hpc_attention PUBLIC
   -lcuda -lcudart llm_kernels_nvidia_utils)
+
+# for test
+cc_test(llm_kernels_nvidia_kernel_hpc_attention_test
+  SRCS ${CMAKE_CURRENT_SOURCE_DIR}/hpc_attention_test.cu
+  DEPS llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_hpc_attention)

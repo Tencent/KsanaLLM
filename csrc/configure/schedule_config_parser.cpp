@@ -90,6 +90,13 @@ bool ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice choice, const BaseModelCon
                       size_t moe_tensor_para_size, MoeAllToAllMode moe_all_to_all_mode, int device_sm_version) {
   using MoeChoice = MoeBackendConfig::MoeImplChoice;
   if (choice == MoeChoice::HPC) {
+    // Not negotiable, unlike the rest of the envelope: MoeLayer only reaches the hpc branch from
+    // inside its use_vllm_moe fused-MoE path. With use_vllm_moe=false the layer runs the cutlass
+    // MoE instead and hpc would be silently ignored. Fail loudly rather than quietly do something
+    // other than what was asked for.
+    KLLM_CHECK_WITH_INFO(model_config.moe != nullptr && model_config.moe->use_vllm_moe,
+                         "moe_impl=hpc requires a model whose MoE runs on the use_vllm_moe fused path; "
+                         "this model uses the cutlass MoE path.");
     return true;
   }
   if (choice == MoeChoice::DEFAULT) {
@@ -107,6 +114,10 @@ bool ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice choice, const BaseModelCon
   }
   if (model_config.moe == nullptr) {
     return reject("not a MoE model");
+  }
+  // See the KLLM_CHECK above: the hpc branch lives inside MoeLayer's use_vllm_moe path only.
+  if (!model_config.moe->use_vllm_moe) {
+    return reject("model does not use the use_vllm_moe fused MoE path");
   }
   if (model_config.weight_data_type != TYPE_BF16) {
     // The hpc-ops MoE emits bf16 and is only instantiated for bf16 activations.
@@ -149,6 +160,117 @@ bool ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice choice, const BaseModelCon
   KLLM_LOG_INFO << fmt::format(
       "moe_impl=auto: using the hpc-ops fused MoE ({} FP8, hidden_size={}, moe_inter_size_per_rank={}).",
       fp8_blockwise_128 ? "blockwise-128x128" : "per-tensor", hidden_size, moe_inter_size_per_rank);
+  return true;
+}
+
+// Resolve whether attention should run on the hpc-ops backend. Mirrors ResolveUseHpcMoe: an
+// explicit `flash_attn_impl: hpc` forces it on (operator's responsibility), any other explicit
+// backend forces it off, and `auto` turns it on only when the model fits the hpc-ops attention
+// envelope. hpc-ops attention is a standard GQA kernel family: SM90a, head_dim==128,
+// GQA group (heads / kv-heads) in {4, 8}, non-MLA/DSA.
+//
+// Two classes of constraint, and the difference matters:
+//   - HARD (`require`): the kernels cannot run in this configuration. These bind an explicit `hpc`
+//     as well, because hpc-ops does not report an unsupported geometry — its dispatchers return
+//     without launching anything and leave the output buffer untouched, so the symptom is wrong
+//     output rather than a crash. Each one is verified in LLM_kernels' hpc_attention_test.cu.
+//   - SOFT (`reject`): the model or runtime is a poor fit, or another backend was asked for. `auto`
+//     declines; an explicit `hpc` is honoured, since that is the deployer's call to make.
+bool ResolveUseHpcAttention(AttnBackendConfig::FlashAttnImplChoice choice, const BaseModelConfig &model_config,
+                            const std::string &kv_cache_dtype_str, size_t block_token_num, int device_sm_version,
+                            bool enable_blocked_multi_token_forwarding_kv, bool use_flashinfer_for_decode,
+                            size_t mtp_step_num) {
+  using Choice = AttnBackendConfig::FlashAttnImplChoice;
+  if (choice != Choice::HPC && choice != Choice::AUTO) {
+    return false;
+  }
+
+  auto reject = [](const std::string &why) {
+    KLLM_LOG_INFO << "flash_attn_impl=auto: using the default attention path (" << why << ").";
+    return false;
+  };
+  // Failing a hard requirement under an explicit `hpc` is a startup error: quietly ignoring the
+  // requested backend, or running a kernel that writes nothing, are both worse than stopping here.
+  auto require = [&](bool satisfied, const std::string &why) {
+    if (satisfied) {
+      return true;
+    }
+    KLLM_CHECK_WITH_INFO(choice != Choice::HPC, fmt::format("flash_attn_impl=hpc cannot be used: {}.", why));
+    return reject(why);
+  };
+
+  // ---- hard requirements (apply to an explicit `hpc` too) ----
+  // Every hpc path (prefill and decode) reads K/V through the paged block_table, and
+  // PagedAttentionLayer only populates k_cache_ptr/v_cache_ptr/block_table when the flashattn KV
+  // layout is on. Without it the kernel is handed null pointers and max_blocks_per_seq=0.
+  if (!require(enable_blocked_multi_token_forwarding_kv,
+               "setting.attn_backend.enable_blocked_multi_token_forwarding_kv is false (hpc-ops attention reads "
+               "the paged KV cache through the block table)")) {
+    return false;
+  }
+  // The paged kernels are instantiated for block_token_num 32 and 64 — for fp8_e4m3 as much as for
+  // bf16 (the dispatch_block_size lambdas in hpc-ops' sm90/{static,dynamic}/smallm_*.cu and
+  // warp_spec_with_kvcache_fp8_dim128.cu:204). Any other size, ksana's own default of 16 included,
+  // reaches no kernel at all.
+  if (!require(block_token_num == 32 || block_token_num == 64,
+               fmt::format("the hpc-ops paged kernels are instantiated for setting.block_manager.block_token_num "
+                           "32 or 64 only, got {}",
+                           block_token_num))) {
+    return false;
+  }
+  if (!require(kv_cache_dtype_str != "fp8_e5m2", "hpc-ops attention has no fp8_e5m2 kernel")) {
+    return false;
+  }
+  // Decode q_seq_len is 1 + mtp_step_num, and the two decode kernels stop at different depths: the
+  // fp8 dynamic kernel dispatches q_seq_len 1-4, the bf16 static one only 1-3 (its dispatch_mtp has
+  // no fourth branch, yet still returns true). Beyond that no launch happens.
+  const bool fp8_kv_cache = kv_cache_dtype_str == "fp8_e4m3";
+  const size_t max_decode_q_seq_len = fp8_kv_cache ? 4 : 3;
+  if (!require(mtp_step_num + 1 <= max_decode_q_seq_len,
+               fmt::format("mtp_step_num={} gives decode q_seq_len={}, above the {} that the hpc-ops {} decode "
+                           "kernel is instantiated for",
+                           mtp_step_num, mtp_step_num + 1, max_decode_q_seq_len, fp8_kv_cache ? "fp8" : "bf16"))) {
+    return false;
+  }
+
+  if (choice == Choice::HPC) {
+    return true;
+  }
+
+  // ---- auto ----
+  if (device_sm_version != 90) {
+    return reject(fmt::format("hpc-ops attention is built for sm90a only, device is sm{}", device_sm_version));
+  }
+  // hpc decode is dispatched ahead of FlashInfer, so auto-selecting it would silently take decode
+  // away from a deployment that asked for FlashInfer. Only an explicit `flash_attn_impl: hpc`
+  // overrides that request.
+  if (use_flashinfer_for_decode) {
+    return reject("use_flashinfer_for_decode is set (FlashInfer was explicitly requested)");
+  }
+  if (model_config.mla != nullptr || model_config.dsa != nullptr) {
+    return reject("model uses MLA/DSA attention (hpc-ops is GQA-only)");
+  }
+  if (model_config.size_per_head != 128) {
+    return reject(fmt::format("head_dim={} is not 128", model_config.size_per_head));
+  }
+  const size_t kv_heads = model_config.num_key_value_heads;
+  if (kv_heads == 0 || model_config.head_num % kv_heads != 0) {
+    return reject(fmt::format("num_attention_heads={} is not a multiple of num_key_value_heads={}",
+                              model_config.head_num, kv_heads));
+  }
+  const size_t group = model_config.head_num / kv_heads;
+  if (group != 4 && group != 8) {
+    return reject(fmt::format("GQA group={} is not in {{4, 8}}", group));
+  }
+  // Models with a bespoke attention path hpc-ops has not been validated against.
+  for (const char *excluded : {"deepseek", "kimi", "glm"}) {
+    if (model_config.type.find(excluded) != std::string::npos) {
+      return reject(fmt::format("model type '{}' is excluded", model_config.type));
+    }
+  }
+  KLLM_LOG_INFO << fmt::format(
+      "flash_attn_impl=auto: using the hpc-ops attention (head_dim=128, GQA group={}, kv_cache={}).", group,
+      kv_cache_dtype_str);
   return true;
 }
 
@@ -943,8 +1065,15 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
       kv_cache_dtype_str = "fp8_ds_mla";
     }
   } else {
+    // The downgrade below exists because the native FlashAttention blocked-multi-token path throws
+    // on an fp8 KV cache. hpc-ops attention has fp8_e4m3 prefill and decode kernels, so it must be
+    // exempt. Keyed on the resolved use_hpc_attention (set in UpdateModelConfig) so both an
+    // explicit `hpc` and auto->hpc are covered; ResolveUseHpcAttention has already held both paths
+    // to the block_token_num (32 or 64) its paged kernels are built for.
+    const bool hpc_fp8_e4m3 =
+        runtime_config_.attn_backend_config.use_hpc_attention && kv_cache_dtype_str == "fp8_e4m3";
     if (model_config.mla == nullptr && runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv &&
-        IsPrefixCachingEnabled()) {
+        IsPrefixCachingEnabled() && !hpc_fp8_e4m3) {
       kv_cache_dtype_str = "auto";
     } else {
       if (kv_cache_dtype_str == "fp8_e4m3") {
@@ -1386,6 +1515,16 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
       ResolveUseHpcMoe(runtime_config_.moe_backend_config.moe_impl_choice, model_config,
                        runtime_config_.parallel_basic_config.moe_tensor_para_size, runtime_config_.moe_all_to_all_mode,
                        device_sm_version);
+
+  // Resolve setting.attn_backend.flash_attn_impl (auto -> hpc when the model fits the envelope).
+  // Uses the REQUESTED kv-cache dtype string / block size: the resolved kv_cache_dtype is finalized
+  // later in UpdateMembers, whose fp8 downgrade guard reads this resolved flag back.
+  runtime_config_.attn_backend_config.use_hpc_attention = ResolveUseHpcAttention(
+      runtime_config_.attn_backend_config.flash_attn_impl_choice, model_config,
+      runtime_config_.attn_backend_config.kv_cache_dtype_str,
+      block_manager_config_.device_allocator_config.block_token_num, device_sm_version,
+      runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv,
+      runtime_config_.attn_backend_config.use_flashinfer_for_decode, batch_scheduler_config_.mtp_step_num);
 
   runtime_config_.inter_data_type = model_config.weight_data_type;
   // The xbf16 ("fast bf16") MLA attention path only applies to the bf16 compute path. Force the

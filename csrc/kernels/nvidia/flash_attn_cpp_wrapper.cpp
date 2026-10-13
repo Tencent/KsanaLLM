@@ -23,14 +23,17 @@ namespace py = pybind11;
 
 // Narrow GetAttnBackendConfig() (not a full RuntimeConfig copy). Not cached: tests rewrite it
 // in-process via SetAttnBackendConfig().
-static AttnBackendConfig::FlashAttnImplChoice GetFlashAttnImplChoice() {
+static AttnBackendConfig GetAttnBackendConfig() {
+  AttnBackendConfig attn_backend_config;
   auto env = Singleton<Environment>::GetInstance();
   if (env) {
-    AttnBackendConfig attn_backend_config;
     env->GetAttnBackendConfig(attn_backend_config);
-    return attn_backend_config.flash_attn_impl_choice;
   }
-  return AttnBackendConfig::FlashAttnImplChoice::AUTO;
+  return attn_backend_config;
+}
+
+static AttnBackendConfig::FlashAttnImplChoice GetFlashAttnImplChoice() {
+  return GetAttnBackendConfig().flash_attn_impl_choice;
 }
 
 // Availability helpers
@@ -42,13 +45,18 @@ bool IsUsingFA3() {
   if (!HasFA3()) {
     return false;
   }
-  const auto choice = GetFlashAttnImplChoice();
-  return choice == AttnBackendConfig::FlashAttnImplChoice::FA3 ||
-         choice == AttnBackendConfig::FlashAttnImplChoice::AUTO;
+  const auto config = GetAttnBackendConfig();
+  if (config.flash_attn_impl_choice == AttnBackendConfig::FlashAttnImplChoice::FA3) {
+    return true;
+  }
+  // Under AUTO, hpc-ops attention wins when the model fits it, and FA3 is then not what runs.
+  return config.flash_attn_impl_choice == AttnBackendConfig::FlashAttnImplChoice::AUTO && !config.use_hpc_attention;
 }
 
-// Public function to check if hpc-ops attention is selected by the user.
-bool IsUsingHpcAttention() { return GetFlashAttnImplChoice() == AttnBackendConfig::FlashAttnImplChoice::HPC; }
+// Public function to check if hpc-ops attention is selected. Reads the RESOLVED flag, not the raw
+// choice, so both an explicit `flash_attn_impl: hpc` and `auto` (resolved to hpc for a model inside
+// the envelope — see ResolveUseHpcAttention) return true.
+bool IsUsingHpcAttention() { return GetAttnBackendConfig().use_hpc_attention; }
 
 static bool HasVllmV26() {
   return ksana_llm::FlashAttentionBackend::mha_varlen_fwd_vllm_flash_attn_v26_ != nullptr &&

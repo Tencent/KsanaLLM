@@ -1,6 +1,8 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
 ==============================================================================*/
 #pragma once
+#include <type_traits>
+
 #include "csrc/utils/nvidia/workspace.h"
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/cutlass_extensions/gemm_configs.h"
@@ -49,6 +51,30 @@ class MoeLayer : public BaseMoeLayer {
   bool IsUsingTopkSoftplusSqrt() const { return use_topk_softplus_sqrt_; }
 
  private:
+  // Whether the hpc-ops fused MoE is the branch this layer actually runs, for a bf16 activation
+  // type. Shared by three places that must agree: the Init log, the GetWorkspaceSizeT trimming, and
+  // ForwardT's dispatch. The trimming is the reason it has to be one predicate — it zeroes the
+  // Triton fused-MoE buffers, so if dispatch ever falls back to InvokeFusedMoe for a configuration
+  // this returns true for, that path writes into buffers of size zero.
+  //
+  // `hidden_states_ptr` mirrors the dispatch condition: ForwardT passes nullptr under DeepEP with
+  // blockwise FP8, where the activations arrive pre-quantized and hpc is not used. Callers that have
+  // no pointer yet (Init, GetWorkspaceSizeT) pass the widest case — see the comment at the call.
+  template <typename T>
+  bool IsHpcFusedMoeActive(const void* hidden_states_ptr) const {
+    return std::is_same_v<T, __nv_bfloat16> && use_hpc_moe_ && hidden_states_ptr != nullptr &&
+           (weight_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3 || weight_dtype_ == DataType::TYPE_FP8_E4M3) &&
+           compute_dtype_ == weight_dtype_;
+  }
+
+  // The hidden_states_ptr ForwardT will pass for this layer's configuration, without having the
+  // tensor in hand: nullptr exactly when the DeepEP blockwise path would null it out. Lets Init and
+  // GetWorkspaceSizeT ask IsHpcFusedMoeActive the same question ForwardT asks.
+  const void* HpcFusedMoeDispatchProbe() const {
+    static constexpr int kNonNull = 0;
+    return (using_deepep_ && compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) ? nullptr : &kNonNull;
+  }
+
   // 执行 GroupedTopk 计算与 Dispatch 分发
   template <typename T>
   Status ExecuteGroupedTopk(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* eplb_map,

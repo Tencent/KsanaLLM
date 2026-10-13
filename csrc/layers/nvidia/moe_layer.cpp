@@ -148,6 +148,26 @@ Status MoeLayer::InitT(const std::vector<std::any>& parameters, const RuntimeCon
 
   KLLM_LOG_INFO << fmt::format("Rank[{}] MoeLayer Init with weight_dtype:{} compute_dtype:{}", rank_, weight_dtype_,
                                compute_dtype_);
+
+  // Keep the config-level "moe_impl=... using the hpc-ops fused MoE" line honest. ResolveUseHpcMoe
+  // decides from the model/quant/parallelism config; the branch that actually runs is the
+  // `hpc_fp8_moe` predicate in ForwardT. If the two disagree, the resolve log is a lie and the
+  // fallback is silent, so report it here. This only reports — nothing below changes behaviour.
+  if (use_hpc_moe_) {
+    // Report on the same predicate ForwardT dispatches on, so this line cannot claim hpc for a layer
+    // that will fall back, nor warn about one that will not.
+    if (IsHpcFusedMoeActive<T>(HpcFusedMoeDispatchProbe()) && params_.use_vllm_moe) {
+      KLLM_LOG_INFO << fmt::format("Rank[{}] Layer[{}] MoE backend: hpc-ops fused MoE ({})", rank_, params_.layer_idx,
+                                   weight_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3 ? "blockwise-128x128 FP8"
+                                                                                  : "per-tensor FP8");
+    } else {
+      KLLM_LOG_WARNING << fmt::format(
+          "Rank[{}] Layer[{}] moe_impl resolved to hpc-ops but this layer falls back to the default MoE: "
+          "activation_is_bf16={} use_vllm_moe={} weight_dtype={} compute_dtype={} deepep_prequantized={}",
+          rank_, params_.layer_idx, std::is_same_v<T, __nv_bfloat16>, params_.use_vllm_moe, weight_dtype_,
+          compute_dtype_, HpcFusedMoeDispatchProbe() == nullptr);
+    }
+  }
   return Status();
 }
 
@@ -254,6 +274,31 @@ size_t MoeLayer::GetWorkspaceSizeT() {
         dequant_workspace_size = AlignAddress(fp4_fp8_size + fp4_scale_size);
       }
 
+      // The hpc-ops fused MoE carves its own scratch arena inside InvokeHpc*Fp8Moe and reads only
+      // topk_weights / topk_ids / a1_q (+ a1_scale for blockwise) from this workspace. The buffers
+      // above are the Triton fused-MoE's, and they scale with max_token_num * expert_topk *
+      // inter/hidden — around 1 GB per rank that would otherwise be KV cache. Release them when
+      // hpc is the path that will actually run.
+      //
+      // Trim only when hpc is the branch that will actually run: the fallback (InvokeFusedMoe /
+      // InvokeFusedBatchedMoe) does need these buffers and would write into ones of size zero.
+      // IsHpcFusedMoeActive is the predicate ForwardT dispatches on — note it is narrower than the
+      // !using_deepep_ this used to test, which also declined to trim under DeepEP with per-tensor
+      // FP8, a configuration where hpc does in fact run. Low-latency mode is out of scope either
+      // way: it sizes a different set of buffers in the branch above this one.
+      if (IsHpcFusedMoeActive<T>(HpcFusedMoeDispatchProbe())) {
+        max_fused_id_buffer_size = 0;
+        intermediate_cache1_size = 0;
+        intermediate_cache2_size = 0;
+        intermediate_cache3_size = 0;
+        intermediate_cache1_and_cache3_size = 0;
+        a2_q_size = 0;
+        a2_scale_size = 0;
+        a1_and_a2_q_size = a1_q_size;
+        a1_and_a2_scale_size = a1_scale_size;
+        dequant_workspace_size = 0;
+      }
+
       max_ws_bytes_ = topk_weights_ptr_size + topk_ids_ptr_size + max_fused_id_buffer_size +
                       intermediate_cache1_and_cache3_size + intermediate_cache2_size + a1_and_a2_q_size +
                       a1_and_a2_scale_size + dequant_workspace_size;
@@ -278,8 +323,27 @@ Status MoeLayer::SetWorkspaceBuffer(const std::shared_ptr<Tensor>& workspace_buf
   src_to_dest_map_size_ = params_.expert_topk * params_.max_token_num * sizeof(int);
   selected_expert_size_ = params_.expert_topk * params_.max_token_num * sizeof(int);
   lora_workspace_size_ = 0;  // NO support for lora
-  moe_workspace_size_ =
-      max_ws_bytes_ - scale_probabilities_size_ - src_to_dest_map_size_ - selected_expert_size_ - lora_workspace_size_;
+  // These four slices only back the non-vllm cutlass path (workspace_info_); on the use_vllm_moe
+  // path the pointers are computed but never dereferenced. Clamp instead of letting the subtraction
+  // wrap: when the hpc-ops fused MoE trims the workspace (see GetWorkspaceSizeT) max_ws_bytes_ can
+  // legitimately be smaller than their sum, and a size_t underflow would push scale_probs far out
+  // of the buffer.
+  const size_t reserved_tail_size =
+      scale_probabilities_size_ + src_to_dest_map_size_ + selected_expert_size_ + lora_workspace_size_;
+  // Executable form of the invariant above: off the use_vllm_moe path these four ARE dereferenced, so
+  // there the workspace has to be large enough to hold them past everything else. Fail here rather
+  // than let the cutlass path's slices overlap the fused path's buffers.
+  KLLM_CHECK_WITH_INFO(params_.use_vllm_moe || max_ws_bytes_ > reserved_tail_size,
+                       fmt::format("MoeLayer: workspace of {} bytes cannot hold the {} bytes of cutlass-path tail "
+                                   "slices; the 'tail is unused on use_vllm_moe' invariant no longer holds.",
+                                   max_ws_bytes_, reserved_tail_size));
+  if (max_ws_bytes_ <= reserved_tail_size) {
+    KLLM_LOG_INFO << fmt::format(
+        "Rank[{}] Layer[{}] MoeLayer: workspace ({} bytes) is at or below the {} bytes of cutlass-path tail slices, "
+        "so the fused-MoE workspace offset is 0. Expected once the hpc-ops fused MoE has trimmed it.",
+        rank_, params_.layer_idx, max_ws_bytes_, reserved_tail_size);
+  }
+  moe_workspace_size_ = (max_ws_bytes_ > reserved_tail_size) ? (max_ws_bytes_ - reserved_tail_size) : 0;
 
   if (use_topk_softplus_sqrt_ && softplus_sqrt_workspace_size_ > 0) {
     // Carve a slice off the end of the main workspace for the inner gate.
@@ -448,10 +512,9 @@ Status MoeLayer::ForwardT(const Tensor* hidden_states, const Tensor* gating_outp
         // multiples of 128 (the blockwise-FP8 block size, also the group-GEMM tile). E.g. Qwen3-30B
         // moe_inter=768 works at TP=1/2, but TP=4 leaves moe_inter/tp=192 which is not a multiple of
         // 128. moe_impl=auto checks this (ResolveUseHpcMoe); moe_impl=hpc trusts the deployer.
-        const bool hpc_fp8_moe = use_hpc_moe_ && hidden_states_ptr != nullptr &&
-                                 (weight_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3 ||
-                                  weight_dtype_ == DataType::TYPE_FP8_E4M3) &&
-                                 compute_dtype_ == weight_dtype_;
+        // The predicate GetWorkspaceSizeT trimmed on. Where this is true, the buffers that trimming
+        // zeroed must not be touched below.
+        const bool hpc_fp8_moe = IsHpcFusedMoeActive<T>(hidden_states_ptr);
         if (hpc_fp8_moe) {
           cudaStream_t hpc_stream = context_->device->GetPrimaryComputeStream().Get();
           const int local_e = static_cast<int>(params_.expert_num_per_node);

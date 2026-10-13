@@ -412,6 +412,11 @@ struct AttnBackendConfig {
     FA4,       // FlashAttention 4 (Python/JIT, flash_attn.cute; SM80+; use only when FA3/FA2 absent)
   };
   FlashAttnImplChoice flash_attn_impl_choice = FlashAttnImplChoice::AUTO;
+
+  // Resolved by ScheduleConfigParser::UpdateModelConfig once the model config, kv-cache dtype and
+  // block size are known. This — not flash_attn_impl_choice — is what IsUsingHpcAttention() reads,
+  // so that `auto` can select hpc for a model that fits. choice==HPC forces it true.
+  bool use_hpc_attention = false;
 };
 
 // The quant block size the hpc-ops MoE kernels are built around; it also bounds their group-GEMM
@@ -454,7 +459,9 @@ enum class MoeAllToAllMode {
 };
 
 // Decide whether the hpc-ops fused MoE runs, given the yaml request and the model.
-// HPC/DEFAULT are obeyed as-is. AUTO enables hpc only where it is known-good: Hopper (the kernels
+// HPC/DEFAULT are obeyed as-is, except that HPC *requires* moe->use_vllm_moe: the hpc branch only
+// exists inside MoeLayer's use_vllm_moe fused path, so without it hpc would be silently ignored in
+// favour of the cutlass MoE. AUTO enables hpc only where it is known-good: Hopper (the kernels
 // are sm90a-only), a MoE model with bf16 activations and FP8 experts (blockwise-128x128 or
 // per-tensor with a static activation scale), hidden_size and moe_inter_size/moe_tensor_para_size
 // both multiples of 128 (the group-GEMM tile — e.g. Qwen3-30B at TP=4 leaves 192 and must not),
@@ -462,6 +469,23 @@ enum class MoeAllToAllMode {
 // hands the MoE a per-expert batched layout the hpc kernel does not consume).
 bool ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice choice, const BaseModelConfig &model_config,
                       size_t moe_tensor_para_size, MoeAllToAllMode moe_all_to_all_mode, int device_sm_version);
+
+// Same contract for attention, with one difference: some constraints are not negotiable by either
+// path, because below them the hpc kernels do not run at all (and do not say so — they skip the
+// launch and leave the output buffer untouched). Those bind an explicit HPC too, which fails
+// loudly rather than being honoured into wrong output: the paged KV layout
+// (enable_blocked_multi_token_forwarding_kv, since every hpc path reads K/V through the block
+// table), block_token_num in {32, 64}, no fp8_e5m2 kv cache, and a decode q_seq_len
+// (1 + mtp_step_num) within the kernel's depth — 4 for an fp8_e4m3 cache, 3 for bf16.
+//
+// The rest is AUTO-only, and an explicit HPC overrides it as the deployer's call: Hopper,
+// head_dim==128, GQA group in {4,8}, non-MLA/DSA, a model type hpc has been validated against, and
+// yielding to an explicit use_flashinfer_for_decode that the hpc decode path would displace.
+// Any other explicit backend forces hpc off.
+bool ResolveUseHpcAttention(AttnBackendConfig::FlashAttnImplChoice choice, const BaseModelConfig &model_config,
+                            const std::string &kv_cache_dtype_str, size_t block_token_num, int device_sm_version,
+                            bool enable_blocked_multi_token_forwarding_kv, bool use_flashinfer_for_decode,
+                            size_t mtp_step_num);
 
 // Config info used during runtime
 // Some configs are determined by BaseModelConfig and BatchSchedulerConfig

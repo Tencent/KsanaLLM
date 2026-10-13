@@ -17,6 +17,9 @@
 #include "loguru.hpp"
 #include "models/base/model_input.h"
 #include "models/deepseek_v4/deepseek_v4_config.h"
+#ifdef ENABLE_CUDA
+#  include "device/nvidia/cuda_utils.h"
+#endif
 
 namespace ksana_llm {
 
@@ -375,6 +378,54 @@ class ScheduleConfigParserTest : public ::testing::Test {
   }
 
   // 生成含 setting.attn_backend.flash_attn_impl 的临时 YAML（FlashAttention 实现选择解析单测用）。
+  // 生成含 attn_backend / block_manager / kv_cache dtype 的临时 YAML，用于端到端验证
+  // ResolveUseHpcAttention 的解析结果（attn_backend_config.use_hpc_attention），而不是只看
+  // flash_attn_impl 这个原始开关。
+  std::string CreateHpcAttentionYamlConfig(const std::string &flash_attn_impl, size_t block_token_num,
+                                           const std::string &kv_cache_dtype) {
+    std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
+    std::filesystem::path temp_file_path = temp_dir / filename;
+    temp_files_.push_back(temp_file_path.string());
+
+    std::filesystem::path model_dir = temp_dir / ("test_model_dir_" + std::to_string(test_file_counter_));
+    temp_dirs_.push_back(model_dir.string());
+    if (std::filesystem::exists(model_dir)) {
+      std::filesystem::remove_all(model_dir);
+    }
+    std::filesystem::create_directory(model_dir);
+
+    std::ofstream file(temp_file_path);
+    if (!file.is_open()) {
+      return "";
+    }
+
+    file << "setting:\n";
+    file << "  global:\n";
+    file << "    tensor_para_size: 1\n";
+    file << "    pipeline_para_size: 1\n";
+    file << "  batch_scheduler:\n";
+    file << "    max_waiting_queue_len: 100\n";
+    file << "    max_token_len: 4096\n";
+    file << "    max_step_tokens: 4096\n";
+    file << "    max_batch_size: 32\n";
+    file << "    enable_auto_prefix_cache: false\n";
+    file << "  block_manager:\n";
+    file << "    block_token_num: " << block_token_num << "\n";
+    file << "    reserved_device_memory_ratio: 0.01\n";
+    file << "  attn_backend:\n";
+    file << "    enable_blocked_multi_token_forwarding_kv: true\n";
+    file << "    flash_attn_impl: \"" << flash_attn_impl << "\"\n";
+    file << "  quantization_config:\n";
+    file << "    kv_cache:\n";
+    file << "      dtype: \"" << kv_cache_dtype << "\"\n";
+    file << "model_spec:\n";
+    file << "  base_model:\n";
+    file << "    model_dir: \"" << model_dir.string() << "\"\n";
+    file.close();
+    return temp_file_path.string();
+  }
+
   std::string CreateTempYamlConfigWithFlashAttnImpl(const std::string &flash_attn_impl) {
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
@@ -1301,6 +1352,9 @@ std::shared_ptr<DeepSeekV4Config> MakeBlockwiseFp8MoeModelConfig() {
   model_config->moe = &model_config->moe_config;
   model_config->quant = &model_config->quant_config;
   model_config->moe_config.moe_inter_size = 768;
+  // Real qwen3_moe / hy_v3 checkpoints set this on SM90+; the hpc branch lives inside MoeLayer's
+  // use_vllm_moe fused path, so ResolveUseHpcMoe requires it.
+  model_config->moe_config.use_vllm_moe = true;
   model_config->quant_config.method = QUANT_BLOCK_FP8_E4M3;
   model_config->quant_config.is_fp8_blockwise = true;
   model_config->quant_config.is_checkpoint_fp8_serialized = true;
@@ -1330,9 +1384,22 @@ TEST_F(ScheduleConfigParserTest, ResolveUseHpcMoeObeysExplicitChoice) {
   // auto would accept is still forced off by moe_impl=default.
   auto bf16_moe = std::make_shared<DeepSeekV4Config>();
   bf16_moe->type = "qwen3_moe";
+  bf16_moe->moe = &bf16_moe->moe_config;
+  bf16_moe->moe_config.use_vllm_moe = true;
   EXPECT_TRUE(ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice::HPC, *bf16_moe, 1, MoeAllToAllMode::DISABLED, 0));
   EXPECT_FALSE(ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice::DEFAULT, *MakeBlockwiseFp8MoeModelConfig(), 1,
                                 MoeAllToAllMode::DISABLED, kHopperSm));
+}
+
+TEST_F(ScheduleConfigParserTest, ResolveUseHpcMoeHpcRequiresVllmMoePath) {
+  // moe_impl=hpc on a model off the use_vllm_moe fused path throws rather than resolving to an
+  // hpc that MoeLayer would silently ignore in favour of the cutlass MoE.
+  auto cutlass_moe = MakeBlockwiseFp8MoeModelConfig();
+  cutlass_moe->moe_config.use_vllm_moe = false;
+  EXPECT_ANY_THROW(
+      ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice::HPC, *cutlass_moe, 1, MoeAllToAllMode::DISABLED, kHopperSm));
+  // auto declines instead of throwing.
+  EXPECT_FALSE(ResolveAuto(*cutlass_moe));
 }
 
 TEST_F(ScheduleConfigParserTest, ResolveUseHpcMoeAutoAcceptsFp8MoeModels) {
@@ -1402,6 +1469,286 @@ TEST_F(ScheduleConfigParserTest, ResolveUseHpcMoeAutoRejectsUnsupportedRuntime) 
   // DeepEP reshapes the MoE input into a per-expert batched layout.
   EXPECT_FALSE(ResolveAuto(*MakeBlockwiseFp8MoeModelConfig(), 1, MoeAllToAllMode::DEEPEP_NORMAL));
   EXPECT_FALSE(ResolveAuto(*MakeBlockwiseFp8MoeModelConfig(), 1, MoeAllToAllMode::DEEPEP_LOW_LATENCY));
+}
+
+// --- ResolveUseHpcAttention: the flash_attn_impl=auto decision matrix ---
+
+namespace {
+
+using AttnChoice = AttnBackendConfig::FlashAttnImplChoice;
+
+// A model inside the hpc-ops attention envelope: head_dim 128, GQA group 8, plain GQA.
+std::shared_ptr<DeepSeekV4Config> MakeHpcAttentionModelConfig() {
+  auto model_config = std::make_shared<DeepSeekV4Config>();
+  model_config->type = "qwen3_moe";
+  model_config->size_per_head = 128;
+  model_config->head_num = 32;
+  model_config->num_key_value_heads = 4;
+  model_config->mla = nullptr;
+  model_config->dsa = nullptr;
+  return model_config;
+}
+
+bool ResolveAttnAuto(const BaseModelConfig &model_config, const std::string &kv_cache_dtype_str = "auto",
+                     size_t block_token_num = 64, size_t mtp_step_num = 0, int sm = kHopperSm) {
+  return ResolveUseHpcAttention(AttnChoice::AUTO, model_config, kv_cache_dtype_str, block_token_num, sm,
+                                /*enable_blocked_multi_token_forwarding_kv=*/true,
+                                /*use_flashinfer_for_decode=*/false, mtp_step_num);
+}
+
+}  // namespace
+
+TEST_F(ScheduleConfigParserTest, ResolveUseHpcAttentionObeysExplicitChoice) {
+  auto gqa = MakeHpcAttentionModelConfig();
+  // A device auto would reject is still forced on by flash_attn_impl=hpc. This pins the *soft*
+  // envelope being skipped on the explicit path, not a claim that hpc-ops runs on sm89 — the
+  // kernels are sm90a-only, and asking for them elsewhere is the deployer's error to make.
+  EXPECT_TRUE(ResolveUseHpcAttention(AttnChoice::HPC, *gqa, "auto", 64, /*sm=*/89, /*blocked_kv=*/true,
+                                     /*use_flashinfer_for_decode=*/false, /*mtp_step_num=*/0));
+  // ...and a model auto would accept is still forced off by any other explicit backend.
+  for (AttnChoice choice :
+       {AttnChoice::FA3, AttnChoice::VLLM_V26, AttnChoice::FA2_V26, AttnChoice::FA2_V25, AttnChoice::FA4}) {
+    EXPECT_FALSE(ResolveUseHpcAttention(choice, *gqa, "auto", 64, kHopperSm, /*blocked_kv=*/true,
+                                        /*use_flashinfer_for_decode=*/false, /*mtp_step_num=*/0));
+  }
+}
+
+TEST_F(ScheduleConfigParserTest, ResolveUseHpcAttentionHpcRequiresBlockedMultiTokenKv) {
+  // Every hpc path reads K/V through the block table, which PagedAttentionLayer only populates
+  // when that layout is on. An explicit hpc must throw rather than run on a null block table.
+  auto gqa = MakeHpcAttentionModelConfig();
+  EXPECT_TRUE(ResolveUseHpcAttention(AttnChoice::HPC, *gqa, "auto", 64, kHopperSm, /*blocked_kv=*/true,
+                                     /*use_flashinfer_for_decode=*/false, /*mtp_step_num=*/0));
+  EXPECT_ANY_THROW(ResolveUseHpcAttention(AttnChoice::HPC, *gqa, "auto", 64, kHopperSm, /*blocked_kv=*/false,
+                                          /*use_flashinfer_for_decode=*/false, /*mtp_step_num=*/0));
+  // auto declines instead of throwing.
+  EXPECT_FALSE(ResolveUseHpcAttention(AttnChoice::AUTO, *gqa, "auto", 64, kHopperSm, /*blocked_kv=*/false,
+                                      /*use_flashinfer_for_decode=*/false, /*mtp_step_num=*/0));
+}
+
+TEST_F(ScheduleConfigParserTest, ResolveUseHpcAttentionAutoYieldsToFlashInfer) {
+  // hpc decode is dispatched ahead of FlashInfer, so auto must not take decode away from a
+  // deployment that asked for FlashInfer. An explicit hpc still overrides that request.
+  auto gqa = MakeHpcAttentionModelConfig();
+  EXPECT_FALSE(ResolveUseHpcAttention(AttnChoice::AUTO, *gqa, "auto", 64, kHopperSm, /*blocked_kv=*/true,
+                                      /*use_flashinfer_for_decode=*/true, /*mtp_step_num=*/0));
+  EXPECT_TRUE(ResolveUseHpcAttention(AttnChoice::HPC, *gqa, "auto", 64, kHopperSm, /*blocked_kv=*/true,
+                                     /*use_flashinfer_for_decode=*/true, /*mtp_step_num=*/0));
+}
+
+TEST_F(ScheduleConfigParserTest, ResolveUseHpcAttentionAutoAcceptsGqaModels) {
+  EXPECT_TRUE(ResolveAttnAuto(*MakeHpcAttentionModelConfig()));
+
+  // GQA group 4 is the other supported group size.
+  auto group4 = MakeHpcAttentionModelConfig();
+  group4->num_key_value_heads = 8;
+  EXPECT_TRUE(ResolveAttnAuto(*group4));
+}
+
+TEST_F(ScheduleConfigParserTest, ResolveUseHpcAttentionAutoRejectsUnsupportedGeometry) {
+  // hpc-ops attention is dim-128 GQA only.
+  auto head_dim_64 = MakeHpcAttentionModelConfig();
+  head_dim_64->size_per_head = 64;
+  EXPECT_FALSE(ResolveAttnAuto(*head_dim_64));
+
+  auto group2 = MakeHpcAttentionModelConfig();
+  group2->num_key_value_heads = 16;
+  EXPECT_FALSE(ResolveAttnAuto(*group2));
+
+  auto indivisible = MakeHpcAttentionModelConfig();
+  indivisible->num_key_value_heads = 5;
+  EXPECT_FALSE(ResolveAttnAuto(*indivisible));
+
+  // MLA/DSA models attend through their own kernels.
+  auto mla_config = MakeHpcAttentionModelConfig();
+  mla_config->mla = &mla_config->mla_config;
+  EXPECT_FALSE(ResolveAttnAuto(*mla_config));
+
+  auto dsa_config = MakeHpcAttentionModelConfig();
+  dsa_config->dsa = &dsa_config->dsa_config;
+  EXPECT_FALSE(ResolveAttnAuto(*dsa_config));
+}
+
+TEST_F(ScheduleConfigParserTest, ResolveUseHpcAttentionAutoRejectsExcludedModelTypes) {
+  for (const std::string &type : {"deepseek_v3", "kimi_k2", "glm4_moe"}) {
+    auto model_config = MakeHpcAttentionModelConfig();
+    model_config->type = type;
+    EXPECT_FALSE(ResolveAttnAuto(*model_config)) << "model type " << type << " must not auto-select hpc";
+  }
+}
+
+TEST_F(ScheduleConfigParserTest, ResolveUseHpcAttentionAutoAcceptsBothPagedBlockSizes) {
+  auto gqa = MakeHpcAttentionModelConfig();
+  // The paged kernels are instantiated for block_token_num 32 and 64, fp8_e4m3 included — see
+  // LLM_kernels' hpc_attention_test.cu, which checks both against a CPU reference.
+  for (size_t block_token_num : {32, 64}) {
+    EXPECT_TRUE(ResolveAttnAuto(*gqa, "auto", block_token_num)) << "bf16 kv cache, block " << block_token_num;
+    EXPECT_TRUE(ResolveAttnAuto(*gqa, "fp8_e4m3", block_token_num)) << "fp8 kv cache, block " << block_token_num;
+  }
+}
+
+// A block size the kernels were not instantiated for reaches no kernel at all and leaves the output
+// buffer untouched, so this is a hard requirement: `auto` declines, an explicit `hpc` throws rather
+// than serving wrong numbers. ksana's default block_token_num is 16, which makes this reachable
+// without anyone opting in.
+TEST_F(ScheduleConfigParserTest, ResolveUseHpcAttentionRejectsUnsupportedBlockSize) {
+  auto gqa = MakeHpcAttentionModelConfig();
+  for (size_t block_token_num : {1, 16, 31, 48, 128, 256}) {
+    EXPECT_FALSE(ResolveAttnAuto(*gqa, "auto", block_token_num)) << "block " << block_token_num;
+    EXPECT_FALSE(ResolveAttnAuto(*gqa, "fp8_e4m3", block_token_num)) << "block " << block_token_num;
+    EXPECT_ANY_THROW(ResolveUseHpcAttention(AttnChoice::HPC, *gqa, "fp8_e4m3", block_token_num, kHopperSm,
+                                            /*blocked_kv=*/true, /*use_flashinfer_for_decode=*/false,
+                                            /*mtp_step_num=*/0))
+        << "explicit hpc must not accept block " << block_token_num;
+  }
+}
+
+// Likewise for a KV dtype with no kernel behind it.
+TEST_F(ScheduleConfigParserTest, ResolveUseHpcAttentionRejectsFp8E5M2) {
+  auto gqa = MakeHpcAttentionModelConfig();
+  EXPECT_FALSE(ResolveAttnAuto(*gqa, "fp8_e5m2", /*block_token_num=*/64));
+  EXPECT_ANY_THROW(ResolveUseHpcAttention(AttnChoice::HPC, *gqa, "fp8_e5m2", 64, kHopperSm, /*blocked_kv=*/true,
+                                          /*use_flashinfer_for_decode=*/false, /*mtp_step_num=*/0));
+}
+
+// Decode q_seq_len is 1 + mtp_step_num, and the two decode kernels reach different depths: fp8
+// dispatches 1-4, bf16 only 1-3. Past its own bound a kernel launches nothing, so like the block
+// size this binds the explicit path too.
+TEST_F(ScheduleConfigParserTest, ResolveUseHpcAttentionBoundsMtpDepthPerKvCacheDtype) {
+  auto gqa = MakeHpcAttentionModelConfig();
+  // bf16 (static kernel): q_seq_len <= 3.
+  EXPECT_TRUE(ResolveAttnAuto(*gqa, "auto", 64, /*mtp_step_num=*/2));
+  EXPECT_FALSE(ResolveAttnAuto(*gqa, "auto", 64, /*mtp_step_num=*/3));
+  // fp8_e4m3 (dynamic kernel): one step deeper.
+  EXPECT_TRUE(ResolveAttnAuto(*gqa, "fp8_e4m3", 64, /*mtp_step_num=*/3));
+  EXPECT_FALSE(ResolveAttnAuto(*gqa, "fp8_e4m3", 64, /*mtp_step_num=*/4));
+
+  EXPECT_ANY_THROW(ResolveUseHpcAttention(AttnChoice::HPC, *gqa, "auto", 64, kHopperSm, /*blocked_kv=*/true,
+                                          /*use_flashinfer_for_decode=*/false, /*mtp_step_num=*/3));
+}
+
+TEST_F(ScheduleConfigParserTest, ResolveUseHpcAttentionAutoRejectsUnsupportedRuntime) {
+  auto gqa = MakeHpcAttentionModelConfig();
+  // Non-Hopper device (the hpc-ops kernels are compiled for sm90a only).
+  EXPECT_FALSE(ResolveAttnAuto(*gqa, "auto", 64, 0, /*sm=*/89));
+  EXPECT_FALSE(ResolveAttnAuto(*gqa, "auto", 64, 0, /*sm=*/100));
+}
+
+// --- ResolveUseHpcAttention end-to-end through the yaml parser ---
+//
+// The matrix above calls ResolveUseHpcAttention directly. These drive the whole parse so the wiring
+// is covered too: yaml -> ParseScheduleConfig -> UpdateModelConfig -> the resolved
+// attn_backend_config.use_hpc_attention that IsUsingHpcAttention() reads at runtime. A mismatch
+// between what the resolver decides and what the field ends up holding is invisible to the matrix.
+
+namespace {
+
+// hpc-ops attention auto-selection needs sm90a; elsewhere the parse legitimately resolves to false.
+bool IsHopperDevice() {
+#ifdef ENABLE_CUDA
+  const int sm = GetCurrentDeviceSmVersion();
+  return sm >= 90 && sm < 100;
+#else
+  return false;
+#endif
+}
+
+}  // namespace
+
+// A GQA model inside the envelope, with flash_attn_impl left at `auto`, must come out of a full
+// parse on hpc-ops — for an fp8_e4m3 KV cache as much as for bf16, at either paged block size.
+TEST_F(ScheduleConfigParserTest, AutoResolvesToHpcAttentionEndToEnd) {
+  if (!IsHopperDevice()) {
+    GTEST_SKIP() << "hpc-ops attention auto-selection requires sm90a.";
+  }
+  for (const std::string &kv_cache_dtype : {"auto", "fp8_e4m3"}) {
+    for (size_t block_token_num : {32, 64}) {
+      ScheduleConfigParser parser;
+      std::string yaml_path = CreateHpcAttentionYamlConfig("auto", block_token_num, kv_cache_dtype);
+      ASSERT_FALSE(yaml_path.empty());
+
+      YamlReader yaml_reader;
+      ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+      std::string model_dir =
+          yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+      ASSERT_FALSE(model_dir.empty());
+
+      auto model_config = LoadModelConfig(model_dir, false);
+      model_config->type = "qwen3_moe";
+      model_config->size_per_head = 128;
+      model_config->head_num = 32;
+      model_config->num_key_value_heads = 4;  // GQA group 8
+
+      Status status = parser.ParseScheduleConfig(yaml_reader, *model_config);
+      ASSERT_TRUE(status.OK()) << status.GetMessage();
+      // Environment::ParseConfig calls this straight after the parse; it is where
+      // use_hpc_attention is resolved. (UpdateMembers, which holds the fp8 downgrade guard, is not
+      // callable here: its kv_cache_scales.json lookup goes through OptionalFile, which needs a
+      // live Python interpreter this binary does not have.)
+      ASSERT_TRUE(parser.UpdateModelConfig(*model_config).OK());
+
+      RuntimeConfig runtime_config;
+      ASSERT_TRUE(parser.GetRuntimeConfig(runtime_config).OK());
+      EXPECT_TRUE(runtime_config.attn_backend_config.use_hpc_attention)
+          << "kv_cache=" << kv_cache_dtype << " block_token_num=" << block_token_num;
+      // The requested dtype is what the resolve must have seen: it runs before UpdateMembers
+      // finalizes kv_cache_dtype_str, and reading the finalized value instead would make the fp8
+      // envelope check depend on its own outcome.
+      EXPECT_EQ(runtime_config.attn_backend_config.kv_cache_dtype_str, kv_cache_dtype)
+          << "kv_cache=" << kv_cache_dtype << " block_token_num=" << block_token_num;
+    }
+  }
+}
+
+// The same parse at the default block_token_num of 16 must NOT land on hpc-ops: no paged kernel is
+// instantiated for it. This is the configuration a deployer reaches by changing nothing at all.
+TEST_F(ScheduleConfigParserTest, AutoDeclinesHpcAttentionAtDefaultBlockTokenNumEndToEnd) {
+  ScheduleConfigParser parser;
+  std::string yaml_path = CreateHpcAttentionYamlConfig("auto", /*block_token_num=*/16, "fp8_e4m3");
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->type = "qwen3_moe";
+  model_config->size_per_head = 128;
+  model_config->head_num = 32;
+  model_config->num_key_value_heads = 4;
+
+  Status status = parser.ParseScheduleConfig(yaml_reader, *model_config);
+  ASSERT_TRUE(status.OK()) << status.GetMessage();
+  ASSERT_TRUE(parser.UpdateModelConfig(*model_config).OK());
+
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser.GetRuntimeConfig(runtime_config).OK());
+  EXPECT_FALSE(runtime_config.attn_backend_config.use_hpc_attention);
+}
+
+// An explicit `flash_attn_impl: hpc` at a block size with no kernel behind it fails the parse rather
+// than starting up and serving unwritten output buffers.
+TEST_F(ScheduleConfigParserTest, ExplicitHpcAttentionFailsParseAtUnsupportedBlockTokenNum) {
+  ScheduleConfigParser parser;
+  std::string yaml_path = CreateHpcAttentionYamlConfig("hpc", /*block_token_num=*/16, "fp8_e4m3");
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->type = "qwen3_moe";
+  model_config->size_per_head = 128;
+  model_config->head_num = 32;
+  model_config->num_key_value_heads = 4;
+
+  ASSERT_TRUE(parser.ParseScheduleConfig(yaml_reader, *model_config).OK());
+  EXPECT_ANY_THROW(parser.UpdateModelConfig(*model_config));
 }
 
 // --- InitConnectorConfig tests ---

@@ -125,6 +125,7 @@ setting:
   # 显存块相关配置
   block_manager:
     # 单个block可处理的最大token个数
+    # 注意：attn_backend.flash_attn_impl 选择 hpc（含 auto 自动命中）时只支持 32 或 64
     block_token_num: 16
     # 保留的显存占比，单位为百分比。
     reserved_device_memory_ratio: 0.05
@@ -169,14 +170,27 @@ setting:
     # Flash Attention 实现选择配置
     # 可选值说明：
     #   auto          - 自动选择最优实现（推荐）：系统会根据GPU架构和可用库自动选择，
-    #                   优先级为 fa3（Hopper）> vllm_v26 > flashattn_v26 > flashattn_v25 > fa4（兜底）
+    #                   优先级为 fa3（Hopper）> vllm_v26 > flashattn_v26 > flashattn_v25 > fa4（兜底）；
+    #                   在 Hopper 上若模型落在 hpc-ops 的支持范围内（GQA、head_dim=128、非MLA/DSA、
+    #                   开启 enable_blocked_multi_token_forwarding_kv、block_token_num 为 32/64 等），
+    #                   则优先选择 hpc，具体判据与落选原因见启动日志的 flash_attn_impl=auto 一行。
+    #                   注意 block_token_num 的默认值 16 不在 hpc 的支持范围内，此时 auto 不会选中 hpc
     #   fa3           - Flash Attention 3：仅适用于Hopper架构（SM90/90a），性能最优；
     #                   依赖 wgmma 指令，在 SM100/SM120 上不可执行
     #   vllm_v26      - VLLM Flash Attention 2.6+：兼容性好，支持更多特性
     #   flashattn_v26 - 官方Flash Attention 2.6+：标准实现
     #   flashattn_v25 - 官方Flash Attention 2.5+：较老版本，兼容性最好
-    #   hpc           - hpc-ops 自研Attention实现：需编译时启用hpc-ops，仅在确认配置受支持时手动开启，
-    #                   auto不会自动选择该实现
+    #   hpc           - hpc-ops 自研Attention实现（仅 sm90a）：强制开启，跳过 auto 对 sm 版本 /
+    #                   head_dim / GQA group 等"适不适合"的判据，由部署方自行负责；
+    #                   但下面这些"跑不了"的硬性条件仍然校验，不满足则启动即报错：
+    #                     * enable_blocked_multi_token_forwarding_kv 必须为 true
+    #                       （prefill/decode 均通过 block table 读取 paged KV）
+    #                     * block_token_num 必须为 32 或 64（bf16 与 fp8_e4m3 都是这两个值）
+    #                     * 不支持 fp8_e5m2 KV cache
+    #                     * decode q_seq_len = 1 + mtp_step_num 有上限：bf16 为 3，fp8_e4m3 为 4
+    #                   之所以是硬性校验：hpc-ops 的 kernel 遇到不支持的配置不会报错，而是直接不
+    #                   launch、输出张量保持原样，表现为结果错误而不是崩溃
+    #                   支持 bf16 与 fp8_e4m3 KV cache（auto 与显式 hpc 的约束完全一致）
     #   fa4           - Flash Attention 4（flash_attn.cute）：Python/JIT 实现，支持 SM80+，
     #                   是 auto 链的最终兜底；SM120（消费级Blackwell，如Pro 5000）上唯一可用的实现。
     #                   注意：SM120 上 fa4 不支持 paged KV cache，需同时设置

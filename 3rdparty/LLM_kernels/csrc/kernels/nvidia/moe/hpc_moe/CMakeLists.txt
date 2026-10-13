@@ -1,14 +1,15 @@
 # Copyright 2026 Tencent Inc.  All rights reserved.
 #
 # hpc-ops FP8 fused MoE kernels (blockwise + per-tensor).
-# Source: https://github.com/Tencent/hpc-ops (submodule pinned to 8d300e1)
-# Compiled with hpc's own cutlass 4.4.2 (PRIVATE include, isolated from KsanaLLM's cutlass).
-# Exposes llm_kernels::nvidia::InvokeHpcBlockwiseFp8Moe / InvokeHpcPerTensorFp8Moe (thin bridges
-# over hpc::fuse_moe::fuse_moe_{blockwise,pertensor}_fp8_async), consumed by
+# Source: https://github.com/Tencent/hpc-ops (submodule pinned to 1cd3329)
+# Exposes llm_kernels::nvidia::InvokeHpcBlockwiseFp8Moe / InvokeHpcPerTensorFp8Moe, consumed by
 # csrc/layers/nvidia/moe_layer.cpp and gated at the layer level by the
 # `setting.moe_backend.moe_impl` switch.
-# Only the non-torch (*_async) sources are compiled; the torch-dependent entry.cc is
-# intentionally excluded.
+#
+# The bridge (hpc_moe_impl.cu) calls the high-level hpc::fuse_moe::fuse_moe_blockwise_async /
+# fuse_moe_async entries directly, which internally fan out to count_and_gather -> group_gemm ->
+# act_mul -> group_gemm -> reduce; only the hpc-ops sources those symbols live in are compiled,
+# not its torch-dependent entry.cc.
 # ==============================================================================
 
 set(HPC_OPS_ROOT "${PROJECT_SOURCE_DIR}/3rdparty/hpc-ops")
@@ -47,7 +48,7 @@ target_compile_options(llm_kernels_nvidia_kernel_hpc_moe PRIVATE
     -std=c++17
     -DCUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED
     -DNDEBUG
-    -DHPC_GIT_HASH_STR="8d300e1"
+    -DHPC_GIT_HASH_STR="1cd3329"
     -DHPC_VERSION_STR="external"
   >
   $<$<COMPILE_LANGUAGE:CXX>:

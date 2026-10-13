@@ -164,6 +164,21 @@ void PreparePagedFp8Q(torch::Tensor& q_tensor, torch::TensorOptions& cache_optio
   }
 }
 
+// Per-token-per-head dynamic FP8 (E4M3) quantization of Q for the hpc-ops fp8 attention kernels.
+// Returns {q_fp8 [total_tokens, num_heads, head_size], q_scale [total_tokens, num_heads] fp32}.
+//
+// Unlike PreparePagedFp8Q above (which rescales by the static k_scale for FA3), hpc's fp8 kernels
+// take Q quantized by its own per-row max and dequantize with the scale handed alongside it, so
+// the two are not interchangeable. `q_view` may be a strided view into the fused QKV buffer.
+inline std::pair<torch::Tensor, torch::Tensor> QuantizeQToFp8PerTokenPerHead(const torch::Tensor& q_view, int rank) {
+  constexpr float kE4m3Max = 448.0f;
+  auto fp8_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kFloat8_e4m3fn);
+  // clamp_min keeps an all-zero row from producing a 0 scale (-> NaN on dequant).
+  torch::Tensor q_scale = (q_view.abs().amax(-1).to(torch::kFloat32) / kE4m3Max).clamp_min(1e-8f).contiguous();
+  torch::Tensor q_fp8 = (q_view / q_scale.unsqueeze(-1)).to(fp8_options).contiguous();
+  return {q_fp8, q_scale};
+}
+
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embedding_mask, void* out, void* seqlen,
                  std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda>& rotary_embedding_cuda, int total_tokens,
@@ -332,19 +347,51 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
     torch::Tensor kv_lens_i32 =
         (seqlen_tensor.narrow(0, 1, batch) - seqlen_tensor.narrow(0, 0, batch)).to(torch::kInt32);
 
-    // hpc-ops paged prefill. Reads K/V from the paged cache via block_table. Gated solely by the
-    // flash_attn_impl=hpc switch: only enable it for configs hpc actually supports — bf16 activations,
-    // non-fp8 KV cache, head_size=128, GQA group 4 or 8, block_size 32 or 64. Prefix cache not yet supported.
+    // hpc-ops paged prefill. Reads K/V from the paged cache via block_table. bf16 and fp8_e4m3
+    // (per-tensor K/V scale) KV caches are supported; head_size=128, GQA group 4 or 8,
+    // block_size 32 or 64. See ResolveUseHpcAttention for how this is selected.
     if (use_hpc_attention) {
-      if constexpr (KV_DTYPE != llm_kernels::utils::KVCacheType::kAuto) {
-        KLLM_THROW("hpc-ops paged prefill does not support FP8 KV cache.");
-      }
       torch::Tensor cu_q_i32 = seqlen_q_tensor.to(torch::kInt32);  // cumulative query offsets {batch+1}
-      llm_kernels::nvidia::HpcPagedPrefillAttention(
-          out, q_tmp_tensor.data_ptr(), k_cache_ptr, v_cache_ptr, block_table_ptr, kv_lens_i32.data_ptr<int32_t>(),
-          cu_q_i32.data_ptr<int32_t>(), batch, total_tokens, max_forwarding_tokens, num_heads, num_kv_heads, head_size,
-          block_size, static_cast<int>(kv_cache_block_num), max_blocks_per_seq,
-          /*ldq=*/(num_heads + num_kv_heads * 2) * head_size, stream);
+      if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E5M2) {
+        KLLM_THROW("hpc-ops attention supports an fp8_e4m3 KV cache, not fp8_e5m2.");
+      } else if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
+        auto [q_fp8, q_scale_2d] = QuantizeQToFp8PerTokenPerHead(q_tmp_tensor, rank);
+        // The fp8 prefill kernel wants the scale as [batch, num_heads, max_seq_q_pad] rather than
+        // the packed [total_tokens, num_heads] varlen layout, so scatter it.
+        //
+        // Done entirely on device: reading seqlen_q_tensor back to host to drive a per-sequence loop
+        // would put a stream sync plus `batch` small copy launches in every layer of every step.
+        const int max_seq_q_pad = (max_forwarding_tokens + 127) / 128 * 128;
+        torch::Tensor q_scale_3d = torch::zeros({batch, num_heads, max_seq_q_pad}, float32_options);
+        {
+          // Each token's (sequence, position-within-sequence) from the cumulative offsets:
+          // searchsorted(cu[1:], t, right=True) is the sequence t belongs to.
+          torch::Tensor token_ids = torch::arange(total_tokens, seqlen_q_tensor.options());
+          torch::Tensor token_batch = torch::searchsorted(seqlen_q_tensor.narrow(0, 1, batch), token_ids,
+                                                          /*out_int32=*/false, /*right=*/true);
+          torch::Tensor token_pos = token_ids - seqlen_q_tensor.index_select(0, token_batch);
+          // Flat destination of [b, h, pos] in the 3-D scale tensor, for every head at once.
+          torch::Tensor head_offsets =
+              torch::arange(num_heads, seqlen_q_tensor.options()).mul(max_seq_q_pad).unsqueeze(0);
+          torch::Tensor dst = (token_batch * (num_heads * max_seq_q_pad) + token_pos).unsqueeze(1) + head_offsets;
+          q_scale_3d.view({-1}).scatter_(0, dst.reshape({-1}), q_scale_2d.reshape({-1}));
+        }
+        // K/V dequant scales are per-tensor; the kernel reads them from device memory.
+        torch::Tensor k_scale_dev = torch::full({1}, k_scale, float32_options);
+        torch::Tensor v_scale_dev = torch::full({1}, v_scale, float32_options);
+        llm_kernels::nvidia::HpcPagedPrefillAttentionFp8(
+            out, q_fp8.data_ptr(), q_scale_3d.data_ptr<float>(), k_scale_dev.data_ptr<float>(),
+            v_scale_dev.data_ptr<float>(), k_cache_ptr, v_cache_ptr, block_table_ptr, kv_lens_i32.data_ptr<int32_t>(),
+            cu_q_i32.data_ptr<int32_t>(), batch, total_tokens, max_forwarding_tokens, max_seq_q_pad, num_heads,
+            num_kv_heads, head_size, block_size, static_cast<int>(kv_cache_block_num), max_blocks_per_seq,
+            /*ldq=*/num_heads * head_size, rank, stream);
+      } else {
+        llm_kernels::nvidia::HpcPagedPrefillAttention(
+            out, q_tmp_tensor.data_ptr(), k_cache_ptr, v_cache_ptr, block_table_ptr, kv_lens_i32.data_ptr<int32_t>(),
+            cu_q_i32.data_ptr<int32_t>(), batch, total_tokens, max_forwarding_tokens, num_heads, num_kv_heads,
+            head_size, block_size, static_cast<int>(kv_cache_block_num), max_blocks_per_seq,
+            /*ldq=*/(num_heads + num_kv_heads * 2) * head_size, rank, stream);
+      }
       return;
     }
 
@@ -679,19 +726,39 @@ void InvokePagedAttention(void* output_ptr, void* query_ptr, void** key_cache_pt
         block_size, batch, total_tokens, num_kv_heads, head_size, stride_size, k_scale, v_scale, stream));
   }
 
-  // hpc-ops paged decode. Selected solely by the flash_attn_impl=hpc switch. Only enable it for configs hpc
-  // supports — bf16, non-fp8 KV cache, head_size=128, GQA group 4 or 8, block_size 32/64, decode q_seq_len<=3.
-  // Assumes the flashattn KV layout, i.e. enable_blocked_multi_token_forwarding_kv or use_flashinfer_for_decode.
+  // hpc-ops paged decode. bf16 and fp8_e4m3 (per-tensor K/V scale) KV caches are supported;
+  // head_size=128, GQA group 4 or 8, block_size 32 or 64. Decode q_seq_len (1 + mtp_step_num) is at
+  // most 3 for bf16 and 4 for fp8_e4m3 — see ResolveUseHpcAttention, which holds both the explicit
+  // and the auto path to all of these. Assumes the flashattn KV layout, i.e.
+  // enable_blocked_multi_token_forwarding_kv or use_flashinfer_for_decode.
   if (use_hpc_attention) {
-    if constexpr (KV_DTYPE != llm_kernels::utils::KVCacheType::kAuto) {
-      KLLM_THROW("hpc-ops paged decode does not support FP8 KV cache.");
-    }
     const int q_seq_len = (batch > 0) ? total_tokens / batch : 1;
-    llm_kernels::nvidia::HpcPagedDecodeAttention(output_ptr, q_tensor_ptr, k_cache_ptr, v_cache_ptr, block_table_ptr,
-                                                 reinterpret_cast<const int*>(context_lens_ptr), batch, q_seq_len,
-                                                 num_heads, num_kv_heads, head_size, block_size, max_blocks_per_seq,
-                                                 static_cast<int>(kv_cache_block_num),
-                                                 (num_heads + num_kv_heads * 2) * head_size, stream);
+    if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E5M2) {
+      KLLM_THROW("hpc-ops attention supports an fp8_e4m3 KV cache, not fp8_e5m2.");
+    } else if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
+      // Q is a strided view into the fused QKV buffer; quantize it into a contiguous fp8 buffer.
+      const int qkv_stride = (num_heads + num_kv_heads * 2) * head_size;
+      torch::Tensor q_view =
+          torch::from_blob(query_ptr, {total_tokens, num_heads, head_size},
+                           {static_cast<int64_t>(qkv_stride), static_cast<int64_t>(head_size), 1}, options);
+      auto [q_fp8, q_scale] = QuantizeQToFp8PerTokenPerHead(q_view, rank);
+      // K/V dequant scales are per-tensor; the kernel reads them from device memory.
+      torch::Tensor k_scale_dev = torch::full({1}, k_scale, float32_options);
+      torch::Tensor v_scale_dev = torch::full({1}, v_scale, float32_options);
+      llm_kernels::nvidia::HpcPagedDecodeAttentionFp8(
+          output_ptr, q_fp8.data_ptr(), q_scale.data_ptr<float>(), k_scale_dev.data_ptr<float>(),
+          v_scale_dev.data_ptr<float>(), k_cache_ptr, v_cache_ptr, block_table_ptr,
+          reinterpret_cast<const int*>(context_lens_ptr), batch, q_seq_len, num_heads, num_kv_heads, head_size,
+          block_size, max_blocks_per_seq, static_cast<int>(kv_cache_block_num),
+          /*qscale_pad_stride=*/static_cast<int>(q_scale.stride(0)), /*ldq=*/num_heads * head_size,
+          is_first_layer_on_node, rank, stream);
+    } else {
+      llm_kernels::nvidia::HpcPagedDecodeAttention(output_ptr, q_tensor_ptr, k_cache_ptr, v_cache_ptr, block_table_ptr,
+                                                   reinterpret_cast<const int*>(context_lens_ptr), batch, q_seq_len,
+                                                   num_heads, num_kv_heads, head_size, block_size, max_blocks_per_seq,
+                                                   static_cast<int>(kv_cache_block_num),
+                                                   (num_heads + num_kv_heads * 2) * head_size, rank, stream);
+    }
     return;
   }
 
