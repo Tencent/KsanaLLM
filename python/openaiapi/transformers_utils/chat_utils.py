@@ -651,8 +651,9 @@ def _parse_chat_message_content(
             if ("tool_calls" in parsed_msg
                     and parsed_msg["tool_calls"] is not None):
                 result_msg["tool_calls"] = list(parsed_msg["tool_calls"])
-            if message.get("reasoning_content"):
-                result_msg["reasoning_content"] = cast(str, message["reasoning_content"])
+            reasoning_content = message.get("reasoning_content")
+            if reasoning_content:
+                result_msg["reasoning_content"] = reasoning_content
         elif role == "tool":
             parsed_msg = _ToolParser(message)
             if "tool_call_id" in parsed_msg:
