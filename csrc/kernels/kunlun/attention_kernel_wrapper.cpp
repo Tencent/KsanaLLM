@@ -13,7 +13,10 @@
 #include <infer_ops.h>       // infer_ops::reshape_and_cache
 #include <infer_ops_rope.h>  // infer_ops::rotary_embedding_neox
 
+#include <array>
+#include <mutex>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include "utils/logger.h"
@@ -21,6 +24,69 @@
 namespace xfa = baidu::xpu::xfa;
 
 namespace ksana_llm {
+
+namespace {
+
+// ── flash-attention maxptr scratch (reused, not malloc'd per call) ───────────
+//
+// flash_attention_context_vllm takes q/k maxptr buffers that xdnn::findmax fills with the per-tensor
+// absmax used to rescale fp16/xbf16 attention. They are tiny — ctx->max_ptr_size() floats, at most a
+// few dozen bytes — and identical on every call, so they are allocated once per (Context, slot) and
+// reused instead of being xpu_malloc'd and xpu_free'd twice per attention layer.
+//
+// Why reuse is safe: findmax writes the buffer and the attention kernel reads it, and the two are
+// enqueued on ctx->xpu_stream in that order. A stream is FIFO, so call N's attention has finished
+// reading before call N+1's findmax writes. (This is the same reasoning that was wrongly used to
+// justify removing the fusion-GEMM xpu_wait — but there the producer and consumer were not both on
+// one stream. Here they are.)
+//
+// The buffer is zeroed once at allocation, so any entry findmax leaves unwritten reads back as 0
+// rather than as uninitialised memory.
+//
+// Not thread-safe across host threads sharing one Context; the Kunlun backend drives a given context
+// from a single host thread (measured: the xdnn context sees exactly one).
+constexpr size_t kAttnMaxPtrSlots = 2;  // 0 = q, 1 = k
+
+float* AcquireAttnMaxPtr(xdnn::Context* ctx, size_t slot) {
+  const size_t bytes = static_cast<size_t>(ctx->max_ptr_size()) * sizeof(float);
+  if (bytes == 0 || slot >= kAttnMaxPtrSlots) return nullptr;
+
+  struct Slot {
+    void* buffer = nullptr;
+    size_t bytes = 0;
+  };
+  static std::mutex mutex;
+  static std::unordered_map<xdnn::Context*, std::array<Slot, kAttnMaxPtrSlots>> cache;
+
+  std::lock_guard<std::mutex> guard(mutex);
+  Slot& entry = cache[ctx][slot];
+  if (entry.buffer != nullptr && entry.bytes >= bytes) {
+    return reinterpret_cast<float*>(entry.buffer);
+  }
+
+  // Allocate, or reallocate if the required size grew.
+  if (entry.buffer != nullptr) {
+    xpu_free(entry.buffer);
+    entry.buffer = nullptr;
+    entry.bytes = 0;
+  }
+  void* buffer = nullptr;
+  if (xpu_malloc(&buffer, bytes) != 0 || buffer == nullptr) {
+    KLLM_LOG_ERROR << "Kunlun attention: failed to allocate the reusable maxptr buffer (" << bytes << " bytes)";
+    return nullptr;
+  }
+  std::vector<char> zeros(bytes, 0);
+  if (xpu_memcpy(buffer, zeros.data(), bytes, XPU_HOST_TO_DEVICE) != 0) {
+    KLLM_LOG_ERROR << "Kunlun attention: failed to zero the reusable maxptr buffer";
+    xpu_free(buffer);
+    return nullptr;
+  }
+  entry.buffer = buffer;
+  entry.bytes = bytes;
+  return reinterpret_cast<float*>(buffer);
+}
+
+}  // namespace
 
 // ── RoPE ─────────────────────────────────────────────────────────────────────
 
@@ -100,18 +166,13 @@ int XpuFlashAttentionContext(xdnn::Context* ctx, const T* q, const T* k, const T
   int64_t vo_head_dim = head_dim;
 
   // Compute q_maxptr via xdnn::findmax (matches xsglang klx_attention_extend.cc reference).
-  float* q_maxptr_dev = nullptr;
-  void* q_max_buffer = nullptr;
+  // The buffer is reused per (Context, slot) — see AcquireAttnMaxPtr.
+  float* q_maxptr_dev = AcquireAttnMaxPtr(ctx, /*slot=*/0);
   int64_t total_tokens_q = (qlod != nullptr && qlod_len >= 2) ? qlod[qlod_len - 1] : (batch_num * max_seq_q);
   int64_t q_total_elems = total_tokens_q * head_num * head_dim;
-  size_t maxptr_bytes = static_cast<size_t>(ctx->max_ptr_size()) * sizeof(float);
-  if (xpu_malloc(&q_max_buffer, maxptr_bytes) == 0 && q_max_buffer != nullptr) {
-    q_maxptr_dev = reinterpret_cast<float*>(q_max_buffer);
-    if (xdnn::findmax<xfa_t>(ctx, reinterpret_cast<const xfa_t*>(q), q_maxptr_dev, q_total_elems) != 0) {
-      xpu_free(q_max_buffer);
-      q_max_buffer = nullptr;
-      q_maxptr_dev = nullptr;
-    }
+  if (q_maxptr_dev != nullptr &&
+      xdnn::findmax<xfa_t>(ctx, reinterpret_cast<const xfa_t*>(q), q_maxptr_dev, q_total_elems) != 0) {
+    q_maxptr_dev = nullptr;  // fall back to the no-maxptr path
   }
 
   // Template args: <T_Q, T_KV, T_KV_C, T_BIAS, T_O, T_GEMM0, T_GEMM1, T_EW, TID, quant_mode>
@@ -130,7 +191,6 @@ int XpuFlashAttentionContext(xdnn::Context* ctx, const T* q, const T* k, const T
       block_table, softmax_scale, /*swa_left_size=*/-1, /*swa_right_size=*/-1,
       /*softmax_lse=*/nullptr, /*unpadded_lse=*/false, /*attn_sink=*/nullptr);
 
-  if (q_max_buffer != nullptr) xpu_free(q_max_buffer);
   return ret;
 }
 
@@ -159,18 +219,12 @@ int XpuFlashAttentionContext<bfloat16, bfloat16, int32_t>(
   std::vector<int64_t> alibi_slopes_shape = {};
   int64_t vo_head_dim = head_dim;
 
-  float* q_maxptr_dev = nullptr;
-  void* q_max_buffer = nullptr;
+  // Reused per (Context, slot) — see AcquireAttnMaxPtr.
+  float* q_maxptr_dev = AcquireAttnMaxPtr(ctx, /*slot=*/0);
   int64_t total_tokens_q = (qlod != nullptr && qlod_len >= 2) ? qlod[qlod_len - 1] : (batch_num * max_seq_q);
   int64_t q_total_elems = total_tokens_q * head_num * head_dim;
-  size_t maxptr_bytes = static_cast<size_t>(ctx->max_ptr_size()) * sizeof(float);
-  if (xpu_malloc(&q_max_buffer, maxptr_bytes) == 0 && q_max_buffer != nullptr) {
-    q_maxptr_dev = reinterpret_cast<float*>(q_max_buffer);
-    if (xdnn::findmax<xdnn_bf16>(ctx, xcast(q), q_maxptr_dev, q_total_elems) != 0) {
-      xpu_free(q_max_buffer);
-      q_max_buffer = nullptr;
-      q_maxptr_dev = nullptr;
-    }
+  if (q_maxptr_dev != nullptr && xdnn::findmax<xdnn_bf16>(ctx, xcast(q), q_maxptr_dev, q_total_elems) != 0) {
+    q_maxptr_dev = nullptr;  // fall back to the no-maxptr path
   }
 
   int ret = xfa::flash_attention_context_vllm<xdnn_bf16, xdnn_bf16, xdnn_bf16, float, xdnn_bf16, float, float, float,
@@ -186,7 +240,6 @@ int XpuFlashAttentionContext<bfloat16, bfloat16, int32_t>(
       /*softmax_lse=*/nullptr, /*unpadded_lse=*/false, /*attn_sink=*/nullptr);
 
   (void)max_seq_cache;
-  if (q_max_buffer != nullptr) xpu_free(q_max_buffer);
   return ret;
 }
 
@@ -513,31 +566,24 @@ int XpuFlashMlaAttention(xdnn::Context* ctx, const T* q, const T* k, const T* v,
   // klx_attention_extend.cc, which gates on T_EW ∈ {float16, xbfloat16}). xbfloat16 shares
   // float16's 2-byte layout and has no xdnn::findmax instance, so both dispatch through
   // xdnn::findmax<xdnn_fp16>. bfloat16 uses a full fp32 accumulator path and needs no maxptr.
+  // Both buffers are reused per (Context, slot) — see AcquireAttnMaxPtr. Slot 0 is q, 1 is k, so
+  // the two never share a buffer.
   float* q_maxptr_dev = nullptr;
-  void* q_max_buffer = nullptr;
   float* k_maxptr_dev = nullptr;
-  void* k_max_buffer = nullptr;
   if constexpr (std::is_same<T, float16>::value || std::is_same<T, xbfloat16_t>::value) {
     int64_t total_tokens_q = (qlod != nullptr && qlod_len >= 2) ? qlod[qlod_len - 1] : (batch_num * max_seq_q);
     int64_t q_total_elems = total_tokens_q * head_num * qk_head_dim;
     int64_t total_tokens_kv = (kvlod != nullptr && kvlod_len >= 2) ? kvlod[kvlod_len - 1] : (batch_num * max_seq_kv);
     int64_t k_total_elems = total_tokens_kv * kv_head_num * qk_head_dim;
-    size_t maxptr_bytes = static_cast<size_t>(ctx->max_ptr_size()) * sizeof(float);
-    if (xpu_malloc(&q_max_buffer, maxptr_bytes) == 0 && q_max_buffer != nullptr) {
-      q_maxptr_dev = reinterpret_cast<float*>(q_max_buffer);
-      if (xdnn::findmax<xdnn_fp16>(ctx, reinterpret_cast<const xdnn_fp16*>(q), q_maxptr_dev, q_total_elems) != 0) {
-        xpu_free(q_max_buffer);
-        q_max_buffer = nullptr;
-        q_maxptr_dev = nullptr;
-      }
+    q_maxptr_dev = AcquireAttnMaxPtr(ctx, /*slot=*/0);
+    if (q_maxptr_dev != nullptr &&
+        xdnn::findmax<xdnn_fp16>(ctx, reinterpret_cast<const xdnn_fp16*>(q), q_maxptr_dev, q_total_elems) != 0) {
+      q_maxptr_dev = nullptr;  // fall back to the no-maxptr path
     }
-    if (xpu_malloc(&k_max_buffer, maxptr_bytes) == 0 && k_max_buffer != nullptr) {
-      k_maxptr_dev = reinterpret_cast<float*>(k_max_buffer);
-      if (xdnn::findmax<xdnn_fp16>(ctx, reinterpret_cast<const xdnn_fp16*>(k), k_maxptr_dev, k_total_elems) != 0) {
-        xpu_free(k_max_buffer);
-        k_max_buffer = nullptr;
-        k_maxptr_dev = nullptr;
-      }
+    k_maxptr_dev = AcquireAttnMaxPtr(ctx, /*slot=*/1);
+    if (k_maxptr_dev != nullptr &&
+        xdnn::findmax<xdnn_fp16>(ctx, reinterpret_cast<const xdnn_fp16*>(k), k_maxptr_dev, k_total_elems) != 0) {
+      k_maxptr_dev = nullptr;  // fall back to the no-maxptr path
     }
   }
 
@@ -558,8 +604,6 @@ int XpuFlashMlaAttention(xdnn::Context* ctx, const T* q, const T* k, const T* v,
       /*swa_left_size=*/-1, /*swa_right_size=*/-1,
       /*softmax_lse=*/nullptr, /*unpadded_lse=*/false, /*attn_sink=*/nullptr);
 
-  if (q_max_buffer != nullptr) xpu_free(q_max_buffer);
-  if (k_max_buffer != nullptr) xpu_free(k_max_buffer);
   return ret;
 }
 
@@ -719,31 +763,24 @@ int XpuFlashMlaAttentionWithLse(xdnn::Context* ctx, const T* q, const T* k, cons
   // klx_attention_extend.cc, which gates on T_EW ∈ {float16, xbfloat16}). xbfloat16 shares
   // float16's 2-byte layout and has no xdnn::findmax instance, so both dispatch through
   // xdnn::findmax<xdnn_fp16>. bfloat16 uses a full fp32 accumulator path and needs no maxptr.
+  // Both buffers are reused per (Context, slot) — see AcquireAttnMaxPtr. Slot 0 is q, 1 is k, so
+  // the two never share a buffer.
   float* q_maxptr_dev = nullptr;
-  void* q_max_buffer = nullptr;
   float* k_maxptr_dev = nullptr;
-  void* k_max_buffer = nullptr;
   if constexpr (std::is_same<T, float16>::value || std::is_same<T, xbfloat16_t>::value) {
     int64_t total_tokens_q = (qlod != nullptr && qlod_len >= 2) ? qlod[qlod_len - 1] : (batch_num * max_seq_q);
     int64_t q_total_elems = total_tokens_q * head_num * qk_head_dim;
     int64_t total_tokens_kv = (kvlod != nullptr && kvlod_len >= 2) ? kvlod[kvlod_len - 1] : (batch_num * max_seq_kv);
     int64_t k_total_elems = total_tokens_kv * kv_head_num * qk_head_dim;
-    size_t maxptr_bytes = static_cast<size_t>(ctx->max_ptr_size()) * sizeof(float);
-    if (xpu_malloc(&q_max_buffer, maxptr_bytes) == 0 && q_max_buffer != nullptr) {
-      q_maxptr_dev = reinterpret_cast<float*>(q_max_buffer);
-      if (xdnn::findmax<xdnn_fp16>(ctx, reinterpret_cast<const xdnn_fp16*>(q), q_maxptr_dev, q_total_elems) != 0) {
-        xpu_free(q_max_buffer);
-        q_max_buffer = nullptr;
-        q_maxptr_dev = nullptr;
-      }
+    q_maxptr_dev = AcquireAttnMaxPtr(ctx, /*slot=*/0);
+    if (q_maxptr_dev != nullptr &&
+        xdnn::findmax<xdnn_fp16>(ctx, reinterpret_cast<const xdnn_fp16*>(q), q_maxptr_dev, q_total_elems) != 0) {
+      q_maxptr_dev = nullptr;  // fall back to the no-maxptr path
     }
-    if (xpu_malloc(&k_max_buffer, maxptr_bytes) == 0 && k_max_buffer != nullptr) {
-      k_maxptr_dev = reinterpret_cast<float*>(k_max_buffer);
-      if (xdnn::findmax<xdnn_fp16>(ctx, reinterpret_cast<const xdnn_fp16*>(k), k_maxptr_dev, k_total_elems) != 0) {
-        xpu_free(k_max_buffer);
-        k_max_buffer = nullptr;
-        k_maxptr_dev = nullptr;
-      }
+    k_maxptr_dev = AcquireAttnMaxPtr(ctx, /*slot=*/1);
+    if (k_maxptr_dev != nullptr &&
+        xdnn::findmax<xdnn_fp16>(ctx, reinterpret_cast<const xdnn_fp16*>(k), k_maxptr_dev, k_total_elems) != 0) {
+      k_maxptr_dev = nullptr;  // fall back to the no-maxptr path
     }
   }
 
@@ -764,8 +801,6 @@ int XpuFlashMlaAttentionWithLse(xdnn::Context* ctx, const T* q, const T* k, cons
       /*swa_left_size=*/-1, /*swa_right_size=*/-1,
       /*softmax_lse=*/softmax_lse, /*unpadded_lse=*/unpadded_lse, /*attn_sink=*/nullptr);
 
-  if (q_max_buffer != nullptr) xpu_free(q_max_buffer);
-  if (k_max_buffer != nullptr) xpu_free(k_max_buffer);
   return ret;
 }
 

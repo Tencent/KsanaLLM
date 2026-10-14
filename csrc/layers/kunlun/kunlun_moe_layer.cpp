@@ -8,10 +8,23 @@
 
 #include "device/kunlun/kunlun_device_context_impl.h"
 #include "kernels/kunlun/moe_kernel_wrapper.h"
+#include "kernels/kunlun/quant_gemm_wrapper.h"
 #include "utils/logger.h"
+#include "utils/utils.h"
 
 namespace ksana_llm {
 
+// MoE expert FCs go through the current MoeDescV5 + MoeEpilogueV2 entry (XpuMoeFcFusionV5 /
+// XpuMoeFcFusionInt8), and for non-gated GELU experts the activation is folded into the FC1 epilogue, so
+// no separate GELU kernel runs. Mirrors xsglang's klx_fused_experts.cc (`fuse_fc_activation = !is_gated`,
+// `Activation_t::GELU`) — the only xsglang MoE path that covers non-gated GELU at all (klx_fused_moe.cc
+// is gated-only).
+//
+// Gated SwiGLU deliberately keeps its separate activation kernel: the fused SWISH_GLU epilogue is not
+// usable on bf16 (xsglang marks it broken — klx_fused_experts.cc kFusedSwigluBroken), so only the
+// non-gated case folds.
+//
+// FC2 (down projection) never folds an activation, so it keeps the legacy XpuMoeFcFusion entry.
 Status KunlunMoeLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                             std::shared_ptr<Context> context, int rank) {
   context_ = context;
@@ -48,6 +61,10 @@ Status KunlunMoeLayer::Init(const std::vector<std::any>& parameters, const Runti
 
   // Determine if expert weights are W4A8 quantized (INT4 packed in pairs, aligned with CUDA dispatch)
   is_w4a8_quantized_ = (int_weight_dtype == DataType::TYPE_INT4x2);
+
+  // INT8 (W8A8) experts, yaml setting.global.enable_moe_int8. Cached here because GetWorkspaceSize
+  // (called right after Init) and ForwardT both need it, and ForwardT has no runtime_config handle.
+  enable_moe_int8_ = runtime_config.enable_moe_int8;
 
   // Expert activation type. Mirrors nvidia/moe_layer.cpp — the framework carries the activation as a
   // string on params_, and each backend maps it to its ActivationType enum. Like the NVIDIA MoE, the
@@ -139,8 +156,17 @@ size_t KunlunMoeLayer::GetWorkspaceSize() {
   size_t expert_m_size = E_total * sizeof(int);
   size_t lod_size = (E + 1) * sizeof(int);
 
+  // INT8 (W8A8) experts only (setting.global.enable_moe_int8): quantized activations and their
+  // per-token scales. Sized for the worst case m = max_token_num_, and zero when the path is off so
+  // the workspace is unchanged for every other configuration.
+  //   sorted_int8: m*K*H int8   act_int8: m*K*I int8   act_scale1/2: m*K float each
+  size_t int8_size = 0;
+  if (enable_moe_int8_) {
+    int8_size = m * K * H + m * K * I + 2 * m * K * sizeof(float);
+  }
+
   workspace_size_ = buffer1_size + buffer2_size + topk_scores_size + topk_indices_size + block_stat_size +
-                    moe_index_size + expert_m_size + lod_size;
+                    moe_index_size + expert_m_size + lod_size + int8_size;
 
   // Align to 256 bytes
   workspace_size_ = (workspace_size_ + 255) & ~255;
@@ -253,16 +279,15 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   // Activation type and gated-ness, validated and cached in Init (params_ never changes after Init).
   const ActivationType act_type = act_type_;
   const bool is_gated = is_gated_;
+  // gpt_moe only (the sole non-gated GELU MoE): the ep==1 MoE epilogue consumes the float routing scores
+  // directly, with no float->T cast, via XpuMoeFfnPostFusionFloatScore (moe_ffn_post_fusion's score dtype
+  // is a separate template parameter, so this needs no change to the TopK or the score buffer). Read
+  // only by the ep==1 post-fusion call below — the ep>1 and W4A8 paths keep the shared cast-based
+  // wrapper, so no other model's numerics change.
+  const bool no_cast_post_fusion = (act_type == ActivationType::Gelu);
   // Expert FC1 output width: gated SwiGLU emits a fused gate|up projection (2*I), non-gated GELU emits
   // a single up-projection (I). Computed once here and reused by both the ep==1 and ep>1 FC1 calls.
   const int64_t fc1_out_dim = is_gated ? 2 * I : I;
-  // xpuctx (xpukernel context) is used by the non-gated GELU activation step below (XpuGatedGelu with
-  // gated_weight=nullptr). It runs on the xpukernel context rather than the xdnn context used by the
-  // FC/SwiGLU wrappers; both are process-level singletons bound to the same primary compute stream, so
-  // their ops stay ordered. GetXpuKernelContext is cheap, so fetch it unconditionally for readability.
-  namespace xpukernel = xpytorch::xpu::api;
-  xpukernel::Context* xpuctx = static_cast<xpukernel::Context*>(
-      context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
 
   // Workspace layout (carve out from workspace_buffer_)
   char* ws_base = workspace_buffer_->GetPtr<char>();
@@ -293,6 +318,18 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   offset += expert_m_bytes;
   int* lod = reinterpret_cast<int*>(ws_base + offset);
   offset += lod_bytes;
+
+  // INT8 (W8A8) expert scratch — reserved by GetWorkspaceSize only when enable_moe_int8_, and only
+  // dereferenced by the int8 branch below (which is itself gated on it). The pointers
+  // are carved out unconditionally, like every other region above.
+  int8_t* sorted_int8 = reinterpret_cast<int8_t*>(ws_base + offset);
+  offset += m * K * H;
+  int8_t* act_int8 = reinterpret_cast<int8_t*>(ws_base + offset);
+  offset += m * K * I;
+  float* act_scale1 = reinterpret_cast<float*>(ws_base + offset);
+  offset += m * K * sizeof(float);
+  float* act_scale2 = reinterpret_cast<float*>(ws_base + offset);
+  offset += m * K * sizeof(float);
 
   // Assign buffer roles
   T* sorted_hidden = buffer2;
@@ -334,7 +371,70 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
 
   // ═══ Step 2~6: Expert computation (pre-sort → FC1 → act → FC2 → post-fusion) ═══
   // Each branch calls its own EP-aware pre-sort variant.
-  if (is_w4a8_quantized_) {
+  //
+  // INT8 (W8A8) experts: setting.global.enable_moe_int8, with the weights converted at load time by
+  // GptMoeWeightLoader. Detected from the weights themselves (TYPE_INT8) in addition to the switch, so
+  // a model whose loader left its experts in fp16/bf16 can never be fed to an int8 GEMM even if the
+  // switch is set globally. `!is_w4a8_quantized_` keeps W4A8 (INT4 packed into INT8 storage, which
+  // also tags its weights TYPE_INT8) on its own path.
+  const bool int8_experts = enable_moe_int8_ && !is_w4a8_quantized_ &&
+                            input_tensors[2].dtype == DataType::TYPE_INT8 &&
+                            input_tensors[3].dtype == DataType::TYPE_INT8;
+  if (int8_experts) {
+    // ─── INT8 (W8A8) expert path ───
+    // Scoped to ep_size=1 non-gated GELU, i.e. exactly gpt_moe: that is the only configuration whose
+    // loader quantizes the experts (GptMoeWeightLoader), and the only Kunlun MoE model with non-gated
+    // GELU experts. Fail loudly rather than silently misreading the int8 weights anywhere else.
+    if (ep_size_ != 1 || is_gated) {
+      return Status(RET_RUNTIME_FAILED,
+                    "KunlunMoeLayer: INT8 experts are only supported for ep_size=1 non-gated GELU (gpt_moe)");
+    }
+    if constexpr (std::is_same_v<T, float>) {
+      return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: INT8 MoE not supported for fp32 dtype");
+    } else {
+      KLLM_CHECK_WITH_INFO(input_tensors[2].weight_scales != nullptr,
+                           "INT8 MoE: up_gate_proj weight must have weight_scales bound");
+      KLLM_CHECK_WITH_INFO(input_tensors[3].weight_scales != nullptr,
+                           "INT8 MoE: down_proj weight must have weight_scales bound");
+      const int8_t* w1_int8 = static_cast<const int8_t*>(w1_ptr);
+      const int8_t* w2_int8 = static_cast<const int8_t*>(w2_ptr);
+      const float* w1_int8_scale = input_tensors[2].weight_scales->GetPtr<float>();
+      const float* w2_int8_scale = input_tensors[3].weight_scales->GetPtr<float>();
+
+      // Step 2: Pre-sort — identical layout to the bf16 ep==1 path (sorted_hidden == buffer2).
+      ret = XpuMoeFfnPreSorted<T, int>(ctx, hidden_states, topk_indices, block_stat, sorted_hidden, moe_index, expert_m,
+                                       lod, m, H, E, K, ncluster);
+      if (ret != 0)
+        return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: INT8 FfnPreSorted failed (ret={})", ret));
+
+      // Step 3a: per-token INT8 quantization of the gathered activations (FC1 input).
+      ret = XpuPerTokenQuantInt8<T>(ctx, sorted_hidden, sorted_int8, act_scale1, m * K, H);
+      if (ret != 0)
+        return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: INT8 FC1-input quant failed (ret={})", ret));
+
+      // Step 3b: Expert FC1 (non-gated GELU → single up-projection, output width I), with the GELU folded
+      // into the epilogue: FC1 writes the activated result straight into fc1_out, so there is no separate
+      // GELU kernel and no Step 4. The int8 input is a dedicated scratch buffer, so the FC1 output buffer
+      // never aliases it and the fused form is safe.
+      ret = XpuMoeFcFusionInt8<T, int>(ctx, sorted_int8, w1_int8, fc1_out, act_scale1, w1_int8_scale, m, K, m * K, I, H,
+                                       E, moe_index, lod, /*apply_gelu=*/true);
+      if (ret != 0) return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: INT8 FC1 failed (ret={})", ret));
+
+      // Step 5a: per-token INT8 quantization of the GELU output (FC2 input).
+      ret = XpuPerTokenQuantInt8<T>(ctx, fc1_out, act_int8, act_scale2, m * K, I);
+      if (ret != 0)
+        return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: INT8 FC2-input quant failed (ret={})", ret));
+
+      // Step 5b: Expert FC2 (down projection, output width H). Never folds an activation.
+      ret = XpuMoeFcFusionInt8<T, int>(ctx, act_int8, w2_int8, fc2_out, act_scale2, w2_int8_scale, m, K, m * K, H, I,
+                                       E, moe_index, lod, /*apply_gelu=*/false);
+      if (ret != 0) return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: INT8 FC2 failed (ret={})", ret));
+
+      // Step 6: Post-fusion — gpt_moe consumes the float routing scores directly (no cast).
+      ret = XpuMoeFfnPostFusionFloatScore<T, int>(ctx, fc2_out, moe_index, topk_scores, output, m, H, K);
+      if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: INT8 PostFusion failed");
+    }  // end if constexpr (!float)
+  } else if (is_w4a8_quantized_) {
     // ─── W4A8 INT4 quantized expert path (aligned with klx_ep_moe.cc) ───
     // (W4A8 + non-gated GELU is rejected in Init)
     if constexpr (std::is_same_v<T, float>) {
@@ -400,27 +500,41 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
       if (ret != 0)
         return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: BF16 FfnPreSorted failed (ret={})", ret));
 
-      // Step 3: Expert FC1 (swiglu: fused gate|up → 2*I; gelu: single up-proj → I)
-      ret = XpuMoeFcFusion<T, int>(ctx, sorted_hidden, w1, fc1_out, m, K, m * K, fc1_out_dim, H, E, moe_index, lod);
+      // Step 3: Expert FC1 via the V5 entry (swiglu: fused gate|up → 2*I; gelu: single up-proj → I).
+      // Non-gated GELU is folded into the epilogue, so FC1 writes the activated result straight into
+      // fc1_out and Step 4 is skipped; gated SwiGLU keeps a LINEAR epilogue and runs Step 4.
+      //
+      // Buffer roles (see the workspace layout above): sorted_hidden == act_out == buffer2, while
+      // fc1_out == fc2_out == buffer1. A fused FC1 must NOT write back into the buffer it reads from,
+      // so when fusing we reverse FC2's direction instead: FC1 buffer2→buffer1 (activated),
+      // FC2 buffer1→buffer2, post-fusion reads buffer2. Without fusion the roles are as before
+      // (FC1 buffer2→buffer1, activation buffer1→buffer2, FC2 buffer2→buffer1).
+      const bool fuse_gelu = (act_type == ActivationType::Gelu);
+      T* fc2_src = fuse_gelu ? fc1_out : act_out;
+      T* fc2_dst = fuse_gelu ? act_out : fc2_out;
+      ret = XpuMoeFcFusionV5<T, int>(ctx, sorted_hidden, w1, fc1_out, m, K, m * K, fc1_out_dim, H, E, moe_index, lod,
+                                     fuse_gelu);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: BF16 FC1 failed");
 
-      // Step 4: activation
-      if (act_type == ActivationType::Gelu) {
-        // Non-gated GELU: fc1_out [m*K, I] → act_out [m*K, I]
-        ret = XpuGatedGelu<T>(xpuctx, fc1_out, /*gated_weight=*/nullptr, act_out, m * K, I);
-        if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: GELU failed");
-      } else {
+      // Step 4: activation. Only reachable for gated SwiGLU: fuse_gelu is exactly the non-gated case, and
+      // a non-gated expert's GELU was folded into the FC1 epilogue above.
+      if (!fuse_gelu) {
         // Gated SwiGLU: fc1_out [m*K, 2*I] → act_out [m*K, I]
         ret = XpuSwiglu<T>(ctx, fc1_out, act_out, m * K, I);
         if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: SwiGLU failed");
       }
 
       // Step 5: Expert FC2 (down projection, tokens=m, topk=K 固定)
-      ret = XpuMoeFcFusion<T, int>(ctx, act_out, w2, fc2_out, m, K, m * K, H, I, E, moe_index, lod);
+      ret = XpuMoeFcFusion<T, int>(ctx, fc2_src, w2, fc2_dst, m, K, m * K, H, I, E, moe_index, lod);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: BF16 FC2 failed");
 
-      // Step 6: Post-fusion (klx_fused_moe版本，处理float score)
-      ret = XpuMoeFfnPostFusionF32Score<T, int>(ctx, fc2_out, moe_index, topk_scores, output, m, H, K);
+      // Step 6: Post-fusion. gpt_moe consumes the float scores directly (no float->T cast, no scratch);
+      // every other model keeps the shared cast-based wrapper (klx_fused_moe版本，处理float score).
+      if (no_cast_post_fusion) {
+        ret = XpuMoeFfnPostFusionFloatScore<T, int>(ctx, fc2_dst, moe_index, topk_scores, output, m, H, K);
+      } else {
+        ret = XpuMoeFfnPostFusionF32Score<T, int>(ctx, fc2_dst, moe_index, topk_scores, output, m, H, K);
+      }
       if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: BF16 PostFusion failed");
 
     } else {
@@ -437,27 +551,28 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
       const int64_t bf16_fc_tokens = m * K;
       const int64_t bf16_fc_topk = 1;
 
-      // Step 3: Expert FC1 (swiglu: 2*I; gelu: I)
-      ret = XpuMoeFcFusion<T, int>(ctx, sorted_hidden, w1, fc1_out, bf16_fc_tokens, bf16_fc_topk, m * K, fc1_out_dim, H,
-                                   E, moe_index, lod);
+      // Step 3: Expert FC1 via the V5 entry (swiglu: 2*I; gelu: I). Same fused-GELU / buffer-role swap
+      // as the ep==1 path above.
+      const bool fuse_gelu = (act_type == ActivationType::Gelu);
+      T* fc2_src = fuse_gelu ? fc1_out : act_out;
+      T* fc2_dst = fuse_gelu ? act_out : fc2_out;
+      ret = XpuMoeFcFusionV5<T, int>(ctx, sorted_hidden, w1, fc1_out, bf16_fc_tokens, bf16_fc_topk, m * K, fc1_out_dim,
+                                     H, E, moe_index, lod, fuse_gelu);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: BF16 FC1 failed");
 
-      // Step 4: activation
-      if (act_type == ActivationType::Gelu) {
-        ret = XpuGatedGelu<T>(xpuctx, fc1_out, /*gated_weight=*/nullptr, act_out, m * K, I);
-        if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: GELU failed");
-      } else {
+      // Step 4: activation. Only reachable for gated SwiGLU (see the ep==1 path).
+      if (!fuse_gelu) {
         ret = XpuSwiglu<T>(ctx, fc1_out, act_out, m * K, I);
         if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: SwiGLU failed");
       }
 
       // Step 5: Expert FC2 (down projection, EP参数)
-      ret = XpuMoeFcFusion<T, int>(ctx, act_out, w2, fc2_out, bf16_fc_tokens, bf16_fc_topk, m * K, H, I, E, moe_index,
+      ret = XpuMoeFcFusion<T, int>(ctx, fc2_src, w2, fc2_dst, bf16_fc_tokens, bf16_fc_topk, m * K, H, I, E, moe_index,
                                    lod);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: BF16 FC2 failed");
 
       // Step 6: EP post-fusion (weighted scatter-add)
-      ret = XpuMoeEpFfnPostFusion<T, int>(ctx, fc2_out, moe_index, topk_scores, output, m, H, K);
+      ret = XpuMoeEpFfnPostFusion<T, int>(ctx, fc2_dst, moe_index, topk_scores, output, m, H, K);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: BF16 PostFusion failed");
     }
   }

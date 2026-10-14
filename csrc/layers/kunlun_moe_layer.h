@@ -55,6 +55,10 @@ class KunlunMoeLayer : public BaseMoeLayer {
   // Quantization control
   bool use_e_score_correction_bias_ = false;
   bool is_w4a8_quantized_ = false;  // Expert weights are INT4x2 (int4 packed in pairs)
+  // INT8 (W8A8) experts, cached from RuntimeConfig::enable_moe_int8 at Init (yaml
+  // setting.global.enable_moe_int8). Read by GetWorkspaceSize and ForwardT; the actual int8 weights
+  // are produced by GptMoeWeightLoader under the same switch.
+  bool enable_moe_int8_ = false;
 
   // Expert parallelism
   size_t ep_size_ = 1;

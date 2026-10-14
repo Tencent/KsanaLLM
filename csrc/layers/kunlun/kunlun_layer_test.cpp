@@ -29,6 +29,7 @@
 #include "device/kunlun/kunlun_device_context_impl.h"
 #include "kernels/argmax.h"
 #include "kernels/kunlun/basic_kernel_wrapper.h"
+#include "kernels/kunlun/quant_gemm_wrapper.h"
 #include "layers/activation_layer.h"
 #include "layers/add_layer.h"
 #include "layers/add_norm_layer.h"
@@ -206,9 +207,11 @@ class KunlunMoeLayerUnderTest : public KunlunMoeLayer {
   // ep_size/ep_rank default to the single-node (ep=1) case; pass ep_size>1 to drive the
   // expert-parallel kernel chain (XpuMoeEpFfnPreSorted/PostFusion). expert_num_per_node_ is the
   // LOCAL weight batch, so the routing dim (gating width) is expert_num_per_node_ * ep_size.
+  // enable_moe_int8 selects the INT8 (W8A8) expert branch; the caller must then pass int8 expert
+  // weights with weight_scales bound, exactly as GptMoeWeightLoader produces them.
   void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype, size_t max_token_num, size_t expert_num_per_node,
                     size_t hidden_size, size_t inter_size, size_t topk, ActivationType act_type, bool norm_topk_prob,
-                    size_t ep_size = 1, size_t ep_rank = 0) {
+                    size_t ep_size = 1, size_t ep_rank = 0, bool enable_moe_int8 = false) {
     context_ = ctx;
     rank_ = 0;
     inter_data_type_ = dtype;
@@ -230,6 +233,7 @@ class KunlunMoeLayerUnderTest : public KunlunMoeLayer {
     ep_size_ = ep_size;
     ep_rank_ = ep_rank;
     expert_num_total_ = expert_num_per_node_ * ep_size_;
+    enable_moe_int8_ = enable_moe_int8;
   }
 };
 
@@ -1576,6 +1580,138 @@ void RunMoeEpFunctionalScenario(const std::shared_ptr<Context>& context, DataTyp
   EXPECT_GT(nonzero_count, 0);
 }
 
+// INT8 (W8A8) expert driver — the KunlunMoeLayer::ForwardT INT8 branch, which the non-quantized
+// drivers above never reach. Two conditions switch it on: RuntimeConfig::enable_moe_int8 (here
+// enable_moe_int8_ via SetupForTest) and int8 expert weights with weight_scales bound. The weights are
+// quantized exactly the way GptMoeWeightLoader does it at load time — per-output-channel scales over
+// the flattened [E*n, k] view of the merged expert tensor — so this covers the loader's contract too.
+// Only ep=1 non-gated GELU is supported on that path, so gated is fixed to false.
+void RunMoeInt8NumericalScenario(const std::shared_ptr<Context>& context, DataType dtype,
+                                 float rel_tol, uint32_t seed) {
+  constexpr int64_t kM = 8;
+  constexpr int64_t kH = 64;
+  constexpr int64_t kI = 128;
+  constexpr int64_t kE = 4;
+  constexpr int64_t kK = 2;
+  constexpr bool gated = false;
+
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+  std::vector<float> h_hidden(kM * kH);
+  for (auto& v : h_hidden) v = dist(rng);
+  std::vector<float> h_gating = MakeSeparatedGating(rng, kM, kE);
+  std::vector<float> h_w1(kE * kI * kH);  // non-gated: FC1 is a single [I, H] up-projection
+  for (auto& v : h_w1) v = dist(rng);
+  std::vector<float> h_w2(kE * kH * kI);
+  for (auto& v : h_w2) v = dist(rng);
+
+  // The reference stays the fp32 chain over the ORIGINAL weights; the tolerance absorbs the int8 round
+  // trips (activation quant, weight quant, and the FC1-output quant before FC2) plus the half rounding.
+  const std::vector<float> h_ref =
+      MoeForwardRef(h_hidden, h_gating, h_w1, h_w2, kM, kH, kI, kE, kK, /*renorm=*/true, gated);
+
+  auto to_half_bits = [&](const std::vector<float>& v) {
+    std::vector<uint16_t> bits(v.size());
+    if (dtype == TYPE_BF16) {
+      for (size_t i = 0; i < v.size(); ++i) bits[i] = kunlun_host::Fp32ToHalf<bfloat16>(v[i]);
+    } else {
+      for (size_t i = 0; i < v.size(); ++i) bits[i] = kunlun_host::Fp32ToHalf<float16>(v[i]);
+    }
+    return bits;
+  };
+  auto upload = [&](Tensor& t, const std::vector<float>& v) {
+    const auto bits = to_half_bits(v);
+    MemcpyAsync(t.GetPtr<void>(), bits.data(), bits.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context->device->GetMemoryManageStream());
+  };
+
+  Tensor hidden_tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(kM), static_cast<size_t>(kH)});
+  Tensor gating_tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(kM), static_cast<size_t>(kE)});
+  Tensor w1_tensor(MemoryLocation::LOCATION_DEVICE, dtype,
+                   {static_cast<size_t>(kE), static_cast<size_t>(kI), static_cast<size_t>(kH)});
+  Tensor w2_tensor(MemoryLocation::LOCATION_DEVICE, dtype,
+                   {static_cast<size_t>(kE), static_cast<size_t>(kH), static_cast<size_t>(kI)});
+  Tensor w1_int8_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8,
+                        {static_cast<size_t>(kE), static_cast<size_t>(kI), static_cast<size_t>(kH)});
+  Tensor w2_int8_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8,
+                        {static_cast<size_t>(kE), static_cast<size_t>(kH), static_cast<size_t>(kI)});
+  Tensor w1_scale_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(kE * kI)});
+  Tensor w2_scale_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(kE * kH)});
+  Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(kM), static_cast<size_t>(kH)});
+
+  upload(hidden_tensor, h_hidden);
+  upload(gating_tensor, h_gating);
+  upload(w1_tensor, h_w1);
+  upload(w2_tensor, h_w2);
+  StreamSynchronize(context->device->GetMemoryManageStream());
+
+  auto* xdnn_ctx = static_cast<xdnn::Context*>(
+      context->device->ext->GetXdnnContext(context->device->GetMemoryManageStream().Get()));
+  // Mirrors GptMoeWeightLoader's QuantizeWeightToInt8: rows = product of the leading dims, cols = k.
+  auto quantize_weight = [&](Tensor& src, Tensor& dst_q, Tensor& dst_scale, int64_t rows, int64_t cols) {
+    if (dtype == TYPE_BF16) {
+      ASSERT_EQ(0, (XpuPerTokenQuantInt8<bfloat16>(xdnn_ctx, src.GetPtr<bfloat16>(), dst_q.GetPtr<int8_t>(),
+                                                  dst_scale.GetPtr<float>(), rows, cols)));
+    } else {
+      ASSERT_EQ(0, (XpuPerTokenQuantInt8<float16>(xdnn_ctx, src.GetPtr<float16>(), dst_q.GetPtr<int8_t>(),
+                                                 dst_scale.GetPtr<float>(), rows, cols)));
+    }
+  };
+  quantize_weight(w1_tensor, w1_int8_tensor, w1_scale_tensor, kE * kI, kH);
+  quantize_weight(w2_tensor, w2_int8_tensor, w2_scale_tensor, kE * kH, kI);
+  // The quantization above is enqueued on the memory-manage stream (GetXdnnContext re-points the
+  // per-device context at the stream it is handed), so drain THAT stream before Forward reads the int8
+  // weights on the primary compute stream.
+  StreamSynchronize(context->device->GetMemoryManageStream());
+
+  // The int8 weight dtype plus the bound scales are what make ForwardT take its INT8 branch.
+  w1_int8_tensor.weight_scales = &w1_scale_tensor;
+  w2_int8_tensor.weight_scales = &w2_scale_tensor;
+
+  KunlunMoeLayerUnderTest layer;
+  layer.SetupForTest(context, dtype, /*max_token_num=*/kM, /*expert_num_per_node=*/kE, /*hidden_size=*/kH,
+                     /*inter_size=*/kI, /*topk=*/kK, ActivationType::Gelu, /*norm_topk_prob=*/true, /*ep_size=*/1,
+                     /*ep_rank=*/0, /*enable_moe_int8=*/true);
+  const size_t ws_bytes = layer.GetWorkspaceSize();
+  ASSERT_GT(ws_bytes, 0u);
+  auto ws_buffer = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, std::vector<size_t>{ws_bytes});
+  ASSERT_TRUE(layer.SetWorkspaceBuffer(ws_buffer).OK());
+
+  ASSERT_TRUE(layer
+                  .Forward(&hidden_tensor, &gating_tensor, &w1_int8_tensor, &w2_int8_tensor,
+                           /*eplb_map=*/nullptr, &out_tensor, /*workspace=*/nullptr)
+                  .OK());
+  StreamSynchronize(context->device->GetPrimaryComputeStream());
+
+  EXPECT_EQ(out_tensor.shape[0], static_cast<size_t>(kM));
+  EXPECT_EQ(out_tensor.shape[1], static_cast<size_t>(kH));
+  EXPECT_EQ(out_tensor.dtype, dtype);
+
+  std::vector<uint16_t> h_out_bits(kM * kH);
+  Memcpy(h_out_bits.data(), out_tensor.GetPtr<void>(), h_out_bits.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+  std::vector<float> h_out(kM * kH);
+  if (dtype == TYPE_BF16) {
+    for (size_t i = 0; i < h_out_bits.size(); ++i) h_out[i] = kunlun_host::HalfToFp32<bfloat16>(h_out_bits[i]);
+  } else {
+    for (size_t i = 0; i < h_out_bits.size(); ++i) h_out[i] = kunlun_host::HalfToFp32<float16>(h_out_bits[i]);
+  }
+
+  const char* dtype_name = (dtype == TYPE_BF16) ? "bf16" : "fp16";
+  float max_scaled_diff = 0.0f;
+  int nonzero_ref = 0;
+  for (size_t i = 0; i < h_out.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(h_out[i])) << "NaN/Inf at output[" << i << "]";
+    const float diff = std::fabs(h_out[i] - h_ref[i]);
+    max_scaled_diff = std::max(max_scaled_diff, diff / (std::fabs(h_ref[i]) + 0.5f));
+    if (std::fabs(h_ref[i]) > 1e-4f) ++nonzero_ref;
+  }
+  KLLM_LOG_INFO << "KunlunMoeLayer INT8(" << dtype_name << ", gelu, ep=1): max_scaled_diff=" << max_scaled_diff;
+  // Guard against a degenerate pass: the reference must actually be non-trivial.
+  EXPECT_GT(nonzero_ref, static_cast<int>(kM * kH) / 4);
+  EXPECT_LT(max_scaled_diff, rel_tol);
+}
+
 }  // namespace
 
 // ── KunlunMoeLayer (non-gated GELU experts, gpt_moe style, ep=1, FP16) ───────
@@ -1609,6 +1745,21 @@ TEST_F(KunlunLayerTest, KunlunMoeLayerSwigluEpNBf16Test) {
 // intermediates.
 TEST_F(KunlunLayerTest, KunlunMoeLayerSoftmaxNormBf16Test) {
   RunMoeNumericalScenario(context_, TYPE_BF16, /*renorm=*/true, /*gated=*/true, /*rel_tol=*/8e-2f, /*seed=*/53);
+}
+
+// ── KunlunMoeLayer (INT8/W8A8 experts, non-gated GELU, ep=1, FP16) ───────────
+// The quantized-expert branch of ForwardT (setting.global.enable_moe_int8 + int8 weights with
+// weight_scales): activation quant → int8 FC1 (GELU folded into the epilogue) → activation quant →
+// int8 FC2 → post-fusion, against the fp32 chain. The tolerance is looser than the non-quantized
+// fp16 test (3e-2) because it additionally carries three int8 round trips.
+TEST_F(KunlunLayerTest, KunlunMoeLayerInt8GeluEp1Fp16Test) {
+  RunMoeInt8NumericalScenario(context_, TYPE_FP16, /*rel_tol=*/1e-1f, /*seed=*/61);
+}
+
+// ── KunlunMoeLayer (INT8/W8A8 experts, non-gated GELU, ep=1, BF16) ───────────
+// Same branch in the bf16 production dtype (ForwardT<bfloat16>).
+TEST_F(KunlunLayerTest, KunlunMoeLayerInt8GeluEp1Bf16Test) {
+  RunMoeInt8NumericalScenario(context_, TYPE_BF16, /*rel_tol=*/15e-2f, /*seed=*/63);
 }
 
 // ── KunlunMoeLayer (zero tokens) ─────────────────────────────────────────────

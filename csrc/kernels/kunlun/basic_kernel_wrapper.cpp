@@ -323,8 +323,7 @@ int XpuFcFusion(xdnn::Context* ctx, const TX* x, const TW* w, TY* y, int64_t m, 
   xblas::FcFusionMultiStreamDesc multi_stream_desc{};
 
   int ret = xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue, multi_stream_desc);
-  // 同步：确保 kernel 完成后再让 ctx_guard 析构释放 workspace，防止下一个 kernel 复用未完成的 L3/GM 地址
-  xpu_wait(ctx->xpu_stream);
+
   return ret;
 }
 

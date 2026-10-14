@@ -507,6 +507,11 @@ struct RuntimeConfig {
 #else
   bool use_fast_bfp16_fc = false;
 #endif
+  // Kunlun gpt_moe INT8 (W8A8) experts: yaml setting.global.enable_moe_int8 (default off).
+  // Replaces the former KLLM_KUNLUN_MOE_INT8 environment variable and, like it, gates BOTH the
+  // load-time expert-weight quantization (GptMoeWeightLoader) and the INT8 forward branch
+  // (KunlunMoeLayer), so the two can never disagree.
+  bool enable_moe_int8 = false;
   bool separate_prefill_decode = false;
   CompressorConfig compressor_config;
 
