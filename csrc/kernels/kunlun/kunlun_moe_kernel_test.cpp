@@ -20,6 +20,7 @@
 #include "device/kunlun/xpu_utils.h"
 #include "kernels/kunlun/basic_kernel_wrapper.h"
 #include "kernels/kunlun/moe_kernel_wrapper.h"
+#include "kernels/kunlun/quant_gemm_wrapper.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
@@ -1139,6 +1140,409 @@ TEST_F(KunlunMoeKernelTest, SiluAndMulQuantUnt) {
   XPU_CHECK(xpu_free(dev_y));
   XPU_CHECK(xpu_free(dev_scale));
   XPU_CHECK(xpu_free(dev_recv_counts));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Shared helpers for the grouped-MoE FC entry points added for gpt_moe:
+//   XpuMoeFcFusionV5    — MoeDescV5 + MoeEpilogueV2, non-gated GELU optionally folded into the epilogue
+//   XpuMoeFcFusionInt8  — INT8 (W8A8) experts
+// ═══════════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+// Exact (erf-based) GELU — the same reference the layer tests use. The activation the device folds into
+// the FC1 epilogue is within ~3e-3 of this, far inside the tolerances below.
+float GeluHost(float v) { return 0.5f * v * (1.0f + std::erf(v * 0.70710678f)); }
+
+// Naive grouped-MoE GEMM over the by-expert sorted layout: rows lod[e]..lod[e+1] belong to expert e,
+// out[row, j] = gelu?( sum_kk x[row, kk] * w[e, j, kk] ).
+std::vector<float> MoeFcHostRef(const std::vector<float>& x, const std::vector<float>& w,
+                                const std::vector<int>& lod, int64_t m_total, int64_t n, int64_t k, bool apply_gelu) {
+  std::vector<float> ref(static_cast<size_t>(m_total) * n, 0.0f);
+  for (int64_t e = 0; e + 1 < static_cast<int64_t>(lod.size()); ++e) {
+    for (int64_t row = lod[e]; row < lod[e + 1]; ++row) {
+      for (int64_t j = 0; j < n; ++j) {
+        float acc = 0.0f;
+        for (int64_t kk = 0; kk < k; ++kk) acc += x[row * k + kk] * w[(e * n + j) * k + kk];
+        ref[row * n + j] = apply_gelu ? GeluHost(acc) : acc;
+      }
+    }
+  }
+  return ref;
+}
+
+// Host inputs in the layout KunlunMoeLayer's pre-sort produces: x [m*topk, k] already grouped by expert,
+// w [expert_num, n, k], an identity moe_index and the matching expert boundaries in lod.
+struct MoeFcHostInputs {
+  std::vector<float> x;
+  std::vector<float> w;
+  std::vector<int> moe_index;
+  std::vector<int> lod;
+};
+
+MoeFcHostInputs MakeMoeFcHostInputs(uint32_t seed, int64_t m, int64_t topk, int64_t n, int64_t k, int64_t expert_num) {
+  const int64_t m_total = m * topk;
+  MoeFcHostInputs in;
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  in.x.resize(static_cast<size_t>(m_total * k));
+  for (auto& v : in.x) v = dist(rng);
+  in.w.resize(static_cast<size_t>(expert_num * n * k));
+  for (auto& v : in.w) v = dist(rng);
+  in.moe_index.resize(static_cast<size_t>(m_total));
+  std::iota(in.moe_index.begin(), in.moe_index.end(), 0);
+  in.lod.assign(static_cast<size_t>(expert_num + 1), 0);
+  const int64_t per_expert = m_total / expert_num;
+  for (int64_t e = 0; e < expert_num; ++e) in.lod[e + 1] = static_cast<int>((e + 1) * per_expert);
+  in.lod[expert_num] = static_cast<int>(m_total);  // any remainder lands on the last expert
+  return in;
+}
+
+// Scaled error: |got - ref| / (|ref| + 1). Same metric the existing MoeFcFusion test uses.
+float MaxScaledErr(const std::vector<float>& got, const std::vector<float>& ref) {
+  float worst = 0.0f;
+  for (size_t i = 0; i < got.size(); ++i) {
+    worst = std::max(worst, std::fabs(got[i] - ref[i]) / (std::fabs(ref[i]) + 1.0f));
+  }
+  return worst;
+}
+
+// Reads a device buffer of T back as fp32.
+template <typename T>
+std::vector<float> ReadBackAsFp32(xpytorch::xpu::api::Context* xpuctx, T* dev_src, int64_t count) {
+  float* dev_f = nullptr;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_f), count * sizeof(float), XPU_MEM_MAIN));
+  EXPECT_EQ(0, (XpuCast<T, float>(xpuctx, dev_src, dev_f, count)));
+  std::vector<float> host(static_cast<size_t>(count));
+  XPU_CHECK(xpu_memcpy(host.data(), dev_f, count * sizeof(float), XPU_DEVICE_TO_HOST));
+  XPU_CHECK(xpu_free(dev_f));
+  return host;
+}
+
+}  // namespace
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// XpuMoeFcFusionV5<T, int> — grouped-MoE FC through the current MoeDescV5 + MoeEpilogueV2 entry.
+// apply_gelu=false is what FC2 (and gated SwiGLU FC1) use; apply_gelu=true is the non-gated GELU FC1
+// path (gpt_moe), where the activation is folded into the epilogue and no separate GELU kernel runs.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+template <typename T>
+void CheckMoeFcFusionV5(xdnn::Context* ctx, xpytorch::xpu::api::Context* xpuctx, XPUStream stream, uint32_t seed,
+                        bool apply_gelu, bool cross_check_legacy, float tol, const char* tag) {
+  constexpr int64_t m = 4, topk = 2, n = 32, k = 16, expert_num = 4;
+  const int64_t m_total = m * topk;
+  const MoeFcHostInputs in = MakeMoeFcHostInputs(seed, m, topk, n, k, expert_num);
+  const std::vector<float> ref = MoeFcHostRef(in.x, in.w, in.lod, m_total, n, k, apply_gelu);
+
+  float* dev_fx = nullptr;
+  float* dev_fw = nullptr;
+  T* dev_x = nullptr;
+  T* dev_w = nullptr;
+  T* dev_out = nullptr;
+  T* dev_out_legacy = nullptr;
+  int* dev_moe_index = nullptr;
+  int* dev_lod = nullptr;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fx), m_total * k * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fw), expert_num * n * k * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_x), m_total * k * sizeof(T), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_w), expert_num * n * k * sizeof(T), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_out), m_total * n * sizeof(T), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_out_legacy), m_total * n * sizeof(T), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_moe_index), m_total * sizeof(int), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_lod), (expert_num + 1) * sizeof(int), XPU_MEM_MAIN));
+
+  XPU_CHECK(xpu_memcpy(dev_fx, in.x.data(), m_total * k * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_fw, in.w.data(), expert_num * n * k * sizeof(float), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, (XpuCast<float, T>(xpuctx, dev_fx, dev_x, m_total * k)));
+  ASSERT_EQ(0, (XpuCast<float, T>(xpuctx, dev_fw, dev_w, expert_num * n * k)));
+  XPU_CHECK(xpu_memcpy(dev_moe_index, in.moe_index.data(), m_total * sizeof(int), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_lod, in.lod.data(), (expert_num + 1) * sizeof(int), XPU_HOST_TO_DEVICE));
+
+  {
+    XpuTimer timer(tag, stream);
+    ASSERT_EQ(0, (XpuMoeFcFusionV5<T, int>(ctx, dev_x, dev_w, dev_out, m, topk, m_total, n, k, expert_num,
+                                           dev_moe_index, dev_lod, apply_gelu)));
+  }
+  if (cross_check_legacy) {
+    ASSERT_EQ(0, (XpuMoeFcFusion<T, int>(ctx, dev_x, dev_w, dev_out_legacy, m, topk, m_total, n, k, expert_num,
+                                         dev_moe_index, dev_lod)));
+  }
+
+  const std::vector<float> host_out = ReadBackAsFp32(xpuctx, dev_out, m_total * n);
+  const float err = MaxScaledErr(host_out, ref);
+  KLLM_LOG_INFO << fmt::format("{}: max_scaled_err={:.4f}", tag, err);
+  EXPECT_LT(err, tol) << tag << " disagrees with the naive grouped GEMM";
+
+  // With no activation folded, V5 must reproduce the deprecated-entry XpuMoeFcFusion — KunlunMoeLayer
+  // routes gated SwiGLU FC1 and every FC2 through V5 and relies on that equivalence.
+  if (cross_check_legacy) {
+    const std::vector<float> host_legacy = ReadBackAsFp32(xpuctx, dev_out_legacy, m_total * n);
+    const float diff = MaxScaledErr(host_out, host_legacy);
+    KLLM_LOG_INFO << fmt::format("{} vs legacy XpuMoeFcFusion: max_scaled_diff={:.5f}", tag, diff);
+    EXPECT_LT(diff, 1e-2f) << "V5(apply_gelu=false) must agree with the deprecated-entry XpuMoeFcFusion";
+  }
+
+  XPU_CHECK(xpu_free(dev_fx));
+  XPU_CHECK(xpu_free(dev_fw));
+  XPU_CHECK(xpu_free(dev_x));
+  XPU_CHECK(xpu_free(dev_w));
+  XPU_CHECK(xpu_free(dev_out));
+  XPU_CHECK(xpu_free(dev_out_legacy));
+  XPU_CHECK(xpu_free(dev_moe_index));
+  XPU_CHECK(xpu_free(dev_lod));
+}
+
+TEST_F(KunlunMoeKernelTest, MoeFcFusionV5Bf16) {
+  CheckMoeFcFusionV5<bfloat16>(ctx, xpuctx, stream, 610, /*apply_gelu=*/false, /*cross_check_legacy=*/true, 0.15f,
+                               "XpuMoeFcFusionV5<bf16> linear");
+  CheckMoeFcFusionV5<bfloat16>(ctx, xpuctx, stream, 611, /*apply_gelu=*/true, /*cross_check_legacy=*/false, 0.15f,
+                               "XpuMoeFcFusionV5<bf16> gelu");
+}
+
+TEST_F(KunlunMoeKernelTest, MoeFcFusionV5Fp16) {
+  CheckMoeFcFusionV5<float16>(ctx, xpuctx, stream, 612, /*apply_gelu=*/false, /*cross_check_legacy=*/false, 0.15f,
+                              "XpuMoeFcFusionV5<fp16> linear");
+  CheckMoeFcFusionV5<float16>(ctx, xpuctx, stream, 613, /*apply_gelu=*/true, /*cross_check_legacy=*/false, 0.15f,
+                              "XpuMoeFcFusionV5<fp16> gelu");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// XpuMoeFcFusionInt8<T, int> + XpuPerTokenQuantInt8<T>
+// INT8 (W8A8) grouped-MoE FC. Both operands are quantized with XpuPerTokenQuantInt8, which is exactly
+// the production chain: GptMoeWeightLoader quantizes the merged experts once at load time with
+// rows = E*n, cols = k (one scale per output channel), and KunlunMoeLayer quantizes the gathered
+// activations per forward with rows = m*topk, cols = k (one scale per token).
+// ═══════════════════════════════════════════════════════════════════════════════
+
+template <typename T>
+void CheckMoeFcFusionInt8(xdnn::Context* ctx, xpytorch::xpu::api::Context* xpuctx, XPUStream stream, uint32_t seed,
+                          bool apply_gelu, float tol, const char* tag) {
+  constexpr int64_t m = 4, topk = 2, n = 32, k = 64, expert_num = 4;
+  const int64_t m_total = m * topk;
+  const MoeFcHostInputs in = MakeMoeFcHostInputs(seed, m, topk, n, k, expert_num);
+  const std::vector<float> ref = MoeFcHostRef(in.x, in.w, in.lod, m_total, n, k, apply_gelu);
+
+  float* dev_fx = nullptr;
+  float* dev_fw = nullptr;
+  T* dev_x = nullptr;
+  T* dev_w = nullptr;
+  T* dev_out = nullptr;
+  int8_t* dev_x_int8 = nullptr;
+  int8_t* dev_w_int8 = nullptr;
+  float* dev_act_scale = nullptr;
+  float* dev_w_scale = nullptr;
+  int* dev_moe_index = nullptr;
+  int* dev_lod = nullptr;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fx), m_total * k * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fw), expert_num * n * k * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_x), m_total * k * sizeof(T), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_w), expert_num * n * k * sizeof(T), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_out), m_total * n * sizeof(T), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_x_int8), m_total * k * sizeof(int8_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_w_int8), expert_num * n * k * sizeof(int8_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_act_scale), m_total * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_w_scale), expert_num * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_moe_index), m_total * sizeof(int), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_lod), (expert_num + 1) * sizeof(int), XPU_MEM_MAIN));
+
+  XPU_CHECK(xpu_memcpy(dev_fx, in.x.data(), m_total * k * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_fw, in.w.data(), expert_num * n * k * sizeof(float), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, (XpuCast<float, T>(xpuctx, dev_fx, dev_x, m_total * k)));
+  ASSERT_EQ(0, (XpuCast<float, T>(xpuctx, dev_fw, dev_w, expert_num * n * k)));
+  XPU_CHECK(xpu_memcpy(dev_moe_index, in.moe_index.data(), m_total * sizeof(int), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_lod, in.lod.data(), (expert_num + 1) * sizeof(int), XPU_HOST_TO_DEVICE));
+
+  {
+    XpuTimer timer(tag, stream);
+    // Per-token activation scale: rows = m*topk (what KunlunMoeLayer passes).
+    ASSERT_EQ(0, (XpuPerTokenQuantInt8<T>(ctx, dev_x, dev_x_int8, dev_act_scale, m_total, k)));
+    // Per-output-channel weight scale: rows = E*n (what GptMoeWeightLoader passes for [E, n, k]).
+    ASSERT_EQ(0, (XpuPerTokenQuantInt8<T>(ctx, dev_w, dev_w_int8, dev_w_scale, expert_num * n, k)));
+    ASSERT_EQ(0, (XpuMoeFcFusionInt8<T, int>(ctx, dev_x_int8, dev_w_int8, dev_out, dev_act_scale, dev_w_scale, m, topk,
+                                             m_total, n, k, expert_num, dev_moe_index, dev_lod, apply_gelu)));
+  }
+
+  // The int8 round trip is the only error source beyond the bf16/fp16 input truncation: with k = 64 and
+  // |x|,|w| <= 0.5 the per-row step is ~0.5/127, so the dot-product error stays well under 1% of |ref|.
+  const std::vector<float> host_out = ReadBackAsFp32(xpuctx, dev_out, m_total * n);
+  const float err = MaxScaledErr(host_out, ref);
+  KLLM_LOG_INFO << fmt::format("{}: max_scaled_err={:.4f}", tag, err);
+  EXPECT_LT(err, tol) << tag << ": the quantizer and the int8 GEMM disagree with the fp32 reference";
+
+  XPU_CHECK(xpu_free(dev_fx));
+  XPU_CHECK(xpu_free(dev_fw));
+  XPU_CHECK(xpu_free(dev_x));
+  XPU_CHECK(xpu_free(dev_w));
+  XPU_CHECK(xpu_free(dev_out));
+  XPU_CHECK(xpu_free(dev_x_int8));
+  XPU_CHECK(xpu_free(dev_w_int8));
+  XPU_CHECK(xpu_free(dev_act_scale));
+  XPU_CHECK(xpu_free(dev_w_scale));
+  XPU_CHECK(xpu_free(dev_moe_index));
+  XPU_CHECK(xpu_free(dev_lod));
+}
+
+TEST_F(KunlunMoeKernelTest, MoeFcFusionInt8Bf16) {
+  CheckMoeFcFusionInt8<bfloat16>(ctx, xpuctx, stream, 620, /*apply_gelu=*/false, 0.15f,
+                                 "XpuMoeFcFusionInt8<bf16> linear");
+  CheckMoeFcFusionInt8<bfloat16>(ctx, xpuctx, stream, 621, /*apply_gelu=*/true, 0.15f,
+                                 "XpuMoeFcFusionInt8<bf16> gelu");
+}
+
+TEST_F(KunlunMoeKernelTest, MoeFcFusionInt8Fp16) {
+  CheckMoeFcFusionInt8<float16>(ctx, xpuctx, stream, 622, /*apply_gelu=*/false, 0.15f,
+                                "XpuMoeFcFusionInt8<fp16> linear");
+  CheckMoeFcFusionInt8<float16>(ctx, xpuctx, stream, 623, /*apply_gelu=*/true, 0.15f,
+                                "XpuMoeFcFusionInt8<fp16> gelu");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// XpuPerTokenQuantInt8<bfloat16>
+// Per-row symmetric INT8 quantization. Checks the SDK's max_abs scale convention directly
+// (dequant = code * scale / 127, as the existing SiluAndMulQuantUnt test also relies on) plus the
+// per-row step recovered from the data, which is convention-free.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+TEST_F(KunlunMoeKernelTest, PerTokenQuantInt8) {
+  constexpr int64_t m = 6, n = 64;
+  std::mt19937 rng(1300);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+  std::vector<float> host_x(m * n);
+  for (auto& v : host_x) v = dist(rng);
+  // Make one row clearly non-uniform so the per-row scale is exercised rather than guessed.
+  for (int64_t j = 0; j < n; ++j) host_x[(m - 1) * n + j] *= 0.1f;
+
+  float* dev_fx = nullptr;
+  bfloat16* dev_x = nullptr;
+  int8_t* dev_q = nullptr;
+  float* dev_scale = nullptr;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fx), m * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_x), m * n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_q), m * n * sizeof(int8_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_scale), m * sizeof(float), XPU_MEM_MAIN));
+
+  XPU_CHECK(xpu_memcpy(dev_fx, host_x.data(), m * n * sizeof(float), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, (XpuCast<float, bfloat16>(xpuctx, dev_fx, dev_x, m * n)));
+
+  {
+    XpuTimer timer("XpuPerTokenQuantInt8<bf16>", stream);
+    ASSERT_EQ(0, (XpuPerTokenQuantInt8<bfloat16>(ctx, dev_x, dev_q, dev_scale, m, n)));
+  }
+
+  std::vector<int8_t> host_q(m * n);
+  std::vector<float> host_scale(m);
+  XPU_CHECK(xpu_memcpy(host_q.data(), dev_q, m * n * sizeof(int8_t), XPU_DEVICE_TO_HOST));
+  XPU_CHECK(xpu_memcpy(host_scale.data(), dev_scale, m * sizeof(float), XPU_DEVICE_TO_HOST));
+
+  for (int64_t r = 0; r < m; ++r) {
+    // max_abs convention: the returned scale is the row's largest magnitude.
+    float row_max = 0.0f;
+    for (int64_t j = 0; j < n; ++j) row_max = std::max(row_max, std::fabs(host_x[r * n + j]));
+    ASSERT_GT(row_max, 0.0f);
+    EXPECT_GT(host_scale[r], 0.0f) << "row " << r << " scale must be positive";
+    EXPECT_NEAR(host_scale[r], row_max, row_max * 0.05f + 1e-6f)
+        << "row " << r << " scale is not the row max_abs (max_abs convention broken)";
+
+    // Codes: round-to-nearest with the row step, saturated to the int8 range. +/-1 LSB absorbs the
+    // rounding mode.
+    const float step = row_max / 127.0f;
+    for (int64_t j = 0; j < n; ++j) {
+      const float x = host_x[r * n + j];
+      const float expected = std::max(-128.0f, std::min(127.0f, std::round(x / step)));
+      const int code = static_cast<int>(host_q[r * n + j]);
+      EXPECT_NEAR(static_cast<float>(code), expected, 1.0f)
+          << "row " << r << " col " << j << " code out of range of the expected quantization";
+      EXPECT_GE(code, -128);
+      EXPECT_LE(code, 127);
+
+      // Round trip: dequant(code, scale) = code * scale / 127 must reproduce x within one step.
+      const float dequant = static_cast<float>(code) * host_scale[r] / 127.0f;
+      EXPECT_LE(std::fabs(dequant - x), step * 1.5f) << "row " << r << " col " << j << " dequant drift";
+    }
+  }
+
+  XPU_CHECK(xpu_free(dev_fx));
+  XPU_CHECK(xpu_free(dev_x));
+  XPU_CHECK(xpu_free(dev_q));
+  XPU_CHECK(xpu_free(dev_scale));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// XpuMoeFfnPostFusionFloatScore<bfloat16, int>
+// Same combine as XpuMoeFfnPostFusionF32Score but the routing score is consumed as float, with no
+// float->T cast (gpt_moe keeps the TopK output in float). Checked against the float reference and
+// against the cast-based wrapper on identical inputs.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+TEST_F(KunlunMoeKernelTest, MoeFfnPostFusionFloatScore) {
+  constexpr int64_t m = 4, n = 16, topk = 2;
+  std::mt19937 rng(1400);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  std::vector<float> host_hidden(m * topk * n);
+  for (auto& v : host_hidden) v = dist(rng);
+  std::vector<float> host_scores(m * topk);
+  for (int i = 0; i < m; ++i) {
+    const float s0 = 0.3f + 0.4f * static_cast<float>(rng() % 100) / 100.0f;
+    host_scores[i * topk + 0] = s0;
+    host_scores[i * topk + 1] = 1.0f - s0;
+  }
+  std::vector<int> host_moe_index(m * topk);
+  std::iota(host_moe_index.begin(), host_moe_index.end(), 0);
+
+  // y[i, :] = sum_t score[i,t] * hidden[i*topk + t, :]   (identity moe_index)
+  std::vector<float> ref(m * n, 0.0f);
+  for (int i = 0; i < m; ++i) {
+    for (int t = 0; t < topk; ++t) {
+      for (int j = 0; j < n; ++j) ref[i * n + j] += host_scores[i * topk + t] * host_hidden[(i * topk + t) * n + j];
+    }
+  }
+
+  float* dev_fhidden = nullptr;
+  bfloat16* dev_hidden = nullptr;
+  bfloat16* dev_y = nullptr;
+  bfloat16* dev_y_cast = nullptr;
+  float* dev_scores = nullptr;
+  int* dev_moe_index = nullptr;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fhidden), m * topk * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_hidden), m * topk * n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_y), m * n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_y_cast), m * n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_scores), m * topk * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_moe_index), m * topk * sizeof(int), XPU_MEM_MAIN));
+
+  XPU_CHECK(xpu_memcpy(dev_fhidden, host_hidden.data(), m * topk * n * sizeof(float), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, (XpuCast<float, bfloat16>(xpuctx, dev_fhidden, dev_hidden, m * topk * n)));
+  XPU_CHECK(xpu_memcpy(dev_scores, host_scores.data(), m * topk * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_moe_index, host_moe_index.data(), m * topk * sizeof(int), XPU_HOST_TO_DEVICE));
+
+  {
+    XpuTimer timer("XpuMoeFfnPostFusionFloatScore<bf16>", stream);
+    ASSERT_EQ(0, (XpuMoeFfnPostFusionFloatScore<bfloat16, int>(ctx, dev_hidden, dev_moe_index, dev_scores, dev_y, m, n,
+                                                               topk)));
+  }
+  // The cast-based wrapper the other Kunlun MoE models use, on the same inputs.
+  ASSERT_EQ(0, (XpuMoeFfnPostFusionF32Score<bfloat16, int>(ctx, dev_hidden, dev_moe_index, dev_scores, dev_y_cast, m, n,
+                                                           topk)));
+
+  const std::vector<float> host_y = ReadBackAsFp32(xpuctx, dev_y, m * n);
+  const std::vector<float> host_y_cast = ReadBackAsFp32(xpuctx, dev_y_cast, m * n);
+
+  for (int i = 0; i < m * n; ++i) {
+    EXPECT_NEAR(host_y[i], ref[i], 0.15f) << "PostFusionFloatScore mismatch at [" << i << "]";
+  }
+  const float diff = MaxScaledErr(host_y, host_y_cast);
+  KLLM_LOG_INFO << fmt::format("PostFusionFloatScore vs F32Score: max_scaled_diff={:.5f}", diff);
+  EXPECT_LT(diff, 1e-2f) << "the no-cast float-score combine must match the cast-based one";
+
+  XPU_CHECK(xpu_free(dev_fhidden));
+  XPU_CHECK(xpu_free(dev_hidden));
+  XPU_CHECK(xpu_free(dev_y));
+  XPU_CHECK(xpu_free(dev_y_cast));
+  XPU_CHECK(xpu_free(dev_scores));
+  XPU_CHECK(xpu_free(dev_moe_index));
 }
 
 #endif  // ENABLE_KUNLUN

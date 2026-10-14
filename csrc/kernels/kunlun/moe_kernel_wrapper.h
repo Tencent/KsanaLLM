@@ -113,6 +113,17 @@ template <typename T, typename TID>
 int XpuMoeFfnPostFusionF32Score(xdnn::Context* ctx, const T* expert_hidden, const TID* moe_index,
                                 const float* topk_score, T* y, int64_t m, int64_t n, int64_t topk);
 
+// moe_ffn_post_fusion consuming float topk_score WITHOUT casting it to T. moe_ffn_post_fusion's score
+// dtype (TN) is a separate template parameter, so a (T, TID, TD=float, TN=float) instantiation exists
+// for float/float16/bfloat16 — verified present in libapiinfer.so.
+//
+// Deliberately NOT folded into XpuMoeFfnPostFusionF32Score above: that one is shared by every Kunlun
+// MoE model, so changing it would alter their numerics too. This entry point exists solely for
+// gpt_moe (see KunlunMoeLayer), which keeps the routing weights in float and skips the cast.
+template <typename T, typename TID>
+int XpuMoeFfnPostFusionFloatScore(xdnn::Context* ctx, const T* expert_hidden, const TID* moe_index,
+                                  const float* topk_score, T* y, int64_t m, int64_t n, int64_t topk);
+
 // ── xblas MoE FC wrapper ─────────────────────────────────────────────────────
 
 // MoE FC fusion: 批量专家投影 (封装 xblas::moe_fc_fusion deprecated API)
@@ -122,6 +133,21 @@ template <typename T, typename TID>
 int XpuMoeFcFusion(xdnn::Context* ctx, const T* sorted_x, const T* weight, T* out, int64_t tokens, int64_t topk,
                    int64_t m_total, int64_t n, int64_t k, int64_t num_experts, const TID* sorted_tokens_ids,
                    const TID* sorted_tokens_num_lod);
+
+// Same projection, bound to the current (non-deprecated) MoeDescV5 + MoeEpilogueV2 + NdScaleTensor
+// entry that xsglang's MoE impls use — the deprecated MoeDesc + MoeEpilogue overload above has no
+// xsglang coverage and mishandles a fused activation on bf16.
+//
+// apply_gelu: fold GELU into the FC1 epilogue (non-gated GELU only — FC1's output width must already
+// be the expert intermediate size n = I). The caller then passes an activation buffer as `out` and
+// skips the separate XpuGatedGelu call. Never set this for the gated SwiGLU path or for FC2.
+//
+// `out` MUST NOT alias `sorted_x` — the GEMM reads A and writes D, so overlapping them is a
+// read-after-write hazard that shows up as non-deterministic results.
+template <typename T, typename TID>
+int XpuMoeFcFusionV5(xdnn::Context* ctx, const T* sorted_x, const T* weight, T* out, int64_t tokens, int64_t topk,
+                     int64_t m_total, int64_t n, int64_t k, int64_t num_experts, const TID* sorted_tokens_ids,
+                     const TID* sorted_tokens_num_lod, bool apply_gelu);
 
 // ── EP (Expert Parallel) MoE wrappers ───────────────────────────────────────
 
@@ -150,6 +176,34 @@ template <typename T, typename TID>
 int XpuMoeW4A8FcFusion(xdnn::Context* ctx, const int8_t* input, const void* weight, T* output, const float* act_scale,
                        const float* weight_scale, int64_t tokens, int64_t topk, int64_t m_total, int64_t n, int64_t k,
                        int64_t num_experts, const TID* sorted_tokens_ids, const TID* sorted_tokens_num_lod);
+
+// INT8 (W8A8) MoE FC fusion — same contract as XpuMoeW4A8FcFusion but the weight is plain int8 rather
+// than int4-packed-in-int8, so the GEMM runs int8 x int8.
+// input [m_total, k, int8], weight [num_experts, n, k, int8] → output [m_total, n, T]
+// act_scale [m_total] = per-token activation scale, weight_scale = per-output-channel weight scale
+//
+// Unlike XpuMoeW4A8FcFusion this is bound to the current MoeDescV5 + MoeEpilogueV2 + NdScaleTensor
+// entry, because the SDK exports no int8 instantiation of the deprecated MoeDesc + MoeEpilogue
+// overload (referencing one fails at load time with an undefined symbol). See the .cpp for the
+// type choices, which mirror xsglang's use_int8_w8a8 path.
+//
+// apply_gelu: fold GELU into the FC1 epilogue (non-gated GELU only — FC1's output width must already
+// be the expert intermediate size n = I). Same contract as XpuMoeFcFusionV5's flag: the caller passes
+// an activation buffer as `output` and skips the separate XpuGatedGelu call. Never set it for FC2.
+// Note this is a runtime field of MoeEpilogueV2, not a template argument, so it does not change which
+// SDK symbol is requested.
+template <typename T, typename TID>
+int XpuMoeFcFusionInt8(xdnn::Context* ctx, const int8_t* input, const int8_t* weight, T* output, const float* act_scale,
+                       const float* weight_scale, int64_t tokens, int64_t topk, int64_t m_total, int64_t n, int64_t k,
+                       int64_t num_experts, const TID* sorted_tokens_ids, const TID* sorted_tokens_num_lod,
+                       bool apply_gelu);
+
+// (Per-row INT8 quantization of activations and weights is provided by XpuPerTokenQuantInt8 in
+// quant_gemm_wrapper.h — the same infer_ops::quant2d call the INT8 paths here need.)
+//
+// The INT8 (W8A8) MoE switch itself lives in RuntimeConfig::enable_moe_int8 (yaml
+// setting.global.enable_moe_int8, default off); the loader and KunlunMoeLayer read it from the
+// runtime config they already hold, so no kernel-level accessor is needed here.)
 
 // silu_and_mul_quant_unt: Fused SwiGLU + per-token INT8 quantization
 // x [m, n] (where n = 2*ffn_hidden) → y [m, n/2, int8] + scale [m]

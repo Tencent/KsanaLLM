@@ -126,6 +126,18 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::AutoCreateLayer(std::shared
       return CreateLayer(TYPE_INT8, input_type, output_type, init_params, QUANT_W4A8_KLX, DEFAULT_LINEAR_BACKEND);
     }
   }
+  // Load-time int8 quantization (yaml setting.global.enable_moe_int8 for the MoE experts,
+  // KLLM_KUNLUN_ATTN_INT8 for the attention projections) rewrites a weight to TYPE_INT8 and binds
+  // weight_scales with no quant config at all, so the tensor itself is the only signal.
+  // KunlunInt8MatMulLayer is exactly the layer that consumes (int8 weight, per-output-channel fp32
+  // scales), so route on it. This is additive: with quantization off the weights stay fp16/bf16 and
+  // the branch is never taken.
+  {
+    const Tensor& quantized_weight = base_weight->GetModelWeights(weight_name);
+    if (quantized_weight.dtype == TYPE_INT8 && quantized_weight.weight_scales != nullptr) {
+      return CreateLayer(TYPE_INT8, input_type, output_type, init_params, QUANT_W4A8_KLX, DEFAULT_LINEAR_BACKEND);
+    }
+  }
 #endif
   // gptq layer
   if ((base_cfg_->quant != nullptr) &&

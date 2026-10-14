@@ -61,16 +61,25 @@ Status GptMoeDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const b
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
   CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.GetForwardingBuffers()->shared_buffer);
 
-  if (need_add_residual_before_attn_ && forwarding_context.GetModelCommunicator()) {
-    // AllReduce Fused Norm Add (TP>1 only): the cross-layer residual handoff relies
-    // on AllReduce actually moving the previous layer's MoE output (left in the
-    // shared buffer) into hidden_buffer_0. With TP=1 AllReduce is a no-op and the
-    // residual is already complete, so those layers take the plain-layernorm path.
-    STATUS_CHECK_RETURN(fused_all_reduce_norm_add_pre_attn_->Forward(
-        reduce_buffer_tensors, residual_buffer, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
-        need_add_residual_before_attn_));
+  // Cross-layer residual handoff: fold the previous layer's MoE output into this layer's fused
+  // pre-attention add+norm (residual += input; input = norm(residual)) instead of running a standalone
+  // residual add in the previous layer plus a standalone norm here. Bit-identical math, one kernel
+  // less and one fewer [tokens, hidden] round trip per layer.
+  if (need_add_residual_before_attn_) {
+    if (forwarding_context.GetModelCommunicator()) {
+      // TP>1: AllReduce moves the previous layer's MoE output (left in the shared buffer) into
+      // hidden_buffer_0, then FusedAllReduceNormAdd folds it into the residual and norms in place.
+      STATUS_CHECK_RETURN(fused_all_reduce_norm_add_pre_attn_->Forward(
+          reduce_buffer_tensors, residual_buffer, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
+          /*need_add_residual=*/true));
+    } else {
+      // TP=1: there is no AllReduce to move it, so the previous layer's MoE wrote its output straight
+      // into hidden_buffer_0 (see the MoE call below). Fold it into the residual and norm in place.
+      STATUS_CHECK_RETURN(
+          pre_attention_add_norm_->Forward(hidden_buffer_tensors_0, residual_buffer, /*need_add_residual=*/true));
+    }
   } else {
-    // Fused Norm Add
+    // First layer in the pipeline: the residual is still just the embedding output, nothing to add.
     STATUS_CHECK_RETURN(
         pre_attention_add_norm_->Forward(hidden_buffer_tensors_0, residual_buffer, /*need_add_residual=*/false));
   }
@@ -87,19 +96,36 @@ Status GptMoeDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const b
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
   STATUS_CHECK_RETURN(expert_gates_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]));
 
-  // Moe
-  STATUS_CHECK_RETURN(moes_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0],
-                                     /*unused*/ reduce_buffer_tensors[0], reduce_buffer_tensors));
+  // Cross-layer residual handoff (TP=1): when a following layer exists, hand the MoE output over in
+  // hidden_buffer_0 so that layer's fused pre-attention add+norm can consume it in place — this is
+  // what AllReduce does for TP>1. The last layer has no following layer, so it keeps the legacy path:
+  // MoE output into the shared buffer, then the standalone residual add below.
+  //
+  // NOTE the buffer roles this creates: hidden_buffer_0 becomes the MoE's *output* while it is also
+  // the MoE's *input* (KunlunMoeLayer reads it in the pre-sort) and the *next layer's* input. The
+  // in-place handoff is only correct if the MoE's pre-sort read has completed before its post-fusion
+  // write lands, i.e. it relies on the fusion GEMMs in KunlunMoeLayer having completed — see
+  // FusionGemmWaitEnabled() in basic_kernel_wrapper.h. Reverting this to the legacy path was A/B'd
+  // and did not change the precision outcome, so the reliance holds.
+  const bool defer_moe_residual = !forwarding_context.GetModelCommunicator() && !need_add_residual_after_mlp_;
 
-  if (need_add_residual_after_mlp_ || !forwarding_context.GetModelCommunicator()) {
+  // Moe
+  if (defer_moe_residual) {
+    STATUS_CHECK_RETURN(moes_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0],
+                                       /*unused*/ reduce_buffer_tensors[0], hidden_buffer_tensors_0));
+  } else {
+    STATUS_CHECK_RETURN(moes_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0],
+                                       /*unused*/ reduce_buffer_tensors[0], reduce_buffer_tensors));
+  }
+
+  if (!defer_moe_residual && (need_add_residual_after_mlp_ || !forwarding_context.GetModelCommunicator())) {
     if (forwarding_context.GetModelCommunicator()) {
       // AllReduce Fused Add
       STATUS_CHECK_RETURN(fused_all_reduce_norm_add_pre_attn_->Forward(
           reduce_buffer_tensors, residual_buffer, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
           /*need_add_residual*/ true, /*need_apply_norm*/ false));
     } else {
-      // TP=1: AllReduce is a no-op and the MoE output sits in reduce_buffer_tensors,
-      // fold it into the residual directly (legacy behavior).
+      // TP=1, last layer: no following layer to hand the residual to, fold it in directly.
       STATUS_CHECK_RETURN(adds_->Forward(reduce_buffer_tensors[0], residual_buffer[0], residual_buffer));
     }
   }

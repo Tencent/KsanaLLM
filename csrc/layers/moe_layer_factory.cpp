@@ -122,6 +122,13 @@ MoeLayerFactory::MoeLayerFactory(const RuntimeConfig& runtime_config, const int 
   // TODO(zhongzhicao): Replace with KunlunQuantMoeLayer once inference kernels are implemented
   builder_map_[{TYPE_INT8, TYPE_BF16, TYPE_BF16, MOE_QUANT_NONE, DEFAULT_MOE_BACKEND}] =
       &MoeLayerFactory::BuildLayer<KunlunMoeLayer>;
+  // INT8 (W8A8) expert weights (setting.global.enable_moe_int8, gpt_moe only): GptMoeWeightLoader
+  // replaces the merged expert tensors with int8 at load time, so weight_type is read back as
+  // TYPE_INT8 while the activation/output dtypes stay fp16/bf16 (see the assignment from the tensor
+  // dtype below). Route those to KunlunMoeLayer, which picks the int8 GEMM path off the weight dtype.
+  // bf16 is already covered by the W4A8_KLX entry above (same builder); this adds the fp16 one.
+  builder_map_[{TYPE_INT8, TYPE_FP16, TYPE_FP16, MOE_QUANT_NONE, DEFAULT_MOE_BACKEND}] =
+      &MoeLayerFactory::BuildLayer<KunlunMoeLayer>;
 #endif
 }
 
