@@ -2668,10 +2668,12 @@ TEST_F(KunlunW4A8LayerTest, PagedMlaAttentionBf16) {
   }
 
   // forward_shape HOST scalar vector: Kunlun layout, shape[14] = max_context_len.
-  // PagedMlaAttentionLayer reads max_context_len from forward_shape.shape[14].
+  // PagedMlaAttentionLayer reads max_context_len from forward_shape.shape[14] and derives
+  // batch_size = max(1, shape[9]) (= dp_single_token_request_num, the decode request count).
   Tensor forward_shape(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
   forward_shape.shape = {
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, static_cast<size_t>(std::max(kContextLen0, kContextLen1))};
+      0, 0, 0, 0, 0, 0, 0, 0, 0, static_cast<size_t>(kBatchSize), 0, 0, 0, 0,
+      static_cast<size_t>(std::max(kContextLen0, kContextLen1))};
 
   // [2] k_cache_blocks_base DEVICE
   // Just use the kv_cache_blocks tensor directly as the base
@@ -3047,10 +3049,11 @@ TEST_F(KunlunW4A8LayerTest, PagedMlaAttentionFastBf16) {
                 MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
   }
 
-  // forward_shape: shape[14] = max_context_len
+  // forward_shape: shape[14] = max_context_len, shape[9] = decode request count (batch_size).
   Tensor forward_shape(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
   forward_shape.shape = {
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, static_cast<size_t>(std::max(kContextLen0, kContextLen1))};
+      0, 0, 0, 0, 0, 0, 0, 0, 0, static_cast<size_t>(kBatchSize), 0, 0, 0, 0,
+      static_cast<size_t>(std::max(kContextLen0, kContextLen1))};
 
   Tensor& k_cache_base = kv_cache_blocks;
 

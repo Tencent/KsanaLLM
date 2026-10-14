@@ -92,6 +92,9 @@ struct BatchSchedulerConfig {
   // The max vocab size, populated from BaseModelConfig::vocab_size during init.
   size_t max_vocab_size = 32000;
 
+  // EAGLE3 pruned-draft vocabulary, falls back to max_vocab_size.
+  size_t max_draft_vocab_size = 0;
+
   // The maximum total sequence length for a request.
   // Corresponds to prompt length + generated length (not generated-only length).
   size_t max_token_len = 2048;  // to be removed

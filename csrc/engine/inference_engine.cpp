@@ -31,6 +31,7 @@
 #include "configure/environment.h"
 #include "connector/config.h"
 #include "connector/connector.h"
+#include "models/eagle3/eagle3_draft_config.h"
 #include "endpoints/pd_v2/pd_v2_prefill_completion.h"
 #include "endpoints/pd_v2/pd_v2_prefill_endpoint.h"
 #include "engine/model_driver.h"
@@ -229,6 +230,12 @@ Status InferenceEngine::Initialize() {
   if (!context_->global->IsDistributedWorker()) {
     batch_scheduler_config.max_batch_size = runtime_config.max_batch_size;
     batch_scheduler_config.max_vocab_size = base_cfg->vocab_size;
+    batch_scheduler_config.max_draft_vocab_size = base_cfg->vocab_size;
+    // Set to draft_vocab_size for pruned draft model
+    if (IsEagle3Active(base_cfg->eagle3, batch_scheduler_config.eagle3_step_num) &&
+        base_cfg->eagle3->draft_vocab_size != base_cfg->eagle3->vocab_size) {
+      batch_scheduler_config.max_draft_vocab_size = base_cfg->eagle3->draft_vocab_size;
+    }
     KLLM_LOG_DEBUG << "Batch Scheduler Config Max Batch Size= " << batch_scheduler_config.max_batch_size
                    << ", Max Vocab Size= " << batch_scheduler_config.max_vocab_size
                    << ", max_pp_batch_num=" << batch_scheduler_config.max_pp_batch_num;

@@ -103,6 +103,16 @@ class DeepSeekV3Model : public CommonModel {
 
   Status LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode = RunMode::kMain) override;
 
+  // EAGLE3/KUNLUN sub-forward staging (no-ops without a draft runtime). SetDraftRowOffset overrides the
+  // BaseModel hook (ModelExecutor stages the kContext/kDecode row base); SetDraftConsumesAux overrides the
+  // ModelDelegate hook (the decoder marks draft step 0). Both simply forward to the runtime.
+  void SetDraftRowOffset(size_t row_offset) override {
+    if (eagle3_draft_) eagle3_draft_->SetRowOffset(row_offset);
+  }
+  void SetDraftConsumesAux(bool consumes_aux) override {
+    if (eagle3_draft_) eagle3_draft_->SetConsumesAux(consumes_aux);
+  }
+
  protected:
   using CommonModel::GetHiddenUnitBufferTensors;
 

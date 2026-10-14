@@ -7,9 +7,9 @@
 #include <memory>
 #include <vector>
 
-#include "device/common_device.h"
 #include "fmt/core.h"
 #include "runtime/profile_metrics.h"
+#include "utils/logger.h"
 
 namespace ksana_llm {
 
@@ -31,6 +31,10 @@ Eagle3LlamaDecoderLayer::Eagle3LlamaDecoderLayer(int layer_idx, LayerCreationCon
   // Concatenate along the feature dimension, giving attention its 2 * hidden_size input.
   concat_layer_->Init({size_t{1}}, draft_creation_context.runtime_config, draft_creation_context.context,
                       draft_creation_context.rank);
+
+  copy_layer_ = std::make_shared<CopyLayer>();
+  copy_layer_->Init({}, draft_creation_context.runtime_config, draft_creation_context.context,
+                    draft_creation_context.rank);
 
   // The draft is neox-style with full-dimension RoPE and no QKV bias; its fused QKV weight is stored under
   // the name MultiHeadAttention derives from layer_idx, so the module works unchanged despite the input
@@ -65,9 +69,9 @@ Status Eagle3LlamaDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
     STATUS_CHECK_RETURN(fc_->Forward(aux_hidden, residual_buffer));
   } else {
     // Later draft steps chain from their own previous output. Copying it into residual_buffer keeps the
-    // rest of this function identical between the two cases.
-    MemcpyAsync(residual_buffer[0].GetPtr<void>(), aux_hidden.GetPtr<void>(), aux_hidden.GetTotalBytes(),
-                MEMCPY_DEVICE_TO_DEVICE, forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+    // rest of this function identical between the two cases. CopyLayer launches a copy kernel on KUNLUN,
+    // where a DMA MemcpyAsync is not ordered against this stream's surrounding kernels.
+    STATUS_CHECK_RETURN(copy_layer_->Forward(&aux_hidden, &residual_buffer[0]));
     residual_buffer[0].shape = aux_hidden.shape;
     residual_buffer[0].dtype = aux_hidden.dtype;
   }

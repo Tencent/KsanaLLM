@@ -160,6 +160,13 @@ struct ForwardRequest {
   // |     GPU0   |     GPU1    |     GPU2   |     GPU3    |
   uint32_t attn_dp_group_id = 0;
 
+  // KUNLUN EAGLE3 draft_step=0: when this draft batch contains any request with q_seq_len>1
+  // (the previous verify step accepted draft tokens), the whole batch is forced to kFlash
+  // (extend attention) because KUNLUN paged attention only supports q_seq_len==1. Only ever
+  // set on KUNLUN (in ModelBuilder::BuildModelInput); stays false and inert on CUDA/ACL. The
+  // flag lives on the per-forward ForwardRequest copy, so it resets every BuildModelInput.
+  bool force_flash_attention = false;
+
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
   // NOTE(xingjinglu)When ENABLE_CUDA, if enable_blocked_multi_token_fowarding_kv is true, it
   // will use the variable the same as ACL. Now, regardless of whether enable_blocked_multi_token_fowarding_kv is
@@ -240,6 +247,12 @@ struct ForwardRequest {
     // prompt) have GetInputIdsLength() <= threshold and would otherwise hit
     // the kPage branch below — which has no dispatch hook — orphaning Decode.
     if (kv_to_remote) {
+      return ForwardRequestType::kFlash;
+    }
+    // KUNLUN EAGLE3 draft_step=0 override: forced to flash so the draft's (n_accepted+1) new
+    // tokens attend the cached draft-KV prefix (extend), which KUNLUN paged cannot do (q==1 only).
+    // Placed after the remote checks so PD-disaggregation KV-remote semantics keep priority.
+    if (force_flash_attention) {
       return ForwardRequestType::kFlash;
     }
     if (GetInputIdsLength() <= GetDecodeTokenNumThreshold() && kv_cached_token_num > 0) {

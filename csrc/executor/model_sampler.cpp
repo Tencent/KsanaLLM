@@ -150,7 +150,8 @@ Status ModelSampler::LaunchSampling(std::shared_ptr<NewModelOutput> model_output
   GenerateAndApplyBitmask(model_output->schedule_output->executor_running_reqs, sampling_output->sampling_reqs);
 
   return sampler_->LaunchSampling(sampling_output->sampling_reqs, context_->device->GetPrimaryComputeStream(),
-                                  model_output->sampling_probs_output, model_output->slot_index);
+                                  model_output->sampling_probs_output, model_output->slot_index,
+                                  model_output->run_mode);
 }
 
 Status ModelSampler::FinalizeSampling(std::shared_ptr<NewModelOutput> model_output) {

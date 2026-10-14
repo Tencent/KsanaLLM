@@ -24,16 +24,28 @@ constexpr size_t AUX_LAYER_INPUT_NUM = 3;
 
 inline std::vector<uint32_t> ResolveAuxLayerInputs(const nlohmann::json& config_json, uint32_t target_num_layer) {
   std::vector<uint32_t> aux_layer_inputs;
-  // EAGLE3 training scripts name this key inconsistently; accept both spellings before falling back.
-  for (const char* const key : {"eagle_aux_hidden_state_layer_ids", "aux_hidden_state_layer_ids"}) {
-    if (!config_json.contains(key)) {
-      continue;
+  bool from_explicit_config = false;
+  // The key may sit at the draft config top level or nested under "eagle_config" (Kimi-K2.6 style).
+  // EAGLE3 training scripts also name it inconsistently; accept both spellings before falling back.
+  std::vector<const nlohmann::json*> scopes = {&config_json};
+  if (config_json.contains("eagle_config") && config_json.at("eagle_config").is_object()) {
+    scopes.push_back(&config_json.at("eagle_config"));
+  }
+  for (const nlohmann::json* scope : scopes) {
+    for (const char* const key : {"eagle_aux_hidden_state_layer_ids", "aux_hidden_state_layer_ids"}) {
+      if (!scope->contains(key)) {
+        continue;
+      }
+      KLLM_CHECK_WITH_INFO(scope->at(key).is_array() && !scope->at(key).empty(),
+                           fmt::format("EAGLE3 '{}' must be a non-empty array of target layer ids.", key));
+      aux_layer_inputs = scope->at(key).get<std::vector<uint32_t>>();
+      from_explicit_config = true;
+      KLLM_LOG_INFO << fmt::format("EAGLE3 aux layer inputs taken from draft config key '{}'.", key);
+      break;
     }
-    KLLM_CHECK_WITH_INFO(config_json.at(key).is_array() && !config_json.at(key).empty(),
-                         fmt::format("EAGLE3 '{}' must be a non-empty array of target layer ids.", key));
-    aux_layer_inputs = config_json.at(key).get<std::vector<uint32_t>>();
-    KLLM_LOG_INFO << fmt::format("EAGLE3 aux layer inputs taken from draft config key '{}'.", key);
-    break;
+    if (from_explicit_config) {
+      break;
+    }
   }
   if (aux_layer_inputs.empty()) {
     // The default {2, N/2, N-3} first becomes three distinct in-range ids at N=7. Check before
@@ -134,6 +146,13 @@ inline void ParseEagle3DraftConfig(const std::string& model_dir, uint32_t target
                                    "integration reuses the target embedding and has no vocabulary remapping path.",
                                    parsed_config.vocab_size, target_vocab_size));
 
+  // Hot-token pruned drafts keep the target embedding but ship a narrow lm_head plus a d2t diff map.
+  // Equal (or absent) means a full-vocab draft that needs no mapping.
+  parsed_config.draft_vocab_size = config_json.value("draft_vocab_size", parsed_config.vocab_size);
+  KLLM_CHECK_WITH_INFO(parsed_config.draft_vocab_size <= parsed_config.vocab_size,
+                       fmt::format("EAGLE3 draft draft_vocab_size {} exceeds vocab_size {}.",
+                                   parsed_config.draft_vocab_size, parsed_config.vocab_size));
+
   parsed_config.intermediate_size = config_json.value("intermediate_size", 0u);
   parsed_config.head_num = config_json.value("num_attention_heads", 0u);
   parsed_config.kv_head_num = config_json.value("num_key_value_heads", parsed_config.head_num);
@@ -181,12 +200,13 @@ inline void ParseEagle3DraftConfig(const std::string& model_dir, uint32_t target
 
   KLLM_LOG_INFO << fmt::format(
       "Detected EAGLE3 draft at {}: hidden_size={}, intermediate_size={}, head_num={}, kv_head_num={}, "
-      "head_dim={}, vocab_size={}, rms_norm_eps={}, rope_theta={}, rope_type={}, rope_factor={}, "
-      "rope_attention_factor={}, aux_layer_inputs={}, draft_layer_idx={}",
+      "head_dim={}, vocab_size={}, draft_vocab_size={}, rms_norm_eps={}, rope_theta={}, rope_type={}, "
+      "rope_factor={}, rope_attention_factor={}, aux_layer_inputs={}, draft_layer_idx={}",
       draft_model_path, parsed_config.hidden_size, parsed_config.intermediate_size, parsed_config.head_num,
-      parsed_config.kv_head_num, parsed_config.size_per_head, parsed_config.vocab_size, parsed_config.rms_norm_eps,
-      parsed_config.rope_theta, rope.type, rope.factor, rope.yarn_attention_factor,
-      Vector2Str(parsed_config.aux_layer_inputs), parsed_config.draft_layer_idx);
+      parsed_config.kv_head_num, parsed_config.size_per_head, parsed_config.vocab_size,
+      parsed_config.draft_vocab_size, parsed_config.rms_norm_eps, parsed_config.rope_theta, rope.type,
+      rope.factor, rope.yarn_attention_factor, Vector2Str(parsed_config.aux_layer_inputs),
+      parsed_config.draft_layer_idx);
 }
 
 inline bool HasEagle3Draft(const Eagle3DraftConfig& eagle3_config) { return !eagle3_config.draft_model_path.empty(); }
@@ -212,9 +232,9 @@ inline void FillEagle3DraftModelConfig(const BaseModelConfig& target, LlamaModel
   KLLM_CHECK_WITH_INFO(eagle3_config.architecture == Eagle3Architecture::kLlamaForCausalLMEagle3,
                        fmt::format("EAGLE3 draft architecture '{}' is not implemented.",
                                    GetEagle3ArchitectureName(eagle3_config.architecture)));
-  KLLM_CHECK_WITH_INFO(eagle3_config.rope_scaling_factor_config.type == "yarn",
-                       fmt::format("EAGLE3 draft expects rope_scaling.type 'yarn', got '{}'.",
-                                   eagle3_config.rope_scaling_factor_config.type));
+  const std::string& rope_type = eagle3_config.rope_scaling_factor_config.type;
+  KLLM_CHECK_WITH_INFO(rope_type == "yarn" || rope_type == "default",
+                       fmt::format("EAGLE3 draft expects rope_scaling.type 'yarn' or 'default', got '{}'.", rope_type));
   draft.weight_data_type = target.weight_data_type;
   draft.model_format = target.model_format;
   draft.model_dir = target.model_dir;

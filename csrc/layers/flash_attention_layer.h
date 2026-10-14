@@ -93,6 +93,14 @@ class FlashAttentionLayer : public AttentionLayer {
     const Tensor* qlod;
     // DEVICE mirror of qlod.
     const Tensor* qlod_device;
+    // ── EXTEND (EAGLE3 draft, draft_step=0) ────────────────────────────────────────────────
+    // kvlod non-null => read the cached-KV prefix from the paged draft pool (q_seq_len != kv_seq_len).
+    // null => pure prefill: the layer aliases kvlod=qlod and leaves block_table unused (behaviour
+    // unchanged). block_size comes from block_token_num_; max_blocks_per_seq from atb_attention_attr[1];
+    // the kernel derives prefix_len = kvlod[i]-qlod[i] per seq, so no cachelod field is needed.
+    const Tensor* kvlod = nullptr;         // HOST  int32 [batch_size+1] = dp_input_offset_int32_host_tensor
+    const Tensor* kvlod_device = nullptr;  // DEVICE int32 [batch_size+1] = dp_input_offset_int32_tensor
+    const Tensor* block_table = nullptr;   // DEVICE int32 = draft_layers_block_table
     // Whether this prefill batch populates the kv-cache tensors.
     bool use_cache;
   };

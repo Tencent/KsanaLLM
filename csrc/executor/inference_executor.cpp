@@ -22,6 +22,7 @@
 #include "ipc/functions/create_block_manager.h"
 #include "model_loader/weight_loader/model_weight_loader.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "models/eagle3/eagle3_draft_config.h"
 #include "pd_v2/configure/pd_v2_connector_config_builder.h"
 #include "pd_v2/public/pd_v2_connector_bootstrap.h"
 #include "profiler/profiler.h"
@@ -127,8 +128,64 @@ void InferenceExecutor::LoadWeights() {
   weight_ = dev_weight;
   model_runner_->SetModelWeight(weight_);
   model_instance_->SetModelWeight(weight_);
+
+  // EAGLE3 pruned draft: publish the resident d2t hot-token map to the sampler.
+  InjectEagle3D2TMapIntoSampler(dev_weight);
+
   // 此刻 SWA 布局已注册且早于引擎下发 CreateBlockManager（见函数注释），补建一次。
   EnsureSwaBlockAllocatorManager();
+}
+
+// EAGLE3 pruned draft: publish the resident d2t hot-token map to the sampler.
+// Absence means a full-vocab draft or a non-EAGLE3 model.
+//
+// ORDERING: LoadWeights() runs on the weight-load IPC, which fires well BEFORE
+// ExecutorRuntime::Initialize() constructs the ModelSampler (observed: weights at ~5-33s, sampler
+// at ~60s). So GetModelSampler() is normally still null here and a direct injection would be
+// silently dropped -> draft_token_map_ stays null -> the sampler falls back to full target-vocab
+// sampling with no d2t remap (0% draft acceptance). Inject now only if the sampler already exists;
+// otherwise defer to the post-init hook, which fires at the end of Initialize() once the sampler
+// is constructed.
+void InferenceExecutor::InjectEagle3D2TMapIntoSampler(const std::shared_ptr<ModelWeight>& dev_weight) {
+  bool has_d2t_map = false;
+  for (const auto& weight_name : dev_weight->GetWeightNames()) {
+    if (weight_name == "eagle3.d2t.hot_token_id") {
+      has_d2t_map = true;
+      break;
+    }
+  }
+  if (!has_d2t_map) {
+    return;
+  }
+
+  // Capture dev_weight by value so the resident map outlives this scope regardless of when the
+  // deferred callback runs; it is the same object as weight_ and stays alive for the model's life.
+  auto inject_d2t = [this, dev_weight]() -> bool {
+    auto model_sampler = executor_runtime_ != nullptr ? executor_runtime_->GetModelSampler() : nullptr;
+    auto sampler = model_sampler != nullptr ? model_sampler->GetSampler() : nullptr;
+    if (sampler == nullptr) {
+      return false;
+    }
+    const Tensor& hot_token_id = dev_weight->GetWeightTensor("eagle3.d2t.hot_token_id");
+    sampler->SetDraftTokenMap(hot_token_id.GetPtr<int32_t>(), static_cast<int64_t>(hot_token_id.shape[0]));
+    KLLM_LOG_INFO << "EAGLE3 d2t hot-token map injected into the sampler: " << hot_token_id.shape[0]
+                  << " entries.";
+    return true;
+  };
+  // A pruned draft running without its d2t map would emit draft-vocab ids as target ids — wrong tokens.
+  if (!inject_d2t()) {
+    if (executor_runtime_ != nullptr) {
+      executor_runtime_->RegisterPostInitCallback([inject_d2t]() {
+        if (!inject_d2t()) {
+          KLLM_THROW("EAGLE3 d2t hot-token map: sampler unavailable at post-init; refusing to run the "
+                     "pruned draft unmapped.");
+        }
+      });
+    } else {
+      KLLM_THROW("EAGLE3 d2t hot-token map: executor_runtime_ is null during weight loading; cannot "
+                 "inject or defer the draft token map.");
+    }
+  }
 }
 
 // SWA 布局在模型加载期（ResetPipelineConfig IPC）才注册，晚于 Initialize()；引擎在 LoadWeights 返回后才建组下发。
@@ -166,6 +223,12 @@ Status InferenceExecutor::Initialize() {
 
   batch_scheduler_config.max_batch_size = max_batch_size;
   batch_scheduler_config.max_vocab_size = max_vocab_size;
+  // Set to draft_vocab_size for pruned draft model
+  batch_scheduler_config.max_draft_vocab_size = base_cfg->vocab_size;
+  if (IsEagle3Active(base_cfg->eagle3, batch_scheduler_config.eagle3_step_num) &&
+      base_cfg->eagle3->draft_vocab_size != base_cfg->eagle3->vocab_size) {
+    batch_scheduler_config.max_draft_vocab_size = base_cfg->eagle3->draft_vocab_size;
+  }
 
   // 与 Engine 相同：在构造 ModelInstance / Sampler 之前完成启动期 gate 判定。
   FastPathController::GetInstance().InitializeAtStartup(batch_scheduler_config, runtime_config, base_cfg->type);

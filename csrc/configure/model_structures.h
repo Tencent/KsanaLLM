@@ -343,6 +343,7 @@ struct Eagle3DraftConfig {
   uint32_t kv_head_num = 0;
   uint32_t size_per_head = 0;
   uint32_t vocab_size = 0;
+  uint32_t draft_vocab_size = 0;  // Draft lm_head vocabulary for hot-token pruned model, falls back to vocab_size.
   int max_position_embeddings = 0;
   float rms_norm_eps = 1e-6f;
   float rope_theta = 50000.0f;

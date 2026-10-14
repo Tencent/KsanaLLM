@@ -209,6 +209,63 @@ TEST_F(Eagle3DraftConfigTest, ParseRejectsRecognizedButIncompatibleDraft) {
   EXPECT_THROW(ParseEagle3DraftConfig(model_dir_.string(), 10, 16, 64, config), std::runtime_error);
 }
 
+// Explicit draft_vocab_size (pruned hot-token draft) parses through; an absent field falls back to
+// vocab_size (full-vocab draft); a value exceeding vocab_size is rejected at parse time.
+TEST_F(Eagle3DraftConfigTest, ParsesDraftVocabSizeWithFallbackAndRangeCheck) {
+  auto config_json = MakeDraftConfig();
+  config_json["draft_vocab_size"] = 32;
+  WriteDraftConfig(config_json);
+  Eagle3DraftConfig config;
+  ParseEagle3DraftConfig(model_dir_.string(), 10, 16, 64, config);
+  EXPECT_EQ(config.draft_vocab_size, 32u);
+  EXPECT_NE(config.draft_vocab_size, config.vocab_size);
+
+  config_json = MakeDraftConfig();
+  WriteDraftConfig(config_json);
+  Eagle3DraftConfig fallback_config;
+  ParseEagle3DraftConfig(model_dir_.string(), 10, 16, 64, fallback_config);
+  EXPECT_EQ(fallback_config.draft_vocab_size, fallback_config.vocab_size);
+
+  config_json = MakeDraftConfig();
+  config_json["draft_vocab_size"] = 65;
+  WriteDraftConfig(config_json);
+  Eagle3DraftConfig oversized_config;
+  EXPECT_THROW(ParseEagle3DraftConfig(model_dir_.string(), 10, 16, 64, oversized_config), std::runtime_error);
+}
+
+// Default rope (kunlun custom draft: "rope_scaling": null): parse leaves the rope struct at its
+// defaults (type "default"), and FillEagle3DraftModelConfig accepts it alongside yarn. The rope_scaling
+// object path already has coverage via the yarn tests.
+TEST_F(Eagle3DraftConfigTest, AcceptsDefaultRopeDraft) {
+  auto config_json = MakeDraftConfig();
+  config_json["rope_scaling"] = nullptr;
+  config_json["draft_vocab_size"] = 32;
+  WriteDraftConfig(config_json);
+
+  Eagle3DraftConfig config;
+  ParseEagle3DraftConfig(model_dir_.string(), 10, 16, 64, config);
+  EXPECT_EQ(config.rope_scaling_factor_config.type, "default");
+  EXPECT_FLOAT_EQ(config.rope_scaling_factor_config.factor, 1.0f);
+  EXPECT_EQ(config.max_position_embeddings, 8192);
+
+  // Fill must not throw for the default-rope draft (previously yarn-only).
+  QuantConfig quant;
+  MlaConfig mla;
+  MoeConfig moe;
+  BaseModelConfig target;
+  target.eagle3 = &config;
+  target.quant = &quant;
+  target.mla = &mla;
+  target.moe = &moe;
+  target.weight_data_type = TYPE_BF16;
+  target.model_format = ModelFormat::PYTORCH_BIN;
+  target.model_dir = "/synthetic";
+  LlamaModelConfig draft_cfg;
+  FillEagle3DraftModelConfig(target, draft_cfg);
+  EXPECT_EQ(draft_cfg.max_position_embeddings, config.max_position_embeddings);
+  EXPECT_EQ(draft_cfg.rope_scaling_factor_config.type, "default");
+}
+
 TEST_F(Eagle3DraftConfigTest, ActiveHelpersRequireBothDraftAndPositiveStepCount) {
   Eagle3DraftConfig config;
   EXPECT_FALSE(HasEagle3Draft(config));

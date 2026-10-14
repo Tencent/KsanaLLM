@@ -690,6 +690,230 @@ TEST_F(KunlunFlashAttentionTest, LodDevicePtrPathMatchesFallback) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// FlashAttentionLayer EXTEND path (EAGLE3 draft, draft_step=0): q_seq_len != kv_seq_len.
+// Sets kvlod/kvlod_device/block_table so ForwardT takes the extend branch: kv = cached prefix
+// (pre-filled in the paged draft pool, addressed by block_table) + new tokens; q = new tokens.
+// This is the layer-level counterpart to the numeric kernel oracle in
+// kunlun_attention_kernel_test.cpp (FlashAttentionContextExtend*Consistency). Here we assert the
+// wiring runs end-to-end (extend branch selection, max_seq_q from qlod deltas, block_size/
+// max_blocks) and that step-4 KV scatter wrote exactly the Σnew new-token slots (no overrun).
+// ─────────────────────────────────────────────────────────────────────────────
+TEST_F(KunlunFlashAttentionTest, ForwardFloat16Extend) {
+  constexpr int kQkvDim = (kNumHeads + 2 * kNumKvHeads) * kHeadDim;
+  constexpr int kOutDim = kNumHeads * kHeadDim;
+
+  // Extend geometry: per-seq (prefix, new). Prefix already in the draft pool; q = new tokens.
+  constexpr int kPrefix0 = 5, kNew0 = 3;    // seq0 full = 8
+  constexpr int kPrefix1 = 2, kNew1 = 2;    // seq1 full = 4
+  constexpr int kNewTotal = kNew0 + kNew1;  // 5  (== qkv->shape[0])
+  constexpr int kFull0 = kPrefix0 + kNew0;  // 8
+  constexpr int kFull1 = kPrefix1 + kNew1;  // 4
+  static_assert(kNewTotal <= kTotalTokenNum, "SetupForTest sizes workspace for kTotalTokenNum tokens");
+
+  // Prefix occupies one block per seq (prefix <= block_token_num=16):
+  //   seq0 prefix -> block 0 slots {0..4};  seq1 prefix -> block 1 slots {16,17}
+  // New tokens continue in the same block AFTER the prefix:
+  //   seq0 new -> slots {5,6,7};            seq1 new -> slots {18,19}
+  const std::vector<int32_t> kPrefixSlots0 = {0, 1, 2, 3, 4};
+  const std::vector<int32_t> kPrefixSlots1 = {16, 17};
+  const std::vector<int32_t> kNewSlots = {5, 6, 7, 18, 19};
+  constexpr int kMaxBlocksPerSeq = 1;  // prefix <= 16 => 1 block/seq
+
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+
+  // k/v_cache physical layout (what reshape_and_cache writes / the FA kernel reads):
+  //   [num_blocks, num_kv_heads, block_token_num, head_dim]  (head-major within a block).
+  //   slot s -> block = s / block_token_num, pos = s % block_token_num.
+  // See kunlun_attention_kernel_test.cpp lines 419-420, 481, 502 for the authoritative index.
+  auto cache_idx = [](int slot, int h, int d) {
+    int blk = slot / kBlockTokenNum;
+    int pos = slot % kBlockTokenNum;
+    return ((static_cast<size_t>(blk) * kNumKvHeads + h) * kBlockTokenNum + pos) * kHeadDim + d;
+  };
+  const size_t kCacheElems = static_cast<size_t>(kMaxBlockNum) * kBlockTokenNum * kNumKvHeads * kHeadDim;
+
+  // ── qkv: NEW tokens only [kNewTotal, qkv_dim] ────────────────────────────
+  Tensor qkv_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                    {static_cast<size_t>(kNewTotal), static_cast<size_t>(kQkvDim)});
+  {
+    std::vector<float> f(kNewTotal * kQkvDim);
+    for (auto& v : f) v = dist(rng);
+    auto h = ToFloat16(f);
+    MemcpyAsync(qkv_tensor.GetPtr<void>(), h.data(), h.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  // ── rotary_embedding_pos [kNewTotal] (RoPE skipped: cos_sin_cache nullptr) ─
+  Tensor rotary_pos(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {static_cast<size_t>(kNewTotal)});
+  {
+    std::vector<int64_t> positions = {kPrefix0, kPrefix0 + 1, kPrefix0 + 2, kPrefix1, kPrefix1 + 1};
+    MemcpyAsync(rotary_pos.GetPtr<void>(), positions.data(), positions.size() * sizeof(int64_t),
+                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+  }
+
+  // ── slot_mapping [layer_num * slot_mapping_dim_1], dim_1 = kNewTotal ──────
+  const int kSlotDim = kNewTotal;
+  Tensor slot_mapping(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kLayerNum * kSlotDim)});
+  {
+    std::vector<int32_t> slots(kLayerNum * kSlotDim);
+    for (int layer = 0; layer < kLayerNum; ++layer)
+      for (int t = 0; t < kSlotDim; ++t) slots[layer * kSlotDim + t] = kNewSlots[t];
+    MemcpyAsync(slot_mapping.GetPtr<void>(), slots.data(), slots.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  // ── k_cache / v_cache: zero-init, prefix slots pre-filled with random KV ──
+  // Physical layout [num_blocks, num_kv_heads, block_token_num, head_dim] (see cache_idx above).
+  Tensor k_cache(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                 {static_cast<size_t>(kMaxBlockNum), static_cast<size_t>(kNumKvHeads),
+                  static_cast<size_t>(kBlockTokenNum), static_cast<size_t>(kHeadDim)});
+  Tensor v_cache(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                 {static_cast<size_t>(kMaxBlockNum), static_cast<size_t>(kNumKvHeads),
+                  static_cast<size_t>(kBlockTokenNum), static_cast<size_t>(kHeadDim)});
+  {
+    std::vector<float> fk(kCacheElems, 0.0f), fv(kCacheElems, 0.0f);
+    auto fill_prefix = [&](const std::vector<int32_t>& slots) {
+      for (int slot : slots)
+        for (int h = 0; h < kNumKvHeads; ++h)
+          for (int d = 0; d < kHeadDim; ++d) {
+            fk[cache_idx(slot, h, d)] = dist(rng);
+            fv[cache_idx(slot, h, d)] = dist(rng);
+          }
+    };
+    fill_prefix(kPrefixSlots0);
+    fill_prefix(kPrefixSlots1);
+    auto hk = ToFloat16(fk);
+    auto hv = ToFloat16(fv);
+    MemcpyAsync(k_cache.GetPtr<void>(), hk.data(), hk.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    MemcpyAsync(v_cache.GetPtr<void>(), hv.data(), hv.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  // ── seq_len_host [batch]: FULL lengths (extend derives max_seq_kv from here) ─
+  Tensor seq_len_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize)});
+  {
+    int32_t* p = seq_len_host.GetPtr<int32_t>();
+    p[0] = kFull0;
+    p[1] = kFull1;
+  }
+
+  // ── atb_attention_attr [2]: [0]=slot_mapping_dim_1, [1]=max_blocks_per_seq ─
+  Tensor atb_attr(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2});
+  {
+    uint64_t* p = atb_attr.GetPtr<uint64_t>();
+    p[0] = static_cast<uint64_t>(kSlotDim);
+    p[1] = static_cast<uint64_t>(kMaxBlocksPerSeq);
+  }
+
+  // ── qlod: new-token cumsum; kvlod: full cumsum (prefix_len = kvlod-qlod) ──
+  Tensor qlod_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    int32_t* p = qlod_host.GetPtr<int32_t>();
+    p[0] = 0;
+    p[1] = kNew0;
+    p[2] = kNew0 + kNew1;
+  }
+  Tensor qlod_dev(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    std::vector<int32_t> lod = {0, kNew0, kNew0 + kNew1};
+    MemcpyAsync(qlod_dev.GetPtr<void>(), lod.data(), lod.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+  Tensor kvlod_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    int32_t* p = kvlod_host.GetPtr<int32_t>();
+    p[0] = 0;
+    p[1] = kFull0;
+    p[2] = kFull0 + kFull1;
+  }
+  Tensor kvlod_dev(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    std::vector<int32_t> lod = {0, kFull0, kFull0 + kFull1};
+    MemcpyAsync(kvlod_dev.GetPtr<void>(), lod.data(), lod.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  // ── block_table [batch, max_blocks_per_seq] DEVICE int32: prefix blocks ───
+  Tensor block_table(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                     {static_cast<size_t>(kBatchSize), static_cast<size_t>(kMaxBlocksPerSeq)});
+  {
+    std::vector<int32_t> bt = {0, 1};  // seq0 -> block 0, seq1 -> block 1
+    MemcpyAsync(block_table.GetPtr<void>(), bt.data(), bt.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  Tensor output_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                       {static_cast<size_t>(kNewTotal), static_cast<size_t>(kOutDim)});
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  TestableFlashAttentionLayer layer;
+  layer.SetupForTest(context_, TYPE_FP16);
+
+  FlashAttentionLayer::KunlunForwardParams params;
+  params.qkv = &qkv_tensor;
+  params.rotary_embedding_pos = &rotary_pos;
+  params.layers_slot_mapping = &slot_mapping;
+  params.k_cache_blocks_base = &k_cache;
+  params.v_cache_blocks_base = &v_cache;
+  params.seq_len_host = &seq_len_host;
+  params.batch_size = kBatchSize;
+  params.max_tokens = kNewTotal;
+  params.layer_block_num = 0;
+  params.atb_attention_attr = &atb_attr;
+  params.query_layernorm_weight = nullptr;  // this draft path has no QK-norm
+  params.key_layernorm_weight = nullptr;
+  params.qlod = &qlod_host;
+  params.qlod_device = &qlod_dev;
+  params.kvlod = &kvlod_host;         // <-- extend geometry (full-length cumsum)
+  params.kvlod_device = &kvlod_dev;
+  params.block_table = &block_table;  // <-- extend = (block_table != nullptr)
+  params.use_cache = true;
+
+  Status status = layer.Forward(params, &output_tensor);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  ASSERT_TRUE(status.OK()) << "FlashAttentionLayer::Forward() extend failed: " << status.ToString();
+
+  EXPECT_EQ(output_tensor.shape[0], static_cast<size_t>(kNewTotal));
+  EXPECT_EQ(output_tensor.shape[1], static_cast<size_t>(kOutDim));
+
+  // Output: finite + nonzero (extend attention actually ran over prefix+new).
+  std::vector<uint16_t> out_f16(kNewTotal * kOutDim);
+  MemcpyAsync(out_f16.data(), output_tensor.GetPtr<void>(), out_f16.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  int nonzero_count = 0;
+  for (size_t i = 0; i < out_f16.size(); ++i) {
+    float v = HalfToFp32<float16>(out_f16[i]);
+    ASSERT_TRUE(std::isfinite(v)) << "NaN/Inf at extend output[" << i << "]";
+    if (std::fabs(v) > 1e-7f) ++nonzero_count;
+  }
+  EXPECT_GT(nonzero_count, 0) << "All extend outputs zero — extend FA likely not running";
+
+  // Step-4 scatter: exactly the Σnew new-token slots must have been written (they were zero
+  // pre-Forward), while a slot outside {prefix ∪ new} must remain zero (scatter did not overrun).
+  std::vector<uint16_t> k_after(kCacheElems);
+  MemcpyAsync(k_after.data(), k_cache.GetPtr<void>(), k_after.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  auto slot_nonzero = [&](int slot) {
+    for (int h = 0; h < kNumKvHeads; ++h)
+      for (int d = 0; d < kHeadDim; ++d)
+        if (std::fabs(HalfToFp32<float16>(k_after[cache_idx(slot, h, d)])) > 1e-7f) return true;
+    return false;
+  };
+  for (int slot : kNewSlots) {
+    EXPECT_TRUE(slot_nonzero(slot)) << "new-token slot " << slot << " not written by step-4 scatter";
+  }
+  const int kUntouchedSlot = 10;  // block 0, past seq0's {0..7}: neither prefix nor new
+  EXPECT_FALSE(slot_nonzero(kUntouchedSlot)) << "scatter overran into untouched slot " << kUntouchedSlot;
+
+  KLLM_LOG_INFO << "FlashAttentionLayer::Forward() FP16 EXTEND: new_tokens=" << kNewTotal << " prefix=[" << kPrefix0
+                << "," << kPrefix1 << "] nonzero_out=" << nonzero_count;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // PagedAttentionLayer tests (decode path, 1 token per sequence)
 // Config: Qwen3-0.6B, batch=2, seq_len=[4,4], block_size=4, 4 blocks in cache
 // ─────────────────────────────────────────────────────────────────────────────

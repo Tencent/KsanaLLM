@@ -13,7 +13,7 @@
 #include "cache_manager/cache_layout/base_cache_layout.h"
 #include "configure/global_context.h"
 #include "device/common_device.h"
-#include "device/nvidia/nccl_utils.h"
+#include "layers/copy_layer.h"
 #include "models/base/buffer_manager.h"
 #include "models/base/fake_weight_for_test.h"
 #include "models/base/forwarding_context.h"
@@ -26,10 +26,17 @@
 #include "utils/memory_utils.h"
 #include "utils/singleton.h"
 
+#ifdef ENABLE_CUDA
+#  include "device/nvidia/nccl_utils.h"
+#endif
+#ifdef ENABLE_KUNLUN
+#  include "device/kunlun/bkcl_utils.h"
+#endif
+
 namespace ksana_llm {
 namespace {
 
-TEST(Eagle3DraftRuntimeTest, AuxSlotLookupAndCaptureMarkerNeedNoModel) {
+TEST(Eagle3DraftRuntimeTest, AuxSlotLookupAndConsumesAuxToggleNeedNoModel) {
   Eagle3DraftRuntime runtime;
   runtime.eagle3_config_.aux_layer_inputs = {2, 5, 8};
 
@@ -38,9 +45,15 @@ TEST(Eagle3DraftRuntimeTest, AuxSlotLookupAndCaptureMarkerNeedNoModel) {
   EXPECT_EQ(runtime.GetAuxSlot(8), 2);
   EXPECT_EQ(runtime.GetAuxSlot(7), -1);
 
+  // SetConsumesAux replaces the old MarkAuxHiddenCaptured marker: it drives whether the next draft step runs
+  // `fc` over the captured aux hidden, and the true edge resets the carried kDecode chain base for the sequence.
   EXPECT_FALSE(runtime.has_unconsumed_aux_hidden_);
-  runtime.MarkAuxHiddenCaptured();
+  runtime.carried_dec_base_ = 7;
+  runtime.SetConsumesAux(true);
   EXPECT_TRUE(runtime.has_unconsumed_aux_hidden_);
+  EXPECT_EQ(runtime.carried_dec_base_, 0u);
+  runtime.SetConsumesAux(false);
+  EXPECT_FALSE(runtime.has_unconsumed_aux_hidden_);
 }
 
 TEST(Eagle3DraftRuntimeTest, InitRejectsMissingTargetEagleConfigBeforeUsingGpuResources) {
@@ -195,7 +208,12 @@ class Eagle3DraftRuntimeCudaTest : public testing::Test {
     context_->global = std::make_shared<GlobalContext>(1, 1, 1, env_);
     context_->global->InitDistributedConfig();
     context_->device = std::make_shared<DeviceContext>(1);
+#ifdef ENABLE_CUDA
     context_->device->ext->InitNcclParam(GenerateNCCLUniqueID());
+#elif defined(ENABLE_KUNLUN)
+    // Single-card test: InitBkcl no-ops the real bkcl_init_rank when world_size <= 1.
+    context_->device->ext->InitBkcl(context_->device->GetDeviceId(), /*world_size=*/1);
+#endif
   }
 
   void TearDown() override {
@@ -306,6 +324,10 @@ TEST_F(Eagle3DraftRuntimeCudaTest, CaptureAuxHiddenCopiesRowsIntoRequestedSlot) 
   Eagle3DraftRuntime runtime;
   runtime.eagle3_config_.aux_layer_inputs = {2, 5, 8};
   runtime.aux_storage_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kTokenNum, kAuxSlotNum * kHiddenSize});
+  // This test drives CaptureAuxHidden without Init(), so wire the copy layer up the
+  // same way Init does; CaptureAuxHidden copies through it.
+  runtime.copy_layer_ = std::make_unique<CopyLayer>();
+  runtime.copy_layer_->Init({}, runtime_config_, context_, /*rank=*/0);
 
   std::vector<float> initial(kTokenNum * kAuxSlotNum * kHiddenSize, -1.0f);
   Memcpy(runtime.aux_storage_.GetPtr<void>(), initial.data(), runtime.aux_storage_.GetTotalBytes(),
@@ -316,15 +338,12 @@ TEST_F(Eagle3DraftRuntimeCudaTest, CaptureAuxHiddenCopiesRowsIntoRequestedSlot) 
   Memcpy(residual.GetPtr<void>(), input.data(), residual.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
   std::vector<Tensor> residual_buffer = {residual};
 
-  ForwardingContext forwarding_context{};
-  forwarding_context.SetContext(context_);
-  ASSERT_TRUE(runtime.CaptureAuxHidden(/*slot=*/1, residual_buffer, forwarding_context).OK());
+  ASSERT_TRUE(runtime.CaptureAuxHidden(/*slot=*/1, residual_buffer).OK());
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
   std::vector<float> output(initial.size());
   Memcpy(output.data(), runtime.aux_storage_.GetPtr<void>(), runtime.aux_storage_.GetTotalBytes(),
          MEMCPY_DEVICE_TO_HOST);
-  EXPECT_EQ(runtime.aux_hidden_token_num_, kTokenNum);
   for (size_t token = 0; token < kTokenNum; ++token) {
     for (size_t column = 0; column < kAuxSlotNum * kHiddenSize; ++column) {
       const float expected =
@@ -354,6 +373,43 @@ TEST_F(Eagle3DraftRuntimeCudaTest, InitAllocatesDraftRotaryCacheFromDraftYarnGeo
   EXPECT_EQ(runtime.cos_sin_cache_.dtype, runtime_config_.inter_data_type);
 }
 
+// Default rope (rope_scaling null, e.g. the kunlun custom draft): the cache is sized by the draft's
+// own max_position_embeddings. original_max_position_embeddings stays at its struct default (it is
+// only populated from a rope_scaling object), so the yarn formula would under-allocate.
+TEST_F(Eagle3DraftRuntimeCudaTest, InitAllocatesDraftRotaryCacheFromDraftDefaultGeometry) {
+  target_config_->rotary_embedding = 32;
+  eagle3_config_.rope_scaling_factor_config.type = "default";
+  // Distinctly smaller than max_position_embeddings so a wrong (yarn-formula) allocation fails the
+  // shape assertion rather than passing by coincidence.
+  eagle3_config_.rope_scaling_factor_config.original_max_position_embeddings = 64;
+  eagle3_config_.rope_scaling_factor_config.factor = 2.0f;
+  // Draft max_position_embeddings drives the default (non-yarn) cache size. Make it distinctly larger
+  // than the yarn formula result (original 64 * factor 2 = 128) so a wrong yarn allocation is caught.
+  eagle3_config_.max_position_embeddings = 256;
+  ASSERT_GT(eagle3_config_.max_position_embeddings, 128u);
+
+  auto weights = MakeWeights();
+  LayerCreationContext target_creation_context;
+  target_creation_context.Init(weights, context_, 0, pipeline_config_, *target_config_, runtime_config_,
+                               &buffer_manager_);
+  Tensor empty_compress_cos_sin_cache;
+  ModelCreationConfig target_creation_config;
+  Eagle3DraftHead draft_head;
+  Eagle3DraftRuntime runtime;
+  ASSERT_TRUE(
+      runtime.Init(target_creation_context, target_creation_config, empty_compress_cos_sin_cache, draft_head).OK());
+
+  EXPECT_EQ(runtime.cos_sin_cache_.shape,
+            (std::vector<size_t>{kHeadDim, static_cast<size_t>(eagle3_config_.max_position_embeddings)}));
+  EXPECT_EQ(runtime.cos_sin_cache_.dtype, runtime_config_.inter_data_type);
+}
+
+// This test drives the full ModelInput::ParseFromRequests path. On KUNLUN/ACL that path enters the ATB
+// KV-cache branch (PrepareATBKVCache / PrepareATBDraftKVCache, see model_input.cpp), which requires a
+// block_allocator_manager and the rest of the ATB tensor infrastructure (see the ATBKVCacheTest fixture
+// in model_input_test.cpp). Standing that harness up here would be disproportionate to what this test
+// verifies (the gather-builder call counts), so the ParseFromRequests portion stays CUDA-only.
+#ifdef ENABLE_CUDA
 TEST_F(Eagle3DraftRuntimeCudaTest, ModelInputPropagatesAndResetsIndependentDraftCacheGeometry) {
   PipelineConfig eagle3_pipeline_config = pipeline_config_;
   eagle3_pipeline_config.lower_nextn_layer_idx = kDraftLayerIdx;
@@ -409,6 +465,7 @@ TEST_F(Eagle3DraftRuntimeCudaTest, ModelInputPropagatesAndResetsIndependentDraft
   EXPECT_EQ(gather_builder.draft_forward_calls, 1u);
   DeviceSynchronize();
 }
+#endif  // ENABLE_CUDA
 
 TEST_F(Eagle3DraftRuntimeCudaTest, DecoderInstallsAndClearsGatherBuilderWithoutRunningModel) {
   auto cache_layout = std::make_shared<SyntheticEagle3ModelCacheLayout>();

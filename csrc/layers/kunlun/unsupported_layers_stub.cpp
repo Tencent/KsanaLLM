@@ -8,7 +8,6 @@
 #include "layers/all_reduce_residual_add_norm_layer.h"
 #include "layers/attn_res_layer.h"
 #include "layers/compressor_layer.h"
-#include "layers/concat_layer.h"
 #include "layers/dspark_layer.h"
 #include "layers/engram_compute.h"
 #include "layers/flash_dsv4_attention_layer.h"
@@ -95,15 +94,6 @@ Status AllReduceResidualAddNormLayer::Forward(const Tensor*, Tensor*, const Laye
 }
 Status AllReduceResidualAddNormLayer::Forward(const Tensor*, const Tensor*, Tensor*, const LayerExecContext&) {
   KLLM_THROW("AllReduceResidualAddNormLayer not supported on Kunlun.");
-}
-
-// ConcatLayer
-Status ConcatLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
-                         std::shared_ptr<Context> context, int rank) {
-  return BaseLayer::Init(parameters, runtime_config, context, rank);
-}
-Status ConcatLayer::Forward(const Tensor*, const Tensor*, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("ConcatLayer not supported on Kunlun.");
 }
 
 // MemAdjusterLayer

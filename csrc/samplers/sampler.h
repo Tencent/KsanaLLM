@@ -6,6 +6,7 @@
 #include <unordered_map>
 
 #include "configure/environment.h"
+#include "models/base/base_model.h"
 #include "runtime/sampling_request.h"
 #include "samplers/base/base_sampling.h"
 #include "samplers/topk/topk_sampling.h"
@@ -26,19 +27,31 @@ class Sampler {
   // slot: 与 ForwardingContext / NewModelInput 同名槽位编号。慢路径恒为 0。
   // build-ahead 在 0/1 间 ping-pong，使连续两步采样结果落到独立 device buffer。
   // host finalize 在下一步 sampling 前完成，因此 host buffer 无需双份。
-  Status Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream, size_t slot = 0);
+  // run_mode: 本步采样对应的 forward 模式（来自 NewModelOutput::run_mode）。非 kMain 且已注入
+  // draft token map 时，按 draft 词表采样并把结果映射回 target 词表；默认 kMain 保持原行为。
+  Status Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream, size_t slot = 0,
+                  RunMode run_mode = RunMode::kMain);
   Status LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
-                        std::vector<std::vector<float>>& probs_output, size_t slot = 0);
+                        std::vector<std::vector<float>>& probs_output, size_t slot = 0,
+                        RunMode run_mode = RunMode::kMain);
   Status FinalizeSampling(std::vector<SamplingRequest>& sampling_reqs, std::vector<std::vector<float>>& probs_output);
   Status SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_reqs, float* device_logits,
-                                 SamplingDeviceParameter& sampling_device_parameter, Stream& stream, size_t slot = 0);
+                                 SamplingDeviceParameter& sampling_device_parameter, Stream& stream, size_t slot = 0,
+                                 RunMode run_mode = RunMode::kMain);
 
   void SamplingParameterToDevice(bool use_top_k, bool use_top_p, bool use_temperature,
                                  SamplingDeviceParameter& sampling_device_parameter, Stream& stream, size_t slot = 0);
 
   Status PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sampling_reqs,
                                          SamplingDeviceParameter& sampling_device_parameter, float*& device_logits,
-                                         Stream& stream, size_t slot = 0);
+                                         Stream& stream, size_t slot = 0, RunMode run_mode = RunMode::kMain);
+
+  // EAGLE3 pruned-draft vocab mapping. The device map (hot_token_id[i] = d2t[i] + i) is injected after weight load;
+  // draft-vocab sampled ids are translated to target ids in SelectTopkTokens, before the TP broadcast and the D2H copy.
+  void SetDraftTokenMap(const int32_t* dev_table, int64_t table_len) {
+    draft_token_map_ = dev_table;
+    draft_token_map_len_ = table_len;
+  }
 
 #ifndef ENABLE_KUNLUN
   // CUDA: dual-slot ping-pong ring.
@@ -117,7 +130,7 @@ class Sampler {
 
   // Get the next tokens based on logits and the sampling parameters.
   void SelectTopkTokens(const SamplingDeviceParameter& sampling_device_parameter, float* const device_logits,
-                        Stream& stream, size_t slot = 0);
+                        Stream& stream, size_t slot = 0, RunMode run_mode = RunMode::kMain);
 
  private:
   // 选取 slot 对应的 device output tokens 起始指针 (slot 1 未分配时回落 slot 0).
@@ -136,6 +149,13 @@ class Sampler {
   TopkSampling* topk_sampling_{nullptr};
   void* device_buffer_{nullptr};
   uint32_t* device_output_tokens_;
+
+  // EAGLE3 pruned-draft hot-token map draft_vocab id -> target_vocab id. A nullptr falls back to no-op.
+  const int32_t* draft_token_map_ = nullptr;
+  int64_t draft_token_map_len_ = 0;
+  // Staging buffer for the d2t mapping.
+  uint32_t* device_token_map_buffer_ = nullptr;
+
   uint32_t* device_offset_;
   int* device_topKs_;
   float* device_topPs_;

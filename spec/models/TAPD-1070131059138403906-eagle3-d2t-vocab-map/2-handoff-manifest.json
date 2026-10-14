@@ -1,0 +1,17 @@
+{
+  "spec_dir": "spec/models/TAPD-1070131059138403906-eagle3-d2t-vocab-map/",
+  "produced_by_commit": "40a089df04d30039dbfae996f4c3988e23dc39e7",
+  "produced_at": "2026-09-18T16:10:00+08:00",
+  "unit_test_targets": [
+    "eagle3_draft_config_test",
+    "eagle3_draft_weight_loader_test",
+    "samplers_test",
+    "eagle3_draft_runtime_test",
+    "eagle3_llama_decoder_layer_test",
+    "kunlun_kernel_test"
+  ],
+  "integration_test_requested": true,
+  "retry_count": 0,
+  "max_retries": 3,
+  "prior_failure_summary": null
+}

@@ -57,6 +57,12 @@ class BaseModel {
   // Returns nullptr for models without MTP support.
   virtual DraftModelInterface* GetDraftModel() const { return nullptr; }
 
+  // EAGLE3/KUNLUN: stage the draft's aux/chain storage row base for the current sub-forward. On KUNLUN each
+  // main/draft step is split into a kContext then a kDecode forward; ModelExecutor sets this to the running
+  // row count of the preceding stage so the two sub-forwards do not overwrite each other at row 0. Default
+  // no-op (CUDA single-forward and non-EAGLE3 models keep row base 0).
+  virtual void SetDraftRowOffset(size_t /*row_offset*/) {}
+
   // Mark the next forward call as an MTP step. MtpDecoder calls this before Forward
   // to let CommonModel apply MTP-specific behavior (embedding, MHC, norm) without kNextN.
 

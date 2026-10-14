@@ -184,10 +184,15 @@ Status PagedAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
     PagedAttentionInputs inputs;
     inputs.qkv_tensor = &hidden_buffer_tensors_0[0];
     inputs.rotary_embedding_pos = &input_meta.rotary_embedding_pos;
-    inputs.layers_slot_mapping = &model_input->layers_slot_mapping;
-    inputs.layers_block_table = &model_input->layers_block_table;
-    inputs.k_cache_blocks_base = &model_input->k_cache_blocks_base;
-    inputs.v_cache_blocks_base = &model_input->v_cache_blocks_base;
+    // EAGLE3 draft: route to the draft pool ATB tensors (page-id slot/table values + draft k/v base).
+    inputs.layers_slot_mapping =
+        use_draft_kv_pool_ ? &model_input->draft_layers_slot_mapping : &model_input->layers_slot_mapping;
+    inputs.layers_block_table =
+        use_draft_kv_pool_ ? &model_input->draft_layers_block_table : &model_input->layers_block_table;
+    inputs.k_cache_blocks_base =
+        use_draft_kv_pool_ ? &model_input->draft_k_cache_blocks_base : &model_input->k_cache_blocks_base;
+    inputs.v_cache_blocks_base =
+        use_draft_kv_pool_ ? &model_input->draft_v_cache_blocks_base : &model_input->v_cache_blocks_base;
     // Decode seq_len is already in graph_seq_len_buf; pass the device buffer (no per-layer H2D).
     inputs.seq_len_host = &model_input->graph_seq_len_buf;
     inputs.forward_shape = &forward_context.forward_shape;

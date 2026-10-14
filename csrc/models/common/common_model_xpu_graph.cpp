@@ -95,7 +95,8 @@ Status CommonModel::DecodeForwardWithGraph(std::shared_ptr<ksana_llm::BaseWeight
   };
   auto finish_full_graph = [&]() {
     // Sampler is on the same compute stream; do not host-sync here.
-    forwarding_context.UpdateAfterForward(forward_reqs);
+    // full_forward implies run_mode == kMain; the parameter is passed explicitly for clarity.
+    forwarding_context.UpdateAfterForward(forward_reqs, run_mode);
     input_refit_layer_->Clear();
   };
   auto fallback_stream_failure = [&]() -> Status {

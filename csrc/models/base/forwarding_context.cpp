@@ -6,6 +6,7 @@
 
 #include <utility>
 
+#include "models/eagle3/eagle3_draft_config.h"
 #include "runtime/fast_path_controller.h"
 #include "utils/singleton.h"
 
@@ -347,6 +348,14 @@ void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const R
   vocab_size_ = base_cfg->vocab_size;
   vocab_size_pad_ = DivRoundUp(base_cfg->vocab_size, runtime_config.parallel_basic_config.tensor_parallel_size) *
                     runtime_config.parallel_basic_config.tensor_parallel_size;
+
+  // EAGLE3 pruned drafts emit a narrower lm_head. Falls back to vocab_size_.
+  draft_vocab_size_ = IsEagle3Active(base_cfg->eagle3, runtime_config.eagle3_step_num)
+                          ? base_cfg->eagle3->draft_vocab_size
+                          : vocab_size_;
+  draft_vocab_size_pad_ =
+      DivRoundUp(draft_vocab_size_, runtime_config.parallel_basic_config.tensor_parallel_size) *
+      runtime_config.parallel_basic_config.tensor_parallel_size;
   const DataType weight_type = base_cfg->weight_data_type;
 
   int head_num = base_cfg->head_num;
@@ -488,10 +497,15 @@ void ForwardingContext::UpdateBeforeForward(std::vector<ForwardRequest>& forward
   attn_ctx_.flag_tensor.template GetPtr<bool>()[0] = model_input->use_cache;
 }
 
-void ForwardingContext::UpdateAfterForward(std::vector<ForwardRequest>& forward_reqs) {
+void ForwardingContext::UpdateAfterForward(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode) {
   // Cast to float & Copy to logits buffer
-  attn_ctx_.forward_shape.shape = {forward_reqs[0].logits_offset * vocab_size_ * sizeof(float), vocab_size_,
-                                   vocab_size_pad_};
+  if (run_mode != RunMode::kMain) {
+    attn_ctx_.forward_shape.shape = {forward_reqs[0].logits_offset * draft_vocab_size_ * sizeof(float),
+                                     draft_vocab_size_, draft_vocab_size_pad_};
+  } else {
+    attn_ctx_.forward_shape.shape = {forward_reqs[0].logits_offset * vocab_size_ * sizeof(float), vocab_size_,
+                                     vocab_size_pad_};
+  }
 }
 
 }  // namespace ksana_llm

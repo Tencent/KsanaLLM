@@ -200,7 +200,13 @@ Status AttentionLayer::Init(const std::vector<std::any>& parameters, const Runti
         cache_mscale = yarn_get_mscale(scaling_factor, rope_scaling_factor_config.mscale) /
                        yarn_get_mscale(scaling_factor, rope_scaling_factor_config.mscale_all_dim);
       } else {
-        cache_mscale = (scaling_factor <= 1.0f) ? 1.0f : 0.1f * std::log(scaling_factor) + 1.0f;
+        // A precomputed attention_factor (set by the EAGLE3 draft to honor mscale/mscale_all_dim) overrides
+        // the plain-YaRN 0.1*ln(factor)+1 default; otherwise fall back to it. Mirrors nvidia/attention_layer.cpp.
+        const float common_mscale =
+            rope_scaling_factor_config.yarn_attention_factor >= 0.0f
+                ? rope_scaling_factor_config.yarn_attention_factor
+                : (scaling_factor <= 1.0f ? 1.0f : 0.1f * std::log(scaling_factor) + 1.0f);
+        cache_mscale = common_mscale;
       }
     }
 

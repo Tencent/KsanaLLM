@@ -55,6 +55,10 @@ cpp_test(inference_executor_pd_v2_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/inference_executor_pd_v2_test.cpp
   DEPS ${EXECUTOR_TEST_DEPS})
 
+cpp_test(inference_executor_eagle3_d2t_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/inference_executor_eagle3_d2t_test.cpp
+  DEPS ${EXECUTOR_TEST_DEPS})
+
 cpp_test(model_runner_build_ahead_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/model_runner_build_ahead_test.cpp
   DEPS ${EXECUTOR_TEST_DEPS})

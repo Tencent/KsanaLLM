@@ -149,7 +149,14 @@ class ModelInput {
 
 #if defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
   void PrepareATBKVCache(const std::vector<ForwardRequest>& forward_reqs, bool is_multi_token_forward);
+  // Prepare draft model meta.
+  void PrepareATBDraftKVCache(const std::vector<ForwardRequest>& forward_reqs, bool is_multi_token_forward);
   bool PrepareMixedDecodeBlockTable(const std::vector<ForwardRequest>& forward_reqs, size_t& max_num_blocks_per_query);
+
+  // Single source of truth for the ATB per-token slot convention.
+  size_t BuildPerTokenSlotRows(const ForwardRequest& req, const std::vector<int32_t>& pages, size_t block_token_num,
+                               size_t num_layers, size_t layer_stride, size_t token_begin, size_t offset,
+                               int32_t* out);
 #endif
 
  public:
@@ -363,6 +370,19 @@ class ModelInput {
 
   // Skip host rebuild + H2D when blk_ids are unchanged. Graph captures the table pointer, not contents.
   std::vector<int32_t> block_table_cache_sig_;
+
+  // ── EAGLE3 draft pool ATB inputs (independent from the target tensors: the draft layer runs under
+  // kNextN while the target tensors carry kMain semantics; values are draft PAGE ids, one row for
+  // the single draft layer). Consumed via use_draft_kv_pool_ routing in modules/basic/{flash,paged}_attention.
+  Tensor draft_k_cache_blocks_base;   // shape: [draft_pool_block_num × 2, block_token_num, kv_heads, head_dim]
+  Tensor draft_v_cache_blocks_base;
+  Tensor draft_layers_slot_mapping;   // shape: [1, max_slot_mapping_dim], int32
+  std::vector<AtbSlotId> draft_layers_slot_mapping_host;
+  Tensor draft_layers_block_table;    // shape: [1, batch_size × max_num_blocks_per_query], int32
+  std::vector<int32_t> draft_layers_block_table_host;
+  // Draft MHA geometry (per attn-tp), cached at Init from base_cfg_->eagle3.
+  size_t draft_kv_head_num_ = 0;
+  size_t draft_size_per_head_ = 0;
 
   // Previous decode seq_len_host. In-page +1 on device when each req grew by 1 and
   // (seq_len-1)%page_size != 0 (new page still H2Ds the ATB pack).

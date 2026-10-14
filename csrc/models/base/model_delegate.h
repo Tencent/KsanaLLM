@@ -58,6 +58,13 @@ class ModelDelegate {
                             std::vector<Tensor>& hidden_buffer_tensors_0) {
     return Status();
   }
+
+  // EAGLE3: mark whether the next draft sub-forward consumes the target's freshly-captured aux hidden (the
+  // first draft step of a scheduling step) versus chaining from the previous draft step's own output. Set
+  // once per draft sequence by the decoder so both the kContext and kDecode sub-forwards of step 0 agree;
+  // moving this out of the per-sub-forward runtime is what keeps the KUNLUN stage split from flipping it
+  // mid-step. Default no-op; overridden by DeepSeekV3Model when an EAGLE3 draft runtime is present.
+  virtual void SetDraftConsumesAux(bool /*consumes_aux*/) {}
 };
 
 }  // namespace ksana_llm

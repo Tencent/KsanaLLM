@@ -19,39 +19,34 @@ MtpGatherIndexBuilder::MtpGatherIndexBuilder(const size_t max_token_num, std::sh
 
 void MtpGatherIndexBuilder::UpdateMainForward(const std::vector<ForwardRequest>& forward_reqs) {
   PROFILE_EVENT_SCOPE(MtpGatherIndexBuilder_UpdateMainForward, "MtpGatherIndexBuilder_UpdateMainForward", rank_);
-  std::unordered_map<int64_t, size_t> updated_mtp_req_id_to_pos;
-  updated_mtp_req_id_to_pos.reserve(forward_reqs.size());
-
+  // In-place, no swap. On KUNLUN the kMain forward is split into a kContext then a kDecode sub-forward, each
+  // calling this once with disjoint req_ids; swapping in a fresh map would drop the earlier stage's positions.
+  // Positions are 0-based within this stage (total_len from 0) because the draft's gather source is a view
+  // already offset to this stage's row base -- see Eagle3DraftRuntime::Forward's read_base.
   size_t total_len = 0;
   for (const auto& req : forward_reqs) {
     const size_t input_ids_len = req.GetInputIdsLength();
-    updated_mtp_req_id_to_pos[req.req_id] = total_len;
+    mtp_req_id_to_pos_[req.req_id] = total_len;
     total_len += input_ids_len;
   }
-
-  mtp_req_id_to_pos_.swap(updated_mtp_req_id_to_pos);
 }
 
 void MtpGatherIndexBuilder::BuildGatherIndices(const std::vector<ForwardRequest>& forward_reqs) {
   PROFILE_EVENT_SCOPE(MtpGatherIndexBuilder_BuildGatherIndices, "MtpGatherIndexBuilder_BuildGatherIndices", rank_);
-  std::unordered_map<int64_t, size_t> updated_mtp_req_id_to_pos;
-  updated_mtp_req_id_to_pos.reserve(forward_reqs.size());
-
   std::vector<size_t> mtp_hidden_gather_idx;
   mtp_hidden_gather_idx.reserve(forward_reqs.size());
+  // In-place, per-stage 0-based (mirrors UpdateMainForward). Read each req's recorded begin BEFORE overwriting
+  // it with the last-row position this step produces, so the next draft step chains from this step's output.
   size_t total_len = 0;
   for (const auto& req : forward_reqs) {
     const size_t input_ids_len = req.GetInputIdsLength();
-    updated_mtp_req_id_to_pos[req.req_id] = total_len + input_ids_len - 1;
-    total_len += input_ids_len;
-
     const size_t begin_idx = mtp_req_id_to_pos_[req.req_id];
     for (size_t idx = begin_idx; idx < begin_idx + input_ids_len; ++idx) {
       mtp_hidden_gather_idx.emplace_back(idx);
     }
+    mtp_req_id_to_pos_[req.req_id] = total_len + input_ids_len - 1;
+    total_len += input_ids_len;
   }
-
-  mtp_req_id_to_pos_.swap(updated_mtp_req_id_to_pos);
 
   nextn_hidden_idx_uint64_tensor_.shape = {mtp_hidden_gather_idx.size()};
   MemcpyAsync(nextn_hidden_idx_uint64_tensor_.GetPtr<void>(), mtp_hidden_gather_idx.data(),
@@ -59,6 +54,8 @@ void MtpGatherIndexBuilder::BuildGatherIndices(const std::vector<ForwardRequest>
               context_->device->GetH2DStream());
   KLLM_LOG_DEBUG << "mtp_hidden_gather_idx: " << mtp_hidden_gather_idx;
 }
+
+void MtpGatherIndexBuilder::Clear() { mtp_req_id_to_pos_.clear(); }
 
 Tensor* MtpGatherIndexBuilder::GetGatherTensor() { return &nextn_hidden_idx_uint64_tensor_; }
 
