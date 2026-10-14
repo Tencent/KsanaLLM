@@ -6,10 +6,12 @@ from jinja2 import Template
 from openaiapi.transformers_utils.chat_utils import parse_chat_messages_futures
 
 
-@pytest.mark.parametrize("content_format", ["string", "openai"])
-def test_assistant_reasoning_reaches_chat_template(content_format):
+@pytest.mark.parametrize(("content_format", "reasoning"),
+                         [("string", "Check step one.\nCheck step two."),
+                          ("openai", "Check step one.\nCheck step two."), ("string", " \t\n")],
+                         ids=["string", "openai", "whitespace"])
+def test_assistant_reasoning_reaches_chat_template(content_format, reasoning):
     """Message normalization must retain reasoning for the model's template."""
-    reasoning = "Check step one.\nCheck step two."
     content = [{"type": "text", "text": "answer"}]
     messages = [{"role": "assistant", "content": content, "reasoning_content": reasoning}]
     conversation, _ = parse_chat_messages_futures(messages, None, None, content_format)
@@ -25,9 +27,9 @@ def test_optional_reasoning_keeps_content_unchanged(reasoning_fields):
     messages = [{"role": "assistant", "content": "answer", **reasoning_fields}]
     conversation, _ = parse_chat_messages_futures(messages, None, None, "string")
     expected = {"role": "assistant", "content": "answer"}
-    if reasoning_fields == {"reasoning_content": ""}:
-        expected["reasoning_content"] = ""
     assert conversation == [expected]
+    template = Template("{% if 'reasoning_content' in messages[0] %}present{% else %}absent{% endif %}")
+    assert template.render(messages=conversation) == "absent"
 
 
 def test_reasoning_preserved_with_tool_calls():
