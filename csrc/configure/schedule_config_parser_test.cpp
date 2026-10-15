@@ -9,6 +9,9 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 #include "cache_manager/cache_layout/mamba_cache_layout.h"
 #include "configure/global_context.h"
@@ -3822,6 +3825,41 @@ TEST_F(ScheduleConfigParserTest, SwaEncoderReplayForcedOffForV41WhenNonContiguou
   ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
   EXPECT_FALSE(cache_config.enable_non_contiguous_swa_mode) << "yaml keeps the mode off";
   EXPECT_FALSE(cache_config.enable_swa_encoder_replay) << "env-forced mode must switch replay off";
+}
+
+TEST_F(ScheduleConfigParserTest, MultiNodeExpertParallelRequiresEpEqualTp) {
+  auto model_config = MakeDenseModelConfig();
+  for (const auto &[tp, ep] : std::vector<std::pair<size_t, size_t>>{{2, 1}, {4, 2}}) {
+    SCOPED_TRACE("tp=" + std::to_string(tp) + ", ep=" + std::to_string(ep));
+    parser_->runtime_config_.parallel_basic_config.tensor_parallel_size = tp;
+    parser_->runtime_config_.parallel_basic_config.expert_parallel_size = ep;
+    parser_->runtime_config_.parallel_basic_config.expert_world_size = 2;
+    try {
+      parser_->UpdateModelConfig(*model_config);
+      FAIL() << "Multi-node EP != TP should be rejected before model validation";
+    } catch (const std::exception &error) {
+      EXPECT_NE(std::string(error.what()).find("requires expert_para_size"), std::string::npos);
+      EXPECT_NE(std::string(error.what()).find("local reduce"), std::string::npos);
+    }
+  }
+}
+
+TEST_F(ScheduleConfigParserTest, ExpertParallelAllowsSupportedSingleAndMultiNodeLayouts) {
+  for (const auto &[world, tp, ep] :
+       std::vector<std::tuple<size_t, size_t, size_t>>{{1, 4, 2}, {2, 2, 2}, {2, 1, 1}}) {
+    SCOPED_TRACE("world=" + std::to_string(world) + ", tp=" + std::to_string(tp));
+    auto model_config = MakeDenseModelConfig();
+    model_config->num_key_value_heads = 1;
+    const std::string yaml_path = CreateTempYamlConfig();
+    YamlReader yaml_reader;
+    ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+    ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+    auto &parallel = parser_->runtime_config_.parallel_basic_config;
+    parallel.tensor_parallel_size = tp;
+    parallel.expert_parallel_size = ep;
+    parallel.expert_world_size = world;
+    ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+  }
 }
 
 }  // namespace ksana_llm

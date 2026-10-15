@@ -1418,7 +1418,8 @@ def main(args: argparse.Namespace):
     if args.output_csv is not None:
         result_list = all_result_list[-1]
         with open(args.output_csv, "w", newline='') as fs:
-            writer = csv.writer(fs)
+            # Keep even malformed model output (including NUL) reviewable.
+            writer = csv.writer(fs, escapechar="\\")
             for idx in range(len(result_list)):
                 result = result_list[idx]
                 writer.writerow([result.replace("</s>", "")])

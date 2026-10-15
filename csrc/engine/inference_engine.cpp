@@ -50,6 +50,7 @@
 #include "profiler/reporter.h"
 #include "profiler/timer.h"
 #include "runtime/fast_path_controller.h"
+#include "runtime/speculative/common/speculative_resource_profile.h"
 #include "runtime/infer_request.h"
 #include "transfer/transfer_engine.h"
 #include "utils/blocking_queue.h"
@@ -504,6 +505,13 @@ Status InferenceEngine::Initialize() {
       if (!use_model_perf_backend) {
         event_driven_schedule_processor->SetScheduleBackend(
             std::make_shared<ContinuousBatchingBackend>(batch_scheduler_config, runtime_config));
+        if (runtime_config.parallel_basic_config.expert_world_size > 1) {
+          CacheManagerConfig cache_config;
+          STATUS_CHECK_RETURN(env_->GetCacheManagerConfig(cache_config));
+          const auto spec_profile = SpeculativeRegistry::Get().Aggregate(batch_scheduler_config);
+          event_driven_schedule_processor->SetExpertParallelKeepAlive(
+              static_cast<size_t>(spec_profile.workload_multiplier) + 2, cache_config.block_token_num);
+        }
       }
       event_driven_schedule_processor->SetCacheManagers(cache_managers_);
 

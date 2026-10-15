@@ -35,6 +35,26 @@ class DeepSeekV4DecoderLayer {
   Status CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
                    const bool is_multi_token_forward, ForwardingContext& forwarding_context);
 
+  // Whether the shared expert splits tokens like the routed experts (same chunk layout,
+  // keyed off the MoE's own condition so the two can never disagree).
+  bool IsSharedTokenParallel() const {
+    return enable_full_shared_expert_ && moe_->IsTokenParallelMoeEnabled();
+  }
+
+  // 层边界的 TP AllReduce 能否跳过。这次 AllReduce 只在开启 TP 时才有。
+  // 未开 enable_full_shared_expert：权重按 TP 切，输出仍是分片。
+  // dense 且开了 enable_full_shared_expert：权重不切 TP，输出已完整。
+  // MoE 还要求 routed 输出完整（DeepEP combine 后已完整，包括 DP>1）。
+  bool IsFfnOutputTpComplete() const {
+    if (!enable_full_shared_expert_) {
+      return false;
+    }
+    if (!is_moe_) {
+      return true;
+    }
+    return is_routed_output_tp_complete_;
+  }
+
  private:
   bool is_moe_;
 
@@ -55,12 +75,9 @@ class DeepSeekV4DecoderLayer {
   std::shared_ptr<Linear> expert_gate_;
   std::shared_ptr<MoE> moe_;
 
-  // SBO Dispatch-Overlap: cached at construction time. Mirrors the deepep gate
-  // condition used inside HummingFp4MoeLayer (expert_world>1 && attn_dp>1 &&
-  // ep>1). Used by CommonMlp to decide whether to take the DISPATCH-overlap
-  // path. False guarantees the operator's internal Dispatch-overlap branch is
-  // never armed (we never call BindOverlapForwardContext()).
+  // 以实际通信模式决定是否启用 DeepEP dispatch overlap。
   bool using_deepep_runtime_ = false;
+  bool is_routed_output_tp_complete_ = false;
   const bool enable_shared_expert_moe_dispatch_overlap_;
   const bool enable_shared_expert_moe_overlap_;
 
@@ -113,6 +130,10 @@ class DeepSeekV4Model : public CommonModel {
 
   // Register compressor slot resource (and any future DSv4 inflight resources).
   void RegisterInflightResources(InflightResourceManager& mgr) override;
+
+  // Every decoder layer already delivers a TP-complete hidden state (skip or do the boundary
+  // AllReduce), so the base-class ReduceSum would multiply it by TP.
+  bool NeedAllReduceBeforeLmHead() const override { return false; }
 
  protected:
   using CommonModel::GetHiddenUnitBufferTensors;

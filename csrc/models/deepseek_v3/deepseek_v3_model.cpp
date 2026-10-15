@@ -4,6 +4,9 @@
 
 #include "models/deepseek_v3/deepseek_v3_model.h"
 
+#include <algorithm>
+#include <cstdlib>
+
 #include "device/device_utils.h"
 #include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/concat_layer.h"
@@ -49,9 +52,6 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
 
   add_ = std::make_shared<Add>(creation_context);
 
-  post_attention_add_norm_ =
-      std::make_shared<AddNorm>(layer_prefix + ".post_attention_layernorm.weight",
-                                model_creation_config.layernorm_config.layernorm_eps, creation_context);
   fused_all_reduce_norm_add_post_attn_ =
       std::make_shared<FusedAllReduceNormAdd>(layer_prefix + ".post_attention_layernorm.weight",
                                               model_creation_config.layernorm_config.layernorm_eps, creation_context);
@@ -84,6 +84,8 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
     const auto& a2a_mode = creation_context.runtime_config.moe_all_to_all_mode;
     using_deepep_runtime_ =
         (a2a_mode == MoeAllToAllMode::DEEPEP_NORMAL || a2a_mode == MoeAllToAllMode::DEEPEP_LOW_LATENCY);
+    // 多机 EP 配置已保证 EP=TP，DeepEP combine 后 routed 输出完整。
+    is_routed_output_tp_complete_ = using_deepep_runtime_;
 
     if (enable_shared_expert_moe_dispatch_overlap_ && using_deepep_runtime_) {
       // SBO interface lives on BaseMoeLayer, so no dynamic_cast is needed.
@@ -102,7 +104,7 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
 
 Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
                                        ForwardingContext& forwarding_context, bool need_add_residual_before_attn,
-                                       bool need_add_residual_after_mlp) {
+                                       bool need_add_residual_after_mlp, bool need_allreduce_before_attn) {
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
   CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.GetForwardingBuffers()->shared_buffer);
 
@@ -112,16 +114,16 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
     forwarding_context.save_tensor(residual_buffer[0], fmt::format("layer{}", layer_idx_ - 1),
                                    "layer_output_post_residual");
   }
-  if (!need_add_residual_before_attn) {  // Adding the residual should have been done after mlp in the previous layer
-                                         // for better performance.
+  // Pre-attention: run the previous layer's deferred FFN AllReduce unless that output is already
+  // TP-complete. Honor its predicate, not this layer's -- they differ at the dense/MoE boundary.
+  if (!need_add_residual_before_attn) {
     input_layernorm_->Forward(residual_buffer[0], hidden_buffer_tensors_0[0]);
-  } else if (forwarding_context.GetModelCommunicator() && enable_full_shared_expert_) {
-    pre_attention_add_norm_->Forward(&hidden_buffer_tensors_0[0], &residual_buffer[0], &hidden_buffer_tensors_0[0]);
-  } else {
-    // Mlp/moe all reduce
+  } else if (need_allreduce_before_attn) {
     STATUS_CHECK_RETURN(fused_all_reduce_norm_add_pre_attn_->Forward(
         reduce_buffer_tensors, residual_buffer, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
         /*need_add_residual*/ true));
+  } else {
+    pre_attention_add_norm_->Forward(&hidden_buffer_tensors_0[0], &residual_buffer[0], &hidden_buffer_tensors_0[0]);
   }
 
   // Mla
@@ -138,15 +140,11 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
   forwarding_context.save_tensor(reduce_buffer_tensors[0], fmt::format("layer{}", layer_idx_),
                                  "attention_output_pre_tp_reduce");
 
-  if (forwarding_context.GetModelCommunicator() && enable_full_shared_expert_) {
-    std::swap(reduce_buffer_tensors, hidden_buffer_tensors_0);
-    post_attention_add_norm_->Forward(&hidden_buffer_tensors_0[0], &residual_buffer[0], &hidden_buffer_tensors_0[0]);
-  } else {
-    // Mla all reduce
-    STATUS_CHECK_RETURN(fused_all_reduce_norm_add_post_attn_->Forward(
-        reduce_buffer_tensors, residual_buffer, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
-        /*need_add_residual*/ true));
-  }
+  // Post-attention: always use standard FusedAllReduceNormAdd path.
+  // enable_full_shared_expert only affects MoE/shared_expert, not attention.
+  STATUS_CHECK_RETURN(fused_all_reduce_norm_add_post_attn_->Forward(
+      reduce_buffer_tensors, residual_buffer, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
+      /*need_add_residual*/ true));
 
   const size_t dp_group_id = forwarding_context.GetModelInput()->attn_dp_group_id_;
   const int dp_token_offset = forwarding_context.GetModelInput()->attn_dp_group_offsets_[dp_group_id];
@@ -160,14 +158,6 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
       "dp_bytes_offset: {}, dp_bytes: {}",
       forwarding_context.GetCurrentRank(), dp_group_id, dp_token_offset, dp_context_tokens, dp_decode_tokens,
       dp_token_size, dp_bytes_offset, dp_bytes);
-  if (forwarding_context.GetModelCommunicator() && enable_full_shared_expert_) {
-    std::swap(reduce_buffer_tensors, hidden_buffer_tensors_0);
-    Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
-    MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>(), reduce_buffer_tensors[0].GetPtr<void>() + dp_bytes_offset,
-                dp_bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
-    hidden_buffer_tensors_0[0].shape = {dp_token_size, reduce_buffer_tensors[0].shape[1]};
-    reduce_buffer_tensors[0].shape = hidden_buffer_tensors_0[0].shape;
-  }
 
   // Common mlp/moe
   AcquireMoeBuffers(forwarding_context);
@@ -180,24 +170,14 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
   }
   ReleaseMoeBuffers();
 
-  // When using Expert-Parallel (EP) parallelism, Data-Parallel (DP) parallelism is enabled by default.
-  // Since under EP, the MOE portion only computes the current DP data, so the data needs to be restored to the complete
-  // length when MOE computation is finished.
-  if (forwarding_context.GetModelCommunicator() && enable_full_shared_expert_) {
-    std::swap(reduce_buffer_tensors, hidden_buffer_tensors_0);
-    Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
-    MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>() + dp_bytes_offset, reduce_buffer_tensors[0].GetPtr<void>(),
-                dp_bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
-    hidden_buffer_tensors_0[0].shape = {residual_buffer[0].shape[0], reduce_buffer_tensors[0].shape[1]};
-    reduce_buffer_tensors[0].shape = hidden_buffer_tensors_0[0].shape;
-    residual_buffer[0].shape = hidden_buffer_tensors_0[0].shape;
-  }
+  // No buffer-scope std::swap here: they rebind global buffers and ~TensorBufferScope does not restore.
 
   // Mlp/moe residual add
   // need_add_residual_after_mlp==false: residual is expected to be added before attn in the next layer for better
   // performance.
   if (need_add_residual_after_mlp) {
-    if (forwarding_context.GetModelCommunicator() && enable_full_shared_expert_) {
+    if (IsFfnOutputTpComplete()) {
+      // Output already whole and identical across TP ranks: add it locally, no AllReduce.
       STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
     } else {
       STATUS_CHECK_RETURN(fused_all_reduce_norm_add_pre_attn_->Forward(
@@ -259,9 +239,6 @@ Status DeepSeekV3DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
       auto& primary_stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
       auto& sync_event = forwarding_context.GetContext()->device->GetComputeSyncEvent();
 
-      // SBO interface lives on BaseMoeLayer; we already attached the shared
-      // expert at construction time (gated by dispatch_overlap_enabled &&
-      // using_deepep_runtime_), so the operator's overlap branch will fire.
       BaseMoeLayer* moe_layer = moe_->GetMoeLayer();
       moe_layer->BindOverlapForwardContext(&forwarding_context, &hidden_buffer_tensors_0, &reduce_buffer_tensors,
                                            is_multi_token_forward);
@@ -271,7 +248,7 @@ Status DeepSeekV3DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
         STATUS_CHECK_RETURN(
             moe_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], reduce_buffer_tensors[0], moe_buffer_tensors));
       }
-      forwarding_context.save_tensor(reduce_buffer_tensors[0], fmt::format("layer{}", layer_idx_),
+      forwarding_context.save_tensor(moe_buffer_tensors[0], fmt::format("layer{}", layer_idx_),
                                      "routed_expert_output_pre_tp_reduce");
 
       // Hygiene: clear transient pointers to prevent stale-pointer reuse on the
@@ -285,18 +262,38 @@ Status DeepSeekV3DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
       CREATE_BUFFER_SCOPE(shared_expert_output, shared_expert_->GetParallelOutputBuffer());
       forwarding_context.save_tensor(shared_expert_output[0], fmt::format("layer{}", layer_idx_),
                                      "shared_expert_output");
-      if (forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_) {
-        PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
-        STATUS_CHECK_RETURN(add_->Forward(shared_expert_output[0], moe_buffer_tensors[0], reduce_buffer_tensors));
-      } else {
+      if (!forwarding_context.GetModelCommunicator() || IsFfnOutputTpComplete()) {
+        // 单卡，或多卡开启 full_shared_expert 且 routed 已完整：直接 shared + routed。
         PROFILE_EVENT_SCOPE(add_layer, "add_layer", forwarding_context.GetCurrentRank());
         STATUS_CHECK_RETURN(add_->Forward(shared_expert_output[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
+      } else if (!enable_full_shared_expert_) {
+        // 多卡未开 full_shared_expert：shared 分片；routed 完整时只在 rank0 加入。
+        PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
+        if (!is_routed_output_tp_complete_ || forwarding_context.GetCurrentRank() == 0) {
+          STATUS_CHECK_RETURN(add_->Forward(shared_expert_output[0], moe_buffer_tensors[0], reduce_buffer_tensors));
+        } else {
+          reduce_buffer_tensors[0].dtype = shared_expert_output[0].dtype;
+          reduce_buffer_tensors[0].shape = shared_expert_output[0].shape;
+          MemcpyAsync(reduce_buffer_tensors[0].GetPtr<void>(), shared_expert_output[0].GetPtr<void>(),
+                      shared_expert_output[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                      forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+        }
+      } else {
+        // 多卡开启 full_shared_expert、routed 仍分片：只在 rank0 加 shared，再 AllReduce。
+        PROFILE_EVENT_SCOPE(add_layer, "add_layer", forwarding_context.GetCurrentRank());
+        if (forwarding_context.GetCurrentRank() == 0) {
+          STATUS_CHECK_RETURN(add_->Forward(shared_expert_output[0], moe_buffer_tensors[0], reduce_buffer_tensors));
+        } else {
+          reduce_buffer_tensors[0].dtype = moe_buffer_tensors[0].dtype;
+          reduce_buffer_tensors[0].shape = moe_buffer_tensors[0].shape;
+          MemcpyAsync(reduce_buffer_tensors[0].GetPtr<void>(), moe_buffer_tensors[0].GetPtr<void>(),
+                      moe_buffer_tensors[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                      forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+        }
       }
     } else {
-      // ═══ Serial path (legacy) — SharedExpertLayer is called WITHOUT exec_ctx,
-      //                          which falls back to primary stream and the
-      //                          shared hidden_buffer_1, behaviorally identical
-      //                          to the previous TwoLayeredFFN call. ═══
+      // ═══ Serial path — SharedExpertLayer without exec_ctx, plus token-parallel
+      //                    split/AllGather when enable_full_shared_expert. ═══
       {
         PROFILE_EVENT_SCOPE(moe, "MOE", forwarding_context.GetCurrentRank());
         STATUS_CHECK_RETURN(
@@ -304,6 +301,33 @@ Status DeepSeekV3DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
       }
       forwarding_context.save_tensor(reduce_buffer_tensors[0], fmt::format("layer{}", layer_idx_),
                                      "routed_expert_output_pre_tp_reduce");
+
+      // Whole shared-expert weights: each rank computes a token slice, one AllGather replaces the boundary AllReduce.
+      const size_t effective_tp = forwarding_context.GetContext()->global->GetTensorParallelSize();
+      const bool shared_token_parallel = IsSharedTokenParallel();
+      size_t shared_chunk_tokens = seq_len;
+      if (shared_token_parallel) {
+        const size_t chunk = TokenParallelChunkSize(seq_len, effective_tp);
+        const size_t token_offset =
+            TokenParallelTokenOffset(forwarding_context.GetCurrentRank(), seq_len, effective_tp);
+        const size_t valid_tokens = (token_offset < seq_len) ? std::min(chunk, seq_len - token_offset) : 0;
+        const size_t row_bytes = hidden_units * hidden_buffer_tensors_0[0].GetDTypeSize();
+        Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+        // Compact this rank's chunk to the front; memcpy is safe (offset is 0 or >= chunk).
+        if (token_offset > 0 && valid_tokens > 0) {
+          MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>(),
+                      hidden_buffer_tensors_0[0].GetPtr<void>() + token_offset * row_bytes, valid_tokens * row_bytes,
+                      MEMCPY_DEVICE_TO_DEVICE, stream);
+        }
+        // Zero-pad the tail: ncclAllGather requires every rank to send an equal-sized chunk,
+        // and seq_len is not necessarily divisible by TP.
+        if (valid_tokens < chunk) {
+          MemsetAsync(hidden_buffer_tensors_0[0].GetPtr<void>() + valid_tokens * row_bytes, 0,
+                      (chunk - valid_tokens) * row_bytes, stream);
+        }
+        hidden_buffer_tensors_0[0].shape = {chunk, hidden_units};
+        shared_chunk_tokens = chunk;
+      }
 
       {
         PROFILE_EVENT_SCOPE(CommonShareMlp, "CommonShareMlp", forwarding_context.GetCurrentRank());
@@ -313,15 +337,53 @@ Status DeepSeekV3DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
                                        "shared_expert_output");
       }
 
-      if (forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_) {
-        PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
-        STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_tensors[0], moe_buffer_tensors[0], reduce_buffer_tensors));
-        forwarding_context.save_tensor(reduce_buffer_tensors[0], fmt::format("layer{}", layer_idx_),
-                                       "moe_output_pre_tp_reduce");
-      } else {
+      if (shared_token_parallel) {
+        // Under enable_full_shared_expert the shared output lands in hidden_buffer_0
+        // (shared_expert_layer.cpp writes hidden_buffer_1, then swaps). Gather the
+        // per-rank chunks back into the full token set. reduce_buffer is free again here --
+        // the shared expert has finished using it as scratch -- so it serves as the receive
+        // buffer.
+        hidden_buffer_tensors_0[0].shape = {shared_chunk_tokens, hidden_units};
+        STATUS_CHECK_RETURN(TokenParallelAllGather(&hidden_buffer_tensors_0[0], &reduce_buffer_tensors[0], seq_len,
+                                                   forwarding_context.GetContext(),
+                                                   forwarding_context.GetCurrentRank()));
+      }
+
+      if (!forwarding_context.GetModelCommunicator()) {
+        // 单卡，未开启TP：输出 tensor = shared + routed。
         PROFILE_EVENT_SCOPE(add_layer, "add_layer", forwarding_context.GetCurrentRank());
         STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
         forwarding_context.save_tensor(hidden_buffer_tensors_0[0], fmt::format("layer{}", layer_idx_),
+                                       "moe_output_pre_tp_reduce");
+      } else if (IsFfnOutputTpComplete()) {
+        // 多卡开启 full_shared_expert、多机 EP：shared 和 routed 完整，直接相加。
+        PROFILE_EVENT_SCOPE(add_layer, "add_layer_token_parallel", forwarding_context.GetCurrentRank());
+        STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
+      } else if (is_routed_output_tp_complete_) {
+        // 多卡未开 full_shared_expert、多机 EP（DP=1 或 TP）：只在 rank0 加完整 routed。
+        PROFILE_EVENT_SCOPE(add_layer, "add_layer_split", forwarding_context.GetCurrentRank());
+        if (static_cast<size_t>(forwarding_context.GetCurrentRank()) % effective_tp == 0) {
+          STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_tensors[0], moe_buffer_tensors[0], reduce_buffer_tensors));
+        }
+      } else if (enable_full_shared_expert_) {
+        // 多卡，开启TP，开启enable_full_shared_expert，未走 token-parallel（开启了DP，或未开启多机EP）：
+        // rank%tp==0 做 reduce = shared + routed，其余卡把 routed 拷进 reduce。
+        PROFILE_EVENT_SCOPE(add_layer, "add_layer_full_shared", forwarding_context.GetCurrentRank());
+        if (static_cast<size_t>(forwarding_context.GetCurrentRank()) % effective_tp == 0) {
+          STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], moe_buffer_tensors[0], reduce_buffer_tensors));
+        } else {
+          Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+          reduce_buffer_tensors[0].dtype = moe_buffer_tensors[0].dtype;
+          reduce_buffer_tensors[0].shape = moe_buffer_tensors[0].shape;
+          MemcpyAsync(reduce_buffer_tensors[0].GetPtr<void>(), moe_buffer_tensors[0].GetPtr<void>(),
+                      moe_buffer_tensors[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, stream);
+        }
+      } else {
+        // 多卡，开启TP，未开启enable_full_shared_expert，未走 token-parallel（开启了DP，或未开启多机EP）：
+        // 每卡 reduce += routed。
+        PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
+        STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_tensors[0], moe_buffer_tensors[0], reduce_buffer_tensors));
+        forwarding_context.save_tensor(reduce_buffer_tensors[0], fmt::format("layer{}", layer_idx_),
                                        "moe_output_pre_tp_reduce");
       }
     }
@@ -387,7 +449,8 @@ Status DeepSeekV3MtpLayer::Forward(std::vector<Tensor>& residual_buffer, Forward
   const bool is_multi_token_forward = model_input->multi_token_request_num > 0;
   STATUS_CHECK_RETURN(decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context,
                                               /* need_add_residual_before_attn */ false,
-                                              /* need_add_residual_after_mlp */ true));
+                                              /* need_add_residual_after_mlp */ true,
+                                              /* need_allreduce_before_attn */ false));
 
   return Status();
 }
@@ -416,7 +479,23 @@ Status DeepSeekV3Model::CreateLayers(LayerCreationContext& creation_context,
                                           creation_context.runtime_config, mla_buffers_);
   const DataType weight_type = model_creation_config.attn_config.layer_info.base_cfg->weight_data_type;
   const size_t max_token_num = creation_context.runtime_config.max_step_token_num;
-  const size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
+  // DeepEP normal: moe_buffer_ holds dispatch recv rows, unclamped (num_worst_tokens is 0 on the
+  // DeepEP side) up to every EP rank routing all tokens here -- max_token_num sizing overflows.
+  size_t moe_buffer_tokens = max_token_num;
+  if (creation_context.runtime_config.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_NORMAL) {
+    const auto& parallel_config = creation_context.runtime_config.parallel_basic_config;
+    const size_t global_ep_size = parallel_config.expert_parallel_size * parallel_config.expert_world_size;
+    const size_t tp = creation_context.context->global->GetTensorParallelSize();
+    const bool token_parallel = (parallel_config.attn_data_parallel_size == 1 && tp > 1);
+    const size_t send_tokens = token_parallel ? ((max_token_num + tp - 1) / tp) : max_token_num;
+    moe_buffer_tokens = std::max(max_token_num, global_ep_size * send_tokens);
+    KLLM_LOG_INFO << fmt::format(
+        "DeepEP normal: moe_buffer_ sized for worst-case recv tokens {} (max_step_token_num={}, global_ep_size={}, "
+        "tp={}, token_parallel={})",
+        moe_buffer_tokens, max_token_num, global_ep_size, tp, token_parallel);
+  }
+  const size_t moe_buffer_size =
+      moe_buffer_tokens * model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
   moe_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
   // Allocate independent buffers for shared expert multi-stream parallel execution.
@@ -503,6 +582,9 @@ Status DeepSeekV3Model::LayerForward(ForwardingContext& forwarding_context, cons
 
   if (run_mode == RunMode::kMain) {
     std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
+    // Threaded through the loop: layer N's pre-attention reduces layer N-1's FFN, so the previous
+    // layer's predicate is what each step consumes (unused on the first iteration).
+    bool need_allreduce_before_attn = false;
     for (int layer_idx = forwarding_context.GetPipelineConfig().lower_layer_idx;
          layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
       // `aux_layer_inputs` uses decoder-input semantics: layer_input[k] is the complete output of
@@ -516,7 +598,9 @@ Status DeepSeekV3Model::LayerForward(ForwardingContext& forwarding_context, cons
           /* need_add_residual_before_attn */ layer_idx != forwarding_context.GetPipelineConfig().lower_layer_idx &&
               !previous_layer_was_aux,
           /* need_add_residual_after_mlp */ layer_idx == forwarding_context.GetPipelineConfig().upper_layer_idx ||
-              aux_slot >= 0));
+              aux_slot >= 0,
+          need_allreduce_before_attn));
+      need_allreduce_before_attn = !layers_[layer_idx]->IsFfnOutputTpComplete();
       if (aux_slot >= 0) {
         STATUS_CHECK_RETURN(eagle3_draft_->CaptureAuxHidden(aux_slot, residual_buffer));
       }
@@ -533,27 +617,8 @@ Status DeepSeekV3Model::LayerForward(ForwardingContext& forwarding_context, cons
     }
   }
 
-  if (forwarding_context.GetForwardingBuffers()->runtime_config.enable_full_shared_expert) {
-    // EP 开启时，需要清除其他 DP 的脏数据
-    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
-    const size_t org_token_size = residual_buffer[0].shape[0];
-    const size_t token_hidden_stat_bytes = residual_buffer[0].GetTotalBytes() / org_token_size;
-    const size_t dp_group_id = forwarding_context.GetModelInput()->attn_dp_group_id_;
-    const int dp_token_offset = forwarding_context.GetModelInput()->attn_dp_group_offsets_[dp_group_id];
-    const size_t dp_token_size =
-        forwarding_context.GetModelInput()->dp_context_tokens + forwarding_context.GetModelInput()->dp_decode_tokens;
-
-    if (dp_token_offset > 0) {
-      MemsetAsync(residual_buffer[0].GetPtr<void>(), 0, dp_token_offset * token_hidden_stat_bytes,
-                  forwarding_context.GetContext()->device->GetPrimaryComputeStream());
-    }
-
-    if (dp_token_offset + dp_token_size < org_token_size) {
-      MemsetAsync(residual_buffer[0].GetPtr<void>() + (dp_token_offset + dp_token_size) * token_hidden_stat_bytes, 0,
-                  (org_token_size - dp_token_offset - dp_token_size) * token_hidden_stat_bytes,
-                  forwarding_context.GetContext()->device->GetPrimaryComputeStream());
-    }
-  }
+  // No per-attn-DP zeroing of residual_buffer: DP is attention-side only, the FFN runs on the
+  // full token set, and the paired LmHead ReduceSum is gone (see NeedAllReduceBeforeLmHead).
   return Status();
 }
 

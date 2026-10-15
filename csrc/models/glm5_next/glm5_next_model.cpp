@@ -169,12 +169,14 @@ Status Glm5NextDecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tensor
                                                   is_multi_token_forward, forwarding_context));
     }
 
-    if (forwarding_context.GetModelCommunicator()) {
-      PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
-      STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_tensors[0], moe_buffer_tensors[0], reduce_buffer_tensors));
-    } else {
+    if (!forwarding_context.GetModelCommunicator()) {
+      // 单卡，未开启TP：输出 tensor = shared + routed。
       PROFILE_EVENT_SCOPE(add_layer, "add_layer", forwarding_context.GetCurrentRank());
       STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
+    } else {
+      // 多卡，开启TP：每卡 reduce += routed。
+      PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
+      STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_tensors[0], moe_buffer_tensors[0], reduce_buffer_tensors));
     }
   }
   return Status();

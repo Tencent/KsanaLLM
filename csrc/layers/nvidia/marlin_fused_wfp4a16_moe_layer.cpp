@@ -48,6 +48,7 @@ Status MarlinFusedWfp4A16MoeLayer::InitT(const std::vector<std::any>& parameters
                                          std::shared_ptr<Context> context, int rank) {
   context_ = context;
   rank_ = rank;
+  dp_size_ = runtime_config.parallel_basic_config.attn_data_parallel_size;
 
   params_ = std::any_cast<MoeLayerParameters>(parameters.front());
 
@@ -57,10 +58,8 @@ Status MarlinFusedWfp4A16MoeLayer::InitT(const std::vector<std::any>& parameters
   global_expert_para_size_ = runtime_config.parallel_basic_config.expert_parallel_size *
                              runtime_config.parallel_basic_config.expert_world_size;
 
-  // Multi-node + DP + EP enables deepep
-  using_deepep_ = runtime_config.parallel_basic_config.expert_world_size > 1 &&
-                  runtime_config.parallel_basic_config.attn_data_parallel_size > 1 &&
-                  runtime_config.parallel_basic_config.expert_parallel_size > 1;
+  using_deepep_ = (runtime_config.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_NORMAL ||
+                   runtime_config.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_LOW_LATENCY);
 
   use_topk_softplus_sqrt_ = (params_.scoring_func == "sqrtsoftplus");
   if (use_topk_softplus_sqrt_) {
@@ -124,8 +123,21 @@ template <typename T>
 size_t MarlinFusedWfp4A16MoeLayer::GetWorkspaceSizeT() {
   size_t m = std::min(MARLIN_FP4_MOE_CHUNK_SIZE, params_.max_token_num);
 
-  topk_weights_ptr_size = AlignAddress(params_.max_token_num * params_.expert_topk * sizeof(float));
-  topk_ids_ptr_size = AlignAddress(params_.max_token_num * params_.expert_topk * sizeof(int32_t));
+  // DeepEP recv output lands in the topk buffers (workspace offset 0). Rows can exceed
+  // max_token_num (worst case = global_expert_para_size_ x sent tokens), so size for the upper bound.
+  size_t recv_capacity_rows = params_.max_token_num;
+  if (using_deepep_) {
+    const size_t comm_tp = context_->global->GetTensorParallelSize();
+    const size_t send_tokens =
+        IsTokenParallelMoeEnabled() ? ((params_.max_token_num + comm_tp - 1) / comm_tp) : params_.max_token_num;
+    recv_capacity_rows = std::max(recv_capacity_rows, global_expert_para_size_ * send_tokens);
+    dispatch_recv_capacity_rows_ = recv_capacity_rows;
+  }
+
+  // Offset 0 must hold both the recv data ([recv_rows, hidden]) and the recv topk_weights writeback.
+  topk_weights_ptr_size = AlignAddress(std::max(recv_capacity_rows * params_.expert_topk * sizeof(float),
+                                                recv_capacity_rows * params_.expert_hidden_size * sizeof(T)));
+  topk_ids_ptr_size = AlignAddress(recv_capacity_rows * params_.expert_topk * sizeof(int32_t));
 
   // fused_id_buffer: fill_info_vec(4) + sorted_ids + expert_ids + num_tokens_post_pad + cumsum
   size_t numel = m * params_.expert_topk;
@@ -239,10 +251,13 @@ Status MarlinFusedWfp4A16MoeLayer::ForwardT(const Tensor* hidden_states, const T
 
   auto ProcessChunks = [&](void* hidden_states_ptr, void* output_ptr, size_t total_tokens) {
     cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
-    const bool use_expert_parallel = (global_expert_para_size_ > 1 && !using_deepep_);
+    // DeepEP recv topk_ids contain -1 for non-local experts; the EP template skips them.
+    const bool use_expert_parallel = (global_expert_para_size_ > 1);
 
-    for (size_t chunk_start = 0; chunk_start < total_tokens; chunk_start += MARLIN_FP4_MOE_CHUNK_SIZE) {
-      size_t tokens_in_chunk = std::min(MARLIN_FP4_MOE_CHUNK_SIZE, total_tokens - chunk_start);
+    // Recv rows per step can exceed the chunk buffer, so cap the step at max_token_num, not CHUNK.
+    const size_t chunk_size = std::min(MARLIN_FP4_MOE_CHUNK_SIZE, params_.max_token_num);
+    for (size_t chunk_start = 0; chunk_start < total_tokens; chunk_start += chunk_size) {
+      size_t tokens_in_chunk = std::min(chunk_size, total_tokens - chunk_start);
 
       // Current chunk pointers
       void* curr_hidden_states = static_cast<char*>(hidden_states_ptr) + chunk_start * hidden_size * sizeof(T);
@@ -477,9 +492,7 @@ Status MarlinFusedWfp4A16MoeLayer::ForwardT(const Tensor* hidden_states, const T
     // LCOV_EXCL_START
     const size_t dispatch_num_tokens = workspace->shape[0];
     if (dispatch_num_tokens > 0) {
-      expert_map_->InvokeExpertMapInverseInplace(static_cast<int32_t*>(topk_ids_ptr_),
-                                                 dispatch_num_tokens * params_.expert_topk,
-                                                 context_->device->GetPrimaryComputeStream().Get());
+      // DeepEP dispatch already returns local expert IDs, no need for inverse mapping.
       ProcessChunks(workspace->GetPtr<void>(), workspace->GetPtr<void>(), dispatch_num_tokens);
     }
     std::vector<Tensor> combine_outputs = {*output};
@@ -530,11 +543,13 @@ Status MarlinFusedWfp4A16MoeLayer::ExecuteGroupedTopk(const Tensor* hidden_state
   if (using_deepep_) {
     // LCOV_EXCL_START
     std::vector<Tensor> deepep_input_tensors = {*hidden_states, topk_ids_tensor, topk_weights_tensor};
-    std::vector<Tensor> deepep_output_tensors = {*workspace};
+    // Dispatch writes recv output to output_tensors[1]; pass two so the slot exists.
+    std::vector<Tensor> deepep_output_tensors = {*workspace, *workspace};
     Dispatch(deepep_input_tensors, deepep_output_tensors);
-    topk_ids_tensor.shape[0] = deepep_output_tensors[0].shape[0];
-    topk_weights_tensor.shape[0] = deepep_output_tensors[0].shape[0];
-    workspace->shape = deepep_output_tensors[0].shape;
+    STATUS_CHECK_RETURN(CheckDispatchRecvRows(deepep_output_tensors[1].shape[0], params_.layer_idx));
+    topk_ids_tensor.shape[0] = deepep_output_tensors[1].shape[0];
+    topk_weights_tensor.shape[0] = deepep_output_tensors[1].shape[0];
+    workspace->shape = deepep_output_tensors[1].shape;
     // LCOV_EXCL_STOP
   }
   return Status();
@@ -585,11 +600,13 @@ Status MarlinFusedWfp4A16MoeLayer::ExecuteTopkSoftplusSqrt(const Tensor* hidden_
   if (using_deepep_) {
     // LCOV_EXCL_START
     std::vector<Tensor> deepep_input_tensors = {*hidden_states, topk_ids_tensor, topk_weights_tensor};
-    std::vector<Tensor> deepep_output_tensors = {*workspace};
+    // Dispatch writes recv output to output_tensors[1]; pass two so the slot exists.
+    std::vector<Tensor> deepep_output_tensors = {*workspace, *workspace};
     Dispatch(deepep_input_tensors, deepep_output_tensors);
-    topk_ids_tensor.shape[0] = deepep_output_tensors[0].shape[0];
-    topk_weights_tensor.shape[0] = deepep_output_tensors[0].shape[0];
-    workspace->shape = deepep_output_tensors[0].shape;
+    STATUS_CHECK_RETURN(CheckDispatchRecvRows(deepep_output_tensors[1].shape[0], params_.layer_idx));
+    topk_ids_tensor.shape[0] = deepep_output_tensors[1].shape[0];
+    topk_weights_tensor.shape[0] = deepep_output_tensors[1].shape[0];
+    workspace->shape = deepep_output_tensors[1].shape;
     // LCOV_EXCL_STOP
   }
 
@@ -614,11 +631,36 @@ Status MarlinFusedWfp4A16MoeLayer::DumpEplbData(Tensor& topk_ids) {
 }
 
 Status MarlinFusedWfp4A16MoeLayer::Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1,
-                                           const Tensor* w2, const Tensor* eplb_map, Tensor* output, Tensor* workspace,
-                                           const Tensor* e_score_bias, const Tensor* input_ids,
-                                           const LayerExecContext& exec_ctx) {
-  DISPATCH_BY_3_DTYPE(inter_data_type_, ForwardT, hidden_states, gating_output, w1, w2, eplb_map, output, workspace,
-                      e_score_bias, input_ids);
+                                          const Tensor* w2, const Tensor* eplb_map, Tensor* output, Tensor* workspace,
+                                          const Tensor* e_score_bias, const Tensor* input_ids,
+                                          const LayerExecContext& exec_ctx) {
+  TokenParallelMoeScope split_scope(this, hidden_states, gating_output);
+
+  Status status;
+  switch (inter_data_type_) {
+    case DataType::TYPE_FP16:
+      status = ForwardT<float16>(hidden_states, gating_output, w1, w2, eplb_map, output, workspace, e_score_bias,
+                                 input_ids);
+      break;
+    case DataType::TYPE_BF16:
+      status = ForwardT<bfloat16>(hidden_states, gating_output, w1, w2, eplb_map, output, workspace, e_score_bias,
+                                  input_ids);
+      break;
+    case DataType::TYPE_FP32:
+      status =
+          ForwardT<float>(hidden_states, gating_output, w1, w2, eplb_map, output, workspace, e_score_bias, input_ids);
+      break;
+    default:
+      KLLM_THROW(fmt::format("{}: Unsupported Dtype type: {}.", __PRETTY_FUNCTION__, inter_data_type_));
+  }
+  if (!status.OK()) {
+    return status;
+  }
+
+  if (split_scope.IsActive()) {
+    return GatherMoEOutput(output, workspace);
+  }
+  return Status();
 }
 
 }  // namespace ksana_llm

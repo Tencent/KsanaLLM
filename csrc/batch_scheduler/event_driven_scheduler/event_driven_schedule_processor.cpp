@@ -21,6 +21,7 @@
 #include "runtime/sampling_output.h"
 #include "runtime/schedule_output.h"
 #include "utils/logger.h"
+#include "utils/request.h"
 
 namespace ksana_llm {
 
@@ -85,7 +86,7 @@ bool EventDrivenScheduleProcessor::HandleStopRequest(const std::shared_ptr<Infer
   // Access-log latency + pd_v2 phase metrics (same derivations as the Python access log)
   const size_t output_token_num =
       req->output_tokens.size() > req->input_tokens.size() ? req->output_tokens.size() - req->input_tokens.size() : 0;
-  if (ret_status.OK() && output_token_num > 0 && req->pd_v2.decode_topology.empty()) {
+  if (!req->is_mock_req && ret_status.OK() && output_token_num > 0 && req->pd_v2.decode_topology.empty()) {
     const uint64_t arrive = req->timestamp_in_us;
     const uint64_t scheduled = req->scheduled_time_us.load();
     const uint64_t first_token = req->first_token_time_us.load();
@@ -189,7 +190,7 @@ void EventDrivenScheduleProcessor::ReleaseStoppedRequest(const std::shared_ptr<I
                        << ", dp_idx=" << dp_idx;
   }
   req->kv_cache_blocks.clear();
-  if (notify_client) {
+  if (notify_client && !req->is_mock_req) {
     req->Notify();
   }
   dp_state.schedule_ops_for_nodes.stopped_req_ids.push_back(req_id);
@@ -632,6 +633,8 @@ void EventDrivenScheduleProcessor::Initialize(std::shared_ptr<BatchSchedulerInte
 
   // Initialize reusable data structures once and reuse them afterwards.
   planning_batches_.assign(max_pp_batch_num_, nullptr);
+  mock_request_owners_.resize(max_pp_batch_num_);
+  mock_requests_.resize(max_pp_batch_num_);
   execution_slot_inflight_.assign(max_pp_batch_num_, false);
   for (size_t batch_idx = 0; batch_idx < max_pp_batch_num_; ++batch_idx) {
     planning_batches_[batch_idx] = std::make_shared<PlanningBatch>();
@@ -1254,6 +1257,58 @@ void EventDrivenScheduleProcessor::RunBucketedSchedule() {
   ReportEventDrivenState();
 }
 
+bool EventDrivenScheduleProcessor::InjectMockRequest(size_t execution_slot) {
+  if (mock_input_length_ == 0 || !pending_get_schedule_result_ ||
+      pipeline_depth_ >= max_pp_batch_num_ || terminated_ ||
+      planning_batches_.at(execution_slot)->GetRunningReqNum() != 0) {
+    return false;
+  }
+  auto& req = mock_requests_.at(execution_slot);
+  if (req && schedule_state_.req_id_to_req_ptr.count(req->req_id) != 0) {
+    return false;  // Already queued or in flight; never reuse a live request.
+  }
+  if (!req) {
+    auto input = std::make_shared<KsanaPythonInput>();
+    input->input_tokens.resize(mock_input_length_);
+    for (size_t i = 0; i < mock_input_length_; ++i) {
+      input->input_tokens[i] = static_cast<int>((i + 1) % 100);
+    }
+    input->sampling_config.max_new_tokens = 1;
+    input->sampling_config.ignore_eos = true;
+    auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+    auto& owner = mock_request_owners_.at(execution_slot);
+    owner = std::make_shared<Request>(input, req_ctx);
+    owner->waiter = std::make_shared<Waiter>(1);
+    req = std::make_shared<InferRequest>(owner, 0);
+    // Request itself borrows refit-embedding and request-target fields from input.
+    req->AddOnDestroy([owner, input]() {});
+    req->is_mock_req = true;
+    req->block_token_num = mock_block_token_num_;
+  }
+  req->Restart();
+  req->finished = false;
+  req->aborted = false;
+  req->finish_status = Status();
+  req->timestamp_in_us = ProfileTimer::GetCurrentTimeInUs();
+  req->ResetInflightTask();
+  req->ResetPlanningTask();
+  req->output_tokens = req->input_tokens;
+  req->generated_tokens.clear();
+  req->accepted_tokens.clear();
+  req->draft_tokens.clear();
+  req->forwarding_tokens.clear();
+  req->kv_cache_blocks.clear();
+  req->computed_token_num = 0;
+  req->ResetPrefillingTokens();
+  req->attn_dp_group_id = 0;
+  schedule_state_.req_id_to_req_ptr[req->req_id] = req;
+  const size_t row = schedule_context_.GetScheduleStateRowIndex();
+  schedule_state_.req_to_batch_idx[req->req_id] = row;
+  schedule_state_.schedule_states[row][0].prefilling_reqs.push_back(req);
+  KLLM_LOG_DEBUG << "EP MockRequest queued: req_id=" << req->req_id << ", slot=" << execution_slot;
+  return true;
+}
+
 void EventDrivenScheduleProcessor::RunScheduleForBatches() {
   PROFILE_EVENT_SCOPE(run_schedule_for_batches, "Engine.RunScheduleForBatches");
   if (IsBucketedSchedulingEnabled()) {
@@ -1311,6 +1366,13 @@ void EventDrivenScheduleProcessor::RunScheduleForBatches() {
         has_resource_released |= ProcessDelayedBackendEvents();
       } while (has_resource_released);
 
+      if (planning_batch->GetRunningReqNum() == 0 && InjectMockRequest(next_execution_slot_id_)) {
+        // The mock bypasses external request hooks but uses the same backend
+        // planning/KV allocation path as an ordinary prefill.
+        std::vector<ScheduleBackendEvent> backend_events;
+        backend_->Schedule(schedule_context_, planning_batches_, backend_events);
+        ApplyBackendEventsToState(backend_events);
+      }
       if (planning_batch->GetRunningReqNum() == 0) {
         continue;
       }

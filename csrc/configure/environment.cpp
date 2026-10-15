@@ -313,6 +313,10 @@ Status Environment::ParseModelAndScheduleConfig(YamlReader &yaml_reader, const s
     ExpertParallelConfig expert_parallel_config;
     expert_parallel_config.expert_world_size = parallel_basic_config.expert_world_size;
     expert_parallel_config.expert_para_size = parallel_basic_config.expert_parallel_size;
+    // Model parsers snapshot this config for expert weight sharding. Populate
+    // the node rank now; service/executor initialization happens after parsing.
+    const char* expert_node_rank = std::getenv("EXPERT_NODE_RANK");
+    expert_parallel_config.expert_node_rank = expert_node_rank ? std::stoi(expert_node_rank) : 0;
     SetExpertParallelConfig(expert_parallel_config);
 
     ModelConfigParser base_config_parser;

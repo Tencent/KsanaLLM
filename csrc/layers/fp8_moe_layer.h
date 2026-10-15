@@ -27,6 +27,10 @@ class Fp8MoeLayer : public MoeLayer {
                          const Tensor* e_score_bias = nullptr, const Tensor* input_ids = nullptr,
                          const LayerExecContext& exec_ctx = {}) override;
 
+ protected:
+  // TODO(zezhao): Support token-parallel MoE on FP8.
+  bool SupportsTokenParallelMoe() const override { return false; }
+
  private:
   template <typename T>
   size_t GetWorkspaceSizeT();

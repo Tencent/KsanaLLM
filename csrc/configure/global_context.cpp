@@ -42,7 +42,14 @@ void GlobalContext::InitDistributedConfig() {
   // Initialize expert parallel configure.  Make sure ep share is_chief_ with pp is ok later.
   env_->GetExpertParallelConfig(expert_parallel_config_);
   is_expert_chief_ = expert_parallel_config_.expert_world_size == 1 || expert_parallel_config_.expert_node_rank == 0;
-  is_expert_standalone_ = expert_parallel_config_.expert_world_size == 1;
+  // Para-only EP (world==1, para>1) needs a cross-rank EP domain only in DeepEP mode; otherwise
+  // it dispatches inside the TP group via expert_map. Aligning with MoeLayer's using_deepep_
+  // keeps non-DeepEP platforms (e.g. Kunlun) from creating a DeepEPWrapper during EP config sync.
+  RuntimeConfig runtime_config;
+  env_->GetRuntimeConfig(runtime_config);
+  const bool deep_ep_mode = runtime_config.moe_all_to_all_mode != MoeAllToAllMode::DISABLED;
+  is_expert_standalone_ = expert_parallel_config_.expert_world_size == 1 &&
+                          (expert_parallel_config_.expert_para_size == 1 || !deep_ep_mode);
 }
 
 size_t GlobalContext::GetMtpStepNum() const {

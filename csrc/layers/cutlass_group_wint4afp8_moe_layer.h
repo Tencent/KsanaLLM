@@ -57,6 +57,8 @@ class CutlassGroupWint4Afp8MoeLayer : public BaseMoeLayer {
   inline std::vector<int64_t> GetBestTactic(const size_t& num_rows);
 
  protected:
+  bool SupportsTokenParallelMoe() const override { return true; }
+
   bool set_workspace_buffer_info_ = true;
 
   size_t max_ws_bytes_;
@@ -68,8 +70,6 @@ class CutlassGroupWint4Afp8MoeLayer : public BaseMoeLayer {
   void* kernel_workspace_ptr_;
   size_t kernel_workspace_size;
 
-  // LowLatency mode specific buffers
-  bool use_low_latency_mode_ = false;
   size_t low_latency_max_tokens_ = 0;
   void* adapted_topk_weights_ptr_ = nullptr;
   void* adapted_topk_ids_ptr_ = nullptr;
@@ -84,8 +84,6 @@ class CutlassGroupWint4Afp8MoeLayer : public BaseMoeLayer {
 
   size_t global_expert_para_size_;
   size_t global_expert_para_rank_;
-
-  bool using_deepep_;
 
   // Used for Expert-Parallel load balancer.
   bool enable_load_eplb_config_ = false;

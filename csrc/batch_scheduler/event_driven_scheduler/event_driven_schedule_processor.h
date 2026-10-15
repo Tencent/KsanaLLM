@@ -52,6 +52,12 @@ class EventDrivenScheduleProcessor : public ScheduleProcessorInterface,
 
   void Initialize(std::shared_ptr<BatchSchedulerInterface> batch_scheduler) override;
 
+  // Configure before Start(); zero disables EP keepalive requests.
+  void SetExpertParallelKeepAlive(size_t mock_input_length, size_t block_token_num) {
+    mock_input_length_ = mock_input_length;
+    mock_block_token_num_ = block_token_num;
+  }
+
   // Set schedule backend explicitly.
   // NOTE: backend_ will NOT be initialized in Initialize(). Caller must set it before Start().
   void SetScheduleBackend(std::shared_ptr<ScheduleBackendInterface> backend);
@@ -173,6 +179,7 @@ class EventDrivenScheduleProcessor : public ScheduleProcessorInterface,
   void ReportEventDrivenState() const;
 
   void RunScheduleForBatches();
+  bool InjectMockRequest(size_t execution_slot);
   void RunBucketedSchedule();
   bool TryBuildAndLaunchScheduleResult(ScheduleContext& ctx);
   bool TryBuildAndLaunchBucketedScheduleResult(ScheduleContext& ctx);
@@ -219,6 +226,12 @@ class EventDrivenScheduleProcessor : public ScheduleProcessorInterface,
 
   // 调度后端
   std::shared_ptr<ScheduleBackendInterface> backend_;
+
+  size_t mock_input_length_ = 0;
+  size_t mock_block_token_num_ = 0;
+  // InferRequest references fields in Request, so both must survive every reuse.
+  std::vector<std::shared_ptr<Request>> mock_request_owners_;
+  std::vector<std::shared_ptr<InferRequest>> mock_requests_;
 
   // One DP corresponds to one cache manager, index is dp_idx.
   std::vector<std::shared_ptr<CacheManagerInterface>> dp_cache_managers_;

@@ -190,12 +190,18 @@ Status KimiK3DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_
                                                 forwarding_context));
   }
 
-  if (forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_) {
+  if (!forwarding_context.GetModelCommunicator()) {
+    // 单卡，未开启TP：输出 tensor = shared + routed。
+    PROFILE_EVENT_SCOPE(add_layer, "add_layer", forwarding_context.GetCurrentRank());
+    STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
+  } else if (!enable_full_shared_expert_) {
+    // 多卡，开启TP，未开启enable_full_shared_expert：先 AllReduce(shared)，再 输出 tensor = shared + routed。
     PROFILE_EVENT_SCOPE(shared_ar, "AllReduce_shared", forwarding_context.GetCurrentRank());
     STATUS_CHECK_RETURN(tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward,
                                             forwarding_context));
     STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
   } else {
+    // 多卡，开启TP，开启enable_full_shared_expert：输出 tensor = shared + routed。
     PROFILE_EVENT_SCOPE(add_layer, "add_layer", forwarding_context.GetCurrentRank());
     STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
   }

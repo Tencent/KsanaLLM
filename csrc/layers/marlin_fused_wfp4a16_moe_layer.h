@@ -46,6 +46,10 @@ class MarlinFusedWfp4A16MoeLayer : public BaseMoeLayer {
   // Non-virtual — MarlinFusedWfp4A16MoeLayer owns this API directly.
   void SetPerfStats(MoePerfStats* stats) { perf_stats_ = stats; }
 
+ protected:
+  // TODO(zezhao): Wire up low-latency dispatch (set low_latency_mode_ in Init like moe_layer.cpp).
+  bool SupportsTokenParallelMoe() const override { return true; }
+
  private:
   template <typename T>
   Status InitT(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -96,7 +100,6 @@ class MarlinFusedWfp4A16MoeLayer : public BaseMoeLayer {
   size_t c_tmp_size = 0;
 
   size_t global_expert_para_size_;
-  bool using_deepep_ = false;
 
   std::shared_ptr<GroupedTopkLayer> grouped_topk_layer_;
   bool use_topk_softplus_sqrt_ = false;

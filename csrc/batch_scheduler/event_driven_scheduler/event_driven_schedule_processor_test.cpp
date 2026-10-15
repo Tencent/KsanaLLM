@@ -1259,6 +1259,61 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, RunScheduleNoEvents) {
   EXPECT_EQ(backend_->schedule_calls, 1);
 }
 
+TEST_F(EventDrivenScheduleProcessorWhiteBox, ExpertParallelMockRequestReusesAfterCompletion) {
+  proc_->SetExpertParallelKeepAlive(2, 16);
+  Pending() = true;
+  ASSERT_TRUE(proc_->InjectMockRequest(0));
+  ASSERT_EQ(DpState().prefilling_reqs.size(), 1u);
+  auto mock = DpState().prefilling_reqs.front();
+  EXPECT_TRUE(mock->is_mock_req);
+  EXPECT_EQ(mock->input_tokens, (std::vector<int>{1, 2}));
+  EXPECT_EQ(mock->block_token_num, 16u);
+  // The Python-input backing storage must still exist after InjectMockRequest
+  // returns; Request and InferRequest both borrow this map during IPC transfer.
+  EXPECT_TRUE(mock->request_target.empty());
+  mock->request_target["logits"].token_id = {1};
+  EXPECT_EQ(mock->request_target.at("logits").token_id, (std::vector<int>{1}));
+  mock->request_target.clear();
+  EXPECT_FALSE(proc_->InjectMockRequest(0));
+  EXPECT_EQ(DpState().prefilling_reqs.size(), 1u);
+
+  mock->output_tokens.push_back(3);
+  mock->finished = true;
+  mock->kv_cache_blocks = {7};
+  ScheduleBackendEvent stop;
+  stop.type = ScheduleBackendEventType::kStopRequest;
+  stop.req_ptr = mock;
+  ASSERT_TRUE(Apply({stop}));
+  ASSERT_EQ(cache_->destroyed.size(), 1u);
+  EXPECT_EQ(cache_->destroyed.front(), mock->req_id);
+  EXPECT_TRUE(mock->kv_cache_blocks.empty());
+  EXPECT_TRUE(DpState().prefilling_reqs.empty());
+  EXPECT_EQ(proc_->GetScheduleState()->req_id_to_req_ptr.count(mock->req_id), 0u);
+
+  ASSERT_TRUE(proc_->InjectMockRequest(0));
+  EXPECT_EQ(DpState().prefilling_reqs.front(), mock);
+  EXPECT_FALSE(mock->finished);
+  EXPECT_FALSE(mock->IsStopped());
+  EXPECT_EQ(mock->output_tokens, mock->input_tokens);
+  EXPECT_EQ(mock->GetPlanningQueryLen(), 2u);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, ExpertParallelMockRequestDoesNotReplaceRealWork) {
+  Pending() = true;
+  EXPECT_FALSE(proc_->InjectMockRequest(0));  // Disabled for ordinary serving.
+  proc_->SetExpertParallelKeepAlive(2, 16);
+  auto real = MakeReq(42);
+  Planning()[0]->AddRunningReq(0, real);
+  EXPECT_FALSE(proc_->InjectMockRequest(0));
+  EXPECT_EQ(Planning()[0]->GetRunningReqNum(), 1u);
+  EXPECT_TRUE(DpState().prefilling_reqs.empty());
+  Planning()[0]->Reset();
+  Pending() = false;
+  EXPECT_FALSE(proc_->InjectMockRequest(0));
+  Pending() = true;
+  ASSERT_TRUE(proc_->InjectMockRequest(0));
+}
+
 TEST_F(EventDrivenScheduleProcessorWhiteBox, PpOneReschedulesExistingPlanBeforeLaunch) {
   ResetProcessor(/*max_pp_batch_num=*/2, /*pipeline_stage_count=*/1);
   auto decode = MakeReq(1);

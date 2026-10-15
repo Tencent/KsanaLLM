@@ -254,7 +254,7 @@ void ContinuousBatchingBackend::UpdateWithGenerationResult(size_t multi_batch_id
 
       // Intermediate split-fuse chunks stay in kContext and do not produce a
       // generated token. NotifyStep would stamp TTFT at the first chunk.
-      if (req->infer_stage != InferStage::kContext) {
+      if (!req->is_mock_req && req->infer_stage != InferStage::kContext) {
         req->NotifyStep();
       }
     }

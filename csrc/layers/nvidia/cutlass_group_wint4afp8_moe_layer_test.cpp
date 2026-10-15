@@ -19,12 +19,13 @@ class CutlassGroupWint4Afp8MoeLayerWorkspaceTest : public testing::Test {
   }
 
   void SetupLayerMembers(CutlassGroupWint4Afp8MoeLayer& layer, bool low_latency_mode) {
+    layer.inter_data_type_ = DataType::TYPE_BF16;
     layer.params_.max_token_num = kMaxTokenNum;
     layer.params_.expert_topk = kExpertTopk;
     layer.params_.expert_num_per_node = kExpertNumPerNode;
     layer.params_.expert_hidden_size = kExpertHiddenSize;
     layer.params_.expert_inter_size = kExpertInterSize;
-    layer.use_low_latency_mode_ = low_latency_mode;
+    layer.low_latency_mode_ = low_latency_mode;
     layer.rank_ = 0;
 
     if (low_latency_mode) {

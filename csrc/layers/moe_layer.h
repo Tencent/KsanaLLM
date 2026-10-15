@@ -109,6 +109,8 @@ class MoeLayer : public BaseMoeLayer {
                   const Tensor* input_ids);
 
  protected:
+  bool SupportsTokenParallelMoe() const override { return true; }
+
   bool set_workspace_buffer_info_ = true;
   bool run_topk_ = true;
 
@@ -123,6 +125,11 @@ class MoeLayer : public BaseMoeLayer {
   size_t moe_workspace_size_;
 
   W4AFP8_MOE_BACKEND w4afp8_moe_backend_;
+
+  // Normal-mode DeepEP recv hidden states. Placed at workspace offset 0 so the
+  // capacity check bounds the buffer Dispatch actually writes.
+  void* dispatch_recv_ = nullptr;
+  size_t dispatch_recv_size = 0;
 
   void* topk_weights_ptr_;
   size_t topk_weights_ptr_size;
@@ -194,8 +201,6 @@ class MoeLayer : public BaseMoeLayer {
 
   std::vector<llm_kernels::nvidia::cutlass_extensions::CutlassGemmConfig> tactics_;
 
-  bool using_deepep_;
-  bool low_latency_mode_ = false;
   size_t low_latency_max_tokens_ = 0;
 
   // Cached at Init from the moe_impl=hpc switch; hot path (AutoInvoke) reads this instead of

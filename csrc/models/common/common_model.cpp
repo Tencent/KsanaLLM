@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+
 #include <memory>
 #include <vector>
 
@@ -629,6 +630,7 @@ Status CommonModel::LookupEmbedding(ForwardingContext& forwarding_context,
                                     std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                     std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode) {
   KLLM_LOG_DEBUG << "start lookup embedding, rank=" << rank_ << "";
+
   PROFILE_EVENT_SCOPE(CommonModel_LookupEmbedding, "CommonModel_LookupEmbedding", forwarding_context.GetCurrentRank());
   Tensor embedding_weight = base_weight->GetModelWeights("model.embed_tokens.weight");
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
@@ -807,7 +809,7 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
   // lm_head
   PROFILE_EVENT_SCOPE(CommonModel_LmHead_, "CommonModel_LmHead", forwarding_context.GetCurrentRank());
 
-  if (forwarding_context.GetModelCommunicator() && runtime_config_.enable_full_shared_expert) {
+  if (forwarding_context.GetModelCommunicator() && NeedAllReduceBeforeLmHead()) {
     forwarding_context.GetModelCommunicator()->ReduceSum(hidden_buffer_tensors_0, hidden_buffer_tensors_1,
                                                          is_multi_token_forward, /*use_custom*/ false);
     std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);

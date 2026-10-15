@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "3rdparty/half/include/half.hpp"
+#include "configure/env_setup.h"
 #include "device/common_device.h"
 #include "device/device_types.h"
 #include "layers/layer_workspace_manager.h"
@@ -37,6 +38,10 @@ namespace ksana_llm {
 class LayerTest : public testing::Test {
  protected:
   void SetUp() override {
+    // Layer tests using gtest_main bypass tests/test.cpp's platform environment setup.
+    // Inject defaults before creating device contexts or issuing memory operations.
+    SetupDefaultRuntimeEnv();
+
     model_config.path = "/model/llama-hf/7B/";
     model_config.weight_data_type = TYPE_FP16;
     model_config.head_num = 32;

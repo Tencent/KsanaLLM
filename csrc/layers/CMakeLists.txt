@@ -14,6 +14,14 @@ list(FILTER layers_SRCS EXCLUDE REGEX ".*/kunlun/.*.cpp")
 if(NOT WITH_CUDA)
   list(FILTER layers_SRCS EXCLUDE REGEX ".*/flashinfer_.*\\.cpp")
 endif()
+# CUDA links the NCCL implementation under layers/nvidia/. Other engines keep the throw stub.
+if(WITH_CUDA)
+  list(FILTER layers_SRCS EXCLUDE REGEX ".*/token_parallel_allgather\\.cpp$")
+endif()
+# BaseMoeLayer methods exist only for CUDA and Kunlun.
+if(NOT WITH_CUDA AND NOT WITH_KUNLUN)
+  list(FILTER layers_SRCS EXCLUDE REGEX ".*/token_parallel_moe\\.cpp$")
+endif()
 
 message(STATUS "layers_SRCS: ${layers_SRCS}")
 
@@ -105,6 +113,14 @@ endif()
 if(WITH_CUDA)
   cpp_test(gated_deltanet_layers_test
     SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/gated_deltanet_layer_test.cpp
+    DEPS ${layers_test_common_DEPS})
+endif()
+
+# 双进程 fork + 真实 NCCL TP2:父进程零 CUDA,两个子进程各占一张 GPU 对拍
+# TokenParallelAllGather 成功路径(见 token_parallel_allgather_test.cpp 头部说明)。
+if(WITH_CUDA)
+  cpp_test(token_parallel_allgather_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/token_parallel_allgather_test.cpp
     DEPS ${layers_test_common_DEPS})
 endif()
 

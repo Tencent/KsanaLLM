@@ -140,7 +140,7 @@ if(GIT_FOUND AND ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
     # Check if DeepGEMM is already built
     set(DEEPGEMM_BUILT_MARKER ${DEEPGEMM_SOURCE_DIR}/build)
     if(EXISTS ${DEEPGEMM_BUILT_MARKER})
-        message(STATUS "DeepGEMM already built, skipping build process.")
+        message(STATUS "DeepGEMM already built, checking for patch updates.")
     else()
         # Checkout before submodule update: submodules must follow this commit's gitlinks.
         message(STATUS "Checking out DeepGEMM to commit 559d79fb6994a58b8a15b4b93bf13ccc16edf247")
@@ -162,24 +162,59 @@ if(GIT_FOUND AND ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
         if(NOT GIT_SUBMODULE_RESULT EQUAL 0)
             message(WARNING "Failed to update DeepGEMM submodules.")
         endif()
+    endif()
 
-        set(DEEPGEMM_PATCH_FILE ${CMAKE_SOURCE_DIR}/3rdparty/LLM_kernels/3rdparty/deepgemm.patch)
-        if(EXISTS ${DEEPGEMM_PATCH_FILE})
-            message(STATUS "Applying DeepGEMM patch...")
-            execute_process(
-                COMMAND ${GIT_EXECUTABLE} apply ${DEEPGEMM_PATCH_FILE}
-                WORKING_DIRECTORY ${DEEPGEMM_SOURCE_DIR}
-                RESULT_VARIABLE GIT_APPLY_RESULT
-            )
-            if(NOT GIT_APPLY_RESULT EQUAL 0)
-                message(WARNING "Failed to apply DeepGEMM patch, continuing anyway.")
-            else()
-                message(STATUS "DeepGEMM patch applied successfully.")
-            endif()
-        else()
-            message(WARNING "DeepGEMM patch file not found at ${DEEPGEMM_PATCH_FILE}, skipping patch.")
+    # Existing builds may contain only an older subset of the current patch.
+    # Validate every file first, then apply only the missing portions.
+    set(DEEPGEMM_PATCH_FILE ${CMAKE_SOURCE_DIR}/3rdparty/LLM_kernels/3rdparty/deepgemm.patch)
+    if(NOT EXISTS ${DEEPGEMM_PATCH_FILE})
+        message(FATAL_ERROR "DeepGEMM patch file not found: ${DEEPGEMM_PATCH_FILE}")
+    endif()
+    file(STRINGS ${DEEPGEMM_PATCH_FILE} DEEPGEMM_PATCH_HEADERS REGEX "^diff --git a/")
+    set(DEEPGEMM_PATCH_PENDING_FILES "")
+    foreach(DEEPGEMM_PATCH_HEADER IN LISTS DEEPGEMM_PATCH_HEADERS)
+        string(REGEX REPLACE "^diff --git a/(.*) b/.*$" "\\1"
+               DEEPGEMM_PATCH_SOURCE_FILE "${DEEPGEMM_PATCH_HEADER}")
+        execute_process(
+            COMMAND ${GIT_EXECUTABLE} apply --reverse --check
+                    --include=${DEEPGEMM_PATCH_SOURCE_FILE} ${DEEPGEMM_PATCH_FILE}
+            WORKING_DIRECTORY ${DEEPGEMM_SOURCE_DIR}
+            RESULT_VARIABLE DEEPGEMM_PATCH_PRESENT
+            OUTPUT_QUIET ERROR_QUIET)
+        if(DEEPGEMM_PATCH_PRESENT EQUAL 0)
+            continue()
         endif()
+        execute_process(
+            COMMAND ${GIT_EXECUTABLE} apply --check
+                    --include=${DEEPGEMM_PATCH_SOURCE_FILE} ${DEEPGEMM_PATCH_FILE}
+            WORKING_DIRECTORY ${DEEPGEMM_SOURCE_DIR}
+            RESULT_VARIABLE DEEPGEMM_PATCH_APPLICABLE
+            ERROR_VARIABLE DEEPGEMM_PATCH_ERROR)
+        if(NOT DEEPGEMM_PATCH_APPLICABLE EQUAL 0)
+            message(FATAL_ERROR
+                "DeepGEMM patch cannot be applied to ${DEEPGEMM_PATCH_SOURCE_FILE}:\n${DEEPGEMM_PATCH_ERROR}")
+        endif()
+        list(APPEND DEEPGEMM_PATCH_PENDING_FILES ${DEEPGEMM_PATCH_SOURCE_FILE})
+    endforeach()
+    foreach(DEEPGEMM_PATCH_SOURCE_FILE IN LISTS DEEPGEMM_PATCH_PENDING_FILES)
+        execute_process(
+            COMMAND ${GIT_EXECUTABLE} apply
+                    --include=${DEEPGEMM_PATCH_SOURCE_FILE} ${DEEPGEMM_PATCH_FILE}
+            WORKING_DIRECTORY ${DEEPGEMM_SOURCE_DIR}
+            RESULT_VARIABLE GIT_APPLY_RESULT)
+        if(NOT GIT_APPLY_RESULT EQUAL 0)
+            message(FATAL_ERROR "Failed to apply DeepGEMM patch to ${DEEPGEMM_PATCH_SOURCE_FILE}")
+        endif()
+    endforeach()
 
+    file(SHA256 ${DEEPGEMM_PATCH_FILE} DEEPGEMM_PATCH_HASH)
+    set(DEEPGEMM_PATCH_STAMP ${DEEPGEMM_BUILT_MARKER}/ksana_patch.sha256)
+    set(DEEPGEMM_BUILT_PATCH_HASH "")
+    if(EXISTS ${DEEPGEMM_PATCH_STAMP})
+        file(READ ${DEEPGEMM_PATCH_STAMP} DEEPGEMM_BUILT_PATCH_HASH)
+    endif()
+    if(NOT EXISTS ${DEEPGEMM_BUILT_MARKER} OR DEEPGEMM_PATCH_PENDING_FILES
+       OR NOT DEEPGEMM_BUILT_PATCH_HASH STREQUAL DEEPGEMM_PATCH_HASH)
         message(STATUS "Building and installing DeepGEMM...")
         # Set DG_USE_LOCAL_VERSION=0 to skip git clean check in setup.py
         set(ENV{DG_USE_LOCAL_VERSION} "0")
@@ -192,6 +227,7 @@ if(GIT_FOUND AND ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
         if(NOT DEEPGEMM_INSTALL_RESULT EQUAL 0)
             message(FATAL_ERROR "Failed to build and install DeepGEMM.")
         endif()
+        file(WRITE ${DEEPGEMM_PATCH_STAMP} "${DEEPGEMM_PATCH_HASH}")
         message(STATUS "DeepGEMM built and installed successfully.")
     endif()
 

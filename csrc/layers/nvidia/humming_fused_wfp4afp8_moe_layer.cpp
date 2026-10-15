@@ -230,10 +230,13 @@ Status HummingFusedWfp4Afp8MoeLayer::InitT(const std::vector<std::any>& paramete
   global_expert_para_size_ = runtime_config.parallel_basic_config.expert_parallel_size *
                              runtime_config.parallel_basic_config.expert_world_size;
 
-  // Multi-node + DP + EP enables deepep
-  using_deepep_ = runtime_config.parallel_basic_config.expert_world_size > 1 &&
-                  runtime_config.parallel_basic_config.attn_data_parallel_size > 1 &&
-                  runtime_config.parallel_basic_config.expert_parallel_size > 1;
+  // Init bypasses BaseLayer::Init; set dp_size_ here (IsTokenParallelMoeEnabled reads it).
+  dp_size_ = runtime_config.parallel_basic_config.attn_data_parallel_size;
+
+  using_deepep_ = (runtime_config.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_NORMAL ||
+                   runtime_config.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_LOW_LATENCY);
+  // DeepEP low-latency not supported here; leave low_latency_mode_ false (base default).
+  low_latency_mode_ = false;
 
   KLLM_CHECK_WITH_INFO(
       params_.scoring_func == "sqrtsoftplus",
@@ -323,8 +326,24 @@ template <typename T>
 size_t HummingFusedWfp4Afp8MoeLayer::GetWorkspaceSizeT() {
   size_t m = params_.max_token_num;
 
-  ws_.gating.topk_weights_size = RoundUp(params_.max_token_num * params_.expert_topk * sizeof(float), 256);
-  ws_.gating.topk_ids_size = RoundUp(params_.max_token_num * params_.expert_topk * sizeof(int32_t), 256);
+  // DeepEP: experts process recv rows, so m must cover worst_recv_tokens, not just max_token_num.
+  if (using_deepep_) {
+    const size_t comm_tp = context_->global->GetTensorParallelSize();
+    const size_t send_tokens =
+        IsTokenParallelMoeEnabled() ? ((params_.max_token_num + comm_tp - 1) / comm_tp) : params_.max_token_num;
+    const size_t worst_recv_tokens = global_expert_para_size_ * send_tokens;
+    m = std::max(m, worst_recv_tokens);
+    KLLM_LOG_DEBUG << fmt::format("DeepEP normal: m = {} (worst_recv_tokens={}, params_.max_token_num={}, "
+                                  "global_ep_size={}, tp={})",
+                                  m, worst_recv_tokens, params_.max_token_num, global_expert_para_size_, comm_tp);
+  }
+
+  // DeepEP dispatch recv buffer at workspace offset 0: up to m * expert_topk (token, expert) rows.
+  ws_.dispatch.size = RoundUp(m * params_.expert_topk * params_.expert_hidden_size * sizeof(T), 256);
+  dispatch_recv_capacity_rows_ = ws_.dispatch.size / (params_.expert_hidden_size * sizeof(T));
+
+  ws_.gating.topk_weights_size = RoundUp(m * params_.expert_topk * sizeof(float), 256);
+  ws_.gating.topk_ids_size = RoundUp(m * params_.expert_topk * sizeof(int32_t), 256);
 
   // fused_id_buffer: fill_info_vec(4) + sorted_ids + expert_ids + num_tokens_post_pad + cumsum
   size_t numel = m * params_.expert_topk;
@@ -370,11 +389,10 @@ size_t HummingFusedWfp4Afp8MoeLayer::GetWorkspaceSizeT() {
   // Humming workspace: sized for the larger of the two GEMMs
   int64_t max_n = std::max(params_.expert_inter_size * 2, params_.expert_hidden_size);
   int64_t max_k = std::max(params_.expert_hidden_size, params_.expert_inter_size);
-  ws_.kernel.locks_size =
-      RoundUp(llm_kernels::nvidia::humming::get_locks_size(params_.max_token_num * params_.expert_topk, max_n, max_k,
-                                                           humming_compute_dtype_) *
-                  sizeof(int32_t),
-              256);
+  ws_.kernel.locks_size = RoundUp(llm_kernels::nvidia::humming::get_locks_size(numel, max_n, max_k,
+                                                                               humming_compute_dtype_) *
+                                      sizeof(int32_t),
+                                  256);
 
   // Compute workspace size based on actual max num_ctas_per_sm from compiled kernels.
   // The humming heuristic may produce kernels with num_ctas_per_sm > 3 (e.g. 4 for
@@ -406,9 +424,10 @@ size_t HummingFusedWfp4Afp8MoeLayer::GetWorkspaceSizeT() {
 
   // Total workspace: cache1 is shared with cache3, so we use max(cache1, cache3) instead of sum
   size_t cache13_size = std::max(ws_.cache.gemm1_size, ws_.cache.gemm2_size);
-  ws_.total_size = ws_.gating.topk_weights_size + ws_.gating.topk_ids_size + ws_.align_gemm1.total_size +
-                   ws_.align_gemm2.total_size + cache13_size + ws_.cache.silu_size + ws_.kernel.locks_size +
-                   ws_.kernel.tma_size + ws_.softplus_sqrt_size + ws_.fp8.activation_size + ws_.fp8.scale_size;
+  ws_.total_size = ws_.dispatch.size + ws_.gating.topk_weights_size + ws_.gating.topk_ids_size +
+                   ws_.align_gemm1.total_size + ws_.align_gemm2.total_size + cache13_size + ws_.cache.silu_size +
+                   ws_.kernel.locks_size + ws_.kernel.tma_size + ws_.softplus_sqrt_size + ws_.fp8.activation_size +
+                   ws_.fp8.scale_size;
 
   KLLM_LOG_DEBUG << fmt::format("Rank[{}] Request {} for HummingFusedWfp4Afp8MoeLayer", rank_, ws_.total_size);
   return ws_.total_size;
@@ -695,9 +714,9 @@ const llm_kernels::nvidia::humming::KernelMeta* HummingFusedWfp4Afp8MoeLayer::Pr
   // 4. Prepare align buffers per distinct block_m
   // EP -1 modeling: mirror Forward's EP routing behavior so the profile's
   // num_tokens_post_pad matches the real workload (see MakeDummyTopkIds docs).
-  const bool use_ep = (global_expert_para_size_ > 1 && !using_deepep_);
-  torch::Tensor topk_ids_buf =
-      MakeDummyTopkIds(size_m, top_k, num_experts, static_cast<int64_t>(global_expert_para_size_));
+  const bool use_ep = (global_expert_para_size_ > 1);
+  torch::Tensor topk_ids_buf = MakeDummyTopkIds(
+      size_m, top_k, num_experts, use_ep ? static_cast<int64_t>(global_expert_para_size_) : 1);
 
   std::map<int, std::unique_ptr<ProfAlignBuffers>> align_map;
   for (int block_m : distinct_block_ms) {
@@ -871,6 +890,9 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
     set_workspace_buffer_info_ = false;
     uint8_t* p = reinterpret_cast<uint8_t*>(workspace_buffer_->GetPtr<void>());
 
+    // DeepEP dispatch recv output lands at the workspace base, so ws_.dispatch starts at offset 0.
+    ws_.dispatch.base = p;
+    p += ws_.dispatch.size;
     ws_.gating.topk_weights = p;
     p += ws_.gating.topk_weights_size;
     ws_.gating.topk_ids = p;
@@ -934,7 +956,8 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
 
   auto ProcessTokens = [&](void* hidden_states_ptr, void* output_ptr, size_t total_tokens) {
     cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
-    const bool use_expert_parallel = (global_expert_para_size_ > 1 && !using_deepep_);
+    // DeepEP recv topk_ids contain -1 for non-local experts; the EP template skips them.
+    const bool use_expert_parallel = (global_expert_para_size_ > 1);
 
     // No chunking needed — humming uses stream-K internally, process all tokens at once
     void* curr_topk_ids = ws_.gating.topk_ids;
@@ -1221,10 +1244,8 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
     // LCOV_EXCL_START
     const size_t dispatch_num_tokens = workspace->shape[0];
     if (dispatch_num_tokens > 0) {
-      expert_map_->InvokeExpertMapInverseInplace(static_cast<int32_t*>(ws_.gating.topk_ids),
-                                                 dispatch_num_tokens * params_.expert_topk,
-                                                 context_->device->GetPrimaryComputeStream().Get());
-      ProcessTokens(workspace->GetPtr<void>(), workspace->GetPtr<void>(), dispatch_num_tokens);
+      // Recv output is already local expert ids; process the ws_.dispatch buffer, not workspace.
+      ProcessTokens(ws_.dispatch.base, workspace->GetPtr<void>(), dispatch_num_tokens);
     }
     std::vector<Tensor> combine_outputs = {*output};
     Combine({*workspace}, combine_outputs);
@@ -1294,11 +1315,16 @@ Status HummingFusedWfp4Afp8MoeLayer::ExecuteTopkSoftplusSqrt(const Tensor* hidde
   if (using_deepep_) {
     // LCOV_EXCL_START
     std::vector<Tensor> deepep_input_tensors = {*hidden_states, topk_ids_tensor, topk_weights_tensor};
-    std::vector<Tensor> deepep_output_tensors = {*workspace};
+    // Dispatch writes recv output to output_tensors[1]; pass two so the slot exists.
+    Tensor dispatch_tensor(
+        workspace_buffer_->location, inter_data_type_,
+        {ws_.dispatch.size / (params_.expert_hidden_size * sizeof(T)), params_.expert_hidden_size}, ws_.dispatch.base);
+    std::vector<Tensor> deepep_output_tensors = {dispatch_tensor, dispatch_tensor};
     Dispatch(deepep_input_tensors, deepep_output_tensors);
-    topk_ids_tensor.shape[0] = deepep_output_tensors[0].shape[0];
-    topk_weights_tensor.shape[0] = deepep_output_tensors[0].shape[0];
-    workspace->shape = deepep_output_tensors[0].shape;
+    STATUS_CHECK_RETURN(CheckDispatchRecvRows(deepep_output_tensors[1].shape[0], params_.layer_idx));
+    topk_ids_tensor.shape[0] = deepep_output_tensors[1].shape[0];
+    topk_weights_tensor.shape[0] = deepep_output_tensors[1].shape[0];
+    workspace->shape = deepep_output_tensors[1].shape;
     // LCOV_EXCL_STOP
   }
 
@@ -1323,11 +1349,36 @@ Status HummingFusedWfp4Afp8MoeLayer::DumpEplbData(Tensor& topk_ids) {
 }
 
 Status HummingFusedWfp4Afp8MoeLayer::Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1,
-                                             const Tensor* w2, const Tensor* eplb_map, Tensor* output,
-                                             Tensor* workspace, const Tensor* e_score_bias, const Tensor* input_ids,
-                                             const LayerExecContext& exec_ctx) {
-  DISPATCH_BY_3_DTYPE(inter_data_type_, ForwardT, hidden_states, gating_output, w1, w2, eplb_map, output, workspace,
-                      e_score_bias, input_ids, exec_ctx);
+                                          const Tensor* w2, const Tensor* eplb_map, Tensor* output, Tensor* workspace,
+                                          const Tensor* e_score_bias, const Tensor* input_ids,
+                                          const LayerExecContext& exec_ctx) {
+  TokenParallelMoeScope split_scope(this, hidden_states, gating_output);
+
+  Status status;
+  switch (inter_data_type_) {
+    case DataType::TYPE_FP16:
+      status = ForwardT<float16>(hidden_states, gating_output, w1, w2, eplb_map, output, workspace, e_score_bias,
+                                 input_ids, exec_ctx);
+      break;
+    case DataType::TYPE_BF16:
+      status = ForwardT<bfloat16>(hidden_states, gating_output, w1, w2, eplb_map, output, workspace, e_score_bias,
+                                  input_ids, exec_ctx);
+      break;
+    case DataType::TYPE_FP32:
+      status = ForwardT<float>(hidden_states, gating_output, w1, w2, eplb_map, output, workspace, e_score_bias,
+                               input_ids, exec_ctx);
+      break;
+    default:
+      KLLM_THROW(fmt::format("{}: Unsupported Dtype type: {}.", __PRETTY_FUNCTION__, inter_data_type_));
+  }
+  if (!status.OK()) {
+    return status;
+  }
+
+  if (split_scope.IsActive()) {
+    return GatherMoEOutput(output, workspace);
+  }
+  return Status();
 }
 
 }  // namespace ksana_llm

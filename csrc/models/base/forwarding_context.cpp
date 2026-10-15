@@ -168,7 +168,9 @@ void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, 
     hidden_buffer_size = std::max(batch_size * vocab_size_pad, hidden_buffer_size);  // for DSpark logits bias
   }
   // `shared_buffer_` is shared by `gated_buffer_`, `reduce_buffer_` and `paged_buffer_`.
-  const size_t shared_buffer_size = max_token_num * shared_buffer_unit_size;
+  // +tensor_para_size: AllGather chunks round up to a multiple of TP, so the recv buffer can
+  // need up to TP-1 tokens beyond max_token_num (reachable under token-parallel MoE).
+  const size_t shared_buffer_size = (max_token_num + tensor_para_size) * shared_buffer_unit_size;
   if (runtime_config.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_NORMAL ||
       runtime_config.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_LOW_LATENCY) {
     hidden_buffer_size = std::max(hidden_buffer_size, shared_buffer_size);

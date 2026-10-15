@@ -146,6 +146,11 @@ class CommonModel : public BaseModel, public ModelDelegate {
   virtual Status LmHead(ForwardingContext& forwarding_context, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                         std::vector<ForwardRequest>& forward_reqs, RunMode run_mode);
 
+  // Whether the hidden state reaching lm_head is still TP-partial and needs one more ReduceSum.
+  // Models whose layers already deliver whole hidden states override this to false; reducing
+  // an already-whole value multiplies it by TP.
+  virtual bool NeedAllReduceBeforeLmHead() const { return runtime_config_.enable_full_shared_expert; }
+
  protected:
   // Get tensors hidden buffer.
   std::vector<Tensor>& GetHiddenUnitBufferTensors(ForwardingContext& forwarding_context) override;

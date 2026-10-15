@@ -23,6 +23,8 @@ class MarlinMoeLayer : public BaseMoeLayer {
                          const Tensor* e_score_bias = nullptr, const Tensor* input_ids = nullptr,
                          const LayerExecContext& exec_ctx = {}) override;
 
+  // TODO(zezhao): Override SupportsTokenParallelMoe() once DeepEP and token-parallel MoE are supported.
+
  private:
   template <typename T>
   size_t GetWorkspaceSizeT();

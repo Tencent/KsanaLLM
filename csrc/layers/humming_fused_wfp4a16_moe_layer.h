@@ -225,11 +225,18 @@ class HummingFusedWfp4A16MoeLayer : public BaseMoeLayer {
 
   // --- Workspace layout (all carved from a single contiguous workspace_buffer_) ---
   // Layout order:
+  //   [deepep.dispatch]  ← DeepEP recv buffer (only used with using_deepep_, at offset 0:
+  //                         dispatch output lands here; gating buffers must not overlap it)
   //   [gating.topk_weights] [gating.topk_ids]
   //   [align_gemm1] [align_gemm2]
   //   [cache.gemm1_output / cache.gemm2_output (shared)] [cache.silu_output]
   //   [kernel.locks] [kernel.tma_descriptors]
   //   ← softplus_sqrt slice from tail (time-safe: gating runs before ProcessTokens) →
+
+  struct DispatchWorkspace {
+    void* base = nullptr;  // [M*topk, hidden] T — DeepEP normal-dispatch recv output buffer
+    size_t size = 0;
+  };
 
   struct GatingWorkspace {
     void* topk_weights = nullptr;  // [M*topk] float
@@ -260,6 +267,7 @@ class HummingFusedWfp4A16MoeLayer : public BaseMoeLayer {
   };
 
   struct HummingWorkspace {
+    DispatchWorkspace dispatch;
     GatingWorkspace gating;
     AlignWorkspace align_gemm1;
     AlignWorkspace align_gemm2;

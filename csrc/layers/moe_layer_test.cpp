@@ -1574,4 +1574,274 @@ TEST_F(LayerTest, HpcBlockwiseFp8MoeLayerTest) {
 #endif
 }
 
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+
+// Exercise the common helpers without depending on a backend's MoE implementation.
+class TokenParallelTestMoeLayer : public BaseMoeLayer {
+ public:
+  Status Forward(const Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*, Tensor*, Tensor*,
+                 const Tensor*, const Tensor*, const LayerExecContext&) override {
+    return Status();
+  }
+
+ protected:
+  bool SupportsTokenParallelMoe() const override { return true; }
+};
+
+// ===========================================================================
+// BaseMoeLayer token-parallel helpers(base_moe_layer.cpp 新增代码)。
+// SplitMoEInputByToken / CheckDispatchRecvRows / TokenParallelMoeScope 只做
+// 本地 device 操作与纯逻辑检查,单进程(无集合通信)即可覆盖。
+// ===========================================================================
+TEST_F(LayerTest, BaseMoeLayerSplitMoEInputByToken) {
+  // effective_tp=2 才会走切分逻辑;单卡本地 memcpy/memset,无需真实 nccl。
+  const auto& env = Singleton<Environment>::GetInstance();
+  context_->global.reset(new GlobalContext(2, 1, 1, env));
+  context_->global->InitDistributedConfig();
+
+  TokenParallelTestMoeLayer layer;
+  layer.context_ = context_;
+  layer.rank_ = 0;
+
+  const size_t hidden_units = 256;
+  const size_t gating_cols = 8;
+
+  // num_tokens % tp == 0:GetView 切片分支(chunk=2,offset=0)
+  Tensor divisible_hidden(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {4, hidden_units});
+  Tensor divisible_gating(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {4, gating_cols});
+  Tensor local_hidden, local_gating;
+  layer.SplitMoEInputByToken(&divisible_hidden, &divisible_gating, local_hidden, local_gating);
+  EXPECT_EQ(layer.original_num_tokens_, size_t(4));
+  EXPECT_EQ(local_hidden.shape[0], size_t(2));
+  EXPECT_EQ(local_hidden.shape[1], hidden_units);
+  EXPECT_EQ(local_gating.shape[0], size_t(2));
+  EXPECT_EQ(local_gating.shape[1], gating_cols);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  // num_tokens % tp != 0:rank=1 时 token_offset=3,有效 2 行 memcpy + 1 行零填充
+  layer.rank_ = 1;
+  Tensor padded_hidden(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {5, hidden_units});
+  Tensor padded_gating(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {5, gating_cols});
+  Tensor pad_hidden, pad_gating;
+  layer.SplitMoEInputByToken(&padded_hidden, &padded_gating, pad_hidden, pad_gating);
+  EXPECT_EQ(layer.original_num_tokens_, size_t(5));
+  EXPECT_EQ(pad_hidden.shape[0], size_t(3));  // ceil(5/2)
+  EXPECT_EQ(pad_gating.shape[0], size_t(3));
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+}
+
+TEST_F(LayerTest, BaseMoeLayerCheckDispatchRecvRows) {
+  TokenParallelTestMoeLayer layer;
+  layer.context_ = context_;
+  // capacity==0:不做容量检查
+  layer.dispatch_recv_capacity_rows_ = 0;
+  EXPECT_TRUE(layer.CheckDispatchRecvRows(100, 0).OK());
+  // 未超限
+  layer.dispatch_recv_capacity_rows_ = 4;
+  EXPECT_TRUE(layer.CheckDispatchRecvRows(3, 1).OK());
+  // 超限:返回错误(错误信息读取 tensor-parallel size)
+  Status st = layer.CheckDispatchRecvRows(5, 1);
+  EXPECT_FALSE(st.OK());
+}
+
+TEST_F(LayerTest, BaseMoeLayerTokenParallelMoeScope) {
+  const auto& env = Singleton<Environment>::GetInstance();
+  context_->global.reset(new GlobalContext(2, 1, 1, env));
+  context_->global->InitDistributedConfig();
+
+  // Test layer opts into token-parallel helpers:dp==1 + DeepEP normal + tp=2 → 启用
+  TokenParallelTestMoeLayer layer;
+  layer.context_ = context_;
+  layer.using_deepep_ = true;
+  layer.low_latency_mode_ = false;
+  layer.dp_size_ = 1;
+
+  Tensor hidden(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {6, 256});
+  Tensor gating(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {6, 8});
+  const Tensor* hs = &hidden;
+  const Tensor* go = &gating;
+  {
+    TokenParallelMoeScope scope(&layer, hs, go);
+    EXPECT_TRUE(scope.IsActive());
+    EXPECT_EQ(hs->shape[0], size_t(3));  // 重定向到本地 chunk
+    EXPECT_EQ(go->shape[0], size_t(3));
+  }
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  // 关闭 DeepEP 后 scope 为空操作,指针不变
+  layer.using_deepep_ = false;
+  const Tensor* hs2 = &hidden;
+  const Tensor* go2 = &gating;
+  TokenParallelMoeScope scope2(&layer, hs2, go2);
+  EXPECT_FALSE(scope2.IsActive());
+  EXPECT_EQ(hs2, &hidden);
+  EXPECT_EQ(go2, &gating);
+}
+
+// ===========================================================================
+// Level-1:单进程伪 TP2 下做 token-parallel 内容级往返校验(切卡 + 归并)。
+//   SplitMoEInputByToken 的切分/填充语义按数据内容逐 rank 校验;归并阶段模拟
+//   ncclAllGather 的语义(各 rank chunk 依 rank 序拼接后截断回原始行数)与输入
+//   逐元素一致。真实 NCCL AllGather 成功路径需双 rank 通信域,由 Level-2 的
+//   双进程 fork 测试(deepep_wrapper_test 同款 fork + pipe 模式)验证。
+// ===========================================================================
+TEST_F(LayerTest, BaseMoeLayerTokenParallelRoundTrip) {
+  const auto& env = Singleton<Environment>::GetInstance();
+  context_->global.reset(new GlobalContext(2, 1, 1, env));
+  context_->global->InitDistributedConfig();
+
+  constexpr int kTensorParallel = 2;
+  const size_t num_tokens = 5;  // num_tokens % tp != 0:rank1 走"有效拷贝 + 零填充"
+  const size_t hidden_units = 256;
+  const size_t gating_cols = 8;
+  const size_t chunk_size = TokenParallelChunkSize(num_tokens, kTensorParallel);  // ceil(5/2)=3
+
+  // 行值 = t+1(t∈[0,4]),BF16 精确表示,作为可逐元素对比的指纹。
+  auto hid_cpu = torch::empty({static_cast<int64_t>(num_tokens), static_cast<int64_t>(hidden_units)});
+  auto gat_cpu = torch::empty({static_cast<int64_t>(num_tokens), static_cast<int64_t>(gating_cols)});
+  {
+    float* hp = hid_cpu.data_ptr<float>();
+    float* gp = gat_cpu.data_ptr<float>();
+    for (size_t t = 0; t < num_tokens; ++t) {
+      for (size_t c = 0; c < hidden_units; ++c) {
+        hp[t * hidden_units + c] = static_cast<float>(t + 1);
+      }
+      for (size_t c = 0; c < gating_cols; ++c) {
+        gp[t * gating_cols + c] = static_cast<float>(t + 1);
+      }
+    }
+  }
+  const auto hid_bf16 = hid_cpu.to(torch::kBFloat16).contiguous();
+  const auto gat_bf16 = gat_cpu.to(torch::kBFloat16).contiguous();
+  auto& stream = context_->device->GetPrimaryComputeStream();
+
+  Tensor hidden(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {num_tokens, hidden_units});
+  Tensor gating(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {num_tokens, gating_cols});
+  MemcpyAsync(hidden.GetPtr<void>(), hid_bf16.data_ptr(), hidden.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, stream);
+  MemcpyAsync(gating.GetPtr<void>(), gat_bf16.data_ptr(), gating.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, stream);
+  StreamSynchronize(stream);
+
+  TokenParallelTestMoeLayer layer;
+  layer.context_ = context_;
+
+  // 逐 rank 切分,先做内容校验,再把各 rank 本地 chunk 收进 CPU 供归并校验。
+  std::vector<torch::Tensor> local_hidden_cpu(kTensorParallel);
+  for (int r = 0; r < kTensorParallel; ++r) {
+    layer.rank_ = r;
+    Tensor local_hidden, local_gating;
+    layer.SplitMoEInputByToken(&hidden, &gating, local_hidden, local_gating);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+    EXPECT_EQ(layer.original_num_tokens_, num_tokens);
+    EXPECT_EQ(local_hidden.shape[0], chunk_size);
+    EXPECT_EQ(local_hidden.shape[1], hidden_units);
+    EXPECT_EQ(local_gating.shape[0], chunk_size);
+    EXPECT_EQ(local_gating.shape[1], gating_cols);
+
+    // hidden 与 gating 是两条独立 memcpy 路径,分别取回并逐元素校验,
+    // 可发现"只拷了 hidden"这类实现错误。
+    auto hidden_host = torch::empty({static_cast<int64_t>(chunk_size), static_cast<int64_t>(hidden_units)},
+                                    torch::TensorOptions().dtype(torch::kBFloat16));
+    auto gating_host = torch::empty({static_cast<int64_t>(chunk_size), static_cast<int64_t>(gating_cols)},
+                                    torch::TensorOptions().dtype(torch::kBFloat16));
+    MemcpyAsync(hidden_host.data_ptr(), local_hidden.GetPtr<void>(), local_hidden.GetTotalBytes(),
+                MEMCPY_DEVICE_TO_HOST, stream);
+    MemcpyAsync(gating_host.data_ptr(), local_gating.GetPtr<void>(), local_gating.GetTotalBytes(),
+                MEMCPY_DEVICE_TO_HOST, stream);
+    StreamSynchronize(stream);
+    local_hidden_cpu[r] = hidden_host.to(torch::kFloat);
+    const auto local_gating_cpu = gating_host.to(torch::kFloat);
+
+    // 校验本地 chunk 内容:有效行 == 输入对应行,填充行 == 0。
+    const size_t token_offset = TokenParallelTokenOffset(r, num_tokens, kTensorParallel);
+    const float* lhp = local_hidden_cpu[r].data_ptr<float>();
+    const float* lgp = local_gating_cpu.data_ptr<float>();
+    for (size_t i = 0; i < chunk_size; ++i) {
+      const size_t global_token = token_offset + i;
+      const float expect_val = (global_token < num_tokens) ? static_cast<float>(global_token + 1) : 0.0f;
+      for (size_t c = 0; c < hidden_units; ++c) {
+        EXPECT_EQ(lhp[i * hidden_units + c], expect_val) << "rank " << r << " chunk row " << i << " hidden col " << c;
+      }
+      for (size_t c = 0; c < gating_cols; ++c) {
+        EXPECT_EQ(lgp[i * gating_cols + c], expect_val) << "rank " << r << " chunk row " << i << " gating col " << c;
+      }
+    }
+  }
+
+  // 归并语义模拟:AllGather 输出 = 各 rank chunk 依 rank 序拼接,再截断丢弃填充尾行,
+  // 取回 original_num_tokens 行。结果必须与输入逐元素一致,且不存在空洞。
+  std::vector<float> merged(num_tokens * hidden_units, -1.0f);  // -1 哨兵,防漏填
+  for (int r = 0; r < kTensorParallel; ++r) {
+    const size_t token_offset = TokenParallelTokenOffset(r, num_tokens, kTensorParallel);
+    const float* lhp = local_hidden_cpu[r].data_ptr<float>();
+    for (size_t i = 0; i < chunk_size; ++i) {
+      const size_t global_token = token_offset + i;
+      if (global_token >= num_tokens) {
+        continue;  // 填充行会被 AllGather 后的截断丢弃
+      }
+      for (size_t c = 0; c < hidden_units; ++c) {
+        merged[global_token * hidden_units + c] = lhp[i * hidden_units + c];
+      }
+    }
+  }
+  const float* hp = hid_cpu.data_ptr<float>();
+  for (size_t t = 0; t < num_tokens * hidden_units; ++t) {
+    EXPECT_EQ(merged[t], hp[t]) << "round-trip mismatch at flat idx " << t;
+  }
+}
+
+#endif  // ENABLE_CUDA || ENABLE_KUNLUN
+
+#ifdef ENABLE_CUDA
+
+// 错误路径:单卡 fixture 的 NCCL comm 为 null(ncclCommInitRank 仅在 node_device_num>1
+// 时执行,见 nvidia_device_context_impl.cpp)。实测 ncclAllGather 对空 comm 安全返回
+// ncclInvalidArgument,不会崩溃也不会污染 stream,单进程即可覆盖失败返回分支。
+TEST_F(LayerTest, BaseMoeLayerTokenParallelAllGatherErrorPath) {
+  const size_t num_tokens = 4;
+  const size_t hidden_units = 64;
+  Tensor inout(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {num_tokens, hidden_units});
+  Tensor workspace(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {num_tokens, hidden_units});
+
+  const Status st = TokenParallelAllGather(&inout, &workspace, num_tokens, context_, 0);
+  EXPECT_FALSE(st.OK());                      // ncclAllGather 失败 → RET_INFER_FAILED
+  EXPECT_EQ(workspace.shape[0], num_tokens);  // effective_tp=1:padded_tokens == chunk
+  EXPECT_EQ(inout.shape[0], num_tokens);      // 失败路径不改写 inout 的 shape
+
+  // 错误返回后主 stream 必须仍然可用,否则会污染同一 fixture 内的后续算子。
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+}
+
+TEST_F(LayerTest, BaseMoeLayerGatherMoEOutputErrorPath) {
+  // GatherMoEOutput 是 BaseMoeLayer 转发 TokenParallelAllGather 的薄包装
+  // (base_moe_layer.cpp 103-107)。fixture 进程未建 nccl 通信域(comm=null),
+  // ncclAllGather 立即返回无效参数错误,单卡即可覆盖整条转发链。
+  // 转发前的 KLLM_LOG_DEBUG 日志(104-105 行)是 LOG_S(1),而 loguru 默认
+  // verbosity 不足 1(参数不求值)。须在此显式初始化 loguru —— 本测试进程
+  // 没有其它初始化点,首次 InitLoguru 会读取 KLLM_LOG_LEVEL(运行本测试需
+  // 置为 DEBUG),使 DEBUG 分支及其参数真正执行。
+  InitLoguru();
+  const auto& env = Singleton<Environment>::GetInstance();
+  context_->global.reset(new GlobalContext(2, 1, 1, env));
+  context_->global->InitDistributedConfig();
+
+  TokenParallelTestMoeLayer layer;
+  layer.context_ = context_;
+  layer.rank_ = 0;
+  layer.original_num_tokens_ = 4;
+
+  Tensor output(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {4, 64});
+  Tensor workspace(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {8, 64});
+  const Status st = layer.GatherMoEOutput(&output, &workspace);
+  EXPECT_FALSE(st.OK());  // comm=null → ncclAllGather 失败 → RET_INFER_FAILED
+  // 失败路径不改写任何 shape。
+  EXPECT_EQ(output.shape[0], size_t(4));
+  EXPECT_EQ(workspace.shape[0], size_t(8));
+
+  // 错误返回后主 stream 必须仍然可用,否则会污染同一 fixture 内的后续算子。
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+}
+
+#endif  // ENABLE_CUDA
+
 }  // namespace ksana_llm

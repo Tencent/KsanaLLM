@@ -218,6 +218,9 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
                                                              int shard_world_size = 1);
 
  protected:
+  // TODO(zezhao): Wire up low-latency dispatch (set low_latency_mode_ in Init like moe_layer.cpp).
+  bool SupportsTokenParallelMoe() const override { return true; }
+
   bool set_workspace_buffer_info_ = true;
 
   bool has_swiglu_limit_ = false;
@@ -232,12 +235,19 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
 
   // --- Workspace layout (all carved from a single contiguous workspace_buffer_) ---
   // Layout order:
+  //   [deepep.dispatch]  ← DeepEP recv buffer (only used with using_deepep_, at offset 0:
+  //                         dispatch output lands here; gating buffers must not overlap it)
   //   [gating.topk_weights] [gating.topk_ids]
   //   [align_gemm1] [align_gemm2]
   //   [cache.gemm1_output / cache.gemm2_output (shared)] [cache.silu_output]
   //   [kernel.locks] [kernel.tma_descriptors]
   //   [fp8.activation] [fp8.scales]
   //   ← softplus_sqrt slice from tail (overlaps fp8, time-safe: gating runs before ProcessTokens) →
+
+  struct DispatchWorkspace {
+    void* base = nullptr;  // [M*topk, hidden] T — DeepEP normal-dispatch recv output buffer
+    size_t size = 0;
+  };
 
   struct GatingWorkspace {
     void* topk_weights = nullptr;  // [M*topk] float
@@ -275,6 +285,7 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
   };
 
   struct HummingWorkspace {
+    DispatchWorkspace dispatch;
     GatingWorkspace gating;
     AlignWorkspace align_gemm1;
     AlignWorkspace align_gemm2;
@@ -294,7 +305,6 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
 
   // EP / EPLB
   size_t global_expert_para_size_;
-  bool using_deepep_ = false;
 
   std::shared_ptr<TopKSoftplusSqrtLayer> topk_softplus_sqrt_layer_;
   bool use_hash_ = false;

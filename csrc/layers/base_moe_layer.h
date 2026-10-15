@@ -91,6 +91,19 @@ struct MoeLayerParameters : public BaseLayerParameters {
   }
 };
 
+inline size_t TokenParallelChunkSize(size_t num_tokens, size_t tp_size) {
+  return (num_tokens + tp_size - 1) / tp_size;  // ceil, so every rank gets an equal chunk
+}
+
+inline size_t TokenParallelTokenOffset(int rank, size_t num_tokens, size_t tp_size) {
+  return (static_cast<size_t>(rank) % tp_size) * TokenParallelChunkSize(num_tokens, tp_size);
+}
+
+// AllGather every rank's chunk into `workspace` (holds chunk*tp rows), then copy the real
+// tokens back and truncate to `original_num_tokens`.
+Status TokenParallelAllGather(Tensor* inout, Tensor* workspace, size_t original_num_tokens,
+                              const std::shared_ptr<Context>& context, int rank);
+
 #if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
 // Abstract base class for all MoE layer implementations.
 // Provides a unified typed Forward interface so callers can invoke it without
@@ -144,6 +157,12 @@ class BaseMoeLayer : public BaseLayer {
     overlap_is_multi_token_forward_ = false;
   }
 
+  // True only under DeepEP token-parallel MoE; subclasses opt in via SupportsTokenParallelMoe().
+  bool IsTokenParallelMoeEnabled() const {
+    return SupportsTokenParallelMoe() && dp_size_ == 1 && using_deepep_ &&
+           context_->global->GetTensorParallelSize() > 1;
+  }
+
  protected:
   void SaveModelPerfTensor(const Tensor& tensor, const std::string& tensor_name);
 
@@ -165,8 +184,54 @@ class BaseMoeLayer : public BaseLayer {
   bool overlap_is_multi_token_forward_ = false;
   ForwardingContext* model_perf_forwarding_context_ = nullptr;
 
- protected:
   MoeLayerParameters params_;
+
+  virtual bool SupportsTokenParallelMoe() const { return false; }
+
+  bool using_deepep_ = false;
+  bool low_latency_mode_ = false;
+  bool enable_full_shared_expert_ = false;
+
+  // Split along the token dim into equal zero-padded chunks (ncclAllGather requirement).
+  void SplitMoEInputByToken(const Tensor* hidden_states, const Tensor* gating_output, Tensor& local_hidden,
+                            Tensor& local_gating);
+
+  Status GatherMoEOutput(Tensor* output, Tensor* workspace);
+
+  // Token count before padding, set by SplitMoEInputByToken.
+  size_t original_num_tokens_ = 0;
+
+  // Dispatch recv capacity in rows, set by subclasses (0 = unchecked).
+  size_t dispatch_recv_capacity_rows_ = 0;
+
+  Status CheckDispatchRecvRows(size_t recv_rows, size_t layer_idx) const;
+
+  friend class TokenParallelMoeScope;
+};
+
+// RAII token-parallel split: while active, repoints hidden_states/gating_output at the local
+// chunks owned by this guard, so they outlive the Forward() body. No-op when disabled.
+class TokenParallelMoeScope {
+ public:
+  TokenParallelMoeScope(BaseMoeLayer* layer, const Tensor*& hidden_states, const Tensor*& gating_output)
+      : active_(layer->IsTokenParallelMoeEnabled()) {
+    if (!active_) {
+      return;
+    }
+    layer->SplitMoEInputByToken(hidden_states, gating_output, local_hidden_, local_gating_);
+    hidden_states = &local_hidden_;
+    gating_output = &local_gating_;
+  }
+
+  TokenParallelMoeScope(const TokenParallelMoeScope&) = delete;
+  TokenParallelMoeScope& operator=(const TokenParallelMoeScope&) = delete;
+
+  bool IsActive() const { return active_; }
+
+ private:
+  bool active_ = false;
+  Tensor local_hidden_;
+  Tensor local_gating_;
 };
 #endif
 

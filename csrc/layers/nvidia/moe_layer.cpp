@@ -35,6 +35,7 @@ Status MoeLayer::InitT(const std::vector<std::any>& parameters, const RuntimeCon
                        std::shared_ptr<Context> context, int rank) {
   context_ = context;
   rank_ = rank;
+  dp_size_ = runtime_config.parallel_basic_config.attn_data_parallel_size;
 
   params_ = std::any_cast<MoeLayerParameters>(parameters.front());
 
@@ -57,8 +58,7 @@ Status MoeLayer::InitT(const std::vector<std::any>& parameters, const RuntimeCon
     // use_vllm_moe is what puts the model on this fused-MoE branch; the [gate, up] up_gate_proj
     // packing the hpc kernel needs is emitted by Fp8E4m3Method::process_experts_proj, keyed off
     // moe_backend_config.use_hpc_moe (cutlass gets [up, gate]).
-    KLLM_CHECK_WITH_INFO(params_.use_vllm_moe,
-                         "MoeLayer: hpc-ops per-tensor FP8 MoE requires use_vllm_moe=true.");
+    KLLM_CHECK_WITH_INFO(params_.use_vllm_moe, "MoeLayer: hpc-ops per-tensor FP8 MoE requires use_vllm_moe=true.");
     weight_dtype_ = DataType::TYPE_FP8_E4M3;
     compute_dtype_ = DataType::TYPE_FP8_E4M3;
   } else if (params_.int_weight_dtype == DataType::TYPE_UINT4x2 || params_.int_weight_dtype == DataType::TYPE_INT4x2) {
@@ -187,32 +187,58 @@ size_t MoeLayer::GetWorkspaceSizeT() {
     topk_ids_ptr_size = AlignAddress(params_.max_token_num * params_.expert_topk * sizeof(int64_t));
 
     // 当使用DeepEP且为FP8时，调整m值
-    if (compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3 && using_deepep_) {
+    if (compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3 && using_deepep_ && low_latency_mode_) {
       // 提前传输fp8量化后的数据，空间大小按照params_.max_token_num计算
       // TODO(zakwang): 优化空间使用，复用已有的空间
       m = std::max(m, params_.max_token_num);
       KLLM_LOG_INFO << fmt::format("using_deepep_, m = {}", m);
     }
+    if (using_deepep_ && !low_latency_mode_) {
+      // Normal mode batches by chunk_size, so m covers min(CHUNK, global_ep_size x sent rows).
+      const size_t comm_tp = context_->global->GetTensorParallelSize();
+      const size_t send_tokens =
+          IsTokenParallelMoeEnabled() ? ((params_.max_token_num + comm_tp - 1) / comm_tp) : params_.max_token_num;
+      const size_t worst_recv_tokens = global_expert_para_size_ * send_tokens;
+      m = std::max(m, std::min(VLLM_FUSED_MOE_CHUNK_SIZE, worst_recv_tokens));
+      // Recv can exceed max_token_num (every rank may send here). dispatch_m sizes the
+      // recv hidden buffer and the topk metadata DeepEP copies back into.
+      const size_t dispatch_m = std::max(params_.max_token_num, worst_recv_tokens);
+      topk_weights_ptr_size = AlignAddress(dispatch_m * params_.expert_topk * sizeof(float));
+      topk_ids_ptr_size = AlignAddress(dispatch_m * params_.expert_topk * sizeof(int64_t));
+      // Same layout as HummingFusedWfp4Afp8MoeLayer: recv region at workspace offset 0,
+      // up to dispatch_m * expert_topk hidden rows. Capacity is that region's row count.
+      dispatch_recv_size = AlignAddress(dispatch_m * params_.expert_topk * params_.expert_hidden_size * sizeof(T));
+      dispatch_recv_capacity_rows_ = dispatch_recv_size / (params_.expert_hidden_size * sizeof(T));
+      KLLM_LOG_INFO << fmt::format(
+          "DeepEP normal: m = {} dispatch_m = {} capacity_rows = {} (worst_recv_tokens={}, "
+          "params_.max_token_num={}, global_ep_size={}, tp={})",
+          m, dispatch_m, dispatch_recv_capacity_rows_, worst_recv_tokens, params_.max_token_num,
+          global_expert_para_size_, comm_tp);
+    }
 
     if (low_latency_mode_) {
       // LL模式：不需要fused_id_buffer和intermediate_cache，但需要LL特定的输出buffer
-      size_t max_tokens_per_rank = low_latency_max_tokens_;
+      // low_latency_max_tokens_ is the per-rank cap (tokens on one card). Packed recv on this
+      // card is [local_experts, num_ranks, tokens_per_rank, hidden]: every rank may fill that
+      // many slots of each local expert. max_dispatch_token_num is that slot count.
+      const size_t max_tokens_per_rank = low_latency_max_tokens_;
+      const size_t max_dispatch_token_num =
+          params_.expert_num_per_node * global_expert_para_size_ * max_tokens_per_rank;
 
-      // LL dispatch输出buffer大小
-      // packed_recv_x: [params_.expert_num_per_node, global_expert_para_size_, max_tokens_per_rank, hidden_size]
-      ll_output_size = AlignAddress(params_.expert_num_per_node * global_expert_para_size_ * max_tokens_per_rank *
-                                    params_.expert_hidden_size * sizeof(T));
+      // DeepEP writes packed_recv_x here. Do not use the model shared buffer: its LL sizing
+      // only scales with expert_world_size, which is short by expert_para_size.
+      ll_output_size = AlignAddress(max_dispatch_token_num * params_.expert_hidden_size * sizeof(T));
+      dispatch_recv_capacity_rows_ = max_dispatch_token_num;
 
       // expert_num_tokens: [params_.expert_num_per_node] (int32)
       expert_num_tokens_size = AlignAddress(params_.expert_num_per_node * sizeof(int32_t));
 
-      // InvokeFusedBatchedMoe中间缓冲区
-      // intermediate_output: [params_.expert_num_per_node, max_tokens_per_rank, inter_size * 2]
+      // InvokeFusedBatchedMoe scratch, indexed by the same packed slots.
+      // intermediate_output: [local_experts, tokens_per_expert, inter_size * 2]
       batched_intermediate_output_size =
-          AlignAddress(params_.expert_num_per_node * max_tokens_per_rank * params_.expert_inter_size * 2 * sizeof(T));
-      // silu_output: [params_.expert_num_per_node, max_tokens_per_rank, inter_size]
-      batched_silu_output_size =
-          AlignAddress(params_.expert_num_per_node * max_tokens_per_rank * params_.expert_inter_size * sizeof(T));
+          AlignAddress(max_dispatch_token_num * params_.expert_inter_size * 2 * sizeof(T));
+      // silu_output: [local_experts, tokens_per_expert, inter_size]
+      batched_silu_output_size = AlignAddress(max_dispatch_token_num * params_.expert_inter_size * sizeof(T));
 
       if (compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
         a1_q_size = AlignAddress(m * params_.expert_hidden_size * sizeof(char));
@@ -299,7 +325,7 @@ size_t MoeLayer::GetWorkspaceSizeT() {
         dequant_workspace_size = 0;
       }
 
-      max_ws_bytes_ = topk_weights_ptr_size + topk_ids_ptr_size + max_fused_id_buffer_size +
+      max_ws_bytes_ = dispatch_recv_size + topk_weights_ptr_size + topk_ids_ptr_size + max_fused_id_buffer_size +
                       intermediate_cache1_and_cache3_size + intermediate_cache2_size + a1_and_a2_q_size +
                       a1_and_a2_scale_size + dequant_workspace_size;
     }
@@ -376,6 +402,7 @@ Status MoeLayer::ForwardT(const Tensor* hidden_states, const Tensor* gating_outp
                           const Tensor* eplb_map, Tensor* output, Tensor* workspace, const Tensor* e_score_bias,
                           const Tensor* input_ids) {
   const size_t num_tokens = hidden_states->shape[0];
+  KLLM_LOG_DEBUG << "MoeLayer::ForwardT rank=" << rank_ << " entry, num_tokens=" << num_tokens;
   const size_t hidden_size = hidden_states->shape[1];
   size_t best_config_index = 0;  // TODO(winminkong): op optimization
   void* e_score_correction_bias_weight_void = nullptr;
@@ -399,7 +426,10 @@ Status MoeLayer::ForwardT(const Tensor* hidden_states, const Tensor* gating_outp
         reinterpret_cast<int8_t*>(workspace_info_.selected_experts), selected_expert_size_);
 
     if (params_.use_vllm_moe) {
-      topk_weights_ptr_ = workspace_buffer_->GetPtr<void>();
+      // Normal-mode DeepEP writes recv hidden states at offset 0. LL and non-DeepEP
+      // paths have no such region (dispatch_recv_size == 0) and keep topk at offset 0.
+      dispatch_recv_ = workspace_buffer_->GetPtr<void>();
+      topk_weights_ptr_ = reinterpret_cast<uint8_t*>(dispatch_recv_) + dispatch_recv_size;
       topk_ids_ptr_ = reinterpret_cast<uint8_t*>(topk_weights_ptr_) + topk_weights_ptr_size;
 
       if (low_latency_mode_) {
@@ -476,7 +506,8 @@ Status MoeLayer::ForwardT(const Tensor* hidden_states, const Tensor* gating_outp
     Tensor* a1_q_ptr = nullptr;
     Tensor* a1_scale_ptr = nullptr;
     Tensor* fp8_workspace_ptr = nullptr;
-    if (using_deepep_ && compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
+    // Quantize-then-dispatch is only sound in low-latency mode; normal-mode experts quantize internally.
+    if (using_deepep_ && low_latency_mode_ && compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
       fp8_workspace_tensor =
           Tensor(gating_output->location, TYPE_FP8_E4M3, {num_tokens, hidden_size}, workspace_buffer_->GetPtr<void>());
       a1_q_tensor = Tensor(gating_output->location, TYPE_FP8_E4M3, {num_tokens, hidden_size}, a1_q_);
@@ -550,11 +581,11 @@ Status MoeLayer::ForwardT(const Tensor* hidden_states, const Tensor* gating_outp
             // scale instead of recomputing it). The GEMM output scales and the intermediate
             // requant scale are pre-folded weights, see InvokeHpcPerTensorFp8Moe's contract.
             Fp8E4m3Quantize<T>(/*num_channels=*/1, num_tokens_arg * static_cast<int>(params_.expert_hidden_size),
-                               static_cast<const T*>(hidden_states_ptr), a1_q_,
-                               static_cast<float*>(w1_input_scale), /*is_static=*/true, hpc_stream);
+                               static_cast<const T*>(hidden_states_ptr), a1_q_, static_cast<float*>(w1_input_scale),
+                               /*is_static=*/true, hpc_stream);
             llm_kernels::nvidia::InvokeHpcPerTensorFp8Moe(
-                a1_q_, w1->GetPtr<void>(), w1_scale, w2_input_scale, w2->GetPtr<void>(), w2_scale,
-                topk_ids_ptr_, topk_weights_ptr_, output_hidden_states_ptr, num_tokens_arg,
+                a1_q_, w1->GetPtr<void>(), w1_scale, w2_input_scale, w2->GetPtr<void>(), w2_scale, topk_ids_ptr_,
+                topk_weights_ptr_, output_hidden_states_ptr, num_tokens_arg,
                 static_cast<int>(params_.expert_hidden_size), static_cast<int>(params_.expert_inter_size), local_e,
                 total_e, ep_rank, static_cast<int>(params_.expert_topk), /*use_bf16_mul=*/false, hpc_stream);
 #else
@@ -647,23 +678,34 @@ Status MoeLayer::ForwardT(const Tensor* hidden_states, const Tensor* gating_outp
       } else {
         dispatch_num_tokens = workspace->shape[0];
       }
-      KLLM_LOG_DEBUG << fmt::format("Rank[{}] MoeLayer: dispatch_num_tokens={}", rank_, dispatch_num_tokens);
+      KLLM_LOG_DEBUG << fmt::format("MoeLayer::ForwardT rank={} DeepEP path, dispatch_num_tokens={}, compute_dtype={}",
+                                    rank_, dispatch_num_tokens, static_cast<int>(compute_dtype_));
       if (dispatch_num_tokens > 0) {
-        void* hs_ptr = workspace->GetPtr<void>();
-        if (using_deepep_ && compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
+        // Low-latency uses the pre-quantized a1_q (hs_ptr=nullptr). Otherwise read the buffer
+        // Dispatch actually filled: ll_output_ for LL, the private recv region for normal mode.
+        void* hs_ptr = low_latency_mode_ ? ll_output_ : dispatch_recv_;
+        void* out_ptr = low_latency_mode_ ? ll_output_ : workspace->GetPtr<void>();
+        if (using_deepep_ && low_latency_mode_ && compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
           hs_ptr = nullptr;
         }
-        AutoInvoke(std::true_type{}, hs_ptr, workspace->GetPtr<void>(), dispatch_num_tokens);
+        AutoInvoke(std::true_type{}, hs_ptr, out_ptr, dispatch_num_tokens);
       }
 
-      // Combine is an in-place operation
-      if (low_latency_mode_) {
-        workspace->shape = {params_.expert_num_per_node, dispatch_num_tokens, params_.expert_hidden_size};
-      }
-
+      KLLM_LOG_DEBUG << fmt::format("MoeLayer::ForwardT rank={} combine start, ws_shape=[{},{}]", rank_,
+                                    workspace->shape.empty() ? 0 : workspace->shape[0],
+                                    workspace->shape.size() > 1 ? workspace->shape[1] : 0);
       std::vector<Tensor> combine_outputs = {*output};
-      Combine({*workspace}, combine_outputs);
+      if (low_latency_mode_) {
+        // Expert output stays in the packed recv buffer. Combine requires
+        // [local_experts, tokens_per_expert, hidden].
+        Tensor expert_out(workspace_buffer_->location, inter_data_type_,
+                          {params_.expert_num_per_node, dispatch_num_tokens, params_.expert_hidden_size}, ll_output_);
+        Combine({expert_out}, combine_outputs);
+      } else {
+        Combine({*workspace}, combine_outputs);
+      }
       *output = combine_outputs[0];
+      KLLM_LOG_DEBUG << fmt::format("MoeLayer::ForwardT rank={} combine done", rank_);
       // LCOV_EXCL_STOP
     }
   } else {
@@ -740,7 +782,21 @@ Status MoeLayer::ExecuteGroupedTopk(const Tensor* hidden_states, const Tensor* g
   if (using_deepep_) {
     // LCOV_EXCL_START
     std::vector<Tensor> deepep_input_tensors = {*hidden_states, topk_ids_tensor, topk_weights_tensor};
-    std::vector<Tensor> deepep_output_tensors = {*workspace};
+    // Normal mode writes the private recv region at offset 0. LL writes ll_output_, sized to
+    // max_dispatch_token_num hidden rows (local_experts * num_ranks * per-rank token cap).
+    std::vector<Tensor> deepep_output_tensors;
+    if (low_latency_mode_) {
+      Tensor ll_recv(
+          workspace_buffer_->location, inter_data_type_,
+          {params_.expert_num_per_node, global_expert_para_size_ * low_latency_max_tokens_, params_.expert_hidden_size},
+          ll_output_);
+      deepep_output_tensors = {ll_recv, ll_recv};
+    } else {
+      Tensor dispatch_tensor(
+          workspace_buffer_->location, inter_data_type_,
+          {dispatch_recv_size / (params_.expert_hidden_size * sizeof(T)), params_.expert_hidden_size}, dispatch_recv_);
+      deepep_output_tensors = {dispatch_tensor, dispatch_tensor};
+    }
 
     if (a1_q != nullptr) {
       InvokePerTokenGroupQuantFp8E4m3<T>(hidden_states->GetPtr<void>(), a1_q->GetPtr<void>(), a1_scale->GetPtr<void>(),
@@ -756,13 +812,20 @@ Status MoeLayer::ExecuteGroupedTopk(const Tensor* hidden_states, const Tensor* g
                                          std::vector<size_t>{params_.expert_num_per_node}, expert_num_tokens_);
     }
 
+    KLLM_LOG_DEBUG << fmt::format("MoeLayer::Dispatch rank={} n_tokens={}", rank_, hidden_states->shape[0]);
     Dispatch(deepep_input_tensors, deepep_output_tensors);
+    // LL packed layout is [local_experts, tokens_per_expert, hidden]; the hidden-row count is the product.
+    const size_t recv_rows = (low_latency_mode_ && deepep_output_tensors[1].shape.size() >= 2)
+                                 ? deepep_output_tensors[1].shape[0] * deepep_output_tensors[1].shape[1]
+                                 : deepep_output_tensors[1].shape[0];
+    STATUS_CHECK_RETURN(CheckDispatchRecvRows(recv_rows, params_.layer_idx));
+    KLLM_LOG_DEBUG << fmt::format("MoeLayer::Dispatch rank={} done, recv_rows={}", rank_, recv_rows);
 
     if (!low_latency_mode_) {
-      topk_ids_tensor.shape[0] = deepep_output_tensors[0].shape[0];
-      topk_weights_tensor.shape[0] = deepep_output_tensors[0].shape[0];
+      topk_ids_tensor.shape[0] = deepep_output_tensors[1].shape[0];
+      topk_weights_tensor.shape[0] = deepep_output_tensors[1].shape[0];
     }
-    workspace->shape = deepep_output_tensors[0].shape;
+    workspace->shape = deepep_output_tensors[1].shape;
     // LCOV_EXCL_STOP
   }
   return Status();
@@ -815,7 +878,19 @@ Status MoeLayer::ExecuteTopkSoftplusSqrt(const Tensor* hidden_states, const Tens
 
   if (using_deepep_) {
     std::vector<Tensor> deepep_input_tensors = {*hidden_states, topk_ids_tensor, topk_weights_tensor};
-    std::vector<Tensor> deepep_output_tensors = {*workspace};
+    std::vector<Tensor> deepep_output_tensors;
+    if (low_latency_mode_) {
+      Tensor ll_recv(
+          workspace_buffer_->location, inter_data_type_,
+          {params_.expert_num_per_node, global_expert_para_size_ * low_latency_max_tokens_, params_.expert_hidden_size},
+          ll_output_);
+      deepep_output_tensors = {ll_recv, ll_recv};
+    } else {
+      Tensor dispatch_tensor(
+          workspace_buffer_->location, inter_data_type_,
+          {dispatch_recv_size / (params_.expert_hidden_size * sizeof(T)), params_.expert_hidden_size}, dispatch_recv_);
+      deepep_output_tensors = {dispatch_tensor, dispatch_tensor};
+    }
 
     if (a1_q != nullptr) {
       InvokePerTokenGroupQuantFp8E4m3<T>(hidden_states->GetPtr<void>(), a1_q->GetPtr<void>(), a1_scale->GetPtr<void>(),
@@ -828,11 +903,14 @@ Status MoeLayer::ExecuteTopkSoftplusSqrt(const Tensor* hidden_states, const Tens
     KLLM_LOG_DEBUG << fmt::format("ExecuteTopkSoftplusSqrt: Dispatch shape {} {}", deepep_input_tensors[0].shape[0],
                                   deepep_input_tensors[1].shape[0]);
     Dispatch(deepep_input_tensors, deepep_output_tensors);
-    KLLM_LOG_DEBUG << fmt::format("ExecuteTopkSoftplusSqrt: Dispatch output shape {} {}",
-                                  deepep_output_tensors[0].shape[0], deepep_output_tensors[1].shape[0]);
-    topk_ids_tensor.shape[0] = deepep_output_tensors[0].shape[0];
-    topk_weights_tensor.shape[0] = deepep_output_tensors[0].shape[0];
-    workspace->shape = deepep_output_tensors[0].shape;
+    const size_t recv_rows = (low_latency_mode_ && deepep_output_tensors[1].shape.size() >= 2)
+                                 ? deepep_output_tensors[1].shape[0] * deepep_output_tensors[1].shape[1]
+                                 : deepep_output_tensors[1].shape[0];
+    STATUS_CHECK_RETURN(CheckDispatchRecvRows(recv_rows, params_.layer_idx));
+    KLLM_LOG_DEBUG << fmt::format("ExecuteTopkSoftplusSqrt: Dispatch output recv_rows {}", recv_rows);
+    topk_ids_tensor.shape[0] = deepep_output_tensors[1].shape[0];
+    topk_weights_tensor.shape[0] = deepep_output_tensors[1].shape[0];
+    workspace->shape = deepep_output_tensors[1].shape;
   }
 
   return Status();
@@ -870,8 +948,36 @@ Status MoeLayer::DumpEplbData(Tensor& topk_ids) {
 Status MoeLayer::Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,
                          const Tensor* eplb_map, Tensor* output, Tensor* workspace, const Tensor* e_score_bias,
                          const Tensor* input_ids, const LayerExecContext& exec_ctx) {
-  DISPATCH_BY_3_DTYPE(inter_data_type_, ForwardT, hidden_states, gating_output, w1, w2, eplb_map, output, workspace,
-                      e_score_bias, input_ids);
+  // DP==1 + DeepEP: split tokens across TP ranks so each rank computes fewer tokens.
+  TokenParallelMoeScope split_scope(this, hidden_states, gating_output);
+  KLLM_LOG_DEBUG << "MoeLayer::Forward rank=" << rank_ << " n_tokens=" << hidden_states->shape[0]
+                 << " token_parallel=" << split_scope.IsActive() << " dp=" << dp_size_ << " tp=" << tp_size_;
+
+  Status status;
+  switch (inter_data_type_) {
+    case DataType::TYPE_FP16:
+      status =
+          ForwardT<float16>(hidden_states, gating_output, w1, w2, eplb_map, output, workspace, e_score_bias, input_ids);
+      break;
+    case DataType::TYPE_BF16:
+      status = ForwardT<bfloat16>(hidden_states, gating_output, w1, w2, eplb_map, output, workspace, e_score_bias,
+                                  input_ids);
+      break;
+    case DataType::TYPE_FP32:
+      status =
+          ForwardT<float>(hidden_states, gating_output, w1, w2, eplb_map, output, workspace, e_score_bias, input_ids);
+      break;
+    default:
+      KLLM_THROW(fmt::format("{}: Unsupported Dtype type: {}.", __PRETTY_FUNCTION__, inter_data_type_));
+  }
+  if (!status.OK()) {
+    return status;
+  }
+
+  if (split_scope.IsActive()) {
+    return GatherMoEOutput(output, workspace);
+  }
+  return Status();
 }
 
 }  // namespace ksana_llm

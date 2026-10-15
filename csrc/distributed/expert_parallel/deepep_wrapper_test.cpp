@@ -33,7 +33,6 @@
 // _exit() 不会触发 atexit() 回调，导致 gcov 计数器数据丢失。
 extern "C" void __gcov_dump(void) __attribute__((weak));
 
-
 #  include <algorithm>
 #  include <cstdio>
 #  include <cstdlib>
@@ -94,6 +93,58 @@ static float BF16ToFloat(uint16_t bf16) {
 }
 
 // ============================================================
+// FP16 <-> Float 转换辅助 (host 端, 不依赖 CUDA half intrinsics)
+// ============================================================
+static uint16_t FloatToFP16(float f) {
+  uint32_t val;
+  memcpy(&val, &f, sizeof(float));
+  const uint32_t sign = (val >> 16) & 0x8000u;
+  const int32_t exp = static_cast<int32_t>((val >> 23) & 0xFF) - 127 + 15;
+  const uint32_t mant = val & 0x7FFFFFu;
+  if (((val >> 23) & 0xFF) == 0xFF) {  // inf / nan
+    return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x200u : 0));
+  }
+  if (((val >> 23) & 0xFF) == 0) {  // +/-0 (或 subnormal float, 测试数据不会出现)
+    return static_cast<uint16_t>(sign);
+  }
+  if (exp >= 31) {  // 溢出 → inf
+    return static_cast<uint16_t>(sign | 0x7C00u);
+  }
+  if (exp <= 0) {  // subnormal half
+    if (exp < -10) return static_cast<uint16_t>(sign);
+    const uint32_t sub = (mant | 0x800000u) >> (1 - exp + 13);  // round-to-nearest-even 简化: 截断
+    return static_cast<uint16_t>(sign | sub);
+  }
+  // round-to-nearest-even
+  const uint32_t shifted = mant >> 13;
+  const uint32_t remainder = mant & 0x1FFFu;
+  uint32_t rounded = shifted + ((remainder > 0x1000u) || (remainder == 0x1000u && (shifted & 1)) ? 1u : 0u);
+  if (rounded & 0x400u) {  // 尾数进位 → exp+1
+    rounded >>= 1;
+    if (exp + 1 >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | static_cast<uint32_t>(exp + 1) << 10);
+  }
+  return static_cast<uint16_t>(sign | static_cast<uint32_t>(exp) << 10 | rounded);
+}
+
+static float FP16ToFloat(uint16_t fp16) {
+  const uint32_t sign = static_cast<uint32_t>(fp16 & 0x8000u) << 16;
+  const uint32_t exp = (fp16 >> 10) & 0x1Fu;
+  const uint32_t mant = fp16 & 0x3FFu;
+  uint32_t val;
+  if (exp == 0) {
+    val = sign | (mant << 13);  // subnormal (含 +-0)
+  } else if (exp == 31) {
+    val = sign | 0x7F800000u | (mant << 13);  // inf / nan
+  } else {
+    val = sign | ((exp - 15 + 127) << 23) | (mant << 13);
+  }
+  float f;
+  memcpy(&f, &val, sizeof(float));
+  return f;
+}
+
+// ============================================================
 // GPU Tensor 辅助函数
 // ============================================================
 
@@ -147,16 +198,17 @@ static void FreeGPUTensor(Tensor& tensor) {
   }
 }
 
-// 将 GPU BF16 数据拷贝到 host float 数组
-static std::vector<float> CopyBF16ToHostFloat(const Tensor& tensor, size_t num_elements, cudaStream_t stream) {
-  std::vector<uint16_t> host_bf16(num_elements);
-  cudaMemcpyAsync(host_bf16.data(), tensor.GetPtr<void>(), num_elements * sizeof(uint16_t), cudaMemcpyDeviceToHost,
+// 将 GPU 上 BF16/FP16 数据拷贝到 host float 数组 (按 dtype 解码)
+static std::vector<float> CopyBitsToHostFloat(const Tensor& tensor, size_t num_elements, cudaStream_t stream,
+                                              DataType dtype) {
+  std::vector<uint16_t> host_bits(num_elements);
+  cudaMemcpyAsync(host_bits.data(), tensor.GetPtr<void>(), num_elements * sizeof(uint16_t), cudaMemcpyDeviceToHost,
                   stream);
   cudaStreamSynchronize(stream);
 
   std::vector<float> host_float(num_elements);
   for (size_t i = 0; i < num_elements; ++i) {
-    host_float[i] = BF16ToFloat(host_bf16[i]);
+    host_float[i] = (dtype == TYPE_FP16) ? FP16ToFloat(host_bits[i]) : BF16ToFloat(host_bits[i]);
   }
   return host_float;
 }
@@ -169,15 +221,18 @@ static std::vector<float> CopyBF16ToHostFloat(const Tensor& tensor, size_t num_e
 //   node_rank: 节点编号，用于 DeepEPWrapper 构造 (等于 deep_rank)
 //   pipe_read_fd: 从对端读取 config 的 fd
 //   pipe_write_fd: 向对端写入 config 的 fd
+//   dtype: 输入输出 dtype。DeepEP 内部统一走 BF16；
+//          TYPE_FP16 时 wrapper 在边界做 BF16->FP16 转换，可覆盖该转换分支。
 // ============================================================
-static void RunNormalModeTest(int deep_rank, int node_rank, int pipe_read_fd, int pipe_write_fd) {
+static void RunNormalModeTest(int deep_rank, int node_rank, int pipe_read_fd, int pipe_write_fd,
+                              DataType dtype = TYPE_BF16) {
   constexpr int kNumRanks = 2;
   constexpr int kWorldSize = 2;
   constexpr int kNumTokens = 256;
   constexpr int kHiddenSize = 512;
   constexpr int kNumExperts = 8;
   constexpr int kNumTopk = 2;
-  constexpr float kTolerance = 1e-2f;  // BF16 精度容差
+  constexpr float kTolerance = 1e-2f;  // BF16/FP16 精度容差
 
   // 1. CUDA_VISIBLE_DEVICES 已在父进程中为每个子进程隔离到单卡，
   //    子进程内始终使用 device 0。
@@ -222,13 +277,16 @@ static void RunNormalModeTest(int deep_rank, int node_rank, int pipe_read_fd, in
 
   // 5. 准备有意义的测试数据
   //
-  // hidden_states: (num_tokens, hidden_size) BF16
-  //   每个 token 填充不同的值: hidden[i][j] = bf16(i + 1.0)
+  // hidden_states: (num_tokens, hidden_size) BF16/FP16 (按 dtype)
+  //   每个 token 填充不同的值: hidden[i][j] = dtype(i + 1.0)
   //   token 0 全部 1.0, token 1 全部 2.0, ..., token 255 全部 256.0
   //   这样每个 token 有唯一可辨识的数据指纹，可追踪跨 GPU 传输是否正确
+  //   注意：FP16 模型走 DeepEP 时边界会做 FP16->BF16(发送) 与 BF16->FP16(接收) 的有损往返，
+  //   验证容差按 BF16 舍入误差 (约 0.4% @ 512) 放宽到 kTolerance=1%。
   std::vector<uint16_t> hidden_host(kNumTokens * kHiddenSize);
   for (int i = 0; i < kNumTokens; ++i) {
-    uint16_t val = FloatToBF16(static_cast<float>(i + 1));
+    uint16_t val =
+        (dtype == TYPE_FP16) ? FloatToFP16(static_cast<float>(i + 1)) : FloatToBF16(static_cast<float>(i + 1));
     for (int j = 0; j < kHiddenSize; ++j) {
       hidden_host[i * kHiddenSize + j] = val;
     }
@@ -253,19 +311,30 @@ static void RunNormalModeTest(int deep_rank, int node_rank, int pipe_read_fd, in
   std::vector<float> topk_weights_host(kNumTokens * kNumTopk, 1.0f);
 
   // 分配 GPU tensors
-  Tensor hidden_tensor = AllocateGPUTensor(TYPE_BF16, {kNumTokens, kHiddenSize}, hidden_host.data(), cuda_stream);
+  Tensor hidden_tensor = AllocateGPUTensor(dtype, {kNumTokens, kHiddenSize}, hidden_host.data(), cuda_stream);
 
-  Tensor topk_ids_tensor = AllocateGPUTensor(TYPE_INT32, {kNumTokens, kNumTopk}, topk_ids_host.data(), cuda_stream);
+  // topk_ids / topk_weights: 输入 shape 为 {num_tokens, topk}, 但 wrapper 在 dispatch 后会按
+  // recv 布局 (最多 max_recv×kNumTopk 条目) 把 topk/weights 回拷到输入 buffer —— 生产侧按
+  // max_token_num 预分配 (见 moe_layer.cpp topk_ids_ptr_size)。单测若按实际 token 数精确分配,
+  // 回拷会越界写 (cudaMemcpyAsync 返回 invalid argument)。因此底层容量按 max_recv×topk 放大,
+  // Tensor shape 保持 {kNumTokens, kNumTopk} 的输入语义 (wrapper 以 shape 推断 dispatch 的 token 数)。
+  // Normal 模式最坏情况: 所有 token 的所有 topk 都路由到当前 rank
+  constexpr size_t kMaxRecvRows = static_cast<size_t>(kNumTokens) * kNumRanks * kNumTopk;
+  Tensor topk_ids_tensor =
+      AllocateGPUTensor(TYPE_INT32, {kMaxRecvRows, static_cast<size_t>(kNumTopk)}, nullptr, cuda_stream);
+  topk_ids_tensor.shape = {static_cast<size_t>(kNumTokens), static_cast<size_t>(kNumTopk)};
+  cudaMemcpyAsync(topk_ids_tensor.GetPtr<void>(), topk_ids_host.data(), topk_ids_host.size() * sizeof(int32_t),
+                  cudaMemcpyHostToDevice, cuda_stream);
 
   Tensor topk_weights_tensor =
-      AllocateGPUTensor(TYPE_FP32, {kNumTokens, kNumTopk}, topk_weights_host.data(), cuda_stream);
+      AllocateGPUTensor(TYPE_FP32, {kMaxRecvRows, static_cast<size_t>(kNumTopk)}, nullptr, cuda_stream);
+  topk_weights_tensor.shape = {static_cast<size_t>(kNumTokens), static_cast<size_t>(kNumTopk)};
+  cudaMemcpyAsync(topk_weights_tensor.GetPtr<void>(), topk_weights_host.data(),
+                  topk_weights_host.size() * sizeof(float), cudaMemcpyHostToDevice, cuda_stream);
 
-  // output buffer: 预分配足够大的空间
-  // Normal 模式最坏情况: 所有 token 的所有 topk 都路由到当前 rank
-  size_t max_recv = static_cast<size_t>(kNumTokens) * kNumRanks * kNumTopk;
-  Tensor output_placeholder = AllocateGPUTensor(TYPE_BF16, {1, static_cast<size_t>(kHiddenSize)}, nullptr, cuda_stream);
+  Tensor output_placeholder = AllocateGPUTensor(dtype, {1, static_cast<size_t>(kHiddenSize)}, nullptr, cuda_stream);
   Tensor dispatched_tensor =
-      AllocateGPUTensor(TYPE_BF16, {max_recv, static_cast<size_t>(kHiddenSize)}, nullptr, cuda_stream);
+      AllocateGPUTensor(dtype, {kMaxRecvRows, static_cast<size_t>(kHiddenSize)}, nullptr, cuda_stream);
 
   cudaStreamSynchronize(cuda_stream);
 
@@ -282,13 +351,12 @@ static void RunNormalModeTest(int deep_rank, int node_rank, int pipe_read_fd, in
   int recv_num_tokens = wrapper.GetRecvNumTokens();
 
   // 7. 模拟专家计算 (identity): expert_output = dispatched_hidden_states
-  Tensor expert_output(LOCATION_DEVICE, TYPE_BF16,
-                       {static_cast<size_t>(recv_num_tokens), static_cast<size_t>(kHiddenSize)},
+  Tensor expert_output(LOCATION_DEVICE, dtype, {static_cast<size_t>(recv_num_tokens), static_cast<size_t>(kHiddenSize)},
                        dispatch_outputs[1].GetPtr<void>());
 
   // 8. Combine
   Tensor combined_tensor =
-      AllocateGPUTensor(TYPE_BF16, {kNumTokens, static_cast<size_t>(kHiddenSize)}, nullptr, cuda_stream);
+      AllocateGPUTensor(dtype, {kNumTokens, static_cast<size_t>(kHiddenSize)}, nullptr, cuda_stream);
 
   std::vector<Tensor> combine_inputs = {expert_output};
   std::vector<Tensor> combine_outputs = {combined_tensor};
@@ -311,7 +379,7 @@ static void RunNormalModeTest(int deep_rank, int node_rank, int pipe_read_fd, in
   //   - 数据丢失: combined[i] ≈ (i+1) 而非 2*(i+1)（只收到本 rank 的一份）
   //   - 数据错位: combined[i] = 2*(j+1)（j≠i，收到了错误 token 的数据）
   //   - 数据损坏: combined[i] 为随机值
-  auto combined_host = CopyBF16ToHostFloat(combined_tensor, kNumTokens * kHiddenSize, cuda_stream);
+  auto combined_host = CopyBitsToHostFloat(combined_tensor, kNumTokens * kHiddenSize, cuda_stream, dtype);
 
   fprintf(stdout, "[Rank %d] Normal mode: recv_num_tokens=%d (expected=%d), verifying %d tokens...\n", deep_rank,
           recv_num_tokens, kNumTokens, kNumTokens);
@@ -364,7 +432,8 @@ static void RunNormalModeTest(int deep_rank, int node_rank, int pipe_read_fd, in
 // ============================================================
 // Low Latency 模式测试 - 单个 rank 的执行逻辑
 // ============================================================
-static void RunLowLatencyModeTest(int deep_rank, int node_rank, int pipe_read_fd, int pipe_write_fd) {
+static void RunLowLatencyModeTest(int deep_rank, int node_rank, int pipe_read_fd, int pipe_write_fd,
+                                  DataType dtype = TYPE_BF16) {
   constexpr int kNumRanks = 2;
   constexpr int kWorldSize = 2;
   constexpr int kNumTokens = 128;
@@ -412,11 +481,14 @@ static void RunLowLatencyModeTest(int deep_rank, int node_rank, int pipe_read_fd
 
   // 5. 准备有意义的测试数据
   //
-  // hidden_states: 每个 token 填充不同的值: hidden[i][j] = bf16(i + 1.0)
+  // hidden_states: 每个 token 填充不同的值: hidden[i][j] = dtype(i + 1.0)
   //   token 0 全部 1.0, token 1 全部 2.0, ..., token 127 全部 128.0
+  //   FP16 输入时 wrapper 边界做 FP16->BF16(发送) / BF16->FP16(接收) 的有损往返，
+  //   值 128 处 BF16 舍入误差约 0.4%，验证容差 kTolerance=1% 可覆盖。
   std::vector<uint16_t> hidden_host(kNumTokens * kHiddenSize);
   for (int i = 0; i < kNumTokens; ++i) {
-    uint16_t val = FloatToBF16(static_cast<float>(i + 1));
+    uint16_t val =
+        (dtype == TYPE_FP16) ? FloatToFP16(static_cast<float>(i + 1)) : FloatToBF16(static_cast<float>(i + 1));
     for (int j = 0; j < kHiddenSize; ++j) {
       hidden_host[i * kHiddenSize + j] = val;
     }
@@ -442,7 +514,7 @@ static void RunLowLatencyModeTest(int deep_rank, int node_rank, int pipe_read_fd
     topk_weights_host[i * kNumTopk + 1] = kWeight1;
   }
 
-  Tensor hidden_tensor = AllocateGPUTensor(TYPE_BF16, {kNumTokens, kHiddenSize}, hidden_host.data(), cuda_stream);
+  Tensor hidden_tensor = AllocateGPUTensor(dtype, {kNumTokens, kHiddenSize}, hidden_host.data(), cuda_stream);
 
   Tensor topk_ids_tensor = AllocateGPUTensor(TYPE_INT32, {kNumTokens, kNumTopk}, topk_ids_host.data(), cuda_stream);
 
@@ -454,8 +526,8 @@ static void RunLowLatencyModeTest(int deep_rank, int node_rank, int pipe_read_fd
   size_t ll_dim1 = static_cast<size_t>(kMaxTokenNum) * kNumRanks;
   size_t ll_dim2 = static_cast<size_t>(kHiddenSize);
 
-  Tensor output_placeholder = AllocateGPUTensor(TYPE_BF16, {1, static_cast<size_t>(kHiddenSize)}, nullptr, cuda_stream);
-  Tensor dispatched_tensor = AllocateGPUTensor(TYPE_BF16, {ll_dim0 * ll_dim1, ll_dim2}, nullptr, cuda_stream);
+  Tensor output_placeholder = AllocateGPUTensor(dtype, {1, static_cast<size_t>(kHiddenSize)}, nullptr, cuda_stream);
+  Tensor dispatched_tensor = AllocateGPUTensor(dtype, {ll_dim0 * ll_dim1, ll_dim2}, nullptr, cuda_stream);
 
   Tensor recv_count_tensor =
       AllocateGPUTensor(TYPE_INT32, {static_cast<size_t>(kExpertsPerNode)}, nullptr, cuda_stream);
@@ -473,11 +545,11 @@ static void RunLowLatencyModeTest(int deep_rank, int node_rank, int pipe_read_fd
   cudaStreamSynchronize(cuda_stream);
 
   // 7. 模拟专家计算 (identity): expert_output = dispatched_hidden_states
-  Tensor expert_output(LOCATION_DEVICE, TYPE_BF16, dispatch_outputs[1].shape, dispatch_outputs[1].GetPtr<void>());
+  Tensor expert_output(LOCATION_DEVICE, dtype, dispatch_outputs[1].shape, dispatch_outputs[1].GetPtr<void>());
 
   // 8. Combine
   Tensor combined_tensor =
-      AllocateGPUTensor(TYPE_BF16, {kNumTokens, static_cast<size_t>(kHiddenSize)}, nullptr, cuda_stream);
+      AllocateGPUTensor(dtype, {kNumTokens, static_cast<size_t>(kHiddenSize)}, nullptr, cuda_stream);
 
   std::vector<Tensor> combine_inputs = {expert_output};
   std::vector<Tensor> combine_outputs = {combined_tensor};
@@ -499,7 +571,7 @@ static void RunLowLatencyModeTest(int deep_rank, int node_rank, int pipe_read_fd
   // 与 Normal 模式的区别:
   //   Normal: combine 不加权 (topk_weights=nullopt)，结果 = hidden * num_topk
   //   Low Latency: combine 加权，结果 = hidden * sum(weights)
-  auto combined_host = CopyBF16ToHostFloat(combined_tensor, kNumTokens * kHiddenSize, cuda_stream);
+  auto combined_host = CopyBitsToHostFloat(combined_tensor, kNumTokens * kHiddenSize, cuda_stream, dtype);
 
   fprintf(stdout, "[Rank %d] LowLatency mode: weights=(%.1f, %.1f), verifying %d tokens...\n", deep_rank, kWeight0,
           kWeight1, kNumTokens);
@@ -699,11 +771,33 @@ class DeepEPWrapperTest : public ::testing::Test {
 // 测试用例
 // ============================================================
 
-// Normal 模式: 2 卡 Intranode Dispatch + Identity Expert + Combine
-TEST_F(DeepEPWrapperTest, NormalModeIntraNode) { RunMultiProcessTest(RunNormalModeTest); }
+// Normal 模式: 2 卡 Intranode Dispatch + Identity Expert + Combine (BF16 输入)
+TEST_F(DeepEPWrapperTest, NormalModeIntraNode) {
+  RunMultiProcessTest([](int deep_rank, int node_rank, int pipe_read_fd, int pipe_write_fd) {
+    RunNormalModeTest(deep_rank, node_rank, pipe_read_fd, pipe_write_fd);
+  });
+}
 
-// Low Latency 模式: 2 卡 Low Latency Dispatch + Identity Expert + Combine
-TEST_F(DeepEPWrapperTest, LowLatencyMode) { RunMultiProcessTest(RunLowLatencyModeTest); }
+// Normal 模式 + FP16 输入: 覆盖 DeepEP BF16 收发下的 FP16 边界转换 (Dispatch/Combine)
+TEST_F(DeepEPWrapperTest, NormalModeIntraNodeFP16) {
+  RunMultiProcessTest([](int deep_rank, int node_rank, int pipe_read_fd, int pipe_write_fd) {
+    RunNormalModeTest(deep_rank, node_rank, pipe_read_fd, pipe_write_fd, TYPE_FP16);
+  });
+}
+
+// Low Latency 模式: 2 卡 Low Latency Dispatch + Identity Expert + Combine (BF16 输入)
+TEST_F(DeepEPWrapperTest, LowLatencyMode) {
+  RunMultiProcessTest([](int deep_rank, int node_rank, int pipe_read_fd, int pipe_write_fd) {
+    RunLowLatencyModeTest(deep_rank, node_rank, pipe_read_fd, pipe_write_fd);
+  });
+}
+
+// Low Latency 模式 + FP16 输入: 覆盖 LL combine 的 FP16 写回与转换分支
+TEST_F(DeepEPWrapperTest, LowLatencyModeFP16) {
+  RunMultiProcessTest([](int deep_rank, int node_rank, int pipe_read_fd, int pipe_write_fd) {
+    RunLowLatencyModeTest(deep_rank, node_rank, pipe_read_fd, pipe_write_fd, TYPE_FP16);
+  });
+}
 
 }  // namespace ksana_llm
 
@@ -730,6 +824,9 @@ int main(int argc, char** argv) {
     perror("execv failed");
     return 1;
   }
+  // Avoid the NVSHMEM IBGDA GPU-distance NIC selection path that corrupts the host heap
+  // on some multi-NIC hosts. Use PE-index mapping by default; explicit settings take precedence.
+  setenv("NVSHMEM_ENABLE_NIC_PE_MAPPING", "1", 0);
 #endif
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

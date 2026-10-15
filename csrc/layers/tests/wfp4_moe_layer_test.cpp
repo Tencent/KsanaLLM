@@ -244,6 +244,26 @@ void RunBenchmarkForConfig(const Fp4MoeTestConfig& cfg, std::shared_ptr<Context>
   }
 }
 
+// Coverage-only test (no Forward): create each FP4 layer under DeepEP-normal config
+// and query workspace sizing. Exercises the DeepEP worst-recv-tokens sizing branch in
+// GetWorkspaceSizeT / dispatch-recv-capacity bookkeeping that the default BF16 TP runs
+// never reach. Forward dispatch itself needs a real multi-rank DeepEP environment, so
+// the test stops right after workspace setup. Humming profiling is skipped
+// (QUANT_PROFILE=0) since it is unrelated to workspace sizing and exercised elsewhere.
+TEST_F(LayerTest, DeepEPNormalWorkspaceSize) {
+  const Fp4MoeTestConfig& cfg = kV4FlashEP4;
+  RuntimeConfig rc = runtime_config;
+  rc.parallel_basic_config.expert_parallel_size = cfg.expert_para_size;
+  rc.moe_all_to_all_mode = MoeAllToAllMode::DEEPEP_NORMAL;
+  rc.inter_data_type = TYPE_BF16;
+  setenv("QUANT_PROFILE", "0", 1);
+  auto params = BuildMoeParams(cfg, GetTokenSizes().back());
+  for (Fp4Backend backend : {Fp4Backend::kMarlin, Fp4Backend::kHummingW4A16, Fp4Backend::kHummingW4A8}) {
+    auto layer = CreateLayer(backend, params, rc, context_, 0);
+    EXPECT_GT(layer->GetWorkspaceSize(), 0u);
+  }
+}
+
 // NOTE(jinxcwu) 完整性能测试时可以打开所有情况的测试，目前为了节省测试时间只打开一个
 TEST_F(LayerTest, V4Flash_TP4) { RunBenchmarkForConfig(kV4FlashTP4, context_, runtime_config); }
 TEST_F(LayerTest, K3_TP8) { RunBenchmarkForConfig(kK3TP8, context_, runtime_config); }

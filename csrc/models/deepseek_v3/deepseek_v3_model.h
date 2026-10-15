@@ -26,13 +26,35 @@ class DeepSeekV3DecoderLayer {
                          TensorBuffer* shared_expert_output_buffer = nullptr);
 
   ~DeepSeekV3DecoderLayer() = default;
+  // The *previous* layer's deferred-FFN predicate, consumed in this layer's pre-attention
+  // step; this layer's own predicate is wrong at the dense/MoE boundary.
   Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
                  ForwardingContext& forwarding_context, bool need_add_residual_before_attn,
-                 bool need_add_residual_after_mlp);
+                 bool need_add_residual_after_mlp, bool need_allreduce_before_attn);
+
+  // 层边界的 TP AllReduce 能否跳过。这次 AllReduce 只在开启 TP 时才有。
+  // 未开 enable_full_shared_expert：权重按 TP 切，输出仍是分片。
+  // dense 且开了 enable_full_shared_expert：权重不切 TP，输出已完整。
+  // 多机 EP 下 routed 已完整，与 DP 无关；token 分片只决定是否需要 AllGather。
+  bool IsFfnOutputTpComplete() const {
+    if (!enable_full_shared_expert_) {
+      return false;
+    }
+    if (!is_moe_) {
+      return true;
+    }
+    return is_routed_output_tp_complete_;
+  }
 
  private:
   Status CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
                    const bool is_multi_token_forward, ForwardingContext& forwarding_context);
+
+  // Whether the shared expert splits tokens like the routed experts (same chunk layout,
+  // keyed off the MoE's own condition so the two can never disagree).
+  bool IsSharedTokenParallel() const {
+    return enable_full_shared_expert_ && moe_->IsTokenParallelMoeEnabled();
+  }
 
   void AcquireMoeBuffers(ForwardingContext& forwarding_context);
   void ReleaseMoeBuffers();
@@ -42,7 +64,6 @@ class DeepSeekV3DecoderLayer {
 
   std::shared_ptr<Layernorm> input_layernorm_;
   std::shared_ptr<AddNorm> pre_attention_add_norm_;
-  std::shared_ptr<AddNorm> post_attention_add_norm_;
   std::shared_ptr<FusedAllReduceNormAdd> fused_all_reduce_norm_add_pre_attn_;
   std::shared_ptr<FusedAllReduceNormAdd> fused_all_reduce_norm_add_post_attn_;
   std::shared_ptr<Add> add_;
@@ -62,6 +83,7 @@ class DeepSeekV3DecoderLayer {
 
   // ─── SBO Dispatch-Overlap state ────────────────────────────────────────────────
   bool using_deepep_runtime_ = false;
+  bool is_routed_output_tp_complete_ = false;
   const bool enable_shared_expert_moe_dispatch_overlap_;
   const bool enable_shared_expert_moe_overlap_;
 
@@ -112,6 +134,10 @@ class DeepSeekV3Model : public CommonModel {
   void SetDraftConsumesAux(bool consumes_aux) override {
     if (eagle3_draft_) eagle3_draft_->SetConsumesAux(consumes_aux);
   }
+
+  // Every decoder layer already delivers a TP-complete hidden state (skip or do the boundary
+  // AllReduce), so the base-class ReduceSum would multiply it by TP.
+  bool NeedAllReduceBeforeLmHead() const override { return false; }
 
  protected:
   using CommonModel::GetHiddenUnitBufferTensors;

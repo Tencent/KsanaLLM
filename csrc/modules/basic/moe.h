@@ -43,6 +43,10 @@ class MoE {
     moe_layer_->SetModelPerfForwardingContext(forwarding_context);
   }
 
+  // True when the MoE output is already whole and identical on every TP rank (1/TP chunk
+  // + AllGather), so the layer-boundary AllReduce would double-count it.
+  bool IsTokenParallelMoeEnabled() const { return moe_layer_->IsTokenParallelMoeEnabled(); }
+
  private:
   void Init(const std::string& up_gate_proj_weight_name, const std::string& down_proj_weight_name,
             const LayerCreationContext& creation_context, MoeScaleNormMode moe_scale_norm_mode);

@@ -972,19 +972,6 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
                     : runtime_config_.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_LOW_LATENCY ? "DEEPEP_LOW_LATENCY"
                                                                                                  : "UNKNOWN");
 
-  // DeepEP (Normal / LowLatency) requires TP == DP and enable_full_shared_expert.
-  if (runtime_config_.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_NORMAL ||
-      runtime_config_.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_LOW_LATENCY) {
-    KLLM_CHECK_WITH_INFO(
-        runtime_config_.parallel_basic_config.attn_data_parallel_size ==
-            runtime_config_.parallel_basic_config.tensor_parallel_size,
-        fmt::format("DeepEP requires tensor_parallel_size == attn_data_parallel_size, but got tp={}, dp={}",
-                    runtime_config_.parallel_basic_config.tensor_parallel_size,
-                    runtime_config_.parallel_basic_config.attn_data_parallel_size));
-    KLLM_CHECK_WITH_INFO(runtime_config_.enable_full_shared_expert,
-                         "DeepEP requires enable_full_shared_expert to be true, please set it in the config yaml.");
-  }
-
   // Read deepep_low_latency_max_tokens from yaml config.
   runtime_config_.deepep_low_latency_max_tokens =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.deepep_low_latency_max_tokens", 256);
@@ -1392,6 +1379,18 @@ void ScheduleConfigParser::SetReservedDeviceRatio(float reserved_device_memory_r
 }
 
 Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
+  const auto &parallel_config = runtime_config_.parallel_basic_config;
+  // TODO(zezhao): Support TP > EP > 1 after implementing local reduce within
+  // each expert's tensor-parallel group. Multi-node EP currently requires EP == TP.
+  if (parallel_config.expert_world_size > 1 &&
+      parallel_config.expert_parallel_size != parallel_config.tensor_parallel_size) {
+    KLLM_THROW(fmt::format(
+        "Multi-node expert parallelism (expert_world_size={}) requires expert_para_size ({}) "
+        "to equal tensor_para_size ({}); local reduce for expert tensor parallelism is not supported yet.",
+        parallel_config.expert_world_size, parallel_config.expert_parallel_size,
+        parallel_config.tensor_parallel_size));
+  }
+
   // Model parsing only discovers an EAGLE3 checkpoint. Resolve its target-dependent geometry after the
   // schedule switch and JSON target overrides are known, and only when the runtime will actually use it.
   if (IsEagle3Active(model_config.eagle3, batch_scheduler_config_.eagle3_step_num)) {

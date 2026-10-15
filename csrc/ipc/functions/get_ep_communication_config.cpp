@@ -101,8 +101,11 @@ Status GetEPCommunicationConfigCallable::Call(const IpcRequest* request, IpcResp
                              : runtime_config.max_step_token_num;
 
   // Create ExpertParallelManager
+  // TP shards of an expert have separate EP domains. The executor rank also
+  // contains the expert TP shard index, so it is not an EP rank when EP < TP.
+  const int local_expert_rank = rank % static_cast<int>(expert_para_size);
   Status create_status = expert_parallel_manager->Create(
-      rank, static_cast<int>(expert_para_size * expert_world_size), static_cast<int>(expert_world_size),
+      local_expert_rank, static_cast<int>(expert_para_size * expert_world_size), static_cast<int>(expert_world_size),
       static_cast<int>(expert_node_rank), static_cast<int>(hidden_units), static_cast<int>(num_experts),
       static_cast<int>(max_token_num), is_low_latency);
   if (!create_status.OK()) {
