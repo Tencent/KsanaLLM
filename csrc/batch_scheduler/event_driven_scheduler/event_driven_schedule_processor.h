@@ -249,6 +249,8 @@ class EventDrivenScheduleProcessor : public ScheduleProcessorInterface,
   // One flag per planning_batches_ entry; true means that physical execution
   // slot has a ScheduleResult whose generation result has not returned yet.
   std::vector<bool> execution_slot_inflight_;
+  // Requests launched into each slot whose generation result has not returned; reported as running_req_num.
+  std::vector<size_t> slot_inflight_req_num_;
   // Index of the next free planning_batches_ slot to fill. It wraps in
   // [0, max_pp_batch_num_) and a slot is reusable after its generation result
   // clears execution_slot_inflight_[slot].

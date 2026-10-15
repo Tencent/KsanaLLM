@@ -363,6 +363,13 @@ class EventDrivenScheduleProcessorWhiteBox : public testing::Test {
   size_t LogicalScheduleStep() const { return proc_->schedule_step_; }
   size_t NextExecutionSlotId() const { return proc_->next_execution_slot_id_; }
   const std::vector<bool>& InflightSlots() const { return proc_->execution_slot_inflight_; }
+  size_t InflightReqNum() const {
+    size_t total = 0;
+    for (size_t n : proc_->slot_inflight_req_num_) {
+      total += n;
+    }
+    return total;
+  }
   void SetSchedulerCursor(size_t logical_step, size_t execution_slot_id = 0) {
     proc_->schedule_step_ = logical_step;
     proc_->next_execution_slot_id_ = execution_slot_id;
@@ -1250,6 +1257,69 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, TryBuildWithPutTrackerOnBatchDispat
   Planning()[0]->AddRunningReq(0, req);
 
   EXPECT_TRUE(TryBuild());  // OnBatchDispatched path executed
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, InflightReqNumTracksLaunchAndGenerationReturn) {
+  ResetProcessor(/*max_pp_batch_num=*/2, /*pipeline_stage_count=*/2);
+  EXPECT_EQ(InflightReqNum(), 0u);
+
+  // Slot 0 launches two requests, slot 1 launches one.
+  const std::vector<size_t> reqs_per_slot = {2, 1};
+  int64_t next_req_id = 40;
+  for (size_t slot = 0; slot < reqs_per_slot.size(); ++slot) {
+    for (size_t i = 0; i < reqs_per_slot[slot]; ++i) {
+      auto req = MakeReq(next_req_id++);
+      RegisterReq(req);
+      Planning()[slot]->AddRunningReq(0, req);
+    }
+    SetCurrentSlotAndStep(slot, slot);
+    ASSERT_TRUE(TryBuild());
+  }
+
+  // Planned count is cleared on launch, so only the inflight count reflects the launched requests.
+  EXPECT_EQ(Planning()[0]->GetRunningReqNum(), 0u);
+  EXPECT_EQ(Planning()[1]->GetRunningReqNum(), 0u);
+  EXPECT_EQ(InflightReqNum(), 3u);
+
+  auto info = std::make_shared<EventUpdateAfterGenerationInfo>();
+  info->gen_results.multi_batch_id = 0;
+  OnUpdate(info);
+  EXPECT_EQ(InflightReqNum(), 1u);
+
+  info->gen_results.multi_batch_id = 1;
+  OnUpdate(info);
+  EXPECT_EQ(InflightReqNum(), 0u);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, InflightReqNumTracksBucketedLaunch) {
+  ResetProcessor(/*max_pp_batch_num=*/2, /*pipeline_stage_count=*/2);
+  PPMultibatchWBStrategy strategy;
+  strategy.enable = true;
+  proc_->SetPpBatchDistributor(std::make_shared<PpBatchDistributor>(strategy));
+  ASSERT_TRUE(proc_->IsBucketedSchedulingEnabled());
+
+  auto req = MakeReq(50);
+  RegisterReq(req, /*dp=*/0, /*batch=*/1);
+  Planning()[1]->AddRunningReq(0, req);
+  ASSERT_TRUE(TryBuild());
+  EXPECT_EQ(InflightReqNum(), 1u);
+
+  auto info = std::make_shared<EventUpdateAfterGenerationInfo>();
+  info->gen_results.multi_batch_id = 1;
+  OnUpdate(info);
+  EXPECT_EQ(InflightReqNum(), 0u);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, InflightReqNumZeroWhenNothingLaunched) {
+  auto req = MakeReq(60);
+  RegisterReq(req);
+  Planning()[0]->AddRunningReq(0, req);
+  PipelineDepth() = 1;
+
+  // Pipeline is full, so the planned request is not launched and must not count as inflight.
+  EXPECT_FALSE(TryBuild());
+  EXPECT_EQ(InflightReqNum(), 0u);
+  EXPECT_EQ(Planning()[0]->GetRunningReqNum(), 1u);
 }
 
 // ========================= RunScheduleForBatches =========================

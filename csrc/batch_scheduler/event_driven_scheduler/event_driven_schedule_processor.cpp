@@ -636,6 +636,7 @@ void EventDrivenScheduleProcessor::Initialize(std::shared_ptr<BatchSchedulerInte
   mock_request_owners_.resize(max_pp_batch_num_);
   mock_requests_.resize(max_pp_batch_num_);
   execution_slot_inflight_.assign(max_pp_batch_num_, false);
+  slot_inflight_req_num_.assign(max_pp_batch_num_, 0);
   for (size_t batch_idx = 0; batch_idx < max_pp_batch_num_; ++batch_idx) {
     planning_batches_[batch_idx] = std::make_shared<PlanningBatch>();
     planning_batches_[batch_idx]->batch_idx = static_cast<int>(batch_idx);
@@ -1113,6 +1114,7 @@ void EventDrivenScheduleProcessor::OnEventUpdateAfterGeneration(
   // execution slot; the legacy bucketed path also uses it as its request-bucket index.
   const size_t completed_multi_batch_id = info->gen_results.multi_batch_id;
   KLLM_CHECK(completed_multi_batch_id < max_pp_batch_num_);
+  slot_inflight_req_num_[completed_multi_batch_id] = 0;
   if (!IsBucketedSchedulingEnabled()) {
     execution_slot_inflight_[completed_multi_batch_id] = false;
     if (execution_slot_inflight_[next_execution_slot_id_]) {
@@ -1179,7 +1181,7 @@ void EventDrivenScheduleProcessor::ReportEventDrivenState() const {
   // to GetLocalLoad, or decoding excluding reqs already in planning).
   //
   // Current field mapping (not fully disjoint vs batch scheduler):
-  //   running_req_num  = PlanningBatch running_reqs (this-step planned batch)
+  //   running_req_num  = launched requests whose generation result has not returned (same as BatchScheduler)
   //   decoding_req_num = DpScheduleState::decoding_reqs (all decode-stage reqs)
   //   waiting_req_num  = preprocessing_reqs + prefilling_reqs
   //   transfer_req_num = 0 (no transfer queue in event-driven)
@@ -1193,18 +1195,14 @@ void EventDrivenScheduleProcessor::ReportEventDrivenState() const {
 
   size_t total_waiting_reqs = 0;
   size_t total_decoding_reqs = 0;
-  size_t total_planning_running_reqs = 0;
+  size_t total_inflight_reqs = 0;
 
   for (size_t multi_batch_id = 0; multi_batch_id < max_pp_batch_num_; ++multi_batch_id) {
-    const PlanningBatch& planning_batch = *planning_batches_[multi_batch_id];
+    total_inflight_reqs += slot_inflight_req_num_[multi_batch_id];
     for (size_t dp_idx = 0; dp_idx < dp_num_; ++dp_idx) {
       const DpScheduleState& dp_state = schedule_state_.schedule_states[multi_batch_id][dp_idx];
-      // dp_batches is initialized with exactly dp_num_ entries in Initialize(), so dp_idx < dp_num_
-      // guarantees dp_idx is within bounds.
-      const DpBatch& dp_batch = planning_batch.dp_batches[dp_idx];
       total_waiting_reqs += dp_state.preprocessing_reqs.size() + dp_state.prefilling_reqs.size();
       total_decoding_reqs += dp_state.decoding_reqs.size();
-      total_planning_running_reqs += dp_batch.running_reqs.size();
     }
   }
 
@@ -1217,7 +1215,7 @@ void EventDrivenScheduleProcessor::ReportEventDrivenState() const {
 
   const size_t total_block_num = total_used_blocks_num + total_free_blocks_num;
   const size_t block_utils = total_block_num == 0 ? 0 : total_used_blocks_num * 100 / total_block_num;
-  KLLM_LOG_INFO << "running_req_num=" << total_planning_running_reqs << ", decoding_req_num=" << total_decoding_reqs
+  KLLM_LOG_INFO << "running_req_num=" << total_inflight_reqs << ", decoding_req_num=" << total_decoding_reqs
                 << ", waiting_req_num=" << total_waiting_reqs << ", transfer_req_num=0"
                 << ", free_block_num=" << total_free_blocks_num << ", block_utils=" << block_utils << "% ("
                 << total_used_blocks_num << "/" << total_block_num << ")";
@@ -1498,6 +1496,7 @@ bool EventDrivenScheduleProcessor::TryBuildAndLaunchBucketedScheduleResult(Sched
     }
 
     ++pipeline_depth_;
+    slot_inflight_req_num_[multi_batch_id] += result->schedule_output->running_reqs.size();
     planning_batch->Reset();
     any_launched = true;
   }
@@ -1590,6 +1589,7 @@ bool EventDrivenScheduleProcessor::TryBuildAndLaunchScheduleResult(ScheduleConte
 
   ++pipeline_depth_;
   execution_slot_inflight_[execution_slot_id] = true;
+  slot_inflight_req_num_[execution_slot_id] += result->schedule_output->running_reqs.size();
   planning_batch->Reset();
   pending_get_schedule_result_ = false;
   return true;
