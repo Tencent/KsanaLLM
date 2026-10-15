@@ -392,6 +392,21 @@ class InferRequest {
   // The key and value are stored in same blocks.
   std::vector<int> kv_cache_blocks;
 
+  // Release hold: once the final prefill chunk is launched, an external async
+  // reader (e.g. a KV transfer) may still read this request's blocks and its
+  // executor-side resources, so a Stop must not free them. Set on launch by
+  // EventDrivenScheduleProcessor when its release-hold predicate accepts the
+  // request (relies on is_last_prefill_step written at planning time); cleared
+  // by EventDrivenScheduleProcessor::ClearReleaseHold.
+  bool release_hold = false;
+  // Sticky: the hold has been cleared once, so a clear that precedes the launch
+  // never sets a hold that no later signal could release.
+  bool release_hold_cleared = false;
+  // Stop was applied while release_hold was set; resource release waits for
+  // ClearReleaseHold and uses release_deferred_dp_idx.
+  bool release_deferred = false;
+  size_t release_deferred_dp_idx = 0;
+
   // The SWA kv cache blocks for sliding window attention.
   // swa_kv_cache_blocks[i] holds the memory_block_id of the i-th SWA block.
   // swa_kv_cache_block_idx_offsets[i] is the FA block global index that

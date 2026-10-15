@@ -146,6 +146,15 @@ template int XpuSplitRopeNeox<bfloat16>(xdnn::Context*, const bfloat16*, const b
 
 // ── Flash Attention Context ───────────────────────────────────────────────────
 
+// Extend / prefix-cache contract (EAGLE3 draft draft_step=0, q_seq_len != kv_seq_len):
+// When flash_attention_context_vllm runs with a block_table, q = the new tokens and kv = cached prefix
+// (in the paged pool) + new tokens. Our callers pass the NEW-token cumsum in qlod and the FULL
+// (prefix+new) cumsum in kvlod; the xfa kernel derives per-seq prefix = kvlod-qlod, reads that prefix
+// from k_cache/v_cache via block_table (non-causal) and fuses it with the inline new k/v (causal). The
+// only extra signal it needs is prefill_len = max new-q length, which tells it how to tile the new
+// (prefill) stage. This matches the sibling KsanaLLM extend layer, which links the same xfa build and
+// likewise passes kvlod = qlod+cachelod (full) with prefill_len = max_seq_q.
+
 template <typename T, typename TCACHE, typename TID>
 int XpuFlashAttentionContext(xdnn::Context* ctx, const T* q, const T* k, const T* v, const TCACHE* k_cache,
                              const TCACHE* v_cache, T* output, int64_t batch_num, int64_t max_seq_q, int64_t max_seq_kv,
@@ -161,6 +170,12 @@ int XpuFlashAttentionContext(xdnn::Context* ctx, const T* q, const T* k, const T
   // skip its per-forward H2D copy; nullptr falls back to the legacy in-kernel H2D path.
   xdnn::VectorParam<TID> qlod_param = {qlod, qlod_len, const_cast<TID*>(qlod_device)};
   xdnn::VectorParam<TID> kvlod_param = {kvlod, kvlod_len, const_cast<TID*>(kvlod_device)};
+  // Extend / prefix-cache: block_table set => qlod is the NEW-token lod, kvlod is the FULL (prefix+new)
+  // lod. The kernel derives per-seq prefix = kvlod-qlod, reads that prefix from k_cache/v_cache via
+  // block_table (non-causal), fuses with the new k/v (causal). prefill_len = max new-q length tells the
+  // kernel how to tile the new (prefill) stage. Pure prefill (block_table==nullptr) keeps prefill_len=-1
+  // and kvlod==qlod — byte-identical to the pre-extend call.
+  int64_t prefill_len = (block_table != nullptr) ? max_seq_q : -1;
   std::vector<int64_t> mask_bias_shape = {};
   std::vector<int64_t> alibi_slopes_shape = {};
   int64_t vo_head_dim = head_dim;
@@ -187,7 +202,7 @@ int XpuFlashAttentionContext(xdnn::Context* ctx, const T* q, const T* k, const T
       /*vsl_type=*/0x10,      // ATTN_LVSL：按 qlod/kvlod 划界的 packed 变长输入
       /*q_maxptr=*/q_maxptr_dev, /*k_maxptr=*/nullptr, /*v_maxptr=*/nullptr, /*o_maxptr=*/nullptr, vo_head_dim,
       reinterpret_cast<const xfa_cache_t*>(k_cache), reinterpret_cast<const xfa_cache_t*>(v_cache),
-      /*k_cache_maxptr=*/nullptr, /*v_cache_maxptr=*/nullptr, block_size, max_blocks_per_seq, /*prefill_len=*/-1,
+      /*k_cache_maxptr=*/nullptr, /*v_cache_maxptr=*/nullptr, block_size, max_blocks_per_seq, prefill_len,
       block_table, softmax_scale, /*swa_left_size=*/-1, /*swa_right_size=*/-1,
       /*softmax_lse=*/nullptr, /*unpadded_lse=*/false, /*attn_sink=*/nullptr);
 
@@ -215,6 +230,10 @@ int XpuFlashAttentionContext<bfloat16, bfloat16, int32_t>(
   // Passing the pre-uploaded device lod lets VectorParam::to_xpu() skip its per-forward H2D copy.
   xdnn::VectorParam<int32_t> qlod_param = {qlod, qlod_len, const_cast<int32_t*>(qlod_device)};
   xdnn::VectorParam<int32_t> kvlod_param = {kvlod, kvlod_len, const_cast<int32_t*>(kvlod_device)};
+  // Extend / prefix-cache: block_table set => qlod is NEW-token lod, kvlod is FULL (prefix+new) lod; the
+  // kernel derives prefix=kvlod-qlod and reads it from cache via block_table. prefill_len = max new-q
+  // length. Pure prefill keeps kvlod==qlod and prefill_len=-1 (see fp16 path for the full rationale).
+  int64_t prefill_len = (block_table != nullptr) ? max_seq_q : -1;
   std::vector<int64_t> mask_bias_shape = {};
   std::vector<int64_t> alibi_slopes_shape = {};
   int64_t vo_head_dim = head_dim;
@@ -235,7 +254,7 @@ int XpuFlashAttentionContext<bfloat16, bfloat16, int32_t>(
       /*is_qkv_fusion=*/false,
       /*qkv_layout=*/0x0010, /*vsl_type=*/0x10,  // ATTN_LVSL：按 qlod/kvlod 划界的 packed 变长输入
       /*q_maxptr=*/q_maxptr_dev, nullptr, nullptr, nullptr, vo_head_dim, xcast(k_cache), xcast(v_cache), nullptr,
-      nullptr, block_size, max_blocks_per_seq, /*prefill_len=*/-1, block_table, softmax_scale, /*swa_left_size=*/-1,
+      nullptr, block_size, max_blocks_per_seq, prefill_len, block_table, softmax_scale, /*swa_left_size=*/-1,
       /*swa_right_size=*/-1,
       /*softmax_lse=*/nullptr, /*unpadded_lse=*/false, /*attn_sink=*/nullptr);
 
@@ -653,7 +672,6 @@ int XpuPagedMlaAttention(xdnn::Context* ctx, T* output, const T* query, const T*
                          int64_t kv_lora_rank, int64_t qk_rope_head_dim, float scale, int64_t block_size,
                          int64_t max_context_len, int64_t max_num_blocks_per_seq) {
   using Tr = MlaPagedAttnTrait<T>;
-  using xfa_t = xdnn_t<T>;
 
   // VectorParam requires both host and device pointers for context_len
   xdnn::VectorParam<TID> seq_lengths = {const_cast<TID*>(context_len_host), batch_num,

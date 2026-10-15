@@ -1308,6 +1308,93 @@ TEST_F(ContinuousBatchingBackendKvPressureTest, PrefillSelfRecomputeSoleSurvivor
   EXPECT_EQ(planning_batch_->dp_batches[0].running_reqs.count(sole->req_id), 1u);
 }
 
+// release_hold: blocks are still being read asynchronously, so a held request is never a recompute victim.
+TEST_F(ContinuousBatchingBackendKvPressureTest, DecodeBlockedSkipsHeldPrefillVictim) {
+  cache_manager_->allocate_ok = false;
+  cache_manager_->usable_blocks = 0;
+  cache_manager_->step_blocks = 1;
+
+  auto decode_req = MakeRequest(/*req_id=*/5001, /*token_len=*/32);
+  ArmDecode(decode_req);
+  auto held = MakeRequest(/*req_id=*/5002, /*token_len=*/128);
+  ArmPartialPrefill(held, /*kv_blocks=*/8, /*prefill_start_offset=*/64, /*remaining_prefill_tokens=*/64);
+  held->release_hold = true;
+
+  auto& dp_state = schedule_state_.schedule_states[0][0];
+  dp_state.decoding_reqs.push_back(decode_req);
+  dp_state.prefilling_reqs.push_back(held);
+
+  std::vector<ScheduleBackendEvent> events;
+  backend_->Schedule(schedule_context_, planning_batches_, events);
+
+  EXPECT_TRUE(planning_batch_->dp_batches[0].running_reqs.empty());
+  const auto recomputes = FilterRecompute(events);
+  EXPECT_TRUE(std::none_of(recomputes.begin(), recomputes.end(),
+                           [&](const auto& event) { return event.req_ptr && event.req_ptr->req_id == held->req_id; }));
+  EXPECT_EQ(held->kv_cache_blocks.size(), 8u);
+  EXPECT_EQ(dp_state.in_plan_schedule_ops.recompute_req_ids.count(held->req_id), 0u);
+}
+
+TEST_F(ContinuousBatchingBackendKvPressureTest, PrefillBlockedSkipsHeldVictim) {
+  cache_manager_->allocate_ok = false;
+  cache_manager_->usable_blocks = 1024;
+  cache_manager_->step_blocks = 4;
+
+  auto survivor = MakeRequest(/*req_id=*/5101, /*token_len=*/256);
+  ArmPartialPrefill(survivor, /*kv_blocks=*/10, /*prefill_start_offset=*/128, /*remaining_prefill_tokens=*/128);
+  auto held = MakeRequest(/*req_id=*/5102, /*token_len=*/256);
+  ArmPartialPrefill(held, /*kv_blocks=*/3, /*prefill_start_offset=*/48, /*remaining_prefill_tokens=*/128);
+  held->release_hold = true;
+
+  auto& dp_state = schedule_state_.schedule_states[0][0];
+  dp_state.prefilling_reqs.push_back(survivor);
+  dp_state.prefilling_reqs.push_back(held);
+
+  std::vector<ScheduleBackendEvent> events;
+  backend_->Schedule(schedule_context_, planning_batches_, events);
+
+  // Without the hold, held would be the non-survivor victim; now survivor self-recomputes instead.
+  const auto recomputes = FilterRecompute(events);
+  ASSERT_EQ(recomputes.size(), 1u);
+  ASSERT_NE(recomputes[0].req_ptr, nullptr);
+  EXPECT_EQ(recomputes[0].req_ptr->req_id, survivor->req_id);
+  EXPECT_TRUE(std::none_of(recomputes.begin(), recomputes.end(),
+                           [&](const auto& event) { return event.req_ptr && event.req_ptr->req_id == held->req_id; }));
+  EXPECT_EQ(held->kv_cache_blocks.size(), 3u);
+  EXPECT_EQ(dp_state.in_plan_schedule_ops.recompute_req_ids.count(held->req_id), 0u);
+}
+
+TEST_F(ContinuousBatchingBackendKvPressureTest, PrefillBlockedNeverSelfRecomputesHeldSoleHolder) {
+  cache_manager_->allocate_ok = false;
+  cache_manager_->usable_blocks = 1024;
+  cache_manager_->step_blocks = 4;
+
+  auto held = MakeRequest(/*req_id=*/5201, /*token_len=*/256);
+  ArmPartialPrefill(held, /*kv_blocks=*/12, /*prefill_start_offset=*/128, /*remaining_prefill_tokens=*/128);
+  held->release_hold = true;
+  auto waiting = MakeRequest(/*req_id=*/5202, /*token_len=*/64);
+  waiting->infer_stage = InferStage::kContext;
+  ScheduleTaskWorkload wl;
+  wl.prefill_token_num = 64;
+  wl.sampling_token_num = 1;
+  waiting->SetRemainingWorkload(wl);
+  waiting->SetPlanningWorkload(wl);
+
+  auto& dp_state = schedule_state_.schedule_states[0][0];
+  dp_state.prefilling_reqs.push_back(held);
+  dp_state.prefilling_reqs.push_back(waiting);
+
+  std::vector<ScheduleBackendEvent> events;
+  backend_->Schedule(schedule_context_, planning_batches_, events);
+
+  EXPECT_TRUE(planning_batch_->dp_batches[0].running_reqs.empty());
+  const auto recomputes = FilterRecompute(events);
+  EXPECT_TRUE(std::none_of(recomputes.begin(), recomputes.end(),
+                           [&](const auto& event) { return event.req_ptr && event.req_ptr->req_id == held->req_id; }));
+  EXPECT_EQ(held->kv_cache_blocks.size(), 12u);
+  EXPECT_EQ(dp_state.in_plan_schedule_ops.recompute_req_ids.count(held->req_id), 0u);
+}
+
 TEST_F(ContinuousBatchingBackendKvPressureTest, GdnPrefillTruncatedToSnapshotBoundary) {
   cache_manager_->allocate_ok = true;
 

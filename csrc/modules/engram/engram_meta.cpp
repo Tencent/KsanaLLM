@@ -32,16 +32,8 @@ constexpr uint64_t kFnvPrime = 0x100000001B3ull;
 // Locks are an optimization, not a correctness requirement: see LoadOrGenerate.
 constexpr char kLockName[] = "engram_meta.lock";
 
-std::string JoinInts(const std::vector<int64_t>& values) {
-  std::string out;
-  for (size_t i = 0; i < values.size(); ++i) {
-    if (i > 0) out += ",";
-    out += std::to_string(values[i]);
-  }
-  return out;
-}
-
-std::string JoinInts(const std::vector<int>& values) {
+template <typename T>
+std::string JoinInts(const std::vector<T>& values) {
   std::string out;
   for (size_t i = 0; i < values.size(); ++i) {
     if (i > 0) out += ",";

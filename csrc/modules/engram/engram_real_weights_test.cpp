@@ -56,7 +56,7 @@ class EngramRealWeightsTest : public ::testing::Test {
     }
     SetDevice(0);
 
-    model_dir_ = "/home/yancyliu/models/DeepSeek-V4.1-Flash";
+    model_dir_ = "/model/DeepSeek-V4.1-Flash";
     if (!std::filesystem::exists(model_dir_ + "/config.json")) {
       GTEST_SKIP() << "model not found at " << model_dir_;
     }
@@ -188,7 +188,6 @@ class EngramRealWeightsTest : public ::testing::Test {
     }
     for (size_t begin = 0; begin < kStepTokens; begin += 1024) {
       EngramStepRequest request;
-      request.req_id = static_cast<int64_t>(begin);
       request.token_ids = tokens_.data() + begin;
       request.token_num = 1024;
       requests_.push_back(request);
@@ -196,6 +195,15 @@ class EngramRealWeightsTest : public ::testing::Test {
 
     residual_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
                        {kStepTokens, static_cast<size_t>(v41_config_->mhc_config.hc_mult) * v41_config_->hidden_units});
+
+    // ApplyLayer borrows hidden_buffer_1 for its step scratch: kStepTokens * n_cols *
+    // head_dim bf16 elements (real model: n_cols = 24, head_dim = 256).
+    scratch_ = buffer_manager_.CreateBufferTensor(
+        "hidden_buffer_1_scratch",
+        {kStepTokens * static_cast<size_t>(v41_config_->engram_config.NumHashCols()) *
+         v41_config_->engram_config.engram_head_dim},
+        TYPE_BF16, MemoryLocation::LOCATION_DEVICE, &context_->device->GetMemoryManageStream());
+    fwd_buffers_.hidden_buffer_1 = scratch_;
   }
 
   void TearDown() override {
@@ -226,6 +234,8 @@ class EngramRealWeightsTest : public ::testing::Test {
   std::shared_ptr<RealWeightsTestWeight> weight_;
   std::unique_ptr<SafetensorMmap> mmap_;
   BufferManager buffer_manager_;
+  ForwardingBuffers fwd_buffers_;
+  TensorBuffer* scratch_ = nullptr;
   RuntimeConfig runtime_config_;
   LayerCreationContext creation_context_;
   EngramModule module_;
@@ -248,6 +258,7 @@ TEST_F(EngramRealWeightsTest, InitAndAddLayer) {
 TEST_F(EngramRealWeightsTest, SubmitAndApplyWithRealWeights) {
   ForwardingContext forwarding_context;
   forwarding_context.SetContext(context_);
+  forwarding_context.buffers_ = &fwd_buffers_;
   std::vector<Tensor> residual{residual_};
 
   ASSERT_TRUE(module_.SubmitStep(requests_, forwarding_context).OK());
@@ -260,6 +271,7 @@ TEST_F(EngramRealWeightsTest, SubmitAndApplyWithRealWeights) {
 TEST_F(EngramRealWeightsTest, EndStepIdempotent) {
   ForwardingContext forwarding_context;
   forwarding_context.SetContext(context_);
+  forwarding_context.buffers_ = &fwd_buffers_;
   std::vector<Tensor> residual{residual_};
 
   ASSERT_TRUE(module_.SubmitStep(requests_, forwarding_context).OK());

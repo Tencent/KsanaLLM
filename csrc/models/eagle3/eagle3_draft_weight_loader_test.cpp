@@ -16,10 +16,16 @@
 
 #include "configure/global_context.h"
 #include "device/common_device.h"
-#include "device/nvidia/nccl_utils.h"
 #include "test.h"
 #include "utils/memory_utils.h"
 #include "utils/singleton.h"
+
+#ifdef ENABLE_CUDA
+#  include "device/nvidia/nccl_utils.h"
+#endif
+#ifdef ENABLE_KUNLUN
+#  include "device/kunlun/bkcl_utils.h"
+#endif
 
 namespace ksana_llm {
 namespace {
@@ -48,7 +54,12 @@ class Eagle3DraftWeightLoaderTest : public testing::Test {
     context_->global = std::make_shared<GlobalContext>(1, 1, 1, env_);
     context_->global->InitDistributedConfig();
     context_->device = std::make_shared<DeviceContext>(1);
+#ifdef ENABLE_CUDA
     context_->device->ext->InitNcclParam(GenerateNCCLUniqueID());
+#elif defined(ENABLE_KUNLUN)
+    // Single-card test: InitBkcl no-ops the real bkcl_init_rank when world_size <= 1.
+    context_->device->ext->InitBkcl(context_->device->GetDeviceId(), /*world_size=*/1);
+#endif
 
     model_config_ = std::make_shared<BaseModelConfig>();
     model_config_->model_dir = draft_dir_.string();
@@ -63,6 +74,7 @@ class Eagle3DraftWeightLoaderTest : public testing::Test {
     eagle3_config_.kv_head_num = kKvHeadNum;
     eagle3_config_.size_per_head = kHeadDim;
     eagle3_config_.vocab_size = kVocabSize;
+    eagle3_config_.draft_vocab_size = kVocabSize;
   }
 
   void TearDown() override {
@@ -112,6 +124,63 @@ class Eagle3DraftWeightLoaderTest : public testing::Test {
     py::module_::import("torch").attr("save")(state, (draft_dir_ / "pytorch_model.bin").string());
   }
 
+  py::object Int64Tensor(const std::vector<int64_t>& values) {
+    py::module_ torch = py::module_::import("torch");
+    py::list py_values;
+    for (int64_t value : values) {
+      py_values.append(value);
+    }
+    return torch.attr("tensor")(py_values, py::arg("dtype") = torch.attr("int64"));
+  }
+
+  py::object BoolZeros(py::ssize_t length) {
+    py::module_ torch = py::module_::import("torch");
+    return torch.attr("zeros")(py::make_tuple(length), py::arg("dtype") = torch.attr("bool"));
+  }
+
+  // Full, valid pruned-draft state: complete draft geometry with a kDraftVocabSize-row lm_head plus
+  // the d2t (int64 diffs) / t2d (bool mask over the target vocab) pair. embed_tokens ships the TARGET
+  // embedding geometry (the reuse contract). Callers may override a single entry to isolate one
+  // invariant failure. The caller must already hold the GIL.
+  py::dict MakePrunedState(const std::vector<int64_t>& d2t_values, bool include_t2d = true) {
+    py::dict state;
+    state["midlayer.self_attn.q_proj.weight"] = Full({kHiddenSize, 2 * kHiddenSize}, 1.0f);
+    state["midlayer.self_attn.k_proj.weight"] = Full({kKvHeadNum * kHeadDim, 2 * kHiddenSize}, 2.0f);
+    state["midlayer.self_attn.v_proj.weight"] = Full({kKvHeadNum * kHeadDim, 2 * kHiddenSize}, 3.0f);
+    state["midlayer.self_attn.o_proj.weight"] = Full({kHiddenSize, kHiddenSize}, 4.0f);
+    state["midlayer.input_layernorm.weight"] = Full({kHiddenSize}, 5.0f);
+    state["midlayer.hidden_norm.weight"] = Full({kHiddenSize}, 6.0f);
+    state["midlayer.post_attention_layernorm.weight"] = Full({kHiddenSize}, 7.0f);
+    state["midlayer.mlp.gate_proj.weight"] = Full({kIntermediateSize, kHiddenSize}, 8.0f);
+    state["midlayer.mlp.up_proj.weight"] = Full({kIntermediateSize, kHiddenSize}, 9.0f);
+    state["midlayer.mlp.down_proj.weight"] = Full({kHiddenSize, kIntermediateSize}, 10.0f);
+    state["fc.weight"] = Full({kHiddenSize, 3 * kHiddenSize}, 11.0f);
+    state["norm.weight"] = Full({kHiddenSize}, 12.0f);
+    state["lm_head.weight"] = Full({kDraftVocabSize, kHiddenSize}, 13.0f);
+    state["embed_tokens.weight"] = Full({kVocabSize, kHiddenSize}, 14.0f);
+    state["d2t"] = Int64Tensor(d2t_values);
+    if (include_t2d) {
+      state["t2d"] = BoolZeros(static_cast<py::ssize_t>(kVocabSize));
+    }
+    return state;
+  }
+
+  // Saves a (possibly caller-modified) state dict to the checkpoint file. The caller must hold the GIL.
+  void SaveState(const py::dict& state) {
+    py::module_::import("torch").attr("save")(state, (draft_dir_ / "pytorch_model.bin").string());
+  }
+
+  void SavePrunedCheckpoint(const std::vector<int64_t>& d2t_values, bool include_t2d = true) {
+    py::gil_scoped_acquire acquire;
+    SaveState(MakePrunedState(d2t_values, include_t2d));
+  }
+
+  int32_t ReadInt32(const Tensor& tensor, size_t index) {
+    int32_t value = 0;
+    Memcpy(&value, tensor.GetPtr<int32_t>() + index, sizeof(value), MEMCPY_DEVICE_TO_HOST);
+    return value;
+  }
+
   float ReadFloat(const Tensor& tensor, size_t row, size_t column) {
     float value = 0.0f;
     const size_t offset = row * tensor.shape[1] + column;
@@ -124,12 +193,23 @@ class Eagle3DraftWeightLoaderTest : public testing::Test {
                                                      env_, context_);
   }
 
+  // Published lm_head layout: Kunlun keeps the HF [N, K] rows (trans_b=true); CUDA publishes the
+  // transposed [K, N]. Mirrors the loader's fc_use_transb_layout_ backend selection.
+  std::vector<size_t> PublishedLmHeadShape(size_t vocab_rows) const {
+#ifdef ENABLE_KUNLUN
+    return {vocab_rows, kHiddenSize};
+#else
+    return {kHiddenSize, vocab_rows};
+#endif
+  }
+
   static constexpr size_t kHiddenSize = 8;
   static constexpr size_t kIntermediateSize = 16;
   static constexpr size_t kHeadNum = 2;
   static constexpr size_t kKvHeadNum = 1;
   static constexpr size_t kHeadDim = 4;
   static constexpr size_t kVocabSize = 16;
+  static constexpr size_t kDraftVocabSize = 6;
 
   std::filesystem::path draft_dir_;
   std::shared_ptr<Environment> env_;
@@ -139,6 +219,9 @@ class Eagle3DraftWeightLoaderTest : public testing::Test {
   std::unordered_map<std::string, Tensor> device_weights_;
 };
 
+// The layout-dependent tests below assert the CUDA runtime layout (fc/qkv/gate_up/lm_head are
+// transposed on device). Kunlun keeps the HF [N, K] layout (trans_b=true), so they are CUDA-only.
+#ifdef ENABLE_CUDA
 TEST_F(Eagle3DraftWeightLoaderTest, LoadsSyntheticCheckpointAndPublishesRuntimeLayout) {
   SaveCheckpoint();
   auto loader = MakeLoader();
@@ -221,6 +304,10 @@ TEST_F(Eagle3DraftWeightLoaderTest, CastsAllPublishedWeightsToRequestedType) {
   }
 }
 
+#endif  // ENABLE_CUDA
+
+// Full-vocab draft (draft_vocab_size == vocab_size) must reject the remapping tensors on every
+// backend: the check fires in Load() before any layout-specific code path.
 TEST_F(Eagle3DraftWeightLoaderTest, RejectsVocabularyRemappingTensors) {
   for (const char* remap_name : {"d2t", "t2d"}) {
     SaveRemapCheckpoint(remap_name);
@@ -229,6 +316,137 @@ TEST_F(Eagle3DraftWeightLoaderTest, RejectsVocabularyRemappingTensors) {
     EXPECT_THROW(loader->Load(device_weights_, /*dev_rank=*/0), std::runtime_error) << remap_name;
   }
 }
+
+// Pruned-draft tests (draft_vocab_size != vocab_size) run on BOTH CUDA and Kunlun: the d2t/t2d
+// presence checks, the hot-token map build (hot_token_id[i] = d2t[i] + i) and every rejection
+// path are backend-independent. The only layout-dependent assertion is the published lm_head
+// shape, handled by PublishedLmHeadShape above.
+// Pruned draft: d2t diffs build the resident hot-token map; t2d is validated and skipped; the
+// target-shaped embed is accepted (reuse contract) and not published; the draft lm_head keeps
+// its pruned row count.
+TEST_F(Eagle3DraftWeightLoaderTest, LoadsD2tHotTokenMapForPrunedDraft) {
+  eagle3_config_.draft_vocab_size = kDraftVocabSize;
+  // d2t diffs [0,0,1,1,2,2] -> hot ids [0,1,3,4,6,7] (strictly increasing, all < kVocabSize).
+  SavePrunedCheckpoint({0, 0, 1, 1, 2, 2});
+  auto loader = MakeLoader();
+
+  ASSERT_TRUE(loader->Load(device_weights_, /*dev_rank=*/0).OK());
+
+  ASSERT_EQ(device_weights_.count("eagle3.d2t.hot_token_id"), 1u);
+  const Tensor& hot_token_id = device_weights_.at("eagle3.d2t.hot_token_id");
+  EXPECT_EQ(hot_token_id.shape, (std::vector<size_t>{kDraftVocabSize}));
+  EXPECT_EQ(hot_token_id.dtype, TYPE_INT32);
+  const int32_t expected_hot_ids[] = {0, 1, 3, 4, 6, 7};
+  for (size_t i = 0; i < kDraftVocabSize; ++i) {
+    EXPECT_EQ(ReadInt32(hot_token_id, i), expected_hot_ids[i]) << "hot id " << i;
+  }
+  // t2d is skipped, the reused embedding is not published, and the pruned lm_head keeps its rows.
+  EXPECT_EQ(device_weights_.count("t2d"), 0u);
+  EXPECT_EQ(device_weights_.count("embed_tokens.weight"), 0u);
+  ASSERT_EQ(device_weights_.count("eagle3.lm_head.weight"), 1u);
+  EXPECT_EQ(device_weights_.at("eagle3.lm_head.weight").shape, PublishedLmHeadShape(kDraftVocabSize));
+}
+
+// draft_vocab_size != vocab_size without the mapping tensors is an invalid checkpoint.
+TEST_F(Eagle3DraftWeightLoaderTest, RejectsPrunedDraftMissingMappingTensors) {
+  eagle3_config_.draft_vocab_size = kDraftVocabSize;
+
+  // No d2t/t2d at all.
+  SaveCheckpoint();
+  auto loader = MakeLoader();
+  device_weights_.clear();
+  EXPECT_THROW(loader->Load(device_weights_, /*dev_rank=*/0), std::runtime_error);
+
+  // d2t present but t2d missing.
+  SavePrunedCheckpoint({0, 0, 1, 1, 2, 2}, /*include_t2d=*/false);
+  loader = MakeLoader();
+  device_weights_.clear();
+  EXPECT_THROW(loader->Load(device_weights_, /*dev_rank=*/0), std::runtime_error);
+}
+
+// The head-width invariant: a pruned draft must ship a draft_vocab_size-row lm_head, and a reused
+// embedding must match the target geometry. The d2t/t2d pair is present in both cases so the
+// failure is attributable to the head/embedding checks rather than the mapping-tensor checks.
+// (d2t VALUES are trusted as model-produced: monotonicity, target-range and exact-length are not
+// validated; the map simply follows the d2t tensor's own shape.)
+TEST_F(Eagle3DraftWeightLoaderTest, RejectsPrunedDraftWithInconsistentHeadOrEmbedding) {
+  eagle3_config_.draft_vocab_size = kDraftVocabSize;
+
+  {
+    // Full-vocab lm_head (16 rows) against draft_vocab_size=6. The rest of the checkpoint is valid so
+    // the failure is attributable to the head-width invariant, not to missing weights.
+    py::gil_scoped_acquire acquire;
+    py::dict state = MakePrunedState({0, 0, 1, 1, 2, 2});
+    state["lm_head.weight"] = Full({kVocabSize, kHiddenSize}, 13.0f);
+    SaveState(state);
+  }
+  auto loader = MakeLoader();
+  device_weights_.clear();
+  EXPECT_THROW(loader->Load(device_weights_, /*dev_rank=*/0), std::runtime_error);
+
+  {
+    // Correct pruned lm_head, but a mismatched (draft-sized) embedding geometry breaks the reuse contract.
+    py::gil_scoped_acquire acquire;
+    py::dict state = MakePrunedState({0, 0, 1, 1, 2, 2});
+    state["embed_tokens.weight"] = Full({kDraftVocabSize, kHiddenSize}, 14.0f);
+    SaveState(state);
+  }
+  loader = MakeLoader();
+  device_weights_.clear();
+  EXPECT_THROW(loader->Load(device_weights_, /*dev_rank=*/0), std::runtime_error);
+}
+
+// KUNLUN mirror of the CUDA LoadsSyntheticCheckpointAndPublishesRuntimeLayout test. KUNLUN keeps the HF
+// [N, K] layout for every matmul weight (trans_b=true), so each fused/split matmul weight here is the
+// transpose of the CUDA runtime layout; 1-D layernorms are identical across backends. Weight names also
+// carry the eagle3. prefix (eagle3.model.layers.0.* for the decoder layer; eagle3.fc/norm/lm_head).
+#ifdef ENABLE_KUNLUN
+TEST_F(Eagle3DraftWeightLoaderTest, LoadsSyntheticCheckpointAndPublishesKunlunTransbLayout) {
+  eagle3_config_.draft_vocab_size = kVocabSize;  // Full-vocab (non-pruned) draft: no d2t/t2d shipped.
+  SaveCheckpoint();
+  auto loader = MakeLoader();
+
+  ASSERT_TRUE(loader->Load(device_weights_, /*dev_rank=*/0).OK());
+  ASSERT_EQ(device_weights_.size(), 10u);
+  const std::string prefix = "eagle3.model.layers.0.";
+  const std::string qkv_name = prefix + "self_attn.query_key_value.weight";
+  const std::string gate_up_name = prefix + "mlp.gate_up_proj.weight";
+
+  // Fused QKV is stacked q|k|v along dim0 (out features); KUNLUN keeps it as HF [3N, K] (no transpose).
+  ASSERT_EQ(device_weights_.at(qkv_name).shape, (std::vector<size_t>{2 * kHiddenSize, 2 * kHiddenSize}));
+  EXPECT_EQ(device_weights_.at(prefix + "self_attn.o_proj.weight").shape,
+            (std::vector<size_t>{kHiddenSize, kHiddenSize}));
+  EXPECT_EQ(device_weights_.at(prefix + "input_layernorm.weight").shape, (std::vector<size_t>{kHiddenSize}));
+  EXPECT_EQ(device_weights_.at(prefix + "hidden_norm.weight").shape, (std::vector<size_t>{kHiddenSize}));
+  EXPECT_EQ(device_weights_.at(prefix + "post_attention_layernorm.weight").shape, (std::vector<size_t>{kHiddenSize}));
+  // CUDA publishes down_proj transposed to [K, N] = {intermediate, hidden}; KUNLUN keeps HF [N, K].
+  EXPECT_EQ(device_weights_.at(prefix + "mlp.down_proj.weight").shape,
+            (std::vector<size_t>{kHiddenSize, kIntermediateSize}));
+  // CUDA fuses gate/up into [K, 2N] = {hidden, 2*intermediate}; KUNLUN stacks along dim0 -> [2N, K].
+  ASSERT_EQ(device_weights_.at(gate_up_name).shape, (std::vector<size_t>{2 * kIntermediateSize, kHiddenSize}));
+  // CUDA fc is transposed to [K, N] = {3*hidden, hidden}; KUNLUN keeps HF [N, K].
+  EXPECT_EQ(device_weights_.at("eagle3.fc.weight").shape, (std::vector<size_t>{kHiddenSize, 3 * kHiddenSize}));
+  EXPECT_EQ(device_weights_.at("eagle3.norm.weight").shape, (std::vector<size_t>{kHiddenSize}));
+  // CUDA lm_head is transposed to [K, N] = {hidden, vocab}; KUNLUN keeps HF [N, K] = {vocab, hidden}.
+  EXPECT_EQ(device_weights_.at("eagle3.lm_head.weight").shape, (std::vector<size_t>{kVocabSize, kHiddenSize}));
+
+  // QKV rows are stacked q|k|v along dim0, so the per-projection values read down a single column.
+  const Tensor& qkv = device_weights_.at(qkv_name);
+  EXPECT_FLOAT_EQ(ReadFloat(qkv, 0, 0), 1.0f);                                    // q rows
+  EXPECT_FLOAT_EQ(ReadFloat(qkv, kHiddenSize, 0), 2.0f);                          // k rows begin after q
+  EXPECT_FLOAT_EQ(ReadFloat(qkv, kHiddenSize + kKvHeadNum * kHeadDim, 0), 3.0f);  // v rows begin after q+k
+  // gate/up stacked along dim0: gate rows first, then up rows.
+  const Tensor& gate_up = device_weights_.at(gate_up_name);
+  EXPECT_FLOAT_EQ(ReadFloat(gate_up, 0, 0), 8.0f);                 // gate rows
+  EXPECT_FLOAT_EQ(ReadFloat(gate_up, kIntermediateSize, 0), 9.0f);  // up rows begin after gate
+
+  EXPECT_EQ(device_weights_.count(prefix + "mlp.gate_proj.weight"), 0u);
+  EXPECT_EQ(device_weights_.count(prefix + "mlp.up_proj.weight"), 0u);
+  EXPECT_EQ(device_weights_.count("embed_tokens.weight"), 0u);
+  EXPECT_EQ(device_weights_.count("unused.weight"), 0u);
+  EXPECT_EQ(device_weights_.count(prefix + "unused.weight"), 0u);
+}
+#endif  // ENABLE_KUNLUN
 
 }  // namespace
 }  // namespace ksana_llm

@@ -29,6 +29,7 @@
 namespace ksana_llm {
 
 struct PdV2RuntimeConfig;
+class ModelWeight;
 
 // Used to execute the real forward on device.
 class InferenceExecutor {
@@ -58,6 +59,11 @@ class InferenceExecutor {
   void EnsureSwaBlockAllocatorManager();
 
  private:
+  // EAGLE3 pruned draft: 将驻留 d2t hot-token map 注入 sampler。
+  // 权重不含 eagle3.d2t.hot_token_id（全词表 draft 或非 EAGLE3 模型）时为 no-op；
+  // sampler 尚未构建时经 post-init 回调延迟注入（时序细节见实现处注释）。
+  void InjectEagle3D2TMapIntoSampler(const std::shared_ptr<ModelWeight>& dev_weight);
+
   // pd_v2 引导：委托 pd_v2 层完成 dlopen + connector 创建/初始化
   // （pd_v2::BuildExecutorConnectorConfig + CreateAndInitConnector），随后注册
   // KV-pool 回调；Prefill 角色再建立 per-layer KV-write 基础设施。非 pd_v2 进程为 no-op。

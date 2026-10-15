@@ -22,12 +22,6 @@ struct EngramHashRequest {
   // Compressed ids of seq[history_size, history_size + token_num), the positions to hash now.
   const int32_t* tokens = nullptr;
   size_t token_num = 0;
-
-  // Optional per-token tags, parallel to `tokens`.  When non-null, token_tags[i] == kDeadToken
-  // signals that n-grams may not span position i: look-back that reaches a dead token is
-  // truncated (the position and all longer n-gram windows are filled with pad tokens).
-  // Size must equal token_num when non-null.  Null means no dead tokens in this request.
-  const int32_t* token_tags = nullptr;
 };
 
 // Maps each position to the hash ids of the n-grams ending there.
@@ -41,7 +35,6 @@ class EngramHashMap {
   explicit EngramHashMap(const EngramMeta& meta);
 
   int32_t Compress(int32_t token_id) const;
-  void Compress(const int32_t* token_ids, size_t count, int32_t* out) const;
 
   int max_ngram_size() const { return max_ngram_size_; }
   size_t num_layers() const { return num_layers_; }

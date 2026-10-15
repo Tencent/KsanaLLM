@@ -30,6 +30,9 @@ class PdV2PrefillEndpoint {
     uint32_t prefill_attn_tp = 0;
     uint32_t prefill_pp_world_size = 1;
     std::chrono::milliseconds overall_timeout{std::chrono::milliseconds::max()};
+    // Forwarded to PdV2PrefillCompletion::Deps::on_kv_settled_fn; same contract
+    // (at most once as dedup only; an unknown req_id is allowed).
+    std::function<void(uint64_t req_id)> on_kv_settled_fn = {};
   };
 
   explicit PdV2PrefillEndpoint(Deps deps);

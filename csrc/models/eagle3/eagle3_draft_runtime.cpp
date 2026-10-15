@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <memory>
+#include <string>
+#include <utility>
 
 #include "configure/environment.h"
 #include "fmt/core.h"
@@ -21,6 +23,25 @@
 #include "utils/string_utils.h"
 
 namespace ksana_llm {
+namespace {
+
+// MHA/MLP modules use model.layers.<local index> names. Resolve those names in the
+// draft namespace while retaining local layer 0 for the independent KV pool.
+class Eagle3DraftWeightView : public BaseWeight {
+ public:
+  explicit Eagle3DraftWeightView(std::shared_ptr<BaseWeight> target_weight)
+      : target_weight_(std::move(target_weight)) {}
+
+  Tensor GetModelWeights(const std::string& weight_name) override {
+    return target_weight_->GetModelWeights(weight_name.rfind("model.layers.", 0) == 0 ? "eagle3." + weight_name
+                                                                                      : weight_name);
+  }
+
+ private:
+  std::shared_ptr<BaseWeight> target_weight_;
+};
+
+}  // namespace
 
 Status Eagle3DraftRuntime::Init(LayerCreationContext& target_creation_context,
                                 ModelCreationConfig& target_creation_config, const Tensor& compress_cos_sin_cache,
@@ -33,7 +54,10 @@ Status Eagle3DraftRuntime::Init(LayerCreationContext& target_creation_context,
   draft_cfg_ = std::make_unique<LlamaModelConfig>();
   FillEagle3DraftModelConfig(*target_model_config, *draft_cfg_);
   const RoPEScalingFactor& draft_rope = draft_cfg_->rope_scaling_factor_config;
-  const size_t draft_positions = static_cast<size_t>(draft_rope.original_max_position_embeddings * draft_rope.factor);
+  // YARN expands original_max_position_embeddings by factor. Default keeps the model's own max_position_embeddings.
+  const size_t draft_positions =
+      draft_rope.type == "yarn" ? static_cast<size_t>(draft_rope.original_max_position_embeddings * draft_rope.factor)
+                                : static_cast<size_t>(eagle3_config_.max_position_embeddings);
   TensorBuffer* cos_sin_cache_buffer = target_creation_context.buffer_mgr_->CreateBufferTensor(
       "eagle3_cos_sin_cache_tensor_", {static_cast<size_t>(draft_cfg_->rotary_embedding), draft_positions},
       target_creation_context.runtime_config.inter_data_type);
@@ -62,6 +86,10 @@ Status Eagle3DraftRuntime::Init(LayerCreationContext& target_creation_context,
   gather_layer_ = std::make_unique<AssembleTokensHiddenLayer>();
   gather_layer_->Init({}, target_creation_context.runtime_config, target_creation_context.context,
                       target_creation_context.rank);
+
+  copy_layer_ = std::make_unique<CopyLayer>();
+  copy_layer_->Init({}, target_creation_context.runtime_config, target_creation_context.context,
+                    target_creation_context.rank);
 
   BatchSchedulerConfig batch_scheduler_config;
   Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
@@ -98,17 +126,21 @@ int Eagle3DraftRuntime::GetAuxSlot(int target_layer_idx) const {
   return -1;
 }
 
-Status Eagle3DraftRuntime::CaptureAuxHidden(int slot, const std::vector<Tensor>& residual_buffer,
-                                            ForwardingContext& forwarding_context) {
+Status Eagle3DraftRuntime::CaptureAuxHidden(int slot, const std::vector<Tensor>& residual_buffer) {
   const size_t token_num = residual_buffer[0].shape[0];
   const size_t hidden_size = residual_buffer[0].shape[1];
-  const size_t row_bytes = hidden_size * GetTypeSize(residual_buffer[0].dtype);
-  const size_t aux_row_bytes = eagle3_config_.aux_layer_inputs.size() * row_bytes;
-  Tensor aux_hidden = aux_storage_.GetView({token_num, eagle3_config_.aux_layer_inputs.size() * hidden_size});
-  Memcpy2DAsync(aux_hidden.GetPtr<void>() + static_cast<size_t>(slot) * row_bytes, aux_row_bytes,
-                residual_buffer[0].GetPtr<void>(), row_bytes, row_bytes, token_num, MEMCPY_DEVICE_TO_DEVICE,
-                forwarding_context.GetContext()->device->GetPrimaryComputeStream());
-  aux_hidden_token_num_ = token_num;
+  const size_t slot_num = eagle3_config_.aux_layer_inputs.size();
+  const size_t aux_width = slot_num * hidden_size;
+  // Stage the capture at this sub-forward's row base. On KUNLUN kMain is split into a kContext then a
+  // kDecode forward; without the base, kDecode's capture would overwrite kContext's at row 0. The aux
+  // step reads the capture back at the same base (its own row_offset_), which matches because the aux
+  // step's kContext processes the same prompt rows kMain's kContext did. CUDA keeps row_offset_ == 0.
+  Tensor aux_hidden = aux_storage_.GetView({token_num, aux_width}, row_offset_ * aux_width);
+  // Splice the [T, H] hidden into column block `slot` of the [T, slots * H] aux storage. CopyLayer uses
+  // a copy kernel on KUNLUN: the DMA Memcpy2DAsync there is not ordered against the kernel queue and
+  // could snapshot the pre-add residual -- nondeterministic per run/rank, collapsing EAGLE3 acceptance.
+  // Other backends keep the ordered Memcpy2DAsync.
+  STATUS_CHECK_RETURN(copy_layer_->Forward(&residual_buffer[0], &aux_hidden, slot * hidden_size, aux_width));
   return Status();
 }
 
@@ -118,24 +150,50 @@ Status Eagle3DraftRuntime::Forward(std::vector<Tensor>& residual_buffer, Tensor&
   const size_t aux_width = eagle3_config_.aux_layer_inputs.size() * hidden_size;
   const size_t token_num = nextn_hidden_idx.shape[0];
   const bool consumes_aux_hidden = has_unconsumed_aux_hidden_;
-  Tensor gather_source = consumes_aux_hidden ? aux_storage_.GetView({aux_hidden_token_num_, aux_width})
-                                             : aux_storage_.GetView({chain_hidden_token_num_, hidden_size});
+
+  // The aux step gathers from the target capture (3H), staged at this sub-forward's own base. Later steps
+  // chain from the previous step's output (H). The chain's kDecode base is NOT this step's row_offset_
+  // (the aux step wrote at R_ctx_main, this step's kDecode base shrinks to the request count), so a chain
+  // read carries forward the base the previous step wrote at. kContext always reads at base 0.
+  const size_t source_width = consumes_aux_hidden ? aux_width : hidden_size;
+  const size_t read_base = consumes_aux_hidden ? row_offset_ : (row_offset_ == 0 ? 0 : carried_dec_base_);
+  KLLM_CHECK_WITH_INFO(
+      read_base <= aux_storage_.shape[0],
+      fmt::format("EAGLE3 draft read base {} exceeds aux storage rows {}", read_base, aux_storage_.shape[0]));
+  // gather uses source rows only as the axis-0 bound; the remainder of the buffer is a safe upper bound and
+  // avoids tracking the (fat, step-0) source row count.
+  const size_t source_rows = aux_storage_.shape[0] - read_base;
+  Tensor gather_source = aux_storage_.GetView({source_rows, source_width}, read_base * source_width);
   Tensor gathered_hidden = gathered_storage_.GetView({token_num, aux_width});
   STATUS_CHECK_RETURN(gather_layer_->Forward(&gather_source, &nextn_hidden_idx, &gathered_hidden));
 
-  // Gather is queued before these aliases overwrite their source allocations on the same primary stream.
-  Tensor normed_embed_buffer = aux_storage_.GetView({token_num, hidden_size});
+  // Scratch and the next chain output live at this sub-forward's own row base. Gather is queued before these
+  // aliases overwrite their source allocations on the same primary stream.
+  KLLM_CHECK_WITH_INFO(row_offset_ + token_num <= aux_storage_.shape[0],
+                       fmt::format("EAGLE3 draft normed-embed write range exceeds aux storage: base={}, tokens={}, "
+                                   "rows={}",
+                                   row_offset_, token_num, aux_storage_.shape[0]));
+  Tensor normed_embed_buffer = aux_storage_.GetView({token_num, hidden_size}, row_offset_ * hidden_size);
   Tensor attention_input_buffer = gathered_storage_.GetView({token_num, 2 * hidden_size});
   STATUS_CHECK_RETURN(layer_->Forward(residual_buffer, gathered_hidden, normed_embed_buffer, attention_input_buffer,
                                       consumes_aux_hidden, is_multi_token_forward, forwarding_context));
-  has_unconsumed_aux_hidden_ = false;
 
-  chain_hidden_token_num_ = residual_buffer[0].shape[0];
-  // Contiguous [T, H] prefix, not the first H of every 3H aux row — that stride would be wrong.
-  Tensor next_chain_hidden = aux_storage_.GetView({chain_hidden_token_num_, hidden_size});
-  // The normed embedding is dead after concat, so its contiguous aux-storage prefix becomes the next-step chain.
-  MemcpyAsync(next_chain_hidden.GetPtr<void>(), residual_buffer[0].GetPtr<void>(), residual_buffer[0].GetTotalBytes(),
-              MEMCPY_DEVICE_TO_DEVICE, forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+  const size_t chain_rows = residual_buffer[0].shape[0];
+  KLLM_CHECK_WITH_INFO(row_offset_ + chain_rows <= aux_storage_.shape[0],
+                       fmt::format("EAGLE3 draft chain write range exceeds aux storage: base={}, chain_rows={}, "
+                                   "rows={}",
+                                   row_offset_, chain_rows, aux_storage_.shape[0]));
+  // Contiguous [T, H] prefix, not the first H of every 3H aux row -- that stride would be wrong.
+  Tensor next_chain_hidden = aux_storage_.GetView({chain_rows, hidden_size}, row_offset_ * hidden_size);
+  // The normed embedding is dead after concat, so its contiguous aux-storage prefix becomes the next-step
+  // chain. CopyLayer launches a copy kernel on KUNLUN so the copy is ordered after both the draft layer's
+  // norm/add kernel and the gather above in the same in-stream kernel FIFO.
+  STATUS_CHECK_RETURN(copy_layer_->Forward(&residual_buffer[0], &next_chain_hidden));
+  // Remember where this stage wrote its chain so the next step's same-lane read hits it. kContext always
+  // writes at base 0 (row_offset_ == 0), so only the kDecode lane needs carrying forward.
+  if (row_offset_ != 0) {
+    carried_dec_base_ = row_offset_;
+  }
   return Status();
 }
 

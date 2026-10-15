@@ -224,6 +224,9 @@ void MtpDecoder::PrepareForMainForward(ForwardingContext& fwd_ctx) {
   // Inject the gather index builder into ModelInput.
   if (gather_idx_builder_) {
     fwd_ctx.GetModelInput()->SetExternalGatherIdxBuilder(gather_idx_builder_.get());
+    // Drop positions from the previous scheduling step. The builder now updates its map in place per stage
+    // (no swap), so a fresh main forward must start from an empty map to avoid stale per-request positions.
+    gather_idx_builder_->Clear();
   }
 }
 

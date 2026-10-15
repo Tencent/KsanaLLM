@@ -108,6 +108,10 @@ Status Eagle3Decoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferRe
     STATUS_CHECK_RETURN(model_builder->BuildModelInput(schedule_output, model_input, RunMode::kNextN));
 
     auto model_output = std::make_shared<NewModelOutput>();
+    // Draft step 0 consumes the target's freshly captured aux hidden (fc over 3H); later steps chain from the
+    // previous step's own output (H). Set it here, before Forward, so both the kContext and kDecode sub-forwards
+    // of this step agree -- on KUNLUN a per-sub-forward flip would leave the two halves disagreeing mid-step.
+    model_delegate_->SetDraftConsumesAux(draft_step == 0);
     STATUS_CHECK_RETURN(model_executor->Forward(model_input, hidden_unit, model_output));
 
     auto sampling_output = std::make_shared<SamplingOutput>();
@@ -139,6 +143,9 @@ void Eagle3Decoder::PrepareForMainForward(ForwardingContext& forwarding_context)
         forwarding_context.GetCurrentRank());
   }
   forwarding_context.GetModelInput()->SetExternalGatherIdxBuilder(gather_index_builder_.get());
+  // Drop positions recorded during the previous scheduling step. On KUNLUN each stage updates the map in place
+  // (no swap), so without a reset a request absent from this step could keep a stale position.
+  gather_index_builder_->Clear();
 }
 
 void Eagle3Decoder::Shutdown() {

@@ -68,13 +68,29 @@ Status PagedMlaAttentionLayer::ForwardT(const PagedMlaAttentionInputs& inputs, T
   (void)num_splits;
   (void)rotary_embedding_mask;
 
-  // In decode phase, each sequence produces q_seq_len tokens (typically 1).
-  // total_tokens = batch_size * q_seq_len.
-  // NOTE: seq_len_host.shape[0] is max_batch_size (pre-allocated), NOT actual batch_size.
-  // Use k_pe_tensor.shape[0] as total_tokens; for decode q_seq_len=1 so batch_size=total_tokens.
+  // In decode phase each sequence carries q_seq_len query tokens: total_tokens = batch_size * q_seq_len.
+  // Plain decode has q_seq_len == 1, but in MTP / EAGLE3 target verification a single sequence carries
+  // multiple query tokens (draft_len + 1), so q_seq_len > 1 and total_tokens > batch_size.
+  //
+  // batch_size here MUST be the real decode *sequence* count, NOT the token count. The kernel walks
+  //   block_table + real_batch_id * max_num_blocks_per_seq   for real_batch_id in [0, batch_size)
+  // and the host fills layers_block_table with exactly dp_single_token_request_num rows per layer
+  // (PrepareMixedDecodeBlockTable and the pure-decode branch both stride by that request count). The old
+  // q_seq_len==1 assumption set batch_size = total_tokens, so on an MTP verify (e.g. 1 seq x 4 tokens) the
+  // kernel indexed 4 phantom rows past the single filled row and read adjacent activation memory as block
+  // ids — the source of "flash_attention_infer_decoder kernel error! block_id must be non-negtive".
+  //
+  // forward_shape.shape[9] = dp_single_token_request_num is that request count (the SAME quantity the host
+  // fill strides by), so the layer's block-table index stride and the fill stride always agree.
+  // NOTE: seq_len_host.shape[0] is max_batch_size (pre-allocated), NOT the actual batch_size.
   const size_t total_tokens = k_pe_tensor.shape[0];
-  const size_t q_seq_len = 1;  // decode path: always 1 token per sequence
-  const size_t batch_size = total_tokens / q_seq_len;
+  const size_t batch_size = static_cast<size_t>(forward_shape.shape[9]);
+  KLLM_CHECK_WITH_INFO(batch_size > 0,
+                       "PagedMlaAttentionLayer: shape[9] (dp_single_token_request_num) must be > 0.");
+  KLLM_CHECK_WITH_INFO(total_tokens % batch_size == 0,
+                       fmt::format("PagedMlaAttentionLayer: total_tokens {} not divisible by batch_size {}.",
+                                   total_tokens, batch_size));
+  const size_t q_seq_len = total_tokens / batch_size;
 
   xdnn::Context* xctx = static_cast<xdnn::Context*>(
       context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));

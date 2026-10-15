@@ -839,7 +839,7 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     }
   }
 
-  forwarding_context.UpdateAfterForward(forward_reqs);
+  forwarding_context.UpdateAfterForward(forward_reqs, run_mode);
   if (run_mode != RunMode::kDSpark) {
     PROFILE_EVENT_SCOPE(CommonModel_Cast_, fmt::format("CommonModel_Cast"), forwarding_context.GetCurrentRank());
     std::vector<Tensor> logits_buffer{forwarding_context.GetModelOutput()->logits_tensor};

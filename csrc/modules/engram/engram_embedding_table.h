@@ -30,8 +30,10 @@ struct EngramTableConfig {
   // fp8 scale granularity along the embedding dim.
   int block_size = kDefaultBlockSize;
 
-  // Worker threads used for the host-side gather.
-  int gather_thread_num = 4;
+  // Worker pool for the host-side gather. Borrowed, not owned: the module hands in one pool
+  // shared by every layer, because the layers are gathered back to back, never concurrently.
+  // Null gathers serially on the caller's thread.
+  ThreadPool* gather_threads = nullptr;
 };
 
 // One engram layer's n-gram hash table, sharded over its rows.
@@ -40,8 +42,6 @@ struct EngramTableConfig {
 // as zeros, so the partial results can simply be summed with an all-reduce.
 class EngramEmbeddingTable {
  public:
-  ~EngramEmbeddingTable();
-
   // `weight` is [rows_total, head_dim], either fp8 e4m3 with a `scale` of [rows_total, head_dim / block_size]
   // fp8 e8m0, or fp16 with no scale (pass an empty `scale`; the checkpoint's Engram tables are fp16). Both live
   // on the host and are unsharded. The host buffers must outlive this object in host mode, since only a view of
@@ -100,7 +100,8 @@ class EngramEmbeddingTable {
   // Reusable staging for the local row numbers, device mode only.
   Tensor indices_dev_;
 
-  std::unique_ptr<ThreadPool> gather_threads_;
+  // Borrowed from EngramTableConfig.
+  ThreadPool* gather_threads_ = nullptr;
   std::shared_ptr<Context> context_;
 };
 

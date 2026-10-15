@@ -30,12 +30,6 @@ int32_t EngramHashMap::Compress(int32_t token_id) const {
   return meta_.token_map[static_cast<size_t>(token_id)];
 }
 
-void EngramHashMap::Compress(const int32_t* token_ids, size_t count, int32_t* out) const {
-  for (size_t i = 0; i < count; ++i) {
-    out[i] = Compress(token_ids[i]);
-  }
-}
-
 Status EngramHashMap::ComputeHashIds(const std::vector<EngramHashRequest>& requests, std::vector<int64_t>& out) const {
   size_t total_tokens = 0;
   for (const auto& req : requests) {

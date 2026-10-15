@@ -1,0 +1,77 @@
+skill_version: "0.4.1"
+status: pending_verification
+complexity: XL
+work_type: bugfix
+subdomain: scheduler
+cross_subdomains: [distributed]
+
+source:
+  type: conversation
+  id: "1070131059138803232"
+  url: "https://tapd.woa.com/tapd_fe/70131059/story/detail/1070131059138803232"
+  workspace_id: "70131059"
+  fetch_status: n/a
+  upload_status: ok
+
+tapd_sync:
+  last_synced: "2026-10-08T17:26:16+08:00"
+  action: update
+  entry_type: stories
+  entry_id: "1070131059138803232"
+  workspace_id: "70131059"
+  fields: [description]
+  artifact: clarification-goal+plan-A-B
+  skipped: null
+
+execution_env:
+  coding:
+    agent: "cursor"
+    last_active: "2026-10-14T20:14:00+08:00"
+  container:
+    agent: ""
+    last_run: null
+
+models:
+  review: opus
+
+handoff:
+  pending: true
+  manifest: 2-handoff-manifest.json
+  produced_at: "2026-10-08T17:56:00+08:00"
+  # 基线 commit；改动尚在工作区，提交推送后需回填为新 commit（manifest 同步）
+  produced_by_commit: "5365511839716eee2d4371f63b7be397c5e14818"
+  consumed_at: null
+  consumed_by_commit: null
+
+verify_attempts: 0
+max_retries: 3
+
+artifacts:
+  clarification:     {produced_at: "2026-10-08T17:35:00+08:00", stale: false, revision: 2, produced_by_env: coding}
+  context-snapshot:  {produced_at: "2026-10-08T17:40:00+08:00", stale: false, revision: 3, produced_by_env: coding, updated_by_stages: [clarify, design, design]}
+  change-plan:       {produced_at: "2026-10-08T17:40:00+08:00", stale: false, revision: 2, produced_by_env: coding}
+  coding-snapshot:   {produced_at: "2026-10-08T18:15:00+08:00", stale: false, revision: 1, produced_by_env: coding}
+  verify-report:
+    compile:     {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: blocked_no_cuda}
+    unit:        {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: not_run}
+    integration: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: not_run}
+  reviews: []
+
+knowledge_base_feedback:
+  status: not_started
+  proposal_count: 0
+  applied_at: null
+
+status_history:
+  - {status: draft, at: "2026-10-08T17:10:00+08:00", by: /ai-clarify, env: coding, reason: "oral: pd_v2 Prefill 本地 KV block 在 barrier 完成前被 HandleStopRequest 释放，慢传输下 Decode 乱码；work_type=bugfix，scheduler+distributed，范围仅 Prefill block 延迟释放"}
+  - {status: designing, at: "2026-10-08T17:30:00+08:00", by: /ai-design, env: coding, reason: "change-plan: InferRequest kv_send_inflight + EDS EventPdV2KvSendDone 延迟 ReleaseStoppedRequest；PdV2PrefillCompletion 独立 kv_settle 表（entry 本地+PP 节点齐）经 on_kv_settled_fn 回调；本地无 CUDA 不能编译"}
+  - {status: draft, at: "2026-10-08T17:35:00+08:00", by: /ai-clarify --redo, env: coding, reason: "design 发现影响面 7 模块（≥6），用户确认升档 L→XL；§B 目标与范围不变，r1 归档至 revisions/；change-plan 标 stale，待 /ai-design --redo（方案用户已认可）"}
+  - {status: designing, at: "2026-10-08T17:40:00+08:00", by: /ai-design --redo, env: coding, reason: "change-plan r2（XL）：方案沿用 r1；修正非 bucketed 置位点（:1395-1405，LaunchScheduleOutput 前）；增 4 步施工检查点；r1 归档 revisions/；下游无产物，无需标 stale"}
+  - {status: pending_verification, at: "2026-10-08T17:56:00+08:00", by: /ai-go, env: coding, reason: "§B 11/11 完成 + go 补充 backend prefilling 队列 recompute 候选排除 kv_send_inflight（用户已确认保留）；13 文件，+14 单测；本地无编译条件未验证；改动未提交，handoff commit 待回填"}
+  - {status: pending_verification, at: "2026-10-08T18:15:00+08:00", by: /ai-go, env: coding, reason: "用户要求 EDS/InferRequest 不出现 pd_v2：改为通用 release hold（InferRequest::release_hold*、EventReleaseHoldCleared、SetReleaseHoldPredicate/ClearReleaseHold），pd_v2 判定由 engine 注入 predicate；plan §B 顶部记命名修订；仍未验证"}
+  - {status: pending_verification, at: "2026-10-14T20:14:00+08:00", by: cursor, env: coding, reason: "合并门禁：darwin 编码机缺少 nvcc，CMake 配置失败；compile 未完成，unit/integration 均未运行。merge 前必须在 CUDA 容器完成编译，并运行 event_driven_schedule_processor_test、pd_v2_prefill_completion_test、pd_v2_prefill_endpoint_test；不得按已验证合入"}
+
+skipped_phases: []
+paused_from: null
+blocked_reason: "verification blocked on coding host: darwin has no CUDA nvcc; CUDA container compile and required unit targets have not run"
+blocked_at: "2026-10-14T19:59:02+08:00"

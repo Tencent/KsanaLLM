@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "layers/concat_layer.h"
+#include "layers/copy_layer.h"
 #include "models/base/layer_creation_context.h"
 #include "models/eagle3/eagle3_decoder_layer.h"
 #include "modules/attention/multihead_attention.h"
@@ -62,6 +63,8 @@ class Eagle3LlamaDecoderLayer : public Eagle3DecoderLayer {
   std::shared_ptr<Layernorm> input_layernorm_;
   std::shared_ptr<Layernorm> hidden_norm_;
   std::shared_ptr<BaseLayer> concat_layer_;
+  // Kernel-based device copy on KUNLUN (DMA MemcpyAsync is unordered against kernels); plain MemcpyAsync elsewhere.
+  std::shared_ptr<CopyLayer> copy_layer_;
   std::shared_ptr<MultiHeadAttention> mha_;
   std::shared_ptr<TwoLayeredFFN> mlp_;
   // All-reduce + residual add (+ norm) after attention and after the MLP respectively.

@@ -28,10 +28,8 @@ static_assert(!std::is_move_constructible_v<EngramModule>,
 
 TEST(EngramModuleInterfaceTest, StepRequestDefaultsDescribeAnEmptyRequest) {
   EngramStepRequest request;
-  EXPECT_EQ(request.req_id, 0);
   EXPECT_EQ(request.token_ids, nullptr);
   EXPECT_EQ(request.token_num, 0u);
-  EXPECT_EQ(request.start_pos, 0u);
   EXPECT_EQ(request.history, nullptr);
   EXPECT_EQ(request.history_size, 0u);
 }

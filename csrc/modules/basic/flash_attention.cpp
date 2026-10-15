@@ -171,15 +171,20 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
   params.atb_attention_attr = &model_input->atb_attention_attr;
   STATUS_CHECK_RETURN(typed_flash_layer->Forward(params, &hidden_buffer_tensors_1[0]));
 #elif defined(ENABLE_KUNLUN)
+  KLLM_LOG_DEBUG << "FlashAttention::Forward (XPU)";
   // inference on Kunlun XPU — same tensor protocol as Ascend/ATB + QK Norm weights
   auto* typed_flash_layer = static_cast<FlashAttentionLayer*>(flash_attention_layer_.get());
   const auto& fs = forward_context.forward_shape;
   FlashAttentionLayer::KunlunForwardParams params;
   params.qkv = &hidden_buffer_tensors_0[0];
   params.rotary_embedding_pos = &model_input->flash_meta->rotary_embedding_pos;
-  params.layers_slot_mapping = &model_input->layers_slot_mapping;
-  params.k_cache_blocks_base = &model_input->k_cache_blocks_base;
-  params.v_cache_blocks_base = &model_input->v_cache_blocks_base;
+  // EAGLE3 draft: route to the draft pool ATB tensors (page-id slot values + draft k/v base);
+  params.layers_slot_mapping =
+      use_draft_kv_pool_ ? &model_input->draft_layers_slot_mapping : &model_input->layers_slot_mapping;
+  params.k_cache_blocks_base =
+      use_draft_kv_pool_ ? &model_input->draft_k_cache_blocks_base : &model_input->k_cache_blocks_base;
+  params.v_cache_blocks_base =
+      use_draft_kv_pool_ ? &model_input->draft_v_cache_blocks_base : &model_input->v_cache_blocks_base;
   params.seq_len_host = &model_input->seq_len_host;
   // Kunlun uses the CUDA-style 13-D forward_shape layout (see forwarding_context.cpp), NOT the ACL
   // 3-D layout: shape[0] is the GLOBAL multi_token_request_num while the flash layer needs the
@@ -196,6 +201,17 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
   params.key_layernorm_weight = &key_layernorm_weight;
   params.qlod = &model_input->dp_prefill_q_offset_int32_host_tensor;
   params.qlod_device = &model_input->dp_prefill_q_offset_int32_tensor;
+  // EAGLE3 draft extend (draft_step=0): the draft processes (n_accepted+1) new tokens per request
+  // over a draft KV cache that already holds history. Feed the FULL kv-length cumsum (kvlod) and the
+  // draft block table so the flash kernel reads the cached prefix from the draft pool
+  // (prefix_len = kvlod-qlod). Gate on the draft pool: normal target prefill leaves these null, so
+  // the layer keeps kvlod==qlod and block_table unused (unchanged behaviour). qlod already accumulates
+  // the new-token count; kvlod (dp_input_offset) accumulates the full kv_cached+new length.
+  if (use_draft_kv_pool_) {
+    params.kvlod = &model_input->dp_input_offset_int32_host_tensor;
+    params.kvlod_device = &model_input->dp_input_offset_int32_tensor;
+    params.block_table = &model_input->draft_layers_block_table;
+  }
   params.use_cache = forward_context.flag_tensor.GetPtr<bool>()[0];
   STATUS_CHECK_RETURN(typed_flash_layer->Forward(params, &hidden_buffer_tensors_1[0]));
 #endif

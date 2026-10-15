@@ -375,9 +375,13 @@ TEST_F(SamplerTest, LogprobsSamplerTest) {
   EXPECT_NEAR(-8.574042f, (*sample_req.logprobs.get())[0][1].second, 1e-6);
 #endif
 
+  // logprobs off: no placeholder entries are appended at all (the report path
+  // gates on logprobs_num, so nothing consumes them).
   sampling_config_.logprobs_num = 0;
+  sample_req.logprobs->clear();
+  sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream());
+  EXPECT_TRUE(sample_req.logprobs->empty());
 }
-
 
 TEST_F(SamplerTest, InputLogprobsSamplerTest) {
 #ifdef ENABLE_TOPS
@@ -438,6 +442,125 @@ TEST_F(SamplerTest, InputLogprobsSamplerTest) {
 #endif
 }
 
+// 混合批次：req1 走 input_top_logprobs 路径，req2 只开 output logprobs（无 request_target，
+// input_top_logprobs_num 保持 0）。input-logprobs 回写循环必须跳过 req2，不得 clear 掉
+// SamplingAndCalcLogprobs 刚写入的 output logprobs 条目。
+TEST_F(SamplerTest, MixedInputTopLogprobsKeepsOutputLogprobs) {
+#ifdef ENABLE_CUDA
+  // req1: input_top_logprobs path（形状同 InputLogprobsSamplerTest）。
+  SamplingRequest input_top_req = GetSamlingRequest();
+  input_top_req.sampling_config->temperature = 0.8f;
+  input_top_req.sampling_config->logprobs_num = 0;
+  std::unordered_map<std::string, ksana_llm::TargetDescribe> request_target;
+  ksana_llm::TargetDescribe target_describe;
+  target_describe.slice_pos.push_back({0, 2});
+  target_describe.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  target_describe.input_top_logprobs_num = 2;
+  request_target["logits"] = target_describe;
+  input_top_req.request_target =
+      std::make_shared<const std::unordered_map<std::string, TargetDescribe>>(request_target);
+  input_top_req.logits_custom_length = 3;
+  input_top_req.sampling_token_num = input_top_req.logits_custom_length;
+  input_top_req.own_logits_row_num = input_top_req.logits_custom_length;
+  std::unordered_map<std::string, PythonTensor> response_map;
+  input_top_req.response = &response_map;
+
+  // req2: 仅 output logprobs，无 target（response 保持 nullptr，走默认请求路径）。
+  SamplingRequest output_logprobs_req = GetSamlingRequest();
+  SamplingConfig output_cfg = sampling_config_;
+  output_cfg.logprobs_num = 2;
+  output_logprobs_req.sampling_config = &output_cfg;
+  output_logprobs_req.logits_offset = 3;  // 独占 logits 行（行 0-2 归 req1）
+  output_logprobs_req.sampling_token_num = 1;
+
+  // 全量初始化 4 行 logits（行 0 头部复用 InputLogprobsSamplerTest 的取值），尾部清零保证确定性。
+  std::vector<float> logits_buf_cpu(static_cast<size_t>(vocab_size_) * max_batch_size_, 0.0f);
+  const std::vector<float> head = {0.0f, 1.0f, 2.0f, 1.5f, 0.7f, 1.8f};
+  for (size_t k = 0; k < head.size(); ++k) {
+    logits_buf_cpu[k] = head[k];
+  }
+  SetLogitsBuf(logits_buf_cpu);
+
+  std::vector<SamplingRequest> sample_reqs = {input_top_req, output_logprobs_req};
+  sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream());
+
+  // req1：input logprobs 照常回填。
+  EXPECT_EQ(input_top_req.logits_custom_length, input_top_req.logprobs->size());
+  EXPECT_EQ(target_describe.input_top_logprobs_num, (*input_top_req.logprobs)[0].size());
+
+  // req2：output logprobs 条目存活（旧实现会对无 input_top 的请求无条件 clear，此处为 0 条即回归）。
+  ASSERT_EQ(1u, output_logprobs_req.logprobs->size());
+  EXPECT_EQ(kMinLogprobsNum, (*output_logprobs_req.logprobs)[0].size());
+#endif
+}
+
+// 回归：input-top 回写循环的行号必须取 logits_offset。仅开 output logprobs 的请求同样占用
+// device logits 行；若行号按「已回填的 input-top 请求」累加，排在其后的 input-top 请求会读到
+// 别人的行（旧行为：静默拿到 req2 行的 top-k）。
+TEST_F(SamplerTest, InputTopLogprobsRowBaseSkipsOutputLogprobsRequests) {
+#ifdef ENABLE_CUDA
+  // req1: input-top，占行 0。
+  SamplingRequest req1 = GetSamlingRequest();
+  req1.sampling_config->temperature = 1.0f;
+  req1.sampling_config->logprobs_num = 0;
+  std::unordered_map<std::string, ksana_llm::TargetDescribe> target1;
+  ksana_llm::TargetDescribe describe1;
+  describe1.slice_pos.push_back({0, 1});
+  describe1.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  describe1.input_top_logprobs_num = 2;
+  target1["logits"] = describe1;
+  req1.request_target = std::make_shared<const std::unordered_map<std::string, TargetDescribe>>(target1);
+  req1.logits_custom_length = 1;
+  req1.sampling_token_num = 1;
+  req1.own_logits_row_num = 1;
+  std::unordered_map<std::string, PythonTensor> response1;
+  req1.response = &response1;
+
+  // req2: 仅 output logprobs，占行 1（回写循环跳过它，但行号必须越过它）。
+  SamplingRequest req2 = GetSamlingRequest();
+  SamplingConfig cfg2 = sampling_config_;
+  cfg2.temperature = 1.0f;
+  cfg2.logprobs_num = 2;
+  req2.sampling_config = &cfg2;
+  req2.logits_offset = 1;
+  req2.sampling_token_num = 1;
+
+  // req3: input-top，占行 2。
+  SamplingRequest req3 = GetSamlingRequest();
+  req3.sampling_config->temperature = 1.0f;
+  req3.sampling_config->logprobs_num = 0;
+  std::unordered_map<std::string, ksana_llm::TargetDescribe> target3;
+  ksana_llm::TargetDescribe describe3;
+  describe3.slice_pos.push_back({0, 1});
+  describe3.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  describe3.input_top_logprobs_num = 2;
+  target3["logits"] = describe3;
+  req3.request_target = std::make_shared<const std::unordered_map<std::string, TargetDescribe>>(target3);
+  req3.logits_custom_length = 1;
+  req3.sampling_token_num = 1;
+  req3.own_logits_row_num = 1;
+  req3.logits_offset = 2;
+  std::unordered_map<std::string, PythonTensor> response3;
+  req3.response = &response3;
+
+  // 每行峰值 token 唯一（行 0→4，行 1→3，行 2→5）：top-1 的 token id 即可判断读的是哪一行。
+  std::vector<float> logits_buf_cpu(static_cast<size_t>(vocab_size_) * max_batch_size_, 0.0f);
+  logits_buf_cpu[0 * vocab_size_ + 4] = 10.0f;
+  logits_buf_cpu[1 * vocab_size_ + 3] = 10.0f;
+  logits_buf_cpu[2 * vocab_size_ + 5] = 10.0f;
+  SetLogitsBuf(logits_buf_cpu);
+
+  std::vector<SamplingRequest> sample_reqs = {req1, req2, req3};
+  sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream());
+
+  ASSERT_EQ(1u, req1.logprobs->size());
+  EXPECT_EQ(4, (*req1.logprobs)[0][0].first);
+  // 累加行号的旧行为在此会读到行 1（top-1 = 3）。
+  ASSERT_EQ(1u, req3.logprobs->size());
+  EXPECT_EQ(5, (*req3.logprobs)[0][0].first);
+#endif
+}
+
 // KUNLUN/CUDA: exercise the real (non-empty) probability gather in CopyProbsOutput.
 // A GATHER_TOKEN_ID request with input_top_logprobs_num=0 and logprobs_num=0 skips the
 // CUDA-only input-logprobs path (throws at sampler.cpp:806 on KUNLUN) and the GATHER_ALL
@@ -487,8 +610,7 @@ TEST_F(SamplerTest, GatherTokenIdProbsTest) {
   for (int k = 0; k < vocab_size_; ++k) {
     denom += std::exp(static_cast<double>(logits_buf_cpu[k]));
   }
-  const float expected_prob =
-      static_cast<float>(std::exp(static_cast<double>(logits_buf_cpu[gathered_token])) / denom);
+  const float expected_prob = static_cast<float>(std::exp(static_cast<double>(logits_buf_cpu[gathered_token])) / denom);
 
   auto it = sample_req.response->find("logits");
   ASSERT_TRUE(it != sample_req.response->end())

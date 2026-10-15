@@ -120,7 +120,6 @@ class EngramEmbeddingTableTest : public ::testing::Test {
     config.tensor_parallel_size = tp;
     config.embed_on_device = on_device;
     config.block_size = kTestBlockSize;
-    config.gather_thread_num = 4;
     return config;
   }
 
@@ -243,10 +242,12 @@ TEST_F(EngramEmbeddingTableTest, OutOfShardRowsGatherAsZeros) {
 }
 
 TEST_F(EngramEmbeddingTableTest, ThreadedGatherMatchesSingleThreaded) {
+  ThreadPool pool(4);
+  pool.Start();
+
   EngramTableConfig multi = MakeConfig(0, 1, false);
-  multi.gather_thread_num = 4;
+  multi.gather_threads = &pool;
   EngramTableConfig single = MakeConfig(0, 1, false);
-  single.gather_thread_num = 1;
 
   EngramEmbeddingTable threaded;
   EngramEmbeddingTable serial;
@@ -266,6 +267,8 @@ TEST_F(EngramEmbeddingTableTest, ThreadedGatherMatchesSingleThreaded) {
   ASSERT_TRUE(threaded.GatherWeight(local.data(), count, from_threads.data()).OK());
   ASSERT_TRUE(serial.GatherWeight(local.data(), count, from_single.data()).OK());
   EXPECT_EQ(from_threads, from_single);
+
+  pool.Stop();
 }
 
 #if defined(ENABLE_CUDA)

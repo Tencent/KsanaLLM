@@ -151,7 +151,7 @@ ForwardRequest *ExecutorInferRequest::GetForwardRequest(size_t attn_dp_group_id_
     forward_request_ = std::make_unique<ForwardRequest>();
 
     // Set pointer-based fields once (they don't change between steps).
-    forward_request_->response = &response;
+    forward_request_->response = request_target.empty() ? nullptr : &response;
     forward_request_->flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
     forward_request_->input_refit_embedding = &input_refit_embedding;
     forward_request_->mrotary_embedding_pos_offset = &mrotary_embedding_pos_offset;
@@ -355,7 +355,7 @@ SamplingRequest *ExecutorInferRequest::GetSamplingRequest(bool enable_main_layer
         std::shared_ptr<std::vector<int>>(std::shared_ptr<ExecutorInferRequest>{}, &input_tokens);
     sampling_request_->forwarding_tokens = &forwarding_tokens;
     sampling_request_->sampling_result_tokens = &sampling_result_tokens;
-    sampling_request_->response = &response;
+    sampling_request_->response = request_target.empty() ? nullptr : &response;
     sampling_request_->request_target =
         std::make_shared<const std::unordered_map<std::string, TargetDescribe>>(request_target);
     sampling_request_->logprobs = std::shared_ptr<std::vector<std::vector<std::pair<int, float>>>>(
@@ -386,7 +386,7 @@ SamplingRequest *ExecutorInferRequest::GetSamplingRequest(bool enable_main_layer
   } else {
     sampling_request_->logits_custom_length = logits_custom_length;
     sampling_request_->forwarding_tokens = &forwarding_tokens;
-    sampling_request_->response = &response;
+    sampling_request_->response = request_target.empty() ? nullptr : &response;
     sampling_request_->logits_offset = logits_offset;
     sampling_request_->sampling_token_num = sampling_token_num;
     sampling_request_->own_logits_row_num = own_logits_row_num;

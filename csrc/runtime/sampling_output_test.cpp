@@ -279,7 +279,7 @@ TEST(SamplingOutputParserTest, SerializeAndDeserializeAllFields) {
   src.sampling_result.emplace(int64_t{1}, gen);
 
   // sampling_reqs drive which target_responses/target_logprobs entries get serialized:
-  // response == nullptr is skipped; logprobs->empty() is skipped.
+  // response == nullptr or empty response map is skipped; logprobs->empty() is skipped.
   auto logprobs_ptr = std::make_shared<std::vector<std::vector<std::pair<int, float>>>>();
   logprobs_ptr->push_back({{1, -0.5f}});
   auto empty_logprobs = std::make_shared<std::vector<std::vector<std::pair<int, float>>>>();
@@ -290,6 +290,8 @@ TEST(SamplingOutputParserTest, SerializeAndDeserializeAllFields) {
   tensor.shape = {3};
   tensor.dtype = "int8";
   response_map.emplace("logits", tensor);
+
+  std::unordered_map<std::string, PythonTensor> empty_response_map;
 
   SamplingRequest req1;
   req1.req_id = 1;
@@ -302,6 +304,12 @@ TEST(SamplingOutputParserTest, SerializeAndDeserializeAllFields) {
   req2.logprobs = empty_logprobs;
   req2.response = nullptr;
   src.sampling_reqs.push_back(req2);
+
+  SamplingRequest req3;
+  req3.req_id = 3;
+  req3.logprobs = empty_logprobs;
+  req3.response = &empty_response_map;
+  src.sampling_reqs.push_back(req3);
 
   std::vector<std::vector<std::pair<int, float>>> logprobs = {{{1, -0.5f}, {2, -1.0f}}, {{3, -1.5f}}};
   src.target_logprobs.emplace(int64_t{1}, logprobs);

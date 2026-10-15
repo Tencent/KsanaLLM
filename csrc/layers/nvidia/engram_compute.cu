@@ -8,6 +8,8 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include "csrc/utils/nvidia/cuda_utils.h"
+
 namespace ksana_llm {
 namespace {
 
@@ -27,6 +29,9 @@ __global__ void EngramDequantKernel(const __nv_fp8_e4m3* __restrict__ data, cons
   if (index >= element_num) {
     return;
   }
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
   const float factor = exp2f(static_cast<float>(scale[index / block_size]) - 127.0f);
   out[index] = __float2bfloat16(static_cast<float>(data[index]) * factor);
 }
@@ -50,6 +55,12 @@ __global__ void EngramGateKernel(const __nv_bfloat16* __restrict__ hidden, const
   __nv_bfloat16* h_out = out + (static_cast<size_t>(token) * hc_mult + copy) * hidden_dim;
   const __nv_bfloat16* w_q = q_weight + copy * hidden_dim;
   const __nv_bfloat16* w_k = k_weight + copy * hidden_dim;
+
+  // input_ids below is the first global read, so the PDL wait sits between the register-only
+  // pointer setup above and all memory traffic below (including the image-token passthrough).
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
 
   if (input_ids != nullptr && input_ids[token] == image_token_id) {
     for (int i = lane; i < hidden_dim; i += warpSize) {
@@ -118,9 +129,10 @@ void LaunchEngramDequant(const void* fp8_data, const void* e8m0_scale, void* bf1
   }
   const int blocks = static_cast<int>((element_num + kDequantThreads - 1) / kDequantThreads);
   auto cuda_stream = static_cast<cudaStream_t>(stream);
-  EngramDequantKernel<<<blocks, kDequantThreads, 0, cuda_stream>>>(
-      static_cast<const __nv_fp8_e4m3*>(fp8_data), static_cast<const uint8_t*>(e8m0_scale),
-      static_cast<__nv_bfloat16*>(bf16_out), element_num, block_size);
+  constexpr auto kernel = EngramDequantKernel;
+  LAUNCH_KERNEL_WITH_PDL(kernel, blocks, kDequantThreads, 0, cuda_stream, static_cast<const __nv_fp8_e4m3*>(fp8_data),
+                         static_cast<const uint8_t*>(e8m0_scale), static_cast<__nv_bfloat16*>(bf16_out), element_num,
+                         block_size);
 }
 
 void LaunchEngramGate(const void* residual, const void* kv, const void* q_weight, const void* k_weight, void* out,
@@ -133,10 +145,11 @@ void LaunchEngramGate(const void* residual, const void* kv, const void* q_weight
   auto cuda_stream = static_cast<cudaStream_t>(stream);
   // One warp handles one (token, hc copy) pair, so a block of kGateThreads covers 8 pairs.
   const int blocks = (total_pairs * kWarpSize + kGateThreads - 1) / kGateThreads;
-  EngramGateKernel<<<blocks, kGateThreads, 0, cuda_stream>>>(
-      static_cast<const __nv_bfloat16*>(residual), static_cast<const __nv_bfloat16*>(kv),
-      static_cast<const __nv_bfloat16*>(q_weight), static_cast<const __nv_bfloat16*>(k_weight),
-      static_cast<__nv_bfloat16*>(out), total_pairs, hc_mult, hidden_dim, eps, input_ids, image_token_id);
+  constexpr auto kernel = EngramGateKernel;
+  LAUNCH_KERNEL_WITH_PDL(kernel, blocks, kGateThreads, 0, cuda_stream, static_cast<const __nv_bfloat16*>(residual),
+                         static_cast<const __nv_bfloat16*>(kv), static_cast<const __nv_bfloat16*>(q_weight),
+                         static_cast<const __nv_bfloat16*>(k_weight), static_cast<__nv_bfloat16*>(out), total_pairs,
+                         hc_mult, hidden_dim, eps, input_ids, image_token_id);
 }
 
 }  // namespace ksana_llm

@@ -18,10 +18,12 @@
 #include <algorithm>
 #include <any>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 #include "device/common_device.h"
@@ -35,6 +37,8 @@
 #include "layers/add_norm_layer.h"
 #include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/cast_layer.h"
+#include "layers/concat_layer.h"
+#include "layers/copy_layer.h"
 #include "layers/emb_lookup_layer.h"
 #include "layers/gather_first_dim_layer.h"
 #include "layers/kunlun/host_fp_helpers.h"
@@ -151,6 +155,16 @@ class TestableSplitLayer : public SplitLayer {
   }
 };
 
+class TestableConcatLayer : public ConcatLayer {
+ public:
+  void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype, size_t dim) {
+    context_ = ctx;
+    rank_ = 0;
+    inter_data_type_ = dtype;
+    concat_dim = dim;
+  }
+};
+
 class TestableAssembleTokensHiddenLayer : public AssembleTokensHiddenLayer {
  public:
   void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype) {
@@ -234,6 +248,18 @@ class KunlunMoeLayerUnderTest : public KunlunMoeLayer {
     ep_rank_ = ep_rank;
     expert_num_total_ = expert_num_per_node_ * ep_size_;
     enable_moe_int8_ = enable_moe_int8;
+  }
+};
+
+// Testable CopyLayer: the layer holds no config beyond context_, so SetupForTest only
+// binds the device context. Forward() reads its dispatch dtype from the SOURCE tensor
+// (not inter_data_type_), so inter_data_type_ is set only to satisfy BaseLayer.
+class TestableCopyLayer : public CopyLayer {
+ public:
+  void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype) {
+    context_ = ctx;
+    rank_ = 0;
+    inter_data_type_ = dtype;
   }
 };
 
@@ -1007,6 +1033,99 @@ TEST_F(KunlunLayerTest, SplitLayerTest) {
       max_diff = std::max(max_diff, std::fabs(h_out1[i * part1_cols + j] - h_in[i * total_cols + part0_cols + j]));
   }
   KLLM_LOG_INFO << "SplitLayer: M=" << M << " cols=[" << part0_cols << "," << part1_cols << "] max_diff=" << max_diff;
+  EXPECT_LT(max_diff, 1e-6);
+}
+
+// ── ConcatLayer test (concat along last dim) ─────────────────────────────────
+// Inverse of SplitLayer: two [M, Cx] tensors → [M, Ca+Cb]. ForwardT overwrites
+// output->shape/dtype from a, widening concat_dim by b's extent, then XpuConcat
+// copies a's columns first and b's columns after.
+TEST_F(KunlunLayerTest, ConcatLayerDim1Test) {
+  constexpr int64_t M = 4;
+  constexpr int64_t Ca = 16;
+  constexpr int64_t Cb = 24;
+  constexpr int64_t Cout = Ca + Cb;
+
+  std::mt19937 rng(77);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  std::vector<float> h_a(M * Ca), h_b(M * Cb);
+  for (auto& v : h_a) v = dist(rng);
+  for (auto& v : h_b) v = dist(rng);
+
+  Tensor a_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {M, Ca});
+  Tensor b_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {M, Cb});
+  Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {M, Cout});
+
+  MemcpyAsync(a_tensor.GetPtr<void>(), h_a.data(), h_a.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  MemcpyAsync(b_tensor.GetPtr<void>(), h_b.data(), h_b.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  TestableConcatLayer layer;
+  layer.SetupForTest(context_, TYPE_FP32, /*dim=*/1);
+  ASSERT_TRUE(layer.Forward(&a_tensor, &b_tensor, &out_tensor).OK());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  // ForwardT must have widened the concat dim and kept the rest.
+  ASSERT_EQ(out_tensor.shape.size(), 2u);
+  EXPECT_EQ(out_tensor.shape[0], static_cast<size_t>(M));
+  EXPECT_EQ(out_tensor.shape[1], static_cast<size_t>(Cout));
+
+  std::vector<float> h_out(M * Cout);
+  Memcpy(h_out.data(), out_tensor.GetPtr<void>(), h_out.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+
+  float max_diff = 0.0f;
+  for (int64_t i = 0; i < M; ++i) {
+    for (int64_t j = 0; j < Ca; ++j) max_diff = std::max(max_diff, std::fabs(h_out[i * Cout + j] - h_a[i * Ca + j]));
+    for (int64_t j = 0; j < Cb; ++j)
+      max_diff = std::max(max_diff, std::fabs(h_out[i * Cout + Ca + j] - h_b[i * Cb + j]));
+  }
+  KLLM_LOG_INFO << "ConcatLayer dim=1: M=" << M << " cols=[" << Ca << "," << Cb << "] max_diff=" << max_diff;
+  EXPECT_LT(max_diff, 1e-6);
+}
+
+// Concat along the first dim: stack rows [Ma, N] + [Mb, N] → [Ma+Mb, N].
+TEST_F(KunlunLayerTest, ConcatLayerDim0Test) {
+  constexpr int64_t Ma = 3;
+  constexpr int64_t Mb = 5;
+  constexpr int64_t N = 32;
+  constexpr int64_t Mout = Ma + Mb;
+
+  std::mt19937 rng(78);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  std::vector<float> h_a(Ma * N), h_b(Mb * N);
+  for (auto& v : h_a) v = dist(rng);
+  for (auto& v : h_b) v = dist(rng);
+
+  Tensor a_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {Ma, N});
+  Tensor b_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {Mb, N});
+  Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {Mout, N});
+
+  MemcpyAsync(a_tensor.GetPtr<void>(), h_a.data(), h_a.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  MemcpyAsync(b_tensor.GetPtr<void>(), h_b.data(), h_b.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  TestableConcatLayer layer;
+  layer.SetupForTest(context_, TYPE_FP32, /*dim=*/0);
+  ASSERT_TRUE(layer.Forward(&a_tensor, &b_tensor, &out_tensor).OK());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  ASSERT_EQ(out_tensor.shape.size(), 2u);
+  EXPECT_EQ(out_tensor.shape[0], static_cast<size_t>(Mout));
+  EXPECT_EQ(out_tensor.shape[1], static_cast<size_t>(N));
+
+  std::vector<float> h_out(Mout * N);
+  Memcpy(h_out.data(), out_tensor.GetPtr<void>(), h_out.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+
+  float max_diff = 0.0f;
+  for (int64_t i = 0; i < Ma * N; ++i) max_diff = std::max(max_diff, std::fabs(h_out[i] - h_a[i]));
+  for (int64_t i = 0; i < Mb * N; ++i) max_diff = std::max(max_diff, std::fabs(h_out[Ma * N + i] - h_b[i]));
+  KLLM_LOG_INFO << "ConcatLayer dim=0: rows=[" << Ma << "," << Mb << "] N=" << N << " max_diff=" << max_diff;
   EXPECT_LT(max_diff, 1e-6);
 }
 
@@ -2161,6 +2280,265 @@ TEST_F(KunlunLayerTest, LayernormForwardWeightLayerNormBf16Test) {
 // norm_type_=RMSNORM → XpuRmsLayerNorm (no mean subtraction, no bias), in bf16.
 TEST_F(KunlunLayerTest, LayernormForwardWeightRmsNormBf16Test) {
   RunLayernormWeightTBf16Scenario(context_, NormType::RMSNORM, /*with_bias=*/false, /*eps=*/1e-6f, /*seed=*/89);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// CopyLayer (kunlun/copy_layer.cpp — new vs master)
+//
+// The KUNLUN backend copies by launching a copy KERNEL (XpuCopy / XpuCopy2d) instead of
+// xpu_memcpy_async, because the DMA engine is not ordered against the kernel-launch queue
+// (the EAGLE3 aux/chain hidden races). CopyLayer::Forward picks between two shapes:
+//   1-D flat   (dst_row_width == 0): dst receives src's bytes and nothing else.
+//   2-D strided(dst_row_width  > 0): each src row splices dst_col_offset elements into
+//                                    rows of dst_row_width elements (EAGLE3 aux storage).
+// The two shapes are mutually exclusive — Forward() picks one with an explicit if/else, so
+// a 2-D call never also runs the flat copy. The 2-D branch additionally shape-guards its
+// inputs before dispatching (see CopyLayer2DShapeGuardThrowsTest).
+//
+// These tests are NUMERICAL (read back and compare against the host source), not smoke.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// 1-D flat copy across fp16 / bf16 / fp32: element-exact, and the bytes past
+// src's length must be untouched (dst is caller-sized; Forward copies src's bytes only).
+TEST_F(KunlunLayerTest, CopyLayerFlat1DTest) {
+  constexpr int64_t kLen = 500;
+  constexpr int64_t kDstSlack = 64;  // extra elements in dst beyond src, must stay sentinel
+
+  std::mt19937 rng(2026);
+  std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
+
+  std::vector<float> h_src_f(kLen);
+  for (auto& v : h_src_f) v = dist(rng);
+
+  // dtype → (byte width, float→bits, bits→float). fp16/bf16 go through the truncating
+  // host helpers the kunlun tests already use, so the expected value is the round-tripped
+  // one (from_bits(to_bits(x))) and must match the kernel's copy BIT-EXACTLY.
+  struct DTypeCase {
+    DataType dtype;
+    size_t width;
+    uint16_t (*to_bits)(float);
+    float (*from_bits)(uint16_t);
+  };
+  const uint16_t kSentinel = 0x3C00;  // finite non-zero bit pattern in both fp16 and bf16
+
+  auto run_case = [&](const DTypeCase& c, const char* tag) {
+    Tensor src(MemoryLocation::LOCATION_DEVICE, c.dtype, {static_cast<size_t>(kLen)});
+    Tensor dst(MemoryLocation::LOCATION_DEVICE, c.dtype, {static_cast<size_t>(kLen + kDstSlack)});
+
+    // Build host bit vectors (fold the slack sentinel in for dst).
+    std::vector<uint16_t> h_src_bits(kLen);
+    for (int64_t i = 0; i < kLen; ++i) h_src_bits[i] = c.to_bits(h_src_f[i]);
+    std::vector<uint16_t> h_dst_init(kLen + kDstSlack, kSentinel);
+
+    const size_t src_bytes = kLen * c.width;
+    const size_t dst_bytes = (kLen + kDstSlack) * c.width;
+    MemcpyAsync(src.GetPtr<void>(), h_src_bits.data(), src_bytes, MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    MemcpyAsync(dst.GetPtr<void>(), h_dst_init.data(), dst_bytes, MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    TestableCopyLayer layer;
+    layer.SetupForTest(context_, c.dtype);
+    // dst_row_width == 0 → flat 1-D path.
+    ASSERT_TRUE(layer.Forward(&src, &dst, /*dst_col_offset=*/0, /*dst_row_width=*/0).OK()) << tag;
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+    std::vector<uint16_t> h_out(kLen + kDstSlack);
+    Memcpy(h_out.data(), dst.GetPtr<void>(), dst_bytes, MEMCPY_DEVICE_TO_HOST);
+
+    int mismatches = 0;
+    for (int64_t i = 0; i < kLen; ++i) {
+      if (h_out[i] != h_src_bits[i]) {
+        if (mismatches < 5)
+          KLLM_LOG_INFO << tag << " flat copy mismatch at [" << i << "]: out=" << h_out[i] << " exp=" << h_src_bits[i];
+        ++mismatches;
+      }
+    }
+    EXPECT_EQ(mismatches, 0) << tag << ": flat 1-D copy is not bit-exact";
+    // Slack past src must be untouched — Forward copies src's bytes, not the whole dst.
+    for (int64_t i = kLen; i < kLen + kDstSlack; ++i) {
+      EXPECT_EQ(h_out[i], kSentinel) << tag << ": flat copy wrote past src length at [" << i << "]";
+    }
+    KLLM_LOG_INFO << tag << ": flat 1-D copy len=" << kLen << " mismatches=" << mismatches;
+  };
+
+  run_case({TYPE_FP16, 2, &kunlun_host::Fp32ToHalf<float16>, &kunlun_host::HalfToFp32<float16>}, "fp16");
+  run_case({TYPE_BF16, 2, &kunlun_host::Fp32ToHalf<bfloat16>, &kunlun_host::HalfToFp32<bfloat16>}, "bf16");
+
+  // fp32 needs no round-trip: a straight bit copy of the raw floats.
+  {
+    const size_t src_bytes = kLen * sizeof(float);
+    const size_t dst_bytes = (kLen + kDstSlack) * sizeof(float);
+    Tensor src(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(kLen)});
+    Tensor dst(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(kLen + kDstSlack)});
+    std::vector<float> h_dst_init(kLen + kDstSlack, 12345.0f);
+    MemcpyAsync(src.GetPtr<void>(), h_src_f.data(), src_bytes, MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    MemcpyAsync(dst.GetPtr<void>(), h_dst_init.data(), dst_bytes, MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    TestableCopyLayer layer;
+    layer.SetupForTest(context_, TYPE_FP32);
+    ASSERT_TRUE(layer.Forward(&src, &dst, 0, 0).OK());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+    std::vector<float> h_out(kLen + kDstSlack);
+    Memcpy(h_out.data(), dst.GetPtr<void>(), dst_bytes, MEMCPY_DEVICE_TO_HOST);
+    int mismatches = 0;
+    for (int64_t i = 0; i < kLen; ++i)
+      if (h_out[i] != h_src_f[i]) ++mismatches;
+    EXPECT_EQ(mismatches, 0) << "fp32: flat 1-D copy is not exact";
+    for (int64_t i = kLen; i < kLen + kDstSlack; ++i)
+      EXPECT_EQ(h_out[i], 12345.0f) << "fp32: flat copy wrote past src length at [" << i << "]";
+  }
+}
+
+// 2-D strided splice: src [rows, cols] → each destination row of dst_row_width elements,
+// written starting at dst_col_offset. Verifies the copied region AND that dst columns
+// outside [dst_col_offset, dst_col_offset+cols) are untouched on every row — this is
+// exactly the EAGLE3 aux-hidden splice into [T, slots*H] storage.
+TEST_F(KunlunLayerTest, CopyLayer2DStridedTest) {
+  constexpr int64_t kRows = 5;
+  constexpr int64_t kCols = 12;
+  constexpr int64_t kDstRowWidth = 32;
+  constexpr int64_t kColOffset = 7;  // kColOffset + kCols = 19 <= 32
+
+  std::mt19937 rng(31337);
+  std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+
+  std::vector<float> h_src_f(kRows * kCols);
+  for (auto& v : h_src_f) v = dist(rng);
+  std::vector<uint16_t> h_src_bits(kRows * kCols);
+  for (size_t i = 0; i < h_src_f.size(); ++i) h_src_bits[i] = kunlun_host::Fp32ToHalf<bfloat16>(h_src_f[i]);
+
+  // dst starts as a random field; columns inside the splice window will be overwritten.
+  std::vector<uint16_t> h_dst_init(kRows * kDstRowWidth);
+  for (auto& v : h_dst_init) v = kunlun_host::Fp32ToHalf<bfloat16>(dist(rng));
+
+  Tensor src(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(kRows), static_cast<size_t>(kCols)});
+  Tensor dst(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+             {static_cast<size_t>(kRows), static_cast<size_t>(kDstRowWidth)});
+  MemcpyAsync(src.GetPtr<void>(), h_src_bits.data(), h_src_bits.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  MemcpyAsync(dst.GetPtr<void>(), h_dst_init.data(), h_dst_init.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  TestableCopyLayer layer;
+  layer.SetupForTest(context_, TYPE_BF16);
+  ASSERT_TRUE(layer.Forward(&src, &dst, static_cast<size_t>(kColOffset), static_cast<size_t>(kDstRowWidth)).OK());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  std::vector<uint16_t> h_out(kRows * kDstRowWidth);
+  Memcpy(h_out.data(), dst.GetPtr<void>(), h_out.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+
+  int in_mismatch = 0, out_touched = 0;
+  for (int64_t r = 0; r < kRows; ++r) {
+    for (int64_t c = 0; c < kDstRowWidth; ++c) {
+      const uint16_t got = h_out[r * kDstRowWidth + c];
+      if (c >= kColOffset && c < kColOffset + kCols) {
+        const uint16_t exp = h_src_bits[r * kCols + (c - kColOffset)];
+        if (got != exp) {
+          if (in_mismatch < 5)
+            KLLM_LOG_INFO << "2-D splice mismatch row=" << r << " col=" << c << ": out=" << got << " exp=" << exp;
+          ++in_mismatch;
+        }
+      } else {
+        // Outside the window: must be the original value.
+        if (got != h_dst_init[r * kDstRowWidth + c]) {
+          if (out_touched < 5)
+            KLLM_LOG_INFO << "2-D splice touched col outside window row=" << r << " col=" << c << ": out=" << got
+                          << " init=" << h_dst_init[r * kDstRowWidth + c];
+          ++out_touched;
+        }
+      }
+    }
+  }
+  EXPECT_EQ(in_mismatch, 0) << "2-D splice: copied region is not bit-exact";
+  EXPECT_EQ(out_touched, 0) << "2-D splice: destination columns outside [offset, offset+cols) were modified";
+  KLLM_LOG_INFO << "2-D splice: rows=" << kRows << " cols=" << kCols << " offset=" << kColOffset
+                << " dst_row_width=" << kDstRowWidth << " in_mismatch=" << in_mismatch
+                << " out_touched=" << out_touched;
+
+  // The same call also proves the two shapes are mutually exclusive: Forward selects the 2-D
+  // path with an explicit if/else, so the flat copy is never also issued. Had it been, src's
+  // kRows*kCols elements would have been written to dst's start, clobbering row 0 columns
+  // [0, kColOffset) — the check above would have caught it.
+}
+
+// Overflow guard: dst_col_offset + cols > dst_row_width must throw before touching the device.
+TEST_F(KunlunLayerTest, CopyLayer2DOverflowThrowsTest) {
+  constexpr int64_t kRows = 2;
+  constexpr int64_t kCols = 10;
+  constexpr int64_t kDstRowWidth = 16;
+
+  Tensor src(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<size_t>(kRows), static_cast<size_t>(kCols)});
+  Tensor dst(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+             {static_cast<size_t>(kRows), static_cast<size_t>(kDstRowWidth)});
+
+  TestableCopyLayer layer;
+  layer.SetupForTest(context_, TYPE_FP16);
+
+  // 10 (cols) + 7 (offset) = 17 > 16 (dst_row_width) → KLLM_CHECK_WITH_INFO throws.
+  EXPECT_THROW(layer.Forward(&src, &dst, /*dst_col_offset=*/7, /*dst_row_width=*/kDstRowWidth), std::runtime_error);
+
+  // Exact fit (offset 6 + cols 10 == dst_row_width 16) must NOT throw.
+  EXPECT_NO_THROW(layer.Forward(&src, &dst, /*dst_col_offset=*/6, /*dst_row_width=*/kDstRowWidth));
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+}
+
+// Shape guards added to the 2-D branch (cb5b92b4): Forward reads src.shape[1] and treats dst
+// as [rows, dst_row_width] rows, so it validates both ranks before dispatching. The overflow
+// check above lives inside Forward2DT and can't run for a malformed tensor, hence these fire
+// first. Each case is paired with a well-formed call that must still pass, so the assertion
+// pins the guard itself rather than "some throw happened".
+TEST_F(KunlunLayerTest, CopyLayer2DShapeGuardThrowsTest) {
+  constexpr int64_t kRows = 3;
+  constexpr int64_t kCols = 8;
+  constexpr int64_t kDstRowWidth = 20;  // cols 8 + offset 5 = 13 <= 20: geometrically fine
+
+  Tensor src2d(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(kRows), static_cast<size_t>(kCols)});
+  Tensor dst2d(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+               {static_cast<size_t>(kRows), static_cast<size_t>(kDstRowWidth)});
+
+  TestableCopyLayer layer;
+  layer.SetupForTest(context_, TYPE_BF16);
+
+  // Sanity: the well-formed pair passes both guards.
+  EXPECT_NO_THROW(layer.Forward(&src2d, &dst2d, /*dst_col_offset=*/5, /*dst_row_width=*/kDstRowWidth));
+
+  // ── src must be 2-D. A 1-D src has no shape[1]; Forward2DT would read out of range. ──
+  // Leave a 1-D view whose total bytes equal the well-formed src's, so a dropped guard would
+  // NOT be caught by an incidental length mismatch — it would silently read shape[1].
+  Tensor src1d = src2d.GetView({static_cast<size_t>(kRows * kCols)});
+  ASSERT_EQ(src1d.shape.size(), 1u);
+  EXPECT_THROW(layer.Forward(&src1d, &dst2d, /*dst_col_offset=*/5, /*dst_row_width=*/kDstRowWidth), std::runtime_error);
+
+  // ── dst must be 2-D with shape[1] == dst_row_width. ──
+  // (a) 1-D dst: same total bytes, so only the rank check can reject it.
+  Tensor dst1d = dst2d.GetView({static_cast<size_t>(kRows * kDstRowWidth)});
+  ASSERT_EQ(dst1d.shape.size(), 1u);
+  EXPECT_THROW(layer.Forward(&src2d, &dst1d, /*dst_col_offset=*/5, /*dst_row_width=*/kDstRowWidth), std::runtime_error);
+
+  // (b) 2-D dst whose last dim disagrees with the caller's dst_row_width: the copy would use
+  // dst_row_width as the destination stride and write past the real row width.
+  Tensor dst_narrow(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                    {static_cast<size_t>(kRows), static_cast<size_t>(kDstRowWidth - 4)});
+  EXPECT_THROW(layer.Forward(&src2d, &dst_narrow, /*dst_col_offset=*/5, /*dst_row_width=*/kDstRowWidth),
+               std::runtime_error);
+
+  // …and the matching well-formed width is accepted, so the rejection above is the width
+  // mismatch and not the narrower tensor's size in general.
+  Tensor dst_exact(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                   {static_cast<size_t>(kRows), static_cast<size_t>(kDstRowWidth - 4)});
+  EXPECT_NO_THROW(layer.Forward(&src2d, &dst_exact, /*dst_col_offset=*/5, /*dst_row_width=*/kDstRowWidth - 4));
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  // A 2-D call must reject a malformed tensor rather than silently fall through to the flat
+  // copy — the flat branch is else-only and reads no shape[1].
+  EXPECT_THROW(layer.Forward(&src1d, &dst1d, /*dst_col_offset=*/0, /*dst_row_width=*/kDstRowWidth), std::runtime_error);
 }
 
 }  // namespace ksana_llm

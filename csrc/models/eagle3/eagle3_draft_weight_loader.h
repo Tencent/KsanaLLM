@@ -25,6 +25,11 @@ class Eagle3DraftWeightLoader {
   DataType weight_data_type_;
   std::shared_ptr<Context> context_;
   CommonModelWeightLoader common_weight_loader_;
+
+  // Kunlun's matmul kernels access weights with trans_b=true, so every matmul weight stays in the HF
+  // [N, K] = [out, in] layout (no transpose at load). On CUDA the weights are transposed to [K, N].
+  // Mirrors DeepSeekV3WeightLoader::fc_use_transb_layout_; gates the transpose flags throughout Load().
+  bool fc_use_transb_layout_ = false;
 };
 
 }  // namespace ksana_llm

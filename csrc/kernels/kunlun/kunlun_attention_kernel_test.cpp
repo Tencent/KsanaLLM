@@ -3691,6 +3691,146 @@ TEST_F(KunlunAttentionKernelTest, PagedMlaAttentionXbf16Numeric) {
   XPU_CHECK(xpu_free(d_valid));
 }
 
+// ── XpuPagedMlaAttention batch>1 × q_seq_len>1 consistency (isolates verify batch bug) ─────
+// The production EAGLE3/MTP target-verify path calls XpuPagedMlaAttention with q_seq_len>1
+// (draft_num + 1 query tokens per request) AND batch>1 — but that combination has no other
+// test coverage: gen_paged_mla_attention uses q_seq_len=1, and the only q_seq_len=4 baseline
+// exercises the FLASH kernel (a different entry), not the paged one. Single-request verify
+// (batch=1, q_seq_len=4) is known-good in production; batch>1 produces garbage that only
+// surfaces after the two requests' content diverges. This test uses the KNOWN-GOOD batch=1
+// path as an ORACLE: a correct attention kernel must produce identical per-sequence output
+// whether a sequence is run alone or as one member of a larger batch (batching is pure
+// parallelization — it must not change per-sequence numerics). We build two independent
+// sequences with DIFFERENT context lengths (so each must index its own context_len /
+// block_table), run each alone (batch=1) and both together (batch=2), and assert the batched
+// output rows match the standalone rows. A mismatch localizes the bug to per-sequence
+// query/KV/block_table segmentation under batch>1 — no PyTorch reference or causal-mask
+// assumption required (both runs share whatever causal semantics the kernel implements).
+TEST_F(KunlunAttentionKernelTest, PagedMlaAttentionBatchQSeqLenConsistencyXbf16) {
+  constexpr int64_t q_seq_len = 4;      // draft_num + 1, as in production verify
+  constexpr int64_t num_heads = 8;      // Kimi K2.6 MLA heads/TP (from executor logs)
+  constexpr int64_t kv_lora_rank = 512;
+  constexpr int64_t qk_rope_dim = 64;
+  constexpr int64_t q_head_dim = kv_lora_rank + qk_rope_dim;  // 576
+  constexpr int64_t block_size = 4;     // small blocks so each seq spans 2 blocks (multi-block gather)
+  constexpr int64_t max_blocks_per_seq = 2;
+  constexpr int64_t num_blocks = 4;     // seq0 -> blocks {0,1}, seq1 -> blocks {2,3} (disjoint)
+  const float scale = 1.0f / std::sqrt(static_cast<float>(q_head_dim));
+
+  // Per-sequence context lengths differ (6 vs 8) and both cross the block boundary at 4, so a
+  // cross-contamination bug (seq1 reading seq0's context_len / block_table) surfaces here.
+  const std::vector<int32_t> ctx_seq0 = {6};
+  const std::vector<int32_t> ctx_seq1 = {8};
+  const int64_t max_ctx_len = 8;
+
+  const int64_t q_rows = 2 * q_seq_len;                       // 8 query rows total, batch-major
+  const int64_t q_elems = q_rows * num_heads * q_head_dim;
+  const int64_t cache_elems = num_blocks * block_size * q_head_dim;
+
+  // Host random inputs (values ~[-0.2, 0.2], matching gen_paged_mla_attention scale).
+  std::mt19937 rng(20260928);
+  std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+  std::vector<float> hq(q_elems), hcache(cache_elems);
+  for (auto& v : hq) v = dist(rng);
+  for (auto& v : hcache) v = dist(rng);
+
+  // Shared device query + kv cache, cast once to xbf16 (the production fast path).
+  float *df_q, *df_cache;
+  xbfloat16_t *dq, *d_cache;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_q), q_elems * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_cache), cache_elems * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dq), q_elems * sizeof(xbfloat16_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&d_cache), cache_elems * sizeof(xbfloat16_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(df_q, hq.data(), q_elems * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(df_cache, hcache.data(), cache_elems * sizeof(float), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, CastToXbf16(ctx, df_q, dq, q_elems));
+  ASSERT_EQ(0, CastToXbf16(ctx, df_cache, d_cache, cache_elems));
+  XPU_CHECK(xpu_wait(stream));
+
+  // Run the paged MLA kernel for `batch` sequences whose query starts at q_dev, returning the
+  // float output [batch * q_seq_len * num_heads * kv_lora_rank]. Allocates/frees its own
+  // per-run buffers; d_cache is shared (each sequence's block_table selects disjoint blocks).
+  auto run_paged = [&](const xbfloat16_t* q_dev, int64_t batch, const std::vector<int32_t>& h_ctx,
+                       const std::vector<int32_t>& h_btable) -> std::vector<float> {
+    const int64_t out_elems = batch * q_seq_len * num_heads * kv_lora_rank;
+    xbfloat16_t* d_out = nullptr;
+    float* df_out = nullptr;
+    int32_t *d_bt = nullptr, *d_cl = nullptr, *d_vl = nullptr;
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&d_out), out_elems * sizeof(xbfloat16_t), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_out), out_elems * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&d_bt), batch * max_blocks_per_seq * sizeof(int32_t), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&d_cl), batch * sizeof(int32_t), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&d_vl), batch * sizeof(int32_t), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_memcpy(d_bt, h_btable.data(), batch * max_blocks_per_seq * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_memcpy(d_cl, h_ctx.data(), batch * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+    std::vector<int32_t> h_valid(batch);
+    std::iota(h_valid.begin(), h_valid.end(), 0);
+    XPU_CHECK(xpu_memcpy(d_vl, h_valid.data(), batch * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_wait(stream));
+
+    EXPECT_EQ(0, (XpuPagedMlaAttention<xbfloat16_t, int32_t>(
+                     ctx, d_out, q_dev, d_cache, d_bt, d_cl, h_ctx.data(), h_valid.data(), d_vl, batch, q_seq_len,
+                     num_heads, kv_lora_rank, qk_rope_dim, scale, block_size, max_ctx_len, max_blocks_per_seq)));
+    XPU_CHECK(xpu_wait(stream));
+
+    EXPECT_EQ(0, CastFromXbf16(ctx, d_out, df_out, out_elems));
+    XPU_CHECK(xpu_wait(stream));
+    std::vector<float> h_out(out_elems);
+    XPU_CHECK(xpu_memcpy(h_out.data(), df_out, out_elems * sizeof(float), XPU_DEVICE_TO_HOST));
+
+    XPU_CHECK(xpu_free(d_out));
+    XPU_CHECK(xpu_free(df_out));
+    XPU_CHECK(xpu_free(d_bt));
+    XPU_CHECK(xpu_free(d_cl));
+    XPU_CHECK(xpu_free(d_vl));
+    return h_out;
+  };
+
+  const xbfloat16_t* q_seq0 = dq;                                    // rows 0..3
+  const xbfloat16_t* q_seq1 = dq + q_seq_len * num_heads * q_head_dim;  // rows 4..7
+
+  // Oracle: each sequence run alone (the known-good batch=1 verify path).
+  const std::vector<float> out_seq0 = run_paged(q_seq0, /*batch=*/1, ctx_seq0, /*block_table=*/{0, 1});
+  const std::vector<float> out_seq1 = run_paged(q_seq1, /*batch=*/1, ctx_seq1, /*block_table=*/{2, 3});
+  // Under test: both sequences batched together (the failing batch>1 verify path).
+  const std::vector<int32_t> ctx_both = {ctx_seq0[0], ctx_seq1[0]};
+  const std::vector<float> out_both = run_paged(dq, /*batch=*/2, ctx_both, /*block_table=*/{0, 1, 2, 3});
+
+  // A correct kernel is batch-invariant: batched rows must equal the standalone rows. xbf16 has
+  // ~1e-2 quantization noise, so allow a small per-element tolerance; a segmentation bug pulls
+  // the wrong sequence's KV/query and produces order-of-magnitude differences, not 1e-2 noise.
+  auto compare = [&](const std::vector<float>& standalone, int64_t row_offset, const char* tag) {
+    const int64_t n = static_cast<int64_t>(standalone.size());
+    const int64_t base = row_offset * num_heads * kv_lora_rank;
+    int mismatches = 0;
+    float max_abs_diff = 0.0f;
+    for (int64_t i = 0; i < n; ++i) {
+      ASSERT_TRUE(std::isfinite(out_both[base + i])) << tag << ": NaN/Inf in batched output at [" << i << "]";
+      ASSERT_TRUE(std::isfinite(standalone[i])) << tag << ": NaN/Inf in standalone output at [" << i << "]";
+      const float d = std::fabs(out_both[base + i] - standalone[i]);
+      max_abs_diff = std::max(max_abs_diff, d);
+      if (d > 3e-2f) {
+        if (mismatches < 5) {
+          KLLM_LOG_INFO << fmt::format("{} mismatch at [{}]: batched={:.5f} standalone={:.5f} diff={:.5f}", tag, i,
+                                       out_both[base + i], standalone[i], d);
+        }
+        ++mismatches;
+      }
+    }
+    KLLM_LOG_INFO << fmt::format("{}: max_abs_diff={:.5f} mismatches={}/{}", tag, max_abs_diff, mismatches, n);
+    EXPECT_LT(mismatches, n / 20) << tag
+                                  << ": batched (batch=2) output diverges from standalone (batch=1) — "
+                                     "per-sequence segmentation bug in XpuPagedMlaAttention at q_seq_len>1 & batch>1";
+  };
+  compare(out_seq0, /*row_offset=*/0, "seq0 (batched vs standalone)");
+  compare(out_seq1, /*row_offset=*/q_seq_len, "seq1 (batched vs standalone)");
+
+  XPU_CHECK(xpu_free(df_q));
+  XPU_CHECK(xpu_free(df_cache));
+  XPU_CHECK(xpu_free(dq));
+  XPU_CHECK(xpu_free(d_cache));
+}
+
 // ── XpuFlashMlaAttentionWithLse<xbfloat16_t> (causal, numeric correctness) ──
 // Reuses the flash_mla_with_lse_causal baseline. Mirrors the fp16 causal LSE test.
 
@@ -3818,6 +3958,270 @@ TEST_F(KunlunAttentionKernelTest, FlashMlaAttentionWithLseXbf16Numeric) {
   XPU_CHECK(xpu_free(dout));
   XPU_CHECK(xpu_free(d_qlod));
   XPU_CHECK(xpu_free(d_kvlod));
+}
+
+// ── XpuFlashAttentionContext extend (q_seq_len != kv_seq_len) numeric consistency ──────────
+// Production EAGLE3 draft_step=0 (right after the previous verify step accepted draft tokens) feeds
+// the draft FlashAttentionLayer a batch where q = the (n_accepted+1) NEW tokens while kv = the cached
+// prefix (already in the paged draft pool) + those new tokens, i.e. q_seq_len < kv_seq_len ("extend").
+// flash_attention_layer.cpp routes this to XpuFlashAttentionContext with block_table set and
+// kvlod (full length) != qlod (new length); the kernel derives prefix_len = kvlod[i]-qlod[i] per seq,
+// reads the prefix from k_cache/v_cache via block_table (non-causal) and the new k/v from the input
+// buffers (causal), fusing the two by online-softmax/LSE. This combination has no other coverage:
+// every other flash test keeps kvlod==qlod (pure prefill).
+//
+// Oracle: the SAME kernel run as a plain causal prefill over the FULL contiguous (prefix ‖ new) K/V
+// with kvlod==qlod and no cache/block_table. Attention is position-local — query row r attends keys
+// 0..r regardless of whether the prefix lives in a paged cache or inline — so a correct extend must
+// produce, for each sequence, new-token outputs identical to the full-prefill output rows at the same
+// absolute positions. Two sequences with DIFFERENT prefix/new splits (5+3 and 2+2) force per-seq
+// prefix_len / block_table segmentation, so a batch>1 addressing bug yields order-of-magnitude diffs,
+// not the ~1e-2 quantization noise this comparison tolerates. Covers both production instantiations
+// (float16 and bfloat16).
+template <typename T>
+void RunFlashAttentionContextExtendConsistency(xdnn::Context* ctx, xpytorch::xpu::api::Context* xpuctx,
+                                               XPUStream stream, float tol, const char* dtype_tag) {
+  constexpr int64_t H = 4;    // num_heads (draft standard MHA: q heads == kv heads)
+  constexpr int64_t KVH = 4;  // num_kv_heads
+  constexpr int64_t D = 16;   // head_dim
+  constexpr int64_t block_size = 4;
+  constexpr int64_t num_blocks = 4;         // seq0 -> blocks {0,1}, seq1 -> block {2}; block 3 unused
+  constexpr int64_t max_blocks_per_seq = 2;
+  // seq0: prefix=5 new=3 full=8 ; seq1: prefix=2 new=2 full=4 (unequal splits stress segmentation)
+  constexpr int64_t P0 = 5, N0 = 3, F0 = 8;
+  constexpr int64_t P1 = 2, N1 = 2, F1 = 4;
+  constexpr int64_t qrow = H * D;    // floats per query token
+  constexpr int64_t kvrow = KVH * D;  // floats per kv token
+  constexpr int64_t orow = H * D;    // floats per output token (vo_head_dim == D)
+
+  const int64_t full_tokens = F0 + F1;      // 12
+  const int64_t new_tokens = N0 + N1;       // 5
+  const int64_t prefix_tokens = P0 + P1;    // 7
+
+  // Full-sequence host inputs (small magnitude, matching the other kernel tests' scale).
+  std::mt19937 rng(20260930);
+  std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+  std::vector<float> hq_full(full_tokens * qrow), hk_full(full_tokens * kvrow), hv_full(full_tokens * kvrow);
+  for (auto& x : hq_full) x = dist(rng);
+  for (auto& x : hk_full) x = dist(rng);
+  for (auto& x : hv_full) x = dist(rng);
+
+  // Packed-row layout of the full buffer: seq0 rows [0,F0), seq1 rows [F0,F0+F1). Within a seq the
+  // first P rows are the prefix, the last N rows are the new tokens.
+  auto copy_rows = [](const std::vector<float>& src, int64_t src_row0, int64_t nrows, int64_t rowsz,
+                      std::vector<float>& dst, int64_t dst_row0) {
+    std::copy(src.begin() + src_row0 * rowsz, src.begin() + (src_row0 + nrows) * rowsz,
+              dst.begin() + dst_row0 * rowsz);
+  };
+
+  // Extend NEW inputs = concat(seq0 new, seq1 new).
+  std::vector<float> hq_new(new_tokens * qrow), hk_new(new_tokens * kvrow), hv_new(new_tokens * kvrow);
+  copy_rows(hq_full, P0, N0, qrow, hq_new, 0);
+  copy_rows(hk_full, P0, N0, kvrow, hk_new, 0);
+  copy_rows(hv_full, P0, N0, kvrow, hv_new, 0);
+  copy_rows(hq_full, F0 + P1, N1, qrow, hq_new, N0);
+  copy_rows(hk_full, F0 + P1, N1, kvrow, hk_new, N0);
+  copy_rows(hv_full, F0 + P1, N1, kvrow, hv_new, N0);
+
+  // Extend PREFIX (written into the paged draft pool ahead of time) = concat(seq0 prefix, seq1 prefix).
+  std::vector<float> hk_prefix(prefix_tokens * kvrow), hv_prefix(prefix_tokens * kvrow);
+  copy_rows(hk_full, 0, P0, kvrow, hk_prefix, 0);
+  copy_rows(hv_full, 0, P0, kvrow, hv_prefix, 0);
+  copy_rows(hk_full, F0, P1, kvrow, hk_prefix, P0);
+  copy_rows(hv_full, F0, P1, kvrow, hv_prefix, P0);
+
+  // slot_mapping for the prefix write: seq0 -> block0 slots 0..3 + block1 slot 4; seq1 -> block2 slots 8,9.
+  std::vector<int32_t> h_slots = {0, 1, 2, 3, 4, 8, 9};
+  // Per-seq block table (row-major [batch, max_blocks_per_seq]); seq1 needs only one block (prefix=2).
+  std::vector<int32_t> h_block_table = {0, 1, 2, -1};
+
+  // lods. qlod = cumulative NEW-token count; kvlod = cumulative FULL (prefix+new) length.
+  std::vector<int32_t> h_qlod_full = {0, static_cast<int32_t>(F0), static_cast<int32_t>(F0 + F1)};  // {0,8,12}
+  std::vector<int32_t> h_qlod_new = {0, static_cast<int32_t>(N0), static_cast<int32_t>(N0 + N1)};   // {0,3,5}
+  std::vector<int32_t> h_kvlod_new = h_qlod_full;  // {0,8,12} == full length per seq
+
+  const int64_t out_full_elems = full_tokens * orow;
+  const int64_t out_new_elems = new_tokens * orow;
+  const int64_t cache_elems = num_blocks * block_size * KVH * D;
+  const float softmax_scale = 1.0f;  // xfa kernel applies 1/sqrt(head_dim) internally (see prod layer)
+
+  // ── Device buffers ──────────────────────────────────────────────────────────
+  float *df_q_full, *df_k_full, *df_v_full, *df_out_full;
+  float *df_q_new, *df_k_new, *df_v_new, *df_out_new;
+  float *df_k_prefix, *df_v_prefix;
+  T *dq_full, *dk_full, *dv_full, *d_out_full;
+  T *dq_new, *dk_new, *dv_new, *d_out_new;
+  T *dk_prefix, *dv_prefix, *k_cache, *v_cache;
+  int32_t *d_slots, *d_block_table, *d_qlod_full, *d_qlod_new, *d_kvlod_new;
+
+  auto malloc_f = [](float** p, int64_t n) {
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(p), n * sizeof(float), XPU_MEM_MAIN));
+  };
+  auto malloc_t = [](T** p, int64_t n) {
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(p), n * sizeof(T), XPU_MEM_MAIN));
+  };
+  auto malloc_i = [](int32_t** p, int64_t n) {
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(p), n * sizeof(int32_t), XPU_MEM_MAIN));
+  };
+
+  malloc_f(&df_q_full, full_tokens * qrow);
+  malloc_f(&df_k_full, full_tokens * kvrow);
+  malloc_f(&df_v_full, full_tokens * kvrow);
+  malloc_f(&df_out_full, out_full_elems);
+  malloc_f(&df_q_new, new_tokens * qrow);
+  malloc_f(&df_k_new, new_tokens * kvrow);
+  malloc_f(&df_v_new, new_tokens * kvrow);
+  malloc_f(&df_out_new, out_new_elems);
+  malloc_f(&df_k_prefix, prefix_tokens * kvrow);
+  malloc_f(&df_v_prefix, prefix_tokens * kvrow);
+  malloc_t(&dq_full, full_tokens * qrow);
+  malloc_t(&dk_full, full_tokens * kvrow);
+  malloc_t(&dv_full, full_tokens * kvrow);
+  malloc_t(&d_out_full, out_full_elems);
+  malloc_t(&dq_new, new_tokens * qrow);
+  malloc_t(&dk_new, new_tokens * kvrow);
+  malloc_t(&dv_new, new_tokens * kvrow);
+  malloc_t(&d_out_new, out_new_elems);
+  malloc_t(&dk_prefix, prefix_tokens * kvrow);
+  malloc_t(&dv_prefix, prefix_tokens * kvrow);
+  malloc_t(&k_cache, cache_elems);
+  malloc_t(&v_cache, cache_elems);
+  malloc_i(&d_slots, prefix_tokens);
+  malloc_i(&d_block_table, static_cast<int64_t>(h_block_table.size()));
+  malloc_i(&d_qlod_full, static_cast<int64_t>(h_qlod_full.size()));
+  malloc_i(&d_qlod_new, static_cast<int64_t>(h_qlod_new.size()));
+  malloc_i(&d_kvlod_new, static_cast<int64_t>(h_kvlod_new.size()));
+
+  // Upload floats, cast to T.
+  XPU_CHECK(xpu_memcpy(df_q_full, hq_full.data(), full_tokens * qrow * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(df_k_full, hk_full.data(), full_tokens * kvrow * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(df_v_full, hv_full.data(), full_tokens * kvrow * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(df_q_new, hq_new.data(), new_tokens * qrow * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(df_k_new, hk_new.data(), new_tokens * kvrow * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(df_v_new, hv_new.data(), new_tokens * kvrow * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(df_k_prefix, hk_prefix.data(), prefix_tokens * kvrow * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(df_v_prefix, hv_prefix.data(), prefix_tokens * kvrow * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(d_slots, h_slots.data(), prefix_tokens * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(
+      xpu_memcpy(d_block_table, h_block_table.data(), h_block_table.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(d_qlod_full, h_qlod_full.data(), h_qlod_full.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(d_qlod_new, h_qlod_new.data(), h_qlod_new.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(d_kvlod_new, h_kvlod_new.data(), h_kvlod_new.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, (XpuCast<float, T>(xpuctx, df_q_full, dq_full, full_tokens * qrow)));
+  ASSERT_EQ(0, (XpuCast<float, T>(xpuctx, df_k_full, dk_full, full_tokens * kvrow)));
+  ASSERT_EQ(0, (XpuCast<float, T>(xpuctx, df_v_full, dv_full, full_tokens * kvrow)));
+  ASSERT_EQ(0, (XpuCast<float, T>(xpuctx, df_q_new, dq_new, new_tokens * qrow)));
+  ASSERT_EQ(0, (XpuCast<float, T>(xpuctx, df_k_new, dk_new, new_tokens * kvrow)));
+  ASSERT_EQ(0, (XpuCast<float, T>(xpuctx, df_v_new, dv_new, new_tokens * kvrow)));
+  ASSERT_EQ(0, (XpuCast<float, T>(xpuctx, df_k_prefix, dk_prefix, prefix_tokens * kvrow)));
+  ASSERT_EQ(0, (XpuCast<float, T>(xpuctx, df_v_prefix, dv_prefix, prefix_tokens * kvrow)));
+  XPU_CHECK(xpu_wait(stream));
+
+  // Write the prefix K/V into the paged draft pool exactly as production step 4 does.
+  ASSERT_EQ(0, (XpuReshapeCachedKV<T>(ctx, dk_prefix, dv_prefix, k_cache, v_cache, d_slots, prefix_tokens, num_blocks,
+                                      KVH, D, block_size)));
+  XPU_CHECK(xpu_wait(stream));
+
+  // Oracle: plain causal prefill over the full contiguous (prefix ‖ new) K/V (kvlod == qlod, no cache).
+  {
+    XpuTimer timer(fmt::format("XpuFlashAttentionContext<{}> full-prefill oracle", dtype_tag), stream);
+    ASSERT_EQ(0, (XpuFlashAttentionContext<T, T, int32_t>(
+                     ctx, dq_full, dk_full, dv_full, /*k_cache=*/nullptr, /*v_cache=*/nullptr, d_out_full,
+                     /*batch_num=*/2, /*max_seq_q=*/F0, /*max_seq_kv=*/F0, /*max_seq_cache=*/0, H, KVH, D,
+                     /*is_causal=*/true, softmax_scale, h_qlod_full.data(), static_cast<int>(h_qlod_full.size()),
+                     h_qlod_full.data(), static_cast<int>(h_qlod_full.size()), /*cachelod=*/nullptr,
+                     /*cachelod_len=*/0, /*block_table=*/nullptr, /*block_size=*/-1, /*max_blocks_per_seq=*/-1,
+                     /*qlod_device=*/d_qlod_full, /*kvlod_device=*/d_qlod_full)));
+  }
+  XPU_CHECK(xpu_wait(stream));
+
+  // Under test: extend — q = new tokens, kv = cached prefix (via block_table) + new tokens.
+  {
+    XpuTimer timer(fmt::format("XpuFlashAttentionContext<{}> extend", dtype_tag), stream);
+    ASSERT_EQ(0, (XpuFlashAttentionContext<T, T, int32_t>(
+                     ctx, dq_new, dk_new, dv_new, k_cache, v_cache, d_out_new, /*batch_num=*/2, /*max_seq_q=*/N0,
+                     /*max_seq_kv=*/F0, /*max_seq_cache=*/0, H, KVH, D, /*is_causal=*/true, softmax_scale,
+                     h_qlod_new.data(), static_cast<int>(h_qlod_new.size()), h_kvlod_new.data(),
+                     static_cast<int>(h_kvlod_new.size()), /*cachelod=*/nullptr, /*cachelod_len=*/0, d_block_table,
+                     block_size, max_blocks_per_seq, /*qlod_device=*/d_qlod_new, /*kvlod_device=*/d_kvlod_new)));
+  }
+  XPU_CHECK(xpu_wait(stream));
+
+  // Cast outputs back to float, copy to host.
+  ASSERT_EQ(0, (XpuCast<T, float>(xpuctx, d_out_full, df_out_full, out_full_elems)));
+  ASSERT_EQ(0, (XpuCast<T, float>(xpuctx, d_out_new, df_out_new, out_new_elems)));
+  XPU_CHECK(xpu_wait(stream));
+  std::vector<float> h_out_full(out_full_elems), h_out_new(out_new_elems);
+  XPU_CHECK(xpu_memcpy(h_out_full.data(), df_out_full, out_full_elems * sizeof(float), XPU_DEVICE_TO_HOST));
+  XPU_CHECK(xpu_memcpy(h_out_new.data(), df_out_new, out_new_elems * sizeof(float), XPU_DEVICE_TO_HOST));
+
+  // extend row -> oracle row (same absolute position within its sequence).
+  const std::vector<std::pair<int64_t, int64_t>> row_map = {
+      {0, P0}, {1, P0 + 1}, {2, P0 + 2},           // seq0 new tokens -> full rows 5,6,7
+      {3, F0 + P1}, {4, F0 + P1 + 1}};             // seq1 new tokens -> full rows 10,11
+  int mismatches = 0;
+  float max_abs_diff = 0.0f;
+  const int64_t n = static_cast<int64_t>(row_map.size()) * orow;
+  for (const auto& [ext_row, ora_row] : row_map) {
+    for (int64_t c = 0; c < orow; ++c) {
+      const float a = h_out_new[ext_row * orow + c];
+      const float b = h_out_full[ora_row * orow + c];
+      ASSERT_TRUE(std::isfinite(a)) << dtype_tag << ": NaN/Inf in extend output row " << ext_row << " col " << c;
+      ASSERT_TRUE(std::isfinite(b)) << dtype_tag << ": NaN/Inf in oracle output row " << ora_row << " col " << c;
+      const float d = std::fabs(a - b);
+      max_abs_diff = std::max(max_abs_diff, d);
+      if (d > tol) {
+        if (mismatches < 5) {
+          KLLM_LOG_INFO << fmt::format("{} extend mismatch ext_row={} ora_row={} col={}: extend={:.5f} oracle={:.5f} "
+                                       "diff={:.5f}",
+                                       dtype_tag, ext_row, ora_row, c, a, b, d);
+        }
+        ++mismatches;
+      }
+    }
+  }
+  KLLM_LOG_INFO << fmt::format("FlashAttentionContext extend<{}>: max_abs_diff={:.5f} mismatches={}/{}", dtype_tag,
+                               max_abs_diff, mismatches, n);
+  EXPECT_LT(mismatches, n / 20) << dtype_tag
+                                << ": extend (q_seq_len!=kv_seq_len, cached prefix via block_table) diverges from the "
+                                   "full-prefill oracle — per-seq prefix_len/block_table segmentation bug in "
+                                   "XpuFlashAttentionContext extend mode";
+
+  XPU_CHECK(xpu_free(df_q_full));
+  XPU_CHECK(xpu_free(df_k_full));
+  XPU_CHECK(xpu_free(df_v_full));
+  XPU_CHECK(xpu_free(df_out_full));
+  XPU_CHECK(xpu_free(df_q_new));
+  XPU_CHECK(xpu_free(df_k_new));
+  XPU_CHECK(xpu_free(df_v_new));
+  XPU_CHECK(xpu_free(df_out_new));
+  XPU_CHECK(xpu_free(df_k_prefix));
+  XPU_CHECK(xpu_free(df_v_prefix));
+  XPU_CHECK(xpu_free(dq_full));
+  XPU_CHECK(xpu_free(dk_full));
+  XPU_CHECK(xpu_free(dv_full));
+  XPU_CHECK(xpu_free(d_out_full));
+  XPU_CHECK(xpu_free(dq_new));
+  XPU_CHECK(xpu_free(dk_new));
+  XPU_CHECK(xpu_free(dv_new));
+  XPU_CHECK(xpu_free(d_out_new));
+  XPU_CHECK(xpu_free(dk_prefix));
+  XPU_CHECK(xpu_free(dv_prefix));
+  XPU_CHECK(xpu_free(k_cache));
+  XPU_CHECK(xpu_free(v_cache));
+  XPU_CHECK(xpu_free(d_slots));
+  XPU_CHECK(xpu_free(d_block_table));
+  XPU_CHECK(xpu_free(d_qlod_full));
+  XPU_CHECK(xpu_free(d_qlod_new));
+  XPU_CHECK(xpu_free(d_kvlod_new));
+}
+
+TEST_F(KunlunAttentionKernelTest, FlashAttentionContextExtendFp16Consistency) {
+  RunFlashAttentionContextExtendConsistency<float16>(ctx, xpuctx, stream, /*tol=*/2e-2f, "fp16");
+}
+
+TEST_F(KunlunAttentionKernelTest, FlashAttentionContextExtendBf16Consistency) {
+  RunFlashAttentionContextExtendConsistency<bfloat16>(ctx, xpuctx, stream, /*tol=*/5e-2f, "bf16");
 }
 
 #endif  // ENABLE_KUNLUN

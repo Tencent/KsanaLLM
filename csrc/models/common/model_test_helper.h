@@ -90,7 +90,7 @@ class FakeModel {
     forwarding_context_.UpdateBeforeForward(forward_reqs, run_mode);
     LookupEmbedding();
     model_->Forward(residual_buffer_, forwarding_context_);
-    forwarding_context_.UpdateAfterForward(forward_reqs);
+    forwarding_context_.UpdateAfterForward(forward_reqs, run_mode);
     return Status();
   }
 

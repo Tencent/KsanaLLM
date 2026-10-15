@@ -104,9 +104,40 @@ Status DeepSeekV41WeightLoader::ProcessV41OwnedWeights(
       continue;
     }
 
-    // Everything else claimed here is replicated on every rank: `engram.wkv.{weight,weight_scale_inv}`,
-    // `engram.q_weight`, `engram.k_weight` (the Engram module all-reduces the fetched rows instead of
-    // sharding the projection) and the un-fused compressor `wkv` of the ratio<=1 layers.
+    // Column-parallel Engram wkv: the projection's output dim (rows of the [N, K] weight) is
+    // always split across the TP ranks.
+    const bool is_engram_wkv_scale = weight_name.find(".engram.wkv.weight_scale_inv") != std::string::npos;
+    const bool is_engram_wkv_value =
+        !is_engram_wkv_scale && weight_name.find(".engram.wkv.weight") != std::string::npos;
+    if (is_engram_wkv_scale || is_engram_wkv_value) {
+      KLLM_CHECK_WITH_INFO(deepseek_v41_config_ != nullptr && deepseek_v41_config_->mhc != nullptr,
+                           "Engram wkv sharding needs the V4.1 mhc config");
+      if (is_engram_wkv_value) {
+        KLLM_CHECK_WITH_INFO(host_weight_tensor.dtype == DataType::TYPE_FP8_E4M3,
+                             "Engram wkv sharding requires fp8 weights, got a different dtype");
+      } else if (is_engram_wkv_scale) {
+        // PreProcessModelWeights has already converted E8M0 scales to fp32; anything else
+        // reaching the sharding path would be reinterpreted by the blockwise-fp8 kernels.
+        KLLM_CHECK_WITH_INFO(host_weight_tensor.dtype == DataType::TYPE_FP32,
+                             "Engram wkv sharding requires fp32 blockwise scales, got a different dtype");
+      }
+      const size_t tp = context_->global->GetTensorParallelSize();
+      const size_t kv_width =
+          (static_cast<size_t>(deepseek_v41_config_->mhc->hc_mult) + 1) * deepseek_v41_config_->hidden_units;
+      KLLM_CHECK_WITH_INFO(kv_width % tp == 0 && (kv_width / tp) % 64 == 0,
+                           fmt::format("Engram wkv cannot be column-sharded at TP{}: kv_width {} must split into "
+                                       "64-aligned slices",
+                                       tp, kv_width));
+      Tensor dev_tensor;
+      STATUS_CHECK_RETURN(
+          weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, tp, /*transpose=*/false));
+      device_model_weights[weight_name] = dev_tensor;
+      KLLM_LOG_INFO << fmt::format("V4.1: [TP{}] column-sharded Engram wkv tensor: {}, shape: {}", tp, weight_name,
+                                   Vector2Str(std::vector<size_t>(dev_tensor.shape)));
+      continue;
+    }
+
+    // `engram.q_weight`, `engram.k_weight` are replicated on every rank.
     CopyReplicatedWeightToDevice(weight_name, host_weight_tensor, device_model_weights);
     // The bf16 compressor wkv feeds the plain cublas gemm, do transpose here.
     if (weight_name.find("compressor.wkv.weight") != std::string::npos &&

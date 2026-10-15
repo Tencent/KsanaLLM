@@ -601,12 +601,8 @@ Status DeepSeekV41Model::CreateEngram(LayerCreationContext& creation_context, co
                 << ", head_dim=" << engram_config.engram_head_dim;
 
   // TP > 1: the embedding table is row-sharded and each rank gathers only its
-  // own shard.  An all-reduce (inside ApplyLayer, after Dequant) reconstructs
-  // the full embedding before the wkv projection.  The wkv weight, q_weight,
-  // and k_weight are NOT TP-split (their names do not match any TP pattern in
-  // the weight loader), so every rank has full copies.  Residual is replicated
-  // by per-layer AllReduce.  Therefore all gate inputs are identical across
-  // ranks — no gate scalar all-reduce is needed.
+  // own shard. An all-reduce (inside ApplyLayer, after Dequant) reconstructs
+  // the full embedding before the wkv projection.
   const int tp = static_cast<int>(creation_context.context->global->GetTensorParallelSize());
   if (tp > 1) {
     KLLM_LOG_INFO << fmt::format(
@@ -628,6 +624,10 @@ Status DeepSeekV41Model::CreateEngram(LayerCreationContext& creation_context, co
       if (!entry.is_regular_file()) continue;
       const auto& path = entry.path();
       if (path.extension() != ".safetensors") continue;
+      // Download tools leave hidden sidecar files like `.etag.<shard>.safetensors` (a ~40-byte
+      // hash) next to each shard; they match the extension but are not checkpoint files.
+      const auto filename = path.filename().native();
+      if (!filename.empty() && filename.front() == '.') continue;
 
       auto m = std::make_unique<SafetensorMmap>(path.string());
       if (!m->IsValid()) {
@@ -736,15 +736,12 @@ std::vector<EngramStepRequest> BuildEngramRequests(const std::vector<ForwardRequ
     const size_t skip = std::min(req.GetSkipTokenNum(), total_tokens);
 
     EngramStepRequest r;
-    r.req_id = req.req_id;
 
     // All cached: nothing new to hash.
     if (skip >= total_tokens) {
       continue;
     }
 
-    // EngramModule keys n-gram boundaries off `history` / `history_size`; `start_pos` is not
-    // read by the module today, so it stays 0.
     const size_t history_cap = max_ngram > 0 ? static_cast<size_t>(max_ngram - 1) : 0;
 
     if (skip > 0) {
@@ -769,14 +766,12 @@ std::vector<EngramStepRequest> BuildEngramRequests(const std::vector<ForwardRequ
       }
       r.token_ids = tokens.data() + skip;
       r.token_num = total_tokens - skip;
-      r.start_pos = 0;
     } else {
       // Prefill first step: no prefix, n-grams are self-contained within the batch.
       r.history = nullptr;
       r.history_size = 0;
       r.token_ids = tokens.data();
       r.token_num = total_tokens;
-      r.start_pos = 0;
     }
 
     if (image_token_id >= 0 && token_tags_storage != nullptr) {
@@ -876,8 +871,8 @@ Status DeepSeekV41Model::LoadEngramLayerWeights(int layer_idx, LayerCreationCont
                               static_cast<int>(weights.embed_weight.dtype)));
   }
 
-  KLLM_LOG_INFO << fmt::format("Loaded engram embed.weight for layer {} via mmap (shape=[{}, {}], dtype={})",
-                               layer_idx, weights.embed_weight.shape[0], weights.embed_weight.shape[1],
+  KLLM_LOG_INFO << fmt::format("Loaded engram embed.weight for layer {} via mmap (shape=[{}, {}], dtype={})", layer_idx,
+                               weights.embed_weight.shape[0], weights.embed_weight.shape[1],
                                embed_is_fp8 ? "fp8_e4m3" : "fp16");
   if (embed_is_fp8) {
     KLLM_LOG_INFO << fmt::format("Loaded engram embed.scale for layer {} via mmap (shape=[{}, {}])", layer_idx,

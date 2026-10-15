@@ -6,6 +6,7 @@
 #include <chrono>
 #include <thread>
 
+#include "profiler/reporter.h"
 #include "profiler/timer.h"
 #include "utils/logger.h"
 #include "utils/request.h"
@@ -49,8 +50,74 @@ void PdV2PrefillCompletion::Admit(uint64_t req_id, const std::shared_ptr<Request
   entry.expected_node_reports = expected_node_reports == 0 ? 1 : expected_node_reports;
   entry.expected_local_barrier_reports = expected_local_barrier_reports == 0 ? 1 : expected_local_barrier_reports;
   entry.admit_time = std::chrono::steady_clock::now();
+  if (deps_.is_entry && deps_.on_kv_settled_fn) {
+    KvSettleEntry settle;
+    settle.expected_local = entry.expected_local_barrier_reports;
+    settle.expected_nodes = entry.expected_node_reports;
+    settle.admit_time = entry.admit_time;
+    state_->kv_settle[req_id] = std::move(settle);
+  }
   state_->alive[req_id] = std::move(entry);
   ++state_->num_admitted;
+}
+
+bool PdV2PrefillCompletion::AdvanceKvSettleOnLocalBarrierUnlocked(uint64_t req_id) {
+  auto it = state_->kv_settle.find(req_id);
+  if (it == state_->kv_settle.end()) return false;
+  auto& e = it->second;
+  ++e.received_local;
+  if (e.received_local >= e.expected_local) {
+    e.reported_nodes.insert(kEntryNodeRank);
+  }
+  if (e.reported_nodes.size() < e.expected_nodes) return false;
+  state_->kv_settle.erase(it);
+  return true;
+}
+
+bool PdV2PrefillCompletion::AdvanceKvSettleOnWorkerUnlocked(uint64_t req_id, uint32_t node_rank) {
+  auto it = state_->kv_settle.find(req_id);
+  if (it == state_->kv_settle.end()) return false;
+  auto& e = it->second;
+  if (node_rank == kEntryNodeRank || node_rank >= e.expected_nodes) return false;
+  if (!e.reported_nodes.insert(node_rank).second) return false;
+  if (e.reported_nodes.size() < e.expected_nodes) return false;
+  state_->kv_settle.erase(it);
+  return true;
+}
+
+void PdV2PrefillCompletion::SweepKvSettleTimeouts() {
+  struct TimedOut {
+    uint64_t req_id;
+    bool deadline_started;
+    uint32_t local_received;
+    uint32_t local_expected;
+    uint32_t node_received;
+    uint32_t node_expected;
+  };
+  std::vector<TimedOut> timed_out_entries;
+  {
+    std::lock_guard<std::mutex> lk(state_->mu);
+    const auto now = std::chrono::steady_clock::now();
+    const auto since = [now](std::chrono::steady_clock::time_point t) {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(now - t);
+    };
+    for (auto& [req_id, e] : state_->kv_settle) {
+      const bool timed_out = e.deadline_started ? (since(e.deadline_time) >= deps_.kv_done_timeout)
+                                                : (since(e.admit_time) >= deps_.overall_timeout);
+      if (!timed_out || e.timeout_logged) continue;
+      e.timeout_logged = true;
+      timed_out_entries.push_back({req_id, e.deadline_started, e.received_local, e.expected_local,
+                                   static_cast<uint32_t>(e.reported_nodes.size()), e.expected_nodes});
+    }
+  }
+  for (const auto& entry : timed_out_entries) {
+    REPORT_COUNTER(
+        entry.deadline_started ? "pd_v2_kv_settle_timeout_kv_done_num" : "pd_v2_kv_settle_timeout_overall_num", 1);
+    KLLM_LOG_ERROR << "PdV2PrefillCompletion: kv-settle " << (entry.deadline_started ? "kv-done" : "overall")
+                   << " timeout req_id=" << entry.req_id << " local_barrier=" << entry.local_received << "/"
+                   << entry.local_expected << " node_reports=" << entry.node_received << "/" << entry.node_expected
+                   << ", retaining source resources until all transfer barriers settle";
+  }
 }
 
 void PdV2PrefillCompletion::MaybeMarkNodeDone(PendingEntry* entry, uint8_t status) {
@@ -68,6 +135,15 @@ void PdV2PrefillCompletion::MaybeMarkNodeDone(PendingEntry* entry, uint8_t statu
 
 void PdV2PrefillCompletion::OnBarrierDone(int64_t req_id, uint8_t status,
                                            uint32_t expected_local_barrier_reports) {
+  if (deps_.is_entry && deps_.on_kv_settled_fn) {
+    bool settled = false;
+    {
+      std::lock_guard<std::mutex> lk(state_->mu);
+      settled = AdvanceKvSettleOnLocalBarrierUnlocked(static_cast<uint64_t>(req_id));
+    }
+    if (settled) deps_.on_kv_settled_fn(static_cast<uint64_t>(req_id));
+  }
+
   std::shared_ptr<Request> request;
   std::string peer_addr;
   PdCompleteStatus final_status = PdCompleteStatus::kOk;
@@ -144,6 +220,15 @@ void PdV2PrefillCompletion::OnBarrierDone(int64_t req_id, uint8_t status,
 }
 
 void PdV2PrefillCompletion::OnWorkerKvDone(uint64_t req_id, uint32_t node_rank, uint8_t status) {
+  if (deps_.is_entry && deps_.on_kv_settled_fn && status != kKvDoneFailedNotSettled) {
+    bool settled = false;
+    {
+      std::lock_guard<std::mutex> lk(state_->mu);
+      settled = AdvanceKvSettleOnWorkerUnlocked(req_id, node_rank);
+    }
+    if (settled) deps_.on_kv_settled_fn(req_id);
+  }
+
   std::shared_ptr<Request> request;
   std::string peer_addr;
   PdCompleteStatus final_status = PdCompleteStatus::kOk;
@@ -183,6 +268,9 @@ void PdV2PrefillCompletion::OnWorkerKvDone(uint64_t req_id, uint32_t node_rank, 
 }
 
 void PdV2PrefillCompletion::SweepTimeouts() {
+  if (deps_.is_entry && deps_.on_kv_settled_fn) {
+    SweepKvSettleTimeouts();
+  }
   std::vector<uint64_t> timed_out;
   {
     std::lock_guard<std::mutex> lk(state_->mu);
@@ -200,7 +288,7 @@ void PdV2PrefillCompletion::SweepTimeouts() {
       };
       const bool timed_out_flag = e.kv_deadline_started ? (since(e.kv_deadline_time) >= deps_.kv_done_timeout)
                                                         : (since(e.admit_time) >= deps_.overall_timeout);
-      if (timed_out_flag) {
+      if (timed_out_flag && !e.timeout_reported) {
         timed_out.push_back(kv.first);
       }
     }
@@ -236,12 +324,20 @@ void PdV2PrefillCompletion::SweepTimeouts() {
         }
       }
       entry.barrier_status = PdCompleteStatus::kFailed;
-      entry.barrier_done = true;
-      entry.tokens_ready = true;
-      ready = TryCompleteUnlocked(state_.get(), req_id, &request, &peer_addr, &final_status, &final_tokens);
-      if (ready && !deps_.is_entry) report_worker = MarkReportedUnlocked(state_.get(), req_id);
+      entry.timeout_reported = true;
+      if (!deps_.is_entry) {
+        report_worker = true;
+        ready = true;
+      } else {
+        entry.barrier_done = true;
+        entry.tokens_ready = true;
+        ready = TryCompleteUnlocked(state_.get(), req_id, &request, &peer_addr, &final_status, &final_tokens);
+      }
     }
     if (!ready) continue;
+    REPORT_COUNTER(kv_deadline_started ? "pd_v2_prefill_completion_timeout_kv_done_num"
+                                       : "pd_v2_prefill_completion_timeout_overall_num",
+                   1);
     KLLM_LOG_WARNING << "PdV2PrefillCompletion: " << (kv_deadline_started ? "kv-done" : "overall")
                      << " timeout req_id=" << req_id << " is_entry=" << deps_.is_entry
                      << " tokens_ready=" << tokens_ready << " local_barrier=" << local_received << "/" << local_expected
@@ -251,8 +347,7 @@ void PdV2PrefillCompletion::SweepTimeouts() {
       DoSendPrefillComplete(deps_.connector, deps_.snapshot_fn, request, peer_addr, final_status,
                             std::move(final_tokens), req_id);
     } else if (report_worker && deps_.report_kv_done_fn) {
-      // Fail loud to the entry so it converges to kFailed without waiting out its own window.
-      deps_.report_kv_done_fn(req_id, 1);
+      deps_.report_kv_done_fn(req_id, kKvDoneFailedNotSettled);
     }
   }
 }
@@ -349,6 +444,11 @@ void PdV2PrefillCompletion::OnRequestFinished(std::weak_ptr<SharedState> state_w
   bool ready = false;
   {
     std::lock_guard<std::mutex> lk(state->mu);
+    auto settle_it = state->kv_settle.find(req_id);
+    if (settle_it != state->kv_settle.end() && !settle_it->second.deadline_started) {
+      settle_it->second.deadline_time = std::chrono::steady_clock::now();
+      settle_it->second.deadline_started = true;
+    }
     auto it = state->alive.find(req_id);
     if (it == state->alive.end()) {
       KLLM_LOG_WARNING << "PdV2PrefillCompletion::OnRequestFinished: req_id " << req_id
@@ -399,6 +499,12 @@ size_t PdV2PrefillCompletion::NumCompletedForTest() const {
 size_t PdV2PrefillCompletion::NumAliveForTest() const {
   std::lock_guard<std::mutex> lk(state_->mu);
   return state_->alive.size();
+}
+
+bool PdV2PrefillCompletion::KvSettleTimedOutForTest(uint64_t req_id) const {
+  std::lock_guard<std::mutex> lk(state_->mu);
+  auto it = state_->kv_settle.find(req_id);
+  return it != state_->kv_settle.end() && it->second.timeout_logged;
 }
 
 }  // namespace pd_v2

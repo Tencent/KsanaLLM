@@ -180,21 +180,58 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
   int32_t* qlod_ptr = p.qlod->GetPtr<int32_t>();
   int32_t* qlod_dev_ptr = p.qlod_device->GetPtr<int32_t>();
   int qlod_len = static_cast<int>(p.qlod->shape[0]);
-  int32_t* kvlod_ptr = qlod_ptr;
-  int32_t* kvlod_dev_ptr = qlod_dev_ptr;
-  int kvlod_len = qlod_len;
 
-  int32_t max_seq_len = *std::max_element(seq_len_host, seq_len_host + batch_size);
+  // EXTEND vs pure prefill. p.block_table != nullptr marks the EAGLE3 draft draft_step=0 batch:
+  // kv = cached prefix (in the paged draft pool) + new tokens; q = the new-token suffix. The kernel
+  // (flash_attention_context_kv_cache) derives prefix_len = kvlod[i]-qlod[i] per seq, reads that
+  // prefix from k_cache/v_cache via block_table (non-causal), takes the new k/v from k_cont/v_cont
+  // (causal), and fuses the two by LSE. Pure prefill keeps kvlod==qlod, block_table==nullptr — the
+  // call is then byte-identical to the pre-extend behaviour.
+  const bool extend = (p.block_table != nullptr);
+
+  int32_t* kvlod_ptr;
+  int32_t* kvlod_dev_ptr;
+  int kvlod_len;
+  int64_t max_seq_q;
+  int64_t max_seq_kv;
+  const T* k_cache_arg = nullptr;
+  const T* v_cache_arg = nullptr;
+  const int32_t* block_table_arg = nullptr;
+  int64_t block_size_arg = -1;
+  int64_t max_blocks_arg = -1;
+
+  if (extend) {
+    kvlod_ptr = p.kvlod->GetPtr<int32_t>();
+    kvlod_dev_ptr = p.kvlod_device->GetPtr<int32_t>();
+    kvlod_len = static_cast<int>(p.kvlod->shape[0]);
+    // max_seq_kv = max full length (kv_cached+new) from seq_len_host; max_seq_q = max new-token run
+    // from the qlod deltas (NOT seq_len_host, which holds full lengths — using it would mis-tile the
+    // prefill stage).
+    max_seq_kv = *std::max_element(seq_len_host, seq_len_host + batch_size);
+    max_seq_q = 0;
+    for (int64_t i = 0; i < batch_size; ++i) {
+      max_seq_q = std::max<int64_t>(max_seq_q, static_cast<int64_t>(qlod_ptr[i + 1] - qlod_ptr[i]));
+    }
+    k_cache_arg = k_cache;  // draft pool K base (p.k_cache_blocks_base, routed by use_draft_kv_pool_)
+    v_cache_arg = v_cache;  // draft pool V base
+    block_table_arg = p.block_table->GetPtr<int32_t>();
+    block_size_arg = static_cast<int64_t>(block_token_num_);
+    max_blocks_arg = static_cast<int64_t>(atb_attention_attr_ptr[1]);  // max_num_blocks_per_query
+  } else {
+    kvlod_ptr = qlod_ptr;
+    kvlod_dev_ptr = qlod_dev_ptr;
+    kvlod_len = qlod_len;
+    max_seq_kv = max_seq_q = *std::max_element(seq_len_host, seq_len_host + batch_size);
+  }
   // alpha = 1.0 because the xfa kernel internally applies 1/sqrt(head_dim).
   // See history note in xsglang reference: passing 1/sqrt(d) here would double-scale.
   float softmax_scale = 1.0f;
 
   int ret = XpuFlashAttentionContext<T, T, int32_t>(
-      xctx, q_cont, k_cont, v_cont,
-      /*k_cache=*/nullptr, /*v_cache=*/nullptr, output_ptr, batch_size, max_seq_len, max_seq_len, /*max_seq_cache=*/0,
-      num_heads_, num_kv_heads_, head_size_, is_causal_, softmax_scale, qlod_ptr, qlod_len, kvlod_ptr, kvlod_len,
-      /*cachelod=*/nullptr, /*cachelod_len=*/0,
-      /*block_table=*/nullptr, /*block_size=*/-1, /*max_blocks_per_seq=*/-1,
+      xctx, q_cont, k_cont, v_cont, k_cache_arg, v_cache_arg, output_ptr, batch_size, max_seq_q, max_seq_kv,
+      /*max_seq_cache=*/0, num_heads_, num_kv_heads_, head_size_, is_causal_, softmax_scale, qlod_ptr, qlod_len,
+      kvlod_ptr, kvlod_len,
+      /*cachelod=*/nullptr, /*cachelod_len=*/0, block_table_arg, block_size_arg, max_blocks_arg,
       /*qlod_device=*/qlod_dev_ptr, /*kvlod_device=*/kvlod_dev_ptr);
   if (ret != 0) {
     KLLM_LOG_ERROR << "FlashAttentionLayer: XpuFlashAttentionContext failed, ret=" << ret;

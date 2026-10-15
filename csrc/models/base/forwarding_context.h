@@ -58,10 +58,10 @@ struct ForwardingBuffers {
   //     by avoiding recomputation of previously calculated key-value pairs during inference.
   //     The buffer supports both paged attention and continuous memory layouts for optimal
   //     memory utilization and access patterns.
-  TensorBuffer* hidden_buffer_0;
-  TensorBuffer* hidden_buffer_1;
-  TensorBuffer* shared_buffer;
-  TensorBuffer* kv_cache_buffer;
+  TensorBuffer* hidden_buffer_0 = nullptr;
+  TensorBuffer* hidden_buffer_1 = nullptr;
+  TensorBuffer* shared_buffer = nullptr;
+  TensorBuffer* kv_cache_buffer = nullptr;
 
   // Partial block prefix buffer for attn_res [max_token_num, hidden_units].
   TensorBuffer* prefix_residual_buffer = nullptr;
@@ -125,7 +125,10 @@ class ForwardingContext {
   // Preprocess 线程: 在 slot 对应 H2D stream 上完成 ParseFromRequests (与 Execute forward 重叠)。
   void PrepareModelInputGpu(const std::vector<ForwardRequest>& forward_reqs, RunMode run_mode, size_t model_input_slot);
 
-  void UpdateAfterForward(std::vector<ForwardRequest>& forward_reqs);
+  // run_mode comes from the call site (the forward's own mode): non-main run modes write the compact
+  // draft logits layout. Default kMain covers target-head-only paths (e.g. LmHeadPost) where the
+  // target layout is the correct one regardless of the surrounding run mode.
+  void UpdateAfterForward(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode = RunMode::kMain);
 
   // Set the inflight resource manager reference, propagated from ExecutorRuntime.
   void SetInflightResourceManager(InflightResourceManager* mgr) {
@@ -224,7 +227,7 @@ class ForwardingContext {
   AttentionForwardContext attn_ctx_;
 
   // Buffers for temporary buffers during the whole model inference
-  ForwardingBuffers* buffers_;
+  ForwardingBuffers* buffers_ = nullptr;
 
   // The cache layout of every kv cache block.
   std::shared_ptr<BaseModelCacheLayout> block_cache_layout_ = nullptr;
@@ -234,6 +237,12 @@ class ForwardingContext {
 
   // Vocab size aligned and padded with tensor_para_size
   size_t vocab_size_pad_;
+
+  // EAGLE3 pruned-draft head vocabulary (hot-token subset of vocab_size_). Falls back to vocab_size_.
+  size_t draft_vocab_size_ = 0;
+
+  // draft_vocab_size_ aligned/padded with tensor_para_size
+  size_t draft_vocab_size_pad_ = 0;
 
   // mark state for sched event recording
   bool is_forwarding_layers_ = false;

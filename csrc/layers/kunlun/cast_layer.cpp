@@ -41,6 +41,10 @@ Status CastLayer::ForwardT(const Tensor* input, size_t byte_offset, size_t vocab
 
 Status CastLayer::Forward(const Tensor* input, size_t byte_offset, size_t vocab_size, size_t vocab_size_pad,
                           Tensor* output, const LayerExecContext& exec_ctx) {
+  // 无融合kernel，需要额外buffer，暂不实现。
+  KLLM_CHECK_WITH_INFO(vocab_size == vocab_size_pad,
+                       fmt::format("Kunlun CastLayer does not support vocab_size ({}) not divisible by "
+                                   "tensor_parallel_size (padded to {}).", vocab_size, vocab_size_pad));
   DISPATCH_BY_3_DTYPE(inter_data_type_, ForwardT, input, byte_offset, vocab_size, vocab_size_pad, output);
 }
 

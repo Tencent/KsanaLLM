@@ -33,8 +33,22 @@ namespace pd_v2 {
 // 由本类全程持有 —— Admit() 时把 shared_ptr<Request> 存入 alive 表，直到 barrier 与 sampler
 // 两个 gate 都就绪后，在 TryCompleteUnlocked() 中连同发送一起 erase 释放。因此 InferRequest
 // 不再需要额外 pin 住 Request（原 SetRequestOwner 已删除）。
+//
+// 释放时机的安全性：tokens_ready 由 request 的 waiter 回调触发，而 waiter->Notify 经
+// 调度器 StopRequest 的 HasInflightTask 延迟，恒在 in-flight 执行任务（含 ModelDriver
+// 的采样/IPC drain，如 UpdateSamplingOutput 写 logprobs）全部 drain 之后才触发；barrier
+// gate 要等 TENT 轮询到传输完成才上报，可早于也可晚于 tokens_ready。两 gate 取较晚者
+// 才 erase；InferRequest 另持有 Request 的 shared_ptr，故 erase 不会造成 UAF。
+//
+// KV block 的释放不由 alive 表决定：alive 条目可能在 barrier 真正到齐前被失败分支或超时
+// 提前删除。entry 节点另维护 kv_settle 表，仅在本地 barrier 与所有 PP 节点 KV-done 到齐后
+// 经 on_kv_settled_fn 通知调度器释放该请求的本地 block。
 class PdV2PrefillCompletion {
  public:
+  static constexpr uint8_t kKvDoneOk = 0;
+  static constexpr uint8_t kKvDoneFailed = 1;
+  static constexpr uint8_t kKvDoneFailedNotSettled = 2;
+
   struct Deps {
     std::shared_ptr<PdV2ConnectorInterface> connector = nullptr;
     std::function<PeerHealth()> snapshot_fn = {};
@@ -50,10 +64,21 @@ class PdV2PrefillCompletion {
     // aggregation, so a long-queued or slow-computing prefill is not spuriously
     // failed while it is still legitimately working. On a worker (is_entry=false,
     // no sampler gate) it runs from the first local barrier report instead, and
-    // expiry reports kFailed to the entry via report_kv_done_fn.
+    // expiry reports kKvDoneFailedNotSettled to the entry; the terminal
+    // barrier report follows later and is the only report that releases resources.
     std::chrono::milliseconds kv_done_timeout{30 * 1000};
     // Injected from BatchSchedulerConfig::waiting_timeout_in_ms in production.
     std::chrono::milliseconds overall_timeout{std::chrono::milliseconds::max()};
+    // Entry only. Fired when this request's KV has left every rank, on an arbitrary
+    // internal thread and outside the lock; implementations must not block.
+    // At most once per req_id, and that bound is dedup only: kv_settle is erased
+    // before the call (AdvanceKvSettleOnLocalBarrierUnlocked /
+    // AdvanceKvSettleOnWorkerUnlocked), so a repeated barrier or worker report does
+    // not fire again. Do not read the single delivery as any semantic beyond dedup,
+    // including that the request is still tracked.
+    // A miss is allowed. The scheduler may already have released the request, or the
+    // request was never held. Implementations must tolerate an unknown req_id.
+    std::function<void(uint64_t req_id)> on_kv_settled_fn = {};
   };
 
   explicit PdV2PrefillCompletion(Deps deps);
@@ -74,6 +99,7 @@ class PdV2PrefillCompletion {
   size_t NumAdmittedForTest() const;
   size_t NumCompletedForTest() const;
   size_t NumAliveForTest() const;
+  bool KvSettleTimedOutForTest(uint64_t req_id) const;
 
  private:
   static constexpr uint32_t kEntryNodeRank = 0;
@@ -98,11 +124,26 @@ class PdV2PrefillCompletion {
     // measured from here rather than from admit_time.
     std::chrono::steady_clock::time_point kv_deadline_time{};
     bool kv_deadline_started = false;
+    bool timeout_reported = false;
+  };
+
+  // Entry-side KV-send settle tracking, independent of alive so that an early
+  // alive erase (failure / timeout) never drops the release signal.
+  struct KvSettleEntry {
+    uint32_t expected_local = 1;
+    uint32_t received_local = 0;
+    uint32_t expected_nodes = 1;
+    std::set<uint32_t> reported_nodes;
+    std::chrono::steady_clock::time_point admit_time{};
+    std::chrono::steady_clock::time_point deadline_time{};
+    bool deadline_started = false;
+    bool timeout_logged = false;
   };
 
   struct SharedState {
     mutable std::mutex mu;
     std::unordered_map<uint64_t, PendingEntry> alive;
+    std::unordered_map<uint64_t, KvSettleEntry> kv_settle;
     size_t num_admitted = 0;
     size_t num_completed = 0;
     // Worker only: req_ids already reported to the entry. Outlives the alive entry so a late
@@ -140,6 +181,13 @@ class PdV2PrefillCompletion {
   // 兜底：汇报或回调丢失时条目永远凑不齐 gate，超时后强制按 kFailed 完成并清理，
   // 避免 decode 无限等待及 alive 表泄漏。
   void SweepTimeouts();
+
+  // kv_settle 推进：返回 true 表示该请求刚好凑齐并已从表中删除，调用方须在锁外回调
+  // on_kv_settled_fn。调用方须持有 state_->mu。
+  bool AdvanceKvSettleOnLocalBarrierUnlocked(uint64_t req_id);
+  bool AdvanceKvSettleOnWorkerUnlocked(uint64_t req_id, uint32_t node_rank);
+  // 超时仅记录故障；未收到实际 settle 信号时不能释放传输源资源。
+  void SweepKvSettleTimeouts();
 
   Deps deps_;
   std::shared_ptr<SharedState> state_;

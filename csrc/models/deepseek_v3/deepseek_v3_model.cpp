@@ -518,13 +518,8 @@ Status DeepSeekV3Model::LayerForward(ForwardingContext& forwarding_context, cons
           /* need_add_residual_after_mlp */ layer_idx == forwarding_context.GetPipelineConfig().upper_layer_idx ||
               aux_slot >= 0));
       if (aux_slot >= 0) {
-        STATUS_CHECK_RETURN(eagle3_draft_->CaptureAuxHidden(aux_slot, residual_buffer, forwarding_context));
+        STATUS_CHECK_RETURN(eagle3_draft_->CaptureAuxHidden(aux_slot, residual_buffer));
       }
-    }
-    // Marks the captures as belonging to this iteration, so the next draft step knows to run `fc` over
-    // them rather than chain from a stale previous draft output.
-    if (eagle3_draft_) {
-      eagle3_draft_->MarkAuxHiddenCaptured();
     }
   } else if (run_mode == RunMode::kNextN) {
     forwarding_context.SetIsForwardingLayers(false);  // Don't record ForwardingLayers event

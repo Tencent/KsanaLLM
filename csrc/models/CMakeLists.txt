@@ -70,17 +70,31 @@ if(WITH_STANDALONE_TEST)
       SRCS ${PROJECT_SOURCE_DIR}/csrc/models/eagle3/eagle3_llama_decoder_layer_test.cpp ${MODEL_TEST_MAIN}
       DEPS ${MODELS_TEST_DEPS}
       LIBS ${MODELS_TEST_LIBS})
+  endif()
+  # eagle3 draft runtime / weight-loader tests build on both CUDA and Kunlun.
+  # (weight-loader test synthesizes checkpoints via pybind, so it needs the torch libs.)
+  if(WITH_CUDA OR WITH_KUNLUN)
+    if(WITH_CUDA)
+      set(EAGLE3_DRAFT_TEST_LIBS ${MODELS_TEST_LIBS})
+      # Torch_DIR -> <site-packages>/torch/share/cmake/Torch; site-packages is four levels up.
+      get_filename_component(EAGLE3_TEST_TORCH_SITE_PACKAGES "${Torch_DIR}/../../../.." ABSOLUTE)
+    else()
+      set(EAGLE3_DRAFT_TEST_LIBS ${TORCH_LIBRARIES})
+      # Kunlun (cmake/kunlun.cmake) sets _TORCH_DIR = <site-packages>/torch; site-packages is one level up.
+      get_filename_component(EAGLE3_TEST_TORCH_SITE_PACKAGES "${_TORCH_DIR}/.." ABSOLUTE)
+    endif()
     cpp_test(eagle3_draft_runtime_test
       SRCS ${PROJECT_SOURCE_DIR}/csrc/models/eagle3/eagle3_draft_runtime_test.cpp ${MODEL_TEST_MAIN}
       DEPS ${MODELS_TEST_DEPS}
-      LIBS ${MODELS_TEST_LIBS})
+      LIBS ${EAGLE3_DRAFT_TEST_LIBS})
     cpp_test(eagle3_draft_weight_loader_test
       SRCS ${PROJECT_SOURCE_DIR}/csrc/models/eagle3/eagle3_draft_weight_loader_test.cpp ${MODEL_TEST_MAIN}
       DEPS ${MODELS_TEST_DEPS}
-      LIBS ${MODELS_TEST_LIBS})
-    get_filename_component(EAGLE3_TEST_TORCH_SITE_PACKAGES "${Torch_DIR}/../../../.." ABSOLUTE)
+      LIBS ${EAGLE3_DRAFT_TEST_LIBS})
     target_compile_definitions(eagle3_draft_weight_loader_test PRIVATE
       EAGLE3_TEST_TORCH_SITE_PACKAGES="${EAGLE3_TEST_TORCH_SITE_PACKAGES}")
+  endif()
+  if(WITH_CUDA)
     cpp_test(fake_weight_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/fake_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   endif()
   cpp_test(qwen3_5_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5/qwen3_5_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

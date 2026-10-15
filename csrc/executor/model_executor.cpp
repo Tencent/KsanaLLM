@@ -93,6 +93,12 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
       model_instance_->Forward(model_weight_, InferStage::kDecode, model_input->reqs, hidden_unit,
                                model_input->run_mode, slot, prev_ring_dev, gpu_input_already_prepared);
 #else
+  // KUNLUN splits each main/draft step into a kContext then a kDecode sub-forward. The draft's aux/chain
+  // storage is row-0-anchored per sub-forward, so without staging, kDecode would overwrite kContext at row 0.
+  // Feed the draft the running row base of the preceding stage: 0 for kContext (always first), the kContext
+  // row count for kDecode. Row count of a stage = sum of forwarded token lengths over its requests. Non-EAGLE3
+  // models no-op SetDraftRowOffset, so this is inert for them.
+  size_t draft_row_offset = 0;
   for (const auto& stage : {InferStage::kContext, InferStage::kDecode}) {
     std::vector<ForwardRequest> stage_reqs;
     stage_reqs.reserve(model_input->reqs.size());
@@ -104,11 +110,15 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
     if (stage_reqs.empty()) {
       continue;
     }
+    model_instance_->GetBaseModel()->SetDraftRowOffset(draft_row_offset);
     const Status status =
         model_instance_->Forward(model_weight_, stage, stage_reqs, hidden_unit, model_input->run_mode,
                                  slot, prev_ring_dev, gpu_input_already_prepared);
     if (!status.OK()) {
       result_status = status;
+    }
+    for (const auto& req : stage_reqs) {
+      draft_row_offset += req.GetInputIdsLength();
     }
   }
 #endif

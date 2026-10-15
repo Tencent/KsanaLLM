@@ -45,6 +45,9 @@ class MtpGatherIndexBuilder : public GatherIndexBuilderInterface {
   // Valid only after BuildGatherIndices has been called.
   Tensor* GetGatherTensor() override;
 
+  // Drop all recorded per-request positions (start of a fresh main forward / scheduling step).
+  void Clear() override;
+
  private:
   size_t max_token_num_;
   std::shared_ptr<Context> context_;

@@ -145,6 +145,14 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
     // The physical Draft pool contains one layer even though it executes at
     // the Target's nextn layer index.
     draft_kv_cache_layer_offsets_.push_back(draft_layout->GetKvCacheLayerOffsets(0, "attention"));
+#if defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
+    // Cache the draft MHA geometry for PrepareATBDraftKVCache's k/v base shape.
+    if (base_cfg_->eagle3 != nullptr && base_cfg_->eagle3->kv_head_num > 0) {
+      draft_kv_head_num_ =
+          DivRoundUp(base_cfg_->eagle3->kv_head_num, runtime_config.parallel_basic_config.attn_tensor_parallel_size);
+      draft_size_per_head_ = base_cfg_->eagle3->size_per_head;
+    }
+#endif
   }
 
   attn_dp_group_id_ = rank_ / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
@@ -334,6 +342,22 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   valid_batch_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<uint64_t>(max_batch_size)});
   layers_block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
                               {static_cast<uint64_t>(layer_num_on_node_), static_cast<uint64_t>(max_block_table_cols)});
+  // EAGLE3 draft pool ATB tensors: single layer; same capacity conventions as their target counterparts.
+  if (block_cache_layout_->IsBlockCacheTypeExist("draft-kv-cache")) {
+    draft_layers_slot_mapping =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<uint64_t>(max_slot_mapping_dim)});
+    draft_layers_block_table =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<uint64_t>(max_block_table_cols)});
+    // Placeholder shape so PrepareATBDraftKVCache's `.shape[0]` rebuild check is safe on the first
+    // call (mirrors the target k/v_cache_blocks_base init below). shape[0]=1 != draft_total_block_num,
+    // so the first draft forward rebuilds these with the real pool base pointer.
+    draft_k_cache_blocks_base =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+               {1, runtime_config.attn_backend_config.block_token_num, draft_kv_head_num_, draft_size_per_head_});
+    draft_v_cache_blocks_base =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+               {1, runtime_config.attn_backend_config.block_token_num, draft_kv_head_num_, draft_size_per_head_});
+  }
   // https://www.hiascend.com/document/detail/zh/canncommercial/80RC2/developmentguide/acce/ascendtb/ascendtb_01_0070.html
   // k/v_cache_blocks_base only support float16
   k_cache_blocks_base =
@@ -548,7 +572,12 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
 
 #if defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
   // NOTE(karlluo): please keep PrepareATBKVCache at the last of prepare process
-  PrepareATBKVCache(forward_reqs, multi_token_request_num > 0);
+  // EAGLE3 kNextN.
+  if (run_mode == RunMode::kNextN && runtime_config_.eagle3_step_num > 0) {
+    PrepareATBDraftKVCache(forward_reqs, multi_token_request_num > 0);
+  } else {
+    PrepareATBKVCache(forward_reqs, multi_token_request_num > 0);
+  }
 #endif
 }
 
@@ -916,7 +945,7 @@ void ModelInput::PrepareXDRopePos(const std::vector<ForwardRequest>& forward_req
           forward_reqs[bs_idx].forwarding_tokens->size() - forward_reqs[bs_idx].kv_cached_token_num;
       const auto pos_offset = *forward_reqs[bs_idx].xdrotary_embedding_pos_offset;
       xdrotary_embedding_pos_host.reserve(xdrotary_embedding_pos_host.size() + kXDRotaryEmbeddingPosFactor * input_len);
-      for (int i = 0; i < input_len; ++i) {
+      for (size_t i = 0; i < input_len; ++i) {
         for (int t = 0; t < kXDRotaryEmbeddingPosFactor; ++t) {
           xdrotary_embedding_pos_host.emplace_back(forward_reqs[bs_idx].kv_cached_token_num + pos_offset + i);
         }
@@ -977,6 +1006,26 @@ bool ModelInput::PrepareMixedDecodeBlockTable(const std::vector<ForwardRequest>&
   return true;
 }
 
+// ATB per-token slot convention shared by PrepareATBKVCache and PrepareATBDraftKVCache (the draft
+// path is the num_layers=1 / layer_stride=0 specialization):
+// slot = (pages[block_of_token] + layer_idx) * block_token_num + inner, at req-major column
+// 'offset + (token_idx - token_begin)'. 'pages' is used directly — the K/V factor is already baked
+// in upstream (BuildFlatKVCacheBlkIds for target, UpdateDraftFields for draft). Returns #tokens.
+size_t ModelInput::BuildPerTokenSlotRows(const ForwardRequest& req, const std::vector<int32_t>& pages,
+                                         size_t block_token_num, size_t num_layers, size_t layer_stride,
+                                         size_t token_begin, size_t offset, int32_t* out) {
+  const size_t total_tokens = req.forwarding_tokens->size();
+  for (size_t layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
+    for (size_t token_idx = token_begin; token_idx < total_tokens; ++token_idx) {
+      const int32_t inner_block_offset = static_cast<int32_t>(token_idx % block_token_num);
+      const int32_t base_blk = pages[token_idx / block_token_num];
+      out[layer_idx * layer_stride + offset + (token_idx - token_begin)] =
+          (base_blk + static_cast<int32_t>(layer_idx)) * static_cast<int32_t>(block_token_num) + inner_block_offset;
+    }
+  }
+  return total_tokens - token_begin;
+}
+
 // NOTE(zhongzhicao): attention dp not supported
 void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_reqs, bool is_multi_token_forward) {
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager = forward_reqs.front().block_allocator_manager;
@@ -1016,7 +1065,13 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
   // for multi-token forwarding: slot_mapping shape is [num_layers, all_reqs_tokens]
   // for single-token forwarding: slot_mapping shape is [num_layers, batch_size]
   size_t all_seq_len = 0;
-  size_t slot_mapping_dim_1 = is_multi_token_forward ? 0ul : batch_size;
+  // EAGLE3 / MTP target verification runs on the kPage (decode) path but carries q_seq_len =
+  // draft_num + 1 query tokens per request (GetInputIdsLength() > 1). On that path the KV write
+  // must map one slot PER new token at its logical position (like the multi-token/prefill branch),
+  // not a single slot for the last token. decode_multi_token_write flags that case so the slot
+  // construction below emits per-token slots and the single-token device +1 fast path is skipped.
+  bool decode_multi_token_write = false;
+  size_t slot_mapping_dim_1 = 0ul;
   for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
     const auto& req = forward_reqs[f_req_idx];
     seq_len_host.GetPtr<int32_t>()[f_req_idx] = req.forwarding_tokens->size();
@@ -1031,6 +1086,14 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
     } else {
       max_num_blocks_per_query = std::max(max_num_blocks_per_query, req.atb_kv_cache_base_blk_ids.size());
       last_token_index_host[f_req_idx] = f_req_idx;
+      // Plain decode contributes 1 new token; a verify request contributes draft_num + 1. Summing
+      // GetInputIdsLength() keeps dim_1 == batch_size for plain decode (unchanged) and grows it to
+      // batch_size * q_seq_len for the verify.
+      const size_t new_tokens = req.GetInputIdsLength();
+      slot_mapping_dim_1 += new_tokens;
+      if (new_tokens > 1) {
+        decode_multi_token_write = true;
+      }
     }
     all_seq_len += req.forwarding_tokens->size();
   }
@@ -1099,21 +1162,9 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
                        << " skip_tokens=" << skip_tokens << " new_tokens=" << (total_tokens - skip_tokens)
                        << " slot_mapping_dim_1=" << slot_mapping_dim_1;
 
-        for (size_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
-          for (size_t token_idx = skip_tokens; token_idx < total_tokens; ++token_idx) {
-            int32_t inner_block_offset = token_idx % runtime_config_.attn_backend_config.block_token_num;
-            int32_t base_blk =
-                req.atb_kv_cache_base_blk_ids[token_idx / runtime_config_.attn_backend_config.block_token_num];
-            // K/V factor is already baked into the block id by BuildFlatKVCacheBlkIds
-            // (×2 for standard K+V, ×1 for MLA's single latent cache), so use it directly.
-            int32_t adjusted_blk = base_blk;
-            layers_slot_mapping_host[layer_idx * slot_mapping_dim_1 + layers_slot_mapping_offset +
-                                     (token_idx - skip_tokens)] =
-                (adjusted_blk + layer_idx) * runtime_config_.attn_backend_config.block_token_num + inner_block_offset;
-          }
-        }
-
-        layers_slot_mapping_offset += total_tokens - skip_tokens;
+        layers_slot_mapping_offset += BuildPerTokenSlotRows(
+            req, req.atb_kv_cache_base_blk_ids, runtime_config_.attn_backend_config.block_token_num, layer_num_on_node_,
+            slot_mapping_dim_1, skip_tokens, layers_slot_mapping_offset, layers_slot_mapping_host.data());
       }
     }
     // Mixed prefill+decode needs a compact table for paged-attention requests.
@@ -1166,7 +1217,9 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
     }
     // In-page decode: device +1 of seq_len/slot. New page / first step / new request: H2D.
     // 只有昆仑走 XpuAddOne；昇腾保持整包 H2D。
-    if (enable_inpage_addone_) {
+    // The device +1 shortcut advances a single slot per request; it is invalid for a verify batch
+    // (q_seq_len > 1), which must rebuild the full per-token slot mapping every step.
+    if (enable_inpage_addone_ && !decode_multi_token_write) {
       const int32_t page_size = runtime_config_.attn_backend_config.block_token_num;
       const int32_t* seq = seq_len_host.GetPtr<int32_t>();
       can_device_inc = block_table_unchanged && decode_seq_len_cache_.size() == batch_size;
@@ -1181,17 +1234,37 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
     }
     if (!can_device_inc) {
       layers_slot_mapping_host.assign(layer_num_on_node_ * slot_mapping_dim_1, 0);
-      for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
-        if (forward_reqs[f_req_idx].attn_dp_group_id == attn_dp_group_id_) {
-          for (size_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
-            const int32_t seq_len = seq_len_host.GetPtr<int32_t>()[f_req_idx];
-            int32_t block_id =
-                forward_reqs[f_req_idx]
-                    .atb_kv_cache_base_blk_ids[(seq_len - 1) / runtime_config_.attn_backend_config.block_token_num];
-            int32_t adjusted_blk = block_id;  // K/V factor already baked in by BuildFlatKVCacheBlkIds.
-            layers_slot_mapping_host[layer_idx * slot_mapping_dim_1 + f_req_idx] =
-                (adjusted_blk + layer_idx) * runtime_config_.attn_backend_config.block_token_num +
-                ((seq_len - 1) % runtime_config_.attn_backend_config.block_token_num);
+      if (decode_multi_token_write) {
+        // EAGLE3 / MTP verify on the kPage path: each request forwards q_seq_len (= draft_num + 1)
+        // query tokens, so map one slot per NEW token at its logical position, req-major — matching
+        // both the multi-token branch and the [total_tokens, ...] order the paged_mla layer hands to
+        // XpuMlaReshapeCachedKV. Emitting a single slot here (the old decode assumption) wrote only
+        // the last verify token's KV and, because the layer reads total_tokens slots per layer,
+        // over-ran the slot array into adjacent layers — corrupting the target KV cache.
+        const int32_t block_token_num = runtime_config_.attn_backend_config.block_token_num;
+        size_t layers_slot_mapping_offset = 0;
+        for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
+          const auto& req = forward_reqs[f_req_idx];
+          if (req.attn_dp_group_id != attn_dp_group_id_) {
+            continue;
+          }
+          layers_slot_mapping_offset += BuildPerTokenSlotRows(
+              req, req.atb_kv_cache_base_blk_ids, block_token_num, layer_num_on_node_, slot_mapping_dim_1,
+              req.GetSkipTokenNum(), layers_slot_mapping_offset, layers_slot_mapping_host.data());
+        }
+      } else {
+        for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
+          if (forward_reqs[f_req_idx].attn_dp_group_id == attn_dp_group_id_) {
+            for (size_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
+              const int32_t seq_len = seq_len_host.GetPtr<int32_t>()[f_req_idx];
+              int32_t block_id =
+                  forward_reqs[f_req_idx]
+                      .atb_kv_cache_base_blk_ids[(seq_len - 1) / runtime_config_.attn_backend_config.block_token_num];
+              int32_t adjusted_blk = block_id;  // K/V factor already baked in by BuildFlatKVCacheBlkIds.
+              layers_slot_mapping_host[layer_idx * slot_mapping_dim_1 + f_req_idx] =
+                  (adjusted_blk + layer_idx) * runtime_config_.attn_backend_config.block_token_num +
+                  ((seq_len - 1) % runtime_config_.attn_backend_config.block_token_num);
+            }
           }
         }
       }
@@ -1316,6 +1389,128 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
     }
   }
 #  endif
+}
+
+// EAGLE3 draft MHA pool ATB inputs; the header comment on PrepareATBDraftKVCache covers the gating
+// and the page-id convention. Deliberately simpler than PrepareATBKVCache: no signature cache, no
+// in-page +1, no graph-pinned table width and no ATB pack — the single-layer draft table is tiny
+// and the draft forwards are not graph-captured in this iteration.
+void ModelInput::PrepareATBDraftKVCache(const std::vector<ForwardRequest>& forward_reqs, bool is_multi_token_forward) {
+  const auto& draft_req = forward_reqs.front();
+  if (draft_req.draft_block_base_addr == nullptr) {
+    // Draft pool geometry absent (inactive discovery) — nothing to prepare.
+    return;
+  }
+  // EAGLE3 draft_step=0 flash-extend contract: any request with q_seq_len>1 (accepted draft tokens
+  // last step) must run the multi-token branch below, which emits one draft slot per NEW token. That
+  // branch is selected by is_multi_token_forward (= multi_token_request_num>0), which in turn requires
+  // GetType()==kFlash. ModelBuilder::BuildModelInput forces force_flash on the whole batch BEFORE
+  // BuildAttentionMetas counts multi_token_request_num, so this invariant should always hold; assert
+  // it to catch an ordering regression (would otherwise silently write only the last token's slot).
+  for (const auto& req : forward_reqs) {
+    KLLM_CHECK_WITH_INFO(
+        is_multi_token_forward || req.GetInputIdsLength() <= 1,
+        "EAGLE3 draft q_seq_len>1 requires the per-token draft slot mapping (is_multi_token_forward); "
+        "force_flash_attention must be applied before BuildAttentionMetas so multi_token_request_num>0.");
+  }
+  const size_t block_token_num = static_cast<size_t>(runtime_config_.attn_backend_config.block_token_num);
+
+  // k/v base over the draft pool. The draft is a 1-layer MHA pool, so kv_multiplier=2 and
+  // layer_num=1: total virtual blocks = draft_pool_block_num × 2 (one K page + one V page per
+  // physical block), and v starts at +draft_block_size_/2 — exactly the target formula.
+  const size_t draft_total_block_num = static_cast<size_t>(draft_req.draft_pool_block_num) * 2;
+  if (draft_total_block_num != draft_k_cache_blocks_base.shape[0]) {
+    void* draft_pool_base = draft_req.draft_block_base_addr;
+    void* draft_v_base = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(draft_pool_base) + draft_block_size_ / 2);
+    KLLM_LOG_INFO << "PrepareATBDraftKVCache: base=" << draft_pool_base << " draft_block_size_=" << draft_block_size_
+                  << " blocks=" << draft_req.draft_pool_block_num << " kv_heads=" << draft_kv_head_num_
+                  << " head_dim=" << draft_size_per_head_;
+    draft_k_cache_blocks_base =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+               {draft_total_block_num, block_token_num, draft_kv_head_num_, draft_size_per_head_}, draft_pool_base);
+    draft_v_cache_blocks_base =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+               {draft_total_block_num, block_token_num, draft_kv_head_num_, draft_size_per_head_}, draft_v_base);
+  }
+
+  // seq_len / dims / widths — same request token stream as the target path; only slot and table
+  // VALUES differ (draft page ids instead of target atb ids).
+  const uint32_t batch_size = forward_reqs.size();
+  size_t slot_mapping_dim_1 = is_multi_token_forward ? 0u : batch_size;
+  size_t max_num_blocks_per_query = 0;
+  for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
+    const auto& req = forward_reqs[f_req_idx];
+    seq_len_host.GetPtr<int32_t>()[f_req_idx] = req.forwarding_tokens->size();
+    if (is_multi_token_forward) {
+      // slot_mapping only covers new tokens (skip prefix/kv_cached), like the target path.
+      slot_mapping_dim_1 += req.forwarding_tokens->size() - req.GetSkipTokenNum();
+    }
+    max_num_blocks_per_query = std::max(max_num_blocks_per_query, req.eagle3_draft_kv_page_ids.size());
+  }
+  if (max_num_blocks_per_query == 0) {
+    max_num_blocks_per_query = 1;  // keep the table width non-zero for the H2D below
+  }
+
+  // Slot mapping — single row for the one-layer draft pool. slot = page × block_token_num + inner,
+  // with page taken from eagle3_draft_kv_page_ids (already (blk - base) × 2, the ATB layer_num=1
+  // convention). Multi-token covers new tokens only; decode addresses the last token of each req.
+  draft_layers_slot_mapping_host.assign(slot_mapping_dim_1, 0);
+  if (is_multi_token_forward) {
+    size_t offset = 0;
+    for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
+      const auto& req = forward_reqs[f_req_idx];
+      if (req.attn_dp_group_id != attn_dp_group_id_) {
+        continue;
+      }
+      offset += BuildPerTokenSlotRows(req, req.eagle3_draft_kv_page_ids, block_token_num,
+                                      /*num_layers=*/1, /*layer_stride=*/0, req.GetSkipTokenNum(), offset,
+                                      draft_layers_slot_mapping_host.data());
+    }
+  } else {
+    // Decode: only the last token of each request; column = f_req_idx (batch-major, not compacted
+    // across the dp group), matching the target decode path's per-request column.
+    for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
+      const auto& req = forward_reqs[f_req_idx];
+      if (req.attn_dp_group_id != attn_dp_group_id_) {
+        continue;
+      }
+      BuildPerTokenSlotRows(req, req.eagle3_draft_kv_page_ids, block_token_num,
+                            /*num_layers=*/1, /*layer_stride=*/0, req.forwarding_tokens->size() - 1, f_req_idx,
+                            draft_layers_slot_mapping_host.data());
+    }
+  }
+
+  // Block table — single row with the draft page ids, straight copy of the same values the
+  // CUDA-side eagle3_draft_block_table carries (attention_meta_builder). No layer offset.
+  draft_layers_block_table_host.assign(batch_size * max_num_blocks_per_query, block_table_unused_id_);
+  for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
+    const auto& req = forward_reqs[f_req_idx];
+    if (req.attn_dp_group_id != attn_dp_group_id_) {
+      continue;
+    }
+    const auto& page_ids = req.eagle3_draft_kv_page_ids;
+    std::copy(page_ids.begin(), page_ids.end(),
+              draft_layers_block_table_host.begin() + f_req_idx * max_num_blocks_per_query);
+  }
+
+  // H2D both tensors on the H2D stream, then publish the same event the target path records so the
+  // layer-side waits (StreamWaitEvent on h2d_atb_event) keep ordering for the draft forward too.
+  MemcpyAsync(draft_layers_slot_mapping.GetPtr<void>(), draft_layers_slot_mapping_host.data(),
+              draft_layers_slot_mapping_host.size() * sizeof(AtbSlotId), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetH2DStream());
+  MemcpyAsync(draft_layers_block_table.GetPtr<void>(), draft_layers_block_table_host.data(),
+              draft_layers_block_table_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetH2DStream());
+  MemcpyAsync(context_len_device.GetPtr<void>(), seq_len_host.GetPtr<void>(), batch_size * sizeof(int32_t),
+              MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
+  graph_seq_len_buf.shape = {batch_size};
+  context_len_device.shape = {batch_size};
+
+  atb_attention_attr.GetPtr<uint64_t>()[0] = slot_mapping_dim_1;
+  atb_attention_attr.GetPtr<uint64_t>()[1] = max_num_blocks_per_query;
+
+  EventRecord(h2d_atb_event, context_->device->GetH2DStream());
+  h2d_atb_wait_h2d_stream_ = enable_h2d_atb_event_;
 }
 #endif
 

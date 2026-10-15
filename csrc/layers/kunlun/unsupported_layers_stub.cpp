@@ -8,7 +8,6 @@
 #include "layers/all_reduce_residual_add_norm_layer.h"
 #include "layers/attn_res_layer.h"
 #include "layers/compressor_layer.h"
-#include "layers/concat_layer.h"
 #include "layers/dspark_layer.h"
 #include "layers/engram_compute.h"
 #include "layers/flash_dsv4_attention_layer.h"
@@ -95,15 +94,6 @@ Status AllReduceResidualAddNormLayer::Forward(const Tensor*, Tensor*, const Laye
 }
 Status AllReduceResidualAddNormLayer::Forward(const Tensor*, const Tensor*, Tensor*, const LayerExecContext&) {
   KLLM_THROW("AllReduceResidualAddNormLayer not supported on Kunlun.");
-}
-
-// ConcatLayer
-Status ConcatLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
-                         std::shared_ptr<Context> context, int rank) {
-  return BaseLayer::Init(parameters, runtime_config, context, rank);
-}
-Status ConcatLayer::Forward(const Tensor*, const Tensor*, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("ConcatLayer not supported on Kunlun.");
 }
 
 // MemAdjusterLayer
@@ -240,5 +230,14 @@ Status GatedDeltaNetAttention::Forward(std::vector<Tensor>&, std::vector<Tensor>
   KLLM_THROW("GatedDeltaNetAttention not supported on Kunlun.");
 }
 
+void LaunchEngramDequant(const void* /*fp8_data*/, const void* /*e8m0_scale*/, void* /*bf16_out*/,
+                         int64_t /*element_num*/, int /*block_size*/, void* /*stream*/) {
+  KLLM_THROW("LaunchEngramDequant not supported on Kunlun.");
+}
+void LaunchEngramGate(const void* /*residual*/, const void* /*kv*/, const void* /*q_weight*/, const void* /*k_weight*/,
+                      void* /*out*/, int /*token_num*/, int /*hc_mult*/, int /*hidden_dim*/, float /*eps*/,
+                      void* /*stream*/, const int32_t* /*input_ids*/, int32_t /*image_token_id*/) {
+  KLLM_THROW("LaunchEngramGate not supported on Kunlun.");
+}
 
 }  // namespace ksana_llm
