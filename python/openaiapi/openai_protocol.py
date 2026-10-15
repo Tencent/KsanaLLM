@@ -214,8 +214,8 @@ class ToolCall(BaseModel):
 
 
 class FunctionDefinition(BaseModel):
-    name: str
     description: Optional[str] = None
+    name: str
     parameters: Optional[Dict[str, Any]] = None
     # OpenAI per-tool schema-adherence switch. Consumers must read it from
     # each tools[i].function; it is unrelated to XGrammar JSON compilation.
