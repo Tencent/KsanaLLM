@@ -93,7 +93,7 @@ class EngramPrefetchTest : public ::testing::Test {
     SetDevice(0);
 
     const char* source = std::getenv("KSANA_ENGRAM_TEST_MODEL_DIR");
-    const std::string model_root = source != nullptr ? source : "/home/yancyliu/models/DeepSeek-V4.1-Flash";
+    const std::string model_root = source != nullptr ? source : "/model/DeepSeek-V4.1-Flash";
     if (!std::filesystem::exists(model_root + "/tokenizer.json")) {
       GTEST_SKIP() << "no tokenizer at " << model_root;
     }
@@ -183,6 +183,13 @@ class EngramPrefetchTest : public ::testing::Test {
 
     residual_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kStepTokens, kHcMult * kHidden});
 
+    // ApplyLayer borrows hidden_buffer_1 for its step scratch: kStepTokens * n_cols *
+    // head_dim bf16 elements (tp == 1 allocates no slice).
+    scratch_ = buffer_manager_.CreateBufferTensor(
+        "hidden_buffer_1_scratch", {kStepTokens * static_cast<size_t>((kMaxNgram - 1) * kHeads) * kHeadDim}, TYPE_BF16,
+        MemoryLocation::LOCATION_DEVICE, &context_->device->GetMemoryManageStream());
+    fwd_buffers_.hidden_buffer_1 = scratch_;
+
     tokens_.resize(kStepTokens);
     std::mt19937 engine(11);
     std::uniform_int_distribution<int> ids(0, 129279);
@@ -191,7 +198,6 @@ class EngramPrefetchTest : public ::testing::Test {
     }
     for (size_t begin = 0; begin < kStepTokens; begin += 1024) {
       EngramStepRequest request;
-      request.req_id = static_cast<int64_t>(begin);
       request.token_ids = tokens_.data() + begin;
       request.token_num = 1024;
       requests_.push_back(request);
@@ -272,6 +278,7 @@ class EngramPrefetchTest : public ::testing::Test {
   std::vector<uint8_t> RunOnce(bool stall_between_submit_and_apply, double* submit_ms, double* apply_ms) {
     ForwardingContext forwarding_context;
     forwarding_context.SetContext(context_);
+    forwarding_context.buffers_ = &fwd_buffers_;
     std::vector<Tensor> residual{residual_};
 
     auto start = std::chrono::steady_clock::now();
@@ -304,6 +311,8 @@ class EngramPrefetchTest : public ::testing::Test {
   std::shared_ptr<EngramTestWeight> weight_;
   std::vector<Tensor> scale_storage_;
   BufferManager buffer_manager_;
+  ForwardingBuffers fwd_buffers_;
+  TensorBuffer* scratch_ = nullptr;
   RuntimeConfig runtime_config_;
   LayerCreationContext creation_context_;
   EngramModule module_;

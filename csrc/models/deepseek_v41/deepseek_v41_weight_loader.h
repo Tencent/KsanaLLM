@@ -20,8 +20,7 @@ namespace ksana_llm {
 //     `engram.embed.*` (~98 GB per layer) always stays on host: its names are dropped in
 //     FilterWeightNames before staging, and the Engram module mmaps the safetensors files itself
 //     (DeepSeekV41Model::CreateEngram -> LoadEngramLayerWeights), row-sharding and gathering from
-//     host internally (see EngramEmbeddingTable). The remaining Engram weights
-//     (wkv / q_weight / k_weight) are replicated onto device as usual.
+//     host internally (see EngramEmbeddingTable).
 //   * A text-only filter: the released checkpoint also ships the VL tower, whose weights V4 would
 //     fall through to its direct-copy fallback.
 // Everything else is delegated to DeepSeekV4WeightLoader::ProcessModelWeights.

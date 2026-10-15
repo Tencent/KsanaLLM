@@ -706,8 +706,8 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
   // 与 CheckRunningQueueStepTokens 同理：续块请求已持有 per-req 资源，先占住名额。它们本轮若被重新准入，
   // 不会再占第二个名额（见下方 holds_batch_slot），故这里种下的是「恰好一次」而非额外加码。
-  size_t step_batch_size = batch_state_->schedule_output->running_reqs.size() +
-                           batch_state_->transfer_queue.size() + split_fuse_holding_req_num_;
+  size_t step_batch_size = batch_state_->schedule_output->running_reqs.size() + batch_state_->transfer_queue.size() +
+                           split_fuse_holding_req_num_;
   // Per-DP local batch count, tracks this DP's own request count (not shared across DPs).
   size_t per_dp_batch_size = step_batch_size;
   size_t step_logits_num = 0;

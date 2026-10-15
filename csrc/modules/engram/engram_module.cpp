@@ -10,6 +10,7 @@
 #include "device/device_utils.h"
 #include "layers/engram_layer.h"
 #include "layers/layer_exec_context.h"
+#include "models/base/buffer_manager.h"
 #include "modules/basic/linear.h"
 #include "modules/engram/engram_embedding_table.h"
 #include "modules/engram/engram_hash.h"
@@ -74,39 +75,39 @@ struct EngramModule::Impl {
     // Filled by the prefetch task, consumed by ApplyLayer.
     std::vector<int32_t> local_indices;
   };
-  // Held by pointer: LayerState owns an EngramEmbeddingTable, whose worker threads make it
-  // non-movable, so it is constructed in place rather than moved into the map.
-  std::unordered_map<int, std::unique_ptr<LayerState>> layers;
+  std::unordered_map<int, LayerState> layers;
 
   // Inferred from the first registered layer's scale width.
   size_t block_size = 0;
 
-  // Reusable step buffers, shared by all layers: only one layer is in flight at a time.
-  Tensor dev_dequantized;
+  // Module-private wkv output buffer, [max_token_num, kv_width].
   Tensor dev_kv;
+  Tensor dev_kv_permute;
 
-  // Allocate the shared step buffers once the table geometry is known.
+  // Allocate dev_kv once the table geometry is known.
   Status EnsureStepBuffers() {
     if (block_size == 0) {
       return Status(RetCode::RET_INVALID_ARGUMENT, "engram block_size is not known yet");
     }
-    if (dev_dequantized.GetPtr<void>(false) != nullptr) {
-      return Status();
+    if (dev_kv.GetPtr<void>(false) == nullptr) {
+      const size_t kv_width = static_cast<size_t>(hc_mult + 1) * hidden_units;
+      dev_kv = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {config.max_token_num * kv_width});
+      if (tp_size_ > 1) {
+        dev_kv_permute = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {config.max_token_num * kv_width});
+      }
     }
-    const size_t max_tokens = config.max_token_num;
-    const size_t n_cols = static_cast<size_t>(meta.n_hash_cols());
-    const size_t head_dim = static_cast<size_t>(meta.head_dim);
-    const size_t kv_width = static_cast<size_t>(hc_mult + 1) * hidden_units;
-
-    dev_dequantized = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {max_tokens * n_cols * head_dim});
-    dev_kv = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {max_tokens * kv_width});
     return Status();
   }
 
-  // One task prefetches every layer in turn; ApplyLayer waits on it before computing.
+  // One task hashes the step and then prefetches every layer in turn; ApplyLayer waits on it
+  // before computing.
+  void RunPrefetchStep(Stream& h2d_stream);
   void PrefetchAllLayers(Stream& stream);
 
   std::unique_ptr<ThreadPool> workers;
+  // One pool shared by every layer's host-side gather: the layers are gathered back to back,
+  // so per-table pools would sit idle while another layer's gather runs.
+  std::unique_ptr<ThreadPool> gather_pool;
   std::future<void> prefetch_done;
   Event prefetch_event;
 
@@ -124,6 +125,9 @@ struct EngramModule::Impl {
     if (workers) {
       workers->Stop();
     }
+    if (gather_pool) {
+      gather_pool->Stop();
+    }
     if (tp_size_ > 1) {
       EventDestroy(ar_ready_event_);
     }
@@ -136,14 +140,6 @@ struct EngramModule::Impl {
   bool step_open = false;
   bool step_error = false;
   size_t step_tokens = 0;
-
-  // Per-request hash cache avoids re-compressing the same max_ngram_size-1 history
-  // tokens across consecutive decode steps.  After P1-1, each decode step only hashes
-  // new tokens, but the history tokens still went through Compress() every time.
-  struct PerRequestHashCache {
-    std::vector<int32_t> compressed_history;  // max_ngram_size-1 items, oldest first
-  };
-  std::unordered_map<int64_t, PerRequestHashCache> hash_caches_;
 
   // Staging for the current step: compressed ids and the per-request views over them.
   std::vector<int32_t> compressed_tokens;
@@ -170,7 +166,16 @@ struct EngramModule::Impl {
   // use_custom=false forces the ordinary ncclAllReduce path regardless of
   // size thresholds.
   Status AllReduceInPlace(Tensor& tensor, ForwardingContext& forwarding_context);
+
+  // All-gather the column-parallel wkv output slices back into dev_kv.
+  Status AllGatherKvSlice(Tensor& local, ForwardingContext& forwarding_context);
 };
+
+// Worker entry point: hash this step's staged requests, then prefetch every layer's rows.
+void EngramModule::Impl::RunPrefetchStep(Stream& h2d_stream) {
+  hash_map->ComputeHashIds(step_requests, hash_ids);
+  PrefetchAllLayers(h2d_stream);
+}
 
 // Runs on a worker thread while the GPU is busy with the decoder layers, so the table lookup
 // overlaps with forward. Host-to-device copies go on the h2d stream and are fenced by
@@ -188,7 +193,7 @@ void EngramModule::Impl::PrefetchAllLayers(Stream& h2d_stream) {
     if (hash_layer < 0) {
       continue;
     }
-    LayerState& layer = *entry.second;
+    LayerState& layer = entry.second;
 
     std::vector<int64_t> layer_hashes(lookup_num);
     for (size_t t = 0; t < tokens; ++t) {
@@ -256,6 +261,32 @@ Status EngramModule::Impl::AllReduceInPlace(Tensor& tensor, ForwardingContext& f
   return Status();
 }
 
+// All-gather the column-parallel wkv output slices back into dev_kv.
+Status EngramModule::Impl::AllGatherKvSlice(Tensor& local, ForwardingContext& forwarding_context) {
+  auto& device = forwarding_context.GetContext()->device;
+  auto& compute_stream = device->GetPrimaryComputeStream();
+  auto& comm_stream = device->GetCommStream();
+
+  auto model_comm = forwarding_context.GetModelCommunicator();
+  if (!model_comm) {
+    return Status(RET_RUNTIME_FAILED,
+                  "Engram wkv all-gather requires a valid ModelCommunicator but none was set.  "
+                  "Under TP > 1 NCCL must be initialized before the engram layer is reached.");
+  }
+
+  // The wkv GEMM wrote `local` on the compute stream; fence it before the comm stream reads.
+  // The ar_ready_event_ is free here: the embedding all-reduce already consumed it, and NCCL
+  // ops on the comm stream serialize the two collectives anyway.
+  if (!forwarding_context.GetContext()->global->IsRunContextDecodeAndDecodeSerially()) {
+    EventRecord(ar_ready_event_, compute_stream);
+    StreamWaitEvent(comm_stream, ar_ready_event_);
+  }
+
+  std::vector<Tensor> inputs = {local, dev_kv_permute};
+  std::vector<Tensor> outputs = {dev_kv};
+  return model_comm->AllGather(inputs, outputs);
+}
+
 EngramModule::EngramModule() : impl_(std::make_unique<Impl>()) {}
 EngramModule::~EngramModule() = default;
 
@@ -288,9 +319,13 @@ Status EngramModule::Init(const EngramModuleConfig& config, LayerCreationContext
   }
 
   // A single prefetch worker: it gathers the layers back to back, and each gather already fans
-  // out across the table's own thread pool, so extra workers would only contend with them.
+  // out across the shared gather pool, so extra workers would only contend with them.
   impl_->workers = std::make_unique<ThreadPool>(1);
   impl_->workers->Start();
+  if (!config.embed_on_device) {
+    impl_->gather_pool = std::make_unique<ThreadPool>(std::max(1, config.gather_thread_num));
+    impl_->gather_pool->Start();
+  }
   EventCreateWithFlags(&impl_->prefetch_event, EVENT_DISABLE_TIMING);
 
   impl_->tp_size_ = static_cast<int>(creation_context.context->global->GetTensorParallelSize());
@@ -349,9 +384,9 @@ Status EngramModule::AddLayer(int layer_idx, const EngramLayerWeights& weights) 
   // fp16 tables are unscaled (empty embed_scale); fp8 tables must carry a [rows, head_dim / block] e8m0 scale.
   const bool has_scale = weights.embed_weight.dtype == TYPE_FP8_E4M3;
   const size_t scale_dim = has_scale && weights.embed_scale.shape.size() == 2 ? weights.embed_scale.shape[1] : 0;
-  if (has_scale && (weights.embed_scale.shape.size() != 2 ||
-                    weights.embed_scale.shape[0] != static_cast<size_t>(expected_rows) ||
-                    weights.embed_scale.shape[1] != scale_dim)) {
+  if (has_scale &&
+      (weights.embed_scale.shape.size() != 2 || weights.embed_scale.shape[0] != static_cast<size_t>(expected_rows) ||
+       weights.embed_scale.shape[1] != scale_dim)) {
     return Status(RetCode::RET_INVALID_ARGUMENT,
                   fmt::format("engram layer {}: embed_scale must be [{}, {}], got {}", layer_idx, expected_rows,
                               scale_dim, Vector2Str(weights.embed_scale.shape)));
@@ -362,7 +397,7 @@ Status EngramModule::AddLayer(int layer_idx, const EngramLayerWeights& weights) 
                                                              layer_idx, Vector2Str(gate_shape)));
   }
 
-  auto state = std::make_unique<Impl::LayerState>();
+  Impl::LayerState state;
   EngramTableConfig table_config;
   table_config.rank = impl_->creation_context->rank;
   table_config.tensor_parallel_size =
@@ -373,22 +408,22 @@ Status EngramModule::AddLayer(int layer_idx, const EngramLayerWeights& weights) 
   // rejects 0 as "not known yet") and PrefetchAllLayers' unconditional head_dim / block_size.
   const int block_size = scale_dim > 0 ? static_cast<int>(head_dim / scale_dim) : EngramTableConfig::kDefaultBlockSize;
   table_config.block_size = block_size;
-  table_config.gather_thread_num = impl_->config.gather_thread_num;
+  table_config.gather_threads = impl_->gather_pool.get();
   STATUS_CHECK_RETURN(
-      state->table.Init(weights.embed_weight, weights.embed_scale, table_config, impl_->creation_context->context));
-  if (state->table.rows_total() != static_cast<size_t>(expected_rows) || state->table.head_dim() != head_dim) {
+      state.table.Init(weights.embed_weight, weights.embed_scale, table_config, impl_->creation_context->context));
+  if (state.table.rows_total() != static_cast<size_t>(expected_rows) || state.table.head_dim() != head_dim) {
     return Status(RetCode::RET_MODEL_INVALID,
                   fmt::format("engram layer {}: table shape disagrees with config", layer_idx));
   }
 
   if (!impl_->skip_compute_for_test) {
-    state->wkv = std::make_shared<Linear>(
+    state.wkv = std::make_shared<Linear>(
         fmt::format("model.layers.{}.engram.wkv.weight", layer_idx), *impl_->creation_context,
         impl_->creation_context->base_cfg->quant != nullptr ? impl_->creation_context->base_cfg->quant->backend
                                                             : DEFAULT_LINEAR_BACKEND);
   }
-  state->q_weight = weights.q_weight;
-  state->k_weight = weights.k_weight;
+  state.q_weight = weights.q_weight;
+  state.k_weight = weights.k_weight;
 
   // Same value as table_config.block_size, kept on Impl because the shared step buffers and the per-layer launches
   // are sized from it. Non-zero for fp16 tables too -- see the derivation above.
@@ -399,18 +434,18 @@ Status EngramModule::AddLayer(int layer_idx, const EngramLayerWeights& weights) 
   const size_t n_cols = static_cast<size_t>(impl_->meta.n_hash_cols());
   // Gather buffers are sized in the table's element width: fp8 rows are 1 byte per value, fp16 rows 2.
   const DataType gather_dtype = weights.embed_weight.dtype;
-  state->dev_gathered = Tensor(MemoryLocation::LOCATION_DEVICE, gather_dtype, {max_tokens * n_cols * head_dim});
+  state.dev_gathered = Tensor(MemoryLocation::LOCATION_DEVICE, gather_dtype, {max_tokens * n_cols * head_dim});
   if (has_scale) {
-    state->dev_gathered_scale =
+    state.dev_gathered_scale =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E8M0, {max_tokens * n_cols * scale_dim});
   }
   // In host mode the gather happens on CPU first and the result is copied to device later,
   // so both host and device buffers are needed.  In device mode the table is on GPU and the
   // gather writes directly to dev_gathered — the host buffers are unused.
   if (!impl_->config.embed_on_device) {
-    state->host_gathered = Tensor(MemoryLocation::LOCATION_HOST, gather_dtype, {max_tokens * n_cols * head_dim});
+    state.host_gathered = Tensor(MemoryLocation::LOCATION_HOST, gather_dtype, {max_tokens * n_cols * head_dim});
     if (has_scale) {
-      state->host_gathered_scale =
+      state.host_gathered_scale =
           Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP8_E8M0, {max_tokens * n_cols * scale_dim});
     }
   }
@@ -454,44 +489,28 @@ Status EngramModule::SubmitStep(const std::vector<EngramStepRequest>& requests, 
   impl_->compressed_tokens.clear();
   impl_->step_requests.clear();
 
-  // Reserve for main tokens + worst-case history tokens (one cache miss per request pushes up
-  // to max_ngram_size-1 compressed history ids).  Without this reserve, the history loop's
-  // push_back can trigger a realloc after the main-token loop has already saved raw data()
-  // pointers into step_requests — a use-after-realloc bug.
   const size_t max_history_per_req = static_cast<size_t>(impl_->hash_map->max_ngram_size() - 1);
-  impl_->compressed_tokens.reserve(total_tokens + requests.size() * max_history_per_req);
-  impl_->step_requests.reserve(requests.size());
 
-  // Process history BEFORE main tokens: history writes can grow compressed_tokens, and if any
-  // realloc happens it must complete before the main-token loop saves data() pointers into
-  // step_requests.  The reversed order means the latest push_back (main tokens) always follows
-  // the last realloc, so step_requests never holds dangling pointers.
-  struct PendingHistory {
-    size_t req_index;                   // index into requests[]
-    const int32_t* compressed_history;  // already-compressed history ids
-    size_t compressed_history_size;
+  // Compress each request's history and tokens, recording offsets only. The EngramHashRequest
+  // views are built in a second pass, after the last push_back, so no pointer is saved while
+  // compressed_tokens can still realloc.
+  struct CompressedSpan {
+    size_t history_offset;
+    size_t history_size;
+    size_t tokens_offset;
+    size_t token_num;
   };
-  std::vector<PendingHistory> pending_histories;
-  pending_histories.reserve(requests.size());
+  std::vector<CompressedSpan> spans;
+  spans.reserve(requests.size());
 
-  for (size_t i = 0; i < requests.size(); ++i) {
-    const auto& request = requests[i];
-    if (request.token_num == 0 || request.history == nullptr || request.history_size == 0) {
+  for (const auto& request : requests) {
+    if (request.token_num == 0) {
       continue;
     }
-
-    // Try the per-request cache first.
-    auto cache_it = impl_->hash_caches_.find(request.req_id);
-    if (cache_it != impl_->hash_caches_.end()) {
-      pending_histories.push_back(
-          {i, cache_it->second.compressed_history.data(), cache_it->second.compressed_history.size()});
-      continue;
-    }
-
-    // Miss: compress history.
-    const size_t keep = std::min<size_t>(request.history_size, max_history_per_req);
-    const size_t offset = impl_->compressed_tokens.size();
-    for (size_t j = request.history_size - keep; j < request.history_size; ++j) {
+    CompressedSpan span;
+    span.history_size = request.history != nullptr ? std::min(request.history_size, max_history_per_req) : 0;
+    span.history_offset = impl_->compressed_tokens.size();
+    for (size_t j = request.history_size - span.history_size; j < request.history_size; ++j) {
       int32_t compressed = impl_->hash_map->Compress(request.history[j]);
       if (request.history_tags != nullptr && request.history_tags[j] == EngramHashMap::kDeadToken) {
         compressed = EngramHashMap::kDeadToken;
@@ -499,74 +518,44 @@ Status EngramModule::SubmitStep(const std::vector<EngramStepRequest>& requests, 
       impl_->compressed_tokens.push_back(compressed);
     }
 
-    Impl::PerRequestHashCache cache;
-    cache.compressed_history.assign(impl_->compressed_tokens.data() + offset,
-                                    impl_->compressed_tokens.data() + offset + keep);
-    impl_->hash_caches_[request.req_id] = std::move(cache);
-
-    pending_histories.push_back({i, impl_->compressed_tokens.data() + offset, keep});
-  }
-
-  // Build step_requests: main tokens are the last thing pushed into compressed_tokens, so
-  // data() remains stable for the lifetime of step_requests.
-  for (size_t i = 0; i < requests.size(); ++i) {
-    const auto& request = requests[i];
-    if (request.token_num == 0) {
-      continue;
-    }
-    const size_t begin = impl_->compressed_tokens.size();
+    span.tokens_offset = impl_->compressed_tokens.size();
     for (size_t j = 0; j < request.token_num; ++j) {
       // VL: token_tags[j] == kDeadToken forces the compressed value to kDeadToken,
-      // which ComputeHashIds' existing look-back logic then treats as a n-gram boundary.
+      // which ComputeHashIds' look-back logic then treats as an n-gram boundary.
       int32_t compressed = impl_->hash_map->Compress(request.token_ids[j]);
       if (request.token_tags != nullptr && request.token_tags[j] == EngramHashMap::kDeadToken) {
         compressed = EngramHashMap::kDeadToken;
       }
       impl_->compressed_tokens.push_back(compressed);
     }
+    span.token_num = request.token_num;
+    spans.push_back(span);
+  }
+
+  // compressed_tokens is final now, so the views below cannot dangle.
+  impl_->step_requests.reserve(spans.size());
+  for (const auto& span : spans) {
     EngramHashRequest hash_request;
-    hash_request.history = nullptr;
-    hash_request.history_size = 0;
-    hash_request.tokens = impl_->compressed_tokens.data() + begin;
-    hash_request.token_num = request.token_num;
+    hash_request.history = span.history_size > 0 ? impl_->compressed_tokens.data() + span.history_offset : nullptr;
+    hash_request.history_size = span.history_size;
+    hash_request.tokens = impl_->compressed_tokens.data() + span.tokens_offset;
+    hash_request.token_num = span.token_num;
     impl_->step_requests.push_back(hash_request);
   }
-
-  // Patch history pointers into the step_requests we just built.  Every pending history
-  // entry maps to the request at its req_index, and the step_requests vector has one entry
-  // per non-zero-token request in the same order as requests[], skipping zero-token entries.
-  // Walk requests[], track the step_requests index separately — zero-token requests don't
-  // produce a step_request entry, and history entries are in lockstep with the original
-  // request order, so the two indices advance in sync.
-  size_t hi = 0;
-  size_t sri = 0;
-  for (size_t i = 0; i < requests.size(); ++i) {
-    if (requests[i].token_num == 0) {
-      continue;
-    }
-    if (hi < pending_histories.size() && pending_histories[hi].req_index == i) {
-      impl_->step_requests[sri].history = pending_histories[hi].compressed_history;
-      impl_->step_requests[sri].history_size = pending_histories[hi].compressed_history_size;
-      ++hi;
-    }
-    ++sri;
-  }
-
-  impl_->hash_ids.clear();
-  STATUS_CHECK_RETURN(impl_->hash_map->ComputeHashIds(impl_->step_requests, impl_->hash_ids));
 
   impl_->step_tokens = total_tokens;
   impl_->step_open = true;
   impl_->step_error = false;
 
-  // Kick the lookup off now and return: everything below runs on the worker while the caller
-  // proceeds into the decoder layers.
+  // Kick the hash and the lookup off now and return: everything below runs on the worker while
+  // the caller proceeds into the decoder layers.
+  impl_->hash_ids.clear();
   if (total_tokens > 0) {
     Stream* h2d = &forwarding_context.GetContext()->device->GetH2DStream();
     const int device_id = forwarding_context.GetContext()->device->GetDeviceId();
     impl_->prefetch_done = impl_->workers->Submit([this, h2d, device_id]() {
       SetDevice(device_id);
-      impl_->PrefetchAllLayers(*h2d);
+      impl_->RunPrefetchStep(*h2d);
     });
   }
   return Status();
@@ -607,10 +596,6 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
                   fmt::format("residual width {} does not match hc_mult * hidden_units = {}", residual[0].shape[1],
                               static_cast<size_t>(impl_->hc_mult) * impl_->hidden_units));
   }
-  if (impl_->hash_ids.empty()) {
-    impl_->step_error = true;
-    return Status(RetCode::RET_INVALID_ARGUMENT, "engram step produced no hash ids");
-  }
 
   const int hash_layer = HashLayerIndex(impl_->spec, layer_idx);
   if (hash_layer < 0) {
@@ -618,25 +603,38 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
     return Status(RetCode::RET_INVALID_ARGUMENT,
                   fmt::format("layer {} is missing from the engram layer ids", layer_idx));
   }
-  {
-    Status s = impl_->EnsureStepBuffers();
-    if (!s.OK()) {
-      impl_->step_error = true;
-      return s;
-    }
-  }
-
-  Impl::LayerState& layer = *it->second;
+  Impl::LayerState& layer = it->second;
   const size_t n_cols = static_cast<size_t>(impl_->meta.n_hash_cols());
   const size_t head_dim = static_cast<size_t>(impl_->meta.head_dim);
   const size_t tokens = impl_->step_tokens;
   const size_t lookup_num = tokens * n_cols;
 
+  ForwardingBuffers* buffers = forwarding_context.GetForwardingBuffers();
+  if (buffers == nullptr || buffers->hidden_buffer_1 == nullptr) {
+    impl_->step_error = true;
+    return Status(RetCode::RET_RUNTIME_FAILED,
+                  "engram step scratch borrows the forwarding context's hidden_buffer_1, but the context carries no "
+                  "forwarding buffers");
+  }
+  CREATE_BUFFER_SCOPE(scratch, buffers->hidden_buffer_1);
+  if (scratch[0].dtype != TYPE_BF16) {
+    impl_->step_error = true;
+    return Status(RetCode::RET_RUNTIME_FAILED,
+                  fmt::format("engram step scratch requires hidden_buffer_1 of dtype bf16, got {}",
+                              GetTypeString(scratch[0].dtype)));
+  }
+  const size_t kv_width = static_cast<size_t>(impl_->hc_mult + 1) * impl_->hidden_units;
+  const size_t slice_width = kv_width / static_cast<size_t>(impl_->tp_size_);
+  void* dequant_scratch = scratch[0].GetPtr<void>();
+  void* kv_slice_scratch = impl_->tp_size_ > 1 ? static_cast<void*>(static_cast<uint8_t*>(dequant_scratch) +
+                                                                    tokens * n_cols * head_dim * GetTypeSize(TYPE_BF16))
+                                               : nullptr;
+
   auto& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
 
-  // The gather already ran on the prefetch worker while earlier decoder layers were executing.
-  // Wait for it, then for the copies it enqueued on the h2d stream, so the kernels below see
-  // fully transferred rows.
+  // The hash and the gather ran on the prefetch worker while earlier decoder layers were
+  // executing.  Wait for it, then for the copies it enqueued on the h2d stream, so the kernels
+  // below see fully transferred rows.
   if (impl_->prefetch_done.valid()) {
     impl_->prefetch_done.get();
   }
@@ -665,17 +663,14 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
   // fp8 rows are dequantized with their per-block scale; fp16 rows (checkpoint format) only need a cast.
   if (layer.table.has_scale()) {
     STATUS_CHECK_RETURN(impl_->compute_layer->Dequant(
-        layer.dev_gathered.GetPtr<void>(), layer.dev_gathered_scale.GetPtr<void>(),
-        impl_->dev_dequantized.GetPtr<void>(), static_cast<int64_t>(lookup_num * head_dim),
-        static_cast<int>(impl_->block_size), stream));
+        layer.dev_gathered.GetPtr<void>(), layer.dev_gathered_scale.GetPtr<void>(), dequant_scratch,
+        static_cast<int64_t>(lookup_num * head_dim), static_cast<int>(impl_->block_size), stream));
   } else {
-    STATUS_CHECK_RETURN(impl_->compute_layer->CastF16ToBf16(layer.dev_gathered.GetPtr<void>(),
-                                                            impl_->dev_dequantized.GetPtr<void>(),
+    STATUS_CHECK_RETURN(impl_->compute_layer->CastF16ToBf16(layer.dev_gathered.GetPtr<void>(), dequant_scratch,
                                                             static_cast<int64_t>(lookup_num * head_dim), stream));
   }
 
-  Tensor dequantized_view(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {tokens, n_cols * head_dim},
-                          impl_->dev_dequantized.GetPtr<void>());
+  Tensor dequantized_view(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {tokens, n_cols * head_dim}, dequant_scratch);
 
   // Under tensor parallelism the embedding table is row-sharded.  Each rank
   // gathers only its own rows; the complement is filled with zeros.  Summing
@@ -685,15 +680,21 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
     STATUS_CHECK_RETURN(impl_->AllReduceInPlace(dequantized_view, forwarding_context));
   }
 
-  const size_t kv_width = static_cast<size_t>(impl_->hc_mult + 1) * impl_->hidden_units;
-  Tensor kv_view(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {tokens, kv_width}, impl_->dev_kv.GetPtr<void>());
+  // Column-parallel wkv: this rank computes its [tokens, kv_width/tp] output slice.  At tp == 1
+  // the slice is the full row and the GEMM writes straight into dev_kv; otherwise a dim-1
+  // all-gather permutes every rank's slice into dev_kv as the contiguous [tokens, kv_width] matrix.
+  Tensor kv_slice_view(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {tokens, slice_width},
+                       kv_slice_scratch != nullptr ? kv_slice_scratch : impl_->dev_kv.GetPtr<void>());
   LayerExecContext exec_ctx(stream);
   {
-    Status s = layer.wkv->Forward(dequantized_view, kv_view, exec_ctx);
+    Status s = layer.wkv->Forward(dequantized_view, kv_slice_view, exec_ctx);
     if (!s.OK()) {
       impl_->step_error = true;
       return s;
     }
+  }
+  if (impl_->tp_size_ > 1) {
+    STATUS_CHECK_RETURN(impl_->AllGatherKvSlice(kv_slice_view, forwarding_context));
   }
 
   KLLM_CHECK_WITH_INFO(input_ids == nullptr || (input_ids->dtype == TYPE_INT32 && input_ids->shape[0] == tokens),
@@ -728,13 +729,6 @@ Status EngramModule::EndStep() {
   impl_->compressed_tokens.clear();
   impl_->step_requests.clear();
   impl_->hash_ids.clear();
-
-  // Clear the per-request hash cache so stale entries do not accumulate across
-  // long-running sessions.  Each entry is small (~36 bytes for a 3-token compressed
-  // history), but the cache has no other eviction path — after millions of steps the
-  // unresolved entries add up.  The downside is one cache miss per step, which costs
-  // 3 Compress() calls (a small dictionary lookup) in the next SubmitStep — negligible.
-  impl_->hash_caches_.clear();
 
   return Status();
 }

@@ -149,7 +149,7 @@ class EngramIntegrationTest : public ::testing::Test {
     SetDevice(0);
 
     const char* source = std::getenv("KSANA_ENGRAM_TEST_MODEL_DIR");
-    const std::string model_root = source != nullptr ? source : "/home/yancyliu/models/DeepSeek-V4.1-Flash";
+    const std::string model_root = source != nullptr ? source : "/model/DeepSeek-V4.1-Flash";
     if (!std::filesystem::exists(model_root + "/tokenizer.json")) {
       GTEST_SKIP() << "no tokenizer at " << model_root;
     }
@@ -254,7 +254,6 @@ class EngramIntegrationTest : public ::testing::Test {
     }
     for (size_t begin = 0; begin < kStepTokens; begin += 1024) {
       EngramStepRequest request;
-      request.req_id = static_cast<int64_t>(begin);
       request.token_ids = tokens_.data() + begin;
       request.token_num = 1024;
       requests_.push_back(request);
@@ -262,6 +261,13 @@ class EngramIntegrationTest : public ::testing::Test {
 
     residual_ =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kStepTokens, static_cast<size_t>(kHcMult) * kHidden});
+
+    // ApplyLayer borrows hidden_buffer_1 for its step scratch: kStepTokens * n_cols *
+    // head_dim bf16 elements (tp == 1 allocates no slice).
+    scratch_ = buffer_manager_.CreateBufferTensor(
+        "hidden_buffer_1_scratch", {kStepTokens * static_cast<size_t>((kMaxNgram - 1) * kHeads) * kHeadDim}, TYPE_BF16,
+        MemoryLocation::LOCATION_DEVICE, &context_->device->GetMemoryManageStream());
+    fwd_buffers_.hidden_buffer_1 = scratch_;
   }
 
   void TearDown() override {
@@ -276,6 +282,8 @@ class EngramIntegrationTest : public ::testing::Test {
   std::shared_ptr<DeepSeekV41Config> v41_config_;
   std::shared_ptr<EngramIntegrationTestWeight> weight_;
   BufferManager buffer_manager_;
+  ForwardingBuffers fwd_buffers_;
+  TensorBuffer* scratch_ = nullptr;
   RuntimeConfig runtime_config_;
   LayerCreationContext creation_context_;
   EngramModule module_;
@@ -308,6 +316,7 @@ TEST_F(EngramIntegrationTest, EmbedOnDeviceDefault) { EXPECT_FALSE(module_.embed
 TEST_F(EngramIntegrationTest, SubmitAndApply) {
   ForwardingContext forwarding_context;
   forwarding_context.SetContext(context_);
+  forwarding_context.buffers_ = &fwd_buffers_;
   std::vector<Tensor> residual{residual_};
 
   ASSERT_TRUE(module_.SubmitStep(requests_, forwarding_context).OK());
@@ -320,6 +329,7 @@ TEST_F(EngramIntegrationTest, SubmitAndApply) {
 TEST_F(EngramIntegrationTest, EndStepIdempotent) {
   ForwardingContext forwarding_context;
   forwarding_context.SetContext(context_);
+  forwarding_context.buffers_ = &fwd_buffers_;
   std::vector<Tensor> residual{residual_};
 
   ASSERT_TRUE(module_.SubmitStep(requests_, forwarding_context).OK());
@@ -333,6 +343,7 @@ TEST_F(EngramIntegrationTest, EndStepIdempotent) {
 TEST_F(EngramIntegrationTest, TwoConsecutiveSteps) {
   ForwardingContext forwarding_context;
   forwarding_context.SetContext(context_);
+  forwarding_context.buffers_ = &fwd_buffers_;
   std::vector<Tensor> residual{residual_};
 
   // Step 1

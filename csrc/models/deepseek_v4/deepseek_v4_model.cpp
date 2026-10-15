@@ -147,7 +147,7 @@ Status DeepSeekV4DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
   // Insert sync event to ensure that the data is ready for SharedExpert.
   auto& primary_stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
   auto& sync_event = forwarding_context.GetContext()->device->GetComputeSyncEvent();
-  // Record event: Gate+TopK done, input data ready for both branches.
+  // Record event: input data ready for both branches.
   EventRecord(sync_event, primary_stream);
 
   // FFN core — routed-expert gating + MoE + shared MLP + fusion add.

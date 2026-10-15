@@ -17,7 +17,7 @@ import sys
 import torch
 import torch.distributed as dist
 
-MODEL_DIR = "/home/yancyliu/models/DeepSeek-V4.1-Flash"
+MODEL_DIR = "/model/DeepSeek-V4.1-Flash"
 SAFETENSOR_FILE = "model-00047-of-00048.safetensors"
 LAYER_ID = 1
 BLOCK_SIZE = 32

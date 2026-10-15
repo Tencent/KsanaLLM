@@ -59,10 +59,24 @@ TEST_F(ExecutorInferRequestTest, StaticFieldsInitializedOnFirstCall) {
   EXPECT_EQ(sr->sampling_config, &req->sampling_config);
   EXPECT_EQ(sr->forwarding_tokens, &req->forwarding_tokens);
   EXPECT_EQ(sr->sampling_result_tokens, &req->sampling_result_tokens);
-  EXPECT_EQ(sr->response, &req->response);
+  // No request_target -> response stays nullptr.
+  EXPECT_EQ(sr->response, nullptr);
   EXPECT_EQ(sr->ngram_dict, &req->ngram_dict);
   ASSERT_NE(sr->input_tokens, nullptr);
   EXPECT_EQ(sr->input_tokens.get(), &req->input_tokens);
+}
+
+// A req with request_target gets a response pointer into the req.
+TEST_F(ExecutorInferRequestTest, TargetRequestGetsResponsePointer) {
+  auto req = CreateReq();
+  req->request_target["logits"] = TargetDescribe{};
+
+  SamplingRequest* sr = req->GetSamplingRequest();
+  EXPECT_EQ(sr->response, &req->response);
+
+  // Refresh path keeps the pointer.
+  SamplingRequest* sr2 = req->GetSamplingRequest();
+  EXPECT_EQ(sr2->response, &req->response);
 }
 
 // Repeated calls return the same cached instance.
@@ -205,6 +219,20 @@ TEST_F(ExecutorInferRequestTest, ForwardStaticFieldsInitializedOnFirstCall) {
   ASSERT_NE(fr->request_target, nullptr);
   EXPECT_EQ(fr->request_target->size(), 1u);
   EXPECT_NE(fr->request_target->find("logits"), fr->request_target->end());
+}
+
+// ForwardRequest::response is gated by request_target like SamplingRequest::response:
+// nullptr without target, points into the req with one. Two reqs are used because
+// the pointer is bound once at ForwardRequest creation.
+TEST_F(ExecutorInferRequestTest, ForwardResponsePointerGatedByTarget) {
+  auto plain = CreateReq();
+  ForwardRequest* fr = plain->GetForwardRequest(kOtherDpGroup, 0, 2);
+  EXPECT_EQ(fr->response, nullptr);
+
+  auto targeted = CreateReq();
+  targeted->request_target["logits"] = TargetDescribe{};
+  ForwardRequest* fr2 = targeted->GetForwardRequest(kOtherDpGroup, 0, 2);
+  EXPECT_EQ(fr2->response, &targeted->response);
 }
 
 TEST_F(ExecutorInferRequestTest, ForwardRequestCachedAcrossCalls) {

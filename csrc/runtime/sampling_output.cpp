@@ -34,13 +34,13 @@ Status SamplingOutputParser::SerializeSamplingOutput(const SamplingOutput* sampl
   // target_responses
   size_t target_response_size = 0;
   for (const auto& sampling_req : sampling_output->sampling_reqs) {
-    if (sampling_req.response != nullptr) {
+    if (sampling_req.response != nullptr && !sampling_req.response->empty()) {
       ++target_response_size;
     }
   }
   SerializePod<size_t>(target_response_size, ptr, *bytes);
   for (const auto& sampling_req : sampling_output->sampling_reqs) {
-    if (sampling_req.response != nullptr) {
+    if (sampling_req.response != nullptr && !sampling_req.response->empty()) {
       SerializePod<int64_t>(sampling_req.req_id, ptr, *bytes);
       // Serialize std::unordered_map<std::string, PythonTensor>
       SerializePod<size_t>(sampling_req.response->size(), ptr, *bytes);

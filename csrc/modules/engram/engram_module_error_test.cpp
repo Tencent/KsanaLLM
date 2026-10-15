@@ -86,9 +86,8 @@ void WriteModelConfig(const std::filesystem::path& dir, size_t rows) {
   model["hc_sinkhorn_iters"] = 20;
   model["hc_eps"] = 1e-6;
   model["compress_ratios"] = std::vector<uint32_t>{8, 4, 2};
-  model["quantization_config"] = {{"quant_method", "fp8"},
-                                  {"activation_scheme", "dynamic"},
-                                  {"weight_block_size", std::vector<int>{32, 32}}};
+  model["quantization_config"] = {
+      {"quant_method", "fp8"}, {"activation_scheme", "dynamic"}, {"weight_block_size", std::vector<int>{32, 32}}};
   model["engram_layer_ids"] = std::vector<int>{1};
   model["engram_num_embeddings"] = std::vector<int64_t>{static_cast<int64_t>(rows)};
   model["engram_max_ngram_size"] = kMaxNgram;
@@ -130,7 +129,7 @@ class EngramErrorTest : public ::testing::Test {
     SetDevice(0);
 
     const char* source = std::getenv("KSANA_ENGRAM_TEST_MODEL_DIR");
-    const std::string model_root = source != nullptr ? source : "/home/yancyliu/models/DeepSeek-V4.1-Flash";
+    const std::string model_root = source != nullptr ? source : "/model/DeepSeek-V4.1-Flash";
     if (!std::filesystem::exists(model_root + "/tokenizer.json")) {
       GTEST_SKIP() << "no tokenizer at " << model_root;
     }
@@ -214,6 +213,16 @@ class EngramErrorTest : public ::testing::Test {
     ASSERT_TRUE(module->AddLayer(1, ValidLayerWeights()).OK());
   }
 
+  // InitAndAddLayer, but the layer weights stay alive in `held_weights_`: in host mode
+  // the table keeps a raw pointer into the caller's buffer, so the temporaries that
+  // InitAndAddLayer hands in dangle once the first gather runs.
+  void InitAndAddLayerHeldWeights(EngramModule* module) {
+    module->SetSkipComputeForTest(true);
+    ASSERT_TRUE(module->Init(ValidModuleConfig(), creation_context_).OK());
+    held_weights_ = ValidLayerWeights();
+    ASSERT_TRUE(module->AddLayer(1, held_weights_).OK());
+  }
+
   std::vector<EngramStepRequest> SimpleRequests(size_t req_count = 1) {
     tokens_.resize(kStepTokens * req_count);
     std::mt19937 engine(11);
@@ -222,14 +231,28 @@ class EngramErrorTest : public ::testing::Test {
 
     std::vector<EngramStepRequest> out;
     for (size_t r = 0; r < req_count; ++r) {
-      out.push_back({static_cast<int64_t>(r), tokens_.data() + r * kStepTokens, kStepTokens, 0, nullptr, 0, nullptr});
+      out.push_back({tokens_.data() + r * kStepTokens, kStepTokens, nullptr, 0, nullptr});
     }
     return out;
   }
 
   Tensor Residual() {
-    return Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
-                  {kStepTokens, static_cast<size_t>(kHcMult) * kHidden});
+    return Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kStepTokens, static_cast<size_t>(kHcMult) * kHidden});
+  }
+
+  // A BufferManager-owned TensorBuffer standing in for hidden_buffer_1.
+  TensorBuffer* MakeScratchBuffer(size_t elements, DataType dtype) {
+    return buffer_manager_.CreateBufferTensor(fmt::format("hidden_buffer_1_scratch_{}", elements), {elements}, dtype,
+                                              MemoryLocation::LOCATION_DEVICE,
+                                              &context_->device->GetMemoryManageStream());
+  }
+
+  // Wire a ForwardingContext whose forwarding buffers expose `scratch` as hidden_buffer_1.
+  // Tests build with -fno-access-control, so buffers_ is directly writable.
+  void WireScratchContext(TensorBuffer* scratch, ForwardingBuffers& buffers, ForwardingContext& fwd_ctx) {
+    buffers.hidden_buffer_1 = scratch;
+    fwd_ctx.SetContext(context_);
+    fwd_ctx.buffers_ = &buffers;
   }
 
   std::filesystem::path root_;
@@ -241,6 +264,7 @@ class EngramErrorTest : public ::testing::Test {
   RuntimeConfig runtime_config_;
   LayerCreationContext creation_context_;
   std::vector<int32_t> tokens_;
+  EngramLayerWeights held_weights_;
 };
 
 // ===================================================================
@@ -372,7 +396,7 @@ TEST_F(EngramErrorTest, SubmitStepNullTokenBuffer) {
   EngramModule module;
   InitAndAddLayer(&module);
   ForwardingContext fwd_ctx;
-  std::vector<EngramStepRequest> bad = {{0, nullptr, 1, 0, nullptr, 0, nullptr}};
+  std::vector<EngramStepRequest> bad = {{nullptr, 1, nullptr, 0, nullptr}};
   EXPECT_FALSE(module.SubmitStep(bad, fwd_ctx).OK());
 }
 
@@ -382,6 +406,22 @@ TEST_F(EngramErrorTest, SubmitStepTooManyTokens) {
   ForwardingContext fwd_ctx;
   auto many = SimpleRequests((kMaxTokens / kStepTokens) + 2);
   EXPECT_FALSE(module.SubmitStep(many, fwd_ctx).OK());
+}
+
+// A second SubmitStep would overwrite the staging the prefetch worker is still reading, so it
+// must be rejected until EndStep closes the step.
+TEST_F(EngramErrorTest, SubmitStepRejectsUnclosedPreviousStep) {
+  EngramModule module;
+  InitAndAddLayerHeldWeights(&module);
+  ForwardingContext fwd_ctx;
+  fwd_ctx.SetContext(context_);
+  ASSERT_TRUE(module.SubmitStep(SimpleRequests(), fwd_ctx).OK());
+  EXPECT_FALSE(module.SubmitStep(SimpleRequests(), fwd_ctx).OK());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  ASSERT_TRUE(module.EndStep().OK());
+  EXPECT_TRUE(module.SubmitStep(SimpleRequests(), fwd_ctx).OK()) << "EndStep must close the step";
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  ASSERT_TRUE(module.EndStep().OK());
 }
 
 // ===================================================================
@@ -394,6 +434,135 @@ TEST_F(EngramErrorTest, ApplyLayerWithoutStep) {
   ForwardingContext fwd_ctx;
   std::vector<Tensor> residual{Residual()};
   EXPECT_FALSE(module.ApplyLayer(1, residual, fwd_ctx).OK());
+}
+
+// A residual that does not describe exactly the staged tokens is silent corruption (see the
+// header's "Token ordering"), so ApplyLayer has to fail loudly.
+TEST_F(EngramErrorTest, ApplyLayerRejectsResidualTokenCountMismatch) {
+  EngramModule module;
+  InitAndAddLayerHeldWeights(&module);
+  ForwardingContext fwd_ctx;
+  fwd_ctx.SetContext(context_);
+  std::vector<Tensor> residual{
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kStepTokens + 1, static_cast<size_t>(kHcMult) * kHidden})};
+  ASSERT_TRUE(module.SubmitStep(SimpleRequests(), fwd_ctx).OK());
+  const Status status = module.ApplyLayer(1, residual, fwd_ctx);
+  EXPECT_FALSE(status.OK());
+  EXPECT_NE(status.GetMessage().find("staged"), std::string::npos) << status.GetMessage();
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  ASSERT_TRUE(module.EndStep().OK());
+}
+
+TEST_F(EngramErrorTest, ApplyLayerRejectsResidualWidthMismatch) {
+  EngramModule module;
+  InitAndAddLayerHeldWeights(&module);
+  ForwardingContext fwd_ctx;
+  fwd_ctx.SetContext(context_);
+  std::vector<Tensor> residual{
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kStepTokens, static_cast<size_t>(kHcMult) * kHidden + 1})};
+  ASSERT_TRUE(module.SubmitStep(SimpleRequests(), fwd_ctx).OK());
+  EXPECT_FALSE(module.ApplyLayer(1, residual, fwd_ctx).OK());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  ASSERT_TRUE(module.EndStep().OK());
+}
+
+TEST_F(EngramErrorTest, ApplyLayerRejectsLayerNotOwnedByThisRank) {
+  EngramModule module;
+  InitAndAddLayerHeldWeights(&module);
+  ForwardingContext fwd_ctx;
+  fwd_ctx.SetContext(context_);
+  std::vector<Tensor> residual{Residual()};
+  ASSERT_TRUE(module.SubmitStep(SimpleRequests(), fwd_ctx).OK());
+  EXPECT_FALSE(module.ApplyLayer(2, residual, fwd_ctx).OK()) << "layer 2 was never added";
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  ASSERT_TRUE(module.EndStep().OK());
+}
+
+// ===================================================================
+//  ApplyLayer step scratch — hidden_buffer_1 borrowing
+// ===================================================================
+
+// Per token the borrowed scratch must hold n_cols * head_dim = 24 * 8 bf16 elements
+// (tp == 1 allocates no slice).
+constexpr size_t kScratchElementsPerToken = static_cast<size_t>((kMaxNgram - 1) * kHeads) * kHeadDim;
+
+// Without forwarding buffers the module has no scratch to borrow: ApplyLayer must
+// fail loudly (production contexts are always wired through ForwardingContext::Init).
+TEST_F(EngramErrorTest, ApplyLayerFailsWithoutForwardingBuffers) {
+  EngramModule module;
+  InitAndAddLayerHeldWeights(&module);
+  ForwardingContext fwd_ctx;
+  fwd_ctx.SetContext(context_);
+  std::vector<Tensor> residual{Residual()};
+
+  ASSERT_TRUE(module.SubmitStep(SimpleRequests(), fwd_ctx).OK());
+  const Status status = module.ApplyLayer(1, residual, fwd_ctx);
+  EXPECT_FALSE(status.OK());
+  EXPECT_NE(status.GetMessage().find("hidden_buffer_1"), std::string::npos) << status.GetMessage();
+
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  ASSERT_TRUE(module.EndStep().OK());
+}
+
+// With forwarding buffers wired, a successful ApplyLayer must borrow hidden_buffer_1
+// for the step scratch and release the host-side in_use flag when it returns.
+TEST_F(EngramErrorTest, ApplyLayerBorrowsAndReleasesHiddenBuffer1) {
+  EngramModule module;
+  InitAndAddLayerHeldWeights(&module);
+  TensorBuffer* scratch = MakeScratchBuffer(kStepTokens * kScratchElementsPerToken, TYPE_BF16);
+  ForwardingBuffers fwd_buffers;
+  ForwardingContext fwd_ctx;
+  WireScratchContext(scratch, fwd_buffers, fwd_ctx);
+  std::vector<Tensor> residual{Residual()};
+
+  ASSERT_TRUE(module.SubmitStep(SimpleRequests(), fwd_ctx).OK());
+  EXPECT_FALSE(scratch->IsInUse());
+  EXPECT_TRUE(module.ApplyLayer(1, residual, fwd_ctx).OK());
+  EXPECT_FALSE(scratch->IsInUse()) << "the hidden_buffer_1 borrow must be released when ApplyLayer returns";
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  ASSERT_TRUE(module.EndStep().OK());
+}
+
+// A hidden_buffer_1 held by another consumer must fail the borrow loudly instead of
+// silently writing into memory someone else owns -- same exception the decoder layers'
+// CREATE_BUFFER_SCOPE throws.
+TEST_F(EngramErrorTest, ApplyLayerFailsWhenHiddenBuffer1InUse) {
+  EngramModule module;
+  InitAndAddLayerHeldWeights(&module);
+  TensorBuffer* scratch = MakeScratchBuffer(kStepTokens * kScratchElementsPerToken, TYPE_BF16);
+  ForwardingBuffers fwd_buffers;
+  ForwardingContext fwd_ctx;
+  WireScratchContext(scratch, fwd_buffers, fwd_ctx);
+  std::vector<Tensor> residual{Residual()};
+
+  ASSERT_TRUE(module.SubmitStep(SimpleRequests(), fwd_ctx).OK());
+  auto& held = scratch->GetTensors();  // occupy the buffer, never freed below
+  (void)held;
+  EXPECT_THROW({ module.ApplyLayer(1, residual, fwd_ctx); }, std::runtime_error);
+  scratch->FreeTensors();
+
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  ASSERT_TRUE(module.EndStep().OK());
+}
+
+// The engram kernels are hard-coded bf16; a hidden_buffer_1 of another dtype must be
+// rejected rather than reinterpreted.
+TEST_F(EngramErrorTest, ApplyLayerRejectsNonBf16HiddenBuffer1) {
+  EngramModule module;
+  InitAndAddLayerHeldWeights(&module);
+  TensorBuffer* scratch = MakeScratchBuffer(kStepTokens * kScratchElementsPerToken * 2, TYPE_FP32);
+  ForwardingBuffers fwd_buffers;
+  ForwardingContext fwd_ctx;
+  WireScratchContext(scratch, fwd_buffers, fwd_ctx);
+  std::vector<Tensor> residual{Residual()};
+
+  ASSERT_TRUE(module.SubmitStep(SimpleRequests(), fwd_ctx).OK());
+  const Status status = module.ApplyLayer(1, residual, fwd_ctx);
+  EXPECT_FALSE(status.OK());
+  EXPECT_NE(status.GetMessage().find("bf16"), std::string::npos) << status.GetMessage();
+
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  ASSERT_TRUE(module.EndStep().OK());
 }
 
 // ===================================================================

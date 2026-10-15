@@ -53,6 +53,7 @@ if(WITH_STANDALONE_TEST)
     cpp_test(module_engram_integration_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_integration_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(module_engram_real_weights_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_real_weights_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(module_engram_error_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_module_error_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(module_engram_numeric_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_module_numeric_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   endif()
 
   if(WITH_KUNLUN)

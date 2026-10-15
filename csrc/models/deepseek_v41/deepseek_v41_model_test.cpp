@@ -164,13 +164,11 @@ TEST_F(DeepSeekV41ModelTest, BuildEngramRequestsForPrefill) {
 
   auto results = BuildEngramRequests(reqs, kTestMaxNgram);
   ASSERT_EQ(results.size(), 1u);
-  EXPECT_EQ(results[0].req_id, 100);
   EXPECT_EQ(results[0].token_num, 5u);
   EXPECT_EQ(results[0].token_ids[0], 10);
   EXPECT_EQ(results[0].token_ids[4], 50);
   EXPECT_EQ(results[0].history, nullptr);
   EXPECT_EQ(results[0].history_size, 0u);
-  EXPECT_EQ(results[0].start_pos, 0u);
 }
 
 TEST_F(DeepSeekV41ModelTest, BuildEngramRequestsForDecode) {
@@ -182,7 +180,6 @@ TEST_F(DeepSeekV41ModelTest, BuildEngramRequestsForDecode) {
 
   auto results = BuildEngramRequests(reqs, kTestMaxNgram);
   ASSERT_EQ(results.size(), 1u);
-  EXPECT_EQ(results[0].req_id, 200);
 
   // history = tail of prefix, up to max_ngram-1.
   EXPECT_EQ(results[0].history_size, 3u);
@@ -194,8 +191,6 @@ TEST_F(DeepSeekV41ModelTest, BuildEngramRequestsForDecode) {
   EXPECT_EQ(results[0].token_num, 2u);
   EXPECT_EQ(results[0].token_ids[0], 6);
   EXPECT_EQ(results[0].token_ids[1], 7);
-
-  EXPECT_EQ(results[0].start_pos, 0u);
 }
 
 TEST_F(DeepSeekV41ModelTest, BuildEngramRequestsSkipsAllCached) {
@@ -219,7 +214,6 @@ TEST_F(DeepSeekV41ModelTest, BuildEngramRequestsNoTokens) {
 
   auto results = BuildEngramRequests(reqs, kTestMaxNgram);
   ASSERT_EQ(results.size(), 1u);
-  EXPECT_EQ(results[0].req_id, 400);
   EXPECT_EQ(results[0].token_num, 1u);  // 2 total - 1 cached = 1 new.
   EXPECT_EQ(results[0].token_ids[0], 2);
 }

@@ -58,10 +58,10 @@ struct ForwardingBuffers {
   //     by avoiding recomputation of previously calculated key-value pairs during inference.
   //     The buffer supports both paged attention and continuous memory layouts for optimal
   //     memory utilization and access patterns.
-  TensorBuffer* hidden_buffer_0;
-  TensorBuffer* hidden_buffer_1;
-  TensorBuffer* shared_buffer;
-  TensorBuffer* kv_cache_buffer;
+  TensorBuffer* hidden_buffer_0 = nullptr;
+  TensorBuffer* hidden_buffer_1 = nullptr;
+  TensorBuffer* shared_buffer = nullptr;
+  TensorBuffer* kv_cache_buffer = nullptr;
 
   // Partial block prefix buffer for attn_res [max_token_num, hidden_units].
   TensorBuffer* prefix_residual_buffer = nullptr;
@@ -227,7 +227,7 @@ class ForwardingContext {
   AttentionForwardContext attn_ctx_;
 
   // Buffers for temporary buffers during the whole model inference
-  ForwardingBuffers* buffers_;
+  ForwardingBuffers* buffers_ = nullptr;
 
   // The cache layout of every kv cache block.
   std::shared_ptr<BaseModelCacheLayout> block_cache_layout_ = nullptr;

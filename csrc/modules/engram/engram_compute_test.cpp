@@ -183,8 +183,7 @@ TEST(EngramComputeTest, GateMatchesReferenceForward) {
   ASSERT_EQ(cudaMalloc(&d_k, k_dev.size() * sizeof(__nv_bfloat16)), cudaSuccess);
   ASSERT_EQ(cudaMalloc(&d_out, hidden_dev.size() * sizeof(__nv_bfloat16)), cudaSuccess);
 
-  ASSERT_EQ(cudaMemcpy(d_hidden, hidden_dev.data(), hidden_dev.size() * sizeof(__nv_bfloat16),
-                       cudaMemcpyHostToDevice),
+  ASSERT_EQ(cudaMemcpy(d_hidden, hidden_dev.data(), hidden_dev.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice),
             cudaSuccess);
   ASSERT_EQ(cudaMemcpy(d_kv, kv_dev.data(), kv_dev.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice),
             cudaSuccess);

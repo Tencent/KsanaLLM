@@ -375,7 +375,7 @@ void Sampler::WriteRing(size_t slot, const int64_t* cur_pairs, int batch_size, S
   KLLM_CHECK_WITH_INFO(static_cast<size_t>(1 + 2 * batch_size) <= device_ring_capacity_,
                        fmt::format("Sampler::WriteRing batch_size={} exceeds ring capacity={} (max_batch_size).",
                                    batch_size, device_ring_capacity_));
-#ifdef ENABLE_CUDA
+#  ifdef ENABLE_CUDA
   // sampling 输出在 device_output_tokens_<slot>; ring 与 sampling 用相同 slot, 写入即固化本步 (req_id, token).
   uint32_t* sampled_tokens = GetDeviceOutputTokens(slot);
   KLLM_CHECK_WITH_INFO(sampled_tokens != nullptr,
@@ -471,8 +471,7 @@ void Sampler::CopyProbsOutputToRequests(std::vector<SamplingRequest>& sampling_r
       }
     }
     if (!probs_output[i].empty()) {
-      std::copy(host_probs_ + host_probability_offset,
-                host_probs_ + host_probability_offset + probs_output[i].size(),
+      std::copy(host_probs_ + host_probability_offset, host_probs_ + host_probability_offset + probs_output[i].size(),
                 probs_output[i].begin());
       host_probability_offset += probs_output[i].size();
       PythonTensor& ret_tensor = (*req.response)["logits"];
@@ -500,7 +499,6 @@ Status Sampler::SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_r
 
     auto& logprobs_num = sampling_req.sampling_config->logprobs_num;
     if (logprobs_num == 0) {
-      sampling_req.logprobs->emplace_back();
       continue;
     }
 
@@ -637,10 +635,8 @@ size_t Sampler::CopyProbsOutput(std::vector<SamplingRequest>& sampling_reqs, Str
   // D2H 延迟到 LaunchSampling 统一走 d2h_stream (与 CUDA 路径对称)。
   if (!selected_probability_device_ptrs.empty()) {
     auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(GetXpuKernelCtxPtr(context_->device.get(), stream));
-    std::vector<const float*> x_list(selected_probability_device_ptrs.begin(),
-                                      selected_probability_device_ptrs.end());
-    std::vector<std::vector<int64_t>> xshape_list(selected_probability_device_ptrs.size(),
-                                                   std::vector<int64_t>{1});
+    std::vector<const float*> x_list(selected_probability_device_ptrs.begin(), selected_probability_device_ptrs.end());
+    std::vector<std::vector<int64_t>> xshape_list(selected_probability_device_ptrs.size(), std::vector<int64_t>{1});
     int concat_ret = XpuConcat<float>(xpuctx, x_list, device_prob_, xshape_list, /*axis=*/0);
     if (concat_ret != 0) {
       KLLM_LOG_ERROR << "CopyProbsOutput: XpuConcat failed, ret=" << concat_ret;
@@ -750,9 +746,8 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
     if (it != sampling_req.request_target->end()) {
       // 源头 clamp：per-request 值与 batch max 都不超过 vocab_size_padded，下游 Sampling() 的
       // 分配与切片天然安全。
-      sampling_req.input_top_logprobs_num = ClampLogprobsNumToVocabSize(it->second.input_top_logprobs_num,
-                                                                        sampling_device_parameter.vocab_size_padded,
-                                                                        sampling_req.req_id);
+      sampling_req.input_top_logprobs_num = ClampLogprobsNumToVocabSize(
+          it->second.input_top_logprobs_num, sampling_device_parameter.vocab_size_padded, sampling_req.req_id);
       sampling_device_parameter.max_input_top_logprobs_num =
           std::max(sampling_device_parameter.max_input_top_logprobs_num, sampling_req.input_top_logprobs_num);
     }
@@ -900,16 +895,16 @@ void Sampler::WriteRing(size_t slot, const std::vector<int64_t>& cur_req_ids_hos
   // write_pairs_host_ is a member; call WriteRing on the execute thread only.
   write_pairs_host_.assign(2 * batch_size, 0);
   for (int64_t i = 0; i < batch_size; ++i) write_pairs_host_[2 * i] = cur_req_ids_host[i];
-  MemcpyAsync(device_write_pairs_, write_pairs_host_.data(), sizeof(int64_t) * 2 * batch_size,
-              MEMCPY_HOST_TO_DEVICE, stream);
+  MemcpyAsync(device_write_pairs_, write_pairs_host_.data(), sizeof(int64_t) * 2 * batch_size, MEMCPY_HOST_TO_DEVICE,
+              stream);
 
   int64_t evict_count = 0;
   const int64_t* evict_dev = nullptr;
   if (!evict_ids_host.empty() && device_evict_ids_ != nullptr) {
     evict_count = std::min(static_cast<int64_t>(evict_ids_host.size()), ring_capacity);
     evict_ids_staging_host_.assign(evict_ids_host.begin(), evict_ids_host.begin() + evict_count);
-    MemcpyAsync(device_evict_ids_, evict_ids_staging_host_.data(), sizeof(int64_t) * evict_count,
-                MEMCPY_HOST_TO_DEVICE, stream);
+    MemcpyAsync(device_evict_ids_, evict_ids_staging_host_.data(), sizeof(int64_t) * evict_count, MEMCPY_HOST_TO_DEVICE,
+                stream);
     evict_dev = device_evict_ids_;
   }
 
@@ -961,23 +956,25 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
 #else
     KLLM_THROW("Input logprobs calculation is not supported on NPU.");
 #endif
-    int pruned_len = 0;
     for (size_t req_index = 0; req_index < sampling_reqs.size(); ++req_index) {
       auto& sampling_req = sampling_reqs[req_index];
       if (sampling_req.enable_mtp_sampler) {
         KLLM_LOG_WARNING << "MTP sampler not support input_top_logprobs, please set mtp_step_num = 0";
         continue;
       }
+      if (sampling_req.input_top_logprobs_num <= 0) {
+        continue;
+      }
       sampling_req.logprobs->clear();
       if (sampling_req.logits_custom_length <= 0) {
         sampling_req.logprobs->emplace_back();
       } else {
+        const size_t row_base = sampling_req.logits_offset;
         for (int i = 0; i < sampling_req.logits_custom_length; ++i) {
           sampling_req.logprobs->emplace_back(
-              input_top_logprobs_res[pruned_len + i].begin(),
-              input_top_logprobs_res[pruned_len + i].begin() + sampling_req.input_top_logprobs_num);
+              input_top_logprobs_res[row_base + i].begin(),
+              input_top_logprobs_res[row_base + i].begin() + sampling_req.input_top_logprobs_num);
         }
-        pruned_len += sampling_req.logits_custom_length;
       }
     }
   }

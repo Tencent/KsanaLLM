@@ -30,10 +30,9 @@ struct EngramModuleConfig {
   // Worker threads for the host-side gather.
   int gather_thread_num = 4;
 
-  // Largest token count the scheduler can produce in one step. Sizes the reusable buffers:
-  // per token the module holds n_hash_cols * head_dim gathered bytes (fp8) plus the same
-  // again dequantized to bf16, i.e. 3 * 24 * 256 = ~18KB per token. At max_token_num = 16384
-  // that is about 300MB, and the buffers are shared across layers rather than per layer.
+  // Largest token count the scheduler can produce in one step. Sizes dev_kv (the
+  // [tokens, (hc_mult + 1) * hidden_units] wkv output). The dequant scratch and the
+  // tp>1 wkv slice borrow hidden_buffer_1 per ApplyLayer call.
   size_t max_token_num = 0;
 };
 
@@ -69,19 +68,12 @@ struct EngramLayerWeights {
 
 // One request's contribution to a step.
 struct EngramStepRequest {
-  // Identifies the request for logging and for the per-request hash cache (P1-3).
-  int64_t req_id = 0;
-
   // Tokens to hash in this step, in sequence order. Raw (uncompressed) token ids.
   const int32_t* token_ids = nullptr;
   size_t token_num = 0;
 
-  // Number of tokens that already precede this step in the sequence. Used only to decide
-  // n-gram boundaries, so callers may pass min(start_pos, max_ngram_size - 1).
-  size_t start_pos = 0;
-
   // Up to max_ngram_size - 1 tokens immediately preceding `token_ids`, oldest first.
-  // May be null when start_pos == 0. Only the trailing entries are read.
+  // May be null at the start of the sequence. Only the trailing entries are read.
   const int32_t* history = nullptr;
   size_t history_size = 0;
   const int32_t* history_tags = nullptr;

@@ -137,7 +137,7 @@
 
 ### Env 执行环境提示
 
-- **本次改动能否在编码环境内做语法/类型级自检？** 能。engram 全部 57 个测试用例（9 个二进制）在 GPU 0 单卡环境均可运行编译与执行。其中 `real_weights_test` 依赖模型文件（`/home/yancyliu/models/DeepSeek-V4.1-Flash/tokenizer.json` + safetensors），无此文件时 GTEST_SKIP。
+- **本次改动能否在编码环境内做语法/类型级自检？** 能。engram 全部 57 个测试用例（9 个二进制）在 GPU 0 单卡环境均可运行编译与执行。其中 `real_weights_test` 依赖模型文件（`/model/DeepSeek-V4.1-Flash/tokenizer.json` + safetensors），无此文件时 GTEST_SKIP。
 - **是否涉及需要容器内才能验证的行为？** 是。TP > 1 场景（NCCL AllReduce）需要多 GPU + NCCL 运行时，编码环境单 GPU 无法验证。`tools/verify_engram_allreduce.py` 同样依赖多卡环境。
 - **建议的验证范围（增量单测目标）**：
   ```

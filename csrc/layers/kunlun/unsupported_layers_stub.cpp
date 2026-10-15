@@ -230,5 +230,14 @@ Status GatedDeltaNetAttention::Forward(std::vector<Tensor>&, std::vector<Tensor>
   KLLM_THROW("GatedDeltaNetAttention not supported on Kunlun.");
 }
 
+void LaunchEngramDequant(const void* /*fp8_data*/, const void* /*e8m0_scale*/, void* /*bf16_out*/,
+                         int64_t /*element_num*/, int /*block_size*/, void* /*stream*/) {
+  KLLM_THROW("LaunchEngramDequant not supported on Kunlun.");
+}
+void LaunchEngramGate(const void* /*residual*/, const void* /*kv*/, const void* /*q_weight*/, const void* /*k_weight*/,
+                      void* /*out*/, int /*token_num*/, int /*hc_mult*/, int /*hidden_dim*/, float /*eps*/,
+                      void* /*stream*/, const int32_t* /*input_ids*/, int32_t /*image_token_id*/) {
+  KLLM_THROW("LaunchEngramGate not supported on Kunlun.");
+}
 
 }  // namespace ksana_llm

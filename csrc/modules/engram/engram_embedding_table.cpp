@@ -23,12 +23,6 @@ constexpr size_t kMinParallelRows = 64;
 
 }  // namespace
 
-EngramEmbeddingTable::~EngramEmbeddingTable() {
-  if (gather_threads_) {
-    gather_threads_->Stop();
-  }
-}
-
 Status EngramEmbeddingTable::Init(const Tensor& weight, const Tensor& scale, const EngramTableConfig& config,
                                   std::shared_ptr<Context> context) {
   if (weight.shape.size() != 2) {
@@ -78,8 +72,7 @@ Status EngramEmbeddingTable::Init(const Tensor& weight, const Tensor& scale, con
   if (!on_device_) {
     weight_host_ = weight.GetPtr<uint8_t>() + row_offset_ * row_bytes_;
     scale_host_ = has_scale_ ? scale.GetPtr<uint8_t>() + row_offset_ * scale_dim_ : nullptr;
-    gather_threads_ = std::make_unique<ThreadPool>(std::max(1, config.gather_thread_num));
-    gather_threads_->Start();
+    gather_threads_ = config.gather_threads;
     return Status();
   }
 
@@ -95,8 +88,8 @@ Status EngramEmbeddingTable::Init(const Tensor& weight, const Tensor& scale, con
   MemsetAsync(weight_dev_.GetPtr<uint8_t>() + rows_local_ * row_bytes_, 0, row_bytes_, stream);
   if (has_scale_) {
     scale_dev_ = Tensor(MemoryLocation::LOCATION_DEVICE, scale.dtype, {rows_local_ + 1, scale_dim_});
-    MemcpyAsync(scale_dev_.GetPtr<void>(), scale.GetPtr<uint8_t>() + row_offset_ * scale_dim_,
-                rows_local_ * scale_dim_, MEMCPY_HOST_TO_DEVICE, stream);
+    MemcpyAsync(scale_dev_.GetPtr<void>(), scale.GetPtr<uint8_t>() + row_offset_ * scale_dim_, rows_local_ * scale_dim_,
+                MEMCPY_HOST_TO_DEVICE, stream);
     MemsetAsync(scale_dev_.GetPtr<uint8_t>() + rows_local_ * scale_dim_, 0, scale_dim_, stream);
   }
   StreamSynchronize(stream);
@@ -156,7 +149,7 @@ Status EngramEmbeddingTable::GatherHost(const uint8_t* table, size_t row_bytes, 
     }
   };
 
-  const size_t thread_num = gather_threads_ ? gather_threads_->Size() : 1;
+  const size_t thread_num = gather_threads_ ? gather_threads_->Size() : 0;
   if (thread_num <= 1 || count < kMinParallelRows) {
     copy_range(0, count);
     return Status();

@@ -21,7 +21,7 @@
 namespace ksana_llm {
 namespace {
 
-constexpr char kDefaultModelDir[] = "/home/yancyliu/models/DeepSeek-V4.1-Flash";
+constexpr char kDefaultModelDir[] = "/model/DeepSeek-V4.1-Flash";
 
 std::string GetSourceModelDir() {
   const char* env = std::getenv("KSANA_ENGRAM_TEST_MODEL_DIR");

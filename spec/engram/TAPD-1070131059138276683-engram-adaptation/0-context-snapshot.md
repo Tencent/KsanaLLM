@@ -9,7 +9,7 @@
 ## B. 关键结论（供 go 编码遵守）
 - 非 DS V4.1 模型零影响：所有修改的已有文件均为纯增量 switch/else-if 分支（`csrc/models/base/model_arch.cpp:45-46` 新增 `ARCH_DEEPSEEK_V4_1` 枚举 + `model_instance.cpp:113-115` 新增 `deepseek_v41` else-if），不触碰已有模型路径
 - TP 行分片契约：嵌入表按 tp_size 行分片（`csrc/modules/engram/engram_embedding_table.cpp:32-186`），AllReduce 负责重建完整嵌入；`model_comm==nullptr` 时必须返回错误而非静默跳过（`csrc/modules/engram/engram_module.cpp:238-243`）
-- 构建约定：engram 测试依赖 Python tokenizer 文件（`KSANA_ENGRAM_TEST_MODEL_DIR` 环境变量或默认 `/home/yancyliu/models/DeepSeek-V4.1-Flash/tokenizer.json`），无此文件时 GTEST_SKIP
+- 构建约定：engram 测试依赖 Python tokenizer 文件（`KSANA_ENGRAM_TEST_MODEL_DIR` 环境变量或默认 `/model/DeepSeek-V4.1-Flash/tokenizer.json`），无此文件时 GTEST_SKIP
 - [design 补充] 模块化架构：EngramModule 使用 PIMPL 封装，与模型层通过配置对象 + EngramLayerWeights 解耦。生命周期 API（Init → AddLayer → SubmitStep → ApplyLayer → EndStep）由 DeepSeekV41Model::LayerForward 完整驱动
 - [design 补充] 权重加载双路径：(a) 小权重（q_weight/k_weight/wkv）走正常 weight registry → CopyToDevice；(b) 大权重（~100GB embed/scale）通过 `DeepSeekV41WeightLoader::FilterWeightNames` 过滤后独立走 mmap → `SafetensorMmap::CreateTensorView`（零拷贝）
 
