@@ -135,6 +135,9 @@ class CustomChatCompletionMessageParam(TypedDict, total=False):
     content: Union[str, list[ChatCompletionContentPartParam]]
     """The contents of the message."""
 
+    reasoning_content: Optional[str]
+    """The assistant's reasoning, passed to the chat template when non-empty."""
+
     name: str
     """An optional name for the participant.
 
@@ -161,6 +164,9 @@ class ConversationMessage(TypedDict, total=False):
 
     content: Union[Optional[str], list[dict[str, str]]]
     """The contents of the message"""
+
+    reasoning_content: Optional[str]
+    """The assistant's reasoning, passed to the chat template when non-empty."""
 
     tool_call_id: Optional[str]
     """Tool call that this message is responding to."""
@@ -645,6 +651,9 @@ def _parse_chat_message_content(
             if ("tool_calls" in parsed_msg
                     and parsed_msg["tool_calls"] is not None):
                 result_msg["tool_calls"] = list(parsed_msg["tool_calls"])
+            reasoning_content = message.get("reasoning_content")
+            if reasoning_content:
+                result_msg["reasoning_content"] = reasoning_content
         elif role == "tool":
             parsed_msg = _ToolParser(message)
             if "tool_call_id" in parsed_msg:
