@@ -95,6 +95,10 @@ class FakeBarrierConnector : public PdV2ConnectorInterface {
     std::lock_guard<std::mutex> lk(mu_);
     poll_returns_error_ = true;
   }
+  void ClearPollError() {
+    std::lock_guard<std::mutex> lk(mu_);
+    poll_returns_error_ = false;
+  }
 
   // ---- unused pure virtuals ----
   Status Initialize(const PdV2ConnectorConfig&) override { return Status(); }
@@ -178,13 +182,15 @@ TEST(PdV2KvBarrierTest, FailedBatchReportsFailed) {
   EXPECT_EQ(barrier.CompletedCountForTest(), 0u);
 }
 
-// PollBatchStatus itself returning non-OK -> conservative kFailed.
-TEST(PdV2KvBarrierTest, PollErrorReportsFailed) {
+TEST(PdV2KvBarrierTest, PollErrorRetainsResourcesUntilBatchTerminates) {
   FakeBarrierConnector c;
   c.SetInflight(/*req=*/4, {30});
   c.SetPollError();
   PdV2KvBarrier barrier(MakeDeps(&c));
   barrier.WaitAndNotify(4);
+  EXPECT_FALSE(WaitForOutcomes(barrier, 1, 50));
+  c.ClearPollError();
+  c.MarkCompleted(30);
   ASSERT_TRUE(WaitForOutcomes(barrier, 1));
   EXPECT_EQ(barrier.FailedCountForTest(), 1u);
 }
@@ -202,14 +208,27 @@ TEST(PdV2KvBarrierTest, DispatchFailedSeedsFailedEvenIfBatchesComplete) {
   EXPECT_EQ(barrier.CompletedCountForTest(), 0u);
 }
 
-// Batches that never complete -> per_req_timeout fires kFailed.
-TEST(PdV2KvBarrierTest, TimeoutReportsFailed) {
+TEST(PdV2KvBarrierTest, TimeoutRetainsResourcesUntilBatchTerminates) {
   FakeBarrierConnector c;
   c.SetInflight(/*req=*/6, {50});  // never marked complete/failing -> stuck in flight
   PdV2KvBarrier::Deps d = MakeDeps(&c);
   d.per_req_timeout = std::chrono::milliseconds(30);
   PdV2KvBarrier barrier(d);
   barrier.WaitAndNotify(6);
+  EXPECT_FALSE(WaitForOutcomes(barrier, 1, 100));
+  c.MarkCompleted(50);
+  ASSERT_TRUE(WaitForOutcomes(barrier, 1));
+  EXPECT_EQ(barrier.FailedCountForTest(), 1u);
+}
+
+TEST(PdV2KvBarrierTest, FailedBatchDoesNotReleaseWhileAnotherBatchIsInflight) {
+  FakeBarrierConnector c;
+  c.SetInflight(/*req=*/8, {60, 61});
+  c.MarkFailing(60);
+  PdV2KvBarrier barrier(MakeDeps(&c));
+  barrier.WaitAndNotify(8);
+  EXPECT_FALSE(WaitForOutcomes(barrier, 1, 50));
+  c.MarkCompleted(61);
   ASSERT_TRUE(WaitForOutcomes(barrier, 1));
   EXPECT_EQ(barrier.FailedCountForTest(), 1u);
 }

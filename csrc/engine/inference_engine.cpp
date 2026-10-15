@@ -1337,6 +1337,11 @@ void InferenceEngine::RegisterPdV2PrefillEndpoint(
   };
   endpoint_deps.snapshot_fn = snapshot_fn;
   endpoint_deps.prefill_pp_world_size = static_cast<uint32_t>(context_->global->GetWorldSize());
+  endpoint_deps.on_kv_settled_fn = schedule_processor->ConfigureReleaseHold(
+      [](const InferRequest &req) { return !req.pd_v2.decode_topology.empty(); },
+      [weak_eds](uint64_t req_id) {
+        if (auto eds = weak_eds.lock()) eds->ClearReleaseHold(static_cast<int64_t>(req_id));
+      });
 
   pd_v2_prefill_endpoint_ = std::make_shared<pd_v2::PdV2PrefillEndpoint>(std::move(endpoint_deps));
   pd_v2_prefill_endpoint_->Register();

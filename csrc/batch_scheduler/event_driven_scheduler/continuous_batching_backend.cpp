@@ -354,6 +354,9 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
       if (req->pd_v2.awaiting_prefill) {
         continue;
       }
+      if (req->release_hold) {
+        continue;
+      }
       if (req->HasInflightTask()) {
         // A second inflight step is valid only while the first step still has
         // no materialized result and the fast-path handoff can bridge their
@@ -462,6 +465,9 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
     for (const auto& prefill_req : dp_state.prefilling_reqs) {
       // 同步排除 aborted 请求：避免把已被客户端取消的请求误选为 recompute 候选。
       if (prefill_req == nullptr || prefill_req->IsStoppedOrAborted()) {
+        continue;
+      }
+      if (prefill_req->release_hold) {
         continue;
       }
       // pd_v2 state-machine invariant check: a req with pd_v2_awaiting_prefill
@@ -588,6 +594,10 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
         continue;
       }
       if (req->pd_v2.awaiting_prefill) {
+        continue;
+      }
+      // 不依赖上面的 IsInBatch / eligible step：hold 期间 block 仍可能被外部读取，不能再排进本 batch。
+      if (req->release_hold) {
         continue;
       }
       // M>1 still skips inflight prefills so a continuation cannot dual-launch
@@ -802,7 +812,9 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
     size_t survivor_blocks = 0;
     for (const auto& prefill_req : dp_state.prefilling_reqs) {
       // 同步排除 aborted 请求：避免把已被取消的请求选为 survivor。
-      if (prefill_req == nullptr || prefill_req->IsStoppedOrAborted() || prefill_req->kv_cache_blocks.empty()) {
+      // release_hold 的请求资源仍被外部异步读取，不可被 recompute（含 self-recompute），也不参与选择。
+      if (prefill_req == nullptr || prefill_req->IsStoppedOrAborted() || prefill_req->kv_cache_blocks.empty() ||
+          prefill_req->release_hold) {
         continue;
       }
       const size_t blocks = prefill_req->kv_cache_blocks.size();
@@ -819,7 +831,8 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
     std::shared_ptr<InferRequest> recompute_candidate = nullptr;
     for (const auto& prefill_req : dp_state.prefilling_reqs) {
       // 同步排除 aborted 请求：避免把已被取消的请求选为 recompute 候选。
-      if (prefill_req == nullptr || prefill_req->IsStoppedOrAborted() || prefill_req->kv_cache_blocks.empty()) {
+      if (prefill_req == nullptr || prefill_req->IsStoppedOrAborted() || prefill_req->kv_cache_blocks.empty() ||
+          prefill_req->release_hold) {
         continue;
       }
       if (prefill_req->req_id == survivor->req_id) {

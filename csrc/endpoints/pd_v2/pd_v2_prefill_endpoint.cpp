@@ -52,6 +52,7 @@ PdV2PrefillEndpoint::PdV2PrefillEndpoint(Deps deps) : deps_(std::move(deps)) {
   completion_deps.snapshot_fn = deps_.snapshot_fn;
   completion_deps.expected_local_barrier_reports = deps_.prefill_attn_tp == 0 ? 1 : deps_.prefill_attn_tp;
   completion_deps.overall_timeout = deps_.overall_timeout;
+  completion_deps.on_kv_settled_fn = deps_.on_kv_settled_fn;
   completion_ = std::make_shared<PdV2PrefillCompletion>(std::move(completion_deps));
 
   if (deps_.local_endpoint == nullptr) {

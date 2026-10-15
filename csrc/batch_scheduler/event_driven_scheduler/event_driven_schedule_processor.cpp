@@ -45,16 +45,16 @@ void RemoveReqByIdFromQueue(std::vector<std::shared_ptr<InferRequest>>& queue, i
 
 }  // namespace
 
-void EventDrivenScheduleProcessor::HandleStopRequest(const std::shared_ptr<InferRequest>& req, Status ret_status,
+bool EventDrivenScheduleProcessor::HandleStopRequest(const std::shared_ptr<InferRequest>& req, Status ret_status,
                                                      size_t dp_idx) {
   if (req == nullptr) {
     KLLM_LOG_FATAL << "req is nullptr";
-    return;
+    return false;
   }
   // Repeat Stop events: request already stopped and cleaned up, nothing to do.
   if (req->IsStopped()) {
     KLLM_LOG_SCHEDULER << "HandleStopRequest: req_id=" << req->req_id << " already stopped, skip";
-    return;
+    return false;
   }
   KLLM_LOG_SCHEDULER << "HandleStopRequest: req_id=" << req->req_id << " dp_idx=" << dp_idx;
 
@@ -157,28 +157,97 @@ void EventDrivenScheduleProcessor::HandleStopRequest(const std::shared_ptr<Infer
     }
   }
 
-  if (!global_cache_put_tracker_ ||
-      !global_cache_put_tracker_->DeferDestructionIfNeeded(req->req_id, dp_idx)) {
-    KLLM_LOG_SCHEDULER << "HandleStopRequest: immediate release, req_id=" << req->req_id << ", dp_idx=" << dp_idx;
-    dp_cache_managers_[dp_idx]->DestroyFinishedRequest(req->req_id);
+  // An external async reader still uses the local blocks (and executor-side
+  // resources freed by finish_req_ids). Finish the request now so the client is
+  // not delayed, but keep every resource until EventReleaseHoldCleared.
+  if (req->release_hold) {
+    req->release_deferred = true;
+    req->release_deferred_dp_idx = dp_idx;
+    req->Notify();
+    KLLM_LOG_SCHEDULER << "HandleStopRequest: release hold, defer release req_id=" << req->req_id
+                       << ", dp_idx=" << dp_idx;
+    return false;
+  }
+
+  ReleaseStoppedRequest(req, dp_idx, /*notify_client=*/true);
+  return true;
+}
+
+void EventDrivenScheduleProcessor::ReleaseStoppedRequest(const std::shared_ptr<InferRequest>& req, size_t dp_idx,
+                                                         bool notify_client) {
+  // Capture req_id up front: req_id_to_req_ptr.erase() below may drop the last
+  // owner of `req` when it aliases that map slot.
+  const int64_t req_id = req->req_id;
+  const size_t schedule_state_row_index = LookupScheduleStateRowIndex(req_id, "ReleaseStoppedRequest");
+  DpScheduleState& dp_state = schedule_state_.schedule_states[schedule_state_row_index][dp_idx];
+
+  if (!global_cache_put_tracker_ || !global_cache_put_tracker_->DeferDestructionIfNeeded(req_id, dp_idx)) {
+    KLLM_LOG_SCHEDULER << "ReleaseStoppedRequest: immediate release, req_id=" << req_id << ", dp_idx=" << dp_idx;
+    dp_cache_managers_[dp_idx]->DestroyFinishedRequest(req_id);
   } else {
-    KLLM_LOG_SCHEDULER << "HandleStopRequest: deferred release (put pending), req_id=" << req->req_id
+    KLLM_LOG_SCHEDULER << "ReleaseStoppedRequest: deferred release (put pending), req_id=" << req_id
                        << ", dp_idx=" << dp_idx;
   }
   req->kv_cache_blocks.clear();
-  req->Notify();
-
-  // Record stopped reqs for workers
-  dp_state.schedule_ops_for_nodes.stopped_req_ids.push_back(req->req_id);
-
-  // pd_v2 Decode: 该 req 彻底离场, 从 GlobalCacheQueryHook 的 in-flight 集合移除, 腾出 admission 名额。
-  if (schedule_hook_manager_) {
-    schedule_hook_manager_->OnEvent(HookEvent(HookEventType::kRequestExited, req->req_id));
+  if (notify_client) {
+    req->Notify();
   }
+  dp_state.schedule_ops_for_nodes.stopped_req_ids.push_back(req_id);
+  if (schedule_hook_manager_) {
+    schedule_hook_manager_->OnEvent(HookEvent(HookEventType::kRequestExited, req_id));
+  }
+  schedule_state_.req_id_to_req_ptr.erase(req_id);
+  schedule_state_.req_to_batch_idx.erase(req_id);
+}
 
-  // Remove from global req index and batch index when stop is actually applied.
-  schedule_state_.req_id_to_req_ptr.erase(req->req_id);
-  schedule_state_.req_to_batch_idx.erase(req->req_id);
+void EventDrivenScheduleProcessor::HoldReleaseIfNeeded(const std::shared_ptr<InferRequest>& req) {
+  // is_last_prefill_step is written at planning time (ContinuousBatchingBackend);
+  // nothing may rewrite it between planning and this launch-time check.
+  if (!release_hold_predicate_ || !req->is_last_prefill_step || req->infer_stage != InferStage::kContext ||
+      req->release_hold_cleared || !release_hold_predicate_(*req)) {
+    return;
+  }
+  req->release_hold = true;
+}
+
+EventDrivenScheduleProcessor::ReleaseHoldSettledCallback EventDrivenScheduleProcessor::ConfigureReleaseHold(
+    ReleaseHoldPredicate predicate, ReleaseHoldSettledCallback settle_callback) {
+  KLLM_CHECK_WITH_INFO(predicate != nullptr, "release hold predicate must not be empty");
+  KLLM_CHECK_WITH_INFO(settle_callback != nullptr, "release hold settle callback must not be empty");
+  release_hold_predicate_ = std::move(predicate);
+  return settle_callback;
+}
+
+void EventDrivenScheduleProcessor::ClearReleaseHold(int64_t req_id) {
+  auto info = std::make_shared<EventReleaseHoldClearedInfo>();
+  info->req_ids.push_back(req_id);
+  event_queue_.Put(SchedEvent(std::move(info)));
+}
+
+void EventDrivenScheduleProcessor::OnEventReleaseHoldCleared(const std::shared_ptr<EventReleaseHoldClearedInfo>& info) {
+  bool has_resource_released = false;
+  for (const int64_t req_id : info->req_ids) {
+    auto it = schedule_state_.req_id_to_req_ptr.find(req_id);
+    if (it == schedule_state_.req_id_to_req_ptr.end() || it->second == nullptr) {
+      KLLM_LOG_DEBUG << "OnEventReleaseHoldCleared: req_id=" << req_id << " not tracked, skip";
+      continue;
+    }
+    // Copy: ReleaseStoppedRequest erases the map slot this iterator points to.
+    std::shared_ptr<InferRequest> req = it->second;
+    req->release_hold_cleared = true;
+    req->release_hold = false;
+    if (!req->release_deferred) {
+      KLLM_LOG_SCHEDULER << "OnEventReleaseHoldCleared: req_id=" << req_id << " cleared before stop";
+      continue;
+    }
+    req->release_deferred = false;
+    KLLM_LOG_SCHEDULER << "OnEventReleaseHoldCleared: release deferred req_id=" << req_id;
+    ReleaseStoppedRequest(req, req->release_deferred_dp_idx);
+    has_resource_released = true;
+  }
+  if (has_resource_released && schedule_hook_manager_) {
+    schedule_hook_manager_->OnEvent(HookEvent(HookEventType::kBlocksFreed));
+  }
 }
 
 void EventDrivenScheduleProcessor::HandleHookFailAndEnd(const std::shared_ptr<InferRequest>& req, size_t dp_idx,
@@ -217,6 +286,16 @@ void EventDrivenScheduleProcessor::HandleHookFailAndEnd(const std::shared_ptr<In
     req->finish_status = Status(RET_RUNTIME_FAILED, reason);
   }
   StampOnce(req->finish_time_us);
+  if (req->release_hold) {
+    req->release_deferred = true;
+    req->release_deferred_dp_idx = dp_idx;
+    if (!already_finished) {
+      req->Notify();
+    }
+    KLLM_LOG_SCHEDULER << "HandleHookFailAndEnd: release hold, defer release req_id=" << req_id
+                       << ", dp_idx=" << dp_idx;
+    return;
+  }
   // GlobalCacheQueryHook 的准入失败（P 侧 block 耗尽 / hook 出错）发生在 prefill 前向之前，
   // 此时没有在途传输；仅需遵守 global-cache put 的既有生命周期约束。
   if (!global_cache_put_tracker_ || !global_cache_put_tracker_->DeferDestructionIfNeeded(req_id, dp_idx)) {
@@ -239,17 +318,26 @@ void EventDrivenScheduleProcessor::HandleHookFailAndEnd(const std::shared_ptr<In
   KLLM_LOG_WARNING << "Hook fail-and-end req_id=" << req_id << ", reason=" << reason;
 }
 
-void EventDrivenScheduleProcessor::HandleRecomputeRequest(const std::shared_ptr<InferRequest>& req, Status ret_status,
+bool EventDrivenScheduleProcessor::HandleRecomputeRequest(const std::shared_ptr<InferRequest>& req, Status ret_status,
                                                           size_t dp_idx) {
   if (req == nullptr) {
     KLLM_LOG_ERROR << "req is nullptr";
-    return;
+    return false;
   }
 
   // 同步排除 aborted 请求：客户端已取消的请求不应再被 recompute。
   if (req->IsStoppedOrAborted()) {
     KLLM_LOG_SCHEDULER << "req_id=" << req->req_id << " is stopped/aborted, drop recompute event";
-    return;
+    return false;
+  }
+
+  // Recompute would free blocks an external async reader still uses; fail the
+  // request instead so HandleStopRequest defers the release until the hold clears.
+  if (req->release_hold) {
+    KLLM_LOG_WARNING << "HandleRecomputeRequest: req_id=" << req->req_id
+                     << " is under release hold, stop instead of recompute, status=" << ret_status.GetMessage();
+    return HandleStopRequest(
+        req, ret_status.OK() ? Status(RET_RUNTIME_FAILED, "recompute under release hold") : ret_status, dp_idx);
   }
 
   // Locate the whole schedule-state row containing this request's queues.
@@ -272,7 +360,7 @@ void EventDrivenScheduleProcessor::HandleRecomputeRequest(const std::shared_ptr<
   // 让 hook 链重新分配 block。非 PD 仍走下面的 backend 直接回灌（backend 即分配者，正确）。
   if (req->pd_v2.kv_from_remote || pd_v2_decode_mode_) {
     HandlePdV2DecodeRestart(req, dp_idx);
-    return;
+    return true;
   }
 
   req->ResetInflightTask();
@@ -305,6 +393,7 @@ void EventDrivenScheduleProcessor::HandleRecomputeRequest(const std::shared_ptr<
 
   // Record recomputed reqs for workers
   dp_state.schedule_ops_for_nodes.recomputed_req_ids.push_back(req->req_id);
+  return true;
 }
 
 size_t EventDrivenScheduleProcessor::LookupScheduleStateRowIndex(int64_t req_id, const char* caller) const {
@@ -473,11 +562,9 @@ bool EventDrivenScheduleProcessor::ApplyBackendEventsToState(const std::vector<S
       delayed_ev.status = ev.status;
       delayed_backend_events_.push_back(std::move(delayed_ev));
     } else if (ev.type == ScheduleBackendEventType::kStopRequest) {
-      HandleStopRequest(req, ev.status, dp_idx);
-      has_resource_released = true;
+      has_resource_released |= HandleStopRequest(req, ev.status, dp_idx);
     } else if (ev.type == ScheduleBackendEventType::kRecomputeRequest) {
-      HandleRecomputeRequest(req, ev.status, dp_idx);
-      has_resource_released = true;
+      has_resource_released |= HandleRecomputeRequest(req, ev.status, dp_idx);
     }
   }
   if (has_resource_released && schedule_hook_manager_) {
@@ -508,11 +595,9 @@ bool EventDrivenScheduleProcessor::ProcessDelayedBackendEvents() {
 
     const size_t dp_idx = ev.dp_idx;
     if (ev.type == ScheduleBackendEventType::kStopRequest) {
-      HandleStopRequest(req, ev.status, dp_idx);
-      has_resource_released = true;
+      has_resource_released |= HandleStopRequest(req, ev.status, dp_idx);
     } else if (ev.type == ScheduleBackendEventType::kRecomputeRequest) {
-      HandleRecomputeRequest(req, ev.status, dp_idx);
-      has_resource_released = true;
+      has_resource_released |= HandleRecomputeRequest(req, ev.status, dp_idx);
     }
 
     delayed_backend_events_.erase(delayed_backend_events_.begin() + static_cast<ptrdiff_t>(i));
@@ -893,6 +978,15 @@ void EventDrivenScheduleProcessor::DispatchEvent(SchedEvent& event) {
     }
     case SchedEventType::EventGetScheduleResult: {
       OnEventGetScheduleResult();
+      break;
+    }
+    case SchedEventType::EventReleaseHoldCleared: {
+      auto info = std::dynamic_pointer_cast<EventReleaseHoldClearedInfo>(event.event_info);
+      if (info == nullptr) {
+        KLLM_LOG_FATAL << "Event type/payload mismatch for EventReleaseHoldCleared";
+        return;
+      }
+      OnEventReleaseHoldCleared(info);
       break;
     }
   }
@@ -1314,6 +1408,7 @@ bool EventDrivenScheduleProcessor::TryBuildAndLaunchBucketedScheduleResult(Sched
       for (const auto& r : planning_batch->dp_batches[dp_idx].running_reqs) {
         result->generation_output_group.reqs[dp_idx].push_back(r.second);
         r.second->LaunchPlanningTask();
+        HoldReleaseIfNeeded(r.second);
       }
     }
 
@@ -1406,6 +1501,7 @@ bool EventDrivenScheduleProcessor::TryBuildAndLaunchScheduleResult(ScheduleConte
           workload.prefill_start_offset + workload.prefill_token_num < req->GetPrefillingTokens().size();
       req->SetNextEligibleScheduleStep(ctx.GetScheduleStep() +
                                        (is_middle_prefill ? 1 : pipeline_stage_count_));
+      HoldReleaseIfNeeded(req);
     }
   }
   result->schedule_output->LaunchScheduleOutput(max_inflight_depth);

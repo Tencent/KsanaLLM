@@ -30,6 +30,7 @@
 #include "runtime/infer_request.h"
 #include "runtime/sampling_output.h"
 #include "utils/request.h"
+#include "utils/waiter.h"
 
 #include "loguru.hpp"
 #include "test.h"
@@ -1907,6 +1908,458 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, AddInferRequestRejectNotifiesBeamGr
     EXPECT_GT(req->finish_time_us.load(), 0u);
     EXPECT_EQ(proc_->GetScheduleState()->req_id_to_req_ptr.count(req->req_id), 0u);
   }
+}
+
+// ========================= release hold =========================
+
+class EventDrivenScheduleProcessorReleaseHold : public EventDrivenScheduleProcessorWhiteBox {
+ protected:
+  // Hold only requests whose id is in held_ids_ (stands in for e.g. "has a KV transfer").
+  void EnableHold(std::vector<int64_t> held_ids) {
+    held_ids_ = std::move(held_ids);
+    settle_callback_ = proc_->ConfigureReleaseHold(
+        [this](const InferRequest& r) {
+          return std::find(held_ids_.begin(), held_ids_.end(), r.req_id) != held_ids_.end();
+        },
+        [this](uint64_t req_id) { proc_->ClearReleaseHold(static_cast<int64_t>(req_id)); });
+  }
+  void ClearHold(int64_t req_id) {
+    ASSERT_TRUE(settle_callback_);
+    settle_callback_(static_cast<uint64_t>(req_id));
+    DrainEventQueue();
+  }
+  void HoldIfNeeded(const std::shared_ptr<InferRequest>& req) { proc_->HoldReleaseIfNeeded(req); }
+
+  // Launch req as the final prefill chunk through the real launch path.
+  void Launch(const std::shared_ptr<InferRequest>& req) {
+    RegisterReq(req);
+    Planning()[0]->AddRunningReq(0, req);
+    ASSERT_TRUE(TryBuild());
+  }
+
+  // Simulate the executor consuming the launched result so the next launch is allowed.
+  std::shared_ptr<ScheduleResult> FinishLaunch() {
+    auto result = PopResult();
+    PipelineDepth() = 0;
+    proc_->execution_slot_inflight_.assign(proc_->execution_slot_inflight_.size(), false);
+    return result;
+  }
+
+  // Run what the scheduler thread would run for every event queued so far.
+  void DrainEventQueue() {
+    while (!proc_->event_queue_.Empty()) {
+      SchedEvent ev = proc_->event_queue_.NonBlockingGet();
+      if (!ev.IsEmpty()) {
+        Dispatch(ev);
+      }
+    }
+  }
+
+  // Waiter that records whether InferRequest::Notify reached the client.
+  bool* AttachWaiter(const std::shared_ptr<InferRequest>& req) {
+    auto flag = std::make_shared<bool>(false);
+    flags_.push_back(flag);
+    req->waiter = std::make_shared<Waiter>(1, [flag]() { *flag = true; });
+    return flag.get();
+  }
+
+  std::vector<int64_t> held_ids_;
+  EventDrivenScheduleProcessor::ReleaseHoldSettledCallback settle_callback_;
+  std::vector<std::shared_ptr<bool>> flags_;
+};
+
+TEST_F(EventDrivenScheduleProcessorReleaseHold, StopBeforeClearDefersRelease) {
+  EnableHold({1});
+  auto req = MakeReq(1);
+  bool* notified = AttachWaiter(req);
+  Launch(req);
+  ASSERT_TRUE(req->release_hold);
+
+  HandleStop(req, Status(RET_SUCCESS), 0);
+
+  EXPECT_TRUE(req->IsStopped());
+  EXPECT_TRUE(req->finished);
+  EXPECT_TRUE(*notified);
+  EXPECT_TRUE(req->release_deferred);
+  EXPECT_TRUE(cache_->destroyed.empty());
+  EXPECT_TRUE(DpState().schedule_ops_for_nodes.stopped_req_ids.empty());
+  EXPECT_TRUE(hook_->exited.empty());
+  EXPECT_EQ(proc_->GetScheduleState()->req_id_to_req_ptr.count(1), 1u);
+  EXPECT_EQ(proc_->GetScheduleState()->req_to_batch_idx.count(1), 1u);
+
+  ClearHold(1);
+
+  EXPECT_EQ(cache_->destroyed, std::vector<int64_t>({1}));
+  EXPECT_EQ(DpState().schedule_ops_for_nodes.stopped_req_ids, std::vector<int64_t>({1}));
+  EXPECT_EQ(hook_->exited, std::vector<int64_t>({1}));
+  EXPECT_EQ(hook_->notify_blocks_freed_cnt, 1);
+  EXPECT_FALSE(req->release_hold);
+  EXPECT_FALSE(req->release_deferred);
+  EXPECT_TRUE(req->kv_cache_blocks.empty());
+  EXPECT_EQ(proc_->GetScheduleState()->req_id_to_req_ptr.count(1), 0u);
+  EXPECT_EQ(proc_->GetScheduleState()->req_to_batch_idx.count(1), 0u);
+}
+
+TEST_F(EventDrivenScheduleProcessorReleaseHold, ApplyHeldStopReportsBlocksFreedOnlyAfterClear) {
+  EnableHold({1});
+  auto req = MakeReq(1);
+  Launch(req);
+  req->ResetInflightTask();
+
+  ScheduleBackendEvent ev;
+  ev.type = ScheduleBackendEventType::kStopRequest;
+  ev.dp_idx = 0;
+  ev.req_ptr = req;
+  ev.status = Status(RET_SUCCESS);
+
+  EXPECT_FALSE(Apply({ev}));
+  EXPECT_TRUE(req->release_deferred);
+  EXPECT_TRUE(cache_->destroyed.empty());
+  EXPECT_EQ(hook_->notify_blocks_freed_cnt, 0);
+
+  ClearHold(1);
+  EXPECT_EQ(cache_->destroyed, std::vector<int64_t>({1}));
+  EXPECT_EQ(hook_->notify_blocks_freed_cnt, 1);
+}
+
+TEST_F(EventDrivenScheduleProcessorReleaseHold, ApplyHeldRecomputeReportsBlocksFreedOnlyAfterClear) {
+  EnableHold({1});
+  auto req = MakeReq(1);
+  Launch(req);
+  req->ResetInflightTask();
+
+  ScheduleBackendEvent ev;
+  ev.type = ScheduleBackendEventType::kRecomputeRequest;
+  ev.dp_idx = 0;
+  ev.req_ptr = req;
+  ev.status = Status(RET_RUNTIME_FAILED, "recompute");
+
+  EXPECT_FALSE(Apply({ev}));
+  EXPECT_TRUE(req->release_deferred);
+  EXPECT_TRUE(cache_->destroyed.empty());
+  EXPECT_EQ(hook_->notify_blocks_freed_cnt, 0);
+
+  ClearHold(1);
+  EXPECT_EQ(cache_->destroyed, std::vector<int64_t>({1}));
+  EXPECT_EQ(hook_->notify_blocks_freed_cnt, 1);
+}
+
+TEST_F(EventDrivenScheduleProcessorReleaseHold, ClearBeforeStopReleasesImmediately) {
+  EnableHold({1});
+  auto req = MakeReq(1);
+  Launch(req);
+  ASSERT_TRUE(req->release_hold);
+
+  ClearHold(1);
+  EXPECT_FALSE(req->release_hold);
+  EXPECT_TRUE(cache_->destroyed.empty());
+
+  HandleStop(req, Status(RET_SUCCESS), 0);
+  EXPECT_EQ(cache_->destroyed, std::vector<int64_t>({1}));
+  EXPECT_EQ(proc_->GetScheduleState()->req_id_to_req_ptr.count(1), 0u);
+}
+
+TEST_F(EventDrivenScheduleProcessorReleaseHold, DisabledByDefault) {
+  auto req = MakeReq(1);
+  Launch(req);
+  EXPECT_FALSE(req->release_hold);
+
+  HandleStop(req, Status(RET_SUCCESS), 0);
+  EXPECT_EQ(cache_->destroyed, std::vector<int64_t>({1}));
+  EXPECT_EQ(proc_->GetScheduleState()->req_id_to_req_ptr.count(1), 0u);
+}
+
+TEST_F(EventDrivenScheduleProcessorReleaseHold, ConfigureRequiresPredicateAndSettleCallback) {
+  EXPECT_THROW(proc_->ConfigureReleaseHold({}, [](uint64_t) {}), std::runtime_error);
+  EXPECT_THROW(proc_->ConfigureReleaseHold([](const InferRequest&) { return true; }, {}), std::runtime_error);
+}
+
+TEST_F(EventDrivenScheduleProcessorReleaseHold, HoldOnlyFinalPrefillChunkAcceptedByPredicate) {
+  EnableHold({2, 3, 4});
+  auto rejected = MakeReq(1);
+  HoldIfNeeded(rejected);
+  EXPECT_FALSE(rejected->release_hold);
+
+  auto middle_chunk = MakeReq(2);
+  middle_chunk->is_last_prefill_step = false;
+  HoldIfNeeded(middle_chunk);
+  EXPECT_FALSE(middle_chunk->release_hold);
+
+  auto decode_step = MakeReq(3);
+  decode_step->infer_stage = InferStage::kDecode;
+  HoldIfNeeded(decode_step);
+  EXPECT_FALSE(decode_step->release_hold);
+
+  auto final_chunk = MakeReq(4);
+  HoldIfNeeded(final_chunk);
+  EXPECT_TRUE(final_chunk->release_hold);
+}
+
+TEST_F(EventDrivenScheduleProcessorReleaseHold, ClearedBeforeLaunchNeverHolds) {
+  EnableHold({1});
+  auto req = MakeReq(1);
+  RegisterReq(req);
+  ClearHold(1);  // e.g. the reader's timeout fired while the request was still queued
+  EXPECT_TRUE(req->release_hold_cleared);
+
+  Planning()[0]->AddRunningReq(0, req);
+  ASSERT_TRUE(TryBuild());
+  EXPECT_FALSE(req->release_hold);
+
+  HandleStop(req, Status(RET_SUCCESS), 0);
+  EXPECT_EQ(cache_->destroyed, std::vector<int64_t>({1}));
+}
+
+TEST_F(EventDrivenScheduleProcessorReleaseHold, ClearUnknownReqIsNoop) {
+  EnableHold({1});
+  ClearHold(999);
+  EXPECT_TRUE(cache_->destroyed.empty());
+  EXPECT_EQ(hook_->notify_blocks_freed_cnt, 0);
+}
+
+TEST_F(EventDrivenScheduleProcessorReleaseHold, RepeatedClearReleasesOnce) {
+  EnableHold({1});
+  auto req = MakeReq(1);
+  Launch(req);
+  HandleStop(req, Status(RET_SUCCESS), 0);
+
+  ClearHold(1);
+  ClearHold(1);
+
+  EXPECT_EQ(cache_->destroyed.size(), 1u);
+  EXPECT_EQ(hook_->exited.size(), 1u);
+  EXPECT_EQ(hook_->notify_blocks_freed_cnt, 1);
+}
+
+// A held request is already stopped: hook fail-and-end, recompute and a repeated
+// Stop must all leave it alone so the deferred release stays the only one.
+TEST_F(EventDrivenScheduleProcessorReleaseHold, HeldRequestIgnoredByOtherPaths) {
+  EnableHold({1});
+  auto req = MakeReq(1);
+  Launch(req);
+  HandleStop(req, Status(RET_SUCCESS), 0);
+
+  HandleStop(req, Status(RET_SUCCESS), 0);
+  HandleFail(req, 0, "late hook failure");
+  HandleRecompute(req, Status(RET_SUCCESS), 0);
+  EXPECT_TRUE(cache_->destroyed.empty());
+
+  ClearHold(1);
+  EXPECT_EQ(cache_->destroyed, std::vector<int64_t>({1}));
+}
+
+TEST_F(EventDrivenScheduleProcessorReleaseHold, HeldNotYetStoppedNotFreedByFailPath) {
+  EnableHold({1});
+  auto req = MakeReq(1);
+  req->kv_cache_blocks = {1, 2, 3};
+  Launch(req);
+  ASSERT_TRUE(req->release_hold);
+  ASSERT_FALSE(req->IsStopped());
+
+  HandleFail(req, 0, "hook failed while held");
+
+  EXPECT_TRUE(req->IsStopped());
+  EXPECT_TRUE(req->release_deferred);
+  EXPECT_TRUE(cache_->destroyed.empty());
+  EXPECT_EQ(req->kv_cache_blocks.size(), 3u);
+
+  ClearHold(1);
+  EXPECT_EQ(cache_->destroyed, std::vector<int64_t>({1}));
+}
+
+TEST_F(EventDrivenScheduleProcessorReleaseHold, BucketedLaunchHolds) {
+  ResetProcessor(/*max_pp_batch_num=*/2, /*pipeline_stage_count=*/2);
+  PPMultibatchWBStrategy strategy;
+  strategy.enable = true;
+  proc_->SetPpBatchDistributor(std::make_shared<PpBatchDistributor>(strategy));
+  EnableHold({1});
+  auto req = MakeReq(1);
+  Launch(req);
+  ASSERT_TRUE(req->release_hold);
+
+  HandleStop(req, Status(RET_SUCCESS), 0);
+  EXPECT_TRUE(cache_->destroyed.empty());
+
+  ClearHold(1);
+  EXPECT_EQ(cache_->destroyed, std::vector<int64_t>({1}));
+}
+
+// The executor frees its per-request resources from ScheduleOutput::finish_req_ids,
+// so a held request must not appear there until the hold is cleared.
+TEST_F(EventDrivenScheduleProcessorReleaseHold, ExecutorFinishIdsWaitForClear) {
+  EnableHold({1});
+  auto held = MakeReq(1);
+  Launch(held);
+  ASSERT_NE(FinishLaunch(), nullptr);
+  HandleStop(held, Status(RET_SUCCESS), 0);
+
+  Launch(MakeReq(2));
+  auto before_clear = FinishLaunch();
+  ASSERT_NE(before_clear, nullptr);
+  EXPECT_TRUE(before_clear->schedule_output->finish_req_ids[0].empty());
+
+  ClearHold(1);
+  Launch(MakeReq(3));
+  auto after_clear = FinishLaunch();
+  ASSERT_NE(after_clear, nullptr);
+  EXPECT_EQ(after_clear->schedule_output->finish_req_ids[0], std::vector<int64_t>({1}));
+}
+
+// Real signal path: the stop is delayed while the step is inflight, applied by
+// ProcessDelayedBackendEvents, and the clear arrives through ClearReleaseHold's queue.
+TEST_F(EventDrivenScheduleProcessorReleaseHold, DelayedStopThenQueuedClearReleases) {
+  EnableHold({1});
+  auto req = MakeReq(1);
+  Launch(req);
+  ASSERT_TRUE(req->release_hold);
+  ASSERT_TRUE(req->HasInflightTask());
+
+  ScheduleBackendEvent ev;
+  ev.type = ScheduleBackendEventType::kStopRequest;
+  ev.dp_idx = 0;
+  ev.req_ptr = req;
+  ev.status = Status(RET_SUCCESS);
+  Apply({ev});
+  EXPECT_FALSE(req->IsStopped());
+
+  req->ResetInflightTask();
+  EXPECT_FALSE(ProcessDelayed());
+  EXPECT_TRUE(req->IsStopped());
+  EXPECT_TRUE(req->release_deferred);
+  EXPECT_TRUE(cache_->destroyed.empty());
+  EXPECT_EQ(hook_->notify_blocks_freed_cnt, 0);
+
+  proc_->ClearReleaseHold(1);
+  EXPECT_TRUE(cache_->destroyed.empty());  // only the scheduler thread releases
+  DrainEventQueue();
+  EXPECT_EQ(cache_->destroyed, std::vector<int64_t>({1}));
+  EXPECT_EQ(hook_->notify_blocks_freed_cnt, 1);
+  EXPECT_EQ(proc_->GetScheduleState()->req_id_to_req_ptr.count(1), 0u);
+}
+
+TEST_F(EventDrivenScheduleProcessorReleaseHold, ClearsReleaseOnlyTheirOwnRequest) {
+  EnableHold({1, 2});
+  auto req1 = MakeReq(1);
+  auto req2 = MakeReq(2);
+  RegisterReq(req1);
+  RegisterReq(req2);
+  Planning()[0]->AddRunningReq(0, req1);
+  Planning()[0]->AddRunningReq(0, req2);
+  ASSERT_TRUE(TryBuild());
+  HandleStop(req1, Status(RET_SUCCESS), 0);
+  HandleStop(req2, Status(RET_SUCCESS), 0);
+
+  ClearHold(2);
+  EXPECT_EQ(cache_->destroyed, std::vector<int64_t>({2}));
+  EXPECT_TRUE(req1->release_deferred);
+
+  ClearHold(1);
+  EXPECT_EQ(cache_->destroyed, std::vector<int64_t>({2, 1}));
+  EXPECT_EQ(hook_->notify_blocks_freed_cnt, 2);
+}
+
+TEST_F(EventDrivenScheduleProcessorReleaseHold, BatchedClearFiresBlocksFreedOnce) {
+  EnableHold({1, 2});
+  auto req1 = MakeReq(1);
+  auto req2 = MakeReq(2);
+  RegisterReq(req1);
+  RegisterReq(req2);
+  Planning()[0]->AddRunningReq(0, req1);
+  Planning()[0]->AddRunningReq(0, req2);
+  ASSERT_TRUE(TryBuild());
+  HandleStop(req1, Status(RET_SUCCESS), 0);
+  HandleStop(req2, Status(RET_SUCCESS), 0);
+
+  auto info = std::make_shared<EventReleaseHoldClearedInfo>();
+  info->req_ids = {1, 2};
+  SchedEvent ev(std::move(info));
+  Dispatch(ev);
+
+  EXPECT_EQ(cache_->destroyed, std::vector<int64_t>({1, 2}));
+  EXPECT_EQ(hook_->notify_blocks_freed_cnt, 1);
+}
+
+// UpdateRequestTokens failure emits kRecomputeRequest directly, bypassing the
+// backend's victim scans; the held request must be failed, not recomputed.
+TEST_F(EventDrivenScheduleProcessorReleaseHold, RecomputeOnHeldRequestStopsAndDefersRelease) {
+  EnableHold({1});
+  auto req = MakeReq(1);
+  bool* notified = AttachWaiter(req);
+  Launch(req);
+  req->ResetInflightTask();
+  DpState().in_plan_schedule_ops.recompute_req_ids.insert(1);
+
+  ScheduleBackendEvent ev;
+  ev.type = ScheduleBackendEventType::kRecomputeRequest;
+  ev.dp_idx = 0;
+  ev.req_ptr = req;
+  ev.status = Status(RET_OUT_OF_DEVICE_MEMORY, "UpdateRequestTokens failed");
+  Apply({ev});
+
+  EXPECT_TRUE(req->IsStopped());
+  EXPECT_TRUE(*notified);
+  EXPECT_EQ(req->finish_status.GetCode(), RET_OUT_OF_DEVICE_MEMORY);
+  EXPECT_TRUE(req->release_deferred);
+  EXPECT_TRUE(cache_->destroyed.empty());
+  EXPECT_TRUE(DpState().prefilling_reqs.empty());
+  EXPECT_EQ(DpState().in_plan_schedule_ops.recompute_req_ids.count(1), 0u);
+
+  ClearHold(1);
+  EXPECT_EQ(cache_->destroyed, std::vector<int64_t>({1}));
+  EXPECT_EQ(proc_->GetScheduleState()->req_id_to_req_ptr.count(1), 0u);
+}
+
+TEST_F(EventDrivenScheduleProcessorReleaseHold, RecomputeWithOkStatusOnHeldRequestFails) {
+  EnableHold({1});
+  auto req = MakeReq(1);
+  Launch(req);
+  req->ResetInflightTask();
+
+  HandleRecompute(req, Status(RET_SUCCESS), 0);
+  EXPECT_TRUE(req->IsStopped());
+  EXPECT_FALSE(req->finish_status.OK());
+  EXPECT_TRUE(cache_->destroyed.empty());
+}
+
+// An aborted or failed request takes the same Stop path and must also wait.
+TEST_F(EventDrivenScheduleProcessorReleaseHold, FailedStopAlsoDefersRelease) {
+  EnableHold({1});
+  auto req = MakeReq(1);
+  bool* notified = AttachWaiter(req);
+  Launch(req);
+
+  HandleStop(req, Status(RET_REQUEST_TERMINATED, "req aborted in running."), 0);
+  EXPECT_TRUE(*notified);
+  EXPECT_EQ(req->finish_status.GetCode(), RET_REQUEST_TERMINATED);
+  EXPECT_TRUE(cache_->destroyed.empty());
+
+  ClearHold(1);
+  EXPECT_EQ(cache_->destroyed, std::vector<int64_t>({1}));
+}
+
+// After the final prefill chunk the held request may sit in decoding_reqs; the
+// backend must not plan another step that would write into the blocks being read.
+TEST_F(EventDrivenScheduleProcessorReleaseHold, BackendSkipsHeldDecodeRequest) {
+  auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
+  workload_balancer->scheduling_order = {{0, 4096}};
+  ContinuousBatchingBackend backend(cfg_, runtime_config_);
+  backend.SetWorkloadBalancer(workload_balancer);
+
+  auto req = MakeReq(1, /*token_num=*/3);
+  RegisterReq(req);
+  req->infer_stage = InferStage::kDecode;
+  req->sampling_config.max_new_tokens = 100;
+  req->release_hold = true;
+  DpState().decoding_reqs.push_back(req);
+  SetCurrentSlotAndStep(/*batch_id=*/0, /*step=*/0);
+
+  std::vector<ScheduleBackendEvent> events;
+  backend.Schedule(proc_->schedule_context_, Planning(), events);
+  EXPECT_EQ(Planning()[0]->GetRunningReqNum(), 0u);
+
+  req->release_hold = false;
+  backend.Schedule(proc_->schedule_context_, Planning(), events);
+  EXPECT_EQ(Planning()[0]->GetRunningReqNum(), 1u);
 }
 
 }  // namespace ksana_llm

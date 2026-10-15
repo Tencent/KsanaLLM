@@ -5,6 +5,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -92,6 +93,16 @@ class EventDrivenScheduleProcessor : public ScheduleProcessorInterface,
   // defer_admission_on_block_full 同源。
   void SetPdV2DecodeMode(bool enabled) { pd_v2_decode_mode_ = enabled; }
 
+  // Release hold：predicate 与 settle callback 必须成对安装，避免只 hold 不放行。
+  using ReleaseHoldPredicate = std::function<bool(const InferRequest&)>;
+  using ReleaseHoldSettledCallback = std::function<void(uint64_t req_id)>;
+  [[nodiscard]] ReleaseHoldSettledCallback ConfigureReleaseHold(ReleaseHoldPredicate predicate,
+                                                                ReleaseHoldSettledCallback settle_callback);
+
+  // 解除 req_id 的 release hold。线程安全，仅投递事件，释放在调度线程执行；
+  // 对未知 req_id 为 no-op。
+  void ClearReleaseHold(int64_t req_id);
+
   ScheduleState* GetScheduleState() { return &schedule_state_; }
 
   // Read-only load snapshot for the pd_v2 Prefill snapshot provider. The
@@ -120,9 +131,18 @@ class EventDrivenScheduleProcessor : public ScheduleProcessorInterface,
   void EnqueueAsyncTaskFinished(const EventAsyncTaskFinishedInfo& event_info);
 
   // Backend event application helpers.
-  void HandleStopRequest(const std::shared_ptr<InferRequest>& req, Status ret_status, size_t dp_idx);
+  // Returns true only when this call releases the request's resources.
+  bool HandleStopRequest(const std::shared_ptr<InferRequest>& req, Status ret_status, size_t dp_idx);
   void HandleHookFailAndEnd(const std::shared_ptr<InferRequest>& req, size_t dp_idx, const std::string& reason);
-  void HandleRecomputeRequest(const std::shared_ptr<InferRequest>& req, Status ret_status, size_t dp_idx);
+  bool HandleRecomputeRequest(const std::shared_ptr<InferRequest>& req, Status ret_status, size_t dp_idx);
+
+  // Free resources and remove a stopped request from scheduler state. Normal Stop
+  // notifies after resource release; hold-clear has already notified at Stop time.
+  void ReleaseStoppedRequest(const std::shared_ptr<InferRequest>& req, size_t dp_idx, bool notify_client = false);
+
+  // Set release_hold when the final prefill chunk is launched and the predicate accepts req.
+  void HoldReleaseIfNeeded(const std::shared_ptr<InferRequest>& req);
+  void OnEventReleaseHoldCleared(const std::shared_ptr<EventReleaseHoldClearedInfo>& info);
 
   // Look up the row of schedule_states[row][dp_idx] containing req_id's queue.
   // This is not the request's position within a queue or a physical execution
@@ -190,6 +210,9 @@ class EventDrivenScheduleProcessor : public ScheduleProcessorInterface,
   // True when this node is a pd_v2 Decode role (GlobalCacheQueryHook owns block
   // allocation). Gates the recompute reinjection path in HandleRecomputeRequest.
   bool pd_v2_decode_mode_ = false;
+
+  // See ConfigureReleaseHold. Empty disables release hold.
+  ReleaseHoldPredicate release_hold_predicate_;
 
   // EventGetScheduleResult 时若无 launchable batch 则置 true；事件队列排空并执行 Schedule 后尝试放入 result_queue_
   bool pending_get_schedule_result_ = false;

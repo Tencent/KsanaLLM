@@ -382,5 +382,31 @@ TEST_F(PdV2PrefillEndpointTest, OnBarrierDoneForwardsToCompletion) {
   EXPECT_EQ(ep->NumCompletedForTest(), 1u);
 }
 
+// on_kv_settled_fn is forwarded into the embedded completion and fires once the
+// request's local barrier closes.
+TEST_F(PdV2PrefillEndpointTest, OnKvSettledFnForwardedToCompletion) {
+  std::vector<uint64_t> settled;
+  PdV2PrefillEndpoint::Deps deps;
+  deps.local_endpoint = local_endpoint_;
+  deps.connector = conn_;
+  deps.on_kv_settled_fn = [&settled](uint64_t req_id) { settled.push_back(req_id); };
+  auto ep = std::make_unique<PdV2PrefillEndpoint>(std::move(deps));
+
+  auto wire = MakeWire();
+  IncomingPrefillRequest req;
+  req.req_id = 14;
+  req.decode_engine_inference_addr = "decode:14";
+  req.input_tokens = {1, 2};
+  req.sampling_config_wire = &wire;
+  auto topo = MakeTopology();
+  req.decode_topology_wire = &topo;
+  ep->OnIncoming(req);
+  ASSERT_NE(TryReadOne(), nullptr);
+
+  EXPECT_TRUE(settled.empty());
+  ep->OnBarrierDone(14, 0);
+  EXPECT_EQ(settled, (std::vector<uint64_t>{14}));
+}
+
 }  // namespace pd_v2
 }  // namespace ksana_llm

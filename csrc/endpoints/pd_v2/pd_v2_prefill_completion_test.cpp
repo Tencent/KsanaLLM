@@ -427,15 +427,12 @@ TEST_F(PdV2PrefillCompletionTest, WorkerKvDoneTimeoutReportsFailureToEntry) {
   std::lock_guard<std::mutex> lk(reports_mu);
   ASSERT_EQ(reports.size(), 1u);
   EXPECT_EQ(reports[0].first, 23u);
-  EXPECT_EQ(reports[0].second, 1);
-  EXPECT_EQ(c.NumAliveForTest(), 0u);
+  EXPECT_EQ(reports[0].second, PdV2PrefillCompletion::kKvDoneFailedNotSettled);
+  EXPECT_EQ(c.NumAliveForTest(), 1u);
   EXPECT_EQ(conn_->send_calls, 0);
 }
 
-// A straggler barrier-done arriving after the worker already timed out and reported
-// must be dropped: re-creating the entry would report the same stage to the entry a
-// second time (the entry counts node reports without knowing which stage sent them).
-TEST_F(PdV2PrefillCompletionTest, WorkerLateBarrierAfterTimeoutIsNotReportedTwice) {
+TEST_F(PdV2PrefillCompletionTest, WorkerReportsTerminalFailureAfterTimedOutTransferSettles) {
   std::mutex reports_mu;
   std::vector<std::pair<uint64_t, uint8_t>> reports;
   auto deps = MakeDeps(conn_);
@@ -453,8 +450,9 @@ TEST_F(PdV2PrefillCompletionTest, WorkerLateBarrierAfterTimeoutIsNotReportedTwic
   c.OnBarrierDone(24, 0);                                       // late straggler
   c.OnBarrierDone(24, 0);
   std::lock_guard<std::mutex> lk(reports_mu);
-  ASSERT_EQ(reports.size(), 1u);
-  EXPECT_EQ(reports[0].second, 1);
+  ASSERT_EQ(reports.size(), 2u);
+  EXPECT_EQ(reports[0].second, PdV2PrefillCompletion::kKvDoneFailedNotSettled);
+  EXPECT_EQ(reports[1].second, PdV2PrefillCompletion::kKvDoneFailed);
   EXPECT_EQ(c.NumAliveForTest(), 0u);
 }
 
@@ -478,9 +476,7 @@ TEST_F(PdV2PrefillCompletionTest, WorkerRepeatedBarrierDoneReportsOnce) {
   EXPECT_EQ(c.NumAdmittedForTest(), 1u);
 }
 
-// Timeout reports kFailed once; a straggler barrier-done afterwards must not
-// re-create the entry, time out again and report a second kFailed.
-TEST_F(PdV2PrefillCompletionTest, WorkerLateBarrierDoneAfterTimeoutReportsOnce) {
+TEST_F(PdV2PrefillCompletionTest, WorkerTimeoutReportDoesNotReplaceTerminalBarrierReport) {
   std::mutex reports_mu;
   std::vector<std::pair<uint64_t, uint8_t>> reports;
   auto deps = MakeDeps(conn_);
@@ -498,14 +494,140 @@ TEST_F(PdV2PrefillCompletionTest, WorkerLateBarrierDoneAfterTimeoutReportsOnce) 
   {
     std::lock_guard<std::mutex> lk(reports_mu);
     ASSERT_EQ(reports.size(), 1u);
-    EXPECT_EQ(reports[0].second, 1);
+    EXPECT_EQ(reports[0].second, PdV2PrefillCompletion::kKvDoneFailedNotSettled);
   }
 
   c.OnBarrierDone(31, 0);  // the missing TP rank finally reports
   EXPECT_EQ(c.NumAliveForTest(), 0u);
   std::this_thread::sleep_for(std::chrono::milliseconds(400));
   std::lock_guard<std::mutex> lk(reports_mu);
-  EXPECT_EQ(reports.size(), 1u);
+  ASSERT_EQ(reports.size(), 2u);
+  EXPECT_EQ(reports[1].second, PdV2PrefillCompletion::kKvDoneFailed);
+}
+
+// ========================= kv_settle (Prefill KV block hold) =========================
+
+class PdV2PrefillKvSettleTest : public PdV2PrefillCompletionTest {
+ protected:
+  PdV2PrefillCompletion::Deps MakeSettleDeps() {
+    auto deps = MakeDeps(conn_);
+    deps.on_kv_settled_fn = [this](uint64_t req_id) {
+      std::lock_guard<std::mutex> lk(settled_mu_);
+      settled_.push_back(req_id);
+    };
+    return deps;
+  }
+  std::vector<uint64_t> Settled() {
+    std::lock_guard<std::mutex> lk(settled_mu_);
+    return settled_;
+  }
+
+  std::mutex settled_mu_;
+  std::vector<uint64_t> settled_;
+};
+
+TEST_F(PdV2PrefillKvSettleTest, KvSettleFiresAfterAllLocalReports) {
+  PdV2PrefillCompletion c(MakeSettleDeps());
+  auto req = MakeRequest(40, {1});
+  c.Admit(40, req, "decode:40", /*expected_node_reports=*/1, /*expected_local_barrier_reports=*/2);
+  c.OnBarrierDone(40, 0);
+  EXPECT_TRUE(Settled().empty());
+  c.OnBarrierDone(40, 0);
+  EXPECT_EQ(Settled(), std::vector<uint64_t>({40}));
+  c.OnBarrierDone(40, 0);  // straggler after settle
+  EXPECT_EQ(Settled().size(), 1u);
+}
+
+TEST_F(PdV2PrefillKvSettleTest, KvSettleWaitsForWorkerNodes) {
+  PdV2PrefillCompletion c(MakeSettleDeps());
+  auto req = MakeRequest(41, {1});
+  c.Admit(41, req, "decode:41", /*expected_node_reports=*/2, /*expected_local_barrier_reports=*/1);
+  c.OnBarrierDone(41, 0);
+  EXPECT_TRUE(Settled().empty());
+  c.OnWorkerKvDone(41, /*node_rank=*/5, /*status=*/0);  // out of range
+  c.OnWorkerKvDone(41, /*node_rank=*/0, /*status=*/0);  // entry rank is never a worker
+  EXPECT_TRUE(Settled().empty());
+  c.OnWorkerKvDone(41, /*node_rank=*/1, PdV2PrefillCompletion::kKvDoneFailedNotSettled);
+  EXPECT_TRUE(Settled().empty());
+  c.OnWorkerKvDone(41, /*node_rank=*/1, PdV2PrefillCompletion::kKvDoneFailed);
+  EXPECT_EQ(Settled(), std::vector<uint64_t>({41}));
+  c.OnWorkerKvDone(41, /*node_rank=*/1, /*status=*/0);  // duplicate
+  EXPECT_EQ(Settled().size(), 1u);
+}
+
+// The failure branch of OnRequestFinished erases alive before the barrier lands;
+// the settle signal must still fire once the KV has actually left.
+TEST_F(PdV2PrefillKvSettleTest, KvSettleSurvivesAliveEraseOnFailure) {
+  PdV2PrefillCompletion c(MakeSettleDeps());
+  auto req = MakeRequest(42, {1, 2});
+  req->finish_status = Status(RET_RUNTIME_FAILED, "boom");
+  c.Admit(42, req, "decode:42", /*expected_node_reports=*/1, /*expected_local_barrier_reports=*/2);
+  c.MakeRequestFinishedCallback(42)();
+  ASSERT_EQ(conn_->send_calls, 1);
+  EXPECT_EQ(c.NumAliveForTest(), 0u);
+  EXPECT_TRUE(Settled().empty());
+  c.OnBarrierDone(42, 0);
+  c.OnBarrierDone(42, 0);
+  EXPECT_EQ(Settled(), std::vector<uint64_t>({42}));
+}
+
+TEST_F(PdV2PrefillKvSettleTest, KvSettleTimeoutRetainsResourcesUntilLateBarrier) {
+  auto deps = MakeSettleDeps();
+  deps.kv_done_timeout = std::chrono::milliseconds(50);
+  deps.overall_timeout = std::chrono::milliseconds(100000);
+  PdV2PrefillCompletion c(std::move(deps));
+  auto req = MakeRequest(43, {1});
+  AppendGenerated(req, {7});
+  c.Admit(43, req, "decode:43", /*expected_node_reports=*/1, /*expected_local_barrier_reports=*/1);
+  c.MakeRequestFinishedCallback(43)();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!c.KvSettleTimedOutForTest(43) && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(c.KvSettleTimedOutForTest(43));
+  EXPECT_TRUE(Settled().empty());
+  c.OnBarrierDone(43, 1);
+  EXPECT_EQ(Settled(), std::vector<uint64_t>({43}));
+}
+
+TEST_F(PdV2PrefillKvSettleTest, OverallTimeoutBeforeComputeDoesNotSettle) {
+  auto deps = MakeSettleDeps();
+  deps.kv_done_timeout = std::chrono::milliseconds(100000);
+  deps.overall_timeout = std::chrono::milliseconds(50);
+  PdV2PrefillCompletion c(std::move(deps));
+  auto req = MakeRequest(46, {1});
+  c.Admit(46, req, "decode:46", /*expected_node_reports=*/1, /*expected_local_barrier_reports=*/1);
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!c.KvSettleTimedOutForTest(46) && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(c.KvSettleTimedOutForTest(46));
+  EXPECT_TRUE(Settled().empty());
+
+  c.OnBarrierDone(46, 0);
+  EXPECT_EQ(Settled(), std::vector<uint64_t>({46}));
+}
+
+TEST_F(PdV2PrefillKvSettleTest, KvSettleNotTrackedOnWorkerOrWithoutCallback) {
+  {
+    auto deps = MakeSettleDeps();
+    deps.is_entry = false;
+    PdV2PrefillCompletion c(std::move(deps));
+    c.OnBarrierDone(44, 0);
+    EXPECT_TRUE(Settled().empty());
+  }
+  {
+    PdV2PrefillCompletion c(MakeDeps(conn_));
+    auto req = MakeRequest(45, {1});
+    AppendGenerated(req, {7});
+    c.Admit(45, req, "decode:45", /*expected_node_reports=*/1, /*expected_local_barrier_reports=*/1);
+    c.OnBarrierDone(45, 0);
+    c.MakeRequestFinishedCallback(45)();
+    EXPECT_EQ(conn_->send_calls, 1);
+    EXPECT_EQ(c.NumAliveForTest(), 0u);
+  }
+  EXPECT_TRUE(Settled().empty());
 }
 
 }  // namespace pd_v2
