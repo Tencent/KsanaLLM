@@ -43,5 +43,10 @@ if(NOT WITH_LIGHTLY_CI_TEST)
     file(GLOB_RECURSE kunlun_kimi_model_loader_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/model_loader/kunlun_kimi_model_loader_test.cpp)
     message(STATUS "kunlun_kimi_model_loader_test_SRCS: ${kunlun_kimi_model_loader_test_SRCS}")
     cpp_test(kunlun_kimi_model_loader_test SRCS ${kunlun_kimi_model_loader_test_SRCS} DEPS utils models LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
+
+    # kunlun_ds41_model_loader_test: DeepSeek-V4.1-Flash W4A8 on Kunlun XPU platform
+    file(GLOB_RECURSE kunlun_ds41_model_loader_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/model_loader/kunlun_ds41_model_loader_test.cpp)
+    message(STATUS "kunlun_ds41_model_loader_test_SRCS: ${kunlun_ds41_model_loader_test_SRCS}")
+    cpp_test(kunlun_ds41_model_loader_test SRCS ${kunlun_ds41_model_loader_test_SRCS} DEPS utils models LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
   endif()
 endif()

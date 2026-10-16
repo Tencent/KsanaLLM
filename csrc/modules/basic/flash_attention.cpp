@@ -171,7 +171,6 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
   params.atb_attention_attr = &model_input->atb_attention_attr;
   STATUS_CHECK_RETURN(typed_flash_layer->Forward(params, &hidden_buffer_tensors_1[0]));
 #elif defined(ENABLE_KUNLUN)
-  KLLM_LOG_DEBUG << "FlashAttention::Forward (XPU)";
   // inference on Kunlun XPU — same tensor protocol as Ascend/ATB + QK Norm weights
   auto* typed_flash_layer = static_cast<FlashAttentionLayer*>(flash_attention_layer_.get());
   const auto& fs = forward_context.forward_shape;

@@ -49,7 +49,8 @@ class DeepSeekV41WeightLoader : public DeepSeekV4WeightLoader {
   // (see IsV41OwnedWeightName in deepseek_v41_weight_utils.h).
   bool IsV41OwnedWeight(const std::string& weight_name) const;
 
-  // Load the weights claimed by IsV41OwnedWeight (Engram + un-fused compressor `wkv`).
+  // Load the weights claimed by IsV41OwnedWeight (Engram + the standalone compressor projections:
+  // the ratio<=1 `wkv`, plus every `wkv` / `wgate` under the KUNLUN trans_b layout).
   Status ProcessV41OwnedWeights(const std::unordered_map<std::string, Tensor>& host_model_weights, int dev_rank,
                                 std::unordered_map<std::string, Tensor>& device_model_weights);
 

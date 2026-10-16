@@ -22,7 +22,7 @@ ModelWeightLoader::ModelWeightLoader(std::shared_ptr<Environment> env, std::shar
 ModelWeightLoader::~ModelWeightLoader() { weight_loader_threadpool_->Stop(); }
 
 Status ModelWeightLoader::LoadWeight(std::shared_ptr<BaseModelConfig>& model_config,
-                                     std::shared_ptr<ModelWeight>& dev_weight) {
+                                     std::shared_ptr<ModelWeight>& dev_weight, int dev_rank_override) {
   const auto start_time = std::chrono::high_resolution_clock::now();
   std::shared_ptr<BaseModelWeightLoader> model_weight_loader;
   Status status = ModelWeightLoaderFactory::CreateModelWeightLoader(model_config->model_arch, model_config, env_,
@@ -46,7 +46,9 @@ Status ModelWeightLoader::LoadWeight(std::shared_ptr<BaseModelConfig>& model_con
   status = model_weight_loader->FilterModelFiles(model_file_list);
   STATUS_CHECK_RETURN(status);
 
-  int device_id = context_->device->GetDeviceId();
+  // The shard rank used to slice TP/EP weights. Normally this is the physical device id, but a test
+  // may override it to materialize another rank's shard while pinned to a single card (see the header).
+  int device_id = dev_rank_override >= 0 ? dev_rank_override : context_->device->GetDeviceId();
   std::unordered_map<std::string, Tensor> left_host_weights;
 
   // file loader may use mmap, hold it until finish load weight

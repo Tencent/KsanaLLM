@@ -1,17 +1,12 @@
-# Kimi-K2.6-klx-w4a8-gptq 单卡 light 配置 — 昆仑芯 P800(仅供 module_mla_test 单元测试使用)
-# 与生产用的 ksana_llm_kimi_k26_kunlun.yaml(8卡)不同:这里 tensor_para_size=1、
-# expert_para_size=1,便于用 XPU_VISIBLE_DEVICES 把测试钉在单卡上运行,而不会在
-# ParseConfig 阶段触发 schedule_config_parser.cpp 的
-# "tensor_parallel_size should not bigger than devices num" 守卫。
-# 单测里 MLA 的分片形状(head_per_tp)由 attn_tensor_parallel_size 单独控制,不依赖此处的 tp。
+# Kimi-K2.6-klx-w4a8-gptq 2层 light 模型单卡配置 — 昆仑芯 P800
 
 setting:
   global:
-    tensor_para_size: 1
+    tensor_para_size: 4
     pipeline_para_size: 1
     attn_data_para_size: 1
     expert_world_size: 1
-    expert_para_size: 1
+    expert_para_size: 4
     embed_tokens_use_cpu: false
     enable_cuda_graph: false
     enable_full_shared_expert: false
@@ -67,5 +62,5 @@ setting:
 
 model_spec:
   base_model:
-    model_dir: /data1/klx/Kimi-K2.6-klx-w4a8-gptq
+    model_dir: /data1/models/Kimi-K2.6-klx-w4a8-gptq-Light-30490
     is_embedding_model: false

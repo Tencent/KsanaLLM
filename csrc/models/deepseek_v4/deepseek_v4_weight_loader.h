@@ -36,6 +36,10 @@ class DeepSeekV4WeightLoader : public DeepSeekV3WeightLoader {
   // Pre-process: convert E8M0 weight_scale_inv to FP32 before main loading.
   virtual Status PreProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights) override;
 
+ protected:
+  // Whether the loaded checkpoint targets the KUNLUN platform. Currently the quant method is the only evidence.
+  bool IsKunlunModel() const;
+
  private:
   // Fuse two weights along dim=0 into a single tensor.
   void CombineWeightByRow(const std::string& file_weight_name, const Tensor& host_weight_tensor,
@@ -107,6 +111,14 @@ class DeepSeekV4WeightLoader : public DeepSeekV3WeightLoader {
                         std::unordered_map<std::string, Tensor>& device_model_weights);
   void ProcessCsaHcaWeight(const std::string& file_weight_name, const Tensor& host_weight_tensor, int dev_rank,
                            size_t attn_tp_size, std::unordered_map<std::string, Tensor>& device_model_weights);
+
+#ifdef ENABLE_KUNLUN
+  // W4A8_KLX: convert every dequant scale to the Kunlun kernel form (routed experts *7, true INT8
+  // *127), bind each INT8 weight to its `<name>_scale_inv`, and publish WeightStatus so
+  // MatMulLayerFactory routes the bound weights to KunlunInt8MatMulLayer.
+  Status CreateW4A8KlxScales(std::unordered_set<std::string>& post_processed_weights,
+                             std::unordered_map<std::string, Tensor>& dev_weights_map, int dev_rank);
+#endif  // ENABLE_KUNLUN
 
   // Number of routed experts `layer_idx` routes over. `layer_idx` must be the *absolute* decoder
   // layer index: ProcessModelWeights rewrites MTP stages to `num_layer + stage` before the expert

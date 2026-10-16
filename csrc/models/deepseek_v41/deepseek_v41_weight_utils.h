@@ -39,15 +39,22 @@ inline bool IsV41EngramEmbedWeightName(const std::string& weight_name) {
   return weight_name.find("engram.embed.") != std::string::npos;
 }
 
-// Whether the weight is a KV compressor `wkv` projection that has no companion `wgate` because the
-// layer's compress ratio is <= 1. Those must stay standalone: the shared V4 loader always fuses
-// `compressor.wkv` + `compressor.wgate` into a double-height `compressor.wkv_gate`, which would
-// leave half of the fused tensor uninitialised when no `wgate` exists.
+// Whether the weight belongs to the standalone (un-fused) KV compressor family. Two modes:
+//  - claim_all=false (default, CUDA): only a ratio<=1 layer's `wkv` is claimed — it ships no
+//    companion `wgate`, so the shared V4 wkv_gate fusion would leave half the fused tensor
+//    uninitialised; ratio>1 layers keep the V4 fusion.
+//  - claim_all=true (KUNLUN): every `wkv` / `wgate` is claimed and stays a standalone
+//    replicated tensor.
 inline bool IsV41UnfusedCompressorWeightName(const std::string& weight_name,
-                                             const std::vector<uint32_t>& compress_ratios) {
+                                             const std::vector<uint32_t>& compress_ratios,
+                                             bool claim_all = false) {
   // Only the KV compressor; the (V4-only) indexer compressor keeps the shared behaviour.
-  if (weight_name.find("compressor.wkv") == std::string::npos ||
-      weight_name.find("indexer.compressor") != std::string::npos) {
+  if (weight_name.find("indexer.compressor") != std::string::npos) {
+    return false;
+  }
+  const bool is_kv = weight_name.find("compressor.wkv") != std::string::npos;
+  const bool is_gate = weight_name.find("compressor.wgate") != std::string::npos;
+  if (!is_kv && !is_gate) {
     return false;
   }
   // `compress_ratios` is indexed by the *absolute* backbone layer id, while `GetLayerIdxFromName`
@@ -55,6 +62,13 @@ inline bool IsV41UnfusedCompressorWeightName(const std::string& weight_name,
   // stages never carry a KV compressor, so never claim them: without this the stage index would be
   // read as a backbone layer id and could pick the wrong ratio.
   if (weight_name.find(".mtp.") != std::string::npos) {
+    return false;
+  }
+  if (claim_all) {
+    return true;
+  }
+  if (!is_kv) {
+    // Without claim_all a `wgate` is never claimed on its own; it only ever fuses with its `wkv`.
     return false;
   }
   const int layer_idx = GetLayerIdxFromName(weight_name);
@@ -66,8 +80,11 @@ inline bool IsV41UnfusedCompressorWeightName(const std::string& weight_name,
 }
 
 // Weights this loader must handle itself instead of delegating to DeepSeekV4WeightLoader.
-inline bool IsV41OwnedWeightName(const std::string& weight_name, const std::vector<uint32_t>& compress_ratios) {
-  return IsV41EngramWeightName(weight_name) || IsV41UnfusedCompressorWeightName(weight_name, compress_ratios);
+// `claim_all_compressor` is the KUNLUN trans_b mode of the compressor family; see above.
+inline bool IsV41OwnedWeightName(const std::string& weight_name, const std::vector<uint32_t>& compress_ratios,
+                                 bool claim_all_compressor = false) {
+  return IsV41EngramWeightName(weight_name) ||
+         IsV41UnfusedCompressorWeightName(weight_name, compress_ratios, claim_all_compressor);
 }
 
 }  // namespace ksana_llm

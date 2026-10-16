@@ -156,6 +156,50 @@ TEST(V41UnfusedCompressorTest, NeverClaimsMtpNamespaceWeights) {
 }
 
 // ---------------------------------------------------------------------------
+// KUNLUN model: claim_all keeps every compressor wkv/wgate standalone
+// (DeepSeekV41WeightLoader::IsV41OwnedWeight passes IsKunlunModel(), not the
+// transpose-only fc_use_transb_layout_ and not a build macro)
+// ---------------------------------------------------------------------------
+
+TEST(V41UnfusedCompressorTest, ClaimAllKeepsEveryWkvAndWgateStandalone) {
+  const std::vector<uint32_t> ratios = ReferenceCompressRatios();
+  // KUNLUN: every compressor layer keeps wkv/wgate as standalone replicated tensors,
+  // ratio>1 layers included.
+  for (int layer : {2, 8, 14, 20}) {
+    EXPECT_TRUE(IsV41UnfusedCompressorWeightName(
+        "model.layers." + std::to_string(layer) + ".self_attn.compressor.wkv.weight", ratios,
+        /*claim_all=*/true));
+  }
+  for (int layer : {2, 8, 14}) {
+    EXPECT_TRUE(IsV41UnfusedCompressorWeightName(
+        "model.layers." + std::to_string(layer) + ".self_attn.compressor.wgate.weight", ratios,
+        /*claim_all=*/true));
+  }
+}
+
+TEST(V41UnfusedCompressorTest, ClaimAllStillExcludesIndexerCompressorMtpNormAndApe) {
+  const std::vector<uint32_t> ratios = ReferenceCompressRatios();
+  // The exclusions of the default mode carry over: the V4-only indexer compressor, the MTP
+  // namespace, and the non-projection compressor tensors stay on the shared V4 path.
+  EXPECT_FALSE(IsV41UnfusedCompressorWeightName("model.layers.2.attn.indexer.compressor.wkv.weight", ratios, true));
+  EXPECT_FALSE(
+      IsV41UnfusedCompressorWeightName("model.layers.2.self_attn.indexer.compressor.wgate.weight", ratios, true));
+  EXPECT_FALSE(IsV41UnfusedCompressorWeightName("model.mtp.0.self_attn.compressor.wkv.weight", ratios, true));
+  EXPECT_FALSE(IsV41UnfusedCompressorWeightName("model.layers.2.self_attn.compressor.norm.weight", ratios, true));
+  EXPECT_FALSE(IsV41UnfusedCompressorWeightName("model.layers.2.self_attn.compressor.ape", ratios, true));
+}
+
+TEST(V41UnfusedCompressorTest, ClaimAllToleratesMissingRatios) {
+  // claim_all must not consult compress_ratios at all, so a hand-built config (no ratio vector)
+  // still keeps the compressor pair standalone under the KUNLUN layout.
+  const std::vector<uint32_t> empty;
+  EXPECT_TRUE(IsV41UnfusedCompressorWeightName("model.layers.2.self_attn.compressor.wkv.weight", empty, true));
+  EXPECT_TRUE(IsV41UnfusedCompressorWeightName("model.layers.2.self_attn.compressor.wgate.weight", empty, true));
+  // ... while the default mode keeps its conservative behaviour on the same input.
+  EXPECT_FALSE(IsV41UnfusedCompressorWeightName("model.layers.2.self_attn.compressor.wkv.weight", empty));
+}
+
+// ---------------------------------------------------------------------------
 // DSpark stage expert count (pure helper, no device needed)
 // ---------------------------------------------------------------------------
 
@@ -556,3 +600,14 @@ TEST_F(DeepSeekV41EngramWkvShardTest, MissingMhcConfigIsRejected) {
 }  // namespace ksana_llm
 
 #endif  // ENABLE_CUDA
+
+TEST(V41OwnedWeightTest, ClaimAllCompressorUnderKunlunTransbLayout) {
+  const std::vector<uint32_t> ratios = ReferenceCompressRatios();
+  // KUNLUN trans_b layout (claim_all): the full compressor pair is owned by the V4.1 loader.
+  EXPECT_TRUE(IsV41OwnedWeightName("model.layers.2.self_attn.compressor.wkv.weight", ratios, true));
+  EXPECT_TRUE(IsV41OwnedWeightName("model.layers.2.self_attn.compressor.wgate.weight", ratios, true));
+  EXPECT_TRUE(IsV41OwnedWeightName("model.layers.8.self_attn.compressor.wkv.weight", ratios, true));
+  // Default (CUDA): the ratio>1 pair stays delegated to the shared V4 wkv_gate fusion.
+  EXPECT_FALSE(IsV41OwnedWeightName("model.layers.2.self_attn.compressor.wkv.weight", ratios));
+  EXPECT_FALSE(IsV41OwnedWeightName("model.layers.2.self_attn.compressor.wgate.weight", ratios));
+}

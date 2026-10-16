@@ -4,6 +4,9 @@
 
 #include "models/deepseek_v4/deepseek_v4_weight_loader.h"
 
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <unordered_map>
 
 #include "configure/json_config_utils.h"
@@ -12,6 +15,7 @@
 #endif  // ENABLE_KUNLUN
 #include "kernels/trans_layout.h"
 #include "model_loader/model_loader_utils.h"
+#include "models/base/weight_status.h"
 #include "models/weight_method/w4a8_klx_expert_names.h"
 #include "models/weight_method/w4a8_klx_method.h"
 #include "utils/indexer_skip_config.h"
@@ -44,6 +48,65 @@ size_t DeepSeekV4WeightLoader::GetLayerNumRoutedExperts(int layer_idx) const {
   // number or the stage silently uses the backbone's slice.
   return deepseek_v4_config_->NumRoutedExpertsForLayer(layer_idx);
 }
+
+bool DeepSeekV4WeightLoader::IsKunlunModel() const {
+  // The quantization method is currently the only platform evidence:
+  // the config parser rejects W4A8_KLX outside a KUNLUN build.
+  return deepseek_v4_config_ != nullptr &&
+         deepseek_v4_config_->quant_config.method == QUANT_W4A8_KLX;
+}
+
+#ifdef ENABLE_KUNLUN
+// Whether the KUNLUN DSpark stage wo_a BF16 dequant is disabled.
+// KLLM_SKIP_WO_A_DEQUANT=1 is a temporary escape hatch back to the legacy INT8.
+// TODO(zhongzhicao): remove this when supporting DSpark.
+static bool WoADequantSkippedByEnv() {
+  static const bool skipped = [] {
+    const char* env = std::getenv("KLLM_SKIP_WO_A_DEQUANT");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  return skipped;
+}
+
+// float -> bf16 bits with round-to-nearest-even; same formula as c10's round_to_nearest_even,
+// so the result is bit-identical to c10::BFloat16(float) / torch .to(torch.bfloat16).
+static inline uint16_t Fp32ToBf16RoundNearestEven(float f) {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, sizeof(u));
+  const uint32_t rounding_bias = 0x7fffu + ((u >> 16) & 1u);
+  return static_cast<uint16_t>((u + rounding_bias) >> 16);
+}
+
+// Host-side wo_a dequant, mirroring xsglang's load-time dequant:
+//   bf16 = bf16(int8[row, :] * row_scale[row])
+// The checkpoint scale is max_abs/127 (same convention as the V3 loader's w_uk_t dequant), so
+// the dequantized value is int8 * scale. Shape is unchanged ([o_groups * o_lora_rank, K]).
+static Tensor DequantWoAToBf16Host(const Tensor& host_wo_a, const Tensor& host_scale) {
+  KLLM_CHECK_WITH_INFO(host_wo_a.dtype == DataType::TYPE_INT8, "V4: wo_a dequant expects an INT8 weight");
+  KLLM_CHECK_WITH_INFO(host_scale.dtype == DataType::TYPE_FP32, "V4: wo_a dequant expects an FP32 scale");
+  KLLM_CHECK_WITH_INFO(host_wo_a.shape.size() == 2, "V4: wo_a dequant expects a 2-D [rows, K] weight");
+  KLLM_CHECK_WITH_INFO(host_scale.shape.size() == 2 && host_scale.shape[1] == 1 &&
+                           host_scale.shape[0] == host_wo_a.shape[0],
+                       "V4: wo_a dequant expects a [rows, 1] scale matching the weight rows");
+
+  const size_t rows = host_wo_a.shape[0];
+  const size_t cols = host_wo_a.shape[1];
+  const int8_t* weight = host_wo_a.GetPtr<int8_t>();
+  const float* scale = host_scale.GetPtr<float>();
+
+  Tensor host_bf16(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, host_wo_a.shape);
+  uint16_t* out = host_bf16.GetPtr<uint16_t>();
+  for (size_t r = 0; r < rows; ++r) {
+    const float row_scale = scale[r];
+    const int8_t* w_row = weight + r * cols;
+    uint16_t* out_row = out + r * cols;
+    for (size_t c = 0; c < cols; ++c) {
+      out_row[c] = Fp32ToBf16RoundNearestEven(static_cast<float>(w_row[c]) * row_scale);
+    }
+  }
+  return host_bf16;
+}
+#endif  // ENABLE_KUNLUN
 
 // Returns true if the raw weight name belongs to an MTP layer.
 // DSv4 raw weight maps emit MTP weights with prefix "mtp." (no "model." prefix);
@@ -659,8 +722,15 @@ void DeepSeekV4WeightLoader::ProcessSharedExpertDownWeight(const std::string& fi
   size_t mlp_tensor_para_size =
       runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetTensorParallelSize();
   bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
-  weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, mlp_tensor_para_size,
-                                   is_this_weight_quant);
+  // W4A8_KLX: the per-row scale [out, 1] is replicated on every rank.
+  const bool is_w4a8_klx_scale = deepseek_v4_config_->quant_config.method == QUANT_W4A8_KLX &&
+                                 file_weight_name.find("weight_scale_inv") != std::string::npos;
+  if (is_w4a8_klx_scale) {
+    CopyToDevice(host_weight_tensor, dev_tensor, context_);
+  } else {
+    weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, mlp_tensor_para_size,
+                                     is_this_weight_quant);
+  }
   device_model_weights[file_weight_name] = dev_tensor;
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [shared expert down] stored: {}, shape: {}, dtype: {}", dev_rank,
                                 file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
@@ -671,6 +741,17 @@ void DeepSeekV4WeightLoader::ProcessWqAWkvWeight(const std::string& file_weight_
                                                  int dev_rank, size_t q_lora_rank, size_t head_dim, bool has_block_size,
                                                  size_t block_n, int extracted_layer_idx,
                                                  std::unordered_map<std::string, Tensor>& device_model_weights) {
+  // KUNLUN: DSpark MTP stages keep wq_a and wkv as separate replicated tensors instead of the
+  // wqkv_a fusion (the wkv view below only aliases the fused buffer, so it is skipped).
+  if (IsKunlunModel() && extracted_layer_idx >= static_cast<int>(deepseek_v4_config_->num_layer)) {
+    Tensor dev_tensor;
+    CopyToDevice(host_weight_tensor, dev_tensor, context_);
+    device_model_weights[file_weight_name] = dev_tensor;
+    KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [DSpark unfused wq_a/wkv] stored: {}, shape: {}, dtype: {}",
+                                  dev_rank, file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
+                                  dev_tensor.dtype);
+    return;
+  }
   // Fuse attn.wq_a and attn.wkv along dim=0 into attn.wqkv_a
   size_t loaded_first_dim = q_lora_rank + head_dim;
   // FP8 blockwise scales have one row per block_n weight rows; W4A8_KLX scales are per-row (shape [N, 1]),
@@ -721,12 +802,30 @@ void DeepSeekV4WeightLoader::ProcessWqBWoAWeight(const std::string& file_weight_
   Tensor dev_tensor;
   bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
   weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, attn_tp_size, !is_this_weight_quant);
-  if (file_weight_name.find("attn.wo_a") != std::string::npos &&
-      (dev_tensor.dtype == DataType::TYPE_FP16 || dev_tensor.dtype == DataType::TYPE_BF16)) {
+  const bool is_wo_a = file_weight_name.find("attn.wo_a") != std::string::npos;
+  if (is_wo_a && (dev_tensor.dtype == DataType::TYPE_FP16 || dev_tensor.dtype == DataType::TYPE_BF16)) {
+    if (!fc_use_transb_layout_) {
+      KLLM_CHECK_WITH_INFO(o_local_groups * o_lora_rank == dev_tensor.shape[0],
+                           "o_local_groups * o_lora_rank != wo_a shape[0]");
+      dev_tensor.shape = {o_local_groups, o_lora_rank, dev_tensor.shape[1]};
+      weights_to_permute_[dev_rank].insert(file_weight_name);
+    }
+    // KUNLUN trans_b: the dequantized DSpark stage wo_a is a 2-D bf16 slice consumed as-is, so
+    // the 3-D reshape + permute above is skipped.
+  } else if (is_wo_a && IsKunlunModel() && dev_tensor.dtype == DataType::TYPE_INT8) {
+    // KUNLUN main model wo_a is INT8: present it in the 3-D [o_local_groups, o_lora_rank, K] form
+    // the mla_int8_bmm kernel consumes. Only the shape metadata changes — a presentation
+    // convention, hence IsKunlunModel() instead of the transb flag.
     KLLM_CHECK_WITH_INFO(o_local_groups * o_lora_rank == dev_tensor.shape[0],
                          "o_local_groups * o_lora_rank != wo_a shape[0]");
     dev_tensor.shape = {o_local_groups, o_lora_rank, dev_tensor.shape[1]};
-    weights_to_permute_[dev_rank].insert(file_weight_name);
+  } else if (file_weight_name.find("attn.wo_a.weight_scale_inv") != std::string::npos && IsKunlunModel() &&
+             dev_tensor.dtype == DataType::TYPE_FP32) {
+    // The wo_a per-row scale mirrors the weight: [o_local_groups * o_lora_rank, 1] ->
+    // [o_local_groups, o_lora_rank, 1]; shape only, bytes unchanged.
+    KLLM_CHECK_WITH_INFO(o_local_groups * o_lora_rank == dev_tensor.shape[0],
+                         "o_local_groups * o_lora_rank != wo_a scale shape[0]");
+    dev_tensor.shape = {o_local_groups, o_lora_rank, dev_tensor.shape[1]};
   }
   device_model_weights[file_weight_name] = dev_tensor;
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [attn q_b or wo_a fused] processed: {}, shape: {}, dtype: {}",
@@ -739,7 +838,14 @@ void DeepSeekV4WeightLoader::ProcessWoBWeight(const std::string& file_weight_nam
                                               std::unordered_map<std::string, Tensor>& device_model_weights) {
   Tensor dev_tensor;
   bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
-  weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, attn_tp_size, is_this_weight_quant);
+  // W4A8_KLX: the per-row scale [out, 1] is replicated on every rank.
+  const bool is_w4a8_klx_scale = deepseek_v4_config_->quant_config.method == QUANT_W4A8_KLX &&
+                                 file_weight_name.find("weight_scale_inv") != std::string::npos;
+  if (is_w4a8_klx_scale) {
+    CopyToDevice(host_weight_tensor, dev_tensor, context_);
+  } else {
+    weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, attn_tp_size, is_this_weight_quant);
+  }
   device_model_weights[file_weight_name] = dev_tensor;
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [attn wo_b] stored: {}, shape: {}, dtype: {}", dev_rank,
                                 file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
@@ -768,7 +874,9 @@ void DeepSeekV4WeightLoader::ProcessGateWeight(const std::string& file_weight_na
   } else {
     CopyToDevice(host_weight_tensor, dev_tensor, context_);
   }
-  if (file_weight_name.find("gate.weight") != std::string::npos) {
+  // KUNLUN trans_b keeps the router weight [experts, hidden] untransposed;
+  // CUDA keeps the historical [hidden, experts] permute.
+  if (file_weight_name.find("gate.weight") != std::string::npos && !fc_use_transb_layout_) {
     weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
   }
   device_model_weights[file_weight_name] = dev_tensor;
@@ -782,23 +890,31 @@ void DeepSeekV4WeightLoader::ProcessHcWeight(const std::string& file_weight_name
                                              std::unordered_map<std::string, Tensor>& device_model_weights) {
   Tensor dev_tensor;
   if (file_weight_name.find("hc_head_fn") != std::string::npos) {
-    // For hc_head_fn, allocate a device tensor with shape[0]*2 to reserve space for the second half.
-    // Copy the original data into the first half.
-    std::vector<size_t> expanded_shape = host_weight_tensor.shape;
-    expanded_shape[0] = expanded_shape[0] * 2;
-    dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, expanded_shape, nullptr,
-                        &(context_->device->GetMemoryManageStream()));
-    // Copy original host data to the first half of the expanded device tensor
-    MemcpyAsync(dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>(), host_weight_tensor.GetTotalBytes(),
-                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
-    if (expanded_shape[0] != hc_mult * 2) {
-      KLLM_THROW(fmt::format("V4: hc_head_fn expanded shape[0]={} does not equal hc_mult*2={}, weight: {}",
-                             expanded_shape[0], hc_mult * 2, file_weight_name));
+    if (IsKunlunModel()) {
+      // KUNLUN: the mHC backend consumes the hc_head_fn table unexpanded — no doubling, no assert.
+      CopyToDevice(host_weight_tensor, dev_tensor, context_);
+      KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [hc_head_fn] stored unexpanded: {}, shape: {}, dtype: {}",
+                                    dev_rank, file_weight_name,
+                                    Vector2Str(std::vector<size_t>(dev_tensor.shape)), dev_tensor.dtype);
+    } else {
+      // For hc_head_fn, allocate a device tensor with shape[0]*2 to reserve space for the second half.
+      // Copy the original data into the first half.
+      std::vector<size_t> expanded_shape = host_weight_tensor.shape;
+      expanded_shape[0] = expanded_shape[0] * 2;
+      dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, expanded_shape, nullptr,
+                          &(context_->device->GetMemoryManageStream()));
+      // Copy original host data to the first half of the expanded device tensor
+      MemcpyAsync(dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>(), host_weight_tensor.GetTotalBytes(),
+                  MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+      if (expanded_shape[0] != hc_mult * 2) {
+        KLLM_THROW(fmt::format("V4: hc_head_fn expanded shape[0]={} does not equal hc_mult*2={}, weight: {}",
+                               expanded_shape[0], hc_mult * 2, file_weight_name));
+      }
+      KLLM_LOG_DEBUG << fmt::format(
+          "V4: Dev_rank: {}, [hc_head_fn] expanded: {}, shape: {} (original shape[0]={}), dtype: {}", dev_rank,
+          file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)), host_weight_tensor.shape[0],
+          dev_tensor.dtype);
     }
-    KLLM_LOG_DEBUG << fmt::format(
-        "V4: Dev_rank: {}, [hc_head_fn] expanded: {}, shape: {} (original shape[0]={}), dtype: {}", dev_rank,
-        file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)), host_weight_tensor.shape[0],
-        dev_tensor.dtype);
   } else {
     CopyToDevice(host_weight_tensor, dev_tensor, context_);
     KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [hc_*] stored: {}, shape: {}, dtype: {}", dev_rank,
@@ -824,8 +940,10 @@ void DeepSeekV4WeightLoader::ProcessLmHeadWeight(const std::string& file_weight_
                                                  int dev_rank,
                                                  std::unordered_map<std::string, Tensor>& device_model_weights) {
   Tensor permute_dev_tensor;
+  // KUNLUN trans_b keeps the [V/tp, K] row slice untransposed;
+  // CUDA keeps the historical post-split transpose to [K, V/tp].
   weight_impl_->SplitOptTrans(host_weight_tensor, permute_dev_tensor, dev_rank,
-                              context_->global->GetTensorParallelSize(), true);
+                              context_->global->GetTensorParallelSize(), !fc_use_transb_layout_);
   device_model_weights[file_weight_name] = permute_dev_tensor;
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [lm_head] stored: {}, shape: {}, dtype: {}", dev_rank,
                                 file_weight_name, Vector2Str(std::vector<size_t>(permute_dev_tensor.shape)),
@@ -867,7 +985,11 @@ void DeepSeekV4WeightLoader::ProcessDsparkMarkovW2Weight(const std::string& file
     const Tensor& host_weight_tensor, int dev_rank, std::unordered_map<std::string, Tensor>& device_model_weights) {
   Tensor dev_tensor;
   CopyToDevice(host_weight_tensor, dev_tensor, context_);
-  weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
+  // KUNLUN trans_b keeps markov_w2 as the untransposed [V, R] table;
+  // CUDA keeps the historical [R, V] permute.
+  if (!fc_use_transb_layout_) {
+    weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
+  }
   device_model_weights[file_weight_name] = dev_tensor;
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [DSpark markov_w2] stored: {}, shape: {}, dtype: {}", dev_rank,
                                 file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
@@ -991,10 +1113,11 @@ void DeepSeekV4WeightLoader::ProcessCsaHcaWeight(const std::string& file_weight_
     } else {
       CopyToDevice(host_weight_tensor, dev_tensor, context_);
     }
-    if (file_weight_name.find("attn.indexer.weights_proj") != std::string::npos) {
+    // KUNLUN trans_b keeps both indexer projections untransposed; CUDA permutes.
+    if (file_weight_name.find("attn.indexer.weights_proj") != std::string::npos && !fc_use_transb_layout_) {
       weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
     }
-    if (file_weight_name.find("attn.indexer.wk.weight") != std::string::npos &&
+    if (file_weight_name.find("attn.indexer.wk.weight") != std::string::npos && !fc_use_transb_layout_ &&
         host_weight_tensor.dtype != DataType::TYPE_FP8_E4M3 &&
         host_weight_tensor.dtype != DataType::TYPE_BLOCK_FP8_E4M3) {
       weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
@@ -1151,6 +1274,44 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
 
     if (file_weight_name.find("attn.wq_b") != std::string::npos ||
         file_weight_name.find("attn.wo_a") != std::string::npos) {
+#ifdef ENABLE_KUNLUN
+      // KUNLUN DSpark stage wo_a dequant.
+      const int wo_a_layer_idx = GetLayerIdxFromName(file_weight_name);
+      const bool is_dspark_stage_wo_a =
+          wo_a_layer_idx >= static_cast<int>(deepseek_v4_config_->num_layer);
+      if (IsKunlunModel() && is_dspark_stage_wo_a && !WoADequantSkippedByEnv() &&
+          file_weight_name.find("attn.wo_a") != std::string::npos) {
+        const bool is_wo_a_scale = file_weight_name.find("weight_scale_inv") != std::string::npos;
+        if (is_wo_a_scale) {
+          // Skip the scale only when its paired weight is dequantized in this same batch;
+          // otherwise (cross-batch) fall through so the legacy INT8 weight still gets a scale.
+          const std::string paired_weight_name =
+              origin_file_weight_name.substr(0, origin_file_weight_name.rfind("_scale_inv"));
+          auto paired_weight_it = host_model_weights.find(paired_weight_name);
+          if (paired_weight_it != host_model_weights.end() &&
+              paired_weight_it->second.dtype == DataType::TYPE_INT8) {
+            KLLM_LOG_DEBUG << fmt::format(
+                "V4: Dev_rank: {}, [wo_a dequant] scale folded into weight, skipping device load: {}", dev_rank,
+                file_weight_name);
+            continue;
+          }
+        } else if (host_weight_tensor.dtype == DataType::TYPE_INT8) {
+          auto scale_it = host_model_weights.find(origin_file_weight_name + "_scale_inv");
+          if (scale_it != host_model_weights.end() && scale_it->second.dtype == DataType::TYPE_FP32) {
+            Tensor dequant_bf16 = DequantWoAToBf16Host(host_weight_tensor, scale_it->second);
+            KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [wo_a dequant] {} INT8 -> BF16, shape: {}", dev_rank,
+                                          file_weight_name,
+                                          Vector2Str(std::vector<size_t>(dequant_bf16.shape)));
+            ProcessWqBWoAWeight(file_weight_name, dequant_bf16, dev_rank, attn_tp_size, o_local_groups, o_lora_rank,
+                                device_model_weights);
+            continue;
+          }
+          KLLM_LOG_WARNING << fmt::format(
+              "V4: Dev_rank: {}, wo_a scale {} not found in the same batch; keeping the legacy INT8 path",
+              dev_rank, origin_file_weight_name + "_scale_inv");
+        }
+      }
+#endif  // ENABLE_KUNLUN
       ProcessWqBWoAWeight(file_weight_name, host_weight_tensor, dev_rank, attn_tp_size, o_local_groups, o_lora_rank,
                           device_model_weights);
       continue;
@@ -1222,7 +1383,8 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
       continue;
     }
 
-    // markov_head.markov_w2: replicate full weight on every rank, transpose [V, R] -> [R, V] for Linear.
+    // markov_head.markov_w2: replicate full weight on every rank
+    // (CUDA transposes [V, R] -> [R, V]; KUNLUN trans_b keeps [V, R]).
     if (file_weight_name.find("markov_head.markov_w2.weight") != std::string::npos) {
       ProcessDsparkMarkovW2Weight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights);
       continue;
@@ -1247,6 +1409,71 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
   return Status();
 }
 
+#ifdef ENABLE_KUNLUN
+Status DeepSeekV4WeightLoader::CreateW4A8KlxScales(
+    std::unordered_set<std::string>& post_processed_weights, std::unordered_map<std::string, Tensor>& dev_weights_map,
+    int dev_rank) {
+  // W4A8_KLX: each INT8 weight carries a per-row fp32 dequant scale; the Kunlun kernels expect the
+  // max-abs form, so it is converted once in place (routed experts INT4 packed -> * 7; true INT8 -> * 127).
+  // Not idempotent; guarded by w4a8_klx_scales_converted_.
+  KLLM_CHECK_WITH_INFO(!w4a8_klx_scales_converted_,
+                       "V4: W4A8_KLX scale conversion already ran on this loader; the in-place multiply would "
+                       "compound the factor");
+  w4a8_klx_scales_converted_ = true;
+
+  auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(
+      context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
+
+  for (auto& [weight_name, weight_tensor] : dev_weights_map) {
+    if (weight_tensor.dtype != DataType::TYPE_INT8) {
+      continue;
+    }
+    const std::string weight_scale_name = weight_name + "_scale_inv";
+    auto scale_iter = dev_weights_map.find(weight_scale_name);
+    if (scale_iter == dev_weights_map.end()) {
+      // Same as the V3 loader: a weight without a scale is left unbound rather than failing the load.
+      continue;
+    }
+    Tensor& scale_tensor = scale_iter->second;
+    KLLM_CHECK_WITH_INFO(scale_tensor.dtype == DataType::TYPE_FP32,
+                         fmt::format("V4: W4A8_KLX weight scale must be fp32: {}", weight_scale_name));
+    // Each `_scale_inv` belongs to exactly one weight and this pass runs once per freshly loaded
+    // weight map; do not reuse a map — the in-place multiply would compound.
+    const float factor = W4A8KlxScaleFactor(weight_name);
+    float* scale_ptr = scale_tensor.GetPtr<float>();
+    const int64_t scale_len = static_cast<int64_t>(scale_tensor.GetElementNumber());
+    KLLM_CHECK_WITH_INFO(XpuMulScalar<float>(xpuctx, scale_ptr, scale_ptr, factor, scale_len) == 0,
+                         fmt::format("V4: W4A8_KLX scale conversion failed: {}", weight_scale_name));
+
+    // Bind the scale, then publish the quant mode + layout so MatMulLayerFactory routes exactly the
+    // bound weights to KunlunInt8MatMulLayer. Without the status the factory falls back on
+    // quant_config.method alone, which would also catch INT8 tensors that never got a scale bound.
+    weight_tensor.weight_scales = &scale_tensor;
+    WeightStatus weight_status;
+    weight_status.quant_mode = QuantMode::QUANT_W4A8_KLX;
+    if (weight_tensor.shape.size() == 3) {
+      // Stacked routed experts [E, N, K/2] are INT4 packed: the real K is twice the stored dim. Any
+      // other 3-D INT8 tensor (attn.wo_a) is true INT8 with no packing.
+      weight_status.layout["n"] = weight_tensor.shape[1];
+      weight_status.layout["k"] =
+          IsW4A8KlxRoutedExpertName(weight_name) ? weight_tensor.shape[2] * 2 : weight_tensor.shape[2];
+    } else if (weight_tensor.shape.size() == 2) {
+      // trans_b layout: the weight stays [N, K].
+      weight_status.layout["n"] = weight_tensor.shape[0];
+      weight_status.layout["k"] = weight_tensor.shape[1];
+    }
+    context_->device->SetWeightStatus(weight_name, weight_status);
+
+    KLLM_LOG_DEBUG << fmt::format(
+        "V4: Dev_rank: {}, [PostProcess] W4A8_KLX bound scale {} (x{}) -> {} (shape: {})", dev_rank,
+        weight_scale_name, factor, weight_name, Vector2Str(std::vector<size_t>(weight_tensor.shape)));
+    post_processed_weights.insert(weight_scale_name);
+    post_processed_weights.insert(weight_name);
+  }
+  return Status();
+}
+#endif  // ENABLE_KUNLUN
+
 Status DeepSeekV4WeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
                                                        int dev_rank) {
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [PostProcess] start, total weights: {}", dev_rank,
@@ -1256,53 +1483,12 @@ Status DeepSeekV4WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
 
   std::unordered_set<std::string> post_processed_weights;
 
-  if (deepseek_v4_config_->quant_config.method == QUANT_W4A8_KLX) {
-    // W4A8_KLX: each INT8 weight carries a per-row fp32 scale (`<name>_scale_inv`, shape [n, 1]) holding the
-    // dequant scale. KunlunInt8MatMulLayer and the MoE kernel expect the max-abs form, so the scale is converted
-    // once, in place, by the factor that matches how the weight was quantized:
-    //   - routed experts are INT4 packed into INT8 (K halved)  -> * 7   (same rule as the V3 W4A8_KLX loader)
-    //   - shared experts, attention and the rest are true INT8  -> * 127
-    // The 2-D/3-D split matches the V3 loader: stacked expert tensors are 3-D and are converted by name.
-    //
-    // The multiply is in place and not idempotent, so a second pass would square the factor instead of being a
-    // no-op. `w4a8_klx_scales_converted_` makes that explicit: the pass runs once per loader instance, and a
-    // repeat is a programming error rather than something to absorb silently.
-    KLLM_CHECK_WITH_INFO(!w4a8_klx_scales_converted_,
-                         "V4: W4A8_KLX scale conversion already ran on this loader; the in-place multiply would "
-                         "compound the factor");
-    w4a8_klx_scales_converted_ = true;
-    for (auto& [weight_name, weight_tensor] : dev_weights_map) {
-      if (weight_tensor.dtype != DataType::TYPE_INT8) {
-        continue;
-      }
-      const std::string weight_scale_name = weight_name + "_scale_inv";
-      auto scale_iter = dev_weights_map.find(weight_scale_name);
-      if (scale_iter == dev_weights_map.end()) {
-        // Same as the V3 loader: a weight without a scale is left unbound rather than failing the load.
-        continue;
-      }
-      Tensor& scale_tensor = scale_iter->second;
-      KLLM_CHECK_WITH_INFO(scale_tensor.dtype == DataType::TYPE_FP32,
-                           fmt::format("V4: W4A8_KLX weight scale must be fp32: {}", weight_scale_name));
-      // Each `_scale_inv` belongs to exactly one weight, so it is converted once per pass. Invariant: this pass runs
-      // once per freshly loaded weight map (model_weight_loader.cpp:106 is the only call site). The in-place multiply
-      // is not guarded across calls, so reusing a map would compound it; do not reuse weights_map_.
-      const float factor = W4A8KlxScaleFactor(weight_name);
 #ifdef ENABLE_KUNLUN
-      auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(
-          context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
-      float* scale_ptr = scale_tensor.GetPtr<float>();
-      const int64_t scale_len = static_cast<int64_t>(scale_tensor.GetElementNumber());
-      KLLM_CHECK_WITH_INFO(XpuMulScalar<float>(xpuctx, scale_ptr, scale_ptr, factor, scale_len) == 0,
-                           fmt::format("V4: W4A8_KLX scale conversion failed: {}", weight_scale_name));
-#else
-      (void)factor;
-#endif  // ENABLE_KUNLUN
-      weight_tensor.weight_scales = &scale_tensor;
-      post_processed_weights.insert(weight_scale_name);
-      post_processed_weights.insert(weight_name);
-    }
+  // W4A8_KLX (Kunlun-only): scale conversion + binding; see CreateW4A8KlxScales.
+  if (deepseek_v4_config_->quant_config.method == QUANT_W4A8_KLX) {
+    STATUS_CHECK_RETURN(CreateW4A8KlxScales(post_processed_weights, dev_weights_map, dev_rank));
   }
+#endif  // ENABLE_KUNLUN
 
   if (deepseek_v4_config_->quant_config.is_fp8_blockwise) {
     // Bind FP8 weight scales for all FP8 weights

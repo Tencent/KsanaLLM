@@ -4,8 +4,12 @@
 
 #include <torch/torch.h>
 
+#include <unistd.h>
+
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 
 #include "cache_manager/prefix_cache_manager.h"
 #include "cache_manager/default_cache_manager.h"
@@ -582,7 +586,33 @@ class MlaTest : public testing::Test {
 
     if (is_kunlun_test) {
       // light yaml 里 model_dir 已指向真实 Kimi-K2.6 模型目录,无需 override。
-      env->ParseConfig(config_path);
+      // light yaml 的 tp/ep 为轻量模型的 4 卡配置,而单测只跑单卡,ParseConfig 的 device_num 守卫会拒绝。
+      // 因此解析一份把 tp/ep 显式钉为 1 的临时副本,其余配置与 yaml 保持一致。
+      std::ifstream light_yaml(config_path);
+      std::stringstream light_yaml_content;
+      light_yaml_content << light_yaml.rdbuf();
+      std::string single_card_yaml_path =
+          (std::filesystem::temp_directory_path() /
+           ("ksana_mla_single_card_" + std::to_string(getpid()) + ".yaml"))
+              .string();
+      {
+        std::ofstream single_card_yaml(single_card_yaml_path);
+        std::string line;
+        std::istringstream lines(light_yaml_content.str());
+        while (std::getline(lines, line)) {
+          const size_t first = line.find_first_not_of(" \t");
+          const std::string trimmed = first == std::string::npos ? "" : line.substr(first);
+          if (trimmed.rfind("tensor_para_size:", 0) == 0) {
+            line = line.substr(0, first) + "tensor_para_size: 1";
+          } else if (trimmed.rfind("expert_para_size:", 0) == 0) {
+            line = line.substr(0, first) + "expert_para_size: 1";
+          }
+          single_card_yaml << line << "\n";
+        }
+      }
+      env->ParseConfig(single_card_yaml_path);
+      std::error_code ec;
+      std::filesystem::remove(single_card_yaml_path, ec);
       // 复用同一套流程,但按昆仑芯 2 卡分片场景把并行度设成 tp=2 / ep=2。
       env->SetTensorParallelSize(2);
       env->SetExpertParallelSize(2);

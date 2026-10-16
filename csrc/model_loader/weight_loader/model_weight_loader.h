@@ -21,7 +21,13 @@ class ModelWeightLoader {
   ~ModelWeightLoader();
 
   // Load weights from file, the index of weights is device rank.
-  Status LoadWeight(std::shared_ptr<BaseModelConfig>& model_config, std::shared_ptr<ModelWeight>& dev_weight);
+  //
+  // `dev_rank_override` forces the TP/EP shard rank used to slice the weights, decoupling it from
+  // the physical device the context holds. It exists for the single-card alignment tests, which pin
+  // the process to one device (e.g. device 0) yet want to materialize another rank's shard (e.g. rank 3)
+  // for comparison. Leave it at -1 in production so the shard rank follows context_->device's id.
+  Status LoadWeight(std::shared_ptr<BaseModelConfig>& model_config, std::shared_ptr<ModelWeight>& dev_weight,
+                    int dev_rank_override = -1);
 
  private:
   std::shared_ptr<Environment> env_ = nullptr;
