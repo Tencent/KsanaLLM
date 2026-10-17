@@ -34,15 +34,31 @@
 
 - LLaMA 7B/13B & LLaMA-2 7B/13B & LLaMA3 8B/70B
 - Baichuan1 7B/13B & Baichuan2 7B/13B
-- Qwen 7B/14B & QWen1.5 7B/14B/72B/110B QWen-VL
+- Qwen 7B/14B & Qwen1.5 7B/14B/72B/110B & Qwen-VL & Qwen2 / Qwen2-VL / Qwen2-MoE & Qwen3 / Qwen3-MoE & Qwen3.5 / Qwen3.5-MoE
 - Yi1.5-34B
-- DeepSeek V3/R1
+- DeepSeek V2 / V3 / R1 / V3.2 / V4 / V4.1
+- Kimi K2 / K2.5 / Kimi-Linear
+- GLM-4-MoE / GLM5 / GLM5.3 / GLM5.3-Flash
+- Hunyuan-Turbo / Hunyuan V3 / ARC-Hunyuan-Video
+- ChatGLM、InternLM2、InternLM-XComposer2、Mixtral、GPT-MoE、MiniCPM / BGE-Reranker
+
+可接受的 `model_type` 取值由 `csrc/models/base/model_arch.cpp` 中的内置表定义，不在表中的模型类型会在加载模型时以 `Not supported model type` 报错退出。如果新模型与已支持模型结构相同、只是权重名字不同，通常只需要提供一份 JSON 权重映射，详见 [Optional Weigth Map Guide](python/weight_map/README.md)。
 
 **支持的硬件**
 
- - Nvidia GPUs: A10, A100, L40, L20, H20
+ - Nvidia GPUs: A100 (SM80)、A10 (SM86)、L20 / L40 (SM89)、H20 (SM90a)、RTX Pro 5000 (SM120 / SM120a)
  - Huawei Ascend NPUs: 910B2C
  - Kunlunxin XPU: P800
+
+`-DSM=` 可取 `80`、`86`、`89`、`90`、`90a`、`120`、`120a`，也支持用逗号分隔的多架构编译，例如 `-DSM=80,89,90a`。可取值定义在 `cmake/nvidia.cmake`。
+
+CUDA 11.8 及以上会打开 FP8 算子(`-DENABLE_FP8`)。DeepGEMM 与 multicast 算子仅在架构列表包含 SM90 或 SM90a 时编译。CUDA 13.0 同样支持：该版本把 CCCL 头文件(`thrust`、`cub`、`nv`)移到了 `${CUDA_PATH}/include/cccl`，`cmake/nvidia.cmake` 会自动识别这一布局。
+
+**SM120 使用限制（消费级 Blackwell，例如 RTX Pro 5000）：**
+
+ - `fa4`(`flash_attn.cute`) 是 SM120 上唯一可用的 attention 实现。`fa3` 依赖 `wgmma` 指令，在 SM120 上无法执行。
+ - SM120 上的 `fa4` 不支持 paged KV cache，需要设置 `enable_blocked_multi_token_forwarding_kv: false`，因此 SM120 目前不支持 MTP。
+ - `fa4` 是 JIT 实现，首次推理存在编译延迟，压测性能前请先做预热。
 
 ## 使用
 
@@ -67,17 +83,29 @@ nvidia-docker run \
 pip install -r requirements.txt
 ```
 
-#### 1.2 直接使用内部英伟达GPU镜像（H20）
+`docker/Dockerfile.gpu` 基于 `nvcr.io/nvidia/pytorch:25.01-py3`(Ubuntu 24.04、CUDA 12.8、Python 3.12)，并从源码编译 `vllm_flash_attn-2.6.2+cu128`。
 
-1. 内部镜像名称：
+#### 1.2 直接使用内部英伟达GPU镜像
+
+1. 内部镜像名称（A10/H20 / cuda-128）：
 
 ```bash
-mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.2
+mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.17 
 ```
 
-2. 容器创建：
+2. 内部镜像名称（cuda-130，Python 3.12 / torch 2.12.1 / triton 3.7.1）：
+
 ```bash
- sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia  mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.2 /bin/bash
+mirrors.tencent.com/todacc/venus-trpc-python-cu13.0-base:0.1.1
+```
+
+3. 容器创建：
+```bash
+ # A10/L20/L40/H20 / cuda-124
+ sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia  mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.17 /bin/bash
+
+ # cuda-130
+ sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia  mirrors.tencent.com/todacc/venus-trpc-python-cu13.0-base:0.1.1 /bin/bash
  ```
 
 #### 1.3 直接使用腾讯云GPU镜像
@@ -98,6 +126,8 @@ nvidia-docker run \
 # goto KsanaLLM root directory 
 pip install -r requirements.txt
 ```
+
+`docker/Dockerfile.tencentos4.gpu` 基于 `tencentos/tencentos4-minimal`，固定使用 `cuda-toolkit-12-4`、`cudnn9-cuda-12-4` 与 `torch==2.6.0+cu124`。服务层依赖的 Python 包版本固定在 `requirements.txt`（当前为 `transformers==5.2.0`、`openai==1.93.3`、`fastapi==0.110.0`、`tritonclient[grpc]==2.41.0`）。
 
 #### 1.4 华为昇腾 NPU
 
@@ -338,7 +368,7 @@ python serving_server.py \
 #### 4.1 单机执行
 
 ```bash
-cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
+cd ${GIT_PROJECT_REPO_ROOT}/python
 ln -s ${GIT_PROJECT_REPO_ROOT}/build/lib .
 
 # download huggingface model for example:
@@ -374,7 +404,7 @@ python serving_server.py \
 
 ```bash
 # open another session
-cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
+cd ${GIT_PROJECT_REPO_ROOT}/python
 python serving_generate_client.py --port 8080
 ```
 
@@ -429,7 +459,7 @@ export USE_TCP_DATA_CHANNEL=1
 ```bash
 cmake -DSM=90a -DCMAKE_BUILD_TYPE=Release ..  && make -j
 
-cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
+cd ${GIT_PROJECT_REPO_ROOT}/python
 ln -s ${GIT_PROJECT_REPO_ROOT}/build/lib .
 ```
 
@@ -627,7 +657,7 @@ python -c "import ksana_llm"
 
 #### 6.1 模型权重映射
 
-在支持新模型时，如果模型结构与已知模型（例如Llama）相同，只是权重名字不同，可以通过JSON文件来对权重做一个映射，从而能够较简单的支持新模型。想要获取更详细的信息，请参考: [Optional Weigth Map Guide](src/ksana_llm/python/weight_map/README.md)。
+在支持新模型时，如果模型结构与已知模型（例如Llama）相同，只是权重名字不同，可以通过JSON文件来对权重做一个映射，从而能够较简单的支持新模型。想要获取更详细的信息，请参考: [Optional Weigth Map Guide](python/weight_map/README.md)。
 
 #### 6.2 自定义插件
 
@@ -640,11 +670,11 @@ python -c "import ksana_llm"
 - `preprocess`会在每条请求开始时被调用一次（如推理ViT）
 - `postprocess`会在每条请求结束前被调用一次（如计算困惑度PPL）
 
-更多细节见[示例](src/ksana_llm/python/ksana_plugin/qwen_vl/ksana_plugin.py)。
+更多细节见[示例](python/ksana_plugin/qwen_vl/ksana_plugin.py)。
 
 #### 6.3 KV Cache缩放因子
 
-打开FP8 E4M3 KV Cache量化时，为保证推理精度需要提供缩放因子。想要获取更详细的信息，请参考: [Optional KV Scale Guide](src/ksana_llm/python/kv_scale_files/README.md)。
+打开FP8 E4M3 KV Cache量化时，为保证推理精度需要提供缩放因子。想要获取更详细的信息，请参考: [Optional KV Scale Guide](python/kv_scale_files/README.md)。
 
 #### 7. 联系我们
 ##### 微信群

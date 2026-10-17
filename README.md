@@ -32,15 +32,31 @@ KsanaLLM is a high performance and easy-to-use engine for LLM inference and serv
 
 - LLaMA 7B/13B & LLaMA-2 7B/13B & LLaMA3 8B/70B
 - Baichuan1 7B/13B & Baichuan2 7B/13B
-- Qwen 7B/14B & QWen1.5 7B/14B/72B/110B Qwen-VL
-- Yi1.5-34B 
-- DeepSeek V3/R1
+- Qwen 7B/14B & Qwen1.5 7B/14B/72B/110B & Qwen-VL & Qwen2 / Qwen2-VL / Qwen2-MoE & Qwen3 / Qwen3-MoE & Qwen3.5 / Qwen3.5-MoE
+- Yi1.5-34B
+- DeepSeek V2 / V3 / R1 / V3.2 / V4 / V4.1
+- Kimi K2 / K2.5 / Kimi-Linear
+- GLM-4-MoE / GLM5 / GLM5.3 / GLM5.3-Flash
+- Hunyuan-Turbo / Hunyuan V3 / ARC-Hunyuan-Video
+- ChatGLM, InternLM2, InternLM-XComposer2, Mixtral, GPT-MoE, MiniCPM / BGE-Reranker
+
+The accepted `model_type` values are defined by the built-in table in `csrc/models/base/model_arch.cpp`. A model type outside that table is rejected during model load with `Not supported model type`. If a new model shares the structure of a supported one and differs only in weight names, a JSON weight map is often enough; see [Optional Weight Map Guide](python/weight_map/README.md).
 
 **Supported Hardware**
 
- - Nvidia GPUs: A10, A100, L40, L20, H20
+ - Nvidia GPUs: A100 (SM80), A10 (SM86), L20 / L40 (SM89), H20 (SM90a), RTX Pro 5000 (SM120 / SM120a)
  - Huawei Ascend NPUs: 910B2C
  - Kunlunxin XPU: P800
+
+`-DSM=` accepts `80`, `86`, `89`, `90`, `90a`, `120` and `120a`, as well as a comma separated list for a multi-architecture build, for example `-DSM=80,89,90a`. The accepted values are defined in `cmake/nvidia.cmake`.
+
+CUDA 11.8 or later enables the FP8 kernels (`-DENABLE_FP8`). DeepGEMM and multicast kernels are built only when SM90 or SM90a is in the architecture list. CUDA 13.0 is supported as well: it moved the CCCL headers (`thrust`, `cub`, `nv`) under `${CUDA_PATH}/include/cccl`, and `cmake/nvidia.cmake` detects that layout automatically.
+
+**SM120 restrictions (consumer Blackwell, for example RTX Pro 5000):**
+
+ - `fa4` (`flash_attn.cute`) is the only attention implementation that runs on SM120. `fa3` relies on the `wgmma` instruction and cannot execute there.
+ - `fa4` on SM120 does not support a paged KV cache. Set `enable_blocked_multi_token_forwarding_kv: false`, which also means that MTP is currently unavailable on SM120.
+ - `fa4` is a JIT implementation, so the first inference includes a compilation delay. Warm the service up before you measure performance.
 
 ## Usage
 
@@ -65,28 +81,30 @@ nvidia-docker run \
 pip install -r requirements.txt
 ```
 
+`docker/Dockerfile.gpu` is based on `nvcr.io/nvidia/pytorch:25.01-py3` (Ubuntu 24.04, CUDA 12.8, Python 3.12) and builds `vllm_flash_attn-2.6.2+cu128` from source.
+
 #### 1.2 Direct Use of Internal Nvidia GPU Image 
 
-1. Internal Image Name (For H20 / cuda-124):
+1. Internal Image Name (For A10/H20 / cuda-128):
 
 ```bash
-mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.2
+mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.17
 ```
 
 
-2. Internal Image Name (For A10 / cuda-118):
+2. Internal Image Name (For cuda-130, Python 3.12 / torch 2.12.1 / triton 3.7.1):
 
 ```bash
-mirrors.tencent.com/todacc/venus-numerous-llm:1.0.0
+mirrors.tencent.com/todacc/venus-trpc-python-cu13.0-base:0.1.1
 ```
 
 3. Container Creation:
 ```bash
- # For H20 / cuda-124
- sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.2 /bin/bash
+ # For A10/L20/L40/H20 / cuda-124
+ sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.17 /bin/bash
 
- # For A10 / cuda-118
- sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia mirrors.tencent.com/todacc/venus-numerous-llm:1.0.0 /bin/bash
+ # For cuda-130
+ sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia mirrors.tencent.com/todacc/venus-trpc-python-cu13.0-base:0.1.1 /bin/bash
  ```
 
 #### 1.3 Direct Use of Tencent Cloud Nvidia GPU Image
@@ -107,6 +125,8 @@ nvidia-docker run \
 # goto KsanaLLM root directory 
 pip install -r requirements.txt
 ```
+
+`docker/Dockerfile.tencentos4.gpu` is based on `tencentos/tencentos4-minimal` and pins `cuda-toolkit-12-4`, `cudnn9-cuda-12-4` and `torch==2.6.0+cu124`. The Python package versions used by the serving layer are pinned in `requirements.txt` (currently `transformers==5.2.0`, `openai==1.93.3`, `fastapi==0.110.0`, `tritonclient[grpc]==2.41.0`).
 
 #### 1.4 For Huawei Ascend NPU
 
@@ -351,7 +371,7 @@ More env vars and field notes: [`docs/ksana_env_guide.md`](docs/ksana_env_guide.
 #### 4.1 Single
 
 ```bash
-cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
+cd ${GIT_PROJECT_REPO_ROOT}/python
 ln -s ${GIT_PROJECT_REPO_ROOT}/build/lib .
 
 # download huggingface model for example:
@@ -388,7 +408,7 @@ Inference test with one shot conversation
 
 ```bash
 # open another session
-cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
+cd ${GIT_PROJECT_REPO_ROOT}/python
 python serving_generate_client.py --port 8080
 ```
 
@@ -444,7 +464,7 @@ export USE_TCP_DATA_CHANNEL=1
 ```bash
 cmake -DSM=90a -DCMAKE_BUILD_TYPE=Release ..  && make -j
 
-cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
+cd ${GIT_PROJECT_REPO_ROOT}/python
 ln -s ${GIT_PROJECT_REPO_ROOT}/build/lib .
 ```
 
@@ -646,7 +666,7 @@ python -c "import ksana_llm"
 
 You can include an optional weight map JSON file for models that share the same structure as the Llama model but have different weight names.
 
-For more detailed information, please refer to the following link: [Optional Weight Map Guide](src/ksana_llm/python/weight_map/README.md)
+For more detailed information, please refer to the following link: [Optional Weight Map Guide](python/weight_map/README.md)
 
 #### 6.2 Plugin
 
@@ -660,13 +680,13 @@ You should implement a `KsanaPlugin` class with three optional methods:
 - `preprocess` is called at the start of each request (e.g., ViT inference)
 - `postprocess` is called at the end of each request (e.g., PPL calculation)
 
-See [Example](src/ksana_llm/python/ksana_plugin/qwen_vl/ksana_plugin.py) for more details.
+See [Example](python/ksana_plugin/qwen_vl/ksana_plugin.py) for more details.
 
 #### 6.3 KV Cache Scaling Factors
 
 When enabling FP8 E4M3 KV Cache quantization, it is necessary to provide scaling factors to ensure inference accuracy.
 
-For more detailed information, please refer to the following link: [Optional KV Scale Guide](src/ksana_llm/python/kv_scale_files/README.md)
+For more detailed information, please refer to the following link: [Optional KV Scale Guide](python/kv_scale_files/README.md)
 
 #### 7. Contact Us
 ##### WeChat Group
