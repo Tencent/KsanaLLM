@@ -72,7 +72,12 @@ class StructuredGeneratorInterface {
 
   /*!
    * \\brief Rollback the generator state by a certain number of tokens.
-   * \\param rollback_token_num The number of tokens to rollback.
+   * \\param rollback_token_num The number of successfully accepted tokens to undo,
+   * including stop tokens. Zero is a no-op; rejected tokens do not count.
+   * \\throws std::invalid_argument If the count is negative or exceeds the retained
+   * accepted tokens since Reset(), after previous rollbacks.
+   * \\note Call before releasing the generator. The caller must separately restore
+   * output tokens and KV cache; this method only restores constraint state.
    */
   virtual void Rollback(int rollback_token_num) = 0;
 

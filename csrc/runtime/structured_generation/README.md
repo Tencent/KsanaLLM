@@ -121,6 +121,31 @@ builder，生成结果仍交给同一个 XGrammar `CompileStructuralTag()` 编�
 - `IsCompleted()`：约束是否已完整匹配。
 - `IsTerminated()` / `IsValid()`：matcher 异常或可用状态。
 
+### 回退调用约定
+
+现有调用入口是 `req->structured_generator->Rollback(n)`，无需新增请求参数。
+XGrammar v0.2.5 保留全部历史；构造参数 `max_rollback_tokens` 已废弃并被忽略，
+不能用它开启回退或限制历史内存。
+
+`n` 只统计成功 `AcceptToken()` 且尚未回退的 token，包括 stop token；
+拒绝的 token 不计数。`Rollback(0)` 不改变状态，负数或超出剩余已接受数量时
+抛出 `std::invalid_argument`，并保持状态不变。`Reset()` 清空回退计数。
+合法回退后，完成状态和终止状态恢复到对应历史位置；重新调用
+`FillNextTokenBitmask()` 即可获取恢复后的下一 token 掩码。
+Reasoning Wrapper 会同时恢复 reasoning 阶段和跨 token 的结束标记匹配状态。
+
+```cpp
+// Both tokens have already been accepted by this request's generator.
+// Undo them before releasing the generator or sampling the next token.
+req->structured_generator->Rollback(2);
+// The caller also restores its output token buffer and KV cache.
+```
+
+调用者必须在 `RemoveGenerator()` 释放请求的 generator 之前完成回退，并与该请求的
+采样、掩码生成串行执行。此接口仅回退约束状态，输出 token 缓冲、KV cache、
+logprobs、随机状态等仍由调用方恢复。尚未接受的草稿 token 或已跳过状态推进的
+Split Fuse 中间分块无需调用回退。新解码路径撤销已接受 token 时，应显式调用本接口。
+
 `FindJumpForwardTokens()` 当前明确返回 `false`，主生成链路尚未接入 JumpForward。
 批量 matcher 也不在当前实现范围内。
 

@@ -136,6 +136,57 @@ TEST_F(GenerationControllerTest, CreateGenerators) {
   EXPECT_TRUE(exec_req->structured_generator->IsValid());
 }
 
+// Intermediate chunk samples must not consume the grammar's first token.
+TEST_F(GenerationControllerTest, SplitPrefillAdvancesGrammarOnlyOnFinalChunk) {
+  auto generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{1});
+  auto req = CreateMockExecutorInferRequest(1);
+  req->structured_generator = generator;
+  req->infer_stage = InferStage::kContext;
+  req->is_last_prefill_step = false;
+  req->sampling_result_tokens = {1};
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {req};
+
+  for (int chunk = 0; chunk < 2; ++chunk) {
+    generation_controller_->UpdateGenerationState(reqs);
+    EXPECT_FALSE(generator->IsCompleted());
+  }
+
+  req->is_last_prefill_step = true;
+  generation_controller_->UpdateGenerationState(reqs);
+  EXPECT_TRUE(generator->IsCompleted());
+}
+
+TEST_F(GenerationControllerTest, DecodeAdvancesGrammarWithStalePrefillFlag) {
+  auto generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{1});
+  auto req = CreateMockExecutorInferRequest(1);
+  req->structured_generator = generator;
+  req->infer_stage = InferStage::kDecode;
+  req->is_last_prefill_step = false;
+  req->sampling_result_tokens = {1};
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {req};
+
+  generation_controller_->UpdateGenerationState(reqs);
+  EXPECT_TRUE(generator->IsCompleted());
+}
+
+TEST_F(GenerationControllerTest, MixedPrefillBatchAdvancesOnlyFinalRequest) {
+  auto middle_generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{1});
+  auto final_generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{1});
+  auto middle_req = CreateMockExecutorInferRequest(1);
+  auto final_req = CreateMockExecutorInferRequest(2);
+  middle_req->structured_generator = middle_generator;
+  final_req->structured_generator = final_generator;
+  middle_req->infer_stage = final_req->infer_stage = InferStage::kContext;
+  middle_req->is_last_prefill_step = false;
+  final_req->is_last_prefill_step = true;
+  middle_req->sampling_result_tokens = final_req->sampling_result_tokens = {1};
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {middle_req, final_req};
+
+  generation_controller_->UpdateGenerationState(reqs);
+  EXPECT_FALSE(middle_generator->IsCompleted());
+  EXPECT_TRUE(final_generator->IsCompleted());
+}
+
 TEST_F(GenerationControllerTest, UpdateGenerationState) {
   // 测试 structured_generator 拒绝新生成 token 的情况
 

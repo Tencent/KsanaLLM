@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -31,6 +32,8 @@ class GrammarMatcherWrapperNvidia : public GrammarMatcherWrapper {
  private:
   std::unique_ptr<xgrammar::GrammarMatcher> matcher_;
   int bitmask_size_;
+  // Successful AcceptToken calls still retained in the matcher, including stop tokens.
+  size_t accepted_token_count_ = 0;
 };
 
 }  // namespace ksana_llm

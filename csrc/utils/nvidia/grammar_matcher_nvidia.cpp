@@ -5,14 +5,17 @@
 #include "utils/nvidia/grammar_matcher_nvidia.h"
 #include <dlpack/dlpack.h>
 
+#include <stdexcept>
+
 namespace ksana_llm {
 
 GrammarMatcherWrapperNvidia::GrammarMatcherWrapperNvidia(std::shared_ptr<CompiledGrammar> compiled_grammar)
     : GrammarMatcherWrapper(compiled_grammar) {
-  matcher_ = std::make_unique<xgrammar::GrammarMatcher>(*compiled_grammar_,  // compiled_grammar
-                                                        std::nullopt,        // override_stop_tokens
-                                                        false,               // terminate_without_stop_token
-                                                        0);                  // max_rollback_tokens
+  // XGrammar v0.2.5 retains all history and ignores max_rollback_tokens.
+  matcher_ = std::make_unique<xgrammar::GrammarMatcher>(
+      *compiled_grammar_,
+      std::nullopt,  // override_stop_tokens: use the compiled tokenizer's stop tokens.
+      false);       // terminate_without_stop_token: require a stop token to terminate.
 
   int vocab_size_ = compiled_grammar_->GetTokenizerInfo().GetVocabSize();
   bitmask_size_ = xgrammar::GetBitmaskSize(vocab_size_);
@@ -54,20 +57,25 @@ bool GrammarMatcherWrapperNvidia::AcceptToken(int token_id) {
 
   bool accepted = matcher_->AcceptToken(static_cast<int32_t>(token_id),  // token_id
                                         false);                          // debug_print
+  if (accepted) {
+    ++accepted_token_count_;
+  }
   KLLM_LOG_DEBUG << "AcceptToken(" << token_id << ") = " << accepted;
   return accepted;
 }
 
 void GrammarMatcherWrapperNvidia::Rollback(int rollback_token_num) {
-  if (matcher_ == nullptr) {
-    KLLM_LOG_ERROR << "Grammar matcher is null, cannot rollback";
-    return;
-  }
   if (rollback_token_num < 0) {
-    KLLM_LOG_ERROR << "Rollback token num must be non-negative, got " << rollback_token_num;
+    throw std::invalid_argument("Rollback token num must be greater than or equal to 0");
+  }
+  if (static_cast<size_t>(rollback_token_num) > accepted_token_count_) {
+    throw std::invalid_argument("Rollback token num exceeds accepted token count");
+  }
+  if (rollback_token_num == 0) {
     return;
   }
   matcher_->Rollback(rollback_token_num);
+  accepted_token_count_ -= static_cast<size_t>(rollback_token_num);
   KLLM_LOG_DEBUG << "Rolled back " << rollback_token_num << " tokens";
 }
 
@@ -77,6 +85,7 @@ void GrammarMatcherWrapperNvidia::Reset() {
     return;
   }
   matcher_->Reset();
+  accepted_token_count_ = 0;
 }
 
 bool GrammarMatcherWrapperNvidia::IsTerminated() const {

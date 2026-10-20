@@ -1,6 +1,11 @@
 /* Copyright 2025 Tencent Inc.  All rights reserved.*/
 /* ==============================================================================*/
 
+#include <climits>
+#include <stdexcept>
+#include <utility>
+
+#include "runtime/structured_generation/reasoning_structured_generator.h"
 #include "configure/environment.h"
 #include "utils/logger.h"
 #include "tests/test.h"
@@ -516,5 +521,149 @@ TEST_F(GrammarGeneratorCreatorTest, FindJumpForwardTokensTest) {
   EXPECT_FALSE(result);
   EXPECT_TRUE(jump_tokens.empty());
 }
+
+
+#ifdef ENABLE_CUDA
+// Use the real XGrammar matcher to check observable state, rather than a mock counter.
+class GrammarRollbackTest : public testing::TestWithParam<std::pair<StructuredConstraintType, std::string>> {
+ protected:
+  void SetUp() override {
+    VocabInfo vocab;
+    vocab.vocab = {"{", "}", "A", "B", "<eos>"};
+    vocab.vocab_size = vocab.vocab.size();
+    vocab.stop_token_ids = {4};
+    vocab.initialized = true;
+    vocab.vocab_type = 0;  // RAW
+    vocab.add_prefix_space = false;
+    backend_ = std::shared_ptr<GrammarBackend>(GrammarBackend::Create(vocab));
+    ASSERT_NE(backend_, nullptr);
+    GrammarGeneratorCreator creator(backend_, GetParam().first);
+    generator_ = creator.CreateGenerator(StructuredGeneratorConfig(GetParam().first, GetParam().second));
+    ASSERT_NE(generator_, nullptr);
+  }
+
+  std::vector<int32_t> Mask(StructuredGeneratorInterface& generator) {
+    std::vector<int32_t> mask(1, 0);
+    EXPECT_TRUE(generator.FillNextTokenBitmask(mask.data()));
+    return mask;
+  }
+
+  std::shared_ptr<GrammarBackend> backend_;
+  std::shared_ptr<StructuredGeneratorInterface> generator_;
+};
+
+TEST_P(GrammarRollbackTest, RestoresMaskCompletionAndTermination) {
+  const auto initial_mask = Mask(*generator_);
+  ASSERT_TRUE(generator_->AcceptToken(0));  // {
+  const auto after_open_mask = Mask(*generator_);
+  EXPECT_NE(after_open_mask, initial_mask);
+  ASSERT_TRUE(generator_->AcceptToken(1));  // }
+  EXPECT_TRUE(generator_->IsCompleted());
+  const auto completed_mask = Mask(*generator_);
+  ASSERT_TRUE(generator_->AcceptToken(4));  // Stop token also counts as an accepted step.
+  ASSERT_TRUE(generator_->IsTerminated());
+
+  generator_->Rollback(1);
+  EXPECT_FALSE(generator_->IsTerminated());
+  EXPECT_TRUE(generator_->IsCompleted());
+  EXPECT_EQ(Mask(*generator_), completed_mask);
+  generator_->Rollback(1);
+  EXPECT_FALSE(generator_->IsCompleted());
+  EXPECT_EQ(Mask(*generator_), after_open_mask);
+  generator_->Rollback(1);
+  EXPECT_EQ(Mask(*generator_), initial_mask);
+  EXPECT_THROW(generator_->Rollback(1), std::invalid_argument);
+
+  // Replay after multiple rollbacks, then undo the complete sequence at once.
+  ASSERT_TRUE(generator_->AcceptToken(0));
+  ASSERT_TRUE(generator_->AcceptToken(1));
+  ASSERT_TRUE(generator_->AcceptToken(4));
+  generator_->Rollback(3);
+  EXPECT_FALSE(generator_->IsCompleted());
+  EXPECT_FALSE(generator_->IsTerminated());
+  EXPECT_EQ(Mask(*generator_), initial_mask);
+}
+
+TEST_P(GrammarRollbackTest, RejectsInvalidCountsWithoutChangingState) {
+  EXPECT_NO_THROW(generator_->Rollback(0));
+  EXPECT_THROW(generator_->Rollback(-1), std::invalid_argument);
+  EXPECT_THROW(generator_->Rollback(1), std::invalid_argument);
+  ASSERT_TRUE(generator_->AcceptToken(0));
+  const auto expected_mask = Mask(*generator_);
+  EXPECT_FALSE(generator_->AcceptToken(2));  // Rejected token must not add a rollback step.
+  EXPECT_NO_THROW(generator_->Rollback(0));
+  EXPECT_THROW(generator_->Rollback(-1), std::invalid_argument);
+  EXPECT_THROW(generator_->Rollback(2), std::invalid_argument);
+  EXPECT_THROW(generator_->Rollback(INT_MAX), std::invalid_argument);
+  EXPECT_EQ(Mask(*generator_), expected_mask);
+  EXPECT_FALSE(generator_->IsCompleted());
+  EXPECT_FALSE(generator_->IsTerminated());
+  ASSERT_TRUE(generator_->AcceptToken(1));
+  generator_->Rollback(2);
+  EXPECT_THROW(generator_->Rollback(1), std::invalid_argument);
+
+  ASSERT_TRUE(generator_->AcceptToken(0));
+  generator_->Reset();
+  EXPECT_THROW(generator_->Rollback(1), std::invalid_argument);
+  EXPECT_NO_THROW(generator_->Rollback(0));
+  ASSERT_TRUE(generator_->AcceptToken(0));
+  generator_->Rollback(1);
+  ASSERT_TRUE(generator_->AcceptToken(0));
+}
+
+TEST_P(GrammarRollbackTest, KeepsRequestMatchersIndependent) {
+  GrammarGeneratorCreator creator(backend_, GetParam().first);
+  auto other = creator.CreateGenerator(StructuredGeneratorConfig(GetParam().first, GetParam().second));
+  ASSERT_NE(other, nullptr);
+  ASSERT_TRUE(generator_->AcceptToken(0));
+  ASSERT_TRUE(other->AcceptToken(0));
+  ASSERT_TRUE(other->AcceptToken(1));
+  const auto other_mask = Mask(*other);
+
+  generator_->Rollback(1);
+  EXPECT_FALSE(generator_->IsCompleted());
+  EXPECT_TRUE(other->IsCompleted());
+  EXPECT_EQ(Mask(*other), other_mask);
+  ASSERT_TRUE(other->AcceptToken(4));
+  EXPECT_TRUE(other->IsTerminated());
+  ASSERT_TRUE(generator_->AcceptToken(0));
+}
+
+TEST_P(GrammarRollbackTest, RestoresReasoningBoundaryWithRealMatcher) {
+  ReasoningStructuredGenerator reasoner(generator_, {2, 3}, true);
+  ASSERT_TRUE(reasoner.AcceptToken(2));  // First token of the reasoning-end sequence.
+  ASSERT_TRUE(reasoner.AcceptToken(3));
+  EXPECT_FALSE(reasoner.IsInReasoningPhase());
+  const auto initial_mask = Mask(reasoner);
+  ASSERT_TRUE(reasoner.AcceptToken(0));
+  ASSERT_TRUE(reasoner.AcceptToken(1));
+  ASSERT_TRUE(reasoner.AcceptToken(4));
+  ASSERT_TRUE(reasoner.IsTerminated());
+
+  // Undo stop, both grammar tokens, and the final token of the reasoning marker.
+  reasoner.Rollback(4);
+  EXPECT_TRUE(reasoner.IsInReasoningPhase());
+  EXPECT_FALSE(reasoner.IsTerminated());
+  EXPECT_FALSE(reasoner.IsCompleted());
+  std::vector<int32_t> mask(1, 0);
+  EXPECT_FALSE(reasoner.FillNextTokenBitmask(mask.data()));
+  ASSERT_TRUE(reasoner.AcceptToken(3));  // The partial marker must have survived rollback.
+  EXPECT_FALSE(reasoner.IsInReasoningPhase());
+  EXPECT_EQ(Mask(reasoner), initial_mask);
+  ASSERT_TRUE(reasoner.AcceptToken(0));
+  ASSERT_TRUE(reasoner.AcceptToken(1));
+  EXPECT_TRUE(reasoner.IsCompleted());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AllConstraints, GrammarRollbackTest,
+    testing::Values(
+        std::make_pair(StructuredConstraintType::JSON,
+                       std::string(R"({"type":"object","properties":{},"additionalProperties":false})")),
+        std::make_pair(StructuredConstraintType::REGEX, std::string(R"(\{\})")),
+        std::make_pair(StructuredConstraintType::GRAMMAR, std::string(R"(root ::= "{}")")),
+        std::make_pair(StructuredConstraintType::STRUCTURAL_TAG,
+                       std::string(R"({"type":"structural_tag","format":{"type":"const_string","value":"{}"}})"))));
+#endif
 
 }  // namespace ksana_llm
