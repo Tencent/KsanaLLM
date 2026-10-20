@@ -348,11 +348,18 @@ def find_last_user_index(messages: List[Dict[str, Any]]) -> int:
 
     V4.1 supports mid-conversation system messages, which count as user
     messages for the purpose of appending the assistant generation header.
+    User messages containing only tool results do not start a new turn.
     """
     last_user_index = -1
     for idx in range(len(messages) - 1, -1, -1):
         role = messages[idx].get("role")
         if role in ["user", "developer"] or (role == "system" and idx > 0):
+            content_blocks = messages[idx].get("content_blocks")
+            if content_blocks and not any(
+                block.get("type") in ("text", "image", "image_url")
+                for block in content_blocks
+            ):
+                continue
             last_user_index = idx
             break
     return last_user_index
@@ -615,11 +622,16 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         role = msg.get("role")
 
         if role == "tool":
-            # Convert tool message to a user message with tool_result block
+            # Convert tool message to a user message with tool_result block.
+            # Structured tool output (content_blocks) must be preserved instead of the
+            # plain text field, otherwise multimodal tool results lose their content.
+            content = msg.get("content", "")
+            if msg.get("content_blocks") and not isinstance(msg.get("content"), str):
+                content = msg["content_blocks"]
             tool_block = {
                 "type": "tool_result",
                 "tool_use_id": msg.get("tool_call_id", ""),
-                "content": msg.get("content", ""),
+                "content": content,
             }
             # Merge into previous message if it's already a user (merged tool)
             if (
@@ -638,7 +650,14 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         elif role == "user":
             content_blocks = msg.get("content_blocks")
             if content_blocks is None:
-                content_blocks = [{"type": "text", "text": msg.get("content", "")}]
+                # A parts list passed through OpenAI `content` is already in block form;
+                # wrapping it in a text block would corrupt the message.
+                content = msg.get("content", "")
+                content_blocks = (
+                    content
+                    if isinstance(content, list)
+                    else [{"type": "text", "text": content}]
+                )
             if (
                 merged
                 and merged[-1].get("role") == "user"
@@ -876,15 +895,12 @@ def _encode_messages_text(
     add_default_bos_token: bool = True,
     reasoning_effort: Union[str, int, None] = None,
 ) -> str:
-    """Encode preprocessed (text-only) messages into the V4.1 prompt format."""
-    context = context if context else []
+    """Encode preprocessed (text-only) messages into the V4.1 prompt format.
 
-    # Preprocess: merge tool messages and sort tool results
-    messages = merge_tool_messages(messages)
-    messages = sort_tool_results_by_call_order(context + messages)[len(context) :]
-    if context:
-        context = merge_tool_messages(context)
-        context = sort_tool_results_by_call_order(context)
+    Messages are expected to be already merged/sorted by ``encode_messages`` so that
+    image records keep the same order as the final prompt.
+    """
+    context = context if context else []
 
     full_messages = context + messages
 
@@ -952,7 +968,15 @@ def encode_messages(
         The encoded prompt string, or ``(prompt, media_data)`` when
         ``return_multi_modal_data`` is set.
     """
-    context = context or []
+    # Validate before merging can discard message-level textual fields.
+    for msg in (context or []) + messages:
+        _validate_no_image_sp_tokens(msg)
+
+    # Collect images only after tool results are in their final prompt order, otherwise
+    # reordering below would make the image records disagree with the rendered prompt.
+    context = merge_tool_messages(context or [])
+    messages = merge_tool_messages(messages)
+    messages = sort_tool_results_by_call_order(context + messages)[len(context) :]
     processed_context, _ = process_image_messages(context) if context else ([], [])
     processed_messages, images = process_image_messages(messages)
     prompt = _encode_messages_text(

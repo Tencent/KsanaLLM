@@ -14,6 +14,7 @@ byte-for-byte.
 Run from the repository ``python/`` directory:
     PYTHONPATH=. python3 -m pytest tests/test_deepseekv41_encoding.py -q
 """
+import copy
 import json
 
 import pytest
@@ -428,3 +429,127 @@ def test_image_placeholder_in_text_is_rejected():
             [{"role": "user", "content": f"hi {enc.IMAGE_PLACEHOLDER}"}],
             thinking_mode="chat",
         )
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+def test_image_placeholder_in_text_is_rejected_for_tool(role):
+    with pytest.raises(ValueError):
+        enc.encode_messages(
+            [{"role": role, "content": f"hi {enc.IMAGE_PLACEHOLDER}"}],
+            thinking_mode="chat",
+        )
+
+
+# ==============================================================================
+# Tool results: structured content and turn boundaries
+# ==============================================================================
+
+def test_user_parts_list_is_not_wrapped_in_text_block():
+    merged = enc.merge_tool_messages(
+        [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]
+    )
+
+    assert merged[0]["content_blocks"] == [{"type": "text", "text": "hello"}]
+
+
+def test_tool_content_blocks_are_preserved():
+    structured = [
+        {"type": "text", "text": "result"},
+        {"type": "image_url", "image_url": {"url": "a.png"}},
+    ]
+    merged = enc.merge_tool_messages(
+        [{"role": "tool", "tool_call_id": "a", "content_blocks": structured}]
+    )
+
+    assert merged[0]["content_blocks"][0]["content"] == structured
+
+
+def test_tool_result_only_user_message_does_not_start_new_turn():
+    messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "calling"},
+        {
+            "role": "user",
+            "content_blocks": [
+                {"type": "tool_result", "tool_use_id": "a", "content": "ok"}
+            ],
+        },
+    ]
+
+    assert enc.find_last_user_index(messages) == 0
+
+
+@pytest.mark.parametrize(
+    "input_format",
+    ["content_blocks", "tool_messages", "tool_content_blocks", "context"],
+)
+def test_tool_result_images_follow_prompt_order(input_format):
+    history = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "history.png"}},
+            ],
+        },
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": name,
+                    "type": "function",
+                    "function": {"name": name, "arguments": "{}"},
+                }
+                for name in ("a", "b")
+            ],
+        },
+    ]
+    results = [
+        {
+            "type": "tool_result",
+            "tool_use_id": name,
+            "content": [
+                {"type": "text", "text": f"result {name}"},
+                {"type": "image_url", "image_url": {"url": f"{name}.png"}},
+            ],
+        }
+        for name in ("b", "a")
+    ]
+    if input_format in ("tool_messages", "tool_content_blocks"):
+        content_field = (
+            "content_blocks" if input_format == "tool_content_blocks" else "content"
+        )
+        messages = history + [
+            {
+                "role": "tool",
+                "tool_call_id": block["tool_use_id"],
+                content_field: block["content"],
+            }
+            for block in results
+        ]
+        context = []
+    elif input_format == "context":
+        messages = [{"role": "user", "content_blocks": results}]
+        context = history
+    else:
+        messages = history + [{"role": "user", "content_blocks": results}]
+        context = []
+
+    original = copy.deepcopy((messages, context))
+
+    prompt, media = enc.encode_messages(
+        messages,
+        thinking_mode="chat",
+        context=context,
+        return_multi_modal_data=True,
+    )
+
+    assert prompt.endswith(
+        f"{USER}<tool_result>result a\n\n{enc.IMAGE_PLACEHOLDER}</tool_result>\n\n"
+        f"<tool_result>result b\n\n{enc.IMAGE_PLACEHOLDER}</tool_result>"
+        f"{ASSISTANT}</think>"
+    )
+    expected_urls = (
+        ["a.png", "b.png"] if context else ["history.png", "a.png", "b.png"]
+    )
+    assert media == {"images": [{"type": "image", "url": url} for url in expected_urls]}
+    assert (messages, context) == original
