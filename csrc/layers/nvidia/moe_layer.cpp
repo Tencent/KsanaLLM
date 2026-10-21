@@ -3,6 +3,7 @@
 ==============================================================================*/
 #include "layers/moe_layer.h"
 
+#include <algorithm>
 #include <type_traits>
 
 #include "configure/environment.h"
@@ -952,6 +953,40 @@ Status MoeLayer::Forward(const Tensor* hidden_states, const Tensor* gating_outpu
   TokenParallelMoeScope split_scope(this, hidden_states, gating_output);
   KLLM_LOG_DEBUG << "MoeLayer::Forward rank=" << rank_ << " n_tokens=" << hidden_states->shape[0]
                  << " token_parallel=" << split_scope.IsActive() << " dp=" << dp_size_ << " tp=" << tp_size_;
+
+  // The hash gate (scoring_func=sqrtsoftplus, layer_idx < num_hash_layers) indexes tid2eid by
+  // token id. Token-parallel MoE slices the token dim, so input_ids must be sliced with the same
+  // offset; otherwise every rank but 0 looks up the hash table with the first chunk's token ids
+  // and routes to the wrong experts on all hash layers. input_ids is always the flat per-token id
+  // array (ModelInput::input_ids is 1-D, length = num_tokens).
+  Tensor local_input_ids;
+  if (split_scope.IsActive() && input_ids != nullptr) {
+    const size_t effective_tp = context_->global->GetTensorParallelSize();
+    const size_t num_tokens = original_num_tokens_;
+    const size_t chunk_size = TokenParallelChunkSize(num_tokens, effective_tp);
+    const size_t token_offset = TokenParallelTokenOffset(rank_, num_tokens, effective_tp);
+    if (token_offset + chunk_size <= num_tokens) {
+      // Full chunk: zero-copy view over the original buffer. Covers every rank when num_tokens is
+      // divisible by tp, and all but the tail ranks otherwise.
+      local_input_ids = input_ids->GetView({chunk_size}, token_offset);
+    } else {
+      // Tail chunk: copy the valid tokens and zero-fill the padding, mirroring SplitMoEInputByToken.
+      const size_t valid_tokens = (token_offset < num_tokens) ? std::min(chunk_size, num_tokens - token_offset) : 0;
+      const size_t id_dtype_size = input_ids->GetDTypeSize();
+      Stream& stream = context_->device->GetPrimaryComputeStream();
+      local_input_ids = Tensor(input_ids->location, input_ids->dtype, {chunk_size});
+      if (valid_tokens > 0) {
+        MemcpyAsync(local_input_ids.GetPtr<void>(),
+                    reinterpret_cast<const uint8_t*>(input_ids->GetPtr<void>()) + token_offset * id_dtype_size,
+                    valid_tokens * id_dtype_size, MEMCPY_DEVICE_TO_DEVICE, stream);
+      }
+      if (valid_tokens < chunk_size) {
+        MemsetAsync(reinterpret_cast<uint8_t*>(local_input_ids.GetPtr<void>()) + valid_tokens * id_dtype_size, 0,
+                    (chunk_size - valid_tokens) * id_dtype_size, stream);
+      }
+    }
+    input_ids = &local_input_ids;
+  }
 
   Status status;
   switch (inter_data_type_) {
