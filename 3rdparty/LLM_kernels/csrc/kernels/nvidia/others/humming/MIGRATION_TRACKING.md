@@ -450,9 +450,9 @@ KernelRuntime.current_context = staticmethod(lambda: 0)  # __new__ 里
 | 日期 | 版本 | 说明 |
 |------|------|------|
 | 2026-05-16 | 0.1.0 → 0.1.3 → 0.1.5 | 初始迁移 (分支 `integrate-humming`) 与性能优化 (分支 `opt-moe-7-humming-2`)。安装为 CMake 构建期 `pip install git+...` (pin commit `d596b9f`)；`.cuh` 引入 `hadamard_quant.cuh` SM120 本地补丁 ("一念支持 Pro 5000 SM120 编译"， MR !2005) |
-| 2026-09-01 | 0.1.13 | API 适配升级 (分支 `humming-balance`)。安装迁移至 requirements.txt (PyPI wheel `g8611853cb`)，CMake 改配置期版本校验；`GROUP_TENSOR`→`GROUP`、`current_context` monkey-patch、`BuildTmaB` 新布局、variant 去 S2、`_fix_block_k_divisibility` 移除 (上游全分支整除)、GEMM2 注入仅 W4A8、cache_key `hv<版本>` 前缀。详见 `spec/models/no-tapd-upgrade-humming-0.1.13-20260914/` |
+| 2026-09-01 | 0.1.13 | API 适配升级 (分支 `humming-balance`)。安装迁移至 requirements.txt (PyPI wheel `g8611853cb`)，CMake 改配置期版本校验；`GROUP_TENSOR`→`GROUP`、`current_context` monkey-patch、`BuildTmaB` 新布局、variant 去 S2、`_fix_block_k_divisibility` 移除 (上游全分支整除)、GEMM2 注入仅 W4A8、cache_key `hv<版本>` 前缀。 |
 | 2026-09-22 | 0.1.13 | 安装方式回退：从 requirements.txt pin 改回 CMake 配置期 `pip install --no-deps` (版本仍 0.1.13)，与历史 CMake 自动安装方式一致但用 PyPI wheel 替代 git commit。`DISABLE_FORCE_INSTALL_HUMMING` 恢复为跳过安装。版本同步点由四处减为三处 (移除 requirements.txt) |
 
-> 2026-08 以来的过程记录见 `spec/models/` (humming-cold-start-optimization / humming-search-cache-variant / jit-cache-dir-consolidation / upgrade-humming-0.1.13)。本文档只描述当前状态。
+> 本文档只描述当前状态。2026-08 以来的过程笔记已移出版本库。
 
 > **权威性声明**: 本文档与代码实现是唯一可靠真相源。不依赖 git 历史 (commit 可能被压缩/rebase)。版本与源码 pin (上表 `算子出处`) 为外部 humming-kernels 固定引用，与分支历史无关。各章节描述当前代码状态，升级/迁移时以代码 + 本文档为准。

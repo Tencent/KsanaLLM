@@ -5,9 +5,6 @@
  * real EventDrivenScheduleProcessor instances wired together through a
  * test-only FakePdV2Connector pairing, replacing the real
  * MooncakeEngineConnector + fake_tent + Redis discovery stack.
- *
- * See spec/scheduler/TAPD-1070131059135905223-pd-multi-scheduler-test/
- * 1-change-plan.md §A.6 / §B for the full design rationale.
  * ==============================================================================*/
 #pragma once
 

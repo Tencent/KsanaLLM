@@ -121,6 +121,7 @@ python/ksana_plugin/arc_hunyuan_video/ARIAL.TTF
 docs/superpowers/
 .superpowers/
 plans
+spec/
 
 dist
 

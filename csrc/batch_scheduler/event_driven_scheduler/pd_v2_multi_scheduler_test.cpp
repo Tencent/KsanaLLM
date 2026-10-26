@@ -2,8 +2,7 @@
 
  * Phase A multi-scheduler tests for pd_v2 (T01~T09), built on top of the
  * in-process FakePdV2Connector topology in pd_v2_multi_scheduler_test_helper.
- * See spec/scheduler/TAPD-1070131059135905223-pd-multi-scheduler-test/
- * 1-change-plan.md §E for the T01~T09 -> TEST_F mapping this file implements.
+ * T01~T09 map onto the TEST_F cases in this file.
 ==============================================================================*/
 #include "batch_scheduler/event_driven_scheduler/pd_v2_multi_scheduler_test_helper.h"
 

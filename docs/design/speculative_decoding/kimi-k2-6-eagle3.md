@@ -299,9 +299,4 @@ revision 2 在 8 卡 H20 容器中完成：
 
 ## 13. 参考
 
-- [正式需求澄清](../../../spec/models/no-tapd-kimi-k2-6-eagle3-20260820/0-clarification.md)
-- [代码改动计划](../../../spec/models/no-tapd-kimi-k2-6-eagle3-20260820/1-change-plan.md)
-- [revision 2 编码快照](../../../spec/models/no-tapd-kimi-k2-6-eagle3-20260820/2-coding-snapshot.md)
-- [revision 2 验证报告](../../../spec/models/no-tapd-kimi-k2-6-eagle3-20260820/3-verify-report.md)
-- [verify-informed 确认评审](../../../spec/models/no-tapd-kimi-k2-6-eagle3-20260820/4-reviews/20260820-2319-verify_informed.md)
 - [Eagle3 MHA Target 缺口](./eagle3-mha-target.md)
