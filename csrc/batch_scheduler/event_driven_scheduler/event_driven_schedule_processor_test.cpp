@@ -272,6 +272,7 @@ class EventDrivenScheduleProcessorWhiteBox : public testing::Test {
     FastPathController::GetInstance().ResetForTesting();
     cache_ = std::make_shared<NoopCacheManager>();
     hook_ = std::make_shared<FakeHookManager>();
+    runtime_config_.attn_backend_config.block_token_num = 16;
     ResetProcessor(/*max_pp_batch_num=*/1);
   }
 
@@ -1491,7 +1492,104 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, TryBuildWaitsForGenerationBeforeSec
 
 // ========================= ContinuousBatchingBackend build-ahead eligibility =========================
 
+TEST_F(EventDrivenScheduleProcessorWhiteBox, M1InflightDecodePlansAndWaitsForGeneration) {
+  cfg_.mtp_step_num = 2;
+  auto backend = std::make_shared<ContinuousBatchingBackend>(cfg_, runtime_config_);
+  proc_->SetScheduleBackend(backend);
+  auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
+  workload_balancer->scheduling_order = {{0, 4096}};
+  backend->SetWorkloadBalancer(workload_balancer);
+
+  auto req = MakeReq(4303, /*token_num=*/3);
+  RegisterReq(req);
+  MakeInflight(req);
+  req->infer_stage = InferStage::kDecode;
+  req->sampling_config.max_new_tokens = 100;
+  DpState().decoding_reqs.push_back(req);
+  SetCurrentSlotAndStep(/*batch_id=*/0, /*step=*/1);
+  PipelineDepth() = 1;
+  ASSERT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
+
+  std::vector<ScheduleBackendEvent> events;
+  backend->Schedule(proc_->schedule_context_, Planning(), events);
+
+  ASSERT_TRUE(Planning()[0]->dp_batches[0].IsInBatch(req->req_id));
+  EXPECT_EQ(Planning()[0]->running_step_token_num, 3u);
+  EXPECT_EQ(req->GetPlanningTask().workload.generated_token_num, 1u);
+  EXPECT_EQ(req->GetPlanningTask().workload.draft_token_num, 2u);
+  EXPECT_EQ(req->GetInflightCount(), 1u);
+  EXPECT_FALSE(Planning()[0]->IsLaunchable(/*max_depth=*/1));
+  EXPECT_FALSE(TryBuild());
+  EXPECT_EQ(PopResult(), nullptr);
+
+  GenerationResult returned;
+  returned.generated_tokens = {55};
+  returned.draft_tokens.mtp = {66};
+  auto info = std::make_shared<EventUpdateAfterGenerationInfo>();
+  info->gen_results.multi_batch_id = 0;
+  info->gen_results.reqs = {{req}};
+  returned.SerializeToVector(info->gen_results.serialized_results[req->req_id]);
+  OnUpdate(info);
+
+  ASSERT_EQ(req->GetInflightCount(), 0u);
+  ASSERT_TRUE(TryBuild());
+  ASSERT_NE(PopResult(), nullptr);
+  EXPECT_EQ(req->forwarding_tokens, std::vector<int>({100, 101, 102, 55, 66}));
+  EXPECT_EQ(req->GetInflightTask().workload.generated_token_num, 1u);
+  EXPECT_EQ(req->GetInflightTask().workload.draft_token_num, 1u);
+  EXPECT_EQ(req->GetInflightCount(), 1u);
+  EXPECT_FALSE(req->HasPlanningTask());
+  EXPECT_EQ(Planning()[0]->GetRunningReqNum(), 0u);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, M1InflightDecodePlanRemovedWhenGenerationEnds) {
+  cfg_.mtp_step_num = 2;
+  auto backend = std::make_shared<ContinuousBatchingBackend>(cfg_, runtime_config_);
+  proc_->SetScheduleBackend(backend);
+  auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
+  workload_balancer->scheduling_order = {{0, 4096}};
+  backend->SetWorkloadBalancer(workload_balancer);
+
+  auto eos = MakeReq(4304, /*token_num=*/3);
+  auto limited = MakeReq(4305, /*token_num=*/3);
+  for (const auto& req : {eos, limited}) {
+    RegisterReq(req);
+    MakeInflight(req);
+    req->infer_stage = InferStage::kDecode;
+    req->sampling_config.max_new_tokens = 100;
+    DpState().decoding_reqs.push_back(req);
+  }
+  eos->sampling_config.stop_token_ids = {55};
+  limited->sampling_config.max_new_tokens = 4;
+  SetCurrentSlotAndStep(/*batch_id=*/0, /*step=*/1);
+  PipelineDepth() = 1;
+  std::vector<ScheduleBackendEvent> events;
+  backend->Schedule(proc_->schedule_context_, Planning(), events);
+  ASSERT_EQ(Planning()[0]->GetRunningReqNum(), 2u);
+
+  auto info = std::make_shared<EventUpdateAfterGenerationInfo>();
+  info->gen_results.multi_batch_id = 0;
+  info->gen_results.reqs = {{eos, limited}};
+  GenerationResult returned;
+  returned.generated_tokens = {55};
+  returned.SerializeToVector(info->gen_results.serialized_results[eos->req_id]);
+  returned.generated_tokens = {66};
+  returned.SerializeToVector(info->gen_results.serialized_results[limited->req_id]);
+  OnUpdate(info);
+
+  for (const auto& req : {eos, limited}) {
+    EXPECT_TRUE(req->IsStopped());
+    EXPECT_FALSE(req->HasPlanningTask());
+    EXPECT_EQ(req->GetInflightCount(), 0u);
+  }
+  EXPECT_TRUE(DpState().decoding_reqs.empty());
+  EXPECT_EQ(Planning()[0]->GetRunningReqNum(), 0u);
+  EXPECT_FALSE(TryBuild());
+  EXPECT_EQ(PopResult(), nullptr);
+}
+
 TEST_F(EventDrivenScheduleProcessorWhiteBox, BackendPendingGenerationResultBlocksBuildAhead) {
+  ResetProcessor(/*max_pp_batch_num=*/2);
   EnablePpOneBuildAhead();
   auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
   workload_balancer->scheduling_order = {{0, 4096}};
@@ -1516,6 +1614,7 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, BackendPendingGenerationResultBlock
 }
 
 TEST_F(EventDrivenScheduleProcessorWhiteBox, BackendSkipsBuildAheadAtMaxNewTokensBoundary) {
+  ResetProcessor(/*max_pp_batch_num=*/2);
   EnablePpOneBuildAhead();
   auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
   workload_balancer->scheduling_order = {{0, 4096}};
@@ -1539,6 +1638,7 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, BackendSkipsBuildAheadAtMaxNewToken
 }
 
 TEST_F(EventDrivenScheduleProcessorWhiteBox, BackendSkipsBuildAheadAtMaxTokenLenBoundary) {
+  ResetProcessor(/*max_pp_batch_num=*/2);
   EnablePpOneBuildAhead();
   auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
   workload_balancer->scheduling_order = {{0, 4096}};
@@ -1628,15 +1728,17 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, MultiPpPrefillStillSkipsInflightCon
 }
 
 TEST_F(EventDrivenScheduleProcessorWhiteBox, PrefillRejectedWhenLiveCompressorSlotsFull) {
+  ResetProcessorWithBuildAhead(/*max_pp_batch_num=*/2, /*pipeline_stage_count=*/1,
+                               /*enable_executor_build_ahead=*/false);
   cfg_.max_batch_size = 2;
   ContinuousBatchingBackend backend(cfg_, runtime_config_);
   auto workload_balancer = std::make_shared<FakeWorkloadBalancer>();
   workload_balancer->scheduling_order = {{0, 4096}};
   backend.SetWorkloadBalancer(workload_balancer);
 
-  // Two decode reqs still in flight: build-ahead is off, so they stay out of the
-  // batch (skipped in ProcessDecodingQueue) but keep holding their compressor slots.
-  for (int64_t id = 1; id <= 2; ++id) {
+  // At M>1 with build-ahead off, inflight decode stays out of the plan but
+  // keeps its compressor slots. Three decode reqs and one continuation fill the pool.
+  for (int64_t id = 1; id <= 3; ++id) {
     auto decode = MakeReq(id, /*token_num=*/3);
     RegisterReq(decode);
     MakeInflight(decode);
@@ -1646,10 +1748,10 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, PrefillRejectedWhenLiveCompressorSl
   }
 
   // A split-fuse continuation (has KV) and a fresh new prefill (no KV) both wait.
-  auto continuation = MakeReq(3, /*token_num=*/6);
+  auto continuation = MakeReq(4, /*token_num=*/6);
   continuation->kv_cache_blocks.push_back(1);
   ASSERT_TRUE(IsEdsSplitFuseSlotHolder(*continuation));
-  auto new_prefill = MakeReq(4, /*token_num=*/6);
+  auto new_prefill = MakeReq(5, /*token_num=*/6);
   ASSERT_FALSE(IsEdsSplitFuseSlotHolder(*new_prefill));
   RegisterReq(continuation);
   RegisterReq(new_prefill);
@@ -1664,8 +1766,8 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, PrefillRejectedWhenLiveCompressorSl
   std::vector<ScheduleBackendEvent> events;
   backend.Schedule(proc_->schedule_context_, Planning(), events);
 
-  // 2 in-flight decode + 1 continuation already hold slots = max_batch_size, so the
-  // new prefill must be rejected; the continuation reuses its own slot and still joins.
+  // 3 inflight decode + 1 continuation fill max_batch_size * max_pp_batch_num = 4.
+  // The new prefill is rejected; the continuation reuses its own slot and still joins.
   EXPECT_FALSE(Planning()[0]->dp_batches[0].IsInBatch(new_prefill->req_id));
   EXPECT_TRUE(Planning()[0]->dp_batches[0].IsInBatch(continuation->req_id));
 }

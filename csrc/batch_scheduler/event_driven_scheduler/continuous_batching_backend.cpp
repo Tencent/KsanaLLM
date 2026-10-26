@@ -357,7 +357,8 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
       if (req->release_hold) {
         continue;
       }
-      if (req->HasInflightTask()) {
+      // M=1 may plan inflight decode; launch still waits for its result.
+      if (batch_scheduler_config_.max_pp_batch_num > 1 && req->HasInflightTask()) {
         // A second inflight step is valid only while the first step still has
         // no materialized result and the fast-path handoff can bridge their
         // token dependency.
