@@ -57,7 +57,7 @@ template int XpuBroadcastMul<bfloat16>(xdnn::Context*, const bfloat16*, const bf
 // ── fused swiglu (row-based, for MoE) ────────────────────────────────────────
 
 template <typename T>
-int XpuSwiglu(xdnn::Context* ctx, const T* x, T* z, int64_t m, int64_t n) {
+int XpuSwiglu(xdnn::Context* ctx, const T* x, T* z, int64_t m, int64_t n, float limit, int limit_mode) {
   // swiglu: input x [m, 2*n], output z [m, n]
   // turn=true means layout is [gate|up] (first half is gate, second half is up)
   // NOTE: infer_ops::swiglu dispatches swiglu_fwd (not swish_glu_sdnn).
@@ -65,12 +65,12 @@ int XpuSwiglu(xdnn::Context* ctx, const T* x, T* z, int64_t m, int64_t n) {
   // switch to that to align with XSGLANG's swish_glu_sdnn kernel.
   std::vector<int64_t> xshape = {m, 2 * n};
   return infer_ops::swiglu<xdnn_t<T>>(ctx, xcast(x), (const xdnn_t<T>*)nullptr, xcast_m(z), xshape, /*axis=*/1,
-                                      /*turn=*/true);
+                                      /*turn=*/true, limit, limit_mode);
 }
 
-template int XpuSwiglu<float>(xdnn::Context*, const float*, float*, int64_t, int64_t);
-template int XpuSwiglu<float16>(xdnn::Context*, const float16*, float16*, int64_t, int64_t);
-template int XpuSwiglu<bfloat16>(xdnn::Context*, const bfloat16*, bfloat16*, int64_t, int64_t);
+template int XpuSwiglu<float>(xdnn::Context*, const float*, float*, int64_t, int64_t, float, int);
+template int XpuSwiglu<float16>(xdnn::Context*, const float16*, float16*, int64_t, int64_t, float, int);
+template int XpuSwiglu<bfloat16>(xdnn::Context*, const bfloat16*, bfloat16*, int64_t, int64_t, float, int);
 
 // ── fast_swiglu (uses xdnn::fast_swiglu, enabled by XSGL_FAST_SWIGLU=1) ─────
 
@@ -269,6 +269,8 @@ int XpuMoeFfnPostFusionF32Score(xdnn::Context* ctx, const T* expert_hidden, cons
     ret =
         infer_ops::moe_ffn_post_fusion<XT, TID, float>(ctx, xcast(expert_hidden), moe_index, score_cast,
                                                        /*dequant_score=*/(const float*)nullptr, xcast_m(y), m, n, topk);
+    // The ctx_guard scope protects the workspace; xsglang's klx_fused_moe.cc does
+    // the same without a host drain.
     return ret;
   }
 }
@@ -397,7 +399,6 @@ int XpuMoeFcFusion(xdnn::Context* ctx, const T* sorted_x, const T* weight, T* ou
 
   int ret = xblas::moe_fc_fusion<XT, XT, XT, XT, TGEMM, TGEMM_O, TINTER_RES, TWEIGHT, TID, TBIAS, TSCALE>(
       ctx, a, b, c, d, desc, epilogue);
-
   return ret;
 }
 
@@ -751,19 +752,19 @@ template int XpuMoeFcFusionInt8<bfloat16, int>(xdnn::Context*, const int8_t*, co
 
 template <typename T>
 int XpuSiluAndMulQuantUnt(xdnn::Context* ctx, const T* x, int8_t* y, float* scale, int64_t m, int64_t n, int64_t max_m,
-                          const int32_t* recv_counts) {
+                          const int32_t* recv_counts, float limit) {
   return infer_ops::silu_and_mul_quant_unt<xdnn_t<T>>(ctx, xcast(x), y, scale, m, n,
                                                       /*scale_m=*/1,
                                                       /*scale_n=*/n / 2,
                                                       /*turn=*/true, max_m,
                                                       /*num_groups=*/1, const_cast<int32_t*>(recv_counts),
-                                                      /*force_sdnn=*/true);
+                                                      /*force_sdnn=*/true, limit);
 }
 
 template int XpuSiluAndMulQuantUnt<float16>(xdnn::Context*, const float16*, int8_t*, float*, int64_t, int64_t, int64_t,
-                                            const int32_t*);
+                                            const int32_t*, float);
 template int XpuSiluAndMulQuantUnt<bfloat16>(xdnn::Context*, const bfloat16*, int8_t*, float*, int64_t, int64_t,
-                                             int64_t, const int32_t*);
+                                             int64_t, const int32_t*, float);
 
 // ── EP post-fusion (with float score) ────────────────────────────────────────
 

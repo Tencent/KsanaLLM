@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstdlib>
+#include <vector>
 
 // xpytorch::xpu::api host APIs (libxdnn_pytorch.so) — same path XSGLANG /
 // torch_xmlir backend uses for torch.Tensor.scatter_ / scatter_nd. The mirror
@@ -19,6 +20,7 @@
 #include "runtime/xpu_context.h"
 #include "utils/utils.h"
 #include "xpu/refactor/xpukernel_math.h"
+#include "xpu/refactor/xpukernel_nn_activation.h"
 // xdnn_pytorch Tensor-based bridge APIs (libxdnn_pytorch.so). Used for ops whose
 // XSGLANG-aligned device kernel is only reachable through this layer — e.g.
 // swiglu_forward lowers to `swish_glu_sdnn` (SDNN), whereas the raw-pointer
@@ -236,6 +238,7 @@ int XpuCopy2d(xpukernel::Context* ctx, const T* src, T* dst, int64_t m, int64_t 
 template int XpuCopy2d<float16>(xpukernel::Context*, const float16*, float16*, int64_t, int64_t, int64_t, int64_t);
 template int XpuCopy2d<bfloat16>(xpukernel::Context*, const bfloat16*, bfloat16*, int64_t, int64_t, int64_t, int64_t);
 template int XpuCopy2d<float>(xpukernel::Context*, const float*, float*, int64_t, int64_t, int64_t, int64_t);
+template int XpuCopy2d<int32_t>(xpukernel::Context*, const int32_t*, int32_t*, int64_t, int64_t, int64_t, int64_t);
 
 // ── Linear ops ────────────────────────────────────────────────────────────────
 
@@ -256,6 +259,9 @@ template int XpuFc<float16, float16, float16, int16_t>(xpukernel::Context*, cons
 // Symbol verified: baidu::xpu::xblas::fc_fusion<bfloat16, bfloat16, bfloat16, float, float, float>
 
 // ── FcFusion (xblas) ──────────────────────────────────────────────────────────
+
+// xsglang returns from fc_fusion without waiting, and so does this: the ctx_guard
+// scopes the workspace to this call, which is the same shape klx_gemm.cc uses.
 
 // Type traits for fc_fusion — determines internal compute types per data type.
 // Mirrors xsglang klx_gemm.cc:FC_T specialization pattern.
@@ -296,11 +302,6 @@ int XpuFcFusion(xdnn::Context* ctx, const TX* x, const TW* w, TY* y, int64_t m, 
   using TBIAS = float;
   using TSCALE = float;
 
-  // ctx_guard: manages xblas workspace memory (L3/GM) for this operation.
-  // Without this, xblas::fc_fusion may use stale/conflicting workspace memory.
-  // This matches xsglang klx_gemm.cc line 153: `api::ctx_guard guard(ctx);`
-  xdnn::ctx_guard guard(ctx);
-
   int64_t ldx = x_trans ? m : k;
   int64_t ldw = w_trans ? k : n;
   int64_t ldy = n;
@@ -322,8 +323,10 @@ int XpuFcFusion(xdnn::Context* ctx, const TX* x, const TW* w, TY* y, int64_t m, 
   };
   xblas::FcFusionMultiStreamDesc multi_stream_desc{};
 
+  xdnn::ctx_guard guard(ctx);
+  // Same shape as the baseline and xsglang klx_gemm.cc:94-104 / :127-147: the guard
+  // scopes this call's workspace, and no host wait is needed after it.
   int ret = xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue, multi_stream_desc);
-
   return ret;
 }
 
@@ -343,11 +346,22 @@ int XpuInitTeWeight(xdnn::Context* ctx, const ksana_llm::bfloat16* x, void* y_xb
   if (abs_max_len < ctx->ncluster()) {
     return -1;
   }
+  // findmax, init_te and the fused GEMM that consumes the rewritten weight all
+  // run on ctx->xpu_stream, so stream order carries the dependency and no host
+  // sync is needed. abs_max_ws, the weight and the scale are layer-owned members,
+  // so nothing is released when this wrapper returns. xsglang launches findmax
+  // the same way and returns without waiting (infer_ops_findmax.h:
+  // findmax1d<<<..., ctx->xpu_stream>>> then return ret_ptr). This runs once per
+  // weight conversion, not per token.
   int ret = xdnn::findmax<xdnn_bf16>(ctx, xcast(x), abs_max_ws, len);
   if (ret != 0) {
     return ret;
   }
-  return xdnn::init_te(ctx, xcast(x), abs_max_ws, reinterpret_cast<xbfloat16*>(y_xbf16), scale, len);
+  ret = xdnn::init_te(ctx, xcast(x), abs_max_ws, reinterpret_cast<xbfloat16*>(y_xbf16), scale, len);
+  if (ret != 0) {
+    return ret;
+  }
+  return 0;
 }
 
 int XpuInitTePerToken(xdnn::Context* ctx, const ksana_llm::bfloat16* x, void* y_xbf16, float* scale, int64_t m,
@@ -366,26 +380,31 @@ int XpuFcFusionXbf16(xdnn::Context* ctx, const void* a_xbf16, const float* a_sca
       n <= 0 || k <= 0) {
     return -1;
   }
-  xdnn::ctx_guard guard(ctx);
   const auto* a_ptr = reinterpret_cast<const xbfloat16*>(a_xbf16);
   const auto* b_ptr = reinterpret_cast<const xbfloat16*>(b_xbf16);
   auto* y_ptr = xcast_m(y);
 
-  const xblas::NdScaleTensor<2, const xbfloat16, const float> a{
-      a_ptr, nullptr, {m, k}, {k, 1}, a_scale, {1, k}, {m, 1}, {1, 1}};
-  const xblas::NdScaleTensor<2, const xbfloat16, const float> b{
-      b_ptr, nullptr, {n, k}, {k, 1}, b_scale, {n, k}, {1, 1}, {1, 1}};
+  const xblas::NdScaleTensor<2, const xbfloat16, const float> a{a_ptr,   nullptr, {m, k}, {k, 1},
+                                                                a_scale, {1, k},  {m, 1}, {1, 1}};
+  const xblas::NdScaleTensor<2, const xbfloat16, const float> b{b_ptr,   nullptr, {n, k}, {k, 1},
+                                                                b_scale, {n, k},  {1, 1}, {1, 1}};
   const xblas::FcFusionTensor<const xdnn_bf16> c{y_ptr, nullptr, m, n, n, false};
   xblas::FcFusionTensor<xdnn_bf16> d{y_ptr, nullptr, m, n, n, false};
-  const xblas::FcFusionEpilogueV3<float> epilogue{xdnn::Activation_t::LINEAR, nullptr, nullptr, nullptr};
+  // Same overload as xsglang klx_initte_per_token_gemm_kernel. V3 is a
+  // different fc_fusion entry; N=6144 jittered on it.
+  const xblas::FcFusionEpilogueV2<float> epilogue{xdnn::Activation_t::LINEAR, nullptr, nullptr};
 
   static const bool inter_bf16 = ksana_llm::IsEnvEnabled("XSGL_INTERTYPE_BFP16");
+  xdnn::ctx_guard guard(ctx);
+  int ret;
   if (inter_bf16) {
     const xblas::FcFusionDescV2<xbfloat16, float, xdnn_bf16> desc{false, true, 1.0f, 0.0f, nullptr};
-    return xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue);
+    ret = xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue);
+  } else {
+    const xblas::FcFusionDescV2<xbfloat16, float, float> desc{false, true, 1.0f, 0.0f, nullptr};
+    ret = xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue);
   }
-  const xblas::FcFusionDescV2<xbfloat16, float, float> desc{false, true, 1.0f, 0.0f, nullptr};
-  return xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue);
+  return ret;
 }
 
 // ── Norm ops ──────────────────────────────────────────────────────────────────
@@ -422,6 +441,23 @@ template int XpuRmsLayerNorm<float16, float16, float16>(xdnn::Context*, const fl
                                                         float, const float16*, const float16*, float*);
 template int XpuRmsLayerNorm<bfloat16, bfloat16, bfloat16>(xdnn::Context*, const bfloat16*, bfloat16*, int64_t, int64_t,
                                                            float, const bfloat16*, const bfloat16*, float*);
+
+template <typename TW>
+int XpuRmsNormGatedSigmoid(xdnn::Context* ctx, const bfloat16* x, bfloat16* y, const bfloat16* gate, int64_t m,
+                           int64_t n, float eps, const TW* weight) {
+  KLLM_CHECK_WITH_INFO(ctx != nullptr, "XpuRmsNormGatedSigmoid requires a context");
+  KLLM_CHECK_WITH_INFO(x != nullptr && y != nullptr && gate != nullptr,
+                       "XpuRmsNormGatedSigmoid requires non-null input, output, and gate");
+  KLLM_CHECK_WITH_INFO(m > 0 && n > 0, "XpuRmsNormGatedSigmoid requires positive m and n");
+  KLLM_CHECK_WITH_INFO(weight != nullptr, "XpuRmsNormGatedSigmoid requires a weight");
+  return infer_ops::rms_norm_gated<xdnn_t<bfloat16>, xdnn_t<TW>>(
+      ctx, xcast(x), xcast_m(y), xcast(gate), m, n, eps, xcast(weight), nullptr, n,
+      /*norm_before_gate=*/true, /*is_rms_norm=*/true, /*force_sdnn=*/false, /*is_act_sigmoid=*/true);
+}
+
+// Only the weight dtype the KDA o_norm call site can produce (bf16).
+template int XpuRmsNormGatedSigmoid<bfloat16>(xdnn::Context*, const bfloat16*, bfloat16*, const bfloat16*, int64_t,
+                                              int64_t, float, const bfloat16*);
 
 // Behavior: residual += input; input = rms_norm(residual, weight).
 // Aligned with xSGLang Qwen3-14B trace (7/16):
@@ -717,8 +753,8 @@ template int XpuConcat<int64_t>(xpukernel::Context*, const std::vector<const int
 // Splits a tensor into multiple outputs along axis (inverse of concat).
 
 template <typename T>
-int XpuSplit(xpukernel::Context* ctx, const T* x, const std::vector<T*>& y_list,
-             const std::vector<int64_t>& xshape, const std::vector<int64_t>& split_list, int64_t axis) {
+int XpuSplit(xpukernel::Context* ctx, const T* x, const std::vector<T*>& y_list, const std::vector<int64_t>& xshape,
+             const std::vector<int64_t>& split_list, int64_t axis) {
   std::vector<xdnn_t<T>*> xdnn_list;
   xdnn_list.reserve(y_list.size());
   for (T* p : y_list) {
@@ -727,8 +763,8 @@ int XpuSplit(xpukernel::Context* ctx, const T* x, const std::vector<T*>& y_list,
   return xpukernel::split<xdnn_t<T>>(ctx, xcast(x), xdnn_list, xshape, split_list, axis);
 }
 
-template int XpuSplit<float>(xpukernel::Context*, const float*, const std::vector<float*>&,
-                             const std::vector<int64_t>&, const std::vector<int64_t>&, int64_t);
+template int XpuSplit<float>(xpukernel::Context*, const float*, const std::vector<float*>&, const std::vector<int64_t>&,
+                             const std::vector<int64_t>&, int64_t);
 template int XpuSplit<float16>(xpukernel::Context*, const float16*, const std::vector<float16*>&,
                                const std::vector<int64_t>&, const std::vector<int64_t>&, int64_t);
 template int XpuSplit<bfloat16>(xpukernel::Context*, const bfloat16*, const std::vector<bfloat16*>&,
@@ -843,8 +879,8 @@ template int XpuStableSort<float, int64_t>(xdnn::Context*, const float*, float*,
 template int XpuStableSort<float, int32_t>(xdnn::Context*, const float*, float*, int32_t*, int64_t, int64_t, bool);
 template int XpuStableSort<float16, int64_t>(xdnn::Context*, const float16*, float16*, int64_t*, int64_t, int64_t,
                                              bool);
-template int XpuStableSort<bfloat16, int64_t>(xdnn::Context*, const bfloat16*, bfloat16*, int64_t*, int64_t,
-                                              int64_t, bool);
+template int XpuStableSort<bfloat16, int64_t>(xdnn::Context*, const bfloat16*, bfloat16*, int64_t*, int64_t, int64_t,
+                                              bool);
 
 // ── Unique ────────────────────────────────────────────────────────────────────
 
@@ -911,6 +947,74 @@ template int XpuSoftmax<float>(xpukernel::Context*, const float*, float*, const 
 template int XpuSoftmax<float16>(xpukernel::Context*, const float16*, float16*, const std::vector<int64_t>&, int64_t);
 template int XpuSoftmax<bfloat16>(xpukernel::Context*, const bfloat16*, bfloat16*, const std::vector<int64_t>&,
                                   int64_t);
+
+int XpuCalcLogprobs(xpukernel::Context* ctx, const float* logits, const float* temperatures, int vocab_size, int bs,
+                    int logprobs_num, float* logprobs, int64_t* token_ids) {
+  if (ctx == nullptr || logits == nullptr || logprobs == nullptr || token_ids == nullptr || vocab_size <= 0 ||
+      bs <= 0 || logprobs_num <= 0 || logprobs_num > vocab_size) {
+    return -1;
+  }
+  const int64_t n = vocab_size;
+  const int64_t k = logprobs_num;
+  const size_t row_bytes = static_cast<size_t>(n) * sizeof(float);
+  float* scaled = nullptr;
+  float* logp = nullptr;
+  float* top_val = nullptr;
+  int64_t* top_idx = nullptr;
+  auto release = [&]() {
+    if (scaled != nullptr) xpu_free(scaled);
+    if (logp != nullptr) xpu_free(logp);
+    if (top_val != nullptr) xpu_free(top_val);
+    if (top_idx != nullptr) xpu_free(top_idx);
+  };
+  if (xpu_malloc(reinterpret_cast<void**>(&scaled), row_bytes * bs, XPU_MEM_MAIN) != 0 ||
+      xpu_malloc(reinterpret_cast<void**>(&logp), row_bytes * bs, XPU_MEM_MAIN) != 0 ||
+      xpu_malloc(reinterpret_cast<void**>(&top_val), sizeof(float) * bs * k, XPU_MEM_MAIN) != 0 ||
+      xpu_malloc(reinterpret_cast<void**>(&top_idx), sizeof(int64_t) * bs * k, XPU_MEM_MAIN) != 0) {
+    release();
+    return -1;
+  }
+  int ret = XpuCopy<float>(ctx, logits, scaled, n * bs);
+  if (ret == 0 && temperatures != nullptr) {
+    // The upload of temperatures is async on this context's stream.
+    if (xpu_wait(ctx->xpu_stream) != 0) {
+      release();
+      return -1;
+    }
+    std::vector<float> host_t(bs);
+    if (xpu_memcpy(host_t.data(), temperatures, sizeof(float) * bs, XPU_DEVICE_TO_HOST) != 0) {
+      release();
+      return -1;
+    }
+    for (int row = 0; row < bs; ++row) {
+      // temperature 0 is greedy: log_softmax of the raw logits, same as a zero-temp sample.
+      if (host_t[row] > 0.f) {
+        ret = XpuMulScalar<float>(ctx, scaled + static_cast<int64_t>(row) * n, scaled + static_cast<int64_t>(row) * n,
+                                  1.f / host_t[row], n);
+        if (ret != 0) break;
+      }
+    }
+  }
+  if (ret == 0) {
+    ret = xpukernel::log_softmax<float>(ctx, scaled, logp, {static_cast<int64_t>(bs), n}, /*axis=*/1);
+  }
+  if (ret == 0) {
+    ret = xpukernel::topk<float, int64_t>(ctx, logp, top_val, top_idx, {static_cast<int64_t>(bs), n}, k,
+                                          /*dim=*/1, /*largest=*/true, /*sorted=*/true);
+  }
+  if (ret == 0) {
+    if (xpu_wait(ctx->xpu_stream) != 0) {
+      release();
+      return -1;
+    }
+    if (xpu_memcpy(logprobs, top_val, sizeof(float) * bs * k, XPU_DEVICE_TO_HOST) != 0 ||
+        xpu_memcpy(token_ids, top_idx, sizeof(int64_t) * bs * k, XPU_DEVICE_TO_HOST) != 0) {
+      ret = -1;
+    }
+  }
+  release();
+  return ret;
+}
 
 // ── Scatter ────────────────────────────────────────────────────────────────────
 

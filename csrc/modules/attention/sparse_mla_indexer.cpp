@@ -280,6 +280,8 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
     fparams.chunk_max_compressed_kv_lens_host = &shared_indexer->chunk_max_compressed_kv_lens_host;
     fparams.batch_size = static_cast<int>(attn_ctx.forward_shape.shape[7]);
     fparams.total_prefix_tokens = static_cast<int>(attn_ctx.forward_shape.shape[11]);
+    // Keep request boundaries separate from indexer compute chunks, which can
+    // merge several requests or split one long request.
     // GLM-5.3-Flash index kpool branch
     if (index_kpool_ > 1) {
       fparams.gate_score = &gate_score;
@@ -294,6 +296,18 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       fparams.kpool_assemble_plan = &flash_kpool->assemble_plan;
       fparams.kpool_tail_scatter_plan = &flash_kpool->tail_scatter_plan;
       fparams.kpool_seq_lens = &flash_kpool->kpool_seq_lens_tensor;
+      fparams.kpool_seq_lens_host = &flash_kpool->kpool_seq_lens_host;
+      fparams.kpool_visible_lengths = &flash_kpool->kpool_visible_lengths_tensor;
+      fparams.kpool_visible_row_data = &flash_kpool->kpool_visible_row_data_tensor;
+      fparams.dense_local_lengths = &flash_kpool->kpool_local_lengths_tensor;
+      fparams.kpool_tail_lengths = &flash_kpool->kpool_tail_lengths_tensor;
+      fparams.kpool_query_starts_host = &flash_kpool->kpool_query_starts_host;
+      fparams.kpool_query_starts = &flash_kpool->kpool_query_starts_tensor;
+      fparams.kpool_pages = &flash_kpool->kpool_pages_tensor;
+      fparams.kpool_qlod_host = &flash_kpool->kpool_qlod_host;
+      fparams.kpool_kvlod_host = &flash_kpool->kpool_kvlod_host;
+      fparams.kpool_qlod = &flash_kpool->kpool_qlod_tensor;
+      fparams.kpool_kvlod = &flash_kpool->kpool_kvlod_tensor;
     }
     // DSV-4.1-Flash hierarchical branch
     if (hierarchical_mode_ != 0) {
@@ -358,10 +372,27 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
         pparams.layer_kpool_state_ptr = &shared_kpool->layer_kpool_state_ptr_tensor;
         pparams.kpool_state_buffer = &shared_kpool->dsa_kpool_state_buffer;
         pparams.kpool_seq_lens = &paged_kpool->kpool_seq_lens_tensor;
+        pparams.kpool_seq_lens_host =
+            paged_kpool->kpool_seq_lens_host.empty() ? nullptr : paged_kpool->kpool_seq_lens_host.data();
+        pparams.kpool_seq_lens_host_count = paged_kpool->kpool_seq_lens_host.size();
+        pparams.block_table_host = model_input->page_metas[i]->block_table_host.empty()
+                                       ? nullptr
+                                       : model_input->page_metas[i]->block_table_host.data();
+        pparams.block_table_host_count = model_input->page_metas[i]->block_table_host.size();
         if (model_input->page_metas[i]->q_seq_len == 1) {
+          pparams.kpool_state_indices_host = paged_kpool->kpool_state_indices_host.empty()
+                                                 ? nullptr
+                                                 : paged_kpool->kpool_state_indices_host.data();
+          pparams.kpool_state_indices_host_count = paged_kpool->kpool_state_indices_host.size();
           pparams.kpool_state_indices = &paged_kpool->kpool_state_indices_tensor;
         } else {
           pparams.kpool_write_plan = &paged_kpool->write_plan;
+          pparams.kpool_write_req_host = paged_kpool->kpool_write_req_host.data();
+          pparams.kpool_write_req_host_count = paged_kpool->kpool_write_req_host.size();
+          pparams.kpool_write_start_host = paged_kpool->kpool_write_start_host.data();
+          pparams.kpool_write_start_host_count = paged_kpool->kpool_write_start_host.size();
+          pparams.kpool_write_loc_host = paged_kpool->kpool_write_loc_host.data();
+          pparams.kpool_write_loc_host_count = paged_kpool->kpool_write_loc_host.size();
         }
       }
       // DSV-4.1-Flash hierarchical branch
@@ -375,7 +406,12 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
         pparams.cu_seq_len_blocks = &page_indexer->cu_seq_len_blocks_tensor;
       }
       STATUS_CHECK_RETURN(typed->Forward(pparams, &current_output_tensors[0]));
-      page_dsa.paged_schedule_meta.shape[2] = 1;
+      // shape[2] is the CUDA DSA "meta initialized" flag. PrepareFlashMla only
+      // fills this tensor on CUDA, so on Kunlun it is a default Tensor with an
+      // empty shape. Writing shape[2] there segfaults the first decode step.
+      if (page_dsa.paged_schedule_meta.shape.size() > 2) {
+        page_dsa.paged_schedule_meta.shape[2] = 1;
+      }
 
       skip_tokens += current_tokens;
     }

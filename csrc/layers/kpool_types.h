@@ -7,6 +7,16 @@
 
 namespace ksana_llm {
 
+// Page size of the identity page table handed to the kpool expand kernel.
+constexpr int kKpoolPageSize = 64;
+
+// xsglang packs one pooled row per token position, so physical block blk starts
+// block_token_num rows later (its BLOCK_SIZE_K page stride). Each row is a
+// 128-wide bf16 index row.
+inline int32_t KpoolWriteLoc(int32_t physical_block, int pool_in_block, int32_t block_token_num) {
+  return physical_block * block_token_num + pool_in_block;
+}
+
 // Device columns of the per-pool assemble plan. All columns have shape [n_pools].
 struct KpoolAssemblePlan {
   Tensor req;

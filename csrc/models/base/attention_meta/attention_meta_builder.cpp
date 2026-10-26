@@ -129,6 +129,7 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
                               const AttentionBuilderConfig& config, int layer_kv_cache_ptr_layer_factor,
                               int layer_kv_cache_ptr_kv_factor) {
   PROFILE_EVENT_SCOPE(PrepareKVCacheBlockTable, "PrepareKVCacheBlockTable", config.rank);
+  meta.block_table_host.clear();
   if (!config.enable_blocked_multi_token_forwarding_kv && !config.use_flashinfer_for_decode) {
     return;
   }
@@ -193,6 +194,7 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
     }
   }
   KLLM_LOG_DEBUG << "block_table_host " << block_table_host;
+  meta.block_table_host = block_table_host;
   meta.block_table =
       shared_meta.block_table.GetView({reqs.size(), max_num_blocks_per_query}, shared_meta.block_table.shape[0]);
   shared_meta.block_table.shape[0] += meta.block_table.GetElementNumber();

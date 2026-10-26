@@ -45,10 +45,22 @@ struct KdaPrefillInputs {
   const Tensor* chunk_indices{nullptr};
   const Tensor* chunk_offsets{nullptr};
   const Tensor* has_initial_state{nullptr};
+  // Host copies already built for this step. When set, the Kunlun layer does not
+  // drain the device to read them back.
+  const int32_t* cu_host{nullptr};
+  size_t cu_host_count{0};
+  const int32_t* state_indices_host{nullptr};
+  size_t state_indices_host_count{0};
+  const uint8_t* has_initial_state_host{nullptr};
+  size_t has_initial_state_host_count{0};
 };
 
 struct KdaDecodeInputs {
   KdaAttentionInputs common;
+  // Host copy already built for this step. When set, the Kunlun layer does not
+  // drain the device to read the same integers back.
+  const int32_t* state_indices_host{nullptr};
+  size_t state_indices_host_count{0};
 };
 
 struct KdaVerifyInputs {
@@ -70,6 +82,19 @@ struct KdaAttentionLayerParameters : public BaseLayerParameters {
   float norm_eps{1e-5f};
 };
 
+// The per-step host metadata a KDA step needs. These fields used to travel as six
+// separate parameters through ForwardPacked, which is why anything split out of
+// that function would have inherited a wide parameter list; grouping them keeps
+// the helpers small. The pointers stay owned by the caller.
+struct KdaHostMeta {
+  const int32_t* cu_host{nullptr};
+  size_t cu_host_n{0};
+  const int32_t* slots_host{nullptr};
+  size_t slots_host_n{0};
+  const uint8_t* initial_host{nullptr};
+  size_t initial_host_n{0};
+};
+
 class KdaAttentionLayer : public BaseLayer {
  public:
   Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -82,10 +107,27 @@ class KdaAttentionLayer : public BaseLayer {
   Status ForwardVerify(const KdaVerifyInputs& inputs, Tensor* output, const LayerExecContext& exec_ctx = {});
 
  private:
+  Status ForwardPacked(const KdaAttentionInputs& inputs, bool decode, Tensor* output,
+                       const LayerExecContext& exec_ctx, const KdaHostMeta& host_meta = {});
+
   uint32_t num_heads_{0};
   uint32_t head_dim_{0};
   size_t max_step_token_num_{0};
   size_t max_batch_size_{0};
+  // Immutable host staging for the decode path. The values never change, so the
+  // source of the async uploads below outlives every queued copy; the prefill
+  // path uploads the caller's arrays instead (synchronously for the widened
+  // initial-state mask, which is per chunk and off the decode hot path).
+  std::vector<int32_t> decode_cu_host_;
+  std::vector<int32_t> decode_initial_i32_;
+  std::vector<int32_t> prefill_initial_i32_;
+  // Conv weight already cast to bf16. xsglang caches the same object
+  // (kda_backend.py::_cached_weight_cast): the weight never changes after load,
+  // so re-casting it on every forward was a fresh allocation plus the cast for
+  // nothing. The cached source pointer invalidates the entry if the weight is
+  // reloaded.
+  void* conv_weight_bf16_{nullptr};
+  const void* conv_weight_src_{nullptr};
   std::optional<float> gate_lower_bound_{std::nullopt};
   float norm_eps_{1e-5f};
 };

@@ -4,6 +4,8 @@
 
 #include "modules/attention/multihead_latent_attention.h"
 
+#include "device/device_types.h"
+#include "device/device_utils.h"
 #include "modules/basic/layernorm.h"
 #include "profiler/profile_event.h"
 #include "utils/indexer_skip_config.h"
@@ -361,6 +363,22 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
 #endif
 
     if (sparse_mla_indexer_) {
+#ifdef ENABLE_KUNLUN
+      // Kunlun fused q/kv keeps qa in reduce_buffer. The indexer also needs that
+      // buffer as workspace (quant scratch is larger than q_nope_rope) and used
+      // to overwrite qa before q_b. Copy qa aside first; short prefills still
+      // matched at pos 122, long ones did not.
+      // The copy runs on the compute stream, so it is ordered before the indexer
+      // kernels that reuse the buffer and q_b still reads the saved qa. A
+      // synchronous D2D here drained the stream once per MLA forward.
+      Tensor qa_saved = hidden_buffer_tensors_1[0];
+      qa_saved.shape = {dp_total_tokens, q_lora_rank_};
+      qa_saved.dtype = q_b_input.dtype;
+      const size_t qa_bytes = static_cast<size_t>(dp_total_tokens) * q_lora_rank_ * GetTypeSize(q_b_input.dtype);
+      MemcpyAsync(qa_saved.GetPtr<void>(), q_b_input.GetPtr<void>(), qa_bytes, MEMCPY_DEVICE_TO_DEVICE,
+                  forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+      q_b_input = qa_saved;
+#endif
       STATUS_CHECK_RETURN(sparse_mla_indexer_->Forward(dp_hidden_input, q_b_input,
                                                        /*workspace*/ reduce_buffer_tensors[0], context_use_dsa,
                                                        indices_tensor, forwarding_context));

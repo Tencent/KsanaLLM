@@ -4,15 +4,30 @@
 
 #include "layers/kunlun_moe_layer.h"
 
+#include <infer_ops.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <string>
 #include <type_traits>
+#include <vector>
 
 #include "device/kunlun/kunlun_device_context_impl.h"
+#include "kernels/kunlun/basic_kernel_wrapper.h"
 #include "kernels/kunlun/moe_kernel_wrapper.h"
 #include "kernels/kunlun/quant_gemm_wrapper.h"
+#include "layers/kunlun/host_fp_helpers.h"
 #include "utils/logger.h"
+#include "utils/memory_utils.h"
 #include "utils/utils.h"
 
 namespace ksana_llm {
+namespace {
+
+using kunlun_host::MakeSwigluLimits;
+
+}  // namespace
 
 // MoE expert FCs go through the current MoeDescV5 + MoeEpilogueV2 entry (XpuMoeFcFusionV5 /
 // XpuMoeFcFusionInt8), and for non-gated GELU experts the activation is folded into the FC1 epilogue, so
@@ -101,17 +116,14 @@ Status KunlunMoeLayer::Init(const std::vector<std::any>& parameters, const Runti
       context_->global->GetExpertParallelExpertNodeRank() * runtime_config.parallel_basic_config.expert_parallel_size +
       rank_;
   expert_num_total_ = expert_num_per_node_ * ep_size_;
-  // TODO(zhongzhicao): 引入 w4a8 模型 ep=1 的专用实现 (non-EP W4A8 pre-sorted + quant kernel)
-  KLLM_CHECK_WITH_INFO(!is_w4a8_quantized_ || ep_size_ != 1,
-                       "Kunlun W4A8 quantized MoE only supports ep_size>1; ep_size=1 quant kernel is not adapted");
 
   KLLM_LOG_INFO << fmt::format(
       "KunlunMoeLayer::Init layer={} int_weight_dtype_raw={} is_w4a8={} "
       "experts={} topk={} hidden={} inter={} max_tokens={} scoring={} use_bias={} "
-      "ep_size={} ep_rank={} num_expert_group={} topk_group={}",
+      "ep_size={} ep_rank={} num_expert_group={} topk_group={} swiglu_limit={}",
       layer_idx_, GetTypeString(int_weight_dtype), is_w4a8_quantized_, expert_num_per_node_, expert_topk_,
       expert_hidden_size_, expert_inter_size_, max_token_num_, scoring_func_, use_e_score_correction_bias_, ep_size_,
-      ep_rank_, num_expert_group_, topk_group_);
+      ep_rank_, num_expert_group_, topk_group_, params_.swiglu_limit);
 
   if (scoring_func_ == "sigmoid" && use_e_score_correction_bias_) {
     KLLM_LOG_WARNING << fmt::format(
@@ -288,6 +300,14 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   // Expert FC1 output width: gated SwiGLU emits a fused gate|up projection (2*I), non-gated GELU emits
   // a single up-projection (I). Computed once here and reused by both the ep==1 and ep>1 FC1 calls.
   const int64_t fc1_out_dim = is_gated ? 2 * I : I;
+  // xpuctx (xpukernel context) is used by the gated SwiGLU swiglu_limit clamp below (XpuClamp). The
+  // non-gated GELU no longer needs it (its activation is folded into the FC1 epilogue), but the clamp
+  // still runs on the xpukernel context rather than the xdnn context used by the FC/SwiGLU wrappers;
+  // both are process-level singletons bound to the same primary compute stream, so their ops stay
+  // ordered. GetXpuKernelContext is cheap, so fetch it unconditionally for readability.
+  namespace xpukernel = xpytorch::xpu::api;
+  xpukernel::Context* xpuctx = static_cast<xpukernel::Context*>(
+      context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
 
   // Workspace layout (carve out from workspace_buffer_)
   char* ws_base = workspace_buffer_->GetPtr<char>();
@@ -451,12 +471,28 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
         return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: W4A8 workspace alloc failed");
       }
 
-      // Step 2+3a: EP fused pre-sort + INT8 quantization
-      ret =
-          XpuMoeEpPreSortedQuant2d<T, int>(ctx, hidden_states, topk_indices, block_stat, sorted_hidden_int8, moe_index,
-                                           expert_m, lod, act_scale_1, m, H, E_total, K, ncluster, ep_size_, ep_rank_);
-      if (ret != 0)
-        return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: W4A8 EpPreSortedQuant2d failed (ret={})", ret));
+      if (ep_size_ == 1) {
+        // Single card follows klx_fused_moe: sort the bf16 tokens, then quant2d.
+        // moe_ep_pre_sorted_quant2d is the multi-card kernel and rejects ep_size == 1.
+        ret = XpuMoeFfnPreSorted<T, int>(ctx, hidden_states, topk_indices, block_stat, sorted_hidden, moe_index,
+                                         expert_m, lod, m, H, E, K, ncluster);
+        if (ret != 0) {
+          return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: W4A8 FfnPreSorted failed (ret={})", ret));
+        }
+        ret = XpuPerTokenQuantInt8<T>(ctx, sorted_hidden, sorted_hidden_int8, act_scale_1, m * K, H);
+        if (ret != 0) {
+          return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: W4A8 quant2d failed (ret={})", ret));
+        }
+      } else {
+        // Step 2+3a: EP fused pre-sort + INT8 quantization
+        ret = XpuMoeEpPreSortedQuant2d<T, int>(ctx, hidden_states, topk_indices, block_stat, sorted_hidden_int8,
+                                               moe_index, expert_m, lod, act_scale_1, m, H, E_total, K, ncluster,
+                                               ep_size_, ep_rank_);
+        if (ret != 0) {
+          return Status(RET_RUNTIME_FAILED,
+                        fmt::format("KunlunMoeLayer: W4A8 EpPreSortedQuant2d failed (ret={})", ret));
+        }
+      }
 
       // MoeDesc tokens/topk: EP mode flattens topk dimension (matches klx_ep_moe.cc)
       // ep_size==1: tokens=m, topk=K (matches klx_fused_moe.cc)
@@ -469,8 +505,18 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
                                        fc_topk, m * K, 2 * I, H, E, moe_index, lod);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: W4A8 FC1 failed (ret={})", ret));
 
-      // Step 4+5a: Fused SwiGLU + INT8 quantization
-      ret = XpuSiluAndMulQuantUnt<T>(ctx, fc1_out, act_int8, act_scale_2, m * K, 2 * I, m * K, lod + E);
+      // Step 4+5a: SwiGLU + INT8 quant.
+      // The linked infer_ops entry supports xsglang's limit_mode=1:
+      // silu(min(gate, limit)) * clamp(up, -limit, limit), no product clamp.
+      if (params_.swiglu_limit > 0.f && std::is_same_v<T, bfloat16>) {
+        ret = infer_ops::silu_and_mul_quant_unt<::bfloat16>(
+            ctx, reinterpret_cast<const ::bfloat16*>(fc1_out), act_int8, act_scale_2, m * K, 2 * I,
+            /*scale_m=*/1, /*scale_n=*/I, /*turn=*/true, m * K, /*num_groups=*/1, lod + E,
+            /*force_sdnn=*/true, params_.swiglu_limit, /*limit_mode=*/1, /*alpha=*/1.f, /*beta=*/0.f);
+      } else {
+        ret = XpuSiluAndMulQuantUnt<T>(ctx, fc1_out, act_int8, act_scale_2, m * K, 2 * I, m * K, lod + E,
+                                       params_.swiglu_limit > 0.f ? params_.swiglu_limit : 0.f);
+      }
       if (ret != 0)
         return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: W4A8 SiluAndMulQuantUnt failed (ret={})", ret));
 
@@ -479,10 +525,12 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
                                        H, I, E, moe_index, lod);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: W4A8 FC2 failed (ret={})", ret));
 
-      // Step 6: EP post-fusion (weighted reduce)
-      // TODO(zhongzhicao): xsglang TopK直接输出bf16 score，post_fusion用<bf16,int,float,bf16>实例化；
-      // 当前KsanaLLM TopK输出float score，用<bf16,int,float,float>实例化。功能正确，可优化对齐。
-      ret = XpuMoeEpFfnPostFusion<T, int>(ctx, fc2_out, moe_index, topk_scores, output, m, H, K);
+      // Step 6: weighted reduce. ep_size == 1 uses the same post-fusion as klx_fused_moe.
+      if (ep_size_ == 1) {
+        ret = XpuMoeFfnPostFusionF32Score<T, int>(ctx, fc2_out, moe_index, topk_scores, output, m, H, K);
+      } else {
+        ret = XpuMoeEpFfnPostFusion<T, int>(ctx, fc2_out, moe_index, topk_scores, output, m, H, K);
+      }
       if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: W4A8 PostFusion failed");
     }  // end if constexpr (!float)
   } else {
@@ -519,6 +567,14 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
       // Step 4: activation. Only reachable for gated SwiGLU: fuse_gelu is exactly the non-gated case, and
       // a non-gated expert's GELU was folded into the FC1 epilogue above.
       if (!fuse_gelu) {
+        if (params_.swiglu_limit > 0.f) {
+          T lim{};
+          T nlim{};
+          if (MakeSwigluLimits<T>(params_.swiglu_limit, &lim, &nlim)) {
+            ret = XpuClamp<T>(xpuctx, fc1_out, fc1_out, m * K * 2 * I, nlim, lim);
+            if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: BF16 swiglu_limit clamp failed");
+          }
+        }
         // Gated SwiGLU: fc1_out [m*K, 2*I] → act_out [m*K, I]
         ret = XpuSwiglu<T>(ctx, fc1_out, act_out, m * K, I);
         if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: SwiGLU failed");
@@ -562,6 +618,14 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
 
       // Step 4: activation. Only reachable for gated SwiGLU (see the ep==1 path).
       if (!fuse_gelu) {
+        if (params_.swiglu_limit > 0.f) {
+          T lim{};
+          T nlim{};
+          if (MakeSwigluLimits<T>(params_.swiglu_limit, &lim, &nlim)) {
+            ret = XpuClamp<T>(xpuctx, fc1_out, fc1_out, m * K * 2 * I, nlim, lim);
+            if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: BF16 swiglu_limit clamp failed");
+          }
+        }
         ret = XpuSwiglu<T>(ctx, fc1_out, act_out, m * K, I);
         if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: SwiGLU failed");
       }

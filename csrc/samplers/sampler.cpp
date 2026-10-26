@@ -507,7 +507,7 @@ Status Sampler::SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_r
     int universal_logprobs_num = logprobs_num > kMinLogprobsNum ? logprobs_num : kMinLogprobsNum;
     std::vector<float> logprobs(universal_logprobs_num);
     std::vector<int64_t> token_ids(universal_logprobs_num);
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
     auto& offset = sampling_req.logits_offset;
     auto& vocab_size = sampling_device_parameter.vocab_size_padded;
     float* device_temperatures_ptr = sampling_device_parameter.device_temperatures == nullptr
@@ -517,16 +517,31 @@ Status Sampler::SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_r
     // logprobs_num>0 且有共享前缀，共享位置的 logprobs 需另行 gather（当前 bench 未用，logprobs_num==0
     // 已在上方提前 continue）。这里用 own_logits_row_num 避免越界读到相邻请求的行。
     for (size_t sampling_index = 0; sampling_index < sampling_req.own_logits_row_num; sampling_index++) {
+#  ifdef ENABLE_CUDA
       CalcLogprobs(device_logits + (offset + sampling_index) * vocab_size, device_temperatures_ptr, vocab_size, 1,
                    universal_logprobs_num, logprobs.data(), token_ids.data());
-#endif
+#  else
+      auto* xpuctx =
+          static_cast<xpytorch::xpu::api::Context*>(GetXpuKernelCtxPtr(context_->device.get(), stream));
+      const int logprob_ret =
+          XpuCalcLogprobs(xpuctx, device_logits + (offset + sampling_index) * vocab_size, device_temperatures_ptr,
+                          vocab_size, 1, universal_logprobs_num, logprobs.data(), token_ids.data());
+      if (logprob_ret != 0) {
+        return Status(RET_RUNTIME_FAILED, fmt::format("XpuCalcLogprobs failed ret={}", logprob_ret));
+      }
+#  endif
       std::vector<std::pair<int, float>> logprobs_output;
       for (int logprobs_index = 0; logprobs_index < universal_logprobs_num; logprobs_index++) {
         logprobs_output.push_back({token_ids[logprobs_index], logprobs[logprobs_index]});
       }
       sampling_req.logprobs->emplace_back(logprobs_output);
-#ifdef ENABLE_CUDA
     }
+#else
+    std::vector<std::pair<int, float>> logprobs_output;
+    for (int logprobs_index = 0; logprobs_index < universal_logprobs_num; logprobs_index++) {
+      logprobs_output.push_back({token_ids[logprobs_index], logprobs[logprobs_index]});
+    }
+    sampling_req.logprobs->emplace_back(logprobs_output);
 #endif
   }
   return Status();

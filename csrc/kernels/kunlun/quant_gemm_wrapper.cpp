@@ -5,6 +5,7 @@
 #include "kernels/kunlun/quant_gemm_wrapper.h"
 
 #include <infer_ops.h>
+#include <xpu/runtime.h>
 #include <xblas_legacy_api.h>
 #include <xpu/refactor/util/int4.h>          // ::int4_t (global struct for INT4 packed type)
 #include <xpu/refactor/util/int4_wo_int8.h>  // ::int4_wo_int8 (global struct for W4A8 GEMM type marker)
@@ -73,12 +74,23 @@ int XpuInt8ScaledMM(xdnn::Context* ctx, const T* x, const int8_t* w, const float
   if (kIntertypeBfp16) {
     // Intermediate result in bf16/fp16 (same as output dtype)
     xblas::FcFusionDesc<int8_t, float, XT> desc{1.0f, 0.0f, nullptr};
-    return xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue);
+    ret = xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue);
   } else {
     // Intermediate result in fp32 (higher precision)
     xblas::FcFusionDesc<int8_t, float, float> desc{1.0f, 0.0f, nullptr};
-    return xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue);
+    ret = xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue);
   }
+  // Wait before ctx_guard restores the quant workspace, same as the fc paths that
+  // allocate from it. Without this the next allocation can reuse the workspace while
+  // these kernels still read it, which shows up as run-to-run logprob drift rather than
+  // as a fixed wrong value.
+  if (ret != 0) {
+    return ret;
+  }
+  if (xpu_wait(ctx->xpu_stream) != 0) {
+    return -1;
+  }
+  return 0;
 }
 
 template int XpuInt8ScaledMM<bfloat16>(xdnn::Context*, const bfloat16*, const int8_t*, const float*, bfloat16*, int64_t,

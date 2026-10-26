@@ -7,6 +7,7 @@
 #include <fmt/core.h>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
+#include "layers/kpool_types.h"
 #include "configure/environment.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
@@ -36,6 +37,20 @@ void Glm5NextSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int 
 
   // Shared tensor for kpool slicing.
   kpool.kpool_seq_lens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  kpool.kpool_visible_lengths_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  // KpoolVisibleRowDataElements(max_token_num): lengths, {0, rows}, pool counts and
+  // tail remainders packed for one upload.
+  kpool.kpool_visible_row_data_tensor =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num * 3 + 2});
+  kpool.kpool_tail_lengths_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  kpool.kpool_local_lengths_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  kpool.kpool_query_starts_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1});
+  kpool.kpool_qlod_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2 * max_batch_size});
+  kpool.kpool_kvlod_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2 * max_batch_size});
+  kpool.kpool_pages_tensor =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+             {max_batch_size * DivRoundUp(static_cast<size_t>(runtime_config.max_seq_len),
+                                          static_cast<size_t>(kKpoolPageSize))});
   kpool.kpool_state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
   kpool.write_plan.req = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
   kpool.write_plan.write_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});

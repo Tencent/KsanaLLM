@@ -678,8 +678,9 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
       KLLM_LOG_INFO << "Automatically activate Flash MLA for MLA models, setting block_token_num to 64 for flash_mla";
     }
   }
-  // linear-attn：默认 FA 块大小为 64，快照随最终 FA 块边界发布。若 blocked multi-token
-  // forwarding 生效，FA2 paged 路径要求 %256==0，在开关定稿后校正（见下方 Raise block_token_num）。
+  // linear-attn：默认 FA 块大小为 64，快照随最终 FA 块边界发布。纯 GDN 且 blocked
+  // multi-token forwarding 生效时，FA2 paged 要求 %256==0，在开关定稿后校正。MLA
+  // （GLM-5.3-Flash）不抬：flash_mla 与 KDA chunk 都按 64。
   if (model_config.use_linear_attn) {
     block_manager_config_.device_allocator_config.block_token_num = 64;
     KLLM_LOG_INFO << "Automatically set block_token_num to 64 for linear-attn (FA block = state snapshot block)";
@@ -828,10 +829,11 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
                   << ", eagle3_step_num=" << batch_scheduler_config_.eagle3_step_num << ").";
   }
 
-  // linear-attn + blocked multi-token forwarding：FA2 paged 路径要求 block_token_num %256==0。
-  // 该开关可能被上面的 MLA / MTP 分支自动置位，故只在此（定稿后）校正一次，并同步各派生副本。
+  // 纯 linear-attn（无 MLA）走 FA2 paged，块必须 %256==0。GLM 同时有 MLA：上面会把
+  // enable_blocked_multi_token_forwarding_kv 强制置真，若这里跟着抬到 256，多 token 精度会坏。
   constexpr size_t kFa2PagedBlockTokenAlignment = 256;
-  if (model_config.use_linear_attn && runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv &&
+  if (model_config.use_linear_attn && model_config.mla == nullptr &&
+      runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv &&
       block_manager_config_.device_allocator_config.block_token_num % kFa2PagedBlockTokenAlignment != 0) {
     block_manager_config_.device_allocator_config.block_token_num = kFa2PagedBlockTokenAlignment;
     block_manager_config_.host_allocator_config.block_token_num = kFa2PagedBlockTokenAlignment;
@@ -1046,13 +1048,25 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
 void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModelConfig &model_config) {
   // Update dtype of kv cache
   auto &kv_cache_dtype_str = runtime_config_.attn_backend_config.kv_cache_dtype_str;
+#ifdef ENABLE_KUNLUN
+  const std::string requested_kv_cache_dtype = kv_cache_dtype_str;
+  bool kunlun_sparse_kv_fallback = false;
+#endif
   if (model_config.dsa != nullptr) {
+#ifdef ENABLE_KUNLUN
+    // Sparse MLA stores and reads a 16-bit latent without fp8 conversion.
+    // Both fp8 layouts under-allocate that latent; explicit fp8_e4m3 is not
+    // an exception. Keep the existing auto -> weight dtype resolution.
+    kunlun_sparse_kv_fallback = kv_cache_dtype_str != "auto";
+    kv_cache_dtype_str = "auto";
+#else
     // If fp8_e4m3 is not specified,
     // DSA/DSV4 prefers the custom fp8 format (Better precision,
     // but larger block size, and computation uses BF16)
     if (kv_cache_dtype_str != "fp8_e4m3") {
       kv_cache_dtype_str = "fp8_ds_mla";
     }
+#endif
   } else {
     // The downgrade below exists because the native FlashAttention blocked-multi-token path throws
     // on an fp8 KV cache. hpc-ops attention has fp8_e4m3 prefill and decode kernels, so it must be
@@ -1096,6 +1110,15 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
   } else {  // kv_cache_dtype_str == "auto"
     kv_cache_dtype = model_config.weight_data_type;
   }
+
+#ifdef ENABLE_KUNLUN
+  if (kunlun_sparse_kv_fallback) {
+    KLLM_LOG_WARNING << fmt::format(
+        "[Kunlun] kv_cache.dtype fallback: {} -> {} -> {}; sparse MLA stores and reads a 16-bit latent "
+        "without fp8 conversion, so an fp8 page layout would under-allocate the latent.",
+        requested_kv_cache_dtype, kv_cache_dtype_str, GetTypeString(kv_cache_dtype));
+  }
+#endif
 
   // Update state_dtype of compressor
   if (model_config.dsv4_attn != nullptr) {

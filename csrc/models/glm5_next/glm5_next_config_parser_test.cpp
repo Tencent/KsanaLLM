@@ -4,6 +4,7 @@
 
 #include "models/glm5_next/glm5_next_config_parser.h"
 
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -108,7 +109,7 @@ TEST_F(Glm5NextConfigParserTest, ParseModelConfigBasic) {
   EXPECT_EQ(cfg->num_nextn_predict_layers, 1u);
   EXPECT_EQ(cfg->vocab_size, 128u);
   EXPECT_FLOAT_EQ(cfg->layernorm_eps, 1e-5f);
-  EXPECT_EQ(cfg->activation_function, "silu");
+  EXPECT_EQ(cfg->activation_function, "swiglu");
   EXPECT_FLOAT_EQ(cfg->swiglu_limit, 7.0f);
   EXPECT_EQ(cfg->start_id, 1u);
   EXPECT_EQ(cfg->end_ids, std::vector<uint32_t>{2u});
@@ -201,6 +202,86 @@ TEST_F(Glm5NextConfigParserTest, ParseModelConfigTensorParaMustDivideExpertPara)
 
 // Unlike Kimi-Linear (BF16-only), the GLM parser accepts quantized checkpoints;
 // quantization_config stays at the top level even for multimodal models.
+TEST_F(Glm5NextConfigParserTest, W4A8Int4ClassifiesExpertsInt8AndBf16) {
+  nlohmann::json config = MakeBaseJson();
+  config["quantization_config"] = {
+      {"quant_method", "w4a8"},
+      {"modules_to_not_convert",
+       {"mlp.down_proj", "mlp.shared_experts.down_proj", "self_attn.q_a_proj", "self_attn.o_proj"}},
+      {"ignore", {"model.layers.0.self_attn.o_proj", "model.embed_tokens", "lm_head"}}};
+
+  auto cfg = ParseConfig(config);
+  ASSERT_NE(cfg, nullptr);
+  ASSERT_NE(cfg->quant, nullptr);
+  EXPECT_EQ(cfg->quant_config.method, QUANT_W4A8_KLX);
+  EXPECT_EQ(cfg->quant_config.bits, 4u);
+  EXPECT_EQ(cfg->quant_config.group_size, 0u);
+  EXPECT_FALSE(cfg->quant_config.input_scale);
+  EXPECT_FALSE(cfg->quant_config.desc_act);
+  EXPECT_TRUE(cfg->quant_config.enable_moe_int4);
+  EXPECT_EQ(cfg->quant_config.expert_dtype, "w4a8_int4");
+  EXPECT_EQ(cfg->quant_config.pattern_layers.size(), 4u);
+  EXPECT_EQ(cfg->quant_config.ignored_layers.size(), 3u);
+
+  const QuantConfig& quant = cfg->quant_config;
+  // KDA o_proj is listed in ignore, so it stays BF16 even though o_proj is also an INT8 pattern.
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.layers.0.self_attn.o_proj.weight", quant),
+            Glm5NextW4A8Kind::kBf16);
+  // DSA q_a_proj is unpacked INT8. The scale tensor follows the weight.
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.layers.11.self_attn.q_a_proj.weight", quant),
+            Glm5NextW4A8Kind::kInt8PerChannel);
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.layers.11.self_attn.q_a_proj.weight_scale", quant),
+            Glm5NextW4A8Kind::kInt8PerChannel);
+  // Dense MLP and shared experts are unpacked INT8. Routed experts are packed INT4.
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.layers.0.mlp.down_proj.weight", quant),
+            Glm5NextW4A8Kind::kInt8PerChannel);
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.layers.10.mlp.shared_experts.down_proj.weight", quant),
+            Glm5NextW4A8Kind::kInt8PerChannel);
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.layers.10.mlp.experts.0.down_proj.weight", quant),
+            Glm5NextW4A8Kind::kInt4Packed);
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.layers.10.mlp.experts.0.down_proj.weight_scale", quant),
+            Glm5NextW4A8Kind::kInt4Packed);
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.embed_tokens.weight", quant), Glm5NextW4A8Kind::kBf16);
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("lm_head.weight", quant), Glm5NextW4A8Kind::kBf16);
+}
+
+// The on-box GLM-5.3-Flash w4a8 export. Skipped when the checkpoint is absent.
+TEST_F(Glm5NextConfigParserTest, RealW4A8CheckpointConfig) {
+  const std::string config_path = "/data1/lavili/market_08bcb98384649cbe/20260918165512/config.json";
+  std::ifstream input(config_path);
+  if (!input) {
+    GTEST_SKIP() << "GLM-5.3-Flash w4a8 config not found at " << config_path;
+  }
+  nlohmann::json config = nlohmann::json::parse(input);
+  auto cfg = ParseConfig(config);
+  ASSERT_NE(cfg, nullptr);
+  ASSERT_NE(cfg->quant, nullptr);
+  EXPECT_EQ(cfg->type, "glm5_next");
+  EXPECT_EQ(cfg->num_layer, 45u);
+  EXPECT_EQ(cfg->quant_config.method, QUANT_W4A8_KLX);
+  EXPECT_EQ(cfg->quant_config.expert_dtype, "w4a8_int4");
+  EXPECT_EQ(cfg->quant_config.pattern_layers.size(), 10u);
+  EXPECT_GT(cfg->quant_config.ignored_layers.size(), 1000u);
+
+  const QuantConfig& quant = cfg->quant_config;
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.layers.0.self_attn.o_proj.weight", quant),
+            Glm5NextW4A8Kind::kBf16);
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.layers.11.self_attn.q_a_proj.weight", quant),
+            Glm5NextW4A8Kind::kInt8PerChannel);
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.layers.11.self_attn.o_proj.weight", quant),
+            Glm5NextW4A8Kind::kInt8PerChannel);
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.layers.11.self_attn.kv_b_proj.weight", quant),
+            Glm5NextW4A8Kind::kBf16);
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.layers.0.mlp.down_proj.weight_scale", quant),
+            Glm5NextW4A8Kind::kInt8PerChannel);
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.layers.10.mlp.shared_experts.down_proj.weight", quant),
+            Glm5NextW4A8Kind::kInt8PerChannel);
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.layers.10.mlp.experts.0.gate_proj.weight", quant),
+            Glm5NextW4A8Kind::kInt4Packed);
+  EXPECT_EQ(ClassifyGlm5NextW4A8Weight("model.language_model.layers.10.mlp.experts.0.down_proj.weight", quant),
+            Glm5NextW4A8Kind::kInt4Packed);
+}
+
 TEST_F(Glm5NextConfigParserTest, QuantizationConfigParsedFromTopLevel) {
   nlohmann::json config = MakeBaseJson();
   config["quantization_config"] = {{"quant_method", "fp8"}, {"activation_scheme", "static"}};

@@ -142,10 +142,10 @@ class EngineArgs:
                 model_dir, trust_remote_code=True
             ).to_dict()
         except ValueError as e:
-            if "hy_v3" in str(e):
-                # transformers has no hy_v3 config class and the checkpoint ships no remote code.
-                # The C++ engine parses config.json itself; the Python front-end only needs the
-                # raw dict to pick the model type and set up the tokenizer.
+            if "hy_v3" in str(e) or "glm5_next" in str(e):
+                # transformers has no config class for these types and the checkpoint ships no
+                # remote code. The C++ engine parses config.json itself; the Python front-end
+                # only needs the raw dict to pick the model type and set up the tokenizer.
                 with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
                     model_config = json.load(f)
             elif "deepseek_v41" in str(e):

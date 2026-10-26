@@ -75,6 +75,12 @@ class MhcLayer : public BaseLayer {
   size_t hidden_dim_;
   size_t max_token_num_;
 
+#ifdef ENABLE_KUNLUN
+  // Scratch for the Kunlun mHC pre epilogue.
+  void* kunlun_pre_scratch_{nullptr};
+  size_t kunlun_pre_scratch_bytes_{0};
+#endif
+
 #ifdef ENABLE_ACL
   llm_kernels::utils::ATBOperationExecutor atb_op_executor_;
 #endif  // ENABLE_ACL

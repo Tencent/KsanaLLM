@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "configure/model_structures.h"  // For RoPEScalingFactor
 #include "layers/base_layer.h"
@@ -51,8 +52,26 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     const KpoolAssemblePlan* kpool_assemble_plan = nullptr;
     const KpoolTailScatterPlan* kpool_tail_scatter_plan = nullptr;
     const Tensor* kpool_seq_lens = nullptr;
+    const std::vector<int32_t>* kpool_seq_lens_host = nullptr;
+    // Derived once per step in the attention meta builder; identical for all layers.
+    const Tensor* kpool_visible_lengths = nullptr;
+    // Packed [lengths, {0, rows}, pool counts, tail remainders] for the all-visible
+    // expand path, built once per step in the attention meta builder.
+    const Tensor* kpool_visible_row_data = nullptr;
+    // Per-token prefix length inside its own request; the dense top-k ranks each
+    // row over exactly that many columns.
+    const Tensor* dense_local_lengths = nullptr;
+    const Tensor* kpool_tail_lengths = nullptr;
+    const Tensor* kpool_query_starts = nullptr;  // [batch + 1], request boundaries
+    const Tensor* kpool_pages = nullptr;                     // [batch, page_stride], identity page table
+    const std::vector<int32_t>* kpool_qlod_host = nullptr;    // [batch][2] = {0, rows}
+    const std::vector<int32_t>* kpool_kvlod_host = nullptr;   // [batch][2] = {0, pooled_len}
+    const Tensor* kpool_qlod = nullptr;
+    const Tensor* kpool_kvlod = nullptr;
     const Tensor* hierarchical_candidate_blocks = nullptr;
     const Tensor* cu_seq_len_blocks = nullptr;
+    // Request Q boundaries, not compute chunks (which may contain several requests).
+    const std::vector<int32_t>* kpool_query_starts_host = nullptr;
   };
   Status Forward(const FlashSparseMlaIndexerParams& params, Tensor* output, const LayerExecContext& exec_ctx = {});
 
@@ -98,8 +117,15 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
   size_t max_chunked_kv_tokens_;       // max KV tokens per chunk
   bool scale_ue8m0_;                   // use ue8m0 format for fp8 scales
   bool is_neox_;                       // true: NeoX style rotary, false: GPT-J interleaved style
+  const void* cos_sin_cache_ = nullptr;  // device [max_position, rope_head_dim], cos then sin
+  int rope_max_position_ = 0;
   size_t compress_ratio_;              // for indexer using compressor
   bool use_kpool_;                     // kpool path, inferred from (index_topk == 2048 && compress_ratio == 4)
+#ifdef ENABLE_KUNLUN
+  Tensor visible_identity_pages_;      // Immutable token-position mapping, owned by this layer.
+  // Dense (non-kpool) top-k maps a column to begin + column through this table.
+  Tensor token_identity_;              // Immutable 0..max_step_token_num-1 page table.
+#endif
   int block_stride_;                   // stride of kv block
   int hierarchical_mode_;              // two-level top-k: 0 = off, 1 = source, 2 = consumer
   uint32_t hierarchical_topk_blocks_;  // level-one top-k over blocks, source only

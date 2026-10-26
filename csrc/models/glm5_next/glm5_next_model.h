@@ -102,8 +102,6 @@ class Glm5NextModel : public CommonModel {
   std::unordered_map<int, std::shared_ptr<Glm5NextMtpLayer>> nextn_layers_;
   std::vector<Tensor> next_step_hidden_tensors_;
 
-  const int first_k_dense_replace_;
-
   MlaBuffers mla_buffers_;
   TensorBuffer* moe_buffer_;
 };

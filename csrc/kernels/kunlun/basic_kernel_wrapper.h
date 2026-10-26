@@ -267,10 +267,11 @@ int XpuLtScalar(xpytorch::xpu::api::Context* ctx, const T* x, bool* y, T other, 
 template <typename T>
 int XpuLeScalar(xpytorch::xpu::api::Context* ctx, const T* x, bool* y, T other, int64_t len);
 
-// stable_sort: stable sort each row of x[m,n]; y = sorted values, index = sorted indices
+// stable_sort: stable sort each row of x[m,n]; y = sorted values, index = sorted indices.
+// XHPC in the torch 2.9 xmlir dropped this from xpytorch::xpu::api; the same
+// signature now lives on xdnn (baidu::xpu::api).
 template <typename T, typename TID = int64_t>
-int XpuStableSort(xdnn::Context* ctx, const T* x, T* y, TID* index, int64_t m, int64_t n,
-                  bool compare = false);
+int XpuStableSort(xdnn::Context* ctx, const T* x, T* y, TID* index, int64_t m, int64_t n, bool compare = false);
 
 // unique_count: count unique elements in array
 template <typename T, typename TID = int64_t>
@@ -294,6 +295,11 @@ int XpuMulScalar(xpytorch::xpu::api::Context* ctx, const T* x, T* y, float other
 // softmax: y = softmax(x) along axis
 template <typename T>
 int XpuSoftmax(xpytorch::xpu::api::Context* ctx, const T* x, T* y, const std::vector<int64_t>& xshape, int64_t axis);
+
+// Top-k log_softmax of logits[bs, vocab]. Does not write logits. Temperature <= 0
+// leaves the row unscaled (greedy). logprobs/token_ids are host buffers of length bs * k.
+int XpuCalcLogprobs(xpytorch::xpu::api::Context* ctx, const float* logits, const float* temperatures, int vocab_size,
+                    int bs, int logprobs_num, float* logprobs, int64_t* token_ids);
 
 // scatter: scatter updates into y along axis by 1D index
 template <typename T, typename TID>
@@ -373,6 +379,13 @@ int XpuLayerNorm(xpytorch::xpu::api::Context* ctx, const T* x, T* y, int64_t m, 
 template <typename T, typename TW = float, typename TY = T>
 int XpuRmsLayerNorm(xdnn::Context* ctx, const T* x, TY* y, int64_t m, int64_t n, float eps, const TW* scale,
                     const TW* bias, float* var);
+
+// y = rms(x) * weight * sigmoid(gate). TW is the weight dtype (float or
+// bfloat16), same template shape as XpuRmsLayerNorm above. Matches xsglang
+// FusedRMSNormGated(activation="sigmoid"): norm before the gate.
+template <typename TW>
+int XpuRmsNormGatedSigmoid(xdnn::Context* ctx, const bfloat16* x, bfloat16* y, const bfloat16* gate, int64_t m,
+                           int64_t n, float eps, const TW* weight);
 
 // fused_add_rmsnorm (in-place):
 //   residual += input; input = rmsnorm(residual, weight)

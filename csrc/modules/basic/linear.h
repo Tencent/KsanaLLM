@@ -26,6 +26,7 @@ class Linear {
   // Convenience overload for callers holding output in a vector; delegates to the typed Forward above.
   Status Forward(Tensor input_tensor, std::vector<Tensor>& output_tensors, const LayerExecContext& exec_ctx = {});
 
+
  protected:
   std::shared_ptr<MatMulBaseLayer> proj_layer_;
   Tensor weight_;

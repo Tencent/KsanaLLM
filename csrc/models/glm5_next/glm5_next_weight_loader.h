@@ -24,6 +24,7 @@ class Glm5NextWeightLoader : public KimiLinearWeightLoader {
                              std::unordered_map<std::string, Tensor>& device_model_weights,
                              std::unordered_map<std::string, Tensor>& left_host_weights) override;
 
+
  protected:
   bool TryProcessCustomWeight(const std::string& name, const Tensor& host_tensor, int dev_rank,
                               std::unordered_map<std::string, Tensor>& device_weights) override;
@@ -37,6 +38,11 @@ class Glm5NextWeightLoader : public KimiLinearWeightLoader {
   // (sync copy — the host tensor is typically a temporary), then cast on
   // device via the shared loader kernel.
   Tensor CastHostTensorToFp32Device(const Tensor& host_tensor, const std::string& name, int dev_rank);
+
+  // Kunlun MatMul reads Linear weights as [N, K]. Store the KDA GEMMs that way.
+  // conv / A_log / dt_bias / o_norm stay on KimiLinearWeightLoader.
+  bool TryStoreKunlunKdaGemm(const std::string& name, const Tensor& host_tensor, int dev_rank,
+                             std::unordered_map<std::string, Tensor>& device_weights);
 
   std::shared_ptr<Glm5NextConfig> config_;
 };

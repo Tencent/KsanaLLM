@@ -73,5 +73,31 @@ inline uint16_t Fp32ToHalf<bfloat16>(float f) {
   return static_cast<uint16_t>(u >> 16);
 }
 
+// Round-to-nearest-even bf16 encoding. The indexer/mHC host fallbacks and the
+// SwiGLU limit construction need this, while RoPE keeps the truncating
+// Fp32ToHalf above. Separate names keep the two behaviours explicit.
+inline uint16_t Fp32ToBf16Rounded(float f) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &f, sizeof(bits));
+  const uint32_t rounding = 0x7fffu + ((bits >> 16) & 1u);
+  return static_cast<uint16_t>((bits + rounding) >> 16);
+}
+
+// Builds the ±swiglu_limit pair in T: float passes through, bfloat16 is rounded.
+template <typename T>
+inline bool MakeSwigluLimits(float limit, T* lim, T* nlim) {
+  if constexpr (std::is_same_v<T, float>) {
+    *lim = limit;
+    *nlim = -limit;
+    return true;
+  } else if constexpr (std::is_same_v<T, bfloat16>) {
+    *lim = Fp32ToBf16Rounded(limit);
+    *nlim = Fp32ToBf16Rounded(-limit);
+    return true;
+  } else {
+    return false;
+  }
+}
+
 }  // namespace kunlun_host
 }  // namespace ksana_llm

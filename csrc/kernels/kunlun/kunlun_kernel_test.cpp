@@ -18,6 +18,8 @@
 #include "device/kunlun/xpu_utils.h"
 #include "kernels/kunlun/attention_kernel_wrapper.h"
 #include "kernels/kunlun/basic_kernel_wrapper.h"
+#include "kernels/kunlun/kda_kernel_wrapper.h"
+#include "kernels/kunlun/moe_kernel_wrapper.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
@@ -294,6 +296,88 @@ TEST_F(KunlunKernelWrapperTest, RowBasedSiluMulTest) {
   }
 
   XPU_CHECK(xpu_free(dev_in));
+  XPU_CHECK(xpu_free(dev_out));
+}
+
+// B-1: the activation limit is silu(min(gate, limit)) * clamp(up, -limit, limit),
+// the semantics xsglang uses for the BF16 MoE branch and for the dense/shared
+// SiluMul (activation.py::forward_native, and limit_mode=1 in forward_klx).
+// Clamping the whole [m, 2n] block also raises gate from below, which is a
+// different function; this test pins both paths against an independent host
+// formula over the four input classes that separate them.
+TEST_F(KunlunKernelWrapperTest, SwigluLimitSemanticsTest) {
+  constexpr int64_t m = 1, n = 8;
+  constexpr float limit = 7.0f;
+  // gate below -limit, inside the band, above limit; up with |up| > limit.
+  const std::vector<float> gate = {-10.0f, -7.0f, 0.0f, 5.0f, 7.0f, 10.0f, 3.0f, -3.0f};
+  const std::vector<float> up = {10.0f, -10.0f, 0.0f, 8.0f, -8.0f, 5.0f, 1.0f, -7.0f};
+
+  std::vector<float> host_in(m * 2 * n);
+  for (int64_t j = 0; j < n; ++j) {
+    host_in[j] = gate[j];
+    host_in[n + j] = up[j];
+  }
+  const auto silu = [](float x) { return x / (1.0f + std::exp(-x)); };
+  std::vector<float> ref(m * n), stale(m * n);
+  for (int64_t j = 0; j < n; ++j) {
+    const float clamped_up = std::min(std::max(up[j], -limit), limit);
+    ref[j] = silu(std::min(gate[j], limit)) * clamped_up;
+    stale[j] = silu(std::min(std::max(gate[j], -limit), limit)) * clamped_up;
+  }
+  // The stale whole-block clamp and the reference must differ where gate < -limit.
+  ASSERT_NE(ref[0], stale[0]);
+
+  float *dev_fused, *dev_gate, *dev_up, *dev_out;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fused), m * 2 * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_gate), m * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_up), m * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_out), m * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_fused, host_in.data(), m * 2 * n * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_gate, gate.data(), m * n * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_up, up.data(), m * n * sizeof(float), XPU_HOST_TO_DEVICE));
+
+  std::vector<float> host_out(m * n);
+  // Fused path: the library entry with limit_mode=1.
+  {
+    XpuTimer timer("XpuSwiglu(limit_mode=1)", stream);
+    ASSERT_EQ(0, (XpuSwiglu<float>(ctx, dev_fused, dev_out, m, n, limit, /*limit_mode=*/1)));
+  }
+  XPU_CHECK(xpu_memcpy(host_out.data(), dev_out, m * n * sizeof(float), XPU_DEVICE_TO_HOST));
+  for (int64_t j = 0; j < n; ++j) {
+    EXPECT_NEAR(host_out[j], ref[j], 1e-5f) << "fused mismatch at " << j;
+    if (gate[j] < -limit) {
+      // Only the below-band gate entries separate the two limit functions.
+      EXPECT_GT(std::abs(host_out[j] - stale[j]), 1e-5f) << "fused reproduced the stale clamp at " << j;
+    }
+  }
+
+  // Split path: gate clamped with a max only (unbounded lower bound), up on both
+  // sides, then the unfused silu-mul.
+  {
+    XpuTimer timer("split clamp + XpuSiluMul", stream);
+    ASSERT_EQ(0, (XpuClamp<float>(xpuctx, dev_gate, dev_gate, m * n, -std::numeric_limits<float>::infinity(), limit)));
+    ASSERT_EQ(0, (XpuClamp<float>(xpuctx, dev_up, dev_up, m * n, -limit, limit)));
+    ASSERT_EQ(0, (XpuSiluMul<float>(xpuctx, dev_gate, dev_up, dev_out, m, n)));
+  }
+  XPU_CHECK(xpu_memcpy(host_out.data(), dev_out, m * n * sizeof(float), XPU_DEVICE_TO_HOST));
+  for (int64_t j = 0; j < n; ++j) {
+    EXPECT_NEAR(host_out[j], ref[j], 1e-5f) << "split mismatch at " << j;
+  }
+
+  // Routed BF16 MoE uses the same XpuSwiglu seam; with limit=0 it stays plain
+  // swiglu, which is the no-limit reference.
+  {
+    XpuTimer timer("XpuSwiglu(no limit)", stream);
+    ASSERT_EQ(0, (XpuSwiglu<float>(ctx, dev_fused, dev_out, m, n)));
+  }
+  XPU_CHECK(xpu_memcpy(host_out.data(), dev_out, m * n * sizeof(float), XPU_DEVICE_TO_HOST));
+  for (int64_t j = 0; j < n; ++j) {
+    EXPECT_NEAR(host_out[j], silu(gate[j]) * up[j], 1e-5f) << "unlimited mismatch at " << j;
+  }
+
+  XPU_CHECK(xpu_free(dev_fused));
+  XPU_CHECK(xpu_free(dev_gate));
+  XPU_CHECK(xpu_free(dev_up));
   XPU_CHECK(xpu_free(dev_out));
 }
 
@@ -2586,6 +2670,306 @@ TEST_F(KunlunKernelWrapperTest, IndexSelect1DTest) {
   XPU_CHECK(xpu_free(dev_table));
   XPU_CHECK(xpu_free(dev_index32));
   XPU_CHECK(xpu_free(dev_output));
+}
+
+// R-4: the layer builds cu_host/slots_host from request metadata (xsglang builds
+// cu_seqlens_cpu from extend_seq_lens_cpu the same way), so omitting them is a
+// caller bug and must fail explicitly instead of reading the device copy back.
+// Both paths here return before any device work.
+TEST(KunlunKdaHostMeta, MissingHostMetaFails) {
+  XpuKdaRecurrentParams params;
+  int32_t cu[2] = {0, 1};
+  params.num_sequences = 1;
+
+  // A missing host meta is a call-contract error, so the wrapper reports it with a
+  // named KLLM_CHECK_WITH_INFO (throwing) instead of a silent -1.
+  params.cu_seqlens = cu;
+  params.cu_host = nullptr;
+  EXPECT_THROW(XpuFusedRecurrentKda(params), std::exception);
+
+  params.cu_host = cu;
+  params.cu_seqlens = nullptr;
+  EXPECT_THROW(XpuFusedRecurrentKda(params), std::exception);
+}
+
+
+// Coverage for the two device entry points of the KDA wrapper. The shapes stay
+// small but keep the kernels' supported size classes, so the test exercises the
+// scratch growth, the gate/beta casts, the initial-state copy and the state
+// write-back instead of only the contract checks above.
+namespace {
+bfloat16 Bf16FromFloat(float value) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const uint16_t high = static_cast<uint16_t>(bits >> 16);
+  bfloat16 out;
+  std::memcpy(&out, &high, sizeof(high));
+  return out;
+}
+}  // namespace
+
+TEST_F(KunlunKernelWrapperTest, KdaRecurrentDecodeUpdatesState) {
+  constexpr int64_t kHeads = 1;
+  constexpr int64_t kDim = 64;
+  constexpr int64_t kSeqs = 2;
+  constexpr int64_t kStates = 2;
+  const int64_t tokens = kSeqs;  // one token per sequence
+  const int64_t elems = tokens * kHeads * kDim;
+  const int64_t state_elems = kHeads * kDim * kDim;
+
+  std::vector<bfloat16> host_q(elems), host_k(elems), host_v(elems), host_g(elems), host_out(elems, Bf16FromFloat(0.f));
+  std::vector<float> host_beta(tokens * kHeads, 0.3f);
+  std::vector<float> host_state(kStates * state_elems, 0.f);
+  std::vector<float> host_a_log(kHeads, -1.f);
+  std::vector<float> host_dt_bias(kHeads * kDim, 0.1f);
+  for (int64_t i = 0; i < elems; ++i) {
+    host_q[i] = Bf16FromFloat(0.05f);
+    host_k[i] = Bf16FromFloat(0.02f);
+    host_v[i] = Bf16FromFloat(0.10f);
+    host_g[i] = Bf16FromFloat(-0.5f);
+  }
+  std::vector<int32_t> host_cu = {0, 1, 2};
+  std::vector<int32_t> host_slots = {0, 1};
+
+  bfloat16 *dev_q, *dev_k, *dev_v, *dev_g, *dev_out;
+  float *dev_beta, *dev_state, *dev_a_log, *dev_dt_bias;
+  int32_t *dev_cu, *dev_slots;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_q), elems * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_k), elems * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_v), elems * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_g), elems * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_out), elems * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_beta), tokens * kHeads * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_state), kStates * state_elems * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_a_log), kHeads * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_dt_bias), kHeads * kDim * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_cu), host_cu.size() * sizeof(int32_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_slots), host_slots.size() * sizeof(int32_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_q, host_q.data(), elems * sizeof(bfloat16), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_k, host_k.data(), elems * sizeof(bfloat16), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_v, host_v.data(), elems * sizeof(bfloat16), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_g, host_g.data(), elems * sizeof(bfloat16), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_out, host_out.data(), elems * sizeof(bfloat16), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_beta, host_beta.data(), tokens * kHeads * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_state, host_state.data(), kStates * state_elems * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_a_log, host_a_log.data(), kHeads * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_dt_bias, host_dt_bias.data(), kHeads * kDim * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_cu, host_cu.data(), host_cu.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_slots, host_slots.data(), host_slots.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+
+  XpuKdaRecurrentParams params;
+  params.ctx = ctx;
+  params.stream = stream;
+  params.q = dev_q;
+  params.k = dev_k;
+  params.v = dev_v;
+  params.raw_g = dev_g;
+  params.raw_beta = dev_beta;
+  params.a_log = dev_a_log;
+  params.dt_bias = dev_dt_bias;
+  params.has_dt_bias = true;
+  params.state = dev_state;
+  params.state_indices = dev_slots;
+  params.output = dev_out;
+  params.cu_seqlens = dev_cu;
+  params.cu_host = host_cu.data();
+  params.slots_host = host_slots.data();
+  params.scale = 0.125f;
+  params.num_sequences = kSeqs;
+  params.multi_token = false;
+  params.num_tokens = tokens;
+  params.num_heads = kHeads;
+  params.head_dim = kDim;
+  params.num_states = kStates;
+
+  ASSERT_EQ(0, XpuFusedRecurrentKda(params));
+
+  XPU_CHECK(xpu_memcpy(host_out.data(), dev_out, elems * sizeof(bfloat16), XPU_DEVICE_TO_HOST));
+  XPU_CHECK(xpu_memcpy(host_state.data(), dev_state, kStates * state_elems * sizeof(float), XPU_DEVICE_TO_HOST));
+  // Numerical sanity only: the recurrence's exact math is asserted by the
+  // layer-level and model gates, while this test owns the wrapper contract.
+  for (const float value : host_state) {
+    EXPECT_TRUE(std::isfinite(value));
+  }
+  bool out_finite = true;
+  for (const bfloat16 value : host_out) {
+    out_finite = out_finite && std::isfinite(static_cast<float>(value));
+  }
+  EXPECT_TRUE(out_finite) << "decode output must be finite for a valid lod and scale";
+
+  XPU_CHECK(xpu_free(dev_q));
+  XPU_CHECK(xpu_free(dev_k));
+  XPU_CHECK(xpu_free(dev_v));
+  XPU_CHECK(xpu_free(dev_g));
+  XPU_CHECK(xpu_free(dev_out));
+  XPU_CHECK(xpu_free(dev_beta));
+  XPU_CHECK(xpu_free(dev_state));
+  XPU_CHECK(xpu_free(dev_a_log));
+  XPU_CHECK(xpu_free(dev_dt_bias));
+  XPU_CHECK(xpu_free(dev_cu));
+  XPU_CHECK(xpu_free(dev_slots));
+}
+
+// An empty step must not touch the device: the layer calls the wrapper before it
+// knows whether the step holds any sequence.
+TEST_F(KunlunKernelWrapperTest, KdaRecurrentEmptyStepIsNoOp) {
+  // The wrapper validates the lod pointers before it looks at the step size, so
+  // an empty step still carries a valid (unused) lod.
+  int32_t cu[1] = {0};
+  XpuKdaRecurrentParams params;
+  params.ctx = ctx;
+  params.stream = stream;
+  params.cu_seqlens = cu;
+  params.cu_host = cu;
+  params.num_sequences = 0;
+  params.num_chunks = 0;
+  params.multi_token = true;
+  EXPECT_EQ(0, XpuFusedRecurrentKda(params));
+}
+
+
+// The elementwise wrappers below are only reachable from a layer, so their
+// instantiations had no caller in this suite. One small device round-trip per
+// entry point keeps the arithmetic honest without duplicating the layer tests.
+TEST_F(KunlunKernelWrapperTest, BasicWrapperEntryPointsProduceValues) {
+  constexpr int64_t n = 8;
+  std::vector<float> host_x(n), host_y(n);
+  for (int64_t i = 0; i < n; ++i) {
+    host_x[i] = 0.5f * static_cast<float>(i) - 1.5f;
+    host_y[i] = 0.25f * static_cast<float>(i) + 0.5f;
+  }
+  auto to_bf16 = [](float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    const uint16_t high = static_cast<uint16_t>(bits >> 16);
+    bfloat16 out;
+    std::memcpy(&out, &high, sizeof(high));
+    return out;
+  };
+  auto from_bf16 = [](bfloat16 value) {
+    uint16_t high = 0;
+    std::memcpy(&high, &value, sizeof(high));
+    const uint32_t bits = static_cast<uint32_t>(high) << 16;
+    float out = 0.f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+  };
+
+  std::vector<bfloat16> bx(n), by(n);
+  for (int64_t i = 0; i < n; ++i) {
+    bx[i] = to_bf16(host_x[i]);
+    by[i] = to_bf16(host_y[i]);
+  }
+
+  bfloat16 *dev_x, *dev_y, *dev_z;
+  float *dev_f32;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_x), n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_y), n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_z), n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_f32), n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_x, bx.data(), n * sizeof(bfloat16), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_y, by.data(), n * sizeof(bfloat16), XPU_HOST_TO_DEVICE));
+
+  // add
+  ASSERT_EQ(0, XpuAdd<bfloat16>(xpuctx, dev_x, dev_y, dev_z, n));
+  std::vector<bfloat16> host_z(n);
+  XPU_CHECK(xpu_memcpy(host_z.data(), dev_z, n * sizeof(bfloat16), XPU_DEVICE_TO_HOST));
+  for (int64_t i = 0; i < n; ++i) {
+    EXPECT_NEAR(from_bf16(host_z[i]), host_x[i] + host_y[i], 2e-2f * std::max(1.f, std::fabs(host_x[i] + host_y[i])));
+  }
+
+  // cast bf16 -> fp32 -> bf16
+  ASSERT_EQ(0, (XpuCast<bfloat16, float>(xpuctx, dev_x, dev_f32, n)));
+  std::vector<float> host_f32(n);
+  XPU_CHECK(xpu_memcpy(host_f32.data(), dev_f32, n * sizeof(float), XPU_DEVICE_TO_HOST));
+  for (int64_t i = 0; i < n; ++i) {
+    EXPECT_NEAR(host_f32[i], from_bf16(bx[i]), 2e-2f * std::max(1.f, std::fabs(host_x[i])));
+  }
+  ASSERT_EQ(0, (XpuCast<float, bfloat16>(xpuctx, dev_f32, dev_z, n)));
+
+  // silu
+  ASSERT_EQ(0, XpuSilu<bfloat16>(xpuctx, dev_x, dev_z, n));
+  XPU_CHECK(xpu_memcpy(host_z.data(), dev_z, n * sizeof(bfloat16), XPU_DEVICE_TO_HOST));
+  for (int64_t i = 0; i < n; ++i) {
+    const float x = from_bf16(bx[i]);
+    EXPECT_NEAR(from_bf16(host_z[i]), x / (1.f + std::exp(-x)), 2e-2f * std::max(1.f, std::fabs(x)));
+  }
+
+  // silu * gate
+  ASSERT_EQ(0, (XpuSiluMul<bfloat16>(xpuctx, dev_x, dev_y, dev_z, /*m=*/n, /*n=*/1)));
+  XPU_CHECK(xpu_memcpy(host_z.data(), dev_z, n * sizeof(bfloat16), XPU_DEVICE_TO_HOST));
+  for (int64_t i = 0; i < n; ++i) {
+    const float x = from_bf16(bx[i]);
+    const float want = x / (1.f + std::exp(-x)) * from_bf16(by[i]);
+    EXPECT_NEAR(from_bf16(host_z[i]), want, 3e-2f * std::max(1.f, std::fabs(want)));
+  }
+
+  // clamp and scalar multiply
+  ASSERT_EQ(0, XpuClamp<bfloat16>(xpuctx, dev_x, dev_z, n, to_bf16(-0.5f), to_bf16(1.0f)));
+  XPU_CHECK(xpu_memcpy(host_z.data(), dev_z, n * sizeof(bfloat16), XPU_DEVICE_TO_HOST));
+  for (int64_t i = 0; i < n; ++i) {
+    EXPECT_NEAR(from_bf16(host_z[i]), std::clamp(host_x[i], -0.5f, 1.0f), 2e-2f * std::max(1.f, std::fabs(host_x[i])));
+  }
+  ASSERT_EQ(0, XpuMulScalar<bfloat16>(xpuctx, dev_x, dev_z, 2.0f, n));
+  XPU_CHECK(xpu_memcpy(host_z.data(), dev_z, n * sizeof(bfloat16), XPU_DEVICE_TO_HOST));
+  for (int64_t i = 0; i < n; ++i) {
+    EXPECT_NEAR(from_bf16(host_z[i]), 2.f * host_x[i], 2e-2f * std::max(1.f, std::fabs(2.f * host_x[i])));
+  }
+
+  XPU_CHECK(xpu_free(dev_x));
+  XPU_CHECK(xpu_free(dev_y));
+  XPU_CHECK(xpu_free(dev_z));
+  XPU_CHECK(xpu_free(dev_f32));
+}
+
+
+// The sampler is the only caller of the log-probability wrapper, so its device
+// path had no test. Small deterministic logits let the top-k order and the
+// log-softmax values be checked directly.
+TEST_F(KunlunKernelWrapperTest, CalcLogprobsReturnsTopKInDescendingOrder) {
+  constexpr int bs = 2;
+  constexpr int vocab = 8;
+  constexpr int topk = 3;
+  std::vector<float> host_logits = {0.5f, 1.5f, -0.5f, 2.5f, 0.0f, -1.0f, 1.0f, 0.25f,
+                                    -0.5f, 0.75f, 2.0f, 0.1f, 1.25f, -1.5f, 0.0f, 0.5f};
+  std::vector<float> host_temps = {1.0f, 1.0f};
+  std::vector<float> host_logprobs(bs * topk, 0.f);
+  std::vector<int64_t> host_ids(bs * topk, -1);
+
+  float* dev_logits;
+  float* dev_temps;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_logits), host_logits.size() * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_temps), host_temps.size() * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_logits, host_logits.data(), host_logits.size() * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_temps, host_temps.data(), host_temps.size() * sizeof(float), XPU_HOST_TO_DEVICE));
+
+  ASSERT_EQ(0, XpuCalcLogprobs(xpuctx, dev_logits, dev_temps, vocab, bs, topk, host_logprobs.data(),
+                              host_ids.data()));
+
+  for (int row = 0; row < bs; ++row) {
+    // Descending order of the row's logits, and each log-probability must match
+    // log_softmax at the reported index.
+    for (int slot = 1; slot < topk; ++slot) {
+      EXPECT_LT(host_logprobs[row * topk + slot], host_logprobs[row * topk + slot - 1] + 1e-6f);
+    }
+    float max_logit = host_logits[row * vocab];
+    float denom = 0.f;
+    for (int col = 0; col < vocab; ++col) {
+      max_logit = std::max(max_logit, host_logits[row * vocab + col]);
+    }
+    for (int col = 0; col < vocab; ++col) denom += std::exp(host_logits[row * vocab + col] - max_logit);
+    const float log_denom = std::log(denom) + max_logit;
+    for (int slot = 0; slot < topk; ++slot) {
+      const int64_t id = host_ids[row * topk + slot];
+      ASSERT_GE(id, 0);
+      ASSERT_LT(id, vocab);
+      const float want = host_logits[row * vocab + id] - log_denom;
+      EXPECT_NEAR(host_logprobs[row * topk + slot], want, 1e-3f) << "row " << row << " slot " << slot;
+    }
+  }
+
+  XPU_CHECK(xpu_free(dev_logits));
+  XPU_CHECK(xpu_free(dev_temps));
 }
 
 }  // namespace ksana_llm

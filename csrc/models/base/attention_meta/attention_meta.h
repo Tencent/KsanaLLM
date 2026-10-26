@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
 #include <vector>
 
 #include "runtime/forward_request.h"
@@ -82,6 +83,10 @@ struct StandardAttentionMeta : public AttentionMeta {
   Tensor rotary_embedding_mask;
   Tensor block_table;
   Tensor eagle3_draft_block_table;
+  // Host copies of the tensors above, filled when the meta is built. Decode reads
+  // these instead of synchronizing the compute stream to copy them back.
+  std::vector<int32_t> input_length_host;
+  std::vector<int32_t> block_table_host;
 };
 
 // Attention input for the flash (prefill) path.

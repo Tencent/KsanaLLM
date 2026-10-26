@@ -48,9 +48,24 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* kpool_state_indices = nullptr;
     const Tensor* kpool_state_buffer = nullptr;
     const Tensor* kpool_seq_lens = nullptr;
+    // Host copies already built for this step. When set, decode does not drain
+    // the device to read them back.
+    const int32_t* kpool_state_indices_host = nullptr;
+    size_t kpool_state_indices_host_count = 0;
+    const int32_t* kpool_seq_lens_host = nullptr;
+    size_t kpool_seq_lens_host_count = 0;
+    const int32_t* block_table_host = nullptr;
+    size_t block_table_host_count = 0;
     const Tensor* hierarchical_candidate_blocks = nullptr;
     const Tensor* cu_seq_len_blocks = nullptr;
     const KpoolWritePlan* kpool_write_plan = nullptr;
+    // Host copy of the write plan; the device copy is only used for its shapes.
+    const int32_t* kpool_write_req_host = nullptr;
+    size_t kpool_write_req_host_count = 0;
+    const int32_t* kpool_write_start_host = nullptr;
+    size_t kpool_write_start_host_count = 0;
+    const int32_t* kpool_write_loc_host = nullptr;
+    size_t kpool_write_loc_host_count = 0;
   };
   Status Forward(const PagedSparseMlaIndexerParams& params, Tensor* output, const LayerExecContext& exec_ctx = {});
 
@@ -97,6 +112,9 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
   bool is_neox_;                       // true: NeoX style rotary, false: GPT-J interleaved style
   size_t compress_ratio_;              // for indexer using compressor
   bool use_kpool_;                     // kpool path, inferred from (index_topk == 2048 && compress_ratio == 4)
+#ifdef ENABLE_KUNLUN
+  Tensor visible_identity_pages_;      // Immutable token-position mapping, owned by this layer.
+#endif
   int block_stride_;                   // stride of kv block
   int hierarchical_mode_;              // two-level top-k: 0 = off, 1 = source, 2 = consumer
   uint32_t hierarchical_topk_blocks_;  // level-one top-k over blocks, source only

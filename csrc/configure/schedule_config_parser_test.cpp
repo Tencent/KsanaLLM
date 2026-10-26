@@ -58,6 +58,28 @@ class EnvGuard {
 };
 }  // namespace
 
+#ifdef ENABLE_KUNLUN
+namespace {
+class SparseKvFallbackLogCapture {
+ public:
+  SparseKvFallbackLogCapture() {
+    loguru::add_callback("sparse-kv-fallback-test", OnLog, this, loguru::Verbosity_INFO);
+  }
+  ~SparseKvFallbackLogCapture() { loguru::remove_callback("sparse-kv-fallback-test"); }
+
+  std::vector<std::pair<loguru::Verbosity, std::string>> messages;
+
+ private:
+  static void OnLog(void *data, const loguru::Message &message) {
+    const std::string text = message.message;
+    if (text.find("[Kunlun] kv_cache.dtype fallback:") != std::string::npos) {
+      static_cast<SparseKvFallbackLogCapture *>(data)->messages.emplace_back(message.verbosity, text);
+    }
+  }
+};
+}  // namespace
+#endif
+
 class ScheduleConfigParserTest : public ::testing::Test {
  protected:
   void SetUp() override { parser_ = std::make_shared<ScheduleConfigParser>(); }
@@ -1105,6 +1127,51 @@ TEST_F(ScheduleConfigParserTest, NonDSv4ChunkPrefillSkipsCheck) {
   parser_->GetBatchSchedulerConfig(batch_config);
   EXPECT_EQ(batch_config.split_fuse_token_num, 257u);
 }
+
+#ifdef ENABLE_KUNLUN
+TEST_F(ScheduleConfigParserTest, KunlunSparseKvDtypeFallbackWarnsOnlyForExplicitRequests) {
+  for (const DataType weight_dtype : {TYPE_BF16, TYPE_FP16}) {
+    for (const std::string requested : {"auto", "bf16", "fp8_ds_mla", "fp8_e4m3", "fp8_e5m2"}) {
+      SCOPED_TRACE(GetTypeString(weight_dtype) + "/" + requested);
+      parser_->Reset();
+      const std::string yaml_path = CreateHpcAttentionYamlConfig("auto", 16, requested);
+      ASSERT_FALSE(yaml_path.empty());
+      YamlReader yaml_reader;
+      ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+      auto model_config = MakeDenseModelConfig();
+      model_config->weight_data_type = weight_dtype;
+      model_config->num_key_value_heads = 1;
+      model_config->max_training_seq_len = 4096;
+      model_config->mla = &model_config->mla_config;
+      model_config->dsa = &model_config->dsa_config;
+      model_config->dsa_config.index_kpool = 4;
+      ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+
+      RuntimeConfig runtime_config;
+      ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+      ASSERT_EQ(runtime_config.attn_backend_config.kv_cache_dtype_str, requested);
+      SparseKvFallbackLogCapture capture;
+      parser_->UpdateMembers("", *model_config);
+      ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+      EXPECT_EQ(runtime_config.attn_backend_config.kv_cache_dtype_str, "auto");
+      EXPECT_EQ(runtime_config.attn_backend_config.kv_cache_dtype, weight_dtype);
+      EXPECT_EQ(GetTypeSize(runtime_config.attn_backend_config.kv_cache_dtype), 2u);
+      const size_t expected_warnings = requested == "auto" ? 0 : 1;
+      ASSERT_EQ(capture.messages.size(), expected_warnings);
+      if (expected_warnings != 0) {
+        EXPECT_EQ(capture.messages[0].first, loguru::Verbosity_WARNING);
+        EXPECT_NE(capture.messages[0].second.find(requested + " -> auto -> " + GetTypeString(weight_dtype)),
+                  std::string::npos);
+        EXPECT_NE(capture.messages[0].second.find("16-bit latent"), std::string::npos);
+        EXPECT_NE(capture.messages[0].second.find("fp8 page layout"), std::string::npos);
+      }
+      // Re-resolving the resulting auto config must not emit another warning.
+      parser_->UpdateMembers("", *model_config);
+      EXPECT_EQ(capture.messages.size(), expected_warnings);
+    }
+  }
+}
+#endif
 
 // Test: UpdateMembers allows k/v scales equal to 1.0 when FlashInfer is enabled.
 TEST_F(ScheduleConfigParserTest, UpdateMembersAllowsKvScalesEqualToOneWhenFlashInferEnabled) {

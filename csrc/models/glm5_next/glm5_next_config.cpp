@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
 #include <unordered_set>
 
 #include "utils/logger.h"
@@ -24,7 +25,9 @@ void ParseGlm5NextBackbone(const nlohmann::json& config_json, Config& config) {
   config.num_nextn_predict_layers = config_json.value("num_nextn_predict_layers", 0u);
   config.vocab_size = config_json.at("vocab_size").get<uint32_t>();
   config.layernorm_eps = config_json.value("rms_norm_eps", 1e-5f);
-  config.activation_function = config_json.value("hidden_act", "silu");
+  // HF names the SwiGLU gate "silu". Both MoE backends accept only "swiglu" or "gelu".
+  const std::string hidden_act = config_json.value("hidden_act", "silu");
+  config.activation_function = (hidden_act == "silu") ? "swiglu" : hidden_act;
   config.swiglu_limit = config_json.value("swiglu_limit", 0.0f);
 
   // MoE: GLM-5-next uses the DeepSeek field names (n_routed_experts, ...).
@@ -158,6 +161,168 @@ void ParseGlm5NextBackbone(const nlohmann::json& config_json, Config& config) {
 
 void ParseGlm5NextAttributes(const nlohmann::json& config_json, Glm5NextConfig& model_config) {
   ParseGlm5NextBackbone(config_json, model_config);
+}
+
+namespace {
+
+std::string CanonicalizeGlm5WeightName(std::string name) {
+  const std::string language_model_prefix = "model.language_model.";
+  const size_t prefix_pos = name.find(language_model_prefix);
+  if (prefix_pos != std::string::npos) {
+    name.replace(prefix_pos, language_model_prefix.size(), "model.");
+  }
+  for (const char* suffix : {".weight_scale", ".weight", ".bias"}) {
+    const size_t suffix_len = std::char_traits<char>::length(suffix);
+    if (name.size() >= suffix_len && name.compare(name.size() - suffix_len, suffix_len, suffix) == 0) {
+      name.resize(name.size() - suffix_len);
+      break;
+    }
+  }
+  return name;
+}
+
+bool NameMatchesPattern(const std::string& name, const std::string& pattern) {
+  return !pattern.empty() && name.find(pattern) != std::string::npos;
+}
+
+}  // namespace
+
+Glm5NextW4A8Kind ClassifyGlm5NextW4A8Weight(const std::string& weight_name, const QuantConfig& quant) {
+  const std::string name = CanonicalizeGlm5WeightName(weight_name);
+  for (const std::string& pattern : quant.ignored_layers) {
+    if (NameMatchesPattern(name, pattern)) {
+      return Glm5NextW4A8Kind::kBf16;
+    }
+  }
+  for (const std::string& pattern : quant.pattern_layers) {
+    if (NameMatchesPattern(name, pattern)) {
+      return Glm5NextW4A8Kind::kInt8PerChannel;
+    }
+  }
+  if (name.find(".mlp.experts.") != std::string::npos) {
+    return Glm5NextW4A8Kind::kInt4Packed;
+  }
+  return Glm5NextW4A8Kind::kBf16;
+}
+
+namespace {
+
+bool EndsWith(const std::string& name, const char* suffix) {
+  const size_t suffix_len = std::char_traits<char>::length(suffix);
+  return name.size() >= suffix_len && name.compare(name.size() - suffix_len, suffix_len, suffix) == 0;
+}
+
+Status ShapeMismatch(const std::string& name, const Tensor& tensor, const std::vector<size_t>& expected) {
+  return Status(RET_INVALID_ARGUMENT,
+                fmt::format("GLM-5.3 w4a8_int4 weight '{}' shape {} does not match expected {}", name,
+                            Vector2Str(tensor.shape), Vector2Str(expected)));
+}
+
+}  // namespace
+
+Status ValidateGlm5NextW4A8HostTensor(const std::string& weight_name, const Tensor& tensor,
+                                      const Glm5NextConfig& config) {
+  if (weight_name.find(".qzeros") != std::string::npos || weight_name.find(".g_idx") != std::string::npos ||
+      weight_name.find(".qweight") != std::string::npos || weight_name.find(".weight_shape") != std::string::npos) {
+    return Status(RET_INVALID_ARGUMENT,
+                  fmt::format("GLM-5.3 w4a8_int4 does not use the Kimi GPTQ layout, rejected '{}'", weight_name));
+  }
+
+  const Glm5NextW4A8Kind kind = ClassifyGlm5NextW4A8Weight(weight_name, config.quant_config);
+  const bool is_scale = EndsWith(weight_name, ".weight_scale");
+  const bool is_weight = !is_scale && EndsWith(weight_name, ".weight");
+  if (!is_weight && !is_scale) {
+    if (tensor.dtype == DataType::TYPE_INT8) {
+      return Status(RET_INVALID_ARGUMENT,
+                    fmt::format("GLM-5.3 w4a8_int4 non-weight '{}' is INT8; ignore entries stay floating point",
+                                weight_name));
+    }
+    return Status();
+  }
+
+  if (kind == Glm5NextW4A8Kind::kBf16) {
+    if (tensor.dtype == DataType::TYPE_INT8) {
+      return Status(RET_INVALID_ARGUMENT,
+                    fmt::format("GLM-5.3 w4a8_int4 ignore weight '{}' is INT8, expected bf16/fp32", weight_name));
+    }
+    return Status();
+  }
+
+  if (is_scale) {
+    if (tensor.dtype != DataType::TYPE_FP32) {
+      return Status(RET_INVALID_ARGUMENT,
+                    fmt::format("GLM-5.3 w4a8_int4 scale '{}' dtype {} is not fp32", weight_name, tensor.dtype));
+    }
+    if (tensor.shape.size() != 2 || tensor.shape[1] != 1) {
+      return Status(RET_INVALID_ARGUMENT,
+                    fmt::format("GLM-5.3 w4a8_int4 scale '{}' shape {} is not per-channel [out, 1]", weight_name,
+                                Vector2Str(tensor.shape)));
+    }
+    return Status();
+  }
+
+  if (tensor.dtype != DataType::TYPE_INT8 || tensor.shape.size() != 2) {
+    return Status(RET_INVALID_ARGUMENT,
+                  fmt::format("GLM-5.3 w4a8_int4 weight '{}' dtype {} shape {} is not a rank-2 INT8 matrix",
+                              weight_name, tensor.dtype, Vector2Str(tensor.shape)));
+  }
+
+  const size_t hidden = config.hidden_units;
+  const size_t inter = config.inter_size;
+  const size_t moe_inter = config.moe_config.moe_inter_size;
+  const size_t shared_inter = config.moe_config.shared_expert_inter_size;
+  const bool is_down = weight_name.find(".down_proj.weight") != std::string::npos;
+  const bool is_gate = weight_name.find(".gate_proj.weight") != std::string::npos;
+  const bool is_up = weight_name.find(".up_proj.weight") != std::string::npos;
+  const bool is_shared = weight_name.find(".shared_expert") != std::string::npos;
+
+  if (kind == Glm5NextW4A8Kind::kInt4Packed) {
+    if (weight_name.find(".mlp.experts.") == std::string::npos) {
+      return Status(RET_INVALID_ARGUMENT,
+                    fmt::format("GLM-5.3 w4a8_int4 packed INT4 is only for routed experts, got '{}'", weight_name));
+    }
+    if (is_down) {
+      const std::vector<size_t> expected = {hidden, moe_inter / 2};
+      if (tensor.shape != expected) {
+        return ShapeMismatch(weight_name, tensor, expected);
+      }
+    } else if (is_gate || is_up) {
+      const std::vector<size_t> expected = {moe_inter, hidden / 2};
+      if (tensor.shape != expected) {
+        return ShapeMismatch(weight_name, tensor, expected);
+      }
+    }
+    return Status();
+  }
+
+  // Unpacked INT8. K is the full logical width, not the packed expert width.
+  if (is_down && is_shared) {
+    const std::vector<size_t> expected = {hidden, shared_inter};
+    if (tensor.shape != expected) {
+      return ShapeMismatch(weight_name, tensor, expected);
+    }
+  } else if ((is_gate || is_up) && is_shared) {
+    const std::vector<size_t> expected = {shared_inter, hidden};
+    if (tensor.shape != expected) {
+      return ShapeMismatch(weight_name, tensor, expected);
+    }
+  } else if (is_down) {
+    const std::vector<size_t> expected = {hidden, inter};
+    if (tensor.shape != expected) {
+      return ShapeMismatch(weight_name, tensor, expected);
+    }
+  } else if (is_gate || is_up) {
+    const std::vector<size_t> expected = {inter, hidden};
+    if (tensor.shape != expected) {
+      return ShapeMismatch(weight_name, tensor, expected);
+    }
+  } else if (weight_name.find(".q_a_proj.weight") != std::string::npos) {
+    const std::vector<size_t> expected = {config.mla_config.q_lora_rank, hidden};
+    if (tensor.shape != expected) {
+      return ShapeMismatch(weight_name, tensor, expected);
+    }
+  }
+  return Status();
 }
 
 }  // namespace ksana_llm

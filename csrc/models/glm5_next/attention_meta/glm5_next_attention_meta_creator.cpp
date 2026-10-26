@@ -30,6 +30,14 @@ AttentionMetaCreator::MetaArrays Glm5NextAttentionMetaCreator::BuildAttentionMet
   auto& glm5_shared = static_cast<Glm5NextSharedAttentionMeta&>(shared_meta);
   // Reset kpool shared tensor cursors.
   glm5_shared.kpool.kpool_seq_lens_tensor.shape = {0};
+  glm5_shared.kpool.kpool_visible_lengths_tensor.shape = {0};
+  glm5_shared.kpool.kpool_tail_lengths_tensor.shape = {0};
+  glm5_shared.kpool.kpool_visible_row_data_tensor.shape = {0};
+  glm5_shared.kpool.kpool_local_lengths_tensor.shape = {0};
+  glm5_shared.kpool.kpool_query_starts_tensor.shape = {0};
+  glm5_shared.kpool.kpool_pages_tensor.shape = {0};
+  glm5_shared.kpool.kpool_qlod_tensor.shape = {0};
+  glm5_shared.kpool.kpool_kvlod_tensor.shape = {0};
   glm5_shared.kpool.kpool_state_indices_tensor.shape = {0};
   glm5_shared.kpool.assemble_plan_rows = 0;
   glm5_shared.kpool.tail_plan_rows = 0;

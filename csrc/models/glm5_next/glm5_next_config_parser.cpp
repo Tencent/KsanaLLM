@@ -89,6 +89,8 @@ Status Glm5NextConfigParser::ParseQuantConfig(const nlohmann::json& config_json,
       ParseAWQQuantConfig(quantization_config, glm5_next_config->moe != nullptr, glm5_next_config->quant_config);
     } else if (quant_method == "fp8") {
       ParseFP8QuantConfig(quantization_config, glm5_next_config->moe != nullptr, glm5_next_config->quant_config);
+    } else if (quant_method == "w4a8") {
+      ParseW4A8Int4QuantConfig(quantization_config, glm5_next_config->quant_config);
     } else if (quant_method == "compressed-tensors") {
       ParseCompressedTensorsQuantConfig(quantization_config, glm5_next_config->moe != nullptr,
                                         glm5_next_config->quant_config, glm5_next_config->sub_quant_configs);

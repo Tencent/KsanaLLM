@@ -100,7 +100,9 @@ class MhcLayerKunlunTest : public testing::Test {
 // Init must reject any hc_mult other than 4, the only size the Kunlun kernels are written for.
 TEST_F(MhcLayerKunlunTest, InitRejectsHcMultNotFour) {
   MhcLayer layer;
-  EXPECT_THROW(layer.Init(Params(/*hc_mult=*/2), runtime_config_, context_, 0), std::runtime_error);
+  const Status status = layer.Init(Params(/*hc_mult=*/2), runtime_config_, context_, 0);
+  EXPECT_FALSE(status.OK());
+  EXPECT_EQ(status.GetCode(), RET_INVALID_ARGUMENT);
 }
 
 // Initial forward replicates the hidden state into each of the hc_mult residual copies. Pure copy, so exact.
@@ -248,6 +250,108 @@ TEST_F(MhcLayerKunlunTest, FinalForwardWithoutHeadWeightsAveragesOverHcAxis) {
   }
   auto got = MhcBf16VecToFloat(MhcDownloadBf16(context_, out, kTokens * kHidden));
   EXPECT_LT(MhcMaxAbsErr(got, want), 2e-2f);
+}
+
+
+// GLM's decode path runs PreWithNorm once per sublayer and Post once after each
+// attention/FFN block; the earlier tests only covered the shifted (DeepSeek-V4.1)
+// entry points and the weightless final reduce. This drives the pair the model
+// actually calls, twice, so the shared scratch growth path and its reuse path
+// both run.
+TEST_F(MhcLayerKunlunTest, PreWithNormAndPostCoverTheGlmDecodePath) {
+  constexpr int64_t kTokens = 3;
+  std::mt19937 rng(61);
+  const int64_t hidden_flat = kHcMult * kHidden;
+  const size_t mixes = static_cast<size_t>((2 + kHcMult) * kHcMult);
+  auto x_host = MhcRandomBf16(rng, kTokens * hidden_flat, 1.0f);
+  auto norm_host = MhcRandomBf16(rng, kHidden, 1.0f);
+  std::vector<float> fn_full(mixes * static_cast<size_t>(hidden_flat));
+  for (auto& v : fn_full) v = std::uniform_real_distribution<float>(-0.05f, 0.05f)(rng);
+  std::vector<float> scale_host = {1.0f, 1.0f, 1.0f};
+  std::vector<float> base_host(mixes, 0.0f);
+
+  MhcLayer layer;
+  ASSERT_TRUE(layer.Init(Params(), runtime_config_, context_, 0).OK());
+
+  auto upload_f32 = [&](const std::vector<float>& host, std::vector<size_t> shape) {
+    Tensor t(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, shape);
+    MemcpyAsync(t.GetPtr<void>(), host.data(), host.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+    return t;
+  };
+  Tensor fn = upload_f32(fn_full, {mixes, static_cast<size_t>(hidden_flat)});
+  Tensor scale = upload_f32(scale_host, {3});
+  Tensor base = upload_f32(base_host, {mixes});
+  Tensor norm_w = MhcUploadBf16(context_, norm_host, {static_cast<size_t>(kHidden)});
+
+  for (int pass = 0; pass < 2; ++pass) {
+    Tensor hidden = MhcUploadBf16(context_, x_host, {kTokens, static_cast<size_t>(hidden_flat)});
+    Tensor out(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kTokens, static_cast<size_t>(kHidden)});
+    Tensor mix_h(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kTokens, mixes});
+    Tensor norm_buf(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kTokens});
+    Tensor h_post(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kTokens, kHcMult});
+    Tensor h_res(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kTokens, kHcMult * kHcMult});
+
+    ASSERT_TRUE(layer.ForwardPreWithNorm(&hidden, &fn, &scale, &base, &norm_w, &out, &mix_h, &norm_buf, &h_post,
+                                         &h_res)
+                    .OK())
+        << "pass " << pass;
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    EXPECT_EQ(out.shape, (std::vector<size_t>{kTokens, static_cast<size_t>(kHidden)}));
+    std::vector<float> got(kTokens * kHidden);
+    Memcpy(got.data(), out.GetPtr<void>(), got.size() * sizeof(bfloat16), MEMCPY_DEVICE_TO_HOST);
+    for (float v : got) {
+      EXPECT_TRUE(std::isfinite(v));
+    }
+
+    // Post consumes the mix buffers PreWithNorm produced and writes the expanded
+    // residual in place, so it is the second half of the same contract.
+    Tensor post_out(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kTokens, static_cast<size_t>(hidden_flat)});
+    // Post consumes the collapsed [tokens, hidden_dim] stream (the pre output),
+    // not the expanded residual input.
+    ASSERT_TRUE(layer.ForwardPost(&out, &h_post, &h_res, &post_out).OK()) << "pass " << pass;
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    EXPECT_EQ(post_out.shape, (std::vector<size_t>{kTokens, static_cast<size_t>(hidden_flat)}));
+    std::vector<float> post_got(kTokens * hidden_flat);
+    Memcpy(post_got.data(), post_out.GetPtr<void>(), post_got.size() * sizeof(bfloat16), MEMCPY_DEVICE_TO_HOST);
+    for (float v : post_got) {
+      EXPECT_TRUE(std::isfinite(v));
+    }
+  }
+}
+
+// GLM builds the last mHC block without hc_head weights; supplying them is a call
+// contract error, not a silently different reduction.
+TEST_F(MhcLayerKunlunTest, FinalForwardRejectsHeadWeights) {
+  constexpr int64_t kTokens = 1;
+  const int64_t hidden_flat = kHcMult * kHidden;
+  std::mt19937 rng(67);
+  auto x_host = MhcRandomBf16(rng, kTokens * hidden_flat, 1.0f);
+  std::vector<float> fn_full(static_cast<size_t>(hidden_flat), 0.1f);
+  std::vector<float> scale_host = {1.0f, 1.0f, 1.0f};
+  std::vector<float> base_host(static_cast<size_t>(kHcMult * kHcMult), 0.0f);
+
+  MhcLayer layer;
+  ASSERT_TRUE(layer.Init(Params(), runtime_config_, context_, 0).OK());
+  auto upload_f32 = [&](const std::vector<float>& host, std::vector<size_t> shape) {
+    Tensor t(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, shape);
+    MemcpyAsync(t.GetPtr<void>(), host.data(), host.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+    return t;
+  };
+  Tensor hidden = MhcUploadBf16(context_, x_host, {kTokens, static_cast<size_t>(hidden_flat)});
+  Tensor fn = upload_f32(fn_full, {1, static_cast<size_t>(hidden_flat)});
+  Tensor scale = upload_f32(scale_host, {3});
+  Tensor base = upload_f32(base_host, {static_cast<size_t>(kHcMult * kHcMult)});
+  Tensor out(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kTokens, static_cast<size_t>(kHidden)});
+  Tensor mix_h(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kTokens, 1});
+  Tensor norm_buf(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kTokens});
+
+  const Status status = layer.ForwardFinal(&hidden, &fn, &scale, &base, &out, &mix_h, &norm_buf);
+  EXPECT_FALSE(status.OK());
+  EXPECT_EQ(status.GetCode(), RET_INVALID_ARGUMENT);
 }
 
 }  // namespace ksana_llm

@@ -43,8 +43,8 @@ namespace {
 // The buffer is zeroed once at allocation, so any entry findmax leaves unwritten reads back as 0
 // rather than as uninitialised memory.
 //
-// Not thread-safe across host threads sharing one Context; the Kunlun backend drives a given context
-// from a single host thread (measured: the xdnn context sees exactly one).
+// Not thread-safe across host threads that share one Context: the Kunlun backend drives a
+// given context from a single host thread, which is what makes the unsynchronised map safe.
 constexpr size_t kAttnMaxPtrSlots = 2;  // 0 = q, 1 = k
 
 float* AcquireAttnMaxPtr(xdnn::Context* ctx, size_t slot) {
@@ -65,24 +65,34 @@ float* AcquireAttnMaxPtr(xdnn::Context* ctx, size_t slot) {
   }
 
   // Allocate, or reallocate if the required size grew.
+  const size_t grown = bytes + std::max<size_t>(bytes / 2, 4096);
   if (entry.buffer != nullptr) {
+    // findmax kernels already queued on ctx->xpu_stream may still read the cached
+    // block, and the Kunlun runtime has no stream-ordered free, so drain before
+    // the block can go back to the allocator (same guard as GrowDevice and
+    // EnsureScratch in the sparse MLA layer). If the wait fails the cached buffer
+    // is left alone: returning a fresh block here would lose the old one.
+    if (xpu_wait(ctx->xpu_stream) != 0) {
+      KLLM_LOG_ERROR << "Kunlun attention: could not drain the stream before growing the maxptr buffer";
+      return nullptr;
+    }
     xpu_free(entry.buffer);
     entry.buffer = nullptr;
     entry.bytes = 0;
   }
   void* buffer = nullptr;
-  if (xpu_malloc(&buffer, bytes) != 0 || buffer == nullptr) {
-    KLLM_LOG_ERROR << "Kunlun attention: failed to allocate the reusable maxptr buffer (" << bytes << " bytes)";
+  if (xpu_malloc(&buffer, grown) != 0 || buffer == nullptr) {
+    KLLM_LOG_ERROR << "Kunlun attention: failed to allocate the reusable maxptr buffer (" << grown << " bytes)";
     return nullptr;
   }
-  std::vector<char> zeros(bytes, 0);
-  if (xpu_memcpy(buffer, zeros.data(), bytes, XPU_HOST_TO_DEVICE) != 0) {
+  std::vector<char> zeros(grown, 0);
+  if (xpu_memcpy(buffer, zeros.data(), grown, XPU_HOST_TO_DEVICE) != 0) {
     KLLM_LOG_ERROR << "Kunlun attention: failed to zero the reusable maxptr buffer";
     xpu_free(buffer);
     return nullptr;
   }
   entry.buffer = buffer;
-  entry.bytes = bytes;
+  entry.bytes = grown;
   return reinterpret_cast<float*>(buffer);
 }
 
@@ -103,6 +113,22 @@ template int XpuRotaryEmbeddingNeox<float16>(xdnn::Context*, const int64_t*, flo
                                              int, int, int, int);
 template int XpuRotaryEmbeddingNeox<bfloat16>(xdnn::Context*, const int64_t*, bfloat16*, bfloat16*, const bfloat16*,
                                               int, int, int, int, int);
+
+template <typename T>
+int XpuRotaryEmbedding(xdnn::Context* ctx, const int64_t* positions, T* query, T* key, const T* cos_sin_cache,
+                       int rot_dim, int64_t query_stride, int64_t key_stride, int64_t head_stride, int num_heads,
+                       int num_kv_heads, int head_size, int64_t num_tokens, int64_t max_position, bool is_neox) {
+  return infer_ops::rotary_embedding<xdnn_t<T>, int64_t, xdnn_t<T>>(
+      ctx, positions, xcast_m(query), xcast_m(key), xcast(cos_sin_cache), rot_dim, query_stride, key_stride,
+      head_stride, num_heads, num_kv_heads, head_size, num_tokens, max_position, is_neox);
+}
+
+template int XpuRotaryEmbedding<float16>(xdnn::Context*, const int64_t*, float16*, float16*, const float16*, int,
+                                         int64_t, int64_t, int64_t, int, int, int, int64_t, int64_t, bool);
+template int XpuRotaryEmbedding<float>(xdnn::Context*, const int64_t*, float*, float*, const float*, int, int64_t,
+                                       int64_t, int64_t, int, int, int, int64_t, int64_t, bool);
+template int XpuRotaryEmbedding<bfloat16>(xdnn::Context*, const int64_t*, bfloat16*, bfloat16*, const bfloat16*, int,
+                                          int64_t, int64_t, int64_t, int, int, int, int64_t, int64_t, bool);
 
 // ── Fused Split + Norm + RoPE ────────────────────────────────────────────────
 

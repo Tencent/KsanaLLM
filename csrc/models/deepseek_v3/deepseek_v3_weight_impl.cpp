@@ -855,6 +855,18 @@ Status DeepSeekV3WeightImpl<T>::LoadInt4QuantWeight(std::unordered_map<std::stri
           }
           if (is_klx_scale) {
             eff_dtype = DataType::TYPE_FP32;
+            // Down-proj scale is [hidden, 1]; TP splits packed K, not this scale.
+            const size_t scale_cols = eff_shape1;
+            const size_t expert_bytes = hidden_units * scale_cols * type_size;
+            if (device_model_weights.find(down_experts_name) == device_model_weights.end()) {
+              device_model_weights[down_experts_name] =
+                  Tensor(MemoryLocation::LOCATION_DEVICE, eff_dtype, {num_experts_per_rank, hidden_units, scale_cols},
+                         nullptr, &(context_->device->GetMemoryManageStream()));
+            }
+            Tensor& down_scale_tensor = device_model_weights.at(down_experts_name);
+            MemcpyAsync(down_scale_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * expert_bytes, h2d_src_ptr,
+                        expert_bytes, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+            continue;
           }
 
           size_t down_inter_size_per_rank = DivRoundUp(eff_shape1, deepseek_v3_config->moe_tensor_para_size);

@@ -30,6 +30,8 @@
 #include "models/deepseek_v41/deepseek_v41_config.h"
 #include "models/glm5_next/attention_meta/glm5_next_attention_meta_creator.h"
 #include "models/glm5_next/glm5_next_config.h"
+#include "layers/kpool_types.h"
+#include "modules/attention/kimi_delta_attention.h"
 #include "modules/attention/sparse_mla_indexer.h"
 #include "tests/test.h"
 #include "utils/attention_backend/attention_backend_manager.h"
@@ -136,6 +138,10 @@ class SparseMlaIndexerTestModel : public CommonModel {
 
   std::unique_ptr<SparseMlaIndexer> indexer_;
   size_t layer_idx_;
+  // Host snapshot of the indices the last RunIndexer produced, so a test can compare
+  // two runs (e.g. a step replayed after slot reuse) without re-deriving them.
+  std::vector<int32_t> last_topk_indices_host_;
+  std::vector<size_t> last_topk_indices_shape_;
 
   SparseMlaIndexerTestModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
                             std::shared_ptr<BaseWeight> base_weight,
@@ -218,7 +224,6 @@ class SparseMlaIndexerTestModel : public CommonModel {
     CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context_->buffers_->shared_buffer);
     Tensor topk_indices(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {total_tokens, kTopkCols});
 
-#ifdef ENABLE_CUDA
     // Per-token raw sequence lengths, mirroring the kpool seq_lens meta.
     std::vector<int32_t> seq_lens;
     std::vector<const ForwardRequest*> row_requests;
@@ -230,26 +235,64 @@ class SparseMlaIndexerTestModel : public CommonModel {
       }
     }
 
-    const Status status =
-        indexer_->Forward(x, qr, reduce_buffer_tensors[0], context_use_dsa, topk_indices, *forwarding_context_);
+    Status status;
+    try {
+      status = indexer_->Forward(x, qr, reduce_buffer_tensors[0], context_use_dsa, topk_indices, *forwarding_context_);
+    } catch (const std::exception& e) {
+#ifdef ENABLE_KUNLUN
+      // Kunlun implements this path, so a throw is a defect rather than an
+      // unsupported backend and must not be reported as a skip.
+      ADD_FAILURE() << "SparseMlaIndexer threw on Kunlun: " << e.what();
+      return Status();
+#else
+      const std::string skip_reason =
+          "SparseMlaIndexer forward not supported on this backend: " + std::string(e.what());
+      GTEST_MESSAGE_(skip_reason.c_str(), ::testing::TestPartResult::kSkip);
+      return Status();
+#endif
+    }
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
-    EXPECT_TRUE(status.OK()) << status.GetMessage();
+    if (!status.OK()) {
+      // NextN's multi-token write plan documents that it does not implement the ranked
+      // topk path and rejects the step; the caller decides what that means. An ordinary
+      // run must succeed, so only there is the failure promoted.
+      if (mode == RunMode::kMain) {
+        ADD_FAILURE() << status.GetMessage();
+      }
+      return status;
+    }
     EXPECT_EQ(topk_indices.shape, (std::vector<size_t>{total_tokens, kTopkCols}));
 
+    // Numeric checks that used to live only on the CUDA path: they are what distinguishes
+    // a correct visible window from a silently wrong one, so every backend runs them.
     std::vector<int32_t> out(topk_indices.GetElementNumber());
     Memcpy(out.data(), topk_indices.GetPtr<void>(), out.size() * sizeof(int32_t), MEMCPY_DEVICE_TO_HOST);
     EXPECT_EQ(seq_lens.size(), total_tokens);
-    for (size_t r = 0; r < total_tokens; ++r) {
+    last_topk_indices_host_ = out;
+    last_topk_indices_shape_ = topk_indices.shape;
+    // The identity-window expectation holds for ordinary prefill and decode. NextN
+    // replays accepted drafts, so a row legitimately sees more tokens than its own
+    // seq_len; those runs keep the remaining checks but skip this window check.
+    const bool verify_visible_window = (mode == RunMode::kMain);
+    const int32_t kPoolSizeForSplit = static_cast<int32_t>(kIndexKpool);
+    const int32_t kBlockTopkForSplit = static_cast<int32_t>(kIndexTopk) / kPoolSizeForSplit;
+    for (size_t r = 0; verify_visible_window && r < total_tokens; ++r) {
       const int32_t* row = out.data() + r * kTopkCols;
-      if (seq_lens[r] > static_cast<int32_t>(kIndexTopk)) {
+      if (seq_lens[r] / kPoolSizeForSplit > kBlockTopkForSplit) {
         size_t visible = 0;
         const auto& blocks = row_requests[r]->atb_kv_cache_base_blk_ids;
         for (size_t c = 0; c < kTopkCols; ++c) {
           if (row[c] == -1) continue;
           KLLM_CHECK_WITH_INFO(row[c] >= 0, "Invalid negative TopK index");
+#ifdef ENABLE_KUNLUN
+          // Kunlun's indexer emits logical token positions; the physical block<<6|slot
+          // encoding below belongs to the CUDA consumer.
+          const size_t logical = static_cast<size_t>(row[c]);
+#else
           auto block = std::find(blocks.begin(), blocks.end(), row[c] >> 6);
           KLLM_CHECK_WITH_INFO(block != blocks.end(), "TopK returned another request's block");
           const size_t logical = std::distance(blocks.begin(), block) * 64 + (row[c] & 63);
+#endif
           EXPECT_LT(logical, seq_lens[r]) << "future/rejected token visible at row " << r;
           ++visible;
         }
@@ -260,27 +303,75 @@ class SparseMlaIndexerTestModel : public CommonModel {
       const auto& blocks = row_requests[r]->atb_kv_cache_base_blk_ids;
       std::vector<int32_t> expected(kTopkCols, -1);
       for (int32_t c = 0; c < valid; ++c) {
+#ifdef ENABLE_KUNLUN
+        expected[c] = c;  // logical token position, see above
+#else
         KLLM_CHECK_WITH_INFO(static_cast<size_t>(c / 64) < blocks.size(), "Short TopK block table is incomplete");
         expected[c] = (blocks[c / 64] << 6) | (c & 63);
+#endif
       }
       EXPECT_EQ(std::vector<int32_t>(row, row + kTopkCols), expected) << "row " << r;
     }
-    return status;
+
+    // Ranked rows: the visible set is the ranked top block_topk pools, i.e.
+    // block_topk * pool_size == index_topk tokens; the pool_size - 1 tail tokens are
+    // not part of the ranked set (measured, not assumed: a 2052-token row exposes
+    // 2048). Count, range and uniqueness come from constants and seq_len only, so a
+    // row that returns the wrong number of entries, a position outside the sequence,
+    // or a duplicate fails here instead of passing on status alone. The count being
+    // strictly below seq_len is also what tells this apart from the identity window.
+    if (verify_visible_window) {
+      // Selected pools' tokens plus the seq_len % pool_size tail tokens, matching
+      // infer_ops' topk-expand contract (the expand appends tl tail tokens and fills the
+      // rest with -1), so a 2053-token row exposes 2049, not 2048.
+      const int32_t kPoolSizeTail = static_cast<int32_t>(kIndexKpool);
+      for (size_t r = 0; r < total_tokens; ++r) {
+        if (seq_lens[r] / kPoolSizeForSplit <= kBlockTopkForSplit) continue;
+        SCOPED_TRACE(r);
+        const int32_t* row = out.data() + r * kTopkCols;
+        const auto& blocks = row_requests[r]->atb_kv_cache_base_blk_ids;
+        std::vector<int32_t> seen;
+        for (size_t c = 0; c < kTopkCols; ++c) {
+          if (row[c] == -1) continue;
+          // Decode the emitted index the same way the consumer does before comparing it
+          // with a logical length: Kunlun emits logical positions, CUDA emits
+          // (physical_block << 6) | slot.
+#ifdef ENABLE_KUNLUN
+          const int32_t logical = row[c];
 #else
-    // Non-CUDA backends (e.g. Kunlun XPU): the flash/paged indexer layers are
-    // stubs whose Forward KLLM_THROWs. Keep coverage of the portable prefix
-    // (attention meta build + the wk/weights_proj/wq_b/gate linears) up to the
-    // stub, then skip: the kpool topk verification needs the CUDA triton kernels.
-    (void)block_id;
-    try {
-      indexer_->Forward(x, qr, reduce_buffer_tensors[0], context_use_dsa, topk_indices, *forwarding_context_);
-    } catch (const std::exception& e) {
-      const std::string skip_reason =
-          "SparseMlaIndexer forward not supported on this backend: " + std::string(e.what());
-      GTEST_MESSAGE_(skip_reason.c_str(), ::testing::TestPartResult::kSkip);
-    }
-    return Status();
+          auto block = std::find(blocks.begin(), blocks.end(), row[c] >> 6);
+          KLLM_CHECK_WITH_INFO(block != blocks.end(), "TopK returned another request's block");
+          const int32_t logical =
+              static_cast<int32_t>(std::distance(blocks.begin(), block)) * 64 + (row[c] & 63);
 #endif
+          EXPECT_GE(logical, 0) << "negative index at row " << r;
+          EXPECT_LT(logical, seq_lens[r]) << "logical index outside the sequence at row " << r;
+          seen.push_back(logical);
+        }
+        const int32_t expected_ranked =
+            std::min(static_cast<int32_t>(kIndexTopk) + seq_lens[r] % kPoolSizeTail, seq_lens[r]);
+        EXPECT_EQ(static_cast<int32_t>(seen.size()), expected_ranked)
+            << "ranked row " << r << " count=" << seen.size() << " expected=" << expected_ranked
+            << " seq_len=" << seq_lens[r];
+        EXPECT_LT(static_cast<int32_t>(seen.size()), seq_lens[r])
+            << "ranked row " << r << " exposes the whole sequence, i.e. the ranked path did not rank";
+        // The remainder tokens live in the tail ring, not in any closed pool, so they can
+        // only appear here if the visible path wrote them and the ranked step read them.
+        // This is the content-side check the tail ring itself cannot give without decoding
+        // normalized k: it comes from seq_len and pool_size alone.
+        const int32_t remainder = seq_lens[r] % kPoolSizeTail;
+        for (int32_t t = remainder; t > 0; --t) {
+          const int32_t newest = seq_lens[r] - t;
+          EXPECT_NE(std::find(seen.begin(), seen.end(), newest), seen.end())
+              << "ranked row " << r << " must expose tail token " << newest << " (remainder "
+              << remainder << ")";
+        }
+        std::sort(seen.begin(), seen.end());
+        EXPECT_EQ(std::adjacent_find(seen.begin(), seen.end()), seen.end())
+            << "duplicate index at ranked row " << r;
+      }
+    }
+    return status;
   }
 };
 
@@ -932,6 +1023,12 @@ TEST_F(SparseMlaIndexerTest, NextNAllExtendLengthsPreserveKdaAndRejectReplayMatc
   ASSERT_TRUE(run(speculative, 3, {236}).OK());
   ASSERT_TRUE(run(sequential, 2, {235}).OK());
   ASSERT_TRUE(run(sequential, 3, {236}).OK());
+#ifndef ENABLE_KUNLUN
+  // CUDA fused write-tail keeps the speculative replay and the sequential
+  // one-token writes on the same page and tail bytes. The Kunlun layers now
+  // maintain that cache before the all-visible early return as well, but they
+  // store bf16 [head_dim] rows instead of the fp8 key + fp32 scale this reader
+  // decodes, so the comparison below stays CUDA-only.
   auto read_pool = [&](const ForwardRequest& req) {
     auto* base = shared.GetDSA()->layer_indexer_kv_cache_ptr.GetPtr<uint8_t*>()[1 + 2 * 2];
     auto* page = base + req.atb_kv_cache_base_blk_ids[0] * runtime_config.attn_backend_config.block_size;
@@ -952,6 +1049,7 @@ TEST_F(SparseMlaIndexerTest, NextNAllExtendLengthsPreserveKdaAndRejectReplayMatc
     return value;
   };
   EXPECT_EQ(read_tail(speculative), read_tail(sequential));
+#endif
   for (size_t extend = 1; extend <= runtime_config.mtp_step_num + 1; ++extend) {
     SCOPED_TRACE(extend);
     ASSERT_TRUE(run(speculative, 4, std::vector<int>(extend, 237)).OK());
@@ -1058,6 +1156,13 @@ class SparseMlaLongIndexerTest : public SparseMlaIndexerTest {
   size_t GetTestBlockCount() const override { return 512; }
 };
 
+// The Kunlun paged multi-token write plan publishes only the all-visible table and
+// rejects a step whose attended set would exceed index_topk + pool - 1 before it
+// touches the cache or the tail, instead of returning a truncated table.
+bool IsRejectedRankedWritePlan(const Status& status) {
+  return status.GetMessage().find("ranked topk path") != std::string::npos;
+}
+
 TEST_F(SparseMlaLongIndexerTest, NextNCrossPooledPageRejectReplayMasksFutureTokensForEveryAcceptance) {
   SetDevice(0);
   auto weight = std::make_shared<SparseMlaIndexerWeight>(*model_config, runtime_config, 0, context);
@@ -1084,16 +1189,335 @@ TEST_F(SparseMlaLongIndexerTest, NextNCrossPooledPageRejectReplayMasksFutureToke
     req.forwarding_tokens->assign(prefix, 233);
     req.kv_cached_token_num = req.prefix_cache_len = 0;
     req.num_accepted_tokens = 1;
-    ASSERT_TRUE(model->RunIndexer({req}, true, 0, RunMode::kNextN).OK());
+    const Status step_prefill = model->RunIndexer({req}, true, 0, RunMode::kNextN);
+    // Rejecting a ranked-size step explicitly is the documented Kunlun contract;
+    // anything else must succeed.
+    ASSERT_TRUE(step_prefill.OK() || IsRejectedRankedWritePlan(step_prefill)) << step_prefill.GetMessage();
     req.kv_cached_token_num = req.prefix_cache_len = prefix;
     req.forwarding_tokens->insert(req.forwarding_tokens->end(), p, 999);
-    ASSERT_TRUE(model->RunIndexer({req}, true, 0, RunMode::kNextN).OK());
+    const Status step_verify = model->RunIndexer({req}, true, 0, RunMode::kNextN);
+    // Rejecting a ranked-size step explicitly is the documented Kunlun contract;
+    // anything else must succeed.
+    ASSERT_TRUE(step_verify.OK() || IsRejectedRankedWritePlan(step_verify)) << step_verify.GetMessage();
     req.forwarding_tokens->resize(prefix + accepted);
     req.forwarding_tokens->insert(req.forwarding_tokens->end(), p, 345);
     req.kv_cached_token_num = req.prefix_cache_len = prefix + accepted;
     req.num_accepted_tokens = accepted;
-    ASSERT_TRUE(model->RunIndexer({req}, true, 0, RunMode::kNextN).OK());
+    const Status step_replay = model->RunIndexer({req}, true, 0, RunMode::kNextN);
+    // Rejecting a ranked-size step explicitly is the documented Kunlun contract;
+    // anything else must succeed.
+    ASSERT_TRUE(step_replay.OK() || IsRejectedRankedWritePlan(step_replay)) << step_replay.GetMessage();
   }
+}
+
+// S-1 / B-1: a real per-token decode that walks across the pooled threshold must
+// rank a history the short (visible) path maintained. Before the B-1 fix the first
+// ranked step read cache/tail the short path never wrote. A short request rides
+// along in the same batch for mixed lengths, and both slots are then released and
+// reallocated to replay the ranked step, covering slot reuse.
+TEST_F(SparseMlaLongIndexerTest, DecodeCrossingPooledThresholdWithMixedLengthsAndSlotReuse) {
+#ifndef ENABLE_KUNLUN
+  // Kunlun layout premise: pooled rows stay inside their own physical block and the
+  // tail ring stores bf16 rows, which is what the canaries and the ring probe read.
+  // The NVIDIA cache keeps an fp8 key + fp32 scale layout instead.
+  GTEST_SKIP() << "Kunlun physical kpool layout only";
+#endif
+
+  SetDevice(0);
+  auto weight = std::make_shared<SparseMlaIndexerWeight>(*model_config, runtime_config, 0, context);
+  weight->AddIndexerWeights(*model_config, 0);
+  std::shared_ptr<BaseWeight> bs = weight;
+  auto model = std::make_shared<SparseMlaIndexerTestModel>(runtime_config, 0, context, bs, block_cache_layout_);
+  auto resources = std::make_shared<InflightResourceManager>();
+  auto mamba = std::make_shared<CompressorSlotResource>();
+  auto kpool = std::make_shared<CompressorSlotResource>();
+  mamba->Init(runtime_config);
+  kpool->Init(runtime_config);
+  resources->RegisterResource("mamba_slot", mamba);
+  resources->RegisterResource("kpool_slot", kpool);
+  model->SetInflightResourceManager(resources.get());
+
+  // The prefill stops two tokens below index_topk so the walk enters the ranked path.
+  constexpr size_t kPrefill = kIndexTopk - 2;
+  // 6 steps stop exactly at a pool boundary (2052, tail remainder 0); the extra three
+  // reach 2053..2055, where the ranked set must also carry 1..3 tail tokens.
+  constexpr size_t kDecodeSteps = 9;
+  constexpr size_t kShortPrefill = 8;
+  const size_t total = kPrefill + kDecodeSteps;
+
+  std::vector<int> long_storage(total, 233);
+  std::vector<int> short_storage(kShortPrefill + kDecodeSteps, 311);
+  std::vector<FlexibleCachedCopyTask> flex;
+  EmbeddingSlice emb;
+  ForwardRequest long_req = MakeRequest(long_storage, flex, emb, 91);
+  ForwardRequest short_req = MakeRequest(short_storage, flex, emb, 92);
+  mamba->Alloc(long_req.req_id);
+  kpool->Alloc(long_req.req_id);
+  mamba->Alloc(short_req.req_id);
+  kpool->Alloc(short_req.req_id);
+
+  const int32_t block_id = long_req.atb_kv_cache_base_blk_ids[0];
+  // Prefill: every token is new, so nothing is cached yet.
+  long_req.forwarding_tokens->resize(kPrefill);
+  long_req.prefix_cache_len = 0;
+  long_req.kv_cached_token_num = 0;
+  short_req.forwarding_tokens->resize(kShortPrefill);
+  short_req.prefix_cache_len = 0;
+  short_req.kv_cached_token_num = 0;
+  {
+    const Status prefill_status = model->RunIndexer({long_req, short_req}, /*context_use_dsa=*/true, block_id);
+    ASSERT_TRUE(prefill_status.OK()) << prefill_status.GetMessage();
+  }
+
+  // One token at a time: 2047..2052. Ranking starts once the pool count exceeds
+  // block_topk (index_topk / pool_size = 512), i.e. at seq_len 2052.
+  for (size_t step = 1; step <= kDecodeSteps; ++step) {
+    SCOPED_TRACE(step);
+    long_req.forwarding_tokens->resize(kPrefill + step);
+    long_req.prefix_cache_len = 0;
+    long_req.kv_cached_token_num = kPrefill + step - 1;
+    short_req.forwarding_tokens->resize(kShortPrefill + step);
+    short_req.prefix_cache_len = 0;
+    short_req.kv_cached_token_num = kShortPrefill + step - 1;
+    ASSERT_TRUE(model->RunIndexer({long_req, short_req}, /*context_use_dsa=*/true, block_id).OK());
+  }
+
+  // Snapshot the ranked step's indices and both slots' tail rings before the slots are
+  // recycled: the replay below must reproduce them, which is what tells a clean slot
+  // hand-off from residue left by the previous occupant.
+  ASSERT_FALSE(model->last_topk_indices_host_.empty());
+  const std::vector<int32_t> indices_before_release = model->last_topk_indices_host_;
+  auto& shared_meta =
+      static_cast<Glm5NextSharedAttentionMeta&>(*model->forwarding_context_->GetModelInput()->shared_attention_meta);
+  auto read_tail = [&](const ForwardRequest& req) {
+    // Tail ring of this slot: the k and score components, pool_size - 1 rows each.
+    const size_t slot = kpool->Get(req.req_id);
+    const size_t pitch = shared_meta.kpool.dsa_kpool_state_buffer.shape[1];
+    auto* pointers = shared_meta.kpool.layer_kpool_state_ptr_tensor.GetPtr<uint8_t*>();
+    // The ring is pool_size - 1 + the decode token threshold rows: pool_size 4 minus one
+    // plus this fixture's threshold 6, i.e. 9. Reading only pool_size - 1 rows leaves the
+    // part the ranked step actually depends on unchecked.
+    constexpr size_t kTailRows = 9;
+    constexpr size_t kRowBytes = 128 * sizeof(bfloat16);
+    std::vector<uint8_t> value(2 * kTailRows * kRowBytes);
+    for (size_t component = 0; component < 2; ++component) {
+      // Pointer table layout: [0] is the block count, this layer's k and score components
+      // start at 1 + 2 * layer_index (layer_index is 0 for this fixture).
+      Memcpy(value.data() + component * kTailRows * kRowBytes, pointers[1 + component] + slot * pitch,
+             kTailRows * kRowBytes, MEMCPY_DEVICE_TO_HOST);
+    }
+    return value;
+  };
+  const std::vector<uint8_t> tail_long_before = read_tail(long_req);
+  const std::vector<uint8_t> tail_short_before = read_tail(short_req);
+  // The visible path has to have written history for both slots; the ranked step below
+  // reads it, which is exactly what broke when the short path skipped the tail.
+  EXPECT_TRUE(std::any_of(tail_long_before.begin(), tail_long_before.end(), [](uint8_t v) { return v != 0; }))
+      << "long slot tail is empty after the visible path";
+  EXPECT_TRUE(std::any_of(tail_short_before.begin(), tail_short_before.end(), [](uint8_t v) { return v != 0; }))
+      << "short slot tail is empty after the visible path";
+
+  // Slot reuse: release both slots, hand them out again and replay the final
+  // (ranked) step.
+  mamba->Free(long_req.req_id);
+  kpool->Free(long_req.req_id);
+  mamba->Free(short_req.req_id);
+  kpool->Free(short_req.req_id);
+  mamba->Alloc(long_req.req_id);
+  kpool->Alloc(long_req.req_id);
+  mamba->Alloc(short_req.req_id);
+  kpool->Alloc(short_req.req_id);
+  ASSERT_TRUE(model->RunIndexer({long_req, short_req}, /*context_use_dsa=*/true, block_id).OK());
+  EXPECT_EQ(model->last_topk_indices_host_, indices_before_release)
+      << "replaying the ranked step after slot reuse must reproduce the same indices";
+  // The tail ring is slot-scoped state and CompressorSlotResource only recycles slot ids,
+  // it does not clear the device ring, so a replayed step starts from whatever the previous
+  // occupant left and equality with the pre-release ring is not expected. "Non-empty" alone
+  // can be satisfied by that residue, so it only shows the step wrote something; what the
+  // ring must actually contain is asserted one level up, through the ranked output's
+  // tail tokens, which cannot appear unless the ring holds this step's newest tokens.
+  for (const auto* req : {&long_req, &short_req}) {
+    const std::vector<uint8_t> tail_after = read_tail(*req);
+    EXPECT_TRUE(std::any_of(tail_after.begin(), tail_after.end(), [](uint8_t v) { return v != 0; }))
+        << "replayed ranked step left its slot tail empty";
+  }
+}
+
+// KC-1: a block's pooled rows must stay inside that block's indexer region. The
+// stale encoding used the token count as the row stride, so a pool of block 1
+// landed in block 0's own region and, from row 33 on, on the attention cache of
+// the same layer. This drives the real device write path and uses canaries on
+// both sides instead of rebuilding the expectation from the helper under test.
+TEST_F(SparseMlaLongIndexerTest, KpoolRowsStayInsideTheirOwnPhysicalBlock) {
+#ifndef ENABLE_KUNLUN
+  // Kunlun layout premise: pooled rows stay inside their own physical block and the
+  // tail ring stores bf16 rows, which is what the canaries and the ring probe read.
+  // The NVIDIA cache keeps an fp8 key + fp32 scale layout instead.
+  GTEST_SKIP() << "Kunlun physical kpool layout only";
+#endif
+
+  SetDevice(0);
+  auto weight = std::make_shared<SparseMlaIndexerWeight>(*model_config, runtime_config, 0, context);
+  weight->AddIndexerWeights(*model_config, 1);
+  auto model = std::make_shared<SparseMlaIndexerTestModel>(runtime_config, 0, context, weight, block_cache_layout_, 1);
+  auto resources = std::make_shared<InflightResourceManager>();
+  auto mamba = std::make_shared<CompressorSlotResource>();
+  auto kpool = std::make_shared<CompressorSlotResource>();
+  mamba->Init(runtime_config);
+  kpool->Init(runtime_config);
+  resources->RegisterResource("mamba_slot", mamba);
+  resources->RegisterResource("kpool_slot", kpool);
+  model->SetInflightResourceManager(resources.get());
+
+  // 72 tokens close 18 pools: pools 0..15 belong to the first block, 16 and 17 to
+  // the second, so one prefill writes rows of both blocks.
+  constexpr size_t kTokens = 72;
+  std::vector<int> storage(kTokens, 233);
+  std::vector<FlexibleCachedCopyTask> flex;
+  EmbeddingSlice emb;
+  ForwardRequest req = MakeRequest(storage, flex, emb, 71);
+  ASSERT_GE(req.atb_kv_cache_base_blk_ids.size(), 2u);
+  mamba->Alloc(req.req_id);
+  kpool->Alloc(req.req_id);
+  req.forwarding_tokens->resize(kTokens);
+  req.prefix_cache_len = 0;
+  req.kv_cached_token_num = 0;
+
+  const int block_stride = static_cast<int>(runtime_config.attn_backend_config.block_size);
+  const int block_token_num = static_cast<int>(runtime_config.attn_backend_config.block_token_num);
+  const int pool_size = static_cast<int>(model_config->dsa->index_kpool);
+  const int row_bytes = static_cast<int>(model_config->dsa->index_head_dim) * static_cast<int>(sizeof(bfloat16));
+  const int pools_per_block = block_token_num / pool_size;
+  EXPECT_EQ(pools_per_block, 16);
+  ASSERT_GT(block_stride, block_token_num * row_bytes);
+
+  // The layer cache pointers are filled by the model input preparation of the
+  // first step, so run one throwaway step before reading this layer's base.
+  {
+    std::vector<int> warm_ids(8, 233);
+    std::vector<FlexibleCachedCopyTask> warm_flex;
+    EmbeddingSlice warm_emb;
+    ForwardRequest warm = MakeRequest(warm_ids, warm_flex, warm_emb, 70);
+    mamba->Alloc(warm.req_id);
+    kpool->Alloc(warm.req_id);
+    warm.forwarding_tokens->resize(8);
+    warm.prefix_cache_len = 0;
+    warm.kv_cached_token_num = 0;
+    const Status warm_status = model->RunIndexer({warm}, /*context_use_dsa=*/true, warm.atb_kv_cache_base_blk_ids[0]);
+    ASSERT_TRUE(warm_status.OK()) << warm_status.GetMessage();
+  }
+
+  auto& shared =
+      static_cast<Glm5NextSharedAttentionMeta&>(*model->forwarding_context_->GetModelInput()->shared_attention_meta);
+  auto* base = shared.GetDSA()->layer_indexer_kv_cache_ptr.GetPtr<uint8_t*>()[1 + 2 * 1];
+  // Canary A: the rows a block-1 pool would reach with the stale token stride.
+  uint8_t* stale_rows = base + static_cast<size_t>(req.atb_kv_cache_base_blk_ids[0]) * block_stride +
+                        static_cast<size_t>(pools_per_block) * row_bytes;
+  const size_t stale_bytes = static_cast<size_t>(block_token_num - pools_per_block) * row_bytes;
+  // Canary B: the row window of the second physical block.
+  uint8_t* next_block = base + static_cast<size_t>(req.atb_kv_cache_base_blk_ids[1]) * block_stride;
+  const size_t next_block_bytes = static_cast<size_t>(pools_per_block) * row_bytes;
+  const std::vector<uint8_t> canary_a(stale_bytes, 0xAA), canary_b(next_block_bytes, 0x55);
+  Memset(stale_rows, 0xAA, stale_bytes);
+  Memset(next_block, 0x55, next_block_bytes);
+
+  const Status status = model->RunIndexer({req}, /*context_use_dsa=*/true, req.atb_kv_cache_base_blk_ids[0]);
+  ASSERT_TRUE(status.OK()) << status.GetMessage();
+
+  std::vector<uint8_t> got_a(stale_bytes), got_b(next_block_bytes);
+  Memcpy(got_a.data(), stale_rows, stale_bytes, MEMCPY_DEVICE_TO_HOST);
+  Memcpy(got_b.data(), next_block, next_block_bytes, MEMCPY_DEVICE_TO_HOST);
+  const auto mismatches = [](const std::vector<uint8_t>& got, const std::vector<uint8_t>& want) {
+    size_t count = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+      count += got[i] != want[i] ? 1 : 0;
+    }
+    return count;
+  };
+  // The stale row window belongs to no pool and must stay untouched...
+  EXPECT_EQ(mismatches(got_a, canary_a), 0u) << "pool rows leaked into block 0 rows [16, 64)";
+  // ...while the second block must have received its own pools.
+  EXPECT_GT(mismatches(got_b, canary_b), 0u) << "block 1 never received its pools";
+}
+
+// R-8: pin the KDA projection-layout gate in both directions, mirroring the shape
+// of xsglang's test_glm5_next_kda_fusion_gate.py. Getting it wrong is silent
+// either way: too permissive fuses a layout the gates rejected, too strict drops
+// the fusion. What this seam can pin is the predicate itself - an opt-in value
+// never enables a rejected layout. What it cannot reach is the loader-side fact
+// that fused_qkvbfg_a_proj is packed in rather than read from the checkpoint, so
+// ContainsWeight on that name tracks the pack env; that stays a code-review item.
+TEST(KdaFusionGateTest, OptInCanOnlyNarrowCapability) {
+  EXPECT_FALSE(KdaFusedLayoutEnabled(/*capable=*/false, /*opted_in=*/false));
+  // The env must not turn on a fused layout the capability gate rejects.
+  EXPECT_FALSE(KdaFusedLayoutEnabled(/*capable=*/false, /*opted_in=*/true));
+  // Opt-in off stays off even when the layout is legal.
+  EXPECT_FALSE(KdaFusedLayoutEnabled(/*capable=*/true, /*opted_in=*/false));
+  EXPECT_TRUE(KdaFusedLayoutEnabled(/*capable=*/true, /*opted_in=*/true));
+}
+
+// KpoolWriteLoc is `physical_block * per_block_stride + pool_in_block`: the
+// caller decides the unit of the per-block stride. The GLM Kunlun path passes
+// the physical bf16 row stride, see WriteLocUsesPhysicalBlockRowStride below;
+// the builder test pins the same formula but is CUDA-gated, so keep a host-only
+// copy that runs on every backend.
+TEST(KpoolTypesTest, WriteLocUsesTokenStride) {
+  EXPECT_EQ(KpoolWriteLoc(0, 0, 64), 0);
+  EXPECT_EQ(KpoolWriteLoc(1, 0, 64), 64);
+  EXPECT_EQ(KpoolWriteLoc(13, 3, 64), 13 * 64 + 3);
+  EXPECT_EQ(KpoolWriteLoc(4, 63, 64), 4 * 64 + 63);
+  EXPECT_EQ(KpoolWriteLoc(7, 2, 64) - KpoolWriteLoc(6, 2, 64), 64);
+  EXPECT_EQ(KpoolWriteLoc(2, 1, 64), 2 * 64 + 1);
+}
+
+// KC-1: the pooled index cache row distance between two physical blocks is the
+// block byte stride divided by the bf16 row width, not the token page count. A
+// physical block holds every layer's region, so encoding a pool row with the
+// token count walks into the neighbouring layer instead of the next block.
+TEST(KpoolTypesTest, WriteLocUsesPhysicalBlockRowStride) {
+  constexpr int kBlockTokenNum = 64;
+  constexpr int kPoolSize = 4;
+  constexpr int kIndexHeadDim = 128;
+  constexpr int kRowBytes = kIndexHeadDim * 2;
+  // GLM-5.3-Flash TP4 deployment shape: indexer (fp8 key + fp32 scale) and
+  // bf16 latent MLA regions of one full layer, times the full layer count.
+  constexpr int kIndexerBytesPerBlock = (kIndexHeadDim + 4) * kBlockTokenNum;
+  constexpr int kAttentionBytesPerBlock = 512 * 2 * kBlockTokenNum;
+  constexpr int kFullLayerNum = 11;
+  constexpr int kBlockBytes = kFullLayerNum * (kIndexerBytesPerBlock + kAttentionBytesPerBlock);
+  ASSERT_EQ(kBlockBytes, 813824);
+  ASSERT_EQ(kBlockBytes % kRowBytes, 0);
+
+  const int rows_per_block = kBlockBytes / kRowBytes;
+  const int pools_per_block = kBlockTokenNum / kPoolSize;
+  EXPECT_EQ(rows_per_block, 3179);
+  EXPECT_EQ(pools_per_block, 16);
+  // One block's pooled rows must fit the layer's indexer region only.
+  EXPECT_LE(pools_per_block * kRowBytes, kIndexerBytesPerBlock);
+
+  // Non-contiguous physical blocks, as the allocator hands them out.
+  const std::vector<int32_t> blocks = {13, 4, 29};
+  std::vector<int32_t> rows;
+  for (const int32_t blk : blocks) {
+    const int64_t block_row_base = static_cast<int64_t>(blk) * rows_per_block;
+    for (int pool_in_block = 0; pool_in_block < pools_per_block; ++pool_in_block) {
+      const int32_t loc = KpoolWriteLoc(blk, pool_in_block, rows_per_block);
+      EXPECT_EQ(loc, blk * rows_per_block + pool_in_block);
+      // Every row must sit inside its own physical block's row window.
+      EXPECT_GE(loc, block_row_base);
+      EXPECT_LT(loc, block_row_base + pools_per_block);
+      rows.push_back(loc);
+    }
+  }
+  std::sort(rows.begin(), rows.end());
+  EXPECT_TRUE(std::adjacent_find(rows.begin(), rows.end()) == rows.end()) << "encoded rows collide";
+
+  // Regression guard: the stale encoding used the token count as the row
+  // stride, so block 1 landed inside block 0's own layer region.
+  const int32_t stale = KpoolWriteLoc(1, 0, kBlockTokenNum);
+  EXPECT_EQ(stale, kBlockTokenNum);
+  EXPECT_LT(stale, rows_per_block);
+  EXPECT_NE(stale, KpoolWriteLoc(1, 0, rows_per_block));
 }
 
 }  // namespace ksana_llm

@@ -6,8 +6,8 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <type_traits>
+#include <vector>
 
 #include "configure/environment.h"
 #include "device/kunlun/kunlun_device_context_impl.h"
@@ -21,6 +21,7 @@ namespace ksana_llm {
 namespace {
 
 bool UseFastBfp16Fc() { return IsEnvEnabled("USE_FAST_BFP16_FC") || IsEnvEnabled("KSANA_USE_FAST_BFP16_FC"); }
+
 
 }  // namespace
 
@@ -78,7 +79,33 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
 
   const T* x = input.GetPtr<T>();
   const T* w = weight.GetPtr<T>();
+  // Indexer weights_proj marks the output fp32. GEMM stays bf16, then cast, same as xsglang KLX `.float()`.
+  const bool fp32_out = std::is_same_v<T, bfloat16> && output.dtype == TYPE_FP32;
   T* y = output.GetPtr<T>();
+  if (fp32_out) {
+    const size_t count = static_cast<size_t>(m) * static_cast<size_t>(n);
+    if (fp32_out_bf16_.GetElementNumber() < count) {
+      fp32_out_bf16_.ReallocateMemory(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {count});
+    }
+    y = fp32_out_bf16_.GetPtr<T>();
+  }
+  auto finish = [&]() -> Status {
+    output.shape = {static_cast<size_t>(m), static_cast<size_t>(n)};
+    if (!fp32_out) {
+      output.dtype = input.dtype;
+      return Status();
+    }
+    namespace xpukernel = xpytorch::xpu::api;
+    auto* xpuctx = static_cast<xpukernel::Context*>(
+        context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
+    const int cret =
+        XpuCast<bfloat16, float>(xpuctx, reinterpret_cast<const bfloat16*>(y), output.GetPtr<float>(), m * n);
+    if (cret != 0) {
+      return Status(RET_RUNTIME_FAILED, fmt::format("XpuCast bf16->fp32 failed ret={}", cret));
+    }
+    output.dtype = TYPE_FP32;
+    return Status();
+  };
 
   if constexpr (std::is_same_v<T, bfloat16>) {
     if (use_fast_bfp16_fc_) {
@@ -110,9 +137,7 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
       if (ret != 0) {
         return Status(RET_RUNTIME_FAILED, fmt::format("XpuFcFusionXbf16 failed ret={}", ret));
       }
-      output.shape = {static_cast<size_t>(m), static_cast<size_t>(n)};
-      output.dtype = input.dtype;
-      return Status();
+      return finish();
     }
   }
 
@@ -125,10 +150,7 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
   if (ret != 0) {
     return Status(RET_RUNTIME_FAILED, "XpuFcFusion failed in MatMulLayer.");
   }
-
-  output.shape = {static_cast<size_t>(m), static_cast<size_t>(n)};
-  output.dtype = input.dtype;
-  return Status();
+  return finish();
 }
 
 }  // namespace ksana_llm

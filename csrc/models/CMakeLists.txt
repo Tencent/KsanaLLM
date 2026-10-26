@@ -93,6 +93,16 @@ if(WITH_STANDALONE_TEST)
       LIBS ${EAGLE3_DRAFT_TEST_LIBS})
     target_compile_definitions(eagle3_draft_weight_loader_test PRIVATE
       EAGLE3_TEST_TORCH_SITE_PACKAGES="${EAGLE3_TEST_TORCH_SITE_PACKAGES}")
+    # Registered for both backends: the GLM loader's name/shape/filter logic is
+    # host-only, and its GPU part is guarded inside the test source.
+    cpp_test(glm5_next_config_parser_test
+      SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/glm5_next_config_parser_test.cpp ${MODEL_TEST_MAIN}
+      DEPS ${MODELS_TEST_DEPS}
+      LIBS ${EAGLE3_DRAFT_TEST_LIBS})
+    cpp_test(glm5_next_weight_loader_test
+      SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/glm5_next_weight_loader_test.cpp ${MODEL_TEST_MAIN}
+      DEPS ${MODELS_TEST_DEPS}
+      LIBS ${EAGLE3_DRAFT_TEST_LIBS})
   endif()
   if(WITH_CUDA)
     cpp_test(fake_weight_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/fake_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
@@ -119,9 +129,7 @@ if(WITH_STANDALONE_TEST)
     cpp_test(deepseek_v41_late_layer_tail_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/attention_meta/deepseek_v41_late_layer_tail_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(deepseek_v41_compressor_builder_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/attention_meta/deepseek_v41_compressor_builder_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(deepseek_v41_mqa_builder_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/attention_meta/deepseek_v41_mqa_builder_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
-    cpp_test(glm5_next_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/glm5_next_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(kimi_linear_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/kimi_linear/kimi_linear_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
-    cpp_test(glm5_next_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/glm5_next_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(glm5_next_model_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/glm5_next_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     if(DEFINED SM AND "${SM}" STREQUAL "90a")
       cpp_test(mixtral_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/mixtral/mixtral_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

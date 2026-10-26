@@ -30,6 +30,14 @@ template <typename T>
 int XpuRotaryEmbeddingNeox(xdnn::Context* ctx, const int64_t* positions, T* query, T* key, const T* cos_sin_cache,
                            int rot_dim, int num_heads, int num_kv_heads, int head_size, int num_tokens);
 
+// In-place RoPE on the leading `rot_dim` of each head. cos_sin_cache is
+// [max_position, rot_dim] with the first half cos and the second half sin.
+// is_neox selects NeoX (half) or GPT-J (adjacent) pairing.
+template <typename T>
+int XpuRotaryEmbedding(xdnn::Context* ctx, const int64_t* positions, T* query, T* key, const T* cos_sin_cache,
+                       int rot_dim, int64_t query_stride, int64_t key_stride, int64_t head_stride, int num_heads,
+                       int num_kv_heads, int head_size, int64_t num_tokens, int64_t max_position, bool is_neox);
+
 // flash attention (prefill/context): pass qlod/kvlod for prefill, block_table for decode.
 template <typename T, typename TCACHE, typename TID = int32_t>
 int XpuFlashAttentionContext(xdnn::Context* ctx, const T* q, const T* k, const T* v, const TCACHE* k_cache,

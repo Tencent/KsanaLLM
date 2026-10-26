@@ -128,13 +128,27 @@ Status FlashMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
     sparse_inputs.kv_list = &model_input->flash_meta->kv_list;
     sparse_inputs.prefix_offsets = &model_input->dp_input_prefix_uint64_tensor;
     sparse_inputs.seqlens_without_prefix = &model_input->dp_prefill_q_offset_uint64_tensor;
+#ifdef ENABLE_KUNLUN
+    sparse_inputs.qlod_host = &model_input->dp_prefill_q_offset_int32_host_tensor;
+    sparse_inputs.qlod_device = &model_input->dp_prefill_q_offset_int32_tensor;
+    sparse_inputs.prefix_host = &model_input->dp_input_prefix_int32_host_tensor;
+    sparse_inputs.block_table_host =
+        model_input->flash_meta->block_table_host.empty() ? nullptr : model_input->flash_meta->block_table_host.data();
+    sparse_inputs.block_table_host_count = model_input->flash_meta->block_table_host.size();
+#endif
     sparse_inputs.cache_offset = &model_input->flash_meta->kv_cache_offset;
     sparse_inputs.layer_kv_cache = &standard_shared.layer_kv_cache_ptr;
+    sparse_inputs.block_table = &model_input->flash_meta->block_table;
     sparse_inputs.tile_scheduler_metadata = &flash_mla.tile_scheduler_metadata;
     sparse_inputs.num_splits = &flash_mla.num_splits;
     sparse_inputs.indices = &indices_tensor;
     STATUS_CHECK_RETURN(flash_sparse_mla_attention_layer_->Forward(sparse_inputs, &output_tensors[0]));
+#ifdef ENABLE_CUDA
+    // shape[2] is the CUDA flash_mla/DSA "meta initialized" flag. On Kunlun,
+    // PrepareFlashMla is a no-op and this tensor has an empty shape — writing
+    // shape[2] segfaults after the first sparse prefill returns.
     flash_mla.tile_scheduler_metadata.shape[2] = 1;
+#endif
     return Status();
   } else {
     // When prefix cache hits, the following proj must be applied after fetching the prefix from kv cache

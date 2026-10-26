@@ -3,6 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
+
 #include "layers/attention_layer.h"
 
 namespace ksana_llm {
@@ -23,6 +25,11 @@ struct PagedSparseMlaAttentionInputs {
   const Tensor* tile_scheduler_metadata;
   const Tensor* num_splits;
   const Tensor* indices;
+  // Optional host mirrors. When both cover this batch, decode does not copy them back.
+  const int32_t* kv_len_host = nullptr;
+  size_t kv_len_host_count = 0;
+  const int32_t* block_table_host = nullptr;
+  size_t block_table_host_count = 0;
 };
 
 class PagedSparseMlaAttentionLayer : public AttentionLayer {

@@ -46,7 +46,6 @@ Status KunlunInt8MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight
 
   const T* x = input.GetPtr<T>();
   const int8_t* w = weight.GetPtr<int8_t>();
-  // Scale accessed via weight_scales pointer (bound during weight post-processing)
   const float* scale_w = weight.weight_scales->GetPtr<float>();
   T* y = output.GetPtr<T>();
 

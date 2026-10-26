@@ -21,6 +21,20 @@ struct KpoolSharedAttentionMeta {
   // Pre-allocated shared backing tensors (per-batch views are sliced from these)
   Tensor kpool_seq_lens_tensor;       // DEVICE, INT32, [max_step_token_num]
   Tensor kpool_state_indices_tensor;  // DEVICE, INT32, [max_batch_size]
+  // Per-token pool count and tail-ring remainder, derived once per step.
+  Tensor kpool_visible_lengths_tensor;  // DEVICE, INT32, [max_step_token_num]
+  Tensor kpool_tail_lengths_tensor;     // DEVICE, INT32, [max_step_token_num]
+  // Packed [lengths, {0, rows}, pool_lengths, tail_remainders] for the all-visible
+  // kpool expand path. Same rows and same numbers as the two arrays above, built
+  // once per step so no indexer layer has to pack and upload it again.
+  Tensor kpool_visible_row_data_tensor;  // DEVICE, INT32, [max_step_token_num * 3 + 2]
+  // Per-token prefix length inside its own request: row r of the dense top-k ranks
+  // exactly this many columns, so the kernel needs no causal mask.
+  Tensor kpool_local_lengths_tensor;  // DEVICE, INT32, [max_step_token_num]
+  Tensor kpool_query_starts_tensor;     // DEVICE, INT32, [max_batch_size + 1]
+  Tensor kpool_pages_tensor;            // DEVICE, INT32, [max_batch_size * max page stride]
+  Tensor kpool_qlod_tensor;             // DEVICE, INT32, [2 * max_batch_size]
+  Tensor kpool_kvlod_tensor;            // DEVICE, INT32, [2 * max_batch_size]
 
   KpoolAssemblePlan assemble_plan;         // DEVICE, INT32, [max_assemble_plan_rows]
   KpoolTailScatterPlan tail_scatter_plan;  // DEVICE, INT32, [max_tail_plan_rows]
@@ -43,6 +57,20 @@ struct KpoolAttentionMeta {
   // Per-token raw sequence lengths.
   Tensor kpool_seq_lens_tensor;  // [dp_context_tokens / dp_decode_tokens], int32, device
   std::vector<int32_t> kpool_seq_lens_host;
+  // Derived from the lengths above, once per step for every layer.
+  Tensor kpool_visible_lengths_tensor;  // same shape, int32, device
+  Tensor kpool_tail_lengths_tensor;     // same shape, int32, device
+  Tensor kpool_visible_row_data_tensor;  // [rows * 3 + 2], int32, device
+  Tensor kpool_local_lengths_tensor;     // [rows], int32, device
+  // Request boundaries and the identity page table, built once per step.
+  std::vector<int32_t> kpool_query_starts_host;  // [batch + 1], host
+  Tensor kpool_query_starts_tensor;              // same shape, int32, device
+  Tensor kpool_pages_tensor;                     // [batch, page_stride], int32, device
+  // Per-request LoD pairs {0, rows} and {0, pooled_len}, host and device.
+  std::vector<int32_t> kpool_qlod_host;
+  std::vector<int32_t> kpool_kvlod_host;
+  Tensor kpool_qlod_tensor;
+  Tensor kpool_kvlod_tensor;
 
   // Per-request fused write plan for multi-token paged buckets.
   KpoolWritePlan write_plan;

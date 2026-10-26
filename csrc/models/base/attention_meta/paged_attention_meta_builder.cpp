@@ -49,6 +49,7 @@ void StandardPagedAttentionMetaBuilder::PrepareInputLength(PagedAttentionMeta& m
   }
 
   KLLM_LOG_DEBUG << "input_length_host " << standard_shared.input_length_host;
+  meta.input_length_host.assign(standard_shared.input_length_host.begin(), standard_shared.input_length_host.end());
   meta.input_length = standard_shared.input_length.GetView({standard_shared.input_length_host.size()},
                                                            standard_shared.input_length.shape[0]);
   standard_shared.input_length.shape[0] += meta.input_length.GetElementNumber();

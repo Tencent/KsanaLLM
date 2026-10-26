@@ -10,7 +10,7 @@
 
 | 名称 | 含义 | 语义说明 | 出现的 wrapper |
 |------|------|----------|----------------|
-| `T` | 主计算 / 激活类型 | fp16 / bf16 / fp32，kernel 的核心元素类型；输入输出同类型时统一用 `T` | 全部 |
+| `T` | 主计算 / 激活类型 | fp16 / bf16 / fp32，kernel 的核心元素类型；输入输出同类型时统一用 `T`；DSA wrapper 的 q/k/kv/out 共用 `T`，当前仅实例化 bf16，weights/logits/lse 保持 float | 全部（含 dsa_indexer） |
 | `TW` | 权重类型 (weight) | GEMM/FC 权重、rmsnorm 权重；常默认 `= float` | basic, attention |
 | `TGEMM` | GEMM 内部量化 / 中间累加类型 | FC 内部量化路径，默认 `= int16_t` | basic |
 | `TID` | 索引 / ID 类型 | token id、position、topk_index、gather/scatter 下标；int32/int64 | basic, attention, moe |

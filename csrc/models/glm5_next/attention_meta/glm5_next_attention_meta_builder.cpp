@@ -9,6 +9,8 @@
 #include <algorithm>
 
 #include "configure/environment.h"
+#include "device/device_types.h"
+#include "layers/kpool_types.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "utils/logger.h"
 
@@ -73,6 +75,25 @@ void Glm5NextFlashAttentionMetaBuilder::PrepareKpoolPlan(Glm5NextFlashAttentionM
                        "(WireInflightResources not called).");
   const int pool_size = static_cast<int>(config_.model_config.dsa ? config_.model_config.dsa->index_kpool : 1);
   const size_t block_token_num = config_.runtime_config.attn_backend_config.block_token_num;
+#if defined(ENABLE_KUNLUN)
+  // Kunlun: the pooled index cache stores one bf16 [index_head_dim] row per pool,
+  // while a physical DSA cache block holds every layer's region: this layer's next
+  // block starts `attn_backend_config.block_size` bytes later. One block therefore
+  // holds block_token_num / pool_size pools and index_rows_per_block rows of the
+  // bf16 row space, so KpoolWriteLoc's last argument is the physical row stride.
+  KLLM_CHECK_WITH_INFO(config_.model_config.dsa->index_head_dim > 0 &&
+                           config_.runtime_config.attn_backend_config.block_size > 0,
+                       "GLM kpool needs a positive index head dim and DSA block byte size");
+  const int32_t index_rows_per_block = static_cast<int32_t>(
+      config_.runtime_config.attn_backend_config.block_size /
+      (config_.model_config.dsa->index_head_dim * GetTypeSize(TYPE_BF16)));
+  const int pools_per_block = std::max(static_cast<int>(block_token_num) / pool_size, 1);
+#else
+  // Other backends keep the original slot encoding that their consumers expect:
+  // block_token_num slots per page and location = block * block_token_num + slot.
+  const int32_t index_rows_per_block = static_cast<int32_t>(block_token_num);
+  const int pools_per_block = static_cast<int>(block_token_num);
+#endif
   auto& shared_kpool = glm5_shared.kpool;
   auto& kpool = meta.kpool;
   const int slot_capacity = static_cast<int>(shared_kpool.dsa_kpool_state_buffer.shape[0]);
@@ -106,10 +127,11 @@ void Glm5NextFlashAttentionMetaBuilder::PrepareKpoolPlan(Glm5NextFlashAttentionM
       kpool.kpool_assemble_chunk_src_start_host.push_back(q_offset + std::max(0, p * pool_size - first_slot));
       const int pool_id = base_pool + p;
       kpool.kpool_assemble_tail_logical_base_host.push_back(pool_id * pool_size);
-      const size_t blk = static_cast<size_t>(pool_id) / block_token_num;
+      const size_t blk = static_cast<size_t>(pool_id) / pools_per_block;
       KLLM_CHECK_WITH_INFO(blk < req->atb_kv_cache_base_blk_ids.size(),
                            "GLM kpool pool write is outside the block table");
-      const int32_t write_loc = req->atb_kv_cache_base_blk_ids[blk] * block_token_num + pool_id % block_token_num;
+      const int32_t write_loc =
+          KpoolWriteLoc(req->atb_kv_cache_base_blk_ids[blk], pool_id % pools_per_block, index_rows_per_block);
       kpool.kpool_assemble_write_loc_host.push_back(write_loc);
     }
 
@@ -164,13 +186,25 @@ void Glm5NextFlashAttentionMetaBuilder::PrepareKpoolPlan(Glm5NextFlashAttentionM
 void Glm5NextFlashAttentionMetaBuilder::PrepareKpoolSeqLens(Glm5NextFlashAttentionMeta& meta,
                                                             Glm5NextSharedAttentionMeta& glm5_shared) {
   meta.kpool.kpool_seq_lens_host.clear();
+  std::vector<int32_t> local_lengths;
   for (const auto* req : meta.dp_reqs) {
     const int seq_len = static_cast<int>(req->forwarding_tokens->size());
     const int extend_len = static_cast<int>(req->GetInputIdsLength());
     const int prefix_len = seq_len - extend_len;
     for (int i = 1; i <= extend_len; ++i) {
       meta.kpool.kpool_seq_lens_host.push_back(prefix_len + i);
+      // Same loop, same length: row i-1 of this request keeps i columns.
+      local_lengths.push_back(i);
     }
+  }
+  if (!local_lengths.empty() && glm5_shared.kpool.kpool_local_lengths_tensor.GetPtr<void>() != nullptr) {
+    meta.kpool.kpool_local_lengths_tensor = glm5_shared.kpool.kpool_local_lengths_tensor.GetView(
+        {local_lengths.size()}, glm5_shared.kpool.kpool_local_lengths_tensor.shape[0]);
+    glm5_shared.kpool.kpool_local_lengths_tensor.shape[0] +=
+        meta.kpool.kpool_local_lengths_tensor.GetElementNumber();
+    MemcpyAsync(meta.kpool.kpool_local_lengths_tensor.GetPtr<void>(), local_lengths.data(),
+                local_lengths.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                config_.context->device->GetH2DStream());
   }
 
   meta.kpool.kpool_seq_lens_tensor = glm5_shared.kpool.kpool_seq_lens_tensor.GetView(
@@ -179,6 +213,121 @@ void Glm5NextFlashAttentionMetaBuilder::PrepareKpoolSeqLens(Glm5NextFlashAttenti
   MemcpyAsync(meta.kpool.kpool_seq_lens_tensor.GetPtr<void>(), meta.kpool.kpool_seq_lens_host.data(),
               meta.kpool.kpool_seq_lens_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
               config_.context->device->GetH2DStream());
+#if defined(ENABLE_KUNLUN)
+  // The pool count and the tail-ring remainder follow from the same per-token
+  // lengths, so derive them here once instead of in every indexer layer.
+  const int pool_size =
+      static_cast<int>(config_.model_config.dsa ? config_.model_config.dsa->index_kpool : 1);
+  const size_t tokens = meta.kpool.kpool_seq_lens_host.size();
+  std::vector<int32_t> visible_host(tokens);
+  std::vector<int32_t> tail_remainder_host(tokens);
+  for (size_t i = 0; i < tokens; ++i) {
+    visible_host[i] = meta.kpool.kpool_seq_lens_host[i] / pool_size;
+    tail_remainder_host[i] = meta.kpool.kpool_seq_lens_host[i] % pool_size;
+  }
+  meta.kpool.kpool_visible_lengths_tensor = glm5_shared.kpool.kpool_visible_lengths_tensor.GetView(
+      {tokens}, glm5_shared.kpool.kpool_visible_lengths_tensor.shape[0]);
+  glm5_shared.kpool.kpool_visible_lengths_tensor.shape[0] += meta.kpool.kpool_visible_lengths_tensor.GetElementNumber();
+  MemcpyAsync(meta.kpool.kpool_visible_lengths_tensor.GetPtr<void>(), visible_host.data(),
+              visible_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+              config_.context->device->GetH2DStream());
+  meta.kpool.kpool_tail_lengths_tensor = glm5_shared.kpool.kpool_tail_lengths_tensor.GetView(
+      {tokens}, glm5_shared.kpool.kpool_tail_lengths_tensor.shape[0]);
+  glm5_shared.kpool.kpool_tail_lengths_tensor.shape[0] += meta.kpool.kpool_tail_lengths_tensor.GetElementNumber();
+  MemcpyAsync(meta.kpool.kpool_tail_lengths_tensor.GetPtr<void>(), tail_remainder_host.data(),
+              tail_remainder_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+              config_.context->device->GetH2DStream());
+  // The all-visible expand path reads those same numbers packed in one buffer:
+  // [lengths, {0, rows}, pool counts, tail remainders]. Build it here so no indexer
+  // layer has to repack and upload it. Lengths are clamped to the width the expand
+  // kernel accepts; a step whose longest request is wider than that never enters the
+  // path, so it is skipped instead of uploaded.
+  const int index_topk = static_cast<int>(config_.model_config.dsa ? config_.model_config.dsa->index_topk : 0);
+  const int visible_width = index_topk + pool_size - 1;
+  int longest = 0;
+  for (size_t i = 0; i < tokens; ++i) {
+    longest = std::max(longest, meta.kpool.kpool_seq_lens_host[i]);
+  }
+  meta.kpool.kpool_visible_row_data_tensor = Tensor();
+  if (visible_width > 0 && longest <= visible_width &&
+      glm5_shared.kpool.kpool_visible_row_data_tensor.GetPtr<void>() != nullptr) {
+    const size_t packed_rows = tokens;
+    std::vector<int32_t> packed_host(packed_rows * 3 + 2, 0);
+    for (size_t i = 0; i < packed_rows; ++i) {
+      const int32_t len = std::min(meta.kpool.kpool_seq_lens_host[i], visible_width);
+      packed_host[i] = len;
+      packed_host[packed_rows + 2 + i] = len / pool_size;
+      packed_host[2 * packed_rows + 2 + i] = len % pool_size;
+    }
+    packed_host[packed_rows] = 0;
+    packed_host[packed_rows + 1] = static_cast<int32_t>(packed_rows);
+    meta.kpool.kpool_visible_row_data_tensor = glm5_shared.kpool.kpool_visible_row_data_tensor.GetView(
+        {packed_host.size()}, glm5_shared.kpool.kpool_visible_row_data_tensor.shape[0]);
+    glm5_shared.kpool.kpool_visible_row_data_tensor.shape[0] +=
+        meta.kpool.kpool_visible_row_data_tensor.GetElementNumber();
+    MemcpyAsync(meta.kpool.kpool_visible_row_data_tensor.GetPtr<void>(), packed_host.data(),
+                packed_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                config_.context->device->GetH2DStream());
+  }
+  // These copies share the H2D stream with kpool_seq_lens_tensor above and are
+  // recorded before h2d_atb_event (model_input PrepareATBKVCache), which layer 0
+  // waits on before any attention kernel, so no extra drain is needed here.
+  // Request boundaries and the identity page table depend only on the request
+  // shapes, so build them here instead of in every indexer layer.
+  meta.kpool.kpool_query_starts_host.assign(1, 0);
+  for (const auto* req : meta.dp_reqs) {
+    meta.kpool.kpool_query_starts_host.push_back(meta.kpool.kpool_query_starts_host.back() +
+                                                 static_cast<int32_t>(req->GetInputIdsLength()));
+  }
+  const size_t starts = meta.kpool.kpool_query_starts_host.size();
+  meta.kpool.kpool_query_starts_tensor = glm5_shared.kpool.kpool_query_starts_tensor.GetView(
+      {starts}, glm5_shared.kpool.kpool_query_starts_tensor.shape[0]);
+  glm5_shared.kpool.kpool_query_starts_tensor.shape[0] +=
+      meta.kpool.kpool_query_starts_tensor.GetElementNumber();
+  MemcpyAsync(meta.kpool.kpool_query_starts_tensor.GetPtr<void>(), meta.kpool.kpool_query_starts_host.data(),
+              starts * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, config_.context->device->GetH2DStream());
+
+  int max_seq = 0;
+  for (size_t i = 0; i < tokens; ++i) {
+    max_seq = std::max(max_seq, meta.kpool.kpool_seq_lens_host[i]);
+  }
+  const int page_stride = std::max((max_seq + kKpoolPageSize - 1) / kKpoolPageSize, 1);
+  const size_t requests = meta.dp_reqs.size();
+  std::vector<int32_t> pages_host(requests * static_cast<size_t>(page_stride));
+  for (size_t seq = 0; seq < requests; ++seq) {
+    for (int page = 0; page < page_stride; ++page) {
+      pages_host[seq * static_cast<size_t>(page_stride) + page] = page;
+    }
+  }
+  meta.kpool.kpool_pages_tensor = glm5_shared.kpool.kpool_pages_tensor.GetView(
+      {pages_host.size()}, glm5_shared.kpool.kpool_pages_tensor.shape[0]);
+  glm5_shared.kpool.kpool_pages_tensor.shape[0] += meta.kpool.kpool_pages_tensor.GetElementNumber();
+  MemcpyAsync(meta.kpool.kpool_pages_tensor.GetPtr<void>(), pages_host.data(),
+              pages_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+              config_.context->device->GetH2DStream());
+  // Per-request LoD pairs. Both members follow from the boundaries and the
+  // per-token lengths above, so they are step-invariant.
+  meta.kpool.kpool_qlod_host.assign(2 * requests, 0);
+  meta.kpool.kpool_kvlod_host.assign(2 * requests, 0);
+  for (size_t seq = 0; seq < requests; ++seq) {
+    const int32_t begin = meta.kpool.kpool_query_starts_host[seq];
+    const int32_t end = meta.kpool.kpool_query_starts_host[seq + 1];
+    meta.kpool.kpool_qlod_host[2 * seq + 1] = end - begin;
+    meta.kpool.kpool_kvlod_host[2 * seq + 1] =
+        end > begin ? meta.kpool.kpool_seq_lens_host[end - 1] / pool_size : 0;
+  }
+  const size_t lods = meta.kpool.kpool_qlod_host.size();
+  meta.kpool.kpool_qlod_tensor = glm5_shared.kpool.kpool_qlod_tensor.GetView(
+      {lods}, glm5_shared.kpool.kpool_qlod_tensor.shape[0]);
+  glm5_shared.kpool.kpool_qlod_tensor.shape[0] += meta.kpool.kpool_qlod_tensor.GetElementNumber();
+  MemcpyAsync(meta.kpool.kpool_qlod_tensor.GetPtr<void>(), meta.kpool.kpool_qlod_host.data(),
+              lods * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, config_.context->device->GetH2DStream());
+  meta.kpool.kpool_kvlod_tensor = glm5_shared.kpool.kpool_kvlod_tensor.GetView(
+      {lods}, glm5_shared.kpool.kpool_kvlod_tensor.shape[0]);
+  glm5_shared.kpool.kpool_kvlod_tensor.shape[0] += meta.kpool.kpool_kvlod_tensor.GetElementNumber();
+  MemcpyAsync(meta.kpool.kpool_kvlod_tensor.GetPtr<void>(), meta.kpool.kpool_kvlod_host.data(),
+              lods * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, config_.context->device->GetH2DStream());
+#endif
 }
 
 // ── Paged builder ──────────────────────────────────────────────────────────
@@ -218,7 +367,22 @@ void Glm5NextPagedAttentionMetaBuilder::PrepareKpoolWritePlan(Glm5NextPagedAtten
   const size_t offset = shared.write_plan_rows;
   const size_t max_closed_pools = shared.write_plan.write_loc.shape[1];
   const size_t pool_size = config_.model_config.dsa->index_kpool;
-  const size_t block_size = config_.runtime_config.attn_backend_config.block_token_num;
+  const size_t block_token_num = config_.runtime_config.attn_backend_config.block_token_num;
+#if defined(ENABLE_KUNLUN)
+  // See PrepareKpoolPlan: on Kunlun one physical block holds pools_per_block pools
+  // and starts index_rows_per_block rows later in this layer's bf16 row space.
+  KLLM_CHECK_WITH_INFO(config_.model_config.dsa->index_head_dim > 0 &&
+                           config_.runtime_config.attn_backend_config.block_size > 0,
+                       "GLM kpool needs a positive index head dim and DSA block byte size");
+  const int32_t index_rows_per_block = static_cast<int32_t>(
+      config_.runtime_config.attn_backend_config.block_size /
+      (config_.model_config.dsa->index_head_dim * GetTypeSize(TYPE_BF16)));
+  const size_t pools_per_block = std::max<size_t>(block_token_num / pool_size, 1);
+#else
+  // Other backends keep the original slot encoding; see PrepareKpoolPlan.
+  const int32_t index_rows_per_block = static_cast<int32_t>(block_token_num);
+  const size_t pools_per_block = block_token_num;
+#endif
   KLLM_CHECK_WITH_INFO(offset + batch <= shared.write_plan.req.shape[0], "GLM kpool write plan capacity exceeded");
   kpool.kpool_write_req_host.resize(batch);
   kpool.kpool_write_start_host.resize(batch);
@@ -238,10 +402,11 @@ void Glm5NextPagedAttentionMetaBuilder::PrepareKpoolWritePlan(Glm5NextPagedAtten
     KLLM_CHECK_WITH_INFO(n_pool <= max_closed_pools, "GLM kpool write plan pool capacity exceeded");
     for (size_t p = 0; p < n_pool; ++p) {
       const size_t pool_id = base_pool + p;
-      KLLM_CHECK_WITH_INFO(pool_id / block_size < req->atb_kv_cache_base_blk_ids.size(),
+      KLLM_CHECK_WITH_INFO(pool_id / pools_per_block < req->atb_kv_cache_base_blk_ids.size(),
                            "GLM kpool pool write is outside the block table");
       kpool.kpool_write_loc_host[b * max_closed_pools + p] =
-          req->atb_kv_cache_base_blk_ids[pool_id / block_size] * block_size + pool_id % block_size;
+          KpoolWriteLoc(req->atb_kv_cache_base_blk_ids[pool_id / pools_per_block],
+                        static_cast<int>(pool_id % pools_per_block), index_rows_per_block);
     }
   }
   auto upload = [&](const std::vector<int32_t>& host, Tensor& view) {

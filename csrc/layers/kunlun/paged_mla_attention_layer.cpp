@@ -123,7 +123,10 @@ Status PagedMlaAttentionLayer::ForwardT(const PagedMlaAttentionInputs& inputs, T
   int ret = 0;
 
   // Step 2: Prepare k = [total_tokens, kv_lora_rank + qk_rope_head_dim]
-  if (k_pe_tensor.shape[1] == kv_lora_rank_ + qk_rope_head_dim_) {
+  // Pure-nope (GLM-5-next): the compressed latent is already the full key.
+  if (qk_rope_head_dim_ == 0) {
+    k_workspace = const_cast<T*>(compressed_kv_ptr);
+  } else if (k_pe_tensor.shape[1] == kv_lora_rank_ + qk_rope_head_dim_) {
     // rmsnorm_split_col path: k_pe_tensor is already the full latent_cache [tokens, kv_lora+rope]
     // Safe to use in-place: prefill already consumed the buffer, decode pages don't overlap.
     k_workspace = const_cast<T*>(k_pe_tensor.GetPtr<T>());
@@ -161,7 +164,9 @@ Status PagedMlaAttentionLayer::ForwardT(const PagedMlaAttentionInputs& inputs, T
   // key rope is rotated in place on k_workspace (bf16). Non-fast keeps the single-type in-place RoPE.
   // All kernel params use reinterpret_cast to fixed types, so plain if suffices — no if constexpr
   // needed. Upper layer guarantees enable_fast_xbfp16_attn_ is true only when T == bfloat16.
-  if (enable_fast_xbfp16_attn_) {
+  if (qk_rope_head_dim_ == 0) {
+    ret = 0;
+  } else if (enable_fast_xbfp16_attn_) {
     ret = XpuDpskDecodeRotaryEmbeddingV2<bfloat16, xbfloat16_t, float, int64_t>(
         xctx, reinterpret_cast<const bfloat16*>(q_pe_ptr),          // query_in: raw q (bf16)
         reinterpret_cast<xbfloat16_t*>(q_nope_tensor.GetPtr<T>()),  // query_out: q_nope (xbf16), rope tail

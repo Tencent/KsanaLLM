@@ -223,8 +223,7 @@ Status Glm5NextMtpLayer::Forward(std::vector<Tensor>& residual_buffer, Forwardin
 Glm5NextModel::Glm5NextModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
                              std::shared_ptr<BaseWeight> base_weight,
                              std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : CommonModel(runtime_config, rank, context),
-      first_k_dense_replace_(base_model_config_->moe ? base_model_config_->moe->first_k_dense_replace : 0) {
+    : CommonModel(runtime_config, rank, context) {
   ModelRunConfig model_run_config;
   model_run_config.position_encoding =
       base_model_config_->mla->mla_use_nope ? PositionEncoding::NO_ROPE : PositionEncoding::ROPE;

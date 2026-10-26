@@ -61,8 +61,11 @@ int XpuMoeFfnPreSorted(xdnn::Context* ctx, const T* x, const TID* index, const i
 
 // swiglu: SiLU(gate) * up 融合激活
 // x [m, 2*n] → z [m, n]  (turn=true 表示 x 的 layout 是 [gate|up] interleaved)
+// `limit` > 0 enables the activation limit; `limit_mode` selects the gate side
+// (0: post-silu, 1: gate = min(gate, limit), 2: gate = clamp(gate, -limit, limit)),
+// while `up` is always clamped to [-limit, limit]. See infer_ops.h.
 template <typename T>
-int XpuSwiglu(xdnn::Context* ctx, const T* x, T* z, int64_t m, int64_t n);
+int XpuSwiglu(xdnn::Context* ctx, const T* x, T* z, int64_t m, int64_t n, float limit = 0.0f, int limit_mode = 0);
 
 // fast_swiglu: 使用 xdnn::fast_swiglu 优化版本 (对应 XSGL_FAST_SWIGLU=1)
 // x [m, 2*n] → z [m, n]
@@ -207,9 +210,10 @@ int XpuMoeFcFusionInt8(xdnn::Context* ctx, const int8_t* input, const int8_t* we
 
 // silu_and_mul_quant_unt: Fused SwiGLU + per-token INT8 quantization
 // x [m, n] (where n = 2*ffn_hidden) → y [m, n/2, int8] + scale [m]
+// limit>0 matches xsglang klx_fused_moe swiglu_limit (hard clamp inside the op).
 template <typename T>
 int XpuSiluAndMulQuantUnt(xdnn::Context* ctx, const T* x, int8_t* y, float* scale, int64_t m, int64_t n, int64_t max_m,
-                          const int32_t* recv_counts);
+                          const int32_t* recv_counts, float limit = 0.f);
 
 // moe_ep_ffn_post_fusion with float topk_score: EP-aware weighted reduce
 // Wraps infer_ops::moe_ep_ffn_post_fusion (handles float → T score cast internally).

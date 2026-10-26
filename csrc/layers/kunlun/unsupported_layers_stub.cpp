@@ -11,59 +11,14 @@
 #include "layers/dspark_layer.h"
 #include "layers/engram_compute.h"
 #include "layers/flash_dsv4_attention_layer.h"
-#include "layers/flash_sparse_mla_attention_layer.h"
-#include "layers/flash_sparse_mla_indexer_layer.h"
 #include "layers/gated_deltanet_layer.h"
-#include "layers/kda_attention_layer.h"
 #include "layers/mem_adjuster_layer.h"
-#include "layers/mhc_layer.h"
 #include "layers/mla_output_gate_layer.h"
 #include "layers/paged_dsv4_attention_layer.h"
-#include "layers/paged_sparse_mla_attention_layer.h"
-#include "layers/paged_sparse_mla_indexer_layer.h"
 #include "layers/situ_mul_layer.h"
 #include "modules/attention/gated_deltanet_attention.h"
 
 namespace ksana_llm {
-
-// FlashSparseMlaAttentionLayer
-Status FlashSparseMlaAttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
-                                          std::shared_ptr<Context> context, int rank) {
-  return AttentionLayer::Init(parameters, runtime_config, context, rank);
-}
-Status FlashSparseMlaAttentionLayer::Forward(const FlashSparseMlaAttentionInputs&, Tensor*) {
-  KLLM_THROW("FlashSparseMlaAttentionLayer not supported on Kunlun.");
-}
-size_t FlashSparseMlaAttentionLayer::GetWorkspaceSize() { return 0; }
-
-// FlashSparseMlaIndexerLayer
-Status FlashSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
-                                        std::shared_ptr<Context> context, int rank) {
-  return BaseLayer::Init(parameters, runtime_config, context, rank);
-}
-Status FlashSparseMlaIndexerLayer::Forward(const FlashSparseMlaIndexerParams&, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("FlashSparseMlaIndexerLayer not supported on Kunlun.");
-}
-size_t FlashSparseMlaIndexerLayer::GetWorkspaceSize() { return 0; }
-
-// PagedSparseMlaAttentionLayer
-Status PagedSparseMlaAttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
-                                          std::shared_ptr<Context> context, int rank) {
-  return AttentionLayer::Init(parameters, runtime_config, context, rank);
-}
-Status PagedSparseMlaAttentionLayer::Forward(const PagedSparseMlaAttentionInputs&, Tensor*) {
-  KLLM_THROW("PagedSparseMlaAttentionLayer not supported on Kunlun.");
-}
-
-// PagedSparseMlaIndexerLayer
-Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
-                                        std::shared_ptr<Context> context, int rank) {
-  return BaseLayer::Init(parameters, runtime_config, context, rank);
-}
-Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams&, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("PagedSparseMlaIndexerLayer not supported on Kunlun.");
-}
-size_t PagedSparseMlaIndexerLayer::GetWorkspaceSize() { return 0; }
 
 // AttnResLayer
 Status AttnResLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -123,22 +78,6 @@ Status PagedDsv4AttentionLayer::Init(const std::vector<std::any>& parameters, co
 }
 Status PagedDsv4AttentionLayer::Forward(const Dsv4AttentionInputs&, Tensor*) {
   KLLM_THROW("PagedDsv4AttentionLayer not supported on Kunlun.");
-}
-
-// KdaAttentionLayer
-Status KdaAttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
-                               std::shared_ptr<Context> context, int rank) {
-  return BaseLayer::Init(parameters, runtime_config, context, rank);
-}
-size_t KdaAttentionLayer::GetWorkspaceSize() { return 0; }
-Status KdaAttentionLayer::ForwardPrefill(const KdaPrefillInputs&, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("KdaAttentionLayer not supported on Kunlun.");
-}
-Status KdaAttentionLayer::ForwardDecode(const KdaDecodeInputs&, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("KdaAttentionLayer not supported on Kunlun.");
-}
-Status KdaAttentionLayer::ForwardVerify(const KdaVerifyInputs&, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("KdaAttentionLayer not supported on Kunlun.");
 }
 
 // CompressorLayer

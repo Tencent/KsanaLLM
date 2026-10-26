@@ -17,6 +17,7 @@
 #include "configure/environment.h"
 #include "configure/global_context.h"
 #include "device/device_utils.h"
+#include "layers/kpool_types.h"
 #include "device/nvidia/nccl_utils.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/glm5_next/attention_meta/glm5_next_attention_meta.h"
@@ -97,6 +98,18 @@ Glm5NextSharedAttentionMeta MakeGlm5NextSharedMeta(const RuntimeConfig& runtime_
   kpool.dsa_kpool_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {max_batch_size, 32});
   kpool.kpool_seq_lens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   kpool.kpool_state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
+  // The per-step arrays PrepareKpoolSeqLens derives; Init sizes them the same way.
+  kpool.kpool_visible_lengths_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  kpool.kpool_tail_lengths_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  kpool.kpool_visible_row_data_tensor =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num * 3 + 2});
+  kpool.kpool_local_lengths_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  kpool.kpool_query_starts_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1});
+  const size_t max_page_stride =
+      (static_cast<size_t>(runtime_config.max_seq_len) + kKpoolPageSize - 1) / kKpoolPageSize;
+  kpool.kpool_pages_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * max_page_stride});
+  kpool.kpool_qlod_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2 * max_batch_size});
+  kpool.kpool_kvlod_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2 * max_batch_size});
   kpool.write_plan.req = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
   kpool.write_plan.write_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
   kpool.write_plan.write_loc = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size, max_closed_pools});
@@ -109,7 +122,23 @@ Glm5NextSharedAttentionMeta MakeGlm5NextSharedMeta(const RuntimeConfig& runtime_
   kpool.tail_scatter_plan.dst_logical_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_tail_rows});
   kpool.tail_scatter_plan.chunk_src_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_tail_rows});
   kpool.tail_scatter_plan.n_write = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_tail_rows});
+  // Every builder step takes a view at offset shape[0] and then advances it, so a
+  // fixture has to start each of those cursors at 0 exactly like
+  // Glm5NextAttentionMetaCreator::BuildAttentionMetas does. Leaving one at its
+  // allocation size makes the first GetView point one buffer past the end, which
+  // shows up as a cudaErrorInvalidValue abort instead of a test assertion.
+  // Copies this list: kpool_seq_lens, visible_lengths, tail_lengths,
+  // visible_row_data, local_lengths, query_starts, pages, qlod, kvlod,
+  // state_indices.
   kpool.kpool_seq_lens_tensor.shape = {0};
+  kpool.kpool_visible_lengths_tensor.shape = {0};
+  kpool.kpool_tail_lengths_tensor.shape = {0};
+  kpool.kpool_visible_row_data_tensor.shape = {0};
+  kpool.kpool_local_lengths_tensor.shape = {0};
+  kpool.kpool_query_starts_tensor.shape = {0};
+  kpool.kpool_pages_tensor.shape = {0};
+  kpool.kpool_qlod_tensor.shape = {0};
+  kpool.kpool_kvlod_tensor.shape = {0};
   kpool.kpool_state_indices_tensor.shape = {0};
   kpool.assemble_plan_rows = 0;
   kpool.tail_plan_rows = 0;
@@ -193,10 +222,15 @@ class Glm5NextAttentionMetaBuilderTest : public testing::Test {
     runtime_config_.max_seq_len = 4096;
     runtime_config_.max_step_token_num = 64;
     runtime_config_.attn_backend_config.block_token_num = 64;  // GLM kpool: token blocks hold 64 tokens.
+    // A physical DSA cache block holds every layer's region, so this layer's next
+    // block starts block_size (813824) bytes later. The pooled cache rows are
+    // bf16 [index_head_dim] wide, so the row stride is block_size / (128 * 2).
+    runtime_config_.attn_backend_config.block_size = 813824;
     // kpool pool size = 4; shared meta Init reads the config from Environment.
     model_config_ = std::make_shared<Glm5NextConfig>();
     model_config_->dsa = &model_config_->dsa_config;
     model_config_->dsa_config.index_kpool = 4;
+    model_config_->dsa_config.index_head_dim = 128;
     env->SetBaseModelConfig(model_config_);
   }
 
@@ -315,7 +349,21 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, PagedWritePlanMatchesTokenOracleForEver
           for (int position = l; position < l + static_cast<int>(e); ++position) {
             if ((position + 1) % 4 != 0) continue;
             const int pool_id = position / 4;
-            expected_loc[b * width + closed++] = req.atb_kv_cache_base_blk_ids[pool_id / 64] * 64 + pool_id % 64;
+            // Independent of KpoolWriteLoc, and per backend: on Kunlun a physical
+            // block holds block_token_num / pool_size pools and the next block
+            // starts kIndexRowsPerBlock bf16 rows later; other backends keep the
+            // slot encoding. Either way a wrong stride or a wrong pool-per-block
+            // count fails here instead of agreeing with the helper it tests.
+#if defined(ENABLE_KUNLUN)
+            constexpr int kPoolsPerBlock = 64 / 4;
+            constexpr int kIndexRowsPerBlock = 813824 / (128 * 2);
+#else
+            constexpr int kPoolsPerBlock = 64;
+            constexpr int kIndexRowsPerBlock = 64;
+#endif
+            expected_loc[b * width + closed++] =
+                req.atb_kv_cache_base_blk_ids[pool_id / kPoolsPerBlock] * kIndexRowsPerBlock +
+                static_cast<int32_t>(pool_id % kPoolsPerBlock);
           }
         }
         EXPECT_EQ(meta.kpool.kpool_write_req_host, (std::vector<int32_t>{slots.Get(7), slots.Get(11)}));
@@ -443,6 +491,44 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, Flash_PrepareKpoolSeqLens_Mixed) {
 
   EXPECT_EQ(meta.kpool.kpool_seq_lens_host, (std::vector<int32_t>{1, 2, 3, 4, 5, 9, 10, 11}));
   EXPECT_EQ(meta.kpool.kpool_seq_lens_tensor.shape, (std::vector<size_t>{8}));
+
+  // The all-visible path reads one packed buffer built from the same lengths:
+  // [lengths, {0, rows}, pool counts, tail remainders], pool size 4. Only the
+  // Kunlun build packs it (the expand kernel it feeds is Kunlun-only), so the
+  // other backends must not assert on it.
+#if defined(ENABLE_KUNLUN)
+  ASSERT_EQ(meta.kpool.kpool_visible_row_data_tensor.shape, (std::vector<size_t>{8 * 3 + 2}));
+  std::vector<int32_t> packed(8 * 3 + 2, 0);
+  Memcpy(packed.data(), meta.kpool.kpool_visible_row_data_tensor.GetPtr<void>(), packed.size() * sizeof(int32_t),
+         MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(packed, (std::vector<int32_t>{1, 2, 3, 4, 5, 9, 10, 11, 0, 8, 0, 0, 0, 1, 1, 2, 2, 2, 1, 2, 3, 0, 1, 1, 2,
+                                          3}));
+#else
+  EXPECT_EQ(meta.kpool.kpool_visible_row_data_tensor.GetPtr<void>(), nullptr);
+#endif
+}
+
+// A request wider than the expand kernel's width never enters the all-visible
+// path, so the builder must skip packing instead of tripping the packer's range
+// check (which throws rather than returning).
+TEST_F(Glm5NextAttentionMetaBuilderTest, Flash_PrepareKpoolSeqLens_SkipsRowsWiderThanTheExpandWidth) {
+  reqs_ = {MakeReq(4, 2050, 0)};
+
+  Glm5NextSharedAttentionMeta glm5_shared = MakeGlm5NextSharedMeta(runtime_config_);
+
+  Glm5NextFlashAttentionMeta meta;
+  for (auto& r : reqs_) {
+    meta.dp_reqs.push_back(&r);
+  }
+
+  auto config = MakeConfig();
+  TestGlm5NextFlashBuilder builder(config);
+  builder.PrepareKpoolSeqLens(meta, glm5_shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+
+  EXPECT_EQ(meta.kpool.kpool_visible_row_data_tensor.GetPtr<void>(), nullptr);
+  EXPECT_TRUE(meta.kpool.kpool_visible_row_data_tensor.shape.empty() ||
+              meta.kpool.kpool_visible_row_data_tensor.shape[0] == 0);
 }
 
 // ── Paged PrepareKpool ───────────────────────────────────────────────────────
@@ -541,6 +627,20 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, SharedInit_ScoreOffsetMismatchThrows) {
 
   Glm5NextSharedAttentionMeta glm5_shared;
   EXPECT_THROW(glm5_shared.Init(runtime_config_, /*layer_num_on_node=*/1, /*rank=*/0, layout), std::runtime_error);
+}
+
+// The kpool address is physical_block * per_block_stride + pool_in_block; the
+// caller supplies the unit of the per-block stride. The GLM Kunlun path passes
+// the physical bf16 row stride (block_size / (index_head_dim * 2)), see
+// WriteLocUsesPhysicalBlockRowStride in sparse_mla_indexer_test.cpp. This pins
+// the formula itself, independent of any builder wiring.
+TEST_F(Glm5NextAttentionMetaBuilderTest, KpoolWriteLocUsesTokenStride) {
+  EXPECT_EQ(KpoolWriteLoc(0, 0, 64), 0);
+  EXPECT_EQ(KpoolWriteLoc(1, 0, 64), 64);
+  EXPECT_EQ(KpoolWriteLoc(13, 3, 64), 13 * 64 + 3);
+  EXPECT_EQ(KpoolWriteLoc(4, 63, 64), 4 * 64 + 63);
+  EXPECT_EQ(KpoolWriteLoc(7, 2, 64) - KpoolWriteLoc(6, 2, 64), 64);
+  EXPECT_EQ(KpoolWriteLoc(2, 1, 64), 2 * 64 + 1);
 }
 
 }  // namespace ksana_llm

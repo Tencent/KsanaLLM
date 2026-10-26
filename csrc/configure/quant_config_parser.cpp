@@ -68,6 +68,26 @@ void ParseW4A8KlxQuantConfig(QuantConfig &quant_config) {
   KLLM_LOG_INFO << "using quant model, quant method W4A8_KLX (Kunlun format)";
 }
 
+void ParseW4A8Int4QuantConfig(const nlohmann::json &config_json, QuantConfig &quant_config) {
+  ParseW4A8KlxQuantConfig(quant_config);
+  quant_config.bits = config_json.value("bits", static_cast<size_t>(4));
+  // Per-channel scale, not GPTQ groups.
+  quant_config.group_size = 0;
+  quant_config.input_scale = false;
+  quant_config.desc_act = false;
+  quant_config.enable_moe_int4 = true;
+  quant_config.expert_dtype = "w4a8_int4";
+  if (config_json.contains("modules_to_not_convert") && config_json.at("modules_to_not_convert").is_array()) {
+    quant_config.pattern_layers = config_json.at("modules_to_not_convert").get<std::vector<std::string>>();
+  }
+  if (config_json.contains("ignore") && config_json.at("ignore").is_array()) {
+    quant_config.ignored_layers = config_json.at("ignore").get<std::vector<std::string>>();
+  }
+  KLLM_LOG_INFO << fmt::format(
+      "w4a8_int4: bits={}, int8 modules_to_not_convert={}, bf16 ignore={}, experts packed int4", quant_config.bits,
+      quant_config.pattern_layers.size(), quant_config.ignored_layers.size());
+}
+
 bool IsW4A8KlxWeightScaleKey(const std::string &weight_name) {
   // Must contain a literal ".weight_scale" component and not be a block-wise FP8 "_inv" scale, whose name
   // ("...weight_scale_inv") contains ".weight_scale" as a substring.

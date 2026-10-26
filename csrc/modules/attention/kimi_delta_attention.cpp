@@ -10,14 +10,32 @@
 #include <string>
 #include <vector>
 
+#include "device/device_utils.h"
 #include "models/base/buffer_manager.h"
 #include "models/base/forwarding_context.h"
 #include "models/kimi_k3/attention_meta/kimi_k3_attention_meta.h"
 #include "profiler/profile_event.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
+#include "utils/utils.h"
+
+#ifdef ENABLE_KUNLUN
+#include "device/kunlun/kunlun_device_context_impl.h"
+#include "kernels/kunlun/basic_kernel_wrapper.h"
+namespace xpukernel = xpytorch::xpu::api;
+#endif
 
 namespace ksana_llm {
+
+namespace {
+// One base-aligned device buffer shared by every KDA layer. The N=6416 GEMM is correct
+// at the base of an allocation; a mid-buffer offset leaves f_a NaNs, and writing the
+// IPC reduce buffer makes the following allreduce come out as NaN.
+Tensor& FusedAWorkspace() {
+  static Tensor workspace;
+  return workspace;
+}
+}  // namespace
 
 KimiDeltaAttention::KimiDeltaAttention(int layer_idx, LayerCreationContext& creation_context,
                                        ModelCreationConfig& model_creation_config)
@@ -34,18 +52,65 @@ KimiDeltaAttention::KimiDeltaAttention(int layer_idx, LayerCreationContext& crea
   local_proj_size_ = n_local_heads_ * head_dim_;
 
   const std::string attn_prefix = fmt::format("model.layers.{}.self_attn", layer_idx);
-  if (use_full_rank_gate_) {
+  const std::string fused_a_name = attn_prefix + ".fused_qkvbfg_a_proj.weight";
+  const std::string f_b_name = attn_prefix + ".f_b_proj.weight";
+  const std::string g_b_name = attn_prefix + ".g_b_proj.weight";
+  // Capability gate first, like xsglang's glm5_next.py:468-490 in structure: the
+  // layout must be legal before the switch is consulted. The inputs differ from
+  // xsglang: there is no per-weight quantisation query here, the gate layout must
+  // not be full-rank, and fused_qkvbfg_a_proj is created by the loader while
+  // packing (glm5_next_weight_loader.cpp), so its ContainsWeight result follows
+  // the pack env rather than the checkpoint. f_b/g/b are real checkpoint entries.
+  // KSANA_KDA_FUSED_A is then ANDed on top, so it can only turn the layout off.
+  const bool fused_a_capable = !use_full_rank_gate_ &&
+                               creation_context.base_weight->ContainsWeight(fused_a_name) &&
+                               creation_context.base_weight->ContainsWeight(f_b_name) &&
+                               creation_context.base_weight->ContainsWeight(g_b_name);
+  const bool fused_a_opted_in = IsEnvEnabled("KSANA_KDA_FUSED_A");
+  use_fused_qkvbfg_ = KdaFusedLayoutEnabled(fused_a_capable, fused_a_opted_in);
+  // Log the chosen layout unconditionally on rank 0, like xsglang's
+  // log_info_on_rank0, so the arm actually in use is visible in the server log.
+  if (creation_context.rank == 0) {
+    static bool layout_logged = false;
+    if (!layout_logged) {
+      layout_logged = true;
+      KLLM_LOG_INFO << "KDA projection layout: "
+                    << (use_fused_qkvbfg_ ? "full" : (fused_a_capable ? "split (opt-in off)" : "split (no capability)"))
+                    << " (KSANA_KDA_FUSED_A=" << (fused_a_opted_in ? 1 : 0)
+                    << ", capable=" << (fused_a_capable ? 1 : 0) << ")";
+    }
+  }
+  if (use_fused_qkvbfg_) {
+    fused_qkvbfg_a_proj_ = std::make_unique<Linear>(fused_a_name, creation_context, linear_backend);
+    f_b_proj_ = std::make_unique<Linear>(f_b_name, creation_context, linear_backend);
+    g_b_proj_ = std::make_unique<Linear>(g_b_name, creation_context, linear_backend);
+    static bool logged = false;
+    if (!logged) {
+      KLLM_LOG_INFO << "KDA projections use the xsglang full-fusion GEMM";
+      logged = true;
+    }
+    if (FusedAWorkspace().GetElementNumber() == 0) {
+      const size_t n_fused = 3 * local_proj_size_ + n_local_heads_ + 2 * head_dim_;
+      const size_t max_m = std::max<size_t>(creation_context.runtime_config.max_step_token_num, 1);
+      Stream& alloc_stream = creation_context.context->device->GetMemoryManageStream();
+      FusedAWorkspace() =
+          Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_BF16, {max_m, n_fused}, nullptr, &alloc_stream);
+    }
+  } else if (use_full_rank_gate_) {
     fused_qkvg_proj_ =
         std::make_unique<Linear>(attn_prefix + ".fused_qkvg_proj.weight", creation_context, linear_backend);
+    f_a_proj_ = std::make_unique<Linear>(attn_prefix + ".f_a_proj.weight", creation_context, linear_backend);
+    f_b_proj_ = std::make_unique<Linear>(attn_prefix + ".f_b_proj.weight", creation_context, linear_backend);
+    b_proj_ = std::make_unique<Linear>(attn_prefix + ".b_proj.weight", creation_context, linear_backend);
   } else {
     fused_qkv_proj_ =
         std::make_unique<Linear>(attn_prefix + ".fused_qkv_proj.weight", creation_context, linear_backend);
     g_a_proj_ = std::make_unique<Linear>(attn_prefix + ".g_a_proj.weight", creation_context, linear_backend);
     g_b_proj_ = std::make_unique<Linear>(attn_prefix + ".g_b_proj.weight", creation_context, linear_backend);
+    f_a_proj_ = std::make_unique<Linear>(attn_prefix + ".f_a_proj.weight", creation_context, linear_backend);
+    f_b_proj_ = std::make_unique<Linear>(attn_prefix + ".f_b_proj.weight", creation_context, linear_backend);
+    b_proj_ = std::make_unique<Linear>(attn_prefix + ".b_proj.weight", creation_context, linear_backend);
   }
-  f_a_proj_ = std::make_unique<Linear>(attn_prefix + ".f_a_proj.weight", creation_context, linear_backend);
-  f_b_proj_ = std::make_unique<Linear>(attn_prefix + ".f_b_proj.weight", creation_context, linear_backend);
-  b_proj_ = std::make_unique<Linear>(attn_prefix + ".b_proj.weight", creation_context, linear_backend);
   o_proj_ = std::make_unique<Linear>(attn_prefix + ".o_proj.weight", creation_context, linear_backend);
 
   conv_weight_ = creation_context.base_weight->GetModelWeights(attn_prefix + ".qkv_conv1d.weight");
@@ -69,6 +134,82 @@ KimiDeltaAttention::KimiDeltaAttention(int layer_idx, LayerCreationContext& crea
       creation_context.workspace_mgr->GetWorkspace(kda_attention_layer_->GetWorkspaceSize())));
 }
 
+Status KimiDeltaAttention::ProjectFused(const Tensor& hidden, Tensor& hidden0, Tensor& hidden1, size_t num_tokens,
+                                        Tensor& qkv, Tensor& beta, Tensor& forget_gate,
+                                        Tensor& output_gate, Tensor& core_output,
+                                        ForwardingContext& forwarding_context) {
+  const size_t qkv_cols = 3 * local_proj_size_;
+  const size_t beta_cols = n_local_heads_;
+  const size_t n_fused = qkv_cols + beta_cols + 2 * head_dim_;
+  const size_t gate_cols = local_proj_size_;
+  const size_t elem = GetTypeSize(hidden.dtype);
+  const size_t qkv_offset = num_tokens * n_local_heads_;
+  const size_t gate_offset = qkv_offset + num_tokens * qkv_cols;
+  const size_t scratch_offset = qkv_offset + num_tokens * 4 * local_proj_size_;
+
+  const size_t n_out = FusedAWorkspace().shape.size() == 2 ? FusedAWorkspace().shape[1] : n_fused;
+  Tensor fused = FusedAWorkspace().GetView({num_tokens, n_out}, 0);
+  Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+  // beta is 0, so the GEMM overwrites [tokens, 6416]. xsglang does not clear
+  // this buffer; the old memset was ~9 GB/s and dominated the KDA projection.
+  STATUS_CHECK_RETURN(fused_qkvbfg_a_proj_->Forward(hidden, fused));
+  const size_t src_cols = fused.shape.size() == 2 ? fused.shape[1] : n_fused;
+
+  output_gate = hidden1.GetView({num_tokens, n_local_heads_, head_dim_}, gate_offset);
+  Tensor f_a;
+  Tensor g_a;
+#ifdef ENABLE_KUNLUN
+  // One token keeps each band contiguous inside the fused row, so qkv, beta and
+  // the two gate vectors are read in place. A longer row is strided; conv and
+  // the gate GEMMs still need a packed copy.
+  if (num_tokens == 1) {
+    qkv = fused.GetView({1, qkv_cols}, 0);
+    beta = fused.GetView({1, beta_cols}, qkv_cols);
+    f_a = fused.GetView({1, head_dim_}, qkv_cols + beta_cols);
+    g_a = fused.GetView({1, head_dim_}, qkv_cols + beta_cols + head_dim_);
+  } else {
+    qkv = hidden1.GetView({num_tokens, qkv_cols}, qkv_offset);
+    beta = hidden1.GetView({num_tokens, beta_cols}, 0);
+    f_a = hidden1.GetView({num_tokens, head_dim_}, scratch_offset);
+    g_a = hidden1.GetView({num_tokens, head_dim_}, scratch_offset + num_tokens * head_dim_);
+    auto* xpu_ctx = static_cast<xpukernel::Context*>(
+        forwarding_context.GetContext()->device->ext->GetXpuKernelContext(stream.Get()));
+    auto copy_cols = [&](size_t col, size_t cols, void* dst) -> Status {
+      const int ret = XpuCopy2d<bfloat16>(xpu_ctx, fused.GetPtr<bfloat16>() + col, static_cast<bfloat16*>(dst),
+                                          static_cast<int64_t>(num_tokens), static_cast<int64_t>(src_cols),
+                                          static_cast<int64_t>(cols), static_cast<int64_t>(cols));
+      if (ret != 0) {
+        return Status(RET_RUNTIME_FAILED, "Kunlun fused-A column split failed");
+      }
+      return Status();
+    };
+    STATUS_CHECK_RETURN(copy_cols(0, qkv_cols, qkv.GetPtr<void>()));
+    STATUS_CHECK_RETURN(copy_cols(qkv_cols, beta_cols, beta.GetPtr<void>()));
+    STATUS_CHECK_RETURN(copy_cols(qkv_cols + beta_cols, head_dim_, f_a.GetPtr<void>()));
+    STATUS_CHECK_RETURN(copy_cols(qkv_cols + beta_cols + head_dim_, head_dim_, g_a.GetPtr<void>()));
+  }
+#else
+  qkv = hidden1.GetView({num_tokens, qkv_cols}, qkv_offset);
+  beta = hidden1.GetView({num_tokens, beta_cols}, 0);
+  f_a = hidden1.GetView({num_tokens, head_dim_}, scratch_offset);
+  g_a = hidden1.GetView({num_tokens, head_dim_}, scratch_offset + num_tokens * head_dim_);
+  auto copy_cols = [&](size_t col, size_t cols, void* dst) {
+    Memcpy2DAsync(dst, cols * elem, static_cast<char*>(fused.GetPtr<void>()) + col * elem, src_cols * elem,
+                  cols * elem, num_tokens, MEMCPY_DEVICE_TO_DEVICE, stream);
+  };
+  copy_cols(0, qkv_cols, qkv.GetPtr<void>());
+  copy_cols(qkv_cols, beta_cols, beta.GetPtr<void>());
+  copy_cols(qkv_cols + beta_cols, head_dim_, f_a.GetPtr<void>());
+  copy_cols(qkv_cols + beta_cols + head_dim_, head_dim_, g_a.GetPtr<void>());
+#endif
+
+  forget_gate = hidden0.GetView({num_tokens, n_local_heads_, head_dim_}, 0);
+  core_output = hidden0.GetView({num_tokens, n_local_heads_, head_dim_}, num_tokens * gate_cols);
+  STATUS_CHECK_RETURN(f_b_proj_->Forward(f_a, forget_gate));
+  STATUS_CHECK_RETURN(g_b_proj_->Forward(g_a, output_gate));
+  return Status();
+}
+
 Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                    std::vector<Tensor>& reduce_buffer_tensors, ForwardingContext& forwarding_context) {
   const auto model_input = forwarding_context.GetModelInput();
@@ -86,38 +227,48 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
 
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
   Tensor& hidden1 = hidden_buffer_tensors_1[0];
-  const size_t qkv_offset = num_tokens * n_local_heads_;
-  const size_t gate_offset = qkv_offset + num_tokens * 3 * local_proj_size_;
-  const size_t scratch_offset = qkv_offset + num_tokens * 4 * local_proj_size_;
-  const size_t core_offset = num_tokens * local_proj_size_;
-  Tensor qkv = hidden1.GetView({num_tokens, 3 * local_proj_size_}, qkv_offset);
-  Tensor beta = hidden1.GetView({num_tokens, n_local_heads_}, 0);
-  Tensor output_gate = hidden1.GetView({num_tokens, n_local_heads_, head_dim_}, gate_offset);
-
-  // b_proj: [T, hidden_size] → [T, num_heads] (hidden_buffer_1)
-  STATUS_CHECK_RETURN(b_proj_->Forward(hidden, beta));
-  if (use_full_rank_gate_) {
-    // fused_qkvg: [T, hidden_size] → [T, 4*P] (hidden_buffer_1)
-    Tensor qkvg = hidden1.GetView({num_tokens, 4 * local_proj_size_}, qkv_offset);
-    STATUS_CHECK_RETURN(fused_qkvg_proj_->Forward(hidden, qkvg));
+  Tensor qkv;
+  Tensor beta;
+  Tensor output_gate;
+  Tensor forget_gate;
+  Tensor core_output;
+  if (use_fused_qkvbfg_) {
+    STATUS_CHECK_RETURN(ProjectFused(hidden, hidden_buffer_tensors_0[0], hidden1, num_tokens,
+                                     qkv, beta, forget_gate, output_gate, core_output, forwarding_context));
   } else {
-    // fused_qkv: [T, hidden_size] → [T, 3*P] (hidden_buffer_1)
-    STATUS_CHECK_RETURN(fused_qkv_proj_->Forward(hidden, qkv));
-    // g_a_proj: [T, hidden_size] → [T, head_dim] (hidden_buffer_1 scratch)
-    Tensor g_a = hidden1.GetView({num_tokens, head_dim_}, scratch_offset);
-    STATUS_CHECK_RETURN(g_a_proj_->Forward(hidden, g_a));
-    // g_b_proj: [T, head_dim] → [T, P] (hidden_buffer_1, after qkv)
-    STATUS_CHECK_RETURN(g_b_proj_->Forward(g_a, output_gate));
-  }
+    const size_t qkv_offset = num_tokens * n_local_heads_;
+    const size_t gate_offset = qkv_offset + num_tokens * 3 * local_proj_size_;
+    const size_t scratch_offset = qkv_offset + num_tokens * 4 * local_proj_size_;
+    const size_t core_offset = num_tokens * local_proj_size_;
+    qkv = hidden1.GetView({num_tokens, 3 * local_proj_size_}, qkv_offset);
+    beta = hidden1.GetView({num_tokens, n_local_heads_}, 0);
+    output_gate = hidden1.GetView({num_tokens, n_local_heads_, head_dim_}, gate_offset);
 
-  // f_a_proj: [T, hidden_size] → [T, head_dim] (hidden_buffer_1 scratch)
-  Tensor f_a = hidden1.GetView({num_tokens, head_dim_}, scratch_offset);
-  STATUS_CHECK_RETURN(f_a_proj_->Forward(hidden, f_a));
-  // f_b_proj: [T, head_dim] → [T, P] (hidden_buffer_0)
-  Tensor forget_gate = hidden_buffer_tensors_0[0].GetView({num_tokens, n_local_heads_, head_dim_}, 0);
-  STATUS_CHECK_RETURN(f_b_proj_->Forward(f_a, forget_gate));
-  // core: [T, P] (hidden_buffer_0)
-  Tensor core_output = hidden_buffer_tensors_0[0].GetView({num_tokens, n_local_heads_, head_dim_}, core_offset);
+    // b_proj: [T, hidden_size] → [T, num_heads] (hidden_buffer_1)
+    STATUS_CHECK_RETURN(b_proj_->Forward(hidden, beta));
+    if (use_full_rank_gate_) {
+      // fused_qkvg: [T, hidden_size] → [T, 4*P] (hidden_buffer_1)
+      Tensor qkvg = hidden1.GetView({num_tokens, 4 * local_proj_size_}, qkv_offset);
+      STATUS_CHECK_RETURN(fused_qkvg_proj_->Forward(hidden, qkvg));
+    } else {
+      // fused_qkv: [T, hidden_size] → [T, 3*P] (hidden_buffer_1)
+      STATUS_CHECK_RETURN(fused_qkv_proj_->Forward(hidden, qkv));
+      // g_a_proj: [T, hidden_size] → [T, head_dim] (hidden_buffer_1 scratch)
+      Tensor g_a = hidden1.GetView({num_tokens, head_dim_}, scratch_offset);
+      STATUS_CHECK_RETURN(g_a_proj_->Forward(hidden, g_a));
+      // g_b_proj: [T, head_dim] → [T, P] (hidden_buffer_1, after qkv)
+      STATUS_CHECK_RETURN(g_b_proj_->Forward(g_a, output_gate));
+    }
+
+    // f_a_proj: [T, hidden_size] → [T, head_dim] (hidden_buffer_1 scratch)
+    Tensor f_a = hidden1.GetView({num_tokens, head_dim_}, scratch_offset);
+    STATUS_CHECK_RETURN(f_a_proj_->Forward(hidden, f_a));
+    // f_b_proj: [T, head_dim] → [T, P] (hidden_buffer_0)
+    forget_gate = hidden_buffer_tensors_0[0].GetView({num_tokens, n_local_heads_, head_dim_}, 0);
+    STATUS_CHECK_RETURN(f_b_proj_->Forward(f_a, forget_gate));
+    // core: [T, P] (hidden_buffer_0)
+    core_output = hidden_buffer_tensors_0[0].GetView({num_tokens, n_local_heads_, head_dim_}, core_offset);
+  }
   KdaAttentionInputs common = common_inputs_;
   common.conv_state = layer_ptrs[2 * layer_idx_];
   common.ssm_state = layer_ptrs[2 * layer_idx_ + 1];
@@ -153,6 +304,14 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
     inputs.chunk_indices = &flash_meta.chunk_indices_tensor;
     inputs.chunk_offsets = &flash_meta.chunk_offsets_tensor;
     inputs.has_initial_state = &flash_meta.has_initial_state_tensor;
+#ifdef ENABLE_KUNLUN
+    inputs.cu_host = model_input->dp_prefill_q_offset_int32_host_tensor.GetPtr<int32_t>();
+    inputs.cu_host_count = model_input->dp_prefill_q_offset_int32_host_tensor.shape[0];
+#endif
+    inputs.state_indices_host = flash_meta.state_indices_host.data();
+    inputs.state_indices_host_count = flash_meta.state_indices_host.size();
+    inputs.has_initial_state_host = flash_meta.has_initial_state_host.data();
+    inputs.has_initial_state_host_count = flash_meta.has_initial_state_host.size();
     STATUS_CHECK_RETURN(kda_attention_layer_->ForwardPrefill(inputs, &segment_output));
     token_offset += prefill_tokens;
   }
@@ -179,6 +338,9 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
     if (page_meta.q_seq_len == 1) {
       KdaDecodeInputs inputs;
       inputs.common = common;
+      inputs.state_indices_host =
+          page_meta.state_indices_host.empty() ? nullptr : page_meta.state_indices_host.data();
+      inputs.state_indices_host_count = page_meta.state_indices_host.size();
       STATUS_CHECK_RETURN(kda_attention_layer_->ForwardDecode(inputs, &segment_output));
     } else {
       KdaVerifyInputs inputs;

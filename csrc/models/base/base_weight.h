@@ -18,6 +18,8 @@ class BaseWeight {
   // 查表,返回 weights_map_[weight_name]
   virtual Tensor GetModelWeights(const std::string& weight_name) = 0;
 
+  bool ContainsWeight(const std::string& weight_name) const { return weights_map_.count(weight_name) != 0; }
+
   virtual void PrintDebugMessage() {}
 
  protected:

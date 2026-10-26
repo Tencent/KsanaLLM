@@ -242,16 +242,31 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
 
   const float* cos_sin_cache = reinterpret_cast<const float*>(cos_sin_cache_ptr_);
 
-  // ── Step 1: dpsk_prefill_rotary_embedding (full batch) ─────────────────
+  // ── Step 1: split kv, and apply RoPE when the model has a rope tail ────
   // Input:  kv_ptr (升维 kv), q_ptr, latent_cache_ptr (all independent or different buffer)
   // Output: k_out (new_k, reduce_buffer), v_out (new_v, hidden_buffer_1 front)
   // Constraint 1: kv input ≠ k/v output ✓ (hidden_buffer_0 ≠ reduce_buffer / hidden_buffer_1)
-  const int64_t mla_kv_head_dim = (qk_nope_head_dim_ + v_head_dim_) / 2;
-  XPU_CHECK(XpuDpskPrefillRotaryEmbedding<T, float, int64_t>(
-      xctx, kv_ptr, cos_sin_cache, q_ptr, latent_cache_ptr, k_out, v_out, positions,
-      static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_heads_), static_cast<int64_t>(qk_nope_head_dim_),
-      mla_kv_head_dim, static_cast<int64_t>(kv_lora_rank_), static_cast<int64_t>(qk_rope_head_dim_),
-      static_cast<int64_t>(total_q_tokens)));
+  // GLM-5-next is pure-nope (qk_rope_head_dim == 0). dpsk_prefill_rotary_embedding
+  // rejects rot_dim 0, so split [k_nope | v] directly and leave q / latent unchanged.
+  if (qk_rope_head_dim_ == 0) {
+    auto* xpuctx = static_cast<xpukernel::Context*>(
+        context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
+    const int64_t rows = static_cast<int64_t>(total_q_tokens) * num_heads_;
+    const int64_t nope = static_cast<int64_t>(qk_nope_head_dim_);
+    const int64_t vdim = static_cast<int64_t>(v_head_dim_);
+    const int64_t stride = nope + vdim;
+    if (XpuCopy2d<T>(xpuctx, kv_ptr, k_out, rows, stride, nope, nope) != 0 ||
+        XpuCopy2d<T>(xpuctx, kv_ptr + nope, v_out, rows, stride, vdim, vdim) != 0) {
+      return Status(RET_RUNTIME_FAILED, "Kunlun pure-nope kv split failed");
+    }
+  } else {
+    const int64_t mla_kv_head_dim = (qk_nope_head_dim_ + v_head_dim_) / 2;
+    XPU_CHECK(XpuDpskPrefillRotaryEmbedding<T, float, int64_t>(
+        xctx, kv_ptr, cos_sin_cache, q_ptr, latent_cache_ptr, k_out, v_out, positions,
+        static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_heads_), static_cast<int64_t>(qk_nope_head_dim_),
+        mla_kv_head_dim, static_cast<int64_t>(kv_lora_rank_), static_cast<int64_t>(qk_rope_head_dim_),
+        static_cast<int64_t>(total_q_tokens)));
+  }
 
   // ── Step 2: KV cache write (latent_cache roped → paged cache) ──────────
   uint64_t slot_mapping_dim_1 = atb_attention_attr.GetPtr<uint64_t>()[0];
@@ -305,9 +320,15 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
   // block base. Non-fast (and fp16/fp32) keep the direct bf16→bf16 copy via reshape_and_cache.
   // ── Unified: if-branch only selects the cache template type (xbf16 cast vs direct copy). ──
   // All kernel params use reinterpret_cast to fixed types, so plain if suffices.
+  // Pure-nope models never run dpsk_prefill_rotary_embedding, so the rope buffer
+  // does not hold the latent. The compressed kv is the cache row.
+  T* cache_src = latent_cache_ptr;
+  if (qk_rope_head_dim_ == 0 && inputs.kv_buffer != nullptr && inputs.kv_buffer->GetPtr<T>() != nullptr) {
+    cache_src = inputs.kv_buffer->GetPtr<T>();
+  }
   auto run_reshape_cache = [&](auto* cache_base_ptr) {
     using CacheDType = std::remove_pointer_t<decltype(cache_base_ptr)>;
-    XPU_CHECK(XpuMlaReshapeCachedKV<T, CacheDType>(xctx, latent_cache_ptr, cache_base_ptr, slot_mapping,
+    XPU_CHECK(XpuMlaReshapeCachedKV<T, CacheDType>(xctx, cache_src, cache_base_ptr, slot_mapping,
                                                    static_cast<int64_t>(total_q_tokens), num_blocks, kv_cache_dim,
                                                    static_cast<int64_t>(block_token_num_)));
   };
@@ -367,7 +388,7 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
           xctx, q_p, k_p, v_p, out_p, static_cast<int64_t>(batch_size), static_cast<int64_t>(max_tokens),
           static_cast<int64_t>(max_tokens), static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_heads_),
           qk_head_dim, static_cast<int64_t>(v_head_dim_), is_causal_, prefill_alpha, qlod, qlod_len, kvlod, kvlod_len,
-          static_cast<int64_t>(block_token_num_), qlod_dev, kvlod_dev));
+          /*block_size=*/-1, qlod_dev, kvlod_dev));
     };
     // All kernel params use reinterpret_cast to fixed types (xbfloat16_t*/bfloat16*), so plain if
     // suffices — no if constexpr needed. Upper layer guarantees enable_fast_xbfp16_attn_ is true
@@ -507,31 +528,22 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
 }
 
 namespace {
-template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
-Status ForwardMlaChunk(const FlashMlaAttentionInputs& inputs, int chunk_start, int chunk_end, int batch_size,
-                       int max_tokens, int total_prefix_tokens, int max_prefix_per_req, int total_q_tokens,
-                       SCALAR_T* q_ptr, SCALAR_T* latent_cache_ptr, xdnn::Context* xctx,
-                       SCALAR_T* kv_cache_layer_ptr, const std::shared_ptr<Context>& context_,
-                       const std::shared_ptr<Tensor>& workspace_buffer_, int num_heads_,
-                       uint32_t qk_nope_head_dim_, uint32_t qk_rope_head_dim_, uint32_t v_head_dim_,
-                       uint32_t kv_lora_rank_, int block_token_num_, float attn_scale_, bool enable_fast_xbfp16_attn,
-                       SCALAR_T* o_prefix) {
-  using T = SCALAR_T;
 
-  // On the xbf16 fast path (bf16 template only), ForwardT has already cast the full-batch q to xbf16
-  // IN-PLACE in the q_nope_rope buffer — this chunk reads only that query (chunk_attn_q below) for
-  // the prefix cross-attention. new_k / new_v (k_xbf16 in reduce_buffer, v_xbf16 in hidden_buffer_1's
-  // front) were already consumed by ForwardT's full-batch self-attention, so they are NOT read here —
-  // the cross-attention output simply overwrites o_prefix (hb1 front, the now-dead v_xbf16). The
-  // prefix pipeline temporaries live in the layer_workspace (Region A). fp16/fp32 discard the
-  // fast-path branches entirely. Upper layer guarantees enable_fast_xbfp16_attn is true only when
-  // T == bfloat16, so fast_path is always false for fp16/fp32 instantiations at runtime. The
-  // if (fast_path) branches below use reinterpret_cast into auto* lambda params (or explicitly
-  // instantiated xbf16/float16 templates), so they compile cleanly under all instantiations — no if
-  // constexpr needed in the chunk body. All kernel params use reinterpret_cast to fixed types
-  // (xbfloat16_t*/float16*/bfloat16*).
-  bool fast_path = enable_fast_xbfp16_attn;
+// The chunk-scoped token offsets and the three chunk-local LoDs every per-chunk
+// pass indexes by. Pure host work: the offsets come from the host copies the
+// module supplies, and the device LoDs are only offset into, never rebuilt.
+struct MlaChunkLods {
+  size_t q_tokens_offset{0};
+  size_t q_tokens{0};
+  size_t prefix_tokens_offset{0};
+  size_t prefix_tokens{0};
+  int batch_size{0};
+  std::vector<int32_t> qlod;
+  std::vector<int32_t> kvlod;
+  std::vector<int32_t> prefix_kvlod;
+};
 
+Status BuildMlaChunkLods(const FlashMlaAttentionInputs& inputs, int chunk_start, int chunk_end, MlaChunkLods* out) {
   // ── Chunk-scoped offsets ───────────────────────────────────────────────
   const size_t* dp_prefill_q_offset_uint64_ptr = inputs.dp_prefill_q_offset_host->GetPtr<size_t>();
 
@@ -564,6 +576,52 @@ Status ForwardMlaChunk(const FlashMlaAttentionInputs& inputs, int chunk_start, i
     chunk_kvlod[i] = kvlod[chunk_start + i] - kvlod[chunk_start];
     chunk_prefix_kvlod[i] = prefix_kvlod_full[chunk_start + i] - prefix_kvlod_full[chunk_start];
   }
+  out->q_tokens_offset = chunk_q_tokens_offset;
+  out->q_tokens = chunk_q_tokens;
+  out->prefix_tokens_offset = chunk_prefix_tokens_offset;
+  out->prefix_tokens = chunk_prefix_tokens;
+  out->batch_size = chunk_batch_size;
+  out->qlod = std::move(chunk_qlod);
+  out->kvlod = std::move(chunk_kvlod);
+  out->prefix_kvlod = std::move(chunk_prefix_kvlod);
+  return Status();
+}
+
+template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
+Status ForwardMlaChunk(const FlashMlaAttentionInputs& inputs, int chunk_start, int chunk_end, int batch_size,
+                       int max_tokens, int total_prefix_tokens, int max_prefix_per_req, int total_q_tokens,
+                       SCALAR_T* q_ptr, SCALAR_T* latent_cache_ptr, xdnn::Context* xctx,
+                       SCALAR_T* kv_cache_layer_ptr, const std::shared_ptr<Context>& context_,
+                       const std::shared_ptr<Tensor>& workspace_buffer_, int num_heads_,
+                       uint32_t qk_nope_head_dim_, uint32_t qk_rope_head_dim_, uint32_t v_head_dim_,
+                       uint32_t kv_lora_rank_, int block_token_num_, float attn_scale_, bool enable_fast_xbfp16_attn,
+                       SCALAR_T* o_prefix) {
+  using T = SCALAR_T;
+
+  // On the xbf16 fast path (bf16 template only), ForwardT has already cast the full-batch q to xbf16
+  // IN-PLACE in the q_nope_rope buffer — this chunk reads only that query (chunk_attn_q below) for
+  // the prefix cross-attention. new_k / new_v (k_xbf16 in reduce_buffer, v_xbf16 in hidden_buffer_1's
+  // front) were already consumed by ForwardT's full-batch self-attention, so they are NOT read here —
+  // the cross-attention output simply overwrites o_prefix (hb1 front, the now-dead v_xbf16). The
+  // prefix pipeline temporaries live in the layer_workspace (Region A). fp16/fp32 discard the
+  // fast-path branches entirely. Upper layer guarantees enable_fast_xbfp16_attn is true only when
+  // T == bfloat16, so fast_path is always false for fp16/fp32 instantiations at runtime. The
+  // if (fast_path) branches below use reinterpret_cast into auto* lambda params (or explicitly
+  // instantiated xbf16/float16 templates), so they compile cleanly under all instantiations — no if
+  // constexpr needed in the chunk body. All kernel params use reinterpret_cast to fixed types
+  // (xbfloat16_t*/float16*/bfloat16*).
+  bool fast_path = enable_fast_xbfp16_attn;
+
+  MlaChunkLods lods;
+  STATUS_CHECK_RETURN(BuildMlaChunkLods(inputs, chunk_start, chunk_end, &lods));
+  const size_t chunk_q_tokens_offset = lods.q_tokens_offset;
+  const size_t chunk_q_tokens = lods.q_tokens;
+  const size_t chunk_prefix_tokens_offset = lods.prefix_tokens_offset;
+  const size_t chunk_prefix_tokens = lods.prefix_tokens;
+  const int chunk_batch_size = lods.batch_size;
+  auto& chunk_qlod = lods.qlod;
+  auto& chunk_kvlod = lods.kvlod;
+  auto& chunk_prefix_kvlod = lods.prefix_kvlod;
 
   // Device lod pointers (offset into full device array)
   const Tensor& dp_prefill_q_offset_int32 = *inputs.dp_prefill_q_offset_int32;

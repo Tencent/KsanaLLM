@@ -18,6 +18,16 @@ struct FlashSparseMlaAttentionInputs {
   const Tensor* kv_list;
   const Tensor* prefix_offsets;
   const Tensor* seqlens_without_prefix;
+  // Host and device int32 prefix sums already built for this step. When both
+  // are set, prefill does not download seqlens again.
+  const Tensor* qlod_host = nullptr;
+  const Tensor* qlod_device = nullptr;
+  // Host int32 prefix sums. The last element is 0 when this step has no prefix.
+  const Tensor* prefix_host = nullptr;
+  // Host int32 block table; when set, prefill does not read the device copy back.
+  // `block_table_host_count` must cover nseq * table_cols of the prefill rows.
+  const int32_t* block_table_host = nullptr;
+  size_t block_table_host_count = 0;
   const Tensor* cache_offset;
   const Tensor* layer_kv_cache;
   const Tensor* block_table;

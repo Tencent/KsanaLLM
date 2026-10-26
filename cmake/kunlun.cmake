@@ -64,6 +64,7 @@ set(XPU_INC_DIRS
   ${XMLIR_DIR}/xhpc/xdnn/include        # <xpu/refactor/...>: XHPC algorithms
   ${XMLIR_DIR}/xhpc/xfa/include         # <flash_api.h> / <flash_infer_api.h>: Flash Attention
   ${XMLIR_DIR}/xhpc/xblas/include       # <xblas_legacy_api.h>: bf16/fp16 GEMM (fc_fusion)
+  ${XMLIR_DIR}/xhpc/xpudnn/include      # <xpudnn.h>: causal_conv1d_fn (xsglang KDA path)
   ${XMLIR_DIR}/xccl/include             # <bkcl.h> / <xpu/bkcl.h>
   ${XMLIR_DIR}/include                  # XMLIR 自己的 header (兜底)
 )

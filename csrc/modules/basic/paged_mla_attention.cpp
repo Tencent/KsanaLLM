@@ -98,9 +98,14 @@ Status PagedMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
     inputs.kv_seq_len = &page_meta.input_length;
     inputs.cache_offset = &page_meta.kv_cache_offset;
     inputs.layer_kv_cache = &standard_shared.layer_kv_cache_ptr;
+    inputs.block_table = &page_meta.block_table;
     inputs.tile_scheduler_metadata = &page_mla.tile_scheduler_metadata;
     inputs.num_splits = &page_mla.num_splits;
     inputs.indices = &indices_tensor;
+    inputs.kv_len_host = page_meta.input_length_host.empty() ? nullptr : page_meta.input_length_host.data();
+    inputs.kv_len_host_count = page_meta.input_length_host.size();
+    inputs.block_table_host = page_meta.block_table_host.empty() ? nullptr : page_meta.block_table_host.data();
+    inputs.block_table_host_count = page_meta.block_table_host.size();
     STATUS_CHECK_RETURN(paged_sparse_mla_layer_->Forward(inputs, &output_tensors[0]));
   } else {
     PagedMlaAttentionInputs inputs;

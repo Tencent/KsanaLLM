@@ -29,6 +29,12 @@ void ParseModelOptQuantConfig(const nlohmann::json &config_json, bool is_moe, Qu
 // Used for Kimi-K2.6-klx-w4a8-gptq style models: INT8 per-channel weights, no activation scales.
 void ParseW4A8KlxQuantConfig(QuantConfig &quant_config);
 
+// Parse a native w4a8_int4 checkpoint (xsglang W4A8Int4Config).
+// Routed experts are INT4 packed into INT8 (pack factor 2 on K) with per-channel FP32 weight_scale.
+// modules_to_not_convert stay unpacked INT8. ignore stays BF16.
+// This is not the Kimi GPTQ layout: no qzeros, no group-wise scales.
+void ParseW4A8Int4QuantConfig(const nlohmann::json &config_json, QuantConfig &quant_config);
+
 // True when `weight_name` looks like a Kunlun W4A8_KLX per-channel weight scale entry, used by the
 // no-quantization_config auto-detection heuristic. Requires a literal ".weight_scale" suffix component and
 // rejects block-wise FP8 names ending in "_inv" (`weight_scale_inv` contains ".weight_scale" as a substring,
