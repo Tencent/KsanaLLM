@@ -27,9 +27,55 @@ from longbench_reader import LongBenchV2Dataset
 
 
 # (prompt len, output len, input token num, output token num,
-#  request latency, first token latency, inter token latencies)
+#  request latency, first token latency, inter token latencies, cached tokens)
 REQUEST_LATENCY: List[Tuple[int, int, int,
-                            int, float, float, List[float]]] = []
+                            int, float, float, List[float], int]] = []
+
+
+def cached_tokens_from_cache_stat(cache_stat) -> int:
+    """Derive cached token count from Ksana cache_stat ranges.
+
+    cache_stat format: [[prefix_end, prefix_end], [flex_start, flex_end], ...]
+    """
+    if not cache_stat:
+        return 0
+    prefix_tokens = cache_stat[0][0] if len(cache_stat) > 0 else 0
+    flexible_tokens = (
+        sum(end - start for start, end in cache_stat[1:])
+        if len(cache_stat) > 1 else 0
+    )
+    return int(prefix_tokens + flexible_tokens)
+
+
+def extract_cached_tokens_from_usage(usage) -> int:
+    """Extract cached_tokens from OpenAI-style usage.prompt_tokens_details."""
+    if not usage:
+        return 0
+    details = usage.get("prompt_tokens_details") or {}
+    cached = details.get("cached_tokens")
+    return int(cached) if cached else 0
+
+
+def extract_cached_tokens(args: argparse.Namespace, output: dict,
+                          cache_stat=None, usage=None) -> int:
+    """Extract cached_tokens according to each backend's API response shape.
+
+    - ksana (/generate): from cache_stat hit ranges (requires cache_stat=True
+      in the request; always requested by this script for metrics).
+    - sglang (/generate): meta_info.cached_tokens
+    - vllm (/generate or OpenAI-compatible): usage.prompt_tokens_details.cached_tokens
+    - openai-chat / *-server: usage.prompt_tokens_details.cached_tokens
+    """
+    if args.backend == "ksana":
+        return cached_tokens_from_cache_stat(cache_stat)
+    if args.backend == "sglang":
+        meta = (output or {}).get("meta_info") or {}
+        cached = meta.get("cached_tokens")
+        return int(cached) if cached else 0
+    if args.backend in ("vllm", "openai-chat") or "server" in args.backend:
+        return extract_cached_tokens_from_usage(
+            usage if usage is not None else (output or {}).get("usage"))
+    return 0
 
 # Chat template and stop token ids
 # Refer to
@@ -124,6 +170,8 @@ class BenchmarkMetrics:
     avg_output_chars: float = 0.
     avg_input_tokens: float = 0.
     avg_output_tokens: float = 0.
+    avg_cached_tokens: float = 0.
+    cache_hit_ratio: float = 0.  # avg_cached_tokens / avg_input_tokens
     avg_tokens_per_sec: float = 0.  # token throughput
     percentile_latency: List[Tuple[int, float]] = field(
         default_factory=list
@@ -140,6 +188,8 @@ class BenchmarkMetrics:
             f"Average output len: {self.avg_output_chars:.3f} chars",
             f"Average input len: {self.avg_input_tokens:.3f} tokens",
             f"Average output len: {self.avg_output_tokens:.3f} tokens",
+            f"Average cached tokens: {self.avg_cached_tokens:.3f} tokens",
+            f"Cache hit ratio: {self.cache_hit_ratio * 100:.2f}%",
             f"Token throughput: {self.avg_tokens_per_sec:.3f} tokens/s",
         ] + [f"P{percentile} latency: {percentiles_latency:.3f} s"
              for [percentile, percentiles_latency] in self.percentile_latency])
@@ -574,7 +624,9 @@ def construct_request_data(tokenizer: Union[None, AutoTokenizer], prompt: str,
             "stream": args.stream,
             "model_type": args.model_type,
             "use_chat_template": args.chat_template,
-            "cache_stat": args.cache_stat,
+            # Always request cache_stat so cached_tokens can be derived from
+            # hit ranges (Ksana /generate has no usage.prompt_tokens_details).
+            "cache_stat": True,
         }
         if args.ptp_token_num is not None:
             data["sampling_config"]["ptp_token_num"] = args.ptp_token_num
@@ -615,6 +667,10 @@ def construct_request_data(tokenizer: Union[None, AutoTokenizer], prompt: str,
             "top_k": args.topk,
             "stream": args.stream
         }
+        # Ask for usage (incl. prompt_tokens_details.cached_tokens) in stream
+        # mode when the server supports OpenAI-style stream_options.
+        if args.stream:
+            data["stream_options"] = {"include_usage": True}
     elif args.backend == "sglang":
         prompt = PROMPT_AFFIX_DICT[args.model_type].replace("%s", prompt)
         data = {
@@ -865,7 +921,8 @@ async def send_grpc_request_async(
             len(stream_state.accumulated_token),
             request_end_time - request_start_time,
             stream_state.first_token_latency,
-            stream_state.inter_token_latencies
+            stream_state.inter_token_latencies,
+            0,  # cached_tokens not available via triton-grpc
         ))
 
         # Append the output to result_list
@@ -898,6 +955,7 @@ async def send_request_async(args: argparse.Namespace, prompt: int,
     server_stream_reasoning = ""  # Store reasoning_content for thinking models
     server_stream_usage = None  # Store usage from last chunk in stream mode
     stream_cache_stat = None  # Preserve cache_stat from first chunk in stream mode
+    stream_sglang_meta = None  # Preserve meta_info.cached_tokens across stream chunks
 
     # Create an asynchronous client session with the specified timeout
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -943,10 +1001,20 @@ async def send_request_async(args: argparse.Namespace, prompt: int,
                             chunk_acc = ""
                             # Only the first chunk carries cache_stat (C++ moves it out).
                             # Preserve it so later chunks don't overwrite output's copy with [].
-                            if args.backend == "ksana" and args.stream and args.cache_stat:
+                            if args.backend == "ksana" and args.stream:
                                 cs = output.get("cache_stat")
                                 if cs:
                                     stream_cache_stat = cs
+                            # SGLang may only put a complete meta_info on some chunks.
+                            if args.backend == "sglang" and args.stream:
+                                meta = output.get("meta_info")
+                                if meta and meta.get("cached_tokens") is not None:
+                                    stream_sglang_meta = meta
+                            # OpenAI-style / vLLM: usage (with cached_tokens) arrives
+                            # on the final stream chunk when stream_options.include_usage.
+                            if args.backend in ("vllm", "openai-chat") or "server" in args.backend:
+                                if args.stream and output.get("usage"):
+                                    server_stream_usage = output["usage"]
                             if ("server" in args.backend or args.backend == "openai-chat") and args.stream:
                                 delta = output.get("choices", [{}])[
                                     0].get("delta", {})
@@ -957,9 +1025,6 @@ async def send_request_async(args: argparse.Namespace, prompt: int,
                                     server_stream_reasoning += delta_reasoning
                                 if delta_content:
                                     server_stream_output += delta_content
-                                # Save usage from the last chunk (only present in final chunk)
-                                if output.get("usage"):
-                                    server_stream_usage = output["usage"]
                         except orjson.JSONDecodeError:
                             continue
 
@@ -991,12 +1056,12 @@ async def send_request_async(args: argparse.Namespace, prompt: int,
     cache_stat = None
 
     server_map_idx = "delta" if args.stream else "message"
+    usage = None
     if args.backend == "ksana":
         output_text = output.get("texts", [""])[0].strip()
-        if args.cache_stat:
-            cache_stat = output.get("cache_stat", "")
-            if args.stream and stream_cache_stat is not None:
-                cache_stat = stream_cache_stat
+        cache_stat = output.get("cache_stat") or []
+        if args.stream and stream_cache_stat is not None:
+            cache_stat = stream_cache_stat
     elif args.backend == "trt-llm":
         prompt_len = len(prompt)
         output_text = output.get("text_output", "").strip()
@@ -1017,11 +1082,21 @@ async def send_request_async(args: argparse.Namespace, prompt: int,
             in_tokens = tokenizer.encode(prompt)
             input_token_num = len(in_tokens)
             output_token_num = len(out_tokens)
+        usage = (server_stream_usage if args.stream and server_stream_usage
+                 else output.get("usage"))
     elif args.backend == "sglang":
         prompt_len = len(prompt)
         output_text = output["text"].strip()
-        input_token_num = output["meta_info"]["prompt_tokens"]
-        output_token_num = output["meta_info"]["completion_tokens"]
+        meta_info = output.get("meta_info") or {}
+        if args.stream and stream_sglang_meta is not None:
+            # Merge so prompt/completion counts still come from the last chunk
+            # when present, while cached_tokens can come from an earlier chunk.
+            merged = dict(stream_sglang_meta)
+            merged.update(meta_info)
+            meta_info = merged
+            output["meta_info"] = meta_info
+        input_token_num = meta_info.get("prompt_tokens", 0)
+        output_token_num = meta_info.get("completion_tokens", 0)
     elif args.backend == "evart":
         prompt_len = len(prompt)
         output_text = output["text"][0].strip()
@@ -1053,20 +1128,24 @@ async def send_request_async(args: argparse.Namespace, prompt: int,
             input_token_num = len(tokenizer.encode(prompt))
             output_token_num = len(tokenizer.encode(output_text))
 
+    cached_tokens = extract_cached_tokens(
+        args, output, cache_stat=cache_stat, usage=usage)
+
     output_len = len(output_text)
     result_list[req_id] = output_text
     if args.cache_stat_csv is not None:
         cache_stat_list[req_id] = cache_stat
     print(
-        "req_id : {} input_token_num={}, output_token_num={}, output_text_len={}, output_text=\n{}"
-        .format(req_id, input_token_num, output_token_num, output_len,
-                output_text))
+        "req_id : {} input_token_num={}, output_token_num={}, "
+        "cached_tokens={}, output_text_len={}, output_text=\n{}"
+        .format(req_id, input_token_num, output_token_num, cached_tokens,
+                output_len, output_text))
     if args.show_tokens:
         if args.show_tokens in ('all', 'input'):
             print(f"input_tokens: {output.get('input_token_ids', '')}")
         if args.show_tokens in ('all', 'output'):
             print(f"output_tokens: {output.get('output_token_ids', [''])[0]}")
-    if cache_stat is not None:
+    if args.cache_stat and cache_stat is not None:
         from cache_stat_visualizer import calculate_cache_stats
         stats = calculate_cache_stats(cache_stat, input_token_num)
         print(f"cache_stat: {cache_stat} | "
@@ -1077,7 +1156,7 @@ async def send_request_async(args: argparse.Namespace, prompt: int,
     REQUEST_LATENCY.append(
         (len(prompt), output_len if output_len > 0 else 1, input_token_num,
          output_token_num, request_latency,
-         first_token_latency, inter_token_latencies))
+         first_token_latency, inter_token_latencies, cached_tokens))
     pbar.update(1)
 
 
@@ -1333,26 +1412,32 @@ def main(args: argparse.Namespace):
 
         # Compute the latency statistics
         metrics.avg_latency = np.mean(
-            [latency for _, _, _, _, latency, _, _ in REQUEST_LATENCY])
+            [latency for _, _, _, _, latency, _, _, _ in REQUEST_LATENCY])
         metrics.percentile_latency = [
             (percentile, np.percentile(
-                [latency for _, _, _, _, latency, _, _ in REQUEST_LATENCY], percentile))
+                [latency for _, _, _, _, latency, _, _, _ in REQUEST_LATENCY], percentile))
             for percentile in args.percentiles
         ]
         metrics.avg_input_chars = np.mean(
-            [prompt_len for prompt_len, _, _, _, _, _, _ in REQUEST_LATENCY]
+            [prompt_len for prompt_len, _, _, _, _, _, _, _ in REQUEST_LATENCY]
         )
         metrics.avg_output_chars = np.mean(
-            [output_len for _, output_len, _, _, _, _, _ in REQUEST_LATENCY]
+            [output_len for _, output_len, _, _, _, _, _, _ in REQUEST_LATENCY]
         )
         metrics.avg_input_tokens = np.mean(
             [input_tokens_num for _, _, input_tokens_num,
-                _, _, _, _ in REQUEST_LATENCY]
+                _, _, _, _, _ in REQUEST_LATENCY]
         )
         metrics.avg_output_tokens = np.mean(
             [output_tokens_num for _, _, _,
-                output_tokens_num, _, _, _ in REQUEST_LATENCY]
+                output_tokens_num, _, _, _, _ in REQUEST_LATENCY]
         )
+        metrics.avg_cached_tokens = np.mean(
+            [cached_tokens for _, _, _, _, _, _, _, cached_tokens in REQUEST_LATENCY]
+        )
+        if metrics.avg_input_tokens > 0:
+            metrics.cache_hit_ratio = (
+                metrics.avg_cached_tokens / metrics.avg_input_tokens)
 
         # Calculate the token throughput
         summary_token = metrics.avg_input_tokens + metrics.avg_output_tokens
@@ -1367,7 +1452,7 @@ def main(args: argparse.Namespace):
         if args.stream:  # TTFT, TPOT and ITL are only available in stream mode
             first_token_latencies = [
                 first_token_latency
-                for _, _, _, _, _, first_token_latency, _ in REQUEST_LATENCY
+                for _, _, _, _, _, first_token_latency, _, _ in REQUEST_LATENCY
             ]
             if len(first_token_latencies) > 0:
                 stream_metrics.avg_first_token_latency = np.mean(
@@ -1380,7 +1465,8 @@ def main(args: argparse.Namespace):
                 ]
 
             inter_token_latencies = [
-                inter_token_latency for _, _, _, _, _, _, inter_token_latencies in REQUEST_LATENCY
+                inter_token_latency
+                for _, _, _, _, _, _, inter_token_latencies, _ in REQUEST_LATENCY
                 for inter_token_latency in inter_token_latencies
             ]
             if len(inter_token_latencies) > 0:
@@ -1395,7 +1481,7 @@ def main(args: argparse.Namespace):
 
             latencies_per_out_token = [
                 (latency - first_token_latency) / (output_tokens_num - 1)
-                for _, _, _, output_tokens_num, latency, first_token_latency, _ in REQUEST_LATENCY
+                for _, _, _, output_tokens_num, latency, first_token_latency, _, _ in REQUEST_LATENCY
                 if output_tokens_num > 1
             ]
             if len(latencies_per_out_token) > 0:
@@ -1429,7 +1515,7 @@ def main(args: argparse.Namespace):
             writer = csv.writer(fs)
             header = ["Request rate", "Concurrency", "Total latency", "Request throughput", "Avg latency",
                       "Avg input chars", "Avg output chars", "Avg input tokens", "Avg output tokens",
-                      "Token throughput"]
+                      "Avg cached tokens", "Cache hit ratio", "Token throughput"]
             header.extend(
                 [f"P{percentile} latency" for percentile in args.percentiles])
             if args.stream:
