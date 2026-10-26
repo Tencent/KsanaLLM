@@ -57,6 +57,13 @@ class TritonWrapper {
   // Exposed primarily so the directory-resolution priority can be unit tested.
   const std::string& GetKernelsDir() const { return kernels_dir_; }
 
+  // Init/启动期探测（不抛错）：按 base_name + key map 拼完整 kernel 名，并确认
+  // .cubin 与 .json 在 kernels_dir_ 的唯一 job 子目录下成对存在。
+  // 返回 nullopt 表示当前组合没有可用 AOT kernel（base 未注册 / key 缺失 /
+  // 产物缺失 / 多目录歧义），调用方可据此 fail-fast。
+  std::optional<std::string> FindTritonKernel(const std::string& kernel_base_name,
+                                              const std::unordered_map<std::string, std::string>& map) const;
+
   template <typename T>
   void InvokeFusedMoeKernel(void* a, void* b, void* c, void* a_scale, void* b_scale, void* topk_weights,
                             void* sorted_token_ids, void* expert_ids, void* num_tokens_post_padded, int n, int k,
@@ -172,7 +179,7 @@ class TritonWrapper {
 
  private:
   std::optional<std::string> ConstructKernelName(const std::string& kernel_base_name,
-                                                 const std::unordered_map<std::string, std::string>& map);
+                                                 const std::unordered_map<std::string, std::string>& map) const;
 
   std::optional<std::shared_ptr<TritonKernel>> LoadTritonKernelJsonFile(const std::string& file_path,
                                                                         const std::string& kernel_name);

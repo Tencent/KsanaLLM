@@ -97,6 +97,11 @@ Status GatedDeltaNetLayer::Init(const std::vector<std::any>& parameters, const R
   conv_slot_stride_elems_ = params.conv_slot_stride_elems;
   rec_row_stride_elems_ = params.rec_row_stride_elems;
 
+  // AOT cubin 存在性检查：当前 dims 没有对应 triton kernel 时立刻报错退出，
+  // 避免拖到首次 forward 才在 InvokeTritonKernel 内抛错（分支选择与
+  // ForwardTDecode 的 state_versions 判定一致）。
+  STATUS_CHECK_RETURN(CheckGdnKernelsAvailable(Dims()));
+
   // vLLM causal_conv1d_fwd_kernel uses weight[..., KW-1] for current token,
   // matching PyTorch Conv1d convention directly.  Do NOT flip.
 

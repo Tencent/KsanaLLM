@@ -101,23 +101,6 @@ model_spec:
     return model_dir.string();
   }
 
-  // 生成 GDN cubin 并注入 KSANA_GDN_CUBIN_GENERATOR（wrapper 惰性 ensure 需要）。
-  // 失败返回 false（调用方决定 skip）。
-  bool EnsureGdnCubinsForTest(int H_key, int HV, int D) {
-    std::filesystem::path repo_root = ResolveConfigPath("../../..");
-    const std::string script =
-        (repo_root / "3rdparty/LLM_kernels/csrc/kernels/nvidia/others/vllm/main/gdn/tools/gen_gdn_cubins.py")
-            .string();
-    if (std::filesystem::exists(script)) {
-      setenv("KSANA_GDN_CUBIN_GENERATOR", script.c_str(), 1);
-    }
-    const std::string cmd =
-        "python3 " + script + " ensure --H_key " + std::to_string(H_key) + " --HV " + std::to_string(HV) +
-        " --D " + std::to_string(D);
-    const int rc = std::system(cmd.c_str());
-    return rc == 0;
-  }
-
   // Parse configs, build the device context, block allocators and cache layout.
   void InitializeTestEnvironment(const std::string& model_path, const std::string& config_path,
                                  const std::string& model_config_filename = "config.json") {

@@ -4,48 +4,27 @@
 
 #include "kernels/nvidia/gdn_kernel_wrapper.h"
 
-#include <fmt/core.h>
-#include <unistd.h>
-
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "kernels/nvidia/gdn_kernel_keys.h"
 #include "kernels/nvidia/triton_args.h"
 #include "kernels/nvidia/triton_wrapper.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
+#include "utils/ret_code.h"
 #include "utils/singleton.h"
+#include "utils/status.h"
 
 namespace ksana_llm {
 
 namespace {
 
-// ── 结构 tile 常量（KDA wrapper 同款模式：集中声明 + 注明与生成器同步）──────
-// 这些值选定 AOT 产物（经 cubin 文件名），必须与
-// 3rdparty/LLM_kernels/csrc/kernels/nvidia/others/vllm/main/gdn/tools/gen_gdn_cubins.py
-// 的生成参数保持同步（KDA 的 kKdaConvBlockN 等注释同款）。
-constexpr int kGdnChunkBT = 64;       // chunk 族 BT（gen: --BT 64；== dims.chunk_size）
-constexpr int kGdnChunkBK = 64;       // kkt/wy/chunk_o 的 BK（gen: --BK 64）
-constexpr int kGdnChunkBV = 64;       // chunk_h/wy/chunk_o 的 BV（gen: --BV 64）
-constexpr int kGdnConvC1BT = 16;      // fused conv+post 主 kernel BT（gen: --BLOCK_T 16）
-constexpr int kGdnConvC1BndBT = 8;    // fused conv+post boundary BT（gen: --BLOCK_T 8）
-constexpr int kGdnFusedPostBT = 16;   // fused_post_conv BT（gen: --BLOCK_T 16）
-constexpr int kGdnFusedPostBK = 128;  // fused_post_conv BK（gen: --BK 128）
-constexpr int kGdnFusedPostBV = 128;  // fused_post_conv BV（gen: --BV 128）
-constexpr int kGdnNormW = 4;          // 各 kernel num_warps（gen: --num_warps 4）
-constexpr int kGdnNormS3 = 3;         // chunk 族 num_stages（gen: --num_stages 3）
-constexpr int kGdnNormS2 = 2;         // conv/post num_stages（gen: --num_stages 2）
-constexpr int kGdnNormS1 = 1;         // boundary/cumsum num_stages（gen: --num_stages 1）
-constexpr int kGdnConvBN = 256;       // conv1d_update BLOCK_N（gen: --BLOCK_N 256）
-constexpr int kGdnConvKW = 4;         // conv kernel width（gen: --KERNEL_WIDTH 4）
-constexpr int kGdnRecurrentBV = 32;   // fused_recurrent_fwd / packed_decode BV（gen: --BV 32）
-constexpr int kGdnRecurrentW = 1;     // fused_recurrent_fwd / packed_decode num_warps（gen: --num_warps 1）
-constexpr int kGdnNormBN = 128;       // rmsnorm_gated BLOCK_N（gen: --BLOCK_N 128）
-constexpr int kGdnNormR = 4;          // rmsnorm_gated ROWS_PER_BLOCK（gen: --ROWS_PER_BLOCK 4）
+// 结构 tile 常量与 AOT key map 单源见 gdn_kernel_keys.h（Invoke* 与单测共用）。
+// 本文件仅保留 wrapper 私有的 launch/workspace 常量。
 
 constexpr size_t kGdnAlign = 256;
 
@@ -53,40 +32,6 @@ inline size_t AlignUp(size_t off, size_t a) { return (off + a - 1) & ~(a - 1); }
 
 // AOT cubin 未实现 grid-dependency 协议，GDN 全部 kernel 关闭 PDL。
 constexpr bool kGdnAllowPdl = false;
-
-// cubin 生成器定位：KSANA_GDN_CUBIN_GENERATOR 显式指定，缺省按仓库布局相对
-// cwd 解析（源码根 / build 目录两种运行位置）。
-std::string FindGdnGenScript() {
-  if (const char* env = std::getenv("KSANA_GDN_CUBIN_GENERATOR")) {
-    if (*env && access(env, F_OK) == 0) return env;
-  }
-  const std::string rel = "3rdparty/LLM_kernels/csrc/kernels/nvidia/others/vllm/main/gdn/tools/gen_gdn_cubins.py";
-  for (const std::string& prefix : {"", "../"}) {
-    const std::string gen = prefix + rel;
-    if (access(gen.c_str(), F_OK) == 0) return gen;
-  }
-  return "";
-}
-
-// 惰性 cubin ensure（历史 triton 3.2/3.3.1/3.6 dead-param 缺陷会在 launch 时才
-// 暴露，且不同尺寸模型 kernel 形状不同）：首次触达某几何时生成整套 cubin。
-// 几何指纹防重复 system()；python ensure 幂等，产物齐全时静默。
-void EnsureGdnCubins(const GdnKernelDims& dims) {
-  const int conv_dim = dims.num_key_heads * dims.head_k * 2 + dims.num_value_heads * dims.head_v;
-  const int mtp_step_num = dims.state_versions - 1;
-  static std::unordered_map<int, bool> ensured;
-  const int key = conv_dim * 16 + mtp_step_num;
-  if (ensured.count(key)) return;
-  ensured[key] = true;
-
-  const std::string gen = FindGdnGenScript();
-  // 缺生成器 = 缺 cubin 时无法自补，直接失败而不是拖到运行时才崩。
-  KLLM_CHECK_WITH_INFO(!gen.empty(), "GDN cubin generator not found (set KSANA_GDN_CUBIN_GENERATOR)");
-  const std::string cmd = fmt::format("python3 {} ensure --H_key {} --HV {} --D {} --mtp {}", gen, dims.num_key_heads,
-                                      dims.num_value_heads, conv_dim, mtp_step_num);
-  int rc = std::system(cmd.c_str());
-  KLLM_CHECK_WITH_INFO(rc == 0, fmt::format("GDN cubin ensure failed (rc={}): {}", rc, cmd));
-}
 
 // workspace 子块字节偏移（大小与布局的单源计算）。
 struct GdnWorkspaceOffsets {
@@ -184,7 +129,6 @@ GdnWorkspaceLayout BuildGdnWorkspaceLayout(void* base, const GdnKernelDims& dims
 // ── prefill 六链 ──────────────────────────────────────────────────────────
 
 void InvokeGdnFusedConvC1(GdnFusedConvC1Params& params, const GdnKernelDims& dims, cudaStream_t stream) {
-  EnsureGdnCubins(dims);
   int32_t stride_x_token = params.stride_x_token;
   int32_t stride_w_dim = params.stride_w_dim;
   int32_t stride_istate_seq = params.stride_istate_seq;
@@ -215,17 +159,7 @@ void InvokeGdnFusedConvC1(GdnFusedConvC1Params& params, const GdnKernelDims& dim
                             &b_ptr, &Alog_ptr, &dt_ptr, &q_ptr, &k_ptr, &v_ptr, &g_ptr, &beta_ptr, &stride_x_token,
                             &stride_w_dim, &stride_istate_seq, &stride_istate_dim, &stride_cache_indices, &stride_a_tok,
                             &stride_b_tok, &dim, &seqlen, &num_cache_lines);
-  std::unordered_map<std::string, std::string> c1_map = {{"H", std::to_string(dims.num_key_heads)},
-                                                         {"HV", std::to_string(dims.num_value_heads)},
-                                                         {"K", std::to_string(dims.head_k)},
-                                                         {"V", std::to_string(dims.head_v)},
-                                                         {"BT", std::to_string(kGdnConvC1BT)},
-                                                         {"L2", "1"},
-                                                         {"GEXP", "0"},
-                                                         {"NSEQ", "0"},
-                                                         {"W", std::to_string(kGdnNormW)},
-                                                         {"S", std::to_string(kGdnNormS2)},
-                                                         {"compute_type", "BF16"}};
+  const GdnKeyMap c1_map = GdnConvC1Keys(dims);
   const size_t c1_grid_x = DivRoundUp(static_cast<size_t>(params.seqlen), static_cast<size_t>(16));
   const size_t c1_grid_y = 2 * static_cast<size_t>(dims.num_key_heads) + dims.num_value_heads;
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("fused_conv_post_c1_kernel", c1_args.data(), c1_map,
@@ -254,15 +188,7 @@ void InvokeGdnFusedConvC1Boundary(GdnFusedConvC1Params& params, const GdnKernelD
   auto cb_args = TritonArgs(&x_ptr, &w_ptr, &conv_pool_ptr, &conv_cache_indices, &conv_has_initial, &cu_seqlens, &q_ptr,
                             &k_ptr, &v_ptr, &stride_x_token, &stride_w_dim, &stride_istate_seq, &stride_istate_dim,
                             &stride_cache_indices, &seqlen);
-  std::unordered_map<std::string, std::string> cb_map = {{"H", std::to_string(dims.num_key_heads)},
-                                                         {"HV", std::to_string(dims.num_value_heads)},
-                                                         {"K", std::to_string(dims.head_k)},
-                                                         {"V", std::to_string(dims.head_v)},
-                                                         {"BT", std::to_string(kGdnConvC1BndBT)},
-                                                         {"L2", "1"},
-                                                         {"W", std::to_string(kGdnNormW)},
-                                                         {"S", std::to_string(kGdnNormS1)},
-                                                         {"compute_type", "BF16"}};
+  const GdnKeyMap cb_map = GdnConvC1BoundaryKeys(dims);
   const size_t cb_grid_y = 2 * static_cast<size_t>(dims.num_key_heads) + dims.num_value_heads;
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("fused_conv_post_c1_boundary_kernel", cb_args.data(),
                                                               cb_map, static_cast<size_t>(params.num_seqs), cb_grid_y,
@@ -276,15 +202,7 @@ void InvokeGdnChunkCumsum(GdnChunkKernelParams& params, const GdnKernelDims& dim
   const int32_t* chunk_indices = params.chunk_indices;
   int num_tokens = params.num_tokens;
   auto cs_args = TritonArgs(&s_ptr, &o_ptr, &cu_seqlens, &chunk_indices, &num_tokens);
-  std::unordered_map<std::string, std::string> cs_map = {{"B", "1"},
-                                                         {"H", std::to_string(dims.num_value_heads)},
-                                                         {"BT", std::to_string(kGdnChunkBT)},
-                                                         {"REV", "0"},
-                                                         {"VL", "1"},
-                                                         {"HF", "0"},
-                                                         {"W", std::to_string(kGdnNormW)},
-                                                         {"S", std::to_string(kGdnNormS1)},
-                                                         {"compute_type", "BF16"}};
+  const GdnKeyMap cs_map = GdnChunkCumsumKeys(dims);
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
       "chunk_local_cumsum_scalar_kernel", cs_args.data(), cs_map, static_cast<size_t>(params.num_chunks),
       static_cast<size_t>(dims.num_value_heads), 1, stream, kGdnAllowPdl);
@@ -299,16 +217,7 @@ void InvokeGdnChunkKkt(GdnChunkKernelParams& params, const GdnKernelDims& dims, 
   const int32_t* chunk_indices = params.chunk_indices;
   int num_tokens = params.num_tokens;
   auto csd_args = TritonArgs(&k_ptr, &beta_ptr, &g_ptr, &A_ptr, &cu_seqlens, &chunk_indices, &num_tokens);
-  std::unordered_map<std::string, std::string> csd_map = {{"H", std::to_string(dims.num_value_heads)},
-                                                          {"Hg", std::to_string(dims.num_key_heads)},
-                                                          {"K", std::to_string(dims.head_k)},
-                                                          {"BT", std::to_string(dims.chunk_size)},
-                                                          {"BK", std::to_string(kGdnChunkBK)},
-                                                          {"VL", "1"},
-                                                          {"G", "1"},
-                                                          {"W", std::to_string(kGdnNormW)},
-                                                          {"S", std::to_string(kGdnNormS3)},
-                                                          {"compute_type", "BF16"}};
+  const GdnKeyMap csd_map = GdnChunkKktKeys(dims);
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
       "chunk_scaled_dot_kkt_fwd_kernel", csd_args.data(), csd_map, static_cast<size_t>(params.num_chunks),
       static_cast<size_t>(dims.num_value_heads), 1, stream, kGdnAllowPdl);
@@ -321,14 +230,7 @@ void InvokeGdnChunkInverse(GdnChunkKernelParams& params, const GdnKernelDims& di
   const int32_t* chunk_indices = params.chunk_indices;
   int num_tokens = params.num_tokens;
   auto str_args = TritonArgs(&A_ptr, &Ai_ptr, &cu_seqlens, &chunk_indices, &num_tokens);
-  std::unordered_map<std::string, std::string> str_map = {{"H", std::to_string(dims.num_value_heads)},
-                                                          {"BT", std::to_string(kGdnChunkBT)},
-                                                          {"TMA", "0"},
-                                                          {"VL", "1"},
-                                                          {"DP", "ieee"},
-                                                          {"W", std::to_string(kGdnNormW)},
-                                                          {"S", std::to_string(kGdnNormS3)},
-                                                          {"compute_type", "BF16"}};
+  const GdnKeyMap str_map = GdnChunkInverseKeys(dims);
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
       "merge_16x16_to_64x64_inverse_kernel", str_args.data(), str_map, static_cast<size_t>(params.num_chunks),
       static_cast<size_t>(dims.num_value_heads), 1, stream, kGdnAllowPdl);
@@ -347,17 +249,7 @@ void InvokeGdnChunkWyFast(GdnChunkKernelParams& params, const GdnKernelDims& dim
   int num_tokens = params.num_tokens;
   auto rw_args =
       TritonArgs(&k_ptr, &v_ptr, &beta_ptr, &w_ptr, &u_ptr, &A_ptr, &g_ptr, &cu_seqlens, &chunk_indices, &num_tokens);
-  std::unordered_map<std::string, std::string> rw_map = {{"H", std::to_string(dims.num_value_heads)},
-                                                         {"Hg", std::to_string(dims.num_key_heads)},
-                                                         {"K", std::to_string(dims.head_k)},
-                                                         {"V", std::to_string(dims.head_v)},
-                                                         {"BT", std::to_string(dims.chunk_size)},
-                                                         {"BK", std::to_string(kGdnChunkBK)},
-                                                         {"BV", std::to_string(kGdnChunkBV)},
-                                                         {"VL", "1"},
-                                                         {"W", std::to_string(kGdnNormW)},
-                                                         {"S", std::to_string(kGdnNormS3)},
-                                                         {"compute_type", "BF16"}};
+  const GdnKeyMap rw_map = GdnChunkWyFastKeys(dims);
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
       "gdn_recompute_w_u_fwd_kernel", rw_args.data(), rw_map, static_cast<size_t>(params.num_chunks),
       static_cast<size_t>(dims.num_value_heads), 1, stream, kGdnAllowPdl);
@@ -380,23 +272,7 @@ void InvokeGdnChunkH(GdnChunkKernelParams& params, const GdnKernelDims& dims, cu
   // 会让 h←nullptr 错位成 602MB 虚空写）；scratch 由 TritonWrapper pad 补。
   auto ch_args = TritonArgs(&k_ptr, &v_ptr, &w_ptr, &vn_ptr, &g_ptr, &h_ptr, &h0_ptr, &ht_ptr, &h0o_ptr, &cu_seqlens,
                             &chunk_offsets, &num_tokens);
-  std::unordered_map<std::string, std::string> ch_map = {{"H", std::to_string(dims.num_value_heads)},
-                                                         {"Hg", std::to_string(dims.num_key_heads)},
-                                                         {"K", std::to_string(dims.head_k)},
-                                                         {"V", std::to_string(dims.head_v)},
-                                                         {"BT", std::to_string(dims.chunk_size)},
-                                                         {"BV", std::to_string(kGdnChunkBV)},
-                                                         {"G", "1"},
-                                                         {"GK", "0"},
-                                                         {"INIT", "1"},
-                                                         {"STORE", "1"},
-                                                         {"SAVE", "1"},
-                                                         {"VL", "1"},
-                                                         {"W", std::to_string(kGdnNormW)},
-                                                         {"S", std::to_string(kGdnNormS3)},
-                                                         {"H0OFF", "1"},
-                                                         {"compute_type", "BF16"},
-                                                         {"SSM", "bf16"}};
+  const GdnKeyMap ch_map = GdnChunkHKeys(dims);
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
       "gdn_chunk_gated_delta_rule_fwd_kernel_h_blockdim64", ch_args.data(), ch_map, /*grid_x=*/2,
       static_cast<size_t>(params.num_seqs) * dims.num_value_heads, 1, stream, kGdnAllowPdl);
@@ -415,18 +291,7 @@ void InvokeGdnChunkO(GdnChunkKernelParams& params, const GdnKernelDims& dims, cu
   int num_tokens = params.num_tokens;
   auto co_args =
       TritonArgs(&q_ptr, &k_ptr, &v_ptr, &h_ptr, &g_ptr, &o_ptr, &cu_seqlens, &chunk_indices, &scale, &num_tokens);
-  std::unordered_map<std::string, std::string> co_map = {{"H", std::to_string(dims.num_value_heads)},
-                                                         {"Hg", std::to_string(dims.num_key_heads)},
-                                                         {"K", std::to_string(dims.head_k)},
-                                                         {"V", std::to_string(dims.head_v)},
-                                                         {"BT", std::to_string(dims.chunk_size)},
-                                                         {"BK", std::to_string(kGdnChunkBK)},
-                                                         {"BV", std::to_string(kGdnChunkBV)},
-                                                         {"G", "1"},
-                                                         {"VL", "1"},
-                                                         {"W", std::to_string(kGdnNormW)},
-                                                         {"S", std::to_string(kGdnNormS3)},
-                                                         {"compute_type", "BF16"}};
+  const GdnKeyMap co_map = GdnChunkOKeys(dims);
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
       "chunk_fwd_kernel_o", co_args.data(), co_map, /*grid_x=*/2, static_cast<size_t>(params.num_chunks),
       static_cast<size_t>(dims.num_value_heads), stream, kGdnAllowPdl);
@@ -449,17 +314,7 @@ void InvokeGdnRmsNormGated(GdnRmsNormGatedParams& params, cudaStream_t stream) {
   void* dead_ptr = x;
   auto rng_args =
       TritonArgs(&x, &y, &w_ptr, &dead_ptr, &z, &dead_ptr, &rstd, &stride_v, &stride_v, &stride_v, &M, &eps);
-  std::unordered_map<std::string, std::string> rng_map = {{"N", std::to_string(params.head_v)},
-                                                          {"BN", std::to_string(kGdnNormBN)},
-                                                          {"R", std::to_string(kGdnNormR)},
-                                                          {"W", std::to_string(kGdnNormW)},
-                                                          {"S", std::to_string(kGdnNormS3)},
-                                                          {"HB", "0"},
-                                                          {"HZ", "1"},
-                                                          {"NBG", "1"},
-                                                          {"RMS", "1"},
-                                                          {"ACT", "swish"},
-                                                          {"compute_type", "BF16"}};
+  const GdnKeyMap rng_map = GdnRmsNormGatedKeys(params.head_v);
   const size_t rng_grid_x = DivRoundUp(static_cast<size_t>(M), static_cast<size_t>(4));
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("rmsnorm_gated_kernel", rng_args.data(), rng_map,
                                                               rng_grid_x, 1, 1, stream, kGdnAllowPdl);
@@ -488,18 +343,7 @@ void InvokeGdnFusedPostConv(GdnFusedPostConvParams& params, const GdnKernelDims&
   auto fps_args =
       TritonArgs(&mx_ptr, &a_ptr, &b_ptr, &Alog_ptr, &dt_ptr, &q_ptr, &k_ptr, &v_ptr, &g_ptr, &beta_ptr, &stride_x_tok,
                  &stride_a_tok, &stride_b_tok, &stride_q_tok, &stride_k_tok, &stride_v_tok, &num_tokens);
-  std::unordered_map<std::string, std::string> fps_map = {{"H", std::to_string(dims.num_key_heads)},
-                                                          {"HV", std::to_string(dims.num_value_heads)},
-                                                          {"K", std::to_string(dims.head_k)},
-                                                          {"V", std::to_string(dims.head_v)},
-                                                          {"BK", std::to_string(kGdnFusedPostBK)},
-                                                          {"BV", std::to_string(kGdnFusedPostBV)},
-                                                          {"BT", std::to_string(kGdnFusedPostBT)},
-                                                          {"L2", "1"},
-                                                          {"GEXP", "0"},
-                                                          {"W", std::to_string(kGdnNormW)},
-                                                          {"S", std::to_string(kGdnNormS2)},
-                                                          {"compute_type", "BF16"}};
+  const GdnKeyMap fps_map = GdnFusedPostConvKeys(dims);
   const size_t fps_grid_x = DivRoundUp(static_cast<size_t>(num_tokens), static_cast<size_t>(16));
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
       "fused_post_conv_kernel", fps_args.data(), fps_map, fps_grid_x,
@@ -509,7 +353,6 @@ void InvokeGdnFusedPostConv(GdnFusedPostConvParams& params, const GdnKernelDims&
 // ── decode ────────────────────────────────────────────────────────────────
 
 void InvokeGdnConvUpdate(GdnConvUpdateParams& params, const GdnKernelDims& dims, cudaStream_t stream) {
-  EnsureGdnCubins(dims);
   // conv_dim = num_key_heads*head_k*2 + num_value_heads*head_v。
   const int conv_dim = dims.num_key_heads * dims.head_k * 2 + dims.num_value_heads * dims.head_v;
   // 17 槽恒定（两变体通用），槽表事实源 = cubin json["arg_names"]；triton 3.2 实证
@@ -537,21 +380,7 @@ void InvokeGdnConvUpdate(GdnConvUpdateParams& params, const GdnKernelDims& dims,
                              &block_idx_ptr, &init_state_ptr, &o_ptr, &batch, const_cast<int*>(&params.num_cache_lines),
                              &stride_x_token, &stride_cs_seq, &stride_cs_dim, &stride_cs_tok, &stride_o_token);
   static_assert(sizeof(c1d_args) / sizeof(void*) == 19, "conv1d_update ABI = 17 槽 + 2 scratch 容错");
-  std::unordered_map<std::string, std::string> c1d_map = {
-      {"D", std::to_string(conv_dim)},
-      {"KW", std::to_string(kGdnConvKW)},
-      {"BN", std::to_string(kGdnConvBN)},
-      {"NP2", std::to_string(NextPowerOfTwo(static_cast<size_t>(dims.conv_state_len)))},
-      {"SL", std::to_string(dims.conv_state_len)},
-      {"HB", "0"},
-      {"SILU", "1"},
-      {"VL", params.spec ? "1" : "0"},
-      {"APC", "0"},
-      {"SPEC", params.spec ? "1" : "0"},
-      {"NULL", "1"},
-      {"W", std::to_string(kGdnNormW)},
-      {"S", std::to_string(kGdnNormS2)},
-      {"compute_type", "BF16"}};
+  const GdnKeyMap c1d_map = GdnConvUpdateKeys(dims, params.spec);
   const size_t c1d_grid_y = DivRoundUp(static_cast<size_t>(conv_dim), static_cast<size_t>(256));
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("gdn_causal_conv1d_update_kernel", c1d_args.data(),
                                                               c1d_map, static_cast<size_t>(params.batch), c1d_grid_y, 1,
@@ -577,28 +406,7 @@ void InvokeGdnFusedRecurrentFwd(GdnFusedRecurrentFwdParams& params, const GdnKer
   auto fwd_args = TritonArgs(&q_ptr, &k_ptr, &v_ptr, &g_ptr, &beta_ptr, &o_ptr, &h0_ptr, &ht_ptr, &cu_ptr, &ssm_ptr,
                              &num_accepted_ptr, &scale_val, &recurrent_num_seqs, &recurrent_num_tokens, &rec_row_stride,
                              &rec_row_stride);
-  std::unordered_map<std::string, std::string> fwd_map = {
-      {"H", std::to_string(dims.num_key_heads)},
-      {"HV", std::to_string(dims.num_value_heads)},
-      {"K", std::to_string(dims.head_k)},
-      {"V", std::to_string(dims.head_v)},
-      {"BK", std::to_string(kGdnFusedPostBK)},
-      {"BV", std::to_string(kGdnRecurrentBV)},
-      // SISQ = indices 列数 = 1+mtp（stride_indices_seq 烘焙；cubin 按此生成）。
-      {"SISQ", std::to_string(dims.state_versions)},
-      {"SIT", "1"},
-      {"UIS", "1"},
-      {"INP", "1"},
-      {"IBH", "0"},
-      {"L2N", "0"},
-      {"VAR", "1"},
-      {"CB", "1"},
-      {"SPEC", "1"},
-      {"KDA", "0"},
-      {"W", std::to_string(kGdnRecurrentW)},
-      {"S", std::to_string(kGdnNormS3)},
-      {"compute_type", "BF16"},
-      {"SSM", "bf16"}};
+  const GdnKeyMap fwd_map = GdnFusedRecurrentFwdKeys(dims);
   const size_t fwd_nv = DivRoundUp(static_cast<size_t>(dims.head_v), static_cast<size_t>(32));
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
       "fused_recurrent_gated_delta_rule_fwd_kernel", fwd_args.data(), fwd_map, 1, fwd_nv,
@@ -619,29 +427,56 @@ void InvokeGdnPackedDecode(GdnPackedDecodeParams& params, const GdnKernelDims& d
   int32_t pd_slot_stride = params.slot_stride;
   auto pd_args = TritonArgs(&mixed, &a_p, &b_p, &alog, &dtbias, &o, &h0, &ht, &ssm, &scale_packed, &pd_slot_stride,
                             &pd_slot_stride);
-  const int conv_dim = dims.num_key_heads * dims.head_k * 2 + dims.num_value_heads * dims.head_v;
-  const int hv2 = 2 * dims.num_value_heads;
-  std::unordered_map<std::string, std::string> pd_map = {{"SMQ", std::to_string(conv_dim)},  // stride_mixed_qkv_tok
-                                                         {"SA", std::to_string(hv2)},  // stride_a_tok (interleaved ba)
-                                                         {"SB", std::to_string(hv2)},  // stride_b_tok
-                                                         {"SISQ", "1"},                // stride_indices_seq
-                                                         {"H", std::to_string(dims.num_key_heads)},
-                                                         {"HV", std::to_string(dims.num_value_heads)},
-                                                         {"K", std::to_string(dims.head_k)},
-                                                         {"V", std::to_string(dims.head_v)},
-                                                         {"BK", std::to_string(kGdnFusedPostBK)},
-                                                         {"BV", std::to_string(kGdnRecurrentBV)},
-                                                         {"SPT", "20"},
-                                                         {"L2N", "1"},  // SOFTPLUS_THRESHOLD, USE_QK_L2NORM
-                                                         {"W", std::to_string(kGdnRecurrentW)},
-                                                         {"S", std::to_string(kGdnNormS3)},
-                                                         {"compute_type", "BF16"},
-                                                         {"SSM", "bf16"}};
+  const GdnKeyMap pd_map = GdnPackedDecodeKeys(dims);
   // grid = (NV, B*HV, 1); NV = cdiv(V, BV=32). block = num_warps*32 = 32.
   const size_t pd_nv = DivRoundUp(static_cast<size_t>(dims.head_v), static_cast<size_t>(32));
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
       "fused_recurrent_gated_delta_rule_packed_decode_kernel", pd_args.data(), pd_map, pd_nv,
       static_cast<size_t>(params.num_tokens) * dims.num_value_heads, 1, stream, kGdnAllowPdl, /*block_x=*/32);
+}
+
+Status CheckGdnKernelsAvailable(const GdnKernelDims& dims) {
+  struct KernelProbe {
+    std::string base_name;
+    GdnKeyMap keys;
+  };
+
+  // prefill 恒定链 + 通用 rmsnorm（两 decode 路径共用）。
+  std::vector<KernelProbe> probes = {
+      {"fused_conv_post_c1_kernel", GdnConvC1Keys(dims)},
+      {"fused_conv_post_c1_boundary_kernel", GdnConvC1BoundaryKeys(dims)},
+      {"chunk_local_cumsum_scalar_kernel", GdnChunkCumsumKeys(dims)},
+      {"chunk_scaled_dot_kkt_fwd_kernel", GdnChunkKktKeys(dims)},
+      {"merge_16x16_to_64x64_inverse_kernel", GdnChunkInverseKeys(dims)},
+      {"gdn_recompute_w_u_fwd_kernel", GdnChunkWyFastKeys(dims)},
+      {"gdn_chunk_gated_delta_rule_fwd_kernel_h_blockdim64", GdnChunkHKeys(dims)},
+      {"chunk_fwd_kernel_o", GdnChunkOKeys(dims)},
+      {"rmsnorm_gated_kernel", GdnRmsNormGatedKeys(dims.head_v)},
+  };
+  // decode 分支选择与 ForwardTDecode 的 state_versions 判定保持一致。
+  if (dims.state_versions > 1) {
+    probes.push_back({"gdn_causal_conv1d_update_kernel", GdnConvUpdateKeys(dims, /*spec=*/true)});
+    probes.push_back({"fused_post_conv_kernel", GdnFusedPostConvKeys(dims)});
+    probes.push_back({"fused_recurrent_gated_delta_rule_fwd_kernel", GdnFusedRecurrentFwdKeys(dims)});
+  } else {
+    probes.push_back({"gdn_causal_conv1d_update_kernel", GdnConvUpdateKeys(dims, /*spec=*/false)});
+    probes.push_back({"fused_recurrent_gated_delta_rule_packed_decode_kernel", GdnPackedDecodeKeys(dims)});
+  }
+
+  auto triton_wrapper = Singleton<TritonWrapper>::GetInstance();
+  for (const auto& probe : probes) {
+    if (!triton_wrapper->FindTritonKernel(probe.base_name, probe.keys)) {
+      return Status(RET_RUNTIME_FAILED,
+                    fmt::format("GDN triton kernel [{}] not found for H={} HV={} K={} V={} D={} SL={} SISQ={} under "
+                                "'{}'. The geometry is not covered by the pre-generated cubins; add it to "
+                                "gen_gdn_cubins.py CONFIGS and re-run cmake (gdn group), or point "
+                                "KSANA_TRITON_KERNEL_PATH at a kernel dir that contains it.",
+                                probe.base_name, dims.num_key_heads, dims.num_value_heads, dims.head_k, dims.head_v,
+                                dims.num_key_heads * dims.head_k * 2 + dims.num_value_heads * dims.head_v,
+                                dims.conv_state_len, dims.state_versions, triton_wrapper->GetKernelsDir()));
+    }
+  }
+  return Status();
 }
 
 }  // namespace ksana_llm

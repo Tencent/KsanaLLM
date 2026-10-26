@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "model_loader/config_parser/model_config_parser.h"
 #include "model_loader/config_parser/model_config_parser_factory.h"
 #include "model_loader/config_parser/pytorch_config_parser.h"
 #include "models/base/model_arch.h"
@@ -368,6 +369,86 @@ TEST_F(Qwen35WiringTest, GetJsonConfigFlattensTextConfig) {
   EXPECT_EQ(config_json["hidden_size"].get<int>(), 5120);
   EXPECT_TRUE(config_json.contains("tie_word_embeddings"));
   EXPECT_TRUE(config_json.contains("vision_config"));  // refilled alongside quantization_config
+
+  // std::filesystem::remove_all binds to a broken symbol inside libtorch.so
+  // under the torch LD_LIBRARY_PATH; clean up via the C library instead.
+  std::remove((dir + "/config.json").c_str());
+  std::remove(dir.c_str());
+}
+
+// qwen3_5_text（纯文本 Qwen3.5 checkpoint）直接按 qwen3_5 分派：model_arch 归一化为
+// ARCH_QWEN3_5，且必须回写 config_json["model_type"]，使下游 parser 写入的
+// base_cfg_->type（及 model_instance 的字符串分派）识别为 qwen3_5。
+TEST_F(Qwen35WiringTest, GetJsonConfigMapsQwen35TextToQwen35) {
+  const std::string dir = "/tmp/qwen3_5_text_config_parser_test";
+  std::filesystem::create_directories(dir);
+  // 纯文本 checkpoint：无 text_config / vision_config，LLM 字段全在顶层。
+  nlohmann::json text_only = {{"model_type", "qwen3_5_text"},
+                              {"architectures", {"Qwen35TextForCausalLM"}},
+                              {"num_hidden_layers", 4},
+                              {"hidden_size", 5120},
+                              {"vocab_size", 151936},
+                              {"torch_dtype", "bfloat16"}};
+  {
+    std::ofstream out(dir + "/config.json");
+    out << text_only.dump();
+  }
+
+  nlohmann::json config_json;
+  ModelArchitecture model_arch;
+  PytorchConfigParser parser;
+  ASSERT_TRUE(parser.GetJsonConfig(dir, config_json, model_arch).OK());
+  // 架构归一化：qwen3_5_text -> qwen3_5。
+  EXPECT_EQ(model_arch, ModelArchitecture::ARCH_QWEN3_5);
+  // 除修改本地变量外还须回写 config_json，下游读到的 model_type 已是 qwen3_5。
+  EXPECT_EQ(config_json["model_type"].get<std::string>(), "qwen3_5");
+  // 纯文本 checkpoint 无 text_config，顶层字段保持原样（不做展平/回填）。
+  EXPECT_EQ(config_json["num_hidden_layers"].get<int>(), 4);
+  EXPECT_EQ(config_json["hidden_size"].get<int>(), 5120);
+  EXPECT_FALSE(config_json.contains("text_config"));
+  EXPECT_FALSE(config_json.contains("vision_config"));
+
+  // std::filesystem::remove_all binds to a broken symbol inside libtorch.so
+  // under the torch LD_LIBRARY_PATH; clean up via the C library instead.
+  std::remove((dir + "/config.json").c_str());
+  std::remove(dir.c_str());
+}
+
+// End-to-end：目录只有 config.json 时 ModelConfigParser 回退 PYTORCH_SAFETENSOR，
+// qwen3_5_text 经归一化后路由到 Qwen35ConfigParser，且写入的 type 为 qwen3_5。
+TEST_F(Qwen35WiringTest, ModelConfigParserEndToEndQwen35Text) {
+  const std::string dir = "/tmp/qwen3_5_text_e2e_config_parser_test";
+  std::filesystem::create_directories(dir);
+  nlohmann::json text_only = {{"model_type", "qwen3_5_text"},
+                              {"architectures", {"Qwen35TextForCausalLM"}},
+                              {"num_hidden_layers", 4},
+                              {"hidden_size", 5120},
+                              {"vocab_size", 151936},
+                              {"torch_dtype", "bfloat16"}};
+  {
+    std::ofstream out(dir + "/config.json");
+    out << text_only.dump();
+  }
+
+  ParallelismBasicConfig parallel_basic_config;
+  parallel_basic_config.tensor_parallel_size = 1;
+  std::shared_ptr<BaseModelConfig> model_config;
+  ModelConfigParser parser;
+  ASSERT_TRUE(parser.ParseModelConfig(dir, parallel_basic_config, model_config).OK());
+
+  // 归一化后的架构与格式。
+  EXPECT_EQ(model_config->model_arch, ModelArchitecture::ARCH_QWEN3_5);
+  EXPECT_EQ(model_config->model_format, ModelFormat::PYTORCH_SAFETENSOR);
+  // 下游 parser 写入的 type 已识别为 qwen3_5（而非原始的 qwen3_5_text）。
+  EXPECT_EQ(model_config->type, "qwen3_5");
+
+  auto cfg = std::dynamic_pointer_cast<Qwen35Config>(model_config);
+  ASSERT_NE(cfg, nullptr);
+  EXPECT_EQ(cfg->num_layer, 4u);
+  EXPECT_EQ(cfg->hidden_units, 5120u);
+  EXPECT_EQ(cfg->vocab_size, 151936u);
+  EXPECT_FALSE(cfg->is_visual);  // 纯文本 checkpoint，无 vision_config
+  EXPECT_EQ(cfg->weight_data_type, DataType::TYPE_BF16);
 
   // std::filesystem::remove_all binds to a broken symbol inside libtorch.so
   // under the torch LD_LIBRARY_PATH; clean up via the C library instead.

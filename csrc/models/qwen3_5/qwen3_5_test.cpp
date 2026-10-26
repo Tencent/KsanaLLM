@@ -429,10 +429,6 @@ class Qwen35DenseTest : public Qwen35TestBase {};
 TEST_F(Qwen35DenseTest, ForwardTest) {
 #ifdef ENABLE_CUDA
   // yaml 启用 mtp_step_num=1：同时覆盖 nextn 层构建、draft model 与 spec 元数据路径。
-  // 4B 几何：H_key=16, HV=32, D=8192。
-  if (!EnsureGdnCubinsForTest(16, 32, 8192)) {
-    GTEST_SKIP() << "GDN cubin ensure failed (triton not available); skipping.";
-  }
   RunRealForward<Qwen35Model>("/model/Qwen3.5-4B", WriteTestYaml("/model/Qwen3.5-4B"),
                               /*assert_mtp=*/true);
 #else
@@ -690,13 +686,6 @@ class FakeQwen35DenseFp8Weight : public FakeSimpleWeight {
 class Qwen35DenseFp8ForwardTest : public Qwen35TestBase {};
 
 TEST_F(Qwen35DenseFp8ForwardTest, ForwardTest) {
-  // This test must prepare its own GDN cubins; it can run without the dense
-  // forward test preceding it in the same process. The configured geometry is
-  // 16*128*2 + 16*128 = 6144; prepare it before environment initialization.
-  if (!EnsureGdnCubinsForTest(16, 16, 6144)) {
-    GTEST_SKIP() << "GDN cubin ensure failed (triton not available); skipping.";
-  }
-
   // 虚拟模型几何：FakeWeight 供数，仅需 config.json 驱动 parser 建几何 + FP8 量化配置。
   const std::string model_dir = WriteVirtualModelConfig(R"JSON({
     "architectures": ["Qwen35ForConditionalGeneration"],

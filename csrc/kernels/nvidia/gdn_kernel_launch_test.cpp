@@ -189,8 +189,8 @@ class GdnKernelLaunchTest : public testing::Test {
  protected:
   void SetUp() override {
     CUDA_CHECK(cudaStreamCreate(&stream_));
-    // No SM gate: GDN cubins are generated per-SM on demand
-    // (tools/gen_gdn_cubins.py ensure); the canary below is the only gate.
+    // No SM gate: GDN cubins are generated at cmake build time for every SM
+    // (3rdparty/.../vllm/main/gdn/CMakeLists.txt); the canary below is the only gate.
     // L40 is compute capability 8.9 (major=8), which a naive `major < 9` skip
     // would wrongly reject. Canary: any conv-update cubin for D=5120 proves
     // the generated artifact set exists.

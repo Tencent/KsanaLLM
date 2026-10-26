@@ -88,6 +88,16 @@ if(HAS_SM89 OR HAS_SM90 OR HAS_SM90A)
         llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LIBS ${TORCH_LIBRARIES})
 endif()
 
+# GDN key-map helper 与 Init 期 cubin 存在性检查的单测（纯文件系统判定，无需 GPU，
+# 不依赖真实 cubin 产物）。
+set(GDN_KERNEL_WRAPPER_TEST_SRCS gdn_kernel_wrapper_test.cpp)
+cpp_test(gdn_kernel_wrapper_test SRCS ${GDN_KERNEL_WRAPPER_TEST_SRCS} DEPS
+    llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LIBS ${TORCH_LIBRARIES})
+if(TARGET gdn_kernel_wrapper_test)
+    target_compile_definitions(gdn_kernel_wrapper_test PRIVATE
+        "TRITON_KERNEL_PATH=\"${TRITON_KERNEL_PATH}\"")
+endif()
+
 set(CANDIDATE_BLOCKS_TEST_SRCS candidate_blocks_test.cpp)
 cpp_test(candidate_blocks_test SRCS ${CANDIDATE_BLOCKS_TEST_SRCS} DEPS
     llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton llm_kernels_nvidia_kernel_sglang_topk

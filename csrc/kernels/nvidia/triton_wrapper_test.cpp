@@ -203,4 +203,76 @@ TEST_F(TritonWrapperResolveArtifactTest, SkipsMd5SumInsideJobSubdir) {
   EXPECT_THROW(wrapper.ResolveKernelArtifact("stem", ".json"), std::runtime_error);
 }
 
+// FindTritonKernel: 非抛错的 Init 期探测。判据与 ResolveKernelArtifact 一致，
+// 但要求 cubin 与 json 成对、且绝不抛异常（返回 nullopt）。
+class TritonWrapperFindKernelTest : public testing::Test {
+ protected:
+  fs::path MakeRoot() {
+    fs::path root = fs::path(testing::TempDir()) / "ksana_triton_find" /
+                    ::testing::UnitTest::GetInstance()->current_test_info()->name();
+    fs::remove_all(root);
+    fs::create_directories(root);
+    return root;
+  }
+
+  // "_quant_tensor_kernel" 在 kernel_key_map_ 注册的键序为 {"N"}，
+  // 拼出的完整名 = _quant_tensor_kernel_N_<N>。
+  const std::unordered_map<std::string, std::string> n128_map_ = {{"N", "128"}};
+};
+
+TEST_F(TritonWrapperFindKernelTest, FoundWhenCubinAndJsonPaired) {
+  TritonWrapper wrapper;
+  const fs::path root = MakeRoot();
+  WriteEmptyFile(root / "kda" / "_quant_tensor_kernel_N_128.cubin");
+  WriteEmptyFile(root / "kda" / "_quant_tensor_kernel_N_128.json");
+  wrapper.SetKernelsDir(root.string());
+  const auto found = wrapper.FindTritonKernel("_quant_tensor_kernel", n128_map_);
+  ASSERT_TRUE(found.has_value());
+  EXPECT_EQ(*found, "_quant_tensor_kernel_N_128");
+}
+
+TEST_F(TritonWrapperFindKernelTest, FailsWhenJsonMissing) {
+  TritonWrapper wrapper;
+  const fs::path root = MakeRoot();
+  WriteEmptyFile(root / "kda" / "_quant_tensor_kernel_N_128.cubin");
+  wrapper.SetKernelsDir(root.string());
+  EXPECT_FALSE(wrapper.FindTritonKernel("_quant_tensor_kernel", n128_map_).has_value());
+}
+
+TEST_F(TritonWrapperFindKernelTest, FailsWhenArtifactAbsent) {
+  TritonWrapper wrapper;
+  wrapper.SetKernelsDir(MakeRoot().string());
+  EXPECT_FALSE(wrapper.FindTritonKernel("_quant_tensor_kernel", n128_map_).has_value());
+}
+
+TEST_F(TritonWrapperFindKernelTest, FailsWhenAmbiguousAcrossJobDirs) {
+  TritonWrapper wrapper;
+  const fs::path root = MakeRoot();
+  WriteEmptyFile(root / "fused_moe" / "_quant_tensor_kernel_N_128.cubin");
+  WriteEmptyFile(root / "fused_moe" / "_quant_tensor_kernel_N_128.json");
+  WriteEmptyFile(root / "kda" / "_quant_tensor_kernel_N_128.cubin");
+  WriteEmptyFile(root / "kda" / "_quant_tensor_kernel_N_128.json");
+  wrapper.SetKernelsDir(root.string());
+  EXPECT_FALSE(wrapper.FindTritonKernel("_quant_tensor_kernel", n128_map_).has_value());
+}
+
+TEST_F(TritonWrapperFindKernelTest, FailsForUnregisteredBaseName) {
+  TritonWrapper wrapper;
+  const fs::path root = MakeRoot();
+  WriteEmptyFile(root / "kda" / "no_such_kernel.cubin");
+  WriteEmptyFile(root / "kda" / "no_such_kernel.json");
+  wrapper.SetKernelsDir(root.string());
+  EXPECT_FALSE(wrapper.FindTritonKernel("no_such_kernel", {}).has_value());
+}
+
+TEST_F(TritonWrapperFindKernelTest, FailsWhenKeyMissing) {
+  TritonWrapper wrapper;
+  const fs::path root = MakeRoot();
+  WriteEmptyFile(root / "kda" / "_quant_tensor_kernel_N_128.cubin");
+  WriteEmptyFile(root / "kda" / "_quant_tensor_kernel_N_128.json");
+  wrapper.SetKernelsDir(root.string());
+  // 键序要求 N，但 map 未提供 → 拼不出文件名。
+  EXPECT_FALSE(wrapper.FindTritonKernel("_quant_tensor_kernel", {}).has_value());
+}
+
 }  // namespace ksana_llm

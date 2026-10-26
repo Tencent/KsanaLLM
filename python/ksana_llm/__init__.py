@@ -12,7 +12,8 @@ import sys
 # /__FILE__ resolution paths apply. setdefault preserves any explicit user override.
 _pkg_dir = os.path.dirname(os.path.abspath(__file__))
 if "site-packages" in _pkg_dir or "dist-packages" in _pkg_dir:
-    print(f"[ksana_llm] wheel install detected, setting kernel data env vars to {_pkg_dir}", flush=True)
+    print(f"[ksana_llm] wheel install detected, setting kernel data env vars to {_pkg_dir}",
+          file=sys.stderr, flush=True)
     for _var in ("KSANA_TRITON_KERNEL_PATH", "DEEPGEMM_INCLUDE_DIR",
                  "KSANA_HUMMING_BASE_DIR", "HUMMING_INCLUDE_DIR"):
         os.environ.setdefault(_var, _pkg_dir)

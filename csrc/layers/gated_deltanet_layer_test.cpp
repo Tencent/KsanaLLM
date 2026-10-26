@@ -2,8 +2,6 @@
 
 ==============================================================================*/
 #include <cstdint>
-#include <cstdlib>
-#include <filesystem>
 #include <vector>
 
 #include "cache_manager/cache_layout/gdn_block_layout.h"
@@ -14,23 +12,6 @@
 namespace ksana_llm {
 
 namespace {
-// 生成/校验测试所需 GDN cubins（幂等；层测试绕过 GdnForwardDriver 的预检）。
-bool EnsureGdnTestCubins(int H_key, int HV, int D) {
-  std::filesystem::path src_path = __FILE__;
-  // csrc/layers/gated_deltanet_layer_test.cpp -> repo root is 3 levels up.
-  std::filesystem::path repo_root = src_path.parent_path().parent_path().parent_path();
-  std::string script =
-      (repo_root / "3rdparty/LLM_kernels/csrc/kernels/nvidia/others/vllm/main/gdn/tools/gen_gdn_cubins.py").string();
-  std::string cmd = fmt::format("python3 {} ensure --H_key {} --HV {} --D {}", script, H_key, HV, D);
-  KLLM_LOG_INFO << "GDN test cubin ensure: " << cmd;
-  if (std::system(cmd.c_str()) != 0) {
-    return false;
-  }
-  // 供 wrapper 的 EnsureGdnCubins 惰性再触发时定位生成器（CI cwd 不在仓库根）。
-  setenv("KSANA_GDN_CUBIN_GENERATOR", script.c_str(), 1);
-  return true;
-}
-
 // 两个 GDN 层测试共用的几何（与 Qwen3.5 0.8B 配置一致，默认 cubins 也按它生成）。
 constexpr int kGdnTestNumHeads = 16;
 constexpr int kGdnTestNumValHeads = 16;
@@ -50,7 +31,7 @@ struct GdnLayerTestEnv {
   cudaStream_t stream = nullptr;
 };
 
-// 权重/init_params/层初始化/workspace/stream；cubin ensure 由调用方做（失败要 SKIP）。
+// 权重/init_params/层初始化/workspace/stream。
 void InitGdnLayerTestEnv(const std::shared_ptr<Context>& context, RuntimeConfig& runtime_config, GdnLayerTestEnv& env) {
   runtime_config.max_step_token_num = 1024;
   runtime_config.max_batch_size = 4;
@@ -102,8 +83,8 @@ void InitGdnLayerTestEnv(const std::shared_ptr<Context>& context, RuntimeConfig&
 }  // namespace
 
 // GatedDeltaNet (linear-attention) layer smoke test. Mirrors moe_layer_test: build small device tensors as
-// weights/input, run Init + Forward on GPU, and assert the forward completes without crashing. GDN cubins are
-// JIT-compiled for the running SM at forward time (wrapper-side `ensure` preflight), so this runs on any CUDA host.
+// weights/input, run Init + Forward on GPU, and assert the forward completes without crashing. GDN cubins come from
+// the cmake build-time gdn target.
 TEST_F(LayerTest, GatedDeltaNetLayerPrefillTest) {
 #ifndef ENABLE_CUDA
   GTEST_SKIP();
@@ -112,9 +93,6 @@ TEST_F(LayerTest, GatedDeltaNetLayerPrefillTest) {
 #ifdef ENABLE_CUDA
   GdnLayerTestEnv env;
   InitGdnLayerTestEnv(context_, runtime_config, env);
-  if (!EnsureGdnTestCubins(kGdnTestNumHeads, kGdnTestNumValHeads, kGdnTestConvDim)) {
-    GTEST_SKIP() << "GDN cubin generation failed; triton version must be in [3.2, 3.6).";
-  }
 
   // 状态池：N = 4 usable blocks + NULL slot（ForwardT 走 slot 1），ForwardPrefill 经 meta.state_base 取 base。
   const size_t state_bytes = 5 * (env.conv_slot_bytes + env.rec_slot_bytes);
@@ -200,9 +178,6 @@ TEST_F(LayerTest, GatedDeltaNetShortContinuationKeepsConvState) {
 
   GdnLayerTestEnv env;
   InitGdnLayerTestEnv(context_, runtime_config, env);
-  if (!EnsureGdnTestCubins(kGdnTestNumHeads, kGdnTestNumValHeads, kGdnTestConvDim)) {
-    GTEST_SKIP() << "GDN cubin generation failed; triton version must be in [3.2, 3.6).";
-  }
   const size_t conv_slot_bytes = env.conv_slot_bytes;
   const size_t rec_slot_bytes = env.rec_slot_bytes;
   GatedDeltaNetLayer& gdn_layer = env.layer;
@@ -319,6 +294,60 @@ TEST_F(LayerTest, GatedDeltaNetShortContinuationKeepsConvState) {
 
   cudaFree(state_a);
   cudaFree(state_b);
+#endif
+}
+
+// Init 拦截：编译期只为 gen_gdn_cubins.py CONFIGS 内的几何生成 cubin（各 tp 档
+// H_key 只有 16/8/4/2）。给一个范围外几何（H_key=HV=32），验证 Init 立刻报错退出，
+// 而不是拖到首次 forward 才在 InvokeTritonKernel 内抛错。
+TEST_F(LayerTest, GatedDeltaNetLayerInitRejectsGeometryOutsideConfigs) {
+#ifndef ENABLE_CUDA
+  GTEST_SKIP();
+#endif
+
+#ifdef ENABLE_CUDA
+  constexpr int kBadNumHeads = 32;     // CONFIGS 各 tp 档只有 16/8/4/2
+  constexpr int kBadNumValHeads = 32;  // HV 同样越界
+  constexpr int kBadConvDim = kBadNumHeads * kGdnTestHeadK * 2 + kBadNumValHeads * kGdnTestHeadV;
+
+  Tensor conv1d_w = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                           {static_cast<size_t>(kBadConvDim), 1, static_cast<size_t>(kGdnTestConvKernel)});
+  Tensor a_log =
+      Tensor(MemoryLocation::LOCATION_DEVICE, GetDataType<float>(), {static_cast<size_t>(kBadNumValHeads)});
+  Tensor dt_bias =
+      Tensor(MemoryLocation::LOCATION_DEVICE, GetDataType<float>(), {static_cast<size_t>(kBadNumValHeads)});
+  Tensor norm_w = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(kGdnTestHeadV)});
+
+  GdnAttentionLayerParameters init_params;
+  init_params.layer_idx = 0;
+  init_params.hidden_size = 1024;
+  init_params.num_key_heads = kBadNumHeads;
+  init_params.num_value_heads = kBadNumValHeads;
+  init_params.head_k = kGdnTestHeadK;
+  init_params.head_v = kGdnTestHeadV;
+  init_params.conv_kernel_size = kGdnTestConvKernel;
+  init_params.chunk_size = kGdnTestChunkSize;
+  init_params.conv1d_weight = conv1d_w;
+  init_params.A_log = a_log;
+  init_params.dt_bias = dt_bias;
+  init_params.norm_weight = norm_w;
+  init_params.gdn_layer_idx = 0;
+  init_params.num_slots = 5;
+  init_params.conv_state_len = static_cast<int>(kGdnTestSL);
+  init_params.state_versions = 1;
+  init_params.num_cache_lines = 5;
+  // 拦截发生在布局参数被消费之前，stride 取任意非零值即可。
+  init_params.layer_stride = 1024;
+  init_params.conv_slot_bytes = 512;
+  init_params.conv_slot_stride_elems = 256;
+  init_params.rec_row_stride_elems = 256;
+
+  GatedDeltaNetLayer layer;
+  const Status status = layer.Init(std::vector<std::any>{init_params}, runtime_config, context_, 0);
+  ASSERT_FALSE(status.OK());
+  // 首个探针即 fused_conv_post_c1_kernel；报错须点名缺失 kernel 与越界几何。
+  EXPECT_NE(status.GetMessage().find("fused_conv_post_c1_kernel"), std::string::npos) << status.GetMessage();
+  EXPECT_NE(status.GetMessage().find("H=32"), std::string::npos) << status.GetMessage();
 #endif
 }
 

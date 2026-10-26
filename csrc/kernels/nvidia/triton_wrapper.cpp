@@ -211,15 +211,52 @@ std::string TritonWrapper::ResolveKernelArtifact(const std::string& stem, const 
       fmt::format("Ambiguous triton kernel artifact {}: found in multiple job subdirectories: {}", filename, listed));
 }
 
-std::optional<std::string> TritonWrapper::ConstructKernelName(const std::string& kernel_base_name,
-                                                              const std::unordered_map<std::string, std::string>& map) {
+std::optional<std::string> TritonWrapper::FindTritonKernel(
+    const std::string& kernel_base_name, const std::unordered_map<std::string, std::string>& map) const {
+  const auto kernel_name = ConstructKernelName(kernel_base_name, map);
+  if (!kernel_name) {
+    return std::nullopt;
+  }
+  // 与 ResolveKernelArtifact 同判据（跳过 md5_sum / 隐藏目录，要求恰好一个 job
+  // 子目录命中），但绝不抛错；cubin 与 json 必须成对存在才视为可用。
+  for (const std::string ext : {".cubin", ".json"}) {
+    const std::string filename = *kernel_name + ext;
+    size_t hits = 0;
+    std::error_code ec;
+    if (fs::is_directory(kernels_dir_, ec)) {
+      for (const auto& entry : fs::directory_iterator(kernels_dir_, ec)) {
+        if (ec) {
+          break;
+        }
+        if (!entry.is_directory()) {
+          continue;
+        }
+        const std::string dir_name = entry.path().filename().string();
+        if (dir_name == "md5_sum" || (!dir_name.empty() && dir_name.front() == '.')) {
+          continue;
+        }
+        if (fs::is_regular_file(entry.path() / filename)) {
+          ++hits;
+        }
+      }
+    }
+    if (hits != 1) {
+      return std::nullopt;
+    }
+  }
+  return kernel_name;
+}
+
+std::optional<std::string> TritonWrapper::ConstructKernelName(
+    const std::string& kernel_base_name, const std::unordered_map<std::string, std::string>& map) const {
   // 根据关键 key 的组合顺序,获取本地文件的文件名
-  if (kernel_key_map_.find(kernel_base_name) == kernel_key_map_.end()) {
+  const auto key_it = kernel_key_map_.find(kernel_base_name);
+  if (key_it == kernel_key_map_.end()) {
     KLLM_LOG_ERROR << fmt::format("Could not get triton kernel [{}]'s config from local file!", kernel_base_name);
     return std::nullopt;
   }
   std::string kernel_name = kernel_base_name;
-  for (auto& key : kernel_key_map_[kernel_base_name]) {
+  for (auto& key : key_it->second) {
     if (map.find(key) == map.end()) {
       KLLM_LOG_ERROR << fmt::format("The necessary key {} is missing from the user's input.", key);
       return std::nullopt;

@@ -99,11 +99,6 @@ TEST_F(Qwen35MoeTest, ForwardTest) {
 #ifndef ENABLE_CUDA
   GTEST_SKIP() << "CUDA is disabled.";
 #else
-  // GDN cubin 预生成（dense ForwardTest 同款）：本测试几何 H_key=16, HV=16,
-  // D=8192。单跑本测试（无 dense 先行生成缓存）时惰性 ensure 需要生成器。
-  if (!EnsureGdnCubinsForTest(16, 16, 8192)) {
-    GTEST_SKIP() << "GDN cubin ensure failed (triton not available); skipping.";
-  }
   // 虚拟模型几何：FakeWeight 供数，仅需 config.json 驱动 parser 建几何 + MoE 超参。
   const std::string model_dir = WriteVirtualModelConfig(R"JSON({
     "architectures": ["Qwen35MoeForConditionalGeneration"],

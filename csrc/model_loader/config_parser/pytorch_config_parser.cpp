@@ -39,6 +39,12 @@ Status PytorchConfigParser::GetJsonConfig(const std::string& model_dir, nlohmann
     config_json["model_type"] = model_type;
   }
 
+  // qwen3_5_text（纯文本 Qwen3.5 checkpoint）直接按 qwen3_5 分派。
+  if (model_type == "qwen3_5_text") {
+    model_type = "qwen3_5";
+    config_json["model_type"] = model_type;
+  }
+
   // Get architectures if available for resolving ambiguous model types
   std::vector<std::string> architectures;
   if (config_json.contains("architectures")) {

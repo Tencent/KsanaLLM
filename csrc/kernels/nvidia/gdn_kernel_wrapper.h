@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "device/device_types.h"
+#include "utils/status.h"
 
 namespace ksana_llm {
 
@@ -58,6 +59,11 @@ size_t GetGdnWorkspaceSize(const GdnKernelDims& dims, size_t num_tokens, size_t 
 // 解析前向 scratch 布局。batch_margin 为 varlen 部分块数上界。
 GdnWorkspaceLayout BuildGdnWorkspaceLayout(void* base, const GdnKernelDims& dims, size_t num_tokens, size_t elem_size,
                                            size_t batch_margin);
+
+// Init 期 AOT cubin 存在性检查：按当前 dims（state_versions>1 走 spec decode
+// 分支，否则 packed_decode）枚举该 layer 将用到的全部 triton kernel，任一
+// cubin/json 缺失即返回错误，避免拖到首次 forward 才在 InvokeTritonKernel 抛错。
+Status CheckGdnKernelsAvailable(const GdnKernelDims& dims);
 
 // ── prefill 六链 ──────────────────────────────────────────────────────────
 
