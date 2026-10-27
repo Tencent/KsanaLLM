@@ -252,6 +252,8 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
   // C1 (ratio 1) / C2 (ratio 2), consumed by the indexer's wk and the attention core.
   CREATE_BUFFER_SCOPE(kv_compressed_output_tensors, dsv41_attn_buffer_.kv_compressed_output_buffer);
   Tensor& kv_compressed_output_tensor = kv_compressed_output_tensors[0];
+  KLLM_CHECK_WITH_INFO(!model_input->IsLateLayerTailActive() || !compressor_v41_,
+                       "Late layers must not write new compressed KV");
   if (compressor_v41_) {
     STATUS_CHECK_RETURN(compressor_v41_->Forward(dp_x, /*workspace*/ hidden_buffer_tensors_1[0],
                                                  kv_compressed_output_tensor, forwarding_context));
@@ -259,7 +261,9 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
 
   // ── Indexer (index-source layers) ────────────────────────────────────────
   CREATE_BUFFER_SCOPE(topk_indices_tensors, dsv41_attn_buffer_.topk_indices_buffer);
-  Tensor& topk_indices_tensor = topk_indices_tensors[0];
+  Tensor& topk_indices_tensor = model_input->GetAttentionTopkOverride()
+                                   ? *model_input->GetAttentionTopkOverride()
+                                   : topk_indices_tensors[0];
   if (sparse_mla_indexer_) {
     // On kv-source layers the indexer's wk consumes the compressor's published latent;
     // a pure index-source layer has no fresh latent, so wk is skipped.
@@ -268,6 +272,8 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
                                                      /*workspace*/ hidden_buffer_tensors_1[0],
                                                      /*context_use_dsa=*/true, topk_indices_tensor, forwarding_context,
                                                      latent));
+    static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta()).published_topk_ratio =
+        static_cast<int>(compress_ratio_);
   }
 
   // Now hidden_buffer_tensors_0 and hidden_buffer_tensors_1 are free
@@ -285,12 +291,13 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
   const size_t q_stride = n_local_heads_ * head_dim_;
   const size_t kv_stride = head_dim_;
   Tensor attn_output = hidden_buffer_tensors_0[0].GetView({dp_total_tokens, q_stride}, dp_token_offset * q_stride);
-  Tensor& layer_kv_cache_ptr = model_input->shared_attention_meta->GetStandard()->layer_kv_cache_ptr;
-  MqaV41SharedAttentionMeta& mqa_v41_shared = *model_input->shared_attention_meta->GetMqaV41();
+  Tensor& layer_kv_cache_ptr = model_input->GetSharedAttentionMeta().GetStandard()->layer_kv_cache_ptr;
+  MqaV41SharedAttentionMeta& mqa_v41_shared = *model_input->GetSharedAttentionMeta().GetMqaV41();
 
   if (dp_context_tokens > 0) {
-    auto& flash_mqa_v41 = static_cast<DeepSeekV41FlashAttentionMeta&>(*model_input->flash_meta).mqa_v41;
-    STATUS_CHECK_RETURN(RunDsv4Attention(flash_dsv4_attention_layer_.get(), *model_input->flash_meta, flash_mqa_v41,
+    auto& flash_meta = model_input->GetFlashMeta();
+    auto& flash_mqa_v41 = static_cast<DeepSeekV41FlashAttentionMeta&>(flash_meta).mqa_v41;
+    STATUS_CHECK_RETURN(RunDsv4Attention(flash_dsv4_attention_layer_.get(), flash_meta, flash_mqa_v41,
                                          q_tensors[0], kv_a_tensor, attn_output, topk_indices_tensor,
                                          layer_kv_cache_ptr, mqa_v41_shared.layer_swa_kv_cache_ptr_tensor,
                                          dp_context_tokens, /*token_offset*/ 0, q_stride, kv_stride));
@@ -298,11 +305,11 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
 
   if (dp_decode_tokens > 0) {
     size_t skip_tokens = dp_context_tokens;
-    for (size_t i = 0; i < model_input->page_metas.size(); i++) {
-      auto& paged_mqa_v41 = static_cast<DeepSeekV41PagedAttentionMeta&>(*model_input->page_metas[i]).mqa_v41;
-      const size_t current_tokens = model_input->page_metas[i]->total_dp_input_ids_len;
+    for (size_t i = 0; i < model_input->GetPagedMetas().size(); i++) {
+      auto& paged_mqa_v41 = static_cast<DeepSeekV41PagedAttentionMeta&>(*model_input->GetPagedMetas()[i]).mqa_v41;
+      const size_t current_tokens = model_input->GetPagedMetas()[i]->total_dp_input_ids_len;
 
-      STATUS_CHECK_RETURN(RunDsv4Attention(paged_dsv4_attention_layer_.get(), *model_input->page_metas[i],
+      STATUS_CHECK_RETURN(RunDsv4Attention(paged_dsv4_attention_layer_.get(), *model_input->GetPagedMetas()[i],
                                            paged_mqa_v41, q_tensors[0], kv_a_tensor, attn_output, topk_indices_tensor,
                                            layer_kv_cache_ptr, mqa_v41_shared.layer_swa_kv_cache_ptr_tensor,
                                            current_tokens, skip_tokens, q_stride, kv_stride));

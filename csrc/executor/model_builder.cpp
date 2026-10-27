@@ -3,6 +3,7 @@
 ==============================================================================*/
 
 #include "executor/model_builder.h"
+#include "configure/environment.h"
 
 #include "profiler/profile_event.h"
 #include "utils/logger.h"
@@ -12,7 +13,13 @@ namespace ksana_llm {
 
 ModelBuilder::ModelBuilder(std::shared_ptr<Context> context) : context_(context) {}
 
-void ModelBuilder::SetModelInstance(std::shared_ptr<ModelInstance> model_instance) { model_instance_ = model_instance; }
+void ModelBuilder::SetModelInstance(std::shared_ptr<ModelInstance> model_instance) {
+  model_instance_ = model_instance;
+  RuntimeConfig runtime;
+  const Status status = Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime);
+  KLLM_CHECK_WITH_INFO(status.OK(), status.ToString());
+  decoder_replay_ = runtime.enable_decoder_swa_bounded_replay;
+}
 
 void ModelBuilder::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager) {
   block_allocator_manager_ = block_allocator_manager;
@@ -58,6 +65,7 @@ Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_ou
   PROFILE_EVENT_SCOPE(build_model_input, "Exec.BuildModelInput.Total");
   model_input->schedule_output = schedule_output;
   model_input->run_mode = run_mode;
+  const bool replay_prefill = decoder_replay_ && run_mode == RunMode::kMain;
 
   {
     PROFILE_EVENT_SCOPE(reorder_infer_requests, "Exec.BuildModelInput.Reorder");
@@ -65,7 +73,7 @@ Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_ou
     // Draft hidden is packed in the preceding main-forward row order. Sorting again by
     // the updated token counts would pair one request's draft with another's hidden.
     if (run_mode != RunMode::kNextN) {
-      ReorderInferRequests(running_reqs);
+      ReorderInferRequests(running_reqs, replay_prefill);
     } else {
       // ReorderInferRequests also rebuilds own_logits_row_num and logits_offset after the sort. Keep that part:
       // sampling_token_num is already 1 for this step, so the main-forward row counts and offsets are stale.
@@ -78,6 +86,11 @@ Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_ou
     }
   }
   BuildForwardRequests(model_input->schedule_output->executor_running_reqs, model_input->reqs);
+  if (replay_prefill) {
+    for (auto& req : model_input->reqs) {
+      req.force_flash_attention = req.infer_stage == InferStage::kContext;
+    }
+  }
 
 #ifdef ENABLE_KUNLUN
   // EAGLE3 draft_step=0: if any request in this draft batch has q_seq_len>1 (i.e. the previous

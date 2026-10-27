@@ -155,8 +155,7 @@ class ModelInput {
 
   // Single source of truth for the ATB per-token slot convention.
   size_t BuildPerTokenSlotRows(const ForwardRequest& req, const std::vector<int32_t>& pages, size_t block_token_num,
-                               size_t num_layers, size_t layer_stride, size_t token_begin, size_t offset,
-                               int32_t* out);
+                               size_t num_layers, size_t layer_stride, size_t token_begin, size_t offset, int32_t* out);
 #endif
 
  public:
@@ -374,11 +373,11 @@ class ModelInput {
   // ── EAGLE3 draft pool ATB inputs (independent from the target tensors: the draft layer runs under
   // kNextN while the target tensors carry kMain semantics; values are draft PAGE ids, one row for
   // the single draft layer). Consumed via use_draft_kv_pool_ routing in modules/basic/{flash,paged}_attention.
-  Tensor draft_k_cache_blocks_base;   // shape: [draft_pool_block_num × 2, block_token_num, kv_heads, head_dim]
+  Tensor draft_k_cache_blocks_base;  // shape: [draft_pool_block_num × 2, block_token_num, kv_heads, head_dim]
   Tensor draft_v_cache_blocks_base;
-  Tensor draft_layers_slot_mapping;   // shape: [1, max_slot_mapping_dim], int32
+  Tensor draft_layers_slot_mapping;  // shape: [1, max_slot_mapping_dim], int32
   std::vector<AtbSlotId> draft_layers_slot_mapping_host;
-  Tensor draft_layers_block_table;    // shape: [1, batch_size × max_num_blocks_per_query], int32
+  Tensor draft_layers_block_table;  // shape: [1, batch_size × max_num_blocks_per_query], int32
   std::vector<int32_t> draft_layers_block_table_host;
   // Draft MHA geometry (per attn-tp), cached at Init from base_cfg_->eagle3.
   size_t draft_kv_head_num_ = 0;
@@ -536,6 +535,9 @@ class ModelInput {
   std::unique_ptr<AttentionMetaCreator> attention_meta_creator_;
   std::unique_ptr<FlashAttentionMetaBuilder> flash_builder_;
   std::unique_ptr<PagedAttentionMetaBuilder> paged_builder_;
+  FlashAttentionMeta* attention_flash_override_ = nullptr;
+  SharedAttentionMeta* attention_shared_override_ = nullptr;
+  Tensor* attention_topk_override_ = nullptr;
 
  public:
   // input_ids length is non-specialized, use flash attention
@@ -545,8 +547,25 @@ class ModelInput {
   std::vector<std::unique_ptr<PagedAttentionMeta>> page_metas;
 
   // Typed accessors for use by attention modules.
-  FlashAttentionMeta& GetFlashMeta() { return *flash_meta; }
-  const FlashAttentionMeta& GetFlashMeta() const { return *flash_meta; }
+  FlashAttentionMeta& GetFlashMeta() {
+    return *(attention_flash_override_ ? attention_flash_override_ : flash_meta.get());
+  }
+  const FlashAttentionMeta& GetFlashMeta() const {
+    return *(attention_flash_override_ ? attention_flash_override_ : flash_meta.get());
+  }
+  SharedAttentionMeta& GetSharedAttentionMeta() {
+    return *(attention_shared_override_ ? attention_shared_override_ : shared_attention_meta.get());
+  }
+  const SharedAttentionMeta& GetSharedAttentionMeta() const {
+    return *(attention_shared_override_ ? attention_shared_override_ : shared_attention_meta.get());
+  }
+  bool IsLateLayerTailActive() const { return attention_flash_override_ != nullptr; }
+  Tensor* GetAttentionTopkOverride() const { return attention_topk_override_; }
+  void SetLateLayerTailView(FlashAttentionMeta* flash, SharedAttentionMeta* shared, Tensor* topk) {
+    attention_flash_override_ = flash;
+    attention_shared_override_ = shared;
+    attention_topk_override_ = topk;
+  }
   std::vector<std::unique_ptr<PagedAttentionMeta>>& GetPagedMetas() { return page_metas; }
   const std::vector<std::unique_ptr<PagedAttentionMeta>>& GetPagedMetas() const { return page_metas; }
 

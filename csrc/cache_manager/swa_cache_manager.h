@@ -184,6 +184,11 @@ class SWACacheManager {
   void AcquireSWABlock(int64_t req_id, size_t fa_block_id);
 
   size_t FreeAllBlocks();
+  void SetRequestPrivateMode(bool enabled) { request_private_mode_ = enabled; }
+  bool IsRequestPrivateMode() const { return request_private_mode_; }
+  int GetSWAMemoryBlockId(int64_t req_id, size_t fa_block_id) const;
+  bool Transfer(int64_t req_id, size_t src_fa_block_id, size_t dst_fa_block_id, size_t dst_prefix_fa_block_num);
+  void FreeRequestBlocks(int64_t req_id);
 
  private:
   // Evict one reclaimable SWA block according to the LFU + prefix_fa_block_num policy.
@@ -206,6 +211,8 @@ class SWACacheManager {
 
   // fa_block_id -> SWACachedBlock
   std::unordered_map<size_t, std::unique_ptr<SWACachedBlock>> swa_blocks_;
+  bool request_private_mode_ = false;
+  std::unordered_map<int64_t, std::unordered_map<size_t, int>> private_blocks_;
 
   // Reclaimable non-content-fixed SWA blocks (highest eviction priority).
   // These blocks have is_content_fixed=false and active_req_ids is empty.

@@ -765,6 +765,13 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
       }
 
       req->SetCacheHitStatus(shared_token_num, planning_workload.prefill_start_offset == 0);
+      if (runtime_config_.enable_decoder_swa_bounded_replay) {
+        planning_workload = req->GetPlanningWorkload();
+        planning_workload.sampling_token_num =
+            is_last_prefill_step ? std::max(size_t{1}, req->logits_custom_length) : 0;
+        req->sampling_token_num = planning_workload.sampling_token_num;
+        req->SetPlanningWorkload(planning_workload);
+      }
       // pd_v2 split-fuse: whether this forward is the final prefill chunk.
       req->is_last_prefill_step = is_last_prefill_step;
       planning_batch.AddRunningReq(dp_idx, req);

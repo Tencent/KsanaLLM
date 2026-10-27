@@ -497,6 +497,7 @@ void ModelInput::SetInflightResourceManager(InflightResourceManager* mgr) {
 void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode) {
   // Builders reference this config during PreparePrefill/PrepareDecode. Refresh the
   // mode before any builder runs; the next Parse overwrites it for this input slot.
+  KLLM_CHECK_WITH_INFO(!IsLateLayerTailActive(), "Cannot parse requests while a late-layer tail view is active");
   builder_config_->run_mode = run_mode;
   // NOTE(karlluo): check batch size
   PROFILE_EVENT_SCOPE(StartPrepareReqs, "StartPrepareReqs", rank_);
@@ -565,6 +566,10 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
 
   PreparePrefill();
   PrepareDecode();
+  if (runtime_config_.enable_decoder_swa_bounded_replay && run_mode == RunMode::kMain) {
+    attention_meta_creator_->PrepareLateLayerTailMetadata(*flash_meta, *shared_attention_meta, *builder_config_,
+                                                         IsBatchSharedActive(), page_metas);
+  }
 
 #ifdef ENABLE_CUDA
   PrepareCudagraphParams(forward_reqs);

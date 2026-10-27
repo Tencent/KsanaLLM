@@ -27,6 +27,20 @@ inline int V41SwaPoolTokenPos(const std::vector<int>& swa_block_ids, const std::
   return swa_block_ids[local_swa_idx] * block_token_num + (token_pos % block_token_num);
 }
 
+// A bound SWA page can contain tokens that a late layer never computed; mask them
+// by absolute position rather than relying on page presence alone.
+inline int V41SwaPoolTokenPosWithFloor(const std::vector<int>& swa_block_ids,
+                                       const std::vector<size_t>& swa_block_idx_offsets, int token_pos,
+                                       int block_token_num, int swa_floor) {
+  return token_pos < swa_floor ? -1
+                               : V41SwaPoolTokenPos(swa_block_ids, swa_block_idx_offsets, token_pos, block_token_num);
+}
+
+// CPU payload for tail queries; every SWA row is floored in absolute token coordinates.
+Status BuildMqaV41TailHost(const std::vector<ForwardRequest*>& reqs, const LateLayerTailLayout& layout,
+                         int block_token_num, std::vector<int32_t>& raw_out_loc,
+                         std::vector<int32_t>& swa_indices);
+
 // Prepares per-batch V4.1 MQA metadata for the flash (prefill) path.
 void PrepareMqaV41Flash(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttentionMeta& mqa_shared,
                         const FlashAttentionMeta& flash_meta, const AttentionBuilderConfig& config);

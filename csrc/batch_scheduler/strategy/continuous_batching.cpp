@@ -877,6 +877,13 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
       assert(!planning_workload.IsEmpty());
     }
 
+    if (runtime_config_.enable_decoder_swa_bounded_replay) {
+      planning_workload = req->GetPlanningWorkload();
+      planning_workload.sampling_token_num = is_last_prefill_step ? std::max(size_t{1}, req->logits_custom_length) : 0;
+      req->sampling_token_num = planning_workload.sampling_token_num;
+      req->SetPlanningWorkload(planning_workload);
+    }
+
     // Account for user-provided draft tokens (e.g., ASR custom) that are not
     // counted in seq_token_num, plus extra KV tokens from speculative decoders.
     // Pass extra_kv_tokens as the third argument to preserve independent ceil:

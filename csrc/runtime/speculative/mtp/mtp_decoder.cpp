@@ -50,6 +50,7 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
                                   ModelExecutor* model_executor, ModelSampler* model_sampler,
                                   ModelBuilder* model_builder) {
   if (mtp_step_num_ == 0 || reqs.empty()) {
+    if (serialize_main_mtp_) prev_mtp_done_->Notify();
     return Status();
   }
 
@@ -100,8 +101,7 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
       // behavior (skip logprobs/no-repeat-ngram) only for this forward, not for subsequent
       // main-forward sampling calls on the same request.
       std::shared_ptr<NewModelInput> model_input = std::make_shared<NewModelInput>();
-      model_builder->BuildModelInput(schedule_output, model_input);
-      model_input->run_mode = RunMode::kNextN;
+      STATUS_CHECK_RETURN(model_builder->BuildModelInput(schedule_output, model_input, RunMode::kNextN));
 
       // Prepare buffers, build attention meta, and parse model input.
       //

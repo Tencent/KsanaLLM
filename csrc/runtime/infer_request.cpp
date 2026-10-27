@@ -483,8 +483,8 @@ void InferRequest::LaunchPlanningTask(bool use_placeholder_for_last_token, size_
   }
   assert(planning_task_.workload.GetTokenNum() > 0);
 
-  // 首步 kv_cached 仍为 0，保留 Allocate 写入的 FA write skip；后续 launch 必须清掉。
-  if (kv_cached_token_num > 0) {
+  // A prefix replay boundary belongs to the whole prefill, not to one chunk.
+  if (planning_task_.workload.prefill_token_num == 0) {
     fa_cached_token_num = 0;
   }
 
@@ -527,8 +527,15 @@ void InferRequest::LaunchPlanningTask(bool use_placeholder_for_last_token, size_
       SetKvCachedTokenNum(new_inflight.workload.prefill_start_offset);
     }
 
-    // 末步 prefill 追加 draft; IsSplitPrefillStep 读 oldest inflight (slow path 下即本次新 push 的 task).
-    if (!IsSplitPrefillStep()) {
+    // The scheduler owns the split-fuse stage decision; do not re-derive it from a workload
+    // that prefix/recompute handling may have rewritten after admission. A zero sampling
+    // workload is the explicit bounded-replay opt-in; other models retain their existing
+    // middle-chunk draft/sampling behavior.
+    const bool suppress_middle_output = !is_last_prefill_step && new_inflight.workload.sampling_token_num == 0;
+    if (suppress_middle_output) {
+      new_inflight.workload.sampling_token_num = 0;
+      new_inflight.workload.draft_token_num = 0;
+    } else {
       const std::vector<int> &all_draft_tokens = draft_tokens.GetDraftTokens();
       const size_t draft_token_num = all_draft_tokens.size();
       forwarding_tokens.insert(forwarding_tokens.end(), all_draft_tokens.begin(), all_draft_tokens.end());

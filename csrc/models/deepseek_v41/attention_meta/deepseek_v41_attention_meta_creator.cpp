@@ -26,6 +26,14 @@ std::unique_ptr<SharedAttentionMeta> DeepSeekV41AttentionMetaCreator::CreateShar
   meta->compressor_v41.Init(runtime_config, config_.layer_num_on_node, config_.layer_start_on_node,
                             config_.block_cache_layout);
   meta->mqa_v41.Init(runtime_config, config_.layer_num_on_node, config_.rank, config_.block_cache_layout);
+  if (runtime_config.enable_decoder_swa_bounded_replay) {
+#ifdef ENABLE_CUDA
+    meta->late_layer_tail = std::make_unique<DeepSeekV41TailAttentionMetadata>();
+    meta->late_layer_tail->Init(runtime_config, model_config, *meta);
+#else
+    KLLM_CHECK_WITH_INFO(false, "decoder SWA bounded replay requires CUDA");
+#endif
+  }
 
   return meta;
 }
@@ -41,6 +49,8 @@ std::unique_ptr<PagedAttentionMeta> DeepSeekV41AttentionMetaCreator::CreatePaged
 AttentionMetaCreator::MetaArrays DeepSeekV41AttentionMetaCreator::BuildAttentionMetas(
     const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id, SharedAttentionMeta& shared_meta) {
   auto& dsv41_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(shared_meta);
+  if (dsv41_shared.late_layer_tail) dsv41_shared.late_layer_tail->Reset();
+  dsv41_shared.published_topk_ratio = -1;
   // Reset shared tensor cursors and statistics before each batch.
   dsv41_shared.mqa_v41.ResetCursor();
   dsv41_shared.c1_indexer.ResetCursor();
@@ -74,6 +84,33 @@ std::unique_ptr<FlashAttentionMetaBuilder> DeepSeekV41AttentionMetaCreator::Crea
 std::unique_ptr<PagedAttentionMetaBuilder> DeepSeekV41AttentionMetaCreator::CreatePagedBuilder(
     const AttentionBuilderConfig& config) {
   return std::make_unique<DeepSeekV41PagedAttentionMetaBuilder>(config);
+}
+
+void DeepSeekV41AttentionMetaCreator::PrepareLateLayerTailMetadata(
+    const FlashAttentionMeta& flash_meta, SharedAttentionMeta& shared_meta,
+    const AttentionBuilderConfig& builder_config, bool batch_shared,
+    const std::vector<std::unique_ptr<PagedAttentionMeta>>& page_metas) {
+  if (builder_config.run_mode != RunMode::kMain || flash_meta.dp_reqs.empty()) return;
+  auto& full_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(shared_meta);
+  KLLM_CHECK_WITH_INFO(full_shared.late_layer_tail != nullptr, "V4.1 tail metadata buffers are not initialized");
+  if (batch_shared) {
+    KLLM_LOG_WARNING << "Skip decoder SWA bounded replay for an actual BatchShared batch; use the full V4.1 forward";
+    return;
+  }
+  LateLayerTailLayout layout;
+  const Status layout_status =
+      BuildLateLayerTailLayout(flash_meta.dp_reqs, MqaV41SharedAttentionMeta::kSwaSize, layout);
+  KLLM_CHECK_WITH_INFO(layout_status.OK(), layout_status.ToString());
+  const Status reader_status = ValidateLateLayerTailReaders(flash_meta.dp_reqs, layout);
+  if (!reader_status.OK()) {
+    KLLM_LOG_WARNING << "Skip decoder SWA bounded replay for this batch: " << reader_status.ToString()
+                     << "; use the full V4.1 forward";
+    return;
+  }
+  const Status status = full_shared.late_layer_tail->Build(
+      static_cast<const DeepSeekV41FlashAttentionMeta&>(flash_meta), full_shared, builder_config.runtime_config,
+      builder_config.context->device->GetH2DStream(), &page_metas);
+  KLLM_CHECK_WITH_INFO(status.OK(), status.ToString());
 }
 
 void DeepSeekV41AttentionMetaCreator::WireInflightResources(InflightResourceManager* mgr,

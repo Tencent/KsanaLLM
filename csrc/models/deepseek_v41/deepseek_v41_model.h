@@ -186,6 +186,12 @@ class DeepSeekV41Model : public CommonModel {
   // Index of the last KV source layer; the layers after it are the "late layers" that
   // decoder SWA bounded replay may restrict to the tail window.
   int late_layer_start_ = 0;
+  Tensor tail_row_workspace_;
+  void GatherTailRowsInPlace(Tensor& tensor, const DeepSeekV41TailAttentionMetadata& tail, Stream& stream);
+  void RestoreTailRows(Tensor& tensor, const Tensor& full_view, const DeepSeekV41TailAttentionMetadata& tail,
+                       Stream& stream);
+  Status EnterLateLayerTail(ForwardingContext& forwarding_context, std::vector<Tensor>& residual_buffer,
+                            size_t dspark_slots);
 
  private:
   // ── Engram ─────────────────────────────────────────────────────────────────

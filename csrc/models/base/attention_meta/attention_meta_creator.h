@@ -79,6 +79,13 @@ class AttentionMetaCreator {
   virtual std::unique_ptr<FlashAttentionMetaBuilder> CreateFlashBuilder(const AttentionBuilderConfig& config);
   virtual std::unique_ptr<PagedAttentionMetaBuilder> CreatePagedBuilder(const AttentionBuilderConfig& config);
 
+  // Optional second query layout, prepared only after all full flash/paged builders finish.
+  virtual void PrepareLateLayerTailMetadata(const FlashAttentionMeta& /*flash_meta*/,
+                                           SharedAttentionMeta& /*shared_meta*/,
+                                           const AttentionBuilderConfig& /*builder_config*/,
+                                           bool /*batch_shared*/,
+                                           const std::vector<std::unique_ptr<PagedAttentionMeta>>& /*page_metas*/) {}
+
   // Expose the stored configuration so derived creators or ModelInput can access it.
   const Config& GetConfig() const { return config_; }
 

@@ -603,22 +603,31 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
 #endif
 
   if (!context_->global->IsDistributedWorker() || (run_mode != RunMode::kMain && context_->global->IsSamplingNode())) {
-    LookupEmbedding(*forwarding_context_, base_weight, forward_reqs, run_mode);
+    STATUS_CHECK_RETURN(LookupEmbedding(*forwarding_context_, base_weight, forward_reqs, run_mode));
   }
 
   forwarding_context_->SetIsForwardingLayers(true);
-  if (!runtime_config_.is_profile_mode) {
-    LayerForward(*forwarding_context_, run_mode);
-  } else {
-    // Used for layer forwarding performance profile
-    for (size_t idx = 0; idx < g_profile_layer_forwarding_round; idx++) {
-      LayerForward(*forwarding_context_, run_mode);
+  Status layers_status;
+  try {
+    if (!runtime_config_.is_profile_mode) {
+      layers_status = LayerForward(*forwarding_context_, run_mode);
+    } else {
+      // Used for layer forwarding performance profile
+      for (size_t idx = 0; idx < g_profile_layer_forwarding_round; idx++) {
+        layers_status = LayerForward(*forwarding_context_, run_mode);
+        if (!layers_status.OK()) break;
+      }
     }
+  } catch (...) {
+    forwarding_context_->SetIsForwardingLayers(false);
+    throw;
   }
   forwarding_context_->SetIsForwardingLayers(false);
+  STATUS_CHECK_RETURN(layers_status);
 
-  if (context_->global->IsSamplingNode()) {
-    LmHead(*forwarding_context_, base_weight, forward_reqs, run_mode);
+  if (context_->global->IsSamplingNode() &&
+      forwarding_context_->GetModelInput()->logits_idx_uint64_tensor.shape[0] != 0) {
+    STATUS_CHECK_RETURN(LmHead(*forwarding_context_, base_weight, forward_reqs, run_mode));
   }
 
   time_t end_time_ms = ProfileTimer::GetCurrentTimeInMs();

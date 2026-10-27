@@ -245,6 +245,7 @@ struct CacheManagerConfig {
 
   // SWA encoder replay：prefix 不对齐仍复用 FA，末窗本地重建 SWA。默认关；启动校验失败会强制 false。
   bool enable_swa_encoder_replay = false;
+  bool enable_request_private_swa = false;
 
   // 第二种 SWA 近似算法占位，不上 yaml；与 encoder replay 同时为 true 时两者都强制关闭。
   bool enable_swa_approx_alt = false;
@@ -555,7 +556,7 @@ struct RuntimeConfig {
   // and index state that the KV source layers produced over the whole prompt.
   // The skipped rows are never read afterwards, so prompt hidden states / logprobs
   // must not be requested while this is on.
-  // Registered as setting.global.enable_decoder_swa_bounded_replay (default off).
+  // Registered as setting.batch_scheduler.enable_decoder_swa_bounded_replay (default off).
   bool enable_decoder_swa_bounded_replay = false;
 
   // Whether to normalize q and k before rotary position embedding in attention.

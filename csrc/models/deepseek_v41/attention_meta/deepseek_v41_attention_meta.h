@@ -11,13 +11,15 @@
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "models/base/attention_meta/indexer_attention_meta.h"
 #include "models/base/attention_meta/indexer_shared_attention_meta.h"
+#include "models/deepseek_v41/attention_meta/deepseek_v41_late_layer_tail.h"
 #include "runtime/forward_request.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
 
-// Forward declaration.
+// Forward declarations.
 class CompressorSlotResource;
+struct DeepSeekV41TailAttentionMetadata;
 
 // V4.1 compressor (ratio 1/2) shared tensors and pool state.
 struct CompressorV41SharedAttentionMeta {
@@ -153,6 +155,10 @@ struct DeepSeekV41SharedAttentionMeta : public StandardSharedAttentionMeta {
   IndexerSharedAttentionMeta c2_indexer;
   CompressorV41SharedAttentionMeta compressor_v41;
   MqaV41SharedAttentionMeta mqa_v41;
+  std::unique_ptr<DeepSeekV41TailAttentionMetadata> late_layer_tail;
+  int published_topk_ratio = -1;
+
+  ~DeepSeekV41SharedAttentionMeta() override;
 
   MLASharedAttentionMeta* GetMLA() override { return &mla; }
   const MLASharedAttentionMeta* GetMLA() const override { return &mla; }
@@ -196,6 +202,43 @@ struct DeepSeekV41PagedAttentionMeta : public PagedAttentionMeta {
   const DSAAttentionMeta* GetDSA() const override { return &dsa; }
   IndexerAttentionMeta* GetIndexer() override { return &c1_indexer; }
   const IndexerAttentionMeta* GetIndexer() const override { return &c1_indexer; }
+};
+
+// Independent query storage; the source's compressed cache and block table remain shared.
+struct DeepSeekV41TailAttentionMetadata {
+  LateLayerTailLayout layout;
+  LateLayerMixedLayout mixed_layout;
+  std::vector<int32_t> raw_out_loc_host;
+  std::unique_ptr<DeepSeekV41SharedAttentionMeta> shared;
+  std::unique_ptr<FlashAttentionMeta> flash;
+  Tensor token_indices;
+  Tensor input_ids;
+  Tensor topk_indices;
+  std::vector<int32_t> token_indices_host;
+  std::vector<int32_t> input_ids_host;
+  std::vector<int64_t> positions_host;
+  std::vector<int64_t> rotary_mask_host;
+  std::vector<int32_t> swa_indices_host;
+  bool prepared = false;
+  bool source_rows_ready = false;
+  size_t full_tokens = 0;
+  size_t total_prefix_tokens = 0;
+  size_t token_capacity = 0;
+  size_t batch_capacity = 0;
+  Event ready_event{};
+  bool event_initialized = false;
+
+  ~DeepSeekV41TailAttentionMetadata();
+  void Init(const RuntimeConfig& runtime_config, const BaseModelConfig& model_config,
+            const DeepSeekV41SharedAttentionMeta& full_shared);
+  Status Build(const DeepSeekV41FlashAttentionMeta& full_flash, const DeepSeekV41SharedAttentionMeta& full_shared,
+               const RuntimeConfig& runtime_config, Stream& h2d_stream,
+               const std::vector<std::unique_ptr<PagedAttentionMeta>>* pages = nullptr);
+  // Must run after the source layers, on their compute stream, before the first tail reader.
+  Status GatherSourceRows(const Tensor& full_topk, const DeepSeekV41SharedAttentionMeta& full_shared,
+                          Stream& compute_stream);
+  void RestoreRows(Tensor& rows, const Tensor& full_view, Tensor& workspace, Stream& compute_stream) const;
+  void Reset();
 };
 
 }  // namespace ksana_llm

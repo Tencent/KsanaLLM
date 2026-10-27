@@ -27,10 +27,10 @@ class ModelBuilder {
   // Reorder the infer_request list, placing the requests from the Multi-Token Forwarding at the front
   // and the requests from the Single-Token Forwarding at the back.
   template <typename T>
-  void ReorderInferRequests(std::vector<T> &reqs) {
+  void ReorderInferRequests(std::vector<T> &reqs, bool replay_prefill = false) {
     // Due to the different calculation logic used for multi-token and single-token in the Attention layer,
     // the requests are first sorted to utilize contiguous space for accelerated inference.
-    std::sort(reqs.begin(), reqs.end(), [this](const auto &a, const auto &b) {
+    std::sort(reqs.begin(), reqs.end(), [this, replay_prefill](const auto &a, const auto &b) {
       // For dp case, the order is: [group1_prefill, group1_decode, group2_prefill, group2_decode, ...]
       // NOTE: prefill may appear after decode (if they are in different dp groups)
       if (a->attn_dp_group_id != b->attn_dp_group_id) {
@@ -46,11 +46,15 @@ class ModelBuilder {
       };
 
       // For non-dp case, the order is: [prefill, decode]
-      const size_t a_token_num = get_vec_size(a->forwarding_tokens) - a->kv_cached_token_num;
-      const size_t b_token_num = get_vec_size(b->forwarding_tokens) - b->kv_cached_token_num;
+      const size_t a_length = get_vec_size(a->forwarding_tokens);
+      const size_t b_length = get_vec_size(b->forwarding_tokens);
+      const size_t a_token_num = a_length - ComputeSkipTokenNum(a_length, a->kv_cached_token_num, a->prefix_cache_len);
+      const size_t b_token_num = b_length - ComputeSkipTokenNum(b_length, b->kv_cached_token_num, b->prefix_cache_len);
 
-      const bool is_a_decode = a_token_num <= GetDecodeTokenNumThreshold() && a->kv_cached_token_num > 0;
-      const bool is_b_decode = b_token_num <= GetDecodeTokenNumThreshold() && b->kv_cached_token_num > 0;
+      const bool is_a_decode = !(replay_prefill && a->infer_stage == InferStage::kContext) &&
+                               a_token_num <= GetDecodeTokenNumThreshold() && a->kv_cached_token_num > 0;
+      const bool is_b_decode = !(replay_prefill && b->infer_stage == InferStage::kContext) &&
+                               b_token_num <= GetDecodeTokenNumThreshold() && b->kv_cached_token_num > 0;
 
       if (is_a_decode == is_b_decode) {
         // Both prefill or decode, sort the infer_reqs list based on a_token_num and b_token_num,
@@ -115,6 +119,7 @@ class ModelBuilder {
   std::shared_ptr<Context> context_ = nullptr;
 
   std::shared_ptr<ModelInstance> model_instance_ = nullptr;
+  bool decoder_replay_ = false;
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager_ = nullptr;
   // EAGLE3 Draft KV has independent bytes but is indexed by Target-owned IDs.
   std::shared_ptr<BlockAllocatorManager> draft_block_allocator_manager_ = nullptr;

@@ -4,6 +4,8 @@
 
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_builder.h"
 
+#include <algorithm>
+
 #include "models/base/attention_meta/dsa_attention_meta_builder.h"
 #include "models/base/attention_meta/indexer_attention_meta_builder.h"
 #include "models/base/attention_meta/mla_attention_meta_builder.h"
@@ -13,6 +15,79 @@
 namespace ksana_llm {
 
 using namespace attention_meta_builder_detail;
+
+Status BuildV41TailIndexerHost(const IndexerAttentionMeta& full_meta, const IndexerSharedAttentionMeta& full_shared,
+                              const LateLayerTailLayout& layout, IndexerAttentionMeta& tail_meta,
+                              IndexerSharedAttentionMeta& tail_shared) {
+  tail_meta.Reset();
+  const size_t full_rows = full_meta.total_dp_input_ids_len;
+  if (full_meta.cu_seq_len_end_host.size() != full_rows ||
+      full_meta.cu_seq_len_k_start_host.size() != full_rows ||
+      full_meta.cu_seq_len_k_end_host.size() != full_rows || full_meta.batch_indices_host.size() != full_rows ||
+      (!full_meta.cu_seq_len_blocks_host.empty() && full_meta.cu_seq_len_blocks_host.size() != full_rows) ||
+      full_shared.chunk_token_starts_host.GetElementNumber() == 0) {
+    return Status(RET_INVALID_ARGUMENT, "Incomplete full V4.1 flash indexer metadata");
+  }
+  const int32_t* starts = full_shared.chunk_token_starts_host.GetPtr<int32_t>();
+  const size_t count = full_shared.chunk_token_starts_host.GetElementNumber();
+  if (starts[count - 1] < 0 || static_cast<size_t>(starts[count - 1]) != full_rows ||
+      full_shared.chunk_kv_token_ranges_host.GetElementNumber() != 2 * (count - 1) ||
+      full_shared.chunk_max_compressed_kv_lens_host.GetElementNumber() < count - 1) {
+    return Status(RET_INVALID_ARGUMENT, "Full V4.1 flash indexer chunks do not cover the query rows");
+  }
+  LateLayerTailChunks chunks;
+  STATUS_CHECK_RETURN(BuildLateLayerTailChunks(layout, std::vector<int32_t>(starts, starts + count), chunks));
+  if (tail_shared.chunk_token_starts_host.GetElementNumber() < chunks.token_starts.size() ||
+      tail_shared.chunk_kv_token_ranges_host.GetElementNumber() < 2 * chunks.source_chunks.size() ||
+      tail_shared.chunk_max_compressed_kv_lens_host.GetElementNumber() < chunks.source_chunks.size()) {
+    return Status(RET_INVALID_ARGUMENT, "Insufficient independent tail indexer chunk capacity");
+  }
+  const int32_t* ranges = full_shared.chunk_kv_token_ranges_host.GetPtr<int32_t>();
+  const int32_t* maximums = full_shared.chunk_max_compressed_kv_lens_host.GetPtr<int32_t>();
+  for (size_t c = 0; c < chunks.source_chunks.size(); ++c) {
+    const size_t source = chunks.source_chunks[c];
+    const int32_t kv_begin = ranges[2 * source];
+    const int32_t kv_end = ranges[2 * source + 1];
+    if (kv_begin < 0 || kv_end < kv_begin) {
+      return Status(RET_INVALID_ARGUMENT, "Invalid source indexer KV range");
+    }
+    tail_shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[2 * c] = kv_begin;
+    tail_shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[2 * c + 1] = kv_end;
+    tail_shared.chunk_max_compressed_kv_lens_host.GetPtr<int32_t>()[c] = maximums[source];
+    tail_meta.chunk_max_compressed_seq_lens.push_back(static_cast<size_t>(maximums[source]));
+    for (int32_t i = chunks.token_starts[c]; i < chunks.token_starts[c + 1]; ++i) {
+      const size_t row = static_cast<size_t>(layout.token_indices[i]);
+      const int32_t k_start = full_meta.cu_seq_len_k_start_host[row];
+      const int32_t k_end = full_meta.cu_seq_len_k_end_host[row];
+      if (k_start < 0 || k_end < k_start || k_end > kv_end - kv_begin) {
+        return Status(RET_INVALID_ARGUMENT, "Tail indexer query falls outside its source KV range");
+      }
+      tail_meta.cu_seq_len_end_host.push_back(full_meta.cu_seq_len_end_host[row]);
+      tail_meta.cu_seq_len_k_start_host.push_back(k_start);
+      tail_meta.cu_seq_len_k_end_host.push_back(k_end);
+      tail_meta.batch_indices_host.push_back(full_meta.batch_indices_host[row]);
+      if (!full_meta.cu_seq_len_blocks_host.empty()) {
+        tail_meta.cu_seq_len_blocks_host.push_back(full_meta.cu_seq_len_blocks_host[row]);
+      }
+    }
+  }
+  std::copy(chunks.token_starts.begin(), chunks.token_starts.end(),
+            tail_shared.chunk_token_starts_host.GetPtr<int32_t>());
+  tail_shared.chunk_token_starts_host.shape = {chunks.token_starts.size()};
+  tail_shared.chunk_kv_token_ranges_host.shape = {2 * chunks.source_chunks.size()};
+  tail_shared.chunk_max_compressed_kv_lens_host.shape = {chunks.source_chunks.size()};
+  tail_meta.total_dp_input_ids_len = layout.total_tail_tokens;
+  tail_meta.max_compressed_seq_len = full_meta.max_compressed_seq_len;
+  tail_meta.compressed_seq_len_offset_host = full_meta.compressed_seq_len_offset_host;
+  tail_meta.compressed_seq_len_offset_tensor = full_meta.compressed_seq_len_offset_tensor;
+  tail_shared.compress_ratio = full_shared.compress_ratio;
+  tail_shared.max_chunked_q_tokens = full_shared.max_chunked_q_tokens;
+  tail_shared.max_chunked_kv_tokens = full_shared.max_chunked_kv_tokens;
+  tail_shared.attn_dp_group_id = full_shared.attn_dp_group_id;
+  tail_shared.dp_context_tokens = layout.total_tail_tokens;
+  tail_shared.dp_decode_tokens = 0;
+  return Status();
+}
 
 // ── Flash builder ──────────────────────────────────────────────────────────
 

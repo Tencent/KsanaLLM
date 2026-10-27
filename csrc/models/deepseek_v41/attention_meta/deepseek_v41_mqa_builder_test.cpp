@@ -4,7 +4,9 @@
 
 #include "models/deepseek_v41/attention_meta/deepseek_v41_mqa_builder.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "test.h"
@@ -28,6 +30,121 @@ TEST(DeepSeekV41MqaBuilderTest, ReplayWindowFloorFollowsFirstBoundBlock) {
   EXPECT_EQ(V41SwaPoolTokenPos(block_ids, offsets, 768, kBlockTokenNum), 5 * kBlockTokenNum);
   EXPECT_EQ(V41SwaPoolTokenPos(block_ids, offsets, 1023, kBlockTokenNum), 5 * kBlockTokenNum + 255);
   EXPECT_EQ(V41SwaPoolTokenPos(block_ids, offsets, 1024, kBlockTokenNum), 6 * kBlockTokenNum);
+}
+
+TEST(DeepSeekV41MqaBuilderTest, DecoderTailFloorMasksEarlierTokensInTheSameBoundPage) {
+  const std::vector<int> block_ids = {5, 6};
+  const std::vector<size_t> offsets = {3, 4};
+  // The physical page starts at 768, but this late layer computed only 900..1027.
+  EXPECT_EQ(V41SwaPoolTokenPosWithFloor(block_ids, offsets, 899, kBlockTokenNum, 900), -1);
+  EXPECT_EQ(V41SwaPoolTokenPosWithFloor(block_ids, offsets, 900, kBlockTokenNum, 900),
+            5 * kBlockTokenNum + 132);
+  EXPECT_EQ(V41SwaPoolTokenPosWithFloor(block_ids, offsets, 1024, kBlockTokenNum, 900),
+            6 * kBlockTokenNum);
+  EXPECT_EQ(V41SwaPoolTokenPosWithFloor(block_ids, offsets, 1028, kBlockTokenNum, 900),
+            6 * kBlockTokenNum + 4);
+  EXPECT_EQ(V41SwaPoolTokenPosWithFloor(block_ids, offsets, 1028, kBlockTokenNum, 1100), -1);
+  EXPECT_EQ(V41SwaPoolTokenPosWithFloor(block_ids, offsets, 899, kBlockTokenNum, 0),
+            V41SwaPoolTokenPos(block_ids, offsets, 899, kBlockTokenNum));
+}
+
+TEST(DeepSeekV41MqaBuilderTest, TailPayloadFloorsEveryQueryAndKeepsPhysicalWriteSlots) {
+  ForwardRequest req;
+  req.forwarding_tokens = std::make_shared<std::vector<int>>(1028, 0);
+  req.prefix_cache_len = 700;
+  req.swa_kv_cache_blocks = {5, 6};
+  req.swa_kv_cache_block_idx_offsets = {3, 4};
+  std::vector<ForwardRequest*> reqs{&req};
+  LateLayerTailLayout layout;
+  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, layout).OK());
+  ASSERT_EQ(layout.swa_floors[0], 900);
+  std::vector<int32_t> writes;
+  std::vector<int32_t> indices;
+  ASSERT_TRUE(BuildMqaV41TailHost(reqs, layout, kBlockTokenNum, writes, indices).OK());
+  ASSERT_EQ(writes.size(), 128u);
+  ASSERT_EQ(indices.size(), 128u * 128u);
+  for (int t = 0; t < 128; ++t) {
+    const int pos = 900 + t;
+    EXPECT_EQ(writes[t], V41SwaPoolTokenPos(req.swa_kv_cache_blocks, req.swa_kv_cache_block_idx_offsets,
+                                          pos, kBlockTokenNum));
+    for (int col = 0; col < 128; ++col) {
+      const int kv_pos = pos - 127 + col;
+      const int expected = kv_pos < 900 ? -1 : V41SwaPoolTokenPos(
+          req.swa_kv_cache_blocks, req.swa_kv_cache_block_idx_offsets, kv_pos, kBlockTokenNum);
+      EXPECT_EQ(indices[t * 128 + col], expected);
+    }
+  }
+  EXPECT_EQ(req.prefix_cache_len, 700u);
+  EXPECT_EQ(req.swa_kv_cache_blocks, (std::vector<int>{5, 6}));
+}
+
+TEST(DeepSeekV41MqaBuilderTest, ShortLastChunkWritesOnlyNewRowsAndLeavesDecodeWindowCovered) {
+  ForwardRequest req;
+  req.swa_kv_cache_blocks = {5, 6, 7};
+  req.swa_kv_cache_block_idx_offsets = {0, 1, 2};
+  std::vector<ForwardRequest*> reqs{&req};
+  std::vector<bool> written(529, false);
+  size_t previous_end = 0;
+  for (size_t end : {size_t{256}, size_t{512}, size_t{529}}) {
+    req.forwarding_tokens = std::make_shared<std::vector<int>>(end, 0);
+    req.prefix_cache_len = previous_end;
+    LateLayerTailLayout layout;
+    ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, layout).OK());
+    std::vector<int32_t> writes;
+    std::vector<int32_t> indices;
+    ASSERT_TRUE(BuildMqaV41TailHost(reqs, layout, kBlockTokenNum, writes, indices).OK());
+    const size_t count = std::min(end - previous_end, size_t{128});
+    ASSERT_EQ(writes.size(), count);
+    EXPECT_EQ(indices[126], -1);
+    for (size_t t = 0; t < count; ++t) {
+      const size_t position = end - count + t;
+      EXPECT_EQ(writes[t], V41SwaPoolTokenPos(req.swa_kv_cache_blocks, req.swa_kv_cache_block_idx_offsets,
+                                            position, kBlockTokenNum));
+      written[position] = true;
+    }
+    previous_end = end;
+  }
+  for (int position = 401; position < 529; ++position) {
+    EXPECT_TRUE(written[position]) << position;
+    EXPECT_GE(V41SwaPoolTokenPos(req.swa_kv_cache_blocks, req.swa_kv_cache_block_idx_offsets,
+                                position, kBlockTokenNum), 0);
+  }
+}
+
+TEST(DeepSeekV41MqaBuilderTest, TailPayloadKeepsPerRequestFloorsAndRejectsNoncontiguousOffsets) {
+  ForwardRequest a;
+  a.forwarding_tokens = std::make_shared<std::vector<int>>(300, 0);
+  a.kv_cached_token_num = 298;
+  a.swa_kv_cache_blocks = {7};
+  a.swa_kv_cache_block_idx_offsets = {1};
+  ForwardRequest b;
+  b.forwarding_tokens = std::make_shared<std::vector<int>>(5, 0);
+  b.swa_kv_cache_blocks = {9};
+  b.swa_kv_cache_block_idx_offsets = {0};
+  std::vector<ForwardRequest*> reqs{&a, &b};
+  LateLayerTailLayout layout;
+  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, layout).OK());
+  std::vector<int32_t> writes;
+  std::vector<int32_t> indices;
+  ASSERT_TRUE(BuildMqaV41TailHost(reqs, layout, kBlockTokenNum, writes, indices).OK());
+  ASSERT_EQ(writes.size(), 7u);
+  EXPECT_EQ(indices[126], -1);
+  EXPECT_EQ(indices[127], 7 * 256 + 42);
+  EXPECT_EQ(indices[128 + 126], 7 * 256 + 42);
+  EXPECT_EQ(indices[2 * 128 + 126], -1);
+  EXPECT_EQ(indices[2 * 128 + 127], 9 * 256);
+  b.swa_kv_cache_blocks.clear();
+  b.swa_kv_cache_block_idx_offsets.clear();
+  EXPECT_FALSE(BuildMqaV41TailHost(reqs, layout, kBlockTokenNum, writes, indices).OK());
+  EXPECT_TRUE(writes.empty());
+  EXPECT_TRUE(indices.empty());
+  b.swa_kv_cache_blocks = {9};
+  b.swa_kv_cache_block_idx_offsets = {0};
+  a.swa_kv_cache_blocks = {7, 8};
+  a.swa_kv_cache_block_idx_offsets = {1, 3};
+  EXPECT_FALSE(BuildMqaV41TailHost(reqs, layout, kBlockTokenNum, writes, indices).OK());
+  EXPECT_TRUE(writes.empty());
+  EXPECT_TRUE(indices.empty());
 }
 
 // Without the replay-window block bound, the whole cached prefix stays invalid — the behaviour this

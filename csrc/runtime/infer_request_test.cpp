@@ -49,6 +49,23 @@ class InferRequestTest : public testing::Test {
     req->LaunchPlanningTask();
   }
 
+  // Emulate the scheduler's bounded-replay split-fuse stamping: a middle chunk carries
+  // is_last_prefill_step=false and a zero-sampling workload, while the last chunk restores
+  // the output sampling count.
+  void SetupInflightReplayPrefillTask(std::shared_ptr<InferRequest>& req, size_t prefill_token_num,
+                                      size_t prefill_start_offset, bool is_last_prefill_step) {
+    ScheduleTaskWorkload workload;
+    workload.prefill_token_num = prefill_token_num;
+    workload.prefill_start_offset = prefill_start_offset;
+    workload.sampling_token_num =
+        is_last_prefill_step ? (req->logits_custom_length > 0 ? req->logits_custom_length : 1) : 0;
+    req->sampling_token_num = workload.sampling_token_num;
+    req->is_last_prefill_step = is_last_prefill_step;
+    req->SetPlanningWorkload(workload);
+    req->SetPlanningTask();
+    req->LaunchPlanningTask();
+  }
+
   // Set up an inflight decode task.
   void SetupInflightDecodeTask(std::shared_ptr<InferRequest>& req, size_t generated_token_num = 1,
                                size_t draft_token_num = 0) {
@@ -413,6 +430,20 @@ TEST_F(InferRequestTest, LaunchPlanningTaskPreservesLogitsCustomLength_Prefill) 
   EXPECT_EQ(req->GetInflightTask().workload.sampling_token_num, 3u);
 }
 
+TEST_F(InferRequestTest, FirstMiddleChunkHasNoSamplingAndLastShortChunkRestoresSampling) {
+  auto req = CreateInferRequest({1, 2, 3, 4, 5});
+  req->output_tokens = {1, 2, 3, 4, 5};
+  req->ResetPrefillingTokens();
+  SetupInflightReplayPrefillTask(req, 4, 0, /*is_last_prefill_step=*/false);
+  EXPECT_EQ(req->sampling_token_num, 0u);
+  EXPECT_EQ(req->GetInflightTask().workload.draft_token_num, 0u);
+  req->RetireChunkedReqs();
+  SetupInflightReplayPrefillTask(req, 1, 4, /*is_last_prefill_step=*/true);
+  EXPECT_EQ(req->sampling_token_num, 1u);
+  EXPECT_FALSE(req->IsSplitPrefillStep());
+  EXPECT_EQ(req->forwarding_tokens.size(), 5u);
+}
+
 // RetireChunkedReqs：清空 oldest inflight，remaining prefill 迁到 planning_workload_，
 // remaining_workload_.generated/draft 归零。同时验证 forwarding_tokens 包含正确的
 // chunk 前缀 token、prefill_start_offset 正确推进。
@@ -705,16 +736,20 @@ TEST_F(InferRequestTest, ResetPrefillingTokensClearsFaCached) {
   EXPECT_EQ(req->fa_cached_token_num, 0u);
 }
 
-TEST_F(InferRequestTest, SubsequentLaunchClearsFaCached) {
+TEST_F(InferRequestTest, SubsequentPrefillLaunchPreservesFaCached) {
   auto req = CreateInferRequest({1, 2, 3, 4, 5, 6});
   req->output_tokens = {1, 2, 3, 4, 5, 6};
   req->ResetPrefillingTokens();
   req->fa_cached_token_num = 256;
-  SetupInflightPrefillTask(req, /*prefill_token_num=*/2, /*prefill_start_offset=*/0);
+  SetupInflightReplayPrefillTask(req, /*prefill_token_num=*/2, /*prefill_start_offset=*/0,
+                                 /*is_last_prefill_step=*/false);
   EXPECT_EQ(req->fa_cached_token_num, 256u);
   req->RetireChunkedReqs();
-  SetupInflightPrefillTask(req, /*prefill_token_num=*/2, /*prefill_start_offset=*/2);
-  EXPECT_EQ(req->fa_cached_token_num, 0u);
+  SetupInflightReplayPrefillTask(req, /*prefill_token_num=*/2, /*prefill_start_offset=*/2,
+                                 /*is_last_prefill_step=*/false);
+  EXPECT_EQ(req->fa_cached_token_num, 256u);
+  EXPECT_EQ(req->sampling_token_num, 0u);
+  EXPECT_EQ(req->GetInflightTask().workload.sampling_token_num, 0u);
 }
 
 }  // namespace ksana_llm

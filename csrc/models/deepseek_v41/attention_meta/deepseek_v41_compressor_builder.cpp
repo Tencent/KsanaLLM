@@ -17,7 +17,9 @@ namespace ksana_llm {
 
 namespace {
 // Whether the request is handled by the paged (decode) path.
-inline bool IsPaged(const ForwardRequest& req) { return req.GetInputIdsLength() == 1 && req.kv_cached_token_num > 0; }
+inline bool IsPaged(const ForwardRequest& req) {
+  return req.GetType() == ForwardRequestType::kPage && req.GetInputIdsLength() == 1;
+}
 
 // Convert a logical token position to its physical cache position.
 inline int GetPhysicalTokenPos(const std::vector<int32_t>& block_ids, int token_pos, int compress_ratio,

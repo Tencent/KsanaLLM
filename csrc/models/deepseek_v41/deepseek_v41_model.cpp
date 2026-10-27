@@ -6,6 +6,12 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <functional>
+
+#ifdef ENABLE_CUDA
+#  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/gather/gather.h"
+#  include "device/nvidia/cuda_utils.h"
+#endif
 
 #include "configure/environment.h"
 #include "device/device_utils.h"
@@ -329,19 +335,39 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
     nextn_final_shift_mhc_ = std::make_unique<Mhc>("", creation_context, mhc_buffers_);
   }
 
-  // `late_layer_start` (the first layer after the last KV source layer) is the boundary
-  // decoder SWA bounded replay will switch on: the layers from here on only "owe" their own
-  // sliding-window KV during prefill, because the compressed KV and the index keys were
-  // already produced over the whole prompt by the source layers. 21 for this checkpoint
-  // (max(kv_source_layer_ids) + 1).
-  //
-  // Reserved interface: the flag itself is rejected at config parse time until the tail meta
-  // can be built (see csrc/models/deepseek_v41/attention_meta/deepseek_v41_late_layer_tail.h).
-  // Deriving the boundary here anyway keeps the config plumbing exercised and gives the
-  // forward path a value to switch on once the tail lands.
+  // Late layers share source KV/index K, but their index-source layers still compute query top-k.
   late_layer_start_ = static_cast<int>(v41_config_->dsv41_attn ? v41_config_->dsv41_attn->LateLayerStart() : 0);
-  KLLM_LOG_DEBUG << "deepseek_v41: late_layer_start=" << late_layer_start_
-                 << " (decoder SWA bounded replay reserved, not active)";
+  if (creation_context.runtime_config.enable_decoder_swa_bounded_replay) {
+    KLLM_CHECK_WITH_INFO(late_layer_start_ > 0 && late_layer_start_ <= pipeline_config_.upper_layer_idx,
+                         "decoder SWA bounded replay requires a KV source followed by local late layers");
+    const auto& ratios = v41_config_->dsv4_attn->compress_ratios;
+    KLLM_CHECK_WITH_INFO(
+        ratios.at(late_layer_start_ - 1) == 1 && v41_config_->dsv41_attn->IsIndexSourceLayer(late_layer_start_ - 1),
+        "decoder SWA bounded replay requires the last KV source to publish C1 top-k");
+    if (v41_config_->dsv41_attn->IsHierarchicalIndexerEnabled()) {
+      KLLM_CHECK_WITH_INFO(v41_config_->dsv41_attn->candidate_source_layer_id < late_layer_start_,
+                           "Candidate-source results must be available before the decoder tail boundary");
+    }
+    for (int layer = late_layer_start_; layer <= pipeline_config_.upper_layer_idx; ++layer) {
+      KLLM_CHECK_WITH_INFO(ratios.at(layer) <= 1 && !v41_config_->dsv41_attn->IsKvSourceLayer(layer),
+                           "Late layers must use SWA/shared C1 and must not own compressed KV");
+      KLLM_CHECK_WITH_INFO(std::find(v41_config_->engram_config.engram_layer_ids.begin(),
+                                     v41_config_->engram_config.engram_layer_ids.end(),
+                                     layer) == v41_config_->engram_config.engram_layer_ids.end(),
+                           "decoder SWA bounded replay does not support Engram layers after the KV source boundary");
+    }
+    const size_t tail_tokens = max_token_num;
+    const size_t capture_width =
+        base_model_config_->dspark
+            ? base_model_config_->dspark->dspark_target_layer_ids.size() * base_model_config_->hidden_units
+            : 0;
+    const size_t row_width = std::max(
+        static_cast<size_t>(base_model_config_->mhc->hc_mult) * base_model_config_->hidden_units, capture_width);
+    tail_row_workspace_ =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {tail_tokens * row_width * sizeof(float)});
+  }
+  KLLM_LOG_INFO << "deepseek_v41: late_layer_start=" << late_layer_start_
+                << " bounded_replay=" << creation_context.runtime_config.enable_decoder_swa_bounded_replay;
 
   // Engram (n-gram hash memory) on the layers listed in `engram_layer_ids`.
   if (EngramActive()) {
@@ -415,18 +441,79 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
   return Status();
 }
 
+void DeepSeekV41Model::GatherTailRowsInPlace(Tensor& tensor, const DeepSeekV41TailAttentionMetadata& tail,
+                                             Stream& stream) {
+#ifdef ENABLE_CUDA
+  KLLM_CHECK_WITH_INFO(tensor.shape.size() == 2 && tensor.shape[0] == tail.full_tokens,
+                       "Tail gather requires the full packed row layout");
+  const size_t row_bytes = tensor.shape[1] * GetTypeSize(tensor.dtype);
+  const size_t bytes = tail.mixed_layout.token_indices.size() * row_bytes;
+  KLLM_CHECK_WITH_INFO(bytes <= tail_row_workspace_.GetTotalBytes(), "Tail row workspace overflow");
+  StreamWaitEvent(stream, tail.ready_event);
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GatherFirstDim(tensor.GetPtr<void>(), tail.token_indices.GetPtr<int>(),
+                                                            tail.mixed_layout.token_indices.size(), row_bytes,
+                                                            tail_row_workspace_.GetPtr<void>(), stream.Get()));
+  MemcpyAsync(tensor.GetPtr<void>(), tail_row_workspace_.GetPtr<void>(), bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
+  tensor.shape[0] = tail.mixed_layout.token_indices.size();
+#else
+  KLLM_THROW("decoder SWA bounded replay requires CUDA");
+#endif
+}
+
+void DeepSeekV41Model::RestoreTailRows(Tensor& tensor, const Tensor& full_view,
+                                       const DeepSeekV41TailAttentionMetadata& tail, Stream& stream) {
+  tail.RestoreRows(tensor, full_view, tail_row_workspace_, stream);
+}
+
+Status DeepSeekV41Model::EnterLateLayerTail(ForwardingContext& forwarding_context, std::vector<Tensor>& residual_buffer,
+                                            size_t dspark_slots) {
+  auto& input = *forwarding_context.GetModelInput();
+  auto& full_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(*input.shared_attention_meta);
+  auto& tail = *full_shared.late_layer_tail;
+  KLLM_CHECK_WITH_INFO(tail.prepared && !input.IsLateLayerTailActive(),
+                       "Tail metadata must be prepared before switching");
+  KLLM_CHECK_WITH_INFO(full_shared.published_topk_ratio == 1,
+                       "decoder SWA bounded replay requires a current C1 source top-k result; do not skip its indexer");
+  Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+  {
+    CREATE_BUFFER_SCOPE(topk, dsv41_attn_buffer_.topk_indices_buffer);
+    STATUS_CHECK_RETURN(tail.GatherSourceRows(topk[0], full_shared, stream));
+  }
+  GatherTailRowsInPlace(residual_buffer[0], tail, stream);
+  {
+    CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
+    GatherTailRowsInPlace(pre[0], tail, stream);
+  }
+  if (dspark_slots != 0) {
+    const size_t targets = base_model_config_->dspark->dspark_target_layer_ids.size();
+    dspark_hidden_tensor_.shape = {tail.full_tokens, targets * base_model_config_->hidden_units};
+    GatherTailRowsInPlace(dspark_hidden_tensor_, tail, stream);
+  }
+  input.input_ids = tail.input_ids;
+  input.dp_context_tokens = tail.layout.total_tail_tokens;
+  input.dp_total_prefix_len = tail.total_prefix_tokens;
+  input.SetLateLayerTailView(tail.flash.get(), tail.shared.get(), &tail.topk_indices);
+  forwarding_context.GetAttentionForwardContext().forward_shape.shape[11] = tail.total_prefix_tokens;
+  KLLM_LOG_DEBUG << "V4.1 enter late tail: " << tail.full_tokens << " -> " << tail.mixed_layout.token_indices.size();
+  return Status();
+}
+
 Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_context,
                                               std::vector<Tensor>& residual_buffer, bool is_multi_token_forward,
                                               size_t& dspark_slot_out) {
   const bool use_dspark = base_model_config_->dspark != nullptr && dspark_layer_ != nullptr;
   const size_t num_target_layers = use_dspark ? base_model_config_->dspark->dspark_target_layer_ids.size() : 0;
-  const size_t token_num = residual_buffer[0].shape[0];
+  auto& input = *forwarding_context.GetModelInput();
+  auto* tail = static_cast<DeepSeekV41SharedAttentionMeta&>(*input.shared_attention_meta).late_layer_tail.get();
   const size_t hidden_bytes = base_model_config_->hidden_units * GetTypeSize(residual_buffer[0].dtype);
   const size_t dst_pitch = num_target_layers * hidden_bytes;
   size_t dspark_slot = 0;
 
   for (int layer_idx = forwarding_context.GetPipelineConfig().lower_layer_idx;
        layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
+    if (tail && tail->prepared && layer_idx == late_layer_start_) {
+      STATUS_CHECK_RETURN(EnterLateLayerTail(forwarding_context, residual_buffer, dspark_slot));
+    }
     // Engram first: it adds this layer's gathered n-gram bias to the residual stream before
     // anything reads that residual. The gather itself was kicked off by SubmitStep at the top
     // of LayerForward.
@@ -441,7 +528,7 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
     if (use_dspark && base_model_config_->dspark->dspark_target_layer_ids.count(layer_idx) > 0) {
       STATUS_CHECK_RETURN(dspark_layer_->ForwardCaptureMeanReduce(
           dspark_hidden_tensor_.template GetPtr<uint8_t>() + dspark_slot * hidden_bytes,
-          residual_buffer[0].template GetPtr<void>(), token_num, base_model_config_->mhc->hc_mult,
+          residual_buffer[0].template GetPtr<void>(), residual_buffer[0].shape[0], base_model_config_->mhc->hc_mult,
           base_model_config_->hidden_units, dst_pitch, residual_buffer[0].dtype));
       ++dspark_slot;
     }
@@ -459,6 +546,42 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
 
   if (run_mode == RunMode::kMain) {
     std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
+    auto& input = *forwarding_context.GetModelInput();
+    auto* tail = static_cast<DeepSeekV41SharedAttentionMeta&>(*input.shared_attention_meta).late_layer_tail.get();
+    const bool has_tail = tail && tail->prepared;
+    const Tensor full_residual = residual_buffer[0];
+    const Tensor full_ids = input.input_ids;
+    const size_t full_context_tokens = input.dp_context_tokens;
+    const size_t full_prefix_tokens = input.dp_total_prefix_len;
+    const auto full_forward_shape = forwarding_context.GetAttentionForwardContext().forward_shape.shape;
+    Tensor full_pre;
+    if (has_tail) {
+      KLLM_CHECK_WITH_INFO(!forwarding_context.GetForwardingBuffers()->HasExternalNextStepHiddenBuffer(),
+                           "decoder SWA bounded replay cannot export full prompt hidden states");
+      CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
+      full_pre = pre[0];
+      full_pre.shape = {full_residual.shape[0], base_model_config_->mhc->hc_mult};
+      if (dspark_layer_) {
+        const size_t targets = base_model_config_->dspark->dspark_target_layer_ids.size();
+        dspark_hidden_tensor_.shape = {full_residual.shape[0], targets * base_model_config_->hidden_units};
+        MemsetAsync(dspark_hidden_tensor_.GetPtr<void>(), 0, dspark_hidden_tensor_.GetTotalBytes(),
+                    forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+      }
+    }
+    struct TailViewGuard {
+      std::function<void()> restore;
+      ~TailViewGuard() { restore(); }
+    } view_guard{[&] {
+      if (!has_tail) return;
+      input.SetLateLayerTailView(nullptr, nullptr, nullptr);
+      input.input_ids = full_ids;
+      input.dp_context_tokens = full_context_tokens;
+      input.dp_total_prefix_len = full_prefix_tokens;
+      forwarding_context.GetAttentionForwardContext().forward_shape.shape = full_forward_shape;
+      residual_buffer[0] = full_residual;
+      CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
+      pre[0].shape = full_pre.shape;
+    }};
 
     // Engram SubmitStep: async hash + gather for every engram layer of this step. Only the
     // main path hashes: the DSpark stages have no engram layers.
@@ -476,8 +599,13 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
     // EndStep must run even when a decoder layer fails, otherwise the next request sees an
     // open Engram step and stale asynchronous buffers.
     size_t dspark_slot = 0;
-    Status decoder_status =
-        ForwardDecoderLayers(forwarding_context, residual_buffer, is_multi_token_forward, dspark_slot);
+    Status decoder_status;
+    try {
+      decoder_status = ForwardDecoderLayers(forwarding_context, residual_buffer, is_multi_token_forward, dspark_slot);
+    } catch (...) {
+      if (engram_active) engram_module_.EndStep();
+      throw;
+    }
     Status engram_end_status;
     if (engram_active) {
       engram_end_status = engram_module_.EndStep();
@@ -499,6 +627,12 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
            layer_idx <= forwarding_context.GetPipelineConfig().upper_nextn_layer_idx; ++layer_idx) {
         STATUS_CHECK_RETURN(dspark_layers_[layer_idx]->InjectKVForward(forwarding_context));
       }
+    }
+    if (input.IsLateLayerTailActive()) {
+      Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+      RestoreTailRows(residual_buffer[0], full_residual, *tail, stream);
+      CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
+      RestoreTailRows(pre[0], full_pre, *tail, stream);
     }
   } else if (run_mode == RunMode::kNextN && draft_model_) {
     forwarding_context.SetIsForwardingLayers(false);  // Don't record ForwardingLayers event

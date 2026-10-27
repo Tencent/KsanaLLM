@@ -3,8 +3,12 @@
 ==============================================================================*/
 
 #include "models/deepseek_v41/attention_meta/deepseek_v41_late_layer_tail.h"
+#include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_builder.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -27,9 +31,7 @@ ForwardRequest MakePrefillRequest(size_t len) {
 
 }  // namespace
 
-// Covers the row layout of the reserved decoder SWA bounded replay interface. The layout is
-// the part that does not depend on the attention internals, so it is pinned here before the
-// runtime flag is ever allowed on.
+// The layout uses packed extend rows but absolute request positions for SWA floors.
 class DeepSeekV41LateLayerTailTest : public testing::Test {
  protected:
   void SetUp() override { InitLoguru(); }
@@ -45,13 +47,13 @@ TEST_F(DeepSeekV41LateLayerTailTest, ShortPromptKeepsAllRows) {
 
   EXPECT_EQ(layout.tail_lens, (std::vector<int32_t>{5}));
   EXPECT_EQ(layout.tail_starts, (std::vector<int32_t>{0}));
+  EXPECT_EQ(layout.swa_floors, (std::vector<int32_t>{0}));
   EXPECT_EQ(layout.token_indices, (std::vector<int64_t>{0, 1, 2, 3, 4}));
   EXPECT_EQ(layout.total_tail_tokens, 5u);
   EXPECT_FALSE(layout.Empty());
 }
 
-// A prompt longer than the window keeps only its last `window` rows, and tail_starts carries
-// the window lower bound so the SWA page-index build does not replay from row 0.
+// A long prompt keeps only its last window rows; for an uncached prompt tail_starts equals the floor.
 TEST_F(DeepSeekV41LateLayerTailTest, LongPromptKeepsSlidingWindowTail) {
   std::vector<ForwardRequest> reqs{MakePrefillRequest(300)};
 
@@ -60,6 +62,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, LongPromptKeepsSlidingWindowTail) {
 
   EXPECT_EQ(layout.tail_lens, (std::vector<int32_t>{128}));
   EXPECT_EQ(layout.tail_starts, (std::vector<int32_t>{172}));
+  EXPECT_EQ(layout.swa_floors, (std::vector<int32_t>{172}));
   ASSERT_EQ(layout.token_indices.size(), 128u);
   EXPECT_EQ(layout.total_tail_tokens, 128u);
   // Rows are the tail of the request, and stay absolute (no rebasing to 0).
@@ -77,6 +80,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, BatchedRequestsKeepPerRequestTail) {
 
   EXPECT_EQ(layout.tail_lens, (std::vector<int32_t>{5, 128}));
   EXPECT_EQ(layout.tail_starts, (std::vector<int32_t>{0, 172}));
+  EXPECT_EQ(layout.swa_floors, (std::vector<int32_t>{0, 172}));
   EXPECT_EQ(layout.total_tail_tokens, 133u);
   ASSERT_EQ(layout.token_indices.size(), 133u);
   // First request: all 5 rows.
@@ -85,6 +89,102 @@ TEST_F(DeepSeekV41LateLayerTailTest, BatchedRequestsKeepPerRequestTail) {
   // Second request starts at row 5 of the batch; its tail therefore starts at 5 + 172.
   EXPECT_EQ(layout.token_indices[5], 177);
   EXPECT_EQ(layout.token_indices.back(), 5 + 299);
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, CachedPrefixKeepsAbsoluteFloor) {
+  auto short_extend = MakePrefillRequest(300);
+  short_extend.kv_cached_token_num = 250;
+  auto long_extend = MakePrefillRequest(400);
+  long_extend.prefix_cache_len = 100;
+  std::vector<ForwardRequest> reqs{short_extend, long_extend};
+
+  LateLayerTailLayout layout;
+  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, layout).OK());
+  EXPECT_EQ(layout.tail_lens, (std::vector<int32_t>{50, 128}));
+  EXPECT_EQ(layout.tail_starts, (std::vector<int32_t>{0, 172}));
+  EXPECT_EQ(layout.swa_floors, (std::vector<int32_t>{250, 272}));
+  EXPECT_EQ(layout.total_tail_tokens, 178u);
+  ASSERT_EQ(layout.token_indices.size(), 178u);
+  EXPECT_EQ(layout.token_indices.front(), 0);
+  EXPECT_EQ(layout.token_indices[49], 49);
+  EXPECT_EQ(layout.token_indices[50], 222);
+  EXPECT_EQ(layout.token_indices.back(), 349);
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, MixedLayoutRetainsAllDecodeBucketsAfterFlashTail) {
+  std::vector<ForwardRequest> reqs{MakePrefillRequest(300), MakePrefillRequest(17)};
+  LateLayerTailLayout tail;
+  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, tail).OK());
+  LateLayerMixedLayout mixed;
+  ASSERT_TRUE(BuildLateLayerMixedLayout(tail, 317, 5, mixed).OK());
+  EXPECT_EQ(mixed.tail_flash_tokens, 145u);
+  ASSERT_EQ(mixed.token_indices.size(), 150u);
+  EXPECT_EQ(mixed.token_indices.front(), 172);
+  EXPECT_EQ(mixed.token_indices[144], 316);
+  EXPECT_EQ(mixed.token_indices[145], 317);
+  EXPECT_EQ(mixed.token_indices.back(), 321);
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, EachChunkKeepsItsOwnTailAndShortLastChunkIsNotPadded) {
+  for (auto lengths : {std::pair<size_t, size_t>{256, 0}, {512, 256}, {529, 512}}) {
+    auto req = MakePrefillRequest(lengths.first);
+    req.kv_cached_token_num = lengths.second;
+    req.is_last_prefill_step = lengths.first == 529;
+    req.own_logits_row_num = req.is_last_prefill_step ? 1 : 0;
+    req.sampling_token_num = req.own_logits_row_num;
+    std::vector<ForwardRequest*> reqs{&req};
+    LateLayerTailLayout tail;
+    ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, tail).OK());
+    EXPECT_EQ(tail.tail_lens[0], lengths.first == 529 ? 17 : 128);
+    EXPECT_EQ(tail.swa_floors[0], lengths.first == 529 ? 512 : lengths.first - 128);
+    EXPECT_TRUE(ValidateLateLayerTailReaders(reqs, tail).OK());
+  }
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, ShortChunkMatrixRetainsOnlyActualExtendRows) {
+  for (size_t extend : {size_t{1}, size_t{17}, size_t{64}, size_t{127}, size_t{128}, size_t{256}}) {
+    auto req = MakePrefillRequest(512 + extend);
+    req.prefix_cache_len = 512;
+    std::vector<ForwardRequest*> reqs{&req};
+    LateLayerTailLayout tail;
+    ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, tail).OK());
+    const size_t selected = std::min(extend, size_t{128});
+    ASSERT_EQ(tail.total_tail_tokens, selected);
+    EXPECT_EQ(tail.token_indices.front(), extend - selected);
+    EXPECT_EQ(tail.token_indices.back(), extend - 1);
+    EXPECT_EQ(tail.swa_floors[0], 512 + extend - selected);
+    LateLayerMixedLayout mixed;
+    ASSERT_TRUE(BuildLateLayerMixedLayout(tail, extend, 3, mixed).OK());
+    EXPECT_EQ(mixed.token_indices.size(), selected + 3);
+    EXPECT_EQ(mixed.token_indices[selected], extend);
+    EXPECT_EQ(mixed.token_indices.back(), extend + 2);
+  }
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, EmptyExtendAndExtremeWindowPreserveLayoutContract) {
+  auto empty = MakePrefillRequest(10);
+  empty.prefix_cache_len = 10;
+  auto active = MakePrefillRequest(5);
+  std::vector<ForwardRequest*> reqs{&empty, &active};
+  LateLayerTailLayout tail;
+  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, std::numeric_limits<size_t>::max(), tail).OK());
+  EXPECT_EQ(tail.tail_lens, (std::vector<int32_t>{0, 5}));
+  EXPECT_EQ(tail.swa_floors, (std::vector<int32_t>{10, 0}));
+  EXPECT_EQ(tail.token_indices, (std::vector<int64_t>{0, 1, 2, 3, 4}));
+  empty.sampling_token_num = empty.own_logits_row_num = 0;
+  EXPECT_TRUE(ValidateLateLayerTailReaders(reqs, tail).OK());
+  empty.sampling_token_num = empty.own_logits_row_num = 1;
+  EXPECT_FALSE(ValidateLateLayerTailReaders(reqs, tail).OK());
+  empty.sampling_token_num = empty.own_logits_row_num = 0;
+  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 1, tail).OK());
+  EXPECT_EQ(tail.token_indices, (std::vector<int64_t>{4}));
+  reqs = {&active, nullptr};
+  EXPECT_FALSE(BuildLateLayerTailLayout(reqs, 128, tail).OK());
+  EXPECT_TRUE(tail.token_indices.empty());
+  EXPECT_TRUE(tail.tail_lens.empty());
+  EXPECT_TRUE(tail.tail_starts.empty());
+  EXPECT_TRUE(tail.swa_floors.empty());
+  EXPECT_EQ(tail.total_tail_tokens, 0u);
 }
 
 // A zero window would make every request contribute nothing, which is never a valid request.
@@ -109,9 +209,281 @@ TEST_F(DeepSeekV41LateLayerTailTest, RebuildClearsPreviousLayout) {
 
   EXPECT_EQ(layout.tail_lens, (std::vector<int32_t>{3}));
   EXPECT_EQ(layout.tail_starts, (std::vector<int32_t>{0}));
+  EXPECT_EQ(layout.swa_floors, (std::vector<int32_t>{0}));
   EXPECT_EQ(layout.token_indices, (std::vector<int64_t>{0, 1, 2}));
   EXPECT_EQ(layout.total_tail_tokens, 3u);
 }
+
+TEST_F(DeepSeekV41LateLayerTailTest, MissingTokensRejectsAndClearsLayout) {
+  LateLayerTailLayout layout;
+  ASSERT_TRUE(BuildLateLayerTailLayout({MakePrefillRequest(5)}, 128, layout).OK());
+  EXPECT_FALSE(BuildLateLayerTailLayout({ForwardRequest{}}, 128, layout).OK());
+  EXPECT_TRUE(layout.Empty());
+  EXPECT_TRUE(layout.swa_floors.empty());
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, TailChunksRemoveEmptyAndUnselectedQueryChunks) {
+  LateLayerTailLayout layout;
+  layout.token_indices = {3, 4, 8, 9};
+  layout.total_tail_tokens = 4;
+  LateLayerTailChunks chunks;
+  ASSERT_TRUE(BuildLateLayerTailChunks(layout, {0, 0, 3, 5, 8, 10}, chunks).OK());
+  EXPECT_EQ(chunks.token_starts, (std::vector<int32_t>{0, 2, 4}));
+  EXPECT_EQ(chunks.source_chunks, (std::vector<size_t>{2, 4}));
+  layout.token_indices = {4, 3};
+  layout.total_tail_tokens = 2;
+  EXPECT_FALSE(BuildLateLayerTailChunks(layout, {0, 10}, chunks).OK());
+  layout.token_indices = {10};
+  layout.total_tail_tokens = 1;
+  EXPECT_FALSE(BuildLateLayerTailChunks(layout, {0, 10}, chunks).OK());
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, TailIndexerPreservesFullCompressedHistoryAndChunkCoordinates) {
+  IndexerAttentionMeta full;
+  full.total_dp_input_ids_len = 6;
+  full.cu_seq_len_end_host = {101, 102, 103, 21, 22, 23};
+  full.cu_seq_len_k_start_host = {0, 0, 0, 103, 103, 103};
+  full.cu_seq_len_k_end_host = {101, 102, 103, 124, 125, 126};
+  full.batch_indices_host = {0, 0, 0, 1, 1, 1};
+  full.cu_seq_len_blocks_host = {13, 13, 13, 3, 3, 3};
+  full.compressed_seq_len_offset_host = {0, 103, 126};
+  full.compressed_seq_len_offset_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {3});
+  full.max_compressed_seq_len = 103;
+  IndexerSharedAttentionMeta full_shared;
+  full_shared.chunk_token_starts_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {3});
+  full_shared.chunk_kv_token_ranges_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {4});
+  full_shared.chunk_max_compressed_kv_lens_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2});
+  const int32_t starts[] = {0, 0, 6};
+  const int32_t ranges[] = {0, 0, 0, 126};
+  const int32_t maxima[] = {0, 103};
+  std::copy(std::begin(starts), std::end(starts), full_shared.chunk_token_starts_host.GetPtr<int32_t>());
+  std::copy(std::begin(ranges), std::end(ranges), full_shared.chunk_kv_token_ranges_host.GetPtr<int32_t>());
+  std::copy(std::begin(maxima), std::end(maxima), full_shared.chunk_max_compressed_kv_lens_host.GetPtr<int32_t>());
+  LateLayerTailLayout layout;
+  layout.token_indices = {1, 2, 5};
+  layout.total_tail_tokens = 3;
+  IndexerAttentionMeta tail;
+  IndexerSharedAttentionMeta tail_shared;
+  tail_shared.chunk_token_starts_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {4});
+  tail_shared.chunk_kv_token_ranges_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {6});
+  tail_shared.chunk_max_compressed_kv_lens_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {3});
+  ASSERT_TRUE(BuildV41TailIndexerHost(full, full_shared, layout, tail, tail_shared).OK());
+  EXPECT_EQ(tail.total_dp_input_ids_len, 3u);
+  EXPECT_EQ(tail.cu_seq_len_end_host, (std::vector<int>{102, 103, 23}));
+  EXPECT_EQ(tail.cu_seq_len_k_start_host, (std::vector<int>{0, 0, 103}));
+  EXPECT_EQ(tail.cu_seq_len_k_end_host, (std::vector<int>{102, 103, 126}));
+  EXPECT_EQ(tail.batch_indices_host, (std::vector<int>{0, 0, 1}));
+  EXPECT_EQ(tail.cu_seq_len_blocks_host, (std::vector<int>{13, 13, 3}));
+  EXPECT_EQ(tail.compressed_seq_len_offset_host, full.compressed_seq_len_offset_host);
+  EXPECT_EQ(tail.compressed_seq_len_offset_tensor.GetPtr<void>(), full.compressed_seq_len_offset_tensor.GetPtr<void>());
+  EXPECT_EQ(tail.max_compressed_seq_len, full.max_compressed_seq_len);
+  ASSERT_EQ(tail_shared.chunk_token_starts_host.shape[0], 2u);
+  EXPECT_EQ(tail_shared.chunk_token_starts_host.GetPtr<int32_t>()[1], 3);
+  EXPECT_EQ(tail_shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[1], 126);
+  EXPECT_EQ(full_shared.chunk_token_starts_host.GetPtr<int32_t>()[2], 6);
+  full.cu_seq_len_k_end_host[5] = 127;
+  tail_shared.chunk_token_starts_host.shape = {4};
+  tail_shared.chunk_kv_token_ranges_host.shape = {6};
+  tail_shared.chunk_max_compressed_kv_lens_host.shape = {3};
+  EXPECT_FALSE(BuildV41TailIndexerHost(full, full_shared, layout, tail, tail_shared).OK());
+}
+
+#ifdef ENABLE_CUDA
+TEST_F(DeepSeekV41LateLayerTailTest, TailMetadataReusesStorageAndMigratesSourceRows) {
+  RuntimeConfig runtime;
+  runtime.max_step_token_num = 512;
+  runtime.max_batch_size = 2;
+  runtime.parallel_basic_config.attn_data_parallel_size = 1;
+  runtime.enable_non_contiguous_swa_mode = false;
+  DsaConfig dsa;
+  dsa.index_topk = 4;
+  Dsv41AttnConfig attention;
+  attention.candidate_source_layer_id = 20;
+  attention.candidate_topk_blocks = 3;
+  BaseModelConfig model;
+  model.dsa = &dsa;
+  model.dsv41_attn = &attention;
+  DeepSeekV41SharedAttentionMeta full_shared;
+  full_shared.mla.tile_scheduler_metadatas.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                                        std::vector<size_t>{1, 32, 1});
+  full_shared.mqa_v41.c1_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
+  full_shared.mqa_v41.c2_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
+  full_shared.mqa_v41.block_token_num = 256;
+  full_shared.layer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {3});
+  full_shared.dsa.layer_indexer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {3});
+  DeepSeekV41TailAttentionMetadata tail;
+  tail.Init(runtime, model, full_shared);
+  void* indices_backing = tail.token_indices.GetPtr<void>();
+  void* rotary_backing = tail.shared->rotary_embedding_pos.GetPtr<void>();
+  void* topk_backing = tail.topk_indices.GetPtr<void>();
+  Stream h2d;
+  Stream compute;
+  struct StreamGuard {
+    Stream& first;
+    Stream& second;
+    ~StreamGuard() {
+      StreamSynchronize(first);
+      StreamSynchronize(second);
+      first.Destroy();
+      second.Destroy();
+    }
+  } streams{h2d, compute};
+  for (size_t extend : {size_t{300}, size_t{5}, size_t{350}}) {
+    auto req = MakePrefillRequest(100 + extend);
+    req.prefix_cache_len = 100;
+    req.swa_kv_cache_blocks = {7, 8};
+    req.swa_kv_cache_block_idx_offsets = {0, 1};
+    DeepSeekV41FlashAttentionMeta full;
+    full.dp_reqs = {&req};
+    full.total_dp_input_ids_len = extend;
+    full.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {1, 2});
+    for (int ratio : {1, 2}) {
+      auto& indexer = ratio == 1 ? full.c1_indexer : full.c2_indexer;
+      auto& shared = ratio == 1 ? full_shared.c1_indexer : full_shared.c2_indexer;
+      indexer.total_dp_input_ids_len = extend;
+      indexer.max_compressed_seq_len = (100 + extend) / ratio;
+      indexer.compressed_seq_len_offset_host = {0, indexer.max_compressed_seq_len};
+      indexer.compressed_seq_len_offset_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {2});
+      for (size_t t = 0; t < extend; ++t) {
+        const int visible = (101 + t) / ratio;
+        indexer.cu_seq_len_end_host.push_back(visible);
+        indexer.cu_seq_len_k_start_host.push_back(0);
+        indexer.cu_seq_len_k_end_host.push_back(visible);
+        indexer.batch_indices_host.push_back(0);
+        indexer.cu_seq_len_blocks_host.push_back((visible + 7) / 8);
+      }
+      shared.chunk_token_starts_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2});
+      shared.chunk_kv_token_ranges_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2});
+      shared.chunk_max_compressed_kv_lens_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
+      shared.chunk_token_starts_host.GetPtr<int32_t>()[0] = 0;
+      shared.chunk_token_starts_host.GetPtr<int32_t>()[1] = extend;
+      shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[0] = 0;
+      shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[1] = indexer.max_compressed_seq_len;
+      shared.chunk_max_compressed_kv_lens_host.GetPtr<int32_t>()[0] = indexer.max_compressed_seq_len;
+      shared.compress_ratio = ratio;
+    }
+    auto decode_two = MakePrefillRequest(606);
+    decode_two.kv_cached_token_num = 604;
+    auto decode_one = MakePrefillRequest(600);
+    decode_one.kv_cached_token_num = 599;
+    std::vector<std::unique_ptr<PagedAttentionMeta>> pages;
+    if (extend != 5) {
+      auto two = std::make_unique<DeepSeekV41PagedAttentionMeta>();
+      two->q_seq_len = 2;
+      two->total_dp_input_ids_len = 2;
+      two->dp_reqs = {&decode_two};
+      two->mqa_v41.raw_out_loc_host = {31, 32};
+      pages.push_back(std::move(two));
+      auto one = std::make_unique<DeepSeekV41PagedAttentionMeta>();
+      one->q_seq_len = 1;
+      one->total_dp_input_ids_len = 1;
+      one->dp_reqs = {&decode_one};
+      one->mqa_v41.raw_out_loc_host = {51};
+      pages.push_back(std::move(one));
+    }
+    const size_t decoded = pages.empty() ? 0 : 3;
+    const Status built = tail.Build(full, full_shared, runtime, h2d, &pages);
+    if (!built.OK()) StreamSynchronize(h2d);
+    ASSERT_TRUE(built.OK()) << built.ToString();
+    ASSERT_TRUE(tail.prepared);
+    EXPECT_FALSE(tail.source_rows_ready);
+    EXPECT_EQ(tail.token_indices.GetPtr<void>(), indices_backing);
+    EXPECT_EQ(tail.shared->rotary_embedding_pos.GetPtr<void>(), rotary_backing);
+    EXPECT_EQ(tail.topk_indices.GetPtr<void>(), topk_backing);
+    auto& tail_flash = static_cast<DeepSeekV41FlashAttentionMeta&>(*tail.flash);
+    EXPECT_EQ(tail_flash.block_table.GetPtr<void>(), full.block_table.GetPtr<void>());
+    EXPECT_EQ(tail.shared->layer_kv_cache_ptr.GetPtr<void>(), full_shared.layer_kv_cache_ptr.GetPtr<void>());
+    EXPECT_EQ(tail_flash.c2_indexer.compressed_seq_len_offset_tensor.GetPtr<void>(),
+              full.c2_indexer.compressed_seq_len_offset_tensor.GetPtr<void>());
+    EXPECT_EQ(tail.full_tokens, extend + decoded);
+    EXPECT_EQ(tail.shared->c1_indexer.dp_decode_tokens, decoded);
+    EXPECT_EQ(tail.input_ids.shape[0], tail.layout.total_tail_tokens + decoded);
+    EXPECT_EQ(tail_flash.rotary_embedding_pos.shape[0], tail.layout.total_tail_tokens);
+    if (decoded) {
+      EXPECT_EQ(tail.raw_out_loc_host[tail.layout.total_tail_tokens], 31);
+      EXPECT_EQ(tail.raw_out_loc_host.back(), 51);
+    }
+    Tensor full_topk(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {extend + decoded, 4});
+    full_shared.dsa.hierarchical_candidate_blocks =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {extend + decoded, 3});
+    std::vector<int32_t> source_topk((extend + decoded) * 4);
+    std::vector<int32_t> source_candidates((extend + decoded) * 3);
+    for (size_t i = 0; i < source_topk.size(); ++i) source_topk[i] = static_cast<int32_t>(i);
+    for (size_t i = 0; i < source_candidates.size(); ++i) source_candidates[i] = static_cast<int32_t>(1000 + i);
+    MemcpyAsync(full_topk.GetPtr<void>(), source_topk.data(), full_topk.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                compute);
+    MemcpyAsync(full_shared.dsa.hierarchical_candidate_blocks.GetPtr<void>(), source_candidates.data(),
+                source_candidates.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, compute);
+    const Status migrated = tail.GatherSourceRows(full_topk, full_shared, compute);
+    StreamSynchronize(compute);
+    ASSERT_TRUE(migrated.OK()) << migrated.ToString();
+    EXPECT_TRUE(tail.source_rows_ready);
+    std::vector<int32_t> result_topk(tail.mixed_layout.token_indices.size() * 4);
+    std::vector<int32_t> result_candidates(tail.mixed_layout.token_indices.size() * 3);
+    MemcpyAsync(result_topk.data(), tail.topk_indices.GetPtr<void>(), result_topk.size() * sizeof(int32_t),
+                MEMCPY_DEVICE_TO_HOST, compute);
+    MemcpyAsync(result_candidates.data(), tail.shared->dsa.hierarchical_candidate_blocks.GetPtr<void>(),
+                result_candidates.size() * sizeof(int32_t), MEMCPY_DEVICE_TO_HOST, compute);
+    StreamSynchronize(compute);
+    for (size_t row = 0; row < tail.mixed_layout.token_indices.size(); ++row) {
+      for (size_t column = 0; column < 4; ++column) {
+        EXPECT_EQ(result_topk[row * 4 + column], source_topk[tail.mixed_layout.token_indices[row] * 4 + column]);
+      }
+      for (size_t column = 0; column < 3; ++column) {
+        EXPECT_EQ(result_candidates[row * 3 + column],
+                  source_candidates[tail.mixed_layout.token_indices[row] * 3 + column]);
+      }
+    }
+    EXPECT_EQ(full.c1_indexer.total_dp_input_ids_len, extend);
+  }
+  tail.Reset();
+  EXPECT_FALSE(tail.prepared);
+  EXPECT_FALSE(tail.source_rows_ready);
+  Tensor stale_topk(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {1, 4});
+  EXPECT_FALSE(tail.GatherSourceRows(stale_topk, full_shared, compute).OK());
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, RestoreRowsPreservesOwningBufferAndPackedOutputPositions) {
+  DeepSeekV41TailAttentionMetadata tail;
+  tail.layout.token_indices = {2, 3, 7, 8, 9};
+  tail.layout.tail_lens = {2, 3};
+  tail.layout.total_tail_tokens = 5;
+  tail.mixed_layout.full_flash_tokens = 10;
+  tail.mixed_layout.decode_tokens = 2;
+  Tensor rows(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {12, 2});
+  Tensor workspace(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {7 * 2 * sizeof(float)});
+  Tensor full = rows;
+  void* original = rows.GetPtr<void>();
+  Stream compute;
+  struct StreamGuard {
+    Stream& stream;
+    ~StreamGuard() {
+      StreamSynchronize(stream);
+      stream.Destroy();
+    }
+  } stream_guard{compute};
+  for (int step = 0; step < 2; ++step) {
+    rows.shape = {7, 2};
+    std::vector<float> compact(14);
+    for (size_t i = 0; i < compact.size(); ++i) compact[i] = static_cast<float>(step * 100 + i + 1);
+    MemcpyAsync(rows.GetPtr<void>(), compact.data(), compact.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE, compute);
+    tail.RestoreRows(rows, full, workspace, compute);
+    std::vector<float> restored(24);
+    MemcpyAsync(restored.data(), rows.GetPtr<void>(), restored.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST, compute);
+    StreamSynchronize(compute);
+    EXPECT_EQ(rows.GetPtr<void>(), original);
+    EXPECT_EQ(rows.shape, (std::vector<size_t>{12, 2}));
+    std::vector<float> expected(24, 0);
+    std::copy(compact.begin() + 10, compact.end(), expected.begin() + 20);
+    for (size_t t = 0; t < tail.layout.token_indices.size(); ++t) {
+      for (size_t column = 0; column < 2; ++column) {
+        expected[tail.layout.token_indices[t] * 2 + column] = compact[t * 2 + column];
+      }
+    }
+    EXPECT_EQ(restored, expected);
+  }
+}
+#endif
 
 // No requests is a no-op, not a failure: a step can legitimately have no prefill batch.
 TEST_F(DeepSeekV41LateLayerTailTest, EmptyBatchProducesEmptyLayout) {

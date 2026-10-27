@@ -5,8 +5,14 @@
 
 #include "models/base/attention_meta/flash_attention_meta_builder.h"
 #include "models/base/attention_meta/paged_attention_meta_builder.h"
+#include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
 
 namespace ksana_llm {
+
+// Select Q rows and nonempty chunks without rebasing any compressed KV range or candidate block id.
+Status BuildV41TailIndexerHost(const IndexerAttentionMeta& full_meta, const IndexerSharedAttentionMeta& full_shared,
+                              const LateLayerTailLayout& layout, IndexerAttentionMeta& tail_meta,
+                              IndexerSharedAttentionMeta& tail_shared);
 
 // Flash (prefill) attention input builder for DeepSeekV4.1.
 // Adds MLA / DSA / indexer / MQA-specific steps on top of the standard flash builder.

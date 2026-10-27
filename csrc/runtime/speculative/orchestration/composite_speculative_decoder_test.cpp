@@ -270,6 +270,65 @@ TEST_F(CompositeSpeculativeDecoderTest, AreAllCompatible_IncompatiblePair) {
   EXPECT_FALSE(composite_->AreAllCompatible());
 }
 
+TEST_F(CompositeSpeculativeDecoderTest, FrozenMiddleChunkIsFilteredAfterLiveRequestAdvances) {
+  auto decoder = std::make_unique<MockSpeculativeDecoder>("Mock");
+  auto* mock = decoder.get();
+  composite_->Register(std::move(decoder));
+  auto middle = std::make_shared<ExecutorInferRequest>();
+  middle->req_id = 41;
+  middle->infer_stage = InferStage::kDecode;
+  middle->is_last_prefill_step = true;
+  middle->generated_tokens = {77};
+  middle->spec_state.draft_tokens.mtp = {78};
+  auto decode = std::make_shared<ExecutorInferRequest>();
+  decode->req_id = 42;
+  decode->infer_stage = InferStage::kDecode;
+  decode->sampling_result_tokens = {79};
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs{middle, decode};
+  auto schedule = std::make_shared<ScheduleOutput>();
+  schedule->executor_running_reqs = reqs;
+  const std::vector<int64_t> frozen_middle{41};
+  composite_->HandlePostprocess(reqs, nullptr, schedule, nullptr, &frozen_middle);
+  EXPECT_EQ(mock->verify_called_count(), 1);
+  EXPECT_EQ(mock->verify_req_id(), 42);
+  EXPECT_TRUE(mock->execute_forward_called());
+  EXPECT_TRUE(middle->generated_tokens.empty());
+  EXPECT_EQ(middle->spec_state.draft_tokens.size(), 0u);
+  EXPECT_EQ(schedule->executor_running_reqs.size(), 2u);
+  EXPECT_EQ(reqs.size(), 2u);
+}
+
+TEST_F(CompositeSpeculativeDecoderTest, FrozenAllMiddleBatchStillCompletesSpeculativeHooks) {
+  auto decoder = std::make_unique<MockSpeculativeDecoder>("Mock");
+  auto* mock = decoder.get();
+  composite_->Register(std::move(decoder));
+  auto req = std::make_shared<ExecutorInferRequest>();
+  req->req_id = 43;
+  req->infer_stage = InferStage::kDecode;
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs{req};
+  auto schedule = std::make_shared<ScheduleOutput>();
+  schedule->executor_running_reqs = reqs;
+  const std::vector<int64_t> frozen_middle{43};
+  composite_->HandlePostprocess(reqs, nullptr, schedule, nullptr, &frozen_middle);
+  EXPECT_EQ(mock->verify_called_count(), 0);
+  EXPECT_TRUE(mock->execute_forward_called());
+  EXPECT_TRUE(mock->after_forward_called());
+  EXPECT_EQ(reqs.size(), 1u);
+}
+
+TEST_F(CompositeSpeculativeDecoderTest, FrozenFinalOutputIsNotDroppedByLiveMiddleFlag) {
+  auto req = std::make_shared<ExecutorInferRequest>();
+  req->req_id = 44;
+  req->infer_stage = InferStage::kContext;
+  req->is_last_prefill_step = false;
+  req->sampling_result_tokens = {80};
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs{req};
+  const std::vector<int64_t> frozen_middle;
+  composite_->HandlePostprocess(reqs, nullptr, nullptr, nullptr, &frozen_middle);
+  ASSERT_EQ(req->generated_tokens.size(), 1u);
+  EXPECT_EQ(req->generated_tokens[0], 80);
+}
+
 // Test: Stale draft tokens are cleared by HandlePostprocess before verification.
 TEST_F(CompositeSpeculativeDecoderTest, HandlePostprocess_ClearsStaleDraftTokens) {
   // Register a mock decoder so HandlePostprocess doesn't return early.

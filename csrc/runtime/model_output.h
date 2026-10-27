@@ -45,6 +45,8 @@ class NewModelOutput {
   // build-ahead 下本步 Sampling 可能晚于下一步 Preprocess，若直接读 req 字段会错位。
   // Forward 时从 model_input->reqs 固化到此，Sampling 只读此快照。
   std::vector<size_t> frozen_logits_offsets;
+  // Stage classification belongs to this forward, not the next update of the live request.
+  std::vector<int64_t> frozen_middle_prefill_req_ids;
 
   // build-ahead 下 Preprocess(N+1) 会覆写共享 ExecutorInferRequest；Sampling(N)
   // 必须读取本步 ForwardRequest 快照。Forward 完成后直接从 NewModelInput 移入。

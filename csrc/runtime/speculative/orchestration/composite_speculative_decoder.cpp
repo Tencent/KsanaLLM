@@ -4,9 +4,11 @@
 #include "runtime/speculative/orchestration/composite_speculative_decoder.h"
 
 #include <string>
+#include <unordered_set>
 
 #include "runtime/executor_infer_request.h"
 #include "runtime/generation_controller.h"
+#include "runtime/schedule_output.h"
 #include "runtime/speculative/common/draft_generator_interface.h"
 #include "utils/logger.h"
 
@@ -68,10 +70,32 @@ void CompositeSpeculativeDecoder::Shutdown() {
   }
 }
 
-void CompositeSpeculativeDecoder::HandlePostprocess(std::vector<std::shared_ptr<ExecutorInferRequest>>& running_reqs,
+void CompositeSpeculativeDecoder::HandlePostprocess(std::vector<std::shared_ptr<ExecutorInferRequest>>& all_reqs,
                                                     HiddenUnitDeviceBuffer* hidden_unit,
                                                     std::shared_ptr<ScheduleOutput> schedule_output,
-                                                    GenerationController* generation_controller) {
+                                                    GenerationController* generation_controller,
+                                                    const std::vector<int64_t>* frozen_middle_prefill_req_ids) {
+  std::unordered_set<int64_t> middle_ids;
+  if (frozen_middle_prefill_req_ids) {
+    middle_ids.insert(frozen_middle_prefill_req_ids->begin(), frozen_middle_prefill_req_ids->end());
+  }
+  std::vector<std::shared_ptr<ExecutorInferRequest>> running_reqs;
+  for (const auto& req : all_reqs) {
+    const bool is_middle = frozen_middle_prefill_req_ids
+                               ? middle_ids.count(req->req_id) != 0
+                               : !req->is_last_prefill_step && req->infer_stage == InferStage::kContext;
+    if (is_middle) {
+      req->generated_tokens.clear();
+      req->spec_state.accepted_tokens.clear();
+      req->spec_state.draft_tokens.clear();
+      continue;
+    }
+    running_reqs.push_back(req);
+  }
+  if (schedule_output && running_reqs.size() != all_reqs.size()) {
+    schedule_output = std::make_shared<ScheduleOutput>(*schedule_output);
+    schedule_output->executor_running_reqs = running_reqs;
+  }
   // Step 1: UpdateGenerationState clears stale structured generator state.
   if (generation_controller) {
     generation_controller->UpdateGenerationState(running_reqs);

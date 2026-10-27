@@ -176,21 +176,21 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
   // Calculate token counts
   const auto& model_input = forwarding_context.GetModelInput();
   auto* flash_indexer = v41_compress_ratio_ == 2
-                            ? &static_cast<DeepSeekV41FlashAttentionMeta&>(*model_input->flash_meta).c2_indexer
-                            : model_input->flash_meta->GetIndexer();
+                            ? &static_cast<DeepSeekV41FlashAttentionMeta&>(model_input->GetFlashMeta()).c2_indexer
+                            : model_input->GetFlashMeta().GetIndexer();
   auto* shared_indexer =
       v41_compress_ratio_ == 2
-          ? &static_cast<DeepSeekV41SharedAttentionMeta&>(*model_input->shared_attention_meta).c2_indexer
-          : model_input->shared_attention_meta->GetIndexer();
+          ? &static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta()).c2_indexer
+          : model_input->GetSharedAttentionMeta().GetIndexer();
   const size_t dp_context_tokens = model_input->dp_context_tokens;
   const size_t dp_decode_tokens = model_input->dp_decode_tokens;
 
   if (compressor_layer_) {
-    auto& dsv41_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(*model_input->shared_attention_meta);
+    auto& dsv41_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta());
     CompressorV41SharedAttentionMeta& v41_shared = dsv41_shared.compressor_v41;
     STATUS_CHECK_RETURN(compressor_layer_->ForwardIndexerStore(
         &k_indexer_tensors[0], &k_norm_weight_, k_norm_eps_, &v41_shared.positions_tensor,
-        &model_input->shared_attention_meta->GetDSA()->layer_indexer_kv_cache_ptr,
+        &model_input->GetSharedAttentionMeta().GetDSA()->layer_indexer_kv_cache_ptr,
         v41_compress_ratio_ == 2 ? &v41_shared.c2_out_loc_tensor : &v41_shared.c1_out_loc_tensor));
   }
 
@@ -256,7 +256,7 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
     Tensor context_weights = (context_use_dsa ? weights_tensors[0].GetView({dp_context_tokens, n_heads_}) : Tensor{});
 
     std::vector<Tensor> context_output_tensors = {topk_indices.GetView({dp_context_tokens, topk_indices.shape[1]})};
-    auto& flash_dsa = *model_input->flash_meta->GetDSA();
+    auto& flash_dsa = *model_input->GetFlashMeta().GetDSA();
     auto* typed = static_cast<FlashSparseMlaIndexerLayer*>(flash_sparse_mla_indexer_layer_.get());
     FlashSparseMlaIndexerLayer::FlashSparseMlaIndexerParams fparams;
     fparams.q = &context_q_indexer;
@@ -266,15 +266,15 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
     fparams.k_norm_eps = k_norm_eps_;
     fparams.weights = &context_weights;
     fparams.quant_workspace = &quant_workspace;
-    fparams.rotary_embedding_pos = &model_input->flash_meta->rotary_embedding_pos;
+    fparams.rotary_embedding_pos = &model_input->GetFlashMeta().rotary_embedding_pos;
     fparams.store_out_loc = &flash_dsa.store_out_loc;
     fparams.seq_len_offset = &flash_indexer->compressed_seq_len_offset_tensor;
-    fparams.block_table = &model_input->flash_meta->block_table;
+    fparams.block_table = &model_input->GetFlashMeta().block_table;
     fparams.cu_seq_len_end = &flash_indexer->cu_seq_len_end_tensor;
     fparams.cu_seq_len_k_start = &flash_indexer->cu_seq_len_k_start_tensor;
     fparams.cu_seq_len_k_end = &flash_indexer->cu_seq_len_k_end_tensor;
     fparams.batch_indices = &flash_indexer->batch_indices_tensor;
-    fparams.layer_kv_cache_ptr = &model_input->shared_attention_meta->GetDSA()->layer_indexer_kv_cache_ptr;
+    fparams.layer_kv_cache_ptr = &model_input->GetSharedAttentionMeta().GetDSA()->layer_indexer_kv_cache_ptr;
     fparams.chunk_token_starts_host = &shared_indexer->chunk_token_starts_host;
     fparams.chunk_kv_token_ranges_host = &shared_indexer->chunk_kv_token_ranges_host;
     fparams.chunk_max_compressed_kv_lens_host = &shared_indexer->chunk_max_compressed_kv_lens_host;
@@ -287,8 +287,8 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       fparams.gate_score = &gate_score;
       fparams.index_kpool_compress_ape = &index_kpool_compress_ape_;
 
-      auto* shared_kpool = model_input->shared_attention_meta->GetKpool();
-      auto* flash_kpool = model_input->flash_meta->GetKpool();
+      auto* shared_kpool = model_input->GetSharedAttentionMeta().GetKpool();
+      auto* flash_kpool = model_input->GetFlashMeta().GetKpool();
       KLLM_CHECK_WITH_INFO(shared_kpool != nullptr && flash_kpool != nullptr,
                            "KPOOL flash requires model-specific shared and flash metadata");
       fparams.layer_kpool_state_ptr = &shared_kpool->layer_kpool_state_ptr_tensor;
@@ -311,7 +311,7 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
     }
     // DSV-4.1-Flash hierarchical branch
     if (hierarchical_mode_ != 0) {
-      auto* dsa_shared = model_input->shared_attention_meta->GetDSA();
+      auto* dsa_shared = model_input->GetSharedAttentionMeta().GetDSA();
       fparams.hierarchical_candidate_blocks = &dsa_shared->hierarchical_candidate_blocks;
       fparams.cu_seq_len_blocks = &flash_indexer->cu_seq_len_blocks_tensor;
     }
@@ -321,10 +321,11 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
   if (dp_decode_tokens > 0) {
     // Paged attention for decode tokens (after dp_context_tokens)
     size_t skip_tokens = dp_context_tokens;
-    for (size_t i = 0; i < model_input->page_metas.size(); i++) {
-      auto* page_indexer = v41_compress_ratio_ == 2
-                               ? &static_cast<DeepSeekV41PagedAttentionMeta&>(*model_input->page_metas[i]).c2_indexer
-                               : model_input->page_metas[i]->GetIndexer();
+    for (size_t i = 0; i < model_input->GetPagedMetas().size(); i++) {
+      auto* page_indexer =
+          v41_compress_ratio_ == 2
+              ? &static_cast<DeepSeekV41PagedAttentionMeta&>(*model_input->GetPagedMetas()[i]).c2_indexer
+              : model_input->GetPagedMetas()[i]->GetIndexer();
       const size_t current_tokens = page_indexer->total_dp_input_ids_len;
 
       Tensor current_q_indexer =
@@ -338,7 +339,7 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       std::vector<Tensor> current_output_tensors = {
           topk_indices.GetView({current_tokens, topk_indices.shape[1]}, skip_tokens * topk_indices.shape[1])};
 
-      auto& page_dsa = *model_input->page_metas[i]->GetDSA();
+      auto& page_dsa = *model_input->GetPagedMetas()[i]->GetDSA();
       auto* typed = static_cast<PagedSparseMlaIndexerLayer*>(paged_sparse_mla_indexer_layer_.get());
       PagedSparseMlaIndexerLayer::PagedSparseMlaIndexerParams pparams;
       pparams.q = &current_q_indexer;
@@ -348,12 +349,12 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       pparams.k_norm_eps = k_norm_eps_;
       pparams.weights = &current_weights;
       pparams.quant_workspace = &quant_workspace;
-      pparams.rotary_embedding_pos = &model_input->page_metas[i]->rotary_embedding_pos;
+      pparams.rotary_embedding_pos = &model_input->GetPagedMetas()[i]->rotary_embedding_pos;
       pparams.store_out_loc = &page_dsa.store_out_loc;
-      pparams.block_table = &model_input->page_metas[i]->block_table;
+      pparams.block_table = &model_input->GetPagedMetas()[i]->block_table;
       pparams.expanded_block_table = &page_dsa.expanded_block_table;
       pparams.cu_seq_len_end = &page_indexer->cu_seq_len_end_tensor;
-      pparams.layer_kv_cache_ptr = &model_input->shared_attention_meta->GetDSA()->layer_indexer_kv_cache_ptr;
+      pparams.layer_kv_cache_ptr = &model_input->GetSharedAttentionMeta().GetDSA()->layer_indexer_kv_cache_ptr;
       pparams.schedule_meta = &page_dsa.paged_schedule_meta;
       pparams.max_compressed_seq_len = static_cast<int64_t>(page_indexer->max_compressed_seq_len);
       pparams.sched_meta_initialized =
@@ -365,8 +366,8 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
         pparams.gate_score = &current_gate_score;
         pparams.index_kpool_compress_ape = &index_kpool_compress_ape_;
 
-        auto* shared_kpool = model_input->shared_attention_meta->GetKpool();
-        auto* paged_kpool = model_input->page_metas[i]->GetKpool();
+        auto* shared_kpool = model_input->GetSharedAttentionMeta().GetKpool();
+        auto* paged_kpool = model_input->GetPagedMetas()[i]->GetKpool();
         KLLM_CHECK_WITH_INFO(shared_kpool != nullptr && paged_kpool != nullptr,
                              "KPOOL paged requires model-specific shared and paged metadata");
         pparams.layer_kpool_state_ptr = &shared_kpool->layer_kpool_state_ptr_tensor;
@@ -375,11 +376,11 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
         pparams.kpool_seq_lens_host =
             paged_kpool->kpool_seq_lens_host.empty() ? nullptr : paged_kpool->kpool_seq_lens_host.data();
         pparams.kpool_seq_lens_host_count = paged_kpool->kpool_seq_lens_host.size();
-        pparams.block_table_host = model_input->page_metas[i]->block_table_host.empty()
+        pparams.block_table_host = model_input->GetPagedMetas()[i]->block_table_host.empty()
                                        ? nullptr
-                                       : model_input->page_metas[i]->block_table_host.data();
-        pparams.block_table_host_count = model_input->page_metas[i]->block_table_host.size();
-        if (model_input->page_metas[i]->q_seq_len == 1) {
+                                       : model_input->GetPagedMetas()[i]->block_table_host.data();
+        pparams.block_table_host_count = model_input->GetPagedMetas()[i]->block_table_host.size();
+        if (model_input->GetPagedMetas()[i]->q_seq_len == 1) {
           pparams.kpool_state_indices_host = paged_kpool->kpool_state_indices_host.empty()
                                                  ? nullptr
                                                  : paged_kpool->kpool_state_indices_host.data();
@@ -398,7 +399,7 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       // DSV-4.1-Flash hierarchical branch
       Tensor current_candidate_blocks;
       if (hierarchical_mode_ != 0) {
-        auto* dsa_shared = model_input->shared_attention_meta->GetDSA();
+        auto* dsa_shared = model_input->GetSharedAttentionMeta().GetDSA();
         auto& candidate_blocks = dsa_shared->hierarchical_candidate_blocks;
         current_candidate_blocks = candidate_blocks.GetView({current_tokens, candidate_blocks.shape[1]},
                                                             skip_tokens * candidate_blocks.shape[1]);

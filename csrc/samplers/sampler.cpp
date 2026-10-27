@@ -421,6 +421,7 @@ void Sampler::CopyProbsOutputToRequests(std::vector<SamplingRequest>& sampling_r
   size_t host_probability_offset = 0;
   for (size_t i = 0; i < sampling_reqs.size(); i++) {
     auto& req = sampling_reqs[i];
+    if (req.sampling_token_num == 0) continue;
 
     // ---- 采样结果 token（lifecycle / finish 用；打分请求客户端只读 logits，token 值不参与对比）----
     bool gathered = false;
@@ -492,6 +493,7 @@ Status Sampler::SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_r
     return Status();
   }
   for (auto& sampling_req : sampling_reqs) {
+    if (sampling_req.sampling_token_num == 0) continue;
     if (sampling_req.enable_mtp_sampler) {
       // Do not calculate output token logprobs when sample req is mtp req.
       continue;
@@ -726,6 +728,7 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
       pruned_draft_vocab ? batch_schedule_config_.max_draft_vocab_size : batch_schedule_config_.max_vocab_size;
 
   for (auto& sampling_req : sampling_reqs) {
+    if (sampling_req.sampling_token_num == 0) continue;
     SamplingConfig* const sampling_config = sampling_req.sampling_config;
     STATUS_CHECK_RETURN(sampling_config->VerifyArgs());
     sampling_device_parameter.logits_softmax |= sampling_req.logits_custom_length > 0;
@@ -932,6 +935,16 @@ void Sampler::WriteRing(size_t slot, const std::vector<int64_t>& cur_req_ids_hos
 Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
                                std::vector<std::vector<float>>& probs_output, size_t slot, RunMode run_mode) {
   PROFILE_EVENT_SCOPE(launch_sampling, "Exec.Sampler.LaunchSampling", rank_);
+  if (std::all_of(sampling_reqs.begin(), sampling_reqs.end(),
+                  [](const SamplingRequest& req) { return req.sampling_token_num == 0; })) {
+    probs_output.assign(sampling_reqs.size(), {});
+    req_id_to_index_.clear();
+    EventRecord(sampling_tokens_ready_event_, stream);
+    Stream& d2h = context_->device->GetD2HStream();
+    StreamWaitEvent(d2h, sampling_tokens_ready_event_);
+    EventRecord(sampling_d2h_done_event_, d2h);
+    return Status();
+  }
   float* device_logits = nullptr;
   SamplingDeviceParameter sampling_device_parameter;
   auto& compute_stream = context_->device->GetPrimaryComputeStream();

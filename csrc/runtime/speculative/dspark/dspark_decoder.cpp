@@ -82,8 +82,7 @@ Status DSparkDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferRe
 
   // Single DSpark forward with non-causal attention.
   std::shared_ptr<NewModelInput> model_input = std::make_shared<NewModelInput>();
-  model_builder->BuildModelInput(schedule_output, model_input);
-  model_input->run_mode = RunMode::kDSpark;
+  STATUS_CHECK_RETURN(model_builder->BuildModelInput(schedule_output, model_input, RunMode::kDSpark));
 
   std::shared_ptr<NewModelOutput> model_output = std::make_shared<NewModelOutput>();
   model_executor->Forward(model_input, hidden_unit, model_output);

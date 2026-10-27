@@ -318,8 +318,8 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
   // DeepSeek-V4.1 only: decoder SWA bounded replay. Registered as a yaml field
   // (not an environment variable) so the optimization stays discoverable and can be
   // turned off per deployment.
-  runtime_config_.enable_decoder_swa_bounded_replay =
-      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_decoder_swa_bounded_replay", false);
+  runtime_config_.enable_decoder_swa_bounded_replay = yaml_reader.GetScalar<bool>(
+      yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_decoder_swa_bounded_replay", false);
   if (runtime_config_.enable_decoder_swa_bounded_replay) {
     // The late-layer tail consumes the compressed KV / index state produced by the
     // KV source layers, which only DeepSeek-V4.1 has.
@@ -334,16 +334,9 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
     KLLM_CHECK_WITH_INFO(runtime_config_.parallel_basic_config.attn_data_parallel_size <= 1,
                          fmt::format("enable_decoder_swa_bounded_replay does not support attn_data_para_size {} > 1",
                                      runtime_config_.parallel_basic_config.attn_data_parallel_size));
-    // The feature is deliberately RESERVED but not implemented yet. Restricting the late
-    // layers' prefill to a per-request sliding-window tail has to narrow the whole prepare
-    // chain (rotary / MLA / DSA / MQA / C4 indexer), which depends on DeepSeek-V4.1's MQA
-    // path landing first. Until then the metadata built for the late layers is exactly
-    // DeepSeek-V4's, so accepting the flag would silently leave the optimization off.
-    // Fail loudly rather than let a deployment believe it is on.
-    KLLM_CHECK_WITH_INFO(false,
-                         "enable_decoder_swa_bounded_replay is reserved but not implemented yet; "
-                         "leave it false. Interfaces: "
-                         "csrc/models/deepseek_v41/attention_meta/deepseek_v41_late_layer_tail.h");
+#ifndef ENABLE_CUDA
+    KLLM_CHECK_WITH_INFO(false, "enable_decoder_swa_bounded_replay requires CUDA");
+#endif
   }
 
   if (runtime_config_.parallel_basic_config.tensor_parallel_size == 0) {
@@ -1073,8 +1066,7 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
     // exempt. Keyed on the resolved use_hpc_attention (set in UpdateModelConfig) so both an
     // explicit `hpc` and auto->hpc are covered; ResolveUseHpcAttention has already held both paths
     // to the block_token_num (32 or 64) its paged kernels are built for.
-    const bool hpc_fp8_e4m3 =
-        runtime_config_.attn_backend_config.use_hpc_attention && kv_cache_dtype_str == "fp8_e4m3";
+    const bool hpc_fp8_e4m3 = runtime_config_.attn_backend_config.use_hpc_attention && kv_cache_dtype_str == "fp8_e4m3";
     if (model_config.mla == nullptr && runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv &&
         IsPrefixCachingEnabled() && !hpc_fp8_e4m3) {
       kv_cache_dtype_str = "auto";
@@ -1410,8 +1402,7 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
     KLLM_THROW(fmt::format(
         "Multi-node expert parallelism (expert_world_size={}) requires expert_para_size ({}) "
         "to equal tensor_para_size ({}); local reduce for expert tensor parallelism is not supported yet.",
-        parallel_config.expert_world_size, parallel_config.expert_parallel_size,
-        parallel_config.tensor_parallel_size));
+        parallel_config.expert_world_size, parallel_config.expert_parallel_size, parallel_config.tensor_parallel_size));
   }
 
   // Model parsing only discovers an EAGLE3 checkpoint. Resolve its target-dependent geometry after the
@@ -1647,6 +1638,22 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
     cache_manager_config_.sliding_window_size = 1;
   }
   FinalizeSwaEncoderReplayConfig(model_config);
+  cache_manager_config_.enable_request_private_swa = runtime_config_.enable_decoder_swa_bounded_replay;
+  if (runtime_config_.enable_decoder_swa_bounded_replay) {
+    KLLM_CHECK_WITH_INFO(!runtime_config_.enable_non_contiguous_swa_mode,
+                         "decoder SWA bounded replay requires contiguous SWA blocks");
+    KLLM_CHECK_WITH_INFO(!runtime_config_.separate_prefill_decode,
+                         "decoder SWA bounded replay does not support PD disaggregation yet");
+    KLLM_CHECK_WITH_INFO(!runtime_config_.enable_flexible_caching,
+                         "decoder SWA bounded replay does not support flexible cache copies yet");
+    KLLM_CHECK_WITH_INFO(cache_manager_config_.enable_prefix_caching,
+                         "decoder SWA bounded replay requires enable_auto_prefix_cache so request-private SWA "
+                         "bindings are managed by PrefixCacheManager");
+    // Approximate late-layer SWA must not be persisted as an exact shared prefix.
+    KLLM_CHECK_WITH_INFO(cache_manager_config_.enable_swa_encoder_replay,
+                         "decoder SWA bounded replay requires enable_swa_encoder_replay to rebuild private SWA "
+                         "and preserve shared FA cache");
+  }
 
   return Status();
 }

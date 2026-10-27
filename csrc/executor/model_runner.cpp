@@ -492,7 +492,7 @@ Status ModelRunner::HandlePostprocess() {
       }
       composite_decoder_->HandlePostprocess(model_output->schedule_output->executor_running_reqs,
                                             model_output->hidden_unit, model_output->schedule_output,
-                                            generation_controller.get());
+                                            generation_controller.get(), &model_output->frozen_middle_prefill_req_ids);
     }
 
     std::unordered_map<int64_t, GenerationResult> generation_results;

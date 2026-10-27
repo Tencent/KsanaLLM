@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -68,7 +69,8 @@ class CompositeSpeculativeDecoder {
   // - generation_controller: for UpdateGenerationState delegation (nullable)
   void HandlePostprocess(std::vector<std::shared_ptr<ExecutorInferRequest>>& running_reqs,
                          HiddenUnitDeviceBuffer* hidden_unit, std::shared_ptr<ScheduleOutput> schedule_output,
-                         GenerationController* generation_controller);
+                         GenerationController* generation_controller,
+                         const std::vector<int64_t>* frozen_middle_prefill_req_ids = nullptr);
 
   // Dependency injection for GenerationController delegation.
   void SetGenerationController(GenerationController* gc) { generation_controller_ = gc; }

@@ -50,6 +50,14 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
   // Propagate run_mode so ModelSampler::Sampling can tell apart main-forward sampling from
   // MTP/DSpark/speculative-forward sampling per call, instead of relying on a persisted request field.
   model_output->run_mode = model_input->run_mode;
+  model_output->frozen_middle_prefill_req_ids.clear();
+  if (model_input->run_mode == RunMode::kMain) {
+    for (const auto& req : model_input->reqs) {
+      if (req.infer_stage == InferStage::kContext && !req.is_last_prefill_step) {
+        model_output->frozen_middle_prefill_req_ids.push_back(req.req_id);
+      }
+    }
+  }
   // 慢路径只需保留 logits_offset；build-ahead 在 Forward 后转移完整请求快照。
   if (!FastPathController::GetInstance().IsEnabledAtStartup()) {
     model_output->frozen_logits_offsets.clear();

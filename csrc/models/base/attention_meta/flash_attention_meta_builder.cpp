@@ -115,10 +115,11 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
   size_t rotary_host_idx = 0;
   for (const auto& req : meta.dp_reqs) {
     if (config_.enable_blocked_multi_token_forwarding_kv) {
+      const size_t extend_len = req->GetInputIdsLength();
+      KLLM_CHECK_WITH_INFO(rotary_host_idx + extend_len <= rotary_pos_host.size(), "Flash rotary row count overflow");
       std::iota(rotary_pos_host.begin() + rotary_host_idx,
-                rotary_pos_host.begin() + rotary_host_idx + req->forwarding_tokens->size() - req->prefix_cache_len,
-                req->prefix_cache_len);
-      rotary_host_idx += req->forwarding_tokens->size() - req->prefix_cache_len;
+                rotary_pos_host.begin() + rotary_host_idx + extend_len, req->GetSkipTokenNum());
+      rotary_host_idx += extend_len;
     } else {
       // mask real prefix(exclude flexible cache), now equals kv_cached_token_num
       std::fill_n(rotary_mask_host.begin() + rotary_host_idx, req->kv_cached_token_num, 0);

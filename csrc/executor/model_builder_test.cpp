@@ -27,6 +27,28 @@ std::shared_ptr<ExecutorInferRequest> MakeReq() {
 
 }  // namespace
 
+TEST(DecoderReplayReorderTest, ShortPrefillPrecedesPagedBucketsAndHasZeroLogits) {
+  ModelBuilder builder(nullptr);
+  auto prefill = MakeReq();
+  prefill->req_id = 3;
+  prefill->infer_stage = InferStage::kContext;
+  prefill->forwarding_tokens.assign(513, 0);
+  prefill->kv_cached_token_num = 512;
+  prefill->prefix_cache_len = 512;
+  prefill->sampling_token_num = 0;
+  auto decode = MakeReq();
+  decode->req_id = 2;
+  decode->infer_stage = InferStage::kDecode;
+  decode->forwarding_tokens.assign(515, 0);
+  decode->kv_cached_token_num = decode->prefix_cache_len = 514;
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs{decode, prefill};
+  builder.ReorderInferRequests(reqs, true);
+  ASSERT_EQ(reqs.front(), prefill);
+  EXPECT_EQ(prefill->own_logits_row_num, 0u);
+  EXPECT_EQ(decode->own_logits_row_num, 1u);
+  EXPECT_EQ(decode->logits_offset, 0u);
+}
+
 // ---------------------------------------------------------------------------
 // IsBatchSharedEligible
 // ---------------------------------------------------------------------------

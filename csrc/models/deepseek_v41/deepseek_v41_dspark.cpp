@@ -112,14 +112,22 @@ Status DeepSeekV41DSparkLayer::InjectKV(Tensor& kv_buffer, ForwardingContext& fo
   const size_t head_dim = kv_buffer.shape[1];
   Tensor kv_local = kv_buffer.GetView({dp_total_tokens, head_dim}, dp_token_offset * head_dim);
 
-  auto* mqa_shared = model_input->shared_attention_meta->GetMqaV41();
+  auto* mqa_shared = model_input->GetSharedAttentionMeta().GetMqaV41();
+  KLLM_CHECK_WITH_INFO(kv_buffer.shape[0] >= dp_token_offset + dp_total_tokens,
+                       "DSpark injection hidden rows do not match the current attention layout");
+  if (model_input->IsLateLayerTailActive()) {
+    KLLM_CHECK_WITH_INFO(
+        mqa_shared->raw_out_loc_tensor.shape[0] == dp_total_tokens &&
+            model_input->GetSharedAttentionMeta().GetStandard()->rotary_embedding_pos.shape[0] == dp_total_tokens,
+        "DSpark tail injection requires aligned hidden, positions and SWA write slots");
+  }
 
   // Per-layer SWA cache base ptr lives at slots [2 + local_layer_idx_]
   void* kcache_ptr = mqa_shared->layer_swa_kv_cache_ptr_tensor.GetPtr<void*>()[2 + local_layer_idx_];
   const int64_t swa_block_size = mqa_shared->layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>()[1];
   const int32_t* raw_out_loc_ptr = mqa_shared->raw_out_loc_tensor.GetPtr<int32_t>();
   const int64_t* positions_ptr =
-      model_input->shared_attention_meta->GetStandard()->rotary_embedding_pos.GetPtr<int64_t>();
+      model_input->GetSharedAttentionMeta().GetStandard()->rotary_embedding_pos.GetPtr<int64_t>();
 
   return dspark_layer_->ForwardInjectKV(kv_local.GetPtr<void>(), kv_norm_weight_.GetPtr<void>(), kcache_ptr,
                                         positions_ptr, cos_sin_cache_ptr_, raw_out_loc_ptr, layernorm_eps_,

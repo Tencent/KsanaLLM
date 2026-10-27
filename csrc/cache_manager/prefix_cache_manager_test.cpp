@@ -3304,6 +3304,63 @@ TEST_F(PrefixCacheManagerEncoderReplaySmallBlockTest, ReplayWindowSpansMultipleB
 // binding must recognise the entries it already owns and merge instead of prepending a duplicate index —
 // offsets are read back as offsets[0] + i by V41SwaPoolTokenPos, so a duplicate silently redirects a
 // whole block of tokens to the wrong SWA row.
+TEST_F(PrefixCacheManagerEncoderReplayTest, PrivateReplayBindingsRemainSeparateAfterPrefixMerge) {
+  cache_manager_->swa_cache_manager_->SetRequestPrivateMode(true);
+  const size_t before = cache_manager_->swa_cache_manager_->GetAvailableBlockCount();
+  std::vector<int> tokens;
+  faked_token_generator_->GeneratePromptTokens({{17, 600}}, tokens);
+  std::vector<int> fa_a, swa_a, fa_b, swa_b;
+  std::vector<size_t> off_a, off_b;
+  int mamba = -1;
+  for (int64_t req : {int64_t{71}, int64_t{72}}) {
+    size_t shared = 0, unique = 0, skip = 0;
+    ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req, tokens, tokens.size(), shared, unique, skip).OK());
+    auto& fa = req == 71 ? fa_a : fa_b;
+    auto& swa = req == 71 ? swa_a : swa_b;
+    auto& off = req == 71 ? off_a : off_b;
+    ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req, unique, fa, swa, off, mamba).OK());
+    bool merged = false;
+    ASSERT_TRUE(cache_manager_->UpdateRequestTokens(req, tokens, tokens.size(), fa, merged, swa, off).OK());
+  }
+  ASSERT_FALSE(swa_a.empty());
+  ASSERT_FALSE(swa_b.empty());
+  for (const auto slot : swa_a) {
+    EXPECT_EQ(std::find(swa_b.begin(), swa_b.end(), slot), swa_b.end());
+  }
+  const auto saved_b = swa_b;
+  cache_manager_->DestroyFinishedRequest(71);
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(72, 0, fa_b, swa_b, off_b, mamba).OK());
+  EXPECT_EQ(swa_b, saved_b);
+  cache_manager_->DestroyFinishedRequest(72);
+  EXPECT_EQ(cache_manager_->swa_cache_manager_->GetAvailableBlockCount(), before);
+}
+
+TEST_F(PrefixCacheManagerEncoderReplayTest, PrivateDecodeDoesNotRebindExpiredReplayBlocks) {
+  cache_manager_->swa_cache_manager_->SetRequestPrivateMode(true);
+  std::vector<int> tokens;
+  faked_token_generator_->GeneratePromptTokens({{19, 1024}}, tokens);
+  size_t shared = 0, unique = 0, skip = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(73, tokens, tokens.size(), shared, unique, skip).OK());
+  std::vector<int> fa, swa;
+  std::vector<size_t> offsets;
+  int mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(73, unique, fa, swa, offsets, mamba).OK());
+  bool merged = false;
+  ASSERT_TRUE(cache_manager_->UpdateRequestTokens(73, tokens, tokens.size(), fa, merged, swa, offsets).OK());
+  auto* request = cache_manager_->cached_requests_[73].get();
+  ASSERT_TRUE(request->replay_tail_swa_bound);
+  const auto saved_offsets = offsets;
+  const auto saved_slots = swa;
+  // A completed FA block boundary can lag the real sliding window during decode.
+  request->shared_block_num = 1;
+  const size_t available = cache_manager_->swa_cache_manager_->GetAvailableBlockCount();
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(73, 0, fa, swa, offsets, mamba).OK());
+  EXPECT_EQ(offsets, saved_offsets);
+  EXPECT_EQ(swa, saved_slots);
+  EXPECT_EQ(cache_manager_->swa_cache_manager_->GetAvailableBlockCount(), available);
+  cache_manager_->DestroyFinishedRequest(73);
+}
+
 TEST_F(PrefixCacheManagerEncoderReplayTest, ReplayWindowMergeKeepsAscendingOffsets) {
   const size_t available_before = cache_manager_->swa_cache_manager_->GetAvailableBlockCount();
 

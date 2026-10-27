@@ -79,6 +79,7 @@ Status ModelSampler::GenerateAndApplyBitmask(std::vector<std::shared_ptr<Executo
 
   for (size_t i = 0; i < reqs.size(); ++i) {
     auto& req = reqs[i];
+    if (sampling_reqs[i].sampling_token_num == 0) continue;
     if (req->structured_generator) {
       // Skip if generator is already terminated
       if (req->structured_generator->IsTerminated()) {

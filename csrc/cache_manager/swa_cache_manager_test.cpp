@@ -74,6 +74,47 @@ TEST_F(SWACacheManagerTest, AllocateSWABlock_Basic) {
   EXPECT_EQ(FreeBlocks(), 3u);
 }
 
+TEST_F(SWACacheManagerTest, ReplayPrivateSlotsAreIsolatedAndSurviveFaMerge) {
+  SetUp(4);
+  manager_->SetRequestPrivateMode(true);
+  const int a = manager_->AllocateSWABlock(1001, 7, 0);
+  const int b = manager_->AllocateSWABlock(1002, 7, 0);
+  ASSERT_GE(a, 0);
+  ASSERT_GE(b, 0);
+  EXPECT_NE(a, b);
+  EXPECT_EQ(manager_->AllocateSWABlock(1001, 7, 0), a);
+  EXPECT_EQ(FreeBlocks(), 2u);
+  EXPECT_EQ(manager_->GetSWAMemoryBlockId(7), -1);
+  manager_->SetSWABlockContentFixed(7);
+  EXPECT_FALSE(manager_->IsSWABlockValid(7));
+  EXPECT_TRUE(manager_->Transfer(1001, 7, 9, 0));
+  EXPECT_EQ(manager_->GetSWAMemoryBlockId(1001, 9), a);
+  EXPECT_EQ(manager_->GetSWAMemoryBlockId(1002, 7), b);
+  manager_->SetReclaimable(1001, 9);
+  EXPECT_EQ(FreeBlocks(), 3u);
+  EXPECT_EQ(manager_->GetSWAMemoryBlockId(1002, 7), b);
+  manager_->FreeRequestBlocks(1002);
+  EXPECT_EQ(FreeBlocks(), 4u);
+}
+
+TEST_F(SWACacheManagerTest, ReplayPrivateAllocationFailureLeavesExistingRequestIntact) {
+  SetUp(2);
+  manager_->SetRequestPrivateMode(true);
+  const int a = manager_->AllocateSWABlock(1, 7, 0);
+  ASSERT_GE(a, 0);
+  // A reclaimable shared block must not be evicted to satisfy request-private replay.
+  std::vector<int> occupied;
+  ASSERT_TRUE(allocator_group_->GetDeviceBlockAllocator(0)->AllocateBlocks(1, occupied).OK());
+  ASSERT_EQ(occupied.size(), 1u);
+  const int shared = occupied.front();
+  EXPECT_EQ(manager_->AllocateSWABlock(2, 7, 0), -1);
+  EXPECT_EQ(manager_->GetSWAMemoryBlockId(1, 7), a);
+  EXPECT_EQ(manager_->GetSWAMemoryBlockId(2, 7), -1);
+  allocator_group_->GetDeviceBlockAllocator(0)->FreeBlocks({shared});
+  EXPECT_EQ(manager_->FreeAllBlocks(), 1u);
+  EXPECT_EQ(FreeBlocks(), 2u);
+}
+
 // Newly allocated block is NOT content-fixed.
 TEST_F(SWACacheManagerTest, AllocateSWABlock_NotContentFixedAfterAlloc) {
   SetUp(/*swa_block_num=*/4);
