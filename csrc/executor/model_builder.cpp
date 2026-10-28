@@ -61,22 +61,22 @@ void ModelBuilder::BuildForwardRequests(std::vector<std::shared_ptr<ExecutorInfe
 }
 
 Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_output,
-                                     std::shared_ptr<NewModelInput> model_input, RunMode run_mode) {
+                                     std::shared_ptr<NewModelInput> model_input, RunMode run_mode,
+                                     RequestOrderPolicy order_policy) {
   PROFILE_EVENT_SCOPE(build_model_input, "Exec.BuildModelInput.Total");
   model_input->schedule_output = schedule_output;
   model_input->run_mode = run_mode;
   const bool replay_prefill = decoder_replay_ && run_mode == RunMode::kMain;
+  model_input->needs_middle_prefill_snapshot = replay_prefill;
 
   {
     PROFILE_EVENT_SCOPE(reorder_infer_requests, "Exec.BuildModelInput.Reorder");
     auto& running_reqs = model_input->schedule_output->executor_running_reqs;
-    // Draft hidden is packed in the preceding main-forward row order. Sorting again by
-    // the updated token counts would pair one request's draft with another's hidden.
-    if (run_mode != RunMode::kNextN) {
+    if (order_policy == RequestOrderPolicy::kReorder) {
       ReorderInferRequests(running_reqs, replay_prefill);
     } else {
-      // ReorderInferRequests also rebuilds own_logits_row_num and logits_offset after the sort. Keep that part:
-      // sampling_token_num is already 1 for this step, so the main-forward row counts and offsets are stale.
+      // Eagle3 keeps the main-forward request order for its auxiliary hidden chain, matching
+      // the pre-replay behavior; only its per-step compact logits layout must be rebuilt.
       size_t logits_offset = 0;
       for (auto& req : running_reqs) {
         req->own_logits_row_num = ComputeExecutionSamplingTokenNum(req);

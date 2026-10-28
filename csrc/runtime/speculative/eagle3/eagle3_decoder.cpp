@@ -105,7 +105,8 @@ Status Eagle3Decoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferRe
     auto model_input = std::make_shared<NewModelInput>();
     // EAGLE3 uses the complete model pipeline (unlike MTP's DraftModelInterface path) because DeepSeekV3Model owns
     // target auxiliary capture, draft attention and the independent draft lm_head.
-    STATUS_CHECK_RETURN(model_builder->BuildModelInput(schedule_output, model_input, RunMode::kNextN));
+    STATUS_CHECK_RETURN(model_builder->BuildModelInput(schedule_output, model_input, RunMode::kNextN,
+                                                       ModelBuilder::RequestOrderPolicy::kOffsetsOnly));
 
     auto model_output = std::make_shared<NewModelOutput>();
     // Draft step 0 consumes the target's freshly captured aux hidden (fc over 3H); later steps chain from the

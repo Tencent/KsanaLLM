@@ -49,6 +49,35 @@ TEST(DecoderReplayReorderTest, ShortPrefillPrecedesPagedBucketsAndHasZeroLogits)
   EXPECT_EQ(decode->logits_offset, 0u);
 }
 
+TEST(MtpReorderTest, ReclassifiesUpdatedQueriesIntoContiguousAttentionLayouts) {
+  ModelBuilder builder(nullptr);
+  auto q2_a = MakeReq();
+  q2_a->req_id = 1;
+  q2_a->forwarding_tokens.assign(102, 0);
+  q2_a->kv_cached_token_num = q2_a->prefix_cache_len = 100;
+  auto q2_b = MakeReq();
+  q2_b->req_id = 2;
+  q2_b->forwarding_tokens.assign(202, 0);
+  q2_b->kv_cached_token_num = q2_b->prefix_cache_len = 200;
+  auto q1 = MakeReq();
+  q1->req_id = 3;
+  q1->forwarding_tokens.assign(301, 0);
+  q1->kv_cached_token_num = q1->prefix_cache_len = 300;
+  auto q3 = MakeReq();
+  q3->req_id = 4;
+  q3->forwarding_tokens.assign(403, 0);
+  q3->kv_cached_token_num = q3->prefix_cache_len = 400;
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs{q2_a, q2_b, q1, q3};
+
+  builder.ReorderInferRequests(reqs, /*replay_prefill=*/false);
+
+  EXPECT_EQ(reqs, (std::vector<std::shared_ptr<ExecutorInferRequest>>{q3, q2_a, q2_b, q1}));
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    EXPECT_EQ(reqs[i]->own_logits_row_num, 1u);
+    EXPECT_EQ(reqs[i]->logits_offset, i);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // IsBatchSharedEligible
 // ---------------------------------------------------------------------------

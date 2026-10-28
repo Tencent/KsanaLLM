@@ -17,6 +17,8 @@ class NewModelInput {
   // Defaults to kMain. Eagle3DraftDecoder passes kNextN into BuildModelInput so
   // reorder is skipped; MtpDecoder still overrides this to kNextN after BuildModelInput.
   RunMode run_mode = RunMode::kMain;
+  // Only decoder replay split-fuse needs a stable middle-chunk stage snapshot.
+  bool needs_middle_prefill_snapshot = false;
 
   // The schedule output.
   std::shared_ptr<ScheduleOutput> schedule_output;

@@ -490,9 +490,12 @@ Status ModelRunner::HandlePostprocess() {
       if (FastPathController::GetInstance().IsEnabledAtStartup()) {
         infer_req_lock.lock();
       }
+      const auto* middle_ids = model_output->frozen_middle_prefill_req_ids.empty()
+                                   ? nullptr
+                                   : &model_output->frozen_middle_prefill_req_ids;
       composite_decoder_->HandlePostprocess(model_output->schedule_output->executor_running_reqs,
                                             model_output->hidden_unit, model_output->schedule_output,
-                                            generation_controller.get(), &model_output->frozen_middle_prefill_req_ids);
+                                            generation_controller.get(), middle_ids);
     }
 
     std::unordered_map<int64_t, GenerationResult> generation_results;

@@ -51,7 +51,7 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
   // MTP/DSpark/speculative-forward sampling per call, instead of relying on a persisted request field.
   model_output->run_mode = model_input->run_mode;
   model_output->frozen_middle_prefill_req_ids.clear();
-  if (model_input->run_mode == RunMode::kMain) {
+  if (model_input->needs_middle_prefill_snapshot) {
     for (const auto& req : model_input->reqs) {
       if (req.infer_stage == InferStage::kContext && !req.is_last_prefill_step) {
         model_output->frozen_middle_prefill_req_ids.push_back(req.req_id);

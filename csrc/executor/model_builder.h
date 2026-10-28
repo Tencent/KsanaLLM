@@ -11,10 +11,13 @@ namespace ksana_llm {
 
 class ModelBuilder {
  public:
+  enum class RequestOrderPolicy { kReorder, kOffsetsOnly };
+
   explicit ModelBuilder(std::shared_ptr<Context> context);
 
   Status BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_output, std::shared_ptr<NewModelInput> model_input,
-                         RunMode run_mode = RunMode::kMain);
+                         RunMode run_mode = RunMode::kMain,
+                         RequestOrderPolicy order_policy = RequestOrderPolicy::kReorder);
 
   void SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager);
 
@@ -48,8 +51,14 @@ class ModelBuilder {
       // For non-dp case, the order is: [prefill, decode]
       const size_t a_length = get_vec_size(a->forwarding_tokens);
       const size_t b_length = get_vec_size(b->forwarding_tokens);
-      const size_t a_token_num = a_length - ComputeSkipTokenNum(a_length, a->kv_cached_token_num, a->prefix_cache_len);
-      const size_t b_token_num = b_length - ComputeSkipTokenNum(b_length, b->kv_cached_token_num, b->prefix_cache_len);
+      const size_t a_token_num = replay_prefill
+                                     ? a_length - ComputeSkipTokenNum(a_length, a->kv_cached_token_num,
+                                                                      a->prefix_cache_len)
+                                     : a_length - a->kv_cached_token_num;
+      const size_t b_token_num = replay_prefill
+                                     ? b_length - ComputeSkipTokenNum(b_length, b->kv_cached_token_num,
+                                                                      b->prefix_cache_len)
+                                     : b_length - b->kv_cached_token_num;
 
       const bool is_a_decode = !(replay_prefill && a->infer_stage == InferStage::kContext) &&
                                a_token_num <= GetDecodeTokenNumThreshold() && a->kv_cached_token_num > 0;

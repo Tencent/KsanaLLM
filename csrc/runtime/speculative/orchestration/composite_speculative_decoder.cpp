@@ -3,6 +3,7 @@
 ==============================================================================*/
 #include "runtime/speculative/orchestration/composite_speculative_decoder.h"
 
+#include <algorithm>
 #include <string>
 #include <unordered_set>
 
@@ -75,35 +76,35 @@ void CompositeSpeculativeDecoder::HandlePostprocess(std::vector<std::shared_ptr<
                                                     std::shared_ptr<ScheduleOutput> schedule_output,
                                                     GenerationController* generation_controller,
                                                     const std::vector<int64_t>* frozen_middle_prefill_req_ids) {
-  std::unordered_set<int64_t> middle_ids;
-  if (frozen_middle_prefill_req_ids) {
-    middle_ids.insert(frozen_middle_prefill_req_ids->begin(), frozen_middle_prefill_req_ids->end());
-  }
-  std::vector<std::shared_ptr<ExecutorInferRequest>> running_reqs;
-  for (const auto& req : all_reqs) {
-    const bool is_middle = frozen_middle_prefill_req_ids
-                               ? middle_ids.count(req->req_id) != 0
-                               : !req->is_last_prefill_step && req->infer_stage == InferStage::kContext;
-    if (is_middle) {
-      req->generated_tokens.clear();
-      req->spec_state.accepted_tokens.clear();
-      req->spec_state.draft_tokens.clear();
-      continue;
+  std::vector<std::shared_ptr<ExecutorInferRequest>> filtered_reqs;
+  auto* running_reqs = &all_reqs;
+  if (frozen_middle_prefill_req_ids != nullptr && !frozen_middle_prefill_req_ids->empty()) {
+    std::unordered_set<int64_t> middle_ids(frozen_middle_prefill_req_ids->begin(),
+                                           frozen_middle_prefill_req_ids->end());
+    filtered_reqs.reserve(all_reqs.size() - std::min(all_reqs.size(), middle_ids.size()));
+    for (const auto& req : all_reqs) {
+      if (middle_ids.count(req->req_id) != 0) {
+        req->generated_tokens.clear();
+        req->spec_state.accepted_tokens.clear();
+        req->spec_state.draft_tokens.clear();
+        continue;
+      }
+      filtered_reqs.push_back(req);
     }
-    running_reqs.push_back(req);
-  }
-  if (schedule_output && running_reqs.size() != all_reqs.size()) {
-    schedule_output = std::make_shared<ScheduleOutput>(*schedule_output);
-    schedule_output->executor_running_reqs = running_reqs;
+    running_reqs = &filtered_reqs;
+    if (schedule_output) {
+      schedule_output = std::make_shared<ScheduleOutput>(*schedule_output);
+      schedule_output->executor_running_reqs = filtered_reqs;
+    }
   }
   // Step 1: UpdateGenerationState clears stale structured generator state.
   if (generation_controller) {
-    generation_controller->UpdateGenerationState(running_reqs);
+    generation_controller->UpdateGenerationState(*running_reqs);
   }
 
   // Clear stale draft_tokens left over from split-fuse intermediate prefill steps.
   // Must run BEFORE VerifyDraftTokens (RCA 2026-07-21).
-  for (auto& req : running_reqs) {
+  for (auto& req : *running_reqs) {
     if (req->spec_state.forwarding_tokens_draft_num == 0) {
       req->spec_state.draft_tokens.clear();
     }
@@ -113,7 +114,7 @@ void CompositeSpeculativeDecoder::HandlePostprocess(std::vector<std::shared_ptr<
   // sampling_result_tokens into generated_tokens even when no speculative
   // decoder is registered (see DefaultFilterDraftTokens fallback below) —
   // it must always run, regardless of decoders_.empty().
-  VerifyDraftTokens(running_reqs);
+  VerifyDraftTokens(*running_reqs);
 
   // The remaining steps (generate draft tokens for the next decode step, and
   // execute the speculative forward pass) only apply when decoders are registered.
@@ -123,7 +124,7 @@ void CompositeSpeculativeDecoder::HandlePostprocess(std::vector<std::shared_ptr<
   {
     // Decoders write draft tokens directly into req->spec_state.draft_tokens;
     // the ctx.output field in ForDraftGen is unused (pass nullptr).
-    SpecContext ctx = SpecContext::ForDraftGen(&running_reqs, nullptr);
+    SpecContext ctx = SpecContext::ForDraftGen(running_reqs, nullptr);
     for (auto& req : *ctx.reqs) {
       KLLM_LOG_DEBUG << "Before BeforeForward: req_id=" << req->req_id
                      << ", draft_tokens.size=" << req->spec_state.draft_tokens.size();
@@ -137,7 +138,7 @@ void CompositeSpeculativeDecoder::HandlePostprocess(std::vector<std::shared_ptr<
   }
 
   // Step 4: Update sampling_token_num for scheduling/workload estimation.
-  for (auto& req : running_reqs) {
+  for (auto& req : *running_reqs) {
     size_t draft_token_num = req->spec_state.draft_tokens.size();
     req->sampling_token_num = kStepGenerateTokenNum + draft_token_num;
   }
@@ -145,7 +146,7 @@ void CompositeSpeculativeDecoder::HandlePostprocess(std::vector<std::shared_ptr<
   // Step 5: Execute speculative forward pass (MTP/DSpark decode).
   // hidden_unit shape and dtype are set by the caller (ModelRunner::HandlePostprocess).
   {
-    auto ctx = SpecContext::ForMtp(&running_reqs, hidden_unit, schedule_output, nullptr);
+    auto ctx = SpecContext::ForMtp(running_reqs, hidden_unit, schedule_output, nullptr);
     ExecuteForward(ctx);
     AfterForward(ctx);
   }
