@@ -48,8 +48,18 @@ class ScheduleProcessor : public ScheduleProcessorInterface {
   virtual Status ProcessScheduleDataInternal(size_t multi_batch_id, ScheduleResult& result);
 
   // Try to consume a parked planning_sched_results_[multi_batch_id]
-  // if it is now launchable.
+  // if it is now launchable. With build-ahead enabled, call only under launch_guard_
+  // via RegisterAndPump or PumpPending*: do not add retries outside that lock.
+  // Without build-ahead, this method acquires launch_guard_ itself to serialize
+  // concurrent feedback and chunk-retire retries through publish and clear.
   bool TryConsumeScheduleResult(size_t multi_batch_id);
+
+  // Build-ahead only: register first, then retry all parked plans under launch_guard_.
+  void RegisterAndPump(size_t multi_batch_id, const std::shared_ptr<ScheduleResult>& result);
+  // Acquires launch_guard_ and retries all parked plans.
+  void PumpPending();
+  // Caller must hold launch_guard_.
+  void PumpPendingLocked();
 
  private:
   std::atomic<bool> terminated_{false};
@@ -58,6 +68,11 @@ class ScheduleProcessor : public ScheduleProcessorInterface {
   const size_t max_pp_batch_num_;
   std::vector<std::thread> sched_threads_;
   BlockingQueue<std::shared_ptr<ScheduleResult>> sched_result_queue_;
+
+  // Serializes parked-plan consumption through publish/clear. Queue Put must not block.
+  std::mutex launch_guard_;
+  // Next pump's starting slot; accessed under launch_guard_, advanced only after successful consumption.
+  size_t next_launch_mb_ = 0;
 
   // To guard whether ready to produce next schedule result.
   std::mutex schedule_guard_;

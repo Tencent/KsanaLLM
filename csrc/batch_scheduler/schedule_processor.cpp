@@ -5,6 +5,8 @@
 #include "batch_scheduler/schedule_processor.h"
 
 #include "batch_scheduler/schedule_output_process.h"
+#include "profiler/profile_event.h"
+#include "runtime/fast_path_controller.h"
 #include "runtime/infer_request.h"
 #include "utils/logger.h"
 
@@ -47,7 +49,11 @@ void ScheduleProcessor::UpdateWithGenerationResult(const GenerationOutputGroup& 
 
   // Check if there are any launchable schedule results
   if (enable_async_ || max_pp_batch_num_ > 1) {
-    TryConsumeScheduleResult(multi_batch_id);
+    if (FastPathController::GetInstance().IsEnabledAtStartup()) {
+      PumpPending();
+    } else {
+      TryConsumeScheduleResult(multi_batch_id);
+    }
   }
   if (!enable_async_) {
     {
@@ -80,8 +86,12 @@ void ScheduleProcessor::NotifyNextPPMultiBatch(size_t multi_batch_id,
   batch_scheduler_->Unlock();
 
   if (any_freed) {
-    // Consume parked results on the next multi-batch.
-    TryConsumeScheduleResult((multi_batch_id + 1) % max_pp_batch_num_);
+    if (FastPathController::GetInstance().IsEnabledAtStartup()) {
+      PumpPending();
+    } else {
+      // Consume parked results on the next multi-batch.
+      TryConsumeScheduleResult((multi_batch_id + 1) % max_pp_batch_num_);
+    }
   }
 }
 
@@ -129,6 +139,11 @@ void ScheduleProcessor::AsyncScheduleThread(size_t multi_batch_id) {
     if (terminated_) {
       sched_result_queue_.Put(nullptr);
       return;
+    }
+
+    if (FastPathController::GetInstance().IsEnabledAtStartup()) {
+      RegisterAndPump(multi_batch_id, result);
+      continue;
     }
 
     std::vector<std::shared_ptr<InferRequest>> stopped_reqs;
@@ -255,7 +270,46 @@ Status ScheduleProcessor::ProcessScheduleDataInternal(size_t multi_batch_id, Sch
   return Status();
 }
 
+void ScheduleProcessor::RegisterAndPump(size_t multi_batch_id, const std::shared_ptr<ScheduleResult>& result) {
+  std::lock_guard<std::mutex> launch_lock(launch_guard_);
+  if (terminated_) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(schedule_guard_);
+    KLLM_CHECK_WITH_INFO(planning_sched_results_[multi_batch_id] == nullptr,
+                         fmt::format("build-ahead slot {} is already parked", multi_batch_id));
+    planning_sched_results_[multi_batch_id] = result;
+  }
+  // Retry immediately even if the last capacity release preceded registration.
+  PumpPendingLocked();
+}
+
+void ScheduleProcessor::PumpPending() {
+  PROFILE_EVENT_SCOPE(PumpPending, "ScheduleProcessor.PumpPending");
+  std::lock_guard<std::mutex> launch_lock(launch_guard_);
+  PumpPendingLocked();
+}
+
+// Requires launch_guard_; TryConsume publishes and clears a plan before the next retry can see it.
+void ScheduleProcessor::PumpPendingLocked() {
+  if (terminated_) {
+    return;
+  }
+  const size_t start = next_launch_mb_;
+  for (size_t offset = 0; offset < max_pp_batch_num_; ++offset) {
+    const size_t multi_batch_id = (start + offset) % max_pp_batch_num_;
+    if (TryConsumeScheduleResult(multi_batch_id)) {
+      next_launch_mb_ = (multi_batch_id + 1) % max_pp_batch_num_;
+    }
+  }
+}
+
 bool ScheduleProcessor::TryConsumeScheduleResult(size_t multi_batch_id) {
+  std::unique_lock<std::mutex> launch_lock(launch_guard_, std::defer_lock);
+  if (!FastPathController::GetInstance().IsEnabledAtStartup()) {
+    launch_lock.lock();
+  }
   std::shared_ptr<ScheduleResult> result;
   {
     std::lock_guard<std::mutex> lock(schedule_guard_);
@@ -267,6 +321,12 @@ bool ScheduleProcessor::TryConsumeScheduleResult(size_t multi_batch_id) {
 
   std::vector<std::shared_ptr<InferRequest>> stopped_reqs;
   if (!batch_scheduler_->TryToLaunchPlannedScheduleOutput(multi_batch_id, *(result->schedule_output), stopped_reqs)) {
+    if (FastPathController::GetInstance().IsEnabledAtStartup()) {
+      // Build-ahead first attempts now use this helper; preserve the producer's stopped-request cleanup.
+      for (const auto& req : stopped_reqs) {
+        RemoveRequestFromQueue(result->generation_output_group.reqs[req->attn_dp_group_id], req);
+      }
+    }
     // Still not launchable — leave parked.
     return false;
   }
@@ -305,6 +365,9 @@ void ScheduleProcessor::Stop() {
   for (auto& thread : sched_threads_) {
     thread.join();
   }
+  // A producer can exit before Schedule() without posting a sentinel. The single
+  // consumer exits on the first nullptr; any additional sentinels are harmless.
+  sched_result_queue_.Put(nullptr);
   KLLM_LOG_INFO << "ScheduleProcessor stopped";
 }
 
