@@ -83,13 +83,26 @@ if __name__ == '__main__':
     )
 
     if embedded_encoder:
-        if engine_args.llm_gpu is None or engine_args.encoder_base_port is None:
+        # encoder_base_port is the only mandatory field: it is what assigns each
+        # encoder child its ZMQ port (base + index); there is nothing to derive it
+        # from.
+        if engine_args.encoder_base_port is None:
             raise ValueError(
-                "llm_gpu and encoder_base_port must both be configured "
-                "when encoder_gpu is set"
+                "encoder_base_port must be configured when encoder_gpu is set: "
+                "encoder i is served on port encoder_base_port + i"
             )
 
-        print(f"[Embedded Encoder] LLM GPUs: {engine_args.llm_gpu}, "
+        # llm_gpu is optional. It pins CUDA_VISIBLE_DEVICES (and therefore the
+        # executor rank -> device mapping) to the LLM devices. Leave it unset when
+        # the encoders share every GPU with the LLM: the serving process then keeps
+        # the inherited (all) device list.
+        if engine_args.llm_gpu is None:
+            print("[Embedded Encoder] llm_gpu is not configured: the LLM will use every "
+                  "visible device, i.e. it shares GPUs with the encoders. Configure "
+                  "model_spec.plugin_model.encoder.llm_gpu to pin the LLM to a subset.",
+                  flush=True)
+
+        print(f"[Embedded Encoder] LLM GPUs: {engine_args.llm_gpu or '<all visible>'}, "
               f"Encoder GPUs: {engine_args.encoder_gpu}", flush=True)
 
         _encoder_processes.extend(start_encoder_processes(engine_args))
@@ -130,24 +143,40 @@ if __name__ == '__main__':
     # On XPU/Kunlun, cuda.device_count() returns 0; fall back to xpu device count.
     if num_gpus == 0 and hasattr(torch, 'xpu') and callable(getattr(torch.xpu, 'device_count', None)):
         num_gpus = torch.xpu.device_count()
+    visible_devices = num_gpus
+
     # Respect tensor_para_size from config: only spawn that many executors
+    TP_SIZE = None
     if hasattr(engine_args, 'tensor_para_size') and engine_args.tensor_para_size is not None:
-        num_gpus = min(num_gpus, engine_args.tensor_para_size)
-    elif num_gpus > 1:
+        TP_SIZE = int(engine_args.tensor_para_size)
+    else:
         # Fallback: read from config file
         import yaml
         with open(engine_args.config_file, 'r') as f:
             cfg = yaml.safe_load(f)
-        tp = cfg.get('setting', {}).get('global', {}).get('tensor_para_size', num_gpus)
-        num_gpus = min(num_gpus, tp)
-    # Final safety: if still 0, default to tensor_para_size=1 from config.
+        TP_SIZE = int(cfg.get('setting', {}).get('global', {}).get('tensor_para_size', num_gpus or 1))
+    num_gpus = min(num_gpus, TP_SIZE)
+    # Final safety: if still 0, default to tensor_para_size from config.
     if num_gpus == 0:
-        import yaml
-        with open(engine_args.config_file, 'r') as f:
-            cfg = yaml.safe_load(f)
-        num_gpus = cfg.get('setting', {}).get('global', {}).get('tensor_para_size', 1)
+        num_gpus = TP_SIZE
 
-    print(f"[engine] num_gpus={num_gpus}, spawning executors...", flush=True)
+    # A visible device count below tensor_para_size cannot work: the engine would
+    # later hit "CUDA error 101: invalid device ordinal". Fail early with the env
+    # that caused it (typically a stale ENCODER_GPU / CUDA_VISIBLE_DEVICES left in
+    # the shell after starting encoders manually).
+    if 0 < visible_devices < TP_SIZE:
+        raise RuntimeError(
+            f"tensor_para_size={TP_SIZE} but only {visible_devices} device(s) are visible "
+            f"(CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')!r}, "
+            f"XPU_VISIBLE_DEVICES={os.environ.get('XPU_VISIBLE_DEVICES')!r}). "
+            "Check that the container exposes every GPU listed in "
+            "model_spec.plugin_model.encoder.llm_gpu, and make sure no stale "
+            "ENCODER_GPU / CUDA_VISIBLE_DEVICES from a manual encoder run is exported "
+            "in this shell."
+        )
+
+    print(f"[engine] visible_devices={visible_devices}, tensor_para_size={TP_SIZE}, "
+          f"num_gpus={num_gpus}, spawning executors...", flush=True)
     processes_list = []
     for rank_id in range(num_gpus):
         processes_list.append(
