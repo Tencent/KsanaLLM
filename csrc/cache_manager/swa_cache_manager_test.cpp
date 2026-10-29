@@ -884,3 +884,45 @@ TEST_F(SWACacheManagerTest, GetAvailableBlockCount_Reserved_BugScenario_SwaWindo
   // free(1) + reclaimable(2) = 3; reserved = {10, 20} → available = 1 ≥ 1 → passes.
   EXPECT_EQ(manager_->GetAvailableBlockCount(swa_window_fa_block_ids), 1u);
 }
+
+// ===========================================================================
+// FreeAllReclaimableBlocks / FreeAllBlocks
+// ===========================================================================
+
+// 兜底清理必须只回收「没有在途请求持有」的块，并把跳过的数量回传；
+// FreeAllBlocks 则是「全部释放」语义（在途持有的也放掉）。
+TEST_F(SWACacheManagerTest, FreeAllReclaimableBlocksFreesReclaimableAndSkipsActive) {
+  SetUp(/*swa_block_num=*/4);
+  ASSERT_GE(manager_->AllocateSWABlock(/*req_id=*/1001, /*fa_block_id=*/1, /*prefix_fa_block_num=*/0), 0);
+  ASSERT_GE(manager_->AllocateSWABlock(/*req_id=*/1002, /*fa_block_id=*/2, /*prefix_fa_block_num=*/0), 0);
+  // AllocateSWABlock 会把块绑给请求（active）；把 1 号块标成可回收，模拟请求结束后的残留。
+  manager_->SetReclaimable(/*req_id=*/1001, /*fa_block_id=*/1);
+
+  size_t skipped = 0;
+  const size_t freed = manager_->FreeAllReclaimableBlocks(skipped);
+  EXPECT_EQ(freed, 1u);    // fa_block 1 可回收
+  EXPECT_EQ(skipped, 1u);  // fa_block 2 仍被 1002 持有
+
+  // 再清一次：可回收的已经没了，只剩被持有的那个。
+  size_t skipped2 = 0;
+  EXPECT_EQ(manager_->FreeAllReclaimableBlocks(skipped2), 0u);
+  EXPECT_EQ(skipped2, 1u);
+
+  // FreeAllBlocks 会把在途持有的块也释放掉。
+  EXPECT_EQ(manager_->FreeAllBlocks(), 1u);
+}
+
+// 私有模式下块按请求持有，FreeAllReclaimableBlocks 与 FreeAllBlocks 一致地全部释放。
+TEST_F(SWACacheManagerTest, FreeAllReclaimableBlocksPrivateModeFreesOwnedBlocks) {
+  SetUp(/*swa_block_num=*/4);
+  manager_->SetRequestPrivateMode(true);
+  ASSERT_GE(manager_->AllocateSWABlock(/*req_id=*/11, /*fa_block_id=*/1, /*prefix_fa_block_num=*/0), 0);
+  ASSERT_GE(manager_->AllocateSWABlock(/*req_id=*/11, /*fa_block_id=*/2, /*prefix_fa_block_num=*/0), 0);
+
+  size_t skipped = 0;
+  EXPECT_EQ(manager_->FreeAllReclaimableBlocks(skipped), 2u);
+  EXPECT_EQ(skipped, 0u);
+
+  // 释放后可以重新分配。
+  EXPECT_GE(manager_->AllocateSWABlock(/*req_id=*/12, /*fa_block_id=*/3, /*prefix_fa_block_num=*/0), 0);
+}

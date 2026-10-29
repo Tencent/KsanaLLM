@@ -45,6 +45,10 @@ class AttentionMetaCreator {
     // Execution context; used by model-specific creators that need it in BuildAttentionMetas
     // (e.g. DeepSeekV4 for PrepareCompressor).
     std::shared_ptr<Context> context = nullptr;
+    // True for the speculative-draft ModelInput slot (MTP / DSpark). Draft layers have
+    // compress_ratio == 0 and never consume the compressor c4/c128 state, so the
+    // compressor tail-read must not run on this slot.
+    bool is_speculative_draft = false;
   };
 
   // Per-batch routing result returned by BuildAttentionMetas.

@@ -16,7 +16,8 @@ if(WITH_CUDA)
   list(APPEND utils_nvidia_LIBS ${NCCL_LIBRARIES} -lcudart -lcublas -lcublasLt -lcuda llm_kernels_nvidia_utils)
 endif()
 
-add_library(utils STATIC ${utils_SRCS} ${utils_nvidia_SRCS})
+add_library(utils STATIC ${utils_SRCS} ${utils_nvidia_SRCS}
+  ${PROJECT_SOURCE_DIR}/csrc/global_cache_connector/global_cache_circuit_breaker.cpp)
 add_dependencies(utils fmt gflags)
 # NOTE(fangtang, kunlun-adapt): Boost::dll is gated by WITH_BOOST so that
 # configure-only runs (without boost downloaded) can still complete.
@@ -42,3 +43,9 @@ if(WITH_STANDALONE_TEST)
   cpp_test(utils_test SRCS ${utils_test_SRCS} DEPS executor utils)
   cpp_test(grammar_test SRCS ${PROJECT_SOURCE_DIR}/csrc/utils/grammar_test.cpp DEPS utils)
 endif()
+
+# 全局 cache 熔断器单测：独立注册，不依赖默认关闭的 WITH_STANDALONE_TEST；
+# cpp_test 本身在 WITH_TESTING=OFF 时是空操作。
+cpp_test(global_cache_circuit_breaker_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/global_cache_connector/global_cache_circuit_breaker_test.cpp
+  DEPS utils)

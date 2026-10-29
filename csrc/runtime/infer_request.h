@@ -291,6 +291,8 @@ class InferRequest {
   // Flexible cache v1: (prefix_len, prefix_len + flexible_len), hit [prefix_len, prefix_len + flexible_len)
   // Flexible cache v2: (start1, end1), (start2, end2), ..., hit [start1, end1), [start2, end2), ...
   bool return_cache_stat;
+  // 内部清理标记（来自 Request::clear_prefix_cache，仅 /clear_cache 路由置 true）。
+  bool clear_prefix_cache;
   std::vector<std::pair<size_t, size_t>> &cache_stat;
 
   // The key is the request target, which can only be a predefined set of requestable targets {embedding_lookup,

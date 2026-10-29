@@ -203,7 +203,27 @@ void InferenceExecutor::EnsureSwaBlockAllocatorManager() {
                   << cache_manager_config.sliding_window_size;
     swa_block_allocator_manager_ = std::make_shared<BlockAllocatorManager>(false, memory_allocator_, context_);
     ipc_func_wrapper_->SetSwaBlockAllocatorManager(swa_block_allocator_manager_);
+    // 上面那个只更新 block-manager callable；全局 cache 查询 callable 要单独补，否则查询侧
+    // use_swa 恒为 false（swa_aligned_hit_len 恒 0），fetcher 会把全局命中整段丢弃。
+    ipc_func_wrapper_->SetGlobalCacheQuerySwaBlockAllocatorManager(context_->device->GetDeviceId(),
+                                                                   swa_block_allocator_manager_);
     model_runner_->SetSwaBlockAllocatorManager(swa_block_allocator_manager_);
+    // connector / put worker 在 Initialize() 就建好了，那时 manager 还是 nullptr，SetSwaConfig 没被注入。
+    // 这里补一次：没有 SWA 选点配置，put worker 会静默跳过 SWA block（swa_put_blocks=0），
+    // 全局 cache 命中在 fetcher 的 SWA 对齐校验处被整段丢弃。
+    if (global_cache_put_worker_ != nullptr) {
+      GlobalCacheConnectorConfig global_cache_config;
+      if (env_->GetGlobalCacheConnectorConfig(global_cache_config).OK()) {
+        global_cache_put_worker_->SetSwaConfig(swa_block_allocator_manager_, global_cache_config.swa_tail_block_num,
+                                               global_cache_config.swa_front_equal_parts);
+        KLLM_LOG_INFO << "SWA config injected into existing GlobalCachePutWorker: tail_block_num="
+                      << global_cache_config.swa_tail_block_num
+                      << ", front_equal_parts=" << global_cache_config.swa_front_equal_parts;
+      } else {
+        KLLM_LOG_WARNING << "failed to read GlobalCacheConnectorConfig, SWA config not injected into "
+                            "GlobalCachePutWorker";
+      }
+    }
   }
 }
 
@@ -482,6 +502,7 @@ Status InferenceExecutor::Initialize() {
       }
       global_cache_put_worker->Start();
       model_runner_->SetGlobalCachePutWorker(global_cache_put_worker);
+      global_cache_put_worker_ = global_cache_put_worker;
 
       KLLM_LOG_INFO << "GlobalCacheConnector and GlobalCachePutWorker created in executor for device " << device_id;
     }

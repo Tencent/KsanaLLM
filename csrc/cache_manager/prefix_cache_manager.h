@@ -245,7 +245,15 @@ class PrefixCacheManager : public CacheManagerInterface,
   bool FreeCachedBlocks(size_t block_num, size_t& free_block_num,
                         const std::vector<PrefixCachedBlock*>& reserved_blocks = {});
 
-  void ClearAllCachedBlocksForTest(size_t& freed_fa_block_num, size_t& freed_swa_block_num);
+  // Drop every reusable cached block (FA tree + SWA pool) and report how many were freed.
+  // Invoked only by the internal clear-cache trigger, which the loopback-only /clear_cache
+  // endpoint builds (the internal Request::clear_prefix_cache flag).
+  //
+  // SWA blocks still referenced by in-flight requests are kept and counted in
+  // `skipped_active_swa_block_num` instead of being freed. A non-zero skip count means the clear
+  // ran while the engine was busy, so the prefix cache is not fully empty.
+  void ClearAllCachedBlocks(size_t& freed_fa_block_num, size_t& freed_swa_block_num,
+                            size_t& skipped_active_swa_block_num);
 
   bool IsPrefixCachingEnabled() override;
 

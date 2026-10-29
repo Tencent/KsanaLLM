@@ -5,6 +5,9 @@
 #include "executor/global_cache_put_worker.h"
 
 #include <algorithm>
+#include <chrono>
+#include <string>
+#include <thread>
 #include <unordered_set>
 
 #include "cache_manager/block_allocator/block_allocator_manager.h"
@@ -12,7 +15,9 @@
 #include "device/device_utils.h"
 #include "global_cache_connector/global_cache_connector_interface.h"
 #include "ipc/ipc_func_wrapper.h"
+#include "profiler/timer.h"
 #include "runtime/executor_infer_request.h"
+#include "global_cache_connector/global_cache_circuit_breaker.h"
 #include "utils/logger.h"
 #include "utils/singleton.h"
 
@@ -47,11 +52,54 @@ void GlobalCachePutWorker::SetSwaConfig(std::shared_ptr<BlockAllocatorManager> s
 void GlobalCachePutWorker::Start() {
   thread_pool_ = std::make_unique<ThreadPool>(static_cast<size_t>(fetch_thread_num_));
   thread_pool_->Start();
+  put_stat_stop_.store(false, std::memory_order_relaxed);
+  put_stat_thread_ = std::thread([this]() { PutStatLoop(); });
   KLLM_LOG_INFO << "started, device_id=" << device_id_ << ", fetch_thread_num=" << fetch_thread_num_;
+}
+
+void GlobalCachePutWorker::PutStatLoop() {
+  // 每 10 秒一行：队列长度 / 在途任务 / 线程池占用。
+  // 存储故障时如果 queue 持续增长或 inflight 顶满且 completed 不涨，就是"堆积"。
+  uint64_t last_submitted = 0;
+  uint64_t last_completed = 0;
+  while (!put_stat_stop_.load(std::memory_order_relaxed)) {
+    for (int i = 0; i < 100; ++i) {
+      if (put_stat_stop_.load(std::memory_order_relaxed)) {
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    const uint64_t submitted = put_submitted_.load(std::memory_order_relaxed);
+    const uint64_t completed = put_completed_.load(std::memory_order_relaxed);
+    const uint64_t inflight = put_inflight_.load(std::memory_order_relaxed);
+    const size_t queue = thread_pool_ ? thread_pool_->QueueSize() : 0;
+    const int idle = thread_pool_ ? thread_pool_->Idle() : 0;
+    const size_t pool = thread_pool_ ? thread_pool_->Size() : 0;
+    if (submitted == last_submitted && completed == last_completed && queue == 0 && inflight == 0) {
+      continue;  // 空闲期不刷屏
+    }
+    // 熔断器计数一起打：故障期 grep 这一行就能拿到 trip / probe / 连续失败次数，
+    // 不用靠解析 WARNING 日志去数。
+    const auto& breaker = GlobalCacheCircuitBreaker::Instance(GlobalCacheCircuitBreaker::Op::kPut);
+    KLLM_LOG_INFO << "[GC-PUT-STAT] dev=" << device_id_ << " submitted=" << submitted
+                  << " completed=" << completed << " inflight=" << inflight << " queue=" << queue
+                  << " idle_threads=" << idle << "/" << pool
+                  << " delta_submitted=" << (submitted - last_submitted)
+                  << " delta_completed=" << (completed - last_completed)
+                  << " breaker{open=" << breaker.IsOpen() << " trip=" << breaker.trip_count()
+                  << " probe=" << breaker.probe_count() << " streak=" << breaker.fail_streak()
+                  << " skip_ms=" << breaker.SkipRemainingMs() << "}";
+    last_submitted = submitted;
+    last_completed = completed;
+  }
 }
 
 void GlobalCachePutWorker::Stop() {
   terminated_.store(true, std::memory_order_relaxed);
+  put_stat_stop_.store(true, std::memory_order_relaxed);
+  if (put_stat_thread_.joinable()) {
+    put_stat_thread_.join();
+  }
   if (thread_pool_) {
     thread_pool_->Stop();
     thread_pool_.reset();
@@ -79,6 +127,14 @@ void GlobalCachePutWorker::SubmitBatchPut(const std::vector<std::shared_ptr<Exec
                      << ", input_tokens=" << req->input_tokens.size();
       continue;
     }
+    // 熔断门控放在这里、每个请求一次：退避窗口到期时 ShouldSkip 会放行一个单飞探活请求，
+    // 该请求必须真正走一次 put（成功即复位熔断）。其余请求直接跳过。
+    // put 线程池可能已被黑洞 RPC 占满，入队的任务轮不到执行，请求侧仍会等满超时；
+    // 所以跳过必须在提交线程同步完成。
+    if (GlobalCacheCircuitBreaker::Instance(GlobalCacheCircuitBreaker::Op::kPut).ShouldSkip()) {
+      ReportSkippedPutDone(req->req_id);
+      continue;
+    }
     // 快照 forwarding_tokens，避免异步执行时被调度器修改（standalone 模式下
     // sampling 完成后调度器会向 forwarding_tokens 追加新生成的 token，导致
     // hash 与 QueryAndFetch 侧不一致）
@@ -90,29 +146,58 @@ void GlobalCachePutWorker::SubmitBatchPut(const std::vector<std::shared_ptr<Exec
     swa_snapshot->block_ids = req->swa_kv_cache_blocks;
     swa_snapshot->block_idx_offsets = req->swa_kv_cache_block_idx_offsets;
     auto req_copy = req;
+    put_submitted_.fetch_add(1, std::memory_order_relaxed);
     thread_pool_->Submit([this, req_copy, token_snapshot, swa_snapshot, ipc, device_id]() {
+      put_inflight_.fetch_add(1, std::memory_order_relaxed);
       SetDevice(device_id);
-      const int fa_put_blocks = PutRequestKVCache(req_copy, *token_snapshot);
+      const int64_t put_begin_us = ProfileTimer::GetCurrentTimeInUs();
+      bool hard_failed = false;
+      const int fa_put_blocks = PutRequestKVCache(req_copy, *token_snapshot, &hard_failed);
       CacheManagerConfig cache_cfg;
       Singleton<Environment>::GetInstance()->GetCacheManagerConfig(cache_cfg);
-      const int swa_put_blocks =
-          cache_cfg.enable_swa_encoder_replay ? 0 : PutRequestSwaCache(req_copy, *token_snapshot, *swa_snapshot);
+      const int swa_put_blocks = cache_cfg.enable_swa_encoder_replay
+                                     ? 0
+                                     : PutRequestSwaCache(req_copy, *token_snapshot, *swa_snapshot, &hard_failed);
+      // 熔断成功复位只报一次：任一子步骤硬失败都已各自 ReportFailure，这里不再重复报成功。
+      if (!hard_failed) {
+        GlobalCacheCircuitBreaker::Instance(GlobalCacheCircuitBreaker::Op::kPut)
+            .ReportSuccess();
+      }
       if (ipc) {
         Status status = ipc->ReportGlobalCachePutDone(device_id, req_copy->req_id, fa_put_blocks, swa_put_blocks);
         if (!status.OK()) {
           KLLM_LOG_ERROR << "report put done failed, req_id=" << req_copy->req_id << ", device_id=" << device_id;
         }
       }
+      put_inflight_.fetch_sub(1, std::memory_order_relaxed);
+      put_completed_.fetch_add(1, std::memory_order_relaxed);
+      KLLM_LOG_DEBUG << "global cache put task done, req_id=" << req_copy->req_id
+                     << ", elapsed_us=" << ProfileTimer::GetCurrentTimeInUs() - put_begin_us
+                     << ", kv_blocks=" << fa_put_blocks << ", swa_blocks=" << swa_put_blocks
+                     << ", hard_failed=" << hard_failed;
     });
   }
 }
 
+// 见头文件说明：提交线程同步回报 put done，绕开可能已被卡死 RPC 占满的 put 线程池。
+void GlobalCachePutWorker::ReportSkippedPutDone(int64_t req_id) const {
+  if (!ipc_func_wrapper_) {
+    return;
+  }
+  Status status = ipc_func_wrapper_->ReportGlobalCachePutDone(device_id_, req_id, 0, 0);
+  if (!status.OK()) {
+    KLLM_LOG_ERROR << "report skipped put done failed, req_id=" << req_id << ", device_id=" << device_id_;
+  }
+}
+
 int GlobalCachePutWorker::PutRequestKVCache(const std::shared_ptr<ExecutorInferRequest>& req,
-                                            const std::vector<int>& token_ids) {
+                                            const std::vector<int>& token_ids, bool* hard_failed) {
   if (!connector_ || !block_allocator_manager_) {
     KLLM_LOG_WARNING << "connector or block_allocator_manager not set";
     return 0;
   }
+  // 熔断门控已由 SubmitBatchPut 在提交线程按请求做过一次（可能已放行一个单飞探活），
+  // 这里不再重复判定，避免同一请求把探活令牌抢两次。
 
   // 获取 block 对应的 GPU 内存指针
   auto block_allocator_group = block_allocator_manager_->GetBlockAllocatorGroup(dp_group_id_);
@@ -161,12 +246,21 @@ int GlobalCachePutWorker::PutRequestKVCache(const std::shared_ptr<ExecutorInferR
                  << ", block_size=" << req->block_token_num << ", block_byte_size=" << block_byte_size
                  << ", block_ptrs_size=" << block_ptrs.size() << ", block_ranges=" << block_ranges;
   int put_ok = 0;
+  const int64_t begin_us = ProfileTimer::GetCurrentTimeInUs();
   Status status = connector_->PutGlobalCacheBlocks(token_ids, tp_size, tp_rank,
                                                    /*layer_index=*/0, static_cast<int>(req->block_token_num),
                                                    block_byte_size, block_ranges, block_ptrs, &put_ok);
+  const int64_t elapsed_us = ProfileTimer::GetCurrentTimeInUs() - begin_us;
 
   if (!status.OK()) {
     KLLM_LOG_WARNING << "PutGlobalCacheBlocks failed, req_id=" << req->req_id << ", error=" << status.GetMessage();
+    if (hard_failed != nullptr) {
+      *hard_failed = true;
+    }
+    // elapsed_us 让熔断器区分「便宜失败」（连接被拒，快速返回）与「昂贵失败」（超时）：
+    // 前者不放大退避，master 一回来就能在 200ms 内被探活发现。
+    GlobalCacheCircuitBreaker::Instance(GlobalCacheCircuitBreaker::Op::kPut)
+        .ReportFailure("put-kv", status.GetMessage(), elapsed_us);
     return 0;
   }
   KLLM_LOG_SCHEDULER << "KV cache put done, req_id=" << req->req_id << ", tokens=" << total_tokens
@@ -175,10 +269,12 @@ int GlobalCachePutWorker::PutRequestKVCache(const std::shared_ptr<ExecutorInferR
 }
 
 int GlobalCachePutWorker::PutRequestSwaCache(const std::shared_ptr<ExecutorInferRequest>& req,
-                                             const std::vector<int>& token_ids, const SwaBlockSnapshot& swa_snapshot) {
+                                             const std::vector<int>& token_ids, const SwaBlockSnapshot& swa_snapshot,
+                                             bool* hard_failed) {
   if (!connector_ || !swa_block_allocator_manager_) {
     return 0;
   }
+  // 同 PutRequestKVCache：熔断门控已在 SubmitBatchPut 按请求做过，这里不再重复判定。
   if (swa_snapshot.block_ids.empty() || req->block_token_num == 0) {
     return 0;
   }
@@ -266,11 +362,20 @@ int GlobalCachePutWorker::PutRequestSwaCache(const std::shared_ptr<ExecutorInfer
 
   // SWA 各卡内容不同，key 用本卡 device_id 作 tp_rank；主 KV 仍走 tp_rank=0 分片上传。
   int put_ok = 0;
+  const int64_t begin_us = ProfileTimer::GetCurrentTimeInUs();
   Status status = connector_->PutSwaBlocks(token_ids, /*tp_rank=*/device_id_, /*layer_index=*/0,
                                            static_cast<int>(req->block_token_num), swa_block_byte_size, selected_idxs,
                                            swa_block_ptrs, &put_ok);
+  const int64_t elapsed_us = ProfileTimer::GetCurrentTimeInUs() - begin_us;
   if (!status.OK()) {
     KLLM_LOG_WARNING << "PutSwaBlocks failed, req_id=" << req->req_id << ", error=" << status.GetMessage();
+    if (hard_failed != nullptr) {
+      *hard_failed = true;
+    }
+    // 与 PutRequestKVCache 对齐：SWA 侧整批硬失败同样上报熔断，否则存储挂掉后
+    // 每个请求仍会在 SWA put 上耗掉一次完整 RPC 重试。
+    GlobalCacheCircuitBreaker::Instance(GlobalCacheCircuitBreaker::Op::kPut)
+        .ReportFailure("put-swa", status.GetMessage(), elapsed_us);
     return 0;
   }
   KLLM_LOG_SCHEDULER << "SWA cache put done, req_id=" << req->req_id << ", selected=" << selected_idxs.size() << "/"
@@ -294,6 +399,12 @@ void GlobalCachePutWorker::SubmitFirstTokensPut(const std::vector<std::shared_pt
     if (req->generated_tokens.empty()) {
       continue;
     }
+    // 存储不可用期间不再追加 put 任务：put 线程池与主 KV put 共用，省下的线程留给必需任务。
+    // 与主 KV put 共用同一个 put 熔断实例；退避到期时同样可能被放行为单飞探活。
+    // 门控放在 empty 判断之后，避免放行了探活却没有真正的 put 可做（令牌要等租约超时才释放）。
+    if (GlobalCacheCircuitBreaker::Instance(GlobalCacheCircuitBreaker::Op::kPut).ShouldSkip()) {
+      continue;
+    }
 
     // Merge generated_tokens + draft_tokens for cache persistence.
     auto tokens_to_save = GetAllProducedTokens(*req);
@@ -310,11 +421,16 @@ void GlobalCachePutWorker::SubmitFirstTokensPut(const std::vector<std::shared_pt
     thread_pool_->Submit([this, token_ids = std::move(token_ids), tokens_to_save = std::move(tokens_to_save),
                           req_id = req->req_id, dev_id]() {
       SetDevice(dev_id);
+      const int64_t begin_us = ProfileTimer::GetCurrentTimeInUs();
       Status status = connector_->PutFirstTokens(token_ids, tokens_to_save);
+      const int64_t elapsed_us = ProfileTimer::GetCurrentTimeInUs() - begin_us;
       if (!status.OK()) {
         KLLM_LOG_WARNING << "PutFirstTokens failed, req_id=" << req_id << ", error=" << status.GetMessage();
+        GlobalCacheCircuitBreaker::Instance(GlobalCacheCircuitBreaker::Op::kPut)
+            .ReportFailure("put-first-token", status.GetMessage(), elapsed_us);
       } else {
         KLLM_LOG_DEBUG << "PutFirstTokens done, req_id=" << req_id << ", token_count=" << tokens_to_save.size();
+        GlobalCacheCircuitBreaker::Instance(GlobalCacheCircuitBreaker::Op::kPut).ReportSuccess();
       }
     });
   }

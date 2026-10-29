@@ -4,6 +4,8 @@
 
 #include "executor/inflight_resource.h"
 
+#include <algorithm>
+
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "runtime/executor_infer_request.h"
 
@@ -36,6 +38,23 @@ int ExtractPdV2CompressorSlot(const std::shared_ptr<ExecutorInferRequest>& req) 
   return -1;
 }
 }  // namespace
+
+
+void LiveRequestSet::Build() const {
+  ids_.reserve(std::max<size_t>(schedule_output_.executor_running_reqs.size(), 16));
+  for (const auto& req : schedule_output_.executor_running_reqs) {
+    if (req != nullptr) {
+      ids_.insert(req->req_id);
+    }
+  }
+  for (const auto& per_dp_vec : schedule_output_.finish_req_ids) {
+    ids_.insert(per_dp_vec.begin(), per_dp_vec.end());
+  }
+  for (const auto& per_dp_vec : schedule_output_.recompute_req_ids) {
+    ids_.insert(per_dp_vec.begin(), per_dp_vec.end());
+  }
+  built_ = true;
+}
 
 void InflightResourceManager::RegisterResource(const std::string& name,
                                                std::shared_ptr<InflightResourceInterface> resource) {
@@ -98,6 +117,19 @@ void InflightResourceManager::ProcessScheduleOutput(const ScheduleOutput& schedu
     }
     for (const auto& per_dp_vec : schedule_output.recompute_req_ids) {
       for (const auto req_id : per_dp_vec) resource->Free(req_id);
+    }
+  }
+
+  // ---- Reconcile stale holders before allocating new ones ----
+  // A request can leave `running` through paths other than finish/recompute (block
+  // allocation failure, transfer failure, global-cache admission drop). Its per-request
+  // resource would otherwise leak until the pool is exhausted and Alloc aborts. Each
+  // resource decides whether it needs reconciliation; LiveRequestSet is built lazily,
+  // so in steady state this costs one short check per resource per schedule output.
+  {
+    LiveRequestSet live_reqs(schedule_output);
+    for (auto& [name, resource] : resources_) {
+      resource->SweepStale(live_reqs);
     }
   }
 

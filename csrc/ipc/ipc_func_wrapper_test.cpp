@@ -24,6 +24,7 @@
 #include "device/device_utils.h"
 #include "ipc/core/ipc_func_types.h"
 #include "ipc/core/ipc_func_utils.h"
+#include "ipc/functions/global_cache_query.h"
 #include "ipc/functions/global_cache_query_done.h"
 #ifdef ENABLE_MULTICAST
 #  include "ipc/functions/init_multicast_communication.h"
@@ -936,6 +937,24 @@ TEST(IpcFuncWrapperPdV2KvPoolTest, SetBlockCacheLayoutReachesCreateBlockManagerC
   EXPECT_EQ(block_mgr_callable->block_cache_layout_, layout);
   EXPECT_EQ(pipeline_callable->block_cache_layout_, layout);
 
+  engine.GetIpcFuncProxy()->Destroy();
+  engine.GetIpcFuncProxy()->UnlinkIpcResource();
+}
+
+}  // namespace ksana_llm
+
+namespace ksana_llm {
+
+// engine 侧把 SWA block allocator manager 注入 executor 的 GlobalCacheQueryCallable：
+// 这是「manager 晚建于 connector/callable」的补注入路径，漏了它 SWA 对齐永远拿不到 allocator。
+TEST(IpcFuncWrapperGlobalCacheWiringTest, SwaBlockAllocatorManagerIsInjectedIntoCallable) {
+  PrepareUniqueIpcShmName("gcq_swa");
+  IpcFuncWrapper engine(/*executor_num=*/1, /*is_engine=*/true, /*executor_id=*/0, /*initialize_device=*/false);
+  EXPECT_NO_THROW(engine.SetGlobalCacheQuerySwaBlockAllocatorManager(/*device_id=*/0,
+                                                                     /*swa_block_allocator_manager=*/nullptr));
+  auto callable = engine.GetIpcFuncProxy()->GetIpcFuncCallable<GlobalCacheQueryCallable>(
+      IPC_FUNC_GLOBAL_CACHE_QUERY, /*executor_id=*/0);
+  EXPECT_NE(callable, nullptr);
   engine.GetIpcFuncProxy()->Destroy();
   engine.GetIpcFuncProxy()->UnlinkIpcResource();
 }

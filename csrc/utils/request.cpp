@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 
 #include "profiler/reporter.h"
 #include "utils/logger.h"
@@ -150,6 +151,7 @@ Request::Request(const std::shared_ptr<KsanaPythonInput>& ksana_python_input,
       output_tokens(std::get<0>(output_group[0])),
       logprobs(std::get<1>(output_group[0])),
       return_cache_stat(ksana_python_input->return_cache_stat),
+      clear_prefix_cache(ksana_python_input->clear),
       cache_stat(),
       sampling_config(ksana_python_input->sampling_config),
       waiter(nullptr),
@@ -208,31 +210,9 @@ Request::Request(const std::shared_ptr<KsanaPythonInput>& ksana_python_input,
   ApplyStructuredGeneratorConfig(this);
 }
 
-void Request::WaitGlobalCachePutDone(int timeout_ms) const {
-  if (!global_cache_put_pending.load(std::memory_order_acquire)) {
-    return;
-  }
-  std::unique_lock<std::mutex> lock(global_cache_put_mu_);
-  const bool done = global_cache_put_cv_.wait_for(lock, std::chrono::milliseconds(std::max(0, timeout_ms)), [this] {
-    return !global_cache_put_pending.load(std::memory_order_acquire);
-  });
-  // 超时后仍继续：ACCESS 快照可能缺 put 指标，但不阻塞输出路径。
-  if (!done) {
-    KLLM_LOG_WARNING << "WaitGlobalCachePutDone timeout, timeout_ms=" << timeout_ms;
-  }
-}
-
-void Request::NotifyGlobalCachePutDone() {
-  {
-    std::lock_guard<std::mutex> lock(global_cache_put_mu_);
-    global_cache_put_pending.store(false, std::memory_order_release);
-  }
-  global_cache_put_cv_.notify_all();
-}
-
 KsanaPythonOutput::KsanaPythonOutput(std::shared_ptr<Request> req) {
-  // Put 可能在请求结束后才完成；等一下再快照，便于算 put_after_finish_ms。
-  req->WaitGlobalCachePutDone();
+  // Put 可能在请求结束后才完成：这里**不等待**，迟到的 put 由
+  // GlobalCachePutTracker 的 [GC-PUT-LATE] 行补记。
 
   finish_status = req->finish_status;
   input_tokens = req->input_tokens;

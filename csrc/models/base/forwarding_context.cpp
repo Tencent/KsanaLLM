@@ -27,6 +27,8 @@ void ForwardingContext::save_tensor(const Tensor& tensor, const std::string& lay
                                     const std::string& tensor_name) {
   if (model_perf_tensor_saver_ != nullptr) model_perf_tensor_saver_->Save(tensor, layer_name, tensor_name);
 }
+// 每个线程各自记录正在构建/执行的 ModelInput 槽位。
+thread_local size_t ForwardingContext::active_slot_ = kMainModelInputSlot;
 
 size_t ComputeDecodeOnlyStepTokenNum(size_t max_batch_size, size_t max_decode_tokens_per_req,
                                      size_t attn_data_parallel_size) {
@@ -371,23 +373,40 @@ void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const R
                                 runtime_config.max_batch_size, runtime_config.max_seq_len, max_token_num);
 
   // TODO(karlluo): we needn't tensor's shape to transfer attribute
-  TensorBuffer* forward_shape_buffer = buffer_mgr->CreateBufferTensor("forward_shape", {1}, TYPE_INVALID);
-  attn_ctx_.forward_shape = forward_shape_buffer->GetTensors()[0];
+  // forward_shape / flag_tensor 每步重写并被本步 kernel 读取，按槽位各持一份。
+  for (size_t slot = 0; slot < kModelInputSlotCount; ++slot) {
+    TensorBuffer* forward_shape_buffer =
+        buffer_mgr->CreateBufferTensor("forward_shape_" + std::to_string(slot), {1}, TYPE_INVALID);
+    attn_ctxs_[slot].forward_shape = forward_shape_buffer->GetTensors()[0];
+    attn_ctxs_[slot].flag_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_BOOL, {1});
+  }
 
   block_cache_layout_ = block_cache_layout;
   // slot 0：始终分配，慢路径与 build-ahead 偶数步共用。
-  model_inputs_[0] = std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_);
+  model_inputs_[kMainModelInputSlot] =
+      std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_);
 
   // FastPath 在所有 PP stage 都用双 slot：下一拍 MM 可以与当前 Forward 重叠，且不会覆盖
   // 当前拍仍在消费的 device input。
   if (FastPathController::GetInstance().IsEnabledAtStartup()) {
-    model_inputs_[1] = std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_);
+    model_inputs_[kBuildAheadModelInputSlot] =
+        std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_);
     context_->device->EnableDualH2DStreams(true);
     KLLM_LOG_INFO << "ForwardingContext rank=" << rank_ << " allocated dual ModelInput + dual H2D streams (fast path).";
   }
-  active_slot_ = 0;
-
-  attn_ctx_.flag_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_BOOL, {1});
+  // 投机草稿（MTP / DSpark）forward 跑在 postprocess 线程上，与 execute 线程的主 forward 存在
+  // 设备侧重叠：单独分配一个 ModelInput，使两次 BuildAttentionMetas 各持独立的
+  // SharedAttentionMeta（独立 cu_seq_len_end / block_table device base 与 cursor）。
+  // FastPath 与投机解码启动期互斥，故本槽与 build-ahead 的槽 1 不会同时分配。
+  const bool speculative_draft_forward =
+      context_->global->GetMtpStepNum() > 0 || context_->global->GetDSparkBlockSize() > 0;
+  if (speculative_draft_forward) {
+    model_inputs_[kDraftModelInputSlot] =
+        std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_);
+    KLLM_LOG_INFO << "ForwardingContext rank=" << rank_ << " allocated ModelInput slot "
+                  << kDraftModelInputSlot << " for the concurrent speculative draft forward.";
+  }
+  active_slot_ = kMainModelInputSlot;
 
   BatchSchedulerConfig batch_scheduler_config;
   Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
@@ -451,6 +470,8 @@ void ForwardingContext::UpdateBeforeForward(std::vector<ForwardRequest>& forward
                   model_input_slot));
   active_slot_ = model_input_slot;
   auto& model_input = model_inputs_[active_slot_];
+  // 本步的 host 形状只写本槽位自己的一份，避免与另一线程并发 forward 互相覆盖。
+  AttentionForwardContext& attn_ctx = attn_ctxs_[model_input_slot];
 
   if (!gpu_input_already_prepared) {
     model_input->SetParseSlot(model_input_slot);
@@ -458,7 +479,7 @@ void ForwardingContext::UpdateBeforeForward(std::vector<ForwardRequest>& forward
   }
 
   // create forward shape tensor
-  attn_ctx_.forward_shape.shape = {
+  attn_ctx.forward_shape.shape = {
       model_input->multi_token_request_num,          // request num use flash_attention kernel
       model_input->multi_token_request_max_tokens,   // max request tokens of request that use flash_attention kernel
       model_input->context_kv_cache_block_num,       // total kv cache block num that use flash_attention kernel
@@ -473,7 +494,7 @@ void ForwardingContext::UpdateBeforeForward(std::vector<ForwardRequest>& forward
       model_input->dp_total_prefix_len,
       model_input->dp_decode_tokens};  // total decode token count (may differ from single_token_request_num in MTP)
 #ifdef ENABLE_ACL
-  attn_ctx_.forward_shape.shape = {
+  attn_ctx.forward_shape.shape = {
       std::max(model_input->multi_token_request_num, model_input->single_token_request_num),
       std::max(model_input->multi_token_request_max_tokens, model_input->single_token_request_max_tokens),
       model_input->context_kv_cache_block_num + model_input->decode_kv_cache_block_num};
@@ -491,22 +512,24 @@ void ForwardingContext::UpdateBeforeForward(std::vector<ForwardRequest>& forward
   //     flash_mla_attention.cpp: shape[11] = dp_total_prefix_len
   //     PagedMlaAttentionLayer: shape[14] = max_context_len (max seq_len across batch,
   //       pre-computed in ModelInput::PrepareATBKVCache so the layer avoids a per-forward host loop).
-  attn_ctx_.forward_shape.shape.push_back(model_input->dp_max_prefix_per_req);
+  attn_ctx.forward_shape.shape.push_back(model_input->dp_max_prefix_per_req);
   // max_context_len is pre-computed in PrepareATBKVCache; stash it at shape[14] for the layer.
-  attn_ctx_.forward_shape.shape.push_back(static_cast<size_t>(model_input->max_context_len));
+  attn_ctx.forward_shape.shape.push_back(static_cast<size_t>(model_input->max_context_len));
 #endif
   // Pass the `use_cache` flag to `flag_tensor_`.
-  attn_ctx_.flag_tensor.template GetPtr<bool>()[0] = model_input->use_cache;
+  attn_ctx.flag_tensor.template GetPtr<bool>()[0] = model_input->use_cache;
 }
 
 void ForwardingContext::UpdateAfterForward(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode) {
+  // 用本线程正在执行的槽位，保证与 UpdateBeforeForward 写的是同一份 forward_shape。
+  AttentionForwardContext& attn_ctx = attn_ctxs_[active_slot_];
   // Cast to float & Copy to logits buffer
   if (run_mode != RunMode::kMain) {
-    attn_ctx_.forward_shape.shape = {forward_reqs[0].logits_offset * draft_vocab_size_ * sizeof(float),
-                                     draft_vocab_size_, draft_vocab_size_pad_};
+    attn_ctx.forward_shape.shape = {forward_reqs[0].logits_offset * draft_vocab_size_ * sizeof(float),
+                                    draft_vocab_size_, draft_vocab_size_pad_};
   } else {
-    attn_ctx_.forward_shape.shape = {forward_reqs[0].logits_offset * vocab_size_ * sizeof(float), vocab_size_,
-                                     vocab_size_pad_};
+    attn_ctx.forward_shape.shape = {forward_reqs[0].logits_offset * vocab_size_ * sizeof(float), vocab_size_,
+                                    vocab_size_pad_};
   }
 }
 

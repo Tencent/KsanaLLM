@@ -24,6 +24,7 @@
 #include "runtime/schedule_output.h"
 #include "runtime/speculative/common/spec_scheduling_info.h"
 #include "runtime/speculative/common/speculative_resource_profile.h"
+#include "utils/clear_cache_stats.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
 #include "utils/singleton.h"
@@ -231,17 +232,36 @@ void ContinuousBatchingBackend::UpdateWithGenerationResult(size_t multi_batch_id
         continue;
       }
 
-#ifdef CLEAR_CACHE
-      if (req->input_tokens.size() == 2 && req->input_tokens[0] == 0 && req->input_tokens[1] == 0) {
+      // 内部清理请求（仅 /clear_cache 路由设置 clear 标记，正常流量无法设置）。
+      if (req->clear_prefix_cache) {
         size_t freed_fa = 0;
         size_t freed_swa = 0;
+        size_t skipped_active_swa = 0;
         auto* prefix_cache_manager_ptr = dynamic_cast<PrefixCacheManager*>(cache_manager.get());
         if (prefix_cache_manager_ptr != nullptr) {
-          prefix_cache_manager_ptr->ClearAllCachedBlocksForTest(freed_fa, freed_swa);
-          KLLM_LOG_WARNING << "CLEAR_CACHE freed FA blocks=" << freed_fa << ", leftover SWA swept=" << freed_swa;
+          prefix_cache_manager_ptr->ClearAllCachedBlocks(freed_fa, freed_swa, skipped_active_swa);
+          KLLM_LOG_WARNING << "clear cache: freed FA blocks=" << freed_fa << ", swept SWA blocks=" << freed_swa
+                           << ", skipped active SWA blocks=" << skipped_active_swa << ", req_id=" << req->req_id
+                           << ", dp_idx=" << dp_idx;
+          REPORT_COUNTER("clear_cache_freed_fa_blocks", freed_fa);
+          REPORT_COUNTER("clear_cache_freed_swa_blocks", freed_swa);
+          REPORT_COUNTER("clear_cache_skipped_active_swa_blocks", skipped_active_swa);
+          // Publish the numbers for /clear_cache (ServingOp::get_last_clear_cache_stats).
+          {
+            auto& stats = GetClearCacheStats();
+            stats.freed_swa_blocks.store(freed_swa, std::memory_order_relaxed);
+            stats.freed_fa_blocks.store(freed_fa, std::memory_order_relaxed);
+            stats.skipped_active_swa_blocks.store(skipped_active_swa, std::memory_order_relaxed);
+            stats.sequence.fetch_add(1, std::memory_order_release);
+          }
+          // Hand the numbers back to the HTTP layer through req_ctx (see KsanaPythonOutput).
+          if (req->req_ctx != nullptr) {
+            (*req->req_ctx)["clear_cache_freed_fa_blocks"] = std::to_string(freed_fa);
+            (*req->req_ctx)["clear_cache_freed_swa_blocks"] = std::to_string(freed_swa);
+            (*req->req_ctx)["clear_cache_skipped_active_swa_blocks"] = std::to_string(skipped_active_swa);
+          }
         }
       }
-#endif
 
       if (IsRequestFinished(req, batch_scheduler_config_)) {
         req->finish_status = Status(RET_SUCCESS);

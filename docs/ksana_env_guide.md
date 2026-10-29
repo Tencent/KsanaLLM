@@ -94,6 +94,9 @@ This document lists all environment variables consumed by the KsanaLLM project (
 | `KSANA_EXECUTOR_MAP` | Path to write executor_map.json after mp.spawn (rank/pid). Unset: no file (serving unchanged). If unset but `KSANA_PERF_RUN_DIR` is set, writes `$KSANA_PERF_RUN_DIR/executor_map.json` | Unset |
 | `KSANA_PERF_RUN_DIR` | Perf-agent run directory; used as default parent for executor_map.json | Unset |
 | `ENABLE_GLOBAL_CACHE_HOOK` | Enable global-cache query/put hook (non pd_v2). When `1`, serving also auto-starts local `mooncake_master` if RPC port is free | `0` |
+| `KSANA_GLOBAL_CACHE_BREAKER_ENABLED` | Master switch for the engine-side global-cache circuit breaker. When `0`, query failures/timeouts never skip the global-cache query entry | `1` |
+| `KSANA_GLOBAL_CACHE_BREAKER_COOLDOWN_MS` | Any single global-cache query failure or timeout trips the engine-side breaker immediately (no threshold, no half-open); the query entry stays cut off for this long before recovering as a whole. Must be `> 0`; `0`, negatives and invalid values fall back to the default | `30000` |
+| `KSANA_GLOBAL_CACHE_GET_TIMEOUT_MS` | Upper bound (ms) for one global-cache **get/query** on the prefill path. Overrides `setting.global_cache_connector.timeout_ms`; final value is clamped to `1..60000` and invalid values keep the yaml/default (`5000`) | `5000` |
 | `DISABLE_WARMUP` | Skip warmup phase during engine init | Unset |
 | `MAX_WARMUP_INPUT_LENGTH` | Override warmup input length upper bound | None |
 

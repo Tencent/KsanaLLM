@@ -7,6 +7,7 @@
 #include "executor/model_executor.h"
 #include "executor/model_sampler.h"
 #include "models/base/base_model.h"
+#include "models/base/forwarding_context.h"
 #include "runtime/executor_infer_request.h"
 #include "runtime/model_input.h"
 #include "runtime/model_instance.h"
@@ -83,6 +84,9 @@ Status DSparkDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferRe
   // Single DSpark forward with non-causal attention.
   std::shared_ptr<NewModelInput> model_input = std::make_shared<NewModelInput>();
   STATUS_CHECK_RETURN(model_builder->BuildModelInput(schedule_output, model_input, RunMode::kDSpark));
+  // DSpark 草稿 forward 跑在 postprocess 线程，与主 forward 存在设备侧重叠：
+  // 使用独立槽位，避免主 forward 重建 attention meta 时覆盖本 forward 仍读取的 device buffer。
+  model_input->slot_index = ForwardingContext::kDraftModelInputSlot;
 
   std::shared_ptr<NewModelOutput> model_output = std::make_shared<NewModelOutput>();
   model_executor->Forward(model_input, hidden_unit, model_output);

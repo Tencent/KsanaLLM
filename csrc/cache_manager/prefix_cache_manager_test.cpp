@@ -3523,3 +3523,42 @@ TEST_F(PrefixCacheManagerEncoderReplaySmallBlockTest, ReplayWindowOomKeepsWindow
     cache_manager_->swa_cache_manager_->FreeSWABlock(fa_id);
   }
 }
+
+// ===========================================================================
+// ClearAllCachedBlocks（本地清理接口的底层实现）
+// ===========================================================================
+
+// 空 cache 上清理：三个计数都回填 0，且不访问空指针（swa_manager 存在）。
+TEST_F(PrefixCacheManagerSWATest, ClearAllCachedBlocksOnEmptyCache) {
+  size_t freed_fa = 123, freed_swa = 456, skipped = 789;
+  cache_manager_->ClearAllCachedBlocks(freed_fa, freed_swa, skipped);
+  EXPECT_EQ(freed_fa, 0u);
+  EXPECT_EQ(freed_swa, 0u);
+  EXPECT_EQ(skipped, 0u);
+}
+
+// 有在途请求时清理：计数按「释放 / 跳过」分别回填，且不抛异常。
+TEST_F(PrefixCacheManagerSWATest, ClearAllCachedBlocksCountsFreedAndSkipped) {
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{1, 80}}, token_ids);
+  int64_t req_id = 1;
+  size_t shared = 0, unique = 0, shared_token = 0;
+  cache_manager_->GetRequestPrefixBlockNumber(req_id, token_ids, token_ids.size(), shared, unique, shared_token);
+  std::vector<int> req_block_ids, swa_req_block_ids;
+  std::vector<size_t> swa_block_idx_offset;
+  int mamba_kv_cache_block_id = -1;
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_id, unique, req_block_ids, swa_req_block_ids, swa_block_idx_offset,
+                                          mamba_kv_cache_block_id)
+                  .OK());
+  bool block_merged = false;
+  ASSERT_TRUE(cache_manager_
+                  ->UpdateRequestTokens(req_id, token_ids, token_ids.size(), req_block_ids, block_merged,
+                                        swa_req_block_ids, swa_block_idx_offset)
+                  .OK());
+
+  size_t freed_fa = 0, freed_swa = 0, skipped = 0;
+  EXPECT_NO_THROW(cache_manager_->ClearAllCachedBlocks(freed_fa, freed_swa, skipped));
+  // 缓存里已有该请求的 FA/SWA 块：清理后计数必须有回填（释放 + 跳过 >= 1）。
+  EXPECT_GE(freed_swa + skipped, 1u);
+}

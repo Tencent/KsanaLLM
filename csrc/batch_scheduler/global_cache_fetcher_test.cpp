@@ -24,6 +24,7 @@
 #include "loguru.hpp"
 #include "profiler/timer.h"
 #include "runtime/infer_request.h"
+#include "global_cache_connector/global_cache_circuit_breaker.h"
 #include "utils/request.h"
 #include "utils/ret_code.h"
 #include "utils/singleton.h"
@@ -361,6 +362,28 @@ TEST_F(FetcherAsyncSimTest, OneDeviceFailedStillCompletes) {
 
   auto completed = fetcher_->TakeCompletedRequests();
   EXPECT_EQ(completed.size(), 1u);
+}
+
+// 真实的单卡失败会把 engine 侧熔断器打开。
+TEST_F(FetcherAsyncSimTest, RealDeviceFailureTripsEngineBreaker) {
+  GlobalCacheCircuitBreaker::Instance().SetConfigForTest(/*enabled=*/true, /*cooldown_ms=*/60000);
+  auto req = MakeFetcherTestRequest(710, InferStage::kContext, 20);
+  InsertPending(req);
+
+  GlobalCacheQueryResult r0;
+  r0.req_id = 710;
+  r0.device_id = 0;
+  r0.success = false;
+  fetcher_->OnDeviceComplete(r0);
+
+  GlobalCacheQueryResult r1;
+  r1.req_id = 710;
+  r1.device_id = 1;
+  r1.success = true;
+  r1.matched_ranges = {0, 9};
+  fetcher_->OnDeviceComplete(r1);
+
+  EXPECT_TRUE(GlobalCacheCircuitBreaker::Instance().IsOpen());
 }
 
 TEST_F(FetcherAsyncSimTest, CachedTokensCollectedFromFirstDevice) {
@@ -736,8 +759,10 @@ TEST_F(SwaFinalizeTest, AdoptedHitDropsSwaBeforeKeepStart) {
   CompleteDevice(3010, 0, {0, 31}, 32);
   CompleteDevice(3010, 1, {0, 31}, 32);
 
-  ASSERT_EQ(fetcher_->TakeCompletedRequests().size(), 1u);
+  // Finalize 只把 L 记在 req 上；drop 等调度器 Take，避免 IPC 线程改无锁 cache 池。
+  EXPECT_EQ(cm->drop_calls, 0);
   EXPECT_EQ(req->global_swa_aligned_hit_len, 32u);
+  ASSERT_EQ(fetcher_->TakeCompletedRequests().size(), 1u);
   EXPECT_EQ(cm->drop_calls, 1);
   EXPECT_EQ(cm->last_req_id, 3010);
   EXPECT_EQ(cm->last_keep_start, 1u);

@@ -384,6 +384,49 @@ TEST_F(InflightResourceManagerTest, GetTypedResourceMissingNameReturnsNull) {
   EXPECT_EQ(nullptr, mgr_->GetTypedResource<CompressorSlotResource>("nonexistent"));
 }
 
+// LiveRequestSet 必须把 running / finish / recompute 三类都算作 live：漏掉任何一类，
+// SweepStale 都会把还在收尾的请求的槽位回收掉。
+TEST_F(InflightResourceManagerTest, LiveRequestSetSeesRunningFinishAndRecompute) {
+  // MakeSO 只允许 finish / recompute 二选一，这里手搭三个列表都在的 ScheduleOutput。
+  ScheduleOutput so;
+  so.executor_running_reqs.push_back(MakeReq(1));
+  so.finish_req_ids.push_back({2});
+  so.recompute_req_ids.push_back({3});
+  LiveRequestSet live(so);
+  EXPECT_TRUE(live.Contains(1));
+  EXPECT_TRUE(live.Contains(2));
+  EXPECT_TRUE(live.Contains(3));
+  EXPECT_FALSE(live.Contains(4));
+}
+
+// 池子耗尽时（free*8 < capacity）对账：不在本轮 live 集合里的请求（块分配失败、
+// 传输失败、全局 cache 准入丢弃等路径离开 running）必须被回收，否则槽位永久泄漏。
+TEST_F(InflightResourceManagerTest, SweepStaleReclaimsLeakedSlotsWhenPoolExhausted) {
+  mgr_->ProcessScheduleOutput(MakeSO({1, 2, 3, 4}));
+  EXPECT_TRUE(slot_res_->Has(1));
+  EXPECT_TRUE(slot_res_->Has(4));
+
+  // 下一轮 running/finish/recompute 都不含 1..4：全部是泄漏槽位，池子已无空闲。
+  mgr_->ProcessScheduleOutput(MakeSO({}));
+  EXPECT_FALSE(slot_res_->Has(1));
+  EXPECT_FALSE(slot_res_->Has(4));
+
+  // 回收后池子可再次分配满。
+  EXPECT_NO_THROW(mgr_->ProcessScheduleOutput(MakeSO({7, 8, 9, 10})));
+  EXPECT_TRUE(slot_res_->Has(7));
+  EXPECT_TRUE(slot_res_->Has(10));
+}
+
+// 对账不能误伤仍在 running 的请求。
+TEST_F(InflightResourceManagerTest, SweepStaleKeepsLiveRequestSlots) {
+  mgr_->ProcessScheduleOutput(MakeSO({1, 2, 3, 4}));
+  mgr_->ProcessScheduleOutput(MakeSO({1, 2, 3, 4}));
+  EXPECT_TRUE(slot_res_->Has(1));
+  EXPECT_TRUE(slot_res_->Has(2));
+  EXPECT_TRUE(slot_res_->Has(3));
+  EXPECT_TRUE(slot_res_->Has(4));
+}
+
 TEST_F(InflightResourceManagerTest, ProcessWithNoResourcesIsNoop) {
   auto empty_mgr = std::make_shared<InflightResourceManager>();
   auto so = MakeSO({1, 2});

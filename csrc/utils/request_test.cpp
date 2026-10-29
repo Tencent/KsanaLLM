@@ -749,28 +749,24 @@ TEST_F(RequestTest, StreamingIteratorIntermediateChunkDoesNotWaitPutDone) {
   EXPECT_TRUE(fixture.request->global_cache_put_pending.load(std::memory_order_acquire));
 }
 
-// 最后一个 chunk / 显式 SnapshotTimestamps 仍会等待 put 完成。
-TEST_F(RequestTest, StreamingIteratorFinalSnapshotWaitsPutDone) {
+// 默认配置下，最后一个 chunk / 显式 SnapshotTimestamps 也不等待 put 完成：
+// 业务连接先结束，Request 由 GlobalCachePutTracker 的 pending_requests_ 持有，
+// 迟到的 put 指标由 [GC-PUT-LATE] 补记。
+TEST_F(RequestTest, StreamingIteratorFinalSnapshotDoesNotWaitPutDone) {
   auto fixture = MakeStreamingRequestForPutWaitTest();
   fixture.request->finisheds = {true};
 
   StreamingIterator iterator(fixture.request, fixture.ksana_python_input);
 
-  std::thread notify_thread([request = fixture.request]() {
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    request->NotifyGlobalCachePutDone();
-  });
-
   const auto start = std::chrono::steady_clock::now();
   KsanaPythonOutput output;
   EXPECT_TRUE(iterator.AddOutput(output));
-  notify_thread.join();
   const auto elapsed_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
 
-  EXPECT_GE(elapsed_ms, 120);
-  EXPECT_FALSE(fixture.request->global_cache_put_pending.load(std::memory_order_acquire));
-  EXPECT_EQ(output.global_cache_put_after_finish_ms, 0.0);
+  EXPECT_LT(elapsed_ms, 200);
+  EXPECT_TRUE(fixture.request->global_cache_put_pending.load(std::memory_order_acquire));
+  EXPECT_EQ(output.global_cache_put_after_finish_ms, -1.0);
 }
 
 }  // namespace ksana_llm

@@ -107,6 +107,15 @@ struct ModelBuffers {
 
 class ForwardingContext {
  public:
+  // ModelInput 槽位分配：
+  //   0 — 主 forward；1 — build-ahead 第二槽（仅 FastPath）；2 — 投机草稿（MTP / DSpark）。
+  // 每个已分配槽位自带一份 SharedAttentionMeta 与 AttentionForwardContext，
+  // 草稿 forward 与主 forward 并发时互不覆盖。
+  static constexpr size_t kMainModelInputSlot = 0;
+  static constexpr size_t kBuildAheadModelInputSlot = 1;
+  static constexpr size_t kDraftModelInputSlot = 2;
+  static constexpr size_t kModelInputSlotCount = 3;
+
   ~ForwardingContext() {}
   void Init(std::shared_ptr<Context> context, int rank, const RuntimeConfig& runtime_config,
             const PipelineConfig& pipeline_config, ForwardingBuffers* buffers, BufferManager* buffer_mgr,
@@ -146,7 +155,8 @@ class ForwardingContext {
  public:
   ForwardingBuffers* GetForwardingBuffers() { return buffers_; }
 
-  AttentionForwardContext& GetAttentionForwardContext() { return attn_ctx_; }
+  // 按当前线程的 active slot 返回对应的 attention forward context。
+  AttentionForwardContext& GetAttentionForwardContext() { return attn_ctxs_[active_slot_]; }
 
   inline const size_t GetAttentionDataParallelSize() { return attn_data_parallel_size_; }
 
@@ -206,10 +216,14 @@ class ForwardingContext {
   // The model input information.
   // 双 ModelInput：slot 0 为默认（慢路径唯一使用），slot 1 仅在 build-ahead 启用时分配。
   // 物理隔离 device tensor, 不做 buffer 复用 (开发简洁优先, 可接受额外显存开销)。
-  std::array<std::shared_ptr<ModelInput>, 2> model_inputs_;
+  std::array<std::shared_ptr<ModelInput>, kModelInputSlotCount> model_inputs_;
 
-  // 当前激活的 ModelInput 槽位编号。slow path 恒为 0。
-  size_t active_slot_ = 0;
+  // 每个槽位独立的一份 attention forward context（forward_shape / flag_tensor）。
+  std::array<AttentionForwardContext, kModelInputSlotCount> attn_ctxs_;
+
+  // 当前线程激活的 ModelInput 槽位编号。slow path 恒为 0。
+  // 必须 thread_local：主 forward 与投机草稿 forward 在不同线程并发。
+  static thread_local size_t active_slot_;
 
   // The model output.
   std::shared_ptr<ModelOutput> model_output_;
@@ -223,8 +237,7 @@ class ForwardingContext {
   // Attention data parallel size
   size_t attn_data_parallel_size_ = 1;
 
-  // Extra attributes for attention
-  AttentionForwardContext attn_ctx_;
+  // Extra attributes for attention（按 ModelInput 槽位各一份，见 attn_ctxs_ 声明）
 
   // Buffers for temporary buffers during the whole model inference
   ForwardingBuffers* buffers_ = nullptr;

@@ -105,23 +105,26 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
 
       // Prepare buffers, build attention meta, and parse model input.
       //
-      // UpdateBeforeForward internally calls ParseFromRequests -> PrepareMainForwardGather ->
-      // MtpGatherIndexBuilder::UpdateMainForward, which is meant to run ONLY for the actual main
-      // forward (recording each request's starting position in the main-forward batch). But
-      // ParseFromRequests is shared with the MTP forward path, so without guarding this, every
-      // MTP step here would call UpdateMainForward again with this step's (tiny decode) batch,
-      // clobbering the end-position that the previous step's BuildGatherIndices just computed —
-      // corrupting the gather index for all steps after the first. Detach the external gather
-      // index builder for the duration of this call so UpdateMainForward becomes a no-op here,
-      // then re-attach it before PrepareDraftGatherIndices, which is the call that actually
-      // needs it (to consume the position recorded by the real main forward / previous step).
-      auto* gather_idx_builder = fwd_ctx->GetModelInput(0)->GetExternalGatherIdxBuilder();
-      fwd_ctx->GetModelInput(0)->SetExternalGatherIdxBuilder(nullptr);
-      fwd_ctx->UpdateBeforeForward(model_input->reqs, model_input->run_mode, /*model_input_slot=*/0,
+      // 草稿 forward 使用独立的 ModelInput 槽位（kDraftModelInputSlot），与主 forward 各持一份
+      // SharedAttentionMeta / AttentionForwardContext；gather builder 仍归主槽所有（主 forward 用它
+      // 记录每个请求在本 batch 的起始位置），草稿步只借用。
+      //
+      // UpdateBeforeForward 内部按 run_mode 分派：kNextN -> ParseFromRequests ->
+      // PrepareDraftGatherIndices (BuildGatherIndices)，其它 -> PrepareMainForwardGather。
+      // 本循环里 builder 在第 0 步之后就一直挂在草稿槽上，所以必须先摘再调：
+      // 否则 parse 内部先 BuildGatherIndices 一次，下面显式那次再算一次。BuildGatherIndices
+      // 不幂等（它读记录的起点后立刻把起点覆写成本步末行），第二次会以本步输出行为起点，
+      // gather 取错行，草稿接受率静默变差（不会崩）。
+      auto* gather_idx_builder =
+          fwd_ctx->GetModelInput(ForwardingContext::kMainModelInputSlot)->GetExternalGatherIdxBuilder();
+      fwd_ctx->GetModelInput(ForwardingContext::kDraftModelInputSlot)->SetExternalGatherIdxBuilder(nullptr);
+      fwd_ctx->UpdateBeforeForward(model_input->reqs, model_input->run_mode,
+                                   /*model_input_slot=*/ForwardingContext::kDraftModelInputSlot,
                                    /*gpu_input_already_prepared=*/false);
-      fwd_ctx->GetModelInput()->SetExternalGatherIdxBuilder(gather_idx_builder);
+      auto& draft_input = fwd_ctx->GetModelInput(ForwardingContext::kDraftModelInputSlot);
+      draft_input->SetExternalGatherIdxBuilder(gather_idx_builder);
       // Build draft gather indices (replaces the removed is_mtp_step=true path).
-      fwd_ctx->GetModelInput()->PrepareDraftGatherIndices(model_input->reqs);
+      draft_input->PrepareDraftGatherIndices(model_input->reqs);
 
       // Run forward pipeline: Embed → MTP Layer → SaveNextStepHidden → MHC/Norm →
       // SaveNextStepNormedHidden → LmHeadPost.
@@ -222,6 +225,12 @@ void MtpDecoder::PrepareForMainForward(ForwardingContext& fwd_ctx) {
   }
 
   // Inject the gather index builder into ModelInput.
+  //
+  // 注意线程亲和：这里用 GetModelInput()（= 本线程的 active_slot_）拿实例，依赖
+  // PrepareForMainForward 只在 execute 线程（ExecutorRuntime::Forward）调用，且该线程的
+  // active_slot_ 停在主槽。草稿 forward 在 postprocess 线程跑、只改自己的 thread_local 槽位，
+  // 所以不会串到这里。若将来把 MTP 挪到别的线程或复用同一线程跑草稿，必须改成显式
+  // GetModelInput(ForwardingContext::kMainModelInputSlot)。
   if (gather_idx_builder_) {
     fwd_ctx.GetModelInput()->SetExternalGatherIdxBuilder(gather_idx_builder_.get());
     // Drop positions from the previous scheduling step. The builder now updates its map in place per stage

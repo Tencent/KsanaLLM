@@ -151,8 +151,6 @@ static GlobalCacheConnectorConfig ParseConnectorConfig(const YAML::Node& root, i
   cfg.rdma_devices = YamlGet<std::string>(root, "setting.global_cache_connector.rdma_devices", "");
   cfg.master_server_addr =
       YamlGet<std::string>(root, "setting.global_cache_connector.master_server_addr", "127.0.0.1:50051");
-  cfg.global_segment_size =
-      YamlGet<size_t>(root, "setting.global_cache_connector.global_segment_size", 16 * 1024 * 1024);
   cfg.local_buffer_size = YamlGet<size_t>(root, "setting.global_cache_connector.local_buffer_size", 16 * 1024 * 1024);
   size_t yaml_max = YamlGet<size_t>(root, "setting.batch_scheduler.max_step_tokens", static_cast<size_t>(num_tokens));
   cfg.max_step_tokens = std::max(yaml_max, static_cast<size_t>(num_tokens));

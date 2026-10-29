@@ -15,6 +15,7 @@
 #include "ipc/ipc_func_wrapper.h"
 #include "profiler/reporter.h"
 #include "profiler/timer.h"
+#include "global_cache_connector/global_cache_circuit_breaker.h"
 #include "utils/logger.h"
 #include "utils/singleton.h"
 #include "utils/string_utils.h"
@@ -85,6 +86,41 @@ void GlobalCacheFetcher::Stop() {
   }
 }
 
+// 不走远端：仅用本地 prefix 命中更新 workload 后直接完成请求（无 IPC 后端，或熔断窗口内）。
+void GlobalCacheFetcher::CompleteWithLocalCache(std::shared_ptr<InferRequest> req, size_t local_cached_len) {
+  const size_t input_token_num = req->GetPrefillingTokens().size();
+  const size_t seq_len = req->GetPlanningSequenceLen();
+  KLLM_LOG_DEBUG << "GlobalCacheFetcher: req_id=" << req->req_id << ", input_tokens=" << input_token_num
+                 << ", seq_len=" << seq_len << ", local_cache=" << local_cached_len
+                 << ", global_cache=0, total_cached=" << local_cached_len
+                 << ", remaining_prefill=" << (seq_len > local_cached_len ? seq_len - local_cached_len : 0)
+                 << ", full_hit=" << (local_cached_len >= seq_len);
+  UpdateRequestWorkload(req, local_cached_len);
+
+  const int64_t req_id = req->req_id;
+  const bool success = !req->finished;
+  CompletionCallback cb;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (req->finished) {
+      rejected_requests_.push_back(std::move(req));
+    } else {
+      completed_requests_.push_back(std::move(req));
+    }
+    cb = completion_callback_;
+  }
+
+  // 异步模式下 GlobalCacheQueryHook 不 drain completed_requests_，只靠完成回调唤醒调度器
+  // （见 hook 的 Process 注释）。熔断跳过分支原本只入队不发回调，请求被标成
+  // kWaitAsyncResult 后再没人取 → 熔断一打开，所有并发槽位永久挂在 preprocessing。
+  // 这里与 OnDeviceComplete 对齐，在锁外补发同样的回调。
+  // 同步模式不发：hook 会在 Process 里直接 TakeCompletedRequests，重复回调会多投一次
+  // AsyncTaskFinished 事件（该请求已被消费，属无意义唤醒）。
+  if (IsAsync() && cb) {
+    cb(req_id, success);
+  }
+}
+
 void GlobalCacheFetcher::SubmitRequest(std::shared_ptr<InferRequest> req) {
   // V1 prefill 角色: 只负责计算首 token, 调度前将 max_new_tokens 限制为 1.
   // pd_v2_prefill 不在此处限制 (pd_v2 自己控制 sampling).
@@ -97,20 +133,17 @@ void GlobalCacheFetcher::SubmitRequest(std::shared_ptr<InferRequest> req) {
 
   // 没有 ipc_func_wrapper_ 说明未配置全局 cache 后端，仅基于本地 cache 更新 workload 后直接完成。
   if (!ipc_func_wrapper_) {
-    size_t input_token_num = req->GetPrefillingTokens().size();
-    size_t seq_len = req->GetPlanningSequenceLen();
-    KLLM_LOG_DEBUG << "GlobalCacheFetcher: req_id=" << req->req_id << ", input_tokens=" << input_token_num
-                   << ", seq_len=" << seq_len << ", local_cache=" << local_cached_len
-                   << ", global_cache=0, total_cached=" << local_cached_len
-                   << ", remaining_prefill=" << (seq_len > local_cached_len ? seq_len - local_cached_len : 0)
-                   << ", full_hit=" << (local_cached_len >= seq_len);
-    UpdateRequestWorkload(req, local_cached_len);
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (req->finished) {
-      rejected_requests_.push_back(std::move(req));
-    } else {
-      completed_requests_.push_back(std::move(req));
-    }
+    CompleteWithLocalCache(std::move(req), local_cached_len);
+    return;
+  }
+
+  // 熔断窗口内直接按本地命中完成：不再发 IPC，避免查询任务在 long-task 队列里继续堆积。
+  // 退避窗口到期后 ShouldSkip 会放行一个「探活」请求（单飞），成功即复位熔断。
+  GlobalCacheCircuitBreaker& breaker = GlobalCacheCircuitBreaker::Instance(GlobalCacheCircuitBreaker::Op::kGet);
+  if (breaker.ShouldSkip()) {
+    KLLM_LOG_DEBUG << "GlobalCacheFetcher: skip global cache get, circuit open, remaining_ms="
+                   << breaker.SkipRemainingMs() << ", req_id=" << req->req_id;
+    CompleteWithLocalCache(std::move(req), local_cached_len);
     return;
   }
 
@@ -309,6 +342,15 @@ void GlobalCacheFetcher::OnDeviceComplete(const GlobalCacheQueryResult& result) 
                      << pending.devices_completed << "/" << pending.total_devices << ", success=" << result.success;
 
   if (pending.devices_completed >= pending.total_devices) {
+    // 熔断只做在 engine 的查询入口上：这里只统计真实的远端失败。
+    GlobalCacheCircuitBreaker& breaker = GlobalCacheCircuitBreaker::Instance(GlobalCacheCircuitBreaker::Op::kGet);
+    if (!pending.all_success) {
+      breaker.ReportFailure("get", "device query failed, req_id=" + std::to_string(result.req_id),
+                            now_us - pending.submit_time_us);
+    } else {
+      // 成功立刻复位：探活成功或正常恢复时，下一个退避阶梯重新从 base 开始。
+      breaker.ReportSuccess();
+    }
     FinalizePendingLocked(it, lock);
   }
 }
@@ -321,7 +363,7 @@ void GlobalCacheFetcher::FinalizePendingLocked(std::unordered_map<int64_t, Pendi
   size_t local_cached_len = pending.req->GetPlanningWorkload().prefill_start_offset;
   size_t total_cached_len = local_cached_len;
 
-  // 仅当各卡 L 一致且与主 KV 连续前缀对齐时非 0；随后写入 global_swa_aligned_hit_len 并 drop SWA。
+  // 仅当各卡 L 一致且与主 KV 连续前缀对齐时非 0；只写到 req，改池推迟到调度器 Take*。
   size_t swa_aligned_hit_len = 0;
 
   if (pending.all_success && !pending.per_device_ranges.empty()) {
@@ -384,7 +426,6 @@ void GlobalCacheFetcher::FinalizePendingLocked(std::unordered_map<int64_t, Pendi
       (swa_aligned_hit_len > 0 && pending.req->GetPlanningWorkload().prefill_start_offset == swa_aligned_hit_len)
           ? swa_aligned_hit_len
           : 0;
-  DropUnbackedSwaAfterAdoptedHit(pending.req);
 
   bool success = !pending.req->finished;
   if (success) {
@@ -405,6 +446,7 @@ void GlobalCacheFetcher::FinalizePendingLocked(std::unordered_map<int64_t, Pendi
   }
 }
 
+// 仅由 Take* 在 fetcher mutex_ 外调用。失败 abort：留下错误绑定比静默继续更安全。
 void GlobalCacheFetcher::DropUnbackedSwaAfterAdoptedHit(std::shared_ptr<InferRequest>& req) {
   // L=0 表示没有采纳全局 SWA 命中；无 cache_manager 时无法改池内绑定（单测旁路）。
   if (req->global_swa_aligned_hit_len == 0 || req->cache_manager == nullptr) {
@@ -480,6 +522,12 @@ void GlobalCacheFetcher::SweepTimeouts() {
 
     // 强制按失败收尾：保留已收到的部分命中区间，但 all_success=false 不再扩展 global prefix
     pending.all_success = false;
+    // 查询超时同样是链路不稳定的信号：计入熔断，避免后续请求继续排在队列里等超时。
+    GlobalCacheCircuitBreaker::Instance(GlobalCacheCircuitBreaker::Op::kGet)
+        .ReportFailure("get-timeout",
+                       "devices done " + std::to_string(pending.devices_completed) + "/" +
+                           std::to_string(pending.total_devices),
+                       now_us - pending.submit_time_us);
     pending.devices_completed = pending.total_devices;
     if (pending.last_done_us < 0) {
       pending.last_done_us = now_us - pending.submit_time_us;
@@ -644,10 +692,16 @@ void GlobalCacheFetcher::UpdateRequestWorkload(std::shared_ptr<InferRequest>& re
                  << ", prefill_token_num=" << planning_workload.prefill_token_num;
 }
 
+// swap 后锁外 drop：L 已在 req 上；改 SWA 池必须与 Allocate / UpdateRequestTokens 同线程。
 std::vector<std::shared_ptr<InferRequest>> GlobalCacheFetcher::TakeCompletedRequests() {
-  std::lock_guard<std::mutex> lock(mutex_);
   std::vector<std::shared_ptr<InferRequest>> result;
-  result.swap(completed_requests_);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    result.swap(completed_requests_);
+  }
+  for (auto& req : result) {
+    DropUnbackedSwaAfterAdoptedHit(req);
+  }
   return result;
 }
 
@@ -732,10 +786,16 @@ void GlobalCacheQueryCollector::Stop() {
   }
 }
 
+// 与 TakeCompletedRequests 相同：rejected 若已写 L，也必须在锁外 drop。
 std::vector<std::shared_ptr<InferRequest>> GlobalCacheFetcher::TakeRejectedRequests() {
-  std::lock_guard<std::mutex> lock(mutex_);
   std::vector<std::shared_ptr<InferRequest>> result;
-  result.swap(rejected_requests_);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    result.swap(rejected_requests_);
+  }
+  for (auto& req : result) {
+    DropUnbackedSwaAfterAdoptedHit(req);
+  }
   return result;
 }
 

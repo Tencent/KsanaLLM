@@ -1,0 +1,113 @@
+diff --git a/mooncake-store/include/real_client.h b/mooncake-store/include/real_client.h
+index f3f51b0a..ef29fcb6 100644
+--- a/mooncake-store/include/real_client.h
++++ b/mooncake-store/include/real_client.h
+@@ -5,6 +5,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <csignal>
++#include <sys/mman.h>
+ #include <functional>
+ #include <map>
+ #include <memory>
+@@ -887,6 +888,16 @@ class RealClient : public PyClient {
+         }
+     };
+ 
++    // 非 hugetlb 的段改为匿名 mmap 分配，必须用 munmap 释放；size 是实际映射长度。
++    struct MmapSegmentDeleter {
++        size_t size = 0;
++        void operator()(void *ptr) const {
++            if (ptr && size > 0) {
++                munmap(ptr, size);
++            }
++        }
++    };
++
+     struct HugepageSegmentDeleter {
+         size_t size = 0;
+         void operator()(void *ptr) const {
+@@ -938,6 +949,7 @@ class RealClient : public PyClient {
+     std::vector<std::unique_ptr<void, HugepageSegmentDeleter>>
+         hugepage_segment_ptrs_;
+     std::vector<std::unique_ptr<void, SegmentDeleter>> segment_ptrs_;
++    std::vector<std::unique_ptr<void, MmapSegmentDeleter>> mmap_segment_ptrs_;
+     std::vector<std::unique_ptr<void, AscendSegmentDeleter>>
+         ascend_segment_ptrs_;
+     std::vector<std::unique_ptr<void, UbSegmentDeleter>> ub_segment_ptrs_;
+diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
+index 229dfd45..28b124f4 100644
+--- a/mooncake-store/src/real_client.cpp
++++ b/mooncake-store/src/real_client.cpp
+@@ -966,6 +966,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
+         const bool parallel_hugetlb_population =
+             protocol == "rdma" && should_use_hugepage;
+ 
++        // 非 hugetlb 段的 mmap 粒度：2MB，兼顾 MR 注册与页对齐。
++        static constexpr size_t kSegmentMmapAlignment = 2UL * 1024 * 1024;
+         while (global_segment_size > 0) {
+             size_t segment_size =
+                 GetNextSegmentSize(global_segment_size, split_limit, alignment);
+@@ -978,6 +980,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
+ 
+             size_t mapped_size = segment_size;
+             void *ptr = nullptr;
++            bool used_mmap = false;
+             std::string seg_location = kWildcardLocation;
+ 
+             if (!seg_numa_nodes.empty()) {
+@@ -1006,6 +1009,31 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
+                     mapped_size = actual_size;
+                 }
+ #endif
++            } else if (this->protocol == "rdma" || this->protocol == "tcp") {
++                // 大段（256GB 级）改用匿名 mmap：避免 glibc 堆在大段上的碎片与慢路径。
++                // 映射长度按 2MB 对齐，满足 RDMA MR 注册的粒度要求。
++                used_mmap = true;
++                mapped_size = align_up(segment_size, kSegmentMmapAlignment);
++                void *map_ptr =
++                    mmap(nullptr, mapped_size, PROT_READ | PROT_WRITE,
++                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++                if (map_ptr == MAP_FAILED) {
++                    LOG(ERROR) << "mmap segment failed, size=" << mapped_size
++                               << ", errno=" << errno << " ("
++                               << strerror(errno) << ")";
++                    ptr = nullptr;
++                } else {
++                    ptr = map_ptr;
++                    // THP 下 256GB 段被折叠成 2MB 页后，缺页会退化为同步 direct
++                    // compaction 并持有 mmap_lock，整个进程（含心跳线程）可能卡住
++                    // 几十秒，master 判 client 过期 -> TRANSFER_FAIL。显式关掉 THP。
++                    if (madvise(ptr, mapped_size, MADV_NOHUGEPAGE) != 0) {
++                        LOG(WARNING) << "madvise(MADV_NOHUGEPAGE) failed, size="
++                                     << mapped_size << ", errno=" << errno
++                                     << " (" << strerror(errno)
++                                     << "); segment may be backed by THP";
++                    }
++                }
+             } else {
+                 ptr = allocate_buffer_allocator_memory(segment_size,
+                                                        this->protocol);
+@@ -1041,6 +1069,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
+                 // munmap cleanup
+                 hugepage_segment_ptrs_.emplace_back(
+                     ptr, HugepageSegmentDeleter{mapped_size});
++            } else if (used_mmap) {
++                mmap_segment_ptrs_.emplace_back(
++                    ptr, MmapSegmentDeleter{mapped_size});
+             } else {
+ #ifdef USE_VRAM_SEGMENT
+                 vram_segment_ptrs_.emplace_back(ptr);
+@@ -1397,10 +1428,12 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
+     if (!setup_segments_safe_to_free || setup_segment_memory_must_leak_) {
+         for (auto &ptr : hugepage_segment_ptrs_) ptr.release();
+         for (auto &ptr : segment_ptrs_) ptr.release();
++        for (auto &ptr : mmap_segment_ptrs_) ptr.release();
+         setup_segment_memory_must_leak_ = false;
+     }
+     hugepage_segment_ptrs_.clear();
+     segment_ptrs_.clear();
++    mmap_segment_ptrs_.clear();
+     ub_segment_ptrs_.clear();
+ #ifdef USE_VRAM_SEGMENT
+     vram_segment_ptrs_.clear();

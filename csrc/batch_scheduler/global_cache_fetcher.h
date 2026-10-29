@@ -77,9 +77,9 @@ class GlobalCacheQueryCollector {
 //   1. PrepareRequest 完成后 SubmitRequest（要等齐的卡数 = 机器数 × 每机卡数）。
 //   2. 本机只向自己的卡发 IPC；多机时再把同一套 block id 发给各 worker。
 //   3. 每张卡完成时 OnDeviceComplete（多机时卡号必须是全局编号）。
-//   4. 收齐后 Finalize：主 KV 取各卡最短命中；SWA 各卡对齐长度必须一致，否则整段放弃。
-//      采纳 L 后按 L-W 释放命中范围内未写入的 SWA，再进入 completed 队列。
-//   5. 调度线程通过 TakeCompletedRequests 取出已完成的请求。
+//   4. 收齐后 Finalize（IPC/timeout）：只把 L 写到 req->global_swa_aligned_hit_len 并入队，不改 cache 池。
+//   5. 调度线程 TakeCompletedRequests / TakeRejectedRequests：按 L-W drop unbacked SWA
+//      （与 Put Drain 一样，须与 Allocate / UpdateRequestTokens 同持 infer_request_mutex_）。
 class GlobalCacheFetcher {
  public:
   // role:
@@ -105,7 +105,7 @@ class GlobalCacheFetcher {
   // 非法或已经记过的卡号直接丢掉，避免先补了失败、后又收到成功而记两次。
   void OnDeviceComplete(const GlobalCacheQueryResult& result);
 
-  // 取出所有已完成全局 cache 拉取的请求（由调度线程调用）。
+  // 调度器取出已完成请求。swap 后在 fetcher 锁外按 req 上的 L drop unbacked SWA。
   std::vector<std::shared_ptr<InferRequest>> TakeCompletedRequests();
 
   // 是否还有正在传输中的请求。
@@ -138,7 +138,7 @@ class GlobalCacheFetcher {
                            size_t max_cached_len, std::vector<int>* sent_node_ranks)>;
   void SetRemoteQueryFn(RemoteQueryFn fn);
 
-  // 取出被拒绝的请求（由 hook 的 UpdateAsyncResult 使用）
+  // 调度器取出被拒绝的请求。若已写 L，同样在 fetcher 锁外 drop。
   std::vector<std::shared_ptr<InferRequest>> TakeRejectedRequests();
 
   // Exposed for unit tests.
@@ -156,6 +156,13 @@ class GlobalCacheFetcher {
                              size_t swa_aligned_hit_len = 0);
 
  private:
+  // 不走远端：仅用本地 prefix 命中更新 workload，然后把请求放进 completed/rejected 队列。
+  // 两条路径共用：未配置 IPC 后端，或全局 cache 熔断窗口内跳过查询。
+  // 异步模式（IsAsync()）下入队后还要在锁外补发 completion_callback_，与 OnDeviceComplete
+  // 对齐：hook 只在同步模式 drain 队列，异步模式全靠这个回调唤醒，漏发会让请求永久挂起。
+  // 同步模式不发回调（hook 直接 TakeCompletedRequests），避免重复唤醒。
+  void CompleteWithLocalCache(std::shared_ptr<InferRequest> req, size_t local_cached_len);
+
   // 单个请求的异步拉取跟踪信息
   struct PendingRequest {
     std::shared_ptr<InferRequest> req;
@@ -201,13 +208,14 @@ class GlobalCacheFetcher {
   static size_t GetAllDevicesContiguousPrefixLen(const std::vector<std::vector<int>>& per_device_ranges,
                                                  size_t local_cached_len);
 
-  // 收齐各卡（或超时强制失败）后更新 workload、释放未写入的 SWA、移出 pending，并在锁外触发 callback。
+  // 收齐各卡（或超时强制失败）后更新 workload、把 L 记在 req 上、移出 pending，锁外触发 callback。
+  // 不在此处 DropUnbacked：本函数跑在 IPC/timeout 线程，cache_manager 无锁。
   // 调用方持有 mutex_；本函数可能 unlock。
   void FinalizePendingLocked(std::unordered_map<int64_t, PendingRequest>::iterator it,
                              std::unique_lock<std::mutex>& lock);
 
-  // 全局命中已写入 workload 后、进入 completed 队列前调用。
-  // keep_start = hit_block_num - W；无 cache_manager 时跳过（单测旁路 / 未准入）。
+  // 按 req->global_swa_aligned_hit_len 算 keep_start=hit_block_num-W 并 DropUnbackedSwaBlocks。
+  // 仅 TakeCompletedRequests / TakeRejectedRequests 在 fetcher mutex_ 外调用。
   void DropUnbackedSwaAfterAdoptedHit(std::shared_ptr<InferRequest>& req);
 
   void TimeoutLoop();

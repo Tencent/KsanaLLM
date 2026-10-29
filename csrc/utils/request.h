@@ -5,7 +5,6 @@
 
 #include <sys/stat.h>
 #include <atomic>
-#include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <unordered_map>
@@ -142,6 +141,10 @@ struct KsanaPythonInput {
   // If return cache hit status
   bool return_cache_stat = false;
 
+  // 内部清理标记（仅 /clear_cache 路由置 true）。正常流量的 Python 层不会从请求体读取该字段，
+  // 因此客户端无法设置它；调度器看到 clear=true 时才清理前缀 cache。
+  bool clear = false;
+
   // The tokens of this request.
   std::vector<int> input_tokens;
 
@@ -246,6 +249,8 @@ class Request {
   // Flexible cache v1: (prefix_len, prefix_len + flexible_len), hit [prefix_len, prefix_len + flexible_len)
   // Flexible cache v2: (start1, end1), (start2, end2), ..., hit [start1, end1), [start2, end2), ...
   bool return_cache_stat;
+  // 内部清理标记，由 KsanaPythonInput::clear 拷贝而来；调度器据此执行前缀 cache 清理。
+  bool clear_prefix_cache = false;
   std::vector<std::pair<size_t, size_t>> cache_stat;
 
   // The config of sampling.
@@ -279,10 +284,6 @@ class Request {
   std::atomic<int> global_cache_put_swa_blocks{0};  // SWA：远端 miss 且 BatchPut 成功的 block 数（跨卡求和）
   std::atomic<uint64_t> global_cache_put_done_time_us{0};  // all-device put done; 0 = no put / unknown
   std::atomic<bool> global_cache_put_pending{false};       // true while put registered and not finished
-
-  // Wait until put completes (or timeout). Used by access-log snapshot so put_after_finish_ms is accurate.
-  void WaitGlobalCachePutDone(int timeout_ms = 30000) const;
-  void NotifyGlobalCachePutDone();
 
   // The finish status of this request.
   Status finish_status;
@@ -350,8 +351,6 @@ class Request {
 
  private:
   // Protects Wait/Notify for global_cache_put_pending.
-  mutable std::mutex global_cache_put_mu_;
-  mutable std::condition_variable global_cache_put_cv_;
 
   // The id generator
   inline static IdGenerator id_generator_;
@@ -380,6 +379,12 @@ struct KsanaPythonOutput {
   // ms from finish_time to put_done when put finished after the request; 0 if put already done
   // (or no put); -1 if put still pending after wait timeout.
   double global_cache_put_after_finish_ms = 0.0;
+
+  // Prefix-cache clear metrics. Filled only for the internal /clear_cache trigger, from the
+  // req_ctx values the scheduler writes when the clear request finishes.
+  int64_t clear_cache_freed_fa_blocks = 0;
+  int64_t clear_cache_freed_swa_blocks = 0;
+  int64_t clear_cache_skipped_active_swa_blocks = 0;
 
   // Cumulative draft acceptance stats over the request lifetime, for access-log hit-rate.
   int draft_hit_tokens = 0;  // accepted draft tokens

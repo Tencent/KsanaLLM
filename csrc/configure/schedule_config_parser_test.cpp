@@ -2376,7 +2376,6 @@ TEST_F(ScheduleConfigParserTest, GlobalCacheConnectorFullConfig) {
   file << "    protocol: rdma\n";
   file << "    rdma_devices: mlx5_0\n";
   file << "    master_server_addr: \"10.0.0.2:50051\"\n";
-  file << "    global_segment_size: 33554432\n";
   file << "    local_buffer_size: 33554432\n";
   file << "model_spec:\n";
   file << "  base_model:\n";
@@ -2404,7 +2403,6 @@ TEST_F(ScheduleConfigParserTest, GlobalCacheConnectorFullConfig) {
   EXPECT_EQ(config.protocol, "rdma");
   EXPECT_EQ(config.rdma_devices, "mlx5_0");
   EXPECT_EQ(config.master_server_addr, "10.0.0.2:50051");
-  EXPECT_EQ(config.global_segment_size, 33554432u);
   EXPECT_EQ(config.local_buffer_size, 33554432u);
 }
 
@@ -2450,17 +2448,19 @@ TEST_F(ScheduleConfigParserTest, GlobalCacheConnectorDefaults) {
 
   EXPECT_EQ(config.service_endpoint, "localhost:9999");
   EXPECT_EQ(config.backend_type, "mooncake");
-  EXPECT_EQ(config.timeout_ms, 5000);
+  // get 超时默认 1500 -> 2000ms：commit cd48444b8「get/put 超时预算改为按工作量推导，
+  // 默认值大幅下调」，实际预算由 budget_* 模型算出，本字段只是硬上限。
+  EXPECT_EQ(config.timeout_ms, global_cache_defaults::kGetTimeoutMs);
   EXPECT_EQ(config.max_retry, 3);
-  EXPECT_EQ(config.fetch_thread_num, 4);
-  EXPECT_EQ(parser_->GetLongTaskThreadNum(), 4);
+  EXPECT_EQ(config.fetch_thread_num, global_cache_defaults::kFetchThreadNum);
+  EXPECT_EQ(parser_->GetLongTaskThreadNum(), 8);
   EXPECT_EQ(config.role, "");
   EXPECT_EQ(config.protocol, "tcp");
   EXPECT_EQ(config.rdma_devices, "");
   EXPECT_EQ(config.master_server_addr, "127.0.0.1:50051");
-  EXPECT_EQ(config.global_segment_size, 100ULL * 1024 * 1024 * 1024);
-  EXPECT_EQ(config.local_buffer_size, 67108864ULL);
-  EXPECT_EQ(config.swa_tail_block_num, 2);
+  EXPECT_EQ(config.local_buffer_size, global_cache_defaults::kLocalBufferSize);
+  EXPECT_EQ(config.swa_tail_block_num, global_cache_defaults::kSwaTailBlockNum);
+  EXPECT_EQ(config.budget_min_ms, global_cache_defaults::kBudgetMinMs);
 }
 
 TEST_F(ScheduleConfigParserTest, LongTaskAndFetchThreadNumAlignToMax) {

@@ -14,6 +14,33 @@ from distutils.file_util import copy_file
 from setuptools import setup, Extension
 from setuptools.command.build_ext import build_ext as build_ext_orig
 
+# ---------- wheel 打包压缩级别（只影响打包，不影响编译）----------
+# 打包时间几乎全花在对 libtorch_serving.so（约 3.8 GB）做 deflate：
+#   level 6（Python 默认）：约 162 s；level 1：约 85 s；level 0：几乎不压缩。
+# 默认降到 1 —— 打包快一半，包体积只增加约 4%（1.66 GB → 1.73 GB）。
+# 需要最小体积时：WHL_COMPRESS_LEVEL=6；需要最快：WHL_COMPRESS_LEVEL=0。
+try:
+    import zipfile as _zipfile
+
+    _whl_compress_level = os.environ.get("WHL_COMPRESS_LEVEL", "1").strip()
+    if _whl_compress_level and int(_whl_compress_level) != 6:
+        _zipfile_orig_init = _zipfile.ZipFile.__init__
+
+        def _zipfile_init(self, file, mode="r", compression=_zipfile.ZIP_STORED,
+                          allow_zip64=True, compresslevel=None, **kwargs):
+            # zipfile 上游用 allowZip64 关键字传参，这里保持与之兼容。
+            allow_zip64 = kwargs.pop("allowZip64", allow_zip64)
+            if compression == _zipfile.ZIP_DEFLATED and compresslevel is None:
+                compresslevel = int(_whl_compress_level)
+            return _zipfile_orig_init(self, file, mode, compression, allow_zip64,
+                                      compresslevel, **kwargs)
+
+        _zipfile.ZipFile.__init__ = _zipfile_init
+        print(f"[setup.py] wheel deflate level = {_whl_compress_level} "
+              f"(可用 WHL_COMPRESS_LEVEL 覆盖，6=默认体积优先)")
+except (ImportError, ValueError, TypeError, AttributeError, OSError) as _e:  # 压缩级别调整失败绝不影响打包本身
+    print(f"[setup.py] wheel compression hook skipped: {_e}")
+
 
 # Custom flags recognized by this setup script (consumed here and stripped from
 # sys.argv so setuptools does not treat them as unknown options):

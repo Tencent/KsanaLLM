@@ -31,6 +31,7 @@
 #include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/deepseek_v4/deepseek_v4_config.h"
 #include "models/deepseek_v41/deepseek_v41_config.h"
+#include "global_cache_connector/global_cache_circuit_breaker.h"
 #include "utils/logger.h"
 #include "utils/optional_file.h"
 #include "utils/ret_code.h"
@@ -2165,12 +2166,34 @@ void ScheduleConfigParser::InitGlobalCacheConnectorConfig(YamlReader &yaml_reade
   global_cache_connector_config_.service_endpoint = endpoint;
   global_cache_connector_config_.backend_type = yaml_reader.GetScalar<std::string>(
       yaml_reader.GetRootNode(), "setting.global_cache_connector.backend_type", "mooncake");
-  global_cache_connector_config_.timeout_ms =
-      yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.global_cache_connector.timeout_ms", 5000);
+  // GET（全局 cache 查询）超时。查询在 prefill 的关键路径上同步等待，所以按"卡死上限"处理：
+  // yaml 的 timeout_ms 是**硬上限**（实际生效预算按工作量动态推导，见 budget_* 配置），
+  // 最终值必须 > 0 且不超过 kMaxGlobalCacheGetTimeoutMs，避免误配把请求路径拖死。
+  // 默认值取测试标定值 1500ms 上浮约 30%（不配置也能直接用）。
+  // 默认值/上限统一在 global_cache_connector_types.h 的 global_cache_defaults 里定义。
+  constexpr int kDefaultGlobalCacheGetTimeoutMs = global_cache_defaults::kGetTimeoutMs;
+  constexpr int kMaxGlobalCacheGetTimeoutMs = global_cache_defaults::kMaxGetTimeoutMs;
+  int get_timeout_ms =
+      yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.global_cache_connector.timeout_ms",
+                                 kDefaultGlobalCacheGetTimeoutMs);
+  if (get_timeout_ms <= 0) {
+    KLLM_LOG_WARNING << "global_cache_connector.timeout_ms=" << get_timeout_ms << " is not positive, fallback to "
+                     << kDefaultGlobalCacheGetTimeoutMs << "ms";
+    get_timeout_ms = kDefaultGlobalCacheGetTimeoutMs;
+  }
+  if (get_timeout_ms > kMaxGlobalCacheGetTimeoutMs) {
+    KLLM_LOG_WARNING << "global cache get timeout " << get_timeout_ms << "ms exceeds the upper bound "
+                     << kMaxGlobalCacheGetTimeoutMs << "ms, clamped";
+    get_timeout_ms = kMaxGlobalCacheGetTimeoutMs;
+  }
+  global_cache_connector_config_.timeout_ms = get_timeout_ms;
+  KLLM_LOG_INFO << "global cache get timeout: " << get_timeout_ms << "ms (upper bound "
+                << kMaxGlobalCacheGetTimeoutMs << "ms)";
   global_cache_connector_config_.max_retry =
       yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.global_cache_connector.max_retry", 3);
   global_cache_connector_config_.fetch_thread_num =
-      yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.global_cache_connector.fetch_thread_num", 4);
+      yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.global_cache_connector.fetch_thread_num",
+                                 global_cache_defaults::kFetchThreadNum);
   global_cache_connector_config_.role =
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.global_cache_connector.role", "");
   if (!global_cache_connector_config_.role.empty() && global_cache_connector_config_.role != "prefill" &&
@@ -2187,10 +2210,71 @@ void ScheduleConfigParser::InitGlobalCacheConnectorConfig(YamlReader &yaml_reade
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.global_cache_connector.rdma_devices", "");
   global_cache_connector_config_.master_server_addr = yaml_reader.GetScalar<std::string>(
       yaml_reader.GetRootNode(), "setting.global_cache_connector.master_server_addr", "127.0.0.1:50051");
-  global_cache_connector_config_.global_segment_size = yaml_reader.GetScalar<size_t>(
-      yaml_reader.GetRootNode(), "setting.global_cache_connector.global_segment_size", 100ULL * 1024 * 1024 * 1024);
   global_cache_connector_config_.local_buffer_size = yaml_reader.GetScalar<size_t>(
-      yaml_reader.GetRootNode(), "setting.global_cache_connector.local_buffer_size", 67108864);
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.local_buffer_size",
+      global_cache_defaults::kLocalBufferSize);
+  // Mooncake 侧超时：rpc_* 对应单次 master RPC；put_timeout_ms 是单次 put 操作预算
+  // （get 操作预算复用上面的 timeout_ms）。
+  global_cache_connector_config_.rpc_timeout_ms = yaml_reader.GetScalar<int>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.rpc_timeout_ms", 3000);
+  global_cache_connector_config_.rpc_connect_timeout_ms = yaml_reader.GetScalar<int>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.rpc_connect_timeout_ms", 1000);
+  // 连接重试预算（补丁 0003）：0/0 = 只连一次、失败不等待。Mooncake 默认的
+  // 3 次重试 + 每次 1s 等待会让 master 挂掉后一次 RPC 固定花 4.4s。
+  global_cache_connector_config_.rpc_connect_retry_count = yaml_reader.GetScalar<int>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.rpc_connect_retry_count", 0);
+  global_cache_connector_config_.rpc_reconnect_wait_ms = yaml_reader.GetScalar<int>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.rpc_reconnect_wait_ms", 0);
+  global_cache_connector_config_.put_timeout_ms = yaml_reader.GetScalar<int>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.put_timeout_ms",
+      global_cache_defaults::kPutTimeoutMs);
+  if (global_cache_connector_config_.rpc_timeout_ms < 0) {
+    KLLM_LOG_WARNING << "rpc_timeout_ms < 0, clamp to 0 (use Mooncake default)";
+    global_cache_connector_config_.rpc_timeout_ms = 0;
+  }
+  if (global_cache_connector_config_.rpc_connect_timeout_ms < 0) {
+    KLLM_LOG_WARNING << "rpc_connect_timeout_ms < 0, clamp to 0 (use Mooncake default)";
+    global_cache_connector_config_.rpc_connect_timeout_ms = 0;
+  }
+  if (global_cache_connector_config_.rpc_connect_retry_count < 0) {
+    KLLM_LOG_WARNING << "rpc_connect_retry_count < 0, clamp to 0 (single connect attempt)";
+    global_cache_connector_config_.rpc_connect_retry_count = 0;
+  }
+  if (global_cache_connector_config_.rpc_reconnect_wait_ms < 0) {
+    KLLM_LOG_WARNING << "rpc_reconnect_wait_ms < 0, clamp to 0 (no wait between attempts)";
+    global_cache_connector_config_.rpc_reconnect_wait_ms = 0;
+  }
+  if (global_cache_connector_config_.put_timeout_ms <= 0) {
+    KLLM_LOG_WARNING << "put_timeout_ms=" << global_cache_connector_config_.put_timeout_ms
+                     << " is not positive, fallback to 2000ms";
+    global_cache_connector_config_.put_timeout_ms = 2000;
+  }
+  // 超时预算模型：budget = fixed + keys*per_key + bytes/bandwidth，各项均可用 yaml 覆盖。
+  // 缺省值是本机（H20 / TCP / block 512KB 级）实测标定值，换机器或协议应重新标定。
+  global_cache_connector_config_.budget_fixed_overhead_ms = yaml_reader.GetScalar<int>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.budget_fixed_overhead_ms",
+      global_cache_defaults::kBudgetFixedOverheadMs);
+  global_cache_connector_config_.budget_per_key_us = yaml_reader.GetScalar<int>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.budget_per_key_us",
+      global_cache_defaults::kBudgetPerKeyUs);
+  global_cache_connector_config_.budget_get_bandwidth_mb_per_ms = yaml_reader.GetScalar<double>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.budget_get_bandwidth_mb_per_ms",
+      global_cache_defaults::kBudgetGetBandwidthMbPerMs);
+  global_cache_connector_config_.budget_put_bandwidth_mb_per_ms = yaml_reader.GetScalar<double>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.budget_put_bandwidth_mb_per_ms",
+      global_cache_defaults::kBudgetPutBandwidthMbPerMs);
+  global_cache_connector_config_.budget_safety_factor = yaml_reader.GetScalar<double>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.budget_safety_factor",
+      global_cache_defaults::kBudgetSafetyFactor);
+  global_cache_connector_config_.budget_min_ms = yaml_reader.GetScalar<int>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.budget_min_ms",
+      global_cache_defaults::kBudgetMinMs);
+  KLLM_LOG_INFO << "global cache timeout budget: fixed=" << global_cache_connector_config_.budget_fixed_overhead_ms
+                << "ms, per_key=" << global_cache_connector_config_.budget_per_key_us
+                << "us, get_bw=" << global_cache_connector_config_.budget_get_bandwidth_mb_per_ms
+                << "MB/ms, put_bw=" << global_cache_connector_config_.budget_put_bandwidth_mb_per_ms
+                << "MB/ms, safety=" << global_cache_connector_config_.budget_safety_factor
+                << ", min=" << global_cache_connector_config_.budget_min_ms << "ms";
   global_cache_connector_config_.put_hotkey_window_sec = yaml_reader.GetScalar<int64_t>(
       yaml_reader.GetRootNode(), "setting.global_cache_connector.put_hotkey_window_sec", 0);
   if (global_cache_connector_config_.put_hotkey_window_sec < 0) {
@@ -2199,9 +2283,60 @@ void ScheduleConfigParser::InitGlobalCacheConnectorConfig(YamlReader &yaml_reade
     global_cache_connector_config_.put_hotkey_window_sec = 0;
   }
 
+  // 熔断配置（yaml）：get/put 各一份实例，任何失败/超时立即打开，指数退避 + 单飞探活。
+  global_cache_connector_config_.breaker_enabled = yaml_reader.GetScalar<bool>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.breaker_enabled", true);
+  global_cache_connector_config_.breaker_backoff_base_ms = yaml_reader.GetScalar<int64_t>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.breaker_backoff_base_ms",
+      global_cache_defaults::kBreakerBackoffBaseMs);
+  global_cache_connector_config_.breaker_backoff_max_ms = yaml_reader.GetScalar<int64_t>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.breaker_backoff_max_ms",
+      global_cache_defaults::kBreakerBackoffMaxMs);
+  global_cache_connector_config_.breaker_fast_fail_ms = yaml_reader.GetScalar<int64_t>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.breaker_fast_fail_ms",
+      global_cache_defaults::kBreakerFastFailMs);
+  global_cache_connector_config_.breaker_probe_lease_ms = yaml_reader.GetScalar<int64_t>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.breaker_probe_lease_ms",
+      global_cache_defaults::kBreakerProbeLeaseMs);
+  if (global_cache_connector_config_.breaker_backoff_base_ms <= 0) {
+    global_cache_connector_config_.breaker_backoff_base_ms = global_cache_defaults::kBreakerBackoffBaseMs;
+  }
+  if (global_cache_connector_config_.breaker_backoff_max_ms <
+      global_cache_connector_config_.breaker_backoff_base_ms) {
+    global_cache_connector_config_.breaker_backoff_max_ms =
+        global_cache_connector_config_.breaker_backoff_base_ms;
+  }
+  if (global_cache_connector_config_.breaker_fast_fail_ms <= 0) {
+    global_cache_connector_config_.breaker_fast_fail_ms = global_cache_defaults::kBreakerFastFailMs;
+  }
+  if (global_cache_connector_config_.breaker_probe_lease_ms <= 0) {
+    global_cache_connector_config_.breaker_probe_lease_ms = global_cache_defaults::kBreakerProbeLeaseMs;
+  }
+  KLLM_LOG_INFO << "global cache circuit breaker: enabled=" << global_cache_connector_config_.breaker_enabled
+                << ", backoff_base_ms=" << global_cache_connector_config_.breaker_backoff_base_ms
+                << ", backoff_max_ms=" << global_cache_connector_config_.breaker_backoff_max_ms
+                << ", fast_fail_ms=" << global_cache_connector_config_.breaker_fast_fail_ms
+                << ", probe_lease_ms=" << global_cache_connector_config_.breaker_probe_lease_ms;
+
+  // key 取证日志（原 KSANA_GC_KEY_DBG 环境变量）。
+  global_cache_connector_config_.debug_key_log = yaml_reader.GetScalar<bool>(
+      yaml_reader.GetRootNode(), "setting.global_cache_connector.debug_key_log", false);
+
+  // 把熔断配置下发给进程内实例（get/put 各一份）。
+  {
+    GlobalCacheCircuitBreaker::BreakerConfig breaker_config;
+    breaker_config.enabled = global_cache_connector_config_.breaker_enabled;
+    breaker_config.backoff_base_ms = global_cache_connector_config_.breaker_backoff_base_ms;
+    breaker_config.backoff_max_ms = global_cache_connector_config_.breaker_backoff_max_ms;
+    breaker_config.fast_fail_ms = global_cache_connector_config_.breaker_fast_fail_ms;
+    breaker_config.probe_lease_ms = global_cache_connector_config_.breaker_probe_lease_ms;
+    GlobalCacheCircuitBreaker::Configure(breaker_config);
+  }
+
   // SWA 稀疏存储策略：尾部 N 个密存 + 前段每隔 K 个稀存。
   global_cache_connector_config_.swa_tail_block_num =
-      yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.global_cache_connector.swa_tail_block_num", 2);
+      yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.global_cache_connector.swa_tail_block_num",
+      global_cache_defaults::kSwaTailBlockNum);
   global_cache_connector_config_.swa_front_equal_parts =
       yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.global_cache_connector.swa_front_equal_parts", 5);
   if (global_cache_connector_config_.swa_tail_block_num < 1) {
@@ -2219,6 +2354,7 @@ void ScheduleConfigParser::InitGlobalCacheConnectorConfig(YamlReader &yaml_reade
   // 从已解析的 batch_scheduler / block_manager 配置中填充，用于 connector 提前初始化 staging pool。
   // block_byte_size 依赖模型配置计算，在 engine/executor 创建 connector 时再填充。
   global_cache_connector_config_.max_step_tokens = batch_scheduler_config_.max_step_token_num;
+  global_cache_connector_config_.max_token_len = batch_scheduler_config_.max_token_len;
   global_cache_connector_config_.block_token_num =
       static_cast<int>(block_manager_config_.device_allocator_config.block_token_num);
 }

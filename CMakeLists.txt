@@ -50,7 +50,10 @@ endif()
 option(WITH_TESTING "Enable testing" OFF)
 option(WITH_STANDALONE_TEST "Enable standalone testing" OFF)
 option(WITH_EVENT_RECORD "Enable event record" OFF)
-option(WITH_CLEAR_CACHE "Enable clear prefix cache" OFF)
+# NOTE: the prefix-cache clear used to be a compile-time switch (WITH_CLEAR_CACHE ->
+# -DCLEAR_CACHE) triggered by a magic 2-token payload. It is now a runtime path gated
+# by req_ctx and reachable only through the loopback-only /clear_cache endpoint, so no
+# build option is needed and no binary clears the cache by accident.
 option(WITH_LIGHTLY_CI_TEST "Enable lightly ci test" ON)
 option(WITH_BOOST "Enable Boost" ON)
 option(WITH_FLASH_ATTN_CACHE "Enable block table-based KV cache management for Flash Attention" ON)
@@ -64,10 +67,6 @@ if(WITH_INTERNAL_LIBRARIES)
   message(STATUS "WITH_INTERNAL_LIBRARIES is ON: Tencent internal libraries (e.g. Polaris) will be used.")
 else()
   message(STATUS "WITH_INTERNAL_LIBRARIES is OFF: Tencent internal libraries (e.g. Polaris) will NOT be used.")
-endif()
-
-if(WITH_CLEAR_CACHE)
-  add_definitions("-DCLEAR_CACHE")
 endif()
 
 # Capture git HEAD short hash at configure time + a build timestamp so the

@@ -72,8 +72,11 @@ if __name__ == '__main__':
         sys.exit(0)
 
     # Mooncake master 须在 Ksana Engine / Executor 之前拉起
-    from ksana_llm.global_cache_bootstrap import ensure_mooncake_master
+    from ksana_llm.global_cache_bootstrap import ensure_mooncake_master, ensure_mooncake_client
     ensure_mooncake_master()
+    # 独立 mooncake_client 持段（段大小 MOONCAKE_CLIENT_SEGMENT_SIZE_GB）；
+    # GLOBAL_CACHE_SKIP_LOCAL_MASTER=1 时整体跳过，由外部部署管理。
+    ensure_mooncake_client()
 
     engine_args = EngineArgs.from_command_line()
 

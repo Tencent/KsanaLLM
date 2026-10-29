@@ -36,6 +36,7 @@ InferRequest::InferRequest(std::shared_ptr<Request> &request, const int index)
       output_tokens(std::get<0>(request->output_group[index])),
       logprobs(std::get<1>(request->output_group[index])),
       return_cache_stat(request->return_cache_stat),
+      clear_prefix_cache(request->clear_prefix_cache),
       cache_stat(request->cache_stat),
       request_target(request->request_target),
       response(request->response),

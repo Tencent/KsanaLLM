@@ -79,6 +79,11 @@ class CompressorSlotResource : public BaseInflightResource<int> {
   // affected requests were rejected. Exposed for tests / metrics.
   uint64_t AllocExhaustedCount() const;
 
+  // Self-healing reconciliation: reclaim slots held by req_ids that are no longer live.
+  // Only runs when the pool is close to exhaustion, so the steady-state path is a single
+  // size check under a shared lock. See the .cpp for the safety argument.
+  void SweepStale(const LiveRequestSet& live_reqs) override;
+
  protected:
   // ---- BaseInflightResource<int> override ----
   // Called by Get() under shared_lock (via LockForRead).

@@ -196,6 +196,11 @@ class IpcFuncWrapper {
       std::shared_ptr<BlockAllocatorManagerInterface> block_allocator_manager, int dp_group_id,
       std::shared_ptr<Environment> env, int device_id, const std::string& role = "", int timeout_ms = 5000,
       std::shared_ptr<BlockAllocatorManagerInterface> swa_block_allocator_manager = nullptr);
+  // 单独更新 global cache 查询 callable 的 SWA allocator。
+  // SWA 布局在模型加载期才注册，manager 晚于 connector/callable 创建；创建期那份依赖里
+  // 它是 nullptr，必须能在建好之后补进来，否则查询侧永远走不到 SWA 对齐。
+  void SetGlobalCacheQuerySwaBlockAllocatorManager(
+      int device_id, std::shared_ptr<BlockAllocatorManagerInterface> swa_block_allocator_manager);
   void SetGlobalCacheQueryDoneCallableFetcher(std::shared_ptr<GlobalCacheFetcher> fetcher);
   // worker engine：查询完成不进 Fetcher，只进 collector。
   void SetGlobalCacheQueryDoneCallableCollector(std::shared_ptr<GlobalCacheQueryCollector> collector);

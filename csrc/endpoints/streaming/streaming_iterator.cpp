@@ -102,16 +102,11 @@ bool StreamingIterator::AddOutput(ksana_llm::KsanaPythonOutput& ksana_python_out
   for (bool req_finished : request_->finisheds) {
     all_reqs_finished = all_reqs_finished && req_finished;
   }
-  SnapshotTimestamps(ksana_python_output, all_reqs_finished);
+  SnapshotTimestamps(ksana_python_output);
   return true;
 }
 
-void StreamingIterator::SnapshotTimestamps(ksana_llm::KsanaPythonOutput& ksana_python_output,
-                                           bool wait_put_done) const {
-  if (wait_put_done) {
-    request_->WaitGlobalCachePutDone();
-  }
-
+void StreamingIterator::SnapshotTimestamps(ksana_llm::KsanaPythonOutput& ksana_python_output) const {
   ksana_python_output.arrive_time_us = request_->timestamp_in_us;
   ksana_python_output.scheduled_time_us = request_->scheduled_time_us.load();
   ksana_python_output.first_token_time_us = request_->first_token_time_us.load();
@@ -127,6 +122,26 @@ void StreamingIterator::SnapshotTimestamps(ksana_llm::KsanaPythonOutput& ksana_p
   ksana_python_output.pd_v2_pf_send_us = request_->pd_v2_pf_send_us.load();
   if (request_->req_ctx && request_->req_ctx->count("pd_v2_prefill_peer")) {
     ksana_python_output.pd_v2_prefill_peer = request_->req_ctx->at("pd_v2_prefill_peer");
+  }
+
+  // Prefix-cache clear metrics: written into req_ctx by the scheduler when the internal
+  // /clear_cache request finished, read back here so the HTTP layer can report them.
+  if (request_->req_ctx) {
+    const auto copy_clear_metric = [this](const char* key, int64_t& out) {
+      const auto it = request_->req_ctx->find(key);
+      if (it == request_->req_ctx->end()) {
+        return;
+      }
+      try {
+        out = std::stoll(it->second);
+      } catch (const std::exception&) {
+        // Malformed value: keep the default 0 instead of failing the request.
+      }
+    };
+    copy_clear_metric("clear_cache_freed_fa_blocks", ksana_python_output.clear_cache_freed_fa_blocks);
+    copy_clear_metric("clear_cache_freed_swa_blocks", ksana_python_output.clear_cache_freed_swa_blocks);
+    copy_clear_metric("clear_cache_skipped_active_swa_blocks",
+                      ksana_python_output.clear_cache_skipped_active_swa_blocks);
   }
 
   // Prefix-cache hit from the Request member (single source of truth). Draft stats still come

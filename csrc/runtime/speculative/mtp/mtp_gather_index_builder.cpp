@@ -3,6 +3,8 @@
 ==============================================================================*/
 #include "runtime/speculative/mtp/mtp_gather_index_builder.h"
 
+#include <string>
+
 #include "configure/context.h"
 #include "profiler/profile_event.h"
 #include "runtime/forward_request.h"
@@ -29,6 +31,10 @@ void MtpGatherIndexBuilder::UpdateMainForward(const std::vector<ForwardRequest>&
     mtp_req_id_to_pos_[req.req_id] = total_len;
     total_len += input_ids_len;
   }
+  // 取证用：主 forward 记录完之后 map 应非空（本轮就是靠它和 BuildGatherIndices 的 begin 判断
+  // 「MTP 第二轮是否会从 begin=0 取错行」）。DEBUG 级别，默认 INFO 不输出。
+  KLLM_LOG_DEBUG << "mtp pos after main forward: map_size=" << mtp_req_id_to_pos_.size()
+                 << ", reqs=" << forward_reqs.size() << ", total_len=" << total_len;
 }
 
 void MtpGatherIndexBuilder::BuildGatherIndices(const std::vector<ForwardRequest>& forward_reqs) {
@@ -38,15 +44,19 @@ void MtpGatherIndexBuilder::BuildGatherIndices(const std::vector<ForwardRequest>
   // In-place, per-stage 0-based (mirrors UpdateMainForward). Read each req's recorded begin BEFORE overwriting
   // it with the last-row position this step produces, so the next draft step chains from this step's output.
   size_t total_len = 0;
+  std::string begin_idxs;  // 取证用：本步每个 req 采用的起点，step0 不应全为 0（batch>1 时）
   for (const auto& req : forward_reqs) {
     const size_t input_ids_len = req.GetInputIdsLength();
     const size_t begin_idx = mtp_req_id_to_pos_[req.req_id];
+    begin_idxs += (begin_idxs.empty() ? "" : ",") + std::to_string(begin_idx);
     for (size_t idx = begin_idx; idx < begin_idx + input_ids_len; ++idx) {
       mtp_hidden_gather_idx.emplace_back(idx);
     }
     mtp_req_id_to_pos_[req.req_id] = total_len + input_ids_len - 1;
     total_len += input_ids_len;
   }
+  KLLM_LOG_DEBUG << "mtp gather build: reqs=" << forward_reqs.size() << ", map_size=" << mtp_req_id_to_pos_.size()
+                 << ", begin_idxs=[" << begin_idxs << "], gather_idx_size=" << mtp_hidden_gather_idx.size();
 
   nextn_hidden_idx_uint64_tensor_.shape = {mtp_hidden_gather_idx.size()};
   MemcpyAsync(nextn_hidden_idx_uint64_tensor_.GetPtr<void>(), mtp_hidden_gather_idx.data(),

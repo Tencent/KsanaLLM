@@ -148,10 +148,39 @@ setting:
   #   backend_type: "mooncake"           # 或 mooncake-mock
   #   protocol: "tcp"                    # tcp | rdma
   #   rdma_devices: ""                   # 默认空；RDMA 时写如 mlx5_0
-  #   global_segment_size: 107374182400  # 默认 100GiB；小内存节点请显式下调
+  #   # serving 不持段（纯 requester，不再有 global_segment_size）。
+  #   # KV 段只由独立 mooncake_client 提供，容量用 MOONCAKE_CLIENT_SEGMENT_SIZE_GB（单位 GB）设置。
+  #   # 注意：client 的 metadata 方式必须与这里的 service_endpoint 一致，否则传输会全部 TRANSFER_FAIL。
   #   local_buffer_size: 67108864        # 默认 64MiB
-  #   fetch_thread_num: 4
-  #   timeout_ms: 5000
+  #   fetch_thread_num: 8                # 测试值
+  #   # 单次 get 操作（QueryAndFetch）的**硬上限**：到点停止，已拿到的部分命中照常使用
+  #   # 实际生效预算按工作量动态推导（见下面的 budget_*），本项只防大 batch 算出天文数字
+  #   # 测试标定值 1500ms，上浮 30% 作为默认
+  #   timeout_ms: 2000
+  #   # 单次 put 操作（KV/SWA/first-token）的**硬上限**：到点停止，已成功的 block 照常计数
+  #   put_timeout_ms: 2000
+  #   # 单次 master RPC 超时；实际生效值会被 clamp 到不超过上面两个上限
+  #   rpc_timeout_ms: 3000
+  #   rpc_connect_timeout_ms: 1000
+  #   # 超时预算模型（按实际工作量推导，缺省值为 H20/TCP 实测标定值）：
+  #   #   budget = budget_fixed_overhead_ms
+  #   #          + keys * budget_per_key_us / 1000
+  #   #          + bytes / budget_*_bandwidth_mb_per_ms        (MB/ms，数值等于 GB/s)
+  #   # 换机器 / 换协议 / 改 block 大小时应重新标定（标定方法见 iWiki 部署指南）
+  #   budget_fixed_overhead_ms: 50
+  #   budget_per_key_us: 2
+  #   budget_get_bandwidth_mb_per_ms: 4.0
+  #   budget_put_bandwidth_mb_per_ms: 2.0
+  #   budget_safety_factor: 1.5
+  #   budget_min_ms: 200
+  #   # 熔断（get/put 各一份）：失败/超时立即打开，指数退避 base→max，到期单飞探活，成功即复位
+  #   breaker_enabled: true
+  #   breaker_backoff_base_ms: 200
+  #   breaker_backoff_max_ms: 30000
+  #   breaker_fast_fail_ms: 250
+  #   breaker_probe_lease_ms: 10000
+  #   # key 取证日志（[GCKEY-PUT]/[GCKEY-GET]），排障时打开；默认关闭
+  #   debug_key_log: false
   #   # Put 热 key 门控：同 key 在窗口内第二次才上传；0=关闭
   #   put_hotkey_window_sec: 0
   #   # SWA 稀疏上传：尾部 N 密存 + 前段等分中位点稀存（非 SWA 模型可省略）

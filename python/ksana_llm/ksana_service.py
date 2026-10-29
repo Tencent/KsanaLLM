@@ -3,6 +3,7 @@
 # ==============================================================================
 
 import asyncio
+import ipaddress
 import logging
 import os
 import signal
@@ -47,6 +48,30 @@ CONFIG = {
 
 # Health check timeout in seconds
 HEALTH_CHECK_TIMEOUT = 60
+
+# --- Clear-prefix-cache endpoint ---------------------------------------------
+# The endpoint drops every reusable KV prefix block of the engine. It is an
+# operational hook, never a client feature, so it is restricted to loopback
+# callers. See the security notes in the route handler.
+#
+
+# Peer addresses accepted as "local". 127.0.0.0/8 covers the whole loopback
+# block (some hosts answer on 127.0.0.2+), ::1 is IPv6 loopback. IPv4-mapped
+# IPv6 peers (::ffff:127.0.0.1) are normalised before the check.
+CLEAR_CACHE_LOCAL_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+)
+
+# The endpoint is enabled by default (loopback-only). Set
+# KSANA_CLEAR_CACHE_ENABLED=0 to unregister it entirely on deployments that do
+# not want the hook at all.
+CLEAR_CACHE_ENABLE_ENV = "KSANA_CLEAR_CACHE_ENABLED"
+
+# Headers a reverse proxy adds when it forwards a request. Seeing one means the
+# caller is not a plain local process, so the request is rejected even when the
+# socket peer is loopback.
+CLEAR_CACHE_PROXY_HEADERS = ("x-forwarded-for", "x-real-ip", "forwarded")
 
 
 class LLMService:
@@ -164,6 +189,8 @@ class LLMService:
         self.app.post("/generate")(self.generate)
         self.app.post("/forward")(self.forward)
         self.app.get("/health")(self.health_check)
+        # Local-only operational hook; see clear_cache().
+        self.app.post("/clear_cache")(self.clear_cache)
 
     @staticmethod
     def get_trace_context(request: Request) -> Dict[str, str]:
@@ -382,6 +409,156 @@ class LLMService:
                     }
                 },
             )
+
+    @staticmethod
+    def _is_loopback_peer(host: str) -> bool:
+        """True when `host` is a loopback address (IPv4-mapped IPv6 included)."""
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return any(addr in net for net in CLEAR_CACHE_LOCAL_NETS)
+
+    def _clear_cache_denied_reason(self, request: Request) -> str:
+        """Return why the caller may not clear the cache, "" when allowed.
+
+        Layers, cheapest first:
+          1. the TCP peer must be loopback -- an external caller can never pass;
+          2. no reverse-proxy forwarding header may be present, otherwise a
+             same-host nginx/caddy put in front of the engine would be treated as
+             "local" and the endpoint would leak to the public network.
+        """
+        client = request.client
+        peer = getattr(client, "host", "") or ""
+        if not self._is_loopback_peer(peer):
+            return "source %s is not loopback" % (peer or "unknown")
+        for header in CLEAR_CACHE_PROXY_HEADERS:
+            if header in request.headers:
+                return "request was forwarded (header %s present)" % header
+        return ""
+
+    async def clear_cache(self, request: Request) -> Response:
+        """Drop every reusable KV prefix block of this engine instance.
+
+        Loopback-only operational hook. It replaces the old behaviour of clearing
+        on any 2-token request in binaries built with -DWITH_CLEAR_CACHE=ON, where
+        every client of /generate held the ability to flush the whole prefix cache
+        (a cheap, self-inflicted cache stampede).
+
+        The clear is triggered by the internal ``clear_prefix_cache`` flag, which only this
+        route sets. It is not read from the client body, so no client request can set it.
+        The request still goes through the scheduler so the clear runs on the scheduler
+        thread, under its lock.
+
+        Controlled by KSANA_CLEAR_CACHE_ENABLED (default on; set 0 to disable).
+        """
+        if os.environ.get(CLEAR_CACHE_ENABLE_ENV, "1") == "0":
+            return JSONResponse(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                content={
+                    "error": {
+                        "message": "clear cache endpoint is disabled (%s=0)" % CLEAR_CACHE_ENABLE_ENV,
+                        "type": "not_found",
+                        "code": http_status.HTTP_404_NOT_FOUND,
+                        "param": None,
+                    }
+                },
+            )
+
+        denied_reason = self._clear_cache_denied_reason(request)
+        if denied_reason:
+            logger.warning(
+                "rejected /clear_cache from %s: %s",
+                getattr(getattr(request, "client", None), "host", "unknown"),
+                denied_reason,
+            )
+            return JSONResponse(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                content={
+                    "error": {
+                        "message": "clear cache is restricted to local callers (%s)" % denied_reason,
+                        "type": "forbidden",
+                        "code": http_status.HTTP_403_FORBIDDEN,
+                        "param": None,
+                    }
+                },
+            )
+
+        req_ctx = self.get_trace_context(request)
+        # 清理由内部 clear_prefix_cache 标记触发（只有本路由会传 True，正常请求无法设置）。
+        # 2-token 占位只是为了让请求走一遍调度流程，不参与清理判断。
+        clear_request = {
+            "input_tokens": [0, 0],
+            "sampling_config": {"max_new_tokens": 1},
+        }
+        try:
+            status, output, _plugin_timing_metrics = await self.model.generate(
+                request_dict=clear_request,
+                streamer=False,
+                req_ctx=req_ctx,
+                clear_prefix_cache=True,
+            )
+        except Exception as e:  # pylint: disable=broad-except
+            logger.exception(e)
+            return JSONResponse(
+                status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+                content={
+                    "error": {
+                        "message": "clear cache failed: %s" % e,
+                        "type": "internal_server_error",
+                        "code": http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        "param": None,
+                    }
+                },
+            )
+
+        if not status.OK():
+            return JSONResponse(
+                status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+                content={
+                    "error": {
+                        "message": status.GetMessage(),
+                        "type": "internal_server_error",
+                        "code": status.GetCode().value,
+                        "param": None,
+                    }
+                },
+            )
+
+        # The engine reports what the clear actually did (written into req_ctx by the scheduler
+        # and surfaced on KsanaPythonOutput). A non-zero skipped count means the clear ran while
+        # requests were in flight: their SWA blocks are still mapped, so the cache is not fully
+        # empty and the caller may want to retry once the engine is idle.
+        metrics = {}
+        try:
+            engine_stats = getattr(self.model, "get_clear_cache_stats", None)
+            if callable(engine_stats):
+                raw = engine_stats() or {}
+                if raw:
+                    metrics = {
+                        "freed_fa_blocks": int(raw.get("freed_fa_blocks", 0) or 0),
+                        "freed_swa_blocks": int(raw.get("freed_swa_blocks", 0) or 0),
+                        "skipped_active_swa_blocks": int(raw.get("skipped_active_swa_blocks", 0) or 0),
+                        "sequence": int(raw.get("sequence", 0) or 0),
+                    }
+            if not metrics:
+                metrics = {
+                    "freed_fa_blocks": int(getattr(output, "clear_cache_freed_fa_blocks", 0) or 0),
+                    "freed_swa_blocks": int(getattr(output, "clear_cache_freed_swa_blocks", 0) or 0),
+                    "skipped_active_swa_blocks": int(
+                        getattr(output, "clear_cache_skipped_active_swa_blocks", 0) or 0),
+                }
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning("clear cache metrics unavailable: %s", e)
+
+        cache_fully_cleared = metrics.get("skipped_active_swa_blocks", 0) == 0
+        logger.warning("clear cache requested from %s, done: %s",
+                       getattr(getattr(request, "client", None), "host", "unknown"), metrics)
+        body = {"status": "ok", "cleared": True, "cache_fully_cleared": cache_fully_cleared}
+        body.update(metrics)
+        return JSONResponse(body)
 
     async def health_check(self, request: Request) -> Response:
         """Health check endpoint.

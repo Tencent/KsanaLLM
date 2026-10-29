@@ -7,9 +7,12 @@ file(GLOB GLOBAL_CACHE_CONNECTOR_SRCS *.cpp)
 list(FILTER GLOBAL_CACHE_CONNECTOR_SRCS EXCLUDE REGEX ".*test.cpp")
 list(FILTER GLOBAL_CACHE_CONNECTOR_SRCS EXCLUDE REGEX ".*test_connector.cpp")
 list(FILTER GLOBAL_CACHE_CONNECTOR_SRCS EXCLUDE REGEX ".*bench_connector.cpp")
+list(FILTER GLOBAL_CACHE_CONNECTOR_SRCS EXCLUDE REGEX ".*budget_calib.cpp")
 list(FILTER GLOBAL_CACHE_CONNECTOR_SRCS EXCLUDE REGEX ".*main.cpp")
 # mooncake_connector.cpp 不再编入基础库，改为独立插件 .so
 list(FILTER GLOBAL_CACHE_CONNECTOR_SRCS EXCLUDE REGEX ".*mooncake_connector.cpp")
+# 熔断器由 utils 库统一编译（供 batch_scheduler/executor 共用），这里排除避免重复定义。
+list(FILTER GLOBAL_CACHE_CONNECTOR_SRCS EXCLUDE REGEX ".*global_cache_circuit_breaker.cpp")
 
 file(GLOB GLOBAL_CACHE_CONNECTOR_HDRS *.h)
 list(FILTER GLOBAL_CACHE_CONNECTOR_HDRS EXCLUDE REGEX ".*test.h")
@@ -158,10 +161,25 @@ if(USE_MOONCAKE_REAL_STORE)
     )
 endif()
 
+# ---------- 超时预算标定工具 ----------
+# 只用于给 budget = fixed + keys*per_key + bytes/bandwidth 提供实测参数，
+# 不参与线上部署；用法见 global_cache_budget_calib.cpp 头部注释。
+add_executable(global_cache_budget_calib
+    ${CMAKE_CURRENT_SOURCE_DIR}/global_cache_budget_calib.cpp
+)
+target_link_libraries(global_cache_budget_calib PRIVATE
+    global_cache_connector
+    -lcudart
+)
+target_include_directories(global_cache_budget_calib PRIVATE
+    ${PROJECT_SOURCE_DIR}/csrc
+)
+
 # ---------- 测试 ----------
 if(WITH_TESTING)
     file(GLOB GCC_TEST_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/*_test.cpp)
     list(FILTER GCC_TEST_SRCS EXCLUDE REGEX ".*bench_test\\.cpp")
+    list(FILTER GCC_TEST_SRCS EXCLUDE REGEX ".*global_cache_circuit_breaker_test\\.cpp")
     add_executable(global_cache_connector_test ${GCC_TEST_SRCS})
     target_compile_options(global_cache_connector_test PRIVATE -fno-access-control -g -O0)
     target_link_libraries(global_cache_connector_test
@@ -179,6 +197,12 @@ if(WITH_TESTING)
             ${KUNLUN_PYTHON_LIBS})
         target_link_directories(global_cache_connector_test PRIVATE ${_CUPTI_LIB_DIR})
     endif()
+    # 预算标定工具的入口测试：直接编译 calib.cpp（去掉它的 main）以驱动
+    # RunBudgetCalib 的参数解析与 mock backend 全流程。
+    target_sources(global_cache_connector_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/global_cache_budget_calib.cpp)
+    target_compile_definitions(global_cache_connector_test PRIVATE KSANA_GC_BUDGET_CALIB_NO_MAIN)
+
     add_test(NAME global_cache_connector_test
         COMMAND global_cache_connector_test
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})

@@ -236,6 +236,34 @@ size_t SWACacheManager::FreeAllBlocks() {
   return fa_block_ids.size() + private_count;
 }
 
+size_t SWACacheManager::FreeAllReclaimableBlocks(size_t& skipped_active_block_num) {
+  // 私有模式：块按请求持有、由请求 teardown 释放，与 master 的 FreeAllBlocks 一致地一并清掉。
+  size_t private_count = 0;
+  for (const auto& request : private_blocks_) private_count += request.second.size();
+  while (!private_blocks_.empty()) FreeRequestBlocks(private_blocks_.begin()->first);
+  std::vector<size_t> fa_block_ids;
+  fa_block_ids.reserve(swa_blocks_.size());
+  for (const auto& kv : swa_blocks_) {
+    fa_block_ids.push_back(kv.first);
+  }
+  size_t freed_num = 0;
+  skipped_active_block_num = 0;
+  for (size_t fa_block_id : fa_block_ids) {
+    const auto it = swa_blocks_.find(fa_block_id);
+    if (it == swa_blocks_.end()) {
+      continue;
+    }
+    // Still referenced by in-flight requests: keep it mapped, the request teardown frees it later.
+    if (!it->second->IsReclaimable()) {
+      ++skipped_active_block_num;
+      continue;
+    }
+    FreeSWABlock(fa_block_id);
+    ++freed_num;
+  }
+  return freed_num + private_count;
+}
+
 void SWACacheManager::FreeSWABlock(size_t fa_block_id) {
   auto it = swa_blocks_.find(fa_block_id);
   if (it == swa_blocks_.end()) {

@@ -356,7 +356,13 @@ Status GetSwaPoolBase(const std::shared_ptr<BlockAllocatorManager>& swa_block_al
 
 Status ResolveMqaSwaBasePointers(ForwardingContext* forwarding_context,
                                  const std::shared_ptr<BlockAllocatorManager>& swa_block_allocator_manager) {
-  const size_t slot_num = forwarding_context->HasDoubleModelInput() ? 2 : 1;
+  if (forwarding_context == nullptr) {
+    KLLM_LOG_INFO << "ResolveMqaSwaBasePointers: forwarding context not ready, skip";
+    return Status();
+  }
+
+  // 遍历所有已分配的槽位（主 / build-ahead / 投机草稿）；未分配的槽位为 nullptr，跳过。
+  const size_t slot_num = ForwardingContext::kModelInputSlotCount;
   for (size_t slot = 0; slot < slot_num; ++slot) {
     auto& model_input = forwarding_context->GetModelInput(slot);
     if (!model_input || !model_input->shared_attention_meta) {

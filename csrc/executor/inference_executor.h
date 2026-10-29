@@ -30,6 +30,7 @@ namespace ksana_llm {
 
 struct PdV2RuntimeConfig;
 class ModelWeight;
+class GlobalCachePutWorker;
 
 // Used to execute the real forward on device.
 class InferenceExecutor {
@@ -127,6 +128,12 @@ class InferenceExecutor {
 
   // Global cache connector for fetching KV cache from global store
   std::shared_ptr<GlobalCacheConnectorInterface> global_cache_connector_ = nullptr;
+
+  // Executor-side async put worker. Kept here (not only inside ModelRunner) so that the SWA
+  // selection config can be injected late: the connector and worker are built in Initialize(),
+  // while the SWA allocator manager only appears afterwards in EnsureSwaBlockAllocatorManager()
+  // (the SWA layout is registered during weight loading).
+  std::shared_ptr<GlobalCachePutWorker> global_cache_put_worker_ = nullptr;
 
   // pd_v2 executor-side connector. Owned by InferenceExecutor; the dlopen
   // handle is closed on destruction. Only populated when ConnectorConfig

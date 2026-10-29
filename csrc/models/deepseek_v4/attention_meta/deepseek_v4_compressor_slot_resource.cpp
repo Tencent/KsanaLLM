@@ -141,6 +141,30 @@ void CompressorSlotResource::Free(int64_t req_id) {
   req_to_slot_.erase(it);
 }
 
+void CompressorSlotResource::SweepStale(const LiveRequestSet& live_reqs) {
+  auto lock = LockForWrite();
+  // 只在空闲槽位接近耗尽时对账（< 1/8 容量）：正常水位直接返回，不构造 live 集合；
+  // 阈值内对账也不会误伤仍在上一个 schedule output 里执行 in-flight forward 的请求。
+  if (free_slot_.size() * 8 >= slot_pool_capacity_) {
+    return;
+  }
+  uint64_t reclaimed = 0;
+  for (auto it = req_to_slot_.begin(); it != req_to_slot_.end();) {
+    if (!live_reqs.Contains(it->first)) {
+      free_slot_.push_back(it->second);
+      it = req_to_slot_.erase(it);
+      ++reclaimed;
+    } else {
+      ++it;
+    }
+  }
+  if (reclaimed > 0) {
+    KLLM_LOG_WARNING << "CompressorSlotResource: reclaimed " << reclaimed
+                     << " stale slot(s) not present in the current schedule output, in-flight="
+                     << req_to_slot_.size() << ", free=" << free_slot_.size();
+  }
+}
+
 bool CompressorSlotResource::Has(int64_t req_id) {
   auto lock = LockForRead();
   return req_to_slot_.find(req_id) != req_to_slot_.end();

@@ -1052,6 +1052,12 @@ void IpcFuncWrapper::SetGlobalCacheQueryCallableDeps(
   callable->SetGlobalCacheRole(role, timeout_ms);
 }
 
+void IpcFuncWrapper::SetGlobalCacheQuerySwaBlockAllocatorManager(
+    int device_id, std::shared_ptr<BlockAllocatorManagerInterface> swa_block_allocator_manager) {
+  auto callable = ipc_func_proxy_->GetIpcFuncCallable<GlobalCacheQueryCallable>(IPC_FUNC_GLOBAL_CACHE_QUERY, device_id);
+  callable->SetSwaBlockAllocatorManager(swa_block_allocator_manager);
+}
+
 void IpcFuncWrapper::SetGlobalCacheQueryDoneCallableFetcher(std::shared_ptr<GlobalCacheFetcher> fetcher) {
   for (size_t executor_id = 0; executor_id < executor_num_; ++executor_id) {
     auto callable = ipc_func_proxy_->GetIpcFuncCallable<GlobalCacheQueryDoneCallable>(IPC_FUNC_GLOBAL_CACHE_QUERY_DONE,

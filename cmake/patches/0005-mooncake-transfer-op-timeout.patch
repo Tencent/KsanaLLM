@@ -1,0 +1,57 @@
+diff --git a/mooncake-store/include/transfer_task.h b/mooncake-store/include/transfer_task.h
+index 1b8a860..2788d1a 100644
+--- a/mooncake-store/include/transfer_task.h
++++ b/mooncake-store/include/transfer_task.h
+@@ -26,6 +26,16 @@
+ 
+ namespace mooncake {
+ 
++/**
++ * @brief 设置本线程的传输完成超时（毫秒），<=0 表示恢复内置默认（60s）。
++ *
++ * 供需要「单次 get/put 操作级预算」的调用方使用：每次 BatchGet/BatchPut 前
++ * 用当前剩余预算调用一次，超时后该次传输以 TRANSFER_FAIL 结束，不会阻塞到
++ * 内置的 60s 硬超时。线程本地，不影响其它调用线程。
++ */
++void SetTransferTimeoutMs(int64_t timeout_ms);
++int64_t GetTransferTimeoutMs();
++
+ /**
+  * @brief Transfer strategy enumeration
+  */
+diff --git a/mooncake-store/src/transfer_task.cpp b/mooncake-store/src/transfer_task.cpp
+index 711f9b7..97e45d5 100644
+--- a/mooncake-store/src/transfer_task.cpp
++++ b/mooncake-store/src/transfer_task.cpp
+@@ -152,6 +152,20 @@ static void nvmf_io_complete(void* ctx, const struct spdk_nvme_cpl* cpl) {
+ #endif
+ namespace mooncake {
+ 
++namespace {
++thread_local int64_t g_transfer_timeout_ms = 0;
++constexpr int64_t kDefaultTransferTimeoutMs = 60 * 1000;
++}  // namespace
++
++void SetTransferTimeoutMs(int64_t timeout_ms) {
++    g_transfer_timeout_ms = timeout_ms;
++}
++
++int64_t GetTransferTimeoutMs() {
++    return g_transfer_timeout_ms > 0 ? g_transfer_timeout_ms
++                                     : kDefaultTransferTimeoutMs;
++}
++
+ #ifdef USE_NOF
+ SpdkNofQos::SpdkNofQos(uint32_t block_size) {
+     int block_size_int = static_cast<int>(block_size);
+@@ -826,8 +840,8 @@ void TransferEngineOperationState::wait_for_completion() {
+         return;
+     }
+ 
+-    // 60 seconds
+-    constexpr int64_t timeout_milliseconds = 60 * 1000;
++    // 默认 60s；调用方可通过 SetTransferTimeoutMs() 设置单次操作预算。
++    const int64_t timeout_milliseconds = GetTransferTimeoutMs();
+ 
+ #ifdef USE_EVENT_DRIVEN_COMPLETION
+     VLOG(1) << "Waiting for transfer engine completion for batch " << batch_id_;

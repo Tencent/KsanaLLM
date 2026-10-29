@@ -86,6 +86,12 @@ class ThreadPool {
 
   size_t Size() { return size_; }
 
+  // 排队中（尚未被工作线程取走）的任务数。仅用于统计/观测，热路径不要调用。
+  size_t QueueSize() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return tasks_.size();
+  }
+
  private:
   std::condition_variable cv_;
   std::mutex mutex_;

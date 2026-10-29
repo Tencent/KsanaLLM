@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <thread>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -55,13 +56,19 @@ class GlobalCachePutWorker {
  private:
   // 对单个请求执行 KV cache put（在线程池中异步执行）
   // token_ids 为提交时的快照，避免异步执行时被调度器修改。返回实际 BatchPut 成功的 FA block 数。
-  int PutRequestKVCache(const std::shared_ptr<ExecutorInferRequest>& req, const std::vector<int>& token_ids);
+  // hard_failed 传出「传输层硬失败」（非容量类），供调用方决定是否上报熔断成功。
+  int PutRequestKVCache(const std::shared_ptr<ExecutorInferRequest>& req, const std::vector<int>& token_ids,
+                        bool* hard_failed = nullptr);
+
+  // 提交时熔断已打开：不入队，直接按 0 block 回报 put done。
+  // 必须在本线程同步回报——put 线程池可能已被卡死的 RPC 占满，入队的任务根本轮不到执行。
+  void ReportSkippedPutDone(int64_t req_id) const;
 
   // 在 swa_snapshot 的可见集合内做「尾部 N 密存 + 前段等分中位点稀存」选点后上传。
   // SWA block 未压缩、字节数远大于主 KV block，全量存储会让全局 cache 占用翻倍。
   // 返回实际 BatchPut 成功的 SWA block 数。
   int PutRequestSwaCache(const std::shared_ptr<ExecutorInferRequest>& req, const std::vector<int>& token_ids,
-                         const SwaBlockSnapshot& swa_snapshot);
+                         const SwaBlockSnapshot& swa_snapshot, bool* hard_failed = nullptr);
 
   std::shared_ptr<GlobalCacheConnectorInterface> connector_;
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager_;
@@ -73,6 +80,16 @@ class GlobalCachePutWorker {
   std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper_;
   std::string role_;  // "prefill" / "decode" / ""
   int fetch_thread_num_ = 4;
+
+  // ===== put 队列/在途统计 =====
+  // 存储故障时最关键的可观测性：任务是否在队列里堆积、线程是否全被卡住。
+  // 每 10 秒打一行 [GC-PUT-STAT]，staging/pool 侧的堆积见 connector 的 GC-STAT。
+  void PutStatLoop();
+  std::atomic<uint64_t> put_submitted_{0};   // 已入队任务数
+  std::atomic<uint64_t> put_completed_{0};   // 已完成任务数
+  std::atomic<uint64_t> put_inflight_{0};    // 正在执行的任务数
+  std::thread put_stat_thread_;
+  std::atomic<bool> put_stat_stop_{false};
 
   std::unique_ptr<ThreadPool> thread_pool_;
   std::atomic<bool> terminated_{false};

@@ -24,6 +24,7 @@ bool ShouldSkipCompressorTailRead(const ForwardRequest& req);
 // Prepares per-batch compressor metadata for a single forward step.
 void PrepareCompressor(const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id,
                        CompressorSharedAttentionMeta& compressor_shared, CompressorAttentionMeta& flash_compressor,
-                       CompressorAttentionMeta* paged_compressor, std::shared_ptr<Context> context);
+                       CompressorAttentionMeta* paged_compressor, std::shared_ptr<Context> context,
+                       bool is_speculative_draft = false);
 
 }  // namespace ksana_llm

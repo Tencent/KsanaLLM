@@ -69,6 +69,8 @@ class GlobalCachePutTracker {
 
   void TryFinishDeferred(int64_t req_id);
   void StampPutMetricsOnRequest(const PendingCompletion& completion);
+  // 记一次 SWA hold 时长（BeginSwaPutHold → EndSwaPutHold），并补一行可关联 ACCESS 的日志。
+  void ReportSwaHoldDuration(const PendingCompletion& completion, int64_t hold_begin_us);
 
   mutable std::mutex mutex_;
   int device_count_ = 1;
@@ -82,8 +84,11 @@ class GlobalCachePutTracker {
   std::unordered_map<int64_t, int64_t> deferred_start_us_;
   // 登记 put 时的 cache_manager，用于 put 完成后 EndSwaPutHold（多 DP 时各请求可能不同）。
   std::unordered_map<int64_t, std::shared_ptr<CacheManagerInterface>> pending_cache_managers_;
-  // 登记 put 时的 Request，用于完成后写 access-log 指标并唤醒 WaitGlobalCachePutDone。
+  // 登记 put 时的 Request，用于完成后写 access-log 指标并清除 pending 标记。
   std::unordered_map<int64_t, std::shared_ptr<Request>> pending_requests_;
+  // SWA put hold 起点：BeginSwaPutHold 时记录，Drain 里算完 hold_ms 后擦除。
+  // 与请求侧无关：请求路径不等待 put，这里仍然能给出块被扣住的时长。
+  std::unordered_map<int64_t, int64_t> swa_hold_begin_us_;
   // 各卡 put 计数累加（完成前）。
   std::unordered_map<int64_t, int> pending_fa_put_blocks_;
   std::unordered_map<int64_t, int> pending_swa_put_blocks_;

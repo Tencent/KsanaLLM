@@ -140,13 +140,32 @@ TEST(ConfigTest, DefaultValues) {
   EXPECT_EQ(config.device_count, 1);
   EXPECT_EQ(config.pp_rank, 0);
   EXPECT_EQ(config.pp_size, 1);
-  EXPECT_EQ(config.timeout_ms, 5000);
+  // 以下默认值统一取 global_cache_defaults（types.h），断言不再写死数字：
+  //   - get/put 超时默认 5000 -> 2000ms、fetch_thread_num 4 -> 8：
+  //     commit cd48444b8「get/put 超时预算改为按工作量推导，默认值大幅下调」，
+  //     依据是标定后实际预算是按 key 数/字节算出来的，不需要固定大超时；
+  //   - budget_min_ms 150 -> 200：commit 04dadd2ec，标定下限；
+  //   - local_buffer_size 对齐 yaml 默认 64MB（此前 struct 默认 16MB 与解析器/示例不一致）；
+  //   - swa_tail_block_num 对齐 yaml/解析器默认 2（此前 struct 默认 4）。
+  EXPECT_EQ(config.timeout_ms, global_cache_defaults::kGetTimeoutMs);
   EXPECT_EQ(config.max_retry, 3);
-  EXPECT_EQ(config.fetch_thread_num, 4);
+  EXPECT_EQ(config.fetch_thread_num, global_cache_defaults::kFetchThreadNum);
   EXPECT_EQ(config.protocol, "tcp");
   EXPECT_TRUE(config.rdma_devices.empty());
-  EXPECT_EQ(config.global_segment_size, 16u * 1024 * 1024);
-  EXPECT_EQ(config.local_buffer_size, 16u * 1024 * 1024);
+  EXPECT_EQ(config.local_buffer_size, global_cache_defaults::kLocalBufferSize);
+  EXPECT_EQ(config.put_timeout_ms, global_cache_defaults::kPutTimeoutMs);
+  EXPECT_EQ(config.swa_tail_block_num, global_cache_defaults::kSwaTailBlockNum);
+  EXPECT_EQ(config.budget_fixed_overhead_ms, global_cache_defaults::kBudgetFixedOverheadMs);
+  EXPECT_EQ(config.budget_per_key_us, global_cache_defaults::kBudgetPerKeyUs);
+  EXPECT_DOUBLE_EQ(config.budget_get_bandwidth_mb_per_ms, global_cache_defaults::kBudgetGetBandwidthMbPerMs);
+  EXPECT_DOUBLE_EQ(config.budget_put_bandwidth_mb_per_ms, global_cache_defaults::kBudgetPutBandwidthMbPerMs);
+  EXPECT_DOUBLE_EQ(config.budget_safety_factor, global_cache_defaults::kBudgetSafetyFactor);
+  EXPECT_EQ(config.budget_min_ms, global_cache_defaults::kBudgetMinMs);
+  EXPECT_TRUE(config.breaker_enabled);
+  EXPECT_EQ(config.breaker_backoff_base_ms, global_cache_defaults::kBreakerBackoffBaseMs);
+  EXPECT_EQ(config.breaker_backoff_max_ms, global_cache_defaults::kBreakerBackoffMaxMs);
+  EXPECT_EQ(config.breaker_fast_fail_ms, global_cache_defaults::kBreakerFastFailMs);
+  EXPECT_EQ(config.breaker_probe_lease_ms, global_cache_defaults::kBreakerProbeLeaseMs);
 }
 
 // ==================== Factory 测试 ====================

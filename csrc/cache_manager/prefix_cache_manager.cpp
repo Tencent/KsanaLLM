@@ -749,12 +749,15 @@ void PrefixCacheManager::FreeCachedBlockRecursively(PrefixCachedBlock* cached_bl
   free_num += 1;
 }
 
-void PrefixCacheManager::ClearAllCachedBlocksForTest(size_t& freed_fa_block_num, size_t& freed_swa_block_num) {
-  // FreeCachedBlocks 会按 FA 树回收，并对解绑的 FA 调 FreeSWABlock；再扫一遍兜底残留 SWA。
+void PrefixCacheManager::ClearAllCachedBlocks(size_t& freed_fa_block_num, size_t& freed_swa_block_num,
+                                              size_t& skipped_active_swa_block_num) {
+  // FreeCachedBlocks 只从可回收叶子（active_requests 为空）里选，不会碰在途请求的 FA 块；
+  // 随后再扫一遍兜底残留 SWA，但只回收 ref_count==0 的块，仍被在途请求持有的一律保留。
   FreeCachedBlocks(static_cast<size_t>(1e8), freed_fa_block_num);
   freed_swa_block_num = 0;
+  skipped_active_swa_block_num = 0;
   if (swa_cache_manager_ != nullptr) {
-    freed_swa_block_num = swa_cache_manager_->FreeAllBlocks();
+    freed_swa_block_num = swa_cache_manager_->FreeAllReclaimableBlocks(skipped_active_swa_block_num);
   }
 }
 

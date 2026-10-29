@@ -22,6 +22,7 @@
 #include "runtime/speculative/common/spec_scheduling_info.h"
 #include "runtime/speculative/common/speculative_resource_profile.h"
 #include "transfer/transfer_engine.h"
+#include "utils/clear_cache_stats.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/ret_code.h"
@@ -141,19 +142,6 @@ Status ContinuousBatchingStrategy::RecomputeMockRequest(std::shared_ptr<InferReq
 }
 
 bool ContinuousBatchingStrategy::CheckRequestFinish(const std::shared_ptr<InferRequest> req) {
-#ifdef CLEAR_CACHE
-  // For testing purposes only
-  // TODO(robertyuan): Remove this to right place
-  if (req->input_tokens.size() == 2 && req->input_tokens[0] == 0 && req->input_tokens[1] == 0) {
-    size_t freed_fa = 0;
-    size_t freed_swa = 0;
-    auto *prefix_cache_manager_ptr = dynamic_cast<PrefixCacheManager *>(cache_manager_.get());
-    if (prefix_cache_manager_ptr != nullptr) {
-      prefix_cache_manager_ptr->ClearAllCachedBlocksForTest(freed_fa, freed_swa);
-      KLLM_LOG_WARNING << "CLEAR_CACHE freed FA blocks=" << freed_fa << ", leftover SWA swept=" << freed_swa;
-    }
-  }
-#endif
   if (IsRequestFinished(req, batch_scheduler_config_)) {
     KLLM_LOG_SCHEDULER << "Request " << req->req_id << " had finished."
                        << " req output_tokens size: " << req->output_tokens.size()

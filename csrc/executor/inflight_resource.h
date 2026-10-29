@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -16,6 +17,29 @@
 #include "utils/ret_code.h"
 
 namespace ksana_llm {
+
+// Lazily materialized set of request ids that are live in one schedule output
+// (executor_running_reqs ∪ finish_req_ids ∪ recompute_req_ids).  Building it is
+// deferred until a resource actually reconciles, so the normal scheduling path
+// pays nothing beyond one short lock + size check per resource.
+class LiveRequestSet {
+ public:
+  explicit LiveRequestSet(const ScheduleOutput& schedule_output) : schedule_output_(schedule_output) {}
+
+  bool Contains(int64_t req_id) const {
+    if (!built_) {
+      Build();
+    }
+    return ids_.count(req_id) != 0;
+  }
+
+ private:
+  void Build() const;
+
+  const ScheduleOutput& schedule_output_;
+  mutable bool built_ = false;
+  mutable std::unordered_set<int64_t> ids_;
+};
 
 // Non-template base class for polymorphic storage of heterogeneous resource types.
 // Alloc/Free/Has depend only on req_id (int64_t), independent of the resource value
@@ -36,6 +60,12 @@ class InflightResourceInterface {
 
   // One-time initialization after the resource pool size is known.
   virtual void Init(const RuntimeConfig& runtime_config) = 0;
+
+  // Release resources still held by req_ids that are not live in this schedule output
+  // (self-healing reconciliation). Default no-op; implemented by resources that keep
+  // per-request state (e.g. slot pools) so a missed Free cannot accumulate into pool
+  // exhaustion and abort the whole executor.
+  virtual void SweepStale(const LiveRequestSet& live_reqs) { (void)live_reqs; }
 };
 
 // Typed intermediate layer that adds type-safe read access (Get) with built-in

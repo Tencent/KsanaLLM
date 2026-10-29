@@ -2,6 +2,7 @@
 #
 # ==============================================================================
 import asyncio
+import functools
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -455,8 +456,13 @@ class KsanaLLMEngine:
         self,
         request_dict: Dict[str, Any] = None,
         generation_config: GenerationConfig = None,
+        clear_prefix_cache: bool = False,
     ) -> libtorch_serving.KsanaPythonInput:
-        """Build the KsanaPythonInput object."""
+        """Build the KsanaPythonInput object.
+
+        ``clear_prefix_cache`` is an internal-only argument: only the /clear_cache route
+        passes True. It is never read from ``request_dict``, so a client body cannot set it.
+        """
 
         prompt_text: Optional[str] = request_dict.pop("prompt", None)
         input_tokens = request_dict.pop("input_tokens", None)
@@ -493,6 +499,7 @@ class KsanaLLMEngine:
         ksana_python_input = libtorch_serving.KsanaPythonInput()
         ksana_python_input.model_name = request_dict.pop("model_name", "")
         ksana_python_input.return_cache_stat = request_dict.pop("cache_stat", False)
+        ksana_python_input.clear = bool(clear_prefix_cache)
 
         # Set input tokens to the ksana_python_input
         if input_tokens is not None:
@@ -653,6 +660,22 @@ class KsanaLLMEngine:
 
     def _call_serving_generate(self, ksana_python_input, req_ctx):
         return self._serving.generate(ksana_python_input, req_ctx)
+
+    def get_clear_cache_stats(self):
+        """Metrics of the last engine-side prefix-cache clear (empty dict if unsupported).
+
+        The scheduler publishes them when the internal /clear_cache request finishes; reading them
+        here (instead of from the generate output) avoids the output snapshot being taken before
+        the scheduler reached the clear.
+        """
+        getter = getattr(self._serving, "get_last_clear_cache_stats", None)
+        if getter is None:
+            return {}
+        try:
+            return dict(getter())
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning("get_last_clear_cache_stats failed: %s", e)
+            return {}
 
     def _call_serving_generate_streaming(self, ksana_python_input, req_ctx):
         return self._serving.generate_streaming(ksana_python_input, req_ctx)
@@ -822,6 +845,7 @@ class KsanaLLMEngine:
         model_name: Optional[str] = None,
         streamer: Optional[bool] = None,
         req_ctx: Optional[Dict[str, str]] = None,
+        clear_prefix_cache: bool = False,
     ) -> Tuple[Any, Union[Dict[str, Any], AsyncGenerator], PluginTimingMetrics]:
         """The model generate interface."""
         start_time = time.time()
@@ -846,9 +870,12 @@ class KsanaLLMEngine:
         loop = asyncio.get_running_loop()
         ksana_python_input, plugin_timing_metrics = await loop.run_in_executor(
             plugin_executor,
-            self._build_python_input,
-            request_dict,
-            generation_config
+            functools.partial(
+                self._build_python_input,
+                request_dict,
+                generation_config,
+                clear_prefix_cache=clear_prefix_cache,
+            ),
         )
 
         # 获取输入 token 数量（用于 access log）

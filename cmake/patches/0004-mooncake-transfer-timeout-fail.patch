@@ -1,0 +1,14 @@
+diff --git a/mooncake-store/src/transfer_task.cpp b/mooncake-store/src/transfer_task.cpp
+index 711f9b7..dbc500d 100644
+--- a/mooncake-store/src/transfer_task.cpp
++++ b/mooncake-store/src/transfer_task.cpp
+@@ -767,6 +767,9 @@ void TransferEngineOperationState::check_task_status() {
+             case TransferStatusEnum::COMPLETED:
+                 // This transfer is done successfully
+                 break;
++            // MC_SLICE_TIMEOUT 命中后 transport 层把状态置为 TIMEOUT；这里必须
++            // 当作终态失败，否则会落进 default 继续轮询，直到 60s 硬超时才返回。
++            case TransferStatusEnum::TIMEOUT:
+             case TransferStatusEnum::FAILED:
+             case TransferStatusEnum::CANCELED:
+             case TransferStatusEnum::INVALID:

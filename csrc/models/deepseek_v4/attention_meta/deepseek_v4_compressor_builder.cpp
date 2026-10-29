@@ -461,7 +461,8 @@ static void PrepareOutLoc(CompressorAttentionMeta& compressor, CompressorSharedA
 
 void PrepareCompressor(const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id,
                        CompressorSharedAttentionMeta& compressor_shared, CompressorAttentionMeta& flash_compressor,
-                       CompressorAttentionMeta* paged_compressor, std::shared_ptr<Context> context) {
+                       CompressorAttentionMeta* paged_compressor, std::shared_ptr<Context> context,
+                       bool is_speculative_draft) {
   // Reset shared tensor offsets
   compressor_shared.c4_indices_tensor.shape = {0};
   compressor_shared.c128_indices_tensor.shape = {0};
@@ -548,7 +549,12 @@ void PrepareCompressor(const std::vector<ForwardRequest>& forward_reqs, uint32_t
     }
   }
 
-  PrepareTailIndices(forward_reqs, attn_dp_group_id, new_req_ids, compressor_shared, slot_resource, context);
+  // 草稿槽（MTP / DSpark）的层 compress_ratio == 0，不使用 compressor 的 c4/c128 state；
+  // 其 prefix 是刚 prefill 完的 prompt（长度任意），不是 256 对齐的 cache 前缀，
+  // tail-read 的前提不成立，只在主 forward 上执行。
+  if (!is_speculative_draft) {
+    PrepareTailIndices(forward_reqs, attn_dp_group_id, new_req_ids, compressor_shared, slot_resource, context);
+  }
 
   // Reset per-batch state
   flash_compressor.Reset();

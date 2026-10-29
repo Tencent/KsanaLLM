@@ -20,6 +20,7 @@
 #include "pybind11/stl.h"
 #include "pybind11/stl_bind.h"
 #include "supervisor/service_lifetime.h"
+#include "utils/clear_cache_stats.h"
 #include "utils/logger.h"
 #include "utils/request.h"
 #include "utils/service_utils.h"
@@ -200,7 +201,9 @@ PYBIND11_MODULE(libtorch_serving, m) {
       .def_readwrite("request_target", &ksana_llm::KsanaPythonInput::request_target)
       .def_readwrite("input_refit_embedding", &ksana_llm::KsanaPythonInput::input_refit_embedding)
       .def_readwrite("structured_output_regex", &ksana_llm::KsanaPythonInput::structured_output_regex)
-      .def_readwrite("draft_tokens", &ksana_llm::KsanaPythonInput::draft_tokens);
+      .def_readwrite("draft_tokens", &ksana_llm::KsanaPythonInput::draft_tokens)
+      // 内部清理标记：只由 /clear_cache 路由设置，正常请求路径不读取、不设置。
+      .def_readwrite("clear", &ksana_llm::KsanaPythonInput::clear);
 
   // Export `PythonTensor` to python.
   pybind11::class_<ksana_llm::PythonTensor, std::shared_ptr<ksana_llm::PythonTensor>>(m, "PythonTensor")
@@ -227,6 +230,10 @@ PYBIND11_MODULE(libtorch_serving, m) {
       .def_readwrite("global_cache_put_swa_blocks", &ksana_llm::KsanaPythonOutput::global_cache_put_swa_blocks)
       .def_readwrite("global_cache_put_after_finish_ms",
                      &ksana_llm::KsanaPythonOutput::global_cache_put_after_finish_ms)
+      .def_readwrite("clear_cache_freed_fa_blocks", &ksana_llm::KsanaPythonOutput::clear_cache_freed_fa_blocks)
+      .def_readwrite("clear_cache_freed_swa_blocks", &ksana_llm::KsanaPythonOutput::clear_cache_freed_swa_blocks)
+      .def_readwrite("clear_cache_skipped_active_swa_blocks",
+                     &ksana_llm::KsanaPythonOutput::clear_cache_skipped_active_swa_blocks)
       .def_readwrite("draft_hit_tokens", &ksana_llm::KsanaPythonOutput::draft_hit_tokens)
       .def_readwrite("draft_tokens", &ksana_llm::KsanaPythonOutput::draft_tokens)
       .def_readwrite("finish_status", &ksana_llm::KsanaPythonOutput::finish_status)
@@ -263,7 +270,11 @@ PYBIND11_MODULE(libtorch_serving, m) {
            })
       .def("SnapshotTimestamps", [](std::shared_ptr<ksana_llm::StreamingIterator> &self) {
         ksana_llm::KsanaPythonOutput ksana_python_output;
-        self->SnapshotTimestamps(ksana_python_output);
+        {
+          // 快照不等待 put 完成（请求路径不阻塞）；放掉 GIL 只覆盖快照本身的耗时。
+          pybind11::gil_scoped_release release;
+          self->SnapshotTimestamps(ksana_python_output);
+        }
         return ksana_python_output;
       });
   // Export `EndpointType` to python, only export the values used in python.
@@ -325,6 +336,17 @@ PYBIND11_MODULE(libtorch_serving, m) {
       // pd_v2 Decode-side health gate: True iff this node currently sees at
       // least one healthy Prefill peer. False when this process is not a
       // pd_v2 Decode node. Consumed by the Python /health endpoint.
+      .def("get_last_clear_cache_stats",
+           [](std::shared_ptr<ksana_llm::ServingOp> &self) {
+             auto &stats = ksana_llm::GetClearCacheStats();
+             py::dict result;
+             result["sequence"] = stats.sequence.load(std::memory_order_acquire);
+             result["freed_fa_blocks"] = stats.freed_fa_blocks.load(std::memory_order_relaxed);
+             result["freed_swa_blocks"] = stats.freed_swa_blocks.load(std::memory_order_relaxed);
+             result["skipped_active_swa_blocks"] =
+                 stats.skipped_active_swa_blocks.load(std::memory_order_relaxed);
+             return result;
+           })
       .def("has_healthy_prefill_peer", [](std::shared_ptr<ksana_llm::ServingOp> &self) {
         pybind11::gil_scoped_release release;
         return self->HasHealthyPrefillPeer();

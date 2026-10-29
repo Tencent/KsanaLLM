@@ -1,0 +1,1053 @@
+diff --git a/mooncake-common/include/rpc_client_io_context.h b/mooncake-common/include/rpc_client_io_context.h
+index b9842f0c..179e6f81 100644
+--- a/mooncake-common/include/rpc_client_io_context.h
++++ b/mooncake-common/include/rpc_client_io_context.h
+@@ -58,6 +58,15 @@ class RpcClientPool {
+         return client_pool_;
+     }
+ 
++    // 丢弃当前连接池（下次 Connect 会重建）。
++    // 用于心跳超时后的自愈：把可能已经粘死的旧连接换掉，
++    // 否则后续心跳会一直挂在同一条连接上。
++    void Reset() {
++        std::lock_guard<std::shared_mutex> lock(mutex_);
++        client_pool_.reset();
++        address_.clear();
++    }
++
+    private:
+     mutable std::shared_mutex mutex_;
+     coro_io::io_context_pool& io_context_pool_;
+diff --git a/mooncake-store/include/client_service.h b/mooncake-store/include/client_service.h
+index 391cbbad..bd261a35 100644
+--- a/mooncake-store/include/client_service.h
++++ b/mooncake-store/include/client_service.h
+@@ -927,6 +927,8 @@ class Client {
+     // Core components
+     std::shared_ptr<TransferEngine> transfer_engine_;
+     MasterClient master_client_;
++    // 心跳专用通道：只有心跳线程用它，数据面再忙也不会影响心跳。
++    MasterClient heartbeat_client_;
+     std::unique_ptr<TransferSubmitter> transfer_submitter_;
+ 
+     // Mutex to protect mounted_segments_
+diff --git a/mooncake-store/include/master_client.h b/mooncake-store/include/master_client.h
+index 80c9bac4..bd523d1d 100644
+--- a/mooncake-store/include/master_client.h
++++ b/mooncake-store/include/master_client.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <csignal>
++#include <cstdint>
+ #include <memory>
+ #include <string>
+ #include <type_traits>
+@@ -25,6 +26,18 @@ namespace mooncake {
+ 
+ static const std::string kDefaultMasterAddress = "localhost:50051";
+ 
++/**
++ * @brief 设置本线程的 master RPC 超时（毫秒），<=0 表示用连接池配置的默认值。
++ *
++ * 供需要「单次操作级预算」的调用方使用：每次 RPC 前用当前剩余预算调用一次，
++ * 该次请求到点即以 RPC_TIMEOUT 返回，不会退回到连接池级别的默认超时。
++ * 与 0005 的 SetTransferTimeoutMs 是同一套机制（线程本地、作用域结束由调用方恢复），
++ * 区别只在覆盖面：这个管 metadata RPC，那个管数据面传输。
++ */
++void SetRpcTimeoutMs(int64_t timeout_ms);
++/** @brief 本线程当前的 RPC 超时（毫秒）；未设置返回 0。 */
++int64_t GetRpcTimeoutMs();
++
+ namespace detail {
+ 
+ template <typename Variant, typename T>
+@@ -62,6 +75,28 @@ inline void ApplyRpcTimeoutEnvOverrides(ClientConfig& client_config) {
+     }
+ }
+ 
++// 心跳连接池：独立、极小、短超时。
++// 短超时是关键——即使 master 侧异常，心跳线程最多卡 3 秒就返回并重试，
++// 不会像现在这样把整条心跳堵 90 秒导致 client 被判过期。
++inline RpcClientPool::PoolConfig MakeHeartbeatRpcClientPoolConfig() {
++    RpcClientPool::PoolConfig config;
++    ApplyRpcTimeoutEnvOverrides(config.client_config);
++
++    const char* timeout_env = std::getenv("MC_HEARTBEAT_RPC_TIMEOUT_MS");
++    const long long timeout_ms =
++        (timeout_env != nullptr && timeout_env[0] != '\0')
++            ? std::atoll(timeout_env)
++            : 3000;
++    if (timeout_ms > 0) {
++        config.client_config.request_timeout_duration =
++            std::chrono::milliseconds(timeout_ms);
++    }
++    // 心跳本身是 1 次/秒，但超时返回后连接可能仍被在途请求占着，
++    // 2 条连接很快会排满（实测心跳池自己排了 9~13 秒），这里放宽到 8 条。
++    config.max_connection = 8;
++    return config;
++}
++
+ inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig() {
+     RpcClientPool::PoolConfig config;
+     const char* value = std::getenv("MC_RPC_PROTOCOL");
+@@ -70,6 +105,27 @@ inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig() {
+     }
+ 
+     ApplyRpcTimeoutEnvOverrides(config.client_config);
++
++    // 连接重试预算。默认值（connect_retry_count=3、reconnect_wait_time=1000ms）
++    // 意味着 master 挂掉后一次 RPC 要经历 4 次连接尝试、每次之间固定等 1~1.2s，
++    // 合计约 4.4s 才返回 RPC_FAIL —— 这远超调用方给单次操作的预算（150ms），
++    // 而且这段时间没有任何超时能截断它（connect 本身是秒回的 ECONNREFUSED，
++    // 时间全花在 sleep 上）。允许用环境变量收窄，配合调用方的单飞探活与熔断退避，
++    // 把「发现 master 挂掉」的成本降到毫秒级；恢复时下一次连接尝试即可成功。
++    if (const char* retry_env = std::getenv("MC_RPC_CONNECT_RETRY_COUNT")) {
++        long long retry_count = std::atoll(retry_env);
++        if (retry_count < 0) {
++            retry_count = 0;
++        }
++        config.connect_retry_count = static_cast<uint32_t>(retry_count);
++    }
++    if (const char* wait_env = std::getenv("MC_RPC_RECONNECT_WAIT_MS")) {
++        long long wait_ms = std::atoll(wait_env);
++        if (wait_ms < 0) {
++            wait_ms = 0;
++        }
++        config.reconnect_wait_time = std::chrono::milliseconds(wait_ms);
++    }
+     return config;
+ }
+ 
+@@ -87,6 +143,18 @@ class MasterClient {
+           client_id_(client_id),
+           tenant_id_(std::move(tenant_id)),
+           metrics_(metrics) {}
++
++    // 心跳专用客户端：独立 io_context 池 + 独立连接池 + 短超时。
++    // 与数据面 batch put/get 完全隔离。
++    struct HeartbeatTag {};
++    MasterClient(HeartbeatTag, const UUID& client_id,
++                 MasterClientMetric* metrics = nullptr,
++                 std::string tenant_id = "default")
++        : client_accessor_(GetStoreHeartbeatIoContextPool(),
++                           detail::MakeHeartbeatRpcClientPoolConfig()),
++          client_id_(client_id),
++          tenant_id_(std::move(tenant_id)),
++          metrics_(metrics) {}
+     ~MasterClient();
+ 
+     const std::string& tenant_id() const { return tenant_id_.value(); }
+@@ -102,6 +170,9 @@ class MasterClient {
+     [[nodiscard]] ErrorCode Connect(
+         const std::string& master_addr = kDefaultMasterAddress);
+ 
++    // 心跳自愈：强制丢弃现有连接池后重连（同地址也会真正重建连接）。
++    [[nodiscard]] ErrorCode Reconnect(const std::string& master_addr);
++
+     /**
+      * @brief Checks if an object exists
+      * @param object_key Key to query
+diff --git a/mooncake-store/include/rpc_diag.h b/mooncake-store/include/rpc_diag.h
+new file mode 100644
+index 00000000..500e9e9f
+--- /dev/null
++++ b/mooncake-store/include/rpc_diag.h
+@@ -0,0 +1,65 @@
++#pragma once
++
++#include <glog/logging.h>
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++
++namespace mooncake {
++namespace rpc_diag {
++
++// master 侧 RPC handler 级取证：按名字记录执行耗时与在飞数量。
++// 目的：区分「handler 排队（rpc_thread_num 不够）」和「回包路径慢」。
++inline std::atomic<int64_t>& Inflight() {
++    static std::atomic<int64_t> value{0};
++    return value;
++}
++inline std::atomic<int64_t>& InflightMax() {
++    static std::atomic<int64_t> value{0};
++    return value;
++}
++inline std::atomic<int64_t>& SlowCount() {
++    static std::atomic<int64_t> value{0};
++    return value;
++}
++
++class RpcHandlerScope {
++   public:
++    explicit RpcHandlerScope(const char* name)
++        : name_(name), start_(std::chrono::steady_clock::now()) {
++        const int64_t current =
++            Inflight().fetch_add(1, std::memory_order_relaxed) + 1;
++        int64_t prev = InflightMax().load(std::memory_order_relaxed);
++        while (current > prev &&
++               !InflightMax().compare_exchange_weak(
++                   prev, current, std::memory_order_relaxed)) {
++        }
++    }
++
++    ~RpcHandlerScope() {
++        const int64_t current =
++            Inflight().fetch_sub(1, std::memory_order_relaxed) - 1;
++        const auto exec_ms =
++            std::chrono::duration_cast<std::chrono::milliseconds>(
++                std::chrono::steady_clock::now() - start_)
++                .count();
++        if (exec_ms > kSlowMs) {
++            SlowCount().fetch_add(1, std::memory_order_relaxed);
++            LOG(WARNING) << "[GC-DIAG] rpc handler slow: name=" << name_
++                         << ", exec_ms=" << exec_ms
++                         << ", inflight=" << current;
++        }
++    }
++
++    RpcHandlerScope(const RpcHandlerScope&) = delete;
++    RpcHandlerScope& operator=(const RpcHandlerScope&) = delete;
++
++   private:
++    static constexpr int64_t kSlowMs = 1000;
++    const char* name_;
++    std::chrono::steady_clock::time_point start_;
++};
++
++}  // namespace rpc_diag
++}  // namespace mooncake
+diff --git a/mooncake-store/include/rpc_helper.h b/mooncake-store/include/rpc_helper.h
+index 27f43f55..062bd620 100644
+--- a/mooncake-store/include/rpc_helper.h
++++ b/mooncake-store/include/rpc_helper.h
+@@ -8,6 +8,7 @@
+ #include <ylt/util/tl/expected.hpp>
+ 
+ #include "types.h"
++#include "rpc_diag.h"
+ #include "utils/scoped_vlog_timer.h"
+ 
+ namespace mooncake {
+@@ -43,6 +44,7 @@ auto execute_rpc(std::string_view rpc_name, RpcCallable&& rpc_call,
+                  IncReqMetric&& inc_req_metric, IncFailMetric&& inc_fail_metric)
+     requires TlExpected<std::invoke_result_t<RpcCallable>>
+ {
++    rpc_diag::RpcHandlerScope rpc_diag_scope(rpc_name.data());
+     ScopedVLogTimer timer(1, rpc_name.data());
+     log_request(timer);
+ 
+diff --git a/mooncake-store/include/store_rpc_client_io_context.h b/mooncake-store/include/store_rpc_client_io_context.h
+index bbe5c39e..3ee76782 100644
+--- a/mooncake-store/include/store_rpc_client_io_context.h
++++ b/mooncake-store/include/store_rpc_client_io_context.h
+@@ -11,6 +11,8 @@ inline uint32_t GetStoreRpcClientIoThreads() {
+ 
+ namespace detail {
+ struct StoreRpcClientIoContextPoolTag {};
++// 心跳专用池：和数据面 RPC 不同的线程集合，数据面再忙也占不到心跳的 io 线程。
++struct StoreHeartbeatIoContextPoolTag {};
+ }  // namespace detail
+ 
+ inline coro_io::io_context_pool& GetStoreRpcClientIoContextPool() {
+@@ -20,4 +22,19 @@ inline coro_io::io_context_pool& GetStoreRpcClientIoContextPool() {
+     return io_pool;
+ }
+ 
++// 心跳线程数：心跳是 1 次/秒的小请求，2 个线程足够；
++// 仍保留环境变量，便于出问题时单独调。
++inline uint32_t GetStoreHeartbeatIoThreads() {
++    const int configured =
++        Environ::GetInt("MC_HEARTBEAT_RPC_CLIENT_IO_THREADS", 2);
++    return configured > 0 ? static_cast<uint32_t>(configured) : 2u;
++}
++
++inline coro_io::io_context_pool& GetStoreHeartbeatIoContextPool() {
++    static auto& io_pool =
++        GetRpcClientIoContextPool<detail::StoreHeartbeatIoContextPoolTag>(
++            GetStoreHeartbeatIoThreads());
++    return io_pool;
++}
++
+ }  // namespace mooncake
+diff --git a/mooncake-store/src/client_service.cpp b/mooncake-store/src/client_service.cpp
+index bd92a507..7f0751de 100644
+--- a/mooncake-store/src/client_service.cpp
++++ b/mooncake-store/src/client_service.cpp
+@@ -15,6 +15,8 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <cstdlib>
++#include <sys/syscall.h>
++#include <unistd.h>
+ #include <iomanip>
+ #include <limits>
+ #ifdef USE_NOF
+@@ -412,6 +414,9 @@ Client::Client(const std::string& local_hostname,
+       master_client_(client_id_,
+                      metrics_ ? &metrics_->master_client_metric : nullptr,
+                      tenant_id),
++      heartbeat_client_(MasterClient::HeartbeatTag{}, client_id_,
++                        metrics_ ? &metrics_->master_client_metric : nullptr,
++                        tenant_id),
+       local_hostname_(local_hostname),
+       host_id_(ResolveMooncakeHostId(local_hostname)),
+       metadata_connstring_(metadata_connstring),
+@@ -680,6 +685,14 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
+         if (err != ErrorCode::OK) {
+             return err;
+         }
++        {
++            auto hb_err = heartbeat_client_.Connect(master_server_entry);
++            if (hb_err != ErrorCode::OK) {
++                LOG(WARNING) << "heartbeat channel connect failed: "
++                             << toString(hb_err)
++                             << ", will retry on ping failure";
++            }
++        }
+         direct_master_address_ = master_server_entry;
+         {
+             std::lock_guard<std::mutex> lock(leader_switch_mutex_);
+@@ -711,6 +724,13 @@ ErrorCode Client::SwitchLeader(const ha::MasterView& target_view) {
+         last_ping_success_.store(false);
+         return err;
+     }
++    {
++        auto hb_err = heartbeat_client_.Connect(target_view.leader_address);
++        if (hb_err != ErrorCode::OK) {
++            LOG(WARNING) << "heartbeat channel connect failed: "
++                         << toString(hb_err) << ", will retry on ping failure";
++        }
++    }
+ 
+     current_master_view_ = target_view;
+     last_ping_success_.store(true);
+@@ -4962,7 +4982,81 @@ void Client::StorageHeartbeatThreadMain() {
+     // thread
+     std::future<void> remount_segment_future;
+ 
++    // [GC-DIAG] 心跳线程自身的节拍，用于判断是「ping 变慢」还是「线程被饿」。
++    // 只打异常阈值不够，还要有一条正常时的基线，才能把出事时段和平时对比；
++    // 阈值都可用环境变量覆盖，避免为了调阈值重新编译。
++    const auto diag_env_int = [](const char* name, int64_t def) -> int64_t {
++        const char* v = std::getenv(name);
++        if (v == nullptr || v[0] == '\0') {
++            return def;
++        }
++        return std::strtoll(v, nullptr, 10);
++    };
++    const auto diag_now_ms = []() -> int64_t {
++        return std::chrono::duration_cast<std::chrono::milliseconds>(
++                   std::chrono::steady_clock::now().time_since_epoch())
++            .count();
++    };
++    const int64_t diag_gap_warn_ms =
++        diag_env_int("MC_DIAG_HB_GAP_WARN_MS", 1500);
++    const int64_t diag_ping_warn_ms = diag_env_int("MC_DIAG_PING_WARN_MS", 300);
++    const int64_t diag_summary_sec = diag_env_int("MC_DIAG_SUMMARY_SEC", 30);
++    // [GC-DIAG] 心跳的墙钟预算：ylt 的 request_timeout 只做标记，不会打断
++    // 阻塞中的写/读，所以这里按实际耗时兜底判定。
++    const int64_t diag_ping_budget_ms =
++        diag_env_int("MC_HEARTBEAT_RPC_TIMEOUT_MS", 3000);
++    int64_t diag_window_start_ms = diag_now_ms();
++    int64_t diag_last_success_ms = diag_now_ms();
++    // [GC-DIAG] 心跳线程号 + 上一次发起 ping 的时刻，用于给出
++    // "谁发的、什么时候发的、离上一次隔了多久、这次卡在哪"。
++    const int64_t diag_hb_tid =
++        static_cast<int64_t>(::syscall(SYS_gettid));
++    int64_t diag_prev_send_ms = 0;
++    int64_t diag_max_gap_ms = 0;
++    int64_t diag_max_rtt_ms = 0;
++    uint64_t diag_pings = 0;
++    uint64_t diag_fails = 0;
++
++    auto hb_last_loop = std::chrono::steady_clock::now();
+     while (storage_heartbeat_running_.load()) {
++        {
++            const int64_t now_ms = diag_now_ms();
++            if (diag_summary_sec > 0 &&
++                now_ms - diag_window_start_ms >= diag_summary_sec * 1000) {
++                LOG(INFO) << "[GC-DIAG] hb summary: client=" << local_hostname_
++                          << ", cid=" << getClientId().first << "-"
++                          << getClientId().second
++                          << ", tid=" << diag_hb_tid
++                          << ", window_s=" << diag_summary_sec
++                          << ", pings=" << diag_pings
++                          << ", fails=" << diag_fails
++                          << ", max_rtt_ms=" << diag_max_rtt_ms
++                          << ", max_gap_ms=" << diag_max_gap_ms
++                          << ", since_last_ok_ms="
++                          << (now_ms - diag_last_success_ms);
++                diag_window_start_ms = now_ms;
++                diag_pings = 0;
++                diag_fails = 0;
++                diag_max_rtt_ms = 0;
++                diag_max_gap_ms = 0;
++            }
++        }
++        {
++            const auto hb_now = std::chrono::steady_clock::now();
++            const auto gap_ms =
++                std::chrono::duration_cast<std::chrono::milliseconds>(
++                    hb_now - hb_last_loop)
++                    .count();
++            if (gap_ms > diag_max_gap_ms) {
++                diag_max_gap_ms = gap_ms;
++            }
++            if (gap_ms > diag_gap_warn_ms) {
++                LOG(WARNING)
++                    << "[GC-DIAG] heartbeat loop stalled: gap_ms=" << gap_ms
++                    << ", client=" << local_hostname_;
++            }
++            hb_last_loop = hb_now;
++        }
+         // Join the remount segment thread if it is ready
+         if (remount_segment_future.valid() &&
+             remount_segment_future.wait_for(std::chrono::seconds(0)) ==
+@@ -4971,11 +5065,66 @@ void Client::StorageHeartbeatThreadMain() {
+         }
+ 
+         // Ping master
+-        auto ping_result = master_client_.Ping();
+-        if (ping_result) {
++        // [GC-DIAG] Ping 本身是同步 RPC。若它被阻塞（例如共用 RPC 通道排队），
++        // 心跳就会错过 TTL，master 端把 client 判死。
++        const auto ping_t0 = std::chrono::steady_clock::now();
++        const int64_t diag_send_ms = diag_now_ms();
++        const int64_t diag_send_interval_ms =
++            diag_prev_send_ms == 0 ? -1 : diag_send_ms - diag_prev_send_ms;
++        diag_prev_send_ms = diag_send_ms;
++        // [GC-DIAG] 走心跳专用通道（独立 io_context + 独立连接池 + 3s 超时）
++        auto ping_result = heartbeat_client_.Ping();
++        const auto ping_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                                 std::chrono::steady_clock::now() - ping_t0)
++                                 .count();
++        ++diag_pings;
++        if (ping_ms > diag_max_rtt_ms) {
++            diag_max_rtt_ms = ping_ms;
++        }
++        const bool ping_over_budget = ping_ms > diag_ping_budget_ms;
++        if (ping_ms > diag_ping_warn_ms) {
++            LOG(WARNING) << "[GC-DIAG] Ping took " << ping_ms
++                         << "ms, client=" << local_hostname_
++                         << ", cid=" << getClientId().first << "-"
++                         << getClientId().second
++                         << ", tid=" << diag_hb_tid
++                         << ", sent_at_ms=" << diag_send_ms
++                         << ", since_prev_send_ms=" << diag_send_interval_ms
++                         << ", blocked_in=rpc:Ping"
++                         << ", ok=" << static_cast<bool>(ping_result)
++                         << ", since_last_ok_ms="
++                         << (diag_now_ms() - diag_last_success_ms);
++        }
++        if (ping_over_budget) {
++            // 超时就当失败处理，并立刻换掉心跳连接池：
++            // 这条连接很可能还挂着在途请求，继续用只会一路被拖下去。
++            LOG(WARNING) << "[GC-DIAG] Ping over budget: " << ping_ms
++                         << "ms > " << diag_ping_budget_ms
++                         << "ms, client=" << local_hostname_
++                         << ", cid=" << getClientId().first << "-"
++                         << getClientId().second
++                         << ", action=reset_heartbeat_channel";
++            const std::string hb_addr = [this]() {
++                std::lock_guard<std::mutex> lock(leader_switch_mutex_);
++                if (current_master_view_.has_value()) {
++                    return current_master_view_.value().leader_address;
++                }
++                return direct_master_address_;
++            }();
++            if (!hb_addr.empty()) {
++                auto hb_err = heartbeat_client_.Reconnect(hb_addr);
++                if (hb_err != ErrorCode::OK) {
++                    LOG(WARNING) << "heartbeat channel reset failed: "
++                                 << toString(hb_err);
++                }
++            }
++        }
++
++        if (ping_result && !ping_over_budget) {
+             // Reset ping failure count
+             ping_fail_count = 0;
+             last_ping_success_.store(true);
++            diag_last_success_ms = diag_now_ms();
+             auto& ping_response = ping_result.value();
+             if (ping_response.client_status == ClientStatus::NEED_REMOUNT &&
+                 !remount_segment_future.valid()) {
+@@ -5025,9 +5174,13 @@ void Client::StorageHeartbeatThreadMain() {
+         }
+ 
+         ping_fail_count++;
++        ++diag_fails;
+         last_ping_success_.store(false);
+         if (ping_fail_count < max_ping_fail_count) {
+-            LOG(ERROR) << "Failed to ping master";
++            LOG(ERROR) << "Failed to ping master"
++                       << ", fail_count=" << ping_fail_count
++                       << ", since_last_ok_ms="
++                       << (diag_now_ms() - diag_last_success_ms);
+             std::this_thread::sleep_for(
+                 std::chrono::milliseconds(fail_ping_interval_ms));
+             continue;
+@@ -5071,6 +5224,13 @@ void Client::StorageHeartbeatThreadMain() {
+                        << " times (non-HA); reconnecting to "
+                        << current_master_address;
+             auto err = master_client_.Connect(current_master_address);
++            if (err == ErrorCode::OK) {
++                auto hb_err = heartbeat_client_.Connect(current_master_address);
++                if (hb_err != ErrorCode::OK) {
++                    LOG(WARNING) << "heartbeat channel reconnect failed: "
++                                 << toString(hb_err);
++                }
++            }
+             if (err != ErrorCode::OK) {
+                 LOG(ERROR) << "Reconnect failed to " << current_master_address
+                            << ": " << toString(err);
+diff --git a/mooncake-store/src/master_client.cpp b/mooncake-store/src/master_client.cpp
+index 4dcb58e4..f9125afd 100644
+--- a/mooncake-store/src/master_client.cpp
++++ b/mooncake-store/src/master_client.cpp
+@@ -19,6 +19,17 @@
+ 
+ namespace mooncake {
+ 
++namespace {
++// 线程本地 RPC 超时（毫秒）。0 表示不覆盖，用连接池配置里的默认值。
++// 语义与 transfer_task.cpp 的 g_transfer_timeout_ms 一致：调用方按「本次操作剩余
++// 预算」逐次下发，作用域结束由调用方恢复；只影响本线程，不污染其它调用方。
++thread_local int64_t g_rpc_timeout_ms = 0;
++}  // namespace
++
++void SetRpcTimeoutMs(int64_t timeout_ms) { g_rpc_timeout_ms = timeout_ms; }
++
++int64_t GetRpcTimeoutMs() { return g_rpc_timeout_ms; }
++
+ template <auto Method>
+ struct RpcNameTraits;
+ 
+@@ -342,6 +353,9 @@ struct RpcNameTraits<&WrappedMasterService::PollRemoveAll> {
+ template <auto ServiceMethod, typename ReturnType, typename... Args>
+ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc(Args&&... args) {
+     auto pool = client_accessor_.GetClientPool();
++    // 在调用线程上读线程本地预算：连接池的 op lambda 可能在别的 io 线程执行，
++    // 那时再读就拿到别人的值了。
++    const int64_t rpc_timeout_ms = GetRpcTimeoutMs();
+ 
+     // Increment RPC counter
+     if (metrics_) {
+@@ -354,6 +368,27 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc(Args&&... args) {
+             auto ret = co_await pool->send_request(
+                 [&](coro_io::client_reuse_hint,
+                     coro_rpc::coro_rpc_client& client) {
++                    // [GC-DIAG] 这个 lambda 只在真正从池里拿到空闲连接时才被调用。
++                    // 它和发起点的时间差 = 连接池排队耗时；与 RTT 区分开，
++                    // 就能判断慢在"拿不到连接"还是"master 处理/回包慢"。
++                    const auto pool_wait_ms =
++                        std::chrono::duration_cast<std::chrono::milliseconds>(
++                            std::chrono::steady_clock::now() - start_time)
++                            .count();
++                    if (pool_wait_ms > 1000) {
++                        LOG(WARNING)
++                            << "[GC-DIAG] rpc client pool wait: "
++                            << pool_wait_ms << "ms, rpc="
++                            << RpcNameTraits<ServiceMethod>::value;
++                    }
++                    // 调用方给了操作级预算时，把本次 RPC 也压到同一预算内；
++                    // 否则退回连接池默认超时。
++                    if (rpc_timeout_ms > 0) {
++                        return client.send_request<ServiceMethod>(
++                            coro_rpc::request_config_t{
++                                std::chrono::milliseconds(rpc_timeout_ms)},
++                            std::forward<Args>(args)...);
++                    }
+                     return client.send_request<ServiceMethod>(
+                         std::forward<Args>(args)...);
+                 });
+@@ -386,6 +421,8 @@ template <auto ServiceMethod, typename ResultType, typename... Args>
+ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
+     size_t input_size, Args&&... args) {
+     auto pool = client_accessor_.GetClientPool();
++    // 同 invoke_rpc：线程本地预算必须在调用线程读取后捕获。
++    const int64_t rpc_timeout_ms = GetRpcTimeoutMs();
+ 
+     // Increment RPC counter
+     if (metrics_) {
+@@ -399,6 +436,25 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
+             auto ret = co_await pool->send_request(
+                 [&](coro_io::client_reuse_hint,
+                     coro_rpc::coro_rpc_client& client) {
++                    // [GC-DIAG] 这个 lambda 只在真正从池里拿到空闲连接时才被调用。
++                    // 它和发起点的时间差 = 连接池排队耗时；与 RTT 区分开，
++                    // 就能判断慢在"拿不到连接"还是"master 处理/回包慢"。
++                    const auto pool_wait_ms =
++                        std::chrono::duration_cast<std::chrono::milliseconds>(
++                            std::chrono::steady_clock::now() - start_time)
++                            .count();
++                    if (pool_wait_ms > 1000) {
++                        LOG(WARNING)
++                            << "[GC-DIAG] rpc client pool wait: "
++                            << pool_wait_ms << "ms, rpc="
++                            << RpcNameTraits<ServiceMethod>::value;
++                    }
++                    if (rpc_timeout_ms > 0) {
++                        return client.send_request<ServiceMethod>(
++                            coro_rpc::request_config_t{
++                                std::chrono::milliseconds(rpc_timeout_ms)},
++                            std::forward<Args>(args)...);
++                    }
+                     return client.send_request<ServiceMethod>(
+                         std::forward<Args>(args)...);
+                 });
+@@ -435,6 +491,16 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
+ 
+ MasterClient::~MasterClient() = default;
+ 
++ErrorCode MasterClient::Reconnect(const std::string& master_addr) {
++    {
++        MutexLocker lock(&connect_mutex_);
++        client_accessor_.Reset();
++        // 强制下一次 Connect 重建连接池，而不是沿用旧池。
++        client_addr_param_.clear();
++    }
++    return Connect(master_addr);
++}
++
+ ErrorCode MasterClient::Connect(const std::string& master_addr) {
+     ScopedVLogTimer timer(1, "MasterClient::Connect");
+     timer.LogRequest("master_addr=", master_addr);
+diff --git a/mooncake-store/src/master_service.cpp b/mooncake-store/src/master_service.cpp
+index c6bb3a5d..514efcc4 100644
+--- a/mooncake-store/src/master_service.cpp
++++ b/mooncake-store/src/master_service.cpp
+@@ -1,5 +1,7 @@
+ #include "master_service.h"
+ 
++#include "rpc_diag.h"
++
+ #include <algorithm>
+ #include <array>
+ #include <algorithm>
+@@ -7423,6 +7425,49 @@ size_t MasterService::GetKeyCount() const {
+ 
+ auto MasterService::Ping(const UUID& client_id)
+     -> tl::expected<PingResponse, ErrorCode> {
++    // [GC-DIAG] 这个 handler 只做「查状态 + 入队」然后立刻返回，正常是微秒级。
++    // 两次 handler 之间若出现秒级空档，说明 ping 请求根本没被 RPC 线程处理
++    // （server 侧线程被大请求占满 / 进程卡住），而不是 client 没发。
++    // 这是区分「client 端心跳被饿」和「master 端处理不过来」的关键证据。
++    {
++        static std::atomic<int64_t> g_last_ping_entry_ms{0};
++        static const int64_t g_ping_entry_warn_ms = []() -> int64_t {
++            const char* v = std::getenv("MC_DIAG_PING_ENTRY_GAP_MS");
++            if (v == nullptr || v[0] == '\0') {
++                return 2000;
++            }
++            return std::strtoll(v, nullptr, 10);
++        }();
++        const int64_t now_ms =
++            std::chrono::duration_cast<std::chrono::milliseconds>(
++                std::chrono::steady_clock::now().time_since_epoch())
++                .count();
++        const int64_t prev_ms = g_last_ping_entry_ms.exchange(
++            now_ms, std::memory_order_relaxed);
++        if (prev_ms != 0 && now_ms - prev_ms > g_ping_entry_warn_ms) {
++            LOG(WARNING) << "[GC-DIAG] ping handler starved: gap_ms="
++                         << (now_ms - prev_ms)
++                         << ", client_id=" << client_id;
++        }
++        // 逐 client 记录到达间隔：全局间隔会被其他 client 的 ping 掩盖，
++        // 只有 per-client 才能回答"master 到底有没有收到这个 client 的 ping"。
++        static std::mutex g_ping_gap_mu;
++        static std::unordered_map<
++            UUID, std::pair<int64_t, int64_t>, boost::hash<UUID>>
++            g_ping_gap;  // client -> {last_arrive_ms, total_arrivals}
++        {
++            std::lock_guard<std::mutex> lock(g_ping_gap_mu);
++            auto& slot = g_ping_gap[client_id];
++            if (slot.first != 0 && now_ms - slot.first > g_ping_entry_warn_ms) {
++                LOG(WARNING) << "[GC-DIAG] ping arrive gap: client_id="
++                             << client_id
++                             << ", gap_ms=" << (now_ms - slot.first)
++                             << ", arrivals_total=" << slot.second;
++            }
++            slot.first = now_ms;
++            ++slot.second;
++        }
++    }
+     ClientStatus client_status;
+     {
+         std::shared_lock<std::shared_mutex> lock(client_mutex_);
+@@ -11365,23 +11410,122 @@ void MasterService::ClientMonitorFunc() {
+     std::unordered_map<UUID, std::chrono::steady_clock::time_point,
+                        boost::hash<UUID>>
+         client_ttl;
++    // [GC-DIAG] 诊断用：记录每个 client 最近一次被 master 处理 ping 的时刻，
++    // 以及监控循环上一轮的起始时间。用于区分「client 没发」和「master 没处理」。
++    std::unordered_map<UUID, std::chrono::steady_clock::time_point,
++                       boost::hash<UUID>>
++        client_last_ping;
++    auto last_loop_start = std::chrono::steady_clock::now();
++    // [GC-DIAG] 周期汇总的上一次打印时刻（毫秒）。
++    int64_t diag_last_summary_ms = 0;
+     while (client_monitor_running_) {
+         auto now = std::chrono::steady_clock::now();
+ 
++        // [GC-DIAG] 监控线程本身被拖慢会导致所有人的 ping 积压、集体过期。
++        const auto loop_gap_ms =
++            std::chrono::duration_cast<std::chrono::milliseconds>(
++                now - last_loop_start)
++                .count();
++        if (loop_gap_ms > 2000) {
++            LOG(WARNING) << "[GC-DIAG] client monitor loop stalled: gap_ms="
++                         << loop_gap_ms
++                         << ", tracked_clients=" << client_ttl.size();
++        }
++        last_loop_start = now;
++
+         // Update the client ttl
+         PodUUID pod_client_id;
++        size_t drained_pings = 0;
+         while (client_ping_queue_.pop(pod_client_id)) {
+             UUID client_id = {pod_client_id.first, pod_client_id.second};
+             client_ttl[client_id] =
+                 now + std::chrono::seconds(client_live_ttl_sec_);
++            client_last_ping[client_id] = now;
++            ++drained_pings;
++        }
++        if (drained_pings > 0 && drained_pings < client_ttl.size()) {
++            // 有 client 这一轮没发 ping（正常应每个 client 每轮都有）
++            VLOG(1) << "[GC-DIAG] drained_pings=" << drained_pings
++                    << ", tracked_clients=" << client_ttl.size();
++        }
++
++        // [GC-DIAG] 周期基线：正常情况下每个活着的 client 每秒都会入队一次 ping，
++        // max_idle_ms 应该在 1~2s。若它持续爬升而 client 侧 hb summary 显示
++        // ping 正常发出，就说明 ping 卡在 master 内部（RPC 线程或监控线程）。
++        {
++            static const int64_t diag_summary_sec = []() -> int64_t {
++                const char* v = std::getenv("MC_DIAG_SUMMARY_SEC");
++                if (v == nullptr || v[0] == '\0') {
++                    return 10;
++                }
++                return std::strtoll(v, nullptr, 10);
++            }();
++            const auto now_ms =
++                std::chrono::duration_cast<std::chrono::milliseconds>(
++                    now.time_since_epoch())
++                    .count();
++            if (diag_summary_sec > 0 &&
++                now_ms - diag_last_summary_ms >= diag_summary_sec * 1000) {
++                int64_t max_idle_ms = 0;
++                for (const auto& kv : client_last_ping) {
++                    const auto idle_ms =
++                        std::chrono::duration_cast<std::chrono::milliseconds>(
++                            now - kv.second)
++                            .count();
++                    if (idle_ms > max_idle_ms) {
++                        max_idle_ms = idle_ms;
++                    }
++                }
++                std::string idle_list;
++                for (const auto& kv : client_last_ping) {
++                    const auto idle_ms =
++                        std::chrono::duration_cast<std::chrono::milliseconds>(
++                            now - kv.second)
++                            .count();
++                    idle_list += " " + std::to_string(kv.first.first) + "-" +
++                                 std::to_string(kv.first.second) + "=" +
++                                 std::to_string(idle_ms);
++                }
++                LOG(INFO) << "[GC-DIAG] master client summary: tracked_clients="
++                          << client_ttl.size()
++                          << ", drained_pings=" << drained_pings
++                          << ", max_idle_ms=" << max_idle_ms
++                          << ", client_live_ttl_sec="
++                          << client_live_ttl_sec_ << ", idle_ms{" << idle_list
++                          << " }"
++                          << ", rpc_inflight="
++                          << rpc_diag::Inflight().load()
++                          << ", rpc_inflight_max="
++                          << rpc_diag::InflightMax().load()
++                          << ", rpc_slow_handlers="
++                          << rpc_diag::SlowCount().load();
++                diag_last_summary_ms = now_ms;
++            }
+         }
+ 
+         // Find out expired clients
++        std::unordered_map<UUID, int64_t, boost::hash<UUID>> expired_idle_ms;
+         std::vector<UUID> expired_clients;
+         for (auto it = client_ttl.begin(); it != client_ttl.end();) {
+             if (it->second < now) {
++                // [GC-DIAG] idle_ms = 距离 master 上次真正处理到该 client 的 ping
++                // 过去了多久。正常应 <= 1~2s；若是 10000ms 左右，说明 master
++                // 这段时间根本没从队列里拿到它的 ping。
++                auto lp_it = client_last_ping.find(it->first);
++                int64_t idle_ms = -1;
++                if (lp_it != client_last_ping.end()) {
++                    idle_ms =
++                        std::chrono::duration_cast<std::chrono::milliseconds>(
++                            now - lp_it->second)
++                            .count();
++                    client_last_ping.erase(lp_it);
++                }
+                 LOG(INFO) << "client_id=" << it->first
+-                          << ", action=client_expired";
++                          << ", action=client_expired"
++                          << ", [GC-DIAG] idle_ms=" << idle_ms
++                          << ", client_live_ttl_sec=" << client_live_ttl_sec_
++                          << ", tracked_clients=" << client_ttl.size();
++                expired_idle_ms[it->first] = idle_ms;
+                 expired_clients.push_back(it->first);
+                 it = client_ttl.erase(it);
+             } else {
+@@ -11463,9 +11607,14 @@ void MasterService::ClientMonitorFunc() {
+                 for (size_t i = 0; i < unmount_segments.size(); i++) {
+                     segment_access.CommitUnmountSegment(
+                         unmount_segments[i], client_ids[i], dec_capacities[i]);
++                    auto idle_it = expired_idle_ms.find(client_ids[i]);
+                     LOG(INFO) << "client_id=" << client_ids[i]
+                               << ", segment_name=" << segment_names[i]
+-                              << ", action=unmount_expired_mem_segment";
++                              << ", action=unmount_expired_mem_segment"
++                              << ", [GC-DIAG] last_ping_age_ms="
++                              << (idle_it == expired_idle_ms.end()
++                                      ? -1
++                                      : idle_it->second);
+                     // Clean up HTTP metadata if enabled
+                     cleanupHttpMetadata(segment_names[i]);
+                 }
+diff --git a/mooncake-store/src/rpc_service.cpp b/mooncake-store/src/rpc_service.cpp
+index c45c5d6a..0c2612e8 100644
+--- a/mooncake-store/src/rpc_service.cpp
++++ b/mooncake-store/src/rpc_service.cpp
+@@ -1,5 +1,7 @@
+ #include "rpc_service.h"
+ 
++#include "rpc_diag.h"
++
+ #include <cstddef>
+ #include <functional>
+ #include <string_view>
+@@ -119,6 +121,7 @@ tl::expected<bool, ErrorCode> WrappedMasterService::ExistKey(
+ std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchExistKey(
+     const std::vector<std::string>& keys, const std::string& tenant_id) {
+     ScopedVLogTimer timer(1, "BatchExistKey");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchExistKey");
+     const size_t total_keys = keys.size();
+     timer.LogRequest("keys_count=", total_keys);
+     MasterMetricManager::instance().inc_batch_exist_key_requests(total_keys);
+@@ -159,6 +162,7 @@ tl::expected<
+     ErrorCode>
+ WrappedMasterService::BatchQueryIp(const std::vector<UUID>& client_ids) {
+     ScopedVLogTimer timer(1, "BatchQueryIp");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchQueryIp");
+     const size_t total_client_ids = client_ids.size();
+     timer.LogRequest("client_ids_count=", total_client_ids);
+     MasterMetricManager::instance().inc_batch_query_ip_requests(
+@@ -199,6 +203,7 @@ WrappedMasterService::BatchReplicaClear(
+     const std::vector<std::string>& object_keys, const UUID& client_id,
+     const std::string& segment_name) {
+     ScopedVLogTimer timer(1, "BatchReplicaClear");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchReplicaClear");
+     const size_t total_keys = object_keys.size();
+     timer.LogRequest("object_keys_count=", total_keys,
+                      ", client_id=", client_id,
+@@ -285,6 +290,7 @@ std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+ WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
+                                           const std::string& tenant_id) {
+     ScopedVLogTimer timer(1, "BatchGetReplicaList");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchGetReplicaList");
+     const size_t total_keys = keys.size();
+     timer.LogRequest("keys_count=", total_keys);
+     MasterMetricManager::instance().inc_batch_get_replica_list_requests(
+@@ -438,6 +444,7 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
+                                     const ReplicateConfig& config,
+                                     const std::string& tenant_id) {
+     ScopedVLogTimer timer(1, "BatchPutStart");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchPutStart");
+     const size_t total_keys = keys.size();
+     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
+     MasterMetricManager::instance().inc_batch_put_start_requests(total_keys);
+@@ -537,6 +544,7 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutEnd(
+     const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
+     ReplicaType replica_type, const std::string& tenant_id) {
+     ScopedVLogTimer timer(1, "BatchPutEnd");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchPutEnd");
+     const size_t total_keys = object_metas.size();
+     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
+     MasterMetricManager::instance().inc_batch_put_end_requests(total_keys);
+@@ -577,6 +585,7 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutRevoke(
+     const UUID& client_id, const std::vector<std::string>& keys,
+     ReplicaType replica_type, const std::string& tenant_id) {
+     ScopedVLogTimer timer(1, "BatchPutRevoke");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchPutRevoke");
+     const size_t total_keys = keys.size();
+     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
+     MasterMetricManager::instance().inc_batch_put_revoke_requests(total_keys);
+@@ -694,6 +703,7 @@ WrappedMasterService::BatchUpsertStart(
+     const std::vector<uint64_t>& slice_lengths, const ReplicateConfig& config,
+     const std::string& tenant_id) {
+     ScopedVLogTimer timer(1, "BatchUpsertStart");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchUpsertStart");
+     const size_t total_keys = keys.size();
+     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
+     MasterMetricManager::instance().inc_batch_put_start_requests(total_keys);
+@@ -750,6 +760,7 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchUpsertEnd(
+     const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
+     const std::string& tenant_id) {
+     ScopedVLogTimer timer(1, "BatchUpsertEnd");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchUpsertEnd");
+     const size_t total_keys = object_metas.size();
+     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
+     MasterMetricManager::instance().inc_batch_put_end_requests(total_keys);
+@@ -791,6 +802,7 @@ WrappedMasterService::BatchUpsertRevoke(const UUID& client_id,
+                                         const std::vector<std::string>& keys,
+                                         const std::string& tenant_id) {
+     ScopedVLogTimer timer(1, "BatchUpsertRevoke");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchUpsertRevoke");
+     const size_t total_keys = keys.size();
+     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
+     MasterMetricManager::instance().inc_batch_put_revoke_requests(total_keys);
+@@ -867,6 +879,7 @@ tl::expected<long, ErrorCode> WrappedMasterService::RemoveByRegex(
+ 
+ long WrappedMasterService::RemoveAll(bool force, const std::string& tenant_id) {
+     ScopedVLogTimer timer(1, "RemoveAll");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("RemoveAll");
+     timer.LogRequest("action=remove_all_objects, force=", force,
+                      ", tenant_id=", tenant_id);
+     MasterMetricManager::instance().inc_remove_all_requests();
+@@ -897,6 +910,7 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchRemove(
+     const std::vector<std::string>& keys, bool force,
+     const std::string& tenant_id) {
+     ScopedVLogTimer timer(1, "BatchRemove");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchRemove");
+     const size_t total_keys = keys.size();
+     timer.LogRequest("keys_count=", total_keys, ", force=", force);
+     MasterMetricManager::instance().inc_remove_requests(total_keys);
+@@ -1311,6 +1325,7 @@ WrappedMasterService::BatchEvictDiskReplica(
+     const UUID& client_id, const std::vector<std::string>& keys,
+     const std::string& tenant_id, ReplicaType replica_type) {
+     ScopedVLogTimer timer(1, "BatchEvictDiskReplica");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchEvictDiskReplica");
+     const size_t total_keys = keys.size();
+     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys,
+                      ", tenant_id=", tenant_id,
+@@ -1426,6 +1441,7 @@ tl::expected<void, ErrorCode> WrappedMasterService::MarkTaskToComplete(
+ 
+ tl::expected<std::string, ErrorCode> WrappedMasterService::GetFsdir() {
+     ScopedVLogTimer timer(1, "GetFsdir");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("GetFsdir");
+     timer.LogRequest("action=get_fsdir");
+ 
+     auto result = master_service_.GetFsdir();
+@@ -1437,6 +1453,7 @@ tl::expected<std::string, ErrorCode> WrappedMasterService::GetFsdir() {
+ tl::expected<GetStorageConfigResponse, ErrorCode>
+ WrappedMasterService::GetStorageConfig() {
+     ScopedVLogTimer timer(1, "GetStorageConfig");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("GetStorageConfig");
+     timer.LogRequest("action=get_storage_config");
+ 
+     auto result = master_service_.GetStorageConfig();
+@@ -1448,6 +1465,20 @@ WrappedMasterService::GetStorageConfig() {
+ tl::expected<PingResponse, ErrorCode> WrappedMasterService::Ping(
+     const UUID& client_id) {
+     ScopedVLogTimer timer(1, "Ping");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("Ping");
++    // [GC-DIAG] 入口时刻（steady_clock，与客户端 sent_at_ms 同一时钟，
++    // 同一台机器上可直接相减得到"请求从发出到被 handler 拿到"的延迟）。
++    // 默认关闭，排查时设 MC_DIAG_PING_ENTRY_LOG=1。
++    const char* ping_entry_log = std::getenv("MC_DIAG_PING_ENTRY_LOG");
++    if (ping_entry_log != nullptr && ping_entry_log[0] != '\0' &&
++        ping_entry_log[0] != '0') {
++        const int64_t entry_ms =
++            std::chrono::duration_cast<std::chrono::milliseconds>(
++                std::chrono::steady_clock::now().time_since_epoch())
++                .count();
++        LOG(INFO) << "[GC-DIAG] ping entry: client_id=" << client_id
++                  << ", entry_ms=" << entry_ms;
++    }
+     timer.LogRequest("client_id=", client_id);
+ 
+     MasterMetricManager::instance().inc_ping_requests();
+@@ -1558,6 +1589,7 @@ WrappedMasterService::QuerySegmentForAdmin(const std::string& segment) {
+ tl::expected<void, ErrorCode> WrappedMasterService::MountLocalDiskSegment(
+     const UUID& client_id, bool enable_offloading) {
+     ScopedVLogTimer timer(1, "MountLocalDiskSegment");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("MountLocalDiskSegment");
+     timer.LogRequest("action=mount_local_disk_segment");
+     LOG(INFO) << "Mount local disk segment with client id is : " << client_id
+               << ", enable offloading is: " << enable_offloading;
+@@ -1571,6 +1603,7 @@ tl::expected<void, ErrorCode> WrappedMasterService::MountLocalDiskSegment(
+ tl::expected<void, ErrorCode> WrappedMasterService::UnmountLocalDiskSegment(
+     const UUID& client_id) {
+     ScopedVLogTimer timer(1, "UnmountLocalDiskSegment");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("UnmountLocalDiskSegment");
+     timer.LogRequest("action=unmount_local_disk_segment");
+     LOG(INFO) << "Unmount local disk segment with client id is : " << client_id;
+     auto result = master_service_.UnmountLocalDiskSegment(client_id);
+@@ -1583,6 +1616,7 @@ tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
+ WrappedMasterService::OffloadObjectHeartbeat(const UUID& client_id,
+                                              bool enable_offloading) {
+     ScopedVLogTimer timer(1, "OffloadObjectHeartbeat");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("OffloadObjectHeartbeat");
+     timer.LogRequest("action=offload_object_heartbeat");
+     auto result =
+         master_service_.OffloadObjectHeartbeat(client_id, enable_offloading);
+@@ -1592,6 +1626,7 @@ WrappedMasterService::OffloadObjectHeartbeat(const UUID& client_id,
+ tl::expected<bool, ErrorCode> WrappedMasterService::PollRemoveAll(
+     const UUID& client_id) {
+     ScopedVLogTimer timer(1, "PollRemoveAll");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("PollRemoveAll");
+     timer.LogRequest("client_id=", client_id);
+     auto result = master_service_.PollRemoveAll(client_id);
+     timer.LogResponse("should_remove_all=",
+@@ -1602,6 +1637,7 @@ tl::expected<bool, ErrorCode> WrappedMasterService::PollRemoveAll(
+ tl::expected<void, ErrorCode> WrappedMasterService::ReportSsdCapacity(
+     const UUID& client_id, int64_t ssd_total_capacity_bytes) {
+     ScopedVLogTimer timer(1, "ReportSsdCapacity");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("ReportSsdCapacity");
+     timer.LogRequest("client_id=", client_id,
+                      ", ssd_total_capacity_bytes=", ssd_total_capacity_bytes);
+     return master_service_.ReportSsdCapacity(client_id,
+@@ -1612,6 +1648,7 @@ tl::expected<void, ErrorCode> WrappedMasterService::NotifyOffloadSuccess(
+     const UUID& client_id, const std::vector<OffloadTaskItem>& tasks,
+     const std::vector<StorageObjectMetadata>& metadatas) {
+     ScopedVLogTimer timer(1, "NotifyOffloadSuccess");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("NotifyOffloadSuccess");
+     timer.LogRequest("action=notify_offload_success");
+ 
+     for (const auto& task : tasks) {
+@@ -1636,6 +1673,7 @@ tl::expected<void, ErrorCode> WrappedMasterService::NotifyOffloadSuccess(
+ tl::expected<std::vector<PromotionTaskItem>, ErrorCode>
+ WrappedMasterService::PromotionObjectHeartbeat(const UUID& client_id) {
+     ScopedVLogTimer timer(1, "PromotionObjectHeartbeat");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("PromotionObjectHeartbeat");
+     timer.LogRequest("action=promotion_object_heartbeat");
+     return master_service_.PromotionObjectHeartbeat(client_id);
+ }
+@@ -1645,6 +1683,7 @@ WrappedMasterService::PromotionAllocStart(
+     const UUID& client_id, const std::string& key, const std::string& tenant_id,
+     uint64_t size, const std::vector<std::string>& preferred_segments) {
+     ScopedVLogTimer timer(1, "PromotionAllocStart");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("PromotionAllocStart");
+     timer.LogRequest("action=promotion_alloc_start");
+     auto result = WithWriteTenant(
+         tenant_id, master_service_.IsTenantQuotaEnabled(),
+@@ -1660,6 +1699,7 @@ tl::expected<void, ErrorCode> WrappedMasterService::NotifyPromotionSuccess(
+     const UUID& client_id, const std::string& key,
+     const std::string& tenant_id) {
+     ScopedVLogTimer timer(1, "NotifyPromotionSuccess");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("NotifyPromotionSuccess");
+     timer.LogRequest("action=notify_promotion_success");
+     auto result = WithRequestTenant(
+         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+@@ -1676,6 +1716,7 @@ tl::expected<void, ErrorCode> WrappedMasterService::NotifyPromotionFailure(
+     const UUID& client_id, const std::string& key,
+     const std::string& tenant_id) {
+     ScopedVLogTimer timer(1, "NotifyPromotionFailure");
++    rpc_diag::RpcHandlerScope rpc_diag_scope("NotifyPromotionFailure");
+     timer.LogRequest("action=notify_promotion_failure");
+     auto result = WithRequestTenant(
+         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)

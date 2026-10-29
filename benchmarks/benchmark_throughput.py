@@ -452,9 +452,10 @@ def args_config():
                              " token generation phase")
     parser.add_argument('--clear_cache',
                         action="store_true",
-                        help="Clear all the prefix cache blocks. This feature is specific"
-                             " to the KsanaLLM engine and only takes effect when compiled"
-                             " with -DCLEAR_CACHE=ON.")
+                        help="Clear all the prefix cache blocks before each round by "
+                             "calling the engine's POST /clear_cache hook. The hook only "
+                             "accepts loopback callers, so the benchmark must run on the "
+                             "serving host.")
     parser.add_argument('--ptp_token_num',
                         type=int,
                         default=None,
@@ -1358,17 +1359,11 @@ def main(args: argparse.Namespace):
     request_rate_list: List[Tuple[float, float, float]] = []
     while True:
         if args.clear_cache:
-            # cmake -DWITH_CLEAR_CACHE=ON
-            clear_cache_data = {
-                "input_tokens": [0, 0],
-                "sampling_config": {
-                    "max_new_tokens": 1
-                }
-            }
-
+            # Loopback-only operational hook of the engine (see ksana_service.py).
+            # The benchmark must run on the serving host; a remote driver gets 403.
             conn = http.client.HTTPConnection(args.host + ":" + str(args.port))
-            conn.request("POST", '/generate',
-                         body=orjson.dumps(clear_cache_data),
+            conn.request("POST", '/clear_cache',
+                         body=orjson.dumps({}),
                          headers={'Content-Type': 'application/json'})
 
             conn.getresponse()
