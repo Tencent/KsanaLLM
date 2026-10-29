@@ -368,6 +368,21 @@ class ChatCompletionRequest(OpenAIRequestModel):
 
     @model_validator(mode="before")
     @classmethod
+    def normalize_reasoning_effort(cls, data):
+        """Enable thinking when a top-level reasoning effort is requested."""
+        if data.get("reasoning_effort") is not None:
+            chat_template_kwargs = data.get("chat_template_kwargs")
+            if not isinstance(chat_template_kwargs, dict):
+                chat_template_kwargs = {}
+            else:
+                chat_template_kwargs = dict(chat_template_kwargs)
+            chat_template_kwargs.setdefault("thinking", True)
+            chat_template_kwargs.setdefault("enable_thinking", True)
+            data["chat_template_kwargs"] = chat_template_kwargs
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
     def validate_stream_options(cls, data):
         """验证流式选项"""
         if data.get("stream_options") and not data.get("stream"):

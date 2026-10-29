@@ -8,6 +8,10 @@
 分支的单测：kimi_k3 只在目录外文件里点测了一部分，badcase 也只覆盖语料里出
 现过的组合。
 
+顶层 ``reasoning_effort`` 由 ``ChatCompletionRequest`` 先归一化为默认的
+``chat_template_kwargs.thinking=true``，因此同一判定同时作用于模板编码和
+reasoning parser；客户端显式提供的 ``thinking`` 值仍具有更高优先级。
+
 矩阵刻意包含"字段兼容"这一团队重点关注的场景：请求给了**当前模型并不识别**
 的思考字段时，思考态应保持该 parser 的默认，而**不被错误字段影响**。例如
 qwen3/glm45 只认 ``enable_thinking``，请求里只给 ``thinking`` 时不应改变结果；
@@ -139,3 +143,36 @@ def test_wrong_field_does_not_toggle_thinking_for_deepseek():
     assert get_enable_thinking_from_request(
         _request({"enable_thinking": False}), "deepseek_v3"
     ) is baseline
+
+
+@pytest.mark.parametrize("parser_name", ["deepseek_v3", "deepseek_v4", "deepseek_v41"])
+@pytest.mark.parametrize("reasoning_effort", ["low", "high", "max"])
+def test_reasoning_effort_enables_deepseek_thinking(parser_name, reasoning_effort):
+    """顶层 reasoning_effort 在未显式指定 thinking 时默认开启思考。"""
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        reasoning_effort=reasoning_effort,
+    )
+
+    assert request.chat_template_kwargs == {
+        "thinking": True,
+        "enable_thinking": True,
+    }
+    assert get_enable_thinking_from_request(request, parser_name) is True
+
+
+def test_explicit_thinking_overrides_reasoning_effort_default():
+    """显式 thinking 开关优先于 reasoning_effort 补充的默认值。"""
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        reasoning_effort="high",
+        chat_template_kwargs={"thinking": False},
+    )
+
+    assert request.chat_template_kwargs == {
+        "thinking": False,
+        "enable_thinking": True,
+    }
+    assert get_enable_thinking_from_request(request, "deepseek_v4") is False
