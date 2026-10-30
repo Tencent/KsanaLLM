@@ -308,6 +308,17 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
   // the load-time expert quantization and the forward path.
   runtime_config_.enable_moe_int8 =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_moe_int8", false);
+  // KUNLUN: single mixed forward vs split kContext->kDecode sub-forwards (default on).
+  runtime_config_.enable_kunlun_mixed_forward =
+      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_kunlun_mixed_forward", true);
+#ifdef ENABLE_KUNLUN
+  // Cuda graph capture is only supported on the split kContext->kDecode forward layout; the mixed
+  // single-forward path is incompatible with it. The switch is only consumed on KUNLUN builds, so
+  // the check is guarded to avoid aborting CUDA/ACL deployments where the field is a default no-op.
+  KLLM_CHECK_WITH_INFO(!(runtime_config_.enable_cuda_graph && runtime_config_.enable_kunlun_mixed_forward),
+                       "setting.global.enable_cuda_graph and setting.global.enable_kunlun_mixed_forward cannot "
+                       "be enabled at the same time; set enable_kunlun_mixed_forward to false when using cuda graph");
+#endif
   ParseKunlunFastBfp16Fc(yaml_reader);
   YAML::Node cuda_graph_bs_node = yaml_reader.GetSequence(yaml_reader.GetRootNode(), "setting.global.cuda_graph_bs");
   if (cuda_graph_bs_node.IsSequence()) {

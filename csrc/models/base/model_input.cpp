@@ -42,9 +42,8 @@ void ModelInput::BindAtbKvPackDeviceViews() {
   const size_t max_batch_size = runtime_config_.max_batch_size;
   last_token_index_tensor =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_batch_size}, pack + layout.off_last_token);
+  // The single seq_len view: MLA (context_len_device) and MHA paged attention decode both read it.
   context_len_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size}, pack + layout.off_seq_len);
-  // Same seq_len buffer for MLA (context_len_device) and MHA paged attention (graph_seq_len_buf).
-  graph_seq_len_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size}, pack + layout.off_seq_len);
   const DataType slot_dtype = sizeof(AtbSlotId) == sizeof(int64_t) ? TYPE_INT64 : TYPE_INT32;
   layers_slot_mapping =
       Tensor(MemoryLocation::LOCATION_DEVICE, slot_dtype,
@@ -335,7 +334,7 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   //    - Therefore, the block ID array for kcache/vcache is [b0 * layer_num * 2 + layer_idx, b1 * layer_num * 2 +
   //    layer_idx, b2 * layer_num * 2 + layer_idx, b3 * layer_num * 2 + layer_idx, b4 * layer_num * 2 + layer_idx].
   const size_t max_slot_mapping_dim = std::max(max_token_num, max_batch_size * batch_config.max_decode_tokens_per_req);
-  seq_len_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<uint64_t>(max_batch_size)});
+  context_len_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<uint64_t>(max_batch_size)});
   // valid_batch: [0,1,...,batch_size-1] prefix sequence for xfa MLA paged attention kernel.
   // Host + device mirrors, populated once per batch in PrepareATBKVCache.
   valid_batch_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<uint64_t>(max_batch_size)});
@@ -370,7 +369,7 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   atb_attention_attr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2});
   kv_cache_ptrs_tensor =
       Tensor(MemoryLocation::LOCATION_HOST, TYPE_POINTER, {static_cast<uint64_t>(max_table_block_num)});
-  // last_token | seq_len | slot_mapping share one device pack. graph_seq_len_buf aliases context_len_device.
+  // last_token | seq_len | slot_mapping share one device pack (context_len_device views the seq_len slot).
   {
     auto& layout = atb_kv_pack_layout_;
     const size_t slot_elem = sizeof(AtbSlotId);
@@ -1000,13 +999,13 @@ bool ModelInput::PrepareMixedDecodeBlockTable(const std::vector<ForwardRequest>&
               layers_block_table_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
               context_->device->GetH2DStream());
 
-  const int32_t* seq_len = seq_len_host.GetPtr<int32_t>();
+  const int32_t* seq_len = context_len_host.GetPtr<int32_t>();
   std::vector<int32_t> compact_seq_len;
   compact_seq_len.reserve(decode_req_indices.size());
   for (size_t req_idx : decode_req_indices) {
     compact_seq_len.push_back(seq_len[req_idx]);
   }
-  std::copy(compact_seq_len.begin(), compact_seq_len.end(), seq_len_host.GetPtr<int32_t>());
+  std::copy(compact_seq_len.begin(), compact_seq_len.end(), context_len_host.GetPtr<int32_t>());
   decode_seq_len_cache_ = compact_seq_len;
   return true;
 }
@@ -1079,7 +1078,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
   size_t slot_mapping_dim_1 = 0ul;
   for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
     const auto& req = forward_reqs[f_req_idx];
-    seq_len_host.GetPtr<int32_t>()[f_req_idx] = req.forwarding_tokens->size();
+    context_len_host.GetPtr<int32_t>()[f_req_idx] = req.forwarding_tokens->size();
     if (is_multi_token_forward) {
       // slot_mapping only covers new tokens (skip prefix/kv_cached),
       // because the layer's cache-write kernel only processes new tokens.
@@ -1226,7 +1225,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
     // (q_seq_len > 1), which must rebuild the full per-token slot mapping every step.
     if (enable_inpage_addone_ && !decode_multi_token_write) {
       const int32_t page_size = runtime_config_.attn_backend_config.block_token_num;
-      const int32_t* seq = seq_len_host.GetPtr<int32_t>();
+      const int32_t* seq = context_len_host.GetPtr<int32_t>();
       can_device_inc = block_table_unchanged && decode_seq_len_cache_.size() == batch_size;
       if (can_device_inc) {
         for (size_t i = 0; i < batch_size; ++i) {
@@ -1261,7 +1260,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
         for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
           if (forward_reqs[f_req_idx].attn_dp_group_id == attn_dp_group_id_) {
             for (size_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
-              const int32_t seq_len = seq_len_host.GetPtr<int32_t>()[f_req_idx];
+              const int32_t seq_len = context_len_host.GetPtr<int32_t>()[f_req_idx];
               int32_t block_id =
                   forward_reqs[f_req_idx]
                       .atb_kv_cache_base_blk_ids[(seq_len - 1) / runtime_config_.attn_backend_config.block_token_num];
@@ -1274,7 +1273,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
         }
       }
     }
-    decode_seq_len_cache_.assign(seq_len_host.GetPtr<int32_t>(), seq_len_host.GetPtr<int32_t>() + batch_size);
+    decode_seq_len_cache_.assign(context_len_host.GetPtr<int32_t>(), context_len_host.GetPtr<int32_t>() + batch_size);
   }
   atb_attention_attr.GetPtr<uint64_t>()[0] = slot_mapping_dim_1;
   atb_attention_attr.GetPtr<uint64_t>()[1] = max_num_blocks_per_query;
@@ -1292,7 +1291,6 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
 
   last_token_index_tensor.shape = {batch_size};
   context_len_device.shape = {batch_size};
-  graph_seq_len_buf.shape = {batch_size};
 
   // One H2D of last_token + seq_len + slot_mapping, or in-page device +1 (same pinned pointers).
   Stream& pack_stream = (xpu_graph_mode_ && !is_multi_token_forward) ? context_->device->GetPrimaryComputeStream()
@@ -1316,7 +1314,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
       memcpy(host_pack + layout.off_last_token, last_token_index_host.data(), last_token_bytes);
     }
     if (seq_bytes > 0) {
-      memcpy(host_pack + layout.off_seq_len, seq_len_host.GetPtr<void>(), seq_bytes);
+      memcpy(host_pack + layout.off_seq_len, context_len_host.GetPtr<void>(), seq_bytes);
     }
     if (slot_bytes > 0 && !layers_slot_mapping_host.empty()) {
       memcpy(host_pack + layout.off_slot_mapping, layers_slot_mapping_host.data(), slot_bytes);
@@ -1339,7 +1337,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
       StreamSynchronize(pack_stream);
       std::vector<int32_t> dev_seq(batch_size, 0);
       Memcpy(dev_seq.data(), context_len_device.GetPtr<void>(), batch_size * sizeof(int32_t), MEMCPY_DEVICE_TO_HOST);
-      const int32_t* host_seq = seq_len_host.GetPtr<int32_t>();
+      const int32_t* host_seq = context_len_host.GetPtr<int32_t>();
       static std::atomic<uint32_t> mismatch_logs{0};
       static std::atomic<uint32_t> step_count{0};
       const uint32_t step = step_count.fetch_add(1);
@@ -1445,7 +1443,7 @@ void ModelInput::PrepareATBDraftKVCache(const std::vector<ForwardRequest>& forwa
   size_t max_num_blocks_per_query = 0;
   for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
     const auto& req = forward_reqs[f_req_idx];
-    seq_len_host.GetPtr<int32_t>()[f_req_idx] = req.forwarding_tokens->size();
+    context_len_host.GetPtr<int32_t>()[f_req_idx] = req.forwarding_tokens->size();
     if (is_multi_token_forward) {
       // slot_mapping only covers new tokens (skip prefix/kv_cached), like the target path.
       slot_mapping_dim_1 += req.forwarding_tokens->size() - req.GetSkipTokenNum();
@@ -1506,9 +1504,8 @@ void ModelInput::PrepareATBDraftKVCache(const std::vector<ForwardRequest>& forwa
   MemcpyAsync(draft_layers_block_table.GetPtr<void>(), draft_layers_block_table_host.data(),
               draft_layers_block_table_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
               context_->device->GetH2DStream());
-  MemcpyAsync(context_len_device.GetPtr<void>(), seq_len_host.GetPtr<void>(), batch_size * sizeof(int32_t),
+  MemcpyAsync(context_len_device.GetPtr<void>(), context_len_host.GetPtr<void>(), batch_size * sizeof(int32_t),
               MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
-  graph_seq_len_buf.shape = {batch_size};
   context_len_device.shape = {batch_size};
 
   atb_attention_attr.GetPtr<uint64_t>()[0] = slot_mapping_dim_1;
@@ -1719,9 +1716,9 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
   single_token_request_max_tokens = 0;
   dp_multi_token_request_max_tokens = 0;
   dp_single_token_request_max_tokens = 0;
-  dp_max_forwarding_tokens = 0;  // used for blocked_prefill
-  dp_max_prefix_per_req = 0;     // max prefix length among dp requests
-  max_context_len = 0;           // max context length across the batch (max of seq_len_host)
+  dp_max_forwarding_tokens = 0;              // used for blocked_prefill
+  dp_multi_token_request_max_prefix_tokens = 0;  // max prefix_len among flash dp requests
+  dp_multi_token_request_max_new_tokens = 0;     // max q_len (new tokens) among flash dp requests
 
   std::vector<size_t> logits_idx_list(total_sampling_token_num_);
   size_t logits_idx_list_idx = 0;
@@ -1747,10 +1744,6 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
     KLLM_LOG_DEBUG << "forwarding_tokens_num " << input_length << ", skip_token_num " << skip_token_num
                    << ", kv_cached_token_num " << req.kv_cached_token_num << ", prefix_cache_len "
                    << req.prefix_cache_len;
-
-    // Track max context length across the whole batch (mirrors seq_len_host max, computed once
-    // here so PagedMlaAttentionLayer skips its per-forward O(batch) host loop).
-    max_context_len = std::max(max_context_len, static_cast<int64_t>(input_length));
 
     // 只夹查表副本。prefix 匹配仍读未夹紧的 forwarding_tokens。
     const auto token_begin = forwarding_tokens.begin() + static_cast<std::ptrdiff_t>(skip_token_num);
@@ -1778,7 +1771,10 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
         *(dp_input_offset_uint64_ptr + 1) = *dp_input_offset_uint64_ptr + input_length;
         ++dp_input_offset_uint64_ptr;
         dp_input_prefix_list_uint64.emplace_back(dp_input_prefix_list_uint64.back() + skip_token_num);
-        dp_max_prefix_per_req = std::max(dp_max_prefix_per_req, skip_token_num);
+        // total_len = prefix_len + q_len triplet maxima (flash dp group). input_length = total_len,
+        // skip_token_num = prefix_len, input_ids_len = q_len (new tokens).
+        dp_multi_token_request_max_prefix_tokens = std::max(dp_multi_token_request_max_prefix_tokens, skip_token_num);
+        dp_multi_token_request_max_new_tokens = std::max(dp_multi_token_request_max_new_tokens, input_ids_len);
       }
     } else {
       single_token_request_max_tokens = std::max(single_token_request_max_tokens, input_length);

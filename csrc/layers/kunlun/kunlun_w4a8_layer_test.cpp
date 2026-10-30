@@ -1217,11 +1217,14 @@ TEST_F(KunlunW4A8LayerTest, FlashMlaAttentionBf16) {
   //   [10] dp_single_token_request_max_tokens = 0
   //   [11] dp_total_prefix_len         = 0 (no prefix in this test)
   //   [12] dp_decode_tokens            = 0
-  //   [13] dp_max_prefix_per_req       = 0 (Kunlun-specific, no prefix)
+  //   [13] dp_multi_token_request_max_prefix_tokens = 0 (no prefix)
+  //   [14] dp_multi_token_request_max_new_tokens    = kSeqLen1 (no prefix ⇒ max q_len == max total_len;
+  //         consumed by FlashMlaAttentionLayer self-attn as max_seq_q/kv)
   Tensor forward_shape(
       MemoryLocation::LOCATION_HOST, TYPE_INT32,
       {static_cast<size_t>(kBatchSize), static_cast<size_t>(kSeqLen1), 0, 0, 0, 0, static_cast<size_t>(kSeqLen1),
-       static_cast<size_t>(kBatchSize), static_cast<size_t>(kSeqLen1), 0, 0, 0, 0, 0});
+       static_cast<size_t>(kBatchSize), static_cast<size_t>(kSeqLen1), 0, 0, 0, 0, 0,
+       static_cast<size_t>(kSeqLen1)});
 
   // [18] layer_kv_cache: metadata containing [int64_t block_num, void* kv_cache_ptr]
   Tensor layer_kv_cache(MemoryLocation::LOCATION_HOST, TYPE_INT64, {4});
@@ -2155,6 +2158,11 @@ TEST_F(KunlunW4A8LayerTest, FlashMlaAttentionPrefixBf16) {
     p[1] = kBatchSize;  // single chunk covering the whole batch (shape[0] set below → num_chunks = 1)
     chunk_starts.shape[0] = 2;
   }
+  // Per-chunk cross-attn max_seq hints (normally filled by the attention-meta builder's PrepareChunkKV).
+  Tensor chunk_max_q_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
+  Tensor chunk_max_prefix_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
+  chunk_max_q_host.GetPtr<int32_t>()[0] = std::max(N0, N1);
+  chunk_max_prefix_host.GetPtr<int32_t>()[0] = std::max(P[0], P[1]);
   Tensor dp_prefill_q_offset_host(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {static_cast<size_t>(kBatchSize + 1)});
   {
     size_t* p = dp_prefill_q_offset_host.GetPtr<size_t>();
@@ -2183,6 +2191,8 @@ TEST_F(KunlunW4A8LayerTest, FlashMlaAttentionPrefixBf16) {
   in_b.dp_prefill_q_offset_host = &dp_prefill_q_offset_host;
   in_b.dp_prefill_q_offset_int32 = &qlod_B_dev;
   in_b.chunk_kv_batch_starts_host = &chunk_starts;
+  in_b.chunk_kv_max_q_host = &chunk_max_q_host;
+  in_b.chunk_kv_max_prefix_host = &chunk_max_prefix_host;
   in_b.kv_cache_offset = &kv_cache_offset;
   in_b.rotary_embedding_pos = &posB_dev;
   in_b.rotary_embedding_mask = &rotary_mask;
@@ -2508,6 +2518,11 @@ TEST_F(KunlunW4A8LayerTest, FlashMlaAttentionPrefixFastBf16) {
     p[1] = kBatchSize;
     chunk_starts.shape[0] = 2;
   }
+  // Per-chunk cross-attn max_seq hints (normally filled by the attention-meta builder's PrepareChunkKV).
+  Tensor chunk_max_q_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
+  Tensor chunk_max_prefix_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
+  chunk_max_q_host.GetPtr<int32_t>()[0] = std::max(N0, N1);
+  chunk_max_prefix_host.GetPtr<int32_t>()[0] = std::max(P[0], P[1]);
   Tensor dp_prefill_q_offset_host(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {static_cast<size_t>(kBatchSize + 1)});
   {
     size_t* p = dp_prefill_q_offset_host.GetPtr<size_t>();
@@ -2536,6 +2551,8 @@ TEST_F(KunlunW4A8LayerTest, FlashMlaAttentionPrefixFastBf16) {
   in_b.dp_prefill_q_offset_host = &dp_prefill_q_offset_host;
   in_b.dp_prefill_q_offset_int32 = &qlod_B_dev;
   in_b.chunk_kv_batch_starts_host = &chunk_starts;
+  in_b.chunk_kv_max_q_host = &chunk_max_q_host;
+  in_b.chunk_kv_max_prefix_host = &chunk_max_prefix_host;
   in_b.kv_cache_offset = &kv_cache_offset;
   in_b.rotary_embedding_pos = &posB_dev;
   in_b.rotary_embedding_mask = &rotary_mask;
@@ -2638,10 +2655,10 @@ TEST_F(KunlunW4A8LayerTest, PagedMlaAttentionBf16) {
   size_t ws_elements = kTotalTokens * kNumHeads * kLatentDim + kTotalTokens * kLatentDim;
   Tensor workspace(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {ws_elements + 1024});
 
-  // [1] seq_len_host HOST: [batch] int32 — context lengths
-  Tensor seq_len_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize)});
+  // [1] context_len_host HOST: [batch] int32 — context lengths
+  Tensor context_len_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize)});
   {
-    int32_t* p = seq_len_host.GetPtr<int32_t>();
+    int32_t* p = context_len_host.GetPtr<int32_t>();
     p[0] = kContextLen0;
     p[1] = kContextLen1;
   }
@@ -2667,13 +2684,13 @@ TEST_F(KunlunW4A8LayerTest, PagedMlaAttentionBf16) {
                 MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
   }
 
-  // forward_shape HOST scalar vector: Kunlun layout, shape[14] = max_context_len.
-  // PagedMlaAttentionLayer reads max_context_len from forward_shape.shape[14] and derives
-  // batch_size = max(1, shape[9]) (= dp_single_token_request_num, the decode request count).
+  // forward_shape HOST scalar vector: Kunlun layout. PagedMlaAttentionLayer reads max_context_len from
+  // shape[10] (dp_single_token_request_max_tokens, decode-batch max total_len) and derives
+  // batch_size = shape[9] (= dp_single_token_request_num, the decode request count).
   Tensor forward_shape(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
   forward_shape.shape = {
-      0, 0, 0, 0, 0, 0, 0, 0, 0, static_cast<size_t>(kBatchSize), 0, 0, 0, 0,
-      static_cast<size_t>(std::max(kContextLen0, kContextLen1))};
+      0, 0, 0, 0, 0, 0, 0, 0, 0, static_cast<size_t>(kBatchSize),
+      static_cast<size_t>(std::max(kContextLen0, kContextLen1)), 0, 0, 0, 0};
 
   // [2] k_cache_blocks_base DEVICE
   // Just use the kv_cache_blocks tensor directly as the base
@@ -2809,7 +2826,7 @@ TEST_F(KunlunW4A8LayerTest, PagedMlaAttentionBf16) {
   // The refactored PagedMlaAttentionLayer takes a typed PagedMlaAttentionInputs struct.
   PagedMlaAttentionInputs mla_inputs{};
   mla_inputs.hidden_buffer_1 = &workspace;
-  mla_inputs.seq_len_host = &seq_len_host;
+  mla_inputs.context_len_host = &context_len_host;
   mla_inputs.k_cache_blocks_base = &k_cache_base;
   mla_inputs.layers_slot_mapping = &slot_mapping;
   mla_inputs.rotary_embedding_pos = &rotary_pos;
@@ -3025,10 +3042,10 @@ TEST_F(KunlunW4A8LayerTest, PagedMlaAttentionFastBf16) {
   size_t ws_elements = kTotalTokens * kNumHeads * kLatentDim + kTotalTokens * kLatentDim;
   Tensor workspace(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {ws_elements + 1024});
 
-  // seq_len_host + context_len_device
-  Tensor seq_len_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize)});
+  // context_len_host + context_len_device
+  Tensor context_len_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize)});
   {
-    int32_t* p = seq_len_host.GetPtr<int32_t>();
+    int32_t* p = context_len_host.GetPtr<int32_t>();
     p[0] = kContextLen0;
     p[1] = kContextLen1;
   }
@@ -3049,11 +3066,12 @@ TEST_F(KunlunW4A8LayerTest, PagedMlaAttentionFastBf16) {
                 MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
   }
 
-  // forward_shape: shape[14] = max_context_len, shape[9] = decode request count (batch_size).
+  // forward_shape: shape[10] = decode max_context_len (dp_single_token_request_max_tokens),
+  // shape[9] = decode request count (batch_size).
   Tensor forward_shape(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
   forward_shape.shape = {
-      0, 0, 0, 0, 0, 0, 0, 0, 0, static_cast<size_t>(kBatchSize), 0, 0, 0, 0,
-      static_cast<size_t>(std::max(kContextLen0, kContextLen1))};
+      0, 0, 0, 0, 0, 0, 0, 0, 0, static_cast<size_t>(kBatchSize),
+      static_cast<size_t>(std::max(kContextLen0, kContextLen1)), 0, 0, 0, 0};
 
   Tensor& k_cache_base = kv_cache_blocks;
 
@@ -3170,7 +3188,7 @@ TEST_F(KunlunW4A8LayerTest, PagedMlaAttentionFastBf16) {
 
   PagedMlaAttentionInputs mla_inputs{};
   mla_inputs.hidden_buffer_1 = &workspace;
-  mla_inputs.seq_len_host = &seq_len_host;
+  mla_inputs.context_len_host = &context_len_host;
   mla_inputs.k_cache_blocks_base = &k_cache_base;
   mla_inputs.layers_slot_mapping = &slot_mapping;
   mla_inputs.rotary_embedding_pos = &rotary_pos;

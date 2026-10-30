@@ -124,11 +124,11 @@ Status PagedMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
     inputs.tile_scheduler_metadata = &page_mla.tile_scheduler_metadata;
     inputs.num_splits = &page_mla.num_splits;
 #ifdef ENABLE_KUNLUN
-    inputs.seq_len_host = &model_input->seq_len_host;
     inputs.k_cache_blocks_base = &model_input->k_cache_blocks_base;
     inputs.layers_slot_mapping = &model_input->layers_slot_mapping;
     inputs.layers_block_table = &model_input->layers_block_table;
     inputs.atb_attention_attr = &model_input->atb_attention_attr;
+    inputs.context_len_host = &model_input->context_len_host;
     inputs.context_len_device = &model_input->context_len_device;
     inputs.valid_batch_host = &model_input->valid_batch_host;
     inputs.valid_batch_device = &model_input->valid_batch_device;

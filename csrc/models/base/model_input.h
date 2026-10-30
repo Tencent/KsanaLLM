@@ -180,6 +180,8 @@ class ModelInput {
   size_t dp_single_token_request_num = 0;
 
   // The max tokens.
+  // *_max_tokens are the per-request FULL length (prefix + new, = forwarding_tokens->size()) max.
+  // In the flash/decode total_len=prefix_len+q_len decomposition this is the max of total_len.
   size_t multi_token_request_max_tokens = 0;
   size_t single_token_request_max_tokens = 0;
   size_t dp_multi_token_request_max_tokens = 0;
@@ -188,13 +190,15 @@ class ModelInput {
   // The total dp prefix length.
   size_t dp_total_prefix_len = 0;
 
-  // The max prefix length among all dp requests (for prefix cross-attention max_kv_tokens).
-  size_t dp_max_prefix_per_req = 0;
-
-  // The max context length across the whole batch (max of seq_len_host), pre-computed in
-  // ParseFromRequests and stashed in forward_shape[14] by UpdateBeforeForward, so
-  // PagedMlaAttentionLayer avoids a per-forward O(batch) host loop over seq_len_host.
-  int64_t max_context_len = 0;
+  // Three flash(prefill)-request maxima over the dp group, forming the total_len = prefix_len + q_len
+  // triplet (max of each term, NOT termwise-decomposable: max(total) != max(prefix) + max(q)):
+  //   dp_multi_token_request_max_tokens        = max total_len (prefix + new)  [shape[8]]
+  //   dp_multi_token_request_max_prefix_tokens = max prefix_len (skip)         [shape[13]]
+  //   dp_multi_token_request_max_new_tokens    = max q_len (new tokens)        [shape[14]]
+  // Consumed as xfa max_seq_* hints: flash/flash_mla self-attn max_seq_q/kv = max_new_tokens;
+  // flash extend max_seq_kv = max_tokens; flash_mla chunk cross-attn prefix side = max_prefix_tokens.
+  size_t dp_multi_token_request_max_prefix_tokens = 0;
+  size_t dp_multi_token_request_max_new_tokens = 0;
 
   // current request batchsize matches cudagraph catpure range
   bool is_cudagraph_batchsize_matched = false;
@@ -333,9 +337,9 @@ class ModelInput {
 
 #if defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
   // record all reqs token number on host, shape: [batch_size]
-  Tensor seq_len_host;
-  // device mirror of seq_len_host, prepared once per batch in PrepareATBKVCache.
-  // Aliased with graph_seq_len_buf via atb_kv_pack_device_ (one seq_len H2D).
+  Tensor context_len_host;
+  // device mirror of context_len_host, prepared once per batch in PrepareATBKVCache.
+  // The ATB pack context_len slot — one H2D serves both MLA and MHA paged attention decode.
   Tensor context_len_device;
   // valid_batch for xfa MLA paged attention kernel: host-side [0,1,...,batch_size-1] prefix sequence.
   // Prepared once per batch in PrepareATBKVCache together with its device mirror, so the kernel's
@@ -383,7 +387,7 @@ class ModelInput {
   size_t draft_kv_head_num_ = 0;
   size_t draft_size_per_head_ = 0;
 
-  // Previous decode seq_len_host. In-page +1 on device when each req grew by 1 and
+  // Previous decode context_len_host. In-page +1 on device when each req grew by 1 and
   // (seq_len-1)%page_size != 0 (new page still H2Ds the ATB pack).
   std::vector<int32_t> decode_seq_len_cache_;
 
@@ -413,8 +417,6 @@ class ModelInput {
   // decode-graph 钉死的缓冲。空列 block_table 用 block_table_unused_id_。
   size_t graph_fixed_max_blocks_per_query_{0};
   Tensor graph_rotary_pos_buf;
-  // View of context_len_device (same ATB pack slot). PagedAttention reads this in decode.
-  Tensor graph_seq_len_buf;
 #endif
   // Shared attention tensors, flexible-cache tensors, and lazy-initialized kv-cache pointer state.
   std::unique_ptr<SharedAttentionMeta> shared_attention_meta;
@@ -501,7 +503,7 @@ class ModelInput {
 
 #if defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
   // Fixed-offset pack for per-step ATB small tensors: last_token | seq_len | slot_mapping.
-  // Device views (last_token_index_tensor, context_len_device, graph_seq_len_buf, layers_slot_mapping)
+  // Device views (last_token_index_tensor, context_len_device, layers_slot_mapping)
   // pin graph-stable pointers; each step copies header + this-step slot_mapping in one H2D.
   struct AtbKvPackLayout {
     size_t off_last_token = 0;

@@ -210,7 +210,8 @@ int XpuMoeFcFusionInt8(xdnn::Context* ctx, const int8_t* input, const int8_t* we
 
 // silu_and_mul_quant_unt: Fused SwiGLU + per-token INT8 quantization
 // x [m, n] (where n = 2*ffn_hidden) → y [m, n/2, int8] + scale [m]
-// limit>0 matches xsglang klx_fused_moe swiglu_limit (hard clamp inside the op).
+// limit>0 matches xsglang klx_fused_moe swiglu_limit and selects limit_mode=1 inside the wrapper:
+// silu(min(gate, limit)) * clamp(up, -limit, limit) (no product clamp). fp16/bf16 both supported.
 template <typename T>
 int XpuSiluAndMulQuantUnt(xdnn::Context* ctx, const T* x, int8_t* y, float* scale, int64_t m, int64_t n, int64_t max_m,
                           const int32_t* recv_counts, float limit = 0.f);

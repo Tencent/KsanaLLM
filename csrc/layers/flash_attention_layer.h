@@ -60,7 +60,7 @@ class FlashAttentionLayer : public AttentionLayer {
     const Tensor* layers_slot_mapping;
     const Tensor* k_cache_blocks_base;
     const Tensor* v_cache_blocks_base;
-    const Tensor* seq_len_host;
+    const Tensor* context_len_host;
     // Scalars formerly encoded in forward_shape (input[6]):
     int batch_size;       // shape[0]
     int max_tokens;       // shape[1]
@@ -79,12 +79,21 @@ class FlashAttentionLayer : public AttentionLayer {
     const Tensor* layers_slot_mapping;
     const Tensor* k_cache_blocks_base;
     const Tensor* v_cache_blocks_base;
-    const Tensor* seq_len_host;
     // Scalars from CUDA 13D forward_shape (see forwarding_context.cpp):
     int batch_size;                    // shape[7] = dp_multi_token_request_num
     int max_tokens;                    // shape[8]
     int layer_block_num;               // shape[2]
     int single_token_request_num = 0;  // shape[9]；混部时 decode token 在 QKV 尾巴
+    // shape[12] = dp_decode_tokens：decode 段的 TOKEN 数（非请求数）。用于从 [prefill|decode] 混排
+    // QKV 里切出 prefill 段：prefill_tokens = qkv->shape[0] - decode_token_num。MTP verify 下每个
+    // decode 请求带 1+draft_num 个 token，用请求数(shape[9])会少减、把 decode token 误留在 flash 段。
+    int decode_token_num = 0;
+    // xfa max_seq hints, precomputed in model_input (flash dp group) and passed via forward_shape,
+    // replacing the per-layer HOST lod 逐差分. max_seq_q = max q_len (new tokens) = forward_shape[14].
+    // max_seq_kv = extend ? max total_len (shape[8]) : max q_len (shape[14]): non-extend aliases
+    // kvlod≡qlod so the kv span equals the q span; extend carries the full prefix+new kv length.
+    int max_seq_q = 0;
+    int max_seq_kv = 0;
     const Tensor* atb_attention_attr;
     // QK Norm weights (Kunlun-specific, for use_qk_norm)
     const Tensor* query_layernorm_weight;

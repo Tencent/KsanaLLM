@@ -35,8 +35,11 @@ Status PagedMlaAttentionLayer::ForwardT(const PagedMlaAttentionInputs& inputs, T
 
   // Parse inputs — Kunlun protocol (differs from NVIDIA):
   // Kunlun passes HOST seq_len, per-token slot_mapping, per-layer block_table, and atb_attention_attr.
-  const Tensor& hidden_buffer_1 = *inputs.hidden_buffer_1;  // [0] workspace
-  const Tensor& seq_len_host = *inputs.seq_len_host;        // [1] HOST: context lengths [batch_size], int32
+  const Tensor& hidden_buffer_1 = *inputs.hidden_buffer_1;        // [0] workspace
+  const Tensor& context_len_host = *inputs.context_len_host;        // [1] HOST: context lengths [batch_size], int32
+  const Tensor& context_len_device = *inputs.context_len_device;  // [15] DEVICE mirror of context_len_host
+  const Tensor& valid_batch_host = *inputs.valid_batch_host;      // [16] HOST: [0,1,...,batch_size-1]
+  const Tensor& valid_batch_device = *inputs.valid_batch_device;  // [17] DEVICE mirror of valid_batch_host
   const Tensor& k_cache_blocks_base =
       *inputs.k_cache_blocks_base;  // [2] kv_cache global base (NO layer offset), DEVICE
   const Tensor& layers_slot_mapping =
@@ -58,11 +61,8 @@ Status PagedMlaAttentionLayer::ForwardT(const PagedMlaAttentionInputs& inputs, T
   const Tensor& tile_scheduler_metadata = *inputs.tile_scheduler_metadata;  // [12] NVIDIA-specific, Kunlun ignores
   const Tensor& num_splits = *inputs.num_splits;                            // [13] NVIDIA-specific, Kunlun ignores
   const Tensor& atb_attention_attr =
-      *inputs.atb_attention_attr;  // [14] HOST: [slot_mapping_dim_1, max_num_blocks_per_query]
-  const Tensor& context_len_device = *inputs.context_len_device;     // [15] DEVICE: context lengths [batch_size], int32
-  const Tensor& valid_batch_host_tensor = *inputs.valid_batch_host;  // [16] HOST: [0,1,...,batch_size-1]
-  const Tensor& valid_batch_device_tensor = *inputs.valid_batch_device;  // [17] DEVICE mirror of valid_batch_host
-  const Tensor& forward_shape = *inputs.forward_shape;  // [18] HOST scalar vector: shape[14]=max_context_len
+      *inputs.atb_attention_attr;                       // [14] HOST: [slot_mapping_dim_1, max_num_blocks_per_query]
+  const Tensor& forward_shape = *inputs.forward_shape;  // [18] HOST scalar vector: shape[10]=decode max_context_len
 
   (void)tile_scheduler_metadata;
   (void)num_splits;
@@ -82,14 +82,13 @@ Status PagedMlaAttentionLayer::ForwardT(const PagedMlaAttentionInputs& inputs, T
   //
   // forward_shape.shape[9] = dp_single_token_request_num is that request count (the SAME quantity the host
   // fill strides by), so the layer's block-table index stride and the fill stride always agree.
-  // NOTE: seq_len_host.shape[0] is max_batch_size (pre-allocated), NOT the actual batch_size.
+  // NOTE: context_len_host.shape[0] is max_batch_size (pre-allocated), NOT the actual batch_size.
   const size_t total_tokens = k_pe_tensor.shape[0];
   const size_t batch_size = static_cast<size_t>(forward_shape.shape[9]);
-  KLLM_CHECK_WITH_INFO(batch_size > 0,
-                       "PagedMlaAttentionLayer: shape[9] (dp_single_token_request_num) must be > 0.");
-  KLLM_CHECK_WITH_INFO(total_tokens % batch_size == 0,
-                       fmt::format("PagedMlaAttentionLayer: total_tokens {} not divisible by batch_size {}.",
-                                   total_tokens, batch_size));
+  KLLM_CHECK_WITH_INFO(batch_size > 0, "PagedMlaAttentionLayer: shape[9] (dp_single_token_request_num) must be > 0.");
+  KLLM_CHECK_WITH_INFO(
+      total_tokens % batch_size == 0,
+      fmt::format("PagedMlaAttentionLayer: total_tokens {} not divisible by batch_size {}.", total_tokens, batch_size));
   const size_t q_seq_len = total_tokens / batch_size;
 
   xdnn::Context* xctx = static_cast<xdnn::Context*>(
@@ -201,7 +200,16 @@ Status PagedMlaAttentionLayer::ForwardT(const PagedMlaAttentionInputs& inputs, T
   // slot_mapping values are absolute slot offsets (include layer offset),
   // so kv_cache base must be the global base (NO layer offset).
   uint64_t slot_mapping_dim_1 = atb_attention_attr.GetPtr<uint64_t>()[0];
-  int32_t* slot_mapping = layers_slot_mapping.GetPtr<int32_t>() + this->layer_index_ * slot_mapping_dim_1;
+  // Mixed prefill+decode single forward: the per-layer slot row is laid out req-major as
+  // [prefill new tokens ... | decode new tokens ...] (BuildPerTokenSlotRows + ReorderInferRequests put
+  // prefill first), while this layer only writes the decode segment (total_tokens = k_pe.shape[0], the
+  // decode-view token count, = batch*q_seq_len on an MTP verify). Skip the prefill head so decode KV
+  // lands on its own slots, mirroring paged_attention_layer.cpp's decode_slot_off. Pure-decode batches
+  // (incl. verify) keep slot_mapping_dim_1 == total_tokens, so the offset is 0 and behavior is unchanged.
+  const uint64_t decode_slot_off =
+      (slot_mapping_dim_1 > static_cast<uint64_t>(total_tokens)) ? (slot_mapping_dim_1 - total_tokens) : 0;
+  int32_t* slot_mapping =
+      layers_slot_mapping.GetPtr<int32_t>() + this->layer_index_ * slot_mapping_dim_1 + decode_slot_off;
   const int64_t kv_cache_block_num = *(layer_kv_cache.GetPtr<int64_t>());
   T* kv_cache_base = k_cache_blocks_base.GetPtr<T>();
   int64_t kv_cache_dim = kv_lora_rank_ + qk_rope_head_dim_;
@@ -227,10 +235,13 @@ Status PagedMlaAttentionLayer::ForwardT(const PagedMlaAttentionInputs& inputs, T
   }
 
   // Step 5: MLA decode attention (XpuPagedMlaAttention)
-  // max_context_len is pre-computed in ParseFromRequests and stashed at forward_shape[14]
-  // by UpdateBeforeForward, so we skip the per-layer O(batch) host loop over seq_len_host here.
-  int32_t* context_len_host = seq_len_host.GetPtr<int32_t>();
-  int64_t max_context_len = static_cast<int64_t>(forward_shape.shape[14]);
+  // max_context_len = decode-batch max total_len (= dp_single_token_request_max_tokens), stashed at
+  // forward_shape[10] by UpdateBeforeForward. This replaces the old shape[14]=max_context_len, which
+  // was max over the WHOLE batch (prefill+decode) and in a mixed prefill+decode forward got polluted by
+  // long prefill requests. paged_mla only attends decode requests' paged KV, so the decode-scoped
+  // shape[10] is the precise bound. It is a tile/softmax hint (per-seq KV length still comes from
+  // context_len), so this is purely a correctness/precision fix, not a behavior change for pure decode.
+  int64_t max_context_len = static_cast<int64_t>(forward_shape.shape[10]);
 
   // Block table: per-layer offset from layers_block_table
   // Values in block_table already contain layer offset, so kv_cache must be global base.
@@ -241,12 +252,12 @@ Status PagedMlaAttentionLayer::ForwardT(const PagedMlaAttentionInputs& inputs, T
 
   // Debug: print parameters for layer 0 only
   if (this->layer_index_ == 0) {
-    KLLM_LOG_INFO << "PagedMlaAttention DEBUG layer=0"
-                  << " batch_size=" << batch_size << " q_seq_len=" << q_seq_len << " num_heads=" << num_heads_
-                  << " kv_lora_rank=" << kv_lora_rank_ << " qk_rope_head_dim=" << qk_rope_head_dim_
-                  << " block_token_num=" << block_token_num_ << " max_context_len=" << max_context_len
-                  << " max_blocks_per_seq=" << max_blocks_per_seq << " kv_cache_block_num=" << kv_cache_block_num
-                  << " softmax_scale=" << softmax_scale << " context_len_host[0]=" << context_len_host[0];
+    KLLM_LOG_DEBUG << "PagedMlaAttention DEBUG layer=0"
+                   << " batch_size=" << batch_size << " q_seq_len=" << q_seq_len << " num_heads=" << num_heads_
+                   << " kv_lora_rank=" << kv_lora_rank_ << " qk_rope_head_dim=" << qk_rope_head_dim_
+                   << " block_token_num=" << block_token_num_ << " max_context_len=" << max_context_len
+                   << " max_blocks_per_seq=" << max_blocks_per_seq << " kv_cache_block_num=" << kv_cache_block_num
+                   << " softmax_scale=" << softmax_scale;
   }
 
   // Fast-bf16 path runs decode attention entirely in xbf16: query is inputs.q_nope (xbf16, nope
@@ -260,14 +271,14 @@ Status PagedMlaAttentionLayer::ForwardT(const PagedMlaAttentionInputs& inputs, T
         xctx, reinterpret_cast<xbfloat16_t*>(output->GetPtr<T>()),
         reinterpret_cast<const xbfloat16_t*>(q_nope_tensor.GetPtr<T>()),
         reinterpret_cast<const xbfloat16_t*>(kv_cache_base), block_table_ptr, context_len_device.GetPtr<int32_t>(),
-        context_len_host, valid_batch_host_tensor.GetPtr<int32_t>(), valid_batch_device_tensor.GetPtr<int32_t>(),
+        context_len_host.GetPtr<int32_t>(), valid_batch_host.GetPtr<int32_t>(), valid_batch_device.GetPtr<int32_t>(),
         static_cast<int64_t>(batch_size), static_cast<int64_t>(q_seq_len), static_cast<int64_t>(num_heads_),
         static_cast<int64_t>(kv_lora_rank_), static_cast<int64_t>(qk_rope_head_dim_), softmax_scale,
         static_cast<int64_t>(block_token_num_), max_context_len, static_cast<int64_t>(max_blocks_per_seq));
   } else {
     ret = XpuPagedMlaAttention<T, int32_t>(
         xctx, output->GetPtr<T>(), q_nope_ptr, kv_cache_base, block_table_ptr, context_len_device.GetPtr<int32_t>(),
-        context_len_host, valid_batch_host_tensor.GetPtr<int32_t>(), valid_batch_device_tensor.GetPtr<int32_t>(),
+        context_len_host.GetPtr<int32_t>(), valid_batch_host.GetPtr<int32_t>(), valid_batch_device.GetPtr<int32_t>(),
         static_cast<int64_t>(batch_size), static_cast<int64_t>(q_seq_len), static_cast<int64_t>(num_heads_),
         static_cast<int64_t>(kv_lora_rank_), static_cast<int64_t>(qk_rope_head_dim_), softmax_scale,
         static_cast<int64_t>(block_token_num_), max_context_len, static_cast<int64_t>(max_blocks_per_seq));

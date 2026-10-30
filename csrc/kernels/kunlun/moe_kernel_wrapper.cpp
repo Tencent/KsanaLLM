@@ -753,12 +753,17 @@ template int XpuMoeFcFusionInt8<bfloat16, int>(xdnn::Context*, const int8_t*, co
 template <typename T>
 int XpuSiluAndMulQuantUnt(xdnn::Context* ctx, const T* x, int8_t* y, float* scale, int64_t m, int64_t n, int64_t max_m,
                           const int32_t* recv_counts, float limit) {
+  // limit > 0 → limit_mode=1 (xsglang's swiglu_limit semantics):
+  // silu(min(gate, limit)) * clamp(up, -limit, limit), no product clamp.
   return infer_ops::silu_and_mul_quant_unt<xdnn_t<T>>(ctx, xcast(x), y, scale, m, n,
                                                       /*scale_m=*/1,
                                                       /*scale_n=*/n / 2,
                                                       /*turn=*/true, max_m,
                                                       /*num_groups=*/1, const_cast<int32_t*>(recv_counts),
-                                                      /*force_sdnn=*/true, limit);
+                                                      /*force_sdnn=*/true, limit,
+                                                      /*limit_mode=*/limit > 0.f ? 1 : 0,
+                                                      /*alpha=*/1.f,
+                                                      /*beta=*/0.f);
 }
 
 template int XpuSiluAndMulQuantUnt<float16>(xdnn::Context*, const float16*, int8_t*, float*, int64_t, int64_t, int64_t,

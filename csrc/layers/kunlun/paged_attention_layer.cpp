@@ -35,7 +35,7 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   std::vector<Tensor> input_tensors = {
       *inputs.qkv_tensor,        *inputs.rotary_embedding_pos, *inputs.layers_slot_mapping,
       *inputs.layers_block_table, *inputs.k_cache_blocks_base,  *inputs.v_cache_blocks_base,
-      *inputs.seq_len_host,       *inputs.forward_shape,        *inputs.atb_attention_attr};
+      *inputs.context_len_device, *inputs.forward_shape,       *inputs.atb_attention_attr};
   if (inputs.query_layernorm_weight != nullptr && inputs.key_layernorm_weight != nullptr) {
     input_tensors.push_back(*inputs.query_layernorm_weight);
     input_tensors.push_back(*inputs.key_layernorm_weight);
@@ -47,7 +47,7 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   //   3: blocks_table shape [layer_num * batch_size * max_num_blocks_per_query], type int32_t
   //   4: k_cache shape [max_block_num, block_token_num, num_kv_heads, head_size]
   //   5: v_cache shape [max_block_num, block_token_num, num_kv_heads, head_size]
-  //   6: seq_len — host in unit tests; device graph_seq_len_buf in production
+  //   6: context_len_device — DEVICE: context lengths [batch_size], int32
   //   7: forward_shape; shape[9] = dp_single_token_request_num as batch_size
   //   8: atb_attention_attr [2]: slot_mapping_dim_1, max_num_blocks_per_query
   // output_tensors:
@@ -77,7 +77,6 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   int64_t* positions = input_tensors[1].GetPtr<int64_t>();
   T* k_cache = input_tensors[4].GetPtr<T>();
   T* v_cache = input_tensors[5].GetPtr<T>();
-  int32_t* seq_len_host = input_tensors[6].GetPtr<int32_t>();
   T* output = output_tensors[0].GetPtr<T>() + prefill_tokens * hidden_units;
 
   uint64_t* atb_attention_attr_ptr = input_tensors[8].GetPtr<uint64_t>();
@@ -222,46 +221,15 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
 
   // 4. Paged Attention: Q vs cached K/V
   {
-    // Device seq_len：graph 捕获时冻在 max_position_embeddings_。
-    // Host seq_len（单测/eager）可以变短。空列保持 0（昆仑 dummy ATB page 0）。
-    auto max_seq_from_host = [&](const Tensor& t) -> int64_t {
-      if (t.location != MemoryLocation::LOCATION_HOST) {
-        return 0;
-      }
-      const int32_t* lens = t.GetPtr<int32_t>(/*check_nullptr=*/false);
-      if (lens == nullptr) {
-        return 0;
-      }
-      int64_t m = 0;
-      for (int64_t i = 0; i < batch_size; ++i) {
-        m = std::max(m, static_cast<int64_t>(lens[i]));
-      }
-      return m;
-    };
-    const int64_t table_capacity =
-        static_cast<int64_t>(max_num_blocks_per_query) * block_token_num_;
+    // context_len_device: DEVICE context lengths [batch_size], int32 (model_input->context_len_device,
+    // the ATB pack seq_len slot — the same buffer the MLA decode path reads). max_context_len is a
+    // tile/softmax hint only (per-seq KV length comes from context_len_device); graph capture freezes
+    // it at max_position_embeddings_. Empty columns stay 0 (Kunlun dummy ATB page 0).
+    KLLM_CHECK_WITH_INFO(input_tensors[6].location == MemoryLocation::LOCATION_DEVICE,
+                         "PagedAttentionLayer: input[6] (context_len_device) must be a DEVICE tensor.");
+    int32_t* context_len_device = input_tensors[6].GetPtr<int32_t>();
+    // TODO(zhongzhicao): 非graph时不需要冻结max_context_len
     int64_t max_context_len = static_cast<int64_t>(max_position_embeddings_);
-    if (input_tensors[6].location == MemoryLocation::LOCATION_HOST) {
-      const int64_t host_max = max_seq_from_host(input_tensors[6]);
-      if (host_max > 0) {
-        max_context_len = host_max;
-      }
-    }
-    if (max_context_len <= 0) {
-      max_context_len = table_capacity;
-    }
-
-    // seq_len may already reside on device (graph_seq_len_buf).
-    // Otherwise, copy from host into workspace tail on the compute stream.
-    int32_t* context_len_device =
-        reinterpret_cast<int32_t*>(reinterpret_cast<char*>(workspace) + q_bytes + 2 * kv_bytes);
-    if (input_tensors[6].location == MemoryLocation::LOCATION_HOST) {
-      MemcpyAsync(context_len_device, seq_len_host, batch_size * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
-                  context_->device->GetPrimaryComputeStream());
-    } else {
-      // Device seq_len: GetPtr of tensor[6] is already the device pointer.
-      context_len_device = seq_len_host;
-    }
 
     float softmax_scale = 1.0f / std::sqrt(static_cast<float>(head_size_));
 

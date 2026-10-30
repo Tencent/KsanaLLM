@@ -66,6 +66,11 @@ void MLASharedAttentionMeta::Init(const RuntimeConfig& runtime_config, size_t de
   chunk_kv_cu_extend_lens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2 * max_batch_size});
   chunk_kv_cu_seq_lens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2 * max_batch_size});
 #endif
+#ifdef ENABLE_KUNLUN
+  // Per-chunk cross-attention max_seq hints (one entry per chunk, at most max_batch_size chunks).
+  chunk_kv_max_q_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {max_batch_size});
+  chunk_kv_max_prefix_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {max_batch_size});
+#endif
 }
 
 }  // namespace ksana_llm

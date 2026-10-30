@@ -128,6 +128,15 @@ Status ExecutorRuntime::Initialize() {
   model_executor_->SetModelWeight(model_weight_);
   model_executor_->SetBlockAllocatorManager(block_allocator_manager_);
 
+  // KUNLUN forward layout switch: setting.global.enable_kunlun_mixed_forward (default on).
+  // true -> one mixed forward; false -> split kContext->kDecode sub-forwards. Inert on CUDA/ACL.
+  RuntimeConfig runtime_config;
+  env_->GetRuntimeConfig(runtime_config);
+  model_executor_->SetKunlunMixedForward(runtime_config.enable_kunlun_mixed_forward);
+#ifdef ENABLE_KUNLUN
+  KLLM_LOG_INFO << "enable_kunlun_mixed_forward: " << runtime_config.enable_kunlun_mixed_forward;
+#endif
+
   model_sampler_ = std::make_shared<ModelSampler>(env_, context_);
 
   // Execute post-init callbacks (e.g. speculative decoder lazy creation).

@@ -32,12 +32,12 @@ Status PagedAttentionLayer::Forward(const PagedAttentionInputs& inputs, std::vec
   output_tensors[0].dtype = inputs.qkv_tensor->dtype;
   reinterpret_cast<atb::Context*>(GetRuntimeContext())
       ->SetExecuteStream(this->context_->GetComputeStreams()[this->rank_].Get());
-  std::vector<int32_t> seq_len_host(batch_size);
+  std::vector<int32_t> context_len_host(batch_size);
   void* rotary_embedding_pos = inputs.rotary_embedding_pos->GetPtr<void>();
   void* k_cache = inputs.k_cache_blocks_base->GetPtr<void>();
   void* v_cache = inputs.v_cache_blocks_base->GetPtr<void>();
-  int32_t* seq_len_host_ptr = inputs.seq_len_host->GetPtr<int32_t>();
-  std::memcpy(seq_len_host.data(), seq_len_host_ptr, batch_size * sizeof(int32_t));
+  int32_t* context_len_host_ptr = inputs.context_len_host->GetPtr<int32_t>();
+  std::memcpy(context_len_host.data(), context_len_host_ptr, batch_size * sizeof(int32_t));
   uint64_t* atb_attention_attr_ptr = inputs.atb_attention_attr->GetPtr<uint64_t>();
   uint64_t slot_mapping_dim_1 = atb_attention_attr_ptr[0];
   uint64_t max_num_blocks_per_query = atb_attention_attr_ptr[1];
@@ -51,7 +51,7 @@ Status PagedAttentionLayer::Forward(const PagedAttentionInputs& inputs, std::vec
       /*block_tables*/ reinterpret_cast<void*>(blocks_table),
       /*max_num_blocks_per_query*/ max_num_blocks_per_query, static_cast<uint32_t>(batch_size),
       static_cast<uint32_t>(total_token_num), static_cast<uint32_t>(total_block_num), this->block_token_num_,
-      static_cast<uint32_t>(this->layer_index_), seq_len_host.data(),
+      static_cast<uint32_t>(this->layer_index_), context_len_host.data(),
       /*is_multi_token_forward*/ false, reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
   return Status();
 }

@@ -67,6 +67,14 @@ class PrepareChunkKVTest : public testing::Test {
     mla_shared_.chunk_kv_cu_extend_lens_tensor =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2 * max_batch_size});
     mla_shared_.chunk_kv_cu_seq_lens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2 * max_batch_size});
+#ifdef ENABLE_KUNLUN
+    // Per-chunk max_q / max_prefix hints written by PrepareChunkKV on KUNLUN
+    // (one entry per chunk, at most max_batch_size chunks). Must mirror
+    // MLASharedAttentionMeta::Init, otherwise GetPtr returns nullptr and
+    // PrepareChunkKV crashes writing the per-chunk hints.
+    mla_shared_.chunk_kv_max_q_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {max_batch_size});
+    mla_shared_.chunk_kv_max_prefix_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {max_batch_size});
+#endif
 
     EventCreateWithFlags(&kvcache_offset_event_, EVENT_DISABLE_TIMING);
     EventCreateWithFlags(&rotary_embedding_event_, EVENT_DISABLE_TIMING);
@@ -137,6 +145,15 @@ TEST_F(PrepareChunkKVTest, PrepareChunkKVTest) {
   EXPECT_EQ(mla_shared_.chunk_kv_cu_extend_lens_tensor.shape, (std::vector<size_t>{2}));
   EXPECT_EQ(mla_shared_.chunk_kv_cu_seq_lens_tensor.shape, (std::vector<size_t>{2}));
 
+#ifdef ENABLE_KUNLUN
+  {
+    const int* max_q_ptr = mla_shared_.chunk_kv_max_q_host.GetPtr<int>();
+    const int* max_prefix_ptr = mla_shared_.chunk_kv_max_prefix_host.GetPtr<int>();
+    EXPECT_EQ(max_q_ptr[0], 10);
+    EXPECT_EQ(max_prefix_ptr[0], 0);
+  }
+#endif
+
   // Two reqs summing exactly to threshold fit in the same chunk.
   BuildFlashInput(/*extend_lens=*/{5, 5}, /*prefix_lens=*/{0, 0});
   PrepareChunkKV(mla_shared_, flash_meta_, config);
@@ -151,6 +168,15 @@ TEST_F(PrepareChunkKVTest, PrepareChunkKVTest) {
   EXPECT_EQ(mla_shared_.chunk_kv_cu_seq_lens_list, (std::vector<int>{0, 5, 10}));
   EXPECT_EQ(mla_shared_.chunk_kv_cu_extend_lens_tensor.shape, (std::vector<size_t>{3}));
   EXPECT_EQ(mla_shared_.chunk_kv_cu_seq_lens_tensor.shape, (std::vector<size_t>{3}));
+
+#ifdef ENABLE_KUNLUN
+  {
+    const int* max_q_ptr = mla_shared_.chunk_kv_max_q_host.GetPtr<int>();
+    const int* max_prefix_ptr = mla_shared_.chunk_kv_max_prefix_host.GetPtr<int>();
+    EXPECT_EQ(max_q_ptr[0], 5);
+    EXPECT_EQ(max_prefix_ptr[0], 0);
+  }
+#endif
 
   // Greedy packing with reqs [4,6,8,5,7] and prefixes [0,1,0,2,1].
   // KV tokens per req: 4, 7, 8, 7, 8. None can be packed within max_chunked_kv_tokens=10.
@@ -171,6 +197,20 @@ TEST_F(PrepareChunkKVTest, PrepareChunkKVTest) {
   EXPECT_EQ(mla_shared_.chunk_kv_cu_seq_lens_list, (std::vector<int>{0, 4, 0, 7, 0, 8, 0, 7, 0, 8}));
   EXPECT_EQ(mla_shared_.chunk_kv_cu_extend_lens_tensor.shape, (std::vector<size_t>{10}));
   EXPECT_EQ(mla_shared_.chunk_kv_cu_seq_lens_tensor.shape, (std::vector<size_t>{10}));
+
+#ifdef ENABLE_KUNLUN
+  // Each req lands in its own chunk; per-chunk max_q = its extend len, max_prefix = its prefix len.
+  {
+    const int* max_q_ptr = mla_shared_.chunk_kv_max_q_host.GetPtr<int>();
+    const int* max_prefix_ptr = mla_shared_.chunk_kv_max_prefix_host.GetPtr<int>();
+    const std::vector<int> expect_max_q = {4, 6, 8, 5, 7};
+    const std::vector<int> expect_max_prefix = {0, 1, 0, 2, 1};
+    for (size_t c = 0; c < expect_max_q.size(); ++c) {
+      EXPECT_EQ(max_q_ptr[c], expect_max_q[c]);
+      EXPECT_EQ(max_prefix_ptr[c], expect_max_prefix[c]);
+    }
+  }
+#endif
 }
 
 }  // namespace ksana_llm

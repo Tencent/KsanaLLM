@@ -164,7 +164,7 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
   params.layers_slot_mapping = &model_input->layers_slot_mapping;
   params.k_cache_blocks_base = &model_input->k_cache_blocks_base;
   params.v_cache_blocks_base = &model_input->v_cache_blocks_base;
-  params.seq_len_host = &model_input->seq_len_host;
+  params.context_len_host = &model_input->context_len_host;
   params.batch_size = static_cast<int>(fs.shape[0]);
   params.max_tokens = static_cast<int>(fs.shape[1]);
   params.layer_block_num = static_cast<int>(fs.shape[2]);
@@ -184,17 +184,17 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
       use_draft_kv_pool_ ? &model_input->draft_k_cache_blocks_base : &model_input->k_cache_blocks_base;
   params.v_cache_blocks_base =
       use_draft_kv_pool_ ? &model_input->draft_v_cache_blocks_base : &model_input->v_cache_blocks_base;
-  params.seq_len_host = &model_input->seq_len_host;
-  // Kunlun uses the CUDA-style 13-D forward_shape layout (see forwarding_context.cpp), NOT the ACL
-  // 3-D layout: shape[0] is the GLOBAL multi_token_request_num while the flash layer needs the
-  // DP-scoped batch. shape[7]=dp_multi_token_request_num (batch_size, = len(qlod)-1) and
-  // shape[8]=dp_multi_token_request_max_tokens. The ACL indices [0]/[1] were copied here by
-  // mistake; when attention DP>1, shape[0]>shape[7] so max_seq_len over-reads seq_len_host and
-  // batch_size desyncs from qlod → NaN prefill attention. Matches the CUDA branch and reference.
   params.batch_size = static_cast<int>(fs.shape[7]);
   params.max_tokens = static_cast<int>(fs.shape[8]);
   params.layer_block_num = static_cast<int>(fs.shape[2]);
   params.single_token_request_num = static_cast<int>(fs.shape[9]);
+  params.decode_token_num = static_cast<int>(fs.shape[12]);
+  // xfa max_seq hints (flash dp group), precomputed in model_input — replaces the layer's per-forward
+  // HOST lod 逐差分. shape[14]=dp_multi_token_request_max_new_tokens (max q_len), shape[8]=
+  // dp_multi_token_request_max_tokens (max total_len). Non-extend aliases kvlod≡qlod so max_seq_kv==
+  // max_seq_q==max q_len; extend (draft pool) uses the full prefix+new length (= max total_len).
+  params.max_seq_q = static_cast<int>(fs.shape[14]);
+  params.max_seq_kv = use_draft_kv_pool_ ? static_cast<int>(fs.shape[8]) : static_cast<int>(fs.shape[14]);
   params.atb_attention_attr = &model_input->atb_attention_attr;
   params.query_layernorm_weight = &query_layernorm_weight;
   params.key_layernorm_weight = &key_layernorm_weight;

@@ -15,6 +15,10 @@ setting:
     enable_full_shared_expert: false
     # 默认是 true。GLM 的 sparse MLA 走标准 bf16，先关掉。
     enable_fast_xbfp16_attn: false
+    # 昆仑前向组织方式开关(默认 true): true 时 kContext/kDecode 合并为一次 mixed Forward
+    # (与 CUDA 对齐); false 时回退为 kContext -> kDecode 两次子 Forward 并分阶段传递
+    # draft row 基址(即 ACL 布局)。仅昆仑后端消费,其它后端 no-op。
+    enable_kunlun_mixed_forward: true
     # true 时解析器 setenv XSGL_INTERTYPE_BFP16=1。分工：XpuInitTeWeight 只做 findmax 与
     # init_te；按该环境变量切换 fc_fusion desc 的是 XpuFcFusionXbf16
     # （basic_kernel_wrapper.cpp），false 时 unset。没有按形状的例外：A 投影融合后的

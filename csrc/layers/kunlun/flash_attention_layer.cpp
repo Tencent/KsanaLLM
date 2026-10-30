@@ -31,7 +31,6 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
   //   p.layers_slot_mapping   : shape [layer_num * slot_mapping_dim_1], type int32_t
   //   p.k_cache_blocks_base   : k_cache shape [max_block_num, block_token_num, num_kv_heads, head_size]
   //   p.v_cache_blocks_base   : v_cache shape [max_block_num, block_token_num, num_kv_heads, head_size]
-  //   p.seq_len_host          : shape [batch_size], type int32_t
   //   p.batch_size / p.max_tokens / p.layer_block_num: scalars from forward_shape
   //     batch_size corresponds to forward_shape[7] = dp_multi_token_request_num
   //     (CUDA 13D + Kunlun [13] layout, see forwarding_context.cpp UpdateBeforeForward)
@@ -41,10 +40,11 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
   // output:
   //   output[0]: flash_attention_output
 
-  // 混部 prefill+decode：decode token 打在 QKV 尾巴（NVIDIA layout）。
+  // 混部 prefill+decode：decode token 打在 QKV 尾巴（NVIDIA layout）。裁掉尾部 decode 段用 TOKEN 数
+  // （dp_decode_tokens, forward_shape[12]），对齐 CUDA 分支；plain decode 时它等于请求数，verify(q>1) 时才正确。
   int32_t total_token_num = static_cast<int32_t>(p.qkv->shape[0]);
-  if (p.single_token_request_num > 0 && total_token_num > p.single_token_request_num) {
-    total_token_num -= p.single_token_request_num;
+  if (p.decode_token_num > 0 && total_token_num > p.decode_token_num) {
+    total_token_num -= p.decode_token_num;
   }
   int64_t batch_size = static_cast<int64_t>(p.batch_size);
 
@@ -61,7 +61,6 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
   int64_t* positions = p.rotary_embedding_pos->GetPtr<int64_t>();
   T* k_cache = p.k_cache_blocks_base->GetPtr<T>();
   T* v_cache = p.v_cache_blocks_base->GetPtr<T>();
-  int32_t* seq_len_host = p.seq_len_host->GetPtr<int32_t>();
   T* output_ptr = output->GetPtr<T>();
 
   uint64_t* atb_attention_attr_ptr = p.atb_attention_attr->GetPtr<uint64_t>();
@@ -176,10 +175,16 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
   // primary compute stream returns the same handle, so the previous separate xctx_attn was
   // a redundant re-fetch.
 
-  // Use pre-computed qlod host tensor (p.qlod), same pattern as seq_len_host (HOST Tensor).
+  // Use pre-computed qlod host tensor (p.qlod).
   int32_t* qlod_ptr = p.qlod->GetPtr<int32_t>();
   int32_t* qlod_dev_ptr = p.qlod_device->GetPtr<int32_t>();
-  int qlod_len = static_cast<int>(p.qlod->shape[0]);
+  // qlod_len 必须是 batch_size+1（flash 请求数+1），不能用 p.qlod->shape[0]。qlod
+  // (dp_prefill_q_offset) 的 shape 在 model_input 里被设成 forward_reqs.size()+1（含 decode 请求），
+  // 但 PrepareInputIds::process_func 只在 kFlash 分支推进指针，故混部 batch 里只有前 batch_size+1 项
+  // 被写满，其余尾部残留上一批的脏偏移（如上批 [...,147]）。纯 prefill 批 forward_reqs.size()==flash 数，
+  // shape[0] 恰等于 batch_size+1 才一直没暴露；混部时 shape[0]>batch_size+1，把脏尾和错误长度一起喂给 xfa
+  // (len 与 batch_num 不一致) → ret=1，并令 wrapper 的 total_tokens_q=qlod[len-1] 读到脏值、findmax 越界。
+  int qlod_len = static_cast<int>(batch_size) + 1;
 
   // EXTEND vs pure prefill. p.block_table != nullptr marks the EAGLE3 draft draft_step=0 batch:
   // kv = cached prefix (in the paged draft pool) + new tokens; q = the new-token suffix. The kernel
@@ -203,26 +208,25 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
   if (extend) {
     kvlod_ptr = p.kvlod->GetPtr<int32_t>();
     kvlod_dev_ptr = p.kvlod_device->GetPtr<int32_t>();
-    kvlod_len = static_cast<int>(p.kvlod->shape[0]);
-    // max_seq_kv = max full length (kv_cached+new) from seq_len_host; max_seq_q = max new-token run
-    // from the qlod deltas (NOT seq_len_host, which holds full lengths — using it would mis-tile the
-    // prefill stage).
-    max_seq_kv = *std::max_element(seq_len_host, seq_len_host + batch_size);
-    max_seq_q = 0;
-    for (int64_t i = 0; i < batch_size; ++i) {
-      max_seq_q = std::max<int64_t>(max_seq_q, static_cast<int64_t>(qlod_ptr[i + 1] - qlod_ptr[i]));
-    }
+    // 同 qlod_len：kvlod (dp_input_offset) 也只在 kFlash 分支推进，shape[0] 在混部时会多算 decode 请求。
+    kvlod_len = static_cast<int>(batch_size) + 1;
     k_cache_arg = k_cache;  // draft pool K base (p.k_cache_blocks_base, routed by use_draft_kv_pool_)
     v_cache_arg = v_cache;  // draft pool V base
     block_table_arg = p.block_table->GetPtr<int32_t>();
     block_size_arg = static_cast<int64_t>(block_token_num_);
     max_blocks_arg = static_cast<int64_t>(atb_attention_attr_ptr[1]);  // max_num_blocks_per_query
   } else {
+    // 纯 prefill：kvlod 别名 qlod（无前缀，kv 跨度==q 跨度）。
     kvlod_ptr = qlod_ptr;
     kvlod_dev_ptr = qlod_dev_ptr;
     kvlod_len = qlod_len;
-    max_seq_kv = max_seq_q = *std::max_element(seq_len_host, seq_len_host + batch_size);
   }
+  // max_seq_q / max_seq_kv are precomputed in model_input (flash dp group) and passed via
+  // KunlunForwardParams, replacing the old per-forward HOST lod 逐差分 here:
+  //   max_seq_q  = forward_shape[14] = dp_multi_token_request_max_new_tokens (max q_len / new tokens)
+  //   max_seq_kv = extend ? forward_shape[8] (max total_len, prefix+new) : forward_shape[14]
+  max_seq_q = static_cast<int64_t>(p.max_seq_q);
+  max_seq_kv = static_cast<int64_t>(p.max_seq_kv);
   // alpha = 1.0 because the xfa kernel internally applies 1/sqrt(head_dim).
   // See history note in xsglang reference: passing 1/sqrt(d) here would double-scale.
   float softmax_scale = 1.0f;

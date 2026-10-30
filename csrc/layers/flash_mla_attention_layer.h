@@ -50,6 +50,12 @@ struct FlashMlaAttentionInputs {
   const Tensor* prefix_kvlod_host_tensor;     // HOST int32 prefix cumulative lengths [batch_size+1]
   const Tensor* prefix_kvlod_dev_tensor;     // DEVICE int32 prefix cumulative lengths [batch_size+1]
   const Tensor* kv_b_proj_combined_weight;   // weight for prefix kv_b_proj
+  // Per-chunk cross-attention max_seq hints, precomputed in PrepareChunkKV (HOST, [num_chunks]).
+  // chunk q side = max q_len (new tokens) in the chunk; chunk kv side = max PREFIX length in the chunk
+  // (Kunlun cross-attn reads prefix-only KV, unlike NVIDIA's total-kv absorb). Nullptr → the layer
+  // falls back to a 逐差分 max over the chunk-local lods (defensive single-chunk path).
+  const Tensor* chunk_kv_max_q_host = nullptr;
+  const Tensor* chunk_kv_max_prefix_host = nullptr;
 #endif
 };
 

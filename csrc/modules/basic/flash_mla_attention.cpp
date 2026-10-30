@@ -216,6 +216,8 @@ Status FlashMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
         .prefix_kvlod_host_tensor = &model_input->dp_input_prefix_int32_host_tensor,
         .prefix_kvlod_dev_tensor = &model_input->dp_input_prefix_int32_tensor,
         .kv_b_proj_combined_weight = &kv_b_proj_combined_weight_,
+        .chunk_kv_max_q_host = &mla_shared.chunk_kv_max_q_host,
+        .chunk_kv_max_prefix_host = &mla_shared.chunk_kv_max_prefix_host,
 #endif
     };
     return flash_mla_attention_layer_->Forward(mla_inputs, &output_tensors[0]);

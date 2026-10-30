@@ -23,6 +23,15 @@ struct MLASharedAttentionMeta {
   Tensor chunk_kv_batch_starts_host;      // HOST, INT32, [max_batch_size + 1]
   Tensor chunk_kv_cu_extend_lens_tensor;  // DEVICE, INT32, [2 * max_batch_size]
   Tensor chunk_kv_cu_seq_lens_tensor;     // DEVICE, INT32, [2 * max_batch_size]
+#ifdef ENABLE_KUNLUN
+  // Per-chunk cross-attention max_seq hints (Kunlun two-step MLA prefill). Filled in PrepareChunkKV
+  // alongside the batch_starts: q side = max q_len (new tokens) over the chunk's requests; kv side =
+  // max PREFIX length over the chunk's requests (Kunlun cross-attn attends prefix-only KV, so this is
+  // max(total_len - q_len), NOT max total_len as NVIDIA's absorb path would use). HOST, INT32,
+  // [max_batch_size] (one entry per chunk, at most batch_size chunks).
+  Tensor chunk_kv_max_q_host;
+  Tensor chunk_kv_max_prefix_host;
+#endif
 
   // Intermediate host staging vectors that must outlive the async H2D memcpy.
   std::vector<int> chunk_kv_cu_extend_lens_list;

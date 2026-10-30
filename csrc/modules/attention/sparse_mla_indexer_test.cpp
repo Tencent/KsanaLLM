@@ -193,7 +193,8 @@ class SparseMlaIndexerTestModel : public CommonModel {
                                     mi.dp_single_token_request_max_tokens,
                                     mi.dp_total_prefix_len,
                                     mi.dp_decode_tokens,
-                                    mi.dp_max_prefix_per_req};
+                                    mi.dp_multi_token_request_max_prefix_tokens,
+                                    mi.dp_multi_token_request_max_new_tokens};
 
     const size_t total_tokens = mi.input_ids.shape[0];
     const size_t hidden_units = base_model_config_->hidden_units;
@@ -717,7 +718,8 @@ class SparseMlaIndexerHierarchicalTestModel : public CommonModel {
                                     mi.dp_single_token_request_max_tokens,
                                     mi.dp_total_prefix_len,
                                     mi.dp_decode_tokens,
-                                    mi.dp_max_prefix_per_req};
+                                    mi.dp_multi_token_request_max_prefix_tokens,
+                                    mi.dp_multi_token_request_max_new_tokens};
 
     const size_t total_tokens = mi.input_ids.shape[0];
     const size_t hidden_units = base_model_config_->hidden_units;

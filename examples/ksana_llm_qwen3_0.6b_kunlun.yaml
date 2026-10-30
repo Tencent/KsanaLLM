@@ -11,6 +11,7 @@ setting:
     embed_tokens_use_cpu: false
     enable_cuda_graph: true
     enable_full_shared_expert: false
+    enable_kunlun_mixed_forward: false
 
   batch_scheduler:
     scheduler_type: 0

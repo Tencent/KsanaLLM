@@ -516,6 +516,12 @@ struct RuntimeConfig {
   // load-time expert-weight quantization (GptMoeWeightLoader) and the INT8 forward branch
   // (KunlunMoeLayer), so the two can never disagree.
   bool enable_moe_int8 = false;
+
+  // KUNLUN forward layout: true (default) runs kMain/kNextN as ONE mixed forward (CUDA-aligned);
+  // false falls back to the kContext -> kDecode split sub-forwards with staged draft row offsets
+  // (the layout ACL keeps unconditionally). Configured via setting.global.enable_kunlun_mixed_forward.
+  // Backend-neutral bool: only ModelExecutor under ENABLE_KUNLUN consumes it; no-op elsewhere.
+  bool enable_kunlun_mixed_forward = true;
   bool separate_prefill_decode = false;
   CompressorConfig compressor_config;
 

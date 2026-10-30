@@ -4,8 +4,6 @@
 
 #include "layers/kunlun_moe_layer.h"
 
-#include <infer_ops.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -168,12 +166,13 @@ size_t KunlunMoeLayer::GetWorkspaceSize() {
   size_t expert_m_size = E_total * sizeof(int);
   size_t lod_size = (E + 1) * sizeof(int);
 
-  // INT8 (W8A8) experts only (setting.global.enable_moe_int8): quantized activations and their
-  // per-token scales. Sized for the worst case m = max_token_num_, and zero when the path is off so
-  // the workspace is unchanged for every other configuration.
-  //   sorted_int8: m*K*H int8   act_int8: m*K*I int8   act_scale1/2: m*K float each
+  // Quantized-expert activation scratch: per-token INT8 activations and their per-token float scales.
+  // Shared by BOTH quantized paths — W8A8 (enable_moe_int8_) and W4A8 (is_w4a8_quantized_) — whose
+  // scratch has the identical size and layout (sorted_int8: m*K*H int8, act_int8: m*K*I int8,
+  // act_scale1/2: m*K float each). Sized for the worst case m = max_token_num_, and zero when neither
+  // path is active so the workspace is unchanged for every bf16 configuration.
   size_t int8_size = 0;
-  if (enable_moe_int8_) {
+  if (enable_moe_int8_ || is_w4a8_quantized_) {
     int8_size = m * K * H + m * K * I + 2 * m * K * sizeof(float);
   }
 
@@ -339,9 +338,11 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   int* lod = reinterpret_cast<int*>(ws_base + offset);
   offset += lod_bytes;
 
-  // INT8 (W8A8) expert scratch — reserved by GetWorkspaceSize only when enable_moe_int8_, and only
-  // dereferenced by the int8 branch below (which is itself gated on it). The pointers
-  // are carved out unconditionally, like every other region above.
+  // Quantized-expert activation scratch — reserved by GetWorkspaceSize for the W8A8 (enable_moe_int8_)
+  // and W4A8 (is_w4a8_quantized_) paths, and dereferenced only by those two branches below. The
+  // pointers are carved out unconditionally, like every other region above; a bf16 (non-quantized)
+  // forward computes them (harmless pointer arithmetic — no reserved bytes, never dereferenced). Both
+  // quantized paths share this identical layout, so they reuse these same four regions.
   int8_t* sorted_int8 = reinterpret_cast<int8_t*>(ws_base + offset);
   offset += m * K * H;
   int8_t* act_int8 = reinterpret_cast<int8_t*>(ws_base + offset);
@@ -460,16 +461,11 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
     if constexpr (std::is_same_v<T, float>) {
       return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: W4A8 MoE not supported for fp32 dtype");
     } else {
-      // Allocate quantization buffers
-      xdnn::ctx_guard guard(ctx);
-      int8_t* sorted_hidden_int8 = guard.alloc_l3_or_gm<int8_t>(m * K * H);
-      float* act_scale_1 = guard.alloc_l3_or_gm<float>(m * K);
-      int8_t* act_int8 = guard.alloc_l3_or_gm<int8_t>(m * K * I);
-      float* act_scale_2 = guard.alloc_l3_or_gm<float>(m * K);
-
-      if (!sorted_hidden_int8 || !act_scale_1 || !act_int8 || !act_scale_2) {
-        return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: W4A8 workspace alloc failed");
-      }
+      // Quantization scratch comes from the static workspace (reserved by GetWorkspaceSize, same size
+      // and layout as the W8A8 int8 region): sorted_int8 / act_int8 / act_scale1 / act_scale2 carved
+      // above. Using the pre-allocated workspace instead of a per-forward ctx_guard L3/GM bump-alloc
+      // removes the OOM that garbled every mixed prefill+decode batch whose token count approached
+      // max_step_tokens.
 
       if (ep_size_ == 1) {
         // Single card follows klx_fused_moe: sort the bf16 tokens, then quant2d.
@@ -479,15 +475,15 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
         if (ret != 0) {
           return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: W4A8 FfnPreSorted failed (ret={})", ret));
         }
-        ret = XpuPerTokenQuantInt8<T>(ctx, sorted_hidden, sorted_hidden_int8, act_scale_1, m * K, H);
+        ret = XpuPerTokenQuantInt8<T>(ctx, sorted_hidden, sorted_int8, act_scale1, m * K, H);
         if (ret != 0) {
           return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: W4A8 quant2d failed (ret={})", ret));
         }
       } else {
         // Step 2+3a: EP fused pre-sort + INT8 quantization
-        ret = XpuMoeEpPreSortedQuant2d<T, int>(ctx, hidden_states, topk_indices, block_stat, sorted_hidden_int8,
-                                               moe_index, expert_m, lod, act_scale_1, m, H, E_total, K, ncluster,
-                                               ep_size_, ep_rank_);
+        ret = XpuMoeEpPreSortedQuant2d<T, int>(ctx, hidden_states, topk_indices, block_stat, sorted_int8, moe_index,
+                                               expert_m, lod, act_scale1, m, H, E_total, K, ncluster, ep_size_,
+                                               ep_rank_);
         if (ret != 0) {
           return Status(RET_RUNTIME_FAILED,
                         fmt::format("KunlunMoeLayer: W4A8 EpPreSortedQuant2d failed (ret={})", ret));
@@ -501,27 +497,20 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
       const int64_t fc_topk = (ep_size_ > 1) ? 1 : K;
 
       // Step 3b: Expert FC1 (gate_up projection) via wrapper
-      ret = XpuMoeW4A8FcFusion<T, int>(ctx, sorted_hidden_int8, w1_ptr, fc1_out, act_scale_1, w1_scale, fc_tokens,
+      ret = XpuMoeW4A8FcFusion<T, int>(ctx, sorted_int8, w1_ptr, fc1_out, act_scale1, w1_scale, fc_tokens,
                                        fc_topk, m * K, 2 * I, H, E, moe_index, lod);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: W4A8 FC1 failed (ret={})", ret));
 
-      // Step 4+5a: SwiGLU + INT8 quant.
-      // The linked infer_ops entry supports xsglang's limit_mode=1:
-      // silu(min(gate, limit)) * clamp(up, -limit, limit), no product clamp.
-      if (params_.swiglu_limit > 0.f && std::is_same_v<T, bfloat16>) {
-        ret = infer_ops::silu_and_mul_quant_unt<::bfloat16>(
-            ctx, reinterpret_cast<const ::bfloat16*>(fc1_out), act_int8, act_scale_2, m * K, 2 * I,
-            /*scale_m=*/1, /*scale_n=*/I, /*turn=*/true, m * K, /*num_groups=*/1, lod + E,
-            /*force_sdnn=*/true, params_.swiglu_limit, /*limit_mode=*/1, /*alpha=*/1.f, /*beta=*/0.f);
-      } else {
-        ret = XpuSiluAndMulQuantUnt<T>(ctx, fc1_out, act_int8, act_scale_2, m * K, 2 * I, m * K, lod + E,
-                                       params_.swiglu_limit > 0.f ? params_.swiglu_limit : 0.f);
-      }
+      // Step 4+5a: SwiGLU + INT8 quant via the wrapper. The wrapper forwards limit to
+      // infer_ops::silu_and_mul_quant_unt with limit_mode=1 when limit > 0 (xsglang's swiglu_limit
+      // semantics: silu(min(gate, limit)) * clamp(up, -limit, limit), no product clamp)
+      ret = XpuSiluAndMulQuantUnt<T>(ctx, fc1_out, act_int8, act_scale2, m * K, 2 * I, m * K, lod + E,
+                                     params_.swiglu_limit > 0.f ? params_.swiglu_limit : 0.f);
       if (ret != 0)
         return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: W4A8 SiluAndMulQuantUnt failed (ret={})", ret));
 
       // Step 5b: Expert FC2 (down projection) via wrapper
-      ret = XpuMoeW4A8FcFusion<T, int>(ctx, act_int8, w2_ptr, fc2_out, act_scale_2, w2_scale, fc_tokens, fc_topk, m * K,
+      ret = XpuMoeW4A8FcFusion<T, int>(ctx, act_int8, w2_ptr, fc2_out, act_scale2, w2_scale, fc_tokens, fc_topk, m * K,
                                        H, I, E, moe_index, lod);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: W4A8 FC2 failed (ret={})", ret));
 

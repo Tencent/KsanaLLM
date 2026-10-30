@@ -370,6 +370,8 @@ struct PagedAttnTrait<bfloat16> {
   using TEW = float;
 };
 
+// KUNLUN kernel标准输入：构造包含host和device tensor的xdnn::VectorParam。
+// xfa::paged_attention较为特殊：对齐vllm算子输入，所以可以只接受device tensor，kernel内不会H2D拷贝。
 template <typename T, typename TID>
 int XpuPagedAttention(xdnn::Context* ctx, T* output, const T* query, const T* k_cache, const T* v_cache,
                       int64_t num_kv_heads, float scale, const TID* block_table, const TID* context_len,

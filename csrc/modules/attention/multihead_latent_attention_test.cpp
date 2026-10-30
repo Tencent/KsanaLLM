@@ -206,13 +206,13 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
     auto& mi = forwarding_context_->GetModelInput();
     mi->ParseFromRequests(forward_reqs);
 
-    // create forward shape tensor (CUDA 13D + Kunlun tail slots [13]=dp_max_prefix_per_req,
-    // [14]=max_context_len). Must mirror ForwardingContext::UpdateBeforeForward exactly: the
-    // Kunlun PagedMlaAttentionLayer reads shape[14] as max_context_len (see
-    // layers/kunlun/paged_mla_attention_layer.cpp). Omitting shape[14] leaves the layer reading
-    // one-past-the-end of this vector (UB): the garbage value is random per process, and when it
-    // reads < the real context length the xfa decode kernel returns ret=3, producing an unwritten
-    // output buffer and a flaky numeric-mismatch failure.
+    // create forward shape tensor (CUDA 13D + Kunlun tail slots [13]=dp_multi_token_request_max_prefix_tokens,
+    // [14]=dp_multi_token_request_max_new_tokens). Must mirror ForwardingContext::UpdateBeforeForward
+    // exactly: the Kunlun PagedMlaAttentionLayer reads shape[10] (dp_single_token_request_max_tokens) as
+    // the decode-batch max_context_len (see layers/kunlun/paged_mla_attention_layer.cpp). Omitting a slot
+    // the layer reads is UB: a garbage value random per process, and when it reads < the real context
+    // length the xfa decode kernel returns ret=3, producing an unwritten output buffer and a flaky
+    // numeric-mismatch failure.
     forwarding_context_->GetAttentionForwardContext().forward_shape.shape = {
         mi->multi_token_request_num,
         mi->multi_token_request_max_tokens,
@@ -224,11 +224,11 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
         mi->dp_multi_token_request_num,
         mi->dp_multi_token_request_max_tokens,
         mi->dp_single_token_request_num,
-        mi->dp_single_token_request_max_tokens,
+        mi->dp_single_token_request_max_tokens,  // index 10 (decode max_context_len for PagedMlaAttentionLayer)
         mi->dp_total_prefix_len,
         mi->dp_decode_tokens,
-        mi->dp_max_prefix_per_req,                    // index 13
-        static_cast<size_t>(mi->max_context_len)};    // index 14 (consumed by PagedMlaAttentionLayer)
+        mi->dp_multi_token_request_max_prefix_tokens,  // index 13
+        mi->dp_multi_token_request_max_new_tokens};    // index 14
 
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_->buffers_->hidden_buffer_0);
     CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context_->buffers_->shared_buffer);

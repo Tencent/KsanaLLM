@@ -93,25 +93,29 @@ Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_ou
   }
 
 #ifdef ENABLE_KUNLUN
-  // EAGLE3 draft_step=0: if any request in this draft batch has q_seq_len>1 (i.e. the previous
-  // verify step accepted draft tokens), force the WHOLE batch to flash. Whole-batch (rather than
-  // only the q>1 requests) avoids a flash+paged mixed batch: is_multi_token_forward is a batch-level
-  // switch, and a mixed batch would drive both the flash and paged draft-MHA paths, whose mixed mode
-  // is unvalidated. q==1 requests then run flash-extend (a correct degenerate case). Only kNextN; a
-  // batch that is all-q==1 (nothing accepted this step) stays paged (correct and cheaper). This is a
-  // no-op on non-KUNLUN backends because their paged attention already supports q_seq_len>1.
-  // ORDERING INVARIANT: this must run before ParseFromRequests -> BuildAttentionMetas (inside
-  // Forward): multi_token_request_num is counted via GetType(), which consumes force_flash_attention.
-  // A regression here is caught by the KLLM_CHECK in PrepareATBDraftKVCache (model_input.cpp).
+  // EAGLE3/DSpark draft (kNextN): keep the draft batch EITHER uniformly flash OR uniformly clean
+  // q==1 paged — never a flash+paged mix (昆仑 paged 单桶、draft-MHA 混排未验证)。Force the whole
+  // batch to flash unless every request is already a clean paged decode (GetType()==kPage AND q==1):
+  //  - any q>1 request (draft_step=0 accepted a variable number of draft tokens) would need multi-bucket
+  //    paged, which Kunlun paged cannot do; flash-extend absorbs the variable q via qlod.
+  //  - any kFlash-by-type request (e.g. a fresh 1-token prefill with kv_cached==0) would otherwise mix
+  //    with kPage decode once prefill+decode share one single forward — forcing flash keeps it uniform.
+  // q==1 requests then run flash-extend (a correct degenerate case). A batch that is all clean q==1
+  // paged stays paged (correct and cheaper). Only kNextN; no-op on non-KUNLUN backends because their
+  // paged attention already supports q_seq_len>1 and the single/mixed forward needs no force.
+  // ORDERING INVARIANT: this must run before ParseFromRequests -> BuildAttentionMetas (inside Forward):
+  // multi_token_request_num is counted via GetType(), which consumes force_flash_attention. GetType() is
+  // read here BEFORE force_flash is set, so it reflects the natural classification. A regression here is
+  // caught by the KLLM_CHECK in PrepareATBDraftKVCache (model_input.cpp).
   if (run_mode == RunMode::kNextN) {
-    bool any_multi = false;
+    bool need_force_flash = false;
     for (const auto& req : model_input->reqs) {
-      if (req.GetInputIdsLength() > 1) {
-        any_multi = true;
+      if (req.GetInputIdsLength() > 1 || req.GetType() == ForwardRequestType::kFlash) {
+        need_force_flash = true;
         break;
       }
     }
-    if (any_multi) {
+    if (need_force_flash) {
       for (auto& req : model_input->reqs) {
         req.force_flash_attention = true;
       }

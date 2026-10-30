@@ -100,12 +100,59 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
   result_status =
       model_instance_->Forward(model_weight_, InferStage::kDecode, model_input->reqs, hidden_unit,
                                model_input->run_mode, slot, prev_ring_dev, gpu_input_already_prepared);
+#elif defined(ENABLE_KUNLUN)
+  if (kunlun_mixed_forward_) {
+    // KUNLUN single mixed forward for BOTH kMain and kNextN (CUDA-aligned). reqs are already ordered
+    // [prefill | decode] by ReorderInferRequests; attention routes per request by GetType(), so the
+    // prefill (flash) and decode (paged) segments run in one pass instead of two sub-forwards.
+    // The EAGLE3 draft's aux capture (kMain) and consume (kNextN) now share ONE row layout, so
+    // Eagle3DraftRuntime::row_offset_ stays 0 (the former kContext/kDecode SetDraftRowOffset staging is
+    // no longer invoked — see model_builder.cpp's kNextN force_flash, which keeps each draft batch
+    // uniformly flash or uniformly paged). ModelInstance::Forward ignores the stage arg; kDecode is
+    // passed only to mirror the CUDA call.
+    result_status =
+        model_instance_->Forward(model_weight_, InferStage::kDecode, model_input->reqs, hidden_unit,
+                                 model_input->run_mode, slot, prev_ring_dev, gpu_input_already_prepared);
+  } else {
+    // Runtime fallback (setting.global.enable_kunlun_mixed_forward=false): split sub-forwards,
+    // same layout ACL keeps unconditionally.
+    result_status = ForwardSplitByStage(model_input, hidden_unit, slot, prev_ring_dev, gpu_input_already_prepared);
+  }
 #else
-  // KUNLUN splits each main/draft step into a kContext then a kDecode sub-forward. The draft's aux/chain
-  // storage is row-0-anchored per sub-forward, so without staging, kDecode would overwrite kContext at row 0.
-  // Feed the draft the running row base of the preceding stage: 0 for kContext (always first), the kContext
-  // row count for kDecode. Row count of a stage = sum of forwarded token lengths over its requests. Non-EAGLE3
-  // models no-op SetDraftRowOffset, so this is inert for them.
+  // ACL (Ascend) keeps the kContext -> kDecode split sub-forwards.
+  result_status = ForwardSplitByStage(model_input, hidden_unit, slot, prev_ring_dev, gpu_input_already_prepared);
+#endif
+  if (need_profile && current_sub != nullptr) {
+    // Spec §5.1: forward_time_ns is always device-synced, independent of sync_ops.
+#ifdef ENABLE_CUDA
+    DeviceSynchronize();
+#endif
+    current_sub->forward_time_ns = ModelPerfNowNs() - forward_begin_ns;
+    model_instance_->SetForwardProfileMetrics(nullptr, nullptr);
+  }
+  if (need_tensor_save) {
+    ModelPerfTensorSaveContext disabled_context;
+    model_instance_->SetModelPerfTensorSaveContext(disabled_context);
+  }
+  // 透传本步 (req_id, last_offset) 设备指针, 供 HandlePostprocess 内 WriteRing 写入 ring slot.
+  // build-ahead 关闭或尚未 fill 时 GetCurBatchPairs 返回 nullptr/0, WriteRing 不会被调用.
+  model_instance_->GetCurBatchPairs(slot, &model_output->cur_pairs_dev, &model_output->B_cur);
+  if (FastPathController::GetInstance().IsEnabledAtStartup()) {
+    model_output->frozen_forward_reqs = std::move(model_input->reqs);
+  }
+  return result_status;
+}
+
+#if !defined(ENABLE_CUDA)
+// Split kContext -> kDecode sub-forwards. The draft's aux/chain storage is row-0-anchored per
+// sub-forward, so without staging, kDecode would overwrite kContext at row 0. Feed the draft the
+// running row base of the preceding stage: 0 for kContext (always first), the kContext row count
+// for kDecode. Row count of a stage = sum of forwarded token lengths over its requests.
+// Non-EAGLE3 models no-op SetDraftRowOffset, so this is inert for them.
+Status ModelExecutor::ForwardSplitByStage(std::shared_ptr<NewModelInput> model_input,
+                                          HiddenUnitDeviceBuffer* hidden_unit, size_t slot,
+                                          const int64_t* prev_ring_dev, bool gpu_input_already_prepared) {
+  Status result_status = Status();
   size_t draft_row_offset = 0;
   for (const auto& stage : {InferStage::kContext, InferStage::kDecode}) {
     std::vector<ForwardRequest> stage_reqs;
@@ -129,26 +176,8 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
       draft_row_offset += req.GetInputIdsLength();
     }
   }
-#endif
-  if (need_profile && current_sub != nullptr) {
-    // Spec §5.1: forward_time_ns is always device-synced, independent of sync_ops.
-#ifdef ENABLE_CUDA
-    DeviceSynchronize();
-#endif
-    current_sub->forward_time_ns = ModelPerfNowNs() - forward_begin_ns;
-    model_instance_->SetForwardProfileMetrics(nullptr, nullptr);
-  }
-  if (need_tensor_save) {
-    ModelPerfTensorSaveContext disabled_context;
-    model_instance_->SetModelPerfTensorSaveContext(disabled_context);
-  }
-  // 透传本步 (req_id, last_offset) 设备指针, 供 HandlePostprocess 内 WriteRing 写入 ring slot.
-  // build-ahead 关闭或尚未 fill 时 GetCurBatchPairs 返回 nullptr/0, WriteRing 不会被调用.
-  model_instance_->GetCurBatchPairs(slot, &model_output->cur_pairs_dev, &model_output->B_cur);
-  if (FastPathController::GetInstance().IsEnabledAtStartup()) {
-    model_output->frozen_forward_reqs = std::move(model_input->reqs);
-  }
   return result_status;
 }
+#endif
 
 }  // namespace ksana_llm

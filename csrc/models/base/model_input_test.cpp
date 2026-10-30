@@ -1137,7 +1137,7 @@ class MockBlockAllocatorManagerForATB : public BlockAllocatorManagerInterface {
 // num_attention_heads, kv_lora_rank, ...) visible in the test itself instead of depending on a real
 // absolute model dir (e.g. /data1/klx/Kimi-K2.6-klx-w4a8-gptq) or an 8-device environment.
 // See environment_test.cpp's ConnectorConfigInitialization for the same temp-yaml pattern.
-class ATBKVCacheTest : public testing::Test {
+class ATBKVCacheTestBase : public testing::Test {
  protected:
   void SetUp() override {
     int rank = 0;
@@ -1180,7 +1180,15 @@ class ATBKVCacheTest : public testing::Test {
       yaml << "    pipeline_para_size: 1\n";
       yaml << "    attn_data_para_size: 1\n";
       yaml << "    expert_para_size: 1\n";
-      yaml << "    enable_cuda_graph: true\n";
+      if (enable_graph_mode_) {
+        // graph 相关用例：保持 XPU graph 开启。enable_cuda_graph 与 enable_kunlun_mixed_forward
+        // 在 ParseRuntimeConfig 中互斥（KLLM_CHECK_WITH_INFO fail-fast），须显式关闭后者。
+        yaml << "    enable_cuda_graph: true\n";
+        yaml << "    enable_kunlun_mixed_forward: false\n";
+      } else {
+        // 其它用例：关闭 XPU graph，走常规路径（断言均为模式无关或已覆盖非 graph 分支）。
+        yaml << "    enable_cuda_graph: false\n";
+      }
       yaml << "  batch_scheduler:\n";
       yaml << "    max_step_tokens: 4096\n";
       yaml << "    max_batch_size: 32\n";
@@ -1267,9 +1275,20 @@ class ATBKVCacheTest : public testing::Test {
   }
 
  protected:
+  // graph 相关用例在派生类构造函数中置 true（先于 SetUp 执行），SetUp 生成 yaml 时据此开启 XPU graph。
+  bool enable_graph_mode_ = false;
   std::unique_ptr<ModelInput> model_input;
   std::string temp_yaml_path_;
   std::string temp_model_dir_;
+};
+
+// 非 graph 路径用例：enable_cuda_graph=false（基类默认）。
+class ATBKVCacheTest : public ATBKVCacheTestBase {};
+
+// graph 相关用例：XPU graph 开启，同时显式关闭 enable_kunlun_mixed_forward 以通过互斥校验。
+class ATBKVCacheGraphTest : public ATBKVCacheTestBase {
+ public:
+  ATBKVCacheGraphTest() { enable_graph_mode_ = true; }
 };
 
 // Test PrepareATBKVCache for MHA model (use_mla = false) in single-token (decode) mode
@@ -1312,9 +1331,9 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHADecodeTest) {
 
   model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
 
-  // Verify seq_len_host
+  // Verify context_len_host
   for (int i = 0; i < batch_size; ++i) {
-    EXPECT_EQ(model_input->seq_len_host.GetPtr<int32_t>()[i], seq_lens[i]);
+    EXPECT_EQ(model_input->context_len_host.GetPtr<int32_t>()[i], seq_lens[i]);
   }
 
   // Verify atb_attention_attr
@@ -1663,7 +1682,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheBlocksBaseShapeTest) {
 
 // Graph capture/replay holds device pointers, not table contents. Unchanged blk_ids
 // must skip rebuilding layers_block_table_host even when xpu_graph_mode_ is on.
-TEST_F(ATBKVCacheTest, PrepareATBKVCacheGraphSkipUnchangedBlockTable) {
+TEST_F(ATBKVCacheGraphTest, PrepareATBKVCacheGraphSkipUnchangedBlockTable) {
   ASSERT_TRUE(model_input->xpu_graph_mode_);
 
   const int layer_num = model_input->layer_num_on_node_;
@@ -1712,7 +1731,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheGraphSkipUnchangedBlockTable) {
   EXPECT_NE(model_input->layers_block_table_host[0], 0x7fffffff);
 }
 
-TEST_F(ATBKVCacheTest, PrepareATBKVCacheInPageSlotDeviceIncSkipsHostRebuild) {
+TEST_F(ATBKVCacheGraphTest, PrepareATBKVCacheInPageSlotDeviceIncSkipsHostRebuild) {
   ASSERT_TRUE(model_input->xpu_graph_mode_);
 
   const int layer_num = model_input->layer_num_on_node_;
@@ -1761,8 +1780,8 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheInPageSlotDeviceIncSkipsHostRebuild) {
   const SlotT poison = static_cast<SlotT>(0x7fffffff);
   model_input->layers_slot_mapping_host.assign(model_input->layers_slot_mapping_host.size(), poison);
   model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
-  EXPECT_EQ(model_input->seq_len_host.GetPtr<int32_t>()[0], 6);
-  EXPECT_EQ(model_input->seq_len_host.GetPtr<int32_t>()[1], 11);
+  EXPECT_EQ(model_input->context_len_host.GetPtr<int32_t>()[0], 6);
+  EXPECT_EQ(model_input->context_len_host.GetPtr<int32_t>()[1], 11);
   EXPECT_EQ(model_input->layers_slot_mapping_host, std::vector<SlotT>(first_slots.size(), poison))
       << "in-page seq_len+1 must skip rebuilding layers_slot_mapping_host";
 #  ifdef ENABLE_KUNLUN
@@ -1787,7 +1806,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheInPageSlotDeviceIncSkipsHostRebuild) {
 #  endif
 }
 
-TEST_F(ATBKVCacheTest, PrepareATBKVCachePageBoundaryRebuildsSlots) {
+TEST_F(ATBKVCacheGraphTest, PrepareATBKVCachePageBoundaryRebuildsSlots) {
   ASSERT_TRUE(model_input->xpu_graph_mode_);
   const int layer_num = model_input->layer_num_on_node_;
   const int block_token_num = model_input->runtime_config_.attn_backend_config.block_token_num;
@@ -1819,7 +1838,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCachePageBoundaryRebuildsSlots) {
   tokens->push_back(0);
   model_input->layers_slot_mapping_host.assign(model_input->layers_slot_mapping_host.size(), poison);
   model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
-  EXPECT_EQ(model_input->seq_len_host.GetPtr<int32_t>()[0], block_token_num + 1);
+  EXPECT_EQ(model_input->context_len_host.GetPtr<int32_t>()[0], block_token_num + 1);
   EXPECT_NE(model_input->layers_slot_mapping_host, std::vector<SlotT>(first_slots.size(), poison))
       << "page-boundary decode must rebuild layers_slot_mapping_host instead of in-place +1";
 }
@@ -1879,9 +1898,9 @@ TEST_F(ATBKVCacheTest, PrepareATBDraftKVCacheDecodeTest) {
   EXPECT_EQ(model_input->draft_v_cache_blocks_base.GetPtr<void>(),
             static_cast<void*>(fake_base + draft_block_size / 2));
 
-  // seq_len_host mirrors the token counts.
+  // context_len_host mirrors the token counts.
   for (int i = 0; i < batch_size; ++i) {
-    EXPECT_EQ(model_input->seq_len_host.GetPtr<int32_t>()[i], seq_lens[i]);
+    EXPECT_EQ(model_input->context_len_host.GetPtr<int32_t>()[i], seq_lens[i]);
   }
 
   // atb_attention_attr: [0] = slot_mapping_dim_1 (= batch_size in decode), [1] = max_num_blocks_per_query.
@@ -1912,11 +1931,9 @@ TEST_F(ATBKVCacheTest, PrepareATBDraftKVCacheDecodeTest) {
     }
   }
 
-  // seq_len broadcast tensors resized to the batch.
+  // seq_len broadcast tensor resized to the batch.
   ASSERT_EQ(model_input->context_len_device.shape.size(), 1u);
   EXPECT_EQ(model_input->context_len_device.shape[0], static_cast<size_t>(batch_size));
-  ASSERT_EQ(model_input->graph_seq_len_buf.shape.size(), 1u);
-  EXPECT_EQ(model_input->graph_seq_len_buf.shape[0], static_cast<size_t>(batch_size));
 
   // Device mirrors match the host staging (validates the H2D copies).
   std::vector<int32_t> dev_slots(slot_mapping_dim_1);

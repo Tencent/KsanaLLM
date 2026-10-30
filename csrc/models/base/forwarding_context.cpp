@@ -506,15 +506,19 @@ void ForwardingContext::UpdateBeforeForward(std::vector<ForwardRequest>& forward
   //     PagedAttentionLayer (standard MHA decode): shape[9] = dp_single_token_request_num
   //     FlashMlaAttentionLayer (MLA flash):
   //       shape[7]  = dp_multi_token_request_num      (batch_size, = len(qlod)-1)
-  //       shape[8]  = dp_multi_token_request_max_tokens (max_tokens, xfa tile hint)
+  //       shape[8]  = dp_multi_token_request_max_tokens      (max total_len = prefix+new)
   //       shape[11] = dp_total_prefix_len             (total prefix tokens)
-  //       shape[13] = dp_max_prefix_per_req           (cross-attn max_seq_kv, Kunlun-specific)
+  //       shape[13] = dp_multi_token_request_max_prefix_tokens (max prefix_len, flash dp)
+  //       shape[14] = dp_multi_token_request_max_new_tokens    (max q_len/new, flash dp;
+  //                   flash & flash_mla self-attn max_seq_q/kv)
+  //     FlashAttentionLayer (MHA flash): max_seq_q = shape[14]; max_seq_kv = extend ? shape[8] : shape[14]
   //     flash_mla_attention.cpp: shape[11] = dp_total_prefix_len
-  //     PagedMlaAttentionLayer: shape[14] = max_context_len (max seq_len across batch,
-  //       pre-computed in ModelInput::PrepareATBKVCache so the layer avoids a per-forward host loop).
-  attn_ctx.forward_shape.shape.push_back(model_input->dp_max_prefix_per_req);
-  // max_context_len is pre-computed in PrepareATBKVCache; stash it at shape[14] for the layer.
-  attn_ctx.forward_shape.shape.push_back(static_cast<size_t>(model_input->max_context_len));
+  //     PagedMlaAttentionLayer: max_context_len = shape[10] = dp_single_token_request_max_tokens
+  //       (decode-batch max total_len; replaces the old整批 shape[14]=max_context_len).
+  // These two Kunlun-tail slots form, with shape[8], the total_len=prefix_len+q_len triplet.
+  // 按 build-ahead 双槽机制写入本槽位的 forward_shape（attn_ctx 而非旧成员 attn_ctx_）。
+  attn_ctx.forward_shape.shape.push_back(model_input->dp_multi_token_request_max_prefix_tokens);  // [13]
+  attn_ctx.forward_shape.shape.push_back(model_input->dp_multi_token_request_max_new_tokens);     // [14]
 #endif
   // Pass the `use_cache` flag to `flag_tensor_`.
   attn_ctx.flag_tensor.template GetPtr<bool>()[0] = model_input->use_cache;

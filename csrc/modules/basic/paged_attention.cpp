@@ -163,7 +163,7 @@ Status PagedAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
     inputs.layers_block_table = &model_input->layers_block_table;
     inputs.k_cache_blocks_base = &model_input->k_cache_blocks_base;
     inputs.v_cache_blocks_base = &model_input->v_cache_blocks_base;
-    inputs.seq_len_host = &model_input->seq_len_host;
+    inputs.context_len_host = &model_input->context_len_host;
     inputs.forward_shape = &forward_context.forward_shape;
     inputs.atb_attention_attr = &model_input->atb_attention_attr;
     // inference on NPU with ATB
@@ -193,8 +193,7 @@ Status PagedAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
         use_draft_kv_pool_ ? &model_input->draft_k_cache_blocks_base : &model_input->k_cache_blocks_base;
     inputs.v_cache_blocks_base =
         use_draft_kv_pool_ ? &model_input->draft_v_cache_blocks_base : &model_input->v_cache_blocks_base;
-    // Decode seq_len is already in graph_seq_len_buf; pass the device buffer (no per-layer H2D).
-    inputs.seq_len_host = &model_input->graph_seq_len_buf;
+    inputs.context_len_device = &model_input->context_len_device;
     inputs.forward_shape = &forward_context.forward_shape;
     inputs.atb_attention_attr = &model_input->atb_attention_attr;
     inputs.query_layernorm_weight = &query_layernorm_weight;

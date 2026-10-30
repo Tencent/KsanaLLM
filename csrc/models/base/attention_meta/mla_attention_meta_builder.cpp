@@ -4,6 +4,8 @@
 
 #include "models/base/attention_meta/mla_attention_meta_builder.h"
 
+#include <algorithm>
+
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
 #endif
@@ -54,11 +56,23 @@ void PrepareChunkKV(MLASharedAttentionMeta& mla_shared, const FlashAttentionMeta
   int* batch_starts_ptr = mla_shared.chunk_kv_batch_starts_host.GetPtr<int>();
   mla_shared.chunk_kv_cu_extend_lens_list.clear();
   mla_shared.chunk_kv_cu_seq_lens_list.clear();
+#ifdef ENABLE_KUNLUN
+  // Per-chunk cross-attention max_seq hints (Kunlun two-step prefill). q side = max q_len (new) over
+  // the chunk; kv side = max PREFIX length (= max(total_len - q_len)) over the chunk — Kunlun cross-attn
+  // reads prefix-only KV. Filled per chunk below; consumed by FlashMlaAttentionLayer::ForwardMlaChunk.
+  int* chunk_max_q_ptr = mla_shared.chunk_kv_max_q_host.GetPtr<int>();
+  int* chunk_max_prefix_ptr = mla_shared.chunk_kv_max_prefix_host.GetPtr<int>();
+#endif
 
   // Greedily pack consecutive requests into the same chunk while the summed
   // sequence length fits within max_chunked_kv_tokens; start a new chunk
   // when it would overflow.
   for (int i = 0; i < batch_size;) {
+#ifdef ENABLE_KUNLUN
+    const size_t chunk_idx = num_chunks;  // chunk being opened (batch_starts_ptr written next line)
+    int cur_max_q = 0;
+    int cur_max_prefix = 0;
+#endif
     batch_starts_ptr[num_chunks++] = i;
 
     int cur_extend_len_sum = 0;
@@ -67,13 +81,23 @@ void PrepareChunkKV(MLASharedAttentionMeta& mla_shared, const FlashAttentionMeta
     mla_shared.chunk_kv_cu_seq_lens_list.push_back(0);
 
     do {
-      cur_extend_len_sum += reqs[i]->GetInputIdsLength();
-      cur_seq_len_sum += static_cast<int>(reqs[i]->forwarding_tokens->size());
+      const int req_q_len = static_cast<int>(reqs[i]->GetInputIdsLength());             // new tokens
+      const int req_total_len = static_cast<int>(reqs[i]->forwarding_tokens->size());  // prefix + new
+      cur_extend_len_sum += req_q_len;
+      cur_seq_len_sum += req_total_len;
       mla_shared.chunk_kv_cu_extend_lens_list.push_back(cur_extend_len_sum);
       mla_shared.chunk_kv_cu_seq_lens_list.push_back(cur_seq_len_sum);
+#ifdef ENABLE_KUNLUN
+      cur_max_q = std::max(cur_max_q, req_q_len);
+      cur_max_prefix = std::max(cur_max_prefix, req_total_len - req_q_len);  // prefix_len = total - q
+#endif
       ++i;
     } while (i < batch_size &&
              cur_seq_len_sum + static_cast<int>(reqs[i]->forwarding_tokens->size()) <= max_chunked_kv_tokens);
+#ifdef ENABLE_KUNLUN
+    chunk_max_q_ptr[chunk_idx] = cur_max_q;
+    chunk_max_prefix_ptr[chunk_idx] = cur_max_prefix;
+#endif
   }
   // Sentinel: lets consumers compute the last chunk's size from consecutive differences.
   batch_starts_ptr[num_chunks++] = batch_size;

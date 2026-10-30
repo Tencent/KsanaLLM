@@ -37,7 +37,7 @@ Status FlashAttentionLayer::Forward(const AclForwardParams& p, Tensor* output, c
       ->SetExecuteStream(this->context_->GetComputeStreams()[this->rank_].Get());
   void* k_cache = p.k_cache_blocks_base->GetPtr<void>();
   void* v_cache = p.v_cache_blocks_base->GetPtr<void>();
-  int32_t* seq_len_host_ptr = p.seq_len_host->GetPtr<int32_t>();
+  int32_t* context_len_host_ptr = p.context_len_host->GetPtr<int32_t>();
   uint64_t* atb_attention_attr_ptr = p.atb_attention_attr->GetPtr<uint64_t>();
   uint64_t slot_mapping_dim_1 = atb_attention_attr_ptr[0];
   int32_t total_block_num = static_cast<int32_t>(p.k_cache_blocks_base->shape[0]);
@@ -49,7 +49,7 @@ Status FlashAttentionLayer::Forward(const AclForwardParams& p, Tensor* output, c
       /*block_tables*/ nullptr,
       /*max_num_blocks_per_query*/ 0, static_cast<uint32_t>(p.batch_size), static_cast<uint32_t>(total_token_num),
       static_cast<uint32_t>(total_block_num), this->block_token_num_, static_cast<uint32_t>(this->layer_index_),
-      seq_len_host_ptr,
+      context_len_host_ptr,
       /*is_multi_token_forward*/ true, reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
   return Status();
 }

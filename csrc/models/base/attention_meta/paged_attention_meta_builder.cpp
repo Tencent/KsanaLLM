@@ -153,7 +153,18 @@ void StandardPagedAttentionMetaBuilder::PrepareDecodeRotary(PagedAttentionMeta& 
 #else
   Stream& rotary_h2d_stream = config_.context->device->GetH2DStream();
 #endif
-  bool inc_pos = total_input_len > 0 && standard_shared.decode_rotary_pos_cache.size() == total_input_len;
+  // The in-place device +1 (XpuAddOneI64 below) rewrites meta.rotary_embedding_pos *on device* and
+  // therefore is only valid when that view sits at a STABLE device location across steps — i.e. graph
+  // mode's graph_rotary_pos_buf (always offset 0, see above). In non-graph (prefill-containing / 混部)
+  // batches the view is bump-allocated from the shared rotary pool at offset = flash prefill token count
+  // (see the `else` branch above), which VARIES every step. That device slot does NOT hold this decode
+  // request's previous position (it may never have been written at all, e.g. the first batch whose
+  // prefill reaches that offset), so +1'ing it yields a stale/garbage position. A garbage position then
+  // indexes cos_sin far out of range in the fused split_norm_rope kernel → 显存越界 (surfaces as an XPU
+  // `axi rresp` fault attributed to split_norm_rope). Only take the AddOne shortcut under graph mode;
+  // every other path falls through to the full H2D of the freshly-computed positions.
+  bool inc_pos = config_.xpu_graph_mode && total_input_len > 0 &&
+                 standard_shared.decode_rotary_pos_cache.size() == total_input_len;
   if (inc_pos) {
     for (size_t i = 0; i < total_input_len; ++i) {
       if (rotary_pos_host[i] != standard_shared.decode_rotary_pos_cache[i] + 1) {

@@ -359,8 +359,9 @@ class ScheduleConfigParserTest : public ::testing::Test {
 
   // yaml for Kunlun Fast BFP16 / XPU-graph env injection (ParseKunlunFastBfp16Fc,
   // InjectXpuGraphRuntimeEnv). use_fast_bfp16_fc == nullptr omits the key.
+  // kunlun_mixed_forward: -1 omits the key (parser default true), 0/1 writes it explicitly.
   std::string CreateTempYamlConfigWithKunlunPerf(bool enable_cuda_graph, const char *use_fast_bfp16_fc = nullptr,
-                                                 bool enable_prefix_caching = false) {
+                                                 bool enable_prefix_caching = false, int kunlun_mixed_forward = -1) {
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
     std::filesystem::path temp_file_path = temp_dir / filename;
@@ -385,6 +386,9 @@ class ScheduleConfigParserTest : public ::testing::Test {
     file << "    enable_cuda_graph: " << (enable_cuda_graph ? "true" : "false") << "\n";
     if (use_fast_bfp16_fc != nullptr) {
       file << "    use_fast_bfp16_fc: " << use_fast_bfp16_fc << "\n";
+    }
+    if (kunlun_mixed_forward >= 0) {
+      file << "    enable_kunlun_mixed_forward: " << (kunlun_mixed_forward ? "true" : "false") << "\n";
     }
     file << "  batch_scheduler:\n";
     file << "    max_waiting_queue_len: 100\n";
@@ -3408,7 +3412,9 @@ TEST_F(ScheduleConfigParserTest, EnableCudaGraphInjectsXmlirEnv) {
   unsetenv("DIST_MULTI_STREAM");
   unsetenv("XPU_USE_DEFAULT_CTX");
 
-  std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(/*enable_cuda_graph=*/true);
+  std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(/*enable_cuda_graph=*/true, /*use_fast_bfp16_fc=*/nullptr,
+                                                             /*enable_prefix_caching=*/false,
+                                                             /*kunlun_mixed_forward=*/false);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -3437,7 +3443,9 @@ TEST_F(ScheduleConfigParserTest, EnableCudaGraphRespectsPresetXmlirEnv) {
   EnvGuard g_ctx("XPU_USE_DEFAULT_CTX");
   setenv("XMLIR_FORCE_USE_XPU_GRAPH", "0", 1);
 
-  std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(/*enable_cuda_graph=*/true);
+  std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(/*enable_cuda_graph=*/true, /*use_fast_bfp16_fc=*/nullptr,
+                                                             /*enable_prefix_caching=*/false,
+                                                             /*kunlun_mixed_forward=*/false);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -3456,7 +3464,8 @@ TEST_F(ScheduleConfigParserTest, EnableCudaGraphDisabledWhenPrefixCachingOn) {
   unsetenv("XMLIR_FORCE_USE_XPU_GRAPH");
 
   std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(
-      /*enable_cuda_graph=*/true, /*use_fast_bfp16_fc=*/nullptr, /*enable_prefix_caching=*/true);
+      /*enable_cuda_graph=*/true, /*use_fast_bfp16_fc=*/nullptr, /*enable_prefix_caching=*/true,
+      /*kunlun_mixed_forward=*/false);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -3492,6 +3501,66 @@ TEST_F(ScheduleConfigParserTest, EnableCudaGraphFalseSkipsXmlirInject) {
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
   EXPECT_FALSE(runtime_config.enable_cuda_graph);
   EXPECT_EQ(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), nullptr);
+}
+
+// cuda graph 与 enable_kunlun_mixed_forward 互斥：ParseRuntimeConfig 内 KLLM_CHECK_WITH_INFO
+// 经 CheckAssert → ThrowRuntimeError 抛 std::runtime_error（fail-fast，且先于 XMLIR 环境注入）。
+TEST_F(ScheduleConfigParserTest, CudaGraphConflictsWithKunlunMixedForward) {
+  EnvGuard g_graph("XMLIR_FORCE_USE_XPU_GRAPH");
+  unsetenv("XMLIR_FORCE_USE_XPU_GRAPH");
+
+  // 1) 拦截：显式 enable_kunlun_mixed_forward=true + enable_cuda_graph=true。
+  {
+    std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(
+        /*enable_cuda_graph=*/true, /*use_fast_bfp16_fc=*/nullptr, /*enable_prefix_caching=*/false,
+        /*kunlun_mixed_forward=*/true);
+    ASSERT_FALSE(yaml_path.empty());
+    YamlReader yaml_reader;
+    ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+    auto model_config = MakeDenseModelConfig();
+    model_config->num_key_value_heads = 1;
+    model_config->max_training_seq_len = 4096;
+    EXPECT_THROW(parser_->ParseScheduleConfig(yaml_reader, *model_config), std::runtime_error)
+        << "enable_cuda_graph + enable_kunlun_mixed_forward must fail-fast";
+    EXPECT_EQ(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), nullptr)
+        << "XMLIR env must not be injected when the mutex check aborts parsing";
+  }
+
+  // 2) 拦截：未配置 enable_kunlun_mixed_forward（默认 true）时同样拦截。
+  {
+    parser_ = std::make_shared<ScheduleConfigParser>();
+    std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(
+        /*enable_cuda_graph=*/true, /*use_fast_bfp16_fc=*/nullptr, /*enable_prefix_caching=*/false,
+        /*kunlun_mixed_forward=*/-1);
+    ASSERT_FALSE(yaml_path.empty());
+    YamlReader yaml_reader;
+    ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+    auto model_config = MakeDenseModelConfig();
+    model_config->num_key_value_heads = 1;
+    model_config->max_training_seq_len = 4096;
+    EXPECT_THROW(parser_->ParseScheduleConfig(yaml_reader, *model_config), std::runtime_error)
+        << "default-on enable_kunlun_mixed_forward must also be rejected with cuda graph";
+  }
+
+  // 3) 合法组合：cuda graph 开 + mixed forward 关 → 正常解析。
+  {
+    parser_ = std::make_shared<ScheduleConfigParser>();
+    std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(
+        /*enable_cuda_graph=*/true, /*use_fast_bfp16_fc=*/nullptr, /*enable_prefix_caching=*/false,
+        /*kunlun_mixed_forward=*/false);
+    ASSERT_FALSE(yaml_path.empty());
+    YamlReader yaml_reader;
+    ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+    auto model_config = MakeDenseModelConfig();
+    model_config->num_key_value_heads = 1;
+    model_config->max_training_seq_len = 4096;
+    ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+
+    RuntimeConfig runtime_config;
+    ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+    EXPECT_TRUE(runtime_config.enable_cuda_graph);
+    EXPECT_FALSE(runtime_config.enable_kunlun_mixed_forward);
+  }
 }
 
 #else  // Non-Kunlun: SetupRuntimeEnv is a no-op, so XMLIR env vars are never injected.

@@ -168,14 +168,12 @@ namespace {
 // state that the body needs is passed in explicitly (parameter names mirror the member names so the
 // body reads identically to the original member function).
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
-Status ForwardMlaChunk(const FlashMlaAttentionInputs& inputs, int chunk_start, int chunk_end, int batch_size,
-                       int max_tokens, int total_prefix_tokens, int max_prefix_per_req, int total_q_tokens,
-                       SCALAR_T* q_ptr, SCALAR_T* latent_cache_ptr, xdnn::Context* xctx,
+Status ForwardMlaChunk(const FlashMlaAttentionInputs& inputs, int chunk_idx, int chunk_start, int chunk_end,
+                       int total_q_tokens, SCALAR_T* q_ptr, SCALAR_T* latent_cache_ptr, xdnn::Context* xctx,
                        SCALAR_T* kv_cache_layer_ptr, const std::shared_ptr<Context>& context_,
-                       const std::shared_ptr<Tensor>& workspace_buffer_, int num_heads_,
-                       uint32_t qk_nope_head_dim_, uint32_t qk_rope_head_dim_, uint32_t v_head_dim_,
-                       uint32_t kv_lora_rank_, int block_token_num_, float attn_scale_, bool enable_fast_xbfp16_attn,
-                       SCALAR_T* o_prefix);
+                       const std::shared_ptr<Tensor>& workspace_buffer_, int num_heads_, uint32_t qk_nope_head_dim_,
+                       uint32_t qk_rope_head_dim_, uint32_t v_head_dim_, uint32_t kv_lora_rank_, int block_token_num_,
+                       float attn_scale_, bool enable_fast_xbfp16_attn, SCALAR_T* o_prefix);
 }  // namespace
 
 Status FlashMlaAttentionLayer::Forward(const FlashMlaAttentionInputs& inputs, Tensor* output) {
@@ -202,6 +200,10 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
 
   const int batch_size = static_cast<int>(forward_shape.shape[7]);
   const int max_tokens = static_cast<int>(forward_shape.shape[8]);
+  // Self-attention (both no-prefix and prefix paths) runs over NEW tokens only, so its xfa max_seq_q/kv
+  // hint is the flash dp group's max q_len = forward_shape[14] (dp_multi_token_request_max_new_tokens),
+  // NOT the max total_len (shape[8]); the two differ once any flash request carries a cached prefix.
+  const int max_new_tokens = static_cast<int>(forward_shape.shape[14]);
   const int total_prefix_tokens = static_cast<int>(forward_shape.shape[11]);
   const int max_prefix_per_req = static_cast<int>(forward_shape.shape[13]);
   const int total_q_tokens = q_nope_rope_tensor.shape[0];
@@ -237,7 +239,7 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
   // o_prefix‖o_new pair lets the fast path cast both back to bf16 in ONE in-place kernel.
   const int64_t qk_head_dim = static_cast<int64_t>(qk_nope_head_dim_) + qk_rope_head_dim_;
   const int64_t merge_elems = static_cast<int64_t>(total_q_tokens) * num_heads_ * v_head_dim_;
-  T* o_prefix = v_out;      // hb1 front (new_v's slot, reused after self-attn)
+  T* o_prefix = v_out;                // hb1 front (new_v's slot, reused after self-attn)
   T* o_new = o_prefix + merge_elems;  // hb1 back
 
   const float* cos_sin_cache = reinterpret_cast<const float*>(cos_sin_cache_ptr_);
@@ -262,9 +264,9 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
   } else {
     const int64_t mla_kv_head_dim = (qk_nope_head_dim_ + v_head_dim_) / 2;
     XPU_CHECK(XpuDpskPrefillRotaryEmbedding<T, float, int64_t>(
-        xctx, kv_ptr, cos_sin_cache, q_ptr, latent_cache_ptr, k_out, v_out, positions,
-        static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_heads_), static_cast<int64_t>(qk_nope_head_dim_),
-        mla_kv_head_dim, static_cast<int64_t>(kv_lora_rank_), static_cast<int64_t>(qk_rope_head_dim_),
+        xctx, kv_ptr, cos_sin_cache, q_ptr, latent_cache_ptr, k_out, v_out, positions, static_cast<int64_t>(num_heads_),
+        static_cast<int64_t>(num_heads_), static_cast<int64_t>(qk_nope_head_dim_), mla_kv_head_dim,
+        static_cast<int64_t>(kv_lora_rank_), static_cast<int64_t>(qk_rope_head_dim_),
         static_cast<int64_t>(total_q_tokens)));
   }
 
@@ -385,8 +387,8 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
     auto run_self_attn = [&](auto* q_p, auto* k_p, auto* v_p, auto* out_p) {
       using AttnDType = std::remove_pointer_t<decltype(q_p)>;
       XPU_CHECK(XpuFlashMlaAttention<AttnDType, int32_t>(
-          xctx, q_p, k_p, v_p, out_p, static_cast<int64_t>(batch_size), static_cast<int64_t>(max_tokens),
-          static_cast<int64_t>(max_tokens), static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_heads_),
+          xctx, q_p, k_p, v_p, out_p, static_cast<int64_t>(batch_size), static_cast<int64_t>(max_new_tokens),
+          static_cast<int64_t>(max_new_tokens), static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_heads_),
           qk_head_dim, static_cast<int64_t>(v_head_dim_), is_causal_, prefill_alpha, qlod, qlod_len, kvlod, kvlod_len,
           /*block_size=*/-1, qlod_dev, kvlod_dev));
     };
@@ -434,9 +436,10 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
         using AttnDType = std::remove_pointer_t<decltype(q_p)>;
         XPU_CHECK(XpuFlashMlaAttentionWithLse<AttnDType, int32_t>(
             xctx, q_p, k_p, v_p, out_p, lse_new, /*unpadded_lse=*/true, static_cast<int64_t>(batch_size),
-            static_cast<int64_t>(max_tokens), static_cast<int64_t>(max_tokens), static_cast<int64_t>(num_heads_),
-            static_cast<int64_t>(num_heads_), qk_head_dim, static_cast<int64_t>(v_head_dim_), is_causal_, prefill_alpha,
-            qlod, qlod_len, qlod, qlod_len, static_cast<int64_t>(block_token_num_), qlod_dev, qlod_dev));
+            static_cast<int64_t>(max_new_tokens), static_cast<int64_t>(max_new_tokens),
+            static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_heads_), qk_head_dim,
+            static_cast<int64_t>(v_head_dim_), is_causal_, prefill_alpha, qlod, qlod_len, qlod, qlod_len,
+            static_cast<int64_t>(block_token_num_), qlod_dev, qlod_dev));
       };
       // Plain if — all pointers are reinterpret_cast into auto* params, and
       // XpuFlashMlaAttentionWithLse<xbfloat16_t> is explicitly instantiated.
@@ -467,23 +470,16 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
     const size_t num_chunks =
         chunk_kv_batch_starts_host.shape[0] > 0 ? static_cast<size_t>(chunk_kv_batch_starts_host.shape[0]) - 1 : 0;
 
-    if (num_chunks == 0) {
-      // Fallback: single chunk = entire batch
-        STATUS_CHECK_RETURN((ForwardMlaChunk<SCALAR_T, CACHE_T, KV_DTYPE>(
-          inputs, 0, batch_size, batch_size, max_tokens, total_prefix_tokens, max_prefix_per_req, total_q_tokens,
-          q_ptr, latent_cache_ptr, xctx, kv_cache_layer_ptr, context_, workspace_buffer_, num_heads_,
-          qk_nope_head_dim_, qk_rope_head_dim_, v_head_dim_, kv_lora_rank_, block_token_num_, attn_scale_,
-          enable_fast_xbfp16_attn_, o_prefix)));
-    } else {
-      for (size_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
-        const int chunk_start = chunk_kv_batch_starts_ptr[chunk_idx];
-        const int chunk_end = chunk_kv_batch_starts_ptr[chunk_idx + 1];
-        STATUS_CHECK_RETURN((ForwardMlaChunk<SCALAR_T, CACHE_T, KV_DTYPE>(
-            inputs, chunk_start, chunk_end, batch_size, max_tokens, total_prefix_tokens, max_prefix_per_req,
-            total_q_tokens, q_ptr, latent_cache_ptr, xctx, kv_cache_layer_ptr, context_, workspace_buffer_,
-            num_heads_, qk_nope_head_dim_, qk_rope_head_dim_, v_head_dim_, kv_lora_rank_, block_token_num_,
-            attn_scale_, enable_fast_xbfp16_attn_, o_prefix)));
-      }
+    // PrepareChunkKV (attention-meta builder) always runs before this layer on the Kunlun flash MLA
+    // path — dp_reqs is non-empty here (total_prefix_tokens > 0 ⇒ at least one prefill req), so
+    // num_chunks ≥ 1 and the per-chunk hint arrays are populated for this batch.
+    for (size_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
+      const int chunk_start = chunk_kv_batch_starts_ptr[chunk_idx];
+      const int chunk_end = chunk_kv_batch_starts_ptr[chunk_idx + 1];
+      STATUS_CHECK_RETURN((ForwardMlaChunk<SCALAR_T, CACHE_T, KV_DTYPE>(
+          inputs, static_cast<int>(chunk_idx), chunk_start, chunk_end, total_q_tokens, q_ptr, latent_cache_ptr, xctx,
+          kv_cache_layer_ptr, context_, workspace_buffer_, num_heads_, qk_nope_head_dim_, qk_rope_head_dim_,
+          v_head_dim_, kv_lora_rank_, block_token_num_, attn_scale_, enable_fast_xbfp16_attn_, o_prefix)));
     }
 
     // ── Deferred full-batch merge (o_new ⊕ o_prefix, weighted by LSE) ─────
@@ -588,14 +584,12 @@ Status BuildMlaChunkLods(const FlashMlaAttentionInputs& inputs, int chunk_start,
 }
 
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
-Status ForwardMlaChunk(const FlashMlaAttentionInputs& inputs, int chunk_start, int chunk_end, int batch_size,
-                       int max_tokens, int total_prefix_tokens, int max_prefix_per_req, int total_q_tokens,
-                       SCALAR_T* q_ptr, SCALAR_T* latent_cache_ptr, xdnn::Context* xctx,
+Status ForwardMlaChunk(const FlashMlaAttentionInputs& inputs, int chunk_idx, int chunk_start, int chunk_end,
+                       int total_q_tokens, SCALAR_T* q_ptr, SCALAR_T* latent_cache_ptr, xdnn::Context* xctx,
                        SCALAR_T* kv_cache_layer_ptr, const std::shared_ptr<Context>& context_,
-                       const std::shared_ptr<Tensor>& workspace_buffer_, int num_heads_,
-                       uint32_t qk_nope_head_dim_, uint32_t qk_rope_head_dim_, uint32_t v_head_dim_,
-                       uint32_t kv_lora_rank_, int block_token_num_, float attn_scale_, bool enable_fast_xbfp16_attn,
-                       SCALAR_T* o_prefix) {
+                       const std::shared_ptr<Tensor>& workspace_buffer_, int num_heads_, uint32_t qk_nope_head_dim_,
+                       uint32_t qk_rope_head_dim_, uint32_t v_head_dim_, uint32_t kv_lora_rank_, int block_token_num_,
+                       float attn_scale_, bool enable_fast_xbfp16_attn, SCALAR_T* o_prefix) {
   using T = SCALAR_T;
 
   // On the xbf16 fast path (bf16 template only), ForwardT has already cast the full-batch q to xbf16
@@ -633,8 +627,14 @@ Status ForwardMlaChunk(const FlashMlaAttentionInputs& inputs, int chunk_start, i
 
   const int64_t qk_head_dim = qk_nope_head_dim_ + qk_rope_head_dim_;
 
-  const int chunk_max_seq_q = chunk_qlod[chunk_batch_size];
-  const int chunk_max_prefix_per_req = chunk_prefix_kvlod[chunk_batch_size];
+  // Per-chunk cross-attention max_seq hints. q side = max q_len (new tokens) in the chunk; kv side =
+  // max PREFIX length in the chunk (cross-attn attends prefix-only KV). Precomputed in PrepareChunkKV
+  // (indexed by chunk_idx), which the attention-meta builder always runs before this layer on the
+  // Kunlun flash MLA path — the hint arrays are allocated in MLASharedAttentionMeta::Init and filled
+  // for this batch whenever dp_reqs is non-empty (num_chunks ≥ 1). Must be per-request MAX, NOT the
+  // lod末项 (which is the chunk-wide SUM) — the old code passed the sum, grossly over-hinting xfa tiles.
+  int chunk_max_seq_q = inputs.chunk_kv_max_q_host->GetPtr<int>()[chunk_idx];
+  int chunk_max_prefix_per_req = inputs.chunk_kv_max_prefix_host->GetPtr<int>()[chunk_idx];
   float prefill_alpha = attn_scale_ * std::sqrt(static_cast<float>(qk_head_dim));
 
   KLLM_LOG_DEBUG << "ForwardChunkT chunk=[" << chunk_start << "," << chunk_end << ")"
@@ -672,10 +672,10 @@ Status ForwardMlaChunk(const FlashMlaAttentionInputs& inputs, int chunk_start, i
   // ── Unified: if-branch only selects the Gather template type (float16-reinterpret vs T). ──
   // Fast path: paged cache is xbf16; XpuGatherMlaCache has no xbf16 instance, so reinterpret as
   // float16* (::xbfloat16 shares float16's 2-byte layout). Non-fast: use <T> directly.
-  const Tensor& atb_attention_attr = *inputs.atb_attention_attr;
   const Tensor& block_table = *inputs.block_table;
   const Tensor& kv_b_proj_combined_weight = *inputs.kv_b_proj_combined_weight;
-  uint64_t max_num_blocks_per_query = atb_attention_attr.GetPtr<uint64_t>()[1];
+  // flash prefix gather 必须用 flash block_table 自身的行宽作为 stride。
+  uint64_t max_num_blocks_per_query = block_table.shape[1];
   const int32_t* block_table_ptr = block_table.GetPtr<int32_t>() + chunk_start * max_num_blocks_per_query;
   {
     auto run_gather = [&](const auto* cache_p, auto* kv_c_p, auto* k_pe_p) {

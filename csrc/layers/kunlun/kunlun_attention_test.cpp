@@ -169,14 +169,6 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16) {
                  {static_cast<size_t>(kMaxBlockNum), static_cast<size_t>(kBlockTokenNum),
                   static_cast<size_t>(kNumKvHeads), static_cast<size_t>(kHeadDim)});
 
-  // ── input[5]: seq_len_host [batch_size], int32, HOST ─────────────────────
-  Tensor seq_len_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize)});
-  {
-    int32_t* p = seq_len_host.GetPtr<int32_t>();
-    p[0] = kSeqLen0;
-    p[1] = kSeqLen1;
-  }
-
   // ── input[7]: atb_attention_attr [2], uint64, HOST ────────────────────────
   Tensor atb_attr(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2});
   {
@@ -238,7 +230,6 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16) {
   params.layers_slot_mapping = &slot_mapping;
   params.k_cache_blocks_base = &k_cache;
   params.v_cache_blocks_base = &v_cache;
-  params.seq_len_host = &seq_len_host;
   params.batch_size = kBatchSize;
   params.max_tokens = kTotalTokenNum;
   params.layer_block_num = 0;
@@ -323,14 +314,6 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16WithQkNorm) {
                  {static_cast<size_t>(kMaxBlockNum), static_cast<size_t>(kBlockTokenNum),
                   static_cast<size_t>(kNumKvHeads), static_cast<size_t>(kHeadDim)});
 
-  // input[5]: seq_len_host
-  Tensor seq_len_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize)});
-  {
-    int32_t* p = seq_len_host.GetPtr<int32_t>();
-    p[0] = kSeqLen0;
-    p[1] = kSeqLen1;
-  }
-
   // input[7]: atb_attention_attr
   Tensor atb_attr(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2});
   {
@@ -392,7 +375,6 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16WithQkNorm) {
   params.layers_slot_mapping = &slot_mapping;
   params.k_cache_blocks_base = &k_cache;
   params.v_cache_blocks_base = &v_cache;
-  params.seq_len_host = &seq_len_host;
   params.batch_size = kBatchSize;
   params.max_tokens = kTotalTokenNum;
   params.layer_block_num = 0;
@@ -481,13 +463,6 @@ TEST_F(KunlunFlashAttentionTest, KVScatterSkippedWhenUseCacheFalse) {
                 context_->device->GetMemoryManageStream());
   }
 
-  Tensor seq_len_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize)});
-  {
-    int32_t* p = seq_len_host.GetPtr<int32_t>();
-    p[0] = kSeqLen0;
-    p[1] = kSeqLen1;
-  }
-
   Tensor atb_attr(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2});
   {
     uint64_t* p = atb_attr.GetPtr<uint64_t>();
@@ -542,7 +517,6 @@ TEST_F(KunlunFlashAttentionTest, KVScatterSkippedWhenUseCacheFalse) {
   params.layers_slot_mapping = &slot_mapping;
   params.k_cache_blocks_base = &k_cache;
   params.v_cache_blocks_base = &v_cache;
-  params.seq_len_host = &seq_len_host;
   params.batch_size = kBatchSize;
   params.max_tokens = kTotalTokenNum;
   params.layer_block_num = 0;
@@ -791,14 +765,6 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16Extend) {
                 context_->device->GetMemoryManageStream());
   }
 
-  // ── seq_len_host [batch]: FULL lengths (extend derives max_seq_kv from here) ─
-  Tensor seq_len_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize)});
-  {
-    int32_t* p = seq_len_host.GetPtr<int32_t>();
-    p[0] = kFull0;
-    p[1] = kFull1;
-  }
-
   // ── atb_attention_attr [2]: [0]=slot_mapping_dim_1, [1]=max_blocks_per_seq ─
   Tensor atb_attr(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2});
   {
@@ -857,7 +823,6 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16Extend) {
   params.layers_slot_mapping = &slot_mapping;
   params.k_cache_blocks_base = &k_cache;
   params.v_cache_blocks_base = &v_cache;
-  params.seq_len_host = &seq_len_host;
   params.batch_size = kBatchSize;
   params.max_tokens = kNewTotal;
   params.layer_block_num = 0;
@@ -1067,11 +1032,12 @@ static void BuildPagedAttnInputs(std::shared_ptr<Context> ctx, std::vector<Tenso
                 ctx->device->GetMemoryManageStream());
   }
 
-  // input[6]: seq_len_host [batch_size], HOST — total tokens per seq after decode
-  Tensor seq_len_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kDecodeBatch)});
+  // input[6]: context_len_device [batch_size], DEVICE — total tokens per seq after decode
+  Tensor context_len_device(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kDecodeBatch)});
   {
-    int32_t* p = seq_len_host.GetPtr<int32_t>();
-    for (int i = 0; i < kDecodeBatch; ++i) p[i] = kDecodeSeqLen;
+    std::vector<int32_t> lens(kDecodeBatch, kDecodeSeqLen);
+    MemcpyAsync(context_len_device.GetPtr<void>(), lens.data(), lens.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                ctx->device->GetMemoryManageStream());
   }
 
   // input[7]: forward_shape (CUDA 13D + Kunlun [13]), HOST
@@ -1091,7 +1057,7 @@ static void BuildPagedAttnInputs(std::shared_ptr<Context> ctx, std::vector<Tenso
 
   StreamSynchronize(ctx->device->GetMemoryManageStream());
 
-  inputs = {qkv, pos, slot_mapping, block_table, k_cache, v_cache, seq_len_host, forward_shape, atb_attr};
+  inputs = {qkv, pos, slot_mapping, block_table, k_cache, v_cache, context_len_device, forward_shape, atb_attr};
 
   output_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
                          {static_cast<size_t>(kDecodeBatch), static_cast<size_t>(kOutDim)});
@@ -1113,7 +1079,7 @@ TEST_F(KunlunPagedAttentionTest, ForwardFloat16) {
   pa_inputs.layers_block_table = &inputs[3];
   pa_inputs.k_cache_blocks_base = &inputs[4];
   pa_inputs.v_cache_blocks_base = &inputs[5];
-  pa_inputs.seq_len_host = &inputs[6];
+  pa_inputs.context_len_device = &inputs[6];
   pa_inputs.forward_shape = &inputs[7];
   pa_inputs.atb_attention_attr = &inputs[8];
 
@@ -1182,7 +1148,7 @@ TEST_F(KunlunPagedAttentionTest, ForwardFloat16WithQkNorm) {
   pa_inputs.layers_block_table = &inputs[3];
   pa_inputs.k_cache_blocks_base = &inputs[4];
   pa_inputs.v_cache_blocks_base = &inputs[5];
-  pa_inputs.seq_len_host = &inputs[6];
+  pa_inputs.context_len_device = &inputs[6];
   pa_inputs.forward_shape = &inputs[7];
   pa_inputs.atb_attention_attr = &inputs[8];
   pa_inputs.query_layernorm_weight = &inputs[9];

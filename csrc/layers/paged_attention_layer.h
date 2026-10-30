@@ -39,7 +39,7 @@ struct PagedAttentionInputs {
   const Tensor* layers_block_table;
   const Tensor* k_cache_blocks_base;
   const Tensor* v_cache_blocks_base;
-  const Tensor* seq_len_host;
+  const Tensor* context_len_host;
   const Tensor* forward_shape;
   const Tensor* atb_attention_attr;
 #elif defined(ENABLE_KUNLUN)
@@ -50,7 +50,7 @@ struct PagedAttentionInputs {
   const Tensor* layers_block_table;
   const Tensor* k_cache_blocks_base;
   const Tensor* v_cache_blocks_base;
-  const Tensor* seq_len_host;
+  const Tensor* context_len_device;  // DEVICE: context lengths [batch_size], int32
   const Tensor* forward_shape;
   const Tensor* atb_attention_attr;
   const Tensor* query_layernorm_weight = nullptr;
