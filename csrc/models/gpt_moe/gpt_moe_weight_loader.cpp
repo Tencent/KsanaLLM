@@ -7,90 +7,15 @@
 #include "model_loader/model_loader_utils.h"
 #include "models/gpt_moe/gpt_moe_config.h"
 
+#include "models/quant/kunlun_int8_weight_quant.h"  // QuantizeWeightToInt8（载入期 W8A8 的 W 侧）
+
 #ifdef ENABLE_KUNLUN
 #  include <cstdlib>
 
-#  include "device/kunlun/kunlun_device_context_impl.h"
 #  include "kernels/kunlun/moe_kernel_wrapper.h"
-#  include "kernels/kunlun/quant_gemm_wrapper.h"
 #endif
 
 namespace ksana_llm {
-
-#ifdef ENABLE_KUNLUN
-
-namespace {
-
-
-// Quantizes one weight (fp16/bf16) to int8 in place: the tensor is replaced by its int8 form and
-// `weight_scales` is bound to a new fp32 tensor with one scale per output channel. The weight is
-// viewed as a [rows, cols] matrix (rows = the product of every leading dim, cols = the last dim), so
-// this covers both the 3D merged expert weights [E, n, k] and the 2D attention projections [n, k].
-// One scale per output row is what xblas scale_b_mode=2 (MoE) and XpuInt8ScaledMM's scale_w expect,
-// and binding the scale through `weight_scales` is the convention KunlunInt8MatMulLayer already uses.
-// The scale tensor is kept alive in dev_weights_map under a derived name, since weight_scales is a
-// borrowed pointer.
-template <typename T>
-Status QuantizeWeightToInt8(std::shared_ptr<Context> context,
-                            std::unordered_map<std::string, Tensor>& dev_weights_map,
-                            const std::string& weight_name) {
-  auto it = dev_weights_map.find(weight_name);
-  if (it == dev_weights_map.end()) {
-    return Status();
-  }
-  Tensor& weight = it->second;
-  if (weight.shape.size() < 2) {
-    return Status(RET_INVALID_ARGUMENT,
-                  fmt::format("GptMoeWeightLoader: weight {} is not at least 2D", weight_name));
-  }
-
-  int64_t rows = 1;
-  for (size_t i = 0; i + 1 < weight.shape.size(); ++i) {
-    rows *= static_cast<int64_t>(weight.shape[i]);
-  }
-  const int64_t cols = static_cast<int64_t>(weight.shape.back());  // k: contraction dim
-
-  Tensor int8_weight(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, weight.shape);
-  const std::string scale_name = weight_name + ".int8_scale";
-  dev_weights_map[scale_name] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(rows)});
-
-  // The xdnn context carries the stream the op is enqueued on; the memory-manage stream is the one
-  // weight loading already uses elsewhere.
-  auto* ctx = static_cast<xdnn::Context*>(
-      context->device->ext->GetXdnnContext(context->device->GetMemoryManageStream().Get()));
-  const int ret = XpuPerTokenQuantInt8<T>(ctx, weight.GetPtr<T>(), int8_weight.GetPtr<int8_t>(),
-                                          dev_weights_map[scale_name].GetPtr<float>(), rows, cols);
-  if (ret != 0) {
-    return Status(RET_RUNTIME_FAILED,
-                  fmt::format("GptMoeWeightLoader: int8 quantization of {} failed (ret={})", weight_name, ret));
-  }
-
-  weight = int8_weight;
-  weight.weight_scales = &dev_weights_map[scale_name];
-  KLLM_LOG_INFO << "GptMoeWeightLoader: quantized " << weight_name << " to int8 [" << rows << ", " << cols
-                << "] with per-channel scales at " << scale_name;
-  return Status();
-}
-
-// Dispatch on the stored dtype; anything else is left untouched.
-Status QuantizeWeight(std::shared_ptr<Context> context, std::unordered_map<std::string, Tensor>& dev_weights_map,
-                      const std::string& weight_name) {
-  auto it = dev_weights_map.find(weight_name);
-  if (it == dev_weights_map.end()) return Status();
-  if (it->second.dtype == TYPE_FP16) {
-    return QuantizeWeightToInt8<float16>(context, dev_weights_map, weight_name);
-  }
-  if (it->second.dtype == TYPE_BF16) {
-    return QuantizeWeightToInt8<bfloat16>(context, dev_weights_map, weight_name);
-  }
-  return Status(RET_INVALID_ARGUMENT,
-                fmt::format("GptMoeWeightLoader: cannot quantize {} of dtype {} to int8", weight_name,
-                            static_cast<int>(it->second.dtype)));
-}
-
-}  // namespace
-
-#endif  // ENABLE_KUNLUN
 
 GptMoeWeightLoader::GptMoeWeightLoader(std::shared_ptr<BaseModelConfig> model_config, std::shared_ptr<Environment> env,
                                        std::shared_ptr<Context> context)
@@ -343,8 +268,8 @@ Status GptMoeWeightLoader::PostProcessModelWeights(std::unordered_map<std::strin
     // INT8 (W8A8) experts: convert the merged expert weights to int8 here, once, so the forward path
     // only has to read int8. Same switch the forward uses (yaml setting.global.enable_moe_int8).
     if (runtime_config_.enable_moe_int8) {
-      STATUS_CHECK_RETURN(QuantizeWeight(context_, dev_weights_map, experts_proj_name + "gate_proj.weight"));
-      STATUS_CHECK_RETURN(QuantizeWeight(context_, dev_weights_map, experts_proj_name + "down_proj.weight"));
+      STATUS_CHECK_RETURN(QuantizeWeightToInt8(context_, dev_weights_map, experts_proj_name + "gate_proj.weight"));
+      STATUS_CHECK_RETURN(QuantizeWeightToInt8(context_, dev_weights_map, experts_proj_name + "down_proj.weight"));
     }
 #endif
   }

@@ -118,6 +118,29 @@ else()
     "  or set INFER_OPS_LIB_DIR=/path/to/dir/containing/libapiinfer.so")
 endif()
 
+# --- 3.2 xpudnn (causal_conv1d_fn / causal_conv1d_update 等 conv 算子头) ---
+# 头文件由镜像提供，默认位于 /opt/klx_deps/xpudnn/include/（GDN 的 conv1d 用）。
+# 逃生口：export XPUDNN_INC_DIR=/path/to/xpudnn/include
+if(NOT "$ENV{XPUDNN_INC_DIR}" STREQUAL "")
+  set(_XPUDNN_INC "$ENV{XPUDNN_INC_DIR}")
+  message(STATUS "Kunlun: xpudnn include dir from env = ${_XPUDNN_INC}")
+else()
+  set(_XPUDNN_INC "/opt/klx_deps/xpudnn/include")
+endif()
+
+if(EXISTS "${_XPUDNN_INC}/xpudnn_api.h")
+  list(APPEND XPU_INC_DIRS ${_XPUDNN_INC})
+  message(STATUS "Kunlun: enabled xpudnn (headers=${_XPUDNN_INC})")
+elseif(EXISTS "${XMLIR_DIR}/xhpc/xpudnn/include/xpudnn_api.h")
+  # 兜底：部分镜像把 xpudnn 放在 XHPC SDK 目录下。
+  list(APPEND XPU_INC_DIRS ${XMLIR_DIR}/xhpc/xpudnn/include)
+  message(STATUS "Kunlun: enabled xpudnn from XHPC SDK (${XMLIR_DIR}/xhpc/xpudnn/include)")
+else()
+  message(FATAL_ERROR
+    "Kunlun: xpudnn_api.h not found. Expected ${_XPUDNN_INC}/xpudnn_api.h\n"
+    "  or set XPUDNN_INC_DIR=/path/to/xpudnn/include")
+endif()
+
 # --- 4. 链接库列表 (csrc/device/CMakeLists.txt 使用) ---
 # 链接顺序：runtime (xpurt/cudart) 在末尾，确保符号解析正确。
 set(XPU_SHARED_LIBS

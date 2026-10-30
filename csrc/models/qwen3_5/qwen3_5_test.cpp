@@ -267,6 +267,9 @@ TEST_P(Qwen35GdnSnapshotBlockSizeTest, PrefillFillsSnapshotTaskTables) {
   shared.cu_seqlens_capacity = 8;
   shared.slot_indices_buf = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32, {8});
   shared.cu_seqlens_buf = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32, {8});
+  // conv 的 has_initial_state（DEV int32）：PrepareGdnPrefillMeta 每步整批上传一次。
+  // 生产路径由 Qwen35SharedAttentionMeta::Init 分配；这里手工构造 meta，必须自己分配。
+  shared.prefill_has_initial_buf = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32, {8});
   Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_BYTES, {g.snap.GetBlockCacheSize()});
 
   // FA 块 0 绑到快照池 mem id 0；快照寻址随 block_token_num，与算子的 64-token chunk 解耦。
@@ -305,6 +308,12 @@ TEST_P(Qwen35GdnSnapshotBlockSizeTest, PrefillFillsSnapshotTaskTables) {
   EXPECT_EQ(shared.snapshot_publish_tasks[0].swa_mem_id, 0);
   EXPECT_EQ(shared.snapshot_publish_tasks[0].src_row, 0);
   EXPECT_TRUE(shared.snapshot_restore_tasks.empty());  // skip==0 ⇒ 不恢复
+#ifdef ENABLE_KUNLUN
+  // 全 fresh ⇒ h0 恒 0：builder 置位并备好常驻零缓冲，prefill 走"跳过 rec gather"的快路径。
+  EXPECT_TRUE(fresh_meta.prefill_all_fresh);
+  EXPECT_GE(shared.gdn_zero_h0_seqs, 1u);
+  ASSERT_NE(shared.gdn_zero_h0_buf.GetPtr<void>(), nullptr);
+#endif
 
   // 用例 2：prefix cache 命中整块前缀 ⇒ 恢复块 0；再处理一块，块 1 未绑定 ⇒ 不发布。
   shared.snapshot_publish_tasks.clear();
@@ -324,6 +333,10 @@ TEST_P(Qwen35GdnSnapshotBlockSizeTest, PrefillFillsSnapshotTaskTables) {
   EXPECT_EQ(shared.snapshot_restore_tasks[0].swa_mem_id, 0);
   EXPECT_EQ(shared.snapshot_restore_tasks[0].src_row, 0);
   EXPECT_TRUE(shared.snapshot_publish_tasks.empty());
+#ifdef ENABLE_KUNLUN
+  // 续算（skip>0）⇒ 池行里是真状态，必须照常 gather，不能走零 h0 快路径。
+  EXPECT_FALSE(resumed_meta.prefill_all_fresh);
+#endif
 
   // 用例 3：prefix cache 关（publish_enabled=false）⇒ 恢复仍发，发布全停。
   shared.snapshot_publish_tasks.clear();

@@ -72,6 +72,10 @@ struct GdnPrefillMetaCache {
 struct Qwen35SharedAttentionMeta : public StandardSharedAttentionMeta {
   Tensor slot_indices_buf;       // DEVICE INT32 [max_batch_size]
   Tensor cu_seqlens_buf;         // DEVICE INT32 [max_batch_size + 1]
+  // prefill conv 的 has_initial_state：DEVICE INT32 [max_batch_size]。
+  // builder 每步上传一次、全层复用。昆仑的 xpudnn::causal_conv1d_fn 收 int32（CUDA 的
+  // Triton 版收 uint8，走 prefill_meta_cache.conv_has_initial_dev），故单独一份。
+  Tensor prefill_has_initial_buf;
   Tensor num_accepted_buf;       // spec（mtp > 0）[max_batch_size]
   Tensor rec_state_indices_buf;  // spec [max_batch_size, 1+mtp]
   // 快照搬运任务表 [max_batch_size, 3] = {working_slot, swa_mem_id, src_row}，GDN 层每步 H2D。
@@ -100,6 +104,12 @@ struct Qwen35SharedAttentionMeta : public StandardSharedAttentionMeta {
   // + slot 0（NULL 哨兵）。slot 生命周期由 slot_resource 按 req_id 管理。
   Tensor state_buffer;  // DEVICE BYTES [num_slots * block_bytes]
   Qwen35CompressorSlotResource* slot_resource = nullptr;
+
+  // 全 fresh prefill 的 h0 零缓冲（昆仑）：尺寸 = gdn_zero_h0_seqs × HV×K×V × aux 字节。
+  // 由 builder 惰性扩容、**只在扩容时清零一次**，之后恒只读 ⇒ 任意 ≤ 容量的批直接用前缀。
+  // 用途见 GdnPrefillInputs::zero_h0 / Qwen35FlashAttentionMeta::prefill_all_fresh。
+  Tensor gdn_zero_h0_buf;       // DEVICE BYTES
+  size_t gdn_zero_h0_seqs = 0;  // 当前容量（按 seq 计）
 
   // 本步 forward 类型；flash builder 据此跳过 MTP 草稿步的 GDN meta 制备。
   void SetRunMode(RunMode mode) override { run_mode = mode; }
@@ -132,9 +142,21 @@ struct Qwen35FlashAttentionMeta : public FlashAttentionMeta {
   std::vector<int32_t> host_slots;  // prefill slots（decode 在 paged builder 侧）
   std::vector<int32_t> prefill_host_slots;
   std::vector<int32_t> host_cu_seqlens = {0};
+  // has_initial（int32）的 host staging：H2D 异步拷贝的源必须活到拷贝完成，故放成员
+  // （与 host_slots/host_cu_seqlens 同款），不能是 builder 的局部变量。
+  std::vector<int32_t> host_has_initial;
+
+  // 每个 prefill 请求是否"本步之后即结束"（1 = terminal，见 PrepareGdnPrefillMeta）。
+  // 这类请求的 rec 状态回写（scatter）是死写，可跳过 —— 详见 XpuGdnRecScatter 的说明。
+  std::vector<uint8_t> prefill_terminal;
 
   // SplitFuse 续传标记（!needs_clear && block_id>0），空 = 无续传。
   std::vector<uint8_t> prefill_is_continuation;
+
+  // 本批 prefill **全 fresh**（每个请求 skip==0、slot 已整槽清零）⇒ 每个 seq 的 h0 恒为 0。
+  // 此时 prefill 不需要 rec gather，h0 直接指向 shared.gdn_zero_h0_buf（builder 置位）。
+  // 昆仑专用：CUDA 由 chunk_h 的 h0_offsets 负偏移表达同一件事。
+  bool prefill_all_fresh = false;
 
   // prefill kernel 元数据视图（指向 shared_meta.prefill_meta_cache 的缓冲）。
   int num_seqs = 0;

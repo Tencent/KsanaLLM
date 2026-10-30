@@ -94,7 +94,8 @@ set(kunlun_xpu_OBJS "")
 
 if(WITH_KUNLUN)
   # --- 1. 普通 .cpp wrapper (g++ 编译) ---
-  file(GLOB_RECURSE kunlun_kernels_SRCS
+  # CONFIGURE_DEPENDS：cmake 之后新增的 cpp 也会重新扫描进库（同 cache_manager）。
+  file(GLOB_RECURSE kunlun_kernels_SRCS CONFIGURE_DEPENDS
     ${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/*.cpp)
   list(FILTER kunlun_kernels_SRCS EXCLUDE REGEX ".*test.cpp")
   list(FILTER kunlun_kernels_SRCS EXCLUDE REGEX ".*_launcher\\.cpp")
@@ -190,7 +191,7 @@ endif()
 
 # Kunlun kernel wrapper unit tests.
 if(WITH_KUNLUN AND WITH_TESTING)
-  file(GLOB kunlun_kernels_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/*test.cpp)
+  file(GLOB kunlun_kernels_test_SRCS CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/*test.cpp)
   if(kunlun_kernels_test_SRCS)
     add_executable(kunlun_kernel_test ${kunlun_kernels_test_SRCS})
     set(_KUNLUN_RUNTIME_RPATH

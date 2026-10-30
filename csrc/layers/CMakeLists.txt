@@ -59,7 +59,8 @@ set(layers_kunlun_SRCS "")
 set(layers_kunlun_LIBS "")
 
 if(WITH_KUNLUN)
-  file(GLOB_RECURSE layers_kunlun_SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/kunlun/*.cpp)
+  # CONFIGURE_DEPENDS：cmake 之后新增的 cpp 也会重新扫描进库（同 cache_manager）。
+  file(GLOB_RECURSE layers_kunlun_SRCS CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/csrc/layers/kunlun/*.cpp)
   list(FILTER layers_kunlun_SRCS EXCLUDE REGEX ".*test.cpp")
   list(APPEND layers_kunlun_LIBS ${XPU_SHARED_LIBS})
 endif()
@@ -212,7 +213,7 @@ if(WITH_KUNLUN AND WITH_TESTING)
   endif()
 
   # Other kunlun layer tests (exclude bkcl_comm_test)
-  file(GLOB kunlun_layers_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/kunlun/*test.cpp)
+  file(GLOB kunlun_layers_test_SRCS CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/csrc/layers/kunlun/*test.cpp)
   list(FILTER kunlun_layers_test_SRCS EXCLUDE REGEX ".*bkcl_comm_test.cpp")
   if(kunlun_layers_test_SRCS)
     # LIBS (not a second target_link_libraries): cpp_test uses the plain

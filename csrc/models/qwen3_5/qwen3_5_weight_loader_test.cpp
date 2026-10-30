@@ -446,9 +446,14 @@ TEST_F(Qwen35DenseGdnLoaderTest, GdnWeightsShiftAndAlias) {
 
   // GDN weights moved / TP-split (TP=1: verbatim) and dtype is target BF16.
   // linear_attn 投影经 Permute2D 转置为 [in, out]（MatMulLayer 契约）。
+  // 注意 in_proj_qkv 与 in_proj_z **保持两个独立权重**：层内 proj_ws_ 是稠密顺序拼接的块，
+  // 一次 GEMM 的行主序输出只在 T==1 时对得上（见 gated_deltanet_attention.h）。
   const Tensor& qkv = device_weights_.at(g + "in_proj_qkv.weight");
   ASSERT_EQ(qkv.shape, (std::vector<size_t>{kHidden, 2 * kNumKh * kHeadK + kNumVh * kHeadV}));
   EXPECT_FLOAT_EQ(ReadBf16(qkv, 0), 0.25f);
+  const Tensor& z = device_weights_.at(g + "in_proj_z.weight");
+  ASSERT_EQ(z.shape, (std::vector<size_t>{kHidden, kNumVh * kHeadV}));
+  EXPECT_FLOAT_EQ(ReadBf16(z, 0), 0.5f);
   EXPECT_FLOAT_EQ(ReadBf16(device_weights_.at(g + "out_proj.weight"), 0), 0.75f);
   // conv1d / norm take the MoveToDevice fast path, shape preserved.
   const size_t conv_dim = 2 * kNumKh * kHeadK + kNumVh * kHeadV;
@@ -1247,11 +1252,16 @@ TEST_F(Qwen35LoaderCpuTest, RegisterFaLayerNormAliasRouting) {
   EXPECT_EQ(weights.count("model.layers.0.self_attn.query_layernorm.weight"), 1u);  // 不再新增
 }
 
+#ifdef ENABLE_CUDA
 // ---------------------------------------------------------------------------
 // MoE EP (expert parallel): rank-local expert partition + direct-store layout,
 // fused 3D expert filtering, FP8 scale direct-store. ep=2 with 4 experts:
 // rank0 owns [0,2), rank1 owns [2,4); moe_tensor_para_size stays 1 (no inter
 // split) which matches the deployment case expert_para_size == tensor_para_size.
+//
+// ⚠ 这一段复用 CUDA 的设备 fixture（Qwen35LoaderTestBase 在 ENABLE_CUDA 里定义），
+//   所以必须留在同一个 guard 内 —— 否则非 CUDA 构建（昆仑）编到这里会找不到基类。
+//   该目标在昆仑上只跑上面的 CPU-only 段（见 CMakeLists 的 WITH_CUDA OR WITH_KUNLUN）。
 // ---------------------------------------------------------------------------
 class Qwen35MoeEpLoaderTest : public Qwen35LoaderTestBase {
  protected:
@@ -1492,3 +1502,5 @@ TEST_F(Qwen35MoeEpFp8LoaderTest, Rank0DirectStoresWeightsAndScales) {
   EXPECT_EQ(device_weights_.find(p + "0.gate_proj.weight_scale_inv"), device_weights_.end());
   EXPECT_EQ(device_weights_.find(p + "3.down_proj.weight_scale_inv"), device_weights_.end());
 }
+
+#endif  // ENABLE_CUDA

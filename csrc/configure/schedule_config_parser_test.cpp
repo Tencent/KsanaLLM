@@ -929,6 +929,53 @@ TEST_F(ScheduleConfigParserTest, RewritingVisualBatchSharedStillTextOnly) {
   EXPECT_TRUE(cache_config.enable_batch_shared);
 }
 
+// linear-attention 但没绑 GDN 配置（Kimi KDA / GLM5-next 等只置 use_linear_attn）时，
+// 其 conv/rec state 没有 batch shared 的 hidden 态对称点 → 解析期直接关掉，避免静默错位。
+TEST_F(ScheduleConfigParserTest, BatchSharedDisabledForLinearAttnWithoutGdn) {
+  std::string yaml_path = CreateBatchSharedYamlConfig(/*enable_batch_shared=*/true, /*min_flexible_cache_num=*/0,
+                                                      /*split_fuse_token_num=*/0, /*enable_prefix_caching=*/false);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->use_linear_attn = true;
+  model_config->gdn = nullptr;  // 非 GDN 的 linear-attn 变体
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+
+  CacheManagerConfig cache_config;
+  parser_->GetCacheManagerConfig(cache_config);
+  EXPECT_FALSE(cache_config.enable_batch_shared);
+}
+
+// GDN 模型（BaseModelConfig::gdn 已绑定 = GatedDeltaNetAttention）保留 batch shared：
+// 该 module 已按"投影/out_proj 留 dedup + core 按 full 跑"补齐对称点。
+TEST_F(ScheduleConfigParserTest, BatchSharedKeptForGdnModel) {
+  std::string yaml_path = CreateBatchSharedYamlConfig(/*enable_batch_shared=*/true, /*min_flexible_cache_num=*/0,
+                                                      /*split_fuse_token_num=*/0, /*enable_prefix_caching=*/false);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  auto model_config = LoadModelConfig(model_dir, false);
+  GdnConfig gdn;  // 真实模型由 qwen3_5 config parser 绑定
+  model_config->use_linear_attn = true;
+  model_config->gdn = &gdn;
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+
+  CacheManagerConfig cache_config;
+  parser_->GetCacheManagerConfig(cache_config);
+  EXPECT_TRUE(cache_config.enable_batch_shared);
+}
+
 // 未改写的视觉模型开 split fuse 仍降成纯文本，split fuse 本身保留。
 TEST_F(ScheduleConfigParserTest, VisualSplitFuseStillTextOnly) {
   std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/false, /*split_fuse_token_num=*/256);

@@ -7,6 +7,9 @@
 #include <algorithm>
 
 #include "device/device_utils.h"
+#ifdef ENABLE_KUNLUN
+#  include "kernels/kunlun/basic_kernel_wrapper.h"  // XpuConstant（设备填充）
+#endif
 #include "kernels/nvidia/gdn_kernel_wrapper.h"
 #include "models/qwen3_5/attention_meta/qwen3_5_compressor_slot_resource.h"
 #include "utils/logger.h"
@@ -35,14 +38,44 @@ void Qwen35FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, SharedAtte
 #endif
 }
 
-// 新请求 conv 槽清零（KimiK3 ResetFreshStateSlots 同款）。rec 行免预零（chunk_h
-// 无条件写满），只清 conv 区；MTP 布局 per-layer 独立，统一逐层清。
-static void ResetFreshGdnSlot(const GdnBlockLayout& layout, const Tensor& state_buffer, int slot, Stream& stream) {
+// state 槽清零用的设备填充。昆仑没有原生 xpu_memset，MemsetAsync 只能借道 compat
+// libcudart 的 Runtime API（见 docs/kunlun/cuda_compat_memset.md）；这里改用原生设备
+// 填充算子（mhc_layer.cpp 同款），只吃标量、不经过 compat 路径。
+// conv 区是 2 字节（bf16/fp16）、rec 区是 FP32，但**零的位模式在三种格式下都是全 0**
+// ⇒ 按字节数填 2 字节的 0 即可，不需要区分 dtype（bytes 由调用方按池几何算好）。
+static void ZeroRegion(std::shared_ptr<Context> context, Stream& stream, void* dst, size_t bytes) {
+  if (bytes == 0) return;
+#ifdef ENABLE_KUNLUN
+  auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(GetXpuKernelCtxPtr(context->device.get(), stream));
+  KLLM_CHECK_WITH_INFO(bytes % sizeof(uint16_t) == 0, "ZeroRegion: byte count must be a multiple of 2.");
+  KLLM_CHECK_WITH_INFO(XpuConstant<bfloat16>(xpuctx, static_cast<bfloat16*>(dst),
+                                             static_cast<int64_t>(bytes / sizeof(uint16_t)), bfloat16(0)) == 0,
+                       fmt::format("ZeroRegion failed, bytes={}", bytes));
+#else
+  (void)context;
+  MemsetAsync(dst, 0, bytes, stream);
+#endif
+}
+
+// 新请求的 state 槽清零（KimiK3 ResetFreshStateSlots 同款）。
+//   * 昆仑 + slot-major（非 MTP / 快照池）：slot 是连续的全层快照 ⇒ **一次填完整块**
+//     （conv + rec 全部）。这样 fresh seq 的 rec 池行就是合法的 0 初始 h0，prefill 侧
+//     直接照读即可（见 XpuGdnRecGather）。
+//   * 其余（CUDA / MTP working 池）：仍逐层只清 conv 区。CUDA 的 chunk_h 用 h0_offsets
+//     的负偏移表达"fresh 只写不读"，rec 行不需要预零；MTP 池 slot 不连续，也做不了整块填。
+static void ResetFreshGdnSlot(const GdnBlockLayout& layout, const Tensor& state_buffer, int slot, Stream& stream,
+                              std::shared_ptr<Context> context) {
   auto* state_base = state_buffer.GetPtr<uint8_t>();
+#ifdef ENABLE_KUNLUN
+  if (layout.IsSlotMajor()) {
+    ZeroRegion(context, stream, state_base + static_cast<size_t>(slot) * layout.SlotStride(), layout.SlotStride());
+    return;
+  }
+#endif
   const size_t conv_bytes = layout.ConvSlotBytes();
   for (int l = 0; l < layout.NumLayers(); ++l) {
     uint8_t* conv_base = state_base + layout.ConvLayerOffset(l);
-    MemsetAsync(conv_base + static_cast<size_t>(slot) * layout.ConvSlotStride(), 0, conv_bytes, stream);
+    ZeroRegion(context, stream, conv_base + static_cast<size_t>(slot) * layout.ConvSlotStride(), conv_bytes);
   }
 }
 
@@ -119,6 +152,17 @@ void Qwen35FlashAttentionMetaBuilder::PrepareGdnPrefillMeta(Qwen35FlashAttention
     const size_t skip = req->GetSkipTokenNum();
     meta.host_slots.push_back(slot);
     host_needs_clear.push_back(skip > 0 ? 0 : 1);
+    // terminal = 本步之后该请求就结束 ⇒ 状态池里这一行的 rec 状态不会再被任何东西读，
+    // scatter 是死写（可整段跳过，省 18×S 条 transpose）。判据与
+    // request_finish_checker.h 的 IsRequestFinished 对齐：prefill 会采出 1 个 token，而
+    // output_tokens 初值 = input_tokens ⇒ max_new_tokens == 1 时本步即末步（此时
+    // output_tokens.size() = input + 1 >= input + max_new_tokens）。
+    //  · 中间 prefill 段（split-fuse）不采样、之后还要续算 ⇒ 要求 is_last_prefill_step；
+    //  · max_new_tokens == 0 表示"不限"（IsRequestFinished 那条分支要求 > 0），不算 terminal；
+    //  · PD 分列（kv_to_remote/kv_from_remote）时状态要交给对端，保守不做这个优化。
+    const bool terminal = req->is_last_prefill_step && req->sampling_config != nullptr &&
+                          req->sampling_config->max_new_tokens == 1 && !req->kv_to_remote && !req->kv_from_remote;
+    meta.prefill_terminal.push_back(terminal ? 1 : 0);
     // 快照任务表：prefill 只物化末态一行（判定见 FillGdnSnapshotTasks）。
     FillGdnSnapshotTasks(shared, *req, slot, config_.runtime_config.attn_backend_config.block_token_num,
                          /*end_state_pos=*/skip + req->GetInputIdsLength(), /*mtp_decode_rows=*/0,
@@ -175,12 +219,59 @@ void Qwen35FlashAttentionMetaBuilder::PrepareGdnPrefillMeta(Qwen35FlashAttention
               MEMCPY_HOST_TO_DEVICE, stream);
   MemcpyAsync(shared.cu_seqlens_buf.GetPtr<void>(), meta.host_cu_seqlens.data(),
               meta.host_cu_seqlens.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, stream);
+  // conv 的 has_initial_state（int32，DEV）也在这里一次上传：全 GDN 层复用同一份 device
+  // 缓冲，层内不再逐层 H2D。prefill_is_continuation 为空 = 全 fresh = 全 0。
+  {
+    const size_t np = static_cast<size_t>(meta.prefill_request_count);
+    meta.host_has_initial.assign(np, 0);
+    for (size_t i = 0; i < np && i < meta.prefill_is_continuation.size(); ++i) {
+      meta.host_has_initial[i] = meta.prefill_is_continuation[i] ? 1 : 0;
+    }
+    if (np > 0) {
+      // 该缓冲由 Qwen35SharedAttentionMeta::Init 按 slot_capacity 分配；手工构造 meta 的
+      // 调用方（单测）必须自己分配，否则 MemcpyAsync 会拿到空指针。
+      KLLM_CHECK_WITH_INFO(shared.prefill_has_initial_buf.GetPtr<void>() != nullptr,
+                           "Qwen35SharedAttentionMeta::prefill_has_initial_buf not allocated (meta Init).");
+      MemcpyAsync(shared.prefill_has_initial_buf.GetPtr<void>(), meta.host_has_initial.data(),
+                  np * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, stream);
+    }
+  }
   for (size_t i = 0; i < meta.host_slots.size() && i < host_needs_clear.size(); ++i) {
     if (host_needs_clear[i] && meta.host_slots[i] > 0) {
       // 新块清零（slot 边界已在上方校验 <= N 且 > 0）。
-      ResetFreshGdnSlot(*block_layout, shared.state_buffer, meta.host_slots[i], stream);
+      ResetFreshGdnSlot(*block_layout, shared.state_buffer, meta.host_slots[i], stream, config_.context);
     }
   }
+
+  // 全 fresh ⇒ 每个 seq 的 h0 恒为 0（上一步刚把整槽清零）⇒ prefill 不必做 rec gather，
+  // 直接把 h0 指向一块常驻零缓冲：每步省 18×S 次 transpose（每 seq 每层 1 次）。
+  // 缓冲惰性扩容、**只在扩容时清一次零**，之后恒只读 ⇒ 任意 ≤ 容量的批直接用前缀。
+  // 混合批（fresh + 续算）不走这条路：h0 不一致，只能照常 gather。
+  meta.prefill_all_fresh = false;
+#ifdef ENABLE_KUNLUN
+  {
+    const size_t np = static_cast<size_t>(meta.prefill_request_count);
+    bool all_fresh = np > 0 && np <= meta.host_slots.size() && np <= host_needs_clear.size();
+    for (size_t i = 0; all_fresh && i < np; ++i) {
+      all_fresh = host_needs_clear[i] != 0 && meta.host_slots[i] > 0;
+    }
+    if (all_fresh) {
+      // 每个 seq 的 h0 元素数 = [HV, V, K]（池内布局）；算子侧只关心总元素数。
+      const size_t per = block_layout->RecSlotBytes() / GetTypeSize(GdnBlockLayout::RecPoolDtype());
+      // h0 的元素类型 = aux（GdnAuxDtype）：bf16 激活 → FP32、fp16 激活 → FP16。
+      const size_t aux_bytes =
+          config_.runtime_config.inter_data_type == TYPE_FP16 ? sizeof(uint16_t) : sizeof(float);
+      if (shared.gdn_zero_h0_seqs < np) {
+        const size_t bytes = np * per * aux_bytes;
+        shared.gdn_zero_h0_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {bytes});
+        ZeroRegion(config_.context, stream, shared.gdn_zero_h0_buf.GetPtr<void>(), bytes);
+        shared.gdn_zero_h0_seqs = np;
+        KLLM_LOG_INFO << fmt::format("Qwen35 GDN zero-h0 buffer grown: seqs={} bytes={}", np, bytes);
+      }
+      meta.prefill_all_fresh = true;
+    }
+  }
+#endif
 
   shared.slot_indices_buf.shape = {meta.host_slots.size()};
   shared.cu_seqlens_buf.shape = {meta.host_cu_seqlens.size()};

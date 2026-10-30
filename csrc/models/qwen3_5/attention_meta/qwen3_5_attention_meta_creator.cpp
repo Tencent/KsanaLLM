@@ -17,6 +17,9 @@ void Qwen35SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int mt
   cu_seqlens_capacity = slot_capacity + 1;
   slot_indices_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {slot_capacity});
   cu_seqlens_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {cu_seqlens_capacity});
+  // prefill conv 的 has_initial_state（昆仑 xpudnn 契约 = int32）。builder 每步上传一次，
+  // 全 GDN 层复用 —— 去掉原先每层各传一遍的 3 次 H2D。
+  prefill_has_initial_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {slot_capacity});
   // 快照任务表：非 MTP 与 MTP 两个 kernel 共用，按 slot 容量常驻分配。
   snapshot_tasks_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {slot_capacity, 3});
   // Spec-decode buffers (only when MTP is enabled)。
@@ -51,6 +54,11 @@ void Qwen35SharedAttentionMeta::InitGdnStatePool(const BaseModelConfig& model_co
                        "Qwen35SharedAttentionMeta::InitGdnStatePool: mamba-state layout not registered.");
   block_layout = static_cast<GdnBlockLayout*>(block_cache_layout->GetBlockCacheLayout("mamba-state").get());
   const size_t total_bytes = block_layout->TotalBytes();
+  // 先打印再分配：分配失败（-705）时这行是唯一能看到实际请求量的地方，故必须在 Tensor 之前。
+  // allocate=false 表示本次只借几何（第二个 model_input 槽共享 primary 的池，见
+  // AttachQwen35SharedMetaToAllSlots），不重复分配。
+  KLLM_LOG_INFO << fmt::format("Qwen35 GDN state pool (meta): slots={} (+1 NULL) bytes={} ({} MB) allocate={}",
+                               block_layout->GetNumSlots() - 1, total_bytes, total_bytes >> 20, allocate_state_buffer);
   if (allocate_state_buffer) {
     state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {total_bytes});
   }
@@ -60,8 +68,6 @@ void Qwen35SharedAttentionMeta::InitGdnStatePool(const BaseModelConfig& model_co
     KLLM_LOG_INFO << fmt::format("Qwen35 GDN snapshot pool (meta): layers={} block_bytes={}",
                                  snapshot_layout->NumLayers(), snapshot_layout->GetBlockCacheSize());
   }
-  KLLM_LOG_INFO << fmt::format("Qwen35 GDN state pool (meta): slots={} (+1 NULL) bytes={}",
-                               block_layout->GetNumSlots() - 1, total_bytes);
 }
 
 std::unique_ptr<FlashAttentionMeta> Qwen35AttentionMetaCreator::CreateFlashAttentionMeta() {

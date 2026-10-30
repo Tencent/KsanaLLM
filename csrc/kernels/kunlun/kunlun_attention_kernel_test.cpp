@@ -413,6 +413,167 @@ TEST_F(KunlunAttentionKernelTest, RotaryEmbeddingNeoxTest) {
   XPU_CHECK(xpu_free(dpos));
 }
 
+// ── XpuRotaryEmbeddingNeox：partial rotary（rot_dim < head_size）────────────────
+// Qwen3.5 full-attention 的 head_dim=256 但 rotary_dim=64（partial_rotary_factor=0.25）。
+// 调用方必须把 `rot_dim` 与 `head_size` 分开传：把 head_size 当成 rot_dim 会让 kernel
+// 按 head_size 去 stride cos/sin cache（cache 只有 rot_dim 宽）→ 越界读 → device fault。
+//
+// 断言三件事：
+//   (a) [rot_dim, head_size) 的维度**逐位不变**（未被旋转）——这正是被破坏的契约；
+//   (b) [0, rot_dim) 按 NeoX 配对 (j, j+half_dim) 精确旋转（用外部灌入的
+//       cos/sin 表，故不依赖 kernel 的频率约定）；
+//   (c) 逐 token 的 position 索引正确。
+TEST_F(KunlunAttentionKernelTest, RotaryEmbeddingNeoxPartialRotaryTest) {
+  constexpr int num_tokens = 4, num_heads = 2, num_kv_heads = 1;
+  // 用生产的 partial-rotary 几何（head_dim=256、rotary_dim=64 = 256*0.25）。
+  // 注意 rot_dim 不能取太小：试过 head_size=16/rot_dim=4，kernel 直接返回 1
+  // （校验失败），说明它对该维度有最小/对齐要求，而非"只支持 rot_dim == head_size"。
+  constexpr int head_size = 256, rot_dim = 64, half_dim = rot_dim / 2;
+  constexpr int max_pos = num_tokens;
+  constexpr int64_t q_size = static_cast<int64_t>(num_tokens) * num_heads * head_size;
+  constexpr int64_t k_size = static_cast<int64_t>(num_tokens) * num_kv_heads * head_size;
+  constexpr int64_t cs_size = static_cast<int64_t>(max_pos) * rot_dim;  // cos_sin_cache [max_pos, rot_dim]
+
+  std::mt19937 rng(1234);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  // 外部灌入的 cos/sin 表：[cos_half | sin_half]，随 position 变化（同时验证 position 索引）。
+  std::vector<float> hcache_f(cs_size);
+  auto cos_at = [](int pos, int j) { return std::cos(0.5f * pos * (j + 1)); };
+  auto sin_at = [](int pos, int j) { return std::sin(0.5f * pos * (j + 1)); };
+  for (int pos = 0; pos < max_pos; ++pos) {
+    for (int j = 0; j < half_dim; ++j) {
+      hcache_f[pos * rot_dim + j] = cos_at(pos, j);
+      hcache_f[pos * rot_dim + half_dim + j] = sin_at(pos, j);
+    }
+  }
+
+  std::vector<float> hq_f(q_size), hk_f(k_size);
+  std::vector<int64_t> hpos(num_tokens);
+  for (auto& v : hq_f) v = dist(rng);
+  for (auto& v : hk_f) v = dist(rng);
+  for (int i = 0; i < num_tokens; ++i) hpos[i] = i;
+
+  // CPU 参考：NeoX 配对 (j, j+half_dim)；[rot_dim, head_size) 原样保留。
+  auto apply_rope = [&](const std::vector<float>& h, int nheads) {
+    std::vector<float> ref(h.size());
+    for (int t = 0; t < num_tokens; ++t) {
+      const int pos = static_cast<int>(hpos[t]);
+      for (int hh = 0; hh < nheads; ++hh) {
+        const float* head = h.data() + static_cast<int64_t>(t) * nheads * head_size + hh * head_size;
+        float* rhead = ref.data() + static_cast<int64_t>(t) * nheads * head_size + hh * head_size;
+        for (int j = 0; j < half_dim; ++j) {
+          const float cv = cos_at(pos, j), sv = sin_at(pos, j);
+          rhead[j] = head[j] * cv - head[half_dim + j] * sv;
+          rhead[half_dim + j] = head[half_dim + j] * cv + head[j] * sv;
+        }
+        for (int j = rot_dim; j < head_size; ++j) rhead[j] = head[j];  // 不旋转的尾部
+      }
+    }
+    return ref;
+  };
+  const std::vector<float> ref_q = apply_rope(hq_f, num_heads);
+  const std::vector<float> ref_k = apply_rope(hk_f, num_kv_heads);
+
+  float *df_q, *df_k, *df_cache, *df_q_out, *df_k_out;
+  float16 *dq, *dk, *dcache;
+  int64_t* dpos;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_q), q_size * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_k), k_size * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_cache), cs_size * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_q_out), q_size * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_k_out), k_size * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dq), q_size * sizeof(float16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dk), k_size * sizeof(float16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dcache), cs_size * sizeof(float16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dpos), num_tokens * sizeof(int64_t), XPU_MEM_MAIN));
+
+  XPU_CHECK(xpu_memcpy(df_q, hq_f.data(), q_size * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(df_k, hk_f.data(), k_size * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(df_cache, hcache_f.data(), cs_size * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dpos, hpos.data(), num_tokens * sizeof(int64_t), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, (XpuCast<float, float16>(xpuctx, df_q, dq, q_size)));
+  ASSERT_EQ(0, (XpuCast<float, float16>(xpuctx, df_k, dk, k_size)));
+  ASSERT_EQ(0, (XpuCast<float, float16>(xpuctx, df_cache, dcache, cs_size)));
+  XPU_CHECK(xpu_wait(stream));
+
+  {
+    XpuTimer timer("XpuRotaryEmbeddingNeox<float16, partial>", stream);
+    ASSERT_EQ(0, (XpuRotaryEmbeddingNeox<float16>(ctx, dpos, dq, dk, dcache, rot_dim, num_heads, num_kv_heads,
+                                                  head_size, num_tokens)))
+        << "kernel rejected rot_dim=" << rot_dim << " head_size=" << head_size
+        << "; if a large rot_dim < head_size is also rejected then the standalone (non-fused) rope path "
+           "cannot do partial rotary at all and the rotary_dim_ change there must be revisited.";
+  }
+  XPU_CHECK(xpu_wait(stream));
+
+  ASSERT_EQ(0, (XpuCast<float16, float>(xpuctx, dq, df_q_out, q_size)));
+  ASSERT_EQ(0, (XpuCast<float16, float>(xpuctx, dk, df_k_out, k_size)));
+  XPU_CHECK(xpu_wait(stream));
+
+  std::vector<float> out_q(q_size), out_k(k_size);
+  XPU_CHECK(xpu_memcpy(out_q.data(), df_q_out, q_size * sizeof(float), XPU_DEVICE_TO_HOST));
+  XPU_CHECK(xpu_memcpy(out_k.data(), df_k_out, k_size * sizeof(float), XPU_DEVICE_TO_HOST));
+
+  for (int64_t i = 0; i < q_size; ++i) EXPECT_NEAR(out_q[i], ref_q[i], 3e-3f) << "q mismatch at [" << i << "]";
+  for (int64_t i = 0; i < k_size; ++i) EXPECT_NEAR(out_k[i], ref_k[i], 3e-3f) << "k mismatch at [" << i << "]";
+
+  // (a) 显式断言：rot_dim 之后的维度**逐位不变**。
+  // 比较对象必须是"设备自己 cast 出来的 fp16 原始副本"：out_q 是 fp16 往返后的 fp32，
+  // 直接跟未量化的 fp32 参考比会差 1 个 fp16 ULP（那是量化误差，不是旋转）。
+  // df_q 未被 kernel 触碰（kernel 原地改的是 dq），所以这里重新 cast 一份即可。
+  {
+    float16* dq_ref = nullptr;
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dq_ref), q_size * sizeof(float16), XPU_MEM_MAIN));
+    ASSERT_EQ(0, (XpuCast<float, float16>(xpuctx, df_q, dq_ref, q_size)));
+    XPU_CHECK(xpu_wait(stream));
+    std::vector<uint16_t> h_dq(q_size), h_dq_ref(q_size);
+    XPU_CHECK(xpu_memcpy(h_dq.data(), dq, q_size * sizeof(float16), XPU_DEVICE_TO_HOST));
+    XPU_CHECK(xpu_memcpy(h_dq_ref.data(), dq_ref, q_size * sizeof(float16), XPU_DEVICE_TO_HOST));
+
+    // 尾部 [rot_dim, head_size) 逐位不变；前 rot_dim 维必须被旋转过。
+    // 注意 pos == 0 时 cos=1、sin=0 ⇒ 旋转退化为恒等变换，前 rot_dim 维**本来就该不变**，
+    // 所以"被旋转"的判据必须按 token 分开（首版漏了这点，把 pos=0 的 128 维当成了异常）。
+    int tail_mismatch = 0;
+    int pos0_unchanged = 0, pos0_total = 0;   // t=0：整个 head_size 都应不变
+    int rot_changed_per_pos = 0;              // t>0：每个 (token, head) 至少一维要变
+    for (int t = 0; t < num_tokens; ++t) {
+      for (int hh = 0; hh < num_heads; ++hh) {
+        const int64_t base = static_cast<int64_t>(t) * num_heads * head_size + hh * head_size;
+        for (int j = rot_dim; j < head_size; ++j) {
+          if (h_dq[base + j] != h_dq_ref[base + j]) ++tail_mismatch;
+        }
+        int changed = 0;
+        for (int j = 0; j < rot_dim; ++j) {
+          if (h_dq[base + j] != h_dq_ref[base + j]) ++changed;
+        }
+        if (hpos[t] == 0) {
+          pos0_unchanged += changed;
+          pos0_total += rot_dim;
+        } else if (changed > 0) {
+          ++rot_changed_per_pos;
+        }
+      }
+    }
+    EXPECT_EQ(tail_mismatch, 0) << "dims [" << rot_dim << ", " << head_size << ") must be untouched";
+    EXPECT_EQ(pos0_unchanged, 0) << "pos 0 is an identity rotation (cos=1, sin=0): nothing may change";
+    EXPECT_EQ(pos0_total, num_heads * rot_dim);  // sanity: 上面的计数确实覆盖了 t=0
+    EXPECT_EQ(rot_changed_per_pos, (num_tokens - 1) * num_heads)
+        << "every (token>0, head) must have at least one rotated dim changed";
+    XPU_CHECK(xpu_free(dq_ref));
+  }
+
+  XPU_CHECK(xpu_free(df_q));
+  XPU_CHECK(xpu_free(df_k));
+  XPU_CHECK(xpu_free(df_cache));
+  XPU_CHECK(xpu_free(df_q_out));
+  XPU_CHECK(xpu_free(df_k_out));
+  XPU_CHECK(xpu_free(dq));
+  XPU_CHECK(xpu_free(dk));
+  XPU_CHECK(xpu_free(dcache));
+  XPU_CHECK(xpu_free(dpos));
+}
+
 // ── XpuReshapeCachedKV (float16) ──────────────────────────────────────────────
 // Scatter k/v into paged cache via slot_mapping.
 // k: [num_tokens, num_heads, head_size]

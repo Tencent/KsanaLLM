@@ -30,6 +30,9 @@ class TwoLayeredFFN {
  private:
   bool fuse_gate_up_proj_ = false;
   bool fuse_silu_mul_ = false;  // whether to fuse silu mul into quant before gemm
+  // SwiGLU 是否已折进 gate_up GEMM 的 epilogue。
+  // 为 true 时 GEMM 直接输出 [m, inter]，Forward 跳过 silu_muls_。
+  bool fuse_swiglu_epilogue_ = false;
   bool mlp_bias_ = false;
   bool enable_full_shared_expert_ = false;
 

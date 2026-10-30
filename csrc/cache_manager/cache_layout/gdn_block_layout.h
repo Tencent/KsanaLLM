@@ -78,12 +78,34 @@ class GdnBlockLayout : public BaseBlockCacheLayout {
   size_t PerLayerStride() const { return layer_stride_; }
   // slot 间步长：slot-major = 本块字节数（整块 1D 操作）；MTP working = 全池字节（仅预算校验）。
   size_t SlotStride() const { return slot_stride_; }
+  // slot-major（非 MTP / 快照池）：单 slot 是**连续**的全层快照 ⇒ 整块可 1D 拷贝/清零。
+  // MTP working 池是 per-layer 连续区、slot 不连续 ⇒ 只能逐层按行操作。
+  bool IsSlotMajor() const { return SlotMajor(); }
   // kernel 的 conv/rec 行距：slot-major 均为 slot_stride；MTP 为各自行宽。
   size_t ConvSlotStride() const { return conv_slot_stride_; }
   size_t RecRowStride() const { return rec_row_stride_; }
-  // 同上，换算成池元素个数（kernel 参数按元素数传）。池恒 bf16。
+  // 同上，换算成池元素个数（kernel 参数按元素数传）。
+  // conv 区：**bf16 / fp16 同为 2 字节，所以两种激活 dtype 下 conv 池的字节布局与尺寸完全相同**，
+  //   这里按 TYPE_BF16 换算与按 fp16 换算结果一样。差别只在 kernel 怎么解释这 2 字节
+  //   （XpuGdnConv1dFwd/Update 的 fp16 分支按 F16* 读写，bf16 分支按 B16*）⇒ conv 池
+  //   不需要为 fp16 做任何布局改动。
+  // rec 区：按 RecPoolDtype()（见下），昆仑是 FP32 —— 与 conv 不同，它是真的会变的。
   size_t ConvSlotStrideElems() const { return conv_slot_stride_ / GetTypeSize(TYPE_BF16); }
-  size_t RecRowStrideElems() const { return rec_row_stride_ / GetTypeSize(TYPE_BF16); }
+  size_t RecRowStrideElems() const { return rec_row_stride_ / GetTypeSize(RecPoolDtype()); }
+
+  // 池内 rec state 的存储 dtype（与 conv 区独立）。
+  //   CUDA：bf16 —— Triton chunk/recurrent kernel 内部 fp32 累加、按池 dtype 回写。
+  //   昆仑：FP32 —— xfa::gated_delta_net 与 infer_ops::fused_recurrent_gated_delta_rule_packed_decode
+  //     的模板参数里 H/G/BETA 共用一个 T_AUX，实例化只有 (bf16 qkv, float aux)、(fp16,fp16)、
+  //     (fp32,fp32)，**没有 bf16 h0**；而 h0/ht 就是池行本身（就地更新），所以昆仑上池必须按
+  //     算子能接受的 dtype 存，否则每步都要在池与 fp32 中转缓冲之间来回 cast。
+  static constexpr DataType RecPoolDtype() {
+#ifdef ENABLE_KUNLUN
+    return TYPE_FP32;
+#else
+    return TYPE_BF16;
+#endif
+  }
 
   // KDA 的 GetKvCacheLayerOffsets 等价物：per-layer 纯字节 offset（无 base）。
   size_t ConvLayerOffset(int gdn_layer_idx) const;
@@ -107,8 +129,8 @@ class GdnBlockLayout : public BaseBlockCacheLayout {
   bool quiet_ = false;          // 跳过 geometry 日志（仅供取几何的临时实例）
   size_t num_slots_ = 0;        // N + 1
 
-  size_t conv_slot_bytes_ = 0;   // 每层 conv 区字节（conv_dim × conv_state_len × 2B）
-  size_t rec_slot_bytes_ = 0;    // 每层单版本 rec 区字节（HV × V × K × 2B，bf16）
+  size_t conv_slot_bytes_ = 0;   // 每层 conv 区字节（conv_dim × conv_state_len × 2B；bf16/fp16 同宽）
+  size_t rec_slot_bytes_ = 0;    // 每层单版本 rec 区字节（HV × V × K × GetTypeSize(RecPoolDtype())）
   size_t layer_stride_ = 0;      // 层基址步长
   size_t slot_stride_ = 0;       // 槽（块）步长 = num_gdn_layers_ × layer_stride_
   size_t conv_slot_stride_ = 0;  // kernel conv 行距（字节）
@@ -162,9 +184,10 @@ inline void GdnBlockLayout::Initialize(const BaseModelConfig& model_config, cons
   state_version_num_ = state_version_num;
   num_gdn_layers_ = num_gdn_layers;
   conv_slot_bytes_ = static_cast<size_t>(conv_dim) * static_cast<size_t>(ConvStateLen()) * GetTypeSize(TYPE_BF16);
-  // rec state 与 conv 同按 bf16 存（kernel 内部 fp32 累加，按池 dtype 回写）。
+  // rec state 按 RecPoolDtype() 存：CUDA 与 conv 同按 bf16（kernel 内部 fp32 累加、按池 dtype
+  // 回写）；昆仑按 FP32（GDN 算子没有 bf16 h0 实例，见 RecPoolDtype() 注释）。
   rec_slot_bytes_ = static_cast<size_t>(num_value_heads) * static_cast<size_t>(gdn.head_v_dim) *
-                    static_cast<size_t>(gdn.head_k_dim) * GetTypeSize(TYPE_BF16);
+                    static_cast<size_t>(gdn.head_k_dim) * GetTypeSize(RecPoolDtype());
   num_slots_ = num_usable_blocks + 1;  // +1 for slot 0 = NULL
   if (SlotMajor()) {
     // 非 MTP 与快照池：block b = slot b 的全层快照（1D 操作可整块拷贝）。

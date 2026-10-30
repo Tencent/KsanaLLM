@@ -15,6 +15,7 @@
 #include "device/device_utils.h"
 #include "model_loader/model_loader_utils.h"
 #include "models/base/utils.h"
+#include "models/quant/kunlun_int8_weight_quant.h"  // QuantizeWeightToInt8（enable_gdn_int8 的 W 侧）
 #include "models/qwen3_5/qwen3_5_config.h"
 
 namespace ksana_llm {
@@ -452,19 +453,33 @@ Status Qwen35WeightLoader::PostProcessFaLayer(std::unordered_map<std::string, Te
   Tensor gate_part(MemoryLocation::LOCATION_DEVICE, dtype, {query_dim, hidden});
   auto& fuse_stream = context_->device->GetMemoryManageStream();
 
+  // 逐头 [query | gate] 交织行，2D 行块拷贝解交织（设备抽象层 Memcpy2DAsync）。
+  [[maybe_unused]] auto deinterleave_query_gate = [&]() {
+    const size_t type_size = GetTypeSize(dtype);
+    const size_t row_bytes = hidden * type_size;
+    const size_t src_pitch = 2 * head_dim * row_bytes;
+    const size_t dst_pitch = head_dim * row_bytes;
+    const uint8_t* src_ptr = static_cast<const uint8_t*>(q.GetPtr<void>());
+    Memcpy2DAsync(query_part.GetPtr<void>(), dst_pitch, src_ptr, src_pitch, dst_pitch, num_heads,
+                  MEMCPY_DEVICE_TO_DEVICE, fuse_stream);
+    Memcpy2DAsync(gate_part.GetPtr<void>(), dst_pitch, src_ptr + dst_pitch, src_pitch, dst_pitch, num_heads,
+                  MEMCPY_DEVICE_TO_DEVICE, fuse_stream);
+  };
 #ifdef ENABLE_CUDA
-  // 逐头 [query | gate] 交织行，2D 行块拷贝解交织。
-  const size_t type_size = GetTypeSize(dtype);
-  const size_t row_bytes = hidden * type_size;
-  const size_t src_pitch = 2 * head_dim * row_bytes;
-  const size_t dst_pitch = head_dim * row_bytes;
-  const uint8_t* src_ptr = static_cast<const uint8_t*>(q.GetPtr<void>());
-  Memcpy2DAsync(query_part.GetPtr<void>(), dst_pitch, src_ptr, src_pitch, dst_pitch, num_heads,
-                MEMCPY_DEVICE_TO_DEVICE, fuse_stream);
-  Memcpy2DAsync(gate_part.GetPtr<void>(), dst_pitch, src_ptr + dst_pitch, src_pitch, dst_pitch, num_heads,
-                MEMCPY_DEVICE_TO_DEVICE, fuse_stream);
+  deinterleave_query_gate();
+  // 抽象层无 GetLastError 等价物，此诊断块仅 NVIDIA 构建保留。
+  {
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+      KLLM_LOG_ERROR << "Qwen3.5 PostProcessFaLayer CUDA error: " << cudaGetErrorString(err);
+      cudaGetLastError();
+    }
+  }
+#elif defined(ENABLE_KUNLUN)
+  // 昆仑：同样走 Memcpy2DAsync（设备抽象层已实现），无 CUDA 诊断。
+  deinterleave_query_gate();
 #else
-  return Status(RetCode::RET_INVALID_ARGUMENT, "PostProcessFaLayer requires CUDA");
+  return Status(RetCode::RET_INVALID_ARGUMENT, "PostProcessFaLayer requires CUDA or Kunlun");
 #endif
 
   const size_t key_dim = k.shape[0];
@@ -478,12 +493,19 @@ Status Qwen35WeightLoader::PostProcessFaLayer(std::unordered_map<std::string, Te
   MemcpyAsync(dst + query_part.GetTotalBytes() + k.GetTotalBytes(), v.GetPtr<void>(), v.GetTotalBytes(),
               MEMCPY_DEVICE_TO_DEVICE, fuse_stream);
 
+  // Kunlun keeps proj weights in the loaded [n, k] layout: MatMulLayer reads n = weight.shape[0]
+  // and calls XpuFcFusion with w_trans=true, so the transpose must be skipped — same guard as
+  // CommonMethod::process_attn_qkv_proj / process_attn_o_proj. Permuting here turned the gate
+  // proj into [k, n], so MatMulLayer reported n = hidden and produced [tokens, hidden] instead of
+  // [tokens, query_dim], tripping MlaOutputGateLayer's x==gate shape check.
+#ifndef ENABLE_KUNLUN
   common_weight_loader_->Permute2D(qkv, dev_rank);
   common_weight_loader_->Permute2D(gate_part, dev_rank);
   auto o_it = dev_weights_map.find(o_key);
   if (o_it != dev_weights_map.end()) {
     common_weight_loader_->Permute2D(o_it->second, dev_rank);
   }
+#endif
 
   dev_weights_map.insert_or_assign(fmt::format("model.layers.{}.self_attn.query_key_value.weight", layer_idx),
                                     std::move(qkv));
@@ -538,6 +560,44 @@ Status Qwen35WeightLoader::PostProcessInProjBA(std::unordered_map<std::string, T
         fmt::format("model.layers.{}.linear_attn.in_proj_ba.weight_scale_inv", layer_idx),
         dev_weights_map, dev_rank));
   }
+  return Status();
+}
+
+// in_proj_qkv + in_proj_z → in_proj_qkvz（dim0 vstack，顺序 qkv|z）。
+//
+// 默认路径：forward 侧用一次宽 N GEMM 出 [T, conv_dim + value_dim]，再用
+// xpukernel::split 沿 axis=1 拆回两块**稠密**布局。2 GEMM → 1 GEMM + 1 split。
+//
+// ⚠ **故意不含 in_proj_ba**：
+//   `use_fast_bfp16_fc` 的权重是 `XpuInitTeWeight` 按**整个张量**求一个 absmax ⇒ 一个
+//   fp32 scale。把 ba 并进来会让它共用 qkv 的大 scale，而 ba 只有 2*HV 列、幅值又小，
+//   量化步长被放大的比例直接作用在 sigmoid/softplus+exp 的衰减门上。ba 单独一个 GEMM
+//   的列数极少（2*HV = 32），开销可忽略。
+//   （同一理由也写在下方 INT8 量化块里：ba 从来都不参与量化。）
+//
+// 为什么融合后还必须 split 一次：conv1d / infer_ops::transpose / rms_norm_gated 三个消费方
+// 都假定输入稠密连续，而一次 GEMM 的输出是行主序按行交织的（T > 1 时与稠密布局不重合）。
+// xSGL 在融合投影之后同样跑一个 split/reshape/cat 把布局掰回稠密。
+//
+// 与 enable_gdn_int8 互斥：AutoMergeWeight 会 erase 输入 key，量化块按
+// in_proj_qkv / in_proj_z 逐名查找就再也找不到它们 —— 调用点在这种情况下回退并告警。
+Status Qwen35WeightLoader::PostProcessInProjQkvz(std::unordered_map<std::string, Tensor>& dev_weights_map,
+                                                 int layer_idx, int dev_rank, bool* merged) {
+  KLLM_CHECK_WITH_INFO(merged != nullptr, "PostProcessInProjQkvz: merged must not be null.");
+  *merged = false;
+  const std::string prefix = fmt::format("model.layers.{}.linear_attn.", layer_idx);
+  const std::string qkv_key = prefix + "in_proj_qkv.weight";
+  const std::string z_key = prefix + "in_proj_z.weight";
+  // 两把 key 任一缺失 = 本层不参与合并（可预期：非 GDN 层，或 checkpoint 未提供），
+  // 用 *merged = false 与「真的合并失败」（返回非 OK）区分开。
+  if (dev_weights_map.find(qkv_key) == dev_weights_map.end() ||
+      dev_weights_map.find(z_key) == dev_weights_map.end()) {
+    return Status();
+  }
+  // qkv 在前、z 在后 —— 与 module 侧 split_list = {conv_dim, value_dim} 严格对齐。
+  STATUS_CHECK_RETURN(common_weight_loader_->AutoMergeWeight({qkv_key, z_key}, prefix + "in_proj_qkvz.weight",
+                                                             dev_weights_map, dev_rank));
+  *merged = true;
   return Status();
 }
 
@@ -615,6 +675,50 @@ Status Qwen35WeightLoader::PostProcessModelWeights(std::unordered_map<std::strin
     KLLM_LOG_INFO << fmt::format("Qwen3.5 PostProcess GDN in_proj ba merge done: {} layers", merged_count);
   }
 
+  // --- in_proj_qkv / z 二合一（昆仑专属，默认路径）---
+  // **不含 ba**：见 PostProcessInProjQkvz 的说明。
+  // 位置放在 in_proj_ba 合并之后只是沿用原有顺序，二者已无依赖关系。转置循环对
+  // `.linear_attn.in_proj_` 的 key 在昆仑上是 no-op（#ifndef ENABLE_KUNLUN），
+  // 所以合并出的 in_proj_qkvz.weight 保持 HF [n, k] 布局，与 MatMulLayer 的 w_trans=true 一致。
+  //
+  // 与 enable_gdn_int8 **可以共存**：合并发生在量化**之前**，量化块会按
+  // in_proj_qkvz 这个新 key 量化合并后的权重。INT8 是 per-output-channel scale，
+  // 合并后每个输出通道仍有自己的 scale ⇒ 与分别量化数值等价。
+  // 权重缺失时 PostProcessInProjQkvz 报 "跳过"（*merged = false），module 侧按
+  // in_proj_qkvz.weight 是否存在自动回退到三次独立 GEMM；而合并**失败**直接上抛 ——
+  // 两者不能混为一谈，否则一个可预期的 checkpoint 差异和一个真实的加载错误在日志里长得一样。
+#ifdef ENABLE_KUNLUN
+  if (model_config_->gdn != nullptr) {
+    const int num_layers = static_cast<int>(qwen3_5_config->num_layer);
+    // 期望值 = 本模型的 LA（GDN）层数；full-attention / nextn 层本来就没有 in_proj_*。
+    int expected = 0;
+    std::vector<int> skipped_layers;
+    for (int i = 0; i < num_layers; ++i) {
+      if (!model_config_->gdn->IsFullAttentionLayer(static_cast<uint32_t>(i))) ++expected;
+    }
+    int merged_count = 0;
+    for (int i = 0; i < num_layers; ++i) {
+      bool merged = false;
+      STATUS_CHECK_RETURN(PostProcessInProjQkvz(dev_weights_map, i, dev_rank, &merged));
+      if (merged) {
+        ++merged_count;
+      } else if (!model_config_->gdn->IsFullAttentionLayer(static_cast<uint32_t>(i))) {
+        skipped_layers.push_back(i);
+      }
+    }
+    if (merged_count == expected) {
+      KLLM_LOG_INFO << fmt::format("Qwen3.5 PostProcess GDN in_proj qkvz merge done: {} layers", merged_count);
+    } else {
+      // 半融合会让同一模型里既有「一次宽 N GEMM + split」又有「三次独立 GEMM」：性能与数值
+      // 都不可预期，所以这里必须点出来是哪些层没合。
+      KLLM_LOG_WARNING << fmt::format(
+          "Qwen3.5 PostProcess GDN in_proj qkvz merge: {} of {} GDN layers merged; layers {} keep the 3-GEMM path "
+          "(check in_proj_qkv/in_proj_z presence in the checkpoint).",
+          merged_count, expected, Vector2Str(skipped_layers));
+    }
+  }
+#endif
+
   // --- MLP 权重转置（MatMulLayer 用 CUBLAS_OP_N，需物理转置为 [in, out]）---
   {
     std::vector<std::string> all_keys;
@@ -627,16 +731,25 @@ Status Qwen35WeightLoader::PostProcessModelWeights(std::unordered_map<std::strin
       const bool is_gate = (key.find(".mlp.gate_proj.weight") != std::string::npos);
       const bool is_up = (key.find(".mlp.up_proj.weight") != std::string::npos);
       const bool is_down = (key.find(".mlp.down_proj.weight") != std::string::npos);
-      // GDN 投影走 MatMulLayer(CUBLAS_OP_N)，HF 的 [out,in] 需转置为 [in,out]。
+      // GDN 投影 / down_proj 走 MatMulLayer：CUDA 用 CUBLAS_OP_N，HF 的 [out,in] 需转置为
+      // [in,out]；Kunlun 的 MatMulLayer 反而要求保持 [n,k]（见下方 guard）。
       const bool is_gdn_proj = (key.find(".linear_attn.in_proj_") != std::string::npos) ||
                                (key.find(".linear_attn.out_proj.") != std::string::npos);
       if (!is_gate && !is_up && !is_down && !is_gdn_proj) continue;
       if (key.find("weight_scale") != std::string::npos) continue;
+      // 载入期 INT8 量化产生的 1-D scale（下面的 enable_gdn_int8 块）。它含
+      // `.linear_attn.in_proj_`，会被当成 is_gdn_proj 匹配上；当前量化块排在转置之后，
+      // 加上这行是为了让"量化必须在转置之后"这条不变量即使被改动也不会静默出错。
+      if (key.find(".int8_scale") != std::string::npos) continue;
       // FP8 走 BlockwiseMatMulLayer 需 [out,in]（不转置），仅 bf16 MatMulLayer 需转置。
       if (dev_weights_map[key].dtype == DataType::TYPE_FP8_E4M3) continue;
 
+      // Kunlun MatMulLayer keeps the loaded [n, k] layout (w_trans=true), so skip Permute2D —
+      // same guard as CommonMethod::process_mlp_down_proj and the GDN proj methods.
+#ifndef ENABLE_KUNLUN
       common_weight_loader_->Permute2D(dev_weights_map[key], dev_rank);
       ++transposed_count;
+#endif
     }
 
 #ifdef ENABLE_CUDA
@@ -650,6 +763,115 @@ Status Qwen35WeightLoader::PostProcessModelWeights(std::unordered_map<std::strin
     KLLM_LOG_INFO << "Qwen3.5 PostProcess transpose done: " << transposed_count << " weights transposed";
   }
 
+  // --- GDN 投影 INT8 量化（yaml setting.global.enable_gdn_int8，默认关；昆仑专属）---
+  //
+  // 只量化 **in_proj_qkv / in_proj_z / out_proj**：
+  //   * **in_proj_ba 不量化**：0.8B 上它只有 n = 2*HV = 32 列，GEMM 小到可忽略，而它喂的是
+  //     sigmoid/softplus+exp 的衰减门 —— 量化只有精度风险没有收益。
+  //   * **in_proj_qkv 与 in_proj_z 默认不融合成一个权重**：层内 proj_ws_ 只是 hidden_buffer_1
+  //     上的一块边界区域，两者各写**稠密、顺序拼接**的块，而一次 GEMM 的输出是行主序
+  //     [T, conv+value]（按行交错）—— T>1 会整段错位（乱码）。详见
+  //     gated_deltanet_attention.h 里 in_proj_qkv_ 的说明。
+  //     投影二合一是默认路径（见上方合并块），这里量化**合并后**的
+  //     in_proj_qkvz，因此下面按开关切换量化名单。二者可共存：
+  //     合并发生在量化之前，且 INT8 是 per-output-channel scale ⇒ 数值等价。
+  //
+  // 量化后 MatMulLayerFactory 会把这些 Linear 自动路由到 KunlunInt8MatMulLayer
+  // （激活的 per-token 量化在 kernel 内做），forward 侧无需改动。
+  //
+  // 位置约束：**必须在上面那个 MLP/GDN 转置循环之后** —— 量化会新增 `{name}.int8_scale`
+  // 这个 key，它含 `.linear_attn.in_proj_`，会被该循环的 is_gdn_proj 匹配上（NVIDIA 侧会对
+  // 一个 1-D [n] 张量调 Permute2D）。
+  //
+  // 不量化：conv1d（无 INT8 算子；xSGL 也硬编码 quant_config=None 并临时关掉 fast-bfp16）与
+  // GDN core（conv/gating/delta rule/rms_norm_gated 全是非 GEMM，且 g/beta 与 rec state 的
+  // 契约是 FP32）。FP8/其它 dtype 的权重按 dtype 跳过 —— FP8 走 BlockwiseMatMulLayer 的
+  // [out,in]+block scale 布局，与 INT8 的 [n,k]+per-channel scale 不兼容。
+#ifdef ENABLE_KUNLUN
+  if (runtime_config_.enable_gdn_int8) {
+    const int num_layers = static_cast<int>(qwen3_5_config->num_layer);
+    // 投影二合一是默认路径，所以量化合并后的 in_proj_qkvz（不是原来的 qkv/z 两个 key）。
+    // 若该层没有合并成功（权重缺失），in_proj_qkvz 找不到会直接 continue，此时 qkv/z 保持
+    // 未量化 —— 与 module 侧的回退一致（module 也按 in_proj_qkvz 是否存在决定走哪条）。
+    const std::vector<std::string> projections = {"in_proj_qkvz", "out_proj"};
+    int quantized = 0;
+    int skipped = 0;
+    for (int i = 0; i < num_layers; ++i) {
+      const std::string prefix = fmt::format("model.layers.{}.linear_attn.", i);
+      for (const std::string& proj : projections) {
+        const std::string key = prefix + proj + ".weight";
+        auto it = dev_weights_map.find(key);
+        if (it == dev_weights_map.end()) continue;
+        if (it->second.dtype != DataType::TYPE_BF16 && it->second.dtype != DataType::TYPE_FP16) {
+          KLLM_LOG_WARNING << fmt::format("enable_gdn_int8: skip {} (dtype {} is neither BF16 nor FP16)", key,
+                                          static_cast<int>(it->second.dtype));
+          ++skipped;
+          continue;
+        }
+        STATUS_CHECK_RETURN(QuantizeWeightToInt8(context_, dev_weights_map, key));
+        ++quantized;
+      }
+    }
+    KLLM_LOG_INFO << fmt::format("Qwen3.5 PostProcess GDN int8 quant done: {} projections (skipped {})", quantized,
+                                 skipped);
+  }
+#endif
+
+  // --- 稠密 MLP 的 INT8 量化（yaml setting.global.enable_mlp_int8，默认关；昆仑专属）---
+  //
+  // 量化 **gate_up_proj**（[2*inter, hidden]）与 **down_proj**（[hidden, inter]）两个权重。
+  // 为什么只有这两个：它们就是稠密 MLP 的全部 GEMM；`gate_proj`/`up_proj` 此时已经被上面的
+  // gate_up 合并消掉了（merged key 不含 `.mlp.up_proj.weight` 子串，所以不会被转置循环误判）。
+  //
+  // **MLP 的算子融合不需要新代码**，它已经是融合态：
+  //   * gate+up 在权重加载期并成一个 `gate_up_proj` ⇒ 1 次 GEMM（不是 2 次）；
+  //   * 激活走 `SiluMulLayer::ForwardFusedT` → `XpuRowBasedSiluMul`，**单个 kernel** 完成
+  //     「按行切半 + silu + 乘」（`TwoLayeredFFN` 里 `fuse_gate_up_proj_ == true` 就只调它，
+  //     不走 split / silu / mul 三次）；
+  //   * INT8 路径把 **per-token 激活量化融进 GEMM 的 epilogue**（`XpuInt8ScaledMM` 内部先
+  //     `quant2d` 再 `fc_fusion`，scale_a_mode=1 逐 token / scale_b_mode=1 逐通道反量化），
+  //     所以开这个开关后整条 MLP 是「INT8 GEMM(含量化) → 融合 silu_mul → INT8 GEMM(含量化)」，
+  //     和 xSGL 的 `fused_w8a8_int8_mlp` 是同一套算子序列。
+  //
+  // 位置约束：与 GDN 那条同理，必须在**转置循环之后** —— 量化会新增 `{name}.int8_scale`，
+  // 而它含 `.mlp.down_proj.weight` 子串会被转置循环的 is_down 匹配上（NVIDIA 侧会对 1-D
+  // 张量调 Permute2D）。转置循环里已有 `key.find(".int8_scale") != npos` 的守卫兜住这一点。
+  //
+  // 注意：MLP 权重在昆仑上保持 HF 的 [n, k]（不转置），正好是 KunlunInt8MatMulLayer /
+  // XpuInt8ScaledMM 要求的 `w [n, k]` + trans_b=true 布局，所以量化前无需任何重排。
+#ifdef ENABLE_KUNLUN
+  if (runtime_config_.enable_mlp_int8) {
+    const int num_layers = static_cast<int>(qwen3_5_config->num_layer);
+    const std::vector<std::string> projections = {"gate_up_proj", "down_proj"};
+    int quantized = 0;
+    int skipped = 0;
+    for (int i = 0; i < num_layers; ++i) {
+      const std::string prefix = fmt::format("model.layers.{}.mlp.", i);
+      for (const std::string& proj : projections) {
+        const std::string key = prefix + proj + ".weight";
+        auto it = dev_weights_map.find(key);
+        if (it == dev_weights_map.end()) continue;
+        if (it->second.dtype != DataType::TYPE_BF16 && it->second.dtype != DataType::TYPE_FP16) {
+          KLLM_LOG_WARNING << fmt::format("enable_mlp_int8: skip {} (dtype {} is neither BF16 nor FP16)", key,
+                                          static_cast<int>(it->second.dtype));
+          ++skipped;
+          continue;
+        }
+        STATUS_CHECK_RETURN(QuantizeWeightToInt8(context_, dev_weights_map, key));
+        ++quantized;
+      }
+    }
+    KLLM_LOG_INFO << fmt::format("Qwen3.5 PostProcess MLP int8 quant done: {} weights (skipped {})", quantized,
+                                 skipped);
+    // `QuantizeWeightToInt8` 对**不存在的 key 是静默 no-op**，所以权重名写错时这里会安静地
+    // 什么都没做、而开关看起来"生效了"。稠密模型的 MLP 必然有这两个权重，量化到 0 个就是 bug。
+    if (quantized == 0) {
+      KLLM_LOG_WARNING << "enable_mlp_int8 is ON but no MLP weight was quantized — check the weight names "
+                          "(expected model.layers.*.mlp.{gate_up_proj,down_proj}.weight).";
+    }
+  }
+#endif
+
   // --- FA 投影打包 ---
   {
     const int num_layers = static_cast<int>(qwen3_5_config->num_layer);
@@ -660,7 +882,12 @@ Status Qwen35WeightLoader::PostProcessModelWeights(std::unordered_map<std::strin
       if (dev_weights_map.find(fmt::format("model.layers.{}.self_attn.q_proj.weight", i)) == dev_weights_map.end())
         continue;
       Status st = PostProcessFaLayer(dev_weights_map, i, dev_rank);
-      if (st.OK()) ++packed_count;
+      if (st.OK()) {
+        ++packed_count;
+      } else {
+        // 失败必须报出来，否则 FA 层会拿到未初始化的 query_key_value / attn_gate。
+        KLLM_LOG_ERROR << fmt::format("Qwen3.5 PostProcessFaLayer layer {} failed: {}", i, st.GetMessage());
+      }
     }
     KLLM_LOG_INFO << fmt::format("Qwen3.5 PostProcess attn pack done: {} FullAttention layers", packed_count);
   }
@@ -671,6 +898,40 @@ Status Qwen35WeightLoader::PostProcessModelWeights(std::unordered_map<std::strin
   if (dev_weights_map.find("lm_head.weight") != dev_weights_map.end()) {
     weight_method_->GetCommonMethod()->process_lm_head(dev_weights_map, "lm_head.", dev_rank);
   }
+
+  // --- lm_head 的 INT8 量化（yaml setting.global.enable_lm_head_int8，默认关；昆仑专属）---
+  //
+  // **位置必须在 process_lm_head 之后**：`process_lm_head` 是权重布局的最后一道工序
+  // （昆仑上是 no-op，因为 `Permute2D` 被 `#ifndef ENABLE_KUNLUN` 跳过），量化要读最终布局。
+  //
+  // 布局恰好合规：`load_lm_head` 得到 [vocab/tp, hidden]（= `w [n, k]`），昆仑不转置，
+  // 正是 KunlunInt8MatMulLayer / XpuInt8ScaledMM 要求的 `w [n, k]` + trans_b=true。
+  //
+  // **与 embed_tokens 的 tie 是安全的**：`load_lm_head` 走 `TensorParallelSplit` /
+  // `LmHeadTensorParallelSplit`，**新建**一个 device 张量（不是共享 embed 的 buffer），而且
+  // `QuantizeWeightToInt8` 也是新建 INT8 张量后替换 map 里那一项 —— 两边的 embed 查找
+  // （`XpuEmbeddingLookup<T>` 要 bf16/fp16）读的仍是原来那份 bf16/fp16 buffer，不受影响。
+  //
+  // forward 侧无需改动：lm_head 就是一个 `Linear("lm_head.weight", ...)`
+  // （common_model.cpp:203），MatMulLayerFactory 看到 (TYPE_INT8, weight_scales != nullptr)
+  // 就自动路由到 KunlunInt8MatMulLayer（per-token 激活量化在 kernel 内做）。
+#ifdef ENABLE_KUNLUN
+  if (runtime_config_.enable_lm_head_int8) {
+    const std::string key = "lm_head.weight";
+    auto it = dev_weights_map.find(key);
+    if (it == dev_weights_map.end()) {
+      KLLM_LOG_WARNING << "enable_lm_head_int8 is ON but lm_head.weight is not in the weight map "
+                          "(non-sampling node?); nothing quantized.";
+    } else if (it->second.dtype != DataType::TYPE_BF16 && it->second.dtype != DataType::TYPE_FP16) {
+      KLLM_LOG_WARNING << fmt::format("enable_lm_head_int8: skip {} (dtype {} is neither BF16 nor FP16)", key,
+                                      static_cast<int>(it->second.dtype));
+    } else {
+      STATUS_CHECK_RETURN(QuantizeWeightToInt8(context_, dev_weights_map, key));
+      KLLM_LOG_INFO << fmt::format("Qwen3.5 PostProcess lm_head int8 quant done: [{}]",
+                                   Vector2Str(std::vector<size_t>(dev_weights_map[key].shape)));
+    }
+  }
+#endif
 
   // Full inventory: 层创建时报缺 key 时的排查入口（DEBUG 级，不进生产日志）。
   for (const auto& [name, tensor] : dev_weights_map) {

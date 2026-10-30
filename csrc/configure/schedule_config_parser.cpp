@@ -328,6 +328,15 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
                        "setting.global.enable_cuda_graph and setting.global.enable_kunlun_mixed_forward cannot "
                        "be enabled at the same time; set enable_kunlun_mixed_forward to false when using cuda graph");
 #endif
+  // Kunlun Qwen3.5 GDN INT8 (W8A8) 投影。与 enable_moe_int8 同形：yaml 字段，默认关。
+  runtime_config_.enable_gdn_int8 =
+      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_gdn_int8", false);
+  // Kunlun 稠密 MLP INT8 (W8A8)：gate_up_proj / down_proj 的载入期量化。同上，默认关。
+  runtime_config_.enable_mlp_int8 =
+      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_mlp_int8", false);
+  // Kunlun lm_head INT8 (W8A8)：单独一个开关（它是三个里精度风险最高的）。同上，默认关。
+  runtime_config_.enable_lm_head_int8 =
+      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_lm_head_int8", false);
   ParseKunlunFastBfp16Fc(yaml_reader);
   YAML::Node cuda_graph_bs_node = yaml_reader.GetSequence(yaml_reader.GetRootNode(), "setting.global.cuda_graph_bs");
   if (cuda_graph_bs_node.IsSequence()) {
@@ -737,6 +746,28 @@ static bool VisualModelRewritesImagePrefix(const std::string &model_type) {
 }
 
 Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseModelConfig &model_config) {
+  // setting.global.force_fp16：整模型按 FP16 跑，权重在**加载期**统一转换
+  // （Qwen35WeightLoader::CastGdnFp32ParamsAndTargetDtype 把 dev_weights_map 里所有
+  //  fp16/bf16/fp32 权重都转成 target_dtype，weight_scale* 保持 FP32、A_log/dt_bias 强制 FP32）。
+  //
+  // 只改 weight_data_type 一处就够：inter_data_type（= weight_data_type）、hidden/shared buffer
+  // 的 dtype、MatMulLayer / MoE 的分派、KV cache 的 auto dtype、以及 loader 的转换目标
+  // 全部由它派生 ⇒ 跑起来与"原生 fp16 checkpoint"不可区分。
+  // **必须放在 ParseRuntimeConfig 之前**：kv_cache_dtype 的 auto 分支会读它，晚改就会读到旧 dtype。
+  //
+  // FP8 显式拒绝：FP8 权重走 BlockwiseMatMulLayer（[out,in] + block scale 布局），转换会破坏它；
+  // 而 CastGdnFp32ParamsAndTargetDtype 本来就跳过非 fp16/bf16/fp32 的权重 —— 那样会留下
+  // 半 fp16 半 fp8 的混合态，比直接拒绝更难查。
+  if (yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.force_fp16", false)) {
+    if (model_config.weight_data_type == DataType::TYPE_FP8_E4M3) {
+      KLLM_LOG_WARNING << "force_fp16 ignored: checkpoint is FP8 (BlockwiseMatMulLayer needs FP8 weights).";
+    } else if (model_config.weight_data_type != DataType::TYPE_FP16) {
+      KLLM_LOG_WARNING << "force_fp16: weight_data_type " << GetTypeString(model_config.weight_data_type)
+                       << " -> fp16 (all weights are converted at load time).";
+      model_config.weight_data_type = DataType::TYPE_FP16;
+    }
+  }
+
   ParseRuntimeConfig(yaml_reader, model_config);
   ParseBatchSchedulerConfig(yaml_reader, model_config);
 
@@ -855,6 +886,19 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
   if (model_config.mla != nullptr) {
     if (cache_manager_config_.enable_batch_shared) {
       KLLM_LOG_WARNING << "IntraBatchPrefixCaching not support MLA Model, will change enable_batch_shared as false";
+      cache_manager_config_.enable_batch_shared = false;
+    }
+  }
+  // linear attention 只有实现了 batch shared 的 hidden 态对称点的 module 才能参与去重：
+  // GatedDeltaNetAttention（qwen3_5 / qwen3_5_moe，BaseModelConfig::gdn 已绑定）已按
+  // "投影/out_proj 留 dedup + core 按 full 跑"补齐。其余 linear-attn 变体（Kimi KDA、
+  // GLM5-next 等只置 use_linear_attn、不绑 gdn）没有这套对称点：它们的 conv/rec state 是
+  // 每请求一行的累积量，消费端的初态必须靠重放共享前缀才正确，去重会让 state 与 dedup
+  // 布局不自洽（静默错位，不会报错）。这里直接关掉。
+  if (model_config.use_linear_attn && model_config.gdn == nullptr) {
+    if (cache_manager_config_.enable_batch_shared) {
+      KLLM_LOG_WARNING << "IntraBatchPrefixCaching not support this linear-attention model (no batch-shared "
+                          "gather/restore symmetry), will change enable_batch_shared as false";
       cache_manager_config_.enable_batch_shared = false;
     }
   }
@@ -1661,6 +1705,49 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
     KLLM_LOG_WARNING << "enable_fast_xbfp16_attn requested but inter_data_type is not BF16; disabling it.";
     runtime_config_.enable_fast_xbfp16_attn = false;
   }
+  // GDN INT8 投影（setting.global.enable_gdn_int8）只建立在昆仑的 klx_int8_scaled_mm 上，而该
+  // kernel 只有 bf16/fp16 激活的实例化（KunlunInt8MatMulLayer::Forward 的 DISPATCH_BY_2_DTYPE）。
+  // 同上一段：在这里（yaml 开关与 inter_data_type 都已知的最早点）解析成一致的终值，避免下游
+  // 各层看到不同状态。FP8 模型另在权重加载期按权重 dtype 跳过（那边才拿得到 dtype）。
+#ifdef ENABLE_KUNLUN
+  if (runtime_config_.enable_gdn_int8 && runtime_config_.inter_data_type != DataType::TYPE_BF16 &&
+      runtime_config_.inter_data_type != DataType::TYPE_FP16) {
+    KLLM_LOG_WARNING << "enable_gdn_int8 requested but inter_data_type is neither BF16 nor FP16; disabling it.";
+    runtime_config_.enable_gdn_int8 = false;
+  }
+#else
+  if (runtime_config_.enable_gdn_int8) {
+    KLLM_LOG_WARNING << "enable_gdn_int8 is Kunlun-only (klx_int8_scaled_mm); disabling it.";
+    runtime_config_.enable_gdn_int8 = false;
+  }
+#endif
+  // MLP INT8（setting.global.enable_mlp_int8）与 GDN 那条共用同一个 kernel
+  // （klx_int8_scaled_mm / KunlunInt8MatMulLayer），约束完全一样，照抄一遍。
+#ifdef ENABLE_KUNLUN
+  if (runtime_config_.enable_mlp_int8 && runtime_config_.inter_data_type != DataType::TYPE_BF16 &&
+      runtime_config_.inter_data_type != DataType::TYPE_FP16) {
+    KLLM_LOG_WARNING << "enable_mlp_int8 requested but inter_data_type is neither BF16 nor FP16; disabling it.";
+    runtime_config_.enable_mlp_int8 = false;
+  }
+#else
+  if (runtime_config_.enable_mlp_int8) {
+    KLLM_LOG_WARNING << "enable_mlp_int8 is Kunlun-only (klx_int8_scaled_mm); disabling it.";
+    runtime_config_.enable_mlp_int8 = false;
+  }
+#endif
+  // lm_head INT8（setting.global.enable_lm_head_int8）：同上，共用同一个 kernel 与约束。
+#ifdef ENABLE_KUNLUN
+  if (runtime_config_.enable_lm_head_int8 && runtime_config_.inter_data_type != DataType::TYPE_BF16 &&
+      runtime_config_.inter_data_type != DataType::TYPE_FP16) {
+    KLLM_LOG_WARNING << "enable_lm_head_int8 requested but inter_data_type is neither BF16 nor FP16; disabling it.";
+    runtime_config_.enable_lm_head_int8 = false;
+  }
+#else
+  if (runtime_config_.enable_lm_head_int8) {
+    KLLM_LOG_WARNING << "enable_lm_head_int8 is Kunlun-only (klx_int8_scaled_mm); disabling it.";
+    runtime_config_.enable_lm_head_int8 = false;
+  }
+#endif
   // The xbf16 fast path's deferred full-batch merge writes 2*total_q*H*v_head elements
   // contiguously into hidden_buffer_1 (cast o_new‖o_prefix back to bf16 in ONE kernel;
   // see flash_mla_attention_layer.cpp:459-460). hidden_buffer_1 is sized at

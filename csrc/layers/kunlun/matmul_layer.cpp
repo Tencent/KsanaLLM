@@ -76,6 +76,13 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
   int64_t k = static_cast<int64_t>(input.shape[1]);
   int64_t n = static_cast<int64_t>(weight.shape[0]);  // w is [n, k], so n = dim 0
 
+  // SwiGLU 折进 epilogue 时输出只写一半（见 MatMulBaseLayer::SetSwigluEpilogue）。
+  if (swiglu_epilogue_ && (n % 2) != 0) {
+    return Status(RET_INVALID_ARGUMENT,
+                  fmt::format("MatMulLayer swiglu epilogue requires even n, got n={}", n));
+  }
+  const int64_t n_out = swiglu_epilogue_ ? (n / 2) : n;
+
   const T* x = input.GetPtr<T>();
   const T* w = weight.GetPtr<T>();
 
@@ -106,11 +113,11 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
     y = fp32_out_bf16_.GetPtr<T>();
   }
   auto finish = [&]() -> Status {
-    output.shape = {static_cast<size_t>(m), static_cast<size_t>(n)};
+    output.shape = {static_cast<size_t>(m), static_cast<size_t>(n_out)};
     if (fp32_out) {
       auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(
           context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
-      const int ret = XpuCast<T, float>(xpuctx, y, output.GetPtr<float>(), m * n);
+      const int ret = XpuCast<T, float>(xpuctx, y, output.GetPtr<float>(), m * n_out);
       if (ret != 0) {
         return Status(RET_RUNTIME_FAILED, fmt::format("XpuCast bf16->fp32 failed ret={}", ret));
       }
@@ -146,7 +153,9 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
       if (pret != 0) {
         return Status(RET_RUNTIME_FAILED, fmt::format("XpuInitTePerToken failed ret={}", pret));
       }
-      int ret = XpuFcFusionXbf16(xctx, a_xbf16, a_scale, w, weight_scale_.GetPtr<float>(), y, m, n, k);
+      int ret = swiglu_epilogue_
+                    ? XpuFcFusionXbf16Swiglu(xctx, a_xbf16, a_scale, w, weight_scale_.GetPtr<float>(), y, m, n, k)
+                    : XpuFcFusionXbf16(xctx, a_xbf16, a_scale, w, weight_scale_.GetPtr<float>(), y, m, n, k);
       if (ret != 0) {
         return Status(RET_RUNTIME_FAILED, fmt::format("XpuFcFusionXbf16 failed ret={}", ret));
       }
@@ -157,6 +166,14 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
   // w_trans=true: xBLAS 将 weight 视为 [n,k] 的转置 → 逻辑 [k,n]，
   // 内层沿 k 维归约时 weight 的访存 stride=1（因为 weight 在内存中是 [n,k] 行主序，k 维是内层维）。
   // 这与 xSGLang 的 I28Args 优化一致。
+  //
+  // ⚠ swiglu_epilogue_ 只可能在 fast-bfp16 分支成立（见 MatMulLayer::SetSwigluEpilogue）：
+  //   IEEE bf16/fp16 的 SWISH_GLU epilogue 本平台不支持。若该不变量被打破，这里必须
+  //   报错 —— n_out 已按半宽算过，继续下去会静默产出错误形状。
+  if (swiglu_epilogue_) {
+    return Status(RET_RUNTIME_FAILED,
+                  "MatMulLayer: the SwiGLU epilogue is only supported on the fast-bfp16 (xbf16) path.");
+  }
   int ret = XpuFcFusion<T, T, T>(xctx, x, w, y, m, n, k,
                                  /*x_trans=*/false, /*w_trans=*/true,
                                  /*x_maxptr=*/nullptr, /*w_maxptr=*/nullptr, /*y_maxptr=*/nullptr);

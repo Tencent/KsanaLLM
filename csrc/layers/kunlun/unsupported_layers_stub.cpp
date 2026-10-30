@@ -99,10 +99,8 @@ Status CompressorLayer::ForwardDecodeC128(const Tensor*, const Tensor*, const Te
   KLLM_THROW("CompressorLayer::ForwardDecodeC128: the V4 C128 compressor is not implemented on Kunlun.");
 }
 
-// MlaOutputGateLayer
-Status MlaOutputGateLayer::Forward(const Tensor*, const Tensor*, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("MlaOutputGateLayer not supported on Kunlun.");
-}
+// MlaOutputGateLayer（Qwen3.5 attn_output_gate）：实现见
+// csrc/layers/kunlun/mla_output_gate_layer.cpp（此处不提供 stub）。
 
 // SituMulLayer
 Status SituMulLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -113,26 +111,9 @@ Status SituMulLayer::Forward(const Tensor*, Tensor*, const LayerExecContext&) {
   KLLM_THROW("SituMulLayer not supported on Kunlun.");
 }
 
-// GatedDeltaNetLayer（Qwen3.5 linear attention）
-Status GatedDeltaNetLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
-                                std::shared_ptr<Context> context, int rank) {
-  return BaseLayer::Init(parameters, runtime_config, context, rank);
-}
-size_t GatedDeltaNetLayer::GetWorkspaceSize() { return 0; }
-Status GatedDeltaNetLayer::ForwardPrefill(const GdnPrefillInputs&, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("GatedDeltaNetLayer not supported on Kunlun.");
-}
-Status GatedDeltaNetLayer::ForwardDecode(const GdnDecodeInputs&, Tensor*, const LayerExecContext&) {
-  KLLM_THROW("GatedDeltaNetLayer not supported on Kunlun.");
-}
-// GatedDeltaNetAttention（Qwen3.5 linear attention 模型侧壳）
-GatedDeltaNetAttention::GatedDeltaNetAttention(int, LayerCreationContext&, ModelCreationConfig&)
-    : layer_(std::make_unique<GatedDeltaNetLayer>()) {}
-
-Status GatedDeltaNetAttention::Forward(std::vector<Tensor>&, std::vector<Tensor>&, ForwardingContext&,
-                                       Qwen35SharedAttentionMeta&, Qwen35FlashAttentionMeta&) {
-  KLLM_THROW("GatedDeltaNetAttention not supported on Kunlun.");
-}
+// GatedDeltaNetLayer / GatedDeltaNetAttention（Qwen3.5 linear attention）：实现见
+// csrc/layers/kunlun/gated_deltanet_layer.cpp +
+// csrc/modules/attention/gated_deltanet_attention.cpp（ENABLE_KUNLUN 分支）。
 
 void LaunchEngramDequant(const void* /*fp8_data*/, const void* /*e8m0_scale*/, void* /*bf16_out*/,
                          int64_t /*element_num*/, int /*block_size*/, void* /*stream*/) {

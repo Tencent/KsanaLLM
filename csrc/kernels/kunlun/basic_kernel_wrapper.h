@@ -128,6 +128,13 @@ int XpuSilu(xpytorch::xpu::api::Context* ctx, const T* x, T* y, int64_t len);
 template <typename T>
 int XpuSiluMul(xpytorch::xpu::api::Context* ctx, const T* input, const T* gate, T* output, int64_t m, int64_t n);
 
+// gated sigmoid: y[i] = x[i] * sigmoid(gate[i])（elementwise，x/gate/y 同长）。
+// y 可与 x 同址 —— infer_ops::sigmoid_gate 的文档明确支持 in-place（y == x1），
+// attn_output_gate 的调用点正是这个形态。gate 只读，不会被改写。
+// 注：该算子在 x1_len != x2_len 时是 headwise 广播模式，本封装只暴露 elementwise。
+template <typename T>
+int XpuSigmoidGate(xdnn::Context* ctx, const T* x, const T* gate, T* y, int64_t len);
+
 // row_based gated_silu: input [m, 2n] → output [m, n]; output = silu(left_half) * right_half
 template <typename T>
 int XpuRowBasedSiluMul(xdnn::Context* ctx, const T* input, T* output, int64_t m, int64_t n);
@@ -178,8 +185,16 @@ int XpuInitTePerToken(xdnn::Context* ctx, const ksana_llm::bfloat16* x, void* y_
 
 // xblas::fc_fusion on NdScaleTensor<xbfloat16> (xsglang klx_initte_per_token_gemm_kernel).
 // a is [m,k] xbf16, b is [n,k] xbf16, y is IEEE bf16 [m,n].
+// a_scale（来自 XpuInitTePerToken）/ b_scale（来自 XpuInitTeWeight）**都是必填**，
+// 传 nullptr 直接返回 -1，不会落到 kernel。
 int XpuFcFusionXbf16(xdnn::Context* ctx, const void* a_xbf16, const float* a_scale, const void* b_xbf16,
                      const float* b_scale, ksana_llm::bfloat16* y, int64_t m, int64_t n, int64_t k);
+
+// XpuFcFusionXbf16 的 SwiGLU 融合版本：同一路径，epilogue 换成 SWISH_GLU、输出 [m, n/2]。
+// 半区约定：gate 在前（与 fast_swiglu(turn=true) 一致，已设备验证）。n 必须是偶数。
+// a_scale / b_scale 同样都是必填。
+int XpuFcFusionXbf16Swiglu(xdnn::Context* ctx, const void* a_xbf16, const float* a_scale, const void* b_xbf16,
+                           const float* b_scale, ksana_llm::bfloat16* y, int64_t m, int64_t n, int64_t k);
 
 // ── Utility ops (XSGLANG-aligned) ─────────────────────────────────────────────
 

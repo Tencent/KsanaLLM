@@ -58,6 +58,15 @@ Status KunlunInt8MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight
   int64_t k = static_cast<int64_t>(input.shape[1]);
   int64_t n = static_cast<int64_t>(weight.shape[0]);
 
+  // weight_scales 是**借用指针**（Linear 持有权重时会自持一份拷贝，见 modules/basic/linear.cpp）。
+  // 这里再校验一次 dtype / 长度：scale 与输出通道数不一致时，XpuInt8ScaledMM 仍会按 n 个
+  // scale 去读，读到的东西无意义且不会报错。
+  KLLM_CHECK_WITH_INFO(
+      weight.weight_scales->dtype == TYPE_FP32 && weight.weight_scales->GetElementNumber() == static_cast<size_t>(n),
+      fmt::format("KunlunInt8MatMulLayer: weight_scales must be fp32 with one value per output channel; "
+                  "got dtype={} elems={} for n={}",
+                  static_cast<int>(weight.weight_scales->dtype), weight.weight_scales->GetElementNumber(), n));
+
   if (m == 0) {
     output.shape = {0, static_cast<size_t>(n)};
     output.dtype = inter_data_type_;

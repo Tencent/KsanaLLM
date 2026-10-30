@@ -7,6 +7,8 @@
 #include <utility>
 
 #include "models/eagle3/eagle3_draft_config.h"
+// GDN 的 per-token 几何（hidden_buffer_1 申报与 module 分区共用一份公式）。
+#include "modules/attention/gated_deltanet_attention.h"
 #include "runtime/fast_path_controller.h"
 #include "utils/singleton.h"
 #ifdef ENABLE_KUNLUN
@@ -97,10 +99,22 @@ void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, 
 
   // inter_size_per_tp * 2 is used for the output of the fused gate_proj and up_proj in mlp
   const size_t qkv_head_num = base_cfg->mla != nullptr ? head_num_per_tp : head_num_per_tp + 2 * num_kv_heads_per_tp;
-  const size_t max_dim =
+  size_t max_dim =
       std::max({qkv_head_num * size_per_head, hidden_units * (base_cfg->mhc ? base_cfg->mhc->hc_mult : 1),
                 hidden_units * (base_cfg->dspark ? base_cfg->dspark->dspark_target_layer_ids.size() : 0),
                 inter_size_per_tp * 2});
+  // GDN（linear attention）module 的 workspace 也切在 hidden_buffer_1 上，且每 token 比
+  // inter*2 宽。**per-token 几何只在 GatedDeltaNetAttention 那边定义一份**
+  // （GdnHiddenBufferElemsPerToken），这里直接调用 —— module 的分区与这里的申报必须同源，
+  // 否则 module 侧多切一块 scratch 就是 hidden_buffer_1 越界，且只在特定 T 下暴露。
+  // batch shared（intra-batch prefix dedup）激活时 core 按 full 跑、投影输出留在 dedup，
+  // 两块（外加 full/dedup 两份 gated_o）必须同时驻留 ⇒ 需求翻倍。用 2 倍上界是安全的：
+  // dedup_tokens <= num_tokens。
+  if (base_cfg->gdn != nullptr) {
+    const auto gdn_dims =
+        GdnHiddenBufferDimsFor(*base_cfg->gdn, runtime_config.parallel_basic_config.attn_tensor_parallel_size);
+    max_dim = std::max(max_dim, GdnHiddenBufferElemsPerToken(gdn_dims, runtime_config.enable_batch_shared));
+  }
   // 2 is for concatenate of embedding_norm and hidden norm in mtp
   // TODO(yancyliu): extract mtp_concat_hidden_size to a configurable constant.
   const size_t mtp_concat_hidden_size = (enable_mtp && context->global->IsSamplingNode()) ? hidden_units * 2 : 0;

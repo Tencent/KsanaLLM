@@ -87,17 +87,26 @@ Status CommonAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
   // attn_output_gate: out = attn_out * sigmoid(gate), fused in MlaOutputGateLayer
   // (gate is the raw g_proj output; sigmoid happens inside the kernel).
   // Ref: HF transformers Qwen3NextAttention. Skipped when attn_gate==nullptr.
-  if (attn_gate != nullptr) {
-    STATUS_CHECK_RETURN(
-        attn_output_gate_->Forward(&hidden_buffer_tensors_0[0], &(*attn_gate)[0], &hidden_buffer_tensors_0[0]));
-  }
+  //
+  // NOTE(batch shared): the gate is produced by MultiHeadAttention from the **pre-qkv** hidden,
+  // i.e. in DEDUP layout, while `hidden_buffer_tensors_0[0]` is in FULL layout here (restored
+  // above for the attention kernel). Applying the gate at this point would trip
+  // MlaOutputGateLayer's `x->shape == gate->shape` check. The multiply is elementwise per row,
+  // so it commutes with the row-gather below — apply it AFTER the dedup gather instead, where
+  // both sides are dedup. Order is otherwise unchanged (o_proj still consumes the gated result).
+  const bool batch_shared = forwarding_context.GetModelInput()->IsBatchSharedActive();
 
   // Remove the batch shared prefix after attention.
-  if (forwarding_context.GetModelInput()->IsBatchSharedActive()) {
+  if (batch_shared) {
     STATUS_CHECK_RETURN(gather_first_dim_layer_->Forward(
         &hidden_buffer_tensors_0[0], &forwarding_context.GetModelInput()->shared_idx_from_full_tensor,
         &hidden_buffer_tensors_1[0]));
     std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
+  }
+
+  if (attn_gate != nullptr) {
+    STATUS_CHECK_RETURN(
+        attn_output_gate_->Forward(&hidden_buffer_tensors_0[0], &(*attn_gate)[0], &hidden_buffer_tensors_0[0]));
   }
 
   // Attn o_proj MatMul

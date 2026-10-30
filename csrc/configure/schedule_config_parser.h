@@ -534,6 +534,37 @@ struct RuntimeConfig {
   // (the layout ACL keeps unconditionally). Configured via setting.global.enable_kunlun_mixed_forward.
   // Backend-neutral bool: only ModelExecutor under ENABLE_KUNLUN consumes it; no-op elsewhere.
   bool enable_kunlun_mixed_forward = true;
+  // Kunlun Qwen3.5 GatedDeltaNet INT8 (W8A8) 投影：yaml setting.global.enable_gdn_int8（默认关）。
+  // 只 gate **GDN 的四个投影** 的载入期量化（Qwen35WeightLoader → QuantizeWeightToInt8）；
+  // forward 侧无需改动 —— MatMulLayerFactory 看到 (TYPE_INT8, weight_scales != nullptr) 就自动
+  // 把该 Linear 路由到 KunlunInt8MatMulLayer（激活的 per-token 量化在 kernel 内做）。
+  // GDN core（conv1d / gating / delta rule / rms_norm_gated）没有 INT8 算子，保持 bf16/fp16
+  // 激活 + FP32 state。与 enable_moe_int8 同形：一个开关同时管载入期 W 转换与 forward。
+  bool enable_gdn_int8 = false;
+  // Kunlun 稠密 MLP 的 INT8 (W8A8)：yaml setting.global.enable_mlp_int8（默认关）。
+  // 与 enable_gdn_int8 完全同形 —— 只 gate **载入期**把 `mlp.gate_up_proj` / `mlp.down_proj`
+  // 量化成 (TYPE_INT8 + per-output-channel fp32 scale)，forward 侧不改代码：
+  // MatMulLayerFactory 看到 (TYPE_INT8, weight_scales != nullptr) 就自动把这两个 Linear 路由到
+  // KunlunInt8MatMulLayer（激活的 per-token 动态量化在 kernel 内做，即 W8A8）。
+  //
+  // MLP 的算子融合**不在这里做**，因为它已经是融合态：gate+up 在权重加载期就并成一个
+  // `gate_up_proj`（1 次 GEMM 而不是 2 次），激活用 SiluMulLayer 的 `XpuRowBasedSiluMul`
+  // 单 kernel 完成「按行切半 + silu + 乘」（不是 split / silu / mul 三次），而 INT8 路径又把
+  // per-token 量化融进了 GEMM 的 epilogue。所以开这个开关后整条 MLP 是
+  // 「INT8 GEMM(含量化) → 融合 silu_mul → INT8 GEMM(含量化)」。
+  bool enable_mlp_int8 = false;
+  // Kunlun lm_head 的 INT8 (W8A8)：yaml setting.global.enable_lm_head_int8（默认关）。
+  // 与上面两个同形 —— 只 gate 载入期把 `lm_head.weight`（[vocab/tp, hidden]，昆仑不转置）
+  // 量化成 (TYPE_INT8 + per-output-channel fp32 scale)。forward 侧不改代码：lm_head 就是一个
+  // `Linear("lm_head.weight", ...)`（common_model.cpp:203），MatMulLayerFactory 看到
+  // (TYPE_INT8, weight_scales != nullptr) 就自动路由到 KunlunInt8MatMulLayer。
+  //
+  // ⚠ 这是三个 INT8 开关里**精度风险最高**的一个：lm_head 的 GEMM 直接产出 logits、直接决定
+  // argmax，而它的 k 只有 hidden(=1024)、n 是 vocab(=248320)，逐 token 激活量化的误差会直接
+  // 落在 logits 上。所以单独一个开关，便于与 enable_mlp_int8 / enable_gdn_int8 分开 A/B。
+  // 收益也很直接：tie_word_embeddings 时它和 embed_tokens 是同一份 248320×1024 的权重，
+  // 是整模型最大的单个权重（bf16→int8 省一半）。
+  bool enable_lm_head_int8 = false;
   bool separate_prefill_decode = false;
   CompressorConfig compressor_config;
 

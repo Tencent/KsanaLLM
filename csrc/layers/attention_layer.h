@@ -52,6 +52,15 @@ class AttentionLayer : public BaseLayer {
   int stride_size_;
   size_t tensor_para_size_;
   int max_position_embeddings_;
+  // Number of dimensions actually rotated by RoPE (may be < head_size_ for partial-rotary
+  // models such as Qwen3.5, where rotary_dim = head_dim * partial_rotary_factor). The RoPE
+  // kernels take head_dim and rot_dim as SEPARATE args and use rot_dim as the cos/sin-cache
+  // stride, so callers must pass this — passing head_size_ instead over-reads the cache.
+  uint32_t rotary_dim_ = 0;
+  // Effective rot_dim handed to the RoPE kernels: falls back to head_size_ when Init did not set
+  // rotary_dim_ (0). Some construction paths (unit-test fixtures, layer stubs) never run the base
+  // Init, and passing 0 makes the fused split/norm/rope op reject the call.
+  int EffRotaryDim() const { return rotary_dim_ != 0 ? static_cast<int>(rotary_dim_) : static_cast<int>(head_size_); }
   float base_;
   bool use_qk_norm_;                           // Check if normlize the attention out q and k.
   float layernorm_eps_;                        // The epsilon value used in layer normalization layers.

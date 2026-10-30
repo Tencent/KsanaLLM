@@ -22,6 +22,13 @@ Linear::Linear(const std::string& weight_name, const LayerCreationContext& creat
 #endif
 
   weight_ = creation_context.base_weight->GetModelWeights(weight_name);
+  // INT8（W8A8）权重：weight_scales 借用自权重 map 的 {name}.int8_scale 节点，而消费端
+  // （KunlunInt8MatMulLayer / BatchedMatMulLayer 等）每步 forward 都会解引用它。这里拷一份
+  // 自持（Tensor 引用计数，共享底层显存、无拷贝开销），把生命周期从"map 存活"改成"Linear 存活"。
+  if (weight_.weight_scales != nullptr) {
+    weight_scale_holder_ = std::make_shared<Tensor>(*weight_.weight_scales);
+    weight_.weight_scales = weight_scale_holder_.get();
+  }
 }
 
 Status Linear::Forward(const Tensor& input, Tensor& output, const LayerExecContext& exec_ctx) {

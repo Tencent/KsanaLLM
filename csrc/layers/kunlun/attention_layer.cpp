@@ -116,6 +116,14 @@ Status AttentionLayer::Init(const std::vector<std::any>& parameters, const Runti
     attn_scale_ = qk_head_dim_scale * mscale * mscale;
   }
 
+  // Store the effective rotary width for the forward paths: the RoPE kernels take
+  // (head_dim, rot_dim) separately and use rot_dim as the cos/sin-cache stride. For
+  // partial-rotary models (e.g. Qwen3.5, rotary_dim = head_dim * 0.25) rot_dim != head_size_,
+  // so the forward layers must not hard-code head_size_. Set AFTER the yarn override above.
+  // Fall back to head_size_ if a model left rotary_embedding unset (0), preserving the
+  // previous full-width behavior instead of rotating nothing.
+  rotary_dim_ = (rotary_dim != 0) ? rotary_dim : head_size_;
+
   // DeepSeek YARN and V4.1's default RoPE both consume FP32 tables.
   const bool is_yarn = (rope_scaling_factor_config.type == "yarn");
   const bool is_deepseek_yarn = is_yarn && rope_scaling_factor_config.use_deepseek_rope;

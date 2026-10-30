@@ -115,7 +115,7 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
             xctx, qkv_ptr, reinterpret_cast<const T*>(cos_sin_cache), q_norm_weight, k_norm_weight, positions, q_cont,
             k_cont, v_cont, static_cast<int64_t>(total_token_num), static_cast<int64_t>(max_position_embeddings_),
             static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_kv_heads_), static_cast<int64_t>(head_size_),
-            static_cast<int64_t>(head_size_), layernorm_eps_);
+            static_cast<int64_t>(EffRotaryDim()), layernorm_eps_);
         if (fused_ret == 0) {
           use_fused_split_norm_rope = true;
         } else {
@@ -136,7 +136,7 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
                                           k_cont, v_cont, static_cast<int64_t>(total_token_num),
                                           static_cast<int64_t>(max_position_embeddings_),
                                           static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_kv_heads_),
-                                          static_cast<int64_t>(head_size_), static_cast<int64_t>(head_size_));
+                                          static_cast<int64_t>(head_size_), static_cast<int64_t>(EffRotaryDim()));
       if (fused_ret == 0) {
         use_fused_split_norm_rope = true;
       } else {
@@ -203,7 +203,9 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
     // 2. RoPE
     if constexpr (std::is_same_v<T, float16> || std::is_same_v<T, bfloat16>) {
       if (!no_rope_ && rotary_embedding_klx_.has_value() && !use_neox_cache) {
-        const int rot_dim = head_size_;
+        // rot_dim is the RoPE width, NOT head_size_ (see FlashAttentionLayer): partial-rotary
+        // models have a rotary_dim-wide cache, so head_size_ would over-read it.
+        const int rot_dim = EffRotaryDim();
         int rope_ret =
             XpuRotaryEmbeddingNeox<T>(xctx, positions, q_cont, k_cont, reinterpret_cast<const T*>(cos_sin_cache),
                                       rot_dim, num_heads_, num_kv_heads_, head_size_, total_token_num);

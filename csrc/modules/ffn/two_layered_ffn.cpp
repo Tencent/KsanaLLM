@@ -56,6 +56,24 @@ void TwoLayeredFFN::InitLayers(int layer_idx, LayerCreationContext& creation_con
   if (fuse_gate_up_proj_) {
     mlp_gate_up_projs_ = std::make_shared<Linear>(fmt::format(layer_prefix + weight_name_format, "gate_up_proj"),
                                                   creation_context, linear_compute_backend);
+#ifdef ENABLE_KUNLUN
+    // 默认把 SwiGLU 折进 gate_up GEMM 的 epilogue（y = silu(gate)*up）。
+    // 三个保护条件：
+    //   * 后端与路径能力 —— 只有 Kunlun 的 MatMulLayer 覆盖了 SetSwigluEpilogue，且它只在
+    //     **fast-bfp16（xbf16）路径**上接受（IEEE bf16/fp16 的 SwiGLU epilogue 未验证，
+    //     实测 set use_fast_bfp16_fc=false 时会精度异常）。不接受时返回 false，这里保持
+    //     独立激活，输出形状仍是 [m, 2*inter]；
+    //   * fuse_silu_mul_ —— fp8 路径自己接管激活，二者互斥；
+    //   * mlp_bias_ —— epilogue 的 bias 形参我们传 nullptr，融合会静默丢掉 gate/up 偏置。
+    if (!fuse_silu_mul_ && !mlp_bias_) {
+      fuse_swiglu_epilogue_ = mlp_gate_up_projs_->SetSwigluEpilogue(true);
+      static bool logged = false;  // 每层都会构造一次，只打印一次
+      if (fuse_swiglu_epilogue_ && !logged) {
+        logged = true;
+        KLLM_LOG_INFO << "TwoLayeredFFN: SwiGLU fused into the gate_up GEMM epilogue.";
+      }
+    }
+#endif
   } else {
     mlp_gate_projs_ = std::make_shared<Linear>(fmt::format(layer_prefix + weight_name_format, "gate_proj"),
                                                creation_context, linear_compute_backend);
@@ -71,7 +89,7 @@ void TwoLayeredFFN::InitLayers(int layer_idx, LayerCreationContext& creation_con
   }
   mlp_down_projs_ = std::make_shared<Linear>(fmt::format(layer_prefix + weight_name_format, "down_proj"),
                                              creation_context, linear_compute_backend);
-  if (!fuse_silu_mul_) {
+  if (!fuse_silu_mul_ && !fuse_swiglu_epilogue_) {
     silu_muls_ = std::make_shared<SiluMul>(creation_context);
   }
 }
@@ -86,7 +104,8 @@ Status TwoLayeredFFN::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std:
     // Mlp gate_up_proj MatMul
     STATUS_CHECK_RETURN(mlp_gate_up_projs_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]));
     std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
-    if (!fuse_silu_mul_) {
+    // fuse_swiglu_epilogue_ 时 GEMM 已经把 silu(gate)*up 算完、输出宽度已减半，跳过激活。
+    if (!fuse_silu_mul_ && !fuse_swiglu_epilogue_) {
       STATUS_CHECK_RETURN(silu_muls_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1));
       std::swap(hidden_buffer_tensors_0, hidden_buffer_tensors_1);
     }

@@ -21,6 +21,25 @@ class MatMulLayer : public MatMulBaseLayer {
 
   virtual size_t GetWorkspaceSize() override;
 
+#ifdef ENABLE_KUNLUN
+  // 让 GEMM epilogue 顺带做 SwiGLU。
+  // 只有 fused gate_up 这一个 Linear 会被打开；输出形状随之从 [m, n] 变为 [m, n/2]。
+  // 其它后端继承 MatMulBaseLayer 的默认实现（返回 false）。
+  //
+  // ⚠ **只在 fast-bfp16（xbfloat16 + NdScaleTensor + FcFusionEpilogueV3）路径上可用。**
+  //   IEEE bf16 / fp16 的 SWISH_GLU epilogue **本平台不支持** —— 两版独立实现
+  //   （废弃重载 V1、现代重载 V3）在设备上都产出错误结果。SDK 自己的 dense FFN block
+  //   （xft_blocks/.../ffn_block.cc:33）也只对 bfp16 开这个融合：
+  //     enable_fuse_fast_siwiglu_bfp16 = fast_swish_glu && is_same<TY,bfloat16>
+  //   不满足时它把 act 降回 LINEAR、另跑一个独立的 fast_swiglu —— 与本函数的回退一致。
+  //   所以这里必须按路径拒绝，调用方（TwoLayeredFFN）会保留独立激活。
+  // use_fast_bfp16_fc_ 在 Init 里定好（factory 的 BuildLayer 会调 Init，早于本调用）。
+  bool SetSwigluEpilogue(bool on) override {
+    swiglu_epilogue_ = on && use_fast_bfp16_fc_;
+    return swiglu_epilogue_;
+  }
+#endif
+
  private:
   template <typename T>
   Status ForwardT(const Tensor& input, const Tensor& weight, Tensor& output, const LayerExecContext& exec_ctx);
@@ -46,6 +65,8 @@ class MatMulLayer : public MatMulBaseLayer {
   Tensor findmax_ws_;
   // Persistent GEMM output for FP32 requests after fast BF16 FC converted the weight.
   Tensor fp32_out_bf16_;
+  // SwiGLU 折进 epilogue（仅 fused gate_up）：见 SetSwigluEpilogue。
+  bool swiglu_epilogue_{false};
 #endif
 };
 

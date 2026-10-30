@@ -45,6 +45,7 @@
 #include "layers/kunlun_moe_layer.h"
 #include "layers/layernorm_layer.h"
 #include "layers/matmul_layer.h"
+#include "layers/mla_output_gate_layer.h"
 #include "layers/mul_layer.h"
 #include "layers/silu_mul_layer.h"
 #include "layers/split_layer.h"
@@ -175,6 +176,16 @@ class TestableAssembleTokensHiddenLayer : public AssembleTokensHiddenLayer {
 };
 
 class TestableGatherFirstDimLayer : public GatherFirstDimLayer {
+ public:
+  void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype) {
+    context_ = ctx;
+    rank_ = 0;
+    inter_data_type_ = dtype;
+  }
+};
+
+// Qwen3.5 full-attention 的 attn_output_gate（out = x * sigmoid(gate)）。
+class TestableMlaOutputGateLayer : public MlaOutputGateLayer {
  public:
   void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype) {
     context_ = ctx;
@@ -2811,5 +2822,98 @@ TEST_F(KunlunLayerTest, CopyLayer2DShapeGuardThrowsTest) {
   // copy — the flat branch is else-only and reads no shape[1].
   EXPECT_THROW(layer.Forward(&src1d, &dst1d, /*dst_col_offset=*/0, /*dst_row_width=*/kDstRowWidth), std::runtime_error);
 }
+
+// ── MlaOutputGateLayer (Qwen3.5 full-attention attn_output_gate) ──────────────
+// out = x * sigmoid(gate)。真实调用点 x 与 output 同址
+// （common_attention.cpp: hidden_buffer_0），故两种写法都要验证。
+template <typename T>
+inline float GateQuantRoundTrip(float v);
+template <>
+inline float GateQuantRoundTrip<bfloat16>(float v) {
+  return kunlun_host::HalfToFp32<bfloat16>(kunlun_host::Fp32ToHalf<bfloat16>(v));
+}
+template <>
+inline float GateQuantRoundTrip<float16>(float v) {
+  return kunlun_host::HalfToFp32<float16>(kunlun_host::Fp32ToHalf<float16>(v));
+}
+
+template <typename T>
+static void RunMlaOutputGateScenario(std::shared_ptr<Context> ctx, DataType dtype, size_t seed) {
+  namespace xpukernel = xpytorch::xpu::api;
+  constexpr int64_t M = 3, N = 32;
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+
+  std::vector<float> h_x(M * N), h_g(M * N);
+  for (auto& v : h_x) v = dist(rng);
+  for (auto& v : h_g) v = dist(rng);
+
+  void* stream_ptr = ctx->device->GetPrimaryComputeStream().Get();
+  auto* xpuctx = static_cast<xpukernel::Context*>(ctx->device->ext->GetXpuKernelContext(stream_ptr));
+
+  Tensor x_fp32(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {M, N});
+  Tensor g_fp32(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {M, N});
+  Tensor x_d(MemoryLocation::LOCATION_DEVICE, dtype, {M, N});
+  Tensor g_d(MemoryLocation::LOCATION_DEVICE, dtype, {M, N});
+  Tensor out_d(MemoryLocation::LOCATION_DEVICE, dtype, {M, N});
+  Tensor out_fp32(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {M, N});
+
+  Stream& mm = ctx->device->GetMemoryManageStream();
+  auto upload_inputs = [&]() {
+    MemcpyAsync(x_fp32.GetPtr<void>(), h_x.data(), h_x.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE, mm);
+    MemcpyAsync(g_fp32.GetPtr<void>(), h_g.data(), h_g.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE, mm);
+    StreamSynchronize(mm);
+    EXPECT_EQ(0, (XpuCast<float, T>(xpuctx, x_fp32.GetPtr<float>(), x_d.GetPtr<T>(), M * N)));
+    EXPECT_EQ(0, (XpuCast<float, T>(xpuctx, g_fp32.GetPtr<float>(), g_d.GetPtr<T>(), M * N)));
+    StreamSynchronize(ctx->device->GetPrimaryComputeStream());
+  };
+  auto fetch_out = [&](Tensor& src) {
+    EXPECT_EQ(0, (XpuCast<T, float>(xpuctx, src.GetPtr<T>(), out_fp32.GetPtr<float>(), M * N)));
+    StreamSynchronize(ctx->device->GetPrimaryComputeStream());
+    std::vector<float> h_out(M * N);
+    Memcpy(h_out.data(), out_fp32.GetPtr<void>(), h_out.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+    return h_out;
+  };
+
+  // 参考：用 dtype 量化后的输入在 float 下算 x * sigmoid(gate)
+  std::vector<float> h_ref(M * N);
+  for (int64_t i = 0; i < M * N; ++i) {
+    const float xq = GateQuantRoundTrip<T>(h_x[i]);
+    const float gq = GateQuantRoundTrip<T>(h_g[i]);
+    h_ref[i] = xq / (1.0f + std::exp(-gq));
+  }
+
+  TestableMlaOutputGateLayer layer;
+  layer.SetupForTest(ctx, dtype);
+
+  // (1) 非别名：output 独立缓冲。
+  // 注意每个场景都要重新上传输入：旧实现会原地改写 gate 缓冲，且 x 在别名场景会被结果覆盖，
+  // 复用同一份 device 缓冲会让第二个场景拿到"已处理过"的输入（曾因此误判为 kernel 别名 bug）。
+  upload_inputs();
+  ASSERT_TRUE(layer.Forward(&x_d, &g_d, &out_d).OK());
+  {
+    const std::vector<float> h_out = fetch_out(out_d);
+    float max_diff = 0.0f;
+    for (int64_t i = 0; i < M * N; ++i) max_diff = std::max(max_diff, std::fabs(h_out[i] - h_ref[i]));
+    KLLM_LOG_INFO << "MlaOutputGateLayer::Forward(" << (dtype == TYPE_BF16 ? "bf16" : "fp16")
+                  << ") distinct-buffer max_diff=" << max_diff;
+    EXPECT_LT(max_diff, 3e-2f);
+  }
+
+  // (2) 别名：x == output（真实调用点 common_attention.cpp）。
+  upload_inputs();
+  ASSERT_TRUE(layer.Forward(&x_d, &g_d, &x_d).OK());
+  {
+    const std::vector<float> h_out = fetch_out(x_d);
+    float max_diff = 0.0f;
+    for (int64_t i = 0; i < M * N; ++i) max_diff = std::max(max_diff, std::fabs(h_out[i] - h_ref[i]));
+    KLLM_LOG_INFO << "MlaOutputGateLayer::Forward(" << (dtype == TYPE_BF16 ? "bf16" : "fp16")
+                  << ") in-place max_diff=" << max_diff;
+    EXPECT_LT(max_diff, 3e-2f);
+  }
+}
+
+TEST_F(KunlunLayerTest, MlaOutputGateBf16Test) { RunMlaOutputGateScenario<bfloat16>(context_, TYPE_BF16, 17); }
+TEST_F(KunlunLayerTest, MlaOutputGateFp16Test) { RunMlaOutputGateScenario<float16>(context_, TYPE_FP16, 19); }
 
 }  // namespace ksana_llm

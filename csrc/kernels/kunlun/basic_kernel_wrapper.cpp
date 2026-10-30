@@ -177,6 +177,18 @@ template int XpuSilu<float16>(xpukernel::Context*, const float16*, float16*, int
 template int XpuSilu<bfloat16>(xpukernel::Context*, const bfloat16*, bfloat16*, int64_t);
 
 template <typename T>
+int XpuSigmoidGate(xdnn::Context* ctx, const T* x, const T* gate, T* y, int64_t len) {
+  // x1_len == x2_len ⇒ elementwise 门控 y[i] = x[i] * sigmoid(gate[i])；y 可与 x 同址。
+  // 与 xSGL 的 xflashinfer_ops.sigmoid_gate(attn_output, gate, attn_output) 同一算子。
+  return infer_ops::sigmoid_gate<xdnn_t<T>, xdnn_t<T>>(ctx, xcast(x), xcast(gate), xcast_m(y), len, len);
+}
+
+// 只实例化调用方实际用到的两种激活 dtype（attn_output_gate 只跑 BF16/FP16）：
+// 该算子的 float 组合是否在 SDK 注册未经验证，贸然实例化可能在链接期找不到符号。
+template int XpuSigmoidGate<float16>(xdnn::Context*, const float16*, const float16*, float16*, int64_t);
+template int XpuSigmoidGate<bfloat16>(xdnn::Context*, const bfloat16*, const bfloat16*, bfloat16*, int64_t);
+
+template <typename T>
 int XpuSiluMul(xpukernel::Context* ctx, const T* input, const T* gate, T* output, int64_t m, int64_t n) {
   int64_t len = m * n;
   int ret = xpukernel::silu<xdnn_t<T>>(ctx, xcast(input), xcast_m(output), len);
@@ -289,7 +301,11 @@ template int XpuFc<float16, float16, float16, int16_t>(xpukernel::Context*, cons
 // scopes the workspace to this call, which is the same shape klx_gemm.cc uses.
 
 // Type traits for fc_fusion — determines internal compute types per data type.
-// Mirrors xsglang klx_gemm.cc:FC_T specialization pattern.
+// Mirrors xsglang klx_gemm.cc:FC_T specialization pattern (see the table at
+// klx_gemm.cc:41-46: `bfloat16 bfloat16 -> bfloat16 | float  float bfloat16` and
+// `float16 float16 -> float16 | float16 float float16`). i.e. **bf16 accumulates in fp32 and
+// fp16 accumulates in fp16** — that asymmetry is the reference's choice, and it is why fp16
+// GEMMs on this platform are materially less accurate than bf16 ones for k in the thousands.
 template <typename T>
 struct FcFusionTypeTraits;
 
@@ -327,9 +343,9 @@ int XpuFcFusion(xdnn::Context* ctx, const TX* x, const TW* w, TY* y, int64_t m, 
   using TBIAS = float;
   using TSCALE = float;
 
-  int64_t ldx = x_trans ? m : k;
-  int64_t ldw = w_trans ? k : n;
-  int64_t ldy = n;
+  const int64_t ldx = x_trans ? m : k;
+  const int64_t ldw = w_trans ? k : n;
+  const int64_t ldy = n;
 
   if constexpr (std::is_same_v<TX, bfloat16> && std::is_same_v<TW, bfloat16> && std::is_same_v<TY, float>) {
     // The SDK exports BF16 -> FP32 with FP32 accumulation through the NdScaleTensor API.
@@ -378,6 +394,10 @@ template int XpuFcFusion<bfloat16, bfloat16, float>(xdnn::Context*, const bfloat
 template int XpuFcFusion<float, float, float>(xdnn::Context*, const float*, const float*, float*, int64_t, int64_t,
                                               int64_t, bool, bool, const float*, const float*, float*);
 
+// ── xbf16（fast-bfp16）GEMM：权重 findmax/init_te 转换 + fc_fusion ────────────
+// ⚠ SWISH_GLU epilogue 只在这条路径上可用（IEEE bf16 / fp16 不支持）：其余 dtype 先用
+// LINEAR 出结果，再单独跑一次 swiglu。
+
 int XpuInitTeWeight(xdnn::Context* ctx, const ksana_llm::bfloat16* x, void* y_xbf16, float* scale, float* abs_max_ws,
                     int64_t abs_max_len, int64_t len) {
   if (ctx == nullptr || x == nullptr || y_xbf16 == nullptr || scale == nullptr || abs_max_ws == nullptr || len <= 0) {
@@ -416,8 +436,10 @@ int XpuInitTePerToken(xdnn::Context* ctx, const ksana_llm::bfloat16* x, void* y_
 
 int XpuFcFusionXbf16(xdnn::Context* ctx, const void* a_xbf16, const float* a_scale, const void* b_xbf16,
                      const float* b_scale, ksana_llm::bfloat16* y, int64_t m, int64_t n, int64_t k) {
-  if (ctx == nullptr || a_xbf16 == nullptr || b_xbf16 == nullptr || b_scale == nullptr || y == nullptr || m <= 0 ||
-      n <= 0 || k <= 0) {
+  // a_scale / b_scale 都是**必填**（分别来自 XpuInitTePerToken 的 per-token scale 与权重侧
+  // XpuInitTeWeight 的 scale），两者会原样进 NdScaleTensor；缺一个就返回 -1，别让空指针落到 kernel。
+  if (ctx == nullptr || a_xbf16 == nullptr || a_scale == nullptr || b_xbf16 == nullptr || b_scale == nullptr ||
+      y == nullptr || m <= 0 || n <= 0 || k <= 0) {
     return -1;
   }
   const auto* a_ptr = reinterpret_cast<const xbfloat16*>(a_xbf16);
@@ -445,6 +467,40 @@ int XpuFcFusionXbf16(xdnn::Context* ctx, const void* a_xbf16, const float* a_sca
     ret = xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue);
   }
   return ret;
+}
+
+// XpuFcFusionXbf16 的 SwiGLU 融合版本：
+// 同一条 xbfloat16 GEMM 路径，只把 epilogue 换成 SWISH_GLU、输出写成 [m, n/2]。
+// 半区约定：gate 在前（与 fast_swiglu(turn=true) 一致）。
+// ⚠ SwiGLU epilogue 只在这条 xbf16 路径上可用；IEEE bf16 / fp16 的对应实现不可用。
+int XpuFcFusionXbf16Swiglu(xdnn::Context* ctx, const void* a_xbf16, const float* a_scale, const void* b_xbf16,
+                           const float* b_scale, ksana_llm::bfloat16* y, int64_t m, int64_t n, int64_t k) {
+  // 与 XpuFcFusionXbf16 同一套校验：a_scale / b_scale 均为必填（见该函数的说明）。
+  if (ctx == nullptr || a_xbf16 == nullptr || a_scale == nullptr || b_xbf16 == nullptr || b_scale == nullptr ||
+      y == nullptr || m <= 0 || n <= 0 || k <= 0 || (n % 2) != 0) {
+    return -1;
+  }
+  xdnn::ctx_guard guard(ctx);
+  const auto* a_ptr = reinterpret_cast<const xbfloat16*>(a_xbf16);
+  const auto* b_ptr = reinterpret_cast<const xbfloat16*>(b_xbf16);
+  auto* y_ptr = xcast_m(y);
+  const int64_t n_out = n / 2;
+
+  const xblas::NdScaleTensor<2, const xbfloat16, const float> a{
+      a_ptr, nullptr, {m, k}, {k, 1}, a_scale, {1, k}, {m, 1}, {1, 1}};
+  const xblas::NdScaleTensor<2, const xbfloat16, const float> b{
+      b_ptr, nullptr, {n, k}, {k, 1}, b_scale, {n, k}, {1, 1}, {1, 1}};
+  const xblas::FcFusionTensor<const xdnn_bf16> c{y_ptr, nullptr, m, n_out, n_out, false};
+  xblas::FcFusionTensor<xdnn_bf16> d{y_ptr, nullptr, m, n_out, n_out, false};
+  const xblas::FcFusionEpilogueV3<float> epilogue{xdnn::Activation_t::SWISH_GLU, nullptr, nullptr, nullptr};
+
+  static const bool inter_bf16 = ksana_llm::IsEnvEnabled("XSGL_INTERTYPE_BFP16");
+  if (inter_bf16) {
+    const xblas::FcFusionDescV2<xbfloat16, float, xdnn_bf16> desc{false, true, 1.0f, 0.0f, nullptr};
+    return xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue);
+  }
+  const xblas::FcFusionDescV2<xbfloat16, float, float> desc{false, true, 1.0f, 0.0f, nullptr};
+  return xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue);
 }
 
 // ── Norm ops ──────────────────────────────────────────────────────────────────

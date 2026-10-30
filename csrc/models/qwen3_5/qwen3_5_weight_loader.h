@@ -188,6 +188,14 @@ class Qwen35WeightLoader : public BaseModelWeightLoader {
   // 存在时 FP8 weight_scale_inv 一并合并。
   Status PostProcessInProjBA(std::unordered_map<std::string, Tensor>& dev_weights_map, int layer_idx, int dev_rank);
 
+  // in_proj_qkv + in_proj_z 合并为 in_proj_qkvz（dim0 vstack，顺序 qkv|z）。
+  // **故意不含 ba**：qkvzba 三合一实测精度异常（见 .cpp 里的说明）。默认路径（昆仑），
+  // 与 enable_gdn_int8 可共存（INT8 是 per-channel scale）。
+  // *merged 置 false = 该层没有 in_proj_qkv / in_proj_z（可预期，checkpoint 差异）；
+  // 返回非 OK = 真的合并失败，调用方必须上抛，不能当成"跳过"。
+  Status PostProcessInProjQkvz(std::unordered_map<std::string, Tensor>& dev_weights_map, int layer_idx, int dev_rank,
+                               bool* merged);
+
   PipelineConfig pipeline_config_;
   RuntimeConfig runtime_config_;
   std::shared_ptr<CommonModelWeightLoader> common_weight_loader_;
