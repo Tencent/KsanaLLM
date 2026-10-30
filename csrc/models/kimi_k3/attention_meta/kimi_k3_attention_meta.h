@@ -10,6 +10,8 @@ namespace ksana_llm {
 
 // Forward declaration.
 class CompressorSlotResource;
+class KimiK3CompressorSlotResource;
+class KDAStateLayout;
 
 // KimiK3 shared attention meta — inherits all DeepSeekV3 shared tensors.
 // KDA seqlen tables are [N+1] for one packed flash batch or one paged verify bucket.
@@ -35,8 +37,23 @@ struct KimiK3SharedAttentionMeta : public DeepSeekV3SharedAttentionMeta {
   // A slot index s returned by the resource covers slots [s * decode_token_num, (s + 1) * decode_token_num).
   Tensor mamba_state_buffer;  // DEVICE, BYTES, [slot_pool_capacity, decode_token_num, block_cache_size]
 
-  // Reuse slot resource from the deepseek-v4 compressor.
-  CompressorSlotResource* slot_resource_ = nullptr;
+  // Reuse slot resource from the deepseek-v4 compressor, plus the first-forward latch.
+  KimiK3CompressorSlotResource* slot_resource_ = nullptr;
+
+  // state 快照（prefix cache）：任务表由 builder 每步填，首个 KDA 层 restore、末个 publish。
+  struct KdaSnapshotTask {
+    int32_t working_slot;  // working 槽号（KDA 无 NULL 哨兵，0 是合法槽）
+    int32_t swa_mem_id;    // 快照池 mem block id（>=0）
+    // 多版本布局里要搬的版本行；KDA 走 slot-major（任务表已写绝对行号），恒 0，
+    // 字段保留供后续按版本行取源。
+    int32_t src_row = 0;
+  };
+  static_assert(sizeof(KdaSnapshotTask) == 3 * sizeof(int32_t), "KDA 任务表整块直传 device，布局必须无填充");
+  std::vector<KdaSnapshotTask> snapshot_restore_tasks;  // forward 开头：快照 → working
+  std::vector<KdaSnapshotTask> snapshot_publish_tasks;  // forward 末尾：working → 快照
+  KDAStateLayout* snapshot_layout = nullptr;            // "SWA-cache" 布局；null = 特性关
+  void* swa_snapshot_base = nullptr;                    // 快照池 base（每步从请求的 SWA 基址刷新）
+  Tensor snapshot_tasks_buf;                            // DEVICE INT32 [max_batch_size, 3]；特性关时不分配
 
   virtual void Init(const RuntimeConfig& runtime_config, int layer_num_on_node, int rank,
                     std::shared_ptr<BaseModelCacheLayout> block_cache_layout);

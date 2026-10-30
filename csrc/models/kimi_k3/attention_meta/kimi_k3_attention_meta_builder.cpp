@@ -6,18 +6,120 @@
 
 #include <fmt/core.h>
 
+#include <algorithm>
+
 #include "device/device_utils.h"
 #ifdef ENABLE_CUDA
 #  include "kernels/nvidia/kda_kernel_wrapper.h"
 #else
 constexpr int kKdaChunkSize = 64;
 #endif
-#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "models/kimi_k3/attention_meta/kimi_k3_compressor_slot_resource.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
 
 namespace {
+
+// FA 全局块号 → 快照池 mem block id（取 SWA 窗口绑定表）；不在窗口返回 -1。
+int32_t LookupSwaMemId(const ForwardRequest& req, size_t fa_block) {
+  const auto& offs = req.swa_kv_cache_block_idx_offsets;
+  const auto& blks = req.swa_kv_cache_blocks;
+  const size_t n = std::min(offs.size(), blks.size());
+  for (size_t i = 0; i < n; ++i) {
+    if (offs[i] == fa_block) {
+      return static_cast<int32_t>(blks[i]);
+    }
+  }
+  return -1;
+}
+
+// 块没绑定快照槽（SWA 池按 swa_block_num_ratio 只覆盖一部分块）时跳过本块的快照，
+// 留 DEBUG 日志便于对账；命中侧缺槽会硬失败，所以这里不必用 WARNING。
+void LogBlockWithoutSnapshotSlot(const char* phase, int64_t req_id, size_t pos) {
+  KLLM_LOG_DEBUG << fmt::format("KDA snapshot {} skipped: req {} pos {} has no bound snapshot slot.", phase,
+                                req_id, pos);
+}
+
+// 填充本步的 state 快照任务表（flash/paged 两个 builder 共用）。
+//
+// 背景：KDA 的 state 池按 [slot][version][block] 排布，一个 slot 有 decode_token_num 个 version
+// （MTP 关闭时 1 个，开启时 1+mtp）。任务表里存的是 state 池的行下标，一行就是一个 [conv|rec]
+// 整块，所以搬运时不必再区分 version。
+//
+// 恢复（快照 → working）：本请求的第一个 forward 且 prefix_cache_len > 0，说明 KV 前缀被复用，
+//   state 必须回到该前缀末尾。目标行 = 本次前向读取初始状态的那一行
+//   （paged 为 slot*S + committed_index，prefill 为 slot*S）。
+// 发布（working → 快照）：只在 FA 块末发布，块大小取 block_token_num（KDA 的 state 算子分块仍是
+//   kKdaChunkSize；因为 block_token_num 必须是它的整数倍，块末取到的 state 仍是合法的 chunk 末态）。
+//   MTP 开启时一次 decode 会送 1+mtp 个 token 做链式校验，第 j 个 token 之后的状态存在第 j 个
+//   version 行，位置是 skip+1+j，此时逐行发布；其它情况只发最后一行。
+//   上下文请求（infer_stage == kContext）不走逐行：链式校验结束会把最终状态写回第 0 行，
+//   逐行发第 0 行会发成"第 1 个 token 之后"的状态，故调用方传 mtp_version_rows=0 让它只在终点发一次。
+// 前缀命中却找不到快照时直接报错：只复用 KV 而不恢复 state 会让模型静默输出错误结果。
+void FillKdaSnapshotTasks(KimiK3SharedAttentionMeta& shared, const ForwardRequest& req, int32_t working_row,
+                          int32_t version_row_base, size_t block_token_num, size_t end_state_pos,
+                          int mtp_version_rows, bool snapshot_enabled) {
+  if (!snapshot_enabled || shared.snapshot_layout == nullptr) {
+    return;
+  }
+  KLLM_CHECK_WITH_INFO(block_token_num > 0 && block_token_num % kKdaChunkSize == 0,
+                       fmt::format("KDA snapshot requires block_token_num % {} == 0, got {}", kKdaChunkSize,
+                                   block_token_num));
+  if (req.swa_block_base_addr != nullptr) {
+    shared.swa_snapshot_base = req.swa_block_base_addr;
+  }
+  const size_t skip = req.GetSkipTokenNum();
+  // 首个 forward 询问一次即消费；先取再看 skip，避免短路漏掉这一次。
+  const bool first_forward = shared.slot_resource_->TakeFirstForward(req.req_id);
+  if (first_forward && req.prefix_cache_len > 0) {
+    // skip 必须按块对齐：否则 skip / block_token_num - 1 会向下取整到上一块，
+    // 恢复出的是"块边界"的 state，而请求需要的是 skip 位置的 state。
+    KLLM_CHECK_WITH_INFO(skip % block_token_num == 0,
+                         fmt::format("KDA prefix cache hit length {} must align with block_token_num {}.", skip,
+                                     block_token_num));
+    const int32_t mem = LookupSwaMemId(req, skip / block_token_num - 1);
+    // 命中前缀但没有绑定快照（例如绑定已被回收）时不能只复用 KV：state 不恢复会静默算错。
+    KLLM_CHECK_WITH_INFO(mem >= 0, fmt::format("KDA req {} hits a {}-token prefix without a bound state snapshot.",
+                                               req.req_id, skip));
+    shared.snapshot_restore_tasks.push_back({working_row, mem, /*src_row=*/0});
+  }
+
+  if (mtp_version_rows > 0) {
+    // 链式校验：第 j 个 version 行存的是吃完第 j 个 token 之后的状态，位置 = skip+1+j。
+    for (int j = 0; j < mtp_version_rows; ++j) {
+      const size_t pos = skip + 1 + static_cast<size_t>(j);
+      if (pos % block_token_num != 0) {
+        continue;
+      }
+      const int32_t mem = LookupSwaMemId(req, pos / block_token_num - 1);
+      if (mem < 0) {
+        LogBlockWithoutSnapshotSlot("publish", req.req_id, pos);
+        continue;
+      }
+      shared.snapshot_publish_tasks.push_back({version_row_base + j, mem, /*src_row=*/0});
+    }
+    return;
+  }
+  if (end_state_pos > 0 && end_state_pos % block_token_num == 0) {
+    const int32_t mem = LookupSwaMemId(req, end_state_pos / block_token_num - 1);
+    if (mem < 0) {
+      LogBlockWithoutSnapshotSlot("publish", req.req_id, end_state_pos);
+      return;
+    }
+    shared.snapshot_publish_tasks.push_back({working_row, mem, /*src_row=*/0});
+    return;
+  }
+  // 块已满却没走到发布点：调度在快照开启时会把 prefill 截到块边界（也是 split_fuse 的对齐要求），
+  // 正常不会出现。出现即说明"进了 prefix cache 的块没有对应快照"，后续命中会拿到未初始化的
+  // state（恢复侧只校验绑定存在），这里留一条日志让这种越界可查。
+  if (skip / block_token_num < end_state_pos / block_token_num) {
+    KLLM_LOG_WARNING << fmt::format(
+        "KDA req {} crossed a full block (skip={}, end={}, block={}) without publishing a state snapshot; the "
+        "scheduler should have stopped the step at the block boundary.",
+        req.req_id, skip, end_state_pos, block_token_num);
+  }
+}
 
 // Resolve layer_mamba_kv_cache_ptr_tensor at first Prepare: slot 0 = total_block_num,
 // per-layer conv/recurrent offsets → absolute pointers.
@@ -91,9 +193,16 @@ void KimiK3FlashAttentionMetaBuilder::PrepareStateIndices(KimiK3FlashAttentionMe
   state_indices_host.resize(batch_size);
 
   for (size_t i = 0; i < batch_size; ++i) {
-    const int slot_id = slot_resource->Get(meta.dp_reqs[i]->req_id);
+    const ForwardRequest* req = meta.dp_reqs[i];
+    const int slot_id = slot_resource->Get(req->req_id);
     state_indices_host[i] =
         slot_id * kimi_shared.mamba_state_buffer.shape[1];  // [s * decode_token_num, (s + 1) * decode_token_num)
+    // 快照任务表：prefill 只在终点发布一次；working 行号 = state_indices（该请求读初始状态的行）。
+    FillKdaSnapshotTasks(kimi_shared, *req, state_indices_host[i], state_indices_host[i],
+                         config_.runtime_config.attn_backend_config.block_token_num,
+                         /*end_state_pos=*/req->GetSkipTokenNum() + req->GetInputIdsLength(),
+                         /*mtp_version_rows=*/0,
+                         /*snapshot_enabled=*/config_.runtime_config.linear_attn_snapshot_enabled);
   }
 
   // Slice view from the shared tensor, then upload host data.
@@ -253,6 +362,16 @@ void KimiK3PagedAttentionMetaBuilder::PrepareStateIndices(KimiK3PagedAttentionMe
       committed_index = static_cast<size_t>(req->num_accepted_tokens - 1);
     }
     state_indices_host[i] = static_cast<int32_t>(group_base + committed_index);
+    // 快照任务表：decode 每步都可能跨 64 边界；working 行号 = state_indices
+    // （paged 是 slot*S+committed_index，不是 slot*S）。
+    // MTP 链式校验（非上下文请求）逐 version 行发布：行 = slot*S+j，位置 = skip+1+j。
+    const bool mtp_chain = !is_context && verify && state_group_size > 1;
+    FillKdaSnapshotTasks(kimi_shared, *req, state_indices_host[i], static_cast<int32_t>(group_base),
+                         config_.runtime_config.attn_backend_config.block_token_num,
+                         /*end_state_pos=*/static_cast<size_t>(std::max(req->kv_cached_token_num, 0)) +
+                             req->GetInputIdsLength(),
+                         /*mtp_version_rows=*/mtp_chain ? static_cast<int>(tokens_per_request) : 0,
+                         /*snapshot_enabled=*/config_.runtime_config.linear_attn_snapshot_enabled);
     if (!verify) {
       continue;
     }

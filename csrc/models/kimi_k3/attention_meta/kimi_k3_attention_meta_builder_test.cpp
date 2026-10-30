@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
+#include "cache_manager/cache_layout/kda_cache_layout.h"
 #include "configure/context.h"
 #include "configure/environment.h"
 #include "configure/global_context.h"
@@ -24,9 +25,10 @@
 #else
 constexpr int kKdaChunkSize = 64;
 #endif
-#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/kimi_k3/attention_meta/kimi_k3_attention_meta.h"
 #include "models/kimi_k3/attention_meta/kimi_k3_attention_meta_creator.h"
+#include "models/kimi_k3/attention_meta/kimi_k3_compressor_slot_resource.h"
+#include "models/kimi_linear/kimi_linear_config.h"
 #include "test.h"
 #include "utils/singleton.h"
 
@@ -195,7 +197,7 @@ class KimiK3AttentionMetaBuilderTest : public testing::Test {
 TEST_F(KimiK3AttentionMetaBuilderTest, FullFlashBuildDraftPreservesFreshTargetStateAndMainStillResets) {
   for (size_t versions : {2u, 3u, 6u}) {
     SCOPED_TRACE(versions);
-    CompressorSlotResource slots;
+    KimiK3CompressorSlotResource slots;
     slots.Init(runtime_config_);
     slots.Alloc(7);
     reqs_ = {MakeReq(5, 0, 0, 7)};
@@ -237,7 +239,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, FullFlashBuildDraftPreservesFreshTargetSt
 }
 
 TEST_F(KimiK3AttentionMetaBuilderTest, FullPagedDraftSkipsKdaButMainKeepsOneOrPConstraint) {
-  CompressorSlotResource slots;
+  KimiK3CompressorSlotResource slots;
   slots.Init(runtime_config_);
   slots.Alloc(7);
   reqs_ = {MakeReq(2, 8, 0, 7)};
@@ -263,7 +265,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, FullPagedDraftSkipsKdaButMainKeepsOneOrPC
 TEST_F(KimiK3AttentionMetaBuilderTest, Flash_PrepareStateIndices_Basic) {
   reqs_ = {MakeReq(5, 0, 3, 0), MakeReq(3, 8, 7, 1), MakeReq(10, 2, 11, 2)};
 
-  CompressorSlotResource slot_resource;
+  KimiK3CompressorSlotResource slot_resource;
   slot_resource.Init(runtime_config_);
   slot_resource.Alloc(0);
   slot_resource.Alloc(1);
@@ -313,7 +315,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Flash_PrepareStateIndices_NullSlotResourc
 TEST_F(KimiK3AttentionMetaBuilderTest, Flash_PrepareStateIndices_DecodeTokenNumMultiplier) {
   reqs_ = {MakeReq(5, 0, 3, 0), MakeReq(3, 8, 7, 1)};
 
-  CompressorSlotResource slot_resource;
+  KimiK3CompressorSlotResource slot_resource;
   slot_resource.Init(runtime_config_);
   slot_resource.Alloc(0);
   slot_resource.Alloc(1);
@@ -431,7 +433,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Flash_PrepareChunkKDA_EmptyBatch) {
 TEST_F(KimiK3AttentionMetaBuilderTest, Paged_PrepareStateIndices_Basic) {
   reqs_ = {MakeReq(1, 5, 3, 0), MakeReq(1, 9, 7, 1), MakeReq(1, 3, 11, 2)};
 
-  CompressorSlotResource slot_resource;
+  KimiK3CompressorSlotResource slot_resource;
   slot_resource.Init(runtime_config_);
   slot_resource.Alloc(0);
   slot_resource.Alloc(1);
@@ -468,7 +470,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Paged_VerifyUsesPhysicalGroupPitch) {
   reqs_[0].num_accepted_tokens = 1;
   reqs_[1].num_accepted_tokens = 3;
 
-  CompressorSlotResource slot_resource;
+  KimiK3CompressorSlotResource slot_resource;
   slot_resource.Init(runtime_config_);
   slot_resource.Alloc(0);
   slot_resource.Alloc(1);
@@ -511,7 +513,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Paged_VerifyUsesPhysicalGroupPitch) {
 namespace {
 
 // An 8-slot KDA pool with `group_size` lines per slot, sized for the chain metadata.
-KimiK3SharedAttentionMeta MakePagedChainShared(size_t group_size, CompressorSlotResource* slot_resource) {
+KimiK3SharedAttentionMeta MakePagedChainShared(size_t group_size, KimiK3CompressorSlotResource* slot_resource) {
   KimiK3SharedAttentionMeta shared;
   shared.state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
   shared.state_indices_tensor.shape[0] = 0;
@@ -529,7 +531,7 @@ KimiK3SharedAttentionMeta MakePagedChainShared(size_t group_size, CompressorSlot
 }  // namespace
 
 TEST_F(KimiK3AttentionMetaBuilderTest, PagedCommitChecksCapacityBeforeUploadingAnyViews) {
-  CompressorSlotResource slots;
+  KimiK3CompressorSlotResource slots;
   slots.Init(runtime_config_);
   slots.Alloc(7);
   reqs_ = {MakeReq(3, 9, 6, 7)};
@@ -567,7 +569,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Paged_ContextTailReadsLineZeroAndPlansCom
     // Stale speculative bookkeeping must not shift a context row's read.
     reqs_[0].num_accepted_tokens = 3;
 
-    CompressorSlotResource slot_resource;
+    KimiK3CompressorSlotResource slot_resource;
     slot_resource.Init(runtime_config_);
     slot_resource.Alloc(0);
     KimiK3SharedAttentionMeta kimi_shared = MakePagedChainShared(kGroupSize, &slot_resource);
@@ -598,7 +600,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Paged_SingleTokenContextTailNeedsNoCommit
   constexpr size_t kGroupSize = 6;
   reqs_ = {MakeReq(1, 8, 3, 0)};
 
-  CompressorSlotResource slot_resource;
+  KimiK3CompressorSlotResource slot_resource;
   slot_resource.Init(runtime_config_);
   slot_resource.Alloc(0);
   KimiK3SharedAttentionMeta kimi_shared = MakePagedChainShared(kGroupSize, &slot_resource);
@@ -626,7 +628,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Paged_MixedBucketCommitsOnlyTheContextRow
   reqs_[1].infer_stage = InferStage::kDecode;
   reqs_[1].num_accepted_tokens = 2;
 
-  CompressorSlotResource slot_resource;
+  KimiK3CompressorSlotResource slot_resource;
   slot_resource.Init(runtime_config_);
   slot_resource.Alloc(0);
   slot_resource.Alloc(1);
@@ -660,7 +662,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Paged_CommitViewsStayDistinctAndClearOnRe
   reqs_[0].infer_stage = InferStage::kDecode;
   reqs_[0].num_accepted_tokens = 2;
 
-  CompressorSlotResource slots;
+  KimiK3CompressorSlotResource slots;
   slots.Init(runtime_config_);
   for (int id = 0; id < 3; ++id) slots.Alloc(id);
   auto shared = MakePagedChainShared(kGroupSize, &slots);
@@ -712,7 +714,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Paged_SpeculativeRowKeepsOneOrGroupSizeCo
   constexpr size_t kGroupSize = 6;
   reqs_ = {MakeReq(2, 8, 3, 0)};
 
-  CompressorSlotResource slot_resource;
+  KimiK3CompressorSlotResource slot_resource;
   slot_resource.Init(runtime_config_);
   slot_resource.Alloc(0);
   KimiK3SharedAttentionMeta kimi_shared = MakePagedChainShared(kGroupSize, &slot_resource);
@@ -736,7 +738,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Paged_SpeculativeRowRejectsOutOfRangeAcce
   reqs_ = {MakeReq(kGroupSize, 8, 3, 0)};
   reqs_[0].infer_stage = InferStage::kDecode;
 
-  CompressorSlotResource slot_resource;
+  KimiK3CompressorSlotResource slot_resource;
   slot_resource.Init(runtime_config_);
   slot_resource.Alloc(0);
   KimiK3SharedAttentionMeta kimi_shared = MakePagedChainShared(kGroupSize, &slot_resource);
@@ -759,7 +761,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Paged_RejectsBucketLongerThanStateGroup) 
   constexpr size_t kGroupSize = 3;
   reqs_ = {MakeReq(4, 8, 3, 0)};
 
-  CompressorSlotResource slot_resource;
+  KimiK3CompressorSlotResource slot_resource;
   slot_resource.Init(runtime_config_);
   slot_resource.Alloc(0);
   KimiK3SharedAttentionMeta kimi_shared = MakePagedChainShared(kGroupSize, &slot_resource);
@@ -843,6 +845,477 @@ TEST_F(KimiK3AttentionMetaBuilderTest, SharedInit_RecurrentOffsetMismatchThrows)
   KimiK3SharedAttentionMeta kimi_shared;
   EXPECT_THROW(kimi_shared.Init(runtime_config_, /*layer_num_on_node=*/1, /*rank=*/0, model_layout),
                std::runtime_error);
+}
+
+// ── KDA state 快照任务表（FillKdaSnapshotTasks 的两个门控：恢复 / 发布）──────────────
+namespace {
+
+// 2 个 KDA 层（1-based {1,3}）的快照布局：layer_stride = conv 9216 + rec 262144。
+std::shared_ptr<KimiLinearConfig> MakeKdaSnapshotModelConfig() {
+  auto cfg = std::make_shared<KimiLinearConfig>();
+  cfg->num_layer = 4;
+  cfg->weight_data_type = TYPE_FP16;
+  cfg->use_linear_attn = true;
+  cfg->head_num = 4;
+  cfg->size_per_head = 128;
+  cfg->kimi_linear = &cfg->kimi_linear_config;
+  cfg->kimi_linear_config.head_dim = 128;
+  cfg->kimi_linear_config.short_conv_kernel_size = 4;
+  cfg->kimi_linear_config.kda_layers = {1, 3};
+  return cfg;
+}
+
+RuntimeConfig MakeKdaSnapshotRuntimeConfig() {
+  RuntimeConfig cfg;
+  cfg.attn_backend_config.block_token_num = 64;
+  cfg.parallel_basic_config.tensor_parallel_size = 1;
+  cfg.parallel_basic_config.attn_tensor_parallel_size = 1;
+  return cfg;
+}
+
+PipelineConfig MakeKdaSnapshotPipelineConfig() {
+  PipelineConfig cfg;
+  cfg.lower_layer_idx = 0;
+  cfg.upper_layer_idx = 3;
+  cfg.lower_nextn_layer_idx = -1;
+  cfg.upper_nextn_layer_idx = -1;
+  return cfg;
+}
+
+// FA 全局块 0 绑定快照池 mem 0：publish 查 pos/64-1、restore 查 skip/64-1，都落在块 0。
+void BindSwaBlockZero(ForwardRequest& req, void* pool_base) {
+  req.swa_kv_cache_blocks = {0};
+  req.swa_kv_cache_block_idx_offsets = {0};
+  req.swa_block_base_addr = pool_base;
+}
+
+}  // namespace
+
+TEST_F(KimiK3AttentionMetaBuilderTest, Flash_FillsKdaSnapshotTasks) {
+  runtime_config_.linear_attn_snapshot_enabled = true;
+  runtime_config_.attn_backend_config.block_token_num = 64;
+  auto kda_cfg = MakeKdaSnapshotModelConfig();
+  KDAStateLayout snapshot_layout(*kda_cfg, MakeKdaSnapshotPipelineConfig(), MakeKdaSnapshotRuntimeConfig());
+  ASSERT_EQ(snapshot_layout.NumKdaLayers(), 2u);
+
+  // req0：fresh（skip=0，64 token）→ 终点 64 落在块边界 ⇒ 只发布。
+  // req1：前缀命中（skip=64，再 64 token）⇒ 只恢复（终点 128 查块 1，未绑定）。
+  reqs_ = {MakeReq(64, 0, 0, /*req_id=*/0), MakeReq(64, 64, 0, /*req_id=*/1)};
+  Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {snapshot_layout.GetBlockCacheSize()});
+  for (auto& req : reqs_) {
+    BindSwaBlockZero(req, snap_pool.GetPtr<void>());
+  }
+
+  KimiK3CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  for (auto& req : reqs_) {
+    slot_resource.Alloc(req.req_id);
+  }
+
+  KimiK3SharedAttentionMeta kimi_shared;
+  kimi_shared.state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
+  kimi_shared.state_indices_tensor.shape[0] = 0;
+  kimi_shared.mamba_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {1, 1, 1});
+  kimi_shared.slot_resource_ = &slot_resource;
+  kimi_shared.snapshot_layout = &snapshot_layout;
+  kimi_shared.snapshot_tasks_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8, 3});
+
+  KimiK3FlashAttentionMeta meta;
+  for (auto& r : reqs_) {
+    meta.dp_reqs.push_back(&r);
+  }
+
+  auto config = MakeConfig();
+  TestKimiK3FlashBuilder builder(config);
+  builder.PrepareStateIndices(meta, kimi_shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+
+  EXPECT_EQ(kimi_shared.swa_snapshot_base, snap_pool.GetPtr<void>());
+  ASSERT_EQ(kimi_shared.snapshot_publish_tasks.size(), 1u);
+  EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].working_slot, slot_resource.Get(0));
+  EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].swa_mem_id, 0);
+  ASSERT_EQ(kimi_shared.snapshot_restore_tasks.size(), 1u);
+  EXPECT_EQ(kimi_shared.snapshot_restore_tasks[0].working_slot, slot_resource.Get(1));
+  EXPECT_EQ(kimi_shared.snapshot_restore_tasks[0].swa_mem_id, 0);
+}
+
+// block_token_num = 256（纯 linear-attn + 推测解码被抬到 256 的那种配置）：快照边界跟着它走。
+// req0 一次 256 token ⇒ 发布块 0；req1 命中 256 ⇒ 从块 0 恢复、终点 512（未绑定，不发布）。
+TEST_F(KimiK3AttentionMetaBuilderTest, Flash_SnapshotBoundaryFollowsBlockTokenNum) {
+  runtime_config_.linear_attn_snapshot_enabled = true;
+  runtime_config_.attn_backend_config.block_token_num = 256;
+  auto kda_cfg = MakeKdaSnapshotModelConfig();
+  KDAStateLayout snapshot_layout(*kda_cfg, MakeKdaSnapshotPipelineConfig(), MakeKdaSnapshotRuntimeConfig());
+
+  reqs_ = {MakeReq(256, 0, 0, /*req_id=*/0), MakeReq(256, 256, 0, /*req_id=*/1)};
+  Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {snapshot_layout.GetBlockCacheSize()});
+  for (auto& req : reqs_) {
+    BindSwaBlockZero(req, snap_pool.GetPtr<void>());
+  }
+
+  KimiK3CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  for (auto& req : reqs_) {
+    slot_resource.Alloc(req.req_id);
+  }
+
+  KimiK3SharedAttentionMeta kimi_shared;
+  kimi_shared.state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
+  kimi_shared.state_indices_tensor.shape[0] = 0;
+  kimi_shared.mamba_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {1, 1, 1});
+  kimi_shared.slot_resource_ = &slot_resource;
+  kimi_shared.snapshot_layout = &snapshot_layout;
+  kimi_shared.snapshot_tasks_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8, 3});
+
+  KimiK3FlashAttentionMeta meta;
+  for (auto& r : reqs_) {
+    meta.dp_reqs.push_back(&r);
+  }
+
+  auto config = MakeConfig();
+  TestKimiK3FlashBuilder builder(config);
+  builder.PrepareStateIndices(meta, kimi_shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+
+  ASSERT_EQ(kimi_shared.snapshot_publish_tasks.size(), 1u);
+  EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].working_slot, slot_resource.Get(0));
+  EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].swa_mem_id, 0);
+  ASSERT_EQ(kimi_shared.snapshot_restore_tasks.size(), 1u);
+  EXPECT_EQ(kimi_shared.snapshot_restore_tasks[0].working_slot, slot_resource.Get(1));
+  EXPECT_EQ(kimi_shared.snapshot_restore_tasks[0].swa_mem_id, 0);
+}
+
+// 同一配置下的负例：skip 必须是 256 的整数倍（192 不是，恢复点会落到上一块）。
+TEST_F(KimiK3AttentionMetaBuilderTest, Flash_RejectsPrefixHitNotAlignedTo256) {
+  runtime_config_.linear_attn_snapshot_enabled = true;
+  runtime_config_.attn_backend_config.block_token_num = 256;
+  auto kda_cfg = MakeKdaSnapshotModelConfig();
+  KDAStateLayout snapshot_layout(*kda_cfg, MakeKdaSnapshotPipelineConfig(), MakeKdaSnapshotRuntimeConfig());
+
+  reqs_ = {MakeReq(64, 192, 0, /*req_id=*/0)};
+  Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {snapshot_layout.GetBlockCacheSize()});
+  BindSwaBlockZero(reqs_[0], snap_pool.GetPtr<void>());
+
+  KimiK3CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  slot_resource.Alloc(0);
+
+  KimiK3SharedAttentionMeta kimi_shared;
+  kimi_shared.state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
+  kimi_shared.state_indices_tensor.shape[0] = 0;
+  kimi_shared.mamba_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {1, 1, 1});
+  kimi_shared.slot_resource_ = &slot_resource;
+  kimi_shared.snapshot_layout = &snapshot_layout;
+  kimi_shared.snapshot_tasks_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8, 3});
+
+  KimiK3FlashAttentionMeta meta;
+  meta.dp_reqs.push_back(&reqs_[0]);
+
+  auto config = MakeConfig();
+  TestKimiK3FlashBuilder builder(config);
+  EXPECT_THROW(builder.PrepareStateIndices(meta, kimi_shared), std::runtime_error);
+}
+
+// 命中前缀但长度不是块大小的整数倍：skip / block_token_num - 1 会向下取整到上一块，恢复出的是
+// 块边界的 state 而不是 skip 位置的 state；必须报错，不能静默按上一块恢复。
+TEST_F(KimiK3AttentionMetaBuilderTest, Flash_RejectsMisalignedPrefixHit) {
+  runtime_config_.linear_attn_snapshot_enabled = true;
+  runtime_config_.attn_backend_config.block_token_num = 64;
+  auto kda_cfg = MakeKdaSnapshotModelConfig();
+  KDAStateLayout snapshot_layout(*kda_cfg, MakeKdaSnapshotPipelineConfig(), MakeKdaSnapshotRuntimeConfig());
+
+  reqs_ = {MakeReq(1, 63, 0, /*req_id=*/0)};  // 63 token 命中，非 64 对齐
+  Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {snapshot_layout.GetBlockCacheSize()});
+  BindSwaBlockZero(reqs_[0], snap_pool.GetPtr<void>());
+
+  KimiK3CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  slot_resource.Alloc(0);
+
+  KimiK3SharedAttentionMeta kimi_shared;
+  kimi_shared.state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
+  kimi_shared.state_indices_tensor.shape[0] = 0;
+  kimi_shared.mamba_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {1, 1, 1});
+  kimi_shared.slot_resource_ = &slot_resource;
+  kimi_shared.snapshot_layout = &snapshot_layout;
+  kimi_shared.snapshot_tasks_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8, 3});
+
+  KimiK3FlashAttentionMeta meta;
+  meta.dp_reqs.push_back(&reqs_[0]);
+
+  auto config = MakeConfig();
+  TestKimiK3FlashBuilder builder(config);
+  EXPECT_THROW(builder.PrepareStateIndices(meta, kimi_shared), std::runtime_error);
+}
+
+// publish 的 working 行必须是 state_indices（= slot*S + committed），不是 slot*S：
+// decode 一步（q_seq_len=1，kv_cached=63）时终态落在该行，终点 64 正好是块边界。
+TEST_F(KimiK3AttentionMetaBuilderTest, Paged_PublishesOnBlockBoundary) {
+  runtime_config_.linear_attn_snapshot_enabled = true;
+  runtime_config_.attn_backend_config.block_token_num = 64;
+  auto kda_cfg = MakeKdaSnapshotModelConfig();
+  KDAStateLayout snapshot_layout(*kda_cfg, MakeKdaSnapshotPipelineConfig(), MakeKdaSnapshotRuntimeConfig());
+
+  reqs_ = {MakeReq(1, 63, 0, /*req_id=*/0)};
+  reqs_[0].infer_stage = InferStage::kDecode;
+  // decode 续步不是"前缀命中"：kv_cached=63 但 prefix_cache_len 必须为 0，
+  // 否则会触发"命中前缀却要恢复 state"的硬检查（非 64 对齐的 fake 命中）。
+  reqs_[0].prefix_cache_len = 0;
+  Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {snapshot_layout.GetBlockCacheSize()});
+  BindSwaBlockZero(reqs_[0], snap_pool.GetPtr<void>());
+
+  KimiK3CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  slot_resource.Alloc(0);
+
+  KimiK3SharedAttentionMeta kimi_shared;
+  kimi_shared.state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
+  kimi_shared.state_indices_tensor.shape[0] = 0;
+  kimi_shared.mamba_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {8, 2, 16});
+  kimi_shared.slot_resource_ = &slot_resource;
+  kimi_shared.snapshot_layout = &snapshot_layout;
+  kimi_shared.snapshot_tasks_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8, 3});
+
+  KimiK3PagedAttentionMeta meta;
+  meta.q_seq_len = 1;
+  meta.total_dp_input_ids_len = 1;
+  meta.dp_reqs.push_back(&reqs_[0]);
+
+  auto config = MakeConfig();
+  TestKimiK3PagedBuilder builder(config);
+  builder.PrepareStateIndices(meta, kimi_shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+
+  const int32_t state_index = slot_resource.Get(0) * 2;  // S=2, 上下文/一步 decode 读行 0
+  EXPECT_EQ(meta.state_indices_host[0], state_index);
+  ASSERT_EQ(kimi_shared.snapshot_publish_tasks.size(), 1u);
+  EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].working_slot, state_index);
+  EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].swa_mem_id, 0);
+  EXPECT_TRUE(kimi_shared.snapshot_restore_tasks.empty());
+}
+
+// PC 关：两张任务表恒空，即使存在前缀与 SWA 绑定。
+TEST_F(KimiK3AttentionMetaBuilderTest, Flash_SnapshotDisabledKeepsTablesEmpty) {
+  runtime_config_.linear_attn_snapshot_enabled = false;
+  auto kda_cfg = MakeKdaSnapshotModelConfig();
+  KDAStateLayout snapshot_layout(*kda_cfg, MakeKdaSnapshotPipelineConfig(), MakeKdaSnapshotRuntimeConfig());
+
+  reqs_ = {MakeReq(64, 0, 0, /*req_id=*/0), MakeReq(64, 64, 0, /*req_id=*/1)};
+  Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {snapshot_layout.GetBlockCacheSize()});
+  for (auto& req : reqs_) {
+    BindSwaBlockZero(req, snap_pool.GetPtr<void>());
+  }
+
+  KimiK3CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  for (auto& req : reqs_) {
+    slot_resource.Alloc(req.req_id);
+  }
+
+  KimiK3SharedAttentionMeta kimi_shared;
+  kimi_shared.state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
+  kimi_shared.state_indices_tensor.shape[0] = 0;
+  kimi_shared.mamba_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {1, 1, 1});
+  kimi_shared.slot_resource_ = &slot_resource;
+  kimi_shared.snapshot_layout = &snapshot_layout;
+  kimi_shared.snapshot_tasks_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8, 3});
+
+  KimiK3FlashAttentionMeta meta;
+  for (auto& r : reqs_) {
+    meta.dp_reqs.push_back(&r);
+  }
+
+  auto config = MakeConfig();
+  TestKimiK3FlashBuilder builder(config);
+  builder.PrepareStateIndices(meta, kimi_shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+
+  EXPECT_TRUE(kimi_shared.snapshot_publish_tasks.empty());
+  EXPECT_TRUE(kimi_shared.snapshot_restore_tasks.empty());
+}
+
+// ── KDA 快照任务表：MTP 逐版本行 ────────────────────────────────────────────────
+namespace {
+
+// 建一个带 S 个版本行的 shared（paged 链式 verify 需要 state_group_indices / cu_seqlens）。
+KimiK3SharedAttentionMeta MakeMtpChainShared(size_t versions, KimiK3CompressorSlotResource* slot_resource,
+                                            bool with_commit) {
+  KimiK3SharedAttentionMeta shared;
+  const auto device = MemoryLocation::LOCATION_DEVICE;
+  shared.state_indices_tensor = Tensor(device, TYPE_INT32, {8});
+  shared.state_group_indices_tensor = Tensor(device, TYPE_INT32, {8});
+  shared.verify_cu_seqlens_tensor = Tensor(device, TYPE_UINT64, {16});
+  shared.mamba_state_buffer = Tensor(device, TYPE_UINT8, {8, versions, 16});
+  shared.state_indices_tensor.shape[0] = 0;
+  shared.state_group_indices_tensor.shape[0] = 0;
+  shared.verify_cu_seqlens_tensor.shape[0] = 0;
+  if (with_commit) {
+    shared.commit_dst_indices_tensor = Tensor(device, TYPE_INT32, {8});
+    shared.commit_dst_indices_tensor.shape[0] = 0;
+  }
+  shared.slot_resource_ = slot_resource;
+  return shared;
+}
+
+}  // namespace
+
+// S=2、kv_cached=63、链长 2：行 0 的位置 63+1=64 落在块边界 ⇒ 发布 {行 = slot*2+0, mem 0}。
+TEST_F(KimiK3AttentionMetaBuilderTest, Paged_MtpPublishesPerVersionRow) {
+  runtime_config_.linear_attn_snapshot_enabled = true;
+  runtime_config_.attn_backend_config.block_token_num = 64;
+  auto kda_cfg = MakeKdaSnapshotModelConfig();
+  KDAStateLayout snapshot_layout(*kda_cfg, MakeKdaSnapshotPipelineConfig(), MakeKdaSnapshotRuntimeConfig());
+
+  reqs_ = {MakeReq(2, 63, 0, /*req_id=*/0)};
+  reqs_[0].infer_stage = InferStage::kDecode;
+  reqs_[0].prefix_cache_len = 0;  // 链式 verify 不是前缀命中
+  reqs_[0].num_accepted_tokens = 1;
+  Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {snapshot_layout.GetBlockCacheSize()});
+  BindSwaBlockZero(reqs_[0], snap_pool.GetPtr<void>());
+
+  KimiK3CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  slot_resource.Alloc(0);
+
+  KimiK3SharedAttentionMeta kimi_shared = MakeMtpChainShared(/*versions=*/2, &slot_resource, /*with_commit=*/false);
+  kimi_shared.snapshot_layout = &snapshot_layout;
+  kimi_shared.snapshot_tasks_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8, 3});
+
+  KimiK3PagedAttentionMeta meta;
+  meta.q_seq_len = 2;
+  meta.total_dp_input_ids_len = 2;
+  meta.dp_reqs.push_back(&reqs_[0]);
+
+  auto config = MakeConfig();
+  TestKimiK3PagedBuilder builder(config);
+  builder.PrepareStateIndices(meta, kimi_shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+
+  const int32_t group_base = static_cast<int32_t>(slot_resource.Get(0) * 2);
+  ASSERT_EQ(kimi_shared.snapshot_publish_tasks.size(), 1u);
+  EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].working_slot, group_base);  // 行 0
+  EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].swa_mem_id, 0);
+  EXPECT_TRUE(kimi_shared.snapshot_restore_tasks.empty());
+}
+
+// S=3、kv_cached=62、链长 3：只有行 1 落在边界（62+1+1=64）⇒ 发布 {行 = slot*3+1}。
+TEST_F(KimiK3AttentionMetaBuilderTest, Paged_MtpCrossesOneBoundaryAtMiddleVersion) {
+  runtime_config_.linear_attn_snapshot_enabled = true;
+  runtime_config_.attn_backend_config.block_token_num = 64;
+  auto kda_cfg = MakeKdaSnapshotModelConfig();
+  KDAStateLayout snapshot_layout(*kda_cfg, MakeKdaSnapshotPipelineConfig(), MakeKdaSnapshotRuntimeConfig());
+
+  reqs_ = {MakeReq(3, 62, 0, /*req_id=*/0)};
+  reqs_[0].infer_stage = InferStage::kDecode;
+  reqs_[0].prefix_cache_len = 0;
+  reqs_[0].num_accepted_tokens = 1;
+  Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {snapshot_layout.GetBlockCacheSize()});
+  BindSwaBlockZero(reqs_[0], snap_pool.GetPtr<void>());
+
+  KimiK3CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  slot_resource.Alloc(0);
+
+  KimiK3SharedAttentionMeta kimi_shared = MakeMtpChainShared(/*versions=*/3, &slot_resource, /*with_commit=*/false);
+  kimi_shared.snapshot_layout = &snapshot_layout;
+  kimi_shared.snapshot_tasks_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8, 3});
+
+  KimiK3PagedAttentionMeta meta;
+  meta.q_seq_len = 3;
+  meta.total_dp_input_ids_len = 3;
+  meta.dp_reqs.push_back(&reqs_[0]);
+
+  auto config = MakeConfig();
+  TestKimiK3PagedBuilder builder(config);
+  builder.PrepareStateIndices(meta, kimi_shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+
+  const int32_t group_base = static_cast<int32_t>(slot_resource.Get(0) * 3);
+  ASSERT_EQ(kimi_shared.snapshot_publish_tasks.size(), 1u);
+  EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].working_slot, group_base + 1);
+  EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].swa_mem_id, 0);
+}
+
+// context tail：链会 commit 回行 0，故只能发末态一行（行 = state_indices = slot*S），
+// 绝不能走逐版本行（那样会发 slot*S+1，是"吃完第 1 个 token"的状态，不是终点态）。
+TEST_F(KimiK3AttentionMetaBuilderTest, Paged_MtpContextTailPublishesFinalStateOnly) {
+  runtime_config_.linear_attn_snapshot_enabled = true;
+  runtime_config_.attn_backend_config.block_token_num = 64;
+  auto kda_cfg = MakeKdaSnapshotModelConfig();
+  KDAStateLayout snapshot_layout(*kda_cfg, MakeKdaSnapshotPipelineConfig(), MakeKdaSnapshotRuntimeConfig());
+
+  reqs_ = {MakeReq(2, 62, 0, /*req_id=*/0)};
+  reqs_[0].infer_stage = InferStage::kContext;  // 上下文尾巴
+  reqs_[0].prefix_cache_len = 0;
+  Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {snapshot_layout.GetBlockCacheSize()});
+  BindSwaBlockZero(reqs_[0], snap_pool.GetPtr<void>());
+
+  KimiK3CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  slot_resource.Alloc(0);
+
+  KimiK3SharedAttentionMeta kimi_shared = MakeMtpChainShared(/*versions=*/2, &slot_resource, /*with_commit=*/true);
+  kimi_shared.snapshot_layout = &snapshot_layout;
+  kimi_shared.snapshot_tasks_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8, 3});
+
+  KimiK3PagedAttentionMeta meta;
+  meta.q_seq_len = 2;
+  meta.total_dp_input_ids_len = 2;
+  meta.dp_reqs.push_back(&reqs_[0]);
+
+  auto config = MakeConfig();
+  TestKimiK3PagedBuilder builder(config);
+  builder.PrepareStateIndices(meta, kimi_shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+
+  const int32_t group_base = static_cast<int32_t>(slot_resource.Get(0) * 2);
+  ASSERT_EQ(kimi_shared.snapshot_publish_tasks.size(), 1u);
+  EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].working_slot, group_base);  // 末态行（commit dst）
+  EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].swa_mem_id, 0);
+}
+
+// MTP 打开时 prefill 的两条基础行为不变：fresh 结尾发末态行（slot*S），命中只恢复（行 = slot*S）。
+TEST_F(KimiK3AttentionMetaBuilderTest, Flash_SnapshotTasksWithMtpVersions) {
+  runtime_config_.linear_attn_snapshot_enabled = true;
+  runtime_config_.attn_backend_config.block_token_num = 64;
+  auto kda_cfg = MakeKdaSnapshotModelConfig();
+  KDAStateLayout snapshot_layout(*kda_cfg, MakeKdaSnapshotPipelineConfig(), MakeKdaSnapshotRuntimeConfig());
+
+  reqs_ = {MakeReq(64, 0, 0, /*req_id=*/0), MakeReq(64, 64, 0, /*req_id=*/1)};
+  Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {snapshot_layout.GetBlockCacheSize()});
+  for (auto& req : reqs_) {
+    BindSwaBlockZero(req, snap_pool.GetPtr<void>());
+  }
+
+  KimiK3CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  for (auto& req : reqs_) {
+    slot_resource.Alloc(req.req_id);
+  }
+
+  KimiK3SharedAttentionMeta kimi_shared;
+  kimi_shared.state_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8});
+  kimi_shared.state_indices_tensor.shape[0] = 0;
+  kimi_shared.mamba_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {4, 2, 16});
+  kimi_shared.slot_resource_ = &slot_resource;
+  kimi_shared.snapshot_layout = &snapshot_layout;
+  kimi_shared.snapshot_tasks_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8, 3});
+
+  KimiK3FlashAttentionMeta meta;
+  for (auto& r : reqs_) {
+    meta.dp_reqs.push_back(&r);
+  }
+
+  auto config = MakeConfig();
+  TestKimiK3FlashBuilder builder(config);
+  builder.PrepareStateIndices(meta, kimi_shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+
+  ASSERT_EQ(kimi_shared.snapshot_publish_tasks.size(), 1u);
+  EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].working_slot, static_cast<int32_t>(slot_resource.Get(0) * 2));
+  ASSERT_EQ(kimi_shared.snapshot_restore_tasks.size(), 1u);
+  EXPECT_EQ(kimi_shared.snapshot_restore_tasks[0].working_slot, static_cast<int32_t>(slot_resource.Get(1) * 2));
+  EXPECT_EQ(kimi_shared.snapshot_restore_tasks[0].swa_mem_id, 0);
 }
 
 }  // namespace ksana_llm

@@ -40,6 +40,11 @@
 
 namespace ksana_llm {
 
+// linear-attn（GDN/KDA）的默认 FA 块大小。state 快照在 FA 块末发布/恢复，所以快照边界就是这个值；
+// 它必须能被 KDA kernel 的 chunk（64）整除 —— 纯 linear-attn（无 MLA）在 blocked multi-token
+// forwarding 下会被抬到 256，256 同样是 64 的倍数。
+constexpr size_t kLinearAttnDefaultBlockTokenNum = 64;
+
 void PrepareKVScales(const std::string &model_dir, BaseModelConfig &model_config) {
   // Search for the optional kv_cache_scales.json file
   auto optional_file = Singleton<OptionalFile>::GetInstance();
@@ -687,8 +692,9 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
   // multi-token forwarding 生效时，FA2 paged 要求 %256==0，在开关定稿后校正。MLA
   // （GLM-5.3-Flash）不抬：flash_mla 与 KDA chunk 都按 64。
   if (model_config.use_linear_attn) {
-    block_manager_config_.device_allocator_config.block_token_num = 64;
-    KLLM_LOG_INFO << "Automatically set block_token_num to 64 for linear-attn (FA block = state snapshot block)";
+    block_manager_config_.device_allocator_config.block_token_num = kLinearAttnDefaultBlockTokenNum;
+    KLLM_LOG_INFO << "Automatically set block_token_num to " << kLinearAttnDefaultBlockTokenNum
+                  << " for linear-attn (FA block = state snapshot block)";
   }
   block_manager_config_.host_allocator_config.block_token_num =
       block_manager_config_.device_allocator_config.block_token_num;
@@ -1433,6 +1439,15 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
     KLLM_LOG_WARNING << "flexible cache and qk norm cannot be used together, set min_flexible_cache_num to 0";
   }
 
+  // linear-attn（GDN/KDA）的 state 快照只能在 block_token_num 的整数倍上恢复（block_token_num 本身
+  // 必须是 64 的倍数），而 flexible cache 会把 prefix_cache_len 推到块中间；此时恢复点与真正要处理的
+  // token 错位，state 会算错，故两者互斥。
+  if (cache_manager_config_.min_flexible_cache_num != 0 && model_config.use_linear_attn) {
+    cache_manager_config_.min_flexible_cache_num = 0;
+    KLLM_LOG_WARNING << "flexible cache cannot be used with linear-attn models (state snapshots restore only at "
+                        "block boundaries), set min_flexible_cache_num to 0";
+  }
+
   // Runtime mtp_step_num overrides the model's dspark_block_size
   if (auto *dsv4_cfg = dynamic_cast<DeepSeekV4Config *>(&model_config)) {
     auto &dspark_config = dsv4_cfg->dspark_config;
@@ -1617,10 +1632,25 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
   if (pd_v2_runtime_config_.is_pd_v2 && pd_v2_runtime_config_.group_role == GroupRole::DECODE) {
     runtime_config_.is_decode_only = false;
   }
+  // KDA 的 state 快照只按"链式校验"的行序实现（MTP：一次 decode 送 1+mtp 个 token 顺序校验）。
+  // EAGLE3 是树形校验、PTP 会插入占位 token，行序语义不同，快照会错位；这两种情况下必须连
+  // prefix cache 一起关，否则就变成"只复用 KV 不恢复 state"，会静默算错。
+  const bool kda_snapshot_unsupported_spec =
+      batch_scheduler_config_.eagle3_step_num > 0 || batch_scheduler_config_.ptp_step_num > 0;
+  if (model_config.use_linear_attn && model_config.kimi_linear != nullptr &&
+      !model_config.kimi_linear->kda_layers.empty() && kda_snapshot_unsupported_spec) {
+    if (cache_manager_config_.enable_prefix_caching) {
+      KLLM_LOG_WARNING << "KDA state snapshot does not support EAGLE3/PTP yet; disabling prefix caching to avoid "
+                          "reusing KV without restoring the linear-attn state. Set eagle3_step_num/ptp_step_num to 0 "
+                          "to keep prefix caching for KDA models (chain MTP is supported).";
+    }
+    cache_manager_config_.enable_prefix_caching = false;
+  }
   runtime_config_.enable_prefix_caching =
       cache_manager_config_.enable_prefix_caching || batch_scheduler_config_.split_fuse_token_num > 0;
   runtime_config_.enable_flexible_caching = cache_manager_config_.min_flexible_cache_num > 0;
   // D2D 快照开关：linear-attn 且 cache_manager 的 prefix cache 开（runtime 口径含 split-fuse，更宽）。
+  linear_attn_model_ = model_config.use_linear_attn;
   runtime_config_.linear_attn_snapshot_enabled =
       model_config.use_linear_attn && cache_manager_config_.enable_prefix_caching;
 
@@ -1646,8 +1676,9 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
   if (model_config.dsv4_attn != nullptr) {
     cache_manager_config_.sliding_window_size = model_config.dsv4_attn->sliding_window;
   } else if (model_config.use_linear_attn) {
-    // linear-attn：SWA 块存 state 快照、不是滑动窗口，故窗口取 1。
-    cache_manager_config_.sliding_window_size = 1;
+    // linear-attn：SWA 块存 state 快照、不是滑动窗口，故窗口取 1；快照关掉时该池没有消费者，
+    // 窗口取 0 让缓存管理器不建 SWA 分配器（也就不会为它预留显存）。
+    cache_manager_config_.sliding_window_size = runtime_config_.linear_attn_snapshot_enabled ? 1 : 0;
   }
   FinalizeSwaEncoderReplayConfig(model_config);
   cache_manager_config_.enable_request_private_swa = runtime_config_.enable_decoder_swa_bounded_replay;
@@ -1885,7 +1916,11 @@ Status ScheduleConfigParser::CalculateBlockNumber(size_t device_free, size_t dev
   // so that device_blocks_num = device_block_memory_size / effective_block_size.
   // The Mamba pool follows the same derivation: each KV block carries
   // mamba_block_num_ratio Mamba blocks of memory cost.
-  const float swa_block_num_ratio = batch_scheduler_config_.swa_block_num_ratio;
+  // linear-attn 的 SWA 池只做 state 快照宿主：快照关掉时没有消费者，不预留。
+  const float swa_block_num_ratio =
+      (linear_attn_model_ && !runtime_config_.linear_attn_snapshot_enabled)
+          ? 0.0f
+          : batch_scheduler_config_.swa_block_num_ratio;
   const size_t swa_block_size = block_manager_config_.swa_device_allocator_config.block_size;
   const float mamba_block_num_ratio = batch_scheduler_config_.mamba_block_num_ratio;
   const size_t mamba_block_size = block_manager_config_.mamba_device_allocator_config.block_size;
@@ -2001,7 +2036,11 @@ Status ScheduleConfigParser::ResetPipelineBlockNumber() {
   // PP sync only updates main KV block count; SWA pool size must be re-derived from the synced
   // main block count so engine cache manager and executor SWA allocators stay consistent.
   // Mamba pool follows the same derivation.
-  const float swa_block_num_ratio = batch_scheduler_config_.swa_block_num_ratio;
+  // linear-attn 的 SWA 池只做 state 快照宿主：快照关掉时没有消费者，不预留。
+  const float swa_block_num_ratio =
+      (linear_attn_model_ && !runtime_config_.linear_attn_snapshot_enabled)
+          ? 0.0f
+          : batch_scheduler_config_.swa_block_num_ratio;
   const size_t swa_block_size = block_manager_config_.swa_device_allocator_config.block_size;
   if (swa_block_num_ratio > 0.0f && swa_block_size > 0) {
     block_manager_config_.swa_device_allocator_config.blocks_num =

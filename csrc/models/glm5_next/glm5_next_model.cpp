@@ -8,6 +8,7 @@
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/glm5_next/glm5_next_config.h"
 #include "models/glm5_next/glm5_next_mtp_draft_model.h"
+#include "models/kimi_k3/attention_meta/kimi_k3_compressor_slot_resource.h"
 #include "profiler/profile_event.h"
 #include "runtime/profile_metrics.h"
 
@@ -239,7 +240,7 @@ Glm5NextModel::Glm5NextModel(const RuntimeConfig& runtime_config, const int rank
 
 void Glm5NextModel::RegisterInflightResources(InflightResourceManager& mgr) {
   // Register mamba slot (for KDA layers).
-  auto mamba_res = std::make_shared<CompressorSlotResource>();
+  auto mamba_res = std::make_shared<KimiK3CompressorSlotResource>();
   mamba_res->Init(runtime_config_);
   mgr.RegisterResource("mamba_slot", std::move(mamba_res));
 

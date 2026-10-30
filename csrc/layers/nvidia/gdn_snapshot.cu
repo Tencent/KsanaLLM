@@ -31,7 +31,8 @@ __global__ void GdnSnapshotCopySlotMajorKernel(uint8_t* __restrict__ work_base, 
 
   const int32_t slot = tasks[task * 3 + 0];
   const int32_t mem = tasks[task * 3 + 1];
-  if (slot <= 0 || mem < 0) return;
+  // slot < 0 才跳过：GDN 的 0 号槽是 NULL 哨兵（填充侧已过滤），KDA 的 0 号槽是合法槽。
+  if (slot < 0 || mem < 0) return;
 
   uint8_t* work = work_base + static_cast<size_t>(slot) * work_slot_stride + static_cast<size_t>(layer) * layer_stride;
   uint8_t* snap = snap_base + static_cast<size_t>(mem) * snap_block + static_cast<size_t>(layer) * layer_stride;

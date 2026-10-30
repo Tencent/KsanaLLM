@@ -109,10 +109,13 @@ class MambaModelCacheLayout : public BaseModelCacheLayout {
       RegisterBlockCacheLayout("mamba-state", std::make_shared<MambaBlockCacheLayout>(0));
     }
 
-    // GDN 的 "SWA-cache" 池与 prefix cache 开关无关，必须注册：FA 层 KV 也用它，按开关门控会让 KV 分配踩空。
+    // "SWA-cache" 池 = state 快照槽：无条件注册（门控会让 KV 分配踩空）；KDA 无 is_snapshot，块与 working 同几何。
     if (model_config.gdn != nullptr) {
       RegisterBlockCacheLayout("SWA-cache", std::make_shared<GdnBlockLayout>(model_config, pipeline_config,
                                                                              runtime_config, /*is_snapshot=*/true));
+    } else if (model_config.kimi_linear != nullptr && !model_config.kimi_linear->kda_layers.empty()) {
+      RegisterBlockCacheLayout("SWA-cache",
+                               std::make_shared<KDAStateLayout>(model_config, pipeline_config, runtime_config));
     }
   }
 };

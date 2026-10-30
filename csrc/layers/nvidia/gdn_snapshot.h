@@ -22,7 +22,7 @@ struct GdnSnapshotCopyParams {
   uint8_t* work_base = nullptr;    // 工作池 base
   uint8_t* snap_base = nullptr;    // 快照池 base
   const int32_t* tasks = nullptr;  // device [num_tasks][3] = {working_slot, swa_mem_id, src_row}
-  int num_tasks = 0;               // slot <= 0 或 swa_mem_id < 0 的任务跳过
+  int num_tasks = 0;               // slot < 0 或 swa_mem_id < 0 的任务跳过
   int num_layers = 0;              // grid = num_tasks × num_layers
   int state_versions = 1;
   int num_slots = 0;  // working 槽数（MTP 行号 = row * num_slots + slot）

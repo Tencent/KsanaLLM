@@ -11,7 +11,7 @@
 #include "executor/inflight_resource.h"
 #include "models/base/buffer_manager.h"
 #include "models/base/forwarding_context.h"
-#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "models/kimi_k3/attention_meta/kimi_k3_compressor_slot_resource.h"
 #include "models/kimi_linear/kimi_linear_config.h"
 #include "profiler/profile_event.h"
 #include "runtime/profile_metrics.h"
@@ -150,7 +150,7 @@ KimiLinearModel::KimiLinearModel(const RuntimeConfig& runtime_config, int rank, 
 }
 
 void KimiLinearModel::RegisterInflightResources(InflightResourceManager& mgr) {
-  auto slot_res = std::make_shared<CompressorSlotResource>();
+  auto slot_res = std::make_shared<KimiK3CompressorSlotResource>();
   slot_res->Init(runtime_config_);
   mgr.RegisterResource("mamba_slot", std::move(slot_res));
 }

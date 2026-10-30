@@ -19,9 +19,9 @@
 #include "device/device_utils.h"
 #include "layers/kpool_types.h"
 #include "device/nvidia/nccl_utils.h"
-#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/glm5_next/attention_meta/glm5_next_attention_meta.h"
 #include "models/glm5_next/glm5_next_config.h"
+#include "models/kimi_k3/attention_meta/kimi_k3_compressor_slot_resource.h"
 #include "test.h"
 #include "utils/singleton.h"
 
@@ -285,7 +285,7 @@ class Glm5NextAttentionMetaBuilderTest : public testing::Test {
 };
 
 TEST_F(Glm5NextAttentionMetaBuilderTest, FullDraftFlashBuildPreservesZeroPrefixBackboneState) {
-  CompressorSlotResource slots;
+  KimiK3CompressorSlotResource slots;
   slots.Init(runtime_config_);
   slots.Alloc(7);
   reqs_ = {MakeReq(5, 0, 7)};
@@ -326,7 +326,7 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, PagedWritePlanMatchesTokenOracleForEver
     for (size_t e = 2; e <= p; ++e) {
       for (int prefix : {0, 1, 2, 3, 252, 253, 254, 255}) {
         SCOPED_TRACE("P=" + std::to_string(p) + " E=" + std::to_string(e) + " L=" + std::to_string(prefix));
-        CompressorSlotResource slots;
+        KimiK3CompressorSlotResource slots;
         slots.Init(runtime_config_);
         slots.Alloc(99);
         slots.Alloc(7);
@@ -385,7 +385,7 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, PagedWritePlanMatchesTokenOracleForEver
 }
 
 TEST_F(Glm5NextAttentionMetaBuilderTest, MixedPlansPreserveEarlierBucketsAndCapacity) {
-  CompressorSlotResource slots;
+  KimiK3CompressorSlotResource slots;
   slots.Init(runtime_config_);
   reqs_ = {MakeReq(6, 3, 11), MakeReq(2, 0, 12)};
   for (const auto& req : reqs_) slots.Alloc(req.req_id);
@@ -422,7 +422,7 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, MixedPlansPreserveEarlierBucketsAndCapa
 }
 
 TEST_F(Glm5NextAttentionMetaBuilderTest, PagedWritePlanRejectsAccumulatedCapacity) {
-  CompressorSlotResource slots;
+  KimiK3CompressorSlotResource slots;
   slots.Init(runtime_config_);
   slots.Alloc(7);
   reqs_ = {MakeReq(2, 2, 7)};
@@ -441,7 +441,7 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, PagedWritePlanRejectsAccumulatedCapacit
 }
 
 TEST_F(Glm5NextAttentionMetaBuilderTest, PagedWritePlanRejectsInvalidSlotsCapacityAndBlockTable) {
-  CompressorSlotResource slots;
+  KimiK3CompressorSlotResource slots;
   slots.Init(runtime_config_);
   slots.Alloc(99);
   slots.Alloc(7);
@@ -536,7 +536,7 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, Flash_PrepareKpoolSeqLens_SkipsRowsWide
 TEST_F(Glm5NextAttentionMetaBuilderTest, Paged_PrepareKpool_StateIndicesAndSeqLens) {
   reqs_ = {MakeReq(1, 5, 0), MakeReq(1, 9, 1)};
 
-  CompressorSlotResource slot_resource;
+  KimiK3CompressorSlotResource slot_resource;
   slot_resource.Init(runtime_config_);
   slot_resource.Alloc(0);
   slot_resource.Alloc(1);

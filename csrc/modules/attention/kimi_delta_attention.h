@@ -73,6 +73,8 @@ class KimiDeltaAttention {
 
   // ── 标志与维度 ────────────────────────────────────────────────────────────
   int layer_idx_ = 0;
+  // 本层在节点窗口内的 KDA 序号：首层触发快照 restore。末层判据取自快照布局的层数。
+  int kda_layer_idx_ = 0;
   size_t head_dim_ = 0;
   size_t n_local_heads_ = 0;
   size_t local_proj_size_ = 0;

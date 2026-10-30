@@ -7,7 +7,7 @@
 #include "device/device_types.h"
 #include "device/device_utils.h"
 #include "executor/inflight_resource.h"
-#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "models/kimi_k3/attention_meta/kimi_k3_compressor_slot_resource.h"
 #include "models/kimi_k3/kimi_k3_config.h"
 #include "profiler/profile_event.h"
 #include "runtime/profile_metrics.h"
@@ -224,7 +224,7 @@ KimiK3Model::KimiK3Model(const RuntimeConfig& runtime_config, const int rank, st
 }
 
 void KimiK3Model::RegisterInflightResources(InflightResourceManager& mgr) {
-  auto slot_res = std::make_shared<CompressorSlotResource>();
+  auto slot_res = std::make_shared<KimiK3CompressorSlotResource>();
   slot_res->Init(runtime_config_);
   mgr.RegisterResource("mamba_slot", std::move(slot_res));
 }

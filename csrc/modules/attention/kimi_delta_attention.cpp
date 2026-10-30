@@ -10,7 +10,9 @@
 #include <string>
 #include <vector>
 
+#include "cache_manager/cache_layout/kda_cache_layout.h"
 #include "device/device_utils.h"
+#include "layers/nvidia/gdn_snapshot.h"
 #include "models/base/buffer_manager.h"
 #include "models/base/forwarding_context.h"
 #include "models/kimi_k3/attention_meta/kimi_k3_attention_meta.h"
@@ -36,6 +38,51 @@ Tensor& FusedAWorkspace() {
   return workspace;
 }
 }  // namespace
+
+#ifdef ENABLE_CUDA
+namespace {
+// 执行本步的 state 快照搬运：恢复 = 快照 → working，发布 = working → 快照。
+// 任务表里的行号已经是 state 池的绝对行（含 version 偏移），所以 working 侧按"一行一整块"寻址；
+// 几何全部取自快照布局（KDA 的 working 池与快照池几何相同，见 KDAStateLayout）。
+void InvokeKdaSnapshotCopyFor(KimiK3SharedAttentionMeta& shared, bool restore, Stream& stream) {
+  auto& tasks = restore ? shared.snapshot_restore_tasks : shared.snapshot_publish_tasks;
+  if (tasks.empty()) {
+    return;
+  }
+  // 任务已入表却没有池/布局：继续下去会把 state 写丢，直接失败。
+  KLLM_CHECK_WITH_INFO(shared.snapshot_layout != nullptr && shared.swa_snapshot_base != nullptr,
+                       "KDA snapshot tasks exist but the snapshot pool is not bound.");
+  KDAStateLayout* snap = shared.snapshot_layout;
+  // 任务表按"一行一整块"寻址，working 池的一行必须与快照池的块同几何。
+  KLLM_CHECK_WITH_INFO(static_cast<size_t>(shared.mamba_state_buffer.shape[2]) == snap->GetBlockCacheSize(),
+                       fmt::format("KDA snapshot geometry mismatch: working block {} vs snapshot block {}.",
+                                   shared.mamba_state_buffer.shape[2], snap->GetBlockCacheSize()));
+
+  const size_t num_tasks = tasks.size();
+  KLLM_CHECK_WITH_INFO(
+      num_tasks <= shared.snapshot_tasks_buf.shape[0],
+      fmt::format("KDA snapshot tasks {} exceed capacity {}.", num_tasks, shared.snapshot_tasks_buf.shape[0]));
+  // tasks 是 pageable 的 host 内存，cudaMemcpyAsync 对它实际是同步语义：拷完才返回，
+  // 所以下一步重填任务表不会与这次 H2D 竞争。与 GDN 的写法一致（gated_deltanet_attention.cpp 同段）。
+  MemcpyAsync(shared.snapshot_tasks_buf.GetPtr<void>(), tasks.data(), num_tasks * sizeof(tasks[0]),
+              MEMCPY_HOST_TO_DEVICE, stream);
+
+  GdnSnapshotCopyParams params;
+  params.work_base = shared.mamba_state_buffer.GetPtr<uint8_t>();
+  params.snap_base = static_cast<uint8_t*>(shared.swa_snapshot_base);
+  params.tasks = shared.snapshot_tasks_buf.GetPtr<int32_t>();
+  params.num_tasks = static_cast<int>(num_tasks);
+  params.num_layers = static_cast<int>(snap->NumKdaLayers());
+  params.state_versions = 1;  // 每行都是同几何整块，走 slot-major 的搬运路径
+  params.work_slot_stride = shared.mamba_state_buffer.shape[2];
+  params.work_layer_stride = snap->LayerStride();
+  params.snap_block = snap->GetBlockCacheSize();
+  params.snap_layer_stride = snap->LayerStride();
+  InvokeGdnSnapshotCopy(params, restore, stream.Get());
+  KLLM_LOG_DEBUG << fmt::format("[KDA snapshot] {} tasks={}", restore ? "restore" : "publish", num_tasks);
+}
+}  // namespace
+#endif
 
 KimiDeltaAttention::KimiDeltaAttention(int layer_idx, LayerCreationContext& creation_context,
                                        ModelCreationConfig& model_creation_config)
@@ -121,6 +168,13 @@ KimiDeltaAttention::KimiDeltaAttention(int layer_idx, LayerCreationContext& crea
   common_inputs_.a_log = &a_log_;
   common_inputs_.dt_bias = &dt_bias_;
   common_inputs_.norm_weight = &output_norm_weight_;
+
+  // KDA 序号 = 本层之前（节点窗口内）的 KDA 层数。本模块只为 KDA 层构造，故 layer_idx 本身是 KDA 层。
+  for (int l = creation_context.pipeline_config.lower_layer_idx; l < layer_idx; ++l) {
+    if (kimi_linear_config.IsKdaLayer(l)) {
+      ++kda_layer_idx_;
+    }
+  }
 
   kda_attention_layer_ = std::make_unique<KdaAttentionLayer>();
   std::vector<std::any> kda_params;
@@ -224,6 +278,14 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
   void* const* layer_ptrs = shared_meta.layer_mamba_kv_cache_ptr_tensor.GetPtr<void*>() + 1;
   const size_t state_group_size = shared_meta.mamba_state_buffer.shape[1];
   const size_t state_block_size = shared_meta.mamba_state_buffer.shape[2];
+
+#ifdef ENABLE_CUDA
+  // 首个 KDA 层 restore、末个 KDA 层 publish（其余层不触发）：restore 须早于任何层读 state。
+  Stream& snapshot_stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+  if (kda_layer_idx_ == 0) {
+    InvokeKdaSnapshotCopyFor(shared_meta, /*restore=*/true, snapshot_stream);
+  }
+#endif
 
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
   Tensor& hidden1 = hidden_buffer_tensors_1[0];
@@ -361,6 +423,14 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
   // o_proj: [T, P] → [T, hidden_size] (reduce_buffer or hidden_buffer_0)
   Tensor& output = forwarding_context.GetModelCommunicator() ? reduce_buffer_tensors[0] : hidden_buffer_tensors_0[0];
   STATUS_CHECK_RETURN(o_proj_->Forward(output_input, output));
+
+#ifdef ENABLE_CUDA
+  // publish 须晚于所有 KDA 层写完 state。末层判据取自快照布局——与 kernel 的 grid 层数单一真值。
+  if (shared_meta.snapshot_layout != nullptr &&
+      kda_layer_idx_ == static_cast<int>(shared_meta.snapshot_layout->NumKdaLayers()) - 1) {
+    InvokeKdaSnapshotCopyFor(shared_meta, /*restore=*/false, snapshot_stream);
+  }
+#endif
   return Status();
 }
 

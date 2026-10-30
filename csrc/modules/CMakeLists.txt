@@ -34,6 +34,11 @@ if(WITH_STANDALONE_TEST)
     set(MODELS_TEST_LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
     cpp_test(module_mla_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/attention/multihead_latent_attention_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(module_kda_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/attention/kimi_delta_attention_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    # KDA state 快照（prefix cache）验收：publish/restore 逐字节对拍 + 冷热等价 + 变异。
+    # 单开一个 binary：它需要 decode_token_num == 1（mtp=0），而 module_kda_test 固定 mtp=2。
+    cpp_test(module_kda_snapshot_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/attention/kimi_delta_attention_snapshot_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    # R1a：MTP（多版本行）下的快照验收，需 decode_token_num == 2。
+    cpp_test(module_kda_snapshot_mtp_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/attention/kimi_delta_attention_snapshot_mtp_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(module_bmm_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/basic/bmm_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(module_attention_scale_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/basic/attention_scale_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(module_layernorm_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/basic/layernorm_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

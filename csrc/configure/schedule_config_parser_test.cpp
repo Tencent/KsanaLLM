@@ -23,6 +23,7 @@
 #ifdef ENABLE_CUDA
 #  include "device/nvidia/cuda_utils.h"
 #endif
+#include "models/kimi_linear/kimi_linear_config.h"
 
 namespace ksana_llm {
 
@@ -678,6 +679,53 @@ class ScheduleConfigParserTest : public ::testing::Test {
 
     temp_files_.clear();
     temp_dirs_.clear();
+  }
+
+  // 生成带 mtp_step_num / flexible cache 开关的临时 YAML（linear-attn 组合守卫用）。
+  std::string CreateLinearAttnSpecYamlConfig(bool enable_prefix_caching, size_t mtp_step_num,
+                                             size_t min_flexible_cache_num, size_t eagle3_step_num = 0) {
+    std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
+    std::filesystem::path temp_file_path = temp_dir / filename;
+    temp_files_.push_back(temp_file_path.string());
+
+    std::filesystem::path model_dir = temp_dir / ("test_model_dir_" + std::to_string(test_file_counter_));
+    temp_dirs_.push_back(model_dir.string());
+    if (std::filesystem::exists(model_dir)) {
+      std::filesystem::remove_all(model_dir);
+    }
+    std::filesystem::create_directory(model_dir);
+
+    std::ofstream file(temp_file_path);
+    if (!file.is_open()) {
+      return "";
+    }
+    file << "setting:\n";
+    file << "  global:\n";
+    file << "    tensor_para_size: 1\n";
+    file << "    pipeline_para_size: 1\n";
+    file << "  batch_scheduler:\n";
+    file << "    max_waiting_queue_len: 100\n";
+    file << "    max_token_len: 4096\n";
+    file << "    max_step_tokens: 4096\n";
+    file << "    max_batch_size: 32\n";
+    file << "    enable_auto_prefix_cache: " << (enable_prefix_caching ? "true" : "false") << "\n";
+    file << "    min_flexible_cache_num: " << min_flexible_cache_num << "\n";
+    if (mtp_step_num > 0) {
+      file << "    mtp_step_num: " << mtp_step_num << "\n";
+    }
+    if (eagle3_step_num > 0) {
+      file << "    eagle3_step_num: " << eagle3_step_num << "\n";
+    }
+    file << "    split_fuse_token_num: 0\n";
+    file << "  block_manager:\n";
+    file << "    block_token_num: 16\n";
+    file << "    reserved_device_memory_ratio: 0.01\n";
+    file << "model_spec:\n";
+    file << "  base_model:\n";
+    file << "    model_dir: \"" << model_dir.string() << "\"\n";
+    file.close();
+    return temp_file_path.string();
   }
 
   std::shared_ptr<ScheduleConfigParser> parser_;
@@ -3996,6 +4044,202 @@ TEST_F(ScheduleConfigParserTest, ExpertParallelAllowsSupportedSingleAndMultiNode
     parallel.expert_world_size = world;
     ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
   }
+}
+
+// ── linear-attn（KDA/GDN）与 prefix cache 的组合守卫 ──────────────────────────────
+namespace {
+
+// 只给 parser 判守卫用的最小 KDA 配置：kda_layers 非空即可（守卫只看这一项）。
+KimiLinearAttnConfig MakeKdaGuardConfig() {
+  KimiLinearAttnConfig cfg;
+  cfg.kda_layers = {1};
+  return cfg;
+}
+
+}  // namespace
+
+// KDA + EAGLE3：树形校验的 version 行序与链式不同，快照会错位，必须连 PC 一起关（只复用 KV 不恢复
+// state 会静默算错）；GDN 不受影响。
+TEST_F(ScheduleConfigParserTest, KdaEagle3DisablesPrefixCache) {
+  std::string yaml_path = CreateLinearAttnSpecYamlConfig(/*enable_prefix_caching=*/true, /*mtp_step_num=*/0,
+                                                        /*min_flexible_cache_num=*/0, /*eagle3_step_num=*/2);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;
+  model_config->use_linear_attn = true;
+  model_config->mla = &model_config->mla_config;
+  KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
+  model_config->kimi_linear = &kda_cfg;
+  // eagle3_step_num 只在发现 draft checkpoint 时才保留（否则会被清零，守卫也就不会触发）；
+  // UpdateModelConfig 按 model_dir 去找 draft config，两处都得指向同一份，几何要和假 draft 对齐。
+  model_config->model_dir = model_dir;
+  model_config->num_layer = 10;
+  model_config->hidden_units = 16;
+  model_config->vocab_size = 64;
+  ASSERT_TRUE(WriteEagle3DraftConfig(model_dir));
+  model_config->eagle3_config.draft_model_path = (std::filesystem::path(model_dir) / "draft_model").string();
+  model_config->eagle3 = &model_config->eagle3_config;
+
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_FALSE(cache_config.enable_prefix_caching) << "EAGLE3 下 KDA 快照行序不成立，PC 必须关掉";
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_FALSE(runtime_config.linear_attn_snapshot_enabled);
+}
+
+// KDA + PTP：PTP 会插入占位 token，链式行序不成立，必须连 PC 一起关（与 EAGLE3 同一条门控的另一半）。
+TEST_F(ScheduleConfigParserTest, KdaPtpDisablesPrefixCache) {
+  std::string yaml_path = CreateLinearAttnSpecYamlConfig(/*enable_prefix_caching=*/true, /*mtp_step_num=*/0,
+                                                        /*min_flexible_cache_num=*/0);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;
+  model_config->use_linear_attn = true;
+  model_config->mla = &model_config->mla_config;
+  model_config->ptp_step_num = 2;  // PTP 步数来自模型配置，不是 yaml
+  KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
+  model_config->kimi_linear = &kda_cfg;
+
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_FALSE(cache_config.enable_prefix_caching) << "PTP 下 KDA 快照行序不成立，PC 必须关掉";
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_FALSE(runtime_config.linear_attn_snapshot_enabled);
+}
+
+// 纯 linear-attn（无 MLA）+ 推测解码：FA2 paged 要求块大小是 256 的倍数，块被抬到 256 后
+// 快照仍按块边界工作（块大小是 kernel chunk 64 的整数倍），所以 PC 不该被关掉。
+TEST_F(ScheduleConfigParserTest, KdaWithoutMlaRaisesBlockTo256AndKeepsPrefixCache) {
+  std::string yaml_path = CreateLinearAttnSpecYamlConfig(/*enable_prefix_caching=*/true, /*mtp_step_num=*/1,
+                                                        /*min_flexible_cache_num=*/0);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;
+  model_config->num_nextn_predict_layers = 1;
+  model_config->use_linear_attn = true;
+  model_config->mla = nullptr;  // 纯 linear-attn：FA2 paged，块必须 %256==0
+  KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
+  model_config->kimi_linear = &kda_cfg;
+
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+
+  BlockManagerConfig block_config;
+  ASSERT_TRUE(parser_->GetBlockManagerConfig(block_config).OK());
+  EXPECT_EQ(block_config.device_allocator_config.block_token_num, 256u);
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_TRUE(cache_config.enable_prefix_caching) << "256 是 kernel chunk 的整数倍，快照照常工作";
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_TRUE(runtime_config.linear_attn_snapshot_enabled);
+}
+
+// KDA + 链式 MTP：PC 必须保持开启（状态快照按 version 行逐条发布），快照开关也随之成立。
+TEST_F(ScheduleConfigParserTest, KdaMtpKeepsPrefixCache) {
+  std::string yaml_path = CreateLinearAttnSpecYamlConfig(/*enable_prefix_caching=*/true, /*mtp_step_num=*/1,
+                                                        /*min_flexible_cache_num=*/0);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;              // 绕开 tp 整除检查
+  model_config->num_nextn_predict_layers = 1;         // 否则 mtp_step_num 会被清零
+  model_config->use_linear_attn = true;
+  model_config->mla = &model_config->mla_config;      // KDA 家族是 MLA 混合模型（paged 走 flash_mla）
+  KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
+  model_config->kimi_linear = &kda_cfg;
+
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_TRUE(cache_config.enable_prefix_caching) << "KDA 链式 MTP 已支持，不应再关 PC";
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_TRUE(runtime_config.linear_attn_snapshot_enabled);
+}
+
+// 隔离性：linear-attn 但不是 KDA（kimi_linear 为空，即 GDN）时，MTP 不影响 PC。
+TEST_F(ScheduleConfigParserTest, GdnMtpKeepsPrefixCache) {
+  std::string yaml_path = CreateLinearAttnSpecYamlConfig(/*enable_prefix_caching=*/true, /*mtp_step_num=*/1,
+                                                        /*min_flexible_cache_num=*/0);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;
+  model_config->num_nextn_predict_layers = 1;
+  model_config->use_linear_attn = true;  // kimi_linear 保持为空 = GDN 家族
+  model_config->kimi_linear = nullptr;
+
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_TRUE(cache_config.enable_prefix_caching);
+}
+
+// linear-attn + flexible cache：命中会让 skip 非 64 对齐 ⇒ 必须被置 0 并告警。
+TEST_F(ScheduleConfigParserTest, LinearAttnDisablesFlexibleCache) {
+  std::string yaml_path = CreateLinearAttnSpecYamlConfig(/*enable_prefix_caching=*/true, /*mtp_step_num=*/0,
+                                                        /*min_flexible_cache_num=*/8);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;
+  model_config->use_linear_attn = true;
+  model_config->mla = &model_config->mla_config;      // KDA 家族是 MLA 混合模型
+  KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
+  model_config->kimi_linear = &kda_cfg;
+
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_EQ(cache_config.min_flexible_cache_num, 0u) << "linear-attn 下 flexible cache 必须被关闭";
 }
 
 }  // namespace ksana_llm

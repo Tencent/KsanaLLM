@@ -31,6 +31,7 @@
 #include "models/glm5_next/attention_meta/glm5_next_attention_meta_creator.h"
 #include "models/glm5_next/glm5_next_config.h"
 #include "layers/kpool_types.h"
+#include "models/kimi_k3/attention_meta/kimi_k3_compressor_slot_resource.h"
 #include "modules/attention/kimi_delta_attention.h"
 #include "modules/attention/sparse_mla_indexer.h"
 #include "tests/test.h"
@@ -623,7 +624,7 @@ TEST_F(SparseMlaIndexerTest, ForwardKpoolPrefillAndDecode) {
   // The GLM5-next meta creator wires both slot pools ("mamba_slot" via KimiK3,
   // "kpool_slot" for the indexer).
   auto inflight_mgr = std::make_shared<InflightResourceManager>();
-  auto mamba_slot = std::make_shared<CompressorSlotResource>();
+  auto mamba_slot = std::make_shared<KimiK3CompressorSlotResource>();
   mamba_slot->Init(runtime_config);
   inflight_mgr->RegisterResource("mamba_slot", mamba_slot);
   auto kpool_slot = std::make_shared<CompressorSlotResource>();
@@ -989,7 +990,7 @@ TEST_F(SparseMlaIndexerTest, NextNAllExtendLengthsPreserveKdaAndRejectReplayMatc
   weight->AddIndexerWeights(*model_config, 2);
   auto model = std::make_shared<SparseMlaIndexerTestModel>(runtime_config, 0, context, weight, block_cache_layout_, 2);
   auto resources = std::make_shared<InflightResourceManager>();
-  auto mamba = std::make_shared<CompressorSlotResource>();
+  auto mamba = std::make_shared<KimiK3CompressorSlotResource>();
   auto kpool = std::make_shared<CompressorSlotResource>();
   mamba->Init(runtime_config);
   kpool->Init(runtime_config);
@@ -1088,7 +1089,7 @@ TEST_F(SparseMlaIndexerTest, NextNMixedExtendBucketsKeepRelativeSourceRowsAndKda
   weight->AddIndexerWeights(*model_config, 2);
   auto model = std::make_shared<SparseMlaIndexerTestModel>(runtime_config, 0, context, weight, block_cache_layout_, 2);
   auto resources = std::make_shared<InflightResourceManager>();
-  auto mamba = std::make_shared<CompressorSlotResource>();
+  auto mamba = std::make_shared<KimiK3CompressorSlotResource>();
   auto kpool = std::make_shared<CompressorSlotResource>();
   mamba->Init(runtime_config);
   kpool->Init(runtime_config);
@@ -1171,7 +1172,7 @@ TEST_F(SparseMlaLongIndexerTest, NextNCrossPooledPageRejectReplayMasksFutureToke
   weight->AddIndexerWeights(*model_config, 2);
   auto model = std::make_shared<SparseMlaIndexerTestModel>(runtime_config, 0, context, weight, block_cache_layout_, 2);
   auto resources = std::make_shared<InflightResourceManager>();
-  auto mamba = std::make_shared<CompressorSlotResource>();
+  auto mamba = std::make_shared<KimiK3CompressorSlotResource>();
   auto kpool = std::make_shared<CompressorSlotResource>();
   mamba->Init(runtime_config);
   kpool->Init(runtime_config);
@@ -1231,7 +1232,7 @@ TEST_F(SparseMlaLongIndexerTest, DecodeCrossingPooledThresholdWithMixedLengthsAn
   std::shared_ptr<BaseWeight> bs = weight;
   auto model = std::make_shared<SparseMlaIndexerTestModel>(runtime_config, 0, context, bs, block_cache_layout_);
   auto resources = std::make_shared<InflightResourceManager>();
-  auto mamba = std::make_shared<CompressorSlotResource>();
+  auto mamba = std::make_shared<KimiK3CompressorSlotResource>();
   auto kpool = std::make_shared<CompressorSlotResource>();
   mamba->Init(runtime_config);
   kpool->Init(runtime_config);
@@ -1363,7 +1364,7 @@ TEST_F(SparseMlaLongIndexerTest, KpoolRowsStayInsideTheirOwnPhysicalBlock) {
   weight->AddIndexerWeights(*model_config, 1);
   auto model = std::make_shared<SparseMlaIndexerTestModel>(runtime_config, 0, context, weight, block_cache_layout_, 1);
   auto resources = std::make_shared<InflightResourceManager>();
-  auto mamba = std::make_shared<CompressorSlotResource>();
+  auto mamba = std::make_shared<KimiK3CompressorSlotResource>();
   auto kpool = std::make_shared<CompressorSlotResource>();
   mamba->Init(runtime_config);
   kpool->Init(runtime_config);

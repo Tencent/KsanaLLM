@@ -793,6 +793,10 @@ class ScheduleConfigParser {
   // The config of block manager.
   BlockManagerConfig block_manager_config_;
 
+  // 模型是否为 linear-attn（GDN/KDA）：这类模型的 "SWA-cache" 池只做 state 快照宿主，
+  // 不承载滑动窗口 KV，显存核算时要按快照开关决定是否预留（见 CalculateBlockNumber）。
+  bool linear_attn_model_ = false;
+
   RuntimeConfig runtime_config_;
 
   // TODO(robertyuan): This two configs will be set by data channel, fix them later

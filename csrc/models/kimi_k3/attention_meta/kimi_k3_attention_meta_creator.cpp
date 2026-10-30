@@ -5,7 +5,7 @@
 #include "models/kimi_k3/attention_meta/kimi_k3_attention_meta_creator.h"
 
 #include "executor/inflight_resource.h"
-#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "models/kimi_k3/attention_meta/kimi_k3_compressor_slot_resource.h"
 
 namespace ksana_llm {
 
@@ -38,6 +38,9 @@ AttentionMetaCreator::MetaArrays KimiK3AttentionMetaCreator::BuildAttentionMetas
   kimi_shared.state_group_indices_tensor.shape = {0};
   kimi_shared.commit_dst_indices_tensor.shape = {0};
   kimi_shared.verify_cu_seqlens_tensor.shape = {0};
+  // state 快照任务表每步重建（flash/paged builder 填，KDA 层首/末层消费）。
+  kimi_shared.snapshot_restore_tasks.clear();
+  kimi_shared.snapshot_publish_tasks.clear();
 
   return DeepSeekV3AttentionMetaCreator::BuildAttentionMetas(forward_reqs, attn_dp_group_id, shared_meta);
 }
@@ -57,7 +60,12 @@ void KimiK3AttentionMetaCreator::WireInflightResources(InflightResourceManager* 
     return;
   }
   auto* kimi = static_cast<KimiK3SharedAttentionMeta*>(shared_meta);
-  kimi->slot_resource_ = mgr->GetTypedResource<CompressorSlotResource>("mamba_slot");
+  kimi->slot_resource_ = mgr->GetTypedResource<KimiK3CompressorSlotResource>("mamba_slot");
+  // GetTypedResource 按 dynamic_cast 取资源：注册成基类 CompressorSlotResource 时也会返回 null，
+  // 与"没注册"表现相同，这里把两种情况区分开，避免排查时误判。
+  KLLM_CHECK_WITH_INFO(kimi->slot_resource_ != nullptr,
+                       "mamba_slot must be registered as KimiK3CompressorSlotResource "
+                       "(type mismatch or not registered).");
 }
 
 }  // namespace ksana_llm

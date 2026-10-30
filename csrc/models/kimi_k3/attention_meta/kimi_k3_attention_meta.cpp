@@ -9,6 +9,7 @@
 #include <algorithm>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
+#include "cache_manager/cache_layout/kda_cache_layout.h"
 #include "configure/environment.h"
 #ifdef ENABLE_CUDA
 #  include "kernels/nvidia/kda_kernel_wrapper.h"
@@ -64,6 +65,18 @@ void KimiK3SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int la
   const size_t state_block_size = mamba_state_layout->GetBlockCacheSize();
   mamba_state_buffer =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {slot_pool_capacity, decode_token_num, state_block_size});
+
+  if (block_cache_layout->IsBlockCacheTypeExist("SWA-cache")) {
+    snapshot_layout = static_cast<KDAStateLayout*>(block_cache_layout->GetBlockCacheLayout("SWA-cache").get());
+    // 每个请求最多 1 条恢复 + (1+mtp) 条发布（MTP 开启时后者按 version 行逐条入表），
+    // 故按 (1+decode_token_num) 倍留足容量。
+    snapshot_tasks_buf =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * (1 + decode_token_num), 3});
+    KLLM_LOG_INFO << fmt::format(
+        "KDA snapshot pool (meta): layers={} block_bytes={} layer_stride={} state_versions={} task_capacity={}",
+        snapshot_layout->NumKdaLayers(), snapshot_layout->GetBlockCacheSize(), snapshot_layout->LayerStride(),
+        decode_token_num, snapshot_tasks_buf.shape[0]);
+  }
 
   KLLM_LOG_INFO << fmt::format(
       "KimiK3SharedAttentionMeta init: layer_num_on_node={} slot_pool_capacity={} "

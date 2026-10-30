@@ -45,6 +45,10 @@ class KDAStateLayout : public BaseBlockCacheLayout {
 
   virtual size_t GetBlockCacheSize() override { return block_cache_size_; }
 
+  // 一个 KDA 层的 [conv | recurrent] 字节数；块 = NumKdaLayers() 段连续排布（FA 层占 0 字节）。
+  size_t LayerStride() const { return layer_stride_; }
+  size_t NumKdaLayers() const { return num_kda_layers_; }
+
   // Returns per-layer conv/recurrent byte offsets (K/V share each offset).
   // Non-KDA (full-attn hybrid) layers return offset 0 with cache_size 0.
   virtual KvCacheLayerOffsets GetKvCacheLayerOffsets(int32_t layer_index, const std::string& kv_cache_type) override {
@@ -82,6 +86,8 @@ class KDAStateLayout : public BaseBlockCacheLayout {
     // conv_state is always bfloat16; recurrent_state defaults to fp32 (overridable).
     const size_t conv_size = conv_state_len * conv_dim_local * GetTypeSize(TYPE_BF16);
     const size_t recurrent_size = num_heads_local * head_dim * head_dim * GetTypeSize(recurrent_state_dtype_);
+    layer_stride_ = conv_size + recurrent_size;
+    num_kda_layers_ = 0;
 
     size_t layer_base_offset = 0;
     for (size_t layer_index = pipeline_config.lower_layer_idx;
@@ -97,6 +103,7 @@ class KDAStateLayout : public BaseBlockCacheLayout {
         layer_cache_layout->recurrent_offset = layer_base_offset + conv_size;
         layer_cache_layout->cache_size = conv_size + recurrent_size;
         layer_base_offset += layer_cache_layout->cache_size;
+        ++num_kda_layers_;
       } else {
         // Inactive layer: zero-offset placeholder; never read (IsKdaLayer guard).
         layer_cache_layout->conv_offset = 0;
@@ -121,6 +128,8 @@ class KDAStateLayout : public BaseBlockCacheLayout {
 
  private:
   size_t block_cache_size_ = 0;
+  size_t layer_stride_ = 0;
+  size_t num_kda_layers_ = 0;
   DataType recurrent_state_dtype_ = TYPE_FP32;
   std::vector<std::shared_ptr<KDALayerCacheLayout>> layer_cache_layouts_;
 };

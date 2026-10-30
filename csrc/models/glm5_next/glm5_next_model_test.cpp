@@ -26,6 +26,7 @@
 #include "models/glm5_next/attention_meta/glm5_next_attention_meta.h"
 #include "models/glm5_next/glm5_next_config.h"
 #include "models/glm5_next/glm5_next_mtp_draft_model.h"
+#include "models/kimi_k3/attention_meta/kimi_k3_compressor_slot_resource.h"
 #include "runtime/speculative/mtp/mtp_decoder.h"
 #include "test.h"
 #include "utils/attention_backend/attention_backend_manager.h"
@@ -417,7 +418,7 @@ TEST_F(Glm5NextMtpFullDriverTest, TargetDraftVerifyAndMixedAcceptanceKeepNormedH
   }
   auto model = MakeModel();
   auto resources = std::make_shared<InflightResourceManager>();
-  auto mamba = std::make_shared<CompressorSlotResource>();
+  auto mamba = std::make_shared<KimiK3CompressorSlotResource>();
   auto kpool = std::make_shared<CompressorSlotResource>();
   mamba->Init(runtime_);
   kpool->Init(runtime_);

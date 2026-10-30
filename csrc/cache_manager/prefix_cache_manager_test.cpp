@@ -610,8 +610,9 @@ class PrefixCacheManagerSWATest : public testing::Test {
   std::shared_ptr<BlockAllocatorGroupInterface> swa_block_allocator_group_ = nullptr;
 
   // block_token_num=16, sliding_window_size=32 → sliding_window_blocks=2
+  // sliding_window_size 非 const：派生 fixture 会按 linear-attn 的取值（窗口 = 1 块）重建 manager。
   const size_t block_token_num = 16;
-  const size_t sliding_window_size = 32;
+  size_t sliding_window_size = 32;
   const size_t sliding_window_blocks = 2;  // ceil(32/16)
   // 仅当 check_token_num % block_token_num == 0 时成立：check-1 再按 block 下取整，比满命中少 1 个 block。
   // 缺口单位是 block，不是「少 1 个 token」。
@@ -2770,6 +2771,71 @@ TEST_F(PrefixCacheManagerGdnTest, CrossingBoundaryStampsLastFilledBlock) {
   EXPECT_TRUE(swa->IsSWABlockValid(cached_req->cached_blocks[last_filled]->block_id));
   // 反向锁定：非末块没有快照，不得盖章（无条件语义下这条会红）。
   EXPECT_FALSE(swa->IsSWABlockValid(cached_req->cached_blocks[last_filled - 1]->block_id));
+}
+
+// linear-attn 的 SWA 窗口 = 1 块：命中终点只要求"末块"有效。单步一次提交跨过两个块时，只有末块被
+// 盖 content-fixed 章（见上一个用例），中间块虽然也进了树、也有 SWA 绑定，但它不是合法命中终点 ——
+// 所以"只命中中间块"的查询必须 0 命中，不会有人去读一份从没写过的 state 快照。
+class PrefixCacheManagerGdnWindow1Test : public PrefixCacheManagerGdnTest {
+ protected:
+  void SetUp() override {
+    sliding_window_size = 1;  // 与 linear-attn 的 parser 取值一致
+    PrefixCacheManagerGdnTest::SetUp();
+  }
+};
+
+TEST_F(PrefixCacheManagerGdnWindow1Test, MiddleBlockIsNotAHitEndpoint) {
+  const int64_t req_a = 91;
+  const int64_t req_b = 92;
+  const size_t block = static_cast<size_t>(block_token_num);
+  const std::vector<int> token_ids(3 * block, 5);
+
+  size_t shared_block_num = 0, unique_block_num = 0, shared_token_num = 0;
+  ASSERT_TRUE(cache_manager_
+                  ->GetRequestPrefixBlockNumber(req_a, token_ids, 2 * block, shared_block_num, unique_block_num,
+                                                shared_token_num)
+                  .OK());
+  ASSERT_EQ(shared_block_num, 0u);
+  std::vector<int> req_block_ids, swa_req_block_ids;
+  std::vector<size_t> swa_block_idx_offset;
+  int mamba_kv_cache_block_id = -1;
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_a, unique_block_num, req_block_ids, swa_req_block_ids,
+                                          swa_block_idx_offset, mamba_kv_cache_block_id)
+                  .OK());
+  bool block_merged = false;
+  // 一次提交跨过两个块：只有末块有快照（快照发布点是 end_state_pos = 2*block）。
+  ASSERT_TRUE(cache_manager_
+                  ->UpdateRequestTokens(req_a, token_ids, 2 * block, req_block_ids, block_merged, swa_req_block_ids,
+                                        swa_block_idx_offset)
+                  .OK());
+
+  auto* swa = cache_manager_->swa_cache_manager_.get();
+  ASSERT_NE(swa, nullptr);
+  auto* cached_req = cache_manager_->cached_requests_[req_a].get();
+  ASSERT_NE(cached_req, nullptr);
+  // 末块盖章；中间块只有 SWA 绑定、没有快照。
+  EXPECT_TRUE(swa->IsSWABlockValid(cached_req->cached_blocks[1]->block_id));
+  EXPECT_FALSE(swa->IsSWABlockValid(cached_req->cached_blocks[0]->block_id));
+
+  // B 只覆盖中间块（查询按 check-1 匹配，block+1 个 token 才够命中 1 块）：0 命中。
+  // 中间块不是合法终点，所以不会有人拿它去恢复一份没写过的 state。
+  ASSERT_TRUE(cache_manager_
+                  ->GetRequestPrefixBlockNumber(req_b, token_ids, block + 1, shared_block_num, unique_block_num,
+                                                shared_token_num)
+                  .OK());
+  EXPECT_EQ(shared_block_num, 0u);
+  cache_manager_->DestroyFinishedRequest(req_b);
+
+  // B 覆盖到末块（2*block+1 个 token 命中 2 块）：终点块的快照发布过，可以命中。
+  ASSERT_TRUE(cache_manager_
+                  ->GetRequestPrefixBlockNumber(req_b, token_ids, 2 * block + 1, shared_block_num, unique_block_num,
+                                                shared_token_num)
+                  .OK());
+  EXPECT_EQ(shared_block_num, 2u);
+  EXPECT_EQ(shared_token_num, 2 * block);
+  cache_manager_->DestroyFinishedRequest(req_b);
+  cache_manager_->DestroyFinishedRequest(req_a);
 }
 
 TEST_F(PrefixCacheManagerTest, FaLruTouchesMatchedPathAndEvictsOnlyLeaves) {

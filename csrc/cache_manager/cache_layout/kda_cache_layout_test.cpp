@@ -148,4 +148,33 @@ TEST(KDAStateLayoutFactoryTest, SizedViaFactory) {
   EXPECT_EQ(kda_layout->GetActiveKvCacheTypes(), (std::vector<std::string>{"conv", "recurrent"}));
 }
 
+// 快照池与 working 池同参数构造：两侧 layer_stride 与块字节必须相等（slot-major kernel 依赖此同构）。
+TEST_F(KDAStateLayoutTest, SnapshotPoolGeometryMatchesWorking) {
+  KDAStateLayout work(*model_cfg_, pipeline_cfg_, runtime_cfg_);
+  KDAStateLayout snap(*model_cfg_, pipeline_cfg_, runtime_cfg_);
+  EXPECT_EQ(snap.LayerStride(), work.LayerStride());
+  EXPECT_EQ(snap.GetBlockCacheSize(), work.GetBlockCacheSize());
+  EXPECT_EQ(snap.NumKdaLayers(), work.NumKdaLayers());
+  // kernel 按 layer * layer_stride 步进，故块必须正好是「层段 × KDA 层数」。
+  EXPECT_EQ(snap.NumKdaLayers(), 2u);
+  EXPECT_EQ(snap.LayerStride(), 9216u + 262144u);
+  EXPECT_EQ(snap.GetBlockCacheSize(), snap.NumKdaLayers() * snap.LayerStride());
+}
+
+TEST(KDAStateLayoutFactoryTest, RegistersSnapshotPoolForKda) {
+  auto model_cfg = MakeKdaHybridModelConfig(/*num_layer=*/10);
+  const auto pipeline_cfg = MakePipelineConfig(model_cfg->num_layer);
+  const auto runtime_cfg = MakeRuntimeConfig();
+
+  auto layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg);
+  layout->Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
+  ASSERT_TRUE(layout->IsBlockCacheTypeExist("SWA-cache"));
+  auto snap = std::dynamic_pointer_cast<KDAStateLayout>(layout->GetBlockCacheLayout("SWA-cache"));
+  ASSERT_NE(snap, nullptr);
+  auto work = std::dynamic_pointer_cast<KDAStateLayout>(layout->GetBlockCacheLayout("mamba-state"));
+  ASSERT_NE(work, nullptr);
+  EXPECT_EQ(snap->GetBlockCacheSize(), work->GetBlockCacheSize());
+  EXPECT_EQ(snap->LayerStride(), work->LayerStride());
+}
+
 }  // namespace ksana_llm
