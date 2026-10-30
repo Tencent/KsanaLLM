@@ -6,8 +6,9 @@
 #include <memory>
 #include <vector>
 
-#include "layers/base_layer.h"
 #include "layers/compressor_layer.h"
+#include "layers/flash_sparse_mla_indexer_layer.h"
+#include "layers/paged_sparse_mla_indexer_layer.h"
 #include "models/base/forwarding_context.h"
 #include "models/base/layer_creation_context.h"
 #include "modules/basic/linear.h"
@@ -15,10 +16,6 @@
 #include "utils/tensor.h"
 
 namespace ksana_llm {
-
-// Forward declarations
-class FlashSparseMlaIndexer;
-class PagedSparseMlaIndexer;
 
 // Sparse MLA Indexer module
 // Implements the indexer logic for sparse multi-head latent attention
@@ -70,8 +67,8 @@ class SparseMlaIndexer {
   float k_norm_eps_;
 
   // Flash and paged indexer layers
-  std::unique_ptr<BaseLayer> flash_sparse_mla_indexer_layer_;
-  std::unique_ptr<BaseLayer> paged_sparse_mla_indexer_layer_;
+  std::unique_ptr<FlashSparseMlaIndexerLayer> flash_sparse_mla_indexer_layer_;
+  std::unique_ptr<PagedSparseMlaIndexerLayer> paged_sparse_mla_indexer_layer_;
 
   // This layer's V4.1 compress ratio (1 or 2); 0 when not V4.1.
   uint32_t v41_compress_ratio_ = 0;

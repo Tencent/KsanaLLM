@@ -41,6 +41,15 @@ void CompressorV41SharedAttentionMeta::Init(const RuntimeConfig& runtime_config,
   indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   c1_out_loc_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   c2_out_loc_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  // INT64 mirrors for the Kunlun compressor / indexer ops (unused on CUDA).
+  positions_i64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
+  positions_minus1_i64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
+  state_slot_i64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
+  c1_out_loc_i64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
+  c2_out_loc_i64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
+  query_start_loc_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                  {static_cast<size_t>(runtime_config.max_batch_size) + 1});
+  token_to_req_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
 
   const auto c2_state_layout = block_cache_layout->GetBlockCacheLayout("C2-state");
   c2_slot_num = static_cast<int>(ComputeC2RingSize());

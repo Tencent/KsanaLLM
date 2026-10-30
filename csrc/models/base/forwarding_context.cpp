@@ -9,6 +9,9 @@
 #include "models/eagle3/eagle3_draft_config.h"
 #include "runtime/fast_path_controller.h"
 #include "utils/singleton.h"
+#ifdef ENABLE_KUNLUN
+#  include "kernels/kunlun/rotary_embedding/rotary_embedding.h"
+#endif
 
 namespace ksana_llm {
 
@@ -279,8 +282,6 @@ void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const Runtim
     return;
   }
 
-  const DataType weight_type = base_cfg->weight_data_type;
-
   int rotary_embedding = base_cfg->rope_scaling_factor_config.use_deepseek_rope ? base_cfg->mla->qk_rope_head_dim
                                                                                 : base_cfg->rotary_embedding;
   // Limit the cos/sin table size to runtime_max_seq_len to reduce memory usage
@@ -296,21 +297,43 @@ void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const Runtim
     cos_sin_cache_type = DataType::TYPE_FP32;
   }
 
+  // Allocate the layout consumed by attention in the existing model-owned buffer.
+  // Both Flash and Paged attention receive this same pointer through LayerCreateInfo.
+  bool use_neox_cos_sin_cache = false;
+#ifdef ENABLE_KUNLUN
+  use_neox_cos_sin_cache =
+      kunlun::GetCosSinCacheLayout(base_cfg->use_qk_norm || base_cfg->enable_qk_pre_norm_before_rotary_pos,
+                                   base_cfg->rope_scaling_factor_config.use_deepseek_rope) ==
+      kunlun::CosSinCacheLayout::kNeox;
+#endif
+  auto cos_sin_cache_shape = [&](size_t max_positions) {
+    const size_t rotary_dim = static_cast<size_t>(rotary_embedding);
+    // NeoX initialization and kernel plane strides use AttentionLayer::Init's original max_position_embeddings;
+    // supporting scaled max_positions requires updating allocation, initialization, and indexing together.
+    return use_neox_cos_sin_cache
+               ? std::vector<size_t>{2, 1, static_cast<size_t>(base_cfg->max_position_embeddings), rotary_dim}
+               : std::vector<size_t>{rotary_dim, max_positions};
+  };
+
   std::unordered_set<std::string> possible_rope_types = {"su", "longrope", "llama3"};
   if (base_cfg->dsv4_attn != nullptr) {
     // DSV4: cos_sin_cache uses default rope (for compress_ratio==0 layers),
     //       compress_cos_sin_cache uses yarn rope (for compress_ratio>0 layers).
-    TensorBuffer* cos_sin_cache_buffer = buffer_mgr->CreateBufferTensor(
-        "cos_sin_cache_tensor_", {static_cast<size_t>(rotary_embedding), static_cast<size_t>(max_position_embeddings)},
-        weight_type);
-    cos_sin_cache_tensor_ = cos_sin_cache_buffer->GetTensors()[0];
-
+#ifdef ENABLE_KUNLUN
+    cos_sin_cache_type = TYPE_FP32;
+#else
+    cos_sin_cache_type = base_cfg->weight_data_type;
+#endif
     max_position_embeddings = base_cfg->rope_scaling_factor_config.original_max_position_embeddings;
+    std::vector<size_t> compress_cos_sin_cache_shape = {
+        static_cast<size_t>(rotary_embedding),
+        static_cast<size_t>(max_position_embeddings) * static_cast<size_t>(scale_factor)};
+    TensorBuffer* cos_sin_cache_buffer = buffer_mgr->CreateBufferTensor(
+        "cos_sin_cache_tensor_", cos_sin_cache_shape(static_cast<size_t>(base_cfg->max_position_embeddings)),
+        cos_sin_cache_type);
+    cos_sin_cache_tensor_ = cos_sin_cache_buffer->GetTensors()[0];
     TensorBuffer* compress_cos_sin_cache_buffer = buffer_mgr->CreateBufferTensor(
-        "compress_cos_sin_cache_tensor_",
-        {static_cast<size_t>(rotary_embedding),
-         static_cast<size_t>(max_position_embeddings) * static_cast<size_t>(scale_factor)},
-        weight_type);
+        "compress_cos_sin_cache_tensor_", compress_cos_sin_cache_shape, cos_sin_cache_type);
     compress_cos_sin_cache_tensor_ = compress_cos_sin_cache_buffer->GetTensors()[0];
   } else if (possible_rope_types.find(base_cfg->rope_scaling_factor_config.type) == possible_rope_types.end() &&
              !base_cfg->rope_scaling_factor_config.has_alpha) {
@@ -319,21 +342,19 @@ void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const Runtim
     }
     TensorBuffer* cos_sin_cache_buffer = buffer_mgr->CreateBufferTensor(
         "cos_sin_cache_tensor_",
-        {static_cast<size_t>(rotary_embedding),
-         static_cast<size_t>(max_position_embeddings) * static_cast<size_t>(scale_factor)},
+        cos_sin_cache_shape(static_cast<size_t>(max_position_embeddings) * static_cast<size_t>(scale_factor)),
         cos_sin_cache_type);
     cos_sin_cache_tensor_ = cos_sin_cache_buffer->GetTensors()[0];
   } else if (base_cfg->rope_scaling_factor_config.type == "xdrope") {
     TensorBuffer* cos_sin_cache_buffer = buffer_mgr->CreateBufferTensor(
         "cos_sin_cache_tensor_",
-        {static_cast<size_t>(rotary_embedding),
-         static_cast<size_t>(max_position_embeddings * base_cfg->rope_scaling_factor_config.scaling_alpha)},
+        cos_sin_cache_shape(
+            static_cast<size_t>(max_position_embeddings * base_cfg->rope_scaling_factor_config.scaling_alpha)),
         cos_sin_cache_type);
     cos_sin_cache_tensor_ = cos_sin_cache_buffer->GetTensors()[0];
   } else {
     TensorBuffer* cos_sin_cache_buffer = buffer_mgr->CreateBufferTensor(
-        "cos_sin_cache_tensor_", {static_cast<size_t>(rotary_embedding), static_cast<size_t>(max_position_embeddings)},
-        cos_sin_cache_type);
+        "cos_sin_cache_tensor_", cos_sin_cache_shape(static_cast<size_t>(max_position_embeddings)), cos_sin_cache_type);
     cos_sin_cache_tensor_ = cos_sin_cache_buffer->GetTensors()[0];
   }
 }
@@ -357,9 +378,8 @@ void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const R
   draft_vocab_size_ = IsEagle3Active(base_cfg->eagle3, runtime_config.eagle3_step_num)
                           ? base_cfg->eagle3->draft_vocab_size
                           : vocab_size_;
-  draft_vocab_size_pad_ =
-      DivRoundUp(draft_vocab_size_, runtime_config.parallel_basic_config.tensor_parallel_size) *
-      runtime_config.parallel_basic_config.tensor_parallel_size;
+  draft_vocab_size_pad_ = DivRoundUp(draft_vocab_size_, runtime_config.parallel_basic_config.tensor_parallel_size) *
+                          runtime_config.parallel_basic_config.tensor_parallel_size;
   const DataType weight_type = base_cfg->weight_data_type;
 
   int head_num = base_cfg->head_num;

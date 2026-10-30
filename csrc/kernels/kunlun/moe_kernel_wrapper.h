@@ -81,12 +81,14 @@ int XpuFastSigmoid(xdnn::Context* ctx, const T* x, T* y, int64_t len);
 // 对应 xsglang: infer_ops::moe_fused_gate_kimi_k2
 // flow: input + bias → sigmoid → topk → normalize (optional)
 // input [m, num_experts], bias [num_experts] → topk_score [m, topk], topk_idx [m, topk]
+// bias 按 FP32 传入：权重加载器统一把 e_score_correction_bias 存成 FP32，与激活 dtype 无关。
+// 上游 moe_fused_gate_kimi_k2 的 TBIAS 是独立模板参数（默认 = TI），所以两者可以不同。
 template <typename T, typename TS, typename TID>
 int XpuMoeFusedGateKimiK2(xdnn::Context* ctx,
-                          const T* input,  // [m, num_experts] gate logits
-                          const T* bias,   // [num_experts] e_score_correction_bias (nullable)
-                          TS* topk_score,  // [m, topk] output scores
-                          TID* topk_idx,   // [m, topk] output indices
+                          const T* input,     // [m, num_experts] gate logits
+                          const float* bias,  // [num_experts] e_score_correction_bias (nullable, fp32)
+                          TS* topk_score,     // [m, topk] output scores
+                          TID* topk_idx,      // [m, topk] output indices
                           int64_t m, int64_t num_experts, int64_t topk, bool renormalize, float routed_scaling_factor,
                           int32_t* block_statistic,  // workspace [ncluster * num_experts] (nullable)
                           int64_t block_num);
@@ -103,6 +105,32 @@ int XpuMoeSigmoidTopkNorm(xdnn::Context* ctx,
                           int32_t* block_statistic,  // workspace (nullable)
                           int64_t m, int64_t num_experts, int64_t num_expert_group, int64_t topk_group, int64_t topk,
                           int64_t block_num);
+
+// moe_topk_softplus_sqrt: DeepSeek-V4 的融合 gate（xsglang 走的就是这一个 op）
+// 对应 xsglang: xflashinfer_ops.moe_topk_softplus_sqrt
+// flow: score = sqrt(softplus(logits)) → topk → 按 topk 之和归一化 → × routed_scaling_factor
+// 约束（SDK 头文件）：expert_num <= 512，且必须是 16 的倍数（<32 时除外）。
+// correction_bias 在 topk 路径可为 nullptr；input_ids/tid2eid 只有 hash 路径用。
+//
+// bias_vl / image_mask（DeepSeek-V4.1 多模态）：image_mask 是 [num_rows] 的 int32 标记，
+// 为真的行（image span 内的 token）改用 bias_vl 参与专家选择；bias_vl 与 correction_bias
+// 同 dtype、同长度。两者都为空时行为与纯文本完全一致。
+template <typename TI, typename TO, typename TID, typename TBIAS>
+int XpuMoeTopkSoftplusSqrt(xdnn::Context* ctx,
+                           const TI* x,                   // [num_rows, expert_num]
+                           const TBIAS* correction_bias,  // [expert_num] or nullptr
+                           TO* topk_score,                // [num_rows, topk]
+                           TID* topk_index,               // [num_rows, topk]
+                           int32_t* block_statistic,      // nullptr
+                           int64_t num_rows, int64_t expert_num, int64_t topk, bool renormalize,
+                           float routed_scaling_factor, int64_t block_num, int64_t shared_num, int64_t vocab_size,
+                           const TBIAS* bias_vl = nullptr,        // [expert_num] or nullptr
+                           const int32_t* image_mask = nullptr);  // [num_rows] or nullptr
+
+// 逐 token 比较 input_ids 与 image_token_id，把结果写成 int32 标记供 gate 使用。
+// 用于把 [num_rows] 的 token id 转成 moe_topk_softplus_sqrt 需要的 image_mask。
+int XpuMoeImageMask(xpytorch::xpu::api::Context* xpuctx, xdnn::Context* ctx, const int32_t* input_ids,
+                    int32_t* image_mask, int32_t image_token_id, int64_t num_tokens);
 
 // moe_ffn_post_fusion: 加权求和还原
 // expert_hidden [m*topk, n], moe_index [m*topk], topk_score [m, topk] → y [m, n]
@@ -214,10 +242,10 @@ int XpuMoeFcFusionInt8(xdnn::Context* ctx, const int8_t* input, const int8_t* we
 // silu(min(gate, limit)) * clamp(up, -limit, limit) (no product clamp). fp16/bf16 both supported.
 template <typename T>
 int XpuSiluAndMulQuantUnt(xdnn::Context* ctx, const T* x, int8_t* y, float* scale, int64_t m, int64_t n, int64_t max_m,
-                          const int32_t* recv_counts, float limit = 0.f);
+                          const int32_t* recv_counts, float limit = 0.0f);
 
 // moe_ep_ffn_post_fusion with float topk_score: EP-aware weighted reduce
-// Wraps infer_ops::moe_ep_ffn_post_fusion (handles float → T score cast internally).
+// Wraps infer_ops::moe_ep_ffn_post_fusion with float routing scores.
 template <typename T, typename TID>
 int XpuMoeEpFfnPostFusion(xdnn::Context* ctx, const T* expert_hidden, const TID* moe_index, const float* topk_score,
                           T* y, int64_t m, int64_t n, int64_t topk);

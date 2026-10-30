@@ -680,7 +680,7 @@ Status DeepSeekV4Model::LayerForward(ForwardingContext& forwarding_context, cons
         STATUS_CHECK_RETURN(dspark_layer_->ForwardCaptureMeanReduce(
             dspark_buffer.template GetPtr<uint8_t>() + dspark_slot * hidden_bytes,
             residual_buffer[0].template GetPtr<void>(), token_num, base_model_config_->mhc->hc_mult,
-            base_model_config_->hidden_units, dst_pitch, residual_buffer[0].dtype));
+            base_model_config_->hidden_units, dst_pitch));
         ++dspark_slot;
       }
     }

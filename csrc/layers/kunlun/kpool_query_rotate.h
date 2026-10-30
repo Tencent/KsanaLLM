@@ -12,7 +12,7 @@
 
 #include "device/device_types.h"
 #include "kernels/kunlun/basic_kernel_wrapper.h"
-#include "layers/kunlun/host_fp_helpers.h"
+#include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
 #include "utils/logger.h"
 
 // kpool query rotation shared by the flash (prefill) and paged (decode) sparse

@@ -18,7 +18,6 @@ void PrepareStoreOutLoc(DSAAttentionMeta& dsa_meta, DSASharedAttentionMeta& dsa_
                         const AttentionBuilderConfig& config);
 
 // Build and upload expanded_block_table for the DSA MTP decode path.
-// Only active when input.q_seq_len > kDeepGemmMaxQSeqLen; returns immediately otherwise.
 // max_num_blocks_per_query is derived internally from input.dp_reqs.
 // Caller must ensure config.model_config.dsa != nullptr before calling.
 void PrepareDSAExpandedBlockTable(DSAAttentionMeta& dsa_meta, DSASharedAttentionMeta& dsa_shared,

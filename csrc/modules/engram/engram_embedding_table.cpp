@@ -4,7 +4,10 @@
 
 #include "modules/engram/engram_embedding_table.h"
 
+#include <sys/mman.h>
+#include <unistd.h>
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <future>
 
@@ -66,14 +69,14 @@ Status EngramEmbeddingTable::Init(const Tensor& weight, const Tensor& scale, con
   }
 
   const size_t part = (rows_total_ + tp - 1) / tp;
-  row_offset_ = static_cast<size_t>(config.rank) * part;
+  row_offset_ = std::min(static_cast<size_t>(config.rank) * part, rows_total_);
   rows_local_ = std::min(part, rows_total_ - row_offset_);
 
   if (!on_device_) {
     weight_host_ = weight.GetPtr<uint8_t>() + row_offset_ * row_bytes_;
     scale_host_ = has_scale_ ? scale.GetPtr<uint8_t>() + row_offset_ * scale_dim_ : nullptr;
     gather_threads_ = config.gather_threads;
-    return Status();
+    return PopulateHost();
   }
 
   if (context_ == nullptr) {
@@ -96,6 +99,36 @@ Status EngramEmbeddingTable::Init(const Tensor& weight, const Tensor& scale, con
 
   KLLM_LOG_INFO << fmt::format("Engram table on device: rank {}/{}, rows {}..{} of {}", config.rank, tp, row_offset_,
                                row_offset_ + rows_local_, rows_total_);
+  return Status();
+}
+
+Status EngramEmbeddingTable::PopulateHost() {
+  const int64_t page_size = sysconf(_SC_PAGESIZE);
+  if (page_size <= 0) {
+    return Status(RetCode::RET_RUNTIME_FAILED, "engram cannot determine host page size");
+  }
+  auto populate = [page_size](const uint8_t* ptr, size_t bytes) {
+    if (bytes == 0) {
+      return;
+    }
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t aligned = begin - begin % static_cast<uintptr_t>(page_size);
+    // Linux MADV_POPULATE_READ; older libc headers may omit its name.
+    constexpr int kPopulateRead = 22;
+    if (madvise(reinterpret_cast<void*>(aligned), bytes + begin - aligned, kPopulateRead) != 0) {
+      KLLM_LOG_WARNING << "Engram MADV_POPULATE_READ unavailable: " << std::strerror(errno)
+                       << "; falling back to reading each host page";
+      // Touch each page within the view, including unaligned endpoints.
+      const volatile uint8_t* pages = ptr;
+      static_cast<void>(pages[0]);
+      for (size_t offset = static_cast<size_t>(page_size) - begin % static_cast<size_t>(page_size); offset < bytes;
+           offset += static_cast<size_t>(page_size)) {
+        static_cast<void>(pages[offset]);
+      }
+    }
+  };
+  populate(weight_host_, rows_local_ * row_bytes_);
+  populate(scale_host_, rows_local_ * scale_dim_);
   return Status();
 }
 

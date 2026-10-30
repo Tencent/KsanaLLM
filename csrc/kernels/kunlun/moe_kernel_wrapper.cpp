@@ -102,15 +102,16 @@ template int XpuFastSigmoid<bfloat16>(xdnn::Context*, const bfloat16*, bfloat16*
 // ── moe_fused_gate_kimi_k2: Sigmoid + TopK (Kimi-K2.6 专用) ─────────────────
 
 template <typename T, typename TS, typename TID>
-int XpuMoeFusedGateKimiK2(xdnn::Context* ctx, const T* input, const T* bias, TS* topk_score, TID* topk_idx, int64_t m,
-                          int64_t num_experts, int64_t topk, bool renormalize, float routed_scaling_factor,
+int XpuMoeFusedGateKimiK2(xdnn::Context* ctx, const T* input, const float* bias, TS* topk_score, TID* topk_idx,
+                          int64_t m, int64_t num_experts, int64_t topk, bool renormalize, float routed_scaling_factor,
                           int32_t* block_statistic, int64_t block_num) {
   // 对应 xsglang: infer_ops::moe_fused_gate_kimi_k2
   // input [m, num_experts] + bias [num_experts] → sigmoid → topk → score
-  return infer_ops::moe_fused_gate_kimi_k2<xdnn_t<T>, xdnn_t<TS>, TID>(
+  // TBIAS 默认是 TI，这里必须显式写 float，否则 bf16/fp16 激活下会把 FP32 bias 当成半精度读。
+  return infer_ops::moe_fused_gate_kimi_k2<xdnn_t<T>, xdnn_t<TS>, TID, float>(
       ctx,
       xcast(input),                               // input_ptr
-      xcast(bias),                                // bias_ptr (nullable)
+      bias,                                       // bias_ptr (nullable, fp32)
       reinterpret_cast<xdnn_t<TS>*>(topk_score),  // output_ptr
       topk_idx,                                   // indices_ptr
       m,                                          // num_rows
@@ -123,9 +124,9 @@ int XpuMoeFusedGateKimiK2(xdnn::Context* ctx, const T* input, const T* bias, TS*
       block_num);                                 // block_num
 }
 
-template int XpuMoeFusedGateKimiK2<bfloat16, float, int>(xdnn::Context*, const bfloat16*, const bfloat16*, float*, int*,
+template int XpuMoeFusedGateKimiK2<bfloat16, float, int>(xdnn::Context*, const bfloat16*, const float*, float*, int*,
                                                          int64_t, int64_t, int64_t, bool, float, int32_t*, int64_t);
-template int XpuMoeFusedGateKimiK2<float16, float, int>(xdnn::Context*, const float16*, const float16*, float*, int*,
+template int XpuMoeFusedGateKimiK2<float16, float, int>(xdnn::Context*, const float16*, const float*, float*, int*,
                                                         int64_t, int64_t, int64_t, bool, float, int32_t*, int64_t);
 template int XpuMoeFusedGateKimiK2<float, float, int>(xdnn::Context*, const float*, const float*, float*, int*, int64_t,
                                                       int64_t, int64_t, bool, float, int32_t*, int64_t);
@@ -227,6 +228,42 @@ template int XpuMoeFfnPreSorted<float16, int>(xdnn::Context*, const float16*, co
 template int XpuMoeFfnPreSorted<bfloat16, int>(xdnn::Context*, const bfloat16*, const int*, const int32_t*, bfloat16*,
                                                int*, int*, int*, int64_t, int64_t, int64_t, int64_t, int64_t);
 
+// ── moe_topk_softplus_sqrt: DeepSeek-V4 的 sqrt(softplus) 路由 ────────────────
+template <typename TI, typename TO, typename TID, typename TBIAS>
+int XpuMoeTopkSoftplusSqrt(xdnn::Context* ctx, const TI* x, const TBIAS* correction_bias, TO* topk_score,
+                           TID* topk_index, int32_t* block_statistic, int64_t num_rows, int64_t expert_num,
+                           int64_t topk, bool renormalize, float routed_scaling_factor, int64_t block_num,
+                           int64_t shared_num, int64_t vocab_size, const TBIAS* bias_vl, const int32_t* image_mask) {
+  return infer_ops::moe_topk_softplus_sqrt<xdnn_t<TI>, xdnn_t<TO>, TID, TBIAS>(
+      ctx, xcast(x), xcast(correction_bias), /*input_ids=*/nullptr, /*tid2eid=*/nullptr, xcast_m(topk_score),
+      topk_index, block_statistic, num_rows, expert_num, topk, renormalize, routed_scaling_factor, block_num,
+      shared_num, vocab_size, xcast(bias_vl), image_mask);
+}
+
+template int XpuMoeTopkSoftplusSqrt<float, float, int, float>(xdnn::Context*, const float*, const float*, float*, int*,
+                                                              int32_t*, int64_t, int64_t, int64_t, bool, float, int64_t,
+                                                              int64_t, int64_t, const float*, const int32_t*);
+template int XpuMoeTopkSoftplusSqrt<float16, float, int, float>(xdnn::Context*, const float16*, const float*, float*,
+                                                                int*, int32_t*, int64_t, int64_t, int64_t, bool, float,
+                                                                int64_t, int64_t, int64_t, const float*,
+                                                                const int32_t*);
+template int XpuMoeTopkSoftplusSqrt<bfloat16, float, int, float>(xdnn::Context*, const bfloat16*, const float*, float*,
+                                                                 int*, int32_t*, int64_t, int64_t, int64_t, bool, float,
+                                                                 int64_t, int64_t, int64_t, const float*,
+                                                                 const int32_t*);
+
+// 逐 token 比较 input_ids 与 image_token_id，结果写成 int32（0/1）。
+// XpuEqScalar 输出 bool，cast_v2 再转成 gate 需要的 int32 布局。
+int XpuMoeImageMask(xpytorch::xpu::api::Context* xpuctx, xdnn::Context* ctx, const int32_t* input_ids,
+                    int32_t* image_mask, int32_t image_token_id, int64_t num_tokens) {
+  xdnn::ctx_guard guard(ctx);
+  bool* matches = guard.alloc_l3_or_gm<bool>(num_tokens);
+  if (matches == nullptr) return -1;
+  const int ret = XpuEqScalar<int32_t>(xpuctx, input_ids, matches, image_token_id, num_tokens);
+  if (ret != 0) return ret;
+  return xdnn::cast_v2<bool, int32_t>(ctx, matches, image_mask, num_tokens);
+}
+
 template <typename T, typename TID>
 int XpuMoeFfnPostFusion(xdnn::Context* ctx, const T* expert_hidden, const TID* moe_index, const T* topk_score, T* y,
                         int64_t m, int64_t n, int64_t topk) {
@@ -292,9 +329,9 @@ int XpuMoeFfnPostFusionFloatScore(xdnn::Context* ctx, const T* expert_hidden, co
                                   const float* topk_score, T* y, int64_t m, int64_t n, int64_t topk) {
   using XT = xdnn_t<T>;
   xdnn::ctx_guard guard(ctx);
-  int ret = infer_ops::moe_ffn_post_fusion<XT, TID, float, float>(
-      ctx, xcast(expert_hidden), moe_index, topk_score, /*dequant_score=*/(const float*)nullptr, xcast_m(y), m, n,
-      topk);
+  int ret = infer_ops::moe_ffn_post_fusion<XT, TID, float, float>(ctx, xcast(expert_hidden), moe_index, topk_score,
+                                                                  /*dequant_score=*/(const float*)nullptr, xcast_m(y),
+                                                                  m, n, topk);
   return ret;
 }
 
@@ -452,42 +489,35 @@ int XpuMoeFcFusionV5(xdnn::Context* ctx, const T* sorted_x, const T* weight, T* 
   xdnn::ctx_guard guard(ctx);
 
   // a: activations [m_total, k] (flattened sorted tokens), row-major, unscaled.
-  xblas::NdScaleTensor<kMoeActRank, const XT, const TSCALE> a{
-      xcast(sorted_x), nullptr, {m_total, k}, {k, 1}, nullptr, {m_total, k}, {1, 1}, {1, 1}};
+  xblas::NdScaleTensor<kMoeActRank, const XT, const TSCALE> a{xcast(sorted_x), nullptr,      {m_total, k}, {k, 1},
+                                                              nullptr,         {m_total, k}, {1, 1},       {1, 1}};
 
   // b: per-expert weight [num_experts, n, k], row-major, unscaled.
-  xblas::NdScaleTensor<kMoeWeightRank, const XT, const TSCALE> b{xcast(weight),
-                                                                nullptr,
-                                                                {num_experts, n, k},
-                                                                {n * k, k, 1},
-                                                                nullptr,
-                                                                {num_experts, n, k},
-                                                                {1, 1, 1},
-                                                                {1, 1, 1}};
+  xblas::NdScaleTensor<kMoeWeightRank, const XT, const TSCALE> b{
+      xcast(weight), nullptr, {num_experts, n, k}, {n * k, k, 1}, nullptr, {num_experts, n, k}, {1, 1, 1}, {1, 1, 1}};
 
   // c: unused (empty shape, as in xsglang).
-  xblas::NdScaleTensor<kMoeActRank, const XT, const TSCALE> c{
-      nullptr, nullptr, {0, 0}, {0, 1}, nullptr, {}, {}, {}};
+  xblas::NdScaleTensor<kMoeActRank, const XT, const TSCALE> c{nullptr, nullptr, {0, 0}, {0, 1}, nullptr, {}, {}, {}};
 
   // d: output [m_total, n].
-  xblas::NdScaleTensor<kMoeActRank, XT, const TSCALE> d{
-      xcast_m(out), nullptr, {m_total, n}, {n, 1}, nullptr, {}, {}, {}};
+  xblas::NdScaleTensor<kMoeActRank, XT, const TSCALE> d{xcast_m(out), nullptr, {m_total, n}, {n, 1},
+                                                        nullptr,      {},      {},           {}};
 
   xblas::MoeDescV5<TGEMM, TGEMM_O, TINTER_RES, TID> desc{
-      false,                                                 // trans_a
-      true,                                                  // trans_b
-      1.0f,                                                  // alpha
-      0.0f,                                                  // beta
-      tokens,                                                // tokens
-      topk,                                                  // topk
-      sorted_tokens_ids,                                     // topk_ids
-      sorted_tokens_num_lod,                                 // sorted_tokens_num_lod
-      sorted_tokens_ids,                                     // sorted_tokens_ids
-      nullptr,                                               // sorted_tokens_num
-      xblas::SortMode::SortedByExpert,                       // a_sort_mode
-      xblas::SortMode::Normal,                               // c_sort_mode
-      xblas::SortMode::SortedByExpert,                       // d_sort_mode
-      -1,                                                    // recommended_tokens (struct default)
+      false,                                                  // trans_a
+      true,                                                   // trans_b
+      1.0f,                                                   // alpha
+      0.0f,                                                   // beta
+      tokens,                                                 // tokens
+      topk,                                                   // topk
+      sorted_tokens_ids,                                      // topk_ids
+      sorted_tokens_num_lod,                                  // sorted_tokens_num_lod
+      sorted_tokens_ids,                                      // sorted_tokens_ids
+      nullptr,                                                // sorted_tokens_num
+      xblas::SortMode::SortedByExpert,                        // a_sort_mode
+      xblas::SortMode::Normal,                                // c_sort_mode
+      xblas::SortMode::SortedByExpert,                        // d_sort_mode
+      -1,                                                     // recommended_tokens (struct default)
       xblas::GroupMode::DYNAMIC_SORT_TWO_GROUP_BY_M_BOUNDARY  // groupmode (struct default)
   };
 
@@ -690,8 +720,8 @@ int XpuMoeFcFusionInt8(xdnn::Context* ctx, const int8_t* input, const int8_t* we
     xdnn::ctx_guard guard(ctx);
 
     // a: INT8 activations [m_total, k], row-major, per-token scale.
-    xblas::NdScaleTensor<kMoeActRank, const int8_t, const TSCALE> a{
-        input, nullptr, {m_total, k}, {k, 1}, act_scale, {1, k}, {m_total, 1}, {1, 1}};
+    xblas::NdScaleTensor<kMoeActRank, const int8_t, const TSCALE> a{input,     nullptr, {m_total, k}, {k, 1},
+                                                                    act_scale, {1, k},  {m_total, 1}, {1, 1}};
 
     // b: INT8 per-expert weight [num_experts, n, k], row-major with trans_b=true, per-output-channel
     //    scale.
@@ -702,24 +732,24 @@ int XpuMoeFcFusionInt8(xdnn::Context* ctx, const int8_t* input, const int8_t* we
     xblas::NdScaleTensor<kMoeActRank, const XT, const TSCALE> c{nullptr, nullptr, {0, 0}, {0, 1}, nullptr, {}, {}, {}};
 
     // d: output [m_total, n].
-    xblas::NdScaleTensor<kMoeActRank, XT, const TSCALE> d{
-        xcast_m(output), nullptr, {m_total, n}, {n, 1}, nullptr, {}, {}, {}};
+    xblas::NdScaleTensor<kMoeActRank, XT, const TSCALE> d{xcast_m(output), nullptr, {m_total, n}, {n, 1},
+                                                          nullptr,         {},      {},           {}};
 
     xblas::MoeDescV5<int8_t, TGEMM_O, XT, TID> desc{
-        false,                                                 // trans_a
-        true,                                                  // trans_b
-        1.0f,                                                  // alpha
-        0.0f,                                                  // beta
-        tokens,                                                // tokens
-        topk,                                                  // topk
-        sorted_tokens_ids,                                     // topk_ids
-        sorted_tokens_num_lod,                                 // sorted_tokens_num_lod
-        sorted_tokens_ids,                                     // sorted_tokens_ids
-        nullptr,                                               // sorted_tokens_num
-        xblas::SortMode::SortedByExpert,                       // a_sort_mode
-        xblas::SortMode::Normal,                               // c_sort_mode
-        xblas::SortMode::SortedByExpert,                       // d_sort_mode
-        -1,                                                    // recommended_tokens (struct default)
+        false,                                                  // trans_a
+        true,                                                   // trans_b
+        1.0f,                                                   // alpha
+        0.0f,                                                   // beta
+        tokens,                                                 // tokens
+        topk,                                                   // topk
+        sorted_tokens_ids,                                      // topk_ids
+        sorted_tokens_num_lod,                                  // sorted_tokens_num_lod
+        sorted_tokens_ids,                                      // sorted_tokens_ids
+        nullptr,                                                // sorted_tokens_num
+        xblas::SortMode::SortedByExpert,                        // a_sort_mode
+        xblas::SortMode::Normal,                                // c_sort_mode
+        xblas::SortMode::SortedByExpert,                        // d_sort_mode
+        -1,                                                     // recommended_tokens (struct default)
         xblas::GroupMode::DYNAMIC_SORT_TWO_GROUP_BY_M_BOUNDARY  // groupmode (struct default)
     };
 

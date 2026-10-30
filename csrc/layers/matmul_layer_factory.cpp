@@ -116,26 +116,18 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::AutoCreateLayer(std::shared
     return CreateLayer(TYPE_I4_GROUP, input_type, output_type, {param}, QUANT_W4A8_AWQ, CUTLASS_LINEAR_BACKEND);
   }
 #ifdef ENABLE_KUNLUN
-  // W4A8_KLX layer (Kunlun INT8 per-channel quantization)
-  // Only route to KunlunInt8MatMulLayer if the weight is actually INT8 AND has weight_scales bound.
-  // Non-quantized weights (gate.weight, layernorm, etc.) remain BF16 and should use the default matmul.
-  if (weight_status.quant_mode == QUANT_W4A8_KLX ||
-      (base_cfg_->quant != nullptr && base_cfg_->quant->method == QUANT_W4A8_KLX)) {
-    DataType actual_weight_dtype = base_weight->GetModelWeights(weight_name).dtype;
-    if (actual_weight_dtype == TYPE_INT8) {
-      return CreateLayer(TYPE_INT8, input_type, output_type, init_params, QUANT_W4A8_KLX, DEFAULT_LINEAR_BACKEND);
-    }
-  }
-  // Load-time int8 quantization (yaml setting.global.enable_moe_int8 for the MoE experts,
-  // KLLM_KUNLUN_ATTN_INT8 for the attention projections) rewrites a weight to TYPE_INT8 and binds
-  // weight_scales with no quant config at all, so the tensor itself is the only signal.
-  // KunlunInt8MatMulLayer is exactly the layer that consumes (int8 weight, per-output-channel fp32
-  // scales), so route on it. This is additive: with quantization off the weights stay fp16/bf16 and
-  // the branch is never taken.
+  // W4A8_KLX and load-time INT8 quantization use the same per-channel GEMM.
+  // BF16 weights (router gates, etc.) still fall through to the default layer.
   {
     const Tensor& quantized_weight = base_weight->GetModelWeights(weight_name);
-    if (quantized_weight.dtype == TYPE_INT8 && quantized_weight.weight_scales != nullptr) {
-      return CreateLayer(TYPE_INT8, input_type, output_type, init_params, QUANT_W4A8_KLX, DEFAULT_LINEAR_BACKEND);
+    const bool is_w4a8_klx = weight_status.quant_mode == QUANT_W4A8_KLX ||
+                             (base_cfg_->quant != nullptr && base_cfg_->quant->method == QUANT_W4A8_KLX);
+    if (quantized_weight.dtype == TYPE_INT8 && (is_w4a8_klx || quantized_weight.weight_scales != nullptr)) {
+      KLLM_CHECK_WITH_INFO(quantized_weight.shape.size() == 2, "Kunlun INT8 linear weights must have shape [N, K]");
+      // K is needed before Linear requests the shared quantization workspace.
+      std::vector<std::any> kunlun_params{quantized_weight.shape[1]};
+      kunlun_params.insert(kunlun_params.end(), init_params.begin(), init_params.end());
+      return CreateLayer(TYPE_INT8, input_type, output_type, kunlun_params, QUANT_W4A8_KLX, DEFAULT_LINEAR_BACKEND);
     }
   }
 #endif

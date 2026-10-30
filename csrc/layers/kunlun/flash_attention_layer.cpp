@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -18,8 +19,7 @@ namespace ksana_llm {
 
 Status FlashAttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                  std::shared_ptr<Context> context, int rank) {
-  AttentionLayer::Init(parameters, runtime_config, context, rank);
-  return Status();
+  return AttentionLayer::Init(parameters, runtime_config, context, rank);
 }
 
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
@@ -79,26 +79,28 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
   T* k_cont = reinterpret_cast<T*>(reinterpret_cast<char*>(workspace) + q_bytes);
   T* v_cont = reinterpret_cast<T*>(reinterpret_cast<char*>(workspace) + q_bytes + kv_bytes);
 
+  const void* cos_sin_cache = rotary_embedding_klx_ ? rotary_embedding_klx_->GetCosSinCache() : nullptr;
+  const bool use_neox_cache = rotary_embedding_klx_.has_value() &&
+                              rotary_embedding_klx_->GetCosSinCacheLayout() == kunlun::CosSinCacheLayout::kNeox;
+
   // Fused path: split(QKV) + RMSNorm(Q,K) + RoPE(Q,K) in one kernel when qk_norm enabled.
   // Norm weights are kept in original dtype (T) — no fp32 cast needed.
   bool use_fused_split_norm_rope = false;
   if constexpr (std::is_same_v<T, float16> || std::is_same_v<T, bfloat16>) {
-    if ((use_qk_norm_ || enable_qk_pre_norm_before_rotary_pos_) && cos_sin_cache_neox_ptr_ != nullptr && !no_rope_ &&
-        p.query_layernorm_weight != nullptr && p.key_layernorm_weight != nullptr) {
+    if (!no_rope_ && use_neox_cache && p.query_layernorm_weight != nullptr && p.key_layernorm_weight != nullptr) {
       const T* q_norm_weight = p.query_layernorm_weight->GetPtr<T>(/*check_nullptr=*/false);
       const T* k_norm_weight = p.key_layernorm_weight->GetPtr<T>(/*check_nullptr=*/false);
       if (q_norm_weight != nullptr && k_norm_weight != nullptr) {
         int fused_ret = XpuSplitNormRopeNeox<T>(
-            xctx, qkv_ptr, reinterpret_cast<const T*>(cos_sin_cache_neox_ptr_), q_norm_weight, k_norm_weight, positions,
-            q_cont, k_cont, v_cont, static_cast<int64_t>(total_token_num),
-            static_cast<int64_t>(max_position_embeddings_), static_cast<int64_t>(num_heads_),
-            static_cast<int64_t>(num_kv_heads_), static_cast<int64_t>(head_size_), static_cast<int64_t>(head_size_),
-            layernorm_eps_);
+            xctx, qkv_ptr, reinterpret_cast<const T*>(cos_sin_cache), q_norm_weight, k_norm_weight, positions, q_cont,
+            k_cont, v_cont, static_cast<int64_t>(total_token_num), static_cast<int64_t>(max_position_embeddings_),
+            static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_kv_heads_), static_cast<int64_t>(head_size_),
+            static_cast<int64_t>(head_size_), layernorm_eps_);
         if (fused_ret == 0) {
           use_fused_split_norm_rope = true;
         } else {
-          KLLM_LOG_WARNING << "FlashAttentionLayer: fused split_norm_rope_neox failed (ret=" << fused_ret
-                           << "), falling back to separate kernels";
+          return Status(RET_RUNTIME_FAILED,
+                        "FlashAttentionLayer: fused split_norm_rope_neox failed, ret=" + std::to_string(fused_ret));
         }
       }
     }
@@ -106,9 +108,9 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
     // Models WITHOUT QK-Norm: still fuse split(QKV)+RoPE into a single kernel.
     // Replaces 3x copy2d + 1x rotary_embedding_neox with one launch.
     if (!use_fused_split_norm_rope && !split_rope_fusion_failed_ && IsSplitRopeFusionEnabled() && !use_qk_norm_ &&
-        !enable_qk_pre_norm_before_rotary_pos_ && !no_rope_ && cos_sin_cache_ptr_ != nullptr) {
-      int fused_ret = XpuSplitRopeNeox<T>(xctx, qkv_ptr, reinterpret_cast<const T*>(cos_sin_cache_ptr_), positions,
-                                          q_cont, k_cont, v_cont, static_cast<int64_t>(total_token_num),
+        !enable_qk_pre_norm_before_rotary_pos_ && !no_rope_ && rotary_embedding_klx_.has_value()) {
+      int fused_ret = XpuSplitRopeNeox<T>(xctx, qkv_ptr, reinterpret_cast<const T*>(cos_sin_cache), positions, q_cont,
+                                          k_cont, v_cont, static_cast<int64_t>(total_token_num),
                                           static_cast<int64_t>(max_position_embeddings_),
                                           static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_kv_heads_),
                                           static_cast<int64_t>(head_size_), static_cast<int64_t>(head_size_));
@@ -120,6 +122,11 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
                          << "), permanently falling back to separate kernels for this layer";
       }
     }
+  }
+
+  // The single NeoX table cannot be read by the compact-cache fallback kernel.
+  if (!use_fused_split_norm_rope && !no_rope_ && use_neox_cache) {
+    return Status(RET_RUNTIME_FAILED, "FlashAttentionLayer: NeoX cos/sin layout requires QK-norm fusion weights");
   }
 
   if (!use_fused_split_norm_rope) {
@@ -159,13 +166,13 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
     // 2. RoPE: infer_ops::rotary_embedding_neox (fp16+bf16 device-side).
     //    cos_sin_cache stores [max_pos, rot_dim] with [cos_half | sin_half] in T.
     if constexpr (std::is_same_v<T, float16> || std::is_same_v<T, bfloat16>) {
-      if (!no_rope_ && cos_sin_cache_ptr_ != nullptr) {
+      if (!no_rope_ && rotary_embedding_klx_.has_value() && !use_neox_cache) {
         const int rot_dim = head_size_;
         int rope_ret =
-            XpuRotaryEmbeddingNeox<T>(xctx, positions, q_cont, k_cont, reinterpret_cast<const T*>(cos_sin_cache_ptr_),
+            XpuRotaryEmbeddingNeox<T>(xctx, positions, q_cont, k_cont, reinterpret_cast<const T*>(cos_sin_cache),
                                       rot_dim, num_heads_, num_kv_heads_, head_size_, total_token_num);
         KLLM_CHECK_WITH_INFO(rope_ret == 0,
-            fmt::format("FlashAttentionLayer: XpuRotaryEmbeddingNeox failed, ret={}", rope_ret));
+                             fmt::format("FlashAttentionLayer: XpuRotaryEmbeddingNeox failed, ret={}", rope_ret));
       }
     }
   }

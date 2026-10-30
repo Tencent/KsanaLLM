@@ -4,23 +4,25 @@
 
 #include "models/deepseek_v41/deepseek_v41_weight_utils.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
+#include "configure/environment.h"
 #include "configure/model_structures.h"
 #include "models/deepseek_v41/deepseek_v41_weight_loader.h"
 #include "test.h"
+#include "utils/logger.h"
+#include "utils/memory_utils.h"
+#include "utils/singleton.h"
 
 #ifdef ENABLE_CUDA
-#  include <cstdint>
-#  include <memory>
-#  include <unordered_map>
-
-#  include "configure/environment.h"
 #  include "device/nvidia/nccl_utils.h"
-#  include "utils/logger.h"
-#  include "utils/memory_utils.h"
-#  include "utils/singleton.h"
+#elif defined(ENABLE_KUNLUN)
+#  include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
 #endif
 
 using namespace ksana_llm;
@@ -115,6 +117,8 @@ TEST(V41UnfusedCompressorTest, RatioGreaterThanOneLayerKeepsV4Fusion) {
   for (int layer : {2, 8, 14}) {
     EXPECT_FALSE(IsV41UnfusedCompressorWeightName(
         "model.layers." + std::to_string(layer) + ".self_attn.compressor.wkv.weight", ratios));
+    EXPECT_FALSE(IsV41UnfusedCompressorWeightName(
+        "model.layers." + std::to_string(layer) + ".self_attn.compressor.wgate.weight", ratios));
   }
 }
 
@@ -153,50 +157,6 @@ TEST(V41UnfusedCompressorTest, NeverClaimsMtpNamespaceWeights) {
   EXPECT_FALSE(IsV41UnfusedCompressorWeightName("model.mtp.0.self_attn.compressor.wkv.weight", ratios));
   EXPECT_FALSE(IsV41UnfusedCompressorWeightName("model.mtp.1.self_attn.compressor.wkv.weight", ratios));
   EXPECT_FALSE(IsV41UnfusedCompressorWeightName("model.mtp.2.self_attn.compressor.wkv.weight", ratios));
-}
-
-// ---------------------------------------------------------------------------
-// KUNLUN model: claim_all keeps every compressor wkv/wgate standalone
-// (DeepSeekV41WeightLoader::IsV41OwnedWeight passes IsKunlunModel(), not the
-// transpose-only fc_use_transb_layout_ and not a build macro)
-// ---------------------------------------------------------------------------
-
-TEST(V41UnfusedCompressorTest, ClaimAllKeepsEveryWkvAndWgateStandalone) {
-  const std::vector<uint32_t> ratios = ReferenceCompressRatios();
-  // KUNLUN: every compressor layer keeps wkv/wgate as standalone replicated tensors,
-  // ratio>1 layers included.
-  for (int layer : {2, 8, 14, 20}) {
-    EXPECT_TRUE(IsV41UnfusedCompressorWeightName(
-        "model.layers." + std::to_string(layer) + ".self_attn.compressor.wkv.weight", ratios,
-        /*claim_all=*/true));
-  }
-  for (int layer : {2, 8, 14}) {
-    EXPECT_TRUE(IsV41UnfusedCompressorWeightName(
-        "model.layers." + std::to_string(layer) + ".self_attn.compressor.wgate.weight", ratios,
-        /*claim_all=*/true));
-  }
-}
-
-TEST(V41UnfusedCompressorTest, ClaimAllStillExcludesIndexerCompressorMtpNormAndApe) {
-  const std::vector<uint32_t> ratios = ReferenceCompressRatios();
-  // The exclusions of the default mode carry over: the V4-only indexer compressor, the MTP
-  // namespace, and the non-projection compressor tensors stay on the shared V4 path.
-  EXPECT_FALSE(IsV41UnfusedCompressorWeightName("model.layers.2.attn.indexer.compressor.wkv.weight", ratios, true));
-  EXPECT_FALSE(
-      IsV41UnfusedCompressorWeightName("model.layers.2.self_attn.indexer.compressor.wgate.weight", ratios, true));
-  EXPECT_FALSE(IsV41UnfusedCompressorWeightName("model.mtp.0.self_attn.compressor.wkv.weight", ratios, true));
-  EXPECT_FALSE(IsV41UnfusedCompressorWeightName("model.layers.2.self_attn.compressor.norm.weight", ratios, true));
-  EXPECT_FALSE(IsV41UnfusedCompressorWeightName("model.layers.2.self_attn.compressor.ape", ratios, true));
-}
-
-TEST(V41UnfusedCompressorTest, ClaimAllToleratesMissingRatios) {
-  // claim_all must not consult compress_ratios at all, so a hand-built config (no ratio vector)
-  // still keeps the compressor pair standalone under the KUNLUN layout.
-  const std::vector<uint32_t> empty;
-  EXPECT_TRUE(IsV41UnfusedCompressorWeightName("model.layers.2.self_attn.compressor.wkv.weight", empty, true));
-  EXPECT_TRUE(IsV41UnfusedCompressorWeightName("model.layers.2.self_attn.compressor.wgate.weight", empty, true));
-  // ... while the default mode keeps its conservative behaviour on the same input.
-  EXPECT_FALSE(IsV41UnfusedCompressorWeightName("model.layers.2.self_attn.compressor.wkv.weight", empty));
 }
 
 // ---------------------------------------------------------------------------
@@ -273,17 +233,15 @@ TEST(V41OwnedWeightTest, ClaimsEngramAndUnfusedCompressorOnly) {
   EXPECT_FALSE(IsV41OwnedWeightName("lm_head.weight", ratios));
 }
 
-#ifdef ENABLE_CUDA
-
 namespace ksana_llm {
 
 // ---------------------------------------------------------------------------
 // Engram wkv column-parallel sharding (DeepSeekV41WeightLoader::ProcessV41OwnedWeights).
 //
 // The wkv projection weight [kv_width, K] (kv_width = (hc_mult + 1) * hidden_units) and its
-// blockwise fp32 scales are split along dim 0 across the full TP size with no transpose; every
-// other Engram weight (q_weight / k_weight) is replicated, and the embed hash table never
-// reaches device. These tests exercise the real loader through the public ProcessModelWeights.
+// fp32 scales (blockwise on CUDA, per-row on Kunlun) are split along dim 0 across the full TP size
+// with no transpose. Other Engram weights (q_weight / k_weight) are replicated, and the embed hash
+// table never reaches device. These tests exercise the real loader through the public ProcessModelWeights.
 // ---------------------------------------------------------------------------
 
 class DeepSeekV41EngramWkvShardTest : public testing::Test {
@@ -294,18 +252,29 @@ class DeepSeekV41EngramWkvShardTest : public testing::Test {
   static constexpr uint32_t kHcMult = 3;
   static constexpr size_t kKvWidth = (kHcMult + 1) * kHidden;
   static constexpr size_t kBlock = 128;
+#ifdef ENABLE_KUNLUN
+  static constexpr DataType kWkvDtype = DataType::TYPE_INT8;
+  static constexpr size_t kWkvScaleRows = kKvWidth;
+#else
+  static constexpr DataType kWkvDtype = DataType::TYPE_FP8_E4M3;
+  static constexpr size_t kWkvScaleRows = kKvWidth / kBlock;
+#endif
+  static constexpr size_t kWkvScaleCols = 1;
 
   void TearDown() override { DeviceSynchronize(); }
 
   void BuildLoader(size_t tp, uint32_t hc_mult, size_t hidden, bool with_mhc = true) {
     InitLoguru();
+    SetDevice(0);
     const auto& env = Singleton<Environment>::GetInstance();
     context_ = std::make_shared<Context>();
     context_->global.reset(new GlobalContext(tp, 1, 1, env));
     context_->global->InitDistributedConfig();
     context_->device = std::make_shared<DeviceContext>(1);
+#ifdef ENABLE_CUDA
     ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
     context_->device->ext->InitNcclParam(nccl_uid);
+#endif
 
     auto v41_config = std::make_shared<DeepSeekV41Config>();
     v41_config->type = "deepseek_v41";
@@ -339,9 +308,13 @@ class DeepSeekV41EngramWkvShardTest : public testing::Test {
     v41_config->expert_parallel_config.expert_para_size = 1;
     v41_config->expert_parallel_config.expert_node_rank = 0;
 
+#ifdef ENABLE_KUNLUN
+    v41_config->quant_config.method = QUANT_W4A8_KLX;
+#else
     v41_config->quant_config.is_fp8_blockwise = true;
     v41_config->quant_config.expert_dtype = "fp4";
     v41_config->quant_config.weight_block_size = {kBlock, kBlock};
+#endif
 
     v41_config->dsv4_attn = &v41_config->dsv4_attn_config;
     v41_config->dsv4_attn_config.q_lora_rank = 16;
@@ -380,16 +353,19 @@ class DeepSeekV41EngramWkvShardTest : public testing::Test {
     return weight_loader_->ProcessModelWeights(host_weights, dev_rank, device_weights, left_host_weights);
   }
 
-  // Engram wkv host tensors for the given geometry: value [kv_width, hidden] fp8 with every row
-  // filled by its row index, and the blockwise scales [kv_width/128, hidden/128] fp32 with scale
-  // block j = float(j + 1).
+  // Engram wkv values use FP8 on CUDA and INT8 on Kunlun, with row-index byte patterns.
+  // FP32 scales are [kv_width/128, hidden/128] on CUDA and [kv_width, 1] on Kunlun.
   void AddEngramWkvHostWeights(std::unordered_map<std::string, Tensor>& host, size_t kv_width, size_t hidden) {
-    host["model.layers.1.engram.wkv.weight"] = HostFp8Rows(kv_width, hidden);
+    host["model.layers.1.engram.wkv.weight"] = HostWkvRows(kv_width, hidden);
+#ifdef ENABLE_KUNLUN
+    host["model.layers.1.engram.wkv.weight_scale_inv"] = HostScaleRows(kv_width, 1);
+#else
     host["model.layers.1.engram.wkv.weight_scale_inv"] = HostScaleRows(kv_width / kBlock, hidden / kBlock);
+#endif
   }
 
-  Tensor HostFp8Rows(size_t rows, size_t cols) {
-    Tensor t(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP8_E4M3, {rows, cols});
+  Tensor HostWkvRows(size_t rows, size_t cols) {
+    Tensor t(MemoryLocation::LOCATION_HOST, kWkvDtype, {rows, cols});
     uint8_t* p = t.GetPtr<uint8_t>();
     for (size_t r = 0; r < rows; ++r) {
       std::fill_n(p + r * cols, cols, static_cast<uint8_t>(r));
@@ -410,7 +386,11 @@ class DeepSeekV41EngramWkvShardTest : public testing::Test {
     Tensor t(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {rows, cols});
     bfloat16* p = t.GetPtr<bfloat16>();
     for (size_t r = 0; r < rows; ++r) {
+#ifdef ENABLE_KUNLUN
+      std::fill_n(p + r * cols, cols, kunlun_host::Fp32ToBf16Rounded(static_cast<float>(r + 1)));
+#else
       std::fill_n(p + r * cols, cols, bfloat16(static_cast<float>(r + 1)));
+#endif
     }
     return t;
   }
@@ -438,7 +418,7 @@ TEST_F(DeepSeekV41EngramWkvShardTest, WkvValueAndScaleAreColumnShardedPerRank) {
   BuildLoader(/*tp=*/4, kHcMult, kHidden);
   const size_t tp = 4;
   const size_t rows_per_rank = kKvWidth / tp;
-  const size_t scale_rows_per_rank = (kKvWidth / kBlock) / tp;
+  const size_t scale_rows_per_rank = kWkvScaleRows / tp;
 
   std::unordered_map<std::string, Tensor> host_weights;
   AddEngramWkvHostWeights(host_weights, kKvWidth, kHidden);
@@ -454,7 +434,7 @@ TEST_F(DeepSeekV41EngramWkvShardTest, WkvValueAndScaleAreColumnShardedPerRank) {
     const auto value_it = device_weights.find("model.layers.1.engram.wkv.weight");
     ASSERT_NE(value_it, device_weights.end()) << "rank " << rank;
     const Tensor& value = value_it->second;
-    EXPECT_EQ(value.dtype, DataType::TYPE_FP8_E4M3) << "rank " << rank;
+    EXPECT_EQ(value.dtype, kWkvDtype) << "rank " << rank;
     ASSERT_EQ(value.shape, (std::vector<size_t>{rows_per_rank, kHidden})) << "rank " << rank;
     // No transpose: rank r keeps host rows [r*rows, (r+1)*rows) byte-for-byte.
     EXPECT_EQ(ReadDeviceBytes(value), HostRowBytes(host_value, rank * rows_per_rank, (rank + 1) * rows_per_rank))
@@ -464,7 +444,7 @@ TEST_F(DeepSeekV41EngramWkvShardTest, WkvValueAndScaleAreColumnShardedPerRank) {
     ASSERT_NE(scale_it, device_weights.end()) << "rank " << rank;
     const Tensor& scale = scale_it->second;
     EXPECT_EQ(scale.dtype, DataType::TYPE_FP32) << "rank " << rank;
-    ASSERT_EQ(scale.shape, (std::vector<size_t>{scale_rows_per_rank, kHidden / kBlock})) << "rank " << rank;
+    ASSERT_EQ(scale.shape, (std::vector<size_t>{scale_rows_per_rank, kWkvScaleCols})) << "rank " << rank;
     EXPECT_EQ(ReadDeviceBytes(scale),
               HostRowBytes(host_scale, rank * scale_rows_per_rank, (rank + 1) * scale_rows_per_rank))
         << "rank " << rank;
@@ -485,9 +465,9 @@ TEST_F(DeepSeekV41EngramWkvShardTest, WkvIsNotSplitAtTp1) {
   ASSERT_EQ(value.shape, (std::vector<size_t>{kKvWidth, kHidden}));
   EXPECT_EQ(ReadDeviceBytes(value), HostRowBytes(host_weights.at("model.layers.1.engram.wkv.weight"), 0, kKvWidth));
   const auto& scale = device_weights.at("model.layers.1.engram.wkv.weight_scale_inv");
-  ASSERT_EQ(scale.shape, (std::vector<size_t>{kKvWidth / kBlock, kHidden / kBlock}));
+  ASSERT_EQ(scale.shape, (std::vector<size_t>{kWkvScaleRows, kWkvScaleCols}));
   EXPECT_EQ(ReadDeviceBytes(scale),
-            HostRowBytes(host_weights.at("model.layers.1.engram.wkv.weight_scale_inv"), 0, kKvWidth / kBlock));
+            HostRowBytes(host_weights.at("model.layers.1.engram.wkv.weight_scale_inv"), 0, kWkvScaleRows));
 }
 
 TEST_F(DeepSeekV41EngramWkvShardTest, EngramQAndKWeightsAreReplicated) {
@@ -522,7 +502,7 @@ TEST_F(DeepSeekV41EngramWkvShardTest, EngramEmbedTableStaysOffDevice) {
   AddEngramWkvHostWeights(host_weights, kKvWidth, kHidden);
   // Names that normally are already dropped by FilterWeightNames; reaching ProcessModelWeights
   // exercises the host-only guard in ProcessV41OwnedWeights instead.
-  host_weights["model.layers.1.engram.embed.weight"] = HostFp8Rows(256, kHidden);
+  host_weights["model.layers.1.engram.embed.weight"] = HostWkvRows(256, kHidden);
   host_weights["model.layers.1.engram.embed.weight_scale_inv"] = HostScaleRows(2, kHidden / kBlock);
 
   std::unordered_map<std::string, Tensor> device_weights;
@@ -538,7 +518,7 @@ TEST_F(DeepSeekV41EngramWkvShardTest, EngramEmbedTableStaysOffDevice) {
   EXPECT_EQ(value.shape, (std::vector<size_t>{kKvWidth / 2, kHidden}));
 }
 
-TEST_F(DeepSeekV41EngramWkvShardTest, NonFp8WkvValueIsRejected) {
+TEST_F(DeepSeekV41EngramWkvShardTest, Bf16WkvValueIsRejected) {
   BuildLoader(/*tp=*/2, kHcMult, kHidden);
 
   std::unordered_map<std::string, Tensor> host_weights;
@@ -553,8 +533,8 @@ TEST_F(DeepSeekV41EngramWkvShardTest, NonFp32WkvScaleIsRejected) {
   BuildLoader(/*tp=*/2, kHcMult, kHidden);
 
   std::unordered_map<std::string, Tensor> host_weights;
-  host_weights["model.layers.1.engram.wkv.weight"] = HostFp8Rows(kKvWidth, kHidden);
-  host_weights["model.layers.1.engram.wkv.weight_scale_inv"] = HostBf16Rows(kKvWidth / kBlock, kHidden / kBlock);
+  host_weights["model.layers.1.engram.wkv.weight"] = HostWkvRows(kKvWidth, kHidden);
+  host_weights["model.layers.1.engram.wkv.weight_scale_inv"] = HostBf16Rows(kWkvScaleRows, kWkvScaleCols);
 
   std::unordered_map<std::string, Tensor> device_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
@@ -567,7 +547,7 @@ TEST_F(DeepSeekV41EngramWkvShardTest, SliceNot64AlignedIsRejected) {
   const size_t kv_width = 3 * 64;
 
   std::unordered_map<std::string, Tensor> host_weights;
-  host_weights["model.layers.1.engram.wkv.weight"] = HostFp8Rows(kv_width, 64);
+  host_weights["model.layers.1.engram.wkv.weight"] = HostWkvRows(kv_width, 64);
 
   std::unordered_map<std::string, Tensor> device_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
@@ -598,16 +578,3 @@ TEST_F(DeepSeekV41EngramWkvShardTest, MissingMhcConfigIsRejected) {
 }
 
 }  // namespace ksana_llm
-
-#endif  // ENABLE_CUDA
-
-TEST(V41OwnedWeightTest, ClaimAllCompressorUnderKunlunTransbLayout) {
-  const std::vector<uint32_t> ratios = ReferenceCompressRatios();
-  // KUNLUN trans_b layout (claim_all): the full compressor pair is owned by the V4.1 loader.
-  EXPECT_TRUE(IsV41OwnedWeightName("model.layers.2.self_attn.compressor.wkv.weight", ratios, true));
-  EXPECT_TRUE(IsV41OwnedWeightName("model.layers.2.self_attn.compressor.wgate.weight", ratios, true));
-  EXPECT_TRUE(IsV41OwnedWeightName("model.layers.8.self_attn.compressor.wkv.weight", ratios, true));
-  // Default (CUDA): the ratio>1 pair stays delegated to the shared V4 wkv_gate fusion.
-  EXPECT_FALSE(IsV41OwnedWeightName("model.layers.2.self_attn.compressor.wkv.weight", ratios));
-  EXPECT_FALSE(IsV41OwnedWeightName("model.layers.2.self_attn.compressor.wgate.weight", ratios));
-}

@@ -5,6 +5,7 @@
 #include "modules/basic/mhc.h"
 
 #include "device/device_utils.h"
+#include "layers/copy_layer.h"
 #include "layers/mhc_layer.h"
 
 namespace ksana_llm {
@@ -27,6 +28,12 @@ Mhc::Mhc(const std::string& weight_name, const LayerCreationContext& creation_co
   mhc_layer_->Init({creation_context.base_cfg->layernorm_eps, mhc_config_.hc_mult, mhc_config_.hc_sinkhorn_iters,
                     mhc_config_.hc_eps, creation_context.base_cfg->hidden_units},
                    creation_context.runtime_config, creation_context.context, creation_context.rank);
+  if (const size_t workspace_size = mhc_layer_->GetWorkspaceSize(); workspace_size > 0) {
+    mhc_layer_->SetWorkspaceBuffer(creation_context.workspace_mgr->GetWorkspace(workspace_size));
+  }
+  copy_layer_ = std::make_unique<CopyLayer>();
+  copy_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
+
   if (!weight_name.empty()) {
     fn_weight_ = creation_context.base_weight->GetModelWeights(weight_name + "_fn");
     scale_weight_ = creation_context.base_weight->GetModelWeights(weight_name + "_scale");
@@ -117,12 +124,7 @@ Status Mhc::FinalForward(const std::vector<Tensor>& input_tensors, std::vector<T
 
     std::vector<Tensor> workspace_tensors = {*workspace_tensor};
     STATUS_CHECK_RETURN(FinalForward(input_tensors, workspace_tensors));
-    MemcpyAsync(output_tensors[0].GetPtr<void>(), workspace_tensors[0].GetPtr<void>(),
-                workspace_tensors[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
-                context_->device->GetPrimaryComputeStream());
-    output_tensors[0].shape = workspace_tensors[0].shape;
-    output_tensors[0].dtype = workspace_tensors[0].dtype;
-    return Status();
+    return static_cast<CopyLayer*>(copy_layer_.get())->Forward(&workspace_tensors[0], &output_tensors[0]);
   }
 
   CREATE_BUFFER_SCOPE(mix_h_buffer_tensors, mhc_buffers_.mix_h_buffer);
@@ -145,12 +147,7 @@ Status Mhc::FinalShiftForward(const std::vector<Tensor>& input_tensors, std::vec
 
     std::vector<Tensor> workspace_tensors = {*workspace_tensor};
     STATUS_CHECK_RETURN(FinalShiftForward(input_tensors, workspace_tensors));
-    MemcpyAsync(output_tensors[0].GetPtr<void>(), workspace_tensors[0].GetPtr<void>(),
-                workspace_tensors[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
-                context_->device->GetPrimaryComputeStream());
-    output_tensors[0].shape = workspace_tensors[0].shape;
-    output_tensors[0].dtype = workspace_tensors[0].dtype;
-    return Status();
+    return static_cast<CopyLayer*>(copy_layer_.get())->Forward(&workspace_tensors[0], &output_tensors[0]);
   }
 
   CREATE_BUFFER_SCOPE(h_pre_buffer_tensors, mhc_buffers_.h_pre_buffer);

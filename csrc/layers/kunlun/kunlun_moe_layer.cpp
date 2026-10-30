@@ -5,25 +5,42 @@
 #include "layers/kunlun_moe_layer.h"
 
 #include <algorithm>
-#include <cmath>
-#include <cstring>
-#include <string>
 #include <type_traits>
 #include <vector>
 
 #include "device/kunlun/kunlun_device_context_impl.h"
-#include "kernels/kunlun/basic_kernel_wrapper.h"
 #include "kernels/kunlun/moe_kernel_wrapper.h"
 #include "kernels/kunlun/quant_gemm_wrapper.h"
-#include "layers/kunlun/host_fp_helpers.h"
 #include "utils/logger.h"
-#include "utils/memory_utils.h"
-#include "utils/utils.h"
 
 namespace ksana_llm {
 namespace {
 
-using kunlun_host::MakeSwigluLimits;
+struct MoeQuantWorkspaceLayout {
+  size_t sorted_int8;
+  size_t act_int8;
+  size_t act_scale1;
+  size_t act_scale2;
+  size_t end;
+};
+
+// W4A8 FC1 consumes sorted_int8 before SwiGLU writes act_int8 on the same stream,
+// so these inputs share storage. W8A8 keeps its existing independent buffers.
+// Use the same layout when sizing and slicing, including alignment after LOD.
+MoeQuantWorkspaceLayout GetMoeQuantWorkspaceLayout(size_t offset, size_t m, size_t topk, size_t hidden, size_t inter,
+                                                   bool reuse_inputs) {
+  auto reserve = [&offset](size_t bytes) {
+    offset = (offset + 63) & ~size_t{63};
+    const size_t begin = offset;
+    offset += bytes;
+    return begin;
+  };
+  const size_t sorted_int8 = reserve(m * topk * (reuse_inputs ? std::max(hidden, inter) : hidden));
+  const size_t act_int8 = reuse_inputs ? sorted_int8 : reserve(m * topk * inter);
+  const size_t act_scale1 = reserve(m * topk * sizeof(float));
+  const size_t act_scale2 = reserve(m * topk * sizeof(float));
+  return {sorted_int8, act_int8, act_scale1, act_scale2, offset};
+}
 
 }  // namespace
 
@@ -87,9 +104,11 @@ Status KunlunMoeLayer::Init(const std::vector<std::any>& parameters, const Runti
   // implements them, and silently treating an unknown string as SwiGLU would be wrong. params_ is
   // assigned once above and never mutated afterwards, so checking here (instead of in ForwardT)
   // fails fast at startup and avoids re-validating on every forward call.
-  KLLM_CHECK_WITH_INFO(params_.activation_function == "swiglu" || params_.activation_function == "gelu",
-                       fmt::format("KunlunMoeLayer: unsupported activation function: {}. Only swiglu and gelu are "
-                                   "supported (Relu/Geglu not implemented).",
+  // With fused gate/up FC1, checkpoint activation "silu" means SwiGLU: silu(gate) * up.
+  KLLM_CHECK_WITH_INFO(params_.activation_function == "swiglu" || params_.activation_function == "silu" ||
+                           params_.activation_function == "gelu",
+                       fmt::format("KunlunMoeLayer: unsupported activation function: {}. Only silu/swiglu and gelu "
+                                   "are supported (Relu/Geglu not implemented).",
                                    params_.activation_function));
   act_type_ = (params_.activation_function == "gelu") ? ActivationType::Gelu : ActivationType::Swiglu;
   // Among the two supported types only SwiGLU is gated (its expert FC1 is a fused gate|up projection,
@@ -140,6 +159,7 @@ size_t KunlunMoeLayer::GetWorkspaceSize() {
   // Using xsglang-style buffer reuse:
   //   buffer1: max(m*K*2*I, m*K*H) * sizeof(T)  → fc1_out / fc2_out
   //   buffer2: max(m*K*I, m*K*H) * sizeof(T)    → act_out / sorted_hidden
+  // W4A8 omits buffer2 and instead reuses one INT8 input buffer of m*K*max(H,I).
   //   topk_scores:    m * K * sizeof(float)
   //   topk_indices:   m * K * sizeof(int)
   //   block_stat:     64 * E * sizeof(int32_t)   // assume max 64 clusters
@@ -158,26 +178,24 @@ size_t KunlunMoeLayer::GetWorkspaceSize() {
   const size_t max_ncluster = 64;
 
   size_t buffer1_size = std::max(m * K * 2 * I, m * K * H) * type_size;
-  size_t buffer2_size = std::max(m * K * I, m * K * H) * type_size;
+  size_t buffer2_size = is_w4a8_quantized_ ? 0 : std::max(m * K * I, m * K * H) * type_size;
   size_t topk_scores_size = m * K * sizeof(float);
   size_t topk_indices_size = m * K * sizeof(int);
   size_t block_stat_size = max_ncluster * E_total * sizeof(int32_t);
+  // VL per-token routing: one int32 flag per token (image span), see XpuMoeImageMask.
+  size_t image_mask_size = m * sizeof(int32_t);
   size_t moe_index_size = m * K * sizeof(int);
   size_t expert_m_size = E_total * sizeof(int);
   size_t lod_size = (E + 1) * sizeof(int);
 
-  // Quantized-expert activation scratch: per-token INT8 activations and their per-token float scales.
-  // Shared by BOTH quantized paths — W8A8 (enable_moe_int8_) and W4A8 (is_w4a8_quantized_) — whose
-  // scratch has the identical size and layout (sorted_int8: m*K*H int8, act_int8: m*K*I int8,
-  // act_scale1/2: m*K float each). Sized for the worst case m = max_token_num_, and zero when neither
-  // path is active so the workspace is unchanged for every bf16 configuration.
-  size_t int8_size = 0;
-  if (enable_moe_int8_ || is_w4a8_quantized_) {
-    int8_size = m * K * H + m * K * I + 2 * m * K * sizeof(float);
-  }
-
   workspace_size_ = buffer1_size + buffer2_size + topk_scores_size + topk_indices_size + block_stat_size +
-                    moe_index_size + expert_m_size + lod_size + int8_size;
+                    image_mask_size + moe_index_size + expert_m_size + lod_size;
+
+  // Quantized activations and per-token scales for either W8A8 or W4A8 experts.
+  // Reserve once for max_token_num_; Forward only slices this persistent buffer.
+  if (enable_moe_int8_ || is_w4a8_quantized_) {
+    workspace_size_ = GetMoeQuantWorkspaceLayout(workspace_size_, m, K, H, I, is_w4a8_quantized_).end;
+  }
 
   // Align to 256 bytes
   workspace_size_ = (workspace_size_ + 255) & ~255;
@@ -196,12 +214,29 @@ Status KunlunMoeLayer::Forward(const Tensor* hidden_states, const Tensor* gating
                                const Tensor* w2, const Tensor* eplb_map, Tensor* output, Tensor* workspace,
                                const Tensor* e_score_bias, const Tensor* input_ids, const LayerExecContext& exec_ctx) {
   // Adapt the typed BaseMoeLayer interface to the vector-based ForwardT below.
-  // Kunlun ignores eplb_map / input_ids (no expert-parallel or hash-gating), but it DOES support
-  // the sigmoid-routing e-score-correction bias. ForwardT reads that bias from input_tensors[5]
-  // (with [4] the expert_map placeholder slot), so when a bias is supplied it must be appended
-  // here. Previously the wrapper built only 4 elements, so ForwardT's `input_tensors.size() > 5`
-  // guard never fired and e_score_bias stayed nullptr — silently disabling e-score correction and
-  // corrupting DeepSeek/Kimi grouped-topk routing (garbage output).
+  // Kunlun ignores eplb_map / input_ids for hash gating, but it DOES support the sigmoid-routing
+  // e-score-correction bias and — for the sqrtsoftplus gate — per-token VL (image-span) routing.
+  // ForwardT reads the text bias from input_tensors[5] (with [4] the expert_map placeholder slot),
+  // so when a bias is supplied it must be appended here. Previously the wrapper built only 4
+  // elements, so ForwardT's `input_tensors.size() > 5` guard never fired and e_score_bias stayed
+  // nullptr — silently disabling e-score correction and corrupting DeepSeek/Kimi grouped-topk
+  // routing (garbage output).
+  //
+  // VL routing is forwarded out-of-band (input_ids + exec_ctx) rather than through input_tensors,
+  // because the image mask is derived per token from the token ids, not from a weight tensor.
+  if (exec_ctx.vl_correction_bias != nullptr) {
+    KLLM_CHECK_WITH_INFO(scoring_func_ == "sqrtsoftplus" && use_e_score_correction_bias_,
+                         "KunlunMoeLayer: VL routing requires sqrtsoftplus and text correction bias");
+    KLLM_CHECK_WITH_INFO(input_ids != nullptr && input_ids->dtype == TYPE_INT32 && input_ids->shape.size() == 1 &&
+                             input_ids->shape[0] == gating_output->shape[0],
+                         "KunlunMoeLayer: VL input_ids must be int32 and token-aligned");
+    KLLM_CHECK_WITH_INFO(exec_ctx.image_token_id >= 0 && exec_ctx.image_token_id <= INT32_MAX,
+                         "KunlunMoeLayer: invalid image_token_id");
+    KLLM_CHECK_WITH_INFO(exec_ctx.vl_correction_bias->dtype == TYPE_FP32 &&
+                             exec_ctx.vl_correction_bias->shape.size() == 1 &&
+                             exec_ctx.vl_correction_bias->shape[0] == expert_num_total_,
+                         "KunlunMoeLayer: VL correction bias must be FP32 and match the expert count");
+  }
   std::vector<Tensor> input_tensors = {*hidden_states, *gating_output, *w1, *w2};
   if (use_e_score_correction_bias_ && e_score_bias != nullptr) {
     input_tensors.push_back(eplb_map != nullptr ? *eplb_map : Tensor());  // [4] expert_map (ignored)
@@ -212,13 +247,13 @@ Status KunlunMoeLayer::Forward(const Tensor* hidden_states, const Tensor* gating
   Status status;
   switch (inter_data_type_) {
     case DataType::TYPE_FP16:
-      status = ForwardT<float16>(input_tensors, output_tensors);
+      status = ForwardT<float16>(input_tensors, output_tensors, input_ids, exec_ctx);
       break;
     case DataType::TYPE_BF16:
-      status = ForwardT<bfloat16>(input_tensors, output_tensors);
+      status = ForwardT<bfloat16>(input_tensors, output_tensors, input_ids, exec_ctx);
       break;
     case DataType::TYPE_FP32:
-      status = ForwardT<float>(input_tensors, output_tensors);
+      status = ForwardT<float>(input_tensors, output_tensors, input_ids, exec_ctx);
       break;
     default:
       KLLM_THROW(fmt::format("{}: Unsupported Dtype type: {}.", __PRETTY_FUNCTION__, inter_data_type_));
@@ -229,7 +264,8 @@ Status KunlunMoeLayer::Forward(const Tensor* hidden_states, const Tensor* gating
 }
 
 template <typename T>
-Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
+Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
+                                const Tensor* input_ids, const LayerExecContext& exec_ctx) {
   // Input tensors:
   //   [0] hidden_states [num_tokens, hidden_units]
   //   [1] gating_output [num_tokens, num_experts]
@@ -256,6 +292,8 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
     return Status();
   }
 
+  KLLM_CHECK_WITH_INFO(workspace_buffer_ != nullptr, "KunlunMoeLayer: workspace buffer must be set before Forward");
+
   // Get device pointers
   const T* hidden_states = input_tensors[0].GetPtr<T>();
   const T* gating_output = input_tensors[1].GetPtr<T>();
@@ -278,9 +316,11 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   }
 
   // E-score correction bias (optional)
-  const T* e_score_bias = nullptr;
+  const float* e_score_bias = nullptr;
   if (use_e_score_correction_bias_ && input_tensors.size() > 5) {
-    e_score_bias = input_tensors[5].GetPtr<T>();
+    KLLM_CHECK_WITH_INFO(input_tensors[5].dtype == TYPE_FP32,
+                         "KunlunMoeLayer: correction bias must be FP32 (weight loader casts it at load time)");
+    e_score_bias = input_tensors[5].GetPtr<float>();
   }
 
   xdnn::Context* ctx = static_cast<xdnn::Context*>(
@@ -299,31 +339,23 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   // Expert FC1 output width: gated SwiGLU emits a fused gate|up projection (2*I), non-gated GELU emits
   // a single up-projection (I). Computed once here and reused by both the ep==1 and ep>1 FC1 calls.
   const int64_t fc1_out_dim = is_gated ? 2 * I : I;
-  // xpuctx (xpukernel context) is used by the gated SwiGLU swiglu_limit clamp below (XpuClamp). The
-  // non-gated GELU no longer needs it (its activation is folded into the FC1 epilogue), but the clamp
-  // still runs on the xpukernel context rather than the xdnn context used by the FC/SwiGLU wrappers;
-  // both are process-level singletons bound to the same primary compute stream, so their ops stay
-  // ordered. GetXpuKernelContext is cheap, so fetch it unconditionally for readability.
-  namespace xpukernel = xpytorch::xpu::api;
-  xpukernel::Context* xpuctx = static_cast<xpukernel::Context*>(
-      context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
-
   // Workspace layout (carve out from workspace_buffer_)
   char* ws_base = workspace_buffer_->GetPtr<char>();
   size_t offset = 0;
 
   size_t buffer1_bytes = std::max(m * K * 2 * I, m * K * H) * type_size;
-  size_t buffer2_bytes = std::max(m * K * I, m * K * H) * type_size;
+  size_t buffer2_bytes = is_w4a8_quantized_ ? 0 : std::max(m * K * I, m * K * H) * type_size;
   size_t topk_scores_bytes = m * K * sizeof(float);
   size_t topk_indices_bytes = m * K * sizeof(int);
   size_t block_stat_bytes = ncluster * E_total * sizeof(int32_t);
+  size_t image_mask_bytes = m * sizeof(int32_t);
   size_t moe_index_bytes = m * K * sizeof(int);
   size_t expert_m_bytes = E_total * sizeof(int);
   size_t lod_bytes = (E + 1) * sizeof(int);
 
   T* buffer1 = reinterpret_cast<T*>(ws_base + offset);
   offset += buffer1_bytes;
-  T* buffer2 = reinterpret_cast<T*>(ws_base + offset);
+  T* buffer2 = buffer2_bytes == 0 ? nullptr : reinterpret_cast<T*>(ws_base + offset);
   offset += buffer2_bytes;
   float* topk_scores = reinterpret_cast<float*>(ws_base + offset);
   offset += topk_scores_bytes;
@@ -331,6 +363,10 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   offset += topk_indices_bytes;
   int32_t* block_stat = reinterpret_cast<int32_t*>(ws_base + offset);
   offset += block_stat_bytes;
+  // VL per-token flags (0 = text, 1 = image span). Only written and consumed by the sqrtsoftplus
+  // VL path; carved out unconditionally, like the other regions.
+  int32_t* image_mask = reinterpret_cast<int32_t*>(ws_base + offset);
+  offset += image_mask_bytes;
   int* moe_index = reinterpret_cast<int*>(ws_base + offset);
   offset += moe_index_bytes;
   int* expert_m = reinterpret_cast<int*>(ws_base + offset);
@@ -338,22 +374,23 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   int* lod = reinterpret_cast<int*>(ws_base + offset);
   offset += lod_bytes;
 
-  // Quantized-expert activation scratch — reserved by GetWorkspaceSize for the W8A8 (enable_moe_int8_)
-  // and W4A8 (is_w4a8_quantized_) paths, and dereferenced only by those two branches below. The
-  // pointers are carved out unconditionally, like every other region above; a bf16 (non-quantized)
-  // forward computes them (harmless pointer arithmetic — no reserved bytes, never dereferenced). Both
-  // quantized paths share this identical layout, so they reuse these same four regions.
-  int8_t* sorted_int8 = reinterpret_cast<int8_t*>(ws_base + offset);
-  offset += m * K * H;
-  int8_t* act_int8 = reinterpret_cast<int8_t*>(ws_base + offset);
-  offset += m * K * I;
-  float* act_scale1 = reinterpret_cast<float*>(ws_base + offset);
-  offset += m * K * sizeof(float);
-  float* act_scale2 = reinterpret_cast<float*>(ws_base + offset);
-  offset += m * K * sizeof(float);
+  int8_t* sorted_int8 = nullptr;
+  int8_t* act_int8 = nullptr;
+  float* act_scale1 = nullptr;
+  float* act_scale2 = nullptr;
+  if (enable_moe_int8_ || is_w4a8_quantized_) {
+    const auto quant_ws = GetMoeQuantWorkspaceLayout(offset, m, K, H, I, is_w4a8_quantized_);
+    KLLM_CHECK_WITH_INFO(workspace_buffer_->GetTotalBytes() >= quant_ws.end,
+                         "KunlunMoeLayer: workspace buffer is too small for quantized experts");
+    sorted_int8 = reinterpret_cast<int8_t*>(ws_base + quant_ws.sorted_int8);
+    act_int8 = reinterpret_cast<int8_t*>(ws_base + quant_ws.act_int8);
+    act_scale1 = reinterpret_cast<float*>(ws_base + quant_ws.act_scale1);
+    act_scale2 = reinterpret_cast<float*>(ws_base + quant_ws.act_scale2);
+  }
 
   // Assign buffer roles
-  T* sorted_hidden = buffer2;
+  // Single-card W4A8 quantizes the sorted BF16 rows before FC1 reuses buffer1.
+  T* sorted_hidden = is_w4a8_quantized_ ? buffer1 : buffer2;
   T* fc1_out = buffer1;
   T* act_out = buffer2;
   T* fc2_out = buffer1;
@@ -361,7 +398,44 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   int ret;
 
   // ═══ Step 1: Scoring + TopK routing ═══
-  if (scoring_func_ == "sigmoid") {
+  if (scoring_func_ == "sqrtsoftplus") {
+    // Shape guard before the SDK call: a width mismatch must fail here, not as an out-of-bounds
+    // kernel read that taints the card.
+    KLLM_CHECK_WITH_INFO(
+        input_tensors[1].shape.size() == 2 && static_cast<int64_t>(input_tensors[1].shape[1]) == E_total,
+        fmt::format("KunlunMoeLayer: gate logits are [{}x{}] but the routing width is {}", input_tensors[1].shape[0],
+                    input_tensors[1].shape.size() > 1 ? input_tensors[1].shape[1] : 0, E_total));
+    // DeepSeek-V4: score = sqrt(softplus(logits)) → top-k → renormalize → × routed_scaling_factor.
+    // Falling through to the softmax branches below (what used to happen) replaced this with
+    // softmax routing and cost ~2.3% on every layer's FFN output.
+    // The reference calls `moe_topk_softplus_sqrt`, and the SDK exports the bf16-input form, so
+    // the logits go in as they are: no widening, no scratch buffer, nothing that could disagree
+    // with the tensor the gate GEMM just wrote. The checkpoint has no e_score_correction_bias, so
+    // the correction bias is nullptr (topk path).
+    // `block_stat` is not just an output: `XpuMoeFfnPreSorted` reads it below, so this gate has to
+    // fill it exactly like the sigmoid/softmax branches (which is why passing nullptr here made the
+    // pre-sort kernel walk a garbage histogram and fault the card).
+    //
+    // VL (image-span) routing: when exec_ctx carries a VL bias, image-span rows select experts with
+    // it instead of the text bias. The image mask is computed on device from the token ids first.
+    // The image-mask compare runs on the xpukernel context, fetched here next to its only use.
+    const float* vl_bias = nullptr;
+    const int32_t* vl_mask = nullptr;
+    if (exec_ctx.vl_correction_bias != nullptr) {
+      xpytorch::xpu::api::Context* xpuctx = static_cast<xpytorch::xpu::api::Context*>(
+          context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
+      ret = XpuMoeImageMask(xpuctx, ctx, input_ids->GetPtr<int32_t>(), image_mask,
+                            static_cast<int32_t>(exec_ctx.image_token_id), m);
+      if (ret != 0) {
+        return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: VL image mask failed (ret={})", ret));
+      }
+      vl_bias = exec_ctx.vl_correction_bias->GetPtr<float>();
+      vl_mask = image_mask;
+    }
+    ret = XpuMoeTopkSoftplusSqrt<T, float, int, float>(
+        ctx, gating_output, e_score_bias, topk_scores, topk_indices, block_stat, m, E_total, K, norm_topk_prob_,
+        routed_scaling_factor_, /*block_num=*/ncluster, /*shared_num=*/0, /*vocab_size=*/-1, vl_bias, vl_mask);
+  } else if (scoring_func_ == "sigmoid") {
     if (use_e_score_correction_bias_) {
       // Kimi-K2.6: sigmoid + grouped_topk + norm + scale bake
       // Aligned with xsglang: infer_ops::moe_sigmoid_topk_norm_fusion
@@ -376,6 +450,15 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
           XpuMoeFusedGateKimiK2<T, float, int>(ctx, gating_output, e_score_bias, topk_scores, topk_indices, m, E_total,
                                                K, norm_topk_prob_, routed_scaling_factor_, block_stat, ncluster);
     }
+  } else if (scoring_func_ != "softmax") {
+    KLLM_LOG_WARNING << fmt::format(
+        "KunlunMoeLayer: layer {} has unknown scoring_func '{}'; falling back to softmax routing. "
+        "Only softmax / sigmoid / sqrtsoftplus are implemented on this backend.",
+        layer_idx_, scoring_func_);
+    ret = norm_topk_prob_ ? XpuMoeSoftmaxTopkNorm<T, float, int>(ctx, gating_output, topk_scores, topk_indices,
+                                                                 block_stat, m, E_total, K, ncluster, /*stable=*/true)
+                          : XpuMoeSoftmaxTopk<T, float, int>(ctx, gating_output, topk_scores, topk_indices, block_stat,
+                                                             m, E_total, K, ncluster);
   } else if (norm_topk_prob_) {
     // Softmax + TopK + Normalization (Qwen3-MoE style)
     ret = XpuMoeSoftmaxTopkNorm<T, float, int>(ctx, gating_output, topk_scores, topk_indices, block_stat, m, E_total, K,
@@ -398,8 +481,7 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   // a model whose loader left its experts in fp16/bf16 can never be fed to an int8 GEMM even if the
   // switch is set globally. `!is_w4a8_quantized_` keeps W4A8 (INT4 packed into INT8 storage, which
   // also tags its weights TYPE_INT8) on its own path.
-  const bool int8_experts = enable_moe_int8_ && !is_w4a8_quantized_ &&
-                            input_tensors[2].dtype == DataType::TYPE_INT8 &&
+  const bool int8_experts = enable_moe_int8_ && !is_w4a8_quantized_ && input_tensors[2].dtype == DataType::TYPE_INT8 &&
                             input_tensors[3].dtype == DataType::TYPE_INT8;
   if (int8_experts) {
     // ─── INT8 (W8A8) expert path ───
@@ -447,8 +529,8 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
         return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: INT8 FC2-input quant failed (ret={})", ret));
 
       // Step 5b: Expert FC2 (down projection, output width H). Never folds an activation.
-      ret = XpuMoeFcFusionInt8<T, int>(ctx, act_int8, w2_int8, fc2_out, act_scale2, w2_int8_scale, m, K, m * K, H, I,
-                                       E, moe_index, lod, /*apply_gelu=*/false);
+      ret = XpuMoeFcFusionInt8<T, int>(ctx, act_int8, w2_int8, fc2_out, act_scale2, w2_int8_scale, m, K, m * K, H, I, E,
+                                       moe_index, lod, /*apply_gelu=*/false);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: INT8 FC2 failed (ret={})", ret));
 
       // Step 6: Post-fusion — gpt_moe consumes the float routing scores directly (no cast).
@@ -461,12 +543,6 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
     if constexpr (std::is_same_v<T, float>) {
       return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: W4A8 MoE not supported for fp32 dtype");
     } else {
-      // Quantization scratch comes from the static workspace (reserved by GetWorkspaceSize, same size
-      // and layout as the W8A8 int8 region): sorted_int8 / act_int8 / act_scale1 / act_scale2 carved
-      // above. Using the pre-allocated workspace instead of a per-forward ctx_guard L3/GM bump-alloc
-      // removes the OOM that garbled every mixed prefill+decode batch whose token count approached
-      // max_step_tokens.
-
       if (ep_size_ == 1) {
         // Single card follows klx_fused_moe: sort the bf16 tokens, then quant2d.
         // moe_ep_pre_sorted_quant2d is the multi-card kernel and rejects ep_size == 1.
@@ -481,9 +557,9 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
         }
       } else {
         // Step 2+3a: EP fused pre-sort + INT8 quantization
-        ret = XpuMoeEpPreSortedQuant2d<T, int>(ctx, hidden_states, topk_indices, block_stat, sorted_int8, moe_index,
-                                               expert_m, lod, act_scale1, m, H, E_total, K, ncluster, ep_size_,
-                                               ep_rank_);
+        ret = XpuMoeEpPreSortedQuant2d<T, int>(ctx, hidden_states, topk_indices, block_stat, sorted_int8,
+                                               moe_index, expert_m, lod, act_scale1, m, H, E_total, K, ncluster,
+                                               ep_size_, ep_rank_);
         if (ret != 0) {
           return Status(RET_RUNTIME_FAILED,
                         fmt::format("KunlunMoeLayer: W4A8 EpPreSortedQuant2d failed (ret={})", ret));
@@ -556,16 +632,8 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
       // Step 4: activation. Only reachable for gated SwiGLU: fuse_gelu is exactly the non-gated case, and
       // a non-gated expert's GELU was folded into the FC1 epilogue above.
       if (!fuse_gelu) {
-        if (params_.swiglu_limit > 0.f) {
-          T lim{};
-          T nlim{};
-          if (MakeSwigluLimits<T>(params_.swiglu_limit, &lim, &nlim)) {
-            ret = XpuClamp<T>(xpuctx, fc1_out, fc1_out, m * K * 2 * I, nlim, lim);
-            if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: BF16 swiglu_limit clamp failed");
-          }
-        }
         // Gated SwiGLU: fc1_out [m*K, 2*I] → act_out [m*K, I]
-        ret = XpuSwiglu<T>(ctx, fc1_out, act_out, m * K, I);
+        ret = XpuSwiglu<T>(ctx, fc1_out, act_out, m * K, I, params_.swiglu_limit, /*limit_mode=*/1);
         if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: SwiGLU failed");
       }
 
@@ -607,15 +675,7 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
 
       // Step 4: activation. Only reachable for gated SwiGLU (see the ep==1 path).
       if (!fuse_gelu) {
-        if (params_.swiglu_limit > 0.f) {
-          T lim{};
-          T nlim{};
-          if (MakeSwigluLimits<T>(params_.swiglu_limit, &lim, &nlim)) {
-            ret = XpuClamp<T>(xpuctx, fc1_out, fc1_out, m * K * 2 * I, nlim, lim);
-            if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: BF16 swiglu_limit clamp failed");
-          }
-        }
-        ret = XpuSwiglu<T>(ctx, fc1_out, act_out, m * K, I);
+        ret = XpuSwiglu<T>(ctx, fc1_out, act_out, m * K, I, params_.swiglu_limit, /*limit_mode=*/1);
         if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: SwiGLU failed");
       }
 

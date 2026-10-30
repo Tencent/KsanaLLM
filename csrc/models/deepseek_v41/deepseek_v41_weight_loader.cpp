@@ -50,9 +50,7 @@ bool DeepSeekV41WeightLoader::IsV41OwnedWeight(const std::string& weight_name) c
   static const std::vector<uint32_t> kEmptyCompressRatios;
   const std::vector<uint32_t>& compress_ratios =
       deepseek_v41_config_ != nullptr ? deepseek_v41_config_->dsv4_attn_config.compress_ratios : kEmptyCompressRatios;
-  // KUNLUN consumes the un-fused compressor projections, so every wkv/wgate is claimed and stays standalone;
-  // CUDA keeps the shared V4 wkv_gate fusion.
-  return IsV41OwnedWeightName(weight_name, compress_ratios, /*claim_all_compressor=*/IsKunlunModel());
+  return IsV41OwnedWeightName(weight_name, compress_ratios);
 }
 
 Status DeepSeekV41WeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
@@ -60,18 +58,6 @@ Status DeepSeekV41WeightLoader::FilterWeightNames(std::vector<std::string>& weig
   // out of the C++ text backbone. CUDA also keeps the per-layer gate.bias_vl because it participates
   // in C++ MoE expert selection for image-span tokens there.
   weight_names.erase(std::remove_if(weight_names.begin(), weight_names.end(), IsV41VlmWeightName), weight_names.end());
-
-  // KUNLUN: no operator consumes confidence_head.proj or gate.bias_vl (no image-span expert routing),
-  // so drop them before staging. Substring matching covers both the raw and the mapped name spellings.
-  if (IsKunlunModel()) {
-    weight_names.erase(
-        std::remove_if(weight_names.begin(), weight_names.end(),
-                       [](const std::string& name) {
-                         return name.find("confidence_head.proj") != std::string::npos ||
-                                name.find("bias_vl") != std::string::npos;
-                       }),
-        weight_names.end());
-  }
 
   // The Engram hash table (`engram.embed.*`, ~98 GB per layer) always lives on host: the Engram
   // module mmaps the safetensors files itself (CreateEngram -> LoadEngramLayerWeights) and gathers
@@ -119,16 +105,17 @@ Status DeepSeekV41WeightLoader::ProcessV41OwnedWeights(
     }
 
     // Column-parallel Engram wkv: the projection's output dim (rows of the [N, K] weight) is
-    // always split across the TP ranks. KUNLUN keeps it replicated (see below).
+    // split across the TP ranks.
     const bool is_engram_wkv_scale = weight_name.find(".engram.wkv.weight_scale_inv") != std::string::npos;
     const bool is_engram_wkv_value =
         !is_engram_wkv_scale && weight_name.find(".engram.wkv.weight") != std::string::npos;
-    if (!IsKunlunModel() && (is_engram_wkv_scale || is_engram_wkv_value)) {
+    if (is_engram_wkv_scale || is_engram_wkv_value) {
       KLLM_CHECK_WITH_INFO(deepseek_v41_config_ != nullptr && deepseek_v41_config_->mhc != nullptr,
                            "Engram wkv sharding needs the V4.1 mhc config");
       if (is_engram_wkv_value) {
-        KLLM_CHECK_WITH_INFO(host_weight_tensor.dtype == DataType::TYPE_FP8_E4M3,
-                             "Engram wkv sharding requires fp8 weights, got a different dtype");
+        const DataType expected_dtype = IsKunlunModel() ? DataType::TYPE_INT8 : DataType::TYPE_FP8_E4M3;
+        KLLM_CHECK_WITH_INFO(host_weight_tensor.dtype == expected_dtype,
+                             "Engram wkv sharding requires int8 weights on Kunlun or fp8 weights on CUDA");
       } else if (is_engram_wkv_scale) {
         // PreProcessModelWeights has already converted E8M0 scales to fp32; anything else
         // reaching the sharding path would be reinterpreted by the blockwise-fp8 kernels.
@@ -153,7 +140,7 @@ Status DeepSeekV41WeightLoader::ProcessV41OwnedWeights(
 
     // Everything else claimed here is replicated on every rank: the engram projections (the Engram
     // module all-reduces fetched rows instead of sharding) and the standalone compressor
-    // projections — the ratio<=1 `wkv`, plus every `wkv`/`wgate` under KUNLUN (never fused).
+    // projections (the ratio<=1 `wkv`).
     CopyReplicatedWeightToDevice(weight_name, host_weight_tensor, device_model_weights);
     // The bf16 compressor wkv feeds the plain cublas gemm, do transpose here.
     // The KUNLUN trans_b layout keeps [N, K] untransposed, so the permute is CUDA-only.

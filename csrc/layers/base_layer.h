@@ -41,6 +41,8 @@ struct BaseLayerParameters {
 
 class BaseLayer {
  public:
+  virtual ~BaseLayer() = default;
+
   virtual Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                       std::shared_ptr<Context> context, int rank) {
     context_ = context;

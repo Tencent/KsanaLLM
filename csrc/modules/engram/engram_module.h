@@ -100,8 +100,8 @@ struct EngramStepRequest {
 // Which layers to add:
 //   Only add the engram layers this rank is responsible for. Under pipeline parallelism that
 //   means the layers inside this stage's range -- a table is ~98GB, so loading every layer's
-//   table on every stage would not fit. Under tensor parallelism each rank holds a row shard
-//   of the tables it adds; callers may pass the full tensor and let the module shard it.
+//   table on every stage would not fit. Tensor-parallel ranks read row shards of the tables;
+//   wkv remains column-parallel.
 //
 // Token ordering (read this before wiring it up):
 //   The requests handed to SubmitStep must describe every token of the residual buffer, in

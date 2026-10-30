@@ -146,13 +146,23 @@ endif()
 set(USE_CXX11_ABI, "False")
 
 # prepare ABI version
+# torch's import banner (torch_xmlir prints a library-load warning on stdout) is
+# prepended to the probe output, so comparing the whole string against "True" never
+# matches and the build silently falls back to the old std::string ABI. That produces
+# objects that cannot link against an ABI=1 torch. Take the LAST line, which is the
+# actual value, and fail loudly if it is neither True nor False.
 execute_process(COMMAND python "-c" "import torch;print(torch._C._GLIBCXX_USE_CXX11_ABI,end='');"
   RESULT_VARIABLE _PYTHON_SUCCESS
-  OUTPUT_VARIABLE USE_CXX11_ABI)
-
+  OUTPUT_VARIABLE _CXX11_ABI_RAW)
 if(NOT _PYTHON_SUCCESS EQUAL 0)
   message(FATAL_ERROR "run python -c \"import torch;print(torch._C._GLIBCXX_USE_CXX11_ABI,end='');\" failed.")
 endif()
+string(REGEX MATCH "(True|False)[ \t\r\n]*$" _CXX11_ABI_MATCH "${_CXX11_ABI_RAW}")
+# Check for an empty match: CMake treats a valid "False" match as boolean false.
+if("${_CXX11_ABI_MATCH}" STREQUAL "")
+  message(FATAL_ERROR "Could not parse torch._C._GLIBCXX_USE_CXX11_ABI from probe output:\n${_CXX11_ABI_RAW}")
+endif()
+set(USE_CXX11_ABI "${CMAKE_MATCH_1}")
 
 # set compiler flags
 if("${USE_CXX11_ABI}" STREQUAL "True")
@@ -453,10 +463,16 @@ if(NOT _PYTHON_SUCCESS MATCHES 0)
   message(FATAL_ERROR "Python config Error.")
 endif()
 
+# Same banner caveat as the probe above: parse the trailing True/False, not the whole
+# output, and keep the previously detected value when this second probe is absent.
 execute_process(COMMAND ${PYTHON_PATH} "-c" "from __future__ import print_function; import torch;
 print(torch._C._GLIBCXX_USE_CXX11_ABI,end='');"
   RESULT_VARIABLE _PYTHON_SUCCESS
-  OUTPUT_VARIABLE USE_CXX11_ABI)
+  OUTPUT_VARIABLE _CXX11_ABI_RAW2)
+string(REGEX MATCH "(True|False)[ \t\r\n]*$" _CXX11_ABI_MATCH2 "${_CXX11_ABI_RAW2}")
+if(NOT "${_CXX11_ABI_MATCH2}" STREQUAL "")
+  set(USE_CXX11_ABI "${CMAKE_MATCH_1}")
+endif()
 include_directories(${PY_INCLUDE_DIR})
 # Use SYSTEM to avoid torch's bundled headers (e.g. protobuf) shadowing local deps.
 include_directories(SYSTEM ${TORCH_DIR}/include/torch/csrc/api/include/)

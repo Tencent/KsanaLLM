@@ -166,9 +166,12 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
 
   size_t max_blocks_per_seq = (max_seq_len + block_token_num - 1) / block_token_num;
 #ifdef ENABLE_KUNLUN
-  // Graph 表宽跟模型 context_len，不跟 yaml max_token_len。
-  // 多出来的列保持 0（昆仑 dummy ATB page 0）。见 PrepareATBKVCache。
-  if (base_cfg_->max_position_embeddings > 0) {
+  xpu_graph_mode_ = runtime_config_.enable_cuda_graph && !runtime_config_.enable_prefix_caching;
+  if (xpu_graph_mode_ && std::getenv("DISABLE_XPU_GRAPH") != nullptr) {
+    xpu_graph_mode_ = false;
+  }
+  // Only graph mode needs the model-context fixed table width; eager tables use the runtime limit.
+  if (xpu_graph_mode_ && base_cfg_->max_position_embeddings > 0) {
     const size_t xsglang_table_cols =
         (static_cast<size_t>(base_cfg_->max_position_embeddings) + block_token_num) / block_token_num;
     if (xsglang_table_cols > max_blocks_per_seq) {
@@ -274,12 +277,6 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   compact_mixed_decode_block_table_ = true;
   enable_inpage_addone_ = true;
   enable_h2d_atb_event_ = true;
-  // Set before CreatePagedBuilder. Keep this block off the builder_config_ lines
-  // so git merge with master (same designated-init) stays clean.
-  xpu_graph_mode_ = runtime_config_.enable_cuda_graph && !runtime_config_.enable_prefix_caching;
-  if (xpu_graph_mode_ && std::getenv("DISABLE_XPU_GRAPH") != nullptr) {
-    xpu_graph_mode_ = false;
-  }
   if (xpu_graph_mode_) {
     graph_fixed_max_blocks_per_query_ = max_blocks_per_seq;
     graph_rotary_pos_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {static_cast<uint64_t>(max_batch_size)});

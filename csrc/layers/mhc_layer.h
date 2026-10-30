@@ -4,10 +4,6 @@
 #pragma once
 
 #include "layers/base_layer.h"
-#ifdef ENABLE_ACL
-#  include "3rdparty/LLM_kernels/csrc/utils/ascend/atb_executor.h"
-#  include "3rdparty/LLM_kernels/csrc/utils/ascend/common.h"
-#endif
 
 namespace ksana_llm {
 
@@ -42,10 +38,17 @@ class MhcLayer : public BaseLayer {
   Status ForwardApplyShift(const Tensor* residual, const Tensor* prev_pre, Tensor* out,
                            const LayerExecContext& exec_ctx = {});
 
-  // The num_splits used by mhc_pre kernel
+#ifdef ENABLE_CUDA
+  // The split-K partition count used by the CUDA mHC pre GEMM.
   size_t GetMhcPreNumSplits(int token_num, int hc_hidden_dim);
+#endif
 
+#ifdef ENABLE_KUNLUN
+  // Kunlun GEMM has no split-K partials; module buffers need only one slice.
+  static constexpr size_t kMaxNumSplits = 1;
+#else
   static constexpr size_t kMaxNumSplits = 64;
+#endif
 
  private:
   template <typename T>
@@ -58,7 +61,7 @@ class MhcLayer : public BaseLayer {
   Status InitialForwardT(const Tensor& hidden, Tensor& output);
   template <typename T>
   Status FinalForwardT(const Tensor& hidden, const Tensor& fn_w, const Tensor& scale_w, const Tensor& base_w,
-                       Tensor& out, Tensor& mix_h, Tensor& norm_buf);
+                       Tensor& out, Tensor& mix_h, Tensor& norm_buf, const LayerExecContext& exec_ctx = {});
   template <typename T>
   Status PreShiftForwardT(const Tensor& hidden, const Tensor& fn_w, const Tensor& scale_w, const Tensor& base_w,
                           Tensor& h_pre, Tensor& h_post, Tensor& h_res, Tensor& mix_h, Tensor& norm_buf);

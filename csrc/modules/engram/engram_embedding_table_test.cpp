@@ -4,6 +4,7 @@
 
 #include "modules/engram/engram_embedding_table.h"
 
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -20,10 +21,10 @@
 #ifdef ENABLE_CUDA
 #  include "device/nvidia/nccl_utils.h"
 #endif
-#include "utils/singleton.h"
 #include "tests/test.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 namespace {
@@ -74,6 +75,77 @@ bool ReadSyntheticTable(const std::string& path, SyntheticTable& out) {
   out.weight.assign(blob.begin() + 24, blob.begin() + 24 + weight_bytes);
   out.scale.assign(blob.begin() + 24 + weight_bytes, blob.end());
   return true;
+}
+
+TEST(EngramHostTableTest, ShardsReconstructFp8AndFp16Rows) {
+  constexpr size_t rows = 17;
+  constexpr size_t width = 8;
+  const std::vector<int64_t> ids{0, 4, 5, 9, 10, 14, 16, -1, 17};
+  for (DataType dtype : {TYPE_FP8_E4M3, TYPE_FP16}) {
+    const size_t row_bytes = width * GetTypeSize(dtype);
+    std::vector<uint8_t> weights(rows * row_bytes);
+    std::vector<uint8_t> scales(rows);
+    for (size_t i = 0; i < weights.size(); ++i) weights[i] = static_cast<uint8_t>(i % 251 + 1);
+    for (size_t i = 0; i < scales.size(); ++i) scales[i] = static_cast<uint8_t>(i + 1);
+    Tensor weight(MemoryLocation::LOCATION_HOST, dtype, {rows, width}, weights.data());
+    Tensor scale(MemoryLocation::LOCATION_HOST, TYPE_FP8_E8M0, {rows, 1}, scales.data());
+    std::vector<uint8_t> expected(ids.size() * row_bytes, 0);
+    std::vector<uint8_t> expected_scale(ids.size(), 0);
+    for (size_t i = 0; i < ids.size(); ++i) {
+      if (ids[i] >= 0 && ids[i] < static_cast<int64_t>(rows)) {
+        std::memcpy(expected.data() + i * row_bytes, weights.data() + ids[i] * row_bytes, row_bytes);
+        expected_scale[i] = scales[ids[i]];
+      }
+    }
+    std::vector<uint8_t> reconstructed(expected.size(), 0);
+    std::vector<uint8_t> reconstructed_scale(expected_scale.size(), 0);
+    for (int rank = 0; rank < 4; ++rank) {
+      EngramTableConfig config;
+      config.rank = rank;
+      config.tensor_parallel_size = 4;
+      config.block_size = width;
+      EngramEmbeddingTable table;
+      ASSERT_TRUE(table.Init(weight, scale, config, nullptr).OK());
+      std::vector<int32_t> local;
+      table.BuildLocalIndices(ids.data(), ids.size(), local);
+      std::vector<uint8_t> gathered(expected.size());
+      ASSERT_TRUE(table.GatherWeight(local.data(), local.size(), gathered.data()).OK());
+      for (size_t i = 0; i < gathered.size(); ++i) reconstructed[i] |= gathered[i];
+      if (dtype == TYPE_FP8_E4M3) {
+        std::vector<uint8_t> gathered_scale(ids.size());
+        ASSERT_TRUE(table.GatherScale(local.data(), local.size(), gathered_scale.data()).OK());
+        for (size_t i = 0; i < gathered_scale.size(); ++i) reconstructed_scale[i] |= gathered_scale[i];
+      }
+    }
+    EXPECT_EQ(reconstructed, expected);
+    if (dtype == TYPE_FP8_E4M3) EXPECT_EQ(reconstructed_scale, expected_scale);
+  }
+}
+
+TEST(EngramHostTableTest, PopulateFaultsInUnalignedWeightAndScalePages) {
+  const int64_t page_size = sysconf(_SC_PAGESIZE);
+  ASSERT_GT(page_size, 0);
+  const size_t page = static_cast<size_t>(page_size);
+  const size_t bytes = page * 6;
+  void* mapping = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(mapping, MAP_FAILED);
+  {
+    auto* base = static_cast<uint8_t*>(mapping);
+    Tensor weight(MemoryLocation::LOCATION_HOST, TYPE_FP8_E4M3, {page, 2}, base + 13);
+    Tensor scale(MemoryLocation::LOCATION_HOST, TYPE_FP8_E8M0, {page, 1}, base + 3 * page + 7);
+    EngramTableConfig config;
+    config.block_size = 2;
+    EngramEmbeddingTable table;
+    ASSERT_TRUE(table.Init(weight, scale, config, nullptr).OK());
+    std::vector<unsigned char> resident(6);
+    ASSERT_EQ(mincore(mapping, bytes, resident.data()), 0);
+    for (size_t i = 0; i < 5; ++i) EXPECT_NE(resident[i] & 1, 0) << "page " << i;
+    std::vector<int32_t> local{0, static_cast<int32_t>(page - 1)};
+    std::vector<uint8_t> gathered(4, 0xff);
+    ASSERT_TRUE(table.GatherWeight(local.data(), local.size(), gathered.data()).OK());
+    EXPECT_EQ(gathered, std::vector<uint8_t>(4, 0));
+  }
+  EXPECT_EQ(munmap(mapping, bytes), 0);
 }
 
 class EngramEmbeddingTableTest : public ::testing::Test {
@@ -146,7 +218,9 @@ TEST_F(EngramEmbeddingTableTest, LocalIndicesMapOutOfShardToSentinel) {
   EngramEmbeddingTable table;
   ASSERT_TRUE(table.Init(weight_tensor_, scale_tensor_, MakeConfig(1, tp, false), nullptr).OK());
 
-  const std::vector<int64_t> hash_ids = {0, 1, static_cast<int64_t>(table.row_offset() - 1),
+  const std::vector<int64_t> hash_ids = {0,
+                                         1,
+                                         static_cast<int64_t>(table.row_offset() - 1),
                                          static_cast<int64_t>(table.row_offset()),
                                          static_cast<int64_t>(table.row_offset() + table.rows_local() - 1),
                                          static_cast<int64_t>(table.row_offset() + table.rows_local()),

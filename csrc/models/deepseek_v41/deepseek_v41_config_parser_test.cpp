@@ -318,7 +318,11 @@ TEST_F(DeepSeekV41ConfigParserTest, ParsesSourceLayerConfig) {
 
   EXPECT_EQ(attn.candidate_topk_blocks, 2048u);
   EXPECT_EQ(attn.candidate_block_size, 8u);
+#ifdef ENABLE_KUNLUN
+  EXPECT_FALSE(attn.IsHierarchicalIndexerEnabled());
+#else
   EXPECT_TRUE(attn.IsHierarchicalIndexerEnabled());
+#endif
 
   // The dsv41_attn pointer is bound so the CSA2 paths activate for this config.
   EXPECT_EQ(cfg->dsv41_attn, &cfg->dsv41_attn_config);
@@ -328,6 +332,7 @@ TEST_F(DeepSeekV41ConfigParserTest, ParsesSourceLayerConfig) {
   EXPECT_EQ(cfg->dsv4_attn_config.compress_ratios[21], 1u);
 }
 
+#ifndef ENABLE_KUNLUN
 // The candidate source layer feeds both the KV and the indexer scores for the layers above it,
 // so it must appear in both source-layer lists; a config that omits it from either must fail.
 TEST_F(DeepSeekV41ConfigParserTest, CandidateLayerMustBeKvAndIndexSource) {
@@ -366,12 +371,14 @@ TEST_F(DeepSeekV41ConfigParserTest, CandidateGeometryPinnedWhenEnabled) {
   config["text_config"]["candidate_block_size"] = 16;
   EXPECT_THROW(ParseConfig(config), std::runtime_error);
 }
+#endif
 
-// All candidate validations are scoped to the hierarchical indexer being enabled: an id of -1
-// disables them entirely.
+// Candidate validations are skipped when disabled, including a configured source on Kunlun.
 TEST_F(DeepSeekV41ConfigParserTest, CandidateValidationsSkippedWhenDisabled) {
   nlohmann::json config = CreateVlConfig();
+#ifndef ENABLE_KUNLUN
   config["text_config"]["candidate_source_layer_id"] = -1;
+#endif
   config["text_config"]["candidate_topk_blocks"] = 0;
   config["text_config"]["candidate_block_size"] = 0;
   auto cfg = ParseConfig(config);

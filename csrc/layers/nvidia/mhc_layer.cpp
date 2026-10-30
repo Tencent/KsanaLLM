@@ -104,7 +104,7 @@ Status MhcLayer::InitialForwardT(const Tensor& hidden, Tensor& output) {
 // FinalForwardT: Down-project input before lmhead
 template <typename T>
 Status MhcLayer::FinalForwardT(const Tensor& hidden, const Tensor& fn_w, const Tensor& scale_w, const Tensor& base_w,
-                               Tensor& out, Tensor& mix_h, Tensor& norm_buf) {
+                               Tensor& out, Tensor& mix_h, Tensor& norm_buf, const LayerExecContext&) {
   KLLM_CHECK(hidden.shape.size() == 2);
 
   const size_t token_num = hidden.shape[0];

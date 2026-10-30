@@ -83,8 +83,32 @@ Status LayernormLayer::ForwardWeightT(const Tensor& input, const Tensor& weight,
 template <typename T>
 Status LayernormLayer::ForwardParallelT(const Tensor& in1, const Tensor& w1, const Tensor& in2, const Tensor& w2,
                                         Tensor& out1, Tensor& out2, int stride1, int stride2) {
-  // Parallel two-path norm is not implemented on the Kunlun XPU backend.
-  return Status(RET_RUNTIME_FAILED, "Parallel RMSNorm not supported in LayernormLayer on Kunlun.");
+  // Two RMSNorms over the two halves of one fused projection - each input row starts inside
+  // a wider row (`stride` elements) while both outputs are written contiguously.
+  if (norm_type_ != NormType::RMSNORM) {
+    return Status(RET_RUNTIME_FAILED, "Parallel LayerNorm is not supported in LayernormLayer on Kunlun.");
+  }
+  void* stream = context_->device->GetPrimaryComputeStream().Get();
+  xdnn::Context* xctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(stream));
+
+  const int64_t m = static_cast<int64_t>(in1.shape[0]);
+  const int64_t n1 = static_cast<int64_t>(in1.shape[1]);
+  const int64_t n2 = static_cast<int64_t>(in2.shape[1]);
+  const int64_t in_stride1 = stride1 > 0 ? stride1 : n1;
+  const int64_t in_stride2 = stride2 > 0 ? stride2 : n2;
+
+  int ret =
+      XpuFusedQKvRmsNorm<T, T>(xctx, in1.GetPtr<T>(), in_stride1, out1.GetPtr<T>(), n1, in2.GetPtr<T>(), in_stride2,
+                               out2.GetPtr<T>(), n2, m, n1, n2, rms_norm_eps_, w1.GetPtr<T>(), w2.GetPtr<T>());
+  if (ret != 0) {
+    return Status(RET_RUNTIME_FAILED, "XpuFusedQKvRmsNorm failed in LayernormLayer.");
+  }
+
+  out1.shape = in1.shape;
+  out1.dtype = in1.dtype;
+  out2.shape = in2.shape;
+  out2.dtype = in2.dtype;
+  return Status();
 }
 
 Status LayernormLayer::Forward(const Tensor* input, Tensor* output, const LayerExecContext& exec_ctx) {

@@ -28,7 +28,8 @@ Kunlun 平台环境变量分两层注入：
 |----------|--------|--------|------|
 | `XMLIR_ENABLE_FAST_FC` | `true` | XMLIR 编译器 | 启用 FC（全连接）融合优化 |
 | `XPUAPI_SDNN_BF16_ROUND_MODE` | `3` | XPUAPI 库 | BF16 舍入模式（0=ROUND_NEAREST_CARRY, 3=ROUND_TOWARD_ZERO） |
-| `BKCL_TREE_THRESHOLD` | `1048576` | BKCL 通信库 | 树形算法阈值，小于阈值使用环形算法 |
+| `BKCL_INFERENCE` | `1` | BKCL 通信库 | 所有 Kunlun 模型默认启用推理通信模式 |
+| `BKCL_TREE_THRESHOLD` | `1048576`（仅 V3/Kimi） | BKCL 通信库 | 树形算法阈值（字节）；满足拓扑条件且消息大小不超过阈值时使用 TREE |
 | `XINFER_QUANT_SDNN` | `1` | XInfer 量化算子库 | 使用 sdnn 为硬件单元，代替 cluster |
 | `XINFER_SIGMOID_GROUP_TOPK_UNSTABLE` | `1` | XInfer sigmoid 算子 | MoE topk 分数相同时选取顺序无需保证顺序不变 |
 | `XPU_FLASH_ATTENTION_DECODER_USE_BALANCE` | `1` | xflash-attention 库 | decode 使用负载均衡分区，按照分区大小切分kv序列 |

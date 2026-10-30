@@ -76,7 +76,9 @@ def test_resize_respects_token_budget(width, height):
 def test_vision_encoder_shapes():
     config = vision_config()
     model = modeling.DeepSeekV41VisionEncoder(config, text_hidden_size=32)
-    patches = torch.randn(6, 3, 14, 14)
+    # Model weights are bf16 (matching the checkpoint); production code casts
+    # patches to the plugin precision in _local_encode, so the test must too.
+    patches = torch.randn(6, 3, 14, 14).to(torch.bfloat16)
     output = model(patches, 2, 3)
     assert output.shape == (1, 32)
 
@@ -86,6 +88,66 @@ def test_vision_encoder_rejects_wrong_grid():
     model = modeling.DeepSeekV41VisionEncoder(config, text_hidden_size=32)
     with pytest.raises(ValueError, match="Patch count"):
         model(torch.randn(5, 3, 14, 14), 2, 3)
+
+
+def _unfold_available():
+    """Probe F.unfold on the backend this test runs on (CPU by default).
+
+    Note this says nothing about the XPU backend: on a Kunlun box the CPU
+    unfold exists, so the reference comparison still runs there — which is
+    desirable, since it validates the reshape+permute gather against the
+    im2col ground truth on the target machine. Production never calls
+    F.unfold on Kunlun (platform detection picks the gather path).
+    """
+    try:
+        torch.nn.functional.unfold(torch.zeros(1, 1, 4, 4), 2, stride=2)
+        return True
+    except (RuntimeError, NotImplementedError):
+        return False
+
+
+@pytest.mark.skipif(
+    not _unfold_available(), reason="F.unfold (im2col) not implemented on this backend"
+)
+@pytest.mark.parametrize("n_h,n_w", [(3, 3), (2, 3), (4, 6), (7, 5)])
+def test_aligner_matches_unfold_reference(monkeypatch, n_h, n_w):
+    """The reshape+permute block gather must stay numerically identical to the
+    F.unfold (im2col) reference path — F.unfold is absent on KLX/XPU, so the
+    Kunlun production path cannot use it, but any backend that has F.unfold
+    (e.g. CUDA) can serve as the ground truth."""
+    import torch.nn.functional as F
+
+    # Force the production gather path so the test does not degenerate into
+    # comparing F.unfold with itself on backends where it is the default.
+    monkeypatch.setattr(modeling, "_unfold_enabled", lambda: False)
+
+    config = vision_config()
+    text_dim = 32
+    torch.manual_seed(0)
+    model = modeling.Aligner(config.hidden_size, text_dim, config.downsample_ratio).float()
+
+    x = torch.randn(n_h * n_w, config.hidden_size)
+    ratio = model.downsample_ratio
+    reference = x.view(n_h, n_w, -1).permute(2, 0, 1)
+    reference = F.pad(reference, (0, -n_w % ratio, 0, -n_h % ratio))
+    reference = F.unfold(reference.unsqueeze(0), ratio, stride=ratio)
+    reference = reference.squeeze(0).transpose(0, 1)
+
+    with torch.no_grad():
+        actual = model(x, n_h, n_w)
+        expected = model.w2(F.gelu(model.w1(reference)))
+
+    assert actual.shape == expected.shape
+    assert torch.allclose(actual, expected, atol=1e-6)
+
+
+def test_unfold_switch_kunlun_detection(monkeypatch):
+    monkeypatch.setenv("XPU_VISIBLE_DEVICES", "0")
+    modeling._unfold_enabled.cache_clear()
+    try:
+        assert modeling._unfold_enabled() is False
+    finally:
+        modeling._unfold_enabled.cache_clear()
 
 
 def test_openai_protocol_accepts_numeric_reasoning_effort():

@@ -375,6 +375,7 @@ Status Dsv41Mqa::RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta
   Tensor topk_indices_view;
 
   Dsv4AttentionInputs inputs;
+  inputs.noncausal = mqa_input_info.noncausal;
   inputs.rotary_embedding_pos = &model_input_info.rotary_embedding_pos;
   inputs.q = &current_q;
   inputs.kv = &current_kv;
@@ -384,6 +385,17 @@ Status Dsv41Mqa::RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta
   inputs.attn_sink = &attn_sink_weight_;
   inputs.raw_out_loc = &mqa_input_info.raw_out_loc_tensor;
   inputs.swa_indices = &mqa_input_info.swa_block_indices_tensor;
+  // The batch's request geometry, for a backend that builds its own window index rows instead of
+  // consuming `swa_indices` (the Kunlun SWA layer). Both vectors belong to this meta, i.e. to the
+  // very token range `current_q` / `current_kv` cover.
+  inputs.host_q_lods = mqa_input_info.host_q_lods.empty() ? nullptr : &mqa_input_info.host_q_lods;
+  inputs.host_prefix_lods = mqa_input_info.host_prefix_lods.empty() ? nullptr : &mqa_input_info.host_prefix_lods;
+  inputs.host_raw_out_loc =
+      mqa_input_info.raw_out_loc_host.empty() ? nullptr : &mqa_input_info.raw_out_loc_host;
+  inputs.host_prefix_tail_rows = mqa_input_info.host_prefix_tail_rows.empty()
+                                     ? nullptr
+                                     : &mqa_input_info.host_prefix_tail_rows;
+  inputs.prefix_tail_stride = static_cast<int>(MqaV41SharedAttentionMeta::kSwaSize);
   if (compress_ratio_ > 0) {
     inputs.layer_extra_kv_cache = &layer_kv_cache_ptr;
     topk_indices_view = topk_indices_tensor.GetView({token_count, topk_indices_tensor.shape[1]},
@@ -391,7 +403,9 @@ Status Dsv41Mqa::RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta
     inputs.extra_indices = &topk_indices_view;
   }
   STATUS_CHECK_RETURN(attention_layer->Forward(inputs, &current_output));
-  tile_sched_meta.shape[2] = 1;  // Mark tile_scheduler_metadata as initialized
+  if (tile_sched_meta.shape.size() > 2) {
+    tile_sched_meta.shape[2] = 1;  // Mark tile_scheduler_metadata as initialized
+  }
 
   return Status();
 }

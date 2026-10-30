@@ -53,11 +53,6 @@ Status BkclAllGatherLayer::Forward(const std::vector<Tensor>& input_tensors, std
                                  ? context_->device->GetPrimaryComputeStream()
                                  : context_->device->GetCommStream();
 
-    // Synchronize to ensure bkcl_all_gather has fully completed before permute reads the data.
-    // BKCL may use internal streams for data transfer; the user-facing stream only guarantees
-    // the operation has been enqueued, not that the data is ready in the output buffer.
-    StreamSynchronize(rearrange_stream);
-
     // Set up temp tensor with 3D shape for permute
     Tensor temp_3d = input_tensors[1];
     temp_3d.shape = {tp_size, h, w_per};

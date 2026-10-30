@@ -23,6 +23,8 @@ Status CopyLayer::ForwardT(const Tensor& src, Tensor& dst) {
     KLLM_LOG_ERROR << "CopyLayer: XpuCopy failed, ret=" << ret;
     return Status(RET_RUNTIME_FAILED, "XpuCopy failed in CopyLayer.");
   }
+  dst.shape = src.shape;
+  dst.dtype = src.dtype;
   return Status();
 }
 

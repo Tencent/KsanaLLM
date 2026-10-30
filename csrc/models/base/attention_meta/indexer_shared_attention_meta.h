@@ -21,11 +21,14 @@ struct IndexerSharedAttentionMeta {
   Tensor cu_seq_len_blocks_tensor;          // DEVICE, INT32, [max_token_num]
   Tensor batch_indices_tensor;              // DEVICE, INT32, [max_token_num]
   Tensor compressed_seq_len_offset_tensor;  // DEVICE, UINT64, [max_batch_size + 1]
+#ifdef ENABLE_KUNLUN
+  Tensor chunk_meta_tensor;  // DEVICE, INT32, packed prefill chunk LODs and request ids
+#endif
 
   // ── Host staging (cross-batch persistent) ─────────────────────────────────
-  Tensor chunk_token_starts_host;            // HOST, INT32, [max_batch_size + 1]
-  Tensor chunk_kv_token_ranges_host;         // HOST, INT32, [max_batch_size * 2]
-  Tensor chunk_max_compressed_kv_lens_host;  // HOST, INT32, [max_batch_size], per-chunk max(seq_len/compress_ratio)
+  Tensor chunk_token_starts_host;            // HOST, INT32, [max_chunks + 1]
+  Tensor chunk_kv_token_ranges_host;         // HOST, INT32, [max_chunks * 2]
+  Tensor chunk_max_compressed_kv_lens_host;  // HOST, INT32, [max_chunks], per-chunk max(seq_len/compress_ratio)
 
   // ── Configuration (set by Init, read-only during Prepare*) ────────────────
   int compress_ratio = 1;

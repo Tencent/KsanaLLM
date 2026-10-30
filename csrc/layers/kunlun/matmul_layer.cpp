@@ -22,7 +22,6 @@ namespace {
 
 bool UseFastBfp16Fc() { return IsEnvEnabled("USE_FAST_BFP16_FC") || IsEnvEnabled("KSANA_USE_FAST_BFP16_FC"); }
 
-
 }  // namespace
 
 Status MatMulLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -79,31 +78,45 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
 
   const T* x = input.GetPtr<T>();
   const T* w = weight.GetPtr<T>();
-  // Indexer weights_proj marks the output fp32. GEMM stays bf16, then cast, same as xsglang KLX `.float()`.
+
+  // Unconverted weights can produce FP32 directly. Rewritten XB weights must
+  // keep using the fast BF16 GEMM and cast its result back to FP32 below.
+  if (output.dtype == TYPE_FP32 && !weight_converted_) {
+    int ret = XpuFcFusion<T, T, float>(xctx, x, w, output.GetPtr<float>(), m, n, k,
+                                       /*x_trans=*/false, /*w_trans=*/true,
+                                       /*x_maxptr=*/nullptr, /*w_maxptr=*/nullptr, /*y_maxptr=*/nullptr);
+    if (ret != 0) {
+      return Status(RET_RUNTIME_FAILED, fmt::format("XpuFcFusion FP32 output failed ret={}", ret));
+    }
+    output.shape = {static_cast<size_t>(m), static_cast<size_t>(n)};
+    return Status();
+  }
+
   const bool fp32_out = std::is_same_v<T, bfloat16> && output.dtype == TYPE_FP32;
   T* y = output.GetPtr<T>();
   if (fp32_out) {
     const size_t count = static_cast<size_t>(m) * static_cast<size_t>(n);
     if (fp32_out_bf16_.GetElementNumber() < count) {
-      fp32_out_bf16_.ReallocateMemory(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {count});
+      // A previous asynchronous GEMM/cast may still use the old scratch buffer.
+      if (fp32_out_bf16_.GetElementNumber() > 0) {
+        StreamSynchronize(context_->device->GetPrimaryComputeStream());
+      }
+      fp32_out_bf16_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {count});
     }
     y = fp32_out_bf16_.GetPtr<T>();
   }
   auto finish = [&]() -> Status {
     output.shape = {static_cast<size_t>(m), static_cast<size_t>(n)};
-    if (!fp32_out) {
+    if (fp32_out) {
+      auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(
+          context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
+      const int ret = XpuCast<T, float>(xpuctx, y, output.GetPtr<float>(), m * n);
+      if (ret != 0) {
+        return Status(RET_RUNTIME_FAILED, fmt::format("XpuCast bf16->fp32 failed ret={}", ret));
+      }
+    } else {
       output.dtype = input.dtype;
-      return Status();
     }
-    namespace xpukernel = xpytorch::xpu::api;
-    auto* xpuctx = static_cast<xpukernel::Context*>(
-        context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
-    const int cret =
-        XpuCast<bfloat16, float>(xpuctx, reinterpret_cast<const bfloat16*>(y), output.GetPtr<float>(), m * n);
-    if (cret != 0) {
-      return Status(RET_RUNTIME_FAILED, fmt::format("XpuCast bf16->fp32 failed ret={}", cret));
-    }
-    output.dtype = TYPE_FP32;
     return Status();
   };
 

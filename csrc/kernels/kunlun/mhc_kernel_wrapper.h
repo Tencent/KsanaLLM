@@ -18,7 +18,8 @@ namespace ksana_llm {
 // Down-projection GEMM + row mean-square for the mHC mixes.
 //   gemm_out[t, j] = sum_k residual[t, k] * fn[j, k]              (fp32, [num_tokens, mix_hc])
 //   mean_sq[t]     = mean_k(residual[t, k]^2)                     (fp32, [num_tokens])
-// residual is [num_tokens, hidden_size * hc_mult] in bf16/fp16/fp32; it is up-cast to fp32 internally.
+// residual is [num_tokens, hidden_size * hc_mult] in bf16/fp16. All projections fuse GEMM and
+// mean-square with FP32 accumulation. FP32 activations are unsupported and throw.
 template <typename T>
 int XpuMhcMixesGemm(xdnn::Context* ctx, const T* residual, const float* fn, float* gemm_out, float* mean_sq,
                     int64_t num_tokens, int64_t hidden_flat, int64_t mix_hc);
@@ -37,11 +38,12 @@ int XpuMhcPreShift(xdnn::Context* ctx, const T* residual, const float* fn, const
                    int64_t hidden_flat, int64_t hc_mult, int64_t sinkhorn_iters, float rms_eps, float sinkhorn_eps);
 
 // Non-shifted pre: GEMM + mixes epilogue, then the collapse with the sublayer RMSNorm fused in.
-// h_pre stays internal (scratch). Outputs h_post, h_res and the collapsed layer input.
+// h_pre is caller-provided FP32 scratch [num_tokens, hc_mult].
+// Outputs h_post, h_res and the collapsed layer input.
 template <typename T>
 int XpuMhcPreWithNorm(xdnn::Context* ctx, const T* residual, const float* fn, const float* hc_scale,
-                      const float* hc_base, const T* norm_weight, float* gemm_out, float* mean_sq, float* h_post,
-                      float* h_res, T* out, int64_t num_tokens, int64_t hidden_flat, int64_t hc_mult,
+                      const float* hc_base, const T* norm_weight, float* gemm_out, float* mean_sq, float* h_pre,
+                      float* h_post, float* h_res, T* out, int64_t num_tokens, int64_t hidden_flat, int64_t hc_mult,
                       int64_t sinkhorn_iters, float rms_eps, float sinkhorn_eps);
 
 // Pre-collapse: y[t, h] = sum_i pre[t, i] * residual[t, i, h], with optional fused RMSNorm (scale != nullptr).
@@ -49,13 +51,14 @@ template <typename T>
 int XpuMhcPreWeightedSum(xdnn::Context* ctx, const T* residual, const float* pre_mix, T* out, int64_t num_tokens,
                          int64_t hidden_size, int64_t hc_mult, const T* scale = nullptr, float eps = 1e-6f);
 
+// Mean-collapse via SDK mean_dim over the HC axis of [num_tokens, hc_mult, hidden_size].
+// out is contiguous [num_tokens, hidden_size].
+// residual and out must not overlap.
+template <typename T>
+int XpuMhcMeanReduce(xpytorch::xpu::api::Context* ctx, const T* residual, T* out, int64_t num_tokens,
+                     int64_t hidden_size, int64_t hc_mult);
+
 // Post-combine: out[t, i, :] = post[t, i] * x[t, :] + sum_j comb[t, j, i] * residual[t, j, :].
-//
-// Aliasing contract: `out` may alias `residual` (MhcLayer::PostForwardT does exactly that -- it passes
-// residual=output, out=output -- and the wrapper copies the residual to a private buffer first because
-// infer_ops::mhc_post_fusion does not document its own alias semantics). Looking at the formula, `x` is read
-// only as x[t, :] and could alias safely too, but that is not what the call sites rely on, so it is not
-// promised here. `out` must not alias `post_mix` or `comb_mix`.
 template <typename T, typename TM>
 int XpuMhcPostFusion(xdnn::Context* ctx, const T* x, const T* residual, const TM* post_mix, const TM* comb_mix, T* out,
                      int64_t num_tokens, int64_t hidden_size, int64_t hc_mult);
@@ -79,8 +82,9 @@ int XpuMhcPreShift<float>(xdnn::Context* ctx, const float* residual, const float
 template <>
 int XpuMhcPreWithNorm<float>(xdnn::Context* ctx, const float* residual, const float* fn, const float* hc_scale,
                              const float* hc_base, const float* norm_weight, float* gemm_out, float* mean_sq,
-                             float* h_post, float* h_res, float* out, int64_t num_tokens, int64_t hidden_flat,
-                             int64_t hc_mult, int64_t sinkhorn_iters, float rms_eps, float sinkhorn_eps);
+                             float* h_pre, float* h_post, float* h_res, float* out, int64_t num_tokens,
+                             int64_t hidden_flat, int64_t hc_mult, int64_t sinkhorn_iters, float rms_eps,
+                             float sinkhorn_eps);
 
 template <>
 int XpuMhcPreWeightedSum<float>(xdnn::Context* ctx, const float* residual, const float* pre_mix, float* out,
@@ -94,7 +98,7 @@ int XpuMhcPostFusion<float, float>(xdnn::Context* ctx, const float* x, const flo
 
 template <>
 int XpuMhcHeadBigFuse<float>(xdnn::Context* ctx, const float* residual, const float* gemm_out, const float* hc_scale,
-                             const float* hc_base, float* out, int64_t num_tokens, int64_t hidden_size,
-                             int64_t hc_mult, float rms_eps, float hc_eps);
+                             const float* hc_base, float* out, int64_t num_tokens, int64_t hidden_size, int64_t hc_mult,
+                             float rms_eps, float hc_eps);
 
 }  // namespace ksana_llm

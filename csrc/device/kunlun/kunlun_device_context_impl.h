@@ -24,6 +24,9 @@ struct KunlunDeviceContextExtension {
   // 所以这里用void*代替XPUStream和xdnn::Context*。
   void* GetXdnnContext(void* stream);
 
+  // Dedicated xdnn context with L3 workspace for the existing compute stream pair.
+  void* GetMultiStreamContext();
+
   // Persistent xpukernel::Context for xpytorch/xpukernel API calls (argmax, scatter,
   // gather, sort, etc.). Like xdnn_ctx_, this is a process-level singleton obtained
   // from xmlir_rt, cached here for unified context management.
@@ -49,6 +52,7 @@ struct KunlunDeviceContextExtension {
  private:
   DeviceContextT<T>* base_ptr_ = nullptr;
   void* xdnn_ctx_ = nullptr;
+  void* multi_stream_ctx_ = nullptr;
   void* xpukernel_ctx_ = nullptr;  // cached xpytorch::xpu::api::Context*
 
   std::vector<int32_t> rank_ids_;

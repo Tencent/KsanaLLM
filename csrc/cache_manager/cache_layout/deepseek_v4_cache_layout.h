@@ -15,16 +15,24 @@
 
 namespace ksana_llm {
 
-// Compute the uncompressed indexer key/value block sizes for a single layer.
-// Caller guards compress_ratio == 4 before invoking this function.
-// Indexer layout per token:
+// Compute the indexer key/value sizes for a single layer block.
+// The caller passes the token count after compression.
+// Default indexer layout per token:
 //   key:   index_head_dim bytes  (fp8_e4m3 quant)
 //   value: index_head_dim / 128 * sizeof(fp32)  (fp32 scale)
-// Output parameters (without compress_ratio applied):
+// Output parameters:
 //   key_bytes   = key_head_bytes * block_token_num
 //   value_bytes = value_head_bytes * block_token_num
 inline void ComputeIndexerCacheSize(const BaseModelConfig& model_config, size_t block_token_num, size_t& key_bytes,
-                                    size_t& value_bytes) {
+                                   size_t& value_bytes) {
+#ifdef ENABLE_KUNLUN
+  // Kunlun stores BF16 indexer keys without quantization scales.
+  key_bytes = block_token_num * model_config.dsa->index_head_dim * GetTypeSize(TYPE_BF16);
+  value_bytes = 0;
+  // The following attention region must start on a 512-element BF16 row boundary.
+  KLLM_CHECK_WITH_INFO(key_bytes % 1024 == 0,
+                       "Kunlun indexer cache size must be a multiple of 1024 bytes");
+#else
   const DataType indexer_kv_cache_dtype = TYPE_FP8_E4M3;
   constexpr size_t QUANT_BLOCK_SIZE = 128;
   const size_t key_head_bytes = model_config.dsa->index_head_dim *
@@ -33,6 +41,7 @@ inline void ComputeIndexerCacheSize(const BaseModelConfig& model_config, size_t 
                                   QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32);
   key_bytes = key_head_bytes * block_token_num;
   value_bytes = value_head_bytes * block_token_num;
+#endif
 }
 
 // Compute the total MLA attention cache size (in bytes) for a single layer token block.
@@ -208,7 +217,7 @@ class DeepSeekV4CacheLayout : public BaseBlockCacheLayout {
       ComputeIndexerCacheSize(model_config, compressed_block_token_num, indexer_key_bytes, indexer_value_bytes);
       layer_cache_layout->indexer_k_offset = layer_cache_layout->base_offset;
       layer_cache_layout->indexer_v_offset = layer_cache_layout->indexer_k_offset + indexer_key_bytes;
-      indexer_cache_size = (indexer_key_bytes + indexer_value_bytes);
+      indexer_cache_size = indexer_key_bytes + indexer_value_bytes;
     } else {
       // compress_ratio == 128: no indexer cache; offsets point to base.
       layer_cache_layout->indexer_k_offset = layer_cache_layout->base_offset;

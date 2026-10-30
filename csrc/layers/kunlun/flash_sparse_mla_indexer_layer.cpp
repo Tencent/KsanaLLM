@@ -33,7 +33,7 @@
 #include "kernels/kunlun/attention_kernel_wrapper.h"
 #include "kernels/kunlun/basic_kernel_wrapper.h"
 #include "kernels/kunlun/dsa_indexer_kernel_wrapper.h"
-#include "layers/kunlun/host_fp_helpers.h"
+#include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
 #include "layers/kunlun/kpool_query_rotate.h"
 #include "layers/kunlun/kunlun_kernel_check.h"
 #include "layers/position_encoding.h"

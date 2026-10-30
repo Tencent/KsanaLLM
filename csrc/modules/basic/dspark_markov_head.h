@@ -16,7 +16,7 @@ namespace ksana_llm {
 //
 // Weights are replicated on every TP rank (no TP split):
 //   * markov_w1.weight  shape [V, R]
-//   * markov_w2.weight  shape [R, V]
+//   * markov_w2.weight  shape [V, R] on Kunlun, [R, V] on CUDA
 class DSparkMarkovHead {
  public:
   DSparkMarkovHead(const std::string& w1_weight_name, const std::string& w2_weight_name,

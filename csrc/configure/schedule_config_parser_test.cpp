@@ -63,9 +63,7 @@ class EnvGuard {
 namespace {
 class SparseKvFallbackLogCapture {
  public:
-  SparseKvFallbackLogCapture() {
-    loguru::add_callback("sparse-kv-fallback-test", OnLog, this, loguru::Verbosity_INFO);
-  }
+  SparseKvFallbackLogCapture() { loguru::add_callback("sparse-kv-fallback-test", OnLog, this, loguru::Verbosity_INFO); }
   ~SparseKvFallbackLogCapture() { loguru::remove_callback("sparse-kv-fallback-test"); }
 
   std::vector<std::pair<loguru::Verbosity, std::string>> messages;
@@ -2959,16 +2957,23 @@ TEST_F(ScheduleConfigParserTest, MaxStepTokenNumResetToMaxTokenLen) {
   run(0, 4096, false, 4096u);    // max_step >= max_token → stays
 }
 
-// compressor_config.state_dtype 设置逻辑:
-//   - use_dsv4_attn=true 时, UpdateMembers 自动设为 TYPE_BF16 (env KLLM_USE_FP32_COMPRESSOR
-//     未设置的默认分支)。
-//   - use_dsv4_attn=false 时分支不进入, 保持结构体默认值 TYPE_BF16。
+// DSv4 compressor state is FP32 on Kunlun. Other platforms default to BF16
+// unless KLLM_USE_FP32_COMPRESSOR is set. Non-DSv4 models keep the BF16 default.
 TEST_F(ScheduleConfigParserTest, CompressorStateDtypeConfig) {
-  auto run = [this](bool use_dsv4_attn, DataType expected) {
+  EnvGuard compressor_env("KLLM_USE_FP32_COMPRESSOR");
+  auto run = [this](bool use_dsv4_attn, bool use_fp32_compressor, DataType expected) {
+    SCOPED_TRACE(::testing::Message() << "use_dsv4_attn=" << use_dsv4_attn
+                                      << ", use_fp32_compressor=" << use_fp32_compressor);
+    if (use_fp32_compressor) {
+      ASSERT_EQ(setenv("KLLM_USE_FP32_COMPRESSOR", "1", 1), 0);
+    } else {
+      ASSERT_EQ(unsetenv("KLLM_USE_FP32_COMPRESSOR"), 0);
+    }
+    parser_->Reset();
     std::string yaml_path = CreateTempYamlConfig(false, 0, false);
-    EXPECT_FALSE(yaml_path.empty());
+    ASSERT_FALSE(yaml_path.empty());
     YamlReader yaml_reader;
-    EXPECT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+    ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
     std::string model_dir =
         yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
     auto model_config = LoadModelConfig(model_dir, false);
@@ -2977,15 +2982,21 @@ TEST_F(ScheduleConfigParserTest, CompressorStateDtypeConfig) {
       model_config->mla = &model_config->mla_config;
       model_config->dsv4_attn = &model_config->dsv4_attn_config;
     }
-    EXPECT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
-    EXPECT_NO_THROW(parser_->UpdateMembers(model_dir, *model_config));
+    ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+    ASSERT_NO_THROW(parser_->UpdateMembers(model_dir, *model_config));
     RuntimeConfig runtime_config;
-    EXPECT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+    ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
     EXPECT_EQ(runtime_config.compressor_config.state_dtype, expected);
   };
 
-  run(true, TYPE_BF16);   // DSv4 → 自动设为 BF16
-  run(false, TYPE_BF16);  // 非 DSv4 → 不改写, 保持结构体默认 BF16
+#ifdef ENABLE_KUNLUN
+  run(true, false, TYPE_FP32);
+#else
+  run(true, false, TYPE_BF16);
+#endif
+  run(true, true, TYPE_FP32);
+  run(false, false, TYPE_BF16);
+  run(false, true, TYPE_BF16);
 }
 
 // enable_executor_build_ahead 缺省为 false，并同步到 RuntimeConfig。
@@ -4029,8 +4040,7 @@ TEST_F(ScheduleConfigParserTest, MultiNodeExpertParallelRequiresEpEqualTp) {
 }
 
 TEST_F(ScheduleConfigParserTest, ExpertParallelAllowsSupportedSingleAndMultiNodeLayouts) {
-  for (const auto &[world, tp, ep] :
-       std::vector<std::tuple<size_t, size_t, size_t>>{{1, 4, 2}, {2, 2, 2}, {2, 1, 1}}) {
+  for (const auto &[world, tp, ep] : std::vector<std::tuple<size_t, size_t, size_t>>{{1, 4, 2}, {2, 2, 2}, {2, 1, 1}}) {
     SCOPED_TRACE("world=" + std::to_string(world) + ", tp=" + std::to_string(tp));
     auto model_config = MakeDenseModelConfig();
     model_config->num_key_value_heads = 1;

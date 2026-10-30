@@ -235,7 +235,14 @@ struct Dsv41AttnConfig {
   bool IsKvSourceLayer(uint32_t layer_idx) const { return kv_source_layer_ids.count(layer_idx) > 0; }
   bool IsIndexSourceLayer(uint32_t layer_idx) const { return index_source_layer_ids.count(layer_idx) > 0; }
 
-  bool IsHierarchicalIndexerEnabled() const { return candidate_source_layer_id >= 0; }
+  bool IsHierarchicalIndexerEnabled() const {
+#ifdef ENABLE_KUNLUN
+    // Kunlun uses single-stage top-k over all visible compressed rows, without candidate-block filtering.
+    return false;
+#else
+    return candidate_source_layer_id >= 0;
+#endif
+  }
   bool IsCandidateSourceLayer(uint32_t layer_idx) const {
     return static_cast<int>(layer_idx) == candidate_source_layer_id;
   }

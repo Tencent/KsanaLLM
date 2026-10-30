@@ -60,10 +60,10 @@ class FlashSparseMlaIndexerLayerTest : public testing::Test {
             std::any(0.0f),  // rope_theta, unused
             std::any(static_cast<void*>(nullptr)),
             std::any(RoPEScalingFactor{}),
-            std::any(1),     // max_batch_size, unused
-            std::any(0),     // rope_max_position
-            std::any(0),     // layer_index
-            std::any(1),     // layer_num
+            std::any(1),      // max_batch_size, unused
+            std::any(0),      // rope_max_position
+            std::any(0),      // layer_index
+            std::any(1),      // layer_num
             std::any(false),  // is_neox (negated by Init)
             std::any(std::string("")),
             std::any(static_cast<uint32_t>(1)),  // compress_ratio
@@ -72,17 +72,14 @@ class FlashSparseMlaIndexerLayerTest : public testing::Test {
             std::any(static_cast<uint32_t>(0))};
   }
 
-  Tensor MakeBf16(std::vector<size_t> shape) {
-    return Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, shape);
-  }
+  Tensor MakeBf16(std::vector<size_t> shape) { return Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, shape); }
 
   // A parameter set that passes every guard ahead of the field each case breaks.
   FlashSparseMlaIndexerLayer::FlashSparseMlaIndexerParams ValidParams() {
     q_ = MakeBf16({kTokens, static_cast<size_t>(kHeads), static_cast<size_t>(kHeadDim)});
     k_ = MakeBf16({kTokens, static_cast<size_t>(kHeadDim)});
     k_norm_weight_ = MakeBf16({static_cast<size_t>(kHeadDim)});
-    output_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                     {kTokens, static_cast<size_t>(kIndexTopk)});
+    output_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {kTokens, static_cast<size_t>(kIndexTopk)});
     // An empty weights tensor means "store KV only"; the DSA checks need real
     // weights, so the default set carries a valid fp32 [tokens, heads] tensor.
     weights_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kTokens, static_cast<size_t>(kHeads)});

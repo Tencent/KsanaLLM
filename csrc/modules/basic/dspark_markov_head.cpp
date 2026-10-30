@@ -11,6 +11,7 @@ DSparkMarkovHead::DSparkMarkovHead(const std::string& w1_weight_name, const std:
                                    const LinearComputeBackend& linear_compute_backend)
     : context_(creation_context.context) {
   markov_w1_weight_ = creation_context.base_weight->GetModelWeights(w1_weight_name);
+  KLLM_CHECK_WITH_INFO(markov_w1_weight_.dtype == TYPE_BF16, "DSpark markov_w1 embedding requires BF16 weights");
   markov_w2_weight_ = creation_context.base_weight->GetModelWeights(w2_weight_name);
   markov_w2_ = std::make_unique<Linear>(w2_weight_name, creation_context, linear_compute_backend);
   dspark_layer_ = std::make_unique<DSparkLayer>();
@@ -20,14 +21,20 @@ DSparkMarkovHead::DSparkMarkovHead(const std::string& w1_weight_name, const std:
 Status DSparkMarkovHead::Forward(const uint32_t* token_ids_dev, size_t batch_size, const Tensor& logits_row,
                                  Tensor& out_logits_row, Tensor& scratch) {
   const size_t vocab_size = logits_row.shape[1];
+#ifdef ENABLE_KUNLUN
+  // Kunlun GEMM uses trans_b=true with the checkpoint layout [V, R].
+  const size_t w2_output_width = markov_w2_weight_.shape[0];
+#else
+  const size_t w2_output_width = markov_w2_weight_.shape[1];
+#endif
 
   // The bias GEMM writes [B, w2_out] rows that ForwardLogitsAdd later reads with the logits row
   // stride (vocab_size); a mismatched w2 output width silently corrupts or overruns the bias.
-  KLLM_CHECK_WITH_INFO(markov_w2_weight_.shape[1] == vocab_size,
+  KLLM_CHECK_WITH_INFO(w2_output_width == vocab_size,
                        fmt::format("DSpark markov_w2 output width {} != logits row width {}; markov bias row stride "
                                    "would differ from the logits row stride (checkpoint vocab must match the padded "
                                    "vocab, e.g. vocab %% tp == 0)",
-                                   markov_w2_weight_.shape[1], vocab_size));
+                                   w2_output_width, vocab_size));
 
   // Carve the scratch into non-overlapping embed [B, R] and bias [B, V] regions; keeping the
   // GEMM input and output apart matters because both live in the same buffer.
@@ -37,12 +44,12 @@ Status DSparkMarkovHead::Forward(const uint32_t* token_ids_dev, size_t batch_siz
   // markov_w1 lookup (full [V, R] replicated) -> embed: [B, R].
   STATUS_CHECK_RETURN(ForwardEmbed(token_ids_dev, batch_size, embed));
 
-  // markov_w2 matmul (full [R, V] replicated) -> bias: [B, V].
+  // markov_w2 matmul (replicated [V, R] on Kunlun, [R, V] on CUDA) -> bias: [B, V].
   STATUS_CHECK_RETURN(markov_w2_->Forward(embed, bias));
 
   // out (fp32) = cast<float>(logits bf16) + cast<float>(bias).
   return dspark_layer_->ForwardLogitsAdd(logits_row.GetPtr<void>(), bias.GetPtr<void>(), out_logits_row.GetPtr<float>(),
-                                         logits_row.shape[0], logits_row.shape[1], bias.dtype);
+                                         logits_row.shape[0], logits_row.shape[1]);
 }
 
 Status DSparkMarkovHead::ForwardEmbed(const uint32_t* token_ids_dev, size_t batch_size, Tensor& embed_out) {
@@ -50,7 +57,7 @@ Status DSparkMarkovHead::ForwardEmbed(const uint32_t* token_ids_dev, size_t batc
 
   STATUS_CHECK_RETURN(dspark_layer_->ForwardMarkovEmbedLookup(embed_out.GetPtr<void>(), token_ids_dev,
                                                               markov_w1_weight_.GetPtr<void>(), batch_size, markov_rank,
-                                                              markov_w1_weight_.dtype));
+                                                              markov_w1_weight_.shape[0]));
 
   embed_out.shape = {batch_size, markov_rank};
   embed_out.dtype = markov_w1_weight_.dtype;

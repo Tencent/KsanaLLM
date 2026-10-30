@@ -304,6 +304,83 @@ TEST_F(KunlunMoeKernelTest, MoeSigmoidTopkNorm) {
   XPU_CHECK(xpu_free(dev_block_stat));
 }
 
+// Vision routing: image-span rows (image_mask == 1) select experts with bias_vl, text rows with the
+// text correction bias. The expected experts differ per row exactly because of which bias applies.
+TEST_F(KunlunMoeKernelTest, MoeTopkSoftplusSqrtVisionBias) {
+  constexpr int64_t m = 3, expert_num = 32, topk = 2;
+  constexpr int32_t image_token_id = 42;
+  constexpr float scale = 1.5f;
+  const int64_t ncluster = ctx->ncluster();
+  const std::vector<int32_t> host_ids = {7, image_token_id, 8};
+  std::vector<float> host_gate(m * expert_num, -2.0f);
+  std::vector<float> text_bias(expert_num, 0.0f);
+  std::vector<float> vl_bias(expert_num, 0.0f);
+  for (int row = 0; row < m; ++row) {
+    host_gate[row * expert_num] = 2.0f;
+    host_gate[row * expert_num + 1] = 1.0f;
+    host_gate[row * expert_num + 2] = 0.5f;
+    host_gate[row * expert_num + 3] = 0.25f;
+  }
+  text_bias[2] = 2.0f;
+  vl_bias[3] = 2.0f;
+
+  int32_t *dev_ids, *dev_mask, *dev_block_stat;
+  float *dev_gate, *dev_text_bias, *dev_vl_bias, *dev_scores;
+  int* dev_indices;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_ids), m * sizeof(int32_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_mask), m * sizeof(int32_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_gate), host_gate.size() * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_text_bias), expert_num * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_vl_bias), expert_num * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_scores), m * topk * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_indices), m * topk * sizeof(int), XPU_MEM_MAIN));
+  XPU_CHECK(
+      xpu_malloc(reinterpret_cast<void**>(&dev_block_stat), ncluster * expert_num * sizeof(int32_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_ids, host_ids.data(), m * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_gate, host_gate.data(), host_gate.size() * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_text_bias, text_bias.data(), expert_num * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_vl_bias, vl_bias.data(), expert_num * sizeof(float), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, XpuMoeImageMask(xpuctx, ctx, dev_ids, dev_mask, image_token_id, m));
+  std::vector<int32_t> mask(m);
+  XPU_CHECK(xpu_memcpy(mask.data(), dev_mask, m * sizeof(int32_t), XPU_DEVICE_TO_HOST));
+  EXPECT_EQ(mask, (std::vector<int32_t>{0, 1, 0}));
+  ASSERT_EQ(0, (XpuMoeTopkSoftplusSqrt<float, float, int, float>(
+                   ctx, dev_gate, dev_text_bias, dev_scores, dev_indices, dev_block_stat, m, expert_num, topk,
+                   /*renormalize=*/true, scale, ncluster, /*shared_num=*/0, /*vocab_size=*/-1, dev_vl_bias, dev_mask)));
+  // The kernel runs asynchronously on the stream; drain it before reading the outputs back.
+  XPU_CHECK(xpu_wait(stream));
+
+  std::vector<float> scores(m * topk);
+  std::vector<int> indices(m * topk);
+  XPU_CHECK(xpu_memcpy(scores.data(), dev_scores, scores.size() * sizeof(float), XPU_DEVICE_TO_HOST));
+  XPU_CHECK(xpu_memcpy(indices.data(), dev_indices, indices.size() * sizeof(int), XPU_DEVICE_TO_HOST));
+  for (int row = 0; row < m; ++row) {
+    // Row 1 is an image span: vl_bias[3] = 2 pulls expert 3 in, so its selected set is {0, 3}.
+    // Text rows keep text_bias[2] = 2, selecting {0, 2}.
+    const std::vector<int> expected = row == 1 ? std::vector<int>{0, 3} : std::vector<int>{0, 2};
+    float raw_sum = 0.0f;
+    for (int expert : expected) {
+      raw_sum += std::sqrt(std::log1p(std::exp(host_gate[row * expert_num + expert])));
+    }
+    for (int k = 0; k < topk; ++k) {
+      const int expert = indices[row * topk + k];
+      EXPECT_NE(std::find(expected.begin(), expected.end(), expert), expected.end());
+      if (expert < 0 || expert >= expert_num) continue;
+      const float raw_score = std::sqrt(std::log1p(std::exp(host_gate[row * expert_num + expert])));
+      EXPECT_NEAR(scores[row * topk + k], scale * raw_score / raw_sum, 1e-3f);
+    }
+  }
+
+  XPU_CHECK(xpu_free(dev_ids));
+  XPU_CHECK(xpu_free(dev_mask));
+  XPU_CHECK(xpu_free(dev_gate));
+  XPU_CHECK(xpu_free(dev_text_bias));
+  XPU_CHECK(xpu_free(dev_vl_bias));
+  XPU_CHECK(xpu_free(dev_scores));
+  XPU_CHECK(xpu_free(dev_indices));
+  XPU_CHECK(xpu_free(dev_block_stat));
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // XpuMoeFusedGateKimiK2<bfloat16, float, int>
 // Sigmoid + TopK (Kimi-K2.6)
@@ -324,14 +401,12 @@ TEST_F(KunlunMoeKernelTest, MoeFusedGateKimiK2) {
   float* dev_fgate;
   float* dev_fbias;
   bfloat16* dev_gate;
-  bfloat16* dev_bias;
   float* dev_scores;
   int* dev_indices;
   int32_t* dev_block_stat;
   XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fgate), m * expert_num * sizeof(float), XPU_MEM_MAIN));
   XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fbias), expert_num * sizeof(float), XPU_MEM_MAIN));
   XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_gate), m * expert_num * sizeof(bfloat16), XPU_MEM_MAIN));
-  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_bias), expert_num * sizeof(bfloat16), XPU_MEM_MAIN));
   XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_scores), m * topk * sizeof(float), XPU_MEM_MAIN));
   XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_indices), m * topk * sizeof(int), XPU_MEM_MAIN));
   XPU_CHECK(
@@ -340,11 +415,12 @@ TEST_F(KunlunMoeKernelTest, MoeFusedGateKimiK2) {
   XPU_CHECK(xpu_memcpy(dev_fgate, host_gate.data(), m * expert_num * sizeof(float), XPU_HOST_TO_DEVICE));
   XPU_CHECK(xpu_memcpy(dev_fbias, host_bias.data(), expert_num * sizeof(float), XPU_HOST_TO_DEVICE));
   ASSERT_EQ(0, (XpuCast<float, bfloat16>(xpuctx, dev_fgate, dev_gate, m * expert_num)));
-  ASSERT_EQ(0, (XpuCast<float, bfloat16>(xpuctx, dev_fbias, dev_bias, expert_num)));
 
   {
     XpuTimer timer("XpuMoeFusedGateKimiK2<bf16>", stream);
-    ASSERT_EQ(0, (XpuMoeFusedGateKimiK2<bfloat16, float, int>(ctx, dev_gate, dev_bias, dev_scores, dev_indices, m,
+    // Bias stays FP32: the weight loader stores e_score_correction_bias as FP32 regardless of the
+    // activation dtype, so the wrapper takes a const float* (TBIAS = float).
+    ASSERT_EQ(0, (XpuMoeFusedGateKimiK2<bfloat16, float, int>(ctx, dev_gate, dev_fbias, dev_scores, dev_indices, m,
                                                               expert_num, topk, /*renormalize=*/true,
                                                               routed_scaling_factor, dev_block_stat, ncluster)));
   }
@@ -365,7 +441,6 @@ TEST_F(KunlunMoeKernelTest, MoeFusedGateKimiK2) {
   XPU_CHECK(xpu_free(dev_fgate));
   XPU_CHECK(xpu_free(dev_fbias));
   XPU_CHECK(xpu_free(dev_gate));
-  XPU_CHECK(xpu_free(dev_bias));
   XPU_CHECK(xpu_free(dev_scores));
   XPU_CHECK(xpu_free(dev_indices));
   XPU_CHECK(xpu_free(dev_block_stat));

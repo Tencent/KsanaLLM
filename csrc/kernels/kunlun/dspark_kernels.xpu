@@ -1,0 +1,142 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "xpu/kernel/xtdk.h"
+#include "xpu/kernel/xtdk_math.h"
+#include "xpu/kernel/xtdk_simd.h"
+
+__device__ inline float DSparkToFloat(uint16_t bits) {
+  union {
+    uint32_t u;
+    float f;
+  } value;
+  value.u = static_cast<uint32_t>(bits) << 16;
+  return value.f;
+}
+
+__device__ inline uint16_t DSparkFromFloat(float f) {
+  union {
+    uint32_t u;
+    float f;
+  } value;
+  value.f = f;
+  // Preserve NaNs; finite values use round-to-nearest-even, as on CUDA.
+  if ((value.u & 0x7fffffffU) > 0x7f800000U) return static_cast<uint16_t>((value.u >> 16) | 0x40U);
+  value.u += 0x7fffU + ((value.u >> 16) & 1U);
+  return static_cast<uint16_t>(value.u >> 16);
+}
+
+__device__ inline void DSparkLoadBf16Pair(const uint16_t* input, float32x16_t& lo, float32x16_t& hi) {
+  // Expand the even/odd BF16 halfwords by bits, including subnormals and NaN payloads.
+  const auto value = vload_lm_uint32x16(input);
+  const auto shift = svadd_uint32x16(16, uint32x16_t{});
+  lo = reinterpret_cast<float32x16_t>(vvsll_uint32x16(shift, value));
+  hi = reinterpret_cast<float32x16_t>(svand_uint32x16(0xffff0000U, value));
+}
+
+__device__ inline uint32x16_t DSparkRoundBf16(float32x16_t value) {
+  const auto bits = reinterpret_cast<uint32x16_t>(value);
+  const auto shift = svadd_uint32x16(16, uint32x16_t{});
+  const auto high = vvsrl_uint32x16(shift, bits);
+  const auto bias = svadd_uint32x16(0x7fffU, svand_uint32x16(1U, high));
+  const auto rounded = vvsrl_uint32x16(shift, vvadd_uint32x16(bits, bias));
+  const int nan_mask = svlt_uint32x16(0x7f800000U, svand_uint32x16(0x7fffffffU, bits));
+  return svor_uint32x16_mh(0x40U, high, rounded, nan_mask);
+}
+
+__device__ inline void DSparkStoreBf16Pair(uint16_t* output, float32x16_t lo, float32x16_t hi) {
+  const auto shift = svadd_uint32x16(16, uint32x16_t{});
+  const auto value = vvor_uint32x16(DSparkRoundBf16(lo), vvsll_uint32x16(shift, DSparkRoundBf16(hi)));
+  vstore_lm_uint32x16(output, value);
+}
+
+template <int Tile>
+__device__ void DSparkCaptureMeanReduce(__global_ptr__ void* dst, __global_ptr__ const uint16_t* src, int num_tokens,
+                                        int hidden_dim, int64_t dst_pitch_bytes) {
+  const int64_t tid = core_id() * cluster_num() + cluster_id();
+  const int64_t threads = core_num() * cluster_num();
+  const int64_t tiles = (static_cast<int64_t>(hidden_dim) + Tile - 1) / Tile;
+  // Like xflashinfer's HC=4 head: four concurrent input DMAs, then reuse channel 3
+  // for output after each SIMD group has consumed it. At Tile=512 this uses 4096 B.
+  __simd__ uint16_t input[4][Tile];
+  for (int64_t task = tid; task < num_tokens * tiles; task += threads) {
+    const int64_t token = task / tiles;
+    const int h0 = (task % tiles) * Tile;
+    const int count = hidden_dim - h0 < Tile ? hidden_dim - h0 : Tile;
+    const int vector_count = count / 32 * 32;
+    for (int m = 0; m < 4; ++m) {
+      GM2LM_ASYNC(src + (token * 4 + m) * hidden_dim + h0, input[m], count * sizeof(uint16_t));
+    }
+    mfence_lm_gm();
+    for (int h = 0; h < vector_count; h += 32) {
+      float32x16_t lo = {}, hi = {};
+      for (int m = 0; m < 4; ++m) {
+        float32x16_t xlo, xhi;
+        DSparkLoadBf16Pair(input[m] + h, xlo, xhi);
+        // Preserve FP32 accumulation order; round to BF16 only after the mean.
+        lo = vvadd_float32x16(lo, xlo);
+        hi = vvadd_float32x16(hi, xhi);
+      }
+      DSparkStoreBf16Pair(input[3] + h, svmul_float32x16(0.25f, lo), svmul_float32x16(0.25f, hi));
+    }
+    for (int h = vector_count; h < count; ++h) {
+      float sum = 0;
+      for (int m = 0; m < 4; ++m) sum += DSparkToFloat(input[m][h]);
+      input[3][h] = DSparkFromFloat(sum * 0.25f);
+    }
+    auto* row =
+        reinterpret_cast<__global_ptr__ uint16_t*>(static_cast<__global_ptr__ uint8_t*>(dst) + token * dst_pitch_bytes);
+    mfence();
+    LM2GM(input[3], row + h0, count * sizeof(uint16_t));
+  }
+}
+
+__global__ void dspark_capture_mean_reduce_kernel(void* dst, const uint16_t* src, int num_tokens, int hidden_dim,
+                                                  int64_t dst_pitch_bytes, int tile_size) {
+  if (tile_size == 128)
+    DSparkCaptureMeanReduce<128>(dst, src, num_tokens, hidden_dim, dst_pitch_bytes);
+  else if (tile_size == 256)
+    DSparkCaptureMeanReduce<256>(dst, src, num_tokens, hidden_dim, dst_pitch_bytes);
+  else
+    DSparkCaptureMeanReduce<512>(dst, src, num_tokens, hidden_dim, dst_pitch_bytes);
+}
+
+__device__ void DSparkLogitsAdd(__global_ptr__ const uint16_t* logits, __global_ptr__ const uint16_t* bias,
+                                __global_ptr__ float* out, int64_t n) {
+  constexpr int kLogitsTile = 512;
+  const int64_t tid = core_id() * cluster_num() + cluster_id();
+  const int64_t threads = core_num() * cluster_num();
+  // Two 16-bit inputs and one FP32 output use 4096 bytes of private LM per core.
+  __simd__ uint16_t logits_local[kLogitsTile];
+  __simd__ uint16_t bias_local[kLogitsTile];
+  __simd__ float output[kLogitsTile];
+  const float16x32_t zero{};
+  for (int64_t start = tid * kLogitsTile; start < n; start += threads * kLogitsTile) {
+    const int count = n - start < kLogitsTile ? n - start : kLogitsTile;
+    GM2LM_ASYNC(logits + start, logits_local, count * sizeof(uint16_t));
+    GM2LM_ASYNC(bias + start, bias_local, count * sizeof(uint16_t));
+    mfence_lm_gm();
+    const int vector_count = count / 32 * 32;
+    for (int i = 0; i < vector_count; i += 32) {
+      // Ordered BF16 expansion preserves contiguous FP32 output.
+      const auto l = vload_lm_float16x32(logits_local + i);
+      const auto llo = reinterpret_cast<float32x16_t>(vvmerge_l_float16x32(zero, l));
+      const auto lhi = reinterpret_cast<float32x16_t>(vvmerge_h_float16x32(zero, l));
+      const auto b = vload_lm_float16x32(bias_local + i);
+      const auto blo = reinterpret_cast<float32x16_t>(vvmerge_l_float16x32(zero, b));
+      const auto bhi = reinterpret_cast<float32x16_t>(vvmerge_h_float16x32(zero, b));
+      vstore_lm_float32x16(output + i, vvadd_float32x16(llo, blo));
+      vstore_lm_float32x16(output + i + 16, vvadd_float32x16(lhi, bhi));
+    }
+    for (int i = vector_count; i < count; ++i) {
+      output[i] = DSparkToFloat(logits_local[i]) + DSparkToFloat(bias_local[i]);
+    }
+    mfence();
+    LM2GM(output, out + start, count * sizeof(float));
+  }
+}
+
+__global__ void dspark_logits_add_kernel(const uint16_t* logits, const uint16_t* bias, float* out, int64_t n) {
+  DSparkLogitsAdd(logits, bias, out, n);
+}

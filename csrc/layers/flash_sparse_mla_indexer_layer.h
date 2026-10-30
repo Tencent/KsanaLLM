@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "configure/model_structures.h"  // For RoPEScalingFactor
@@ -12,7 +13,6 @@
 #include "layers/kpool_types.h"
 
 #ifdef ENABLE_CUDA
-#  include <optional>
 #  include "csrc/kernels/nvidia/rotary_embedding/rotary_embedding.h"
 #endif
 
@@ -62,22 +62,32 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     // row over exactly that many columns.
     const Tensor* dense_local_lengths = nullptr;
     const Tensor* kpool_tail_lengths = nullptr;
-    const Tensor* kpool_query_starts = nullptr;  // [batch + 1], request boundaries
+    const Tensor* kpool_query_starts = nullptr;              // [batch + 1], request boundaries
     const Tensor* kpool_pages = nullptr;                     // [batch, page_stride], identity page table
-    const std::vector<int32_t>* kpool_qlod_host = nullptr;    // [batch][2] = {0, rows}
-    const std::vector<int32_t>* kpool_kvlod_host = nullptr;   // [batch][2] = {0, pooled_len}
+    const std::vector<int32_t>* kpool_qlod_host = nullptr;   // [batch][2] = {0, rows}
+    const std::vector<int32_t>* kpool_kvlod_host = nullptr;  // [batch][2] = {0, pooled_len}
     const Tensor* kpool_qlod = nullptr;
     const Tensor* kpool_kvlod = nullptr;
     const Tensor* hierarchical_candidate_blocks = nullptr;
     const Tensor* cu_seq_len_blocks = nullptr;
     // Request Q boundaries, not compute chunks (which may contain several requests).
     const std::vector<int32_t>* kpool_query_starts_host = nullptr;
+
+#ifdef ENABLE_KUNLUN
+    const std::vector<int32_t>* cu_seq_len_end_host = nullptr;
+    const Tensor* chunk_meta = nullptr;
+    const std::vector<int32_t>* chunk_meta_host = nullptr;
+    const std::vector<size_t>* chunk_meta_offsets = nullptr;
+    int attn_head_dim = 0;  // Nonzero: emit flat attention-cache rows; zero: retain physical slots.
+#endif
   };
-  Status Forward(const FlashSparseMlaIndexerParams& params, Tensor* output, const LayerExecContext& exec_ctx = {});
+  virtual Status Forward(const FlashSparseMlaIndexerParams& params, Tensor* output,
+                         const LayerExecContext& exec_ctx = {});
 
   // Get workspace size needed for this layer
   virtual size_t GetWorkspaceSize() override;
 
+#ifndef ENABLE_KUNLUN
   // Workspace layout.
   struct FlashWorkspace {
     // Region sizes (static; set by GetWorkspaceSize)
@@ -94,44 +104,47 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     uint8_t* hierarchical_flags_ptr;  // hierarchical consumer only
     float* logits_ptr;                // pinned at the workspace end
   };
+#endif
 
  private:
   template <typename SCALAR_T>
   Status ForwardT(const FlashSparseMlaIndexerParams& p, Tensor* output);
 
- private:
+ protected:
   // Model parameters
-  int n_heads_;                        // number of index heads
-  int head_dim_;                       // index head dimension
-  int rope_head_dim_;                  // rope head dimension
-  int index_topk_;                     // top-k value
-  int block_size_;                     // kv block size: number of tokens in one block
-  int page_bits_;                      // log2(block_size)
-  float n_heads_inv_sqrt_;             // n_heads ** -0.5
-  float softmax_scale_;                // head_dim ** -0.5
-  int max_seq_len_;                    // max sequence length
-  int layer_index_;                    // layer index
-  int layer_num_;                      // number of layers on this node
-  size_t max_step_token_num_;          // max step token num from runtime_config
-  size_t max_chunked_q_tokens_;        // max Q tokens per logits chunk
-  size_t max_chunked_kv_tokens_;       // max KV tokens per chunk
-  bool scale_ue8m0_;                   // use ue8m0 format for fp8 scales
-  bool is_neox_;                       // true: NeoX style rotary, false: GPT-J interleaved style
+  int n_heads_;                          // number of index heads
+  int head_dim_;                         // index head dimension
+  int rope_head_dim_;                    // rope head dimension
+  int index_topk_;                       // top-k value
+  int block_size_;                       // kv block size: number of tokens in one block
+  int page_bits_;                        // log2(block_size)
+  float n_heads_inv_sqrt_;               // n_heads ** -0.5
+  float softmax_scale_;                  // head_dim ** -0.5
+  int max_seq_len_;                      // max sequence length
+  int layer_index_;                      // layer index
+  int layer_num_;                        // number of layers on this node
+  size_t max_step_token_num_;            // max step token num from runtime_config
+  size_t max_chunked_q_tokens_;          // max Q tokens per logits chunk
+  size_t max_chunked_kv_tokens_;         // max KV tokens per chunk
+  bool scale_ue8m0_;                     // use ue8m0 format for fp8 scales
+  bool is_neox_;                         // true: NeoX style rotary, false: GPT-J interleaved style
   const void* cos_sin_cache_ = nullptr;  // device [max_position, rope_head_dim], cos then sin
   int rope_max_position_ = 0;
-  size_t compress_ratio_;              // for indexer using compressor
-  bool use_kpool_;                     // kpool path, inferred from (index_topk == 2048 && compress_ratio == 4)
+  size_t compress_ratio_;  // for indexer using compressor
+  bool use_kpool_;         // kpool path, inferred from (index_topk == 2048 && compress_ratio == 4)
 #ifdef ENABLE_KUNLUN
-  Tensor visible_identity_pages_;      // Immutable token-position mapping, owned by this layer.
+  Tensor visible_identity_pages_;  // Immutable token-position mapping, owned by this layer.
   // Dense (non-kpool) top-k maps a column to begin + column through this table.
-  Tensor token_identity_;              // Immutable 0..max_step_token_num-1 page table.
+  Tensor token_identity_;  // Immutable 0..max_step_token_num-1 page table.
 #endif
-  int block_stride_;                   // stride of kv block
+  int64_t block_stride_;               // stride of KV block in cache elements
   int hierarchical_mode_;              // two-level top-k: 0 = off, 1 = source, 2 = consumer
   uint32_t hierarchical_topk_blocks_;  // level-one top-k over blocks, source only
   uint32_t hierarchical_block_size_;   // compressed positions per block
 
+#ifndef ENABLE_KUNLUN
   FlashWorkspace ws_;
+#endif
 
   std::unique_ptr<BaseLayer> topk_layer_;  // shared topk dispatch logic
 

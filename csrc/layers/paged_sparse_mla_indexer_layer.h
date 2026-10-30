@@ -5,13 +5,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "configure/model_structures.h"  // For RoPEScalingFactor
 #include "layers/base_layer.h"
 #include "layers/kpool_types.h"
 
 #ifdef ENABLE_CUDA
-#  include <optional>
 #  include "csrc/kernels/nvidia/rotary_embedding/rotary_embedding.h"
 #endif
 
@@ -33,7 +33,7 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* rotary_embedding_pos;
     const Tensor* store_out_loc = nullptr;
     const Tensor* block_table;
-    const Tensor* expanded_block_table;
+    const Tensor* expanded_block_table = nullptr;
     const Tensor* cu_seq_len_end;
     const Tensor* layer_kv_cache_ptr;
     const Tensor* schedule_meta;
@@ -66,12 +66,19 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     size_t kpool_write_start_host_count = 0;
     const int32_t* kpool_write_loc_host = nullptr;
     size_t kpool_write_loc_host_count = 0;
+
+#ifdef ENABLE_KUNLUN
+    const std::vector<int32_t>* cu_seq_len_end_host = nullptr;
+    int attn_head_dim = 0;  // Nonzero: emit flat attention-cache rows; zero: retain physical slots.
+#endif
   };
-  Status Forward(const PagedSparseMlaIndexerParams& params, Tensor* output, const LayerExecContext& exec_ctx = {});
+  virtual Status Forward(const PagedSparseMlaIndexerParams& params, Tensor* output,
+                         const LayerExecContext& exec_ctx = {});
 
   // Get workspace size needed for this layer
   virtual size_t GetWorkspaceSize() override;
 
+#ifndef ENABLE_KUNLUN
   // Workspace layout.
   struct PagedWorkspace {
     // Region sizes (static; set by GetWorkspaceSize)
@@ -88,39 +95,42 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     uint8_t* hierarchical_flags_ptr;  // hierarchical consumer only
     float* logits_ptr;                // pinned at the workspace end
   };
+#endif
 
  private:
   template <typename SCALAR_T>
   Status ForwardT(const PagedSparseMlaIndexerParams& p, Tensor* output);
 
- private:
+ protected:
   // Model parameters
-  int n_heads_;                        // number of index heads
-  int head_dim_;                       // index head dimension
-  int rope_head_dim_;                  // rope head dimension
-  int index_topk_;                     // top-k value
-  int block_size_;                     // kv block size: number of tokens in one block
-  int page_bits_;                      // log2(block_size)
-  float n_heads_inv_sqrt_;             // n_heads ** -0.5
-  float softmax_scale_;                // head_dim ** -0.5
-  int max_batch_size_;                 // max batch size
-  int max_seq_len_;                    // max sequence length
-  int layer_index_;                    // layer index
-  int layer_num_;                      // number of layers on this node
-  int max_decode_tokens_per_req_;      // number of tokens per request requiring decode computation
-  bool scale_ue8m0_;                   // use ue8m0 format for fp8 scales
-  bool is_neox_;                       // true: NeoX style rotary, false: GPT-J interleaved style
-  size_t compress_ratio_;              // for indexer using compressor
-  bool use_kpool_;                     // kpool path, inferred from (index_topk == 2048 && compress_ratio == 4)
+  int n_heads_;                    // number of index heads
+  int head_dim_;                   // index head dimension
+  int rope_head_dim_;              // rope head dimension
+  int index_topk_;                 // top-k value
+  int block_size_;                 // kv block size: number of tokens in one block
+  int page_bits_;                  // log2(block_size)
+  float n_heads_inv_sqrt_;         // n_heads ** -0.5
+  float softmax_scale_;            // head_dim ** -0.5
+  int max_batch_size_;             // max batch size
+  int max_seq_len_;                // max sequence length
+  int layer_index_;                // layer index
+  int layer_num_;                  // number of layers on this node
+  int max_decode_tokens_per_req_;  // number of tokens per request requiring decode computation
+  bool scale_ue8m0_;               // use ue8m0 format for fp8 scales
+  bool is_neox_;                   // true: NeoX style rotary, false: GPT-J interleaved style
+  size_t compress_ratio_;          // for indexer using compressor
+  bool use_kpool_;                 // kpool path, inferred from (index_topk == 2048 && compress_ratio == 4)
 #ifdef ENABLE_KUNLUN
-  Tensor visible_identity_pages_;      // Immutable token-position mapping, owned by this layer.
+  Tensor visible_identity_pages_;  // Immutable token-position mapping, owned by this layer.
 #endif
-  int block_stride_;                   // stride of kv block
+  int64_t block_stride_;               // stride of KV block in cache elements
   int hierarchical_mode_;              // two-level top-k: 0 = off, 1 = source, 2 = consumer
   uint32_t hierarchical_topk_blocks_;  // level-one top-k over blocks, source only
   uint32_t hierarchical_block_size_;   // compressed positions per block
 
+#ifndef ENABLE_KUNLUN
   PagedWorkspace ws_;
+#endif
 
   std::unique_ptr<BaseLayer> topk_layer_;  // shared topk dispatch logic
 

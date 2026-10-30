@@ -50,8 +50,11 @@ void PrepareV41BlockIndices(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttention
                             const StandardAttentionMeta& standard_meta, const AttentionBuilderConfig& config,
                             bool is_flash) {
   const size_t batch_size = dp_reqs.size();
-  // tail_stride: number of prefix entries to pre-fill per request (sliding window - 1).
-  constexpr int kTailStride = static_cast<int>(MqaV41SharedAttentionMeta::kSwaSize) - 1;
+#ifdef ENABLE_KUNLUN
+  mqa_meta.noncausal = config.run_mode == RunMode::kDSpark;
+#endif
+  // DSpark retains a full prefix window, followed by every token in its draft block.
+  const int tail_stride = static_cast<int>(MqaV41SharedAttentionMeta::kSwaSize) - !mqa_meta.noncausal;
 
   mqa_shared.cu_extend_lens_host.assign(1, 0);
   mqa_shared.cu_prefix_lens_host.assign(1, 0);
@@ -71,16 +74,23 @@ void PrepareV41BlockIndices(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttention
     mqa_shared.cu_extend_lens_host.push_back(mqa_shared.cu_extend_lens_host.back() + extend_len);
     mqa_shared.cu_prefix_lens_host.push_back(mqa_shared.cu_prefix_lens_host.back() + prefix_len);
 
-    // Per-req SWA prefix-tail row: kTailStride entries covering [prefix_len - kTailStride, prefix_len).
-    const int tail_first_j = prefix_len - kTailStride;
+    // Per-request SWA prefix-tail rows covering [prefix_len - tail_stride, prefix_len).
+    const int tail_first_j = prefix_len - tail_stride;
     int* row = mqa_shared.swa_prefix_tail_block_indices_host.data() + r * MqaV41SharedAttentionMeta::kSwaSize;
     const auto& swa_block_ids = req->swa_kv_cache_blocks;
     const auto& swa_block_idx_offsets = req->swa_kv_cache_block_idx_offsets;
-    for (int m = 0; m < kTailStride; ++m) {
+    for (int m = 0; m < tail_stride; ++m) {
       row[m] = V41SwaPoolTokenPos(swa_block_ids, swa_block_idx_offsets, tail_first_j + m, mqa_shared.block_token_num);
     }
     ++r;
   }
+
+  // Hand this batch's geometry to the backend-neutral meta. Both vectors are cumulative and
+  // [batch + 1], and they are the same numbers the host `PrepareDsv4MqaMeta` computes its index
+  // rows from, so a backend that builds those rows itself is looking at the same layout.
+  mqa_meta.host_q_lods.assign(mqa_shared.cu_extend_lens_host.begin(), mqa_shared.cu_extend_lens_host.end());
+  mqa_meta.host_prefix_lods.assign(mqa_shared.cu_prefix_lens_host.begin(), mqa_shared.cu_prefix_lens_host.end());
+  mqa_meta.host_prefix_tail_rows = mqa_shared.swa_prefix_tail_block_indices_host;
 
   MemcpyAsync(mqa_shared.cu_extend_lens_tensor.GetPtr<void>(), mqa_shared.cu_extend_lens_host.data(),
               mqa_shared.cu_extend_lens_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,

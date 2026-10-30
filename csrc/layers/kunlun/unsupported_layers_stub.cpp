@@ -61,77 +61,24 @@ Status MemAdjusterLayer::ExtractSubMatrix(const Tensor& input_tensor, Tensor& ou
   KLLM_THROW("MemAdjusterLayer::ExtractSubMatrix not supported on Kunlun.");
 }
 
-// FlashDsv4AttentionLayer
-Status FlashDsv4AttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
-                                     std::shared_ptr<Context> context, int rank) {
-  return AttentionLayer::Init(parameters, runtime_config, context, rank);
-}
-Status FlashDsv4AttentionLayer::Forward(const Dsv4AttentionInputs&, Tensor*) {
-  KLLM_THROW("FlashDsv4AttentionLayer not supported on Kunlun.");
-}
-size_t FlashDsv4AttentionLayer::GetWorkspaceSize() { return 0; }
-
-// PagedDsv4AttentionLayer
-Status PagedDsv4AttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
-                                     std::shared_ptr<Context> context, int rank) {
-  return AttentionLayer::Init(parameters, runtime_config, context, rank);
-}
-Status PagedDsv4AttentionLayer::Forward(const Dsv4AttentionInputs&, Tensor*) {
-  KLLM_THROW("PagedDsv4AttentionLayer not supported on Kunlun.");
-}
-
-// CompressorLayer
-Status CompressorLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
-                             std::shared_ptr<Context> context, int rank) {
-  return BaseLayer::Init(parameters, runtime_config, context, rank);
-}
+// CompressorLayer: V4 C4/C128 is unsupported; V4.1 C1/C2 is implemented in compressor_layer.cpp.
 Status CompressorLayer::ForwardPrefillC4(const Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*,
-                                         Tensor*, Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*,
-                                         const Tensor*, Tensor*, bool) {
-  KLLM_THROW("CompressorLayer not supported on Kunlun.");
+                                        Tensor*, Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*,
+                                        const Tensor*, Tensor*, bool) {
+  KLLM_THROW("CompressorLayer::ForwardPrefillC4: the V4 C4/C128 compressor is not implemented on Kunlun.");
 }
 Status CompressorLayer::ForwardPrefillC128(const Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*,
-                                           Tensor*, Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*,
-                                           const Tensor*, Tensor*, bool) {
-  KLLM_THROW("CompressorLayer not supported on Kunlun.");
+                                          Tensor*, Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*,
+                                          const Tensor*, Tensor*, bool) {
+  KLLM_THROW("CompressorLayer::ForwardPrefillC128: the V4 C4/C128 compressor is not implemented on Kunlun.");
 }
 Status CompressorLayer::ForwardDecodeC4(const Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*,
-                                        const Tensor*, const Tensor*, const Tensor*, const Tensor*, Tensor*) {
-  KLLM_THROW("CompressorLayer not supported on Kunlun.");
+                                       const Tensor*, const Tensor*, const Tensor*, const Tensor*, Tensor*) {
+  KLLM_THROW("CompressorLayer::ForwardDecodeC4: the V4 C4 compressor is not implemented on Kunlun.");
 }
 Status CompressorLayer::ForwardDecodeC128(const Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*,
-                                          const Tensor*, const Tensor*, const Tensor*, Tensor*) {
-  KLLM_THROW("CompressorLayer not supported on Kunlun.");
-}
-Status CompressorLayer::ForwardC1(const Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*, Tensor*) {
-  KLLM_THROW("CompressorLayer not supported on Kunlun.");
-}
-Status CompressorLayer::ForwardC2Prefill(const Tensor*, const Tensor*, const Tensor*, const Tensor*, uint32_t,
                                          const Tensor*, const Tensor*, const Tensor*, Tensor*) {
-  KLLM_THROW("CompressorLayer not supported on Kunlun.");
-}
-Status CompressorLayer::ForwardC2Decode(const Tensor*, const Tensor*, const Tensor*, const Tensor*, uint32_t,
-                                        const Tensor*, const Tensor*, const Tensor*, Tensor*) {
-  KLLM_THROW("CompressorLayer not supported on Kunlun.");
-}
-Status CompressorLayer::ForwardIndexerStore(const Tensor*, const Tensor*, float, const Tensor*, const Tensor*,
-                                            const Tensor*) {
-  KLLM_THROW("CompressorLayer not supported on Kunlun.");
-}
-
-// DSparkLayer
-Status DSparkLayer::ForwardCaptureMeanReduce(void*, const void*, int, int, int, int64_t, DataType) {
-  KLLM_THROW("DSparkLayer not supported on Kunlun.");
-}
-Status DSparkLayer::ForwardInjectKV(const void*, const void*, void*, const int64_t*, const void*, const int32_t*, float,
-                                    int, int64_t, int, DataType) {
-  KLLM_THROW("DSparkLayer not supported on Kunlun.");
-}
-Status DSparkLayer::ForwardMarkovEmbedLookup(void*, const uint32_t*, const void*, int, int, DataType) {
-  KLLM_THROW("DSparkLayer not supported on Kunlun.");
-}
-Status DSparkLayer::ForwardLogitsAdd(const void*, const void*, float*, int, int, DataType) {
-  KLLM_THROW("DSparkLayer not supported on Kunlun.");
+  KLLM_THROW("CompressorLayer::ForwardDecodeC128: the V4 C128 compressor is not implemented on Kunlun.");
 }
 
 // MlaOutputGateLayer

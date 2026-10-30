@@ -3,13 +3,16 @@
 ==============================================================================*/
 #pragma once
 
-#ifdef ENABLE_CUDA
-#  include <optional>
+#include <cmath>
+#include <optional>
 
+#ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/alibi/alibi.h"
 #  include "csrc/kernels/nvidia/rotary_embedding/rotary_embedding.h"
 #elif ENABLE_ACL
 #  include "csrc/kernels/ascend/attention/attention.h"
+#elif ENABLE_KUNLUN
+#  include "kernels/kunlun/rotary_embedding/rotary_embedding.h"
 #endif
 
 #include "csrc/utils/quant_type.h"
@@ -18,24 +21,20 @@
 
 namespace ksana_llm {
 
-#ifdef ENABLE_KUNLUN
-// Frees the process-wide neox-format cos/sin caches shared by all attention layers.
-// Not needed for normal shutdown (the driver reclaims device memory on process exit);
-// provided for a future dynamic model unload path.
-void ReleaseNeoxCosSinCache();
-#endif
-
 class AttentionLayer : public BaseLayer {
  public:
   virtual Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                       std::shared_ptr<Context> context, int rank) override;
 
-#ifdef ENABLE_CUDA
-  // for deepseek yarn - static helper functions
-  static float deepseek_yarn_get_mscale(const float scale, const float mscale);
+  // YaRN scaling helpers shared by all attention backends.
+  static float deepseek_yarn_get_mscale(const float scale, const float mscale) {
+    if (scale <= 1.0f) {
+      return 1.0f;
+    }
+    return 0.1f * mscale * std::log(scale) + 1.0f;
+  }
 
-  static float common_yarn_get_mscale(const float scale);
-#endif
+  static float common_yarn_get_mscale(const float scale) { return deepseek_yarn_get_mscale(scale, 1.0f); }
 
  private:
   template <typename T>
@@ -72,7 +71,6 @@ class AttentionLayer : public BaseLayer {
   // Softmax scale applied to q*k. Defaults to the vanilla 1/sqrt(head_size) baseline in InitT and is
   // overridden only by conventions that deviate from it (DeepSeek YaRN, NO_ROPE temperature tuning).
   float attn_scale_ = 0.0f;
-  bool attn_scale_initialized_ = false;  // Tracks whether attn_scale_ has been explicitly set
   // TODO(winminkong): the matmul op will be removed from mla attn in the subsequent steps.
   QuantMode mm_quant_mode_;
 
@@ -95,20 +93,7 @@ class AttentionLayer : public BaseLayer {
 #endif
 
 #ifdef ENABLE_KUNLUN
-  // Two layouts of the SAME RoPE table (not two different RoPE variants) — the
-  // standalone and the fused kernels require different memory layouts:
-  //   cos_sin_cache_ptr_      [max_pos, rotary_dim]     — half cos | half sin, one
-  //                                                        value per frequency. Consumed by
-  //                                                        infer_ops::rotary_embedding_neox.
-  //   cos_sin_cache_neox_ptr_ [2, 1, max_pos, rotary_dim] — separate cos/sin planes, each
-  //                                                        frequency duplicated across both
-  //                                                        halves (full-width). Required by
-  //                                                        infer_ops::split_norm_rope_neox.
-  // Both are derived from the same base_/rotary_dim, so they stay numerically consistent.
-  // The neox one is only built when a fused QK-norm path is active; it is shared across
-  // all layers via g_neox_cache_map (see layers/kunlun/attention_layer.cpp).
-  void* cos_sin_cache_ptr_ = nullptr;
-  void* cos_sin_cache_neox_ptr_ = nullptr;
+  std::optional<kunlun::RotaryEmbedding> rotary_embedding_klx_;
 
   // Fused split(QKV)+RoPE for models WITHOUT QK-Norm (infer_ops::split_rotary_embedding).
   // Reads KLLM_KUNLUN_FUSE_SPLIT_ROPE once; enabled unless explicitly set to "0".
@@ -118,7 +103,7 @@ class AttentionLayer : public BaseLayer {
   bool split_rope_fusion_failed_ = false;
 #endif
 
-  bool no_rope_;
+  bool no_rope_ = false;
   size_t attn_temperature_tuning_;
   size_t floor_scale_;
 };
@@ -159,5 +144,12 @@ Status InitYarnRotaryEmbedding(std::optional<llm_kernels::nvidia::RotaryEmbeddin
                                const RoPEScalingFactor& rope_scaling_factor_config, void* cos_sin_cache_ptr,
                                float rope_theta, int rope_head_dim, int max_seq_len, int head_dim, int n_heads,
                                bool is_neox, cudaStream_t stream);
+#elif ENABLE_KUNLUN
+// Cache dtype is independent of the compute dtype.
+Status InitYarnRotaryEmbedding(std::optional<kunlun::RotaryEmbedding>& rotary_embedding_klx,
+                               const RoPEScalingFactor& rope_scaling_factor_config, void* cos_sin_cache_ptr,
+                               float rope_theta, int rope_head_dim, int max_seq_len, int head_dim, int n_heads,
+                               bool is_neox, Stream& stream, DataType cache_dtype = TYPE_FP32,
+                               xpytorch::xpu::api::Context* cast_context = nullptr);
 #endif
 }  // namespace ksana_llm

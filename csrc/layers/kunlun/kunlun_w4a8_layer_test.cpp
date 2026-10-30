@@ -28,9 +28,9 @@
 #include "kernels/kunlun/attention_kernel_wrapper.h"
 #include "kernels/kunlun/moe_kernel_wrapper.h"
 #include "kernels/kunlun/quant_gemm_wrapper.h"
+#include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
 #include "layers/batched_matmul_layer.h"
 #include "layers/flash_mla_attention_layer.h"
-#include "layers/kunlun/host_fp_helpers.h"
 #include "layers/kunlun_int8_matmul_layer.h"
 #include "layers/kunlun_moe_layer.h"
 #include "layers/kunlun_rmsnorm_split_col_layer.h"
@@ -203,15 +203,6 @@ class TestableBatchedMatMulLayer : public BatchedMatMulLayer {
   }
 };
 
-class TestableKunlunInt8MatMulLayer : public KunlunInt8MatMulLayer {
- public:
-  void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype) {
-    context_ = ctx;
-    rank_ = 0;
-    inter_data_type_ = dtype;
-  }
-};
-
 class TestableFlashMlaAttentionLayer : public FlashMlaAttentionLayer {
  public:
   void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype, size_t max_tokens) {
@@ -236,7 +227,7 @@ class TestableFlashMlaAttentionLayer : public FlashMlaAttentionLayer {
     max_position_embeddings_ = kMaxPositionEmbeddings;
     base_ = 10000.0f;
     is_causal_ = true;
-    no_rope_ = false;
+    rotary_embedding_klx_.reset();
 
     q_lora_rank_ = kQLoraRank;
     kv_lora_rank_ = kKvLoraRank;
@@ -258,15 +249,22 @@ class TestableFlashMlaAttentionLayer : public FlashMlaAttentionLayer {
       const size_t kQkHeadDim = kQkNopeHeadDim + kQkRopeHeadDim;
       const size_t elem_size = (dtype == DataType::TYPE_FP32) ? 4 : 2;
       const size_t region_a_elems =
-          max_chunked_kv_tokens_ * (kKvLoraRank + kQkRopeHeadDim +
-                                    kNumHeads * (kQkNopeHeadDim + kVHeadDim + kQkHeadDim + kVHeadDim));
+          max_chunked_kv_tokens_ *
+          (kKvLoraRank + kQkRopeHeadDim + kNumHeads * (kQkNopeHeadDim + kVHeadDim + kQkHeadDim + kVHeadDim));
       EXPECT_EQ(ws_bytes, region_a_elems * elem_size) << "workspace must be Region A only (no Region B)";
     }
     workspace_buffer_ =
         std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, std::vector<size_t>{ws_bytes});
   }
 
-  void SetCosSinCache(void* ptr) { cos_sin_cache_ptr_ = ptr; }
+  void SetCosSinCache(void* ptr) {
+    kunlun::RotaryEmbeddingParam params;
+    params.rotary_dim = qk_rope_head_dim_;
+    params.max_position_embeddings = max_position_embeddings_;
+    params.base = base_;
+    rotary_embedding_klx_.emplace();
+    rotary_embedding_klx_->SetConfig(ptr, params);
+  }
   void SetFastBf16(bool v) { enable_fast_xbfp16_attn_ = v; }
 };
 
@@ -294,7 +292,7 @@ class TestablePagedMlaAttentionLayer : public PagedMlaAttentionLayer {
     max_position_embeddings_ = kMaxPositionEmbeddings;
     base_ = 10000.0f;
     is_causal_ = true;
-    no_rope_ = false;
+    rotary_embedding_klx_.reset();
 
     q_lora_rank_ = kQLoraRank;
     kv_lora_rank_ = kKvLoraRank;
@@ -306,7 +304,14 @@ class TestablePagedMlaAttentionLayer : public PagedMlaAttentionLayer {
     block_size_ = kBlockTokenNum * (kKvLoraRank + kQkRopeHeadDim) * sizeof(uint16_t);
   }
 
-  void SetCosSinCache(void* ptr) { cos_sin_cache_ptr_ = ptr; }
+  void SetCosSinCache(void* ptr) {
+    kunlun::RotaryEmbeddingParam params;
+    params.rotary_dim = qk_rope_head_dim_;
+    params.max_position_embeddings = max_position_embeddings_;
+    params.base = base_;
+    rotary_embedding_klx_.emplace();
+    rotary_embedding_klx_->SetConfig(ptr, params);
+  }
   void SetFastBf16(bool v) { enable_fast_xbfp16_attn_ = v; }
 };
 
@@ -933,8 +938,15 @@ TEST_F(KunlunW4A8LayerTest, Int8MatMulBf16) {
 
   w_tensor.weight_scales = &scale_tensor;
 
-  TestableKunlunInt8MatMulLayer layer;
-  layer.SetupForTest(context_, TYPE_BF16);
+  context_->global = std::make_shared<GlobalContext>(1, 1, 1, nullptr);
+  RuntimeConfig runtime_config;
+  runtime_config.inter_data_type = TYPE_BF16;
+  runtime_config.max_step_token_num = kM;
+  KunlunInt8MatMulLayer layer;
+  ASSERT_TRUE(layer.Init({size_t{kK}}, runtime_config, context_, 0).OK());
+  auto workspace = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_INT8,
+                                            std::vector<size_t>{layer.GetWorkspaceSize()});
+  ASSERT_TRUE(layer.SetWorkspaceBuffer(workspace).OK());
 
   std::vector<Tensor> outputs = {y_tensor};
   Status status = layer.Forward(&x_tensor, &w_tensor, &outputs[0]);
@@ -3337,7 +3349,8 @@ TEST_F(KunlunW4A8LayerTest, PagedMlaAttentionFastBf16) {
 // ═══════════════════════════════════════════════════════════════════════════════
 TEST_F(KunlunW4A8LayerTest, MoeW4A8LayerForwardEp8) {
   // ── Config (Kimi-K2.6 W4A8 model parameters) ───────────────────────────────
-  constexpr int kNumTokens = 64;
+  // Prefill-sized scratch exceeds P800's L3 capacity and must stay in workspace.
+  constexpr int kNumTokens = 2048;
   constexpr int kTopK = 8;
   constexpr int kNumExpertsTotal = 384;  // n_routed_experts (Kimi-K2.6)
   constexpr int kEpSize = 64;            // 2的幂，减少local expert数以控制耗时
@@ -3430,10 +3443,16 @@ TEST_F(KunlunW4A8LayerTest, MoeW4A8LayerForwardEp8) {
                      /*scoring_func=*/"sigmoid", /*norm_topk_prob=*/true, /*routed_scaling_factor=*/2.827f,
                      /*num_expert_group=*/1, /*topk_group=*/1, /*use_e_score_correction_bias=*/true);
 
-  // Allocate workspace
+  // Allocate exactly the reported capacity, plus a guard to detect overruns.
   size_t ws_bytes = layer.GetWorkspaceSize();
-  auto ws_buffer = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, std::vector<size_t>{ws_bytes});
-  layer.SetWorkspaceBuffer(ws_buffer);
+  constexpr size_t kGuardBytes = 256;
+  auto ws_buffer =
+      std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, std::vector<size_t>{ws_bytes + kGuardBytes});
+  ASSERT_TRUE(layer.SetWorkspaceBuffer(ws_buffer).OK());
+  std::vector<uint8_t> guard(kGuardBytes, 0x5A);
+  MemcpyAsync(ws_buffer->GetPtr<uint8_t>() + ws_bytes, guard.data(), kGuardBytes, MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
 
   // ── Forward ───────────────────────────────────────────────────────────────────
   //   [0] hidden_states [m, H]
@@ -3478,6 +3497,49 @@ TEST_F(KunlunW4A8LayerTest, MoeW4A8LayerForwardEp8) {
   }
   EXPECT_EQ(finite_count, kNumTokens * kHidden) << "Output contains NaN/Inf";
   EXPECT_GT(nonzero_count, 0) << "All output elements are zero";
+
+  // Build individually synchronized references, then enqueue changing token
+  // counts on one workspace without intervening synchronization. Every result
+  // must survive reuse of the scratch by later forwards, including an empty one.
+  const std::vector<size_t> token_counts = {1, 63, 0, 32, 64, kNumTokens};
+  std::vector<Tensor> queued_outputs;
+  std::vector<std::vector<uint16_t>> references;
+  queued_outputs.reserve(token_counts.size());
+  for (size_t tokens : token_counts) {
+    hidden_tensor.shape[0] = tokens;
+    gating_tensor.shape[0] = tokens;
+    queued_outputs.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                                std::vector<size_t>{std::max(tokens, size_t{1}), kHidden});
+    ASSERT_TRUE(layer
+                    .Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor, &eplb_map, &queued_outputs.back(),
+                             &dummy_ws, &bias_tensor)
+                    .OK());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    references.emplace_back(tokens * kHidden);
+    if (tokens != 0) {
+      Memcpy(references.back().data(), queued_outputs.back().GetPtr<void>(),
+             references.back().size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+    }
+  }
+  for (size_t i = 0; i < token_counts.size(); ++i) {
+    hidden_tensor.shape[0] = token_counts[i];
+    gating_tensor.shape[0] = token_counts[i];
+    ASSERT_TRUE(layer
+                    .Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor, &eplb_map, &queued_outputs[i],
+                             &dummy_ws, &bias_tensor)
+                    .OK());
+  }
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  for (size_t i = 0; i < token_counts.size(); ++i) {
+    SCOPED_TRACE(token_counts[i]);
+    EXPECT_EQ(queued_outputs[i].shape, (std::vector<size_t>{token_counts[i], kHidden}));
+    if (token_counts[i] == 0) continue;
+    std::vector<uint16_t> actual(references[i].size());
+    Memcpy(actual.data(), queued_outputs[i].GetPtr<void>(), actual.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+    EXPECT_EQ(actual, references[i]);
+  }
+  Memcpy(guard.data(), ws_buffer->GetPtr<uint8_t>() + ws_bytes, kGuardBytes, MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(guard, std::vector<uint8_t>(kGuardBytes, 0x5A));
 
   printf(
       "MoeW4A8LayerForward ep=8: tokens=%d experts_per_node=%d experts_total=%d topk=%d hidden=%d inter=%d finite=%d "

@@ -116,7 +116,7 @@ if(WITH_KUNLUN)
       set(_obj ${CMAKE_CURRENT_BINARY_DIR}/kunlun_${kernel_name}.device.o)
       add_custom_command(OUTPUT ${_obj}
         COMMAND ${XPU_CLANG} -std=c++17 -O2
-          --target=x86_64-baidu-linux-gnu --xpu-arch=xpu3 -fPIC
+          --target=x86_64-baidu-linux-gnu --xpu-arch=xpu3 --xpu-builtin-lib -fPIC
           -c ${xpu_src} -o ${_obj}
         DEPENDS ${xpu_src}
         COMMENT "XPU-CLANG: ${kernel_name}.xpu")
@@ -135,6 +135,7 @@ if(WITH_KUNLUN)
     endif()
 
     file(GLOB kunlun_launcher_SRCS ${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/*_launcher.cpp)
+    file(GLOB kunlun_launcher_HDRS ${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/*_launcher.h)
     foreach(launcher_src ${kunlun_launcher_SRCS})
       get_filename_component(launcher_name ${launcher_src} NAME_WE)
       set(_obj ${CMAKE_CURRENT_BINARY_DIR}/kunlun_${launcher_name}.o)
@@ -146,7 +147,7 @@ if(WITH_KUNLUN)
           -I${PROJECT_SOURCE_DIR}/csrc
           ${_xpu_host_isystem}
           -c ${launcher_src} -o ${_obj}
-        DEPENDS ${launcher_src} ${kunlun_xpu_SRCS}
+        DEPENDS ${launcher_src} ${kunlun_xpu_SRCS} ${kunlun_launcher_HDRS}
         COMMENT "XPU-CLANG (launcher): ${launcher_name}")
       list(APPEND kunlun_xpu_OBJS ${_obj})
     endforeach()
@@ -155,6 +156,8 @@ if(WITH_KUNLUN)
     if(kunlun_xpu_OBJS)
       set(_kunlun_ar ${CMAKE_CURRENT_BINARY_DIR}/libkunlun_xpu_kernels.a)
       add_custom_command(OUTPUT ${_kunlun_ar}
+        # ar rcs retains unlisted members; recreate the archive to drop removed kernels.
+        COMMAND ${CMAKE_COMMAND} -E remove -f ${_kunlun_ar}
         COMMAND ${CMAKE_AR} rcs ${_kunlun_ar} ${kunlun_xpu_OBJS}
         DEPENDS ${kunlun_xpu_OBJS}
         COMMENT "AR: libkunlun_xpu_kernels.a")

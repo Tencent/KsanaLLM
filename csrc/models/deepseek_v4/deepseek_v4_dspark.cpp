@@ -119,7 +119,8 @@ Status DeepSeekV4DSparkLayer::InjectKV(Tensor& kv_buffer, ForwardingContext& for
 
   return dspark_layer_->ForwardInjectKV(kv_local.GetPtr<void>(), kv_norm_weight_.GetPtr<void>(), kcache_ptr,
                                         positions_ptr, cos_sin_cache_ptr_, raw_out_loc_ptr, layernorm_eps_,
-                                        dp_total_tokens, swa_block_size, page_bits_, kv_cache_dtype_);
+                                        dp_total_tokens, swa_block_size, page_bits_, kv_cache_dtype_,
+                                        mqa_shared->layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>()[0]);
 }
 
 }  // namespace ksana_llm

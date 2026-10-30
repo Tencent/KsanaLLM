@@ -4,8 +4,9 @@
 
 #include "modules/attention/sparse_mla_indexer.h"
 
-#include "layers/flash_sparse_mla_indexer_layer.h"
-#include "layers/paged_sparse_mla_indexer_layer.h"
+#ifdef ENABLE_KUNLUN
+#  include "layers/kunlun/dsv4_indexer_layer.h"
+#endif
 #include "models/base/attention_meta/attention_meta.h"
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "models/base/attention_meta/indexer_attention_meta.h"
@@ -43,11 +44,13 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
         hierarchical_mode_ = dsv41_cfg->IsCandidateSourceLayer(layer_idx_) ? 1 : 2;
       }
     }
+#ifndef ENABLE_KUNLUN
     KLLM_CHECK_WITH_INFO(
         !(v41_compress_ratio_ == 1 && hierarchical_mode_ == 0),
         fmt::format("SparseMlaIndexer: V4.1 ratio-1 index-source layer {} requires the hierarchical top-k "
                     "(candidate_source_layer >= 0 and this layer at/after it)",
                     layer_idx_));
+#endif
   }
 
   // Initialize dimensions from model config
@@ -111,8 +114,17 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   }
 
   // Initialize flash and paged indexer layers with local layer index
-  flash_sparse_mla_indexer_layer_ = std::make_unique<FlashSparseMlaIndexerLayer>();
-  paged_sparse_mla_indexer_layer_ = std::make_unique<PagedSparseMlaIndexerLayer>();
+#ifdef ENABLE_KUNLUN
+  if (dsv41_cfg != nullptr) {
+    flash_sparse_mla_indexer_layer_ = std::make_unique<FlashDsv4IndexerLayer>();
+    paged_sparse_mla_indexer_layer_ = std::make_unique<PagedDsv4IndexerLayer>();
+  } else {
+#endif
+    flash_sparse_mla_indexer_layer_ = std::make_unique<FlashSparseMlaIndexerLayer>();
+    paged_sparse_mla_indexer_layer_ = std::make_unique<PagedSparseMlaIndexerLayer>();
+#ifdef ENABLE_KUNLUN
+  }
+#endif
 
   std::vector<std::any> indexer_param;
   indexer_param.push_back(static_cast<int>(n_heads_));                                      // n_heads
@@ -142,8 +154,7 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   flash_sparse_mla_indexer_layer_->SetWorkspaceBuffer(
       creation_context.workspace_mgr->GetWorkspace(flash_sparse_mla_indexer_layer_->GetWorkspaceSize()));
 
-  indexer_param.push_back(
-      static_cast<int>(attn_config.layer_info.max_decode_tokens_per_req));  // 18: max_decode_tokens_per_req
+  indexer_param.push_back(static_cast<int>(attn_config.layer_info.max_decode_tokens_per_req));
   paged_sparse_mla_indexer_layer_->Init(indexer_param, creation_context.runtime_config, creation_context.context,
                                         creation_context.rank);
   paged_sparse_mla_indexer_layer_->SetWorkspaceBuffer(
@@ -189,9 +200,20 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
     auto& dsv41_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta());
     CompressorV41SharedAttentionMeta& v41_shared = dsv41_shared.compressor_v41;
     STATUS_CHECK_RETURN(compressor_layer_->ForwardIndexerStore(
-        &k_indexer_tensors[0], &k_norm_weight_, k_norm_eps_, &v41_shared.positions_tensor,
+        &k_indexer_tensors[0], &k_norm_weight_, k_norm_eps_,
+#ifdef ENABLE_KUNLUN
+        // The indexer token of a ratio-2 pair stands for the group, so it rotates at the pair's
+        // even base position; the compressor builder uploads that mirror alongside the position.
+        v41_compress_ratio_ == 2 ? &v41_shared.positions_minus1_i64_tensor : &v41_shared.positions_i64_tensor,
+#else
+        &v41_shared.positions_tensor,
+#endif
         &model_input->GetSharedAttentionMeta().GetDSA()->layer_indexer_kv_cache_ptr,
+#ifdef ENABLE_KUNLUN
+        v41_compress_ratio_ == 2 ? &v41_shared.c2_out_loc_i64_tensor : &v41_shared.c1_out_loc_i64_tensor));
+#else
         v41_compress_ratio_ == 2 ? &v41_shared.c2_out_loc_tensor : &v41_shared.c1_out_loc_tensor));
+#endif
   }
 
   // Step 2: Compute weights = weights_proj(x)
@@ -257,7 +279,6 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
 
     std::vector<Tensor> context_output_tensors = {topk_indices.GetView({dp_context_tokens, topk_indices.shape[1]})};
     auto& flash_dsa = *model_input->GetFlashMeta().GetDSA();
-    auto* typed = static_cast<FlashSparseMlaIndexerLayer*>(flash_sparse_mla_indexer_layer_.get());
     FlashSparseMlaIndexerLayer::FlashSparseMlaIndexerParams fparams;
     fparams.q = &context_q_indexer;
     fparams.k = &context_k_indexer;
@@ -271,6 +292,15 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
     fparams.seq_len_offset = &flash_indexer->compressed_seq_len_offset_tensor;
     fparams.block_table = &model_input->GetFlashMeta().block_table;
     fparams.cu_seq_len_end = &flash_indexer->cu_seq_len_end_tensor;
+#ifdef ENABLE_KUNLUN
+    fparams.cu_seq_len_end_host = &flash_indexer->cu_seq_len_end_host;
+    fparams.chunk_meta = &flash_indexer->chunk_meta_tensor;
+    fparams.chunk_meta_host = &flash_indexer->chunk_meta_host;
+    fparams.chunk_meta_offsets = &flash_indexer->chunk_meta_offsets;
+    fparams.attn_head_dim = v41_compress_ratio_ == 0
+                                ? 0
+                                : static_cast<int>(forwarding_context.GetForwardingBuffers()->base_cfg->size_per_head);
+#endif
     fparams.cu_seq_len_k_start = &flash_indexer->cu_seq_len_k_start_tensor;
     fparams.cu_seq_len_k_end = &flash_indexer->cu_seq_len_k_end_tensor;
     fparams.batch_indices = &flash_indexer->batch_indices_tensor;
@@ -315,7 +345,7 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       fparams.hierarchical_candidate_blocks = &dsa_shared->hierarchical_candidate_blocks;
       fparams.cu_seq_len_blocks = &flash_indexer->cu_seq_len_blocks_tensor;
     }
-    STATUS_CHECK_RETURN(typed->Forward(fparams, &context_output_tensors[0]));
+    STATUS_CHECK_RETURN(flash_sparse_mla_indexer_layer_->Forward(fparams, &context_output_tensors[0]));
   }
 
   if (dp_decode_tokens > 0) {
@@ -340,7 +370,6 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
           topk_indices.GetView({current_tokens, topk_indices.shape[1]}, skip_tokens * topk_indices.shape[1])};
 
       auto& page_dsa = *model_input->GetPagedMetas()[i]->GetDSA();
-      auto* typed = static_cast<PagedSparseMlaIndexerLayer*>(paged_sparse_mla_indexer_layer_.get());
       PagedSparseMlaIndexerLayer::PagedSparseMlaIndexerParams pparams;
       pparams.q = &current_q_indexer;
       pparams.k = &current_k_indexer;
@@ -354,6 +383,13 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       pparams.block_table = &model_input->GetPagedMetas()[i]->block_table;
       pparams.expanded_block_table = &page_dsa.expanded_block_table;
       pparams.cu_seq_len_end = &page_indexer->cu_seq_len_end_tensor;
+#ifdef ENABLE_KUNLUN
+      pparams.cu_seq_len_end_host = &page_indexer->cu_seq_len_end_host;
+      pparams.attn_head_dim =
+          v41_compress_ratio_ == 0
+              ? 0
+              : static_cast<int>(forwarding_context.GetForwardingBuffers()->base_cfg->size_per_head);
+#endif
       pparams.layer_kv_cache_ptr = &model_input->GetSharedAttentionMeta().GetDSA()->layer_indexer_kv_cache_ptr;
       pparams.schedule_meta = &page_dsa.paged_schedule_meta;
       pparams.max_compressed_seq_len = static_cast<int64_t>(page_indexer->max_compressed_seq_len);
@@ -381,9 +417,8 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
                                        : model_input->GetPagedMetas()[i]->block_table_host.data();
         pparams.block_table_host_count = model_input->GetPagedMetas()[i]->block_table_host.size();
         if (model_input->GetPagedMetas()[i]->q_seq_len == 1) {
-          pparams.kpool_state_indices_host = paged_kpool->kpool_state_indices_host.empty()
-                                                 ? nullptr
-                                                 : paged_kpool->kpool_state_indices_host.data();
+          pparams.kpool_state_indices_host =
+              paged_kpool->kpool_state_indices_host.empty() ? nullptr : paged_kpool->kpool_state_indices_host.data();
           pparams.kpool_state_indices_host_count = paged_kpool->kpool_state_indices_host.size();
           pparams.kpool_state_indices = &paged_kpool->kpool_state_indices_tensor;
         } else {
@@ -406,10 +441,7 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
         pparams.hierarchical_candidate_blocks = &current_candidate_blocks;
         pparams.cu_seq_len_blocks = &page_indexer->cu_seq_len_blocks_tensor;
       }
-      STATUS_CHECK_RETURN(typed->Forward(pparams, &current_output_tensors[0]));
-      // shape[2] is the CUDA DSA "meta initialized" flag. PrepareFlashMla only
-      // fills this tensor on CUDA, so on Kunlun it is a default Tensor with an
-      // empty shape. Writing shape[2] there segfaults the first decode step.
+      STATUS_CHECK_RETURN(paged_sparse_mla_indexer_layer_->Forward(pparams, &current_output_tensors[0]));
       if (page_dsa.paged_schedule_meta.shape.size() > 2) {
         page_dsa.paged_schedule_meta.shape[2] = 1;
       }

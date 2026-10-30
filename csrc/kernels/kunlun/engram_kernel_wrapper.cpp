@@ -32,25 +32,46 @@ void KunlunEngramDequant(const void* fp8_data, const void* e8m0_scale, void* bf1
 
 void KunlunEngramCastF16ToBf16(const void* fp16_in, void* bf16_out, int64_t element_num, void* ctx) {
   if (element_num == 0) return;
-  int ret = xdnn::cast<xdnn_fp16, xdnn_bf16>(static_cast<xdnn::Context*>(ctx),
-                                             static_cast<const xdnn_fp16*>(fp16_in),
+  int ret = xdnn::cast<xdnn_fp16, xdnn_bf16>(static_cast<xdnn::Context*>(ctx), static_cast<const xdnn_fp16*>(fp16_in),
                                              static_cast<xdnn_bf16*>(bf16_out), element_num);
   KLLM_CHECK_WITH_INFO(ret == 0, "KunlunEngramCastF16ToBf16: xdnn::cast failed");
 }
 
 void KunlunEngramGate(const void* residual, const void* kv, const void* q_weight, const void* k_weight, void* out,
-                      int token_num, int hc_mult, int hidden_dim, float eps, void* ctx, const int32_t* input_ids,
-                      int32_t image_token_id) {
+                      int token_num, int hc_mult, int hidden_dim, float eps, void* ctx, void* xpu_ctx,
+                      const int32_t* input_ids, int32_t image_token_id, void* workspace) {
   KLLM_CHECK_WITH_INFO(hc_mult == 4, "KunlunEngramGate: infer_ops gate requires hc_mult == 4");
-  KLLM_CHECK_WITH_INFO(!(input_ids != nullptr && image_token_id >= 0),
-                       "KunlunEngramGate: image-token masking is not supported by the infer_ops gate");
   if (token_num == 0) return;
+
+  // TODO(zhongzhicao): 在host判断本序列是否包含image_token_id，跳过不必要的mask和where
+  const bool masked = input_ids != nullptr && image_token_id >= 0;
+  // Keep the original residual until the select, even when out aliases it. Writing the gated result to scratch
+  // avoids copying the full residual before the gate.
+  void* gate_out = masked ? workspace : out;
+  bool* image_mask = nullptr;
+  auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(xpu_ctx);
+  if (masked) {
+    KLLM_CHECK_WITH_INFO(workspace != nullptr, "KunlunEngramGate: image masking needs a workspace");
+    const int64_t elems = static_cast<int64_t>(token_num) * hc_mult * hidden_dim;
+    image_mask = reinterpret_cast<bool*>(static_cast<uint8_t*>(workspace) + elems * sizeof(xdnn_bf16));
+    int ret = XpuEqScalar<int32_t>(xpuctx, input_ids, image_mask, image_token_id, token_num);
+    KLLM_CHECK_WITH_INFO(ret == 0, "KunlunEngramGate: image mask failed");
+  }
+
   // clamp mirrors the CUDA gate's signed-sqrt floor (1e-6).
   int ret = infer_ops::fused_deepseek_v41_engram_gate<xdnn_bf16>(
       static_cast<xdnn::Context*>(ctx), static_cast<const xdnn_bf16*>(residual), static_cast<const xdnn_bf16*>(kv),
-      static_cast<const xdnn_bf16*>(q_weight), static_cast<const xdnn_bf16*>(k_weight), static_cast<xdnn_bf16*>(out),
-      token_num, hc_mult, hidden_dim, eps, /*clamp=*/1e-6f);
+      static_cast<const xdnn_bf16*>(q_weight), static_cast<const xdnn_bf16*>(k_weight),
+      static_cast<xdnn_bf16*>(gate_out), token_num, hc_mult, hidden_dim, eps, /*clamp=*/1e-6f);
   KLLM_CHECK_WITH_INFO(ret == 0, "KunlunEngramGate: fused_deepseek_v41_engram_gate failed");
+
+  if (masked) {
+    // out = image ? residual : gated. The elementwise select allows residual to alias out.
+    ret = XpuWhereSelf<bfloat16>(xpuctx, image_mask, {token_num, 1, 1}, static_cast<const bfloat16*>(residual),
+                                 static_cast<const bfloat16*>(gate_out), static_cast<bfloat16*>(out),
+                                 {token_num, hc_mult, hidden_dim});
+    KLLM_CHECK_WITH_INFO(ret == 0, "KunlunEngramGate: image-row restore failed");
+  }
 }
 
 }  // namespace ksana_llm

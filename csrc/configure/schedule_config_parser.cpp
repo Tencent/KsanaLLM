@@ -1096,6 +1096,12 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
       }
     }
   }
+#ifdef ENABLE_KUNLUN
+  // Kunlun DSV4/V4.1 cache writers and attention kernels use BF16 rows.
+  if (model_config.dsv4_attn != nullptr) {
+    kv_cache_dtype_str = "bf16";
+  }
+#endif
 
   if (runtime_config_.attn_backend_config.use_flashinfer_for_decode) {
     for (size_t layer_idx = 0; layer_idx < model_config.k_scales.size(); ++layer_idx) {
@@ -1108,7 +1114,6 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
     }
   }
 
-  KLLM_LOG_INFO << "Automatically adjust kv_cache.dtype to " << kv_cache_dtype_str;
   // Update kv_cache_dtype based on kv_cache_dtype_str
   auto &kv_cache_dtype = runtime_config_.attn_backend_config.kv_cache_dtype;
   if (kv_cache_dtype_str == "fp8_e4m3") {
@@ -1117,9 +1122,12 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
     kv_cache_dtype = TYPE_FP8_E5M2;
   } else if (kv_cache_dtype_str == "fp8_ds_mla") {
     kv_cache_dtype = TYPE_FP8_DS_MLA;
+  } else if (kv_cache_dtype_str == "bf16") {
+    kv_cache_dtype = TYPE_BF16;
   } else {  // kv_cache_dtype_str == "auto"
     kv_cache_dtype = model_config.weight_data_type;
   }
+  KLLM_LOG_INFO << "Automatically adjust kv_cache.dtype to " << kv_cache_dtype_str;
 
 #ifdef ENABLE_KUNLUN
   if (kunlun_sparse_kv_fallback) {
@@ -1132,12 +1140,17 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
 
   // Update state_dtype of compressor
   if (model_config.dsv4_attn != nullptr) {
+#ifdef ENABLE_KUNLUN
+    // Kunlun must use FP32
+    runtime_config_.compressor_config.state_dtype = TYPE_FP32;
+#else
     // Use BF16 by default
     if (std::getenv("KLLM_USE_FP32_COMPRESSOR")) {
       runtime_config_.compressor_config.state_dtype = TYPE_FP32;
     } else {
       runtime_config_.compressor_config.state_dtype = TYPE_BF16;
     }
+#endif
     KLLM_LOG_INFO << "Automatically adjust state.dtype of compressor to "
                   << GetTypeString(runtime_config_.compressor_config.state_dtype);
   }

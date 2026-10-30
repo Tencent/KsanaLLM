@@ -30,9 +30,14 @@ class KunlunMoeLayer : public BaseMoeLayer {
                  const Tensor* eplb_map, Tensor* output, Tensor* workspace, const Tensor* e_score_bias = nullptr,
                  const Tensor* input_ids = nullptr, const LayerExecContext& exec_ctx = {}) override;
 
+  // VL routing (image-span tokens select experts with vl_correction_bias) is implemented for the
+  // sqrtsoftplus gate via XpuMoeTopkSoftplusSqrt's bias_vl / image_mask arguments.
+  bool SupportsVlRouting() const override { return true; }
+
  private:
   template <typename T>
-  Status ForwardT(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors);
+  Status ForwardT(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
+                  const Tensor* input_ids, const LayerExecContext& exec_ctx);
 
  protected:
   // MoE configuration

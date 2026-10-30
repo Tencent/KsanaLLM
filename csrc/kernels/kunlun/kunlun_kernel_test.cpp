@@ -713,10 +713,10 @@ TEST_F(KunlunKernelWrapperTest, EmbeddingLookupTest) {
   constexpr int64_t token_num = 8, vocab = 32, hidden = 64;
   std::mt19937 rng(55);
   std::uniform_real_distribution<float> wdist(-1.0f, 1.0f);
-  std::uniform_int_distribution<int64_t> idist(0, vocab - 1);
+  std::uniform_int_distribution<int32_t> idist(0, vocab - 1);
 
   std::vector<float> host_weight(vocab * hidden);
-  std::vector<int64_t> host_ids(token_num);
+  std::vector<int32_t> host_ids(token_num);
   for (auto& v : host_weight) v = wdist(rng);
   for (auto& v : host_ids) v = idist(rng);
 
@@ -726,13 +726,13 @@ TEST_F(KunlunKernelWrapperTest, EmbeddingLookupTest) {
     std::memcpy(ref.data() + i * hidden, host_weight.data() + host_ids[i] * hidden, hidden * sizeof(float));
   }
 
-  int64_t* dev_ids;
+  int32_t* dev_ids;
   float *dev_weight, *dev_out;
   std::vector<float> host_out(token_num * hidden);
-  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_ids), token_num * sizeof(int64_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_ids), token_num * sizeof(int32_t), XPU_MEM_MAIN));
   XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_weight), vocab * hidden * sizeof(float), XPU_MEM_MAIN));
   XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_out), token_num * hidden * sizeof(float), XPU_MEM_MAIN));
-  XPU_CHECK(xpu_memcpy(dev_ids, host_ids.data(), token_num * sizeof(int64_t), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_ids, host_ids.data(), token_num * sizeof(int32_t), XPU_HOST_TO_DEVICE));
   XPU_CHECK(xpu_memcpy(dev_weight, host_weight.data(), vocab * hidden * sizeof(float), XPU_HOST_TO_DEVICE));
 
   {
@@ -2970,6 +2970,109 @@ TEST_F(KunlunKernelWrapperTest, CalcLogprobsReturnsTopKInDescendingOrder) {
 
   XPU_CHECK(xpu_free(dev_logits));
   XPU_CHECK(xpu_free(dev_temps));
+}
+
+// ── XpuWhereSelf (bf16, production dtype) ────────────────────────────────────────
+// bf16 is the production inter_data_type (the schedule config requires TYPE_BF16). Values below are small integers,
+// which are exact in bf16, so the reference is exact and EXPECT_EQ is safe.
+namespace {
+uint16_t FloatToBf16Bits(float v) {
+  uint32_t u;
+  std::memcpy(&u, &v, sizeof(u));
+  return static_cast<uint16_t>(u >> 16);  // exact for values with <= 8 significant bits
+}
+float Bf16BitsToFloat(uint16_t b) {
+  uint32_t u = static_cast<uint32_t>(b) << 16;
+  float f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
+}  // namespace
+
+// cond [T,1,1] broadcast over self/other/out [T,hc,D]: the shape the Engram image-row restore uses.
+TEST_F(KunlunKernelWrapperTest, WhereSelfBf16BroadcastTest) {
+  constexpr int64_t T = 4, hc = 4, D = 8;
+  const std::vector<uint8_t> host_cond = {1, 0, 1, 0};
+  const int64_t n = T * hc * D;
+  std::vector<bfloat16> host_self(n), host_other(n), host_out(n);
+  std::vector<float> ref(n);
+  for (int64_t t = 0; t < T; ++t) {
+    for (int64_t j = 0; j < hc * D; ++j) {
+      const int64_t i = t * hc * D + j;
+      const float self_v = static_cast<float>(i % 200 + 1);
+      const float other_v = -static_cast<float>(i % 200 + 1);
+      host_self[i] = FloatToBf16Bits(self_v);
+      host_other[i] = FloatToBf16Bits(other_v);
+      ref[i] = host_cond[t] ? self_v : other_v;
+    }
+  }
+
+  uint8_t* dev_cond;
+  bfloat16 *dev_self, *dev_other, *dev_out;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_cond), T * sizeof(uint8_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_self), n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_other), n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_out), n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_cond, host_cond.data(), T * sizeof(uint8_t), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_self, host_self.data(), n * sizeof(bfloat16), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_other, host_other.data(), n * sizeof(bfloat16), XPU_HOST_TO_DEVICE));
+
+  {
+    XpuTimer timer("XpuWhereSelf<bf16> broadcast", stream);
+    ASSERT_EQ(0, (XpuWhereSelf<bfloat16>(xpuctx, reinterpret_cast<const bool*>(dev_cond), {T, 1, 1}, dev_self,
+                                         dev_other, dev_out, {T, hc, D})));
+  }
+  XPU_CHECK(xpu_memcpy(host_out.data(), dev_out, n * sizeof(bfloat16), XPU_DEVICE_TO_HOST));
+  for (int64_t i = 0; i < n; ++i) {
+    EXPECT_EQ(Bf16BitsToFloat(host_out[i]), ref[i]) << "mismatch at [" << i << "]";
+  }
+
+  XPU_CHECK(xpu_free(dev_cond));
+  XPU_CHECK(xpu_free(dev_self));
+  XPU_CHECK(xpu_free(dev_other));
+  XPU_CHECK(xpu_free(dev_out));
+}
+
+// Same-shape cond (no broadcast), so the kernel's elementwise path is covered separately from broadcasting.
+TEST_F(KunlunKernelWrapperTest, WhereSelfBf16SameShapeTest) {
+  constexpr int64_t T = 3, hc = 4, D = 8;
+  const int64_t n = T * hc * D;
+  std::vector<uint8_t> host_cond(n);
+  std::vector<bfloat16> host_self(n), host_other(n), host_out(n);
+  std::vector<float> ref(n);
+  for (int64_t i = 0; i < n; ++i) {
+    host_cond[i] = (i % 3 == 0) ? 1 : 0;
+    const float self_v = static_cast<float>(i % 100 + 1);
+    const float other_v = -static_cast<float>(i % 100 + 1);
+    host_self[i] = FloatToBf16Bits(self_v);
+    host_other[i] = FloatToBf16Bits(other_v);
+    ref[i] = host_cond[i] ? self_v : other_v;
+  }
+
+  uint8_t* dev_cond;
+  bfloat16 *dev_self, *dev_other, *dev_out;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_cond), n * sizeof(uint8_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_self), n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_other), n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_out), n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_cond, host_cond.data(), n * sizeof(uint8_t), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_self, host_self.data(), n * sizeof(bfloat16), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_other, host_other.data(), n * sizeof(bfloat16), XPU_HOST_TO_DEVICE));
+
+  {
+    XpuTimer timer("XpuWhereSelf<bf16> same-shape", stream);
+    ASSERT_EQ(0, (XpuWhereSelf<bfloat16>(xpuctx, reinterpret_cast<const bool*>(dev_cond), {T, hc, D}, dev_self,
+                                         dev_other, dev_out, {T, hc, D})));
+  }
+  XPU_CHECK(xpu_memcpy(host_out.data(), dev_out, n * sizeof(bfloat16), XPU_DEVICE_TO_HOST));
+  for (int64_t i = 0; i < n; ++i) {
+    EXPECT_EQ(Bf16BitsToFloat(host_out[i]), ref[i]) << "mismatch at [" << i << "]";
+  }
+
+  XPU_CHECK(xpu_free(dev_cond));
+  XPU_CHECK(xpu_free(dev_self));
+  XPU_CHECK(xpu_free(dev_other));
+  XPU_CHECK(xpu_free(dev_out));
 }
 
 }  // namespace ksana_llm

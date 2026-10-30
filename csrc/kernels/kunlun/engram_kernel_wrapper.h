@@ -19,10 +19,14 @@ void KunlunEngramDequant(const void* fp8_data, const void* e8m0_scale, void* bf1
 void KunlunEngramCastF16ToBf16(const void* fp16_in, void* bf16_out, int64_t element_num, void* ctx);
 
 // Engram post-wkv gate: out = residual + gate * value over [token_num, hc_mult, hidden_dim].
-// hc_mult must be 4. The infer_ops gate has no image-token mask, so image_token_id >= 0 with input_ids set
-// is rejected rather than silently un-gated.
+// hc_mult must be 4. `out` may alias `residual`.
+//
+// When input_ids != nullptr and image_token_id >= 0, image rows keep their original residual.
+// Masking requires workspace for token_num * hc_mult * hidden_dim bf16 gate outputs, then token_num bool mask
+// values, without overlap with inputs or out. No workspace is used otherwise.
+// ctx (xdnn::Context) and xpu_ctx (xpytorch::xpu::api::Context) must use the same stream.
 void KunlunEngramGate(const void* residual, const void* kv, const void* q_weight, const void* k_weight, void* out,
-                      int token_num, int hc_mult, int hidden_dim, float eps, void* ctx,
-                      const int32_t* input_ids = nullptr, int32_t image_token_id = -1);
+                      int token_num, int hc_mult, int hidden_dim, float eps, void* ctx, void* xpu_ctx,
+                      const int32_t* input_ids = nullptr, int32_t image_token_id = -1, void* workspace = nullptr);
 
 }  // namespace ksana_llm

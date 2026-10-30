@@ -13,6 +13,8 @@ template <typename T>
 Status CopyLayer::ForwardT(const Tensor& src, Tensor& dst) {
   MemcpyAsync(dst.GetPtr<void>(), src.GetPtr<void>(), src.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
               context_->device->GetPrimaryComputeStream());
+  dst.shape = src.shape;
+  dst.dtype = src.dtype;
   return Status();
 }
 

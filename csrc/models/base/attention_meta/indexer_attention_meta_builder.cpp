@@ -68,7 +68,9 @@ static void PrepareChunk(IndexerSharedAttentionMeta& indexer_shared, IndexerAtte
     const int prefix_len = seq_len - extend_len;
     const int compressed_prefix_len = CompressedKV(prefix_len);
 
-    if (cur_kv_tokens + compressed_prefix_len >= max_chunked_kv_tokens) {
+    // Close a full Q chunk before counting the next request's prefix. Its KV
+    // range must contain only requests that contribute queries to this chunk.
+    if (cur_q_tokens >= max_chunked_q_tokens || cur_kv_tokens + compressed_prefix_len >= max_chunked_kv_tokens) {
       CloseLastChunk(cu_extend_len, cu_compressed_seq_len);
     }
 
@@ -278,6 +280,53 @@ static void PrepareMaxCompressedSeqLen(IndexerAttentionMeta& indexer_meta, Index
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
+#ifdef ENABLE_KUNLUN
+// Reuse NVIDIA's Q boundaries and concatenated KV ranges, but describe each
+// request's Q/K span for the ragged BF16 MQA API. Keep all chunks in one upload.
+static void PrepareKunlunChunkMeta(IndexerAttentionMeta& meta, IndexerSharedAttentionMeta& shared,
+                                   const AttentionBuilderConfig& config) {
+  const auto* q_starts = shared.chunk_token_starts_host.GetPtr<int32_t>();
+  const auto* kv_ranges = shared.chunk_kv_token_ranges_host.GetPtr<int32_t>();
+  auto& packed = meta.chunk_meta_host;
+  auto& offsets = meta.chunk_meta_offsets;
+  const size_t chunks = shared.chunk_token_starts_host.shape[0] - 1;
+  offsets.push_back(0);
+  for (size_t c = 0; c < chunks; ++c) {
+    const int q_start = q_starts[c];
+    const int q_end = q_starts[c + 1];
+    const size_t q_lod_offset = packed.size();
+    packed.push_back(0);
+    for (int row = q_start; row < q_end;) {
+      const int request = meta.batch_indices_host[row];
+      do {
+        ++row;
+      } while (row < q_end && meta.batch_indices_host[row] == request);
+      packed.push_back(row - q_start);
+    }
+    const size_t requests = packed.size() - q_lod_offset - 1;
+    const size_t k_lod_offset = packed.size();
+    packed.push_back(0);
+    for (size_t r = 0; r < requests; ++r) {
+      const int request = meta.batch_indices_host[q_start + packed[q_lod_offset + r]];
+      const size_t request_start = meta.compressed_seq_len_offset_host[request];
+      const size_t request_end = meta.compressed_seq_len_offset_host[request + 1];
+      KLLM_CHECK_WITH_INFO(request_start >= static_cast<size_t>(kv_ranges[2 * c]),
+                           "Indexer chunk must retain the first request's full compressed prefix");
+      const size_t k_end = std::min(request_end, static_cast<size_t>(kv_ranges[2 * c + 1]));
+      KLLM_CHECK(k_end >= request_start);
+      packed.push_back(packed.back() + static_cast<int32_t>(k_end - request_start));
+    }
+    KLLM_CHECK_WITH_INFO(packed[k_lod_offset + requests] == kv_ranges[2 * c + 1] - kv_ranges[2 * c],
+                         "Indexer chunk K LOD must cover its gathered KV range");
+    for (size_t r = 0; r < requests; ++r) {
+      packed.push_back(meta.batch_indices_host[q_start + packed[q_lod_offset + r]]);
+    }
+    offsets.push_back(packed.size());
+  }
+  HostToSharedDevice(packed, shared.chunk_meta_tensor, meta.chunk_meta_tensor, config);
+}
+#endif
+
 void PrepareFlashIndexer(IndexerAttentionMeta& indexer_meta, IndexerSharedAttentionMeta& indexer_shared,
                          const FlashAttentionMeta& flash_meta, const AttentionBuilderConfig& config) {
   indexer_meta.Reset();
@@ -289,6 +338,9 @@ void PrepareFlashIndexer(IndexerAttentionMeta& indexer_meta, IndexerSharedAttent
   PrepareBatchIndices(indexer_meta, indexer_shared, flash_meta.dp_reqs, config);
   PrepareCompressedSeqLenOffset(indexer_meta, indexer_shared, flash_meta.dp_reqs, config);
   PrepareMaxCompressedSeqLen(indexer_meta, indexer_shared, flash_meta.dp_reqs, /*is_paged=*/false);
+#ifdef ENABLE_KUNLUN
+  PrepareKunlunChunkMeta(indexer_meta, indexer_shared, config);
+#endif
 }
 
 void PreparePagedIndexer(IndexerAttentionMeta& indexer_meta, IndexerSharedAttentionMeta& indexer_shared,

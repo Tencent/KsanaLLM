@@ -242,7 +242,8 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
   T* o_prefix = v_out;                // hb1 front (new_v's slot, reused after self-attn)
   T* o_new = o_prefix + merge_elems;  // hb1 back
 
-  const float* cos_sin_cache = reinterpret_cast<const float*>(cos_sin_cache_ptr_);
+  const float* cos_sin_cache =
+      rotary_embedding_klx_ ? reinterpret_cast<const float*>(rotary_embedding_klx_->GetCosSinCache()) : nullptr;
 
   // ── Step 1: split kv, and apply RoPE when the model has a rope tail ────
   // Input:  kv_ptr (升维 kv), q_ptr, latent_cache_ptr (all independent or different buffer)

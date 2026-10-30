@@ -11,15 +11,14 @@
 #include <fstream>
 #include <sstream>
 
-#include "cache_manager/prefix_cache_manager.h"
 #include "cache_manager/default_cache_manager.h"
+#include "cache_manager/prefix_cache_manager.h"
 #include "helpers/block_cache_layout_helper.h"
 #include "helpers/model_test_helper.h"
 #ifdef ENABLE_CUDA
 #  include "kernels/nvidia/kernel_wrapper.h"
-#endif
-#ifdef ENABLE_KUNLUN
-#  include "layers/kunlun/host_fp_helpers.h"
+#elif ENABLE_KUNLUN
+#  include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
 #endif
 #include "layers/cast_layer.h"
 #include "models/base/model_weight.h"
@@ -592,8 +591,7 @@ class MlaTest : public testing::Test {
       std::stringstream light_yaml_content;
       light_yaml_content << light_yaml.rdbuf();
       std::string single_card_yaml_path =
-          (std::filesystem::temp_directory_path() /
-           ("ksana_mla_single_card_" + std::to_string(getpid()) + ".yaml"))
+          (std::filesystem::temp_directory_path() / ("ksana_mla_single_card_" + std::to_string(getpid()) + ".yaml"))
               .string();
       {
         std::ofstream single_card_yaml(single_card_yaml_path);

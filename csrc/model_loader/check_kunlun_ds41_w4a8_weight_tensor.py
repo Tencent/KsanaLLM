@@ -6,7 +6,7 @@
 #
 # Verifies that the weights dumped by the Ksana LLM engine (Kunlun XPU) match the original
 # safetensors checkpoint after the loader's transforms (TP/EP split, wq_a+wkv fusion, gate/up
-# merge, INT4 pack, scale*7 / scale*127, DSpark wo_a host-dequant, etc.).
+# merge, INT4 pack, scale*7 / scale*127, etc.).
 #
 # I/O contract mirrors check_kunlun_kimi_w4a8_weight_tensor.py exactly:
 #   Usage:
@@ -232,18 +232,18 @@ def check_suffix(ctx, suffix, raw, experts, is_stage, rank, dump_path, dump_pref
         return compare(dn(suffix), ctx.get(raw + ".attn.kv_norm.weight"), rank, dump_path, "bf16")
 
     # ---- attention q/kv down-projection ----
-    if not is_stage and suffix == "self_attn.wqkv_a.weight":
-        # Backbone: wq_a + wkv fused along rows, untransposed, replicated.
+    if suffix == "self_attn.wqkv_a.weight":
+        # Backbone and DSpark: wq_a + wkv fused along rows, untransposed, replicated.
         fused = torch.cat([ctx.get(raw + ".attn.wq_a.weight"), ctx.get(raw + ".attn.wkv.weight")], dim=0)
         return compare(dn(suffix), fused, rank, dump_path, "int8")
-    if not is_stage and suffix == "self_attn.wqkv_a.weight_scale_inv":
+    if suffix == "self_attn.wqkv_a.weight_scale_inv":
         s = torch.cat([ctx.get(raw + ".attn.wq_a.scale"), ctx.get(raw + ".attn.wkv.scale")], dim=0)
         return compare(dn(suffix), int8_scale(s), rank, dump_path, "f32")
-    if is_stage and suffix in ("self_attn.wq_a.weight", "self_attn.wkv.weight"):
-        # DSpark stages keep wq_a / wkv un-fused, replicated.
+    if is_stage and suffix == "self_attn.wkv.weight":
+        # InjectKV reads the wkv view of the fused buffer.
         proj = suffix.split(".")[1]
         return compare(dn(suffix), ctx.get(raw + ".attn." + proj + ".weight"), rank, dump_path, "int8")
-    if is_stage and suffix in ("self_attn.wq_a.weight_scale_inv", "self_attn.wkv.weight_scale_inv"):
+    if is_stage and suffix == "self_attn.wkv.weight_scale_inv":
         proj = suffix.split(".")[1]
         return compare(dn(suffix), int8_scale(ctx.get(raw + ".attn." + proj + ".scale")), rank, dump_path, "f32")
 
@@ -257,24 +257,11 @@ def check_suffix(ctx, suffix, raw, experts, is_stage, rank, dump_path, dump_pref
     # ---- wo_a ----
     if suffix == "self_attn.wo_a.weight":
         w = row_slice(ctx.get(raw + ".attn.wo_a.weight"), rank, tp)
-        if is_stage:
-            # DSpark: host-dequantized to bf16 (int8 * ckpt row scale), stays 2-D (no scale dumped).
-            s = row_slice(ctx.get(raw + ".attn.wo_a.scale"), rank, tp).float()
-            return compare(dn(suffix), (w.float() * s).to(torch.bfloat16), rank, dump_path, "bf16_ref")
-        # Backbone: INT8 reshaped to [o_local_groups, o_lora, K] (metadata only).
+        # Backbone and DSpark: INT8 reshaped to [o_local_groups, o_lora, K] (metadata only).
         o_local = ctx.o_groups // tp
         w3 = w.reshape(o_local, ctx.o_lora, w.shape[1])
         return compare(dn(suffix), w3, rank, dump_path, "int8")
     if suffix == "self_attn.wo_a.weight_scale_inv":
-        if is_stage:
-            # Folded into the dequantized weight; the dump must not contain it.
-            tensor_file = os.path.join(dump_path, str(rank), dn(suffix) + ".npy")
-            if os.path.isfile(tensor_file):
-                print("  [FAIL] {} rank {}: stage wo_a scale should not be dumped (folded into dequant)".format(
-                    dn(suffix), rank))
-                return False
-            print("  [OK] {} rank {}: absent as expected (folded into dequantized wo_a)".format(dn(suffix), rank))
-            return True
         s = int8_scale(row_slice(ctx.get(raw + ".attn.wo_a.scale"), rank, tp))
         o_local = ctx.o_groups // tp
         return compare(dn(suffix), s.reshape(o_local, ctx.o_lora, 1), rank, dump_path, "f32")
@@ -289,9 +276,14 @@ def check_suffix(ctx, suffix, raw, experts, is_stage, rank, dump_path, dump_pref
     if suffix == "self_attn.attn_sink":
         return compare_shape_only(dn(suffix), tuple(ctx.get(raw + ".attn.attn_sink").shape), rank, dump_path)
 
-    # ---- compressor (backbone only; standalone, replicated, bf16) ----
-    if suffix in ("self_attn.compressor.norm.weight", "self_attn.compressor.wkv.weight",
-                  "self_attn.compressor.wgate.weight"):
+    # ---- compressor (backbone only; replicated, bf16) ----
+    if suffix == "self_attn.compressor.wkv_gate.weight":
+        # Ratio > 1: concatenate the KV and gate projections along the output rows.
+        fused = torch.cat([ctx.get(raw + ".attn.compressor.wkv.weight"),
+                           ctx.get(raw + ".attn.compressor.wgate.weight")], dim=0)
+        return compare(dn(suffix), fused, rank, dump_path, "bf16")
+    if suffix in ("self_attn.compressor.norm.weight", "self_attn.compressor.wkv.weight"):
+        # Ratio 1 has no gate, so its wkv remains standalone.
         key = raw + ".attn." + suffix[len("self_attn."):]
         if not ctx.has(key):
             print("  [SKIP] {} not in ckpt".format(key))
@@ -308,11 +300,13 @@ def check_suffix(ctx, suffix, raw, experts, is_stage, rank, dump_path, dump_pref
         key = raw + ".attn." + suffix[len("self_attn."):]
         return compare(dn(suffix), ctx.get(key), rank, dump_path, "bf16")
 
-    # ---- engram (backbone only; replicated) ----
+    # ---- engram (backbone only; wkv column-parallel, q/k replicated) ----
     if suffix == "engram.wkv.weight":
-        return compare(dn(suffix), ctx.get(raw + ".engram.wkv.weight"), rank, dump_path, "int8")
+        return compare(dn(suffix), row_slice(ctx.get(raw + ".engram.wkv.weight"), rank, tp),
+                       rank, dump_path, "int8")
     if suffix == "engram.wkv.weight_scale_inv":
-        return compare(dn(suffix), int8_scale(ctx.get(raw + ".engram.wkv.scale")), rank, dump_path, "f32")
+        return compare(dn(suffix), int8_scale(row_slice(ctx.get(raw + ".engram.wkv.scale"), rank, tp)),
+                       rank, dump_path, "f32")
     if suffix in ("engram.q_weight", "engram.k_weight"):
         # suffix is e.g. "engram.q_weight" -> checkpoint key "layers.N.engram.q_weight".
         return compare(dn(suffix), ctx.get(raw + "." + suffix), rank, dump_path, "bf16")
@@ -340,6 +334,8 @@ def check_suffix(ctx, suffix, raw, experts, is_stage, rank, dump_path, dump_pref
         return compare(dn(suffix), ctx.get(raw + ".ffn.gate.weight"), rank, dump_path, "bf16")
     if suffix == "mlp.gate.e_score_correction_bias":
         return compare(dn(suffix), ctx.get(raw + ".ffn.gate.bias").float(), rank, dump_path, "f32")
+    if suffix == "mlp.gate.e_score_correction_bias_vl":
+        return compare(dn(suffix), ctx.get(raw + ".ffn.gate.bias_vl").float(), rank, dump_path, "f32")
 
     # ---- shared expert (gate_up row split, down column split) ----
     if suffix == "mlp.shared_expert.gate_up_proj.weight":
@@ -374,6 +370,9 @@ def check_suffix(ctx, suffix, raw, experts, is_stage, rank, dump_path, dump_pref
         return compare(dn(suffix), ctx.get(raw + ".markov_head.embed.weight"), rank, dump_path, "bf16")
     if is_stage and suffix == "markov_head.markov_w2.weight":
         return compare(dn(suffix), ctx.get(raw + ".markov_head.head.weight"), rank, dump_path, "bf16")
+    if is_stage and suffix == "confidence_head.proj.weight":
+        # The confidence projection is replicated and transposed on every rank.
+        return compare(dn(suffix), ctx.get(raw + ".confidence_head.proj.weight").t(), rank, dump_path, "bf16")
 
     return None  # unknown suffix
 

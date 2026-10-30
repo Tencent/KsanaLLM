@@ -14,6 +14,14 @@ namespace ksana_llm {
 // lookup of the kernel context, the same way the other layers do, so the module never reaches into device ext.
 class EngramLayer : public BaseLayer {
  public:
+#ifdef ENABLE_KUNLUN
+  Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
+              std::shared_ptr<Context> context, int rank) override;
+
+  // Scratch bytes needed from the shared layer workspace.
+  size_t GetWorkspaceSize() override;
+#endif
+
   // Dequantize FP8 e4m3 rows with UE8M0 per-block scales into bf16. `element_num` counts values, not bytes; the
   // scale buffer holds element_num / block_size bytes.
   Status Dequant(const void* fp8_data, const void* e8m0_scale, void* bf16_out, int64_t element_num, int block_size,
@@ -26,6 +34,15 @@ class EngramLayer : public BaseLayer {
   Status Gate(const void* residual, const void* kv, const void* q_weight, const void* k_weight, void* out,
               int token_num, int hc_mult, int hidden_dim, float eps, Stream& stream, const int32_t* input_ids,
               int32_t image_token_id);
+
+#ifdef ENABLE_KUNLUN
+
+ private:
+  // Geometry used to size the workspace.
+  size_t max_token_num_ = 0;
+  size_t hc_mult_ = 0;
+  size_t hidden_units_ = 0;
+#endif
 };
 
 }  // namespace ksana_llm

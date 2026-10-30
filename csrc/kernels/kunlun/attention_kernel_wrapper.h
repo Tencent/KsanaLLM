@@ -13,6 +13,7 @@
 #include <infer_ops_rope.h>  // infer_ops::rotary_embedding_neox
 
 #include <cstdint>
+#include <type_traits>
 
 #include "kernels/kunlun/basic_kernel_wrapper.h"
 
@@ -79,7 +80,7 @@ int XpuSplitNormRopeNeox(xdnn::Context* ctx, const T* qkv, const T* rotary_pos_e
 //
 // qkv: [num_tokens, (head_num + 2*kv_head_num) * head_dim]  (packed input)
 // cos_sin_cache: [max_seqlen, rotary_dim] — the SAME buffer/layout consumed by
-//                XpuRotaryEmbeddingNeox (i.e. cos_sin_cache_ptr_), NOT the
+//                XpuRotaryEmbeddingNeox (compact COS_SIN layout), NOT the
 //                doubled neox cache that XpuSplitNormRopeNeox expects.
 // positions: [num_tokens]
 // q_out: [num_tokens, head_num * head_dim], k_out/v_out: [num_tokens, kv_head_num * head_dim]
@@ -235,5 +236,30 @@ int XpuAttentionMergeState(xdnn::Context* ctx, const T* v_a, const float* s_a, c
 template <typename T>
 int XpuKpeExpand(xdnn::Context* ctx, const T* k_pe, T* v_k, int64_t tokens, int64_t head_num, int64_t v_head_dim,
                  int64_t k_nope_dim, int64_t k_rope_dim);
+
+// ── DeepSeek-V4.1 SWA attention ─────────────────────────────────────────────
+
+// DeepSeek-V4.1 sliding-window attention with optional compressed KV; wraps xfa::hybrid_attention.
+// q/o: [Σ q_seq, head_num, head_dim]; XB input produces BF16 output, otherwise T.
+// win_indices: [Σ q_seq, max_window_size], indexing head_dim-wide rows in the flat win_kv_cache
+//   with pool-block strides included. com_indices similarly indexes com_kv_cache.
+// Window-only: pass nullptr for com_kv_cache/com_indices, 0 for com_topk/max_seq_com_kv,
+//   and a positive compress_ratio.
+// qlod: [batch + 1] cumulative query offsets; kvseqlen: [batch] key lengths.
+//   Both use host arrays with optional device copies.
+// max_logits/lse: optional scratch, [Σ q_seq, head_num] or larger; nullptr is allowed.
+// total_win_cache_token_num/total_com_cache_token_num: cache row counts; -1 enables inference.
+// side_stream: optional gather stream for XB compressed attention; wrapper handles synchronization.
+//   The caller owns a dedicated L3 context; nullptr disables the side stream.
+template <typename T, typename TID = int32_t>
+int XpuHybridAttention(xdnn::Context* ctx, const T* q, const T* win_kv_cache, const TID* win_indices,
+                       const T* com_kv_cache, const TID* com_indices,
+                       std::conditional_t<std::is_same_v<T, xbfloat16_t>, bfloat16, T>* o, float* max_logits,
+                       float* lse, int64_t batch_num, int64_t max_seq_q, int64_t max_seq_kv, int64_t max_seq_com_kv,
+                       int64_t head_num, int64_t head_dim, const TID* qlod, int qlod_len, const TID* qlod_device,
+                       const TID* kvseqlen, int kvseqlen_len, const TID* kvseqlen_device, float softmax_scale,
+                       bool is_causal, int64_t max_window_size, int64_t compress_ratio, int64_t com_topk,
+                       const float* attn_sink, int64_t total_win_cache_token_num, int64_t total_com_cache_token_num,
+                       void* side_stream);
 
 }  // namespace ksana_llm

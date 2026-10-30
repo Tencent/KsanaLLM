@@ -10,8 +10,8 @@
 
 #include "device/device_types.h"  // ksana_llm::float16 / bfloat16 typedefs
 
-// Host-side fp16/bf16 <-> fp32 conversion helpers used by Kunlun attention layers
-// for the host-side RoPE workaround. Templated on KsanaLLM's float16/bfloat16
+// Host-side fp16/bf16 <-> fp32 conversion helpers.
+// Templated on KsanaLLM's float16/bfloat16
 // (both 2-byte typedefs); we operate on the underlying uint16_t bits.
 //
 // fp16 round behaviour matches the prior in-place implementation: truncation of

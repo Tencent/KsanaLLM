@@ -147,7 +147,8 @@ Status PagedMlaAttentionLayer::ForwardT(const PagedMlaAttentionInputs& inputs, T
   }
 
   // Step 3: dpsk_decode_rotary_embedding (in-place on q and k's last rope dims)
-  const float* cos_sin_cache = reinterpret_cast<const float*>(cos_sin_cache_ptr_);
+  const float* cos_sin_cache =
+      rotary_embedding_klx_ ? reinterpret_cast<const float*>(rotary_embedding_klx_->GetCosSinCache()) : nullptr;
   // query: [total_tokens, num_heads, kv_lora_rank + qk_rope_head_dim]
   //   stride = kv_lora_rank + qk_rope_head_dim, offset = kv_lora_rank
   // key: [total_tokens, 1, kv_lora_rank + qk_rope_head_dim]

@@ -15,7 +15,6 @@ std::unique_ptr<SharedAttentionMeta> DeepSeekV41AttentionMetaCreator::CreateShar
   auto meta = std::make_unique<DeepSeekV41SharedAttentionMeta>();
   InitStandardSharedAttentionMeta(*meta);
 
-  const BaseModelConfig& model_config = config_.model_config;
   const RuntimeConfig& runtime_config = config_.runtime_config;
 
   meta->mla.Init(runtime_config, config_.decode_token_num_threshold, config_.rank);
@@ -29,7 +28,7 @@ std::unique_ptr<SharedAttentionMeta> DeepSeekV41AttentionMetaCreator::CreateShar
   if (runtime_config.enable_decoder_swa_bounded_replay) {
 #ifdef ENABLE_CUDA
     meta->late_layer_tail = std::make_unique<DeepSeekV41TailAttentionMetadata>();
-    meta->late_layer_tail->Init(runtime_config, model_config, *meta);
+    meta->late_layer_tail->Init(runtime_config, config_.model_config, *meta);
 #else
     KLLM_CHECK_WITH_INFO(false, "decoder SWA bounded replay requires CUDA");
 #endif

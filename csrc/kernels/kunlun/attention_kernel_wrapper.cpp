@@ -14,11 +14,14 @@
 #include <infer_ops_rope.h>  // infer_ops::rotary_embedding_neox
 
 #include <array>
+#include <cstdlib>
 #include <mutex>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
 
+#include "device/kunlun/xpu_utils.h"
 #include "utils/logger.h"
 
 namespace xfa = baidu::xpu::xfa;
@@ -228,20 +231,17 @@ int XpuFlashAttentionContext(xdnn::Context* ctx, const T* q, const T* k, const T
       /*vsl_type=*/0x10,      // ATTN_LVSL：按 qlod/kvlod 划界的 packed 变长输入
       /*q_maxptr=*/q_maxptr_dev, /*k_maxptr=*/nullptr, /*v_maxptr=*/nullptr, /*o_maxptr=*/nullptr, vo_head_dim,
       reinterpret_cast<const xfa_cache_t*>(k_cache), reinterpret_cast<const xfa_cache_t*>(v_cache),
-      /*k_cache_maxptr=*/nullptr, /*v_cache_maxptr=*/nullptr, block_size, max_blocks_per_seq, prefill_len,
-      block_table, softmax_scale, /*swa_left_size=*/-1, /*swa_right_size=*/-1,
+      /*k_cache_maxptr=*/nullptr, /*v_cache_maxptr=*/nullptr, block_size, max_blocks_per_seq, prefill_len, block_table,
+      softmax_scale, /*swa_left_size=*/-1, /*swa_right_size=*/-1,
       /*softmax_lse=*/nullptr, /*unpadded_lse=*/false, /*attn_sink=*/nullptr);
 
   return ret;
 }
 
-template int XpuFlashAttentionContext<float16, float16, int32_t>(xdnn::Context*, const float16*, const float16*,
-                                                                 const float16*, const float16*, const float16*,
-                                                                 float16*, int64_t, int64_t, int64_t, int64_t, int64_t,
-                                                                 int64_t, int64_t, bool, float, const int32_t*, int,
-                                                                 const int32_t*, int, const int32_t*, int,
-                                                                 const int32_t*, int64_t, int64_t, const int32_t*,
-                                                                 const int32_t*);
+template int XpuFlashAttentionContext<float16, float16, int32_t>(
+    xdnn::Context*, const float16*, const float16*, const float16*, const float16*, const float16*, float16*, int64_t,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool, float, const int32_t*, int, const int32_t*, int,
+    const int32_t*, int, const int32_t*, int64_t, int64_t, const int32_t*, const int32_t*);
 
 // bf16: align with xsglang FA_CONTEXT<bfloat16> — T_BIAS=float, T_GEMM0/1=float, T_EW=float
 // (full fp32 accumulator; "tfloat32 miss accuracy in xhpc0204" per xsglang comment).
@@ -988,5 +988,92 @@ int XpuKpeExpand<float>(xdnn::Context*, const float*, float*, int64_t, int64_t, 
   KLLM_LOG_ERROR << "XpuKpeExpand<float>: fp32 not supported on Kunlun";
   return -1;
 }
+
+// ── DeepSeek-V4.1 SWA attention over an indexed window cache ──────────────────
+
+namespace {
+
+// XFA reads this process-wide switch during host dispatch. Restore it after enqueue.
+class ScopedHybridAttentionMode {
+ public:
+  explicit ScopedHybridAttentionMode(bool multistream) {
+    if (!multistream) return;
+    changed_ = true;
+    const char* old = std::getenv(kEnv);
+    present_ = old != nullptr;
+    if (old) previous_ = old;
+    KLLM_CHECK_WITH_INFO(setenv(kEnv, "3", 1) == 0, "Failed to set hybrid attention mode");
+  }
+  ~ScopedHybridAttentionMode() {
+    if (!changed_) return;
+    if (present_)
+      setenv(kEnv, previous_.c_str(), 1);
+    else
+      unsetenv(kEnv);
+  }
+
+ private:
+  static constexpr const char* kEnv = "XPU_HYBRID_ATTN_USE_GATHER_MULTISTREAM";
+  bool present_ = false;
+  bool changed_ = false;
+  std::string previous_;
+};
+
+}  // namespace
+
+template <typename T, typename TID>
+int XpuHybridAttention(xdnn::Context* ctx, const T* q, const T* win_kv_cache, const TID* win_indices,
+                       const T* com_kv_cache, const TID* com_indices,
+                       std::conditional_t<std::is_same_v<T, xbfloat16_t>, bfloat16, T>* o, float* max_logits,
+                       float* lse, int64_t batch_num, int64_t max_seq_q, int64_t max_seq_kv, int64_t max_seq_com_kv,
+                       int64_t head_num, int64_t head_dim, const TID* qlod, int qlod_len, const TID* qlod_device,
+                       const TID* kvseqlen, int kvseqlen_len, const TID* kvseqlen_device, float softmax_scale,
+                       bool is_causal, int64_t max_window_size, int64_t compress_ratio, int64_t com_topk,
+                       const float* attn_sink, int64_t total_win_cache_token_num, int64_t total_com_cache_token_num,
+                       void* side_stream) {
+  using Tr = MlaPagedAttnTrait<T>;
+  using TO = std::conditional_t<std::is_same_v<T, xbfloat16_t>, xdnn_bf16, typename Tr::TO>;
+
+  xdnn::VectorParam<TID> qlod_param = {const_cast<TID*>(qlod), qlod_len, const_cast<TID*>(qlod_device)};
+  xdnn::VectorParam<TID> kvseqlen_param = {const_cast<TID*>(kvseqlen), kvseqlen_len, const_cast<TID*>(kvseqlen_device)};
+
+  const bool multistream = std::is_same_v<T, xbfloat16_t> && side_stream != nullptr && side_stream != ctx->xpu_stream &&
+                           com_kv_cache != nullptr && com_indices != nullptr && compress_ratio > 0 && com_topk > 0 &&
+                           max_seq_com_kv > 0 && batch_num <= 4096;
+  if (multistream) {
+    const auto ready = ctx->get_multi_stream_ctx()->get_main_stream_event();
+    XPU_CHECK(xpu_event_record(ready, ctx->xpu_stream));
+    XPU_CHECK(xpu_stream_wait_event(side_stream, ready));
+  }
+  int ret;
+  {
+    ScopedHybridAttentionMode mode(multistream);
+    ret = xfa::hybrid_attention<typename Tr::TQ, typename Tr::TKV, TO, typename Tr::TGEMM0, float, TID, 0>(
+        ctx, reinterpret_cast<const typename Tr::TQ*>(q), reinterpret_cast<const typename Tr::TKV*>(win_kv_cache),
+        win_indices, reinterpret_cast<const typename Tr::TKV*>(com_kv_cache), com_indices, xcast_m(o), max_logits, lse,
+        batch_num, max_seq_q, max_seq_kv, max_seq_com_kv, head_num, head_dim, qlod_param, kvseqlen_param, softmax_scale,
+        is_causal, max_window_size, compress_ratio, com_topk, attn_sink, /*q_maxptr=*/nullptr,
+        /*kv_cache_maxptr=*/nullptr, /*o_maxptr=*/nullptr, multistream ? side_stream : nullptr,
+        total_win_cache_token_num, total_com_cache_token_num);
+  }
+  if (multistream) {
+    const auto done = ctx->get_multi_stream_ctx()->get_side_stream_event();
+    XPU_CHECK(xpu_event_record(done, side_stream));
+    XPU_CHECK(xpu_stream_wait_event(ctx->xpu_stream, done));
+  }
+  return ret;
+}
+
+template int XpuHybridAttention<bfloat16, int32_t>(xdnn::Context*, const bfloat16*, const bfloat16*, const int32_t*,
+                                                   const bfloat16*, const int32_t*, bfloat16*, float*, float*, int64_t,
+                                                   int64_t, int64_t, int64_t, int64_t, int64_t, const int32_t*, int,
+                                                   const int32_t*, const int32_t*, int, const int32_t*, float, bool,
+                                                   int64_t, int64_t, int64_t, const float*, int64_t, int64_t, void*);
+template int XpuHybridAttention<xbfloat16_t, int32_t>(xdnn::Context*, const xbfloat16_t*, const xbfloat16_t*,
+                                                      const int32_t*, const xbfloat16_t*, const int32_t*, bfloat16*,
+                                                      float*, float*, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                                      int64_t, const int32_t*, int, const int32_t*, const int32_t*, int,
+                                                      const int32_t*, float, bool, int64_t, int64_t, int64_t,
+                                                      const float*, int64_t, int64_t, void*);
 
 }  // namespace ksana_llm

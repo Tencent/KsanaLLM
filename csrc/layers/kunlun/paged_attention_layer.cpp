@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -19,8 +20,7 @@ namespace ksana_llm {
 
 Status PagedAttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                  std::shared_ptr<Context> context, int rank) {
-  AttentionLayer::Init(parameters, runtime_config, context, rank);
-  return Status();
+  return AttentionLayer::Init(parameters, runtime_config, context, rank);
 }
 
 Status PagedAttentionLayer::Forward(const PagedAttentionInputs& inputs, std::vector<Tensor>& output_tensors) {
@@ -33,7 +33,7 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   // Rebuild the Ascend/ATB-compatible tensor vector from the typed struct so the body below is
   // unchanged. The two QK-Norm weights are appended only when present (size() > 10 gates their use).
   std::vector<Tensor> input_tensors = {
-      *inputs.qkv_tensor,        *inputs.rotary_embedding_pos, *inputs.layers_slot_mapping,
+      *inputs.qkv_tensor,         *inputs.rotary_embedding_pos, *inputs.layers_slot_mapping,
       *inputs.layers_block_table, *inputs.k_cache_blocks_base,  *inputs.v_cache_blocks_base,
       *inputs.context_len_device, *inputs.forward_shape,       *inputs.atb_attention_attr};
   if (inputs.query_layernorm_weight != nullptr && inputs.key_layernorm_weight != nullptr) {
@@ -60,8 +60,7 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   const int64_t qkv_rows = static_cast<int64_t>(input_tensors[0].shape[0]);
   const int64_t prefill_tokens = (qkv_rows > batch_size) ? (qkv_rows - batch_size) : 0;
 
-  output_tensors[0].shape = {static_cast<uint64_t>(prefill_tokens + batch_size),
-                             static_cast<uint64_t>(hidden_units)};
+  output_tensors[0].shape = {static_cast<uint64_t>(prefill_tokens + batch_size), static_cast<uint64_t>(hidden_units)};
   output_tensors[0].dtype = input_tensors[0].dtype;
 
   namespace xpukernel = xpytorch::xpu::api;
@@ -100,26 +99,28 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   T* k_cont = reinterpret_cast<T*>(reinterpret_cast<char*>(workspace) + q_bytes);
   T* v_cont = reinterpret_cast<T*>(reinterpret_cast<char*>(workspace) + q_bytes + kv_bytes);
 
+  const void* cos_sin_cache = rotary_embedding_klx_ ? rotary_embedding_klx_->GetCosSinCache() : nullptr;
+  const bool use_neox_cache = rotary_embedding_klx_.has_value() &&
+                              rotary_embedding_klx_->GetCosSinCacheLayout() == kunlun::CosSinCacheLayout::kNeox;
+
   // Fused path: split(QKV) + RMSNorm(Q,K) + RoPE(Q,K) in one kernel when qk_norm enabled.
   // Norm weights are kept in original dtype (T) — no fp32 cast needed.
   bool use_fused_split_norm_rope = false;
   if constexpr (std::is_same_v<T, float16> || std::is_same_v<T, bfloat16>) {
-    if ((use_qk_norm_ || enable_qk_pre_norm_before_rotary_pos_) && cos_sin_cache_neox_ptr_ != nullptr && !no_rope_ &&
-        input_tensors.size() > 10) {
+    if (!no_rope_ && use_neox_cache && input_tensors.size() > 10) {
       const T* q_norm_weight = input_tensors[9].GetPtr<T>(/*check_nullptr=*/false);
       const T* k_norm_weight = input_tensors[10].GetPtr<T>(/*check_nullptr=*/false);
       if (q_norm_weight != nullptr && k_norm_weight != nullptr) {
         int fused_ret = XpuSplitNormRopeNeox<T>(
-            xctx, qkv_ptr, reinterpret_cast<const T*>(cos_sin_cache_neox_ptr_), q_norm_weight, k_norm_weight, positions,
-            q_cont, k_cont, v_cont, static_cast<int64_t>(total_token_num),
-            static_cast<int64_t>(max_position_embeddings_), static_cast<int64_t>(num_heads_),
-            static_cast<int64_t>(num_kv_heads_), static_cast<int64_t>(head_size_), static_cast<int64_t>(head_size_),
-            layernorm_eps_);
+            xctx, qkv_ptr, reinterpret_cast<const T*>(cos_sin_cache), q_norm_weight, k_norm_weight, positions, q_cont,
+            k_cont, v_cont, static_cast<int64_t>(total_token_num), static_cast<int64_t>(max_position_embeddings_),
+            static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_kv_heads_), static_cast<int64_t>(head_size_),
+            static_cast<int64_t>(head_size_), layernorm_eps_);
         if (fused_ret == 0) {
           use_fused_split_norm_rope = true;
         } else {
-          KLLM_LOG_WARNING << "PagedAttentionLayer: fused split_norm_rope_neox failed (ret=" << fused_ret
-                           << "), falling back to separate kernels";
+          return Status(RET_RUNTIME_FAILED,
+                        "PagedAttentionLayer: fused split_norm_rope_neox failed, ret=" + std::to_string(fused_ret));
         }
       }
     }
@@ -129,9 +130,10 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
     // Skipped for total_token_num == 1, where the split below is already a
     // zero-copy pointer alias and fusing would only add a QKV round-trip.
     if (!use_fused_split_norm_rope && !split_rope_fusion_failed_ && IsSplitRopeFusionEnabled() && !use_qk_norm_ &&
-        !enable_qk_pre_norm_before_rotary_pos_ && !no_rope_ && cos_sin_cache_ptr_ != nullptr && total_token_num > 1) {
-      int fused_ret = XpuSplitRopeNeox<T>(xctx, qkv_ptr, reinterpret_cast<const T*>(cos_sin_cache_ptr_), positions,
-                                          q_cont, k_cont, v_cont, static_cast<int64_t>(total_token_num),
+        !enable_qk_pre_norm_before_rotary_pos_ && !no_rope_ && rotary_embedding_klx_.has_value() &&
+        total_token_num > 1) {
+      int fused_ret = XpuSplitRopeNeox<T>(xctx, qkv_ptr, reinterpret_cast<const T*>(cos_sin_cache), positions, q_cont,
+                                          k_cont, v_cont, static_cast<int64_t>(total_token_num),
                                           static_cast<int64_t>(max_position_embeddings_),
                                           static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_kv_heads_),
                                           static_cast<int64_t>(head_size_), static_cast<int64_t>(head_size_));
@@ -143,6 +145,11 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
                          << "), permanently falling back to separate kernels for this layer";
       }
     }
+  }
+
+  // The single NeoX table cannot be read by the compact-cache fallback kernel.
+  if (!use_fused_split_norm_rope && !no_rope_ && use_neox_cache) {
+    return Status(RET_RUNTIME_FAILED, "PagedAttentionLayer: NeoX cos/sin layout requires QK-norm fusion weights");
   }
 
   if (!use_fused_split_norm_rope) {
@@ -195,14 +202,14 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
 
     // 2. RoPE
     if constexpr (std::is_same_v<T, float16> || std::is_same_v<T, bfloat16>) {
-      if (!no_rope_ && cos_sin_cache_ptr_ != nullptr) {
+      if (!no_rope_ && rotary_embedding_klx_.has_value() && !use_neox_cache) {
         const int rot_dim = head_size_;
         int rope_ret =
-            XpuRotaryEmbeddingNeox<T>(xctx, positions, q_cont, k_cont, reinterpret_cast<const T*>(cos_sin_cache_ptr_),
+            XpuRotaryEmbeddingNeox<T>(xctx, positions, q_cont, k_cont, reinterpret_cast<const T*>(cos_sin_cache),
                                       rot_dim, num_heads_, num_kv_heads_, head_size_, total_token_num);
 
         KLLM_CHECK_WITH_INFO(rope_ret == 0,
-            fmt::format("PagedAttentionLayer: XpuRotaryEmbeddingNeox failed, ret={}", rope_ret));
+                             fmt::format("PagedAttentionLayer: XpuRotaryEmbeddingNeox failed, ret={}", rope_ret));
       }
     }
   }  // end !use_fused_split_norm_rope

@@ -16,12 +16,15 @@
 #  include <optional>
 #  include <set>
 #  include <string>
+#  include <unordered_map>
+#  include <utility>
 #  include <vector>
 
 #  include "fmt/core.h"
 #  include "model_loader/config_parser/model_config_parser.h"
+#  include "model_loader/file_loader/model_file_loader.h"
 #  include "model_loader/model_loader_utils.h"
-#  include "model_loader/weight_loader/model_weight_loader.h"
+#  include "model_loader/weight_loader/model_weight_loader_factory.h"
 #  include "nlohmann/json.hpp"
 
 #  include "models/deepseek_v41/deepseek_v41_config.h"
@@ -43,10 +46,9 @@ using namespace ksana_llm;
 static const char* kDs41ModelDir = "/data1/models/DeepSeek-V4.1-Flash-KLX-INT4-31025";
 
 // TP/EP shard this test materializes. The process stays pinned to one physical XPU (whatever the
-// context's DeviceContext binds), but the weight loader is told to slice rank 3's shard via
-// LoadWeight's dev_rank_override. Rank 3 (the last TP rank) is deliberately not rank 0: rank 0's
-// slice starts at offset 0 and would hide any bug in the per-rank offset arithmetic, which a
-// non-zero rank exercises.
+// context's DeviceContext binds), while this test passes rank 3 directly to ProcessModelWeights
+// and PostProcessModelWeights. Rank 3 (the last TP rank) is deliberately not rank 0: rank 0's slice
+// starts at offset 0 and would hide any bug in the per-rank offset arithmetic.
 static constexpr int kShardRank = 3;
 
 // Backbone layer range to load: [0, 24]. DeepSeek-V4.1-Flash has no dense/MoE boundary to pivot
@@ -63,6 +65,70 @@ static constexpr int16_t kUpperLayerIdx = 24;
 // than this, but dumping only these keeps the npy output (and the alignment run) small and focused.
 static const std::set<int> kTargetBackboneLayers = {0, 1, 2, 14, 20, 24};
 static constexpr int kNumDsparkStages = 3;
+
+// Keep single-card shard selection local to this test. The production LoadWeight entry point
+// always loads the current device's rank; the lower-level loader already accepts a shard rank.
+static Status LoadShardWeightsForTest(const std::shared_ptr<BaseModelConfig>& model_config,
+                                      const std::shared_ptr<Environment>& env, const std::shared_ptr<Context>& context,
+                                      int shard_rank, std::unordered_map<std::string, Tensor>& device_weights) {
+  std::shared_ptr<BaseModelWeightLoader> weight_loader;
+  STATUS_CHECK_RETURN(ModelWeightLoaderFactory::CreateModelWeightLoader(model_config->model_arch, model_config, env,
+                                                                        context, weight_loader));
+
+  std::string model_type;
+  STATUS_CHECK_RETURN(GetModelTypeFromArchitecture(model_config->model_arch, model_type));
+  STATUS_CHECK_RETURN(
+      weight_loader->InitRegexPatterns(model_config->model_dir, model_type, model_config->model_format));
+
+  std::vector<std::string> model_files;
+  STATUS_CHECK_RETURN(GetModelFileList(model_config->model_dir, model_files));
+  STATUS_CHECK_RETURN(FilterModelFormatFiles(model_config->model_format, model_files));
+  STATUS_CHECK_RETURN(weight_loader->FilterModelFiles(model_files));
+
+  // Safetensor tensors may reference mmap storage, including weights carried across files.
+  // Keep every file loader alive through postprocessing.
+  std::vector<FileLoader> file_loaders;
+  file_loaders.reserve(model_files.size());
+  std::unordered_map<std::string, Tensor> left_host_weights;
+  auto& stream = context->device->GetMemoryManageStream();
+  for (const auto& model_file : model_files) {
+    auto& file_loader = file_loaders.emplace_back(model_file);
+    std::vector<std::string> weight_names;
+    STATUS_CHECK_RETURN(file_loader.LoadWeightNames(model_config->model_format, weight_names));
+    STATUS_CHECK_RETURN(weight_loader->FilterWeightNames(weight_names));
+
+    std::unordered_map<std::string, Tensor> model_weights;
+    STATUS_CHECK_RETURN(file_loader.LoadModelWeights(model_config->model_format, weight_names, model_weights));
+    STATUS_CHECK_RETURN(weight_loader->PreProcessModelWeights(model_weights));
+
+    // Match production ordering: strip the VLM prefix before regex-based name mapping.
+    const std::string vlm_prefix = "language_model.";
+    std::vector<std::string> keys_to_rename;
+    for (const auto& [key, tensor] : model_weights) {
+      if (key.compare(0, vlm_prefix.size(), vlm_prefix) == 0) {
+        keys_to_rename.push_back(key);
+      }
+    }
+    for (const auto& old_key : keys_to_rename) {
+      auto node = model_weights.extract(old_key);
+      node.key() = old_key.substr(vlm_prefix.size());
+      model_weights.insert(std::move(node));
+    }
+    STATUS_CHECK_RETURN(weight_loader->GetCustomWeightMap(model_config->model_dir, model_type, model_weights,
+                                                          model_config->model_format));
+
+    model_weights.insert(left_host_weights.begin(), left_host_weights.end());
+    left_host_weights.clear();
+    Status status = weight_loader->ProcessModelWeights(model_weights, shard_rank, device_weights, left_host_weights);
+    StreamSynchronize(stream);
+    STATUS_CHECK_RETURN(status);
+  }
+
+  Status status = weight_loader->PostProcessModelWeights(device_weights, shard_rank);
+  StreamSynchronize(stream);
+  STATUS_CHECK_RETURN(status);
+  return Status();
+}
 
 // Absolute directory containing the running test binary, e.g.
 // .../builds/<COMMIT_ID>/build_kunlun/bin. Used as the tensor-dump root instead
@@ -90,15 +156,13 @@ static std::filesystem::path GetExecutableDir() {
 // intended output dtype so it can be asserted in C++ where the Tensor still carries its DataType.
 // Returns std::nullopt for names we deliberately do not pin (e.g. attn_sink, which is the one weight
 // not yet aligned with xsglang): the loop then skips the dtype assertion for that name rather than
-// guessing. `num_layer` separates backbone layers from the DSpark stages (layer_idx >= num_layer),
-// whose wo_a is host-dequantized to BF16. The categories mirror check_kunlun_ds41_w4a8_weight_tensor.py:
+// guessing. Backbone and DSpark stages use the same attention layout. The categories mirror the Python checker:
 //   - expert_map (EP routing table, not a model weight)                   : INT32
 //   - *.weight_scale_inv / e_score_correction_bias / hc_* tables          : FP32 (cast in loader)
-//   - norm / layernorm / router gate / compressor wkv&wgate / engram q&k  : BF16 (kept 16-bit)
-//   - indexer wk / weights_proj / embed_tokens / lm_head / markov         : BF16
-//   - DSpark-stage self_attn.wo_a.weight (host-dequantized)               : BF16
+//   - norm / layernorm / router gate / compressor wkv_gate / engram q&k   : BF16 (kept 16-bit)
+//   - indexer wk / weights_proj / embed_tokens / lm_head / markov / confidence head : BF16
 //   - every other quantized *.weight (wqkv_a/wq_b/wo_a/wo_b/experts/...)   : INT8 (W4A8 packed)
-static std::optional<DataType> GetExpectedWeightDtype(const std::string& name, int num_layer) {
+static std::optional<DataType> GetExpectedWeightDtype(const std::string& name) {
   auto contains = [&](const char* s) { return name.find(s) != std::string::npos; };
   auto ends_with = [&](const std::string& suffix) {
     return name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
@@ -122,11 +186,9 @@ static std::optional<DataType> GetExpectedWeightDtype(const std::string& name, i
     return DataType::TYPE_FP32;
   }
 
-  // DSpark stages host-dequantize wo_a to BF16 (int8 * ckpt row scale). Backbone wo_a stays INT8.
+  // Backbone and DSpark wo_a both stay INT8.
   if (contains("self_attn.wo_a.weight")) {
-    const int layer_idx = GetLayerIdxFromName(name);
-    return (layer_idx >= num_layer) ? std::optional<DataType>(DataType::TYPE_BF16)
-                                    : std::optional<DataType>(DataType::TYPE_INT8);
+    return DataType::TYPE_INT8;
   }
 
   // BF16 group. "norm" covers input_layernorm / post_attention_layernorm / q_norm / kv_norm /
@@ -137,13 +199,14 @@ static std::optional<DataType> GetExpectedWeightDtype(const std::string& name, i
   if (ends_with("mlp.gate.weight")) {  // MoE router gate (not the fused gate_up_proj).
     return DataType::TYPE_BF16;
   }
-  if (contains("embed_tokens") || contains("lm_head") || contains("markov")) {
+  if (contains("embed_tokens") || contains("lm_head") || contains("markov") ||
+      ends_with("confidence_head.proj.weight")) {
     return DataType::TYPE_BF16;
   }
-  // Standalone (un-fused) KV compressor projections and the replicated Engram q/k projections stay
-  // bf16 on KUNLUN; the indexer's bf16 projections likewise.
-  if (contains("compressor.wkv") || contains("compressor.wgate") || contains("engram.q_weight") ||
-      contains("engram.k_weight") || contains("indexer.wk.weight") || contains("indexer.weights_proj")) {
+  // Both the fused wkv_gate and the ratio-1 wkv stay bf16 on KUNLUN, as do the replicated
+  // Engram q/k and indexer projections.
+  if (contains("compressor.wkv") || contains("engram.q_weight") || contains("engram.k_weight") ||
+      contains("indexer.wk.weight") || contains("indexer.weights_proj")) {
     return DataType::TYPE_BF16;
   }
 
@@ -205,7 +268,7 @@ class KunlunDs41LoaderTest : public testing::Test {
     Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config);
     parallel_basic_config_ = runtime_config.parallel_basic_config;
 
-    // Single-card test: load weights for rank 0 with TP/EP from yaml config.
+    // Bind streams to the current physical XPU; shard selection happens in LoadShardWeightsForTest.
     context_ = std::make_shared<Context>();
     context_->global.reset(new GlobalContext(parallel_basic_config_.tensor_parallel_size,
                                              parallel_basic_config_.attn_data_parallel_size, 1, env));
@@ -293,8 +356,8 @@ TEST_F(KunlunDs41LoaderTest, TestDs41WeightLoaderAndVerify) {
   // The backbone span [kLowerLayerIdx, kUpperLayerIdx] must fit inside the model; the DSpark stages
   // sit just above num_layer and are brought in through the nextn range below.
   ASSERT_LT(static_cast<int>(kUpperLayerIdx), static_cast<int>(model_config->num_layer))
-      << "layer range [" << kLowerLayerIdx << ", " << kUpperLayerIdx << "] must fall within the backbone (num_layer="
-      << model_config->num_layer << ").";
+      << "layer range [" << kLowerLayerIdx << ", " << kUpperLayerIdx
+      << "] must fall within the backbone (num_layer=" << model_config->num_layer << ").";
   ASSERT_GT(model_config->num_nextn_predict_layers, 0u)
       << "DeepSeek-V4.1 must declare DSpark/MTP stages (num_nextn_predict_layers>0) for this test.";
 
@@ -311,8 +374,8 @@ TEST_F(KunlunDs41LoaderTest, TestDs41WeightLoaderAndVerify) {
   pipeline_config.lower_nextn_layer_idx = static_cast<int16_t>(num_layer);
   pipeline_config.upper_nextn_layer_idx = static_cast<int16_t>(num_layer + num_stages - 1);
   env->SetPipelineConfig(pipeline_config);
-  KLLM_LOG_INFO << "DeepSeek-V4.1 partial load: backbone range [" << kLowerLayerIdx << ", " << kUpperLayerIdx
-                << "] + " << num_stages << " DSpark stage(s) at [" << num_layer << ", " << (num_layer + num_stages - 1)
+  KLLM_LOG_INFO << "DeepSeek-V4.1 partial load: backbone range [" << kLowerLayerIdx << ", " << kUpperLayerIdx << "] + "
+                << num_stages << " DSpark stage(s) at [" << num_layer << ", " << (num_layer + num_stages - 1)
                 << "], materializing shard rank " << kShardRank << "." << std::endl;
 
   // The production loader has a built-in debug dump to a fixed /data1 path (DumpDeepSeekV41LayerWeights
@@ -320,12 +383,11 @@ TEST_F(KunlunDs41LoaderTest, TestDs41WeightLoaderAndVerify) {
   // directory, isolated per build. Restored in the lambda's absence by process exit.
   ::setenv("KLLM_DISABLE_DS41_WEIGHT_DUMP", "1", /*overwrite=*/1);
 
-  ModelWeightLoader weight_loader(env, context_);
-  std::shared_ptr<ModelWeight> dev_weight = std::make_shared<ModelWeight>();
-  // Shard as rank kShardRank even though the process is pinned to a single physical XPU.
-  status = weight_loader.LoadWeight(model_config, dev_weight, /*dev_rank_override=*/kShardRank);
-  EXPECT_TRUE(status.OK());
-  EXPECT_TRUE(dev_weight);
+  ASSERT_LT(static_cast<size_t>(kShardRank), parallel_basic_config_.tensor_parallel_size);
+  std::unordered_map<std::string, Tensor> device_weights;
+  status = LoadShardWeightsForTest(model_config, env, context_, kShardRank, device_weights);
+  ASSERT_TRUE(status.OK()) << status.GetMessage();
+  ASSERT_FALSE(device_weights.empty());
 
   // Build the set of absolute layer indices we dump: the target backbone layers that fell inside the
   // loaded range, plus the DSpark stages (num_layer + {0..num_stages-1}).
@@ -344,13 +406,12 @@ TEST_F(KunlunDs41LoaderTest, TestDs41WeightLoaderAndVerify) {
   // dtype-blind by construction; the Tensor here still carries its real DataType, so assert it.
   // (Shape/value are validated by check_kunlun_ds41_w4a8_weight_tensor.py.) Global tensors
   // (layer_idx < 0: embed/lm_head/norm) are always checked.
-  for (const std::string& weight_name : dev_weight->GetWeightNames()) {
+  for (const auto& [weight_name, weight_tensor] : device_weights) {
     const int layer_idx = GetLayerIdxFromName(weight_name);
     if (layer_idx >= 0 && target_layers.count(layer_idx) == 0) {
       continue;
     }
-    const Tensor& weight_tensor = dev_weight->GetWeightTensor(weight_name);
-    std::optional<DataType> expected_dtype = GetExpectedWeightDtype(weight_name, num_layer);
+    std::optional<DataType> expected_dtype = GetExpectedWeightDtype(weight_name);
     if (!expected_dtype.has_value()) {
       continue;  // intentionally un-pinned (e.g. attn_sink)
     }
@@ -375,13 +436,13 @@ TEST_F(KunlunDs41LoaderTest, TestDs41WeightLoaderAndVerify) {
     std::filesystem::create_directories(rank_dump_path);
 
     size_t dumped = 0;
-    for (const std::string& weight_name : dev_weight->GetWeightNames()) {
+    for (const auto& [weight_name, loaded_tensor] : device_weights) {
       const int layer_idx = GetLayerIdxFromName(weight_name);
       // Dump per-layer tensors only for target layers; always dump global tensors (layer_idx < 0).
       if (layer_idx >= 0 && target_layers.count(layer_idx) == 0) {
         continue;
       }
-      Tensor weight_tensor = dev_weight->GetWeightTensor(weight_name);
+      Tensor weight_tensor = loaded_tensor;
 
       std::filesystem::path tensor_data_file = rank_dump_path;
       tensor_data_file /= weight_name + ".npy";

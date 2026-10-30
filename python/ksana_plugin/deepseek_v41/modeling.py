@@ -3,11 +3,60 @@
 # ==============================================================================
 """Torch vision tower for DeepSeek-V4.1."""
 
+import os
 from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+
+@lru_cache(maxsize=1)
+def _is_kunlun() -> bool:
+    """Mirrors the platform detection in utilize/env_setup:
+    XPU_VISIBLE_DEVICES set, or torch_xmlir importable -> Kunlun;
+    otherwise NVIDIA.
+    """
+    if os.environ.get("XPU_VISIBLE_DEVICES") is not None:
+        return True
+    try:
+        from importlib.util import find_spec
+
+        if find_spec("torch_xmlir") is not None:
+            return True
+    except (ImportError, ValueError):
+        pass
+    return False
+
+
+@lru_cache(maxsize=1)
+def _unfold_enabled() -> bool:
+    """Whether Aligner may use F.unfold (im2col).
+
+    F.unfold is not implemented on KLX/XPU, where the equivalent
+    reshape+permute block gather must be used instead (the only option
+    there).
+    """
+    return not _is_kunlun()
+
+
+@lru_cache(maxsize=1)
+def _flash_attn_func():
+    """Non-materializing attention for the ViT on Kunlun, or None on NVIDIA.
+
+    On XPU, F.scaled_dot_product_attention falls back to the math path, which
+    builds the full [heads, N, N] score matrix plus softmax/where copies of it.
+    For a 1512x1134 image (N = 8748 patches, 16 heads) that is ~21 GiB of
+    transient memory per layer. flash_attn_func (provided by xpu_flash_attn on
+    Kunlun) computes the same attention without the N x N buffer (~18 MiB peak).
+    No fallback on Kunlun: a missing kernel must fail loudly, not silently drop
+    the image.
+    """
+    if not _is_kunlun():
+        return None
+    from flash_attn import flash_attn_func
+
+    return flash_attn_func
 
 
 @lru_cache(maxsize=16)
@@ -80,6 +129,15 @@ class Attention(nn.Module):
         )
         q = _apply_rotary(q, cos, sin)
         k = _apply_rotary(k, cos, sin)
+        flash_attn_func = _flash_attn_func()
+        if flash_attn_func is not None:
+            # [N, H, D] -> [1, N, H, D]; full (non-causal) attention, same scale as SDPA.
+            output = flash_attn_func(
+                q.unsqueeze(0).contiguous(),
+                k.unsqueeze(0).contiguous(),
+                v.unsqueeze(0).contiguous(),
+            )[0]
+            return self.wo(output.reshape(num_tokens, -1))
         output = F.scaled_dot_product_attention(
             q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1)
         )
@@ -163,8 +221,22 @@ class Aligner(nn.Module):
         ratio = self.downsample_ratio
         x = x.view(n_h, n_w, -1).permute(2, 0, 1)
         x = F.pad(x, (0, -n_w % ratio, 0, -n_h % ratio))
-        x = F.unfold(x.unsqueeze(0), ratio, stride=ratio)
-        x = x.squeeze(0).transpose(0, 1)
+        if _unfold_enabled():
+            x = F.unfold(x.unsqueeze(0), ratio, stride=ratio)
+            x = x.squeeze(0).transpose(0, 1)
+        else:
+            # r x r non-overlapping block gather. Equivalent to
+            #   F.unfold(x[None], r, stride=r)[0].T
+            # but F.unfold (im2col) is not implemented on KLX/XPU, so express
+            # the same (C, kh, kw)-major, row-major-block layout with
+            # reshape+permute.
+            c, hp, wp = x.shape
+            bh, bw = hp // ratio, wp // ratio
+            x = (
+                x.reshape(c, bh, ratio, bw, ratio)
+                .permute(1, 3, 0, 2, 4)
+                .reshape(bh * bw, c * ratio * ratio)
+            )
         return self.w2(F.gelu(self.w1(x)))
 
 

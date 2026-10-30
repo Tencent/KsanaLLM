@@ -529,7 +529,7 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
       STATUS_CHECK_RETURN(dspark_layer_->ForwardCaptureMeanReduce(
           dspark_hidden_tensor_.template GetPtr<uint8_t>() + dspark_slot * hidden_bytes,
           residual_buffer[0].template GetPtr<void>(), residual_buffer[0].shape[0], base_model_config_->mhc->hc_mult,
-          base_model_config_->hidden_units, dst_pitch, residual_buffer[0].dtype));
+          base_model_config_->hidden_units, dst_pitch));
       ++dspark_slot;
     }
 

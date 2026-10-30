@@ -148,7 +148,7 @@ Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
 template <typename SCALAR_T>
 static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data,
                                PagedSparseMlaIndexerLayer::PagedWorkspace& workspace, int rank, int n_heads,
-                               int head_dim, int block_size, int block_stride, int layer_index, int max_seq_len) {
+                               int head_dim, int block_size, int64_t block_stride, int layer_index, int max_seq_len) {
   const int next_n = input_data.total_q_tokens / input_data.batch_size;
   const Tensor* block_table_tensor = next_n > ksana_llm::nvidia::kDeepGemmMaxQSeqLen
                                          ? input_data.expanded_block_table_tensor

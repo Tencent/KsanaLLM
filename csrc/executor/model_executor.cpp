@@ -36,9 +36,7 @@ void ModelExecutor::SetModelInstance(std::shared_ptr<ModelInstance> model_instan
   model_instance_ = model_instance;
 }
 
-void ModelExecutor::SetModelWeight(std::shared_ptr<BaseWeight> model_weight) {
-  model_weight_ = model_weight;
-}
+void ModelExecutor::SetModelWeight(std::shared_ptr<BaseWeight> model_weight) { model_weight_ = model_weight; }
 
 void ModelExecutor::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager) {
   block_allocator_manager_ = block_allocator_manager;
@@ -75,8 +73,8 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
   if (need_profile) {
     SetModelPerfSyncOps(model_input->schedule_output->model_perf_config.sync_ops);
   }
-  const bool need_tensor_save = model_input->schedule_output &&
-                                model_input->schedule_output->model_perf_config.tensor_save.enabled;
+  const bool need_tensor_save =
+      model_input->schedule_output && model_input->schedule_output->model_perf_config.tensor_save.enabled;
   ProfileMetrics* profile_root = ResolveProfileRoot(model_input, model_output);
   ForwardPerfMetrics* current_sub = nullptr;
   int64_t forward_begin_ns = 0;
@@ -101,7 +99,8 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
       model_instance_->Forward(model_weight_, InferStage::kDecode, model_input->reqs, hidden_unit,
                                model_input->run_mode, slot, prev_ring_dev, gpu_input_already_prepared);
 #elif defined(ENABLE_KUNLUN)
-  if (kunlun_mixed_forward_) {
+  // DSpark consumes the full batch even when mixed main/draft forwarding is disabled.
+  if (kunlun_mixed_forward_ || model_input->run_mode == RunMode::kDSpark) {
     // KUNLUN single mixed forward for BOTH kMain and kNextN (CUDA-aligned). reqs are already ordered
     // [prefill | decode] by ReorderInferRequests; attention routes per request by GetType(), so the
     // prefill (flash) and decode (paged) segments run in one pass instead of two sub-forwards.

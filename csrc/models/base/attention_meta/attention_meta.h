@@ -8,6 +8,9 @@
 
 #include "runtime/forward_request.h"
 #include "utils/tensor.h"
+#ifdef ENABLE_CUDA
+#  include "kernels/nvidia/deepseek_deepgemm_wrapper.h"
+#endif
 
 namespace ksana_llm {
 
@@ -65,6 +68,12 @@ struct MLAAttentionMeta {
 
 // DSA-specific per-batch attention input tensors.
 struct DSAAttentionMeta {
+#ifdef ENABLE_CUDA
+  static constexpr int kMaxQueriesPerBlockTableRow = nvidia::kDeepGemmMaxQSeqLen;
+#else
+  static constexpr int kMaxQueriesPerBlockTableRow = 1;
+#endif
+
   Tensor paged_schedule_meta;
   Tensor store_out_loc;
   Tensor expanded_block_table;

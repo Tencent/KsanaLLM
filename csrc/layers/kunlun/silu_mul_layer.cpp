@@ -11,7 +11,7 @@
 #include "device/kunlun/kunlun_device_context_impl.h"
 #include "kernels/kunlun/basic_kernel_wrapper.h"
 #include "kernels/kunlun/moe_kernel_wrapper.h"
-#include "layers/kunlun/host_fp_helpers.h"
+#include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
 
 namespace ksana_llm {
 namespace {

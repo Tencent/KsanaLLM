@@ -72,8 +72,6 @@ Status Eagle3LlamaDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
     // rest of this function identical between the two cases. CopyLayer launches a copy kernel on KUNLUN,
     // where a DMA MemcpyAsync is not ordered against this stream's surrounding kernels.
     STATUS_CHECK_RETURN(copy_layer_->Forward(&aux_hidden, &residual_buffer[0]));
-    residual_buffer[0].shape = aux_hidden.shape;
-    residual_buffer[0].dtype = aux_hidden.dtype;
   }
 
   // reduce_buffer is free until attention writes into it, so it can hold the normed hidden state.

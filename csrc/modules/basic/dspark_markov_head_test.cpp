@@ -13,7 +13,16 @@
 
 namespace ksana_llm {
 
-class DSparkMarkovHeadTest : public testing::Test {
+#ifdef ENABLE_KUNLUN
+static bfloat16 MarkovTestBf16(float value) {
+  uint32_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  bits += 0x7fff + ((bits >> 16) & 1);
+  return static_cast<bfloat16>(bits >> 16);
+}
+#endif
+
+class DSparkMarkovHeadTest : public testing::TestWithParam<bool> {
  protected:
   void SetUp() override {
     model_config->hidden_units = 128;
@@ -22,6 +31,7 @@ class DSparkMarkovHeadTest : public testing::Test {
     model_config->weight_data_type = TYPE_BF16;
     runtime_config.inter_data_type = TYPE_BF16;
     runtime_config.max_step_token_num = 16;
+    runtime_config.use_fast_bfp16_fc = GetParam();
     runtime_config.parallel_basic_config.tensor_parallel_size = 1;
 
     Singleton<Environment>::GetInstance()->SetBaseModelConfig(model_config);
@@ -31,9 +41,11 @@ class DSparkMarkovHeadTest : public testing::Test {
     context->global.reset(new GlobalContext(1, 1, 1, Singleton<Environment>::GetInstance()));
     context->global->InitDistributedConfig();
 
-    ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
     context->device = std::make_shared<DeviceContext>(1);
+#ifdef ENABLE_CUDA
+    ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
     context->device->ext->InitNcclParam(nccl_uid);
+#endif
   }
 
   void TearDown() override {}
@@ -49,15 +61,19 @@ class DSparkMarkovHeadTest : public testing::Test {
   template <typename T>
   void FillDevice(Tensor& tensor, const std::vector<float>& src) {
     Tensor host(MemoryLocation::LOCATION_HOST, tensor.dtype, tensor.shape);
+#ifdef ENABLE_KUNLUN
+    for (size_t i = 0; i < src.size(); ++i) host.GetPtr<bfloat16>()[i] = MarkovTestBf16(src[i]);
+#else
     std::vector<float> src_copy = src;
     CopyVectorToHostTensor(host, tensor.dtype, src_copy);
+#endif
     Memcpy(tensor.GetPtr<void>(), host.GetPtr<void>(), tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
   }
 };
 
 // Full-path Forward with tp=1 (model_comm_ is null so AllGathers are skipped).
 // Verifies embed lookup + w2 matmul + out = cast<float>(bf16 logits) + bias against a CPU reference.
-TEST_F(DSparkMarkovHeadTest, ForwardBf16Tp1) {
+TEST_P(DSparkMarkovHeadTest, ForwardBf16Tp1) {
   SetDevice(0);
   buffer_mgr.SetRank(0);
 
@@ -67,16 +83,20 @@ TEST_F(DSparkMarkovHeadTest, ForwardBf16Tp1) {
   const std::string w1_name = "markov_head.markov_w1.weight";
   const std::string w2_name = "markov_head.markov_w2.weight";
 
-  // Weights: markov_w1 [V, R] (embed lookup table), markov_w2 [R, V] (Linear stores as [in, out],
-  // transposed from the file layout [V, R] by the weight loader).
+  // markov_w1 is [V, R]; markov_w2 keeps [V, R] on Kunlun and is transposed to [R, V] on CUDA.
   auto fake_weight = std::make_shared<FakeWeight>(0);
   fake_weight->CreateWeight(w1_name, {V, R}, TYPE_BF16, MemoryLocation::LOCATION_DEVICE);
+#ifdef ENABLE_KUNLUN
+  fake_weight->CreateWeight(w2_name, {V, R}, TYPE_BF16, MemoryLocation::LOCATION_DEVICE);
+#else
   fake_weight->CreateWeight(w2_name, {R, V}, TYPE_BF16, MemoryLocation::LOCATION_DEVICE);
+#endif
 
   RandomGenerator<float> gen(42);
   std::vector<float> w1_host(V * R), w2_host(V * R);
   for (auto& v : w1_host) v = gen(-0.1f, 0.1f);
   for (auto& v : w2_host) v = gen(-0.1f, 0.1f);
+#ifndef ENABLE_KUNLUN
   // Transpose w2_host from logical [V, R] to device [R, V] before filling.
   std::vector<float> w2_host_transposed(V * R);
   for (size_t v = 0; v < V; v++) {
@@ -84,10 +104,15 @@ TEST_F(DSparkMarkovHeadTest, ForwardBf16Tp1) {
       w2_host_transposed[r * V + v] = w2_host[v * R + r];
     }
   }
+#endif
   Tensor w1 = fake_weight->GetModelWeights(w1_name);
   Tensor w2 = fake_weight->GetModelWeights(w2_name);
   FillDevice<bfloat16>(w1, w1_host);
+#ifdef ENABLE_KUNLUN
+  FillDevice<bfloat16>(w2, w2_host);
+#else
   FillDevice<bfloat16>(w2, w2_host_transposed);
+#endif
 
   LayerCreationContext creation_ctx;
   creation_ctx.Init(fake_weight, context, 0, pipeline_config, runtime_config, &buffer_mgr);
@@ -118,7 +143,15 @@ TEST_F(DSparkMarkovHeadTest, ForwardBf16Tp1) {
 
   // CPU reference: bias[b, v] = sum_r bf16(w1[tok, r]) * bf16(w2[v, r]);
   // out[b, v] = bf16(logits[b, v]) + bias.
-  auto to_bf16 = [](float f) { return static_cast<float>(static_cast<bfloat16>(f)); };
+  auto to_bf16 = [](float f) {
+#ifdef ENABLE_KUNLUN
+    uint32_t bits = static_cast<uint32_t>(MarkovTestBf16(f)) << 16;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+#else
+    return static_cast<float>(static_cast<bfloat16>(f));
+#endif
+  };
   for (size_t b = 0; b < B; b++) {
     uint32_t tok = token_ids_host[b];
     for (size_t v = 0; v < V; v++) {
@@ -131,5 +164,45 @@ TEST_F(DSparkMarkovHeadTest, ForwardBf16Tp1) {
     }
   }
 }
+
+TEST_P(DSparkMarkovHeadTest, RejectsMismatchedVocabBeforeDeviceAccess) {
+  const size_t V = model_config->vocab_size, R = 16;
+  auto weights = std::make_shared<FakeWeight>(0);
+  weights->CreateWeight("w1", {V, R}, TYPE_BF16, MemoryLocation::LOCATION_DEVICE);
+#ifdef ENABLE_KUNLUN
+  weights->CreateWeight("w2", {V - 1, R}, TYPE_BF16, MemoryLocation::LOCATION_DEVICE);
+#else
+  weights->CreateWeight("w2", {R, V - 1}, TYPE_BF16, MemoryLocation::LOCATION_DEVICE);
+#endif
+  LayerCreationContext creation_ctx;
+  creation_ctx.Init(weights, context, 0, pipeline_config, runtime_config, &buffer_mgr);
+  DSparkMarkovHead head("w1", "w2", creation_ctx, DEFAULT_LINEAR_BACKEND);
+  Tensor logits, output, scratch;
+  logits.shape = {1, V};
+  EXPECT_THROW(head.Forward(nullptr, 1, logits, output, scratch), std::runtime_error);
+}
+
+#ifdef ENABLE_KUNLUN
+TEST_P(DSparkMarkovHeadTest, RejectsNonBf16EmbeddingWeights) {
+  auto weights = std::make_shared<FakeWeight>(0);
+  weights->CreateWeight("w1", {32, 16}, TYPE_FP16, MemoryLocation::LOCATION_DEVICE);
+  weights->CreateWeight("w2", {32, 16}, TYPE_BF16, MemoryLocation::LOCATION_DEVICE);
+  LayerCreationContext creation_ctx;
+  creation_ctx.Init(weights, context, 0, pipeline_config, runtime_config, &buffer_mgr);
+  EXPECT_THROW(DSparkMarkovHead("w1", "w2", creation_ctx, DEFAULT_LINEAR_BACKEND), std::runtime_error);
+}
+
+TEST_P(DSparkMarkovHeadTest, EmptyLookupDoesNotDereferencePointers) {
+  DSparkLayer layer;
+  ASSERT_TRUE(layer.Init({}, runtime_config, context, 0).OK());
+  EXPECT_TRUE(layer.ForwardMarkovEmbedLookup(nullptr, nullptr, nullptr, 0, 256, 32).OK());
+}
+#endif
+
+#ifdef ENABLE_KUNLUN
+INSTANTIATE_TEST_SUITE_P(KunlunGemmModes, DSparkMarkovHeadTest, testing::Values(false, true));
+#else
+INSTANTIATE_TEST_SUITE_P(DefaultGemm, DSparkMarkovHeadTest, testing::Values(false));
+#endif
 
 }  // namespace ksana_llm

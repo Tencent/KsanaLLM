@@ -43,7 +43,6 @@ if(WITH_STANDALONE_TEST)
     cpp_test(module_attention_scale_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/basic/attention_scale_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(module_layernorm_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/basic/layernorm_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(module_add_norm_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/basic/add_norm_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
-    cpp_test(module_dspark_markov_head_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/basic/dspark_markov_head_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     if(ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
       cpp_test(module_dsv4_mqa_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/attention/dsv4_mqa_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
       cpp_test(module_sparse_mla_indexer_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/attention/sparse_mla_indexer_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
@@ -69,8 +68,11 @@ if(WITH_STANDALONE_TEST)
     cpp_test(module_add_norm_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/basic/add_norm_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   endif()
 
-  # 主机侧 Engram：不包含 CUDA / NCCL 头，昆仑和 CUDA 都会编。
+  # 昆仑和 CUDA 共用的测试。
   set(MODELS_TEST_LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
+  cpp_test(module_dspark_markov_head_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/basic/dspark_markov_head_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+
+  # 主机侧 Engram：不包含 CUDA / NCCL 头。
   cpp_test(module_engram_meta_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_meta_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(module_engram_hash_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_hash_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(module_engram_table_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/engram/engram_embedding_table_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

@@ -171,20 +171,6 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
   return Status();
 }
 
-float AttentionLayer::deepseek_yarn_get_mscale(const float scale, const float mscale) {
-  if (scale <= 1.0f) {
-    return 1.0f;
-  }
-  return 0.1f * mscale * std::log(scale) + 1.0f;
-}
-
-float AttentionLayer::common_yarn_get_mscale(const float scale) {
-  if (scale <= 1.0f) {
-    return 1.0f;
-  }
-  return 0.1f * std::log(scale) + 1.0f;
-}
-
 template <typename T>
 Status InitYarnRotaryEmbedding(std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda>& rotary_embedding_cuda,
                                const RoPEScalingFactor& rope_scaling_factor_config, void* cos_sin_cache_ptr,

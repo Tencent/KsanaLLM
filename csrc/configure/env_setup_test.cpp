@@ -55,8 +55,8 @@ class EnvSetupTest : public ::testing::Test {
       "XPU_FLASH_ATTENTION_DECODER_DYNAMIC_PARTITION",
       // cuda_graph conditional injection (Kunlun).
       "XMLIR_FORCE_USE_XPU_GRAPH", "XMLIR_DIST_SINGLETON_STREAM", "DIST_MULTI_STREAM", "XPU_USE_DEFAULT_CTX",
-      // Kunlun CUDA12-compat unconditional default.
-      "CUDART_DUMMY_REGISTER",
+      // Kunlun unconditional platform defaults.
+      "CUDART_DUMMY_REGISTER", "BKCL_INFERENCE",
       // Test-specific vars used by InjectEnvVars direct-call tests.
       "TEST_VAR_A", "TEST_VAR_B", "TEST_VAR_C", "TEST_VAR_D", "TEST_YAML_ONLY"};
 

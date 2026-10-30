@@ -17,12 +17,11 @@ namespace ksana_llm {
 // backend keeps MemcpyAsync, whose stream ordering is already correct there.
 //
 // Forward picks between two copy shapes at runtime:
-//  - Flat 1-D copy (dst_row_width == 0): copies src's bytes into dst and nothing else.
-//    dst's shape/dtype bookkeeping stays the caller's, exactly like the open-coded
-//    MemcpyAsync calls this layer replaces.
+//  - Flat 1-D copy (dst_row_width == 0): copies src's bytes into dst and updates
+//    dst's shape and dtype to match src after the copy is successfully submitted.
 //  - 2-D strided copy (dst_row_width > 0): src must be a contiguous [rows, cols]
 //    tensor; each row's `cols` elements are written dst_col_offset elements into rows
-//    of `dst_row_width` elements of dst.
+//    of `dst_row_width` elements of dst. dst's shape and dtype are preserved.
 //
 // Offsets and widths are counted in elements of src.dtype, and the dispatch dtype is
 // taken from src (not inter_data_type_): the hidden buffers this layer copies are

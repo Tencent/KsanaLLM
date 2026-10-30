@@ -36,10 +36,7 @@ struct EngramTableConfig {
   ThreadPool* gather_threads = nullptr;
 };
 
-// One engram layer's n-gram hash table, sharded over its rows.
-//
-// Rows are split along dim 0 across the tensor-parallel ranks. Ids owned by another shard gather
-// as zeros, so the partial results can simply be summed with an all-reduce.
+// N-gram tables are row-sharded across TP ranks; rows outside this rank gather as zeros.
 class EngramEmbeddingTable {
  public:
   // `weight` is [rows_total, head_dim], either fp8 e4m3 with a `scale` of [rows_total, head_dim / block_size]
@@ -72,6 +69,8 @@ class EngramEmbeddingTable {
   Status GatherScale(const int32_t* local_indices, size_t count, void* out, Stream* stream = nullptr);
 
  private:
+  // Prefault host weight/scale pages during initialization to reduce lookup page faults.
+  Status PopulateHost();
   Status GatherImpl(const uint8_t* table, size_t row_bytes, const int32_t* local_indices, size_t count, void* out,
                     Stream* stream);
   Status GatherHost(const uint8_t* table, size_t row_bytes, const int32_t* local_indices, size_t count, void* out);
@@ -89,7 +88,7 @@ class EngramEmbeddingTable {
   size_t row_bytes_ = 0;
   bool has_scale_ = true;
 
-  // Host mode: views into the caller's buffers, starting at this rank's shard.
+  // Host mode: views into this rank's shard of the caller's buffers.
   const uint8_t* weight_host_ = nullptr;
   const uint8_t* scale_host_ = nullptr;
 

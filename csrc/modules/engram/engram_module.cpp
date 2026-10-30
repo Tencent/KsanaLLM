@@ -4,8 +4,9 @@
 
 #include "modules/engram/engram_module.h"
 
-#include <chrono>
-#include <unordered_map>
+#include <algorithm>
+#include <future>
+#include <map>
 
 #include "device/device_utils.h"
 #include "layers/engram_layer.h"
@@ -74,8 +75,17 @@ struct EngramModule::Impl {
 
     // Filled by the prefetch task, consumed by ApplyLayer.
     std::vector<int32_t> local_indices;
+
+    // Publishes this layer's status after H2D submission, or an error on failure.
+    std::promise<Status> ready_promise;
+    std::shared_future<Status> ready;
+    bool ready_published = false;  // Prevents duplicate publication when resolving pending layers on failure.
+    Event h2d_ready;               // H2D -> compute; also fences host buffer reuse after the copy.
+    Event gather_consumed;         // Dequant/cast -> next H2D; fences device buffer reuse.
+    bool h2d_recorded = false;
+    bool consumed_recorded = false;
   };
-  std::unordered_map<int, LayerState> layers;
+  std::map<int, LayerState> layers;  // Ensure layer order
 
   // Inferred from the first registered layer's scale width.
   size_t block_size = 0;
@@ -99,34 +109,38 @@ struct EngramModule::Impl {
     return Status();
   }
 
-  // One task hashes the step and then prefetches every layer in turn; ApplyLayer waits on it
-  // before computing.
-  void RunPrefetchStep(Stream& h2d_stream);
-  void PrefetchAllLayers(Stream& stream);
+  Status RunPrefetchStep(Stream& h2d_stream, int device_id);
+  Status PrefetchAllLayers(Stream& stream);
 
   std::unique_ptr<ThreadPool> workers;
   // One pool shared by every layer's host-side gather: the layers are gathered back to back,
   // so per-table pools would sit idle while another layer's gather runs.
   std::unique_ptr<ThreadPool> gather_pool;
-  std::future<void> prefetch_done;
-  Event prefetch_event;
+  std::future<Status> prefetch_done;
 
   ~Impl() {
-    // In normal execution EndStep already drained prefetch_done, but a crash or
-    // exception path may reach the destructor with work still in flight.  Wait
-    // briefly — the prefetch runs on one of workers' threads, so that thread
-    // must still be alive — then proceed with shutdown regardless.
+    // EndStep normally drains the prefetch. On exception paths, wait until it
+    // finishes while both pools are alive: prefetch may still submit gather work
+    // and access the layer buffers and events.
     if (prefetch_done.valid()) {
-      auto status = prefetch_done.wait_for(std::chrono::seconds(5));
-      if (status != std::future_status::ready) {
-        KLLM_LOG_WARNING << "Engram prefetch did not complete before shutdown";
-      }
+      prefetch_done.wait();
     }
+    // Stop joins the worker threads. Finish the prefetch pool before stopping
+    // the gather pool it depends on.
     if (workers) {
       workers->Stop();
     }
     if (gather_pool) {
       gather_pool->Stop();
+    }
+    // No host task can access the events now. Drain queued device work before
+    // destroying the events and releasing the layer buffers.
+    for (auto& entry : layers) {
+      auto& layer = entry.second;
+      if (layer.h2d_recorded) EventSynchronize(layer.h2d_ready);
+      if (layer.consumed_recorded) EventSynchronize(layer.gather_consumed);
+      EventDestroy(layer.h2d_ready);
+      EventDestroy(layer.gather_consumed);
     }
     if (tp_size_ > 1) {
       EventDestroy(ar_ready_event_);
@@ -171,31 +185,56 @@ struct EngramModule::Impl {
   Status AllGatherKvSlice(Tensor& local, ForwardingContext& forwarding_context);
 };
 
-// Worker entry point: hash this step's staged requests, then prefetch every layer's rows.
-void EngramModule::Impl::RunPrefetchStep(Stream& h2d_stream) {
-  hash_map->ComputeHashIds(step_requests, hash_ids);
-  PrefetchAllLayers(h2d_stream);
+// Resolve pending promises independently so one publication failure cannot skip later layers.
+Status EngramModule::Impl::RunPrefetchStep(Stream& h2d_stream, int device_id) {
+  Status result;
+  try {
+    SetDevice(device_id);
+    result = hash_map->ComputeHashIds(step_requests, hash_ids);
+    if (result.OK()) {
+      result = PrefetchAllLayers(h2d_stream);
+    }
+  } catch (const std::exception& e) {
+    result = Status(RetCode::RET_RUNTIME_FAILED, fmt::format("Engram prefetch failed: {}", e.what()));
+  } catch (...) {
+    result = Status(RetCode::RET_RUNTIME_FAILED, "Engram prefetch failed with an unknown exception");
+  }
+  bool publication_failed = false;
+  for (auto& entry : layers) {
+    auto& layer = entry.second;
+    if (!layer.ready_published) {
+      try {
+        layer.ready_promise.set_value(result);
+        layer.ready_published = true;
+      } catch (const std::exception& e) {
+        publication_failed = true;
+        KLLM_LOG_ERROR << "Engram prefetch failed to publish layer " << entry.first << ": " << e.what();
+      } catch (...) {
+        publication_failed = true;
+        KLLM_LOG_ERROR << "Engram prefetch failed to publish layer " << entry.first << " with an unknown exception";
+      }
+    }
+  }
+  if (publication_failed && result.OK()) {
+    return Status(RetCode::RET_RUNTIME_FAILED, "Engram prefetch failed to publish one or more layer statuses");
+  }
+  return result;
 }
 
-// Runs on a worker thread while the GPU is busy with the decoder layers, so the table lookup
-// overlaps with forward. Host-to-device copies go on the h2d stream and are fenced by
-// prefetch_event, which ApplyLayer waits on.
-void EngramModule::Impl::PrefetchAllLayers(Stream& h2d_stream) {
+// Prefetch in decoder order; each layer becomes usable before later lookups finish.
+Status EngramModule::Impl::PrefetchAllLayers(Stream& h2d_stream) {
   const size_t n_cols = static_cast<size_t>(meta.n_hash_cols());
-  const size_t head_dim = static_cast<size_t>(meta.head_dim);
-  const size_t scale_dim = head_dim / block_size;
   const size_t n_layers = static_cast<size_t>(meta.n_layers);
   const size_t tokens = step_tokens;
   const size_t lookup_num = tokens * n_cols;
+  std::vector<int64_t> layer_hashes(lookup_num);
 
   for (auto& entry : layers) {
     const int hash_layer = HashLayerIndex(spec, entry.first);
     if (hash_layer < 0) {
-      continue;
+      return Status(RetCode::RET_MODEL_INVALID, "Engram layer missing from hash metadata");
     }
     LayerState& layer = entry.second;
-
-    std::vector<int64_t> layer_hashes(lookup_num);
     for (size_t t = 0; t < tokens; ++t) {
       for (size_t c = 0; c < n_cols; ++c) {
         layer_hashes[t * n_cols + c] = hash_ids[(t * n_layers + static_cast<size_t>(hash_layer)) * n_cols + c];
@@ -203,29 +242,37 @@ void EngramModule::Impl::PrefetchAllLayers(Stream& h2d_stream) {
     }
     layer.table.BuildLocalIndices(layer_hashes.data(), lookup_num, layer.local_indices);
 
-    // fp16 tables carry no scale: only the weight rows are gathered and copied.
-    const bool has_scale = layer.table.has_scale();
-    const size_t row_bytes = layer.table.row_bytes();
+    // Fence device buffer reuse after the previous step's dequant/cast.
+    if (layer.consumed_recorded) {
+      StreamWaitEvent(h2d_stream, layer.gather_consumed);
+    }
     if (config.embed_on_device) {
-      layer.table.GatherWeight(layer.local_indices.data(), lookup_num, layer.dev_gathered.GetPtr<void>(), &h2d_stream);
-      if (has_scale) {
-        layer.table.GatherScale(layer.local_indices.data(), lookup_num, layer.dev_gathered_scale.GetPtr<void>(),
-                                &h2d_stream);
+      STATUS_CHECK_RETURN(layer.table.GatherWeight(layer.local_indices.data(), lookup_num,
+                                                   layer.dev_gathered.GetPtr<void>(), &h2d_stream));
+      if (layer.table.has_scale()) {
+        STATUS_CHECK_RETURN(layer.table.GatherScale(layer.local_indices.data(), lookup_num,
+                                                    layer.dev_gathered_scale.GetPtr<void>(), &h2d_stream));
       }
     } else {
-      layer.table.GatherWeight(layer.local_indices.data(), lookup_num, layer.host_gathered.GetPtr<void>());
-      MemcpyAsync(layer.dev_gathered.GetPtr<void>(), layer.host_gathered.GetPtr<void>(), lookup_num * row_bytes,
-                  MEMCPY_HOST_TO_DEVICE, h2d_stream);
-      if (has_scale) {
-        layer.table.GatherScale(layer.local_indices.data(), lookup_num, layer.host_gathered_scale.GetPtr<void>());
+      STATUS_CHECK_RETURN(
+          layer.table.GatherWeight(layer.local_indices.data(), lookup_num, layer.host_gathered.GetPtr<void>()));
+      if (layer.table.has_scale()) {
+        STATUS_CHECK_RETURN(
+            layer.table.GatherScale(layer.local_indices.data(), lookup_num, layer.host_gathered_scale.GetPtr<void>()));
+      }
+      MemcpyAsync(layer.dev_gathered.GetPtr<void>(), layer.host_gathered.GetPtr<void>(),
+                  lookup_num * layer.table.row_bytes(), MEMCPY_HOST_TO_DEVICE, h2d_stream);
+      if (layer.table.has_scale()) {
         MemcpyAsync(layer.dev_gathered_scale.GetPtr<void>(), layer.host_gathered_scale.GetPtr<void>(),
-                    lookup_num * scale_dim, MEMCPY_HOST_TO_DEVICE, h2d_stream);
+                    lookup_num * layer.table.scale_dim(), MEMCPY_HOST_TO_DEVICE, h2d_stream);
       }
     }
+    EventRecord(layer.h2d_ready, h2d_stream);
+    layer.h2d_recorded = true;
+    layer.ready_promise.set_value(Status());
+    layer.ready_published = true;
   }
-
-  // Fences every copy issued above, so the compute stream can order its kernels after them.
-  EventRecord(prefetch_event, h2d_stream);
+  return Status();
 }
 
 // All-reduce a device tensor in-place.  The tensor must already be on the primary compute
@@ -326,15 +373,21 @@ Status EngramModule::Init(const EngramModuleConfig& config, LayerCreationContext
     impl_->gather_pool = std::make_unique<ThreadPool>(std::max(1, config.gather_thread_num));
     impl_->gather_pool->Start();
   }
-  EventCreateWithFlags(&impl_->prefetch_event, EVENT_DISABLE_TIMING);
-
   impl_->tp_size_ = static_cast<int>(creation_context.context->global->GetTensorParallelSize());
   if (impl_->tp_size_ > 1) {
     EventCreateWithFlags(&impl_->ar_ready_event_, EVENT_DISABLE_TIMING);
   }
 
   impl_->compute_layer = std::make_shared<EngramLayer>();
+#ifdef ENABLE_KUNLUN
+  impl_->compute_layer->Init({std::any(static_cast<size_t>(config.max_token_num)),
+                              std::any(static_cast<size_t>(impl_->hc_mult)), std::any(impl_->hidden_units)},
+                             creation_context.runtime_config, creation_context.context, creation_context.rank);
+  STATUS_CHECK_RETURN(impl_->compute_layer->SetWorkspaceBuffer(
+      creation_context.workspace_mgr->GetWorkspace(impl_->compute_layer->GetWorkspaceSize())));
+#else
   impl_->compute_layer->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
+#endif
 
   impl_->initialized = true;
   return Status();
@@ -403,9 +456,7 @@ Status EngramModule::AddLayer(int layer_idx, const EngramLayerWeights& weights) 
   table_config.tensor_parallel_size =
       static_cast<int>(impl_->creation_context->context->global->GetTensorParallelSize());
   table_config.embed_on_device = impl_->config.embed_on_device;
-  // block_size is the fp8 scale granularity, so only a table that has a scale can derive it. An fp16 table keeps
-  // the config default: 0 is not a valid value here, because Impl::block_size feeds both EnsureStepBuffers (which
-  // rejects 0 as "not known yet") and PrefetchAllLayers' unconditional head_dim / block_size.
+  // FP16 has no scale; keep the default block size for shared buffer geometry.
   const int block_size = scale_dim > 0 ? static_cast<int>(head_dim / scale_dim) : EngramTableConfig::kDefaultBlockSize;
   table_config.block_size = block_size;
   table_config.gather_threads = impl_->gather_pool.get();
@@ -450,6 +501,8 @@ Status EngramModule::AddLayer(int layer_idx, const EngramLayerWeights& weights) 
     }
   }
 
+  EventCreateWithFlags(&state.h2d_ready, EVENT_DISABLE_TIMING);
+  EventCreateWithFlags(&state.gather_consumed, EVENT_DISABLE_TIMING);
   impl_->layers.emplace(layer_idx, std::move(state));
   KLLM_LOG_INFO << fmt::format("Engram layer {} ready: {} rows, embed on {}", layer_idx, expected_rows,
                                impl_->config.embed_on_device ? "device" : "host");
@@ -482,6 +535,17 @@ Status EngramModule::SubmitStep(const std::vector<EngramStepRequest>& requests, 
     return Status(RetCode::RET_INVALID_ARGUMENT,
                   fmt::format("engram step has {} tokens, above the configured max_token_num {}", total_tokens,
                               impl_->config.max_token_num));
+  }
+
+  // Wait for H2D before reusing pinned host buffers.
+  for (auto& entry : impl_->layers) {
+    auto& layer = entry.second;
+    if (layer.h2d_recorded) {
+      EventSynchronize(layer.h2d_ready);
+    }
+    layer.ready_promise = std::promise<Status>();
+    layer.ready = layer.ready_promise.get_future().share();
+    layer.ready_published = false;
   }
 
   // Copy the token data before anything is handed to a worker thread, so the caller is free to
@@ -553,10 +617,8 @@ Status EngramModule::SubmitStep(const std::vector<EngramStepRequest>& requests, 
   if (total_tokens > 0) {
     Stream* h2d = &forwarding_context.GetContext()->device->GetH2DStream();
     const int device_id = forwarding_context.GetContext()->device->GetDeviceId();
-    impl_->prefetch_done = impl_->workers->Submit([this, h2d, device_id]() {
-      SetDevice(device_id);
-      impl_->RunPrefetchStep(*h2d);
-    });
+    impl_->prefetch_done =
+        impl_->workers->Submit([this, h2d, device_id]() { return impl_->RunPrefetchStep(*h2d, device_id); });
   }
   return Status();
 }
@@ -608,6 +670,9 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
   const size_t head_dim = static_cast<size_t>(impl_->meta.head_dim);
   const size_t tokens = impl_->step_tokens;
   const size_t lookup_num = tokens * n_cols;
+  if (tokens == 0) {
+    return Status();
+  }
 
   ForwardingBuffers* buffers = forwarding_context.GetForwardingBuffers();
   if (buffers == nullptr || buffers->hidden_buffer_1 == nullptr) {
@@ -632,13 +697,27 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
 
   auto& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
 
-  // The hash and the gather ran on the prefetch worker while earlier decoder layers were
-  // executing.  Wait for it, then for the copies it enqueued on the h2d stream, so the kernels
-  // below see fully transferred rows.
-  if (impl_->prefetch_done.valid()) {
-    impl_->prefetch_done.get();
+  try {
+    if (!layer.ready.valid()) {
+      impl_->step_error = true;
+      return Status(RetCode::RET_RUNTIME_FAILED,
+                    fmt::format("Engram layer {} has no valid prefetch future", layer_idx));
+    }
+    const Status& prefetch_status = layer.ready.get();
+    if (!prefetch_status.OK()) {
+      impl_->step_error = true;
+      return prefetch_status;
+    }
+  } catch (const std::exception& e) {
+    impl_->step_error = true;
+    return Status(RetCode::RET_RUNTIME_FAILED,
+                  fmt::format("Engram layer {} prefetch future failed: {}", layer_idx, e.what()));
+  } catch (...) {
+    impl_->step_error = true;
+    return Status(RetCode::RET_RUNTIME_FAILED,
+                  fmt::format("Engram layer {} prefetch future failed with an unknown exception", layer_idx));
   }
-  StreamWaitEvent(stream, impl_->prefetch_event);
+  StreamWaitEvent(stream, layer.h2d_ready);
 
   // TEST-ONLY: when true, skip dequant/wkv/gate so the call path (future.get + StreamWaitEvent)
   // can be exercised without constructing a real fp8 Linear, whose autotuning needs a fully
@@ -669,13 +748,12 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
     STATUS_CHECK_RETURN(impl_->compute_layer->CastF16ToBf16(layer.dev_gathered.GetPtr<void>(), dequant_scratch,
                                                             static_cast<int64_t>(lookup_num * head_dim), stream));
   }
+  EventRecord(layer.gather_consumed, stream);
+  layer.consumed_recorded = true;
 
   Tensor dequantized_view(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {tokens, n_cols * head_dim}, dequant_scratch);
 
-  // Under tensor parallelism the embedding table is row-sharded.  Each rank
-  // gathers only its own rows; the complement is filled with zeros.  Summing
-  // across ranks reconstructs the full embedding before the wkv projection,
-  // which must see every looked-up row to produce a correct gate.
+  // Reconstruct the embedding from each rank's row shard before the wkv projection.
   if (impl_->tp_size_ > 1) {
     STATUS_CHECK_RETURN(impl_->AllReduceInPlace(dequantized_view, forwarding_context));
   }
@@ -711,15 +789,18 @@ Status EngramModule::EndStep() {
   // Drain the prefetch before releasing anything: it reads hash_ids and writes the gather
   // buffers, so returning early would leave the worker using freed or rewritten memory. This is
   // the blocking-behind-EndStep guarantee the header spells out.
+  Status prefetch_status;
   if (impl_->prefetch_done.valid()) {
     try {
-      impl_->prefetch_done.get();
+      prefetch_status = impl_->prefetch_done.get();
     } catch (const std::exception& e) {
       KLLM_LOG_ERROR << "Engram prefetch worker threw an exception: " << e.what();
+      prefetch_status = Status(RetCode::RET_RUNTIME_FAILED, e.what());
     } catch (...) {
       KLLM_LOG_ERROR << "Engram prefetch worker threw an unknown exception";
+      prefetch_status = Status(RetCode::RET_RUNTIME_FAILED, "Engram prefetch worker threw an unknown exception");
     }
-    impl_->prefetch_done = std::future<void>();
+    impl_->prefetch_done = std::future<Status>();
   }
 
   // Idempotent: a failed ApplyLayer must not wedge the step loop.
@@ -730,7 +811,7 @@ Status EngramModule::EndStep() {
   impl_->step_requests.clear();
   impl_->hash_ids.clear();
 
-  return Status();
+  return prefetch_status;
 }
 
 bool EngramModule::IsInitialized() const { return impl_ != nullptr && impl_->initialized; }

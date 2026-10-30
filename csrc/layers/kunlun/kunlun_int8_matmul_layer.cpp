@@ -3,8 +3,10 @@
 ==============================================================================*/
 
 #include "layers/kunlun_int8_matmul_layer.h"
-#include "device/kunlun/kunlun_device_context_impl.h"
 
+#include <algorithm>
+
+#include "device/kunlun/kunlun_device_context_impl.h"
 #include "kernels/kunlun/quant_gemm_wrapper.h"
 #include "utils/logger.h"
 
@@ -12,12 +14,21 @@ namespace ksana_llm {
 
 Status KunlunInt8MatMulLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                    std::shared_ptr<Context> context, int rank) {
-  BaseLayer::Init(parameters, runtime_config, context, rank);
+  STATUS_CHECK_RETURN(BaseLayer::Init(parameters, runtime_config, context, rank));
+  // The factory prepends the weight's K to Linear's [skip_quant, swiglu_limit].
+  KLLM_CHECK_WITH_INFO(!parameters.empty(), "KunlunInt8MatMulLayer requires the weight's input dimension");
+  k_ = std::any_cast<size_t>(parameters[0]);
+  KLLM_CHECK_WITH_INFO(k_ > 0, "KunlunInt8MatMulLayer requires a positive input dimension");
+  max_m_ = std::max(runtime_config.max_step_token_num, size_t{1});
+  skip_quant_ = parameters.size() > 1 && std::any_cast<bool>(parameters[1]);
+  // A fixed aligned offset keeps the shared layout stable as token counts change.
+  constexpr size_t kAlignment = 64;
+  scale_offset_ = (max_m_ * k_ + kAlignment - 1) / kAlignment * kAlignment;
   KLLM_LOG_INFO << "KunlunInt8MatMulLayer initialized (W4A8_KLX quantization support).";
   return Status();
 }
 
-size_t KunlunInt8MatMulLayer::GetWorkspaceSize() { return 0; }
+size_t KunlunInt8MatMulLayer::GetWorkspaceSize() { return scale_offset_ + max_m_ * sizeof(float); }
 
 Status KunlunInt8MatMulLayer::Forward(const Tensor* input, const Tensor* weight, Tensor* output,
                                       const LayerExecContext& exec_ctx) {
@@ -36,6 +47,9 @@ Status KunlunInt8MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight
 
   KLLM_CHECK_WITH_INFO(weight.weight_scales != nullptr,
                        "KunlunInt8MatMulLayer: weight tensor must have weight_scales bound");
+  KLLM_CHECK_WITH_INFO(input.shape.size() == 2 && weight.shape.size() == 2 && input.shape[1] == k_ &&
+                           weight.shape[1] == k_ && input.shape[0] <= max_m_,
+                       "KunlunInt8MatMulLayer: input/weight dimensions exceed the configured workspace");
 
   xdnn::Context* xctx = static_cast<xdnn::Context*>(
       context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
@@ -44,21 +58,28 @@ Status KunlunInt8MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight
   int64_t k = static_cast<int64_t>(input.shape[1]);
   int64_t n = static_cast<int64_t>(weight.shape[0]);
 
-  const T* x = input.GetPtr<T>();
-  const int8_t* w = weight.GetPtr<int8_t>();
-  const float* scale_w = weight.weight_scales->GetPtr<float>();
-  T* y = output.GetPtr<T>();
-
   if (m == 0) {
     output.shape = {0, static_cast<size_t>(n)};
     output.dtype = inter_data_type_;
     return Status();
   }
 
-  int ret = XpuInt8ScaledMM<T>(xctx, x, w, scale_w, y, m, n, k, /*bias=*/nullptr);
+  int8_t* x_int8 = workspace_buffer_->GetPtr<int8_t>();
+  float* scale_x = reinterpret_cast<float*>(workspace_buffer_->GetPtr<uint8_t>() + scale_offset_);
+  if (!skip_quant_) {
+    const int ret = XpuPerTokenQuantInt8<T>(xctx, input.GetPtr<T>(), x_int8, scale_x, m, k);
+    if (ret != 0) {
+      return Status(RET_RUNTIME_FAILED,
+                    fmt::format("KunlunInt8MatMulLayer: activation quantization failed, ret={}", ret));
+    }
+  }
+  const int ret = XpuInt8ScaledMMPreQuantized<T>(xctx, x_int8, weight.GetPtr<int8_t>(), scale_x,
+                                                 weight.weight_scales->GetPtr<float>(), output.GetPtr<T>(), m, n, k,
+                                                 /*bias=*/nullptr);
   if (ret != 0) {
-    KLLM_LOG_ERROR << "XpuInt8ScaledMM failed with ret=" << ret << " (m=" << m << ", n=" << n << ", k=" << k << ")";
-    return Status(RET_RUNTIME_FAILED, "XpuInt8ScaledMM failed in KunlunInt8MatMulLayer.");
+    return Status(
+        RET_RUNTIME_FAILED,
+        fmt::format("KunlunInt8MatMulLayer: pre-quantized GEMM failed, ret={} (m={}, n={}, k={})", ret, m, n, k));
   }
 
   output.shape = {static_cast<size_t>(m), static_cast<size_t>(n)};

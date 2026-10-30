@@ -23,10 +23,10 @@ class CompressorV41 {
 
   // Full forward pass:
   //   ratio 1: kv_compressed_output = C1_store(wkv(x))          [T, head_dim]
-  //   ratio 2: kv_compressed_output = C2(wkv_gate(x) -> fp32)   [T, head_dim]
+  //   ratio 2: kv_compressed_output = C2(wkv_gate(x) -> state dtype) [T, head_dim]
   // Inputs:
   //   - x: hidden states [total_tokens, hidden_dim]
-  //   - workspace: intermediate buffer for the projection (and its fp32 cast)
+  //   - workspace: intermediate buffer for the projection and its optional FP32 cast
   // Outputs:
   //   - kv_compressed_output: [total_tokens, head_dim] (token layout);
   //     holds the published pre-RoPE latent for the indexer's wk.

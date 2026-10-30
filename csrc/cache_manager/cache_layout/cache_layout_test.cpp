@@ -397,6 +397,14 @@ inline size_t ExpectedTailPerLayer(uint32_t size_per_head, uint32_t index_head_d
   return ExpectedTailAttnSize(size_per_head) + ExpectedTailIndexerSize(index_head_dim);
 }
 
+#ifdef ENABLE_KUNLUN
+static constexpr DataType kIndexerKeyType = TYPE_BF16;
+static constexpr size_t kIndexerScaleBytes = 0;
+#else
+static constexpr DataType kIndexerKeyType = TYPE_FP8_E4M3;
+static constexpr size_t kIndexerScaleBytes = sizeof(float);
+#endif
+
 class DeepSeekV4CacheLayoutTest : public ::testing::Test {};
 
 TEST_F(DeepSeekV4CacheLayoutTest, AllZeroCompressRatiosGivesZeroBlockSize) {
@@ -455,8 +463,8 @@ TEST_F(DeepSeekV4CacheLayoutTest, CompressRatio4HasIndexerAndAttention) {
   DeepSeekV4CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
   const size_t compressed_block_token_num = block_token_num / 4;
-  const size_t indexer_key_bytes = index_head_dim * GetTypeSize(TYPE_FP8_E4M3);
-  const size_t indexer_val_bytes = index_head_dim / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32);
+  const size_t indexer_key_bytes = index_head_dim * GetTypeSize(kIndexerKeyType);
+  const size_t indexer_val_bytes = index_head_dim / QUANT_BLOCK_SIZE * kIndexerScaleBytes;
   const size_t indexer_per_layer = (indexer_key_bytes + indexer_val_bytes) * compressed_block_token_num;
 
   const size_t size_per_head = kv_lora_rank + qk_rope_head_dim;
@@ -496,8 +504,8 @@ TEST_F(DeepSeekV4CacheLayoutTest, MixedCompressRatiosBlockSizeIsSum) {
   // Layer 2 (ratio=4): indexer + compressed attention
   const size_t layer2_base = layer1_base + layer1_size;
   const size_t compressed_block_token_num_4 = block_token_num / 4;
-  const size_t indexer_key_bytes = index_head_dim * GetTypeSize(TYPE_FP8_E4M3);
-  const size_t indexer_val_bytes = index_head_dim / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32);
+  const size_t indexer_key_bytes = index_head_dim * GetTypeSize(kIndexerKeyType);
+  const size_t indexer_val_bytes = index_head_dim / QUANT_BLOCK_SIZE * kIndexerScaleBytes;
   const size_t indexer_size = (indexer_key_bytes + indexer_val_bytes) * compressed_block_token_num_4;
   const size_t layer2_attn = mla_per_token * compressed_block_token_num_4;
   const size_t layer2_size = indexer_size + layer2_attn;
@@ -629,13 +637,20 @@ TEST_F(DeepSeekV4CacheLayoutTest, GetLayerBaseOffsetsPerPpStageOnV4FlashRatios) 
   const uint64_t ratio128_bytes = t0[4] - t0[3];  // global layer 3
   const uint64_t ratio4_bytes = t0[3] - t0[2];    // global layer 2
   EXPECT_GT(ratio4_bytes, ratio128_bytes);
+#ifdef ENABLE_KUNLUN
+  // BF16 indexer keys occupy 16384 bytes per ratio-4 layer, without scales.
+  EXPECT_EQ(ratio4_bytes, 49152u);
+  EXPECT_EQ(t0.back(), 501760u);
+  EXPECT_EQ(t1.back(), 550912u);
+#else
   // Byte-exact against the production DeepSeek-V4-Flash-FP8 run (head_dim 512,
   // index_head_dim 256, block_token_num 128, bf16 KV): a ratio-4 layer is
   // indexer 8448 + attention 32768 B, a ratio-128 layer is attention only.
   EXPECT_EQ(ratio4_bytes, 41216u);
-  EXPECT_EQ(ratio128_bytes, 1024u);
   EXPECT_EQ(t0.back(), 422400u) << "stage 0 per-block stride from the tp=4 pp=2 topology log";
   EXPECT_EQ(t1.back(), 463616u) << "stage 1 per-block stride from the tp=4 pp=2 topology log";
+#endif
+  EXPECT_EQ(ratio128_bytes, 1024u);
   auto check_deltas = [&](const std::vector<uint64_t>& t, uint32_t lo, uint32_t n_zero_expected) {
     uint32_t zeros = 0, r4 = 0, r128 = 0;
     for (size_t i = 0; i + 1 < t.size(); ++i) {
@@ -666,10 +681,12 @@ TEST_F(DeepSeekV4CacheLayoutTest, GetLayerBaseOffsetsPerPpStageOnV4FlashRatios) 
   EXPECT_EQ(t0.back(), 10u * ratio4_bytes + 10u * ratio128_bytes);
   EXPECT_EQ(t1.back(), 11u * ratio4_bytes + 10u * ratio128_bytes);
   EXPECT_EQ(t1.back() - t0.back(), ratio4_bytes);
+#ifndef ENABLE_KUNLUN
   // block_size / node_layer_num is divisible here (422400 / 22 == 19200), which is
   // exactly why the legacy scalar path failed silently: the quotient is a clean
   // number that matches no layer's actual size.
   ASSERT_EQ(t0.back() % 22u, 0u);
+#endif
   const uint64_t legacy_element_size = t0.back() / 22u;
   EXPECT_NE(legacy_element_size, ratio4_bytes);
   EXPECT_NE(legacy_element_size, ratio128_bytes);
@@ -1445,8 +1462,8 @@ TEST_F(DeepSeekV41CacheLayoutTest, SourceLayerAllocatesIndexerAndAttention) {
 
   DeepSeekV41CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
-  const size_t indexer_key_bytes = index_head_dim * GetTypeSize(TYPE_FP8_E4M3) * block_token_num;
-  const size_t indexer_value_bytes = index_head_dim / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32) * block_token_num;
+  const size_t indexer_key_bytes = index_head_dim * GetTypeSize(kIndexerKeyType) * block_token_num;
+  const size_t indexer_value_bytes = index_head_dim / QUANT_BLOCK_SIZE * kIndexerScaleBytes * block_token_num;
   const size_t indexer_size = indexer_key_bytes + indexer_value_bytes;
   const size_t attn_size = (kv_lora_rank + qk_rope_head_dim) * GetTypeSize(TYPE_FP16) * block_token_num;
 
@@ -1472,7 +1489,7 @@ TEST_F(DeepSeekV41CacheLayoutTest, Ratio2SourceLayerSizesAreHalved) {
   DeepSeekV41CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
   const size_t compressed = block_token_num / 2;
-  const size_t indexer_size = (256 * GetTypeSize(TYPE_FP8_E4M3) + 256 / 128 * GetTypeSize(TYPE_FP32)) * compressed;
+  const size_t indexer_size = (256 * GetTypeSize(kIndexerKeyType) + 256 / 128 * kIndexerScaleBytes) * compressed;
   const size_t attn_size = 576 * GetTypeSize(TYPE_FP16) * compressed;
 
   EXPECT_EQ(layout.GetBlockCacheSize(), indexer_size + attn_size);
@@ -1499,16 +1516,16 @@ TEST_F(DeepSeekV41CacheLayoutTest, NonSourceLayersReuseSourceLayerRegions) {
   DeepSeekV41CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
   // L0 region sizes (ratio 1: full block).
-  const size_t indexer_key_bytes = index_head_dim * GetTypeSize(TYPE_FP8_E4M3) * block_token_num;
+  const size_t indexer_key_bytes = index_head_dim * GetTypeSize(kIndexerKeyType) * block_token_num;
   const size_t indexer_size =
-      (index_head_dim * GetTypeSize(TYPE_FP8_E4M3) + index_head_dim / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32)) *
+      (index_head_dim * GetTypeSize(kIndexerKeyType) + index_head_dim / QUANT_BLOCK_SIZE * kIndexerScaleBytes) *
       block_token_num;
   const size_t attn_full = size_per_head * GetTypeSize(TYPE_FP16) * block_token_num;
   const size_t layer0_size = indexer_size + attn_full;
   // L2 region sizes (ratio 2: half block).
-  const size_t indexer_key_bytes_half = index_head_dim * GetTypeSize(TYPE_FP8_E4M3) * (block_token_num / 2);
+  const size_t indexer_key_bytes_half = index_head_dim * GetTypeSize(kIndexerKeyType) * (block_token_num / 2);
   const size_t indexer_size_half =
-      (index_head_dim * GetTypeSize(TYPE_FP8_E4M3) + index_head_dim / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32)) *
+      (index_head_dim * GetTypeSize(kIndexerKeyType) + index_head_dim / QUANT_BLOCK_SIZE * kIndexerScaleBytes) *
       (block_token_num / 2);
   const size_t attn_half = size_per_head * GetTypeSize(TYPE_FP16) * (block_token_num / 2);
   const size_t layer2_size = indexer_size_half + attn_half;
@@ -1568,7 +1585,7 @@ TEST_F(DeepSeekV41CacheLayoutTest, NextnRatioZeroLayerOffsetsPointToBase) {
 
   DeepSeekV41CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
-  const size_t indexer_size = (256 * GetTypeSize(TYPE_FP8_E4M3) + 256 / 128 * GetTypeSize(TYPE_FP32)) * block_token_num;
+  const size_t indexer_size = (256 * GetTypeSize(kIndexerKeyType) + 256 / 128 * kIndexerScaleBytes) * block_token_num;
   const size_t layer0_size = indexer_size + 576 * GetTypeSize(TYPE_FP16) * block_token_num;
 
   // Only the main layer allocates; the MTP layer adds nothing.
@@ -1581,6 +1598,33 @@ TEST_F(DeepSeekV41CacheLayoutTest, NextnRatioZeroLayerOffsetsPointToBase) {
   EXPECT_EQ(attn.k_offset, layer0_size);
   EXPECT_EQ(attn.v_offset, layer0_size);
 }
+
+#ifdef ENABLE_KUNLUN
+TEST_F(DeepSeekV41CacheLayoutTest, Bf16IndexerRequiresAlignedBlocksAndPreservesSourceAliases) {
+  auto model_cfg = MakeDsv41ModelConfig(3, {2u, 2u, 1u}, {0u, 2u}, {0u, 1u},
+                                        /*kv_lora_rank=*/448, /*rope_dim=*/64, /*index_head_dim=*/128);
+  auto runtime_cfg = MakeMlaRuntimeConfig(/*block_token_num=*/4, TYPE_BF16);
+  // Two BF16 indexer rows occupy 512 bytes, which must be rejected instead of padded.
+  EXPECT_THROW(DeepSeekV41CacheLayout(*model_cfg, MakePipelineConfig(3), runtime_cfg), std::runtime_error);
+
+  runtime_cfg.attn_backend_config.block_token_num = 8;
+  DeepSeekV41CacheLayout layout(*model_cfg, MakePipelineConfig(3), runtime_cfg);
+
+  // Four BF16 indexer rows occupy exactly 1024 bytes.
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(0, "indexer").k_offset, 0u);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(0, "indexer").v_offset, 1024u);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(0, "attention").k_offset, 1024u);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(1, "indexer").k_offset, 0u);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(1, "indexer").v_offset, 1024u);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(1, "attention").k_offset, 1024u);
+
+  // The next source owns eight BF16 indexer rows and eight BF16 attention rows.
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(2, "indexer").k_offset, 5120u);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(2, "indexer").v_offset, 7168u);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(2, "attention").k_offset, 7168u);
+  EXPECT_EQ(layout.GetBlockCacheSize(), 15360u);
+}
+#endif
 
 TEST_F(DeepSeekV41CacheLayoutTest, GetActiveKvCacheTypesReturnsIndexerAndAttention) {
   const uint32_t num_layer = 2;

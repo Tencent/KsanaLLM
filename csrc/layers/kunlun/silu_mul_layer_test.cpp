@@ -16,7 +16,7 @@
 #include "configure/context.h"
 #include "configure/global_context.h"
 #include "device/device_context.h"
-#include "layers/kunlun/host_fp_helpers.h"
+#include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
 #include "layers/silu_mul_layer.h"
 #include "test.h"
 

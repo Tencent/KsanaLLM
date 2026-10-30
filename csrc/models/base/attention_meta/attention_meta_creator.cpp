@@ -22,15 +22,16 @@ void AttentionMetaCreator::InitStandardSharedAttentionMeta(StandardSharedAttenti
   const size_t max_batch_size = runtime_config.max_batch_size;
 
   shared_meta.input_length = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
+#ifndef ENABLE_KUNLUN
   shared_meta.kv_list = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER,
                                {static_cast<size_t>(layer_num_per_block), max_table_block_num, 2});
-  shared_meta.layer_kv_cache_ptr =
-      Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<size_t>(layer_num_per_block * 2)});
   // Sized for the kNextN verify worst case (multiple q buckets accumulate offsets into this
   // single buffer within one BuildModelInput), not just a single max_batch_size bucket.
-  shared_meta.kv_cache_offset =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-             {attention_meta_builder_detail::GetKVCacheOffsetCapacity(runtime_config)});
+  shared_meta.kv_cache_offset = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                       {attention_meta_builder_detail::GetKVCacheOffsetCapacity(runtime_config)});
+#endif
+  shared_meta.layer_kv_cache_ptr =
+      Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<size_t>(layer_num_per_block * 2)});
   shared_meta.rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
   shared_meta.rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
   shared_meta.decode_rotary_mask_ones_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
@@ -105,9 +106,10 @@ AttentionMetaCreator::MetaArrays AttentionMetaCreator::BuildAttentionMetas(
           // so a new bucket is always created when q_seq_len decreases.
           result.page_metas.emplace_back(CreatePagedAttentionMeta());
           result.page_metas.back()->q_seq_len = input_ids_len;
-          // For odd q_seq_len, fold into q_seq_len batches with q_seq_len=1.
-          // For even q_seq_len, fold into q_seq_len/2 batches with q_seq_len=2.
-          result.page_metas.back()->expanded_batch_size = (input_ids_len & 1 ? input_ids_len : input_ids_len >> 1);
+          // Group queries only when the backend's row limit divides this bucket evenly.
+          constexpr size_t max_queries_per_row = DSAAttentionMeta::kMaxQueriesPerBlockTableRow;
+          const size_t queries_per_row = input_ids_len % max_queries_per_row == 0 ? max_queries_per_row : 1;
+          result.page_metas.back()->expanded_batch_size = input_ids_len / queries_per_row;
         }
         result.page_metas.back()->dp_reqs.emplace_back(const_cast<ForwardRequest*>(&req));
         result.page_metas.back()->total_dp_input_ids_len += input_ids_len;

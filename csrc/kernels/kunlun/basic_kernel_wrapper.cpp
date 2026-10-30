@@ -83,11 +83,19 @@ inline xdnn_pytorch::Tensor MakeXmlirTensor(void* storage, int64_t rows, int64_t
   return xdnn_pytorch::Tensor(sizes, strides, dtype, storage, xdnn_pytorch::MemoryFormat::Default,
                               /*offset=*/0, /*is_cpu=*/false);
 }
-}  // namespace
 
-#ifdef USE_CUSTOM_XPU_KERNELS
-extern "C" int launch_vector_add_kernel(const float* a, const float* b, float* c, int n, void* stream);
-#endif
+// N-D row-major contiguous view of a raw device pointer (size-1 dims allowed, for broadcasting).
+inline xdnn_pytorch::Tensor MakeXmlirTensorNd(void* storage, const std::vector<int64_t>& shape,
+                                              xdnn_pytorch::ScalarType dtype) {
+  xdnn_pytorch::Shape sizes(shape.begin(), shape.end());
+  xdnn_pytorch::Stride strides(shape.size(), 1);
+  for (int64_t i = static_cast<int64_t>(shape.size()) - 2; i >= 0; --i) {
+    strides[i] = strides[i + 1] * shape[i + 1];
+  }
+  return xdnn_pytorch::Tensor(sizes, strides, dtype, storage, xdnn_pytorch::MemoryFormat::Default,
+                              /*offset=*/0, /*is_cpu=*/false);
+}
+}  // namespace
 
 namespace xblas = baidu::xpu::xblas;
 
@@ -216,19 +224,23 @@ template int XpuGatedGelu<float>(xpukernel::Context*, const float*, const float*
 template int XpuGatedGelu<float16>(xpukernel::Context*, const float16*, const float16*, float16*, int64_t, int64_t);
 template int XpuGatedGelu<bfloat16>(xpukernel::Context*, const bfloat16*, const bfloat16*, bfloat16*, int64_t, int64_t);
 
-template <typename T>
-int XpuEmbeddingLookup(xpukernel::Context* ctx, const int64_t* input_ids, const T* weight, T* output, int64_t token_num,
+template <typename T, typename TID>
+int XpuEmbeddingLookup(xpukernel::Context* ctx, const TID* input_ids, const T* weight, T* output, int64_t token_num,
                        int64_t hidden_units, int64_t vocab_size) {
-  return xpukernel::embedding<xdnn_t<T>, int64_t>(ctx, xcast(weight), input_ids, xcast_m(output), vocab_size,
+  return xpukernel::embedding<xdnn_t<T>, TID>(ctx, xcast(weight), input_ids, xcast_m(output), vocab_size,
                                                   hidden_units, token_num, /*padding_idx=*/-1);
 }
 
-template int XpuEmbeddingLookup<float>(xpukernel::Context*, const int64_t*, const float*, float*, int64_t, int64_t,
+template int XpuEmbeddingLookup<float>(xpukernel::Context*, const int32_t*, const float*, float*, int64_t, int64_t,
                                        int64_t);
-template int XpuEmbeddingLookup<float16>(xpukernel::Context*, const int64_t*, const float16*, float16*, int64_t,
+template int XpuEmbeddingLookup<float16>(xpukernel::Context*, const int32_t*, const float16*, float16*, int64_t,
                                          int64_t, int64_t);
-template int XpuEmbeddingLookup<bfloat16>(xpukernel::Context*, const int64_t*, const bfloat16*, bfloat16*, int64_t,
+template int XpuEmbeddingLookup<bfloat16>(xpukernel::Context*, const int32_t*, const bfloat16*, bfloat16*, int64_t,
                                           int64_t, int64_t);
+
+// KPool gathers address cache rows with 64-bit indices.
+template int XpuEmbeddingLookup<bfloat16, int64_t>(xpukernel::Context*, const int64_t*, const bfloat16*, bfloat16*,
+                                                   int64_t, int64_t, int64_t);
 
 template <typename T>
 int XpuCopy2d(xpukernel::Context* ctx, const T* src, T* dst, int64_t m, int64_t ldx, int64_t ldy, int64_t n) {
@@ -239,6 +251,19 @@ template int XpuCopy2d<float16>(xpukernel::Context*, const float16*, float16*, i
 template int XpuCopy2d<bfloat16>(xpukernel::Context*, const bfloat16*, bfloat16*, int64_t, int64_t, int64_t, int64_t);
 template int XpuCopy2d<float>(xpukernel::Context*, const float*, float*, int64_t, int64_t, int64_t, int64_t);
 template int XpuCopy2d<int32_t>(xpukernel::Context*, const int32_t*, int32_t*, int64_t, int64_t, int64_t, int64_t);
+
+template <typename T>
+int XpuBroadcast(xpukernel::Context* ctx, const T* src, T* dst, const std::vector<int64_t>& xshape,
+                 const std::vector<int64_t>& yshape) {
+  return xpukernel::broadcast<xdnn_t<T>>(ctx, xcast(src), xcast_m(dst), xshape, yshape);
+}
+
+template int XpuBroadcast<float16>(xpukernel::Context*, const float16*, float16*, const std::vector<int64_t>&,
+                                   const std::vector<int64_t>&);
+template int XpuBroadcast<bfloat16>(xpukernel::Context*, const bfloat16*, bfloat16*, const std::vector<int64_t>&,
+                                    const std::vector<int64_t>&);
+template int XpuBroadcast<float>(xpukernel::Context*, const float*, float*, const std::vector<int64_t>&,
+                                 const std::vector<int64_t>&);
 
 // ── Linear ops ────────────────────────────────────────────────────────────────
 
@@ -295,7 +320,7 @@ int XpuFcFusion(xdnn::Context* ctx, const TX* x, const TW* w, TY* y, int64_t m, 
   using XT = xdnn_t<TX>;
   using WT = xdnn_t<TW>;
   using YT = xdnn_t<TY>;
-  using Traits = FcFusionTypeTraits<TX>;
+  using Traits = FcFusionTypeTraits<std::conditional_t<std::is_same_v<TY, float>, float, TX>>;
   using TGEMM = typename Traits::TGEMM;
   using TGEMM_O = typename Traits::TGEMM_O;
   using TINTER_RES = typename Traits::TINTER_RES;
@@ -306,28 +331,39 @@ int XpuFcFusion(xdnn::Context* ctx, const TX* x, const TW* w, TY* y, int64_t m, 
   int64_t ldw = w_trans ? k : n;
   int64_t ldy = n;
 
-  xblas::FcFusionTensor<const XT> a{xcast(x), x_maxptr, x_trans ? k : m, x_trans ? m : k, ldx, x_trans};
-  xblas::FcFusionTensor<const WT> b{xcast(w), w_maxptr, w_trans ? n : k, w_trans ? k : n, ldw, w_trans};
-  xblas::FcFusionTensor<const YT> c{nullptr, nullptr, m, n, ldy, false};
-  xblas::FcFusionTensor<YT> d{xcast_m(y), y_maxptr, m, n, ldy, false};
+  if constexpr (std::is_same_v<TX, bfloat16> && std::is_same_v<TW, bfloat16> && std::is_same_v<TY, float>) {
+    // The SDK exports BF16 -> FP32 with FP32 accumulation through the NdScaleTensor API.
+    const xblas::NdScaleTensor<2, const XT, const float> a{
+        xcast(x), x_maxptr, {x_trans ? k : m, x_trans ? m : k}, {ldx, 1}};
+    const xblas::NdScaleTensor<2, const WT, const float> b{
+        xcast(w), w_maxptr, {w_trans ? n : k, w_trans ? k : n}, {ldw, 1}};
+    const xblas::FcFusionTensor<const float> c{y, nullptr, m, n, ldy, false};
+    const xblas::FcFusionTensor<float> d{y, y_maxptr, m, n, ldy, false};
+    const xblas::FcFusionDescV2<float, float, float> desc{x_trans, w_trans, 1.0f, 0.0f, nullptr};
+    const xblas::FcFusionEpilogueV3<float> epilogue{xdnn::Activation_t::LINEAR, nullptr, y_maxptr, nullptr};
+    return xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue);
+  } else {
+    xblas::FcFusionTensor<const XT> a{xcast(x), x_maxptr, x_trans ? k : m, x_trans ? m : k, ldx, x_trans};
+    xblas::FcFusionTensor<const WT> b{xcast(w), w_maxptr, w_trans ? n : k, w_trans ? k : n, ldw, w_trans};
+    xblas::FcFusionTensor<const YT> c{nullptr, nullptr, m, n, ldy, false};
+    xblas::FcFusionTensor<YT> d{xcast_m(y), y_maxptr, m, n, ldy, false};
 
-  xblas::FcFusionDesc<TGEMM, TGEMM_O, TINTER_RES> desc{1.0f, 0.0f, nullptr};
-  xblas::FcFusionEpilogue<TBIAS, TSCALE> epilogue{
-      xdnn::Activation_t::LINEAR,  // act
-      nullptr,                     // bias
-      nullptr,                     // scale_a
-      nullptr,                     // scale_b
-      0,                           // scale_a_mode
-      0,                           // scale_b_mode
-      y_maxptr                     // res_maxptr
-  };
-  xblas::FcFusionMultiStreamDesc multi_stream_desc{};
+    xblas::FcFusionDesc<TGEMM, TGEMM_O, TINTER_RES> desc{1.0f, 0.0f, nullptr};
+    xblas::FcFusionEpilogue<TBIAS, TSCALE> epilogue{
+        xdnn::Activation_t::LINEAR,  // act
+        nullptr,                     // bias
+        nullptr,                     // scale_a
+        nullptr,                     // scale_b
+        0,                           // scale_a_mode
+        0,                           // scale_b_mode
+        y_maxptr                     // res_maxptr
+    };
+    xblas::FcFusionMultiStreamDesc multi_stream_desc{};
 
-  xdnn::ctx_guard guard(ctx);
-  // Same shape as the baseline and xsglang klx_gemm.cc:94-104 / :127-147: the guard
-  // scopes this call's workspace, and no host wait is needed after it.
-  int ret = xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue, multi_stream_desc);
-  return ret;
+    // Scope the workspace to this FC call without a host wait.
+    xdnn::ctx_guard guard(ctx);
+    return xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue, multi_stream_desc);
+  }
 }
 
 template int XpuFcFusion<float16, float16, float16>(xdnn::Context*, const float16*, const float16*, float16*, int64_t,
@@ -335,6 +371,10 @@ template int XpuFcFusion<float16, float16, float16>(xdnn::Context*, const float1
 template int XpuFcFusion<bfloat16, bfloat16, bfloat16>(xdnn::Context*, const bfloat16*, const bfloat16*, bfloat16*,
                                                        int64_t, int64_t, int64_t, bool, bool, const float*,
                                                        const float*, float*);
+template int XpuFcFusion<float16, float16, float>(xdnn::Context*, const float16*, const float16*, float*, int64_t,
+                                                  int64_t, int64_t, bool, bool, const float*, const float*, float*);
+template int XpuFcFusion<bfloat16, bfloat16, float>(xdnn::Context*, const bfloat16*, const bfloat16*, float*, int64_t,
+                                                    int64_t, int64_t, bool, bool, const float*, const float*, float*);
 template int XpuFcFusion<float, float, float>(xdnn::Context*, const float*, const float*, float*, int64_t, int64_t,
                                               int64_t, bool, bool, const float*, const float*, float*);
 
@@ -434,7 +474,6 @@ int XpuRmsLayerNorm(xdnn::Context* ctx, const T* x, TY* y, int64_t m, int64_t n,
   return infer_ops::rms_layer_norm<xdnn_t<T>, xdnn_t<TW>>(ctx, xcast(x), xcast_m(y), m, n, eps, xcast(scale),
                                                           xcast(bias), var);
 }
-
 template int XpuRmsLayerNorm<float, float, float>(xdnn::Context*, const float*, float*, int64_t, int64_t, float,
                                                   const float*, const float*, float*);
 template int XpuRmsLayerNorm<float16, float16, float16>(xdnn::Context*, const float16*, float16*, int64_t, int64_t,
@@ -458,6 +497,34 @@ int XpuRmsNormGatedSigmoid(xdnn::Context* ctx, const bfloat16* x, bfloat16* y, c
 // Only the weight dtype the KDA o_norm call site can produce (bf16).
 template int XpuRmsNormGatedSigmoid<bfloat16>(xdnn::Context*, const bfloat16*, bfloat16*, const bfloat16*, int64_t,
                                               int64_t, float, const bfloat16*);
+
+template <typename T, typename TW>
+int XpuFusedQKvRmsNorm(xdnn::Context* ctx, const T* input_q, int64_t input_stride_q, T* output_q,
+                       int64_t output_stride_q, const T* input_kv, int64_t input_stride_kv, T* output_kv,
+                       int64_t output_stride_kv, int64_t m, int64_t n_q, int64_t n_kv, float eps, const TW* weight_q,
+                       const TW* weight_kv) {
+  // The current SDK validates these MLA widths before launching the fused kernel.
+  if ((n_q != 1024 && n_q != 1280 && n_q != 1536) || n_kv != 512) {
+    int ret = infer_ops::rms_layer_norm_with_stride<xdnn_t<T>, xdnn_t<TW>>(
+        ctx, xcast(input_q), xcast_m(output_q), m, n_q, input_stride_q, output_stride_q, eps, xcast(weight_q));
+    if (ret != 0) return ret;
+    return infer_ops::rms_layer_norm_with_stride<xdnn_t<T>, xdnn_t<TW>>(
+        ctx, xcast(input_kv), xcast_m(output_kv), m, n_kv, input_stride_kv, output_stride_kv, eps, xcast(weight_kv));
+  }
+  return infer_ops::fused_q_kv_rmsnorm<xdnn_t<T>, xdnn_t<TW>>(
+      ctx, xcast(input_q), input_stride_q, xcast_m(output_q), output_stride_q, xcast(input_kv), input_stride_kv,
+      xcast_m(output_kv), output_stride_kv, m, n_q, n_kv, eps, xcast(weight_q), xcast(weight_kv));
+}
+
+template int XpuFusedQKvRmsNorm<float, float>(xdnn::Context*, const float*, int64_t, float*, int64_t, const float*,
+                                              int64_t, float*, int64_t, int64_t, int64_t, int64_t, float, const float*,
+                                              const float*);
+template int XpuFusedQKvRmsNorm<float16, float16>(xdnn::Context*, const float16*, int64_t, float16*, int64_t,
+                                                  const float16*, int64_t, float16*, int64_t, int64_t, int64_t, int64_t,
+                                                  float, const float16*, const float16*);
+template int XpuFusedQKvRmsNorm<bfloat16, bfloat16>(xdnn::Context*, const bfloat16*, int64_t, bfloat16*, int64_t,
+                                                    const bfloat16*, int64_t, bfloat16*, int64_t, int64_t, int64_t,
+                                                    int64_t, float, const bfloat16*, const bfloat16*);
 
 // Behavior: residual += input; input = rms_norm(residual, weight).
 // Aligned with xSGLang Qwen3-14B trace (7/16):
@@ -1097,6 +1164,30 @@ int XpuMaskedFill(xpukernel::Context* ctx, const T* x, const bool* mask, T* y, f
 }
 
 template int XpuMaskedFill<float>(xpukernel::Context*, const float*, const bool*, float*, float, int64_t);
+
+// ── XpuWhereSelf ──────────────────────────────────────────────────────────────
+// out = cond ? self : other, same semantics as torch.where(cond, self, other). cond_shape must have the same rank
+// as self_shape; size-1 dims of cond broadcast (e.g. cond [T,1,1] over self [T,hc,D]). The kernel runs on the
+// stream bound to ctx (set_stream before calling), so no explicit stream argument is needed.
+template <typename T>
+int XpuWhereSelf(xpukernel::Context* ctx, const bool* cond, const std::vector<int64_t>& cond_shape, const T* self,
+                 const T* other, T* out, const std::vector<int64_t>& self_shape) {
+  if (cond_shape.size() != self_shape.size()) {
+    return -1;
+  }
+  auto cond_tensor = MakeXmlirTensorNd(const_cast<bool*>(cond), cond_shape, xdnn_pytorch::ScalarType::kbool);
+  auto self_tensor = MakeXmlirTensorNd(const_cast<T*>(self), self_shape, XmlirScalarType<T>());
+  auto other_tensor = MakeXmlirTensorNd(const_cast<T*>(other), self_shape, XmlirScalarType<T>());
+  auto out_tensor = MakeXmlirTensorNd(out, self_shape, XmlirScalarType<T>());
+  return xdnn_pytorch::where_self(ctx, cond_tensor, self_tensor, other_tensor, out_tensor);
+}
+
+template int XpuWhereSelf<float>(xpukernel::Context*, const bool*, const std::vector<int64_t>&, const float*,
+                                 const float*, float*, const std::vector<int64_t>&);
+template int XpuWhereSelf<float16>(xpukernel::Context*, const bool*, const std::vector<int64_t>&, const float16*,
+                                   const float16*, float16*, const std::vector<int64_t>&);
+template int XpuWhereSelf<bfloat16>(xpukernel::Context*, const bool*, const std::vector<int64_t>&, const bfloat16*,
+                                    const bfloat16*, bfloat16*, const std::vector<int64_t>&);
 
 // ── XpuMultinomial ────────────────────────────────────────────────────────────
 template <typename T>

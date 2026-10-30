@@ -5,6 +5,7 @@
 
 #include <memory>
 
+#include "layers/base_layer.h"
 #include "models/base/layer_creation_context.h"
 
 namespace ksana_llm {
@@ -90,6 +91,7 @@ class Mhc {
   Tensor norm_weight_;   // [d] T (RMSNorm weight, only for fused path)
 
   std::unique_ptr<BaseLayer> mhc_layer_;
+  std::unique_ptr<BaseLayer> copy_layer_;
 };
 
 }  // namespace ksana_llm

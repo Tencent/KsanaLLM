@@ -7,17 +7,10 @@
 #include "utils/singleton.h"
 
 #ifdef ENABLE_CUDA
-#  include "csrc/kernels/nvidia/deepseek_deepgemm_wrapper.h"
 #  include "csrc/utils/nvidia/cuda_utils.h"
 #endif
 
 namespace ksana_llm {
-
-#ifdef ENABLE_CUDA
-using ksana_llm::nvidia::kDeepGemmMaxQSeqLen;
-#else
-constexpr int kDeepGemmMaxQSeqLen = 2;
-#endif
 
 void DSASharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer_num_on_node,
                                   size_t max_table_block_num, size_t max_token_num, size_t decode_token_num_threshold) {
@@ -42,7 +35,7 @@ void DSASharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer
                                       std::vector<size_t>{static_cast<size_t>(num_sms + 1), 2, 1});
   }
 
-  if (decode_token_num_threshold > kDeepGemmMaxQSeqLen) {
+  if (decode_token_num_threshold > DSAAttentionMeta::kMaxQueriesPerBlockTableRow) {
     expanded_block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
                                   {max_batch_size * max_table_block_num * decode_token_num_threshold});
   }

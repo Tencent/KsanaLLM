@@ -44,7 +44,7 @@ class MatMulLayer : public MatMulBaseLayer {
   size_t workspace_bytes_{0};
   Tensor weight_scale_;
   Tensor findmax_ws_;
-  // bf16 GEMM destination when the caller asked for fp32 output. Not concurrent.
+  // Persistent GEMM output for FP32 requests after fast BF16 FC converted the weight.
   Tensor fp32_out_bf16_;
 #endif
 };

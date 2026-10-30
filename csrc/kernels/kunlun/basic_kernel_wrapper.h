@@ -138,13 +138,18 @@ int XpuGatedGelu(xpytorch::xpu::api::Context* ctx, const T* input, const T* gate
                  int64_t n);
 
 // embedding lookup: output[i] = weight[input_ids[i], :]
-template <typename T>
-int XpuEmbeddingLookup(xpytorch::xpu::api::Context* ctx, const int64_t* input_ids, const T* weight, T* output,
+template <typename T, typename TID = int32_t>
+int XpuEmbeddingLookup(xpytorch::xpu::api::Context* ctx, const TID* input_ids, const T* weight, T* output,
                        int64_t token_num, int64_t hidden_units, int64_t vocab_size);
 
 // 2D strided copy: m rows of n elements; src row stride ldx, dst row stride ldy
 template <typename T>
 int XpuCopy2d(xpytorch::xpu::api::Context* ctx, const T* src, T* dst, int64_t m, int64_t ldx, int64_t ldy, int64_t n);
+
+// Materialize a broadcast from xshape to yshape into caller-provided storage.
+template <typename T>
+int XpuBroadcast(xpytorch::xpu::api::Context* ctx, const T* src, T* dst, const std::vector<int64_t>& xshape,
+                 const std::vector<int64_t>& yshape);
 
 // ── Linear ops ────────────────────────────────────────────────────────────────
 
@@ -312,7 +317,7 @@ int XpuScatter(xpytorch::xpu::api::Context* ctx, const T* x, const T* updates, T
 // scan with early-exit, for which there's no xdnn primitive, and going back to
 // the host to do the scan would defeat the point of a device-resident token
 // relay. Handwritten XPU kernels instead (custom_kernels.xpu +
-// custom_kernels_launcher.cpp, mirroring vector_add_kernel's launch idiom).
+// custom_kernels_launcher.cpp).
 // See build_ahead_kunlun_phase1_design.md §3 for the full protocol.
 //
 //   cur_pairs [2*batch_size] int64, interleaved (req_id, last_token_offset) per
@@ -363,6 +368,13 @@ int XpuAddOneI64(void* stream, int64_t* x, int64_t n);
 template <typename T>
 int XpuMaskedFill(xpytorch::xpu::api::Context* ctx, const T* x, const bool* mask, T* y, float value, int64_t len);
 
+// where: out = cond ? self : other (torch.where). cond_shape must match self_shape in rank; size-1 dims of cond
+// broadcast, e.g. cond [T,1,1] selecting whole [hc,D] rows of self/other. Runs on the stream bound to ctx.
+// Returns 0 on success, -1 on a rank mismatch.
+template <typename T>
+int XpuWhereSelf(xpytorch::xpu::api::Context* ctx, const bool* cond, const std::vector<int64_t>& cond_shape,
+                 const T* self, const T* other, T* out, const std::vector<int64_t>& self_shape);
+
 // multinomial: sample num_samples token indices from probability distribution
 template <typename T>
 int XpuMultinomial(xpytorch::xpu::api::Context* ctx, const T* probs, int64_t* indices, int64_t m, int64_t n,
@@ -387,6 +399,14 @@ template <typename TW>
 int XpuRmsNormGatedSigmoid(xdnn::Context* ctx, const bfloat16* x, bfloat16* y, const bfloat16* gate, int64_t m,
                            int64_t n, float eps, const TW* weight);
 
+// Two independent RMSNorms with separate row strides and widths. Uses the fused SDK
+// operator for supported widths, otherwise falls back to two strided RMSNorms.
+template <typename T, typename TW = T>
+int XpuFusedQKvRmsNorm(xdnn::Context* ctx, const T* input_q, int64_t input_stride_q, T* output_q,
+                       int64_t output_stride_q, const T* input_kv, int64_t input_stride_kv, T* output_kv,
+                       int64_t output_stride_kv, int64_t m, int64_t n_q, int64_t n_kv, float eps, const TW* weight_q,
+                       const TW* weight_kv);
+
 // fused_add_rmsnorm (in-place):
 //   residual += input; input = rmsnorm(residual, weight)
 template <typename T, typename TW = float>
@@ -403,7 +423,6 @@ int XpuFusedAddLayerNorm(xdnn::Context* ctx, T* input, T* residual, const TW* we
 
 // Custom XPU kernel launchers (defined in custom_kernels_launcher.cpp, compiled with xpu-clang).
 // Declared with extern "C" linkage (no name mangling).
-extern "C" int launch_vector_add_kernel(const float* a, const float* b, float* c, int n, void* stream);
 extern "C" int launch_replace_last_token_kernel(int32_t* input_ids, const int64_t* cur_pairs, const int64_t* prev_ring,
                                                 int64_t batch_size, int64_t input_ids_len, void* stream);
 extern "C" int launch_write_ring_kernel(int64_t* ring, const int64_t* prev_ring, const int64_t* cur_pairs,

@@ -37,6 +37,13 @@ struct IndexerAttentionMeta {
   size_t max_compressed_seq_len = 0;
   // Per-chunk max compressed seq_len (flash path only, indexed by chunk id).
   std::vector<size_t> chunk_max_compressed_seq_lens;
+#ifdef ENABLE_KUNLUN
+  // Each chunk packs Q LOD [requests+1], K LOD [requests+1], and request ids [requests].
+  // One upload per batch; every index-source layer reuses these immutable views.
+  Tensor chunk_meta_tensor;
+  std::vector<int32_t> chunk_meta_host;
+  std::vector<size_t> chunk_meta_offsets;
+#endif
 
   virtual void Reset() {
     cu_seq_len_end_host.clear();
@@ -48,6 +55,10 @@ struct IndexerAttentionMeta {
     total_dp_input_ids_len = 0;
     max_compressed_seq_len = 0;
     chunk_max_compressed_seq_lens.clear();
+#ifdef ENABLE_KUNLUN
+    chunk_meta_host.clear();
+    chunk_meta_offsets.clear();
+#endif
   }
 
   virtual ~IndexerAttentionMeta() = default;

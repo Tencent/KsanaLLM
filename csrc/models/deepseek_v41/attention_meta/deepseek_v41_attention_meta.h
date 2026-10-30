@@ -29,6 +29,24 @@ struct CompressorV41SharedAttentionMeta {
   Tensor c1_out_loc_tensor;  // [max_token_num] ratio-1 store slot (every token)
   Tensor c2_out_loc_tensor;  // [max_token_num] ratio-2 store slot (-1 on even positions)
 
+  // INT64 mirrors of the three tensors above, plus the flat pair-ring cell.
+  //
+  // The Kunlun compressor ops take int64 positions/slots, and their ratio-2 state ring wants the
+  // ring cell directly (`state_slot = indices * c2_slot_num + position % c2_slot_num`). Building
+  // these alongside the int32 originals keeps the per-forward conversion out of the layers, and
+  // the CUDA path simply never reads them.
+  Tensor positions_i64_tensor;      // [max_token_num] int64, absolute position
+  Tensor positions_minus1_i64_tensor;  // [max_token_num] int64, position - 1 (ratio-2 group base)
+  Tensor state_slot_i64_tensor;     // [max_token_num] int64, pair-ring cell
+  Tensor c1_out_loc_i64_tensor;     // [max_token_num] int64
+  Tensor c2_out_loc_i64_tensor;     // [max_token_num] int64
+
+  // Request geometry of one phase's token range, for the ratio-2 pair ring: a token pair may
+  // straddle two chunks, and the Kunlun pooling op needs the request boundaries and the
+  // token -> request map to find the parked half.
+  Tensor query_start_loc_tensor;  // [max_batch_size + 1] int32
+  Tensor token_to_req_tensor;     // [max_token_num] int32
+
   // Pair-ring state pool for ratio-2 layers:
   // [slot_pool_capacity, c2_slot_num, block_cache_size].
   Tensor state_ring_buffer;
@@ -110,12 +128,26 @@ struct CompressorV41AttentionMeta {
   Tensor indices_tensor;
   Tensor c1_out_loc_tensor;
   Tensor c2_out_loc_tensor;
+  Tensor positions_i64_tensor;
+  Tensor positions_minus1_i64_tensor;
+  Tensor state_slot_i64_tensor;
+  Tensor c1_out_loc_i64_tensor;
+  Tensor c2_out_loc_i64_tensor;
+  Tensor query_start_loc_tensor;
+  Tensor token_to_req_tensor;
 
   // Persistent host staging vectors (must outlive async H2D memcpy)
   std::vector<int> positions_host;
   std::vector<int> indices_host;
   std::vector<int> c1_out_loc_host;
   std::vector<int> c2_out_loc_host;
+  std::vector<int64_t> positions_i64_host;
+  std::vector<int64_t> positions_minus1_i64_host;
+  std::vector<int64_t> state_slot_i64_host;
+  std::vector<int64_t> c1_out_loc_i64_host;
+  std::vector<int64_t> c2_out_loc_i64_host;
+  std::vector<int32_t> query_start_loc_host;
+  std::vector<int32_t> token_to_req_host;
 
   void Reset() {
     dp_reqs.clear();
@@ -124,12 +156,20 @@ struct CompressorV41AttentionMeta {
     indices_host.clear();
     c1_out_loc_host.clear();
     c2_out_loc_host.clear();
+    positions_i64_host.clear();
+    positions_minus1_i64_host.clear();
+    state_slot_i64_host.clear();
+    c1_out_loc_i64_host.clear();
+    c2_out_loc_i64_host.clear();
+    query_start_loc_host.clear();
+    token_to_req_host.clear();
   }
 };
 
 // V4.1 MQA per-batch attention input tensors.
 // Each tensor is a view sliced from MqaV41SharedAttentionMeta's backing tensors.
 struct MqaV41AttentionMeta {
+  bool noncausal = false;
   // Tensor views of the shared backing tensors
   Tensor raw_out_loc_tensor;
   Tensor swa_block_indices_tensor;
@@ -143,7 +183,28 @@ struct MqaV41AttentionMeta {
   // Persistent host staging vector (must outlive async H2D memcpy)
   std::vector<int> raw_out_loc_host;
 
-  void Reset() { raw_out_loc_host.clear(); }
+  // This batch's request geometry, cumulative and [batch + 1]: the extend (query) lengths and the
+  // prefix lengths. A backend that builds its own window index rows from the request layout — the
+  // Kunlun SWA layer — needs them; the CUDA path consumes `swa_block_indices` and ignores them.
+  // Kept per meta rather than in the shared struct: the shared host vectors are reused by every
+  // builder call of a step, so they only hold the request list of the last one.
+  std::vector<int32_t> host_q_lods;
+  std::vector<int32_t> host_prefix_lods;
+
+  // Each request's prefix tail as pool rows, `kSwaSize` entries per request, entry m naming the
+  // pool row of prefix position `prefix_len - (kSwaSize - 1) + m`, or
+  // `prefix_len - kSwaSize + m` for noncausal attention (and -1 before the sequence
+  // starts). The same per-meta argument applies: the shared vector is overwritten by the next
+  // builder call of the step.
+  std::vector<int32_t> host_prefix_tail_rows;
+
+  void Reset() {
+    noncausal = false;
+    raw_out_loc_host.clear();
+    host_q_lods.clear();
+    host_prefix_lods.clear();
+    host_prefix_tail_rows.clear();
+  }
 };
 
 // DeepSeekV4.1-specific shared attention tensors (standard + MLA + DSA + c1/c2 indexer +

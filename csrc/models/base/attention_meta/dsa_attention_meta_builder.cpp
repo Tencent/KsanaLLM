@@ -6,18 +6,9 @@
 
 #include <algorithm>
 
-#ifdef ENABLE_CUDA
-#  include "csrc/kernels/nvidia/deepseek_deepgemm_wrapper.h"
-#endif
 #include "profiler/profile_event.h"
 
 namespace ksana_llm {
-
-#ifdef ENABLE_CUDA
-using ksana_llm::nvidia::kDeepGemmMaxQSeqLen;
-#else
-constexpr int kDeepGemmMaxQSeqLen = 2;
-#endif
 
 void PrepareStoreOutLoc(DSAAttentionMeta& dsa_meta, DSASharedAttentionMeta& dsa_shared, const AttentionMeta& input,
                         const AttentionBuilderConfig& config) {
@@ -43,10 +34,12 @@ void PrepareStoreOutLoc(DSAAttentionMeta& dsa_meta, DSASharedAttentionMeta& dsa_
 
 void PrepareDSAExpandedBlockTable(DSAAttentionMeta& dsa_meta, DSASharedAttentionMeta& dsa_shared,
                                   const AttentionMeta& input, const AttentionBuilderConfig& config) {
+#ifndef ENABLE_KUNLUN
   if (!config.enable_blocked_multi_token_forwarding_kv && !config.use_flashinfer_for_decode) {
     return;
   }
-  if (input.q_seq_len <= static_cast<size_t>(kDeepGemmMaxQSeqLen)) {
+#endif
+  if (input.expanded_batch_size <= 1) {
     return;
   }
   PROFILE_EVENT_SCOPE(PrepareDSAExpandedBlockTable, "PrepareDSAExpandedBlockTable", config.rank);
