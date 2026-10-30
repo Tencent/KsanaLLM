@@ -66,8 +66,8 @@ TEST_F(TopKTestSuit, WrapperV2ForwardsToLauncher) {
   CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(seq_lens_buf.data_ptr, &sl_h, sizeof(uint32_t), cudaMemcpyHostToDevice));
 
   Wrap::TransformV2(seq_lens_buf.data_ptr, scores.data_ptr, page_table.data_ptr, page_indices.data_ptr,
-                    metadata.data_ptr, score_stride, page_table_stride, batch_size, page_bits,
-                    /*max_seq_len=*/seq_len, /*static_cluster_threshold=*/-1,
+                    /*raw_indices_out=*/nullptr, metadata.data_ptr, score_stride, page_table_stride, batch_size,
+                    page_bits, /*max_seq_len=*/seq_len, /*static_cluster_threshold=*/-1,
                     /*batch_indices=*/nullptr, /*extend_len=*/1, /*k=*/K, stream);
   CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
   EXPECT_EQ(cudaGetLastError(), cudaSuccess);
@@ -108,8 +108,8 @@ TEST_F(TopKTestSuit, TopKV2SmokeShortPath) {
       cudaMemcpy(page_table.data_ptr, pt_h.data(), pt_h.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
 
   TopKWrapper<float, int32_t>::TransformV2(
-      seq_lens_buf.data_ptr, scores.data_ptr, page_table.data_ptr, page_indices.data_ptr, metadata.data_ptr,
-      score_stride, page_table_stride, batch_size,
+      seq_lens_buf.data_ptr, scores.data_ptr, page_table.data_ptr, page_indices.data_ptr,
+      /*raw_indices_out=*/nullptr, metadata.data_ptr, score_stride, page_table_stride, batch_size,
       /*page_bits=*/page_bits, /*max_seq_len=*/seq_len, /*static_cluster_threshold=*/-1,
       /*batch_indices=*/nullptr, /*extend_len=*/1, /*k=*/K, stream);
   CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
@@ -154,8 +154,8 @@ TEST_F(TopKTestSuit, TopKV2TrivialTransformCorrectness) {
       cudaMemcpy(page_table.data_ptr, pt_h.data(), pt_h.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
 
   TopKWrapper<float, int32_t>::TransformV2(
-      seq_lens_buf.data_ptr, scores.data_ptr, page_table.data_ptr, page_indices.data_ptr, metadata.data_ptr,
-      score_stride, page_table_stride, batch_size,
+      seq_lens_buf.data_ptr, scores.data_ptr, page_table.data_ptr, page_indices.data_ptr,
+      /*raw_indices_out=*/nullptr, metadata.data_ptr, score_stride, page_table_stride, batch_size,
       /*page_bits=*/page_bits, /*max_seq_len=*/seq_len, /*static_cluster_threshold=*/-1,
       /*batch_indices=*/nullptr, /*extend_len=*/1, /*k=*/K, stream);
   CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));

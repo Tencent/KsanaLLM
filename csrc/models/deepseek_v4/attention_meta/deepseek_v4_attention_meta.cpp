@@ -167,11 +167,36 @@ void MqaSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer
   swa_block_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num, effective_swa_size});
   c4_block_indices_tensor =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num, static_cast<size_t>(index_topk)});
+
+  const int dcp_size = static_cast<int>(runtime_config.parallel_basic_config.dcp_size);
+  if (dcp_size > 1) {
+    dcp_raw_topk_indices_tensor =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num, static_cast<size_t>(index_topk)});
+    dcp_local_topk_scores_tensor =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {max_token_num, static_cast<size_t>(index_topk)});
+    dcp_global_topk_positions_tensor =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num, static_cast<size_t>(index_topk)});
+  }
+
   c128_block_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
                                      {max_token_num, RoundUp(max_seq_len / kC128Ratio, kTopkBlockSize)});
+  if (dcp_size > 1) {
+    c128_global_positions_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                          {max_token_num, RoundUp(max_seq_len / kC128Ratio, kTopkBlockSize)});
+    c128_global_positions_allocated = true;
+  }
 
   const size_t max_batch_size = runtime_config.max_batch_size;
-  c128_topk_lengths_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
+  // c128_topk_lengths_tensor is written via a running-offset view (one row per
+  // PrepareBlockIndicesAndTopkLengths call, see deepseek_v4_mqa_builder.cpp) rather than being
+  // rewritten in place each call like cu_extend_lens/cu_prefix_lens/swa_prefix_tail_block_indices
+  // below. Under DCP+MTP/DSpark split (attention_meta_creator.cpp splits one multi-token request
+  // into N single-token metas), one decode step issues batch_size*N such calls, so this must be
+  // sized like shared_meta.input_length (attention_meta_creator.cpp), not bare max_batch_size --
+  // otherwise the kernel's c128_topk_lengths[req_idx] write walks past this buffer once the
+  // running offset exceeds max_batch_size.
+  c128_topk_lengths_tensor =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * (GetDecodeTokenNumThreshold() + 1)});
   cu_extend_lens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1});
   cu_prefix_lens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1});
   swa_prefix_tail_block_indices_tensor =
@@ -189,7 +214,13 @@ void MqaSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer
   // Write swa_block_size into slot 1 once; it does not change across forward steps.
   *(layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>() + 1) = static_cast<int64_t>(swa_block_size);
 
-  if (runtime_config.enable_non_contiguous_swa_mode) {
+  // DCP decode requires the buffer path unconditionally (see DetectNonContiguousSwa in
+  // deepseek_v4_mqa_builder.cpp): req->swa_kv_cache_blocks is permanently empty under DCP, so the
+  // buffer is the only working storage, not an optional perf mode gated by the config flag alone.
+  // Allocate it whenever dcp_size > 1 regardless of enable_non_contiguous_swa_mode, which
+  // otherwise defaults to false and left these tensors permanently unallocated (zero pointer),
+  // crashing the first PrepareSwaCopyLists call once the DCP runtime path was fixed to request it.
+  if (runtime_config.enable_non_contiguous_swa_mode || dcp_size > 1) {
     // SWA cache buffer: contiguous scratch space for non-contiguous SWA block support.
     // Each buffer slot holds only the SWA KV portion of one layer for one block.
     // swa_block_size includes SWA + tail data for ALL layers; we must not touch tail data in
@@ -199,9 +230,29 @@ void MqaSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer
     // Buffer slots per request = end_blk - swa_start_blk + 1 ≤ (kSwaSize + extend_len) / block_token_num + 2.
     // Total across the batch: extend tokens ≤ max_step_token_num, so
     //   total ≤ max_step_token_num / block_token_num + (kSwaSize / block_token_num + 2) * max_batch_size + 1.
+    //
+    // Under DCP (dcp_size>1) with MTP/DSpark active (mtp_step_num>0), attention_meta_creator.cpp's
+    // "DCP + MTP split" (dcp_size>1 && input_ids_len>1) turns ONE request's decode-verify step into
+    // N independent single-token page_metas (one per draft/verify position), each calling
+    // ReserveSwaBufferRegion for what is logically the same request's same SWA window -- so the
+    // per-request worst case multiplies by that split factor instead of being reserved once.
+    // Without this factor, swa_buffer_cursor silently overruns swa_buffer_num_blocks under
+    // concurrent DCP+DSpark load (observed: cursor reaching ~1.5x capacity), writing past the end
+    // of swa_cache_buffer and corrupting whatever device memory follows it -- the garbled/binary
+    // output this was traced from. dcp_size==1 or mtp_step_num==0 (no split) makes this 1 (no-op).
+    //
+    // Use the SAME GetDecodeTokenNumThreshold()+1 split-factor convention already established for
+    // this exact bug class below (c128_topk_lengths_tensor, c4_num_splits_tensor/
+    // c128_num_splits_tensor) rather than re-deriving mtp_step_num+1 here -- the two are not the
+    // same value (GetDecodeTokenNumThreshold() itself already equals mtp_step_num+1, so re-deriving
+    // "+1" independently under-counts by one whole max_batch_size*kSwaWindowBlocks margin relative
+    // to the rest of the codebase's convention for this split).
+    const size_t dcp_mtp_split_factor =
+        (dcp_size > 1 && runtime_config.mtp_step_num > 0) ? (GetDecodeTokenNumThreshold() + 1) : 1;
     const size_t kSwaWindowBlocks = kSwaSize / static_cast<size_t>(block_token_num) + 2;
-    swa_buffer_num_blocks = static_cast<int>(runtime_config.max_step_token_num / static_cast<size_t>(block_token_num) +
-                                             kSwaWindowBlocks * static_cast<size_t>(runtime_config.max_batch_size) + 1);
+    swa_buffer_num_blocks = static_cast<int>(
+        runtime_config.max_step_token_num / static_cast<size_t>(block_token_num) +
+        kSwaWindowBlocks * static_cast<size_t>(runtime_config.max_batch_size) * dcp_mtp_split_factor + 1);
     swa_cache_buffer =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8,
                {static_cast<size_t>(swa_buffer_num_blocks) * static_cast<size_t>(per_layer_swa_block_size)});
@@ -274,7 +325,15 @@ void MqaSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer
       std::vector<size_t>{static_cast<size_t>(llm_kernels::nvidia::GetNumSmParts(head_num_per_tp, 1)),
                           static_cast<size_t>(llm_kernels::nvidia::GetDecodingSchedMetaSize() / sizeof(int)), 1});
 
-  const size_t num_splits_size = runtime_config.max_batch_size + 1 + GetDecodeTokenNumThreshold();
+  // c4/c128_num_splits_tensor are written via a running-offset view too (one (batch_size+1)-sized
+  // slice per AssignTileSchedulerAndNumSplits call, see deepseek_v4_mqa_builder.cpp). Under
+  // DCP+MTP/DSpark split, one decode step issues up to max_batch_size*(threshold+1) such calls
+  // (one per split meta, each with batch_size==1), so the running offset can accumulate up to
+  // 2x that many elements (the "+1" per call adds up alongside the batch_size itself). The old
+  // additive max_batch_size+1+threshold bound (sized for the non-split case: at most
+  // max_batch_size total requests, split across at most a handful of q_seq_len buckets) is far
+  // too small here -- same under-sizing bug as c128_topk_lengths_tensor above.
+  const size_t num_splits_size = 2 * runtime_config.max_batch_size * (GetDecodeTokenNumThreshold() + 1);
   c4_num_splits_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {num_splits_size});
   c128_num_splits_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {num_splits_size});
 #endif
@@ -285,8 +344,21 @@ void MqaSharedAttentionMeta::ResetCursor() {
   swa_block_indices_tensor.shape = {0};
   c128_block_indices_tensor.shape = {0};
   c128_topk_lengths_tensor.shape = {0};
+  if (c128_global_positions_allocated) {
+    c128_global_positions_tensor.shape[0] = 0;
+  }
   c4_num_splits_tensor.shape = {0};
   c128_num_splits_tensor.shape = {0};
+  // One batch step can invoke PrepareMqaFlash once and PrepareMqaPaged once per page_meta
+  // bucket; swa_buffer_cursor must only reset at the step boundary (here), not per call, so
+  // every meta group in the step claims a disjoint slice of swa_cache_buffer (see its comment).
+  swa_buffer_cursor = 0;
+  // DCP+MTP/DSpark split cache must not survive across steps (see its doc comment) -- a stale
+  // cached req pointer from a previous step could alias a freshly-allocated ForwardRequest at the
+  // same address.
+  out_loc_split_cache_req_ = nullptr;
+  block_indices_split_cache_req_ = nullptr;
+  swa_buffer_split_cache_req_ = nullptr;
 }
 
 Status MqaSharedAttentionMeta::ResolveSwaBasePointers(const void* pool_base, int64_t pool_block_num) {

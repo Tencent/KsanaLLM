@@ -78,7 +78,7 @@ Status KimiLinearDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, boo
       STATUS_CHECK_RETURN(kda_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context));
     } else {
       STATUS_CHECK_RETURN(mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, tp_comm_,
-                                        is_multi_token_forward, forwarding_context));
+                                        /*cp_communicator*/ nullptr, is_multi_token_forward, forwarding_context));
     }
     MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
   }

@@ -120,7 +120,7 @@ TEST_F(Eagle3LlamaDecoderLayerTest, ConstructorBindsDraftSpecificModulesAndWeigh
                        {static_cast<size_t>(model_config_->max_position_embeddings), model_config_->rotary_embedding});
   Tensor empty_compress_cos_sin_cache;
   ModelCreationConfig creation_config;
-  creation_config.Init(*model_config_, runtime_config_, cos_sin_cache, empty_compress_cos_sin_cache,
+  creation_config.Init(*model_config_, runtime_config_, context_, cos_sin_cache, empty_compress_cos_sin_cache,
                        PositionEncoding::ROPE, /*reuse_prefix_caching=*/false, /*layer_num_on_node=*/1, nullptr,
                        nullptr);
 

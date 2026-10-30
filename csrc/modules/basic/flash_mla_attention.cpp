@@ -112,7 +112,9 @@ Status FlashMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
                                   std::vector<Tensor>& v_buffer, Tensor& context_q_nope_rope_tensor,
                                   Tensor& context_q_nope_tensor, Tensor& context_q_rope_tensor,
                                   Tensor& kv_buffer_tensor, Tensor& k_rope_buffer_tensor, Tensor& indices_tensor,
-                                  std::vector<Tensor>& output_tensors) {
+                                  std::vector<Tensor>& output_tensors, std::shared_ptr<CpCommunicator> cp_communicator,
+                                  Tensor& cp_full_kv_buffer, Tensor& cp_full_k_rope_buffer,
+                                  Tensor& cp_full_k_nope_buffer, Tensor& cp_full_v_buffer) {
   auto& flash_mla = *model_input->flash_meta->GetMLA();
   auto& standard_shared = *model_input->shared_attention_meta->GetStandard();
   auto& mla_shared = *model_input->shared_attention_meta->GetMLA();
@@ -166,11 +168,35 @@ Status FlashMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
     STATUS_CHECK_RETURN(kv_b_proj_combined_->Forward(kv_buffer_tensor, output_tensors));
 #else
     const size_t dp_total_prefix_tokens = attn_ctx.forward_shape.shape[11];
-    if (dp_total_prefix_tokens == 0) {
+    if (dp_total_prefix_tokens == 0 || cp_communicator != nullptr) {
+      Tensor* nope_latent_src = &kv_buffer_tensor;
+      if (cp_communicator != nullptr) {
+        // PCP: kv_buffer_tensor only holds this rank's local zigzag-chunk latent. The absorb
+        // projections below must see every token's latent (they are per-head weight-absorbed K/V,
+        // needed for the full-sequence attention that runs after this), not just this rank's share.
+        // Gathering the raw compressed latent here (rather than gathering the two absorbed outputs
+        // separately) is both correct -- the projection is a per-token linear map, so it commutes
+        // with row/token selection -- and cheaper: kv_lora_rank is narrower than either absorbed
+        // output. cp_full_kv_buffer's shape is set by the gather itself (GatherFirstDimLayer derives
+        // it from token_reverse_index's length).
+        STATUS_CHECK_RETURN(cp_communicator->AllGatherKv(kv_buffer_tensor, cp_full_kv_buffer,
+                                                         model_input->flash_meta->token_reverse_index,
+                                                         model_input->flash_meta->cp_max_rank_tokens));
+        nope_latent_src = &cp_full_kv_buffer;
+      }
       // The quantized result of kv_buffer is stored in the workspace_buffer shared across layers,
       // and immediately required by v_head_proj, so no layer operations can be inserted between them
-      STATUS_CHECK_RETURN(kv_b_nope_proj_->Forward(kv_buffer_tensor, output_tensors));
-      STATUS_CHECK_RETURN(v_head_proj_->Forward(kv_buffer_tensor, v_buffer));
+      if (cp_communicator != nullptr) {
+        std::vector<Tensor> cp_k_nope_dst = {cp_full_k_nope_buffer};
+        std::vector<Tensor> cp_v_dst = {cp_full_v_buffer};
+        STATUS_CHECK_RETURN(kv_b_nope_proj_->Forward(*nope_latent_src, cp_k_nope_dst));
+        STATUS_CHECK_RETURN(v_head_proj_->Forward(*nope_latent_src, cp_v_dst));
+        cp_full_k_nope_buffer.shape = cp_k_nope_dst[0].shape;
+        cp_full_v_buffer.shape = cp_v_dst[0].shape;
+      } else {
+        STATUS_CHECK_RETURN(kv_b_nope_proj_->Forward(*nope_latent_src, output_tensors));
+        STATUS_CHECK_RETURN(v_head_proj_->Forward(*nope_latent_src, v_buffer));
+      }
     }
 #endif
 
@@ -203,6 +229,21 @@ Status FlashMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
         .v_head_proj_weight = &v_head_proj_weight_,
         .k_buffer = &k_buffer[0],
         .v_buffer = &v_buffer[0],
+        .cp_communicator = cp_communicator.get(),
+        .token_reverse_index = &model_input->flash_meta->token_reverse_index,
+        .cp_full_kv_buffer = &cp_full_kv_buffer,
+        .cp_full_k_rope_buffer = &cp_full_k_rope_buffer,
+        .cp_full_k_nope_buffer = &cp_full_k_nope_buffer,
+        .cp_full_v_buffer = &cp_full_v_buffer,
+        .cp_max_rank_tokens = model_input->flash_meta->cp_max_rank_tokens,
+        .cp_slots = &model_input->flash_meta->slots,
+        .cp_slot_q_offsets = &model_input->flash_meta->slot_q_offsets,
+        .cp_slot_kv_offsets = &model_input->flash_meta->slot_kv_offsets,
+        .dcp_size = model_input->dcp_size_,
+        .dcp_rank = model_input->dcp_rank_,
+        .dcp_prefill_owned_rows = &model_input->dcp_prefill_owned_rows_,
+        .dcp_prefill_local_without_prefix_offsets = &model_input->dcp_prefill_local_without_prefix_offsets_,
+        .dcp_prefill_prefix_offsets = &model_input->dcp_prefill_prefix_offsets_,
 #ifdef ENABLE_KUNLUN
         .dp_input_offset_int32 = &model_input->dp_input_offset_int32_tensor,
         .dp_prefill_q_offset_int32 = &model_input->dp_prefill_q_offset_int32_tensor,

@@ -4,7 +4,13 @@
 
 #include "modules/attention/compressor.h"
 
+#ifdef ENABLE_CUDA
+#  include <cuda_bf16.h>
+#endif
 #include <fmt/core.h>
+
+#include <atomic>
+#include <vector>
 
 #include "layers/cast_layer.h"
 #include "layers/compressor_layer.h"
@@ -13,6 +19,7 @@
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta.h"
 #include "profiler/profile_event.h"
 #include "utils/logger.h"
+#include "utils/memory_utils.h"
 
 namespace ksana_llm {
 

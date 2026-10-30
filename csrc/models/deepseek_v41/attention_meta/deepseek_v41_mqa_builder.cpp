@@ -117,10 +117,11 @@ void PrepareV41BlockIndices(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttention
       mqa_meta.raw_out_loc_tensor.GetPtr<const int32_t>(),
       mqa_shared.swa_prefix_tail_block_indices_tensor.GetPtr<const int32_t>(), batch_size, mqa_shared.block_token_num,
       block_table_stride, max_extend_len, mqa_meta.swa_block_indices_tensor.GetPtr<int32_t>(),
-      /*c128_block_indices=*/nullptr, /*c128_topk_lengths=*/nullptr,
+      /*c128_block_indices=*/nullptr, /*c128_topk_lengths=*/nullptr, /*c128_global_positions=*/nullptr,
       static_cast<int>(MqaV41SharedAttentionMeta::kSwaSize),
       /*c128_block_indices_stride=*/0,
-      /*fill_topk_with_stride=*/is_flash, /*noncausal=*/false, config.context->device->GetH2DStream());
+      /*fill_topk_with_stride=*/is_flash, /*noncausal=*/false, /*dcp_size=*/1,
+      config.context->device->GetH2DStream());
 }
 
 void AssignV41TileSchedulerAndNumSplits(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttentionMeta& mqa_shared,

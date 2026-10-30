@@ -7,6 +7,11 @@
 #include <fmt/core.h>
 #include <torch/torch.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <vector>
+
 #include "csrc/kernels/nvidia/layernorm/layernorm.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v32/indexer_k.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/fused_rope_quant_scale.h"
@@ -17,13 +22,15 @@
 #include "kernels/nvidia/deepseek_deepgemm_wrapper.h"
 #include "kernels/nvidia/kpool_kernel_wrapper.h"
 #include "layers/attention_layer.h"  // For yarn mscale functions and InitYarnRotaryEmbedding
+#include "layers/nvidia/dcp_topk_merge.h"
 #include "layers/topk_layer.h"
 #include "utils/logger.h"
-#include "utils/memory_utils.h"  // For RoundUp
+#include "utils/memory_utils.h"  // For DivRoundUp
 
 namespace ksana_llm {
 
-// DeepGEMM paged MQA logits column alignment: num math warp groups per block.
+// Number of math warp groups used by the indexer GEMM; the logits rows are
+// padded to a multiple of it so every warp group gets an equal share.
 constexpr int kNumMathWarpGroups = 4;
 
 template <typename SCALAR_T>
@@ -39,6 +46,7 @@ struct PagedMlaInputData {
   const int* store_out_loc_ptr;
   const Tensor* block_table_tensor;
   const Tensor* expanded_block_table_tensor;
+  const Tensor* cu_seq_len_start_tensor;
   const Tensor* cu_seq_len_end_tensor;
   const Tensor* kpool_seq_lens_tensor;
   const Tensor* layer_indexer_kv_cache_ptr_tensor;
@@ -50,6 +58,16 @@ struct PagedMlaInputData {
   size_t batch_size;
   int64_t max_compressed_seq_len;  // max(seq_len / compress_ratio) across decode requests in this group
   cudaStream_t stream;
+};
+
+// FP8 量化工作空间布局
+struct PagedQuantWorkspace {
+  uint8_t* q_fp8_ptr;
+  float* q_scale_ptr;
+  float* logits_ptr;
+  uint8_t* topkv2_ws_ptr;
+  uint8_t* topkv2_metadata_ptr;
+  int64_t dynamic_aligned_max_seq_len;
 };
 
 Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -128,12 +146,21 @@ Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   // Paged only params
   max_decode_tokens_per_req_ = std::any_cast<int>(parameters[param_idx++]);
   block_stride_ = runtime_config.attn_backend_config.block_size;
+  dcp_size_ = std::any_cast<int>(parameters[param_idx++]);
 
   // Initialize TopKLayer for shared topk dispatch
   topk_layer_ = std::make_unique<TopKLayer>();
   topk_layer_->Init(
       {static_cast<uint32_t>(index_topk_), static_cast<uint32_t>(compress_ratio_), static_cast<uint32_t>(block_size_)},
       runtime_config, context, rank);
+  if (dcp_size_ > 1) {
+    // The cross-rank indexer top-K merge (DcpCommunicator::MergeDcpTopK) needs the LOGICAL
+    // (pre-page-table) position of each local top-K entry, emitted via TopKLayer::ForwardDispatch's
+    // raw_indices_output (TopKMode::DUAL_OUTPUT in topk_v2.cuh). SetUseV2 no longer gates this --
+    // ForwardDispatch always emits raw_indices_output when a non-null Tensor is passed -- kept as a
+    // no-op call here pending a follow-up cleanup of the dead use_v2_/SetUseV2 plumbing.
+    static_cast<TopKLayer*>(topk_layer_.get())->SetUseV2(false);
+  }
 
   // Initialize RoPE based on data type
   if (rope_head_dim_ > 0) {
@@ -143,6 +170,26 @@ Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   }
 
   return Status();
+}
+
+static void PrepareQuantWorkspace(size_t total_q_tokens, PagedQuantWorkspace& workspace, uint8_t* quant_workspace_ptr,
+                                  float* layer_workspace_ptr, int n_heads, int head_dim, int max_seq_len,
+                                  int64_t max_compressed_seq_len, int block_size) {
+  // Calculate FP8 quantization buffer sizes
+  size_t q_fp8_bytes = total_q_tokens * n_heads * head_dim;
+
+  // Setup workspace pointers
+  workspace.topkv2_ws_ptr = quant_workspace_ptr;
+  workspace.q_fp8_ptr = quant_workspace_ptr;
+  workspace.q_scale_ptr = reinterpret_cast<float*>(quant_workspace_ptr + q_fp8_bytes);
+  uint8_t* layer_base = reinterpret_cast<uint8_t*>(layer_workspace_ptr);
+  workspace.topkv2_metadata_ptr = layer_base;
+  size_t topkv2_metadata_bytes = (total_q_tokens + 1) * kTopkV2MetadataIntsPerBatch * sizeof(int32_t);
+  workspace.logits_ptr = reinterpret_cast<float*>(layer_base + topkv2_metadata_bytes);
+
+  constexpr int num_math_warp_groups = 4;
+  workspace.dynamic_aligned_max_seq_len =
+      RoundUp(max_compressed_seq_len, static_cast<int64_t>(num_math_warp_groups * block_size));
 }
 
 template <typename SCALAR_T>
@@ -217,13 +264,15 @@ static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data,
 template <typename SCALAR_T>
 static Status SelectTopK(BaseLayer* topk_layer, const PagedMlaInputData<SCALAR_T>& input_data,
                          PagedSparseMlaIndexerLayer::PagedWorkspace& workspace, Tensor& topk_indices, int index_topk,
-                         bool use_kpool) {
+                         bool use_kpool, Tensor* out_raw_topk_indices = nullptr,
+                         Tensor* out_local_topk_scores = nullptr) {
   Tensor scores(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32,
                 {input_data.total_q_tokens, static_cast<size_t>(workspace.dynamic_aligned_max_seq_len)},
                 workspace.logits_ptr);
   auto* typed = static_cast<TopKLayer*>(topk_layer);
 
   if (use_kpool) {
+    // DCP does not support the kpool (index_kpool > 1) path -- see MultiHeadLatentAttention's guard.
     return typed->ForwardKPool(&scores, input_data.cu_seq_len_end_tensor, input_data.kpool_seq_lens_tensor,
                                input_data.block_table_tensor, &topk_indices);
   }
@@ -231,8 +280,17 @@ static Status SelectTopK(BaseLayer* topk_layer, const PagedMlaInputData<SCALAR_T
   Tensor topkv2_metadata(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32,
                          {input_data.total_q_tokens + 1, kTopkV2MetadataIntsPerBatch}, workspace.topkv2_metadata_ptr);
 
-  return typed->Forward(&scores, input_data.cu_seq_len_end_tensor, input_data.block_table_tensor, &topkv2_metadata,
-                        &topk_indices);
+  STATUS_CHECK_RETURN(typed->ForwardDispatch(&scores, input_data.cu_seq_len_start_tensor,
+                                             input_data.cu_seq_len_end_tensor, input_data.block_table_tensor,
+                                             &topkv2_metadata, &topkv2_metadata, &topk_indices,
+                                             /*batch_indices=*/nullptr, /*exec_ctx=*/{}, out_raw_topk_indices));
+  if (out_raw_topk_indices != nullptr && out_local_topk_scores != nullptr) {
+    InvokeGatherTopKScores(scores.GetPtr<float>(), out_raw_topk_indices->GetPtr<int32_t>(),
+                           out_local_topk_scores->GetPtr<float>(),
+                           static_cast<int64_t>(workspace.dynamic_aligned_max_seq_len),
+                           static_cast<int>(input_data.total_q_tokens), index_topk, input_data.stream);
+  }
+  return Status();
 }
 
 template <typename SCALAR_T>
@@ -249,6 +307,7 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
       .store_out_loc_ptr = p.store_out_loc ? p.store_out_loc->GetPtr<int>() : nullptr,
       .block_table_tensor = p.block_table,
       .expanded_block_table_tensor = p.expanded_block_table,
+      .cu_seq_len_start_tensor = p.cu_seq_len_start,
       .cu_seq_len_end_tensor = p.cu_seq_len_end,
       .kpool_seq_lens_tensor = p.kpool_seq_lens,
       .layer_indexer_kv_cache_ptr_tensor = p.layer_kv_cache_ptr,
@@ -386,7 +445,8 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
                              layer_index_, max_seq_len_);
 
   // Step 5: TopK selection over the raw logits.
-  SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_, use_kpool_);
+  STATUS_CHECK_RETURN(SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_,
+                                           use_kpool_, p.out_raw_topk_indices, p.out_local_topk_scores));
 
   // Step 6: Apply hierarchical top-k. Source mode must run after SelectTopK:
   // the block-score kernel repurposes the (now consumed) logits rows in place

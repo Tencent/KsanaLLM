@@ -47,6 +47,9 @@ class TopKWrapper {
   //   scores             [batch_size * score_stride]    InT (float)
   //   page_table         [batch_size * page_table_stride] int32_t
   //   page_indices_out   [batch_size * K]               OutT (int32_t)
+  //   raw_indices_out    [batch_size * K]               OutT (int32_t), optional (nullptr to skip).
+  //                      Pre-page-table logical positions for the same top-K selection as
+  //                      page_indices_out, dispatches the underlying kernel to TopKMode::DUAL_OUTPUT.
   //   metadata           scratch; >= ((batch_size+1) * 2 * sizeof(int32_t))
   //   batch_size         number of sequences
   //   page_bits          log2(page_size)
@@ -55,9 +58,10 @@ class TopKWrapper {
   //   stream             CUDA stream
   // ---------------------------------------------------------------------------
   static void TransformV2(const void* seq_lens, const void* scores, const void* page_table, void* page_indices_out,
-                          void* metadata, int64_t score_stride, int64_t page_table_stride, uint32_t batch_size,
-                          uint32_t page_bits, uint32_t max_seq_len, int32_t static_cluster_threshold,
-                          const void* batch_indices, uint32_t extend_len, uint32_t k, cudaStream_t stream);
+                          void* raw_indices_out, void* metadata, int64_t score_stride, int64_t page_table_stride,
+                          uint32_t batch_size, uint32_t page_bits, uint32_t max_seq_len,
+                          int32_t static_cluster_threshold, const void* batch_indices, uint32_t extend_len,
+                          uint32_t k, cudaStream_t stream);
 };
 
 }  // namespace topk

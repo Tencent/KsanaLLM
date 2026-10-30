@@ -58,6 +58,13 @@ class GlobalCachePutTracker {
   // 是否有延迟析构中的请求
   bool HasDeferredRequests() const;
 
+  // 指定 req_id 当前是否仍处于延迟析构中（即 DeferDestructionIfNeeded 返回 true 之后，
+  // TryFinishDeferred 尚未对它执行真正的 DestroyFinishedRequest）。调用方用于判断"刚才
+  // 被 SyncRecomputeRequest 延迟排队的请求，现在能否安全重新放回 waiting_queue"——
+  // 一旦不再延迟，说明真正的析构已经跑完，cache manager 侧状态已回到 kWaiting/干净，
+  // 重新入队才不会撞上 GetRequestPrefixBlockNumber 的状态守卫。
+  bool IsDeferred(int64_t req_id) const;
+
  private:
   struct PendingCompletion {
     int64_t req_id = 0;

@@ -34,6 +34,7 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* store_out_loc = nullptr;
     const Tensor* seq_len_offset;
     const Tensor* block_table;
+    const Tensor* cu_seq_len_start = nullptr;
     const Tensor* cu_seq_len_end;
     const Tensor* cu_seq_len_k_start;
     const Tensor* cu_seq_len_k_end;
@@ -72,7 +73,6 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* cu_seq_len_blocks = nullptr;
     // Request Q boundaries, not compute chunks (which may contain several requests).
     const std::vector<int32_t>* kpool_query_starts_host = nullptr;
-
 #ifdef ENABLE_KUNLUN
     const std::vector<int32_t>* cu_seq_len_end_host = nullptr;
     const Tensor* chunk_meta = nullptr;
@@ -80,6 +80,16 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     const std::vector<size_t>* chunk_meta_offsets = nullptr;
     int attn_head_dim = 0;  // Nonzero: emit flat attention-cache rows; zero: retain physical slots.
 #endif
+    // DCP only (dcp_size > 1): companion outputs for the cross-rank indexer top-K merge (see
+    // DcpCommunicator::MergeDcpTopK). Non-null only when the caller enabled DCP for this layer.
+    // out_raw_topk_indices: [tokens, index_topk] int32. The LOGICAL (pre-page-table) position of
+    //   each selected local top-K entry -- the same value `output` holds before page_table folds
+    //   it into a physical cache slot. Emitted by TopKLayer::Forward's DUAL_OUTPUT mode whenever a
+    //   non-null Tensor is passed here.
+    // out_local_topk_scores: [tokens, index_topk] float32. The indexer score at each of those
+    //   positions, gathered from this call's own local score matrix.
+    Tensor* out_raw_topk_indices = nullptr;
+    Tensor* out_local_topk_scores = nullptr;
   };
   virtual Status Forward(const FlashSparseMlaIndexerParams& params, Tensor* output,
                          const LayerExecContext& exec_ctx = {});

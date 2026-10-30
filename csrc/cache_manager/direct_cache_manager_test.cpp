@@ -24,10 +24,11 @@ class DirectCacheManagerTest : public testing::Test {
  protected:
   // Build a DirectCacheManager without SWA (sliding_window_size == 0).
   void SetUpNoSwa(size_t device_block_num = 64, size_t block_token_num = 16, size_t mamba_block_num = 0,
-                  size_t kunlun_dummy_block_num = 1) {
+                  size_t kunlun_dummy_block_num = 1, size_t dcp_size = 1) {
     device_block_num_ = device_block_num;
     block_token_num_ = block_token_num;
     dummy_block_num_ = kunlun_dummy_block_num == 0 ? 1 : kunlun_dummy_block_num;
+    dcp_size_ = dcp_size;
 
     BlockAllocatorGroupConfig group_config;
     group_config.devices = {0};
@@ -52,8 +53,7 @@ class DirectCacheManagerTest : public testing::Test {
       auto mamba_creation_fn = [](MemoryLocation location, size_t block_num, size_t block_size, int rank,
                                   std::shared_ptr<MemoryAllocatorInterface> memory_allocator,
                                   std::shared_ptr<Context> context) -> std::shared_ptr<BlockAllocatorInterface> {
-        return std::make_shared<FakedBlockAllocator>(location, block_num, block_size, rank,
-                                                     memory_allocator, context);
+        return std::make_shared<FakedBlockAllocator>(location, block_num, block_size, rank, memory_allocator, context);
       };
       mamba_block_allocator_group_ = std::make_shared<FakedBlockAllocatorGroup>(mamba_group_config, memory_allocator_,
                                                                                 context_, mamba_creation_fn);
@@ -64,9 +64,10 @@ class DirectCacheManagerTest : public testing::Test {
     cfg.tensor_para_size = 1;
     cfg.sliding_window_size = 0;  // SWA disabled
     cfg.kunlun_dummy_block_num = dummy_block_num_;
+    cfg.dcp_size = dcp_size_;
 
-    cache_manager_ = std::make_unique<DefaultDirectCacheManager>(cfg, block_allocator_group_, nullptr,
-                                                                 mamba_block_allocator_group_);
+    cache_manager_ =
+        std::make_unique<DefaultDirectCacheManager>(cfg, block_allocator_group_, nullptr, mamba_block_allocator_group_);
     cache_manager_->InitializeCachedBlocks();
   }
 
@@ -143,11 +144,10 @@ class DirectCacheManagerTest : public testing::Test {
 
   std::unique_ptr<DirectCacheManager> cache_manager_;
   size_t dummy_block_num_ = 1;
+  size_t dcp_size_ = 1;
 
   // Dummy pages (if any) are withheld from the free list; ask the instance.
-  size_t UsableDeviceBlocks() const {
-    return device_block_num_ - cache_manager_->GetDummyReservedBlockNumber();
-  }
+  size_t UsableDeviceBlocks() const { return device_block_num_ - cache_manager_->GetDummyReservedBlockNumber(); }
 };
 
 // ===========================================================================
@@ -208,8 +208,9 @@ TEST_F(DirectCacheManagerTest, NoSwa_AllocateRequestBlocks_ReturnsExistingMambaB
   std::vector<int> swa_req_block_ids;
   std::vector<size_t> swa_block_idx_offsets;
   int mamba_block_id = -1;
-  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, /*block_num=*/1, req_block_ids, swa_req_block_ids,
-                                                    swa_block_idx_offsets, mamba_block_id)
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_id, /*block_num=*/1, req_block_ids, swa_req_block_ids,
+                                          swa_block_idx_offsets, mamba_block_id)
                   .OK());
   const int first_mamba_kv_cache_block_id = mamba_block_id;
 
@@ -278,8 +279,9 @@ TEST_F(DirectCacheManagerTest, NoSwa_DestroyFinishedRequest_FreesMambaBlock) {
   std::vector<int> swa_req_block_ids;
   std::vector<size_t> swa_block_idx_offsets;
   int mamba_kv_cache_block_id = -1;
-  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, /*block_num=*/1, req_block_ids, swa_req_block_ids,
-                                                    swa_block_idx_offsets, mamba_kv_cache_block_id)
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_id, /*block_num=*/1, req_block_ids, swa_req_block_ids,
+                                          swa_block_idx_offsets, mamba_kv_cache_block_id)
                   .OK());
   ASSERT_EQ(mamba_block_allocator_group_->GetDeviceBlockAllocator(0)->GetFreeBlockNumber(), 0u);
 
@@ -376,8 +378,10 @@ TEST_F(DirectCacheManagerTest, NoSwa_UpdateRequestTokens_NoSideEffects) {
   std::vector<int> swa_req_block_ids;
   std::vector<size_t> swa_block_idx_offsets;
   int mamba_kv_cache_block_id = -1;
-  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, 2, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
-                                                    mamba_kv_cache_block_id).OK());
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_id, 2, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
+                                          mamba_kv_cache_block_id)
+                  .OK());
 
   // Simulate 32 tokens cached (fills both blocks).
   std::vector<int> kvcached_token_ids(32);
@@ -406,8 +410,10 @@ TEST_F(DirectCacheManagerTest, NoSwa_DestroyFinishedRequest_FreesBlocks) {
   std::vector<int> swa_req_block_ids;
   std::vector<size_t> swa_block_idx_offsets;
   int mamba_kv_cache_block_id = -1;
-  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, 4, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
-                                                    mamba_kv_cache_block_id).OK());
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_id, 4, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
+                                          mamba_kv_cache_block_id)
+                  .OK());
   EXPECT_EQ(cache_manager_->GetUsableBlockNumber(), UsableDeviceBlocks() - 4u);
 
   cache_manager_->DestroyFinishedRequest(req_id);
@@ -462,8 +468,10 @@ TEST_F(DirectCacheManagerTest, Swa_AllocateRequestBlocks_SwaIdsDistinctFromKv) {
   std::vector<int> swa_req_block_ids;
   std::vector<size_t> swa_block_idx_offsets;
   int mamba_kv_cache_block_id = -1;
-  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, 2, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
-                                                    mamba_kv_cache_block_id).OK());
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_id, 2, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
+                                          mamba_kv_cache_block_id)
+                  .OK());
 
   // KV and SWA block ids come from separate allocators; they should not overlap
   // because FakedBlockAllocator assigns ids starting from 0 independently.
@@ -486,8 +494,10 @@ TEST_F(DirectCacheManagerTest, Swa_UpdateRequestTokens_NoSlideYet) {
   std::vector<int> swa_req_block_ids;
   std::vector<size_t> swa_block_idx_offsets;
   int mamba_kv_cache_block_id = -1;
-  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, 2, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
-                                                    mamba_kv_cache_block_id).OK());
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_id, 2, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
+                                          mamba_kv_cache_block_id)
+                  .OK());
 
   // 32 tokens cached — exactly fills the window; left boundary = token 1,
   // block 0 is still inside the window.
@@ -527,8 +537,10 @@ TEST_F(DirectCacheManagerTest, Swa_UpdateRequestTokens_SlideReleasesOldestBlock)
   std::vector<int> swa_req_block_ids;
   std::vector<size_t> swa_block_idx_offsets;
   int mamba_kv_cache_block_id = -1;
-  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, 3, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
-                                                    mamba_kv_cache_block_id).OK());
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_id, 3, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
+                                          mamba_kv_cache_block_id)
+                  .OK());
   EXPECT_EQ(swa_req_block_ids.size(), 3u);
 
   // 47 tokens cached: exactly fills 3 blocks.
@@ -580,8 +592,10 @@ TEST_F(DirectCacheManagerTest, Swa_UpdateRequestTokens_MultipleSlides) {
   std::vector<int> swa_req_block_ids;
   std::vector<size_t> swa_block_idx_offsets;
   int mamba_kv_cache_block_id = -1;
-  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, 4, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
-                                                    mamba_kv_cache_block_id).OK());
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_id, 4, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
+                                          mamba_kv_cache_block_id)
+                  .OK());
   EXPECT_EQ(swa_req_block_ids.size(), 4u);
 
   // 64 tokens cached: exactly fills 4 blocks.
@@ -615,8 +629,9 @@ TEST_F(DirectCacheManagerTest, Swa_UpdateRequestTokens_MultipleSlides) {
   std::vector<int> swa_req_block_ids2;
   std::vector<size_t> swa_block_idx_offsets2;
   int mamba_kv_cache_block_id_2 = -1;
-  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, 1, req_block_ids2, swa_req_block_ids2,
-                                                    swa_block_idx_offsets2, mamba_kv_cache_block_id_2)
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_id, 1, req_block_ids2, swa_req_block_ids2, swa_block_idx_offsets2,
+                                          mamba_kv_cache_block_id_2)
                   .OK());
   // After this allocation: SWA blocks are [3, 4], offsets={3, 4}.
   EXPECT_EQ(swa_block_idx_offsets2[0], 3u);
@@ -658,8 +673,10 @@ TEST_F(DirectCacheManagerTest, Swa_DestroyFinishedRequest_FreesAllSwaBlocks) {
   std::vector<int> swa_req_block_ids;
   std::vector<size_t> swa_block_idx_offsets;
   int mamba_kv_cache_block_id = -1;
-  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, 3, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
-                                                    mamba_kv_cache_block_id).OK());
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_id, 3, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
+                                          mamba_kv_cache_block_id)
+                  .OK());
 
   // 3 SWA blocks consumed.
   EXPECT_EQ(swa_block_allocator_group_->GetDeviceBlockAllocator(0)->GetFreeBlockNumber(), 13u);
@@ -705,6 +722,68 @@ TEST_F(DirectCacheManagerTest, Swa_TwoRequests_IndependentSwaBlocks) {
   EXPECT_EQ(swa_block_allocator_group_->GetDeviceBlockAllocator(0)->GetFreeBlockNumber(), 16u);
 }
 
+// GetRequestStepBlockNumber with dcp_size==1 (the default) must be identical to the pre-DCP
+// formula: ceil((input_token_lens + 1) / block_token_num).
+TEST_F(DirectCacheManagerTest, GetRequestStepBlockNumber_DcpSizeOne_MatchesPreDcpFormula) {
+  SetUpNoSwa(/*device_block_num=*/64, /*block_token_num=*/16, /*mamba_block_num=*/0,
+             /*kunlun_dummy_block_num=*/1, /*dcp_size=*/1);
+  const int64_t req_id = RegisterRequest(1);
+
+  // ceil((15 + 1) / 16) = 1
+  EXPECT_EQ(cache_manager_->GetRequestStepBlockNumber(req_id, /*input_token_lens=*/15), 1u);
+  // ceil((16 + 1) / 16) = 2
+  EXPECT_EQ(cache_manager_->GetRequestStepBlockNumber(req_id, /*input_token_lens=*/16), 2u);
+  // ceil((31 + 1) / 16) = 2
+  EXPECT_EQ(cache_manager_->GetRequestStepBlockNumber(req_id, /*input_token_lens=*/31), 2u);
+  // draft_token_num rounds up independently: ceil(31+1/16)=2 + ceil(5/16)=1 -> 3
+  EXPECT_EQ(cache_manager_->GetRequestStepBlockNumber(req_id, /*input_token_lens=*/31, /*draft_token_num=*/5), 3u);
+}
+
+// GetRequestStepBlockNumber with dcp_size>1 must scale block_token_num by dcp_size -- this is the
+// mechanism that actually shrinks DCP's per-rank block reservation (see cache_manager_interface.h).
+TEST_F(DirectCacheManagerTest, GetRequestStepBlockNumber_DcpSizeTwo_HalvesEffectiveBlockDensity) {
+  SetUpNoSwa(/*device_block_num=*/64, /*block_token_num=*/16, /*mamba_block_num=*/0,
+             /*kunlun_dummy_block_num=*/1, /*dcp_size=*/2);
+  const int64_t req_id = RegisterRequest(1);
+
+  // effective_block_token_num = 16*2 = 32. ceil((31+1)/32) = 1 (vs 2 at dcp_size=1 above).
+  EXPECT_EQ(cache_manager_->GetRequestStepBlockNumber(req_id, /*input_token_lens=*/31), 1u);
+  // ceil((32+1)/32) = 2.
+  EXPECT_EQ(cache_manager_->GetRequestStepBlockNumber(req_id, /*input_token_lens=*/32), 2u);
+  // ceil((63+1)/32) = 2, matching a global length that needed 4 blocks at dcp_size=1.
+  EXPECT_EQ(cache_manager_->GetRequestStepBlockNumber(req_id, /*input_token_lens=*/63), 2u);
+}
+
+// GetRequestStepBlockNumberForOneNextToken's block-boundary check must also scale by dcp_size,
+// or it would insert a fresh (accounting) block dcp_size times too often.
+TEST_F(DirectCacheManagerTest, GetRequestStepBlockNumberForOneNextToken_DcpSizeTwo_UsesScaledBoundary) {
+  SetUpNoSwa(/*device_block_num=*/64, /*block_token_num=*/16, /*mamba_block_num=*/0,
+             /*kunlun_dummy_block_num=*/1, /*dcp_size=*/2);
+  const int64_t req_id = RegisterRequest(1);
+
+  std::vector<int> req_block_ids;
+  std::vector<int> swa_req_block_ids;
+  std::vector<size_t> swa_block_idx_offsets;
+  int mamba_kv_cache_block_id = -1;
+  // effective_block_token_num = 16*2 = 32: allocate one (accounting) block up front.
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_id, /*block_num=*/1, req_block_ids, swa_req_block_ids,
+                                          swa_block_idx_offsets, mamba_kv_cache_block_id)
+                  .OK());
+  bool block_merged = false;
+  // The distinguishing case is kvcached_token_num==15: unscaled (block_token_num=16) this WOULD hit
+  // a boundary ((15+1)%16==0), but scaled (effective=32) it must not -- if this fired, it would
+  // prove the boundary check is still using the raw, unscaled block_token_num.
+  cache_manager_->UpdateRequestTokens(req_id, std::vector<int>(15, 0), 15, req_block_ids, block_merged,
+                                      swa_req_block_ids, swa_block_idx_offsets);
+  EXPECT_EQ(cache_manager_->GetRequestStepBlockNumberForOneNextToken(req_id), 0u);
+
+  // kvcached_token_num=31: (31+1) % 32 == 0 -> the scaled boundary is hit.
+  cache_manager_->UpdateRequestTokens(req_id, std::vector<int>(31, 0), 31, req_block_ids, block_merged,
+                                      swa_req_block_ids, swa_block_idx_offsets);
+  EXPECT_EQ(cache_manager_->GetRequestStepBlockNumberForOneNextToken(req_id), 1u);
+}
+
 // AllocateRequestBlocks on an unknown req_id returns an error.
 TEST_F(DirectCacheManagerTest, NoSwa_AllocateRequestBlocks_UnknownReqId) {
   SetUpNoSwa();
@@ -715,9 +794,8 @@ TEST_F(DirectCacheManagerTest, NoSwa_AllocateRequestBlocks_UnknownReqId) {
 
   // req_id 999 was never registered via GetRequestPrefixBlockNumber.
   int mamba_kv_cache_block_id = -1;
-  Status s =
-      cache_manager_->AllocateRequestBlocks(999, 1, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
-                                            mamba_kv_cache_block_id);
+  Status s = cache_manager_->AllocateRequestBlocks(999, 1, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
+                                                   mamba_kv_cache_block_id);
   EXPECT_FALSE(s.OK());
 }
 

@@ -9,6 +9,8 @@
 #include "utils/utils.h"
 
 #include "layers/mla_output_gate_layer.h"
+#include "models/communicator/cp_communicator.h"
+#include "models/communicator/dcp_communicator.h"
 #include "models/communicator/tp_communicator.h"
 #include "modules/attention/sparse_mla_indexer.h"
 #include "modules/basic/bmm.h"
@@ -34,6 +36,43 @@ struct MlaBuffers {
   TensorBuffer* q_rope_buffer;
   TensorBuffer* topk_indices_buffer = nullptr;
   TensorBuffer* g_buffer = nullptr;
+
+  // DSA (index_kpool == 1) + DCP only: scratch for the cross-rank indexer top-K merge (see
+  // DcpCommunicator::MergeDcpTopK) and its downstream consumer. Same [max_token_num,
+  // topk_indices_cols] shape as topk_indices_buffer; zero-sized otherwise.
+  // dcp_raw_topk_indices_buffer/dcp_local_topk_scores_buffer: this rank's local top-K LOGICAL
+  //   positions (TopKLayer's raw_indices_output) and their scores -- transient inputs to the merge.
+  // dcp_global_topk_positions_buffer: the merge's output (GLOBAL LOGICAL positions, identical on
+  //   every rank), fed to PagedSparseMlaAttentionLayer's `indices` input INSTEAD of topk_indices_buffer
+  //   when dcp_size_ > 1 -- see PagedSparseMlaAttentionLayer::ForwardT's DCP branch, which filters and
+  //   localizes it to this rank's own physical cache slots.
+  TensorBuffer* dcp_raw_topk_indices_buffer = nullptr;
+  TensorBuffer* dcp_local_topk_scores_buffer = nullptr;
+  TensorBuffer* dcp_global_topk_positions_buffer = nullptr;
+
+  // Context parallelism (prefill): scratch for CpCommunicator::AllGatherKv's output, the
+  // full-sequence KV reconstructed from every CP rank's local zigzag shard. Sized for the whole CP
+  // group's worst case (cp_size * max_token_num); zero-sized when cp_size <= 1.
+  TensorBuffer* cp_full_kv_buffer = nullptr;
+  TensorBuffer* cp_full_k_rope_buffer = nullptr;
+  // Dedicated full-sequence destinations for the kv_b_nope_proj_ / v_head_proj_ absorb outputs
+  // computed from cp_full_kv_buffer; see FlashMlaAttention::Forward. Zero-sized when cp_size <= 1.
+  TensorBuffer* cp_full_k_nope_buffer = nullptr;
+  TensorBuffer* cp_full_v_buffer = nullptr;
+
+  // Context parallelism (prefill): the local-row scratch DeepSeekV3DecoderLayer::Forward selects
+  // this rank's zigzag-chunk rows into (from the full-sequence hidden_buffer_tensors_0/residual_buffer)
+  // before calling MultiHeadLatentAttention::Forward and FusedAllReduceNormAdd's post-attn reduce --
+  // both only ever see local-row counts, unchanged from before the trunk carried full-sequence rows.
+  // Sized for one rank's local worst case (max_token_num rows is always >= that); zero-sized when
+  // cp_size <= 1.
+  TensorBuffer* cp_local_hidden_buffer = nullptr;
+  TensorBuffer* cp_local_residual_buffer = nullptr;
+  // Destination for gathering every cp_rank's local (hidden_buffer_0, residual_buffer) pair -- see
+  // cp_local_hidden_buffer/cp_local_residual_buffer above -- back into full-sequence rows, replicated
+  // on every rank. Same sizing convention as cp_full_kv_buffer; reused sequentially for both gathers.
+  // Zero-sized when cp_size <= 1.
+  TensorBuffer* cp_full_attn_output_buffer = nullptr;
 };
 
 class MultiHeadLatentAttention {
@@ -42,8 +81,9 @@ class MultiHeadLatentAttention {
                            ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers);
 
   Status Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
-                 std::shared_ptr<TpCommunicator> tp_comm, bool is_multi_token_forward,
-                 ForwardingContext& forwarding_context);
+                 std::shared_ptr<TpCommunicator> tp_comm, std::shared_ptr<CpCommunicator> cp_communicator,
+                 bool is_multi_token_forward, ForwardingContext& forwarding_context,
+                 std::shared_ptr<DcpCommunicator> dcp_communicator = nullptr);
 
   static Status CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
                               const RuntimeConfig& runtime_config, MlaBuffers& mla_buffers);
@@ -52,6 +92,14 @@ class MultiHeadLatentAttention {
   const int layer_idx_;
   const size_t tensor_parallel_size_;
   MlaBuffers& mla_buffers_;
+
+  // Context parallelism (prefill): only used to reject unsupported combinations (DSA) up front;
+  // the actual gather is driven by the cp_communicator passed into Forward() each step.
+  int cp_size_ = 1;
+  int cp_rank_ = 0;
+  // Decode context parallelism: only used to reject unsupported combinations (DSA) up front; the
+  // actual write-sharding/merge is driven by dcp_communicator passed into Forward() each step.
+  int dcp_size_ = 1;
 
  protected:
 #ifdef ENABLE_CUDA

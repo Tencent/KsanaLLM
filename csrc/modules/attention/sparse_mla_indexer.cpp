@@ -26,6 +26,7 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
   auto& runtime_config = creation_context.runtime_config;
 
+  // V4.1 init: determine kv-source role and compress/hierarchical settings
   const auto* dsv41_cfg = base_cfg->dsv41_attn;
   is_kv_source_ = dsv41_cfg == nullptr || dsv41_cfg->IsKvSourceLayer(static_cast<uint32_t>(layer_idx));
 
@@ -56,7 +57,9 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   // Initialize dimensions from model config
   n_heads_ = base_cfg->dsa->index_n_heads;
   head_dim_ = base_cfg->dsa->index_head_dim;
+  index_topk_ = base_cfg->dsa->index_topk;
   index_kpool_ = base_cfg->dsa->index_kpool;
+  dcp_size_ = attn_config.layer_info.dcp_size;
 
   // block_size指的是一个block 里面有多少个token，区别cache block size：表示一个block的字节个数
   block_size_ = runtime_config.attn_backend_config.block_token_num;
@@ -77,31 +80,29 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   k_norm_bias_ = creation_context.base_weight->GetModelWeights(layer_prefix + ".indexer.k_norm.bias");
   k_norm_eps_ = model_creation_config.layernorm_config.layernorm_eps;
 
-  // V4.1 kv-source: The K rows (wk of the compressor's published latent) are stored here,
-  // so the flash/paged indexer layers receive an empty K on these layers.
+  // V4.1 kv-source: store compressed K rows; flash/paged indexer receives empty K on these layers
   if (base_cfg->dsv41_attn != nullptr && is_kv_source_) {
     KLLM_CHECK_WITH_INFO(
         base_cfg->dsa->index_head_dim == 128,
         fmt::format("V4.1 indexer K store requires dsa->index_head_dim 128, got {}", base_cfg->dsa->index_head_dim));
     compressor_layer_ = std::make_unique<CompressorLayer>();
     std::vector<std::any> compressor_param;
-    compressor_param.push_back(v41_compress_ratio_);                                      // compress_ratio
-    compressor_param.push_back(1);                                                        // n_heads (unused)
-    compressor_param.push_back(static_cast<int>(base_cfg->size_per_head));                // head_dim
-    compressor_param.push_back(static_cast<int>(base_cfg->dsv4_attn->qk_rope_head_dim));  // rope_head_dim
-    compressor_param.push_back(model_creation_config.layernorm_config.layernorm_eps);     // rms_norm_eps
-    compressor_param.push_back(attn_config.idx);                                          // local_layer_idx
-    compressor_param.push_back(attn_config.layer_info.position_encoding);                 // position_encoding
-    compressor_param.push_back(attn_config.compress_rope_theta);                          // compress_rope_theta
-    compressor_param.push_back(attn_config.layer_info.compress_cos_sin_cache_ptr);        // freqs_cis
-    compressor_param.push_back(attn_config.layer_info.compress_cos_sin_cache_ptr);        // indexer_freqs_cis
-    compressor_param.push_back(base_cfg->rope_scaling_factor_config);                     // rope_scaling
-    compressor_param.push_back(base_cfg->max_position_embeddings);                        // max_position_embeddings
-    compressor_param.push_back(
-        static_cast<int>(runtime_config.attn_backend_config.block_token_num));                        // block_token_num
-    compressor_param.push_back(static_cast<int64_t>(runtime_config.attn_backend_config.block_size));  // page_stride
-    compressor_param.push_back(attn_config.layer_info.kv_cache_dtype);                                // kv_cache_dtype
-    compressor_param.push_back(runtime_config.compressor_config.state_dtype);  // compressor_dtype
+    compressor_param.push_back(v41_compress_ratio_);
+    compressor_param.push_back(1);
+    compressor_param.push_back(static_cast<int>(base_cfg->size_per_head));
+    compressor_param.push_back(static_cast<int>(base_cfg->dsv4_attn->qk_rope_head_dim));
+    compressor_param.push_back(model_creation_config.layernorm_config.layernorm_eps);
+    compressor_param.push_back(attn_config.idx);
+    compressor_param.push_back(attn_config.layer_info.position_encoding);
+    compressor_param.push_back(attn_config.compress_rope_theta);
+    compressor_param.push_back(attn_config.layer_info.compress_cos_sin_cache_ptr);
+    compressor_param.push_back(attn_config.layer_info.compress_cos_sin_cache_ptr);
+    compressor_param.push_back(base_cfg->rope_scaling_factor_config);
+    compressor_param.push_back(base_cfg->max_position_embeddings);
+    compressor_param.push_back(static_cast<int>(runtime_config.attn_backend_config.block_token_num));
+    compressor_param.push_back(static_cast<int64_t>(runtime_config.attn_backend_config.block_size));
+    compressor_param.push_back(attn_config.layer_info.kv_cache_dtype);
+    compressor_param.push_back(runtime_config.compressor_config.state_dtype);
     compressor_layer_->Init(compressor_param, runtime_config, creation_context.context, creation_context.rank);
   }
 
@@ -126,18 +127,21 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   }
 #endif
 
+  // acsends's image g++ is 9.4.0, it do not support convert
+  // from '<brace-enclosed initializer list>' to 'std::vector<std::any>' so
+  // we use push back to make it work.
   std::vector<std::any> indexer_param;
   indexer_param.push_back(static_cast<int>(n_heads_));                                      // n_heads
   indexer_param.push_back(static_cast<int>(head_dim_));                                     // head_dim
   indexer_param.push_back(static_cast<int>(attn_config.layer_info.mla->qk_rope_head_dim));  // rope_head_dim
   indexer_param.push_back(static_cast<int>(base_cfg->dsa->index_topk));                     // index_topk
-  indexer_param.push_back(static_cast<int>(block_size_));             // block_size (kv block size)
-  indexer_param.push_back(128);                                       // quant_block_size (quantization block size)
+  indexer_param.push_back(static_cast<int>(block_size_));                // block_size (kv block size)
+  indexer_param.push_back(128);                                          // quant_block_size (quantization block size)
   indexer_param.push_back(attn_config.layer_info.position_encoding);  // rotary_embedding type
   indexer_param.push_back(dsv41_cfg != nullptr ? attn_config.compress_rope_theta
                                                : attn_config.layer_info.base_cfg->rope_theta);  // rope_theta
   indexer_param.push_back(dsv41_cfg != nullptr ? attn_config.layer_info.compress_cos_sin_cache_ptr
-                                               : attn_config.layer_info.cos_sin_cache_ptr);     // cos/sin cache
+                                               : attn_config.layer_info.cos_sin_cache_ptr);  // cos/sin cache
   indexer_param.push_back(attn_config.layer_info.base_cfg->rope_scaling_factor_config);         // rope scaling
   indexer_param.push_back(static_cast<int>(attn_config.layer_info.max_batch_size));             // max_batch_size
   indexer_param.push_back(base_cfg->max_position_embeddings);                                   // max_seq_len
@@ -145,7 +149,7 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   indexer_param.push_back(static_cast<int>(attn_config.layer_info.layer_num_on_node));          // layer_num_on_node
   indexer_param.push_back(base_cfg->dsa->indexer_rope_interleave);                              // rope_interleave
   indexer_param.push_back(base_cfg->quant ? base_cfg->quant->scale_fmt : std::string("none"));  // scale_fmt
-  indexer_param.push_back(v41_compress_ratio_ != 0 ? v41_compress_ratio_ : index_kpool_);       // compress_ratio
+  indexer_param.push_back(v41_compress_ratio_ != 0 ? v41_compress_ratio_ : index_kpool_);  // compress_ratio
   indexer_param.push_back(hierarchical_mode_);
   indexer_param.push_back(hierarchical_mode_ != 0 ? base_cfg->dsv41_attn->candidate_topk_blocks : 0u);
   indexer_param.push_back(hierarchical_mode_ != 0 ? base_cfg->dsv41_attn->candidate_block_size : 0u);
@@ -154,7 +158,9 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   flash_sparse_mla_indexer_layer_->SetWorkspaceBuffer(
       creation_context.workspace_mgr->GetWorkspace(flash_sparse_mla_indexer_layer_->GetWorkspaceSize()));
 
-  indexer_param.push_back(static_cast<int>(attn_config.layer_info.max_decode_tokens_per_req));
+  indexer_param.push_back(
+      static_cast<int>(attn_config.layer_info.max_decode_tokens_per_req));  // 20: max_decode_tokens_per_req
+  indexer_param.push_back(dcp_size_);                                       // 21: dcp_size
   paged_sparse_mla_indexer_layer_->Init(indexer_param, creation_context.runtime_config, creation_context.context,
                                         creation_context.rank);
   paged_sparse_mla_indexer_layer_->SetWorkspaceBuffer(
@@ -162,7 +168,10 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
 }
 
 Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& workspace, const bool context_use_dsa,
-                                 Tensor& topk_indices, ForwardingContext& forwarding_context, const Tensor* latent) {
+                                 Tensor& topk_indices, ForwardingContext& forwarding_context,
+                                 const Tensor* latent,
+                                 Tensor& dcp_raw_topk_indices, Tensor& dcp_local_topk_scores,
+                                 Tensor& global_topk_positions, std::shared_ptr<DcpCommunicator> dcp_communicator) {
   const int rank = forwarding_context.GetCurrentRank();
 
   PROFILE_EVENT_SCOPE(mla_forward, "sparse_mla_index_forward", rank);
@@ -173,9 +182,9 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
   KLLM_LOG_DEBUG << fmt::format("SparseMlaIndexer Forward: layer={}, total_tokens={}, hidden_dim={}", layer_idx_,
                                 total_tokens, hidden_dim);
 
-  // Step 1: Key projection k = wk(latent ? latent : x). Only a kv-source
-  // layer has fresh keys; a pure index-source layer skips wk and the K store
-  // entirely, so k stays 0-row.
+  // Step 1: Key projection k = wk(x)
+  // Input: x [total_tokens, dim]
+  // Output: k [total_tokens, head_dim]
   size_t workspace_offset = 0;
   std::vector<Tensor> k_indexer_tensors{workspace.GetView({is_kv_source_ ? total_tokens : 0, head_dim_})};
   if (is_kv_source_) {
@@ -248,8 +257,7 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
 
   // Step 3: Query projection q = wq_b(qr)
   // Input: qr [total_tokens, q_lora_rank]
-  // Output: q [total_tokens, n_local_heads * head_dim], written in place over
-  // x (dead once weights_proj consumed it).
+  // Output: q [total_tokens, n_local_heads * head_dim]
   std::vector<Tensor> q_indexer_tensors{x.GetView({total_tokens, n_heads_, head_dim_})};
   {
     PROFILE_EVENT_SCOPE(wq_b_forward, "indexer_wq_b", rank);
@@ -265,14 +273,20 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
   }
 
   // Step 4: Process flash and paged attention separately
-  // Use large enough workspace
-  Tensor quant_workspace = workspace.GetView({total_tokens * n_heads_ * head_dim_}, workspace_offset);
+  // Workspace for FP8 quantization of Q: fp8 payload followed immediately by its per-token fp32
+  // dequant scales, which the indexer layers address as `q_fp8_ptr + q_fp8_bytes`. Both regions
+  // must be inside this view, otherwise the scale writes land past it (see c4_indexer.cpp).
+  const size_t quant_fp8_bytes = total_tokens * n_heads_ * head_dim_;
+  const size_t quant_scale_bytes = total_tokens * n_heads_ * sizeof(float);
+  const size_t workspace_elem_bytes = workspace.GetDTypeSize();
+  const size_t quant_workspace_elems =
+      (quant_fp8_bytes + workspace_elem_bytes - 1) / workspace_elem_bytes + quant_scale_bytes / workspace_elem_bytes;
+  Tensor quant_workspace = workspace.GetView({quant_workspace_elems}, workspace_offset);
   auto& attn_ctx = forwarding_context.GetAttentionForwardContext();
 
   if (dp_context_tokens > 0) {
     // Flash attention for prefill tokens (first dp_context_tokens)
     Tensor context_q_indexer = q_indexer_tensors[0].GetView({dp_context_tokens, n_heads_, head_dim_});
-    // kv-source: the K store already ran above, pass an empty K.
     Tensor context_k_indexer =
         k_indexer_tensors[0].GetView({(is_kv_source_ && !compressor_layer_) ? dp_context_tokens : 0, head_dim_});
     Tensor context_weights = (context_use_dsa ? weights_tensors[0].GetView({dp_context_tokens, n_heads_}) : Tensor{});
@@ -291,6 +305,7 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
     fparams.store_out_loc = &flash_dsa.store_out_loc;
     fparams.seq_len_offset = &flash_indexer->compressed_seq_len_offset_tensor;
     fparams.block_table = &model_input->GetFlashMeta().block_table;
+    fparams.cu_seq_len_start = &flash_indexer->cu_seq_len_start_tensor;
     fparams.cu_seq_len_end = &flash_indexer->cu_seq_len_end_tensor;
 #ifdef ENABLE_KUNLUN
     fparams.cu_seq_len_end_host = &flash_indexer->cu_seq_len_end_host;
@@ -339,7 +354,6 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       fparams.kpool_qlod = &flash_kpool->kpool_qlod_tensor;
       fparams.kpool_kvlod = &flash_kpool->kpool_kvlod_tensor;
     }
-    // DSV-4.1-Flash hierarchical branch
     if (hierarchical_mode_ != 0) {
       auto* dsa_shared = model_input->GetSharedAttentionMeta().GetDSA();
       fparams.hierarchical_candidate_blocks = &dsa_shared->hierarchical_candidate_blocks;
@@ -360,9 +374,9 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
 
       Tensor current_q_indexer =
           q_indexer_tensors[0].GetView({current_tokens, n_heads_, head_dim_}, skip_tokens * n_heads_ * head_dim_);
-      // V4.1 kv-source: same as the flash slice -- the K store already ran.
-      Tensor current_k_indexer = k_indexer_tensors[0].GetView(
-          {(is_kv_source_ && !compressor_layer_) ? current_tokens : 0, head_dim_}, skip_tokens * head_dim_);
+      Tensor current_k_indexer =
+          k_indexer_tensors[0].GetView({(is_kv_source_ && !compressor_layer_) ? current_tokens : 0, head_dim_},
+                                       skip_tokens * head_dim_);
       Tensor current_weights = weights_tensors[0].GetView({current_tokens, n_heads_}, skip_tokens * n_heads_);
 
       // Offset output tensor for current page
@@ -382,6 +396,7 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       pparams.store_out_loc = &page_dsa.store_out_loc;
       pparams.block_table = &model_input->GetPagedMetas()[i]->block_table;
       pparams.expanded_block_table = &page_dsa.expanded_block_table;
+      pparams.cu_seq_len_start = &page_indexer->cu_seq_len_start_tensor;
       pparams.cu_seq_len_end = &page_indexer->cu_seq_len_end_tensor;
 #ifdef ENABLE_KUNLUN
       pparams.cu_seq_len_end_host = &page_indexer->cu_seq_len_end_host;
@@ -395,7 +410,6 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       pparams.max_compressed_seq_len = static_cast<int64_t>(page_indexer->max_compressed_seq_len);
       pparams.sched_meta_initialized =
           (page_dsa.paged_schedule_meta.shape.size() > 2 && page_dsa.paged_schedule_meta.shape[2] != 0);
-      // GLM-5.3-Flash index kpool branch
       Tensor current_gate_score;
       if (index_kpool_ > 1) {
         current_gate_score = gate_score.GetView({current_tokens, head_dim_}, skip_tokens * head_dim_);
@@ -431,19 +445,40 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
           pparams.kpool_write_loc_host_count = paged_kpool->kpool_write_loc_host.size();
         }
       }
-      // DSV-4.1-Flash hierarchical branch
       Tensor current_candidate_blocks;
       if (hierarchical_mode_ != 0) {
         auto* dsa_shared = model_input->GetSharedAttentionMeta().GetDSA();
         auto& candidate_blocks = dsa_shared->hierarchical_candidate_blocks;
-        current_candidate_blocks = candidate_blocks.GetView({current_tokens, candidate_blocks.shape[1]},
-                                                            skip_tokens * candidate_blocks.shape[1]);
+        current_candidate_blocks = candidate_blocks.GetView(
+            {current_tokens, candidate_blocks.shape[1]}, skip_tokens * candidate_blocks.shape[1]);
         pparams.hierarchical_candidate_blocks = &current_candidate_blocks;
         pparams.cu_seq_len_blocks = &page_indexer->cu_seq_len_blocks_tensor;
       }
+      Tensor current_raw_topk_indices;
+      Tensor current_local_topk_scores;
+      if (dcp_size_ > 1) {
+        current_raw_topk_indices = dcp_raw_topk_indices.GetView({current_tokens, dcp_raw_topk_indices.shape[1]},
+                                                                skip_tokens * dcp_raw_topk_indices.shape[1]);
+        current_local_topk_scores = dcp_local_topk_scores.GetView({current_tokens, dcp_local_topk_scores.shape[1]},
+                                                                  skip_tokens * dcp_local_topk_scores.shape[1]);
+        pparams.out_raw_topk_indices = &current_raw_topk_indices;
+        pparams.out_local_topk_scores = &current_local_topk_scores;
+      }
       STATUS_CHECK_RETURN(paged_sparse_mla_indexer_layer_->Forward(pparams, &current_output_tensors[0]));
+      // shape[2] is the CUDA DSA "meta initialized" flag. PrepareFlashMla only
+      // fills this tensor on CUDA, so on Kunlun it is a default Tensor with an
+      // empty shape. Writing shape[2] there segfaults the first decode step.
       if (page_dsa.paged_schedule_meta.shape.size() > 2) {
         page_dsa.paged_schedule_meta.shape[2] = 1;
+      }
+
+      if (dcp_size_ > 1) {
+        // Merges this rank's local top-K (current_raw_topk_indices/current_local_topk_scores) with
+        // every other DCP rank's, into the exact global top-K -- see DcpCommunicator::MergeDcpTopK.
+        Tensor current_global_positions = global_topk_positions.GetView(
+            {current_tokens, global_topk_positions.shape[1]}, skip_tokens * global_topk_positions.shape[1]);
+        STATUS_CHECK_RETURN(dcp_communicator->MergeDcpTopK(current_raw_topk_indices, current_local_topk_scores,
+                                                           current_global_positions, current_tokens, index_topk_));
       }
 
       skip_tokens += current_tokens;

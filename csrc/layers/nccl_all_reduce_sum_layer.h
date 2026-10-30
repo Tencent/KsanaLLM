@@ -7,11 +7,16 @@
 
 namespace ksana_llm {
 
+struct NCCLSubComm;  // Forward declaration from device/nvidia/nccl_utils.h
+
 class NcclAllReduceSumLayer : public BaseLayer {
  public:
   virtual Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                       std::shared_ptr<Context> context, int rank) override;
-  Status Forward(const Tensor* input, Tensor* output, const LayerExecContext& exec_ctx = {});
+  // sub_comm selects the communicator, letting CP's ATTN_TP sub-group reuse this layer; nullptr
+  // means the node-wide TP communicator, which keeps every existing caller unchanged.
+  Status Forward(const Tensor* input, Tensor* output, const LayerExecContext& exec_ctx = {},
+                 const NCCLSubComm* sub_comm = nullptr);
 
  private:
   bool need_sync_;

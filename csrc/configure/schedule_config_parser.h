@@ -260,6 +260,14 @@ struct CacheManagerConfig {
   // n>1 只多扣容量，pad 目标仍是 ATB page 0。
   // YAML: setting.cache_manager.kunlun_dummy_block_num
   size_t kunlun_dummy_block_num = 1;
+
+  // DCP (Decode Context Parallelism) group size. 1 means DCP disabled (default; every existing
+  // call site keeps computing the same block count as before). When >1, block accounting scales
+  // block_token_num by this factor -- see GetRequestStepBlockNumber -- because consecutive
+  // dcp_size ranks share one block-id space (see InferenceEngine's DCP BlockAllocatorGroupConfig
+  // partitioning) and each block-id now spans dcp_size times as many global token positions,
+  // physical block layout (block_token_num itself, CalculateBlockNumber) is unaffected.
+  size_t dcp_size = 1;
 };
 
 // For multiple node pipeline.
@@ -449,6 +457,10 @@ struct ParallelismBasicConfig {
   size_t expert_parallel_size{1};
   size_t expert_world_size{1};
   size_t moe_tensor_para_size{1};
+  // Context parallel sizes. Both default to 1 (CP disabled), so existing configs
+  // and the ~50 GlobalContext call sites keep their current behaviour.
+  size_t attn_cp_size{1};  // PCP: shard prefill tokens across cp_size ranks.
+  size_t dcp_size{1};      // DCP: interleave KV storage across dcp_size ranks.
 };
 
 enum W4AFP8_MOE_BACKEND { Default = 0, GroupTriton = 1, TensorTriton = 2 };

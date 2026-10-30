@@ -131,10 +131,13 @@ inline bool is_tma_multicast_legal(int n, int block_n, int num_tma_multicast, in
 }
 
 inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint32_t shape_k, int num_groups,
-                                int num_device_sms, bool is_grouped_contiguous = false, bool swap_ab = false) {
+                                       int num_device_sms, bool is_grouped_contiguous = false, bool swap_ab = false) {
   // Choose candidate block sizes
   std::vector<int> block_ms;
-  block_ms.push_back((!is_grouped_contiguous && shape_m <= 64) ? 64 : 128);
+  // Use block_m=64 when shape_m < 128 to satisfy TMA descriptor constraint
+  // (smem_dim[0] must not exceed gmem_dim[0]). shape_m in [65, 127] would
+  // otherwise select block_m=128 > shape_m and fail cuTensorMapEncodeTiled.
+  block_ms.push_back((!is_grouped_contiguous && shape_m < 128) ? 64 : 128);
 
   // Candidate block sizes for N dimension
   std::vector<int> block_ns;

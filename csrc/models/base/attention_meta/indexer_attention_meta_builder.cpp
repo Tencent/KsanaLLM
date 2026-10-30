@@ -8,6 +8,7 @@
 
 #include <algorithm>
 
+#include "models/base/attention_meta/paged_attention_meta_builder.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 
@@ -26,15 +27,38 @@ static void HostToSharedDevice(const std::vector<T>& host_vec, Tensor& shared_te
               config.context->device->GetH2DStream());
 }
 
+// Compressed-chunk count visible at global token position `token_pos`, i.e. the number of
+// compress-boundary chunks in [0, token_pos / compress_ratio). Under DCP, a COMPRESSING indexer
+// (compress_ratio > 1, i.e. C4/C128 fed by the Compressor module) has its chunks round-robin
+// sharded by chunk_id % dcp_size and packed DENSELY into this rank's own physical compressed-KV
+// pool (local_chunk_idx = chunk_id / dcp_size -- see deepseek_v4_compressor_builder.cpp's
+// PrepareOutLoc/GetPhysicalChunkPos, the write-side convention this must mirror exactly). Reusing
+// ComputeDcpLocalDenseLen is valid because round-robin sharding of the chunk-id domain is the same
+// math as round-robin sharding of the raw-token-position domain it was written for.
+//
+// compress_ratio == 1 (plain DSA, e.g. DeepSeek-V3.2) is a DIFFERENT, SPARSE write convention
+// (PrepareStoreOutLoc in dsa_attention_meta_builder.cpp: non-owned positions are skipped via -1,
+// but owned positions keep their full GLOBAL address -- no rank-local repacking), so it must keep
+// the original un-scaled `token_pos / compress_ratio` here; conflating the two would silently
+// break V3.2 DSA under DCP. dcp_size<=1 (the default) is identical to the pre-DCP formula either
+// way.
+static inline int DcpLocalCompressedLen(int token_pos, int compress_ratio, int dcp_size, int dcp_rank) {
+  const int global_compressed = token_pos / compress_ratio;
+  return (dcp_size > 1 && compress_ratio > 1) ? ComputeDcpLocalDenseLen(global_compressed, dcp_size, dcp_rank)
+                                              : global_compressed;
+}
+
 // Builds chunk Q-boundaries and KV ranges into indexer_shared host tensors.
 // Mirrors IndexerMeta::PrepareChunk().
 static void PrepareChunk(IndexerSharedAttentionMeta& indexer_shared, IndexerAttentionMeta& /*indexer_meta*/,
-                         const FlashAttentionMeta& flash_meta) {
+                         const FlashAttentionMeta& flash_meta, const AttentionBuilderConfig& config) {
   const auto& reqs = flash_meta.dp_reqs;
   const int batch_size = static_cast<int>(reqs.size());
   const int compress_ratio = indexer_shared.compress_ratio;
   const int max_chunked_q_tokens = indexer_shared.max_chunked_q_tokens;
   const int max_chunked_kv_tokens = indexer_shared.max_chunked_kv_tokens;
+  const int dcp_size = config.dcp_size;
+  const int dcp_rank = config.dcp_rank;
 
   int num_chunks = 0;
   int* token_starts_ptr = indexer_shared.chunk_token_starts_host.GetPtr<int>();
@@ -47,7 +71,8 @@ static void PrepareChunk(IndexerSharedAttentionMeta& indexer_shared, IndexerAtte
   int cur_q_tokens = 0;
   int cur_kv_tokens = 0;
 
-  auto CompressedKV = [&](int pos) { return pos / compress_ratio; };
+  // DCP-local dense compressed count visible at token position `pos` (see DcpLocalCompressedLen).
+  auto CompressedKV = [&](int pos) { return DcpLocalCompressedLen(pos, compress_ratio, dcp_size, dcp_rank); };
 
   auto CloseLastChunk = [&](int q_end, int kv_end) {
     token_starts_ptr[num_chunks] = q_end;
@@ -110,8 +135,10 @@ static void PrepareChunk(IndexerSharedAttentionMeta& indexer_shared, IndexerAtte
 // Mirrors IndexerMeta::PrepareCuSeqLen().
 static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAttentionMeta& indexer_shared,
                             const std::vector<ForwardRequest*>& dp_reqs, bool is_paged,
-                            const AttentionBuilderConfig& config) {
+                            const AttentionBuilderConfig& config, int dcp_mtp_token_index = -1) {
   const int compress_ratio = indexer_shared.compress_ratio;
+  const int dcp_size = config.dcp_size;
+  const int dcp_rank = config.dcp_rank;
   const auto* dsv41_cfg = config.model_config.dsv41_attn;
   const bool hierarchical = dsv41_cfg != nullptr && dsv41_cfg->IsHierarchicalIndexerEnabled();
   const int candidate_group = hierarchical ? static_cast<int>(dsv41_cfg->candidate_block_size) : 0;
@@ -145,7 +172,7 @@ static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAtt
       if (overlap_start < overlap_end) {
         const int req_kv_start = cu_compressed_seq_len - kv_token_ranges_ptr[2 * c];
         for (int i = overlap_start - cu_extend_len + 1; i <= overlap_end - cu_extend_len; ++i) {
-          const int visible = (prefix_len + i) / compress_ratio;
+          const int visible = DcpLocalCompressedLen(prefix_len + i, compress_ratio, dcp_size, dcp_rank);
           indexer_meta.cu_seq_len_end_host.push_back(visible);
           if (hierarchical) {
             indexer_meta.cu_seq_len_blocks_host.push_back(DivRoundUp(visible, candidate_group));
@@ -157,7 +184,7 @@ static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAtt
 
       if (req_end <= chunk_end) {
         cu_extend_len += extend_len;
-        cu_compressed_seq_len += seq_len / compress_ratio;
+        cu_compressed_seq_len += DcpLocalCompressedLen(seq_len, compress_ratio, dcp_size, dcp_rank);
         r++;
       } else {
         c++;
@@ -168,8 +195,28 @@ static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAtt
       const int seq_len = static_cast<int>(req->forwarding_tokens->size());
       const int extend_len = static_cast<int>(req->GetInputIdsLength());
       const int prefix_len = seq_len - extend_len;
+      // DCP+MTP/DSpark split meta (dcp_mtp_token_index >= 0): AttentionMetaCreator::
+      // BuildAttentionMetas splits one multi-token verify request into N single-token page_metas
+      // sharing the same req, each calling PreparePagedIndexer (-> here) once. req->
+      // GetInputIdsLength() (extend_len) still reports the ORIGINAL request's full width on every
+      // split call, so looping i=1..extend_len here -- instead of handling just this split's own
+      // token at dcp_mtp_token_index+1 -- re-walks every position on every one of the N calls,
+      // pushing N^2 entries total into indexer_meta.cu_seq_len_end_host (and, via
+      // HostToSharedDevice below, advancing indexer_shared.cu_seq_len_end_tensor's shared write
+      // cursor by N^2 instead of N) -- the same cursor-overflow bug class already fixed in
+      // PrepareStoreOutLoc/PrepareOutLoc/PrepareBlockIndicesAndTopkLengths (see memory
+      // project_cp_pcp_verification_checklist.md §41.0/§42.0), just not previously caught here.
+      if (dcp_mtp_token_index >= 0) {
+        const int i = dcp_mtp_token_index + 1;
+        const int visible = DcpLocalCompressedLen(prefix_len + i, compress_ratio, dcp_size, dcp_rank);
+        indexer_meta.cu_seq_len_end_host.push_back(visible);
+        if (hierarchical) {
+          indexer_meta.cu_seq_len_blocks_host.push_back(DivRoundUp(visible, candidate_group));
+        }
+        continue;
+      }
       for (int i = 1; i <= extend_len; ++i) {
-        const int visible = (prefix_len + i) / compress_ratio;
+        const int visible = DcpLocalCompressedLen(prefix_len + i, compress_ratio, dcp_size, dcp_rank);
         indexer_meta.cu_seq_len_end_host.push_back(visible);
         if (hierarchical) {
           indexer_meta.cu_seq_len_blocks_host.push_back(DivRoundUp(visible, candidate_group));
@@ -217,11 +264,14 @@ static void PrepareCompressedSeqLenOffset(IndexerAttentionMeta& indexer_meta,
                                           const std::vector<ForwardRequest*>& dp_reqs,
                                           const AttentionBuilderConfig& config) {
   const int compress_ratio = indexer_shared.compress_ratio;
+  const int dcp_size = config.dcp_size;
+  const int dcp_rank = config.dcp_rank;
   indexer_meta.compressed_seq_len_offset_host.assign(1, 0);
   for (const auto* req : dp_reqs) {
-    const size_t seq_len = req->forwarding_tokens->size();
-    indexer_meta.compressed_seq_len_offset_host.push_back(indexer_meta.compressed_seq_len_offset_host.back() +
-                                                          seq_len / compress_ratio);
+    const int seq_len = static_cast<int>(req->forwarding_tokens->size());
+    indexer_meta.compressed_seq_len_offset_host.push_back(
+        indexer_meta.compressed_seq_len_offset_host.back() +
+        static_cast<size_t>(DcpLocalCompressedLen(seq_len, compress_ratio, dcp_size, dcp_rank)));
   }
   HostToSharedDevice(indexer_meta.compressed_seq_len_offset_host, indexer_shared.compressed_seq_len_offset_tensor,
                      indexer_meta.compressed_seq_len_offset_tensor, config);
@@ -229,16 +279,20 @@ static void PrepareCompressedSeqLenOffset(IndexerAttentionMeta& indexer_meta,
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-// Compute max(seq_len / compress_ratio) across requests; for flash path also fills per-chunk HOST tensor.
+// Compute max(local dense compressed seq_len) across requests; for flash path also fills per-chunk
+// HOST tensor. See DcpLocalCompressedLen for the DCP round-robin dense-packing convention.
 static void PrepareMaxCompressedSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAttentionMeta& indexer_shared,
-                                       const std::vector<ForwardRequest*>& dp_reqs, bool is_paged) {
+                                       const std::vector<ForwardRequest*>& dp_reqs, bool is_paged,
+                                       const AttentionBuilderConfig& config) {
   const int batch_size = static_cast<int>(dp_reqs.size());
   const int compress_ratio = indexer_shared.compress_ratio;
+  const int dcp_size = config.dcp_size;
+  const int dcp_rank = config.dcp_rank;
 
   size_t global_max = 0;
   for (int r = 0; r < batch_size; ++r) {
-    const size_t seq_len = dp_reqs[r]->forwarding_tokens->size();
-    const size_t compressed = seq_len / compress_ratio;
+    const int seq_len = static_cast<int>(dp_reqs[r]->forwarding_tokens->size());
+    const size_t compressed = static_cast<size_t>(DcpLocalCompressedLen(seq_len, compress_ratio, dcp_size, dcp_rank));
     global_max = std::max(global_max, compressed);
   }
   indexer_meta.max_compressed_seq_len = global_max;
@@ -259,8 +313,9 @@ static void PrepareMaxCompressedSeqLen(IndexerAttentionMeta& indexer_meta, Index
       size_t chunk_max = 0;
 
       while (r < batch_size && cu_extend_len < chunk_end) {
-        const size_t seq_len = dp_reqs[r]->forwarding_tokens->size();
-        const size_t compressed = seq_len / compress_ratio;
+        const int seq_len = static_cast<int>(dp_reqs[r]->forwarding_tokens->size());
+        const size_t compressed =
+            static_cast<size_t>(DcpLocalCompressedLen(seq_len, compress_ratio, dcp_size, dcp_rank));
         chunk_max = std::max(chunk_max, compressed);
 
         const int extend_len = static_cast<int>(dp_reqs[r]->GetInputIdsLength());
@@ -331,13 +386,32 @@ void PrepareFlashIndexer(IndexerAttentionMeta& indexer_meta, IndexerSharedAttent
                          const FlashAttentionMeta& flash_meta, const AttentionBuilderConfig& config) {
   indexer_meta.Reset();
   indexer_meta.total_dp_input_ids_len = flash_meta.total_dp_input_ids_len;
-  indexer_shared.dp_context_tokens += flash_meta.total_dp_input_ids_len;
+  // PCP (attn_cp_size > 1): flash_meta.total_dp_input_ids_len is DELIBERATELY this rank's
+  // zigzag-LOCAL token count (= flash_meta.local_abs_positions.size(); see model_input.cpp's
+  // PrepareCpFlashSlots comment -- PrepareFlashRotary's blocked branch needs exactly that local
+  // count to size its own host buffers). But indexer_shared.dp_context_tokens feeds
+  // C4Indexer::Forward's own dp_context_tokens (via IndexerSharedAttentionMeta), which slices the
+  // "flash/prefill" region out of a DIFFERENT, CP-FULL-WIDTH tensor: Dsv4Mqa::Forward's
+  // c4_indexer_x_input is explicitly the CP-group's whole gathered token set
+  // (full_context_tokens rows, reconstructed via AllGatherKv), not this rank's local zigzag share.
+  // Using the local count here made C4Indexer::Forward's `if (dp_context_tokens > 0)` branch only
+  // process the FIRST local-share-sized slice of that full-width input, leaving the back half
+  // (the CP peer rank's gathered share) with whatever topk_indices happened to be there before --
+  // stale/uninitialized sparse retrieval indices for roughly half the CP group's prefill tokens,
+  // every subsequent attention step over those rows then sampling over wrong history. dp_size == 1
+  // (CP disabled) makes local_abs_positions.size() already equal the full per-request sum, so this
+  // fix is value-identical there and only changes behavior when CP actually narrows it.
+  size_t full_flash_token_count = 0;
+  for (const auto* req : flash_meta.dp_reqs) {
+    full_flash_token_count += req->GetInputIdsLength();
+  }
+  indexer_shared.dp_context_tokens += full_flash_token_count;
 
-  PrepareChunk(indexer_shared, indexer_meta, flash_meta);
+  PrepareChunk(indexer_shared, indexer_meta, flash_meta, config);
   PrepareCuSeqLen(indexer_meta, indexer_shared, flash_meta.dp_reqs, /*is_paged=*/false, config);
   PrepareBatchIndices(indexer_meta, indexer_shared, flash_meta.dp_reqs, config);
   PrepareCompressedSeqLenOffset(indexer_meta, indexer_shared, flash_meta.dp_reqs, config);
-  PrepareMaxCompressedSeqLen(indexer_meta, indexer_shared, flash_meta.dp_reqs, /*is_paged=*/false);
+  PrepareMaxCompressedSeqLen(indexer_meta, indexer_shared, flash_meta.dp_reqs, /*is_paged=*/false, config);
 #ifdef ENABLE_KUNLUN
   PrepareKunlunChunkMeta(indexer_meta, indexer_shared, config);
 #endif
@@ -349,8 +423,9 @@ void PreparePagedIndexer(IndexerAttentionMeta& indexer_meta, IndexerSharedAttent
   indexer_meta.total_dp_input_ids_len = page_meta.total_dp_input_ids_len;
   indexer_shared.dp_decode_tokens += page_meta.total_dp_input_ids_len;
 
-  PrepareCuSeqLen(indexer_meta, indexer_shared, page_meta.dp_reqs, /*is_paged=*/true, config);
-  PrepareMaxCompressedSeqLen(indexer_meta, indexer_shared, page_meta.dp_reqs, /*is_paged=*/true);
+  PrepareCuSeqLen(indexer_meta, indexer_shared, page_meta.dp_reqs, /*is_paged=*/true, config,
+                 page_meta.dcp_mtp_token_index);
+  PrepareMaxCompressedSeqLen(indexer_meta, indexer_shared, page_meta.dp_reqs, /*is_paged=*/true, config);
 }
 
 }  // namespace ksana_llm

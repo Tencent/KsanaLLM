@@ -6,6 +6,7 @@
 #include "layers/dspark_layer.h"
 #include "models/base/attention_meta/attention_meta_creator.h"
 #include "models/common/common_model.h"
+#include "models/communicator/cp_communicator.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta_creator.h"
 #include "modules/attention/dsv4_mqa.h"
 #include "modules/basic/add.h"
@@ -24,7 +25,9 @@ class DeepSeekV4DecoderLayer {
                          ModelCreationConfig& model_creation_config, MhcBuffers& mhc_buffers,
                          Dsv4AttnBuffer& dsv4_attn_buffer, TensorBuffer* moe_buffer,
                          TensorBuffer* shared_expert_inter_buffer = nullptr,
-                         TensorBuffer* shared_expert_output_buffer = nullptr);
+                         TensorBuffer* shared_expert_output_buffer = nullptr,
+                         std::shared_ptr<CpCommunicator> cp_communicator = nullptr,
+                         std::shared_ptr<DcpCommunicator> dcp_communicator = nullptr);
 
   ~DeepSeekV4DecoderLayer() = default;
 
@@ -65,6 +68,22 @@ class DeepSeekV4DecoderLayer {
 
   std::shared_ptr<Dsv4Mqa> mqa_;
 
+  // PCP (prefill context parallelism): only constructed when cp_size_ > 1 -- see Forward's
+  // cp_active_this_step branch, which mirrors DeepSeekV3DecoderLayer::Forward's scatter-before/
+  // gather-after dance around the attention call (see that class's comment for why the trunk
+  // hidden/residual stay full-sequence everywhere except across the attention call itself).
+  int cp_size_ = 1;
+  int cp_rank_ = 0;
+  std::shared_ptr<CpCommunicator> cp_communicator_;
+  int dcp_size_ = 1;
+  int dcp_rank_ = 0;
+  std::shared_ptr<DcpCommunicator> dcp_communicator_;
+  // Reference to the model-owned Dsv4AttnBuffer (also passed to mqa_'s constructor) -- Forward's CP
+  // branch reuses its cp_local_hidden_buffer/cp_full_attn_output_buffer scratch for the decoder-layer
+  // level scatter/gather dance, kept alongside Dsv4Mqa's own CP scratch since both are allocated at
+  // the same model-construction scope (see Dsv4AttnBuffer's comment in dsv4_mqa.h).
+  Dsv4AttnBuffer& dsv4_attn_buffer_;
+
   const bool enable_full_shared_expert_;
   int layer_idx_;
   int rank_;
@@ -81,6 +100,7 @@ class DeepSeekV4DecoderLayer {
   const bool enable_shared_expert_moe_dispatch_overlap_;
   const bool enable_shared_expert_moe_overlap_;
 
+  MhcBuffers& mhc_buffers_;
   TensorBuffer* const moe_buffer_;
 };
 
@@ -174,6 +194,22 @@ class DeepSeekV4Model : public CommonModel {
 
   // Shared pre-allocated attention buffers for DSV4 MQA (kv_compressed_output, topk_indices).
   Dsv4AttnBuffer dsv4_attn_buffer_;
+
+  // Model-wide PCP/DCP communicators, constructed and Reserve()'d exactly once in CreateLayers
+  // and handed to every DeepSeekV4DecoderLayer (including the NextN/MTP set) by shared_ptr.
+  // CpCommunicator::Reserve/DcpCommunicator::Reserve each allocate scratch sized by
+  // cp_size/dcp_size * (max_chunked_kv_tokens or max_step_token_num) -- a per-layer private
+  // instance (the original design) multiplies that by the model's full layer count for no
+  // reason, since every layer's CP/DCP collective within one forward step runs strictly
+  // sequentially and can safely share one scratch region. At tp8/attn_cp_size=4 with
+  // max_chunked_kv_tokens=40000 (needed so a single long-prompt request still fits in one
+  // chunk -- see schedule_config_parser.cpp's "must be at least max_token_len" invariant),
+  // the per-layer version was large enough per layer to blow the device OOM budget once
+  // multiplied across ~46 layers; sharing one instance makes the cost independent of layer
+  // count, matching dsv4_attn_buffer_'s existing model-wide-allocation precedent above.
+  // nullptr when cp_size_/dcp_size_ <= 1 for every layer (the common case).
+  std::shared_ptr<CpCommunicator> cp_communicator_;
+  std::shared_ptr<DcpCommunicator> dcp_communicator_;
 
   TensorBuffer* moe_buffer_;
 

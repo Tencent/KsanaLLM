@@ -11,6 +11,9 @@
 #include <cuda_runtime.h>
 #include <nvtx3/nvToolsExt.h>
 
+#include <execinfo.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <limits>
@@ -71,6 +74,14 @@ template <typename T>
 void CheckCUDAError(T result, const char* func, const char* file, const int line) {
   if (result) {
     KLLM_LOG_ERROR << fmt::format("CUDA runtime error: {} {}:{}@{}", GetErrorString(result), file, line, func);
+    // Dump the host call stack before aborting: the DCP concurrency crashes this is chasing
+    // (illegal memory access / invalid argument, both surfaced through this shared error path)
+    // only report the generic file:line of this check, not the actual call site that issued the
+    // failing CUDA op -- backtrace_symbols_fd avoids malloc so it stays safe even if the crash
+    // already corrupted host-side state.
+    void* frames[64];
+    const int frame_count = backtrace(frames, 64);
+    backtrace_symbols_fd(frames, frame_count, STDERR_FILENO);
     abort();
     exit(RetCode::RET_INVALID_ARGUMENT);
   }

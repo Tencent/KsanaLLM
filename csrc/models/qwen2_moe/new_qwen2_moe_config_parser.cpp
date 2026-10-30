@@ -41,8 +41,9 @@ Status NewQwen2MoeConfigParser::ParseModelConfig(const nlohmann::json &config_js
 
   if (config_json.contains("head_dim")) {
     new_qwen2_moe_model_config->size_per_head = config_json.value("head_dim", 128);
-  } else {  // for config.json which doesn't contain head_dim, init size_per_head during weight processing
-    new_qwen2_moe_model_config->size_per_head = 0;
+  } else {
+    new_qwen2_moe_model_config->size_per_head =
+        new_qwen2_moe_model_config->hidden_units / new_qwen2_moe_model_config->head_num;
   }
   new_qwen2_moe_model_config->rotary_embedding = new_qwen2_moe_model_config->size_per_head;
 

@@ -332,4 +332,86 @@ TEST_F(TopKLayerTest, ForwardKPoolK2048Pool4) {
   EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 }
 
+// ===========================================================================
+// DCP raw_indices_output test: ForwardDispatch's optional raw_indices_output
+// must be filled with each selected entry's pre-page-table logical position
+// (TopKMode::DUAL_OUTPUT), not left untouched -- this is what
+// DcpCommunicator::MergeDcpTopK relies on for the cross-rank top-K merge.
+// ===========================================================================
+TEST_F(TopKLayerTest, ForwardDispatchFillsRawIndicesOutput) {
+#ifndef ENABLE_CUDA
+  GTEST_SKIP();
+#endif
+  constexpr uint32_t num_batches = 2;
+  constexpr uint32_t seq_len = 256;
+  constexpr uint32_t page_size = 64;
+  constexpr uint32_t k = 64;  // <= seq_len, so every selected slot is a real (non -1) candidate.
+
+  TopKLayer layer;
+  ASSERT_TRUE(
+      layer.Init(MakeInitParams(k, /*pool_size=*/1u, /*block_size=*/page_size), runtime_config_, context_, 0).OK());
+
+  auto inputs = MakeInputs(num_batches, seq_len, page_size);
+
+  // Give each row a distinct, strictly-descending score sequence so the top-K selection (and
+  // hence each entry's raw logical position) is deterministic and checkable, instead of the
+  // all-zero scores MakeInputs leaves by default (which would make every column a tie).
+  {
+    std::vector<float> scores_h(static_cast<size_t>(num_batches) * seq_len);
+    for (uint32_t b = 0; b < num_batches; ++b) {
+      for (uint32_t j = 0; j < seq_len; ++j) {
+        // Descending within a row: column j has rank j (0 = highest score), so the top-k raw
+        // positions are expected to be exactly {0, 1, ..., k-1} in some order.
+        scores_h[b * seq_len + j] = static_cast<float>(seq_len - j);
+      }
+    }
+    CUDA_CHECK(cudaMemcpy(inputs[0].GetPtr<void>(), scores_h.data(), scores_h.size() * sizeof(float),
+                          cudaMemcpyHostToDevice));
+  }
+
+  Tensor output = MakeDeviceTensor(TYPE_INT32, {num_batches, k});
+  Tensor raw_indices_output = MakeDeviceTensor(TYPE_INT32, {num_batches, k});
+  // Pre-fill with a sentinel so a no-op (the pre-fix behavior) is distinguishable from a real
+  // write -- zero-initialized memory would otherwise look like a "valid" position 0.
+  {
+    std::vector<int32_t> sentinel(static_cast<size_t>(num_batches) * k, -777);
+    CUDA_CHECK(cudaMemcpy(raw_indices_output.GetPtr<void>(), sentinel.data(), sentinel.size() * sizeof(int32_t),
+                          cudaMemcpyHostToDevice));
+  }
+
+  EXPECT_TRUE(layer
+                  .ForwardDispatch(&inputs[0], /*row_starts=*/&inputs[1], /*row_ends=*/&inputs[1], &inputs[2],
+                                   /*workspace=*/&inputs[3], &inputs[3], &output, /*batch_indices=*/nullptr,
+                                   /*exec_ctx=*/{}, &raw_indices_output)
+                  .OK());
+  CUDA_CHECK(cudaStreamSynchronize(context_->device->GetPrimaryComputeStream().Get()));
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+
+  std::vector<int32_t> raw_h(static_cast<size_t>(num_batches) * k);
+  CUDA_CHECK(cudaMemcpy(raw_h.data(), raw_indices_output.GetPtr<void>(), raw_h.size() * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost));
+  std::vector<float> scores_h(static_cast<size_t>(num_batches) * seq_len);
+  CUDA_CHECK(
+      cudaMemcpy(scores_h.data(), inputs[0].GetPtr<void>(), scores_h.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+  for (uint32_t b = 0; b < num_batches; ++b) {
+    std::vector<bool> seen(seq_len, false);
+    for (uint32_t i = 0; i < k; ++i) {
+      const int32_t pos = raw_h[b * k + i];
+      // Must be a real, in-range, not-yet-seen logical position -- never the -777 sentinel
+      // (which would mean raw_indices_output was never written, the pre-fix bug) and never a
+      // duplicate (which would mean the same raw position was selected twice).
+      ASSERT_GE(pos, 0) << "row " << b << " slot " << i << " was never written (still the sentinel)";
+      ASSERT_LT(pos, static_cast<int32_t>(seq_len)) << "row " << b << " slot " << i << " out of range";
+      EXPECT_FALSE(seen[pos]) << "row " << b << " raw position " << pos << " selected more than once";
+      seen[pos] = true;
+    }
+    // The constructed scores are strictly descending by column, so the top-k raw positions must
+    // be exactly columns [0, k).
+    for (uint32_t j = 0; j < k; ++j) {
+      EXPECT_TRUE(seen[j]) << "row " << b << " expected column " << j << " among the top-" << k << ", but it wasn't";
+    }
+  }
+}
+
 }  // namespace ksana_llm

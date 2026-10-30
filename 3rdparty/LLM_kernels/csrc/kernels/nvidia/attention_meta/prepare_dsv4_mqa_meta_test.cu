@@ -73,6 +73,30 @@ class NvidiaPrepareDsv4MqaMetaTestSuit : public NvidiaTestSuitBase {
     }
   }
 
+  // Host reference for c128_global_positions: column j holds the GLOBAL LOGICAL chunk id (j itself)
+  // when the chunk is visible to this token, -1 otherwise. Physical-slot conversion happens downstream.
+  static std::vector<int32_t> HostRefC128GlobalPositions(const std::vector<int32_t>& cu_extend_lens,
+                                                         const std::vector<int32_t>& cu_prefix_lens, int batch_size,
+                                                         int aligned_c128_max) {
+    constexpr int kC128Ratio = 128;
+    const int num_tokens = cu_extend_lens[batch_size];
+    std::vector<int32_t> ref(static_cast<size_t>(num_tokens) * aligned_c128_max, -1);
+    for (int r = 0; r < batch_size; ++r) {
+      const int prefix_len = cu_prefix_lens[r + 1] - cu_prefix_lens[r];
+      const int extend_begin = cu_extend_lens[r];
+      const int extend_len = cu_extend_lens[r + 1] - extend_begin;
+      for (int local = 0; local < extend_len; ++local) {
+        const int i = prefix_len + local;
+        const int t = extend_begin + local;
+        const int c128_len = (i + 1) / kC128Ratio;
+        for (int j = 0; j < c128_len && j < aligned_c128_max; ++j) {
+          ref[static_cast<size_t>(t) * aligned_c128_max + j] = j;
+        }
+      }
+    }
+    return ref;
+  }
+
   struct ReqDescr {
     int prefix_len;
     int extend_len;
@@ -205,6 +229,8 @@ class NvidiaPrepareDsv4MqaMetaTestSuit : public NvidiaTestSuitBase {
                 ref_c128_topk_len);
 
     const std::vector<int32_t> ref_swa_block_indices = HostRefSwa(reqs, setup, block_token_num);
+    const std::vector<int32_t> ref_c128_global_positions =
+        HostRefC128GlobalPositions(setup.cu_extend_lens, setup.cu_prefix_lens, batch_size, setup.aligned_c128_max);
 
     // Allocate device buffers.
     BufferMeta d_cu_extend_lens = CreateBuffer<int32_t>(MemoryType::MEMORY_GPU, {static_cast<size_t>(batch_size + 1)});
@@ -218,6 +244,8 @@ class NvidiaPrepareDsv4MqaMetaTestSuit : public NvidiaTestSuitBase {
     BufferMeta d_c128_block_idx =
         CreateBuffer<int32_t>(MemoryType::MEMORY_GPU, {static_cast<size_t>(setup.num_tokens) * setup.aligned_c128_max});
     BufferMeta d_c128_topk_len = CreateBuffer<int32_t>(MemoryType::MEMORY_GPU, {static_cast<size_t>(batch_size)});
+    BufferMeta d_c128_global_pos =
+        CreateBuffer<int32_t>(MemoryType::MEMORY_GPU, {static_cast<size_t>(setup.num_tokens) * setup.aligned_c128_max});
     BufferMeta d_swa_block_idx = CreateBuffer<int32_t>(
         MemoryType::MEMORY_GPU, {std::max<size_t>(1, static_cast<size_t>(setup.num_tokens) * kSwaSize)});
 
@@ -240,6 +268,8 @@ class NvidiaPrepareDsv4MqaMetaTestSuit : public NvidiaTestSuitBase {
     std::vector<int32_t> sentinel_swa(static_cast<size_t>(setup.num_tokens) * kSwaSize, 0x7BAD7BAD);
     CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(d_c128_block_idx.data_ptr, sentinel_c128.data(),
                                        sentinel_c128.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(d_c128_global_pos.data_ptr, sentinel_c128.data(),
+                                       sentinel_c128.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
     CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(d_c128_topk_len.data_ptr, sentinel_topk.data(), batch_size * sizeof(int32_t),
                                        cudaMemcpyHostToDevice));
     CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(d_swa_block_idx.data_ptr, sentinel_swa.data(),
@@ -251,13 +281,17 @@ class NvidiaPrepareDsv4MqaMetaTestSuit : public NvidiaTestSuitBase {
         reinterpret_cast<int32_t*>(d_swa_prefix_tail_block_indices.data_ptr), batch_size, block_token_num,
         setup.max_blocks_per_seq, setup.max_extend_len, reinterpret_cast<int32_t*>(d_swa_block_idx.data_ptr),
         reinterpret_cast<int32_t*>(d_c128_block_idx.data_ptr), reinterpret_cast<int32_t*>(d_c128_topk_len.data_ptr),
-        kSwaSize, setup.aligned_c128_max, fill_topk_with_stride, /*noncausal=*/false, stream);
+        reinterpret_cast<int32_t*>(d_c128_global_pos.data_ptr), kSwaSize, setup.aligned_c128_max, fill_topk_with_stride,
+        /*noncausal=*/false, stream);
 
     std::vector<int32_t> got_c128(static_cast<size_t>(setup.num_tokens) * setup.aligned_c128_max, 0);
+    std::vector<int32_t> got_global_pos(static_cast<size_t>(setup.num_tokens) * setup.aligned_c128_max, 0);
     std::vector<int32_t> got_topk(batch_size, 0);
     std::vector<int32_t> got_swa(static_cast<size_t>(setup.num_tokens) * kSwaSize, 0);
     CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(got_c128.data(), d_c128_block_idx.data_ptr, got_c128.size() * sizeof(int32_t),
                                        cudaMemcpyDeviceToHost));
+    CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(got_global_pos.data(), d_c128_global_pos.data_ptr,
+                                       got_global_pos.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     CHECK_NVIDIA_CUDA_ERROR(
         cudaMemcpy(got_topk.data(), d_c128_topk_len.data_ptr, batch_size * sizeof(int32_t), cudaMemcpyDeviceToHost));
     CHECK_NVIDIA_CUDA_ERROR(
@@ -271,6 +305,9 @@ class NvidiaPrepareDsv4MqaMetaTestSuit : public NvidiaTestSuitBase {
       for (int j = 0; j < setup.aligned_c128_max; ++j) {
         EXPECT_EQ(got_c128[t * setup.aligned_c128_max + j], ref_c128_block_idx[t * setup.aligned_c128_max + j])
             << "c128_block_idx mismatch at t=" << t << " j=" << j;
+        EXPECT_EQ(got_global_pos[t * setup.aligned_c128_max + j],
+                  ref_c128_global_positions[t * setup.aligned_c128_max + j])
+            << "c128_global_positions mismatch at t=" << t << " j=" << j;
       }
       for (int k = 0; k < kSwaSize; ++k) {
         EXPECT_EQ(got_swa[t * kSwaSize + k], ref_swa_block_indices[t * kSwaSize + k])
@@ -285,6 +322,7 @@ class NvidiaPrepareDsv4MqaMetaTestSuit : public NvidiaTestSuitBase {
     DeleteBuffer(d_swa_prefix_tail_block_indices);
     DeleteBuffer(d_c128_block_idx);
     DeleteBuffer(d_c128_topk_len);
+    DeleteBuffer(d_c128_global_pos);
     DeleteBuffer(d_swa_block_idx);
   }
 
@@ -332,7 +370,7 @@ class NvidiaPrepareDsv4MqaMetaTestSuit : public NvidiaTestSuitBase {
         reinterpret_cast<int32_t*>(d_block_table.data_ptr), reinterpret_cast<int32_t*>(d_raw_out_loc.data_ptr),
         reinterpret_cast<int32_t*>(d_swa_prefix_tail.data_ptr), batch_size, block_token_num, setup.max_blocks_per_seq,
         setup.max_extend_len, reinterpret_cast<int32_t*>(d_swa_block_idx.data_ptr),
-        /*c128_block_indices=*/nullptr, /*c128_topk_lengths=*/nullptr, kSwaSize,
+        /*c128_block_indices=*/nullptr, /*c128_topk_lengths=*/nullptr, /*c128_global_positions=*/nullptr, kSwaSize,
         /*c128_block_indices_stride=*/0, /*fill_topk_with_stride=*/false, /*noncausal=*/false, stream);
 
     std::vector<int32_t> got_swa(static_cast<size_t>(setup.num_tokens) * kSwaSize, 0);

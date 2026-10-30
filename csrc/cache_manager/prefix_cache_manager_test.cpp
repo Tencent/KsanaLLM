@@ -2079,7 +2079,9 @@ TEST_F(PrefixCacheManagerRemoteCacheTest, ConfirmRemoteCache_SWA_Case2_Matched) 
   ASSERT_EQ(cache_manager_->cached_requests_[req_id]->cached_blocks.size(), 5u);
   ASSERT_EQ(cache_manager_->cached_requests_[req_id]->remote_cache_swa_fa_block_ids.size(), 1u);
 
-  // Record the old SWA window FA block id (index 3, the last matched block).
+  // Record the old SWA window FA block ids (window size is now 2, see fixture's
+  // sliding_window_blocks comment; ConfirmRemoteCacheLoadingResult's Case 2 path still assumes
+  // (and hardcodes) a window of exactly 1 after the call -- see new_window checks below).
   std::vector<size_t> old_window_ids = cache_manager_->cached_requests_[req_id]->swa_window_fa_block_ids;
   ASSERT_EQ(old_window_ids.size(), 1u);
 
@@ -3627,4 +3629,77 @@ TEST_F(PrefixCacheManagerSWATest, ClearAllCachedBlocksCountsFreedAndSkipped) {
   EXPECT_NO_THROW(cache_manager_->ClearAllCachedBlocks(freed_fa, freed_swa, skipped));
   // 缓存里已有该请求的 FA/SWA 块：清理后计数必须有回填（释放 + 跳过 >= 1）。
   EXPECT_GE(freed_swa + skipped, 1u);
+}
+
+TEST_F(PrefixCacheManagerSWATest, SwaPoolDrainedRebindFailsWithoutLeakingHolders) {
+  const size_t available_before = cache_manager_->swa_cache_manager_->GetAvailableBlockCount();
+
+  // Seed the prefix tree so a later request re-binds a multi-block SWA window.
+  std::vector<int> token_ids;
+  faked_token_generator_->GeneratePromptTokens({{11, 600}}, token_ids);
+
+  int64_t req_a = 1;
+  {
+    size_t sb = 0, ub = 0, st = 0;
+    ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_a, token_ids, token_ids.size(), sb, ub, st).OK());
+    std::vector<int> a_blocks, a_swa;
+    std::vector<size_t> a_off;
+    int a_mamba = -1;
+    ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_a, ub, a_blocks, a_swa, a_off, a_mamba).OK());
+    bool merged = false;
+    ASSERT_TRUE(cache_manager_
+                    ->UpdateRequestTokens(req_a, token_ids, token_ids.size(), a_blocks, merged, a_swa, a_off)
+                    .OK());
+    cache_manager_->DestroyFinishedRequest(req_a);
+  }
+
+  // Second request hits the same prefix; this query establishes its SWA window (the list is built
+  // at query time from the matched content-fixed blocks, before any allocation).
+  int64_t req_b = 2;
+  size_t sb_b = 0, ub_b = 0, st_b = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_b, token_ids, token_ids.size(), sb_b, ub_b, st_b).OK());
+  const size_t window_len = cache_manager_->cached_requests_[req_b]->swa_window_fa_block_ids.size();
+  ASSERT_GE(window_len, 2u) << "test needs a multi-block SWA window for the partial-failure path";
+
+  // The rebind loop only *allocates* (and can therefore fail) for window positions whose SWA block
+  // is gone (GetSWAMemoryBlockId < 0) -- positions that still have a block just re-Acquire, which
+  // never fails. Free the LAST window entry's SWA block while keeping its FA tree node matchable,
+  // so that exactly one bind has to allocate from a pool we then drain.
+  const std::vector<size_t> window_ids = cache_manager_->cached_requests_[req_b]->swa_window_fa_block_ids;
+  ASSERT_FALSE(window_ids.empty());
+  cache_manager_->swa_cache_manager_->FreeSWABlock(window_ids.back());
+  ASSERT_LT(cache_manager_->swa_cache_manager_->GetSWAMemoryBlockId(window_ids.back()), 0)
+      << "the last window position must be unbacked for this test to reach the allocate-failure path";
+
+  // Drain every remaining free SWA block so that allocation for that position must fail.
+  const int64_t synthetic_req = 9000;
+  size_t synthetic_fa_id = 100000;
+  while (cache_manager_->swa_cache_manager_->GetAvailableBlockCount() > 0) {
+    if (cache_manager_->swa_cache_manager_->AllocateSWABlock(synthetic_req, synthetic_fa_id, 0) < 0) {
+      break;
+    }
+    ++synthetic_fa_id;
+  }
+  ASSERT_EQ(cache_manager_->swa_cache_manager_->GetAvailableBlockCount(), 0u)
+      << "pool must be fully drained so the rebind cannot allocate";
+
+  std::vector<int> b_blocks, b_swa;
+  std::vector<size_t> b_off;
+  int b_mamba = -1;
+  const Status status = cache_manager_->AllocateRequestBlocks(req_b, ub_b, b_blocks, b_swa, b_off, b_mamba);
+  EXPECT_FALSE(status.OK()) << "re-bind must fail once the pool cannot cover the whole window";
+
+  // The invariant: a failed allocation must not permanently strand SWA blocks. Every holder the
+  // request legitimately holds is released by DestroyFinishedRequest, so once the synthetic holders
+  // are also freed the pool must return to its original watermark. A leak here is exactly what turns
+  // a transient OOM into the scheduler livelock seen under sustained DCP+prefix+DSpark load.
+  cache_manager_->DestroyFinishedRequest(req_b);
+
+  // Release the synthetic holders.
+  for (size_t fa_id = 100000; fa_id < synthetic_fa_id; ++fa_id) {
+    cache_manager_->swa_cache_manager_->SetReclaimable(synthetic_req, fa_id);
+    cache_manager_->swa_cache_manager_->FreeSWABlock(fa_id);
+  }
+  EXPECT_EQ(cache_manager_->swa_cache_manager_->GetAvailableBlockCount(), available_before)
+      << "pool must be fully recoverable after the failed bind is rolled back";
 }

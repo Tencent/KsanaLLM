@@ -54,12 +54,19 @@ void GetNumSmParts(FlashMlaWorkspaceMap &workspace_param, const int num_heads_pe
                    int rank);
 
 // FlashMLA inference type follows KV cache type, so the input type is CACHE_T
+//
+// out_softmax_lse_ptr: optional (nullptr to skip). When non-null, this call's softmax log-sum-exp
+// is copied there as [batch_size, num_heads] float32 (num_heads here is the query-head count, i.e.
+// this function's `num_heads` argument; MLA's single shared KV head is folded away). The value
+// itself is always computed internally (it is FlashMLA's own split-KV combine denominator); this
+// parameter only decides whether it additionally gets copied out for the caller, e.g. KsanaLLM's
+// decode-context-parallelism (DCP) cross-rank attention merge.
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 void InvokeFlashMla(CACHE_T *q, CACHE_T *k_buffer, const int seqlen_q_ori, float sm_scale, void *block_table_ptr,
                     void *b_seqlen, void *tile_scheduler_metadata_ptr, void *num_splits_ptr, void *workspace,
                     void *att_out, int batch_size, int num_heads, int kv_lora_rank, int qk_rope_head_dim, int page_size,
                     float k_scale, float v_scale, int max_blocks_per_seq, int rank, size_t block_num,
-                    cudaStream_t stream);
+                    cudaStream_t stream, float *out_softmax_lse_ptr = nullptr);
 
 }  // namespace nvidia
 }  // namespace llm_kernels

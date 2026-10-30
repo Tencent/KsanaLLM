@@ -30,10 +30,48 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
       enable_full_shared_expert_(creation_context.runtime_config.enable_full_shared_expert),
       layer_idx_(layer_idx),
       rank_(creation_context.rank),
+      cp_size_(model_creation_config.attn_config.layer_info.cp_size),
+      cp_rank_(model_creation_config.attn_config.layer_info.cp_rank),
+      dcp_size_(model_creation_config.attn_config.layer_info.dcp_size),
+      dcp_rank_(model_creation_config.attn_config.layer_info.dcp_rank),
       enable_shared_expert_moe_dispatch_overlap_(
           creation_context.runtime_config.enable_shared_expert_moe_dispatch_overlap),
       enable_shared_expert_moe_overlap_(creation_context.runtime_config.enable_shared_expert_moe_overlap),
+      mla_buffers_(mla_buffers),
       moe_buffer_(moe_buffer) {
+  if (cp_size_ > 1) {
+    cp_communicator_ = std::make_shared<CpCommunicator>(creation_context.runtime_config, creation_context.context);
+    const auto& mla_config = *model_creation_config.attn_config.layer_info.mla;
+    // max_feature_dim must also cover hidden_units: this same cp_communicator_ gathers the
+    // attention module's local-row output (hidden_units wide) back to full-sequence rows after
+    // MultiHeadLatentAttention::Forward returns (see the cp_size_ > 1 branch in Forward below), not
+    // just the KV-latent widths (kv_lora_rank/qk_rope_head_dim) it was originally sized for.
+    const size_t hidden_units = model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
+    cp_communicator_->Reserve(cp_size_, creation_context.runtime_config.max_chunked_kv_tokens,
+                              std::max({static_cast<size_t>(mla_config.kv_lora_rank),
+                                        static_cast<size_t>(mla_config.qk_rope_head_dim), hidden_units}));
+    KLLM_LOG_INFO << fmt::format("DeepSeekV3DecoderLayer[{}]: CP enabled, cp_size={}, cp_rank={}", layer_idx, cp_size_,
+                                 cp_rank_);
+  }
+  if (dcp_size_ > 1) {
+    dcp_communicator_ = std::make_shared<DcpCommunicator>(creation_context.runtime_config, creation_context.context);
+    const auto& mla_config = *model_creation_config.attn_config.layer_info.mla;
+    // DCP does not shard heads: each rank keeps its normal tp/dp-sharded head_num_per_tp and the DCP
+    // merge itself temporarily widens to the whole group's head set (head_num_per_tp * dcp_size)
+    // inside PagedMlaAttentionLayer -- see DcpCommunicator's class comment.
+    const size_t head_num_per_tp = model_creation_config.attn_config.layer_info.head_num_per_tp;
+    // DSA (index_kpool == 1) additionally needs scratch for the cross-rank indexer top-K merge; the
+    // kpool (index_kpool > 1) combination is rejected by MultiHeadLatentAttention's guard.
+    const auto* dsa_cfg = model_creation_config.attn_config.layer_info.dsa;
+    const size_t dsa_index_topk = (dsa_cfg != nullptr && dsa_cfg->index_kpool <= 1) ? dsa_cfg->index_topk : 0;
+    dcp_communicator_->Reserve(dcp_size_, creation_context.runtime_config.max_batch_size, head_num_per_tp * dcp_size_,
+                               mla_config.kv_lora_rank + mla_config.qk_rope_head_dim, mla_config.kv_lora_rank,
+                               dsa_index_topk);
+    KLLM_LOG_INFO << fmt::format(
+        "DeepSeekV3DecoderLayer[{}]: DCP enabled, dcp_size={}, dcp_rank={}, "
+        "head_num_per_tp={} (expanded {} on the wire)",
+        layer_idx, dcp_size_, dcp_rank_, head_num_per_tp, head_num_per_tp * dcp_size_);
+  }
   MoeScaleNormMode moe_scale_norm_mode;
   if (model_creation_config.attn_config.layer_info.mla->q_lora_rank != 0) {
     moe_scale_norm_mode = MoeScaleNormMode::RE_NORM;
@@ -97,7 +135,7 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
 
   // mla should be init after linear, because mla will reuse workspace buffer which is created by linear layers
   mla_ = std::make_shared<MultiHeadLatentAttention>(layer_idx, /*is_neox*/ false, creation_context,
-                                                    model_creation_config, mla_buffers);
+                                                    model_creation_config, mla_buffers_);
 
   tp_comm_ = std::make_shared<TpCommunicator>();
 }
@@ -126,25 +164,168 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
     pre_attention_add_norm_->Forward(&hidden_buffer_tensors_0[0], &residual_buffer[0], &hidden_buffer_tensors_0[0]);
   }
 
+  // PCP: the trunk (embedding/MLP/MoE, and hidden_buffer_tensors_0/residual_buffer here) carries the
+  // full sequence on every rank -- only the attention module's own compute (through its post-attn
+  // reduce+add+norm, inclusive: fused_all_reduce_norm_add_post_attn_'s ReduceSum needs the same
+  // local-row scope as MultiHeadLatentAttention::Forward's o_proj, since it reduces o_proj's partial
+  // sum) should be reduced to this cp_rank's local zigzag chunk -- that's the entire point of CP:
+  // halve attention FLOPs, not MLP's. Only the PREFILL row range [0, dp_context_tokens) is CP-sharded;
+  // decode rows [dp_context_tokens, dp_total_tokens) never participate in CP and must coexist in the
+  // same mla_->Forward call (MultiHeadLatentAttention::Forward already handles a prefill+decode mix
+  // unconditionally -- see its FlashAttentionForward/PagedAttentionForward split -- CP just needs to
+  // shrink the prefill sub-range it hands that call to this rank's local rows, then re-expand it
+  // afterward, leaving the decode sub-range untouched throughout). See MlaBuffers::
+  // cp_local_hidden_buffer/cp_local_residual_buffer.
+  auto& model_input = forwarding_context.GetModelInput();
+  const bool cp_active_this_step = cp_size_ > 1 && model_input->dp_context_tokens > 0;
+  if (cp_active_this_step) {
+    KLLM_CHECK_WITH_INFO(!(forwarding_context.GetModelCommunicator() && enable_full_shared_expert_),
+                         "PCP (prefill context parallelism) does not yet support enable_full_shared_expert");
+  }
+
   // Mla
   {
     PROFILE_EVENT_SCOPE(attn, "attn", forwarding_context.GetCurrentRank());
     MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, attn_t);
-    mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, tp_comm_, is_multi_token_forward, forwarding_context);
+    if (cp_active_this_step) {
+      // MultiHeadLatentAttention::Forward's o_proj epilogue returns its result via an internal
+      // std::swap between its hidden_buffer_tensors_0 argument and ForwardingBuffers::hidden_buffer_1
+      // (see multihead_latent_attention.cpp, "swap back" / the unconditional swap right after it) --
+      // that contract requires hidden_buffer_tensors_0 to literally BE the persistent
+      // ForwardingBuffers::hidden_buffer_0 slot. Passing a substitute vector (e.g. a separate
+      // cp-local buffer) there would make the swap splice hidden_buffer_1's identity onto that
+      // substitute forever, corrupting hidden_buffer_1 for every later layer and request that reuses
+      // it as scratch. So instead of scattering into a separate local buffer, stash the full-sequence
+      // trunk state, overwrite hidden_buffer_tensors_0[0]/residual_buffer[0] in place with a "combined"
+      // buffer (this rank's local zigzag prefill rows, followed by the untouched decode rows), run
+      // attention on the real slots, then split the combined result back apart.
+      auto& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+      CREATE_BUFFER_SCOPE(cp_hidden_stash, mla_buffers_.cp_local_hidden_buffer);
+      CREATE_BUFFER_SCOPE(cp_residual_stash, mla_buffers_.cp_local_residual_buffer);
+
+      const Tensor full_hidden_view = hidden_buffer_tensors_0[0];
+      const Tensor full_residual_view = residual_buffer[0];
+      const size_t hidden_units = full_hidden_view.shape[1];
+      cp_hidden_stash[0].shape = full_hidden_view.shape;
+      cp_residual_stash[0].shape = full_residual_view.shape;
+      MemcpyAsync(cp_hidden_stash[0].GetPtr<void>(), full_hidden_view.GetPtr<void>(), full_hidden_view.GetTotalBytes(),
+                  MEMCPY_DEVICE_TO_DEVICE, stream);
+      MemcpyAsync(cp_residual_stash[0].GetPtr<void>(), full_residual_view.GetPtr<void>(),
+                  full_residual_view.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, stream);
+
+      const size_t full_dp_context_tokens = model_input->dp_context_tokens;
+      const size_t dp_decode_tokens_now = model_input->dp_decode_tokens;  // real value, never modified below
+      const size_t local_dp_context_tokens = model_input->flash_meta->local_abs_positions.size();
+      const size_t combined_tokens = local_dp_context_tokens + dp_decode_tokens_now;
+
+      // Build the combined buffer: this rank's CP-local prefill-shard rows first, decode rows second
+      // (matching the row-layout convention MultiHeadLatentAttention::Forward already assumes).
+      hidden_buffer_tensors_0[0].shape = {combined_tokens, hidden_units};
+      residual_buffer[0].shape = {combined_tokens, hidden_units};
+
+      Tensor hidden_prefill_src = cp_hidden_stash[0].GetView({full_dp_context_tokens, hidden_units}, 0);
+      Tensor residual_prefill_src = cp_residual_stash[0].GetView({full_dp_context_tokens, hidden_units}, 0);
+      Tensor hidden_prefill_dst = hidden_buffer_tensors_0[0].GetView({local_dp_context_tokens, hidden_units}, 0);
+      Tensor residual_prefill_dst = residual_buffer[0].GetView({local_dp_context_tokens, hidden_units}, 0);
+      STATUS_CHECK_RETURN(cp_communicator_->ScatterToLocal(hidden_prefill_src, hidden_prefill_dst,
+                                                           model_input->flash_meta->local_abs_positions_dev));
+      STATUS_CHECK_RETURN(cp_communicator_->ScatterToLocal(residual_prefill_src, residual_prefill_dst,
+                                                           model_input->flash_meta->local_abs_positions_dev));
+
+      if (dp_decode_tokens_now > 0) {
+        // Decode rows need no CP transform -- relocate them straight from the stash into the slot
+        // right after the (now-shrunk) prefill-shard region.
+        Tensor hidden_decode_src =
+            cp_hidden_stash[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
+        Tensor residual_decode_src =
+            cp_residual_stash[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
+        Tensor hidden_decode_dst = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
+                                                                      local_dp_context_tokens * hidden_units);
+        Tensor residual_decode_dst =
+            residual_buffer[0].GetView({dp_decode_tokens_now, hidden_units}, local_dp_context_tokens * hidden_units);
+        MemcpyAsync(hidden_decode_dst.GetPtr<void>(), hidden_decode_src.GetPtr<void>(),
+                    hidden_decode_src.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, stream);
+        MemcpyAsync(residual_decode_dst.GetPtr<void>(), residual_decode_src.GetPtr<void>(),
+                    residual_decode_src.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, stream);
+      }
+
+      model_input->dp_context_tokens = local_dp_context_tokens;
+      Status attn_status = mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, tp_comm_, cp_communicator_,
+                                         is_multi_token_forward, forwarding_context, dcp_communicator_);
+      if (attn_status.OK()) {
+        // Save the local attention output before TP all-reduce, residual addition, and
+        // post_attention_layernorm. The saver is a no-op outside the selected ModelPerf query round.
+        forwarding_context.save_tensor(reduce_buffer_tensors[0], fmt::format("layer{}", layer_idx_),
+                                       "attention_output_pre_tp_reduce");
+        // Mla all reduce: o_proj's row-parallel partial sum (reduce_buffer_tensors, produced above,
+        // sharded on GlobalContext::GetAttentionWeightShardSize()) must be reduced over the CP
+        // ATTN_TP sub-group here too -- see FusedAllReduceNormAdd::Forward's use_attn_tp_scope. That
+        // scope only depends on the model-wide cp_size_ (not on dp_context_tokens), so it correctly
+        // covers both the prefill-shard rows and the decode rows in this one combined call.
+        attn_status = fused_all_reduce_norm_add_post_attn_->Forward(reduce_buffer_tensors, residual_buffer,
+                                                                    hidden_buffer_tensors_0, is_multi_token_forward,
+                                                                    forwarding_context, /*need_add_residual*/ true);
+      }
+      model_input->dp_context_tokens = full_dp_context_tokens;
+      STATUS_CHECK_RETURN(attn_status);
+
+      // hidden_buffer_tensors_0[0]/residual_buffer[0] (still the combined-size buffer) now hold: rows
+      // [0, local_dp_context_tokens) = this rank's post-attn prefill-shard output (needs AllGatherKv
+      // back to full_dp_context_tokens rows); rows [local_dp_context_tokens, combined_tokens) =
+      // decode's already-correct post-attn output (needs relocating to its final offset,
+      // full_dp_context_tokens). Since local_dp_context_tokens < full_dp_context_tokens whenever CP
+      // actually shards, those two ranges of the SAME physical buffer can overlap once the gather
+      // below rewrites [0, full_dp_context_tokens) -- park the decode rows in cp_full_attn_output_
+      // buffer's spare capacity (right after where the gather output lands) before that happens, then
+      // restore them afterward. Do this once for residual, once for hidden, reusing cp_full_tensors
+      // sequentially (issued on the same compute stream, so each step is ordered before the next).
+      CREATE_BUFFER_SCOPE(cp_full_tensors, mla_buffers_.cp_full_attn_output_buffer);
+      auto gather_and_relocate = [&](Tensor& combined, const Tensor& full_view) -> Status {
+        if (dp_decode_tokens_now > 0) {
+          Tensor decode_park =
+              cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
+          Tensor decode_src =
+              combined.GetView({dp_decode_tokens_now, hidden_units}, local_dp_context_tokens * hidden_units);
+          MemcpyAsync(decode_park.GetPtr<void>(), decode_src.GetPtr<void>(), decode_src.GetTotalBytes(),
+                      MEMCPY_DEVICE_TO_DEVICE, stream);
+        }
+        // Must be a row-restricted view: AllGatherImpl requires local.shape[0] to match this step's
+        // max_rank_tokens padding contract -- passing the whole (decode-extended) combined buffer
+        // would feed decode rows into the NCCL all-gather and corrupt every rank's reconstruction.
+        Tensor combined_prefill_local = combined.GetView({local_dp_context_tokens, hidden_units}, 0);
+        STATUS_CHECK_RETURN(cp_communicator_->AllGatherKv(combined_prefill_local, cp_full_tensors[0],
+                                                          model_input->flash_meta->token_reverse_index,
+                                                          model_input->flash_meta->cp_max_rank_tokens));
+        combined.shape = full_view.shape;
+        MemcpyAsync(combined.GetPtr<void>(), cp_full_tensors[0].GetPtr<void>(),
+                    full_dp_context_tokens * hidden_units * combined.GetDTypeSize(), MEMCPY_DEVICE_TO_DEVICE, stream);
+        if (dp_decode_tokens_now > 0) {
+          Tensor decode_park =
+              cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
+          Tensor decode_final_dst =
+              combined.GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
+          MemcpyAsync(decode_final_dst.GetPtr<void>(), decode_park.GetPtr<void>(), decode_park.GetTotalBytes(),
+                      MEMCPY_DEVICE_TO_DEVICE, stream);
+        }
+        return Status();
+      };
+      STATUS_CHECK_RETURN(gather_and_relocate(residual_buffer[0], full_residual_view));
+      STATUS_CHECK_RETURN(gather_and_relocate(hidden_buffer_tensors_0[0], full_hidden_view));
+    } else {
+      STATUS_CHECK_RETURN(mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, tp_comm_, cp_communicator_,
+                                        is_multi_token_forward, forwarding_context, dcp_communicator_));
+      // Save the local attention output before TP all-reduce, residual addition, and
+      // post_attention_layernorm. The saver is a no-op outside the selected ModelPerf query round.
+      forwarding_context.save_tensor(reduce_buffer_tensors[0], fmt::format("layer{}", layer_idx_),
+                                     "attention_output_pre_tp_reduce");
+      // Post-attention: always use standard FusedAllReduceNormAdd path.
+      // enable_full_shared_expert only affects MoE/shared_expert, not attention.
+      STATUS_CHECK_RETURN(fused_all_reduce_norm_add_post_attn_->Forward(
+          reduce_buffer_tensors, residual_buffer, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
+          /*need_add_residual*/ true));
+    }
     MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
   }
-
-  // Save the local attention output before TP all-reduce, residual addition,
-  // and post_attention_layernorm. The saver is a no-op outside the selected
-  // ModelPerf query round.
-  forwarding_context.save_tensor(reduce_buffer_tensors[0], fmt::format("layer{}", layer_idx_),
-                                 "attention_output_pre_tp_reduce");
-
-  // Post-attention: always use standard FusedAllReduceNormAdd path.
-  // enable_full_shared_expert only affects MoE/shared_expert, not attention.
-  STATUS_CHECK_RETURN(fused_all_reduce_norm_add_post_attn_->Forward(
-      reduce_buffer_tensors, residual_buffer, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
-      /*need_add_residual*/ true));
 
   const size_t dp_group_id = forwarding_context.GetModelInput()->attn_dp_group_id_;
   const int dp_token_offset = forwarding_context.GetModelInput()->attn_dp_group_offsets_[dp_group_id];
@@ -403,10 +584,9 @@ void DeepSeekV3DecoderLayer::ReleaseMoeBuffers() {
 DeepSeekV3MtpLayer::DeepSeekV3MtpLayer(const int layer_idx, LayerCreationContext& creation_context,
                                        ModelCreationConfig& model_creation_config,
                                        std::shared_ptr<DeepSeekV3DecoderLayer> decoder_layer) {
-  eh_norm_ = std::make_shared<Layernorm>(fmt::format("model.layers.{}.enorm.weight", layer_idx),
-                                         fmt::format("model.layers.{}.hnorm.weight", layer_idx),
-                                         model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps,
-                                         creation_context);
+  eh_norm_ = std::make_shared<Layernorm>(
+      fmt::format("model.layers.{}.enorm.weight", layer_idx), fmt::format("model.layers.{}.hnorm.weight", layer_idx),
+      model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps, creation_context);
 
   concat_layer_ = std::make_shared<ConcatLayer>();
   concat_layer_->Init({size_t{1}}, creation_context.runtime_config, creation_context.context, creation_context.rank);
@@ -435,8 +615,8 @@ Status DeepSeekV3MtpLayer::Forward(std::vector<Tensor>& residual_buffer, Forward
     STATUS_CHECK_RETURN(
         static_cast<AssembleTokensHiddenLayer*>(gather_layer_.get())
             ->Forward(&mtp_hidden_buffer[0], model_input->GetEffectiveNextNGatherIdxTensor(), &shared_buffer[0]));
-    STATUS_CHECK_RETURN(eh_norm_->ForwardParallel(residual_buffer[0], shared_buffer[0], residual_buffer[0],
-                                                  mtp_hidden_buffer[0]));
+    STATUS_CHECK_RETURN(
+        eh_norm_->ForwardParallel(residual_buffer[0], shared_buffer[0], residual_buffer[0], mtp_hidden_buffer[0]));
 
     // concat embedding_norm and hidden norm
     static_cast<ConcatLayer*>(concat_layer_.get())

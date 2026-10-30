@@ -34,6 +34,7 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* store_out_loc = nullptr;
     const Tensor* block_table;
     const Tensor* expanded_block_table = nullptr;
+    const Tensor* cu_seq_len_start = nullptr;
     const Tensor* cu_seq_len_end;
     const Tensor* layer_kv_cache_ptr;
     const Tensor* schedule_meta;
@@ -66,11 +67,20 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     size_t kpool_write_start_host_count = 0;
     const int32_t* kpool_write_loc_host = nullptr;
     size_t kpool_write_loc_host_count = 0;
-
 #ifdef ENABLE_KUNLUN
     const std::vector<int32_t>* cu_seq_len_end_host = nullptr;
     int attn_head_dim = 0;  // Nonzero: emit flat attention-cache rows; zero: retain physical slots.
 #endif
+    // DCP only (dcp_size > 1): companion outputs for the cross-rank indexer top-K merge (see
+    // DcpCommunicator::MergeDcpTopK). Non-null only when the caller enabled DCP for this layer.
+    // out_raw_topk_indices: [tokens, index_topk] int32. The LOGICAL (pre-page-table) position of
+    //   each selected local top-K entry -- the same value `output` holds before page_table folds
+    //   it into a physical cache slot. Emitted by TopKLayer::ForwardDispatch's DUAL_OUTPUT mode
+    //   whenever a non-null Tensor is passed here.
+    // out_local_topk_scores: [tokens, index_topk] float32. The indexer score at each of those
+    //   positions, gathered from this call's own local score matrix.
+    Tensor* out_raw_topk_indices = nullptr;
+    Tensor* out_local_topk_scores = nullptr;
   };
   virtual Status Forward(const PagedSparseMlaIndexerParams& params, Tensor* output,
                          const LayerExecContext& exec_ctx = {});
@@ -124,6 +134,10 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
   Tensor visible_identity_pages_;  // Immutable token-position mapping, owned by this layer.
 #endif
   int64_t block_stride_;               // stride of KV block in cache elements
+  // DCP (decode-context-parallelism): 1 when disabled. When > 1, TopKLayer::ForwardDispatch is
+  // always called with a non-null out_raw_topk_indices, which triggers its DUAL_OUTPUT mode and
+  // produces the per-row logical positions the cross-rank indexer merge needs.
+  int dcp_size_ = 1;
   int hierarchical_mode_;              // two-level top-k: 0 = off, 1 = source, 2 = consumer
   uint32_t hierarchical_topk_blocks_;  // level-one top-k over blocks, source only
   uint32_t hierarchical_block_size_;   // compressed positions per block

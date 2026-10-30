@@ -260,6 +260,11 @@ bool GlobalCachePutTracker::HasDeferredRequests() const {
   return !deferred_req_ids_.empty();
 }
 
+bool GlobalCachePutTracker::IsDeferred(int64_t req_id) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return deferred_req_ids_.count(req_id) > 0;
+}
+
 void GlobalCachePutTracker::TryFinishDeferred(int64_t req_id) {
   // 调用方：DrainPutCompletions（scheduler 线程），不持有 mutex_。
   size_t dp_idx = 0;

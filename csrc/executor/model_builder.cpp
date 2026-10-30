@@ -33,15 +33,20 @@ void ModelBuilder::SetSwaBlockAllocatorManager(std::shared_ptr<BlockAllocatorMan
   swa_block_allocator_manager_ = swa_block_allocator_manager;
 }
 
-void ModelBuilder::BuildForwardRequests(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
-                                        std::vector<ForwardRequest>& forward_reqs) {
+void ModelBuilder::BuildForwardRequests(std::vector<std::shared_ptr<ExecutorInferRequest>> &reqs,
+                                        std::vector<ForwardRequest> &forward_reqs) {
   PROFILE_EVENT_SCOPE(build_forward_requests, "Exec.BuildModelInput.BuildForwardRequests");
-  const size_t attn_dp_group_id = context_->device->GetDeviceId() / context_->global->GetAttentionTensorParallelSize();
-  const size_t attn_dp_rank_id = context_->device->GetDeviceId() % context_->global->GetAttentionTensorParallelSize();
+  const size_t dcp_size = context_->global->GetDcpSize();
+  const size_t attn_dp_group_id =
+      (dcp_size > 1) ? (context_->device->GetDeviceId() / dcp_size)
+                     : (context_->device->GetDeviceId() / context_->global->GetAttentionTensorParallelSize());
+  const size_t attn_dp_rank_id =
+      (dcp_size > 1) ? (context_->device->GetDeviceId() % dcp_size)
+                     : (context_->device->GetDeviceId() % context_->global->GetAttentionTensorParallelSize());
   const uint32_t layer_num = model_instance_->GetLayerNum();
 
   forward_reqs.reserve(reqs.size());
-  for (auto& req_ptr : reqs) {
+  for (auto &req_ptr : reqs) {
     req_ptr->block_allocator_manager = block_allocator_manager_;
     // DeepSeek-V4: propagate the SWA block allocator manager so the pd_v2
     // dispatcher can resolve this request's SWA block source pointers via
@@ -54,7 +59,7 @@ void ModelBuilder::BuildForwardRequests(std::vector<std::shared_ptr<ExecutorInfe
 
     // Pull from per-request cached ForwardRequest. The cache appends new kv_cache_ptrs and
     // atb_kv_cache_base_blk_ids in place across steps instead of rebuilding from scratch.
-    ForwardRequest* cached_req = req_ptr->GetForwardRequest(attn_dp_group_id, attn_dp_rank_id, layer_num);
+    ForwardRequest *cached_req = req_ptr->GetForwardRequest(attn_dp_group_id, attn_dp_rank_id, layer_num);
 
     forward_reqs.emplace_back(*cached_req);
   }

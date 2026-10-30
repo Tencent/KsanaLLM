@@ -20,7 +20,10 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
                                                    ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers)
     : layer_idx_(layer_idx),
       tensor_parallel_size_(creation_context.runtime_config.parallel_basic_config.tensor_parallel_size),
-      mla_buffers_(mla_buffers) {
+      mla_buffers_(mla_buffers),
+      cp_size_(model_creation_config.attn_config.layer_info.cp_size),
+      cp_rank_(model_creation_config.attn_config.layer_info.cp_rank),
+      dcp_size_(model_creation_config.attn_config.layer_info.dcp_size) {
   if (creation_context.runtime_config.enable_o_proj_out_of_dp) {
     o_proj_out_of_dp_ = true;
     KLLM_LOG_DEBUG << "Enable o_proj_out_of_dp";
@@ -30,6 +33,16 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
   KLLM_CHECK_WITH_INFO(attn_config.layer_info.mla != nullptr,
                        "MultiHeadLatentAttention requires a non-null mla config");
   use_dsa_ = attn_config.layer_info.dsa != nullptr;
+  KLLM_CHECK_WITH_INFO(!(use_dsa_ && cp_size_ > 1),
+                       "Context parallelism (PCP) does not yet support DeepSeek Sparse Attention (DSA)");
+  // DCP is only unsupported when the indexer also compresses KV (index_kpool > 1, e.g. GLM-5-Next):
+  // that combination hits the same unsolved problem vLLM itself rejects (indexer.py's
+  // dcp_world_size>1 && compress_ratio>1 check). Plain DSA (index_kpool == 1, e.g. DeepSeek-V3.2)
+  // uses the pigeonhole-principle top-k merge below and is supported.
+  const bool dsa_has_kpool_compression = use_dsa_ && attn_config.layer_info.dsa->index_kpool > 1;
+  KLLM_CHECK_WITH_INFO(!(dsa_has_kpool_compression && dcp_size_ > 1),
+                       "Decode context parallelism (DCP) does not yet support DSA with index_kpool "
+                       "compression (e.g. GLM-5-Next)");
   // DSA is not always beneficial. Adaptive fallback to MHA for context tokens
   // when input length < context_dsa_threshold_
   // Without data parallelism, DSA is slower, so a higher threshold (256k vs 20k) is used
@@ -158,7 +171,10 @@ Status MultiHeadLatentAttention::CreateBuffers(BufferManager* buffer_mgr, const 
   const size_t head_num = attn_config.layer_info.base_cfg->head_num;
   const size_t max_decode_tokens = runtime_config.max_batch_size * attn_config.layer_info.max_decode_tokens_per_req;
 
-  head_num_per_atp_ = head_num / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
+  // attn_config.layer_info.head_num_per_tp (not runtime_config.parallel_basic_config.attn_tensor_parallel_size
+  // directly) already accounts for CP: layer_creation_context.cpp derives it from
+  // GlobalContext::GetAttentionWeightShardSize() (tp/cp under CP, tp/dp otherwise).
+  head_num_per_atp_ = static_cast<size_t>(attn_config.layer_info.head_num_per_tp);
   qk_nope_head_dim_ = attn_config.layer_info.mla->qk_nope_head_dim;
   qk_rope_head_dim_ = attn_config.layer_info.mla->qk_rope_head_dim;
   kv_lora_rank_ = attn_config.layer_info.mla->kv_lora_rank;
@@ -211,6 +227,47 @@ Status MultiHeadLatentAttention::CreateBuffers(BufferManager* buffer_mgr, const 
   mla_buffers.k_rope_buffer =
       buffer_mgr->CreateBufferTensor("mla_buffers.k_rope_buffer", {k_rope_buffer_size}, weight_type);
 
+  // Context parallelism (prefill): full-sequence scratch for CpCommunicator::AllGatherKv's output,
+  // gathered from every CP rank's local zigzag shard before the kv_b_nope_proj_/v_head_proj_ absorb
+  // projections run (see FlashMlaAttention::Forward). Worst case is the whole CP group's tokens;
+  // zero-sized (no extra memory) when cp_size <= 1.
+  const int cp_size = attn_config.layer_info.cp_size;
+  const size_t cp_full_kv_buffer_size = cp_size > 1 ? static_cast<size_t>(cp_size) * max_token_num * kv_lora_rank_ : 0;
+  mla_buffers.cp_full_kv_buffer =
+      buffer_mgr->CreateBufferTensor("mla_buffers.cp_full_kv_buffer", {cp_full_kv_buffer_size}, weight_type);
+  const size_t cp_full_k_rope_buffer_size =
+      cp_size > 1 ? static_cast<size_t>(cp_size) * max_token_num * qk_rope_head_dim_ : 0;
+  mla_buffers.cp_full_k_rope_buffer =
+      buffer_mgr->CreateBufferTensor("mla_buffers.cp_full_k_rope_buffer", {cp_full_k_rope_buffer_size}, weight_type);
+
+  // Context parallelism (prefill): dedicated full-sequence destinations for the kv_b_nope_proj_ /
+  // v_head_proj_ absorb outputs, computed on cp_full_kv_buffer once it holds the full gathered
+  // latent. These stay separate from the attn-output / reduce_buffer scratch that the non-CP path
+  // aliases for this purpose (see FlashMlaAttention::Forward), since that scratch is sized to this
+  // rank's local (zigzag) query token count -- too small once the gather makes the projection input
+  // full-sequence-sized. Zero-sized when cp_size <= 1.
+  const size_t cp_full_k_nope_buffer_size =
+      cp_size > 1 ? static_cast<size_t>(cp_size) * max_token_num * head_num_per_atp_ * qk_nope_head_dim_ : 0;
+  mla_buffers.cp_full_k_nope_buffer =
+      buffer_mgr->CreateBufferTensor("mla_buffers.cp_full_k_nope_buffer", {cp_full_k_nope_buffer_size}, weight_type);
+  const size_t cp_full_v_buffer_size = cp_size > 1 ? static_cast<size_t>(cp_size) * max_token_num * o_proj_k_dim_ : 0;
+  mla_buffers.cp_full_v_buffer =
+      buffer_mgr->CreateBufferTensor("mla_buffers.cp_full_v_buffer", {cp_full_v_buffer_size}, weight_type);
+
+  // Context parallelism (prefill): local-row hidden-state scratch selected out of the (now
+  // full-sequence) trunk buffer before this rank's local attention computation; see MlaBuffers::
+  // cp_local_hidden_buffer. One rank's local rows never exceed max_token_num, so that alone bounds it.
+  const size_t hidden_units = attn_config.layer_info.base_cfg->hidden_units;
+  const size_t cp_local_hidden_buffer_size = cp_size > 1 ? max_token_num * hidden_units : 0;
+  mla_buffers.cp_local_hidden_buffer =
+      buffer_mgr->CreateBufferTensor("mla_buffers.cp_local_hidden_buffer", {cp_local_hidden_buffer_size}, weight_type);
+  mla_buffers.cp_local_residual_buffer = buffer_mgr->CreateBufferTensor("mla_buffers.cp_local_residual_buffer",
+                                                                        {cp_local_hidden_buffer_size}, weight_type);
+  const size_t cp_full_attn_output_buffer_size =
+      cp_size > 1 ? static_cast<size_t>(cp_size) * max_token_num * hidden_units : 0;
+  mla_buffers.cp_full_attn_output_buffer = buffer_mgr->CreateBufferTensor(
+      "mla_buffers.cp_full_attn_output_buffer", {cp_full_attn_output_buffer_size}, weight_type);
+
   // The flash_mla sparse kernels require the topk indices width to be a multiple of
   // TOPK_BLOCK_SIZE (64), so pad index_topk + index_kpool - 1 up to a multiple of 64.
   constexpr size_t kTopkAlign = 64;
@@ -222,6 +279,17 @@ Status MultiHeadLatentAttention::CreateBuffers(BufferManager* buffer_mgr, const 
   mla_buffers.topk_indices_buffer =
       buffer_mgr->CreateBufferTensor("mla_buffers.topk_indices_buffer", {max_token_num, topk_indices_cols}, TYPE_INT32);
 
+  // DSA (index_kpool == 1) + DCP only -- see MlaBuffers' comment. Zero-sized otherwise.
+  const bool dsa_dcp_enabled = attn_config.layer_info.dsa != nullptr && attn_config.layer_info.dsa->index_kpool <= 1 &&
+                               attn_config.layer_info.dcp_size > 1;
+  const size_t dcp_topk_cols = dsa_dcp_enabled ? topk_indices_cols : 0;
+  mla_buffers.dcp_raw_topk_indices_buffer = buffer_mgr->CreateBufferTensor("mla_buffers.dcp_raw_topk_indices_buffer",
+                                                                           {max_token_num, dcp_topk_cols}, TYPE_INT32);
+  mla_buffers.dcp_local_topk_scores_buffer = buffer_mgr->CreateBufferTensor("mla_buffers.dcp_local_topk_scores_buffer",
+                                                                            {max_token_num, dcp_topk_cols}, TYPE_FP32);
+  mla_buffers.dcp_global_topk_positions_buffer = buffer_mgr->CreateBufferTensor(
+      "mla_buffers.dcp_global_topk_positions_buffer", {max_token_num, dcp_topk_cols}, TYPE_INT32);
+
   const size_t g_buffer_size = attn_config.layer_info.mla->mla_use_output_gate ? max_token_num * o_proj_k_dim_ : 0;
   mla_buffers.g_buffer = buffer_mgr->CreateBufferTensor("mla_buffers.g_buffer", {g_buffer_size}, weight_type);
   return Status();
@@ -229,8 +297,10 @@ Status MultiHeadLatentAttention::CreateBuffers(BufferManager* buffer_mgr, const 
 
 Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                          std::vector<Tensor>& reduce_buffer_tensors,
-                                         std::shared_ptr<TpCommunicator> tp_comm, bool is_multi_token_forward,
-                                         ForwardingContext& forwarding_context) {
+                                         std::shared_ptr<TpCommunicator> tp_comm,
+                                         std::shared_ptr<CpCommunicator> cp_communicator, bool is_multi_token_forward,
+                                         ForwardingContext& forwarding_context,
+                                         std::shared_ptr<DcpCommunicator> dcp_communicator) {
   const int rank = forwarding_context.GetCurrentRank();
 
   const size_t total_tokens = hidden_buffer_tensors_0[0].shape[0];
@@ -272,7 +342,14 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
   CREATE_BUFFER_SCOPE(q_rope_tensors, mla_buffers_.q_rope_buffer);
   CREATE_BUFFER_SCOPE(q_nope_rope_buffer_tensors, mla_buffers_.kv_lora_or_q_nope_rope_buffer);
   CREATE_BUFFER_SCOPE(indices_tensors, mla_buffers_.topk_indices_buffer);
+  CREATE_BUFFER_SCOPE(dcp_raw_topk_indices_tensors, mla_buffers_.dcp_raw_topk_indices_buffer);
+  CREATE_BUFFER_SCOPE(dcp_local_topk_scores_tensors, mla_buffers_.dcp_local_topk_scores_buffer);
+  CREATE_BUFFER_SCOPE(dcp_global_topk_positions_tensors, mla_buffers_.dcp_global_topk_positions_buffer);
   CREATE_BUFFER_SCOPE(g_buffer_tensors, mla_buffers_.g_buffer);
+  CREATE_BUFFER_SCOPE(cp_full_kv_buffer_tensors, mla_buffers_.cp_full_kv_buffer);
+  CREATE_BUFFER_SCOPE(cp_full_k_rope_buffer_tensors, mla_buffers_.cp_full_k_rope_buffer);
+  CREATE_BUFFER_SCOPE(cp_full_k_nope_buffer_tensors, mla_buffers_.cp_full_k_nope_buffer);
+  CREATE_BUFFER_SCOPE(cp_full_v_buffer_tensors, mla_buffers_.cp_full_v_buffer);
   auto& indices_tensor = indices_tensors[0];
   if (use_dsa_) {
     const size_t offset =
@@ -379,9 +456,11 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
                   forwarding_context.GetContext()->device->GetPrimaryComputeStream());
       q_b_input = qa_saved;
 #endif
-      STATUS_CHECK_RETURN(sparse_mla_indexer_->Forward(dp_hidden_input, q_b_input,
-                                                       /*workspace*/ reduce_buffer_tensors[0], context_use_dsa,
-                                                       indices_tensor, forwarding_context));
+      STATUS_CHECK_RETURN(sparse_mla_indexer_->Forward(
+          dp_hidden_input, q_b_input,
+          /*workspace*/ reduce_buffer_tensors[0], context_use_dsa, indices_tensor, forwarding_context,
+          /*latent=*/nullptr, dcp_raw_topk_indices_tensors[0], dcp_local_topk_scores_tensors[0],
+          dcp_global_topk_positions_tensors[0], dcp_communicator));
     }
 
     PROFILE_EVENT_SCOPE(q_b_nope_rope_proj_weight, "q_b_nope_rope_proj", rank);
@@ -472,10 +551,25 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
         context_use_dsa ? reduce_buffer_tensors[0].GetView({dp_context_tokens, head_num_per_atp_ * kv_lora_rank_})
                         : hidden_buffer_tensors_0[0].GetView({dp_context_tokens, o_proj_k_dim_}, attn_output_offset)};
 
+    // kv_buffer_tensors[0]/k_rope_buffer_tensors[0] were just projected over this whole call's
+    // dp_total_tokens rows (prefill followed by decode, see dp_hidden_input above) -- under CP,
+    // dp_context_tokens has already been shrunk to this rank's local zigzag row count (see
+    // DeepSeekV3DecoderLayer::Forward), so restricting to the first dp_context_tokens rows here
+    // selects exactly the prefill-shard's own latent, excluding decode's. FlashMlaAttention::Forward's
+    // CpCommunicator::AllGatherKv call requires its local_kv argument's row count to match this step's
+    // cp_max_rank_tokens contract exactly -- passing the unrestricted (decode-extended) tensor makes it
+    // overshoot that and abort. Harmless when CP is inactive too: same base pointer at offset 0, and
+    // the non-CP chunk loop indexes via its own pointer arithmetic, not this shape.
+    Tensor context_kv_buffer = kv_buffer_tensors[0].GetView({dp_context_tokens, kv_buffer_tensors[0].shape[1]}, 0);
+    Tensor context_k_rope_buffer =
+        k_rope_buffer_tensors[0].GetView({dp_context_tokens, k_rope_buffer_tensors[0].shape[1]}, 0);
+
     STATUS_CHECK_RETURN(flash_mla_attention_layers_->Forward(
         forwarding_context.GetModelInput(), forwarding_context.GetAttentionForwardContext(),
         /*k_buffer*/ hidden_buffer_tensors_1, /*v_buffer*/ workspace_tensors, context_q_nope_rope, context_q_nope,
-        context_q_rope, kv_buffer_tensors[0], k_rope_buffer_tensors[0], context_indices_tensor, attn_output_tensors));
+        context_q_rope, context_kv_buffer, context_k_rope_buffer, context_indices_tensor, attn_output_tensors,
+        cp_communicator, cp_full_kv_buffer_tensors[0], cp_full_k_rope_buffer_tensors[0],
+        cp_full_k_nope_buffer_tensors[0], cp_full_v_buffer_tensors[0]));
   }
 
   if (dp_decode_tokens > 0) {
@@ -521,9 +615,15 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
                                                                      skip_tokens * kv_buffer_tensors[0].shape[1]);
       Tensor current_k_rope_buffer_tensor = k_rope_buffer_tensors[0].GetView(
           {current_tokens, k_rope_buffer_tensors[0].shape[1]}, skip_tokens * k_rope_buffer_tensors[0].shape[1]);
-      Tensor current_indices_tensor = use_dsa_ ? indices_tensor.GetView({current_tokens, indices_tensor.shape[1]},
-                                                                        skip_tokens * indices_tensor.shape[1])
-                                               : Tensor{};
+      // Under DCP, the physical-slot indices this rank computed (indices_tensor) are no longer what
+      // PagedSparseMlaAttentionLayer should read directly -- it needs the GLOBAL LOGICAL positions
+      // the cross-rank merge produced (dcp_global_topk_positions_tensors), so it can filter/localize
+      // them to its own physical cache slots itself (see its ForwardT DCP branch).
+      Tensor& effective_indices_tensor = (dcp_size_ > 1) ? dcp_global_topk_positions_tensors[0] : indices_tensor;
+      Tensor current_indices_tensor =
+          use_dsa_ ? effective_indices_tensor.GetView({current_tokens, effective_indices_tensor.shape[1]},
+                                                      skip_tokens * effective_indices_tensor.shape[1])
+                   : Tensor{};
       std::vector<Tensor> current_output_tensors = {
           attn_output_tensor.GetView({current_tokens, attn_output_tensor.shape[1]},
                                      (skip_tokens - dp_context_tokens) * attn_output_tensor.shape[1])};
@@ -531,7 +631,7 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
       STATUS_CHECK_RETURN(paged_mla_attention_layers_->Forward(
           forwarding_context.GetModelInput(), *page_meta, forwarding_context.GetAttentionForwardContext(),
           hidden_buffer_tensors_1, current_q_nope_tensor, current_q_rope_tensor, current_kv_buffer_tensor,
-          current_k_rope_buffer_tensor, current_indices_tensor, current_output_tensors));
+          current_k_rope_buffer_tensor, current_indices_tensor, current_output_tensors, dcp_communicator.get()));
 
       skip_tokens += current_tokens;
     }

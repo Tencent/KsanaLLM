@@ -57,7 +57,7 @@ inline Status ApplyCandidateFilter(const CandidateFilterArgs& args) {
     // [0, row_lens), written directly into the shared table.
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::topk::TopKWrapper<float, int32_t>::TransformV2(
         args.row_lens, args.logits,
-        /*page_table=*/nullptr, args.candidate_blocks, args.metadata,
+        /*page_table=*/nullptr, args.candidate_blocks, /*raw_indices_out=*/nullptr, args.metadata,
         /*score_stride=*/args.width, /*page_table_stride=*/0, static_cast<uint32_t>(args.rows), /*page_bits=*/0,
         /*max_seq_len=*/static_cast<uint32_t>(num_blocks),
         /*static_cluster_threshold=*/-1, /*batch_indices=*/nullptr, /*extend_len=*/1, args.topk_blocks, args.stream));

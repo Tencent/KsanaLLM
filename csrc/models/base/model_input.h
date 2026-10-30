@@ -159,6 +159,14 @@ class ModelInput {
 #endif
 
  public:
+  // This step's forward mode, set by the most recent ParseFromRequests call. Dsv4Mqa::Forward
+  // reads this to tell a DSpark (noncausal) decode pass apart from an ordinary/kNextN (causal)
+  // one -- DeepSeekV4DecoderLayer::Forward and DeepSeekV4DSparkLayer::Forward both call into the
+  // SAME Dsv4Mqa instance for dspark_target_layer_ids layers (DSpark reuses the main decoder
+  // layer's attention module), neither threading run_mode through their own Forward() signature,
+  // so this is the only place left to recover it.
+  RunMode run_mode = RunMode::kMain;
+
   // The input batch size.
   size_t batch_size = 0;
   size_t dp_batch_size = 0;
@@ -218,6 +226,14 @@ class ModelInput {
 
   std::vector<int> input_ids_cpu;
 
+  // H2D copy sources for dcp_prefill_owned_rows_/dcp_prefill_local_without_prefix_offsets_. Must be
+  // persistent members, not locals inside PrepareDcpPrefillWriteBatch: MemcpyAsync only enqueues the
+  // copy, so a stack vector would be destroyed before the H2D stream actually reads from it (see the
+  // decode-side PrepareDcpWriteBatch fix for the same bug).
+  std::vector<int32_t> dcp_prefill_owned_rows_host_;
+  std::vector<size_t> dcp_prefill_local_without_prefix_offsets_host_;
+  std::vector<size_t> dcp_prefill_prefix_offsets_host_;
+
   // The infer stage, context decode or decode.
   InferStage infer_stage;
 
@@ -240,6 +256,19 @@ class ModelInput {
 
   Tensor dp_prefill_q_offset_uint64_host;
   Tensor dp_prefill_q_offset_uint64_tensor;
+
+  // DCP (decode-context-parallelism) prefill write-batch compaction (see PrepareDcpPrefillWriteBatch).
+  // dcp_prefill_owned_rows_ (device int32) is the GatherFirstDimLayer index list;
+  // dcp_prefill_local_without_prefix_offsets_ (device size_t, [num_flash_reqs+1]) is each such
+  // request's per-rank new-token count, prefix-summed -- the without_prefix_offsets
+  // MlaFlashKVCacheCopy needs for a call restricted to just those gathered rows.
+  // dcp_prefill_prefix_offsets_ (device size_t, [num_flash_reqs+1]) is each request's prefix-cache
+  // skip offset in DCP-local units (skip_len[i] / dcp_size), prefix-summed. Rebuilt each step.
+  // See PagedAttentionMeta::dcp_write_row_indices for the decode-side equivalent. 0 rows / unset
+  // when dcp_size_ <= 1.
+  Tensor dcp_prefill_owned_rows_;
+  Tensor dcp_prefill_local_without_prefix_offsets_;
+  Tensor dcp_prefill_prefix_offsets_;
 
 #ifdef ENABLE_KUNLUN
   // Kunlun-specific int32 tensors for xfa VectorParam (qlod/kvlod/prefix_kvlod).
@@ -437,6 +466,17 @@ class ModelInput {
   // in format [group0_offset, group1_offset, ...]
   std::vector<int> attn_dp_group_offsets_;
 
+  // This rank's position within its context-parallel group (PCP query sharding).
+  // 1/0 when CP is disabled, so CP-specific branches downstream can gate on cp_size_ > 1.
+  int cp_size_ = 1;
+  int cp_rank_ = 0;
+
+  // This rank's position within its decode-context-parallel group (KV cache sharding for decode;
+  // see ComputeDcpTokenOwnership in model_input.cpp). 1/0 when DCP is disabled, so DCP-specific
+  // branches downstream can gate on dcp_size_ > 1.
+  int dcp_size_ = 1;
+  int dcp_rank_ = 0;
+
  private:
   const BaseModelConfig* base_cfg_ = nullptr;
   RuntimeConfig runtime_config_;
@@ -581,8 +621,16 @@ class ModelInput {
 
   // Divide the forward requests into two categories: flash, page (with different lengths)
   void PrepareInputInfo(const std::vector<ForwardRequest>& forward_reqs);
+  // PCP: zigzag-split every flash request's query across cp ranks, filling flash_meta's slots /
+  // local_abs_positions. No-op when cp_size_ == 1.
+  void PrepareCpFlashSlots(FlashAttentionMeta& flash_meta);
   // Prepare information related to tokens of the current batch of requests
   void PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode = RunMode::kMain);
+  // DCP prefill write-batch compaction (dcp_prefill_owned_rows_ / dcp_prefill_local_without_prefix_offsets_);
+  // must run after PrepareInputIds, which this reads dp_prefill_q_offset_uint64_host back from.
+  // No-op (0 rows) when dcp_size_ <= 1. Requires every dp-group flash request's skip_token_num == 0
+  // (chunked-prefill / prefix-cache-hit under DCP is out of scope).
+  void PrepareDcpPrefillWriteBatch(const std::vector<ForwardRequest>& forward_reqs);
   // Prepare index mappings required for batch sharing
   void PrepareBatchShared(const std::vector<ForwardRequest>& forward_reqs);
 

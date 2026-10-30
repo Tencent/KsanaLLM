@@ -11,6 +11,7 @@
 #endif
 #include "configure/environment.h"
 #include "profiler/profile_event.h"
+#include "utils/logger.h"
 
 namespace ksana_llm {
 
@@ -34,6 +35,20 @@ void PrepareFlashMla(MLAAttentionMeta& mla_meta, DSAAttentionMeta& dsa_meta, MLA
     flash_mla_workspace_map.num_splits_ptr = mla_meta.num_splits.GetPtr<int>();
     llm_kernels::nvidia::InvokeGetMlaMetadata(input.input_length.GetPtr<int>(), flash_mla_workspace_map, batch_size,
                                               config.context->device->GetH2DStream().Get());
+
+    // DCP: a decode step runs one FlashMLA call at the expanded head count, which needs its own
+    // scheduler table (see MLASharedAttentionMeta::dcp_tile_scheduler_metadata). DCP's decode path is
+    // single-token, so the table generated for q_len == 1 applies. Content is filled the same way as
+    // the regular table above -- only the num_sm_parts it is sized for differs.
+    if (config.dcp_size > 1 && mla_shared.dcp_tile_scheduler_metadata.GetElementNumber() > 0) {
+      llm_kernels::nvidia::FlashMlaWorkspaceMap dcp_workspace_map;
+      dcp_workspace_map.num_sm_parts = mla_shared.dcp_tile_scheduler_metadata.shape[0];
+      dcp_workspace_map.tile_scheduler_metadata_ptr = mla_shared.dcp_tile_scheduler_metadata.GetPtr<int>();
+      dcp_workspace_map.num_splits_ptr = mla_meta.num_splits.GetPtr<int>();
+      llm_kernels::nvidia::InvokeGetMlaMetadata(input.input_length.GetPtr<int>(), dcp_workspace_map, batch_size,
+                                                config.context->device->GetH2DStream().Get());
+      mla_meta.dcp_tile_scheduler_metadata = mla_shared.dcp_tile_scheduler_metadata;
+    }
   } else {
     mla_meta.tile_scheduler_metadata.shape[2] = 0;  // mark meta as uninitialized; DSA kernel fills it
     if (input.q_seq_len > 0) {
@@ -48,8 +63,6 @@ void PrepareChunkKV(MLASharedAttentionMeta& mla_shared, const FlashAttentionMeta
                     const AttentionBuilderConfig& config) {
 // TODO(zhongzhicao): kunlun平台采用两步attention，可以按照prefix的长度调度
 #if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
-  const auto& reqs = flash_meta.dp_reqs;
-  const int batch_size = static_cast<int>(reqs.size());
   const int max_chunked_kv_tokens = mla_shared.max_chunked_kv_tokens;
 
   size_t num_chunks = 0;
@@ -64,10 +77,37 @@ void PrepareChunkKV(MLASharedAttentionMeta& mla_shared, const FlashAttentionMeta
   int* chunk_max_prefix_ptr = mla_shared.chunk_kv_max_prefix_host.GetPtr<int>();
 #endif
 
-  // Greedily pack consecutive requests into the same chunk while the summed
-  // sequence length fits within max_chunked_kv_tokens; start a new chunk
-  // when it would overflow.
-  for (int i = 0; i < batch_size;) {
+  // PCP: a CP request contributes two disjoint zigzag chunks (flash_meta.slots), each with its own
+  // causal extent (slot.causal_len), rather than one contiguous [0, seq_len) segment. The varlen
+  // attention kernel (MlaAttenVarlenAbsorb) reads chunk_kv_cu_extend_lens/chunk_kv_cu_seq_lens
+  // directly as its Q/KV cu_seqlens, so packing must happen at slot granularity here, or the two
+  // chunks would be merged into one causal segment and the low chunk would see tokens past its
+  // true absolute position.
+  //
+  // Unlike plain (non-CP) chunking, a slot's causal window is a *prefix* of the full gathered
+  // sequence, not a disjoint range -- the low and high chunk of one request both read from the same
+  // KV starting point, just to different depths. Packing more than one slot into a single varlen
+  // call would require each slot's causal prefix to occupy its own, separately-materialized copy in
+  // the packed KV buffer (the ranges overlap, so they cannot share one contiguous slice the way two
+  // different requests' disjoint KV ranges can). No such duplication step exists today, so under CP
+  // every chunk holds exactly one slot; ForwardT's chunk loop then reads a slot's KV as a single
+  // contiguous prefix straight out of the gathered buffer.
+  const bool cp_local_prefill = !flash_meta.slots.empty();
+  const int unit_count =
+      cp_local_prefill ? static_cast<int>(flash_meta.slots.size()) : static_cast<int>(flash_meta.dp_reqs.size());
+  auto unit_extend_len = [&](int i) {
+    return cp_local_prefill ? flash_meta.slots[i].local_tokens
+                            : static_cast<int>(flash_meta.dp_reqs[i]->GetInputIdsLength());
+  };
+  auto unit_seq_len = [&](int i) {
+    return cp_local_prefill ? flash_meta.slots[i].causal_len
+                            : static_cast<int>(flash_meta.dp_reqs[i]->forwarding_tokens->size());
+  };
+
+  // Greedily pack consecutive units (requests) into the same chunk while the summed sequence length
+  // fits within max_chunked_kv_tokens; start a new chunk when it would overflow. Under PCP, packing
+  // is disabled (see comment above) so every chunk holds exactly one slot.
+  for (int i = 0; i < unit_count;) {
 #ifdef ENABLE_KUNLUN
     const size_t chunk_idx = num_chunks;  // chunk being opened (batch_starts_ptr written next line)
     int cur_max_q = 0;
@@ -81,8 +121,8 @@ void PrepareChunkKV(MLASharedAttentionMeta& mla_shared, const FlashAttentionMeta
     mla_shared.chunk_kv_cu_seq_lens_list.push_back(0);
 
     do {
-      const int req_q_len = static_cast<int>(reqs[i]->GetInputIdsLength());             // new tokens
-      const int req_total_len = static_cast<int>(reqs[i]->forwarding_tokens->size());  // prefix + new
+      const int req_q_len = unit_extend_len(i);      // new tokens (slot-local under CP)
+      const int req_total_len = unit_seq_len(i);     // prefix + new (slot causal len under CP)
       cur_extend_len_sum += req_q_len;
       cur_seq_len_sum += req_total_len;
       mla_shared.chunk_kv_cu_extend_lens_list.push_back(cur_extend_len_sum);
@@ -92,15 +132,14 @@ void PrepareChunkKV(MLASharedAttentionMeta& mla_shared, const FlashAttentionMeta
       cur_max_prefix = std::max(cur_max_prefix, req_total_len - req_q_len);  // prefix_len = total - q
 #endif
       ++i;
-    } while (i < batch_size &&
-             cur_seq_len_sum + static_cast<int>(reqs[i]->forwarding_tokens->size()) <= max_chunked_kv_tokens);
+    } while (!cp_local_prefill && i < unit_count && cur_seq_len_sum + unit_seq_len(i) <= max_chunked_kv_tokens);
 #ifdef ENABLE_KUNLUN
     chunk_max_q_ptr[chunk_idx] = cur_max_q;
     chunk_max_prefix_ptr[chunk_idx] = cur_max_prefix;
 #endif
   }
   // Sentinel: lets consumers compute the last chunk's size from consecutive differences.
-  batch_starts_ptr[num_chunks++] = batch_size;
+  batch_starts_ptr[num_chunks++] = unit_count;
   mla_shared.chunk_kv_batch_starts_host.shape[0] = num_chunks;
 
   auto& stream = config.context->device->GetH2DStream();

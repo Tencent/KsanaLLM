@@ -8,12 +8,12 @@
 #include "models/communicator/tp_communicator.h"
 #include "modules/attention/multihead_attention.h"
 #include "modules/basic/add.h"
-#include "modules/ffn/two_layered_ffn.h"
 #include "modules/basic/add_norm.h"
-#include "modules/basic/layernorm.h"
-#include "modules/basic/fuse_pre_attention_add_norm.h"
-#include "modules/basic/fuse_post_attention_add_norm.h"
 #include "modules/basic/all_reduce_fused_norm_add.h"
+#include "modules/basic/fuse_post_attention_add_norm.h"
+#include "modules/basic/fuse_pre_attention_add_norm.h"
+#include "modules/basic/layernorm.h"
+#include "modules/ffn/two_layered_ffn.h"
 
 namespace ksana_llm {
 
@@ -37,6 +37,9 @@ class SimpleDecoderLayer {
   std::shared_ptr<MultiHeadAttention> mha_;
   std::shared_ptr<TwoLayeredFFN> mlps_;
   std::shared_ptr<TpCommunicator> tp_comm_;
+
+  int cp_size_{1};
+  int cp_rank_{0};
 
   std::shared_ptr<Add> adds_;
   std::shared_ptr<FusePreAttentionAddNorm> pre_attention_add_norm_;

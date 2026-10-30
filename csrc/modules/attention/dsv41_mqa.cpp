@@ -268,10 +268,12 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
     // On kv-source layers the indexer's wk consumes the compressor's published latent;
     // a pure index-source layer has no fresh latent, so wk is skipped.
     const Tensor* latent = compressor_v41_ ? &kv_compressed_output_tensor : nullptr;
+    Tensor dcp_raw, dcp_scores, dcp_positions;
     STATUS_CHECK_RETURN(sparse_mla_indexer_->Forward(dp_x, q_a_tensor,
                                                      /*workspace*/ hidden_buffer_tensors_1[0],
                                                      /*context_use_dsa=*/true, topk_indices_tensor, forwarding_context,
-                                                     latent));
+                                                     latent, dcp_raw, dcp_scores, dcp_positions,
+                                                     /*dcp_communicator=*/nullptr));
     static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta()).published_topk_ratio =
         static_cast<int>(compress_ratio_);
   }

@@ -513,7 +513,12 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
   }
 
   for (auto& future : futures) {
-    future.wait();
+    // future.wait() does not observe exceptions stored in the packaged_task's shared state;
+    // only .get() rethrows them. A failed KLLM_CHECK inside the submitted Schedule() call was
+    // being silently discarded here, letting a partially-updated scheduler state (e.g. some
+    // requests in running_reqs never reaching SetPlanningTask()) flow on to the launch phase,
+    // which then crashed far later and on an unrelated request with a misleading assertion.
+    future.get();
   }
 
   size_t total_running_size = 0;

@@ -76,6 +76,7 @@ Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, co
 void CustomAllReduceSumLayer::Clear() {
   if (reduce_op_ != nullptr) {
     delete static_cast<llm_kernels::nvidia::CustomAllreduce*>(reduce_op_);
+    void** ipc_backup = context_->device->ext->GetCustomAllReduceInputsBackup();
     for (uint32_t rank = 0; rank < world_size_; rank++) {
       if (static_cast<int>(rank) == rank_) {
         continue;
@@ -83,8 +84,11 @@ void CustomAllReduceSumLayer::Clear() {
       if (signals_[rank] != nullptr) {
         CUDA_CHECK(cudaIpcCloseMemHandle(signals_[rank]));
       }
-      if (input_handles_[rank] != nullptr) {
-        CUDA_CHECK(cudaIpcCloseMemHandle(input_handles_[rank]));
+      // Prefer the backup pointer: NVLS init may have replaced input_handles_[rank]
+      // with a UC VAS that is not a valid IPC handle for cudaIpcCloseMemHandle.
+      void* handle_to_close = (ipc_backup[rank] != nullptr) ? ipc_backup[rank] : input_handles_[rank];
+      if (handle_to_close != nullptr) {
+        CUDA_CHECK(cudaIpcCloseMemHandle(handle_to_close));
       }
     }
   }
@@ -102,18 +106,31 @@ Status CustomAllReduceSumLayer::ForwardT(const Tensor& input, Tensor& output) {
     void* inp = input.GetPtr<void>();
     void* result = output.GetPtr<void>();
     int data_size = input.GetElementNumber();
-    // Initialize the workspace on the first forward
+    // Initialize reduce_op and signal buffers only once.
     if (!is_init_) {
       CustomAllReduceInit(&reduce_op_, rank_data_, rank_data_sz_, rank_, world_size_, is_full_nvlink_, root_rank_);
-
-      // Should register new signal buffer every time later.
       CustomAllReduceRegisterSignalBuffer(reduce_op_, signals_);
-      CustomAllReduceRegisterBuffer(reduce_op_, input_handles_, *stream);
-
-      // Must sync, otherwise the CustomAllReduceRun maybe hanged.
-      cudaStreamSynchronize(*stream);
       is_init_ = true;
     }
+    // Restore peer IPC device pointers before registering.
+    // When NVLS multicast is supported, init_multicast_communication.cpp overwrites
+    // input_handles_[peer] with UC VAS before the first ForwardT.  The backup array
+    // in the device context was populated just before that overwrite, so it holds the
+    // original IPC device pointers.  When multicast is not supported the backup is all
+    // nullptr and input_handles_ was never touched, so we leave it as-is.
+    void** ipc_backup = context_->device->ext->GetCustomAllReduceInputsBackup();
+    for (uint32_t i = 0; i < world_size_; ++i) {
+      if (static_cast<int>(i) != rank_ && ipc_backup[i] != nullptr) {
+        input_handles_[i] = ipc_backup[i];
+      }
+    }
+    // Register the current input buffer on every forward: the input tensor address varies
+    // across requests (different seq_len, different buffer slots), so we must re-register
+    // each time to keep the buffers_ map in sync with the actual pointer passed to the kernel.
+    input_handles_[rank_] = inp;
+    CustomAllReduceRegisterBuffer(reduce_op_, input_handles_, *stream);
+    // RegisterBuffer issues a cudaMemcpyAsync on the same stream; the kernel launch below
+    // is also enqueued on the same stream, so ordering is guaranteed without an explicit sync.
     CustomAllReduceRun<T>(reduce_op_, inp, result, data_size, *stream);
     // To avoid getting stuck during CustomAllReduce.
     if (need_sync_) {

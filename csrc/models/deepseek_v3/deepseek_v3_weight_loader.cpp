@@ -137,7 +137,10 @@ std::unordered_set<std::string> DeepSeekV3WeightLoader::CreateW4A8KlxScales(
   size_t qk_rope_head_dim = deepseek_v3_config->mla_config.qk_rope_head_dim;
   size_t qk_nope_head_dim = deepseek_v3_config->mla_config.qk_nope_head_dim;
   size_t head_num = deepseek_v3_config->head_num;
-  size_t attn_tp_size = context_->global->GetAttentionTensorParallelSize();
+  // Attention weight shard width: tp/cp under CP, tp/dp otherwise (see
+  // GlobalContext::GetAttentionWeightShardSize) -- NOT the plain tp/dp GetAttentionTensorParallelSize(),
+  // which would leave o_proj/kv_b_proj/q_b_proj sharded wider than the CP topology's ATTN_TP groups.
+  size_t attn_tp_size = context_->global->GetAttentionWeightShardSize();
   size_t attn_dev_rank = dev_rank % attn_tp_size;
 
   for (size_t layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
@@ -899,7 +902,8 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
                                                /* up & gate*/ moe_inter_size_per_rank * 2, hidden_units};
   std::vector<size_t> down_experts_shape = {num_experts_per_rank, hidden_units, moe_inter_size_per_rank};
 
-  size_t attn_tp_size = context_->global->GetAttentionTensorParallelSize();
+  // See the analogous comment at this function's other attn_tp_size declaration above.
+  size_t attn_tp_size = context_->global->GetAttentionWeightShardSize();
   size_t attn_dev_rank = dev_rank % attn_tp_size;
   size_t kv_lora_rank = deepseek_v3_config->mla_config.kv_lora_rank;
   size_t qk_rope_head_dim = deepseek_v3_config->mla_config.qk_rope_head_dim;

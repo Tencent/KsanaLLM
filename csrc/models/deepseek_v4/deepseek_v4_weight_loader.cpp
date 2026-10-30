@@ -1066,7 +1066,17 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
     KLLM_THROW("W4A8_KLX requires a Kunlun build");
   }
 #endif  // ENABLE_KUNLUN
-  size_t attn_tp_size = context_->global->GetAttentionTensorParallelSize();
+  // GetAttentionWeightShardSize() (= tp/(dp*cp)) rather than GetAttentionTensorParallelSize() (= tp/dp):
+  // under PCP the CP group already consumes the token dimension, so attention weights must NOT also be
+  // head-sharded on the same ranks -- the CP group has no spare rank to hold a matching head shard.
+  // Concretely, tp=2/cp=2 would otherwise load head 0-31 on rank0 and 32-63 on rank1 while the two ranks
+  // also hold disjoint token subsets, so O_PROJ's cross-head partial sum could never be completed (its
+  // attn_tp_comm sub-group degenerates to width 1 for that topology, making the AllReduce a no-op and
+  // dropping half the heads' contribution). Sharding on tp/(dp*cp) leaves every rank with the full head
+  // set (64 at tp=2/cp=2, i.e. no head sharding at all), which is exactly what MLA's PCP does -- see
+  // GlobalContext::GetAttentionWeightShardSize's doc comment. CP disabled: tp/(dp*cp) == tp/dp, so the
+  // non-CP path is bit-identical to before.
+  size_t attn_tp_size = context_->global->GetAttentionWeightShardSize();
 
   size_t num_experts = deepseek_v4_config_->moe_config.num_experts;
   bool use_vllm_moe = deepseek_v4_config_->moe_config.use_vllm_moe;
@@ -1399,7 +1409,7 @@ Status DeepSeekV4WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
           Tensor dev_tensor =
               weight_impl_->DequantFp8E4m3BlockWiseTensor(quant_weight, quant_weight_scale, dev_rank, base_config);
           size_t o_groups = static_cast<size_t>(deepseek_v4_config_->dsv4_attn_config.o_groups);
-          size_t attn_tp_size = context_->global->GetAttentionTensorParallelSize();
+          size_t attn_tp_size = context_->global->GetAttentionWeightShardSize();
           size_t o_local_groups = DivRoundUp(o_groups, attn_tp_size);
           size_t o_lora_rank = static_cast<size_t>(deepseek_v4_config_->dsv4_attn_config.o_lora_rank);
           KLLM_CHECK_WITH_INFO(o_local_groups * o_lora_rank == dev_tensor.shape[0],

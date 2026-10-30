@@ -279,14 +279,33 @@ Status InferenceEngine::Initialize() {
 
   KLLM_LOG_INFO << "InferenceEngine create block allocator group.";
   BlockAllocatorManagerConfig block_allocator_manager_config;
-  for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
-    BlockAllocatorGroupConfig dp_group_config;
-    dp_group_config.devices = env_->GetDataParaGroupDevices(dp_id);
-    dp_group_config.device_block_num = env_->GetTotalDeviceBlockNum();
-    dp_group_config.host_block_num = env_->GetTotalHostBlockNum();
-    dp_group_config.block_size = runtime_config.attn_backend_config.block_size;
 
-    block_allocator_manager_config[dp_id] = dp_group_config;
+  const size_t dcp_size = context_->global->GetDcpSize();
+  if (dcp_size > 1) {
+    // DCP groups: consecutive dcp_size ranks share block ID space.
+    // Group id = rank / dcp_size, devices = {group_base, ..., group_base + dcp_size - 1}
+    const size_t tp_size = context_->global->GetTensorParallelSize();
+    const size_t num_dcp_groups = tp_size / dcp_size;
+    for (size_t g = 0; g < num_dcp_groups; ++g) {
+      BlockAllocatorGroupConfig dcp_group_config;
+      for (size_t i = 0; i < dcp_size; ++i) {
+        dcp_group_config.devices.push_back(g * dcp_size + i);
+      }
+      dcp_group_config.device_block_num = env_->GetTotalDeviceBlockNum();
+      dcp_group_config.host_block_num = env_->GetTotalHostBlockNum();
+      dcp_group_config.block_size = runtime_config.attn_backend_config.block_size;
+      block_allocator_manager_config[g] = dcp_group_config;
+    }
+  } else {
+    for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
+      BlockAllocatorGroupConfig dp_group_config;
+      dp_group_config.devices = env_->GetDataParaGroupDevices(dp_id);
+      dp_group_config.device_block_num = env_->GetTotalDeviceBlockNum();
+      dp_group_config.host_block_num = env_->GetTotalHostBlockNum();
+      dp_group_config.block_size = runtime_config.attn_backend_config.block_size;
+
+      block_allocator_manager_config[dp_id] = dp_group_config;
+    }
   }
 
   BlockManagerConfig block_manager_config;
@@ -299,8 +318,8 @@ Status InferenceEngine::Initialize() {
   const size_t draft_block_size = block_manager_config.draft_device_allocator_config.block_size;
   BlockAllocatorManagerConfig draft_block_allocator_manager_config;
   if (draft_block_num > 0 && draft_block_size > 0) {
-    KLLM_LOG_INFO << "InferenceEngine create EAGLE3 Draft block allocator config, draft_block_num="
-                  << draft_block_num << ", draft_block_size=" << draft_block_size;
+    KLLM_LOG_INFO << "InferenceEngine create EAGLE3 Draft block allocator config, draft_block_num=" << draft_block_num
+                  << ", draft_block_size=" << draft_block_size;
     for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
       BlockAllocatorGroupConfig draft_dp_group_config;
       draft_dp_group_config.devices = env_->GetDataParaGroupDevices(dp_id);
@@ -382,9 +401,8 @@ Status InferenceEngine::Initialize() {
       if (mamba_block_allocator_manager) {
         mamba_block_allocator_group = mamba_block_allocator_manager->GetBlockAllocatorGroup(dp_id);
       }
-      cache_managers_.emplace_back(CacheManagerFactory::CreateCacheManager(cache_manager_config, block_allocator_group,
-                                                                           swa_block_allocator_group,
-                                                                           mamba_block_allocator_group));
+      cache_managers_.emplace_back(CacheManagerFactory::CreateCacheManager(
+          cache_manager_config, block_allocator_group, swa_block_allocator_group, mamba_block_allocator_group));
     }
   }
 

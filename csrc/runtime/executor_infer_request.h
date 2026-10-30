@@ -244,8 +244,8 @@ class ExecutorInferRequest {
   // Mirrors InferRequest::swa_kv_cache_blocks.
   std::vector<int> swa_kv_cache_blocks;
 
-  // Per-block FA global index: swa_kv_cache_block_idx_offsets[i] is the FA block
-  // global index corresponding to swa_kv_cache_blocks[i].
+  // Per-block virtual SWA index: swa_kv_cache_block_idx_offsets[i] is the DCP-scaled virtual SWA
+  // index corresponding to swa_kv_cache_blocks[i].
   // Mirrors InferRequest::swa_kv_cache_block_idx_offsets.
   std::vector<size_t> swa_kv_cache_block_idx_offsets;
 
@@ -339,8 +339,8 @@ class InferRequestPatch {
   // Always carries the complete block list (not incremental).
   std::vector<int> swa_kv_cache_blocks;
 
-  // Per-block FA global index: swa_kv_cache_block_idx_offsets[i] is the FA block
-  // global index corresponding to swa_kv_cache_blocks[i].
+  // Per-block virtual SWA index: swa_kv_cache_block_idx_offsets[i] is the DCP-scaled virtual SWA
+  // index corresponding to swa_kv_cache_blocks[i].
   // Mirrors InferRequest::swa_kv_cache_block_idx_offsets.
   std::vector<size_t> swa_kv_cache_block_idx_offsets;
 

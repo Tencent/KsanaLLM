@@ -5,12 +5,15 @@
 #include "models/communicator/tp_communicator.h"
 
 #include "device/device_utils.h"
+#ifdef ENABLE_CUDA
+#  include "device/nvidia/nccl_utils.h"
+#endif
 
 namespace ksana_llm {
 
 Status TpCommunicator::AllReduce(std::vector<Tensor>& reduce_buffer_tensors,
                                  std::vector<Tensor>& hidden_buffer_tensors_0, const bool is_multi_token_forward,
-                                 ForwardingContext& forwarding_context) {
+                                 ForwardingContext& forwarding_context, bool use_attn_tp_scope) {
   // NOTE(karlluo): multiple event in nccl will cause preformance regression
   // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
   PROFILE_EVENT_SCOPE(AllReduce, fmt::format("TpCommunicator_AllReduce_seq{}", reduce_buffer_tensors[0].shape[0]));
@@ -23,8 +26,18 @@ Status TpCommunicator::AllReduce(std::vector<Tensor>& reduce_buffer_tensors,
 
   // AllReduceSum
   if (forwarding_context.GetModelCommunicator()) {
+    // CP is CUDA-only today (see NCCLParam::attn_tp_comm); other backends never set cp_size_ > 1, so
+    // sub_comm stays nullptr (unchanged behavior) there -- NCCLSubComm itself is only forward-declared
+    // for them (model_communicator.h), which is enough since it's never dereferenced on those paths.
+    const NCCLSubComm* sub_comm = nullptr;
+#ifdef ENABLE_CUDA
+    const auto& model_input = forwarding_context.GetModelInput();
+    if (use_attn_tp_scope && model_input != nullptr && model_input->cp_size_ > 1) {
+      sub_comm = &forwarding_context.GetContext()->device->ext->GetNCCLParam().attn_tp_comm;
+    }
+#endif
     forwarding_context.GetModelCommunicator()->ReduceSum(reduce_buffer_tensors, hidden_buffer_tensors_0,
-                                                         is_multi_token_forward, /*use_custom*/ true);
+                                                         is_multi_token_forward, /*use_custom*/ true, sub_comm);
   }
   return Status();
 }

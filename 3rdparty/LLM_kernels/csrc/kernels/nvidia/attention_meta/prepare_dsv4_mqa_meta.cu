@@ -32,8 +32,9 @@ __device__ inline void RunC128Path(const int32_t* __restrict__ cu_extend_lens,
                                    const int32_t* __restrict__ cu_prefix_lens, const int32_t* __restrict__ block_table,
                                    const int block_token_num_bits, const int block_table_stride,
                                    int32_t* __restrict__ c128_block_indices, int32_t* __restrict__ c128_topk_lengths,
-                                   const int c128_block_indices_stride, const bool fill_topk_with_stride,
-                                   int32_t* row_template) {
+                                   int32_t* __restrict__ c128_global_positions, const int c128_block_indices_stride,
+                                   const bool fill_topk_with_stride, int32_t* row_template, const int dcp_size,
+                                   const bool noncausal) {
   static_assert(kC128Ratio == 128, "kC128Ratio must be 128");
 
   const int req_idx = blockIdx.x;
@@ -65,7 +66,12 @@ __device__ inline void RunC128Path(const int32_t* __restrict__ cu_extend_lens,
     int32_t v = -1;
     if (j < c128_seq_len) {
       const int j_token = ((j + 1) << kC128RatioBits) - 1;
-      const int j_block = req_block_table[j_token >> block_token_num_bits];
+      // DCP: consecutive dcp_size ranks share one block-id space, so one block-id spans
+      // block_token_num * dcp_size GLOBAL tokens (see CacheManagerInterface::GetRequestStepBlockNumber).
+      // Dividing by dcp_size before the shift localizes the position to this rank's own share, which
+      // is equivalent to dividing by the scaled width (floor(floor(x/d)/b) == floor(x/(d*b))). The
+      // within-block slot (c128_slots_per_block_bits) stays derived from the physical block_token_num.
+      const int j_block = req_block_table[(j_token / dcp_size) >> block_token_num_bits];
       v = (j_block << c128_slots_per_block_bits) | (j & c128_slots_per_block_mask);
     }
     row_template[j] = v;
@@ -79,11 +85,33 @@ __device__ inline void RunC128Path(const int32_t* __restrict__ cu_extend_lens,
   }
   const int i = prefix_len + local_idx;
   const int global_i = extend_begin + local_idx;
-  const int c128_len = (i + 1) >> kC128RatioBits;
+  // Causal: each extend row sees only compressed chunks up to its own position (grows with
+  // local_idx). Noncausal (DSpark): every extend row in this request sees the SAME, full window
+  // -- c128_seq_len (computed above from prefix_len+extend_len, the request's total length), not a
+  // per-row causal cutoff -- mirroring RunSwaNonCausalPath's identical "all extend tokens see
+  // identical window" contract for the SWA path. Previously this had no noncausal branch at all,
+  // so DSpark's c128 topk candidates were silently causally truncated: row 0 of an N-token DSpark
+  // verify batch only saw 1/N of its real window, row 1 saw 2/N, etc., instead of each seeing the
+  // same N/N -- producing wrong (and, under DCP, additionally cross-rank-merged and so especially
+  // visibly wrong) top-K candidate sets.
+  const int c128_len = noncausal ? c128_seq_len : ((i + 1) >> kC128RatioBits);
 
   int32_t* row = c128_block_indices + static_cast<size_t>(global_i) * c128_block_indices_stride;
   for (int j = threadIdx.x; j < c128_block_indices_stride; j += kThreadsX) {
     row[j] = (j < c128_len) ? row_template[j] : -1;
+  }
+
+  // DCP (dcp_size > 1): also emit the GLOBAL LOGICAL chunk id for each column -- just j itself,
+  // since chunk ownership (chunk_id % dcp_size) and physical-slot conversion are deferred to
+  // InvokeFilterDcpTopKToLocalSlots downstream (mirrors the C4 indexer's dcp_global_topk_positions
+  // convention; see deepseek_v4_compressor_builder.cpp's GetPhysicalChunkPos for the matching
+  // write-side chunk_id/local_chunk_idx convention). Caller passes nullptr outside DCP to skip
+  // this extra write entirely.
+  if (c128_global_positions != nullptr) {
+    int32_t* grow = c128_global_positions + static_cast<size_t>(global_i) * c128_block_indices_stride;
+    for (int j = threadIdx.x; j < c128_block_indices_stride; j += kThreadsX) {
+      grow[j] = (j < c128_len) ? j : -1;
+    }
   }
 }
 
@@ -165,15 +193,17 @@ __global__ void PrepareDsv4MqaMetaKernel(
     const int32_t* __restrict__ block_table, const int32_t* __restrict__ raw_out_loc,
     const int32_t* __restrict__ swa_prefix_tail_block_indices, const int block_token_num_bits,
     const int block_table_stride, int32_t* __restrict__ swa_block_indices, int32_t* __restrict__ c128_block_indices,
-    int32_t* __restrict__ c128_topk_lengths, const int swa_size, const int c128_block_indices_stride,
-    const bool fill_topk_with_stride, const bool noncausal) {
+    int32_t* __restrict__ c128_topk_lengths, int32_t* __restrict__ c128_global_positions, const int swa_size,
+    const int c128_block_indices_stride, const bool fill_topk_with_stride, const bool noncausal,
+    const int dcp_size) {
   extern __shared__ int32_t row_template[];
 
   // c128_block_indices == nullptr selects SWA-only mode: the grid is
   // launched with z == 1 and every block runs the SWA path.
   if (blockIdx.z == 0 && c128_block_indices != nullptr) {
     RunC128Path(cu_extend_lens, cu_prefix_lens, block_table, block_token_num_bits, block_table_stride,
-                c128_block_indices, c128_topk_lengths, c128_block_indices_stride, fill_topk_with_stride, row_template);
+                c128_block_indices, c128_topk_lengths, c128_global_positions, c128_block_indices_stride,
+                fill_topk_with_stride, row_template, dcp_size, noncausal);
   } else if (blockIdx.z == 1 || c128_block_indices == nullptr) {
     if (noncausal) {
       RunSwaNonCausalPath(cu_extend_lens, raw_out_loc, swa_prefix_tail_block_indices, swa_block_indices, swa_size);
@@ -201,8 +231,20 @@ void InvokePrepareDsv4MqaMeta(const int32_t* cu_extend_lens, const int32_t* cu_p
                               const int32_t* raw_out_loc, const int32_t* swa_prefix_tail_block_indices, int batch_size,
                               int block_token_num, int block_table_stride, int max_extend_len,
                               int32_t* swa_block_indices, int32_t* c128_block_indices, int32_t* c128_topk_lengths,
-                              int swa_size, int c128_block_indices_stride, bool fill_topk_with_stride, bool noncausal,
-                              cudaStream_t stream) {
+                              int32_t* c128_global_positions, int swa_size, int c128_block_indices_stride,
+                              bool fill_topk_with_stride, bool noncausal, cudaStream_t stream) {
+  InvokePrepareDsv4MqaMeta(cu_extend_lens, cu_prefix_lens, block_table, raw_out_loc, swa_prefix_tail_block_indices,
+                           batch_size, block_token_num, block_table_stride, max_extend_len, swa_block_indices,
+                           c128_block_indices, c128_topk_lengths, c128_global_positions, swa_size,
+                           c128_block_indices_stride, fill_topk_with_stride, noncausal, /*dcp_size=*/1, stream);
+}
+
+void InvokePrepareDsv4MqaMeta(const int32_t* cu_extend_lens, const int32_t* cu_prefix_lens, const int32_t* block_table,
+                              const int32_t* raw_out_loc, const int32_t* swa_prefix_tail_block_indices, int batch_size,
+                              int block_token_num, int block_table_stride, int max_extend_len,
+                              int32_t* swa_block_indices, int32_t* c128_block_indices, int32_t* c128_topk_lengths,
+                              int32_t* c128_global_positions, int swa_size, int c128_block_indices_stride,
+                              bool fill_topk_with_stride, bool noncausal, int dcp_size, cudaStream_t stream) {
   if (batch_size <= 0 || max_extend_len <= 0) {
     return;
   }
@@ -226,8 +268,8 @@ void InvokePrepareDsv4MqaMeta(const int32_t* cu_extend_lens, const int32_t* cu_p
   const size_t smem_bytes = run_c128 ? static_cast<size_t>(c128_block_indices_stride) * sizeof(int32_t) : 0;
   PrepareDsv4MqaMetaKernel<<<grid, block, smem_bytes, stream>>>(
       cu_extend_lens, cu_prefix_lens, block_table, raw_out_loc, swa_prefix_tail_block_indices, block_token_num_bits,
-      block_table_stride, swa_block_indices, c128_block_indices, c128_topk_lengths, swa_size, c128_block_indices_stride,
-      fill_topk_with_stride, noncausal);
+      block_table_stride, swa_block_indices, c128_block_indices, c128_topk_lengths, c128_global_positions, swa_size,
+      c128_block_indices_stride, fill_topk_with_stride, noncausal, dcp_size < 1 ? 1 : dcp_size);
 }
 
 }  // namespace nvidia

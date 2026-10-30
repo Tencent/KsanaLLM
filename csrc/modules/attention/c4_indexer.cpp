@@ -4,7 +4,14 @@
 
 #include "modules/attention/c4_indexer.h"
 
+#ifdef ENABLE_CUDA
+#  include <cuda_bf16.h>
+#endif
 #include <fmt/core.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 
 #include "layers/flash_sparse_mla_indexer_layer.h"
 #include "layers/paged_sparse_mla_indexer_layer.h"
@@ -15,6 +22,7 @@
 #include "models/base/attention_meta/c4_indexer_shared_attention_meta.h"
 #include "profiler/profile_event.h"
 #include "utils/logger.h"
+#include "utils/memory_utils.h"
 
 namespace ksana_llm {
 
@@ -84,6 +92,9 @@ C4Indexer::C4Indexer(int layer_idx, const LayerCreationContext& creation_context
 
   indexer_param.push_back(
       static_cast<int>(attn_config.layer_info.max_decode_tokens_per_req));  // max_decode_tokens_per_req
+  // dcp_size: wire the real value so PagedSparseMlaIndexerLayer correctly handles DCP.
+  dcp_size_ = static_cast<int>(attn_config.layer_info.dcp_size);
+  indexer_param.push_back(dcp_size_);
   paged_sparse_mla_indexer_layer_->Init(indexer_param, creation_context.runtime_config, creation_context.context,
                                         creation_context.rank);
   paged_sparse_mla_indexer_layer_->SetWorkspaceBuffer(
@@ -96,7 +107,9 @@ C4Indexer::C4Indexer(int layer_idx, const LayerCreationContext& creation_context
 
 Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& workspace,
                           std::vector<Tensor>& q_indexer_tensors, Tensor& topk_indices,
-                          ForwardingContext& forwarding_context) {
+                          ForwardingContext& forwarding_context, Tensor* dcp_raw_topk_indices,
+                          Tensor* dcp_local_topk_scores, Tensor* dcp_global_topk_positions,
+                          std::shared_ptr<DcpCommunicator> dcp_communicator) {
   const int rank = forwarding_context.GetCurrentRank();
   PROFILE_EVENT_SCOPE(c4_indexer_forward, "c4_indexer_forward", rank);
 
@@ -123,9 +136,17 @@ Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& works
   STATUS_CHECK_RETURN(wq_b_->Forward(qr, q_indexer_tensors));
 
   // Step 4: Process flash and paged attention separately for top-k token selection
-  // Workspace for FP8 quantization of Q.
-  const size_t quant_workspace_size = n_heads_ * head_dim_;
-  Tensor quant_workspace = workspace.GetView({total_tokens * quant_workspace_size}, workspace_offset);
+  // Workspace for FP8 quantization of Q: the fp8 payload followed immediately by its per-token
+  // fp32 dequant scales. Both regions are carved out of ONE view here because the indexer layers
+  // derive q_scale_ptr as `q_fp8_ptr + q_fp8_bytes` rather than receiving a separate pointer, so a
+  // view covering only the fp8 payload leaves the scale writes landing on whatever the workspace
+  // holds next.
+  const size_t quant_fp8_bytes = total_tokens * n_heads_ * head_dim_;
+  const size_t quant_scale_bytes = total_tokens * n_heads_ * sizeof(float);
+  const size_t workspace_elem_bytes = workspace.GetDTypeSize();
+  const size_t quant_workspace_elems =
+      (quant_fp8_bytes + workspace_elem_bytes - 1) / workspace_elem_bytes + quant_scale_bytes / workspace_elem_bytes;
+  Tensor quant_workspace = workspace.GetView({quant_workspace_elems}, workspace_offset);
   auto& attn_ctx = forwarding_context.GetAttentionForwardContext();
   const auto& model_input = forwarding_context.GetModelInput();
 
@@ -169,8 +190,23 @@ Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& works
         .total_prefix_tokens = static_cast<int>(attn_ctx.forward_shape.shape[11]),
     };
     Tensor context_output = topk_indices.GetView({dp_context_tokens, index_topk_});
+    Tensor flash_raw_topk;
+    Tensor flash_local_scores;
+    if (dcp_size_ > 1 && dcp_raw_topk_indices != nullptr) {
+      flash_raw_topk = dcp_raw_topk_indices->GetView({dp_context_tokens, dcp_raw_topk_indices->shape[1]}, 0);
+      flash_local_scores = dcp_local_topk_scores->GetView({dp_context_tokens, dcp_local_topk_scores->shape[1]}, 0);
+      flash_params.out_raw_topk_indices = &flash_raw_topk;
+      flash_params.out_local_topk_scores = &flash_local_scores;
+    }
     auto* flash_typed = static_cast<FlashSparseMlaIndexerLayer*>(flash_sparse_mla_indexer_layer_.get());
     STATUS_CHECK_RETURN(flash_typed->Forward(flash_params, &context_output));
+
+    if (dcp_size_ > 1 && dcp_global_topk_positions != nullptr) {
+      Tensor flash_global =
+          dcp_global_topk_positions->GetView({dp_context_tokens, dcp_global_topk_positions->shape[1]}, 0);
+      STATUS_CHECK_RETURN(dcp_communicator->MergeDcpTopK(flash_raw_topk, flash_local_scores, flash_global,
+                                                         dp_context_tokens, index_topk_));
+    }
   }
 
   if (dp_decode_tokens > 0) {
@@ -208,9 +244,26 @@ Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& works
               (page_dsa.paged_schedule_meta.shape.size() > 2 && page_dsa.paged_schedule_meta.shape[2] != 0),
       };
       Tensor current_output = topk_indices.GetView({current_tokens, index_topk_}, skip_tokens * index_topk_);
+      Tensor current_raw_topk;
+      Tensor current_local_scores;
+      if (dcp_size_ > 1 && dcp_raw_topk_indices != nullptr) {
+        current_raw_topk = dcp_raw_topk_indices->GetView({current_tokens, dcp_raw_topk_indices->shape[1]},
+                                                         skip_tokens * dcp_raw_topk_indices->shape[1]);
+        current_local_scores = dcp_local_topk_scores->GetView({current_tokens, dcp_local_topk_scores->shape[1]},
+                                                              skip_tokens * dcp_local_topk_scores->shape[1]);
+        paged_params.out_raw_topk_indices = &current_raw_topk;
+        paged_params.out_local_topk_scores = &current_local_scores;
+      }
       auto* paged_typed = static_cast<PagedSparseMlaIndexerLayer*>(paged_sparse_mla_indexer_layer_.get());
       STATUS_CHECK_RETURN(paged_typed->Forward(paged_params, &current_output));
       page_dsa.paged_schedule_meta.shape[2] = 1;
+
+      if (dcp_size_ > 1 && dcp_global_topk_positions != nullptr) {
+        Tensor current_global = dcp_global_topk_positions->GetView(
+            {current_tokens, dcp_global_topk_positions->shape[1]}, skip_tokens * dcp_global_topk_positions->shape[1]);
+        STATUS_CHECK_RETURN(dcp_communicator->MergeDcpTopK(current_raw_topk, current_local_scores, current_global,
+                                                           current_tokens, index_topk_));
+      }
 
       skip_tokens += current_tokens;
       skip_kv_tokens += current_kv_tokens;

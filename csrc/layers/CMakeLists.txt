@@ -167,6 +167,14 @@ if(WITH_CUDA)
   cpp_test(grouped_topk_layer_test
     SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/tests/grouped_topk_layer_test.cpp
     DEPS ${layers_test_common_DEPS})
+
+  cpp_test(dcp_attention_combine_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/dcp_attention_combine_test.cpp
+    DEPS ${layers_test_common_DEPS})
+
+  cpp_test(dcp_topk_merge_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/dcp_topk_merge_test.cpp
+    DEPS ${layers_test_common_DEPS})
 endif()
 
 # Kunlun XPU layer tests: after runtime/models/layers cycle break, static subset

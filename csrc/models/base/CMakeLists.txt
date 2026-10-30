@@ -40,6 +40,9 @@ if(WITH_STANDALONE_TEST)
   # cpp_test(model_base_utils_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/utils_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(common_model_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/common_model_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(forwarding_context_decode_only_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/forwarding_context_decode_only_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(cp_coordinator_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/cp_coordinator_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(layer_creation_context_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/layer_creation_context_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(paged_attention_meta_builder_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/attention_meta/paged_attention_meta_builder_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 
 endif()
 

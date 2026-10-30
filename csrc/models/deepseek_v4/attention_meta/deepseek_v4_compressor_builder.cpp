@@ -6,6 +6,7 @@
 
 #include <fmt/core.h>
 #include <algorithm>
+#include <atomic>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -48,12 +49,26 @@ static int MapGlobalBlockToSwa(const std::vector<int>& swa_block_ids, const std:
   return -1;
 }
 
-// Convert a logical token position to its physical cache position.
-static inline int GetPhysicalTokenPos(const std::vector<int32_t>& block_ids, int token_pos, int compress_ratio,
+// Convert a DCP-local compressed-chunk index to its physical cache position.
+// Chunk ownership under DCP mirrors the round-robin convention used elsewhere for token
+// ownership (see ComputeDcpLocalDenseLen, paged_attention_meta_builder.cpp:18): a global
+// compress-boundary token at position i belongs to chunk_id = i / compress_ratio, owned by
+// rank (chunk_id % dcp_size); local_chunk_idx = chunk_id / dcp_size is that rank's own 0-based
+// sequence number among the chunks it owns, and block_ids only ever covers this rank's local
+// share of physical blocks -- callers must pass local_chunk_idx, never the global chunk_id.
+static inline int GetPhysicalChunkPos(const std::vector<int32_t>& block_ids, int local_chunk_idx, int compress_ratio,
                                       int block_token_num) {
-  return token_pos < 0 ? -1
-                       : block_ids[token_pos / block_token_num] * (block_token_num / compress_ratio) +
-                             (token_pos / compress_ratio) % (block_token_num / compress_ratio);
+  if (local_chunk_idx < 0) {
+    return -1;
+  }
+  const int slots_per_block = block_token_num / compress_ratio;
+  const int block_idx = local_chunk_idx / slots_per_block;
+  KLLM_CHECK_WITH_INFO(
+      block_idx < static_cast<int>(block_ids.size()),
+      fmt::format("GetPhysicalChunkPos: local_chunk_idx={} needs block_ids[{}], but only {} blocks allocated "
+                  "-- DCP chunk ownership/capacity mismatch",
+                  local_chunk_idx, block_idx, block_ids.size()));
+  return block_ids[block_idx] * slots_per_block + local_chunk_idx % slots_per_block;
 }
 
 static inline int GetSubSlotId(int token_num, int compress_ratio, int c4_slot_num, int c128_slot_num) {
@@ -231,6 +246,13 @@ static void PrepareTailIndices(const std::vector<ForwardRequest>& reqs, uint32_t
     if (prefix_len > 0) {
       KLLM_CHECK_WITH_INFO(prefix_len % compressor_shared.block_token_num == 0,
                            "CompressorSharedAttentionMeta requires prefix_len to be a multiple of block_token_num");
+      // swa_kv_cache_block_idx_offsets stores the same per-block_token_num virtual SWA index the
+      // model side uses (deepseek_v4_mqa_builder.cpp's GetSwaBufferTokenPos: global_block_idx =
+      // token_pos / block_token_num, with NO extra dcp_size factor). dcp_size is already spent
+      // turning each real FA block position into dcp_size virtual slots at that same
+      // block_token_num granularity (prefix_cache_manager.cpp's AllocateRequestBlocks /
+      // AllocateRequestBlocksInternal: fa_real_pos * dcp_size + sub) -- multiplying it in again
+      // here would look up an index dcp_size times too small for the array's actual values.
       const int last_prefix_block_idx = (prefix_len - 1) / compressor_shared.block_token_num;
       const int tail_read_block_id =
           MapGlobalBlockToSwa(req.swa_kv_cache_blocks, req.swa_kv_cache_block_idx_offsets, last_prefix_block_idx);
@@ -429,11 +451,17 @@ static void PrepareIndices(CompressorAttentionMeta& compressor, CompressorShared
 }
 
 // 仅本 TU，按 token 位置写 c4/c128 out loc。
+// DCP (dcp_size>1): a compress-boundary token's chunk is owned by rank (chunk_id % dcp_size);
+// non-owned chunks write -1 so fused_norm_rope_store_kernel skips the physical store -- mirrors
+// PrepareStoreOutLoc's filter (dsa_attention_meta_builder.cpp:36-46) and MQA's PrepareOutLoc
+// (deepseek_v4_mqa_builder.cpp:105,115). block_ids only ever covers this rank's local block
+// share, so the owned chunk must be re-indexed to its local_chunk_idx before GetPhysicalChunkPos.
 static void PrepareOutLoc(CompressorAttentionMeta& compressor, CompressorSharedAttentionMeta& compressor_shared,
-                          std::shared_ptr<Context> context) {
+                          std::shared_ptr<Context> context, int dcp_size, int dcp_rank) {
   auto& context_ = context;
   auto& c4_out_loc_tensor = compressor_shared.c4_out_loc_tensor;
   auto& c128_out_loc_tensor = compressor_shared.c128_out_loc_tensor;
+  const bool do_dcp_filter = dcp_size > 1;
 
   for (const auto* req : compressor.dp_reqs) {
     const int extend_len = req->GetInputIdsLength();
@@ -442,14 +470,26 @@ static void PrepareOutLoc(CompressorAttentionMeta& compressor, CompressorSharedA
     const auto& block_ids = req->atb_kv_cache_base_blk_ids;
     for (int i = prefix_len; i < seq_len; ++i) {
       if ((i + 1) % kC4Ratio == 0) {
-        compressor.c4_out_loc_host.push_back(
-            GetPhysicalTokenPos(block_ids, i, kC4Ratio, compressor_shared.block_token_num));
+        const int chunk_id = i / kC4Ratio;
+        if (do_dcp_filter && chunk_id % dcp_size != dcp_rank) {
+          compressor.c4_out_loc_host.push_back(-1);
+        } else {
+          const int local_chunk_idx = do_dcp_filter ? chunk_id / dcp_size : chunk_id;
+          compressor.c4_out_loc_host.push_back(
+              GetPhysicalChunkPos(block_ids, local_chunk_idx, kC4Ratio, compressor_shared.block_token_num));
+        }
       } else {
         compressor.c4_out_loc_host.push_back(-1);
       }
       if ((i + 1) % kC128Ratio == 0) {
-        compressor.c128_out_loc_host.push_back(
-            GetPhysicalTokenPos(block_ids, i, kC128Ratio, compressor_shared.block_token_num));
+        const int chunk_id = i / kC128Ratio;
+        if (do_dcp_filter && chunk_id % dcp_size != dcp_rank) {
+          compressor.c128_out_loc_host.push_back(-1);
+        } else {
+          const int local_chunk_idx = do_dcp_filter ? chunk_id / dcp_size : chunk_id;
+          compressor.c128_out_loc_host.push_back(
+              GetPhysicalChunkPos(block_ids, local_chunk_idx, kC128Ratio, compressor_shared.block_token_num));
+        }
       } else {
         compressor.c128_out_loc_host.push_back(-1);
       }
@@ -462,7 +502,7 @@ static void PrepareOutLoc(CompressorAttentionMeta& compressor, CompressorSharedA
 void PrepareCompressor(const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id,
                        CompressorSharedAttentionMeta& compressor_shared, CompressorAttentionMeta& flash_compressor,
                        CompressorAttentionMeta* paged_compressor, std::shared_ptr<Context> context,
-                       bool is_speculative_draft) {
+                       bool is_speculative_draft, int dcp_size, int dcp_rank) {
   // Reset shared tensor offsets
   compressor_shared.c4_indices_tensor.shape = {0};
   compressor_shared.c128_indices_tensor.shape = {0};
@@ -592,7 +632,7 @@ void PrepareCompressor(const std::vector<ForwardRequest>& forward_reqs, uint32_t
 
   if (!flash_compressor.dp_reqs.empty()) {
     PrepareIndices(flash_compressor, compressor_shared, /*is_paged=*/false, slot_resource, context);
-    PrepareOutLoc(flash_compressor, compressor_shared, context);
+    PrepareOutLoc(flash_compressor, compressor_shared, context, dcp_size, dcp_rank);
     for (const auto* req : flash_compressor.dp_reqs) {
       flash_compressor.seq_lens_host.push_back(static_cast<int>(req->forwarding_tokens->size()));
       flash_compressor.extend_lens_host.push_back(static_cast<int>(req->GetInputIdsLength()));
@@ -604,7 +644,7 @@ void PrepareCompressor(const std::vector<ForwardRequest>& forward_reqs, uint32_t
 
   if (paged_compressor && !paged_compressor->dp_reqs.empty()) {
     PrepareIndices(*paged_compressor, compressor_shared, /*is_paged=*/true, slot_resource, context);
-    PrepareOutLoc(*paged_compressor, compressor_shared, context);
+    PrepareOutLoc(*paged_compressor, compressor_shared, context, dcp_size, dcp_rank);
     for (const auto* req : paged_compressor->dp_reqs) {
       paged_compressor->seq_lens_host.push_back(static_cast<int>(req->forwarding_tokens->size()));
     }

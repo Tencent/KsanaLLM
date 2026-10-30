@@ -97,7 +97,7 @@ TEST_F(QwenConfigParserTest, ParseModelConfigSpecialFields) {
   nlohmann::json config = CreateBaseConfig();
   config.erase("head_dim");
   auto qwen_config = ParseConfig(config);
-  EXPECT_EQ(qwen_config->size_per_head, 0);
+  EXPECT_EQ(qwen_config->size_per_head, 5120u / 64u);  // hidden_units / head_num = 80
 
   // Test tie_word_embeddings present
   config = CreateBaseConfig();

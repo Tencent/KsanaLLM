@@ -12,12 +12,40 @@ namespace ksana_llm {
 
 class GlobalContext {
  public:
+  // attn_cp_size/dcp_size default to 1 (CP disabled) so the ~50 existing call sites — most of
+  // them CP-unrelated tests — keep compiling and behaving exactly as before.
   GlobalContext(const size_t tensor_parallel_size, const size_t attn_data_parallel_size,
-                const size_t max_multi_batch_size, std::shared_ptr<Environment> env);
+                const size_t max_multi_batch_size, std::shared_ptr<Environment> env, const size_t attn_cp_size = 1,
+                const size_t dcp_size = 1);
 
   size_t GetTensorParallelSize() { return tensor_parallel_size_; }
+  // tp/dp: the head-sharding width of one TP group.
   size_t GetAttentionTensorParallelSize() { return tensor_parallel_size_ / attn_data_parallel_size_; }
   size_t GetAttentionDataParallelSize() { return attn_data_parallel_size_; }
+  size_t GetContextParallelSize() { return attn_cp_size_; }
+  size_t GetDcpSize() { return dcp_size_; }
+
+  // tp/cp: the width of one ATTN_TP group, which is what the CP group topology is built on.
+  // Distinct from GetAttentionTensorParallelSize() (= tp/dp); feeding the tp/dp value into the CP
+  // topology gives every rank its own colour and yields degenerate size-1 CP groups.
+  size_t GetAttentionTensorParallelSizeForCp() { return tensor_parallel_size_ / attn_cp_size_; }
+
+  // The actual head-sharding width attention weights (o_proj/kv_b_proj/q_b_proj and head_num_per_tp)
+  // must use: tp/dp when CP is disabled (matches the pre-CP behavior GetAttentionTensorParallelSize()
+  // already gives), tp/cp when CP is active. attn_data_parallel_size>1 and attn_cp_size>1 are
+  // mutually exclusive (enforced at config-parse time), so exactly one of the two divisors is ever
+  // > 1 and tp/(dp*cp) collapses to whichever one applies.
+  //
+  // DCP is intentionally NOT a divisor here: unlike PCP, DCP does not change head-sharding at all --
+  // every rank keeps loading/computing its normal tp/dp-sharded head_num_per_tp, exactly as if DCP
+  // were disabled (see vLLM vllm/v1/attention/ops/dcp.py / SGLang sglang/srt/layers/dcp/comm.py,
+  // whose "gather Query across the DCP group + ReduceScatter the merged output back to this rank's
+  // own heads" design keeps DCP orthogonal to TP/weight-loading). DCP's cross-rank KV-shard merge
+  // lives entirely inside PagedMlaAttentionLayer/DcpCommunicator instead: it temporarily expands the
+  // head dimension it feeds FlashMLA (Query AllGather within the dcp_comm group), and the
+  // ReduceScatter step naturally lands each rank back on its own, unmodified head_num_per_tp -- so
+  // O_PROJ's AllReduce and every weight-loading call site here also stay completely DCP-unaware.
+  size_t GetAttentionWeightShardSize() { return tensor_parallel_size_ / (attn_data_parallel_size_ * attn_cp_size_); }
 
   inline bool IsRunContextDecodeAndDecodeSerially() { return is_contextdecode_and_decode_run_serially_; }
 
@@ -81,6 +109,8 @@ class GlobalContext {
 
   const size_t tensor_parallel_size_{0};
   const size_t attn_data_parallel_size_{0};
+  const size_t attn_cp_size_{1};
+  const size_t dcp_size_{1};
   static constexpr int defalt_device_id_{0};
 
   // if true, only one thread execute context_decode/decode and context_decode decode run in sync

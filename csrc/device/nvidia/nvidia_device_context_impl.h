@@ -37,6 +37,9 @@ class NvidiaDeviceContextExtension {
 
   void** GetCustomAllReduceSignals() { return reduce_signals_.data(); }
   void** GetCustomAllReduceInputs() { return reduce_inputs_.data(); }
+  // Snapshot of reduce_inputs_ captured just before NVLS multicast init overwrites
+  // it with UC VAS. Elements are nullptr when multicast is not supported.
+  void** GetCustomAllReduceInputsBackup() { return reduce_inputs_backup_.data(); }
 
   std::vector<void*>& GetTrtAllReduceBuffers() { return trt_reduce_buffers_; }
   std::vector<void*>& GetTrtAllReduceFlags() { return trt_reduce_flags_; }
@@ -62,7 +65,9 @@ class NvidiaDeviceContextExtension {
   void Destroy();
 
   // init nccl handle
-  void InitNcclParam(ncclUniqueId nccl_uid);
+  // attn_tp_size/cp_size/dcp_size default to 1 so the existing call sites (tests in particular)
+  // keep building a node communicator only; CP sub-groups are derived when they are > 1.
+  void InitNcclParam(ncclUniqueId nccl_uid, int attn_tp_size = 1, int cp_size = 1, int dcp_size = 1);
 
  private:
   // init gpu memory pool
@@ -98,6 +103,10 @@ class NvidiaDeviceContextExtension {
 
   // Maintain the input tensor required by each gpu of custom all reduce.
   std::vector<void*> reduce_inputs_;
+
+  // IPC device pointer snapshot before NVLS multicast init overwrites reduce_inputs_.
+  // Populated in init_multicast_communication.cpp; nullptr elements when NVLS is off.
+  std::vector<void*> reduce_inputs_backup_;
 
   // Maintain shared device pointers for trt allreduce
   std::vector<void*> trt_reduce_buffers_;

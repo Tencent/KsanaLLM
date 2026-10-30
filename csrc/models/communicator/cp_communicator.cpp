@@ -1,0 +1,142 @@
+/* Copyright 2025 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "models/communicator/cp_communicator.h"
+
+#include "device/device_utils.h"
+#include "utils/logger.h"
+
+#ifdef ENABLE_CUDA
+#  include "device/nvidia/nccl_utils.h"
+#endif
+
+namespace ksana_llm {
+
+CpCommunicator::CpCommunicator(const RuntimeConfig& runtime_config, std::shared_ptr<Context> context)
+    : context_(context) {
+#ifdef ENABLE_CUDA
+  inter_data_type_ = runtime_config.inter_data_type;
+  EventCreateWithFlags(&comm_finish_event_, EVENT_DISABLE_TIMING);
+  nccl_all_gather_layer_ = std::make_shared<NcclAllGatherLayer>();
+  nccl_all_gather_layer_->Init({}, runtime_config, context_, context_->device->GetDeviceId());
+  gather_first_dim_layer_ = std::make_shared<GatherFirstDimLayer>();
+  gather_first_dim_layer_->Init({}, runtime_config, context_, context_->device->GetDeviceId());
+#endif
+}
+
+CpCommunicator::~CpCommunicator() {
+#ifdef ENABLE_CUDA
+  EventDestroy(comm_finish_event_);
+#endif
+}
+
+void CpCommunicator::Reserve(int cp_size, size_t max_tokens_per_rank, size_t max_feature_dim) {
+#ifdef ENABLE_CUDA
+  // Byte-capacity scratch, reused across steps and across the kv_lora/k_rope AllGatherKv calls: the
+  // buffer only needs to be big enough, its shape is re-derived from the caller's tensors on every
+  // call (see AllGatherKv), so a narrower actual step never requires a resize.
+  raw_gather_buffer_ = Tensor(MemoryLocation::LOCATION_DEVICE, inter_data_type_,
+                              {static_cast<size_t>(cp_size) * max_tokens_per_rank, max_feature_dim});
+  // Same byte-capacity reasoning as raw_gather_buffer_, sized for one rank's block instead of the
+  // whole group's: AllGatherImpl copies local into this when its row count is below the step's
+  // max_rank_tokens, since local itself is not guaranteed to have that many spare rows to read.
+  padded_local_buffer_ =
+      Tensor(MemoryLocation::LOCATION_DEVICE, inter_data_type_, {max_tokens_per_rank, max_feature_dim});
+  reserved_max_tokens_per_rank_ = max_tokens_per_rank;
+  reserved_ = true;
+#endif
+}
+
+Status CpCommunicator::AllGatherImpl(Tensor& local, Tensor& output, size_t max_rank_tokens) {
+#ifdef ENABLE_CUDA
+  // CP stays identity-sized (comm nullptr, world_size 1) while it is disabled, so the rank-local
+  // tensor already is the full one and no collective is needed.
+  const NCCLSubComm& cp_comm = context_->device->ext->GetNCCLParam().cp_comm;
+  if (cp_comm.comm == nullptr || cp_comm.world_size <= 1) {
+    output = local;
+    return Status();
+  }
+
+  // A batch mixing requests of different lengths makes local.shape[0] itself diverge across ranks
+  // (zigzag splits per-request, not per-batch); ncclAllGather requires every rank to contribute the
+  // same element count, so pad up to this step's max_rank_tokens (every rank computes the same value
+  // from the same batch, see FlashAttentionMeta::cp_max_rank_tokens) before the collective. The
+  // padding rows themselves are never read back: PartitionZigzag's cp_reverse_index only ever
+  // addresses each rank's first per_rank_logical_token[r] rows of its max_rank_tokens-sized block.
+  Tensor* gather_input = &local;
+  KLLM_CHECK_WITH_INFO(reserved_, "CpCommunicator::Reserve must be called before AllGatherKv/AllGatherHidden");
+  KLLM_CHECK_WITH_INFO(
+      max_rank_tokens <= reserved_max_tokens_per_rank_,
+      fmt::format("CpCommunicator::AllGatherImpl: this step's max_rank_tokens={} exceeds the capacity Reserve() "
+                  "allocated ({}) -- padded_local_buffer_/raw_gather_buffer_ are undersized for this workload",
+                  max_rank_tokens, reserved_max_tokens_per_rank_));
+  if (local.shape[0] < max_rank_tokens) {
+    padded_local_buffer_.shape = {max_rank_tokens, local.shape[1]};
+    padded_local_buffer_.dtype = local.dtype;
+    MemcpyAsync(padded_local_buffer_.GetPtr<void>(), local.GetPtr<void>(), local.GetTotalBytes(),
+                MEMCPY_DEVICE_TO_DEVICE, context_->device->GetPrimaryComputeStream());
+    gather_input = &padded_local_buffer_;
+  } else {
+    KLLM_CHECK_WITH_INFO(local.shape[0] == max_rank_tokens,
+                         "CpCommunicator::AllGatherImpl: local row count exceeds this step's max_rank_tokens");
+  }
+
+  STATUS_CHECK_RETURN(nccl_all_gather_layer_->Forward(gather_input, &output, nullptr, {}, &cp_comm));
+
+  // NOTE(karlluo): multiple event in nccl will cause preformance regression, so the comm stream is
+  // only synchronized when context/decode do not already run serially.
+  if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
+    EventRecord(comm_finish_event_, context_->device->GetCommStream());
+    StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);
+  }
+#else
+  output = local;
+#endif
+  return Status();
+}
+
+Status CpCommunicator::AllGatherKv(Tensor& local_kv, Tensor& full_kv, const Tensor& token_reverse_index,
+                                   size_t max_rank_tokens) {
+#ifdef ENABLE_CUDA
+  // Same identity path as AllGatherImpl: skip the reorder step too, since token_reverse_index is
+  // meaningless (and may be unset) while CP is disabled.
+  const NCCLSubComm& cp_comm = context_->device->ext->GetNCCLParam().cp_comm;
+  if (cp_comm.comm == nullptr || cp_comm.world_size <= 1) {
+    full_kv = local_kv;
+    return Status();
+  }
+
+  KLLM_CHECK_WITH_INFO(reserved_, "CpCommunicator::Reserve must be called before AllGatherKv");
+  // Shares raw_gather_buffer_'s storage; AllGatherImpl overwrites its shape to {world_size *
+  // max_rank_tokens, local_kv.shape[1]} once the collective's actual sizes are known.
+  Tensor gathered = raw_gather_buffer_;
+  STATUS_CHECK_RETURN(AllGatherImpl(local_kv, gathered, max_rank_tokens));
+  return gather_first_dim_layer_->Forward(&gathered, &token_reverse_index, &full_kv);
+#else
+  full_kv = local_kv;
+  return Status();
+#endif
+}
+
+Status CpCommunicator::AllGatherHidden(Tensor& local_hidden, Tensor& full_hidden, size_t max_rank_tokens) {
+  return AllGatherImpl(local_hidden, full_hidden, max_rank_tokens);
+}
+
+Status CpCommunicator::ScatterToLocal(Tensor& full, Tensor& local_out, const Tensor& local_abs_positions) {
+#ifdef ENABLE_CUDA
+  // Same identity path as AllGatherImpl/AllGatherKv: when CP is disabled, full already is the local
+  // (and only) rank's data.
+  const NCCLSubComm& cp_comm = context_->device->ext->GetNCCLParam().cp_comm;
+  if (cp_comm.comm == nullptr || cp_comm.world_size <= 1) {
+    local_out = full;
+    return Status();
+  }
+  return gather_first_dim_layer_->Forward(&full, &local_abs_positions, &local_out);
+#else
+  local_out = full;
+  return Status();
+#endif
+}
+
+}  // namespace ksana_llm

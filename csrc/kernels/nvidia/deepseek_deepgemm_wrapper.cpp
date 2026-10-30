@@ -6,6 +6,8 @@
 
 #include <c10/cuda/CUDAStream.h>
 
+#include <vector>
+
 #include "csrc/utils/nvidia/cuda_utils.h"
 #include "device/nvidia/cuda_utils.h"
 #include "utils/memory_utils.h"
@@ -32,9 +34,8 @@ static void MajorCheck(const torch::Tensor& t) {
 template <int N>
 static auto GetShape(const torch::Tensor& t) {
   KLLM_CHECK(t.dim() == N);
-  return [&t]<size_t... Is>(std::index_sequence<Is...>) {
-    return std::make_tuple(static_cast<int>(t.sizes()[Is])...);
-  }(std::make_index_sequence<N>());
+  return [&t]<size_t... Is>(std::index_sequence<Is...>) { return std::make_tuple(static_cast<int>(t.sizes()[Is])...); }
+  (std::make_index_sequence<N>());
 }
 
 DeepSeekDeepGEMMWrapper* DeepSeekDeepGEMMWrapper::GetInstance() {
@@ -362,6 +363,13 @@ void DeepSeekDeepGEMMWrapper::Fp8BlockGemm(void* a_q, void* a_s, void* b, void* 
 #if ENABLE_DEEPSEEK_DEEPGEMM
   auto original_stream = at::cuda::getCurrentCUDAStream();
   at::cuda::setCurrentCUDAStream(at::cuda::getStreamFromExternal(stream, original_stream.device_index()));
+
+  // Do nothing if the problem is empty: m=0 passes the m%4==0 guard below but
+  // cuTensorMapEncodeTiled rejects zero-size dimensions with CUDA_ERROR_INVALID_VALUE.
+  if (m == 0) {
+    at::cuda::setCurrentCUDAStream(original_stream);
+    return;
+  }
 
   KLLM_CHECK_WITH_INFO(m % 4 == 0, "M must be a multiple of 4 for TMA alignment");
 

@@ -38,7 +38,13 @@ void InitDeviceCommunicationCallable::SetContext(std::shared_ptr<Context> contex
 Status InitDeviceCommunicationCallable::Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
   const InitDeviceCommunicationRequest* real_req = reinterpret_cast<const InitDeviceCommunicationRequest*>(request);
 #ifdef ENABLE_CUDA
-  context_->device->ext->InitNcclParam(real_req->nccl_uid);
+  // CP/DCP sub-groups are derived from the node communicator; both default to 1 (disabled), so
+  // non-CP deployments build no extra communicator. The CP group topology takes attn_tp_size as
+  // tp/cp, which is why the CP-specific getter is used instead of the tp/dp one.
+  context_->device->ext->InitNcclParam(real_req->nccl_uid,
+                                       static_cast<int>(context_->global->GetAttentionTensorParallelSizeForCp()),
+                                       static_cast<int>(context_->global->GetContextParallelSize()),
+                                       static_cast<int>(context_->global->GetDcpSize()));
 #elif defined(ENABLE_KUNLUN)
   context_->device->ext->SetBKCLUniqueId(real_req->bkcl_uid);
   int tp_size = context_->global->GetTensorParallelSize();

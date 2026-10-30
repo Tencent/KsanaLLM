@@ -279,8 +279,10 @@ void CustomAllreduce::RegisterBuffer(void** ptrs, cudaStream_t& stream) {
   buffers_.clear();
 
   CheckRankDataCapacity();
-  RankData data;
+  RankData data{};
   for (uint32_t i = root_rank_; i < (root_rank_ + world_size_); ++i) {
+    if (ptrs[i] == nullptr)
+      throw std::runtime_error("Rank " + std::to_string(i) + " input pointer is null — IPC not ready");
     data.ptrs[i] = ptrs[i];
   }
   auto d_data = d_rank_data_base_++;
@@ -311,6 +313,7 @@ void CustomAllreduce::AllReduce(cudaStream_t stream, T* input, T* output, int si
   cudaStreamCaptureStatus status;
   CHECK_NVIDIA_CUDA_ERROR(cudaStreamIsCapturing(stream, &status));
   if (status == cudaStreamCaptureStatusActive) {
+    CheckRankDataCapacity(graph_unreg_buffers_.size() + 1);
     ptrs = d_rank_data_base_ + graph_unreg_buffers_.size();
     graph_unreg_buffers_.push_back(input);
   } else {

@@ -4,7 +4,13 @@
 
 #include "models/deepseek_v4/deepseek_v4_model.h"
 
+#ifdef ENABLE_CUDA
+#  include <cuda_bf16.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
+#include <vector>
 
 #include "device/device_utils.h"
 #include "layers/assemble_tokens_hidden_layer.h"
@@ -15,6 +21,7 @@
 #include "models/deepseek_v4/deepseek_v4_mtp_draft_model.h"
 #include "profiler/profile_event.h"
 #include "runtime/profile_metrics.h"
+#include "utils/memory_utils.h"
 #include "utils/utils.h"
 
 namespace ksana_llm {
@@ -23,8 +30,11 @@ DeepSeekV4DecoderLayer::DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, Layer
                                                ModelCreationConfig& model_creation_config, MhcBuffers& mhc_buffers,
                                                Dsv4AttnBuffer& dsv4_attn_buffer, TensorBuffer* moe_buffer,
                                                TensorBuffer* shared_expert_inter_buffer,
-                                               TensorBuffer* shared_expert_output_buffer)
+                                               TensorBuffer* shared_expert_output_buffer,
+                                               std::shared_ptr<CpCommunicator> cp_communicator,
+                                               std::shared_ptr<DcpCommunicator> dcp_communicator)
     : is_moe_(is_moe),
+      dsv4_attn_buffer_(dsv4_attn_buffer),
       enable_full_shared_expert_(creation_context.runtime_config.enable_full_shared_expert),
       layer_idx_(layer_idx),
       rank_(creation_context.rank),
@@ -32,6 +42,7 @@ DeepSeekV4DecoderLayer::DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, Layer
       enable_shared_expert_moe_dispatch_overlap_(
           creation_context.runtime_config.enable_shared_expert_moe_dispatch_overlap),
       enable_shared_expert_moe_overlap_(creation_context.runtime_config.enable_shared_expert_moe_overlap),
+      mhc_buffers_(mhc_buffers),
       moe_buffer_(moe_buffer) {
   MoeScaleNormMode moe_scale_norm_mode = MoeScaleNormMode::RE_NORM;
 
@@ -83,6 +94,35 @@ DeepSeekV4DecoderLayer::DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, Layer
     mlp_ = std::make_shared<TwoLayeredFFN>(layer_idx, creation_context, model_creation_config);
   }
 
+  // Dsv4Mqa (KV compressor + c4_indexer) is a third, independent attention mechanism from both dense
+  // MLA and DSA. DCP (write-sharding/DcpCommunicator/LSE output) has no wiring at all today -- without
+  // this check, setting dcp_size>1 on a DeepSeek-V4 model would silently run past this layer and
+  // produce wrong results instead of failing at startup (unlike DSA, which at least rejects it
+  // explicitly -- see MultiHeadLatentAttention's constructor). PCP (AllGatherKv/cp_communicator_) is
+  // wired below (mirroring DeepSeekV3DecoderLayer's constructor).
+  const int dsv4_cp_size = model_creation_config.attn_config.layer_info.cp_size;
+  const int dsv4_cp_rank = model_creation_config.attn_config.layer_info.cp_rank;
+  const int dsv4_dcp_size = model_creation_config.attn_config.layer_info.dcp_size;
+  const int dsv4_dcp_rank = model_creation_config.attn_config.layer_info.dcp_rank;
+  cp_size_ = dsv4_cp_size;
+  cp_rank_ = dsv4_cp_rank;
+  if (cp_size_ > 1) {
+    // Model-wide instance, constructed and Reserve()'d once in DeepSeekV4Model::CreateLayers --
+    // see DeepSeekV4Model::cp_communicator_'s doc comment for why this must not be a fresh
+    // per-layer allocation.
+    cp_communicator_ = cp_communicator;
+    KLLM_LOG_INFO << fmt::format("DeepSeekV4DecoderLayer[{}]: PCP enabled, cp_size={}, cp_rank={}", layer_idx, cp_size_,
+                                 cp_rank_);
+  }
+  dcp_size_ = dsv4_dcp_size;
+  dcp_rank_ = dsv4_dcp_rank;
+  if (dcp_size_ > 1) {
+    // Model-wide instance; see the cp_communicator_ assignment above for the rationale.
+    dcp_communicator_ = dcp_communicator;
+    KLLM_LOG_INFO << fmt::format("DeepSeekV4DecoderLayer[{}]: DCP enabled, dcp_size={}, dcp_rank={}", layer_idx,
+                                 dcp_size_, dcp_rank_);
+  }
+
   mqa_ = std::make_shared<Dsv4Mqa>(layer_idx, /*is_neox*/ false, creation_context, model_creation_config,
                                    dsv4_attn_buffer);
 
@@ -100,12 +140,132 @@ Status DeepSeekV4DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
   // ATTN mhc pre + fused RMSNorm
   pre_attention_mhc_->PreForwardWithNorm(residual_buffer, hidden_buffer_tensors_0);
 
+  // PCP: the trunk (embedding/MLP/MoE, and hidden_buffer_tensors_0 here) carries the full sequence
+  // on every rank -- only the attention module's own compute (through its post-attn AllReduce)
+  // should be reduced to this cp_rank's local zigzag chunk. Only the PREFILL row range
+  // [0, dp_context_tokens) is CP-sharded; decode rows never participate in CP and must coexist in
+  // the same mqa_->Forward call -- see DeepSeekV3DecoderLayer::Forward's identical comment, which
+  // this mirrors. Unlike that MLA case, DSv4's residual_buffer is never touched inside this block
+  // (mqa_->Forward only reads/writes hidden_buffer_tensors_0/reduce_buffer_tensors; the residual add
+  // happens afterward in PostForward, outside CP scope), so only hidden_buffer_tensors_0 needs the
+  // scatter/gather dance.
+  auto& model_input = forwarding_context.GetModelInput();
+  const bool cp_active_this_step = cp_size_ > 1 && model_input->dp_context_tokens > 0;
+
   // ATTN core
   {
     PROFILE_EVENT_SCOPE(attn, "attn", forwarding_context.GetCurrentRank());
     MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, attn_t);
-    mqa_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context);
-    tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
+    if (cp_active_this_step) {
+      auto& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+      CREATE_BUFFER_SCOPE(cp_hidden_stash, dsv4_attn_buffer_.cp_local_hidden_buffer);
+
+      const Tensor full_hidden_view = hidden_buffer_tensors_0[0];
+      const size_t hidden_units = full_hidden_view.shape[1];
+      cp_hidden_stash[0].shape = full_hidden_view.shape;
+      MemcpyAsync(cp_hidden_stash[0].GetPtr<void>(), full_hidden_view.GetPtr<void>(), full_hidden_view.GetTotalBytes(),
+                  MEMCPY_DEVICE_TO_DEVICE, stream);
+
+      const size_t full_dp_context_tokens = model_input->dp_context_tokens;
+      const size_t dp_decode_tokens_now = model_input->dp_decode_tokens;
+      const size_t local_dp_context_tokens = model_input->flash_meta->local_abs_positions.size();
+      const size_t combined_tokens = local_dp_context_tokens + dp_decode_tokens_now;
+
+      // Build the combined buffer: this rank's CP-local prefill-shard rows first, decode rows second
+      // (matching the row-layout convention Dsv4Mqa::Forward already assumes).
+      hidden_buffer_tensors_0[0].shape = {combined_tokens, hidden_units};
+
+      Tensor hidden_prefill_src = cp_hidden_stash[0].GetView({full_dp_context_tokens, hidden_units}, 0);
+      Tensor hidden_prefill_dst = hidden_buffer_tensors_0[0].GetView({local_dp_context_tokens, hidden_units}, 0);
+      STATUS_CHECK_RETURN(cp_communicator_->ScatterToLocal(hidden_prefill_src, hidden_prefill_dst,
+                                                           model_input->flash_meta->local_abs_positions_dev));
+
+      if (dp_decode_tokens_now > 0) {
+        // Decode rows need no CP transform -- relocate them straight from the stash into the slot
+        // right after the (now-shrunk) prefill-shard region.
+        Tensor hidden_decode_src =
+            cp_hidden_stash[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
+        Tensor hidden_decode_dst = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
+                                                                      local_dp_context_tokens * hidden_units);
+        MemcpyAsync(hidden_decode_dst.GetPtr<void>(), hidden_decode_src.GetPtr<void>(),
+                    hidden_decode_src.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, stream);
+      }
+
+      Status attn_status;
+      {
+        // RAII: guarantee dp_context_tokens is restored to full_dp_context_tokens on every exit from
+        // this scope -- normal fall-through, an early return later added between the two assignments,
+        // or an exception unwinding through mqa_->Forward/tp_comm_->AllReduce. The previous plain
+        // assignment-then-assignment pair relied on every path reaching the second assignment; skipping
+        // it left dp_context_tokens stuck at this rank's own (possibly zero) zigzag-local count for
+        // every later step, causing ranks to silently diverge on which NCCL collectives they still owed
+        // their CP-group peers.
+        struct DpContextTokensGuard {
+          std::shared_ptr<ModelInput>& model_input;
+          size_t full_value;
+          ~DpContextTokensGuard() { model_input->dp_context_tokens = full_value; }
+        } dp_context_tokens_guard{model_input, full_dp_context_tokens};
+
+        model_input->dp_context_tokens = local_dp_context_tokens;
+        attn_status = mqa_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context,
+                                    cp_communicator_, dcp_communicator_,
+                                    /*cp_collective_active=*/cp_active_this_step);
+        if (attn_status.OK()) {
+          // DSv4's O_PROJ (wo_b_proj_) is sharded on the plain attn_tensor_parallel_size, same as MLA's
+          // o_proj -- this AllReduce must therefore also be scoped to the CP ATTN_TP sub-group here; see
+          // TpCommunicator::AllReduce's use_attn_tp_scope doc comment.
+          attn_status = tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward,
+                                            forwarding_context, /*use_attn_tp_scope=*/true);
+        }
+      }
+      STATUS_CHECK_RETURN(attn_status);
+
+      // hidden_buffer_tensors_0[0] (still the combined-size buffer) now holds: rows
+      // [0, local_dp_context_tokens) = this rank's post-attn prefill-shard output (needs AllGatherKv
+      // back to full_dp_context_tokens rows); rows [local_dp_context_tokens, combined_tokens) =
+      // decode's already-correct post-attn output (needs relocating to its final offset,
+      // full_dp_context_tokens). Park the decode rows in cp_full_attn_output_buffer's spare capacity
+      // before the gather rewrites [0, full_dp_context_tokens), then restore them afterward -- see
+      // DeepSeekV3DecoderLayer::Forward's identical gather_and_relocate lambda.
+      CREATE_BUFFER_SCOPE(cp_full_tensors, dsv4_attn_buffer_.cp_full_attn_output_buffer);
+      if (dp_decode_tokens_now > 0) {
+        Tensor decode_park =
+            cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
+        Tensor decode_src = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
+                                                               local_dp_context_tokens * hidden_units);
+        MemcpyAsync(decode_park.GetPtr<void>(), decode_src.GetPtr<void>(), decode_src.GetTotalBytes(),
+                    MEMCPY_DEVICE_TO_DEVICE, stream);
+      }
+      // Must be a row-restricted view: AllGatherImpl requires local.shape[0] to match this step's
+      // max_rank_tokens padding contract -- passing the whole (decode-extended) combined buffer
+      // would feed decode rows into the NCCL all-gather and corrupt every rank's reconstruction.
+      Tensor combined_prefill_local = hidden_buffer_tensors_0[0].GetView({local_dp_context_tokens, hidden_units}, 0);
+      STATUS_CHECK_RETURN(cp_communicator_->AllGatherKv(combined_prefill_local, cp_full_tensors[0],
+                                                        model_input->flash_meta->token_reverse_index,
+                                                        model_input->flash_meta->cp_max_rank_tokens));
+      hidden_buffer_tensors_0[0].shape = full_hidden_view.shape;
+      MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>(), cp_full_tensors[0].GetPtr<void>(),
+                  full_dp_context_tokens * hidden_units * hidden_buffer_tensors_0[0].GetDTypeSize(),
+                  MEMCPY_DEVICE_TO_DEVICE, stream);
+      if (dp_decode_tokens_now > 0) {
+        Tensor decode_park =
+            cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
+        Tensor decode_final_dst = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
+                                                                     full_dp_context_tokens * hidden_units);
+        MemcpyAsync(decode_final_dst.GetPtr<void>(), decode_park.GetPtr<void>(), decode_park.GetTotalBytes(),
+                    MEMCPY_DEVICE_TO_DEVICE, stream);
+      }
+    } else {
+      mqa_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context, cp_communicator_,
+                    dcp_communicator_, /*cp_collective_active=*/cp_active_this_step);
+      // Scope the O_PROJ reduce by the model-wide cp_size_, not by whether THIS step has prefill rows:
+      // with CP enabled the attention weights are sharded on tp/(dp*cp) (so each rank holds the full
+      // head set and its own token subset), and the correct reduce width is therefore the CP ATTN_TP
+      // sub-group for decode-only steps too -- the node-wide TP group would instead sum different
+      // tokens' already-complete outputs. Mirrors deepseek_v3_model.cpp's comment on the same point.
+      tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
+                          /*use_attn_tp_scope=*/cp_size_ > 1);
+    }
     MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
   }
 
@@ -569,13 +729,86 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
   STATUS_CHECK_RETURN(Dsv4Mqa::CreateBuffers(CommonModel::GetBufferManager(), model_creation_config.attn_config,
                                              creation_context.runtime_config, dsv4_attn_buffer_));
 
+  // Model-wide PCP/DCP communicators, constructed and Reserve()'d exactly once here (NOT inside
+  // DeepSeekV4DecoderLayer's constructor, which runs once per layer) -- see cp_communicator_'s
+  // doc comment in the header for why a per-layer instance OOMs at realistic
+  // max_chunked_kv_tokens/cp_size combinations. cp_size/cp_rank/dcp_size/dcp_rank are global
+  // parallelism topology, identical for every layer, so reading them once from
+  // model_creation_config.attn_config.layer_info here (before any layer construction mutates
+  // attn_config.idx) is equivalent to what every layer would have read individually.
+  {
+    const int model_cp_size = model_creation_config.attn_config.layer_info.cp_size;
+    if (model_cp_size > 1) {
+      cp_communicator_ = std::make_shared<CpCommunicator>(creation_context.runtime_config, creation_context.context);
+      const auto& dsv4_attn_config = *model_creation_config.attn_config.layer_info.base_cfg->dsv4_attn;
+      const size_t hidden_units = model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
+      const size_t head_dim = model_creation_config.attn_config.layer_info.base_cfg->size_per_head;
+      // max_feature_dim must cover every width this cp_communicator_ gathers: dp_x (hidden_units),
+      // q_a (q_lora_rank), kv_a (head_dim) inside Dsv4Mqa::Forward, and the post-attn hidden
+      // output (hidden_units) inside DeepSeekV4DecoderLayer::Forward -- see both classes' CP
+      // branches.
+      //
+      // max_tokens_per_rank: every AllGatherKv/AllGatherHidden/ScatterToLocal call this
+      // communicator ever makes is padded to FlashAttentionMeta::cp_max_rank_tokens (see
+      // AllGatherImpl's own doc comment and model_input.cpp's PartitionZigzag call) -- a per-step
+      // quantity bounded by the scheduler's max_step_token_num/model_cp_size, NOT by
+      // max_chunked_kv_tokens. The latter is a KV-cache-chunking-specific quantity that
+      // schedule_config_parser.cpp unconditionally raises to at least max_token_len (so a single
+      // long prompt still fits in one KV chunk) -- using it here instead sizes this buffer by the
+      // model's longest SUPPORTED sequence rather than by the scheduler's actual per-step token
+      // budget, which previously made raw_gather_buffer_/padded_local_buffer_ scale with
+      // max_token_len (e.g. 524288 in a typical chunked-prefill online config) instead of
+      // max_step_token_num (e.g. 1024 in that same config) -- a ~512x difference that was large
+      // enough on its own to OOM at model-construction time even with Dsv4AttnBuffer sized
+      // correctly. Mirrors Dsv4Mqa::CreateBuffers' own per_rank_max_tokens formula (same
+      // DivRoundUp + 2*max_batch_size zigzag-rounding-slack reasoning; see that function's
+      // comment) so the two independently-allocated CP scratch pools agree on what "one rank's
+      // worst-case token count" means.
+      const size_t cp_max_step_token_num = creation_context.runtime_config.max_step_token_num;
+      const size_t cp_max_batch_size = static_cast<size_t>(creation_context.runtime_config.max_batch_size);
+      const size_t cp_per_rank_max_tokens =
+          DivRoundUp<size_t>(cp_max_step_token_num, static_cast<size_t>(model_cp_size)) + 2 * cp_max_batch_size;
+      const size_t cp_max_feature_dim =
+          std::max({static_cast<size_t>(dsv4_attn_config.q_lora_rank), head_dim, hidden_units});
+      cp_communicator_->Reserve(model_cp_size, cp_per_rank_max_tokens, cp_max_feature_dim);
+    }
+    const int model_dcp_size = model_creation_config.attn_config.layer_info.dcp_size;
+    if (model_dcp_size > 1) {
+      dcp_communicator_ =
+          std::make_shared<DcpCommunicator>(creation_context.runtime_config, creation_context.context);
+      const size_t atp_size = creation_context.runtime_config.parallel_basic_config.attn_tensor_parallel_size;
+      const size_t head_num = static_cast<size_t>(model_creation_config.attn_config.layer_info.base_cfg->head_num);
+      const size_t head_dim = model_creation_config.attn_config.layer_info.base_cfg->size_per_head;
+      const size_t n_local_heads = (atp_size > 0) ? (head_num / atp_size) : head_num;
+      // DcpCommunicator::Reserve's scratch backs two distinct call sites with very different row
+      // counts: the decode-step collectives (GatherQueryForDcp/CombineDcpAttention, called from
+      // PagedDsv4AttentionLayer, bounded by max_batch_size -- one decode token per request) stay
+      // at max_batch_size (max_tokens below); C4Indexer's flash/prefill MergeDcpTopK call (see
+      // c4_indexer.cpp's flash branch) can see up to the whole step's token budget in one call,
+      // so it gets its own, separate max_topk_tokens bound -- passed through Reserve's dedicated
+      // parameter so only the two topK AllGather buffers grow, not the much wider per-head
+      // attention-combine scratch (which flash doesn't use yet and would otherwise balloon for no
+      // benefit).
+      const size_t max_tokens = creation_context.runtime_config.max_batch_size;
+      const size_t max_topk_tokens = std::max(max_tokens, creation_context.runtime_config.max_step_token_num);
+      // DSA/C4 indexer: the decode path additionally AllGathers every rank's local top-K
+      // candidates before merging them (DcpCommunicator::MergeDcpTopK), so the communicator needs
+      // scratch sized for the indexer's top-K width. Mirrors DeepSeekV3DecoderLayer's identical
+      // Reserve argument.
+      const auto* dsa_cfg = model_creation_config.attn_config.layer_info.dsa;
+      const size_t dsa_index_topk = (dsa_cfg != nullptr && dsa_cfg->index_kpool <= 1) ? dsa_cfg->index_topk : 0;
+      dcp_communicator_->Reserve(model_dcp_size, max_tokens, n_local_heads * static_cast<size_t>(model_dcp_size),
+                                head_dim, head_dim, dsa_index_topk, max_topk_tokens);
+    }
+  }
+
   initial_mhc_ = std::make_unique<Mhc>("", creation_context, mhc_buffers_);
 
   for (int layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= pipeline_config_.upper_layer_idx; ++layer_idx) {
     const bool is_moe = layer_idx >= first_k_dense_replace_;
     layers_[layer_idx] = std::make_shared<DeepSeekV4DecoderLayer>(
         layer_idx, is_moe, creation_context, model_creation_config, mhc_buffers_, dsv4_attn_buffer_, moe_buffer_,
-        shared_expert_inter_buffer_, shared_expert_output_buffer_);
+        shared_expert_inter_buffer_, shared_expert_output_buffer_, cp_communicator_, dcp_communicator_);
   }
 
   if (context_->global->IsSamplingNode()) {
@@ -600,7 +833,7 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
       const bool is_moe = layer_idx >= first_k_dense_replace_;
       layers_[layer_idx] = std::make_shared<DeepSeekV4DecoderLayer>(
           layer_idx, is_moe, creation_context, model_creation_config, mhc_buffers_, dsv4_attn_buffer_, moe_buffer_,
-          shared_expert_inter_buffer_, shared_expert_output_buffer_);
+          shared_expert_inter_buffer_, shared_expert_output_buffer_, cp_communicator_, dcp_communicator_);
       // DSpark and MTP are mutually exclusive; create only one spec layer set.
       if (enable_dspark) {
         dspark_layers_[layer_idx] = std::make_shared<DeepSeekV4DSparkLayer>(

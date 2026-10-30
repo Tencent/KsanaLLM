@@ -17,7 +17,9 @@
 #include "device/device_types.h"
 #include "models/base/attention_meta/flash_attention_meta_builder.h"
 #include "models/base/attention_meta/paged_attention_meta_builder.h"
+#include "models/base/cp_coordinator.h"
 #include "models/base/gather_index_builder_interface.h"
+#include "models/base/layer_creation_context.h"
 #include "profiler/profile_event.h"
 #include "runtime/fast_path_controller.h"
 #include "utils/singleton.h"
@@ -154,12 +156,32 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
 #endif
   }
 
-  attn_dp_group_id_ = rank_ / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
-  attn_dp_rank_id_ = rank_ % runtime_config.parallel_basic_config.attn_tensor_parallel_size;
-  attn_dp_group_size_ = runtime_config_.parallel_basic_config.attn_data_parallel_size;
+  const size_t dcp_size = runtime_config.parallel_basic_config.dcp_size;
+  if (dcp_size > 1) {
+    // DCP: group by dcp_color = rank / dcp_size, rank within group = rank % dcp_size.
+    attn_dp_group_id_ = rank_ / dcp_size;
+    attn_dp_rank_id_ = rank_ % dcp_size;
+    // DCP mode: #groups = tp_size / dcp_size, not from YAML attn_data_para_size.
+    attn_dp_group_size_ = runtime_config.parallel_basic_config.tensor_parallel_size / dcp_size;
+  } else {
+    attn_dp_group_id_ = rank_ / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
+    attn_dp_rank_id_ = rank_ % runtime_config.parallel_basic_config.attn_tensor_parallel_size;
+    attn_dp_group_size_ = runtime_config_.parallel_basic_config.attn_data_parallel_size;
+  }
   attn_dp_group_offsets_.assign(attn_dp_group_size_, 0);
   KLLM_LOG_INFO << "rank:" << rank_ << ", attn_dp_group_id_: " << attn_dp_group_id_
                 << ", attn_dp_rank_id_: " << attn_dp_rank_id_ << ", attn_dp_group_size_: " << attn_dp_group_size_;
+
+  // CP ranks are grouped on tp/cp, so the placement has to come from the CP-specific attn_tp_size.
+  const LayerCpPlacement cp_placement =
+      ComputeLayerCpPlacement(context_->device->GetDeviceId(), context_->global->GetAttentionTensorParallelSizeForCp(),
+                              context_->global->GetContextParallelSize(), context_->global->GetDcpSize());
+  cp_size_ = cp_placement.cp_size;
+  cp_rank_ = cp_placement.cp_rank;
+  dcp_size_ = cp_placement.dcp_size;
+  dcp_rank_ = cp_placement.dcp_rank;
+  KLLM_LOG_INFO << "rank:" << rank_ << ", cp_size_: " << cp_size_ << ", cp_rank_: " << cp_rank_
+                << ", dcp_size_: " << dcp_size_ << ", dcp_rank_: " << dcp_rank_;
 
   const size_t max_seq_len = runtime_config.max_seq_len;  // max seq len for one request
   const size_t block_token_num = runtime_config.attn_backend_config.block_token_num;
@@ -253,10 +275,18 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   dp_input_offset_uint64_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {max_batch_size + 1});
   dp_prefill_q_offset_uint64_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {max_batch_size + 1});
 
-  attention_meta_creator_ = std::make_unique<AttentionMetaCreator>(
-      AttentionMetaCreator::Config{*base_cfg_, runtime_config_, layer_num_on_node_, max_table_block_num, max_token_num,
-                                   GetDecodeTokenNumThreshold(), enable_blocked_multi_token_forwarding_kv_, rank_,
-                                   pipeline_config.lower_layer_idx, block_cache_layout_, context_});
+  // DCP prefill write-batch compaction (see PrepareDcpPrefillWriteBatch). Allocated unconditionally
+  // (cheap) and left at 0 rows when dcp_size_ <= 1. dcp_prefill_prefix_offsets_ is rebuilt each
+  // step by PrepareDcpPrefillWriteBatch via H2D copy from dcp_prefill_prefix_offsets_host_.
+  dcp_prefill_owned_rows_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  dcp_prefill_local_without_prefix_offsets_ =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1});
+  dcp_prefill_prefix_offsets_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1});
+
+  attention_meta_creator_ = std::make_unique<AttentionMetaCreator>(AttentionMetaCreator::Config{
+      *base_cfg_, runtime_config_, layer_num_on_node_, max_table_block_num, max_token_num, GetDecodeTokenNumThreshold(),
+      enable_blocked_multi_token_forwarding_kv_, rank_, pipeline_config.lower_layer_idx, block_cache_layout_, context_,
+      /*is_speculative_draft=*/false, dcp_size_, dcp_rank_});
   flash_meta = attention_meta_creator_->CreateFlashAttentionMeta();
   shared_attention_meta = attention_meta_creator_->CreateSharedAttentionMeta();
 
@@ -284,18 +314,22 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   }
 #endif
 
-  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig{
-      *base_cfg_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
-      layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
-      context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
+  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig {
+    *base_cfg_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
+        layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
+        context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
 #if defined(ENABLE_KUNLUN)
-      ,
-      xpu_graph_mode_, &graph_rotary_pos_buf
+        ,
+        xpu_graph_mode_, &graph_rotary_pos_buf
 #endif  // ENABLE_KUNLUN
   });
   builder_config_->layer_num_per_block = layer_num_per_block;
   builder_config_->draft_block_size = draft_block_size_;
   builder_config_->draft_kv_cache_layer_offsets = draft_kv_cache_layer_offsets_;
+  builder_config_->cp_size = cp_size_;
+  builder_config_->cp_rank = cp_rank_;
+  builder_config_->dcp_size = dcp_size_;
+  builder_config_->dcp_rank = dcp_rank_;
   flash_builder_ = attention_meta_creator_->CreateFlashBuilder(*builder_config_);
   paged_builder_ = attention_meta_creator_->CreatePagedBuilder(*builder_config_);
 
@@ -395,13 +429,13 @@ void ModelInput::ReplaceAttentionMetaCreator(std::unique_ptr<AttentionMetaCreato
   flash_meta = attention_meta_creator_->CreateFlashAttentionMeta();
   shared_attention_meta = attention_meta_creator_->CreateSharedAttentionMeta();
 
-  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig{
-      *base_cfg_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
-      layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
-      context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
+  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig {
+    *base_cfg_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
+        layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
+        context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
 #if defined(ENABLE_KUNLUN)
-      ,
-      xpu_graph_mode_, &graph_rotary_pos_buf
+        ,
+        xpu_graph_mode_, &graph_rotary_pos_buf
 #endif  // ENABLE_KUNLUN
   });
   // A replacement creator must receive the same split-pool geometry as the
@@ -410,6 +444,10 @@ void ModelInput::ReplaceAttentionMetaCreator(std::unique_ptr<AttentionMetaCreato
       static_cast<int>(block_cache_layout_->GetBlockCacheLayout("kv-cache")->GetLayerNumPerBlock());
   builder_config_->draft_block_size = draft_block_size_;
   builder_config_->draft_kv_cache_layer_offsets = draft_kv_cache_layer_offsets_;
+  builder_config_->cp_size = cp_size_;
+  builder_config_->cp_rank = cp_rank_;
+  builder_config_->dcp_size = dcp_size_;
+  builder_config_->dcp_rank = dcp_rank_;
   flash_builder_ = attention_meta_creator_->CreateFlashBuilder(*builder_config_);
   paged_builder_ = attention_meta_creator_->CreatePagedBuilder(*builder_config_);
 }
@@ -457,7 +495,13 @@ void ModelInput::PrepareInputInfo(const std::vector<ForwardRequest>& forward_req
   shared_attention_meta.kv_cache_offset.shape = {0};
   shared_attention_meta.rotary_embedding_pos.shape = {0};
   shared_attention_meta.rotary_embedding_mask.shape = {0};
+  shared_attention_meta.cp_token_reverse_index.shape = {0};
+  shared_attention_meta.cp_local_abs_positions.shape = {0};
+  shared_attention_meta.dcp_batch_indices.shape = {0};
   shared_attention_meta.block_table.shape = {0};
+  shared_attention_meta.dcp_write_row_indices.shape = {0};
+  shared_attention_meta.dcp_write_cache_offset.shape = {0};
+  shared_attention_meta.dcp_write_input_length.shape = {0};
   if (runtime_config_.eagle3_step_num > 0) {
     shared_attention_meta.eagle3_draft_kv_list.shape = {0};
     shared_attention_meta.eagle3_draft_block_table.shape = {0};
@@ -482,6 +526,123 @@ void ModelInput::PrepareInputInfo(const std::vector<ForwardRequest>& forward_req
   single_token_request_num = arrays.single_token_request_num;
   dp_single_token_request_num = arrays.dp_single_token_request_num;
   dp_batch_size = dp_single_token_request_num + dp_multi_token_request_num;
+
+  PrepareCpFlashSlots(*flash_meta);
+}
+
+void ModelInput::PrepareCpFlashSlots(FlashAttentionMeta& flash_meta) {
+  flash_meta.slots.clear();
+  flash_meta.local_abs_positions.clear();
+  flash_meta.local_abs_position_offsets.clear();
+  flash_meta.slot_q_offsets.clear();
+  flash_meta.slot_kv_offsets.clear();
+  if (cp_size_ <= 1 || flash_meta.dp_reqs.empty()) {
+    return;
+  }
+
+  std::vector<int> seq_lens, skip_lens;
+  seq_lens.reserve(flash_meta.dp_reqs.size());
+  skip_lens.reserve(flash_meta.dp_reqs.size());
+  for (const auto* req_ptr : flash_meta.dp_reqs) {
+    const ForwardRequest& req = *req_ptr;
+    const int skip_len = static_cast<int>(req.GetSkipTokenNum());
+    // new_len must be the NEW-token-only count (excluding the already-cached/prefix-hit prefix), to
+    // match every downstream consumer's "new-token-only zigzag" assumption (see the comment on
+    // ZigzagChunkGeometry's call below). req.forwarding_tokens->size() is the FULL sequence length
+    // (cached prefix + new tokens, see ForwardRequest::forwarding_tokens's doc comment), so it must
+    // not be used directly here: doing so silently zigzag-splits the cached prefix as if it were new
+    // Q/KV rows to write/attend, even though the actual Q/KV buffers this step only hold the new
+    // tokens -- corrupting attention output as soon as a request has any prefix-cache hit
+    // (skip_len > 0). GetInputIdsLength() is forwarding_tokens->size() - GetSkipTokenNum(), exactly
+    // the new-token count.
+    const int new_len = static_cast<int>(req.GetInputIdsLength());
+    seq_lens.push_back(new_len);
+    skip_lens.push_back(skip_len);
+  }
+
+  // cp_reverse_index restores the whole dp batch's all-gathered KV to sequence-major absolute order
+  // (CpCommunicator::AllGatherKv consumes it directly), so it must come from a single PartitionZigzag call
+  // over every sequence's length: the all-gather's per-rank padding stride (max_rank_token) is a
+  // batch-wide quantity, not a per-request one, and computing it per request would silently corrupt the
+  // reverse index whenever more than one request is in the batch.
+  std::vector<int> split_list, cp_reverse_index, per_rank_logical_token, per_rank_actual_token, local_abs_positions;
+  const Status status =
+      CpCoordinator::PartitionZigzag(seq_lens, cp_size_, cp_rank_, split_list, cp_reverse_index, per_rank_logical_token,
+                                     per_rank_actual_token, local_abs_positions);
+  KLLM_CHECK_WITH_INFO(status.OK(), "CpCoordinator::PartitionZigzag failed: " + status.GetMessage());
+
+  // Every entry of per_rank_actual_token is the same padded-to-max value (see PartitionZigzag); the
+  // CpCommunicator all-gather calls below need it to pad this rank's local input to a uniform count.
+  flash_meta.cp_max_rank_tokens = per_rank_actual_token.empty() ? 0 : static_cast<size_t>(per_rank_actual_token[0]);
+  flash_meta.local_abs_position_offsets.push_back(0);
+  flash_meta.slot_q_offsets.clear();
+  flash_meta.slot_kv_offsets.clear();
+  size_t running_q_offset = 0;
+  size_t running_kv_offset = 0;
+  for (size_t req_index = 0; req_index < flash_meta.dp_reqs.size(); ++req_index) {
+    const int seq_len = seq_lens[req_index];
+    const int skip_len = skip_lens[req_index];
+    int low_size = 0, high_size = 0, low_causal_len = 0, high_causal_len = 0;
+    CpCoordinator::ZigzagChunkGeometry(seq_len, cp_size_, cp_rank_, low_size, high_size, low_causal_len,
+                                       high_causal_len);
+    const int low_chunk_start = low_causal_len - low_size;
+    const int high_chunk_start = high_causal_len - high_size;
+    // With new-token-only zigzag (seq_lens[i] = new_len), every position in each chunk is a new
+    // token, so q_size equals the chunk size directly. Slots use full-sequence causal_len
+    // (skip_len + new-token causal end) so the attention kernel applies the correct causal mask.
+    const int low_q_size = low_size;
+    const int high_q_size = high_size;
+    flash_meta.slots.push_back({req_index, low_size, skip_len + low_causal_len});
+    flash_meta.slots.push_back({req_index, high_size, skip_len + high_causal_len});
+    // Both of this request's slots read from the same gathered full-sequence KV (see the
+    // FlashAttentionMeta::slot_kv_offsets comment), so they repeat running_kv_offset; only
+    // running_q_offset advances between them (their query rows are disjoint in the CP-local layout).
+    flash_meta.slot_q_offsets.push_back(running_q_offset);
+    flash_meta.slot_kv_offsets.push_back(running_kv_offset);
+    running_q_offset += low_q_size;
+    flash_meta.slot_q_offsets.push_back(running_q_offset);
+    flash_meta.slot_kv_offsets.push_back(running_kv_offset);
+    running_q_offset += high_q_size;
+    flash_meta.local_abs_position_offsets.push_back(flash_meta.local_abs_position_offsets.back() + low_q_size +
+                                                    high_q_size);
+    // Build local_abs_positions for this rank's new tokens. With new-token-only zigzag, all
+    // positions in each chunk are new tokens -- no skip_len filter needed. ScatterToLocal uses
+    // these indices to select this rank's hidden states from the AllGatherHidden output.
+    const size_t global_offset = running_kv_offset;
+    for (int pos = low_chunk_start; pos < low_causal_len; ++pos) {
+      flash_meta.local_abs_positions.push_back(static_cast<int>(global_offset) + pos);
+    }
+    for (int pos = high_chunk_start; pos < high_causal_len; ++pos) {
+      flash_meta.local_abs_positions.push_back(static_cast<int>(global_offset) + pos);
+    }
+    running_kv_offset += seq_len;
+  }
+
+  // BuildAttentionMetas sized this from the global forwarding_tokens length; PrepareFlashRotary's blocked
+  // branch (always taken for MLA models) uses it to size the rotary position/mask host buffers, so it must
+  // reflect this rank's zigzag-local token count instead.
+  flash_meta.total_dp_input_ids_len = flash_meta.local_abs_positions.size();
+
+  // Stage cp_reverse_index into the persistent shared scratch buffer, following the same
+  // preallocate-once + GetView + advance-write-cursor pattern as rotary_embedding_pos (see
+  // PrepareFlashRotary): this lets every dp group's Build() call within one step write its own
+  // non-overlapping region without a per-step allocation.
+  auto& standard_shared = static_cast<StandardSharedAttentionMeta&>(*this->shared_attention_meta);
+  flash_meta.token_reverse_index = standard_shared.cp_token_reverse_index.GetView(
+      {cp_reverse_index.size()}, standard_shared.cp_token_reverse_index.shape[0]);
+  standard_shared.cp_token_reverse_index.shape[0] += flash_meta.token_reverse_index.GetElementNumber();
+  MemcpyAsync(flash_meta.token_reverse_index.GetPtr<void>(), cp_reverse_index.data(),
+              cp_reverse_index.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
+
+  // Same staging pattern for this rank's local_abs_positions: the inverse-direction index used by
+  // CpCommunicator::ScatterToLocal to select local rows back out of a full-sequence tensor (see
+  // FlashAttentionMeta::local_abs_positions_dev).
+  flash_meta.local_abs_positions_dev = standard_shared.cp_local_abs_positions.GetView(
+      {flash_meta.local_abs_positions.size()}, standard_shared.cp_local_abs_positions.shape[0]);
+  standard_shared.cp_local_abs_positions.shape[0] += flash_meta.local_abs_positions_dev.GetElementNumber();
+  MemcpyAsync(flash_meta.local_abs_positions_dev.GetPtr<void>(), flash_meta.local_abs_positions.data(),
+              flash_meta.local_abs_positions.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetH2DStream());
 }
 
 void ModelInput::SetInflightResourceManager(InflightResourceManager* mgr) {
@@ -495,6 +656,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   // mode before any builder runs; the next Parse overwrites it for this input slot.
   KLLM_CHECK_WITH_INFO(!IsLateLayerTailActive(), "Cannot parse requests while a late-layer tail view is active");
   builder_config_->run_mode = run_mode;
+  this->run_mode = run_mode;
   // NOTE(karlluo): check batch size
   PROFILE_EVENT_SCOPE(StartPrepareReqs, "StartPrepareReqs", rank_);
   batch_size = forward_reqs.size();
@@ -525,6 +687,10 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   for (const auto& req : forward_reqs) {
     if (req.attn_dp_group_id == attn_dp_group_id_) {
       if (req.GetType() == ForwardRequestType::kFlash) {
+        // PCP: the trunk (embedding/MLP/MoE) always carries the full sequence on every rank -- only
+        // the attention module's own compute is reduced to this cp_rank's local zigzag chunk,
+        // internally (see DeepSeekV3DecoderLayer::Forward). So dp_context_tokens needs no CP-specific
+        // case here at all; see the matching PrepareInputIds comment.
         dp_context_tokens += req.GetInputIdsLength();
         dp_total_prefix_len += req.prefix_cache_len;
         context_kv_cache_block_num += req.kv_cache_ptrs.size();
@@ -544,6 +710,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
       page_metas.size());
 
   PrepareInputIds(forward_reqs, run_mode);
+  PrepareDcpPrefillWriteBatch(forward_reqs);
   PrepareVLInputRefit(forward_reqs);
   PrepareInputRefit(forward_reqs);
 
@@ -699,8 +866,8 @@ void ModelInput::PrepareInputRefit(const std::vector<ForwardRequest>& forward_re
       KLLM_CHECK_WITH_INFO(input_refit_pos.size() == input_refit_embedding_tensors.size(),
                            "`input_refit_pos.size()` should be equal to `input_refit_embedding_tensors.size()`.");
 
-      // 本次 forward 只算 [已缓存长度, 本块 forwarding_tokens 长度)。prefix 命中或上一块 split fuse
-      // 已写入的向量不再写；跨过本块右端的部分留给下一块。
+      // Only inject embeddings that fall within the current forward window [skip, forwarding_tokens).
+      // Prefix-cached or already-injected tokens are skipped; tokens past the window tail are deferred.
       const size_t win_begin = forward_req.GetSkipTokenNum();
       const size_t win_end = forward_req.forwarding_tokens->size();
       for (size_t input_refit_idx = 0; input_refit_idx < input_refit_pos.size(); input_refit_idx++) {
@@ -1686,7 +1853,6 @@ void ModelInput::PrepareBatchShared(const std::vector<ForwardRequest>& forward_r
               GetParseH2DStream());
 }
 
-// 组 embedding 用的 input_ids。词表外的多模态 pad 在这里夹回词表，不改 forwarding_tokens。
 void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode) {
   PROFILE_EVENT_SCOPE(PrepareInputIds, "PrepareInputIds", rank_);
   BatchSchedulerConfig batch_scheduler_config;
@@ -1734,22 +1900,45 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
     const auto& forwarding_tokens = *(req.forwarding_tokens);
     const size_t input_length = forwarding_tokens.size();
     const bool in_dp_group = req.attn_dp_group_id == attn_dp_group_id_;
+    // PCP walking-skeleton scope guards: the trunk carries the full sequence (see the comment where
+    // input_ids_cpu is populated below), but the attention module's internal local-chunk reduction
+    // still only supports these cases.
+    const bool cp_local_prefill = cp_size_ > 1 && req.GetType() == ForwardRequestType::kFlash && in_dp_group;
+    if (cp_local_prefill) {
+      KLLM_CHECK_WITH_INFO(req.own_logits_row_num <= 1,
+                           "PCP (prefill context parallelism) only supports sampling the last token, not "
+                           "speculative/multi-row logits");
+      KLLM_CHECK_WITH_INFO(req.logits_custom_length == 0,
+                           "PCP (prefill context parallelism) does not yet support custom logits ranges "
+                           "(echo/prompt_logprobs)");
+      KLLM_CHECK_WITH_INFO(
+          !(runtime_config_.enable_batch_shared && req.shared_req_ids != nullptr && !req.shared_req_ids->empty()),
+          "PCP (prefill context parallelism) does not yet support batch-shared prefix dedup requests");
+    }
 
     // Skip prefix tokens (saturate so prefix_cache_len cannot underflow).
     const size_t skip_token_num = req.GetSkipTokenNum();
-    const size_t input_ids_len = input_length - skip_token_num;
+    size_t input_ids_len = input_length - skip_token_num;
     KLLM_LOG_DEBUG << "forwarding_tokens_num " << input_length << ", skip_token_num " << skip_token_num
                    << ", kv_cached_token_num " << req.kv_cached_token_num << ", prefix_cache_len "
                    << req.prefix_cache_len;
 
+    // PCP: the trunk (embedding/MLP/MoE) always sees the full sequence on every rank -- only the
+    // attention module's own compute is reduced to this cp_rank's local zigzag chunk, internally,
+    // using flash_meta->local_abs_positions (see DeepSeekV3DecoderLayer::Forward's cp_size_ > 1
+    // branch). So input_ids_cpu/input_ids_len need no CP-specific handling here at all; every
+    // cp_rank computes the same full-sequence logits row below too -- no forcing it to 0 on
+    // cp_rank != 0.
     // 只夹查表副本。prefix 匹配仍读未夹紧的 forwarding_tokens。
     const auto token_begin = forwarding_tokens.begin() + static_cast<std::ptrdiff_t>(skip_token_num);
     for (auto token_it = token_begin; token_it != forwarding_tokens.end(); ++token_it) {
       input_ids_cpu.push_back(ClampEmbeddingTokenId(*token_it, vocab_size, mm_prefix_image_token_id));
     }
+    const size_t effective_own_logits_row_num = req.own_logits_row_num;
+
     // Keep ring pairs in the same order as the sampled output (= 自有 logits 行；全复用共享前缀的请求
     // own_logits_row_num==0，不占输出行，须排除以保持与采样输出对齐）。
-    if (fill_cur_batch_pairs && input_ids_len > 0 && req.own_logits_row_num > 0) {
+    if (fill_cur_batch_pairs && input_ids_len > 0 && effective_own_logits_row_num > 0) {
       const int64_t last_offset = static_cast<int64_t>(input_ids_cpu.size() - 1);
       cur_batch_pairs_cpu_.push_back(req.req_id);
       cur_batch_pairs_cpu_.push_back(last_offset);
@@ -1762,15 +1951,27 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
     if (req.GetType() == ForwardRequestType::kFlash) {
       multi_token_request_max_tokens = std::max(multi_token_request_max_tokens, input_length);
       if (in_dp_group) {
-        dp_multi_token_request_max_tokens = std::max(dp_multi_token_request_max_tokens, input_length);
+        // In DCP mode each rank only attends its own local KV tokens (round-robin across dcp_size
+        // ranks).  dp_input_offset and related size variables must reflect the local token count so
+        // that MlaGetFromCompressedCache iterates only over physically-allocated blocks.
+        const size_t dp_local_input_length =
+            (dcp_size_ > 1)
+                ? static_cast<size_t>(ComputeDcpLocalDenseLen(static_cast<int>(input_length), dcp_size_, dcp_rank_))
+                : input_length;
+        const size_t dp_local_skip_token_num =
+            (dcp_size_ > 1)
+                ? static_cast<size_t>(ComputeDcpLocalDenseLen(static_cast<int>(skip_token_num), dcp_size_, dcp_rank_))
+                : skip_token_num;
+        dp_multi_token_request_max_tokens = std::max(dp_multi_token_request_max_tokens, dp_local_input_length);
         *(dp_prefill_q_offset_uint64_ptr + 1) = *dp_prefill_q_offset_uint64_ptr + input_ids_len;
         ++dp_prefill_q_offset_uint64_ptr;
-        *(dp_input_offset_uint64_ptr + 1) = *dp_input_offset_uint64_ptr + input_length;
+        *(dp_input_offset_uint64_ptr + 1) = *dp_input_offset_uint64_ptr + dp_local_input_length;
         ++dp_input_offset_uint64_ptr;
-        dp_input_prefix_list_uint64.emplace_back(dp_input_prefix_list_uint64.back() + skip_token_num);
+        dp_input_prefix_list_uint64.emplace_back(dp_input_prefix_list_uint64.back() + dp_local_skip_token_num);
         // total_len = prefix_len + q_len triplet maxima (flash dp group). input_length = total_len,
         // skip_token_num = prefix_len, input_ids_len = q_len (new tokens).
-        dp_multi_token_request_max_prefix_tokens = std::max(dp_multi_token_request_max_prefix_tokens, skip_token_num);
+        dp_multi_token_request_max_prefix_tokens =
+            std::max(dp_multi_token_request_max_prefix_tokens, dp_local_skip_token_num);
         dp_multi_token_request_max_new_tokens = std::max(dp_multi_token_request_max_new_tokens, input_ids_len);
       }
     } else {
@@ -1784,7 +1985,8 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
     const size_t shared_r =
         (runtime_config_.enable_batch_shared && req.shared_req_ids != nullptr) ? req.shared_req_ids->size() : 0;
 
-    // 本请求 dedup 自有 token 数（= residual_buffer dedup 段中本请求占的行数）。
+    // 本请求 dedup 自有 token 数（= residual_buffer dedup 段中本请求占的行数）。input_ids_len is always
+    // the full sequence length now (see the PCP comment above), so this needs no CP-specific case.
     const size_t own_token_num = input_ids_len - shared_r;
 
     if (req.GetType() == ForwardRequestType::kFlash &&
@@ -1801,10 +2003,10 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
       // In the standard case, only the logits of the last token are needed
       // In the case of speculative decoding, logits are required for both the last token and the predicted token.
       // 采样位置恒为末尾 token（永不共享），普通生成 own_logits_row_num == sampling_token_num。
-      const size_t start_row = dedup_row_offset + (own_token_num - req.own_logits_row_num);
+      const size_t start_row = dedup_row_offset + (own_token_num - effective_own_logits_row_num);
       std::iota(logits_idx_list.begin() + logits_idx_list_idx,
-                logits_idx_list.begin() + logits_idx_list_idx + req.own_logits_row_num, start_row);
-      logits_idx_list_idx += req.own_logits_row_num;
+                logits_idx_list.begin() + logits_idx_list_idx + effective_own_logits_row_num, start_row);
+      logits_idx_list_idx += effective_own_logits_row_num;
     }
     // per-request 推进 dedup 行偏移，保持与 residual_buffer dedup 段同序。
     dedup_row_offset += own_token_num;
@@ -1998,6 +2200,70 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
   }
 #  endif
 #endif
+}
+
+void ModelInput::PrepareDcpPrefillWriteBatch(const std::vector<ForwardRequest>& forward_reqs) {
+  PROFILE_EVENT_SCOPE(PrepareDcpPrefillWriteBatch, "PrepareDcpPrefillWriteBatch", rank_);
+  if (dcp_size_ <= 1) {
+    dcp_prefill_owned_rows_.shape = {0};
+    dcp_prefill_local_without_prefix_offsets_.shape = {0};
+    return;
+  }
+
+  dcp_prefill_owned_rows_host_.clear();
+  dcp_prefill_local_without_prefix_offsets_host_.assign(1, 0);
+  dcp_prefill_prefix_offsets_host_.assign(1, 0);
+
+  // dp_prefill_q_offset_uint64_host was just filled by PrepareInputIds above: index i there is the
+  // i-th dp-group flash request's row offset into the dp_prefill_q_offset-addressed kv_buffer /
+  // k_rope_buffer (this step's new prefill tokens, concatenated in forward_reqs order). Re-deriving
+  // that same i here (rather than recomputing offsets) keeps this function read-only w.r.t.
+  // PrepareInputIds's own state.
+  const size_t* dp_prefill_q_offset_ptr = dp_prefill_q_offset_uint64_host.GetPtr<size_t>();
+  size_t dp_flash_idx = 0;
+  for (const auto& req : forward_reqs) {
+    if (req.GetType() != ForwardRequestType::kFlash || req.attn_dp_group_id != attn_dp_group_id_) {
+      continue;
+    }
+    KLLM_CHECK_WITH_INFO(req.GetSkipTokenNum() == 0 || req.GetSkipTokenNum() % dcp_size_ == 0,
+                         "DCP prefix cache: skip_token_num must be 0 or a multiple of dcp_size");
+    const size_t skip_len = static_cast<size_t>(req.GetSkipTokenNum());
+    const size_t input_length = req.forwarding_tokens->size();
+    const size_t row_offset = dp_prefill_q_offset_ptr[dp_flash_idx];
+    const int new_len = static_cast<int>(input_length - skip_len);
+    // Compute this rank's contiguous slice start within the new tokens so that together all
+    // DCP ranks cover the full [skip_len, input_length) range without overlap or gaps.
+    size_t rank_start = 0;
+    for (int r = 0; r < dcp_rank_; ++r) {
+      rank_start += static_cast<size_t>(ComputeDcpLocalDenseLen(new_len, dcp_size_, r));
+    }
+    const int local_len = ComputeDcpLocalDenseLen(new_len, dcp_size_, dcp_rank_);
+    for (int i = 0; i < local_len; ++i) {
+      dcp_prefill_owned_rows_host_.push_back(static_cast<int32_t>(row_offset + rank_start + static_cast<size_t>(i)));
+    }
+    dcp_prefill_local_without_prefix_offsets_host_.push_back(dcp_prefill_local_without_prefix_offsets_host_.back() +
+                                                             static_cast<size_t>(local_len));
+    // prefix_offsets encodes the full KV cache position where this rank's write slice starts.
+    dcp_prefill_prefix_offsets_host_.push_back(dcp_prefill_prefix_offsets_host_.back() + skip_len + rank_start);
+    ++dp_flash_idx;
+  }
+
+  const size_t owned_total = dcp_prefill_owned_rows_host_.size();
+  dcp_prefill_owned_rows_.shape = {owned_total};
+  dcp_prefill_local_without_prefix_offsets_.shape = {dcp_prefill_local_without_prefix_offsets_host_.size()};
+  dcp_prefill_prefix_offsets_.shape = {dcp_prefill_prefix_offsets_host_.size()};
+  if (owned_total == 0) {
+    return;
+  }
+  MemcpyAsync(dcp_prefill_owned_rows_.GetPtr<void>(), dcp_prefill_owned_rows_host_.data(),
+              owned_total * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
+  MemcpyAsync(dcp_prefill_local_without_prefix_offsets_.GetPtr<void>(),
+              dcp_prefill_local_without_prefix_offsets_host_.data(),
+              dcp_prefill_local_without_prefix_offsets_host_.size() * sizeof(size_t), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetH2DStream());
+  MemcpyAsync(dcp_prefill_prefix_offsets_.GetPtr<void>(), dcp_prefill_prefix_offsets_host_.data(),
+              dcp_prefill_prefix_offsets_host_.size() * sizeof(size_t), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetH2DStream());
 }
 
 void ModelInput::SetGraphCapturing(bool capturing) {

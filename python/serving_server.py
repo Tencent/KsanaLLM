@@ -40,6 +40,39 @@ from ksana_encoder.utils import (
 _encoder_processes = []
 
 
+def _maybe_reexec_executor_under_csan(i, engine_args, rank_id):
+    """TEMP debug helper: re-exec this executor under compute-sanitizer when
+    KSANA_CSAN_DIR is set. Mirrors maybe_reexec_executor_under_nsys's payload
+    re-exec pattern. Not for permanent use -- remove after DSpark DCP crash
+    root-causing is done."""
+    if os.environ.get('KSANA_CSAN_WRAPPED') == '1':
+        return
+    csan_dir = os.environ.get('KSANA_CSAN_DIR')
+    if not csan_dir:
+        return
+    import pickle
+    import shutil
+    csan = shutil.which('compute-sanitizer')
+    if not csan:
+        raise RuntimeError('KSANA_CSAN_DIR is set but compute-sanitizer is not in PATH')
+    os.makedirs(csan_dir, exist_ok=True)
+    payload_path = os.path.join(csan_dir, 'rank%d.pkl' % rank_id)
+    with open(payload_path, 'wb') as f:
+        pickle.dump((i, engine_args, rank_id), f)
+    log_file = os.path.join(csan_dir, 'rank%d.csan.log' % rank_id)
+    argv = [
+        csan, '--tool=memcheck', '--target-processes=all',
+        '--log-file', log_file,
+        sys.executable, os.path.abspath(__file__),
+        '--ksana-executor-entry', payload_path,
+    ]
+    env = os.environ.copy()
+    env['KSANA_CSAN_WRAPPED'] = '1'
+    env['KSANA_IPC_NAME'] = env.get('KSANA_IPC_NAME') or ('ksana_llm_shm_%d' % os.getppid())
+    print('[executor rank %s] re-exec under compute-sanitizer -> %s' % (rank_id, log_file), flush=True)
+    os.execvpe(argv[0], argv, env)
+
+
 def start_executor(i, engine_args: EngineArgs, rank_id: int):
     """ Start executor processes.
     """
@@ -47,6 +80,7 @@ def start_executor(i, engine_args: EngineArgs, rank_id: int):
     # in the parent spawn loop races with multiprocessing's environment
     # snapshot and can make every child observe the last rank.
     os.environ['KSANA_EXECUTOR_ID'] = str(rank_id)
+    _maybe_reexec_executor_under_csan(i, engine_args, rank_id)
     maybe_reexec_executor_under_nsys(
         i, engine_args, rank_id, os.path.abspath(__file__)
     )

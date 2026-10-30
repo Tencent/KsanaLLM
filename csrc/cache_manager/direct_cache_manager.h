@@ -47,8 +47,9 @@ struct DirectCachedRequest {
   // window slides past a block in UpdateRequestTokens.
   std::vector<size_t> swa_window_fa_block_ids;
 
-  // Per-block FA global index: swa_window_block_idxs[i] is the FA block global
-  // index corresponding to swa_window_fa_block_ids[i].
+  // Per-block virtual SWA index: swa_window_block_idxs[i] is the DCP-scaled virtual SWA index
+  // (global_idx*dcp_size+sub; dcp_size==1 makes this the plain FA block global index)
+  // corresponding to swa_window_fa_block_ids[i].
   // Must always have the same length as swa_window_fa_block_ids.
   // Replaces the old scalar swa_window_start_block_idx to support non-contiguous windows.
   std::vector<size_t> swa_window_block_idxs;

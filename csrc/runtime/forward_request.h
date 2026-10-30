@@ -122,8 +122,9 @@ struct ForwardRequest {
   // only the base address is needed. nullptr when SWA is disabled.
   void* swa_block_base_addr = nullptr;
 
-  // Per-block FA global index: swa_kv_cache_block_idx_offsets[i] is the FA block
-  // global index corresponding to swa_kv_cache_blocks[i].
+  // Per-block virtual SWA index: swa_kv_cache_block_idx_offsets[i] is the DCP-scaled virtual SWA
+  // index (global_idx*dcp_size+sub, one unit per block_token_num global tokens; dcp_size==1
+  // makes this the plain FA block index) corresponding to swa_kv_cache_blocks[i].
   // Must have the same length as swa_kv_cache_blocks.
   std::vector<size_t> swa_kv_cache_block_idx_offsets;
 

@@ -21,7 +21,10 @@ void AttentionMetaCreator::InitStandardSharedAttentionMeta(StandardSharedAttenti
   const size_t max_token_num = config_.max_token_num;
   const size_t max_batch_size = runtime_config.max_batch_size;
 
-  shared_meta.input_length = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
+  // Sized for the B×N request-major metas produced by DCP+MTP splitting (same pattern as
+  // kv_cache_offset): each of the B×N metas writes one input_length slot via the running-offset-view.
+  shared_meta.input_length =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * (config_.decode_token_num_threshold + 1)});
 #ifndef ENABLE_KUNLUN
   shared_meta.kv_list = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER,
                                {static_cast<size_t>(layer_num_per_block), max_table_block_num, 2});
@@ -34,7 +37,17 @@ void AttentionMetaCreator::InitStandardSharedAttentionMeta(StandardSharedAttenti
       Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<size_t>(layer_num_per_block * 2)});
   shared_meta.rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
   shared_meta.rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
+  shared_meta.cp_token_reverse_index = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  shared_meta.cp_local_abs_positions = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  shared_meta.dcp_batch_indices = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   shared_meta.decode_rotary_mask_ones_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
+  // Written via a running-offset view, one slice per paged meta (PrepareDcpWriteBatch). Under
+  // DCP+MTP/DSpark split there can be up to max_batch_size*(threshold+1) metas per decode step,
+  // so sizing by bare max_batch_size lets the running offset run past the allocation.
+  const size_t dcp_write_capacity = max_batch_size * (config_.decode_token_num_threshold + 1);
+  shared_meta.dcp_write_row_indices = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {dcp_write_capacity});
+  shared_meta.dcp_write_cache_offset = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {dcp_write_capacity});
+  shared_meta.dcp_write_input_length = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {dcp_write_capacity});
   shared_meta.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * max_table_block_num});
   if (config_.runtime_config.eagle3_step_num > 0) {
     // Draft-local cache index is always zero, so both pointer tables contain
@@ -101,18 +114,35 @@ AttentionMetaCreator::MetaArrays AttentionMetaCreator::BuildAttentionMetas(
       ++result.single_token_request_num;
       if (req.attn_dp_group_id == attn_dp_group_id) {
         ++result.dp_single_token_request_num;
-        if (result.page_metas.empty() || result.page_metas.back()->q_seq_len != input_ids_len) {
-          // Requests in the same dp group are sorted in descending order by token count,
-          // so a new bucket is always created when q_seq_len decreases.
-          result.page_metas.emplace_back(CreatePagedAttentionMeta());
-          result.page_metas.back()->q_seq_len = input_ids_len;
-          // Group queries only when the backend's row limit divides this bucket evenly.
-          constexpr size_t max_queries_per_row = DSAAttentionMeta::kMaxQueriesPerBlockTableRow;
-          const size_t queries_per_row = input_ids_len % max_queries_per_row == 0 ? max_queries_per_row : 1;
-          result.page_metas.back()->expanded_batch_size = input_ids_len / queries_per_row;
+        const int dcp_size = static_cast<int>(config_.runtime_config.parallel_basic_config.dcp_size);
+        if (dcp_size > 1 && input_ids_len > 1) {
+          // DCP + MTP: split into N single-token metas in request-major order so that each
+          // meta's q_seq_len=1 Q slice aligns naturally with the request-major token buffer
+          // layout ([req0_t0, req0_t1, ..., req1_t0, req1_t1, ...]). Each meta carries one
+          // request and one token; dcp_mtp_token_index selects the exact global position.
+          for (size_t k = 0; k < input_ids_len; ++k) {
+            result.page_metas.emplace_back(CreatePagedAttentionMeta());
+            auto& m = *result.page_metas.back();
+            m.q_seq_len = 1;
+            m.expanded_batch_size = 1;
+            m.dcp_mtp_token_index = static_cast<int>(k);
+            m.dp_reqs.emplace_back(const_cast<ForwardRequest*>(&req));
+            m.total_dp_input_ids_len = 1;
+          }
+        } else {
+          if (result.page_metas.empty() || result.page_metas.back()->q_seq_len != input_ids_len) {
+            // Requests in the same dp group are sorted in descending order by token count,
+            // so a new bucket is always created when q_seq_len decreases.
+            result.page_metas.emplace_back(CreatePagedAttentionMeta());
+            result.page_metas.back()->q_seq_len = input_ids_len;
+            // Group queries only when the backend's row limit divides this bucket evenly.
+            constexpr size_t max_queries_per_row = DSAAttentionMeta::kMaxQueriesPerBlockTableRow;
+            const size_t queries_per_row = input_ids_len % max_queries_per_row == 0 ? max_queries_per_row : 1;
+            result.page_metas.back()->expanded_batch_size = input_ids_len / queries_per_row;
+          }
+          result.page_metas.back()->dp_reqs.emplace_back(const_cast<ForwardRequest*>(&req));
+          result.page_metas.back()->total_dp_input_ids_len += input_ids_len;
         }
-        result.page_metas.back()->dp_reqs.emplace_back(const_cast<ForwardRequest*>(&req));
-        result.page_metas.back()->total_dp_input_ids_len += input_ids_len;
       }
     }
   }

@@ -234,7 +234,9 @@ template <typename T>
 Status DeepSeekV3WeightImpl<T>::PostProcessFp8E4m3BlockWiseQuantWeights(
     std::unordered_map<std::string, Tensor>& device_model_weights, int dev_rank,
     std::shared_ptr<DeepSeekV3Config>& deepseek_v3_config) {
-  size_t tp_size = context_->global->GetAttentionTensorParallelSize();
+  size_t tp_size =
+      context_->global
+          ->GetAttentionWeightShardSize();  // CP-aware: tp/cp under CP (see GlobalContext::GetAttentionWeightShardSize)
   size_t qk_nope_head_dim = deepseek_v3_config->mla_config.qk_nope_head_dim;
   size_t v_head_dim = deepseek_v3_config->mla_config.v_head_dim;
   size_t head_num_tp = static_cast<size_t>(DivRoundUp(deepseek_v3_config->head_num, tp_size));
@@ -514,7 +516,7 @@ bool DeepSeekV3WeightImpl<T>::LoadMlaFp8E4m3BlockWiseScale(
   // q_b_proj: Weights are split, requiring dequantization, splitting, requantization, and distribution to each GPU
   // kv_a_proj: Copied to each GPU, split directly on each GPU without dequantization
   // kv_b_proj: Weights are split, requiring dequantization, splitting, requantization, and distribution to each GPU
-  size_t attn_tp_size = context_->global->GetAttentionTensorParallelSize();
+  size_t attn_tp_size = context_->global->GetAttentionWeightShardSize();  // CP-aware, see above
   size_t attn_tp_rank = dev_rank % attn_tp_size;
   if (deepseek_v3_config->quant_config.method != QUANT_FP8_E4M3 && !deepseek_v3_config->quant_config.is_fp8_blockwise) {
     return false;
@@ -665,7 +667,7 @@ Status DeepSeekV3WeightImpl<T>::LoadInt4QuantWeight(std::unordered_map<std::stri
       DivRoundUp(deepseek_v3_config->moe_config.moe_inter_size, deepseek_v3_config->moe_tensor_para_size);
   size_t hidden_units = deepseek_v3_config->hidden_units;
 
-  size_t attn_tp_size = context_->global->GetAttentionTensorParallelSize();
+  size_t attn_tp_size = context_->global->GetAttentionWeightShardSize();  // CP-aware, see above
   size_t kv_lora_rank = deepseek_v3_config->mla_config.kv_lora_rank;
   size_t qk_rope_head_dim = deepseek_v3_config->mla_config.qk_rope_head_dim;
   size_t qk_nope_head_dim = deepseek_v3_config->mla_config.qk_nope_head_dim;
@@ -1227,7 +1229,7 @@ Status DeepSeekV3WeightImpl<T>::PostProcessInt4QuantWeights(
     size_t kv_lora_rank = deepseek_v3_config->mla_config.kv_lora_rank;
     size_t qk_nope_head_dim = deepseek_v3_config->mla_config.qk_nope_head_dim;
     size_t v_head_dim = deepseek_v3_config->mla_config.v_head_dim;
-    size_t attn_tp_size = context_->global->GetAttentionTensorParallelSize();
+    size_t attn_tp_size = context_->global->GetAttentionWeightShardSize();  // CP-aware, see above
     size_t head_num_tp = DivRoundUp(deepseek_v3_config->head_num, attn_tp_size);
     std::vector<std::string> kv_b_nope_weights;
     for (const auto& [weight_name, weight_tensor] : device_model_weights) {

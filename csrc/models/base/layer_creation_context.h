@@ -34,6 +34,12 @@ struct LayerCreateInfo {
   int stride_size = 0;
   size_t tensor_para_size = 0;
   size_t data_para_size = 0;
+  // Context parallelism. A CP group spans ATTN_TP groups, so cp_rank is derived from the
+  // CP-specific attn_tp_size (tp/cp) rather than from tensor_para_size (tp/dp).
+  int cp_size = 1;
+  int cp_rank = 0;
+  int dcp_size = 1;
+  int dcp_rank = 0;
   int layer_num_on_node = 0;
   PositionEncoding position_encoding;
   std::any cos_sin_cache_ptr;
@@ -68,6 +74,18 @@ struct LayerCreateInfo {
   float attn_scale = 0.0f;
   size_t floor_scale = 0;
 };
+
+// Where a device sits inside its CP and DCP groups.
+struct LayerCpPlacement {
+  int cp_size{1};
+  int cp_rank{0};
+  int dcp_size{1};
+  int dcp_rank{0};
+};
+
+// Derives the placement of device_rank. attn_tp_size must be the CP-specific tp/cp value; passing
+// tp/dp puts every device in a group of its own.
+LayerCpPlacement ComputeLayerCpPlacement(int device_rank, size_t attn_tp_size_for_cp, size_t cp_size, size_t dcp_size);
 
 // Bridge function: converts BaseModelConfig to LayerCreateInfo.
 // Overload for const BaseModelConfig& (production code path).
@@ -155,13 +173,15 @@ struct ModelCreationConfig {
   AttentionCreationConfig attn_config;
   LayernormCreationConfig layernorm_config;
 
-  void Init(const RuntimeConfig& runtime_config, const Tensor& cos_sin_cache_tensor_,
-            const Tensor& compress_cos_sin_cache_tensor_, PositionEncoding position_encoding, bool reuse_prefix_caching,
-            int layer_num_on_node, const int* mrope_section_ptr, const int* xdrope_section_ptr);
-  void Init(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config,
+  void Init(const RuntimeConfig& runtime_config, std::shared_ptr<Context> context,
             const Tensor& cos_sin_cache_tensor_, const Tensor& compress_cos_sin_cache_tensor_,
             PositionEncoding position_encoding, bool reuse_prefix_caching, int layer_num_on_node,
             const int* mrope_section_ptr, const int* xdrope_section_ptr);
+  void Init(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config,
+            std::shared_ptr<Context> context, const Tensor& cos_sin_cache_tensor_,
+            const Tensor& compress_cos_sin_cache_tensor_, PositionEncoding position_encoding,
+            bool reuse_prefix_caching, int layer_num_on_node, const int* mrope_section_ptr,
+            const int* xdrope_section_ptr);
 };
 
 }  // namespace ksana_llm

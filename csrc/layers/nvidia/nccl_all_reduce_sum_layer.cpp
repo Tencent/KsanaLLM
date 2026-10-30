@@ -22,7 +22,8 @@ Status NcclAllReduceSumLayer::Init(const std::vector<std::any>& parameters, cons
   return Status();
 }
 
-Status NcclAllReduceSumLayer::Forward(const Tensor* input, Tensor* output, const LayerExecContext& exec_ctx) {
+Status NcclAllReduceSumLayer::Forward(const Tensor* input, Tensor* output, const LayerExecContext& exec_ctx,
+                                      const NCCLSubComm* sub_comm) {
   // NOTE(karlluo): multiple event in nccl will cause preformance regression
   // nccl stream just enable when IsRunContextDecodeAndDecodeSerially == false
   cudaStream_t* stream;
@@ -32,14 +33,21 @@ Status NcclAllReduceSumLayer::Forward(const Tensor* input, Tensor* output, const
     stream = &(context_->device->GetCommStream().Get());
   }
 
-  if (context_->global->GetTensorParallelSize() > 1) {
+  ncclComm_t comm = context_->device->ext->GetNCCLParam().nccl_comm;
+  size_t group_size = context_->global->GetTensorParallelSize();
+  if (sub_comm != nullptr) {
+    comm = sub_comm->comm;
+    group_size = sub_comm->world_size;
+  }
+
+  if (group_size > 1 && comm != nullptr) {
     // To avoid getting stuck during ncclAllReduce.
     if (need_sync_) {
       CUDA_CHECK(cudaStreamSynchronize(*stream));
     }
-    ncclResult_t ncclError = ncclAllReduce(reinterpret_cast<const void*>(input->GetPtr<void>()), output->GetPtr<void>(),
-                                           input->GetElementNumber(), GetNcclDataType(inter_data_type_), ncclSum,
-                                           context_->device->ext->GetNCCLParam().nccl_comm, *stream);
+    ncclResult_t ncclError =
+        ncclAllReduce(reinterpret_cast<const void*>(input->GetPtr<void>()), output->GetPtr<void>(),
+                      input->GetElementNumber(), GetNcclDataType(inter_data_type_), ncclSum, comm, *stream);
     if (ncclError != ncclSuccess) {
       KLLM_LOG_ERROR << fmt::format("NCCL error: {}\n", ncclGetErrorString(ncclError));
       return Status(RetCode::RET_INFER_FAILED, "NCCL error");

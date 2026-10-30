@@ -237,9 +237,15 @@ class SparseMlaIndexerTestModel : public CommonModel {
       }
     }
 
+    // DCP scratch is unused when dcp_size_ == 1 (this test only exercises the non-DCP path).
+    Tensor dcp_raw_topk_indices;
+    Tensor dcp_local_topk_scores;
+    Tensor dcp_global_topk_positions;
     Status status;
     try {
-      status = indexer_->Forward(x, qr, reduce_buffer_tensors[0], context_use_dsa, topk_indices, *forwarding_context_);
+      status = indexer_->Forward(x, qr, reduce_buffer_tensors[0], context_use_dsa, topk_indices, *forwarding_context_,
+                                 /*latent=*/nullptr, dcp_raw_topk_indices, dcp_local_topk_scores,
+                                 dcp_global_topk_positions, /*dcp_communicator=*/nullptr);
     } catch (const std::exception& e) {
 #ifdef ENABLE_KUNLUN
       // Kunlun implements this path, so a throw is a defect rather than an
@@ -747,8 +753,14 @@ class SparseMlaIndexerHierarchicalTestModel : public CommonModel {
     // per row, so the width must be exactly index_topk (no MlaBuffers padding).
     Tensor topk_indices(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {total_tokens, kIndexTopk});
 
+    // DCP scratch is unused when dcp_size_ == 1 (this test only exercises the non-DCP path).
+    Tensor dcp_raw_topk_indices;
+    Tensor dcp_local_topk_scores;
+    Tensor dcp_global_topk_positions;
     const Status status =
-        indexer.Forward(x, qr, reduce_buffer_tensors[0], /*context_use_dsa=*/true, topk_indices, *forwarding_context_);
+        indexer.Forward(x, qr, reduce_buffer_tensors[0], /*context_use_dsa=*/true, topk_indices, *forwarding_context_,
+                        /*latent=*/nullptr, dcp_raw_topk_indices, dcp_local_topk_scores, dcp_global_topk_positions,
+                        /*dcp_communicator=*/nullptr);
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
     EXPECT_TRUE(status.OK()) << status.GetMessage();
     EXPECT_EQ(topk_indices.shape, (std::vector<size_t>{total_tokens, kIndexTopk}));

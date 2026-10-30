@@ -38,7 +38,9 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
 
   // Reset the req and cache status, finish or recompute req.
   // If terminated is true, the request is terminated and will notify to stop this request.
-  void ResetRequest(std::shared_ptr<InferRequest> req, Status ret_status, bool terminated);
+  // Returns true if the cache-manager-side destruction was deferred (pending an in-flight
+  // async global-cache put) rather than performed immediately.
+  bool ResetRequest(std::shared_ptr<InferRequest> req, Status ret_status, bool terminated);
 
   // Destroy the request and add it to the begining of waiting queue to recompute.
   void RecomputeRequest(std::shared_ptr<InferRequest> req);

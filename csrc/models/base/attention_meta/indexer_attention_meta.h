@@ -14,6 +14,7 @@ namespace ksana_llm {
 // All tensor fields are views sliced from IndexerSharedAttentionMeta backing tensors.
 struct IndexerAttentionMeta {
   // ── Tensor views (sliced from IndexerSharedAttentionMeta) ────────────────
+  Tensor cu_seq_len_start_tensor;           // view -- cumulative start positions
   Tensor cu_seq_len_end_tensor;             // view
   Tensor cu_seq_len_k_start_tensor;         // view
   Tensor cu_seq_len_k_end_tensor;           // view
@@ -22,6 +23,7 @@ struct IndexerAttentionMeta {
   Tensor compressed_seq_len_offset_tensor;  // view
 
   // ── Host staging vectors (must outlive async H2D memcpy) ─────────────────
+  std::vector<int> cu_seq_len_start_host;
   std::vector<int> cu_seq_len_end_host;
   std::vector<int> cu_seq_len_k_start_host;
   std::vector<int> cu_seq_len_k_end_host;
@@ -46,6 +48,7 @@ struct IndexerAttentionMeta {
 #endif
 
   virtual void Reset() {
+    cu_seq_len_start_host.clear();
     cu_seq_len_end_host.clear();
     cu_seq_len_k_start_host.clear();
     cu_seq_len_k_end_host.clear();

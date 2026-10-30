@@ -111,10 +111,42 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
       config_.enable_blocked_multi_token_forwarding_kv ? meta.total_dp_input_ids_len : total_input_len;
   std::vector<int64_t> rotary_mask_host(rotary_host_size, 1);
   std::vector<int64_t> rotary_pos_host(rotary_host_size);
+  // DCP only (see StandardAttentionMeta::dcp_batch_indices): marks which row of this call's
+  // block_table (== which entry of meta.dp_reqs, by iteration order) each token belongs to. Built
+  // unconditionally alongside rotary_pos_host -- cheap, same per-token granularity -- and left
+  // unused when dcp_size == 1.
+  std::vector<int32_t> dcp_batch_indices_host(rotary_host_size);
 
   size_t rotary_host_idx = 0;
+  size_t cp_req_idx = 0;
+  size_t req_idx = 0;
+  // CP: PrepareCpFlashSlots numbers local_abs_positions as NEW-token offsets into the all-gathered
+  // batch (its ScatterToLocal row indices), starting at this request's own base. Rotary positions
+  // need each token's TRUE absolute position in the sequence, so the cached-prefix length has to be
+  // added back on top of the within-request offset.
+  size_t cp_running_base = 0;
   for (const auto& req : meta.dp_reqs) {
-    if (config_.enable_blocked_multi_token_forwarding_kv) {
+    const size_t dcp_row_begin = rotary_host_idx;
+    if (config_.cp_size > 1) {
+      // PCP: this rank owns a non-contiguous zigzag chunk pair, not a [prefix_cache_len, len) range, so
+      // rotary positions must come from the absolute positions ModelInput::PrepareCpFlashSlots recorded
+      // rather than from iota.
+      const auto& offsets = meta.local_abs_position_offsets;
+      const int begin = offsets[cp_req_idx];
+      const int end = offsets[cp_req_idx + 1];
+      const size_t req_rows = static_cast<size_t>(end - begin);
+      const int64_t skip_len = static_cast<int64_t>(req->GetSkipTokenNum());
+      for (size_t i = 0; i < req_rows; ++i) {
+        const size_t gathered_pos = static_cast<size_t>(meta.local_abs_positions[begin + i]);
+        rotary_pos_host[rotary_host_idx + i] =
+            skip_len + static_cast<int64_t>(gathered_pos - cp_running_base);
+      }
+      rotary_host_idx += req_rows;
+      // Per-request base of the NEW-token numbering inside local_abs_positions. It advances by the
+      // request's full new-token count (all ranks), matching PrepareCpFlashSlots' running_kv_offset.
+      cp_running_base += req->GetInputIdsLength();
+      ++cp_req_idx;
+    } else if (config_.enable_blocked_multi_token_forwarding_kv) {
       const size_t extend_len = req->GetInputIdsLength();
       KLLM_CHECK_WITH_INFO(rotary_host_idx + extend_len <= rotary_pos_host.size(), "Flash rotary row count overflow");
       std::iota(rotary_pos_host.begin() + rotary_host_idx,
@@ -128,6 +160,9 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
                 rotary_pos_host.begin() + rotary_host_idx + req->forwarding_tokens->size(), 0);
       rotary_host_idx += req->forwarding_tokens->size();
     }
+    std::fill_n(dcp_batch_indices_host.begin() + dcp_row_begin, rotary_host_idx - dcp_row_begin,
+                static_cast<int32_t>(req_idx));
+    ++req_idx;
   }
 
   meta.rotary_embedding_pos = standard_shared.rotary_embedding_pos.GetView(
@@ -141,6 +176,12 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
   standard_shared.rotary_embedding_mask.shape[0] += meta.rotary_embedding_mask.GetElementNumber();
   MemcpyAsync(meta.rotary_embedding_mask.GetPtr<void>(), rotary_mask_host.data(),
               sizeof(decltype(rotary_mask_host)::value_type) * rotary_host_idx, MEMCPY_HOST_TO_DEVICE,
+              config_.context->device->GetH2DStream());
+  meta.dcp_batch_indices = standard_shared.dcp_batch_indices.GetView(
+      {dcp_batch_indices_host.size()}, standard_shared.dcp_batch_indices.shape[0]);
+  standard_shared.dcp_batch_indices.shape[0] += meta.dcp_batch_indices.GetElementNumber();
+  MemcpyAsync(meta.dcp_batch_indices.GetPtr<void>(), dcp_batch_indices_host.data(),
+              sizeof(decltype(dcp_batch_indices_host)::value_type) * rotary_host_idx, MEMCPY_HOST_TO_DEVICE,
               config_.context->device->GetH2DStream());
 
   // For DeepSeek model, rope of flexible cached tokens and forwarding new tokens cannot be fused

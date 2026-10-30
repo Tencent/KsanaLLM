@@ -72,8 +72,8 @@ Status Eagle3DraftRuntime::Init(LayerCreationContext& target_creation_context,
                         target_creation_context.context, target_creation_context.rank, draft_pipeline_config,
                         *draft_cfg_, target_creation_context.runtime_config, target_creation_context.buffer_mgr_);
   ModelCreationConfig creation_config;
-  creation_config.Init(*draft_cfg_, target_creation_context.runtime_config, cos_sin_cache_, compress_cos_sin_cache,
-                       PositionEncoding::ROPE, false, 1, nullptr, nullptr);
+  creation_config.Init(*draft_cfg_, target_creation_context.runtime_config, target_creation_context.context,
+                       cos_sin_cache_, compress_cos_sin_cache, PositionEncoding::ROPE, false, 1, nullptr, nullptr);
   creation_config.attn_config.use_draft_kv_pool = true;
   layer_ = CreateEagle3DecoderLayer(eagle3_config_, kEagle3DraftLocalLayerIdx, creation_context, creation_config);
 

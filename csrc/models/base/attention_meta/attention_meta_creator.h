@@ -49,6 +49,11 @@ class AttentionMetaCreator {
     // compress_ratio == 0 and never consume the compressor c4/c128 state, so the
     // compressor tail-read must not run on this slot.
     bool is_speculative_draft = false;
+    // DCP (Decode Context Parallelism) group size/rank; used by model-specific creators that need
+    // to shard per-request bookkeeping by DCP round-robin ownership in BuildAttentionMetas
+    // (e.g. DeepSeekV4's PrepareCompressor). Defaults keep non-DCP / non-DeepSeekV4 callers unaffected.
+    int dcp_size = 1;
+    int dcp_rank = 0;
   };
 
   // Per-batch routing result returned by BuildAttentionMetas.

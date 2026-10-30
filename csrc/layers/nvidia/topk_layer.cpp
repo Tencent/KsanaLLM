@@ -11,8 +11,8 @@
 
 namespace ksana_llm {
 
-using llm_kernels::nvidia::topk::TopKWrapper;
 using llm_kernels::nvidia::topk::kMaxTopK;
+using llm_kernels::nvidia::topk::TopKWrapper;
 
 Status TopKLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                        std::shared_ptr<Context> context, int rank) {
@@ -32,13 +32,37 @@ Status TopKLayer::Init(const std::vector<std::any>& parameters, const RuntimeCon
   return Status();
 }
 
+// V2 is the only supported path; all k values up to kMaxTopK(=2048) are handled by TransformV2.
+// raw_indices_output is forwarded to ForwardV2's own DUAL_OUTPUT mode (see its doc comment).
+Status TopKLayer::ForwardDispatch(const Tensor* scores, const Tensor* row_starts, const Tensor* row_ends,
+                                  const Tensor* page_table, const Tensor* workspace, const Tensor* metadata,
+                                  Tensor* output, const Tensor* batch_indices, const LayerExecContext& exec_ctx,
+                                  Tensor* raw_indices_output) {
+  const int64_t workspace_stride_bytes = static_cast<int64_t>(workspace->shape[1]) * sizeof(int32_t);
+  return ForwardV2(scores, row_ends, page_table, workspace, workspace_stride_bytes, metadata, output, batch_indices,
+                   exec_ctx, raw_indices_output);
+}
+
 Status TopKLayer::Forward(const Tensor* scores, const Tensor* seq_lens, const Tensor* page_table,
                           const Tensor* metadata, Tensor* output, const Tensor* batch_indices,
-                          const LayerExecContext& exec_ctx) {
+                          const LayerExecContext& exec_ctx, Tensor* raw_indices_output) {
+  return ForwardV2(scores, seq_lens, page_table, metadata, 0, metadata, output, batch_indices, exec_ctx,
+                   raw_indices_output);
+}
+
+// ---------------------------------------------------------------------------
+// Multi-path v2 (topk_v2.cuh)
+// ---------------------------------------------------------------------------
+Status TopKLayer::ForwardV2(const Tensor* scores, const Tensor* seq_lens, const Tensor* page_table,
+                            const Tensor* workspace, int64_t workspace_stride_bytes, const Tensor* metadata,
+                            Tensor* output, const Tensor* batch_indices, const LayerExecContext& exec_ctx,
+                            Tensor* raw_indices_output) {
   const uint32_t num_works = static_cast<uint32_t>(scores->shape[0]);
   const int64_t score_stride = static_cast<int64_t>(scores->shape[1]);
   const uint32_t num_batches = static_cast<uint32_t>(page_table->shape[0]);
   const int64_t page_table_stride = static_cast<int64_t>(page_table->shape[1]);
+
+  auto stream = context_->device->GetPrimaryComputeStream().Get();
 
   const int32_t* batch_indices_ptr = nullptr;
   uint32_t extend_len;
@@ -49,11 +73,10 @@ Status TopKLayer::Forward(const Tensor* scores, const Tensor* seq_lens, const Te
     extend_len = num_works / num_batches;
   }
 
-  auto stream = context_->device->GetPrimaryComputeStream().Get();
-
   CUDA_CHECK_LAST_ERROR(TopKWrapper<float, int32_t>::TransformV2(
       seq_lens->GetPtr<void>(), scores->GetPtr<void>(), page_table->GetPtr<void>(), output->GetPtr<void>(),
-      metadata->GetPtr<void>(), score_stride, page_table_stride, num_works, page_bits_, /*max_seq_len*/ score_stride,
+      raw_indices_output != nullptr ? raw_indices_output->GetPtr<void>() : nullptr, metadata->GetPtr<void>(),
+      score_stride, page_table_stride, num_works, page_bits_, /*max_seq_len*/ score_stride,
       /*static_cluster_threshold=*/-1, batch_indices_ptr, extend_len, k_, stream));
 
   output->shape = {num_works, k_};

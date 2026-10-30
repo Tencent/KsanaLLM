@@ -118,13 +118,6 @@ void ExecutorBlockAllocator::PreAllocateBlocks() {
     blocks_base_ptr_ = base_mem_ptr;
   }
 
-  // Host contiguous path: single cudaHostAlloc + pointer slicing.
-  if (!use_continuous_memory && location_ == MemoryLocation::LOCATION_HOST) {
-    use_continuous_memory = true;
-    malloc_fn_(reinterpret_cast<void**>(&base_mem_ptr), allocation_bytes);
-    blocks_base_ptr_ = base_mem_ptr;
-  }
-
   // NOTE: Make sure block ids on all worker nodes have same id range.
   allocated_blocks_.reserve(block_num_);
   void* memory_ptr = nullptr;

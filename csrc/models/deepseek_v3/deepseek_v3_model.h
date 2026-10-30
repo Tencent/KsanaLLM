@@ -6,6 +6,8 @@
 #include "cache_manager/cache_layout/base_cache_layout.h"
 #include "models/base/attention_meta/attention_meta_creator.h"
 #include "models/common/common_model.h"
+#include "models/communicator/cp_communicator.h"
+#include "models/communicator/dcp_communicator.h"
 #include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta_creator.h"
 #include "models/eagle3/eagle3_draft_runtime.h"
 #include "modules/attention/multihead_latent_attention.h"
@@ -71,6 +73,20 @@ class DeepSeekV3DecoderLayer {
 
   std::shared_ptr<MultiHeadLatentAttention> mla_;
 
+  // Context parallelism (prefill): AllGatherKv inside the attention layer reconstructs full KV from each
+  // rank's local zigzag shard; hidden_states stay CP-local through the rest of the layer, so no separate
+  // full-hidden-state buffer is needed here.
+  int cp_size_{1};
+  int cp_rank_{0};
+  std::shared_ptr<CpCommunicator> cp_communicator_;
+
+  // Decode context parallelism: CombineDcpAttention inside the paged attention layer merges each
+  // rank's partial decode attention output+LSE; hidden_states never need a separate DCP-local
+  // buffer here (unlike PCP's cp_local_hidden_buffer), since DCP shards KV storage, not the batch.
+  int dcp_size_{1};
+  int dcp_rank_{0};
+  std::shared_ptr<DcpCommunicator> dcp_communicator_;
+
   const bool enable_full_shared_expert_;
   int layer_idx_;
   int rank_;
@@ -87,6 +103,7 @@ class DeepSeekV3DecoderLayer {
   const bool enable_shared_expert_moe_dispatch_overlap_;
   const bool enable_shared_expert_moe_overlap_;
 
+  MlaBuffers& mla_buffers_;
   TensorBuffer* const moe_buffer_;
 
   std::vector<Tensor> distributed_device_buffer_;

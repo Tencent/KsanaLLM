@@ -36,7 +36,13 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
   tp_size_ = context_->global->GetTensorParallelSize();
 
   if (context_->device->ext->IsP2PAccessSupported()) {
-    if (tp_size_ == 2 || context_->device->ext->IsFullNvLink()) {
+    // When NVLS multicast is enabled, the reduce-input IPC handle (index 1 in
+    // init_custom_communication.cpp) is intentionally not exported, so the P2P
+    // IPC custom all-reduce kernel cannot acquire valid peer device pointers and
+    // would cause an IMA.  Skip the custom layer entirely; ReduceSum falls back
+    // to TRT (for small messages) or NCCL (for large messages).
+    if (!context_->device->ext->IsMulticastSupported() && (tp_size_ == 2 || context_->device->ext->IsFullNvLink()) &&
+        context_->global->GetDcpSize() <= 1) {
       // CustomReduceSumLayer for tensor parallelism
       InitTensorParaCustomAllReduceSumLayer(input, runtime_config);
     }
@@ -56,6 +62,13 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
           kTrtReduceThreshold = 0;
         }
       }
+    }
+    // TRT AllReduce relies on IPC buffers shared among TP ranks.  Custom AllReduce
+    // skips IPC setup in DCP mode (GetDcpSize() > 1), so those peer handles are
+    // never registered.  Disable TRT AllReduce as well to avoid stale IPC pointers
+    // corrupting tensors in subsequent FFN layers.
+    if (context_->global->GetDcpSize() > 1) {
+      kTrtReduceThreshold = 0;
     }
     if (kTrtReduceThreshold > 0) {
       // TrtReduceSumLayer for tensor parallelism
@@ -82,7 +95,10 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
 
 void ModelCommunicator::InitTensorParaCustomAllReduceSumLayer(Tensor* input, const RuntimeConfig& runtime_config) {
   size_t max_size = input->GetTotalBytes();
-  size_t largest_part = max_size / tp_size_ + max_size % tp_size_;
+  // Add 16 * tp_size_ safety margin: 2-stage reduces with packed_t<P> (16 bytes)
+  // and calculates scratch needs as 16 * (ceil(S/tp) + S%tp) where S = bytes/16.
+  // Allocating floor(M/tp)+M%tp can be up to 16*(tp-1) bytes short.
+  size_t largest_part = max_size / tp_size_ + max_size % tp_size_ + 16 * tp_size_;
   size_t signal_sz = sizeof(llm_kernels::nvidia::Signal) + largest_part;
   Stream* stream = &(context_->device->GetMemoryManageStream());
 
@@ -159,17 +175,21 @@ Status ModelCommunicator::AllGather(const std::vector<Tensor>& input_tensors, st
 }
 
 Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
-                                    bool is_multi_token_forward, bool use_custom) {
+                                    bool is_multi_token_forward, bool use_custom, const NCCLSubComm* sub_comm) {
 #ifdef ENABLE_CUDA
   const size_t data_size = input_tensors[0].GetTotalBytes();
-  if (use_custom && tp_trt_all_reduce_sum_layer_ != nullptr && data_size <= kTrtReduceThreshold) {
+  // sub_comm (CP's ATTN_TP group) is a plain ncclComm_t the custom/TRT layers were never set up for
+  // (they bind to this ModelCommunicator's own node-wide IPC/signal buffers at construction) --
+  // route straight to plain NCCL allreduce whenever one is given, regardless of use_custom/size.
+  if (sub_comm == nullptr && use_custom && tp_trt_all_reduce_sum_layer_ != nullptr &&
+      data_size <= kTrtReduceThreshold) {
     STATUS_CHECK_RETURN(tp_trt_all_reduce_sum_layer_->Forward(&input_tensors[0], &output_tensors[0]));
-  } else if (use_custom && tp_custom_all_reduce_sum_layer_ != nullptr &&
+  } else if (sub_comm == nullptr && use_custom && tp_custom_all_reduce_sum_layer_ != nullptr &&
              !(select_all_reduce_by_size_ && data_size > kAllReduceThreshold)) {
     // custom all reduce may hang in dynamic buffer mode, disable it temporarily. Reopen it after this bug fixed.
     STATUS_CHECK_RETURN(tp_custom_all_reduce_sum_layer_->Forward(&input_tensors[0], &output_tensors[0]));
   } else {
-    STATUS_CHECK_RETURN(nccl_all_reduce_sum_layer_->Forward(&input_tensors[0], &output_tensors[0]));
+    STATUS_CHECK_RETURN(nccl_all_reduce_sum_layer_->Forward(&input_tensors[0], &output_tensors[0], {}, sub_comm));
   }
 
   if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {

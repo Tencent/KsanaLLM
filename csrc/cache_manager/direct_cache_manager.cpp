@@ -34,9 +34,7 @@ DirectCacheManager::DirectCacheManager(const CacheManagerConfig& cache_manager_c
   }
 }
 
-DirectCacheManager::~DirectCacheManager() {
-  KLLM_LOG_DEBUG << "DirectCacheManager destroyed.";
-}
+DirectCacheManager::~DirectCacheManager() { KLLM_LOG_DEBUG << "DirectCacheManager destroyed."; }
 
 bool DirectCacheManager::TryReserveDummyPage(DirectCachedBlock* /*cached_block*/, int /*memory_block_id*/) {
   return false;
@@ -86,7 +84,9 @@ size_t DirectCacheManager::GetRequestStepBlockNumber(int64_t req_id, size_t inpu
   if (it == cached_requests_.end()) {
     KLLM_THROW(FormatStr("Get step block num of req error, req %d is not exist.", req_id));
   }
-  const size_t block_token_num = cache_manager_config_.block_token_num;
+  // dcp_size==1 outside DCP, so this is identical to cache_manager_config_.block_token_num there.
+  // See CacheManagerInterface::GetRequestStepBlockNumber's doc comment for why DCP scales this.
+  const size_t block_token_num = cache_manager_config_.block_token_num * cache_manager_config_.dcp_size;
   // 统一 draft 的计数接口
   // input 和 draft_token_num 分别按 block 向上取整，保证 draft lookahead 使用独立 block。
   // hook fast-path 与 backend fallback 都走这个入口，避免 pd_v2 dispatcher 两侧 block 计数不一致。
@@ -103,7 +103,8 @@ size_t DirectCacheManager::GetRequestStepBlockNumberForOneNextToken(int64_t req_
   if (it == cached_requests_.end()) {
     KLLM_THROW(FormatStr("Get step block number for req %d error, req not exist.", req_id));
   }
-  return ((it->second->kvcached_token_num + 1) % cache_manager_config_.block_token_num == 0) ? 1 : 0;
+  const size_t block_token_num = cache_manager_config_.block_token_num * cache_manager_config_.dcp_size;
+  return ((it->second->kvcached_token_num + 1) % block_token_num == 0) ? 1 : 0;
 }
 
 Status DirectCacheManager::GetRequestPrefixBlockNumber(int64_t req_id, const std::vector<int>& input_token_ids,
@@ -116,7 +117,7 @@ Status DirectCacheManager::GetRequestPrefixBlockNumber(int64_t req_id, const std
 
   shared_token_num = 0;
   shared_block_num = 0;
-  const size_t block_token_num = cache_manager_config_.block_token_num;
+  const size_t block_token_num = cache_manager_config_.block_token_num * cache_manager_config_.dcp_size;
   unique_block_num = (check_token_num + block_token_num) / block_token_num;
   return Status();
 }
@@ -175,19 +176,31 @@ Status DirectCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
   // SWA resource check BEFORE FA allocation to avoid any rollback.
   // Compute the SWA positions that should be bound in this round, using the known
   // post-allocation FA count (old_size + block_num) without actually allocating first.
+  //
+  // SWA is NOT round-robin sharded across DCP ranks like the primary FA/C4/C128 pool: every rank
+  // independently stores its own COMPLETE sliding-window history (see the comment above
+  // GetSwaPoolTokenPos in deepseek_v4_mqa_builder.cpp -- there is no cross-rank AllGather/merge
+  // for SWA). But block_num (and cached_blocks.size()) are counted in DCP-scaled FA units, where
+  // one unit spans block_token_num*dcp_size global tokens. Scale SWA's position space by dcp_size
+  // here so every dcp-scaled FA position maps to dcp_size independent virtual SWA block slots
+  // (encoded below as fa_block_id*dcp_size+sub_index) -- each covering exactly block_token_num
+  // tokens, matching the model side's un-scaled addressing. Without this, a single physical SWA
+  // block ends up holding dcp_size different tokens that alias onto the same offset and overwrite
+  // each other once history exceeds one DCP-scaled span (dcp_size==1 makes this a no-op).
+  const size_t dcp_size = std::max<size_t>(cache_manager_config_.dcp_size, 1);
   std::vector<int> positions_to_allocate;
   if (swa_cache_manager_ != nullptr) {
-    // swa_right_block = total FA blocks AFTER this allocation round.
-    const size_t swa_right_block = cached_request->cached_blocks.size() + block_num;
+    // swa_right_block = total virtual SWA block positions AFTER this allocation round.
+    const size_t swa_right_block = (cached_request->cached_blocks.size() + block_num) * dcp_size;
+    const size_t swa_cur_block = cached_request->cached_blocks.size() * dcp_size;
     const size_t sliding_window_blocks =
         (cache_manager_config_.sliding_window_size + cache_manager_config_.block_token_num - 1) /
             cache_manager_config_.block_token_num +
         1;
-    const size_t minimum_swa_block_num = std::min(block_num, sliding_window_blocks);
+    const size_t minimum_swa_block_num = std::min(block_num * dcp_size, sliding_window_blocks);
 
-    if (swa_cache_manager_->GetAllocatableSWACache(req_id, cached_request->cached_blocks.size(), swa_right_block,
-                                                   minimum_swa_block_num, /*disable_swa_block_num_adjust*/ false,
-                                                   positions_to_allocate,
+    if (swa_cache_manager_->GetAllocatableSWACache(req_id, swa_cur_block, swa_right_block, minimum_swa_block_num,
+                                                   /*disable_swa_block_num_adjust*/ false, positions_to_allocate,
                                                    cached_request->swa_window_fa_block_ids) < 0) {
       return Status(RET_OUT_OF_DEVICE_MEMORY,
                     FormatStr("GetAllocatableSWACache for req %d failed, no enough SWA blocks.", req_id));
@@ -198,9 +211,8 @@ Status DirectCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
   if (mamba_cache_manager_ != nullptr) {
     Status status = mamba_cache_manager_->AllocateRequestMambaBlock(req_id, mamba_kv_cache_block_id);
     if (!status.OK()) {
-      return Status(status.GetCode(),
-                    FormatStr("Allocate mamba working block for req %d failed: %s", req_id,
-                              status.GetMessage().c_str()));
+      return Status(status.GetCode(), FormatStr("Allocate mamba working block for req %d failed: %s", req_id,
+                                                status.GetMessage().c_str()));
     }
   }
 
@@ -220,14 +232,19 @@ Status DirectCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
     return Status();
   }
 
-  // Allocate SWA blocks at the queried positions and record them in the window tracking arrays.
+  // Allocate SWA blocks at the queried (virtual) positions and record them in the window tracking
+  // arrays. pos is a virtual SWA index (see the scaling comment above): recover the real FA block
+  // via pos/dcp_size, and encode a distinct virtual_fa_block_id per sub-index so dcp_size virtual
+  // SWA blocks bound to the same real FA block don't collide as the same SWACacheManager key.
   for (int pos : positions_to_allocate) {
-    const size_t fa_block_id = cached_request->cached_blocks[pos]->block_id;
-    int swa_mem_id = swa_cache_manager_->AllocateSWABlock(req_id, fa_block_id, static_cast<size_t>(pos));
+    const size_t real_fa_pos = static_cast<size_t>(pos) / dcp_size;
+    const size_t fa_block_id = cached_request->cached_blocks[real_fa_pos]->block_id;
+    const size_t virtual_fa_block_id = fa_block_id * dcp_size + (static_cast<size_t>(pos) % dcp_size);
+    int swa_mem_id = swa_cache_manager_->AllocateSWABlock(req_id, virtual_fa_block_id, static_cast<size_t>(pos));
     if (swa_mem_id < 0) {
       return Status(RET_OUT_OF_DEVICE_MEMORY, FormatStr("AllocateSWABlock at pos %d for req %d failed.", pos, req_id));
     }
-    cached_request->swa_window_fa_block_ids.push_back(fa_block_id);
+    cached_request->swa_window_fa_block_ids.push_back(virtual_fa_block_id);
     cached_request->swa_window_block_idxs.push_back(static_cast<size_t>(pos));
   }
 
@@ -313,6 +330,10 @@ Status DirectCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
   }
 
   DirectCachedRequest* cached_request = it->second.get();
+  // swa_window_block_idxs (idxs below) holds virtual SWA block indices that are already un-scaled
+  // (AllocateRequestBlocks expands each DCP-scaled FA position into dcp_size independent virtual
+  // SWA slots, see its comment): one index unit covers exactly the physical block_token_num
+  // global tokens, regardless of dcp_size. Do not scale by dcp_size here.
   const size_t block_token_num = cache_manager_config_.block_token_num;
 
   // Compute the SWA window left boundary block index.

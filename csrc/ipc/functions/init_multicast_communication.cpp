@@ -6,13 +6,13 @@
 
 #ifdef ENABLE_MULTICAST
 
-#include "ipc/core/ipc_func_serialization.h"
-#include "utils/logger.h"
-#include "utils/ret_code.h"
-#include "utils/status.h"
-#ifdef ENABLE_CUDA
-#  include "device/nvidia/cuda_utils.h"
-#endif
+#  include "ipc/core/ipc_func_serialization.h"
+#  include "utils/logger.h"
+#  include "utils/ret_code.h"
+#  include "utils/status.h"
+#  ifdef ENABLE_CUDA
+#    include "device/nvidia/cuda_utils.h"
+#  endif
 
 namespace ksana_llm {
 
@@ -39,7 +39,7 @@ Status InitMulticastCommunicationCallable::Call(const IpcRequest* request, IpcRe
     return Status();
   }
 
-#ifdef ENABLE_CUDA
+#  ifdef ENABLE_CUDA
   const InitMulticastCommunicationRequest* real_req =
       reinterpret_cast<const InitMulticastCommunicationRequest*>(request);
   auto nvls_mcast_memory = NvlsMcastMemory::GetInstance();
@@ -73,16 +73,20 @@ Status InitMulticastCommunicationCallable::Call(const IpcRequest* request, IpcRe
       }
     } else if (real_req->broadcast_id == node_device_num + 1) {
       nvls_mcast_memory->InitMcastMemory();
-      // Overwrite the custom allreduce input handle with the peer unicast address
+      // Save original IPC device pointers before overwriting with UC VAS.
+      // CustomAllReduceSumLayer::ForwardT restores from this backup so the P2P
+      // kernel always receives valid device pointers instead of NVLS UC VAS.
       void** peer_input_handles = context_->device->ext->GetCustomAllReduceInputs();
+      void** peer_input_backup = context_->device->ext->GetCustomAllReduceInputsBackup();
       for (int peer = 0; peer < node_device_num; peer++) {
+        peer_input_backup[peer] = peer_input_handles[peer];
         peer_input_handles[peer] = reinterpret_cast<void*>(nvls_mcast_memory->GetNvlsHandle()->peer_uc_vas[peer]);
       }
       // Close IPC socket
       NcclIpcSocketClose(nccl_ipc_socket);
     }
   }
-#endif
+#  endif
   return Status();
 }
 

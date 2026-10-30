@@ -10,9 +10,16 @@ namespace ksana_llm {
 
 template <typename T>
 Status NcclAllGatherLayer::ForwardT(const Tensor& local, Tensor& output, const Tensor* permute_buf,
-                                    const LayerExecContext& exec_ctx) {
-  size_t tp_size = context_->global->GetTensorParallelSize();
-  if (tp_size == 1) {
+                                    const LayerExecContext& exec_ctx, const NCCLSubComm* sub_comm) {
+  // CP/DCP sub-groups gather over their own communicator and rank count instead of the node-wide
+  // TP ones; a sub-group stays identity-sized (world_size 1, comm nullptr) while CP is disabled.
+  ncclComm_t comm = context_->device->ext->GetNCCLParam().nccl_comm;
+  size_t group_size = context_->global->GetTensorParallelSize();
+  if (sub_comm != nullptr) {
+    comm = sub_comm->comm;
+    group_size = sub_comm->world_size;
+  }
+  if (group_size <= 1 || comm == nullptr) {
     return Status();
   }
   bool gather_along_dim_0 = (permute_buf == nullptr);
@@ -35,7 +42,7 @@ Status NcclAllGatherLayer::ForwardT(const Tensor& local, Tensor& output, const T
     NCCL_CHECK(ncclGroupStart());
     ncclResult_t ncclError =
         ncclAllGather(reinterpret_cast<const void*>(local.GetPtr<void>()), output_ptr, local.GetElementNumber(),
-                      GetNcclDataType(inter_data_type_), context_->device->ext->GetNCCLParam().nccl_comm, *stream);
+                      GetNcclDataType(inter_data_type_), comm, *stream);
     if (ncclError != ncclSuccess) {
       KLLM_LOG_ERROR << fmt::format("NCCL error: {}\n", ncclGetErrorString(ncclError));
       return Status(RetCode::RET_INFER_FAILED, "NCCL error");
@@ -44,17 +51,17 @@ Status NcclAllGatherLayer::ForwardT(const Tensor& local, Tensor& output, const T
   }
 
   if (gather_along_dim_0) {
-    output.shape = {tp_size * h, w_per};
+    output.shape = {group_size * h, w_per};
   } else {
-    InvokePermute<T>(permute_buf->GetPtr<void>(), output.GetPtr<void>(), {tp_size, h, w_per}, {1, 0, 2}, *stream);
-    output.shape = {h, tp_size * w_per};
+    InvokePermute<T>(permute_buf->GetPtr<void>(), output.GetPtr<void>(), {group_size, h, w_per}, {1, 0, 2}, *stream);
+    output.shape = {h, group_size * w_per};
   }
   return Status();
 }
 
 Status NcclAllGatherLayer::Forward(const Tensor* local, Tensor* output, const Tensor* permute_buf,
-                                   const LayerExecContext& exec_ctx) {
-  DISPATCH_BY_3_DTYPE(inter_data_type_, ForwardT, *local, *output, permute_buf, exec_ctx);
+                                   const LayerExecContext& exec_ctx, const NCCLSubComm* sub_comm) {
+  DISPATCH_BY_3_DTYPE(inter_data_type_, ForwardT, *local, *output, permute_buf, exec_ctx, sub_comm);
 }
 
 }  // namespace ksana_llm

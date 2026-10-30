@@ -135,6 +135,16 @@ struct BatchState {
   std::unordered_map<int64_t, StoppedReqInfo> async_stoped_reqs;
   std::unordered_map<int64_t, std::shared_ptr<InferRequest>> async_recomputed_reqs;
 
+  // Requests whose RecomputeRequest re-admission into waiting_queue was parked because
+  // their prefix-cache cached_request destruction was itself deferred (pending an
+  // in-flight async global-cache put) -- see ContinuousBatchingStrategy::SyncRecomputeRequest
+  // and the pending_recompute_after_put drain in ContinuousBatchingStrategy::Schedule.
+  // Re-admitting immediately would let ProcessWaitingQueue's first-prefill-step
+  // GetRequestPrefixBlockNumber call find the still-kRunning stale cached_request and trip
+  // its state guard. Moved into waiting_queue once GlobalCachePutTracker::IsDeferred(req_id)
+  // reports the real destroy has run.
+  std::unordered_map<int64_t, std::shared_ptr<InferRequest>> pending_recompute_after_put;
+
   // To guard queue.
   std::mutex queue_mutex;
 

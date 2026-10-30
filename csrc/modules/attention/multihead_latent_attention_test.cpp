@@ -249,8 +249,8 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
       }
     }
     AssignFromVector(hidden_buffer_tensors_0[0], input_data, context_);
-    Status status = mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, nullptr, is_multi_token_forward,
-                                  *forwarding_context_);
+    Status status = mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, nullptr, nullptr,
+                                  is_multi_token_forward, *forwarding_context_);
     // Fail fast on a runtime kernel failure (e.g. XpuPagedMlaAttention ret!=0). Without this the
     // test would proceed to compare an unwritten output buffer against the hardcoded expectation,
     // surfacing a confusing numeric-mismatch instead of the real error. EXPECT (not ASSERT) because
@@ -573,7 +573,12 @@ class MlaTest : public testing::Test {
     AttentionBackendManager::GetInstance()->Initialize();
     const auto& env = Singleton<Environment>::GetInstance();
     context = std::make_shared<Context>();
-    context->global.reset(new GlobalContext(1, 1, 1, env));
+    // Kunlun single-card tests load weights captured from a real 8-card deployment (head shard =
+    // 64/8 = 8) but run on one card. GetAttentionWeightShardSize() (= tp/(dp*cp)) now drives
+    // head_num_per_tp, so the GlobalContext tp must match that weight head shard (8) -- otherwise
+    // head_num_per_tp becomes 64 and mismatches the weight head dim (8), failing the bmm shape
+    // check. CUDA tests keep tp=1 (their attn_tensor_parallel_size is 1 too).
+    context->global.reset(new GlobalContext(is_kunlun_test ? 8 : 1, 1, 1, env));
     context->global->InitDistributedConfig();
 
     context->device = std::make_shared<DeviceContext>(1);

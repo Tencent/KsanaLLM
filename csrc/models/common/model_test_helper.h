@@ -73,9 +73,9 @@ class FakeModel {
                   model_config.rope_scaling_factor_config.xdrope_section.data(), 4 * sizeof(int), MEMCPY_HOST_TO_DEVICE,
                   context_->device->GetMemoryManageStream());
     }
-    model_creation_config.Init(runtime_config, buffers_.cos_sin_cache_tensor_, buffers_.compress_cos_sin_cache_tensor_,
-                               model_run_config.position_encoding, reuse_prefix_config, layer_num_on_node,
-                               mrotary_section_tensor_.GetPtr<const int>(),
+    model_creation_config.Init(runtime_config, context_, buffers_.cos_sin_cache_tensor_,
+                               buffers_.compress_cos_sin_cache_tensor_, model_run_config.position_encoding,
+                               reuse_prefix_config, layer_num_on_node, mrotary_section_tensor_.GetPtr<const int>(),
                                xdrotary_section_tensor_.GetPtr<const int>());
 
     model_->CreateLayers(layer_creation_context_, model_creation_config);

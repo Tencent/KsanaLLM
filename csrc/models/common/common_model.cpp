@@ -202,7 +202,7 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
                 MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
   }
   bool reuse_prefix_config = prefix_caching_enabled_ || speculative_decoding_enabled_;
-  model_creation_config.Init(runtime_config_, model_buffers_.cos_sin_cache_tensor_,
+  model_creation_config.Init(runtime_config_, context_, model_buffers_.cos_sin_cache_tensor_,
                              model_buffers_.compress_cos_sin_cache_tensor_, model_run_config_.position_encoding,
                              reuse_prefix_config, layer_num_on_node, mrotary_section_tensor_.GetPtr<const int>(false),
                              xdrotary_section_tensor_.GetPtr<const int>(false));
@@ -280,10 +280,19 @@ Status CommonModel::LmHeadPost(ForwardingContext& forwarding_context,
 
   if (!assemble_already_done) {
 #ifdef ENABLE_CUDA
-    auto* typed = static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get());
-    STATUS_CHECK_RETURN(typed->Forward(&residual_buffer[0],
-                                       &forwarding_context.GetModelInput()->logits_idx_uint64_tensor,
-                                       &hidden_buffer_tensors_0[0]));
+    const Tensor& logits_idx = forwarding_context.GetModelInput()->logits_idx_uint64_tensor;
+    if (logits_idx.GetElementNumber() == 0) {
+      // PCP: a CP rank that does not own this step's sampled position legitimately has zero accepted
+      // tokens here (ModelInput::PrepareInputIds only registers a logits row on cp_rank 0). Every
+      // other caller of AssembleTokensHiddenLayer always has at least one accepted token, so its
+      // kernel is not guaranteed to handle batch_size == 0 -- skip the launch and produce the
+      // (correctly empty) output shape by hand instead of exercising that untested path.
+      hidden_buffer_tensors_0[0].shape = {0, residual_buffer[0].shape[1]};
+      hidden_buffer_tensors_0[0].dtype = residual_buffer[0].dtype;
+    } else {
+      auto* typed = static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get());
+      STATUS_CHECK_RETURN(typed->Forward(&residual_buffer[0], &logits_idx, &hidden_buffer_tensors_0[0]));
+    }
 #elif defined(ENABLE_ACL)
     STATUS_CHECK_RETURN(static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get())
                             ->Forward(&residual_buffer[0], &forwarding_context.GetModelInput()->last_token_index_tensor,
@@ -741,10 +750,19 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     // assemble last token
     // The input is stored in `residual_buffer`.
 #ifdef ENABLE_CUDA
-    auto* typed = static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get());
-    STATUS_CHECK_RETURN(typed->Forward(&residual_buffer[0],
-                                       &forwarding_context.GetModelInput()->logits_idx_uint64_tensor,
-                                       &hidden_buffer_tensors_0[0]));
+    const Tensor& logits_idx = forwarding_context.GetModelInput()->logits_idx_uint64_tensor;
+    if (logits_idx.GetElementNumber() == 0) {
+      // PCP: a CP rank that does not own this step's sampled position legitimately has zero accepted
+      // tokens here (ModelInput::PrepareInputIds only registers a logits row on cp_rank 0). Every
+      // other caller of AssembleTokensHiddenLayer always has at least one accepted token, so its
+      // kernel is not guaranteed to handle batch_size == 0 -- skip the launch and produce the
+      // (correctly empty) output shape by hand instead of exercising that untested path.
+      hidden_buffer_tensors_0[0].shape = {0, residual_buffer[0].shape[1]};
+      hidden_buffer_tensors_0[0].dtype = residual_buffer[0].dtype;
+    } else {
+      auto* typed = static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get());
+      STATUS_CHECK_RETURN(typed->Forward(&residual_buffer[0], &logits_idx, &hidden_buffer_tensors_0[0]));
+    }
 #elif defined(ENABLE_ACL)
     STATUS_CHECK_RETURN(static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get())
                             ->Forward(&residual_buffer[0], &forwarding_context.GetModelInput()->last_token_index_tensor,
@@ -808,10 +826,15 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     // assemble last token
     // The input is stored in `residual_buffer`.
 #ifdef ENABLE_CUDA
-    auto* typed = static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get());
-    STATUS_CHECK_RETURN(typed->Forward(&residual_buffer[0],
-                                       &forwarding_context.GetModelInput()->logits_idx_uint64_tensor,
-                                       &hidden_buffer_tensors_0[0]));
+    const Tensor& logits_idx = forwarding_context.GetModelInput()->logits_idx_uint64_tensor;
+    if (logits_idx.GetElementNumber() == 0) {
+      // PCP: see the assemble_early branch above for why this is a legitimate zero-batch case.
+      hidden_buffer_tensors_0[0].shape = {0, residual_buffer[0].shape[1]};
+      hidden_buffer_tensors_0[0].dtype = residual_buffer[0].dtype;
+    } else {
+      auto* typed = static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get());
+      STATUS_CHECK_RETURN(typed->Forward(&residual_buffer[0], &logits_idx, &hidden_buffer_tensors_0[0]));
+    }
 #elif defined(ENABLE_ACL)
     STATUS_CHECK_RETURN(static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get())
                             ->Forward(&residual_buffer[0], &forwarding_context.GetModelInput()->last_token_index_tensor,

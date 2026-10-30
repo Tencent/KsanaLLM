@@ -11,6 +11,7 @@
 #include "layers/paged_sparse_mla_indexer_layer.h"
 #include "models/base/forwarding_context.h"
 #include "models/base/layer_creation_context.h"
+#include "models/communicator/dcp_communicator.h"
 #include "modules/basic/linear.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
@@ -27,30 +28,41 @@ class SparseMlaIndexer {
 
   // Forward pass
   // Inputs:
-  //   - x: hidden states [total_tokens, hidden_dim]
-  //   - qr: query lora output [total_tokens, q_lora_rank]
+  //   - x: hidden states [batch, seq_len, hidden_dim]
+  //   - qr: query lora output [batch, seq_len, q_lora_rank]
   //   - workspace: store intermediate results
   //   - context_use_dsa: whether to use DSA for context tokens,
   //                      if not, only need to store K into the KV cache of indexer
-  //   - latent: optional [total_tokens, head_dim]; when given it replaces x
-  //     as wk's input (the compressor's published latent on kv-source layers);
-  //     when null, wk consumes x instead
   // Outputs:
-  //   - topk_indices: top-k indices [total_tokens, topk_cols]
+  //   - topk_indices: top-k indices [batch, seq_len, n_heads, index_topk]. Under DCP (dcp_size_ > 1)
+  //     for the decode rows, this ends up holding this rank's local (per-rank-physical) top-K -- the
+  //     cross-rank-merged GLOBAL top-K is written into global_topk_positions instead, which is what
+  //     PagedSparseMlaAttentionLayer must be fed (see MultiHeadLatentAttention::Forward).
+  // DCP-only params (dcp_size_ == 1: all four are unused; pass default-constructed Tensors):
+  //   - dcp_raw_topk_indices/dcp_local_topk_scores: transient scratch for the merge (see
+  //     DcpCommunicator::MergeDcpTopK); shaped like topk_indices.
+  //   - global_topk_positions: output of the merge, GLOBAL LOGICAL positions, identical on every
+  //     rank; shaped like topk_indices.
+  //   - dcp_communicator: must be non-null when dcp_size_ > 1.
   Status Forward(const Tensor& x, const Tensor& qr, const Tensor& workspace, const bool context_use_dsa,
-                 Tensor& topk_indices, ForwardingContext& forwarding_context, const Tensor* latent = nullptr);
+                 Tensor& topk_indices, ForwardingContext& forwarding_context,
+                 const Tensor* latent,
+                 Tensor& dcp_raw_topk_indices,
+                 Tensor& dcp_local_topk_scores, Tensor& global_topk_positions,
+                 std::shared_ptr<DcpCommunicator> dcp_communicator);
 
  private:
   const int layer_idx_;
-  // False on a pure index-source layer: skip wk and the K store, read
-  // the shared indexer cache. True everywhere else.
   bool is_kv_source_ = true;
 
   // Model parameters (actively used)
   size_t n_heads_;            // number of index heads
   size_t head_dim_;           // index head dimension
+  size_t index_topk_ = 0;     // top-k value (0 when DSA indexer disabled at construction, never used then)
   uint32_t index_kpool_ = 1;  // k-pool compression
   size_t block_size_;         // block size for quantization
+  // Decode context parallelism: mirrors MultiHeadLatentAttention::dcp_size_. 1 when disabled.
+  int dcp_size_ = 1;
 
   // Layers
   std::shared_ptr<Linear> wq_b_;                       // Query projection (q_lora_rank -> n_heads * head_dim)
@@ -70,12 +82,9 @@ class SparseMlaIndexer {
   std::unique_ptr<FlashSparseMlaIndexerLayer> flash_sparse_mla_indexer_layer_;
   std::unique_ptr<PagedSparseMlaIndexerLayer> paged_sparse_mla_indexer_layer_;
 
-  // This layer's V4.1 compress ratio (1 or 2); 0 when not V4.1.
+  // DeepSeek V4.1 fields
   uint32_t v41_compress_ratio_ = 0;
   std::unique_ptr<CompressorLayer> compressor_layer_;
-
-  // Hierarchical top-k mode: 0 = off, 1 = source (publish the keep mask),
-  // 2 = consumer (restrict scores to the published candidate blocks).
   int hierarchical_mode_ = 0;
 };
 

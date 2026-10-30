@@ -220,9 +220,19 @@ void ContinuousBatchingStrategy::SyncRecomputeRequest(std::shared_ptr<InferReque
   }
 
   static constexpr bool terminate = false;
-  ResetRequest(req, Status(RET_SUCCESS, "RecomputeRequest"), terminate);
-
-  batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), req);
+  const bool destroy_deferred = ResetRequest(req, Status(RET_SUCCESS, "RecomputeRequest"), terminate);
+  if (destroy_deferred) {
+    // The cache-manager-side PrefixCachedRequest for this req_id is still alive (its
+    // destruction waits on an in-flight async global-cache put) -- re-admitting into
+    // waiting_queue right now would let ProcessWaitingQueue's first-prefill-step
+    // GetRequestPrefixBlockNumber call find that stale, still-kRunning cached_request and
+    // trip its state guard (observed: prefix_cache_manager.cpp's "expected kWaiting or
+    // kRemoteLoading" assertion). Park it; Schedule() requeues it once the real destroy has
+    // actually run (via DrainPutCompletions -> TryFinishDeferred).
+    batch_state_->pending_recompute_after_put[req->req_id] = req;
+  } else {
+    batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), req);
+  }
 }
 
 void ContinuousBatchingStrategy::StopRequest(std::shared_ptr<InferRequest> req, Status ret_status,
@@ -333,7 +343,7 @@ void ContinuousBatchingStrategy::RemoveRequestFromBatchState(const std::shared_p
   // TODO(robertyuan): request maybe moved to another batch state.
 }
 
-void ContinuousBatchingStrategy::ResetRequest(std::shared_ptr<InferRequest> req, Status ret_status, bool terminate) {
+bool ContinuousBatchingStrategy::ResetRequest(std::shared_ptr<InferRequest> req, Status ret_status, bool terminate) {
   KLLM_LOG_SCHEDULER << "ResetRequest " << req->ScheduleStateToStr() << ", ret_status:" << ret_status.ToString()
                      << ", terminate:" << terminate;
 
@@ -343,14 +353,18 @@ void ContinuousBatchingStrategy::ResetRequest(std::shared_ptr<InferRequest> req,
     req->Stop();
   }
 
-  // 若有 pending put，延迟调用 DestroyFinishedRequest，等待所有设备 put 完成后再释放 block
-  if (!global_cache_put_tracker_ || !global_cache_put_tracker_->DeferDestructionIfNeeded(req->req_id)) {
+  // 若有 pending put，延迟调用 DestroyFinishedRequest，等待所有设备 put 完成后再释放 block。
+  // 返回值告诉调用方析构是否被延迟——SyncRecomputeRequest 需要据此决定能否立即把请求
+  // 重新放回 waiting_queue（见该函数注释）。
+  const bool deferred = global_cache_put_tracker_ && global_cache_put_tracker_->DeferDestructionIfNeeded(req->req_id);
+  if (!deferred) {
     cache_manager_->DestroyFinishedRequest(req->req_id);
   }
 
   if (terminate) {
     req->Notify();
   }
+  return deferred;
 }
 
 size_t ContinuousBatchingStrategy::GetSplitFuseHoldingReqNum() const {
@@ -1020,6 +1034,25 @@ void ContinuousBatchingStrategy::Schedule(std::vector<std::shared_ptr<InferReque
   // put-done 可能在 IPC 线程入队；在 scheduler 线程统一 Drain，避免并发改 SWA LFU。
   if (global_cache_put_tracker_ != nullptr) {
     global_cache_put_tracker_->DrainPutCompletions();
+  }
+  // Requeue any SyncRecomputeRequest-parked requests whose cache-manager-side destroy has
+  // actually finished by now (DrainPutCompletions just ran TryFinishDeferred for whatever
+  // completed). Must happen every Schedule() call, not just when running_reqs is empty, so a
+  // park doesn't outlive the step in which its put finishes.
+  if (!batch_state_->pending_recompute_after_put.empty()) {
+    for (auto it = batch_state_->pending_recompute_after_put.begin();
+         it != batch_state_->pending_recompute_after_put.end();) {
+      const bool still_deferred =
+          global_cache_put_tracker_ != nullptr && global_cache_put_tracker_->IsDeferred(it->first);
+      if (still_deferred) {
+        ++it;
+        continue;
+      }
+      if (!it->second->IsStopped()) {
+        batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), it->second);
+      }
+      it = batch_state_->pending_recompute_after_put.erase(it);
+    }
   }
   // Clear batch shared prefix information
   cache_manager_->ClearBatchShared();

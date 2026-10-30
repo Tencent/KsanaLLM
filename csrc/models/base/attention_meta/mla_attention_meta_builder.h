@@ -26,7 +26,8 @@ void PrepareFlashMla(MLAAttentionMeta& mla_meta, DSAAttentionMeta& dsa_meta, MLA
 // Prepare chunked-KV offset tensors for the MLA flash (prefill) path.
 // Greedily packs consecutive requests in flash_meta.dp_reqs into chunks bounded by
 // mla_shared.max_chunked_kv_tokens, then uploads the resulting cumulative-length
-// arrays to device via async H2D memcpy.
+// arrays to device via async H2D memcpy. When flash_meta.slots is non-empty (PCP active), packs
+// one slot per chunk instead (see the function body for why slots cannot share a chunk under CP).
 // The shapes of chunk_kv_batch_starts_host, chunk_kv_cu_extend_lens_tensor, and
 // chunk_kv_cu_seq_lens_tensor reflect the actual chunk count for this batch.
 //

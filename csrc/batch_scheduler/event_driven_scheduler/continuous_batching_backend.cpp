@@ -185,7 +185,8 @@ void ContinuousBatchingBackend::UpdateWithGenerationResult(size_t multi_batch_id
                          << ", generated_tokens=" << Vector2Str(req->generated_tokens);
 
       const bool already_eos = req->IsEosGenerated();
-      if (!req->UpdateAfterInflightTaskFinished()) {
+      const bool inflight_update_ok = req->UpdateAfterInflightTaskFinished();
+      if (!inflight_update_ok) {
         req->flexible_cached_copy_tasks.clear();
         continue;
       }
@@ -385,8 +386,7 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
         const bool predecessor_result_is_pending = req->HasPendingGenerationResult();
         const bool predecessor_token_is_materialized = !req->generated_tokens.empty();
         const bool token_handoff_is_disabled = !FastPathController::GetInstance().IsEnabledAtStartup();
-        const bool inflight_capacity_is_exhausted =
-            !req->HasInflightCapacity(InferRequest::kMaxInflightDepth);
+        const bool inflight_capacity_is_exhausted = !req->HasInflightCapacity(InferRequest::kMaxInflightDepth);
         const bool cannot_build_ahead = predecessor_result_is_pending || predecessor_token_is_materialized ||
                                         token_handoff_is_disabled || inflight_capacity_is_exhausted;
         if (cannot_build_ahead) {
@@ -401,8 +401,7 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
                                          : 0;
         const bool has_generation_limit = req->sampling_config.max_new_tokens > 0;
         const bool would_reach_generation_limit =
-            generated_num + req->GetInflightCount() >=
-            static_cast<size_t>(req->sampling_config.max_new_tokens);
+            generated_num + req->GetInflightCount() >= static_cast<size_t>(req->sampling_config.max_new_tokens);
         if (has_generation_limit && would_reach_generation_limit) {
           continue;
         }
@@ -731,8 +730,7 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
                          << ", draft_tokens:" << req->draft_tokens.spec.size()
                          << ", extra_kv_tokens:" << GetAggregatedSchedulingInfo().extra_kv_tokens;
       req_step_block_num = cache_manager->GetRequestStepBlockNumber(
-          req->req_id, seq_token_num + req->draft_tokens.spec.size(),
-          GetAggregatedSchedulingInfo().extra_kv_tokens);
+          req->req_id, seq_token_num + req->draft_tokens.spec.size(), GetAggregatedSchedulingInfo().extra_kv_tokens);
 
       const size_t launch_block_threshold =
           static_cast<size_t>(std::ceil(dp_batch.running_reqs.size() * batch_scheduler_config_.launch_block_threshold));

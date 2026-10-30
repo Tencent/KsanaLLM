@@ -131,8 +131,8 @@ Status Glm5NextDecoderLayer::CommonAttn(std::vector<Tensor>& hidden_buffer_tenso
                                         std::vector<Tensor>& reduce_buffer_tensors, const bool is_multi_token_forward,
                                         ForwardingContext& forwarding_context) {
   if (mla_) {
-    return mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, tp_comm_, is_multi_token_forward,
-                         forwarding_context);
+    return mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, tp_comm_, /*cp_communicator*/ nullptr,
+                         is_multi_token_forward, forwarding_context);
   } else {
     return kda_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context);
   }

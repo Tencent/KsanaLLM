@@ -16,6 +16,7 @@
 #include "cache_manager/cache_layout/mamba_cache_layout.h"
 #include "configure/global_context.h"
 #include "configure/yaml_reader.h"
+#include "device/device_utils.h"
 #include "gtest/gtest.h"
 #include "loguru.hpp"
 #include "models/base/model_input.h"
@@ -295,6 +296,50 @@ class ScheduleConfigParserTest : public ::testing::Test {
     file << "    min_flexible_cache_num: " << min_flexible_cache_num << "\n";
     file << "    split_fuse_token_num: " << split_fuse_token_num << "\n";
     file << "    enable_auto_prefix_cache: " << (enable_prefix_caching ? "true" : "false") << "\n";
+    file << "  block_manager:\n";
+    file << "    block_token_num: 16\n";
+    file << "    reserved_device_memory_ratio: 0.01\n";
+    file << "model_spec:\n";
+    file << "  base_model:\n";
+    file << "    model_dir: \"" << model_dir.string() << "\"\n";
+
+    file.close();
+    return temp_file_path.string();
+  }
+
+  // 生成可指定并行度（tp/dp/cp/dcp）的临时 YAML，供 CP 配置校验单测使用。
+  // 只写入触发 ParseRuntimeConfig 所需的最小字段，避免其它校验掩盖 CP 校验结果。
+  std::string CreateTempYamlConfigWithCp(size_t tensor_para_size, size_t attn_data_para_size, size_t attn_cp_size,
+                                         size_t dcp_size) {
+    std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    std::string filename = "schedule_config_cp_test_" + std::to_string(test_file_counter_++) + ".yaml";
+    std::filesystem::path temp_file_path = temp_dir / filename;
+    temp_files_.push_back(temp_file_path.string());
+
+    std::filesystem::path model_dir = temp_dir / ("test_model_dir_" + std::to_string(test_file_counter_));
+    temp_dirs_.push_back(model_dir.string());
+    if (std::filesystem::exists(model_dir)) {
+      std::filesystem::remove_all(model_dir);
+    }
+    std::filesystem::create_directory(model_dir);
+
+    std::ofstream file(temp_file_path);
+    if (!file.is_open()) {
+      return "";
+    }
+
+    file << "setting:\n";
+    file << "  global:\n";
+    file << "    tensor_para_size: " << tensor_para_size << "\n";
+    file << "    pipeline_para_size: 1\n";
+    file << "    attn_data_para_size: " << attn_data_para_size << "\n";
+    file << "    attn_cp_size: " << attn_cp_size << "\n";
+    file << "    dcp_size: " << dcp_size << "\n";
+    file << "  batch_scheduler:\n";
+    file << "    max_waiting_queue_len: 100\n";
+    file << "    max_token_len: 4096\n";
+    file << "    max_step_tokens: 4096\n";
+    file << "    max_batch_size: 32\n";
     file << "  block_manager:\n";
     file << "    block_token_num: 16\n";
     file << "    reserved_device_memory_ratio: 0.01\n";
@@ -3769,6 +3814,102 @@ TEST_F(ScheduleConfigParserTest, GlobalContextCombinesMtpAndEagle3Steps) {
   EXPECT_EQ(global_context.GetDraftStepNum(), 5u);
 }
 
+// Context parallel configuration validation. ParseRuntimeConfig runs first inside
+// ParseScheduleConfig, so a rejected CP combination throws before any later check.
+// num_key_value_heads is set to 1 to skip the kv-head/tp divisibility check.
+TEST_F(ScheduleConfigParserTest, CpConfigAcceptsValidCombination) {
+  // ParseRuntimeConfig's pre-existing device_num >= tensor_parallel_size check runs
+  // unconditionally and reads the real visible device count (GetDeviceCount), which this
+  // unit test cannot mock -- skip on a runner with fewer than 2 devices rather than failing.
+  int device_num = 0;
+  GetDeviceCount(&device_num);
+  if (device_num < 2) {
+    GTEST_SKIP() << "CP config validation needs tensor_parallel_size=2, but only " << device_num
+                 << " device(s) visible.";
+  }
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/2, /*dcp=*/1);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_EQ(runtime_config.parallel_basic_config.attn_cp_size, 2u);
+  EXPECT_EQ(runtime_config.parallel_basic_config.dcp_size, 1u);
+}
+
+// CP disabled: both sizes stay 1 and the CP validation block is skipped entirely.
+TEST_F(ScheduleConfigParserTest, CpConfigAcceptsDisabledCp) {
+  // Same device_num >= tensor_parallel_size constraint as CpConfigAcceptsValidCombination
+  // above applies here too (it runs before the CP-specific checks, regardless of cp_size).
+  int device_num = 0;
+  GetDeviceCount(&device_num);
+  if (device_num < 2) {
+    GTEST_SKIP() << "CP config validation needs tensor_parallel_size=2, but only " << device_num
+                 << " device(s) visible.";
+  }
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/1, /*dcp=*/1);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+
+  EXPECT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+}
+
+// Rejected: tensor_para_size must be divisible by attn_cp_size.
+TEST_F(ScheduleConfigParserTest, CpConfigRejectsCpNotDividingTp) {
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/3, /*dcp=*/1);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+
+  EXPECT_ANY_THROW(parser_->ParseScheduleConfig(yaml_reader, *model_config));
+}
+
+// Rejected: dcp_size has to divide attn_tp_size (tp/cp = 1 here), not merely be <= it.
+TEST_F(ScheduleConfigParserTest, CpConfigRejectsDcpNotDividingAttnTp) {
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/2, /*dcp=*/2);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+
+  EXPECT_ANY_THROW(parser_->ParseScheduleConfig(yaml_reader, *model_config));
+}
+
+// Rejected: CP and DP are not supported together, because attn_tp_size is derived as
+// tp/cp for the CP group topology but tp/dp by GlobalContext.
+TEST_F(ScheduleConfigParserTest, CpConfigRejectsCpWithDataParallel) {
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/2, /*cp=*/2, /*dcp=*/1);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+
+  EXPECT_ANY_THROW(parser_->ParseScheduleConfig(yaml_reader, *model_config));
+}
+
 TEST_F(ScheduleConfigParserTest, SwaEncoderReplayAndApproxAltBothForcedOff) {
   std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, 0, false, 0, 4096, false,
                                                /*enable_swa_encoder_replay=*/true);
@@ -3825,6 +3966,7 @@ TEST_F(ScheduleConfigParserTest, SwaEncoderReplayForcedOffWhenSlidingWindowZero)
   ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
   EXPECT_FALSE(cache_config.enable_swa_encoder_replay);
 }
+
 // ── GDN prefix cache: split_fuse_token_num 必须是 block_token_num (GDN 下钉成 64) 的整数倍 ──
 // 校验在 UpdateModelConfig 里（linear_attn_snapshot_enabled = linear-attn 模型 && prefix cache 开 才算出来），
 // 故 ParseScheduleConfig 通过后还要看 UpdateModelConfig 是否抛。

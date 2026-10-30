@@ -142,7 +142,10 @@ class CommonModel : public BaseModel, public ModelDelegate {
                                 std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode);
 #endif
 
-  // Execute the lm head, and generate the logits.
+ protected:
+  // Execute the lm head, and generate the logits. Protected (not private) so a derived model can
+  // override it to insert extra pre-sampling steps and then delegate to this implementation --
+  // e.g. DeepSeekV3Model::LmHead gathers hidden states across CP ranks before calling this.
   virtual Status LmHead(ForwardingContext& forwarding_context, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                         std::vector<ForwardRequest>& forward_reqs, RunMode run_mode);
 

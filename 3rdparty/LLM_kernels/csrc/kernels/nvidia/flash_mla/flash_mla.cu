@@ -117,7 +117,7 @@ void InvokeFlashMla(CACHE_T* q, CACHE_T* k_buffer, const int seqlen_q_ori, float
                     void* b_seqlen, void* tile_scheduler_metadata_ptr, void* num_splits_ptr, void* workspace,
                     void* att_out, int batch_size, int num_heads, int kv_lora_rank, int qk_rope_head_dim, int page_size,
                     float k_scale, float v_scale, int max_blocks_per_seq, int rank, size_t block_num,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, float* out_softmax_lse_ptr) {
   // q [batch_size, seqlen_q_ori, num_heads_q, head_size_k]
   const int num_heads_q = num_heads;
   const int head_size_k = kv_lora_rank + qk_rope_head_dim;  // must 576
@@ -225,6 +225,16 @@ void InvokeFlashMla(CACHE_T* q, CACHE_T* k_buffer, const int seqlen_q_ori, float
       run_flash_mla_combine_kernel<cutlass::bfloat16_t>(params, stream);
     }
   }
+
+  // KsanaLLM addition (not upstream FlashMLA): softmax_lse_ptr is always computed as this call's
+  // own split-KV combine denominator; out_softmax_lse_ptr just optionally copies it out to a
+  // caller-owned buffer (workspace_param.softmax_lse_ptr is transient scratch inside `workspace`,
+  // not guaranteed to survive past this call). Used by KsanaLLM's decode-context-parallelism (DCP)
+  // cross-rank attention merge; nullptr (the default) skips this and costs nothing extra.
+  if (out_softmax_lse_ptr != nullptr) {
+    const size_t lse_bytes = sizeof(float) * static_cast<size_t>(batch_size) * num_heads * q_seq_per_hk;
+    cudaMemcpyAsync(out_softmax_lse_ptr, workspace_param.softmax_lse_ptr, lse_bytes, cudaMemcpyDeviceToDevice, stream);
+  }
 }
 
 #  define INVOKE_FLASH_MLA(SCALAR_T, CACHE_T, KV_DTYPE)                                                          \
@@ -232,7 +242,8 @@ void InvokeFlashMla(CACHE_T* q, CACHE_T* k_buffer, const int seqlen_q_ori, float
         CACHE_T * q, CACHE_T * k_buffer, const int seqlen_q_ori, float sm_scale, void* block_table_ptr,          \
         void* b_seqlen, void* tile_scheduler_metadata_ptr, void* num_splits_ptr, void* workspace, void* att_out, \
         int tokens_num, int num_heads, int kv_lora_rank, int qk_rope_head_dim, int page_size, float k_scale,     \
-        float v_scale, int max_blocks_per_seq, int rank, size_t block_num, cudaStream_t stream)
+        float v_scale, int max_blocks_per_seq, int rank, size_t block_num, cudaStream_t stream,                  \
+        float* out_softmax_lse_ptr)
 INVOKE_FLASH_MLA(half, half, llm_kernels::utils::KVCacheType::kAuto);
 INVOKE_FLASH_MLA(half, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);
 INVOKE_FLASH_MLA(half, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2);
@@ -271,14 +282,15 @@ void InvokeFlashMla(CACHE_T* q, CACHE_T* k_buffer, const int seqlen_q_ori, float
                     void* b_seqlen, void* tile_scheduler_metadata_ptr, void* num_splits_ptr, void* workspace,
                     void* att_out, int tokens_num, int num_heads, int kv_lora_rank, int qk_rope_head_dim, int page_size,
                     float k_scale, float v_scale, int max_blocks_per_seq, int rank, size_t block_num,
-                    cudaStream_t stream) {}
+                    cudaStream_t stream, float* out_softmax_lse_ptr) {}
 
 #  define INVOKE_FLASH_MLA(SCALAR_T, CACHE_T, KV_DTYPE)                                                          \
     template void InvokeFlashMla<SCALAR_T, CACHE_T, KV_DTYPE>(                                                   \
         CACHE_T * q, CACHE_T * k_buffer, const int seqlen_q_ori, float sm_scale, void* block_table_ptr,          \
         void* b_seqlen, void* tile_scheduler_metadata_ptr, void* num_splits_ptr, void* workspace, void* att_out, \
         int tokens_num, int num_heads, int kv_lora_rank, int qk_rope_head_dim, int page_size, float k_scale,     \
-        float v_scale, int max_blocks_per_seq, int rank, size_t block_num, cudaStream_t stream)
+        float v_scale, int max_blocks_per_seq, int rank, size_t block_num, cudaStream_t stream,                  \
+        float* out_softmax_lse_ptr)
 INVOKE_FLASH_MLA(half, half, llm_kernels::utils::KVCacheType::kAuto);
 INVOKE_FLASH_MLA(half, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);
 INVOKE_FLASH_MLA(half, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2);

@@ -5,9 +5,23 @@
 #include "models/base/layer_creation_context.h"
 
 #include "configure/environment.h"
+// ComputeCpGroupTopology is plain rank arithmetic with no CUDA dependency, so the generic layer
+// path reuses it instead of keeping a second copy of the CP grouping formula.
+#include "device/nvidia/cp_comm_group.h"
 #include "utils/singleton.h"
 
 namespace ksana_llm {
+
+LayerCpPlacement ComputeLayerCpPlacement(int device_rank, size_t attn_tp_size_for_cp, size_t cp_size, size_t dcp_size) {
+  const CpGroupTopology topo = ComputeCpGroupTopology(device_rank, static_cast<int>(attn_tp_size_for_cp),
+                                                      static_cast<int>(cp_size), static_cast<int>(dcp_size));
+  LayerCpPlacement placement;
+  placement.cp_size = topo.cp_size;
+  placement.cp_rank = topo.cp_rank;
+  placement.dcp_size = topo.dcp_size;
+  placement.dcp_rank = topo.dcp_rank;
+  return placement;
+}
 
 void LayerCreationContext::Init(std::shared_ptr<BaseWeight> base_weight_, std::shared_ptr<Context> context_, int rank_,
                                 PipelineConfig& pipeline_config_, const RuntimeConfig& runtime_config,
@@ -40,23 +54,29 @@ void LayerCreationContext::Init(std::shared_ptr<BaseWeight> base_weight_, std::s
   buffer_mgr_ = buffer_mgr;
 }
 
-void ModelCreationConfig::Init(const RuntimeConfig& runtime_config, const Tensor& cos_sin_cache_tensor_,
-                               const Tensor& compress_cos_sin_cache_tensor_, PositionEncoding position_encoding,
-                               bool reuse_prefix_caching, int layer_num_on_node, const int* mrope_section_ptr,
-                               const int* xdrope_section_ptr) {
-  Init(*Singleton<Environment>::GetInstance()->GetBaseModelConfig(), runtime_config, cos_sin_cache_tensor_,
+void ModelCreationConfig::Init(const RuntimeConfig& runtime_config, std::shared_ptr<Context> context,
+                               const Tensor& cos_sin_cache_tensor_, const Tensor& compress_cos_sin_cache_tensor_,
+                               PositionEncoding position_encoding, bool reuse_prefix_caching, int layer_num_on_node,
+                               const int* mrope_section_ptr, const int* xdrope_section_ptr) {
+  Init(*Singleton<Environment>::GetInstance()->GetBaseModelConfig(), runtime_config, context, cos_sin_cache_tensor_,
        compress_cos_sin_cache_tensor_, position_encoding, reuse_prefix_caching, layer_num_on_node, mrope_section_ptr,
        xdrope_section_ptr);
 }
 
 void ModelCreationConfig::Init(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config,
-                               const Tensor& cos_sin_cache_tensor_, const Tensor& compress_cos_sin_cache_tensor_,
-                               PositionEncoding position_encoding, bool reuse_prefix_caching, int layer_num_on_node,
-                               const int* mrope_section_ptr, const int* xdrope_section_ptr) {
-  const int size_per_head = model_config.size_per_head;
-  const int head_num_per_tp = model_config.head_num / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
-  const int num_kv_heads_per_tp =
-      DivRoundUp(model_config.num_key_value_heads, runtime_config.parallel_basic_config.attn_tensor_parallel_size);
+                               std::shared_ptr<Context> context, const Tensor& cos_sin_cache_tensor_,
+                               const Tensor& compress_cos_sin_cache_tensor_, PositionEncoding position_encoding,
+                               bool reuse_prefix_caching, int layer_num_on_node, const int* mrope_section_ptr,
+                               const int* xdrope_section_ptr) {
+  auto env = Singleton<Environment>::GetInstance();
+  auto base_cfg = env->GetBaseModelConfig();
+  const int size_per_head = base_cfg->size_per_head;
+  // Attention weights (heads, o_proj, kv_b_proj) must shard on tp/cp under CP, not tp/dp -- CP and
+  // attn-dp are mutually exclusive (enforced at config-parse time), so this is exactly the width the
+  // CP topology (ComputeLayerCpPlacement below) already uses. See GlobalContext::GetAttentionWeightShardSize.
+  const int attn_weight_shard_size = static_cast<int>(context->global->GetAttentionWeightShardSize());
+  const int head_num_per_tp = base_cfg->head_num / attn_weight_shard_size;
+  const int num_kv_heads_per_tp = DivRoundUp(model_config.num_key_value_heads, attn_weight_shard_size);
   BatchSchedulerConfig batch_scheduler_config;
   Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
 
@@ -67,8 +87,18 @@ void ModelCreationConfig::Init(const BaseModelConfig& model_config, const Runtim
   attn_config.layer_info.head_num_per_tp = head_num_per_tp;
   attn_config.layer_info.num_kv_heads_per_tp = num_kv_heads_per_tp;
   attn_config.layer_info.stride_size = (head_num_per_tp + num_kv_heads_per_tp * 2) * size_per_head;
-  attn_config.layer_info.tensor_para_size = runtime_config.parallel_basic_config.attn_tensor_parallel_size;
+  attn_config.layer_info.tensor_para_size = attn_weight_shard_size;
   attn_config.layer_info.data_para_size = runtime_config.parallel_basic_config.attn_data_parallel_size;
+
+  // CP ranks are grouped on tp/cp, so the placement has to come from the CP-specific attn_tp_size.
+  const LayerCpPlacement placement =
+      ComputeLayerCpPlacement(context->device->GetDeviceId(), context->global->GetAttentionTensorParallelSizeForCp(),
+                              context->global->GetContextParallelSize(), context->global->GetDcpSize());
+  attn_config.layer_info.cp_size = placement.cp_size;
+  attn_config.layer_info.cp_rank = placement.cp_rank;
+  attn_config.layer_info.dcp_size = placement.dcp_size;
+  attn_config.layer_info.dcp_rank = placement.dcp_rank;
+
   attn_config.layer_info.kv_cache_dtype = runtime_config.attn_backend_config.kv_cache_dtype;
   attn_config.layer_info.position_encoding = position_encoding;
   attn_config.layer_info.cos_sin_cache_ptr = std::any(cos_sin_cache_tensor_.GetPtr<void>());

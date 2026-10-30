@@ -27,6 +27,8 @@
 
 namespace ksana_llm {
 
+struct NCCLSubComm;  // Forward declaration from device/nvidia/nccl_utils.h
+
 // The collective communicator library.
 class ModelCommunicator {
  public:
@@ -36,9 +38,12 @@ class ModelCommunicator {
   // The all-gather reduce.
   Status AllGather(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors);
 
-  // The reduce-sum reduce.
+  // The reduce-sum reduce. sub_comm (CUDA only) restricts the collective to a CP ATTN_TP sub-group
+  // instead of the node-wide TP group -- see NCCLParam::attn_tp_comm; nullptr (default) keeps every
+  // existing caller's behavior unchanged. Forces the plain NCCL path (bypasses custom/TRT, which
+  // aren't wired for an arbitrary sub-communicator) whenever non-null, regardless of use_custom.
   Status ReduceSum(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
-                   bool is_multi_token_forward, bool use_custom);
+                   bool is_multi_token_forward, bool use_custom, const NCCLSubComm* sub_comm = nullptr);
 
  private:
 #ifdef ENABLE_CUDA
@@ -55,9 +60,9 @@ class ModelCommunicator {
   std::shared_ptr<TrtAllReduceSumLayer> tp_trt_all_reduce_sum_layer_;
 
   // Perf-tested threshold (bytes) for switching from trt-allreduce to custom/nccl allreduce.
-  static constexpr size_t kTrtReduceThreshold2GPU = 5 * 1024 * 1024;   // 5 MB
-  static constexpr size_t kTrtReduceThreshold4GPU = 1 * 1024 * 1024;   // 1 MB
-  size_t kTrtReduceThreshold = 0;  // set at runtime based on tp_size_
+  static constexpr size_t kTrtReduceThreshold2GPU = 5 * 1024 * 1024;  // 5 MB
+  static constexpr size_t kTrtReduceThreshold4GPU = 1 * 1024 * 1024;  // 1 MB
+  size_t kTrtReduceThreshold = 0;                                     // set at runtime based on tp_size_
 #elif defined(ENABLE_ACL)
   // The default all reduce layer.
   std::shared_ptr<HcclAllReduceSumLayer> hccl_all_reduce_sum_layer_;
