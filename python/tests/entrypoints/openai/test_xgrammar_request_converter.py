@@ -239,11 +239,7 @@ def test_completion_structured_outputs_are_forwarded():
         ("deepseek_v31", "<｜tool▁calls▁begin｜>"),
         ("deepseek_v32", "<｜DSML｜function_calls>"),
         ("deepseek_v4", "<｜DSML｜tool_calls>"),
-        # DeepSeek-V4.1 is deliberately absent: the pinned XGrammar v0.2.5 ships
-        # no template for its spaced DSML names, so it gets no structural tag.
-        # Re-add ("deepseek_v41", "<｜DSML｜ calls>") once the FetchContent pin in
-        # cmake/external/xgrammar.cmake is bumped and
-        # DeepSeekV41ToolParser.structural_tag_model is set to "deepseek_v4_1".
+        ("deepseek_v41", "<｜DSML｜ calls>"),
         ("glm47", "<tool_call>"),
         ("kimi_k2", "<|tool_calls_section_begin|>"),
         ("llama3_json", '{\\"name\\": '),
@@ -278,15 +274,16 @@ def test_strict_auto_uses_xgrammar_model_structural_tag(
     assert make_tools()[0]["function"]["parameters"] in schemas
 
 
+@pytest.mark.parametrize("tool_parser", ["deepseek_v3", "deepseek_v41"])
 @pytest.mark.parametrize("tool_choice", ["auto", None])
-def test_auto_without_strict_keeps_generation_unconstrained(tool_choice):
+def test_auto_without_strict_keeps_generation_unconstrained(tool_parser, tool_choice):
     """【测试场景】：Non-strict 工具在 auto 模式下不添加结构化生成约束。
 
     【背景与目的】：
     当 `tool_choice="auto"` 且 tools 未声明 `strict=True` 时，模型拥有自由生成的灵活性。
     验证此时不会生成 `structural_tag` 或 `json_schema`，`enable_structured_output` 保持关闭。
     """
-    converted = strict_converter("deepseek_v3").convert_chat_completion(
+    converted = strict_converter(tool_parser).convert_chat_completion(
         make_request(tools=make_tools(strict=False), tool_choice=tool_choice)
     )
 
@@ -310,27 +307,34 @@ def test_implicit_auto_with_strict_uses_model_structural_tag():
     assert "structural_tag" in converted["sampling_config"]
 
 
+@pytest.mark.parametrize(
+    "tool_parser, expected_trigger",
+    [("deepseek_v3", "<｜tool▁calls▁begin｜>"), ("deepseek_v41", "<｜DSML｜ calls>")],
+)
 @pytest.mark.parametrize("tool_choice", ["required", {
     "type": "function", "function": {"name": "get_weather"}
 }])
-def test_forced_choice_uses_native_protocol_even_without_strict(tool_choice):
+def test_forced_choice_uses_native_protocol_even_without_strict(
+    tool_parser, expected_trigger, tool_choice
+):
     """【测试场景】：强制工具选择（required 或 named）即使 non-strict 也启用模型原生协议文法引导。
 
     【背景与目的】：
     当指定必须调用工具时，即使工具未声明 strict，也需要引导模型输出协议起始控制标签。
     验证生成 `structural_tag` 且包含模型协议标签（如 `<｜tool▁calls▁begin｜>`）。
     """
-    converted = strict_converter("deepseek_v3").convert_chat_completion(
+    converted = strict_converter(tool_parser).convert_chat_completion(
         make_request(tools=make_tools(strict=False), tool_choice=tool_choice)
     )
 
     sampling_config = converted["sampling_config"]
     assert "structural_tag" in sampling_config
     assert "json_schema" not in sampling_config
-    assert "<｜tool▁calls▁begin｜>" in sampling_config["structural_tag"]
+    assert expected_trigger in sampling_config["structural_tag"]
 
 
-def test_non_strict_tool_is_schema_unconstrained_inside_active_tag():
+@pytest.mark.parametrize("tool_parser", ["deepseek_v3", "deepseek_v41"])
+def test_non_strict_tool_is_schema_unconstrained_inside_active_tag(tool_parser):
     """【测试场景】：混用 strict 与 non-strict 工具时的参数模式隔离。
 
     【背景与目的】：
@@ -348,7 +352,7 @@ def test_non_strict_tool_is_schema_unconstrained_inside_active_tag():
             },
         },
     }]
-    converted = strict_converter("deepseek_v3").convert_chat_completion(
+    converted = strict_converter(tool_parser).convert_chat_completion(
         make_request(tools=tools, tool_choice="auto")
     )
 
@@ -362,14 +366,15 @@ def test_non_strict_tool_is_schema_unconstrained_inside_active_tag():
     assert True in schemas
 
 
-def test_reasoning_mode_is_composed_by_xgrammar_model_api():
+@pytest.mark.parametrize("tool_parser", ["deepseek_v3", "deepseek_v41"])
+def test_reasoning_mode_is_composed_by_xgrammar_model_api(tool_parser):
     """【测试场景】：推理思考模式 (`thinking: True`) 与工具调用文法序列复合。
 
     【背景与目的】：
     当同时启用思考与工具时，文法顶层构建为 sequence 序列，前置引导闭合思考（`</think>`），后置引导工具通道。
     """
     converted = strict_converter(
-        "deepseek_v3", reasoning_parser="deepseek_v3"
+        tool_parser, reasoning_parser=tool_parser
     ).convert_chat_completion(
         make_request(
             tools=make_tools(strict=True),
@@ -381,6 +386,30 @@ def test_reasoning_mode_is_composed_by_xgrammar_model_api():
     payload = json.loads(converted["sampling_config"]["structural_tag"])
     assert payload["format"]["type"] == "sequence"
     assert "</think>" in converted["sampling_config"]["structural_tag"]
+
+
+@pytest.mark.parametrize("tool_parser", ["deepseek_v4", "deepseek_v41"])
+@pytest.mark.parametrize("tool_choice", ["auto", "required"])
+@pytest.mark.parametrize("parallel_tool_calls", [False, True, None])
+def test_model_structural_tag_controls_parallel_calls(
+    tool_parser, tool_choice, parallel_tool_calls
+):
+    converted = strict_converter(tool_parser).convert_chat_completion(
+        make_request(
+            tools=make_tools(), tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
+        )
+    )
+    payload = json.loads(converted["sampling_config"]["structural_tag"])
+    call_groups = [
+        item for item in walk_formats(payload)
+        if item.get("type") == "tags_with_separator"
+    ]
+    assert call_groups
+    assert all(
+        item["stop_after_first"] is (parallel_tool_calls is False)
+        for item in call_groups
+    )
 
 
 def test_kimi_k3_strict_auto_uses_local_structural_tag(monkeypatch):

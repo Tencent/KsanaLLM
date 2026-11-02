@@ -1,15 +1,12 @@
 /* Copyright 2025 Tencent Inc.  All rights reserved.
 Ref:
-https://github.com/mlc-ai/xgrammar/blob/v0.1.21/include/xgrammar/matcher.h
+https://github.com/mlc-ai/xgrammar/blob/v0.2.8/include/xgrammar/matcher.h
 
 ==============================================================================*/
 #pragma once
 
 #include <memory>
-#include <vector>
 
-#include "utils/logger.h"
-#include "utils/status.h"
 #include "xgrammar/xgrammar.h"
 
 namespace ksana_llm {
@@ -30,6 +27,8 @@ class GrammarMatcherWrapper {
   GrammarMatcherWrapper& operator=(GrammarMatcherWrapper&&) = delete;
 
   // Pure virtual methods that must be implemented by derived classes
+  // A caller-owned single int32 mask row. Null data throws std::invalid_argument;
+  // XGrammar requires batch_index=0 for this 1D storage.
   virtual bool FillNextTokenBitmask(void* bitmask_data, int batch_index = 0) = 0;
   virtual bool AcceptToken(int token_id) = 0;
   virtual void Rollback(int rollback_token_num) = 0;
@@ -38,7 +37,7 @@ class GrammarMatcherWrapper {
   virtual bool IsCompleted() const = 0;
   virtual bool IsInitialized() const = 0;
 
-  // Factory method to create appropriate matcher implementation
+  // Create the CPU XGrammar matcher.
   static std::shared_ptr<GrammarMatcherWrapper> Create(std::shared_ptr<CompiledGrammar> compiled_grammar);
 
  protected:

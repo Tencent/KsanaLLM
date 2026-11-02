@@ -173,11 +173,16 @@ TEST_F(FastPathControllerTest, Eagle3StepNumDisables) {
   EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 
-TEST_F(FastPathControllerTest, XgrammarDisables) {
-  FastPathConfigFixture f;
-  f.sched_cfg.enable_xgrammar = true;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
-  EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
+TEST_F(FastPathControllerTest, XgrammarDisablesBuildAheadForBothSchedulers) {
+  for (const auto scheduler_type : {SchedulerType::DEFAULT, SchedulerType::EVENT_DRIVEN}) {
+    SCOPED_TRACE(static_cast<int>(scheduler_type));
+    FastPathConfigFixture f;
+    f.sched_cfg.scheduler_type = scheduler_type;
+    f.sched_cfg.enable_xgrammar = true;
+    FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
+    EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
+    EXPECT_EQ(FastPathController::GetInstance().DisableReason(), "enable_xgrammar must be false");
+  }
 }
 
 TEST_F(FastPathControllerTest, SplitFuseDisables) {

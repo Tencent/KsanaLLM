@@ -101,6 +101,30 @@ namespace xblas = baidu::xpu::xblas;
 
 namespace ksana_llm {
 
+template <typename T>
+int XpuApplyTokenBitmaskInplace(xdnn::Context* ctx, T* logits, const int32_t* bitmask, int64_t num_rows,
+                                int64_t vocab_size, int64_t bitmask_stride, const int32_t* logits_indices) {
+  if (num_rows < 0 || vocab_size < 0 || bitmask_stride < 0) {
+    return -1;
+  }
+  if (num_rows == 0 || vocab_size == 0) {
+    return 0;
+  }
+  if (ctx == nullptr || logits == nullptr || bitmask == nullptr ||
+      bitmask_stride < vocab_size / 32 + (vocab_size % 32 != 0)) {
+    return -1;
+  }
+  return infer_ops::apply_token_bitmask_inplace<xdnn_t<T>, int32_t>(ctx, xcast_m(logits), bitmask, num_rows, vocab_size,
+                                                                    bitmask_stride, logits_indices);
+}
+
+template int XpuApplyTokenBitmaskInplace<float>(xdnn::Context*, float*, const int32_t*, int64_t, int64_t, int64_t,
+                                                const int32_t*);
+template int XpuApplyTokenBitmaskInplace<float16>(xdnn::Context*, float16*, const int32_t*, int64_t, int64_t, int64_t,
+                                                  const int32_t*);
+template int XpuApplyTokenBitmaskInplace<bfloat16>(xdnn::Context*, bfloat16*, const int32_t*, int64_t, int64_t, int64_t,
+                                                   const int32_t*);
+
 // ── Elementwise ops ───────────────────────────────────────────────────────────
 //
 // XSGLANG NEVER dispatches a standalone bf16/fp16 elementwise calc kernel —

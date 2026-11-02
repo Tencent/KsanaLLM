@@ -1053,6 +1053,7 @@ Status Sampler::Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& st
 }
 void Sampler::ApplyTokenBitmaskSelective(float* logits, void* bitmask_data, int vocab_size,
                                          const std::vector<size_t>& logits_offsets, Stream& stream) {
+  // TODO(ethanyczeng): batch selective rows in one launch; preserve each backend's indices semantics.
   const int bitmask_stride = (vocab_size + kBitsPerInt - 1) / kBitsPerInt;
   KLLM_LOG_DEBUG << "BitmaskSelective parameters: vocab_size=" << vocab_size
                  << ", num_requests=" << logits_offsets.size() << ", bitmask_stride=" << bitmask_stride;
@@ -1068,8 +1069,15 @@ void Sampler::ApplyTokenBitmaskSelective(float* logits, void* bitmask_data, int 
     InvokeApplyTokenBitmaskInplace<float>(request_logits, request_bitmask, nullptr, vocab_size, vocab_size,
                                           bitmask_stride, 1, stream.Get());
   }
+#elif defined(ENABLE_KUNLUN)
+  auto* ctx = static_cast<xdnn::Context*>(GetDeviceCtxPtr(context_->device.get(), stream));
+  for (size_t i = 0; i < logits_offsets.size(); ++i) {
+    float* request_logits = logits + logits_offsets[i] * vocab_size;
+    const int32_t* request_bitmask = static_cast<const int32_t*>(bitmask_data) + i * bitmask_stride;
+    XPU_CHECK(XpuApplyTokenBitmaskInplace<float>(ctx, request_logits, request_bitmask, 1, vocab_size, bitmask_stride));
+  }
 #else
-  // NPU implementation: empty implementation for now
+  // Other NPU backends do not implement token masks yet.
   KLLM_THROW("ApplyTokenBitmask is not supported on NPU.");
 #endif
 }

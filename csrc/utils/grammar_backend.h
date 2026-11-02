@@ -6,11 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_map>
-#include <vector>
 
-#include "utils/logger.h"
-#include "utils/status.h"
 #include "xgrammar/xgrammar.h"
 
 namespace ksana_llm {
@@ -37,8 +33,7 @@ class GrammarBackend {
   virtual bool IsInitialized() const = 0;
 
   // Create the backend with unique ownership. Callers decide whether the
-  // backend should subsequently be shared. Returns nullptr on unsupported
-  // platforms.
+  // backend should subsequently be shared. Returns nullptr for uninitialized vocabulary.
   static std::unique_ptr<GrammarBackend> Create(const VocabInfo& vocab_info);
 
  protected:

@@ -71,14 +71,6 @@ Status ExecutorRuntime::InitializeStructuredGeneratorFactory() {
                     << ", think_end_token_ids size: " << vocab_info.think_end_token_ids.size();
 
       auto owned_grammar_backend = GrammarBackend::Create(vocab_info);
-      if (!owned_grammar_backend) {
-        // Keep an empty factory on platforms where XGrammar is unavailable. This
-        // allows ordinary inference to start while constrained requests fail
-        // explicitly with an unsupported-constraint error.
-        KLLM_LOG_WARNING << "Grammar backend is unavailable; structured constraints are disabled";
-        generation_controller_->SetStructuredGeneratorFactory(structured_generator_factory_);
-        return Status();
-      }
       // All constraint creators for this model share one compiler and its
       // cache; the constraint type only selects the compile entry point.
       std::shared_ptr<GrammarBackend> grammar_backend(std::move(owned_grammar_backend));

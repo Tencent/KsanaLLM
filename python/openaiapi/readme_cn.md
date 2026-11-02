@@ -7,7 +7,7 @@
 
 验证快照：`4df6bb9d9ebe8529e0ddbbb3f07c8c2ec5d5c733`，2026-08-31。若本文与当前代码、测试或路由注册冲突，以可执行代码为准并同步修正文档。
 
-结构化生成的 C++ 生命周期、XGrammar v0.2.5 和扩展清单见 [XGrammar 结构化生成维护说明](../../csrc/runtime/structured_generation/README.md)。`ai_docs/code_wiki/` 用于导航和背景阅读，不替代本文件与运行时代码的事实契约。
+结构化生成的 C++ 生命周期、XGrammar v0.2.8 和扩展清单见 [XGrammar 结构化生成维护说明](../../csrc/runtime/structured_generation/README.md)。`ai_docs/code_wiki/` 用于导航和背景阅读，不替代本文件与运行时代码的事实契约。
 
 ## 1. 启动配置与已注册端点
 
@@ -58,7 +58,9 @@ setting:
     enable_xgrammar: true
 ```
 
-当前配置默认值为 `true`，但 compiler、matcher 和 bitmask 路径只在 NVIDIA/CUDA backend 实现。`enable_xgrammar=false` 或非 NVIDIA backend 下，普通推理仍能启动。约束失败时的错误语义见第 7.2 节。
+当前配置默认值为 `true`。NVIDIA/CUDA 和 Kunlun backend 共用 CPU compiler/matcher，
+Kunlun 通过 `infer_ops::apply_token_bitmask_inplace` 在设备上应用 bitmask。
+`enable_xgrammar=false` 时不注册约束。公共 compiler/matcher 不检查设备平台；尚未实现的设备 mask 算子在调用处报错，不降级为无约束生成。generator 创建失败的现有错误语义见第 7.2 节。
 
 采样参数当前默认 `do_sample=False`、`top_k=1`。需要随机采样时应显式设置 `do_sample=true` 和有效采样参数。转换器对部分数值用 truthy fallback；例如 `temperature=0` 当前不会按 0 原样保留，Reviewer 不应以请求 JSON 单独证明实际 sampling config。
 
@@ -109,6 +111,7 @@ Reasoning / Tool Parser 的 Serving 编排见第 8 节。
 | tokenizer 是 `MistralTokenizer` | `apply_mistral_chat_template()` | token ID 列表 | 使用 Mistral tokenizer 自身模板语义 |
 | `tool_call_parser=deepseek_v32` | `encoding_dsv32.encode_messages()` | 文本，再 tokenize | DS V3.2 thinking/tool-result 协议 |
 | `tool_call_parser=deepseek_v4` | `encoding_dsv4.encode_messages()` | 文本，再 tokenize | DS V4 thinking、reasoning effort、task 和工具结果合并 |
+| `tool_call_parser=deepseek_v41` | `encoding_dsv41.encode_messages()` | 文本，再 tokenize | V4.1 带空格的 DSML 协议 |
 | 其余文本模型 | `apply_hf_chat_template()` | 文本，再 tokenize | 使用显式 `--chat-template` 或 tokenizer/processor 模板 |
 | 通用多模态请求 | 多模态插件 | 空 prompt token 列表，由插件预处理 | 必须已加载插件；通常绕过普通 chat template |
 | Kimi-K3 多模态请求 | K3 direct-token + 多模态插件 | K3 token ID + 原始 messages | 当前只接受 `image_url` part，并插入 K3 image placeholder |
@@ -142,6 +145,7 @@ DeepSeek V3/V3.1 没有专属 encoder 分支，仍需使用与模型输出协议
 | DeepSeek V3.1 | tool=`deepseek_v31`；reasoning 按实际输出选择 | HF template | V3.1 Tool Parser | `deepseek_v3_1` |
 | DeepSeek V3.2 | tool=`deepseek_v32`；reasoning 按实际输出选择 | 专属 `encoding_dsv32` | DSML Tool Parser | `deepseek_v3_2` |
 | DeepSeek V4 | tool=`deepseek_v4`；reasoning=`deepseek_v4` | 专属 `encoding_dsv4` | DSML + Qwen3-style reasoning | `deepseek_v4` |
+| DeepSeek V4.1 Flash | tool=`deepseek_v41`；reasoning=`deepseek_v41` | 专属 `encoding_dsv41` | 带空格的 DSML + Qwen3-style reasoning | `deepseek_v4_1` |
 | Kimi-K2 | tool=`kimi_k2` | HF/model chat template | K2 section token Parser、历史感知 ID | XGrammar 键 `kimi`；当前无已注册 K2 Reasoning Parser |
 | Kimi-K3 | tool=`kimi_k3`；reasoning=`kimi_k3` | K3 direct-token XTML | K3 Reasoning + Tool Parser | 本仓库 local `kimi_k3` builder |
 | GLM 4.7 tool 协议 | tool=`glm47` | HF template | `<tool_call>` + typed key/value | `glm_4_7` |
@@ -162,6 +166,7 @@ CLI help 中的枚举可能滞后；Reviewer 应以 manager decorator 注册为�
 | `deepseek_v31` | `DeepSeekV31ToolParser` | `deepseek_v3_1` |
 | `deepseek_v32` | `DeepSeekV32ToolParser` | `deepseek_v3_2` |
 | `deepseek_v4` | `DeepSeekV4ToolParser` | `deepseek_v4` |
+| `deepseek_v41` | `DeepSeekV41ToolParser` | `deepseek_v4_1` |
 | `glm47` | `Glm47MoeToolParser` | `glm_4_7` |
 | `kimi_k2` | `KimiK2ToolParser` | `kimi` |
 | `kimi_k3` | `KimiK3ToolParser` | local `kimi_k3` |
@@ -178,12 +183,16 @@ CLI help 中的枚举可能滞后；Reviewer 应以 manager decorator 注册为�
 | --- | --- | --- |
 | `deepseek_r1` | `DeepSeekR1ReasoningParser` | `<think>` / `</think>` |
 | `deepseek_v3` | `DeepSeekV3ReasoningParser` | `<think>` / `</think>` |
-| `qwen3`, `glm45`, `deepseek_v4` | `Qwen3ReasoningParser` | `<think>` / `</think>` |
+| `qwen3`, `glm45`, `deepseek_v4`, `deepseek_v41` | `Qwen3ReasoningParser` | `<think>` / `</think>` |
 | `kimi_k3` | `KimiK3ReasoningParser` | `<|open|>think<|sep|>` / `<|close|>think<|sep|>`，可为多 token |
 | `arc_hunyuan_video_v2` | `ArcHunyuanVideoReasoningParser` | `<think>` / `</think>` + answer 标签 |
 | `arc_hunyuan_video_v1.1` | `ArcHunyuanVideoV11ReasoningParser` | 中文纯文本边界 |
 
 当前没有注册名 `kimi_k2` 的 Reasoning Parser。不要仅根据 CLI help 或 `utils.py` 中的兼容分支宣称它可用。
+
+对使用 `thinking` 切换思考模式的 Kimi-K2 模板，现有 `deepseek_v3` reasoning parser
+可以透传 `chat_template_kwargs.thinking=false`；不要配合强制思考状态的 `deepseek_r1`，
+否则 JSON/Regex/Grammar 的 reasoning wrapper 会等待输出中的 `</think>`，从而跳过约束。
 
 ## 6. Tool choice、Parser 与约束的关系
 
@@ -241,7 +250,7 @@ C++ `SamplingConfig::VerifyArgs()` 要求 `json_schema`、`regex`、`grammar`、
 
 ### 7.2 结构化运行时开关与后端限制
 
-YAML 开关与 NVIDIA-only 实现见第 1.3 节。当前有一个必须显式披露的错误语义缺口：约束后端不可用或 generator 创建失败时，`GenerationController::CreateGenerators()` 只记录日志，没有把失败状态返回给请求；请求可能在没有 token 约束的情况下继续生成。部署方不能把“请求成功”当作约束已生效的证明，Reviewer 也不能写成“非支持后端会明确拒绝约束请求”。该问题记录在 [已知债务](../../docs/development/known-debts.md)。
+YAML 开关与设备算子调用见第 1.3 节。当前有一个必须显式披露的错误语义缺口：generator 创建失败时，`GenerationController::CreateGenerators()` 只记录日志，没有把失败状态返回给请求；请求可能在没有 token 约束的情况下继续生成。部署方不能把“请求成功”当作约束已生效的证明。该问题记录在 [已知债务](../../docs/development/known-debts.md)。
 
 ## 8. Serving 如何编排 Reasoning 与 Tool Parser
 
@@ -386,8 +395,8 @@ Models serving 有 5 分钟缓存，当前只枚举主模型。`/health` 不属�
 | Tool Structural Tag 路由 | `python/openaiapi/tool_parsers/structural_tag.py` |
 | Kimi-K3 本地 builder | `python/openaiapi/kimi_k3_structural_tag.py` |
 | C++ generator 生命周期 | `csrc/runtime/generation_controller.cpp` |
-| XGrammar backend | `csrc/utils/nvidia/grammar_backend_nvidia.cpp` |
-| bitmask 应用 | `csrc/executor/model_sampler.cpp` |
+| XGrammar backend/matcher | 公共实现 `csrc/utils/grammar_backend.cpp`、`csrc/utils/grammar_matcher.cpp` |
+| bitmask 生成与应用 | `csrc/executor/model_sampler.cpp`；设备派发 `csrc/samplers/sampler.cpp`，Kunlun 算子 wrapper `csrc/kernels/kunlun/basic_kernel_wrapper.cpp` |
 
 Python focused tests：
 

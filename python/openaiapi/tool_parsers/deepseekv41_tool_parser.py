@@ -23,20 +23,6 @@ class DeepSeekV41ToolParser(DeepSeekV4ToolParser):
     The parsing logic, regexes and tokens are all inherited from V3.2/V4, which
     derive them from the three tag names below.
 
-    TODO(winminkong): structural tag. The XGrammar version this project pins
-    (v0.2.5) ships no template for these spaced tag names -- its builtin
-    "deepseek_v4" hardcodes the unspaced "<｜DSML｜tool_calls>" spellings -- so
-    V4.1 currently runs unconstrained generation plus post-hoc parsing: strict
-    and named tool_choice are not schema-constrained. Upstream now registers
-    "deepseek_v4_1", which shares the "deepseek_v4" builder behind a ``v4_1``
-    flag and emits exactly these spaced tags. Once the pin in
-    cmake/external/xgrammar.cmake is bumped it only takes
-
-        structural_tag_model = "deepseek_v4_1"
-
-    below; the inherited registry path in tool_parsers/structural_tag.py picks it
-    up with no other change.
-
     NOTE(winminkong): tool namespaces are NOT supported -- this parser (like the
     whole V3.2/V4 line it inherits from, and like sglang) only ever reads the
     bare invoke name. The V4.1 release reference instead qualifies the name as
@@ -51,10 +37,7 @@ class DeepSeekV41ToolParser(DeepSeekV4ToolParser):
     invoke_tag_name = " invoke"
     parameter_tag_name = " parameter"
 
-    # TODO(winminkong): set to "deepseek_v4_1" after the XGrammar pin is bumped.
-    # The pinned v0.2.5 has no such key, and an unknown key would silently drop
-    # the constraint, so nothing may be claimed here yet.
-    structural_tag_model = None
+    structural_tag_model = "deepseek_v4_1"
 
     think_start_token = "<think>"
     think_end_token = "</think>"

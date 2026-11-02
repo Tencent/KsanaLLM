@@ -29,7 +29,7 @@ file(GLOB_RECURSE draft_generator_test_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/runtime/speculative/dspark/dspark_decoder_test.cpp)
 cpp_test(draft_generator_test SRCS ${draft_generator_test_SRCS})
 
-if (WITH_CUDA)
+if (WITH_CUDA OR WITH_KUNLUN)
   cpp_test(xgrammar_generator_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/structured_generation/xgrammar/xgrammar_structured_generator_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 endif()
 

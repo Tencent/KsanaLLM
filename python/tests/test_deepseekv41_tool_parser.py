@@ -5,9 +5,7 @@
 
 V4.1 keeps the V4 DSML body but inserts a space after the DSML marker in every
 tag name, so it neither matches V4's tags nor XGrammar's builtin "deepseek_v4"
-template.  Parsing is name-driven; the structural-tag side is pending an
-XGrammar upgrade, see
-``test_v41_has_no_structural_tag_until_xgrammar_supports_it``.
+template. XGrammar uses the corresponding "deepseek_v4_1" model format.
 
 Run from the repository ``python/`` directory:
     PYTHONPATH=. python3 -m pytest tests/test_deepseekv41_tool_parser.py -q
@@ -17,6 +15,7 @@ import json
 import pytest
 
 from openaiapi.tool_parsers import ToolParserManager
+from openaiapi.openai_protocol import ChatCompletionRequest
 
 # The encoder joins the assistant content and its calls block with a blank line.
 SPACED_OUTPUT = (
@@ -141,17 +140,55 @@ def test_parse_accepts_direct_json_body():
 # Structural tag
 # ==============================================================================
 
-def test_v41_has_no_structural_tag_until_xgrammar_supports_it():
-    """The pinned XGrammar v0.2.5 ships no template for V4.1's spaced DSML names.
-
-    TODO(winminkong): upstream now registers "deepseek_v4_1", sharing
-    "deepseek_v4"'s builder behind a ``v4_1`` flag that emits exactly these
-    spaced tags.  Once the FetchContent pin in cmake/external/xgrammar.cmake is
-    bumped, set ``DeepSeekV41ToolParser.structural_tag_model = "deepseek_v4_1"``
-    (and change this assertion to match), which restores constrained tool calls
-    for V4.1.  Until then V4.1 runs unconstrained generation plus post-hoc
-    parsing, so no registry key may be claimed here.
-    """
+def test_v41_uses_xgrammar_structural_tag():
     parser_cls = ToolParserManager.get_tool_parser("deepseek_v41")
+    assert parser_cls.structural_tag_model == "deepseek_v4_1"
 
-    assert parser_cls.structural_tag_model is None
+
+@pytest.mark.parametrize("thinking", [False, True])
+def test_structural_tag_output_matches_encoder_and_parser(thinking):
+    from openaiapi import encoding_dsv41
+
+    tools = [{"type": "function", "function": {
+        "name": "lookup", "strict": True,
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string"}, "limit": {"type": "integer"}},
+            "required": ["query", "limit"], "additionalProperties": False},
+    }}]
+    mode = "thinking" if thinking else "chat"
+    messages = [{"role": "system", "content": "", "tools": tools},
+                {"role": "user", "content": "question"}]
+    prompt = encoding_dsv41.encode_messages(messages, thinking_mode=mode)
+    assert prompt.endswith("<think>" if thinking else "</think>")
+    full = encoding_dsv41.encode_messages(
+        messages + [{"role": "assistant", "content": "",
+          "reasoning_content": "plan" if thinking else "",
+          "tool_calls": [{"type": "function", "function": {
+              "name": "lookup", "arguments": '{"query":"value","limit":2}'}}]}],
+        thinking_mode=mode,
+    )
+    assert full.startswith(prompt)
+    output = full[len(prompt):]
+    parser = ToolParserManager.get_tool_parser("deepseek_v41")()
+    parser.model_structural_tag_enabled = True
+    tool_output = output.split("</think>", 1)[-1] if thinking else output
+    parsed = parser.extract_tool_calls(tool_output, request=None)
+    assert parsed.tools_called
+    assert parsed.tool_calls[0].function.name == "lookup"
+    assert json.loads(parsed.tool_calls[0].function.arguments) == {"query": "value", "limit": 2}
+
+    arguments = []
+    request = ChatCompletionRequest(model="test-model", messages=[], tools=tools)
+    previous = ""
+    for char in tool_output:
+        current = previous + char
+        delta = parser.extract_tool_calls_streaming(
+            previous_text=previous, current_text=current, delta_text=char,
+            previous_token_ids=[], current_token_ids=[], delta_token_ids=[], request=request,
+        )
+        previous = current
+        if delta and delta.tool_calls:
+            for call in delta.tool_calls:
+                if call.function and call.function.arguments:
+                    arguments.append(call.function.arguments)
+    assert json.loads("".join(arguments)) == {"query": "value", "limit": 2}

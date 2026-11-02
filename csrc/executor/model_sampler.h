@@ -12,6 +12,8 @@
 
 namespace ksana_llm {
 
+class StructuredGeneratorInterface;
+
 class ModelSampler {
  public:
   ModelSampler(std::shared_ptr<Environment> env, std::shared_ptr<Context> context);
@@ -25,6 +27,11 @@ class ModelSampler {
   std::shared_ptr<Sampler> GetSampler() const { return sampler_; }
 
  private:
+  // Build masks for a target verify chain, restoring the committed generator state.
+  static Status AppendTokenBitmasks(StructuredGeneratorInterface& generator, const SamplingRequest& sampling_req,
+                                    size_t bitmask_stride, size_t max_mask_rows, std::vector<size_t>& logits_offsets,
+                                    std::vector<int32_t>& combined_bitmask);
+
   // Build sampling request.
   void BuildSamplingRequest(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
                             std::vector<ForwardRequest>& frozen_forward_reqs,
@@ -44,9 +51,13 @@ class ModelSampler {
   // vocab size for bitmask generation
   size_t vocab_size_ = 0;
   size_t bitmask_stride_ = 0;
+  size_t max_mask_rows_ = 0;
 
-  // Pre-allocated device buffer for bitmask.
+  // Fixed maximum device capacity, allocated once when XGrammar is enabled.
   void* device_bitmask_ = nullptr;
+  // Keep the H2D source alive through sampling. FinalizeSampling completes the
+  // upload before the next LaunchSampling may reuse this staging buffer.
+  std::vector<int32_t> host_bitmask_;
 
   // Model-level flag: when true, skip the entire sampling pipeline (ArgMax, token generation).
   // Embedding models produce normalized hidden states (not logits), so sampling is meaningless.

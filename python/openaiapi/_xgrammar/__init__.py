@@ -48,7 +48,7 @@ def _find_upstream_package() -> Path:
     raise ImportError(
         "XGrammar's pure-Python structural-tag modules are unavailable. "
         "Build KsanaLLM first, or set KSANA_XGRAMMAR_PYTHON_PATH to the "
-        "xgrammar/python/xgrammar directory from the pinned v0.2.5 source."
+        "xgrammar/python/xgrammar directory from the pinned v0.2.8 source."
     )
 
 

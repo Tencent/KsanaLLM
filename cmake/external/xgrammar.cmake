@@ -8,15 +8,7 @@ include(FetchContent)
 set(XGRAMMAR_SOURCE_DIR ${THIRD_PARTY_PATH}/xgrammar)
 FetchContent_Declare(xgrammar
     GIT_REPOSITORY https://github.com/mlc-ai/xgrammar.git
-    # TODO(winminkong): v0.2.5 ships no structural-tag template for DeepSeek-V4.1's
-    # spaced DSML names, so `deepseek_v41` runs unconstrained generation plus post-hoc
-    # parsing. Upstream now registers "deepseek_v4_1", which shares the "deepseek_v4"
-    # builder behind a `v4_1` flag and emits exactly those spaced tags. Bump this tag,
-    # then set DeepSeekV41ToolParser.structural_tag_model to "deepseek_v4_1" (see
-    # python/openaiapi/tool_parsers/deepseekv41_tool_parser.py) to restore constrained
-    # tool calls. Check that openaiapi/_xgrammar still finds the three upstream modules
-    # it loads by path.
-    GIT_TAG v0.2.5
+    GIT_TAG v0.2.8
     GIT_SHALLOW TRUE
     SOURCE_DIR ${XGRAMMAR_SOURCE_DIR}
 )
@@ -38,6 +30,7 @@ set(PICOJSON_INCLUDE_DIR ${XGRAMMAR_SOURCE_DIR}/3rdparty/picojson)
 file(GLOB XGRAMMAR_SOURCES 
     "${XGRAMMAR_SOURCE_DIR}/cpp/*.cc"
     "${XGRAMMAR_SOURCE_DIR}/cpp/support/*.cc"
+    "${XGRAMMAR_SOURCE_DIR}/cpp/converter_ext/*.cc"
 )
 
 # Create static library

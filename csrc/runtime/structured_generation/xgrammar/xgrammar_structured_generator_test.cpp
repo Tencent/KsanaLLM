@@ -189,7 +189,6 @@ TEST_F(GrammarGeneratorCreatorTest, InvalidStructuralTagTest) {
 }
 
 TEST_F(GrammarGeneratorCreatorTest, CreateAllConstraintTypesTest) {
-#ifdef ENABLE_CUDA
   std::shared_ptr<GrammarBackend> backend(GrammarBackend::Create(vocab_info_));
   ASSERT_NE(backend, nullptr);
 
@@ -206,9 +205,6 @@ TEST_F(GrammarGeneratorCreatorTest, CreateAllConstraintTypesTest) {
     ASSERT_NE(generator, nullptr);
     EXPECT_EQ(generator->GetConstraintType(), type);
   }
-#else
-  GTEST_SKIP() << "XGrammar is not supported on non-CUDA platforms";
-#endif
 }
 
 TEST_F(GrammarGeneratorCreatorTest, GeneratorTokenAcceptanceTest) {
@@ -259,7 +255,6 @@ TEST_F(GrammarGeneratorCreatorTest, GeneratorTokenAcceptanceTest) {
 }
 
 TEST_F(GrammarGeneratorCreatorTest, GeneratorCompletedAndResetTest) {
-#ifdef ENABLE_CUDA
   std::shared_ptr<GrammarBackend> backend(GrammarBackend::Create(vocab_info_));
   ASSERT_NE(backend, nullptr);
   GrammarGeneratorCreator creator(backend, StructuredConstraintType::GRAMMAR);
@@ -278,13 +273,9 @@ TEST_F(GrammarGeneratorCreatorTest, GeneratorCompletedAndResetTest) {
   EXPECT_FALSE(generator->IsTerminated());
   EXPECT_TRUE(generator->AcceptToken(22));
   EXPECT_TRUE(generator->IsCompleted());
-#else
-  GTEST_SKIP() << "XGrammar is not supported on non-CUDA platforms";
-#endif
 }
 
 TEST_F(GrammarGeneratorCreatorTest, JSONSchemaUsesXGrammarStrictModeTest) {
-#ifdef ENABLE_CUDA
   std::shared_ptr<GrammarBackend> backend(GrammarBackend::Create(vocab_info_));
   ASSERT_NE(backend, nullptr);
   GrammarGeneratorCreator creator(backend, StructuredConstraintType::JSON);
@@ -307,9 +298,6 @@ TEST_F(GrammarGeneratorCreatorTest, JSONSchemaUsesXGrammarStrictModeTest) {
     }
   }
   EXPECT_FALSE(accepted_all);
-#else
-  GTEST_SKIP() << "XGrammar is not supported on non-CUDA platforms";
-#endif
 }
 
 TEST_F(GrammarGeneratorCreatorTest, GeneratorBitmaskTest) {
@@ -416,36 +404,6 @@ TEST_F(GrammarGeneratorCreatorTest, EmptySchemaTest) {
   }
 }
 
-TEST_F(GrammarGeneratorCreatorTest, GeneratorCreatorExceptionHandlingTest) {
-  // Test exception handling in GrammarGeneratorCreator constructor
-  std::vector<std::string> small_vocab = {"test", "token"};
-  int extremely_large_vocab_size = INT_MAX;  // This might cause allocation failure
-  std::vector<int> valid_stop_tokens = {0, 1};
-
-  // 创建 VocabInfo 结构体
-  VocabInfo test_vocab_info;
-  test_vocab_info.vocab = small_vocab;
-  test_vocab_info.vocab_size = extremely_large_vocab_size;
-  test_vocab_info.stop_token_ids = valid_stop_tokens;
-  test_vocab_info.initialized = true;
-  test_vocab_info.vocab_type = 0;  // RAW
-  test_vocab_info.add_prefix_space = false;
-
-  try {
-    auto large_creator = std::make_shared<GrammarGeneratorCreator>(test_vocab_info);
-    // If no exception is thrown, check if creation succeeded
-    if (large_creator) {
-      EXPECT_TRUE(true);  // Creation succeeded
-    } else {
-      // Creation failed, which is expected for invalid parameters
-      EXPECT_TRUE(true);
-    }
-  } catch (const std::exception& e) {
-    // Exception caught as expected - this tests the exception handling path
-    EXPECT_TRUE(true);  // Exception handling is working
-  }
-}
-
 TEST_F(GrammarGeneratorCreatorTest, GeneratorAcceptTokenExceptionHandlingTest) {
   if (!generator_creator_) {
     GTEST_SKIP() << "GrammarGeneratorCreator not available, skipping test";
@@ -523,7 +481,6 @@ TEST_F(GrammarGeneratorCreatorTest, FindJumpForwardTokensTest) {
 }
 
 
-#ifdef ENABLE_CUDA
 // Use the real XGrammar matcher to check observable state, rather than a mock counter.
 class GrammarRollbackTest : public testing::TestWithParam<std::pair<StructuredConstraintType, std::string>> {
  protected:
@@ -664,6 +621,5 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_pair(StructuredConstraintType::GRAMMAR, std::string(R"(root ::= "{}")")),
         std::make_pair(StructuredConstraintType::STRUCTURAL_TAG,
                        std::string(R"({"type":"structural_tag","format":{"type":"const_string","value":"{}"}})"))));
-#endif
 
 }  // namespace ksana_llm

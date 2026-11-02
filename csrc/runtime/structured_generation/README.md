@@ -1,7 +1,7 @@
 # KsanaLLM XGrammar 结构化生成维护说明
 
 本文面向维护 KsanaLLM 结构化生成、OpenAI Function Calling 和 XGrammar
-后端的开发者。当前代码固定使用 XGrammar v0.2.5，版本入口位于
+后端的开发者。当前代码固定使用 XGrammar v0.2.8，版本入口位于
 `cmake/external/xgrammar.cmake`。
 
 ## 1. 支持范围
@@ -25,6 +25,43 @@ Structural Tag 与前三类约束有一个重要区别：它描述的是完整�
 `ReasoningStructuredGenerator` 包装 Structural Tag。JSON、Regex 和 Grammar 仍沿用
 旧 reasoning-prefix Wrapper。
 
+compiler/matcher 共用 `csrc/utils/grammar_backend.cpp` 与
+`csrc/utils/grammar_matcher.cpp` 中的 XGrammar CPU 实现，通过现有公共工厂创建，
+不按设备平台区分。平台差异仅在设备 mask 算子调用处处理。
+Kunlun 采样器沿主计算流调用
+`XpuApplyTokenBitmaskInplace`，复用 `infer_ops` 的设备算子，零 bit 对应的 logit 置为
+负无穷；不将 logits 拷回 CPU。SDK 的可选 indices 只选择 logits 行，bitmask 使用紧凑请求行；
+这与 CUDA wrapper 的 indices 同时选择 logits/bitmask 行不同，不可直接互换。
+`ModelSampler` 仅在 `RunMode::kMain` 上应用目标词表 mask；CUDA MTP 和 Kunlun draft 均自由生成。
+EAGLE3 draft 的裁剪词表
+不能使用该 mask 或目标行跨度，且 draft 采样不推进 matcher 的临时前缀。
+target verify 通过 `AppendTokenBitmasks` 按本次 forward 的
+`SamplingRequest::forwarding_tokens` 逐行生成 mask；正式提交由
+`GenerationController` 和 `DefaultFilterDraftTokens` 完成。
+回退计数、异常恢复与调用顺序统一见 `StructuredGeneratorInterface`。
+当前 `FastPathController::InitializeAtStartup` 在启用 XGrammar 时禁用 executor
+build-ahead，默认调度器和 EDS 均如此。结构化请求走慢路径：`HandlePostprocess`
+内依次完成 `Sampling`（含 mask 与临时回退）和正式提交，再处理下一步，matcher 不并发写入。
+启用 XGrammar 时，设备 mask 缓冲在启动阶段按
+`max_batch_size * (1 + mtp_step_num + eagle3_step_num)` 行一次分配并复用，不动态扩容或缩容；
+DSpark 使用 `mtp_step_num`，不重复计数。PTP 服务不接结构化输出，其验证/占位行不计入
+mask 容量。结构化输出路径的 logits 写入范围与累计上传均使用此行数上界。
+每轮只上传实际有效 mask 行。CPU 上传源保留至采样完成，后续复用依赖现有
+`FinalizeSampling` 完成同步，销毁前等待设备使用结束。
+`logits_custom_length > 0` 的评分/切片行不代表生成链，因此不应用生成 grammar mask。
+
+设备 mask 字节数为
+`max_batch_size * (1 + mtp_step_num + eagle3_step_num) * ceil(vocab_size / 32) * sizeof(int32_t)`。
+DeepSeekV4 系列词表为 129,280 时，每行 mask 为 16,160 字节（15.78 KiB）。
+仓库的 DeepSeekV4.1 昆仑示例配置 `max_batch_size=256`、`mtp_step_num=1`，
+每个设备上的 ModelSampler 固定分配 8,273,920 字节，约 **7.89 MiB**；
+相同 batch 关闭 MTP 时约 3.95 MiB，使用 3 步 MTP/DSpark 时约 15.78 MiB。
+mask 不按 TP 卡数均分；实际服务配置不同需按上述公式换算。
+这里仅计算设备 mask buffer，不含 CPU staging、grammar 编译缓存或模型/KV 显存。
+
+Kunlun 当前采样器仅实现 `top_k=1`，该接入不增加随机 top-k 采样能力。
+Kimi 思考模式与 Parser 配置见 [OpenAI API 维护说明](../../../python/openaiapi/readme_cn.md)。
+
 ## 2. Strict Function Calling 链路
 
 OpenAI 请求中的 `tools[].function.strict` 在 Python API 层处理，完整链路如下：
@@ -32,11 +69,11 @@ OpenAI 请求中的 `tools[].function.strict` 在 Python API 层处理，完整�
 ```text
 ChatCompletionRequest.tools[].function.strict
   -> tool_parsers.structural_tag.build_model_tool_structural_tag()
-  -> XGrammar v0.2.5 get_model_structural_tag()
+  -> XGrammar v0.2.8 get_model_structural_tag()
      or the local Kimi-K3 XTML builder
   -> RequestConverter.sampling_config.structural_tag
   -> SamplingConfig / StructuredGeneratorConfig
-  -> GrammarBackendNvidia::CompileStructuralTag()
+  -> GrammarBackend::CompileStructuralTag()
   -> GrammarMatcherWrapper
   -> FillNextTokenBitmask() / AcceptToken()
   -> 对应模型的 ToolParser
@@ -76,12 +113,13 @@ JSON 解析。
 只有当 KsanaLLM 已有 ToolParser 且其输出语法与 XGrammar 模板完全一致时，才能设置
 `ToolParser.structural_tag_model`。
 
-| KsanaLLM ToolParser | XGrammar v0.2.5 模型键 |
+| KsanaLLM ToolParser | XGrammar v0.2.8 模型键 |
 | --- | --- |
 | `deepseek_v3` | `deepseek_r1` |
 | `deepseek_v31` | `deepseek_v3_1` |
 | `deepseek_v32` | `deepseek_v3_2` |
 | `deepseek_v4` | `deepseek_v4` |
+| `deepseek_v41` | `deepseek_v4_1` |
 | `qwen35` | `qwen_3_5` |
 | `kimi_k2` | `kimi` |
 | `kimi_k3` | local `kimi_k3` XTML builder |
@@ -93,8 +131,8 @@ XGrammar 支持但 KsanaLLM 尚无对应 ToolParser 的模板不能只靠增加�
 
 ## 5. XGrammar Python builder 的来源
 
-KsanaLLM C++ 侧直接链接 XGrammar，不安装其完整 Python native package。原因是
-XGrammar v0.2.5 的 Python 包依赖范围与当前项目的 Transformers 版本不兼容。
+KsanaLLM C++ 侧直接链接 XGrammar；请求层只需要纯 Python builder，
+沿用固定源码加载与 wheel 打包，不额外安装 Python native package。
 
 模型 Structural Tag builder 本身是纯 Python：
 
@@ -106,9 +144,9 @@ XGrammar v0.2.5 的 Python 包依赖范围与当前项目的 Transformers 版本
   `xgrammar/python/xgrammar`。
 
 除非固定版本的 XGrammar 尚未提供目标协议，否则不要在 KsanaLLM 中复制或手写模型
-模板。Kimi-K3 是当前唯一例外：XGrammar v0.2.5 registry 只有 Kimi-K2 的 `kimi`
-模板，因此 `python/openaiapi/kimi_k3_structural_tag.py` 在本仓库维护 K3 XTML
-builder，生成结果仍交给同一个 XGrammar `CompileStructuralTag()` 编译。
+模板。Kimi-K3 在 v0.2.5 接入时缺少上游模板，因此使用本地 XTML builder。
+v0.2.8 已提供 `kimi_k3`，本轮保持现有 Kimi 行为，替换前需完成协议对照。
+本地 builder 生成结果仍交给同一个 `CompileStructuralTag()` 编译。
 
 ## 6. Matcher 生命周期
 
@@ -124,27 +162,11 @@ builder，生成结果仍交给同一个 XGrammar `CompileStructuralTag()` 编�
 ### 回退调用约定
 
 现有调用入口是 `req->structured_generator->Rollback(n)`，无需新增请求参数。
-XGrammar v0.2.5 保留全部历史；构造参数 `max_rollback_tokens` 已废弃并被忽略，
+XGrammar v0.2.8 保留全部历史；构造参数 `max_rollback_tokens` 已废弃并被忽略，
 不能用它开启回退或限制历史内存。
 
-`n` 只统计成功 `AcceptToken()` 且尚未回退的 token，包括 stop token；
-拒绝的 token 不计数。`Rollback(0)` 不改变状态，负数或超出剩余已接受数量时
-抛出 `std::invalid_argument`，并保持状态不变。`Reset()` 清空回退计数。
-合法回退后，完成状态和终止状态恢复到对应历史位置；重新调用
-`FillNextTokenBitmask()` 即可获取恢复后的下一 token 掩码。
-Reasoning Wrapper 会同时恢复 reasoning 阶段和跨 token 的结束标记匹配状态。
-
-```cpp
-// Both tokens have already been accepted by this request's generator.
-// Undo them before releasing the generator or sampling the next token.
-req->structured_generator->Rollback(2);
-// The caller also restores its output token buffer and KV cache.
-```
-
-调用者必须在 `RemoveGenerator()` 释放请求的 generator 之前完成回退，并与该请求的
-采样、掩码生成串行执行。此接口仅回退约束状态，输出 token 缓冲、KV cache、
-logprobs、随机状态等仍由调用方恢复。尚未接受的草稿 token 或已跳过状态推进的
-Split Fuse 中间分块无需调用回退。新解码路径撤销已接受 token 时，应显式调用本接口。
+回退计数、异常后状态、调用顺序和调用方恢复责任统一定义在
+`StructuredGeneratorInterface` 的 `AcceptToken` / `Rollback` 接口说明中。
 
 `FindJumpForwardTokens()` 当前明确返回 `false`，主生成链路尚未接入 JumpForward。
 批量 matcher 也不在当前实现范围内。
@@ -172,7 +194,7 @@ Split Fuse 中间分块无需调用回退。新解码路径撤销已接受 token
 
 1. `ApplyStructuredGeneratorConfig`：请求是否启用结构化输出、选择了哪种约束、
    constraint spec 的长度和内容。
-2. `GrammarBackendNvidia::Compile*`：进入了哪个 XGrammar 编译入口、原始 spec、
+2. `GrammarBackend::Compile*`：进入了哪个 XGrammar 编译入口、原始 spec、
    编译后的 grammar 内存大小。
 3. `ModelDriver::HandleSchedule`：请求是否携带约束以及是否标记创建 generator。
 

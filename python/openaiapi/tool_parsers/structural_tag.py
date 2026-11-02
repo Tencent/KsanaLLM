@@ -1,6 +1,6 @@
 # Copyright 2026 Tencent Inc.  All rights reserved.
 
-"""Model-native strict tool constraints backed by XGrammar v0.2.5.
+"""Model-native strict tool constraints backed by XGrammar v0.2.8.
 
 Maintainer notes live in ``csrc/runtime/structured_generation/README.md``.
 """
@@ -115,10 +115,9 @@ def build_model_tool_structural_tag(
         ),
     )
 
+    parallel_tool_calls = getattr(request, "parallel_tool_calls", True) is not False
+
     if model == _KIMI_K3_STRUCTURAL_TAG_MODEL:
-        parallel_tool_calls = getattr(request, "parallel_tool_calls", None)
-        if parallel_tool_calls is None:
-            parallel_tool_calls = True
         if tool_choice == "required" or isinstance(
             tool_choice, ChatCompletionNamedToolChoiceParam
         ):
@@ -145,5 +144,6 @@ def build_model_tool_structural_tag(
         tools=dumped_tools,
         tool_choice=_dump_tool_choice(tool_choice),
         reasoning=reasoning,
+        parallel_tool_calls=parallel_tool_calls,
     )
     return orjson.dumps(structural_tag.model_dump(mode="json")).decode()

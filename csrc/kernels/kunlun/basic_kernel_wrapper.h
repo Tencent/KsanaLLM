@@ -390,6 +390,15 @@ template <typename T>
 int XpuWhereSelf(xpytorch::xpu::api::Context* ctx, const bool* cond, const std::vector<int64_t>& cond_shape,
                  const T* self, const T* other, T* out, const std::vector<int64_t>& self_shape);
 
+// Apply packed int32 token masks in place: zero bits set logits to -infinity.
+// Logits rows are contiguous [vocab_size]; mask rows have bitmask_stride words.
+// Optional unique device indices select logits rows only; mask row i always
+// corresponds to selected request i (the infer_ops contract).
+// Returns -1 for invalid arguments; zero rows or vocabulary is a no-op.
+template <typename T>
+int XpuApplyTokenBitmaskInplace(xdnn::Context* ctx, T* logits, const int32_t* bitmask, int64_t num_rows,
+                                int64_t vocab_size, int64_t bitmask_stride, const int32_t* logits_indices = nullptr);
+
 // multinomial: sample num_samples token indices from probability distribution
 template <typename T>
 int XpuMultinomial(xpytorch::xpu::api::Context* ctx, const T* probs, int64_t* indices, int64_t m, int64_t n,
