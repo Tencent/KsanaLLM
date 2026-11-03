@@ -532,7 +532,6 @@ struct RuntimeConfig {
   // KUNLUN forward layout: true (default) runs kMain/kNextN as ONE mixed forward (CUDA-aligned);
   // false falls back to the kContext -> kDecode split sub-forwards with staged draft row offsets
   // (the layout ACL keeps unconditionally). Configured via setting.global.enable_kunlun_mixed_forward.
-  // Backend-neutral bool: only ModelExecutor under ENABLE_KUNLUN consumes it; no-op elsewhere.
   bool enable_kunlun_mixed_forward = true;
   // Kunlun Qwen3.5 GatedDeltaNet INT8 (W8A8) 投影：yaml setting.global.enable_gdn_int8（默认关）。
   // 只 gate **GDN 的四个投影** 的载入期量化（Qwen35WeightLoader → QuantizeWeightToInt8）；

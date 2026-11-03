@@ -26,6 +26,27 @@ inline uint32_t ComputeC2RingSize() {
   return ring_size;
 }
 
+// Only ratio-2 KV source layers own C2 state. The caller validates the config and layer index.
+inline bool IsC2StateLayer(const BaseModelConfig& model_config, uint32_t global_layer) {
+  return model_config.dsv4_attn->compress_ratios[global_layer] == 2u &&
+         model_config.dsv41_attn->IsKvSourceLayer(global_layer);
+}
+
+// Count C2 state layers in this node's global layer range, including any MTP layers in the range.
+inline size_t ComputeC2LayerNum(const BaseModelConfig& model_config, size_t layer_start_on_node,
+                                size_t layer_num_on_node) {
+  KLLM_CHECK(model_config.dsv41_attn && model_config.dsv4_attn);
+  const size_t total_layer_num = model_config.dsv4_attn->compress_ratios.size();
+  KLLM_CHECK(layer_start_on_node <= total_layer_num && layer_num_on_node <= total_layer_num - layer_start_on_node);
+  size_t c2_layer_num = 0;
+  for (size_t layer = 0; layer < layer_num_on_node; ++layer) {
+    if (IsC2StateLayer(model_config, static_cast<uint32_t>(layer_start_on_node + layer))) {
+      ++c2_layer_num;
+    }
+  }
+  return c2_layer_num;
+}
+
 // The per-layer cache layout of a DeepSeek-V4.1 layer.
 class DeepSeekV41LayerCacheLayout : public BaseLayerCacheLayout {
  public:
@@ -303,6 +324,7 @@ class DeepSeekV41CompressorStateLayout : public BaseBlockCacheLayout {
                          "DeepSeekV41CompressorStateLayout requires a dsv4_attn config (dsv41 implies dsv4)");
 
     const auto& compress_ratios = model_config.dsv4_attn->compress_ratios;
+    KLLM_CHECK(static_cast<size_t>(pipeline_config.lower_layer_idx) + node_layer_num <= compress_ratios.size());
 
     size_t layer_base_offset = 0;
     for (size_t layer_index = pipeline_config.lower_layer_idx;
@@ -310,7 +332,7 @@ class DeepSeekV41CompressorStateLayout : public BaseBlockCacheLayout {
       // Only kv-source ratio-2 layers store the pair-ring state; others take no
       // space (offset 0 is a safe placeholder — the compressor only exists on
       // kv-source layers, so inactive layers never dereference it).
-      if (compress_ratios[layer_index] == 2u && dsv41_cfg->IsKvSourceLayer(static_cast<uint32_t>(layer_index))) {
+      if (IsC2StateLayer(model_config, static_cast<uint32_t>(layer_index))) {
         layer_offsets_.push_back(layer_base_offset);
         layer_base_offset += layer_state_size;
       } else {

@@ -50,9 +50,6 @@ void PrepareV41BlockIndices(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttention
                             const StandardAttentionMeta& standard_meta, const AttentionBuilderConfig& config,
                             bool is_flash) {
   const size_t batch_size = dp_reqs.size();
-#ifdef ENABLE_KUNLUN
-  mqa_meta.noncausal = config.run_mode == RunMode::kDSpark;
-#endif
   // DSpark retains a full prefix window, followed by every token in its draft block.
   const int tail_stride = static_cast<int>(MqaV41SharedAttentionMeta::kSwaSize) - !mqa_meta.noncausal;
 
@@ -84,13 +81,6 @@ void PrepareV41BlockIndices(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttention
     }
     ++r;
   }
-
-  // Hand this batch's geometry to the backend-neutral meta. Both vectors are cumulative and
-  // [batch + 1], and they are the same numbers the host `PrepareDsv4MqaMeta` computes its index
-  // rows from, so a backend that builds those rows itself is looking at the same layout.
-  mqa_meta.host_q_lods.assign(mqa_shared.cu_extend_lens_host.begin(), mqa_shared.cu_extend_lens_host.end());
-  mqa_meta.host_prefix_lods.assign(mqa_shared.cu_prefix_lens_host.begin(), mqa_shared.cu_prefix_lens_host.end());
-  mqa_meta.host_prefix_tail_rows = mqa_shared.swa_prefix_tail_block_indices_host;
 
   MemcpyAsync(mqa_shared.cu_extend_lens_tensor.GetPtr<void>(), mqa_shared.cu_extend_lens_host.data(),
               mqa_shared.cu_extend_lens_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,

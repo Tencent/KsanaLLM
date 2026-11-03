@@ -112,6 +112,7 @@ Dsv41Mqa::Dsv41Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_c
   attention_param.push_back(attn_config.layer_info.attn_scale);               // attn_scale
   attention_param.push_back(attn_config.layer_info.floor_scale);              // floor_scale
 
+#ifndef ENABLE_KUNLUN
   // Flash attention (prefill)
   std::vector<std::any> flash_attention_param = attention_param;
   flash_attention_param.push_back(true);  // is_multi_token
@@ -124,6 +125,7 @@ Dsv41Mqa::Dsv41Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_c
                                     creation_context.rank);
   flash_dsv4_attention_layer_->SetWorkspaceBuffer(
       creation_context.workspace_mgr->GetWorkspace(flash_dsv4_attention_layer_->GetWorkspaceSize()));
+#endif
 
   // Paged attention (decode)
   std::vector<std::any> paged_attention_param = attention_param;
@@ -261,9 +263,8 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
 
   // ── Indexer (index-source layers) ────────────────────────────────────────
   CREATE_BUFFER_SCOPE(topk_indices_tensors, dsv41_attn_buffer_.topk_indices_buffer);
-  Tensor& topk_indices_tensor = model_input->GetAttentionTopkOverride()
-                                   ? *model_input->GetAttentionTopkOverride()
-                                   : topk_indices_tensors[0];
+  Tensor& topk_indices_tensor =
+      model_input->GetAttentionTopkOverride() ? *model_input->GetAttentionTopkOverride() : topk_indices_tensors[0];
   if (sparse_mla_indexer_) {
     // On kv-source layers the indexer's wk consumes the compressor's published latent;
     // a pure index-source layer has no fresh latent, so wk is skipped.
@@ -293,16 +294,20 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
   const size_t q_stride = n_local_heads_ * head_dim_;
   const size_t kv_stride = head_dim_;
   Tensor attn_output = hidden_buffer_tensors_0[0].GetView({dp_total_tokens, q_stride}, dp_token_offset * q_stride);
-  Tensor& layer_kv_cache_ptr = model_input->GetSharedAttentionMeta().GetStandard()->layer_kv_cache_ptr;
-  MqaV41SharedAttentionMeta& mqa_v41_shared = *model_input->GetSharedAttentionMeta().GetMqaV41();
+  auto& shared_meta = model_input->GetSharedAttentionMeta();
 
+#ifdef ENABLE_KUNLUN
+  auto& mqa_meta = static_cast<DeepSeekV41SharedAttentionMeta&>(shared_meta).mqa_v41;
+  STATUS_CHECK_RETURN(RunDsv4Attention(paged_dsv4_attention_layer_.get(), /*unused*/ model_input->GetFlashMeta(),
+                                       mqa_meta, q_tensors[0], kv_a_tensor, attn_output, topk_indices_tensor,
+                                       shared_meta, dp_total_tokens, 0, q_stride, kv_stride));
+#else
   if (dp_context_tokens > 0) {
     auto& flash_meta = model_input->GetFlashMeta();
     auto& flash_mqa_v41 = static_cast<DeepSeekV41FlashAttentionMeta&>(flash_meta).mqa_v41;
-    STATUS_CHECK_RETURN(RunDsv4Attention(flash_dsv4_attention_layer_.get(), flash_meta, flash_mqa_v41,
-                                         q_tensors[0], kv_a_tensor, attn_output, topk_indices_tensor,
-                                         layer_kv_cache_ptr, mqa_v41_shared.layer_swa_kv_cache_ptr_tensor,
-                                         dp_context_tokens, /*token_offset*/ 0, q_stride, kv_stride));
+    STATUS_CHECK_RETURN(RunDsv4Attention(flash_dsv4_attention_layer_.get(), flash_meta, flash_mqa_v41, q_tensors[0],
+                                         kv_a_tensor, attn_output, topk_indices_tensor, shared_meta, dp_context_tokens,
+                                         /*token_offset*/ 0, q_stride, kv_stride));
   }
 
   if (dp_decode_tokens > 0) {
@@ -313,12 +318,12 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
 
       STATUS_CHECK_RETURN(RunDsv4Attention(paged_dsv4_attention_layer_.get(), *model_input->GetPagedMetas()[i],
                                            paged_mqa_v41, q_tensors[0], kv_a_tensor, attn_output, topk_indices_tensor,
-                                           layer_kv_cache_ptr, mqa_v41_shared.layer_swa_kv_cache_ptr_tensor,
-                                           current_tokens, skip_tokens, q_stride, kv_stride));
+                                           shared_meta, current_tokens, skip_tokens, q_stride, kv_stride));
 
       skip_tokens += current_tokens;
     }
   }
+#endif
 
   // Reshape for group-wise Bmm: [T_dp, n_local_heads * head_dim] → [T_dp, n_local_groups, d_per_group]
   const size_t d_per_group = q_stride / o_local_groups_;
@@ -355,16 +360,22 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
   return Status();
 }
 
-template <typename LayerT>
+template <typename LayerT, typename MetaT>
 Status Dsv41Mqa::RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta& model_input_info,
-                                  MqaV41AttentionMeta& mqa_input_info, Tensor& q_tensor, Tensor& kv_tensor,
-                                  Tensor& attn_output, Tensor& topk_indices_tensor, Tensor& layer_kv_cache_ptr,
-                                  Tensor& layer_swa_kv_cache_ptr_tensor, size_t token_count, size_t token_offset,
-                                  size_t q_stride, size_t kv_stride) {
-  Tensor current_q = q_tensor.GetView({token_count, q_stride}, token_offset * q_stride);
-  Tensor current_kv = kv_tensor.GetView({token_count, kv_stride}, token_offset * kv_stride);
-  Tensor current_output = attn_output.GetView({token_count, q_stride}, token_offset * q_stride);
+                                  MetaT& mqa_input_info, Tensor& q_tensor, Tensor& kv_tensor, Tensor& attn_output,
+                                  Tensor& topk_indices_tensor, SharedAttentionMeta& shared_meta, size_t token_num,
+                                  size_t token_offset, size_t q_stride, size_t kv_stride) {
+  Tensor current_q = q_tensor.GetView({token_num, q_stride}, token_offset * q_stride);
+  Tensor current_kv = kv_tensor.GetView({token_num, kv_stride}, token_offset * kv_stride);
+  Tensor current_output = attn_output.GetView({token_num, q_stride}, token_offset * q_stride);
 
+  Dsv4AttentionInputs inputs;
+  inputs.q = &current_q;
+  inputs.kv = &current_kv;
+  inputs.attn_sink = &attn_sink_weight_;
+#ifdef ENABLE_KUNLUN
+  inputs.mqa_meta = &mqa_input_info;
+#else
   auto& model_mla = *model_input_info.GetMLA();
   Tensor& tile_sched_meta = compress_ratio_ == 0   ? model_mla.tile_scheduler_metadata
                             : compress_ratio_ == 1 ? mqa_input_info.c1_tile_scheduler_metadata
@@ -373,53 +384,30 @@ Status Dsv41Mqa::RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta
                        : compress_ratio_ == 1 ? mqa_input_info.c1_num_splits
                                               : mqa_input_info.c2_num_splits;
 
-  // Declare here so lifetime spans past the if-blocks below
-  Tensor topk_indices_view;
-
-  Dsv4AttentionInputs inputs;
-  inputs.noncausal = mqa_input_info.noncausal;
   inputs.rotary_embedding_pos = &model_input_info.rotary_embedding_pos;
-  inputs.q = &current_q;
-  inputs.kv = &current_kv;
-  inputs.layer_swa_kv_cache = &layer_swa_kv_cache_ptr_tensor;
+  inputs.layer_swa_kv_cache = &shared_meta.GetMqaV41()->layer_swa_kv_cache_ptr_tensor;
   inputs.tile_scheduler_metadata = &tile_sched_meta;
   inputs.num_splits = &num_splits;
-  inputs.attn_sink = &attn_sink_weight_;
   inputs.raw_out_loc = &mqa_input_info.raw_out_loc_tensor;
   inputs.swa_indices = &mqa_input_info.swa_block_indices_tensor;
-  // The batch's request geometry, for a backend that builds its own window index rows instead of
-  // consuming `swa_indices` (the Kunlun SWA layer). Both vectors belong to this meta, i.e. to the
-  // very token range `current_q` / `current_kv` cover.
-  inputs.host_q_lods = mqa_input_info.host_q_lods.empty() ? nullptr : &mqa_input_info.host_q_lods;
-  inputs.host_prefix_lods = mqa_input_info.host_prefix_lods.empty() ? nullptr : &mqa_input_info.host_prefix_lods;
-  inputs.host_raw_out_loc =
-      mqa_input_info.raw_out_loc_host.empty() ? nullptr : &mqa_input_info.raw_out_loc_host;
-  inputs.host_prefix_tail_rows = mqa_input_info.host_prefix_tail_rows.empty()
-                                     ? nullptr
-                                     : &mqa_input_info.host_prefix_tail_rows;
-  inputs.prefix_tail_stride = static_cast<int>(MqaV41SharedAttentionMeta::kSwaSize);
+#endif
+  Tensor topk_indices_view;
   if (compress_ratio_ > 0) {
-    inputs.layer_extra_kv_cache = &layer_kv_cache_ptr;
-    topk_indices_view = topk_indices_tensor.GetView({token_count, topk_indices_tensor.shape[1]},
+#ifndef ENABLE_KUNLUN
+    inputs.layer_extra_kv_cache = &shared_meta.GetStandard()->layer_kv_cache_ptr;
+#endif
+    topk_indices_view = topk_indices_tensor.GetView({token_num, topk_indices_tensor.shape[1]},
                                                     token_offset * topk_indices_tensor.shape[1]);
     inputs.extra_indices = &topk_indices_view;
   }
   STATUS_CHECK_RETURN(attention_layer->Forward(inputs, &current_output));
+#ifndef ENABLE_KUNLUN
   if (tile_sched_meta.shape.size() > 2) {
     tile_sched_meta.shape[2] = 1;  // Mark tile_scheduler_metadata as initialized
   }
+#endif
 
   return Status();
 }
-
-// Explicit template instantiations
-template Status Dsv41Mqa::RunDsv4Attention<FlashDsv4AttentionLayer>(FlashDsv4AttentionLayer*, StandardAttentionMeta&,
-                                                                    MqaV41AttentionMeta&, Tensor&, Tensor&, Tensor&,
-                                                                    Tensor&, Tensor&, Tensor&, size_t, size_t, size_t,
-                                                                    size_t);
-template Status Dsv41Mqa::RunDsv4Attention<PagedDsv4AttentionLayer>(PagedDsv4AttentionLayer*, StandardAttentionMeta&,
-                                                                    MqaV41AttentionMeta&, Tensor&, Tensor&, Tensor&,
-                                                                    Tensor&, Tensor&, Tensor&, size_t, size_t, size_t,
-                                                                    size_t);
 
 }  // namespace ksana_llm

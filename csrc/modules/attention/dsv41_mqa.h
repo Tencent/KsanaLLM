@@ -45,12 +45,11 @@ class Dsv41Mqa {
                               const RuntimeConfig& runtime_config, Dsv41AttnBuffer& dsv41_attn_buffer);
 
  private:
-  template <typename LayerT>
-  Status RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta& model_input_info,
-                          MqaV41AttentionMeta& mqa_input_info, Tensor& q_tensor, Tensor& kv_tensor, Tensor& attn_output,
-                          Tensor& topk_indices_tensor, Tensor& layer_kv_cache_ptr,
-                          Tensor& layer_swa_kv_cache_ptr_tensor, size_t token_count, size_t token_offset,
-                          size_t q_stride, size_t kv_stride);
+  template <typename LayerT, typename MetaT>
+  Status RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta& model_input_info, MetaT& mqa_input_info,
+                          Tensor& q_tensor, Tensor& kv_tensor, Tensor& attn_output, Tensor& topk_indices_tensor,
+                          SharedAttentionMeta& shared_meta, size_t token_num, size_t token_offset, size_t q_stride,
+                          size_t kv_stride);
 
  private:
   // ── Q path ──────────────────────────────────────────────────────────────────
@@ -63,7 +62,9 @@ class Dsv41Mqa {
 
   // ── Attention ────────────────────────────────────────────────────────────────
   // Flash DSV4 attention (prefill/context phase)
+#ifndef ENABLE_KUNLUN
   std::unique_ptr<FlashDsv4AttentionLayer> flash_dsv4_attention_layer_;
+#endif
   // Paged DSV4 attention (decode phase)
   std::unique_ptr<PagedDsv4AttentionLayer> paged_dsv4_attention_layer_;
   // Attention sink weight: [n_local_heads, head_dim]

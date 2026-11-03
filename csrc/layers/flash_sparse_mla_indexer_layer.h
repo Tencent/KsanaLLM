@@ -18,6 +18,8 @@
 
 namespace ksana_llm {
 
+struct Dsv4IndexerBatchMeta;
+
 class FlashSparseMlaIndexerLayer : public BaseLayer {
  public:
   virtual Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -73,13 +75,6 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* cu_seq_len_blocks = nullptr;
     // Request Q boundaries, not compute chunks (which may contain several requests).
     const std::vector<int32_t>* kpool_query_starts_host = nullptr;
-#ifdef ENABLE_KUNLUN
-    const std::vector<int32_t>* cu_seq_len_end_host = nullptr;
-    const Tensor* chunk_meta = nullptr;
-    const std::vector<int32_t>* chunk_meta_host = nullptr;
-    const std::vector<size_t>* chunk_meta_offsets = nullptr;
-    int attn_head_dim = 0;  // Nonzero: emit flat attention-cache rows; zero: retain physical slots.
-#endif
     // DCP only (dcp_size > 1): companion outputs for the cross-rank indexer top-K merge (see
     // DcpCommunicator::MergeDcpTopK). Non-null only when the caller enabled DCP for this layer.
     // out_raw_topk_indices: [tokens, index_topk] int32. The LOGICAL (pre-page-table) position of
@@ -90,6 +85,9 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     //   positions, gathered from this call's own local score matrix.
     Tensor* out_raw_topk_indices = nullptr;
     Tensor* out_local_topk_scores = nullptr;
+#ifdef ENABLE_KUNLUN
+    const Dsv4IndexerBatchMeta* indexer_meta = nullptr;
+#endif
   };
   virtual Status Forward(const FlashSparseMlaIndexerParams& params, Tensor* output,
                          const LayerExecContext& exec_ctx = {});

@@ -3,7 +3,9 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
 #include <optional>
+#include <vector>
 
 #include "kernels/kunlun/rotary_embedding/rotary_embedding.h"
 #include "layers/flash_sparse_mla_indexer_layer.h"

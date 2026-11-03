@@ -2,69 +2,37 @@
 
 ==============================================================================*/
 
-#include <filesystem>
-
-#ifdef ENABLE_CUDA
-#  include "device/nvidia/nccl_utils.h"
-#endif
-#include "configure/global_context.h"
-#include "helpers/block_cache_layout_helper.h"
-#include "helpers/model_test_helper.h"
-#include "models/base/attention_meta/c4_indexer_attention_meta_builder.h"
+#include "device/device_context.h"
 #include "models/base/attention_meta/dsa_attention_meta_builder.h"
 #include "models/base/attention_meta/indexer_attention_meta_builder.h"
 #include "tests/test.h"
-#include "utils/singleton.h"
 
 namespace ksana_llm {
 
 class IndexerAttentionMetaTest : public testing::Test {
  protected:
   void SetUp() override {
-    const auto& env = Singleton<Environment>::GetInstance();
-    std::filesystem::path current_path = __FILE__;
-    std::filesystem::path parent_path = current_path.parent_path();
-    std::filesystem::path config_path_relate = parent_path / "../../../../examples/llama7b/ksana_llm.yaml";
-    std::string config_path = std::filesystem::absolute(config_path_relate).string();
-    env->ParseConfig(config_path);
+    // These builders only need synthetic request geometry and an H2D stream.
+    model_config_ = std::make_shared<BaseModelConfig>();
+    context_ = std::make_shared<Context>();
+    context_->device = std::make_shared<DeviceContext>(1);
 
-    auto context = std::make_shared<Context>();
-    context->global.reset(new GlobalContext(1, 1, 1, env));
-    context->global->InitDistributedConfig();
-
-#ifdef ENABLE_CUDA
-    ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
-    context->device = std::make_shared<DeviceContext>(1);
-    context->device->ext->InitNcclParam(nccl_uid);
-#else
-    context->device = std::make_shared<DeviceContext>(1);
-#endif
-
-    model_config_ = env->GetBaseModelConfig();
-    InitPipelineConfigForTest(env, *model_config_);
-
-    auto block_cache_layout = GetTestModelCacheLayout(env);
-    env->InitializeBlockManagerConfig(block_cache_layout);
-    BlockManagerConfig block_manager_config;
-    env->GetBlockManagerConfig(block_manager_config);
-    block_manager_config.block_host_memory_factor = 0.0;
-    block_manager_config.device_allocator_config.blocks_num = 10;
-    block_manager_config.host_allocator_config.blocks_num = block_manager_config.device_allocator_config.blocks_num;
-    env->SetBlockManagerConfig(block_manager_config);
-
-    env->GetRuntimeConfig(runtime_config_);
     runtime_config_.max_chunked_kv_tokens = 100;
     runtime_config_.max_batch_size = 16;
     runtime_config_.max_step_token_num = 256;
     runtime_config_.max_seq_len = 8192;
     runtime_config_.parallel_basic_config.attn_tensor_parallel_size = 1;
 
-    context_ = context;
-
     EventCreateWithFlags(&kvcache_offset_event_, EVENT_DISABLE_TIMING);
     EventCreateWithFlags(&rotary_embedding_event_, EVENT_DISABLE_TIMING);
 
     InitIndexerShared(/*compress_ratio=*/1, runtime_config_);
+  }
+
+  void TearDown() override {
+    StreamSynchronize(context_->device->GetH2DStream());
+    EventDestroy(kvcache_offset_event_);
+    EventDestroy(rotary_embedding_event_);
   }
 
   // (Re-)initialize IndexerSharedAttentionMeta fields directly without going through Init().
@@ -90,10 +58,6 @@ class IndexerAttentionMetaTest : public testing::Test {
     indexer_shared_.batch_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
     indexer_shared_.compressed_seq_len_offset_tensor =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1});
-#ifdef ENABLE_KUNLUN
-    indexer_shared_.chunk_meta_tensor =
-        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {5 * max_token_num + 2 * max_batch_size + 2});
-#endif
     // Reset all write-offset cursors to zero (shape[0] tracks how many elements are in use).
     ResetSharedOffsets();
   }
@@ -118,7 +82,7 @@ class IndexerAttentionMetaTest : public testing::Test {
   }
 
   // Bind a fixture-owned Dsv41AttnConfig so PrepareCuSeqLen takes the
-  // hierarchical branch; model_config_ is rebuilt by ParseConfig in every
+  // hierarchical branch; model_config_ is rebuilt in every
   // SetUp, so the pointer never leaks across tests.
   void EnableHierarchicalIndexer() {
     dsv41_attn_cfg_.candidate_source_layer_id = 0;
@@ -162,17 +126,6 @@ class IndexerAttentionMetaTest : public testing::Test {
 
 // ── PrepareChunk (exercised via PrepareFlashIndexer) ──────────────────────────
 
-#ifdef ENABLE_KUNLUN
-TEST_F(IndexerAttentionMetaTest, KunlunChunkLodsHandleZeroCompressedRequest) {
-  InitIndexerShared(/*compress_ratio=*/2, runtime_config_);
-  BuildFlashInput(/*extend_lens=*/{1, 3}, /*prefix_lens=*/{0, 0});
-  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
-  EXPECT_EQ(indexer_meta_.chunk_meta_offsets, (std::vector<size_t>{0, 8}));
-  EXPECT_EQ(indexer_meta_.chunk_meta_host, (std::vector<int32_t>{0, 1, 4, 0, 0, 1, 0, 1}));
-  EXPECT_EQ(indexer_meta_.cu_seq_len_end_host, (std::vector<int32_t>{0, 0, 1, 1}));
-}
-#endif
-
 TEST_F(IndexerAttentionMetaTest, PrepareChunk_SingleReqNoPrefix) {
   // Single req, no prefix → one chunk.
   BuildFlashInput(/*extend_lens=*/{5}, /*prefix_lens=*/{0});
@@ -203,10 +156,6 @@ TEST_F(IndexerAttentionMetaTest, PrepareChunk_TwoReqsNoPrefix_SingleChunk) {
   EXPECT_EQ(token_starts[1], 8);
   EXPECT_EQ(kv_ranges[0], 0);
   EXPECT_EQ(kv_ranges[1], 8);
-#ifdef ENABLE_KUNLUN
-  EXPECT_EQ(indexer_meta_.chunk_meta_offsets, (std::vector<size_t>{0, 8}));
-  EXPECT_EQ(indexer_meta_.chunk_meta_host, (std::vector<int32_t>{0, 5, 8, 0, 5, 8, 0, 1}));
-#endif
 }
 
 TEST_F(IndexerAttentionMetaTest, PrepareChunk_PrefixCausesKVSplit) {
@@ -257,15 +206,6 @@ TEST_F(IndexerAttentionMetaTest, PrepareChunk_QTokenLimitCausesSplit) {
   EXPECT_EQ(kv_ranges[1], 12);
   EXPECT_EQ(kv_ranges[2], 0);
   EXPECT_EQ(kv_ranges[3], 20);
-#ifdef ENABLE_KUNLUN
-  EXPECT_EQ(indexer_meta_.chunk_meta_offsets, (std::vector<size_t>{0, 5, 10}));
-  EXPECT_EQ(indexer_meta_.chunk_meta_host, (std::vector<int32_t>{0, 12, 0, 12, 0, 0, 8, 0, 20, 0}));
-  StreamSynchronize(context_->device->GetH2DStream());
-  std::vector<int32_t> actual(indexer_meta_.chunk_meta_host.size());
-  Memcpy(actual.data(), indexer_meta_.chunk_meta_tensor.GetPtr<void>(), actual.size() * sizeof(int32_t),
-         MEMCPY_DEVICE_TO_HOST);
-  EXPECT_EQ(actual, indexer_meta_.chunk_meta_host);
-#endif
 }
 
 TEST_F(IndexerAttentionMetaTest, PrepareChunk_FullQChunkBeforeNextRequestPrefix) {
@@ -282,10 +222,6 @@ TEST_F(IndexerAttentionMetaTest, PrepareChunk_FullQChunkBeforeNextRequestPrefix)
     const auto* kv_ranges = indexer_shared_.chunk_kv_token_ranges_host.GetPtr<int32_t>();
     EXPECT_EQ((std::vector<int32_t>(kv_ranges, kv_ranges + 4)),
               (std::vector<int32_t>{0, 12 / ratio, 12 / ratio, 12 / ratio + 9 / ratio}));
-#ifdef ENABLE_KUNLUN
-    EXPECT_EQ(indexer_meta_.chunk_meta_offsets, (std::vector<size_t>{0, 5, 10}));
-    EXPECT_EQ(indexer_meta_.chunk_meta_host, (std::vector<int32_t>{0, 12, 0, 12 / ratio, 0, 0, 3, 0, 9 / ratio, 1}));
-#endif
     StreamSynchronize(context_->device->GetH2DStream());
   }
 }
@@ -493,12 +429,14 @@ TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Flash_HierarchicalBlocks) {
   BuildFlashInput(/*extend_lens=*/{4, 8}, /*prefix_lens=*/{32, 0});
   PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
 
-#ifdef ENABLE_KUNLUN
-  EXPECT_TRUE(indexer_meta_.cu_seq_len_blocks_host.empty());
-  ResetSharedOffsets();
-  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
-  EXPECT_TRUE(indexer_meta_.cu_seq_len_blocks_host.empty());
-#else
+  if (!dsv41_attn_cfg_.IsHierarchicalIndexerEnabled()) {
+    EXPECT_TRUE(indexer_meta_.cu_seq_len_blocks_host.empty());
+    ResetSharedOffsets();
+    PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+    EXPECT_TRUE(indexer_meta_.cu_seq_len_blocks_host.empty());
+    return;
+  }
+
   const std::vector<int> expected_blocks = {2, 3, 3, 3, 0, 1, 1, 1, 1, 1, 1, 1};
   ASSERT_EQ(indexer_meta_.cu_seq_len_blocks_host.size(), 12u);
   for (size_t i = 0; i < 12u; ++i) {
@@ -518,63 +456,7 @@ TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Flash_HierarchicalBlocks) {
   EXPECT_EQ(indexer_shared_.cu_seq_len_blocks_tensor.shape[0], 12u);
   EXPECT_EQ(indexer_meta_.cu_seq_len_blocks_tensor.GetPtr<void>(),
             indexer_shared_.cu_seq_len_blocks_tensor.GetPtr<void>());
-#endif
 }
-
-#ifdef ENABLE_KUNLUN
-TEST_F(IndexerAttentionMetaTest, DsaExpandedBlockTableSharedAcrossDecodeBuckets) {
-  DsaConfig dsa_config;
-  auto* original_dsa = model_config_->dsa;
-  model_config_->dsa = &dsa_config;
-  DSASharedAttentionMeta two_token_shared, shared;
-  two_token_shared.Init(runtime_config_, 1, /*max_table_block_num=*/3, runtime_config_.max_step_token_num,
-                        /*decode_token_num_threshold=*/2);
-  shared.Init(runtime_config_, 1, /*max_table_block_num=*/3, runtime_config_.max_step_token_num,
-              /*decode_token_num_threshold=*/4);
-  model_config_->dsa = original_dsa;
-  ASSERT_NE(two_token_shared.expanded_block_table.GetPtr<void>(), nullptr);
-  EXPECT_EQ(two_token_shared.expanded_block_table.GetElementNumber(), runtime_config_.max_batch_size * 3 * 2);
-  shared.expanded_block_table.shape = {0};
-
-  ForwardRequest first, second;
-  first.atb_kv_cache_base_blk_ids = {7, 2, 11};
-  second.atb_kv_cache_base_blk_ids = {4};
-  PagedAttentionMeta input;
-  input.dp_reqs = {&first, &second};
-  std::vector<Tensor> views;
-  std::vector<std::vector<int32_t>> expected_tables;
-  size_t offset = 0;
-  for (size_t q_len : {2u, 3u, 4u}) {
-    input.q_seq_len = q_len;
-    input.expanded_batch_size = q_len;
-    input.total_dp_input_ids_len = 2 * q_len;
-    DSAAttentionMeta meta;
-    // Kunlun needs expanded rows even with both NVIDIA backend flags disabled.
-    PrepareDSAExpandedBlockTable(meta, shared, input, MakeConfig());
-    ASSERT_EQ(meta.expanded_block_table.shape, (std::vector<size_t>{2 * q_len, 3}));
-    EXPECT_EQ(meta.expanded_block_table.GetPtr<int32_t>(), shared.expanded_block_table.GetPtr<int32_t>() + offset);
-    offset += 2 * q_len * 3;
-    EXPECT_EQ(shared.expanded_block_table.shape[0], offset);
-    std::vector<int32_t> expected;
-    for (size_t q = 0; q < q_len; ++q) expected.insert(expected.end(), {7, 2, 11});
-    for (size_t q = 0; q < q_len; ++q) expected.insert(expected.end(), {4, -1, -1});
-    views.push_back(meta.expanded_block_table);
-    expected_tables.push_back(std::move(expected));
-  }
-  // Preparing the next bucket must preserve every earlier layer-visible view.
-  StreamSynchronize(context_->device->GetH2DStream());
-  for (size_t i = 0; i < views.size(); ++i) {
-    std::vector<int32_t> actual(views[i].GetElementNumber());
-    Memcpy(actual.data(), views[i].GetPtr<void>(), views[i].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
-    EXPECT_EQ(actual, expected_tables[i]);
-  }
-  input.q_seq_len = 1;
-  input.expanded_batch_size = 1;
-  DSAAttentionMeta single_token;
-  PrepareDSAExpandedBlockTable(single_token, shared, input, MakeConfig());
-  EXPECT_EQ(shared.expanded_block_table.shape[0], offset);
-}
-#endif
 
 // ── PrepareCuSeqLen paged path (exercised via PreparePagedIndexer) ─────────────
 
@@ -667,12 +549,14 @@ TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Paged_HierarchicalBlocks) {
 
   PreparePagedIndexer(indexer_meta_, indexer_shared_, page_meta, MakeConfig());
 
-#ifdef ENABLE_KUNLUN
-  EXPECT_TRUE(indexer_meta_.cu_seq_len_blocks_host.empty());
-  ResetSharedOffsets();
-  PreparePagedIndexer(indexer_meta_, indexer_shared_, page_meta, MakeConfig());
-  EXPECT_TRUE(indexer_meta_.cu_seq_len_blocks_host.empty());
-#else
+  if (!dsv41_attn_cfg_.IsHierarchicalIndexerEnabled()) {
+    EXPECT_TRUE(indexer_meta_.cu_seq_len_blocks_host.empty());
+    ResetSharedOffsets();
+    PreparePagedIndexer(indexer_meta_, indexer_shared_, page_meta, MakeConfig());
+    EXPECT_TRUE(indexer_meta_.cu_seq_len_blocks_host.empty());
+    return;
+  }
+
   const std::vector<int> expected_blocks = {1, 2, 2, 3, 4, 5};
   const auto& blocks = indexer_meta_.cu_seq_len_blocks_host;
   ASSERT_EQ(blocks.size(), 6u);
@@ -693,7 +577,6 @@ TEST_F(IndexerAttentionMetaTest, PrepareCuSeqLen_Paged_HierarchicalBlocks) {
   EXPECT_EQ(indexer_meta_.cu_seq_len_blocks_tensor.GetPtr<void>(),
             indexer_shared_.cu_seq_len_blocks_tensor.GetPtr<void>());
   EXPECT_EQ(indexer_shared_.dp_decode_tokens, 6u);
-#endif
 }
 
 // ── PrepareCompressedSeqLenOffset (exercised via PrepareFlashIndexer) ──────────

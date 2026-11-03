@@ -21,9 +21,6 @@ struct IndexerSharedAttentionMeta {
   Tensor cu_seq_len_blocks_tensor;          // DEVICE, INT32, [max_token_num]
   Tensor batch_indices_tensor;              // DEVICE, INT32, [max_token_num]
   Tensor compressed_seq_len_offset_tensor;  // DEVICE, UINT64, [max_batch_size + 1]
-#ifdef ENABLE_KUNLUN
-  Tensor chunk_meta_tensor;  // DEVICE, INT32, packed prefill chunk LODs and request ids
-#endif
 
   // ── Host staging (cross-batch persistent) ─────────────────────────────────
   Tensor chunk_token_starts_host;            // HOST, INT32, [max_chunks + 1]

@@ -17,12 +17,11 @@ namespace ksana_llm {
 using namespace attention_meta_builder_detail;
 
 Status BuildV41TailIndexerHost(const IndexerAttentionMeta& full_meta, const IndexerSharedAttentionMeta& full_shared,
-                              const LateLayerTailLayout& layout, IndexerAttentionMeta& tail_meta,
-                              IndexerSharedAttentionMeta& tail_shared) {
+                               const LateLayerTailLayout& layout, IndexerAttentionMeta& tail_meta,
+                               IndexerSharedAttentionMeta& tail_shared) {
   tail_meta.Reset();
   const size_t full_rows = full_meta.total_dp_input_ids_len;
-  if (full_meta.cu_seq_len_end_host.size() != full_rows ||
-      full_meta.cu_seq_len_k_start_host.size() != full_rows ||
+  if (full_meta.cu_seq_len_end_host.size() != full_rows || full_meta.cu_seq_len_k_start_host.size() != full_rows ||
       full_meta.cu_seq_len_k_end_host.size() != full_rows || full_meta.batch_indices_host.size() != full_rows ||
       (!full_meta.cu_seq_len_blocks_host.empty() && full_meta.cu_seq_len_blocks_host.size() != full_rows) ||
       full_shared.chunk_token_starts_host.GetElementNumber() == 0) {
@@ -106,6 +105,14 @@ void DeepSeekV41FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Share
 
   auto& dsv41_meta = static_cast<DeepSeekV41FlashAttentionMeta&>(meta);
   auto& dsv41_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(shared_meta);
+#ifdef ENABLE_KUNLUN
+  // Standard preparation binds the compressed cache pointers before this first
+  // nonempty bucket prepares the unified compressor and MQA metadata for all layer calls.
+  auto& stream = config_.context->device->GetH2DStream();
+  dsv41_shared.shared_compressor_v41.Prepare(dsv41_shared.compressor_v41, dsv41_shared.compressor_v41.slot_resource_,
+                                             stream);
+  dsv41_shared.shared_mqa_v41.Prepare(dsv41_shared.mqa_v41, dsv41_shared.layer_kv_cache_ptr, stream);
+#elif defined(ENABLE_CUDA)
   auto& standard_meta = static_cast<StandardAttentionMeta&>(meta);
 
   PrepareFlashMla(dsv41_meta.mla, dsv41_meta.dsa, dsv41_shared.mla, dsv41_shared.dsa, standard_meta, config_);
@@ -114,9 +121,14 @@ void DeepSeekV41FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Share
     PrepareDSAExpandedBlockTable(dsv41_meta.dsa, dsv41_shared.dsa, meta, config_);
   }
   PrepareMqaV41Flash(dsv41_meta.mqa_v41, dsv41_shared.mqa_v41, meta, config_);
+#endif
   if (config_.run_mode == RunMode::kMain) {
+#ifdef ENABLE_KUNLUN
+    dsv41_shared.shared_indexer.Prepare(dsv41_meta.indexer, stream);
+#elif defined(ENABLE_CUDA)
     PrepareFlashIndexer(dsv41_meta.c1_indexer, dsv41_shared.c1_indexer, meta, config_);
     PrepareFlashIndexer(dsv41_meta.c2_indexer, dsv41_shared.c2_indexer, meta, config_);
+#endif
   }
 }
 
@@ -136,6 +148,12 @@ void DeepSeekV41PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, Share
 
   auto& dsv41_meta = static_cast<DeepSeekV41PagedAttentionMeta&>(meta);
   auto& dsv41_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(shared_meta);
+#ifdef ENABLE_KUNLUN
+  auto& stream = config_.context->device->GetH2DStream();
+  dsv41_shared.shared_compressor_v41.Prepare(dsv41_shared.compressor_v41, dsv41_shared.compressor_v41.slot_resource_,
+                                             stream);
+  dsv41_shared.shared_mqa_v41.Prepare(dsv41_shared.mqa_v41, dsv41_shared.layer_kv_cache_ptr, stream);
+#elif defined(ENABLE_CUDA)
   auto& standard_meta = static_cast<StandardAttentionMeta&>(meta);
 
   PrepareFlashMla(dsv41_meta.mla, dsv41_meta.dsa, dsv41_shared.mla, dsv41_shared.dsa, standard_meta, config_);
@@ -147,9 +165,14 @@ void DeepSeekV41PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, Share
   PrepareStoreOutLoc(dsv41_meta.dsa, dsv41_shared.dsa, meta, config_, false, meta.dcp_mtp_token_index);
   PrepareDSAExpandedBlockTable(dsv41_meta.dsa, dsv41_shared.dsa, meta, config_);
   PrepareMqaV41Paged(dsv41_meta.mqa_v41, dsv41_shared.mqa_v41, meta, config_);
+#endif
   if (config_.run_mode == RunMode::kMain) {
+#ifdef ENABLE_KUNLUN
+    dsv41_shared.shared_indexer.Prepare(dsv41_meta.indexer, stream);
+#elif defined(ENABLE_CUDA)
     PreparePagedIndexer(dsv41_meta.c1_indexer, dsv41_shared.c1_indexer, meta, config_);
     PreparePagedIndexer(dsv41_meta.c2_indexer, dsv41_shared.c2_indexer, meta, config_);
+#endif
   }
 }
 

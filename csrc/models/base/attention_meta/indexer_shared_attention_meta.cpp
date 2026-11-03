@@ -37,9 +37,6 @@ void IndexerSharedAttentionMeta::InitCore(const RuntimeConfig& runtime_config, i
   cu_seq_len_blocks_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   batch_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   compressed_seq_len_offset_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1});
-#ifdef ENABLE_KUNLUN
-  chunk_meta_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {5 * max_token_num + 2 * max_batch_size + 2});
-#endif
 }
 
 void IndexerSharedAttentionMeta::ResetCursor() {
@@ -49,9 +46,6 @@ void IndexerSharedAttentionMeta::ResetCursor() {
   cu_seq_len_blocks_tensor.shape = {0};
   batch_indices_tensor.shape = {0};
   compressed_seq_len_offset_tensor.shape = {0};
-#ifdef ENABLE_KUNLUN
-  chunk_meta_tensor.shape = {0};
-#endif
   dp_context_tokens = 0;
   dp_decode_tokens = 0;
 }

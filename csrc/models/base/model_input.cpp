@@ -511,8 +511,8 @@ void ModelInput::PrepareInputInfo(const std::vector<ForwardRequest>& forward_req
     dsa_shared.expanded_block_table.shape = {0};
     dsa_shared.store_out_loc.shape = {0};
   }
-  if ((base_cfg_->mla != nullptr)) {
-    shared_attention_meta.GetMLA()->num_splits.shape = {0};
+  if (auto* mla_shared = shared_attention_meta.GetMLA()) {
+    mla_shared->num_splits.shape = {0};
   }
 
   // Delegate request routing to creator; flash_meta / page_metas are replaced each step.

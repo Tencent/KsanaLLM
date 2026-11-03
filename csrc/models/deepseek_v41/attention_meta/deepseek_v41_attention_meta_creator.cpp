@@ -17,6 +17,14 @@ std::unique_ptr<SharedAttentionMeta> DeepSeekV41AttentionMetaCreator::CreateShar
 
   const RuntimeConfig& runtime_config = config_.runtime_config;
 
+#ifdef ENABLE_KUNLUN
+  meta->shared_indexer.Init(runtime_config, config_.model_config, config_.layer_num_on_node,
+                            config_.max_table_block_num);
+  meta->shared_compressor_v41.Init(runtime_config, config_.model_config, config_.layer_num_on_node,
+                                   config_.layer_start_on_node, *config_.block_cache_layout);
+  meta->shared_mqa_v41.Init(runtime_config, config_.model_config, config_.layer_num_on_node,
+                            config_.layer_start_on_node, *config_.block_cache_layout);
+#elif defined(ENABLE_CUDA)
   meta->mla.Init(runtime_config, config_.decode_token_num_threshold, config_.rank);
   meta->dsa.Init(runtime_config, config_.layer_num_on_node, config_.max_table_block_num, config_.max_token_num,
                  config_.decode_token_num_threshold);
@@ -25,6 +33,7 @@ std::unique_ptr<SharedAttentionMeta> DeepSeekV41AttentionMetaCreator::CreateShar
   meta->compressor_v41.Init(runtime_config, config_.layer_num_on_node, config_.layer_start_on_node,
                             config_.block_cache_layout);
   meta->mqa_v41.Init(runtime_config, config_.layer_num_on_node, config_.rank, config_.block_cache_layout);
+#endif
   if (runtime_config.enable_decoder_swa_bounded_replay) {
 #ifdef ENABLE_CUDA
     meta->late_layer_tail = std::make_unique<DeepSeekV41TailAttentionMetadata>();
@@ -51,12 +60,42 @@ AttentionMetaCreator::MetaArrays DeepSeekV41AttentionMetaCreator::BuildAttention
   if (dsv41_shared.late_layer_tail) dsv41_shared.late_layer_tail->Reset();
   dsv41_shared.published_topk_ratio = -1;
   // Reset shared tensor cursors and statistics before each batch.
+#ifdef ENABLE_KUNLUN
+  auto& compressor_v41 = dsv41_shared.shared_compressor_v41;
+  auto& mqa_v41 = dsv41_shared.shared_mqa_v41;
+  auto& indexer = dsv41_shared.shared_indexer;
+  compressor_v41.ResetCursor();
+  mqa_v41.ResetCursor();
+  indexer.ResetCursor();
+#elif defined(ENABLE_CUDA)
   dsv41_shared.mqa_v41.ResetCursor();
   dsv41_shared.c1_indexer.ResetCursor();
   dsv41_shared.c2_indexer.ResetCursor();
+#endif
 
   MetaArrays result = AttentionMetaCreator::BuildAttentionMetas(forward_reqs, attn_dp_group_id, shared_meta);
 
+#ifdef ENABLE_KUNLUN
+  compressor_v41.Partition(forward_reqs, attn_dp_group_id, dsv41_shared.compressor_v41);
+  mqa_v41.Partition(forward_reqs, attn_dp_group_id, dsv41_shared.mqa_v41.noncausal, dsv41_shared.mqa_v41);
+  auto& dsv41_flash = static_cast<DeepSeekV41FlashAttentionMeta&>(*result.flash_meta);
+  std::vector<Dsv4IndexerBatchMeta> paged_indexers;
+  indexer.Partition(forward_reqs, attn_dp_group_id, dsv41_flash.indexer, paged_indexers);
+  KLLM_CHECK(dsv41_flash.indexer.requests.size() == dsv41_flash.dp_reqs.size() &&
+             dsv41_flash.indexer.token_num == dsv41_flash.total_dp_input_ids_len &&
+             paged_indexers.size() == result.page_metas.size());
+  if (dsv41_shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>() == nullptr) {
+    dsv41_shared.dsa.layer_indexer_kv_cache_ptr = dsv41_flash.indexer.layer_kv_cache_ptr_tensor;
+  }
+  for (size_t i = 0; i < result.page_metas.size(); ++i) {
+    auto& page = result.page_metas[i];
+    auto& dsv41_page = static_cast<DeepSeekV41PagedAttentionMeta&>(*page);
+    KLLM_CHECK(paged_indexers[i].requests.size() == page->dp_reqs.size() &&
+               paged_indexers[i].extend_len == page->q_seq_len &&
+               paged_indexers[i].token_num == page->total_dp_input_ids_len);
+    dsv41_page.indexer = std::move(paged_indexers[i]);
+  }
+#else
   auto& dsv41_flash = static_cast<DeepSeekV41FlashAttentionMeta&>(*result.flash_meta);
 
   // The single-token decode page_meta (q_seq_len == 1). page_metas are
@@ -71,6 +110,7 @@ AttentionMetaCreator::MetaArrays DeepSeekV41AttentionMetaCreator::BuildAttention
 
   PrepareCompressorV41(forward_reqs, attn_dp_group_id, dsv41_shared.compressor_v41, dsv41_flash.compressor_v41,
                        dsv41_paged ? &dsv41_paged->compressor_v41 : nullptr, config_.context);
+#endif
 
   return result;
 }

@@ -25,9 +25,8 @@ void PrepareKVCacheBlocks(StandardAttentionMeta& meta, StandardSharedAttentionMe
 
   PROFILE_EVENT_SCOPE(PrepareKVCacheBlocks, "PrepareKVCacheBlocks", config.rank);
   const auto& reqs = meta.dp_reqs;
-  const size_t layer_num_per_block = config.layer_num_per_block > 0
-                                         ? static_cast<size_t>(config.layer_num_per_block)
-                                         : static_cast<size_t>(config.layer_num_on_node);
+  const size_t layer_num_per_block = config.layer_num_per_block > 0 ? static_cast<size_t>(config.layer_num_per_block)
+                                                                    : static_cast<size_t>(config.layer_num_on_node);
 
   std::vector<int> kv_cache_offset_host(reqs.size() + 1);
   kv_cache_offset_host[0] = 0;  // first is 0
@@ -79,9 +78,8 @@ void PrepareKVCacheBlocks(StandardAttentionMeta& meta, StandardSharedAttentionMe
     Tensor* current_info_kv_list = &meta.kv_list;
     Tensor* current_kv_list = &shared_meta.kv_list;
     KLLM_LOG_DEBUG << kv_cache_type << " kv_list_host " << kv_list_host;
-    *current_info_kv_list = current_kv_list->GetView(
-        {layer_num_per_block, static_cast<size_t>(total_block_num * 2)},
-        current_kv_list->shape[0]);
+    *current_info_kv_list = current_kv_list->GetView({layer_num_per_block, static_cast<size_t>(total_block_num * 2)},
+                                                     current_kv_list->shape[0]);
     current_kv_list->shape[0] += current_info_kv_list->GetElementNumber();
     MemcpyAsync(current_info_kv_list->GetPtr<void>(), kv_list_host.data(),
                 kv_list_host.size() * sizeof(decltype(kv_list_host)::value_type), MEMCPY_HOST_TO_DEVICE,
@@ -105,14 +103,14 @@ void PrepareKVCacheBlocks(StandardAttentionMeta& meta, StandardSharedAttentionMe
       for (const int32_t draft_page_id : draft_page_ids) {
         // Page id is the K page; block = page / 2.
         const int64_t draft_block_id = draft_page_id / 2;
-        auto* draft_block_ptr = static_cast<uint8_t*>(req->draft_block_base_addr) +
-                                draft_block_id * config.draft_block_size;
+        auto* draft_block_ptr =
+            static_cast<uint8_t*>(req->draft_block_base_addr) + draft_block_id * config.draft_block_size;
         *draft_k_ptr++ = draft_block_ptr + draft_offsets.k_offset;
         *draft_v_ptr++ = draft_block_ptr + draft_offsets.v_offset;
       }
     }
-    meta.eagle3_draft_kv_list = shared_meta.eagle3_draft_kv_list.GetView(
-        {1, static_cast<size_t>(total_block_num * 2)}, shared_meta.eagle3_draft_kv_list.shape[0]);
+    meta.eagle3_draft_kv_list = shared_meta.eagle3_draft_kv_list.GetView({1, static_cast<size_t>(total_block_num * 2)},
+                                                                         shared_meta.eagle3_draft_kv_list.shape[0]);
     shared_meta.eagle3_draft_kv_list.shape[0] += meta.eagle3_draft_kv_list.GetElementNumber();
     MemcpyAsync(meta.eagle3_draft_kv_list.GetPtr<void>(), draft_kv_list_host.data(),
                 draft_kv_list_host.size() * sizeof(void*), MEMCPY_HOST_TO_DEVICE,
@@ -137,8 +135,6 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
   const auto& reqs = meta.dp_reqs;
 
   if (!shared_meta.layer_kv_cache_ptr_initialized) {
-    shared_meta.layer_kv_cache_ptr_initialized = true;
-
     const auto block_allocator_manager = reqs.front()->block_allocator_manager;
     const auto block_allocator_group = block_allocator_manager->GetBlockAllocatorGroup(config.attn_dp_group_id);
     const auto device_allocator = block_allocator_group->GetDeviceBlockAllocator(config.attn_dp_rank_id);
@@ -150,6 +146,9 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
       } else {  // kv_cache_type == "indexer"
         current_layer_kv_cache_ptr = shared_meta.GetDSA()->layer_indexer_kv_cache_ptr.GetPtr<void*>();
       }
+      KLLM_CHECK_WITH_INFO(
+          current_layer_kv_cache_ptr != nullptr,
+          fmt::format("PrepareKVCacheBlockTable: {} layer KV cache pointer tensor is not bound", kv_cache_type));
       *reinterpret_cast<int64_t*>(current_layer_kv_cache_ptr) =
           block_allocator_group->GetBlockAllocatorGroupConfig().device_block_num * layer_kv_cache_ptr_layer_factor *
           layer_kv_cache_ptr_kv_factor;
@@ -165,20 +164,18 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
         *current_layer_kv_cache_ptr++ = blocks_base_ptr + layer_offsets.v_offset;
       }
 
-      if (kv_cache_type == "attention" &&
-          config.runtime_config.eagle3_step_num > 0) {
+      if (kv_cache_type == "attention" && config.runtime_config.eagle3_step_num > 0) {
         const auto& draft_req = *reqs.front();
         const auto& draft_offsets = config.draft_kv_cache_layer_offsets.front();
         void** draft_layer_kv_cache_ptr = shared_meta.eagle3_draft_layer_kv_cache_ptr.GetPtr<void*>();
         *reinterpret_cast<int64_t*>(draft_layer_kv_cache_ptr) = draft_req.draft_pool_block_num * 2;
         ++draft_layer_kv_cache_ptr;
         // Draft table has one layer; consumers index 0.
-        *draft_layer_kv_cache_ptr++ =
-            static_cast<uint8_t*>(draft_req.draft_block_base_addr) + draft_offsets.k_offset;
-        *draft_layer_kv_cache_ptr++ =
-            static_cast<uint8_t*>(draft_req.draft_block_base_addr) + draft_offsets.v_offset;
+        *draft_layer_kv_cache_ptr++ = static_cast<uint8_t*>(draft_req.draft_block_base_addr) + draft_offsets.k_offset;
+        *draft_layer_kv_cache_ptr++ = static_cast<uint8_t*>(draft_req.draft_block_base_addr) + draft_offsets.v_offset;
       }
     }
+    shared_meta.layer_kv_cache_ptr_initialized = true;
   }
 
   size_t max_num_blocks_per_query = 0;
@@ -210,8 +207,7 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
     std::vector<int32_t> draft_block_table_host(reqs.size() * max_draft_blocks_per_query, -1);
     for (size_t i = 0; i < reqs.size(); ++i) {
       const auto& block_ids = reqs[i]->eagle3_draft_kv_page_ids;
-      std::copy(block_ids.begin(), block_ids.end(),
-                draft_block_table_host.begin() + i * max_draft_blocks_per_query);
+      std::copy(block_ids.begin(), block_ids.end(), draft_block_table_host.begin() + i * max_draft_blocks_per_query);
     }
     meta.eagle3_draft_block_table = shared_meta.eagle3_draft_block_table.GetView(
         {reqs.size(), max_draft_blocks_per_query}, shared_meta.eagle3_draft_block_table.shape[0]);

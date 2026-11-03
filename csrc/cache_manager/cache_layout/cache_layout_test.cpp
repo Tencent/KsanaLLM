@@ -1439,6 +1439,43 @@ TEST_F(DeepSeekV41CompressorStateLayoutTest, NonKvSourceRatio2LayersAreInactive)
   EXPECT_EQ(layout.GetKvCacheLayerOffsets(2, "attention").k_offset, 0u);
 }
 
+TEST_F(DeepSeekV41CompressorStateLayoutTest, RejectsCompressRatiosShorterThanGlobalLayerRange) {
+  auto model_cfg = MakeDsv41ModelConfig(4, {}, {2u, 3u}, {});
+  auto pipeline_cfg = MakePipelineConfig(4);
+  auto runtime_cfg = MakeMlaRuntimeConfig();
+  DeepSeekV41CompressorStateLayout layout;
+
+  EXPECT_THROW(layout.Initialize(*model_cfg, pipeline_cfg, runtime_cfg), std::runtime_error);
+  model_cfg->dsv4_attn_config.compress_ratios = {1u, 1u, 2u};
+  pipeline_cfg.lower_layer_idx = 2;
+  EXPECT_THROW(layout.Initialize(*model_cfg, pipeline_cfg, runtime_cfg), std::runtime_error);
+}
+
+TEST_F(DeepSeekV41CompressorStateLayoutTest, RequiresCompressRatiosForMtpLayers) {
+  auto model_cfg = MakeDsv41ModelConfig(2, {1u, 2u}, {1u}, {});
+  auto pipeline_cfg = MakePipelineConfigWithMtp(2, 1);
+  pipeline_cfg.lower_layer_idx = 1;
+  auto runtime_cfg = MakeMlaRuntimeConfig();
+  DeepSeekV41CompressorStateLayout layout;
+
+  EXPECT_THROW(layout.Initialize(*model_cfg, pipeline_cfg, runtime_cfg), std::runtime_error);
+}
+
+TEST_F(DeepSeekV41CompressorStateLayoutTest, AcceptsGlobalLayerRangeEndingAtCompressRatiosSize) {
+  auto model_cfg = MakeDsv41ModelConfig(2, {1u, 2u, 2u}, {1u, 2u}, {});
+  auto pipeline_cfg = MakePipelineConfigWithMtp(2, 1);
+  pipeline_cfg.lower_layer_idx = 1;
+  auto runtime_cfg = MakeMlaRuntimeConfig();
+  runtime_cfg.compressor_config.state_dtype = TYPE_FP32;
+  DeepSeekV41CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  const size_t layer_state_size = 2 * model_cfg->size_per_head * GetTypeSize(TYPE_FP32);
+  EXPECT_EQ(layout.GetLayerNumPerBlock(), 2u);
+  EXPECT_EQ(layout.GetBlockCacheSize(), 2 * layer_state_size);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(0, "attention").k_offset, 0u);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(1, "attention").k_offset, layer_state_size);
+}
+
 // ============================================================
 // DeepSeekV41CacheLayout tests
 // ============================================================

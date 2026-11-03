@@ -84,8 +84,7 @@ Status CompressorV41::Forward(const Tensor& x, const Tensor& workspace, Tensor& 
 
   // Retrieve DSV4.1-specific per-batch compressor data from the attention info hierarchy.
   const auto& model_input = forwarding_context.GetModelInput();
-  CompressorV41SharedAttentionMeta& v41_shared =
-      static_cast<DeepSeekV41SharedAttentionMeta&>(*model_input->shared_attention_meta).compressor_v41;
+  auto& v41_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(*model_input->shared_attention_meta).compressor_v41;
 
   Tensor& layer_kv_cache_ptr = model_input->shared_attention_meta->GetStandard()->layer_kv_cache_ptr;
 
@@ -99,21 +98,12 @@ Status CompressorV41::Forward(const Tensor& x, const Tensor& workspace, Tensor& 
 
     // Step 2: kv_compressed_output = C1(proj_out)
     // RMSNorm + latent publish + RoPE tail + compressed-KV store.
-    STATUS_CHECK_RETURN(compressor_layer_->ForwardC1(&proj_out, &norm_weight_,
-#ifdef ENABLE_KUNLUN
-                                                     &v41_shared.positions_i64_tensor,
-#else
-                                                     &v41_shared.positions_tensor,
-#endif
-                                                     &layer_kv_cache_ptr,
-#ifdef ENABLE_KUNLUN
-                                                     &v41_shared.c1_out_loc_i64_tensor,
-#else
-                                                     &v41_shared.c1_out_loc_tensor,
-#endif
+    STATUS_CHECK_RETURN(compressor_layer_->ForwardC1(&proj_out, &norm_weight_, &v41_shared.positions_tensor,
+                                                     &layer_kv_cache_ptr, &v41_shared.c1_out_loc_tensor,
                                                      &kv_compressed_output));
   } else {
     // ── ratio 2 ───────────────────────────────────────────────────────────────
+#ifndef ENABLE_KUNLUN
     auto& dsv41_flash_meta = static_cast<DeepSeekV41FlashAttentionMeta&>(*model_input->flash_meta);
     CompressorV41AttentionMeta& flash_compressor = dsv41_flash_meta.compressor_v41;
 
@@ -130,6 +120,7 @@ Status CompressorV41::Forward(const Tensor& x, const Tensor& workspace, Tensor& 
     // flash_tokens = prefill + MTP decode (all !IsPaged reqs); paged_tokens = std decode (IsPaged reqs).
     const size_t flash_tokens = flash_compressor.dp_tokens;
     const size_t paged_tokens = dsv41_paged_ptr ? dsv41_paged_ptr->compressor_v41.dp_tokens : 0;
+#endif
 
     // Step 1: kv_score = wkv_gate_proj_(x)
     // Input: x [T, hidden_dim], Output: kv_score [T, 2 * head_dim]
@@ -148,57 +139,32 @@ Status CompressorV41::Forward(const Tensor& x, const Tensor& workspace, Tensor& 
 
     // Step 3: kv_compressed_output = compress_layer_(kv_score_input)
     // Input: kv_score_input [T, 2 * head_dim] (FP32 or BF16), Output: kv_compressed_output [T, head_dim]
-    if (flash_tokens > 0) {
 #ifdef ENABLE_KUNLUN
-      compressor_layer_->SetKunlunRequestGeometry(
-          &flash_compressor.query_start_loc_tensor, &flash_compressor.token_to_req_tensor,
-          static_cast<int64_t>(v41_shared.state_ring_buffer.shape[0]));
-#endif
+    STATUS_CHECK_RETURN(compressor_layer_->ForwardC2Decode(&kv_score_input, &norm_weight_, &layer_kv_cache_ptr,
+                                                           v41_shared, &kv_compressed_output));
+#else
+    if (flash_tokens > 0) {
       Tensor context_kv_score_input = kv_score_input.GetView({flash_tokens, kv_score_input.shape[1]});
       Tensor context_output = kv_compressed_output.GetView({flash_tokens, head_dim_});
       // ForwardC2Prefill publishes the pooled latent, then rotates and stores a separate KV output.
       STATUS_CHECK_RETURN(compressor_layer_->ForwardC2Prefill(
-          &context_kv_score_input,
-#ifdef ENABLE_KUNLUN
-          &flash_compressor.positions_i64_tensor, &flash_compressor.state_slot_i64_tensor,
-#else
-          &flash_compressor.positions_tensor, &flash_compressor.indices_tensor,
-#endif
+          &context_kv_score_input, &flash_compressor.positions_tensor, &flash_compressor.indices_tensor,
           &v41_shared.layer_c2_state_ptr_tensor, v41_shared.c2_slot_num, &norm_weight_, &layer_kv_cache_ptr,
-#ifdef ENABLE_KUNLUN
-          &flash_compressor.c2_out_loc_i64_tensor,
-#else
-          &flash_compressor.c2_out_loc_tensor,
-#endif
-          &context_output));
+          &flash_compressor.c2_out_loc_tensor, &context_output));
     }
 
     if (paged_tokens > 0) {
       CompressorV41AttentionMeta& paged_compressor = dsv41_paged_ptr->compressor_v41;
-#ifdef ENABLE_KUNLUN
-      compressor_layer_->SetKunlunRequestGeometry(
-          &paged_compressor.query_start_loc_tensor, &paged_compressor.token_to_req_tensor,
-          static_cast<int64_t>(v41_shared.state_ring_buffer.shape[0]));
-#endif
       Tensor decode_kv_score_input =
           kv_score_input.GetView({paged_tokens, kv_score_input.shape[1]}, flash_tokens * kv_score_input.shape[1]);
       Tensor decode_output = kv_compressed_output.GetView({paged_tokens, head_dim_}, flash_tokens * head_dim_);
       // ForwardC2Decode uses the same latent, RoPE and cache-store sequence as prefill.
       STATUS_CHECK_RETURN(compressor_layer_->ForwardC2Decode(
-          &decode_kv_score_input,
-#ifdef ENABLE_KUNLUN
-          &paged_compressor.positions_i64_tensor, &paged_compressor.state_slot_i64_tensor,
-#else
-          &paged_compressor.positions_tensor, &paged_compressor.indices_tensor,
-#endif
+          &decode_kv_score_input, &paged_compressor.positions_tensor, &paged_compressor.indices_tensor,
           &v41_shared.layer_c2_state_ptr_tensor, v41_shared.c2_slot_num, &norm_weight_, &layer_kv_cache_ptr,
-#ifdef ENABLE_KUNLUN
-          &paged_compressor.c2_out_loc_i64_tensor,
-#else
-          &paged_compressor.c2_out_loc_tensor,
-#endif
-          &decode_output));
+          &paged_compressor.c2_out_loc_tensor, &decode_output));
     }
+#endif
   }
 
   // Correctly set the output shape

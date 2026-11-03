@@ -3,12 +3,14 @@
 ==============================================================================*/
 
 #include "layers/kunlun/dsv4_indexer_layer.h"
+#include "layers/kunlun/dsv4_indexer_meta.h"
 
 #include <algorithm>
 #include <any>
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -33,11 +35,16 @@ class Dsv4IndexerLayerTest : public testing::Test {
     context_ = std::make_shared<Context>();
     context_->device = std::make_shared<DeviceContext>(1);
     context_->global = std::make_shared<GlobalContext>(1, 1, kRows, nullptr);
+    InitLayer(2);
+  }
+
+  void InitLayer(uint32_t compress_ratio) {
+    compress_ratio_ = compress_ratio;
     RuntimeConfig config;
     config.inter_data_type = TYPE_BF16;
     config.max_step_token_num = kRows;
     config.max_chunked_kv_tokens = kRows * kKvLen;
-    config.max_seq_len = 2 * kKvLen;
+    config.max_seq_len = compress_ratio * kKvLen;
     config.attn_backend_config.block_size = kBlockStride * sizeof(uint16_t);
     cos_sin_ = Tensor(LOCATION_DEVICE, TYPE_FP32, {2, kRopeDim});
     RoPEScalingFactor scaling;
@@ -46,7 +53,7 @@ class Dsv4IndexerLayerTest : public testing::Test {
                                     kHeadDim,
                                     kRopeDim,
                                     kTopk,
-                                    2 * kBlockSize,
+                                    static_cast<int>(compress_ratio * kBlockSize),
                                     128,  // quant_block_size
                                     ROPE,
                                     10000.0f,
@@ -58,10 +65,10 @@ class Dsv4IndexerLayerTest : public testing::Test {
                                     1,              // layer_num
                                     true,           // interleaved RoPE
                                     std::string(),  // scale_fmt
-                                    uint32_t{2},    // compress_ratio
-                                    0,              // hierarchical_mode
-                                    uint32_t{0},    // hierarchical_topk_blocks
-                                    uint32_t{0}};   // hierarchical_block_size
+                                    compress_ratio,
+                                    0,             // hierarchical_mode
+                                    uint32_t{0},   // hierarchical_topk_blocks
+                                    uint32_t{0}};  // hierarchical_block_size
     if constexpr (std::is_same_v<Layer, PagedDsv4IndexerLayer>) params.emplace_back(1);
     ASSERT_TRUE(layer_.Init(params, config, context_, 0).OK());
     auto workspace =
@@ -111,36 +118,39 @@ class Dsv4IndexerLayerTest : public testing::Test {
     Params params{};
     params.q = &q;
     params.weights = &weights;
-    params.rotary_embedding_pos = &positions;
-    params.block_table = &block_table;
-    params.cu_seq_len_end = &seq_lens;
-    params.cu_seq_len_end_host = &lengths;
-    params.layer_kv_cache_ptr = &cache_ptr;
-    params.attn_head_dim = kAttnHeadDim;
+    Dsv4IndexerBatchMeta meta;
+    auto& ratio_meta = meta.ratio_metas[compress_ratio_ - 1];
+    ratio_meta.compress_ratio = compress_ratio_;
+    meta.token_num = kRows;
+    meta.attn_head_dim = kAttnHeadDim;
+    ratio_meta.max_seq_kv = kKvLen;
+    meta.positions_tensor = positions;
+    meta.block_table_tensor = block_table;
+    ratio_meta.seq_lens_tensor = seq_lens;
+    ratio_meta.seq_lens_host = lengths;
+    meta.layer_kv_cache_ptr_tensor = cache_ptr;
     if constexpr (std::is_same_v<Layer, FlashDsv4IndexerLayer>) {
-      Tensor batch_indices = Upload<int32_t>({0, 1}, TYPE_INT32, {kRows});
-      std::vector<int32_t> starts = {0, kRows}, ranges = {0, 3 + kKvLen}, max_lens = {kKvLen};
-      Tensor chunk_starts(LOCATION_HOST, TYPE_INT32, {starts.size()}, starts.data());
-      Tensor chunk_ranges(LOCATION_HOST, TYPE_INT32, {ranges.size()}, ranges.data());
-      Tensor chunk_max_lens(LOCATION_HOST, TYPE_INT32, {max_lens.size()}, max_lens.data());
-      // One chunk: Q LOD, K LOD, then request indices.
-      const std::vector<int32_t> meta = {0, 1, 2, 0, 3, 3 + kKvLen, 0, 1};
-      const std::vector<size_t> offsets = {0, meta.size()};
-      Tensor chunk_meta = Upload(meta, TYPE_INT32, {meta.size()});
-      params.batch_size = kRows;
-      params.batch_indices = &batch_indices;
-      params.chunk_token_starts_host = &chunk_starts;
-      params.chunk_kv_token_ranges_host = &chunk_ranges;
-      params.chunk_max_compressed_kv_lens_host = &chunk_max_lens;
-      params.chunk_meta = &chunk_meta;
-      params.chunk_meta_host = &meta;
-      params.chunk_meta_offsets = &offsets;
-      ASSERT_TRUE(layer_.Forward(params, &output).OK());
-      StreamSynchronize(context_->device->GetPrimaryComputeStream());
+      meta.batch_indices_tensor = Upload<int32_t>({0, 1}, TYPE_INT32, {kRows});
+      ratio_meta.chunk_lod_host = {0, 1, 2, 0, 3, 3 + kKvLen};
+      ratio_meta.chunk_lod_tensor = Upload(ratio_meta.chunk_lod_host, TYPE_INT32, {ratio_meta.chunk_lod_host.size()});
+      Dsv4IndexerChunkMeta chunk;
+      chunk.token_num = kRows;
+      chunk.kv_num = 3 + kKvLen;
+      chunk.max_seq_q = 1;
+      chunk.max_seq_kv = kKvLen;
+      chunk.request_num = kRows;
+      chunk.q_lod_tensor = ratio_meta.chunk_lod_tensor.GetView({kRows + 1});
+      chunk.k_lod_tensor = ratio_meta.chunk_lod_tensor.GetView({kRows + 1}, kRows + 1);
+      ratio_meta.chunks.push_back(chunk);
     } else {
-      ASSERT_TRUE(layer_.Forward(params, &output).OK());
-      StreamSynchronize(context_->device->GetPrimaryComputeStream());
+      meta.type = Dsv4IndexerBatchMeta::Type::kDecode;
     }
+    params.indexer_meta = &meta;
+    using BaseIndexerLayer = std::conditional_t<std::is_same_v<Layer, FlashDsv4IndexerLayer>,
+                                                FlashSparseMlaIndexerLayer, PagedSparseMlaIndexerLayer>;
+    BaseIndexerLayer& base_layer = layer_;
+    ASSERT_TRUE(base_layer.Forward(params, &output).OK());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
     std::vector<int32_t> actual(kRows * kTopk), expected(actual.size(), -1);
     Memcpy(actual.data(), output.GetPtr<void>(), output.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
@@ -167,12 +177,51 @@ class Dsv4IndexerLayerTest : public testing::Test {
   std::shared_ptr<Context> context_;
   Tensor cos_sin_;
   Layer layer_;
+  uint32_t compress_ratio_ = 2;
 };
 
 using IndexerLayers = testing::Types<FlashDsv4IndexerLayer, PagedDsv4IndexerLayer>;
 TYPED_TEST_SUITE(Dsv4IndexerLayerTest, IndexerLayers);
 
 TYPED_TEST(Dsv4IndexerLayerTest, SelectsTopkAndMapsCacheRows) { this->CheckForward(); }
+
+TYPED_TEST(Dsv4IndexerLayerTest, SelectsTopkAndMapsCacheRowsForC1) {
+  this->InitLayer(1);
+  this->CheckForward();
+}
+
+TYPED_TEST(Dsv4IndexerLayerTest, RejectsCompressionRatiosWithoutMetadataDuringInit) {
+  for (uint32_t ratio : {0u, 3u, 4u}) {
+    SCOPED_TRACE(ratio);
+    EXPECT_THROW(this->InitLayer(ratio), std::runtime_error);
+  }
+}
+
+TYPED_TEST(Dsv4IndexerLayerTest, RejectsCompressionRatiosWithoutMetadataBeforeForward) {
+  using Params = std::conditional_t<std::is_same_v<TypeParam, FlashDsv4IndexerLayer>,
+                                    FlashSparseMlaIndexerLayer::FlashSparseMlaIndexerParams,
+                                    PagedSparseMlaIndexerLayer::PagedSparseMlaIndexerParams>;
+  Params params{};
+  const Dsv4IndexerBatchMeta meta;
+  params.indexer_meta = &meta;
+  for (uint32_t ratio : {0u, 3u, 4u}) {
+    SCOPED_TRACE(ratio);
+    this->layer_.compress_ratio_ = ratio;
+    // Reject before touching any query, output or ratio metadata tensors.
+    EXPECT_THROW(this->layer_.Forward(params, nullptr), std::runtime_error);
+  }
+}
+
+TYPED_TEST(Dsv4IndexerLayerTest, RejectsMissingBatchMetadata) {
+  using BaseIndexerLayer = std::conditional_t<std::is_same_v<TypeParam, FlashDsv4IndexerLayer>,
+                                              FlashSparseMlaIndexerLayer, PagedSparseMlaIndexerLayer>;
+  using Params = std::conditional_t<std::is_same_v<TypeParam, FlashDsv4IndexerLayer>,
+                                    FlashSparseMlaIndexerLayer::FlashSparseMlaIndexerParams,
+                                    PagedSparseMlaIndexerLayer::PagedSparseMlaIndexerParams>;
+  const Params params{};
+  BaseIndexerLayer& base_layer = this->layer_;
+  EXPECT_THROW(base_layer.Forward(params, nullptr), std::runtime_error);
+}
 
 }  // namespace
 }  // namespace ksana_llm

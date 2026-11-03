@@ -16,17 +16,17 @@
 namespace ksana_llm {
 
 namespace {
-// Whether the request is handled by the paged (decode) path.
-inline bool IsPaged(const ForwardRequest& req) {
-  return req.GetType() == ForwardRequestType::kPage && req.GetInputIdsLength() == 1;
-}
-
 // Convert a logical token position to its physical cache position.
 inline int GetPhysicalTokenPos(const std::vector<int32_t>& block_ids, int token_pos, int compress_ratio,
                                int block_token_num) {
   return token_pos < 0 ? -1
                        : block_ids[token_pos / block_token_num] * (block_token_num / compress_ratio) +
                              (token_pos / compress_ratio) % (block_token_num / compress_ratio);
+}
+
+// Whether the request is handled by the paged (decode) path.
+inline bool IsPaged(const ForwardRequest& req) {
+  return req.GetType() == ForwardRequestType::kPage && req.GetInputIdsLength() == 1;
 }
 
 // Fill the per-token payloads (positions / indices / out_loc) for one compressor
@@ -39,17 +39,6 @@ void PrepareV41Tokens(CompressorV41AttentionMeta& compressor, CompressorV41Share
   auto& indices_tensor = compressor_shared.indices_tensor;
   auto& c1_out_loc_tensor = compressor_shared.c1_out_loc_tensor;
   auto& c2_out_loc_tensor = compressor_shared.c2_out_loc_tensor;
-  auto& positions_i64_tensor = compressor_shared.positions_i64_tensor;
-  auto& positions_minus1_i64_tensor = compressor_shared.positions_minus1_i64_tensor;
-  auto& state_slot_i64_tensor = compressor_shared.state_slot_i64_tensor;
-  auto& c1_out_loc_i64_tensor = compressor_shared.c1_out_loc_i64_tensor;
-  auto& c2_out_loc_i64_tensor = compressor_shared.c2_out_loc_i64_tensor;
-  auto& query_start_loc_tensor = compressor_shared.query_start_loc_tensor;
-  auto& token_to_req_tensor = compressor_shared.token_to_req_tensor;
-
-  compressor.query_start_loc_host.push_back(0);
-  int32_t query_cursor = 0;
-  int32_t req_index = 0;
   for (const auto* req : compressor.dp_reqs) {
     const int seq_len = static_cast<int>(req->forwarding_tokens->size());
     const int extend_len = static_cast<int>(req->GetInputIdsLength());
@@ -74,36 +63,13 @@ void PrepareV41Tokens(CompressorV41AttentionMeta& compressor, CompressorV41Share
       // ratio 2: only odd positions complete a pair and store.
       compressor.c2_out_loc_host.push_back(
           ResolveV41C2StoreLoc(block_ids, pos, compressor_shared.block_token_num, fa_cached));
-
-      // INT64 mirrors for the Kunlun compressor ops. The ratio-2 state ring is addressed by
-      // `indices * c2_slot_num + position % c2_slot_num`: the first factor picks the request's
-      // ring block, the second the cell inside it, which is how the SDK op indexes its
-      // [num_blocks, capacity, 1024] state cache.
-      compressor.positions_i64_host.push_back(pos);
-      compressor.positions_minus1_i64_host.push_back(pos - 1);
-      compressor.state_slot_i64_host.push_back(
-          static_cast<int64_t>(flat_slot) * compressor_shared.c2_slot_num +
-          pos % compressor_shared.c2_slot_num);
-      compressor.c1_out_loc_i64_host.push_back(compressor.c1_out_loc_host.back());
-      compressor.c2_out_loc_i64_host.push_back(compressor.c2_out_loc_host.back());
-      compressor.token_to_req_host.push_back(req_index);
     }
-    query_cursor += extend_len;
-    compressor.query_start_loc_host.push_back(query_cursor);
-    ++req_index;
   }
 
   HOST_TO_SHARED_DEVICE(positions, compressor);
   HOST_TO_SHARED_DEVICE(indices, compressor);
   HOST_TO_SHARED_DEVICE(c1_out_loc, compressor);
   HOST_TO_SHARED_DEVICE(c2_out_loc, compressor);
-  HOST_TO_SHARED_DEVICE(positions_i64, compressor);
-  HOST_TO_SHARED_DEVICE(positions_minus1_i64, compressor);
-  HOST_TO_SHARED_DEVICE(state_slot_i64, compressor);
-  HOST_TO_SHARED_DEVICE(c1_out_loc_i64, compressor);
-  HOST_TO_SHARED_DEVICE(c2_out_loc_i64, compressor);
-  HOST_TO_SHARED_DEVICE(query_start_loc, compressor);
-  HOST_TO_SHARED_DEVICE(token_to_req, compressor);
 }
 }  // namespace
 
@@ -135,13 +101,6 @@ void PrepareCompressorV41(const std::vector<ForwardRequest>& forward_reqs, uint3
   compressor_shared.indices_tensor.shape = {0};
   compressor_shared.c1_out_loc_tensor.shape = {0};
   compressor_shared.c2_out_loc_tensor.shape = {0};
-  compressor_shared.positions_i64_tensor.shape = {0};
-  compressor_shared.positions_minus1_i64_tensor.shape = {0};
-  compressor_shared.state_slot_i64_tensor.shape = {0};
-  compressor_shared.c1_out_loc_i64_tensor.shape = {0};
-  compressor_shared.c2_out_loc_i64_tensor.shape = {0};
-  compressor_shared.query_start_loc_tensor.shape = {0};
-  compressor_shared.token_to_req_tensor.shape = {0};
 
   // Resolve state buffer base pointers once (block base is only known at runtime).
   if (__builtin_expect(!compressor_shared.layer_state_ptr_initialized, false)) {

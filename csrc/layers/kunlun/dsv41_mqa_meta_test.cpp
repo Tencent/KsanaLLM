@@ -1,0 +1,580 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+===============================================================================*/
+#include "layers/kunlun/dsv41_mqa_meta.h"
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <numeric>
+#include <utility>
+#include <vector>
+
+#include "cache_manager/cache_layout/deepseek_v41_cache_layout.h"
+#include "configure/global_context.h"
+#include "device/device_context.h"
+#include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
+#include "layers/dspark_layer.h"
+#include "layers/flash_dsv4_attention_layer.h"
+#include "layers/paged_dsv4_attention_layer.h"
+#include "test.h"
+
+namespace ksana_llm {
+namespace {
+
+constexpr int kHeads = 8, kHeadDim = 512, kBlockTokens = 64, kPoolBlocks = 8, kPoolStride = 128;
+constexpr int kMaxPosition = 256, kRopeDim = 64;
+
+class MqaCacheLayout : public BaseModelCacheLayout {
+ public:
+  MqaCacheLayout(const BaseModelConfig& model, const RuntimeConfig& runtime) {
+    PipelineConfig pipeline;
+    pipeline.lower_layer_idx = 0;
+    pipeline.upper_layer_idx = 1;
+    RegisterBlockCacheLayout("SWA-cache", std::make_shared<DeepSeekV41SwaCacheLayout>(model, pipeline, runtime));
+  }
+};
+
+std::vector<std::any> AttentionParameters(int layer, void* cos_sin,
+                                          PositionEncoding position_encoding = PositionEncoding::ROPE) {
+  return {QUANT_NONE,
+          1e-6f,
+          false,
+          layer,
+          2,
+          kMaxPosition,
+          kHeads,
+          1,
+          uint32_t{kHeadDim},
+          kHeads * kHeadDim,
+          size_t{1},
+          TYPE_BF16,
+          1.0f,
+          1.0f,
+          uint32_t{kRopeDim},
+          10000.0f,
+          uint32_t{kRopeDim},
+          uint32_t{kHeadDim - kRopeDim},
+          uint32_t{0},
+          uint32_t{0},
+          uint32_t{kHeadDim},
+          false,
+          position_encoding,
+          cos_sin,
+          RoPEScalingFactor{},
+          size_t{4},
+          size_t{0},
+          0.0f,
+          size_t{0},
+          false,
+          Tensor{},
+          false};
+}
+
+class Dsv41MqaMetaTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    context_ = std::make_shared<Context>();
+    context_->global = std::make_shared<GlobalContext>(1, 1, 4, nullptr);
+    context_->device = std::make_shared<DeviceContext>(1);
+    runtime_.inter_data_type = TYPE_FP32;
+    runtime_.max_batch_size = 4;
+    runtime_.max_step_token_num = 256;
+    runtime_.mtp_step_num = 4;
+    runtime_.attn_backend_config.block_token_num = kBlockTokens;
+    runtime_.attn_backend_config.block_size = kPoolStride * kHeadDim * sizeof(uint16_t);
+    runtime_.attn_backend_config.kv_cache_dtype = TYPE_BF16;
+    model_.num_layer = 2;
+    model_.size_per_head = kHeadDim;
+    v4_.sliding_window = 128;
+    v4_.compress_ratios = {0, 0};
+    model_.dsv4_attn = &v4_;
+    model_.dsv41_attn = &v41_;
+    swa_cache_tensor_ = Tensor(LOCATION_DEVICE, TYPE_BF16, {kPoolBlocks, kPoolStride, kHeadDim});
+    compressed_cache_tensor_ = Tensor(LOCATION_DEVICE, TYPE_BF16, {kPoolBlocks, kPoolStride, kHeadDim});
+    Zero(swa_cache_tensor_);
+    compressed_cache_ptr_tensor_ = Tensor(LOCATION_HOST, TYPE_INT64, {5});
+    compressed_cache_ptr_tensor_.GetPtr<int64_t>()[0] = kPoolBlocks;
+    cos_sin_tensor_ = Tensor(LOCATION_DEVICE, TYPE_FP32, {kMaxPosition, kRopeDim});
+    std::vector<float> cache(kMaxPosition * kRopeDim);
+    for (int pos = 0; pos < kMaxPosition; ++pos) {
+      for (int d = 0; d < kRopeDim / 2; ++d) {
+        const float angle = pos / std::pow(10000.0f, 2.0f * d / kRopeDim);
+        cache[pos * kRopeDim + d] = std::cos(angle);
+        cache[pos * kRopeDim + kRopeDim / 2 + d] = std::sin(angle);
+      }
+    }
+    Memcpy(cos_sin_tensor_.GetPtr<void>(), cache.data(), cos_sin_tensor_.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+  }
+
+  void Init(int ratio = 0) {
+    v4_.compress_ratios = {static_cast<uint32_t>(ratio), static_cast<uint32_t>(ratio)};
+    MqaCacheLayout layout(model_, runtime_);
+    meta_.Init(runtime_, model_, 2, 0, layout);
+    const int compressed_block_tokens = kBlockTokens / std::max(ratio, 1);
+    for (int layer = 0; layer < 2; ++layer) {
+      auto* base = compressed_cache_tensor_.GetPtr<uint16_t>() + layer * compressed_block_tokens * kHeadDim;
+      compressed_cache_ptr_tensor_.GetPtr<void*>()[1 + layer * 2] = base;
+      compressed_cache_ptr_tensor_.GetPtr<void*>()[2 + layer * 2] = base;
+    }
+    // XB uses FP16 encoding for these exactly representable test values.
+    std::vector<uint16_t> compressed(kPoolBlocks * kPoolStride * kHeadDim, 0);
+    for (int layer = 0; layer < 2; ++layer) {
+      for (int row = 0; row < kPoolBlocks * compressed_block_tokens; ++row) {
+        const int slot = row / compressed_block_tokens * kPoolStride + row % compressed_block_tokens +
+                         layer * compressed_block_tokens;
+        compressed[slot * kHeadDim] = kunlun_host::Fp32ToHalf<float16>(10.0f + row % 3);
+      }
+    }
+    Memcpy(compressed_cache_tensor_.GetPtr<void>(), compressed.data(), compressed_cache_tensor_.GetTotalBytes(),
+           MEMCPY_HOST_TO_DEVICE);
+  }
+
+  ForwardRequest Request(int prefix, int extend, std::vector<int> blocks = {3, 1, 4}) {
+    ForwardRequest request;
+    request.forwarding_tokens = std::make_shared<std::vector<int>>(prefix + extend, 1);
+    request.kv_cached_token_num = prefix;
+    request.swa_kv_cache_blocks = blocks;
+    request.swa_kv_cache_block_idx_offsets.resize(blocks.size());
+    std::iota(request.swa_kv_cache_block_idx_offsets.begin(), request.swa_kv_cache_block_idx_offsets.end(), 0);
+    request.swa_block_base_addr = swa_cache_tensor_.GetPtr<void>();
+    request.swa_pool_block_num = kPoolBlocks;
+    return request;
+  }
+
+  void Prepare(std::vector<ForwardRequest> requests, Dsv41MqaBatchMeta& batch, bool noncausal = false,
+               uint32_t attn_dp_group_id = 0) {
+    requests_ = std::move(requests);
+    meta_.Partition(requests_, attn_dp_group_id, noncausal, batch);
+    meta_.Prepare(batch, compressed_cache_ptr_tensor_, context_->device->GetH2DStream());
+  }
+
+  template <typename T>
+  std::vector<T> Download(const Tensor& tensor) {
+    StreamSynchronize(context_->device->GetH2DStream());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    std::vector<T> values(tensor.GetElementNumber());
+    if (!values.empty()) Memcpy(values.data(), tensor.GetPtr<void>(), tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    return values;
+  }
+
+  void Zero(Tensor& tensor) {
+    const std::vector<uint8_t> values(tensor.GetTotalBytes(), 0);
+    Memcpy(tensor.GetPtr<void>(), values.data(), values.size(), MEMCPY_HOST_TO_DEVICE);
+  }
+
+  template <typename Layer>
+  void CheckStep(int prefix, int extend, int ratio = 0, bool noncausal = false) {
+    auto request = Request(prefix, extend);
+    Dsv41MqaBatchMeta batch;
+    meta_.ResetCursor();
+    Prepare({request}, batch, noncausal);
+    Tensor q_tensor(LOCATION_DEVICE, TYPE_BF16, {size_t(extend), kHeads, kHeadDim});
+    Tensor kv_tensor(LOCATION_DEVICE, TYPE_BF16, {size_t(extend), kHeadDim});
+    Tensor output_tensor(LOCATION_DEVICE, TYPE_BF16, {size_t(extend), kHeads, kHeadDim});
+    Tensor sink_tensor(LOCATION_DEVICE, TYPE_FP32, {kHeads});
+    Zero(q_tensor);
+    Zero(sink_tensor);
+    Tensor topk_tensor(LOCATION_DEVICE, TYPE_INT32, {size_t(extend), 512});
+    if (ratio > 0) {
+      const int block_tokens = kBlockTokens / ratio;
+      std::vector<int32_t> indices(extend * 512, -1);
+      for (int t = 0; t < extend; ++t) {
+        for (int row = 0; row < (prefix + t + 1) / ratio; ++row) {
+          indices[t * 512 + row] = row / block_tokens * kPoolStride + row % block_tokens;
+        }
+      }
+      Memcpy(topk_tensor.GetPtr<void>(), indices.data(), topk_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    }
+    for (int layer = 0; layer < 2; ++layer) {
+      SCOPED_TRACE(testing::Message() << "prefix=" << prefix << " ratio=" << ratio << " layer=" << layer);
+      std::vector<uint16_t> kv(extend * kHeadDim, 0);
+      for (int t = 0; t < extend; ++t) {
+        kv[t * kHeadDim] = kunlun_host::Fp32ToBf16Rounded(1.0f + (prefix + t) % 7 + layer);
+        kv[t * kHeadDim + kHeadDim - kRopeDim] = kunlun_host::Fp32ToBf16Rounded(1.0f);
+      }
+      Memcpy(kv_tensor.GetPtr<void>(), kv.data(), kv_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+      Layer attention;
+      ASSERT_TRUE(
+          attention.Init(AttentionParameters(layer, cos_sin_tensor_.GetPtr<void>()), runtime_, context_, 0).OK());
+      Dsv4AttentionInputs inputs;
+      inputs.q = &q_tensor;
+      inputs.kv = &kv_tensor;
+      inputs.attn_sink = &sink_tensor;
+      inputs.mqa_meta = &batch;
+      if (ratio > 0) inputs.extra_indices = &topk_tensor;
+      StreamSynchronize(context_->device->GetH2DStream());
+      ASSERT_TRUE(attention.Forward(inputs, &output_tensor).OK());
+      EXPECT_EQ(Download<uint16_t>(kv_tensor), kv);  // cache insertion preserves its input.
+      const auto output = Download<uint16_t>(output_tensor);
+      for (int t = 0; t < extend; ++t) {
+        const int pos = prefix + t;
+        const int begin = std::max(0, noncausal ? prefix - 128 : pos - 127);
+        const int end = noncausal ? prefix + extend : pos + 1;
+        const int compressed_count = ratio > 0 ? (pos + 1) / ratio : 0;
+        const float denominator = end - begin + compressed_count + 1.0f;  // sink at logit zero.
+        float value = 0, real = 0, imag = 0;
+        for (int p = begin; p < end; ++p) {
+          value += 1.0f + p % 7 + layer;
+          real += std::cos(static_cast<float>(p));
+          imag += std::sin(static_cast<float>(p));
+        }
+        for (int row = 0; row < compressed_count; ++row) value += 10.0f + row % 3;
+        for (int head = 0; head < kHeads; ++head) {
+          const size_t base = (t * kHeads + head) * kHeadDim;
+          EXPECT_NEAR(kunlun_host::HalfToFp32<bfloat16>(output[base]), value / denominator, 0.05f);
+          EXPECT_NEAR(
+              kunlun_host::HalfToFp32<bfloat16>(output[base + kHeadDim - kRopeDim]),
+              (real * std::cos(static_cast<float>(pos)) + imag * std::sin(static_cast<float>(pos))) / denominator,
+              0.01f);
+          EXPECT_NEAR(
+              kunlun_host::HalfToFp32<bfloat16>(output[base + kHeadDim - kRopeDim + 1]),
+              (imag * std::cos(static_cast<float>(pos)) - real * std::sin(static_cast<float>(pos))) / denominator,
+              0.01f);
+        }
+      }
+    }
+  }
+
+  std::shared_ptr<Context> context_;
+  RuntimeConfig runtime_;
+  BaseModelConfig model_;
+  Dsv4AttnConfig v4_;
+  Dsv41AttnConfig v41_;
+  Dsv41MqaMeta meta_;
+  std::vector<ForwardRequest> requests_;
+
+  Tensor swa_cache_tensor_;
+  Tensor compressed_cache_tensor_;
+  Tensor compressed_cache_ptr_tensor_;
+  Tensor cos_sin_tensor_;
+};
+
+TEST_F(Dsv41MqaMetaTest, RejectsCompressRatiosShorterThanGlobalLayerRange) {
+  MqaCacheLayout layout(model_, runtime_);
+  v4_.compress_ratios.clear();
+  EXPECT_THROW(meta_.Init(runtime_, model_, 2, 0, layout), std::runtime_error);
+  v4_.compress_ratios = {0};
+  EXPECT_THROW(meta_.Init(runtime_, model_, 2, 0, layout), std::runtime_error);
+  v4_.compress_ratios = {0, 0};
+  EXPECT_THROW(meta_.Init(runtime_, model_, 2, 1, layout), std::runtime_error);
+}
+
+TEST_F(Dsv41MqaMetaTest, AcceptsGlobalLayerRangeEndingAtCompressRatiosSize) {
+  v4_.compress_ratios = {0, 2};
+  MqaCacheLayout layout(model_, runtime_);
+  meta_.Init(runtime_, model_, 1, 1, layout);
+  Dsv41MqaBatchMeta batch;
+  meta_.Partition({}, 0, false, batch);
+  ASSERT_EQ(batch.layers->size(), 1u);
+  EXPECT_EQ(batch.layers->at(0).compress_ratio, 2u);
+}
+
+TEST_F(Dsv41MqaMetaTest, MixedRequestsKeepOrderAndPoolStrides) {
+  Init();
+  auto first = Request(129, 2);
+  auto second = Request(0, 3, {6});
+  auto decode = Request(3, 1, {6});
+  auto other_group = Request(0, 1, {7});
+  first.infer_stage = InferStage::kContext;
+  decode.infer_stage = InferStage::kDecode;
+  other_group.attn_dp_group_id = 1;
+  Dsv41MqaBatchMeta meta;
+  Prepare({first, other_group, second, decode}, meta);
+  EXPECT_EQ(meta.type, Dsv41MqaBatchMeta::Type::kDecode);
+  EXPECT_EQ(meta.token_num, 6u);
+  EXPECT_EQ(Download<int64_t>(meta.positions_tensor), (std::vector<int64_t>{129, 130, 0, 1, 2, 3}));
+  EXPECT_EQ(Download<int32_t>(meta.query_start_loc_tensor), (std::vector<int32_t>{0, 2, 5, 6}));
+  EXPECT_EQ(Download<int32_t>(meta.kv_len_tensor), (std::vector<int32_t>{131, 3, 4}));
+  EXPECT_EQ(Download<int64_t>(meta.slot_mapping_tensor),
+            (std::vector<int64_t>{4 * kPoolStride + 1, 4 * kPoolStride + 2, 6 * kPoolStride, 6 * kPoolStride + 1,
+                                  6 * kPoolStride + 2, 6 * kPoolStride + 3}));
+  const auto windows = Download<int32_t>(meta.window_indices_tensor);
+  EXPECT_EQ(Download<int32_t>(meta.raw_out_loc_tensor),
+            (std::vector<int32_t>{4 * kBlockTokens + 1, 4 * kBlockTokens + 2, 6 * kBlockTokens, 6 * kBlockTokens + 1,
+                                  6 * kBlockTokens + 2, 6 * kBlockTokens + 3}));
+  EXPECT_EQ(windows[0], 3 * kPoolStride + 2);
+  EXPECT_EQ(windows[127], 4 * kPoolStride + 1);
+  EXPECT_EQ(windows[2 * 128 + 3], 6 * kPoolStride);  // safe padding after short request.
+  ASSERT_EQ(meta.layers->size(), 2u);
+  EXPECT_EQ(meta.layers->at(1).swa_cache, swa_cache_tensor_.GetPtr<uint16_t>() + kBlockTokens * kHeadDim);
+  EXPECT_EQ(meta.layers->at(1).swa_rows, kPoolBlocks * kPoolStride);
+  auto* original = meta.positions_tensor.GetPtr<void>();
+  meta_.ResetCursor();
+  Prepare({decode}, meta);
+  EXPECT_EQ(meta.positions_tensor.GetPtr<void>(), original);
+  EXPECT_EQ(Download<int64_t>(meta.positions_tensor), (std::vector<int64_t>{3}));
+}
+
+TEST_F(Dsv41MqaMetaTest, DSparkKeepsPrefixWindowAndEntireDraftBlock) {
+  Init();
+  auto request = Request(130, 3);
+  Dsv41MqaBatchMeta batch;
+  Prepare({request}, batch, true);
+  EXPECT_EQ(batch.window_width, 192);
+  EXPECT_EQ(Download<int32_t>(batch.query_start_loc_tensor), (std::vector<int32_t>{0, 1, 2, 3}));
+  EXPECT_EQ(Download<int32_t>(batch.kv_len_tensor), (std::vector<int32_t>{131, 131, 131}));
+  const auto windows = Download<int32_t>(batch.window_indices_tensor);
+  for (int t = 0; t < 3; ++t) {
+    EXPECT_EQ(windows[t * 192], 3 * kPoolStride + 2);
+    EXPECT_EQ(windows[t * 192 + 130], 4 * kPoolStride + 4);
+  }
+}
+
+TEST_F(Dsv41MqaMetaTest, CausalMultiTokenBucketWithoutMtpMapsWindowAtCapacity) {
+  runtime_.mtp_step_num = 0;
+  Init();
+  Dsv41MqaBatchMeta batch;
+  ASSERT_EQ(meta_.window_capacity_, 128u);
+  Prepare({Request(130, 4)}, batch);
+  ASSERT_EQ(batch.window_width, 128);
+  ASSERT_EQ(batch.window_indices_tensor.shape, (std::vector<size_t>{4, 128}));
+  EXPECT_EQ(Download<int64_t>(batch.positions_tensor), (std::vector<int64_t>{130, 131, 132, 133}));
+  EXPECT_EQ(Download<int32_t>(batch.query_start_loc_tensor), (std::vector<int32_t>{0, 4}));
+  EXPECT_EQ(Download<int32_t>(batch.kv_len_tensor), (std::vector<int32_t>{134}));
+
+  // Each causal window advances one row and crosses physical SWA blocks 3, 1 and 4.
+  const auto windows = Download<int32_t>(batch.window_indices_tensor);
+  for (int token = 0; token < 4; ++token) {
+    const int offset = token * 128;
+    EXPECT_EQ(windows[offset], 3 * kPoolStride + 3 + token);
+    EXPECT_EQ(windows[offset + 61 - token], kPoolStride);
+    EXPECT_EQ(windows[offset + 125 - token], 4 * kPoolStride);
+    EXPECT_EQ(windows[offset + 127], 4 * kPoolStride + 2 + token);
+  }
+}
+
+TEST_F(Dsv41MqaMetaTest, NoncausalWindowAtCapacityMapsEveryVisibleAndPaddingColumn) {
+  runtime_.mtp_step_num = 4;
+  Init();
+  Dsv41MqaBatchMeta batch;
+  Prepare({Request(130, 4)}, batch, true);
+  ASSERT_EQ(batch.window_width, 192);
+  ASSERT_EQ(static_cast<size_t>(batch.window_width), meta_.window_capacity_);
+  ASSERT_EQ(batch.window_indices_tensor.shape, (std::vector<size_t>{4, 192}));
+
+  // The visible logical range [2, 134) spans physical SWA blocks 3, 1 and 4.
+  std::vector<int32_t> visible_rows;
+  for (int pos = 2; pos < kBlockTokens; ++pos) visible_rows.push_back(3 * kPoolStride + pos);
+  for (int pos = 0; pos < kBlockTokens; ++pos) visible_rows.push_back(kPoolStride + pos);
+  for (int pos = 0; pos < 6; ++pos) visible_rows.push_back(4 * kPoolStride + pos);
+  ASSERT_EQ(visible_rows.size(), 132u);
+  EXPECT_EQ(batch.kv_len_host, (std::vector<int32_t>{132, 132, 132, 132}));
+  ASSERT_EQ(batch.window_indices_host.size(), 4u * 192);
+  for (size_t token = 0; token < 4; ++token) {
+    const int32_t write_slot = 4 * kPoolStride + 2 + token;
+    EXPECT_EQ(batch.slot_mapping_host[token], write_slot);
+    for (size_t column = 0; column < 192; ++column) {
+      const int32_t expected = column < visible_rows.size() ? visible_rows[column] : write_slot;
+      EXPECT_EQ(batch.window_indices_host[token * 192 + column], expected) << "token=" << token << " column=" << column;
+    }
+  }
+  EXPECT_EQ(Download<int32_t>(batch.window_indices_tensor), batch.window_indices_host);
+}
+
+TEST_F(Dsv41MqaMetaTest, CumulativeTokenViewsFillCapacityAndResetReusesStorage) {
+  Init();
+  const std::vector<ForwardRequest> first_requests{Request(0, 128)};
+  const std::vector<ForwardRequest> second_requests{Request(128, 128, {3, 1, 4, 2})};
+  Dsv41MqaBatchMeta first, second;
+  meta_.Partition(first_requests, 0, false, first);
+  meta_.Partition(second_requests, 0, false, second);
+  EXPECT_EQ(second.positions_tensor.GetPtr<int64_t>(), first.positions_tensor.GetPtr<int64_t>() + 128);
+  EXPECT_EQ(second.slot_mapping_tensor.GetPtr<int64_t>(), first.slot_mapping_tensor.GetPtr<int64_t>() + 128);
+  EXPECT_EQ(second.raw_out_loc_tensor.GetPtr<int32_t>(), first.raw_out_loc_tensor.GetPtr<int32_t>() + 128);
+  EXPECT_EQ(second.window_indices_tensor.GetPtr<int32_t>(), first.window_indices_tensor.GetPtr<int32_t>() + 128 * 128);
+  EXPECT_EQ(second.query_start_loc_tensor.GetPtr<int32_t>(), first.query_start_loc_tensor.GetPtr<int32_t>() + 2);
+  EXPECT_EQ(second.kv_len_tensor.GetPtr<int32_t>(), first.kv_len_tensor.GetPtr<int32_t>() + 1);
+  EXPECT_EQ(meta_.positions_tensor_.shape[0], runtime_.max_step_token_num);
+  EXPECT_EQ(meta_.window_indices_tensor_.shape[0], runtime_.max_step_token_num * 128);
+
+  meta_.Prepare(first, compressed_cache_ptr_tensor_, context_->device->GetH2DStream());
+  meta_.Prepare(second, compressed_cache_ptr_tensor_, context_->device->GetH2DStream());
+  EXPECT_EQ(Download<int64_t>(first.positions_tensor).front(), 0);
+  EXPECT_EQ(Download<int64_t>(first.positions_tensor).back(), 127);
+  EXPECT_EQ(Download<int64_t>(second.positions_tensor).front(), 128);
+  EXPECT_EQ(Download<int64_t>(second.positions_tensor).back(), 255);
+
+  meta_.ResetCursor();
+  Dsv41MqaBatchMeta batch;
+  Prepare({Request(0, runtime_.max_step_token_num, {3, 1, 4, 2})}, batch);
+  EXPECT_EQ(batch.token_num, runtime_.max_step_token_num);
+  EXPECT_EQ(batch.positions_tensor.GetPtr<void>(), first.positions_tensor.GetPtr<void>());
+  EXPECT_EQ(batch.window_indices_tensor.GetPtr<void>(), first.window_indices_tensor.GetPtr<void>());
+  EXPECT_EQ(batch.query_start_loc_tensor.GetPtr<void>(), first.query_start_loc_tensor.GetPtr<void>());
+  EXPECT_EQ(Download<int32_t>(batch.query_start_loc_tensor), (std::vector<int32_t>{0, 256}));
+  EXPECT_EQ(Download<int64_t>(batch.positions_tensor).back(), 255);
+}
+
+TEST_F(Dsv41MqaMetaTest, RejectsUnsupportedSwaLayout) {
+  Init();
+  auto request = Request(0, 1);
+  request.swa_kv_cache_block_idx_offsets = {0, 2, 3};
+  Dsv41MqaBatchMeta batch;
+  EXPECT_ANY_THROW(Prepare({request}, batch));
+}
+
+TEST_F(Dsv41MqaMetaTest, RejectsInvalidCompressionGeometryDuringInit) {
+  for (uint32_t ratio : {3u, 128u}) {
+    v4_.compress_ratios = {0, ratio};
+    MqaCacheLayout layout(model_, runtime_);
+    try {
+      meta_.Init(runtime_, model_, 2, 0, layout);
+      FAIL() << "Expected invalid compression geometry to fail during Init";
+    } catch (const std::runtime_error& error) {
+      EXPECT_THAT(error.what(), testing::HasSubstr("layer 1"));
+      EXPECT_THAT(error.what(), testing::HasSubstr("divisible by compress_ratio"));
+    }
+  }
+  v4_.compress_ratios = {0, 2};
+  runtime_.attn_backend_config.block_size = kHeadDim * sizeof(uint16_t) - 1;
+  MqaCacheLayout layout(model_, runtime_);
+  EXPECT_THROW(meta_.Init(runtime_, model_, 2, 0, layout), std::runtime_error);
+}
+
+TEST_F(Dsv41MqaMetaTest, RejectsMissingRopeCacheDuringInit) {
+  auto check = [&](auto& attention) {
+    for (auto encoding : {PositionEncoding::ROPE, PositionEncoding::NO_ROPE, PositionEncoding::LEARNED_ABSOLUTE}) {
+      void* cache = encoding == PositionEncoding::ROPE ? nullptr : cos_sin_tensor_.GetPtr<void>();
+      try {
+        attention.Init(AttentionParameters(0, cache, encoding), runtime_, context_, 0);
+        FAIL() << "Expected missing RoPE cache to fail during Init";
+      } catch (const std::runtime_error& error) {
+        EXPECT_THAT(error.what(), testing::HasSubstr("Dsv4SwaAttentionLayer requires a RoPE cache"));
+      }
+    }
+  };
+  FlashDsv4AttentionLayer flash;
+  PagedDsv4AttentionLayer paged;
+  check(flash);
+  check(paged);
+}
+
+TEST_F(Dsv41MqaMetaTest, PrefillThenDecodeMatchesWindowSinkAndInverseRope) {
+  Init();
+  CheckStep<FlashDsv4AttentionLayer>(0, 130);
+  CheckStep<FlashDsv4AttentionLayer>(130, 3);
+  Zero(swa_cache_tensor_);
+  CheckStep<PagedDsv4AttentionLayer>(0, 130);
+  CheckStep<PagedDsv4AttentionLayer>(130, 3);
+}
+
+TEST_F(Dsv41MqaMetaTest, DSparkMatchesNoncausalReference) {
+  Init();
+  CheckStep<PagedDsv4AttentionLayer>(0, 130);
+  CheckStep<PagedDsv4AttentionLayer>(130, 3, 0, true);
+}
+
+TEST_F(Dsv41MqaMetaTest, C1AndC2JointAttentionKeepOneSoftmaxAndSink) {
+  for (int ratio : {1, 2}) {
+    Init(ratio);
+    CheckStep<PagedDsv4AttentionLayer>(0, 130, ratio);
+    CheckStep<PagedDsv4AttentionLayer>(130, 3, ratio);
+  }
+}
+
+TEST_F(Dsv41MqaMetaTest, MixedPrefillAndDecodeMatchSeparateForwards) {
+  for (int ratio : {0, 1, 2}) {
+    Init(ratio);
+    std::vector<ForwardRequest> requests{Request(129, 3, {0, 1, 2}), Request(2, 1, {6}), Request(2, 2, {7})};
+    requests[1].infer_stage = InferStage::kDecode;
+    requests[2].infer_stage = InferStage::kDecode;
+    std::vector<uint16_t> values(6 * kHeadDim, 0);
+    for (int t = 0; t < 6; ++t) {
+      values[t * kHeadDim] = kunlun_host::Fp32ToBf16Rounded(t + 1.0f);
+      values[t * kHeadDim + kHeadDim - kRopeDim] = kunlun_host::Fp32ToBf16Rounded(0.5f * (t + 1));
+    }
+    auto run = [&](const std::vector<ForwardRequest>& reqs, const std::vector<uint16_t>& kv) {
+      meta_.ResetCursor();
+      Dsv41MqaBatchMeta meta;
+      Prepare(reqs, meta);
+      Tensor q_tensor(LOCATION_DEVICE, TYPE_BF16, {meta.token_num, kHeads, kHeadDim});
+      Tensor kv_tensor(LOCATION_DEVICE, TYPE_BF16, {meta.token_num, kHeadDim});
+      Tensor output_tensor(LOCATION_DEVICE, TYPE_BF16, {meta.token_num, kHeads, kHeadDim});
+      Tensor sink_tensor(LOCATION_DEVICE, TYPE_FP32, {kHeads});
+      Zero(q_tensor);
+      Zero(sink_tensor);
+      Memcpy(kv_tensor.GetPtr<void>(), kv.data(), kv_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+      Tensor topk_tensor(LOCATION_DEVICE, TYPE_INT32, {meta.token_num, 512});
+      if (ratio > 0) {
+        std::vector<int32_t> topk(meta.token_num * 512, -1);
+        size_t token = 0;
+        const int block_tokens = kBlockTokens / ratio;
+        for (const auto& req : reqs) {
+          for (size_t pos = req.kv_cached_token_num; pos < req.forwarding_tokens->size(); ++pos, ++token) {
+            for (size_t row = 0; row < (pos + 1) / ratio; ++row) {
+              topk[token * 512 + row] = row / block_tokens * kPoolStride + row % block_tokens;
+            }
+          }
+        }
+        Memcpy(topk_tensor.GetPtr<void>(), topk.data(), topk_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+      }
+      PagedDsv4AttentionLayer attention;
+      EXPECT_TRUE(attention.Init(AttentionParameters(0, cos_sin_tensor_.GetPtr<void>()), runtime_, context_, 0).OK());
+      Dsv4AttentionInputs inputs;
+      inputs.q = &q_tensor;
+      inputs.kv = &kv_tensor;
+      inputs.attn_sink = &sink_tensor;
+      inputs.mqa_meta = &meta;
+      if (ratio > 0) inputs.extra_indices = &topk_tensor;
+      StreamSynchronize(context_->device->GetH2DStream());
+      EXPECT_TRUE(attention.Forward(inputs, &output_tensor).OK());
+      return Download<uint16_t>(output_tensor);
+    };
+    Zero(swa_cache_tensor_);
+    std::vector<uint16_t> separate;
+    size_t offset = 0;
+    for (const auto& request : requests) {
+      const size_t count = request.GetInputIdsLength() * kHeadDim;
+      const auto output =
+          run({request}, std::vector<uint16_t>(values.begin() + offset, values.begin() + offset + count));
+      separate.insert(separate.end(), output.begin(), output.end());
+      offset += count;
+    }
+    Zero(swa_cache_tensor_);
+    const auto mixed = run(requests, values);
+    ASSERT_EQ(mixed.size(), separate.size());
+    for (size_t i = 0; i < mixed.size(); ++i) {
+      EXPECT_NEAR(kunlun_host::HalfToFp32<bfloat16>(mixed[i]), kunlun_host::HalfToFp32<bfloat16>(separate[i]), 0.015f)
+          << "ratio=" << ratio << " element=" << i;
+    }
+  }
+}
+
+TEST_F(Dsv41MqaMetaTest, DSparkInjectionConsumesMixedBatchInOneCall) {
+  Init();
+  auto prefill = Request(0, 2);
+  auto decode = Request(1, 1, {6});
+  Dsv41MqaBatchMeta meta;
+  Prepare({prefill, decode}, meta);
+  context_->global = std::make_shared<GlobalContext>(1, 1, 3, nullptr);
+  DSparkLayer injection;
+  ASSERT_TRUE(injection.Init({}, runtime_, context_, 0).OK());
+  Tensor norm_tensor(LOCATION_DEVICE, TYPE_BF16, {kHeadDim});
+  const std::vector<uint16_t> norm(kHeadDim, kunlun_host::Fp32ToBf16Rounded(1.0f));
+  Memcpy(norm_tensor.GetPtr<void>(), norm.data(), norm_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+  Tensor kv_tensor(LOCATION_DEVICE, TYPE_BF16, {meta.token_num, kHeadDim});
+  const std::vector<uint16_t> kv(meta.token_num * kHeadDim, kunlun_host::Fp32ToBf16Rounded(2.0f));
+  Memcpy(kv_tensor.GetPtr<void>(), kv.data(), kv_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+  const auto& layer = meta.layers->at(1);
+  StreamSynchronize(context_->device->GetH2DStream());
+  ASSERT_TRUE(injection
+                  .ForwardInjectKV(kv_tensor.GetPtr<void>(), norm_tensor.GetPtr<void>(), layer.swa_cache,
+                                   meta.positions_tensor.GetPtr<int64_t>(), cos_sin_tensor_.GetPtr<void>(),
+                                   meta.raw_out_loc_tensor.GetPtr<int32_t>(), 1e-6f, meta.token_num,
+                                   layer.swa_block_bytes, 6, TYPE_BF16, layer.swa_blocks)
+                  .OK());
+  const auto cache = Download<uint16_t>(swa_cache_tensor_);
+  for (const auto& slot_and_pos :
+       std::vector<std::pair<int, int>>{{3 * kPoolStride, 0}, {3 * kPoolStride + 1, 1}, {6 * kPoolStride + 1, 1}}) {
+    const size_t row = (slot_and_pos.first + kBlockTokens) * kHeadDim;
+    const float angle = slot_and_pos.second;
+    EXPECT_NEAR(kunlun_host::HalfToFp32<float16>(cache[row]), 1.0f, 0.01f);
+    EXPECT_NEAR(kunlun_host::HalfToFp32<float16>(cache[row + kHeadDim - kRopeDim]), std::cos(angle) - std::sin(angle),
+                0.01f);
+    EXPECT_EQ(cache[slot_and_pos.first * kHeadDim], 0);  // The other layer remains untouched.
+  }
+}
+
+}  // namespace
+}  // namespace ksana_llm

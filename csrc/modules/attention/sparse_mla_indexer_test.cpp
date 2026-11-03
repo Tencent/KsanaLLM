@@ -23,6 +23,7 @@
 #ifdef ENABLE_CUDA
 #  include "kernels/nvidia/triton_wrapper.h"
 #endif
+#include "layers/kpool_types.h"
 #include "models/base/base_weight.h"
 #include "models/common/common_model.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
@@ -30,7 +31,6 @@
 #include "models/deepseek_v41/deepseek_v41_config.h"
 #include "models/glm5_next/attention_meta/glm5_next_attention_meta_creator.h"
 #include "models/glm5_next/glm5_next_config.h"
-#include "layers/kpool_types.h"
 #include "models/kimi_k3/attention_meta/kimi_k3_compressor_slot_resource.h"
 #include "modules/attention/kimi_delta_attention.h"
 #include "modules/attention/sparse_mla_indexer.h"
@@ -61,6 +61,7 @@ bfloat16 MakePseudoBf16(size_t index) {
 // Short-sequence check (seq_len <= topk): the topk kernels' naive path emits
 // every visible position in order, -1 padded, page-transformed as
 // (block_id << 6) | col.
+#ifdef ENABLE_CUDA
 void ExpectOrderedTopkRows(const std::vector<int32_t>& out, size_t cols, const std::vector<int32_t>& seq_lens,
                            int32_t block_id) {
   for (size_t r = 0; r < seq_lens.size(); ++r) {
@@ -71,6 +72,7 @@ void ExpectOrderedTopkRows(const std::vector<int32_t>& out, size_t cols, const s
     }
   }
 }
+#endif
 
 // The kpool AOT cubins live in per-job subdirectories of the triton kernel dir.
 #ifdef ENABLE_CUDA
@@ -131,6 +133,9 @@ void ExpectPublishedCandidateBlocks(const std::vector<int32_t>& out, size_t topk
 
 }  // namespace
 
+#ifdef ENABLE_CUDA
+// GLM5-next kpool is exercised through the CUDA module. Kunlun's module uses
+// DeepSeek V4.1 metadata and compression ratios instead.
 class SparseMlaIndexerTestModel : public CommonModel {
  public:
   using CommonModel::base_model_config_;
@@ -247,17 +252,17 @@ class SparseMlaIndexerTestModel : public CommonModel {
                                  /*latent=*/nullptr, dcp_raw_topk_indices, dcp_local_topk_scores,
                                  dcp_global_topk_positions, /*dcp_communicator=*/nullptr);
     } catch (const std::exception& e) {
-#ifdef ENABLE_KUNLUN
+#  ifdef ENABLE_KUNLUN
       // Kunlun implements this path, so a throw is a defect rather than an
       // unsupported backend and must not be reported as a skip.
       ADD_FAILURE() << "SparseMlaIndexer threw on Kunlun: " << e.what();
       return Status();
-#else
+#  else
       const std::string skip_reason =
           "SparseMlaIndexer forward not supported on this backend: " + std::string(e.what());
       GTEST_MESSAGE_(skip_reason.c_str(), ::testing::TestPartResult::kSkip);
       return Status();
-#endif
+#  endif
     }
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
     if (!status.OK()) {
@@ -292,15 +297,15 @@ class SparseMlaIndexerTestModel : public CommonModel {
         for (size_t c = 0; c < kTopkCols; ++c) {
           if (row[c] == -1) continue;
           KLLM_CHECK_WITH_INFO(row[c] >= 0, "Invalid negative TopK index");
-#ifdef ENABLE_KUNLUN
+#  ifdef ENABLE_KUNLUN
           // Kunlun's indexer emits logical token positions; the physical block<<6|slot
           // encoding below belongs to the CUDA consumer.
           const size_t logical = static_cast<size_t>(row[c]);
-#else
+#  else
           auto block = std::find(blocks.begin(), blocks.end(), row[c] >> 6);
           KLLM_CHECK_WITH_INFO(block != blocks.end(), "TopK returned another request's block");
           const size_t logical = std::distance(blocks.begin(), block) * 64 + (row[c] & 63);
-#endif
+#  endif
           EXPECT_LT(logical, seq_lens[r]) << "future/rejected token visible at row " << r;
           ++visible;
         }
@@ -311,12 +316,12 @@ class SparseMlaIndexerTestModel : public CommonModel {
       const auto& blocks = row_requests[r]->atb_kv_cache_base_blk_ids;
       std::vector<int32_t> expected(kTopkCols, -1);
       for (int32_t c = 0; c < valid; ++c) {
-#ifdef ENABLE_KUNLUN
+#  ifdef ENABLE_KUNLUN
         expected[c] = c;  // logical token position, see above
-#else
+#  else
         KLLM_CHECK_WITH_INFO(static_cast<size_t>(c / 64) < blocks.size(), "Short TopK block table is incomplete");
         expected[c] = (blocks[c / 64] << 6) | (c & 63);
-#endif
+#  endif
       }
       EXPECT_EQ(std::vector<int32_t>(row, row + kTopkCols), expected) << "row " << r;
     }
@@ -341,17 +346,16 @@ class SparseMlaIndexerTestModel : public CommonModel {
         std::vector<int32_t> seen;
         for (size_t c = 0; c < kTopkCols; ++c) {
           if (row[c] == -1) continue;
-          // Decode the emitted index the same way the consumer does before comparing it
-          // with a logical length: Kunlun emits logical positions, CUDA emits
-          // (physical_block << 6) | slot.
-#ifdef ENABLE_KUNLUN
+            // Decode the emitted index the same way the consumer does before comparing it
+            // with a logical length: Kunlun emits logical positions, CUDA emits
+            // (physical_block << 6) | slot.
+#  ifdef ENABLE_KUNLUN
           const int32_t logical = row[c];
-#else
+#  else
           auto block = std::find(blocks.begin(), blocks.end(), row[c] >> 6);
           KLLM_CHECK_WITH_INFO(block != blocks.end(), "TopK returned another request's block");
-          const int32_t logical =
-              static_cast<int32_t>(std::distance(blocks.begin(), block)) * 64 + (row[c] & 63);
-#endif
+          const int32_t logical = static_cast<int32_t>(std::distance(blocks.begin(), block)) * 64 + (row[c] & 63);
+#  endif
           EXPECT_GE(logical, 0) << "negative index at row " << r;
           EXPECT_LT(logical, seq_lens[r]) << "logical index outside the sequence at row " << r;
           seen.push_back(logical);
@@ -371,17 +375,17 @@ class SparseMlaIndexerTestModel : public CommonModel {
         for (int32_t t = remainder; t > 0; --t) {
           const int32_t newest = seq_lens[r] - t;
           EXPECT_NE(std::find(seen.begin(), seen.end(), newest), seen.end())
-              << "ranked row " << r << " must expose tail token " << newest << " (remainder "
-              << remainder << ")";
+              << "ranked row " << r << " must expose tail token " << newest << " (remainder " << remainder << ")";
         }
         std::sort(seen.begin(), seen.end());
-        EXPECT_EQ(std::adjacent_find(seen.begin(), seen.end()), seen.end())
-            << "duplicate index at ranked row " << r;
+        EXPECT_EQ(std::adjacent_find(seen.begin(), seen.end()), seen.end()) << "duplicate index at ranked row " << r;
       }
     }
     return status;
   }
 };
+
+#endif  // ENABLE_CUDA
 
 class SparseMlaIndexerWeight : public BaseWeight {
  public:
@@ -452,13 +456,14 @@ class SparseMlaIndexerWeight : public BaseWeight {
   }
 };
 
+#ifdef ENABLE_CUDA
 class SparseMlaIndexerTest : public testing::Test {
  protected:
   virtual size_t GetTestMaxSeqLen() const { return 128; }
   virtual size_t GetTestBlockCount() const { return 16; }
   void SetUp() override {
     const size_t mtp_steps = 5;
-#ifdef ENABLE_CUDA
+#  ifdef ENABLE_CUDA
     int device = 0;
     int major = 0;
     CUDA_CHECK(cudaGetDevice(&device));
@@ -467,7 +472,7 @@ class SparseMlaIndexerTest : public testing::Test {
       GTEST_SKIP() << "kpool indexer requires SM90 (DeepGEMM + AOT cubins)";
     }
     ASSERT_TRUE(HasKpoolArtifacts(mtp_steps + 1)) << "Required kpool AOT artifacts not found";
-#endif
+#  endif
 
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -481,10 +486,10 @@ class SparseMlaIndexerTest : public testing::Test {
     context->global->InitDistributedConfig();
 
     context->device = std::make_shared<DeviceContext>(1);
-#ifdef ENABLE_CUDA
+#  ifdef ENABLE_CUDA
     ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
     context->device->ext->InitNcclParam(nccl_uid);
-#endif
+#  endif
 
     env->ParseConfig(config_path, std::filesystem::absolute(config_path_relate.parent_path() / "deepseekv2").string());
     // deepseekv2 parses into a DeepSeekV3Config; rebuild as Glm5NextConfig so the
@@ -656,26 +661,23 @@ TEST_F(SparseMlaIndexerTest, ForwardKpoolPrefillAndDecode) {
   ASSERT_TRUE(test_model->RunIndexer({forward}, /*context_use_dsa=*/true, forward.atb_kv_cache_base_blk_ids[0]).OK());
 }
 
-#ifdef ENABLE_CUDA
+#endif  // ENABLE_CUDA
 
-// DSV-4.1-style model exercising the hierarchical indexer. Layer 0 is the
-// kv-source candidate source (hierarchical mode 1): its wk output is stored by
-// the compressor's indexer K store and its forward publishes the candidate
-// table. Layer 1 is a pure index-source consumer (mode 2): the cache layout
-// aliases it onto layer 0's regions, so it gathers the stored K and scores it
-// restricted to the published candidate blocks.
-class SparseMlaIndexerHierarchicalTestModel : public CommonModel {
+// Layer 0 stores V4.1 indexer K; layer 1 reads the same cache through its
+// alias. CUDA additionally publishes and consumes hierarchical candidates.
+class SparseMlaIndexerV41TestModel : public CommonModel {
  public:
   using CommonModel::base_model_config_;
   using CommonModel::context_;
   using CommonModel::forwarding_context_;
 
-  std::unique_ptr<SparseMlaIndexer> source_indexer_;    // layer 0, hierarchical mode 1
-  std::unique_ptr<SparseMlaIndexer> consumer_indexer_;  // layer 1, hierarchical mode 2
+  std::unique_ptr<SparseMlaIndexer> source_indexer_;    // layer 0, KV source
+  std::unique_ptr<SparseMlaIndexer> consumer_indexer_;  // layer 1, aliased KV consumer
+  std::vector<int32_t> last_topk_indices_host_;
 
-  SparseMlaIndexerHierarchicalTestModel(const RuntimeConfig& runtime_config, const int rank,
-                                        std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
-                                        std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
+  SparseMlaIndexerV41TestModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                               std::shared_ptr<BaseWeight> base_weight,
+                               std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
       : CommonModel(runtime_config, rank, context) {
     ModelRunConfig model_run_config;
     model_run_config.position_encoding = PositionEncoding::ROPE;
@@ -731,14 +733,29 @@ class SparseMlaIndexerHierarchicalTestModel : public CommonModel {
     const size_t total_tokens = mi.input_ids.shape[0];
     const size_t hidden_units = base_model_config_->hidden_units;
 
+    std::vector<const ForwardRequest*> ordered_reqs(mi.GetFlashMeta().dp_reqs.begin(), mi.GetFlashMeta().dp_reqs.end());
+    for (const auto& meta : mi.GetPagedMetas())
+      ordered_reqs.insert(ordered_reqs.end(), meta->dp_reqs.begin(), meta->dp_reqs.end());
+
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_->buffers_->hidden_buffer_0);
     Tensor& x = hidden_buffer_tensors_0[0];
     x.shape = {total_tokens, hidden_units};
     x.dtype = base_model_config_->weight_data_type;
     std::vector<bfloat16> x_host(x.GetElementNumber());
+#ifdef ENABLE_KUNLUN
+    size_t input_row = 0;
+    for (const auto* req : ordered_reqs) {
+      const size_t prefix = req->forwarding_tokens->size() - req->GetInputIdsLength();
+      for (size_t t = 0; t < req->GetInputIdsLength(); ++t, ++input_row)
+        for (size_t d = 0; d < hidden_units; ++d)
+          x_host[input_row * hidden_units + d] =
+              MakePseudoBf16((prefix + t) * hidden_units + d + req->forwarding_tokens->at(prefix + t));
+    }
+#else
     for (size_t i = 0; i < x_host.size(); ++i) {
       x_host[i] = MakePseudoBf16(i);
     }
+#endif
     Memcpy(x.GetPtr<void>(), x_host.data(), x.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
 
     Tensor qr(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {total_tokens, kQLoraRank});
@@ -763,35 +780,61 @@ class SparseMlaIndexerHierarchicalTestModel : public CommonModel {
                         /*dcp_communicator=*/nullptr);
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
     EXPECT_TRUE(status.OK()) << status.GetMessage();
+    if (!status.OK()) return status;
     EXPECT_EQ(topk_indices.shape, (std::vector<size_t>{total_tokens, kIndexTopk}));
 
-    // Per-token visible lengths; compress_ratio 1 keeps raw positions.
+    // Follow the metadata's flash/paged bucket order when checking output rows.
+    const uint32_t ratio = base_model_config_->dsv4_attn->compress_ratios[0];
     std::vector<int32_t> seq_lens;
-    for (const auto& req : forward_reqs) {
-      const int32_t prefix = static_cast<int32_t>(req.forwarding_tokens->size() - req.GetInputIdsLength());
-      for (size_t i = 1; i <= req.GetInputIdsLength(); ++i) {
-        seq_lens.push_back(prefix + static_cast<int32_t>(i));
+    for (const auto* req : ordered_reqs) {
+      const int32_t prefix = static_cast<int32_t>(req->forwarding_tokens->size() - req->GetInputIdsLength());
+      for (size_t i = 1; i <= req->GetInputIdsLength(); ++i) {
+        seq_lens.push_back((prefix + static_cast<int32_t>(i)) / ratio);
       }
     }
     EXPECT_EQ(seq_lens.size(), total_tokens);
 
     std::vector<int32_t> out(topk_indices.GetElementNumber());
     Memcpy(out.data(), topk_indices.GetPtr<void>(), out.size() * sizeof(int32_t), MEMCPY_DEVICE_TO_HOST);
+    last_topk_indices_host_ = out;
+#ifdef ENABLE_KUNLUN
+    // Kunlun returns attention-cache row offsets, including the allocator's
+    // per-block padding, rather than CUDA's block<<6|slot encoding.
+    const size_t rows_per_block =
+        runtime_config_.attn_backend_config.block_size / (base_model_config_->size_per_head * sizeof(bfloat16));
+    const size_t compressed_block_tokens = runtime_config_.attn_backend_config.block_token_num / ratio;
+    size_t row = 0;
+    for (const auto* req : ordered_reqs) {
+      for (size_t i = 0; i < req->GetInputIdsLength(); ++i, ++row) {
+        std::vector<int32_t> expected(kIndexTopk, -1);
+        for (int32_t token = 0; token < seq_lens[row]; ++token) {
+          const size_t page = token / compressed_block_tokens;
+          KLLM_CHECK(page < req->atb_kv_cache_base_blk_ids.size());
+          expected[token] = req->atb_kv_cache_base_blk_ids[page] * rows_per_block + token % compressed_block_tokens;
+        }
+        EXPECT_EQ(std::vector<int32_t>(out.begin() + row * kIndexTopk, out.begin() + (row + 1) * kIndexTopk), expected)
+            << "request " << req->req_id << " row " << row << " ratio " << ratio;
+      }
+    }
+#else
     ExpectOrderedTopkRows(out, kIndexTopk, seq_lens, block_id);
-
     if (verify_candidates) {
       const Tensor& candidates = mi.shared_attention_meta->GetDSA()->hierarchical_candidate_blocks;
       std::vector<int32_t> cand_host(total_tokens * kCandidateTopkBlocks);
       Memcpy(cand_host.data(), candidates.GetPtr<void>(), cand_host.size() * sizeof(int32_t), MEMCPY_DEVICE_TO_HOST);
       ExpectPublishedCandidateBlocks(cand_host, kCandidateTopkBlocks, seq_lens, kCandidateGroup);
     }
+#endif
     return status;
   }
 };
 
-class SparseMlaIndexerHierarchicalTest : public testing::Test {
+class SparseMlaIndexerV41Test : public testing::Test {
  protected:
+  virtual uint32_t GetCompressRatio() const { return 1; }
+  virtual size_t GetTestMaxSeqLen() const { return 128; }
   void SetUp() override {
+#ifdef ENABLE_CUDA
     int device = 0;
     int major = 0;
     CUDA_CHECK(cudaGetDevice(&device));
@@ -802,6 +845,7 @@ class SparseMlaIndexerHierarchicalTest : public testing::Test {
     if (!HasHierarchicalArtifacts()) {
       GTEST_SKIP() << "hierarchical AOT artifacts not found";
     }
+#endif
 
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -815,8 +859,10 @@ class SparseMlaIndexerHierarchicalTest : public testing::Test {
     context->global->InitDistributedConfig();
 
     context->device = std::make_shared<DeviceContext>(1);
+#ifdef ENABLE_CUDA
     ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
     context->device->ext->InitNcclParam(nccl_uid);
+#endif
 
     env->ParseConfig(config_path, std::filesystem::absolute(config_path_relate.parent_path() / "deepseekv2").string());
     // deepseekv2 parses into a DeepSeekV3Config; rebuild as DeepSeekV41Config so
@@ -832,8 +878,7 @@ class SparseMlaIndexerHierarchicalTest : public testing::Test {
     model_config->quant = nullptr;
     InitPipelineConfigForTest(env, *model_config);
 
-    // Two ratio-1 layers: layer 0 is the kv-source candidate source under test,
-    // layer 1 (cache-aliased onto layer 0) consumes the published candidates.
+    // Two layers with the same ratio: a KV source and its aliased consumer.
     model_config->num_layer = 2;
     model_config->num_nextn_predict_layers = 0;
     model_config->weight_data_type = TYPE_BF16;
@@ -842,13 +887,15 @@ class SparseMlaIndexerHierarchicalTest : public testing::Test {
     model_config->num_key_value_heads = 1;
     model_config->dsv4_attn_config.qk_rope_head_dim = 64;
     model_config->rotary_embedding = model_config->dsv4_attn_config.qk_rope_head_dim;
-    model_config->dsv4_attn_config.compress_ratios = {1, 1};  // hierarchical requires ratio-1 layers
+    model_config->dsv4_attn_config.compress_ratios = {GetCompressRatio(), GetCompressRatio()};
     model_config->dsv4_attn_config.compress_rope_theta = 160000.0f;
     model_config->dsv4_attn_config.sliding_window = 128;
     model_config->dsv41_attn_config.kv_source_layer_ids = {0};
+#ifdef ENABLE_CUDA
     model_config->dsv41_attn_config.candidate_source_layer_id = 0;
     model_config->dsv41_attn_config.candidate_block_size = kCandidateGroup;
     model_config->dsv41_attn_config.candidate_topk_blocks = kCandidateTopkBlocks;
+#endif
     model_config->dsa_config.index_head_dim = 128;
     model_config->dsa_config.index_n_heads = 32;
     model_config->dsa_config.index_topk = kIndexTopk;  // index_kpool stays 1: plain DSA path
@@ -861,12 +908,19 @@ class SparseMlaIndexerHierarchicalTest : public testing::Test {
     forced_pipeline.upper_layer_idx = 1;
     env->SetPipelineConfig(forced_pipeline);
 
-    // The indexer pages hold 64 fp8 rows; must be set before the cache layout is built.
+    // Set the 64-token raw page size before building the cache layout.
     env->GetRuntimeConfig(runtime_config);
     runtime_config.inter_data_type = TYPE_BF16;
     runtime_config.max_batch_size = 4;
-    runtime_config.max_seq_len = 128;
-    runtime_config.max_step_token_num = 128;
+    runtime_config.max_seq_len = GetTestMaxSeqLen();
+    runtime_config.max_step_token_num = GetTestMaxSeqLen();
+#ifdef ENABLE_KUNLUN
+    runtime_config.mtp_step_num = 5;
+    runtime_config.compressor_config.state_dtype = TYPE_FP32;
+    runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
+    env->schedule_config_parser_.batch_scheduler_config_.mtp_step_num = 5;
+    env->schedule_config_parser_.batch_scheduler_config_.max_decode_tokens_per_req = 6;
+#endif
     runtime_config.enable_prefix_caching = true;
     runtime_config.attn_backend_config.block_token_num = 64;
     env->schedule_config_parser_.runtime_config_ = runtime_config;
@@ -884,8 +938,8 @@ class SparseMlaIndexerHierarchicalTest : public testing::Test {
     env->GetRuntimeConfig(runtime_config);
     runtime_config.inter_data_type = TYPE_BF16;
     runtime_config.max_batch_size = 4;
-    runtime_config.max_seq_len = 128;
-    runtime_config.max_step_token_num = 128;
+    runtime_config.max_seq_len = GetTestMaxSeqLen();
+    runtime_config.max_step_token_num = GetTestMaxSeqLen();
     runtime_config.enable_prefix_caching = true;
     env->schedule_config_parser_.runtime_config_ = runtime_config;
     env->GetPipelineConfig(pipeline_config);
@@ -941,6 +995,9 @@ class SparseMlaIndexerHierarchicalTest : public testing::Test {
   std::shared_ptr<BaseModelCacheLayout> block_cache_layout_;
 };
 
+#ifdef ENABLE_CUDA
+class SparseMlaIndexerHierarchicalTest : public SparseMlaIndexerV41Test {};
+
 // Prefill 17 tokens (3 candidate blocks) then decode 1 token. Each step runs
 // the layer-0 source (mode 1: compressor indexer K store, causal block scores,
 // published candidate table + topk) and then the layer-1 consumer (mode 2:
@@ -954,7 +1011,7 @@ TEST_F(SparseMlaIndexerHierarchicalTest, ForwardHierarchicalPrefillAndDecode) {
   base_weight->AddIndexerWeights(*model_config, /*layer_idx=*/1);
   std::shared_ptr<BaseWeight> bs1 = base_weight;
   auto test_model =
-      std::make_shared<SparseMlaIndexerHierarchicalTestModel>(runtime_config, 0, context, bs1, block_cache_layout_);
+      std::make_shared<SparseMlaIndexerV41TestModel>(runtime_config, 0, context, bs1, block_cache_layout_);
 
   // The V4.1 meta creator reads the compressor slot pool; the MQA SWA pointers
   // are resolved eagerly in production and explicitly here.
@@ -995,6 +1052,238 @@ TEST_F(SparseMlaIndexerHierarchicalTest, ForwardHierarchicalPrefillAndDecode) {
 }
 
 #endif  // ENABLE_CUDA
+
+#ifdef ENABLE_KUNLUN
+class SparseMlaIndexerKunlunTest : public SparseMlaIndexerV41Test, public testing::WithParamInterface<uint32_t> {
+ protected:
+  uint32_t GetCompressRatio() const override { return GetParam(); }
+  size_t GetTestMaxSeqLen() const override { return 256; }
+
+  void InitModel() {
+    auto weight = std::make_shared<SparseMlaIndexerWeight>(*model_config, runtime_config, 0, context);
+    for (int layer : {0, 1}) weight->AddIndexerWeights(*model_config, layer);
+    model_ = std::make_shared<SparseMlaIndexerV41TestModel>(runtime_config, 0, context, weight, block_cache_layout_);
+    resources_ = std::make_shared<InflightResourceManager>();
+    slots_ = std::make_shared<CompressorSlotResource>();
+    slots_->Init(runtime_config);
+    resources_->RegisterResource("compressor_slot", slots_);
+    model_->SetInflightResourceManager(resources_.get());
+    const auto swa_layout = block_cache_layout_->GetBlockCacheLayout("SWA-cache");
+    swa_cache_ = Tensor(LOCATION_DEVICE, TYPE_BYTES, {16 * swa_layout->GetBlockCacheSize()});
+  }
+
+  ForwardRequest MakeRequest(std::vector<int>& storage, std::vector<FlexibleCachedCopyTask>& flex,
+                             EmbeddingSlice& embedding, int64_t req_id) {
+    auto request = SparseMlaIndexerV41Test::MakeRequest(storage, flex, embedding, req_id);
+    request.swa_block_base_addr = swa_cache_.GetPtr<void>();
+    request.swa_pool_block_num = 16;
+    request.swa_kv_cache_blocks.assign(request.atb_kv_cache_base_blk_ids.begin(),
+                                       request.atb_kv_cache_base_blk_ids.end());
+    request.swa_kv_cache_block_idx_offsets.resize(request.swa_kv_cache_blocks.size());
+    std::iota(request.swa_kv_cache_block_idx_offsets.begin(), request.swa_kv_cache_block_idx_offsets.end(), 0);
+    return request;
+  }
+
+  Status RunSource(const std::vector<ForwardRequest>& requests) {
+    return model_->RunIndexer(*model_->source_indexer_, requests, false, 0);
+  }
+
+  Status RunConsumer(const std::vector<ForwardRequest>& requests) {
+    return model_->RunIndexer(*model_->consumer_indexer_, requests, false, 0);
+  }
+
+  std::vector<uint8_t> ReadCache(const ForwardRequest& request) {
+    const auto& shared = model_->forwarding_context_->GetModelInput()->GetSharedAttentionMeta();
+    const auto* pointers = shared.GetDSA()->layer_indexer_kv_cache_ptr.GetPtr<uint8_t*>();
+    const size_t row_bytes = model_config->dsa->index_head_dim * sizeof(bfloat16);
+    const size_t page_tokens = runtime_config.attn_backend_config.block_token_num / GetParam();
+    const size_t rows = request.forwarding_tokens->size() / GetParam();
+    std::vector<uint8_t> result(rows * row_bytes);
+    for (size_t row = 0; row < rows; ++row)
+      Memcpy(result.data() + row * row_bytes,
+             pointers[1] +
+                 request.atb_kv_cache_base_blk_ids[row / page_tokens] * runtime_config.attn_backend_config.block_size +
+                 row % page_tokens * row_bytes,
+             row_bytes, MEMCPY_DEVICE_TO_HOST);
+    return result;
+  }
+
+  std::shared_ptr<SparseMlaIndexerV41TestModel> model_;
+  std::shared_ptr<InflightResourceManager> resources_;
+  std::shared_ptr<CompressorSlotResource> slots_;
+  Tensor swa_cache_;
+};
+
+TEST_P(SparseMlaIndexerKunlunTest, DisablesHierarchicalModeDuringInit) {
+  model_config->dsv41_attn_config.candidate_source_layer_id = 0;
+  model_config->dsv41_attn_config.candidate_block_size = kCandidateGroup;
+  model_config->dsv41_attn_config.candidate_topk_blocks = kCandidateTopkBlocks;
+  InitModel();
+  EXPECT_FALSE(model_config->dsv41_attn->IsHierarchicalIndexerEnabled());
+  EXPECT_EQ(model_->source_indexer_->hierarchical_mode_, 0);
+  EXPECT_EQ(model_->consumer_indexer_->hierarchical_mode_, 0);
+  const auto* dsa_shared = model_->forwarding_context_->GetModelInput()->GetSharedAttentionMeta().GetDSA();
+  EXPECT_EQ(dsa_shared->hierarchical_candidate_blocks.GetElementNumber(), 0u);
+}
+
+TEST_P(SparseMlaIndexerKunlunTest, ForwardV41PrefillAndDecodeSharesSourceCache) {
+  InitModel();
+  auto& shared = static_cast<DeepSeekV41SharedAttentionMeta&>(
+      model_->forwarding_context_->GetModelInput()->GetSharedAttentionMeta());
+  const void* cache_ptr = nullptr;
+  EXPECT_FALSE(shared.layer_kv_cache_ptr_initialized);
+  std::vector<int> storage(kHierPrefillTokens, 233);
+  std::vector<FlexibleCachedCopyTask> flex;
+  EmbeddingSlice embedding;
+  auto request = MakeRequest(storage, flex, embedding, 1);
+  slots_->Alloc(request.req_id);
+  for (size_t step = 0; step < 3; ++step) {
+    SCOPED_TRACE(step);
+    ASSERT_TRUE(RunSource({request}).OK());
+    const auto source_output = model_->last_topk_indices_host_;
+    const auto cache = ReadCache(request);
+    EXPECT_TRUE(std::any_of(cache.begin(), cache.end(), [](uint8_t byte) { return byte != 0; }));
+    const auto& pointers =
+        model_->forwarding_context_->GetModelInput()->GetSharedAttentionMeta().GetDSA()->layer_indexer_kv_cache_ptr;
+    ASSERT_NE(pointers.GetPtr<void>(), nullptr);
+    if (step == 0) cache_ptr = pointers.GetPtr<void>();
+    EXPECT_EQ(pointers.GetPtr<void>(), cache_ptr);
+    const auto& flash =
+        static_cast<const DeepSeekV41FlashAttentionMeta&>(model_->forwarding_context_->GetModelInput()->GetFlashMeta());
+    EXPECT_EQ(pointers.GetPtr<void>(), flash.indexer.layer_kv_cache_ptr_tensor.GetPtr<void>());
+    EXPECT_GT(pointers.GetPtr<int64_t>()[0], 0);
+    EXPECT_TRUE(shared.layer_kv_cache_ptr_initialized);
+    EXPECT_EQ(pointers.GetPtr<void*>()[1], pointers.GetPtr<void*>()[3]);
+    ASSERT_TRUE(RunConsumer({request}).OK());
+    EXPECT_EQ(model_->last_topk_indices_host_, source_output);
+    EXPECT_EQ(ReadCache(request), cache);
+    request.kv_cached_token_num = request.forwarding_tokens->size();
+    request.forwarding_tokens->push_back(300 + step);
+  }
+}
+
+TEST_P(SparseMlaIndexerKunlunTest, BindsCachePointersBeforeFirstFill) {
+  InitModel();
+  auto& shared = static_cast<DeepSeekV41SharedAttentionMeta&>(
+      model_->forwarding_context_->GetModelInput()->GetSharedAttentionMeta());
+  shared.dsa.layer_indexer_kv_cache_ptr = Tensor();
+  std::vector<int> storage(kHierPrefillTokens, 233);
+  std::vector<FlexibleCachedCopyTask> flex;
+  EmbeddingSlice embedding;
+  auto request = MakeRequest(storage, flex, embedding, 1);
+  slots_->Alloc(request.req_id);
+  ASSERT_TRUE(RunSource({request}).OK());
+  ASSERT_NE(shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>(), nullptr);
+  EXPECT_GT(shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<int64_t>()[0], 0);
+  EXPECT_TRUE(shared.layer_kv_cache_ptr_initialized);
+}
+
+// V4.1 verifies draft tokens in kMain. kNextN belongs to the draft model and
+// intentionally does not prepare indexer metadata.
+TEST_P(SparseMlaIndexerKunlunTest, MixedExtendBucketsAcrossPagesKeepCausalRows) {
+  InitModel();
+  std::vector<int> storage(128, 233);
+  std::vector<FlexibleCachedCopyTask> flex;
+  EmbeddingSlice embedding;
+  std::vector<ForwardRequest> requests;
+  for (int64_t id : {11, 12, 13}) {
+    auto request = MakeRequest(storage, flex, embedding, id);
+    request.forwarding_tokens->resize(63);
+    slots_->Alloc(id);
+    requests.push_back(request);
+  }
+  ASSERT_TRUE(RunSource(requests).OK());
+  std::vector<std::vector<uint8_t>> prefix_caches;
+  for (const auto& request : requests) prefix_caches.push_back(ReadCache(request));
+  // Match the scheduler's descending decode-length order.
+  const size_t extends[] = {6, 3, 1};
+  for (size_t i = 0; i < requests.size(); ++i) {
+    requests[i].kv_cached_token_num = 63;
+    requests[i].prefix_cache_len = 63;
+    for (size_t t = 0; t < extends[i]; ++t) requests[i].forwarding_tokens->push_back(300 + 10 * i + t);
+  }
+  ASSERT_TRUE(RunSource(requests).OK());
+  const auto source_output = model_->last_topk_indices_host_;
+  auto& input = *model_->forwarding_context_->GetModelInput();
+  ASSERT_EQ(input.page_metas.size(), 3u);
+  const size_t expected_lengths[] = {6, 3, 1};
+  for (size_t i = 0; i < input.page_metas.size(); ++i) {
+    const auto& page = static_cast<const DeepSeekV41PagedAttentionMeta&>(*input.page_metas[i]);
+    EXPECT_EQ(page.q_seq_len, expected_lengths[i]);
+    EXPECT_EQ(page.indexer.token_num, expected_lengths[i]);
+    EXPECT_EQ(page.indexer.layer_kv_cache_ptr_tensor.GetPtr<void>(),
+              input.GetSharedAttentionMeta().GetDSA()->layer_indexer_kv_cache_ptr.GetPtr<void>());
+    for (size_t ratio = 1; ratio <= 2; ++ratio) {
+      std::vector<int32_t> lengths;
+      for (size_t t = 1; t <= expected_lengths[i]; ++t) lengths.push_back((63 + t) / ratio);
+      EXPECT_EQ(page.indexer.ratio_metas[ratio - 1].seq_lens_host, lengths);
+    }
+  }
+  std::vector<std::vector<uint8_t>> caches;
+  for (size_t i = 0; i < requests.size(); ++i) {
+    caches.push_back(ReadCache(requests[i]));
+    EXPECT_EQ(std::vector<uint8_t>(caches.back().begin(), caches.back().begin() + prefix_caches[i].size()),
+              prefix_caches[i])
+        << "request " << requests[i].req_id << " lost cached rows when crossing its physical page";
+  }
+  ASSERT_TRUE(RunConsumer(requests).OK());
+  EXPECT_EQ(model_->last_topk_indices_host_, source_output);
+  for (size_t i = 0; i < requests.size(); ++i) EXPECT_EQ(ReadCache(requests[i]), caches[i]);
+}
+
+TEST_P(SparseMlaIndexerKunlunTest, RejectReplayAndSlotReuseMatchSequentialCache) {
+  InitModel();
+  std::vector<int> storage(128, 233);
+  std::vector<FlexibleCachedCopyTask> flex;
+  EmbeddingSlice embedding;
+  auto speculative = MakeRequest(storage, flex, embedding, 21);
+  auto sequential = MakeRequest(storage, flex, embedding, 22);
+  slots_->Alloc(speculative.req_id);
+  slots_->Alloc(sequential.req_id);
+  for (size_t accepted = 1; accepted <= 6; ++accepted) {
+    SCOPED_TRACE(accepted);
+    speculative.kv_cached_token_num = 0;
+    speculative.prefix_cache_len = 0;
+    speculative.forwarding_tokens->assign(63, 233);
+    ASSERT_TRUE(RunSource({speculative}).OK());
+    speculative.kv_cached_token_num = 63;
+    speculative.prefix_cache_len = 63;
+    speculative.num_accepted_tokens = accepted;
+    for (size_t t = 0; t < 6; ++t) speculative.forwarding_tokens->push_back(300 + t);
+    ASSERT_TRUE(RunSource({speculative}).OK());
+    speculative.forwarding_tokens->resize(63 + accepted);
+    speculative.kv_cached_token_num = 63 + accepted;
+    speculative.prefix_cache_len = 63 + accepted;
+    speculative.forwarding_tokens->push_back(777);
+    ASSERT_TRUE(RunSource({speculative}).OK());
+    sequential.forwarding_tokens = std::make_shared<std::vector<int>>(*speculative.forwarding_tokens);
+    sequential.kv_cached_token_num = 0;
+    sequential.prefix_cache_len = 0;
+    ASSERT_TRUE(RunSource({sequential}).OK());
+    const auto expected = ReadCache(sequential);
+    EXPECT_EQ(ReadCache(speculative), expected);
+
+    // Reuse the compressor slot and the physical pages for a new request.
+    const auto tokens = *speculative.forwarding_tokens;
+    const int slot = slots_->Get(speculative.req_id);
+    slots_->Free(speculative.req_id);
+    speculative.req_id = 1000 + accepted;
+    slots_->Alloc(speculative.req_id);
+    EXPECT_EQ(slots_->Get(speculative.req_id), slot);
+    speculative.forwarding_tokens->assign(63, 999);
+    speculative.kv_cached_token_num = 0;
+    speculative.prefix_cache_len = 0;
+    ASSERT_TRUE(RunSource({speculative}).OK());
+    speculative.forwarding_tokens->assign(tokens.begin(), tokens.end());
+    ASSERT_TRUE(RunSource({speculative}).OK());
+    EXPECT_EQ(ReadCache(speculative), expected);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(CompressRatios, SparseMlaIndexerKunlunTest, testing::Values(1u, 2u));
+#endif  // ENABLE_KUNLUN
+
+#ifdef ENABLE_CUDA
 TEST_F(SparseMlaIndexerTest, NextNAllExtendLengthsPreserveKdaAndRejectReplayMatchesSequentialCache) {
   ASSERT_GE(runtime_config.mtp_step_num, 1u);
   SetDevice(0);
@@ -1038,7 +1327,7 @@ TEST_F(SparseMlaIndexerTest, NextNAllExtendLengthsPreserveKdaAndRejectReplayMatc
   ASSERT_TRUE(run(speculative, 3, {236}).OK());
   ASSERT_TRUE(run(sequential, 2, {235}).OK());
   ASSERT_TRUE(run(sequential, 3, {236}).OK());
-#ifndef ENABLE_KUNLUN
+#  ifndef ENABLE_KUNLUN
   // CUDA fused write-tail keeps the speculative replay and the sequential
   // one-token writes on the same page and tail bytes. The Kunlun layers now
   // maintain that cache before the all-visible early return as well, but they
@@ -1064,7 +1353,7 @@ TEST_F(SparseMlaIndexerTest, NextNAllExtendLengthsPreserveKdaAndRejectReplayMatc
     return value;
   };
   EXPECT_EQ(read_tail(speculative), read_tail(sequential));
-#endif
+#  endif
   for (size_t extend = 1; extend <= runtime_config.mtp_step_num + 1; ++extend) {
     SCOPED_TRACE(extend);
     ASSERT_TRUE(run(speculative, 4, std::vector<int>(extend, 237)).OK());
@@ -1231,12 +1520,12 @@ TEST_F(SparseMlaLongIndexerTest, NextNCrossPooledPageRejectReplayMasksFutureToke
 // along in the same batch for mixed lengths, and both slots are then released and
 // reallocated to replay the ranked step, covering slot reuse.
 TEST_F(SparseMlaLongIndexerTest, DecodeCrossingPooledThresholdWithMixedLengthsAndSlotReuse) {
-#ifndef ENABLE_KUNLUN
+#  ifndef ENABLE_KUNLUN
   // Kunlun layout premise: pooled rows stay inside their own physical block and the
   // tail ring stores bf16 rows, which is what the canaries and the ring probe read.
   // The NVIDIA cache keeps an fp8 key + fp32 scale layout instead.
   GTEST_SKIP() << "Kunlun physical kpool layout only";
-#endif
+#  endif
 
   SetDevice(0);
   auto weight = std::make_shared<SparseMlaIndexerWeight>(*model_config, runtime_config, 0, context);
@@ -1364,12 +1653,12 @@ TEST_F(SparseMlaLongIndexerTest, DecodeCrossingPooledThresholdWithMixedLengthsAn
 // the same layer. This drives the real device write path and uses canaries on
 // both sides instead of rebuilding the expectation from the helper under test.
 TEST_F(SparseMlaLongIndexerTest, KpoolRowsStayInsideTheirOwnPhysicalBlock) {
-#ifndef ENABLE_KUNLUN
+#  ifndef ENABLE_KUNLUN
   // Kunlun layout premise: pooled rows stay inside their own physical block and the
   // tail ring stores bf16 rows, which is what the canaries and the ring probe read.
   // The NVIDIA cache keeps an fp8 key + fp32 scale layout instead.
   GTEST_SKIP() << "Kunlun physical kpool layout only";
-#endif
+#  endif
 
   SetDevice(0);
   auto weight = std::make_shared<SparseMlaIndexerWeight>(*model_config, runtime_config, 0, context);
@@ -1454,6 +1743,8 @@ TEST_F(SparseMlaLongIndexerTest, KpoolRowsStayInsideTheirOwnPhysicalBlock) {
   // ...while the second block must have received its own pools.
   EXPECT_GT(mismatches(got_b, canary_b), 0u) << "block 1 never received its pools";
 }
+
+#endif  // ENABLE_CUDA
 
 // R-8: pin the KDA projection-layout gate in both directions, mirroring the shape
 // of xsglang's test_glm5_next_kda_fusion_gate.py. Getting it wrong is silent

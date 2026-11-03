@@ -614,6 +614,42 @@ template int XpuMoeEpPreSortedQuant2d<bfloat16, int>(xdnn::Context*, const bfloa
 
 // ── W4A8 MoE FC fusion ──────────────────────────────────────────────────────
 
+namespace {
+
+struct MoeW4A8TuningConfig {
+  int recommended_tokens = -1;  // SDK scheduling hint; -1 keeps the legacy path.
+  xblas::GroupMode group_mode = xblas::GroupMode::DYNAMIC_SORT_TWO_GROUP_BY_M_BOUNDARY;
+};
+
+// Offline-tuned token ranges for DeepSeek V4.1 EP4 on P800. tokens includes
+// top-k expansion (main=6, draft=3); shapes outside these ranges use the legacy path.
+MoeW4A8TuningConfig GetMoeW4A8TuningConfig(int64_t tokens, int64_t n, int64_t k, int64_t num_experts) {
+  MoeW4A8TuningConfig config;
+  const bool fc1 = n == 4608 && k == 5120;
+  const bool fc2 = n == 5120 && k == 2304;
+  if (num_experts == 96 && tokens % 6 == 0) {
+    const int64_t input_tokens = tokens / 6;
+    if (input_tokens < 32 || input_tokens > 8192) return config;
+    if (fc1) {
+      if (input_tokens <= 448) {
+        config.recommended_tokens = 128;
+        config.group_mode = xblas::GroupMode::DYNAMIC_SORT_THREE_GROUP;
+      } else {
+        // The middle bucket uses 240 to tolerate skewed expert routing.
+        config.recommended_tokens = input_tokens >= 896 && input_tokens < 1280 ? 240 : 144;
+      }
+    } else if (fc2) {
+      config.recommended_tokens = 128;
+    }
+  } else if (num_experts == 32 && fc1 && tokens % 3 == 0) {
+    const int64_t input_tokens = tokens / 3;
+    if (input_tokens >= 60 && input_tokens <= 192) config.recommended_tokens = 128;
+  }
+  return config;
+}
+
+}  // namespace
+
 template <typename T, typename TID>
 int XpuMoeW4A8FcFusion(xdnn::Context* ctx, const int8_t* input, const void* weight, T* output, const float* act_scale,
                        const float* weight_scale, int64_t tokens, int64_t topk, int64_t m_total, int64_t n, int64_t k,
@@ -623,6 +659,38 @@ int XpuMoeW4A8FcFusion(xdnn::Context* ctx, const int8_t* input, const void* weig
   } else {
     using XT = xdnn_t<T>;
     const int4_t* w_int4 = reinterpret_cast<const int4_t*>(weight);
+
+    if constexpr (std::is_same_v<T, bfloat16>) {
+      const auto config = GetMoeW4A8TuningConfig(tokens, n, k, num_experts);
+      if (config.recommended_tokens > 0 && topk == 1 && m_total == tokens && ctx->dev().type() == xdnn::kXPU3 &&
+          ctx->ncluster() == 12) {
+        xblas::NdScaleTensor<2, const int8_t, const float> a{input,     nullptr, {m_total, k}, {k, 1},
+                                                             act_scale, {1, k},  {m_total, 1}, {1, 1}};
+        xblas::NdScaleTensor<3, const int4_t, const float> b{
+            w_int4,       nullptr,   {num_experts, n, k}, {n * k, k, 1},
+            weight_scale, {1, 1, k}, {num_experts, n, 1}, {n, 1, 1}};
+        xblas::NdScaleTensor<2, const XT, const float> c{nullptr, nullptr, {0, 0}, {0, 1}, nullptr, {}, {}, {}};
+        xblas::NdScaleTensor<2, XT, const float> d{xcast_m(output), nullptr, {m_total, n}, {n, 1}, nullptr, {}, {}, {}};
+        xblas::MoeDescV5<int4_wo_int8, float, XT, TID> desc{false,
+                                                            true,
+                                                            1.0f,
+                                                            0.0f,
+                                                            tokens,
+                                                            topk,
+                                                            sorted_tokens_ids,
+                                                            sorted_tokens_num_lod,
+                                                            sorted_tokens_ids,
+                                                            nullptr,
+                                                            xblas::SortMode::SortedByExpert,
+                                                            xblas::SortMode::Normal,
+                                                            xblas::SortMode::SortedByExpert,
+                                                            config.recommended_tokens,
+                                                            config.group_mode};
+        xblas::MoeEpilogueV2<float, XT, float> epilogue{
+            xdnn::Activation_t::LINEAR, nullptr, nullptr, nullptr, 0, nullptr, xblas::SortMode::SortedByExpert};
+        return xblas::moe_fc_fusion(ctx, a, b, c, d, desc, epilogue);
+      }
+    }
 
     // MoeDesc: tokens/topk with SortedByExpert (matches klx_ep_moe.cc)
     xblas::MoeDesc<int4_wo_int8, float, XT, XT, TID> desc{1.0f,

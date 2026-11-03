@@ -9,10 +9,6 @@
 
 namespace ksana_llm {
 
-#ifdef ENABLE_KUNLUN
-struct Dsv4SwaKunlunState;
-#endif
-
 // Paged attention layer for DeepSeek-V4.
 // Handles decode phase with SWA (Sliding Window Attention) +
 // optional extra (C4/C128 compressed paths) K cache.
@@ -107,14 +103,6 @@ class PagedDsv4AttentionLayer : public AttentionLayer {
   // token). GatherQueryForDcp already lays the expanded heads out rank-major, so this is filled
   // by AllGathering every rank's own sink slice along that same axis.
   Tensor dcp_expanded_attn_sink_;
-
-#ifdef ENABLE_KUNLUN
-
- protected:
-  // Kunlun sliding-window state (shared step buffers and per-layer host geometry). Defined in
-  // kernels/kunlun/dsv4_swa_kunlun.h and held by pointer to keep backend details out of this header.
-  std::shared_ptr<Dsv4SwaKunlunState> swa_state_;
-#endif
 };
 
 }  // namespace ksana_llm

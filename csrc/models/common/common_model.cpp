@@ -893,7 +893,12 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
                                                   &logits_buffer[0]));
   }
 
-#ifndef ENABLE_CUDA
+#if defined(ENABLE_KUNLUN)
+  // Keep the host wait for split sub-forwards; mixed forward is ordered with sampling on the stream.
+  if (!runtime_config_.enable_kunlun_mixed_forward && !forwarding_context.IsGraphCapturing()) {
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  }
+#elif !defined(ENABLE_CUDA)
   if (!forwarding_context.IsGraphCapturing()) {
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
   }

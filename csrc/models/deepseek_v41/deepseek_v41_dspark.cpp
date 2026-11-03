@@ -112,27 +112,34 @@ Status DeepSeekV41DSparkLayer::InjectKV(Tensor& kv_buffer, ForwardingContext& fo
   const size_t head_dim = kv_buffer.shape[1];
   Tensor kv_local = kv_buffer.GetView({dp_total_tokens, head_dim}, dp_token_offset * head_dim);
 
-  auto* mqa_shared = model_input->GetSharedAttentionMeta().GetMqaV41();
   KLLM_CHECK_WITH_INFO(kv_buffer.shape[0] >= dp_token_offset + dp_total_tokens,
                        "DSpark injection hidden rows do not match the current attention layout");
+  const auto& shared = static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta());
+  const auto& meta = shared.mqa_v41;
+#ifdef ENABLE_KUNLUN
+  const auto& layer = meta.layers->at(local_layer_idx_);
+  void* kcache_ptr = layer.swa_cache;
+  const int64_t swa_block_size = layer.swa_block_bytes;
+  const int64_t num_blocks = layer.swa_blocks;
+  const Tensor& positions_tensor = meta.positions_tensor;
+#else
+  // Per-layer SWA cache base ptr lives at slots [2 + local_layer_idx_].
+  void* kcache_ptr = meta.layer_swa_kv_cache_ptr_tensor.GetPtr<void*>()[2 + local_layer_idx_];
+  const int64_t swa_block_size = meta.layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>()[1];
+  const int64_t num_blocks = meta.layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>()[0];
+  const Tensor& positions_tensor = shared.rotary_embedding_pos;
+#endif
   if (model_input->IsLateLayerTailActive()) {
     KLLM_CHECK_WITH_INFO(
-        mqa_shared->raw_out_loc_tensor.shape[0] == dp_total_tokens &&
-            model_input->GetSharedAttentionMeta().GetStandard()->rotary_embedding_pos.shape[0] == dp_total_tokens,
+        meta.raw_out_loc_tensor.shape[0] == dp_total_tokens && positions_tensor.shape[0] == dp_total_tokens,
         "DSpark tail injection requires aligned hidden, positions and SWA write slots");
   }
-
-  // Per-layer SWA cache base ptr lives at slots [2 + local_layer_idx_]
-  void* kcache_ptr = mqa_shared->layer_swa_kv_cache_ptr_tensor.GetPtr<void*>()[2 + local_layer_idx_];
-  const int64_t swa_block_size = mqa_shared->layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>()[1];
-  const int32_t* raw_out_loc_ptr = mqa_shared->raw_out_loc_tensor.GetPtr<int32_t>();
-  const int64_t* positions_ptr =
-      model_input->GetSharedAttentionMeta().GetStandard()->rotary_embedding_pos.GetPtr<int64_t>();
+  const int32_t* raw_out_loc_ptr = meta.raw_out_loc_tensor.GetPtr<int32_t>();
+  const int64_t* positions_ptr = positions_tensor.GetPtr<int64_t>();
 
   return dspark_layer_->ForwardInjectKV(kv_local.GetPtr<void>(), kv_norm_weight_.GetPtr<void>(), kcache_ptr,
                                         positions_ptr, cos_sin_cache_ptr_, raw_out_loc_ptr, layernorm_eps_,
-                                        dp_total_tokens, swa_block_size, page_bits_, kv_cache_dtype_,
-                                        mqa_shared->layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>()[0]);
+                                        dp_total_tokens, swa_block_size, page_bits_, kv_cache_dtype_, num_blocks);
 }
 
 }  // namespace ksana_llm

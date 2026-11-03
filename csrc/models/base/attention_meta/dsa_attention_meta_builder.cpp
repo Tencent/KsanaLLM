@@ -59,11 +59,9 @@ void PrepareStoreOutLoc(DSAAttentionMeta& dsa_meta, DSASharedAttentionMeta& dsa_
 
 void PrepareDSAExpandedBlockTable(DSAAttentionMeta& dsa_meta, DSASharedAttentionMeta& dsa_shared,
                                   const AttentionMeta& input, const AttentionBuilderConfig& config) {
-#ifndef ENABLE_KUNLUN
   if (!config.enable_blocked_multi_token_forwarding_kv && !config.use_flashinfer_for_decode) {
     return;
   }
-#endif
   if (input.expanded_batch_size <= 1) {
     return;
   }

@@ -15,6 +15,12 @@
 #include "runtime/forward_request.h"
 #include "utils/status.h"
 
+#ifdef ENABLE_KUNLUN
+#  include "layers/kunlun/compressor_v41_meta.h"
+#  include "layers/kunlun/dsv41_mqa_meta.h"
+#  include "layers/kunlun/dsv4_indexer_meta.h"
+#endif
+
 namespace ksana_llm {
 
 // Forward declarations.
@@ -28,24 +34,6 @@ struct CompressorV41SharedAttentionMeta {
   Tensor indices_tensor;     // [max_token_num] flat ring slot: slot_id * c2_layer_num_on_node
   Tensor c1_out_loc_tensor;  // [max_token_num] ratio-1 store slot (every token)
   Tensor c2_out_loc_tensor;  // [max_token_num] ratio-2 store slot (-1 on even positions)
-
-  // INT64 mirrors of the three tensors above, plus the flat pair-ring cell.
-  //
-  // The Kunlun compressor ops take int64 positions/slots, and their ratio-2 state ring wants the
-  // ring cell directly (`state_slot = indices * c2_slot_num + position % c2_slot_num`). Building
-  // these alongside the int32 originals keeps the per-forward conversion out of the layers, and
-  // the CUDA path simply never reads them.
-  Tensor positions_i64_tensor;      // [max_token_num] int64, absolute position
-  Tensor positions_minus1_i64_tensor;  // [max_token_num] int64, position - 1 (ratio-2 group base)
-  Tensor state_slot_i64_tensor;     // [max_token_num] int64, pair-ring cell
-  Tensor c1_out_loc_i64_tensor;     // [max_token_num] int64
-  Tensor c2_out_loc_i64_tensor;     // [max_token_num] int64
-
-  // Request geometry of one phase's token range, for the ratio-2 pair ring: a token pair may
-  // straddle two chunks, and the Kunlun pooling op needs the request boundaries and the
-  // token -> request map to find the parked half.
-  Tensor query_start_loc_tensor;  // [max_batch_size + 1] int32
-  Tensor token_to_req_tensor;     // [max_token_num] int32
 
   // Pair-ring state pool for ratio-2 layers:
   // [slot_pool_capacity, c2_slot_num, block_cache_size].
@@ -128,26 +116,12 @@ struct CompressorV41AttentionMeta {
   Tensor indices_tensor;
   Tensor c1_out_loc_tensor;
   Tensor c2_out_loc_tensor;
-  Tensor positions_i64_tensor;
-  Tensor positions_minus1_i64_tensor;
-  Tensor state_slot_i64_tensor;
-  Tensor c1_out_loc_i64_tensor;
-  Tensor c2_out_loc_i64_tensor;
-  Tensor query_start_loc_tensor;
-  Tensor token_to_req_tensor;
 
   // Persistent host staging vectors (must outlive async H2D memcpy)
   std::vector<int> positions_host;
   std::vector<int> indices_host;
   std::vector<int> c1_out_loc_host;
   std::vector<int> c2_out_loc_host;
-  std::vector<int64_t> positions_i64_host;
-  std::vector<int64_t> positions_minus1_i64_host;
-  std::vector<int64_t> state_slot_i64_host;
-  std::vector<int64_t> c1_out_loc_i64_host;
-  std::vector<int64_t> c2_out_loc_i64_host;
-  std::vector<int32_t> query_start_loc_host;
-  std::vector<int32_t> token_to_req_host;
 
   void Reset() {
     dp_reqs.clear();
@@ -156,13 +130,6 @@ struct CompressorV41AttentionMeta {
     indices_host.clear();
     c1_out_loc_host.clear();
     c2_out_loc_host.clear();
-    positions_i64_host.clear();
-    positions_minus1_i64_host.clear();
-    state_slot_i64_host.clear();
-    c1_out_loc_i64_host.clear();
-    c2_out_loc_i64_host.clear();
-    query_start_loc_host.clear();
-    token_to_req_host.clear();
   }
 };
 
@@ -183,86 +150,92 @@ struct MqaV41AttentionMeta {
   // Persistent host staging vector (must outlive async H2D memcpy)
   std::vector<int> raw_out_loc_host;
 
-  // This batch's request geometry, cumulative and [batch + 1]: the extend (query) lengths and the
-  // prefix lengths. A backend that builds its own window index rows from the request layout — the
-  // Kunlun SWA layer — needs them; the CUDA path consumes `swa_block_indices` and ignores them.
-  // Kept per meta rather than in the shared struct: the shared host vectors are reused by every
-  // builder call of a step, so they only hold the request list of the last one.
-  std::vector<int32_t> host_q_lods;
-  std::vector<int32_t> host_prefix_lods;
-
-  // Each request's prefix tail as pool rows, `kSwaSize` entries per request, entry m naming the
-  // pool row of prefix position `prefix_len - (kSwaSize - 1) + m`, or
-  // `prefix_len - kSwaSize + m` for noncausal attention (and -1 before the sequence
-  // starts). The same per-meta argument applies: the shared vector is overwritten by the next
-  // builder call of the step.
-  std::vector<int32_t> host_prefix_tail_rows;
-
   void Reset() {
     noncausal = false;
     raw_out_loc_host.clear();
-    host_q_lods.clear();
-    host_prefix_lods.clear();
-    host_prefix_tail_rows.clear();
   }
 };
 
 // DeepSeekV4.1-specific shared attention tensors (standard + MLA + DSA + c1/c2 indexer +
 // compressor + MQA).
 struct DeepSeekV41SharedAttentionMeta : public StandardSharedAttentionMeta {
-  MLASharedAttentionMeta mla;
   DSASharedAttentionMeta dsa;
+#ifdef ENABLE_KUNLUN
+  CompressorMeta shared_compressor_v41;
+  Dsv41MqaMeta shared_mqa_v41;
+  Dsv4IndexerMeta shared_indexer;
+  CompressorBatchMeta compressor_v41;
+  Dsv41MqaBatchMeta mqa_v41;
+  // Partition needs DSpark's noncausal window size before the builders run.
+  void SetRunMode(RunMode run_mode) override { mqa_v41.noncausal = run_mode == RunMode::kDSpark; }
+#else
+  MLASharedAttentionMeta mla;
   IndexerSharedAttentionMeta c1_indexer;
   IndexerSharedAttentionMeta c2_indexer;
   CompressorV41SharedAttentionMeta compressor_v41;
   MqaV41SharedAttentionMeta mqa_v41;
+#endif
   std::unique_ptr<DeepSeekV41TailAttentionMetadata> late_layer_tail;
   int published_topk_ratio = -1;
 
   ~DeepSeekV41SharedAttentionMeta() override;
 
-  MLASharedAttentionMeta* GetMLA() override { return &mla; }
-  const MLASharedAttentionMeta* GetMLA() const override { return &mla; }
   DSASharedAttentionMeta* GetDSA() override { return &dsa; }
   const DSASharedAttentionMeta* GetDSA() const override { return &dsa; }
+#ifndef ENABLE_KUNLUN
+  MLASharedAttentionMeta* GetMLA() override { return &mla; }
+  const MLASharedAttentionMeta* GetMLA() const override { return &mla; }
   IndexerSharedAttentionMeta* GetIndexer() override { return &c1_indexer; }
   const IndexerSharedAttentionMeta* GetIndexer() const override { return &c1_indexer; }
   MqaV41SharedAttentionMeta* GetMqaV41() override { return &mqa_v41; }
   const MqaV41SharedAttentionMeta* GetMqaV41() const override { return &mqa_v41; }
+#endif
 };
 
 // DeepSeekV4.1-specific flash (prefill) attention input.
 struct DeepSeekV41FlashAttentionMeta : public FlashAttentionMeta {
   MLAAttentionMeta mla;
   DSAAttentionMeta dsa;
+#ifdef ENABLE_KUNLUN
+  Dsv4IndexerBatchMeta indexer;
+#else
   IndexerAttentionMeta c1_indexer;
   IndexerAttentionMeta c2_indexer;
   CompressorV41AttentionMeta compressor_v41;
   MqaV41AttentionMeta mqa_v41;
+#endif
 
   MLAAttentionMeta* GetMLA() override { return &mla; }
   const MLAAttentionMeta* GetMLA() const override { return &mla; }
   DSAAttentionMeta* GetDSA() override { return &dsa; }
   const DSAAttentionMeta* GetDSA() const override { return &dsa; }
+#ifndef ENABLE_KUNLUN
   IndexerAttentionMeta* GetIndexer() override { return &c1_indexer; }
   const IndexerAttentionMeta* GetIndexer() const override { return &c1_indexer; }
+#endif
 };
 
 // DeepSeekV4.1-specific paged (decode) attention input.
 struct DeepSeekV41PagedAttentionMeta : public PagedAttentionMeta {
   MLAAttentionMeta mla;
   DSAAttentionMeta dsa;
+#ifdef ENABLE_KUNLUN
+  Dsv4IndexerBatchMeta indexer;
+#else
   IndexerAttentionMeta c1_indexer;
   IndexerAttentionMeta c2_indexer;
   CompressorV41AttentionMeta compressor_v41;
   MqaV41AttentionMeta mqa_v41;
+#endif
 
   MLAAttentionMeta* GetMLA() override { return &mla; }
   const MLAAttentionMeta* GetMLA() const override { return &mla; }
   DSAAttentionMeta* GetDSA() override { return &dsa; }
   const DSAAttentionMeta* GetDSA() const override { return &dsa; }
+#ifndef ENABLE_KUNLUN
   IndexerAttentionMeta* GetIndexer() override { return &c1_indexer; }
   const IndexerAttentionMeta* GetIndexer() const override { return &c1_indexer; }
+#endif
 };
 
 // Independent query storage; the source's compressed cache and block table remain shared.

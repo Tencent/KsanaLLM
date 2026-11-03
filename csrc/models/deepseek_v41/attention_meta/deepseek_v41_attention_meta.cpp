@@ -41,16 +41,6 @@ void CompressorV41SharedAttentionMeta::Init(const RuntimeConfig& runtime_config,
   indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   c1_out_loc_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   c2_out_loc_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
-  // INT64 mirrors for the Kunlun compressor / indexer ops (unused on CUDA).
-  positions_i64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
-  positions_minus1_i64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
-  state_slot_i64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
-  c1_out_loc_i64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
-  c2_out_loc_i64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
-  query_start_loc_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                                  {static_cast<size_t>(runtime_config.max_batch_size) + 1});
-  token_to_req_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
-
   const auto c2_state_layout = block_cache_layout->GetBlockCacheLayout("C2-state");
   c2_slot_num = static_cast<int>(ComputeC2RingSize());
   const size_t block_cache_size = c2_state_layout->GetBlockCacheSize();
@@ -69,14 +59,11 @@ void CompressorV41SharedAttentionMeta::Init(const RuntimeConfig& runtime_config,
   layer_c2_state_ptr_tensor =
       Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<size_t>(layer_num_on_node_param)});
   size_t* layer_c2_state_ptr = layer_c2_state_ptr_tensor.GetPtr<size_t>();
-  const auto& compress_ratios = base_cfg.dsv4_attn->compress_ratios;
+  c2_layer_num_on_node =
+      static_cast<int>(ComputeC2LayerNum(base_cfg, layer_start_on_node_param, layer_num_on_node_param));
   for (int layer_idx = 0; layer_idx < layer_num_on_node_param; ++layer_idx) {
     *layer_c2_state_ptr++ =
         c2_state_layout->GetKvCacheLayerOffsets(layer_idx, "attention").k_offset * static_cast<size_t>(c2_slot_num);
-    if (compress_ratios[layer_start_on_node_param + layer_idx] == 2u &&
-        base_cfg.dsv41_attn->IsKvSourceLayer(static_cast<uint32_t>(layer_start_on_node_param + layer_idx))) {
-      ++c2_layer_num_on_node;
-    }
   }
 
   KLLM_LOG_INFO << fmt::format(
@@ -257,6 +244,9 @@ Tensor TailScheduler(const Tensor& full) {
 
 void DeepSeekV41TailAttentionMetadata::Init(const RuntimeConfig& runtime_config, const BaseModelConfig& model_config,
                                             const DeepSeekV41SharedAttentionMeta& full_shared) {
+#ifndef ENABLE_CUDA
+  KLLM_CHECK_WITH_INFO(false, "decoder SWA bounded replay requires CUDA");
+#else
   KLLM_CHECK_WITH_INFO(shared == nullptr, "Tail metadata must be initialized only once per ModelInput slot");
   KLLM_CHECK_WITH_INFO(model_config.dsa != nullptr && model_config.dsv41_attn != nullptr,
                        "Tail metadata requires V4.1 sparse attention config");
@@ -283,14 +273,13 @@ void DeepSeekV41TailAttentionMetadata::Init(const RuntimeConfig& runtime_config,
     shared->dsa.hierarchical_candidate_blocks = Tensor(
         MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {token_capacity, model_config.dsv41_attn->candidate_topk_blocks});
   }
-#ifdef ENABLE_CUDA
   auto& meta = static_cast<DeepSeekV41FlashAttentionMeta&>(*flash);
   meta.mla.tile_scheduler_metadata = TailScheduler(full_shared.mla.tile_scheduler_metadatas.back());
   meta.mqa_v41.c1_tile_scheduler_metadata = TailScheduler(full_shared.mqa_v41.c1_tile_scheduler_metadatas.back());
   meta.mqa_v41.c2_tile_scheduler_metadata = TailScheduler(full_shared.mqa_v41.c2_tile_scheduler_metadatas.back());
-#endif
   EventCreateWithFlags(&ready_event, EVENT_DISABLE_TIMING);
   event_initialized = true;
+#endif
 }
 
 void DeepSeekV41TailAttentionMetadata::Reset() {
@@ -308,10 +297,12 @@ void DeepSeekV41TailAttentionMetadata::Reset() {
   swa_indices_host.clear();
   if (flash) {
     flash->Reset();
+#ifdef ENABLE_CUDA
     auto& meta = static_cast<DeepSeekV41FlashAttentionMeta&>(*flash);
     meta.c1_indexer.Reset();
     meta.c2_indexer.Reset();
     meta.mqa_v41.Reset();
+#endif
   }
 }
 
@@ -319,6 +310,9 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
                                                const DeepSeekV41SharedAttentionMeta& full_shared,
                                                const RuntimeConfig& runtime_config, Stream& h2d_stream,
                                                const std::vector<std::unique_ptr<PagedAttentionMeta>>* pages) {
+#ifndef ENABLE_CUDA
+  return Status(RET_INVALID_ARGUMENT, "decoder SWA bounded replay requires CUDA");
+#else
   Reset();
   if (!shared || !flash || !event_initialized) {
     return Status(RET_INVALID_ARGUMENT, "Tail metadata has not been initialized");
@@ -448,11 +442,9 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
   meta.mla.num_splits = shared->mla.num_splits.GetView({2});
   meta.mqa_v41.c1_num_splits = mqa.c1_num_splits_tensor.GetView({meta.dp_reqs.size() + 1});
   meta.mqa_v41.c2_num_splits = mqa.c2_num_splits_tensor.GetView({meta.dp_reqs.size() + 1});
-#ifdef ENABLE_CUDA
   meta.mla.tile_scheduler_metadata.shape[2] = 0;
   meta.mqa_v41.c1_tile_scheduler_metadata.shape[2] = 0;
   meta.mqa_v41.c2_tile_scheduler_metadata.shape[2] = 0;
-#endif
   topk_indices.shape[0] = mixed_tokens;
   if (shared->dsa.hierarchical_candidate_blocks.GetPtr<void>() != nullptr) {
     shared->dsa.hierarchical_candidate_blocks.shape[0] = mixed_tokens;
@@ -462,6 +454,7 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
   KLLM_LOG_DEBUG << "V4.1 tail metadata: full=" << full_tokens << " tail=" << layout.total_tail_tokens
                  << " requests=" << meta.dp_reqs.size();
   return Status();
+#endif
 }
 
 Status DeepSeekV41TailAttentionMetadata::GatherSourceRows(const Tensor& full_topk,

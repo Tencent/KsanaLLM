@@ -17,6 +17,8 @@
 
 namespace ksana_llm {
 
+struct Dsv4IndexerBatchMeta;
+
 class PagedSparseMlaIndexerLayer : public BaseLayer {
  public:
   virtual Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -67,10 +69,6 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     size_t kpool_write_start_host_count = 0;
     const int32_t* kpool_write_loc_host = nullptr;
     size_t kpool_write_loc_host_count = 0;
-#ifdef ENABLE_KUNLUN
-    const std::vector<int32_t>* cu_seq_len_end_host = nullptr;
-    int attn_head_dim = 0;  // Nonzero: emit flat attention-cache rows; zero: retain physical slots.
-#endif
     // DCP only (dcp_size > 1): companion outputs for the cross-rank indexer top-K merge (see
     // DcpCommunicator::MergeDcpTopK). Non-null only when the caller enabled DCP for this layer.
     // out_raw_topk_indices: [tokens, index_topk] int32. The LOGICAL (pre-page-table) position of
@@ -81,6 +79,9 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     //   positions, gathered from this call's own local score matrix.
     Tensor* out_raw_topk_indices = nullptr;
     Tensor* out_local_topk_scores = nullptr;
+#ifdef ENABLE_KUNLUN
+    const Dsv4IndexerBatchMeta* indexer_meta = nullptr;
+#endif
   };
   virtual Status Forward(const PagedSparseMlaIndexerParams& params, Tensor* output,
                          const LayerExecContext& exec_ctx = {});
@@ -133,7 +134,7 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
 #ifdef ENABLE_KUNLUN
   Tensor visible_identity_pages_;  // Immutable token-position mapping, owned by this layer.
 #endif
-  int64_t block_stride_;               // stride of KV block in cache elements
+  int64_t block_stride_;  // stride of KV block in cache elements
   // DCP (decode-context-parallelism): 1 when disabled. When > 1, TopKLayer::ForwardDispatch is
   // always called with a non-null out_raw_topk_indices, which triggers its DUAL_OUTPUT mode and
   // produces the per-row logical positions the cross-rank indexer merge needs.

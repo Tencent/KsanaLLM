@@ -68,13 +68,6 @@ Status CompressorLayer::Init(const std::vector<std::any>& parameters, const Runt
   return Status();
 }
 
-void CompressorLayer::SetKunlunRequestGeometry(const Tensor* query_start_loc, const Tensor* token_to_req_indices,
-                                               int64_t state_blocks) {
-  kunlun_query_start_loc_ = query_start_loc;
-  kunlun_token_to_req_ = token_to_req_indices;
-  kunlun_state_blocks_ = state_blocks;
-}
-
 // ── ratio 1 ────────────────────────────────────────────────────────────────
 
 Status CompressorLayer::ForwardC1(const Tensor* kv_score_input, const Tensor* norm_weight, const Tensor* positions,
@@ -116,10 +109,15 @@ Status CompressorLayer::ForwardC1(const Tensor* kv_score_input, const Tensor* no
 
 // ── ratio 2 ────────────────────────────────────────────────────────────────
 
-Status CompressorLayer::ForwardC2Impl(const Tensor* kv_score_input, const Tensor* positions, const Tensor* indices,
-                                      const Tensor* layer_state_ptr, uint32_t ring_size, const Tensor* norm_weight,
-                                      const Tensor* layer_kv_cache_ptr, const Tensor* compressed_out_loc,
-                                      Tensor* output) {
+Status CompressorLayer::ForwardC2Decode(const Tensor* kv_score_input, const Tensor* norm_weight,
+                                        const Tensor* layer_kv_cache_ptr, const CompressorBatchMeta& meta,
+                                        Tensor* output) {
+  const Tensor* positions = &meta.positions_tensor;
+  const Tensor* indices = &meta.state_slot_tensor;
+  const Tensor* compressed_out_loc = &meta.c2_out_loc_tensor;
+  const uint32_t ring_size = meta.ring_size;
+  static_assert(CompressorBatchMeta::type == CompressorBatchMeta::Type::kDecode,
+                "ForwardC2Decode requires decode compressor metadata");
   KLLM_CHECK(compress_ratio_ == 2);
   KLLM_CHECK_WITH_INFO(kv_score_input->dtype == TYPE_FP32 && kv_score_input->dtype == compressor_dtype_,
                        "ForwardC2 requires an FP32 kv_score_input aligned with compressor dtype");
@@ -143,21 +141,21 @@ Status CompressorLayer::ForwardC2Impl(const Tensor* kv_score_input, const Tensor
 
   // The C2-state pool is [slot][layer][ring row] of [kv(512) | score(512)] fp32 rows, and the
   // per-layer base pointer already folds in this layer's offset inside a slot region scaled by
-  // ring_size (CompressorV41SharedAttentionMeta::Init). `indices[t]` names the cell as
+  // ring_size (CompressorMeta::Init). `indices[t]` names the cell as
   // `slot * ring_size + position % ring_size`, where `slot` is the flattened (request slot, layer)
   // index, so the op's BLOCK is one (slot, layer) pair: `ring_size` rows of ONE layer's
   // [kv | score]. Both strides are measured in fp32 elements.
-  auto* const state = static_cast<float*>(layer_state_ptr->GetPtr<void*>()[layer_idx_]);
+  auto* const state = static_cast<float*>(meta.layer_state_ptr_tensor.GetPtr<void*>()[layer_idx_]);
   bfloat16* latent = output->GetPtr<bfloat16>();
   const int64_t state_stride1 = 2 * static_cast<int64_t>(head_dim_);
   const int64_t state_stride0 = static_cast<int64_t>(ring_size) * state_stride1;
-  const int64_t num_reqs = static_cast<int64_t>(kunlun_query_start_loc_->GetElementNumber()) - 1;
+  const int64_t num_reqs = static_cast<int64_t>(meta.query_start_loc_tensor.GetElementNumber()) - 1;
 
   int ret = infer_ops::fused_save_compress_norm<xdnn_t<bfloat16>, xdnn_t<bfloat16>>(
       xctx, kv_score_input->GetPtr<float>(), positions->GetPtr<int64_t>(), state, indices->GetPtr<int64_t>(),
-      kunlun_query_start_loc_->GetPtr<int32_t>(), kunlun_token_to_req_->GetPtr<int32_t>(),
+      meta.query_start_loc_tensor.GetPtr<int32_t>(), meta.token_to_req_tensor.GetPtr<int32_t>(),
       xcast(norm_weight->GetPtr<bfloat16>()), xcast_m(latent), rms_norm_eps_,
-      /*compress_ratio=*/2, num_tokens, num_reqs, kunlun_state_blocks_, state_stride0, state_stride1,
+      /*compress_ratio=*/2, num_tokens, num_reqs, meta.state_blocks, state_stride0, state_stride1,
       /*state_block=*/static_cast<int64_t>(ring_size));
   if (ret != 0) {
     return Status(RET_INFER_FAILED, fmt::format("ForwardC2: pooling failed, ret={}", ret));
@@ -173,22 +171,6 @@ Status CompressorLayer::ForwardC2Impl(const Tensor* kv_score_input, const Tensor
     return Status(RET_INFER_FAILED, fmt::format("ForwardC2: compressed-KV store failed, ret={}", ret));
   }
   return Status();
-}
-
-Status CompressorLayer::ForwardC2Prefill(const Tensor* kv_score_input, const Tensor* positions, const Tensor* indices,
-                                         const Tensor* layer_state_ptr, uint32_t ring_size, const Tensor* norm_weight,
-                                         const Tensor* layer_kv_cache_ptr, const Tensor* compressed_out_loc,
-                                         Tensor* output) {
-  return ForwardC2Impl(kv_score_input, positions, indices, layer_state_ptr, ring_size, norm_weight, layer_kv_cache_ptr,
-                       compressed_out_loc, output);
-}
-
-Status CompressorLayer::ForwardC2Decode(const Tensor* kv_score_input, const Tensor* positions, const Tensor* indices,
-                                        const Tensor* layer_state_ptr, uint32_t ring_size, const Tensor* norm_weight,
-                                        const Tensor* layer_kv_cache_ptr, const Tensor* compressed_out_loc,
-                                        Tensor* output) {
-  return ForwardC2Impl(kv_score_input, positions, indices, layer_state_ptr, ring_size, norm_weight, layer_kv_cache_ptr,
-                       compressed_out_loc, output);
 }
 
 // ── indexer key store ──────────────────────────────────────────────────────
