@@ -67,5 +67,12 @@ setting:
 
 model_spec:
   base_model:
-    model_dir: /data1/klx/Kimi-K2.6-klx-w4a8-gptq
+    model_dir: /data1/models/Kimi-K2.6-w4a8/
     is_embedding_model: false
+  # Text-only exports without vision weights skip the vision plugin automatically.
+  # Image/video requests require both vision_tower and mm_projector weights.
+  plugin_model:
+    # Batch image preprocessing instead of invoking the processor for each image.
+    enable_fast_image_processor: true
+    # Keep the vision encoder on memory-efficient attention; reject eager fallback.
+    require_memory_efficient_attention: true

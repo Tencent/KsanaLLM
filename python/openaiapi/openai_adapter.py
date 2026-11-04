@@ -13,6 +13,7 @@ import os
 import time
 import uuid
 import asyncio
+import copy
 from collections.abc import Sequence
 from concurrent.futures.thread import ThreadPoolExecutor
 from http import HTTPStatus
@@ -703,6 +704,51 @@ class KsanaOpenAIServing:
                 "prompt_token_ids": [],
                 "multi_modal_data": [],
             }
+            if getattr(model_config, "model_type", None) == "kimi_k25":
+                resolved_content_format = resolve_chat_template_content_format(
+                    chat_template, tool_dicts, chat_template_content_format, tokenizer,
+                    trust_remote_code=getattr(model_config, "trust_remote_code", True),
+                )
+                # Keep media parts for the plugin's extractor, and normalize text/tool
+                # history through the same parser used by the text path.
+                self.maybe_serialize_tool_calls(messages)
+                conversation = []
+                for message in copy.deepcopy(messages):
+                    if is_multimodal_messages([message]):
+                        conversation.append(message)
+                    else:
+                        normalized, _ = parse_chat_messages_futures(
+                            [message], model_config, tokenizer, content_format=resolved_content_format,
+                        )
+                        conversation.extend(normalized)
+                additional_params = getattr(request, "additional_params", None)
+                if additional_params is not None:
+                    engine_prompt["additional_params"] = additional_params
+                template_kwargs = dict(
+                    chat_template=chat_template,
+                    add_generation_prompt=add_generation_prompt,
+                    continue_final_message=continue_final_message,
+                    tools=tool_dicts,
+                    documents=documents,
+                )
+                template_kwargs.update(chat_template_kwargs or {})
+                if request.reasoning_effort is not None:
+                    template_kwargs["reasoning_effort"] = request.reasoning_effort
+                # Kimi renders the normalized media messages in its plugin. Carry the
+                # same resolved options as the text path, keeping tokenization separate
+                # from Jinja variables until media expansion is complete.
+                engine_prompt["chat_template_options"] = {
+                    "template_kwargs": template_kwargs,
+                    "add_special_tokens": add_special_tokens,
+                    "truncate_prompt_tokens": truncate_prompt_tokens,
+                    "max_model_len": self._get_max_model_len(),
+                    "max_tokens": (
+                        getattr(request, "max_tokens", None)
+                        or getattr(request, "max_completion_tokens", None)
+                    ),
+                    "trust_remote_code": getattr(model_config, "trust_remote_code", True),
+                }
+                return conversation, [], [engine_prompt]
             return messages, [], [engine_prompt]
 
         if (self.use_deepseek_v32_encoding or self.use_deepseek_v4_encoding

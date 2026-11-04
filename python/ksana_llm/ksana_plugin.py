@@ -3,12 +3,14 @@
 # ==============================================================================
 
 import importlib.util
+import json
 import os
 import sys
 import time
 from concurrent import futures
 import itertools
 from dataclasses import dataclass
+from glob import glob
 from typing import List, Optional
 
 import torch
@@ -72,8 +74,8 @@ class PluginConfig:
     enable_trt: bool = True
     num_threads_per_encoder: int = 1  # The thread size for each multimodal encoder
     # The type of the vit model
-    # Some models shares the same base LLM model architecture but have different vit model 
-    # such as InternVL2_5 and InternVL2, then we need to specify the vit model type so that 
+    # Some models shares the same base LLM model architecture but have different vit model
+    # such as InternVL2_5 and InternVL2, then we need to specify the vit model type so that
     # we can share the same ksana_plugin.py
     vit_model_type: str = ""
     # Multimodal Encoder separation parameters
@@ -103,8 +105,17 @@ class KsanaPlugin(object):
         :param plugin_config: The specified plugin configuration.
         """
         self._ksana_plugin = None
+        self._plugin_name = config.plugin_name
+        self._strict_errors = config.plugin_name == "kimi_k25"
+        if self._strict_errors and config.encoder_url is not None:
+            raise ValueError("Kimi K2.5 only supports local vision encoding.")
+        if self._strict_errors and config.model_dir and not self._has_kimi_vision_weights(config.model_dir):
+            logger.warning("Kimi vision weights unavailable; serving text only: %s", config.model_dir)
+            return
         plugin_path = KsanaPlugin.search_plugin_path(config.model_dir, config.plugin_name)
         if plugin_path is None:
+            if self._strict_errors:
+                raise ImportError("Kimi K2.5 plugin was not found.")
             logger.debug(
                 "Plugin not found: model_dir=%s, plugin_name=%s",
                 config.model_dir,
@@ -143,6 +154,8 @@ class KsanaPlugin(object):
         self._ksana_plugin = []
         for _ in range(config.num_threads_per_encoder):
             cur_ksana_plugin = KsanaPlugin.load_plugin(plugin_path)
+            if cur_ksana_plugin is None and self._strict_errors:
+                raise ImportError(f"Kimi K2.5 plugin could not be loaded: {plugin_path}")
             if hasattr(cur_ksana_plugin, 'init_plugin'):
                 kwargs = {
                     "encoder_url": (
@@ -166,6 +179,8 @@ class KsanaPlugin(object):
                     cur_ksana_plugin.init_plugin(**kwargs)
                 except Exception as e:  # pylint: disable=broad-except
                     logger.error(f"Init plugin failed: {e}")
+                    if self._strict_errors:
+                        raise
                     cur_ksana_plugin = None
             if cur_ksana_plugin is not None:
                 self._ksana_plugin.append(cur_ksana_plugin)
@@ -193,6 +208,30 @@ class KsanaPlugin(object):
         elif force_disable:
             logger.info("Decoupled preprocessing forcibly disabled via "
                         "KSANA_DISABLE_DECOUPLED_PREPROCESS=1")
+
+    @staticmethod
+    def _has_kimi_vision_weights(model_dir: str) -> bool:
+        """只读取权重名称，供纯文本 checkpoint 在导入视觉插件、创建 CUDA 资源前退出。"""
+        index_path = os.path.join(model_dir, "model.safetensors.index.json")
+        if os.path.isfile(index_path):
+            try:
+                with open(index_path, encoding="utf-8") as handle:
+                    weight_map = json.load(handle)["weight_map"]
+                if not isinstance(weight_map, dict) or not all(
+                    isinstance(name, str) and isinstance(shard, str) for name, shard in weight_map.items()
+                ):
+                    raise ValueError("weight_map must map tensor names to shard filenames")
+            except (ValueError, KeyError, TypeError) as exc:
+                raise ValueError(f"Invalid Kimi weight index {index_path}: {exc}") from exc
+            weight_names = weight_map
+        else:
+            from safetensors import safe_open
+            weight_names = set()
+            for shard in glob(os.path.join(model_dir, "*.safetensors")):
+                with safe_open(shard, framework="pt", device="cpu") as handle:
+                    weight_names.update(handle.keys())
+        return all(any(name.startswith(prefix) for name in weight_names)
+                   for prefix in ("vision_tower.", "mm_projector."))
 
     def __del__(self):
         """
@@ -249,7 +288,7 @@ class KsanaPlugin(object):
             except Exception as e:  # pylint: disable=broad-except
                 logger.error(f"Plugin preprocess failed: {e}")
                 # 缺 content hash 必须失败到请求入口，不能带着原 image_token_id 入队。
-                if should_reraise_preprocess_error(e):
+                if self._strict_errors or should_reraise_preprocess_error(e):
                     raise
 
     def _preprocess_before_encode(self, submit_time, router_id, **kwargs):
@@ -341,10 +380,14 @@ class KsanaPlugin(object):
         return future.result()
 
     def _preprocess_dispatch(self, ksana_python_input, **kwargs):
-        """Dispatches to the decoupled or coupled preprocessing path."""
+        """Dispatches to the decoupled, inline, or coupled preprocessing path."""
         kwargs["ksana_python_input"] = ksana_python_input
         if self._supports_decoupled:
             return self._preprocess_decoupled(**kwargs)
+        if getattr(self._ksana_plugin[0], "concurrent_preprocess", False) is True:
+            # CPU 预处理在各请求线程并行；Kimi worker 在自己的独立 CUDA stream 中
+            # 串行执行或合批编码，并通过各请求的 future 返回结果。
+            return self._preprocess(time.time(), 0, **kwargs)
         return self._preprocess_coupled(**kwargs)
 
     def preprocess(self,
@@ -356,6 +399,15 @@ class KsanaPlugin(object):
         ``multimodal_data`` to local temporary files, then dispatches to the
         appropriate preprocessing path.
         """
+        if self._strict_errors and self._ksana_plugin is None:
+            media = kwargs.get("multimodal_data") or {}
+            parts = (part for message in kwargs.get("messages") or []
+                     if isinstance(message.get("content"), list) for part in message["content"])
+            if media.get("images") or media.get("videos") or any(
+                isinstance(part, dict) and any(key in part for key in ("image_url", "video_url", "image", "video"))
+                for part in parts
+            ):
+                raise ValueError("Kimi vision plugin is disabled; image/video input is unavailable.")
         # Skip when no plugin loaded, or when request is plain-text.
         if self._ksana_plugin is None or not KsanaPlugin._needs_plugin_preprocess(kwargs):
             return
@@ -388,6 +440,10 @@ class KsanaPlugin(object):
         Invokes the postprocess method of the loaded plugin, if available.
         """
         if self._ksana_plugin is None:
+            return
+        # Callers run on the event loop and the pool also serves preprocess, so a no-op
+        # postprocess would still stall every stream behind queued encoding work.
+        if not getattr(self._ksana_plugin[0], "requires_postprocess", True):
             return
 
         kwargs.update({

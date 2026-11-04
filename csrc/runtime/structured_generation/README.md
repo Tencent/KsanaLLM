@@ -60,7 +60,13 @@ mask 不按 TP 卡数均分；实际服务配置不同需按上述公式换算�
 这里仅计算设备 mask buffer，不含 CPU staging、grammar 编译缓存或模型/KV 显存。
 
 Kunlun 当前采样器仅实现 `top_k=1`，该接入不增加随机 top-k 采样能力。
-Kimi 思考模式与 Parser 配置见 [OpenAI API 维护说明](../../../python/openaiapi/readme_cn.md)。
+对使用 `thinking` 切换思考模式的 Kimi-K2/K2.5 模板，启动时配置
+`--reasoning-parser kimi_k2`：该注册名复用 `deepseek_v3` 的 `<think>`/`</think>`
+解析语义，同时 `get_enable_thinking_from_request()` 对 `kimi_k2` 缺省按 thinking
+开启处理，并透传 `chat_template_kwargs.thinking=false`。这样 Structural Tag 的
+reasoning 前缀与 JSON/Regex/Grammar 的 reasoning wrapper 都和模板状态一致；
+不要直接用 `deepseek_r1` 配 Kimi，它在 `thinking=false` 时仍返回 thinking 开启，
+reasoning wrapper 会一直等不到 `</think>`，从而跳过约束。
 
 ## 2. Strict Function Calling 链路
 

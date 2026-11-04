@@ -1019,6 +1019,12 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 if "mm_processor_kwargs" in engine_prompt:
                     ksana_request["mm_processor_kwargs"] = engine_prompt["mm_processor_kwargs"]
 
+                if "chat_template_options" in engine_prompt:
+                    ksana_request["chat_template_options"] = engine_prompt["chat_template_options"]
+
+                if "additional_params" in engine_prompt:
+                    ksana_request["additional_params"] = engine_prompt["additional_params"]
+
                 # call KsanaLLM generate func, get output
                 status, output, plugin_timing_metrics = await self.llm_server.model.generate(
                     request_dict=ksana_request,
@@ -1225,7 +1231,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                             or get_enable_thinking_from_request(
                                 request, self.config.reasoning_parser)
                         )
-                    except RuntimeError as e:
+                    except RuntimeError:
                         logger.exception("Error in reasoning parser creation.")
                         continue
                     try:

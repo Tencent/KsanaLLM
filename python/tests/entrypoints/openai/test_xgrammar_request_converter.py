@@ -274,6 +274,46 @@ def test_strict_auto_uses_xgrammar_model_structural_tag(
     assert make_tools()[0]["function"]["parameters"] in schemas
 
 
+def test_kimi_k2_reasoning_parser_defaults_to_thinking():
+    """【测试场景】：`--reasoning-parser kimi_k2` 缺省按思考模式构建 Structural Tag。
+
+    【背景与目的】：
+    Kimi-K2/K2.5 模板缺省开启 thinking。`kimi_k2` reasoning parser 复用
+    DeepSeek-V3 语义，`get_enable_thinking_from_request()` 在未显式关闭时返回
+    True，因此 tag 必须带有以 `</think>` 结尾的前缀段，而不是直接约束工具段。
+    """
+    converted = strict_converter(
+        "kimi_k2", reasoning_parser="kimi_k2"
+    ).convert_chat_completion(
+        make_request(tools=make_tools(strict=True), tool_choice="auto")
+    )
+
+    payload = json.loads(converted["sampling_config"]["structural_tag"])
+    assert payload["format"]["type"] == "sequence"
+    assert payload["format"]["elements"][0]["end"] == "</think>"
+
+
+def test_kimi_k2_reasoning_parser_honors_disabled_thinking():
+    """【测试场景】：显式 `thinking=false` 时 `kimi_k2` 不生成思考前缀。
+
+    【背景与目的】：
+    验证 Kimi 的非思考模式仍按缺省 parser 规则解释 `chat_template_kwargs`，
+    只约束工具调用段，且不把 `<think>` / `</think>` 留给模型输出。
+    """
+    converted = strict_converter(
+        "kimi_k2", reasoning_parser="kimi_k2"
+    ).convert_chat_completion(
+        make_request(
+            tools=make_tools(strict=True),
+            tool_choice="auto",
+            chat_template_kwargs={"thinking": False},
+        )
+    )
+
+    payload = json.loads(converted["sampling_config"]["structural_tag"])
+    assert payload["format"]["type"] == "triggered_tags"
+
+
 @pytest.mark.parametrize("tool_parser", ["deepseek_v3", "deepseek_v41"])
 @pytest.mark.parametrize("tool_choice", ["auto", None])
 def test_auto_without_strict_keeps_generation_unconstrained(tool_parser, tool_choice):

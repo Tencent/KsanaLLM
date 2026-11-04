@@ -1,0 +1,15 @@
+# Dependencies for the Kimi K2.5 (KimiK25) vision plugin.
+# The vision tower reuses the official modeling_kimi_k25.py / configuration_kimi_k25.py
+# shipped inside the checkpoint directory (added to sys.path at runtime), so those are
+# not listed here.
+torch
+transformers
+tokenizers
+safetensors
+Pillow
+opencv-python-headless
+numpy
+einops
+# Video decoding additionally requires the checkpoint's mecord VideoReader.
+# Install it from the checkpoint's documented distribution for your environment;
+# decord is not an interchangeable backend. Image-only deployments do not need it.

@@ -146,7 +146,7 @@ DeepSeek V3/V3.1 没有专属 encoder 分支，仍需使用与模型输出协议
 | DeepSeek V3.2 | tool=`deepseek_v32`；reasoning 按实际输出选择 | 专属 `encoding_dsv32` | DSML Tool Parser | `deepseek_v3_2` |
 | DeepSeek V4 | tool=`deepseek_v4`；reasoning=`deepseek_v4` | 专属 `encoding_dsv4` | DSML + Qwen3-style reasoning | `deepseek_v4` |
 | DeepSeek V4.1 Flash | tool=`deepseek_v41`；reasoning=`deepseek_v41` | 专属 `encoding_dsv41` | 带空格的 DSML + Qwen3-style reasoning | `deepseek_v4_1` |
-| Kimi-K2 | tool=`kimi_k2` | HF/model chat template | K2 section token Parser、历史感知 ID | XGrammar 键 `kimi`；当前无已注册 K2 Reasoning Parser |
+| Kimi-K2 | tool=`kimi_k2`；reasoning=`kimi_k2` | HF/model chat template | K2 section token Parser、历史感知 ID | XGrammar 键 `kimi`；`kimi_k2` Reasoning Parser 复用 `deepseek_v3` 语义 |
 | Kimi-K3 | tool=`kimi_k3`；reasoning=`kimi_k3` | K3 direct-token XTML | K3 Reasoning + Tool Parser | 本仓库 local `kimi_k3` builder |
 | GLM 4.7 tool 协议 | tool=`glm47` | HF template | `<tool_call>` + typed key/value | `glm_4_7` |
 | Llama JSON tool 协议 | tool=`llama3_json` 或 `llama4_json` | HF template | `<|python_tag|>` + JSON | XGrammar 键 `llama` |
@@ -182,15 +182,16 @@ CLI help 中的枚举可能滞后；Reviewer 应以 manager decorator 注册为�
 | 注册名 | 实现 | 主要边界 |
 | --- | --- | --- |
 | `deepseek_r1` | `DeepSeekR1ReasoningParser` | `<think>` / `</think>` |
+| `kimi_k2` | `KimiK2ReasoningParser`（继承 `DeepSeekV3ReasoningParser`） | `<think>` / `</think>`，与 `deepseek_v3` 一致 |
 | `deepseek_v3` | `DeepSeekV3ReasoningParser` | `<think>` / `</think>` |
 | `qwen3`, `glm45`, `deepseek_v4`, `deepseek_v41` | `Qwen3ReasoningParser` | `<think>` / `</think>` |
 | `kimi_k3` | `KimiK3ReasoningParser` | `<|open|>think<|sep|>` / `<|close|>think<|sep|>`，可为多 token |
 | `arc_hunyuan_video_v2` | `ArcHunyuanVideoReasoningParser` | `<think>` / `</think>` + answer 标签 |
 | `arc_hunyuan_video_v1.1` | `ArcHunyuanVideoV11ReasoningParser` | 中文纯文本边界 |
 
-当前没有注册名 `kimi_k2` 的 Reasoning Parser。不要仅根据 CLI help 或 `utils.py` 中的兼容分支宣称它可用。
+`kimi_k2` 复用 `deepseek_v3` 的解析语义（行为继承自同一实现），Kimi-K2/K2.5 起服时可直接使用 `--reasoning-parser kimi_k2`。`get_enable_thinking_from_request()` 对 `kimi_k2` 缺省按 thinking 开启处理，仅在 `chat_template_kwargs.thinking=false` 时关闭。
 
-对使用 `thinking` 切换思考模式的 Kimi-K2 模板，现有 `deepseek_v3` reasoning parser
+对使用 `thinking` 切换思考模式的 Kimi-K2 模板，`kimi_k2` reasoning parser
 可以透传 `chat_template_kwargs.thinking=false`；不要配合强制思考状态的 `deepseek_r1`，
 否则 JSON/Regex/Grammar 的 reasoning wrapper 会等待输出中的 `</think>`，从而跳过约束。
 

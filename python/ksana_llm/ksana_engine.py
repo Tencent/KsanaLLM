@@ -504,7 +504,7 @@ class KsanaLLMEngine:
         # Set input tokens to the ksana_python_input
         if input_tokens is not None:
             ksana_python_input.input_tokens = input_tokens
-        logger.debug(f"prepare ksana_python_input.input_tokens: {ksana_python_input.input_tokens}")    
+        logger.debug(f"prepare ksana_python_input.input_tokens: {ksana_python_input.input_tokens}")
         # Set the generation parameters to the ksana_python_input
         # sampling_config
         sampling_config = ksana_python_input.sampling_config
@@ -649,6 +649,8 @@ class KsanaLLMEngine:
             "plugin_timing_metrics": plugin_timing_metrics,
             "enable_mm_prefix_cache": self._enable_mm_prefix_cache,
         }
+        if "chat_template_options" in request_dict:
+            plugin_kwargs["chat_template_options"] = request_dict["chat_template_options"]
 
         # First exec preprocessing of ksana plugin before inference
         self._ksana_plugin.preprocess(ksana_python_input, **plugin_kwargs)
