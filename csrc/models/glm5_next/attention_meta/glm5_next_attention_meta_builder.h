@@ -30,6 +30,17 @@ class Glm5NextPagedAttentionMetaBuilder : public KimiK3PagedAttentionMetaBuilder
   void Build(PagedAttentionMeta& meta, SharedAttentionMeta& shared_meta) override;
 
  private:
+#ifdef ENABLE_KUNLUN
+  void PrepareSparseMlaDecode(Glm5NextPagedAttentionMeta& meta, Glm5NextSharedAttentionMeta& glm5_shared);
+  void PrepareKpoolDecode(Glm5NextPagedAttentionMeta& meta, Glm5NextSharedAttentionMeta& glm5_shared);
+  // One max-batch backing shared by every batch-size bucket. The gathered rows
+  // are per-step scratch written and read on the ordered compute stream, so
+  // buckets never overlap; a single allocation also keeps captured graph
+  // addresses valid and stops the per-bucket O(batch * max_pools) growth.
+  Tensor kpool_gathered_backing_;
+  size_t kpool_gathered_batch_capacity_ = 0;
+  size_t kpool_gathered_pools_capacity_ = 0;
+#endif
   void PrepareKpoolWritePlan(Glm5NextPagedAttentionMeta& meta, Glm5NextSharedAttentionMeta& glm5_shared);
   void PrepareKpoolStateIndices(Glm5NextPagedAttentionMeta& meta, Glm5NextSharedAttentionMeta& glm5_shared);
   void PrepareKpoolSeqLens(Glm5NextPagedAttentionMeta& meta, Glm5NextSharedAttentionMeta& glm5_shared);

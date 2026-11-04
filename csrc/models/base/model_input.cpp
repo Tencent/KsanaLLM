@@ -302,6 +302,7 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   EventCreateWithFlags(&input_ids_event, EVENT_DISABLE_TIMING);
   EventCreateWithFlags(&h2d_atb_event, EVENT_DISABLE_TIMING);
 #ifdef ENABLE_KUNLUN
+  EventCreateWithFlags(&graph_meta_h2d_event, EVENT_DISABLE_TIMING);
   wait_kvcache_offset_event_ = false;
   block_table_unused_id_ = 0;
   compact_mixed_decode_block_table_ = true;
@@ -457,6 +458,9 @@ ModelInput::~ModelInput() {
   EventDestroy(rotary_embedding_event);
   EventDestroy(input_ids_event);
   EventDestroy(h2d_atb_event);
+#ifdef ENABLE_KUNLUN
+  EventDestroy(graph_meta_h2d_event);
+#endif
 }
 
 void ModelInput::CreateVLTensors() {
@@ -745,6 +749,14 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
     PrepareATBDraftKVCache(forward_reqs, multi_token_request_num > 0);
   } else {
     PrepareATBKVCache(forward_reqs, multi_token_request_num > 0);
+  }
+#endif
+#ifdef ENABLE_KUNLUN
+  if (xpu_graph_mode_ && single_token_request_num > 0) {
+    // Paged kpool lengths/state indices and the standard block table are
+    // enqueued on H2D before this point. A compute-stream ATB AddOne alone
+    // does not establish their order before graph replay.
+    EventRecord(graph_meta_h2d_event, context_->device->GetH2DStream());
   }
 #endif
 }

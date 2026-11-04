@@ -405,7 +405,8 @@ class ScheduleConfigParserTest : public ::testing::Test {
   // InjectXpuGraphRuntimeEnv). use_fast_bfp16_fc == nullptr omits the key.
   // kunlun_mixed_forward: -1 omits the key (parser default true), 0/1 writes it explicitly.
   std::string CreateTempYamlConfigWithKunlunPerf(bool enable_cuda_graph, const char *use_fast_bfp16_fc = nullptr,
-                                                 bool enable_prefix_caching = false, int kunlun_mixed_forward = -1) {
+                                                 bool enable_prefix_caching = false, int kunlun_mixed_forward = -1,
+                                                 size_t split_fuse_token_num = 0) {
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
     std::filesystem::path temp_file_path = temp_dir / filename;
@@ -440,6 +441,9 @@ class ScheduleConfigParserTest : public ::testing::Test {
     file << "    max_step_tokens: 4096\n";
     file << "    max_batch_size: 32\n";
     file << "    enable_auto_prefix_cache: " << (enable_prefix_caching ? "true" : "false") << "\n";
+    if (split_fuse_token_num > 0) {
+      file << "    split_fuse_token_num: " << split_fuse_token_num << "\n";
+    }
     file << "  block_manager:\n";
     file << "    block_token_num: 16\n";
     file << "    reserved_device_memory_ratio: 0.01\n";
@@ -3633,6 +3637,34 @@ TEST_F(ScheduleConfigParserTest, EnableCudaGraphDisabledWhenPrefixCachingOn) {
   EXPECT_TRUE(runtime_config.cuda_graph_bs.empty());
   EXPECT_EQ(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), nullptr)
       << "XMLIR env must not be injected after graph is disabled by the prefix-cache mutex";
+}
+
+TEST_F(ScheduleConfigParserTest, EnableCudaGraphDisabledWhenSplitFuseOn) {
+  EnvGuard g_graph("XMLIR_FORCE_USE_XPU_GRAPH");
+  unsetenv("XMLIR_FORCE_USE_XPU_GRAPH");
+
+  std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(
+      /*enable_cuda_graph=*/true, /*use_fast_bfp16_fc=*/nullptr, /*enable_prefix_caching=*/false,
+      /*kunlun_mixed_forward=*/false, /*split_fuse_token_num=*/256);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_FALSE(runtime_config.enable_cuda_graph) << "split-fuse rewrites the decode table; graph must stay off";
+  EXPECT_TRUE(runtime_config.enable_prefix_caching) << "split-fuse is folded into the runtime prefix-cache flag";
+  BatchSchedulerConfig batch_config;
+  parser_->GetBatchSchedulerConfig(batch_config);
+  EXPECT_EQ(batch_config.split_fuse_token_num, 256) << "the value itself must survive parsing, not just its effect";
+  EXPECT_TRUE(runtime_config.cuda_graph_bs.empty());
+  EXPECT_EQ(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), nullptr)
+      << "a split-fuse config must not leave the graph env vars behind";
 }
 
 TEST_F(ScheduleConfigParserTest, EnableCudaGraphFalseSkipsXmlirInject) {

@@ -327,7 +327,8 @@ struct KpoolGeom {
 
 // What the seq-lens walk derived for this step, before any device work.
 struct KpoolPlanShape {
-  int n_pools{0};
+  int n_pools{0};       // pools this step assembles
+  int gather_pools{0};  // pools ranking reads: prefix + assembled
   int n_tail_rows{0};
   int prefill_bs{0};
   int max_pool{0};
@@ -366,7 +367,8 @@ struct KpoolScratchLayout {
 Status LayoutKpoolScratch(const KpoolGeom& g, const KpoolChecked& ck, const KpoolPlanShape& shape, void* stream,
                           KpoolScratchLayout* out) {
   const size_t tail_bytes = static_cast<size_t>(ck.slot_capacity) * ck.tail_elems * sizeof(bfloat16);
-  const size_t assemble_i64 = static_cast<size_t>(std::max(shape.n_pools, 0)) * 3 * sizeof(int64_t);
+  const int plan_rows = std::max(shape.n_pools, shape.gather_pools);
+  const size_t assemble_i64 = static_cast<size_t>(std::max(plan_rows, 0)) * 3 * sizeof(int64_t);
   const size_t tail_i64 = static_cast<size_t>(std::max(shape.n_tail_rows, 0)) * 2 * sizeof(int64_t);
   const size_t logit_bytes =
       g.context_use_dsa ? static_cast<size_t>(g.q_tokens) * shape.score_stride * sizeof(float) : 0;
@@ -374,7 +376,9 @@ Status LayoutKpoolScratch(const KpoolGeom& g, const KpoolChecked& ck, const Kpoo
   const size_t logit_tmp_bytes =
       shape.score_pools ? static_cast<size_t>(g.q_tokens) * std::max(shape.max_pool, 1) * sizeof(float) : 0;
   const size_t weight_bytes = shape.score_pools ? static_cast<size_t>(g.q_tokens) * g.heads * sizeof(float) : 0;
-  const size_t gathered_bytes = shape.score_pools ? static_cast<size_t>(shape.n_pools) * g.dim * sizeof(bfloat16) : 0;
+  const size_t gathered_bytes =
+      shape.score_pools ? static_cast<size_t>(std::max(shape.n_pools, shape.gather_pools)) * g.dim * sizeof(bfloat16)
+                        : 0;
   const size_t rotated_bytes =
       shape.score_pools ? static_cast<size_t>(g.q_tokens) * g.heads * g.dim * sizeof(bfloat16) : 0;
   const size_t page_bytes =
@@ -397,8 +401,8 @@ Status LayoutKpoolScratch(const KpoolGeom& g, const KpoolChecked& ck, const Kpoo
   out->pack_k = reinterpret_cast<bfloat16*>(Take(cursor, tail_bytes));
   out->pack_score = reinterpret_cast<bfloat16*>(Take(cursor, tail_bytes));
   out->req64 = reinterpret_cast<int64_t*>(Take(cursor, assemble_i64));
-  out->src64 = out->req64 + shape.n_pools;
-  out->loc64 = out->src64 + shape.n_pools;
+  out->src64 = out->req64 + plan_rows;
+  out->loc64 = out->src64 + plan_rows;
   out->tail_req64 = reinterpret_cast<int64_t*>(Take(cursor, tail_i64));
   out->tail_src64 = out->tail_req64 + shape.n_tail_rows;
   out->logits = reinterpret_cast<float*>(Take(cursor, logit_bytes));
@@ -500,15 +504,7 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
   STATUS_CHECK_RETURN(CheckKpoolParams(p, output, q_tokens, dim, pool_size, index_topk, layer_index, context_use_dsa,
                                        block_size, block_bytes, &ck));
   const int out_cols = ck.out_cols;
-  const int tail_size = ck.tail_size;
-  const int stride_req = ck.stride_req;
-  const int tail_elems = ck.tail_elems;
-  const int slot_capacity = ck.slot_capacity;
-  const int rows_per_block = ck.rows_per_block;
-  const int64_t num_blocks = ck.num_blocks;
   const int64_t buf_rows = ck.buf_rows;
-  auto* tail_k_dev = ck.tail_k;
-  auto* tail_score_dev = ck.tail_score;
   auto* cache_dev = ck.cache;
 
   const auto& assemble = *p.kpool_assemble_plan;
@@ -542,16 +538,18 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
       }
       const int prefix_pools = (seq_lens[begin] - 1) / pool_size;
       const int last_pools = seq_lens[end - 1] / pool_size;
-      if (prefix_pools > 0 || last_pools < prefix_pools) {
-        return Status(RET_INVALID_ARGUMENT, "Kunlun kpool prefix history is not in this step");
+      if (last_pools < prefix_pools) {
+        return Status(RET_INVALID_ARGUMENT, "Kunlun kpool pool count goes backwards inside one request");
       }
       pool_counts[seq] = last_pools;
       pools_needed += last_pools;
       max_pool = std::max(max_pool, last_pools);
       max_seq = std::max(max_seq, seq_lens[end - 1]);
     }
-    if (pools_needed != n_pools) {
-      return Status(RET_INVALID_ARGUMENT, "Kunlun kpool prefix history is not in this step");
+    // The gather plan covers the whole visible range, prefix pools included, so the
+    // assembled pools this step are only a suffix of it.
+    if (p.kpool_gather_loc == nullptr || pools_needed != p.kpool_gather_pool_num) {
+      return Status(RET_INVALID_ARGUMENT, "Kunlun kpool gather plan does not cover the visible pools");
     }
   }
 
@@ -572,6 +570,9 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
   const KpoolGeom geom{q_tokens, heads, dim, pool_size, index_topk, block_size, block_bytes, context_use_dsa};
   KpoolPlanShape shape;
   shape.n_pools = n_pools;
+  // Ranking reads every visible pool, so the loc/gathered buffers must hold the
+  // whole prefix too; the assemble kernel still consumes only this step's pools.
+  shape.gather_pools = p.kpool_gather_pool_num;
   shape.n_tail_rows = n_tail_rows;
   shape.prefill_bs = prefill_bs;
   shape.max_pool = max_pool;
@@ -584,13 +585,7 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
   shape.score_pools = score_pools;
   KpoolScratchLayout scr;
   STATUS_CHECK_RETURN(LayoutKpoolScratch(geom, ck, shape, stream, &scr));
-  auto* pack_k = scr.pack_k;
-  auto* pack_score = scr.pack_score;
-  auto* req64 = scr.req64;
-  auto* src64 = scr.src64;
   auto* loc64 = scr.loc64;
-  auto* tail_req64 = scr.tail_req64;
-  auto* tail_src64 = scr.tail_src64;
   auto* logits = scr.logits;
   auto* logit_tmp = scr.logit_tmp;
   auto* scaled_weights = scr.scaled_weights;
@@ -626,12 +621,19 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
                           static_cast<int64_t>(q_tokens) * heads),
       "kpool weight scale"));
   STATUS_CHECK_RETURN(CheckKernel(
-      XpuEmbeddingLookup<bfloat16>(xpu_ctx, loc64, cache_dev, gathered, n_pools, dim, buf_rows), "kpool gather"));
+      XpuCast<int32_t, int64_t>(xpu_ctx, p.kpool_gather_loc->GetPtr<int32_t>(), loc64, p.kpool_gather_pool_num),
+      "kpool gather loc cast"));
+  STATUS_CHECK_RETURN(CheckKernel(
+      XpuEmbeddingLookup<bfloat16>(xpu_ctx, loc64, cache_dev, gathered, p.kpool_gather_pool_num, dim, buf_rows),
+      "kpool gather"));
   // Padding must lose to every real pool. A zero fill is a valid score.
   STATUS_CHECK_RETURN(CheckKernel(
       xdnn::constant<float>(xdnn_ctx, logits, static_cast<int64_t>(logit_bytes / sizeof(float)),
                             -std::numeric_limits<float>::infinity()),
       "kpool logit clear"));
+  // Score every visible pool of each request. gather_pool_num covers prefix plus
+  // this step's pools in request order, and pool_counts is the same cumulative
+  // count, so gathered_pool walks the two in lockstep.
   int gathered_pool = 0;
   for (int seq = 0; seq < prefill_bs; ++seq) {
     const int begin = starts[seq];
@@ -657,7 +659,6 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
         "kpool logit pack"));
     gathered_pool += count;
   }
-
   // The pool count and tail remainder are derived once per step in the attention
   // meta builder, so every layer reads the same device arrays.
   if (p.kpool_visible_lengths == nullptr || p.kpool_tail_lengths == nullptr) {

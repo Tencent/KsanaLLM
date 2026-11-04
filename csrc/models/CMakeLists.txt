@@ -103,6 +103,14 @@ if(WITH_STANDALONE_TEST)
       SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/glm5_next_weight_loader_test.cpp ${MODEL_TEST_MAIN}
       DEPS ${MODELS_TEST_DEPS}
       LIBS ${EAGLE3_DRAFT_TEST_LIBS})
+    # CUDA registers this suite in its architecture-specific block below.
+    # Kunlun also needs the real builder/fixture tests for device kpool metas.
+    if(WITH_KUNLUN)
+      cpp_test(glm5_next_attention_meta_builder_test
+        SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/attention_meta/glm5_next_attention_meta_builder_test.cpp ${MODEL_TEST_MAIN}
+        DEPS ${MODELS_TEST_DEPS}
+        LIBS ${EAGLE3_DRAFT_TEST_LIBS})
+    endif()
   endif()
   if(WITH_CUDA)
     cpp_test(fake_weight_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/fake_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

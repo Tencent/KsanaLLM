@@ -116,11 +116,17 @@ int XpuDsaPrefill(baidu::xpu::api::Context* ctx, const T* q, const T* kv, const 
   if (side != nullptr) {
     void* l3 = DsaPrefillL3();
     if (l3 == nullptr) {
+      // Falling back silently here would leave the caller's plan diagnostics
+      // reporting a gather that runs without its L3 arena.
+      KLLM_LOG_WARNING << "DSA prefill L3 arena unavailable; falling back to single-stream gather";
       side = nullptr;
     } else {
       arena.Install(ctx, l3, kDsaPrefillL3Bytes);
     }
   }
+  // Process-wide switch, so it is only safe because this rank runs one executor
+  // thread; the vendor reads it with getenv() on every launch (no first-read
+  // cache), which is what makes the per-call value effective.
   setenv("XPU_DSA_USE_GATHER_MULTISTREAM", side != nullptr ? "1" : "0", 1);
   // Installed XFA case: <bfloat16, bfloat16, float, float, int>, rope may be 0.
   // The 5-type entry forwards to the 7-type xsglang launches, with total_kv=-1
@@ -152,13 +158,66 @@ int XpuDsaPrefill(baidu::xpu::api::Context* ctx, const T* q, const T* kv, const 
   return ret;
 }
 
+template <typename T>
+int XpuDsaPagedMqaLogits(baidu::xpu::api::Context* ctx, const T* q, const float* weight, const T* k_cache,
+                         float* logits, int64_t batch_num, int64_t max_context_len, int64_t head_num,
+                         int64_t head_dim, int64_t block_size, int64_t max_block_num_per_seq,
+                         int64_t k_block_stride, bool clean_logits, const int* ctx_lens_host,
+                         int* ctx_lens_device, const int* block_table, const int* qlod_host,
+                         int* qlod_device, int64_t total_q) {
+  KLLM_CHECK_WITH_INFO(ctx != nullptr && q != nullptr && weight != nullptr && k_cache != nullptr && logits != nullptr,
+                       "XpuDsaPagedMqaLogits requires non-null tensors");
+  KLLM_CHECK_WITH_INFO(ctx_lens_host != nullptr && ctx_lens_device != nullptr && block_table != nullptr,
+                       "XpuDsaPagedMqaLogits requires context lengths and a block table");
+  KLLM_CHECK_WITH_INFO(batch_num > 0 && max_context_len > 0 && head_num > 0 && head_dim > 0 && block_size > 0 &&
+                           max_block_num_per_seq > 0 && k_block_stride > 0,
+                       "XpuDsaPagedMqaLogits requires positive sizes");
+  // An empty qlod means one query per request, which is the decode case.
+  const int64_t qlod_len = (qlod_host != nullptr && qlod_device != nullptr) ? batch_num + 1 : 0;
+  xdnn::VectorParam<int> ctx_lens{const_cast<int*>(ctx_lens_host), batch_num, ctx_lens_device};
+  xdnn::VectorParam<int> qlod{const_cast<int*>(qlod_host), qlod_len, qlod_device};
+  (void)total_q;
+  return xfa::dsa_paged_mqa_logits_strided<xdnn_t<T>, float, float, float, int>(
+      ctx, xcast(q), weight, xcast(k_cache), /*k_cache_scale=*/nullptr, logits, batch_num, /*max_seq_q=*/1,
+      max_context_len, head_num, head_dim, /*kv_head_num=*/1, ctx_lens, block_table, block_size,
+      max_block_num_per_seq, k_block_stride, clean_logits, qlod);
+}
+
 // The installed XFA entries used by this path support bf16 activations.
 template int XpuDsaMqaLogits<bfloat16>(baidu::xpu::api::Context*, const bfloat16*, const float*, const bfloat16*,
                                        float*, int64_t, int64_t, int64_t, int64_t, int64_t, const int*, const int*,
                                        const int*, const int*, bool);
+template int XpuDsaPagedMqaLogits<bfloat16>(baidu::xpu::api::Context*, const bfloat16*, const float*, const bfloat16*,
+                                            float*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                            bool, const int*, int*, const int*, const int*, int*, int64_t);
 template int XpuDsaPrefill<bfloat16>(baidu::xpu::api::Context*, const bfloat16*, const bfloat16*, const int*, bfloat16*,
                                      float*, float*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, const int*,
                                      const int*, const int*, const int*, float, bool, int64_t, void*);
+
+template <typename T>
+int XpuKpoolDecodeUpdateWrite(baidu::xpu::api::Context* ctx, T* cache,
+                               T* tail_k, T* tail_score, const T* key,
+                               const T* score, const float* ape, const int32_t* table,
+                               const int64_t* req, const int64_t* pos, const int32_t* seq_lens,
+                               const int64_t* active, int64_t batch, int64_t max_req, int64_t tail_size,
+                               int64_t table_cols, int64_t rows_per_block, int64_t pools_per_block,
+                               int64_t cache_rows) {
+  KLLM_CHECK_WITH_INFO(ctx && cache && tail_k && tail_score && key && score && ape && table && req && pos &&
+                           seq_lens && active && batch > 0 && max_req > 0 && tail_size >= 4 && table_cols > 0 &&
+                           rows_per_block >= pools_per_block && pools_per_block > 0 && cache_rows > 0,
+                       "Kunlun kpool F1 decode inputs or fixed dimensions are invalid");
+  return infer_ops::kpool_decode_update_write<xdnn_t<T>, xdnn_t<T>>(
+      ctx, reinterpret_cast<xdnn_t<T>*>(cache), reinterpret_cast<xdnn_t<T>*>(tail_k),
+      reinterpret_cast<xdnn_t<T>*>(tail_score), reinterpret_cast<const xdnn_t<T>*>(key),
+      reinterpret_cast<const xdnn_t<T>*>(score), ape, table, req, pos, seq_lens, active,
+      batch, max_req, tail_size, table_cols, table_cols, rows_per_block, pools_per_block, cache_rows,
+      /*buf_bytes_per_page=*/0, /*pool_size=*/4, /*head_dim=*/128);
+}
+
+template int XpuKpoolDecodeUpdateWrite<bfloat16>(baidu::xpu::api::Context*, bfloat16*, bfloat16*, bfloat16*,
+                                                  const bfloat16*, const bfloat16*, const float*, const int32_t*,
+                                                  const int64_t*, const int64_t*, const int32_t*, const int64_t*,
+                                                  int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 
 template <typename T>
 int XpuKpoolAssembleCompressWrite(baidu::xpu::api::Context* ctx, T* buf, const T* chunk_k, const T* chunk_score,

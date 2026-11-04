@@ -40,6 +40,9 @@ AttentionMetaCreator::MetaArrays Glm5NextAttentionMetaCreator::BuildAttentionMet
   glm5_shared.kpool.kpool_kvlod_tensor.shape = {0};
   glm5_shared.kpool.kpool_state_indices_tensor.shape = {0};
   glm5_shared.kpool.assemble_plan_rows = 0;
+#ifdef ENABLE_KUNLUN
+  glm5_shared.kpool.gather_plan_rows = 0;
+#endif
   glm5_shared.kpool.tail_plan_rows = 0;
   glm5_shared.kpool.write_plan_rows = 0;
 

@@ -47,6 +47,35 @@ int XpuDsaPrefill(baidu::xpu::api::Context* ctx, const T* q, const T* kv, const 
                   const int* klod_host, const int* klod_device, float softmax_scale, bool is_causal, int64_t topk,
                   void* side_stream = nullptr);
 
+// Paged MQA logits for the decode indexer: one call for the whole batch.
+// q is [total_q, head_num, head_dim], weight is fp32 [total_q, head_num],
+// k_cache holds rows of head_dim at `block_size` rows per physical block, and
+// consecutive physical blocks are `k_block_stride` elements apart (so a layer
+// slice inside a bigger pool works without being copied out). context_lens is
+// the per-request row count (host + device) and block_table is int32
+// [batch, max_block_num_per_seq] of physical block ids. logits is fp32
+// [batch, max_context_len]; columns at or beyond a request's context length are
+// left at whatever clean_logits decides (-inf when true). qlod may be empty when
+// every request has exactly one query.
+template <typename T>
+int XpuDsaPagedMqaLogits(baidu::xpu::api::Context* ctx, const T* q, const float* weight, const T* k_cache,
+                         float* logits, int64_t batch_num, int64_t max_context_len, int64_t head_num,
+                         int64_t head_dim, int64_t block_size, int64_t max_block_num_per_seq,
+                         int64_t k_block_stride, bool clean_logits, const int* ctx_lens_host,
+                         int* ctx_lens_device, const int* block_table, const int* qlod_host,
+                         int* qlod_device, int64_t total_q);
+
+// xsglang F1, pure-decode update. Dynamic decisions and positions are read
+// from device inputs; block table rows are indexed by request-state slot.
+template <typename T>
+int XpuKpoolDecodeUpdateWrite(baidu::xpu::api::Context* ctx, T* cache,
+                               T* tail_k, T* tail_score, const T* key,
+                               const T* score, const float* ape, const int32_t* table,
+                               const int64_t* req, const int64_t* pos, const int32_t* seq_lens,
+                               const int64_t* active, int64_t batch, int64_t max_req, int64_t tail_size,
+                               int64_t table_cols, int64_t rows_per_block, int64_t pools_per_block,
+                               int64_t cache_rows);
+
 // xsglang F3. buf/chunk/tail are bf16. req and chunk_src and loc are int64;
 // n_from_tail and tail_logical_base are int32. write_mask is null. The float
 // layouts ignore the quantized page arguments, so those are passed as 0.

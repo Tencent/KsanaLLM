@@ -4,6 +4,7 @@
 
 #include "layers/kda_attention_layer.h"
 
+
 #include <cuda_runtime.h>
 #include <xpu/runtime.h>
 #include <xpu/xdnn.h>
@@ -20,6 +21,7 @@
 #include "kernels/kunlun/kda_kernel_wrapper.h"
 #include "kernels/kunlun/moe_kernel_wrapper.h"
 #include "utils/logger.h"
+#include "utils/utils.h"
 
 namespace xpukernel = xpytorch::xpu::api;
 
@@ -90,6 +92,50 @@ Status CheckXpu(int ret, const char* what) {
   return Status();
 }
 
+// Packed [T, 3C] -> contiguous q/k/v [T, C] for the recurrent kernel. One token
+// keeps each band contiguous, so the splits disappear.
+Status SplitConvQkv(xpukernel::Context* xpu_ctx, bfloat16* qkv, int64_t num_tokens, int64_t qkv_dim,
+                    int64_t channels, bfloat16*& q, bfloat16*& k, bfloat16*& v) {
+  if (num_tokens == 1) {
+    q = qkv;
+    k = qkv + channels;
+    v = qkv + 2 * channels;
+    return Status();
+  }
+  STATUS_CHECK_RETURN(
+      CheckXpu(XpuCopy2d<bfloat16>(xpu_ctx, qkv, q, num_tokens, qkv_dim, channels, channels), "conv split q"));
+  STATUS_CHECK_RETURN(CheckXpu(
+      XpuCopy2d<bfloat16>(xpu_ctx, qkv + channels, k, num_tokens, qkv_dim, channels, channels), "conv split k"));
+  STATUS_CHECK_RETURN(CheckXpu(
+      XpuCopy2d<bfloat16>(xpu_ctx, qkv + 2 * channels, v, num_tokens, qkv_dim, channels, channels), "conv split v"));
+  return Status();
+}
+
+// Decode entry point matching xsglang's causal_conv1d_update call: one token per
+// sequence, weights already in [width, dim] so the kernel skips its transpose.
+Status VendorCausalConv1dUpdate(xdnn::Context* ctx, XPUStream stream, xpukernel::Context* xpu_ctx, bfloat16* qkv,
+                               bfloat16* weight_wd_bf16, bfloat16* conv_state, int64_t num_cache_lines,
+                               int64_t state_seq_stride, int32_t* slots_dev, int64_t num_sequences,
+                               int64_t num_tokens, int64_t qkv_dim, bfloat16*& q, bfloat16*& k, bfloat16*& v) {
+  static bool logged = false;
+  if (!logged) {
+    KLLM_LOG_INFO << "KDA conv is running on xpudnn::causal_conv1d_update (experimental)";
+    logged = true;
+  }
+  const int64_t channels = qkv_dim / 3;
+  baidu::xpu::api::VectorParam<int> cache_indices{nullptr, num_sequences, const_cast<int*>(slots_dev)};
+  const int rc = baidu::xpu::xpudnn::causal_conv1d_update<::bfloat16, ::bfloat16, ::bfloat16, tfloat32>(
+      ctx, reinterpret_cast<::bfloat16*>(qkv), reinterpret_cast<::bfloat16*>(weight_wd_bf16),
+      reinterpret_cast<::bfloat16*>(qkv), reinterpret_cast<::bfloat16*>(conv_state), /*intermediate*/ nullptr,
+      qkv_dim, kConvWidth, /*seqlen=*/1, static_cast<int>(num_cache_lines), kConvStateLen,
+      static_cast<int>(num_tokens), /*bias=*/nullptr, nullptr, nullptr, nullptr, cache_indices,
+      /*num_accepted*/ {}, /*cache_seqlens*/ {}, baidu::xpu::api::Activation_t::SWISH, /*pad_slot_id=*/-1,
+      state_seq_stride, /*is_ncw=*/false, /*intermediate_state_indices*/ {}, /*trans_weight=*/true,
+      /*conv_window_dedup=*/false);
+  STATUS_CHECK_RETURN(CheckXpu(rc, "causal_conv1d_update"));
+  return SplitConvQkv(xpu_ctx, qkv, num_tokens, qkv_dim, channels, q, k, v);
+}
+
 // Same launch as xsglang sgl-kernel causal_conv1d_fwd: one xpudnn kernel for the
 // whole packed qkv batch. Sequence / token / channel parallel stays inside the
 // vendor grid; the host no longer loops over sequences or taps.
@@ -98,7 +144,7 @@ Status VendorCausalConv1d(xdnn::Context* ctx, XPUStream stream, xpukernel::Conte
                           int64_t num_cache_lines, int64_t state_seq_stride, const int32_t* cu_host,
                           size_t cu_host_n, int32_t* cu_dev, int32_t* slots_dev, int32_t* initial_dev,
                           int64_t num_sequences,
-                          int64_t num_tokens, int64_t qkv_dim, bfloat16* q, bfloat16* k, bfloat16* v) {
+                          int64_t num_tokens, int64_t qkv_dim, bfloat16*& q, bfloat16*& k, bfloat16*& v) {
   static bool logged = false;
   if (!logged) {
     KLLM_LOG_INFO << "KDA conv is running on xpudnn::causal_conv1d_fn";
@@ -122,17 +168,48 @@ Status VendorCausalConv1d(xdnn::Context* ctx, XPUStream stream, xpukernel::Conte
       cache_indices, has_initial_state, act, /*pad_slot_id=*/-1, state_seq_stride, /*is_ncw=*/false);
   STATUS_CHECK_RETURN(CheckXpu(rc, "causal_conv1d_fn"));
 
-  // Packed [T, 3C] -> contiguous q/k/v [T, C] for xfa::kimi_delta_attention.
-  STATUS_CHECK_RETURN(
-      CheckXpu(XpuCopy2d<bfloat16>(xpu_ctx, qkv, q, num_tokens, qkv_dim, channels, channels), "conv split q"));
-  STATUS_CHECK_RETURN(CheckXpu(
-      XpuCopy2d<bfloat16>(xpu_ctx, qkv + channels, k, num_tokens, qkv_dim, channels, channels), "conv split k"));
-  STATUS_CHECK_RETURN(CheckXpu(
-      XpuCopy2d<bfloat16>(xpu_ctx, qkv + 2 * channels, v, num_tokens, qkv_dim, channels, channels), "conv split v"));
+  return SplitConvQkv(xpu_ctx, qkv, num_tokens, qkv_dim, channels, q, k, v);
+}
+
+// Repack the already-cast BF16 cache, not the FP32 checkpoint bytes. The copy
+// is 48 KiB at the model's geometry and is only rebuilt on a weight change.
+Status PrepareTransposedConvWeight(const bfloat16* cast_weight, void* stream, void*& wd_bf16,
+                                   int64_t qkv_dim) {
+  const size_t elems = static_cast<size_t>(qkv_dim) * kConvWidth;
+  if (wd_bf16 == nullptr && (xpu_malloc(&wd_bf16, elems * sizeof(bfloat16)) != 0 || wd_bf16 == nullptr)) {
+    return Status(RET_RUNTIME_FAILED, "Kunlun KDA transposed conv weight allocation failed");
+  }
+  if (xpu_wait(static_cast<XPUStream>(stream)) != 0) {
+    return Status(RET_RUNTIME_FAILED, "Kunlun KDA transposed conv weight wait failed");
+  }
+  std::vector<bfloat16> src(elems), dst(elems);
+  if (xpu_memcpy(src.data(), cast_weight, elems * sizeof(bfloat16), XPU_DEVICE_TO_HOST) != 0) {
+    return Status(RET_RUNTIME_FAILED, "Kunlun KDA transposed conv weight read failed");
+  }
+  for (size_t c = 0; c < static_cast<size_t>(qkv_dim); ++c) {
+    for (size_t t = 0; t < kConvWidth; ++t) {
+      dst[t * static_cast<size_t>(qkv_dim) + c] = src[c * kConvWidth + t];
+    }
+  }
+  if (xpu_memcpy(wd_bf16, dst.data(), elems * sizeof(bfloat16), XPU_HOST_TO_DEVICE) != 0) {
+    return Status(RET_RUNTIME_FAILED, "Kunlun KDA transposed conv weight upload failed");
+  }
   return Status();
 }
 
 }  // namespace
+
+KdaAttentionLayer::~KdaAttentionLayer() {
+  if (conv_weight_bf16_ == nullptr && conv_weight_wd_bf16_ == nullptr) return;
+  // Both caches are consumed on the compute stream. Drain it before releasing
+  // the layer-owned allocations; never throw from teardown.
+  if (xpu_wait(static_cast<XPUStream>(GetComputeStream({}))) != 0) {
+    KLLM_LOG_ERROR << "Kunlun KDA conv cache teardown wait failed";
+    return;
+  }
+  if (conv_weight_bf16_ != nullptr) xpu_free(conv_weight_bf16_);
+  if (conv_weight_wd_bf16_ != nullptr) xpu_free(conv_weight_wd_bf16_);
+}
 
 Status KdaAttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                std::shared_ptr<Context> context, int rank) {
@@ -144,6 +221,16 @@ Status KdaAttentionLayer::Init(const std::vector<std::any>& parameters, const Ru
   norm_eps_ = params.norm_eps;
   max_step_token_num_ = runtime_config.max_step_token_num;
   max_batch_size_ = static_cast<size_t>(runtime_config.max_batch_size);
+  const size_t capacity = std::max<size_t>(max_batch_size_, 1);
+  decode_cu_host_.resize(capacity + 1);
+  for (size_t i = 0; i <= capacity; ++i) decode_cu_host_[i] = static_cast<int32_t>(i);
+  std::vector<int32_t> constants(capacity + 1, 1);
+  std::copy(decode_cu_host_.begin(), decode_cu_host_.end(), constants.begin());
+  // Decode has exactly one query per request and continues the previous state.
+  // These constants must not alias scratch: prefill overwrites its LoD/mask.
+  decode_constants_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {constants.size()});
+  Memcpy(decode_constants_.GetPtr<void>(), constants.data(), constants.size() * sizeof(int32_t),
+         MEMCPY_HOST_TO_DEVICE);
   return Status();
 }
 
@@ -183,8 +270,10 @@ struct KdaLayerView {
   size_t max_batch_size{0};
   void** conv_weight_bf16{nullptr};
   const void** conv_weight_src{nullptr};
+  void** conv_weight_wd_bf16{nullptr};
+  const void** conv_weight_wd_src{nullptr};
   std::vector<int32_t>* decode_cu_host{nullptr};
-  std::vector<int32_t>* decode_initial_i32{nullptr};
+  int32_t* decode_constants{nullptr};
   // Prefill widens the caller's uint8 mask to int32 every step. Keeping the
   // widened copy here (instead of a stack vector) lets the copy run on the
   // compute stream: the layer's own kernels are ordered behind it, and every
@@ -219,18 +308,9 @@ Status StageKdaHostMeta(const KdaAttentionInputs& inputs, const KdaHostMeta& hos
   std::vector<int32_t> initial_i32;
   if (decode) {
     num_sequences = st->num_tokens;
-    if (view.decode_cu_host->size() != num_sequences + 1) {
-      view.decode_cu_host->resize(num_sequences + 1);
-      for (size_t i = 0; i < view.decode_cu_host->size(); ++i) {
-        (*view.decode_cu_host)[i] = static_cast<int32_t>(i);
-      }
-    }
-    if (view.decode_initial_i32->size() != num_sequences) {
-      view.decode_initial_i32->assign(num_sequences, 1);
-    }
+    // Init owns the host mirror and device constants for all captured buckets.
     cu_host = view.decode_cu_host->data();
-    cu_host_len = view.decode_cu_host->size();
-    initial_host.assign(num_sequences, 1);
+    cu_host_len = num_sequences + 1;
     decode_staging = true;
   } else if (host_meta.cu_host != nullptr && host_meta.cu_host_n >= 2 && host_meta.cu_host[0] == 0) {
     num_sequences = host_meta.cu_host_n - 1;
@@ -255,21 +335,21 @@ Status StageKdaHostMeta(const KdaAttentionInputs& inputs, const KdaHostMeta& hos
   if (num_sequences > std::max(view.max_batch_size, static_cast<size_t>(1))) {
     return Status(RET_INVALID_ARGUMENT, "Kunlun KDA batch exceeds workspace");
   }
-  if (xpu_memcpy_async(ws.cu_seqlens, cu_host, cu_host_len * sizeof(int32_t), XPU_HOST_TO_DEVICE,
+  if (decode_staging) {
+    // Decode always has one query per request and a nonempty previous state.
+    // Keep these immutable inputs out of the workspace that prefill rewrites.
+    // Only cu_seqlens is needed: the decode conv entry point takes no
+    // initial-state mask and the fused recurrence reads none either.
+    ws.cu_seqlens = view.decode_constants;
+  } else if (xpu_memcpy_async(ws.cu_seqlens, cu_host, cu_host_len * sizeof(int32_t), XPU_HOST_TO_DEVICE,
                        static_cast<XPUStream>(stream)) != 0) {
     return Status(RET_RUNTIME_FAILED, "Kunlun KDA failed to write cu_seqlens");
   }
 
-  // The device has_initial mask: decode uploads from the immutable member buffer,
-  // prefill uploads synchronously because its widened array is per step.
-  if (decode_staging) {
-    if (xpu_memcpy_async(ws.has_initial, view.decode_initial_i32->data(), num_sequences * sizeof(int32_t),
-                         XPU_HOST_TO_DEVICE, static_cast<XPUStream>(stream)) != 0) {
-      return Status(RET_RUNTIME_FAILED, "Kunlun KDA failed to upload conv initial-state mask");
-    }
-  } else if (xpu_memcpy_async(ws.has_initial, view.prefill_initial_i32->data(),
-                              num_sequences * sizeof(int32_t), XPU_HOST_TO_DEVICE,
-                              static_cast<XPUStream>(stream)) != 0) {
+  // Only prefill uploads a changing per-request initial-state mask.
+  if (!decode_staging && xpu_memcpy_async(ws.has_initial, view.prefill_initial_i32->data(),
+                                         num_sequences * sizeof(int32_t), XPU_HOST_TO_DEVICE,
+                                         static_cast<XPUStream>(stream)) != 0) {
     return Status(RET_RUNTIME_FAILED, "Kunlun KDA failed to upload conv initial-state mask");
   }
   if (host_meta.slots_host == nullptr || host_meta.slots_host_n != num_sequences) {
@@ -305,11 +385,12 @@ Status StageKdaHostMeta(const KdaAttentionInputs& inputs, const KdaHostMeta& hos
 
 // Conv weight cast plus the causal conv itself. The cast is cached per weight
 // (S-1) instead of running once per forward.
-Status RunKdaCausalConv(const KdaAttentionInputs& inputs, KdaLayerView& view, const KdaStep& st, KdaWorkspace& ws,
-                        void* stream, xpukernel::Context* xpu_ctx, xdnn::Context* xdnn_ctx) {
+Status RunKdaCausalConv(const KdaAttentionInputs& inputs, bool decode, KdaLayerView& view, const KdaStep& st,
+                        KdaWorkspace& ws, void* stream, xpukernel::Context* xpu_ctx, xdnn::Context* xdnn_ctx) {
   const size_t qkv_dim = st.qkv_dim;
   void*& conv_weight_bf16_ = *view.conv_weight_bf16;
   const void*& conv_weight_src_ = *view.conv_weight_src;
+  void*& conv_weight_wd_bf16_ = *view.conv_weight_wd_bf16;
   const int32_t* cu_host = st.cu_host;
   const size_t cu_host_len = st.cu_host_len;
   const int32_t* device_slots = st.device_slots;
@@ -322,6 +403,7 @@ Status RunKdaCausalConv(const KdaAttentionInputs& inputs, KdaLayerView& view, co
   if (conv_weight_bf16_ == nullptr || conv_weight_src_ != conv_weight_src) {
     const size_t weight_bytes = static_cast<size_t>(qkv_dim) * kConvWidth * sizeof(bfloat16);
     if (conv_weight_bf16_ != nullptr) {
+      STATUS_CHECK_RETURN(CheckXpu(xpu_wait(static_cast<XPUStream>(stream)), "conv cache reload wait"));
       xpu_free(conv_weight_bf16_);
       conv_weight_bf16_ = nullptr;
     }
@@ -337,6 +419,24 @@ Status RunKdaCausalConv(const KdaAttentionInputs& inputs, KdaLayerView& view, co
 
   // Inplace on the projection buffer, same as xsglang causal_conv1d_fwd.
   auto* qkv = const_cast<bfloat16*>(inputs.qkv->GetPtr<bfloat16>());
+  // Pure decode (one token per sequence) always uses the decode entry point the
+  // reference engine uses; prefill and multi-token steps keep the varlen form.
+  // This is unconditional: the 1319-question GSM8K comparison showed no accuracy
+  // regression (1206 -> 1212; 26 worse / 32 better flips, binomial p=0.51). It
+  // still changes conv numerics versus causal_conv1d_fn, so outputs are not
+  // bit-identical to the frozen golden (see the KDA verification report).
+  if (decode) {
+    if (conv_weight_wd_bf16_ == nullptr || *view.conv_weight_wd_src != conv_weight_src_) {
+      STATUS_CHECK_RETURN(PrepareTransposedConvWeight(static_cast<const bfloat16*>(conv_weight_bf16_), stream,
+                                                       conv_weight_wd_bf16_, static_cast<int64_t>(qkv_dim)));
+      *view.conv_weight_wd_src = conv_weight_src_;
+    }
+    return VendorCausalConv1dUpdate(xdnn_ctx, static_cast<XPUStream>(stream), xpu_ctx, qkv,
+                                    static_cast<bfloat16*>(conv_weight_wd_bf16_),
+                                    static_cast<bfloat16*>(inputs.conv_state), num_states, state_seq_stride,
+                                    const_cast<int32_t*>(device_slots), num_sequences, num_tokens,
+                                    static_cast<int64_t>(qkv_dim), ws.q, ws.k, ws.v);
+  }
   STATUS_CHECK_RETURN(VendorCausalConv1d(
       xdnn_ctx, static_cast<XPUStream>(stream), xpu_ctx, qkv, inputs.conv_weight->GetPtr<float>(),
       static_cast<bfloat16*>(conv_weight_bf16_),
@@ -475,14 +575,16 @@ Status KdaAttentionLayer::ForwardPacked(const KdaAttentionInputs& inputs, bool d
   view.max_batch_size = max_batch_size_;
   view.conv_weight_bf16 = &conv_weight_bf16_;
   view.conv_weight_src = &conv_weight_src_;
+  view.conv_weight_wd_bf16 = &conv_weight_wd_bf16_;
+  view.conv_weight_wd_src = &conv_weight_wd_src_;
   view.decode_cu_host = &decode_cu_host_;
-  view.decode_initial_i32 = &decode_initial_i32_;
+  view.decode_constants = decode_constants_.GetPtr<int32_t>(false);
   view.prefill_initial_i32 = &prefill_initial_i32_;
   KdaStep st;
   st.num_tokens = num_tokens;
   st.qkv_dim = qkv_dim;
   STATUS_CHECK_RETURN(StageKdaHostMeta(inputs, host_meta, decode, view, ws, stream, &st));
-  STATUS_CHECK_RETURN(RunKdaCausalConv(inputs, view, st, ws, stream, xpu_ctx, xdnn_ctx));
+  STATUS_CHECK_RETURN(RunKdaCausalConv(inputs, decode, view, st, ws, stream, xpu_ctx, xdnn_ctx));
   STATUS_CHECK_RETURN(RunKdaRecurrence(inputs, decode, host_meta, view, st, ws, stream, xpu_ctx, xdnn_ctx));
   STATUS_CHECK_RETURN(RunKdaOutputNorm(inputs, view, st, ws, xdnn_ctx, output));
   return Status();

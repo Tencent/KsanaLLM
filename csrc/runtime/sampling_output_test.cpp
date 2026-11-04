@@ -248,9 +248,14 @@ TEST(SamplingOutputParserTest, SerializeAndDeserializeEmpty) {
   SamplingOutput src;
   src.schedule_id = 1001;
 
-  std::vector<uint8_t> buffer(SamplingOutputParser::GetSerializedSize(&src), 0);
+  const size_t expected_bytes = SamplingOutputParser::GetSerializedSize(&src);
+  std::vector<uint8_t> buffer(expected_bytes, 0);
   size_t serialized_bytes = 0;
   EXPECT_TRUE(SamplingOutputParser::SerializeSamplingOutput(&src, buffer.data(), &serialized_bytes).OK());
+  // GetSerializedSize is the receive-side capacity (a fixed 64 MiB budget), not
+  // the exact payload length, so the payload may be shorter but must never
+  // overflow the buffer it was given.
+  EXPECT_LE(serialized_bytes, expected_bytes);
 
   SamplingOutput dst;
   // Pre-fill dst to verify Deserialize clears existing state.
@@ -316,9 +321,14 @@ TEST(SamplingOutputParserTest, SerializeAndDeserializeAllFields) {
   // An empty logprobs entry should be skipped during serialization.
   src.target_logprobs.emplace(int64_t{2}, std::vector<std::vector<std::pair<int, float>>>{});
 
-  std::vector<uint8_t> buffer(SamplingOutputParser::GetSerializedSize(&src), 0);
+  const size_t expected_bytes = SamplingOutputParser::GetSerializedSize(&src);
+  std::vector<uint8_t> buffer(expected_bytes, 0);
   size_t serialized_bytes = 0;
   EXPECT_TRUE(SamplingOutputParser::SerializeSamplingOutput(&src, buffer.data(), &serialized_bytes).OK());
+  // GetSerializedSize is the receive-side capacity (a fixed 64 MiB budget), not
+  // the exact payload length, so the payload may be shorter but must never
+  // overflow the buffer it was given.
+  EXPECT_LE(serialized_bytes, expected_bytes);
 
   SamplingOutput dst;
   EXPECT_TRUE(SamplingOutputParser::DeserializeSamplingOutput(buffer.data(), &dst).OK());

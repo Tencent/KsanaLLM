@@ -34,6 +34,7 @@
 namespace xpukernel = xpytorch::xpu::api;
 
 namespace ksana_llm {
+
 namespace {
 
 size_t AlignUp(size_t bytes) {
@@ -56,9 +57,55 @@ struct KpoolScratch {
   size_t cap{0};
 };
 
-KpoolScratch& Scratch() {
+// One region per call site. Regions are process-static and grow-only, so a
+// region never moves once it has reached its high-water mark. The size-keyed
+// map this replaces had the tail write path keying on slot_capacity while
+// publishing and the fallback keyed on batch, which put two call sites with
+// different meanings on one region whenever the numbers were equal.
+KpoolScratch& TailWriteScratch() {
   static KpoolScratch scratch;
   return scratch;
+}
+KpoolScratch& PublishScratch() {
+  static KpoolScratch scratch;
+  return scratch;
+}
+KpoolScratch& FallbackScratch() {
+  static KpoolScratch scratch;
+  return scratch;
+}
+
+// Grow these regions without ever releasing the old block. A region is shared by
+// every batch bucket and a bucket that grows later runs while an earlier bucket's
+// captured graph still replays against the old base, so freeing it would leave
+// replay reading freed memory (the fallback path below is reachable for DSA
+// models without the GLM5 kpool decode metadata). Retired blocks are kept until
+// process exit, so the number of grows is what bounds that memory.
+Status ReserveScratchRetiring(KpoolScratch& scratch, size_t bytes, void* stream) {
+  static std::vector<void*> retired;
+  if (scratch.cap >= bytes) {
+    return Status();
+  }
+  const size_t previous_cap = scratch.cap;
+  if (scratch.base != nullptr) {
+    if (xpu_wait(static_cast<XPUStream>(stream)) != 0) {
+      return Status(RET_RUNTIME_FAILED, "Kunlun scratch grow could not drain its stream");
+    }
+    retired.push_back(scratch.base);
+    scratch.base = nullptr;
+    scratch.cap = 0;
+  }
+  // The need grows with the batch and with the packed history length (max_pool and
+  // max_seq both walk up as a request decodes), so exact-size allocation would
+  // retire a whole block every few tokens and never release any of them. Grow
+  // geometrically instead: still grow-only, O(log) allocations, at most 2x the
+  // final size held.
+  const size_t alloc = std::max(bytes, previous_cap * 2);
+  if (xpu_malloc(reinterpret_cast<void**>(&scratch.base), alloc) != 0) {
+    return Status(RET_RUNTIME_FAILED, "Kunlun scratch allocation failed");
+  }
+  scratch.cap = alloc;
+  return Status();
 }
 
 uint8_t* Take(uint8_t*& cursor, size_t bytes) {
@@ -154,8 +201,9 @@ Status ApplyKpoolWrites(xpukernel::Context* xpu_ctx, baidu::xpu::api::Context* x
   const size_t index_bytes = static_cast<size_t>(n_index) * sizeof(int32_t);
   const size_t bytes =
       AlignUp(tail_bytes) * 4 + AlignUp(assemble_i64) + AlignUp(scatter_i64) + AlignUp(index_bytes) * 4;
-  STATUS_CHECK_RETURN(ReserveScratch(reinterpret_cast<void**>(&Scratch().base), &Scratch().cap, bytes, stream));
-  uint8_t* cursor = Scratch().base;
+  KpoolScratch& scratch = TailWriteScratch();
+  STATUS_CHECK_RETURN(ReserveScratchRetiring(scratch, bytes, stream));
+  uint8_t* cursor = scratch.base;
   auto* pack_k = reinterpret_cast<bfloat16*>(Take(cursor, tail_bytes));
   auto* pack_score = reinterpret_cast<bfloat16*>(Take(cursor, tail_bytes));
   auto* saved_k = reinterpret_cast<bfloat16*>(Take(cursor, tail_bytes));
@@ -582,8 +630,9 @@ Status ForwardKpoolWritePlan(const PagedSparseMlaIndexerLayer::PagedSparseMlaInd
                                 ? static_cast<int>(output->shape[1])
                                 : kernel_stride;
   const size_t index_bytes = KpoolVisibleRowDataElements(total) * sizeof(int32_t);
-  STATUS_CHECK_RETURN(ReserveScratch(reinterpret_cast<void**>(&Scratch().base), &Scratch().cap, index_bytes, stream));
-  auto* lengths = reinterpret_cast<int32_t*>(Scratch().base);
+  KpoolScratch& vscratch = PublishScratch();
+  STATUS_CHECK_RETURN(ReserveScratchRetiring(vscratch, index_bytes, stream));
+  auto* lengths = reinterpret_cast<int32_t*>(vscratch.base);
   STATUS_CHECK_RETURN(PublishVisibleIndices(xdnn_ctx, output, lengths, token_seq, identity_pages, total, buffer_stride,
                                             out_cols, workspace));
   return Status();
@@ -769,6 +818,118 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
   auto* k = p.k->GetPtr<bfloat16>();
   auto* q = const_cast<bfloat16*>(p.q->GetPtr<bfloat16>());
 
+  if (p.kunlun_decode_meta != nullptr) {
+    const auto& m = *p.kunlun_decode_meta;
+    if (m.max_seq_len == 0 || m.params.GetElementNumber() != static_cast<size_t>(3 * batch) ||
+        m.meta.GetElementNumber() != static_cast<size_t>(4 * batch + 2) ||
+        m.meta_host.GetElementNumber() != m.meta.GetElementNumber() || m.pages.shape.size() != 2 ||
+        m.pages.shape[0] != static_cast<size_t>(batch) ||
+        m.packed_indices.GetElementNumber() < static_cast<size_t>(batch) * out_cols || m.table.shape.size() != 2 ||
+        m.table.shape[0] != static_cast<size_t>(slot_capacity) ||
+        m.tail_k.shape !=
+            std::vector<size_t>{static_cast<size_t>(slot_capacity), static_cast<size_t>(tail_size), 128} ||
+        m.tail_score.shape != m.tail_k.shape || m.seq_lens.GetElementNumber() != static_cast<size_t>(batch) ||
+        m.gathered.shape.size() != 3 || m.gathered.shape[0] != static_cast<size_t>(batch) ||
+        m.logits.shape.size() != 2 || m.logits.shape[0] != static_cast<size_t>(batch)) {
+      return Status(RET_INVALID_ARGUMENT, "Kunlun kpool persistent decode metadata shape is invalid");
+    }
+    const int64_t max_pools = static_cast<int64_t>(m.gathered.shape[1]);
+    const int64_t score_stride = static_cast<int64_t>(m.logits.shape[1]);
+    const int64_t page_stride = static_cast<int64_t>(m.pages.shape[1]);
+    const int buffer_stride = static_cast<int>(output->shape[1]);
+    if (max_pools <= 0 || score_stride < max_pools || buffer_stride < out_cols ||
+        m.rotated.GetElementNumber() < static_cast<size_t>(batch) * n_heads_ * head_dim_ ||
+        m.weights.GetElementNumber() < static_cast<size_t>(batch) * n_heads_) {
+      return Status(RET_INVALID_ARGUMENT, "Kunlun kpool persistent decode workspace is too small");
+    }
+    auto* pack_k = m.tail_k.GetPtr<bfloat16>();
+    auto* pack_score = m.tail_score.GetPtr<bfloat16>();
+    auto* params = m.params.GetPtr<int64_t>();
+    auto* host = m.meta_host.GetPtr<int32_t>();
+    auto* device = m.meta.GetPtr<int32_t>();
+    STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, reinterpret_cast<bfloat16*>(tail_k_dev), pack_k,
+                                                        slot_capacity, stride_req, tail_elems, tail_elems),
+                                    "paged F1 tail key pack"));
+    STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, reinterpret_cast<bfloat16*>(tail_score_dev),
+                                                        pack_score, slot_capacity, stride_req, tail_elems, tail_elems),
+                                    "paged F1 tail score pack"));
+    // This branch writes K straight into the pool cache and returns, so it must
+    // normalize K first exactly like the paths below. The F1 kernel has no norm
+    // weight/bias/eps and cannot apply it, so skipping this would store K in a
+    // different space from the prefill history written by the same layer.
+    STATUS_CHECK_RETURN(
+        CheckKernel(XpuLayerNorm<bfloat16, bfloat16>(xpu_ctx, k, k, batch, head_dim_, p.k_norm_eps,
+                                                     p.k_norm_weight->GetPtr<bfloat16>(), bias, nullptr, nullptr),
+                    "paged persistent K layernorm"));
+    STATUS_CHECK_RETURN(
+        CheckKernel(XpuKpoolDecodeUpdateWrite(xdnn_ctx, reinterpret_cast<bfloat16*>(cache_dev), pack_k, pack_score, k,
+                                              p.gate_score->GetPtr<bfloat16>(),
+                                              p.index_kpool_compress_ape->GetPtr<float>(), m.table.GetPtr<int32_t>(),
+                                              params, params + batch, m.seq_lens.GetPtr<int32_t>(), params + 2 * batch,
+                                              batch, slot_capacity, tail_size, static_cast<int64_t>(m.table.shape[1]),
+                                              rows_per_block, block_size_ / pool_size, num_blocks * rows_per_block),
+                    "paged F1 decode update"));
+    STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, pack_k, reinterpret_cast<bfloat16*>(tail_k_dev),
+                                                        slot_capacity, tail_elems, stride_req, tail_elems),
+                                    "paged F1 tail key unpack"));
+    STATUS_CHECK_RETURN(
+        CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, pack_score, reinterpret_cast<bfloat16*>(tail_score_dev), slot_capacity,
+                                        tail_elems, stride_req, tail_elems),
+                    "paged F1 tail score unpack"));
+    STATUS_CHECK_RETURN(CheckKernel(kunlun_kpool::RotateQueries(xpu_ctx, xdnn_ctx, q, m.rotated.GetPtr<bfloat16>(),
+                                                                static_cast<int64_t>(batch) * n_heads_),
+                                    "paged persistent hadamard"));
+    STATUS_CHECK_RETURN(
+        CheckKernel(XpuMulScalar<float>(xpu_ctx, p.weights->GetPtr<float>(), m.weights.GetPtr<float>(),
+                                        n_heads_inv_sqrt_ * softmax_scale_, static_cast<int64_t>(batch) * n_heads_),
+                    "paged persistent weight scale"));
+    // The MQA LoD addresses only the score_lod prefix, so the remaining max_pools
+    // slots are never read. Narrowing the gather to those rows is only safe when the
+    // row count is chosen per step: the count is a launch argument, so a captured
+    // graph would keep the capture-time value while the device LoD keeps growing.
+    int64_t gather_rows = static_cast<int64_t>(batch) * max_pools;
+    if (!p.graph_capturing) {
+      const int64_t valid_rows = static_cast<int64_t>(host[4 * batch + 1]);
+      if (valid_rows > 0 && valid_rows <= gather_rows) {
+        gather_rows = valid_rows;
+      }
+    }
+    STATUS_CHECK_RETURN(
+        CheckKernel(XpuEmbeddingLookup<bfloat16>(xpu_ctx, m.score_loc.GetPtr<int64_t>(),
+                                                 reinterpret_cast<bfloat16*>(cache_dev), m.gathered.GetPtr<bfloat16>(),
+                                                 gather_rows, head_dim_, num_blocks * rows_per_block),
+                    "paged persistent pool gather"));
+    STATUS_CHECK_RETURN(CheckKernel(
+        xdnn::constant<float>(xdnn_ctx, m.logits.GetPtr<float>(), static_cast<int64_t>(batch) * score_stride,
+                              -std::numeric_limits<float>::infinity()),
+        "paged persistent logits clear"));
+    STATUS_CHECK_RETURN(
+        CheckKernel(XpuDsaMqaLogits<bfloat16>(xdnn_ctx, q, m.weights.GetPtr<float>(), m.gathered.GetPtr<bfloat16>(),
+                                              m.mqa_logits.GetPtr<float>(), batch, 1, max_pools, n_heads_, head_dim_,
+                                              host + 2 * batch, device + 2 * batch, host + 3 * batch + 1,
+                                              device + 3 * batch + 1, false),
+                    "paged persistent batched MQA scores"));
+    STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<float>(xpu_ctx, m.mqa_logits.GetPtr<float>(), m.logits.GetPtr<float>(),
+                                                     batch, max_pools, score_stride, max_pools),
+                                    "paged persistent MQA score publish"));
+    STATUS_CHECK_RETURN(
+        CheckKernel(XpuFastTopkTransformExpand(xdnn_ctx, m.logits.GetPtr<float>(), device, device + batch,
+                                               m.pages.GetPtr<int32_t>(), m.packed_indices.GetPtr<int32_t>(), batch,
+                                               batch, score_stride, page_stride, out_cols, host + 2 * batch,
+                                               device + 2 * batch, index_topk_ / pool_size, pool_size, 64),
+                    "paged persistent visible or ranked expand"));
+    STATUS_CHECK_RETURN(CheckKernel(
+        xdnn::constant<int32_t>(xdnn_ctx, output->GetPtr<int32_t>(), static_cast<int64_t>(batch) * buffer_stride, -1),
+        "paged persistent output clear"));
+    STATUS_CHECK_RETURN(
+        CheckKernel(XpuCopy2d<int32_t>(xpu_ctx, m.packed_indices.GetPtr<int32_t>(), output->GetPtr<int32_t>(), batch,
+                                       out_cols, buffer_stride, out_cols),
+                    "paged persistent output publish"));
+    output->dtype = TYPE_INT32;
+    output->shape[0] = static_cast<size_t>(batch);
+    return Status();
+  }
+
   // R-5: read the module's host metas directly. These three arrays are read-only
   // here, so copying them into fresh per-layer vectors only added an allocation
   // (block_table is batch * table_cols int32) on every layer and step.
@@ -844,8 +1005,9 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
   const size_t cu_bytes = sizes.cu_bytes;
   const size_t lod_bytes = sizes.lod_bytes;
   const size_t visible_bytes = sizes.visible_bytes;
-  STATUS_CHECK_RETURN(ReserveScratch(reinterpret_cast<void**>(&Scratch().base), &Scratch().cap, need, stream));
-  uint8_t* cursor = Scratch().base;
+  KpoolScratch& dscratch = FallbackScratch();
+  STATUS_CHECK_RETURN(ReserveScratchRetiring(dscratch, need, stream));
+  uint8_t* cursor = dscratch.base;
   auto* pack_k = reinterpret_cast<bfloat16*>(Take(cursor, tail_bytes));
   auto* pack_score = reinterpret_cast<bfloat16*>(Take(cursor, tail_bytes));
   auto* req64 = reinterpret_cast<int64_t*>(Take(cursor, assemble_i64));

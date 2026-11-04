@@ -7,6 +7,7 @@
 #include <fmt/core.h>
 
 #include <algorithm>
+#include <limits>
 
 #include "configure/environment.h"
 #include "device/device_types.h"
@@ -106,6 +107,10 @@ void Glm5NextFlashAttentionMetaBuilder::PrepareKpoolPlan(Glm5NextFlashAttentionM
   kpool.kpool_assemble_chunk_src_start_host.clear();
   kpool.kpool_assemble_tail_logical_base_host.clear();
   kpool.kpool_assemble_write_loc_host.clear();
+#ifdef ENABLE_KUNLUN
+  kpool.kpool_gather_loc_host.clear();
+  kpool.kpool_gather_pool_num = 0;
+#endif
 
   // Source rows are relative to this bucket's K/score views.
   int q_offset = 0;
@@ -134,6 +139,18 @@ void Glm5NextFlashAttentionMetaBuilder::PrepareKpoolPlan(Glm5NextFlashAttentionM
           KpoolWriteLoc(req->atb_kv_cache_base_blk_ids[blk], pool_id % pools_per_block, index_rows_per_block);
       kpool.kpool_assemble_write_loc_host.push_back(write_loc);
     }
+
+#ifdef ENABLE_KUNLUN
+    // Ranking reads every pool this request has, including earlier chunks.
+    const int last_pool = seq_len / pool_size;
+    for (int pool_id = 0; pool_id < last_pool; ++pool_id) {
+      const size_t blk = static_cast<size_t>(pool_id) / pools_per_block;
+      KLLM_CHECK_WITH_INFO(blk < req->atb_kv_cache_base_blk_ids.size(), "GLM kpool gather is outside the block table");
+      kpool.kpool_gather_loc_host.push_back(
+          KpoolWriteLoc(req->atb_kv_cache_base_blk_ids[blk], pool_id % pools_per_block, index_rows_per_block));
+    }
+    kpool.kpool_gather_pool_num += last_pool;
+#endif
 
     // Flash retains only the remainder after assembling complete pools.
     for (int offset = consumed; offset < extend_len; offset += pool_size) {
@@ -171,6 +188,16 @@ void Glm5NextFlashAttentionMetaBuilder::PrepareKpoolPlan(Glm5NextFlashAttentionM
                 assemble.tail_logical_base, assemble_offset);
   upload_column(kpool.kpool_assemble_write_loc_host, assemble_backing.write_loc, assemble.write_loc, assemble_offset);
   shared_kpool.assemble_plan_rows += n_assemble;
+
+#ifdef ENABLE_KUNLUN
+  // GetView offsets a pointer without checking the accumulated plan size.
+  const size_t gather_rows = kpool.kpool_gather_loc_host.size();
+  KLLM_CHECK_WITH_INFO(shared_kpool.gather_plan_rows + gather_rows <= shared_kpool.max_gather_plan_rows,
+                       "GLM kpool gather plan capacity exceeded");
+  upload_column(kpool.kpool_gather_loc_host, shared_kpool.gather_loc_tensor, kpool.gather_loc_tensor,
+                shared_kpool.gather_plan_rows);
+  shared_kpool.gather_plan_rows += gather_rows;
+#endif
 
   auto& tail = kpool.tail_scatter_plan;
   const auto& tail_backing = shared_kpool.tail_scatter_plan;
@@ -355,7 +382,217 @@ void Glm5NextPagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, SharedAt
     PrepareKpoolWritePlan(glm5_meta, glm5_shared);
   }
   PrepareKpoolSeqLens(glm5_meta, glm5_shared);
+#ifdef ENABLE_KUNLUN
+  if (meta.q_seq_len == 1 && !meta.dp_reqs.empty()) {
+    PrepareSparseMlaDecode(glm5_meta, glm5_shared);
+    PrepareKpoolDecode(glm5_meta, glm5_shared);
+  }
+#endif
 }
+
+#ifdef ENABLE_KUNLUN
+void Glm5NextPagedAttentionMetaBuilder::PrepareSparseMlaDecode(Glm5NextPagedAttentionMeta& meta,
+                                                               Glm5NextSharedAttentionMeta& glm5_shared) {
+  const size_t batch = meta.dp_reqs.size();
+  const size_t max_seq = config_.runtime_config.max_seq_len;
+  const size_t block_tokens = config_.runtime_config.attn_backend_config.block_token_num;
+  const auto* mla = config_.model_config.mla;
+  KLLM_CHECK_WITH_INFO(batch > 0 && batch <= config_.runtime_config.max_batch_size && max_seq > 0 &&
+                           block_tokens > 0 && mla != nullptr && mla->kv_lora_rank > 0 &&
+                           config_.model_config.head_num > 0 && config_.model_config.dsa != nullptr &&
+                           config_.model_config.dsa->index_topk > 0 &&
+                           max_seq <= static_cast<size_t>(std::numeric_limits<int32_t>::max() - 1) / batch,
+                       "GLM sparse decode workspace dimensions or int32 LoD capacity are invalid");
+  const size_t table_cols = DivRoundUp(max_seq, block_tokens);
+  // Every decode gather and its attention consumer use the primary stream.
+  // Keeping a full max_seq history for every exact batch wastes O(B^2) memory;
+  // a shared max-batch buffer is sufficient and retains graph pointer stability.
+  auto& workspace = glm5_shared.kpool.kunlun_sparse_decode_workspace;
+  const size_t max_batch = static_cast<size_t>(config_.runtime_config.max_batch_size);
+  const size_t kv_rank = static_cast<size_t>(mla->kv_lora_rank);
+  KLLM_CHECK_WITH_INFO(max_seq <= (std::numeric_limits<size_t>::max() / sizeof(uint16_t) / kv_rank - 1) / max_batch,
+                       "GLM sparse decode workspace capacity overflows");
+  const std::vector<size_t> workspace_shape{max_batch * max_seq + 1, kv_rank};
+  if (workspace.GetPtr<void>(false) == nullptr) {
+    workspace = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, workspace_shape);
+  }
+  KLLM_CHECK_WITH_INFO(workspace.shape == workspace_shape, "GLM sparse decode shared workspace geometry changed");
+  auto& backing = glm5_shared.kpool.kunlun_sparse_decode[batch];
+  if (backing.max_seq_len == 0) {
+    backing.lod_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2 * (batch + 1)});
+    backing.lod_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2 * (batch + 1)});
+    backing.seq_lens_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {batch});
+    backing.seq_lens = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {batch});
+    backing.table_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {batch, table_cols});
+    backing.table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {batch, table_cols});
+    // Row 0 is a zero padding sink. The paged cache layout itself is unchanged.
+    backing.dense_kv = workspace.GetView({batch * max_seq + 1, kv_rank}, 0);
+    // Match the actual Kunlun producer row width: XFA requires even topk, not
+    // the CUDA flash_mla align64 storage width. packed_indices stays 2051 wide.
+    const size_t index_cols = DivRoundUp(static_cast<size_t>(config_.model_config.dsa->index_topk +
+                                                            config_.model_config.dsa->index_kpool - 1),
+                                         size_t{2}) * 2;
+    backing.global_indices = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {batch, index_cols});
+    // Global head_num is an upper bound for the local TP head count.
+    backing.stats = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
+                           {2 * batch * config_.model_config.head_num});
+    backing.max_seq_len = max_seq;
+  }
+  KLLM_CHECK_WITH_INFO(backing.max_seq_len == max_seq && backing.table.shape[1] == table_cols,
+                       "GLM sparse decode workspace geometry changed after allocation");
+  auto* qlod = backing.lod_host.GetPtr<int32_t>();
+  auto* kvlod = qlod + batch + 1;
+  auto* lens = backing.seq_lens_host.GetPtr<int32_t>();
+  auto* table = backing.table_host.GetPtr<int32_t>();
+  std::fill(table, table + batch * table_cols, -1);
+  qlod[0] = 0;
+  kvlod[0] = 0;
+  for (size_t row = 0; row < batch; ++row) {
+    const auto* req = meta.dp_reqs[row];
+    const size_t len = req->forwarding_tokens->size();
+    const size_t pages = DivRoundUp(len, block_tokens);
+    KLLM_CHECK_WITH_INFO(req->GetInputIdsLength() == 1 && len > 0 && len <= max_seq &&
+                             req->atb_kv_cache_base_blk_ids.size() >= pages,
+                         "GLM sparse decode length or block table is invalid");
+    qlod[row + 1] = static_cast<int32_t>(row + 1);
+    lens[row] = static_cast<int32_t>(len);
+    kvlod[row + 1] = kvlod[row] + lens[row];
+    for (size_t page = 0; page < pages; ++page) {
+      const int32_t block = req->atb_kv_cache_base_blk_ids[page];
+      KLLM_CHECK_WITH_INFO(block >= 0, "GLM sparse decode block id is negative");
+      table[row * table_cols + page] = block;
+    }
+  }
+  Stream& h2d = config_.context->device->GetH2DStream();
+  MemcpyAsync(backing.lod_device.GetPtr<void>(), qlod, backing.lod_host.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d);
+  MemcpyAsync(backing.seq_lens.GetPtr<void>(), lens, backing.seq_lens_host.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d);
+  MemcpyAsync(backing.table.GetPtr<void>(), table, backing.table_host.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d);
+  meta.kpool.kunlun_sparse_decode = backing;
+}
+
+void Glm5NextPagedAttentionMetaBuilder::PrepareKpoolDecode(Glm5NextPagedAttentionMeta& meta,
+                                                           Glm5NextSharedAttentionMeta& glm5_shared) {
+  const size_t batch = meta.dp_reqs.size();
+  const auto* dsa = config_.model_config.dsa;
+  const size_t max_seq = config_.runtime_config.max_seq_len;
+  const size_t block_tokens = config_.runtime_config.attn_backend_config.block_token_num;
+  const size_t max_req = glm5_shared.kpool.dsa_kpool_state_buffer.shape[0];
+  KLLM_CHECK_WITH_INFO(batch > 0 && dsa != nullptr && dsa->index_kpool == 4 && dsa->index_head_dim == 128 &&
+                           dsa->index_topk == 2048 && dsa->index_n_heads > 0 && block_tokens == 64 && max_req > 0 &&
+                           meta.kpool.kpool_state_indices_host.size() == batch &&
+                           meta.kpool.kunlun_sparse_decode.max_seq_len == max_seq,
+                       fmt::format("GLM kpool decode metadata geometry is invalid: index_kpool={} index_head_dim={} "
+                                   "index_topk={} block_token_num={} batch={} max_req={} max_seq={}",
+                                   dsa->index_kpool, dsa->index_head_dim, dsa->index_topk, block_tokens, batch, max_req,
+                                   max_seq));
+  const size_t max_pools = std::max<size_t>(max_seq / 4, 1);
+  const size_t token_pages = DivRoundUp(max_seq, block_tokens);
+  const size_t table_cols = 4 * (token_pages - 1) + 1;
+  const size_t page_stride = DivRoundUp(max_seq, static_cast<size_t>(kKpoolPageSize));
+  const size_t tail_size = 3 + GetDecodeTokenNumThreshold();
+  // The expand kernel only accepts an out_stride of block_topk * ratio + ratio - 1,
+  // which is also the packed column count published below.
+  const size_t index_out_cols = static_cast<size_t>(dsa->index_topk) + static_cast<size_t>(dsa->index_kpool) - 1;
+  const size_t score_stride = std::max(max_pools, index_out_cols);
+  const size_t block_bytes = config_.runtime_config.attn_backend_config.block_size;
+  KLLM_CHECK_WITH_INFO(block_bytes > 0 && block_bytes % (128 * sizeof(uint16_t)) == 0,
+                       "GLM kpool physical block is not a whole bf16 index row");
+  const int64_t rows_per_block = static_cast<int64_t>(block_bytes / (128 * sizeof(uint16_t)));
+  const auto device = MemoryLocation::LOCATION_DEVICE;
+  // One gather backing for every bucket, sized by the configured batch envelope.
+  // First decode step allocates it, and it is never grown or freed afterwards so
+  // a captured graph keeps valid addresses. Buckets only hold fixed shapes.
+  if (kpool_gathered_backing_.GetPtr<void>(false) == nullptr) {
+    // Gathered rows are packed by batch row, not by state slot, so the batch
+    // envelope is the only bound. max_req sizes the state-slot dimension and
+    // would over-allocate by the M>1 factor for no benefit.
+    kpool_gathered_batch_capacity_ = static_cast<size_t>(config_.runtime_config.max_batch_size);
+    kpool_gathered_pools_capacity_ = max_pools;
+    kpool_gathered_backing_ =
+        Tensor(device, TYPE_BF16, {kpool_gathered_batch_capacity_, kpool_gathered_pools_capacity_, 128});
+  }
+  const std::vector<size_t> gathered_shape{kpool_gathered_batch_capacity_, kpool_gathered_pools_capacity_, 128};
+  KLLM_CHECK_WITH_INFO(kpool_gathered_pools_capacity_ == max_pools && kpool_gathered_batch_capacity_ >= batch &&
+                           kpool_gathered_backing_.shape == gathered_shape,
+                       "GLM kpool decode gather backing capacity changed");
+  auto& b = glm5_shared.kpool.kunlun_kpool_decode[batch];
+  if (b.max_seq_len == 0) {
+    const auto host = MemoryLocation::LOCATION_HOST;
+    b.params_host = Tensor(host, TYPE_INT64, {3 * batch});
+    b.params = Tensor(device, TYPE_INT64, {3 * batch});
+    b.table_host = Tensor(host, TYPE_INT32, {max_req, table_cols});
+    b.table = Tensor(device, TYPE_INT32, {max_req, table_cols});
+    b.meta_host = Tensor(host, TYPE_INT32, {4 * batch + 2});
+    b.meta = Tensor(device, TYPE_INT32, {4 * batch + 2});
+    b.score_loc_host = Tensor(host, TYPE_INT64, {batch, max_pools});
+    b.score_loc = Tensor(device, TYPE_INT64, {batch, max_pools});
+    b.pages = Tensor(device, TYPE_INT32, {batch, page_stride});
+    b.tail_k = Tensor(device, TYPE_BF16, {max_req, tail_size, 128});
+    b.tail_score = Tensor(device, TYPE_BF16, {max_req, tail_size, 128});
+    b.gathered = kpool_gathered_backing_.GetView({batch, max_pools, 128});
+    b.rotated = Tensor(device, TYPE_BF16, {batch, static_cast<size_t>(dsa->index_n_heads), 128});
+    b.weights = Tensor(device, TYPE_FP32, {batch, static_cast<size_t>(dsa->index_n_heads)});
+    b.logits = Tensor(device, TYPE_FP32, {batch, score_stride});
+    b.mqa_logits = Tensor(device, TYPE_FP32, {batch, max_pools});
+    b.packed_indices = Tensor(device, TYPE_INT32, {batch, index_out_cols});
+    std::vector<int32_t> pages(batch * page_stride);
+    for (size_t row = 0; row < batch; ++row) {
+      for (size_t page = 0; page < page_stride; ++page) pages[row * page_stride + page] = static_cast<int32_t>(page);
+    }
+    Memcpy(b.pages.GetPtr<void>(), pages.data(), pages.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE);
+    b.max_seq_len = max_seq;
+  }
+  KLLM_CHECK_WITH_INFO(b.max_seq_len == max_seq && b.table.shape[0] == max_req && b.table.shape[1] == table_cols,
+                       "GLM kpool decode metadata capacity changed");
+  auto* params = b.params_host.GetPtr<int64_t>();
+  auto* table = b.table_host.GetPtr<int32_t>();
+  auto* pools = b.meta_host.GetPtr<int32_t>();
+  auto* tails = pools + batch;
+  auto* qlod = pools + 2 * batch;
+  auto* score_lod = pools + 3 * batch + 1;
+  auto* score_loc = b.score_loc_host.GetPtr<int64_t>();
+  std::fill(table, table + max_req * table_cols, 0);
+  std::fill(score_loc, score_loc + batch * max_pools, 0);
+  score_lod[0] = 0;
+  for (size_t row = 0; row < batch; ++row) {
+    const auto* req = meta.dp_reqs[row];
+    const int slot = meta.kpool.kpool_state_indices_host[row];
+    const size_t len = req->forwarding_tokens->size();
+    KLLM_CHECK_WITH_INFO(slot >= 0 && static_cast<size_t>(slot) < max_req && len > 0 && len <= max_seq &&
+                             req->atb_kv_cache_base_blk_ids.size() >= DivRoundUp(len, block_tokens),
+                         "GLM kpool decode state slot, length or block table is invalid");
+    params[row] = slot;
+    params[batch + row] = static_cast<int64_t>(len - 1);
+    params[2 * batch + row] = 1;  // every actual row in this exact-bs bucket is active
+    pools[row] = static_cast<int32_t>(len / 4);
+    tails[row] = static_cast<int32_t>(len % 4);
+    qlod[row] = static_cast<int32_t>(row);
+    // The all-visible expansion ignores scores. Keep one safe dummy score row
+    // per visible request, and pack ranked requests after it. Both the batch
+    // shape and allocation addresses stay fixed; only this device LoD changes.
+    score_lod[row + 1] = score_lod[row] + (pools[row] > 512 ? pools[row] : 1);
+    for (size_t page = 0; page < DivRoundUp(len, block_tokens); ++page) {
+      const int32_t block = req->atb_kv_cache_base_blk_ids[page];
+      KLLM_CHECK_WITH_INFO(block >= 0, "GLM kpool decode block id is negative");
+      table[static_cast<size_t>(slot) * table_cols + 4 * page] = block;
+    }
+    if (pools[row] > 512) {
+      for (int pool = 0; pool < pools[row]; ++pool) {
+        const int32_t block = req->atb_kv_cache_base_blk_ids[static_cast<size_t>(pool) / 16];
+        score_loc[score_lod[row] + pool] = static_cast<int64_t>(block) * rows_per_block + pool % 16;
+      }
+    }
+  }
+  qlod[batch] = static_cast<int32_t>(batch);
+  Stream& h2d = config_.context->device->GetH2DStream();
+  MemcpyAsync(b.params.GetPtr<void>(), params, b.params_host.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d);
+  MemcpyAsync(b.table.GetPtr<void>(), table, b.table_host.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d);
+  MemcpyAsync(b.meta.GetPtr<void>(), pools, b.meta_host.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d);
+  MemcpyAsync(b.score_loc.GetPtr<void>(), score_loc, b.score_loc_host.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d);
+  b.seq_lens = meta.kpool.kunlun_sparse_decode.seq_lens;
+  meta.kpool.kunlun_kpool_decode = b;
+}
+#endif
 
 void Glm5NextPagedAttentionMetaBuilder::PrepareKpoolWritePlan(Glm5NextPagedAttentionMeta& meta,
                                                               Glm5NextSharedAttentionMeta& glm5_shared) {

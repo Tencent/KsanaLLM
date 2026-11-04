@@ -97,6 +97,9 @@ struct KdaHostMeta {
 
 class KdaAttentionLayer : public BaseLayer {
  public:
+#ifdef ENABLE_KUNLUN
+  ~KdaAttentionLayer();
+#endif
   Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
               std::shared_ptr<Context> context, int rank) override;
 
@@ -114,13 +117,13 @@ class KdaAttentionLayer : public BaseLayer {
   uint32_t head_dim_{0};
   size_t max_step_token_num_{0};
   size_t max_batch_size_{0};
-  // Immutable host staging for the decode path. The values never change, so the
-  // source of the async uploads below outlives every queued copy; the prefill
-  // path uploads the caller's arrays instead (synchronously for the widened
-  // initial-state mask, which is per chunk and off the decode hot path).
+  // Decode LoD host mirror has a fixed address for all captured batch buckets.
+  // Prefill owns separate changing host staging and uses the shared workspace.
   std::vector<int32_t> decode_cu_host_;
-  std::vector<int32_t> decode_initial_i32_;
   std::vector<int32_t> prefill_initial_i32_;
+#ifdef ENABLE_KUNLUN
+  Tensor decode_constants_;  // Immutable decode cu_seqlens; never used as scratch.
+#endif
   // Conv weight already cast to bf16. xsglang caches the same object
   // (kda_backend.py::_cached_weight_cast): the weight never changes after load,
   // so re-casting it on every forward was a fresh allocation plus the cast for
@@ -128,6 +131,10 @@ class KdaAttentionLayer : public BaseLayer {
   // reloaded.
   void* conv_weight_bf16_{nullptr};
   const void* conv_weight_src_{nullptr};
+  // [width, dim] BF16 copy that the decode conv entry point consumes without its
+  // internal transpose. Built lazily on the first pure-decode step.
+  void* conv_weight_wd_bf16_{nullptr};
+  const void* conv_weight_wd_src_{nullptr};
   std::optional<float> gate_lower_bound_{std::nullopt};
   float norm_eps_{1e-5f};
 };

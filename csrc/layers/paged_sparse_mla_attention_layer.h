@@ -10,6 +10,9 @@
 
 namespace ksana_llm {
 
+#ifdef ENABLE_KUNLUN
+struct KunlunSparseMlaDecodeMeta;
+#endif
 class DcpCommunicator;
 
 struct PagedSparseMlaAttentionInputs {
@@ -37,6 +40,9 @@ struct PagedSparseMlaAttentionInputs {
   size_t kv_len_host_count = 0;
   const int32_t* block_table_host = nullptr;
   size_t block_table_host_count = 0;
+#ifdef ENABLE_KUNLUN
+  const KunlunSparseMlaDecodeMeta* kunlun_decode_meta = nullptr;
+#endif
 
   // DCP (decode-context-parallelism): 1/0 when disabled. Mirrors PagedMlaAttentionInputs exactly --
   // see PagedSparseMlaAttentionLayer::ForwardT for how these restrict the KV-cache write to just the

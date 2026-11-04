@@ -53,6 +53,10 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* layer_kpool_state_ptr = nullptr;
     const Tensor* kpool_state_buffer = nullptr;
     const KpoolAssemblePlan* kpool_assemble_plan = nullptr;
+    // Pools this step ranks: the prefix pools its requests already wrote followed
+    // by the ones it assembles now, in ascending pool order.
+    const Tensor* kpool_gather_loc = nullptr;
+    int32_t kpool_gather_pool_num = 0;
     const KpoolTailScatterPlan* kpool_tail_scatter_plan = nullptr;
     const Tensor* kpool_seq_lens = nullptr;
     const std::vector<int32_t>* kpool_seq_lens_host = nullptr;

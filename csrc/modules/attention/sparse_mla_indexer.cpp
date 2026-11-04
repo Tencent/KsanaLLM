@@ -339,6 +339,10 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       fparams.layer_kpool_state_ptr = &shared_kpool->layer_kpool_state_ptr_tensor;
       fparams.kpool_state_buffer = &shared_kpool->dsa_kpool_state_buffer;
       fparams.kpool_assemble_plan = &flash_kpool->assemble_plan;
+#ifdef ENABLE_KUNLUN
+      fparams.kpool_gather_loc = &flash_kpool->gather_loc_tensor;
+      fparams.kpool_gather_pool_num = flash_kpool->kpool_gather_pool_num;
+#endif
       fparams.kpool_tail_scatter_plan = &flash_kpool->tail_scatter_plan;
       fparams.kpool_seq_lens = &flash_kpool->kpool_seq_lens_tensor;
       fparams.kpool_seq_lens_host = &flash_kpool->kpool_seq_lens_host;
@@ -398,7 +402,13 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       pparams.weights = &current_weights;
       pparams.quant_workspace = &quant_workspace;
 #ifdef ENABLE_KUNLUN
+      // Master moved the routed Kunlun views into the layer-owned batch meta.
+      // Kpool still consumes the generic block-table/cache-pointer members, so bridge
+      // those two members from the new owner without touching the retired page_indexer.
       pparams.indexer_meta = &page_meta;
+      pparams.block_table = &page_meta.block_table_tensor;
+      pparams.layer_kv_cache_ptr = &page_meta.layer_kv_cache_ptr_tensor;
+      pparams.graph_capturing = forwarding_context.IsGraphCapturing();
 #else
       {
         pparams.rotary_embedding_pos = &model_input->GetPagedMetas()[i]->rotary_embedding_pos;
@@ -431,15 +441,25 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
         pparams.kpool_seq_lens_host =
             paged_kpool->kpool_seq_lens_host.empty() ? nullptr : paged_kpool->kpool_seq_lens_host.data();
         pparams.kpool_seq_lens_host_count = paged_kpool->kpool_seq_lens_host.size();
+#ifdef ENABLE_KUNLUN
+        pparams.block_table_host = page_meta.block_table_host.empty() ? nullptr : page_meta.block_table_host.data();
+        pparams.block_table_host_count = page_meta.block_table_host.size();
+#else
         pparams.block_table_host = model_input->GetPagedMetas()[i]->block_table_host.empty()
                                        ? nullptr
                                        : model_input->GetPagedMetas()[i]->block_table_host.data();
         pparams.block_table_host_count = model_input->GetPagedMetas()[i]->block_table_host.size();
+#endif
         if (model_input->GetPagedMetas()[i]->q_seq_len == 1) {
           pparams.kpool_state_indices_host =
               paged_kpool->kpool_state_indices_host.empty() ? nullptr : paged_kpool->kpool_state_indices_host.data();
           pparams.kpool_state_indices_host_count = paged_kpool->kpool_state_indices_host.size();
           pparams.kpool_state_indices = &paged_kpool->kpool_state_indices_tensor;
+#ifdef ENABLE_KUNLUN
+          if (paged_kpool->kunlun_kpool_decode.max_seq_len > 0) {
+            pparams.kunlun_decode_meta = &paged_kpool->kunlun_kpool_decode;
+          }
+#endif
         } else {
           pparams.kpool_write_plan = &paged_kpool->write_plan;
           pparams.kpool_write_req_host = paged_kpool->kpool_write_req_host.data();

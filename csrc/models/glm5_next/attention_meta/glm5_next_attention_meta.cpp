@@ -34,6 +34,11 @@ void Glm5NextSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int 
       DivRoundUp(static_cast<size_t>(GetDecodeTokenNumThreshold()), static_cast<size_t>(base_cfg->dsa->index_kpool));
   kpool.max_assemble_plan_rows = max_plan_pools;
   kpool.max_tail_plan_rows = max_tail_plan_rows;
+#ifdef ENABLE_KUNLUN
+  kpool.max_gather_plan_rows =
+      max_plan_pools + max_batch_size * DivRoundUp(static_cast<size_t>(runtime_config.max_seq_len),
+                                                   static_cast<size_t>(base_cfg->dsa->index_kpool));
+#endif
 
   // Shared tensor for kpool slicing.
   kpool.kpool_seq_lens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
@@ -60,6 +65,9 @@ void Glm5NextSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int 
   kpool.assemble_plan.chunk_src_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
   kpool.assemble_plan.tail_logical_base = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
   kpool.assemble_plan.write_loc = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_plan_pools});
+#ifdef ENABLE_KUNLUN
+  kpool.gather_loc_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {kpool.max_gather_plan_rows});
+#endif
   kpool.tail_scatter_plan.req = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_tail_plan_rows});
   kpool.tail_scatter_plan.dst_logical_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_tail_plan_rows});
   kpool.tail_scatter_plan.chunk_src_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_tail_plan_rows});

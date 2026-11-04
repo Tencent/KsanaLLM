@@ -9,6 +9,9 @@
 #include "layers/paged_sparse_mla_attention_layer.h"
 #include "models/base/attention_meta/attention_meta.h"
 #include "models/base/attention_meta/attention_meta_builder.h"
+#ifdef ENABLE_KUNLUN
+#  include "models/base/attention_meta/kpool_attention_meta.h"
+#endif
 
 namespace ksana_llm {
 
@@ -106,6 +109,12 @@ Status PagedMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
     inputs.kv_len_host_count = page_meta.input_length_host.size();
     inputs.block_table_host = page_meta.block_table_host.empty() ? nullptr : page_meta.block_table_host.data();
     inputs.block_table_host_count = page_meta.block_table_host.size();
+#ifdef ENABLE_KUNLUN
+    auto* kpool = page_meta.GetKpool();
+    if (kpool != nullptr && kpool->kunlun_sparse_decode.max_seq_len > 0) {
+      inputs.kunlun_decode_meta = &kpool->kunlun_sparse_decode;
+    }
+#endif
     inputs.dcp_size = model_input->dcp_size_;
     inputs.dcp_rank = model_input->dcp_rank_;
     inputs.dcp_write_row_indices = &page_meta.dcp_write_row_indices;

@@ -162,6 +162,36 @@ template <typename T, typename TCACHE = T>
 int XpuMlaReshapeCachedKV(xdnn::Context* ctx, const T* kv_data, TCACHE* kv_cache, int32_t* slot_mapping,
                           int64_t num_tokens, int64_t num_blocks, int64_t kv_cache_dim, int64_t block_size);
 
+// Sparse MLA packed-latent write with per-step device lengths/block table and
+// the physical block stride. Both eager and graph capture use this same kernel.
+// num_blocks bounds the physical block ids and cache has num_blocks * block_stride_elems
+// uint16 elements; the layer-local cache pointer already includes the layer offset.
+int XpuMlaStorePackedKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* cache,
+                        const int32_t* block_table, const int32_t* seq_lens, int64_t batch,
+                        int64_t num_blocks, int64_t table_cols, int64_t block_token_num,
+                        int64_t kv_lora_rank, int64_t block_stride_elems);
+
+// Prefix-free prefill store. Device qlod contains batch+1 monotonic boundaries
+// starting at 0 and ending at tokens; rows within a request start at token 0.
+// Cache is a layer-local pointer with an arbitrary physical block stride in
+// uint16 elements. Invalid block ids are skipped, payload bits are unchanged.
+// A split-fuse continuation passes a device uint64 prefix_lod (batch+1 cumulative
+// prefix lengths, the same metadata as ModelInput::dp_input_prefix_uint64_tensor)
+// and its query rows are written at prefix_lod[seq+1]-prefix_lod[seq] + local_query_pos.
+int XpuMlaStorePrefillKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* cache, const int32_t* block_table,
+                         const int32_t* qlod, int64_t tokens, int64_t batch, int64_t num_blocks, int64_t table_cols,
+                         int64_t block_token_num, int64_t kv_lora_rank, int64_t block_stride_elems,
+                         const uint64_t* prefix_lod = nullptr);
+
+// Map request-local sparse indices to concatenated KV rows with row 0 as the
+// padding sink: valid ids become kvlod[request] + id + 1; negative or
+// out-of-request ids become 0. The caller must prepend one zero KV row while
+// kvlod continues to describe the unpadded histories. Device LoD arrays have
+// batch+1 monotonic prefix entries starting at 0, and qlod.back()==queries.
+// Shifted row indices must fit int32. Output must not alias the input indices.
+int XpuMlaGlobalIndices(void* stream, const int32_t* local, int32_t* global, const int32_t* qlod, const int32_t* kvlod,
+                        int64_t queries, int64_t width, int64_t batch);
+
 // MLA Prefill Flash Attention: supports vo_head_dim (V output dim ≠ K dim)
 template <typename T, typename TID = int32_t>
 int XpuFlashMlaAttention(xdnn::Context* ctx, const T* q, const T* k, const T* v, T* output, int64_t batch_num,

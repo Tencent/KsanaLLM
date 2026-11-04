@@ -31,6 +31,10 @@ struct XpuGraphCaptureScope {
 void WaitGraphPrepareEvents(ForwardingContext& forwarding_context) {
   auto compute_stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
   auto model_input = forwarding_context.GetModelInput();
+  // Paged attention/kpool metas can be uploaded on H2D while the ATB pack
+  // takes the compute-stream AddOne shortcut. Re-arm this once per replay,
+  // never once per layer or as a host synchronization.
+  StreamWaitEvent(compute_stream, model_input->graph_meta_h2d_event);
   // Decode does not upload kv_list; skip that wait. Rotary/pack on compute: FIFO.
   if (model_input->h2d_atb_wait_h2d_stream_) {
     StreamWaitEvent(compute_stream, model_input->h2d_atb_event);
@@ -72,6 +76,9 @@ Status CommonModel::DecodeForwardWithGraph(std::shared_ptr<ksana_llm::BaseWeight
     return Status();
   };
   auto run_eager = [&]() -> Status {
+    // Warmup and unsupported graph buckets still consume the per-step H2D
+    // metas; the ATB compute-stream shortcut alone does not order that copy.
+    WaitGraphPrepareEvents(forwarding_context);
     STATUS_CHECK_RETURN(run_embed());
     STATUS_CHECK_RETURN(run_layers());
     STATUS_CHECK_RETURN(run_lmhead());
@@ -103,10 +110,17 @@ Status CommonModel::DecodeForwardWithGraph(std::shared_ptr<ksana_llm::BaseWeight
     graph_replay_disabled_ = true;
     return full_forward ? run_eager() : run_after_failed_layers_capture();
   };
-  auto launch_replay = [&](cudaGraphExec_t exec, cudaStream_t xpu_stream) {
+  auto launch_replay = [&](cudaGraphExec_t exec, cudaStream_t xpu_stream) -> Status {
     forwarding_context.GetModelInput()->UploadDecodeRotaryPos(forward_reqs);
     WaitGraphPrepareEvents(forwarding_context);
-    cudaGraphLaunch(exec, xpu_stream);
+    // The launcher returns a real status: a failed replay must reach the caller
+    // instead of being reported as a successful graph step.
+    const cudaError_t launch_err = cudaGraphLaunch(exec, xpu_stream);
+    if (launch_err != cudaSuccess) {
+      return Status(RET_RUNTIME_FAILED,
+                    fmt::format("[XPU Graph] cudaGraphLaunch failed: {}", cudaGetErrorString(launch_err)));
+    }
+    return Status();
   };
 
   if (!bs_wanted) {
@@ -121,7 +135,7 @@ Status CommonModel::DecodeForwardWithGraph(std::shared_ptr<ksana_llm::BaseWeight
     if (!full_forward) {
       STATUS_CHECK_RETURN(run_embed());
     }
-    launch_replay(static_cast<cudaGraphExec_t>(exec_it->second), xpu_stream);
+    STATUS_CHECK_RETURN(launch_replay(static_cast<cudaGraphExec_t>(exec_it->second), xpu_stream));
     if (!full_forward) {
       STATUS_CHECK_RETURN(run_lmhead());
     } else {
@@ -146,6 +160,10 @@ Status CommonModel::DecodeForwardWithGraph(std::shared_ptr<ksana_llm::BaseWeight
   }
 
   forwarding_context.GetModelInput()->UploadDecodeRotaryPos(forward_reqs);
+  // The first capture must read the same completed H2D metas as subsequent
+  // replays; synchronizing compute alone does not drain the H2D stream.
+  StreamWaitEvent(forwarding_context.GetContext()->device->GetPrimaryComputeStream(),
+                  forwarding_context.GetModelInput()->graph_meta_h2d_event);
   StreamSynchronize(forwarding_context.GetContext()->device->GetPrimaryComputeStream());
 
   cudaGraph_t graph = nullptr;
@@ -197,7 +215,7 @@ Status CommonModel::DecodeForwardWithGraph(std::shared_ptr<ksana_llm::BaseWeight
   decode_graph_execs_[cur_bs] = static_cast<void*>(exec);
   KLLM_LOG_INFO << "[XPU Graph] captured bs=" << cur_bs << ", total_captured=" << decode_graph_execs_.size()
                 << "/" << cuda_graph_bs_.size() << ", launching first replay";
-  launch_replay(exec, xpu_stream);
+  STATUS_CHECK_RETURN(launch_replay(exec, xpu_stream));
   if (!full_forward) {
     STATUS_CHECK_RETURN(run_lmhead());
   } else {

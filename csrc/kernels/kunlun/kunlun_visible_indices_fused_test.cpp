@@ -2,6 +2,7 @@
 
 ==============================================================================*/
 
+#include <cuda_runtime.h>
 #include <infer_ops.h>
 #include <xpu/runtime.h>
 #include <xpu/xdnn.h>
@@ -254,13 +255,15 @@ xdnn::Context* KunlunVisibleIndicesFusedTest::vendor_ = nullptr;
 xpukernel::Context* KunlunVisibleIndicesFusedTest::ctx_ = nullptr;
 
 TEST_F(KunlunVisibleIndicesFusedTest, TokenTransformMatchesShortSequenceAndPadding) {
-  for (int rows : {1, 3, 64, 124, 512, 1024, 2048}) {
-    RunCase(rows, 2112, false);
-    ASSERT_FALSE(HasFatalFailure());
+  for (int stride : {2052, 2112}) {
+    for (int rows : {1, 3, 64, 124, 512, 1024, 2048}) {
+      RunCase(rows, stride, false);
+      ASSERT_FALSE(HasFatalFailure());
+    }
   }
 }
 TEST_F(KunlunVisibleIndicesFusedTest, ExpandMatchesIdentityAndPoolBoundaryTails) {
-  for (int stride : {2051, 2112}) {
+  for (int stride : {2051, 2052, 2112}) {
     for (int rows : {1, 3, 64, 124, 512, 1024, 2048}) {
       RunCase(rows, stride, true);
       ASSERT_FALSE(HasFatalFailure());
@@ -342,11 +345,69 @@ TEST_F(KunlunVisibleIndicesFusedTest, TokenTransformRanksTopKSetWithinLengths) {
   // fewer usable lanes than topk.
   const std::vector<std::vector<int32_t>> expected{{0, -1}, {0, 1}, {0, 2}, {1, 3}};
   for (int row = 0; row < kRows; ++row) {
-    std::vector<int32_t> row_got(got.begin() + row * kTop, got.begin() + (row + 1) * kTop);
-    std::vector<int32_t> row_expected = expected[row];
-    std::sort(row_got.begin(), row_got.end());
-    std::sort(row_expected.begin(), row_expected.end());
-    EXPECT_EQ(row_got, row_expected) << "row=" << row;
+    // Ranked order is part of the contract: best column first, -1 padding last.
+    // Comparing sorted rows would accept a kernel that pads ahead of a hit.
+    const std::vector<int32_t> row_got(got.begin() + row * kTop, got.begin() + (row + 1) * kTop);
+    EXPECT_EQ(row_got, expected[row]) << "row=" << row;
+  }
+}
+
+TEST_F(KunlunVisibleIndicesFusedTest, ExpandReplaySwitchesVisibleAndRankedFromDeviceLengths) {
+  xpukernel::ctx_guard guard(ctx_);
+  auto* scores = guard.alloc<float>(kPacked);
+  auto* lengths = guard.alloc<int32_t>(1);
+  auto* tails = guard.alloc<int32_t>(1);
+  auto* pages = guard.alloc<int32_t>(kPageStride);
+  auto* lod = guard.alloc<int32_t>(2);
+  auto* out = guard.alloc<int32_t>(kPacked);
+  ASSERT_TRUE(scores && lengths && tails && pages && lod && out);
+  std::vector<float> host_scores(kPacked, -std::numeric_limits<float>::infinity());
+  for (int p = 0; p <= kTopk / kPool; ++p) host_scores[p] = static_cast<float>(p);
+  std::vector<int32_t> host_pages(kPageStride);
+  std::iota(host_pages.begin(), host_pages.end(), 0);
+  const int32_t host_lod[] = {0, 1};
+  const int32_t initial_pools = 512, initial_tail = 3;
+  ASSERT_EQ(xpu_memcpy(scores, host_scores.data(), host_scores.size() * sizeof(float), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(pages, host_pages.data(), host_pages.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(lod, host_lod, sizeof(host_lod), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(lengths, &initial_pools, sizeof(initial_pools), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(tails, &initial_tail, sizeof(initial_tail), XPU_HOST_TO_DEVICE), 0);
+  auto cuda_stream = reinterpret_cast<cudaStream_t>(stream_);
+  struct GraphGuard {
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    ~GraphGuard() {
+      if (exec) cudaGraphExecDestroy(exec);
+      if (graph) cudaGraphDestroy(graph);
+    }
+  } captured;
+  ASSERT_EQ(cudaStreamBeginCapture(cuda_stream, cudaStreamCaptureModeRelaxed), cudaSuccess);
+  const int launch_rc = XpuFastTopkTransformExpand(vendor_, scores, lengths, tails, pages, out, 1, 1,
+                                                    kPacked, kPageStride, kPacked, host_lod, lod, 512, 4, 64);
+  const cudaError_t end_rc = cudaStreamEndCapture(cuda_stream, &captured.graph);
+  ASSERT_EQ(launch_rc, 0);
+  ASSERT_EQ(end_rc, cudaSuccess);
+  ASSERT_EQ(cudaGraphInstantiate(&captured.exec, captured.graph, nullptr, nullptr, 0), cudaSuccess);
+  for (int len : {2051, 2052, 2051}) {
+    SCOPED_TRACE("seq_len=" + std::to_string(len));
+    const int32_t pools = len / 4, tail = len % 4;
+    ASSERT_EQ(xpu_memcpy(lengths, &pools, sizeof(pools), XPU_HOST_TO_DEVICE), 0);
+    ASSERT_EQ(xpu_memcpy(tails, &tail, sizeof(tail), XPU_HOST_TO_DEVICE), 0);
+    ASSERT_EQ(cudaGraphLaunch(captured.exec, cuda_stream), cudaSuccess);
+    ASSERT_EQ(xpu_wait(stream_), 0);
+    std::vector<int32_t> got(kPacked), expected;
+    ASSERT_EQ(xpu_memcpy(got.data(), out, got.size() * sizeof(int32_t), XPU_DEVICE_TO_HOST), 0);
+    if (len == 2051) {
+      expected.resize(kPacked);
+      std::iota(expected.begin(), expected.end(), 0);
+    } else {
+      expected.assign(kPacked, -1);
+      // Strictly increasing scores select pools 1..512, excluding pool 0.
+      std::iota(expected.begin(), expected.begin() + kTopk, 4);
+    }
+    // Ascending pool order, then -1 padding: compare in order so a kernel that
+    // emits padding before a visible pool is rejected.
+    EXPECT_EQ(got, expected);
   }
 }
 

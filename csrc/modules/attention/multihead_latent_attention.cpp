@@ -13,6 +13,9 @@
 #ifdef ENABLE_CUDA
 #  include "layers/set_torch_stream_layer.h"
 #endif
+#ifdef ENABLE_KUNLUN
+#  include "kernels/kunlun/basic_kernel_wrapper.h"
+#endif
 
 namespace ksana_llm {
 
@@ -268,9 +271,17 @@ Status MultiHeadLatentAttention::CreateBuffers(BufferManager* buffer_mgr, const 
   mla_buffers.cp_full_attn_output_buffer = buffer_mgr->CreateBufferTensor(
       "mla_buffers.cp_full_attn_output_buffer", {cp_full_attn_output_buffer_size}, weight_type);
 
+#ifdef ENABLE_KUNLUN
+  // XFA dsa_prefill consumes topk as the physical row stride and only requires
+  // an even width. The kpool selector still publishes 2051 packed columns;
+  // its existing copy2d expands those rows into this real 2052-wide buffer.
+  // Do not let align64 padding become additional zero-slot softmax lanes.
+  constexpr size_t kTopkAlign = 2;
+#else
   // The flash_mla sparse kernels require the topk indices width to be a multiple of
   // TOPK_BLOCK_SIZE (64), so pad index_topk + index_kpool - 1 up to a multiple of 64.
   constexpr size_t kTopkAlign = 64;
+#endif
   const size_t topk_indices_cols =
       attn_config.layer_info.dsa != nullptr
           ? (attn_config.layer_info.dsa->index_topk + attn_config.layer_info.dsa->index_kpool - 1 + kTopkAlign - 1) /
@@ -451,9 +462,24 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
       Tensor qa_saved = hidden_buffer_tensors_1[0];
       qa_saved.shape = {dp_total_tokens, q_lora_rank_};
       qa_saved.dtype = q_b_input.dtype;
-      const size_t qa_bytes = static_cast<size_t>(dp_total_tokens) * q_lora_rank_ * GetTypeSize(q_b_input.dtype);
-      MemcpyAsync(qa_saved.GetPtr<void>(), q_b_input.GetPtr<void>(), qa_bytes, MEMCPY_DEVICE_TO_DEVICE,
-                  forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+      auto* copy_ctx = static_cast<xpytorch::xpu::api::Context*>(
+          forwarding_context.GetContext()->device->ext->GetXpuKernelContext(
+              forwarding_context.GetContext()->device->GetPrimaryComputeStream().Get()));
+      const int64_t qa_elements = static_cast<int64_t>(dp_total_tokens) * q_lora_rank_;
+      // In the real MLA replay pipeline DMA saving left qa_saved with the
+      // unnormalized fused projection. A kernel-copy stays ordered with the
+      // rmsnorm producer and indexer/q_b consumers on the kernel queue.
+      int copy_rc = -1;
+      if (q_b_input.dtype == TYPE_BF16) {
+        copy_rc = XpuCopy<bfloat16>(copy_ctx, q_b_input.GetPtr<bfloat16>(), qa_saved.GetPtr<bfloat16>(), qa_elements);
+      } else if (q_b_input.dtype == TYPE_FP16) {
+        copy_rc = XpuCopy<float16>(copy_ctx, q_b_input.GetPtr<float16>(), qa_saved.GetPtr<float16>(), qa_elements);
+      } else if (q_b_input.dtype == TYPE_FP32) {
+        copy_rc = XpuCopy<float>(copy_ctx, q_b_input.GetPtr<float>(), qa_saved.GetPtr<float>(), qa_elements);
+      }
+      if (copy_rc != 0) {
+        return Status(RET_RUNTIME_FAILED, "Kunlun MLA QA kernel save failed or dtype is unsupported");
+      }
       q_b_input = qa_saved;
 #endif
       STATUS_CHECK_RETURN(sparse_mla_indexer_->Forward(

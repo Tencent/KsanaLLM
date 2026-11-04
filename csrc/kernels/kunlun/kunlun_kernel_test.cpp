@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -3078,6 +3079,12 @@ TEST_F(KunlunKernelWrapperTest, WhereSelfBf16SameShapeTest) {
 }  // namespace ksana_llm
 
 int main(int argc, char** argv) {
+  // Serving injects CUDART_DUMMY_REGISTER=1 unconditionally in the Kunlun env defaults
+  // (csrc/configure/kunlun/env_setup.cpp), which lets the CUDA12 libcudart shim tolerate
+  // cudaErrorNotSupported(801) on the external XPU stream. Without that default every
+  // cudaStreamBeginCapture here fails with 801 even though production capture works.
+  // Keep overwrite=0 so an operator-provided value still wins, as in serving.
+  setenv("CUDART_DUMMY_REGISTER", "1", /*overwrite=*/0);
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }

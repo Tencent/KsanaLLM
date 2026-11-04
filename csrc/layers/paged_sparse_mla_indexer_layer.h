@@ -51,6 +51,12 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* kpool_state_indices = nullptr;
     const Tensor* kpool_state_buffer = nullptr;
     const Tensor* kpool_seq_lens = nullptr;
+#ifdef ENABLE_KUNLUN
+    const KunlunKpoolDecodeMeta* kunlun_decode_meta = nullptr;
+#endif
+    // True while the caller is capturing a decode graph. Launch geometry is frozen
+    // into the capture, so step-dependent narrowing must stay off in that mode.
+    bool graph_capturing = false;
     // Host copies already built for this step. When set, decode does not drain
     // the device to read them back.
     const int32_t* kpool_state_indices_host = nullptr;

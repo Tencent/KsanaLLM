@@ -504,6 +504,79 @@ template int XpuXbf16ToBf16<xbfloat16_t, bfloat16>(xdnn::Context*, const xbfloat
 
 // ── MLA: KV Cache Write ──────────────────────────────────────────────────────
 
+extern "C" int launch_sparse_mla_store_kernel(const uint16_t* packed, uint16_t* cache,
+                                               const int32_t* block_table, const int32_t* seq_lens,
+                                               int64_t batch, int64_t num_blocks, int64_t table_cols,
+                                               int64_t block_token_num, int64_t kv_lora_rank,
+                                               int64_t block_stride_elems, void* stream);
+
+int XpuMlaStorePackedKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* cache,
+                        const int32_t* block_table, const int32_t* seq_lens, int64_t batch,
+                        int64_t num_blocks, int64_t table_cols, int64_t block_token_num,
+                        int64_t kv_lora_rank, int64_t block_stride_elems) {
+  if (ctx == nullptr || packed == nullptr || cache == nullptr || block_table == nullptr || seq_lens == nullptr ||
+      batch <= 0 || num_blocks <= 0 || table_cols <= 0 || block_token_num <= 0 || kv_lora_rank <= 0 ||
+      block_stride_elems < block_token_num * kv_lora_rank) {
+    return -1;
+  }
+  return launch_sparse_mla_store_kernel(packed, cache, block_table, seq_lens, batch, num_blocks,
+                                        table_cols, block_token_num, kv_lora_rank, block_stride_elems,
+                                        ctx->xpu_stream);
+}
+
+extern "C" int launch_sparse_mla_prefill_store_kernel(const uint16_t* packed, uint16_t* cache,
+                                                      const int32_t* block_table, const int32_t* qlod,
+                                                      int64_t tokens, int64_t batch, int64_t num_blocks,
+                                                      int64_t table_cols, int64_t block_tokens,
+                                                      int64_t width, int64_t block_stride, void* stream);
+
+extern "C" int launch_sparse_mla_prefill_store_prefix_kernel(const uint16_t* packed, uint16_t* cache,
+                                                             const int32_t* block_table, const int32_t* qlod,
+                                                             int64_t tokens, int64_t batch, int64_t num_blocks,
+                                                             int64_t table_cols, int64_t block_tokens, int64_t width,
+                                                             int64_t block_stride, const uint64_t* prefix_lod,
+                                                             void* stream);
+
+int XpuMlaStorePrefillKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* cache, const int32_t* block_table,
+                         const int32_t* qlod, int64_t tokens, int64_t batch, int64_t num_blocks, int64_t table_cols,
+                         int64_t block_token_num, int64_t kv_lora_rank, int64_t block_stride_elems,
+                         const uint64_t* prefix_lod) {
+  if (ctx == nullptr || packed == nullptr || cache == nullptr || block_table == nullptr || qlod == nullptr ||
+      tokens <= 0 || batch <= 0 || num_blocks <= 0 || table_cols <= 0 || block_token_num <= 0 ||
+      kv_lora_rank <= 0 || block_stride_elems / block_token_num < kv_lora_rank) {
+    return -1;
+  }
+  // Whole-step sanity bound only: a row needs ceil(len / block_token_num) pages,
+  // so batch * table_cols blocks covers the step. A single over-long request still
+  // gets past this, and the kernel then skips that row silently (page >= table_cols
+  // -> continue); the per-request check that rejects it lives in StorePackedKv,
+  // which has the host LoD.
+  if (tokens > batch * table_cols * block_token_num) {
+    return -1;
+  }
+  if (prefix_lod == nullptr) {
+    return launch_sparse_mla_prefill_store_kernel(packed, cache, block_table, qlod, tokens, batch, num_blocks,
+                                                  table_cols, block_token_num, kv_lora_rank, block_stride_elems,
+                                                  ctx->xpu_stream);
+  }
+  return launch_sparse_mla_prefill_store_prefix_kernel(packed, cache, block_table, qlod, tokens, batch, num_blocks,
+                                                       table_cols, block_token_num, kv_lora_rank, block_stride_elems,
+                                                       prefix_lod, ctx->xpu_stream);
+}
+
+extern "C" int launch_sparse_mla_global_indices_kernel(const int32_t* local, int32_t* global, const int32_t* qlod,
+                                                       const int32_t* kvlod, int64_t queries, int64_t width,
+                                                       int64_t batch, void* stream);
+
+int XpuMlaGlobalIndices(void* stream, const int32_t* local, int32_t* global, const int32_t* qlod, const int32_t* kvlod,
+                        int64_t queries, int64_t width, int64_t batch) {
+  if (local == nullptr || global == nullptr || local == global || qlod == nullptr || kvlod == nullptr ||
+      queries <= 0 || width <= 0 || batch <= 0) {
+    return -1;
+  }
+  return launch_sparse_mla_global_indices_kernel(local, global, qlod, kvlod, queries, width, batch, stream);
+}
+
 template <typename T, typename TCACHE>
 int XpuMlaReshapeCachedKV(xdnn::Context* ctx, const T* kv_data, TCACHE* kv_cache, int32_t* slot_mapping,
                           int64_t num_tokens, int64_t num_blocks, int64_t kv_cache_dim, int64_t block_size) {

@@ -358,6 +358,11 @@ class ModelInput {
   Event input_ids_event;
   // PrepareATBKVCache 完成时 record。未 record 的后端不要 wait（默认 false）。
   Event h2d_atb_event;
+#ifdef ENABLE_KUNLUN
+  // Graph replay must see the paged attention/kpool H2D metas even when the
+  // ATB pack uses compute-stream AddOne and does not arm h2d_atb_event.
+  Event graph_meta_h2d_event;
+#endif
   bool h2d_atb_wait_h2d_stream_ = false;
   bool input_ids_wait_h2d_stream_ = true;
   // 昆仑不走 CUDA kv_list H2D，等 kvcache_offset_event 会等到未 record 的 event。
