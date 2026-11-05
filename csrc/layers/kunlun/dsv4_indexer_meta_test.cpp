@@ -335,6 +335,8 @@ TEST_F(Dsv4IndexerMetaTest, PartitionDcpMtpMatchesRequestMajorSingleTokenBuckets
     EXPECT_EQ(Read<int64_t>(decode[i].positions_tensor), positions[i]);
     EXPECT_EQ(decode[i].extend_len, 1u);
     EXPECT_EQ(decode[i].expanded_block_table_tensor.GetElementNumber(), 0u);
+    EXPECT_EQ(decode[i].request_seq_lens_tensor.GetElementNumber(), 0u);
+    EXPECT_TRUE(decode[i].request_seq_lens_host.empty());
     for (const auto& ratio : decode[i].ratio_metas) {
       std::vector<int32_t> lengths;
       for (const auto pos : positions[i]) lengths.push_back((pos + 1) / ratio.compress_ratio);
@@ -479,6 +481,11 @@ TEST_F(Dsv4IndexerMetaTest, DecodeBucketsAndRatiosKeepIndependentViews) {
     for (size_t q = 0; q < meta.extend_len; ++q) expected.insert(expected.end(), {7, 2, 11});
     for (size_t q = 0; q < meta.extend_len; ++q) expected.insert(expected.end(), {4, -1, -1});
     EXPECT_EQ(Read<int32_t>(meta.expanded_block_table_tensor), expected);
+    const std::vector<int32_t> request_lengths{static_cast<int32_t>(5 + meta.extend_len),
+                                               static_cast<int32_t>(2 + meta.extend_len)};
+    EXPECT_EQ(meta.request_seq_lens_host, request_lengths);
+    EXPECT_EQ(Read<int32_t>(meta.request_seq_lens_tensor), request_lengths);
+    EXPECT_NE(meta.request_seq_lens_tensor.GetPtr<void>(), meta.ratio_metas[0].seq_lens_tensor.GetPtr<void>());
     for (const auto& ratio_meta : meta.ratio_metas) {
       EXPECT_EQ(Read<int32_t>(ratio_meta.seq_lens_tensor), ratio_meta.seq_lens_host);
       EXPECT_EQ(ratio_meta.seq_lens_host.front(), 6 / ratio_meta.compress_ratio);
@@ -488,6 +495,9 @@ TEST_F(Dsv4IndexerMetaTest, DecodeBucketsAndRatiosKeepIndependentViews) {
     EXPECT_EQ(meta.layer_kv_cache_ptr_tensor.GetPtr<void>(), metas.front().layer_kv_cache_ptr_tensor.GetPtr<void>());
   }
   const auto* first_ptr = metas.front().positions_tensor.GetPtr<void>();
+  const auto* first_request_lengths = metas.front().request_seq_lens_tensor.GetPtr<void>();
+  EXPECT_NE(first_request_lengths, metas[1].request_seq_lens_tensor.GetPtr<void>());
+  EXPECT_NE(metas[1].request_seq_lens_tensor.GetPtr<void>(), metas[2].request_seq_lens_tensor.GetPtr<void>());
   owner_.ResetCursor();
   requests = {Request(7, 1)};
   requests[0].kv_from_remote = true;
@@ -497,8 +507,19 @@ TEST_F(Dsv4IndexerMetaTest, DecodeBucketsAndRatiosKeepIndependentViews) {
   Prepare(meta);
   EXPECT_EQ(meta.positions_tensor.GetPtr<void>(), first_ptr);
   EXPECT_EQ(meta.expanded_block_table_tensor.GetElementNumber(), 0u);
+  EXPECT_EQ(meta.request_seq_lens_tensor.GetElementNumber(), 0u);
+  EXPECT_TRUE(meta.request_seq_lens_host.empty());
   EXPECT_EQ(Read<int32_t>(meta.ratio_metas[0].seq_lens_tensor), (std::vector<int32_t>{8}));
   EXPECT_EQ(Read<int32_t>(meta.ratio_metas[1].seq_lens_tensor), (std::vector<int32_t>{4}));
+  owner_.ResetCursor();
+  requests = {Request(3, 6), Request(1, 6)};
+  for (auto& request : requests) request.kv_from_remote = true;
+  owner_.Partition(requests, 0, prefill, metas);
+  ASSERT_EQ(metas.size(), 1u);
+  Prepare(metas.front());
+  EXPECT_EQ(metas.front().request_seq_lens_tensor.GetPtr<void>(), first_request_lengths);
+  EXPECT_EQ(metas.front().request_seq_lens_host, (std::vector<int32_t>{9, 7}));
+  EXPECT_EQ(Read<int32_t>(metas.front().request_seq_lens_tensor), (std::vector<int32_t>{9, 7}));
 }
 
 TEST_F(Dsv4IndexerMetaTest, EmptyPrefillExposesCacheViewForDecodeOnlyBatch) {

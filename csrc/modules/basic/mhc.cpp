@@ -170,24 +170,62 @@ Status Mhc::PreShiftForwardWithNorm(const std::vector<Tensor>& input_tensors, st
   PROFILE_EVENT_SCOPE(PreShiftForwardWithNorm,
                       fmt::format("Mhc_PreShiftForwardWithNorm_seq{}", input_tensors[0].shape[0]));
 
+  const size_t token_num = input_tensors[0].shape[0];
+  {
+    CREATE_BUFFER_SCOPE(h_pre_buffer_tensors, mhc_buffers_.h_pre_buffer);
+    CREATE_BUFFER_SCOPE(h_pre_identity_tensors, mhc_buffers_.h_pre_identity_buffer);
+    h_pre_buffer_tensors[0].shape = {token_num, mhc_config_.hc_mult};
+    h_pre_identity_tensors[0].shape = {token_num, mhc_config_.hc_mult};
+    const Tensor& prev_pre = is_first_sublayer ? h_pre_identity_tensors[0] : h_pre_buffer_tensors[0];
+    auto* typed = static_cast<MhcLayer*>(mhc_layer_.get());
+    STATUS_CHECK_RETURN(
+        typed->ForwardApplyWithNormShift(&input_tensors[0], &prev_pre, &norm_weight_, &output_tensors[0]));
+  }
+  return ComputeShiftCoefficients(input_tensors[0]);
+}
+
+Status Mhc::ComputeShiftCoefficients(const Tensor& residual) {
   CREATE_BUFFER_SCOPE(mix_h_buffer_tensors, mhc_buffers_.mix_h_buffer);
   CREATE_BUFFER_SCOPE(norm_buffer_tensors, mhc_buffers_.norm_buffer);
   CREATE_BUFFER_SCOPE(h_post_buffer_tensors, mhc_buffers_.h_post_buffer);
   CREATE_BUFFER_SCOPE(h_res_buffer_tensors, mhc_buffers_.h_res_buffer);
   CREATE_BUFFER_SCOPE(h_pre_buffer_tensors, mhc_buffers_.h_pre_buffer);
-  CREATE_BUFFER_SCOPE(h_pre_identity_tensors, mhc_buffers_.h_pre_identity_buffer);
   auto* typed = static_cast<MhcLayer*>(mhc_layer_.get());
-
-  const size_t token_num = input_tensors[0].shape[0];
-  h_pre_buffer_tensors[0].shape = {token_num, mhc_config_.hc_mult};
-  h_pre_identity_tensors[0].shape = {token_num, mhc_config_.hc_mult};
-
-  const Tensor& prev_pre = is_first_sublayer ? h_pre_identity_tensors[0] : h_pre_buffer_tensors[0];
-  STATUS_CHECK_RETURN(
-      typed->ForwardApplyWithNormShift(&input_tensors[0], &prev_pre, &norm_weight_, &output_tensors[0]));
-  return typed->ForwardPreShift(&input_tensors[0], &fn_weight_, &scale_weight_, &base_weight_, &h_pre_buffer_tensors[0],
+  return typed->ForwardPreShift(&residual, &fn_weight_, &scale_weight_, &base_weight_, &h_pre_buffer_tensors[0],
                                 &h_post_buffer_tensors[0], &h_res_buffer_tensors[0], &mix_h_buffer_tensors[0],
                                 &norm_buffer_tensors[0]);
+}
+
+bool Mhc::FusePostPreWithNorm(const Tensor& residual) const {
+#ifdef ENABLE_KUNLUN
+  // P800 BF16/H5120: use separate post/pre for M=257..288.
+  return mhc_config_.hc_use_shift && residual.shape[1] == mhc_config_.hc_mult * 5120 &&
+         (residual.shape[0] <= 256 || residual.shape[0] >= 289);
+#else
+  return false;
+#endif
+}
+
+Status Mhc::PostPreShiftForwardWithNorm(std::vector<Tensor>& hidden, std::vector<Tensor>& residual) {
+  KLLM_CHECK(hidden.size() == 1 && residual.size() == 1);
+#ifdef ENABLE_KUNLUN
+  if (FusePostPreWithNorm(residual[0])) {
+    PROFILE_EVENT_SCOPE(PostPreShiftForwardWithNorm,
+                        fmt::format("Mhc_PostPreShiftForwardWithNorm_seq{}", residual[0].shape[0]));
+    {
+      CREATE_BUFFER_SCOPE(h_pre, mhc_buffers_.h_pre_buffer);
+      CREATE_BUFFER_SCOPE(h_post, mhc_buffers_.h_post_buffer);
+      CREATE_BUFFER_SCOPE(h_res, mhc_buffers_.h_res_buffer);
+      auto* typed = static_cast<MhcLayer*>(mhc_layer_.get());
+      STATUS_CHECK_RETURN(typed->ForwardPostApplyWithNormShift(&hidden[0], &h_pre[0], &h_post[0], &h_res[0],
+                                                               &norm_weight_, &residual[0], &hidden[0]));
+    }
+    // Consume pre/post/comb before stats overwrite them.
+    return ComputeShiftCoefficients(residual[0]);
+  }
+#endif
+  STATUS_CHECK_RETURN(PostForward(hidden, residual));
+  return PreShiftForwardWithNorm(residual, hidden, /*is_first_sublayer=*/false);
 }
 
 }  // namespace ksana_llm

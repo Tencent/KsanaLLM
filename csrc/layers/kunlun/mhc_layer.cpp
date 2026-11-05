@@ -325,4 +325,36 @@ Status MhcLayer::ForwardApplyShift(const Tensor* residual, const Tensor* prev_pr
   DISPATCH_BY_3_DTYPE(inter_data_type_, ApplyShiftForwardT, *residual, *prev_pre, *out);
 }
 
+template <typename T>
+Status MhcLayer::PostApplyWithNormShiftForwardT(const Tensor& hidden, const Tensor& prev_pre, const Tensor& h_post,
+                                                const Tensor& h_res, const Tensor& norm_w, Tensor& residual,
+                                                Tensor& out, const LayerExecContext& exec_ctx) {
+  KLLM_CHECK(hidden.shape.size() == 2);
+  const size_t token_num = hidden.shape[0];
+  KLLM_CHECK(hidden.shape[1] == hidden_dim_);
+  KLLM_CHECK(residual.shape.size() == 2);
+  KLLM_CHECK(residual.shape[1] == hc_mult_ * hidden_dim_);
+  KLLM_CHECK(prev_pre.shape.size() == 2);
+  KLLM_CHECK(prev_pre.shape[1] == hc_mult_);
+  KLLM_CHECK(hidden.GetPtr<void>() != residual.GetPtr<void>() && out.GetPtr<void>() != residual.GetPtr<void>());
+
+  int ret = XpuMhcPostPreWithNorm<T>(GetXdnnCtx(context_, exec_ctx), hidden.GetPtr<T>(), residual.GetPtr<T>(),
+                                     h_post.GetPtr<float>(), h_res.GetPtr<float>(), prev_pre.GetPtr<float>(),
+                                     norm_w.GetPtr<T>(), out.GetPtr<T>(), token_num, hidden_dim_, rms_norm_eps_);
+  KLLM_CHECK_WITH_INFO(ret == 0, "MhcLayer::PostApplyWithNormShiftForwardT failed");
+
+  residual.shape = {token_num, hc_mult_ * hidden_dim_};
+  residual.dtype = hidden.dtype;
+  out.shape = {token_num, hidden_dim_};
+  out.dtype = hidden.dtype;
+  return Status();
+}
+
+Status MhcLayer::ForwardPostApplyWithNormShift(const Tensor* hidden, const Tensor* prev_pre, const Tensor* h_post,
+                                               const Tensor* h_res, const Tensor* norm_w, Tensor* residual, Tensor* out,
+                                               const LayerExecContext& exec_ctx) {
+  DISPATCH_BY_3_DTYPE(inter_data_type_, PostApplyWithNormShiftForwardT, *hidden, *prev_pre, *h_post, *h_res, *norm_w,
+                      *residual, *out, exec_ctx);
+}
+
 }  // namespace ksana_llm

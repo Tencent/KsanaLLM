@@ -24,8 +24,7 @@ class DeepSeekV4DecoderLayer {
   DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, LayerCreationContext& creation_context,
                          ModelCreationConfig& model_creation_config, MhcBuffers& mhc_buffers,
                          Dsv4AttnBuffer& dsv4_attn_buffer, TensorBuffer* moe_buffer,
-                         TensorBuffer* shared_expert_inter_buffer = nullptr,
-                         TensorBuffer* shared_expert_output_buffer = nullptr,
+                         TensorBuffer* shared_expert_buffer = nullptr,
                          std::shared_ptr<CpCommunicator> cp_communicator = nullptr,
                          std::shared_ptr<DcpCommunicator> dcp_communicator = nullptr);
 
@@ -40,9 +39,7 @@ class DeepSeekV4DecoderLayer {
 
   // Whether the shared expert splits tokens like the routed experts (same chunk layout,
   // keyed off the MoE's own condition so the two can never disagree).
-  bool IsSharedTokenParallel() const {
-    return enable_full_shared_expert_ && moe_->IsTokenParallelMoeEnabled();
-  }
+  bool IsSharedTokenParallel() const { return enable_full_shared_expert_ && moe_->IsTokenParallelMoeEnabled(); }
 
   // 层边界的 TP AllReduce 能否跳过。这次 AllReduce 只在开启 TP 时才有。
   // 未开 enable_full_shared_expert：权重按 TP 切，输出仍是分片。
@@ -102,6 +99,7 @@ class DeepSeekV4DecoderLayer {
 
   MhcBuffers& mhc_buffers_;
   TensorBuffer* const moe_buffer_;
+  TensorBuffer* const shared_expert_buffer_;
 };
 
 class DeepSeekV4MtpLayer {
@@ -213,9 +211,8 @@ class DeepSeekV4Model : public CommonModel {
 
   TensorBuffer* moe_buffer_;
 
-  // Independent buffers for shared expert multi-stream parallel execution.
+  // Independent buffer for shared expert multi-stream parallel execution.
   // Shared across all layers (layers execute sequentially).
-  TensorBuffer* shared_expert_inter_buffer_ = nullptr;
-  TensorBuffer* shared_expert_output_buffer_ = nullptr;
+  TensorBuffer* shared_expert_buffer_ = nullptr;
 };
 }  // namespace ksana_llm

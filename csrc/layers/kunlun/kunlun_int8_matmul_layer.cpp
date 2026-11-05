@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "device/kunlun/kunlun_device_context_impl.h"
+#include "kernels/kunlun/moe_kernel_wrapper.h"
 #include "kernels/kunlun/quant_gemm_wrapper.h"
 #include "utils/logger.h"
 
@@ -21,6 +22,7 @@ Status KunlunInt8MatMulLayer::Init(const std::vector<std::any>& parameters, cons
   KLLM_CHECK_WITH_INFO(k_ > 0, "KunlunInt8MatMulLayer requires a positive input dimension");
   max_m_ = std::max(runtime_config.max_step_token_num, size_t{1});
   skip_quant_ = parameters.size() > 1 && std::any_cast<bool>(parameters[1]);
+  swiglu_limit_ = parameters.size() > 2 ? std::any_cast<float>(parameters[2]) : 0.f;
   // A fixed aligned offset keeps the shared layout stable as token counts change.
   constexpr size_t kAlignment = 64;
   scale_offset_ = (max_m_ * k_ + kAlignment - 1) / kAlignment * kAlignment;
@@ -39,7 +41,7 @@ template <typename T>
 Status KunlunInt8MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& output,
                                        const LayerExecContext& exec_ctx) {
   // Input convention (from Linear::Forward):
-  //   input:  x [m, k] (bf16/fp16) — activation
+  //   input: x [m, k], or fused gate/up [m, 2*k] before SwiGLU quantization.
   //   weight: w [n, k] (int8) — weight (trans_b=true, 物理 shape [N, K])
   //           weight.weight_scales → Tensor* pointing to scale [n] (fp32, per-channel)
   // Output:
@@ -47,15 +49,15 @@ Status KunlunInt8MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight
 
   KLLM_CHECK_WITH_INFO(weight.weight_scales != nullptr,
                        "KunlunInt8MatMulLayer: weight tensor must have weight_scales bound");
-  KLLM_CHECK_WITH_INFO(input.shape.size() == 2 && weight.shape.size() == 2 && input.shape[1] == k_ &&
+  KLLM_CHECK_WITH_INFO(input.shape.size() == 2 && weight.shape.size() == 2 &&
+                           (input.shape[1] == k_ || (!skip_quant_ && input.shape[1] == 2 * k_)) &&
                            weight.shape[1] == k_ && input.shape[0] <= max_m_,
                        "KunlunInt8MatMulLayer: input/weight dimensions exceed the configured workspace");
 
-  xdnn::Context* xctx = static_cast<xdnn::Context*>(
-      context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
+  xdnn::Context* xctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(GetComputeStream(exec_ctx)));
 
   int64_t m = static_cast<int64_t>(input.shape[0]);
-  int64_t k = static_cast<int64_t>(input.shape[1]);
+  int64_t k = static_cast<int64_t>(k_);
   int64_t n = static_cast<int64_t>(weight.shape[0]);
 
   // weight_scales 是**借用指针**（Linear 持有权重时会自持一份拷贝，见 modules/basic/linear.cpp）。
@@ -76,7 +78,10 @@ Status KunlunInt8MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight
   int8_t* x_int8 = workspace_buffer_->GetPtr<int8_t>();
   float* scale_x = reinterpret_cast<float*>(workspace_buffer_->GetPtr<uint8_t>() + scale_offset_);
   if (!skip_quant_) {
-    const int ret = XpuPerTokenQuantInt8<T>(xctx, input.GetPtr<T>(), x_int8, scale_x, m, k);
+    const int ret = input.shape[1] == 2 * k_
+                        ? XpuSiluAndMulQuantUnt<T>(xctx, input.GetPtr<T>(), x_int8, scale_x, m, 2 * k, m,
+                                                   /*recv_counts=*/nullptr, swiglu_limit_)
+                        : XpuPerTokenQuantInt8<T>(xctx, input.GetPtr<T>(), x_int8, scale_x, m, k);
     if (ret != 0) {
       return Status(RET_RUNTIME_FAILED,
                     fmt::format("KunlunInt8MatMulLayer: activation quantization failed, ret={}", ret));

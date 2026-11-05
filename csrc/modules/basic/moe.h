@@ -23,16 +23,16 @@ class MoE {
       MoeScaleNormMode moe_scale_norm_mode);
 
   MoE(const int& layer_idx, const std::string& up_gate_proj_weight_name, const std::string& down_proj_weight_name,
-      const std::string& e_score_correction_bias_weight_name,
-      const std::string& e_score_correction_bias_vl_weight_name, int64_t image_token_id,
-      const LayerCreationContext& creation_context, MoeScaleNormMode moe_scale_norm_mode);
+      const std::string& e_score_correction_bias_weight_name, const std::string& e_score_correction_bias_vl_weight_name,
+      int64_t image_token_id, const LayerCreationContext& creation_context, MoeScaleNormMode moe_scale_norm_mode);
 
   ~MoE();
 
   // input_ids is optional and used only for DSv4 MoE layers with hash-based
   // routing (TopKSoftplusSqrtLayer in hash mode). Pass nullptr otherwise.
   Status Forward(Tensor hidden_states, Tensor gating_output, Tensor workspace_tensor,
-                 std::vector<Tensor>& output_tensors, const Tensor* input_ids = nullptr);
+                 std::vector<Tensor>& output_tensors, const Tensor* input_ids = nullptr,
+                 const Tensor* shared_output = nullptr, LayerExecContext exec_ctx = {});
 
   // Accessors for MoE precision dump helpers; returns the per-rank loaded weight tensors.
   const Tensor& GetUpGateProjWeight() const { return up_gate_proj_weight_; }

@@ -37,6 +37,7 @@ void Dsv4IndexerMeta::Init(const RuntimeConfig& runtime_config, const BaseModelC
   positions_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT64, {max_token_num_});
   block_table_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_table_row_num_ * max_table_block_num_});
   expanded_block_table_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_ * max_table_block_num_});
+  request_seq_lens_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_table_row_num_});
   batch_indices_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
   for (size_t i = 0; i < ratio_storage_.size(); ++i) {
     max_chunked_q_tokens_[i] = ComputeIndexerMaxQChunkSize(runtime_config.max_seq_len / (i + 1), max_token_num_);
@@ -51,8 +52,8 @@ void Dsv4IndexerMeta::Init(const RuntimeConfig& runtime_config, const BaseModelC
 }
 
 void Dsv4IndexerMeta::ResetCursor() {
-  for (Tensor* tensor :
-       {&positions_tensor_, &block_table_tensor_, &expanded_block_table_tensor_, &batch_indices_tensor_}) {
+  for (Tensor* tensor : {&positions_tensor_, &block_table_tensor_, &expanded_block_table_tensor_,
+                         &request_seq_lens_tensor_, &batch_indices_tensor_}) {
     tensor->shape = {0};
   }
   for (auto& storage : ratio_storage_) {
@@ -164,6 +165,7 @@ void Dsv4IndexerMeta::BindBatchViews(const std::vector<ForwardRequest*>& request
   if (type == Dsv4IndexerBatchMeta::Type::kDecode && meta.extend_len > 1) {
     meta.expanded_block_table_tensor =
         view(expanded_block_table_tensor_, expanded_table_elements, {meta.token_num, pages});
+    meta.request_seq_lens_tensor = view(request_seq_lens_tensor_, max_table_row_num_, {requests.size()});
   } else if (type == Dsv4IndexerBatchMeta::Type::kPrefill) {
     meta.batch_indices_tensor = view(batch_indices_tensor_, max_token_num_, {meta.token_num});
   }
@@ -239,6 +241,7 @@ void Dsv4IndexerMeta::Prepare(Dsv4IndexerBatchMeta& meta, Stream& stream) {
   meta.batch_indices_host.clear();
   meta.block_table_host.assign(meta.requests.size() * pages, -1);
   meta.expanded_block_table_host.clear();
+  meta.request_seq_lens_host.clear();
   for (auto& ratio_meta : meta.ratio_metas) {
     ratio_meta.seq_lens_host.clear();
     ratio_meta.max_seq_kv = 0;
@@ -253,6 +256,9 @@ void Dsv4IndexerMeta::Prepare(Dsv4IndexerBatchMeta& meta, Stream& stream) {
     KLLM_CHECK(prefix + extend == seq);
     const size_t start = prefix + (meta.dcp_mtp_token_index >= 0 && extend > 1 ? meta.dcp_mtp_token_index : 0);
     const size_t end = meta.dcp_mtp_token_index >= 0 ? start + 1 : seq;
+    if (meta.type == Dsv4IndexerBatchMeta::Type::kDecode && meta.extend_len > 1) {
+      meta.request_seq_lens_host.push_back(static_cast<int32_t>(seq));
+    }
     for (size_t pos = start; pos < end; ++pos) {
       meta.positions_host.push_back(pos);
       for (auto& ratio_meta : meta.ratio_metas) {
@@ -271,6 +277,7 @@ void Dsv4IndexerMeta::Prepare(Dsv4IndexerBatchMeta& meta, Stream& stream) {
   Upload(meta.positions_host, meta.positions_tensor, stream);
   Upload(meta.block_table_host, meta.block_table_tensor, stream);
   Upload(meta.expanded_block_table_host, meta.expanded_block_table_tensor, stream);
+  Upload(meta.request_seq_lens_host, meta.request_seq_lens_tensor, stream);
   Upload(meta.batch_indices_host, meta.batch_indices_tensor, stream);
   for (auto& ratio_meta : meta.ratio_metas) {
     Upload(ratio_meta.seq_lens_host, ratio_meta.seq_lens_tensor, stream);

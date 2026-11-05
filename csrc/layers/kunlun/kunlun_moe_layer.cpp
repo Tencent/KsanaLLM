@@ -211,10 +211,11 @@ Status KunlunMoeLayer::SetWorkspaceBuffer(const std::shared_ptr<Tensor>& workspa
 }
 
 Status KunlunMoeLayer::Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1,
-                               const Tensor* w2, const Tensor* eplb_map, Tensor* output, Tensor* workspace,
+                               const Tensor* w2, const Tensor* shared_output, Tensor* output, Tensor* workspace,
                                const Tensor* e_score_bias, const Tensor* input_ids, const LayerExecContext& exec_ctx) {
   // Adapt the typed BaseMoeLayer interface to the vector-based ForwardT below.
-  // Kunlun ignores eplb_map / input_ids for hash gating, but it DOES support the sigmoid-routing
+  // The unused eplb_map slot carries shared_output for fused finalize.
+  // Kunlun ignores input_ids for hash gating, but it DOES support the sigmoid-routing
   // e-score-correction bias and — for the sqrtsoftplus gate — per-token VL (image-span) routing.
   // ForwardT reads the text bias from input_tensors[5] (with [4] the expert_map placeholder slot),
   // so when a bias is supplied it must be appended here. Previously the wrapper built only 4
@@ -239,21 +240,21 @@ Status KunlunMoeLayer::Forward(const Tensor* hidden_states, const Tensor* gating
   }
   std::vector<Tensor> input_tensors = {*hidden_states, *gating_output, *w1, *w2};
   if (use_e_score_correction_bias_ && e_score_bias != nullptr) {
-    input_tensors.push_back(eplb_map != nullptr ? *eplb_map : Tensor());  // [4] expert_map (ignored)
-    input_tensors.push_back(*e_score_bias);                               // [5] e_score_correction_bias
+    input_tensors.emplace_back();            // [4] expert_map (unused)
+    input_tensors.push_back(*e_score_bias);  // [5] e_score_correction_bias
   }
   std::vector<Tensor> output_tensors = {*output};
 
   Status status;
   switch (inter_data_type_) {
     case DataType::TYPE_FP16:
-      status = ForwardT<float16>(input_tensors, output_tensors, input_ids, exec_ctx);
+      status = ForwardT<float16>(input_tensors, output_tensors, input_ids, shared_output, exec_ctx);
       break;
     case DataType::TYPE_BF16:
-      status = ForwardT<bfloat16>(input_tensors, output_tensors, input_ids, exec_ctx);
+      status = ForwardT<bfloat16>(input_tensors, output_tensors, input_ids, shared_output, exec_ctx);
       break;
     case DataType::TYPE_FP32:
-      status = ForwardT<float>(input_tensors, output_tensors, input_ids, exec_ctx);
+      status = ForwardT<float>(input_tensors, output_tensors, input_ids, shared_output, exec_ctx);
       break;
     default:
       KLLM_THROW(fmt::format("{}: Unsupported Dtype type: {}.", __PRETTY_FUNCTION__, inter_data_type_));
@@ -265,7 +266,8 @@ Status KunlunMoeLayer::Forward(const Tensor* hidden_states, const Tensor* gating
 
 template <typename T>
 Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
-                                const Tensor* input_ids, const LayerExecContext& exec_ctx) {
+                                const Tensor* input_ids, const Tensor* shared_output_tensor,
+                                const LayerExecContext& exec_ctx) {
   // Input tensors:
   //   [0] hidden_states [num_tokens, hidden_units]
   //   [1] gating_output [num_tokens, num_experts]
@@ -323,9 +325,10 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
     e_score_bias = input_tensors[5].GetPtr<float>();
   }
 
-  xdnn::Context* ctx = static_cast<xdnn::Context*>(
-      context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
+  xdnn::Context* ctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(GetComputeStream(exec_ctx)));
   const int64_t ncluster = ctx->ncluster();
+
+  const T* shared_output = shared_output_tensor != nullptr ? shared_output_tensor->GetPtr<T>() : nullptr;
 
   // Activation type and gated-ness, validated and cached in Init (params_ never changes after Init).
   const ActivationType act_type = act_type_;
@@ -333,8 +336,8 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   // gpt_moe only (the sole non-gated GELU MoE): the ep==1 MoE epilogue consumes the float routing scores
   // directly, with no float->T cast, via XpuMoeFfnPostFusionFloatScore (moe_ffn_post_fusion's score dtype
   // is a separate template parameter, so this needs no change to the TopK or the score buffer). Read
-  // only by the ep==1 post-fusion call below — the ep>1 and W4A8 paths keep the shared cast-based
-  // wrapper, so no other model's numerics change.
+  // only by the ep==1 post-fusion call below. EP uses float scores; gated W4A8 keeps the
+  // activation-dtype score cast on ep==1, so other models retain their score precision.
   const bool no_cast_post_fusion = (act_type == ActivationType::Gelu);
   // Expert FC1 output width: gated SwiGLU emits a fused gate|up projection (2*I), non-gated GELU emits
   // a single up-projection (I). Computed once here and reused by both the ep==1 and ep>1 FC1 calls.
@@ -395,6 +398,22 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   T* act_out = buffer2;
   T* fc2_out = buffer1;
 
+  auto finalize = [&](const T* expert_output) {
+    if (shared_output != nullptr) {
+      Stream& stream = exec_ctx.stream ? *exec_ctx.stream : context_->device->GetPrimaryComputeStream();
+      StreamWaitEvent(stream, context_->device->GetComputeSyncEvent());
+    }
+    if (ep_size_ > 1) {
+      return XpuMoeEpFfnPostFusion<T, int>(ctx, expert_output, moe_index, topk_scores, output, m, H, K, shared_output);
+    }
+    if (no_cast_post_fusion) {
+      return XpuMoeFfnPostFusionFloatScore<T, int>(ctx, expert_output, moe_index, topk_scores, output, m, H, K,
+                                                   shared_output);
+    }
+    return XpuMoeFfnPostFusionF32Score<T, int>(ctx, expert_output, moe_index, topk_scores, output, m, H, K,
+                                               shared_output);
+  };
+
   int ret;
 
   // ═══ Step 1: Scoring + TopK routing ═══
@@ -423,7 +442,7 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
     const int32_t* vl_mask = nullptr;
     if (exec_ctx.vl_correction_bias != nullptr) {
       xpytorch::xpu::api::Context* xpuctx = static_cast<xpytorch::xpu::api::Context*>(
-          context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
+          context_->device->ext->GetXpuKernelContext(GetComputeStream(exec_ctx)));
       ret = XpuMoeImageMask(xpuctx, ctx, input_ids->GetPtr<int32_t>(), image_mask,
                             static_cast<int32_t>(exec_ctx.image_token_id), m);
       if (ret != 0) {
@@ -534,7 +553,7 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
       if (ret != 0) return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: INT8 FC2 failed (ret={})", ret));
 
       // Step 6: Post-fusion — gpt_moe consumes the float routing scores directly (no cast).
-      ret = XpuMoeFfnPostFusionFloatScore<T, int>(ctx, fc2_out, moe_index, topk_scores, output, m, H, K);
+      ret = finalize(fc2_out);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: INT8 PostFusion failed");
     }  // end if constexpr (!float)
   } else if (is_w4a8_quantized_) {
@@ -557,9 +576,9 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
         }
       } else {
         // Step 2+3a: EP fused pre-sort + INT8 quantization
-        ret = XpuMoeEpPreSortedQuant2d<T, int>(ctx, hidden_states, topk_indices, block_stat, sorted_int8,
-                                               moe_index, expert_m, lod, act_scale1, m, H, E_total, K, ncluster,
-                                               ep_size_, ep_rank_);
+        ret =
+            XpuMoeEpPreSortedQuant2d<T, int>(ctx, hidden_states, topk_indices, block_stat, sorted_int8, moe_index,
+                                             expert_m, lod, act_scale1, m, H, E_total, K, ncluster, ep_size_, ep_rank_);
         if (ret != 0) {
           return Status(RET_RUNTIME_FAILED,
                         fmt::format("KunlunMoeLayer: W4A8 EpPreSortedQuant2d failed (ret={})", ret));
@@ -573,8 +592,8 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
       const int64_t fc_topk = (ep_size_ > 1) ? 1 : K;
 
       // Step 3b: Expert FC1 (gate_up projection) via wrapper
-      ret = XpuMoeW4A8FcFusion<T, int>(ctx, sorted_int8, w1_ptr, fc1_out, act_scale1, w1_scale, fc_tokens,
-                                       fc_topk, m * K, 2 * I, H, E, moe_index, lod);
+      ret = XpuMoeW4A8FcFusion<T, int>(ctx, sorted_int8, w1_ptr, fc1_out, act_scale1, w1_scale, fc_tokens, fc_topk,
+                                       m * K, 2 * I, H, E, moe_index, lod);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: W4A8 FC1 failed (ret={})", ret));
 
       // Step 4+5a: SwiGLU + INT8 quant via the wrapper. The wrapper forwards limit to
@@ -590,12 +609,8 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
                                        H, I, E, moe_index, lod);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: W4A8 FC2 failed (ret={})", ret));
 
-      // Step 6: weighted reduce. ep_size == 1 uses the same post-fusion as klx_fused_moe.
-      if (ep_size_ == 1) {
-        ret = XpuMoeFfnPostFusionF32Score<T, int>(ctx, fc2_out, moe_index, topk_scores, output, m, H, K);
-      } else {
-        ret = XpuMoeEpFfnPostFusion<T, int>(ctx, fc2_out, moe_index, topk_scores, output, m, H, K);
-      }
+      // Step 6: weighted reduce, optionally seeded with the shared output.
+      ret = finalize(fc2_out);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: W4A8 PostFusion failed");
     }  // end if constexpr (!float)
   } else {
@@ -643,11 +658,7 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
 
       // Step 6: Post-fusion. gpt_moe consumes the float scores directly (no float->T cast, no scratch);
       // every other model keeps the shared cast-based wrapper (klx_fused_moe版本，处理float score).
-      if (no_cast_post_fusion) {
-        ret = XpuMoeFfnPostFusionFloatScore<T, int>(ctx, fc2_dst, moe_index, topk_scores, output, m, H, K);
-      } else {
-        ret = XpuMoeFfnPostFusionF32Score<T, int>(ctx, fc2_dst, moe_index, topk_scores, output, m, H, K);
-      }
+      ret = finalize(fc2_dst);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: BF16 PostFusion failed");
 
     } else {
@@ -685,7 +696,7 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
       if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: BF16 FC2 failed");
 
       // Step 6: EP post-fusion (weighted scatter-add)
-      ret = XpuMoeEpFfnPostFusion<T, int>(ctx, fc2_dst, moe_index, topk_scores, output, m, H, K);
+      ret = finalize(fc2_dst);
       if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: BF16 PostFusion failed");
     }
   }

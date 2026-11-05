@@ -31,6 +31,7 @@ class KunlunInt8MatMulLayer : public MatMulBaseLayer {
   size_t k_ = 0;
   size_t scale_offset_ = 0;
   bool skip_quant_ = false;
+  float swiglu_limit_ = 0.f;
 };
 
 }  // namespace ksana_llm

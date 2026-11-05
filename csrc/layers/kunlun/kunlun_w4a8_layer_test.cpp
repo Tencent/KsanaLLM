@@ -3469,13 +3469,12 @@ TEST_F(KunlunW4A8LayerTest, MoeW4A8LayerForwardEp8) {
                 context_->device->GetMemoryManageStream());
     StreamSynchronize(context_->device->GetMemoryManageStream());
   }
-  // eplb_map is ignored on Kunlun; workspace param is unused (buffer carved from workspace_buffer_
-  // set via SetWorkspaceBuffer above). e_score_correction_bias is consumed (use_e_score_..._bias=true).
-  Tensor eplb_map(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {1});
+  // The reused eplb_map slot is null without shared fusion. Workspace is unused;
+  // scratch comes from SetWorkspaceBuffer above. The correction bias is consumed.
   Tensor dummy_ws(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {1});
   std::vector<Tensor> outputs = {output_tensor};
 
-  Status status = layer.Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor, &eplb_map, &outputs[0],
+  Status status = layer.Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor, nullptr, &outputs[0],
                                 &dummy_ws, &bias_tensor);
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
   ASSERT_TRUE(status.OK()) << "KunlunMoeLayer W4A8 ep=8 Forward failed: " << status.ToString();
@@ -3511,7 +3510,7 @@ TEST_F(KunlunW4A8LayerTest, MoeW4A8LayerForwardEp8) {
     queued_outputs.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
                                 std::vector<size_t>{std::max(tokens, size_t{1}), kHidden});
     ASSERT_TRUE(layer
-                    .Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor, &eplb_map, &queued_outputs.back(),
+                    .Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor, nullptr, &queued_outputs.back(),
                              &dummy_ws, &bias_tensor)
                     .OK());
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -3525,7 +3524,7 @@ TEST_F(KunlunW4A8LayerTest, MoeW4A8LayerForwardEp8) {
     hidden_tensor.shape[0] = token_counts[i];
     gating_tensor.shape[0] = token_counts[i];
     ASSERT_TRUE(layer
-                    .Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor, &eplb_map, &queued_outputs[i],
+                    .Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor, nullptr, &queued_outputs[i],
                              &dummy_ws, &bias_tensor)
                     .OK());
   }
@@ -3612,13 +3611,12 @@ TEST_F(KunlunW4A8LayerTest, MoeBf16LayerForwardEp1) {
   auto ws_buffer = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, std::vector<size_t>{ws_bytes});
   layer.SetWorkspaceBuffer(ws_buffer);
 
-  Tensor eplb_map(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {1});
   Tensor dummy_ws(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {1});
   std::vector<Tensor> outputs = {output_tensor};
 
   // No e_score bias in the BF16 baseline path (use_e_score_correction_bias=false).
   Status status =
-      layer.Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor, &eplb_map, &outputs[0], &dummy_ws);
+      layer.Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor, nullptr, &outputs[0], &dummy_ws);
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
   ASSERT_TRUE(status.OK()) << "KunlunMoeLayer BF16 ep=1 Forward failed: " << status.ToString();
 

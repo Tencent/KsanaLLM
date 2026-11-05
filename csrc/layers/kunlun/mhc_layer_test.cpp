@@ -4,10 +4,13 @@
 
 #include <algorithm>
 #include <any>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <random>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "configure/context.h"
@@ -15,6 +18,9 @@
 #include "device/device_context.h"
 #include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
 #include "layers/mhc_layer.h"
+#include "models/base/base_weight.h"
+#include "models/deepseek_v4/deepseek_v4_config.h"
+#include "modules/basic/mhc.h"
 #include "test.h"
 
 namespace ksana_llm {
@@ -292,6 +298,186 @@ TEST_F(MhcLayerKunlunTest, FinalForwardRejectsInvalidHeadShape) {
   Tensor out(LOCATION_DEVICE, TYPE_BF16, {1, kHidden});
 
   EXPECT_THROW(layer.ForwardFinal(&hidden, &fn, &unused, &unused, &out, &unused, &unused), std::runtime_error);
+}
+
+constexpr size_t kFusionHidden = 5120;
+
+class BoundaryWeights : public BaseWeight {
+ public:
+  Tensor GetModelWeights(const std::string& name) override { return weights_map_.at(name); }
+  void Add(const std::string& name, Tensor tensor) { weights_map_.emplace(name, std::move(tensor)); }
+};
+
+class MhcPostPreTest : public MhcLayerKunlunTest, public testing::WithParamInterface<size_t> {
+ protected:
+  void SetUp() override {
+    MhcLayerKunlunTest::SetUp();
+    runtime_config_.max_step_token_num = GetParam();
+    config_.hidden_units = kFusionHidden;
+    config_.layernorm_eps = 1e-6f;
+    config_.mhc = &config_.mhc_config;
+    config_.mhc_config.hc_mult = kHcMult;
+    config_.mhc_config.hc_sinkhorn_iters = 20;
+    config_.mhc_config.hc_eps = 1e-6f;
+    config_.mhc_config.hc_use_shift = true;
+  }
+
+  void ExpectBf16Close(const Tensor& got, const Tensor& reference, double tolerance, bool exact) {
+    ASSERT_EQ(got.shape, reference.shape);
+    auto actual = Download<uint16_t>(got, got.GetElementNumber());
+    auto expected = Download<uint16_t>(reference, reference.GetElementNumber());
+    ASSERT_EQ(actual.size(), expected.size());
+    if (exact) {
+      EXPECT_EQ(actual, expected);
+      return;
+    }
+    double error = 0, norm = 0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+      const double a = kunlun_host::HalfToFp32<bfloat16>(actual[i]);
+      const double b = kunlun_host::HalfToFp32<bfloat16>(expected[i]);
+      ASSERT_TRUE(std::isfinite(a));
+      error += (a - b) * (a - b);
+      norm += b * b;
+    }
+    EXPECT_LT(std::sqrt(error / std::max(norm, 1e-30)), tolerance);
+  }
+
+  std::shared_ptr<BoundaryWeights> MakeWeights() {
+    auto weights = std::make_shared<BoundaryWeights>();
+    for (size_t stage = 0; stage < 2; ++stage) {
+      const std::string prefix = stage == 0 ? "first" : "next";
+      std::vector<float> fn(kMixes * kHcMult * kFusionHidden, 0.f), base(kMixes);
+      for (size_t row = 0; row < kMixes; ++row) {
+        fn[row * kHcMult * kFusionHidden + (row * 71 + stage * 17) % (kHcMult * kFusionHidden)] = 0.5f;
+        base[row] = 0.025f * (static_cast<float>(row) - 12.f);
+      }
+      std::vector<uint16_t> norm(kFusionHidden);
+      for (size_t i = 0; i < norm.size(); ++i) {
+        norm[i] = kunlun_host::Fp32ToBf16Rounded(stage == 0 ? 0.7f : (i % 2 ? 1.3f : -0.4f));
+      }
+      weights->Add(prefix + "_fn", Upload(fn, TYPE_FP32, {kMixes, kHcMult * kFusionHidden}));
+      weights->Add(prefix + "_base", Upload(base, TYPE_FP32, {kMixes}));
+      weights->Add(prefix + "_scale", Upload(std::vector<float>{0.1f, 0.2f, 0.3f}, TYPE_FP32, {3}));
+      weights->Add(prefix + "_norm", Upload(norm, TYPE_BF16, {kFusionHidden}));
+    }
+    return weights;
+  }
+
+  DeepSeekV4Config config_;
+  std::mt19937 rng_{20261104};
+};
+
+TEST_P(MhcPostPreTest, PostPreMatchesSeparateStagesAcrossConsecutiveBoundaries) {
+  const size_t tokens = GetParam();
+  SCOPED_TRACE(testing::Message() << "tokens=" << tokens);
+  auto weights = MakeWeights();
+  LayerCreationContext creation;
+  creation.base_cfg = &config_;
+  creation.context = context_;
+  creation.runtime_config = runtime_config_;
+  creation.base_weight = weights;
+  creation.rank = 0;
+  creation.workspace_mgr = std::make_shared<LayerWorkspaceManager>(0);
+  BufferManager reference_manager, fused_manager;
+  reference_manager.SetRank(0);
+  fused_manager.SetRank(0);
+  MhcBuffers reference_buffers{}, fused_buffers{};
+  ASSERT_TRUE(Mhc::CreateBuffers(&reference_manager, config_.mhc_config, runtime_config_, reference_buffers).OK());
+  ASSERT_TRUE(Mhc::CreateBuffers(&fused_manager, config_.mhc_config, runtime_config_, fused_buffers).OK());
+  Mhc first_reference("first", creation, reference_buffers, "first_norm");
+  Mhc next_reference("next", creation, reference_buffers, "next_norm");
+  Mhc first_fused("first", creation, fused_buffers, "first_norm");
+  Mhc next_fused("next", creation, fused_buffers, "next_norm");
+
+  auto residual_bits = MhcRandomBf16(rng_, tokens * kHcMult * kFusionHidden, 1.f);
+  std::vector<Tensor> residual_reference{Upload(residual_bits, TYPE_BF16, {tokens, kHcMult * kFusionHidden})};
+  std::vector<Tensor> residual_fused{Upload(residual_bits, TYPE_BF16, {tokens, kHcMult * kFusionHidden})};
+  std::vector<Tensor> scratch_reference{Tensor(LOCATION_DEVICE, TYPE_BF16, {tokens, kFusionHidden})};
+  std::vector<Tensor> scratch_fused{Tensor(LOCATION_DEVICE, TYPE_BF16, {tokens, kFusionHidden})};
+  // Seed the shared coefficients through the real first-sublayer identity path.
+  ASSERT_TRUE(first_reference.PreShiftForwardWithNorm(residual_reference, scratch_reference, true).OK());
+  ASSERT_TRUE(first_fused.PreShiftForwardWithNorm(residual_fused, scratch_fused, true).OK());
+  ExpectBf16Close(scratch_fused[0], scratch_reference[0], 0, true);
+
+  const bool eligible = tokens <= 256 || tokens >= 289;
+  // Two boundaries exercise both directions, with different norm weights and
+  // nonconstant stats. The fused sublayer output aliases its next normed input.
+  for (size_t stage = 0; stage < 2; ++stage) {
+    SCOPED_TRACE(stage);
+    auto x_bits = MhcRandomBf16(rng_, tokens * kFusionHidden, 1.f);
+    std::vector<Tensor> x_reference{Upload(x_bits, TYPE_BF16, {tokens, kFusionHidden})};
+    std::vector<Tensor> x_fused{Upload(x_bits, TYPE_BF16, {tokens, kFusionHidden})};
+    Mhc& reference = stage == 0 ? next_reference : first_reference;
+    Mhc& fused = stage == 0 ? next_fused : first_fused;
+    ASSERT_TRUE(reference.PostForward(x_reference, residual_reference).OK());
+    ASSERT_TRUE(reference.PreShiftForwardWithNorm(residual_reference, scratch_reference, false).OK());
+    ASSERT_TRUE(fused.PostPreShiftForwardWithNorm(x_fused, residual_fused).OK());
+    ExpectBf16Close(residual_fused[0], residual_reference[0], 0.001, !eligible);
+    ExpectBf16Close(x_fused[0], scratch_reference[0], 0.01, !eligible);
+    for (auto buffers : {std::pair{fused_buffers.h_pre_buffer, reference_buffers.h_pre_buffer},
+                         std::pair{fused_buffers.h_post_buffer, reference_buffers.h_post_buffer},
+                         std::pair{fused_buffers.h_res_buffer, reference_buffers.h_res_buffer}}) {
+      TensorBufferScope actual_scope(buffers.first, "actual coefficients");
+      TensorBufferScope expected_scope(buffers.second, "reference coefficients");
+      auto actual = Download<float>(actual_scope.GetTensors()[0], actual_scope.GetTensors()[0].GetElementNumber());
+      auto expected =
+          Download<float>(expected_scope.GetTensors()[0], expected_scope.GetTensors()[0].GetElementNumber());
+      MhcExpectNear(actual, expected, 2e-4f);
+    }
+  }
+  // The final fold must consume the last newly-published pre, without another norm.
+  ASSERT_TRUE(first_reference.FinalShiftForward(residual_reference, scratch_reference).OK());
+  ASSERT_TRUE(first_fused.FinalShiftForward(residual_fused, scratch_fused).OK());
+  ExpectBf16Close(scratch_fused[0], scratch_reference[0], 0.01, !eligible);
+}
+
+INSTANTIATE_TEST_SUITE_P(TokenRoutes, MhcPostPreTest,
+                         testing::Values(size_t{1}, size_t{256}, size_t{257}, size_t{288}, size_t{289}, size_t{320},
+                                         size_t{321}, size_t{384}, size_t{511}, size_t{512}, size_t{1025}));
+
+TEST_F(MhcLayerKunlunTest, PostPreSupportsFp16InPlace) {
+  runtime_config_.inter_data_type = TYPE_FP16;
+  MhcLayer layer;
+  ASSERT_TRUE(layer.Init(Params(kHcMult, kFusionHidden), runtime_config_, context_, 0).OK());
+  for (const size_t tokens : {size_t{1}, size_t{289}}) {
+    SCOPED_TRACE(tokens);
+    Tensor hidden = Upload(std::vector<uint16_t>(tokens * kFusionHidden, kunlun_host::Fp32ToHalf<float16>(1.f)),
+                           TYPE_FP16, {tokens, kFusionHidden});
+    Tensor residual =
+        Upload(std::vector<uint16_t>(tokens * kHcMult * kFusionHidden, kunlun_host::Fp32ToHalf<float16>(2.f)),
+               TYPE_FP16, {tokens, kHcMult * kFusionHidden});
+    Tensor norm = Upload(std::vector<uint16_t>(kFusionHidden, kunlun_host::Fp32ToHalf<float16>(0.5f)), TYPE_FP16,
+                         {kFusionHidden});
+    Tensor pre = Upload(std::vector<float>(tokens * kHcMult, 0.25f), TYPE_FP32, {tokens, kHcMult});
+    Tensor post = Upload(std::vector<float>(tokens * kHcMult, 0.5f), TYPE_FP32, {tokens, kHcMult});
+    std::vector<float> identity(tokens * kHcMult * kHcMult, 0.f);
+    for (size_t t = 0; t < tokens; ++t) {
+      for (size_t i = 0; i < kHcMult; ++i) identity[(t * kHcMult + i) * kHcMult + i] = 1.f;
+    }
+    Tensor comb = Upload(identity, TYPE_FP32, {tokens, kHcMult * kHcMult});
+    ASSERT_TRUE(layer.ForwardPostApplyWithNormShift(&hidden, &pre, &post, &comb, &norm, &residual, &hidden).OK());
+    EXPECT_EQ(Download<uint16_t>(residual, residual.GetElementNumber()),
+              std::vector<uint16_t>(residual.GetElementNumber(), kunlun_host::Fp32ToHalf<float16>(2.5f)));
+    EXPECT_EQ(Download<uint16_t>(hidden, hidden.GetElementNumber()),
+              std::vector<uint16_t>(hidden.GetElementNumber(), kunlun_host::Fp32ToHalf<float16>(0.5f)));
+  }
+}
+
+TEST_F(MhcLayerKunlunTest, PostPreEmptyBatchPreservesStorage) {
+  MhcLayer layer;
+  ASSERT_TRUE(layer.Init(Params(kHcMult, kFusionHidden), runtime_config_, context_, 0).OK());
+  Tensor hidden(LOCATION_DEVICE, TYPE_BF16, {1, kFusionHidden});
+  Tensor norm(LOCATION_DEVICE, TYPE_BF16, {kFusionHidden});
+  Tensor pre(LOCATION_DEVICE, TYPE_FP32, {1, kHcMult});
+  Tensor post(LOCATION_DEVICE, TYPE_FP32, {1, kHcMult});
+  Tensor comb(LOCATION_DEVICE, TYPE_FP32, {1, kHcMult * kHcMult});
+  const std::vector<uint16_t> sentinel(kHcMult * kFusionHidden, 0x1234);
+  Tensor residual = Upload(sentinel, TYPE_BF16, {1, kHcMult * kFusionHidden});
+  hidden.shape[0] = residual.shape[0] = pre.shape[0] = post.shape[0] = comb.shape[0] = 0;
+  ASSERT_TRUE(layer.ForwardPostApplyWithNormShift(&hidden, &pre, &post, &comb, &norm, &residual, &hidden).OK());
+  EXPECT_EQ(hidden.shape, (std::vector<size_t>{0, kFusionHidden}));
+  EXPECT_EQ(residual.shape, (std::vector<size_t>{0, kHcMult * kFusionHidden}));
+  EXPECT_EQ(Download<uint16_t>(residual, sentinel.size()), sentinel);
 }
 
 }  // namespace ksana_llm

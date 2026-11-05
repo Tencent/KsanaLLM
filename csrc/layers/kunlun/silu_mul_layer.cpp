@@ -30,7 +30,7 @@ Status SiluMulLayer::Init(const std::vector<std::any>& parameters, const Runtime
 
 template <typename T>
 Status SiluMulLayer::ForwardFusedT(const Tensor& fused_gate_up, Tensor& output, const LayerExecContext& exec_ctx) {
-  void* stream = context_->device->GetPrimaryComputeStream().Get();
+  void* stream = GetComputeStream(exec_ctx);
   xdnn::Context* xctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(stream));
 
   // Row-based split: fused_gate_up [m, 2*n] -> output [m, n]
@@ -66,7 +66,7 @@ template <typename T>
 Status SiluMulLayer::ForwardSplitT(const Tensor& gate, const Tensor& up, Tensor& output,
                                    const LayerExecContext& exec_ctx) {
   namespace xpukernel = xpytorch::xpu::api;
-  void* stream = context_->device->GetPrimaryComputeStream().Get();
+  void* stream = GetComputeStream(exec_ctx);
   auto* xpuctx = static_cast<xpukernel::Context*>(context_->device->ext->GetXpuKernelContext(stream));
 
   // Two-input mode: output = silu(gate) * up

@@ -140,9 +140,12 @@ int XpuMoeFfnPostFusion(xdnn::Context* ctx, const T* expert_hidden, const TID* m
 
 // moe_ffn_post_fusion with float topk_score (不要求 score 与 data 类型一致)
 // 内部自动处理 float → T 的 cast（对齐 xsglang 的 klx_fused_moe 逻辑）
+// With shared_output, reuse the EP post-fusion kernel on the same sorted-row
+// index layout, retaining the single-card score cast.
 template <typename T, typename TID>
 int XpuMoeFfnPostFusionF32Score(xdnn::Context* ctx, const T* expert_hidden, const TID* moe_index,
-                                const float* topk_score, T* y, int64_t m, int64_t n, int64_t topk);
+                                const float* topk_score, T* y, int64_t m, int64_t n, int64_t topk,
+                                const T* shared_output = nullptr);
 
 // moe_ffn_post_fusion consuming float topk_score WITHOUT casting it to T. moe_ffn_post_fusion's score
 // dtype (TN) is a separate template parameter, so a (T, TID, TD=float, TN=float) instantiation exists
@@ -153,7 +156,8 @@ int XpuMoeFfnPostFusionF32Score(xdnn::Context* ctx, const T* expert_hidden, cons
 // gpt_moe (see KunlunMoeLayer), which keeps the routing weights in float and skips the cast.
 template <typename T, typename TID>
 int XpuMoeFfnPostFusionFloatScore(xdnn::Context* ctx, const T* expert_hidden, const TID* moe_index,
-                                  const float* topk_score, T* y, int64_t m, int64_t n, int64_t topk);
+                                  const float* topk_score, T* y, int64_t m, int64_t n, int64_t topk,
+                                  const T* shared_output = nullptr);
 
 // ── xblas MoE FC wrapper ─────────────────────────────────────────────────────
 
@@ -245,9 +249,10 @@ int XpuSiluAndMulQuantUnt(xdnn::Context* ctx, const T* x, int8_t* y, float* scal
                           const int32_t* recv_counts, float limit = 0.0f);
 
 // moe_ep_ffn_post_fusion with float topk_score: EP-aware weighted reduce
-// Wraps infer_ops::moe_ep_ffn_post_fusion with float routing scores.
+// Optional shared_output is added in the same pass. The caller must establish
+// its stream dependency before launching.
 template <typename T, typename TID>
 int XpuMoeEpFfnPostFusion(xdnn::Context* ctx, const T* expert_hidden, const TID* moe_index, const float* topk_score,
-                          T* y, int64_t m, int64_t n, int64_t topk);
+                          T* y, int64_t m, int64_t n, int64_t topk, const T* shared_output = nullptr);
 
 }  // namespace ksana_llm

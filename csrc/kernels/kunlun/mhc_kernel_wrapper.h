@@ -63,6 +63,13 @@ template <typename T, typename TM>
 int XpuMhcPostFusion(xdnn::Context* ctx, const T* x, const T* residual, const TM* post_mix, const TM* comb_mix, T* out,
                      int64_t num_tokens, int64_t hidden_size, int64_t hc_mult);
 
+// Shifted boundary: update residual in place and collapse it with the already-known pre,
+// using the next sublayer's RMSNorm weight. x and normed may alias; residual and normed must not.
+template <typename T>
+int XpuMhcPostPreWithNorm(xdnn::Context* ctx, const T* x, T* residual, const float* post_mix, const float* comb_mix,
+                          const float* pre_mix, const T* norm_weight, T* normed, int64_t num_tokens,
+                          int64_t hidden_size, float eps);
+
 // Final head: RMS-rescale from the residual itself, sigmoid pre over the first hc_mult mix columns, and
 // collapse residual to [num_tokens, hidden_size]. gemm_out is [num_tokens, hc_mult] (fn rows 0..hc_mult-1).
 template <typename T>
@@ -70,7 +77,7 @@ int XpuMhcHeadBigFuse(xdnn::Context* ctx, const T* residual, const float* gemm_o
                       const float* hc_base, T* out, int64_t num_tokens, int64_t hidden_size, int64_t hc_mult,
                       float rms_eps, float hc_eps);
 
-// fp32 activations: infer_ops ships no fp32 kernel for these five stages. The explicit specializations are declared
+// fp32 activations: infer_ops ships no fp32 kernel for these stages. The explicit specializations are declared
 // here so every caller sees them, and they are defined in mhc_kernel_wrapper.cpp to fail with a clear message. The
 // dispatch in mhc_layer.cpp keeps its float branch; no vendor symbol is referenced for float.
 template <>
@@ -95,6 +102,11 @@ template <>
 int XpuMhcPostFusion<float, float>(xdnn::Context* ctx, const float* x, const float* residual, const float* post_mix,
                                    const float* comb_mix, float* out, int64_t num_tokens, int64_t hidden_size,
                                    int64_t hc_mult);
+
+template <>
+int XpuMhcPostPreWithNorm<float>(xdnn::Context* ctx, const float* x, float* residual, const float* post_mix,
+                                 const float* comb_mix, const float* pre_mix, const float* norm_weight, float* normed,
+                                 int64_t num_tokens, int64_t hidden_size, float eps);
 
 template <>
 int XpuMhcHeadBigFuse<float>(xdnn::Context* ctx, const float* residual, const float* gemm_out, const float* hc_scale,

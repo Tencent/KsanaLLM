@@ -24,8 +24,7 @@ class DeepSeekV3DecoderLayer {
  public:
   DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, LayerCreationContext& creation_context,
                          ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers, TensorBuffer* moe_buffer,
-                         TensorBuffer* shared_expert_inter_buffer = nullptr,
-                         TensorBuffer* shared_expert_output_buffer = nullptr);
+                         TensorBuffer* shared_expert_buffer = nullptr);
 
   ~DeepSeekV3DecoderLayer() = default;
   // The *previous* layer's deferred-FFN predicate, consumed in this layer's pre-attention
@@ -54,9 +53,7 @@ class DeepSeekV3DecoderLayer {
 
   // Whether the shared expert splits tokens like the routed experts (same chunk layout,
   // keyed off the MoE's own condition so the two can never disagree).
-  bool IsSharedTokenParallel() const {
-    return enable_full_shared_expert_ && moe_->IsTokenParallelMoeEnabled();
-  }
+  bool IsSharedTokenParallel() const { return enable_full_shared_expert_ && moe_->IsTokenParallelMoeEnabled(); }
 
   void AcquireMoeBuffers(ForwardingContext& forwarding_context);
   void ReleaseMoeBuffers();
@@ -105,6 +102,7 @@ class DeepSeekV3DecoderLayer {
 
   MlaBuffers& mla_buffers_;
   TensorBuffer* const moe_buffer_;
+  TensorBuffer* const shared_expert_buffer_;
 
   std::vector<Tensor> distributed_device_buffer_;
   std::vector<Tensor> distributed_device_buffer_prefill_;
@@ -179,9 +177,8 @@ class DeepSeekV3Model : public CommonModel {
   MlaBuffers mla_buffers_;
   TensorBuffer* moe_buffer_;
 
-  // SBO: independent buffers shared across all DSv3 MoE decoder layers.
+  // SBO: independent buffer shared across all DSv3 MoE decoder layers.
   // Allocated only when SHARED_EXPERT_PARALLEL=1 or SHARED_EXPERT_DISPATCH_OVERLAP=1.
-  TensorBuffer* shared_expert_inter_buffer_ = nullptr;
-  TensorBuffer* shared_expert_output_buffer_ = nullptr;
+  TensorBuffer* shared_expert_buffer_ = nullptr;
 };
 }  // namespace ksana_llm

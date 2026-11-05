@@ -25,9 +25,6 @@ inline void CheckCudaCompatError(cudaError_t result, const char* operation) {
   }
 }
 
-// H2D transfers at or above this size use the synchronous staging path; see MemcpyAsyncT.
-inline constexpr size_t kSyncH2dThreshold = 128ULL * 1024 * 1024;
-
 // Slice `count` bytes into kMaxDmaChunkSize-sized pieces and invoke
 // `copy_chunk(dst_i, src_i, chunk_i)` for each — shared by the sync/async
 // Memcpy paths so we don't duplicate the chunking loop.
@@ -313,19 +310,6 @@ void MemcpyAsyncT<DEVICE_TYPE_KUNLUN>(void* dst, const void* src, size_t count, 
     return;
   }
   // See kMaxDmaChunkSize in kunlun_device.h for the SG-entry rationale.
-  // A large H2D copy issued straight from pageable host memory is rejected by the XPU runtime
-  // with -707 (invalid parameter) -- e.g. the 1M-position fp32 RoPE tables built at init, which
-  // are 256 MiB and live in a std::vector. Splitting does not help (64 MiB pieces fail the same
-  // way), so the transfer itself is not the problem: only xpu_memcpy stages through the runtime's
-  // own bounce buffer. Those init-time table uploads are one-off, so they take the synchronous
-  // path; per-tensor weight copies stay async.
-  if (kind == MEMCPY_HOST_TO_DEVICE && count >= kSyncH2dThreshold) {
-    KLLM_LOG_INFO << "MemcpyAsyncT: " << count << " bytes H2D, using the synchronous staging path";
-    SplitAndCopyDma(dst, src, count, [&](void* d, const void* s, size_t n) {
-      XPU_CHECK(xpu_memcpy(d, s, n, GetXpuMemcpyKind(kind)));
-    });
-    return;
-  }
   if (count >= kMaxDmaChunkSize) {
     KLLM_LOG_INFO << "MemcpyAsyncT: splitting " << count << " bytes into "
                   << ((count + kMaxDmaChunkSize - 1) / kMaxDmaChunkSize) << " chunks";

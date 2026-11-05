@@ -26,6 +26,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "configure/env_setup.h"
 #include "device/common_device.h"
 #include "device/device_types.h"
 #include "device/kunlun/kunlun_device_context_impl.h"
@@ -54,6 +55,22 @@
 #include "utils/status.h"
 
 namespace ksana_llm {
+
+namespace {
+
+// This target uses gtest_main, so inject the defaults normally set by tests/test.cpp
+// before any test touches device memory (including CUDA compatibility memset).
+class PlatformRuntimeEnv : public testing::Environment {
+ public:
+  void SetUp() override { SetupDefaultRuntimeEnv(); }
+};
+
+const bool kPlatformRuntimeEnvRegistered = [] {
+  testing::AddGlobalTestEnvironment(new PlatformRuntimeEnv());
+  return true;
+}();
+
+}  // namespace
 
 // Test helper: expose protected members for direct setup (bypass Init which needs GlobalContext)
 class TestableAddLayer : public AddLayer {

@@ -413,11 +413,20 @@ TEST_F(MhcKernelTest, FloatActivationStagesThrowNotSupported) {
                std::runtime_error);
   EXPECT_THROW((XpuMhcPostFusion<float, float>(ctx(), nullptr, nullptr, nullptr, nullptr, nullptr, 1, 512, kHc)),
                std::runtime_error);
+  EXPECT_THROW(XpuMhcPostPreWithNorm<float>(ctx(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1,
+                                            5120, 1e-6f),
+               std::runtime_error);
   EXPECT_THROW(XpuMhcHeadBigFuse<float>(ctx(), nullptr, nullptr, nullptr, nullptr, nullptr, 1, 512, kHc, 1e-6f, 1e-6f),
                std::runtime_error);
 }
 
 TEST_F(MhcKernelTest, PreStagesWithZeroTokensReturnZero) {
+  EXPECT_EQ(XpuMhcPostPreWithNorm<bfloat16>(ctx(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+                                            5120, 1e-6f),
+            0);
+  EXPECT_EQ(XpuMhcPostPreWithNorm<float16>(ctx(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+                                           5120, 1e-6f),
+            0);
   EXPECT_EQ(XpuMhcMixesGemm<bfloat16>(ctx(), nullptr, nullptr, nullptr, nullptr, 0, kHc * 512, kMixHc), 0);
   EXPECT_EQ(XpuMhcMixesGemm<float16>(ctx(), nullptr, nullptr, nullptr, nullptr, 0, kHc * 512, kMixHc), 0);
   EXPECT_EQ(

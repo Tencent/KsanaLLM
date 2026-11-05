@@ -95,6 +95,20 @@ template int XpuMhcPostFusion<float16, float>(xdnn::Context*, const float16*, co
                                               const float*, float16*, int64_t, int64_t, int64_t);
 
 template <typename T>
+int XpuMhcPostPreWithNorm(xdnn::Context* ctx, const T* x, T* residual, const float* post_mix, const float* comb_mix,
+                          const float* pre_mix, const T* norm_weight, T* normed, int64_t num_tokens,
+                          int64_t hidden_size, float eps) {
+  if (num_tokens == 0) return 0;
+  return infer_ops::mhc_post_pre_fused<xdnn_t<T>>(ctx, xcast(x), xcast(residual), post_mix, comb_mix, pre_mix,
+                                                  xcast_m(residual), xcast_m(normed), xcast(norm_weight), eps,
+                                                  num_tokens, hidden_size);
+}
+template int XpuMhcPostPreWithNorm<bfloat16>(xdnn::Context*, const bfloat16*, bfloat16*, const float*, const float*,
+                                             const float*, const bfloat16*, bfloat16*, int64_t, int64_t, float);
+template int XpuMhcPostPreWithNorm<float16>(xdnn::Context*, const float16*, float16*, const float*, const float*,
+                                            const float*, const float16*, float16*, int64_t, int64_t, float);
+
+template <typename T>
 int XpuMhcHeadBigFuse(xdnn::Context* ctx, const T* residual, const float* gemm_out, const float* hc_scale,
                       const float* hc_base, T* out, int64_t num_tokens, int64_t hidden_size, int64_t hc_mult,
                       float rms_eps, float hc_eps) {
@@ -148,6 +162,7 @@ template <>
 int XpuMhcMixesGemm<float>(xdnn::Context*, const float*, const float*, float*, float*, int64_t, int64_t, int64_t) {
   KLLM_THROW("XpuMhcMixesGemm: fp32 activations are not supported on Kunlun (xBLAS MEAN_SQUARE_A_AUX)");
 }
+
 template <>
 int XpuMhcPreShift<float>(xdnn::Context*, const float*, const float*, const float*, const float*, float*, float*,
                           float*, float*, float*, int64_t, int64_t, int64_t, int64_t, float, float) {
@@ -171,6 +186,12 @@ template <>
 int XpuMhcPostFusion<float, float>(xdnn::Context*, const float*, const float*, const float*, const float*, float*,
                                    int64_t, int64_t, int64_t) {
   KLLM_THROW("XpuMhcPostFusion: fp32 activations are not supported on Kunlun (infer_ops has no fp32 kernel)");
+}
+
+template <>
+int XpuMhcPostPreWithNorm<float>(xdnn::Context*, const float*, float*, const float*, const float*, const float*,
+                                 const float*, float*, int64_t, int64_t, float) {
+  KLLM_THROW("XpuMhcPostPreWithNorm: fp32 activations are not supported on Kunlun (infer_ops has no fp32 kernel)");
 }
 
 template <>

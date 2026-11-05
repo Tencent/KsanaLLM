@@ -9,6 +9,7 @@
 #include "runtime/sampling_request.h"
 #include "samplers/sampler.h"
 #include "utils/status.h"
+#include "utils/tensor.h"
 
 namespace ksana_llm {
 
@@ -30,7 +31,7 @@ class ModelSampler {
   // Build masks for a target verify chain, restoring the committed generator state.
   static Status AppendTokenBitmasks(StructuredGeneratorInterface& generator, const SamplingRequest& sampling_req,
                                     size_t bitmask_stride, size_t max_mask_rows, std::vector<size_t>& logits_offsets,
-                                    std::vector<int32_t>& combined_bitmask);
+                                    int32_t* combined_bitmask);
 
   // Build sampling request.
   void BuildSamplingRequest(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
@@ -55,9 +56,9 @@ class ModelSampler {
 
   // Fixed maximum device capacity, allocated once when XGrammar is enabled.
   void* device_bitmask_ = nullptr;
-  // Keep the H2D source alive through sampling. FinalizeSampling completes the
-  // upload before the next LaunchSampling may reuse this staging buffer.
-  std::vector<int32_t> host_bitmask_;
+  // Fixed-capacity pinned buffer, filled directly by the generators. FinalizeSampling
+  // completes the upload before the next LaunchSampling may reuse this buffer.
+  Tensor host_bitmask_;
 
   // Model-level flag: when true, skip the entire sampling pipeline (ArgMax, token generation).
   // Embedding models produce normalized hidden states (not logits), so sampling is meaningless.

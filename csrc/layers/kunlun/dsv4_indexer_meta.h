@@ -61,12 +61,14 @@ struct Dsv4IndexerBatchMeta {
   Tensor positions_tensor;
   Tensor block_table_tensor;
   Tensor expanded_block_table_tensor;
+  Tensor request_seq_lens_tensor;
   Tensor batch_indices_tensor;
   Tensor layer_kv_cache_ptr_tensor;
 
   std::vector<int64_t> positions_host;
   std::vector<int32_t> block_table_host;
   std::vector<int32_t> expanded_block_table_host;
+  std::vector<int32_t> request_seq_lens_host;
   std::vector<int32_t> batch_indices_host;
 };
 
@@ -105,6 +107,7 @@ class Dsv4IndexerMeta {
   Tensor positions_tensor_;
   Tensor block_table_tensor_;
   Tensor expanded_block_table_tensor_;
+  Tensor request_seq_lens_tensor_;
   Tensor batch_indices_tensor_;
   Tensor layer_kv_cache_ptr_tensor_;
 

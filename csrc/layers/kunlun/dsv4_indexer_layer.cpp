@@ -12,6 +12,7 @@
 #include <xpu/xdnn.h>
 
 #include <algorithm>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -125,37 +126,42 @@ Status ComputePagedMqaLogits(xdnn::Context* xctx, const Tensor* q, const float* 
                              const Tensor& block_table, const Tensor* cu_seq_len_end,
                              const std::vector<int32_t>& cu_seq_len_end_host, int max_kv_len,
                              const PagedWorkspace& workspace, int n_heads, int head_dim, int block_size,
-                             int64_t block_stride, int64_t num_cache_blocks, const char* what) {
+                             int64_t block_stride, int64_t num_cache_blocks, int64_t extend_len, const char* what) {
   const int64_t rows = q->shape[0];
+  KLLM_CHECK(extend_len > 0 && rows % extend_len == 0);
+  const int64_t batch_num = rows / extend_len;
   const int64_t pages = block_table.shape[1];
   const int32_t* table = block_table.GetPtr<int32_t>();
   KLLM_CHECK_WITH_INFO(
       pages > 0 && num_cache_blocks >= pages,
       fmt::format("{}: KV pool blocks={} must cover one block-table row with pages={}", what, num_cache_blocks, pages));
-  // The SDK applies a causal mask assuming one KV entry per query token. Treat
-  // every query as a one-token batch; shared metadata already supplies one table row per query.
+  // C1 can group consecutive queries sharing a request table: the SDK subtracts
+  // extend_len - 1 - token from each request's final length. C2 keeps extend_len=1
+  // because compressed lengths do not advance by one for every query token.
   // The strided SDK validates (batch_num * pages - 1) * block_stride +
   // block_size * head_dim cache elements. Duplicated query tables do not add
   // physical blocks, so limit each launch to the span covered by the KV pool.
   // Keep the full logits row stride for the subsequent batch-wide top-k.
   const int64_t max_mqa_rows = num_cache_blocks / pages;
-  for (int64_t start = 0; start < rows; start += max_mqa_rows) {
-    const int64_t chunk_rows = std::min(max_mqa_rows, rows - start);
+  for (int64_t start = 0; start < batch_num; start += max_mqa_rows) {
+    const int64_t chunk_rows = std::min(max_mqa_rows, batch_num - start);
+    const int64_t token_start = start * extend_len;
     xdnn::VectorParam<int32_t> context_lens = {const_cast<int32_t*>(cu_seq_len_end_host.data()) + start,
                                                static_cast<int>(chunk_rows), cu_seq_len_end->GetPtr<int32_t>() + start};
     const int ret = xfa::dsa_paged_mqa_logits_strided<xbfloat16_t, float, xbfloat16_t, float, int32_t>(
-        xctx, q->GetPtr<xbfloat16_t>() + start * n_heads * head_dim, weights + start * n_heads, kv_cache,
-        /*k_cache_scale=*/nullptr, workspace.logits_ptr + start * max_kv_len,
-        /*batch_num=*/chunk_rows, /*max_seq_q=*/1, /*max_context_len=*/max_kv_len, n_heads, head_dim,
+        xctx, q->GetPtr<xbfloat16_t>() + token_start * n_heads * head_dim, weights + token_start * n_heads, kv_cache,
+        /*k_cache_scale=*/nullptr, workspace.logits_ptr + token_start * max_kv_len,
+        /*batch_num=*/chunk_rows, /*max_seq_q=*/extend_len, /*max_context_len=*/max_kv_len, n_heads, head_dim,
         /*kv_head_num=*/1, context_lens, table + start * pages, block_size, pages, block_stride,
         /*clean_logits=*/false, /*qlod=*/{nullptr, 0, nullptr});
     if (ret != 0) {
       return Status(
           RET_INFER_FAILED,
-          fmt::format("{}: indexer logits failed, ret={}, rows=[{}, {})/{}, pages={}, cache_blocks={}, "
-                      "cache_ptr={}, block_size={}, block_stride={}, max_kv_len={}, heads={}, head_dim={}",
-                      what, ret, start, start + chunk_rows, rows, pages, num_cache_blocks,
-                      static_cast<const void*>(kv_cache), block_size, block_stride, max_kv_len, n_heads, head_dim));
+          fmt::format(
+              "{}: indexer logits failed, ret={}, batches=[{}, {})/{}, extend_len={}, pages={}, cache_blocks={}, "
+              "cache_ptr={}, block_size={}, block_stride={}, max_kv_len={}, heads={}, head_dim={}",
+              what, ret, start, start + chunk_rows, batch_num, extend_len, pages, num_cache_blocks,
+              static_cast<const void*>(kv_cache), block_size, block_stride, max_kv_len, n_heads, head_dim));
     }
   }
   return Status();
@@ -164,8 +170,6 @@ Status ComputePagedMqaLogits(xdnn::Context* xctx, const Tensor* q, const float* 
 template <typename Workspace>
 Status SelectTopK(xdnn::Context* xctx, const Tensor* cu_seq_len_end, int64_t rows, int max_kv_len,
                   const Workspace& workspace, int index_topk, Tensor* output, const char* what) {
-  // All visible tokens fit; the transform emits the identity selection without reading indices.
-  if (max_kv_len <= index_topk) return Status();
   const int ret = infer_ops::fast_topk_dynamic<float>(xctx, workspace.logits_ptr, output->GetPtr<int32_t>(),
                                                       cu_seq_len_end->GetPtr<int32_t>(), rows, max_kv_len, index_topk);
   if (ret != 0) {
@@ -297,6 +301,17 @@ Status FlashDsv4IndexerLayer::Forward(const FlashSparseMlaIndexerParams& p, Tens
   KLLM_CHECK(static_cast<size_t>(rows) == meta.token_num);
   KLLM_CHECK_WITH_INFO(p.q->dtype == TYPE_BF16, "FlashDsv4IndexerLayer: the query must be bf16");
   KLLM_CHECK_WITH_INFO(p.weights->dtype == TYPE_FP32, "FlashDsv4IndexerLayer: weights must be fp32");
+  // All visible tokens fit; no query preparation or logits are needed.
+  const int max_length = ratio_meta.max_seq_kv;
+  if (max_length == 0) {
+    MemsetAsync(output->GetPtr<int32_t>(), 0xff, rows * index_topk_ * sizeof(int32_t),
+                context_->device->GetPrimaryComputeStream());
+    return Status();
+  } else if (max_length <= index_topk_) {
+    return TransformIndexerOutput(context_.get(), meta.block_table_tensor, &ratio_meta.seq_lens_tensor, output, rows,
+                                  index_topk_, block_size_, page_bits_, block_stride_, meta.attn_head_dim, what,
+                                  meta.batch_indices_tensor.GetPtr<int32_t>());
+  }
   BindIndexerWorkspace(ws_, workspace_buffer_->GetPtr<uint8_t>());
   auto* xctx = static_cast<xdnn::Context*>(
       context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
@@ -309,14 +324,6 @@ Status FlashDsv4IndexerLayer::Forward(const FlashSparseMlaIndexerParams& p, Tens
   STATUS_CHECK_RETURN(
       ScaleHeadWeights(context_.get(), p.weights, rows, n_heads_, softmax_scale_ * n_heads_inv_sqrt_, what));
 
-  // A fully empty bucket skips the chunk loop and directly emits padding.
-  const int max_length = ratio_meta.max_seq_kv;
-  if (max_length == 0) {
-    MemsetAsync(output->GetPtr<int32_t>(), 0xff, rows * index_topk_ * sizeof(int32_t),
-                context_->device->GetPrimaryComputeStream());
-    return Status();
-  }
-
   // Step 3: Resolve the strided XBF16 index-K cache.
   const auto* cache = meta.layer_kv_cache_ptr_tensor.GetPtr<xbfloat16_t*>()[1 + static_cast<size_t>(layer_index_) * 2];
 
@@ -325,7 +332,7 @@ Status FlashDsv4IndexerLayer::Forward(const FlashSparseMlaIndexerParams& p, Tens
   for (const auto& chunk : ratio_meta.chunks) {
     const size_t q_start = chunk.token_offset;
     const size_t q_rows = chunk.token_num;
-    if (chunk.kv_num == 0) continue;
+    if (chunk.kv_num == 0 || chunk.max_seq_kv <= index_topk_) continue;
     const int width = chunk.max_seq_kv;
     auto* host_lod = const_cast<int32_t*>(ratio_meta.chunk_lod_host.data()) + chunk.lod_offset;
     xdnn::VectorParam<int32_t> q_lod{host_lod, static_cast<int>(chunk.request_num + 1),
@@ -377,9 +384,23 @@ Status PagedDsv4IndexerLayer::Forward(const PagedSparseMlaIndexerParams& p, Tens
   KLLM_CHECK_WITH_INFO(p.q->dtype == TYPE_BF16, fmt::format("{}: the query must be bf16", what));
   KLLM_CHECK_WITH_INFO(p.weights->dtype == TYPE_FP32, fmt::format("{}: weights must be fp32", what));
   const int64_t extend_len = meta.extend_len;
-  // Paged MQA still needs one table row per query; index transformation can
-  // read the original request table using row / extend_len.
-  const Tensor* table = extend_len == 1 ? &meta.block_table_tensor : &meta.expanded_block_table_tensor;
+  // All visible tokens fit; map the original request table directly.
+  const int max_kv_len = ratio_meta.max_seq_kv;
+  if (max_kv_len == 0) {
+    MemsetAsync(output->GetPtr<int32_t>(), 0xff, static_cast<size_t>(rows) * index_topk_ * sizeof(int32_t),
+                context_->device->GetPrimaryComputeStream());
+    return Status();
+  } else if (max_kv_len <= index_topk_) {
+    return TransformIndexerOutput(context_.get(), meta.block_table_tensor, &ratio_meta.seq_lens_tensor, output, rows,
+                                  index_topk_, block_size_, page_bits_, block_stride_, meta.attn_head_dim, what,
+                                  nullptr, extend_len);
+  }
+  // Partition guarantees uniform request-major paged buckets; DCP buckets have
+  // extend_len=1. Multi-token buckets stage final request lengths before capture.
+  const bool merge = compress_ratio_ == 1 && extend_len > 1;
+  const Tensor* table = merge || extend_len == 1 ? &meta.block_table_tensor : &meta.expanded_block_table_tensor;
+  const Tensor* scoring_lens = merge ? &meta.request_seq_lens_tensor : &ratio_meta.seq_lens_tensor;
+  const auto& scoring_lens_host = merge ? meta.request_seq_lens_host : ratio_meta.seq_lens_host;
   BindIndexerWorkspace(ws_, workspace_buffer_->GetPtr<uint8_t>());
   auto* xctx = static_cast<xdnn::Context*>(
       context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
@@ -397,24 +418,16 @@ Status PagedDsv4IndexerLayer::Forward(const PagedSparseMlaIndexerParams& p, Tens
   const auto* kv_cache =
       meta.layer_kv_cache_ptr_tensor.GetPtr<xbfloat16_t*>()[1 + static_cast<size_t>(layer_index_) * 2];
 
-  // Step 4: Compute paged MQA logits in cache-bounded chunks using each query's visible prefix.
-  const int max_kv_len = ratio_meta.max_seq_kv;
-  if (max_kv_len == 0) {
-    MemsetAsync(output->GetPtr<int32_t>(), 0xff, static_cast<size_t>(rows) * index_topk_ * sizeof(int32_t),
-                context_->device->GetPrimaryComputeStream());
-  }
-  if (max_kv_len > 0) {
-    STATUS_CHECK_RETURN(ComputePagedMqaLogits(xctx, p.q, p.weights->GetPtr<float>(), kv_cache, *table,
-                                              &ratio_meta.seq_lens_tensor, ratio_meta.seq_lens_host, max_kv_len, ws_,
-                                              n_heads_, head_dim_, block_size_, block_stride_, num_cache_blocks, what));
+  // Step 4: Chunk whole request groups when merged, independent queries otherwise.
+  STATUS_CHECK_RETURN(ComputePagedMqaLogits(xctx, p.q, p.weights->GetPtr<float>(), kv_cache, *table, scoring_lens,
+                                            scoring_lens_host, max_kv_len, ws_, n_heads_, head_dim_, block_size_,
+                                            block_stride_, num_cache_blocks, merge ? extend_len : 1, what));
 
-    // Step 5: Select logical tokens, then map them directly into the attention cache.
-    STATUS_CHECK_RETURN(
-        SelectTopK(xctx, &ratio_meta.seq_lens_tensor, rows, max_kv_len, ws_, index_topk_, output, what));
-    STATUS_CHECK_RETURN(TransformIndexerOutput(context_.get(), meta.block_table_tensor, &ratio_meta.seq_lens_tensor,
-                                               output, rows, index_topk_, block_size_, page_bits_, block_stride_,
-                                               meta.attn_head_dim, what, nullptr, extend_len));
-  }
+  // Step 5: Select logical tokens, then map them directly into the attention cache.
+  STATUS_CHECK_RETURN(SelectTopK(xctx, &ratio_meta.seq_lens_tensor, rows, max_kv_len, ws_, index_topk_, output, what));
+  STATUS_CHECK_RETURN(TransformIndexerOutput(context_.get(), meta.block_table_tensor, &ratio_meta.seq_lens_tensor,
+                                             output, rows, index_topk_, block_size_, page_bits_, block_stride_,
+                                             meta.attn_head_dim, what, nullptr, extend_len));
   return Status();
 }
 

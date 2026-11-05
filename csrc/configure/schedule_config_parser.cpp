@@ -438,8 +438,13 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
   bool dispatch_overlap = GetEnvAsPositiveInt("SHARED_EXPERT_DISPATCH_OVERLAP", 0) != 0;
   runtime_config_.enable_shared_expert_moe_dispatch_overlap = dispatch_overlap;
 
+#ifdef ENABLE_KUNLUN
+  // Always enable shared expert multi-stream parallel mode on Kunlun.
+  runtime_config_.enable_shared_expert_moe_overlap = true;
+#else
   bool shared_expert_parallel = GetEnvAsPositiveInt("SHARED_EXPERT_PARALLEL", 0) != 0;
   runtime_config_.enable_shared_expert_moe_overlap = shared_expert_parallel;
+#endif
 
   const size_t tensor_parallel_size = runtime_config_.parallel_basic_config.tensor_parallel_size;
   const size_t attn_data_parallel_size = runtime_config_.parallel_basic_config.attn_data_parallel_size;

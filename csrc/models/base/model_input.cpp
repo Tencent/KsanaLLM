@@ -335,6 +335,10 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   paged_builder_ = attention_meta_creator_->CreatePagedBuilder(*builder_config_);
 
 #if defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
+  // V4.1 uses dedicated metadata.
+  if (base_cfg_->dsv41_attn != nullptr) {
+    return;
+  }
   // NOTE(karlluo): for ATB, all device blocks locate on a flatten plane memory space.
   // The Ksana kv cache consists of blocks, each of which is an independent storage space. The blocks are not
   // guaranteed to be contiguous in memory. Each block has a shape of [2, layer_num, block_token_num, head_num,
@@ -1208,6 +1212,10 @@ size_t ModelInput::BuildPerTokenSlotRows(const ForwardRequest& req, const std::v
 
 // NOTE(zhongzhicao): attention dp not supported
 void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_reqs, bool is_multi_token_forward) {
+  // V4.1 uses its own cache metadata.
+  if (base_cfg_->dsv41_attn != nullptr) {
+    return;
+  }
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager = forward_reqs.front().block_allocator_manager;
 
   const auto block_allocator_group = block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id_);

@@ -26,6 +26,10 @@ namespace ksana_llm {
  */
 class SharedExpertLayer {
  public:
+  // Allocate the independent buffer for overlap execution; its memory is owned by buffer_mgr.
+  static TensorBuffer* CreateParallelBuffer(BufferManager* buffer_mgr, const LayerCreationContext& creation_context,
+                                            const ModelCreationConfig& model_creation_config, DataType dtype);
+
   /**
    * @brief Construct a SharedExpertLayer.
    *
@@ -33,28 +37,12 @@ class SharedExpertLayer {
    * @param creation_context The layer creation context containing factories and resources.
    * @param model_creation_config The model creation configuration.
    * @param weight_name_format The weight name format string (e.g. ".mlp.shared_expert.{}.weight").
+   * @param parallel_buffer Optional independent buffer allocated by CreateParallelBuffer, owned by BufferManager.
    */
   SharedExpertLayer(int layer_idx, LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config,
-                    const std::string& weight_name_format);
+                    const std::string& weight_name_format, TensorBuffer* parallel_buffer = nullptr);
 
   ~SharedExpertLayer() = default;
-
-  /**
-   * @brief Set independent buffers for multi-stream parallel execution.
-   *
-   * When SharedExpert runs on a secondary stream in parallel with MoE,
-   * it cannot share hidden_buffer_1 and reduce_buffer with the primary stream.
-   * Call this method to provide independent intermediate and output buffers.
-   *
-   * @param inter_buffer Intermediate buffer for gate_up_proj output / silu_mul.
-   *                     Shape: [max_token_num, 2 * shared_expert_inter_size / tp].
-   * @param output_buffer Output buffer for down_proj result.
-   *                      Shape: [max_token_num, hidden_size].
-   */
-  void SetParallelBuffers(TensorBuffer* inter_buffer, TensorBuffer* output_buffer);
-
-  // Get the parallel output buffer (for caller to read SharedExpert result in parallel mode).
-  TensorBuffer* GetParallelOutputBuffer() const { return parallel_output_buffer_; }
 
   /**
    * @brief Forward pass for the shared expert layer.
@@ -84,10 +72,7 @@ class SharedExpertLayer {
   std::shared_ptr<SituMul> situ_mul_;
   bool use_situ_ = false;
 
-  // Independent buffers for multi-stream parallel (optional, set via SetParallelBuffers).
-  // When non-null, Forward uses these instead of shared hidden_buffer_1.
-  TensorBuffer* parallel_inter_buffer_ = nullptr;   // [max_T, 2 * inter_size / tp]
-  TensorBuffer* parallel_output_buffer_ = nullptr;  // [max_T, hidden_size]
+  TensorBuffer* const parallel_buffer_;
 };
 
 }  // namespace ksana_llm

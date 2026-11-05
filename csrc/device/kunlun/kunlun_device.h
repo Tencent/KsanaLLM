@@ -21,9 +21,9 @@ namespace ksana_llm {
 // scattered host pages at 4 KiB / page).  A single H2D/D2H larger than that
 // with fragmented host memory overflows the descriptor and the driver returns
 // NV_ERR_OUT_OF_RANGE / CUDA_ERROR_ASYNC_COPY_OUTPUT_OF_RANGE(911), surfaced
-// upward as -999. 128 MiB caps descriptor entry usage at 32768 (~38% of
-// capacity) and keeps every single copy inside the range the driver accepts.
-inline constexpr size_t kMaxDmaChunkSize = 128ULL * 1024 * 1024;
+// upward as -999. 256 MiB caps descriptor entry usage at 65536 (~75% of
+// capacity), leaving headroom below the descriptor limit.
+inline constexpr size_t kMaxDmaChunkSize = 256ULL * 1024 * 1024;
 
 class KunlunDeviceContextManager {
  public:

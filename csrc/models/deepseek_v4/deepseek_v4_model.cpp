@@ -4,10 +4,6 @@
 
 #include "models/deepseek_v4/deepseek_v4_model.h"
 
-#ifdef ENABLE_CUDA
-#  include <cuda_bf16.h>
-#endif
-
 #include <algorithm>
 #include <atomic>
 #include <vector>
@@ -29,8 +25,7 @@ namespace ksana_llm {
 DeepSeekV4DecoderLayer::DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, LayerCreationContext& creation_context,
                                                ModelCreationConfig& model_creation_config, MhcBuffers& mhc_buffers,
                                                Dsv4AttnBuffer& dsv4_attn_buffer, TensorBuffer* moe_buffer,
-                                               TensorBuffer* shared_expert_inter_buffer,
-                                               TensorBuffer* shared_expert_output_buffer,
+                                               TensorBuffer* shared_expert_buffer,
                                                std::shared_ptr<CpCommunicator> cp_communicator,
                                                std::shared_ptr<DcpCommunicator> dcp_communicator)
     : is_moe_(is_moe),
@@ -43,7 +38,8 @@ DeepSeekV4DecoderLayer::DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, Layer
           creation_context.runtime_config.enable_shared_expert_moe_dispatch_overlap),
       enable_shared_expert_moe_overlap_(creation_context.runtime_config.enable_shared_expert_moe_overlap),
       mhc_buffers_(mhc_buffers),
-      moe_buffer_(moe_buffer) {
+      moe_buffer_(moe_buffer),
+      shared_expert_buffer_(shared_expert_buffer) {
   MoeScaleNormMode moe_scale_norm_mode = MoeScaleNormMode::RE_NORM;
 
   const std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
@@ -57,10 +53,7 @@ DeepSeekV4DecoderLayer::DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, Layer
 
   if (is_moe) {
     shared_expert_ = std::make_shared<SharedExpertLayer>(layer_idx, creation_context, model_creation_config,
-                                                         ".mlp.shared_expert.{}.weight");
-    if (shared_expert_inter_buffer && shared_expert_output_buffer) {
-      shared_expert_->SetParallelBuffers(shared_expert_inter_buffer, shared_expert_output_buffer);
-    }
+                                                         ".mlp.shared_expert.{}.weight", shared_expert_buffer);
     expert_gate_ = std::make_shared<Linear>(layer_prefix + ".mlp.gate.weight", creation_context,
                                             model_creation_config.attn_config.layer_info.quant_backend);
     const bool is_hash_layer = layer_idx < static_cast<int>(num_hash_layers_);
@@ -391,7 +384,7 @@ Status DeepSeekV4DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
       // Wait for SharedExpert (recorded on sync_event by the operator) before Add.
       StreamWaitEvent(primary_stream, sync_event);
 
-      CREATE_BUFFER_SCOPE(shared_expert_output, shared_expert_->GetParallelOutputBuffer());
+      CREATE_BUFFER_SCOPE(shared_expert_output, shared_expert_buffer_);
       if (!forwarding_context.GetModelCommunicator() || IsFfnOutputTpComplete()) {
         // 单卡，或多卡开启 full_shared_expert 且 routed 已完整：直接 shared + routed。
         PROFILE_EVENT_SCOPE(add_layer, "add_layer", forwarding_context.GetCurrentRank());
@@ -466,7 +459,7 @@ Status DeepSeekV4DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
         StreamWaitEvent(primary_stream, sync_event);
       }
 
-      CREATE_BUFFER_SCOPE(shared_expert_output, shared_expert_->GetParallelOutputBuffer());
+      CREATE_BUFFER_SCOPE(shared_expert_output, shared_expert_buffer_);
       if (!forwarding_context.GetModelCommunicator() || IsFfnOutputTpComplete()) {
         // 单卡，或多卡开启 full_shared_expert 且 routed 已完整：直接 shared + routed。
         PROFILE_EVENT_SCOPE(add_layer, "add_layer", forwarding_context.GetCurrentRank());
@@ -707,22 +700,8 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
   const bool enable_shared_expert_parallel = creation_context.runtime_config.enable_shared_expert_moe_overlap ||
                                              creation_context.runtime_config.enable_shared_expert_moe_dispatch_overlap;
   if (enable_shared_expert_parallel) {
-    const size_t tp = creation_context.context->global->GetTensorParallelSize();
-    size_t shared_expert_inter_per_rank = model_creation_config.attn_config.layer_info.moe->shared_expert_inter_size;
-    if (!creation_context.runtime_config.enable_full_shared_expert) {
-      shared_expert_inter_per_rank /= tp;
-    }
-    const size_t hidden_units = model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
-    // intermediate buffer: gate_up_proj output shape [max_T, 2 * inter_size_per_rank]
-    shared_expert_inter_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor(
-        "shared_expert_inter_buffer", {max_token_num, 2 * shared_expert_inter_per_rank}, weight_type);
-    // output buffer: down_proj output shape [max_T, hidden_size]
-    shared_expert_output_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor(
-        "shared_expert_output_buffer", {max_token_num, hidden_units}, weight_type);
-    CREATE_BUFFER_SCOPE(shared_expert_inter_buffer, shared_expert_inter_buffer_);
-    CREATE_BUFFER_SCOPE(shared_expert_output_buffer, shared_expert_output_buffer_);
-    KLLM_LOG_INFO << "shared_expert_inter_buffer_: " << shared_expert_inter_buffer[0].shape
-                  << ", shared_expert_output_buffer_: " << shared_expert_output_buffer[0].shape << std::endl;
+    shared_expert_buffer_ = SharedExpertLayer::CreateParallelBuffer(CommonModel::GetBufferManager(), creation_context,
+                                                                    model_creation_config, weight_type);
   }
 
   // Pre-allocate the shared Dsv4AttnBuffer (kv_compressed_output, topk_indices).
@@ -774,8 +753,7 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
     }
     const int model_dcp_size = model_creation_config.attn_config.layer_info.dcp_size;
     if (model_dcp_size > 1) {
-      dcp_communicator_ =
-          std::make_shared<DcpCommunicator>(creation_context.runtime_config, creation_context.context);
+      dcp_communicator_ = std::make_shared<DcpCommunicator>(creation_context.runtime_config, creation_context.context);
       const size_t atp_size = creation_context.runtime_config.parallel_basic_config.attn_tensor_parallel_size;
       const size_t head_num = static_cast<size_t>(model_creation_config.attn_config.layer_info.base_cfg->head_num);
       const size_t head_dim = model_creation_config.attn_config.layer_info.base_cfg->size_per_head;
@@ -798,7 +776,7 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
       const auto* dsa_cfg = model_creation_config.attn_config.layer_info.dsa;
       const size_t dsa_index_topk = (dsa_cfg != nullptr && dsa_cfg->index_kpool <= 1) ? dsa_cfg->index_topk : 0;
       dcp_communicator_->Reserve(model_dcp_size, max_tokens, n_local_heads * static_cast<size_t>(model_dcp_size),
-                                head_dim, head_dim, dsa_index_topk, max_topk_tokens);
+                                 head_dim, head_dim, dsa_index_topk, max_topk_tokens);
     }
   }
 
@@ -808,7 +786,7 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
     const bool is_moe = layer_idx >= first_k_dense_replace_;
     layers_[layer_idx] = std::make_shared<DeepSeekV4DecoderLayer>(
         layer_idx, is_moe, creation_context, model_creation_config, mhc_buffers_, dsv4_attn_buffer_, moe_buffer_,
-        shared_expert_inter_buffer_, shared_expert_output_buffer_, cp_communicator_, dcp_communicator_);
+        shared_expert_buffer_, cp_communicator_, dcp_communicator_);
   }
 
   if (context_->global->IsSamplingNode()) {
@@ -833,7 +811,7 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
       const bool is_moe = layer_idx >= first_k_dense_replace_;
       layers_[layer_idx] = std::make_shared<DeepSeekV4DecoderLayer>(
           layer_idx, is_moe, creation_context, model_creation_config, mhc_buffers_, dsv4_attn_buffer_, moe_buffer_,
-          shared_expert_inter_buffer_, shared_expert_output_buffer_, cp_communicator_, dcp_communicator_);
+          shared_expert_buffer_, cp_communicator_, dcp_communicator_);
       // DSpark and MTP are mutually exclusive; create only one spec layer set.
       if (enable_dspark) {
         dspark_layers_[layer_idx] = std::make_shared<DeepSeekV4DSparkLayer>(

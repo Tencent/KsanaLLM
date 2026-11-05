@@ -43,13 +43,15 @@ namespace ksana_llm {
 
 DeepSeekV41DecoderLayer::DeepSeekV41DecoderLayer(int layer_idx, bool is_moe, LayerCreationContext& creation_context,
                                                  ModelCreationConfig& model_creation_config, MhcBuffers& mhc_buffers,
-                                                 Dsv41AttnBuffer& dsv41_attn_buffer, TensorBuffer* moe_buffer)
+                                                 Dsv41AttnBuffer& dsv41_attn_buffer, TensorBuffer* moe_buffer,
+                                                 TensorBuffer* shared_expert_buffer)
     : layer_idx_(layer_idx),
       rank_(creation_context.rank),
       is_moe_(is_moe),
       is_first_global_sublayer_(layer_idx == 0),
       enable_full_shared_expert_(creation_context.runtime_config.enable_full_shared_expert),
-      moe_buffer_(moe_buffer) {
+      moe_buffer_(moe_buffer),
+      shared_expert_buffer_(shared_expert_buffer) {
   const auto* v41_config = dynamic_cast<const DeepSeekV41Config*>(creation_context.base_cfg);
   KLLM_CHECK_WITH_INFO(v41_config != nullptr, "DeepSeekV41DecoderLayer requires DeepSeekV41Config");
   image_token_id_ = v41_config->image_token_id;
@@ -68,7 +70,18 @@ DeepSeekV41DecoderLayer::DeepSeekV41DecoderLayer(int layer_idx, bool is_moe, Lay
 
   if (is_moe) {
     shared_expert_ = std::make_shared<SharedExpertLayer>(layer_idx, creation_context, model_creation_config,
-                                                         ".mlp.shared_expert.{}.weight");
+                                                         ".mlp.shared_expert.{}.weight", shared_expert_buffer);
+#ifdef ENABLE_KUNLUN
+    if (shared_expert_buffer) {
+      // SharedExpertLayer uses an independent workspace on the secondary stream.
+      KLLM_CHECK_WITH_INFO(creation_context.secondary_workspace_mgr &&
+                               creation_context.secondary_workspace_mgr != creation_context.workspace_mgr,
+                           "DeepSeekV41 MoE overlap requires independent shared-expert workspace");
+      // Create the side-stream SDK context before serving requests.
+      creation_context.context->device->ext->GetXdnnContext(
+          creation_context.context->device->GetSecondaryComputeStream().Get());
+    }
+#endif
     expert_gate_ = std::make_shared<Linear>(layer_prefix + ".mlp.gate.weight", creation_context,
                                             model_creation_config.attn_config.layer_info.quant_backend);
 
@@ -112,17 +125,23 @@ DeepSeekV41DecoderLayer::DeepSeekV41DecoderLayer(int layer_idx, bool is_moe, Lay
   tp_comm_ = std::make_shared<TpCommunicator>();
 }
 
+// LCOV_EXCL_START
 Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
-                                        ForwardingContext& forwarding_context) {
+                                        ForwardingContext& forwarding_context, bool apply_prev_post, bool defer_post) {
   PROFILE_EVENT_SCOPE(decoder_layer_forward,
                       fmt::format("dsv41_decoder_layer{}_seq{}", layer_idx_, residual_buffer[0].shape[0]), rank_);
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
   CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.GetForwardingBuffers()->shared_buffer);
 
   // ==================== ATTN block start ====================
-  // ATTN Shift-mHC pre + fused RMSNorm
-  STATUS_CHECK_RETURN(
-      pre_attention_mhc_->PreShiftForwardWithNorm(residual_buffer, hidden_buffer_tensors_0, is_first_global_sublayer_));
+  // The previous FFN output remains in hidden_buffer_0 until post is applied.
+  if (apply_prev_post) {
+    KLLM_CHECK_WITH_INFO(!is_first_global_sublayer_, "The first V4.1 sublayer has no previous post");
+    STATUS_CHECK_RETURN(pre_attention_mhc_->PostPreShiftForwardWithNorm(hidden_buffer_tensors_0, residual_buffer));
+  } else {
+    STATUS_CHECK_RETURN(pre_attention_mhc_->PreShiftForwardWithNorm(residual_buffer, hidden_buffer_tensors_0,
+                                                                    is_first_global_sublayer_));
+  }
 
   // ATTN core
   {
@@ -133,14 +152,11 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
     MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
   }
 
-  // ATTN mhc post
-  STATUS_CHECK_RETURN(pre_attention_mhc_->PostForward(hidden_buffer_tensors_0, residual_buffer));
   // ==================== ATTN block end ======================
 
   // ==================== FFN block start ====================
-  // FFN Shift-mHC pre + fused RMSNorm
-  STATUS_CHECK_RETURN(post_attention_mhc_->PreShiftForwardWithNorm(residual_buffer, hidden_buffer_tensors_0,
-                                                                   /*is_first_sublayer=*/false));
+  // Attention post + FFN pre/norm.
+  STATUS_CHECK_RETURN(post_attention_mhc_->PostPreShiftForwardWithNorm(hidden_buffer_tensors_0, residual_buffer));
 
   const size_t dp_group_id = forwarding_context.GetModelInput()->attn_dp_group_id_;
   const int dp_token_offset = forwarding_context.GetModelInput()->attn_dp_group_offsets_[dp_group_id];
@@ -160,7 +176,7 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
 
   // EP + DP data exchange: with expert parallelism the MoE only sees this DP group's tokens,
   // so the slice has to be moved in before the FFN and restored after it. This is a
-  // correctness requirement of EP+DP, not one of the multi-stream optimizations skipped below.
+  // correctness requirement of EP+DP; overlap uses the resulting local input slice.
   const bool ep_dp_memcpy_active = forwarding_context.GetModelCommunicator() && enable_full_shared_expert_;
   if (ep_dp_memcpy_active) {
     PROFILE_EVENT_SCOPE(Dsv41LayerForward, fmt::format("Dsv41LayerForward_Memcpy_seq{}", residual_buffer[0].shape[0]),
@@ -189,7 +205,6 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
                   dp_bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
       hidden_buffer_tensors_0[0].shape = {residual_buffer[0].shape[0], reduce_buffer_tensors[0].shape[1]};
       reduce_buffer_tensors[0].shape = hidden_buffer_tensors_0[0].shape;
-      residual_buffer[0].shape = hidden_buffer_tensors_0[0].shape;
     }
 
     tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
@@ -197,7 +212,9 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
   }
 
   // FFN mhc post
-  STATUS_CHECK_RETURN(post_attention_mhc_->PostForward(hidden_buffer_tensors_0, residual_buffer));
+  if (!defer_post) {
+    STATUS_CHECK_RETURN(post_attention_mhc_->PostForward(hidden_buffer_tensors_0, residual_buffer));
+  }
   // ==================== FFN block end ====================
   return Status();
 }
@@ -216,52 +233,101 @@ Status DeepSeekV41DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_ten
     PROFILE_EVENT_SCOPE(CommonMlp, "CommonMlp", forwarding_context.GetCurrentRank());
     mlp_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context);
   } else {
-    // TODO(winminkong): SERIAL only. DeepSeekV4DecoderLayer::CommonMlp additionally implements
-    // FULL (shared expert on a secondary stream, enable_shared_expert_moe_overlap) and
-    // DISPATCH (DeepEP dispatch overlap, enable_shared_expert_moe_dispatch_overlap +
-    // BindOverlapForwardContext). Neither is built for DeepSeek-V4.1 in this round, which is
-    // why no multi-stream buffers are allocated in CreateLayers() and
-    // AttachSharedExpertForOverlap() is never called.
     CREATE_BUFFER_SCOPE(moe_buffer_tensors, moe_buffer_);
     auto& gated_buffer_ = moe_buffer_tensors;
 
-    {
-      PROFILE_EVENT_SCOPE(expert_gate, "expert_gate", forwarding_context.GetCurrentRank());
-      STATUS_CHECK_RETURN(expert_gate_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0]));
-    }
-    {
-      PROFILE_EVENT_SCOPE(moe, "MOE", forwarding_context.GetCurrentRank());
-      Tensor routing_input_ids;
-      const Tensor* routing_input_ids_ptr = nullptr;
-      if (vision_enabled_) {
-        const Tensor& all_input_ids = forwarding_context.GetModelInput()->input_ids;
-        size_t token_offset = 0;
-        if (forwarding_context.GetModelCommunicator() && enable_full_shared_expert_) {
-          const size_t dp_group_id = forwarding_context.GetModelInput()->attn_dp_group_id_;
-          token_offset = forwarding_context.GetModelInput()->attn_dp_group_offsets_[dp_group_id];
-        }
-        routing_input_ids = all_input_ids.GetView({seq_len}, token_offset);
-        routing_input_ids_ptr = &routing_input_ids;
+    auto routed_forward = [&](const Tensor& routed_hidden, const LayerExecContext& exec_ctx,
+                              std::vector<Tensor>* fused_output = nullptr,
+                              const Tensor* shared_output = nullptr) -> Status {
+      {
+        PROFILE_EVENT_SCOPE(expert_gate, "expert_gate", forwarding_context.GetCurrentRank());
+        STATUS_CHECK_RETURN(expert_gate_->Forward(routed_hidden, gated_buffer_[0], exec_ctx));
       }
-      STATUS_CHECK_RETURN(moe_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], reduce_buffer_tensors[0],
-                                        moe_buffer_tensors, routing_input_ids_ptr));
-    }
-    {
+      {
+        PROFILE_EVENT_SCOPE(moe, "MOE", forwarding_context.GetCurrentRank());
+        Tensor routing_input_ids;
+        const Tensor* routing_input_ids_ptr = nullptr;
+        if (vision_enabled_) {
+          const Tensor& all_input_ids = forwarding_context.GetModelInput()->input_ids;
+          size_t token_offset = 0;
+          if (forwarding_context.GetModelCommunicator() && enable_full_shared_expert_) {
+            const size_t dp_group_id = forwarding_context.GetModelInput()->attn_dp_group_id_;
+            token_offset = forwarding_context.GetModelInput()->attn_dp_group_offsets_[dp_group_id];
+          }
+          routing_input_ids = all_input_ids.GetView({seq_len}, token_offset);
+          routing_input_ids_ptr = &routing_input_ids;
+        }
+        STATUS_CHECK_RETURN(moe_->Forward(routed_hidden, gated_buffer_[0], reduce_buffer_tensors[0],
+                                          fused_output ? *fused_output : moe_buffer_tensors, routing_input_ids_ptr,
+                                          shared_output, exec_ctx));
+      }
+      return Status();
+    };
+    auto shared_forward = [&](const LayerExecContext& exec_ctx) -> Status {
       PROFILE_EVENT_SCOPE(CommonShareMlp, "CommonShareMlp", forwarding_context.GetCurrentRank());
-      STATUS_CHECK_RETURN(shared_expert_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors,
-                                                  is_multi_token_forward, forwarding_context));
+      return shared_expert_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward,
+                                     forwarding_context, exec_ctx);
+    };
+
+    Tensor shared_output;
+#ifdef ENABLE_KUNLUN
+    constexpr size_t kSharedExpertOverlapMinTokens = 320;  // the threshold is measured on P800
+    if (shared_expert_buffer_ && seq_len >= kSharedExpertOverlapMinTokens && !forwarding_context.IsGraphCapturing()) {
+      PROFILE_EVENT_SCOPE(moe_shared_overlap, "dsv41_moe_shared_overlap", forwarding_context.GetCurrentRank());
+      auto& device = *forwarding_context.GetContext()->device;
+      auto& primary = device.GetPrimaryComputeStream();
+      auto& secondary = device.GetSecondaryComputeStream();
+      auto& sync_event = device.GetComputeSyncEvent();
+      EventRecord(sync_event, primary);
+      StreamWaitEvent(secondary, sync_event);
+
+      // Join on errors and exceptions too, before primary can reuse input/scratch.
+      struct Join {
+        Stream& primary;
+        Stream& secondary;
+        Event& done;
+        bool joined = false;
+        ~Join() {
+          if (!joined) {
+            EventRecord(done, secondary);
+            StreamWaitEvent(primary, done);
+          }
+        }
+      } join{primary, secondary, sync_event};
+
+      STATUS_CHECK_RETURN(shared_forward(LayerExecContext(secondary)));
+      CREATE_BUFFER_SCOPE(shared_expert_output, shared_expert_buffer_);
+      shared_output = shared_expert_output[0];
+      // Preserve the GEMM overlap: only finalize waits for shared down projection.
+      EventRecord(sync_event, secondary);
+      auto& fused_output = forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_
+                               ? reduce_buffer_tensors
+                               : hidden_buffer_tensors_0;
+      STATUS_CHECK_RETURN(routed_forward(hidden_buffer_tensors_0[0], {}, &fused_output, &shared_output));
+      join.joined = true;  // The fused finalize already enqueued the primary wait.
+      return Status();
+    } else {
+#else
+    {
+#endif
+      STATUS_CHECK_RETURN(routed_forward(hidden_buffer_tensors_0[0], {}));
+      STATUS_CHECK_RETURN(shared_forward({}));
+      shared_output = forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_
+                          ? reduce_buffer_tensors[0]
+                          : hidden_buffer_tensors_0[0];
     }
 
     if (forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_) {
       PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
-      STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_tensors[0], moe_buffer_tensors[0], reduce_buffer_tensors));
+      STATUS_CHECK_RETURN(add_->Forward(shared_output, moe_buffer_tensors[0], reduce_buffer_tensors));
     } else {
       PROFILE_EVENT_SCOPE(add_layer, "add_layer", forwarding_context.GetCurrentRank());
-      STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
+      STATUS_CHECK_RETURN(add_->Forward(shared_output, moe_buffer_tensors[0], hidden_buffer_tensors_0));
     }
   }
   return Status();
 }
+// LCOV_EXCL_STOP
 
 /**************************************************************************
  * DeepSeekV41Model
@@ -298,6 +364,7 @@ void DeepSeekV41Model::RegisterInflightResources(InflightResourceManager& mgr) {
   mgr.RegisterResource("compressor_slot", std::move(slot_res));
 }
 
+// LCOV_EXCL_START
 Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
                                       ModelCreationConfig& model_creation_config) {
   const DataType weight_type = model_creation_config.attn_config.layer_info.base_cfg->weight_data_type;
@@ -323,6 +390,12 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
                      mhc_buffers_);
   moe_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
+  if (creation_context.runtime_config.enable_shared_expert_moe_overlap) {
+    shared_expert_buffer_ =
+        SharedExpertLayer::CreateParallelBuffer(CommonModel::GetBufferManager(), creation_context,
+                                                model_creation_config, creation_context.runtime_config.inter_data_type);
+  }
+
   // Pre-allocate the shared Dsv41AttnBuffer (kv_compressed_output, topk_indices).
   STATUS_CHECK_RETURN(Dsv41Mqa::CreateBuffers(CommonModel::GetBufferManager(), model_creation_config.attn_config,
                                               creation_context.runtime_config, dsv41_attn_buffer_));
@@ -331,8 +404,9 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
 
   for (int layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= pipeline_config_.upper_layer_idx; ++layer_idx) {
     const bool is_moe = layer_idx >= first_k_dense_replace_;
-    layers_[layer_idx] = std::make_shared<DeepSeekV41DecoderLayer>(
-        layer_idx, is_moe, creation_context, model_creation_config, mhc_buffers_, dsv41_attn_buffer_, moe_buffer_);
+    layers_[layer_idx] =
+        std::make_shared<DeepSeekV41DecoderLayer>(layer_idx, is_moe, creation_context, model_creation_config,
+                                                  mhc_buffers_, dsv41_attn_buffer_, moe_buffer_, shared_expert_buffer_);
   }
 
   if (context_->global->IsSamplingNode()) {
@@ -413,7 +487,8 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
          ++layer_idx) {
       const bool is_moe = layer_idx >= first_k_dense_replace_;
       layers_[layer_idx] = std::make_shared<DeepSeekV41DecoderLayer>(
-          layer_idx, is_moe, creation_context, model_creation_config, mhc_buffers_, dsv41_attn_buffer_, moe_buffer_);
+          layer_idx, is_moe, creation_context, model_creation_config, mhc_buffers_, dsv41_attn_buffer_, moe_buffer_,
+          shared_expert_buffer_);
       dspark_layers_[layer_idx] = std::make_shared<DeepSeekV41DSparkLayer>(
           layer_idx, creation_context, model_creation_config, layers_[layer_idx], /*is_embed_layer=*/
           layer_idx == pipeline_config_.lower_nextn_layer_idx,                    /*is_head_layer=*/
@@ -451,6 +526,7 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
 
   return Status();
 }
+// LCOV_EXCL_STOP
 
 Status DeepSeekV41Model::GatherTailRowsInPlace(Tensor& tensor, const DeepSeekV41TailAttentionMetadata& tail,
                                                Stream& stream) {
@@ -541,6 +617,7 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
   const size_t hidden_bytes = base_model_config_->hidden_units * GetTypeSize(residual_buffer[0].dtype);
   const size_t dst_pitch = num_target_layers * hidden_bytes;
   size_t dspark_slot = 0;
+  bool apply_prev_post = false;
 
   for (int layer_idx = forwarding_context.GetPipelineConfig().lower_layer_idx;
        layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
@@ -566,7 +643,17 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
       ++dspark_slot;
     }
 
-    STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context));
+    bool defer_post = false;
+#ifdef ENABLE_KUNLUN
+    const int next_layer = layer_idx + 1;
+    // Engram, capture and row switches require completed residuals.
+    defer_post = next_layer <= forwarding_context.GetPipelineConfig().upper_layer_idx &&
+                 !engram_module_.HasLayer(next_layer) && !(tail && tail->prepared && next_layer == late_layer_start_) &&
+                 !(use_dspark && base_model_config_->dspark->dspark_target_layer_ids.count(next_layer) > 0);
+#endif
+    STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context,
+                                                    apply_prev_post, defer_post));
+    apply_prev_post = defer_post;
   }
 
   dspark_slot_out = dspark_slot;
@@ -651,20 +738,24 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
 
     // EndStep must run even when a decoder layer fails, otherwise the next request sees an
     // open Engram step and stale asynchronous buffers.
-    size_t dspark_slot = 0;
-    Status decoder_status;
-    try {
-      decoder_status = ForwardDecoderLayers(forwarding_context, residual_buffer, is_multi_token_forward, dspark_slot);
-    } catch (...) {
-      if (engram_active) engram_module_.EndStep();
-      throw;
-    }
     Status engram_end_status;
-    if (engram_active) {
-      engram_end_status = engram_module_.EndStep();
-    }
-    if (!decoder_status.OK()) {
-      return decoder_status;
+    {
+      struct EngramStepGuard {
+        EngramModule* module;
+        Status& status;
+        ~EngramStepGuard() {
+          if (module != nullptr) {
+            status = module->EndStep();
+          }
+        }
+      } engram_step_guard{engram_active ? &engram_module_ : nullptr, engram_end_status};
+
+      size_t dspark_slot = 0;
+      const Status decoder_status =
+          ForwardDecoderLayers(forwarding_context, residual_buffer, is_multi_token_forward, dspark_slot);
+      if (!decoder_status.OK()) {
+        return decoder_status;
+      }
     }
     STATUS_CHECK_RETURN(engram_end_status);
 

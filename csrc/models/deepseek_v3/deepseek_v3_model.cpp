@@ -24,8 +24,7 @@ namespace ksana_llm {
 // 用于MLA层张量并行处理的同步屏障
 DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, LayerCreationContext& creation_context,
                                                ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers,
-                                               TensorBuffer* moe_buffer, TensorBuffer* shared_expert_inter_buffer,
-                                               TensorBuffer* shared_expert_output_buffer)
+                                               TensorBuffer* moe_buffer, TensorBuffer* shared_expert_buffer)
     : is_moe_(is_moe),
       enable_full_shared_expert_(creation_context.runtime_config.enable_full_shared_expert),
       layer_idx_(layer_idx),
@@ -38,7 +37,8 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
           creation_context.runtime_config.enable_shared_expert_moe_dispatch_overlap),
       enable_shared_expert_moe_overlap_(creation_context.runtime_config.enable_shared_expert_moe_overlap),
       mla_buffers_(mla_buffers),
-      moe_buffer_(moe_buffer) {
+      moe_buffer_(moe_buffer),
+      shared_expert_buffer_(shared_expert_buffer) {
   if (cp_size_ > 1) {
     cp_communicator_ = std::make_shared<CpCommunicator>(creation_context.runtime_config, creation_context.context);
     const auto& mla_config = *model_creation_config.attn_config.layer_info.mla;
@@ -99,10 +99,7 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
     // weight_name_format ".mlp.shared_expert.{}.weight" is identical to the former
     // path, so weight loader behavior is unchanged.
     shared_expert_ = std::make_shared<SharedExpertLayer>(layer_idx, creation_context, model_creation_config,
-                                                         ".mlp.shared_expert.{}.weight");
-    if (shared_expert_inter_buffer && shared_expert_output_buffer) {
-      shared_expert_->SetParallelBuffers(shared_expert_inter_buffer, shared_expert_output_buffer);
-    }
+                                                         ".mlp.shared_expert.{}.weight", shared_expert_buffer);
     expert_gate_ = std::make_shared<Linear>(layer_prefix + ".mlp.gate.weight", creation_context,
                                             model_creation_config.attn_config.layer_info.quant_backend);
     if (model_creation_config.attn_config.layer_info.moe->use_e_score_correction_bias) {
@@ -439,8 +436,8 @@ Status DeepSeekV3DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
       // Wait for SharedExpert (recorded on sync_event by the operator) before Add.
       StreamWaitEvent(primary_stream, sync_event);
 
-      // Read SharedExpert output from the independent parallel_output_buffer_.
-      CREATE_BUFFER_SCOPE(shared_expert_output, shared_expert_->GetParallelOutputBuffer());
+      // Read SharedExpert output from the independent buffer.
+      CREATE_BUFFER_SCOPE(shared_expert_output, shared_expert_buffer_);
       forwarding_context.save_tensor(shared_expert_output[0], fmt::format("layer{}", layer_idx_),
                                      "shared_expert_output");
       if (!forwarding_context.GetModelCommunicator() || IsFfnOutputTpComplete()) {
@@ -686,29 +683,14 @@ Status DeepSeekV3Model::CreateLayers(LayerCreationContext& creation_context,
   const bool enable_shared_expert_parallel = creation_context.runtime_config.enable_shared_expert_moe_overlap ||
                                              creation_context.runtime_config.enable_shared_expert_moe_dispatch_overlap;
   if (enable_shared_expert_parallel) {
-    const size_t tp = creation_context.context->global->GetTensorParallelSize();
-    size_t shared_expert_inter_per_rank = model_creation_config.attn_config.layer_info.moe->shared_expert_inter_size;
-    if (!creation_context.runtime_config.enable_full_shared_expert) {
-      shared_expert_inter_per_rank /= tp;
-    }
-    const size_t hidden_units = model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
-    // intermediate buffer: gate_up_proj output shape [max_T, 2 * inter_size_per_rank]
-    shared_expert_inter_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor(
-        "shared_expert_inter_buffer", {max_token_num, 2 * shared_expert_inter_per_rank}, weight_type);
-    // output buffer: down_proj output shape [max_T, hidden_size]
-    shared_expert_output_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor(
-        "shared_expert_output_buffer", {max_token_num, hidden_units}, weight_type);
-    CREATE_BUFFER_SCOPE(shared_expert_inter_buffer, shared_expert_inter_buffer_);
-    CREATE_BUFFER_SCOPE(shared_expert_output_buffer, shared_expert_output_buffer_);
-    KLLM_LOG_INFO << "DSv3 shared_expert_inter_buffer_: " << shared_expert_inter_buffer[0].shape
-                  << ", shared_expert_output_buffer_: " << shared_expert_output_buffer[0].shape << std::endl;
+    shared_expert_buffer_ = SharedExpertLayer::CreateParallelBuffer(CommonModel::GetBufferManager(), creation_context,
+                                                                    model_creation_config, weight_type);
   }
 
   for (int layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= pipeline_config_.upper_layer_idx; ++layer_idx) {
     const bool is_moe = layer_idx >= first_k_dense_replace_;
     layers_[layer_idx] = std::make_shared<DeepSeekV3DecoderLayer>(
-        layer_idx, is_moe, creation_context, model_creation_config, mla_buffers_, moe_buffer_,
-        shared_expert_inter_buffer_, shared_expert_output_buffer_);
+        layer_idx, is_moe, creation_context, model_creation_config, mla_buffers_, moe_buffer_, shared_expert_buffer_);
   }
 
   if (creation_context.runtime_config.eagle3_step_num > 0) {
@@ -724,8 +706,7 @@ Status DeepSeekV3Model::CreateLayers(LayerCreationContext& creation_context,
          ++layer_idx) {
       const bool is_moe = layer_idx >= first_k_dense_replace_;
       layers_[layer_idx] = std::make_shared<DeepSeekV3DecoderLayer>(
-          layer_idx, is_moe, creation_context, model_creation_config, mla_buffers_, moe_buffer_,
-          shared_expert_inter_buffer_, shared_expert_output_buffer_);
+          layer_idx, is_moe, creation_context, model_creation_config, mla_buffers_, moe_buffer_, shared_expert_buffer_);
       // create nextn layer, give decoder layer
       nextn_layers_[layer_idx] =
           std::make_shared<DeepSeekV3MtpLayer>(layer_idx, creation_context, model_creation_config, layers_[layer_idx]);

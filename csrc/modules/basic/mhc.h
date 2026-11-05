@@ -70,6 +70,9 @@ class Mhc {
   Status PreShiftForwardWithNorm(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
                                  bool is_first_sublayer);
 
+  // Post + pre/norm, then coefficient stats; hidden is updated in place.
+  Status PostPreShiftForwardWithNorm(std::vector<Tensor>& hidden, std::vector<Tensor>& residual);
+
   // Shifted-scheme head, applied before lmhead instead of FinalForward:
   // collapse the residual with the pre coefficients stored in the shared
   // buffer by the last sublayer.
@@ -80,6 +83,10 @@ class Mhc {
                            Tensor* workspace_tensor = nullptr);
 
  private:
+  bool FusePostPreWithNorm(const Tensor& residual) const;
+
+  Status ComputeShiftCoefficients(const Tensor& residual);
+
   std::shared_ptr<Context> context_;
   const MhcConfig& mhc_config_;
 

@@ -284,8 +284,10 @@ template int XpuMoeFfnPostFusion<bfloat16, int>(xdnn::Context*, const bfloat16*,
 
 template <typename T, typename TID>
 int XpuMoeFfnPostFusionF32Score(xdnn::Context* ctx, const T* expert_hidden, const TID* moe_index,
-                                const float* topk_score, T* y, int64_t m, int64_t n, int64_t topk) {
+                                const float* topk_score, T* y, int64_t m, int64_t n, int64_t topk,
+                                const T* shared_output) {
   if constexpr (std::is_same_v<T, float>) {
+    if (shared_output != nullptr) return -1;  // SDK EP post-fusion has no FP32 output instantiation.
     // float data + float score: 直接转发到 existing wrapper
     return XpuMoeFfnPostFusion<float, TID>(ctx, expert_hidden, moe_index, topk_score, y, m, n, topk);
   } else {
@@ -302,10 +304,17 @@ int XpuMoeFfnPostFusionF32Score(xdnn::Context* ctx, const T* expert_hidden, cons
     int ret = xdnn::cast_v2<float, XT>(ctx, topk_score, score_cast, score_len);
     if (ret != 0) return ret;
 
-    // 调用 infer_ops::moe_ffn_post_fusion
-    ret =
-        infer_ops::moe_ffn_post_fusion<XT, TID, float>(ctx, xcast(expert_hidden), moe_index, score_cast,
-                                                       /*dequant_score=*/(const float*)nullptr, xcast_m(y), m, n, topk);
+    // Both kernels consume the same (token, k) -> sorted row index. Keep the
+    // activation-dtype score cast on EP=1 when using the EP kernel for shared add.
+    if (shared_output != nullptr) {
+      ret = infer_ops::moe_ep_ffn_post_fusion<XT, TID, float, XT>(ctx, xcast(expert_hidden), moe_index, score_cast,
+                                                                  nullptr, xcast_m(y), m, n, topk, 0, false,
+                                                                  xcast(shared_output));
+    } else {
+      ret = infer_ops::moe_ffn_post_fusion<XT, TID, float>(ctx, xcast(expert_hidden), moe_index, score_cast,
+                                                           /*dequant_score=*/(const float*)nullptr, xcast_m(y), m, n,
+                                                           topk);
+    }
     // The ctx_guard scope protects the workspace; xsglang's klx_fused_moe.cc does
     // the same without a host drain.
     return ret;
@@ -313,11 +322,11 @@ int XpuMoeFfnPostFusionF32Score(xdnn::Context* ctx, const T* expert_hidden, cons
 }
 
 template int XpuMoeFfnPostFusionF32Score<float, int>(xdnn::Context*, const float*, const int*, const float*, float*,
-                                                     int64_t, int64_t, int64_t);
+                                                     int64_t, int64_t, int64_t, const float*);
 template int XpuMoeFfnPostFusionF32Score<float16, int>(xdnn::Context*, const float16*, const int*, const float*,
-                                                       float16*, int64_t, int64_t, int64_t);
+                                                       float16*, int64_t, int64_t, int64_t, const float16*);
 template int XpuMoeFfnPostFusionF32Score<bfloat16, int>(xdnn::Context*, const bfloat16*, const int*, const float*,
-                                                        bfloat16*, int64_t, int64_t, int64_t);
+                                                        bfloat16*, int64_t, int64_t, int64_t, const bfloat16*);
 
 // Same as XpuMoeFfnPostFusionF32Score but with no float->T cast: the float scores go straight to the
 // (T, TID, TD=float, TN=float) instantiation. Kept separate on purpose — XpuMoeFfnPostFusionF32Score is
@@ -326,7 +335,15 @@ template int XpuMoeFfnPostFusionF32Score<bfloat16, int>(xdnn::Context*, const bf
 //   <float,int,float,float> <float16,int,float,float> <bfloat16,int,float,float>
 template <typename T, typename TID>
 int XpuMoeFfnPostFusionFloatScore(xdnn::Context* ctx, const T* expert_hidden, const TID* moe_index,
-                                  const float* topk_score, T* y, int64_t m, int64_t n, int64_t topk) {
+                                  const float* topk_score, T* y, int64_t m, int64_t n, int64_t topk,
+                                  const T* shared_output) {
+  if (shared_output != nullptr) {
+    if constexpr (std::is_same_v<T, float>) {
+      return -1;  // SDK EP post-fusion has no FP32 output instantiation.
+    } else {
+      return XpuMoeEpFfnPostFusion<T, TID>(ctx, expert_hidden, moe_index, topk_score, y, m, n, topk, shared_output);
+    }
+  }
   using XT = xdnn_t<T>;
   xdnn::ctx_guard guard(ctx);
   int ret = infer_ops::moe_ffn_post_fusion<XT, TID, float, float>(ctx, xcast(expert_hidden), moe_index, topk_score,
@@ -336,11 +353,11 @@ int XpuMoeFfnPostFusionFloatScore(xdnn::Context* ctx, const T* expert_hidden, co
 }
 
 template int XpuMoeFfnPostFusionFloatScore<float, int>(xdnn::Context*, const float*, const int*, const float*, float*,
-                                                       int64_t, int64_t, int64_t);
+                                                       int64_t, int64_t, int64_t, const float*);
 template int XpuMoeFfnPostFusionFloatScore<float16, int>(xdnn::Context*, const float16*, const int*, const float*,
-                                                         float16*, int64_t, int64_t, int64_t);
+                                                         float16*, int64_t, int64_t, int64_t, const float16*);
 template int XpuMoeFfnPostFusionFloatScore<bfloat16, int>(xdnn::Context*, const bfloat16*, const int*, const float*,
-                                                          bfloat16*, int64_t, int64_t, int64_t);
+                                                          bfloat16*, int64_t, int64_t, int64_t, const bfloat16*);
 
 // ── xblas MoE FC wrapper ─────────────────────────────────────────────────────
 
@@ -873,21 +890,22 @@ template int XpuSiluAndMulQuantUnt<bfloat16>(xdnn::Context*, const bfloat16*, in
 
 template <typename T, typename TID>
 int XpuMoeEpFfnPostFusion(xdnn::Context* ctx, const T* expert_hidden, const TID* moe_index, const float* topk_score,
-                          T* y, int64_t m, int64_t n, int64_t topk) {
+                          T* y, int64_t m, int64_t n, int64_t topk, const T* shared_output) {
   using XT = xdnn_t<T>;
   return infer_ops::moe_ep_ffn_post_fusion<XT, TID, float, float>(ctx, xcast(expert_hidden), moe_index, topk_score,
-                                                                  (const float*)nullptr, xcast_m(y), m, n, topk);
+                                                                  (const float*)nullptr, xcast_m(y), m, n, topk, 0,
+                                                                  false, xcast(shared_output));
 }
 
 template <>
 int XpuMoeEpFfnPostFusion<float, int>(xdnn::Context*, const float*, const int*, const float*, float*, int64_t, int64_t,
-                                      int64_t) {
+                                      int64_t, const float*) {
   return -1;
 }
 
 template int XpuMoeEpFfnPostFusion<float16, int>(xdnn::Context*, const float16*, const int*, const float*, float16*,
-                                                 int64_t, int64_t, int64_t);
+                                                 int64_t, int64_t, int64_t, const float16*);
 template int XpuMoeEpFfnPostFusion<bfloat16, int>(xdnn::Context*, const bfloat16*, const int*, const float*, bfloat16*,
-                                                  int64_t, int64_t, int64_t);
+                                                  int64_t, int64_t, int64_t, const bfloat16*);
 
 }  // namespace ksana_llm

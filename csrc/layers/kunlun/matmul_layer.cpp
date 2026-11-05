@@ -69,8 +69,8 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
   // input: x [m, k]
   // weight: w [n, k] (HF 原始布局，未经 Permute2D)
   // output: y [m, n]
-  xdnn::Context* xctx = static_cast<xdnn::Context*>(
-      context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
+  Stream& stream = exec_ctx.HasStreamOverride() ? *exec_ctx.stream : context_->device->GetPrimaryComputeStream();
+  xdnn::Context* xctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(stream.Get()));
 
   int64_t m = static_cast<int64_t>(input.shape[0]);
   int64_t k = static_cast<int64_t>(input.shape[1]);
@@ -78,8 +78,7 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
 
   // SwiGLU 折进 epilogue 时输出只写一半（见 MatMulBaseLayer::SetSwigluEpilogue）。
   if (swiglu_epilogue_ && (n % 2) != 0) {
-    return Status(RET_INVALID_ARGUMENT,
-                  fmt::format("MatMulLayer swiglu epilogue requires even n, got n={}", n));
+    return Status(RET_INVALID_ARGUMENT, fmt::format("MatMulLayer swiglu epilogue requires even n, got n={}", n));
   }
   const int64_t n_out = swiglu_epilogue_ ? (n / 2) : n;
 
@@ -106,7 +105,7 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
     if (fp32_out_bf16_.GetElementNumber() < count) {
       // A previous asynchronous GEMM/cast may still use the old scratch buffer.
       if (fp32_out_bf16_.GetElementNumber() > 0) {
-        StreamSynchronize(context_->device->GetPrimaryComputeStream());
+        StreamSynchronize(stream);
       }
       fp32_out_bf16_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {count});
     }
@@ -115,8 +114,8 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
   auto finish = [&]() -> Status {
     output.shape = {static_cast<size_t>(m), static_cast<size_t>(n_out)};
     if (fp32_out) {
-      auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(
-          context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
+      auto* xpuctx =
+          static_cast<xpytorch::xpu::api::Context*>(context_->device->ext->GetXpuKernelContext(stream.Get()));
       const int ret = XpuCast<T, float>(xpuctx, y, output.GetPtr<float>(), m * n_out);
       if (ret != 0) {
         return Status(RET_RUNTIME_FAILED, fmt::format("XpuCast bf16->fp32 failed ret={}", ret));

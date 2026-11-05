@@ -37,6 +37,12 @@ class MhcLayer : public BaseLayer {
   // ForwardApplyShift: residual + prev_pre -> collapsed output.
   Status ForwardApplyShift(const Tensor* residual, const Tensor* prev_pre, Tensor* out,
                            const LayerExecContext& exec_ctx = {});
+#ifdef ENABLE_KUNLUN
+  // Updates residual in place; hidden and out may alias.
+  Status ForwardPostApplyWithNormShift(const Tensor* hidden, const Tensor* prev_pre, const Tensor* h_post,
+                                       const Tensor* h_res, const Tensor* norm_w, Tensor* residual, Tensor* out,
+                                       const LayerExecContext& exec_ctx = {});
+#endif
 
 #ifdef ENABLE_CUDA
   // The split-K partition count used by the CUDA mHC pre GEMM.
@@ -69,6 +75,12 @@ class MhcLayer : public BaseLayer {
   Status ApplyWithNormShiftForwardT(const Tensor& residual, const Tensor& prev_pre, const Tensor& norm_w, Tensor& out);
   template <typename T>
   Status ApplyShiftForwardT(const Tensor& residual, const Tensor& prev_pre, Tensor& out);
+#ifdef ENABLE_KUNLUN
+  template <typename T>
+  Status PostApplyWithNormShiftForwardT(const Tensor& hidden, const Tensor& prev_pre, const Tensor& h_post,
+                                        const Tensor& h_res, const Tensor& norm_w, Tensor& residual, Tensor& out,
+                                        const LayerExecContext& exec_ctx);
+#endif
 
  private:
   float rms_norm_eps_;

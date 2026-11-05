@@ -48,21 +48,17 @@ namespace ksana_llm {
 //     EngramModule (SubmitStep before the layer loop, ApplyLayer right before each engram
 //     layer, EndStep after the loop) because its hash + gather is asynchronous and spans
 //     the whole step.
-//
-// TODO(winminkong): MoE implements the SERIAL execution path only. The V4 FULL
-// (multi-stream shared expert, enable_shared_expert_moe_overlap) and DISPATCH (DeepEP
-// overlap, enable_shared_expert_moe_dispatch_overlap) paths are intentionally not built
-// for V4.1 in this round.
 class DeepSeekV41DecoderLayer {
  public:
   DeepSeekV41DecoderLayer(int layer_idx, bool is_moe, LayerCreationContext& creation_context,
                           ModelCreationConfig& model_creation_config, MhcBuffers& mhc_buffers,
-                          Dsv41AttnBuffer& dsv41_attn_buffer, TensorBuffer* moe_buffer);
+                          Dsv41AttnBuffer& dsv41_attn_buffer, TensorBuffer* moe_buffer,
+                          TensorBuffer* shared_expert_buffer = nullptr);
 
   ~DeepSeekV41DecoderLayer() = default;
 
   Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
-                 ForwardingContext& forwarding_context);
+                 ForwardingContext& forwarding_context, bool apply_prev_post = false, bool defer_post = false);
 
  private:
   Status CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
@@ -92,6 +88,7 @@ class DeepSeekV41DecoderLayer {
   std::shared_ptr<MoE> moe_;
 
   TensorBuffer* const moe_buffer_;
+  TensorBuffer* const shared_expert_buffer_;
 };
 
 // DSpark speculative layer forward declaration.
@@ -244,6 +241,7 @@ class DeepSeekV41Model : public CommonModel {
   Dsv41AttnBuffer dsv41_attn_buffer_;
 
   TensorBuffer* moe_buffer_;
+  TensorBuffer* shared_expert_buffer_ = nullptr;
 };
 
 // Build EngramStepRequest list from ForwardRequest::forwarding_tokens.

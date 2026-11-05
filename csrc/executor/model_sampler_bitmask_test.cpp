@@ -4,6 +4,8 @@
 
 #include "executor/model_sampler.h"
 
+#include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 #include "configure/environment.h"
@@ -15,7 +17,7 @@
 namespace ksana_llm {
 
 #if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
-// Test adapter: exercise a real XGrammar error at a selected mask call.
+// Test adapter: skip a selected mask or exercise a real XGrammar error.
 class MaskFailureGenerator : public StructuredGeneratorInterface {
  public:
   explicit MaskFailureGenerator(const CompiledGrammar& grammar)
@@ -26,13 +28,14 @@ class MaskFailureGenerator : public StructuredGeneratorInterface {
     return matcher_.AcceptToken(token);
   }
   bool FillNextTokenBitmask(void* data) override {
+    if (++mask_calls == skip_on_mask_call) return false;
     DLTensor mask{};
     mask.data = data;
     mask.device = {kDLCPU, 0};
     mask.ndim = 1;
     mask.dtype = xgrammar::GetBitmaskDLType();
     mask.shape = &bitmask_size_;
-    if (++mask_calls == fail_on_mask_call) {
+    if (mask_calls == fail_on_mask_call) {
       mask.dtype.bits = 16;  // XGrammar requires int32 and throws before changing parser state.
     }
     return matcher_.FillNextTokenBitmask(&mask);
@@ -51,6 +54,7 @@ class MaskFailureGenerator : public StructuredGeneratorInterface {
   int accept_calls = 0;
   int mask_calls = 0;
   int fail_on_mask_call = 0;
+  int skip_on_mask_call = 0;
 
  private:
   xgrammar::GrammarMatcher matcher_;
@@ -127,6 +131,85 @@ TEST_F(ModelSamplerBitmaskTest, LaunchSamplingMasksOnlyMainRunMode) {
     }
     EXPECT_EQ(fault->accept_calls, 0);
   }
+}
+
+TEST_F(ModelSamplerBitmaskTest, VerifyChainMasksUploadAndReuseHostBuffer) {
+  if (!HasDevice()) GTEST_SKIP() << "Mask upload tests require an accelerator";
+  auto sampler = DeviceSampler();
+  Tensor logits(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {8, 5});
+  Tensor logits_host(MemoryLocation::LOCATION_HOST, TYPE_FP32, {8, 5});
+  auto& stream = context_->device->GetPrimaryComputeStream();
+  const auto* host_mask = sampler->host_bitmask_.GetPtr<int32_t>();
+  auto request = std::make_shared<ExecutorInferRequest>();
+  std::vector<std::shared_ptr<ExecutorInferRequest>> requests{request};
+  const std::vector<int> tokens{2, 0, 1};  // Committed prefix, then the draft "{}".
+  std::vector<SamplingRequest> sampling_reqs(1);
+  sampling_reqs[0].logits_buf = logits.GetPtr<float>();
+  sampling_reqs[0].logits_offset = 1;
+  sampling_reqs[0].own_logits_row_num = 3;
+  sampling_reqs[0].forwarding_tokens = &tokens;
+
+  for (int pass = 0; pass < 3; ++pass) {
+    SCOPED_TRACE(pass);
+    auto generator = std::make_shared<MaskFailureGenerator>(*backend_->CompileRegex(pass < 2 ? R"(\{\})" : "A"));
+    if (pass == 1) generator->skip_on_mask_call = 1;
+    request->structured_generator = generator;
+    sampling_reqs[0].own_logits_row_num = pass < 2 ? 3 : 1;
+    std::fill_n(logits_host.GetPtr<float>(), 40, 0.f);
+    MemcpyAsync(logits.GetPtr<void>(), logits_host.GetPtr<void>(), logits.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                stream);
+    ASSERT_TRUE(sampler->GenerateAndApplyBitmask(requests, sampling_reqs).OK());
+    MemcpyAsync(logits_host.GetPtr<void>(), logits.GetPtr<void>(), logits.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+                stream);
+    // Wait for the pinned-host readback before inspecting logits.
+    StreamSynchronize(stream);
+    EXPECT_EQ(sampler->host_bitmask_.GetPtr<int32_t>(), host_mask);
+    for (size_t row = 0; row < 8; ++row) {
+      for (size_t token = 0; token < 5; ++token) {
+        const bool masked = row >= 1 && row < 1 + sampling_reqs[0].own_logits_row_num && !(pass == 1 && row == 1);
+        const size_t allowed_token = pass < 2 ? (row == 1 ? 0 : row == 2 ? 1 : 4) : 2;
+        const float value = logits_host.GetPtr<float>()[row * 5 + token];
+        if (masked && token != allowed_token) {
+          EXPECT_TRUE(std::isinf(value) && value < 0) << "row=" << row << " token=" << token;
+        } else {
+          EXPECT_EQ(value, 0.f) << "row=" << row << " token=" << token;
+        }
+      }
+    }
+    int32_t root_mask = 0;
+    ASSERT_TRUE(generator->FillNextTokenBitmask(&root_mask));
+    EXPECT_EQ(static_cast<uint32_t>(root_mask) & 31u, pass < 2 ? 1u : 4u);
+  }
+}
+
+TEST_F(ModelSamplerBitmaskTest, CapacityAndMaskFailuresRestoreGeneratorState) {
+  if (!HasDevice()) GTEST_SKIP() << "Pinned mask tests require an accelerator";
+  auto sampler = DeviceSampler();
+  auto generator = std::make_shared<MaskFailureGenerator>(*backend_->CompileRegex(R"(\{\})"));
+  const std::vector<int> tokens{2, 0, 1};
+  SamplingRequest req;
+  req.own_logits_row_num = 3;
+  req.forwarding_tokens = &tokens;
+  std::vector<size_t> offsets(sampler->max_mask_rows_ - 1, 0);
+  const auto initial_offsets = offsets;
+  const auto result =
+      ModelSampler::AppendTokenBitmasks(*generator, req, sampler->bitmask_stride_, sampler->max_mask_rows_, offsets,
+                                        sampler->host_bitmask_.GetPtr<int32_t>());
+  EXPECT_FALSE(result.OK());
+  EXPECT_NE(result.ToString().find("capacity"), std::string::npos);
+  EXPECT_EQ(offsets, initial_offsets);
+  int32_t root_mask = 0;
+  ASSERT_TRUE(generator->FillNextTokenBitmask(&root_mask));
+  EXPECT_EQ(static_cast<uint32_t>(root_mask) & 31u, 1u);
+
+  offsets.clear();
+  generator->fail_on_mask_call = generator->mask_calls + 2;
+  EXPECT_THROW(ModelSampler::AppendTokenBitmasks(*generator, req, sampler->bitmask_stride_, sampler->max_mask_rows_,
+                                                 offsets, sampler->host_bitmask_.GetPtr<int32_t>()),
+               std::runtime_error);
+  EXPECT_TRUE(offsets.empty());
+  ASSERT_TRUE(generator->FillNextTokenBitmask(&root_mask));
+  EXPECT_EQ(static_cast<uint32_t>(root_mask) & 31u, 1u);
 }
 #endif
 

@@ -4,6 +4,7 @@
 
 #include "executor/model_sampler.h"
 
+#include <algorithm>
 #include <climits>
 #include <utility>
 
@@ -29,8 +30,9 @@ ModelSampler::ModelSampler(std::shared_ptr<Environment> env, std::shared_ptr<Con
                    (1 + batch_scheduler_config.mtp_step_num + batch_scheduler_config.eagle3_step_num);
 
   if (batch_scheduler_config.enable_xgrammar) {
-    const size_t device_bitmask_capacity = max_mask_rows_ * bitmask_stride_ * sizeof(int32_t);
-    Malloc(&device_bitmask_, device_bitmask_capacity);
+    const size_t bitmask_elements = max_mask_rows_ * bitmask_stride_;
+    host_bitmask_ = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {bitmask_elements});
+    Malloc(&device_bitmask_, bitmask_elements * sizeof(int32_t));
   }
 
   // Cache the model-level embedding flag once at construction.
@@ -74,10 +76,13 @@ void ModelSampler::BuildSamplingRequest(std::vector<std::shared_ptr<ExecutorInfe
 
 Status ModelSampler::AppendTokenBitmasks(StructuredGeneratorInterface& generator, const SamplingRequest& sampling_req,
                                          size_t bitmask_stride, size_t max_mask_rows,
-                                         std::vector<size_t>& logits_offsets, std::vector<int32_t>& combined_bitmask) {
+                                         std::vector<size_t>& logits_offsets, int32_t* combined_bitmask) {
   // Scoring rows may be sliced/shared and do not represent a generation chain.
   if (sampling_req.logits_custom_length > 0 || generator.IsTerminated()) {
     return Status();
+  }
+  if (combined_bitmask == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "Target grammar host buffer is not allocated");
   }
   const size_t rows = sampling_req.own_logits_row_num;
   // Builder supplies disjoint rows; GetSamplingRequest supplies a valid token pointer.
@@ -96,7 +101,6 @@ Status ModelSampler::AppendTokenBitmasks(StructuredGeneratorInterface& generator
   // must advance the generator (e.g. a draft crossing the reasoning end marker).
   const size_t draft_begin = rows > 1 ? sampling_req.forwarding_tokens->size() - rows + 1 : 0;
   const size_t offsets_begin = logits_offsets.size();
-  const size_t bitmask_begin = combined_bitmask.size();
   int accepted = 0;
 
   try {
@@ -110,18 +114,20 @@ Status ModelSampler::AppendTokenBitmasks(StructuredGeneratorInterface& generator
           break;  // No verification positions are reachable beyond a stop token.
         }
       }
-      const size_t mask_begin = combined_bitmask.size();
-      combined_bitmask.resize(mask_begin + bitmask_stride, 0);
-      if (generator.FillNextTokenBitmask(combined_bitmask.data() + mask_begin)) {
+      if (logits_offsets.size() >= max_mask_rows) {
+        logits_offsets.resize(offsets_begin);
+        generator.Rollback(accepted);
+        return Status(RET_INVALID_ARGUMENT, "Target grammar mask rows exceed capacity");
+      }
+      int32_t* mask = combined_bitmask + logits_offsets.size() * bitmask_stride;
+      std::fill_n(mask, bitmask_stride, 0);
+      if (generator.FillNextTokenBitmask(mask)) {
         logits_offsets.push_back(sampling_req.logits_offset + row);
-      } else {
-        combined_bitmask.resize(mask_begin);
       }
     }
   } catch (...) {
     // Discard this request's partial output and undo successful temporary accepts.
     logits_offsets.resize(offsets_begin);
-    combined_bitmask.resize(bitmask_begin);
     generator.Rollback(accepted);
     throw;
   }
@@ -138,8 +144,7 @@ Status ModelSampler::GenerateAndApplyBitmask(std::vector<std::shared_ptr<Executo
   // The caller completes the previous Sampling/FinalizeSampling before reuse;
   // its completion event covers the mask upload and sampling kernels.
   std::vector<size_t> logits_offsets;
-  host_bitmask_.clear();
-  auto& combined_bitmask = host_bitmask_;
+  int32_t* combined_bitmask = host_bitmask_.GetPtr<int32_t>(false);
 
   for (size_t i = 0; i < reqs.size(); ++i) {
     auto& req = reqs[i];
@@ -147,10 +152,6 @@ Status ModelSampler::GenerateAndApplyBitmask(std::vector<std::shared_ptr<Executo
     if (req->structured_generator) {
       STATUS_CHECK_RETURN(AppendTokenBitmasks(*req->structured_generator, sampling_reqs[i], bitmask_stride_,
                                               max_mask_rows_, logits_offsets, combined_bitmask));
-      // Per-request ranges alone do not bound the total compact upload size.
-      if (logits_offsets.size() > max_mask_rows_) {
-        return Status(RET_INVALID_ARGUMENT, "Target grammar mask rows exceed capacity");
-      }
     }
   }
 
@@ -158,7 +159,7 @@ Status ModelSampler::GenerateAndApplyBitmask(std::vector<std::shared_ptr<Executo
   if (!logits_offsets.empty()) {
     float* device_logits = sampling_reqs[0].logits_buf;
     auto& stream = context_->device->GetPrimaryComputeStream();
-    MemcpyAsync(device_bitmask_, combined_bitmask.data(), combined_bitmask.size() * sizeof(int32_t),
+    MemcpyAsync(device_bitmask_, combined_bitmask, logits_offsets.size() * bitmask_stride_ * sizeof(int32_t),
                 MEMCPY_HOST_TO_DEVICE, stream);
     sampler_->ApplyTokenBitmaskSelective(device_logits, device_bitmask_, vocab_size_, logits_offsets, stream);
   }

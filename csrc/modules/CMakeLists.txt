@@ -73,6 +73,7 @@ if(WITH_STANDALONE_TEST)
   if(WITH_KUNLUN OR (WITH_CUDA AND ENABLE_DEEPSEEK_DEEPGEMM_FLAG))
     cpp_test(module_dsv41_mqa_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/attention/dsv41_mqa_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   endif()
+  cpp_test(module_shared_expert_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/ffn/shared_expert_layer_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(module_dspark_markov_head_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/basic/dspark_markov_head_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 
   # 主机侧 Engram：不包含 CUDA / NCCL 头。

@@ -17,9 +17,11 @@ struct KunlunDeviceContextExtension {
   void Initialize();
   void Destroy();
 
-  // Persistent xdnn::Context for all Kunlun kernel calls (analogous to NVIDIA cublasHandle).
-  // stream: the XPUStream to bind before returning. Every call must specify a stream
-  // to prevent stale stream references (xsglang-style per-call set_stream pattern).
+  // Persistent xdnn::Context for Kunlun kernel calls. Secondary compute uses
+  // independent SDK scratch storage, created and bound to its stream during Initialize().
+  // stream: selects the secondary context without mutation, or binds the shared
+  // context for all other streams. Calls using that shared context must be serialized
+  // through kernel submission; this getter does not make concurrent forwards safe.
   // Note(zhongzhicao): xdnn::Context依赖的xpu/xdnn.h头文件也包含json库，会导致与nlohmann::json冲突,
   // 所以这里用void*代替XPUStream和xdnn::Context*。
   void* GetXdnnContext(void* stream);
@@ -52,6 +54,7 @@ struct KunlunDeviceContextExtension {
  private:
   DeviceContextT<T>* base_ptr_ = nullptr;
   void* xdnn_ctx_ = nullptr;
+  void* secondary_xdnn_ctx_ = nullptr;
   void* multi_stream_ctx_ = nullptr;
   void* xpukernel_ctx_ = nullptr;  // cached xpytorch::xpu::api::Context*
 
