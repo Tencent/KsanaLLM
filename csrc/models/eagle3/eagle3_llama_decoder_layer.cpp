@@ -99,10 +99,15 @@ Status Eagle3LlamaDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
     // Without TP reduction CommonAttention leaves o_proj in the caller vector and the external scratch in
     // hidden_buffer_1; swap them back so the managed buffer keeps its physical allocation after this call.
     std::swap(attention_output_tensors, attention_input_tensors);
-    STATUS_CHECK_RETURN(post_attention_add_norm_->Forward(attention_output_tensors, residual_buffer,
-                                                          hidden_buffer_tensors_0, is_multi_token_forward,
+    // Without a TP collective the unfused add+norm reads the attention output from `output_tensors`, so it
+    // must be given the vector that holds o_proj; hidden_buffer_0 still holds an unrelated stale tensor.
+    STATUS_CHECK_RETURN(post_attention_add_norm_->Forward(reduce_buffer_tensors, residual_buffer,
+                                                          attention_output_tensors, is_multi_token_forward,
                                                           forwarding_context, /*need_add_residual=*/true,
                                                           /*need_apply_norm=*/true));
+    // The MLP consumes hidden_buffer_0 and keeps hidden_buffer_1 as its scratch, so move the normalised
+    // hidden state there; handing it hidden_buffer_1 itself would alias its own scratch.
+    std::swap(hidden_buffer_tensors_0, attention_output_tensors);
   }
 
   MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, ffn_t);

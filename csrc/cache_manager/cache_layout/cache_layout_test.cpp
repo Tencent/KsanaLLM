@@ -25,6 +25,7 @@
 #include "models/deepseek_v4/deepseek_v4_config.h"
 #include "models/deepseek_v41/deepseek_v41_config.h"
 #include "models/llama/llama_model_config.h"
+#include "models/qwen/qwen_config.h"
 
 namespace ksana_llm {
 
@@ -1936,6 +1937,43 @@ TEST_F(CacheLayoutFactoryTest, Eagle3MlaConfigCreatesSplitPools) {
   auto layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg, runtime_cfg);
   layout->Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
   ASSERT_TRUE(layout->IsBlockCacheTypeExist("draft-kv-cache"));
+  EXPECT_EQ(layout->GetBlockCacheLayout("kv-cache")->GetLayerNumPerBlock(), target_layer_num);
+  EXPECT_EQ(layout->GetBlockCacheLayout("draft-kv-cache")->GetLayerNumPerBlock(), 1u);
+}
+
+// A dense Qwen target has mla == nullptr; the factory must still choose the split-pool layout and its
+// pre-Initialize "kv-cache" placeholder must already be MHA (MHA/MLA page geometry differs).
+TEST_F(CacheLayoutFactoryTest, Eagle3MhaTargetCreatesSplitPoolsWithMhaPlaceholder) {
+  constexpr uint32_t target_layer_num = 4;
+  auto model_cfg = std::make_shared<QwenConfig>();
+  model_cfg->num_layer = target_layer_num;
+  model_cfg->num_key_value_heads = 8;
+  model_cfg->size_per_head = 128;
+  model_cfg->weight_data_type = TYPE_FP16;
+  model_cfg->eagle3_config.draft_model_path = "/draft_model";
+  model_cfg->eagle3_config.draft_layer_idx = target_layer_num;
+  model_cfg->eagle3_config.architecture = Eagle3Architecture::kLlamaForCausalLMEagle3;
+  model_cfg->eagle3_config.kv_head_num = 8;
+  model_cfg->eagle3_config.size_per_head = 128;
+  model_cfg->eagle3_config.hidden_size = 512;
+  model_cfg->eagle3_config.aux_layer_inputs = {2, 5, 8};
+  model_cfg->eagle3_config.rope_scaling_factor_config.type = "yarn";
+  model_cfg->eagle3 = &model_cfg->eagle3_config;
+
+  auto pipeline_cfg = MakePipelineConfig(target_layer_num);
+  auto runtime_cfg = MakeMhaRuntimeConfig(16);
+  runtime_cfg.eagle3_step_num = 2;
+
+  auto layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg, runtime_cfg);
+  ASSERT_NE(layout, nullptr);
+  auto placeholder = layout->GetBlockCacheLayout("kv-cache");
+  ASSERT_NE(placeholder, nullptr);
+  EXPECT_NE(std::dynamic_pointer_cast<MhaBlockCacheLayout>(placeholder), nullptr);
+  EXPECT_EQ(std::dynamic_pointer_cast<MlaBlockCacheLayout>(placeholder), nullptr);
+
+  layout->Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
+  EXPECT_TRUE(layout->IsBlockCacheTypeExist("draft-kv-cache"));
+  EXPECT_NE(std::dynamic_pointer_cast<MhaBlockCacheLayout>(layout->GetBlockCacheLayout("kv-cache")), nullptr);
   EXPECT_EQ(layout->GetBlockCacheLayout("kv-cache")->GetLayerNumPerBlock(), target_layer_num);
   EXPECT_EQ(layout->GetBlockCacheLayout("draft-kv-cache")->GetLayerNumPerBlock(), 1u);
 }

@@ -14,6 +14,8 @@
 #include "model_loader/model_loader_utils.h"
 #include "models/base/model_arch.h"
 #include "models/base/model_format.h"
+#include "models/eagle3/eagle3_draft_config.h"
+#include "models/eagle3/eagle3_draft_weight_loader.h"
 #include "models/qwen/qwen_config.h"
 #include "models/qwen/qwen_weight_loader.h"
 #include "utils/logger.h"
@@ -348,6 +350,14 @@ Status QwenWeightLoader::PostProcessModelWeights(std::unordered_map<std::string,
   if (!model_config_->is_embedding_model) {
     const std::string lm_head_name = "lm_head.";
     registry["lm_head"].Run<Status>(dev_weights_map, lm_head_name, dev_rank);
+  }
+
+  // 4. EAGLE3 draft weights. They live in <model_dir>/draft_model and are published under the
+  // eagle3.* namespace so they cannot collide with the target's identically named tensors.
+  if (IsEagle3Active(qwen_config->eagle3, runtime_config_.eagle3_step_num)) {
+    Eagle3DraftWeightLoader draft_loader(*qwen_config->eagle3, qwen_config->model_format,
+                                         qwen_config->weight_data_type, model_config_, env_, context_);
+    STATUS_CHECK_RETURN(draft_loader.Load(dev_weights_map, dev_rank));
   }
 
   return Status();

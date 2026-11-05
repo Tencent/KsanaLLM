@@ -4,9 +4,15 @@
 
 #include "models/qwen/qwen_config_parser.h"
 
+#include <unistd.h>
+
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 
+#include "models/base/model_arch.h"
+#include "models/eagle3/eagle3_draft_config.h"
 #include "models/qwen/qwen_config.h"
 #include "nlohmann/json.hpp"
 #include "test.h"
@@ -19,9 +25,24 @@ class QwenConfigParserTest : public testing::Test {
   void SetUp() override {
     InitLoguru();
     parser_ = std::make_unique<QwenConfigParser>();
+    const auto* test_info = testing::UnitTest::GetInstance()->current_test_info();
+    model_dir_ = std::filesystem::temp_directory_path() /
+                 ("ksana_qwen_parser_" + std::to_string(getpid()) + "_" + test_info->name());
+    std::filesystem::remove_all(model_dir_);
+    std::filesystem::create_directories(model_dir_);
   }
 
-  void TearDown() override { parser_.reset(); }
+  void TearDown() override {
+    parser_.reset();
+    std::filesystem::remove_all(model_dir_);
+  }
+
+  void WriteDraftConfig(const nlohmann::json& draft_json) {
+    std::filesystem::create_directories(model_dir_ / "draft_model");
+    std::ofstream config_file(model_dir_ / "draft_model" / "config.json");
+    ASSERT_TRUE(config_file.is_open());
+    config_file << draft_json;
+  }
 
   // Helper: Create realistic config based on Qwen3-32B-W4A8-AWQ
   nlohmann::json CreateBaseConfig() {
@@ -42,16 +63,17 @@ class QwenConfigParserTest : public testing::Test {
   }
 
   // Helper: Parse config and return QwenConfig
-  std::shared_ptr<QwenConfig> ParseConfig(const nlohmann::json& config_json) {
+  std::shared_ptr<QwenConfig> ParseConfig(const nlohmann::json& config_json, const std::string& model_dir = "") {
     ParallelismBasicConfig parallel_basic_config;
     parallel_basic_config.tensor_parallel_size = 1;
     std::shared_ptr<BaseModelConfig> model_config;
-    Status status = parser_->ParseModelConfig(config_json, parallel_basic_config, "", model_config);
+    Status status = parser_->ParseModelConfig(config_json, parallel_basic_config, model_dir, model_config);
     EXPECT_TRUE(status.OK());
     return std::dynamic_pointer_cast<QwenConfig>(model_config);
   }
 
   std::unique_ptr<QwenConfigParser> parser_;
+  std::filesystem::path model_dir_;
 };
 
 // Test basic model config parsing with and without quantization
@@ -228,4 +250,51 @@ TEST_F(QwenConfigParserTest, ParseModelConfigDefaultsAndComprehensive) {
   EXPECT_TRUE(qwen_config->is_visual);
   EXPECT_NE(qwen_config->quant, nullptr);
   EXPECT_EQ(qwen_config->quant_config.method, QUANT_W4A8_AWQ);
+}
+
+// A Qwen target carries EAGLE3 in a sibling draft_model/ directory. Discovery must run unconditionally so
+// the schedule parser can decide whether to enable EAGLE3, and must leave the target inactive when absent.
+TEST_F(QwenConfigParserTest, ParseModelConfigBindsDiscoveredEagle3DraftAndDefaultsToInactive) {
+  const std::string model_dir = model_dir_.string();
+
+  auto without_draft = ParseConfig(CreateBaseConfig(), model_dir);
+  ASSERT_NE(without_draft, nullptr);
+  EXPECT_EQ(without_draft->eagle3, nullptr);
+  EXPECT_FALSE(HasEagle3Draft(without_draft->eagle3_config));
+
+  WriteDraftConfig({{"architectures", {GetEagle3ArchitectureName(Eagle3Architecture::kLlamaForCausalLMEagle3)}},
+                    {"hidden_size", 5120},
+                    {"vocab_size", 151936}});
+  auto with_draft = ParseConfig(CreateBaseConfig(), model_dir);
+  ASSERT_NE(with_draft, nullptr);
+  ASSERT_NE(with_draft->eagle3, nullptr);
+  EXPECT_EQ(with_draft->eagle3, &with_draft->eagle3_config);
+  EXPECT_EQ(with_draft->eagle3_config.architecture, Eagle3Architecture::kLlamaForCausalLMEagle3);
+  EXPECT_EQ(with_draft->eagle3_config.draft_model_path, (model_dir_ / "draft_model").string());
+}
+
+// PytorchConfigParser flattens a Qwen3-VL wrapper to its "qwen3_vl_text" backbone; the parser restores
+// "qwen3_vl" so the DeepStack gate and architecture table both route it to the Qwen backbone.
+TEST_F(QwenConfigParserTest, ParseModelConfigRestoresQwen3VlWrapperType) {
+  auto config = CreateBaseConfig();
+  config.erase("visual");
+  config["_qwen3_vl_has_visual"] = true;
+  config["_qwen3_vl_num_deepstack_layers"] = 3;
+  auto qwen_config = ParseConfig(config);
+  ASSERT_NE(qwen_config, nullptr);
+  EXPECT_EQ(qwen_config->type, "qwen3_vl");
+  EXPECT_TRUE(qwen_config->is_visual);
+  EXPECT_EQ(qwen_config->num_deepstack_layers, 3);
+  EXPECT_TRUE(qwen_config->enable_qk_pre_norm_before_rotary_pos);
+  EXPECT_FALSE(qwen_config->enable_add_qkv_bias);
+
+  config["_qwen3_vl_has_visual"] = false;
+  qwen_config = ParseConfig(config);
+  ASSERT_NE(qwen_config, nullptr);
+  EXPECT_EQ(qwen_config->type, "qwen3_vl");
+  EXPECT_FALSE(qwen_config->is_visual);
+
+  ModelArchitecture arch = ModelArchitecture::ARCH_LLAMA;
+  ASSERT_TRUE(GetModelArchitectureFromString("qwen3_vl", arch).OK());
+  EXPECT_EQ(arch, ModelArchitecture::ARCH_QWEN);
 }

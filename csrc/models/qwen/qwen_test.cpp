@@ -435,3 +435,26 @@ TEST_F(QwenTest, ForwardBF16WithBatchSharedTest) {
   TestQwenForwardWithBatchShared();
 #endif
 }
+
+// Loud-failure guard: kNextN on a target without an EAGLE3 draft (Qwen has no native NextN/MTP layers)
+// must fail before touching any model state.
+TEST_F(QwenTest, LayerForwardRejectsDraftlessNextN) {
+#ifdef ENABLE_CUDA
+  SetDevice(0);
+  ASSERT_EQ(runtime_config.eagle3_step_num, 0u);
+  auto qwen_weight = LoadTestWeights(*model_config, runtime_config, context);
+  auto qwen = std::make_shared<QwenModel>(runtime_config, /*rank=*/0, context, qwen_weight, block_cache_layout_);
+  ASSERT_NE(qwen->forwarding_context_, nullptr);
+  // ForwardingContext::Init always allocates the main ModelInput slot, so the forward may rely on it.
+  ASSERT_NE(qwen->forwarding_context_->GetModelInput(), nullptr);
+
+  const Status no_draft = qwen->LayerForward(*qwen->forwarding_context_, RunMode::kNextN);
+  EXPECT_FALSE(no_draft.OK());
+  EXPECT_EQ(no_draft.GetCode(), RET_INVALID_ARGUMENT);
+
+  qwen.reset();
+  qwen_weight.reset();
+  StreamSynchronize(context->device->GetMemoryManageStream());
+  DeviceSynchronize();
+#endif
+}

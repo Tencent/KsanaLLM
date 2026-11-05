@@ -10,6 +10,8 @@
 
 #include "model_loader/model_loader_utils.h"
 #include "models/base/utils.h"
+#include "models/eagle3/eagle3_draft_config.h"
+#include "models/eagle3/eagle3_draft_weight_loader.h"
 #include "models/qwen3_moe/qwen3_moe_config.h"
 
 namespace ksana_llm {
@@ -411,10 +413,19 @@ Status Qwen3MoeWeightLoader::PostProcessModelWeights(std::unordered_map<std::str
     registry["lm_head"].Run<Status>(dev_weights_map, lm_head_name, dev_rank);
   }
 
+  std::shared_ptr<Qwen3MoeConfig> qwen3_moe_config = std::dynamic_pointer_cast<Qwen3MoeConfig>(model_config_);
+
+  // 4. EAGLE3 draft weights. They live in <model_dir>/draft_model and are published under the
+  // eagle3.* namespace so they cannot collide with the target's identically named tensors.
+  if (IsEagle3Active(qwen3_moe_config->eagle3, runtime_config_.eagle3_step_num)) {
+    Eagle3DraftWeightLoader draft_loader(*qwen3_moe_config->eagle3, qwen3_moe_config->model_format,
+                                         qwen3_moe_config->weight_data_type, model_config_, env_, context_);
+    STATUS_CHECK_RETURN(draft_loader.Load(dev_weights_map, dev_rank));
+  }
+
   // FP8 checkpoints store non-quantized weights (e.g. mlp.gate, embed, norm) as FP32; cast them to
   // weight_data_type so downstream matmul/layer layers see BF16. No-op for non-quant (BF16) checkpoints
   // (is_quant is false) and for already-BF16 weights.
-  std::shared_ptr<Qwen3MoeConfig> qwen3_moe_config = std::dynamic_pointer_cast<Qwen3MoeConfig>(model_config_);
   if (qwen3_moe_config && qwen3_moe_config->quant != nullptr &&
       qwen3_moe_config->weight_data_type != DataType::TYPE_FP32) {
     for (auto& [name, tensor] : dev_weights_map) {

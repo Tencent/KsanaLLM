@@ -1554,12 +1554,13 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
   // Model parsing only discovers an EAGLE3 checkpoint. Resolve its target-dependent geometry after the
   // schedule switch and JSON target overrides are known, and only when the runtime will actually use it.
   if (IsEagle3Active(model_config.eagle3, batch_scheduler_config_.eagle3_step_num)) {
-    auto *deepseek_v3_config = dynamic_cast<DeepSeekV3Config *>(&model_config);
-    KLLM_CHECK_WITH_INFO(deepseek_v3_config != nullptr,
-                         "EAGLE3 draft discovery is currently supported only for DeepSeekV3-family targets.");
+    Eagle3DraftConfig *eagle3_config = model_config.MutableEagle3DraftConfig();
+    KLLM_CHECK_WITH_INFO(eagle3_config != nullptr,
+                         fmt::format("Model type '{}' cannot host an EAGLE3 draft: it has no owned draft config.",
+                                     model_config.type));
     ParseEagle3DraftConfig(model_config.model_dir, model_config.num_layer, model_config.hidden_units,
-                           model_config.vocab_size, deepseek_v3_config->eagle3_config);
-    deepseek_v3_config->eagle3 = &deepseek_v3_config->eagle3_config;
+                           model_config.vocab_size, *eagle3_config);
+    model_config.eagle3 = eagle3_config;
   }
 
   if (cache_manager_config_.min_flexible_cache_num != 0 && model_config.use_qk_norm) {

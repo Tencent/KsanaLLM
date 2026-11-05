@@ -158,6 +158,41 @@ TEST_F(Eagle3DraftConfigTest, ParseUsesGeometryDefaultsAndPlainYarnSentinel) {
   EXPECT_LT(config.rope_scaling_factor_config.yarn_attention_factor, 0.0f);
 }
 
+// A Qwen3-VL target ships an M-RoPE draft, so the parser rewrites the rope type and prefix-sums
+// mrope_section for the MRotaryEmbedding kernel, exactly like ParseRopeScaling does for the target.
+TEST_F(Eagle3DraftConfigTest, ParsePrefixSumsMropeSectionAndKeepsInterleavedFlag) {
+  auto config_json = MakeDraftConfig();
+  config_json["rope_scaling"] = {
+      {"type", "mrope"}, {"mrope_section", {24, 20, 20}}, {"mrope_interleaved", true}};
+  WriteDraftConfig(config_json);
+
+  Eagle3DraftConfig config;
+  ParseEagle3DraftConfig(model_dir_.string(), 10, 16, 64, config);
+
+  const auto& rope = config.rope_scaling_factor_config;
+  EXPECT_EQ(rope.type, "mrope");
+  EXPECT_EQ(rope.mrope_section, (std::vector<int>{24, 44, 64}));
+  EXPECT_TRUE(rope.mrope_interleaved);
+  // M-RoPE is a position layout, not a scaling scheme: no YaRN attention factor is synthesized.
+  EXPECT_LT(rope.yarn_attention_factor, 0.0f);
+}
+
+TEST_F(Eagle3DraftConfigTest, ParseRejectsMalformedMropeSection) {
+  Eagle3DraftConfig config;
+
+  // The rotary kernel consumes exactly three sections (temporal/height/width).
+  auto config_json = MakeDraftConfig();
+  config_json["rope_scaling"] = {{"type", "mrope"}, {"mrope_section", {24, 20}}};
+  WriteDraftConfig(config_json);
+  EXPECT_THROW(ParseEagle3DraftConfig(model_dir_.string(), 10, 16, 64, config), std::runtime_error);
+
+  // mrope_section only coexists with the unscaled default/mrope layout, not YaRN.
+  config_json = MakeDraftConfig();
+  config_json["rope_scaling"] = {{"type", "yarn"}, {"factor", 4.0f}, {"mrope_section", {24, 20, 20}}};
+  WriteDraftConfig(config_json);
+  EXPECT_THROW(ParseEagle3DraftConfig(model_dir_.string(), 10, 16, 64, config), std::runtime_error);
+}
+
 TEST_F(Eagle3DraftConfigTest, ResolveAuxLayerInputsUsesValidDefaultSplit) {
   EXPECT_EQ(eagle3_internal::ResolveAuxLayerInputs(nlohmann::json::object(), 61), (std::vector<uint32_t>{2, 30, 58}));
 }

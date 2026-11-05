@@ -108,6 +108,12 @@ Status Eagle3DraftWeightLoader::Load(std::unordered_map<std::string, Tensor>& de
   if (pruned_draft_vocab) {
     const int64_t* d2t_values = d2t_it->second.GetPtr<int64_t>();
     const size_t d2t_len = d2t_it->second.shape[0];
+    // Every draft-vocab id [0, draft_vocab_size) must have a row: the sampler maps topk ids through this
+    // table, so a shorter map would let the highest ids read past its end.
+    KLLM_CHECK_WITH_INFO(d2t_len >= static_cast<size_t>(eagle3_config_.draft_vocab_size),
+                         fmt::format("EAGLE3 draft d2t has {} entries but draft_vocab_size is {}; every draft-vocab "
+                                     "id must be mapped to the target vocabulary.",
+                                     d2t_len, eagle3_config_.draft_vocab_size));
     std::vector<int32_t> hot_token_id(d2t_len);
     for (size_t i = 0; i < d2t_len; ++i) {
       hot_token_id[i] = static_cast<int32_t>(d2t_values[i] + static_cast<int64_t>(i));

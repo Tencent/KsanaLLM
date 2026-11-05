@@ -364,11 +364,8 @@ TEST_F(Eagle3DraftWeightLoaderTest, RejectsPrunedDraftMissingMappingTensors) {
   EXPECT_THROW(loader->Load(device_weights_, /*dev_rank=*/0), std::runtime_error);
 }
 
-// The head-width invariant: a pruned draft must ship a draft_vocab_size-row lm_head, and a reused
-// embedding must match the target geometry. The d2t/t2d pair is present in both cases so the
-// failure is attributable to the head/embedding checks rather than the mapping-tensor checks.
-// (d2t VALUES are trusted as model-produced: monotonicity, target-range and exact-length are not
-// validated; the map simply follows the d2t tensor's own shape.)
+// Head-width invariant: a pruned draft needs a draft_vocab_size-row lm_head and a target-matching
+// embedding; the d2t/t2d pair is valid here, and d2t VALUES are trusted (only a short table is rejected).
 TEST_F(Eagle3DraftWeightLoaderTest, RejectsPrunedDraftWithInconsistentHeadOrEmbedding) {
   eagle3_config_.draft_vocab_size = kDraftVocabSize;
 
@@ -392,6 +389,16 @@ TEST_F(Eagle3DraftWeightLoaderTest, RejectsPrunedDraftWithInconsistentHeadOrEmbe
     SaveState(state);
   }
   loader = MakeLoader();
+  device_weights_.clear();
+  EXPECT_THROW(loader->Load(device_weights_, /*dev_rank=*/0), std::runtime_error);
+}
+
+// The sampler maps every draft-vocab id through hot_token_id, so a d2t shorter than draft_vocab_size
+// would leave tail ids unmapped (out-of-bounds) and must fail at load; a longer table is harmless.
+TEST_F(Eagle3DraftWeightLoaderTest, RejectsPrunedDraftWithD2tShorterThanDraftVocab) {
+  eagle3_config_.draft_vocab_size = kDraftVocabSize;
+  SavePrunedCheckpoint({0, 0, 1, 1, 2});  // 5 rows for 6 draft-vocab ids.
+  auto loader = MakeLoader();
   device_weights_.clear();
   EXPECT_THROW(loader->Load(device_weights_, /*dev_rank=*/0), std::runtime_error);
 }

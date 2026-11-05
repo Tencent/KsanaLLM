@@ -4,6 +4,9 @@
 
 #include "models/qwen3_moe/qwen3_moe_model.h"
 
+#include <memory>
+
+#include "models/eagle3/eagle3_draft_config.h"
 #include "modules/basic/layernorm.h"
 
 namespace ksana_llm {
@@ -107,6 +110,12 @@ Status Qwen3Moe::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext
        layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
     STATUS_CHECK_RETURN(
         decoder_layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context));
+    // Aux id k is captured at the end of layer k - 1; unlike Qwen, every MoE layer already leaves a
+    // complete residual, so no residual overrides are needed.
+    const int aux_slot = eagle3_draft_ ? eagle3_draft_->GetAuxSlot(layer_idx + 1) : -1;
+    if (aux_slot >= 0) {
+      STATUS_CHECK_RETURN(eagle3_draft_->CaptureAuxHidden(aux_slot, residual_buffer));
+    }
   }
   return Status();
 }
@@ -124,10 +133,43 @@ Qwen3MoeModel::Qwen3MoeModel(const RuntimeConfig& runtime_config, const int rank
 }
 
 Status Qwen3MoeModel::CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) {
-  return qwen3moe_.CreateLayers(creation_context, model_creation_config);
+  STATUS_CHECK_RETURN(qwen3moe_.CreateLayers(creation_context, model_creation_config));
+  // Same gate as the weight loader: a draft config is bound only when a draft checkpoint was discovered,
+  // so `step_num > 0` alone is not enough to create the runtime the draft weights were loaded for.
+  if (IsEagle3Active(creation_context.base_cfg->eagle3, creation_context.runtime_config.eagle3_step_num)) {
+    eagle3_draft_ = std::make_unique<Eagle3DraftRuntime>();
+    Eagle3DraftHead draft_head;
+    STATUS_CHECK_RETURN(eagle3_draft_->Init(creation_context, model_creation_config,
+                                            model_buffers_.compress_cos_sin_cache_tensor_, draft_head));
+    nextn_shared_head_norm_ = std::move(draft_head.norm);
+    nextn_lm_head_ = std::move(draft_head.lm_head);
+    qwen3moe_.SetEagle3Draft(eagle3_draft_.get());
+  }
+  return Status();
 }
 
 Status Qwen3MoeModel::LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode) {
+  std::shared_ptr<ModelInput>& model_input = forwarding_context.GetModelInput();
+  const bool is_multi_token_forward = model_input->multi_token_request_num > 0;
+  if (run_mode == RunMode::kNextN) {
+    // Qwen3-MoE has no target-side NextN/MTP layers, so kNextN is only reachable through an EAGLE3 draft.
+    // Fail loudly instead of returning an unwritten hidden state.
+    if (!eagle3_draft_) {
+      return Status(RET_INVALID_ARGUMENT,
+                    "Qwen3-MoE kNextN forward requires an EAGLE3 draft runtime (eagle3_step_num > 0).");
+    }
+    Tensor* const nextn_gather_idx = model_input->GetEffectiveNextNGatherIdxTensor();
+    if (nextn_gather_idx == nullptr) {
+      return Status(RET_INVALID_ARGUMENT, "EAGLE3 draft forward requires a nextn gather index tensor.");
+    }
+    // Only disable the event after the checks above, so a failing call still records ForwardingLayers.
+    forwarding_context.SetIsForwardingLayers(false);  // Don't record ForwardingLayers event
+    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
+    STATUS_CHECK_RETURN(
+        eagle3_draft_->Forward(residual_buffer, *nextn_gather_idx, is_multi_token_forward, forwarding_context));
+    return Status();
+  }
+
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
   STATUS_CHECK_RETURN(qwen3moe_.Forward(residual_buffer, forwarding_context));
 

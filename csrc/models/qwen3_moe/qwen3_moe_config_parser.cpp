@@ -7,6 +7,7 @@
 #include "configure/environment.h"
 #include "configure/json_config_utils.h"
 #include "configure/quant_config_parser.h"
+#include "models/eagle3/eagle3_draft_config.h"
 #ifdef ENABLE_CUDA
 #  include "device/nvidia/cuda_utils.h"
 #endif
@@ -55,6 +56,13 @@ Status Qwen3MoeConfigParser::ParseModelConfig(const nlohmann::json &config_json,
 
   // Parse MoE config
   ParseMoeConfig(config_json, qwen3_moe_model_config);
+
+  // EAGLE3 draft discovery must run unconditionally: the schedule parser zeroes `eagle3_step_num`
+  // when no draft was discovered here, and defers the target-dependent geometry parse to UpdateModelConfig.
+  DiscoverEagle3DraftConfig(model_dir, qwen3_moe_model_config->eagle3_config);
+  if (HasEagle3Draft(qwen3_moe_model_config->eagle3_config)) {
+    qwen3_moe_model_config->eagle3 = &qwen3_moe_model_config->eagle3_config;
+  }
 
   // Parse quantization config
   auto env = Singleton<Environment>::GetInstance();

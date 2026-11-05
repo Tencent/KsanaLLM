@@ -5,6 +5,7 @@
 #ifdef ENABLE_CUDA
 #  include <curand_kernel.h>
 #  include <nccl.h>
+#  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/gather/gather.h"
 #  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/samplers/copy_elements.cuh"
 #  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/samplers/decoding_common.h"
 #  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/samplers/repetition_penalty.h"
@@ -826,8 +827,15 @@ void Sampler::SelectTopkTokens(const SamplingDeviceParameter& sampling_device_pa
 
       // EAGLE3 pruned draft: translate draft-vocab ids to target-vocab ids right after topk.
       if (run_mode != RunMode::kMain && draft_token_map_ != nullptr) {
-#ifdef ENABLE_KUNLUN
         const int64_t bs = sampling_device_parameter.bs;
+#ifdef ENABLE_CUDA
+        // out[i] = table[out[i]] is a one-entry first-dim gather; stage the mapped row and copy it back so
+        // the TP broadcast and D2H copy below both see target-vocab ids (ordered behind the gather on `stream`).
+        CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GatherFirstDim(
+            draft_token_map_, reinterpret_cast<const int*>(dev_out_tokens), bs,
+            static_cast<int64_t>(sizeof(int32_t)), device_token_map_buffer_, stream.Get()));
+        MemcpyAsync(dev_out_tokens, device_token_map_buffer_, bs * sizeof(uint32_t), MEMCPY_DEVICE_TO_DEVICE, stream);
+#elif defined(ENABLE_KUNLUN)
         STATUS_CHECK_FAILURE((IndexSelect1D<int32_t, int32_t>(
             draft_token_map_, draft_token_map_len_,
             reinterpret_cast<const int32_t*>(dev_out_tokens),

@@ -173,6 +173,24 @@ inline void ParseEagle3DraftConfig(const std::string& model_dir, uint32_t target
     rope.beta_slow = rope_json.value("beta_slow", 1.0f);
     rope.mscale = rope_json.value("mscale", 1.0f);
     rope.mscale_all_dim = rope_json.value("mscale_all_dim", 1.0f);
+    // A multimodal target (Qwen3-VL) trains its draft with the same M-RoPE layout; mirror
+    // ParseRopeScaling's mrope branch (type rewrite + prefix sum for the MRotaryEmbedding kernel).
+    if (rope_json.contains("mrope_section")) {
+      KLLM_CHECK_WITH_INFO(rope.type == "default" || rope.type == "mrope",
+                           fmt::format("EAGLE3 draft declares mrope_section together with rope type '{}'; only the "
+                                       "unscaled default layout is supported.",
+                                       rope.type));
+      rope.type = "mrope";
+      auto& mrope_section = rope.mrope_section;
+      mrope_section = rope_json["mrope_section"].get<std::vector<int>>();
+      KLLM_CHECK_WITH_INFO(mrope_section.size() == 3,
+                           fmt::format("EAGLE3 draft mrope_section must hold 3 entries, got {}.",
+                                       mrope_section.size()));
+      for (int i = 1; i < 3; i++) {
+        mrope_section[i] += mrope_section[i - 1];
+      }
+      rope.mrope_interleaved = rope_json.value("mrope_interleaved", false);
+    }
     // Match HF transformers _compute_yarn_parameters (transformers>=4.51 produced this checkpoint):
     // when BOTH mscale and mscale_all_dim are present the YaRN attention_factor is
     // get_mscale(f,mscale)/get_mscale(f,mscale_all_dim) -- which cancels to 1.0 for this draft --
@@ -233,8 +251,10 @@ inline void FillEagle3DraftModelConfig(const BaseModelConfig& target, LlamaModel
                        fmt::format("EAGLE3 draft architecture '{}' is not implemented.",
                                    GetEagle3ArchitectureName(eagle3_config.architecture)));
   const std::string& rope_type = eagle3_config.rope_scaling_factor_config.type;
-  KLLM_CHECK_WITH_INFO(rope_type == "yarn" || rope_type == "default",
-                       fmt::format("EAGLE3 draft expects rope_scaling.type 'yarn' or 'default', got '{}'.", rope_type));
+  // 'mrope' is the multimodal layout a Qwen3-VL draft inherits from its target; it needs no scaling factor.
+  KLLM_CHECK_WITH_INFO(rope_type == "yarn" || rope_type == "default" || rope_type == "mrope",
+                       fmt::format("EAGLE3 draft expects rope_scaling.type 'yarn', 'default' or 'mrope', got '{}'.",
+                                   rope_type));
   draft.weight_data_type = target.weight_data_type;
   draft.model_format = target.model_format;
   draft.model_dir = target.model_dir;

@@ -23,6 +23,7 @@
 #include "utils/string_utils.h"
 
 namespace ksana_llm {
+
 namespace {
 
 // MHA/MLP modules use model.layers.<local index> names. Resolve those names in the
@@ -53,6 +54,17 @@ Status Eagle3DraftRuntime::Init(LayerCreationContext& target_creation_context,
   eagle3_config_ = *target_model_config->eagle3;
   draft_cfg_ = std::make_unique<LlamaModelConfig>();
   FillEagle3DraftModelConfig(*target_model_config, *draft_cfg_);
+  // Aux capture for id k runs at the end of layer k - 1, so that layer must execute on this pipeline rank;
+  // otherwise aux_storage_ columns stay unwritten while the draft FC still reads the full 3H width.
+  const int lower_layer_idx = target_creation_context.pipeline_config.lower_layer_idx;
+  const int upper_layer_idx = target_creation_context.pipeline_config.upper_layer_idx;
+  for (const uint32_t aux_id : eagle3_config_.aux_layer_inputs) {
+    KLLM_CHECK_WITH_INFO(
+        static_cast<int>(aux_id) > lower_layer_idx && static_cast<int>(aux_id) <= upper_layer_idx + 1,
+        fmt::format("EAGLE3 aux layer {} is captured after layer {}, which is outside this rank's pipeline layers "
+                    "[{}, {}].",
+                    aux_id, static_cast<int>(aux_id) - 1, lower_layer_idx, upper_layer_idx));
+  }
   const RoPEScalingFactor& draft_rope = draft_cfg_->rope_scaling_factor_config;
   // YARN expands original_max_position_embeddings by factor. Default keeps the model's own max_position_embeddings.
   const size_t draft_positions =
@@ -71,9 +83,22 @@ Status Eagle3DraftRuntime::Init(LayerCreationContext& target_creation_context,
   creation_context.Init(std::make_shared<Eagle3DraftWeight>(target_creation_context.base_weight),
                         target_creation_context.context, target_creation_context.rank, draft_pipeline_config,
                         *draft_cfg_, target_creation_context.runtime_config, target_creation_context.buffer_mgr_);
+  // A Qwen3-VL target trains its draft with the same M-RoPE layout; stage the already prefix-summed
+  // section exactly as CommonModel does for the target.
+  if (!draft_rope.mrope_section.empty()) {
+    const size_t mrope_section_num = draft_rope.mrope_section.size();
+    KLLM_CHECK_WITH_INFO(mrope_section_num == 3,
+                         fmt::format("EAGLE3 draft mrope_section must hold 3 entries, got {}.", mrope_section_num));
+    mrotary_section_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {mrope_section_num});
+    MemcpyAsync(mrotary_section_tensor_.GetPtr<void>(), draft_rope.mrope_section.data(),
+                mrope_section_num * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                target_creation_context.context->device->GetMemoryManageStream());
+  }
+
   ModelCreationConfig creation_config;
   creation_config.Init(*draft_cfg_, target_creation_context.runtime_config, target_creation_context.context,
-                       cos_sin_cache_, compress_cos_sin_cache, PositionEncoding::ROPE, false, 1, nullptr, nullptr);
+                       cos_sin_cache_, compress_cos_sin_cache, PositionEncoding::ROPE, false, 1,
+                       mrotary_section_tensor_.GetPtr<const int>(false), nullptr);
   creation_config.attn_config.use_draft_kv_pool = true;
   layer_ = CreateEagle3DecoderLayer(eagle3_config_, kEagle3DraftLocalLayerIdx, creation_context, creation_config);
 

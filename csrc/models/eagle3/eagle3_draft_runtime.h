@@ -59,6 +59,9 @@ class Eagle3DraftRuntime {
   std::unique_ptr<CopyLayer> copy_layer_;
   // Draft YaRN table: [head_dim, original_max_position_embeddings * factor], inter_data_type.
   Tensor cos_sin_cache_;
+  // Prefix-summed M-RoPE section, staged exactly like CommonModel::mrotary_section_tensor_ because the
+  // rotary kernel reads it during prefill. Empty unless the draft inherits a multimodal (Qwen3-VL) layout.
+  Tensor mrotary_section_tensor_;
   // Holds three different things in sequence within one draft cycle: the target's [T, 3H] aux capture,
   // then the normed embedding buffer, then the chain hidden. After Forward it is the chain hidden.
   Tensor aux_storage_;

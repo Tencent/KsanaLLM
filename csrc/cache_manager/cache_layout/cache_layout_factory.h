@@ -42,8 +42,10 @@ class CacheLayoutFactory {
     if (model_config.dsa != nullptr) {
       return std::make_shared<DsaModelCacheLayout>();
     }
-    if (IsEagle3Active(model_config.eagle3, runtime_config.eagle3_step_num) && model_config.mla != nullptr) {
-      return std::make_shared<Eagle3SplitPoolModelCacheLayout>();
+    if (IsEagle3Active(model_config.eagle3, runtime_config.eagle3_step_num)) {
+      // Pass the config so the target pool placeholder matches the target's attention geometry
+      // (MLA for the DeepSeekV3 family, MHA for dense/MoE targets such as Qwen) before Initialize.
+      return std::make_shared<Eagle3SplitPoolModelCacheLayout>(model_config);
     }
     if (model_config.mla != nullptr) {
       return std::make_shared<MlaModelCacheLayout>();

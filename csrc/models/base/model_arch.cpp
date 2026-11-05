@@ -23,6 +23,7 @@ static const std::unordered_map<std::string, ModelArchitecture> model_type_to_ar
     {"qwen", ModelArchitecture::ARCH_QWEN},
     {"qwen2", ModelArchitecture::ARCH_QWEN},
     {"qwen3", ModelArchitecture::ARCH_QWEN},
+    {"qwen3_vl", ModelArchitecture::ARCH_QWEN},
     {"chatglm", ModelArchitecture::ARCH_CHATGLM},
     {"gpt_moe", ModelArchitecture::ARCH_GPT_MOE},
     {"minicpm", ModelArchitecture::ARCH_MINICPM},

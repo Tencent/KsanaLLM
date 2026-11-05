@@ -77,6 +77,36 @@ TEST(Eagle3DraftRuntimeTest, InitRejectsMissingTargetEagleConfigBeforeUsingGpuRe
   EXPECT_THROW(runtime.Init(creation_context, creation_config, empty_compress_cos_sin, draft_head), std::runtime_error);
 }
 
+// Aux capture for id k happens after layer k - 1, so that producing layer must run on this pipeline rank.
+// Otherwise aux_storage_ keeps uninitialised columns while the draft FC still reads the full 3H width.
+TEST(Eagle3DraftRuntimeTest, InitRejectsAuxLayersCapturedOutsideThisPipelineRank) {
+  BaseModelConfig target_config;
+  Eagle3DraftConfig eagle3_config;
+  eagle3_config.draft_model_path = "/synthetic/draft_model";
+  eagle3_config.architecture = Eagle3Architecture::kLlamaForCausalLMEagle3;
+  eagle3_config.rope_scaling_factor_config.type = "default";
+  eagle3_config.hidden_size = 128;
+  eagle3_config.intermediate_size = 256;
+  eagle3_config.head_num = 2;
+  eagle3_config.kv_head_num = 1;
+  eagle3_config.size_per_head = 64;
+  eagle3_config.vocab_size = 32;
+  eagle3_config.aux_layer_inputs = {2, 5, 8};
+  target_config.eagle3 = &eagle3_config;
+
+  LayerCreationContext creation_context;
+  creation_context.base_cfg = &target_config;
+  creation_context.pipeline_config.lower_layer_idx = 0;
+  creation_context.pipeline_config.upper_layer_idx = 4;  // Aux 8 is captured after layer 7.
+  ModelCreationConfig creation_config;
+  Tensor empty_compress_cos_sin;
+  Eagle3DraftHead draft_head;
+  Eagle3DraftRuntime runtime;
+
+  // The check fires before any buffer/device allocation, so an otherwise empty context is enough.
+  EXPECT_THROW(runtime.Init(creation_context, creation_config, empty_compress_cos_sin, draft_head), std::runtime_error);
+}
+
 class SyntheticBlockCacheLayout : public BaseBlockCacheLayout {
  public:
   SyntheticBlockCacheLayout(size_t block_size, std::vector<KvCacheLayerOffsets> layer_offsets)
@@ -402,6 +432,33 @@ TEST_F(Eagle3DraftRuntimeCudaTest, InitAllocatesDraftRotaryCacheFromDraftDefault
   EXPECT_EQ(runtime.cos_sin_cache_.shape,
             (std::vector<size_t>{kHeadDim, static_cast<size_t>(eagle3_config_.max_position_embeddings)}));
   EXPECT_EQ(runtime.cos_sin_cache_.dtype, runtime_config_.inter_data_type);
+}
+
+// A Qwen3-VL draft inherits the target's M-RoPE layout. Init must stage the already prefix-summed section
+// on the device for the rotary kernel, sized from the section itself rather than a hard-coded 3.
+TEST_F(Eagle3DraftRuntimeCudaTest, InitStagesPrefixSummedMropeSectionForTheDraftRotaryKernel) {
+  eagle3_config_.rope_scaling_factor_config.type = "mrope";
+  eagle3_config_.rope_scaling_factor_config.mrope_section = {24, 44, 64};
+  eagle3_config_.rope_scaling_factor_config.mrope_interleaved = true;
+
+  auto weights = MakeWeights();
+  LayerCreationContext target_creation_context;
+  target_creation_context.Init(weights, context_, 0, pipeline_config_, *target_config_, runtime_config_,
+                               &buffer_manager_);
+  Tensor empty_compress_cos_sin_cache;
+  ModelCreationConfig target_creation_config;
+  Eagle3DraftHead draft_head;
+  Eagle3DraftRuntime runtime;
+  ASSERT_TRUE(
+      runtime.Init(target_creation_context, target_creation_config, empty_compress_cos_sin_cache, draft_head).OK());
+
+  ASSERT_EQ(runtime.mrotary_section_tensor_.shape, (std::vector<size_t>{3}));
+  EXPECT_EQ(runtime.mrotary_section_tensor_.dtype, TYPE_INT32);
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+  std::vector<int32_t> staged(3, 0);
+  Memcpy(staged.data(), runtime.mrotary_section_tensor_.GetPtr<void>(), staged.size() * sizeof(int32_t),
+         MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(staged, (std::vector<int32_t>{24, 44, 64}));
 }
 
 // This test drives the full ModelInput::ParseFromRequests path. On KUNLUN/ACL that path enters the ATB

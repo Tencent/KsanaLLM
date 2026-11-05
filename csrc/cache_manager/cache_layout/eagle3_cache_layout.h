@@ -15,11 +15,23 @@
 namespace ksana_llm {
 
 // Target and Draft each own a pool so two attention geometries are not LCM-padded into one block.
-// Target pool selection currently requires MLA; Draft pool uses FillEagle3DraftModelConfig (Llama-MHA).
+// Target follows its own geometry (MLA or MHA); Draft always uses FillEagle3DraftModelConfig (Llama-MHA).
 class Eagle3SplitPoolModelCacheLayout : public BaseModelCacheLayout {
  public:
+  // Config-free fallback: registers the MLA placeholder and is only usable through Initialize before any
+  // layout query. Prefer the config-aware constructor below, which the factory always uses.
   Eagle3SplitPoolModelCacheLayout() {
     RegisterBlockCacheLayout("kv-cache", std::make_shared<MlaBlockCacheLayout>());
+    RegisterBlockCacheLayout("draft-kv-cache", std::make_shared<MhaBlockCacheLayout>());
+  }
+  // Non-MLA targets (Qwen dense/MoE) must not expose an MLA placeholder before Initialize: block counts may
+  // be derived from the registered layout, and MHA page geometry differs. Mirrors MambaModelCacheLayout.
+  explicit Eagle3SplitPoolModelCacheLayout(const BaseModelConfig& model_config) {
+    if (model_config.mla != nullptr) {
+      RegisterBlockCacheLayout("kv-cache", std::make_shared<MlaBlockCacheLayout>());
+    } else {
+      RegisterBlockCacheLayout("kv-cache", std::make_shared<MhaBlockCacheLayout>());
+    }
     RegisterBlockCacheLayout("draft-kv-cache", std::make_shared<MhaBlockCacheLayout>());
   }
 
@@ -37,8 +49,13 @@ class Eagle3SplitPoolModelCacheLayout : public BaseModelCacheLayout {
     PipelineConfig target_pipeline_config = pipeline_config;
     target_pipeline_config.lower_nextn_layer_idx = -1;
     target_pipeline_config.upper_nextn_layer_idx = -1;
-    RegisterBlockCacheLayout(
-        "kv-cache", std::make_shared<MlaBlockCacheLayout>(model_config, target_pipeline_config, runtime_config));
+    if (model_config.mla != nullptr) {
+      RegisterBlockCacheLayout(
+          "kv-cache", std::make_shared<MlaBlockCacheLayout>(model_config, target_pipeline_config, runtime_config));
+    } else {
+      RegisterBlockCacheLayout(
+          "kv-cache", std::make_shared<MhaBlockCacheLayout>(model_config, target_pipeline_config, runtime_config));
+    }
   }
 
   void RegisterDraftPool(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,

@@ -307,3 +307,27 @@ TEST_F(Qwen3MoeTest, Qwen3MoeForwardTest) {
   TestQwen3MoeForward();
 #endif
 }
+
+// Loud-failure guard: kNextN on a target without an EAGLE3 draft (Qwen3-MoE has no native NextN/MTP layers)
+// must fail before touching any model state.
+TEST_F(Qwen3MoeTest, LayerForwardRejectsDraftlessNextN) {
+#ifdef ENABLE_CUDA
+  SetDevice(0);
+  ASSERT_EQ(runtime_config.eagle3_step_num, 0u);
+  auto qwen3_moe_weight = LoadTestWeights(*model_config, runtime_config, context);
+  std::shared_ptr<Qwen3MoeModel> qwen3_moe = std::make_shared<Qwen3MoeModel>(
+      runtime_config, /*rank=*/0, context, qwen3_moe_weight, block_cache_layout_);
+  ASSERT_NE(qwen3_moe->forwarding_context_, nullptr);
+  // ForwardingContext::Init always allocates the main ModelInput slot, so the forward may rely on it.
+  ASSERT_NE(qwen3_moe->forwarding_context_->GetModelInput(), nullptr);
+
+  const Status no_draft = qwen3_moe->LayerForward(*qwen3_moe->forwarding_context_, RunMode::kNextN);
+  EXPECT_FALSE(no_draft.OK());
+  EXPECT_EQ(no_draft.GetCode(), RET_INVALID_ARGUMENT);
+
+  qwen3_moe.reset();
+  qwen3_moe_weight.reset();
+  StreamSynchronize(context->device->GetMemoryManageStream());
+  DeviceSynchronize();
+#endif
+}

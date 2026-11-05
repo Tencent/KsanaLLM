@@ -3,6 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include <optional>
+
 #include "runtime/forward_request.h"
 
 #include "models/communicator/tp_communicator.h"
@@ -29,8 +31,11 @@ class SimpleDecoderLayer {
                      ModelCreationConfig& model_creation_config);
   ~SimpleDecoderLayer() {}
 
+  // Optional per-call overrides of the residual hand-off; unset keeps the constructor defaults.
+  // Only honored on the fused add+norm path, where a layer may defer its residual to the next layer.
   Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
-                 ForwardingContext& forwarding_context);
+                 ForwardingContext& forwarding_context, std::optional<bool> before_attn_override = std::nullopt,
+                 std::optional<bool> after_mlp_override = std::nullopt);
 
  private:
   int layer_idx_;

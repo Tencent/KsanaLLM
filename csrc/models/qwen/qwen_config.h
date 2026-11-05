@@ -32,6 +32,12 @@ struct QwenConfig : public BaseModelConfig {
   // Determines if the model is a moe model.
   bool has_shared_experts = false;
   MoeConfig moe_config;
+
+  // EAGLE3 draft shipped under <model_dir>/draft_model; discovery runs unconditionally so
+  // `eagle3_step_num > 0` can bind `eagle3`, and the schedule parser resolves target-dependent geometry.
+  Eagle3DraftConfig eagle3_config;
+
+  Eagle3DraftConfig* MutableEagle3DraftConfig() override { return &eagle3_config; }
 };
 
 }  // namespace ksana_llm

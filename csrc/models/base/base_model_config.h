@@ -98,6 +98,10 @@ struct BaseModelConfig {
   const KimiLinearAttnConfig* kimi_linear = nullptr;
   const QuantConfig* quant = nullptr;
 
+  // Config-owned EAGLE3 draft descriptor (DeepSeekV3 family, Qwen); nullptr rejects eagle3_step_num > 0.
+  // The schedule parser resolves the target-dependent draft geometry through this hook.
+  virtual Eagle3DraftConfig* MutableEagle3DraftConfig() { return nullptr; }
+
   // Whether the given global (model-wide, 0-based) layer index runs full attention.
   bool IsFullLayer(uint32_t layer_idx) const {
     if (kimi_linear != nullptr) {

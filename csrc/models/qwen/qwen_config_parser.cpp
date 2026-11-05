@@ -8,6 +8,7 @@
 
 #include "configure/json_config_utils.h"
 #include "configure/quant_config_parser.h"
+#include "models/eagle3/eagle3_draft_config.h"
 #include "models/qwen/qwen_config.h"
 #include "utils/singleton.h"
 
@@ -46,6 +47,11 @@ Status QwenConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   }
   qwen_model_config->tie_word_embeddings = config_json.value("tie_word_embeddings", false);
   const bool is_qwen3_vl = config_json.contains("_qwen3_vl_has_visual");
+  // PytorchConfigParser flattens the wrapper to "qwen3_vl_text"; restore "qwen3_vl" so the DeepStack
+  // and visual gates still see the wrapper, not a text-only backbone.
+  if (is_qwen3_vl) {
+    qwen_model_config->type = "qwen3_vl";
+  }
   qwen_model_config->is_visual =
       is_qwen3_vl ? config_json["_qwen3_vl_has_visual"].get<bool>() : config_json.contains("visual");
   qwen_model_config->num_deepstack_layers = config_json.value("_qwen3_vl_num_deepstack_layers", 0);
@@ -61,6 +67,13 @@ Status QwenConfigParser::ParseModelConfig(const nlohmann::json &config_json,
     qwen_model_config->size_per_head = qwen_model_config->hidden_units / qwen_model_config->head_num;
   }
   qwen_model_config->rotary_embedding = qwen_model_config->size_per_head;
+
+  // EAGLE3 draft discovery must run unconditionally: the schedule parser zeroes `eagle3_step_num`
+  // when no draft was discovered here, and defers the target-dependent geometry parse to UpdateModelConfig.
+  DiscoverEagle3DraftConfig(model_dir, qwen_model_config->eagle3_config);
+  if (HasEagle3Draft(qwen_model_config->eagle3_config)) {
+    qwen_model_config->eagle3 = &qwen_model_config->eagle3_config;
+  }
 
   // parse quantization config
   auto env = Singleton<Environment>::GetInstance();
