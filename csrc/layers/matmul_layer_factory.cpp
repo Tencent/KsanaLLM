@@ -3,6 +3,8 @@
 ==============================================================================*/
 #include "layers/matmul_layer_factory.h"
 
+#include "utils/weight_layout.h"
+
 #include "layers/matmul_base_layer.h"
 
 #include "layers/batched_matmul_layer.h"
@@ -102,9 +104,33 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::AutoCreateLayer(std::shared
                                                                      DataType input_type, DataType output_type,
                                                                      LinearComputeBackend backend,
                                                                      const std::vector<std::any>& init_params) {
+  // Layout terminology: "transposed" (default) = loader ran Permute2D, weight is [k, n], GEMM uses
+  // (CUBLAS_OP_N, CUBLAS_OP_N); "untransposed" (KLLM_FC_TRANS_B) = weight stays [n, k], GEMM uses
+  // (CUBLAS_OP_T, CUBLAS_OP_N). Append the flag here rather than in Linear so directly created
+  // layers, e.g. the reranker's standalone lm_head projection, get the same handshake.
+  std::vector<std::any> params = init_params;
+  if (IsUntransposedWeight(weight_name)) {
+    // MatMulLayer reads the flag at index 2, behind (skip_quant, swiglu_limit); creators outside
+    // Linear pass no parameters, so materialize those fixed slots first.
+    while (params.size() < 2) {
+      params.emplace_back();
+    }
+    params.push_back(true);
+  }
   // w4a8_awq
   const WeightStatus& weight_status = context_->device->GetWeightStatus(weight_name);
+  // Quantized layers derive n/k from the quantized weight's own layout and are built through the
+  // overload below that has no weight_name, so they bypass the ConsumesUntransposedWeight() check at
+  // the bottom of this file. A weight registered as [n, k] must never reach one of them; reject it
+  // loudly instead of letting the GEMM read the wrong dimensions.
+  const auto reject_untransposed = [&weight_name]() {
+    KLLM_CHECK_WITH_INFO(!IsUntransposedWeight(weight_name),
+                         fmt::format("weight '{}' was kept in its loaded [n, k] layout (KLLM_FC_TRANS_B), but the "
+                                     "selected quantized matmul layer does not support that layout",
+                                     weight_name));
+  };
   if (weight_status.quant_mode == QUANT_W4A8_AWQ) {
+    reject_untransposed();
     using Parameters = FinegrainedMixedDtypeGemmLayerParameters;
     Parameters param{.m = runtime_config_.max_step_token_num,
                      .n = weight_status.layout.at("n"),
@@ -123,6 +149,7 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::AutoCreateLayer(std::shared
     const bool is_w4a8_klx = weight_status.quant_mode == QUANT_W4A8_KLX ||
                              (base_cfg_->quant != nullptr && base_cfg_->quant->method == QUANT_W4A8_KLX);
     if (quantized_weight.dtype == TYPE_INT8 && (is_w4a8_klx || quantized_weight.weight_scales != nullptr)) {
+      reject_untransposed();
       KLLM_CHECK_WITH_INFO(quantized_weight.shape.size() == 2, "Kunlun INT8 linear weights must have shape [N, K]");
       // K is needed before Linear requests the shared quantization workspace.
       std::vector<std::any> kunlun_params{quantized_weight.shape[1]};
@@ -187,6 +214,7 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::AutoCreateLayer(std::shared
 
     for (const auto& kn : kn_pairs) {
       if (weight_name.find(kn.first) != std::string::npos) {
+        reject_untransposed();
         std::vector<std::any> group_matmul_param;
         group_matmul_param.push_back(runtime_config_.max_step_token_num);                        // m
         group_matmul_param.push_back(std::get<1>(kn.second));                                    // n
@@ -207,6 +235,7 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::AutoCreateLayer(std::shared
   }
   // fp8 layer
   if (base_weight->GetModelWeights(weight_name).dtype == TYPE_FP8_E4M3) {
+    reject_untransposed();
     if (base_cfg_->quant->method == QUANT_BLOCK_FP8_E4M3) {
       std::vector<std::any> fp8_blockwise_matmul_params;
       fp8_blockwise_matmul_params.push_back(runtime_config_.max_step_token_num);  // m
@@ -238,7 +267,7 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::AutoCreateLayer(std::shared
     return CreateLayer(weight_type, input_type, output_type, init_params, QUANT_NONE, DEFAULT_LINEAR_BACKEND);
   }
   // default layer
-  return CreateLayer(base_weight, weight_name, input_type, output_type, init_params, QUANT_NONE,
+  return CreateLayer(base_weight, weight_name, input_type, output_type, params, QUANT_NONE,
                      DEFAULT_LINEAR_BACKEND);
 }
 
@@ -256,7 +285,15 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::CreateLayer(std::shared_ptr
       "MatMul Creating weight_name: {}, weight_type {}, input_type {}, output_type {}, quant_mode {}, backend {}.",
       weight_name, GetTypeString(weight_type), GetTypeString(input_type), GetTypeString(output_type),
       GetQuantModeString(quant_mode), GetLinearComputeBackendString(backend));
-  return CreateLayer(weight_type, input_type, output_type, init_params, quant_mode, backend);
+  std::shared_ptr<MatMulBaseLayer> layer =
+      CreateLayer(weight_type, input_type, output_type, init_params, quant_mode, backend);
+  // A weight kept in [n, k] that lands on a layer without the flag would compute with n and k
+  // swapped and silently return wrong numbers, so fail loudly instead.
+  KLLM_CHECK_WITH_INFO(!IsUntransposedWeight(weight_name) || layer->ConsumesUntransposedWeight(),
+                       fmt::format("weight '{}' was kept in its loaded [n, k] layout (KLLM_FC_TRANS_B), but the "
+                                   "selected matmul layer does not support that layout",
+                                   weight_name));
+  return layer;
 }
 
 std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::CreateLayer(DataType weight_type, DataType input_type,

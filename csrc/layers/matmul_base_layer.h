@@ -12,6 +12,11 @@ namespace ksana_llm {
 // Forward without constructing temporary std::vector<Tensor>.
 class MatMulBaseLayer : public BaseLayer {
  public:
+  // Whether Forward reads a weight kept in its loaded [n, k] layout (CUBLAS_OP_T). MatMulLayer
+  // reports the flag it received from the factory; backends that cannot consume such a weight keep
+  // the default so the factory can reject the combination instead of computing wrong numbers.
+  virtual bool ConsumesUntransposedWeight() const { return false; }
+
   virtual Status Forward(const Tensor* input, const Tensor* weight, Tensor* output,
                          const LayerExecContext& exec_ctx = {}) = 0;
 

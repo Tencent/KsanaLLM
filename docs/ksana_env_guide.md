@@ -45,6 +45,21 @@ This document lists all environment variables consumed by the KsanaLLM project (
 | `KSANA_MOE_GATE_BACKEND` | MoE gate topk/softplus backend selector | None |
 | `KSANA_TEST_WITH_SERVER` | Enable HTTP router client test with real server | None |
 
+## Qwen3-VL Plugin (ViT encoder)
+
+Read once when `python/ksana_plugin/qwen3_vl/modeling.py` / `ksana_plugin.py` is imported. With every
+ViT optimisation switch off, the data path is bit-for-bit identical to the baseline. Measured on
+32 images, empty L20 (warmup + 3 rounds): all four on vs all off = GPU busy −8.5%, wall −14.5%,
+kernels −135/image (Qwen3-VL-8B).
+
+| Environment Variable | Description | Default Value |
+| --- | --- | --- |
+| `KSANA_VIT_OPT_PATCH_LINEAR` | Use `F.linear` for the patch embedding instead of `Conv3d`; the input is already a flat `[N, 1536]` tensor | `0` |
+| `KSANA_VIT_OPT_QKV_SPLIT` | Attention QKV split: `0` = three per-slice `.contiguous()` (baseline), `1` = one `(3, seq, dim)` transpose-copy, `2` = zero-copy strided views. Invalid values warn and fall back to `0` | `0` |
+| `KSANA_VIT_OPT_POS_EMBED_FUSED` | Fused Triton bilinear position-embedding kernel; automatically falls back to the torch loop when triton is unavailable | `0` |
+| `KSANA_VIT_OPT_VARLEN_ONCE` | Build the FA3 varlen scheduler metadata once per image instead of once per layer (requires flash-attn FA3) | `0` |
+| `KSANA_ENCODER_STREAM_PRIORITY` | Priority of the optional dedicated vision-encoder CUDA stream; `0` = use the caller's stream (default), negative = dedicated high-priority stream (lowers TTFT but raises TPOT) | `0` |
+
 ## KLLM (Logging / Scheduling / Kernel)
 
 | Environment Variable | Description | Default Value |
@@ -85,6 +100,7 @@ This document lists all environment variables consumed by the KsanaLLM project (
 | `ENABLE_MODEL_PERF` | ModelPerf 防误开开关；必须为 `1`，并同时给出 `--model-perf-config` 才进入测量模式 | Unset |
 | `MODEL_PERF_CONFIG` | 忽略；不得单独激活 ModelPerf | None |
 | `ENABLE_MODEL_CACHE` | Enable serialized weight cache load/store | Unset |
+| `KLLM_FC_TRANS_B` | Keep the loaded `[n, k]` layout for the listed projection weights instead of `Permute2D` to `[k, n]`; the GEMM then reads them with `CUBLAS_OP_T` and `lda = k`. Comma list of `qkv`, `o`, `gate_up`, `down`, `lm_head`; `1`/`all` enables all, `0`/`off`/`none`/unset disables. CUDA only. Measured on L20 + Qwen3-VL-8B: p50 TPOT −9.1% together with `MATMUL_LAYER_USE_WORKSPACE`; not yet validated on other models or architectures | Unset (historical `[k, n]`) |
 | `MODEL_CACHE_PATH` | Base path for cached model weights | `model_config_.path` |
 | `ENABLE_OLD_LOADER` | Force old weight loader path | Unset |
 | `ENABLE_NEW_ARGMAX` | Enable new argmax kernel path (sampler tests) | Unset |
@@ -119,7 +135,7 @@ This document lists all environment variables consumed by the KsanaLLM project (
 | `DISABLE_DEEPGEMM` | Disable DeepGEMM in blockwise matmul (BF16 path) | Unset (DeepGEMM enabled) |
 | `DEEPGEMM_INCLUDE_DIR` | DeepGEMM header include directory | None |
 | `DG_JIT_CACHE_DIR` | Official DeepGEMM JIT cache directory (auto-injected by KsanaLLM if unset) | `$HOME/.cache/KsanaLLM/official_deepgemm_kernel_files` |
-| `MATMUL_LAYER_USE_WORKSPACE` | Force matmul layer to use workspace path | Unset |
+| `MATMUL_LAYER_USE_WORKSPACE` | Force matmul layer to use the cuBLASLt workspace path: `1`/`true`/`on` forces on, `0`/`false`/`off` forces off. Enabling it can change the cuBLASLt algorithm and move GEMM results by ~1 ULP, so the implicit default is limited to sm_89 (L20), the only architecture validated so far; a deployment with tuned GEMM algorithms also keeps the workspace because tuning searches with one. Forcing it off on such a deployment makes the layer ignore the tuned algorithm | Enabled on sm_89 (L20) and when tuned GEMM algorithms are loaded; disabled on other architectures |
 | `QUANT_PROFILE` | Quantization profiling iteration count | 5/10/15/20 (varies by layer) |
 | `W4AFP8_MOE_BACKEND` | Backend selector for W4AFP8 MoE | None |
 | `FP4_MOE_BACKEND` | Backend for FP4 MoE (marlin/humming_w4a16/humming_w4a8/triton) | `FP4Triton` |

@@ -359,9 +359,11 @@ INVOKE_RMS_NORM(__nv_bfloat16);
   template <>                                                                                                        \
   void InvokeMatMul<T>(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k,          \
                        const void* a_ptr, const void* b_ptr, void* c_ptr, cudaStream_t& stream, void* workspace_ptr, \
-                       cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size) {                                 \
+                       cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size, bool untransposed_weight) {        \
+    const cublasOperation_t weight_op = untransposed_weight ? CUBLAS_OP_T : CUBLAS_OP_N;                             \
+    const int lda = untransposed_weight ? k : n;                                                                     \
     CUDA_CHECK(llm_kernels::nvidia::InvokeCublasGemm(                                                                \
-        cublas_handle, cublaslt_handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, b_ptr, n, CUDA_TYPE, a_ptr, k, CUDA_TYPE, \
+        cublas_handle, cublaslt_handle, weight_op, CUBLAS_OP_N, n, m, k, b_ptr, lda, CUDA_TYPE, a_ptr, k, CUDA_TYPE, \
         c_ptr, n, CUDA_TYPE, CUDA_R_32F, stream, workspace_ptr, workspace_size, cublaslt_algo));                     \
   }
 INVOKE_MATMUL(float, CUDA_R_32F);
@@ -374,9 +376,12 @@ INVOKE_MATMUL(__nv_bfloat16, CUDA_R_16BF);
   template <>                                                                                                        \
   void InvokeMatMulFp32Out<T>(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k,   \
                               const void* a_ptr, const void* b_ptr, void* c_ptr, cudaStream_t& stream,               \
-                              void* workspace_ptr, cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size) {     \
+                              void* workspace_ptr, cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size,        \
+                              bool untransposed_weight) {                                                            \
+    const cublasOperation_t weight_op = untransposed_weight ? CUBLAS_OP_T : CUBLAS_OP_N;                             \
+    const int lda = untransposed_weight ? k : n;                                                                     \
     CUDA_CHECK(llm_kernels::nvidia::InvokeCublasGemm(                                                                \
-        cublas_handle, cublaslt_handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, b_ptr, n, CUDA_TYPE, a_ptr, k, CUDA_TYPE, \
+        cublas_handle, cublaslt_handle, weight_op, CUBLAS_OP_N, n, m, k, b_ptr, lda, CUDA_TYPE, a_ptr, k, CUDA_TYPE, \
         c_ptr, n, CUDA_R_32F, CUDA_R_32F, stream, workspace_ptr, workspace_size, cublaslt_algo));                    \
   }
 INVOKE_MATMUL_FP32_OUT(float, CUDA_R_32F);

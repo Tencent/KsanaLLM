@@ -8,10 +8,10 @@ namespace ksana_llm {
 
 Linear::Linear(const std::string& weight_name, const LayerCreationContext& creation_context,
                const LinearComputeBackend& linear_compute_backend, const bool skip_quant) {
+  std::vector<std::any> init_params{skip_quant, creation_context.base_cfg->swiglu_limit};
   proj_layer_ = creation_context.matmul_layer_factory->AutoCreateLayer(
       creation_context.base_weight, weight_name, creation_context.weight_type, creation_context.input_type,
-      creation_context.output_type, linear_compute_backend,
-      std::vector<std::any>{skip_quant, creation_context.base_cfg->swiglu_limit});
+      creation_context.output_type, linear_compute_backend, init_params);
   proj_layer_->SetWorkspaceBuffer(creation_context.workspace_mgr->GetWorkspace(proj_layer_->GetWorkspaceSize()));
 
   auto linear_layer_info = ConvertModelConfigToLayerCreateInfo(*creation_context.base_cfg);

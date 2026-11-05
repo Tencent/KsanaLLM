@@ -127,15 +127,23 @@ void InvokeLayerNorm(const void* input, const void* weight, const void* bias, fl
 template <typename T>
 void InvokeRMSNorm(void* input, void* weight, float layernorm_eps, int m, int n, void* output, cudaStream_t stream);
 
+// untransposed_weight selects how B is laid out:
+//   * false (default, transposed): the loader ran Permute2D, B is [k, n], GEMM uses CUBLAS_OP_N with lda = n.
+//   * true (KLLM_FC_TRANS_B, untransposed): B stays [n, k], GEMM uses CUBLAS_OP_T with lda = k, skipping the
+//     load-time transpose.
+// Measured (Qwen3-VL-8B / L20 / bf16): untransposed down_proj + lm_head with cuBLASLt workspace gave p50
+// TPOT -9.1% and p50 TTFT -5.1% versus the all-transposed baseline.
+// TODO(zezhao): tn 布局目前只在 Qwen3-VL-8B / L20 上验证过；其他模型/卡型验证充分后再评估默认值。
 template <typename T>
 void InvokeMatMul(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k,
                   const void* a_ptr, const void* b_ptr, void* c_ptr, cudaStream_t& stream, void* workspace_ptr,
-                  cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size = 0);
+                  cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size = 0, bool untransposed_weight = false);
 
 template <typename T>
 void InvokeMatMulFp32Out(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k,
                          const void* a_ptr, const void* b_ptr, void* c_ptr, cudaStream_t& stream, void* workspace_ptr,
-                         cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size = 0);
+                         cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size = 0,
+                         bool untransposed_weight = false);
 
 template <typename T>
 void InvokeBatchedMatMul(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int batch_size, int m, int n,

@@ -5,6 +5,7 @@
 
 import os
 import sys
+import threading
 from typing import Dict, List, Optional, Union
 
 import cv2
@@ -79,6 +80,12 @@ class KsanaPlugin:
         self.mm_encoder = None
         self.using_remote_encoder = False
         self.multimodal_cache = None
+        # Optional dedicated stream for the vision encoder (see
+        # _get_encode_stream).  Created lazily on the first encode; the lock
+        # keeps concurrent first requests from each creating a stream.
+        self._encode_stream = None
+        self._encode_stream_resolved = False
+        self._encode_stream_lock = threading.Lock()
 
     # Plugin initialization is automatically invoked upon service startup.
     def init_plugin(self, **kwargs):
@@ -318,8 +325,62 @@ class KsanaPlugin:
         else:
             self._init_remote_encoder()
 
+    def _get_encode_stream(self):
+        """Return the optional dedicated encoder stream, or None for the caller's stream.
+
+        The vision encoder runs in the serving process while the LLM engine
+        decodes in its own process; both are MPS clients on the same GPU, so
+        encoder kernels otherwise queue behind decode traffic (measured: ~1.3x
+        slower GEMMs, up to 3x on small elementwise kernels).  A dedicated
+        higher-priority stream lets the driver schedule encoder work first, but
+        it lowers TTFT at the cost of TPOT, so it is off by default.
+
+        KSANA_ENCODER_STREAM_PRIORITY: 0 (default) uses the caller's stream;
+        a negative value creates a dedicated high-priority stream.
+        """
+        if not self._encode_stream_resolved:
+            # Concurrent first requests would otherwise each create a stream;
+            # the loser is unreachable.
+            with self._encode_stream_lock:
+                if not self._encode_stream_resolved:
+                    raw_prio = os.environ.get("KSANA_ENCODER_STREAM_PRIORITY", "0")
+                    try:
+                        prio = int(raw_prio)
+                    except ValueError:
+                        print(
+                            f"[W] KSANA_ENCODER_STREAM_PRIORITY={raw_prio!r} is not an "
+                            "integer; using 0 (caller stream)."
+                        )
+                        prio = 0
+                    if prio != 0:
+                        self._encode_stream = torch.cuda.Stream(
+                            device=self.device, priority=prio
+                        )
+                    self._encode_stream_resolved = True
+                    stream_kind = (
+                        "dedicated stream" if self._encode_stream else "caller stream"
+                    )
+                    print(
+                        f"[I] Vision encoder stream priority: {prio} ({stream_kind})"
+                    )
+        return self._encode_stream
+
     @torch.no_grad()
     def _local_encode(self, inputs: Dict, on_intermediate_ready=None) -> Dict:
+        stream = self._get_encode_stream()
+        if stream is None:
+            result = self._local_encode_impl(inputs, on_intermediate_ready)
+        else:
+            caller = torch.cuda.current_stream(self.device)
+            stream.wait_stream(caller)
+            with torch.cuda.stream(stream):
+                result = self._local_encode_impl(inputs, on_intermediate_ready)
+            # Results are CPU tensors; this only orders any later caller-side work.
+            caller.wait_stream(stream)
+        return result
+
+    @torch.no_grad()
+    def _local_encode_impl(self, inputs: Dict, on_intermediate_ready=None) -> Dict:
         pixel_values = inputs["pixel_values"].to(self.device)
         grid_thw = inputs["grid_thw"].to(self.device)
 
@@ -953,13 +1014,9 @@ class KsanaPlugin:
                             messages[i]["content"][j][param] = additional_params[param]
                     messages[i]["content"][j].pop("video_url")
 
-        for message in messages:
-            if message["role"] == "user" and "content" in message:
-                multi_modal_elements = [
-                    elem for elem in message["content"] if elem["type"] != "text"
-                ]
-                text_elements = [
-                    elem for elem in message["content"] if elem["type"] == "text"
-                ]
-                message["content"] = multi_modal_elements + text_elements
+        # Content order is preserved exactly as the client sent it.  Moving
+        # multimodal elements before text (the old behaviour) changed the token
+        # sequence the model sees and, whenever an image was not first, changed
+        # block 0's leading tokens so the common text prefix could never hit
+        # the prefix-cache radix tree.  Keep this order intact.
         return messages

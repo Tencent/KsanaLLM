@@ -19,6 +19,8 @@ class MatMulLayer : public MatMulBaseLayer {
   virtual Status Forward(const Tensor* input, const Tensor* weight, Tensor* output,
                          const LayerExecContext& exec_ctx = {}) override;
 
+  bool ConsumesUntransposedWeight() const override { return untransposed_weight_; }
+
   virtual size_t GetWorkspaceSize() override;
 
 #ifdef ENABLE_KUNLUN
@@ -45,6 +47,11 @@ class MatMulLayer : public MatMulBaseLayer {
   Status ForwardT(const Tensor& input, const Tensor& weight, Tensor& output, const LayerExecContext& exec_ctx);
 
  private:
+  // Weight keeps its loaded [n, k] layout: n = weight.shape[0] and cuBLASLt gets (CUBLAS_OP_T, N).
+  // Set by MatMulLayerFactory when the weight loader recorded the weight in
+  // UntransposedWeightRegistry.
+  bool untransposed_weight_{false};
+
 #ifdef ENABLE_CUDA
   size_t cublas_workspace_size_{0};
   void* cublas_workspace_ptr_{nullptr};

@@ -652,11 +652,9 @@ class KsanaPlugin:
                             messages[i]["content"][j][param] = additional_params[param]
                     messages[i]["content"][j].pop("video_url")
 
-        for message in messages:
-            if message["role"] == "user" and "content" in message:
-                multi_modal_elements = [
-                    elem for elem in message["content"] if elem["type"] != "text"]
-                text_elements = [
-                    elem for elem in message["content"] if elem["type"] == "text"]
-                message["content"] = multi_modal_elements + text_elements
+        # Content order is preserved exactly as the client sent it.  Moving
+        # multimodal elements before text (the old behaviour) changed the token
+        # sequence the model sees and, whenever an image was not first, changed
+        # block 0's leading tokens so the common text prefix could never hit
+        # the prefix-cache radix tree.  Keep this order intact.
         return messages

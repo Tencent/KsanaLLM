@@ -1043,4 +1043,87 @@ TEST_F(LayerTest, BlockwiseMatMulLayerW32A32Test) {
 #endif
 }
 
+// Regression test for the KLLM_FC_TRANS_B weight layout (KSAN-203): the same logical weight must
+// produce the same GEMM whether it is consumed as [k, n] with (CUBLAS_OP_N, N) or kept as the
+// checkpoint's [n, k] and read with (CUBLAS_OP_T, N). Covers a non-square (qkv-like) n and the
+// fp32-output variant, which shares the same leading-dimension / op selection.
+TEST_F(LayerTest, MatMulLayerUntransposedWeightTest) {
+#ifdef ENABLE_CUDA
+  constexpr int kDeviceRank = 0;
+  constexpr size_t k = 256;
+  constexpr size_t n = 384;  // non-square N != K, as in a fused qkv projection
+  runtime_config.inter_data_type = TYPE_FP16;
+
+  auto dev = torch::Device(torch::kCUDA, kDeviceRank);
+  auto fp16_opts = torch::TensorOptions().dtype(torch::kFloat16).device(dev);
+  // The checkpoint layout is [n, k]; the historical path consumes the Permute2D output [k, n].
+  auto weight_nk = torch::randn({static_cast<int64_t>(n), static_cast<int64_t>(k)}, fp16_opts);
+  auto weight_kn = weight_nk.transpose(0, 1).contiguous();
+
+  Tensor weight_transposed = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {k, n});
+  Tensor weight_untransposed = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {n, k});
+  MemcpyAsync(weight_transposed.GetPtr<void>(), weight_kn.data_ptr(), weight_transposed.GetTotalBytes(),
+              MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
+  MemcpyAsync(weight_untransposed.GetPtr<void>(), weight_nk.data_ptr(), weight_untransposed.GetTotalBytes(),
+              MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  auto create_layer = [&](bool untransposed) {
+    auto layer = std::make_shared<MatMulLayer>();
+    std::vector<std::any> params;
+    if (untransposed) {
+      // MatMulLayer reads the layout flag at index 2, behind (skip_quant, swiglu_limit).
+      params = {std::any(), std::any(), true};
+    }
+    EXPECT_TRUE(layer->Init(params, runtime_config, context_, kDeviceRank).OK());
+    auto workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
+    layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
+    return layer;
+  };
+  auto transposed_layer = create_layer(false);
+  auto untransposed_layer = create_layer(true);
+  EXPECT_FALSE(transposed_layer->ConsumesUntransposedWeight());
+  EXPECT_TRUE(untransposed_layer->ConsumesUntransposedWeight());
+
+  // m=1 exercises the GEMV-shaped decode GEMM, m=7 a prefill-shaped one.
+  for (const size_t m : {size_t(1), size_t(7)}) {
+    auto a = torch::randn({static_cast<int64_t>(m), static_cast<int64_t>(k)}, fp16_opts);
+    auto ref = torch::matmul(a.to(torch::kFloat32), weight_nk.to(torch::kFloat32).transpose(0, 1));
+
+    Tensor input = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, k});
+    MemcpyAsync(input.GetPtr<void>(), a.data_ptr(), input.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    Tensor output_transposed = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, n});
+    Tensor output_untransposed = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, n});
+    output_transposed.shape = {m, n};
+    output_untransposed.shape = {m, n};
+    EXPECT_TRUE(transposed_layer->Forward(&input, &weight_transposed, &output_transposed).OK());
+    EXPECT_TRUE(untransposed_layer->Forward(&input, &weight_untransposed, &output_untransposed).OK());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+    const float ref_max = ref.abs().max().item<float>();
+    for (const Tensor* output : {&output_transposed, &output_untransposed}) {
+      auto out = torch::from_blob(output->GetPtr<void>(), {static_cast<int64_t>(m), static_cast<int64_t>(n)}, fp16_opts)
+                     .to(torch::kFloat32);
+      auto within_tol = (out - ref).abs() <= (0.02f * ref.abs() + 0.01f * ref_max);
+      EXPECT_TRUE(within_tol.all().item<bool>()) << "m=" << m << " k=" << k << " n=" << n;
+      EXPECT_EQ(output->shape[0], m);
+      EXPECT_EQ(output->shape[1], n);
+    }
+
+    // The fp32-output variant uses the same untransposed flag and leading dimension.
+    Tensor output_fp32 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {m, n});
+    output_fp32.shape = {m, n};
+    EXPECT_TRUE(untransposed_layer->Forward(&input, &weight_untransposed, &output_fp32).OK());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    auto out_fp32 = torch::from_blob(output_fp32.GetPtr<void>(), {static_cast<int64_t>(m), static_cast<int64_t>(n)},
+                                     torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+    auto fp32_ok = (out_fp32 - ref).abs() <= (0.01f * ref.abs() + 0.005f * ref_max);
+    EXPECT_TRUE(fp32_ok.all().item<bool>()) << "fp32 out m=" << m;
+  }
+#endif
+}
+
 }  // namespace ksana_llm
