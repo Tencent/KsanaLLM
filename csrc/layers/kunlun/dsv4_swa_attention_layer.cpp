@@ -47,6 +47,21 @@ Status ForwardDsv4Swa(const Dsv4AttentionInputs& inputs, Tensor* output, Context
 
   const bool has_compressed_kv = layer.compress_ratio > 0 && inputs.extra_indices != nullptr;
   const int64_t topk_columns = has_compressed_kv ? inputs.extra_indices->shape[1] : 0;
+  // Bounded replay points its below-floor window columns at this layer's row 0 of the reserved physical SWA
+  // block 0. That block is never bound to a request and only this clear writes it, so the row stays zero for the
+  // rest of the process: each layer clears its own row exactly once. Clearing per step (or per batch) would add
+  // one kernel launch per late layer per step for a row that is already zero.
+  if (meta.zero_floor_row && !layer.zero_row_cleared) {
+    auto* zero_ctx = static_cast<xpytorch::xpu::api::Context*>(
+        context->device->ext->GetXpuKernelContext(context->device->GetPrimaryComputeStream().Get()));
+    const int zero_ret = XpuConstant<bfloat16>(zero_ctx, static_cast<bfloat16*>(layer.swa_cache), head_dim,
+                                               static_cast<bfloat16>(0));
+    if (zero_ret != 0) {
+      return Status(RET_INFER_FAILED,
+                    fmt::format("Dsv4SwaAttentionLayer: clearing replay zero SWA row failed, ret={}", zero_ret));
+    }
+    layer.zero_row_cleared = true;
+  }
   const int64_t batch_num = meta.kv_len_host.size();
   auto* attn_ctx = static_cast<xdnn::Context*>(context->device->ext->GetMultiStreamContext());
   // One joint softmax includes the sink once. DSpark uses one query per draft

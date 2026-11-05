@@ -48,6 +48,15 @@ class SWACacheManagerTest : public testing::Test {
     manager_ = std::make_unique<SWACacheManager>(allocator_group_, sliding_window_size_, block_token_num_);
   }
 
+  // Kunlun request-private mode reserves physical SWA block 0 as the bounded-replay zero row.
+  static size_t ReplayPoolSize(size_t request_blocks) {
+#ifdef ENABLE_KUNLUN
+    return request_blocks + 1;
+#else
+    return request_blocks;
+#endif
+  }
+
   // Convenience: free block count in the underlying allocator.
   size_t FreeBlocks() const { return allocator_group_->GetDeviceBlockAllocator(0)->GetFreeBlockNumber(); }
 
@@ -64,6 +73,24 @@ class SWACacheManagerTest : public testing::Test {
 // ===========================================================================
 // AllocateSWABlock
 // ===========================================================================
+
+#ifdef ENABLE_KUNLUN
+TEST_F(SWACacheManagerTest, ReplayPrivateModeReservesAndReleasesPhysicalZeroBlock) {
+  SetUp(2);
+  EXPECT_EQ(FreeBlocks(), 2u);
+
+  manager_->ReserveReplayZeroBlock();
+  manager_->SetRequestPrivateMode(true);
+  EXPECT_EQ(FreeBlocks(), 1u);
+  const int request_block = manager_->AllocateSWABlock(1, 7, 0);
+  EXPECT_EQ(request_block, 1);
+  manager_->FreeRequestBlocks(1);
+  EXPECT_EQ(FreeBlocks(), 1u);
+
+  manager_.reset();
+  EXPECT_EQ(FreeBlocks(), 2u);
+}
+#endif
 
 // Basic allocation: returns a valid memory_block_id and consumes one free block.
 TEST_F(SWACacheManagerTest, AllocateSWABlock_Basic) {

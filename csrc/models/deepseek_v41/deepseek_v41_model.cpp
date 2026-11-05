@@ -7,15 +7,19 @@
 #include <algorithm>
 #include <filesystem>
 #include <functional>
+#include <numeric>
 
 #ifdef ENABLE_CUDA
 #  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/gather/gather.h"
 #  include "device/nvidia/cuda_utils.h"
+#elif defined(ENABLE_KUNLUN)
+#  include "kernels/kunlun/basic_kernel_wrapper.h"
 #endif
 
 #include "configure/environment.h"
 #include "device/device_utils.h"
 #include "layers/assemble_tokens_hidden_layer.h"
+#include "layers/copy_layer.h"
 #include "layers/emb_lookup_layer.h"
 #include "models/base/model_input.h"
 #include "models/base/utils.h"
@@ -365,6 +369,13 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
         static_cast<size_t>(base_model_config_->mhc->hc_mult) * base_model_config_->hidden_units, capture_width);
     tail_row_workspace_ =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {tail_tokens * row_width * sizeof(float)});
+#ifdef ENABLE_KUNLUN
+    tail_row_gather_ = std::make_unique<GatherFirstDimLayer>();
+    tail_row_gather_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
+    // Copying back must stay a kernel on this runtime, which CopyLayer already encapsulates.
+    tail_row_copy_ = std::make_unique<CopyLayer>();
+    tail_row_copy_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
+#endif
   }
   KLLM_LOG_INFO << "deepseek_v41: late_layer_start=" << late_layer_start_
                 << " bounded_replay=" << creation_context.runtime_config.enable_decoder_swa_bounded_replay;
@@ -441,8 +452,8 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
   return Status();
 }
 
-void DeepSeekV41Model::GatherTailRowsInPlace(Tensor& tensor, const DeepSeekV41TailAttentionMetadata& tail,
-                                             Stream& stream) {
+Status DeepSeekV41Model::GatherTailRowsInPlace(Tensor& tensor, const DeepSeekV41TailAttentionMetadata& tail,
+                                               Stream& stream) {
 #ifdef ENABLE_CUDA
   KLLM_CHECK_WITH_INFO(tensor.shape.size() == 2 && tensor.shape[0] == tail.full_tokens,
                        "Tail gather requires the full packed row layout");
@@ -455,14 +466,33 @@ void DeepSeekV41Model::GatherTailRowsInPlace(Tensor& tensor, const DeepSeekV41Ta
                                                             tail_row_workspace_.GetPtr<void>(), stream.Get()));
   MemcpyAsync(tensor.GetPtr<void>(), tail_row_workspace_.GetPtr<void>(), bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
   tensor.shape[0] = tail.mixed_layout.token_indices.size();
+  return Status();
+#elif defined(ENABLE_KUNLUN)
+  KLLM_CHECK_WITH_INFO(tail_row_gather_ != nullptr, "Tail gather layer is not initialized");
+  KLLM_CHECK_WITH_INFO(tensor.shape.size() == 2 && tensor.shape[0] == tail.full_tokens,
+                       "Tail gather requires the full packed row layout");
+  const size_t row_bytes = tensor.shape[1] * GetTypeSize(tensor.dtype);
+  const size_t bytes = tail.mixed_layout.token_indices.size() * row_bytes;
+  KLLM_CHECK_WITH_INFO(bytes <= tail_row_workspace_.GetTotalBytes(), "Tail row workspace overflow");
+  StreamWaitEvent(stream, tail.ready_event);
+  Tensor compact(tail_row_workspace_.location, tensor.dtype,
+                 {tail.mixed_layout.token_indices.size(), tensor.shape[1]}, tail_row_workspace_.GetPtr<void>());
+  // Gather into the scratch workspace, then copy back with CopyLayer. A DMA issued right after a kernel can read
+  // that kernel's output before it is written on this runtime, so the copy-back must stay a kernel: CopyLayer
+  // launches XpuCopy here, which shares the in-stream FIFO with the gather.
+  KLLM_CHECK_WITH_INFO(tail_row_copy_ != nullptr, "Tail copy layer is not initialized");
+  STATUS_CHECK_RETURN(tail_row_gather_->Forward(&tensor, &tail.token_indices, &compact));
+  STATUS_CHECK_RETURN(tail_row_copy_->Forward(&compact, &tensor));
+  return Status();
 #else
-  KLLM_THROW("decoder SWA bounded replay requires CUDA");
+  KLLM_THROW("decoder SWA bounded replay requires CUDA or Kunlun");
 #endif
 }
 
 void DeepSeekV41Model::RestoreTailRows(Tensor& tensor, const Tensor& full_view,
                                        const DeepSeekV41TailAttentionMetadata& tail, Stream& stream) {
-  tail.RestoreRows(tensor, full_view, tail_row_workspace_, stream);
+  tail.RestoreRows(tensor, full_view, tail_row_workspace_, stream,
+                   forwarding_context_ != nullptr ? forwarding_context_->GetContext().get() : nullptr);
 }
 
 Status DeepSeekV41Model::EnterLateLayerTail(ForwardingContext& forwarding_context, std::vector<Tensor>& residual_buffer,
@@ -477,17 +507,21 @@ Status DeepSeekV41Model::EnterLateLayerTail(ForwardingContext& forwarding_contex
   Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
   {
     CREATE_BUFFER_SCOPE(topk, dsv41_attn_buffer_.topk_indices_buffer);
+#ifdef ENABLE_KUNLUN
+    STATUS_CHECK_RETURN(tail.GatherSourceRows(topk[0], full_shared, *tail_row_gather_, stream));
+#else
     STATUS_CHECK_RETURN(tail.GatherSourceRows(topk[0], full_shared, stream));
+#endif
   }
-  GatherTailRowsInPlace(residual_buffer[0], tail, stream);
+  STATUS_CHECK_RETURN(GatherTailRowsInPlace(residual_buffer[0], tail, stream));
   {
     CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
-    GatherTailRowsInPlace(pre[0], tail, stream);
+    STATUS_CHECK_RETURN(GatherTailRowsInPlace(pre[0], tail, stream));
   }
   if (dspark_slots != 0) {
     const size_t targets = base_model_config_->dspark->dspark_target_layer_ids.size();
     dspark_hidden_tensor_.shape = {tail.full_tokens, targets * base_model_config_->hidden_units};
-    GatherTailRowsInPlace(dspark_hidden_tensor_, tail, stream);
+    STATUS_CHECK_RETURN(GatherTailRowsInPlace(dspark_hidden_tensor_, tail, stream));
   }
   input.input_ids = tail.input_ids;
   input.dp_context_tokens = tail.layout.total_tail_tokens;
@@ -497,7 +531,6 @@ Status DeepSeekV41Model::EnterLateLayerTail(ForwardingContext& forwarding_contex
   KLLM_LOG_DEBUG << "V4.1 enter late tail: " << tail.full_tokens << " -> " << tail.mixed_layout.token_indices.size();
   return Status();
 }
-
 Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_context,
                                               std::vector<Tensor>& residual_buffer, bool is_multi_token_forward,
                                               size_t& dspark_slot_out) {
@@ -564,8 +597,28 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
       if (dspark_layer_) {
         const size_t targets = base_model_config_->dspark->dspark_target_layer_ids.size();
         dspark_hidden_tensor_.shape = {full_residual.shape[0], targets * base_model_config_->hidden_units};
+#ifdef ENABLE_KUNLUN
+        auto* xpu_ctx = static_cast<xpytorch::xpu::api::Context*>(
+            forwarding_context.GetContext()->device->ext->GetXpuKernelContext(
+                forwarding_context.GetContext()->device->GetPrimaryComputeStream().Get()));
+        const int64_t elements = static_cast<int64_t>(dspark_hidden_tensor_.GetElementNumber());
+        int clear_ret = 0;
+        if (dspark_hidden_tensor_.dtype == TYPE_BF16) {
+          clear_ret = XpuConstant<bfloat16>(xpu_ctx, dspark_hidden_tensor_.GetPtr<bfloat16>(), elements,
+                                            static_cast<bfloat16>(0));
+        } else if (dspark_hidden_tensor_.dtype == TYPE_FP16) {
+          clear_ret = XpuConstant<float16>(xpu_ctx, dspark_hidden_tensor_.GetPtr<float16>(), elements,
+                                           static_cast<float16>(0));
+        } else if (dspark_hidden_tensor_.dtype == TYPE_FP32) {
+          clear_ret = XpuConstant<float>(xpu_ctx, dspark_hidden_tensor_.GetPtr<float>(), elements, 0.0f);
+        } else {
+          KLLM_THROW(fmt::format("Unsupported DSpark capture dtype {}", dspark_hidden_tensor_.dtype));
+        }
+        KLLM_CHECK_WITH_INFO(clear_ret == 0, "Failed to clear DSpark replay capture buffer");
+#else
         MemsetAsync(dspark_hidden_tensor_.GetPtr<void>(), 0, dspark_hidden_tensor_.GetTotalBytes(),
                     forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+#endif
       }
     }
     struct TailViewGuard {

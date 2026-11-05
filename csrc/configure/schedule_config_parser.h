@@ -607,6 +607,11 @@ struct RuntimeConfig {
   // Registered as setting.batch_scheduler.enable_decoder_swa_bounded_replay (default off).
   bool enable_decoder_swa_bounded_replay = false;
 
+  // Effective value of setting.batch_scheduler.enable_swa_encoder_replay after FinalizeSwaEncoderReplayConfig
+  // (which may force it off). Mirrored here because the cache manager reserves physical SWA block 0 as the
+  // replay zero row whenever this is on, and the attention metadata must know whether that row is addressable.
+  bool enable_swa_encoder_replay = false;
+
   // Whether to normalize q and k before rotary position embedding in attention.
   // bool enable_qk_pre_norm_before_rotary_pos = false;
 

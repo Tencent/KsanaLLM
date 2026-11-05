@@ -20,23 +20,25 @@ setting:
     enable_kunlun_mixed_forward: true
 
   batch_scheduler:
-    scheduler_type: 0
+    enable_decoder_swa_bounded_replay: true
+    enable_swa_encoder_replay: true
+    scheduler_type: 1
     schedule_strategy: 0
     waiting_timeout_in_ms: 3600000
     max_waiting_queue_len: 1200
-    max_step_tokens: 16384
-    max_batch_size: 256
-    max_token_len: 16384
+    max_step_tokens: 12288
+    max_batch_size: 128
+    max_token_len: 131072
     swapout_block_threshold: 1.0
     swapin_block_threshold: 2.0
     launch_block_threshold: 2.0
     enable_auto_prefix_cache: true
-    split_fuse_token_num: 0
+    split_fuse_token_num: 8192
     swap_threadpool_size: 4
     preempt_mode: 0
     min_flexible_cache_num: 0
     enable_speculative_decoding: false
-    mtp_step_num: 1
+    mtp_step_num: 5
 
   block_manager:
     block_token_num: 64
@@ -65,5 +67,5 @@ setting:
 
 model_spec:
   base_model:
-    model_dir: /data1/models/DeepSeek-V4.1-Flash-KLX-INT4-31025/
+    model_dir: /models/DeepSeek-V4.1-Flash-KLX-INT4/
     is_embedding_model: false

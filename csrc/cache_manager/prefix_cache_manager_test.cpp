@@ -3583,6 +3583,7 @@ TEST_F(PrefixCacheManagerEncoderReplaySmallBlockTest, ReplayWindowOomKeepsWindow
   EXPECT_EQ(status.GetCode(), RET_OUT_OF_DEVICE_MEMORY);
   EXPECT_FALSE(cache_manager_->cached_requests_[req_b]->replay_tail_swa_bound);
   EXPECT_TRUE(cache_manager_->cached_requests_[req_b]->swa_window_fa_block_ids.empty());
+  EXPECT_TRUE(cache_manager_->cached_requests_[req_b]->swa_window_block_idxs.empty());
   cache_manager_->DestroyFinishedRequest(req_b);
 
   // Release the synthetic holders (same order as the production cleanup paths).

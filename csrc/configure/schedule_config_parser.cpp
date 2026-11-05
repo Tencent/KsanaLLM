@@ -364,8 +364,8 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
     KLLM_CHECK_WITH_INFO(runtime_config_.parallel_basic_config.attn_data_parallel_size <= 1,
                          fmt::format("enable_decoder_swa_bounded_replay does not support attn_data_para_size {} > 1",
                                      runtime_config_.parallel_basic_config.attn_data_parallel_size));
-#ifndef ENABLE_CUDA
-    KLLM_CHECK_WITH_INFO(false, "enable_decoder_swa_bounded_replay requires CUDA");
+#if !defined(ENABLE_CUDA) && !defined(ENABLE_KUNLUN)
+    KLLM_CHECK_WITH_INFO(false, "enable_decoder_swa_bounded_replay requires CUDA or Kunlun");
 #endif
   }
 
@@ -1853,6 +1853,10 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
   }
   FinalizeSwaEncoderReplayConfig(model_config);
   cache_manager_config_.enable_request_private_swa = runtime_config_.enable_decoder_swa_bounded_replay;
+  // Mirror the *effective* encoder-replay flag: CacheManager reserves physical SWA block 0 for the replay zero
+  // row under exactly this condition, so the Kunlun attention metadata must not map below-floor columns to row 0
+  // (nor clear it) when the reservation is off.
+  runtime_config_.enable_swa_encoder_replay = cache_manager_config_.enable_swa_encoder_replay;
   if (runtime_config_.enable_decoder_swa_bounded_replay) {
     KLLM_CHECK_WITH_INFO(!runtime_config_.enable_non_contiguous_swa_mode,
                          "decoder SWA bounded replay requires contiguous SWA blocks");

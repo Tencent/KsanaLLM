@@ -27,6 +27,11 @@ DirectCacheManager::DirectCacheManager(const CacheManagerConfig& cache_manager_c
     swa_cache_manager_ =
         std::make_unique<SWACacheManager>(swa_block_allocator_group, cache_manager_config_.sliding_window_size,
                                           cache_manager_config_.block_token_num, is_contiguous_swa_mode);
+    // Kunlun bounded replay maps every below-floor window slot to the reserved zero block (physical row 0).
+    // ReserveReplayZeroBlock is a no-op on backends that do not map a zero row.
+    if (cache_manager_config_.enable_request_private_swa || cache_manager_config_.enable_swa_encoder_replay) {
+      swa_cache_manager_->ReserveReplayZeroBlock();
+    }
   }
 
   if (mamba_block_allocator_group != nullptr) {

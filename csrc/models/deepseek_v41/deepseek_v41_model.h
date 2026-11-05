@@ -9,6 +9,10 @@
 #include <vector>
 
 #include "layers/dspark_layer.h"
+#ifdef ENABLE_KUNLUN
+#  include "layers/copy_layer.h"
+#  include "layers/gather_first_dim_layer.h"
+#endif
 #include "models/base/attention_meta/attention_meta_creator.h"
 #include "models/common/common_model.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_creator.h"
@@ -187,7 +191,13 @@ class DeepSeekV41Model : public CommonModel {
   // decoder SWA bounded replay may restrict to the tail window.
   int late_layer_start_ = 0;
   Tensor tail_row_workspace_;
-  void GatherTailRowsInPlace(Tensor& tensor, const DeepSeekV41TailAttentionMetadata& tail, Stream& stream);
+#ifdef ENABLE_KUNLUN
+  // Kunlun stages the gather in the workspace and copies back with CopyLayer, because a D2D memcpy issued right
+  // after a kernel may read that kernel's output before it is written on this runtime.
+  std::unique_ptr<GatherFirstDimLayer> tail_row_gather_;
+  std::unique_ptr<CopyLayer> tail_row_copy_;
+#endif
+  Status GatherTailRowsInPlace(Tensor& tensor, const DeepSeekV41TailAttentionMetadata& tail, Stream& stream);
   void RestoreTailRows(Tensor& tensor, const Tensor& full_view, const DeepSeekV41TailAttentionMetadata& tail,
                        Stream& stream);
   Status EnterLateLayerTail(ForwardingContext& forwarding_context, std::vector<Tensor>& residual_buffer,

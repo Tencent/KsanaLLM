@@ -38,13 +38,20 @@ void Dsv41MqaMeta::Init(const RuntimeConfig& runtime_config, const BaseModelConf
   block_token_num_ = runtime_config.attn_backend_config.block_token_num;
   KLLM_CHECK(max_token_num_ > 0 && max_batch_size_ > 0 && block_token_num_ > 0);
   window_capacity_ = RoundUp(kWindowSize + runtime_config.mtp_step_num, size_t{64});
+  // CacheManager reserves physical SWA block 0 as the replay zero row exactly when request-private SWA or
+  // encoder replay is on; only then may below-floor window columns address row 0 and have it cleared.
+  zero_row_reserved_ = runtime_config.enable_decoder_swa_bounded_replay || runtime_config.enable_swa_encoder_replay;
 
+  // One owner serves one batch per ResetCursor(): the full model partitions once for MQA and once for the whole
+  // indexer batch, while the replay tail owns separate Dsv41MqaMeta / Dsv4IndexerMeta instances. No owner needs
+  // two full-size view sets, so the backing is sized for a single batch.
   positions_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT64, {max_token_num_});
   slot_mapping_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT64, {max_token_num_});
   raw_out_loc_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
   window_indices_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_ * window_capacity_});
-  // DSpark has one query per decode token; the unified batch needs one extra boundary.
-  query_start_loc_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ * GetDecodeTokenNumThreshold() + 1});
+  // DSpark has one query per decode token.
+  query_start_loc_tensor_ =
+      Tensor(LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ * GetDecodeTokenNumThreshold() + 1});
   kv_len_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
 
   const size_t row_bytes = model_config.size_per_head * sizeof(uint16_t);
@@ -60,6 +67,9 @@ void Dsv41MqaMeta::Init(const RuntimeConfig& runtime_config, const BaseModelConf
     const auto offsets = swa_layout->GetKvCacheLayerOffsets(layer, "swa");
     KLLM_CHECK(offsets.k_offset == offsets.v_offset);
     swa_layer_offsets_[layer] = offsets.k_offset;
+    // Each layer owns its zero row inside the reserved block, so the cleared state is tracked per layer and only
+    // reset here: the SWA pool (and therefore the row) is stable for the lifetime of this owner.
+    layers_[layer].zero_row_cleared = false;
     layers_[layer].compress_ratio = model_config.dsv4_attn->compress_ratios[layer_start_on_node + layer];
     if (const auto compress_ratio = layers_[layer].compress_ratio; compress_ratio > 0) {
       KLLM_CHECK_WITH_INFO(
@@ -82,7 +92,9 @@ void Dsv41MqaMeta::ResetCursor() {
 void Dsv41MqaMeta::Partition(const std::vector<ForwardRequest>& requests, uint32_t attn_dp_group_id, bool noncausal,
                              Dsv41MqaBatchMeta& meta) {
   meta.requests.clear();
+  meta.query_spans.clear();
   meta.noncausal = noncausal;
+  meta.zero_floor_row = false;
   meta.prepared = false;
   meta.token_num = 0;
   size_t max_extend = 0;
@@ -97,18 +109,75 @@ void Dsv41MqaMeta::Partition(const std::vector<ForwardRequest>& requests, uint32
   } else {
     meta.window_width = kWindowSize;
   }
-  auto view = [](Tensor& backing, const std::vector<size_t>& shape) {
+  // `backing.shape[0]` doubles as the write cursor (ResetCursor clears it), so the capacity has to be passed
+  // in explicitly: Tensor::GetView performs no bounds check and an overflow would silently reuse the next
+  // tensor's memory.
+  auto view = [](Tensor& backing, size_t capacity, const std::vector<size_t>& shape) {
+    size_t elements = 1;
+    for (size_t dim : shape) {
+      elements *= dim;
+    }
+    KLLM_CHECK_WITH_INFO(backing.shape[0] + elements <= capacity,
+                         "Dsv41MqaMeta view cursor exceeds its backing capacity");
     Tensor result = backing.GetView(shape, backing.shape[0]);
-    backing.shape[0] += result.GetElementNumber();
+    backing.shape[0] += elements;
     return result;
   };
   const size_t query_count = noncausal ? meta.token_num : meta.requests.size();
-  meta.positions_tensor = view(positions_tensor_, {meta.token_num});
-  meta.slot_mapping_tensor = view(slot_mapping_tensor_, {meta.token_num});
-  meta.raw_out_loc_tensor = view(raw_out_loc_tensor_, {meta.token_num});
-  meta.window_indices_tensor = view(window_indices_tensor_, {meta.token_num, size_t(meta.window_width)});
-  meta.query_start_loc_tensor = view(query_start_loc_tensor_, {query_count + 1});
-  meta.kv_len_tensor = view(kv_len_tensor_, {query_count});
+  const size_t window_elements = max_token_num_ * window_capacity_;
+  const size_t query_loc_elements = max_batch_size_ * GetDecodeTokenNumThreshold() + 1;
+  meta.positions_tensor = view(positions_tensor_, max_token_num_, {meta.token_num});
+  meta.slot_mapping_tensor = view(slot_mapping_tensor_, max_token_num_, {meta.token_num});
+  meta.raw_out_loc_tensor = view(raw_out_loc_tensor_, max_token_num_, {meta.token_num});
+  meta.window_indices_tensor =
+      view(window_indices_tensor_, window_elements, {meta.token_num, size_t(meta.window_width)});
+  meta.query_start_loc_tensor = view(query_start_loc_tensor_, query_loc_elements, {query_count + 1});
+  meta.kv_len_tensor = view(kv_len_tensor_, max_token_num_, {query_count});
+  meta.layers = &layers_;
+}
+
+void Dsv41MqaMeta::PartitionReplay(const std::vector<ForwardRequest*>& requests,
+                                    const std::vector<int32_t>& query_starts,
+                                    const std::vector<int32_t>& query_lens,
+                                    const std::vector<int32_t>& replay_floors, Dsv41MqaBatchMeta& meta) {
+  KLLM_CHECK(requests.size() == query_starts.size() && requests.size() == query_lens.size() &&
+             requests.size() == replay_floors.size());
+  meta.requests.assign(requests.begin(), requests.end());
+  meta.query_spans.clear();
+  meta.noncausal = false;
+  meta.zero_floor_row = !requests.empty();
+  meta.prepared = false;
+  meta.token_num = 0;
+  for (size_t i = 0; i < requests.size(); ++i) {
+    KLLM_CHECK(requests[i] != nullptr && replay_floors[i] >= 0 && query_starts[i] >= replay_floors[i] &&
+               query_lens[i] >= 0 &&
+               static_cast<size_t>(query_starts[i] + query_lens[i]) == requests[i]->forwarding_tokens->size());
+    meta.query_spans.push_back({query_starts[i], query_lens[i], replay_floors[i]});
+    meta.token_num += static_cast<size_t>(query_lens[i]);
+  }
+  meta.window_width = kWindowSize;
+  // Same bounded cursor as Partition: the tail and the full batch share the *same owner* only when replay is
+  // off, and each owner resets its cursor once per forward.
+  auto view = [](Tensor& backing, size_t capacity, const std::vector<size_t>& shape) {
+    size_t elements = 1;
+    for (size_t dim : shape) {
+      elements *= dim;
+    }
+    KLLM_CHECK_WITH_INFO(backing.shape[0] + elements <= capacity,
+                         "Dsv41MqaMeta view cursor exceeds its backing capacity");
+    Tensor result = backing.GetView(shape, backing.shape[0]);
+    backing.shape[0] += elements;
+    return result;
+  };
+  const size_t window_elements = max_token_num_ * window_capacity_;
+  const size_t query_loc_elements = max_batch_size_ * GetDecodeTokenNumThreshold() + 1;
+  meta.positions_tensor = view(positions_tensor_, max_token_num_, {meta.token_num});
+  meta.slot_mapping_tensor = view(slot_mapping_tensor_, max_token_num_, {meta.token_num});
+  meta.raw_out_loc_tensor = view(raw_out_loc_tensor_, max_token_num_, {meta.token_num});
+  meta.window_indices_tensor =
+      view(window_indices_tensor_, window_elements, {meta.token_num, size_t(meta.window_width)});
+  meta.query_start_loc_tensor = view(query_start_loc_tensor_, query_loc_elements, {requests.size() + 1});
+  meta.kv_len_tensor = view(kv_len_tensor_, max_token_num_, {requests.size()});
   meta.layers = &layers_;
 }
 
@@ -159,41 +228,59 @@ void Dsv41MqaMeta::Prepare(Dsv41MqaBatchMeta& meta, const Tensor& compressed_cac
   meta.window_indices_host.resize(meta.token_num * meta.window_width);
   size_t window_offset = 0;
   std::vector<int32_t> window_rows;
-  for (const auto* request : meta.requests) {
+  for (size_t request_index = 0; request_index < meta.requests.size(); ++request_index) {
+    const auto* request = meta.requests[request_index];
     KLLM_CHECK(request->swa_block_base_addr == first_request.swa_block_base_addr &&
                request->swa_pool_block_num == first_request.swa_pool_block_num);
-    const int extend = request->GetInputIdsLength();
-    const int prefix = static_cast<int>(request->forwarding_tokens->size()) - extend;
-    KLLM_CHECK(prefix >= 0 && extend > 0);
+    const bool replay = !meta.query_spans.empty();
+    const int extend = replay ? meta.query_spans[request_index].length : request->GetInputIdsLength();
+    const int prefix = replay ? 0 : static_cast<int>(request->forwarding_tokens->size()) - extend;
+    const int query_start = replay ? meta.query_spans[request_index].start : prefix;
     const auto& offsets = request->swa_kv_cache_block_idx_offsets;
     for (size_t b = 1; b < offsets.size(); ++b) KLLM_CHECK(offsets[b] == offsets[b - 1] + 1);
+    // Encoder replay releases the leading SWA blocks of a cached prompt, so positions before the first bound
+    // block are not addressable. Treat that point as the visible floor and let below-floor window columns read
+    // the reserved zero row — but only when CacheManager actually reserved that row. Without the reservation
+    // physical block 0 belongs to a live request, so pointing windows at it (or clearing it) would corrupt that
+    // request's KV; keep the strict PoolRow check in that case instead.
+    const int bound_floor = static_cast<int>(offsets.front()) * block_token_num_;
+    const int replay_floor =
+        replay ? meta.query_spans[request_index].replay_floor : (zero_row_reserved_ ? bound_floor : 0);
+    KLLM_CHECK(prefix >= 0 && query_start >= replay_floor && extend > 0);
+    if (replay_floor > 0) meta.zero_floor_row = true;
     // Adjacent queries share most of their window. Resolve each visible logical
     // position once, including discontinuities between physical SWA blocks, then
     // copy each query's slice instead of calling PoolRow for every window column.
-    const int window_begin = std::max(0, prefix - kWindowSize + !meta.noncausal);
-    window_rows.resize(prefix + extend - window_begin);
-    for (int pos = window_begin; pos < prefix + extend; ++pos) {
+    const int absolute_end = query_start + extend;
+    const int window_begin = std::max(replay_floor, query_start - kWindowSize + !meta.noncausal);
+    window_rows.resize(absolute_end - window_begin);
+    for (int pos = window_begin; pos < absolute_end; ++pos) {
       window_rows[pos - window_begin] = static_cast<int32_t>(PoolRow(*request, pos));
     }
     if (!meta.noncausal) {
       meta.query_start_loc_host.push_back(meta.query_start_loc_host.back() + extend);
-      meta.kv_len_host.push_back(prefix + extend);
+      // Keep XFA's absolute causal length. Columns below replay_floor are represented by the reserved zero row.
+      meta.kv_len_host.push_back(absolute_end);
       meta.max_seq_q = std::max<int64_t>(meta.max_seq_q, extend);
     }
-    for (int pos = prefix; pos < prefix + extend; ++pos) {
+    for (int pos = query_start; pos < absolute_end; ++pos) {
       meta.positions_host.push_back(pos);
       const int64_t write_slot = PoolRow(*request, pos);
       meta.slot_mapping_host.push_back(write_slot);
       meta.raw_out_loc_host.push_back(write_slot / swa_rows_per_block_ * block_token_num_ + pos % block_token_num_);
-      const int visible_end = meta.noncausal ? prefix + extend : pos + 1;
-      const int first = std::max(0, meta.noncausal ? prefix - kWindowSize : pos - kWindowSize + 1);
-      if (meta.noncausal) meta.kv_len_host.push_back(visible_end - first);
-      const int visible_count = visible_end - first;
+      const int visible_end = meta.noncausal ? absolute_end : pos + 1;
+      const int logical_first = std::max(0, meta.noncausal ? query_start - kWindowSize : pos - kWindowSize + 1);
+      if (meta.noncausal) meta.kv_len_host.push_back(visible_end - logical_first);
       auto* window = meta.window_indices_host.data() + window_offset;
-      std::copy_n(window_rows.data() + first - window_begin, visible_count, window);
+      const int missing = std::max(0, replay_floor - logical_first);
+      const int first = std::max(logical_first, replay_floor);
+      const int visible_count = visible_end - first;
+      // Kunlun XFA has no skip sentinel. Replay columns below the floor point at the reserved zero SWA row.
+      std::fill_n(window, missing, 0);
+      std::copy_n(window_rows.data() + first - window_begin, visible_count, window + missing);
       // Padding remains query-specific even when noncausal queries share the
       // same visible slice. kv_len excludes these valid write-slot rows.
-      std::fill(window + visible_count, window + meta.window_width, static_cast<int32_t>(write_slot));
+      std::fill(window + missing + visible_count, window + meta.window_width, static_cast<int32_t>(write_slot));
       window_offset += meta.window_width;
     }
   }

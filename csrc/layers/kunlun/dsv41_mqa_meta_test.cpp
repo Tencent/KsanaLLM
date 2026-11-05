@@ -142,6 +142,18 @@ class Dsv41MqaMetaTest : public testing::Test {
     return request;
   }
 
+  // A request whose SWA pool binding starts at `first_block`, i.e. only positions from
+  // `first_block * kBlockTokens` on are addressable. That is what encoder replay leaves behind and what
+  // bounded replay consumes: the leading blocks of a cached prompt are released.
+  ForwardRequest ReplayRequest(int seq_len, std::vector<int> blocks, int first_block) {
+    ForwardRequest request = Request(seq_len, 0);
+    request.swa_kv_cache_blocks = blocks;
+    request.swa_kv_cache_block_idx_offsets.resize(blocks.size());
+    std::iota(request.swa_kv_cache_block_idx_offsets.begin(), request.swa_kv_cache_block_idx_offsets.end(),
+              first_block);
+    return request;
+  }
+
   void Prepare(std::vector<ForwardRequest> requests, Dsv41MqaBatchMeta& batch, bool noncausal = false,
                uint32_t attn_dp_group_id = 0) {
     requests_ = std::move(requests);
@@ -325,7 +337,6 @@ TEST_F(Dsv41MqaMetaTest, CausalMultiTokenBucketWithoutMtpMapsWindowAtCapacity) {
   runtime_.mtp_step_num = 0;
   Init();
   Dsv41MqaBatchMeta batch;
-  ASSERT_EQ(meta_.window_capacity_, 128u);
   Prepare({Request(130, 4)}, batch);
   ASSERT_EQ(batch.window_width, 128);
   ASSERT_EQ(batch.window_indices_tensor.shape, (std::vector<size_t>{4, 128}));
@@ -349,8 +360,8 @@ TEST_F(Dsv41MqaMetaTest, NoncausalWindowAtCapacityMapsEveryVisibleAndPaddingColu
   Init();
   Dsv41MqaBatchMeta batch;
   Prepare({Request(130, 4)}, batch, true);
+  // RoundUp(128 + mtp_step_num=4, 64) is the capacity the owner reserves for a DSpark window.
   ASSERT_EQ(batch.window_width, 192);
-  ASSERT_EQ(static_cast<size_t>(batch.window_width), meta_.window_capacity_);
   ASSERT_EQ(batch.window_indices_tensor.shape, (std::vector<size_t>{4, 192}));
 
   // The visible logical range [2, 134) spans physical SWA blocks 3, 1 and 4.
@@ -404,6 +415,152 @@ TEST_F(Dsv41MqaMetaTest, CumulativeTokenViewsFillCapacityAndResetReusesStorage) 
   EXPECT_EQ(batch.query_start_loc_tensor.GetPtr<void>(), first.query_start_loc_tensor.GetPtr<void>());
   EXPECT_EQ(Download<int32_t>(batch.query_start_loc_tensor), (std::vector<int32_t>{0, 256}));
   EXPECT_EQ(Download<int64_t>(batch.positions_tensor).back(), 255);
+}
+
+// Bounded replay hands the late layers one batch holding every prompt's tail rows followed by all decode
+// rows. PartitionReplay must bind independent owner views for it and keep each request's absolute span.
+TEST_F(Dsv41MqaMetaTest, ReplayPartitionBindsTailAndDecodeSpansIntoIndependentViews) {
+  Init();
+  auto prompt = ReplayRequest(300, {3, 1, 4}, 2);
+  auto decode = ReplayRequest(5, {6}, 0);
+  Dsv41MqaBatchMeta batch;
+  meta_.ResetCursor();
+  meta_.PartitionReplay({&prompt, &decode}, {172, 4}, {128, 1}, {172, 0}, batch);
+
+  ASSERT_EQ(batch.requests.size(), 2u);
+  EXPECT_EQ(batch.requests[0], &prompt);
+  EXPECT_EQ(batch.requests[1], &decode);
+  ASSERT_EQ(batch.query_spans.size(), 2u);
+  EXPECT_EQ(batch.query_spans[0].start, 172);
+  EXPECT_EQ(batch.query_spans[0].length, 128);
+  EXPECT_EQ(batch.query_spans[0].replay_floor, 172);
+  EXPECT_EQ(batch.query_spans[1].start, 4);
+  EXPECT_EQ(batch.query_spans[1].length, 1);
+  EXPECT_EQ(batch.query_spans[1].replay_floor, 0);
+
+  EXPECT_EQ(batch.token_num, 129u);
+  // The replay budget widens the rows this batch covers, never the per-query attention window.
+  EXPECT_EQ(batch.window_width, 128);
+  EXPECT_FALSE(batch.noncausal);
+  EXPECT_FALSE(batch.prepared);
+  // The window reaches below the replay floor, so the reserved zero row has to stay cleared.
+  EXPECT_TRUE(batch.zero_floor_row);
+
+  EXPECT_EQ(batch.positions_tensor.shape, (std::vector<size_t>{129}));
+  EXPECT_EQ(batch.slot_mapping_tensor.shape, (std::vector<size_t>{129}));
+  EXPECT_EQ(batch.raw_out_loc_tensor.shape, (std::vector<size_t>{129}));
+  EXPECT_EQ(batch.window_indices_tensor.shape, (std::vector<size_t>{129, 128}));
+  EXPECT_EQ(batch.query_start_loc_tensor.shape, (std::vector<size_t>{3}));
+  EXPECT_EQ(batch.kv_len_tensor.shape, (std::vector<size_t>{2}));
+  ASSERT_NE(batch.layers, nullptr);
+  EXPECT_EQ(batch.layers->size(), 2u);
+}
+
+// Prepare must keep absolute positions and visibility lengths so RoPE and the compressed KV range stay on
+// the prompt's real coordinates, while columns below the replay floor read the reserved zero row.
+TEST_F(Dsv41MqaMetaTest, ReplayPartitionPrepareKeepsAbsoluteCoordinatesAndZeroFloorsBelowWindow) {
+  Init();
+  auto prompt = ReplayRequest(300, {3, 1, 4}, 2);
+  auto decode = ReplayRequest(5, {6}, 0);
+  Dsv41MqaBatchMeta batch;
+  meta_.ResetCursor();
+  meta_.PartitionReplay({&prompt, &decode}, {172, 4}, {128, 1}, {172, 0}, batch);
+  meta_.Prepare(batch, compressed_cache_ptr_tensor_, context_->device->GetH2DStream());
+  ASSERT_TRUE(batch.prepared);
+
+  ASSERT_EQ(batch.positions_host.size(), 129u);
+  EXPECT_EQ(batch.positions_host.front(), 172);
+  EXPECT_EQ(batch.positions_host[127], 299);
+  EXPECT_EQ(batch.positions_host.back(), 4);
+  EXPECT_EQ(batch.query_start_loc_host, (std::vector<int32_t>{0, 128, 129}));
+  // Absolute visibility ends: the tail keeps the prompt end, the decode row its own position.
+  EXPECT_EQ(batch.kv_len_host, (std::vector<int32_t>{300, 5}));
+  EXPECT_EQ(batch.max_seq_q, 128);
+  EXPECT_EQ(batch.max_seq_kv, 300);
+  EXPECT_TRUE(batch.zero_floor_row);
+
+  const int32_t row_172 = 3 * kPoolStride + 44;  // pool row of absolute position 172
+  const int32_t row_299 = 4 * kPoolStride + 43;  // pool row of absolute position 299
+  ASSERT_EQ(batch.slot_mapping_host.size(), 129u);
+  EXPECT_EQ(batch.slot_mapping_host.front(), row_172);
+  EXPECT_EQ(batch.raw_out_loc_host.front(), 3 * kBlockTokens + 44);
+
+  // The first tail token opens the window: 127 columns precede the floor and become the zero row.
+  for (int column = 0; column < 127; ++column) {
+    EXPECT_EQ(batch.window_indices_host[column], 0) << "column=" << column;
+  }
+  EXPECT_EQ(batch.window_indices_host[127], row_172);
+  // One token later exactly one column still falls below the floor.
+  const size_t previous = 126 * 128;
+  EXPECT_EQ(batch.window_indices_host[previous], 0);
+  EXPECT_EQ(batch.window_indices_host[previous + 1], row_172);
+  EXPECT_EQ(batch.window_indices_host[previous + 127], 4 * kPoolStride + 42);  // position 298
+  // The last tail token sees the full 128-row window with no padding.
+  const size_t last = 127 * 128;
+  EXPECT_EQ(batch.window_indices_host[last], row_172);
+  EXPECT_EQ(batch.window_indices_host[last + 127], row_299);
+
+  // Decode rows keep their own history window and pad short requests with their own write slot.
+  const size_t decode_offset = 128 * 128;
+  EXPECT_EQ(batch.window_indices_host[decode_offset], 6 * kPoolStride);
+  EXPECT_EQ(batch.window_indices_host[decode_offset + 4], 6 * kPoolStride + 4);
+  for (int column = 5; column < 128; ++column) {
+    EXPECT_EQ(batch.window_indices_host[decode_offset + column], 6 * kPoolStride + 4) << "column=" << column;
+  }
+
+  EXPECT_EQ(Download<int64_t>(batch.positions_tensor), batch.positions_host);
+  EXPECT_EQ(Download<int32_t>(batch.window_indices_tensor), batch.window_indices_host);
+  EXPECT_EQ(Download<int32_t>(batch.kv_len_tensor), batch.kv_len_host);
+  EXPECT_EQ(Download<int32_t>(batch.query_start_loc_tensor), batch.query_start_loc_host);
+}
+
+// The tail and the full buckets of one step must not overlap in the owner's backing storage, and
+// ResetCursor has to hand the storage back to the next step.
+TEST_F(Dsv41MqaMetaTest, ReplayPartitionAdvancesCursorPerBucketAndResetReusesStorage) {
+  Init();
+  auto prompt = ReplayRequest(300, {3, 1, 4}, 2);
+  auto decode = ReplayRequest(5, {6}, 0);
+  Dsv41MqaBatchMeta first, second;
+  meta_.ResetCursor();
+  meta_.PartitionReplay({&prompt, &decode}, {172, 4}, {128, 1}, {172, 0}, first);
+  meta_.PartitionReplay({&decode}, {4}, {1}, {0}, second);
+
+  EXPECT_EQ(second.positions_tensor.GetPtr<int64_t>(), first.positions_tensor.GetPtr<int64_t>() + 129);
+  EXPECT_EQ(second.slot_mapping_tensor.GetPtr<int64_t>(), first.slot_mapping_tensor.GetPtr<int64_t>() + 129);
+  EXPECT_EQ(second.raw_out_loc_tensor.GetPtr<int32_t>(), first.raw_out_loc_tensor.GetPtr<int32_t>() + 129);
+  EXPECT_EQ(second.window_indices_tensor.GetPtr<int32_t>(),
+            first.window_indices_tensor.GetPtr<int32_t>() + 129 * 128);
+  EXPECT_EQ(second.query_start_loc_tensor.GetPtr<int32_t>(), first.query_start_loc_tensor.GetPtr<int32_t>() + 3);
+  EXPECT_EQ(second.kv_len_tensor.GetPtr<int32_t>(), first.kv_len_tensor.GetPtr<int32_t>() + 2);
+  EXPECT_EQ(second.token_num, 1u);
+  EXPECT_EQ(second.window_width, 128);
+
+  meta_.ResetCursor();
+  Dsv41MqaBatchMeta reused;
+  meta_.PartitionReplay({&decode}, {4}, {1}, {0}, reused);
+  EXPECT_EQ(reused.positions_tensor.GetPtr<void>(), first.positions_tensor.GetPtr<void>());
+  EXPECT_EQ(reused.window_indices_tensor.GetPtr<void>(), first.window_indices_tensor.GetPtr<void>());
+  EXPECT_EQ(reused.query_start_loc_tensor.GetPtr<void>(), first.query_start_loc_tensor.GetPtr<void>());
+  EXPECT_EQ(reused.token_num, 1u);
+}
+
+TEST_F(Dsv41MqaMetaTest, RejectsInconsistentReplaySpans) {
+  Init();
+  auto prompt = ReplayRequest(300, {3, 1, 4}, 2);
+  Dsv41MqaBatchMeta batch;
+  // Every request needs its own start, length and floor.
+  EXPECT_THROW(meta_.PartitionReplay({&prompt}, {172}, {128, 1}, {172}, batch), std::runtime_error);
+  EXPECT_THROW(meta_.PartitionReplay({&prompt}, {172, 300}, {128}, {172}, batch), std::runtime_error);
+  EXPECT_THROW(meta_.PartitionReplay({&prompt}, {172}, {128}, {172, 0}, batch), std::runtime_error);
+  // A null request cannot carry a span.
+  EXPECT_THROW(meta_.PartitionReplay({nullptr}, {172}, {128}, {172}, batch), std::runtime_error);
+  // The floor is an absolute position the span must start at or after.
+  EXPECT_THROW(meta_.PartitionReplay({&prompt}, {172}, {128}, {-1}, batch), std::runtime_error);
+  EXPECT_THROW(meta_.PartitionReplay({&prompt}, {100}, {200}, {172}, batch), std::runtime_error);
+  // The span has to end exactly at the request's absolute end.
+  EXPECT_THROW(meta_.PartitionReplay({&prompt}, {172}, {127}, {172}, batch), std::runtime_error);
+  EXPECT_THROW(meta_.PartitionReplay({&prompt}, {300}, {-1}, {0}, batch), std::runtime_error);
+  EXPECT_FALSE(batch.prepared);
 }
 
 TEST_F(Dsv41MqaMetaTest, RejectsUnsupportedSwaLayout) {

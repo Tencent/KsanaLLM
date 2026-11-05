@@ -16,6 +16,7 @@
 #include "utils/status.h"
 
 #ifdef ENABLE_KUNLUN
+#  include "layers/gather_first_dim_layer.h"
 #  include "layers/kunlun/compressor_v41_meta.h"
 #  include "layers/kunlun/dsv41_mqa_meta.h"
 #  include "layers/kunlun/dsv4_indexer_meta.h"
@@ -25,6 +26,7 @@ namespace ksana_llm {
 
 // Forward declarations.
 class CompressorSlotResource;
+struct Context;
 struct DeepSeekV41TailAttentionMetadata;
 
 // V4.1 compressor (ratio 1/2) shared tensors and pool state.
@@ -263,15 +265,25 @@ struct DeepSeekV41TailAttentionMetadata {
   bool event_initialized = false;
 
   ~DeepSeekV41TailAttentionMetadata();
+  // The last four arguments only feed the Kunlun layer-level metadata (Dsv41MqaMeta / Dsv4IndexerMeta);
+  // CUDA builds its tail metadata from `full_shared` alone and may keep calling the three-argument form.
   void Init(const RuntimeConfig& runtime_config, const BaseModelConfig& model_config,
-            const DeepSeekV41SharedAttentionMeta& full_shared);
+            const DeepSeekV41SharedAttentionMeta& full_shared, int layer_num_on_node = 0,
+            int layer_start_on_node = 0, size_t max_table_block_num = 0,
+            BaseModelCacheLayout* cache_layout = nullptr);
   Status Build(const DeepSeekV41FlashAttentionMeta& full_flash, const DeepSeekV41SharedAttentionMeta& full_shared,
                const RuntimeConfig& runtime_config, Stream& h2d_stream,
                const std::vector<std::unique_ptr<PagedAttentionMeta>>* pages = nullptr);
   // Must run after the source layers, on their compute stream, before the first tail reader.
+#ifdef ENABLE_KUNLUN
+  Status GatherSourceRows(const Tensor& full_topk, const DeepSeekV41SharedAttentionMeta& full_shared,
+                          GatherFirstDimLayer& gather, Stream& compute_stream);
+#else
   Status GatherSourceRows(const Tensor& full_topk, const DeepSeekV41SharedAttentionMeta& full_shared,
                           Stream& compute_stream);
-  void RestoreRows(Tensor& rows, const Tensor& full_view, Tensor& workspace, Stream& compute_stream) const;
+#endif
+  void RestoreRows(Tensor& rows, const Tensor& full_view, Tensor& workspace, Stream& compute_stream,
+                   Context* context = nullptr) const;
   void Reset();
 };
 

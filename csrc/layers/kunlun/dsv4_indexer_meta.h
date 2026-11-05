@@ -50,6 +50,8 @@ struct Dsv4IndexerBatchMeta {
   size_t token_num = 0;
   size_t extend_len = 1;
   int dcp_mtp_token_index = -1;
+  std::vector<int32_t> query_starts;
+  std::vector<int32_t> query_lens;
 
   int attn_head_dim = 0;
 
@@ -79,12 +81,19 @@ class Dsv4IndexerMeta {
   void Partition(const std::vector<ForwardRequest>& requests, uint32_t attn_dp_group_id, Dsv4IndexerBatchMeta& prefill,
                  std::vector<Dsv4IndexerBatchMeta>& decode);
 
+  // Builds a prefill view for the absolute tail ranges selected by decoder bounded replay.
+  void PartitionReplay(const std::vector<ForwardRequest*>& requests, const std::vector<int32_t>& query_starts,
+                       const std::vector<int32_t>& query_lens, Dsv4IndexerBatchMeta& meta);
+
   void Prepare(Dsv4IndexerBatchMeta& meta, Stream& stream);
 
  private:
   // Binds shared tensor views to one routed bucket; prefill also prepares chunk layouts.
+  // query_starts/query_lens optionally override the per-request absolute query range (decoder replay).
   void BindBatchViews(const std::vector<ForwardRequest*>& requests, Dsv4IndexerBatchMeta::Type type,
-                      Dsv4IndexerBatchMeta& meta, int dcp_mtp_token_index = -1);
+                      Dsv4IndexerBatchMeta& meta, int dcp_mtp_token_index = -1,
+                      const std::vector<int32_t>* query_starts = nullptr,
+                      const std::vector<int32_t>* query_lens = nullptr);
 
   void PrepareChunks(const Dsv4IndexerBatchMeta& meta, Dsv4IndexerRatioMeta& ratio_meta);
 

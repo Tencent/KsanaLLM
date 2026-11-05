@@ -14,7 +14,9 @@
 
 #include "layers/cast_layer.h"
 #include "layers/compressor_layer.h"
-#include "layers/nvidia/dsv4_tail_copy.h"
+#ifdef ENABLE_CUDA
+#  include "layers/nvidia/dsv4_tail_copy.h"
+#endif
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta.h"
 #include "profiler/profile_event.h"

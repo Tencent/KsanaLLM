@@ -35,11 +35,13 @@ std::unique_ptr<SharedAttentionMeta> DeepSeekV41AttentionMetaCreator::CreateShar
   meta->mqa_v41.Init(runtime_config, config_.layer_num_on_node, config_.rank, config_.block_cache_layout);
 #endif
   if (runtime_config.enable_decoder_swa_bounded_replay) {
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
     meta->late_layer_tail = std::make_unique<DeepSeekV41TailAttentionMetadata>();
-    meta->late_layer_tail->Init(runtime_config, config_.model_config, *meta);
+    meta->late_layer_tail->Init(runtime_config, config_.model_config, *meta, config_.layer_num_on_node,
+                                config_.layer_start_on_node, config_.max_table_block_num,
+                                config_.block_cache_layout.get());
 #else
-    KLLM_CHECK_WITH_INFO(false, "decoder SWA bounded replay requires CUDA");
+    KLLM_CHECK_WITH_INFO(false, "decoder SWA bounded replay requires CUDA or Kunlun");
 #endif
   }
 

@@ -23,14 +23,28 @@ struct Dsv41MqaLayerMeta {
   int64_t swa_blocks = 0;
 
   uint32_t compress_ratio = 0;
+
+  // Bounded replay maps its below-floor window columns onto this layer's row 0 of the reserved physical SWA
+  // block 0. That block is never bound to a request and only this clear writes it, so the row stays zero for the
+  // rest of the process: clearing once per layer (not per step) is enough. Every layer has its own base address
+  // (`swa_cache`), so the flag has to be per layer, not per batch.
+  mutable bool zero_row_cleared = false;
 };
 
 // Views and persistent H2D staging for all requests in one DP group.
 struct Dsv41MqaBatchMeta {
   enum class Type { kPrefill, kDecode };
 
+  struct QuerySpan {
+    int32_t start = 0;
+    int32_t length = 0;
+    int32_t replay_floor = 0;
+  };
+
   static constexpr Type type = Type::kDecode;
   bool noncausal = false;
+  // Some window column falls below the replay floor and reads the reserved zero row, so it has to be zeroed.
+  bool zero_floor_row = false;
   // Preparation was enqueued for this batch; Prepare skips repeated calls.
   // This does not indicate device completion.
   bool prepared = false;
@@ -41,6 +55,9 @@ struct Dsv41MqaBatchMeta {
   int64_t max_seq_kv = 0;
 
   std::vector<const ForwardRequest*> requests;
+  // Optional per-request query override used by decoder bounded replay. Empty means the normal
+  // [seq - extend, seq) range; otherwise each span supplies absolute positions and a visibility floor.
+  std::vector<QuerySpan> query_spans;
   const std::vector<Dsv41MqaLayerMeta>* layers = nullptr;
 
   Tensor positions_tensor;
@@ -70,6 +87,11 @@ class Dsv41MqaMeta {
   void Partition(const std::vector<ForwardRequest>& requests, uint32_t attn_dp_group_id, bool noncausal,
                  Dsv41MqaBatchMeta& meta);
 
+  // Binds independent owner views for a replay tail and records each request's absolute query span.
+  void PartitionReplay(const std::vector<ForwardRequest*>& requests, const std::vector<int32_t>& query_starts,
+                       const std::vector<int32_t>& query_lens, const std::vector<int32_t>& replay_floors,
+                       Dsv41MqaBatchMeta& meta);
+
   // Enqueues preparation once per Partition; repeated calls are no-ops.
   void Prepare(Dsv41MqaBatchMeta& meta, const Tensor& compressed_cache_ptr_tensor, Stream& stream);
 
@@ -89,6 +111,10 @@ class Dsv41MqaMeta {
   size_t max_token_num_ = 0;
   size_t max_batch_size_ = 0;
   size_t window_capacity_ = 128;
+
+  // Physical SWA block 0 is reserved as the replay zero row only when CacheManager reserves it; below-floor
+  // window columns may point at row 0 (and the row may be cleared) only in that case.
+  bool zero_row_reserved_ = false;
 
   int block_token_num_ = 0;
   int64_t swa_rows_per_block_ = 0;

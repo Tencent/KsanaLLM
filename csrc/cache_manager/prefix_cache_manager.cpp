@@ -77,6 +77,11 @@ PrefixCacheManager::PrefixCacheManager(const CacheManagerConfig& cache_manager_c
     swa_cache_manager_ =
         std::make_unique<SWACacheManager>(swa_block_allocator_group, cache_manager_config_.sliding_window_size,
                                           cache_manager_config_.block_token_num, is_contiguous_swa_mode);
+    // Kunlun bounded replay maps every below-floor window slot to the reserved zero block (physical row 0).
+    // ReserveReplayZeroBlock is a no-op on backends that do not map a zero row.
+    if (cache_manager_config_.enable_request_private_swa || cache_manager_config_.enable_swa_encoder_replay) {
+      swa_cache_manager_->ReserveReplayZeroBlock();
+    }
     swa_cache_manager_->SetRequestPrivateMode(cache_manager_config_.enable_request_private_swa);
   }
 }
@@ -1151,9 +1156,19 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
           continue;
         }
         const size_t fa_block_id = cached_request->cached_blocks[idx]->block_id;
+#ifdef ENABLE_KUNLUN
+        if (swa_cache_manager_->GetSWAMemoryBlockId(req_id, fa_block_id) >= 0) {
+          // Private bindings already belong exclusively to this request; observing one does not
+          // acquire new state and therefore must not add it to this step's rollback set.
+          if (!swa_cache_manager_->IsRequestPrivateMode()) {
+            swa_cache_manager_->AcquireSWABlock(req_id, fa_block_id);
+            acquired_ids.push_back(fa_block_id);
+          }
+#else
         if (swa_cache_manager_->GetSWAMemoryBlockId(req_id, fa_block_id) >= 0) {
           swa_cache_manager_->AcquireSWABlock(req_id, fa_block_id);
           acquired_ids.push_back(fa_block_id);
+#endif
         } else if (swa_cache_manager_->AllocateSWABlock(req_id, fa_block_id, idx) < 0) {
           bind_status = Status(RET_OUT_OF_DEVICE_MEMORY,
                                FormatStr("AllocateRequestBlocksInternal: failed to bind SWA for the encoder-replay "
@@ -1173,10 +1188,17 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
           swa_cache_manager_->SetReclaimable(req_id, fa_block_id);
         }
         for (size_t fa_block_id : allocated_ids) {
-          // 本步新分配、尚未进入窗口列表：与全文件其它清理路径一致，先置 reclaimable 再释放，
-          // 否则会命中 FreeSWABlock 的 lifecycle 告警分支（该告警用于指示调用方生命周期 bug）。
-          swa_cache_manager_->SetReclaimable(req_id, fa_block_id);
-          swa_cache_manager_->FreeSWABlock(fa_block_id);
+          if (swa_cache_manager_->IsRequestPrivateMode()) {
+            // 本步新分配、尚未进入窗口列表：private mode 下只回滚当前请求的精确 binding，
+            // 不能调用全局 FreeSWABlock，否则物理块仍留在 private map 中。
+            swa_cache_manager_->FreeRequestBlock(req_id, fa_block_id);
+          } else {
+            // 非 private mode（例如只开 encoder replay）：与全文件其它清理路径一致，先置
+            // reclaimable 再释放，否则会命中 FreeSWABlock 的 lifecycle 告警分支（该告警用于指示
+            // 调用方生命周期 bug）。这里不能走 FreeRequestBlock，它要求 private mode。
+            swa_cache_manager_->SetReclaimable(req_id, fa_block_id);
+            swa_cache_manager_->FreeSWABlock(fa_block_id);
+          }
         }
         return bind_status;
       }
