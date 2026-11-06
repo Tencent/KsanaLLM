@@ -454,4 +454,79 @@ TEST_F(RequestPackerTest, JsonForward) {
   ASSERT_EQ(json_response["responses"].size(), 1ul);
 }
 
+// Test for Content-Type normalization.
+TEST_F(RequestPackerTest, NormalizeContentType) {
+  ASSERT_EQ(RequestPacker::NormalizeContentType("application/json"), "application/json");
+  ASSERT_EQ(RequestPacker::NormalizeContentType("Application/JSON"), "application/json");
+  ASSERT_EQ(RequestPacker::NormalizeContentType("application/json; charset=utf-8"), "application/json");
+  ASSERT_EQ(RequestPacker::NormalizeContentType("  APPLICATION/JSON ; charset=UTF-8 "), "application/json");
+  ASSERT_EQ(RequestPacker::NormalizeContentType("application/x-msgpack"), "application/x-msgpack");
+  ASSERT_EQ(RequestPacker::NormalizeContentType("Application/X-Msgpack; boundary=x"), "application/x-msgpack");
+  ASSERT_EQ(RequestPacker::NormalizeContentType(""), "");
+  ASSERT_EQ(RequestPacker::NormalizeContentType("  "), "");
+  ASSERT_EQ(RequestPacker::NormalizeContentType("text/plain"), "text/plain");
+}
+
+// Test for Content-Type variants being accepted (parameters, case).
+TEST_F(RequestPackerTest, ContentTypeVariants) {
+  nlohmann::json json_request = {{"requests",
+                                  {{{"input_tokens", {1, 2, 3, 4, 5}},
+                                    {"request_target",
+                                     {{{"target_name", "logits"},
+                                       {"slice_pos", {{0, 0}}},
+                                       {"token_reduce_mode", "GATHER_TOKEN_ID"},
+                                       {"input_top_logprobs_num", 0}}}}}}}};
+  const std::string request_bytes = json_request.dump();
+
+  // Variants with parameters / different case should be treated as application/json.
+  ASSERT_TRUE(
+      request_packer_.Unpack(request_bytes, ksana_python_inputs, "application/json; charset=utf-8").OK());
+  ASSERT_TRUE(request_packer_.Unpack(request_bytes, ksana_python_inputs, "Application/JSON").OK());
+  ASSERT_EQ(ksana_python_inputs.size(), 1ul);
+
+  // Unsupported content type should report the original value.
+  ksana_python_inputs.clear();
+  ASSERT_NE(request_packer_.Unpack(request_bytes, ksana_python_inputs, "text/plain")
+                .GetMessage()
+                .find("The Unpack content_type 'text/plain' is not supported."),
+            std::string::npos);
+
+  // Pack should also accept the variants.
+  KsanaPythonOutput ksana_python_output;
+  ksana_python_outputs.push_back(ksana_python_output);
+  std::string response_bytes;
+  Status response_status;
+  ASSERT_TRUE(request_packer_
+                  .Pack(ksana_python_inputs, ksana_python_outputs, response_status, response_bytes,
+                        "application/json; charset=utf-8")
+                  .OK());
+  ASSERT_NO_THROW(nlohmann::json::parse(response_bytes));
+
+  ASSERT_NE(request_packer_.Pack(ksana_python_inputs, ksana_python_outputs, response_status, response_bytes, "text/csv")
+                .GetMessage()
+                .find("The Pack content_type 'text/csv' is not supported."),
+            std::string::npos);
+}
+
+// Test that Pack defaults to msgpack when content type is absent, symmetric with Unpack.
+TEST_F(RequestPackerTest, PackDefaultsToMsgpackWithoutContentType) {
+  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
+  ksana_python_input->input_tokens = {1, 2, 3};
+  ksana_python_inputs.push_back(ksana_python_input);
+  ksana_python_outputs.push_back(KsanaPythonOutput());
+  Status response_status;
+
+  std::string response_bytes;
+  ASSERT_TRUE(request_packer_.Pack(ksana_python_inputs, ksana_python_outputs, response_status, response_bytes,
+                                   std::nullopt)
+                  .OK());
+  ASSERT_FALSE(response_bytes.empty());
+
+  // The response should be msgpack-encoded.
+  auto handle = msgpack::unpack(response_bytes.data(), response_bytes.size());
+  auto object = handle.get();
+  BatchResponseSerial batch_response = object.as<BatchResponseSerial>();
+  ASSERT_EQ(batch_response.code, response_status.GetCode());
+}
+
 }  // namespace ksana_llm

@@ -2,59 +2,55 @@
 
 ==============================================================================*/
 
-#include <pybind11/embed.h>
-
-#include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 
-#include "endpoints/endpoint_factory.h"
+#include "endpoints/local/local_endpoint.h"
 #include "endpoints/wrapper/trpc/trpc_endpoint.h"
 #include "msgpack.hpp"
-#include "service/inference_engine.h"
-#include "service/inference_service.h"
 #include "tests/test.h"
+#include "utils/channel.h"
+#include "utils/request.h"
 #include "utils/request_serial.h"
-
-namespace py = pybind11;
 
 namespace ksana_llm {
 
 class TrpcEndpointTest : public testing::Test {
  protected:
   void SetUp() override {
-    // Initialize the python interpreter.
-    py::initialize_interpreter();
-
-    std::filesystem::path current_path = __FILE__;
-    std::filesystem::path parent_path = current_path.parent_path();
-    std::filesystem::path config_path_relate = parent_path / "../../../examples/llama7b/ksana_llm.yaml";
-    std::string config_path = std::filesystem::absolute(config_path_relate).string();
-
-    // Initialize and start the inference service.
-    inference_service_ = std::make_shared<InferenceService>(config_path, endpoint_config_);
-    inference_service_->Start();
+    local_endpoint_ = std::make_shared<LocalEndpoint>(endpoint_config_, request_queue_);
+    fake_engine_thread_ = std::thread([this]() { RunFakeEngine(); });
   }
 
   void TearDown() override {
-    // Stop the inference service.
-    inference_service_->Stop();
-
-    // Delete the python interpreter.
-    py::finalize_interpreter();
+    request_queue_.Close();
+    fake_engine_thread_.join();
   }
 
- private:
+  // Stands in for the inference engine: takes each queued request as finished successfully and notifies its waiter.
+  void RunFakeEngine() {
+    std::pair<Status, std::shared_ptr<Request>> item;
+    while (request_queue_.Read(&item, 1) == 1) {
+      item.second->waiter->Notify();
+    }
+  }
+
   // The endpoint configuration.
   EndpointConfig endpoint_config_;
 
-  // The inference service.
-  std::shared_ptr<InferenceService> inference_service_;
+  // The channel between the local endpoint and the (fake) inference engine.
+  Channel<std::pair<Status, std::shared_ptr<Request>>> request_queue_;
+
+  // The local endpoint under test, backed by the request queue above.
+  std::shared_ptr<LocalEndpoint> local_endpoint_;
+
+  // Runs RunFakeEngine().
+  std::thread fake_engine_thread_;
 };
 
 TEST_F(TrpcEndpointTest, ForwardHandlerTest) {
-  py::gil_scoped_release release;
-  auto forward_handler = std::make_shared<ForwardHandler>(endpoint_config_, inference_service_->local_endpoint_);
+  auto forward_handler = std::make_shared<ForwardHandler>(endpoint_config_, local_endpoint_);
 
   // Create the service context.
   trpc::STransportReqMsg req_msg;
@@ -73,8 +69,8 @@ TEST_F(TrpcEndpointTest, ForwardHandlerTest) {
   BatchRequestSerial batch_req;
   RequestSerial request;
   request.input_tokens = {1, 1, 1};
-  request.request_target.push_back(TargetRequestSerial{"logits", std::vector<int>{}, std::vector<int>{0, 1},
-                                                       std::vector<std::pair<int, int>>{}, "GATHER_TOKEN_ID"});
+  request.request_target.push_back(TargetRequestSerial{"logits", std::vector<int>{}, std::vector<int>{},
+                                                       std::vector<std::pair<int, int>>{{0, 1}}, "GATHER_TOKEN_ID"});
   batch_req.requests.push_back(std::move(request));
   msgpack::pack(sbuf, batch_req);
   std::string request_bytes(sbuf.data(), sbuf.size());
@@ -96,7 +92,8 @@ TEST_F(TrpcEndpointTest, ForwardHandlerTest) {
   EXPECT_TRUE(batch_rsp.message.empty());
   EXPECT_EQ(batch_rsp.code, 0);
 
-  // Test case 2. Construct a bad forward request.
+  // Test case 2. Construct a bad forward request. The interval [0, 2] overlaps the existing [0, 1], so the request is
+  // rejected while being built, before it reaches the engine.
   batch_req.requests[0].request_target[0].slice_pos.push_back(std::make_pair(0, 2));
   sbuf.clear();
   msgpack::pack(sbuf, batch_req);
@@ -115,10 +112,8 @@ TEST_F(TrpcEndpointTest, ForwardHandlerTest) {
   object = handle.get();
   batch_rsp = object.as<BatchResponseSerial>();
   EXPECT_EQ(batch_rsp.responses.size(), 0ul);
-  EXPECT_NE(batch_rsp.message.find(
-                "Get the last position is not supported for logits in the 'GATHER_TOKEN_ID' token reduction mode."),
-            std::string::npos);
-  EXPECT_EQ(batch_rsp.code, /* RET_INVALID_ARGUMENT */ 1);
+  EXPECT_NE(batch_rsp.message.find("overlaps with the previous interval"), std::string::npos);
+  EXPECT_EQ(batch_rsp.code, static_cast<int>(RET_INVALID_ARGUMENT));
 }
 
 }  // namespace ksana_llm

@@ -31,7 +31,8 @@ class CommonHandler {
 
  private:
   // Fields in HTTP header that need to be extracted.
-  inline static const std::vector<std::string> fields_to_extract_ = {"x-remote-ip", "traceparent"};
+  // "Content-Type" is required: LocalEndpoint::HandleForward uses it to pick msgpack/json unpack and pack.
+  inline static const std::vector<std::string> fields_to_extract_ = {"x-remote-ip", "traceparent", "Content-Type"};
 };
 
 // Handler for forward interface.

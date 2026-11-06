@@ -1,0 +1,12 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -226,7 +226,7 @@ message("[tRPC-Cpp] cloning relavant 3rd party, please waiting...")
+ include(gtest_gmock)
+ include(fbs_tool)
+ include(fmt)
+-include(gflags)
++# KsanaLLM provides the trpc_gflags target, do not build a duplicate gflags here.
+ include(jsoncpp)
+ include(protobuf)
+ include(picohttpparser)

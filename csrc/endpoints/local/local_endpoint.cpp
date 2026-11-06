@@ -108,7 +108,12 @@ Status LocalEndpoint::HandleForward(const std::string &request_bytes,
   }
 
   // Pack ksana_python_output objects into response.
-  request_packer_.Pack(ksana_python_inputs, ksana_python_outputs, status, response_bytes, content_type);
+  Status pack_status =
+      request_packer_.Pack(ksana_python_inputs, ksana_python_outputs, status, response_bytes, content_type);
+  if (!pack_status.OK()) {
+    KLLM_LOG_ERROR << pack_status.GetMessage();
+    return pack_status;
+  }
 
   return status;
 }
