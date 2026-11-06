@@ -28,8 +28,14 @@ void Dsv4IndexerMeta::Init(const RuntimeConfig& runtime_config, const BaseModelC
   max_table_row_num_ = dcp_size_ > 1 ? max_token_num_ : max_batch_size_;
   const size_t block_token_num = runtime_config.attn_backend_config.block_token_num;
   KLLM_CHECK(block_token_num > 0);
-  // The creator supplies a batch-wide block count; each table row holds one sequence.
-  max_table_block_num_ = std::min(max_table_block_num, DivRoundUp(runtime_config.max_seq_len, block_token_num));
+  // The creator passes the batch-wide element budget (columns × rows). Recover the per-row column count from it
+  // instead of re-deriving it from max_seq_len, so the backing matches the width the runtime actually builds
+  // (which includes the speculative lookahead). Keep the sequence bound as a floor for the case where the budget
+  // was clipped by the device block count, and account for the lookahead there as well.
+  const size_t per_row_columns = max_table_row_num_ > 0 ? max_table_block_num / max_table_row_num_ : 0;
+  const size_t seq_bound_columns =
+      DivRoundUp(runtime_config.max_seq_len + runtime_config.spec_extra_kv_tokens, block_token_num);
+  max_table_block_num_ = std::max(per_row_columns, seq_bound_columns);
   max_chunked_kv_tokens_ = runtime_config.max_chunked_kv_tokens > 0
                                ? runtime_config.max_chunked_kv_tokens
                                : std::max(runtime_config.max_step_token_num, runtime_config.max_seq_len);
@@ -143,7 +149,15 @@ void Dsv4IndexerMeta::BindBatchViews(const std::vector<ForwardRequest*>& request
     meta.token_num += dcp_mtp_token_index >= 0 ? 1 : tokens;
     pages = std::max(pages, request->atb_kv_cache_base_blk_ids.size());
   }
-  KLLM_CHECK(pages <= max_table_block_num_);
+  // `pages` is the widest block table of this step (one column per KV block of the longest request) and
+  // `max_table_block_num_` is the per-row capacity of block_table_tensor_. GetView does not bounds check, so an
+  // oversized width would silently spill into the neighbouring tensors; report both sides to make the mismatch
+  // diagnosable from the log alone.
+  KLLM_CHECK_WITH_INFO(
+      pages <= max_table_block_num_,
+      fmt::format("Dsv4IndexerMeta block table needs {} columns but the backing holds {} (requests={}, tokens={}, "
+                  "rows={}); check whether max_blocks_per_seq exceeds max_seq_len/block_token_num",
+                  pages, max_table_block_num_, requests.size(), meta.token_num, max_table_row_num_));
   // `backing.shape[0]` is the write cursor, cleared by ResetCursor, so the capacity is passed explicitly:
   // Tensor::GetView does not bounds check and an overflow would silently reuse the next tensor's memory.
   auto view = [](Tensor& backing, size_t capacity, const std::vector<size_t>& shape) {

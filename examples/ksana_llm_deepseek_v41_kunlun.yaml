@@ -20,7 +20,12 @@ setting:
     enable_kunlun_mixed_forward: true
 
   batch_scheduler:
+    # 昆仑 DeepSeek-V4.1 decoder bounded replay: prefill 阶段最后一个 KV source 层之后的 late layer
+    # 只重算每个请求尾部 128 行(SWA 窗口),降低 prefill 计算量。需开 prefix cache、
+    # 关 cuda_graph、attn_data_para_size=1,且必须同时开下面一项。
     enable_decoder_swa_bounded_replay: true
+    # 前缀命中时重建被释放的前段 SWA 窗口,decoder replay 依赖它保证窗口完整。未满足前置条件时
+    # (未开 prefix cache、非连续 SWA、block_token_num 为奇数等)会自动关闭并打 warning。
     enable_swa_encoder_replay: true
     scheduler_type: 1
     schedule_strategy: 0

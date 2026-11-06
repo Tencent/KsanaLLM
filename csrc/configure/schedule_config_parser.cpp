@@ -742,6 +742,9 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
   // aggregates them without knowing the specific speculative method.
   auto spec_profile = SpeculativeRegistry::Get().Aggregate(batch_scheduler_config_);
   batch_scheduler_config_.max_decode_tokens_per_req = 1 + spec_profile.extra_decode_tokens_per_req;
+  runtime_config_.spec_extra_kv_tokens = spec_profile.extra_kv_tokens;
+  KLLM_LOG_INFO << "Speculative resource profile - spec_extra_kv_tokens: " << runtime_config_.spec_extra_kv_tokens
+                << ", max_decode_tokens_per_req: " << batch_scheduler_config_.max_decode_tokens_per_req;
 }
 
 // Visual models that rewrite the image prefix before enqueue (model_type matches config.json / plugin name).

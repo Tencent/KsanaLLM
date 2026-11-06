@@ -186,7 +186,11 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   const size_t max_seq_len = runtime_config.max_seq_len;  // max seq len for one request
   const size_t block_token_num = runtime_config.attn_backend_config.block_token_num;
 
-  size_t max_blocks_per_seq = (max_seq_len + block_token_num - 1) / block_token_num;
+  // Speculative verify needs KV for up to spec_extra_kv_tokens positions past the committed length, so a request
+  // that reaches max_seq_len still spans one more block. Include that lookahead here: every block table view (CUDA
+  // and Kunlun) is sized from max_blocks_per_seq, and dropping it under-sizes the table by one block at the boundary.
+  size_t max_blocks_per_seq =
+      (max_seq_len + runtime_config.spec_extra_kv_tokens + block_token_num - 1) / block_token_num;
 #ifdef ENABLE_KUNLUN
   xpu_graph_mode_ = runtime_config_.enable_cuda_graph && !runtime_config_.enable_prefix_caching;
   if (xpu_graph_mode_ && std::getenv("DISABLE_XPU_GRAPH") != nullptr) {

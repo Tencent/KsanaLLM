@@ -612,6 +612,10 @@ struct RuntimeConfig {
   // replay zero row whenever this is on, and the attention metadata must know whether that row is addressable.
   bool enable_swa_encoder_replay = false;
 
+  // KV lookahead a speculative strategy reserves per request beyond the committed length, aggregated from the
+  // decoder registry (MTP: mtp_step_num, EAGLE3: eagle3_step_num, PTP: 0). Block table sizing needs it.
+  size_t spec_extra_kv_tokens = 0;
+
   // Whether to normalize q and k before rotary position embedding in attention.
   // bool enable_qk_pre_norm_before_rotary_pos = false;
 
