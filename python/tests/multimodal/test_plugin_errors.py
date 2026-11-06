@@ -9,8 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-import yaml
 import torch
+import yaml
 
 from .utils import PythonInput, load_engine_modules, load_kimi_plugin
 
@@ -57,6 +57,7 @@ class FailingPlugin:
 def make_manager(plugin_module, plugin, decoupled, plugin_name="legacy"):
     manager = plugin_module.KsanaPlugin.__new__(plugin_module.KsanaPlugin)
     manager._ksana_plugin = [plugin]
+    manager._native_encoder = None
     manager._plugin_name = plugin_name
     manager._strict_errors = plugin_name == "kimi_k25"
     manager.streams = [object()]
@@ -186,14 +187,12 @@ def test_engine_forwards_optional_template_options(modules):
     engine.pre_post_processor = SimpleNamespace(
         get_stop_token_ids=lambda: [], get_tokenizer_stop_token_ids=lambda: None,
     )
-    preprocess = Mock()
-    engine._ksana_plugin = SimpleNamespace(preprocess=preprocess)
     options = {"template_kwargs": {"tools": [{"name": "calculator"}]}, "add_special_tokens": False}
-    input_data, _ = engine._build_python_input(
+    input_data, _, plugin_kwargs = engine._build_python_input(
         {"input_tokens": [1], "chat_template_options": options},
         engine._build_generator_config({}),
     )
-    assert preprocess.call_args.kwargs["chat_template_options"] is options
+    assert plugin_kwargs["chat_template_options"] is options
     assert input_data.input_tokens == [1]
 
 
@@ -217,7 +216,7 @@ def test_non_kimi_constructor_retains_existing_config_policy(modules, tmp_path, 
     monkeypatch.setattr(engine.libtorch_serving, 'Serving', native, raising=False)
     monkeypatch.setattr(engine, 'KsanaPlugin', lambda config: object())
     engine.KsanaLLMEngine(str(path), plugin.PluginConfig(plugin_name='legacy'), engine.EndpointConfig(),
-                         SimpleNamespace(inner_tokenizer=SimpleNamespace()), enable_auto_prefix_cache=True)
+                          SimpleNamespace(inner_tokenizer=SimpleNamespace()), enable_auto_prefix_cache=True)
     native.assert_called_once()
 
 
@@ -245,13 +244,16 @@ async def test_small_image_refit_reaches_native_and_reuses_embedding_cache(
     plugin._encode_uncached = encoder
     submitted = []
 
-    class Manager:
+    class Manager(plugin_module.KsanaPlugin):
+        def __init__(self):
+            self._native_encoder = None
+
         def preprocess(self, native_input, **kwargs):
             assert kwargs["enable_mm_prefix_cache"] is False
             tokens, starts = plugin._expand_media_pads([1] * 63 + [163605, 2], [length])
             output = plugin.encode(encode_input)
             plugin._write_to_ksana_input(native_input, tokens, starts,
-                                        plugin._scatter_embeds(output, starts, [length]), [])
+                                         plugin._scatter_embeds(output, starts, [length]), [])
 
         def postprocess(self, *args):
             pass
@@ -269,7 +271,7 @@ async def test_small_image_refit_reaches_native_and_reuses_embedding_cache(
     path.chmod(0o444)
     before = path.read_bytes()
     engine = engine_module.KsanaLLMEngine(str(path), plugin_module.PluginConfig(plugin_name="kimi_k25"),
-                                        engine_module.EndpointConfig(access_log=False), processor)
+                                          engine_module.EndpointConfig(access_log=False), processor)
     for _ in range(2):
         await engine.generate({"messages": [], "sampling_config": {}})
     native_ctor.assert_called_once()
@@ -355,7 +357,9 @@ def test_text_checkpoint_skips_plugin_import_and_cuda(modules, tmp_path, monkeyp
     {"messages": [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "unused"}}]}]},
     {"multimodal_data": {"images": ["unused"]}},
 ])
-def test_text_checkpoint_rejects_media_before_native_submission(modules, tmp_path, monkeypatch, media):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamer", [False, True])
+async def test_text_checkpoint_rejects_media_before_native_submission(modules, tmp_path, monkeypatch, media, streamer):
     plugin_module, engine_module = modules
     write_vision_index(tmp_path, ["model.embed_tokens.weight"])
     manager = plugin_module.KsanaPlugin(plugin_module.PluginConfig(
@@ -368,8 +372,11 @@ def test_text_checkpoint_rejects_media_before_native_submission(modules, tmp_pat
     engine.pre_post_processor = SimpleNamespace(
         get_stop_token_ids=lambda: [], get_tokenizer_stop_token_ids=lambda: None,
     )
+    native_call = Mock()
+    engine._serving = SimpleNamespace(generate=native_call, generate_streaming=native_call)
     with pytest.raises(ValueError, match="vision plugin is disabled"):
-        engine._build_python_input({"input_tokens": [1], **media}, engine._build_generator_config({}))
+        await engine.generate(request_dict={"input_tokens": [1], **media}, streamer=streamer)
+    native_call.assert_not_called()
     resolve.assert_not_called()
 
 

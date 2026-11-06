@@ -81,6 +81,9 @@ enum RetCode {
   // request terminated.
   RET_REQUEST_TERMINATED = 2004,
 
+  // Encoder service unavailable, session closed, or client internal failure.
+  RET_ENCODER_UNAVAILABLE = 2005,
+
   /*  ====== internal error code ====== 30XX */
   // Tokenizer execution failed.
   RET_TOKENIZER_FAILED = 3000,

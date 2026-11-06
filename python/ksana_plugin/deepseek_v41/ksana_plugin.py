@@ -9,10 +9,9 @@ import json
 import os
 import sys
 from types import SimpleNamespace
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 import torch
-from safetensors import safe_open
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.abspath(os.path.join(current_dir, os.pardir))
@@ -21,23 +20,17 @@ for path in (current_dir, parent_dir, grandparent_dir):
     if path not in sys.path:
         sys.path.append(path)
 
-from image_processing import (  # noqa: E402
-    IMAGE,
-    IMAGE_END,
-    IMAGE_NEW_LINE,
-    IMAGE_START,
-    image_token_types,
-    load_image,
-    load_image_bytes,
-)
-from mm_prefix_cache import (  # noqa: E402
-    content_hash_from_bytes,
-    maybe_replace_image_prefix,
-)
-from modeling import DeepSeekV41VisionEncoder  # noqa: E402
-from plugin_utils import free_cache  # noqa: E402
-from ksana_encoder.encoder_client import EncoderClient  # noqa: E402
+if not __package__:
+    from ksana_encoder.model import load_model_module
+    __package__ = load_model_module(current_dir, 'image_processing').__package__
 
+from ksana_encoder.encoder_client import EncoderClient  # noqa: E402
+from mm_prefix_cache import content_hash_from_bytes, maybe_replace_image_prefix  # noqa: E402
+from plugin_utils import free_cache  # noqa: E402
+
+from .image_processing import (IMAGE, IMAGE_END, IMAGE_NEW_LINE, IMAGE_START, image_token_types,  # noqa: E402
+                               load_image, load_image_bytes)
+from .modeling import _load_vision_state_dict, load_vision_encoder  # noqa: E402
 
 TIMING_KEYS = (
     "encoder_send_time",
@@ -53,81 +46,6 @@ def _namespace(value):
     if isinstance(value, list):
         return [_namespace(item) for item in value]
     return value
-
-
-def _checkpoint_files(model_path: str, suffix: str) -> List[str]:
-    """Checkpoint files with `suffix`, skipping hidden entries.
-
-    HuggingFace downloads leave hidden md5 sidecars next to every real shard
-    (`.etag.model-00001-of-00048.safetensors`, ~38 bytes of quoted hex). They share the
-    `.safetensors` suffix, so opening one as a safetensors blob makes the loader read the text
-    as a header length and fail with "Error while deserializing header: header too large".
-    """
-    return sorted(
-        name
-        for name in os.listdir(model_path)
-        if name.endswith(suffix) and not name.startswith(".")
-    )
-
-
-def _load_vision_state_dict(
-    model_path: str, include_encoder: bool = True
-) -> Dict[str, torch.Tensor]:
-    wanted_prefixes = ("vision.", "aligner.") if include_encoder else ()
-    wanted_names = {"image_start", "image_end", "image_newline"}
-    state_dict = {}
-
-    index_files = _checkpoint_files(model_path, ".index.json")
-    if index_files:
-        # Merge every index so sharded or split checkpoints resolve the same way.
-        selected: Optional[Dict[str, str]] = {}
-        for index_name in index_files:
-            with open(
-                os.path.join(model_path, index_name), "r", encoding="utf-8"
-            ) as index_file:
-                weight_map = json.load(index_file).get("weight_map", {})
-            for name, filename in weight_map.items():
-                if name.startswith(wanted_prefixes) or name in wanted_names:
-                    selected[name] = filename
-        files = sorted(set(selected.values()))
-    else:
-        selected = None
-        files = _checkpoint_files(model_path, ".safetensors")
-
-    if not files:
-        raise RuntimeError(
-            f"No checkpoint shards found in {model_path} for the DeepSeek-V4.1 vision weights"
-        )
-
-    for filename in files:
-        with safe_open(
-            os.path.join(model_path, filename), framework="pt", device="cpu"
-        ) as checkpoint:
-            for name in checkpoint.keys():
-                if selected is not None and selected.get(name) != filename:
-                    continue
-                if name.startswith(wanted_prefixes) or name in wanted_names:
-                    state_dict[name] = checkpoint.get_tensor(name)
-
-    if not state_dict:
-        raise RuntimeError(f"No DeepSeek-V4.1 vision weights found in {model_path}")
-
-    required = set(wanted_names)
-    if include_encoder:
-        required.update(
-            {
-                "aligner.w1.weight",
-                "aligner.w2.weight",
-                "vision.patch_embed.proj.weight",
-                "vision.norm.weight",
-            }
-        )
-    missing = sorted(required - set(state_dict))
-    if missing:
-        raise RuntimeError(
-            f"DeepSeek-V4.1 vision checkpoint in {model_path} is missing weights: {missing}"
-        )
-    return state_dict
 
 
 class KsanaPlugin:
@@ -170,21 +88,8 @@ class KsanaPlugin:
             timeout = 1000 * kwargs.get("encoder_timeout", 600)
             self.mm_encoder = EncoderClient(encoder_url=encoder_url, timeout=timeout)
         else:
-            if not torch.cuda.is_available():
-                raise RuntimeError("DeepSeek-V4.1 vision encoder requires CUDA")
-            torch.cuda.set_device(self.device)
-            model = DeepSeekV41VisionEncoder(
-                self.vision_config, self.text_hidden_size
-            )
-            missing, unexpected = model.load_state_dict(
-                vision_state_dict, strict=False
-            )
-            if missing or unexpected:
-                raise RuntimeError(
-                    "DeepSeek-V4.1 vision weight mismatch: "
-                    f"missing={missing}, unexpected={unexpected}"
-                )
-            self.mm_encoder = model.to(device=self.device).eval()
+            self.mm_encoder = load_vision_encoder(
+                self.vision_config, self.text_hidden_size, self.device, vision_state_dict)
             free_cache()
 
         print("[I] DeepSeek-V4.1 Torch vision plugin initialized")
@@ -344,12 +249,13 @@ class KsanaPlugin:
                     f"({expected_features}, {self.text_hidden_size})"
                 )
             span = torch.empty(
-                (types.numel(), self.text_hidden_size), dtype=self.precision
+                (types.numel(), self.text_hidden_size), dtype=self.precision, device=feature.device
             )
-            span[types == IMAGE_START] = image_start.to(self.precision)
+            types = types.to(feature.device)
+            span[types == IMAGE_START] = image_start.to(device=feature.device, dtype=self.precision)
             span[types == IMAGE] = feature.to(self.precision)
-            span[types == IMAGE_NEW_LINE] = image_newline.to(self.precision)
-            span[types == IMAGE_END] = image_end.to(self.precision)
+            span[types == IMAGE_NEW_LINE] = image_newline.to(device=feature.device, dtype=self.precision)
+            span[types == IMAGE_END] = image_end.to(device=feature.device, dtype=self.precision)
             spans.append(span.contiguous())
             positions.append(metadata["start"])
 

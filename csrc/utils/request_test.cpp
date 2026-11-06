@@ -5,9 +5,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <limits>
+#include <memory>
 #include <set>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "connector/task_key.h"
 #include "endpoints/streaming/streaming_iterator.h"
@@ -155,6 +159,7 @@ TEST_F(RequestTest, StreamingIteratorPrefixCacheHitTokens) {
   request->abort_waiter = std::make_shared<Waiter>(0);
   request->output_group.push_back(
       std::make_tuple(std::vector<int>{1, 2, 3, 4, 5, 6, 7}, std::vector<std::vector<std::pair<int, float>>>(), 0.0f));
+  request->finish_reasons.emplace_back();
 
   StreamingIterator iterator(request, ksana_python_input);
 
@@ -678,6 +683,7 @@ TEST_F(RequestTest, StreamingIteratorAddOutputCopiesTimestamps) {
   request->abort_waiter = std::make_shared<Waiter>(0);
   request->output_group.push_back(
       std::make_tuple(std::vector<int>{1, 2, 3, 4, 5}, std::vector<std::vector<std::pair<int, float>>>(), 0.0f));
+  request->finish_reasons.emplace_back();
 
   request->scheduled_time_us.store(10);
   request->first_token_time_us.store(20);
@@ -767,6 +773,59 @@ TEST_F(RequestTest, StreamingIteratorFinalSnapshotDoesNotWaitPutDone) {
   EXPECT_LT(elapsed_ms, 200);
   EXPECT_TRUE(fixture.request->global_cache_put_pending.load(std::memory_order_acquire));
   EXPECT_EQ(output.global_cache_put_after_finish_ms, -1.0);
+}
+
+TEST_F(RequestTest, FinishReasonsKeepChoiceAlignmentAndSnapshotOwnership) {
+  auto input = std::make_shared<KsanaPythonInput>();
+  input->input_tokens = {10, 11};
+  input->sampling_config.num_return_sequences = 2;
+  auto req = std::make_shared<Request>(input, nullptr);
+  std::get<0>(req->output_group[0]) = {10, 11, 4, 1};
+  std::get<0>(req->output_group[1]) = {10, 11, 4, 5};
+  req->finish_reasons[0] = "stop";
+  req->finish_reasons[1] = "length";
+  KsanaPythonOutput full(req);
+  EXPECT_EQ(full.output_tokens, (std::vector<std::vector<int>>{{4, 1}, {4, 5}}));
+  EXPECT_EQ(full.finish_reasons, (std::vector<std::string>{"stop", "length"}));
+  req->finish_reasons[0].clear();
+  EXPECT_EQ(full.finish_reasons[0], "stop");
+}
+
+TEST_F(RequestTest, StreamingPublishesFinalSnapshotOnceWithoutNewTokens) {
+  auto fixture = MakeStreamingRequestForPutWaitTest();
+  fixture.request->global_cache_put_pending.store(false);
+  fixture.request->finisheds = {false};
+  fixture.request->step_waiter = std::make_shared<Waiter>(1);
+  StreamingIterator iterator(fixture.request, fixture.ksana_python_input);
+  fixture.request->step_waiter->Notify();
+  KsanaPythonOutput first;
+  ASSERT_TRUE(iterator.GetNext(first).OK());
+  EXPECT_EQ(first.finish_reasons, (std::vector<std::string>{""}));
+  fixture.request->finish_reasons[0] = "length";
+  fixture.request->finisheds = {true};
+  fixture.request->step_waiter->Notify();
+  KsanaPythonOutput final_output;
+  ASSERT_TRUE(iterator.GetNext(final_output).OK());
+  EXPECT_EQ(final_output.output_tokens, first.output_tokens);
+  EXPECT_EQ(final_output.finish_reasons, (std::vector<std::string>{"length"}));
+  KsanaPythonOutput ended;
+  EXPECT_EQ(iterator.GetNext(ended).GetCode(), RET_STOP_ITERATION);
+}
+
+TEST_F(RequestTest, StreamingAlwaysPublishesAnEmptyFinalSnapshot) {
+  auto fixture = MakeStreamingRequestForPutWaitTest();
+  fixture.request->global_cache_put_pending.store(false);
+  fixture.request->output_tokens = fixture.request->input_tokens;
+  fixture.request->finish_reasons[0] = "stop";
+  fixture.request->finisheds = {true};
+  fixture.request->step_waiter = std::make_shared<Waiter>(0);
+  StreamingIterator iterator(fixture.request, fixture.ksana_python_input);
+  KsanaPythonOutput final_output;
+  ASSERT_TRUE(iterator.GetNext(final_output).OK());
+  EXPECT_TRUE(final_output.output_tokens[0].empty());
+  EXPECT_EQ(final_output.finish_reasons, (std::vector<std::string>{"stop"}));
+  KsanaPythonOutput ended;
+  EXPECT_EQ(iterator.GetNext(ended).GetCode(), RET_STOP_ITERATION);
 }
 
 }  // namespace ksana_llm

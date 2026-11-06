@@ -40,6 +40,7 @@ TEST_F(StopCheckerTest, IncrementalStopStringsTest) {
   std::vector<int> expected_token_ids = {1, 1619, 1024, 338, 4667, 23688};
   ASSERT_EQ(infer_req_->output_tokens, expected_token_ids);
   stop_checker_->CheckIncrementalStopStrings(infer_req_);
+  EXPECT_EQ(infer_req_->finish_reason, "stop");
   // expected_token_ids = ["My", "name"]
   expected_token_ids = {1, 1619, 1024};
   ASSERT_EQ(infer_req_->output_tokens, expected_token_ids);

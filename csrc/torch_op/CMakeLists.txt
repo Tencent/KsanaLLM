@@ -9,6 +9,9 @@ list(FILTER torch_op_SRCS EXCLUDE REGEX ".*test.cpp")
 message(STATUS "torch_op_SRCS: ${torch_op_SRCS}")
 
 add_library(torch_serving SHARED ${torch_op_SRCS} ${host_stub_SRCS})
+if(WITH_CUDA)
+  target_link_libraries(torch_serving PRIVATE ${TORCH_PYTHON_LIBRARY})
+endif()
 
 set_target_properties(torch_serving PROPERTIES
   BUILD_RPATH "$ORIGIN:$ORIGIN/lib:$ORIGIN/../lib"
@@ -107,6 +110,7 @@ if(WITH_KUNLUN)
     engine
     executor
     ipc
+    encoder_client
     -Wl,--whole-archive batch_scheduler -Wl,--no-whole-archive
     cache_manager
     distributed
@@ -161,10 +165,31 @@ if(TARGET llm_kernels_cc_test_runtime AND TARGET torch_serving)
     torch_serving)
 endif()
 
-# for test
-if(WITH_STANDALONE_TEST)
-  file(GLOB_RECURSE serving_op_test_SRCS
-    ${PROJECT_SOURCE_DIR}/csrc/torch_op/*test.cpp)
-  message(STATUS "serving_op_test_SRCS: ${serving_op_test_SRCS}")
-  cpp_test(serving_op_test SRCS ${serving_op_test_SRCS} DEPS torch_serving runtime utils)
+# 绑定单测与 serving_op_test 使用相同的 cpp_test 入口，随 WITH_TESTING 构建和运行。
+cpp_test(serving_op_test SRCS ${PROJECT_SOURCE_DIR}/csrc/torch_op/serving_op_test.cpp DEPS torch_serving runtime utils)
+cpp_test(native_encoder_binding_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/torch_op/native_encoder_binding_test.cpp
+  DEPS torch_serving runtime utils)
+if(WITH_CUDA)
+  cpp_test(vision_op_test SRCS ${PROJECT_SOURCE_DIR}/csrc/torch_op/vision_op_test.cpp DEPS torch_serving runtime utils)
+endif()
+if(WITH_TESTING)
+  execute_process(COMMAND ${PYTHON_EXECUTABLE} -c "import sysconfig; print(sysconfig.get_path('purelib'))"
+    OUTPUT_VARIABLE binding_test_python_packages OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE binding_test_python_result)
+  if(NOT binding_test_python_result EQUAL 0)
+    message(FATAL_ERROR "Unable to locate Python packages for binding tests")
+  endif()
+  set(binding_test_targets native_encoder_binding_test)
+  if(WITH_CUDA)
+    list(APPEND binding_test_targets vision_op_test)
+    set_tests_properties(vision_op_test PROPERTIES TIMEOUT 120)
+  endif()
+  # 将导入路径编入测试，支持直接运行二进制。
+  foreach(binding_test_target IN LISTS binding_test_targets)
+    target_compile_definitions(${binding_test_target} PRIVATE
+      BINDING_TEST_PYTHON_PACKAGES="${binding_test_python_packages}"
+      BINDING_TEST_LIBRARY_DIR="$<TARGET_FILE_DIR:torch_serving>")
+  endforeach()
+  set_tests_properties(native_encoder_binding_test PROPERTIES TIMEOUT 60)
 endif()

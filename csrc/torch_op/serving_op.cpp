@@ -10,6 +10,8 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "endpoints/endpoint_factory.h"
@@ -20,6 +22,8 @@
 #include "pybind11/stl.h"
 #include "pybind11/stl_bind.h"
 #include "supervisor/service_lifetime.h"
+#include "torch_op/native_encoder_binding.h"
+#include "torch_op/vision_op.h"
 #include "utils/clear_cache_stats.h"
 #include "utils/logger.h"
 #include "utils/request.h"
@@ -59,7 +63,7 @@ ServingOp::ServingOp(const std::string &config_file, bool is_engine, int executo
 }
 
 ServingOp::~ServingOp() {
-  inference_supervisor_->Destroy();
+  Close();
 
   // unreferenced inference_server.
   SetServiceLifetimeManager(nullptr);
@@ -67,7 +71,7 @@ ServingOp::~ServingOp() {
 
 void ServingOp::InitIpc() { inference_supervisor_->InitIpc(); }
 
-void ServingOp::InitServing(const std::vector<int>& think_end_token_ids) {
+void ServingOp::InitServing(const std::vector<int> &think_end_token_ids) {
   STATUS_CHECK_FAILURE(inference_supervisor_->InitService(endpoint_config_, think_end_token_ids));
 }
 
@@ -98,6 +102,13 @@ bool ServingOp::HasHealthyPrefillPeer() const {
     return false;
   }
   return inference_supervisor_->HasHealthyPrefillPeer();
+}
+
+Status ServingOp::Close() {
+  if (inference_supervisor_ == nullptr) {
+    return Status();
+  }
+  return inference_supervisor_->Destroy();
 }
 
 void ServingOp::SetProcessLogger(const std::string &role, int device_id) {
@@ -138,6 +149,11 @@ PYBIND11_MODULE(libtorch_serving, m) {
       .value("RET_RUNTIME_FAILED", ksana_llm::RetCode::RET_RUNTIME_FAILED)
       .value("RET_STOP_ITERATION", ksana_llm::RetCode::RET_STOP_ITERATION)
       .export_values();
+
+  ksana_llm::encoder::BindNativeEncoderClient(m);
+#ifdef ENABLE_CUDA
+  ksana_llm::BindVisionKernels(m);
+#endif
 
   // Export `SamplingConfig` to python.
   pybind11::class_<ksana_llm::SamplingConfig, std::shared_ptr<ksana_llm::SamplingConfig>>(m, "SamplingConfig")
@@ -217,6 +233,7 @@ PYBIND11_MODULE(libtorch_serving, m) {
   // Export `KsanaPythonOutput` to python.
   pybind11::class_<ksana_llm::KsanaPythonOutput, std::shared_ptr<ksana_llm::KsanaPythonOutput>>(m, "KsanaPythonOutput")
       .def(pybind11::init<>())
+      .def_readwrite("finish_reasons", &ksana_llm::KsanaPythonOutput::finish_reasons)
       .def_readwrite("input_tokens", &ksana_llm::KsanaPythonOutput::input_tokens)
       .def_readwrite("output_tokens", &ksana_llm::KsanaPythonOutput::output_tokens)
       .def_readwrite("logprobs", &ksana_llm::KsanaPythonOutput::logprobs)
@@ -296,9 +313,13 @@ PYBIND11_MODULE(libtorch_serving, m) {
       .def(pybind11::init<std::string, bool, int, std::string, std::string, std::string>(), py::arg("config_file"),
            py::arg("is_engine"), py::arg("executor_id"), py::arg("json_model_override_args") = "",
            py::arg("model_perf_config") = "", py::arg("model_perf_output_dir") = "")
+      .def("close",
+           [](std::shared_ptr<ksana_llm::ServingOp> &self) {
+             pybind11::gil_scoped_release release;
+             return self->Close();
+           })
       .def("init_ipc", &ksana_llm::ServingOp::InitIpc)
-      .def("init_serving", &ksana_llm::ServingOp::InitServing,
-           py::arg("think_end_token_ids") = std::vector<int>{})
+      .def("init_serving", &ksana_llm::ServingOp::InitServing, py::arg("think_end_token_ids") = std::vector<int>{})
       .def("start_executor", &ksana_llm::ServingOp::StartExecutor)
       .def_readwrite("endpoint_config", &ksana_llm::ServingOp::endpoint_config_)
       .def("generate",
@@ -343,8 +364,7 @@ PYBIND11_MODULE(libtorch_serving, m) {
              result["sequence"] = stats.sequence.load(std::memory_order_acquire);
              result["freed_fa_blocks"] = stats.freed_fa_blocks.load(std::memory_order_relaxed);
              result["freed_swa_blocks"] = stats.freed_swa_blocks.load(std::memory_order_relaxed);
-             result["skipped_active_swa_blocks"] =
-                 stats.skipped_active_swa_blocks.load(std::memory_order_relaxed);
+             result["skipped_active_swa_blocks"] = stats.skipped_active_swa_blocks.load(std::memory_order_relaxed);
              return result;
            })
       .def("has_healthy_prefill_peer", [](std::shared_ptr<ksana_llm::ServingOp> &self) {

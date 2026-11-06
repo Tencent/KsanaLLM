@@ -3,11 +3,14 @@
 # ==============================================================================
 """Torch vision tower for DeepSeek-V4.1."""
 
+import json
 import os
 from functools import lru_cache
+from typing import Dict, List, Optional
 
 import torch
 import torch.nn.functional as F
+from safetensors import safe_open
 from torch import nn
 
 
@@ -74,11 +77,11 @@ def _vision_cos_sin(n_h: int, n_w: int, dim: int, theta: float):
 
 
 def _apply_rotary(
-    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> torch.Tensor:
-    dtype = x.dtype
-    x1, x2 = x.float().chunk(2, dim=-1)
-    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(
+    dtype = hidden.dtype
+    first_half, second_half = hidden.float().chunk(2, dim=-1)
+    return torch.cat([first_half * cos - second_half * sin, second_half * cos + first_half * sin], dim=-1).to(
         dtype
     )
 
@@ -89,9 +92,9 @@ class RMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim, dtype=torch.float32))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        dtype = x.dtype
-        normalized = x.float()
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        dtype = hidden.dtype
+        normalized = hidden.float()
         normalized *= torch.rsqrt(
             normalized.square().mean(-1, keepdim=True) + self.eps
         )
@@ -109,6 +112,7 @@ class PatchEmbed(nn.Module):
         return self.proj(patches.flatten(1))
 
 
+# wo、w1、w2 对应 checkpoint 权重路径，必须保持原名。
 class Attention(nn.Module):
     def __init__(self, vision_dim: int, num_heads: int):
         super().__init__()
@@ -117,46 +121,46 @@ class Attention(nn.Module):
         self.wqkv = nn.Linear(
             vision_dim, 3 * vision_dim, dtype=torch.bfloat16
         )
-        self.wo = nn.Linear(vision_dim, vision_dim, dtype=torch.bfloat16)
+        self.wo = nn.Linear(vision_dim, vision_dim, dtype=torch.bfloat16)  # pylint: disable=invalid-name
 
     def forward(
-        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+        self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
     ) -> torch.Tensor:
-        num_tokens = x.shape[0]
-        q, k, v = (
+        num_tokens = hidden.shape[0]
+        query, k, value = (
             item.view(num_tokens, self.num_heads, self.head_dim)
-            for item in self.wqkv(x).chunk(3, dim=-1)
+            for item in self.wqkv(hidden).chunk(3, dim=-1)
         )
-        q = _apply_rotary(q, cos, sin)
+        query = _apply_rotary(query, cos, sin)
         k = _apply_rotary(k, cos, sin)
         flash_attn_func = _flash_attn_func()
         if flash_attn_func is not None:
             # [N, H, D] -> [1, N, H, D]; full (non-causal) attention, same scale as SDPA.
             output = flash_attn_func(
-                q.unsqueeze(0).contiguous(),
+                query.unsqueeze(0).contiguous(),
                 k.unsqueeze(0).contiguous(),
-                v.unsqueeze(0).contiguous(),
+                value.unsqueeze(0).contiguous(),
             )[0]
             return self.wo(output.reshape(num_tokens, -1))
         output = F.scaled_dot_product_attention(
-            q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1)
-        )
+            query.transpose(0, 1).unsqueeze(0), k.transpose(0, 1).unsqueeze(0), value.transpose(0, 1).unsqueeze(0)
+        ).squeeze(0)
         return self.wo(output.transpose(0, 1).reshape(num_tokens, -1))
 
 
 class MLP(nn.Module):
     def __init__(self, vision_dim: int, intermediate_size: int):
         super().__init__()
-        self.w1 = nn.Linear(
+        self.w1 = nn.Linear(  # pylint: disable=invalid-name
             vision_dim, 2 * intermediate_size, bias=False, dtype=torch.bfloat16
         )
-        self.w2 = nn.Linear(
+        self.w2 = nn.Linear(  # pylint: disable=invalid-name
             intermediate_size, vision_dim, bias=False, dtype=torch.bfloat16
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.w1(x).chunk(2, dim=-1)
-        return self.w2(F.silu(gate) * up)
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        gate, projected = self.w1(hidden).chunk(2, dim=-1)
+        return self.w2(F.silu(gate) * projected)
 
 
 class Block(nn.Module):
@@ -168,10 +172,10 @@ class Block(nn.Module):
         self.mlp = MLP(vision_dim, intermediate_size)
 
     def forward(
-        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+        self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
     ) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), cos, sin)
-        return x + self.mlp(self.norm2(x))
+        hidden = hidden + self.attn(self.norm1(hidden), cos, sin)
+        return hidden + self.mlp(self.norm2(hidden))
 
 
 class ViT(nn.Module):
@@ -199,45 +203,45 @@ class ViT(nn.Module):
             raise ValueError(
                 f"Patch count {patches.shape[0]} does not match grid {n_h}x{n_w}"
             )
-        x = self.patch_embed(patches)
+        hidden = self.patch_embed(patches)
         cos, sin = _vision_cos_sin(n_h, n_w, self.rope_dim, self.rope_theta)
-        cos = cos.to(device=x.device)
-        sin = sin.to(device=x.device)
+        cos = cos.to(device=hidden.device)
+        sin = sin.to(device=hidden.device)
         for block in self.blocks:
-            x = block(x, cos, sin)
-        return self.norm(x)
+            hidden = block(hidden, cos, sin)
+        return self.norm(hidden)
 
 
 class Aligner(nn.Module):
     def __init__(self, vision_dim: int, text_dim: int, downsample_ratio: int):
         super().__init__()
         self.downsample_ratio = downsample_ratio
-        self.w1 = nn.Linear(
+        self.w1 = nn.Linear(  # pylint: disable=invalid-name
             vision_dim * downsample_ratio**2, text_dim, dtype=torch.bfloat16
         )
-        self.w2 = nn.Linear(text_dim, text_dim, dtype=torch.bfloat16)
+        self.w2 = nn.Linear(text_dim, text_dim, dtype=torch.bfloat16)  # pylint: disable=invalid-name
 
-    def forward(self, x: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
+    def forward(self, hidden: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
         ratio = self.downsample_ratio
-        x = x.view(n_h, n_w, -1).permute(2, 0, 1)
-        x = F.pad(x, (0, -n_w % ratio, 0, -n_h % ratio))
+        hidden = hidden.view(n_h, n_w, -1).permute(2, 0, 1)
+        hidden = F.pad(hidden, (0, -n_w % ratio, 0, -n_h % ratio))
         if _unfold_enabled():
-            x = F.unfold(x.unsqueeze(0), ratio, stride=ratio)
-            x = x.squeeze(0).transpose(0, 1)
+            hidden = F.unfold(hidden.unsqueeze(0), ratio, stride=ratio)
+            hidden = hidden.squeeze(0).transpose(0, 1)
         else:
             # r x r non-overlapping block gather. Equivalent to
             #   F.unfold(x[None], r, stride=r)[0].T
             # but F.unfold (im2col) is not implemented on KLX/XPU, so express
             # the same (C, kh, kw)-major, row-major-block layout with
             # reshape+permute.
-            c, hp, wp = x.shape
-            bh, bw = hp // ratio, wp // ratio
-            x = (
-                x.reshape(c, bh, ratio, bw, ratio)
+            channels, padded_height, padded_width = hidden.shape
+            block_height, block_width = padded_height // ratio, padded_width // ratio
+            hidden = (
+                hidden.reshape(channels, block_height, ratio, block_width, ratio)
                 .permute(1, 3, 0, 2, 4)
-                .reshape(bh * bw, c * ratio * ratio)
+                .reshape(block_height * block_width, channels * ratio * ratio)
             )
-        return self.w2(F.gelu(self.w1(x)))
+        return self.w2(F.gelu(self.w1(hidden)))
 
 
 class DeepSeekV41VisionEncoder(nn.Module):
@@ -265,3 +269,90 @@ class DeepSeekV41VisionEncoder(nn.Module):
         self, patches: torch.Tensor, n_h: int, n_w: int
     ) -> torch.Tensor:
         return self.aligner(self.vision(patches, n_h, n_w), n_h, n_w)
+
+
+def _checkpoint_files(model_path: str, suffix: str) -> List[str]:
+    """Checkpoint files with `suffix`, skipping hidden entries.
+
+    HuggingFace downloads leave hidden md5 sidecars next to every real shard
+    (`.etag.model-00001-of-00048.safetensors`, ~38 bytes of quoted hex). They share the
+    `.safetensors` suffix, so opening one as a safetensors blob makes the loader read the text
+    as a header length and fail with "Error while deserializing header: header too large".
+    """
+    return sorted(
+        name
+        for name in os.listdir(model_path)
+        if name.endswith(suffix) and not name.startswith(".")
+    )
+
+
+def _load_vision_state_dict(
+    model_path: str, include_encoder: bool = True
+) -> Dict[str, torch.Tensor]:
+    wanted_prefixes = ("vision.", "aligner.") if include_encoder else ()
+    wanted_names = {"image_start", "image_end", "image_newline"}
+    state_dict = {}
+
+    index_files = _checkpoint_files(model_path, ".index.json")
+    if index_files:
+        # Merge every index so sharded or split checkpoints resolve the same way.
+        selected: Optional[Dict[str, str]] = {}
+        for index_name in index_files:
+            with open(
+                os.path.join(model_path, index_name), "r", encoding="utf-8"
+            ) as index_file:
+                weight_map = json.load(index_file).get("weight_map", {})
+            for name, filename in weight_map.items():
+                if name.startswith(wanted_prefixes) or name in wanted_names:
+                    selected[name] = filename
+        files = sorted(set(selected.values()))
+    else:
+        selected = None
+        files = _checkpoint_files(model_path, ".safetensors")
+
+    if not files:
+        raise RuntimeError(
+            f"No checkpoint shards found in {model_path} for the DeepSeek-V4.1 vision weights"
+        )
+
+    for filename in files:
+        with safe_open(
+            os.path.join(model_path, filename), framework="pt", device="cpu"
+        ) as checkpoint:
+            for name in checkpoint.keys():
+                if selected is not None and selected.get(name) != filename:
+                    continue
+                if name.startswith(wanted_prefixes) or name in wanted_names:
+                    state_dict[name] = checkpoint.get_tensor(name)
+
+    if not state_dict:
+        raise RuntimeError(f"No DeepSeek-V4.1 vision weights found in {model_path}")
+
+    required = set(wanted_names)
+    if include_encoder:
+        required.update(
+            {
+                "aligner.w1.weight",
+                "aligner.w2.weight",
+                "vision.patch_embed.proj.weight",
+                "vision.norm.weight",
+            }
+        )
+    missing = sorted(required - set(state_dict))
+    if missing:
+        raise RuntimeError(
+            f"DeepSeek-V4.1 vision checkpoint in {model_path} is missing weights: {missing}"
+        )
+    return state_dict
+
+
+def load_vision_encoder(config, text_hidden_size, device, state_dict):
+    """构造视觉模型并加载已筛选权重，供本地插件与 Native 后端共用。"""
+    if not torch.cuda.is_available():
+        raise RuntimeError('DeepSeek-V4.1 vision encoder requires CUDA')
+    torch.cuda.set_device(device)
+    model = DeepSeekV41VisionEncoder(config, text_hidden_size)
+    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+    if missing or unexpected:
+        raise RuntimeError(f'DeepSeek-V4.1 vision weight mismatch: missing={missing}, unexpected={unexpected}')
+    return model.to(device=device).eval()

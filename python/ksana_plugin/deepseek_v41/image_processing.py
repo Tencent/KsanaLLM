@@ -3,17 +3,19 @@
 # ==============================================================================
 """DeepSeek-V4.1 image preprocessing compatible with the release reference."""
 
-import base64
+from __future__ import annotations
+
 import io
 import math
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Dict, Tuple
-from urllib.request import urlopen
+from typing import TYPE_CHECKING, Any, Dict, Tuple
 
 import numpy as np
-import torch
+from ksana_encoder.model import load_image_bytes
 from PIL import Image, ImageOps
+
+if TYPE_CHECKING:
+    import torch
 
 TEXT = -1
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
@@ -114,59 +116,30 @@ def plan_image_grid(width: int, height: int, config):
     )
 
 
-def load_image_bytes(record: Dict[str, Any]) -> bytes:
-    data = record.get("data")
-    if isinstance(data, bytes):
-        return data
-    if isinstance(data, str):
-        return base64.b64decode(data)
+def resize_rgb(image: Image.Image, config) -> Image.Image:
+    """按视觉模型网格缩放或补边已解码的 RGB 图片。
 
-    source = record.get("source")
-    if isinstance(source, dict):
-        if source.get("data") is not None:
-            return base64.b64decode(source["data"])
-        if source.get("url"):
-            return load_image_bytes({"url": source["url"]})
-
-    url = record.get("url")
-    if isinstance(url, dict):
-        url = url.get("url")
-    if isinstance(url, str) and url:
-        if url.startswith("data:"):
-            header, _, payload = url.partition(",")
-            if ";base64" not in header:
-                raise ValueError(f"Unsupported data URL encoding: {header}")
-            return base64.b64decode(payload)
-        if url.startswith(("http://", "https://")):
-            with urlopen(url, timeout=30) as response:
-                return response.read()
-        if url.startswith("file://"):
-            url = url[7:]
-        return Path(url).read_bytes()
-
-    raise ValueError(f"Cannot load image from record keys: {list(record.keys())}")
+    config 提供网格、token 上限及可选宽高比配置。达到宽高比上限时直接
+    缩放，否则使用 Pillow 补边，填充值为 RGB (127, 127, 127)。
+    返回新图片，不修改输入图片。
+    """
+    _, _, height, width = plan_image_grid(image.width, image.height, config)
+    ratio = getattr(config, "max_wh_ratio", None)
+    if ratio is not None and image.width >= ratio * image.height:
+        return image.resize((width, height))
+    return ImageOps.pad(image, (width, height), color=(127, 127, 127))
 
 
 def load_image(record: Dict[str, Any], config):
+    import torch
     patch_size = config.patch_size
     with Image.open(io.BytesIO(load_image_bytes(record))) as source:
         image = source.convert("RGB")
 
-    n_llm_h, n_llm_w, best_height, best_width = plan_image_grid(
-        image.width, image.height, config
-    )
-    n_vit_h = best_height // patch_size
-    n_vit_w = best_width // patch_size
-    max_wh_ratio = getattr(config, "max_wh_ratio", None)
-    if (
-        max_wh_ratio is not None
-        and image.width >= max_wh_ratio * image.height
-    ):
-        image = image.resize((best_width, best_height))
-    else:
-        image = ImageOps.pad(
-            image, (best_width, best_height), color=(127, 127, 127)
-        )
+    image = resize_rgb(image, config)
+    n_vit_h = image.height // patch_size
+    n_vit_w = image.width // patch_size
+    n_llm_h, n_llm_w = llm_grid(image.height, image.width, patch_size, config.downsample_ratio)
 
     pixels = (
         torch.from_numpy(np.asarray(image, dtype=np.float32).copy())
@@ -184,6 +157,7 @@ def load_image(record: Dict[str, Any], config):
 
 
 def image_token_types(n_llm_h: int, n_llm_w: int) -> torch.Tensor:
+    import torch
     types = [IMAGE_START]
     types += ([IMAGE] * n_llm_w + [IMAGE_NEW_LINE]) * n_llm_h
     types.append(IMAGE_END)

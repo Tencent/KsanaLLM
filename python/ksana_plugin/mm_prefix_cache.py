@@ -3,8 +3,8 @@
 # ==============================================================================
 """Image content hash and out-of-vocab pad ids for multimodal prefix cache.
 
-The hash is taken from the raw image bytes held before resize / ViT. The pad id
-is written into the request token list so PrefixCacheManager can tell images
+The hash is taken from the raw image bytes held before resize / ViT. Its OOV words
+are written into the request token list so PrefixCacheManager can tell images
 apart. Embedding lookup clamps these ids separately and must not see this module.
 """
 
@@ -33,11 +33,19 @@ def content_hash_from_bytes(data: bytes) -> int:
     return int.from_bytes(digest, byteorder="big", signed=False)
 
 
-def pad_value(content_hash: int) -> int:
-    """Map a content hash to one out-of-vocab token id shared by that image."""
-    if content_hash < 0:
-        raise MmPrefixCacheError("content hash must be non-negative")
-    return MM_PAD_SHIFT_VALUE + (content_hash % _MM_PAD_MOD)
+def pad_values(content_hash: int, count: int) -> List[int]:
+    """Repeat the three 30-bit words of SHA64 inside signed-int32 OOV ids.
+
+    Reset the sequence at each image. Even hashes with equal low 30 bits remain
+    distinct once a span contains three tokens, without producing negative ids.
+    """
+    if not 0 <= content_hash < (1 << 64):
+        raise MmPrefixCacheError("content hash must be an unsigned 64-bit integer")
+    if count < 0:
+        raise MmPrefixCacheError("image token count must be non-negative")
+    words = [MM_PAD_SHIFT_VALUE | ((content_hash >> shift) & (_MM_PAD_MOD - 1))
+             for shift in (0, 30, 60)]
+    return (words * ((count + 2) // 3))[:count]
 
 
 def read_image_content_bytes(ele: dict) -> bytes:
@@ -98,7 +106,7 @@ def replace_image_spans(
     spans: Sequence[Tuple[int, int]],
     hashes: Optional[Sequence[Optional[int]]],
 ) -> List[int]:
-    """Fill each image span with that image's pad id. Text tokens are copied through."""
+    """Fill each image span with its SHA64 words. Text tokens are copied through."""
     if hashes is None or len(spans) != len(hashes):
         raise MmPrefixCacheError("content hash count does not match image spans")
     out = list(input_tokens)
@@ -107,9 +115,7 @@ def replace_image_spans(
             raise MmPrefixCacheError("missing content hash for an image span")
         if start < 0 or end >= len(out) or start > end:
             raise MmPrefixCacheError("image span is outside the token list")
-        value = pad_value(content_hash)
-        for index in range(start, end + 1):
-            out[index] = value
+        out[start: end + 1] = pad_values(content_hash, end - start + 1)
     return out
 
 

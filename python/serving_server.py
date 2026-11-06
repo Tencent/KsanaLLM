@@ -15,22 +15,23 @@ from utilize.env_setup import setup_platform_env
 # Priority: shell export > YAML environment_variable_config > platform defaults.
 setup_platform_env()
 
-from ksana_encoder.utils import pre_configure_cuda
+# 平台变量和设备配置必须在导入 torch 与 LLM 模块前生效。
+from ksana_encoder.utils import pre_configure_cuda  # noqa: E402
 pre_configure_cuda()
 
-import torch
-import torch.multiprocessing as mp
+import torch  # noqa: E402
+import torch.multiprocessing as mp  # noqa: E402
 
-from ksana_llm.arg_utils import EngineArgs
-from ksana_llm import KsanaService
-from ksana_llm import KsanaExecutor
-from ksana_llm.nsys_executor_wrap import (
+from ksana_llm.arg_utils import EngineArgs  # noqa: E402
+from ksana_llm import KsanaService  # noqa: E402
+from ksana_llm import KsanaExecutor  # noqa: E402
+from ksana_llm.nsys_executor_wrap import (  # noqa: E402
     consume_executor_entry_argv,
     finalize_nsys_executors,
     load_executor_entry_payload,
     maybe_reexec_executor_under_nsys,
 )
-from ksana_encoder.utils import (
+from ksana_encoder.utils import (  # noqa: E402
     start_encoder_processes,
     wait_encoders_ready,
     build_encoder_urls,
@@ -57,8 +58,8 @@ def _maybe_reexec_executor_under_csan(i, engine_args, rank_id):
         raise RuntimeError('KSANA_CSAN_DIR is set but compute-sanitizer is not in PATH')
     os.makedirs(csan_dir, exist_ok=True)
     payload_path = os.path.join(csan_dir, 'rank%d.pkl' % rank_id)
-    with open(payload_path, 'wb') as f:
-        pickle.dump((i, engine_args, rank_id), f)
+    with open(payload_path, 'wb') as payload_file:
+        pickle.dump((i, engine_args, rank_id), payload_file)
     log_file = os.path.join(csan_dir, 'rank%d.csan.log' % rank_id)
     argv = [
         csan, '--tool=memcheck', '--target-processes=all',
@@ -114,8 +115,10 @@ if __name__ == '__main__':
 
     engine_args = EngineArgs.from_command_line()
 
+    from ksana_encoder.config import selected as native_encoder_selected
     embedded_encoder = (
-        engine_args.encoder_gpu is not None
+        not native_encoder_selected(engine_args.config_file)
+        and engine_args.encoder_gpu is not None
         and engine_args.encoder_url is None
     )
 
@@ -189,8 +192,8 @@ if __name__ == '__main__':
     else:
         # Fallback: read from config file
         import yaml
-        with open(engine_args.config_file, 'r') as f:
-            cfg = yaml.safe_load(f)
+        with open(engine_args.config_file, 'r') as payload_file:
+            cfg = yaml.safe_load(payload_file)
         TP_SIZE = int(cfg.get('setting', {}).get('global', {}).get('tensor_para_size', num_gpus or 1))
     num_gpus = min(num_gpus, TP_SIZE)
     # Final safety: if still 0, default to tensor_para_size from config.
@@ -248,8 +251,8 @@ if __name__ == '__main__':
         parent = os.path.dirname(os.path.abspath(map_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        with open(map_path, 'w', encoding='utf-8') as f:
-            json.dump({'executors': executors}, f, indent=2)
+        with open(map_path, 'w', encoding='utf-8') as payload_file:
+            json.dump({'executors': executors}, payload_file, indent=2)
         print(f"[engine] wrote executor_map {map_path}", flush=True)
 
     _write_executor_map(processes_list)

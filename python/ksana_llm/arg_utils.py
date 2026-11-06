@@ -5,10 +5,11 @@ import argparse
 import json
 import os
 from dataclasses import dataclass
-from typing import Optional, Dict, List
+from typing import Dict, List, Optional
+
 import yaml
 from transformers import AutoConfig
-from utilize.logger import update_log_config_from_yaml, get_logger
+from utilize.logger import get_logger, update_log_config_from_yaml
 
 from .model_perf_args import resolve_model_perf_args
 
@@ -115,14 +116,13 @@ class EngineArgs:
         )
 
         # Embedded encoder management configuration
-        encoder_config = (
-            yaml_config["model_spec"]
-            .get("plugin_model", {})
-            .get("encoder", {})
-        )
+        from ksana_encoder.config import encoder_values, validate_multimodal_cache_size
+        validate_multimodal_cache_size(multimodal_cache_size)
+        encoder_config = encoder_values(yaml_config)
         encoder_gpu = encoder_config.get("encoder_gpu", None)
         llm_gpu = encoder_config.get("llm_gpu", None)
         encoder_base_port = encoder_config.get("encoder_base_port", None)
+        encoder_url = encoder_config.get("encoder_url", None)
 
         endpoint = yaml_config["setting"].get("endpoint_type", "python").lower()
 
@@ -141,26 +141,26 @@ class EngineArgs:
             model_config = AutoConfig.from_pretrained(
                 model_dir, trust_remote_code=True
             ).to_dict()
-        except ValueError as e:
-            if "hy_v3" in str(e) or "glm5_next" in str(e):
+        except ValueError as error:
+            if "hy_v3" in str(error) or "glm5_next" in str(error):
                 # transformers has no config class for these types and the checkpoint ships no
                 # remote code. The C++ engine parses config.json itself; the Python front-end
                 # only needs the raw dict to pick the model type and set up the tokenizer.
-                with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
-                    model_config = json.load(f)
-            elif "deepseek_v41" in str(e):
+                with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as model_config_file:
+                    model_config = json.load(model_config_file)
+            elif "deepseek_v41" in str(error):
                 # DeepseekV3Config normalizes model_type to deepseek_v3 and drops the
                 # top-level vision fields. Keep the raw V4.1 config so plugin discovery
                 # uses deepseek_v41 and the multimodal capability remains visible.
-                with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
-                    model_config = json.load(f)
-            elif "deepseek_v32" in str(e) or "deepseek_v4" in str(e):
+                with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as model_config_file:
+                    model_config = json.load(model_config_file)
+            elif "deepseek_v32" in str(error) or "deepseek_v4" in str(error):
                 from .hf_transformers_model_config import DeepseekV3Config
                 model_config = DeepseekV3Config.from_pretrained(
                     model_dir, trust_remote_code=True
                 ).to_dict()
             else:
-                raise e
+                raise error
         # Parse the model config to determine the model type
         model_type = model_config["model_type"]
         if model_type == "qwen" and "visual" in model_config:
@@ -175,14 +175,14 @@ class EngineArgs:
             """根据模型配置确定模型类型和视觉模型类型"""
             vit_model_type = None
             if model_type == "internlm2" \
-                and "InternLMXComposer2ForCausalLM" in model_config["architectures"]:
+                    and "InternLMXComposer2ForCausalLM" in model_config["architectures"]:
                 model_type = "internlmxcomposer2"
             elif model_type == "internvl_chat":
                 if model_config['template'] == "internvl2_5":
-                    print(f'current model type is: InternVL2_5')
+                    print('current model type is: InternVL2_5')
                     vit_model_type = "InternVL2_5"
                 elif model_config['template'] == "internlm2-chat":
-                    print(f'current model type is: InternVL2')
+                    print('current model type is: InternVL2')
                     vit_model_type = "InternVL2"
                 else:
                     raise ValueError(f'current model type is not supported: {model_config["template"]}')
@@ -206,10 +206,10 @@ class EngineArgs:
             if not os.path.isfile(pooling_config_path):
                 return None
             try:
-                with open(pooling_config_path, "r") as f:
-                    pooling_config = json.load(f)
-            except (json.JSONDecodeError, OSError) as e:
-                logger.warning("Failed to parse pooling config %s: %s", pooling_config_path, e)
+                with open(pooling_config_path, "r") as config_file:
+                    pooling_config = json.load(config_file)
+            except (json.JSONDecodeError, OSError) as error:
+                logger.warning("Failed to parse pooling config %s: %s", pooling_config_path, error)
                 return None
 
             if pooling_config.get("pooling_mode_lasttoken", False):
@@ -240,6 +240,7 @@ class EngineArgs:
             encoder_gpu=encoder_gpu,
             llm_gpu=llm_gpu,
             encoder_base_port=encoder_base_port,
+            encoder_url=encoder_url,
             hidden_size=hidden_size,
             pooling_type=pooling_type,
             connector_backend=connector_backend,

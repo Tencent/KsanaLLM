@@ -81,13 +81,20 @@ if(NOT _KLLM_PD_V2_GLIBC_OK)
   endif()
 endif()
 
+option(WITH_ENCODER_TENT "Build the native Encoder TENT HOST output receiver" ${_kllm_pd_v2_default})
+if(WITH_ENCODER_TENT AND NOT _KLLM_PD_V2_GLIBC_OK)
+  message(FATAL_ERROR "WITH_ENCODER_TENT requires glibc >= 2.35; use OFF for SHM-only Encoder output")
+endif()
+
 # One provisioning file for both Mooncake consumers (pd_v2's tent backend and
 # global_cache_connector's real store backend): one source tree, one deps
 # prefix, one sub-build. USE_MOONCAKE_REAL_STORE widens that sub-build from the
 # transfer-engine subtree to the whole monorepo, since mooncake-store can only
 # be configured from the root and that build subsumes the tent-only one.
-if(ENABLE_PD_V2_MOONCAKE OR USE_MOONCAKE_REAL_STORE)
+if(ENABLE_PD_V2_MOONCAKE OR USE_MOONCAKE_REAL_STORE OR WITH_ENCODER_TENT)
   include(external/mooncake)
+else()
+  file(REMOVE "${CMAKE_BINARY_DIR}/mooncake_runtime_paths.txt" "${CMAKE_BINARY_DIR}/mooncake_bin_paths.txt")
 endif()
 
 include_directories(
@@ -159,6 +166,8 @@ target_link_libraries(ksana_llm_libs INTERFACE
   ${XPU_SHARED_LIBS}
 )
 
+add_subdirectory(encoder)
+target_link_libraries(ksana_llm_libs INTERFACE encoder_client)
 add_subdirectory(torch_op)
 
 # 开启真实 Mooncake Store 时，make torch_serving 一并编 connector，whl 与本地 make 都能拿到插件。

@@ -69,7 +69,8 @@ bool StreamingIterator::AddOutput(ksana_llm::KsanaPythonOutput& ksana_python_out
     total_token_nums += std::get<0>(output).size();
   }
 
-  if (!request_->has_stop_strings && total_token_nums == total_token_nums_) {
+  // 结束时返回最终快照，即使最后的 token 已经被前一次读取取走。
+  if (!all_finished && !request_->has_stop_strings && total_token_nums == total_token_nums_) {
     return false;
   }
 
@@ -86,6 +87,7 @@ bool StreamingIterator::AddOutput(ksana_llm::KsanaPythonOutput& ksana_python_out
 
   for (size_t i = 0; i < request_->output_group.size(); i++) {
     OutputTuple& output = request_->output_group[i];
+    ksana_python_output.finish_reasons.push_back(request_->finish_reasons[i]);
     const auto& output_tokens = std::get<0>(output);
     ksana_python_output.output_tokens.emplace_back(output_tokens.begin() + request_->input_tokens.size(),
                                                    output_tokens.end());
@@ -98,10 +100,6 @@ bool StreamingIterator::AddOutput(ksana_llm::KsanaPythonOutput& ksana_python_out
   }
 
   // Snapshot access-log timestamps so Python can compute waiting/ttft/tpot/total.
-  bool all_reqs_finished = !request_->finisheds.empty();
-  for (bool req_finished : request_->finisheds) {
-    all_reqs_finished = all_reqs_finished && req_finished;
-  }
   SnapshotTimestamps(ksana_python_output);
   return true;
 }

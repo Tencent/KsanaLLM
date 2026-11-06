@@ -6,6 +6,7 @@
 #include <memory>
 #include <vector>
 
+#include "batch_scheduler/request_finish_checker.h"
 #include "cache_manager/cache_manager_interface.h"
 #include "configure/environment.h"
 #include "runtime/forward_request.h"
@@ -752,4 +753,41 @@ TEST_F(InferRequestTest, SubsequentPrefillLaunchPreservesFaCached) {
   EXPECT_EQ(req->GetInflightTask().workload.sampling_token_num, 0u);
 }
 
+TEST_F(InferRequestTest, FinishReasonFollowsSchedulerLimitsAndEosPrecedence) {
+  auto req = CreateInferRequest({10, 11}, {1});
+  BatchSchedulerConfig config;
+  config.max_token_len = 4;
+  req->sampling_config.max_new_tokens = 2;
+  req->ResetPrefillingTokens();
+  // 未完成 prefill 时，输入恰好达到上限也不能结束。
+  config.max_token_len = 2;
+  EXPECT_FALSE(IsRequestFinished(req, config));
+  EXPECT_TRUE(req->finish_reason.empty());
+  config.max_token_len = 4;
+  SetupInflightPrefillTask(req, 2, 0);
+  req->generated_tokens = {4};
+  req->UpdateAfterInflightTaskFinished();
+  req->ResetInflightTask();
+  EXPECT_FALSE(IsRequestFinished(req, config));
+  SetupInflightDecodeTask(req);
+  req->generated_tokens = {1};
+  req->UpdateAfterInflightTaskFinished();
+  EXPECT_TRUE(IsRequestFinished(req, config));
+  EXPECT_EQ(req->finish_reason, "stop");
+}
+
+TEST_F(InferRequestTest, FinishReasonRecordsGeneratedAndTotalCaps) {
+  for (int cap : {0, -1, 2}) {
+    auto req = CreateInferRequest({10, 11});
+    req->sampling_config.max_new_tokens = cap;
+    req->ResetPrefillingTokens();
+    SetupInflightPrefillTask(req, 2, 0);
+    req->generated_tokens = {4, 5};
+    req->UpdateAfterInflightTaskFinished();
+    BatchSchedulerConfig config;
+    config.max_token_len = cap > 0 ? 20 : 4;
+    EXPECT_TRUE(IsRequestFinished(req, config));
+    EXPECT_EQ(req->finish_reason, "length");
+  }
+}
 }  // namespace ksana_llm

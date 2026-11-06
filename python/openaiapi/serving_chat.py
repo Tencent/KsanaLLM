@@ -10,46 +10,35 @@
 OpenAI Chat Completions API服务实现
 """
 
-import uuid
 import asyncio
-import time
 import json
 import re
-from http import HTTPStatus
-from typing import Dict, List, Optional, Union, Any, AsyncGenerator, Tuple, Final
+import time
+import uuid
 from functools import lru_cache
+from http import HTTPStatus
+from typing import Any, AsyncGenerator, Dict, Final, List, Optional, Tuple, Union
 
 import partial_json_parser
-from partial_json_parser.core.options import Allow
-from pydantic import TypeAdapter
 from fastapi import Request
 from fastapi.responses import JSONResponse
-
-from openaiapi.openai_adapter import (
-    OpenAIConfig, ErrorType, KsanaOpenAIServing,
-
-)
-from openaiapi.openai_protocol import (
-    ChatCompletionResponseChoice, UsageInfo,
-    ChatMessage, DeltaMessage, DeltaToolCall,
-    ChatCompletionNamedToolChoiceParam,
-    DeltaFunctionCall,
-    ToolCall, FunctionCall, FunctionDefinition,
-    ChatCompletionRequest,
-    ChatCompletionResponseStreamChoice,
-    ChatCompletionResponse, ChatCompletionStreamResponse,
-    ChoiceLogprobs, PromptTokenUsageInfo, TimesInfo
-)
+from openaiapi.openai_adapter import ErrorType, KsanaOpenAIServing, OpenAIConfig
+from openaiapi.openai_protocol import (ChatCompletionNamedToolChoiceParam, ChatCompletionRequest,
+                                       ChatCompletionResponse, ChatCompletionResponseChoice,
+                                       ChatCompletionResponseStreamChoice, ChatCompletionStreamResponse, ChatMessage,
+                                       ChoiceLogprobs, DeltaFunctionCall, DeltaMessage, DeltaToolCall, FunctionCall,
+                                       FunctionDefinition, PromptTokenUsageInfo, TimesInfo, ToolCall, UsageInfo)
+from openaiapi.reasoning import ReasoningParser, ReasoningParserManager
 from openaiapi.request_converter import RequestConverter
-from openaiapi.transformers_utils.chat_utils import ChatTemplateContentFormatOption
 from openaiapi.tool_parsers import ToolParser, ToolParserManager
 from openaiapi.tool_parsers.structural_tag import uses_model_tool_structural_tag
-from openaiapi.reasoning import ReasoningParser, ReasoningParserManager
+from openaiapi.transformers_utils.chat_utils import (AnyTokenizer, ChatTemplateContentFormatOption,
+                                                     get_history_tool_calls_cnt, make_tool_call_id)
 from openaiapi.utils import get_enable_thinking_from_request, is_multimodal_messages
-from openaiapi.transformers_utils.chat_utils import (
-    AnyTokenizer, make_tool_call_id, get_history_tool_calls_cnt)
-from utilize.utils import partial_json_loads
+from partial_json_parser.core.options import Allow
+from pydantic import TypeAdapter
 from utilize.logger import get_logger
+from utilize.utils import partial_json_loads
 
 logger = get_logger(__name__)
 
@@ -88,14 +77,14 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 self.reasoning_parser.think_end_token_ids = list(
                     self.reasoning_parser.get_engine_think_end_token_ids(self.tokenizer) or [])
                 logger.info(f"Reasoning parser '{self.config.reasoning_parser}' initialized successfully")
-            except (TypeError, ValueError) as e:
-                logger.error(f"Failed to initialize reasoning parser: {e}")
+            except (TypeError, ValueError) as error:
+                logger.error(f"Failed to initialize reasoning parser: {error}")
 
         if self.config.enable_auto_tool_choice:
             try:
-                if(self.config.tool_call_parser == 'kimi_k2'):
+                if (self.config.tool_call_parser == 'kimi_k2'):
                     self.tool_call_id_type = 'kimi_k2'
-                if(self.config.tool_call_parser == 'kimi_k3'):
+                if (self.config.tool_call_parser == 'kimi_k3'):
                     self.tool_call_id_type = 'kimi_k3'
                 self.tool_parser = ToolParserManager.get_tool_parser(self.config.tool_call_parser)
                 if hasattr(self.tool_parser, 'tool_calls_start_token'):
@@ -107,8 +96,8 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 if hasattr(self.tool_parser, 'tool_call_end_token'):
                     self.tool_parser.tool_call_end_token_id = vocab_dict.get(self.tool_parser.tool_call_end_token)
                 logger.info(f"Tool parser '{self.config.tool_call_parser}' initialized successfully")
-            except TypeError as e:
-                logger.error(f"Failed to initialize tool parser {self.config.tool_call_parser}: {e}")
+            except TypeError as error:
+                logger.error(f"Failed to initialize tool parser {self.config.tool_call_parser}: {error}")
 
         if self.config.tool_call_parser == 'deepseek_v32':
             # NOTE(winminkong): The current support is only for the deepseek-v3.2 OpenAI API
@@ -251,12 +240,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         # Send response for each token for each request.n (index)
         num_choices = 1 if request.n is None else request.n
         previous_num_tokens = [0] * num_choices
-        finish_reason_sent = [False] * num_choices
         num_prompt_tokens = 0
         prefix_cache_hit_tokens = 0  # Initialize once for the entire stream
 
-        previous_token_lengths = [0] * num_choices
-        unchanged_count = [0] * num_choices
+        last_output = None
 
         # Determine if we need to use Named tool parser
         if isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam):
@@ -337,11 +324,9 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     output_index = 0
                     ksana_python_output = output_data
 
-                is_finished = False
                 is_error = False
                 if hasattr(ksana_python_output, 'finish_status') and ksana_python_output.finish_status:
                     if hasattr(ksana_python_output.finish_status, 'OK') and not ksana_python_output.finish_status.OK():
-                        is_finished = True
                         is_error = True
 
                 # If finish_status indicates an error, yield error response and stop
@@ -357,26 +342,16 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     yield error_data
                     return
 
+                # 每次保存最新结果，迭代结束后读取最终快照里的各 choice 原因。
+                last_output = ksana_python_output
+
                 # Notice : The Ksana Output is Accumulated mode.
                 for i, choice_tokens in enumerate(ksana_python_output.output_tokens):
                     try:
-                        if finish_reason_sent[i]:
-                            continue
-
                         reasoning_parser = (
                             reasoning_parsers[i] if self.reasoning_parser else None
                         )
                         current_token_ids = list(choice_tokens)
-                        current_token_length = len(current_token_ids)
-
-                        # check token length unchanged
-                        if current_token_length == previous_token_lengths[i]:
-                            unchanged_count[i] += 1
-                            if unchanged_count[i] >= 2:
-                                is_finished = True
-                        else:
-                            unchanged_count[i] = 0
-                            previous_token_lengths[i] = current_token_length
 
                         full_text = self.tokenizer.decode(
                             current_token_ids,
@@ -396,7 +371,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                         current_text = full_text
 
                         # calc delta_token_ids
-                        output_tokenids = choice_tokens[prev_token_length: ]
+                        output_tokenids = choice_tokens[prev_token_length:]
 
                         tool_parser_instance = tool_parsers[i]
 
@@ -405,7 +380,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                             previous_texts[i] = full_text
 
                         if not delta_text and not choice_tokens and \
-                            not previous_num_tokens[i]:
+                                not previous_num_tokens[i]:
                             # Chunked prefill case, don't return empty chunks
                             continue
 
@@ -690,13 +665,13 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                         elif self.reasoning_parser:
                             delta_message = (reasoning_parser.
                                              extract_reasoning_content_streaming(
-                                                previous_text,
-                                                current_text,
-                                                delta_text,
-                                                previous_token_ids,
-                                                current_token_ids,
-                                                output_tokenids,
-                                            ))
+                                                 previous_text,
+                                                 current_text,
+                                                 delta_text,
+                                                 previous_token_ids,
+                                                 current_token_ids,
+                                                 output_tokenids,
+                                             ))
 
                             if delta_message and delta_message.content and hasattr(
                                     reasoning_parser, "strip_content_streaming"):
@@ -704,16 +679,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                 delta_message.content = content_delta.content if content_delta else None
 
                         else:
-                            delta_message = DeltaMessage(content = delta_text)
-
-                        # EOS: emit withheld start-marker prefix as content; incomplete tool sections stay unflushed.
-                        if is_finished and tool_parser_instance is not None:
-                            final_delta = tool_parser_instance.flush_streaming(current_text)
-                            if final_delta:
-                                if delta_message and delta_message.content:
-                                    delta_message.content += final_delta.content
-                                elif delta_message is None:
-                                    delta_message = final_delta
+                            delta_message = DeltaMessage(content=delta_text)
 
                         previous_num_tokens[i] += len(output_tokenids)
 
@@ -721,6 +687,8 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                             continue
 
                         logprobs = getattr(ksana_python_output, 'logprobs', None) if request_logprobs else None
+                        if logprobs is not None:
+                            logprobs = logprobs[i:i + 1]
 
                         # 当有 logprobs 时，直接使用 delta_message，这样可以保留 reasoning_content 和 content 的区分
                         # 当没有 logprobs 时，也使用 delta_message 以保持一致性
@@ -736,185 +704,123 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                             if chunk:
                                 yield chunk
 
-                        # if this choice is finished, send finish_reason
-                        if is_finished and not finish_reason_sent[i]:
-                            finish_reason = "stop"
-
-                            if tool_parsers and tool_parsers[i] is not None:
-                                if hasattr(tool_parser_instance, 'prev_tool_call_arr') \
-                                    and len(tool_parser_instance.prev_tool_call_arr) > 0:
-                                    finish_reason = "tool_calls"
-
-                            # send usage/times info on last choice
-                            usage_info = None
-                            times_info = None
-                            if include_usage and i == num_choices - 1:
-                                completion_tokens = current_token_length
-                                usage_info = {
-                                    "prompt_tokens": num_prompt_tokens,
-                                    "completion_tokens": completion_tokens,
-                                    "total_tokens": num_prompt_tokens + completion_tokens
-                                }
-                                if plugin_timing_metrics and (plugin_timing_metrics.preprocess_time_ms > 0
-                                        or plugin_timing_metrics.encoder_time_ms > 0):
-                                    times_info = {
-                                        "preprocess_time_ms": round(
-                                            plugin_timing_metrics.preprocess_time_ms, 2
-                                        ),
-                                        "waiting_time_ms": round(
-                                            plugin_timing_metrics.waiting_time_ms, 2
-                                        ),
-                                        "encoder_time_ms": round(
-                                            plugin_timing_metrics.encoder_time_ms, 2
-                                        ),
-                                        "encoder_send_time_ms": round(
-                                            plugin_timing_metrics.encoder_send_time_ms,
-                                            2,
-                                        ),
-                                        "encoder_queue_time_ms": round(
-                                            plugin_timing_metrics.encoder_queue_time_ms,
-                                            2,
-                                        ),
-                                        "encoder_encode_time_ms": round(
-                                            plugin_timing_metrics.encoder_encode_time_ms,
-                                            2,
-                                        ),
-                                        "encoder_recv_time_ms": round(
-                                            plugin_timing_metrics.encoder_recv_time_ms,
-                                            2,
-                                        ),
-                                    }
-
-                            # send finish_reason
-                            chunk = await self._generate_stream_chunk(
-                                request_id, model_name, tokenizer,
-                                finish_reason=finish_reason,
-                                usage=usage_info,
-                                times=times_info,
-                                choice_index=i
-                            )
-                            if chunk:
-                                yield chunk
-                            finish_reason_sent[i] = True
                         if all_previous_token_ids is not None:
                             previous_token_ids = current_token_ids
-                    except (AttributeError, TypeError) as e:
-                        logger.error(f"Decoding error: {e}")
+                    except (AttributeError, TypeError) as error:
+                        logger.error(f"Decoding error: {error}")
 
-            # if there are still finish_reason not sent,
+            # 迭代结束后统一处理各 choice 的剩余内容和结束标记。
             for i in range(num_choices):
-                if not finish_reason_sent[i]:
-                    tool_parser_instance = tool_parsers[i]
-                    # Iterator ended without is_finished (single snapshot).
-                    # last_step is still unconsumed.
-                    pending = ""
-                    if tool_choice_auto or uses_model_structural_tag or self.reasoning_parser:
-                        pending = last_step_delta_content[i]
-                        last_step_delta_content[i] = ""
-                        last_step_delta_content_id[i] = []
-                    if pending and tool_parser_instance is not None:
-                        prev_ids = (
-                            all_previous_token_ids[i]
-                            if all_previous_token_ids is not None else [])
-                        final_tools = tool_parser_instance.extract_tool_calls_streaming(
-                            previous_texts[i], previous_texts[i], pending,
-                            prev_ids, prev_ids, [], request)
-                        if final_tools:
-                            if final_tools.tool_calls:
-                                self.post_process_tool_calls(
-                                    final_tools.tool_calls, history_tool_call_cnt)
-                            yield await self._generate_stream_chunk(
-                                request_id, model_name, tokenizer,
-                                delta_message=final_tools, choice_index=i)
-                    elif pending:
+                tool_parser_instance = tool_parsers[i]
+                # 先发送解析器暂存的内容，再发送结束标记。
+                pending = ""
+                if tool_choice_auto or uses_model_structural_tag or self.reasoning_parser:
+                    pending = last_step_delta_content[i]
+                    last_step_delta_content[i] = ""
+                    last_step_delta_content_id[i] = []
+                if pending and tool_parser_instance is not None:
+                    prev_ids = (
+                        all_previous_token_ids[i]
+                        if all_previous_token_ids is not None else [])
+                    final_tools = tool_parser_instance.extract_tool_calls_streaming(
+                        previous_texts[i], previous_texts[i], pending,
+                        prev_ids, prev_ids, [], request)
+                    if final_tools:
+                        if final_tools.tool_calls:
+                            self.post_process_tool_calls(
+                                final_tools.tool_calls, history_tool_call_cnt)
                         yield await self._generate_stream_chunk(
                             request_id, model_name, tokenizer,
-                            delta_message=DeltaMessage(content=pending),
-                            choice_index=i)
-                    if self.reasoning_parser:
-                        final_reasoning = reasoning_parsers[i].flush_streaming()
-                        if final_reasoning:
-                            if tool_parser_instance is not None and final_reasoning.content:
-                                final_tools = tool_parser_instance.extract_tool_calls_streaming(
-                                    previous_texts[i], previous_texts[i], final_reasoning.content,
-                                    all_previous_token_ids[i], all_previous_token_ids[i], [], request)
-                                final_reasoning.content = final_tools.content if final_tools else None
-                                final_reasoning.tool_calls = final_tools.tool_calls if final_tools else []
-                                if final_reasoning.tool_calls:
-                                    self.post_process_tool_calls(final_reasoning.tool_calls, history_tool_call_cnt)
-                            yield await self._generate_stream_chunk(
-                                request_id, model_name, tokenizer, delta_message=final_reasoning, choice_index=i)
-                    # Same prefix flush if this choice never hit is_finished in the main loop.
-                    if tool_parser_instance is not None:
-                        final_delta = tool_parser_instance.flush_streaming(previous_texts[i])
-                        if final_delta:
-                            chunk = await self._generate_stream_chunk(
-                                request_id, model_name, tokenizer,
-                                delta_message=final_delta,
-                                choice_index=i,
-                            )
-                            if chunk:
-                                yield chunk
-
-                    finish_reason = "stop"
-                    # check if tool parser is used
-                    if tool_parsers and tool_parsers[i] is not None:
-                        if hasattr(tool_parser_instance, 'prev_tool_call_arr') \
-                            and len(tool_parser_instance.prev_tool_call_arr) > 0:
-                            finish_reason = "tool_calls"
-
-                    usage_info = None
-                    times_info = None
-                    if include_usage:
-                        completion_tokens = previous_token_lengths[i]
-                        usage_info = {
-                            "prompt_tokens": num_prompt_tokens,
-                            "completion_tokens": completion_tokens,
-                            "total_tokens": num_prompt_tokens + completion_tokens
-                        }
-                        if prefix_cache_hit_tokens > 0:
-                            usage_info["prompt_tokens_details"] = {
-                                "cached_tokens": prefix_cache_hit_tokens
-                            }
-                        if plugin_timing_metrics and (plugin_timing_metrics.preprocess_time_ms > 0
-                                or plugin_timing_metrics.encoder_time_ms > 0):
-                            times_info = {
-                                "preprocess_time_ms": round(plugin_timing_metrics.preprocess_time_ms, 2),
-                                "waiting_time_ms": round(plugin_timing_metrics.waiting_time_ms, 2),
-                                "encoder_time_ms": round(plugin_timing_metrics.encoder_time_ms, 2),
-                                "encoder_send_time_ms": round(plugin_timing_metrics.encoder_send_time_ms, 2),
-                                "encoder_queue_time_ms": round(plugin_timing_metrics.encoder_queue_time_ms, 2),
-                                "encoder_encode_time_ms": round(plugin_timing_metrics.encoder_encode_time_ms, 2),
-                                "encoder_recv_time_ms": round(plugin_timing_metrics.encoder_recv_time_ms, 2),
-                            }
-
-                    chunk = await self._generate_stream_chunk(
+                            delta_message=final_tools, choice_index=i)
+                elif pending:
+                    yield await self._generate_stream_chunk(
                         request_id, model_name, tokenizer,
-                        finish_reason=finish_reason,
-                        usage=usage_info,
-                        times=times_info,
-                        choice_index=i
-                    )
-                    if chunk:
-                        yield chunk
-                    finish_reason_sent[i] = True
+                        delta_message=DeltaMessage(content=pending),
+                        choice_index=i)
+                if self.reasoning_parser:
+                    final_reasoning = reasoning_parsers[i].flush_streaming()
+                    if final_reasoning:
+                        if tool_parser_instance is not None and final_reasoning.content:
+                            final_tools = tool_parser_instance.extract_tool_calls_streaming(
+                                previous_texts[i], previous_texts[i], final_reasoning.content,
+                                all_previous_token_ids[i], all_previous_token_ids[i], [], request)
+                            final_reasoning.content = final_tools.content if final_tools else None
+                            final_reasoning.tool_calls = final_tools.tool_calls if final_tools else []
+                            if final_reasoning.tool_calls:
+                                self.post_process_tool_calls(final_reasoning.tool_calls, history_tool_call_cnt)
+                        yield await self._generate_stream_chunk(
+                            request_id, model_name, tokenizer, delta_message=final_reasoning, choice_index=i)
+                # 发送工具解析器暂存的前缀，保持它与结束标记的顺序。
+                if tool_parser_instance is not None:
+                    final_delta = tool_parser_instance.flush_streaming(previous_texts[i])
+                    if final_delta:
+                        chunk = await self._generate_stream_chunk(
+                            request_id, model_name, tokenizer,
+                            delta_message=final_delta,
+                            choice_index=i,
+                        )
+                        if chunk:
+                            yield chunk
+
+                finish_reason = RequestConverter._determine_finish_reason(
+                    last_output, choice_index=i)
+                # check if tool parser is used
+                if tool_parsers and tool_parsers[i] is not None:
+                    if hasattr(tool_parser_instance, 'prev_tool_call_arr') \
+                            and len(tool_parser_instance.prev_tool_call_arr) > 0:
+                        finish_reason = "tool_calls"
+
+                usage_info = None
+                times_info = None
+                if include_usage and i == num_choices - 1:
+                    completion_tokens = sum(len(tokens) for tokens in last_output.output_tokens) if last_output else 0
+                    usage_info = {
+                        "prompt_tokens": num_prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": num_prompt_tokens + completion_tokens
+                    }
+                    if prefix_cache_hit_tokens > 0:
+                        usage_info["prompt_tokens_details"] = {
+                            "cached_tokens": prefix_cache_hit_tokens
+                        }
+                    if plugin_timing_metrics and (plugin_timing_metrics.preprocess_time_ms > 0
+                                                  or plugin_timing_metrics.encoder_time_ms > 0):
+                        times_info = {
+                            "preprocess_time_ms": round(plugin_timing_metrics.preprocess_time_ms, 2),
+                            "waiting_time_ms": round(plugin_timing_metrics.waiting_time_ms, 2),
+                            "encoder_time_ms": round(plugin_timing_metrics.encoder_time_ms, 2),
+                            "encoder_send_time_ms": round(plugin_timing_metrics.encoder_send_time_ms, 2),
+                            "encoder_queue_time_ms": round(plugin_timing_metrics.encoder_queue_time_ms, 2),
+                            "encoder_encode_time_ms": round(plugin_timing_metrics.encoder_encode_time_ms, 2),
+                            "encoder_recv_time_ms": round(plugin_timing_metrics.encoder_recv_time_ms, 2),
+                        }
+
+                chunk = await self._generate_stream_chunk(
+                    request_id, model_name, tokenizer,
+                    finish_reason=finish_reason,
+                    usage=usage_info,
+                    times=times_info,
+                    choice_index=i
+                )
+                if chunk:
+                    yield chunk
 
             completed = True
         except asyncio.CancelledError:
             logger.info("Streaming cancelled by client")
             raise
-        except (RuntimeError, OSError, MemoryError) as e:
-            logger.exception(e)
+        except (RuntimeError, OSError, MemoryError) as error:
+            logger.exception(error)
             converter = RequestConverter(self.config)
             error_data = converter.format_streaming_error("Streaming failed", "internal_server_error", 500)
             yield error_data
-        except (TypeError, AttributeError) as e:
-            logger.exception(e)
+        except (TypeError, AttributeError) as error:
+            logger.exception(error)
             converter = RequestConverter(self.config)
             error_data = converter.format_streaming_error("Data processing failed", "internal_server_error", 500)
             yield error_data
-        except Exception as e:   # pylint: disable=broad-except
-            logger.exception(e)
+        except Exception as error:   # pylint: disable=broad-except
+            logger.exception(error)
             converter = RequestConverter(self.config)
             error_data = converter.format_streaming_error("Streaming failed", "internal_server_error", 500)
             yield error_data
@@ -969,10 +875,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 add_special_tokens=getattr(request, 'add_special_tokens', True),
             )
 
-        except (TypeError, RuntimeError, ValueError) as e:
+        except (TypeError, RuntimeError, ValueError) as error:
             logger.exception("Error in preprocessing prompt inputs")
             return self.create_error_response(
-                f"Preprocessing failed: {str(e)}",
+                f"Preprocessing failed: {str(error)}",
                 ErrorType.VALIDATION_ERROR,
                 HTTPStatus.BAD_REQUEST
             )
@@ -1012,7 +918,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     ksana_request["sampling_config"]["enable_thinking"] = enable_thinking
                     logger.debug("ksana_request enable_thinking: %s",
                                  ksana_request["sampling_config"]["enable_thinking"])
-                #multi_modal_data & mm_processor_kwargs
+                # multi_modal_data & mm_processor_kwargs
                 if "multi_modal_data" in engine_prompt:
                     ksana_request["multi_modal_data"] = engine_prompt["multi_modal_data"]
 
@@ -1052,10 +958,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     HTTPStatus.INTERNAL_SERVER_ERROR
                 )
 
-        except ValueError as e:
+        except ValueError as error:
             logger.exception("Error in request processing")
             return self.create_error_response(
-                f"Request processing failed: {str(e)}",
+                f"Request processing failed: {str(error)}",
                 ErrorType.VALIDATION_ERROR,
                 HTTPStatus.BAD_REQUEST
             )
@@ -1072,6 +978,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     for idx, (status, output, _) in enumerate(all_outputs)
                     if status.OK()
                 ]
+
                 async def merged_outputs():
                     # 记录失败的输出以减少日志调用
                     failed_indices = [
@@ -1161,11 +1068,17 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         request_logprobs = getattr(request, 'logprobs', False) if request else False
         top_logprobs = getattr(request, 'top_logprobs', 0) if request_logprobs else 0
         try:
-            for i, (status, output, _) in enumerate(all_outputs):
+            for output_index, (status, output, _) in enumerate(all_outputs):
                 if status.OK() and hasattr(output, 'prefix_cache_hit_tokens'):
-                    cached_tokens_list[i] = output.prefix_cache_hit_tokens
-                    cached_tokens_list[i] += getattr(output, 'global_cache_ext_tokens', 0)
+                    cached_tokens_list[output_index] = output.prefix_cache_hit_tokens
+                    cached_tokens_list[output_index] += getattr(output, 'global_cache_ext_tokens', 0)
 
+            # One engine output may contain several choices. Keep each candidate's
+            # text and termination snapshot separate, just as the streaming path does.
+            candidates = ((status, output, choice_index)
+                          for status, output, _ in all_outputs
+                          for choice_index in range(max(1, len(getattr(output, 'output_tokens', [])))))
+            for i, (status, output, choice_index) in enumerate(candidates):
                 full_output_text = ""
                 output_tokens = []
                 output_logprobs = None
@@ -1191,8 +1104,8 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     continue
 
                 # Dealing Ksana Python output, decode output tokens
-                for request_output in output.output_tokens:
-                    output_tokens.extend(request_output)
+                if output.output_tokens:
+                    output_tokens = list(output.output_tokens[choice_index])
                 logger.debug(f"output_tokens: {output_tokens}")
                 full_output_text = self.tokenizer.decode(
                     output_tokens,
@@ -1200,22 +1113,24 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     spaces_between_special_tokens=request.spaces_between_special_tokens,
                 ).rstrip('\ufffd')
                 logger.debug(f"full_output_text: {full_output_text}")
-                finish_reason = "stop"
+                finish_reason = RequestConverter._determine_finish_reason(
+                    output, choice_index=choice_index)
 
                 # 处理 logprobs（如果请求了）
                 if output.logprobs:
                     try:
                         converter = RequestConverter(self.config, tokenizer)
                         loop = asyncio.get_running_loop()
+
                         def _convert_logprobs() -> Optional[ChoiceLogprobs]:
                             return converter._convert_ksana_logprobs_to_openai(
-                                output.logprobs,
+                                output.logprobs[choice_index:choice_index + 1],
                                 token_ids=output_tokens,
                                 num_output_top_logprobs=top_logprobs,
                             )
                         output_logprobs = await loop.run_in_executor(None, _convert_logprobs)
-                    except (IndexError, KeyError, TypeError, ValueError) as e:
-                        logger.warning(f"Failed to process logprobs: {e}")
+                    except (IndexError, KeyError, TypeError, ValueError) as error:
+                        logger.warning(f"Failed to process logprobs: {error}")
                         output_logprobs = None
                     except asyncio.CancelledError:
                         logger.warning("Logprobs conversion was cancelled for req_id=%s index=%d", request_id, i)
@@ -1250,11 +1165,11 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     reasoning_content = None
                     content = full_output_text
 
-                #Dealing with tool calls
+                # Dealing with tool calls
                 if (not self.config.enable_auto_tool_choice or not self.tool_parser) and \
-                    (not isinstance (request.tool_choice,
-                                     ChatCompletionNamedToolChoiceParam)
-                                    and request.tool_choice != "required"):
+                    (not isinstance(request.tool_choice,
+                                    ChatCompletionNamedToolChoiceParam)
+                     and request.tool_choice != "required"):
                     message = ChatMessage(
                         role=role,
                         reasoning_content=reasoning_content,
@@ -1295,8 +1210,8 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                         for tool_call in tool_calls:
                             tool_call_ids.append(
                                 make_tool_call_id(id_type=self.tool_call_id_type,
-                                                func_name=tool_call.name,
-                                                idx=history_tool_call_cnt))
+                                                  func_name=tool_call.name,
+                                                  idx=history_tool_call_cnt))
                             history_tool_call_cnt += 1
                         message = ChatMessage(
                             role=role,
@@ -1304,10 +1219,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                             content="",
                             tool_calls=[
                                 ToolCall(id=tool_call_ids[i],
-                                    function=FunctionCall(
+                                         function=FunctionCall(
                                     name=tool_call.name,
                                     arguments=json.dumps(tool_call.parameters,
-                                                            ensure_ascii=False)))
+                                                         ensure_ascii=False)))
                                 for i, tool_call in enumerate(tool_calls)
                             ])
                         finish_reason = "tool_calls"
@@ -1397,11 +1312,11 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     last_msg_content = conversation[-1]["content"] or ""
                 if isinstance(last_msg_content, list):
                     last_msg_content = "\n".join(msg['text']
-                                                for msg in last_msg_content)
+                                                 for msg in last_msg_content)
 
                 for choice in choices:
                     full_message = last_msg_content + (choice.message.content
-                                                    or "")
+                                                       or "")
                     choice.message.content = full_message
 
             if prompt_tokens_per_request:
@@ -1449,18 +1364,18 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             response_dict = response.model_dump(exclude_none=True)
             return ChatCompletionResponse(**response_dict)
 
-        except (ValueError, TypeError, AttributeError) as e:
-            logger.error(f"Error in full response generation: {e}")
+        except (ValueError, TypeError, AttributeError) as error:
+            logger.error(f"Error in full response generation: {error}")
             return self.create_error_response(
-                f"Response generation failed: {str(e)}",
+                f"Response generation failed: {str(error)}",
                 ErrorType.INTERNAL_SERVER_ERROR,
                 HTTPStatus.INTERNAL_SERVER_ERROR
             )
 
     def post_process_tool_calls(self,
-        tool_calls: Union[List[ToolCall], List[DeltaToolCall]],
-        history_tool_call_cnt: int = 0
-    ):
+                                tool_calls: Union[List[ToolCall], List[DeltaToolCall]],
+                                history_tool_call_cnt: int = 0
+                                ):
         """
         Post-process tool calls to ensure proper formatting.
 
@@ -1521,10 +1436,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
     def _bracket_level(text: str) -> int:
         """计算文本中的括号层级"""
         level = 0
-        for c in text:
-            if c == '{':
+        for character in text:
+            if character == '{':
                 level += 1
-            elif c == '}':
+            elif character == '}':
                 level -= 1
         return level
 
@@ -1539,19 +1454,19 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         # tool will finish in this current iteration
         bracket_level = KsanaOpenAIServingChat._bracket_level(previous_text)
         updated_delta, passed_zero = "", False
-        for c in delta_text:
-            if c == '{':
+        for character in delta_text:
+            if character == '{':
                 bracket_level += 1
                 passed_zero = bracket_level == 0
-            elif c == '}':
+            elif character == '}':
                 bracket_level -= 1
                 passed_zero = bracket_level == 0
 
             if bracket_level != 0:
-                updated_delta += c
+                updated_delta += character
             else:
                 # if a comma is reached at level 0 we can stop
-                if c == ',':
+                if character == ',':
                     break
         return updated_delta, passed_zero
 

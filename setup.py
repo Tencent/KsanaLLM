@@ -4,14 +4,15 @@
 
 import os
 import pathlib
+import re
 import shlex
 import shutil
-import re
 import subprocess
 import sys
+import sysconfig
 from distutils.file_util import copy_file
 
-from setuptools import setup, Extension
+from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext as build_ext_orig
 
 # ---------- wheel 打包压缩级别（只影响打包，不影响编译）----------
@@ -76,7 +77,7 @@ DEFAULT_SM_ARCHS = "80,86,89,90a"
 # consumed here and stripped from sys.argv so setuptools does not treat it as an
 # unknown option. Returns the SM value, falling back to DEFAULT_SM_ARCHS.
 def pop_sm_arch():
-    sm = None
+    architectures = None
     remaining = []
     args = list(sys.argv)
     i = 0
@@ -84,20 +85,20 @@ def pop_sm_arch():
         arg = args[i]
         if arg == "--with-sm":
             if i + 1 < len(args):
-                sm = args[i + 1]
+                architectures = args[i + 1]
                 i += 2
                 continue
             i += 1
             continue
         if arg.startswith("--with-sm="):
-            sm = arg[len("--with-sm="):]
+            architectures = arg[len("--with-sm="):]
             i += 1
             continue
         remaining.append(arg)
         i += 1
     sys.argv[:] = remaining
-    sm = sm.strip() if sm else ""
-    return sm or DEFAULT_SM_ARCHS
+    architectures = architectures.strip() if architectures else ""
+    return architectures or DEFAULT_SM_ARCHS
 
 
 APPEND_COMMIT_ID = pop_version_flags()
@@ -181,11 +182,30 @@ def _read_mooncake_bin_paths(build_temp):
     return []
 
 
+def _read_mooncake_runtime_paths(build_temp, require_tent=False):
+    """Read only artifacts selected and staged by this CMake configuration."""
+    manifest = pathlib.Path(build_temp) / "mooncake_runtime_paths.txt"
+    if not manifest.is_file():
+        if require_tent:
+            raise FileNotFoundError(f"Encoder TENT artifact manifest is missing: {manifest}")
+        return []
+    paths = [pathlib.Path(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line]
+    for path in paths:
+        if not path.is_file():
+            raise FileNotFoundError(f"Configured Mooncake artifact is missing: {path}")
+    if require_tent:
+        binding = "tent" + sysconfig.get_config_var("EXT_SUFFIX")
+        if not any(path.name == binding for path in paths):
+            raise FileNotFoundError(f"Encoder TENT manifest has no binding for this Python: {binding}")
+    return paths
+
+
 class CMakeExtension(Extension):
     """
     An extension module that will be built using CMake.
     We override the default behavior since we don't have sources here.
     """
+
     def __init__(self, name):
         super().__init__(name, sources=[])
 
@@ -209,6 +229,7 @@ class BuildExt(build_ext_orig):
     """
     A custom build extension for building CMake-based projects.
     """
+
     def run(self):
         """
         Run method that builds the CMake extension before proceeding with the standard build.
@@ -302,6 +323,8 @@ class BuildExt(build_ext_orig):
         if "-DENABLE_PD_V2_MOONCAKE=OFF" in cmake_args:
             cmake_options["ENABLE_PD_V2_MOONCAKE"] = "OFF"
 
+        cmake_options["Python3_EXECUTABLE"] = sys.executable
+
         # Convert the cmake_options dictionary into command-line arguments
         cmake_args.extend([f"-D{key}={value}" for key, value in cmake_options.items()])
 
@@ -330,7 +353,10 @@ class BuildExt(build_ext_orig):
         # Change to the build temporary directory and run CMake configuration
         os.chdir(build_temp)
         self.spawn(["cmake", str(cwd)] + cmake_args)
+        with_encoder_tent = False
         if not self.dry_run:
+            # 按 CMake 的最终开关校验打包内容，包含默认值和显式覆盖。
+            with_encoder_tent = "WITH_ENCODER_TENT:BOOL=ON" in pathlib.Path("CMakeCache.txt").read_text().splitlines()
             # Build the project
             self.spawn(["cmake", "--build", "."] + build_args)
 
@@ -338,12 +364,14 @@ class BuildExt(build_ext_orig):
         os.chdir(cwd)
 
         # After building, copy the necessary files to the package directory
-        self.copy_built_libraries(extdir, build_temp, cwd, implemented_endpoints, endpoint_status)
+        self.copy_built_libraries(extdir, build_temp, cwd, implemented_endpoints, endpoint_status,
+                                  with_encoder_tent=with_encoder_tent)
         self.copy_python_files_and_dirs(
             extdir, build_temp, cwd, implemented_endpoints, endpoint_status,
             with_cuda=cmake_options.get("WITH_CUDA") == "ON")
 
-    def copy_built_libraries(self, extdir, build_temp, cwd, implemented_endpoints, endpoint_status):
+    def copy_built_libraries(self, extdir, build_temp, cwd, implemented_endpoints, endpoint_status,
+                             with_encoder_tent=False):
         """
         Copy the built libraries to the appropriate locations in the package.
         """
@@ -351,8 +379,9 @@ class BuildExt(build_ext_orig):
         deps_lib = cwd / "python" / "lib"
         build_temp_lib = build_temp / "lib"
 
-        # Ensure the dependencies library directory exists
-        deps_lib.mkdir(parents=True, exist_ok=True)
+        # Wheel builds must not replace source-tree development libraries.
+        if self.inplace:
+            deps_lib.mkdir(parents=True, exist_ok=True)
 
         # Create package directories
         package_lib_dir = extdir.parent / "ksana_llm" / "lib"
@@ -382,7 +411,7 @@ class BuildExt(build_ext_orig):
         if tbb_so.exists():
             target_libs.append("libtbb.so.12")
 
-        # Copy libraries to both the local development directory and the package directory
+        # Always populate the package; update development libraries only in-place.
         for target_lib in target_libs:
             if target_lib == "libtbb.so.12":
                 src_lib = tbb_so
@@ -391,9 +420,9 @@ class BuildExt(build_ext_orig):
             if not src_lib.exists():
                 continue
 
-            # Copy to the dependencies library directory for local development
-            dst_lib_deps = deps_lib / target_lib
-            copy_file(str(src_lib), str(dst_lib_deps))
+            if self.inplace:
+                dst_lib_deps = deps_lib / target_lib
+                copy_file(str(src_lib), str(dst_lib_deps))
             # Copy to package directory: pybind11 module to root, others to lib
             if target_lib == "libtorch_serving.so":
                 dst_lib_package = package_root_dir / target_lib  # libtorch_serving.so in site-packages/ksana_llm
@@ -401,23 +430,12 @@ class BuildExt(build_ext_orig):
                 dst_lib_package = package_lib_dir / target_lib   # other libs in /ksana_llm/lib/
             copy_file(str(src_lib), str(dst_lib_package))
 
-        # libasio / libtent_metrics、master/client 都从本次 cmake 树打进包。
+        for src in _read_mooncake_runtime_paths(build_temp, require_tent=with_encoder_tent):
+            copy_file(str(src), str(package_lib_dir / src.name))
+            if self.inplace:
+                copy_file(str(src), str(deps_lib / src.name))
         bin_paths = _read_mooncake_bin_paths(build_temp)
-        store_root = None
-        for src in bin_paths:
-            if src.is_file():
-                store_root = src.parent.parent.parent
-                break
-        if store_root is not None:
-            for rel_so in (
-                os.path.join("mooncake-common", "libasio.so"),
-                os.path.join("mooncake-transfer-engine", "tent", "src", "metrics", "libtent_metrics.so"),
-                os.path.join("mooncake-common", "etcd", "libetcd_wrapper.so"),
-            ):
-                mc_so = store_root / rel_so
-                if mc_so.is_file():
-                    copy_file(str(mc_so), str(package_lib_dir / mc_so.name))
-                    copy_file(str(mc_so), str(deps_lib / mc_so.name))
+        if bin_paths:
             pkg_bin = package_root_dir / "bin"
             pkg_bin.mkdir(parents=True, exist_ok=True)
             for src in bin_paths:
@@ -466,7 +484,14 @@ class BuildExt(build_ext_orig):
         for need_dir in need_dirs:
             src_dir = cwd / "python" / need_dir
             dst_dir = extdir.parent / "ksana_llm" / need_dir
-            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+
+        if with_cuda:
+            package_root = extdir.parent / "ksana_llm"
+            notices = package_root / "licenses"
+            notices.mkdir(parents=True, exist_ok=True)
+            copy_file(str(cwd / "LICENSE"), str(notices / "LICENSE"))
 
         # KsanaLLM links the XGrammar C++ runtime directly.  Only its pure
         # Python model structural-tag builders are needed by the OpenAI request
@@ -494,7 +519,7 @@ class BuildExt(build_ext_orig):
                     dst_dir = extdir.parent / "ksana_llm" / "triton_backend"
                     shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
 
-                    src_conf = cwd / "examples" /  "ksana_llm.yaml"
+                    src_conf = cwd / "examples" / "ksana_llm.yaml"
                     dst_conf = extdir.parent / "ksana_llm/triton_backend/config/ksana_llm/1/ksana_llm.yaml"
                     shutil.copyfile(src_conf, dst_conf)
                 else:
@@ -580,6 +605,7 @@ setup(
             'libtorch_serving.so',
             'lib*.so*',
             'lib/*.so*',
+            'licenses/*',
             'bin/mooncake_master',
             'bin/mooncake_client',
             'ksana_llm.yaml',

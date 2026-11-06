@@ -11,8 +11,8 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
 
 import libtorch_serving
 from transformers import GenerationConfig, PreTrainedTokenizerFast
-
 from utilize.logger import init_logger
+
 from .arg_utils import EngineArgs
 from .exceptions import KsanaEngineError
 from .ksana_plugin import KsanaPlugin, PluginConfig, PluginTimingMetrics
@@ -96,7 +96,7 @@ ADMIT_RETRY_INTERVAL = float(os.environ.get("KSANA_ADMIT_RETRY_INTERVAL", "0.02"
 _ADMIT_RETRY_WARNED = False
 
 
-async def _submit_with_backpressure(loop, executor, fn, *fn_args):
+async def _submit_with_backpressure(loop, executor, function, *fn_args):
     """Hand a request to the C++ engine, waiting out a full admission buffer.
 
     Returns whatever fn returns -- a (status, payload) tuple -- so the caller's
@@ -106,7 +106,7 @@ async def _submit_with_backpressure(loop, executor, fn, *fn_args):
     deadline = time.time() + ADMIT_RETRY_TIMEOUT
     attempts = 0
     while True:
-        result = await loop.run_in_executor(executor, fn, *fn_args)
+        result = await loop.run_in_executor(executor, function, *fn_args)
         status = result[0]
         if status.OK() or status.GetCode() != libtorch_serving.RetCode.RET_EXCEED_CAPACITY:
             if attempts:
@@ -332,6 +332,14 @@ class KsanaLLMEngine:
         """
         self._serving.init_serving(think_end_token_ids or [])
 
+    async def close_engine(self) -> None:
+        try:
+            await asyncio.to_thread(self._ksana_plugin.close)
+        finally:
+            status = await asyncio.to_thread(self._serving.close)
+            if not status.OK():
+                raise KsanaEngineError(status.GetMessage(), status.GetCode().value)
+
     @classmethod
     def from_engine_args(cls, args: EngineArgs) -> "KsanaLLMEngine":
         """Create an instance from EngineArgs."""
@@ -457,11 +465,12 @@ class KsanaLLMEngine:
         request_dict: Dict[str, Any] = None,
         generation_config: GenerationConfig = None,
         clear_prefix_cache: bool = False,
-    ) -> libtorch_serving.KsanaPythonInput:
-        """Build the KsanaPythonInput object.
+    ):
+        """构造输入、计时对象和预处理参数，不执行编码。
 
-        ``clear_prefix_cache`` is an internal-only argument: only the /clear_cache route
-        passes True. It is never read from ``request_dict``, so a client body cannot set it.
+        返回固定的三元组，由 generate 调用统一预处理入口后提交推理。
+        ``clear_prefix_cache`` is supplied only by the internal /clear_cache
+        route, never read from the request body.
         """
 
         prompt_text: Optional[str] = request_dict.pop("prompt", None)
@@ -652,13 +661,7 @@ class KsanaLLMEngine:
         if "chat_template_options" in request_dict:
             plugin_kwargs["chat_template_options"] = request_dict["chat_template_options"]
 
-        # First exec preprocessing of ksana plugin before inference
-        self._ksana_plugin.preprocess(ksana_python_input, **plugin_kwargs)
-        logger.debug(
-            "_ksana_plugin.preprocess ksana_python_input.input_tokens: "
-            f"{ksana_python_input.input_tokens}"
-        )
-        return ksana_python_input, plugin_timing_metrics
+        return ksana_python_input, plugin_timing_metrics, plugin_kwargs
 
     def _call_serving_generate(self, ksana_python_input, req_ctx):
         return self._serving.generate(ksana_python_input, req_ctx)
@@ -675,8 +678,8 @@ class KsanaLLMEngine:
             return {}
         try:
             return dict(getter())
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning("get_last_clear_cache_stats failed: %s", e)
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning("get_last_clear_cache_stats failed: %s", error)
             return {}
 
     def _call_serving_generate_streaming(self, ksana_python_input, req_ctx):
@@ -854,31 +857,25 @@ class KsanaLLMEngine:
 
         if req_ctx is None:
             req_ctx = {}
-
-        # 格式化 header 信息用于 access log
-        headers_info = self._format_access_log_headers(req_ctx)
-
         # Build a  transformers generation_config from the request_dict
         # used to validate the values
         generation_config = self._build_generator_config(
             request_dict.get("sampling_config", {}))
 
         logger.debug(f"generation_config: max_new_tokens={generation_config.max_new_tokens}, "
-                    f"temperature={generation_config.temperature}, "
-                    f"top_p={generation_config.top_p}, top_k={generation_config.top_k}")
+                     f"temperature={generation_config.temperature}, "
+                     f"top_p={generation_config.top_p}, top_k={generation_config.top_k}")
 
-        # Build the ksana_python_input object in executor to avoid blocking event loop
-        # This is especially important for KsanaPluginEPD which makes synchronous ZMQ calls
         loop = asyncio.get_running_loop()
-        ksana_python_input, plugin_timing_metrics = await loop.run_in_executor(
-            plugin_executor,
-            functools.partial(
-                self._build_python_input,
-                request_dict,
-                generation_config,
+        ksana_python_input, plugin_timing_metrics, plugin_kwargs = await loop.run_in_executor(
+            plugin_executor, functools.partial(
+                self._build_python_input, request_dict, generation_config,
                 clear_prefix_cache=clear_prefix_cache,
             ),
         )
+        ksana_python_input = await self._ksana_plugin.preprocess_async(
+            ksana_python_input, executor=plugin_executor, req_ctx=req_ctx, **plugin_kwargs)
+        headers_info = self._format_access_log_headers(req_ctx)
 
         # 获取输入 token 数量（用于 access log）
         input_tokens = len(ksana_python_input.input_tokens) if ksana_python_input.input_tokens else 0

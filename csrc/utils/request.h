@@ -235,6 +235,10 @@ class Request {
   // TODO(zakwang): Replace output_tokens
   std::vector<OutputTuple> output_group;
 
+  // 每个 choice 的终止原因；空表示仍在生成，stop 表示自然结束，length 表示达到长度上限。
+  // 写入和流式快照读取均由 output_mutex 保护；写入后再通知输出线程。
+  std::vector<std::string> finish_reasons;
+
   // The intermediate result of beam_search
   std::vector<OutputTuple> beam_search_group;
 
@@ -364,6 +368,9 @@ struct KsanaPythonOutput {
 
   // The input tokens of this request.
   std::vector<int> input_tokens;
+
+  // 与 output_tokens 按 choice 对齐；空字符串表示该 choice 仍在生成。
+  std::vector<std::string> finish_reasons;
 
   // The output tokens of this request.
   std::vector<std::vector<int>> output_tokens;

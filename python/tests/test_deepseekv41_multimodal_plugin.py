@@ -76,11 +76,25 @@ def test_resize_respects_token_budget(width, height):
 def test_vision_encoder_shapes():
     config = vision_config()
     model = modeling.DeepSeekV41VisionEncoder(config, text_hidden_size=32)
-    # Model weights are bf16 (matching the checkpoint); production code casts
-    # patches to the plugin precision in _local_encode, so the test must too.
-    patches = torch.randn(6, 3, 14, 14).to(torch.bfloat16)
+    patches = torch.randn(6, 3, 14, 14, dtype=torch.bfloat16)
     output = model(patches, 2, 3)
     assert output.shape == (1, 32)
+
+
+def test_attention_batch_dimension_preserves_the_original_math(monkeypatch):
+    torch.manual_seed(7)
+    attention = modeling.Attention(16, 4)
+    hidden = torch.randn(12, 16, dtype=torch.bfloat16)
+    cos, sin = modeling._vision_cos_sin(3, 4, 2, 10000)
+    actual = attention(hidden, cos, sin)
+    sdpa = modeling.F.scaled_dot_product_attention
+
+    def original_three_dimensional(query, k, value):
+        assert query.ndim == k.ndim == value.ndim == 4
+        return sdpa(query.squeeze(0), k.squeeze(0), value.squeeze(0)).unsqueeze(0)
+    monkeypatch.setattr(modeling.F, "scaled_dot_product_attention", original_three_dimensional)
+    expected = attention(hidden, cos, sin)
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.002)
 
 
 def test_vision_encoder_rejects_wrong_grid():
@@ -126,15 +140,15 @@ def test_aligner_matches_unfold_reference(monkeypatch, n_h, n_w):
     torch.manual_seed(0)
     model = modeling.Aligner(config.hidden_size, text_dim, config.downsample_ratio).float()
 
-    x = torch.randn(n_h * n_w, config.hidden_size)
+    hidden = torch.randn(n_h * n_w, config.hidden_size)
     ratio = model.downsample_ratio
-    reference = x.view(n_h, n_w, -1).permute(2, 0, 1)
+    reference = hidden.view(n_h, n_w, -1).permute(2, 0, 1)
     reference = F.pad(reference, (0, -n_w % ratio, 0, -n_h % ratio))
     reference = F.unfold(reference.unsqueeze(0), ratio, stride=ratio)
     reference = reference.squeeze(0).transpose(0, 1)
 
     with torch.no_grad():
-        actual = model(x, n_h, n_w)
+        actual = model(hidden, n_h, n_w)
         expected = model.w2(F.gelu(model.w1(reference)))
 
     assert actual.shape == expected.shape
@@ -143,11 +157,13 @@ def test_aligner_matches_unfold_reference(monkeypatch, n_h, n_w):
 
 def test_unfold_switch_kunlun_detection(monkeypatch):
     monkeypatch.setenv("XPU_VISIBLE_DEVICES", "0")
+    modeling._is_kunlun.cache_clear()
     modeling._unfold_enabled.cache_clear()
     try:
         assert modeling._unfold_enabled() is False
     finally:
         modeling._unfold_enabled.cache_clear()
+        modeling._is_kunlun.cache_clear()
 
 
 def test_openai_protocol_accepts_numeric_reasoning_effort():
@@ -232,14 +248,14 @@ def test_prefix_cache_rewrites_each_image_span(monkeypatch):
         enable_mm_prefix_cache=True,
     )
 
-    pad_a = mm_prefix.pad_value(mm_prefix.content_hash_from_bytes(image_a))
-    pad_b = mm_prefix.pad_value(mm_prefix.content_hash_from_bytes(image_b))
+    pad_a = mm_prefix.pad_values(mm_prefix.content_hash_from_bytes(image_a), span)
+    pad_b = mm_prefix.pad_values(mm_prefix.content_hash_from_bytes(image_b), span)
     tokens = ksana_input.input_tokens
     assert tokens[0] == 10
-    assert tokens[1 : 1 + span] == [pad_a] * span
+    assert tokens[1: 1 + span] == pad_a
     assert tokens[1 + span] == 20
     second = 2 + span
-    assert tokens[second : second + span] == [pad_b] * span
+    assert tokens[second: second + span] == pad_b
     assert tokens[second + span] == 30
     assert pad_a != pad_b
     assert ksana_input.input_refit_embedding.pos == [1, second]

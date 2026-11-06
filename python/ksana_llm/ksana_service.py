@@ -9,28 +9,28 @@ import os
 import signal
 import sys
 import time
+from contextlib import asynccontextmanager
 from typing import Dict
 
+import ksana_llm
 import orjson
 import uvicorn
 import uvloop
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi import status as http_status
-from transformers import logging as hf_logging
-
-import ksana_llm
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from ksana_llm.arg_utils import EngineArgs
 from ksana_llm.exceptions import KsanaEngineError
 from request_id import generate_request_id, try_install_redis_allocator_from_yaml
+from transformers import logging as hf_logging
 
 logger = logging.getLogger(__name__)
 
 try:
-    from openaiapi.openai_adapter import add_openai_routes, OpenAIConfig
+    from openaiapi.openai_adapter import OpenAIConfig, add_openai_routes
     OPENAI_AVAILABLE = True
-except ImportError as e:
-    print(f"\033[33m------OpenAI modules not available: {e}--------\033[0m")
+except ImportError as error:
+    print(f"\033[33m------OpenAI modules not available: {error}--------\033[0m")
     print("OpenAI compatible routes will be disabled.")
     OPENAI_AVAILABLE = False
 
@@ -76,7 +76,7 @@ CLEAR_CACHE_PROXY_HEADERS = ("x-forwarded-for", "x-real-ip", "forwarded")
 
 class LLMService:
     def __init__(self, engine_args: EngineArgs):
-        self.app = FastAPI(title="Ksana LLM Server", version="API-1.0.0")
+        self.app = FastAPI(title="Ksana LLM Server", version="API-1.0.0", lifespan=self._lifespan)
         self.tokenizer = None
         self.pre_post_processor = None
         self.engine_args = engine_args
@@ -100,6 +100,14 @@ class LLMService:
         self._is_pd_v2_decode = self._detect_pd_v2_decode(engine_args)
         self._setup_routes()
         self.model = ksana_llm.KsanaLLMEngine.from_engine_args(self.engine_args)
+
+    @asynccontextmanager
+    async def _lifespan(self, _app: FastAPI):
+        """服务退出时关闭编码器和推理引擎，异常退出也执行关闭。"""
+        try:
+            yield
+        finally:
+            await self.model.close_engine()
 
     @staticmethod
     def _detect_pd_v2_decode(engine_args: EngineArgs) -> bool:
@@ -160,9 +168,9 @@ class LLMService:
             try:
                 # 创建OpenAI配置，传入解析器参数, 添加路由函数
                 openai_config = OpenAIConfig(
-                    tool_call_parser=getattr(self.engine_args, 'tool_call_parser', None), 
-                    reasoning_parser=self.reasoning_parser, 
-                    enable_auto_tool_choice=getattr(self.engine_args, 'enable_auto_tool_choice', False), 
+                    tool_call_parser=getattr(self.engine_args, 'tool_call_parser', None),
+                    reasoning_parser=self.reasoning_parser,
+                    enable_auto_tool_choice=getattr(self.engine_args, 'enable_auto_tool_choice', False),
                     tool_parser_plugin=getattr(self.engine_args, 'tool_parser_plugin', None))
                 chat_template = getattr(self.engine_args, 'chat_template', None)
                 chat_template_content_format = getattr(
@@ -176,9 +184,9 @@ class LLMService:
                 )
                 print(
                     "\033[32m======OpenAI compatible routes added successfully========\033[0m\n")
-            except AttributeError as e:
+            except AttributeError as error:
                 print(
-                    f"\033[33m------OpenAI configuration error: {e}--------\033[0m")
+                    f"\033[33m------OpenAI configuration error: {error}--------\033[0m")
                 print("OpenAI compatible routes will be disabled.")
         else:
             print(
@@ -248,9 +256,9 @@ class LLMService:
                         try:
                             output_text = self.pre_post_processor.decode(
                                 request_output, True)
-                        except Exception as e:
-                            logger.exception(e)
-                            raise ValueError("Invalid token ids!") from e
+                        except Exception as error:
+                            logger.exception(error)
+                            raise ValueError("Invalid token ids!") from error
                         output_texts.append(output_text)
                     ret = {
                         "texts": output_texts,
@@ -260,12 +268,12 @@ class LLMService:
                         "cache_stat": ksana_python_output.cache_stat,
                     }
                     yield orjson.dumps(ret) + b"\0"
-            except Exception as e:  # pylint: disable=broad-except
-                if isinstance(e, KsanaEngineError):
-                    error_code = e.error_code
-                    error_message = str(e)
+            except Exception as error:  # pylint: disable=broad-except
+                if isinstance(error, KsanaEngineError):
+                    error_code = error.error_code
+                    error_message = str(error)
                 else:
-                    logger.exception(e)
+                    logger.exception(error)
                     error_code = 500
                     error_message = "Internal server error"
                 error_ret = {
@@ -296,9 +304,9 @@ class LLMService:
                 output_text.append(
                     self.pre_post_processor.decode(
                         tokens, False))
-            except Exception as e:
-                logger.exception(e)
-                raise ValueError("Invalid token ids!") from e
+            except Exception as error:
+                logger.exception(error)
+                raise ValueError("Invalid token ids!") from error
 
         # Create a response with the generated text and token IDs
         return {
@@ -340,12 +348,12 @@ class LLMService:
                 response_data = self.format_output(output)
                 return JSONResponse(response_data)
 
-        except Exception as e:  # pylint: disable=broad-except
-            if isinstance(e, KsanaEngineError):
-                error_code = e.error_code
-                error_message = str(e)
+        except Exception as error:  # pylint: disable=broad-except
+            if isinstance(error, KsanaEngineError):
+                error_code = error.error_code
+                error_message = str(error)
             else:
-                logger.exception(e)
+                logger.exception(error)
                 error_code = 500
                 error_message = "Internal server error"
             return JSONResponse(
@@ -390,12 +398,12 @@ class LLMService:
                 content=response_bytes,
                 media_type="application/x-msgpack")
 
-        except Exception as e:  # pylint: disable=broad-except
-            if isinstance(e, KsanaEngineError):
-                error_code = e.error_code
-                error_message = str(e)
+        except Exception as error:  # pylint: disable=broad-except
+            if isinstance(error, KsanaEngineError):
+                error_code = error.error_code
+                error_message = str(error)
             else:
-                logger.exception(e)
+                logger.exception(error)
                 error_code = 500
                 error_message = "Internal server error"
             return JSONResponse(
@@ -500,13 +508,13 @@ class LLMService:
                 req_ctx=req_ctx,
                 clear_prefix_cache=True,
             )
-        except Exception as e:  # pylint: disable=broad-except
-            logger.exception(e)
+        except Exception as error:  # pylint: disable=broad-except
+            logger.exception(error)
             return JSONResponse(
                 status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
                 content={
                     "error": {
-                        "message": "clear cache failed: %s" % e,
+                        "message": "clear cache failed: %s" % error,
                         "type": "internal_server_error",
                         "code": http_status.HTTP_500_INTERNAL_SERVER_ERROR,
                         "param": None,
@@ -550,8 +558,8 @@ class LLMService:
                     "skipped_active_swa_blocks": int(
                         getattr(output, "clear_cache_skipped_active_swa_blocks", 0) or 0),
                 }
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning("clear cache metrics unavailable: %s", e)
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning("clear cache metrics unavailable: %s", error)
 
         cache_fully_cleared = metrics.get("skipped_active_swa_blocks", 0) == 0
         logger.warning("clear cache requested from %s, done: %s",
@@ -620,8 +628,8 @@ class LLMService:
                 f"{HEALTH_CHECK_TIMEOUT} seconds."
             )
             return Response(status_code=503)
-        except (RuntimeError, OSError) as e:
-            logger.error(f"Health check failed with exception: {e}")
+        except (RuntimeError, OSError) as error:
+            logger.error(f"Health check failed with exception: {error}")
             return Response(status_code=503)
 
     def _has_healthy_prefill_peer(self) -> bool:
@@ -633,8 +641,8 @@ class LLMService:
         """
         try:
             return self.model.has_healthy_prefill_peer()
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"Failed to query pd_v2 Prefill peer health: {e}")
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning(f"Failed to query pd_v2 Prefill peer health: {error}")
             return True
 
 
@@ -742,8 +750,8 @@ class KsanaService:
             try:
                 import asyncio
                 asyncio.run(server.serve())
-            except (RuntimeError, OSError) as e:
-                logger.error(f"Dummy health check server failed: {e}")
+            except (RuntimeError, OSError) as error:
+                logger.error(f"Dummy health check server failed: {error}")
 
         thread = threading.Thread(
             target=run_server, daemon=True, name="dummy-health-check"

@@ -23,6 +23,9 @@ bool StopChecker::CheckIncrementalStopStrings(const std::shared_ptr<InferRequest
       if (req->incremental_decoded_str.find(str) != std::string::npos) {
         req->incremental_decoded_str.erase(req->incremental_decoded_str.find(str));
         Singleton<Tokenizer>::GetInstance()->Encode(req->incremental_decoded_str, truncated_output_tokens, false);
+        // 原因写入与 token 截断使用同一把锁，避免流式输出读取到不一致的状态。
+        std::lock_guard<std::mutex> lock(req->output_mutex);
+        req->finish_reason = "stop";
         req->output_tokens.erase(req->output_tokens.begin() + req->input_tokens.size(), req->output_tokens.end());
         req->output_tokens.insert(req->output_tokens.begin() + req->input_tokens.size(),
                                   truncated_output_tokens.begin(), truncated_output_tokens.end());

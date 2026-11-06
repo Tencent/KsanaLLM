@@ -2,11 +2,11 @@
 
 import copy
 import gc
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -137,10 +137,10 @@ def test_processor_packages_are_isolated_and_failed_imports_are_cleaned(tmp_path
         (path / 'helper.py').write_text(f'VALUE = "{name}"\n')
         (path / 'kimi_k25_processor.py').write_text('from .helper import VALUE\n')
     try:
-        a = plugin_module._load_kimi_processor(str(tmp_path / 'a'))
-        b = plugin_module._load_kimi_processor(str(tmp_path / 'b'))
-        assert a.VALUE == 'a' and b.VALUE == 'b' and a is not b
-        assert plugin_module._load_kimi_processor(str(tmp_path / 'a' / '..' / 'a')) is a
+        first = plugin_module._load_kimi_processor(str(tmp_path / 'a'))
+        second = plugin_module._load_kimi_processor(str(tmp_path / 'b'))
+        assert first.VALUE == 'a' and second.VALUE == 'b' and first is not second
+        assert plugin_module._load_kimi_processor(str(tmp_path / 'a' / '..' / 'a')) is first
         failure = tmp_path / 'failure'
         failure.mkdir()
         (failure / 'helper.py').write_text('VALUE = 1\n')
@@ -258,7 +258,7 @@ def rendering_plugin():
 def test_real_template_helper_consumes_tools_thinking_and_final_tokenization():
     plugin = rendering_plugin()
     options = {'template_kwargs': {'chat_template': "{{ tools[0]['function']['name'] }} {{ thinking }} PAD END",
-                                    'tools': [{'function': {'name': 'lookup'}}], 'thinking': False},
+                                   'tools': [{'function': {'name': 'lookup'}}], 'thinking': False},
                'add_special_tokens': False, 'max_model_len': 16, 'max_tokens': 2}
     tokens, encoder, context = plugin._prepare_inputs(image_messages(), None, options)
     assert plugin.tokenizer.last_text == 'lookup False PAD END'
@@ -295,7 +295,8 @@ def test_initialization_leaves_readonly_configuration_unchanged(tmp_path, monkey
         def load_weights(self, *args, **kwargs):
             pass
 
-        def to(self, **kwargs):
+        # 仿真 torch.nn.Module.to 接口。
+        def to(self, **kwargs):  # pylint: disable=invalid-name
             return self
 
         def eval(self):
@@ -363,7 +364,7 @@ def test_mainline_embedding_lru_preserves_media_order_and_isolation():
     def encode(pixels, grids):
         calls.append((pixels.clone(), grids.clone()))
         return torch.cat([torch.full(((int(g[1]) // 2) * (int(g[2]) // 2), 8), int(g[2]),
-                                    dtype=torch.bfloat16) for g in grids])
+                                     dtype=torch.bfloat16) for g in grids])
 
     plugin._encode_uncached = encode
     inputs = {'pixel_values': torch.arange(12).reshape(-1, 1),
@@ -389,11 +390,10 @@ def run_after_encode(enabled, keys, counts=(2, 3)):
 
 
 def test_prefix_cache_rewrites_each_media_span_to_its_key_pad():
-    from mm_prefix_cache import MM_PAD_SHIFT_VALUE, pad_value
+    from mm_prefix_cache import MM_PAD_SHIFT_VALUE, pad_values
     native_input, starts = run_after_encode(True, [11, 22])
     assert native_input.input_refit_embedding.pos == starts == [1, 4]
-    assert native_input.input_tokens == [1, pad_value(11), pad_value(11), 2,
-                                         pad_value(22), pad_value(22), pad_value(22), 3]
+    assert native_input.input_tokens == [1, *pad_values(11, 2), 2, *pad_values(22, 3), 3]
     assert all(token >= MM_PAD_SHIFT_VALUE for token in native_input.input_tokens[1:3])
 
 
@@ -423,17 +423,17 @@ def test_fa3_attention_matches_checkpoint_contract(monkeypatch):
     moonvit = modeling._moonvit
     calls = []
 
-    def fake_varlen(q, k, v, **kwargs):
+    def fake_varlen(query, k, value, **kwargs):
         calls.append(kwargs)
-        return q + v, torch.zeros(1)
+        return query + value, torch.zeros(1)
 
     monkeypatch.setattr(moonvit, '_vit_fa3_varlen', fake_varlen)
-    q, k, v = (torch.randn(5, 2, 4) for _ in range(3))
+    query, k, value = (torch.randn(5, 2, 4) for _ in range(3))
     cu_seqlens = torch.tensor([0, 2, 5], dtype=torch.int32)
     out = moonvit.fa3_multihead_attention(
-        q, k, v, cu_seqlens, cu_seqlens, torch.tensor(3), torch.tensor(3), deterministic=True)
+        query, k, value, cu_seqlens, cu_seqlens, torch.tensor(3), torch.tensor(3), deterministic=True)
     assert out.shape == (5, 8)
-    torch.testing.assert_close(out, (q + v).flatten(start_dim=-2))
+    torch.testing.assert_close(out, (query + value).flatten(start_dim=-2))
     assert calls[0]['max_seqlen_q'] == 3 and type(calls[0]['max_seqlen_q']) is int
     assert calls[0]['causal'] is False and 'deterministic' not in calls[0]
 
@@ -456,11 +456,11 @@ def test_fa3_attention_matches_fa2_on_moonvit_head_dim():
     lengths = [4, 1, 300, 37]
     cu_seqlens = torch.tensor([0, *np.cumsum(lengths)], dtype=torch.int32, device='cuda')
     # MoonViT: 16 heads x 72 head_dim (1152 hidden).
-    q, k, v = (torch.randn(sum(lengths), 16, 72, dtype=torch.bfloat16, device='cuda') for _ in range(3))
+    query, k, value = (torch.randn(sum(lengths), 16, 72, dtype=torch.bfloat16, device='cuda') for _ in range(3))
     max_seqlen = torch.tensor(max(lengths))
-    out = moonvit.fa3_multihead_attention(q, k, v, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen)
+    out = moonvit.fa3_multihead_attention(query, k, value, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen)
     ref = flash_attn.flash_attn_varlen_func(
-        q, k, v, cu_seqlens, cu_seqlens, max(lengths), max(lengths), causal=False)
+        query, k, value, cu_seqlens, cu_seqlens, max(lengths), max(lengths), causal=False)
     torch.testing.assert_close(out, ref.flatten(start_dim=-2), atol=1e-2, rtol=1e-2)
 
 
@@ -563,9 +563,9 @@ def test_vision_worker_packs_queued_media_and_isolates_failures():
         if (values < 0).any():
             raise RuntimeError('bad media')
         rows, offset = [], 0
-        for t, h, w in grids.tolist():
-            rows.append(values[offset].expand((h // 2) * (w // 2), 4))
-            offset += t * h * w
+        for frames, height, width in grids.tolist():
+            rows.append(values[offset].expand((height // 2) * (width // 2), 4))
+            offset += frames * height * width
         return torch.cat(rows)
 
     worker = plugin_module._modeling_module.VisionEncodeWorker(
@@ -606,6 +606,7 @@ def test_vision_worker_failure_does_not_leave_requests_waiting():
 def test_real_preprocess_concurrent_requests_keep_outputs_and_metrics_independent(tmp_path, scenario):
     """真实预处理和缓存配合 CPU 编码替身，验证并发 miss、hit 和容量淘汰。"""
     from ksana_encoder.multimodal_cache import MultimodalCache
+
     from .utils import PythonInput
 
     paths = []

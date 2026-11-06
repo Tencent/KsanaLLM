@@ -2,23 +2,24 @@
 #
 # ==============================================================================
 
+import asyncio
+import functools
 import importlib.util
+import itertools
 import json
 import os
 import sys
 import time
 from concurrent import futures
-import itertools
 from dataclasses import dataclass
 from glob import glob
 from typing import List, Optional
 
-import torch
 import libtorch_serving
-
+import torch
+from ksana_encoder.multimodal_cache import MultimodalCache
 from utilize.logger import get_logger
 from utilize.resource_manager import ResourceManager
-from ksana_encoder.multimodal_cache import MultimodalCache
 
 logger = get_logger(__name__)
 
@@ -105,12 +106,18 @@ class KsanaPlugin(object):
         :param plugin_config: The specified plugin configuration.
         """
         self._ksana_plugin = None
+        self._native_encoder = None
         self._plugin_name = config.plugin_name
         self._strict_errors = config.plugin_name == "kimi_k25"
         if self._strict_errors and config.encoder_url is not None:
             raise ValueError("Kimi K2.5 only supports local vision encoding.")
         if self._strict_errors and config.model_dir and not self._has_kimi_vision_weights(config.model_dir):
             logger.warning("Kimi vision weights unavailable; serving text only: %s", config.model_dir)
+            return
+        from ksana_encoder.caller import EncoderRuntime
+        self._native_encoder = EncoderRuntime.from_config(config)
+        if self._native_encoder is not None:
+            self.multimodal_cache = None  # The native client owns the shared image cache.
             return
         plugin_path = KsanaPlugin.search_plugin_path(config.model_dir, config.plugin_name)
         if plugin_path is None:
@@ -177,8 +184,8 @@ class KsanaPlugin(object):
                 }
                 try:
                     cur_ksana_plugin.init_plugin(**kwargs)
-                except Exception as e:  # pylint: disable=broad-except
-                    logger.error(f"Init plugin failed: {e}")
+                except Exception as error:  # pylint: disable=broad-except
+                    logger.error(f"Init plugin failed: {error}")
                     if self._strict_errors:
                         raise
                     cur_ksana_plugin = None
@@ -233,14 +240,16 @@ class KsanaPlugin(object):
         return all(any(name.startswith(prefix) for name in weight_names)
                    for prefix in ("vision_tower.", "mm_projector."))
 
-    def __del__(self):
-        """
-        Clean up the thread pool when the instance is destroyed.
-        """
+    def close(self):
+        if getattr(self, '_native_encoder', None) is not None:
+            self._native_encoder.close()
         if hasattr(self, "_thread_pool"):
             self._thread_pool.shutdown(wait=True)
         if hasattr(self, "_encoder_pool") and self._encoder_pool is not None:
             self._encoder_pool.shutdown(wait=True)
+
+    def __del__(self):
+        self.close()
 
     @staticmethod
     def load_plugin(plugin_path: Optional[str]):
@@ -268,8 +277,8 @@ class KsanaPlugin(object):
             else:
                 logger.warning("Load plugin failed: the plugin does not have KsanaPlugin class.")
                 return None
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"Load plugin failed: {e}")
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning(f"Load plugin failed: {error}")
             return None
 
     def _preprocess(self, submit_time, router_id, **kwargs):
@@ -285,10 +294,10 @@ class KsanaPlugin(object):
                 self._ksana_plugin[router_id].preprocess(**kwargs)
                 if plugin_timing_metrics is not None:
                     plugin_timing_metrics.preprocess_time_ms = (time.time() - start) * 1000
-            except Exception as e:  # pylint: disable=broad-except
-                logger.error(f"Plugin preprocess failed: {e}")
+            except Exception as error:  # pylint: disable=broad-except
+                logger.error(f"Plugin preprocess failed: {error}")
                 # 缺 content hash 必须失败到请求入口，不能带着原 image_token_id 入队。
-                if self._strict_errors or should_reraise_preprocess_error(e):
+                if self._strict_errors or should_reraise_preprocess_error(error):
                     raise
 
     def _preprocess_before_encode(self, submit_time, router_id, **kwargs):
@@ -307,9 +316,9 @@ class KsanaPlugin(object):
                 if plugin_timing_metrics is not None:
                     plugin_timing_metrics.preprocess_time_ms = (time.time() - start) * 1000
                 return router_id, encode_input, context
-            except Exception as e:  # pylint: disable=broad-except
-                logger.error(f"Plugin preprocess_before_encode failed: {e}")
-                if should_reraise_preprocess_error(e):
+            except Exception as error:  # pylint: disable=broad-except
+                logger.error(f"Plugin preprocess_before_encode failed: {error}")
+                if should_reraise_preprocess_error(error):
                     raise
                 return router_id, None, None
 
@@ -328,8 +337,8 @@ class KsanaPlugin(object):
                 plugin_timing_metrics.encoder_encode_time_ms = encode_output.pop("encoder_encode_time", 0) * 1000
                 plugin_timing_metrics.encoder_recv_time_ms = encode_output.pop("encoder_recv_time", 0) * 1000
             return encode_output
-        except Exception as e:  # pylint: disable=broad-except
-            logger.error(f"Plugin encode failed: {e}")
+        except Exception as error:  # pylint: disable=broad-except
+            logger.error(f"Plugin encode failed: {error}")
             return None
 
     def _preprocess_decoupled(self, **kwargs):
@@ -357,9 +366,9 @@ class KsanaPlugin(object):
         try:
             self._ksana_plugin[router_id].preprocess_after_encode(
                 encode_output=encode_output, context=context, **kwargs)
-        except Exception as e:  # pylint: disable=broad-except
-            logger.error(f"Plugin preprocess_after_encode failed: {e}")
-            if should_reraise_preprocess_error(e):
+        except Exception as error:  # pylint: disable=broad-except
+            logger.error(f"Plugin preprocess_after_encode failed: {error}")
+            if should_reraise_preprocess_error(error):
                 raise
 
     @staticmethod
@@ -390,6 +399,22 @@ class KsanaPlugin(object):
             return self._preprocess(time.time(), 0, **kwargs)
         return self._preprocess_coupled(**kwargs)
 
+    async def preprocess_async(self, ksana_python_input, *, executor, req_ctx, **kwargs):
+        """返回预处理后的推理输入；编码路径返回新输入，其他路径返回原输入。"""
+        if self._native_encoder is not None:
+            from ksana_encoder.model import EncoderError
+
+            from .exceptions import KsanaEngineError
+            try:
+                return await self._native_encoder.preprocess_async(
+                    ksana_python_input, executor=executor, req_ctx=req_ctx, **kwargs)
+            except EncoderError as error:
+                raise KsanaEngineError(str(error), error.ret_code) from error
+        else:
+            await asyncio.get_running_loop().run_in_executor(
+                executor, functools.partial(self.preprocess, ksana_python_input, **kwargs))
+            return ksana_python_input
+
     def preprocess(self,
                    ksana_python_input: libtorch_serving.KsanaPythonInput,
                    **kwargs):
@@ -399,6 +424,8 @@ class KsanaPlugin(object):
         ``multimodal_data`` to local temporary files, then dispatches to the
         appropriate preprocessing path.
         """
+        if self._native_encoder is not None:
+            return self._native_encoder.preprocess(ksana_python_input, **kwargs)
         if self._strict_errors and self._ksana_plugin is None:
             media = kwargs.get("multimodal_data") or {}
             parts = (part for message in kwargs.get("messages") or []
@@ -412,15 +439,15 @@ class KsanaPlugin(object):
         if self._ksana_plugin is None or not KsanaPlugin._needs_plugin_preprocess(kwargs):
             return
 
-        with ResourceManager() as rm:
+        with ResourceManager() as resources:
             messages = kwargs.get("messages")
             if messages is not None:
-                kwargs["messages"] = rm.resolve(messages)
+                kwargs["messages"] = resources.resolve(messages)
             multimodal_data = kwargs.get("multimodal_data")
             if multimodal_data and multimodal_data.get("images"):
                 kwargs["multimodal_data"] = {
                     **multimodal_data,
-                    "images": rm.resolve_images(multimodal_data["images"]),
+                    "images": resources.resolve_images(multimodal_data["images"]),
                 }
 
             return self._preprocess_dispatch(ksana_python_input, **kwargs)

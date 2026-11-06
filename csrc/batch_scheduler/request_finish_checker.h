@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 
 #include "configure/schedule_config_parser.h"
 #include "runtime/infer_request.h"
@@ -17,17 +18,22 @@ inline bool HasRemainingPrefillWorkload(const std::shared_ptr<InferRequest>& req
   return req->GetRemainingWorkload().prefill_token_num > 0;
 }
 
-// True if request is finished (EOS / max_new_tokens / max_token_len).
-// Returns false while split-fuse prefill is still in progress.
+// 检查 EOS、生成长度和总长度上限，停止时记录当前 choice 的原因。
+// 分块 prefill 仍在进行时返回 false，不设置原因。
 inline bool IsRequestFinished(const std::shared_ptr<InferRequest>& req, const BatchSchedulerConfig& config) {
   if (HasRemainingPrefillWorkload(req)) {
     return false;
   }
-  return req->IsEosGenerated() ||
-         (req->sampling_config.max_new_tokens > 0 &&
-          req->output_tokens.size() >= req->input_tokens.size() + req->sampling_config.max_new_tokens) ||
-         // max_token_len limits the total sequence length (prompt + generated tokens), not generated-only length.
-         req->output_tokens.size() >= config.max_token_len;
+  const bool is_eos_generated = req->IsEosGenerated();
+  const bool is_exceed_length_limit =
+      (req->sampling_config.max_new_tokens > 0 &&
+       req->output_tokens.size() >= req->input_tokens.size() + req->sampling_config.max_new_tokens) ||
+      req->output_tokens.size() >= config.max_token_len;
+  if (!is_eos_generated && !is_exceed_length_limit) return false;
+  // EOS 与上限同时命中时按自然结束处理；只在实际停止点记录原因。
+  std::lock_guard<std::mutex> lock(req->output_mutex);
+  req->finish_reason = is_eos_generated ? "stop" : "length";
+  return true;
 }
 
 }  // namespace ksana_llm

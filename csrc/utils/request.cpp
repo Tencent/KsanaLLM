@@ -32,11 +32,10 @@ Status SamplingConfig::VerifyArgs() {
                   "no_repeat_ngram_size/encoder_no_repeat_ngram_size/decoder_no_repeat_ngram_size"
                   " can not be used at the same time");
   }
-  const int structured_constraint_count = !json_schema.empty() + !regex.empty() + !grammar.empty() +
-                                          !structural_tag.empty();
+  const int structured_constraint_count =
+      !json_schema.empty() + !regex.empty() + !grammar.empty() + !structural_tag.empty();
   if (structured_constraint_count > 1) {
-    return Status(RET_INVALID_ARGUMENT,
-                  "json_schema/regex/grammar/structural_tag can not be used at the same time");
+    return Status(RET_INVALID_ARGUMENT, "json_schema/regex/grammar/structural_tag can not be used at the same time");
   }
   return Status();
 }
@@ -93,8 +92,7 @@ void ApplyStructuredGeneratorConfig(Request* req) {
     }
   }
 
-  KLLM_LOG_DEBUG << "Request " << req->req_id
-                 << " structured output enabled but no constraint spec was provided: "
+  KLLM_LOG_DEBUG << "Request " << req->req_id << " structured output enabled but no constraint spec was provided: "
                  << "json_schema.empty()=" << req->sampling_config.json_schema.empty()
                  << ", regex.empty()=" << req->sampling_config.regex.empty()
                  << ", grammar.empty()=" << req->sampling_config.grammar.empty()
@@ -110,6 +108,7 @@ Request::Request(int64_t cross_node_req_id, std::vector<int> input_tokens_in, Sa
       input_tokens(std::move(input_tokens_in)),
       input_refit_embedding(owned_ref_targets_->input_refit_embedding),
       output_group(OutputGroupSize(sampling_config_in)),
+      finish_reasons(output_group.size()),
       output_tokens(std::get<0>(output_group[0])),
       logprobs(std::get<1>(output_group[0])),
       return_cache_stat(false),
@@ -147,6 +146,7 @@ Request::Request(const std::shared_ptr<KsanaPythonInput>& ksana_python_input,
       logits_custom_length(0),
       input_refit_embedding(ksana_python_input->input_refit_embedding),
       output_group(OutputGroupSize(ksana_python_input->sampling_config)),
+      finish_reasons(output_group.size()),
       beam_search_group(),
       output_tokens(std::get<0>(output_group[0])),
       logprobs(std::get<1>(output_group[0])),
@@ -230,9 +230,11 @@ KsanaPythonOutput::KsanaPythonOutput(std::shared_ptr<Request> req) {
       draft_tokens = std::stoi(req->req_ctx->at("mtp_draft_tokens"));
     }
   }
-  for (const auto& [output, req_logprobs, total_score] : req->output_group) {
+  for (size_t i = 0; i < req->output_group.size(); ++i) {
+    const auto& [output, req_logprobs, total_score] = req->output_group[i];
     std::vector<int> req_output = {output.begin() + input_tokens.size(), output.end()};
     output_tokens.emplace_back(req_output);
+    finish_reasons.push_back(req->finish_reasons[i]);
     if (req->sampling_config.logprobs_num > 0 || req->input_top_logprobs_num > 0) {
       logprobs.emplace_back(req_logprobs);
     }

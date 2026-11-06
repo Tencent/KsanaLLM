@@ -46,6 +46,7 @@ InferRequest::InferRequest(std::shared_ptr<Request> &request, const int index)
       abort_waiter(request->abort_waiter),
       structured_generator_config(request->structured_generator_config),
       finished(request->finisheds[index]),
+      finish_reason(request->finish_reasons[index]),
       aborted(request->aborted),
       finish_status(request->finish_status),
       output_mutex(request->output_mutex),

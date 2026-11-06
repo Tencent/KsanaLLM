@@ -26,7 +26,7 @@ class ServingOp : public torch::jit::CustomClassHolder {
   void InitIpc();
 
   // Initialize the serving server.
-  void InitServing(const std::vector<int>& think_end_token_ids);
+  void InitServing(const std::vector<int> &think_end_token_ids);
 
   // Start the serving executor, never return.
   void StartExecutor();
@@ -57,6 +57,9 @@ class ServingOp : public torch::jit::CustomClassHolder {
   // Prefill peer. False when this process is not a pd_v2 Decode node.
   // Exposed to Python so the /health endpoint can gate on Prefill reachability.
   bool HasHealthyPrefillPeer() const;
+
+  // Stop the inference service and release its owned runtime resources.
+  Status Close();
 
  private:
   // Set logger name.

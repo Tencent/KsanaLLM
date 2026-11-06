@@ -124,6 +124,7 @@ Status ContinuousBatchingStrategy::RecomputeMockRequest(std::shared_ptr<InferReq
 
   // Reset finished flag to allow MockRequest to be scheduled again
   req->finished = false;
+  req->finish_reason.clear();
   req->finish_status = Status();
   req->Restart();  // Restart the MockRequest so it can be scheduled again.
 
@@ -660,9 +661,8 @@ void ContinuousBatchingStrategy::ProcessDecodingQueue() {
     // slots must be allowed to recompute; otherwise neither can make progress.
     const size_t used_block_num = cache_manager_->GetUsedBlockNumber();
     const size_t dummy_reserved_block_num = cache_manager_->GetDummyReservedBlockNumber();
-    const size_t request_used_block_num = used_block_num > dummy_reserved_block_num
-                                              ? used_block_num - dummy_reserved_block_num
-                                              : 0;
+    const size_t request_used_block_num =
+        used_block_num > dummy_reserved_block_num ? used_block_num - dummy_reserved_block_num : 0;
     const bool other_cache_holder = request_used_block_num > req->kv_cache_blocks.size();
     if ((recomputing_waiting_task_num == 0) && (batch_state_->async_stoped_reqs.size() == 0) &&
         (batch_state_->async_recomputed_reqs.size() == 0) &&

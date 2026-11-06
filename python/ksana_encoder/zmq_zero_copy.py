@@ -36,17 +36,17 @@ _STR_TO_DTYPE = {v: k for k, v in _DTYPE_TO_STR.items()}
 
 def _dtype_to_str(dtype: torch.dtype) -> str:
     """将 torch.dtype 转换为字符串用于序列化。"""
-    s = _DTYPE_TO_STR.get(dtype)
-    if s is None:
+    dtype_name = _DTYPE_TO_STR.get(dtype)
+    if dtype_name is None:
         raise ValueError(f"Unsupported torch.dtype for serialization: {dtype}")
-    return s
+    return dtype_name
 
 
-def _str_to_dtype(s: str) -> torch.dtype:
+def _str_to_dtype(dtype_name: str) -> torch.dtype:
     """将字符串恢复为 torch.dtype。"""
-    dtype = _STR_TO_DTYPE.get(s)
+    dtype = _STR_TO_DTYPE.get(dtype_name)
     if dtype is None:
-        raise ValueError(f"Unknown dtype string: {s}")
+        raise ValueError(f"Unknown dtype string: {dtype_name}")
     return dtype
 
 
@@ -195,7 +195,7 @@ def recv_zero_copy_router(socket: zmq.Socket) -> Tuple[List[zmq.Frame], Dict[str
         raise ValueError("ROUTER message missing empty delimiter frame")
 
     identity_frames = frames[: delimiter_idx + 1]
-    data_frames = frames[delimiter_idx + 1 :]
+    data_frames = frames[delimiter_idx + 1:]
 
     data = _unpack_data(data_frames[0], data_frames)
     return identity_frames, data
@@ -245,10 +245,3 @@ def mark_stream_intermediate(data: dict, seq: int):
 def mark_stream_final(data: dict):
     """标记数据为流式最终消息。"""
     data["__stream_final__"] = True
-
-
-def peek_stream_metadata(meta_frame) -> bool:
-    """从msgpack元数据帧判断是否为流式中间消息，用于Gateway的peek/pop决策。"""
-    buf = meta_frame.buffer if hasattr(meta_frame, "buffer") else meta_frame
-    meta = msgpack.unpackb(buf, raw=False)
-    return "__stream_seq__" in meta and "__stream_final__" not in meta

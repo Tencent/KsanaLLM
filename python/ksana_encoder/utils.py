@@ -18,7 +18,15 @@ import subprocess
 import sys
 import time
 
-import yaml
+if __package__:
+    from .config import encoder_settings
+else:
+    from ksana_encoder.config import encoder_settings
+
+# Preserve the caller's devices before package bootstrap applies llm_gpu.
+ORIGINAL_CUDA_VISIBLE_DEVICES = os.environ.get('CUDA_VISIBLE_DEVICES')
+if ORIGINAL_CUDA_VISIBLE_DEVICES is not None:
+    os.environ.setdefault('KSANA_ENCODER_VISIBLE_DEVICES', ORIGINAL_CUDA_VISIBLE_DEVICES)
 
 try:
     from utilize.logger import get_logger
@@ -56,17 +64,15 @@ def _is_encoder_process() -> bool:
     return os.path.basename(sys.argv[0] or "") == "encoder_server.py"
 
 
-def _apply_visible_devices(devices: str) -> None:
-    """Pin the current process to *devices*.
-
-    XPU_VISIBLE_DEVICES is only written on an XPU platform, or when the caller
-    already configured it. Exporting it on an NVIDIA host makes
-    ``utilize.env_setup._detect_kunlun()`` report Kunlun in re-exec'd child
-    processes, which then inject Kunlun-only env (e.g. CUDA_DEVICE_ORDER=OAM_ID).
-    """
-    os.environ["CUDA_VISIBLE_DEVICES"] = devices
-    if _is_xpu_platform() or os.environ.get("XPU_VISIBLE_DEVICES") is not None:
-        os.environ["XPU_VISIBLE_DEVICES"] = devices
+def _configure_visible_devices(devices, environment=None):
+    """Do not create XPU_VISIBLE_DEVICES on NVIDIA: it selects Kunlun at bootstrap."""
+    environment = os.environ if environment is None else environment
+    kunlun = environment.get('XPU_VISIBLE_DEVICES') is not None
+    if not kunlun:
+        kunlun = _is_xpu_platform()
+    environment['CUDA_VISIBLE_DEVICES'] = str(devices)
+    if kunlun:
+        environment['XPU_VISIBLE_DEVICES'] = str(devices)
 
 
 def pre_configure_cuda():
@@ -84,7 +90,7 @@ def pre_configure_cuda():
     encoder_gpu = os.environ.get("ENCODER_GPU")
     if encoder_gpu is not None:
         if _is_encoder_process():
-            _apply_visible_devices(encoder_gpu)
+            _configure_visible_devices(encoder_gpu)
             return
         # A stale ENCODER_GPU (e.g. exported while testing encoders by hand) must
         # not pin the LLM serving process to a single device: that surfaces later
@@ -107,17 +113,10 @@ def pre_configure_cuda():
     if not config_file or not os.path.exists(config_file):
         return
 
-    with open(config_file) as f:
-        yaml_config = yaml.safe_load(f)
-
-    encoder_config = (
-        yaml_config.get("model_spec", {})
-        .get("plugin_model", {})
-        .get("encoder", {})
-    ) or {}
+    _, encoder_config = encoder_settings(config_file)
     llm_gpu = encoder_config.get("llm_gpu")
     if llm_gpu is not None:
-        _apply_visible_devices(llm_gpu)
+        _configure_visible_devices(llm_gpu)
     elif encoder_config.get("encoder_gpu") is not None:
         # llm_gpu is optional for embedded encoders sharing the LLM devices: keep
         # the inherited device list and only note that they will share memory.
@@ -213,8 +212,7 @@ def start_encoder_processes(engine_args):
     for i, gpu_id in enumerate(encoder_gpus):
         port = base_port + i
         env = os.environ.copy()
-        env["CUDA_VISIBLE_DEVICES"] = gpu_id
-        env["XPU_VISIBLE_DEVICES"] = gpu_id
+        _configure_visible_devices(gpu_id, env)
         env["ENCODER_GPU"] = gpu_id
         # Marks the child as an encoder process so pre_configure_cuda() keeps
         # honoring ENCODER_GPU instead of treating it as stale shell state.

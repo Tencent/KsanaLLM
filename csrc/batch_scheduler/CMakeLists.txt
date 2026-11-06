@@ -70,3 +70,7 @@ cpp_test(pd_v2_multi_scheduler_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/batch_scheduler/event_driven_scheduler/pd_v2_multi_scheduler_test.cpp
        ${PROJECT_SOURCE_DIR}/csrc/batch_scheduler/event_driven_scheduler/pd_v2_multi_scheduler_test_helper.cpp
   DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+
+cpp_test(request_finish_checker_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/batch_scheduler/request_finish_checker_test.cpp
+  DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

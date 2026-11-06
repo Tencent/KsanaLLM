@@ -32,6 +32,7 @@ if(WITH_STANDALONE_TEST)
   file(GLOB_RECURSE utils_test_SRCS
     ${PROJECT_SOURCE_DIR}/csrc/utils/*test.cpp
     ${PROJECT_SOURCE_DIR}/tests/test.cpp)
+  list(FILTER utils_test_SRCS EXCLUDE REGEX ".*/request_test.cpp")
   list(FILTER utils_test_SRCS EXCLUDE REGEX ".*environment_test.cpp")
   list(FILTER utils_test_SRCS EXCLUDE REGEX ".*grammar_test.cpp")
   list(FILTER utils_test_SRCS EXCLUDE REGEX ".*forward_test.cpp")
@@ -46,3 +47,7 @@ endif()
 cpp_test(global_cache_circuit_breaker_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/global_cache_connector/global_cache_circuit_breaker_test.cpp
   DEPS utils)
+
+cpp_test(request_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/utils/request_test.cpp ${PROJECT_SOURCE_DIR}/tests/test.cpp
+  DEPS utils runtime)
