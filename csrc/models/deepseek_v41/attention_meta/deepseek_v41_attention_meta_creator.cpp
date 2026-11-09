@@ -138,6 +138,16 @@ void DeepSeekV41AttentionMetaCreator::PrepareLateLayerTailMetadata(
     KLLM_LOG_WARNING << "Skip decoder SWA bounded replay for an actual BatchShared batch; use the full V4.1 forward";
     return;
   }
+  // PCP: the tail path reads flash_meta.total_dp_input_ids_len as the GLOBAL new-token count, but
+  // ModelInput::PrepareCpFlashSlots has already narrowed it to this rank's zigzag-local share (see
+  // DeepSeekV41TailAttentionMetadata::Build's matching guard). Take the same graceful escape the
+  // reader check below takes rather than letting Build's KLLM_CHECK throw -- the full V4.1 forward
+  // is always a correct fallback, it just skips the bounded-replay optimization.
+  if (builder_config.runtime_config.parallel_basic_config.attn_cp_size > 1) {
+    KLLM_LOG_WARNING << "Skip decoder SWA bounded replay under context parallelism (attn_cp_size > 1); "
+                        "use the full V4.1 forward";
+    return;
+  }
   LateLayerTailLayout layout;
   const Status layout_status =
       BuildLateLayerTailLayout(flash_meta.dp_reqs, MqaV41SharedAttentionMeta::kSwaSize, layout);

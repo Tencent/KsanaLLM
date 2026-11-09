@@ -60,6 +60,11 @@ struct MlaBuffers {
   TensorBuffer* cp_full_k_nope_buffer = nullptr;
   TensorBuffer* cp_full_v_buffer = nullptr;
 
+  // DSA only: dedicated scratch for SparseMlaIndexer's projected indexer Q (see
+  // SparseMlaIndexer::Forward's q_indexer_out). Without it the Q is scratch-written over the indexer's
+  // `x` input, which only fits while index_n_heads * index_head_dim <= hidden_units. Zero-sized otherwise.
+  TensorBuffer* q_indexer_buffer = nullptr;
+
   // Context parallelism (prefill): the local-row scratch DeepSeekV3DecoderLayer::Forward selects
   // this rank's zigzag-chunk rows into (from the full-sequence hidden_buffer_tensors_0/residual_buffer)
   // before calling MultiHeadLatentAttention::Forward and FusedAllReduceNormAdd's post-attn reduce --

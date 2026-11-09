@@ -95,9 +95,15 @@ void PrepareV41BlockIndices(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttention
 
   const int block_table_stride = static_cast<int>(standard_meta.block_table.shape[1]);
 
+  // PrepareDsv4MqaMeta writes one row per extend position, so cu_extend_lens.back() is the real row
+  // count. Under CP the caller passes this rank's local count, which is smaller; sizing by it alone
+  // lets the kernel write past the view into the shared tensor's neighbors (mirrors V4's alloc_rows).
+  const size_t actual_extend_rows = static_cast<size_t>(mqa_shared.cu_extend_lens_host.back());
+  const size_t alloc_rows = std::max(total_dp_input_ids_len, actual_extend_rows);
+
   // Slice per-meta views from the shared backing tensors.
   mqa_meta.swa_block_indices_tensor = mqa_shared.swa_block_indices_tensor.GetView(
-      {total_dp_input_ids_len, MqaV41SharedAttentionMeta::kSwaSize}, mqa_shared.swa_block_indices_tensor.shape[0]);
+      {alloc_rows, MqaV41SharedAttentionMeta::kSwaSize}, mqa_shared.swa_block_indices_tensor.shape[0]);
   mqa_shared.swa_block_indices_tensor.shape[0] += mqa_meta.swa_block_indices_tensor.GetElementNumber();
 
   // SWA-only mode: the kernel fills only swa_block_indices.
@@ -199,7 +205,19 @@ void PrepareMqaV41Flash(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttentionMeta
   mqa_meta.Reset();
 
   PrepareV41OutLoc(mqa_meta, mqa_shared, flash_meta.dp_reqs, config);
-  PrepareV41BlockIndices(mqa_meta, mqa_shared, flash_meta.dp_reqs, flash_meta.total_dp_input_ids_len,
+  // Under CP, flash_meta.total_dp_input_ids_len is this rank's zigzag-local count (narrowed by
+  // ModelInput::PrepareCpFlashSlots), but the SWA indices are computed for the whole gathered
+  // sequence and ScatterToLocal selects this rank's rows later (see Dsv41Mqa::RunDsv4AttentionCP).
+  // Size them by the global count, mirroring DeepSeekV4's PrepareMqaFlash.
+  size_t total_dp_input_ids_len_for_indices = flash_meta.total_dp_input_ids_len;
+  if (config.cp_size > 1) {
+    size_t global_total = 0;
+    for (const auto* req : flash_meta.dp_reqs) {
+      global_total += req->GetInputIdsLength();
+    }
+    total_dp_input_ids_len_for_indices = global_total;
+  }
+  PrepareV41BlockIndices(mqa_meta, mqa_shared, flash_meta.dp_reqs, total_dp_input_ids_len_for_indices,
                          static_cast<const StandardAttentionMeta&>(flash_meta), config,
                          /*is_flash=*/true);
 

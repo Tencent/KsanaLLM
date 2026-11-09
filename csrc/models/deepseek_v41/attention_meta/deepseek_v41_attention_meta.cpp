@@ -107,6 +107,19 @@ void MqaV41SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int la
   raw_out_loc_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   swa_block_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num, kSwaSize});
 
+  // DCP indexer companions (see the header): [max_token_num, index_topk], allocated only when the
+  // indexer's cross-rank top-K merge is in use -- mirrors MqaSharedAttentionMeta's V4 allocation.
+  const int dcp_size = static_cast<int>(runtime_config.parallel_basic_config.dcp_size);
+  if (dcp_size > 1 && base_cfg.dsa != nullptr) {
+    const size_t index_topk = base_cfg.dsa->index_topk;
+    dcp_raw_topk_indices_tensor =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num, index_topk});
+    dcp_local_topk_scores_tensor =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {max_token_num, index_topk});
+    dcp_global_topk_positions_tensor =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num, index_topk});
+  }
+
   const size_t max_batch_size = runtime_config.max_batch_size;
   cu_extend_lens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1});
   cu_prefix_lens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1});
@@ -344,6 +357,18 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
     return Status(RET_INVALID_ARGUMENT, "Tail metadata has not been initialized");
   }
   if (full_flash.dp_reqs.empty()) return Status();
+  // PCP is not supported by the tail path. Everything below treats full_flash.total_dp_input_ids_len
+  // as the GLOBAL new-token count -- it sizes the mixed layout with it, sums full_tokens from it and
+  // cross-checks it against sum(req->GetInputIdsLength()) -- but under CP
+  // ModelInput::PrepareCpFlashSlots has already narrowed that field to this rank's zigzag-local
+  // share. The counted_full_tokens cross-check below does catch the mismatch, so this was never
+  // silent corruption, but it surfaced as an opaque "flash rows exceed the tail indexer contract"
+  // from deep inside the build. Reject it here, where the reason is legible. Supporting CP properly
+  // means teaching BuildLateLayerMixedLayout about zigzag row ownership, which is a feature, not a
+  // fix-up of this check.
+  if (runtime_config.parallel_basic_config.attn_cp_size > 1) {
+    return Status(RET_INVALID_ARGUMENT, "Tail metadata does not support context parallelism (attn_cp_size > 1)");
+  }
   if (runtime_config.parallel_basic_config.attn_data_parallel_size > 1 ||
       runtime_config.enable_non_contiguous_swa_mode || full_flash.dp_reqs.size() > batch_capacity ||
       full_flash.total_dp_input_ids_len > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||

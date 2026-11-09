@@ -390,7 +390,9 @@ void Dsv41MqaTest::CheckPrefillDecode(uint32_t ratio, DataType state_dtype) {
   {
     CREATE_BUFFER_SCOPE(latent, model->attn_buffers_.kv_compressed_output_buffer);
     CREATE_BUFFER_SCOPE(topk, model->attn_buffers_.topk_indices_buffer);
-    EXPECT_EQ(latent[0].shape, (std::vector<size_t>{runtime_config.max_step_token_num, 512}));
+    // Flat capacity-sized allocation; the compressor stamps the [tokens, head_dim] shape on its
+    // output at Forward time.
+    EXPECT_EQ(latent[0].shape, (std::vector<size_t>{runtime_config.max_step_token_num * 512}));
     EXPECT_EQ(latent[0].dtype, TYPE_BF16);
     EXPECT_EQ(topk[0].shape, (std::vector<size_t>{runtime_config.max_step_token_num, 2048}));
     EXPECT_EQ(topk[0].dtype, TYPE_INT32);

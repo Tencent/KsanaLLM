@@ -44,12 +44,28 @@ class SparseMlaIndexer {
   //   - global_topk_positions: output of the merge, GLOBAL LOGICAL positions, identical on every
   //     rank; shaped like topk_indices.
   //   - dcp_communicator: must be non-null when dcp_size_ > 1.
+  // PCP-only param:
+  //   - cp_full_rotary_pos: full-sequence, per-request-relative rotary positions covering exactly
+  //     the flash (prefill) rows of `x`. Must be passed whenever the caller hands this module the CP
+  //     group's FULL gathered token set rather than this rank's zigzag-local rows, because
+  //     FlashAttentionMeta::rotary_embedding_pos is then sized/filled for the LOCAL rows only (see
+  //     StandardFlashAttentionMetaBuilder::PrepareFlashRotary's cp_size > 1 branch) -- reading it at
+  //     full width both mis-rotates every row and runs past the view's end. nullptr on every non-CP
+  //     path, where the meta's own tensor already matches x row-for-row.
+  //   - q_indexer_out: scratch for the projected indexer Q, at least [total_tokens, n_heads_,
+  //     head_dim_] in x's dtype. When null the Q is written OVER `x` instead (x is dead by that
+  //     point), which is only sound while index_n_heads * index_head_dim <= hidden_size --
+  //     Tensor::GetView does no bounds checking, so a model violating that silently writes past x's
+  //     allocation. Callers whose model does not satisfy it must pass a buffer; DeepSeekV4's
+  //     C4Indexer takes the equivalent q_indexer_buffer from its caller unconditionally.
   Status Forward(const Tensor& x, const Tensor& qr, const Tensor& workspace, const bool context_use_dsa,
                  Tensor& topk_indices, ForwardingContext& forwarding_context,
                  const Tensor* latent,
                  Tensor& dcp_raw_topk_indices,
                  Tensor& dcp_local_topk_scores, Tensor& global_topk_positions,
-                 std::shared_ptr<DcpCommunicator> dcp_communicator);
+                 std::shared_ptr<DcpCommunicator> dcp_communicator,
+                 const Tensor* cp_full_rotary_pos = nullptr,
+                 Tensor* q_indexer_out = nullptr);
 
  private:
   const int layer_idx_;

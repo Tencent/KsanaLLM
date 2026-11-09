@@ -271,6 +271,13 @@ class Dsv4Mqa {
   // 0 = no compression, 4 = C4 sparse, 128 = C128 compression
   uint32_t compress_ratio_;
 
+  // KV cache element format. Selects the expanded-Q layout the write/attend split produces and
+  // consumes: kFp8DsMla expands Q to 64 heads of the model dtype, kFp8E4M3 emits DENSE fp8 at the
+  // true n_local_heads_ width (see FlashDsv4AttentionLayer::ForwardAttendOnlyT). RunDsv4AttentionCP
+  // needs it so its cp_*_expanded_q views carry the matching width and element size -- CpCommunicator
+  // ::ScatterToLocal derives its row stride from the tensor's own GetTotalBytes()/rows.
+  DataType kv_cache_dtype_ = DataType::TYPE_INVALID;
+
   // Context parallelism (prefill): only used to gate the internal AllGatherKv this module runs for
   // compressor_/c4_indexer_'s benefit (see Forward). The attention-step scatter/gather of the trunk
   // hidden state itself is the caller's (DeepSeekV4DecoderLayer::Forward's) responsibility, mirrored

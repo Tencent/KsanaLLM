@@ -73,6 +73,7 @@ Dsv4Mqa::Dsv4Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_con
   KLLM_CHECK_WITH_INFO(layer_idx >= 0 && layer_idx < static_cast<int>(dsv4_attn_config.compress_ratios.size()),
                        "layer_idx out of bounds for compress_ratios array");
   compress_ratio_ = dsv4_attn_config.compress_ratios[layer_idx];
+  kv_cache_dtype_ = attn_config.layer_info.kv_cache_dtype;
   KLLM_CHECK_WITH_INFO(compress_ratio_ == 0 || compress_ratio_ == 4 || compress_ratio_ == 128,
                        "Dsv4Attn requires compress_ratio in {0, 4, 128}");
 
@@ -1133,11 +1134,24 @@ Status Dsv4Mqa::RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicat
                                    size_t local_token_count, ForwardingContext& forwarding_context) {
   constexpr size_t kMinNumHeads = 64;  // matches FlashDsv4AttentionLayer's expanded-Q width
 
+  // Expanded-Q geometry, keyed off the KV cache format exactly as FlashDsv4AttentionLayer's
+  // write/attend pair is: kFp8DsMla expands Q to kMinNumHeads of the model's inter dtype, while
+  // kFp8E4M3 emits DENSE fp8 at the true n_local_heads_ width. The views below must carry that exact
+  // width AND element size, because CpCommunicator::ScatterToLocal derives its per-row byte stride
+  // from the source tensor's own GetTotalBytes()/rows -- a bf16-typed 64-head view over an fp8
+  // n_local_heads-wide buffer makes it copy the wrong bytes for every selected row, which is why
+  // CUDA PCP produced garbage on an fp8_e4m3 KV cache while fp8_ds_mla was fine. The underlying
+  // TensorBuffers stay sized for the kFp8DsMla worst case, so the fp8 layout always fits.
+  const bool q_is_dense_fp8 = (kv_cache_dtype_ == DataType::TYPE_FP8_E4M3);
+  const size_t expanded_q_cols = q_is_dense_fp8 ? n_local_heads_ * head_dim_ : kMinNumHeads * head_dim_;
+
   // ── Phase 1: write -- run over the CP group's whole gathered new-token set, writing this rank's
   // own physical SWA/extra pool with every new token's KV (PCP replicates the full pool on every
   // rank; see FlashDsv4AttentionLayer::ForwardWriteOnly's doc comment). ──
   CREATE_BUFFER_SCOPE(cp_full_expanded_q_tensors, dsv4_attn_buffer_.cp_full_expanded_q_buffer);
-  Tensor full_expanded_q = cp_full_expanded_q_tensors[0].GetView({full_token_count, kMinNumHeads * head_dim_}, 0);
+  const DataType expanded_q_dtype = q_is_dense_fp8 ? DataType::TYPE_FP8_E4M3 : cp_full_expanded_q_tensors[0].dtype;
+  Tensor full_expanded_q = cp_full_expanded_q_tensors[0].GetView({full_token_count, expanded_q_cols}, 0);
+  full_expanded_q.dtype = expanded_q_dtype;
 
   Dsv4AttentionInputs write_inputs;
   write_inputs.rotary_embedding_pos = &full_rotary_pos;
@@ -1157,7 +1171,8 @@ Status Dsv4Mqa::RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicat
   // ── Select this rank's own rows out of the full-sequence outputs before the (expensive) attend
   // phase, which must only cover this rank's local Q rows. ──
   CREATE_BUFFER_SCOPE(cp_local_expanded_q_tensors, dsv4_attn_buffer_.cp_local_expanded_q_buffer);
-  Tensor local_expanded_q = cp_local_expanded_q_tensors[0].GetView({local_token_count, kMinNumHeads * head_dim_}, 0);
+  Tensor local_expanded_q = cp_local_expanded_q_tensors[0].GetView({local_token_count, expanded_q_cols}, 0);
+  local_expanded_q.dtype = expanded_q_dtype;
   STATUS_CHECK_RETURN(
       cp_communicator->ScatterToLocal(full_expanded_q, local_expanded_q, flash_meta.local_abs_positions_dev));
 

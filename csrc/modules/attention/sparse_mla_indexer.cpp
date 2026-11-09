@@ -177,7 +177,8 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
 Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& workspace, const bool context_use_dsa,
                                  Tensor& topk_indices, ForwardingContext& forwarding_context, const Tensor* latent,
                                  Tensor& dcp_raw_topk_indices, Tensor& dcp_local_topk_scores,
-                                 Tensor& global_topk_positions, std::shared_ptr<DcpCommunicator> dcp_communicator) {
+                                 Tensor& global_topk_positions, std::shared_ptr<DcpCommunicator> dcp_communicator,
+                                 const Tensor* cp_full_rotary_pos, Tensor* q_indexer_out) {
   const int rank = forwarding_context.GetCurrentRank();
 
   PROFILE_EVENT_SCOPE(mla_forward, "sparse_mla_index_forward", rank);
@@ -201,18 +202,30 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
 
   // Calculate token counts
   const auto& model_input = forwarding_context.GetModelInput();
-  auto* flash_indexer = model_input->GetFlashMeta().GetIndexer();
 #ifdef ENABLE_KUNLUN
+  auto* flash_indexer = model_input->GetFlashMeta().GetIndexer();
   const auto& flash_meta = static_cast<const DeepSeekV41FlashAttentionMeta&>(model_input->GetFlashMeta()).indexer;
 #else
-  auto* shared_indexer = model_input->GetSharedAttentionMeta().GetIndexer();
-  if (v41_compress_ratio_ == 2) {
-    shared_indexer = &static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta()).c2_indexer;
-    flash_indexer = &static_cast<DeepSeekV41FlashAttentionMeta&>(model_input->GetFlashMeta()).c2_indexer;
-  }
+  auto* flash_indexer = v41_compress_ratio_ == 2
+                            ? &static_cast<DeepSeekV41FlashAttentionMeta&>(model_input->GetFlashMeta()).c2_indexer
+                            : model_input->GetFlashMeta().GetIndexer();
+  auto* shared_indexer =
+      v41_compress_ratio_ == 2
+          ? &static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta()).c2_indexer
+          : model_input->GetSharedAttentionMeta().GetIndexer();
+  // PCP (cp_size > 1, prefill rows present): the decoder layer narrowed model_input->
+  // dp_context_tokens to this rank's local zigzag share, but the caller reconstructs the CP
+  // group's FULL gathered prefill set (+ this rank's decode rows) as x -- the indexer must run at
+  // full width. Derive the flash/paged split from x itself (identical to the narrowed values on
+  // every non-CP path, where x is exactly context+decode). C4Indexer sidesteps this by reading the
+  // meta-recorded full value (c4_shared_indexer.dp_context_tokens); this module has no such twin,
+  // hence the x-derived form.
 #endif
-  const size_t dp_context_tokens = model_input->dp_context_tokens;
+  // TODO(zhongzhicao): CUDA could read the full prefill count straight from shared meta (c1/c2_indexer, C4Indexer's
+  // approach), but KUNLUN's V4.1 meta has no IndexerSharedAttentionMeta twin, forcing this x.shape[0]-derived form.
   const size_t dp_decode_tokens = model_input->dp_decode_tokens;
+  const size_t dp_context_tokens =
+      x.shape[0] > dp_decode_tokens ? x.shape[0] - dp_decode_tokens : model_input->dp_context_tokens;
 
   if (compressor_layer_) {
     auto& dsv41_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta());
@@ -261,7 +274,30 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
   // Step 3: Query projection q = wq_b(qr)
   // Input: qr [total_tokens, q_lora_rank]
   // Output: q [total_tokens, n_local_heads * head_dim]
-  std::vector<Tensor> q_indexer_tensors{x.GetView({total_tokens, n_heads_, head_dim_})};
+  //
+  // Prefer the caller's dedicated scratch. Without one the Q is written OVER `x` -- x is dead from
+  // here on (every caller has already consumed it for wk/weights_proj/the gate above), so its rows
+  // double as a [total_tokens, n_heads_ * head_dim_] pad. That only holds while an indexer row is no
+  // wider than a hidden row: Tensor::GetView is pure pointer arithmetic with NO bounds check, so a
+  // model whose index_n_heads * index_head_dim exceeded hidden_size would silently write past x's
+  // allocation. DeepSeekV4's C4Indexer sidesteps this entirely by always taking a dedicated
+  // q_indexer_buffer (see Dsv4AttnBuffer::q_indexer_buffer); do the same when given one, and
+  // otherwise enforce the invariant loudly instead of assuming it.
+  const Tensor* q_scratch_src = q_indexer_out != nullptr ? q_indexer_out : &x;
+  if (q_indexer_out == nullptr) {
+    KLLM_CHECK_WITH_INFO(
+        x.shape.size() >= 2 && n_heads_ * head_dim_ <= x.shape[1],
+        fmt::format("SparseMlaIndexer: indexer Q row ({} heads x {} dim == {}) does not fit in the x row it would be "
+                    "scratch-written over ({}); pass q_indexer_out for such a model",
+                    n_heads_, head_dim_, n_heads_ * head_dim_, x.shape.size() >= 2 ? x.shape[1] : 0));
+  } else {
+    KLLM_CHECK_WITH_INFO(
+        q_indexer_out->GetElementNumber() >= total_tokens * n_heads_ * head_dim_,
+        fmt::format("SparseMlaIndexer: q_indexer_out holds {} elements, needs {} ({} tokens x {} heads x {} dim)",
+                    q_indexer_out->GetElementNumber(), total_tokens * n_heads_ * head_dim_, total_tokens, n_heads_,
+                    head_dim_));
+  }
+  std::vector<Tensor> q_indexer_tensors{q_scratch_src->GetView({total_tokens, n_heads_, head_dim_})};
   {
     PROFILE_EVENT_SCOPE(wq_b_forward, "indexer_wq_b", rank);
     if (context_use_dsa || dp_context_tokens == 0) {
@@ -308,7 +344,20 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
 #else
     {
       auto& flash_dsa = *model_input->GetFlashMeta().GetDSA();
-      fparams.rotary_embedding_pos = &model_input->GetFlashMeta().rotary_embedding_pos;
+      // PCP: the meta's own rotary_embedding_pos covers only this rank's zigzag-LOCAL rows (see
+      // PrepareFlashRotary's cp_size > 1 branch), but context_q_indexer above spans the CP group's
+      // FULL gathered prefill set -- use the caller-supplied full-sequence positions instead. The
+      // view is narrowed to the flash rows this call actually RoPEs.
+      Tensor cp_rotary_view;
+      if (cp_full_rotary_pos != nullptr) {
+        KLLM_CHECK_WITH_INFO(cp_full_rotary_pos->GetElementNumber() >= dp_context_tokens,
+                             fmt::format("SparseMlaIndexer: cp_full_rotary_pos has {} rows, needs {}",
+                                         cp_full_rotary_pos->GetElementNumber(), dp_context_tokens));
+        cp_rotary_view = cp_full_rotary_pos->GetView({dp_context_tokens}, 0);
+        fparams.rotary_embedding_pos = &cp_rotary_view;
+      } else {
+        fparams.rotary_embedding_pos = &model_input->GetFlashMeta().rotary_embedding_pos;
+      }
       fparams.store_out_loc = &flash_dsa.store_out_loc;
       fparams.seq_len_offset = &flash_indexer->compressed_seq_len_offset_tensor;
       fparams.block_table = &model_input->GetFlashMeta().block_table;

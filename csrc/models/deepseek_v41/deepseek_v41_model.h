@@ -21,6 +21,8 @@
 #include "modules/basic/add.h"
 #include "modules/basic/dspark_markov_head.h"
 #include "modules/basic/layernorm.h"
+#include "models/communicator/cp_communicator.h"
+#include "models/communicator/dcp_communicator.h"
 #include "modules/basic/linear.h"
 #include "modules/basic/mhc.h"
 #include "modules/basic/moe.h"
@@ -53,7 +55,9 @@ class DeepSeekV41DecoderLayer {
   DeepSeekV41DecoderLayer(int layer_idx, bool is_moe, LayerCreationContext& creation_context,
                           ModelCreationConfig& model_creation_config, MhcBuffers& mhc_buffers,
                           Dsv41AttnBuffer& dsv41_attn_buffer, TensorBuffer* moe_buffer,
-                          TensorBuffer* shared_expert_buffer = nullptr);
+                          TensorBuffer* shared_expert_buffer = nullptr,
+                          std::shared_ptr<CpCommunicator> cp_communicator = nullptr,
+                          std::shared_ptr<DcpCommunicator> dcp_communicator = nullptr);
 
   ~DeepSeekV41DecoderLayer() = default;
 
@@ -79,6 +83,14 @@ class DeepSeekV41DecoderLayer {
   std::unique_ptr<Mhc> post_attention_mhc_;
   std::shared_ptr<Add> add_;
   std::shared_ptr<TpCommunicator> tp_comm_;
+  // Model-wide PCP/DCP communicators (constructed/Reserve'd once in DeepSeekV41Model::CreateLayers,
+  // shared by every layer -- per-layer instances would re-allocate the CP scratch per layer).
+  std::shared_ptr<CpCommunicator> cp_communicator_;
+  std::shared_ptr<DcpCommunicator> dcp_communicator_;
+  int cp_size_ = 1;
+  int dcp_size_ = 1;
+  // The model-wide attn scratch (CP scatter/gather dance buffers included), bound at construction.
+  Dsv41AttnBuffer& dsv41_attn_buffer_;
 
   std::shared_ptr<Dsv41Mqa> mqa_;
 
@@ -239,6 +251,10 @@ class DeepSeekV41Model : public CommonModel {
 
   // Shared pre-allocated attention buffers for DSV4.1 MQA (kv_compressed_output, topk_indices).
   Dsv41AttnBuffer dsv41_attn_buffer_;
+  // Model-wide PCP/DCP communicators, built and Reserve()'d once in CreateLayers (see
+  // DeepSeekV4Model::cp_communicator_'s identical arrangement).
+  std::shared_ptr<CpCommunicator> cp_communicator_;
+  std::shared_ptr<DcpCommunicator> dcp_communicator_;
 
   TensorBuffer* moe_buffer_;
   TensorBuffer* shared_expert_buffer_ = nullptr;

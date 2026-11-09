@@ -9,6 +9,8 @@
 #include "layers/flash_dsv4_attention_layer.h"
 #include "layers/paged_dsv4_attention_layer.h"
 #include "models/base/buffer_manager.h"
+#include "models/communicator/cp_communicator.h"
+#include "models/communicator/dcp_communicator.h"
 #include "models/base/forwarding_context.h"
 #include "models/base/layer_creation_context.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
@@ -26,6 +28,34 @@ namespace ksana_llm {
 struct Dsv41AttnBuffer {
   TensorBuffer* kv_compressed_output_buffer;  // [max_token_num, head_dim]
   TensorBuffer* topk_indices_buffer;          // [max_token_num, index_topk]
+  // Scratch for SparseMlaIndexer's projected Q, mirroring Dsv4AttnBuffer::q_indexer_buffer. Sized
+  // for the CP full-sequence width too, so the one allocation serves both the plain and the PCP
+  // call (they are mutually exclusive within a Forward, same as kv_compressed_output_buffer).
+  // Without it the indexer scratch-writes Q over its `x` input, which only fits by luck.
+  TensorBuffer* q_indexer_buffer = nullptr;  // [max(max_token_num, cp_full_tokens), idx_heads, idx_head_dim]
+
+  // ── PCP (cp_size > 1) full-sequence scratch, mirroring Dsv4AttnBuffer's cp_* fields (see that
+  // struct's comments for the sizing rationale; same formulas, V4.1 shapes) ──
+  TensorBuffer* cp_full_x_buffer = nullptr;             // [cp_full_tokens, hidden]
+  TensorBuffer* cp_full_q_a_buffer = nullptr;           // [cp_full_tokens, q_lora_rank]
+  TensorBuffer* cp_full_kv_a_buffer = nullptr;          // [cp_full_tokens, head_dim]
+  TensorBuffer* cp_full_rotary_pos_buffer = nullptr;    // [cp_full_tokens] int64
+  TensorBuffer* cp_full_topk_indices_buffer = nullptr;  // [cp_full_tokens, index_topk] int32
+  TensorBuffer* cp_full_q_buffer = nullptr;             // [cp_full_tokens, n_local_heads * head_dim]
+  TensorBuffer* cp_full_workspace_buffer = nullptr;     // [cp_full_tokens, hidden] (indexer/compressor)
+  TensorBuffer* cp_full_expanded_q_buffer = nullptr;    // [cp_full_tokens, 64 * head_dim]
+  // This rank's own rows after ScatterToLocal. cp_local_expanded_q_buffer is its own allocation
+  // (ScatterToLocal reads cp_full_expanded_q_buffer in the same call); the two buffers below alias
+  // into cp_full_expanded_q_buffer's capacity (different source tensors, no read/write hazard).
+  TensorBuffer* cp_local_expanded_q_buffer = nullptr;  // [cp_local_tokens, 64 * head_dim]
+  TensorBuffer* cp_local_topk_indices_buffer = nullptr;  // [cp_local_tokens, index_topk] int32
+  TensorBuffer* cp_local_rotary_pos_buffer = nullptr;    // [cp_local_tokens] int64
+  // SWA block indices for this rank's own rows (ScatterToLocal of mqa_meta.swa_block_indices_tensor).
+  TensorBuffer* cp_local_swa_block_indices_buffer = nullptr;  // [cp_local_tokens, kSwaSize] int32
+  // DecoderLayer's scatter/gather dance scratch. Trunk-sized when CP is on; zero-sized when
+  // cp_size <= 1 (never touched -- the consumer sits under cp_active_this_step).
+  TensorBuffer* cp_local_hidden_buffer = nullptr;       // [cp_trunk_tokens, hidden]
+  TensorBuffer* cp_full_attn_output_buffer = nullptr;   // [cp_full_tokens(+decode), hidden]
 };
 
 /*
@@ -37,8 +67,12 @@ class Dsv41Mqa {
            ModelCreationConfig& model_creation_config, Dsv41AttnBuffer& dsv41_attn_buffer);
   ~Dsv41Mqa() = default;
 
+  // cp_communicator/dcp_communicator: model-wide instances threaded from
+  // DeepSeekV41DecoderLayer::Forward; cp_collective_active mirrors Dsv4Mqa::Forward's same
+  // parameter (idle ranks must still join the CP collectives their peers block in).
   Status Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
-                 ForwardingContext& forwarding_context);
+                 ForwardingContext& forwarding_context, std::shared_ptr<CpCommunicator> cp_communicator = nullptr,
+                 std::shared_ptr<DcpCommunicator> dcp_communicator = nullptr, bool cp_collective_active = false);
 
   // Pre-allocate dsv41_attn_buffer. Called once during model creation.
   static Status CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
@@ -48,8 +82,22 @@ class Dsv41Mqa {
   template <typename LayerT, typename MetaT>
   Status RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta& model_input_info, MetaT& mqa_input_info,
                           Tensor& q_tensor, Tensor& kv_tensor, Tensor& attn_output, Tensor& topk_indices_tensor,
-                          SharedAttentionMeta& shared_meta, size_t token_num, size_t token_offset, size_t q_stride,
-                          size_t kv_stride);
+                          size_t token_count, size_t token_offset, size_t q_stride, size_t kv_stride,
+                          std::shared_ptr<DcpCommunicator> dcp_communicator = nullptr, int dcp_rank = 0,
+                          const Tensor* dcp_global_topk_positions = nullptr, Tensor* layer_kv_cache_ptr = nullptr,
+                          Tensor* layer_swa_kv_cache_ptr_tensor = nullptr);
+
+#ifndef ENABLE_KUNLUN
+  // PCP two-phase (mirrors Dsv4Mqa::RunDsv4AttentionCP): write over the CP group's full gathered
+  // new-token set, ScatterToLocal this rank's zigzag rows, attend. Kunlun PCP is not wired up
+  // after the master SWA refactor (see rebase notes); re-landing it needs a host-geometry design
+  // on top of Dsv41MqaMeta.
+  Status RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicator, FlashAttentionMeta& flash_meta,
+                            MqaV41AttentionMeta& mqa_meta, Tensor& full_q, Tensor& full_kv, Tensor& full_rotary_pos,
+                            Tensor& full_topk_indices, Tensor& attn_output, Tensor& layer_kv_cache_ptr,
+                            Tensor& layer_swa_kv_cache_ptr_tensor, size_t full_token_count,
+                            size_t local_token_count, ForwardingContext& forwarding_context);
+#endif
 
  private:
   // ── Q path ──────────────────────────────────────────────────────────────────
@@ -80,6 +128,19 @@ class Dsv41Mqa {
   // ── Flags & dimensions ───────────────────────────────────────────────────────
   // 0 = pure SWA, 1 = C1 (per-token latent), 2 = C2 (pair-pooled latent)
   uint32_t compress_ratio_;
+
+  // KV cache element format. Selects the expanded-Q layout the write/attend split produces and
+  // consumes: kFp8DsMla expands Q to 64 heads of the model dtype, kFp8E4M3 emits DENSE fp8 at the
+  // true n_local_heads_ width (see FlashDsv4AttentionLayer::ForwardAttendOnlyT). RunDsv4AttentionCP
+  // needs it so its cp_*_expanded_q views carry the matching width and element size -- CpCommunicator
+  // ::ScatterToLocal derives its row stride from the tensor's own GetTotalBytes()/rows.
+  DataType kv_cache_dtype_ = DataType::TYPE_INVALID;
+
+  // CP/DCP topology, from attn_config.layer_info (same values as the model-wide communicators).
+  int cp_size_ = 1;
+  int cp_rank_ = 0;
+  int dcp_size_ = 1;
+  int dcp_rank_ = 0;
 
   // Dimension fields derived from model config at construction time
   uint32_t head_dim_;      // qk_nope_head_dim + qk_rope_head_dim

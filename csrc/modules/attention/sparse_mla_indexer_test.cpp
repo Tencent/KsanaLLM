@@ -246,11 +246,19 @@ class SparseMlaIndexerTestModel : public CommonModel {
     Tensor dcp_raw_topk_indices;
     Tensor dcp_local_topk_scores;
     Tensor dcp_global_topk_positions;
+    // Dedicated Q scratch. These test models are deliberately small (hidden_units 2048) while the
+    // indexer Q row is index_n_heads * index_head_dim == 4096, so the "write Q over x" fallback
+    // would overrun x by 2x. Production callers (Dsv41Mqa) pass their own q_indexer_buffer for the
+    // same reason; do the same here rather than relying on slack behind the hidden buffer.
+    Tensor q_indexer_scratch(MemoryLocation::LOCATION_DEVICE, base_model_config_->weight_data_type,
+                             {total_tokens, base_model_config_->dsa->index_n_heads,
+                              base_model_config_->dsa->index_head_dim});
     Status status;
     try {
       status = indexer_->Forward(x, qr, reduce_buffer_tensors[0], context_use_dsa, topk_indices, *forwarding_context_,
                                  /*latent=*/nullptr, dcp_raw_topk_indices, dcp_local_topk_scores,
-                                 dcp_global_topk_positions, /*dcp_communicator=*/nullptr);
+                                 dcp_global_topk_positions, /*dcp_communicator=*/nullptr,
+                                 /*cp_full_rotary_pos=*/nullptr, &q_indexer_scratch);
     } catch (const std::exception& e) {
 #  ifdef ENABLE_KUNLUN
       // Kunlun implements this path, so a throw is a defect rather than an
@@ -774,10 +782,15 @@ class SparseMlaIndexerV41TestModel : public CommonModel {
     Tensor dcp_raw_topk_indices;
     Tensor dcp_local_topk_scores;
     Tensor dcp_global_topk_positions;
+    // Dedicated Q scratch -- see the identical allocation in SparseMlaIndexerTestModel::RunIndexer
+    // for why this model cannot use the "write Q over x" fallback.
+    Tensor q_indexer_scratch(
+        MemoryLocation::LOCATION_DEVICE, base_model_config_->weight_data_type,
+        {total_tokens, base_model_config_->dsa->index_n_heads, base_model_config_->dsa->index_head_dim});
     const Status status =
         indexer.Forward(x, qr, reduce_buffer_tensors[0], /*context_use_dsa=*/true, topk_indices, *forwarding_context_,
                         /*latent=*/nullptr, dcp_raw_topk_indices, dcp_local_topk_scores, dcp_global_topk_positions,
-                        /*dcp_communicator=*/nullptr);
+                        /*dcp_communicator=*/nullptr, /*cp_full_rotary_pos=*/nullptr, &q_indexer_scratch);
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
     EXPECT_TRUE(status.OK()) << status.GetMessage();
     if (!status.OK()) return status;

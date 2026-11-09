@@ -301,6 +301,16 @@ Status MultiHeadLatentAttention::CreateBuffers(BufferManager* buffer_mgr, const 
   mla_buffers.dcp_global_topk_positions_buffer = buffer_mgr->CreateBufferTensor(
       "mla_buffers.dcp_global_topk_positions_buffer", {max_token_num, dcp_topk_cols}, TYPE_INT32);
 
+  // DSA indexer Q scratch, [max_token_num, index_n_heads, index_head_dim]. index_n_heads is NOT TP-sharded
+  // (SparseMlaIndexer reads it straight from dsa->index_n_heads), so size by the full head count. DSA + CP
+  // is rejected at construction, so max_token_num alone bounds the rows.
+  const size_t q_indexer_buffer_size =
+      attn_config.layer_info.dsa != nullptr
+          ? max_token_num * attn_config.layer_info.dsa->index_n_heads * attn_config.layer_info.dsa->index_head_dim
+          : 0;
+  mla_buffers.q_indexer_buffer =
+      buffer_mgr->CreateBufferTensor("mla_buffers.q_indexer_buffer", {q_indexer_buffer_size}, weight_type);
+
   const size_t g_buffer_size = attn_config.layer_info.mla->mla_use_output_gate ? max_token_num * o_proj_k_dim_ : 0;
   mla_buffers.g_buffer = buffer_mgr->CreateBufferTensor("mla_buffers.g_buffer", {g_buffer_size}, weight_type);
   return Status();
@@ -361,6 +371,7 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
   CREATE_BUFFER_SCOPE(cp_full_k_rope_buffer_tensors, mla_buffers_.cp_full_k_rope_buffer);
   CREATE_BUFFER_SCOPE(cp_full_k_nope_buffer_tensors, mla_buffers_.cp_full_k_nope_buffer);
   CREATE_BUFFER_SCOPE(cp_full_v_buffer_tensors, mla_buffers_.cp_full_v_buffer);
+  CREATE_BUFFER_SCOPE(q_indexer_tensors, mla_buffers_.q_indexer_buffer);
   auto& indices_tensor = indices_tensors[0];
   if (use_dsa_) {
     const size_t offset =
@@ -486,7 +497,8 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
           dp_hidden_input, q_b_input,
           /*workspace*/ reduce_buffer_tensors[0], context_use_dsa, indices_tensor, forwarding_context,
           /*latent=*/nullptr, dcp_raw_topk_indices_tensors[0], dcp_local_topk_scores_tensors[0],
-          dcp_global_topk_positions_tensors[0], dcp_communicator));
+          dcp_global_topk_positions_tensors[0], dcp_communicator, /*cp_full_rotary_pos=*/nullptr,
+          &q_indexer_tensors[0]));
     }
 
     PROFILE_EVENT_SCOPE(q_b_nope_rope_proj_weight, "q_b_nope_rope_proj", rank);

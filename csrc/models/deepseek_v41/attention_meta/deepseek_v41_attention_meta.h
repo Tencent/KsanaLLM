@@ -88,6 +88,14 @@ struct MqaV41SharedAttentionMeta {
   std::vector<int> cu_prefix_lens_host;
   std::vector<int> swa_prefix_tail_block_indices_host;
 
+  // DCP (dcp_size > 1) indexer companion buffers, mirroring MqaSharedAttentionMeta's V4 fields:
+  // the indexer layer's raw logical positions + local scores, and MergeDcpTopK's output. Allocated
+  // by Init only under DCP; the decode attention consumes dcp_global_topk_positions_tensor
+  // (dcp_extra_global_positions) through the PagedDsv4 DCP branch.
+  Tensor dcp_raw_topk_indices_tensor;       // DEVICE, INT32, [max_token_num, index_topk]
+  Tensor dcp_local_topk_scores_tensor;      // DEVICE, FP32,  [max_token_num, index_topk]
+  Tensor dcp_global_topk_positions_tensor;  // DEVICE, INT32, [max_token_num, index_topk]
+
   // Configuration (set by Init, read-only during Prepare*)
   int layer_num_on_node = 0;
   int swa_block_size = 0;
