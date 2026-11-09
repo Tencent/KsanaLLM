@@ -102,6 +102,11 @@ void FastPathController::InitializeAtStartup(const BatchSchedulerConfig& sched_c
     MarkDisabled(enabled_at_startup_, disable_reason_, "enable_xgrammar must be false");
     return;
   }
+  // This startup gate excludes graph mode from executor build-ahead.
+  if (runtime_cfg.enable_cuda_graph) {
+    MarkDisabled(enabled_at_startup_, disable_reason_, "enable_cuda_graph must be false (not validated together)");
+    return;
+  }
   if (!is_event_driven && sched_cfg.split_fuse_token_num != 0) {
     MarkDisabled(enabled_at_startup_, disable_reason_,
                  FormatStr("split_fuse_token_num must be 0, got %zu", sched_cfg.split_fuse_token_num));

@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 #include "batch_scheduler/request_finish_checker.h"
@@ -790,4 +791,61 @@ TEST_F(InferRequestTest, FinishReasonRecordsGeneratedAndTotalCaps) {
     EXPECT_EQ(req->finish_reason, "length");
   }
 }
+
+TEST_F(InferRequestTest, LaunchPlanningTaskSetsCacheLengthsOnPrefixHit) {
+  std::vector<int> tokens(80);
+  std::iota(tokens.begin(), tokens.end(), 1);
+  auto req = CreateInferRequest(tokens);
+  req->output_tokens = tokens;
+  req->ResetPrefillingTokens();
+  req->prefix_cache_hit_tokens = 64;
+
+  SetupInflightPrefillTask(req, /*prefill_token_num=*/16, /*prefill_start_offset=*/64);
+  EXPECT_EQ(req->prefix_cache_len, 64);
+  EXPECT_EQ(req->kv_cached_token_num, 64);
+  EXPECT_EQ(req->forwarding_tokens.size(), 80u);
+  EXPECT_EQ(req->prefix_cache_hit_tokens, 64);
+}
+
+// Remote-KV overrides precede local force-flash and the short-query rule.
+TEST(ForwardRequestGetTypeTest, ClassificationPriorityMatrix) {
+  const ForwardRequestType prefix_hit_context_expected = ForwardRequestType::kPage;
+
+  struct TestCase {
+    const char* name;
+    int prefix_cache_len;
+    bool kv_from_remote;
+    bool kv_to_remote;
+    bool force_flash_attention;
+    InferStage infer_stage;
+    ForwardRequestType expected;
+  };
+
+  const std::vector<TestCase> cases = {
+      {"prefix-hit context", 4, false, false, false, InferStage::kContext, prefix_hit_context_expected},
+      {"context without prefix", 0, false, false, false, InferStage::kContext, ForwardRequestType::kPage},
+      {"kv_from_remote beats every flash override", 4, true, true, true, InferStage::kContext,
+       ForwardRequestType::kPage},
+      {"kv_to_remote beats the short-query rule", 0, false, true, false, InferStage::kContext,
+       ForwardRequestType::kFlash},
+      {"force_flash beats the short-query rule", 0, false, false, true, InferStage::kContext,
+       ForwardRequestType::kFlash},
+  };
+
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    ForwardRequest req;
+    req.forwarding_tokens = std::make_shared<std::vector<int>>(5, 1);
+    req.prefix_cache_len = test_case.prefix_cache_len;
+    req.kv_cached_token_num = 4;
+    req.kv_from_remote = test_case.kv_from_remote;
+    req.kv_to_remote = test_case.kv_to_remote;
+    req.force_flash_attention = test_case.force_flash_attention;
+    req.infer_stage = test_case.infer_stage;
+
+    EXPECT_EQ(req.GetInputIdsLength(), 1u);
+    EXPECT_EQ(req.GetType(), test_case.expected);
+  }
+}
+
 }  // namespace ksana_llm

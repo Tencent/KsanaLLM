@@ -94,7 +94,7 @@ class ModelInput {
   // Parse forward request into model input tensors.
   void ParseFromRequests(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode = RunMode::kMain);
 
-  // H2D decode rotary pos onto graph_rotary_pos_buf on the compute stream (not captured AddOne).
+  // H2D decode rotary pos onto graph_rotary_pos_buf on the H2D stream (not captured AddOne).
   // 非昆仑空实现。
   void UploadDecodeRotaryPos(const std::vector<ForwardRequest>& forward_reqs);
 
@@ -148,10 +148,14 @@ class ModelInput {
 #endif
 
 #if defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
+  // Must be called inside ParseFromRequests; depends on dp_total_prefix_len set there.
   void PrepareATBKVCache(const std::vector<ForwardRequest>& forward_reqs, bool is_multi_token_forward);
   // Prepare draft model meta.
   void PrepareATBDraftKVCache(const std::vector<ForwardRequest>& forward_reqs, bool is_multi_token_forward);
   bool PrepareMixedDecodeBlockTable(const std::vector<ForwardRequest>& forward_reqs, size_t& max_num_blocks_per_query);
+#  ifdef ENABLE_KUNLUN
+  void PrepareCachedFlashBlockTable(const std::vector<ForwardRequest>& forward_reqs);
+#  endif
 
   // Single source of truth for the ATB per-token slot convention.
   size_t BuildPerTokenSlotRows(const ForwardRequest& req, const std::vector<int32_t>& pages, size_t block_token_num,
@@ -365,6 +369,9 @@ class ModelInput {
 #endif
   bool h2d_atb_wait_h2d_stream_ = false;
   bool input_ids_wait_h2d_stream_ = true;
+  // Reset to false at the top of UploadDecodeRotaryPos each step; set only after the rotary H2D is actually submitted.
+  // WaitGraphPrepareEvents waits only when true, avoiding a stale or never-recorded event.
+  bool rotary_embedding_wait_h2d_stream_ = false;
   // 昆仑不走 CUDA kv_list H2D，等 kvcache_offset_event 会等到未 record 的 event。
   bool wait_kvcache_offset_event_ = true;
   bool xpu_graph_mode_{false};
@@ -400,12 +407,19 @@ class ModelInput {
   bool enable_h2d_atb_event_ = false;
   Tensor layers_slot_mapping;
 
-  // only used for single-token forwarding: layers_block_table shape is [num_layers, batch_size *
-  // max_num_blocks_per_query]
+  // Per-layer block-table host staging and device storage.
+  // Logical layout: [num_layers, batch_size * max_num_blocks_per_query].
   std::vector<int32_t> layers_block_table_host;
   Tensor layers_block_table;
-
-  // Skip host rebuild + H2D when blk_ids are unchanged. Graph captures the table pointer, not contents.
+#  ifdef ENABLE_KUNLUN
+  // Cached-extend table follows all DP-local Flash rows, independently of the Page table.
+  Tensor layers_flash_block_table;
+  std::vector<int32_t> layers_flash_block_table_host;
+  size_t flash_max_blocks_per_seq_ = 0;
+#  endif
+  // Cache signature for skip-if-unchanged: batch_size, full-width stride, global table row,
+  // req_id and the shareable block ids (dummy-pad ids excluded where they carry no content).
+  // Graph captures the device pointer of layers_block_table, not its contents.
   std::vector<int32_t> block_table_cache_sig_;
 
   // ── EAGLE3 draft pool ATB inputs (independent from the target tensors: the draft layer runs under

@@ -229,8 +229,11 @@ TEST_F(ModelInputCurPairsTest, PrepareInputIdsSkipsUnsampledAndZeroLenRequestsIn
   ReinitFastPathGate(bsc);
   ASSERT_TRUE(FastPathController::GetInstance().IsEnabledAtStartup());
 
-  // kv_cached == token 数 → input_ids_len=0，不应写入 cur_batch_pairs。
+  // kv_cached == token count → input_ids_len=0, so it must not be written to cur_batch_pairs.
+  // A zero-length request has no sampling position; own_logits_row_num must stay 0, otherwise a
+  // non-existent logits row would be registered (PrepareInputIds rejects it on bounds check).
   auto zero_len = MakeDecodeForwardRequest(404, {9, 10, 11}, /*kv_cached=*/3);
+  zero_len.own_logits_row_num = 0;
   auto middle_chunk = MakeDecodeForwardRequest(454, {1, 2, 3, 6}, /*kv_cached=*/3);
   middle_chunk.sampling_token_num = 0;
   // 未采样请求 own_logits_row_num==0（不占 logits 输出行），须从 cur_batch_pairs 排除。

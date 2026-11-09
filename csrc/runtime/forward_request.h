@@ -33,6 +33,47 @@ enum class ForwardRequestType : uint8_t {
   kPage = 1,   // fixed input length (`[1, decode_token_num_threshold]`), use paged attention
 };
 
+// Single routing contract shared by request sorting and ForwardRequest execution.
+// Keep remote-KV priority ahead of all local Flash overrides.
+inline ForwardRequestType ClassifyForwardRequest(bool kv_from_remote, bool kv_to_remote, bool force_flash_attention,
+                                                 size_t input_ids_length, size_t kv_cached_token_num) {
+  // pd_v2 fast-path: peer Prefill staged the K/V; this is the first
+  // decode-step after PrefillComplete, NOT a fresh prefill. Force
+  // kPage so the model picks paged_mla (decode kernel) instead of
+  // flash_mla (prefill kernel). If we let kFlash fire, Decode's own
+  // prefill would recompute K/V over the bytes Prefill RDMA'd into
+  // the KV pool, producing degenerate output (bytes arrive byte-perfect,
+  // but model overwrites them).
+  //
+  // The kv_from_remote flag is the contract; future "short-request
+  // locally completed on Decode without forwarding to Prefill"
+  // feature can reuse this kPage path or fall through to kFlash
+  // depending on whether KV is local-vs-remote — that distinction
+  // lives entirely on this flag.
+  if (kv_from_remote) {
+    return ForwardRequestType::kPage;
+  }
+  // pd_v2 Prefill node: a req destined for a Decode peer must run the
+  // flash/context kernel so the per-layer KV-dispatch hook
+  // (RecordLayerProgress -> PdV2KvDispatcher) fires and the K/V is RDMA'd to
+  // Decode. Full-prefix-hit reqs (1 sampler token over a fully-cached
+  // prompt) have input_ids_length <= threshold and would otherwise hit
+  // the kPage branch below — which has no dispatch hook — orphaning Decode.
+  if (kv_to_remote) {
+    return ForwardRequestType::kFlash;
+  }
+  // KUNLUN EAGLE3 draft_step=0 override: forced to flash so the draft's (n_accepted+1) new
+  // tokens attend the cached draft-KV prefix (extend), which KUNLUN paged cannot do (q==1 only).
+  // Placed after the remote checks so PD-disaggregation KV-remote semantics keep priority.
+  if (force_flash_attention) {
+    return ForwardRequestType::kFlash;
+  }
+  if (input_ids_length <= GetDecodeTokenNumThreshold() && kv_cached_token_num > 0) {
+    return ForwardRequestType::kPage;
+  }
+  return ForwardRequestType::kFlash;
+}
+
 // The information used for forward.
 struct ForwardRequest {
   // The request id.
@@ -225,42 +266,8 @@ struct ForwardRequest {
 
   // Get the request type, flash for prefill, page for decode
   ForwardRequestType GetType() const {
-    // pd_v2 fast-path: peer Prefill staged the K/V; this is the first
-    // decode-step after PrefillComplete, NOT a fresh prefill. Force
-    // kPage so the model picks paged_mla (decode kernel) instead of
-    // flash_mla (prefill kernel). If we let kFlash fire, Decode's own
-    // prefill would recompute K/V over the bytes Prefill RDMA'd into
-    // the KV pool, producing degenerate output (bytes arrive byte-perfect,
-    // but model overwrites them).
-    //
-    // The kv_from_remote flag is the contract; future "short-request
-    // locally completed on Decode without forwarding to Prefill"
-    // feature can reuse this kPage path or fall through to kFlash
-    // depending on whether KV is local-vs-remote — that distinction
-    // lives entirely on this flag.
-    if (kv_from_remote) {
-      return ForwardRequestType::kPage;
-    }
-    // pd_v2 Prefill node: a req destined for a Decode peer must run the
-    // flash/context kernel so the per-layer KV-dispatch hook
-    // (RecordLayerProgress -> PdV2KvDispatcher) fires and the K/V is RDMA'd to
-    // Decode. Full-prefix-hit reqs (1 sampler token over a fully-cached
-    // prompt) have GetInputIdsLength() <= threshold and would otherwise hit
-    // the kPage branch below — which has no dispatch hook — orphaning Decode.
-    if (kv_to_remote) {
-      return ForwardRequestType::kFlash;
-    }
-    // KUNLUN EAGLE3 draft_step=0 override: forced to flash so the draft's (n_accepted+1) new
-    // tokens attend the cached draft-KV prefix (extend), which KUNLUN paged cannot do (q==1 only).
-    // Placed after the remote checks so PD-disaggregation KV-remote semantics keep priority.
-    if (force_flash_attention) {
-      return ForwardRequestType::kFlash;
-    }
-    if (GetInputIdsLength() <= GetDecodeTokenNumThreshold() && kv_cached_token_num > 0) {
-      return ForwardRequestType::kPage;
-    } else {
-      return ForwardRequestType::kFlash;
-    }
+    return ClassifyForwardRequest(kv_from_remote, kv_to_remote, force_flash_attention, GetInputIdsLength(),
+                                  kv_cached_token_num > 0 ? static_cast<size_t>(kv_cached_token_num) : 0);
   }
 };
 

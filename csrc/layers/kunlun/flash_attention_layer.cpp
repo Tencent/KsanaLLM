@@ -196,12 +196,11 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
   // (len 与 batch_num 不一致) → ret=1，并令 wrapper 的 total_tokens_q=qlod[len-1] 读到脏值、findmax 越界。
   int qlod_len = static_cast<int>(batch_size) + 1;
 
-  // EXTEND vs pure prefill. p.block_table != nullptr marks the EAGLE3 draft draft_step=0 batch:
-  // kv = cached prefix (in the paged draft pool) + new tokens; q = the new-token suffix. The kernel
-  // (flash_attention_context_kv_cache) derives prefix_len = kvlod[i]-qlod[i] per seq, reads that
-  // prefix from k_cache/v_cache via block_table (non-causal), takes the new k/v from k_cont/v_cont
-  // (causal), and fuses the two by LSE. Pure prefill keeps kvlod==qlod, block_table==nullptr — the
-  // call is then byte-identical to the pre-extend behaviour.
+  // Non-null block_table selects cached extend for either the main-model or draft KV pool:
+  // kv = cached prefix + new tokens; q = the new-token suffix. Per-sequence prefix length is
+  // (kvlod[i+1]-kvlod[i]) - (qlod[i+1]-qlod[i]). The kernel reads the prefix from k_cache/v_cache
+  // via block_table (non-causal), takes new k/v from k_cont/v_cont (causal), and fuses them by LSE.
+  // Pure prefill aliases the kernel's KV lod to Q lod and leaves block_table unused.
   const bool extend = (p.block_table != nullptr);
 
   int32_t* kvlod_ptr;
@@ -220,11 +219,12 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
     kvlod_dev_ptr = p.kvlod_device->GetPtr<int32_t>();
     // 同 qlod_len：kvlod (dp_input_offset) 也只在 kFlash 分支推进，shape[0] 在混部时会多算 decode 请求。
     kvlod_len = static_cast<int>(batch_size) + 1;
-    k_cache_arg = k_cache;  // draft pool K base (p.k_cache_blocks_base, routed by use_draft_kv_pool_)
-    v_cache_arg = v_cache;  // draft pool V base
-    block_table_arg = p.block_table->GetPtr<int32_t>();
+    k_cache_arg = k_cache;
+    v_cache_arg = v_cache;
     block_size_arg = static_cast<int64_t>(block_token_num_);
-    max_blocks_arg = static_cast<int64_t>(atb_attention_attr_ptr[1]);  // max_num_blocks_per_query
+    max_blocks_arg = static_cast<int64_t>(p.max_blocks_per_seq);
+    const size_t table_layer_offset = layer_index_ * batch_size * p.max_blocks_per_seq;
+    block_table_arg = p.block_table->GetPtr<int32_t>() + table_layer_offset;
   } else {
     // 纯 prefill：kvlod 别名 qlod（无前缀，kv 跨度==q 跨度）。
     kvlod_ptr = qlod_ptr;

@@ -236,14 +236,16 @@ void StandardPagedAttentionMetaBuilder::PrepareDecodeRotary(PagedAttentionMeta& 
     standard_shared.rotary_embedding_pos.shape[0] += meta.rotary_embedding_pos.GetElementNumber();
   }
 #ifdef ENABLE_KUNLUN
-  // Capture skips rotary AddOne/H2D; DecodeForwardWithGraph H2Ds pos on compute before launch.
+  // Capture skips rotary AddOne/H2D; DecodeForwardWithGraph stages pos on the H2D stream and waits
+  // rotary_embedding_event before launch.
   if (config_.xpu_graph_mode && config_.graph_capturing) {
     const auto pos_end = rotary_pos_host.begin() + static_cast<std::ptrdiff_t>(total_input_len);
     standard_shared.decode_rotary_pos_cache.assign(rotary_pos_host.begin(), pos_end);
     return;
   }
 #endif
-  // Decode rotary H2D on compute in graph mode (side-stream wait can miss on Kunlun).
+  // Builder-side rotary write: the in-page +1 kernel stays on compute so it shares the replay FIFO;
+  // the per-step absolute upload is staged on H2D by UploadDecodeRotaryPos.
 #ifdef ENABLE_KUNLUN
   Stream& rotary_h2d_stream = config_.xpu_graph_mode ? config_.context->device->GetPrimaryComputeStream()
                                                      : config_.context->device->GetH2DStream();

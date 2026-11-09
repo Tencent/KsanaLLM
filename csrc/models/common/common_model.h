@@ -70,6 +70,10 @@ struct ModelRunConfig {
   bool return_hidden_states_before_norm = true;
 };
 
+#ifdef ENABLE_KUNLUN
+using XpuGraphExecKey = int;  // batch_size
+#endif
+
 // A common implement
 class CommonModel : public BaseModel, public ModelDelegate {
  public:
@@ -164,11 +168,11 @@ class CommonModel : public BaseModel, public ModelDelegate {
   bool xpu_graph_enabled_{false};
   // 流级失败（BeginCapture/EndCapture）才置位：此时 capture 机制本身不可用，全局降级为 eager。
   bool graph_replay_disabled_{false};
-  // 单图失败（Instantiate）只禁用对应 batch size，其余 bs 仍可正常捕获/回放。
-  std::unordered_set<int> graph_disabled_bs_;
+  // A per-batch_size failure (Instantiate) disables only that size; other sizes keep capturing/replaying.
+  std::unordered_set<XpuGraphExecKey> graph_disabled_keys_;
   std::vector<int> cuda_graph_bs_;
-  std::unordered_map<int, int> warmup_counts_;
-  std::unordered_map<int, void*> decode_graph_execs_;
+  std::unordered_map<XpuGraphExecKey, int> warmup_counts_;
+  std::unordered_map<XpuGraphExecKey, void*> decode_graph_execs_;
   static constexpr int kXpuGraphWarmupSteps = 3;
 #endif
 

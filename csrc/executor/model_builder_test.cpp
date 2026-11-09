@@ -246,3 +246,24 @@ TEST(ComputeExecutionSamplingTokenNumTest, SliceCrossesSharedBoundary) {
   req->request_target["logits"].slice_pos = {{1, 3}};
   EXPECT_EQ(ModelBuilder::ComputeExecutionSamplingTokenNum(req), 2u);
 }
+
+TEST(ReorderInferRequestsTest, UsesRemoteKvClassificationPriority) {
+  auto kv_from_remote = MakeReq();
+  kv_from_remote->req_id = 10;
+  kv_from_remote->forwarding_tokens = {1, 2, 3, 4, 5};
+  kv_from_remote->kv_cached_token_num = 4;
+  kv_from_remote->kv_from_remote = true;
+
+  auto kv_to_remote = MakeReq();
+  kv_to_remote->req_id = 20;
+  kv_to_remote->forwarding_tokens = {1, 2, 3, 4, 5};
+  kv_to_remote->kv_cached_token_num = 4;
+  kv_to_remote->pd_v2_decode_topology.stages.emplace_back();
+
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {kv_from_remote, kv_to_remote};
+  ModelBuilder(nullptr).ReorderInferRequests(reqs);
+
+  ASSERT_EQ(reqs.size(), 2u);
+  EXPECT_EQ(reqs[0]->req_id, kv_to_remote->req_id) << "kv_to_remote must remain in the Flash partition";
+  EXPECT_EQ(reqs[1]->req_id, kv_from_remote->req_id) << "kv_from_remote must remain in the Paged partition";
+}

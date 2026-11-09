@@ -107,8 +107,12 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
     total_input_len += req->forwarding_tokens->size();
   }
 
-  const size_t rotary_host_size =
-      config_.enable_blocked_multi_token_forwarding_kv ? meta.total_dp_input_ids_len : total_input_len;
+#ifdef ENABLE_KUNLUN
+  constexpr bool compact_cached_prefix = true;
+#else
+  const bool compact_cached_prefix = config_.enable_blocked_multi_token_forwarding_kv;
+#endif
+  const size_t rotary_host_size = compact_cached_prefix ? meta.total_dp_input_ids_len : total_input_len;
   std::vector<int64_t> rotary_mask_host(rotary_host_size, 1);
   std::vector<int64_t> rotary_pos_host(rotary_host_size);
   // DCP only (see StandardAttentionMeta::dcp_batch_indices): marks which row of this call's
@@ -146,7 +150,7 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
       // request's full new-token count (all ranks), matching PrepareCpFlashSlots' running_kv_offset.
       cp_running_base += req->GetInputIdsLength();
       ++cp_req_idx;
-    } else if (config_.enable_blocked_multi_token_forwarding_kv) {
+    } else if (compact_cached_prefix) {
       const size_t extend_len = req->GetInputIdsLength();
       KLLM_CHECK_WITH_INFO(rotary_host_idx + extend_len <= rotary_pos_host.size(), "Flash rotary row count overflow");
       std::iota(rotary_pos_host.begin() + rotary_host_idx,

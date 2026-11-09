@@ -101,15 +101,17 @@ class FlashAttentionLayer : public AttentionLayer {
     // HOST int32 cumulative q offsets [batch_size+1] (avoids per-layer D2H cumsum)
     const Tensor* qlod;
     // DEVICE mirror of qlod.
-    const Tensor* qlod_device;
-    // ── EXTEND (EAGLE3 draft, draft_step=0) ────────────────────────────────────────────────
-    // kvlod non-null => read the cached-KV prefix from the paged draft pool (q_seq_len != kv_seq_len).
-    // null => pure prefill: the layer aliases kvlod=qlod and leaves block_table unused (behaviour
-    // unchanged). block_size comes from block_token_num_; max_blocks_per_seq from atb_attention_attr[1];
-    // the kernel derives prefix_len = kvlod[i]-qlod[i] per seq, so no cachelod field is needed.
-    const Tensor* kvlod = nullptr;         // HOST  int32 [batch_size+1] = dp_input_offset_int32_host_tensor
+    const Tensor* qlod_device = nullptr;
+    // Non-null block_table selects cached extend with the supplied main-model or draft KV pool;
+    // both kvlod tensors and a positive max_blocks_per_seq are required. Otherwise, pure prefill
+    // aliases the kernel's KV lod to Q lod. block_size comes from block_token_num_.
+    // Full-KV offsets are cumulative: prefix_len = (kvlod[i+1]-kvlod[i]) - (qlod[i+1]-qlod[i]);
+    // no separate cachelod field is needed.
+    const Tensor* kvlod = nullptr;         // HOST int32 [batch_size+1] = dp_input_offset_int32_host_tensor
     const Tensor* kvlod_device = nullptr;  // DEVICE int32 [batch_size+1] = dp_input_offset_int32_tensor
-    const Tensor* block_table = nullptr;   // DEVICE int32 = draft_layers_block_table
+    const Tensor* block_table = nullptr;   // DEVICE int32 = draft_layers_block_table / layers_flash_block_table
+    // Actual block-table row stride; required for extend, unused when block_table is null.
+    size_t max_blocks_per_seq = 0;
     // Whether this prefill batch populates the kv-cache tensors.
     bool use_cache;
   };

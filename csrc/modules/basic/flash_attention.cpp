@@ -110,9 +110,11 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
                                std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& shared_buffer_tensors,
                                const AttentionForwardContext& forward_context, Tensor query_layernorm_weight,
                                Tensor key_layernorm_weight) {
+#ifndef ENABLE_KUNLUN
   if (reuse_prefix_caching_ && !enable_blocked_multi_token_forwarding_kv_) {
     AddAttentionPrefixCache(hidden_buffer_tensors_0, model_input, hidden_buffer_tensors_1, shared_buffer_tensors);
   }
+#endif
 
 #ifdef ENABLE_CUDA
   auto* typed_flash_layer = static_cast<FlashAttentionLayer*>(flash_attention_layer_.get());
@@ -192,33 +194,37 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
   // xfa max_seq hints (flash dp group), precomputed in model_input — replaces the layer's per-forward
   // HOST lod 逐差分. shape[14]=dp_multi_token_request_max_new_tokens (max q_len), shape[8]=
   // dp_multi_token_request_max_tokens (max total_len). Non-extend aliases kvlod≡qlod so max_seq_kv==
-  // max_seq_q==max q_len; extend (draft pool) uses the full prefix+new length (= max total_len).
+  // max_seq_q==max q_len; target and draft extend use the full prefix+new length (= max total_len).
   params.max_seq_q = static_cast<int>(fs.shape[14]);
-  params.max_seq_kv = use_draft_kv_pool_ ? static_cast<int>(fs.shape[8]) : static_cast<int>(fs.shape[14]);
   params.atb_attention_attr = &model_input->atb_attention_attr;
   params.query_layernorm_weight = &query_layernorm_weight;
   params.key_layernorm_weight = &key_layernorm_weight;
   params.qlod = &model_input->dp_prefill_q_offset_int32_host_tensor;
   params.qlod_device = &model_input->dp_prefill_q_offset_int32_tensor;
-  // EAGLE3 draft extend (draft_step=0): the draft processes (n_accepted+1) new tokens per request
-  // over a draft KV cache that already holds history. Feed the FULL kv-length cumsum (kvlod) and the
-  // draft block table so the flash kernel reads the cached prefix from the draft pool
-  // (prefix_len = kvlod-qlod). Gate on the draft pool: normal target prefill leaves these null, so
-  // the layer keeps kvlod==qlod and block_table unused (unchanged behaviour). qlod already accumulates
-  // the new-token count; kvlod (dp_input_offset) accumulates the full kv_cached+new length.
+  // Extend uses suffix-only Q/K/V with full KV offsets. Draft and target pools have independent
+  // block tables; plain prefill leaves these null and aliases kvlod to qlod.
   if (use_draft_kv_pool_) {
     params.kvlod = &model_input->dp_input_offset_int32_host_tensor;
     params.kvlod_device = &model_input->dp_input_offset_int32_tensor;
     params.block_table = &model_input->draft_layers_block_table;
+    params.max_blocks_per_seq = model_input->atb_attention_attr.GetPtr<uint64_t>()[1];
+  } else if (model_input->flash_max_blocks_per_seq_ > 0) {
+    params.kvlod = &model_input->dp_input_offset_int32_host_tensor;
+    params.kvlod_device = &model_input->dp_input_offset_int32_tensor;
+    params.block_table = &model_input->layers_flash_block_table;
+    params.max_blocks_per_seq = model_input->flash_max_blocks_per_seq_;
   }
+  params.max_seq_kv = params.block_table != nullptr ? static_cast<int>(fs.shape[8]) : params.max_seq_q;
   params.use_cache = forward_context.flag_tensor.GetPtr<bool>()[0];
   STATUS_CHECK_RETURN(typed_flash_layer->Forward(params, &hidden_buffer_tensors_1[0]));
 #endif
   std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
 
+#ifndef ENABLE_KUNLUN
   if (reuse_prefix_caching_ && !enable_blocked_multi_token_forwarding_kv_) {
     RemoveAttentionPrefixCache(hidden_buffer_tensors_0, model_input, hidden_buffer_tensors_1, shared_buffer_tensors);
   }
+#endif
 
   return Status();
 }

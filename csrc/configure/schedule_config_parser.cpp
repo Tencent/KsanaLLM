@@ -40,6 +40,17 @@
 
 namespace ksana_llm {
 
+static bool DisableCudaGraphForPrefixOrSplitFuse(bool enable_prefix_caching, size_t split_fuse_token_num) {
+  return (ACTIVE_DEVICE_TYPE != DEVICE_TYPE_KUNLUN && enable_prefix_caching) || split_fuse_token_num > 0;
+}
+
+static bool DisableCudaGraphForSpeculative(const BatchSchedulerConfig &batch_scheduler_config) {
+  return ACTIVE_DEVICE_TYPE == DEVICE_TYPE_KUNLUN &&
+         (batch_scheduler_config.enable_speculative_decoding || batch_scheduler_config.mtp_step_num > 0 ||
+          batch_scheduler_config.eagle3_step_num > 0 || batch_scheduler_config.ptp_step_num > 0 ||
+          batch_scheduler_config.dspark_block_size > 0);
+}
+
 // linear-attn（GDN/KDA）的默认 FA 块大小。state 快照在 FA 块末发布/恢复，所以快照边界就是这个值；
 // 它必须能被 KDA kernel 的 chunk（64）整除 —— 纯 linear-attn（无 MLA）在 blocked multi-token
 // forwarding 下会被抬到 256，256 同样是 64 的倍数。
@@ -306,6 +317,15 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.attn_cp_size", 1);
   runtime_config_.parallel_basic_config.dcp_size =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.dcp_size", 1);
+#ifdef ENABLE_KUNLUN
+  const auto &parallel_config = runtime_config_.parallel_basic_config;
+  KLLM_CHECK_WITH_INFO(
+      parallel_config.attn_data_parallel_size <= 1 && parallel_config.attn_cp_size <= 1 &&
+          parallel_config.dcp_size <= 1,
+      fmt::format("Kunlun does not support attention DP, CP or DCP: setting.global.attn_data_para_size={}, "
+                  "setting.global.attn_cp_size={}, setting.global.dcp_size={}; set these values to 1",
+                  parallel_config.attn_data_parallel_size, parallel_config.attn_cp_size, parallel_config.dcp_size));
+#endif
   runtime_config_.enable_full_shared_expert =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_full_shared_expert", false);
   runtime_config_.enable_fast_xbfp16_attn =
@@ -1135,12 +1155,16 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
     KLLM_LOG_INFO << "Global cache connector config parsed: " << global_cache_connector_config_.ToString();
   }
 
-  // Graph capture needs a decode-only table. Prefix / split-fuse rewrite it, so
-  // disable graph here (before return: tests and Environment call this first).
   if (runtime_config_.enable_cuda_graph &&
-      (cache_manager_config_.enable_prefix_caching || batch_scheduler_config_.split_fuse_token_num > 0)) {
+      DisableCudaGraphForPrefixOrSplitFuse(cache_manager_config_.enable_prefix_caching,
+                                           batch_scheduler_config_.split_fuse_token_num)) {
     KLLM_LOG_WARNING << "[XPU Graph] enable_cuda_graph conflicts with prefix cache / "
                         "split-fuse; disabling graph.";
+    runtime_config_.enable_cuda_graph = false;
+    runtime_config_.cuda_graph_bs.clear();
+  }
+  if (runtime_config_.enable_cuda_graph && DisableCudaGraphForSpeculative(batch_scheduler_config_)) {
+    KLLM_LOG_WARNING << "[XPU Graph] enable_cuda_graph conflicts with speculative decoding; disabling graph.";
     runtime_config_.enable_cuda_graph = false;
     runtime_config_.cuda_graph_bs.clear();
   }
@@ -1844,10 +1868,17 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
                                      batch_scheduler_config_.split_fuse_token_num, block_token_num, block_token_num));
   }
 
-  // Prefix is finalized here (includes split-fuse). Same mutex as ParseScheduleConfig.
-  if (runtime_config_.enable_cuda_graph && runtime_config_.enable_prefix_caching) {
+  // Re-check after model-specific prefix and speculative settings are finalized.
+  if (runtime_config_.enable_cuda_graph &&
+      DisableCudaGraphForPrefixOrSplitFuse(runtime_config_.enable_prefix_caching,
+                                           batch_scheduler_config_.split_fuse_token_num)) {
     KLLM_LOG_WARNING << "[XPU Graph] enable_cuda_graph conflicts with prefix cache / "
                         "split-fuse; disabling graph.";
+    runtime_config_.enable_cuda_graph = false;
+    runtime_config_.cuda_graph_bs.clear();
+  }
+  if (runtime_config_.enable_cuda_graph && DisableCudaGraphForSpeculative(batch_scheduler_config_)) {
+    KLLM_LOG_WARNING << "[XPU Graph] enable_cuda_graph conflicts with speculative decoding; disabling graph.";
     runtime_config_.enable_cuda_graph = false;
     runtime_config_.cuda_graph_bs.clear();
   }

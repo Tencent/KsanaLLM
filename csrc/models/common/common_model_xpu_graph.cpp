@@ -27,21 +27,23 @@ struct XpuGraphCaptureScope {
   XpuGraphCaptureScope& operator=(const XpuGraphCaptureScope&) = delete;
 };
 
-// Re-arm H2D waits on compute before every launch (capture cannot record them).
+// Re-arm, before every replay, the cross-stream waits eager records and capture cannot contain.
+// KUNLUN DMA is not ordered against the kernel queue, so an un-waited H2D pack can land after the
+// graph's embed/attention kernels already read the buffer.
 void WaitGraphPrepareEvents(ForwardingContext& forwarding_context) {
   auto compute_stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
   auto model_input = forwarding_context.GetModelInput();
-  // Paged attention/kpool metas can be uploaded on H2D while the ATB pack
-  // takes the compute-stream AddOne shortcut. Re-arm this once per replay,
-  // never once per layer or as a host synchronization.
+  // ParseFromRequests records this event after the per-step paged attention/kpool H2D metadata.
+  // Order consumers on compute without a per-layer wait or host synchronization.
   StreamWaitEvent(compute_stream, model_input->graph_meta_h2d_event);
-  // Decode does not upload kv_list; skip that wait. Rotary/pack on compute: FIFO.
   if (model_input->h2d_atb_wait_h2d_stream_) {
     StreamWaitEvent(compute_stream, model_input->h2d_atb_event);
   }
-  // FastPath already waits input_ids_event; FastPath-off pack is on compute (skip same-stream wait).
-  if (!FastPathController::GetInstance().IsEnabledAtStartup() && model_input->input_ids_wait_h2d_stream_) {
+  if (model_input->input_ids_wait_h2d_stream_) {
     StreamWaitEvent(compute_stream, model_input->input_ids_event);
+  }
+  if (model_input->rotary_embedding_wait_h2d_stream_) {
+    StreamWaitEvent(compute_stream, model_input->rotary_embedding_event);
   }
 }
 
@@ -52,9 +54,13 @@ Status CommonModel::DecodeForwardWithGraph(std::shared_ptr<ksana_llm::BaseWeight
   // Capture after warmup. TP=1: embed+layers+lm_head. TP>1: layers only (AllGather not graph-safe).
   ForwardingContext& forwarding_context = *forwarding_context_;
   const int cur_bs = static_cast<int>(forwarding_context.GetModelInput()->batch_size);
-  const bool bs_wanted = std::find(cuda_graph_bs_.begin(), cuda_graph_bs_.end(), cur_bs) != cuda_graph_bs_.end() &&
-                         graph_disabled_bs_.count(cur_bs) == 0;
   const bool full_forward = forwarding_context.GetModelCommunicator() == nullptr && run_mode == RunMode::kMain;
+  // run_mode must be kMain and model_input_slot must be 0 here — see the XpuGraphExecKey comment in
+  // common_model.h for why both are guaranteed by schedule_config_parser's graph x speculative/
+  // build-ahead guards rather than re-checked per call.
+  const XpuGraphExecKey graph_key = cur_bs;
+  const bool bs_wanted = std::find(cuda_graph_bs_.begin(), cuda_graph_bs_.end(), cur_bs) != cuda_graph_bs_.end() &&
+                         graph_disabled_keys_.count(graph_key) == 0;
 
   auto run_embed = [&]() -> Status {
     if (!context_->global->IsDistributedWorker() ||
@@ -123,6 +129,15 @@ Status CommonModel::DecodeForwardWithGraph(std::shared_ptr<ksana_llm::BaseWeight
     return Status();
   };
 
+  // XpuGraphExecKey is keyed on batch_size alone (see common_model.h), which is only sound while
+  // run_mode is always kMain and ModelInput slot is always 0. Both are config-level invariants;
+  // re-check them here so a regression degrades to eager instead of replaying a wrong-shaped graph.
+  // IsEnabledAtStartup() is redundant belt-and-suspenders: FastPathController::Init already disables
+  // build-ahead when graph is on, so it is always false here (kept for a future Init reordering).
+  if (run_mode != RunMode::kMain || FastPathController::GetInstance().IsEnabledAtStartup()) {
+    return run_eager();
+  }
+
   if (!bs_wanted) {
     return run_eager();
   }
@@ -130,7 +145,7 @@ Status CommonModel::DecodeForwardWithGraph(std::shared_ptr<ksana_llm::BaseWeight
   cudaStream_t xpu_stream =
       static_cast<cudaStream_t>(forwarding_context.GetContext()->device->GetPrimaryComputeStream().Get());
 
-  auto exec_it = decode_graph_execs_.find(cur_bs);
+  auto exec_it = decode_graph_execs_.find(graph_key);
   if (exec_it != decode_graph_execs_.end()) {
     if (!full_forward) {
       STATUS_CHECK_RETURN(run_embed());
@@ -144,10 +159,11 @@ Status CommonModel::DecodeForwardWithGraph(std::shared_ptr<ksana_llm::BaseWeight
     return Status();
   }
 
-  int& warmup = warmup_counts_[cur_bs];
+  int& warmup = warmup_counts_[graph_key];
   if (warmup < kXpuGraphWarmupSteps) {
     warmup++;
-    KLLM_LOG_DEBUG << "[XPU Graph] bs=" << cur_bs << " warmup " << warmup << "/" << kXpuGraphWarmupSteps;
+    KLLM_LOG_DEBUG << "[XPU Graph] bs=" << cur_bs << " full_forward=" << full_forward << " warmup " << warmup << "/"
+                   << kXpuGraphWarmupSteps;
     return run_eager();
   }
 
@@ -206,13 +222,13 @@ Status CommonModel::DecodeForwardWithGraph(std::shared_ptr<ksana_llm::BaseWeight
   cudaGraphDestroy(graph);
 
   if (err != cudaSuccess || exec == nullptr) {
-    KLLM_LOG_WARNING << "[XPU Graph] cudaGraphInstantiate failed for bs=" << cur_bs << " ("
-                     << cudaGetErrorString(err) << "), disabling graph for this batch size only.";
-    graph_disabled_bs_.insert(cur_bs);
+    KLLM_LOG_WARNING << "[XPU Graph] cudaGraphInstantiate failed for bs=" << cur_bs << " (" << cudaGetErrorString(err)
+                     << "), disabling graph for this execution identity only.";
+    graph_disabled_keys_.insert(graph_key);
     return full_forward ? run_eager() : run_after_failed_layers_capture();
   }
 
-  decode_graph_execs_[cur_bs] = static_cast<void*>(exec);
+  decode_graph_execs_[graph_key] = static_cast<void*>(exec);
   KLLM_LOG_INFO << "[XPU Graph] captured bs=" << cur_bs << ", total_captured=" << decode_graph_execs_.size()
                 << "/" << cuda_graph_bs_.size() << ", launching first replay";
   STATUS_CHECK_RETURN(launch_replay(exec, xpu_stream));

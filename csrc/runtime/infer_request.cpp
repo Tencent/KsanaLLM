@@ -347,7 +347,7 @@ void InferRequest::RetireChunkedReqs() {
   KLLM_CHECK(accepted_tokens.empty());
   KLLM_CHECK(draft_tokens.size() == 0);
 
-  kv_cached_token_num = forwarding_tokens.size();
+  SetKvCachedTokenNum(forwarding_tokens.size());
   remaining_workload_.generated_token_num = 0;
   remaining_workload_.draft_token_num = 0;
   planning_workload_.Reset();
@@ -432,8 +432,9 @@ bool InferRequest::UpdateAfterInflightTaskFinished() {
     output_mutex.unlock();
   }
   // The replacement token is the query of the newer in-flight decode step;
-  // it becomes cached only after that step executes.
-  kv_cached_token_num = fast_path_placeholder_consumed ? fast_path_placeholder_pos : forwarding_tokens.size();
+  // it becomes cached only after that step executes. SetKvCachedTokenNum also
+  // keeps prefix_cache_len in sync for GetType / skip.
+  SetKvCachedTokenNum(fast_path_placeholder_consumed ? fast_path_placeholder_pos : forwarding_tokens.size());
 
   // generated token and draft token are new workload to be processed
   remaining_workload_.generated_token_num = generated_tokens.size();

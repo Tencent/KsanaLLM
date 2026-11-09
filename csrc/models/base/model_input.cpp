@@ -192,7 +192,7 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   size_t max_blocks_per_seq =
       (max_seq_len + runtime_config.spec_extra_kv_tokens + block_token_num - 1) / block_token_num;
 #ifdef ENABLE_KUNLUN
-  xpu_graph_mode_ = runtime_config_.enable_cuda_graph && !runtime_config_.enable_prefix_caching;
+  xpu_graph_mode_ = runtime_config_.enable_cuda_graph;
   if (xpu_graph_mode_ && std::getenv("DISABLE_XPU_GRAPH") != nullptr) {
     xpu_graph_mode_ = false;
   }
@@ -381,6 +381,11 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   valid_batch_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<uint64_t>(max_batch_size)});
   layers_block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
                               {static_cast<uint64_t>(layer_num_on_node_), static_cast<uint64_t>(max_block_table_cols)});
+#  ifdef ENABLE_KUNLUN
+  layers_flash_block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                    {static_cast<uint64_t>(layer_num_on_node_), max_block_table_cols});
+  layers_flash_block_table_host.reserve(layer_num_on_node_ * max_block_table_cols);
+#  endif
   // EAGLE3 draft pool ATB tensors: single layer; same capacity conventions as their target counterparts.
   if (block_cache_layout_->IsBlockCacheTypeExist("draft-kv-cache")) {
     draft_layers_slot_mapping =
@@ -1194,6 +1199,53 @@ bool ModelInput::PrepareMixedDecodeBlockTable(const std::vector<ForwardRequest>&
   return true;
 }
 
+#  ifdef ENABLE_KUNLUN
+void ModelInput::PrepareCachedFlashBlockTable(const std::vector<ForwardRequest>& forward_reqs) {
+  flash_max_blocks_per_seq_ = 0;
+  size_t flash_batch_size = 0;
+  bool has_cached_prefix = false;
+  for (const auto& req : forward_reqs) {
+    if (req.attn_dp_group_id != attn_dp_group_id_ || req.GetType() != ForwardRequestType::kFlash) {
+      continue;
+    }
+    ++flash_batch_size;
+    has_cached_prefix |= req.GetSkipTokenNum() > 0;
+    flash_max_blocks_per_seq_ = std::max(flash_max_blocks_per_seq_, req.atb_kv_cache_base_blk_ids.size());
+  }
+  if (!has_cached_prefix) {
+    flash_max_blocks_per_seq_ = 0;
+    return;
+  }
+  KLLM_CHECK_WITH_INFO(flash_max_blocks_per_seq_ > 0, "Cached Flash requires a nonempty block table");
+  const size_t table_size = layer_num_on_node_ * flash_batch_size * flash_max_blocks_per_seq_;
+  KLLM_CHECK_WITH_INFO(table_size * sizeof(int32_t) <= layers_flash_block_table.GetTotalBytes(),
+                       "Cached Flash block table exceeds allocated capacity");
+  layers_flash_block_table_host.assign(table_size, block_table_unused_id_);
+  size_t flash_idx = 0;
+  for (const auto& req : forward_reqs) {
+    if (req.attn_dp_group_id != attn_dp_group_id_ || req.GetType() != ForwardRequestType::kFlash) {
+      continue;
+    }
+    const auto& block_ids = req.atb_kv_cache_base_blk_ids;
+    KLLM_CHECK_WITH_INFO(
+        block_ids.size() * runtime_config_.attn_backend_config.block_token_num >= req.GetSkipTokenNum(),
+        "Cached Flash prefix exceeds available KV blocks");
+    for (size_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
+      int32_t* row =
+          layers_flash_block_table_host.data() + (layer_idx * flash_batch_size + flash_idx) * flash_max_blocks_per_seq_;
+      for (size_t block_idx = 0; block_idx < block_ids.size(); ++block_idx) {
+        row[block_idx] = block_ids[block_idx] + static_cast<int32_t>(layer_idx);
+      }
+      // Empty columns are layer L's dummy page: same base id + layer_idx rule as the real columns.
+      std::fill(row + block_ids.size(), row + flash_max_blocks_per_seq_, static_cast<int32_t>(layer_idx));
+    }
+    ++flash_idx;
+  }
+  MemcpyAsync(layers_flash_block_table.GetPtr<void>(), layers_flash_block_table_host.data(),
+              table_size * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
+}
+#  endif
+
 // ATB per-token slot convention shared by PrepareATBKVCache and PrepareATBDraftKVCache (the draft
 // path is the num_layers=1 / layer_stride=0 specialization):
 // slot = (pages[block_of_token] + layer_idx) * block_token_num + inner, at req-major column
@@ -1220,6 +1272,9 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
   if (base_cfg_->dsv41_attn != nullptr) {
     return;
   }
+#  ifdef ENABLE_KUNLUN
+  PrepareCachedFlashBlockTable(forward_reqs);
+#  endif
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager = forward_reqs.front().block_allocator_manager;
 
   const auto block_allocator_group = block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id_);
@@ -1340,6 +1395,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
   bool did_table_h2d = false;
   if (is_multi_token_forward) {
     decode_seq_len_cache_.clear();
+    block_table_cache_sig_.clear();
     layers_slot_mapping_host.assign(layer_num_on_node_ * slot_mapping_dim_1, 0);
     size_t layers_slot_mapping_offset = 0;
     for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
@@ -1366,16 +1422,36 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
   } else {
     // Signature of everything that determines layers_block_table_host content (and its batch_size-dependent
     // stride). Unchanged blk_ids: skip host rebuild and H2D (graph captures the pointer).
-    // Prefix/CoW is not in the signature. Parser already turns graph off if prefix/split-fuse is on.
     bool block_table_unchanged = false;
     std::vector<int32_t> sig;
-    sig.reserve(static_cast<size_t>(batch_size) + 1);
+    sig.reserve(static_cast<size_t>(batch_size) + 3);
     sig.push_back(static_cast<int32_t>(batch_size));
+    const uint64_t table_width = static_cast<uint64_t>(max_num_blocks_per_query);
+    sig.push_back(static_cast<int32_t>(table_width));
+    sig.push_back(static_cast<int32_t>(table_width >> 32));
     for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
       if (forward_reqs[f_req_idx].attn_dp_group_id == attn_dp_group_id_) {
-        const auto& blk_ids = forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids;
-        sig.push_back(static_cast<int32_t>(blk_ids.size()));
-        sig.insert(sig.end(), blk_ids.begin(), blk_ids.end());
+        const auto& req = forward_reqs[f_req_idx];
+        const auto& blk_ids = req.atb_kv_cache_base_blk_ids;
+        sig.push_back(static_cast<int32_t>(f_req_idx));
+        const uint64_t req_id = static_cast<uint64_t>(req.req_id);
+        sig.push_back(static_cast<int32_t>(req_id));
+        sig.push_back(static_cast<int32_t>(req_id >> 32));
+        // Dummy pad ids carry no content: on Kunlun `block_table_unused_id_ == 0` and physical page 0
+        // is reserved, so only non-zero ids are shareable.
+        if (block_table_unused_id_ == 0) {
+          size_t shareable_n = 0;
+          for (int32_t id : blk_ids) {
+            if (id != 0) ++shareable_n;
+          }
+          sig.push_back(static_cast<int32_t>(shareable_n));
+          for (int32_t id : blk_ids) {
+            if (id != 0) sig.push_back(id);
+          }
+        } else {
+          sig.push_back(static_cast<int32_t>(blk_ids.size()));
+          sig.insert(sig.end(), blk_ids.begin(), blk_ids.end());
+        }
       }
     }
     block_table_unchanged = !block_table_cache_sig_.empty() && block_table_cache_sig_ == sig;
@@ -1480,9 +1556,10 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
   last_token_index_tensor.shape = {batch_size};
   context_len_device.shape = {batch_size};
 
-  // One H2D of last_token + seq_len + slot_mapping, or in-page device +1 (same pinned pointers).
-  Stream& pack_stream = (xpu_graph_mode_ && !is_multi_token_forward) ? context_->device->GetPrimaryComputeStream()
-                                                                     : context_->device->GetH2DStream();
+  // DMA packs stay on H2D; only the in-page AddOne kernels run on compute during graph decode.
+  const bool pack_addone_on_compute = xpu_graph_mode_ && !is_multi_token_forward && can_device_inc;
+  Stream& pack_stream = pack_addone_on_compute ? context_->device->GetPrimaryComputeStream()
+                                               : context_->device->GetH2DStream();
   if (can_device_inc) {
 #  ifdef ENABLE_KUNLUN
     XpuAddOneI32(pack_stream.Get(), context_len_device.GetPtr<int32_t>(), static_cast<int64_t>(batch_size));
@@ -1510,11 +1587,10 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
     const size_t transfer_bytes = layout.header_bytes + slot_bytes;
     MemcpyAsync(atb_kv_pack_device_.GetPtr<void>(), host_pack, transfer_bytes, MEMCPY_HOST_TO_DEVICE, pack_stream);
   }
-  // Record event; compute waits only if it was on the H2D stream (table copy / prefill pack).
-  const bool wait_h2d = did_table_h2d || is_multi_token_forward || !xpu_graph_mode_;
-  EventRecord(h2d_atb_event, wait_h2d ? context_->device->GetH2DStream() : pack_stream);
+  // valid_batch is uploaded on H2D every step, including the in-page AddOne path.
+  EventRecord(h2d_atb_event, context_->device->GetH2DStream());
   // 昇腾仍用 ParseFromRequests 里的 D2H StreamSynchronize；只有昆仑靠这个 event。
-  h2d_atb_wait_h2d_stream_ = wait_h2d && enable_h2d_atb_event_;
+  h2d_atb_wait_h2d_stream_ = enable_h2d_atb_event_;
 #  ifdef ENABLE_KUNLUN
   // Opt-in T2b probe: device context_len vs host seq. Default off.
   // Set KLLM_KUNLUN_D2H_CTXLEN=1. Syncs pack_stream then D2H; graph-off pack is H2D.
@@ -2194,9 +2270,7 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
                    layout.total_pack_bytes - layout.meta_pack_bytes);
 
     const size_t transfer_bytes = layout.meta_pack_bytes + input_ids_bytes;
-    Stream& pack_h2d_stream = (xpu_graph_mode_ && multi_token_request_num == 0)
-                                  ? context_->device->GetPrimaryComputeStream()
-                                  : GetParseH2DStream();
+    Stream& pack_h2d_stream = GetParseH2DStream();
     MemcpyAsync(input_pack_device_.GetPtr<void>(), host_pack, transfer_bytes, MEMCPY_HOST_TO_DEVICE, pack_h2d_stream);
   }
 
@@ -2207,21 +2281,15 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
   }
   KLLM_LOG_DEBUG << "attn_dp_group_offsets_ " << attn_dp_group_offsets_;
 
-  // Decode-graph input_ids 走 compute stream，让 replay FIFO 看见。其它后端 xpu_graph_mode_ 为 false。
-  const bool ids_on_h2d = !(xpu_graph_mode_ && multi_token_request_num == 0);
-  Stream& ids_event_stream = ids_on_h2d ? GetParseH2DStream() : context_->device->GetPrimaryComputeStream();
-  EventRecord(input_ids_event, ids_event_stream);
-  input_ids_wait_h2d_stream_ = ids_on_h2d;
+  EventRecord(input_ids_event, GetParseH2DStream());
+  input_ids_wait_h2d_stream_ = true;
 #if defined(ENABLE_ACL)
   // ACL: keep the historical host sync — cross-stream event ordering has not been
   // validated on this platform.
   StreamSynchronize(GetParseH2DStream());
 #elif defined(ENABLE_KUNLUN)
-  // Decode-graph copies are on compute (FIFO). Prefill H2D; FORCE_H2D_SYNC is the hatch.
 #  ifdef KLLM_KUNLUN_FORCE_H2D_SYNC
-  if (!(xpu_graph_mode_ && multi_token_request_num == 0)) {
-    StreamSynchronize(GetParseH2DStream());
-  }
+  StreamSynchronize(GetParseH2DStream());
 #  endif
 #endif
 }
@@ -2298,6 +2366,7 @@ void ModelInput::SetGraphCapturing(bool capturing) {
 
 #ifdef ENABLE_KUNLUN
 void ModelInput::UploadDecodeRotaryPos(const std::vector<ForwardRequest>& forward_reqs) {
+  rotary_embedding_wait_h2d_stream_ = false;
   if (!xpu_graph_mode_ || graph_rotary_pos_buf.GetPtr<void>() == nullptr || shared_attention_meta == nullptr) {
     return;
   }
@@ -2332,12 +2401,13 @@ void ModelInput::UploadDecodeRotaryPos(const std::vector<ForwardRequest>& forwar
               req.kv_cached_token_num + pos_offset);
     rotary_data_offset += input_len;
   }
-  Stream& rotary_stream = context_->device->GetPrimaryComputeStream();
+  Stream& rotary_stream = context_->device->GetH2DStream();
   MemcpyAsync(graph_rotary_pos_buf.GetPtr<void>(), rotary_pos_host.data(), sizeof(int64_t) * total_input_len,
               MEMCPY_HOST_TO_DEVICE, rotary_stream);
   const auto pos_end = rotary_pos_host.begin() + static_cast<std::ptrdiff_t>(total_input_len);
   standard->decode_rotary_pos_cache.assign(rotary_pos_host.begin(), pos_end);
   EventRecord(rotary_embedding_event, rotary_stream);
+  rotary_embedding_wait_h2d_stream_ = true;
 }
 #endif
 

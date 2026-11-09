@@ -185,6 +185,14 @@ TEST_F(FastPathControllerTest, XgrammarDisablesBuildAheadForBothSchedulers) {
   }
 }
 
+TEST_F(FastPathControllerTest, CudaGraphDisables) {
+  FastPathConfigFixture f;
+  f.runtime_cfg.enable_cuda_graph = true;
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
+  EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
+  EXPECT_NE(FastPathController::GetInstance().DisableReason().find("enable_cuda_graph"), std::string::npos);
+}
+
 TEST_F(FastPathControllerTest, SplitFuseDisables) {
   FastPathConfigFixture f;
   f.sched_cfg.split_fuse_token_num = 256;

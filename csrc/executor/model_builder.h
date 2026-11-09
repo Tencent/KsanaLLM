@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include "runtime/forward_request.h"
 #include "runtime/model_input.h"
 #include "runtime/schedule_output.h"
 #include "utils/status.h"
@@ -33,7 +34,7 @@ class ModelBuilder {
   void ReorderInferRequests(std::vector<T> &reqs, bool replay_prefill = false) {
     // Due to the different calculation logic used for multi-token and single-token in the Attention layer,
     // the requests are first sorted to utilize contiguous space for accelerated inference.
-    std::sort(reqs.begin(), reqs.end(), [this, replay_prefill](const auto &a, const auto &b) {
+    std::sort(reqs.begin(), reqs.end(), [replay_prefill](const auto &a, const auto &b) {
       // For dp case, the order is: [group1_prefill, group1_decode, group2_prefill, group2_decode, ...]
       // NOTE: prefill may appear after decode (if they are in different dp groups)
       if (a->attn_dp_group_id != b->attn_dp_group_id) {
@@ -51,19 +52,20 @@ class ModelBuilder {
       // For non-dp case, the order is: [prefill, decode]
       const size_t a_length = get_vec_size(a->forwarding_tokens);
       const size_t b_length = get_vec_size(b->forwarding_tokens);
-      const size_t a_token_num = replay_prefill
-                                     ? a_length - ComputeSkipTokenNum(a_length, a->kv_cached_token_num,
-                                                                      a->prefix_cache_len)
-                                     : a_length - a->kv_cached_token_num;
-      const size_t b_token_num = replay_prefill
-                                     ? b_length - ComputeSkipTokenNum(b_length, b->kv_cached_token_num,
-                                                                      b->prefix_cache_len)
-                                     : b_length - b->kv_cached_token_num;
+      const size_t a_token_num = a_length - ComputeSkipTokenNum(a_length, a->kv_cached_token_num, a->prefix_cache_len);
+      const size_t b_token_num = b_length - ComputeSkipTokenNum(b_length, b->kv_cached_token_num, b->prefix_cache_len);
 
-      const bool is_a_decode = !(replay_prefill && a->infer_stage == InferStage::kContext) &&
-                               a_token_num <= GetDecodeTokenNumThreshold() && a->kv_cached_token_num > 0;
-      const bool is_b_decode = !(replay_prefill && b->infer_stage == InferStage::kContext) &&
-                               b_token_num <= GetDecodeTokenNumThreshold() && b->kv_cached_token_num > 0;
+      // kNextN bypasses this sorter, so its later whole-batch force_flash_attention override is intentionally false
+      // here. All remaining routing priorities are identical to ForwardRequest::GetType(), including the
+      // replay_prefill force-flash flag, which must enter ClassifyForwardRequest so remote-KV still wins.
+      const bool replay_force_flash_a = replay_prefill && a->infer_stage == InferStage::kContext;
+      const bool replay_force_flash_b = replay_prefill && b->infer_stage == InferStage::kContext;
+      const bool is_a_decode =
+          ClassifyForwardRequest(a->kv_from_remote, !a->pd_v2_decode_topology.empty(), replay_force_flash_a,
+                                 a_token_num, a->kv_cached_token_num) == ForwardRequestType::kPage;
+      const bool is_b_decode =
+          ClassifyForwardRequest(b->kv_from_remote, !b->pd_v2_decode_topology.empty(), replay_force_flash_b,
+                                 b_token_num, b->kv_cached_token_num) == ForwardRequestType::kPage;
 
       if (is_a_decode == is_b_decode) {
         // Both prefill or decode, sort the infer_reqs list based on a_token_num and b_token_num,

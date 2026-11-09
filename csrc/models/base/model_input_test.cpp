@@ -1160,14 +1160,29 @@ class ATBKVCacheTestBase : public testing::Test {
     {
       std::ofstream config_json(std::filesystem::path(temp_model_dir_) / "config.json");
       config_json << "{\n";
-      config_json << "  \"architectures\": [\"DeepseekV3ForCausalLM\"],\n";
-      config_json << "  \"model_type\": \"deepseek_v3\",\n";
-      config_json << "  \"torch_dtype\": \"bfloat16\",\n";
-      config_json << "  \"hidden_size\": 7168,\n";
-      config_json << "  \"num_attention_heads\": 64,\n";  // -> model_config.head_num == 64
-      config_json << "  \"num_hidden_layers\": 4,\n";     // 少量层即可，单测按 layer_num_on_node_ 动态取值
-      config_json << "  \"kv_lora_rank\": 512,\n";        // -> mla_config.kv_lora_rank == 512
-      config_json << "  \"max_position_embeddings\": 4096\n";
+      if (use_qwen_mha_config_) {
+        config_json << "  \"architectures\": [\"Qwen3ForCausalLM\"],\n";
+        config_json << "  \"model_type\": \"qwen3\",\n";
+        config_json << "  \"torch_dtype\": \"bfloat16\",\n";
+        config_json << "  \"hidden_size\": 512,\n";
+        config_json << "  \"intermediate_size\": 1024,\n";
+        config_json << "  \"num_attention_heads\": 4,\n";
+        config_json << "  \"num_key_value_heads\": 2,\n";
+        config_json << "  \"head_dim\": 128,\n";
+        config_json << "  \"vocab_size\": 1024,\n";
+        config_json << "  \"rms_norm_eps\": 0.000001,\n";
+        config_json << "  \"num_hidden_layers\": 4,\n";
+        config_json << "  \"max_position_embeddings\": 4096\n";
+      } else {
+        config_json << "  \"architectures\": [\"DeepseekV3ForCausalLM\"],\n";
+        config_json << "  \"model_type\": \"deepseek_v3\",\n";
+        config_json << "  \"torch_dtype\": \"bfloat16\",\n";
+        config_json << "  \"hidden_size\": 7168,\n";
+        config_json << "  \"num_attention_heads\": 64,\n";  // -> model_config.head_num == 64
+        config_json << "  \"num_hidden_layers\": 4,\n";  // 少量层即可，单测按 layer_num_on_node_ 动态取值
+        config_json << "  \"kv_lora_rank\": 512,\n";     // -> mla_config.kv_lora_rank == 512
+        config_json << "  \"max_position_embeddings\": 4096\n";
+      }
       config_json << "}\n";
     }
 
@@ -1190,6 +1205,9 @@ class ATBKVCacheTestBase : public testing::Test {
         yaml << "    enable_cuda_graph: false\n";
       }
       yaml << "  batch_scheduler:\n";
+      if (use_qwen_mha_config_) {
+        yaml << "    enable_auto_prefix_cache: true\n";
+      }
       yaml << "    max_step_tokens: 4096\n";
       yaml << "    max_batch_size: 32\n";
       yaml << "    max_token_len: 4096\n";
@@ -1277,6 +1295,7 @@ class ATBKVCacheTestBase : public testing::Test {
  protected:
   // graph 相关用例在派生类构造函数中置 true（先于 SetUp 执行），SetUp 生成 yaml 时据此开启 XPU graph。
   bool enable_graph_mode_ = false;
+  bool use_qwen_mha_config_ = false;
   std::unique_ptr<ModelInput> model_input;
   std::string temp_yaml_path_;
   std::string temp_model_dir_;
@@ -1785,7 +1804,7 @@ TEST_F(ATBKVCacheGraphTest, PrepareATBKVCacheInPageSlotDeviceIncSkipsHostRebuild
   EXPECT_EQ(model_input->layers_slot_mapping_host, std::vector<SlotT>(first_slots.size(), poison))
       << "in-page seq_len+1 must skip rebuilding layers_slot_mapping_host";
 #  ifdef ENABLE_KUNLUN
-  EXPECT_FALSE(model_input->h2d_atb_wait_h2d_stream_) << "in-page graph AddOne runs on compute; skip H2D-stream wait";
+  EXPECT_TRUE(model_input->h2d_atb_wait_h2d_stream_) << "in-page AddOne still waits for valid_batch on H2D";
 #  endif
 
 #  ifdef ENABLE_KUNLUN
@@ -2272,4 +2291,181 @@ TEST_F(ModelInputTest, PrepareBatchSharedTest) {
   }
 }
 
+#ifdef ENABLE_KUNLUN
+class QwenMhaPrefixTest : public ATBKVCacheTest {
+ protected:
+  void SetUp() override {
+    use_qwen_mha_config_ = true;
+    ATBKVCacheTest::SetUp();
+    auto group = std::make_shared<MockBlockAllocatorGroupForATB>(10, reinterpret_cast<void*>(0x1000000));
+    BlockAllocatorGroupCreationFunc create_group =
+        [group](const BlockAllocatorGroupConfig&, std::shared_ptr<MemoryAllocatorInterface>,
+                std::shared_ptr<Context>, BlockAllocatorCreationFunc) { return group; };
+    block_manager_ = std::make_shared<BlockAllocatorManager>(
+        false, BlockAllocatorManagerConfig{{0, group->GetBlockAllocatorGroupConfig()}}, nullptr,
+        model_input->context_, nullptr, create_group);
+  }
+
+  ForwardRequest MakeRequest(int64_t req_id, std::vector<int>& tokens, size_t cached, std::vector<int32_t> blocks) {
+    ForwardRequest req{};
+    req.req_id = req_id;
+    req.infer_stage = InferStage::kContext;
+    req.forwarding_tokens = std::make_shared<std::vector<int>>(tokens);
+    req.block_allocator_manager = block_manager_;
+    req.flexible_cached_copy_tasks = &empty_flexible_tasks_;
+    req.kv_cached_token_num = cached;
+    req.prefix_cache_len = cached;
+    req.sampling_token_num = 1;
+    req.own_logits_row_num = 1;
+    req.atb_kv_cache_base_blk_ids = std::move(blocks);
+    return req;
+  }
+
+  std::shared_ptr<BlockAllocatorManager> block_manager_;
+  std::vector<FlexibleCachedCopyTask> empty_flexible_tasks_;
+};
+
+TEST_F(QwenMhaPrefixTest, SuffixOneUsesPagedAttention) {
+  ASSERT_EQ(model_input->base_cfg_->mla, nullptr);
+  ASSERT_FALSE(model_input->builder_config_->enable_blocked_multi_token_forwarding_kv);
+  std::vector<int> tokens(65, 1);
+  auto req = MakeRequest(101, tokens, 64, {0, 4});
+  ASSERT_EQ(req.GetType(), ForwardRequestType::kPage);
+  model_input->PrepareATBKVCache({req}, false);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  EXPECT_EQ(model_input->flash_max_blocks_per_seq_, 0u);
+  const uint64_t* attr = model_input->atb_attention_attr.GetPtr<uint64_t>();
+  EXPECT_EQ(attr[0], 1);
+  EXPECT_EQ(attr[1], 2);
+  for (size_t layer_idx = 0; layer_idx < model_input->layer_num_on_node_; ++layer_idx) {
+    EXPECT_EQ(model_input->layers_slot_mapping_host[layer_idx], (4 + layer_idx) * 64);
+  }
+  EXPECT_EQ(model_input->context_len_host.GetPtr<int32_t>()[0], 65);
+}
+
+TEST_F(QwenMhaPrefixTest, CachedFlashAndPageTablesHaveIndependentRowsAndStrides) {
+  std::vector<int> cached_tokens(80, 1);
+  std::vector<int> plain_tokens(8, 2);
+  std::vector<int> page_tokens(129, 3);
+  std::vector<ForwardRequest> reqs = {MakeRequest(101, cached_tokens, 64, {0, 4}),
+                                      MakeRequest(102, plain_tokens, 0, {8}),
+                                      MakeRequest(103, page_tokens, 128, {12, 16, 20})};
+  model_input->PrepareATBKVCache(reqs, true);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  ASSERT_EQ(model_input->flash_max_blocks_per_seq_, 2u);
+  ASSERT_EQ(model_input->layers_flash_block_table_host.size(), model_input->layer_num_on_node_ * 4);
+  const uint64_t* attr = model_input->atb_attention_attr.GetPtr<uint64_t>();
+  EXPECT_EQ(attr[0], 25);
+  EXPECT_EQ(attr[1], 3);
+  EXPECT_EQ(model_input->context_len_host.GetPtr<int32_t>()[0], 129);
+  std::vector<int32_t> flash_table(model_input->layers_flash_block_table_host.size());
+  std::vector<int32_t> page_table(model_input->layer_num_on_node_ * 3);
+  MemcpyAsync(flash_table.data(), model_input->layers_flash_block_table.GetPtr<void>(),
+              flash_table.size() * sizeof(int32_t), MEMCPY_DEVICE_TO_HOST,
+              model_input->context_->device->GetD2HStream());
+  MemcpyAsync(page_table.data(), model_input->layers_block_table.GetPtr<void>(), page_table.size() * sizeof(int32_t),
+              MEMCPY_DEVICE_TO_HOST, model_input->context_->device->GetD2HStream());
+  StreamSynchronize(model_input->context_->device->GetD2HStream());
+  for (size_t layer_idx = 0; layer_idx < model_input->layer_num_on_node_; ++layer_idx) {
+    EXPECT_EQ(flash_table[layer_idx * 4], layer_idx);
+    EXPECT_EQ(flash_table[layer_idx * 4 + 1], 4 + layer_idx);
+    EXPECT_EQ(flash_table[layer_idx * 4 + 2], 8 + layer_idx);
+    EXPECT_EQ(flash_table[layer_idx * 4 + 3], static_cast<int32_t>(layer_idx))
+        << "flash empty columns must stay 'layer L's dummy page', not layer 0's";
+    EXPECT_EQ(page_table[layer_idx * 3], 12 + layer_idx);
+    EXPECT_EQ(page_table[layer_idx * 3 + 1], 16 + layer_idx);
+    EXPECT_EQ(page_table[layer_idx * 3 + 2], 20 + layer_idx);
+  }
+  model_input->total_sampling_token_num_ = reqs.size();
+  model_input->multi_token_request_num = 2;
+  model_input->single_token_request_num = 1;
+  model_input->PrepareInputIds(reqs);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  const auto* qlod = model_input->dp_prefill_q_offset_uint64_host.GetPtr<uint64_t>();
+  const auto* kvlod = model_input->dp_input_offset_uint64_host.GetPtr<uint64_t>();
+  EXPECT_EQ(qlod[1], 16u);
+  EXPECT_EQ(qlod[2], 24u);
+  EXPECT_EQ(kvlod[1], 80u);
+  EXPECT_EQ(kvlod[2], 88u);
+  EXPECT_EQ(model_input->input_ids_cpu.size(), 25u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_tokens, 80u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_prefix_tokens, 64u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_new_tokens, 16u);
+}
+
+TEST_F(QwenMhaPrefixTest, FlashLengthMaximaAreIndependentAndResetBetweenBatches) {
+  std::vector<int> plain_tokens(100, 1);
+  std::vector<int> cached_tokens(144, 2);
+  std::vector<int> page_tokens(257, 3);
+  std::vector<ForwardRequest> reqs = {MakeRequest(101, plain_tokens, 0, {0, 4}),
+                                      MakeRequest(102, cached_tokens, 128, {8, 12, 16}),
+                                      MakeRequest(103, page_tokens, 256, {20, 24, 28, 32, 36})};
+  model_input->PrepareInputInfo(reqs);
+  model_input->total_sampling_token_num_ = reqs.size();
+  model_input->PrepareInputIds(reqs);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  EXPECT_EQ(model_input->flash_meta->total_dp_input_ids_len, 116u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_tokens, 144u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_prefix_tokens, 128u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_new_tokens, 100u);
+  EXPECT_EQ(model_input->dp_single_token_request_max_tokens, 257u);
+  const auto* qlod = model_input->dp_prefill_q_offset_uint64_host.GetPtr<uint64_t>();
+  const auto* kvlod = model_input->dp_input_offset_uint64_host.GetPtr<uint64_t>();
+  EXPECT_EQ(qlod[1], 100u);
+  EXPECT_EQ(qlod[2], 116u);
+  EXPECT_EQ(kvlod[1], 100u);
+  EXPECT_EQ(kvlod[2], 244u);
+
+  std::vector<int> next_tokens(8, 4);
+  reqs = {MakeRequest(104, next_tokens, 0, {0})};
+  model_input->PrepareInputInfo(reqs);
+  model_input->total_sampling_token_num_ = reqs.size();
+  model_input->PrepareInputIds(reqs);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  EXPECT_EQ(model_input->flash_meta->total_dp_input_ids_len, 8u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_tokens, 8u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_prefix_tokens, 0u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_new_tokens, 8u);
+  EXPECT_EQ(model_input->dp_single_token_request_max_tokens, 0u);
+}
+
+TEST_F(QwenMhaPrefixTest, CachedExtendRotaryWithoutBlockedKv) {
+  std::vector<int> tokens(80, 1);
+  std::vector<ForwardRequest> reqs{MakeRequest(101, tokens, 64, {0, 4})};
+  model_input->PrepareInputInfo(reqs);
+  auto& meta = *model_input->flash_meta;
+  model_input->flash_builder_->Build(meta, *model_input->shared_attention_meta, 64);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  std::vector<int64_t> positions(16);
+  std::vector<int64_t> masks(16);
+  MemcpyAsync(positions.data(), meta.rotary_embedding_pos.GetPtr<void>(), 16 * sizeof(int64_t), MEMCPY_DEVICE_TO_HOST,
+              model_input->context_->device->GetD2HStream());
+  MemcpyAsync(masks.data(), meta.rotary_embedding_mask.GetPtr<void>(), 16 * sizeof(int64_t), MEMCPY_DEVICE_TO_HOST,
+              model_input->context_->device->GetD2HStream());
+  StreamSynchronize(model_input->context_->device->GetD2HStream());
+  for (size_t idx = 0; idx < positions.size(); ++idx) {
+    EXPECT_EQ(positions[idx], 64 + idx);
+    EXPECT_EQ(masks[idx], 1);
+  }
+}
+
+TEST_F(QwenMhaPrefixTest, FlashTableClearedForPlainPrefillAndPageOnlyBatch) {
+  std::vector<int> tokens(80, 1);
+  auto req = MakeRequest(101, tokens, 64, {0, 4});
+  model_input->PrepareATBKVCache({req}, true);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  EXPECT_EQ(model_input->flash_max_blocks_per_seq_, 2u);
+  req.kv_cached_token_num = 0;
+  req.prefix_cache_len = 0;
+  model_input->PrepareATBKVCache({req}, true);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  EXPECT_EQ(model_input->flash_max_blocks_per_seq_, 0u);
+  req.kv_cached_token_num = 79;
+  req.prefix_cache_len = 79;
+  model_input->PrepareATBKVCache({req}, false);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  EXPECT_EQ(model_input->flash_max_blocks_per_seq_, 0u);
+}
+
+#endif
 }  // namespace ksana_llm

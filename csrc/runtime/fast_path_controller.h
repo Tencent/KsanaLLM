@@ -23,7 +23,7 @@ namespace ksana_llm {
 //   禁用 → 调度器按原有结果可见性运行，不使用 placeholder。
 //
 // 不做 batch-level / per-req 运行时拒绝：schema 差异、req 缺席、混合 batch 等由 device kernel 自检处理；
-// swap / MTP / draft 等安全约束在 InitializeAtStartup 启动期排除。
+// swap / speculative decoding / graph mode compatibility is checked at startup in InitializeAtStartup.
 // 单 stage 流水线且 TP>1 时，rank 0 WriteRing 后经既有 TP collective 广播。
 // PP hidden payload 仍走相邻 stage NCCL。
 //

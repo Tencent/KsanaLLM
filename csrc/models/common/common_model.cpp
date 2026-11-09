@@ -71,10 +71,6 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
 #ifdef ENABLE_KUNLUN
   xpu_graph_enabled_ = runtime_config_.enable_cuda_graph;
   cuda_graph_bs_ = runtime_config_.cuda_graph_bs;
-  if (xpu_graph_enabled_ && prefix_caching_enabled_) {
-    KLLM_LOG_WARNING << "[XPU Graph] disabled: prefix cache / split-fuse is on.";
-    xpu_graph_enabled_ = false;
-  }
   if (xpu_graph_enabled_ && std::getenv("DISABLE_XPU_GRAPH") != nullptr) {
     KLLM_LOG_WARNING << "[XPU Graph] disabled by DISABLE_XPU_GRAPH=1; running eager decode.";
     xpu_graph_enabled_ = false;
@@ -611,7 +607,9 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
 
 #ifdef ENABLE_KUNLUN
   // Decode XPU graph (embed+layers+lm_head on TP=1). Prefill / profile / CPU-embed stay eager.
-  if (!runtime_config_.is_profile_mode && xpu_graph_enabled_ && !graph_replay_disabled_ && !prefix_caching_enabled_ &&
+  // Decode-only batch: replay XPU graph. Mixed batch (prefix miss-tail prefill /
+  // any multi-token req) stays eager — prefix-prefill is kFlash.
+  if (!runtime_config_.is_profile_mode && xpu_graph_enabled_ && !graph_replay_disabled_ &&
       !forwarding_context_->IsModelPerfTensorSaveEnabled() &&
       forwarding_context_->GetModelInput()->multi_token_request_num == 0 && !runtime_config_.embed_tokens_use_cpu) {
     STATUS_CHECK_RETURN(DecodeForwardWithGraph(base_weight, forward_reqs, run_mode));

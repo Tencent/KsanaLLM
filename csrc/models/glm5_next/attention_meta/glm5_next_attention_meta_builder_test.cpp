@@ -379,6 +379,9 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, FullDraftFlashBuildPreservesZeroPrefixB
   Glm5NextFlashAttentionMeta draft;
   draft.use_cache = false;
   draft.dp_reqs = {&reqs_[0]};
+  // AttentionMetaCreator::BuildAttentionMetas normally fills this in; a hand-built meta must do it too,
+  // because PrepareFlashRotary sizes the rotary buffers from it when the cached prefix is compacted.
+  draft.total_dp_input_ids_len = reqs_[0].GetInputIdsLength();
   Glm5NextFlashAttentionMetaBuilder builder(config);
   builder.Build(draft, shared, 0);
   StreamSynchronize(context_->device->GetH2DStream());

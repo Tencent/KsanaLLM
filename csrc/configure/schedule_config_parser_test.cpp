@@ -406,7 +406,8 @@ class ScheduleConfigParserTest : public ::testing::Test {
   // kunlun_mixed_forward: -1 omits the key (parser default true), 0/1 writes it explicitly.
   std::string CreateTempYamlConfigWithKunlunPerf(bool enable_cuda_graph, const char *use_fast_bfp16_fc = nullptr,
                                                  bool enable_prefix_caching = false, int kunlun_mixed_forward = -1,
-                                                 size_t split_fuse_token_num = 0) {
+                                                 size_t split_fuse_token_num = 0,
+                                                 bool enable_speculative_decoding = false) {
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
     std::filesystem::path temp_file_path = temp_dir / filename;
@@ -441,9 +442,8 @@ class ScheduleConfigParserTest : public ::testing::Test {
     file << "    max_step_tokens: 4096\n";
     file << "    max_batch_size: 32\n";
     file << "    enable_auto_prefix_cache: " << (enable_prefix_caching ? "true" : "false") << "\n";
-    if (split_fuse_token_num > 0) {
-      file << "    split_fuse_token_num: " << split_fuse_token_num << "\n";
-    }
+    file << "    split_fuse_token_num: " << split_fuse_token_num << "\n";
+    file << "    enable_speculative_decoding: " << (enable_speculative_decoding ? "true" : "false") << "\n";
     file << "  block_manager:\n";
     file << "    block_token_num: 16\n";
     file << "    reserved_device_memory_ratio: 0.01\n";
@@ -3614,7 +3614,7 @@ TEST_F(ScheduleConfigParserTest, EnableCudaGraphRespectsPresetXmlirEnv) {
       << "overwrite=0 must keep an operator-provided XMLIR_FORCE_USE_XPU_GRAPH";
 }
 
-TEST_F(ScheduleConfigParserTest, EnableCudaGraphDisabledWhenPrefixCachingOn) {
+TEST_F(ScheduleConfigParserTest, EnableCudaGraphWithPrefixCaching) {
   EnvGuard g_graph("XMLIR_FORCE_USE_XPU_GRAPH");
   unsetenv("XMLIR_FORCE_USE_XPU_GRAPH");
 
@@ -3632,11 +3632,40 @@ TEST_F(ScheduleConfigParserTest, EnableCudaGraphDisabledWhenPrefixCachingOn) {
 
   RuntimeConfig runtime_config;
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
-  EXPECT_FALSE(runtime_config.enable_cuda_graph);
+  EXPECT_TRUE(runtime_config.enable_cuda_graph);
   EXPECT_TRUE(runtime_config.enable_prefix_caching);
-  EXPECT_TRUE(runtime_config.cuda_graph_bs.empty());
-  EXPECT_EQ(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), nullptr)
-      << "XMLIR env must not be injected after graph is disabled by the prefix-cache mutex";
+  EXPECT_FALSE(runtime_config.cuda_graph_bs.empty());
+  ASSERT_NE(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), nullptr);
+  EXPECT_STREQ(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), "1");
+}
+
+TEST_F(ScheduleConfigParserTest, EnableCudaGraphDisabledForSplitFuseOrSpeculative) {
+  EnvGuard g_graph("XMLIR_FORCE_USE_XPU_GRAPH");
+  for (const auto& config : std::vector<std::tuple<bool, size_t, bool>>{{false, 16, false}, {true, 16, false},
+                                                                      {false, 0, true}, {true, 0, true}}) {
+    unsetenv("XMLIR_FORCE_USE_XPU_GRAPH");
+    const auto [prefix, split_fuse, speculative] = config;
+    SCOPED_TRACE("prefix=" + std::to_string(prefix) + " split_fuse=" + std::to_string(split_fuse) +
+                 " speculative=" + std::to_string(speculative));
+    std::string yaml_path =
+        CreateTempYamlConfigWithKunlunPerf(true, nullptr, prefix, 0, split_fuse, speculative);
+    ASSERT_FALSE(yaml_path.empty());
+    YamlReader yaml_reader;
+    ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+    auto model_config = MakeDenseModelConfig();
+    model_config->num_key_value_heads = 1;
+    model_config->max_training_seq_len = 4096;
+    ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+    RuntimeConfig runtime_config;
+    ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+    EXPECT_FALSE(runtime_config.enable_cuda_graph);
+    EXPECT_TRUE(runtime_config.cuda_graph_bs.empty());
+    ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+    ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+    EXPECT_FALSE(runtime_config.enable_cuda_graph);
+    EXPECT_TRUE(runtime_config.cuda_graph_bs.empty());
+    EXPECT_EQ(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), nullptr);
+  }
 }
 
 TEST_F(ScheduleConfigParserTest, EnableCudaGraphDisabledWhenSplitFuseOn) {
@@ -3896,6 +3925,53 @@ TEST_F(ScheduleConfigParserTest, GlobalContextCombinesMtpAndEagle3Steps) {
 // Context parallel configuration validation. ParseRuntimeConfig runs first inside
 // ParseScheduleConfig, so a rejected CP combination throws before any later check.
 // num_key_value_heads is set to 1 to skip the kv-head/tp divisibility check.
+#ifdef ENABLE_KUNLUN
+TEST_F(ScheduleConfigParserTest, KunlunRejectsUnsupportedAttentionParallelism) {
+  for (const bool enable_prefix_cache : {false, true}) {
+    for (const auto &[dp, cp, dcp] : {std::make_tuple(2u, 1u, 1u), std::make_tuple(1u, 2u, 1u),
+                                     std::make_tuple(1u, 1u, 2u)}) {
+      SCOPED_TRACE(fmt::format("dp={}, cp={}, dcp={}, prefix_cache={}", dp, cp, dcp, enable_prefix_cache));
+      std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, dp, cp, dcp);
+      ASSERT_FALSE(yaml_path.empty());
+      YamlReader yaml_reader;
+      ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+      YAML::Node root = yaml_reader.GetRootNode();
+      root["setting"]["batch_scheduler"]["enable_auto_prefix_cache"] = enable_prefix_cache;
+      auto model_config = MakeDenseModelConfig();
+
+      try {
+        parser_->ParseScheduleConfig(yaml_reader, *model_config);
+        FAIL() << "Kunlun must reject unsupported attention parallelism during config parsing";
+      } catch (const std::exception &error) {
+        const std::string message = error.what();
+        EXPECT_NE(message.find("Kunlun does not support attention DP, CP or DCP"), std::string::npos);
+        EXPECT_NE(message.find(fmt::format("setting.global.attn_data_para_size={}", dp)), std::string::npos);
+        EXPECT_NE(message.find(fmt::format("setting.global.attn_cp_size={}", cp)), std::string::npos);
+        EXPECT_NE(message.find(fmt::format("setting.global.dcp_size={}", dcp)), std::string::npos);
+      }
+      parser_->Reset();
+    }
+  }
+}
+
+TEST_F(ScheduleConfigParserTest, KunlunAcceptsDisabledAttentionParallelism) {
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/1, /*dp=*/1, /*cp=*/1, /*dcp=*/1);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_EQ(runtime_config.parallel_basic_config.attn_data_parallel_size, 1u);
+  EXPECT_EQ(runtime_config.parallel_basic_config.attn_cp_size, 1u);
+  EXPECT_EQ(runtime_config.parallel_basic_config.dcp_size, 1u);
+  EXPECT_EQ(runtime_config.parallel_basic_config.attn_tensor_parallel_size, 1u);
+}
+#else
 TEST_F(ScheduleConfigParserTest, CpConfigAcceptsValidCombination) {
   // ParseRuntimeConfig's pre-existing device_num >= tensor_parallel_size check runs
   // unconditionally and reads the real visible device count (GetDeviceCount), which this
@@ -3922,28 +3998,6 @@ TEST_F(ScheduleConfigParserTest, CpConfigAcceptsValidCombination) {
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
   EXPECT_EQ(runtime_config.parallel_basic_config.attn_cp_size, 2u);
   EXPECT_EQ(runtime_config.parallel_basic_config.dcp_size, 1u);
-}
-
-// CP disabled: both sizes stay 1 and the CP validation block is skipped entirely.
-TEST_F(ScheduleConfigParserTest, CpConfigAcceptsDisabledCp) {
-  // Same device_num >= tensor_parallel_size constraint as CpConfigAcceptsValidCombination
-  // above applies here too (it runs before the CP-specific checks, regardless of cp_size).
-  int device_num = 0;
-  GetDeviceCount(&device_num);
-  if (device_num < 2) {
-    GTEST_SKIP() << "CP config validation needs tensor_parallel_size=2, but only " << device_num
-                 << " device(s) visible.";
-  }
-  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/1, /*dcp=*/1);
-  ASSERT_FALSE(yaml_path.empty());
-  YamlReader yaml_reader;
-  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-
-  auto model_config = MakeDenseModelConfig();
-  model_config->num_key_value_heads = 1;
-  model_config->max_training_seq_len = 4096;
-
-  EXPECT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 }
 
 // Rejected: tensor_para_size must be divisible by attn_cp_size.
@@ -3987,6 +4041,29 @@ TEST_F(ScheduleConfigParserTest, CpConfigRejectsCpWithDataParallel) {
   model_config->max_training_seq_len = 4096;
 
   EXPECT_ANY_THROW(parser_->ParseScheduleConfig(yaml_reader, *model_config));
+}
+#endif
+
+// CP disabled: both sizes stay 1 and the CP validation block is skipped entirely.
+TEST_F(ScheduleConfigParserTest, CpConfigAcceptsDisabledCp) {
+  // Same device_num >= tensor_parallel_size constraint as CpConfigAcceptsValidCombination
+  // above applies here too (it runs before the CP-specific checks, regardless of cp_size).
+  int device_num = 0;
+  GetDeviceCount(&device_num);
+  if (device_num < 2) {
+    GTEST_SKIP() << "CP config validation needs tensor_parallel_size=2, but only " << device_num
+                 << " device(s) visible.";
+  }
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/1, /*dcp=*/1);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+
+  EXPECT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 }
 
 TEST_F(ScheduleConfigParserTest, SwaEncoderReplayAndApproxAltBothForcedOff) {

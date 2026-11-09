@@ -271,6 +271,8 @@ class PrefixCacheManager : public CacheManagerInterface,
 
  protected:
   // KunlunPrefixCacheManager 预留物理 [0, n) 作为 xfa dummy page。
+  // 当前昆仑页表（graph/非 graph）的空列填 ATB page 0，物理页 0 不可分配或回收给业务请求。
+  // 去除预留前须替换空列填充方式，并验证 eager/graph replay 的输出一致性。
   virtual bool TryReserveDummyPage(PrefixCachedBlock* cached_block, int memory_block_id);
   virtual void CheckDummyReservation();
 

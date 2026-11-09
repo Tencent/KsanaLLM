@@ -79,6 +79,8 @@ class TestableAttentionRopeLayer : public Layer {
 
 class TestableFlashAttentionLayer : public TestableAttentionRopeLayer<FlashAttentionLayer> {
  public:
+  void SetLayerIndexForTest(size_t layer_idx) { layer_index_ = layer_idx; }
+
   void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype, bool use_qk_norm = false) {
     context_ = ctx;
     rank_ = 0;
@@ -290,6 +292,8 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16) {
   params.v_cache_blocks_base = &v_cache;
   params.batch_size = kBatchSize;
   params.max_tokens = kTotalTokenNum;
+  params.max_seq_q = kSeqLen1;
+  params.max_seq_kv = kSeqLen1;
   params.layer_block_num = 0;
   params.atb_attention_attr = &atb_attr;
   params.query_layernorm_weight = &q_norm_w;
@@ -435,6 +439,8 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16WithQkNorm) {
   params.v_cache_blocks_base = &v_cache;
   params.batch_size = kBatchSize;
   params.max_tokens = kTotalTokenNum;
+  params.max_seq_q = kSeqLen1;
+  params.max_seq_kv = kSeqLen1;
   params.layer_block_num = 0;
   params.atb_attention_attr = &atb_attr;
   params.query_layernorm_weight = &q_norm_w;
@@ -585,6 +591,8 @@ TEST_F(KunlunFlashAttentionTest, KVScatterSkippedWhenUseCacheFalse) {
   params.v_cache_blocks_base = &v_cache;
   params.batch_size = kBatchSize;
   params.max_tokens = kTotalTokenNum;
+  params.max_seq_q = kSeqLen1;
+  params.max_seq_kv = kSeqLen1;
   params.layer_block_num = 0;
   params.atb_attention_attr = &atb_attr;
   params.query_layernorm_weight = &q_norm_w;
@@ -772,13 +780,17 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16Extend) {
   };
   const size_t kCacheElems = static_cast<size_t>(kMaxBlockNum) * kBlockTokenNum * kNumKvHeads * kHeadDim;
 
+  std::vector<uint16_t> qkv_host;
+  std::vector<uint16_t> prefix_k_host;
+  std::vector<uint16_t> prefix_v_host;
   // ── qkv: NEW tokens only [kNewTotal, qkv_dim] ────────────────────────────
   Tensor qkv_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
                     {static_cast<size_t>(kNewTotal), static_cast<size_t>(kQkvDim)});
   {
     std::vector<float> f(kNewTotal * kQkvDim);
     for (auto& v : f) v = dist(rng);
-    auto h = ToFloat16(f);
+    qkv_host = ToFloat16(f);
+    const auto& h = qkv_host;
     MemcpyAsync(qkv_tensor.GetPtr<void>(), h.data(), h.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
                 context_->device->GetMemoryManageStream());
   }
@@ -822,8 +834,10 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16Extend) {
     };
     fill_prefix(kPrefixSlots0);
     fill_prefix(kPrefixSlots1);
-    auto hk = ToFloat16(fk);
-    auto hv = ToFloat16(fv);
+    prefix_k_host = ToFloat16(fk);
+    prefix_v_host = ToFloat16(fv);
+    const auto& hk = prefix_k_host;
+    const auto& hv = prefix_v_host;
     MemcpyAsync(k_cache.GetPtr<void>(), hk.data(), hk.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
                 context_->device->GetMemoryManageStream());
     MemcpyAsync(v_cache.GetPtr<void>(), hv.data(), hv.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
@@ -890,6 +904,9 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16Extend) {
   params.v_cache_blocks_base = &v_cache;
   params.batch_size = kBatchSize;
   params.max_tokens = kNewTotal;
+  params.max_seq_q = kNew0;
+  params.max_seq_kv = kFull0;
+  params.max_blocks_per_seq = kMaxBlocksPerSeq;
   params.layer_block_num = 0;
   params.atb_attention_attr = &atb_attr;
   params.query_layernorm_weight = nullptr;  // this draft path has no QK-norm
@@ -920,6 +937,67 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16Extend) {
     if (std::fabs(v) > 1e-7f) ++nonzero_count;
   }
   EXPECT_GT(nonzero_count, 0) << "All extend outputs zero — extend FA likely not running";
+  const int prefix_lengths[] = {kPrefix0, kPrefix1};
+  const int new_lengths[] = {kNew0, kNew1};
+  int query_offset = 0;
+  for (int seq = 0; seq < kBatchSize; ++seq) {
+    for (int token = 0; token < new_lengths[seq]; ++token) {
+      const int visible_tokens = prefix_lengths[seq] + token + 1;
+      for (int head = 0; head < kNumHeads; ++head) {
+        const int kv_head = head / (kNumHeads / kNumKvHeads);
+        auto kv_value = [&](bool is_value, int kv_token, int dim) {
+          if (kv_token < prefix_lengths[seq]) {
+            const auto& cache = is_value ? prefix_v_host : prefix_k_host;
+            return HalfToFp32<float16>(cache[cache_idx(seq * kBlockTokenNum + kv_token, kv_head, dim)]);
+          }
+          const int input_row = query_offset + kv_token - prefix_lengths[seq];
+          const int head_offset = (kNumHeads + (is_value ? kNumKvHeads : 0) + kv_head) * kHeadDim;
+          return HalfToFp32<float16>(qkv_host[input_row * kQkvDim + head_offset + dim]);
+        };
+        std::vector<float> scores(visible_tokens);
+        for (int kv_token = 0; kv_token < visible_tokens; ++kv_token) {
+          float score = 0;
+          for (int dim = 0; dim < kHeadDim; ++dim) {
+            const float query = HalfToFp32<float16>(qkv_host[(query_offset + token) * kQkvDim + head * kHeadDim + dim]);
+            score += query * kv_value(false, kv_token, dim);
+          }
+          scores[kv_token] = score / std::sqrt(static_cast<float>(kHeadDim));
+        }
+        const float max_score = *std::max_element(scores.begin(), scores.end());
+        float weight_sum = 0;
+        for (float& score : scores) {
+          score = std::exp(score - max_score);
+          weight_sum += score;
+        }
+        for (int dim = 0; dim < kHeadDim; ++dim) {
+          float expected = 0;
+          for (int kv_token = 0; kv_token < visible_tokens; ++kv_token) {
+            expected += scores[kv_token] * kv_value(true, kv_token, dim) / weight_sum;
+          }
+          const int output_idx = (query_offset + token) * kOutDim + head * kHeadDim + dim;
+          EXPECT_NEAR(HalfToFp32<float16>(out_f16[output_idx]), expected, 0.003f)
+              << "seq=" << seq << " token=" << token << " head=" << head << " dim=" << dim;
+        }
+      }
+    }
+    query_offset += new_lengths[seq];
+  }
+
+  Tensor layer_tables(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2, kBatchSize, kMaxBlocksPerSeq});
+  const std::vector<int32_t> layered_blocks = {2, 3, 0, 1};
+  MemcpyAsync(layer_tables.GetPtr<void>(), layered_blocks.data(), layered_blocks.size() * sizeof(int32_t),
+              MEMCPY_HOST_TO_DEVICE, context_->device->GetPrimaryComputeStream());
+  params.block_table = &layer_tables;
+  params.atb_attention_attr->GetPtr<uint64_t>()[1] = 7;
+  layer.SetLayerIndexForTest(1);
+  ASSERT_TRUE(layer.Forward(params, &output_tensor).OK());
+  std::vector<uint16_t> layer_one_output(out_f16.size());
+  MemcpyAsync(layer_one_output.data(), output_tensor.GetPtr<void>(), layer_one_output.size() * sizeof(uint16_t),
+              MEMCPY_DEVICE_TO_HOST, context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  for (size_t idx = 0; idx < out_f16.size(); ++idx) {
+    EXPECT_EQ(layer_one_output[idx], out_f16[idx]) << "Layer-specific cached Flash table mismatch at " << idx;
+  }
 
   // Step-4 scatter: exactly the Σnew new-token slots must have been written (they were zero
   // pre-Forward), while a slot outside {prefix ∪ new} must remain zero (scatter did not overrun).
