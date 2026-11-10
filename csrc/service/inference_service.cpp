@@ -81,9 +81,23 @@ bool InferenceService::HasHealthyPrefillPeer() const {
 Status InferenceService::Start() {
   KLLM_LOG_INFO << "Inference service start.";
 
-  inference_engine_->Start();
+  const auto fail_start = [this](const Status &failure) {
+    // Start may already have launched engine workers before warmup fails.
+    try {
+      const Status cleanup = inference_engine_->Stop();
+      if (!cleanup.OK()) KLLM_LOG_ERROR << "Engine cleanup after start failure: " << cleanup.ToString();
+    } catch (const std::exception &error) {
+      KLLM_LOG_ERROR << "Engine cleanup after start failure: " << error.what();
+    } catch (...) {
+      KLLM_LOG_ERROR << "Unknown engine cleanup failure after start failure.";
+    }
+    return failure;
+  };
+  const Status engine_status = inference_engine_->Start();
+  if (!engine_status.OK()) return fail_start(engine_status);
   if (rpc_endpoint_) {
-    rpc_endpoint_->Start();
+    const Status rpc_status = rpc_endpoint_->Start();
+    if (!rpc_status.OK()) return fail_start(rpc_status);
   }
 
   return Status();
@@ -91,15 +105,33 @@ Status InferenceService::Start() {
 
 Status InferenceService::Stop() {
   KLLM_LOG_INFO << "Inference service stop.";
+  Status first_error;
+  auto stop = [&first_error](auto &&action) {
+    Status status;
+    try {
+      status = action();
+    } catch (const std::exception &e) {
+      status = Status(RET_RUNTIME_FAILED, e.what());
+    } catch (...) {
+      status = Status(RET_RUNTIME_FAILED, "Unknown exception during service shutdown.");
+    }
+    if (!status.OK()) {
+      KLLM_LOG_ERROR << "Service shutdown: " << status.ToString();
+      if (first_error.OK()) first_error = status;
+    }
+  };
 
-  inference_engine_->Stop();
+  // Stop accepting RPCs and finish their handlers while the engine can still
+  // produce responses. Stopping the engine first strands in-flight HTTP waits
+  // and prevents the RPC runtime from joining its worker threads.
   if (rpc_endpoint_) {
-    rpc_endpoint_->Stop();
+    stop([this]() { return rpc_endpoint_->Stop(); });
   }
+  if (inference_engine_) stop([this]() { return inference_engine_->Stop(); });
 
   // Force exit here.
   KLLM_LOG_INFO << "Inference service exit.";
-  return Status();
+  return first_error;
 }
 
 }  // namespace ksana_llm

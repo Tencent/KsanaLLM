@@ -6,6 +6,7 @@
 
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/torch.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -22,6 +23,7 @@
 #include "models/base/layer_creation_context.h"
 #include "profiler/profile_event.h"
 #include "runtime/fast_path_controller.h"
+#include "runtime/prompt_score.h"
 #include "utils/singleton.h"
 #ifdef ENABLE_KUNLUN
 #  include "kernels/kunlun/basic_kernel_wrapper.h"
@@ -119,6 +121,7 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   // max_waiting_queue_len and why that was the wrong bound.
   BatchSchedulerConfig batch_config;
   env->GetBatchSchedulerConfig(batch_config);
+  token_id_compact_enabled_ = CanUseCompactTokenId(batch_config, runtime_config_);
   layer_num_on_node_ = pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1;
   KLLM_LOG_INFO << "ModelInput upper_layer_idx:" << pipeline_config.upper_layer_idx
                 << ", lower_layer_idx:" << pipeline_config.lower_layer_idx;
@@ -246,6 +249,10 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
     auto& layout = input_pack_layout_;
     layout.cur_batch_pairs_bytes = 2 * max_batch_size * sizeof(int64_t);
     layout.logits_idx_bytes = max_logits_tokens * sizeof(uint64_t);
+    // Compact scoring can select every input row without retaining full logits.
+    if (token_id_compact_enabled_) {
+      layout.logits_idx_bytes = std::max(max_logits_tokens, max_token_num) * sizeof(uint64_t);
+    }
     layout.batch_offset_bytes = (max_batch_size + 1) * sizeof(uint64_t);
 
     layout.off_cur_batch_pairs = 0;
@@ -278,6 +285,9 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
 
   dp_input_offset_uint64_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {max_batch_size + 1});
   dp_prefill_q_offset_uint64_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {max_batch_size + 1});
+#ifdef ENABLE_DCU
+  graph_dp_prefill_cu_seqlens_int32_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1});
+#endif
 
   // DCP prefill write-batch compaction (see PrepareDcpPrefillWriteBatch). Allocated unconditionally
   // (cheap) and left at 0 rows when dcp_size_ <= 1. dcp_prefill_prefix_offsets_ is rebuilt each
@@ -679,6 +689,9 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   // NOTE(karlluo): check batch size
   PROFILE_EVENT_SCOPE(StartPrepareReqs, "StartPrepareReqs", rank_);
   batch_size = forward_reqs.size();
+#ifdef ENABLE_DCU
+  use_precomputed_dense_cu_seqlens = false;
+#endif
   KLLM_CHECK_WITH_INFO(batch_size > 0, "ModelInput empty forward requests, batch_size == 0");
   KLLM_CHECK_WITH_INFO(
       !(connector_config_.group_role == GroupRole::DECODE && batch_size > runtime_config_.max_step_token_num),
@@ -1881,8 +1894,13 @@ void ModelInput::PrepareBatchShared(const std::vector<ForwardRequest>& forward_r
   // 消费端（带 shared_req_ids 的请求）是否会在采样阶段真正 gather 共享概率行：仅 custom-logits 打分请求会
   // （见 sampler.cpp CopyProbsOutput，条件 logits_custom_length>0）。普通生成请求即便带 shared_req_ids，
   // 也只做隐藏态去重、采样阶段绝不跨请求 gather。仅当消费端会 gather 时才校验。
-  auto consumer_gathers = [](const ForwardRequest& req) -> bool {
+  auto consumer_gathers = [this](const ForwardRequest& req) -> bool {
     if (req.logits_custom_length == 0 || req.request_target == nullptr) return false;
+    // Compact scoring expands by logical output position and does not gather another request's probability rows.
+    if (token_id_compact_enabled_ && CanUseCompactPromptScore(*req.request_target, req.sampling_config,
+                                                              token_id_compact_enabled_, req.input_refit_embedding)) {
+      return false;
+    }
     auto it = req.request_target->find("logits");
     return it != req.request_target->end() && !it->second.slice_pos.empty();
   };
@@ -1985,6 +2003,9 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
   dp_multi_token_request_max_prefix_tokens = 0;  // max prefix_len among flash dp requests
   dp_multi_token_request_max_new_tokens = 0;     // max q_len (new tokens) among flash dp requests
 
+  // The scoring plan needs full logical positions, including shared prefix rows.
+  // Ordinary LM Head indices below continue to refer to deduplicated hidden rows.
+  prompt_score_logits_idx_list.clear();
   std::vector<size_t> logits_idx_list(total_sampling_token_num_);
   size_t logits_idx_list_idx = 0;
   // BatchShared 采样 gather（性能优化）：residual_buffer 全程保持 dedup 布局，节省 lmhead_proj + softmax计算量。
@@ -2093,8 +2114,17 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
 
     if (req.GetType() == ForwardRequestType::kFlash &&
         req.logits_custom_length > 0) {  // Specify the range of logits required
+      const bool compact_scoring =
+          token_id_compact_enabled_ && CanUseCompactPromptScore(*req.request_target, req.sampling_config,
+                                                                token_id_compact_enabled_, req.input_refit_embedding);
       for (const auto& [l, r] : req.request_target->at("logits").slice_pos) {
         for (int i = l; i <= r; ++i) {
+          if (compact_scoring) {
+            KLLM_CHECK_WITH_INFO(
+                i >= 0 && static_cast<size_t>(i) >= skip_token_num && static_cast<size_t>(i) < input_length,
+                "Prompt-score position must belong to this forward input.");
+            prompt_score_logits_idx_list.push_back(input_ids_cpu.size() - input_ids_len + i - skip_token_num);
+          }
           // 只登记自有位置；共享位置 (i < skip+shared_r) 由源请求负责，采样时 gather。
           if (static_cast<size_t>(i) >= skip_token_num + shared_r) {
             logits_idx_list[logits_idx_list_idx++] = dedup_row_offset + (i - skip_token_num - shared_r);

@@ -12,7 +12,9 @@
 
 #include "cache_manager/cache_layout/kda_cache_layout.h"
 #include "device/device_utils.h"
-#include "layers/nvidia/gdn_snapshot.h"
+#ifdef ENABLE_CUDA
+#  include "layers/nvidia/gdn_snapshot.h"
+#endif
 #include "models/base/buffer_manager.h"
 #include "models/base/forwarding_context.h"
 #include "models/kimi_k3/attention_meta/kimi_k3_attention_meta.h"

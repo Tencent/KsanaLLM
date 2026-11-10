@@ -163,6 +163,7 @@ ForwardRequest *ExecutorInferRequest::GetForwardRequest(size_t attn_dp_group_id_
     forward_request_->block_allocator_manager = block_allocator_manager;
 
     forward_request_->req_id = req_id;
+    forward_request_->internal_warmup = internal_warmup;
     forward_request_->logits_custom_length = logits_custom_length;
     forward_request_->attn_dp_group_id = attn_dp_group_id;
 
@@ -351,6 +352,7 @@ SamplingRequest *ExecutorInferRequest::GetSamplingRequest(bool enable_main_layer
     sampling_request_->req_id = req_id;
     sampling_request_->logits_custom_length = logits_custom_length;
     sampling_request_->sampling_config = &sampling_config;
+    sampling_request_->input_refit_embedding = &input_refit_embedding;
     sampling_request_->input_tokens =
         std::shared_ptr<std::vector<int>>(std::shared_ptr<ExecutorInferRequest>{}, &input_tokens);
     sampling_request_->forwarding_tokens = &forwarding_tokens;
@@ -368,6 +370,8 @@ SamplingRequest *ExecutorInferRequest::GetSamplingRequest(bool enable_main_layer
   // Always update dynamic fields that change per sampling pass.
   sampling_request_->sampling_result_tokens->clear();
   sampling_request_->logits_buf = model_instance ? model_instance->GetLogitsPtr() : nullptr;
+  sampling_request_->prompt_scores_buf = model_instance ? model_instance->GetPromptScoresPtr() : nullptr;
+  sampling_request_->prompt_scores_capacity = model_instance ? model_instance->GetPromptScoresCapacity() : 0;
   if (frozen_forward_req != nullptr) {
     for (int &token : *frozen_forward_req->forwarding_tokens) {
       if (token == kFastPathPlaceholderTokenId) {
@@ -377,6 +381,7 @@ SamplingRequest *ExecutorInferRequest::GetSamplingRequest(bool enable_main_layer
     }
     sampling_request_->logits_custom_length = frozen_forward_req->logits_custom_length;
     sampling_request_->forwarding_tokens = frozen_forward_req->forwarding_tokens.get();
+    sampling_request_->input_refit_embedding = frozen_forward_req->input_refit_embedding;
     sampling_request_->response = frozen_forward_req->response;
     sampling_request_->request_target = frozen_forward_req->request_target;
     sampling_request_->logits_offset = frozen_forward_req->logits_offset;

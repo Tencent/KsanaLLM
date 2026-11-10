@@ -35,7 +35,15 @@ class CommonAttention {
                  std::vector<Tensor>* attn_gate = nullptr);
 
  private:
+  // Shared eager attention path. Piecewise Graph execution supplies its stable
+  // KV workspace copy; ordinary execution borrows the workspace only for decode.
+  Status ForwardAttentionKernels(std::vector<Tensor>& hidden_buffer_tensors_0,
+                                 std::vector<Tensor>& hidden_buffer_tensors_1,
+                                 std::vector<Tensor>& shared_buffer_tensors, ForwardingContext& forwarding_context,
+                                 bool wait_input_events, Tensor* kv_cache_buffer_tensor = nullptr);
+
   int layer_idx_;
+  size_t attention_output_hidden_units_ = 0;
   std::shared_ptr<FlashAttention> flash_attentions_;
   std::shared_ptr<PagedAttention> paged_attentions_;
 

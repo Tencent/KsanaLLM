@@ -19,6 +19,10 @@
 #include "utils/memory_utils.h"
 #include "utils/singleton.h"
 
+#ifdef ENABLE_DCU
+#  include "layers/hygon/test_dtype_helpers.h"
+#endif
+
 #ifdef ENABLE_CUDA
 #  include "device/nvidia/nccl_utils.h"
 #elif defined(ENABLE_KUNLUN)
@@ -389,7 +393,11 @@ class DeepSeekV41EngramWkvShardTest : public testing::Test {
 #ifdef ENABLE_KUNLUN
       std::fill_n(p + r * cols, cols, kunlun_host::Fp32ToBf16Rounded(static_cast<float>(r + 1)));
 #else
+#  ifdef ENABLE_DCU
+      std::fill_n(p + r * cols, cols, hygon_test::FromFloat<bfloat16>(static_cast<float>(r + 1)));
+#  else
       std::fill_n(p + r * cols, cols, bfloat16(static_cast<float>(r + 1)));
+#  endif
 #endif
     }
     return t;

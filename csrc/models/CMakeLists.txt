@@ -54,10 +54,17 @@ if(WITH_STANDALONE_TEST)
   set(MODELS_TEST_DEPS models runtime executor)
   set(MODEL_TEST_MAIN ${PROJECT_SOURCE_DIR}/tests/test.cpp)
 
-  if(WITH_CUDA)
+  if(WITH_CUDA OR WITH_DCU)
     set(MODELS_TEST_LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
   else()
     set(MODELS_TEST_LIBS "")
+  endif()
+
+  if(WITH_DCU)
+    cpp_test(gpt_moe_config_parser_test
+      SRCS ${PROJECT_SOURCE_DIR}/csrc/models/gpt_moe/gpt_moe_config_parser_test.cpp
+      DEPS ${MODELS_TEST_DEPS}
+      LIBS ${MODELS_TEST_LIBS})
   endif()
 
   # 调用 cpp_test
@@ -150,7 +157,6 @@ if(WITH_STANDALONE_TEST)
       cpp_test(gpt_moe_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/gpt_moe/gpt_moe_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
       cpp_test(internlm2_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/internlm2/internlm2_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
       cpp_test(internlmxcomposer2_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/internlmxcomposer2/internlmxcomposer2_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
-
       cpp_test(deepseek_v3_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v3/deepseek_v3_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
       cpp_test(deepseek_v4_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v4/deepseek_v4_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
       cpp_test(deepseek_v4_dspark_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v4/deepseek_v4_dspark_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

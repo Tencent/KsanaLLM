@@ -211,8 +211,8 @@ Status ModelSampler::LaunchSampling(std::shared_ptr<NewModelOutput> model_output
   }
 
   return sampler_->LaunchSampling(sampling_output->sampling_reqs, context_->device->GetPrimaryComputeStream(),
-                                  model_output->sampling_probs_output, model_output->slot_index,
-                                  model_output->run_mode);
+                                  model_output->sampling_probs_output, model_output->slot_index, model_output->run_mode,
+                                  model_output->prompt_score_host_slot);
 }
 
 Status ModelSampler::FinalizeSampling(std::shared_ptr<NewModelOutput> model_output) {
@@ -220,7 +220,9 @@ Status ModelSampler::FinalizeSampling(std::shared_ptr<NewModelOutput> model_outp
     return Status();
   }
   KLLM_CHECK(model_output->sampling_output != nullptr);
-  return sampler_->FinalizeSampling(model_output->sampling_output->sampling_reqs, model_output->sampling_probs_output);
+  return sampler_->FinalizeSampling(model_output->sampling_output->sampling_reqs, model_output->sampling_probs_output,
+                                    model_output->prompt_score_output_ready_callback,
+                                    model_output->prompt_score_host_slot);
 }
 
 Status ModelSampler::Sampling(std::shared_ptr<NewModelOutput> model_output,

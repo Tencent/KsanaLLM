@@ -278,11 +278,11 @@ Status HunyuanTurboWeightLoader::load_mlp_fused_gate_up_proj(
                                  ? MemcpyKind::MEMCPY_HOST_TO_DEVICE
                                  : MemcpyKind::MEMCPY_DEVICE_TO_DEVICE;
     // gate_proj
-    MemcpyAsync(gate_up_proj_tensor.GetPtr<void>(), weight_tensor.GetPtr<void>() + src_bytes + src_offset, dst_bytes,
+    MemcpyAsync(gate_up_proj_tensor.GetPtr<void>(), weight_tensor.GetPtr<uint8_t>() + src_bytes + src_offset, dst_bytes,
                 memcpy_kind, context_->device->GetMemoryManageStream());
     // up_proj
-    MemcpyAsync(gate_up_proj_tensor.GetPtr<void>() + dst_bytes, weight_tensor.GetPtr<void>() + src_offset, dst_bytes,
-                memcpy_kind, context_->device->GetMemoryManageStream());
+    MemcpyAsync(gate_up_proj_tensor.GetPtr<uint8_t>() + dst_bytes, weight_tensor.GetPtr<uint8_t>() + src_offset,
+                dst_bytes, memcpy_kind, context_->device->GetMemoryManageStream());
 
     device_model_weights[weight_name] = gate_up_proj_tensor;
   }
@@ -337,20 +337,20 @@ Status HunyuanTurboWeightLoader::load_attn_fused_qkv_proj(std::unordered_map<std
       const size_t q_bytes = q_heads_per_group * head_bytes;
       const size_t src_q_offset = group * group_size;
       const size_t dst_q_offset = tp_group_idx * q_bytes;
-      MemcpyAsync(qkv_proj_tensor.GetPtr<void>() + dst_q_offset, weight_tensor.GetPtr<void>() + src_q_offset, q_bytes,
-                  memcpy_kind, context_->device->GetMemoryManageStream());
+      MemcpyAsync(qkv_proj_tensor.GetPtr<uint8_t>() + dst_q_offset, weight_tensor.GetPtr<uint8_t>() + src_q_offset,
+                  q_bytes, memcpy_kind, context_->device->GetMemoryManageStream());
 
       const size_t kv_bytes = head_bytes;
 
       const size_t src_k_offset = src_q_offset + q_bytes;
       const size_t dst_k_offset = k_dst_base + tp_group_idx * kv_bytes;
-      MemcpyAsync(qkv_proj_tensor.GetPtr<void>() + dst_k_offset, weight_tensor.GetPtr<void>() + src_k_offset, kv_bytes,
-                  memcpy_kind, context_->device->GetMemoryManageStream());
+      MemcpyAsync(qkv_proj_tensor.GetPtr<uint8_t>() + dst_k_offset, weight_tensor.GetPtr<uint8_t>() + src_k_offset,
+                  kv_bytes, memcpy_kind, context_->device->GetMemoryManageStream());
 
       const size_t src_v_offset = src_k_offset + kv_bytes;
       const size_t dst_v_offset = v_dst_base + tp_group_idx * kv_bytes;
-      MemcpyAsync(qkv_proj_tensor.GetPtr<void>() + dst_v_offset, weight_tensor.GetPtr<void>() + src_v_offset, kv_bytes,
-                  memcpy_kind, context_->device->GetMemoryManageStream());
+      MemcpyAsync(qkv_proj_tensor.GetPtr<uint8_t>() + dst_v_offset, weight_tensor.GetPtr<uint8_t>() + src_v_offset,
+                  kv_bytes, memcpy_kind, context_->device->GetMemoryManageStream());
     }
 
     device_model_weights[weight_name] = qkv_proj_tensor;

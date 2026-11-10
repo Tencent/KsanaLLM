@@ -3,7 +3,9 @@
 ==============================================================================*/
 #include "pd_v2/prefill/pd_v2_kv_dispatcher.h"
 
-#include <cuda_runtime.h>
+#ifdef ENABLE_CUDA
+#  include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <chrono>

@@ -107,6 +107,14 @@ void GlobalCachePutWorker::Stop() {
   KLLM_LOG_INFO << "stopped, device_id=" << device_id_;
 }
 
+void GlobalCachePutWorker::CancelBatchPut(const std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs) {
+  for (const auto& req : reqs) {
+    if (req && req->infer_stage == InferStage::kContext) {
+      ReportSkippedPutDone(req->req_id);
+    }
+  }
+}
+
 void GlobalCachePutWorker::SubmitBatchPut(const std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs) {
   if (terminated_.load(std::memory_order_relaxed) || !connector_) {
     return;

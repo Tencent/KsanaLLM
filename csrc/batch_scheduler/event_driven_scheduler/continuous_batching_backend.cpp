@@ -199,6 +199,14 @@ void ContinuousBatchingBackend::UpdateWithGenerationResult(size_t multi_batch_id
         continue;
       }
 
+      if (!req->finish_status.OK()) {
+        req->finished = true;
+        StampOnce(req->finish_time_us);
+        EmitEventOnce(ScheduleBackendEventType::kStopRequest, dp_idx, req, req->finish_status, events,
+                      emitted_event_keys);
+        continue;
+      }
+
       // If client aborted (e.g. disconnected mid-stream), emit a stop event so HandleStopRequest releases
       // KV blocks and calls req->Notify(), which signals abort_waiter and wakes the dying_request thread
       // parked in ~StreamingIterator().
@@ -265,10 +273,9 @@ void ContinuousBatchingBackend::UpdateWithGenerationResult(size_t multi_batch_id
       }
 
       if (IsRequestFinished(req, batch_scheduler_config_)) {
-        req->finish_status = Status(RET_SUCCESS);
         req->finished = true;
         StampOnce(req->finish_time_us);
-        EmitEventOnce(ScheduleBackendEventType::kStopRequest, dp_idx, req, Status(RET_SUCCESS), events,
+        EmitEventOnce(ScheduleBackendEventType::kStopRequest, dp_idx, req, req->finish_status, events,
                       emitted_event_keys);
         continue;
       }
@@ -662,15 +669,16 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
 
       size_t req_step_token_num = seq_token_num - shared_token_num;
 
-      const size_t snapshot_block = runtime_config_.attn_backend_config.block_token_num;
-      const size_t snapshot_boundary = (seq_token_num / snapshot_block) * snapshot_block;
-      if (runtime_config_.linear_attn_snapshot_enabled && snapshot_boundary > shared_token_num &&
-          snapshot_boundary < seq_token_num) {
-        is_last_prefill_step = false;
-        planning_workload.prefill_token_num -= seq_token_num - snapshot_boundary;
-        req->SetPlanningWorkload(planning_workload);
-        req_step_token_num = snapshot_boundary - shared_token_num;
-        seq_token_num = snapshot_boundary;
+      if (runtime_config_.linear_attn_snapshot_enabled) {
+        const size_t snapshot_block = runtime_config_.attn_backend_config.block_token_num;
+        const size_t snapshot_boundary = (seq_token_num / snapshot_block) * snapshot_block;
+        if (snapshot_boundary > shared_token_num && snapshot_boundary < seq_token_num) {
+          is_last_prefill_step = false;
+          planning_workload.prefill_token_num -= seq_token_num - snapshot_boundary;
+          req->SetPlanningWorkload(planning_workload);
+          req_step_token_num = snapshot_boundary - shared_token_num;
+          seq_token_num = snapshot_boundary;
+        }
       }
 
       if (batch_scheduler_config_.split_fuse_token_num > 0 &&

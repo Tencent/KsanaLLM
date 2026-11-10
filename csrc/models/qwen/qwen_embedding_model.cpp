@@ -147,8 +147,8 @@ void QwenEmbeddingModel::UpdateEmbeddingResponse(std::vector<ForwardRequest>& fo
       ret_tensor.dtype = GetTypeString(output.dtype);
       ret_tensor.data.resize(chunk_size);
 
-      MemcpyAsync(ret_tensor.data.data(), output.GetPtr<void>() + req_offset * chunk_size, chunk_size,
-                  MEMCPY_DEVICE_TO_HOST, context_->device->GetPrimaryComputeStream());
+      MemcpyAsync(ret_tensor.data.data(), static_cast<char*>(output.GetPtr<void>()) + req_offset * chunk_size,
+                  chunk_size, MEMCPY_DEVICE_TO_HOST, context_->device->GetPrimaryComputeStream());
       req_offset += 1;
     }
 #ifdef ENABLE_CUDA

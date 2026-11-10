@@ -19,12 +19,21 @@ Status GptMoeConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   gpt_moe_model_config->weight_data_type = GetModelDataType(config_json);
   gpt_moe_model_config->type = config_json.value("model_type", "gpt_moe");
 
-  // Reference: https://github.com/huggingface/transformers/blob/main/src/transformers/models/gpt2/configuration_gpt2.py
-  gpt_moe_model_config->head_num = config_json.value("n_heads", 8);
+  // Hugging Face GPT2 uses n_head, while existing Ksana GPT-MoE configs use n_heads.
+  const int head_num =
+      config_json.contains("n_head") ? config_json.at("n_head").get<int>() : config_json.value("n_heads", 8);
+  if (head_num <= 0 || (config_json.contains("n_head") && config_json.contains("n_heads") &&
+                        config_json.at("n_heads").get<int>() != head_num)) {
+    return Status(RET_INVALID_ARGUMENT, "GPT2-MoE requires a positive, consistent n_head/n_heads value.");
+  }
+  gpt_moe_model_config->head_num = head_num;
   gpt_moe_model_config->num_key_value_heads = gpt_moe_model_config->head_num;
   gpt_moe_model_config->vocab_size = config_json.value("vocab_size", 6999);
   gpt_moe_model_config->num_layer = config_json.value("n_layer", 6);
   gpt_moe_model_config->hidden_units = config_json.value("n_embd", 512);
+  if (gpt_moe_model_config->hidden_units == 0 || gpt_moe_model_config->hidden_units % head_num != 0) {
+    return Status(RET_INVALID_ARGUMENT, "GPT2-MoE hidden size must be positive and divisible by the head count.");
+  }
   gpt_moe_model_config->inter_size = config_json.value("n_inner", 4 * gpt_moe_model_config->hidden_units);
   gpt_moe_model_config->layernorm_eps = config_json.value("layer_norm_epsilon", 1e-5);  // torch.nn uses 1e-5 by default
   gpt_moe_model_config->start_id = config_json.value("bos_token_id", 0);

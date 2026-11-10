@@ -18,6 +18,9 @@ option(WITH_TOPS "Enable Tops" OFF)
 # Stage 6 自研 .xpu kernel 时再考虑在 csrc/kernels 下加 kunlun 子目录。
 option(WITH_KUNLUN "Enable Kunlun XPU" OFF)
 
+# support Hygon DCU
+option(WITH_DCU "Enable Hygon DCU" OFF)
+
 option(WITH_TESTING "Enable testing" OFF)
 option(CUDA_PTX_VERBOSE_INFO "build nvidia kernels with detailed ptx info" OFF)
 
@@ -67,8 +70,21 @@ elseif(WITH_KUNLUN)
   # Stage 0: 仅声明 CXX 工程, 不引入任何昆仑 kernel 源.
   # XPU_ARCH 由顶层 KsanaLLM/CMakeLists.txt 设置 (kl3), 这里不重复 set.
   project(LLMKernels LANGUAGES CXX)
+elseif(WITH_DCU)
+  # SDK paths, architecture and toolchain are initialized by the parent project.
+  project(LLMKernels LANGUAGES CXX HIP)
+
+  # Keep kernel options local: the parent includes hygon.cmake after this subproject.
+  if(NOT " ${CMAKE_HIP_FLAGS} " MATCHES " -O3 ")
+    string(APPEND CMAKE_HIP_FLAGS " -O3")
+  endif()
+  if(NOT CMAKE_HIP_FLAGS_DEBUG MATCHES "-O0")
+    string(APPEND CMAKE_HIP_FLAGS_DEBUG " -O0 -g")
+  endif()
+  add_definitions("-DENABLE_DCU")
+  add_definitions("-D__HIP_PLATFORM_AMD__")
 else()
-  message(FATAL_ERROR "Support platform is not selected. Select NVIDIA GPU with -DWITH_CUDA=ON, Huawei NPU with -DWITH_ACL=ON, Tencent ZiXiao with -DWITH_TOPS=ON or Baidu Kunlun XPU with -DWITH_KUNLUN=ON")
+  message(FATAL_ERROR "No supported platform selected; enable CUDA, ACL, TOPS, Kunlun, or DCU")
 endif()
 
 find_package(Git QUIET)

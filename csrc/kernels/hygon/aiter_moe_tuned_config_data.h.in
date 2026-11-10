@@ -1,0 +1,12 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+==============================================================================*/
+
+#pragma once
+
+namespace ksana_llm {
+namespace {
+
+inline constexpr char kEmbeddedAiterMoeTunedConfig[] = R"AITCFG(@AITER_MOE_TUNED_CONFIG_CONTENT@)AITCFG";
+
+}  // namespace
+}  // namespace ksana_llm

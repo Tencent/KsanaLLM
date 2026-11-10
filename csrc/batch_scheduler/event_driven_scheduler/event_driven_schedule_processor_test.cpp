@@ -80,6 +80,7 @@ class NoopCacheManager : public CacheManagerInterface {
                            size_t&) override {}
   Status UpdateRequestTokens(int64_t, const std::vector<int>&, size_t, std::vector<int>&, bool&, std::vector<int>&,
                              std::vector<size_t>&, bool) override {
+    ++update_calls;
     return Status();
   }
   Status DropUnbackedSwaBlocks(int64_t, size_t, std::vector<int>&, std::vector<size_t>&) override { return Status(); }
@@ -91,6 +92,7 @@ class NoopCacheManager : public CacheManagerInterface {
   void ClearBatchShared() override {}
 
   std::vector<int64_t> destroyed;
+  size_t update_calls = 0;
 };
 
 // ----- Controllable hook manager -----
@@ -1770,6 +1772,28 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, PrefillRejectedWhenLiveCompressorSl
   // The new prefill is rejected; the continuation reuses its own slot and still joins.
   EXPECT_FALSE(Planning()[0]->dp_batches[0].IsInBatch(new_prefill->req_id));
   EXPECT_TRUE(Planning()[0]->dp_batches[0].IsInBatch(continuation->req_id));
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, InferenceFailurePreservesStatusAndDoesNotPublishPrefixCache) {
+  ContinuousBatchingBackend backend(cfg_, runtime_config_);
+  auto req = MakeReq(4300, 3);
+  RegisterReq(req);
+  ScheduleTaskWorkload plan;
+  plan.prefill_token_num = 3;
+  plan.sampling_token_num = 1;
+  req->SetPlanningWorkload(plan);
+  req->SetPlanningTask();
+  req->LaunchPlanningTask();
+  req->finish_status = Status(RET_INFER_FAILED, "injected Forward failure");
+  GenerationOutputGroup output;
+  output.reqs = {{req}};
+  std::vector<ScheduleBackendEvent> events;
+  backend.UpdateWithGenerationResult(0, output, proc_->schedule_context_, events);
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_EQ(events[0].type, ScheduleBackendEventType::kStopRequest);
+  EXPECT_EQ(events[0].status.GetCode(), RET_INFER_FAILED);
+  EXPECT_EQ(req->finish_status.GetMessage(), "injected Forward failure");
+  EXPECT_EQ(cache_->update_calls, 0u);
 }
 
 TEST_F(EventDrivenScheduleProcessorWhiteBox, UpdateWithGenerationResultSkipsNotifyStepOnSplitPrefillChunk) {

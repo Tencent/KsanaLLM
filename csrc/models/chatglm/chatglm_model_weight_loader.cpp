@@ -263,13 +263,13 @@ Status ChatglmModelWeightLoader::load_chatglm_qkv_weight(std::unordered_map<std:
   size_t v_dst_offset = (q_dim_rank + kv_dim_rank) * row_bytes;
 
   // Copy Q, K, V parts (all on same stream, no intermediate sync needed)
-  Memcpy2DAsync(qkv_tensor.GetPtr<void>() + q_dst_offset, row_bytes, weight_tensor.GetPtr<void>() + q_src_offset,
+  Memcpy2DAsync(qkv_tensor.GetPtr<uint8_t>() + q_dst_offset, row_bytes, weight_tensor.GetPtr<uint8_t>() + q_src_offset,
                 row_bytes, row_bytes, q_dim_rank, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
-  Memcpy2DAsync(qkv_tensor.GetPtr<void>() + k_dst_offset, row_bytes, weight_tensor.GetPtr<void>() + k_src_offset,
+  Memcpy2DAsync(qkv_tensor.GetPtr<uint8_t>() + k_dst_offset, row_bytes, weight_tensor.GetPtr<uint8_t>() + k_src_offset,
                 row_bytes, row_bytes, kv_dim_rank, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
-  Memcpy2DAsync(qkv_tensor.GetPtr<void>() + v_dst_offset, row_bytes, weight_tensor.GetPtr<void>() + v_src_offset,
+  Memcpy2DAsync(qkv_tensor.GetPtr<uint8_t>() + v_dst_offset, row_bytes, weight_tensor.GetPtr<uint8_t>() + v_src_offset,
                 row_bytes, row_bytes, kv_dim_rank, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
   StreamSynchronize(context_->device->GetMemoryManageStream());
@@ -313,13 +313,13 @@ Status ChatglmModelWeightLoader::load_chatglm_qkv_bias(std::unordered_map<std::s
   size_t v_dst_offset = (q_dim_rank + kv_dim_rank) * type_size;
 
   // All on same stream, no intermediate sync needed
-  MemcpyAsync(bias_tensor.GetPtr<void>() + q_dst_offset, weight_tensor.GetPtr<void>() + q_src_offset,
+  MemcpyAsync(bias_tensor.GetPtr<uint8_t>() + q_dst_offset, weight_tensor.GetPtr<uint8_t>() + q_src_offset,
               q_dim_rank * type_size, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
-  MemcpyAsync(bias_tensor.GetPtr<void>() + k_dst_offset, weight_tensor.GetPtr<void>() + k_src_offset,
+  MemcpyAsync(bias_tensor.GetPtr<uint8_t>() + k_dst_offset, weight_tensor.GetPtr<uint8_t>() + k_src_offset,
               kv_dim_rank * type_size, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
-  MemcpyAsync(bias_tensor.GetPtr<void>() + v_dst_offset, weight_tensor.GetPtr<void>() + v_src_offset,
+  MemcpyAsync(bias_tensor.GetPtr<uint8_t>() + v_dst_offset, weight_tensor.GetPtr<uint8_t>() + v_src_offset,
               kv_dim_rank * type_size, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
   StreamSynchronize(context_->device->GetMemoryManageStream());
@@ -368,10 +368,11 @@ Status ChatglmModelWeightLoader::load_chatglm_gate_up(std::unordered_map<std::st
     actual_slice_width = inter_size * type_size - tp_rank * tp_slice_size * type_size;
   }
 
-  Memcpy2DAsync(gate_tensor.GetPtr<void>(), dst_pitch, permute_dev_tensor.GetPtr<void>() + gate_col_offset, src_pitch,
-                actual_slice_width, hidden_size, MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
+  Memcpy2DAsync(gate_tensor.GetPtr<void>(), dst_pitch, permute_dev_tensor.GetPtr<uint8_t>() + gate_col_offset,
+                src_pitch, actual_slice_width, hidden_size, MEMCPY_DEVICE_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
 
-  Memcpy2DAsync(up_tensor.GetPtr<void>(), dst_pitch, permute_dev_tensor.GetPtr<void>() + up_col_offset, src_pitch,
+  Memcpy2DAsync(up_tensor.GetPtr<void>(), dst_pitch, permute_dev_tensor.GetPtr<uint8_t>() + up_col_offset, src_pitch,
                 actual_slice_width, hidden_size, MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
 
   StreamSynchronize(context_->device->GetMemoryManageStream());

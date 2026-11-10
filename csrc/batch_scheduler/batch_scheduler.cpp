@@ -31,6 +31,8 @@
 #include "utils/status.h"
 #include "utils/string_utils.h"
 
+#include "runtime/prompt_score.h"
+
 namespace ksana_llm {
 
 BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_config, const RuntimeConfig& runtime_config,
@@ -38,6 +40,7 @@ BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_confi
     : batch_scheduler_config_(batch_scheduler_config),
       dp_num_(runtime_config.parallel_basic_config.attn_data_parallel_size),
       schedule_output_pool_(schedule_output_pool) {
+  token_id_compact_enabled_ = CanUseCompactTokenId(batch_scheduler_config, runtime_config);
   pp_batch_num_ = batch_scheduler_config_.max_pp_batch_num > 0 ? batch_scheduler_config_.max_pp_batch_num : 1;
 
   // max_waiting_queue_len is for each strategy
@@ -144,7 +147,8 @@ Status BatchScheduler::AddInferRequest(std::vector<std::shared_ptr<InferRequest>
   KLLM_LOG_DEBUG << "batch scheduler add infer req " << infer_request->req_id << ", max_new_tokens "
                  << infer_request->sampling_config.max_new_tokens;
 
-  const Status finish_status = ValidateRequestAdmission(infer_request, batch_scheduler_config_);
+  const Status finish_status =
+      ValidateRequestAdmission(infer_request, batch_scheduler_config_, IsCompactPromptScoreRequest(infer_request));
   if (!finish_status.OK()) {
     KLLM_LOG_ERROR << "req_id: " << infer_request->req_id
                    << " request admission failed: " << finish_status.GetMessage();
@@ -261,6 +265,14 @@ Status BatchScheduler::EnqueueWaitingBufferQueue(std::vector<std::shared_ptr<Inf
     waiting_reqs_.push_back(infer_request);
   }
   return Status();
+}
+
+bool BatchScheduler::IsCompactPromptScoreRequest(const std::shared_ptr<InferRequest>& req) const {
+  if (!req || req->logits_custom_length == 0 || req->request_target.size() != 1) {
+    return false;
+  }
+  return CanUseCompactPromptScore(req->request_target, &req->sampling_config, token_id_compact_enabled_,
+                                  &req->input_refit_embedding);
 }
 
 void BatchScheduler::BalanceWaitingReqs() {
@@ -404,7 +416,7 @@ bool BatchScheduler::TryToLaunchPlannedScheduleOutput(size_t multi_batch_id, Sch
   for (auto it = planned_schedule_output.running_reqs.begin(); it != planned_schedule_output.running_reqs.end();) {
     auto req = *it;
     KLLM_LOG_SCHEDULER << req->ScheduleStateToStr();
-    if (req->IsStopped()) {
+    if (req->IsStopped() || !req->finish_status.OK()) {
       RemoveRequestFromQueue(planned_schedule_output.running_reqs, req);
       stopped_reqs.push_back(req);
       KLLM_LOG_SCHEDULER << "Drop finished req=" << req->req_id;
@@ -575,7 +587,20 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
   }
 
   ReportTotalState();
-  return schedule_output_group_;
+
+  // schedule_output_group_ aliases the persistent ScheduleOutput objects in
+  // BatchState. Detach their transient running-request lists before releasing
+  // schedule_mutex_; otherwise ScheduleProcessor's asynchronous consumer can
+  // clear the same vector while UpdateWithGenerationResult erases from it.
+  auto schedule_output_snapshot = std::make_shared<ScheduleOutputGroup>(dp_num_);
+  schedule_output_snapshot->schedule_id = schedule_output_group_->schedule_id;
+  for (size_t i = 0; i < dp_num_; ++i) {
+    auto* output = schedule_output_group_->outputs[i];
+    if (output != nullptr) {
+      schedule_output_snapshot->TakeRunningReqs(i, *output);
+    }
+  }
+  return schedule_output_snapshot;
 }
 
 void BatchScheduler::ReportTotalState() {

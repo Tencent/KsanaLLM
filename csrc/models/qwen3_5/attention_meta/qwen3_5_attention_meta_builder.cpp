@@ -10,7 +10,9 @@
 #ifdef ENABLE_KUNLUN
 #  include "kernels/kunlun/basic_kernel_wrapper.h"  // XpuConstant（设备填充）
 #endif
-#include "kernels/nvidia/gdn_kernel_wrapper.h"
+#ifdef ENABLE_CUDA
+#  include "kernels/nvidia/gdn_kernel_wrapper.h"
+#endif
 #include "models/qwen3_5/attention_meta/qwen3_5_compressor_slot_resource.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"

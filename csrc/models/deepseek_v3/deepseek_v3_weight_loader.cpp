@@ -738,7 +738,7 @@ void DeepSeekV3WeightLoader::LoadMlaKvBProj(const std::string& file_weight_name,
     size_t src_pitch =
         (qk_nope_head_dim + v_head_dim) * host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype);
     Memcpy2DAsync(kv_b_nope_tensor.GetPtr<void>(), nope_dst_pitch,
-                  host_weight_tensor.GetPtr<void>() + tensor_para_offset, src_pitch, nope_dst_pitch,
+                  host_weight_tensor.GetPtr<uint8_t>() + tensor_para_offset, src_pitch, nope_dst_pitch,
                   DivRoundUp(head_num, attn_tp_size), MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
     Tensor kv_b_nope_permute = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, kv_b_nope_shape,
@@ -764,8 +764,9 @@ void DeepSeekV3WeightLoader::LoadMlaKvBProj(const std::string& file_weight_name,
                                   &(context_->device->GetMemoryManageStream()));
     size_t v_head_dst_pitch = v_head_dim * host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype);
     Memcpy2DAsync(v_head_tensor.GetPtr<void>(), v_head_dst_pitch,
-                  host_weight_tensor.GetPtr<void>() + nope_dst_pitch + tensor_para_offset, src_pitch, v_head_dst_pitch,
-                  DivRoundUp(head_num, attn_tp_size), MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+                  host_weight_tensor.GetPtr<uint8_t>() + nope_dst_pitch + tensor_para_offset, src_pitch,
+                  v_head_dst_pitch, DivRoundUp(head_num, attn_tp_size), MEMCPY_HOST_TO_DEVICE,
+                  context_->device->GetMemoryManageStream());
 
     Tensor v_head_permute = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, v_head_shape, nullptr,
                                    &(context_->device->GetMemoryManageStream()));
@@ -852,7 +853,7 @@ void DeepSeekV3WeightLoader::LoadMlaKvBProj(const std::string& file_weight_name,
     size_t para_pitch = DivRoundUp(head_num, attn_tp_size) * (qk_nope_head_dim + v_head_dim) *
                         host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype);
     size_t tensor_para_offset = attn_dev_rank * para_pitch;
-    MemcpyAsync(kv_b_proj_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>() + tensor_para_offset, para_pitch,
+    MemcpyAsync(kv_b_proj_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<uint8_t>() + tensor_para_offset, para_pitch,
                 MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
     device_model_weights[file_weight_name] = kv_b_proj_tensor;
@@ -1015,14 +1016,14 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
 
         Tensor& up_gate_experts_tensor = device_model_weights.at(up_gate_experts_name);
         if (file_weight_name.find(".up_proj.") != std::string::npos) {
-          MemcpyAsync(up_gate_experts_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * double_expert_pitch +
-                          (use_vllm_moe ? expert_pitch : 0),
-                      host_weight_tensor.GetPtr<void>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
+          MemcpyAsync(up_gate_experts_tensor.GetPtr<uint8_t>() +
+                          static_cast<size_t>(expert_idx_) * double_expert_pitch + (use_vllm_moe ? expert_pitch : 0),
+                      host_weight_tensor.GetPtr<uint8_t>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
                       context_->device->GetMemoryManageStream());
         } else if (file_weight_name.find(".gate_proj.") != std::string::npos) {
-          MemcpyAsync(up_gate_experts_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * double_expert_pitch +
-                          (use_vllm_moe ? 0 : expert_pitch),
-                      host_weight_tensor.GetPtr<void>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
+          MemcpyAsync(up_gate_experts_tensor.GetPtr<uint8_t>() +
+                          static_cast<size_t>(expert_idx_) * double_expert_pitch + (use_vllm_moe ? 0 : expert_pitch),
+                      host_weight_tensor.GetPtr<uint8_t>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
                       context_->device->GetMemoryManageStream());
         }
         KLLM_LOG_DEBUG << fmt::format(
@@ -1047,8 +1048,8 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
                                      ? (dev_rank / expert_parallel_config.expert_para_size) * dst_pitch
                                      : 0;
         Tensor& down_expert_tensor = device_model_weights.at(down_experts_name);
-        Memcpy2DAsync(down_expert_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * expert_pitch, dst_pitch,
-                      host_weight_tensor.GetPtr<void>() + src_down_offset, src_pitch, dst_pitch, hidden_units,
+        Memcpy2DAsync(down_expert_tensor.GetPtr<uint8_t>() + static_cast<size_t>(expert_idx_) * expert_pitch, dst_pitch,
+                      host_weight_tensor.GetPtr<uint8_t>() + src_down_offset, src_pitch, dst_pitch, hidden_units,
                       MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
         KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [MoE down] stored: {}, shape: {}, dtype: {}", dev_rank,
                                       down_experts_name, Vector2Str(std::vector<size_t>(down_expert_tensor.shape)),
@@ -1092,7 +1093,7 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
           size_t para_pitch = DivRoundUp(head_num, attn_tp_size) * (qk_nope_head_dim + qk_rope_head_dim) *
                               host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype);
           size_t tensor_para_offset = attn_dev_rank * para_pitch;
-          MemcpyAsync(q_b_nope_rope_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>() + tensor_para_offset,
+          MemcpyAsync(q_b_nope_rope_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<uint8_t>() + tensor_para_offset,
                       para_pitch, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
           if (!fc_use_transb_layout_) {
@@ -1117,7 +1118,7 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
           size_t para_pitch = DivRoundUp(head_num, attn_tp_size) * (qk_nope_head_dim + qk_rope_head_dim) *
                               host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype);
           size_t tensor_para_offset = attn_dev_rank * para_pitch;
-          MemcpyAsync(q_b_proj_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>() + tensor_para_offset,
+          MemcpyAsync(q_b_proj_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<uint8_t>() + tensor_para_offset,
                       para_pitch, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
           device_model_weights[q_b_proj_name] = q_b_proj_tensor;
@@ -1172,7 +1173,7 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
                                 &(context_->device->GetMemoryManageStream()));
         }
         const int offset = q_lora_rank * host_weight_tensor.shape[1] * host_weight_tensor.GetDTypeSize();
-        MemcpyAsync(fused_tensor.GetPtr<void>() + offset, host_weight_tensor.GetPtr<void>(),
+        MemcpyAsync(fused_tensor.GetPtr<uint8_t>() + offset, host_weight_tensor.GetPtr<void>(),
                     host_weight_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
                     context_->device->GetMemoryManageStream());
         if (device_model_weights.find(fused_tensor_name) == device_model_weights.end()) {

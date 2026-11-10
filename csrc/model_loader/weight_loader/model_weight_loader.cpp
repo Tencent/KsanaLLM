@@ -103,8 +103,9 @@ Status ModelWeightLoader::LoadWeight(std::shared_ptr<BaseModelConfig>& model_con
   }
 
   // post process
-  model_weight_loader->PostProcessModelWeights(dev_weight->weights_map_, device_id);
+  const Status postprocess_status = model_weight_loader->PostProcessModelWeights(dev_weight->weights_map_, device_id);
   StreamSynchronize(context_->device->GetMemoryManageStream());
+  STATUS_CHECK_RETURN(postprocess_status);
 
   const std::chrono::duration<double> elapsed = std::chrono::high_resolution_clock::now() - start_time;
   KLLM_LOG_INFO << fmt::format("LoadWeights cost: {} seconds", elapsed.count());

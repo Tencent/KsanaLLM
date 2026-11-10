@@ -95,7 +95,7 @@ Status InferenceSupervisor::InitService(const EndpointConfig &endpoint_config,
   inference_service_ =
       std::make_shared<InferenceService>(endpoint_config_, env_, context_, model_perf_config_, model_perf_output_dir_);
   inference_service_->SetIpcFuncWrapper(ipc_func_wrapper_);
-  inference_service_->Initialize();
+  STATUS_CHECK_RETURN(inference_service_->Initialize());
 
   return inference_service_->Start();
 }
@@ -123,12 +123,34 @@ Status InferenceSupervisor::InitExecutor() {
 }
 
 Status InferenceSupervisor::Destroy() {
+  Status first_error;
   if (inference_service_) {
-    inference_service_->Stop();
+    try {
+      first_error = inference_service_->Stop();
+    } catch (const std::exception &e) {
+      first_error = Status(RET_RUNTIME_FAILED, e.what());
+    } catch (...) {
+      first_error = Status(RET_RUNTIME_FAILED, "Unknown exception stopping inference service.");
+    }
     inference_service_ = nullptr;
   }
 
-  return Status();
+  if (is_engine_) {
+    // Join local IPC receivers before releasing their shared-memory mappings.
+    if (ipc_func_wrapper_) {
+      try {
+        ipc_func_wrapper_->Shutdown();
+      } catch (const std::exception &e) {
+        if (first_error.OK()) first_error = Status(RET_RUNTIME_FAILED, e.what());
+      } catch (...) {
+        if (first_error.OK()) first_error = Status(RET_RUNTIME_FAILED, "Unknown exception shutting down IPC.");
+      }
+    }
+    const Status monitor_status = StopMonitoringChildren();
+    if (first_error.OK() && !monitor_status.OK()) first_error = monitor_status;
+  }
+
+  return first_error;
 }
 
 std::shared_ptr<InferenceService> &InferenceSupervisor::GetService() {

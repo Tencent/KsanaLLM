@@ -8,6 +8,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -32,6 +33,15 @@ enum ScheduleStrategy { CONTINUOUS_BATCHING = 0 };
 
 enum class SchedulerType { DEFAULT = 0, EVENT_DRIVEN = 1 };
 
+#ifdef ENABLE_DCU
+// Execution modes used by the DCU graph executor.
+enum class GraphExecutionMode {
+  DISABLED = 0,
+  PIECEWISE = 1,
+};
+
+#endif
+
 // Configuration for the legacy PP request-bucket scheduling strategy.
 struct PPMultibatchWBStrategy {
   // Disabled by default. Executor build-ahead uses the global request queue
@@ -43,6 +53,36 @@ struct PPMultibatchWBStrategy {
   // Tolerable balance threshold.
   float threshold_factor = 0.8f;
 };
+
+#ifdef ENABLE_DCU
+// Prefill attention implementation is orthogonal to graph coverage. The
+// prefix path keeps paged KV cache for subsequent decode; the dense path is a
+// DCU-only specialization for requests that finish after prefill.
+enum class PrefillAttentionMode {
+  PREFIX_VARLEN = 0,
+  DENSE_VARLEN = 1,
+};
+
+// Platform-neutral capture policy. STREAM is accepted as a YAML alias for
+// THREAD_LOCAL because capture is always initiated on the request stream.
+enum class GraphCaptureMode {
+  GLOBAL = 0,
+  THREAD_LOCAL = 1,
+  RELAXED = 2,
+};
+
+// DCU startup PIECEWISE prefill policy. The master switch remains
+// RuntimeConfig::enable_cuda_graph; no scheduler copy or derived enable flag.
+struct GraphExecutionConfig {
+  GraphExecutionMode prefill_mode = GraphExecutionMode::DISABLED;
+  GraphCaptureMode capture_mode = GraphCaptureMode::GLOBAL;
+  std::vector<size_t> startup_prefill_token_sizes;
+  size_t max_prefill_tokens = 2048;
+  size_t warmup_steps = 1;
+  size_t max_cached_programs = 256;
+};
+
+#endif
 
 // Configuration for Attention Data Parallel Group Balance strategy
 struct AttentionDPGroupBalanceConfig {
@@ -146,6 +186,10 @@ struct BatchSchedulerConfig {
 
   // Adds one scheduler plan that the executor may prepare before the current plan finishes.
   bool enable_executor_build_ahead = false;
+
+  // Maximum extra batching wait for an eligible prompt-score pipeline step, in microseconds.
+  int64_t prompt_score_late_freeze_wait_us = 500;
+  bool enable_prompt_score_pipeline = false;
 
   // 是否启用 xgrammar 约束解码后端（默认开启）。
   // 开启约束解码后，会对结构化输出相关的请求在推理时进行语法约束，确保输出符合格式要求。
@@ -401,6 +445,12 @@ struct CompressorConfig {
 struct AttnBackendConfig {
   bool enable_blocked_multi_token_forwarding_kv = false;
   bool use_flashinfer_for_decode = false;
+#ifdef ENABLE_DCU
+  // Selects the prefill attention ABI independently of graph execution.
+  // DENSE_VARLEN is a DCU specialization for one-shot prefill-only requests.
+  PrefillAttentionMode prefill_attention_mode = PrefillAttentionMode::PREFIX_VARLEN;
+#endif
+
   DataType kv_cache_dtype;    // kv_cache storage type
   size_t block_token_num{0};  // The max token number of one block.
   size_t block_size{0};       // The block size, in bytes.
@@ -641,10 +691,14 @@ struct RuntimeConfig {
   }
 
   bool enable_async = false;
-
   // Executor 端 build-ahead + device 侧 token 替换总开关（配置意图）。
   // 运行时是否真正启用由 FastPathController 根据全部硬条件决定。
   bool enable_executor_build_ahead = false;
+
+  // DCU graph policy consumed by the model executor.
+#ifdef ENABLE_DCU
+  GraphExecutionConfig graph_execution;
+#endif
 
   // TODO(robertyuan): No body set it?
   bool embed_tokens_use_cpu{false};  // Embed_tokens gather operation is processed on the CPU.

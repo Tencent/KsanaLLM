@@ -4,7 +4,10 @@
 
 #include "executor/model_runner.h"
 
+#include <exception>
 #include <mutex>
+#include <string>
+#include <utility>
 
 #include "configure/environment.h"
 #include "device/device_utils.h"
@@ -15,11 +18,26 @@
 #include "profiler/profile_event.h"
 #include "runtime/fast_path_controller.h"
 #include "runtime/profile_metrics.h"
+#include "runtime/prompt_score.h"
 #include "runtime/structured_generation/structured_generator_interface.h"
 #include "utils/singleton.h"
 #include "utils/waiter.h"
 
 namespace ksana_llm {
+namespace {
+
+// These workers consume the returned failure and own batch cleanup. This
+// converts synchronous C++ exceptions, not asynchronous device errors.
+template <typename Work>
+Status ExecuteWithStatus(const char* operation, Work&& work) {
+  try {
+    return std::forward<Work>(work)();
+  } catch (const std::exception& error) {
+    return Status(RET_RUNTIME_FAILED, std::string(operation) + ": " + error.what());
+  }
+}
+
+}  // namespace
 
 ModelRunner::ModelRunner(std::shared_ptr<Context> context) {
   context_ = context;
@@ -100,6 +118,13 @@ Status ModelRunner::Start() {
   const bool fast_path_enabled = FastPathController::GetInstance().IsEnabledAtStartup();
   BatchSchedulerConfig batch_scheduler_config;
   STATUS_CHECK_RETURN(Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config));
+  RuntimeConfig runtime_config;
+  STATUS_CHECK_RETURN(Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config));
+  prompt_score_pipeline_available_ = batch_scheduler_config.enable_prompt_score_pipeline &&
+                                     batch_scheduler_config.enable_async && context_->global->IsSamplingNode() &&
+                                     CanUseCompactTokenId(batch_scheduler_config, runtime_config) && !fast_path_enabled;
+  KLLM_LOG_INFO << "Prompt-score async pipeline enabled=" << prompt_score_pipeline_available_;
+
   const bool is_intermediate_stage =
       context_->global->IsDistributedWorker() && !context_->global->IsDistributedLastWorker();
   const bool event_driven_intermediate_stage =
@@ -188,6 +213,30 @@ void ModelRunner::GetHiddenShape(size_t total_forward_token_count, std::vector<s
 
 DataType ModelRunner::GetHiddenDataType() { return model_instance_->GetBaseModelConfig()->weight_data_type; }
 
+bool ModelRunner::IsPromptScoreBatch(const std::shared_ptr<ScheduleOutput>& schedule_output) const {
+  if (!prompt_score_pipeline_available_ || !schedule_output || schedule_output->executor_running_reqs.empty()) {
+    return false;
+  }
+  return std::all_of(schedule_output->executor_running_reqs.begin(), schedule_output->executor_running_reqs.end(),
+                     [this](const auto& req) {
+                       return req->req_id >= 0 && req->internal_warmup == InternalWarmupType::NONE &&
+                              req->is_last_prefill_step && req->sampling_token_num > 0 &&
+                              CanUseCompactPromptScore(req->request_target, &req->sampling_config,
+                                                       prompt_score_pipeline_available_, &req->input_refit_embedding);
+                     });
+}
+
+void ModelRunner::NotifyPromptScoreOutputReady(const std::shared_ptr<NewModelOutput>& model_output) {
+  if (!model_output || !model_output->prompt_score_pipeline_batch || model_output->prompt_score_output_ready) {
+    return;
+  }
+  if (model_output->hidden_unit != nullptr) {
+    hidden_unit_buffer_pool_->FreeBuffer(model_output->hidden_unit);
+    model_output->hidden_unit = nullptr;
+  }
+  model_output->prompt_score_output_ready = true;
+}
+
 Status ModelRunner::HandlePreprocess() {
   SetDevice(context_->device->GetDeviceId());
 
@@ -229,14 +278,7 @@ Status ModelRunner::HandlePreprocess() {
       executor_runtime_->RebuildScheduleOutput(schedule_output);
     }
 
-    auto generation_controller = executor_runtime_->GetGenerationController();
-    if (generation_controller) {
-      PROFILE_EVENT_SCOPE(preprocess_generator, "Exec.HandlePreprocess.RestoreGenerators");
-      if (!schedule_output->need_create_generator_req_ids.empty()) {
-        generation_controller->CreateGenerators(schedule_output);
-      }
-      generation_controller->RestoreGenerators(schedule_output);
-    }
+    const bool release_preprocess_after_enqueue = !fast_path_enabled && IsPromptScoreBatch(schedule_output);
 
     std::shared_ptr<Waiter> hidden_recv_waiter;
     {
@@ -255,7 +297,21 @@ Status ModelRunner::HandlePreprocess() {
     std::shared_ptr<NewModelInput> model_input = std::make_shared<NewModelInput>();
     {
       PROFILE_EVENT_SCOPE(preprocess_build_model_input, "Exec.HandlePreprocess.BuildModelInput");
-      executor_runtime_->BuildModelInput(schedule_output, model_input);
+      model_input->schedule_output = schedule_output;
+      auto prepare_model_input = [&]() -> Status {
+        auto generation_controller = executor_runtime_->GetGenerationController();
+        if (generation_controller) {
+          PROFILE_EVENT_SCOPE(preprocess_generator, "Exec.HandlePreprocess.RestoreGenerators");
+          generation_controller->CreateGenerators(schedule_output);
+          generation_controller->RestoreGenerators(schedule_output);
+        }
+        return executor_runtime_->BuildModelInput(schedule_output, model_input);
+      };
+      if (ShouldPropagateRequestFailure()) {
+        model_input->preparation_status = ExecuteWithStatus("model input", prepare_model_input);
+      } else {
+        prepare_model_input();
+      }
     }
 
     model_input->slot_index = model_input_slot_id;
@@ -263,7 +319,7 @@ Status ModelRunner::HandlePreprocess() {
 
     // FastPath 在 Preprocess 线程完成 GPU input；双 slot 让下一拍 MM 与本拍 Forward 重叠。
     model_input->gpu_input_ready = false;
-    if (fast_path_enabled) {
+    if (fast_path_enabled && model_input->preparation_status.OK()) {
 #ifdef ENABLE_CUDA
       if (model_input_consumed_events_initialized_) {
         StreamWaitEvent(context_->device->GetH2DStreamForSlot(model_input_slot_id),
@@ -273,17 +329,30 @@ Status ModelRunner::HandlePreprocess() {
         StreamWaitEvent(context_->device->GetH2DStream(), model_input_consumed_events_[model_input_slot_id]);
       }
 #endif
-      Status prep_status = executor_runtime_->PrepareModelInputGpu(model_input);
-      if (!prep_status.OK()) {
-        KLLM_LOG_ERROR << "PrepareModelInputGpu failed: " << prep_status.ToString()
+      model_input->preparation_status = executor_runtime_->PrepareModelInputGpu(model_input);
+      if (!model_input->preparation_status.OK()) {
+        KLLM_LOG_ERROR << "PrepareModelInputGpu failed: " << model_input->preparation_status.ToString()
                        << " schedule_id=" << schedule_output->schedule_id;
-        return prep_status;
+        return model_input->preparation_status;
       }
     }
 
     model_input_queue_->Put(model_input);
+    if (release_preprocess_after_enqueue) {
+      preprocess_drain_waiter_->Notify();
+    }
   }
   return Status();
+}
+
+bool ModelRunner::ShouldPropagateRequestFailure() const {
+  if (!context_->global->IsStandalone() || FastPathController::GetInstance().IsEnabledAtStartup() ||
+      (composite_decoder_ && composite_decoder_->GetDecoderCount() != 0)) {
+    return false;
+  }
+  // Request-level recovery needs one owner of execution and completion. Multi-rank
+  // failures need a coordinated failure/cancellation protocol before opting in.
+  return context_->global->GetTensorParallelSize() == 1;
 }
 
 Status ModelRunner::HandleExecute() {
@@ -301,7 +370,25 @@ Status ModelRunner::HandleExecute() {
       break;
     }
 
-    PROFILE_EVENT_SCOPE(execute_iter, "Exec.HandleExecute.iter");
+    std::string execute_step_event_name = "Exec.HandleExecute.iter";
+    std::string execute_forward_event_name = "Exec.HandleExecute.ForwardLaunch";
+    if (ProfileEvent::IsEnabled()) {
+      // Count actual sequences and tokens, excluding Graph bucket padding.
+      const size_t actual_batch_size = model_input->reqs.size();
+      size_t forwarding_token_num = 0;
+      for (const auto& req : model_input->reqs) {
+        const size_t skip_token_num =
+            std::max(static_cast<size_t>(req.kv_cached_token_num), static_cast<size_t>(req.prefix_cache_len));
+        const size_t input_size = req.forwarding_tokens ? req.forwarding_tokens->size() : 0;
+        forwarding_token_num += input_size - std::min(skip_token_num, input_size);
+      }
+      execute_step_event_name =
+          fmt::format("Exec.HandleExecute.iter_bs={}_tokens={}", actual_batch_size, forwarding_token_num);
+      execute_forward_event_name =
+          fmt::format("Exec.HandleExecute.ForwardLaunch_bs={}_tokens={}", actual_batch_size, forwarding_token_num);
+    }
+
+    PROFILE_EVENT_SCOPE(execute_iter, execute_step_event_name);
 
     OpenHiddenRecvGate(model_input, previous_step_published_feedback);
 
@@ -311,7 +398,19 @@ Status ModelRunner::HandleExecute() {
     }
 
     std::shared_ptr<NewModelOutput> model_output = std::make_shared<NewModelOutput>();
-
+    model_output->schedule_output = model_input->schedule_output;
+    model_output->slot_index = model_input->slot_index;
+    model_output->prompt_score_pipeline_batch = IsPromptScoreBatch(model_input->schedule_output);
+    if (model_output->prompt_score_pipeline_batch) {
+      model_output->prompt_score_host_slot = next_prompt_score_host_slot_;
+      next_prompt_score_host_slot_ ^= 1u;
+      std::weak_ptr<NewModelOutput> weak_output = model_output;
+      model_output->prompt_score_output_ready_callback = [this, weak_output]() {
+        if (auto output = weak_output.lock()) {
+          NotifyPromptScoreOutputReady(output);
+        }
+      };
+    }
     HiddenUnitDeviceBuffer* hidden_unit = nullptr;
     {
       PROFILE_EVENT_SCOPE(execute_get_buffer, "Exec.HandleExecute.GetHiddenBuffer");
@@ -326,6 +425,10 @@ Status ModelRunner::HandleExecute() {
     }
     GetHiddenShape(total_forward_token_count, hidden_unit->tensor.shape);
     hidden_unit->tensor.dtype = GetHiddenDataType();
+    const bool propagate_request_failure = ShouldPropagateRequestFailure();
+    if (propagate_request_failure) {
+      model_output->execution_status = model_input->preparation_status;
+    }
 
     // pd_v2: open a fresh epoch slot for this batch BEFORE Forward kicks off
     // any RecordLayerProgress. The epoch_id rides on model_output to
@@ -346,9 +449,17 @@ Status ModelRunner::HandleExecute() {
       model_input->schedule_output->schedule_dispatch_time_ns = ModelPerfNowNs();
     }
 
-    {
-      PROFILE_EVENT_SCOPE(execute_forward_launch, "Exec.HandleExecute.ForwardLaunch");
-      executor_runtime_->Forward(model_input, hidden_unit, model_output);
+    if (model_output->execution_status.OK()) {
+      PROFILE_EVENT_SCOPE(execute_forward_launch, execute_forward_event_name);
+      if (propagate_request_failure) {
+        model_output->execution_status = ExecuteWithStatus(
+            "model forward", [&]() { return executor_runtime_->Forward(model_input, hidden_unit, model_output); });
+      } else {
+        executor_runtime_->Forward(model_input, hidden_unit, model_output);
+      }
+    }
+    if (!model_output->execution_status.OK()) {
+      DeviceSynchronize();
     }
 
     if (model_input->schedule_output->model_perf_config.capture_stop) {
@@ -358,10 +469,11 @@ Status ModelRunner::HandleExecute() {
       ProfileEvent::StopModelPerfCapture();
     }
 
-    if (global_cache_put_worker_) {
+    if (model_output->execution_status.OK() && global_cache_put_worker_) {
       // 全局 cache Put 与计算流无关：先等本步计算流写完 KV，再提交独立 put 线程做 D2H。
       StreamSynchronize(context_->device->GetPrimaryComputeStream());
       global_cache_put_worker_->SubmitBatchPut(model_input->schedule_output->executor_running_reqs);
+      model_output->cache_put_submitted = true;
     }
 
     if (context_->global->IsSamplingNode()) {
@@ -445,6 +557,8 @@ Status ModelRunner::HandlePostprocess() {
 
     PROFILE_EVENT_SCOPE(postprocess_iter, "Exec.HandlePostprocess.iter");
     std::shared_ptr<SamplingOutput> sampling_output;
+    const bool propagate_request_failure = ShouldPropagateRequestFailure();
+    Status batch_status = propagate_request_failure ? model_output->execution_status : Status();
     if (FastPathController::GetInstance().IsEnabledAtStartup()) {
       {
         PROFILE_EVENT_SCOPE(postprocess_finalize_sampling, "Exec.HandlePostprocess.FinalizeSampling");
@@ -475,17 +589,49 @@ Status ModelRunner::HandlePostprocess() {
       sampling_output = model_output->sampling_output;
     } else {
       sampling_output = std::make_shared<SamplingOutput>();
-      {
+      if (batch_status.OK()) {
         PROFILE_EVENT_SCOPE(postprocess_sampling, "Exec.HandlePostprocess.Sampling");
-        executor_runtime_->Sampling(model_output, sampling_output);
+        if (propagate_request_failure) {
+          batch_status = ExecuteWithStatus(
+              "sampling", [&]() { return executor_runtime_->Sampling(model_output, sampling_output); });
+        } else {
+          executor_runtime_->Sampling(model_output, sampling_output);
+        }
       }
+    }
+
+    if (!sampling_output) {
+      sampling_output = std::make_shared<SamplingOutput>();
+    }
+    sampling_output->schedule_id = model_output->schedule_output->schedule_id;
+    sampling_output->schedule_output = model_output->schedule_output;
+    if (!batch_status.OK()) {
+      // A failed launch may still have queued work using this batch's buffers.
+      DeviceSynchronize();
+      if (global_cache_put_worker_ && !model_output->cache_put_submitted) {
+        global_cache_put_worker_->CancelBatchPut(model_output->schedule_output->executor_running_reqs);
+      }
+      sampling_output->sampling_reqs.clear();
+      sampling_output->sampling_result.clear();
+      sampling_output->target_responses.clear();
+      sampling_output->target_logprobs.clear();
+      sampling_output->build_ahead_tokens.clear();
+      const Status request_status = IsRecoverableGraphCaptureError(batch_status.GetCode())
+                                        ? batch_status
+                                        : Status(RET_INFER_FAILED, batch_status.GetMessage());
+      KLLM_LOG_ERROR << "ModelRunner batch failed: " << batch_status.ToString()
+                     << ", schedule_id=" << model_output->schedule_output->schedule_id;
+      for (const auto& req : model_output->schedule_output->executor_running_reqs) {
+        sampling_output->request_errors.emplace(req->req_id, request_status);
+      }
+      NotifyPromptScoreOutputReady(model_output);
     }
 
     auto generation_controller = executor_runtime_->GetGenerationController();
 
     // Speculative decoding post-processing is encapsulated in
     // CompositeSpeculativeDecoder::HandlePostprocess.
-    if (composite_decoder_) {
+    if (batch_status.OK() && composite_decoder_) {
       std::unique_lock<std::mutex> infer_req_lock(executor_runtime_->GetInferReqMutex(), std::defer_lock);
       if (FastPathController::GetInstance().IsEnabledAtStartup()) {
         infer_req_lock.lock();
@@ -500,6 +646,10 @@ Status ModelRunner::HandlePostprocess() {
 
     std::unordered_map<int64_t, GenerationResult> generation_results;
     for (auto& req : model_output->schedule_output->executor_running_reqs) {
+      if (!batch_status.OK()) {
+        generation_controller->RemoveGenerator(req);
+        continue;
+      }
       auto& result = generation_results[req->req_id];
       result.generated_tokens = req->generated_tokens;
       result.accepted_tokens = req->spec_state.accepted_tokens;
@@ -533,7 +683,7 @@ Status ModelRunner::HandlePostprocess() {
     // not active on this process).
     Singleton<pd_v2::PdV2LayerEventTracker>::GetInstance()->ResetState(model_output->pd_v2_epoch_id);
 
-    if (global_cache_put_worker_) {
+    if (batch_status.OK() && global_cache_put_worker_) {
       KLLM_LOG_DEBUG << "ModelRunner::HandlePostprocess: calling SubmitFirstTokensPut, req_count="
                      << model_output->schedule_output->executor_running_reqs.size();
       global_cache_put_worker_->SubmitFirstTokensPut(model_output->schedule_output->executor_running_reqs);
@@ -554,7 +704,9 @@ Status ModelRunner::HandlePostprocess() {
     }
 
     if (context_->global->IsSamplingNode()) {
-      preprocess_drain_waiter_->Notify();
+      if (!model_output->prompt_score_pipeline_batch) {
+        preprocess_drain_waiter_->Notify();
+      }
     }
   }
   return Status();

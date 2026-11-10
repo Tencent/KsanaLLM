@@ -4,7 +4,9 @@
 #pragma once
 
 #include <sys/stat.h>
+
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <unordered_map>
@@ -21,6 +23,9 @@
 namespace py = pybind11;
 
 namespace ksana_llm {
+
+// Internal startup work uses explicit metadata, independent of external request IDs.
+enum class InternalWarmupType : uint8_t { NONE = 0, GRAPH_WARMUP = 1, GRAPH_CAPTURE = 2 };
 
 struct SamplingConfig {
   int topk = 1;
@@ -222,6 +227,8 @@ class Request {
 
   // The input tokens of this request.
   std::vector<int> input_tokens;
+
+  InternalWarmupType internal_warmup = InternalWarmupType::NONE;
 
   // The custom length for the logits output, allowing for a specific size of logits to be generated.
   size_t logits_custom_length = 0;

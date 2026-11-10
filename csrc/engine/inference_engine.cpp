@@ -31,7 +31,6 @@
 #include "configure/environment.h"
 #include "connector/config.h"
 #include "connector/connector.h"
-#include "models/eagle3/eagle3_draft_config.h"
 #include "endpoints/pd_v2/pd_v2_prefill_completion.h"
 #include "endpoints/pd_v2/pd_v2_prefill_endpoint.h"
 #include "engine/model_driver.h"
@@ -40,6 +39,7 @@
 #include "ipc/core/ipc_process_watchdog.h"
 #include "ipc/functions/report_layer_progress.h"
 #include "models/base/base_model_config.h"
+#include "models/eagle3/eagle3_draft_config.h"
 #include "pd_v2/configure/pd_v2_connector_config_builder.h"
 #include "pd_v2/configure/pd_v2_runtime_config.h"
 #include "pd_v2/decode/pd_v2_decode_hook.h"
@@ -51,7 +51,11 @@
 #include "profiler/timer.h"
 #include "runtime/fast_path_controller.h"
 #include "runtime/speculative/common/speculative_resource_profile.h"
+#ifdef ENABLE_DCU
+#  include "device/hygon/graph/dcu_graph_eligibility.h"
+#endif
 #include "runtime/infer_request.h"
+#include "runtime/prompt_score.h"
 #include "transfer/transfer_engine.h"
 #include "utils/blocking_queue.h"
 #include "utils/host_memory_pool.h"
@@ -731,10 +735,29 @@ Status InferenceEngine::DoWarmupRun() {
   const bool is_embedding = cache_model_cfg->is_embedding_model;
 
   RuntimeConfig runtime_config;
-  env_->GetRuntimeConfig(runtime_config);
+  STATUS_CHECK_RETURN(env_->GetRuntimeConfig(runtime_config));
+  bool prefill_only_warmup = false;
+#ifdef ENABLE_DCU
+  prefill_only_warmup = !is_embedding && UsesCacheFreePrefillAttention(runtime_config);
+#endif
+  // Cache-free scoring warmup bypasses the prompt-score pipeline. Preserve
+  // the existing internal-id rules for PD prefill and PD-v2 decode as well.
+  bool use_internal_request_id = prefill_only_warmup;
+  ConnectorConfig connector_config;
+  env_->GetConnectorConfigs(connector_config);
+  use_internal_request_id |= connector_config.group_role == GroupRole::PREFILL;
+  PdV2RuntimeConfig pd_v2_rt_warmup;
+  if (env_->GetPdV2RuntimeConfig(pd_v2_rt_warmup).OK() && pd_v2_rt_warmup.is_pd_v2 &&
+      pd_v2_rt_warmup.group_role == GroupRole::DECODE) {
+    use_internal_request_id = true;
+  }
+
   int max_warmup_input_length = std::min(static_cast<int>(runtime_config.max_seq_len), 2048);
   if (std::getenv("MAX_WARMUP_INPUT_LENGTH") != nullptr) {
     max_warmup_input_length = std::stoi(std::getenv("MAX_WARMUP_INPUT_LENGTH"));
+  }
+  if (prefill_only_warmup && max_warmup_input_length < 2) {
+    return Status(RET_INVALID_ARGUMENT, "Prefill-only /forward warmup requires MAX_WARMUP_INPUT_LENGTH >= 2.");
   }
 
   const int warmup_input_length_step = 64;
@@ -743,9 +766,14 @@ Status InferenceEngine::DoWarmupRun() {
   for (int i = warmup_input_length_step; i <= max_warmup_input_length; i += warmup_input_length_step) {
     warmup_input_lengths.push_back(i);
   }
+  if (prefill_only_warmup && warmup_input_lengths.empty()) {
+    warmup_input_lengths.push_back(max_warmup_input_length);
+  }
 
   pybind11::gil_scoped_release release;
-  KLLM_LOG_INFO << "Start to do warmup run, warmup req number=" << warmup_input_lengths.size();
+  KLLM_LOG_INFO << "Start to do warmup run, mode="
+                << (prefill_only_warmup ? "prefill_only_forward" : (is_embedding ? "embedding" : "generation"))
+                << ", warmup req number=" << warmup_input_lengths.size();
 
   for (int input_length : warmup_input_lengths) {
     auto warmup_run_input = std::make_shared<KsanaPythonInput>();
@@ -765,6 +793,17 @@ Status InferenceEngine::DoWarmupRun() {
       TargetDescribe target_desc;
       target_desc.token_reduce_mode = TokenReduceMode::GATHER_ALL;
       warmup_run_input->request_target["layernorm"] = target_desc;
+    } else if (prefill_only_warmup) {
+      // Match the native /forward scoring endpoint: return one target-token
+      // probability for every prompt position except the final token. Keeping
+      // max_new_tokens at one makes AttentionMetaCreator choose cache-free
+      // dense varlen and completes the request without entering decode.
+      warmup_run_input->sampling_config.max_new_tokens = 1;
+      TargetDescribe target_desc;
+      target_desc.cutoff_layer.clear();
+      target_desc.slice_pos = {{0, input_length - 2}};
+      target_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+      warmup_run_input->request_target["logits"] = std::move(target_desc);
     } else {
       // LLM: one context + one decode.
       warmup_run_input->sampling_config.max_new_tokens = 2;
@@ -773,16 +812,9 @@ Status InferenceEngine::DoWarmupRun() {
     auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
     auto req = std::make_shared<Request>(warmup_run_input, req_ctx);
 
-    ConnectorConfig connector_config;
-    env_->GetConnectorConfigs(connector_config);
-    // NOTE(winminkong): To prevent PD disaggregate waiting in a loop for the configuration to be transmitted.
-    if (connector_config.group_role == GroupRole::PREFILL) {
-      req->req_id = -1;
-      req->req_ids[0] = -1;
-    }
-    PdV2RuntimeConfig pd_v2_rt_warmup;
-    if (env_->GetPdV2RuntimeConfig(pd_v2_rt_warmup).OK() && pd_v2_rt_warmup.is_pd_v2 &&
-        pd_v2_rt_warmup.group_role == GroupRole::DECODE) {
+    // Internal warmup requests bypass PD waits and, when selected above,
+    // the prompt-score request pipeline.
+    if (use_internal_request_id) {
       req->req_id = -1;
       req->req_ids[0] = -1;
     }
@@ -797,6 +829,16 @@ Status InferenceEngine::DoWarmupRun() {
         KLLM_LOG_WARNING << "Embedding warmup (len=" << input_length
                          << ") did not produce 'layernorm' response, skipping verification";
       }
+    } else if (prefill_only_warmup) {
+      if (!req->finish_status.OK()) {
+        return Status(req->finish_status.GetCode(),
+                      fmt::format("Prefill-only /forward warmup failed for input length {}: {}", input_length,
+                                  req->finish_status.GetMessage()));
+      }
+      if (req->response.find("logits") == req->response.end()) {
+        return Status(RET_INVALID_ARGUMENT,
+                      fmt::format("Prefill-only /forward warmup (len={}) did not produce logits.", input_length));
+      }
     } else {
       for (const auto &[output, req_logprobs, total_score] : req->output_group) {
         KLLM_CHECK_WITH_INFO(req->input_tokens.size() < output.size(),
@@ -805,7 +847,8 @@ Status InferenceEngine::DoWarmupRun() {
     }
   }
 
-  KLLM_LOG_INFO << "End to do warmup run";
+  KLLM_LOG_INFO << "End to do warmup run, mode="
+                << (prefill_only_warmup ? "prefill_only_forward" : (is_embedding ? "embedding" : "generation"));
   pybind11::gil_scoped_acquire acquire;
   return Status();
 }
@@ -1468,7 +1511,11 @@ Status InferenceEngine::Start() {
     std::cout << "ModelPerfBackend: profiling complete, exiting." << std::endl;
     _exit(0);
   } else if (!context_->global->IsDistributedWorker()) {
-    DoWarmupRun();
+#  ifdef ENABLE_DCU
+    // Graph startup capture initializes the DCU executor even when warmup is disabled.
+    STATUS_CHECK_RETURN(DoGraphStartupCapture());
+#  endif
+    STATUS_CHECK_RETURN(DoWarmupRun());
   }
 #endif
 

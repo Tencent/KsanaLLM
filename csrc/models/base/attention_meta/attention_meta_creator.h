@@ -110,6 +110,12 @@ class AttentionMetaCreator {
   // Decide whether the flash requests should populate kv-cache tensors.
   virtual bool ShouldFlashUseCache(const FlashAttentionMeta& flash_meta) const;
 
+  // Apply the shared request-lifetime rules to the selected attention layout.
+  // Some layouts require blocked prefill to write KV; cache-free layouts can
+  // additionally require a complete one-shot prompt before skipping that write.
+  bool ShouldFlashUseCacheForLayout(const FlashAttentionMeta& flash_meta, bool blocked_forward_requires_cache,
+                                    bool requires_complete_prefill) const;
+
   Config config_;
 };
 

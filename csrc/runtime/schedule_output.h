@@ -83,7 +83,7 @@ struct ScheduleOutput {
   // max_depth=1: 要求 inflight_count_==0 (slow path); max_depth=2: 允许 inflight_count_<=1 (fast path).
   bool IsLaunchable(size_t max_depth = 1) const {
     for (const auto& req : running_reqs) {
-      if (req->IsStopped()) {
+      if (req->IsStopped() || !req->finish_status.OK()) {
         continue;
       }
       if (!req->HasInflightCapacity(max_depth)) {
@@ -211,6 +211,20 @@ struct ScheduleOutputGroup {
  public:
   explicit ScheduleOutputGroup(size_t dp_num = 1) : schedule_id(DEFAULT_SCHEDULE_ID) {
     outputs.resize(dp_num, nullptr);
+    owned_outputs_.resize(dp_num);
+  }
+
+  // Transfer the transient running-request lists into storage owned by this
+  // group. The scheduler calls this while holding schedule_mutex_, so callers
+  // receive a stable snapshot without clearing BatchState queues concurrently
+  // with generation-result updates.
+  void TakeRunningReqs(size_t output_index, ScheduleOutput& source) {
+    auto snapshot = std::make_shared<ScheduleOutput>();
+    snapshot->schedule_id = source.schedule_id;
+    snapshot->running_reqs.swap(source.running_reqs);
+    snapshot->executor_running_reqs.swap(source.executor_running_reqs);
+    owned_outputs_.at(output_index) = std::move(snapshot);
+    outputs.at(output_index) = owned_outputs_.at(output_index).get();
   }
 
   size_t RunningSize() const {
@@ -223,6 +237,9 @@ struct ScheduleOutputGroup {
     }
     return size;
   }
+
+ private:
+  std::vector<std::shared_ptr<ScheduleOutput>> owned_outputs_;
 };
 
 // Forward declare.
@@ -282,6 +299,8 @@ struct GenerationOutputGroup {
   size_t multi_batch_id = DEFAULT_MULTI_BATCH_ID;
 
   std::vector<std::vector<std::shared_ptr<InferRequest>>> reqs;
+  size_t schedule_id = DEFAULT_SCHEDULE_ID;
+  bool prompt_score_pipeline_batch = false;
 
   // Sampling payload captured before a later build-ahead launch mutates the
   // shared InferRequest. EDS consumes these results in event FIFO order.
@@ -293,6 +312,8 @@ struct GenerationOutputGroup {
 
   void Reset() {
     reqs.clear();
+    schedule_id = DEFAULT_SCHEDULE_ID;
+    prompt_score_pipeline_batch = false;
     serialized_results.clear();
     has_profile_metrics = false;
     profile_metrics = ProfileMetrics{};
@@ -300,6 +321,7 @@ struct GenerationOutputGroup {
 
   void BuildFromScheduleOutputGroup(const ScheduleOutputGroup& schedule_output_group) {
     serialized_results.clear();
+    schedule_id = schedule_output_group.schedule_id;
     reqs.resize(schedule_output_group.outputs.size());
     for (size_t i = 0; i < schedule_output_group.outputs.size(); ++i) {
       auto& output = schedule_output_group.outputs[i];

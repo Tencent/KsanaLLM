@@ -191,7 +191,7 @@ void DeepSeekV4WeightLoader::CombineWeightByRow(const std::string& file_weight_n
   // so offset for second_name = fused_total - second_size (i.e., first part's size).
   size_t offset =
       (file_weight_name.find(first_name) != std::string::npos) ? 0 : (fused_tensor.GetTotalBytes() - single_size);
-  MemcpyAsync(fused_tensor.GetPtr<void>() + offset, host_weight_tensor.GetPtr<void>(), single_size,
+  MemcpyAsync(fused_tensor.GetPtr<uint8_t>() + offset, host_weight_tensor.GetPtr<void>(), single_size,
               MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
   // Kunlun GEMM uses trans_b=true and consumes the fused [N, K] checkpoint layout directly.
@@ -273,13 +273,14 @@ bool DeepSeekV4WeightLoader::LoadFp4MoeWeight(const std::string& file_weight_nam
 
     // gate goes first, up goes second
     if (file_weight_name.find(".gate_proj.") != std::string::npos) {
-      MemcpyAsync(up_gate_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * double_expert_pitch,
-                  host_weight_tensor.GetPtr<void>() + src_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
+      MemcpyAsync(up_gate_tensor.GetPtr<uint8_t>() + static_cast<size_t>(expert_idx_) * double_expert_pitch,
+                  host_weight_tensor.GetPtr<uint8_t>() + src_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
                   context_->device->GetMemoryManageStream());
     } else {  // up_proj
-      MemcpyAsync(up_gate_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * double_expert_pitch + expert_pitch,
-                  host_weight_tensor.GetPtr<void>() + src_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
-                  context_->device->GetMemoryManageStream());
+      MemcpyAsync(
+          up_gate_tensor.GetPtr<uint8_t>() + static_cast<size_t>(expert_idx_) * double_expert_pitch + expert_pitch,
+          host_weight_tensor.GetPtr<uint8_t>() + src_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
+          context_->device->GetMemoryManageStream());
     }
     // Mark the combined tensor as FP4 packed type (only for weight, not scale)
     if (up_gate_tensor.dtype != DataType::TYPE_FP4_E2M1FN_x2 && is_weight) {
@@ -313,8 +314,8 @@ bool DeepSeekV4WeightLoader::LoadFp4MoeWeight(const std::string& file_weight_nam
                                 : 0;
 
     // Use 2D memcpy: each row of the expert copies col_dim_per_rank elements
-    Memcpy2DAsync(down_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * expert_pitch, dst_row_bytes,
-                  host_weight_tensor.GetPtr<void>() + src_col_offset, src_row_bytes, dst_row_bytes, hidden_units,
+    Memcpy2DAsync(down_tensor.GetPtr<uint8_t>() + static_cast<size_t>(expert_idx_) * expert_pitch, dst_row_bytes,
+                  host_weight_tensor.GetPtr<uint8_t>() + src_col_offset, src_row_bytes, dst_row_bytes, hidden_units,
                   MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
     // Mark the combined tensor as FP4 packed type (only for weight, not scale)
     if (down_tensor.dtype != DataType::TYPE_FP4_E2M1FN_x2 && is_weight) {
@@ -594,14 +595,14 @@ Status DeepSeekV4WeightLoader::ProcessMoeExpertWeight(
 
     Tensor& up_gate_experts_tensor = device_model_weights.at(up_gate_experts_name);
     if (file_weight_name.find(".up_proj.") != std::string::npos) {
-      MemcpyAsync(up_gate_experts_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * double_expert_pitch +
+      MemcpyAsync(up_gate_experts_tensor.GetPtr<uint8_t>() + static_cast<size_t>(expert_idx_) * double_expert_pitch +
                       (use_vllm_moe ? expert_pitch : 0),
-                  host_weight_tensor.GetPtr<void>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
+                  host_weight_tensor.GetPtr<uint8_t>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
                   context_->device->GetMemoryManageStream());
     } else if (file_weight_name.find(".gate_proj.") != std::string::npos) {
-      MemcpyAsync(up_gate_experts_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * double_expert_pitch +
+      MemcpyAsync(up_gate_experts_tensor.GetPtr<uint8_t>() + static_cast<size_t>(expert_idx_) * double_expert_pitch +
                       (use_vllm_moe ? 0 : expert_pitch),
-                  host_weight_tensor.GetPtr<void>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
+                  host_weight_tensor.GetPtr<uint8_t>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
                   context_->device->GetMemoryManageStream());
     }
     KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [MoE up_gate] stored: {}, shape: {}, dtype: {}", dev_rank,
@@ -628,8 +629,8 @@ Status DeepSeekV4WeightLoader::ProcessMoeExpertWeight(
                                  ? (dev_rank / expert_parallel_config.expert_para_size) * dst_pitch
                                  : 0;
     Tensor& down_expert_tensor = device_model_weights.at(down_experts_name);
-    Memcpy2DAsync(down_expert_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * expert_pitch, dst_pitch,
-                  host_weight_tensor.GetPtr<void>() + src_down_offset, src_pitch, dst_pitch, hidden_units,
+    Memcpy2DAsync(down_expert_tensor.GetPtr<uint8_t>() + static_cast<size_t>(expert_idx_) * expert_pitch, dst_pitch,
+                  host_weight_tensor.GetPtr<uint8_t>() + src_down_offset, src_pitch, dst_pitch, hidden_units,
                   MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
     KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [MoE down] stored: {}, shape: {}, dtype: {}", dev_rank,
                                   down_experts_name, Vector2Str(std::vector<size_t>(down_expert_tensor.shape)),

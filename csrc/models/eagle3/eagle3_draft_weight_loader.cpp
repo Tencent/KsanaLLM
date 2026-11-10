@@ -36,7 +36,7 @@ Status FuseQkv(const std::unordered_map<std::string, Tensor>& host_draft_weights
                       nullptr, &(context->device->GetMemoryManageStream()));
   size_t row_offset_bytes = 0;
   for (const Tensor& slice : qkv_slices) {
-    MemcpyAsync(fused_tensor.GetPtr<void>() + row_offset_bytes, slice.GetPtr<void>(), slice.GetTotalBytes(),
+    MemcpyAsync(fused_tensor.GetPtr<uint8_t>() + row_offset_bytes, slice.GetPtr<void>(), slice.GetTotalBytes(),
                 MEMCPY_DEVICE_TO_DEVICE, context->device->GetMemoryManageStream());
     row_offset_bytes += slice.GetTotalBytes();
   }
@@ -243,4 +243,3 @@ Status Eagle3DraftWeightLoader::Load(std::unordered_map<std::string, Tensor>& de
 }
 
 }  // namespace ksana_llm
-

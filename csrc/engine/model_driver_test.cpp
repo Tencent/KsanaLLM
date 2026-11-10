@@ -80,6 +80,9 @@ class ModelDriverTestHelper {
 
   // Expose Enqueue for testing
   static Status Enqueue(ModelDriver& driver, std::shared_ptr<Request>& req) { return driver.Enqueue(req); }
+
+  // Expose HandleSchedule to verify scheduler shutdown sentinel handling.
+  static Status HandleSchedule(ModelDriver& driver) { return driver.HandleSchedule(); }
 };
 
 // Minimal stub: captures the infer_request_group handed to AddInferRequest so a
@@ -161,6 +164,18 @@ class ModelDriverTest : public ::testing::Test {
   std::shared_ptr<SamplingOutputPool> sampling_output_pool_ = std::make_shared<SamplingOutputPool>();
   std::shared_ptr<Context> context_ = std::make_shared<Context>();
 };
+
+TEST_F(ModelDriverTest, HandleScheduleAcceptsNullShutdownSentinel) {
+  Channel<std::pair<Status, std::shared_ptr<Request>>> request_queue;
+  auto schedule_output_pool = std::make_shared<ScheduleOutputPool>();
+  auto sampling_output_pool = std::make_shared<SamplingOutputPool>();
+  auto context = std::make_shared<Context>();
+
+  ModelDriver driver(request_queue, schedule_output_pool, sampling_output_pool, context);
+  driver.SetScheduleProcessor(std::make_shared<StubScheduleProcessor>());
+
+  EXPECT_TRUE(ModelDriverTestHelper::HandleSchedule(driver).OK());
+}
 
 // Test case 1: embeddings, embedding_pyobjects, additional_pyobjects are all empty
 TEST_F(ModelDriverTest, ConvertMultimodalEmbeddingAllEmpty) {
@@ -955,6 +970,42 @@ TEST_F(ModelDriverTest, FullResultDoesNotRedeliverRegisteredDependency) {
   EXPECT_EQ(stub->unlock_count_, 1u);
   EXPECT_TRUE(driver.build_ahead_dependencies_.empty());
   EXPECT_TRUE(driver.delivered_build_ahead_tokens_.empty());
+}
+
+TEST_F(ModelDriverTest, FailedSamplingOutputPreservesErrorAndDiscardsInvalidResults) {
+  ConfigureContext(/*world_size=*/1, /*node_rank=*/0);
+  auto driver = MakeDriver();
+  auto stub = std::make_shared<StubScheduleProcessor>();
+  driver.SetScheduleProcessor(stub);
+
+  auto failed = MakeInferRequest(4001);
+  auto healthy = MakeInferRequest(4002);
+  auto schedule_result = std::make_shared<ScheduleResult>();
+  schedule_result->running_reqs[failed->req_id] = failed;
+  schedule_result->running_reqs[healthy->req_id] = healthy;
+  driver.schedule_result_map_[60] = schedule_result;
+
+  auto sampling_output = std::make_shared<SamplingOutput>();
+  sampling_output->schedule_id = 60;
+  sampling_output->request_errors.emplace(failed->req_id, Status(RET_INFER_FAILED, "injected failure"));
+  sampling_output->target_responses[failed->req_id]["logits"] = PythonTensor{{1, 2, 3, 4}, {1}, "float32"};
+  sampling_output->target_logprobs[failed->req_id] = {{{99, -0.5f}}};
+  sampling_output->sampling_result[failed->req_id].generated_tokens = {99};
+  sampling_output->sampling_result[healthy->req_id].generated_tokens = {10};
+  driver.UpdateSamplingOutput(sampling_output);
+
+  EXPECT_EQ(failed->finish_status.GetCode(), RET_INFER_FAILED);
+  EXPECT_EQ(failed->finish_status.GetMessage(), "injected failure");
+  EXPECT_TRUE(failed->response.empty());
+  EXPECT_TRUE(failed->logprobs.empty());
+  EXPECT_TRUE(failed->generated_tokens.empty());
+  EXPECT_EQ(healthy->generated_tokens, (std::vector<int>{10}));
+  EXPECT_EQ(stub->last_gen_.serialized_results.count(failed->req_id), 0u);
+  EXPECT_EQ(stub->last_gen_.serialized_results.count(healthy->req_id), 1u);
+  EXPECT_TRUE(sampling_output->request_errors.empty());
+  EXPECT_EQ(driver.schedule_result_map_.count(60), 0u);
+  EXPECT_EQ(stub->lock_count_, 1u);
+  EXPECT_EQ(stub->unlock_count_, 1u);
 }
 
 TEST_F(ModelDriverTest, DependenciesDispatchBufferedAndFallbackTokensOverIpc) {

@@ -30,6 +30,7 @@ void StampOnce(std::atomic<uint64_t> &slot) {
 
 InferRequest::InferRequest(std::shared_ptr<Request> &request, const int index)
     : req_id(request->req_ids[index]),
+      internal_warmup(request->internal_warmup),
       logits_custom_length(request->logits_custom_length),
       input_tokens(request->input_tokens),
       input_refit_embedding(request->input_refit_embedding),

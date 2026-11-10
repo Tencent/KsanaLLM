@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -508,18 +509,46 @@ TEST_F(IpcProcessChannelManagerExceptionTest, ExecutorConnectWithoutEngine) {
       std::exception);
 }
 
-// Test: Engine recreates shared memory
+// Recreate only after the previous mappings and their local users have retired.
 TEST_F(IpcProcessChannelManagerExceptionTest, EngineRecreateSharedMemory) {
-  {
-    IpcProcessChannelManager manager1(2, 0, true);
-    manager1.Initialize();
-  }
+  ASSERT_EXIT(
+      {
+        alarm(10);
+        for (int generation = 0; generation < 2; ++generation) {
+          {
+            IpcProcessChannelManager engine(1, 0, true);
+            engine.Initialize();
+            IpcProcessChannelManager executor(1, 0, false);
+            executor.Initialize();
+            auto& send = engine.GetEngine2ExecutorChannel(0);
+            auto& receive = executor.GetEngine2ExecutorChannel(0);
+            if (!send->WaitWritableAndLock()) _exit(1);
+            *static_cast<int*>(send->GetWritePtr()) = 123 + generation;
+            if (!send->WriteAndUnlock() || !receive->WaitReadableAndLock()) _exit(2);
+            const int value = *static_cast<int*>(receive->GetReadPtr());
+            if (!receive->ReadAndUnlock() || value != 123 + generation) _exit(3);
 
-  // After first manager is destructed, should be able to create new one
-  EXPECT_NO_THROW({
-    IpcProcessChannelManager manager2(2, 0, true);
-    manager2.Initialize();
-  });
+            auto& reply = executor.GetExecutor2EngineChannel(0);
+            auto& response = engine.GetExecutor2EngineChannel(0);
+            if (!reply->WaitWritableAndLock()) _exit(4);
+            *static_cast<int*>(reply->GetWritePtr()) = value * 2;
+            if (!reply->WriteAndUnlock() || !response->WaitReadableAndLock()) _exit(5);
+            const int result = *static_cast<int*>(response->GetReadPtr());
+            if (!response->ReadAndUnlock() || result != (123 + generation) * 2) _exit(6);
+            send->Stop();
+            response->Stop();
+            engine.GetBroadcastChannel()->Stop();
+          }  // Both managers and channel references are gone before recreating the name.
+          const int fd = shm_open(shm_name_.c_str(), O_RDONLY, 0);
+          if (fd >= 0) {
+            close(fd);
+            _exit(7);
+          }
+          if (errno != ENOENT) _exit(8);
+        }
+        _exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
 }
 
 // ============================================================================

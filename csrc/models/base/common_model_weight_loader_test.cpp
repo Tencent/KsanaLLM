@@ -14,6 +14,7 @@
 #include "configure/global_context.h"
 #include "device/common_device.h"
 #include "device/device_context.h"
+#include "models/weight_method/weight_method.h"
 #include "tests/test.h"
 #include "utils/singleton.h"
 
@@ -65,6 +66,18 @@ class CommonModelWeightLoaderTest : public testing::Test {
   std::shared_ptr<Environment> env_;
   std::shared_ptr<Context> context_;
 };
+
+TEST_F(CommonModelWeightLoaderTest, OptionalFp8MethodKeepsTheCommonConstructionContract) {
+  auto loader = std::make_shared<CommonModelWeightLoader>(model_config_, env_, context_);
+  WeightMethod methods(loader, 1, QuantConfig{});
+  auto method = methods.GetFp8E4m3Method();
+  ASSERT_NE(method, nullptr);
+#ifndef ENABLE_CUDA
+  std::unordered_map<std::string, Tensor> weights;
+  EXPECT_FALSE(method->ConvertWeightToFp8(weights, "test.weight", 0).OK());
+  EXPECT_TRUE(weights.empty());
+#endif
+}
 
 TEST_F(CommonModelWeightLoaderTest, Permute2DTest) {
 #ifdef ENABLE_CUDA

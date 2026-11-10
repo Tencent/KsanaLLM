@@ -5,6 +5,56 @@
 cmake_minimum_required(VERSION 3.13 FATAL_ERROR)
 
 # Dynamically detect GCC version and set the compiler path for compilation
+# When WITH_DCU is enabled, use clang from DTK instead of GCC for unified compilation.
+if(WITH_DCU)
+  if(NOT DEFINED HIP_PATH)
+    if(DEFINED ENV{HIP_PATH} AND NOT "$ENV{HIP_PATH}" STREQUAL "")
+      set(HIP_PATH $ENV{HIP_PATH})
+    elseif(EXISTS "/opt/dtk")
+      set(HIP_PATH "/opt/dtk")
+    else()
+      set(HIP_PATH "/opt/rocm")
+    endif()
+  endif()
+  # Derive DTK root: HIP_PATH may be /opt/dtk/hip (subdirectory) or /opt/dtk itself.
+  # Clang lives under <DTK_ROOT>/llvm/bin/, not <HIP_PATH>/llvm/bin/.
+  if(NOT DEFINED DTK_ROOT)
+    string(REGEX REPLACE "/+$" "" _dcu_hip_path "${HIP_PATH}")
+    if(_dcu_hip_path MATCHES "/hip$")
+      get_filename_component(DTK_ROOT "${_dcu_hip_path}" DIRECTORY)
+    else()
+      set(DTK_ROOT "${_dcu_hip_path}")
+    endif()
+  endif()
+  # Use DTK clang as the host C/C++ compiler for ABI consistency with HIP device code.
+  if(EXISTS "${DTK_ROOT}/llvm/bin/clang")
+    set(CMAKE_C_COMPILER "${DTK_ROOT}/llvm/bin/clang")
+    set(CMAKE_CXX_COMPILER "${DTK_ROOT}/llvm/bin/clang++")
+    # DTK clang uses GCC's libstdc++. Detect GCC toolchain path for --gcc-toolchain.
+    if(NOT GCC_TOOLCHAIN_PATH)
+      if(DEFINED ENV{GCC_TOOLCHAIN_PATH} AND NOT "$ENV{GCC_TOOLCHAIN_PATH}" STREQUAL "")
+        set(GCC_TOOLCHAIN_PATH "$ENV{GCC_TOOLCHAIN_PATH}")
+      elseif(EXISTS "/opt/gcc-11.4.0/bin/g++")
+        set(GCC_TOOLCHAIN_PATH "/opt/gcc-11.4.0")
+      else()
+        # Find the system g++ and derive the toolchain root
+        find_program(GCC_BIN_PATH NAMES g++)
+        if(GCC_BIN_PATH)
+          get_filename_component(GCC_BIN_DIR "${GCC_BIN_PATH}" DIRECTORY)
+          get_filename_component(GCC_TOOLCHAIN_PATH "${GCC_BIN_DIR}" DIRECTORY)
+        endif()
+      endif()
+    endif()
+    if(GCC_TOOLCHAIN_PATH AND EXISTS "${GCC_TOOLCHAIN_PATH}/lib64/libstdc++.so")
+      set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} --gcc-toolchain=${GCC_TOOLCHAIN_PATH}")
+      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} --gcc-toolchain=${GCC_TOOLCHAIN_PATH}")
+      message(STATUS "WITH_DCU: Using GCC toolchain for libstdc++: ${GCC_TOOLCHAIN_PATH}")
+    endif()
+    message(STATUS "WITH_DCU: Using DTK clang as host compiler: ${CMAKE_CXX_COMPILER}")
+  else()
+    message(WARNING "WITH_DCU: DTK clang not found at ${DTK_ROOT}/llvm/bin/clang, falling back to GCC")
+  endif()
+else()
 execute_process(COMMAND /usr/bin/gcc --version OUTPUT_VARIABLE GCC_VERSION_USR_BIN ERROR_QUIET)
 execute_process(COMMAND /usr/local/bin/gcc --version OUTPUT_VARIABLE GCC_VERSION_USR_LOCAL ERROR_QUIET)
 
@@ -27,6 +77,7 @@ if(GCC_MAJOR_VERSION_USR_BIN LESS 11)
 else()
     message(STATUS "Using system GCC (version ${GCC_VERSION_USR_BIN}) - meets minimum requirements")
 endif()
+endif()
 
 message(STATUS "Using compiler: ${CMAKE_CXX_COMPILER}")
 
@@ -42,8 +93,11 @@ option(WITH_TOPS "Enable Tops" OFF)
 # support Baidu Kunlun XPU (P800 / KL3)
 option(WITH_KUNLUN "Enable Kunlun XPU" OFF)
 
-# 互斥保护：选择非 CUDA 后端时自动关闭 WITH_CUDA（因为 WITH_CUDA 默认 ON）
-if(WITH_KUNLUN OR WITH_ACL OR WITH_TOPS)
+# support Hygon DCU (HIP/ROCm)
+option(WITH_DCU "Enable Hygon DCU" OFF)
+
+# Selecting a non-CUDA backend disables the CUDA default.
+if(WITH_KUNLUN OR WITH_ACL OR WITH_TOPS OR WITH_DCU)
   set(WITH_CUDA OFF CACHE BOOL "Enable CUDA" FORCE)
 endif()
 
@@ -104,10 +158,56 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # GCC's search order and breaks `#include_next <math.h>` inside <cmath>. With -I,
 # GCC keeps /usr/include in its default last position and #include_next works.
 set(CMAKE_NO_SYSTEM_FROM_IMPORTED TRUE)
+set(CXX_STD "17" CACHE STRING "C++ standard")
 
 if(WITH_CUDA)
   # support NVIDIA GPU
   project(ksana_llm LANGUAGES CXX CUDA)
+elseif(WITH_DCU)
+  # support Hygon DCU via HIP/ROCm
+  # HIP compiler probes need explicit DTK comgr config paths before the ABI is known.
+  list(APPEND CMAKE_PREFIX_PATH "${HIP_PATH}"
+    "${DTK_ROOT}/dcc/comgr/lib64/cmake/amd_comgr"
+    "${DTK_ROOT}/dcc/comgr/lib/cmake/amd_comgr")
+  # HIP compiler probes use a nested project; retain the detected dependency paths.
+  list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES CMAKE_PREFIX_PATH)
+  # HIP architecture and toolchain inputs must precede project().
+  if(NOT HIP_ARCHITECTURES)
+    set(HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
+  endif()
+  if(NOT HIP_ARCHITECTURES)
+    find_program(_hygon_rocminfo NAMES rocminfo HINTS "${HIP_PATH}/bin" "${DTK_ROOT}/bin")
+    if(_hygon_rocminfo)
+      execute_process(COMMAND "${_hygon_rocminfo}" RESULT_VARIABLE _hygon_rocminfo_result
+        OUTPUT_VARIABLE _hygon_rocminfo_output ERROR_QUIET)
+      if(_hygon_rocminfo_result EQUAL 0)
+        string(REGEX MATCHALL "gfx[0-9a-f]+" HIP_ARCHITECTURES "${_hygon_rocminfo_output}")
+        list(REMOVE_ITEM HIP_ARCHITECTURES gfx000)
+        list(REMOVE_DUPLICATES HIP_ARCHITECTURES)
+      endif()
+    endif()
+  endif()
+  if(NOT HIP_ARCHITECTURES MATCHES "^gfx[0-9a-f]+$")
+    message(FATAL_ERROR "DCU requires one base HIP architecture; set -DHIP_ARCHITECTURES=gfx... (got '${HIP_ARCHITECTURES}')")
+  endif()
+  if(CMAKE_HIP_ARCHITECTURES AND NOT CMAKE_HIP_ARCHITECTURES STREQUAL HIP_ARCHITECTURES)
+    message(FATAL_ERROR "HIP_ARCHITECTURES and CMAKE_HIP_ARCHITECTURES must select the same DCU architecture")
+  endif()
+  set(CMAKE_HIP_ARCHITECTURES "${HIP_ARCHITECTURES}")
+  set(CMAKE_HIP_STANDARD "${CXX_STD}")
+  set(CMAKE_HIP_STANDARD_REQUIRED ON)
+
+  # Preserve CMake's HIPFLAGS import on the first HIP language initialization.
+  if(GCC_TOOLCHAIN_PATH)
+    if(DEFINED CMAKE_HIP_FLAGS)
+      if(NOT CMAKE_HIP_FLAGS MATCHES "--gcc-toolchain=")
+        string(APPEND CMAKE_HIP_FLAGS " --gcc-toolchain=${GCC_TOOLCHAIN_PATH}")
+      endif()
+    elseif(NOT "$ENV{HIPFLAGS} ${CMAKE_HIP_FLAGS_INIT}" MATCHES "--gcc-toolchain=")
+      string(APPEND CMAKE_HIP_FLAGS_INIT " --gcc-toolchain=${GCC_TOOLCHAIN_PATH}")
+    endif()
+  endif()
+  project(ksana_llm LANGUAGES C CXX HIP)
 elseif(WITH_ACL)
   # support Huawei NPU
   set(ASCEND_PRODUCT_TYPE "ascend910")
@@ -136,11 +236,11 @@ elseif(WITH_KUNLUN)
   set(XPU_ARCH "kl3")
   project(ksana_llm LANGUAGES CXX)
 else()
-  message(FATAL_ERROR "Support platform is not selected. Select NVIDIA GPU with -DWITH_CUDA=ON, Huawei NPU with -DWITH_ACL=ON, Tencent ZiXiao with -DWITH_TOPS=ON or Baidu Kunlun XPU with -DWITH_KUNLUN=ON")
+  message(FATAL_ERROR "No supported platform selected; enable CUDA, ACL, TOPS, Kunlun, or DCU")
 endif()
 
-if(NOT WITH_CUDA AND NOT WITH_ACL AND NOT WITH_TOPS AND NOT WITH_KUNLUN)
-  message(FATAL_ERROR "WITH_CUDA=OFF and WITH_ACL=OFF and WITH_TOPS=OFF and WITH_KUNLUN=OFF is not allow")
+if(NOT WITH_CUDA AND NOT WITH_ACL AND NOT WITH_TOPS AND NOT WITH_KUNLUN AND NOT WITH_DCU)
+  message(FATAL_ERROR "No platform selected")
 endif()
 
 set(USE_CXX11_ABI, "False")
@@ -273,6 +373,9 @@ if(WITH_CUDA)
   else()
     message(STATUS "Flash Attention 3 disabled for SM${SM} architecture (requires Hopper SM90+)")
   endif()
+elseif(WITH_DCU)
+  # dedicate for Hygon DCU
+  find_package(RCCL REQUIRED)
 endif()
 
 if(WITH_BOOST)
@@ -298,10 +401,13 @@ set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -gdwarf-4 -gstrict-dwarf
 
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g3 -DWMMA -gdwarf-4 -gstrict-dwarf -fno-plt")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ggdb -O3 -Werror=return-type -Wall -Wno-strict-aliasing -Wno-pointer-arith -Wno-ignored-attributes -Wno-deprecated -finline-functions -Wno-unknown-pragmas -Wno-pointer-arith -Wno-attributes -Wno-abi-tag")
+if(WITH_DCU)
+  # DTK clang reports false-positive -Wreturn-type diagnostics in third-party void functions.
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-error=return-type -Wno-unknown-warning-option")
+endif()
 set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -Wall -O0 -gdwarf-4 -gstrict-dwarf")
 set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -gdwarf-4 -gstrict-dwarf")
 
-set(CXX_STD "17" CACHE STRING "C++ standard")
 set(CMAKE_CXX_STANDARD ${CXX_STD})
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD ${CXX_STD})
@@ -312,6 +418,10 @@ set(CMAKE_INSTALL_RPATH $ORIGIN)
 if(WITH_TESTING)
   SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fprofile-arcs -ftest-coverage")
   SET(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fprofile-arcs -ftest-coverage")
+  if(WITH_DCU)
+    # HIP shared-library links do not inherit C/CXX coverage flags.
+    SET(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} --coverage")
+  endif()
 endif()
 
 message(STATUS "Build mode: ${CMAKE_BUILD_TYPE}")
@@ -321,6 +431,10 @@ message(STATUS "CMAKE_CXX_FLAGS_RELEASE: ${CMAKE_CXX_FLAGS_RELEASE}")
 
 if(WITH_CUDA)
   include(nvidia)
+endif()
+
+if(WITH_DCU)
+  include(hygon)
 endif()
 
 if(WITH_ACL)
@@ -347,6 +461,9 @@ set(COMMON_HEADER_DIRS
 )
 
 # set headers
+if(WITH_DCU)
+  include_directories(BEFORE ${HIP_INC_DIRS})
+endif()
 include_directories(
   ${COMMON_HEADER_DIRS}
   ${CUDA_INC_DIRS}
@@ -362,6 +479,7 @@ link_directories(
   ${ACL_LIB_DIRS}
   ${TOPS_LIB_DIRS}
   ${XPU_LIB_DIRS}
+  ${HIP_LIB_DIRS}
 )
 
 if(WITH_TESTING)

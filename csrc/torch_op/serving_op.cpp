@@ -148,6 +148,11 @@ PYBIND11_MODULE(libtorch_serving, m) {
       .value("RET_OUT_OF_DEVICE_MEMORY", ksana_llm::RetCode::RET_OUT_OF_DEVICE_MEMORY)
       .value("RET_RUNTIME_FAILED", ksana_llm::RetCode::RET_RUNTIME_FAILED)
       .value("RET_STOP_ITERATION", ksana_llm::RetCode::RET_STOP_ITERATION)
+      .value("RET_GRAPH_CAPTURE_NOT_SUPPORTED", ksana_llm::RetCode::RET_GRAPH_CAPTURE_NOT_SUPPORTED)
+      .value("RET_GRAPH_CAPTURE_FORBIDDEN_API", ksana_llm::RetCode::RET_GRAPH_CAPTURE_FORBIDDEN_API)
+      .value("RET_GRAPH_CAPTURE_FAILED", ksana_llm::RetCode::RET_GRAPH_CAPTURE_FAILED)
+      .value("RET_GRAPH_REPLAY_FAILED", ksana_llm::RetCode::RET_GRAPH_REPLAY_FAILED)
+
       .export_values();
 
   ksana_llm::encoder::BindNativeEncoderClient(m);

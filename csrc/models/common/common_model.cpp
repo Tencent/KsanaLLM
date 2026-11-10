@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include <limits>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #ifdef ENABLE_KUNLUN
@@ -22,9 +24,14 @@
 #include "device/common_device.h"
 #include "device/device_types.h"
 #include "fmt/core.h"
+#include "kernels/prompt_score.h"
 #include "profiler/profile_event.h"
 #include "profiler/timer.h"
 #include "runtime/infer_stage.h"
+#ifdef ENABLE_DCU
+#  include "device/hygon/graph/graph_executor.h"
+#  include "kernels/hygon/kernel_wrapper.h"
+#endif
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/request.h"
@@ -43,12 +50,170 @@
 #include "modules/basic/layernorm.h"
 #include "modules/basic/linear.h"
 #include "modules/basic/mhc.h"
+#include "runtime/prompt_score.h"
 
 namespace ksana_llm {
+
+namespace {
+
+#ifdef ENABLE_DCU
+// Blocked prefill does not force KV writes on Hygon; dense-varlen can skip
+// them only for complete one-shot prompts.
+class HygonAttentionMetaCreator : public AttentionMetaCreator {
+ public:
+  using AttentionMetaCreator::AttentionMetaCreator;
+
+ protected:
+  bool ShouldFlashUseCache(const FlashAttentionMeta& flash_meta) const override {
+    const bool requires_complete_prefill =
+        config_.runtime_config.attn_backend_config.prefill_attention_mode == PrefillAttentionMode::DENSE_VARLEN;
+    return ShouldFlashUseCacheForLayout(flash_meta, /*blocked_forward_requires_cache=*/false,
+                                        requires_complete_prefill);
+  }
+};
+#endif
+
+struct PromptScorePlan {
+  bool enabled{false};
+  bool batch_shared{false};
+  size_t output_rows{0};
+  size_t hidden_rows{0};
+};
+
+Status PreparePromptScorePlan(const std::vector<ForwardRequest>& forward_reqs, RunMode run_mode,
+                              bool token_id_compact_enabled, size_t tensor_parallel_size, size_t vocab_size,
+                              const Tensor& compact_hidden, ModelInput& model_input, ModelOutput& model_output,
+                              Stream& stream, int rank, PromptScorePlan& plan) {
+  if (!token_id_compact_enabled) {
+    return Status();
+  }
+  const auto is_compact_score = [token_id_compact_enabled](const ForwardRequest& req) {
+    return req.request_target != nullptr &&
+           CanUseCompactPromptScore(*req.request_target, req.sampling_config, token_id_compact_enabled,
+                                    req.input_refit_embedding);
+  };
+  const size_t score_request_count = std::count_if(forward_reqs.begin(), forward_reqs.end(), is_compact_score);
+  if (score_request_count > 0 && score_request_count != forward_reqs.size()) {
+    return Status(RET_INVALID_ARGUMENT,
+                  "Prompt scoring cannot share a forward batch with generation or another request target.");
+  }
+  if (score_request_count == 0 || run_mode != RunMode::kMain || tensor_parallel_size != 1) {
+    return Status();
+  }
+
+  plan.enabled = true;
+  std::vector<int32_t> target_ids;
+  target_ids.reserve(model_input.prompt_score_logits_idx_list.size());
+  for (const ForwardRequest& req : forward_reqs) {
+    if (req.forwarding_tokens == nullptr || req.logits_custom_length == 0) {
+      return Status(RET_INVALID_ARGUMENT, "Prompt scoring requires forwarding tokens and non-empty logits slices.");
+    }
+    const auto& target = req.request_target->at("logits");
+    size_t request_rows = 0;
+    for (const auto& [slice_begin, slice_end] : target.slice_pos) {
+      if (slice_begin < 0 || slice_end < slice_begin) {
+        return Status(RET_INVALID_ARGUMENT, "Prompt scoring received an invalid logits slice.");
+      }
+      for (int position = slice_begin; position <= slice_end; ++position) {
+        if (static_cast<size_t>(position) >= req.forwarding_tokens->size()) {
+          return Status(RET_INVALID_ARGUMENT, "Prompt scoring position has no corresponding input row.");
+        }
+        target_ids.push_back(PromptScoreTargetToken(*req.forwarding_tokens, position, vocab_size));
+        ++request_rows;
+      }
+    }
+    if (request_rows != req.logits_custom_length) {
+      return Status(RET_INVALID_ARGUMENT, "Prompt scoring slice size does not match logits_custom_length.");
+    }
+  }
+
+  plan.output_rows = target_ids.size();
+  plan.hidden_rows = plan.output_rows;
+  if (plan.output_rows != model_input.prompt_score_logits_idx_list.size()) {
+    return Status(RET_INVALID_ARGUMENT, fmt::format("Prompt scoring assembled {} hidden rows but received {} targets.",
+                                                    model_input.prompt_score_logits_idx_list.size(), plan.output_rows));
+  }
+  const size_t capacity = model_output.prompt_scores_tensor.GetElementNumber();
+  if (plan.output_rows == 0 || plan.output_rows > capacity) {
+    return Status(RET_INVALID_ARGUMENT, fmt::format("Prompt scoring needs {} rows, but the step capacity is {}.",
+                                                    plan.output_rows, capacity));
+  }
+
+  if (model_output.prompt_score_inputs_copy_pending) {
+    if (!EventQuery(model_output.prompt_score_inputs_copy_event)) {
+      PROFILE_EVENT_SCOPE(PromptScoreInputsReuseWait_, "CommonModel.PromptScoreInputsReuseWait", rank);
+      EventSynchronize(model_output.prompt_score_inputs_copy_event);
+    }
+    model_output.prompt_score_inputs_copy_pending = false;
+  }
+
+  plan.batch_shared = model_input.IsBatchSharedActive();
+  std::vector<uint64_t> unique_rows;
+  std::vector<int32_t> unique_target_ids;
+  std::vector<int32_t> output_to_unique(plan.output_rows);
+  if (plan.batch_shared) {
+    std::unordered_map<uint64_t, int32_t> score_to_unique;
+    score_to_unique.reserve(plan.output_rows);
+    const size_t compact_rows = compact_hidden.shape.empty() ? 0 : compact_hidden.shape[0];
+    for (size_t output_index = 0; output_index < plan.output_rows; ++output_index) {
+      const size_t full_row = model_input.prompt_score_logits_idx_list[output_index];
+      if (full_row >= model_input.full_idx_from_shared.size()) {
+        return Status(RET_INVALID_ARGUMENT, "Prompt-score full row is outside the batch-shared mapping.");
+      }
+      const int shared_row = model_input.full_idx_from_shared[full_row];
+      if (shared_row < 0 || static_cast<size_t>(shared_row) >= compact_rows) {
+        return Status(RET_INVALID_ARGUMENT, "Prompt-score shared row is outside the compact hidden tensor.");
+      }
+      // A shared hidden row can be paired with different target tokens.
+      const uint64_t score_key = (static_cast<uint64_t>(static_cast<uint32_t>(shared_row)) << 32) |
+                                 static_cast<uint32_t>(target_ids[output_index]);
+      const auto [it, inserted] = score_to_unique.emplace(score_key, static_cast<int32_t>(unique_rows.size()));
+      if (inserted) {
+        unique_rows.push_back(static_cast<uint64_t>(shared_row));
+        unique_target_ids.push_back(target_ids[output_index]);
+      }
+      output_to_unique[output_index] = it->second;
+    }
+    plan.hidden_rows = unique_rows.size();
+  }
+
+  if (plan.batch_shared) {
+    std::copy(unique_rows.begin(), unique_rows.end(),
+              model_output.prompt_unique_row_indices_host_tensor.GetPtr<uint64_t>());
+    std::copy(output_to_unique.begin(), output_to_unique.end(),
+              model_output.prompt_output_to_unique_host_tensor.GetPtr<int32_t>());
+  }
+  const auto& compact_target_ids = plan.batch_shared ? unique_target_ids : target_ids;
+  std::copy(compact_target_ids.begin(), compact_target_ids.end(),
+            model_output.prompt_target_ids_host_tensor.GetPtr<int32_t>());
+
+  MemcpyAsync(model_output.prompt_target_ids_tensor.GetPtr<void>(),
+              model_output.prompt_target_ids_host_tensor.GetPtr<void>(), plan.hidden_rows * sizeof(int32_t),
+              MEMCPY_HOST_TO_DEVICE, stream);
+  if (plan.batch_shared) {
+    MemcpyAsync(model_output.prompt_unique_row_indices_tensor.GetPtr<void>(),
+                model_output.prompt_unique_row_indices_host_tensor.GetPtr<void>(), plan.hidden_rows * sizeof(uint64_t),
+                MEMCPY_HOST_TO_DEVICE, stream);
+    MemcpyAsync(model_output.prompt_output_to_unique_tensor.GetPtr<void>(),
+                model_output.prompt_output_to_unique_host_tensor.GetPtr<void>(), plan.output_rows * sizeof(int32_t),
+                MEMCPY_HOST_TO_DEVICE, stream);
+  }
+  EventRecord(model_output.prompt_score_inputs_copy_event, stream);
+  model_output.prompt_score_inputs_copy_pending = true;
+  return Status();
+}
+
+}  // namespace
 
 CommonModel::CommonModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context) {
   base_model_config_ = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
   runtime_config_ = runtime_config;
+  if (GetPromptScoreKernels() != nullptr) {
+    BatchSchedulerConfig scheduler_config;
+    Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(scheduler_config);
+    token_id_compact_enabled_ = CanUseCompactTokenId(scheduler_config, runtime_config);
+  }
+
   context_ = context;
   rank_ = rank;
   GetBufferManager()->SetRank(rank_);
@@ -63,6 +228,15 @@ CommonModel::~CommonModel() {
     if (kv.second) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(kv.second));
   }
   decode_graph_execs_.clear();
+#endif
+}
+
+std::unique_ptr<AttentionMetaCreator> CommonModel::CreateCustomAttentionMetaCreator(
+    const AttentionMetaCreator::Config& config) {
+#ifdef ENABLE_DCU
+  return std::make_unique<HygonAttentionMetaCreator>(config);
+#else
+  return nullptr;
 #endif
 }
 
@@ -95,6 +269,10 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
 
   Singleton<Environment>::GetInstance()->GetExpertParallelConfig(expert_parallel_config_);
   model_run_config_ = model_run_config;
+
+#ifdef ENABLE_DCU
+  InitDcuGraph();
+#endif
 
   // Init expert_local_rank
   expert_parallel_config_.local_expert_rank = rank_;
@@ -232,6 +410,16 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
 
 float* CommonModel::GetLogitsPtr() {
   return forwarding_context_->GetModelOutput()->logits_tensor.template GetPtr<float>(false);
+}
+
+float* CommonModel::GetPromptScoresPtr() {
+  if (!token_id_compact_enabled_) return nullptr;
+  return forwarding_context_->GetModelOutput()->prompt_scores_tensor.template GetPtr<float>(false);
+}
+
+size_t CommonModel::GetPromptScoresCapacity() const {
+  if (!token_id_compact_enabled_) return 0;
+  return forwarding_context_->GetModelOutput()->prompt_scores_tensor.GetElementNumber();
 }
 
 void CommonModel::SetInflightResourceManager(InflightResourceManager* mgr) {
@@ -502,8 +690,8 @@ bool CommonModel::UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tens
     // Copy data from the output tensor to the output_data buffer based on slice positions.
     for (auto [l, r] : slice_pos) {
       MemcpyAsync(ret_tensor.data.data() + output_len * chunk_size,
-                  output.GetPtr<void>() + (req_offset - output_token_num + l) * chunk_size, (r - l + 1) * chunk_size,
-                  MEMCPY_DEVICE_TO_HOST, context_->device->GetPrimaryComputeStream());
+                  static_cast<char*>(output.GetPtr<void>()) + (req_offset - output_token_num + l) * chunk_size,
+                  (r - l + 1) * chunk_size, MEMCPY_DEVICE_TO_HOST, context_->device->GetPrimaryComputeStream());
       output_len += r - l + 1;
     }
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -587,6 +775,9 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
   // host vectors are issued synchronously w.r.t. the host (pageable memory is staged inside
   // cudaMemcpyAsync before return), so the lock does not need to span StreamSynchronize.
   std::lock_guard<std::mutex> forward_lock(forward_mutex_);
+#ifdef ENABLE_DCU
+  if (graph_executor_) STATUS_CHECK_RETURN(graph_executor_->CheckUsable());
+#endif
   SetHiddenUnitBufferTensors(hidden_unit);
 
   time_t start_time_ms = ProfileTimer::GetCurrentTimeInMs();
@@ -611,6 +802,13 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
     const int pair_count = static_cast<int>(mi->cur_batch_pairs_tensor.shape[0] / 2);
     LaunchReplaceLastTokenKernel(mi->input_ids.GetPtr<int32_t>(), mi->cur_batch_pairs_tensor.GetPtr<int64_t>(),
                                  prev_ring_dev, pair_count, context_->device->GetPrimaryComputeStream().Get());
+  }
+#elif defined(ENABLE_DCU)
+  if (prev_ring_dev != nullptr) {
+    auto& mi = forwarding_context_->GetModelInput();
+    const int pair_count = static_cast<int>(mi->cur_batch_pairs_tensor.shape[0] / 2);
+    STATUS_CHECK_RETURN(ReplaceLastToken(mi->input_ids.GetPtr<int32_t>(), mi->cur_batch_pairs_tensor.GetPtr<int64_t>(),
+                                         prev_ring_dev, pair_count, context_->device->GetPrimaryComputeStream().Get()));
   }
 #endif
 
@@ -658,23 +856,27 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
   }
 
   forwarding_context_->SetIsForwardingLayers(true);
-  Status layers_status;
+  Status layer_status;
   try {
+#ifdef ENABLE_DCU
+    layer_status = ForwardLayersWithDcuGraph(forward_reqs, run_mode, model_input_slot);
+#else
     if (!runtime_config_.is_profile_mode) {
-      layers_status = LayerForward(*forwarding_context_, run_mode);
+      layer_status = LayerForward(*forwarding_context_, run_mode);
     } else {
       // Used for layer forwarding performance profile
       for (size_t idx = 0; idx < g_profile_layer_forwarding_round; idx++) {
-        layers_status = LayerForward(*forwarding_context_, run_mode);
-        if (!layers_status.OK()) break;
+        layer_status = LayerForward(*forwarding_context_, run_mode);
+        if (!layer_status.OK()) break;
       }
     }
+#endif
   } catch (...) {
     forwarding_context_->SetIsForwardingLayers(false);
     throw;
   }
   forwarding_context_->SetIsForwardingLayers(false);
-  STATUS_CHECK_RETURN(layers_status);
+  STATUS_CHECK_RETURN(layer_status);
 
   bool save_middle_prefill_hidden = false;
   if (run_mode == RunMode::kMain && runtime_config_.mtp_step_num > 0 &&
@@ -686,8 +888,10 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
       }
     }
   }
-  if (context_->global->IsSamplingNode() &&
-      (forwarding_context_->GetModelInput()->logits_idx_uint64_tensor.shape[0] != 0 || save_middle_prefill_hidden)) {
+  const auto& model_input = forwarding_context_->GetModelInput();
+  const bool has_lm_head_output =
+      model_input->logits_idx_uint64_tensor.shape[0] != 0 || !model_input->prompt_score_logits_idx_list.empty();
+  if (context_->global->IsSamplingNode() && (has_lm_head_output || save_middle_prefill_hidden)) {
     STATUS_CHECK_RETURN(LmHead(*forwarding_context_, base_weight, forward_reqs, run_mode));
   }
 
@@ -751,7 +955,7 @@ Status CommonModel::LookupEmbedding(ForwardingContext& forwarding_context,
     std::vector<const Tensor*> emb_ptrs;
     emb_ptrs.reserve(emb_tensors.size());
     for (const Tensor& t : emb_tensors) emb_ptrs.push_back(&t);
-    input_refit_layer_->Forward(emb_ptrs, &pos_tensor, emb_dest);
+    STATUS_CHECK_RETURN(input_refit_layer_->Forward(emb_ptrs, &pos_tensor, emb_dest));
   }
 
   if (initial_mhc_ && run_mode != RunMode::kNextN) {
@@ -766,6 +970,14 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
                            std::vector<ForwardRequest>& forward_reqs, RunMode run_mode) {
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
+
+  auto& model_input = *forwarding_context.GetModelInput();
+  auto& model_output = *forwarding_context.GetModelOutput();
+  PromptScorePlan prompt_score_plan;
+  STATUS_CHECK_RETURN(PreparePromptScorePlan(
+      forward_reqs, run_mode, token_id_compact_enabled_, runtime_config_.parallel_basic_config.tensor_parallel_size,
+      base_model_config_->vocab_size, residual_buffer[0], model_input, model_output,
+      context_->device->GetPrimaryComputeStream(), rank_, prompt_score_plan));
 
   const bool save_next_step_hidden = forwarding_context.GetForwardingBuffers()->HasExternalNextStepHiddenBuffer();
 
@@ -841,14 +1053,15 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     // Use spec-specific shared_head.norm for non-main run modes (MTP/DSpark).
     nextn_shared_head_norm_->Forward(input_tensors[0], input_tensors[0]);
   } else if (lm_head_prenorm_) {
-    lm_head_prenorm_->Forward(input_tensors[0], input_tensors[0]);
+    STATUS_CHECK_RETURN(lm_head_prenorm_->Forward(input_tensors[0], input_tensors[0]));
   }
 
   // Use the same save contract as NextN: Kunlun GLM stages append at their running row base.
   if (save_next_step_hidden) {
     STATUS_CHECK_RETURN(SaveNextStepNormedHiddenBuffer(forwarding_context));
   }
-  if (forwarding_context.GetModelInput()->logits_idx_uint64_tensor.GetElementNumber() == 0) {
+  if (model_input.logits_idx_uint64_tensor.GetElementNumber() == 0 &&
+      model_input.prompt_score_logits_idx_list.empty()) {
     // Split-fuse middle chunks have no sampled token. The normed rows are the NextN cache-fill input.
     return Status();
   }
@@ -864,15 +1077,19 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
   if (!assemble_early) {
     // assemble last token
     // The input is stored in `residual_buffer`.
+    const Tensor* logits_idx = &model_input.logits_idx_uint64_tensor;
+    if (prompt_score_plan.batch_shared) {
+      model_output.prompt_unique_row_indices_tensor.shape = {prompt_score_plan.hidden_rows};
+      logits_idx = &model_output.prompt_unique_row_indices_tensor;
+    }
 #ifdef ENABLE_CUDA
-    const Tensor& logits_idx = forwarding_context.GetModelInput()->logits_idx_uint64_tensor;
-    if (logits_idx.GetElementNumber() == 0) {
+    if (logits_idx->GetElementNumber() == 0) {
       // PCP: see the assemble_early branch above for why this is a legitimate zero-batch case.
       hidden_buffer_tensors_0[0].shape = {0, residual_buffer[0].shape[1]};
       hidden_buffer_tensors_0[0].dtype = residual_buffer[0].dtype;
     } else {
       auto* typed = static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get());
-      STATUS_CHECK_RETURN(typed->Forward(&residual_buffer[0], &logits_idx, &hidden_buffer_tensors_0[0]));
+      STATUS_CHECK_RETURN(typed->Forward(&residual_buffer[0], logits_idx, &hidden_buffer_tensors_0[0]));
     }
 #elif defined(ENABLE_ACL)
     STATUS_CHECK_RETURN(static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get())
@@ -881,9 +1098,7 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
 #else
     // Kunlun / other backends: same as CUDA path (typed pointer-param style)
     auto* typed = static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get());
-    STATUS_CHECK_RETURN(typed->Forward(&residual_buffer[0],
-                                       &forwarding_context.GetModelInput()->logits_idx_uint64_tensor,
-                                       &hidden_buffer_tensors_0[0]));
+    STATUS_CHECK_RETURN(typed->Forward(&residual_buffer[0], logits_idx, &hidden_buffer_tensors_0[0]));
 #endif
   }
 
@@ -894,6 +1109,79 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     forwarding_context.GetModelCommunicator()->ReduceSum(hidden_buffer_tensors_0, hidden_buffer_tensors_1,
                                                          is_multi_token_forward, /*use_custom*/ false);
     std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
+  }
+
+  if (prompt_score_plan.enabled) {
+    const size_t total_rows = hidden_buffer_tensors_0[0].shape.empty() ? 0 : hidden_buffer_tensors_0[0].shape[0];
+    const size_t hidden_units = hidden_buffer_tensors_0[0].shape.size() < 2 ? 0 : hidden_buffer_tensors_0[0].shape[1];
+    const size_t chunk_rows = model_output.logits_capacity_rows;
+    const size_t vocab_size = base_model_config_->vocab_size;
+    const size_t vocab_size_pad = model_output.logits_capacity_vocab;
+
+    const size_t max_kernel_rows = static_cast<size_t>(std::numeric_limits<int32_t>::max());
+    if (total_rows != prompt_score_plan.hidden_rows || hidden_units == 0 || chunk_rows == 0 || vocab_size == 0 ||
+        vocab_size_pad < vocab_size || chunk_rows > max_kernel_rows || vocab_size_pad > max_kernel_rows ||
+        prompt_score_plan.output_rows > max_kernel_rows) {
+      return Status(RET_INVALID_ARGUMENT, "Invalid tensor shape for chunked prompt-scoring LM Head.");
+    }
+
+    const PromptScoreKernels* prompt_score_kernels = GetPromptScoreKernels();
+    if (prompt_score_kernels == nullptr || prompt_score_kernels->probabilities == nullptr ||
+        prompt_score_kernels->expand == nullptr) {
+      return Status(RET_NOT_IMPLEMENTED, "Compact prompt-score operations are unavailable.");
+    }
+    Stream& stream = context_->device->GetPrimaryComputeStream();
+    PROFILE_EVENT_SCOPE(
+        prompt_score_head,
+        ProfileEvent::IsEnabled()
+            ? fmt::format("CommonModel.PromptScore.mode={}_batch_shared={}_rows={}_outputs={}_chunk={}",
+                          static_cast<int>(TokenReduceMode::GATHER_TOKEN_ID), prompt_score_plan.batch_shared,
+                          total_rows, prompt_score_plan.output_rows, chunk_rows)
+            : "CommonModel.PromptScore",
+        rank_);
+    struct RestoreLogitsShape {
+      Tensor& tensor;
+      std::vector<size_t> shape;
+      ~RestoreLogitsShape() { tensor.shape = std::move(shape); }
+    } restore_logits_shape{model_output.logits_tensor, {chunk_rows, vocab_size_pad}};
+    auto* typed_cast_layer = static_cast<CastLayer*>(cast_layer_.get());
+    for (size_t row_offset = 0; row_offset < total_rows; row_offset += chunk_rows) {
+      const size_t current_rows = std::min(chunk_rows, total_rows - row_offset);
+      Tensor hidden_chunk = hidden_buffer_tensors_0[0].GetView({current_rows, hidden_units}, row_offset * hidden_units);
+      Tensor lm_head_chunk = hidden_buffer_tensors_1[0].GetView({current_rows, vocab_size_pad});
+
+      STATUS_CHECK_RETURN(lm_head_->Forward(hidden_chunk, lm_head_chunk));
+      float* chunk_output = prompt_score_plan.batch_shared
+                                ? model_output.prompt_unique_scores_tensor.GetPtr<float>() + row_offset
+                                : model_output.prompt_scores_tensor.GetPtr<float>() + row_offset;
+      if (lm_head_chunk.dtype == TYPE_FP16) {
+        STATUS_CHECK_RETURN(prompt_score_kernels->probabilities(
+            lm_head_chunk.GetPtr<void>(), TYPE_FP16,
+            model_output.prompt_target_ids_tensor.GetPtr<int32_t>() + row_offset, static_cast<int32_t>(current_rows),
+            static_cast<int32_t>(vocab_size), static_cast<int32_t>(vocab_size_pad), chunk_output, stream));
+      } else {
+        STATUS_CHECK_RETURN(
+            typed_cast_layer->Forward(&lm_head_chunk, 0, vocab_size, vocab_size_pad, &model_output.logits_tensor));
+        STATUS_CHECK_RETURN(prompt_score_kernels->probabilities(
+            model_output.logits_tensor.GetPtr<float>(), TYPE_FP32,
+            model_output.prompt_target_ids_tensor.GetPtr<int32_t>() + row_offset, static_cast<int32_t>(current_rows),
+            static_cast<int32_t>(vocab_size), static_cast<int32_t>(vocab_size), chunk_output, stream));
+      }
+    }
+    if (prompt_score_plan.batch_shared) {
+      STATUS_CHECK_RETURN(prompt_score_kernels->expand(model_output.prompt_unique_scores_tensor.GetPtr<float>(),
+                                                       model_output.prompt_output_to_unique_tensor.GetPtr<int32_t>(),
+                                                       static_cast<int32_t>(prompt_score_plan.output_rows),
+                                                       model_output.prompt_scores_tensor.GetPtr<float>(), stream));
+    }
+
+    // CastLayer changes the logical output shape. The scope guard restores the
+    // persistent workspace on success and on any early error return.
+
+    // Sampler fences the compact result before CPU consumption, allowing the
+    // queued LM-head work to remain asynchronous here.
+    input_refit_layer_->Clear();
+    return Status();
   }
 
   if (run_mode != RunMode::kMain && nextn_lm_head_) {

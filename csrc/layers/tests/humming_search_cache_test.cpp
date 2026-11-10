@@ -16,12 +16,12 @@
 #include <string>
 #include <vector>
 
-#include "csrc/kernels/nvidia/others/humming/launcher/kernel_meta.h"
-#include "layers/nvidia/humming_search_cache.h"
-#include "layers/nvidia/humming_search_schedule.h"
 #include "nlohmann/json.hpp"
 
 #ifdef ENABLE_CUDA
+#  include "csrc/kernels/nvidia/others/humming/launcher/kernel_meta.h"
+#  include "layers/nvidia/humming_search_cache.h"
+#  include "layers/nvidia/humming_search_schedule.h"
 
 namespace ksana_llm {
 

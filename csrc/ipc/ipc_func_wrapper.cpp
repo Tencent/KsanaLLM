@@ -11,6 +11,8 @@
 #include "ipc/functions/add_executor.h"
 #ifdef ENABLE_CUDA
 #  include "ipc/functions/connect_nccl_data_channel.h"
+#elif defined(ENABLE_DCU)
+#  include "device/hygon/rccl_utils.h"
 #endif
 #include "ipc/functions/connect_tcp_data_channel.h"
 #include "ipc/functions/create_block_manager.h"
@@ -255,6 +257,7 @@ Status IpcFuncWrapper::InitDeviceCommunication() {
 
   auto callback =
       ipc_func_proxy_->GetSharedIpcFuncCallback<InitDeviceCommunicationCallback>(IPC_FUNC_INIT_DEVICE_COMMUNICATION);
+  callback->init_status = Status();
   callback->Reset(executor_num_);
 
   std::shared_ptr<IpcContext> ipc_context =
@@ -262,13 +265,15 @@ Status IpcFuncWrapper::InitDeviceCommunication() {
   std::shared_ptr<InitDeviceCommunicationRequest> request = std::make_shared<InitDeviceCommunicationRequest>();
 #ifdef ENABLE_CUDA
   request->nccl_uid = GenerateNCCLUniqueID();
+#elif defined(ENABLE_DCU)
+  request->nccl_uid = GenerateNCCLUniqueID();
 #elif defined(ENABLE_KUNLUN)
   request->bkcl_uid = GenerateBKCLUniqueID();
 #endif
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 
   callback->Wait();
-  return Status();
+  return callback->init_status;
 }
 
 Status IpcFuncWrapper::SetCustomCommunicationContext(std::shared_ptr<Context> context) {
@@ -640,6 +645,7 @@ Status IpcFuncWrapper::SetWeightLoader(std::function<void()> load_fn) {
 
 Status IpcFuncWrapper::LoadWeight() {
   auto callback = ipc_func_proxy_->GetSharedIpcFuncCallback<LoadWeightCallback>(IPC_FUNC_LOAD_WEIGHT);
+  callback->load_status = Status();
   callback->Reset(executor_num_);
 
   std::shared_ptr<IpcContext> ipc_context = CreateBroadcastContext(IPC_FUNC_LOAD_WEIGHT, true, false, true, true);
@@ -683,6 +689,7 @@ Status IpcFuncWrapper::SetEnvironment(std::shared_ptr<Environment> env) {
 
 Status IpcFuncWrapper::LoadModel() {
   auto callback = ipc_func_proxy_->GetSharedIpcFuncCallback<LoadModelCallback>(IPC_FUNC_LOAD_MODEL);
+  callback->load_status = Status();
   callback->Reset(executor_num_);
 
   std::shared_ptr<IpcContext> ipc_context = CreateBroadcastContext(IPC_FUNC_LOAD_MODEL, true, false, true, true);

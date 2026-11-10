@@ -8,6 +8,7 @@
 
 #include "runtime/model_instance.h"
 #include "runtime/schedule_output.h"
+#include "utils/status.h"
 #include "utils/waiter.h"
 
 namespace ksana_llm {
@@ -22,6 +23,8 @@ class NewModelInput {
 
   // The schedule output.
   std::shared_ptr<ScheduleOutput> schedule_output;
+
+  Status preparation_status;
 
   std::vector<ForwardRequest> reqs;
 

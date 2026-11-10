@@ -6,9 +6,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <vector>
@@ -17,6 +19,7 @@
 #include "cache_manager/cache_manager_interface.h"
 #include "runtime/fast_path_controller.h"
 #include "runtime/infer_request.h"
+#include "runtime/prompt_score.h"
 #include "runtime/schedule_output.h"
 #include "utils/logger.h"
 #include "utils/request.h"
@@ -71,10 +74,72 @@ class FakeBatchScheduler : public BatchSchedulerInterface {
   std::shared_ptr<CacheManagerInterface>& GetCacheManager(int) override { return null_cache_; }
   bool IsIdle(size_t) override { return true; }
   void WaitUntilHaveReqs(size_t) override {}
-  void Stop() override {}
+  std::function<void()> on_stop;
+  void Stop() override {
+    if (on_stop) on_stop();
+  }
 
  private:
   std::shared_ptr<CacheManagerInterface> null_cache_;
+};
+
+// Each prepared output is returned once. Further Schedule calls block until Stop,
+// so tests can observe entry into Schedule without spinning or submitting work.
+class PromptScoreScheduleSource {
+ public:
+  explicit PromptScoreScheduleSource(const std::vector<std::shared_ptr<InferRequest>>& requests)
+      : outputs_(requests.size()) {
+    for (size_t i = 0; i < requests.size(); ++i) {
+      outputs_[i].running_reqs = {requests[i]};
+      auto group = std::make_shared<ScheduleOutputGroup>();
+      group->outputs[0] = &outputs_[i];
+      groups_.push_back(std::move(group));
+    }
+  }
+
+  std::shared_ptr<ScheduleOutputGroup> Schedule() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    const size_t call = ++calls_;
+    cv_.notify_all();
+    if (call <= groups_.size()) return groups_[call - 1];
+    cv_.wait(lock, [this]() { return stopped_; });
+    return std::make_shared<ScheduleOutputGroup>();
+  }
+
+  bool WaitForCalls(size_t count, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, timeout, [this, count]() { return calls_ >= count; });
+  }
+
+  void Stop() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stopped_ = true;
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  size_t calls_ = 0;
+  bool stopped_ = false;
+  std::vector<ScheduleOutput> outputs_;
+  std::vector<std::shared_ptr<ScheduleOutputGroup>> groups_;
+};
+
+class PromptScoreProcessorRun {
+ public:
+  PromptScoreProcessorRun(ScheduleProcessor& processor, FakeBatchScheduler& scheduler,
+                          PromptScoreScheduleSource& source)
+      : processor_(processor) {
+    scheduler.launch_ok = true;
+    scheduler.on_schedule = [&source](size_t) { return source.Schedule(); };
+    scheduler.on_stop = [&source]() { source.Stop(); };
+    processor_.sched_threads_.emplace_back([this]() { processor_.AsyncScheduleThread(0); });
+  }
+  ~PromptScoreProcessorRun() { processor_.Stop(); }
+
+ private:
+  ScheduleProcessor& processor_;
 };
 
 class ScheduleProcessorTest : public testing::Test {
@@ -99,6 +164,7 @@ class ScheduleProcessorTest : public testing::Test {
   void TearDown() override {
     FastPathController::GetInstance().ResetForTesting();
     alive_requests_.clear();
+    alive_inputs_.clear();
   }
 
   // Wire batch_scheduler_ and resize planning_sched_results_ without spawning
@@ -145,6 +211,56 @@ class ScheduleProcessorTest : public testing::Test {
     return req;
   }
 
+  std::shared_ptr<InferRequest> MakePipelineReq(int64_t req_id, bool prompt_score) {
+    auto input = std::make_shared<KsanaPythonInput>();
+    input->input_tokens = {1, 2};
+    input->sampling_config.max_new_tokens = prompt_score ? 1 : 2;
+    if (prompt_score) {
+      input->request_target["logits"].token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+      input->request_target["logits"].slice_pos = {{0, 0}};
+      input->request_target["logits"].cutoff_layer.clear();
+    }
+    // Request keeps target/embedding references into the Python input.
+    alive_inputs_.push_back(input);
+    auto context = std::make_shared<std::unordered_map<std::string, std::string>>();
+    auto request = std::make_shared<Request>(input, context);
+    alive_requests_.push_back(request);
+    auto req = std::make_shared<InferRequest>(request, 0);
+    req->req_id = req_id;
+    req->attn_dp_group_id = 0;
+    ScheduleTaskWorkload remaining;
+    remaining.sampling_token_num = 1;
+    req->SetRemainingWorkload(remaining);
+    return req;
+  }
+
+  std::shared_ptr<InferRequest> MakePromptScoreReq(int64_t req_id) {
+    return MakePipelineReq(req_id, /*prompt_score=*/true);
+  }
+
+  void SetupPromptScorePipeline(ScheduleProcessor& processor, std::chrono::microseconds late_freeze_wait) {
+    SetupWithoutThreads(processor);
+    // Exercise the common scheduling protocol without requiring a device runtime.
+    processor.prompt_score_pipeline_available_ = true;
+    processor.prompt_score_pipeline_depth_.assign(processor.max_pp_batch_num_, 0);
+    processor.prompt_score_late_freeze_wait_ = late_freeze_wait;
+    // Match the JSON packer's final-logits target rather than TargetDescribe's
+    // default cutoff_layer={0}; otherwise these are ordinary serial requests.
+    ScheduleOutput eligible;
+    eligible.running_reqs = {MakePromptScoreReq(0)};
+    const auto& req = eligible.running_reqs.front();
+    ASSERT_EQ(req->logits_custom_length, 1u);
+    ASSERT_EQ(req->request_target.size(), 1u);
+    ASSERT_TRUE(req->request_target.at("logits").cutoff_layer.empty());
+    ASSERT_TRUE(CanUseCompactPromptScore(req->request_target, &req->sampling_config));
+    ASSERT_TRUE(processor.IsPromptScorePipelineBatch(eligible));
+  }
+
+  size_t PromptScoreDepth(ScheduleProcessor& processor) {
+    std::lock_guard<std::mutex> lock(processor.schedule_guard_);
+    return processor.prompt_score_pipeline_depth_[0];
+  }
+
   std::shared_ptr<ScheduleResult> MakeResult(std::vector<std::shared_ptr<InferRequest>> running) {
     auto r = std::make_shared<ScheduleResult>();
     r->schedule_output = std::make_shared<ScheduleOutput>();
@@ -162,9 +278,105 @@ class ScheduleProcessorTest : public testing::Test {
     p.UpdateWithGenerationResult(generation);
   }
 
+  std::vector<std::shared_ptr<KsanaPythonInput>> alive_inputs_;
   std::shared_ptr<FakeBatchScheduler> fake_;
   std::vector<std::shared_ptr<Request>> alive_requests_;
 };
+
+TEST_F(ScheduleProcessorTest, PromptScoreDepthTracksLaunchAndRetirement) {
+  ScheduleProcessor processor(/*enable_async=*/true, /*max_pp_batch_num=*/1);
+  SetupPromptScorePipeline(processor, std::chrono::microseconds(0));
+  auto first = MakeResult({MakePromptScoreReq(1)});
+  auto second = MakeResult({MakePromptScoreReq(2)});
+  first->generation_output_group.prompt_score_pipeline_batch = true;
+  second->generation_output_group.prompt_score_pipeline_batch = true;
+
+  EXPECT_EQ(PromptScoreDepth(processor), 0u);
+  processor.MarkPromptScoreBatchLaunched(0, *first);
+  EXPECT_EQ(PromptScoreDepth(processor), 1u);
+  processor.MarkPromptScoreBatchLaunched(0, *second);
+  EXPECT_EQ(PromptScoreDepth(processor), 2u);
+  processor.MarkPromptScoreBatchRetired(first->generation_output_group);
+  EXPECT_EQ(PromptScoreDepth(processor), 1u);
+  processor.MarkPromptScoreBatchRetired(second->generation_output_group);
+  EXPECT_EQ(PromptScoreDepth(processor), 0u);
+}
+
+TEST_F(ScheduleProcessorTest, PromptScoreDepthBlocksThirdScheduleBeforeFreezingItsPlan) {
+  ScheduleProcessor processor(/*enable_async=*/true, /*max_pp_batch_num=*/1);
+  SetupPromptScorePipeline(processor, std::chrono::microseconds(0));
+  PromptScoreScheduleSource source({MakePromptScoreReq(1), MakePromptScoreReq(2)});
+  PromptScoreProcessorRun run(processor, *fake_, source);
+  auto first = processor.sched_result_queue_.Get(1000);
+  auto second = processor.sched_result_queue_.Get(1000);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  ASSERT_TRUE(first->generation_output_group.prompt_score_pipeline_batch);
+  ASSERT_TRUE(second->generation_output_group.prompt_score_pipeline_batch);
+  EXPECT_EQ(PromptScoreDepth(processor), 2u);
+  EXPECT_FALSE(source.WaitForCalls(3, std::chrono::milliseconds(100)));
+
+  processor.UpdateWithGenerationResult(first->generation_output_group);
+  EXPECT_TRUE(source.WaitForCalls(3, std::chrono::seconds(1)));
+  // The fake holds the third call: retirement frees depth before any new launch.
+  EXPECT_EQ(PromptScoreDepth(processor), 1u);
+  processor.UpdateWithGenerationResult(second->generation_output_group);
+  EXPECT_EQ(PromptScoreDepth(processor), 0u);
+}
+
+TEST_F(ScheduleProcessorTest, OrdinaryArrivalWakesPromptScoreLateFreeze) {
+  ScheduleProcessor processor(/*enable_async=*/true, /*max_pp_batch_num=*/1);
+  // A long sentinel deadline tests notification, not the deployed 500us duration.
+  SetupPromptScorePipeline(processor, std::chrono::seconds(30));
+  PromptScoreScheduleSource source({MakePromptScoreReq(1), MakePromptScoreReq(2)});
+  PromptScoreProcessorRun run(processor, *fake_, source);
+  ASSERT_NE(processor.sched_result_queue_.Get(1000), nullptr);
+  EXPECT_FALSE(source.WaitForCalls(2, std::chrono::milliseconds(100)));
+
+  std::vector<std::shared_ptr<InferRequest>> another_score = {MakePromptScoreReq(3)};
+  ASSERT_TRUE(processor.AddInferRequest(another_score).OK());
+  EXPECT_FALSE(source.WaitForCalls(2, std::chrono::milliseconds(100)));
+  std::vector<std::shared_ptr<InferRequest>> ordinary = {MakePipelineReq(4, /*prompt_score=*/false)};
+  ASSERT_TRUE(ordinary.front()->request_target.empty());
+  ASSERT_FALSE(CanUseCompactPromptScore(ordinary.front()->request_target, &ordinary.front()->sampling_config));
+  ASSERT_TRUE(processor.AddInferRequest(ordinary).OK());
+
+  EXPECT_TRUE(source.WaitForCalls(2, std::chrono::seconds(1)));
+  EXPECT_NE(processor.sched_result_queue_.Get(1000), nullptr);
+}
+
+TEST_F(ScheduleProcessorTest, RetirementWakesPromptScoreLateFreeze) {
+  ScheduleProcessor processor(/*enable_async=*/true, /*max_pp_batch_num=*/1);
+  SetupPromptScorePipeline(processor, std::chrono::seconds(30));
+  PromptScoreScheduleSource source({MakePromptScoreReq(1), MakePromptScoreReq(2)});
+  PromptScoreProcessorRun run(processor, *fake_, source);
+  auto first = processor.sched_result_queue_.Get(1000);
+  ASSERT_NE(first, nullptr);
+  EXPECT_EQ(PromptScoreDepth(processor), 1u);
+  EXPECT_FALSE(source.WaitForCalls(2, std::chrono::milliseconds(100)));
+
+  processor.UpdateWithGenerationResult(first->generation_output_group);
+
+  EXPECT_TRUE(source.WaitForCalls(2, std::chrono::seconds(1)));
+  EXPECT_NE(processor.sched_result_queue_.Get(1000), nullptr);
+  EXPECT_EQ(PromptScoreDepth(processor), 1u);
+}
+
+TEST_F(ScheduleProcessorTest, StopWakesPromptScoreLateFreezeWithoutAnotherSchedule) {
+  ScheduleProcessor processor(/*enable_async=*/true, /*max_pp_batch_num=*/1);
+  SetupPromptScorePipeline(processor, std::chrono::seconds(30));
+  PromptScoreScheduleSource source({MakePromptScoreReq(1)});
+  PromptScoreProcessorRun run(processor, *fake_, source);
+  ASSERT_NE(processor.sched_result_queue_.Get(1000), nullptr);
+  EXPECT_FALSE(source.WaitForCalls(2, std::chrono::milliseconds(100)));
+
+  auto stopped = std::async(std::launch::async, [&processor]() { processor.Stop(); });
+  const auto status = stopped.wait_for(std::chrono::seconds(1));
+  if (status != std::future_status::ready) processor.schedule_guard_cv_.notify_all();
+  EXPECT_EQ(status, std::future_status::ready);
+  stopped.get();
+  EXPECT_FALSE(source.WaitForCalls(2, std::chrono::milliseconds(0)));
+}
 
 // ---------- TryConsumeScheduleResult ----------
 

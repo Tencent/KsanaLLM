@@ -5,11 +5,15 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 #include "helpers/block_cache_layout_helper.h"
 #include "helpers/model_test_helper.h"
 #include "samplers/sampler.h"
 #include "tests/test.h"
+#ifdef ENABLE_DCU
+#  include "kernels/hygon/kernel_wrapper.h"
+#endif
 
 using namespace ksana_llm;
 
@@ -68,11 +72,11 @@ class SamplerTest : public testing::Test {
     context_ = std::make_shared<Context>();
     context_->global.reset(new GlobalContext(1, 1, 1, env));
     context_->global->InitDistributedConfig();
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
     ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
 #endif
     context_->device = std::make_shared<DeviceContext>(1);
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
     context_->device->ext->InitNcclParam(nccl_uid);
 #endif
 
@@ -172,6 +176,142 @@ class SamplerTest : public testing::Test {
   std::vector<float> ngram_logits_buf_cpu_;
 };
 
+TEST_F(SamplerTest, InvalidLaterRequestIsRejectedBeforePreparingTheBatch) {
+  auto first = GetSamlingRequest();
+  for (int choice = 0; choice != 3; ++choice) {
+    SCOPED_TRACE(choice);
+    auto second = first;
+    SamplingConfig invalid = sampling_config_;
+    if (choice == 0) invalid.topk = 0;
+    if (choice == 1) {
+      invalid.no_repeat_ngram_size = 1;
+      invalid.encoder_no_repeat_ngram_size = 1;
+    }
+    second.sampling_config = choice == 2 ? nullptr : &invalid;
+    std::vector<SamplingRequest> requests{first, second};
+    SamplingDeviceParameter parameters{};
+    float *device_logits = nullptr;
+
+    const Status status = sampler_->PrepareDeviceLogitsAndParameter(requests, parameters, device_logits,
+                                                                    context_->device->GetPrimaryComputeStream());
+
+    EXPECT_EQ(status.GetCode(), RET_INVALID_ARGUMENT);
+    EXPECT_EQ(device_logits, nullptr);
+    EXPECT_EQ(parameters.bs, 0);
+    EXPECT_TRUE(sampling_result_tokens_.empty());
+  }
+}
+
+#ifdef ENABLE_DCU
+TEST_F(SamplerTest, MissingSamplingTransformsFailAtTheirActualOperations) {
+  std::vector<float> logits(vocab_size_, 0.0f);
+  logits[6] = 1.0f;
+  for (int choice = 0; choice != 3; ++choice) {
+    SCOPED_TRACE(choice);
+    SetLogitsBuf(logits);
+    auto config = sampling_config_;
+    if (choice == 0) config.topk = 2;
+    if (choice == 1) config.topp = 0.9f;
+    if (choice == 2) config.temperature = 0.8f;
+    auto req = GetSamlingRequest();
+    req.sampling_config = &config;
+    std::vector<SamplingRequest> requests{req};
+    if (choice == 0) {
+      EXPECT_THROW(sampler_->Sampling(requests, context_->device->GetPrimaryComputeStream()), std::runtime_error);
+    } else {
+      EXPECT_EQ(sampler_->Sampling(requests, context_->device->GetPrimaryComputeStream()).GetCode(),
+                RET_NOT_IMPLEMENTED);
+    }
+    EXPECT_TRUE(req.sampling_result_tokens->empty());
+    EXPECT_TRUE(req.logprobs->empty());
+  }
+}
+
+TEST_F(SamplerTest, ScoreOnlySoftmaxDoesNotIgnoreTopPOrTemperature) {
+  for (bool use_temperature : {false, true}) {
+    SCOPED_TRACE(use_temperature);
+    SetLogitsBuf(std::vector<float>(vocab_size_, 0.0f));
+    auto config = sampling_config_;
+    if (use_temperature)
+      config.temperature = 0.8f;
+    else
+      config.topp = 0.9f;
+    auto req = GetSamlingRequest();
+    req.sampling_config = &config;
+    req.logits_custom_length = 1;
+    auto targets = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    (*targets)["logits"].slice_pos = {{0, 0}};
+    (*targets)["logits"].token_reduce_mode = TokenReduceMode::GATHER_ALL;
+    req.request_target = targets;
+    std::unordered_map<std::string, PythonTensor> response;
+    req.response = &response;
+    std::vector<SamplingRequest> requests{req};
+    EXPECT_EQ(sampler_->Sampling(requests, context_->device->GetPrimaryComputeStream()).GetCode(), RET_NOT_IMPLEMENTED);
+    EXPECT_TRUE(response.empty());
+    EXPECT_TRUE(req.sampling_result_tokens->empty());
+  }
+}
+
+TEST_F(SamplerTest, MissingRepetitionOperationFailsAfterPreparingItsActualPenalty) {
+  SetLogitsBuf(std::vector<float>(vocab_size_, 0.0f));
+  EXPECT_THROW(sampler_->ApplyRepetitionPenalty(static_cast<float *>(logits_buf_), &token_ids_, &forward_token_ids_,
+                                                vocab_size_, 1.1f, context_->device->GetPrimaryComputeStream()),
+               std::runtime_error);
+  EXPECT_FLOAT_EQ(sampler_->GetInvRepeatPenalty()[token_ids_.back()], 1.1f);
+}
+
+TEST_F(SamplerTest, FullySharedLogicalOutputLogprobsStillReachTheMissingOperation) {
+  SetLogitsBuf(std::vector<float>(vocab_size_, 0.0f));
+  auto producer_config = sampling_config_;
+  auto consumer_config = sampling_config_;
+  consumer_config.logprobs_num = 1;
+  auto targets = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+  (*targets)["logits"].slice_pos = {{0, 0}};
+  (*targets)["logits"].token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  std::unordered_map<std::string, PythonTensor> producer_response, consumer_response;
+  auto producer = GetSamlingRequest();
+  producer.req_id = 10;
+  producer.sampling_config = &producer_config;
+  producer.logits_custom_length = 1;
+  producer.request_target = targets;
+  producer.response = &producer_response;
+  auto consumer = GetSamlingRequest();
+  consumer.req_id = 11;
+  consumer.sampling_config = &consumer_config;
+  consumer.logits_custom_length = 1;
+  consumer.sampling_token_num = 1;  // logical output remains required
+  consumer.own_logits_row_num = 0;  // the producer owns its only logits row
+  consumer.logits_offset = 1;
+  consumer.request_target = targets;
+  consumer.response = &consumer_response;
+  const std::vector<int64_t> shared_ids{producer.req_id};
+  consumer.shared_req_ids = &shared_ids;
+  std::vector<SamplingRequest> requests{producer, consumer};
+  const Status status = sampler_->Sampling(requests, context_->device->GetPrimaryComputeStream());
+  EXPECT_EQ(status.GetCode(), RET_NOT_IMPLEMENTED);
+  EXPECT_NE(status.GetMessage().find("output logprobs"), std::string::npos);
+  EXPECT_TRUE(consumer.logprobs->empty());
+  EXPECT_TRUE(consumer_response.empty());
+  EXPECT_TRUE(consumer.sampling_result_tokens->empty());
+}
+
+TEST_F(SamplerTest, NgramWithoutAnEffectiveForbiddenTokenKeepsTheOptionalNoOp) {
+  SetupNoRepeatInputs();
+  NgramDict empty;
+  EXPECT_NO_THROW(sampler_->BanRepeatTokens(static_cast<float *>(logits_buf_), 1, output_tokens_.size(),
+                                            &output_tokens_, &empty, vocab_size_,
+                                            context_->device->GetPrimaryComputeStream()));
+  empty[{}] = {-1, vocab_size_};
+  EXPECT_NO_THROW(sampler_->BanRepeatTokens(static_cast<float *>(logits_buf_), 1, output_tokens_.size(),
+                                            &output_tokens_, &empty, vocab_size_,
+                                            context_->device->GetPrimaryComputeStream()));
+  empty[{}] = {1};
+  EXPECT_THROW(sampler_->BanRepeatTokens(static_cast<float *>(logits_buf_), 1, output_tokens_.size(), &output_tokens_,
+                                         &empty, vocab_size_, context_->device->GetPrimaryComputeStream()),
+               std::runtime_error);
+}
+#endif
+
 TEST_F(SamplerTest, DecoderNoRepeatNgramProcessorTest) {
 #ifdef ENABLE_TOPS
   GTEST_SKIP_("ZiXiao not support this test temporary.");
@@ -186,9 +326,16 @@ TEST_F(SamplerTest, DecoderNoRepeatNgramProcessorTest) {
   VerifyNoRepeatNgrams({0, 0});
 
   output_tokens_.push_back(6);
+#ifdef ENABLE_DCU
+  EXPECT_THROW(sampler_->DecoderNoRepeatNgramProcessor(
+                   reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size, &output_tokens_, &ngram_dict_,
+                   vocab_size_, last_step_token_num_, context_->device->GetPrimaryComputeStream()),
+               std::runtime_error);
+#else
   sampler_->DecoderNoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size,
                                           &output_tokens_, &ngram_dict_, vocab_size_, last_step_token_num_,
                                           context_->device->GetPrimaryComputeStream());
+#endif
   VerifyNoRepeatNgrams({0, -std::numeric_limits<float>::infinity()});
 }
 
@@ -200,21 +347,42 @@ TEST_F(SamplerTest, NoRepeatNgramProcessorTest) {
   int input_token_size = output_tokens_.size();
 
   // Test encoder_no_repeat_ngram_size = 1
+#ifdef ENABLE_DCU
+  EXPECT_THROW(sampler_->EncoderNoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_,
+                                                       input_token_size, &output_tokens_, &ngram_dict_, vocab_size_,
+                                                       context_->device->GetPrimaryComputeStream()),
+               std::runtime_error);
+#else
   sampler_->EncoderNoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size,
                                           &output_tokens_, &ngram_dict_, vocab_size_,
                                           context_->device->GetPrimaryComputeStream());
+#endif
   VerifyNoRepeatNgrams({-std::numeric_limits<float>::infinity(), 0});
 
   output_tokens_.push_back(6);
+#ifdef ENABLE_DCU
+  EXPECT_THROW(sampler_->EncoderNoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_,
+                                                       input_token_size, &output_tokens_, &ngram_dict_, vocab_size_,
+                                                       context_->device->GetPrimaryComputeStream()),
+               std::runtime_error);
+#else
   sampler_->EncoderNoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size,
                                           &output_tokens_, &ngram_dict_, vocab_size_,
                                           context_->device->GetPrimaryComputeStream());
+#endif
   VerifyNoRepeatNgrams({-std::numeric_limits<float>::infinity(), 0});
 
   // Test no_repeat_ngram_size = 1
+#ifdef ENABLE_DCU
+  EXPECT_THROW(sampler_->NoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size,
+                                                &output_tokens_, &ngram_dict_, vocab_size_, last_step_token_num_,
+                                                context_->device->GetPrimaryComputeStream()),
+               std::runtime_error);
+#else
   sampler_->NoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size,
                                    &output_tokens_, &ngram_dict_, vocab_size_, last_step_token_num_,
                                    context_->device->GetPrimaryComputeStream());
+#endif
   VerifyNoRepeatNgrams({-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()});
 }
 
@@ -362,8 +530,14 @@ TEST_F(SamplerTest, LogprobsSamplerTest) {
   sampling_config_.logprobs_num = 2;
   std::vector<SamplingRequest> sample_reqs = {sample_req};
 
-  sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream());
+#ifdef ENABLE_DCU
+  const Status status = sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream());
+  EXPECT_EQ(status.GetCode(), RetCode::RET_NOT_IMPLEMENTED);
+  EXPECT_TRUE(sample_req.logprobs->empty());
+#else
+  ASSERT_TRUE(sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream()).OK());
   EXPECT_EQ(1, sample_req.logprobs->size());
+#endif
 
   // logprobs is not supported in ACL.
 #ifdef ENABLE_CUDA
@@ -379,7 +553,7 @@ TEST_F(SamplerTest, LogprobsSamplerTest) {
   // gates on logprobs_num, so nothing consumes them).
   sampling_config_.logprobs_num = 0;
   sample_req.logprobs->clear();
-  sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream());
+  ASSERT_TRUE(sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream()).OK());
   EXPECT_TRUE(sample_req.logprobs->empty());
 }
 
@@ -439,6 +613,11 @@ TEST_F(SamplerTest, InputLogprobsSamplerTest) {
     EXPECT_EQ(0, logprobs_result[1][1].first);
     EXPECT_NEAR(-10.37f, logprobs_result[1][1].second, 1e-2);
   }
+#elif defined(ENABLE_DCU)
+  EXPECT_EQ(sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream()).GetCode(),
+            RET_NOT_IMPLEMENTED);
+  EXPECT_TRUE(sample_req.logprobs->empty());
+  EXPECT_TRUE(sample_req.sampling_result_tokens->empty());
 #endif
 }
 
@@ -569,7 +748,7 @@ TEST_F(SamplerTest, InputTopLogprobsRowBaseSkipsOutputLogprobsRequests) {
 //   KUNLUN -> XpuConcat (sampler.cpp:528)
 // The gathered value is softmax(logits_row)[input_tokens[index+1]], written to response["logits"].
 TEST_F(SamplerTest, GatherTokenIdProbsTest) {
-#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU) || defined(ENABLE_KUNLUN)
   SamplingRequest sample_req = GetSamlingRequest();
 
   // temperature=1.0 -> use_temperature is false -> both backends softmax without scaling
@@ -628,9 +807,115 @@ TEST_F(SamplerTest, GatherTokenIdProbsTest) {
   // InputLogprobsSamplerTest). If padding differs, only this line needs adjusting.
   EXPECT_NEAR(expected_prob, gathered_prob, expected_prob * 0.05f);
 #else
-  GTEST_SKIP_("GatherTokenIdProbsTest requires CUDA or KUNLUN support.");
+  GTEST_SKIP_("GatherTokenIdProbsTest requires CUDA, DCU, or KUNLUN support.");
 #endif
 }
+
+#ifdef ENABLE_DCU
+TEST(SamplerPromptScoreTest, DoublePinnedHostSlotsPreserveInflightResults) {
+  BatchSchedulerConfig scheduler_config;
+  scheduler_config.enable_async = true;
+  scheduler_config.max_batch_size = 2;
+  scheduler_config.max_step_token_num = 2;
+  scheduler_config.max_token_len = 2;
+  scheduler_config.max_vocab_size = 8;
+  scheduler_config.max_draft_vocab_size = 8;
+  scheduler_config.max_decode_tokens_per_req = 1;
+  scheduler_config.split_fuse_token_num = 0;
+  auto context = std::make_shared<Context>();
+  context->device = std::make_shared<DeviceContext>(1);
+  auto async_sampler = std::make_shared<Sampler>(scheduler_config, 0, context);
+
+  void *device_scores_slot0 = nullptr;
+  void *device_scores_slot1 = nullptr;
+  Malloc(&device_scores_slot0, sizeof(float));
+  Malloc(&device_scores_slot1, sizeof(float));
+  const float score_slot0 = 0.125f;
+  const float score_slot1 = 0.875f;
+  MemcpyAsync(device_scores_slot0, &score_slot0, sizeof(float), MEMCPY_HOST_TO_DEVICE, context->device->GetH2DStream());
+  MemcpyAsync(device_scores_slot1, &score_slot1, sizeof(float), MEMCPY_HOST_TO_DEVICE, context->device->GetH2DStream());
+  StreamSynchronize(context->device->GetH2DStream());
+
+  std::unordered_map<std::string, PythonTensor> response_slot0;
+  std::unordered_map<std::string, PythonTensor> response_slot1;
+  std::vector<int> result_tokens_slot0;
+  std::vector<int> result_tokens_slot1;
+
+  SamplingRequest request_slot0;
+  request_slot0.response = &response_slot0;
+  request_slot0.sampling_result_tokens = &result_tokens_slot0;
+  request_slot0.prompt_scores_buf = static_cast<float *>(device_scores_slot0);
+  request_slot0.prompt_scores_capacity = 1;
+  request_slot0.logits_custom_length = 1;
+  request_slot0.logits_offset = 0;
+
+  SamplingRequest request_slot1;
+  request_slot1.response = &response_slot1;
+  request_slot1.sampling_result_tokens = &result_tokens_slot1;
+  request_slot1.prompt_scores_buf = static_cast<float *>(device_scores_slot1);
+  request_slot1.prompt_scores_capacity = 1;
+  request_slot1.logits_custom_length = 1;
+  request_slot1.logits_offset = 0;
+
+  std::vector<SamplingRequest> requests_slot0{request_slot0};
+  std::vector<SamplingRequest> requests_slot1{request_slot1};
+  auto status_slot0 = async_sampler->LaunchPromptScores(requests_slot0, context->device->GetPrimaryComputeStream(), 0);
+  auto status_slot1 = async_sampler->LaunchPromptScores(requests_slot1, context->device->GetPrimaryComputeStream(), 1);
+  ASSERT_TRUE(status_slot0.OK()) << status_slot0.ToString();
+  ASSERT_TRUE(status_slot1.OK()) << status_slot1.ToString();
+
+  bool callback_slot0 = false;
+  bool callback_slot1 = false;
+  status_slot0 = async_sampler->FinalizePromptScores(requests_slot0, [&]() { callback_slot0 = true; }, 0);
+  status_slot1 = async_sampler->FinalizePromptScores(requests_slot1, [&]() { callback_slot1 = true; }, 1);
+  EXPECT_TRUE(status_slot0.OK()) << status_slot0.ToString();
+  EXPECT_TRUE(status_slot1.OK()) << status_slot1.ToString();
+  EXPECT_TRUE(callback_slot0);
+  EXPECT_TRUE(callback_slot1);
+
+  float actual_slot0 = 0.0f;
+  float actual_slot1 = 0.0f;
+  ASSERT_EQ(response_slot0["logits"].data.size(), sizeof(float));
+  ASSERT_EQ(response_slot1["logits"].data.size(), sizeof(float));
+  std::memcpy(&actual_slot0, response_slot0["logits"].data.data(), sizeof(float));
+  std::memcpy(&actual_slot1, response_slot1["logits"].data.data(), sizeof(float));
+  EXPECT_FLOAT_EQ(actual_slot0, score_slot0);
+  EXPECT_FLOAT_EQ(actual_slot1, score_slot1);
+
+  // The output-ready callback may let the next forward overwrite the shared
+  // device scores while this batch still needs its retained host contents.
+  response_slot0.clear();
+  response_slot1.clear();
+  requests_slot1[0].prompt_scores_buf = static_cast<float *>(device_scores_slot0);
+  ASSERT_TRUE(async_sampler->LaunchPromptScores(requests_slot0, context->device->GetPrimaryComputeStream(), 0).OK());
+  bool reused_device_output = false;
+  status_slot0 = async_sampler->FinalizePromptScores(
+      requests_slot0,
+      [&]() {
+        EXPECT_TRUE(EventQuery(async_sampler->prompt_score_d2h_done_event_slot0_));
+        EXPECT_TRUE(response_slot0.empty());
+        MemcpyAsync(device_scores_slot0, &score_slot1, sizeof(float), MEMCPY_HOST_TO_DEVICE,
+                    context->device->GetPrimaryComputeStream());
+        const auto launch =
+            async_sampler->LaunchPromptScores(requests_slot1, context->device->GetPrimaryComputeStream(), 1);
+        EXPECT_TRUE(launch.OK()) << launch.ToString();
+        reused_device_output = launch.OK();
+      },
+      0);
+  ASSERT_TRUE(status_slot0.OK()) << status_slot0.ToString();
+  ASSERT_TRUE(reused_device_output);
+  ASSERT_TRUE(async_sampler->FinalizePromptScores(requests_slot1, {}, 1).OK());
+  ASSERT_EQ(response_slot0["logits"].data.size(), sizeof(float));
+  ASSERT_EQ(response_slot1["logits"].data.size(), sizeof(float));
+  std::memcpy(&actual_slot0, response_slot0["logits"].data.data(), sizeof(float));
+  std::memcpy(&actual_slot1, response_slot1["logits"].data.data(), sizeof(float));
+  EXPECT_FLOAT_EQ(actual_slot0, score_slot0);
+  EXPECT_FLOAT_EQ(actual_slot1, score_slot1);
+
+  Free(device_scores_slot0);
+  Free(device_scores_slot1);
+}
+#endif
 
 TEST_F(SamplerTest, MTPSampleTest) {
   // Test NoRepeatNgram in PrepareDeviceLogitsAndParameter
@@ -648,8 +933,15 @@ TEST_F(SamplerTest, MTPSampleTest) {
 
   // First call: forwarding_tokens->size() == input_tokens->size() (prefill-like step).
   // NoRepeatNgram builds the full ngram_dict for all input tokens here.
+#ifdef ENABLE_DCU
+  EXPECT_THROW(sampler_->PrepareDeviceLogitsAndParameter(sample_reqs, sampling_device_parameter, device_logits,
+                                                         context_->device->GetPrimaryComputeStream()),
+               std::runtime_error);
+  EXPECT_NE(device_logits, nullptr);
+#else
   sampler_->PrepareDeviceLogitsAndParameter(sample_reqs, sampling_device_parameter, device_logits,
                                             context_->device->GetPrimaryComputeStream());
+#endif
   std::vector<float> repetition_penalties = sampler_->GetInvRepeatPenalty();
   // input_tokens last token should have repetition_penalty applied
   EXPECT_NEAR(0.5f, repetition_penalties[token_ids_.back()], 1e-6);
@@ -659,16 +951,26 @@ TEST_F(SamplerTest, MTPSampleTest) {
   sample_reqs[0].last_step_token_num = 2;
   forward_token_ids_.push_back(6);
   forward_token_ids_.push_back(7);
+#ifdef ENABLE_DCU
+  EXPECT_THROW(sampler_->PrepareDeviceLogitsAndParameter(sample_reqs, sampling_device_parameter, device_logits,
+                                                         context_->device->GetPrimaryComputeStream()),
+               std::runtime_error);
+#else
   sampler_->PrepareDeviceLogitsAndParameter(sample_reqs, sampling_device_parameter, device_logits,
                                             context_->device->GetPrimaryComputeStream());
+#endif
   // forwarding_tokens tokens beyond input_tokens_size should also have repetition_penalty applied (sampler.cpp:148)
   repetition_penalties = sampler_->GetInvRepeatPenalty();
   EXPECT_NEAR(0.5f, repetition_penalties[6], 1e-6);
   EXPECT_NEAR(0.5f, repetition_penalties[7], 1e-6);
+#ifndef ENABLE_DCU
+  // DCU has already failed at the preceding penalty operation. The later
+  // n-gram operation is covered separately at its actual invocation.
   std::vector<float> norepeat_ngrams = sampler_->GetNorepeatNgrams();
   for (int token_id : forward_token_ids_) {
     EXPECT_EQ(-std::numeric_limits<float>::infinity(), norepeat_ngrams[token_id]);
   }
+#endif
 }
 
 // BatchShared 概率 gather：两个 GATHER_TOKEN_ID 打分请求，消费端通过 shared_req_ids 从源请求
@@ -811,6 +1113,13 @@ TEST_F(SamplerTest, ApplyTokenBitmaskTest) {
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
   Free(device_bitmask);
   EXPECT_TRUE(true);  // Test passes if no exception is thrown
+#elif defined(ENABLE_DCU)
+  Tensor bitmask(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>((vocab_size_ + 31) / 32)});
+  EXPECT_THROW(sampler_->ApplyTokenBitmaskSelective(reinterpret_cast<float *>(logits_buf_), bitmask.GetPtr<int32_t>(),
+                                                    vocab_size_, {0}, context_->device->GetPrimaryComputeStream()),
+               std::runtime_error);
+  EXPECT_NO_THROW(sampler_->ApplyTokenBitmaskSelective(nullptr, nullptr, vocab_size_, {},
+                                                       context_->device->GetPrimaryComputeStream()));
 #else
   GTEST_SKIP_("Token bitmask test requires CUDA support.");
 #endif

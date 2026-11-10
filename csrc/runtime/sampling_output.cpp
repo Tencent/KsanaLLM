@@ -20,6 +20,14 @@ Status SamplingOutputParser::SerializeSamplingOutput(const SamplingOutput* sampl
     return Status();
   }
 
+  // request_errors
+  SerializePod<size_t>(sampling_output->request_errors.size(), ptr, *bytes);
+  for (const auto& [req_id, status] : sampling_output->request_errors) {
+    SerializePod<int64_t>(req_id, ptr, *bytes);
+    SerializePod<int>(static_cast<int>(status.GetCode()), ptr, *bytes);
+    SerializeString(status.GetMessage(), ptr, *bytes);
+  }
+
   // sampling_result
   // NOTE: each entry is a GenerationResult encoded via SerializeToVector (five
   // length-prefixed int vectors).
@@ -89,6 +97,7 @@ Status SamplingOutputParser::DeserializeSamplingOutput(const void* ptr, Sampling
 
   // schedule_id
   sampling_output->schedule_id = DeserializePod<size_t>(ptr, offset);
+  sampling_output->request_errors.clear();
   DeserializeVector<std::pair<int64_t, int>>(sampling_output->build_ahead_tokens, ptr, offset);
   if (!sampling_output->build_ahead_tokens.empty()) {
     sampling_output->sampling_result.clear();
@@ -97,6 +106,15 @@ Status SamplingOutputParser::DeserializeSamplingOutput(const void* ptr, Sampling
     sampling_output->has_profile_metrics = false;
     sampling_output->profile_metrics = ProfileMetrics{};
     return Status();
+  }
+
+  // request_errors
+  const size_t request_error_size = DeserializePod<size_t>(ptr, offset);
+  for (size_t i = 0; i < request_error_size; ++i) {
+    const int64_t req_id = DeserializePod<int64_t>(ptr, offset);
+    const auto code = static_cast<RetCode>(DeserializePod<int>(ptr, offset));
+    const std::string message = DeserializeString(ptr, offset);
+    sampling_output->request_errors.emplace(req_id, Status(code, message));
   }
 
   // sampling_result

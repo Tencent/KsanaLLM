@@ -58,6 +58,7 @@ class ModelRunner {
   Status HandleExecute();
   Status HandlePostprocess();
   Status HandleDistributedScheduleOutput();
+  bool ShouldPropagateRequestFailure() const;
 
   static bool ProducesBuildAheadToken(const ForwardRequest& req);
   static bool HasBuildAheadTokenOutput(const std::vector<ForwardRequest>& reqs);
@@ -70,6 +71,8 @@ class ModelRunner {
   void TrackHiddenRecvWaiter(const std::shared_ptr<Waiter>& waiter);
   void StopHiddenRecvWaiters();
   void ReleaseModelInputSlot(size_t slot);
+  bool IsPromptScoreBatch(const std::shared_ptr<ScheduleOutput>& schedule_output) const;
+  void NotifyPromptScoreOutputReady(const std::shared_ptr<NewModelOutput>& model_output);
 
   // Standalone build-ahead + TP: rank 0 WriteRing 后，所有 TP rank 集体广播 ring slot。
   void BroadcastBuildAheadRingSlot(size_t slot);
@@ -143,6 +146,9 @@ class ModelRunner {
   std::shared_ptr<SamplingOutputPool> sampling_output_pool_ = nullptr;
 
   std::atomic<bool> terminated_ = false;
+
+  bool prompt_score_pipeline_available_ = false;
+  size_t next_prompt_score_host_slot_ = 0;
 
   // 全局 cache put 工作器（Forward 完成后异步上传 KV cache）
   std::shared_ptr<GlobalCachePutWorker> global_cache_put_worker_ = nullptr;

@@ -25,7 +25,7 @@ void DeepSeekV3AttentionMetaCreator::InitDeepSeekV3SharedMeta(DeepSeekV3SharedAt
   if (!runtime_config.enable_flexible_caching && config_.enable_blocked_multi_token_forwarding_kv &&
       model_config.mla != nullptr) {
     meta->dp_flexible_offset_uint64_tensor =
-        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {runtime_config.max_batch_size + 1});
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {static_cast<size_t>(runtime_config.max_batch_size) + 1});
   }
 }
 

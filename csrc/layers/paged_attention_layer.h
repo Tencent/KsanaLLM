@@ -8,7 +8,7 @@
 namespace ksana_llm {
 
 struct PagedAttentionInputs {
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   const Tensor* query;
   const Tensor* context_lens;
   const Tensor* kv_list;

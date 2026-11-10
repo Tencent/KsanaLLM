@@ -3,8 +3,6 @@
 ==============================================================================*/
 #pragma once
 
-#include <cuda_runtime.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>

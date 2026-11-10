@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -783,6 +784,71 @@ class ScheduleConfigParserTest : public ::testing::Test {
 };
 
 int ScheduleConfigParserTest::test_file_counter_ = 0;
+
+TEST_F(ScheduleConfigParserTest, PromptScorePipelineRequiresAsyncAndExcludesBuildAhead) {
+  EXPECT_FALSE(BatchSchedulerConfig{}.enable_prompt_score_pipeline);
+  for (bool async : {false, true}) {
+    for (bool pipeline : {false, true}) {
+      for (bool build_ahead : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << async << "/" << pipeline << "/" << build_ahead);
+        parser_->Reset();
+        YamlReader reader;
+        ASSERT_TRUE(reader.LoadFile(CreateTempYamlConfig()).OK());
+        YAML::Node root = reader.root_node_;
+        root["setting"]["batch_scheduler"]["enable_async"] = async;
+        root["setting"]["batch_scheduler"]["enable_prompt_score_pipeline"] = pipeline;
+        root["setting"]["batch_scheduler"]["enable_executor_build_ahead"] = build_ahead;
+        auto model = MakeDenseModelConfig();
+        if (pipeline && (!async || build_ahead)) {
+          EXPECT_ANY_THROW(parser_->ParseScheduleConfig(reader, *model));
+        } else {
+          ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+          BatchSchedulerConfig config;
+          ASSERT_TRUE(parser_->GetBatchSchedulerConfig(config).OK());
+          EXPECT_EQ(config.enable_prompt_score_pipeline, pipeline);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(ScheduleConfigParserTest, PromptScoreLateFreezeWaitUs) {
+  EXPECT_EQ(BatchSchedulerConfig{}.prompt_score_late_freeze_wait_us, 500);
+  const std::vector<std::pair<std::string, int64_t>> cases = {{"", 500},
+                                                              {"500", 500},
+                                                              {"0", 0},
+                                                              {"250", 250},
+                                                              {"-1", -1},
+                                                              {"1.5", -1},
+                                                              {"invalid", -1},
+                                                              {"9223372036854775807", -1},
+                                                              {"9223372036854775808", -1},
+                                                              {"[500]", -1},
+                                                              {"{us: 500}", -1},
+                                                              {"null", -1}};
+  for (const auto &[value, expected] : cases) {
+    SCOPED_TRACE(value);
+    parser_->Reset();
+    const std::string yaml_path = CreateTempYamlConfig();
+    ASSERT_FALSE(yaml_path.empty());
+    YamlReader yaml_reader;
+    ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+    if (!value.empty()) {
+      // GetRootNode() returns a clone; update the loaded test configuration.
+      YAML::Node root = yaml_reader.root_node_;
+      root["setting"]["batch_scheduler"]["prompt_score_late_freeze_wait_us"] = YAML::Load(value);
+    }
+    auto model_config = MakeDenseModelConfig();
+    if (expected < 0) {
+      EXPECT_ANY_THROW(parser_->ParseScheduleConfig(yaml_reader, *model_config));
+    } else {
+      ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+      BatchSchedulerConfig batch_config;
+      ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
+      EXPECT_EQ(batch_config.prompt_score_late_freeze_wait_us, expected);
+    }
+  }
+}
 
 // Test: 视觉 checkpoint 请求 prefix-cache 类特性时自动转纯文本服务（is_visual=false +
 // warning），特性本身保留（review 意见：不再禁用功能、不加 yaml 开关）。
@@ -4612,6 +4678,134 @@ TEST_F(ScheduleConfigParserTest, KdaMtpGraphRestrictionKeepsOrdinaryModesAndToke
     EXPECT_EQ(batch.split_fuse_token_num, split_fuse);
     // The baseline parser expands max_step_tokens to max_token_len when split-fuse is disabled.
     EXPECT_EQ(runtime.max_step_token_num, split_fuse > 0 ? 12288u : 147456u);
+  }
+}
+#endif
+
+#ifdef ENABLE_DCU
+TEST_F(ScheduleConfigParserTest, DcuGraphModeMatrixPreservesPrefixAndSplitFuse) {
+  const std::vector<std::pair<std::string, GraphExecutionMode>> modes = {{"disabled", GraphExecutionMode::DISABLED},
+                                                                         {"piecewise", GraphExecutionMode::PIECEWISE}};
+  for (const bool enabled : {false, true})
+    for (const auto &mode : modes) {
+      SCOPED_TRACE(mode.first + (enabled ? "/on" : "/off"));
+      parser_->Reset();
+      const std::string path = CreateTempYamlConfig(true, 256);
+      YamlReader reader;
+      ASSERT_TRUE(reader.LoadFile(path).OK());
+      auto root = reader.GetRootNode();
+      root["setting"]["global"]["enable_cuda_graph"] = enabled;
+      auto graph = root["setting"]["graph_execution"];
+      graph["prefill_mode"] = mode.first;
+      graph["decode_mode"] = "disabled";
+      graph["capture_policy"] = "startup";
+      graph["max_prefill_tokens"] = 510;
+      {
+        std::ofstream file(path);
+        file << root;
+      }
+      ASSERT_TRUE(reader.LoadFile(path).OK());
+      auto model = MakeDenseModelConfig();
+      model->num_key_value_heads = 1;
+      model->max_training_seq_len = 4096;
+      ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+      BatchSchedulerConfig schedule;
+      ASSERT_TRUE(parser_->GetBatchSchedulerConfig(schedule).OK());
+      ASSERT_TRUE(parser_->UpdateModelConfig(*model).OK());
+      RuntimeConfig runtime;
+      ASSERT_TRUE(parser_->GetRuntimeConfig(runtime).OK());
+      EXPECT_EQ(runtime.enable_cuda_graph, enabled);
+      EXPECT_EQ(runtime.graph_execution.prefill_mode, mode.second);
+      EXPECT_TRUE(runtime.enable_prefix_caching);
+    }
+}
+
+TEST_F(ScheduleConfigParserTest, DcuGraphInvalidFieldsReportTheirOwnReason) {
+  for (const auto &bad :
+       std::vector<std::pair<std::string, std::string>>{{"prefill_mode", "unknown"},
+                                                        {"prefill_mode", "full"},
+                                                        {"prefill_mode", "full_and_piecewise"},
+                                                        {"decode_mode", "full"},
+                                                        {"capture_policy", "lazy"},
+                                                        {"prefill_attention_mode", "dense_varlen"},
+                                                        {"enable_prefill", "true"},
+                                                        {"max_decode_batch_size", "256"},
+                                                        {"decode_mode", "unknown"},
+                                                        {"capture_mode", "unknown"},
+                                                        {"capture_policy", "unknown"},
+                                                        {"max_cached_programs", "0"},
+                                                        {"full_prefill_max_attention_shape_ratio", "0.5"}}) {
+    parser_->Reset();
+    const std::string path = CreateTempYamlConfig(false, 0);
+    YamlReader reader;
+    ASSERT_TRUE(reader.LoadFile(path).OK());
+    auto root = reader.GetRootNode();
+    root["setting"]["graph_execution"][bad.first] = bad.second;
+    {
+      std::ofstream file(path);
+      file << root;
+    }
+    ASSERT_TRUE(reader.LoadFile(path).OK());
+    auto model = MakeDenseModelConfig();
+    model->num_key_value_heads = 1;
+    model->max_training_seq_len = 4096;
+    try {
+      parser_->ParseScheduleConfig(reader, *model);
+      FAIL() << bad.first;
+    } catch (const std::runtime_error &error) {
+      EXPECT_NE(std::string(error.what()).find(bad.first), std::string::npos) << error.what();
+    }
+  }
+}
+
+TEST_F(ScheduleConfigParserTest, DcuKvDtypeResolutionRetainsSharedPrefixFallback) {
+  for (const bool prefix : {false, true})
+    for (const std::string dtype : {"fp8_e4m3", "fp8_e5m2"}) {
+      SCOPED_TRACE(std::to_string(prefix) + "/" + dtype);
+      parser_->Reset();
+      const std::string path = CreateTempYamlConfig(prefix, 0, false, 0, 4096, true);
+      YamlReader reader;
+      ASSERT_TRUE(reader.LoadFile(path).OK());
+      auto root = reader.GetRootNode();
+      root["setting"]["quantization_config"]["kv_cache"]["dtype"] = dtype;
+      {
+        std::ofstream file(path);
+        file << root;
+      }
+      ASSERT_TRUE(reader.LoadFile(path).OK());
+      auto model = MakeDenseModelConfig();
+      model->num_key_value_heads = 1;
+      model->max_training_seq_len = 4096;
+      model->weight_data_type = TYPE_FP16;
+      ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+      ASSERT_TRUE(parser_->UpdateModelConfig(*model).OK());
+      const std::string model_dir =
+          reader.GetScalar<std::string>(reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+      ASSERT_FALSE(model_dir.empty());
+      ASSERT_NO_THROW(parser_->UpdateMembers(model_dir, *model));
+      RuntimeConfig runtime_config;
+      ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+      EXPECT_EQ(runtime_config.attn_backend_config.kv_cache_dtype_str, prefix ? "auto" : dtype);
+      EXPECT_EQ(runtime_config.attn_backend_config.kv_cache_dtype,
+                prefix ? TYPE_FP16 : (dtype == "fp8_e4m3" ? TYPE_FP8_E4M3 : TYPE_FP8_E5M2));
+    }
+}
+
+TEST_F(ScheduleConfigParserTest, DcuFlexibleCacheConfigurationPreservesTheSharedOption) {
+  for (const bool prefix : {false, true}) {
+    SCOPED_TRACE(prefix);
+    parser_->Reset();
+    const std::string path = CreateBatchSharedYamlConfig(false, 8, 0, prefix);
+    YamlReader reader;
+    ASSERT_TRUE(reader.LoadFile(path).OK());
+    auto model = MakeDenseModelConfig();
+    model->num_key_value_heads = 1;
+    model->max_training_seq_len = 4096;
+    ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+    ASSERT_TRUE(parser_->UpdateModelConfig(*model).OK());
+    RuntimeConfig runtime_config;
+    ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+    EXPECT_TRUE(runtime_config.enable_flexible_caching);
   }
 }
 #endif

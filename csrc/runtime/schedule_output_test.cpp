@@ -82,6 +82,7 @@ std::shared_ptr<InferRequest> BuildInferRequest(std::shared_ptr<Request>& reques
                                                 bool patch_transfer) {
   auto infer_req = std::make_shared<InferRequest>(request, 0);
   infer_req->req_id = req_id;
+  infer_req->internal_warmup = InternalWarmupType::GRAPH_CAPTURE;
   infer_req->logits_custom_length = 12;
   infer_req->sampling_token_num = 2;
   infer_req->last_step_token_num = 1;
@@ -108,6 +109,27 @@ std::shared_ptr<InferRequest> BuildInferRequest(std::shared_ptr<Request>& reques
   infer_req->need_recreate_generator = false;
   infer_req->patch_transfer = patch_transfer;
   return infer_req;
+}
+
+TEST(ScheduleOutputGroupTest, TakeRunningReqsCreatesStableSnapshot) {
+  ScheduleOutput source;
+  source.schedule_id = 42;
+  source.running_reqs.push_back(nullptr);
+  source.executor_running_reqs.push_back(nullptr);
+
+  ScheduleOutputGroup group(1);
+  group.schedule_id = 42;
+  group.TakeRunningReqs(0, source);
+
+  EXPECT_TRUE(source.running_reqs.empty());
+  EXPECT_TRUE(source.executor_running_reqs.empty());
+  ASSERT_NE(group.outputs[0], nullptr);
+  EXPECT_EQ(group.outputs[0]->schedule_id, 42u);
+  EXPECT_EQ(group.outputs[0]->running_reqs.size(), 1u);
+  EXPECT_EQ(group.outputs[0]->executor_running_reqs.size(), 1u);
+
+  source.running_reqs.push_back(nullptr);
+  EXPECT_EQ(group.outputs[0]->running_reqs.size(), 1u);
 }
 
 bool CheckRequestTarget(const std::unordered_map<std::string, TargetDescribe>& src,
@@ -246,6 +268,7 @@ TEST(ScheduleOutputTest, SerializeInferRequestAndPatch) {
 
   const auto& exec_req = dst.executor_running_reqs[0];
   EXPECT_EQ(exec_req->req_id, full_req->req_id);
+  EXPECT_EQ(exec_req->internal_warmup, full_req->internal_warmup);
   EXPECT_EQ(exec_req->logits_custom_length, full_req->logits_custom_length);
   EXPECT_EQ(exec_req->last_step_token_num, full_req->last_step_token_num);
   EXPECT_EQ(exec_req->input_tokens, full_req->input_tokens);
@@ -626,11 +649,19 @@ TEST(ScheduleOutputTest, CompactBuildAheadTokenSkipsFullPayload) {
   EXPECT_EQ(bytes, capacity);
 
   ScheduleOutput dst;
+  dst.running_reqs.push_back(nullptr);
+  dst.executor_running_reqs.push_back(nullptr);
+  dst.running_reqs_full.push_back(nullptr);
+  dst.running_req_patches.push_back(nullptr);
+  dst.build_ahead_dependencies.emplace_back(303, 11);
   ASSERT_TRUE(ScheduleOutputParser::DeserializeScheduleOutput(buffer.data(), &dst).OK());
   EXPECT_EQ(dst.schedule_id, src.schedule_id);
   EXPECT_EQ(dst.build_ahead_tokens, src.build_ahead_tokens);
   EXPECT_TRUE(dst.build_ahead_dependencies.empty());
+  EXPECT_TRUE(dst.running_reqs.empty());
   EXPECT_TRUE(dst.executor_running_reqs.empty());
+  EXPECT_TRUE(dst.running_reqs_full.empty());
+  EXPECT_TRUE(dst.running_req_patches.empty());
 }
 
 TEST(ScheduleOutputTest, LaunchSnapshotsMambaKvCacheBlockId) {

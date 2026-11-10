@@ -17,7 +17,7 @@ class InitDeviceCommunicationRequest : public IpcRequest {
   virtual Status Serialize(void* ptr, size_t* bytes) const override;
   virtual Status Deserialize(const void* ptr) override;
 
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   ncclUniqueId nccl_uid;
 #elif defined(ENABLE_KUNLUN)
   BKCLUniqueId bkcl_uid;
@@ -27,6 +27,10 @@ class InitDeviceCommunicationRequest : public IpcRequest {
 class InitDeviceCommunicationResponse : public IpcResponse {
  public:
   virtual ~InitDeviceCommunicationResponse() {}
+  virtual Status Serialize(void* ptr, size_t* bytes) const override;
+  virtual Status Deserialize(const void* ptr) override;
+
+  Status result_status;
 };
 
 class InitDeviceCommunicationCallable : public IpcCallable {
@@ -44,6 +48,8 @@ class InitDeviceCommunicationCallback : public IpcCallback, public IpcWaiter {
  public:
   virtual ~InitDeviceCommunicationCallback() {}
   virtual Status Call(const IpcResponse* response, IpcContext* context) override;
+
+  Status init_status;
 };
 
 }  // namespace ksana_llm

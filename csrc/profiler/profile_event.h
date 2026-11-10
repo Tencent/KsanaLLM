@@ -17,6 +17,10 @@ class ProfileEvent {
   static void StartModelPerfCapture(int rank = 0);
   static void StopModelPerfCapture();
 
+  // Returns the cached runtime switch so callers can avoid building dynamic
+  // event names on the hot path when profiling is disabled.
+  static bool IsEnabled();
+
  private:
   static void PushEvent(const std::string& profile_event_name, int rank = 0);
   static void PopEvent();

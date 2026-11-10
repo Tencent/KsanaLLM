@@ -21,9 +21,14 @@ struct SamplingRequest {
 
   // The sampling config.
   SamplingConfig* sampling_config = nullptr;
+  const EmbeddingSlice* input_refit_embedding = nullptr;
 
   // The logits buf and offset.
   float* logits_buf = nullptr;
+  float* prompt_scores_buf = nullptr;
+  size_t prompt_scores_capacity = 0;
+  // Full result offset, frozen per sampling batch; logits_offset counts deduplicated rows.
+  size_t prompt_scores_offset = 0;
   size_t logits_offset = 0;
 
   std::shared_ptr<std::vector<int>> input_tokens;

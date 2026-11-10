@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <functional>
 #include <unordered_map>
 
 #include "configure/environment.h"
@@ -26,19 +27,29 @@ class Sampler {
   ~Sampler();
   // slot: 与 ForwardingContext / NewModelInput 同名槽位编号。慢路径恒为 0。
   // build-ahead 在 0/1 间 ping-pong，使连续两步采样结果落到独立 device buffer。
-  // host finalize 在下一步 sampling 前完成，因此 host buffer 无需双份。
+  // 普通 sampled-token 的 host finalize 在下一步 sampling 前完成。
+  // Prompt-score 输出使用下方独立的双 host staging，不复用此 slot 身份。
   // run_mode: 本步采样对应的 forward 模式（来自 NewModelOutput::run_mode）。非 kMain 且已注入
   // draft token map 时，按 draft 词表采样并把结果映射回 target 词表；默认 kMain 保持原行为。
   Status Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream, size_t slot = 0,
                   RunMode run_mode = RunMode::kMain);
   Status LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
                         std::vector<std::vector<float>>& probs_output, size_t slot = 0,
-                        RunMode run_mode = RunMode::kMain);
-  Status FinalizeSampling(std::vector<SamplingRequest>& sampling_reqs, std::vector<std::vector<float>>& probs_output);
+                        RunMode run_mode = RunMode::kMain, size_t prompt_score_host_slot = 0);
+  Status FinalizeSampling(std::vector<SamplingRequest>& sampling_reqs, std::vector<std::vector<float>>& probs_output,
+                          const std::function<void()>& output_ready_callback = {}, size_t prompt_score_host_slot = 0);
   Status SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_reqs, float* device_logits,
                                  SamplingDeviceParameter& sampling_device_parameter, Stream& stream, size_t slot = 0,
                                  RunMode run_mode = RunMode::kMain);
 
+  bool IsCompactPromptScoreBatch(const std::vector<SamplingRequest>& sampling_reqs) const;
+  // Prompt-score host slots are independent of the ModelInput/build-ahead slot.
+  // Launch records D2H completion; Finalize releases device output before copying
+  // the retained host contents into each response.
+  Status LaunchPromptScores(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
+                            size_t prompt_score_host_slot = 0);
+  Status FinalizePromptScores(std::vector<SamplingRequest>& sampling_reqs,
+                              const std::function<void()>& output_ready_callback, size_t prompt_score_host_slot = 0);
   void SamplingParameterToDevice(bool use_top_k, bool use_top_p, bool use_temperature,
                                  SamplingDeviceParameter& sampling_device_parameter, Stream& stream, size_t slot = 0);
 
@@ -103,7 +114,8 @@ class Sampler {
                               const int vocab_size, const float repetition_penalty, Stream& stream);
 
   void CopyProbsOutputToRequests(std::vector<SamplingRequest>& sampling_reqs,
-                                 std::vector<std::vector<float>>& probs_output);
+                                 std::vector<std::vector<float>>& probs_output,
+                                 const std::function<void()>& output_ready_callback);
 
   void GetNgrams(const int ngram_size, const int cur_output_size, const std::vector<int>* output_tokens,
                  NgramDict* ngram_dict);
@@ -170,6 +182,14 @@ class Sampler {
   // Pinned host destinations for the asynchronous sampled-token and selected-probability D2H copies.
   uint32_t* host_output_tokens_{nullptr};
   float* host_probs_{nullptr};
+  float* host_prompt_scores_{nullptr};
+  float* host_prompt_scores_slot1_{nullptr};
+  Event prompt_score_ready_event_slot0_;
+  Event prompt_score_ready_event_slot1_;
+  Event prompt_score_d2h_done_event_slot0_;
+  Event prompt_score_d2h_done_event_slot1_;
+  size_t max_prompt_scores_num_{0};
+  bool token_id_compact_enabled_{false};
 
   // LaunchSampling records device sampling and D2H completion. Build-ahead
   // WriteRing re-records the ready event before the ModelInput slot is released.

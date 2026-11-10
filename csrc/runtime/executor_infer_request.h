@@ -82,6 +82,7 @@ class ExecutorInferRequest {
  public:
   // The req id of the user's request.
   int64_t req_id;
+  InternalWarmupType internal_warmup = InternalWarmupType::NONE;
 
   // The custom length for the logits output, allowing for a specific size of logits to be generated.
   size_t logits_custom_length = 0;

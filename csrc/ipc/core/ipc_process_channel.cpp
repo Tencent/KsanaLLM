@@ -66,14 +66,9 @@ IpcProcessChannel::IpcProcessChannel(uint8_t* meta_ptr, uint8_t* data_ptr, size_
   }
 }
 
-IpcProcessChannel::~IpcProcessChannel() {
-  if (is_engine_ && meta_ptr_) {
-    pthread_mutex_destroy(&meta_ptr_->mutex);
-    pthread_rwlock_destroy(&meta_ptr_->rwlock);
-    pthread_cond_destroy(&meta_ptr_->read_cond);
-    pthread_cond_destroy(&meta_ptr_->write_cond);
-  }
-}
+// Shared synchronization objects belong to the shared-memory segment.
+// A local channel's destruction does not imply that all peers have detached.
+IpcProcessChannel::~IpcProcessChannel() = default;
 
 bool IpcProcessChannel::CheckSlotReadFinish(int slot_id) {
   return !memcmp(meta_ptr_->slot_read_write_flags[slot_id], read_finished_flags_.data(), executor_num_ * sizeof(int));
@@ -232,12 +227,9 @@ void IpcProcessChannel::Stop() {
   // Wake up all blocking waiting.
   Lock();
   meta_ptr_->stopped = true;
-  if (is_broadcast_) {
-    pthread_cond_broadcast(&meta_ptr_->read_cond);
-  } else {
-    pthread_cond_signal(&meta_ptr_->read_cond);
-  }
-  pthread_cond_signal(&meta_ptr_->write_cond);
+  // Notify readers and writers waiting on the shared condition variables.
+  pthread_cond_broadcast(&meta_ptr_->read_cond);
+  pthread_cond_broadcast(&meta_ptr_->write_cond);
   Unlock();
 }
 

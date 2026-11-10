@@ -42,6 +42,9 @@ namespace ksana_llm {
 class InputRefitLayer;
 class Linear;
 class Layernorm;
+#ifdef ENABLE_DCU
+class GraphExecutor;
+#endif
 
 // The layernorm position type.
 enum class LayerNormPosition { PRE_NORM = 0, POST_NORM = 1 };
@@ -85,6 +88,8 @@ class CommonModel : public BaseModel, public ModelDelegate {
                      std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 
   float* GetLogitsPtr() override;
+  float* GetPromptScoresPtr() override;
+  size_t GetPromptScoresCapacity() const override;
 
   // refer
   // github huggingface/transformers main/src/transformers/models/llama/modeling_llama.py#L942
@@ -131,6 +136,13 @@ class CommonModel : public BaseModel, public ModelDelegate {
   bool UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tensor& output, const std::string& stage);
 
  private:
+#ifdef ENABLE_DCU
+  void InitDcuGraph();
+
+  // Owns DCU Graph execution and its eager fallback; other backends call LayerForward directly.
+  Status ForwardLayersWithDcuGraph(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode,
+                                   size_t model_input_slot);
+#endif
   virtual Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) = 0;
 
   // Execute the embedding lookup.
@@ -232,6 +244,13 @@ class CommonModel : public BaseModel, public ModelDelegate {
   // unconditionally but are uncontended.
   std::mutex forward_mutex_;
 
+  bool token_id_compact_enabled_ = false;
+#ifdef ENABLE_DCU
+  // Executor-level graph owner. The concrete HIP implementation is hidden
+  // in device/hygon/graph and is created only for supported DCU configurations.
+  std::unique_ptr<GraphExecutor> graph_executor_;
+#endif
+
   // Be a replacement of residual_buffer_, for distributed mode only.
   std::vector<Tensor> distributed_device_buffer_;
   std::vector<Tensor> distributed_device_buffer_prefill_;
@@ -249,11 +268,10 @@ class CommonModel : public BaseModel, public ModelDelegate {
 
   // Override to return a model-specific AttentionMetaCreator.
   // Called once in InitRunConfig() right after ForwardingContext is initialized.
-  // The default implementation returns nullptr (keep the standard creator built in ModelInput).
+  // Keep ModelInput's standard creator unless the selected backend supplies a
+  // specialized layout. Model subclasses can override the selection.
   virtual std::unique_ptr<AttentionMetaCreator> CreateCustomAttentionMetaCreator(
-      const AttentionMetaCreator::Config& config) {
-    return nullptr;
-  }
+      const AttentionMetaCreator::Config& config);
 
   // Squeezes the Hyper-Connections residual stream from [t, hc, d] to [t, d] right
   // before the final norm / lm_head, using `workspace_tensors[0]` as scratch when it

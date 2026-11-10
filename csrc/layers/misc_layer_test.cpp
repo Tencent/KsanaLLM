@@ -13,8 +13,9 @@
 
 namespace ksana_llm {
 
+#ifndef ENABLE_DCU
 TEST_F(LayerTest, AddLayerTest) {
-#ifndef ENABLE_TOPS
+#  ifndef ENABLE_TOPS
 
   constexpr int kDeviceRank = 0;
   using dtype = half_float::half;
@@ -52,8 +53,8 @@ TEST_F(LayerTest, AddLayerTest) {
 
   // 测试相同shape
   AddLayer add_layer = AddLayer();
-  add_layer.Init({}, runtime_config, context_, kDeviceRank);
-  add_layer.Forward(&input, &bias_a, &output[0]);
+  ASSERT_TRUE(add_layer.Init({}, runtime_config, context_, kDeviceRank).OK());
+  ASSERT_TRUE(add_layer.Forward(&input, &bias_a, &output[0]).OK());
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
   // 验证结果
   std::vector<dtype> output_host(output[0].GetElementNumber());
@@ -65,7 +66,7 @@ TEST_F(LayerTest, AddLayerTest) {
   }
 
   // 测试broadcast shape
-  add_layer.Forward(&input, &bias_b, &output[0]);
+  ASSERT_TRUE(add_layer.Forward(&input, &bias_b, &output[0]).OK());
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
   // 验证结果
   MemcpyAsync(output_host.data(), output[0].GetPtr<void>(), output[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
@@ -75,8 +76,45 @@ TEST_F(LayerTest, AddLayerTest) {
   for (size_t i = 0; i < output[0].GetElementNumber(); ++i) {
     EXPECT_FLOAT_EQ(output_host[i], input_host[i] + bias_b_host[i % bias_b_elements]);
   }
-#endif
+#  endif
 }
+
+#else
+TEST_F(LayerTest, DcuAddLayerSupportsRowBiasAndRejectsLegacyRankThreeBias) {
+  using dtype = half_float::half;
+  Tensor input(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {2, 4});
+  Tensor row_bias(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {1, 4});
+  Tensor rank_three_bias(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {1, 2, 2});
+  Tensor output(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {2, 4});
+  std::vector<dtype> input_host(8);
+  std::vector<dtype> bias_host(4);
+  for (size_t i = 0; i < input_host.size(); ++i) input_host[i] = static_cast<dtype>(i);
+  for (size_t i = 0; i < bias_host.size(); ++i) bias_host[i] = static_cast<dtype>(i + 1);
+  MemcpyAsync(input.GetPtr<void>(), input_host.data(), input.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  MemcpyAsync(row_bias.GetPtr<void>(), bias_host.data(), row_bias.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+  AddLayer layer;
+  ASSERT_TRUE(layer.Init({}, runtime_config, context_, 0).OK());
+  std::vector<dtype> actual(input_host.size());
+  auto copy_output = [&]() {
+    MemcpyAsync(actual.data(), output.GetPtr<void>(), output.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+                context_->device->GetPrimaryComputeStream());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  };
+
+  ASSERT_TRUE(layer.Forward(&input, &input, &output).OK());
+  copy_output();
+  for (size_t i = 0; i < actual.size(); ++i) EXPECT_FLOAT_EQ(actual[i], 2 * static_cast<float>(input_host[i]));
+  ASSERT_TRUE(layer.Forward(&input, &row_bias, &output).OK());
+  copy_output();
+  for (size_t i = 0; i < actual.size(); ++i) {
+    EXPECT_FLOAT_EQ(actual[i], static_cast<float>(input_host[i]) + static_cast<float>(bias_host[i % bias_host.size()]));
+  }
+  EXPECT_EQ(layer.Forward(&input, &rank_three_bias, &output).GetCode(), RET_INVALID_ARGUMENT);
+}
+#endif
 
 namespace {
 // Host fp32 references for the fused add-norm kernels (FP16 data).

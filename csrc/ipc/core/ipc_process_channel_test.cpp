@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <thread>
 #include <vector>
 
@@ -84,6 +85,45 @@ TEST_F(IpcProcessChannelBasicTest, ConstructorExecutorMode) {
 TEST_F(IpcProcessChannelBasicTest, ConstructorTooManyExecutors) {
   EXPECT_THROW({ IpcProcessChannel channel(shm_helper_->GetMetaPtr(), shm_helper_->GetDataPtr(), 64, 0, false, true); },
                std::runtime_error);
+}
+
+TEST_F(IpcProcessChannelBasicTest, PeerExitDuringCondWaitDoesNotBlockLocalDestruction) {
+  ASSERT_EXIT(
+      {
+        alarm(10);  // Bound the probe if a shared condvar destroy is reintroduced.
+        auto channel = std::make_unique<IpcProcessChannel>(shm_helper_->GetMetaPtr(), shm_helper_->GetDataPtr(), 1, 0,
+                                                           false, true);
+        auto* metadata = reinterpret_cast<IpcProcessChannel::SharedData*>(shm_helper_->GetMetaPtr());
+        int ready_pipe[2];
+        if (pipe(ready_pipe) != 0) _exit(1);
+        const pid_t peer = fork();
+        if (peer < 0) _exit(2);
+        if (peer == 0) {
+          alarm(8);
+          close(ready_pipe[0]);
+          if (pthread_mutex_lock(&metadata->mutex) != 0) _exit(3);
+          const char ready = 1;
+          if (write(ready_pipe[1], &ready, 1) != 1) _exit(4);
+          close(ready_pipe[1]);
+          while (pthread_cond_wait(&metadata->read_cond, &metadata->mutex) == 0) {
+          }
+          _exit(5);
+        }
+        close(ready_pipe[1]);
+        char ready = 0;
+        if (read(ready_pipe[0], &ready, 1) != 1) _exit(6);
+        close(ready_pipe[0]);
+        // Acquiring the mutex after the ready byte proves the peer entered cond_wait.
+        if (pthread_mutex_lock(&metadata->mutex) != 0) _exit(7);
+        if (kill(peer, SIGKILL) != 0) _exit(8);
+        int status = 0;
+        if (waitpid(peer, &status, 0) != peer || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) _exit(9);
+        if (pthread_mutex_unlock(&metadata->mutex) != 0) _exit(10);
+        channel.reset();                   // Exercise the real destructor before exiting the probe.
+        if (metadata->stopped) _exit(11);  // Local destruction must not implicitly Stop().
+        _exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
 }
 
 TEST_F(IpcProcessChannelBasicTest, SharedMemoryInitialization) {

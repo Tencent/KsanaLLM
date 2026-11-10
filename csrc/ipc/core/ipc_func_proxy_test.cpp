@@ -7,7 +7,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -916,6 +918,62 @@ TEST_F(IpcFuncProxyTest, MultipleSequentialInvocations) {
   }
 }
 
+TEST_F(IpcFuncProxyTest, DestroyFailsSyncWaitersAndDrainsUnstartedTasks) {
+  IpcFuncProxy proxy(1, true, -1, false, 1, false);
+  SimpleTestResponse response;
+  auto notifier = std::make_shared<IpcNotifier>(&response);
+  proxy.ipc_notifiers_[123] = notifier;
+  IpcContext packet{};
+  proxy.AppendLongTaskQueue(0, &packet, sizeof(packet));
+  std::promise<Status> completed;
+  auto future = completed.get_future();
+  std::thread waiter([&]() { completed.set_value(proxy.WaitingUntilIpcFuncFinished(notifier)); });
+  proxy.Destroy();
+  const bool woke = future.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+  EXPECT_TRUE(woke);
+  if (!woke) proxy.NotifyWaitingIpcFunc(notifier);
+  waiter.join();
+  EXPECT_EQ(future.get().GetCode(), RET_RUNTIME_FAILED);
+  EXPECT_TRUE(proxy.ipc_long_task_queue_.Empty());
+  proxy.AppendLongTaskQueue(0, &packet, sizeof(packet));
+  EXPECT_TRUE(proxy.ipc_long_task_queue_.Empty());
+  EXPECT_TRUE(proxy.Invoke(nullptr, nullptr, nullptr).GetCode() == RET_REQUEST_TERMINATED);
+}
+
+TEST_F(IpcFuncProxyTest, DestroyFailsPendingSyncInvokeBeforeManagerTeardown) {
+  const pid_t pid = fork();
+  ASSERT_NE(pid, -1);
+  if (pid == 0) {
+    alarm(8);
+    {
+      IpcFuncProxy proxy(1, true, -1, false, 1);
+      proxy.SetFuncInfo<SimpleTestCallable, SimpleTestRequest, SimpleTestResponse, SimpleTestCallback>(
+          TEST_FUNC_SIMPLE);
+      IpcProcessChannelManager peer(1, 0, false);
+      peer.Initialize();
+      SimpleTestRequest request;
+      SimpleTestResponse response;
+      IpcContext context{};
+      context.func_id = TEST_FUNC_SIMPLE;
+      context.from_rank = context.to_rank = 0;
+      context.is_async = false;
+      std::promise<Status> completed;
+      auto future = completed.get_future();
+      std::thread caller([&]() { completed.set_value(proxy.Invoke(&request, &response, &context)); });
+      // Consume a real request but leave it unanswered, so Invoke must await shutdown.
+      auto& channel = peer.GetEngine2ExecutorChannel(0);
+      if (!channel->WaitReadableAndLock() || !channel->ReadAndUnlock()) _exit(1);
+      if (future.wait_for(std::chrono::milliseconds(0)) != std::future_status::timeout) _exit(2);
+      proxy.Destroy();
+      if (future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) _exit(3);
+      caller.join();  // External callers also finish before the manager is destroyed.
+      if (future.get().GetCode() != RET_RUNTIME_FAILED) _exit(4);
+    }  // Exercise both manager destructors and the idempotent proxy destructor.
+    _exit(0);
+  }
+  EXPECT_TRUE(WaitForChild(pid));
+}
+
 TEST_F(IpcFuncProxyTest, DestroyAndCleanup) {
   IpcFuncProxy* proxy = new IpcFuncProxy(executor_num_, true, 0, false);
   proxy->SetFuncInfo<SimpleTestCallable, SimpleTestRequest, SimpleTestResponse, SimpleTestCallback>(TEST_FUNC_SIMPLE);
@@ -1285,16 +1343,42 @@ TEST_F(IpcFuncProxyTest, HeavyTaskOnewayInvocation) {
 TEST_F(IpcFuncProxyTest, HeavyTaskBroadcast) {
   int ready_pipe[2];
   ASSERT_EQ(pipe(ready_pipe), 0);
+  int start_pipe[2];
+  if (pipe(start_pipe) != 0) {
+    close(ready_pipe[0]);
+    close(ready_pipe[1]);
+    FAIL() << "Failed to create the shared-memory initialization pipe.";
+  }
 
   std::vector<pid_t> child_pids;
 
   // Create multiple executors
   for (size_t i = 0; i < executor_num_; ++i) {
     pid_t pid = fork();
-    ASSERT_NE(pid, -1);
+    if (pid == -1) {
+      close(start_pipe[0]);
+      close(start_pipe[1]);
+      close(ready_pipe[0]);
+      close(ready_pipe[1]);
+      for (pid_t child : child_pids) {
+        WaitForChild(child);
+      }
+      FAIL() << "Failed to fork an executor.";
+    }
 
     if (pid == 0) {
       close(ready_pipe[0]);
+      close(start_pipe[1]);
+      char start;
+      ssize_t start_bytes;
+      do {
+        start_bytes = read(start_pipe[0], &start, sizeof(start));
+      } while (start_bytes == -1 && errno == EINTR);
+      close(start_pipe[0]);
+      if (start_bytes != sizeof(start)) {
+        close(ready_pipe[1]);
+        exit(1);
+      }
       // Child process: Executor
       try {
         IpcFuncProxy executor_proxy(executor_num_, false, i, false);
@@ -1323,17 +1407,47 @@ TEST_F(IpcFuncProxyTest, HeavyTaskBroadcast) {
     }
   }
   close(ready_pipe[1]);
+  close(start_pipe[0]);
 
-  // Parent process: Engine
-  IpcFuncProxy engine_proxy(executor_num_, true, 0, false);
-  engine_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
-      TEST_FUNC_HEAVY);
+  // Create the shared memory after forking, before executors try to attach it.
+  std::unique_ptr<IpcFuncProxy> engine_proxy;
+  try {
+    engine_proxy = std::make_unique<IpcFuncProxy>(executor_num_, true, 0, false);
+    engine_proxy->SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+        TEST_FUNC_HEAVY);
+  } catch (...) {
+    close(start_pipe[1]);
+    close(ready_pipe[0]);
+    for (pid_t pid : child_pids) {
+      WaitForChild(pid);
+    }
+    throw;
+  }
+  for (size_t i = 0; i < executor_num_; ++i) {
+    const char start = 1;
+    ssize_t start_bytes;
+    do {
+      start_bytes = write(start_pipe[1], &start, sizeof(start));
+    } while (start_bytes == -1 && errno == EINTR);
+    EXPECT_EQ(start_bytes, sizeof(start));
+  }
+  close(start_pipe[1]);
 
   size_t ready_count = 0;
   while (ready_count < executor_num_) {
     char ready[64];
     const ssize_t ready_bytes = read(ready_pipe[0], ready, executor_num_ - ready_count);
-    ASSERT_GT(ready_bytes, 0);
+    if (ready_bytes == -1 && errno == EINTR) {
+      continue;
+    }
+    if (ready_bytes <= 0) {
+      close(ready_pipe[0]);
+      engine_proxy->Destroy();
+      for (pid_t pid : child_pids) {
+        WaitForChild(pid);
+      }
+      FAIL() << "An executor exited before signaling readiness.";
+    }
     ready_count += static_cast<size_t>(ready_bytes);
   }
   close(ready_pipe[0]);
@@ -1352,7 +1466,7 @@ TEST_F(IpcFuncProxyTest, HeavyTaskBroadcast) {
   context.is_heavy = true;  // Mark as heavy task
 
   // Invoke broadcast
-  Status status = engine_proxy.Invoke(&request, nullptr, &context);
+  Status status = engine_proxy->Invoke(&request, nullptr, &context);
   EXPECT_TRUE(status.OK());
 
   // Wait for all callbacks
@@ -1362,7 +1476,7 @@ TEST_F(IpcFuncProxyTest, HeavyTaskBroadcast) {
   EXPECT_EQ(g_test_state.actual_value, 75 * 3 * executor_num_);  // 75*3*2 = 450
 
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
-  engine_proxy.Destroy();
+  engine_proxy->Destroy();
 
   // Wait for all children
   for (pid_t pid : child_pids) {

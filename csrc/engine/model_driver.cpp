@@ -197,6 +197,8 @@ void ModelDriver::SetGlobalCachePpQuery(std::shared_ptr<DistributedControlCoordi
 
 Status ModelDriver::Start() {
   if (!context_->global->IsDistributedWorker()) {
+    // Register before scheduling can publish its first result.
+    ipc_func_wrapper_->SetSamplingOutputRecvQueue(sampling_output_queue_);
     request_recv_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelDriver::HandleRequestRecv, this));
     schedule_processor_->Start();
     schedule_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelDriver::HandleSchedule, this));
@@ -619,10 +621,20 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
   std::shared_ptr<ScheduleResult> schedule_result = it->second;
   ScheduleProcessorLockGuard schedule_processor_guard(*schedule_processor_);
 
+  // Apply executor-side failures before handing the batch back to the
+  // scheduler. The scheduler owns request teardown and cache release.
+  for (const auto& [req_id, status] : sampling_output->request_errors) {
+    auto req_it = schedule_result->running_reqs.find(req_id);
+    if (req_it != schedule_result->running_reqs.end()) {
+      req_it->second->finish_status = status;
+    }
+  }
+  sampling_output->request_errors.clear();
+
   // update response of request target
   for (auto& result_it : sampling_output->target_responses) {
     auto req_it = schedule_result->running_reqs.find(result_it.first);
-    if (req_it != schedule_result->running_reqs.end()) {
+    if (req_it != schedule_result->running_reqs.end() && req_it->second->finish_status.OK()) {
       auto req = req_it->second;
       req->response = std::move(result_it.second);
     }
@@ -632,7 +644,7 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
   // update logprobs of request target
   for (const auto& result_it : sampling_output->target_logprobs) {
     auto req_it = schedule_result->running_reqs.find(result_it.first);
-    if (req_it != schedule_result->running_reqs.end()) {
+    if (req_it != schedule_result->running_reqs.end() && req_it->second->finish_status.OK()) {
       auto req = req_it->second;
       req->logprobs.insert(req->logprobs.end(), result_it.second.begin(), result_it.second.end());
     }
@@ -646,7 +658,7 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
   // update schedule state of every dp group.
   for (auto& result_it : sampling_output->sampling_result) {
     auto req_it = schedule_result->running_reqs.find(result_it.first);
-    if (req_it != schedule_result->running_reqs.end()) {
+    if (req_it != schedule_result->running_reqs.end() && req_it->second->finish_status.OK()) {
       GenerationResult& gen_result = result_it.second;
       if (!gen_result.generated_tokens.empty()) {
         KLLM_CHECK_WITH_INFO(context_ != nullptr && context_->global != nullptr,
@@ -720,9 +732,6 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
 }
 
 Status ModelDriver::HandleScheduleUpdate() {
-  // set attributes of recv function.
-  ipc_func_wrapper_->SetSamplingOutputRecvQueue(sampling_output_queue_);
-
   if (sampling_output_queue_ == nullptr) {
     throw std::runtime_error("HandleScheduleUpdate error, sampling_output_queue is nullptr.");
   }

@@ -136,6 +136,34 @@ TEST_F(GenerationControllerTest, CreateGenerators) {
   EXPECT_TRUE(exec_req->structured_generator->IsValid());
 }
 
+TEST_F(GenerationControllerTest, MissingFactoryRetainsTheBaselineNoOp) {
+  GenerationController controller(nullptr);
+  auto output = std::make_shared<ScheduleOutput>();
+  auto req = CreateMockExecutorInferRequest(1);
+  req->structured_generator_config = StructuredGeneratorConfig(StructuredConstraintType::REGEX, "a");
+  output->executor_running_reqs = {req};
+  output->need_create_generator_req_ids.insert(req->req_id);
+  EXPECT_NO_THROW(controller.CreateGenerators(output));
+  EXPECT_EQ(req->structured_generator, nullptr);
+}
+
+TEST_F(GenerationControllerTest, UnsupportedCreatorDoesNotDiscardAnotherRequestsGenerator) {
+  auto output = std::make_shared<ScheduleOutput>();
+  auto supported = CreateMockExecutorInferRequest(1);
+  supported->structured_generator_config = StructuredGeneratorConfig(StructuredConstraintType::REGEX, "a");
+  auto unsupported = CreateMockExecutorInferRequest(2);
+  unsupported->structured_generator_config = StructuredGeneratorConfig(StructuredConstraintType::JSON, "{}");
+  output->executor_running_reqs = {supported, unsupported};
+  output->need_create_generator_req_ids = {1, 2};
+  EXPECT_NO_THROW(generation_controller_->CreateGenerators(output));
+  ASSERT_NE(supported->structured_generator, nullptr);
+  EXPECT_EQ(unsupported->structured_generator, nullptr);
+  auto generator = supported->structured_generator;
+  supported->structured_generator.reset();
+  generation_controller_->RestoreGenerators(output);
+  EXPECT_EQ(supported->structured_generator, generator);
+}
+
 // Intermediate chunk samples must not consume the grammar's first token.
 TEST_F(GenerationControllerTest, SplitPrefillAdvancesGrammarOnlyOnFinalChunk) {
   auto generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{1});

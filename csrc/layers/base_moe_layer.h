@@ -104,7 +104,7 @@ inline size_t TokenParallelTokenOffset(int rank, size_t num_tokens, size_t tp_si
 Status TokenParallelAllGather(Tensor* inout, Tensor* workspace, size_t original_num_tokens,
                               const std::shared_ptr<Context>& context, int rank);
 
-#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN) || defined(ENABLE_DCU)
 // Abstract base class for all MoE layer implementations.
 // Provides a unified typed Forward interface so callers can invoke it without
 // knowing the concrete subtype.
@@ -113,6 +113,9 @@ class BaseMoeLayer : public BaseLayer {
   void SetModelPerfForwardingContext(ForwardingContext* forwarding_context) {
     model_perf_forwarding_context_ = forwarding_context;
   }
+  // Optional device-side weight layout conversion, performed once after loading
+  // and before the first forward/graph capture. Backends without one keep the weights unchanged.
+  virtual Status PreprocessWeights(Tensor* w1, Tensor* w2) { return Status(); }
 
   // Unified typed Forward for all MoE layer variants.
   // eplb_map, e_score_bias, input_ids may be nullptr when unused (e.g., Marlin path).

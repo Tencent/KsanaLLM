@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -11,6 +12,7 @@
 #include "runtime/forward_request.h"
 #include "runtime/profile_metrics.h"
 #include "runtime/schedule_output.h"
+#include "utils/status.h"
 
 namespace ksana_llm {
 
@@ -26,13 +28,22 @@ class NewModelOutput {
   // The schedule output.
   std::shared_ptr<ScheduleOutput> schedule_output;
 
+  // Forward status consumed by postprocess before sampling the batch.
+  Status execution_status;
+  bool cache_put_submitted = false;
+
   // hidden buffer for MTP, only used in sampling node
-  HiddenUnitDeviceBuffer* hidden_unit;
+  HiddenUnitDeviceBuffer* hidden_unit = nullptr;
 
   // 与对应 NewModelInput::slot_index 同义, 由 ModelExecutor::Forward 复制过来。
   // HandlePostprocess 调用 Sampler::Sampling(slot) 时透传, 保证 sampling 落到正确的 device buffer slot。
   // slow path 恒为 0。
   size_t slot_index = 0;
+
+  bool prompt_score_pipeline_batch = false;
+  bool prompt_score_output_ready = false;
+  size_t prompt_score_host_slot = 0;
+  std::function<void()> prompt_score_output_ready_callback;
 
   // 本步有采样输出的 (req_id, last_offset) 配对 tensor 的 device 指针 + 请求数。
   // ModelExecutor::Forward 完成后从 ModelInstance::GetCurBatchPairs(slot) 固化；sampling 后调 WriteRing 写入 ring，

@@ -75,6 +75,8 @@ class BaseModel {
 
   // The output logits pointer on device, used by sampler to avoid memory copy.
   virtual float* GetLogitsPtr() = 0;
+  virtual float* GetPromptScoresPtr() { return nullptr; }
+  virtual size_t GetPromptScoresCapacity() const { return 0; }
 
   // Register runtime inflight resources (e.g. compressor slots) with the central manager.
   // Called once before the preprocess / execute threads start. Models that require per-request

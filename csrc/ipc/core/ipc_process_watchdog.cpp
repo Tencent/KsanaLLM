@@ -15,6 +15,8 @@ namespace ksana_llm {
 
 static std::vector<int64_t> s_children_pids;
 static volatile sig_atomic_t s_ignore_child_exit = 0;
+static struct sigaction s_previous_sigchld_action;
+static bool s_monitoring_children = false;
 
 void SignalHandlerWhenParentExit(int signum, siginfo_t* info, void* context) {
   pid_t parent_pid = info->si_pid;
@@ -45,7 +47,7 @@ void SignalHandlerWhenChildExit(int signum, siginfo_t* info, void* context) {
   }
 }
 
-void SetupSignalHandler(int signum, void (*handler)(int, siginfo_t*, void*)) {
+void SetupSignalHandler(int signum, void (*handler)(int, siginfo_t*, void*), struct sigaction* previous = nullptr) {
   struct sigaction sa;
 
   memset(&sa, 0, sizeof(sa));
@@ -57,7 +59,7 @@ void SetupSignalHandler(int signum, void (*handler)(int, siginfo_t*, void*)) {
   sigaddset(&sa.sa_mask, SIGQUIT);
   sigaddset(&sa.sa_mask, SIGHUP);
 
-  if (sigaction(signum, &sa, nullptr) < 0) {
+  if (sigaction(signum, &sa, previous) < 0) {
     KLLM_LOG_ERROR << "SetupSignalHandler error, sigaction failed.";
     _exit(EXIT_FAILURE);
   }
@@ -83,8 +85,20 @@ void MonitorParent() {
 }
 
 void MonitorChildren() {
+  if (s_monitoring_children) return;
   // Receive SIGCHLD if any child process exited.
-  SetupSignalHandler(SIGCHLD, SignalHandlerWhenChildExit);
+  SetupSignalHandler(SIGCHLD, SignalHandlerWhenChildExit, &s_previous_sigchld_action);
+  s_monitoring_children = true;
+}
+
+Status StopMonitoringChildren() {
+  if (!s_monitoring_children) return Status();
+  if (sigaction(SIGCHLD, &s_previous_sigchld_action, nullptr) < 0) {
+    KLLM_LOG_ERROR << "StopMonitoringChildren error, sigaction failed.";
+    return Status(RET_RUNTIME_FAILED, "Failed to restore SIGCHLD handler.");
+  }
+  s_monitoring_children = false;
+  return Status();
 }
 
 }  // namespace ksana_llm

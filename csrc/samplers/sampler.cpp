@@ -19,17 +19,23 @@
 #  include "kernels/index_select_1d.h"
 #  include "kernels/kunlun/basic_kernel_wrapper.h"
 #endif
+#ifdef ENABLE_DCU
+#  include "kernels/hygon/kernel_wrapper.h"
+#endif
 
 #include <algorithm>
 
+#include "configure/environment.h"
 #include "device/common_device.h"
 #include "device/device_context.h"
 #include "device/device_utils.h"
 #include "profiler/profile_event.h"
 #include "runtime/fast_path_controller.h"
+#include "runtime/prompt_score.h"
 #include "samplers/sampler.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -38,6 +44,15 @@ static constexpr float kBitsPerInt = 32.0f;  // Number of bits in an integer for
 
 Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, const int rank, std::shared_ptr<Context> context)
     : batch_schedule_config_(batch_scheduler_config), rank_(rank), context_(context) {
+  if (GetPromptScoreKernels() != nullptr) {
+    RuntimeConfig runtime_config;
+    Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config);
+    token_id_compact_enabled_ = CanUseCompactTokenId(batch_scheduler_config, runtime_config);
+    if (token_id_compact_enabled_) {
+      max_prompt_scores_num_ =
+          std::max(batch_scheduler_config.max_step_token_num, batch_scheduler_config.max_token_len);
+    }
+  }
   KLLM_CHECK_WITH_INFO(sizeof(uint32_t) == sizeof(int),
                        fmt::format("sizeof(uint32_t)({}) != sizeof(int)({})", sizeof(uint32_t), sizeof(int)));
 
@@ -134,11 +149,23 @@ Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, const int r
   host_temperatures_.resize(max_logits_num);
   HostAlloc(reinterpret_cast<void**>(&host_output_tokens_), sizeof(uint32_t) * max_logits_num);
   HostAlloc(reinterpret_cast<void**>(&host_probs_), sizeof(float) * max_logits_num);
+  if (max_prompt_scores_num_ > 0) {
+    HostAlloc(reinterpret_cast<void**>(&host_prompt_scores_), sizeof(float) * max_prompt_scores_num_);
+    if (batch_scheduler_config.enable_async) {
+      HostAlloc(reinterpret_cast<void**>(&host_prompt_scores_slot1_), sizeof(float) * max_prompt_scores_num_);
+    }
+  }
 
   topk_sampling_ = new TopkSampling(max_logits_num, batch_scheduler_config.max_vocab_size, device_curandstates_);
 
   EventCreateWithFlags(&sampling_tokens_ready_event_, EVENT_DISABLE_TIMING);
   EventCreateWithFlags(&sampling_d2h_done_event_, EVENT_DISABLE_TIMING);
+  if (max_prompt_scores_num_ > 0) {
+    EventCreateWithFlags(&prompt_score_ready_event_slot0_, EVENT_DISABLE_TIMING);
+    EventCreateWithFlags(&prompt_score_ready_event_slot1_, EVENT_DISABLE_TIMING);
+    EventCreateWithFlags(&prompt_score_d2h_done_event_slot0_, EVENT_DISABLE_TIMING);
+    EventCreateWithFlags(&prompt_score_d2h_done_event_slot1_, EVENT_DISABLE_TIMING);
+  }
 #ifndef ENABLE_KUNLUN
   // build-ahead slot 1 buffer：仅 FastPathController 启动期 gate 通过时预分配。
   if (FastPathController::GetInstance().IsEnabledAtStartup()) {
@@ -191,8 +218,22 @@ Sampler::~Sampler() {
     HostFree(host_probs_);
     host_probs_ = nullptr;
   }
+  if (host_prompt_scores_ != nullptr) {
+    HostFree(host_prompt_scores_);
+    host_prompt_scores_ = nullptr;
+  }
+  if (host_prompt_scores_slot1_ != nullptr) {
+    HostFree(host_prompt_scores_slot1_);
+    host_prompt_scores_slot1_ = nullptr;
+  }
   EventDestroy(sampling_tokens_ready_event_);
   EventDestroy(sampling_d2h_done_event_);
+  if (max_prompt_scores_num_ > 0) {
+    EventDestroy(prompt_score_ready_event_slot0_);
+    EventDestroy(prompt_score_ready_event_slot1_);
+    EventDestroy(prompt_score_d2h_done_event_slot0_);
+    EventDestroy(prompt_score_d2h_done_event_slot1_);
+  }
 #ifndef ENABLE_KUNLUN
   // 释放 build-ahead slot 1 buffer（仅总开关打开时分配）。
   if (device_buffer_slot1_ != nullptr) {
@@ -238,6 +279,8 @@ void Sampler::ApplyRepetitionPenalty(float* logits, std::vector<int>* input_toke
 #ifdef ENABLE_CUDA
   llm_kernels::nvidia::InvokeRepetitionPenalty<float>(logits, device_repetition_processor_, logits, vocab_size,
                                                       stream.Get());
+#elif defined(ENABLE_DCU)
+  STATUS_CHECK_FAILURE(InvokeRepetitionPenalty(logits, device_repetition_processor_, vocab_size, stream.Get()));
 #elif defined(ENABLE_KUNLUN)
   {
     auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(GetXpuKernelCtxPtr(context_->device.get(), stream));
@@ -280,16 +323,21 @@ void Sampler::BanRepeatTokens(float* logits, const int ngram_size, const int cur
 
   if (repeat_ids.size() > 0) {
     std::fill(norepeat_ngrams_.begin(), norepeat_ngrams_.end(), 0.0f);
+    bool has_valid_repeat_token = false;
     for (size_t i = 0; i < repeat_ids.size(); ++i) {
       if (repeat_ids[i] < 0 || repeat_ids[i] >= vocab_size) {
         continue;
       }
       norepeat_ngrams_[repeat_ids[i]] = -std::numeric_limits<float>::infinity();
+      has_valid_repeat_token = true;
     }
+    if (!has_valid_repeat_token) return;
     MemcpyAsync(device_repetition_processor_, norepeat_ngrams_.data(), sizeof(float) * vocab_size,
                 MEMCPY_HOST_TO_DEVICE, stream);
 #ifdef ENABLE_CUDA
     InvokeAddBiasResidual<float>(logits, device_repetition_processor_, nullptr, 1, vocab_size, logits, stream.Get());
+#elif defined(ENABLE_DCU)
+    STATUS_CHECK_FAILURE(AddNoRepeatBias(logits, device_repetition_processor_, vocab_size, stream.Get()));
 #elif defined(ENABLE_KUNLUN)
     {
       auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(GetXpuKernelCtxPtr(context_->device.get(), stream));
@@ -385,6 +433,8 @@ void Sampler::WriteRing(size_t slot, const int64_t* cur_pairs, int batch_size, S
   // cur_pairs belongs to the current ModelInput slot. Host reporting must not
   // release that slot for N+2 until this read has completed.
   EventRecord(sampling_tokens_ready_event_, stream);
+#  elif defined(ENABLE_DCU)
+  STATUS_CHECK_FAILURE(WriteTokenRing(ring, cur_pairs, GetDeviceOutputTokens(slot), batch_size, stream.Get()));
 #  endif
 }
 #endif
@@ -405,13 +455,19 @@ void Sampler::BroadcastRingSlot(size_t slot, Stream& stream) {
   // 固定广播整槽容量，避免随本步请求数变化；rank 0 为 root（与 SelectTopkTokens / NCCL comm 一致）。
   NCCL_CHECK(ncclBroadcast(ring, ring, device_ring_capacity_, ncclInt64, /*root=*/0,
                            context_->device->ext->GetNCCLParam().nccl_comm, stream.Get()));
+#elif defined(ENABLE_DCU)
+  STATUS_CHECK_FAILURE(BroadcastTokenRing(GetRingSlot(slot), device_ring_capacity_, stream.Get()));
 #endif
 }
 
 void Sampler::CopyProbsOutputToRequests(std::vector<SamplingRequest>& sampling_reqs,
-                                        std::vector<std::vector<float>>& probs_output) {
+                                        std::vector<std::vector<float>>& probs_output,
+                                        const std::function<void()>& output_ready_callback) {
   PROFILE_EVENT_SCOPE(sampler_copy_probs_total, "Exec.Sampler.CopyProbsOutputToRequests.Total");
   EventSynchronize(sampling_d2h_done_event_);
+  if (output_ready_callback) {
+    output_ready_callback();
+  }
   if (FastPathController::GetInstance().IsEnabledAtStartup()) {
     EventSynchronize(sampling_tokens_ready_event_);
   }
@@ -539,6 +595,15 @@ Status Sampler::SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_r
       }
       sampling_req.logprobs->emplace_back(logprobs_output);
     }
+#elif defined(ENABLE_DCU)
+    // Required logical outputs can include rows owned by a batch-shared
+    // producer. The unimplemented operation must reject those too; this is
+    // not a claim that they are contiguous in this request's local logits.
+    STATUS_CHECK_RETURN(CalcLogprobs(
+        device_logits + sampling_req.logits_offset * sampling_device_parameter.vocab_size_padded,
+        sampling_device_parameter.device_temperatures, sampling_device_parameter.vocab_size_padded,
+        sampling_req.logits_custom_length > 0 ? sampling_req.logits_custom_length : sampling_req.sampling_token_num,
+        universal_logprobs_num, logprobs.data(), token_ids.data(), stream.Get()));
 #else
     std::vector<std::pair<int, float>> logprobs_output;
     for (int logprobs_index = 0; logprobs_index < universal_logprobs_num; logprobs_index++) {
@@ -624,11 +689,7 @@ size_t Sampler::CopyProbsOutput(std::vector<SamplingRequest>& sampling_reqs, Str
           size_t request_logits_base_offset = row * vocab_size;
           // For any part that exceeds the input token size, directly take the value of the zeroth position.
           // 列（目标 token）恒用本请求 ground-truth：共享前缀在各请求间相同。
-          size_t selected_token_id = (index + 1) < input_tokens.size() ? input_tokens[index + 1] : 0;
-          // 图像 pad 不是 logits 列号，越界读取会踩到别的请求。
-          if (selected_token_id >= static_cast<size_t>(vocab_size)) {
-            selected_token_id = 0;
-          }
+          const size_t selected_token_id = PromptScoreTargetToken(input_tokens, index, vocab_size);
           selected_probability_device_ptrs.push_back(sampling_reqs[i].logits_buf + request_logits_base_offset +
                                                      selected_token_id);
         }
@@ -642,6 +703,13 @@ size_t Sampler::CopyProbsOutput(std::vector<SamplingRequest>& sampling_reqs, Str
                 sizeof(float*) * selected_probability_device_ptrs.size(), MEMCPY_HOST_TO_DEVICE, stream);
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeCopyElements(
         device_prob_ptrs_, device_prob_, selected_probability_device_ptrs.size(), stream.Get()));
+  }
+#elif defined(ENABLE_DCU)
+  if (!selected_probability_device_ptrs.empty()) {
+    MemcpyAsync(device_prob_ptrs_, selected_probability_device_ptrs.data(),
+                sizeof(float*) * selected_probability_device_ptrs.size(), MEMCPY_HOST_TO_DEVICE, stream);
+    InvokeCopyElements(device_prob_ptrs_, device_prob_, static_cast<int32_t>(selected_probability_device_ptrs.size()),
+                       stream.Get());
   }
 #elif defined(ENABLE_KUNLUN)
   // NOTE(zhongzhicao): KUNLUN 没有 CUDA 的 device 端 pointer-gather kernel
@@ -715,6 +783,12 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
                                                 float*& device_logits, Stream& stream, size_t slot,
                                                 RunMode run_mode) {
   PROFILE_EVENT_SCOPE(PrepareDeviceLogitsAndParameter, "PrepareDeviceLogitsAndParameter", rank_);
+  // Validate the whole batch before modifying logits or submitting device work.
+  for (auto& req : sampling_reqs) {
+    if (req.sampling_token_num == 0) continue;
+    if (req.sampling_config == nullptr) return Status(RET_INVALID_ARGUMENT, "Missing sampling configuration.");
+    STATUS_CHECK_RETURN(req.sampling_config->VerifyArgs());
+  }
   bool use_top_k = false;
   bool use_top_p = false;
   bool use_temperature = false;
@@ -731,7 +805,7 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
   for (auto& sampling_req : sampling_reqs) {
     if (sampling_req.sampling_token_num == 0) continue;
     SamplingConfig* const sampling_config = sampling_req.sampling_config;
-    STATUS_CHECK_RETURN(sampling_config->VerifyArgs());
+
     sampling_device_parameter.logits_softmax |= sampling_req.logits_custom_length > 0;
     sampling_device_parameter.do_sampling |= sampling_req.logits_custom_length == 0;
     // In cases of logits_custom_length and speculative decoding, a single request may correspond to multiple logits.
@@ -827,20 +901,18 @@ void Sampler::SelectTopkTokens(const SamplingDeviceParameter& sampling_device_pa
 
       // EAGLE3 pruned draft: translate draft-vocab ids to target-vocab ids right after topk.
       if (run_mode != RunMode::kMain && draft_token_map_ != nullptr) {
-        const int64_t bs = sampling_device_parameter.bs;
+        [[maybe_unused]] const int64_t bs = sampling_device_parameter.bs;
 #ifdef ENABLE_CUDA
         // out[i] = table[out[i]] is a one-entry first-dim gather; stage the mapped row and copy it back so
         // the TP broadcast and D2H copy below both see target-vocab ids (ordered behind the gather on `stream`).
         CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GatherFirstDim(
-            draft_token_map_, reinterpret_cast<const int*>(dev_out_tokens), bs,
-            static_cast<int64_t>(sizeof(int32_t)), device_token_map_buffer_, stream.Get()));
+            draft_token_map_, reinterpret_cast<const int*>(dev_out_tokens), bs, static_cast<int64_t>(sizeof(int32_t)),
+            device_token_map_buffer_, stream.Get()));
         MemcpyAsync(dev_out_tokens, device_token_map_buffer_, bs * sizeof(uint32_t), MEMCPY_DEVICE_TO_DEVICE, stream);
 #elif defined(ENABLE_KUNLUN)
         STATUS_CHECK_FAILURE((IndexSelect1D<int32_t, int32_t>(
-            draft_token_map_, draft_token_map_len_,
-            reinterpret_cast<const int32_t*>(dev_out_tokens),
-            reinterpret_cast<int32_t*>(device_token_map_buffer_), bs, stream,
-            sampling_device_parameter.device_ctx)));
+            draft_token_map_, draft_token_map_len_, reinterpret_cast<const int32_t*>(dev_out_tokens),
+            reinterpret_cast<int32_t*>(device_token_map_buffer_), bs, stream, sampling_device_parameter.device_ctx)));
         // MemcpyAsync wraps xpu_memcpy_async — a DMA submission NOT ordered against the kernel-launch queue — so a DMA
         // copy here could read the scratch before the kernel finishes. Copy back as a kernel (XpuCopy) so it lands in
         // the in-stream kernel FIFO after its producer.
@@ -850,7 +922,7 @@ void Sampler::SelectTopkTokens(const SamplingDeviceParameter& sampling_device_pa
           STATUS_CHECK_FAILURE(Status(RET_INFER_FAILED, "EAGLE3 d2t map-back XpuCopy failed"));
         }
 #else
-        // The d2t mapping kernel is kunlun-only for now. A pruned draft on another platform would
+        // The d2t mapping kernels support CUDA and Kunlun. A pruned draft on another platform would
         // sample out-of-range ids silently, so fail loudly instead.
         KLLM_LOG_ERROR << "EAGLE3 draft vocabulary mapping is not implemented on this platform; refusing to "
                           "return unmapped draft-vocab token ids.";
@@ -940,9 +1012,114 @@ void Sampler::WriteRing(size_t slot, const std::vector<int64_t>& cur_req_ids_hos
 }
 #endif
 
+bool Sampler::IsCompactPromptScoreBatch(const std::vector<SamplingRequest>& sampling_reqs) const {
+  if (!token_id_compact_enabled_ || sampling_reqs.empty()) {
+    return false;
+  }
+  return std::all_of(sampling_reqs.begin(), sampling_reqs.end(), [this](const auto& req) {
+    return req.request_target != nullptr &&
+           CanUseCompactPromptScore(*req.request_target, req.sampling_config, token_id_compact_enabled_,
+                                    req.input_refit_embedding);
+  });
+}
+
+Status Sampler::LaunchPromptScores(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
+                                   size_t prompt_score_host_slot) {
+  if (!token_id_compact_enabled_) {
+    return Status(RET_NOT_IMPLEMENTED, "Compact prompt scoring is unavailable for this backend/configuration.");
+  }
+  float* compact_scores = nullptr;
+  size_t compact_capacity = 0;
+  size_t required_rows = 0;
+  for (auto& req : sampling_reqs) {
+    if (req.response == nullptr || req.sampling_result_tokens == nullptr || req.prompt_scores_buf == nullptr ||
+        req.logits_custom_length == 0) {
+      return Status(RET_INVALID_ARGUMENT, "Compact prompt scoring requires output buffers and non-empty slices.");
+    }
+    if (compact_scores != nullptr && compact_scores != req.prompt_scores_buf) {
+      return Status(RET_INVALID_ARGUMENT, "Prompt-score requests use different compact buffers.");
+    }
+    compact_scores = req.prompt_scores_buf;
+    compact_capacity = req.prompt_scores_capacity;
+    const size_t capacity = std::min(compact_capacity, max_prompt_scores_num_);
+    if (required_rows > capacity || req.logits_custom_length > capacity - required_rows) {
+      return Status(RET_INVALID_ARGUMENT, "Prompt-score rows exceed the compact output capacity.");
+    }
+    req.prompt_scores_offset = required_rows;
+    required_rows += req.logits_custom_length;
+  }
+  if (required_rows == 0 || required_rows > compact_capacity || required_rows > max_prompt_scores_num_ ||
+      host_prompt_scores_ == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "Prompt-score rows exceed the compact output capacity.");
+  }
+
+  if (prompt_score_host_slot > 1 || (prompt_score_host_slot == 1 && host_prompt_scores_slot1_ == nullptr)) {
+    return Status(RET_INVALID_ARGUMENT, "Prompt-score host slot is unavailable.");
+  }
+  float* const host_prompt_scores = prompt_score_host_slot == 1 ? host_prompt_scores_slot1_ : host_prompt_scores_;
+  Event& ready_event = prompt_score_host_slot == 1 ? prompt_score_ready_event_slot1_ : prompt_score_ready_event_slot0_;
+  Event& d2h_done_event =
+      prompt_score_host_slot == 1 ? prompt_score_d2h_done_event_slot1_ : prompt_score_d2h_done_event_slot0_;
+
+  EventRecord(ready_event, stream);
+  Stream& d2h_stream = context_->device->GetD2HStream();
+  StreamWaitEvent(d2h_stream, ready_event);
+  MemcpyAsync(host_prompt_scores, compact_scores, required_rows * sizeof(float), MEMCPY_DEVICE_TO_HOST, d2h_stream);
+  EventRecord(d2h_done_event, d2h_stream);
+  return Status();
+}
+
+Status Sampler::FinalizePromptScores(std::vector<SamplingRequest>& sampling_reqs,
+                                     const std::function<void()>& output_ready_callback,
+                                     size_t prompt_score_host_slot) {
+  if (!token_id_compact_enabled_) {
+    return Status(RET_NOT_IMPLEMENTED, "Compact prompt scoring is unavailable for this backend/configuration.");
+  }
+  if (prompt_score_host_slot > 1 || (prompt_score_host_slot == 1 && host_prompt_scores_slot1_ == nullptr)) {
+    return Status(RET_INVALID_ARGUMENT, "Prompt-score host slot is unavailable.");
+  }
+  float* const host_prompt_scores = prompt_score_host_slot == 1 ? host_prompt_scores_slot1_ : host_prompt_scores_;
+  Event& d2h_done_event =
+      prompt_score_host_slot == 1 ? prompt_score_d2h_done_event_slot1_ : prompt_score_d2h_done_event_slot0_;
+  EventSynchronize(d2h_done_event);
+  if (output_ready_callback) {
+    output_ready_callback();
+  }
+  for (auto& req : sampling_reqs) {
+    PythonTensor& tensor = (*req.response)["logits"];
+    tensor.shape = {req.logits_custom_length};
+    tensor.dtype = GetTypeString(TYPE_FP32);
+    tensor.data.resize(req.logits_custom_length * sizeof(float));
+    std::memcpy(tensor.data.data(), host_prompt_scores + req.prompt_scores_offset, tensor.data.size());
+    req.sampling_result_tokens->assign(1, 0);
+    if (req.logprobs != nullptr) {
+      req.logprobs->clear();
+    }
+  }
+  return Status();
+}
+
 Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
-                               std::vector<std::vector<float>>& probs_output, size_t slot, RunMode run_mode) {
+                               std::vector<std::vector<float>>& probs_output, size_t slot, RunMode run_mode,
+                               size_t prompt_score_host_slot) {
   PROFILE_EVENT_SCOPE(launch_sampling, "Exec.Sampler.LaunchSampling", rank_);
+  const size_t score_request_count =
+      token_id_compact_enabled_
+          ? std::count_if(sampling_reqs.begin(), sampling_reqs.end(),
+                          [this](const auto& req) {
+                            return req.request_target != nullptr &&
+                                   CanUseCompactPromptScore(*req.request_target, req.sampling_config,
+                                                            token_id_compact_enabled_, req.input_refit_embedding);
+                          })
+          : 0;
+  if (score_request_count > 0) {
+    if (score_request_count != sampling_reqs.size()) {
+      return Status(RET_INVALID_ARGUMENT, "Prompt scoring cannot share a batch with ordinary generation.");
+    }
+    probs_output.clear();
+    return LaunchPromptScores(sampling_reqs, stream, prompt_score_host_slot);
+  }
+
   if (std::all_of(sampling_reqs.begin(), sampling_reqs.end(),
                   [](const SamplingRequest& req) { return req.sampling_token_num == 0; })) {
     probs_output.assign(sampling_reqs.size(), {});
@@ -960,7 +1137,8 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
   STATUS_CHECK_RETURN(PrepareDeviceLogitsAndParameter(sampling_reqs, sampling_device_parameter, device_logits,
                                                       stream, slot, run_mode));
 
-  SamplingAndCalcLogprobs(sampling_reqs, device_logits, sampling_device_parameter, stream, slot, run_mode);
+  STATUS_CHECK_RETURN(
+      SamplingAndCalcLogprobs(sampling_reqs, device_logits, sampling_device_parameter, stream, slot, run_mode));
 
   // Apply softmax on logits.
   if (sampling_device_parameter.logits_softmax) {
@@ -969,6 +1147,10 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
         device_logits, nullptr, sampling_device_parameter.device_temperatures, nullptr, nullptr, nullptr, nullptr,
         sampling_device_parameter.bs, 0, 1, sampling_device_parameter.vocab_size_padded,
         sampling_device_parameter.vocab_size_padded, false, true, stream.Get()));
+#elif defined(ENABLE_DCU)
+    STATUS_CHECK_RETURN(InvokeSamplingSoftmax(
+        device_logits, sampling_device_parameter.bs, sampling_device_parameter.vocab_size_padded,
+        sampling_device_parameter.device_topPs, sampling_device_parameter.device_temperatures, stream.Get()));
 #elif defined(ENABLE_KUNLUN)
     {
       auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(GetXpuKernelCtxPtr(context_->device.get(), stream));
@@ -989,6 +1171,10 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
     CalcInputLogprobs(device_logits, sampling_device_parameter.device_temperatures,
                       sampling_device_parameter.vocab_size_padded, sampling_device_parameter.bs, input_top_logprobs_res,
                       max_top_num);
+#elif defined(ENABLE_DCU)
+    STATUS_CHECK_RETURN(CalcInputLogprobs(device_logits, sampling_device_parameter.device_temperatures,
+                                          sampling_device_parameter.vocab_size_padded, sampling_device_parameter.bs,
+                                          input_top_logprobs_res, max_top_num, stream.Get()));
 #else
     KLLM_THROW("Input logprobs calculation is not supported on NPU.");
 #endif
@@ -1028,7 +1214,7 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
   } else {
     std::fill(host_output_tokens_, host_output_tokens_ + sampling_device_parameter.bs, 0);
   }
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   if (selected_probability_count > 0) {
     MemcpyAsync(host_probs_, device_prob_, sizeof(float) * selected_probability_count, MEMCPY_DEVICE_TO_HOST,
                 d2h_stream);
@@ -1045,9 +1231,13 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
 }
 
 Status Sampler::FinalizeSampling(std::vector<SamplingRequest>& sampling_reqs,
-                                 std::vector<std::vector<float>>& probs_output) {
+                                 std::vector<std::vector<float>>& probs_output,
+                                 const std::function<void()>& output_ready_callback, size_t prompt_score_host_slot) {
   PROFILE_EVENT_SCOPE(finalize_sampling, "Exec.Sampler.FinalizeSampling", rank_);
-  CopyProbsOutputToRequests(sampling_reqs, probs_output);
+  if (IsCompactPromptScoreBatch(sampling_reqs)) {
+    return FinalizePromptScores(sampling_reqs, output_ready_callback, prompt_score_host_slot);
+  }
+  CopyProbsOutputToRequests(sampling_reqs, probs_output, output_ready_callback);
 
   return Status();
 }
@@ -1061,6 +1251,7 @@ Status Sampler::Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& st
 }
 void Sampler::ApplyTokenBitmaskSelective(float* logits, void* bitmask_data, int vocab_size,
                                          const std::vector<size_t>& logits_offsets, Stream& stream) {
+  if (logits_offsets.empty()) return;
   // TODO(ethanyczeng): batch selective rows in one launch; preserve each backend's indices semantics.
   const int bitmask_stride = (vocab_size + kBitsPerInt - 1) / kBitsPerInt;
   KLLM_LOG_DEBUG << "BitmaskSelective parameters: vocab_size=" << vocab_size
@@ -1084,6 +1275,9 @@ void Sampler::ApplyTokenBitmaskSelective(float* logits, void* bitmask_data, int 
     const int32_t* request_bitmask = static_cast<const int32_t*>(bitmask_data) + i * bitmask_stride;
     XPU_CHECK(XpuApplyTokenBitmaskInplace<float>(ctx, request_logits, request_bitmask, 1, vocab_size, bitmask_stride));
   }
+#elif defined(ENABLE_DCU)
+  STATUS_CHECK_FAILURE(
+      ApplyTokenBitmask(logits, static_cast<const int32_t*>(bitmask_data), vocab_size, logits_offsets, stream.Get()));
 #else
   // Other NPU backends do not implement token masks yet.
   KLLM_THROW("ApplyTokenBitmask is not supported on NPU.");

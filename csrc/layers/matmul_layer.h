@@ -75,6 +75,11 @@ class MatMulLayer : public MatMulBaseLayer {
   // SwiGLU 折进 epilogue（仅 fused gate_up）：见 SetSwigluEpilogue。
   bool swiglu_epilogue_{false};
 #endif
+
+#ifdef ENABLE_DCU
+  size_t hipblaslt_workspace_size_{0};
+  bool use_rocblas_{false};
+#endif
 };
 
 }  // namespace ksana_llm

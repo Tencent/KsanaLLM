@@ -57,7 +57,7 @@ c10::ScalarType GetTorchTypeFromDataType(const DataType& data_type) {
     case TYPE_INT64:
       torch_type = torch::kInt64;
       break;
-#if defined(ENABLE_CUDA)
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
     case TYPE_INT8:
       torch_type = torch::kInt8;
       break;

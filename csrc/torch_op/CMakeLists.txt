@@ -49,7 +49,7 @@ function(_kllm_flatten_link_libs _out)
   set(${_out} "${_acc}" PARENT_SCOPE)
 endfunction()
 
-if(WITH_CUDA OR WITH_TOPS)
+if(WITH_CUDA OR WITH_TOPS OR WITH_DCU)
   # Use --whole-archive to ensure ALL symbols from static libs are exported into the .so,
   # so that test binaries (which link ONLY torch_serving.so) can resolve every symbol —
   # including those referenced solely by unit tests.
@@ -169,7 +169,7 @@ endif()
 cpp_test(serving_op_test SRCS ${PROJECT_SOURCE_DIR}/csrc/torch_op/serving_op_test.cpp DEPS torch_serving runtime utils)
 cpp_test(native_encoder_binding_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/torch_op/native_encoder_binding_test.cpp
-  DEPS torch_serving runtime utils)
+  DEPS torch_serving runtime utils encoder_client)
 if(WITH_CUDA)
   cpp_test(vision_op_test SRCS ${PROJECT_SOURCE_DIR}/csrc/torch_op/vision_op_test.cpp DEPS torch_serving runtime utils)
 endif()

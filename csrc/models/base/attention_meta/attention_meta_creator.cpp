@@ -153,10 +153,31 @@ AttentionMetaCreator::MetaArrays AttentionMetaCreator::BuildAttentionMetas(
 }
 
 bool AttentionMetaCreator::ShouldFlashUseCache(const FlashAttentionMeta& flash_meta) const {
+  return ShouldFlashUseCacheForLayout(flash_meta, config_.enable_blocked_multi_token_forwarding_kv,
+                                      /*requires_complete_prefill=*/false);
+}
+
+bool AttentionMetaCreator::ShouldFlashUseCacheForLayout(const FlashAttentionMeta& flash_meta,
+                                                        bool blocked_forward_requires_cache,
+                                                        bool requires_complete_prefill) const {
   if (config_.runtime_config.enable_prefix_caching || config_.runtime_config.enable_flexible_caching ||
-      config_.runtime_config.separate_prefill_decode || config_.enable_blocked_multi_token_forwarding_kv ||
+      config_.runtime_config.separate_prefill_decode || blocked_forward_requires_cache ||
       config_.runtime_config.attn_backend_config.use_flashinfer_for_decode) {
     return true;
+  }
+
+  if (requires_complete_prefill) {
+    bool one_shot_prefill_only = !flash_meta.dp_reqs.empty();
+    for (const auto* dp_req : flash_meta.dp_reqs) {
+      if (dp_req->sampling_config == nullptr || dp_req->sampling_config->max_new_tokens != 1 ||
+          !dp_req->is_last_prefill_step || dp_req->kv_cached_token_num != 0 || dp_req->prefix_cache_len != 0) {
+        one_shot_prefill_only = false;
+        break;
+      }
+    }
+    // Chunked prefill must preserve KV for every chunk, including the final
+    // chunk. Only a complete one-shot prompt can use the cache-free kernel.
+    return !one_shot_prefill_only;
   }
 
   // Multi-token requests always use the cache when they will emit more than one token.

@@ -3,10 +3,12 @@
 ==============================================================================*/
 
 #include "executor/executor_runtime.h"
+#include "device/device_utils.h"
 #include "models/base/forwarding_context.h"
 #include "models/base/model_delegate.h"
 #include "models/common/common_model.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta.h"
+#include "runtime/prompt_score.h"
 #include "runtime/speculative/orchestration/composite_speculative_decoder.h"
 #include "runtime/structured_generation/xgrammar/xgrammar_structured_generator_creator.h"
 #include "utils/logger.h"
@@ -75,8 +77,7 @@ Status ExecutorRuntime::InitializeStructuredGeneratorFactory() {
       // cache; the constraint type only selects the compile entry point.
       std::shared_ptr<GrammarBackend> grammar_backend(std::move(owned_grammar_backend));
       for (const auto constraint_type : {StructuredConstraintType::JSON, StructuredConstraintType::REGEX,
-                                         StructuredConstraintType::GRAMMAR,
-                                         StructuredConstraintType::STRUCTURAL_TAG}) {
+                                         StructuredConstraintType::GRAMMAR, StructuredConstraintType::STRUCTURAL_TAG}) {
         structured_generator_factory_->RegisterCreator(
             constraint_type, std::make_unique<GrammarGeneratorCreator>(grammar_backend, constraint_type));
       }
@@ -91,6 +92,22 @@ Status ExecutorRuntime::InitializeStructuredGeneratorFactory() {
 }
 
 Status ExecutorRuntime::Initialize() {
+  BatchSchedulerConfig scheduler_config;
+  RuntimeConfig runtime_config;
+  STATUS_CHECK_RETURN(env_->GetBatchSchedulerConfig(scheduler_config));
+  STATUS_CHECK_RETURN(env_->GetRuntimeConfig(runtime_config));
+  if (scheduler_config.enable_prompt_score_pipeline) {
+    if (scheduler_config.enable_executor_build_ahead) {
+      return Status(RET_INVALID_ARGUMENT, "Prompt-score pipeline and executor build-ahead cannot be enabled together.");
+    }
+    if (GetPromptScoreKernels() == nullptr) {
+      return Status(RET_NOT_IMPLEMENTED, "Prompt-score pipeline is not implemented by this execution backend.");
+    }
+    if (!context_->global->IsStandalone() || !scheduler_config.enable_async ||
+        !CanUseCompactTokenId(scheduler_config, runtime_config)) {
+      return Status(RET_INVALID_ARGUMENT, "Unsupported configuration for prompt-score pipeline.");
+    }
+  }
   // Allocate necessary device memory after block manager initialized
   hidden_unit_buffer_pool_->InitializeHiddenUnitBuffer();
 
@@ -122,7 +139,6 @@ Status ExecutorRuntime::Initialize() {
 
   // KUNLUN forward layout switch: setting.global.enable_kunlun_mixed_forward (default on).
   // true -> one mixed forward; false -> split kContext->kDecode sub-forwards. Inert on CUDA/ACL.
-  RuntimeConfig runtime_config;
   env_->GetRuntimeConfig(runtime_config);
   model_executor_->SetKunlunMixedForward(runtime_config.enable_kunlun_mixed_forward);
 #ifdef ENABLE_KUNLUN

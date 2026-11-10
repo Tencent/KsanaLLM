@@ -65,8 +65,8 @@ PagedAttention::PagedAttention(bool is_neox, const LayerCreationContext& creatio
   // aligned with flash attention
   paged_attention_param.push_back(nullptr);
   paged_attention_param.push_back(attn_config.layer_info.base_cfg->enable_qk_pre_norm_before_rotary_pos);
-  paged_attention_layer_->Init(paged_attention_param, creation_context.runtime_config, creation_context.context,
-                               creation_context.rank);
+  STATUS_CHECK_FAILURE(paged_attention_layer_->Init(paged_attention_param, creation_context.runtime_config,
+                                                    creation_context.context, creation_context.rank));
   // FlashInfer workspaces will be initialized when SetWorkspaceBuffer is called.
   // Kunlun workspace layout: [Q | K | V | context_len (int32)].
   // context_len array = max_batch * sizeof(int32_t) must be explicitly included, or the
@@ -101,7 +101,7 @@ Status PagedAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
                                std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& paged_buffer_tensors,
                                Tensor& kv_cache_buffer_tensor, const AttentionForwardContext& forward_context,
                                Tensor query_layernorm_weight, Tensor key_layernorm_weight) {
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   // `page_metas` holds one bucket per distinct q_seq_len (MTP verify mixes drafted decodes with
   // fresh ones), and the paged decode kernels require a uniform q_seq_len per call, so each bucket
   // is dispatched separately. Buckets are contiguous in the token layout and ordered by descending

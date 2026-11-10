@@ -30,6 +30,21 @@ ProfileMetrics* ResolveProfileRoot(std::shared_ptr<NewModelInput>& model_input,
   return &model_output->profile_metrics;
 }
 
+class ScopedForwardContext {
+ public:
+  ScopedForwardContext(ModelInstance& model, bool profile, bool tensor_save)
+      : model_(model), profile_(profile), tensor_save_(tensor_save) {}
+  ~ScopedForwardContext() {
+    if (profile_) model_.SetForwardProfileMetrics(nullptr, nullptr);
+    if (tensor_save_) model_.SetModelPerfTensorSaveContext(ModelPerfTensorSaveContext{});
+  }
+
+ private:
+  ModelInstance& model_;
+  bool profile_;
+  bool tensor_save_;
+};
+
 }  // namespace
 
 void ModelExecutor::SetModelInstance(std::shared_ptr<ModelInstance> model_instance) {
@@ -85,6 +100,7 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
   ProfileMetrics* profile_root = ResolveProfileRoot(model_input, model_output);
   ForwardPerfMetrics* current_sub = nullptr;
   int64_t forward_begin_ns = 0;
+  ScopedForwardContext forward_context(*model_instance_, need_profile, need_tensor_save);
   if (need_profile) {
     const bool is_first_forward = profile_root->forward_metrics.empty();
     current_sub = &profile_root->GetOrCreate(MetricsKindFromRunMode(model_input->run_mode));
@@ -137,11 +153,6 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
     DeviceSynchronize();
 #endif
     current_sub->forward_time_ns = ModelPerfNowNs() - forward_begin_ns;
-    model_instance_->SetForwardProfileMetrics(nullptr, nullptr);
-  }
-  if (need_tensor_save) {
-    ModelPerfTensorSaveContext disabled_context;
-    model_instance_->SetModelPerfTensorSaveContext(disabled_context);
   }
   // 透传本步 (req_id, last_offset) 设备指针, 供 HandlePostprocess 内 WriteRing 写入 ring slot.
   // build-ahead 关闭或尚未 fill 时 GetCurBatchPairs 返回 nullptr/0, WriteRing 不会被调用.

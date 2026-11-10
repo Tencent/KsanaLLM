@@ -86,12 +86,19 @@ void IpcFuncProxy::Initialize() {
 }
 
 void IpcFuncProxy::Destroy() {
+  std::lock_guard<std::mutex> destroy_lock(destroy_mutex_);
   if (destroyed_) {
     return;
   }
   destroyed_ = true;
   stopped_ = true;
+  FailPendingInvocations();
+  func_infos_cv_.notify_all();
+  ipc_long_task_queue_.Stop();
   if (!initialized_) {
+    for (auto task = ipc_long_task_queue_.PopFront(); task.packet; task = ipc_long_task_queue_.PopFront()) {
+      free(task.packet);
+    }
     return;
   }
 
@@ -121,15 +128,18 @@ void IpcFuncProxy::Destroy() {
     }
   }
 
-  ipc_long_task_queue_.Stop();
   for (size_t i = 0; i < long_task_thread_num_; ++i) {
     if (ipc_long_task_exec_threads_[i] && ipc_long_task_exec_threads_[i]->joinable()) {
       ipc_long_task_exec_threads_[i]->join();
     }
   }
+  for (auto task = ipc_long_task_queue_.PopFront(); task.packet; task = ipc_long_task_queue_.PopFront()) {
+    free(task.packet);
+  }
 }
 
 Status IpcFuncProxy::Invoke(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
+  if (stopped_) return Status(RET_REQUEST_TERMINATED, "IPC proxy is stopped.");
   context->exec_seq = id_generator_.Gen();
   if (context->from_rank >= ipc_executor_num_ || context->to_rank >= ipc_executor_num_) {
     return Status(RET_INVALID_ARGUMENT,
@@ -151,6 +161,7 @@ Status IpcFuncProxy::Invoke(const IpcRequest* request, IpcResponse* response, Ip
     ipc_notifier = std::make_shared<IpcNotifier>(response);
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (stopped_) return Status(RET_REQUEST_TERMINATED, "IPC proxy is stopped.");
       ipc_notifiers_[context->exec_seq] = ipc_notifier;
     }
   }
@@ -177,6 +188,22 @@ Status IpcFuncProxy::Invoke(const IpcRequest* request, IpcResponse* response, Ip
   }
 
   return Status();
+}
+
+void IpcFuncProxy::FailPendingInvocations() {
+  std::vector<std::shared_ptr<IpcNotifier>> notifiers;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& [seq, notifier] : ipc_notifiers_) notifiers.push_back(notifier);
+  }
+  for (const auto& notifier : notifiers) {
+    std::lock_guard<std::mutex> lock(notifier->mutex);
+    if (!notifier->finished) {
+      notifier->failed = true;
+      notifier->finished = true;
+      notifier->cv.notify_all();
+    }
+  }
 }
 
 Status IpcFuncProxy::WaitingUntilIpcFuncFinished(std::shared_ptr<IpcNotifier>& ipc_notifier) {
@@ -372,21 +399,22 @@ void IpcFuncProxy::ExecuteIpcPacketsImpl(int executor_id, int current_rank, IpcC
 
     } else {
       std::shared_ptr<IpcNotifier> ipc_notifier = GetIpcNotifier(context_ptr->exec_seq);
+      std::unique_lock<std::mutex> notifier_lock(ipc_notifier->mutex);
+      if (ipc_notifier->finished) return;
       try {
         PROFILE_EVENT_SCOPE(ipc_response_deserialize_sync, "Ipc.ExecuteIpcPackets.ResponseDeserializeSync");
         ipc_notifier->response->Deserialize(data_ptr);
       } catch (...) {
         // The waiter is already registered: wake it with a failure before propagating.
-        {
-          std::lock_guard<std::mutex> lock(ipc_notifier->mutex);
-          ipc_notifier->failed = true;
-        }
-        NotifyWaitingIpcFunc(ipc_notifier);
+        ipc_notifier->failed = true;
+        ipc_notifier->finished = true;
+        ipc_notifier->cv.notify_all();
         throw;
       }
       ipc_notifier->response->role = ipc_role_;
       ipc_notifier->response->rank = current_rank;
-      NotifyWaitingIpcFunc(ipc_notifier);
+      ipc_notifier->finished = true;
+      ipc_notifier->cv.notify_all();
     }
   }
 }
@@ -400,7 +428,7 @@ void IpcFuncProxy::AppendLongTaskQueue(int executor_id, void* serialized_packet,
   }
 
   memcpy(ipc_task.packet, serialized_packet, bytes);
-  ipc_long_task_queue_.Put(ipc_task);
+  if (!ipc_long_task_queue_.Put(ipc_task)) free(ipc_task.packet);
 }
 
 Status IpcFuncProxy::ExecuteIpcLongTasks() {
@@ -486,6 +514,7 @@ Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProce
       break;
     }
   }
+  FailPendingInvocations();
   return Status();
 }
 
@@ -505,9 +534,9 @@ IpcFuncInfo& IpcFuncProxy::GetIpcFuncInfo(int func_id, int executor_id) {
     KLLM_LOG_WARNING << "GetIpcFuncInfo, the func id " << func_id << " is not registered yet, waiting "
                      << kFuncInfoWaitMs << "ms.";
     const bool registered = func_infos_cv_.wait_for(lock, std::chrono::milliseconds(kFuncInfoWaitMs), [this, func_id] {
-      return ipc_func_infos_.find(func_id) != ipc_func_infos_.end();
+      return stopped_ || ipc_func_infos_.find(func_id) != ipc_func_infos_.end();
     });
-    if (!registered) {
+    if (!registered || stopped_) {
       KLLM_THROW(fmt::format("GetIpcFuncInfo error, the func id {} is not existed.", func_id));
     }
   }

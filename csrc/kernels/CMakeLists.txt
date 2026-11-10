@@ -173,15 +173,72 @@ if(WITH_KUNLUN)
   endif()
 endif()
 
+set(hygon_kernels_LIBS "")
+set(hygon_kernels_SRCS "")
+if(WITH_DCU)
+  # This table was tuned on gfx936. Never relabel it as another target architecture.
+  if(HIP_ARCHITECTURES STREQUAL "gfx936")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      "${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/aiter_moe_gfx936_fp16_shuffle_tuned.config")
+    file(READ "${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/aiter_moe_gfx936_fp16_shuffle_tuned.config"
+      AITER_MOE_TUNED_CONFIG_CONTENT)
+  else()
+    set(AITER_MOE_TUNED_CONFIG_CONTENT "")
+    message(WARNING "No vendored AITER MoE tuning table for ${HIP_ARCHITECTURES}; using generic solutions")
+  endif()
+  file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+  configure_file(
+    "${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/aiter_moe_tuned_config_data.h.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/aiter_moe_tuned_config_data.h"
+    @ONLY)
+  file(GLOB_RECURSE hygon_kernels_SRCS ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/*.cpp)
+  list(FILTER hygon_kernels_SRCS EXCLUDE REGEX ".*test.cpp")
+  set(hygon_hip_SRCS
+    ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/gather_first_dim.hip
+    ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/fp32_to_fp16.hip)
+  # Keep these self-contained wrappers on the C++ link-driver path for standalone tests.
+  # Native HIP targets inherit CMAKE_HIP_ARCHITECTURES; this path passes the same validated value.
+  set_source_files_properties(${hygon_hip_SRCS} PROPERTIES
+    LANGUAGE CXX
+    COMPILE_FLAGS "-x hip --offload-arch=${HIP_ARCHITECTURES}")
+  list(APPEND hygon_kernels_SRCS ${hygon_hip_SRCS})
+
+  list(APPEND hygon_kernels_LIBS
+    llm_kernels_hygon_kernel_embedding
+    llm_kernels_hygon_kernel_layernorm
+    llm_kernels_hygon_kernel_activation
+    llm_kernels_hygon_kernel_gemm_wrapper
+    llm_kernels_hygon_kernel_add
+    llm_kernels_hygon_kernel_assemble
+    llm_kernels_hygon_kernel_rotary_embedding
+    llm_kernels_hygon_kernel_attention
+    llm_kernels_hygon_kernel_argmax
+    llm_kernels_hygon_kernel_arithmetic
+    llm_kernels_hygon_kernel_permute
+    llm_kernels_hygon_kernel_prompt_logprobs
+    llm_kernels_hygon_utils
+    -lhipblaslt -lhipblas DCU::hip_runtime)
+  list(APPEND hygon_kernels_LIBS AITER::cpp_api AITER::asm_moe AITER::moe_sum AITER::gelu
+                                  ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
+endif()
+message(STATUS "hygon_kernels_SRCS: ${hygon_kernels_SRCS}")
+
 message(STATUS "kunlun_kernels_SRCS: ${kunlun_kernels_SRCS}")
 
 add_library(kernels STATIC
   ${nvidia_kernels_SRCS}
   ${ascend_kernels_SRCS}
   ${zixiao_kernels_SRCS}
-  ${kunlun_kernels_SRCS})
+  ${kunlun_kernels_SRCS}
+  ${hygon_kernels_SRCS})
+if(WITH_DCU)
+  target_include_directories(kernels PRIVATE ${AITER_INCLUDE_DIR})
+  target_include_directories(kernels PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+  target_compile_definitions(kernels PRIVATE KSANA_AITER_DIR="${AITER_DIR}"
+                                             KSANA_AITER_GPU_ARCH="${HIP_ARCHITECTURES}")
+endif()
 target_link_libraries(kernels PUBLIC utils cache_manager ${Python3_LIBRARIES}
-  ${nvidia_kernels_LIBS} ${ascend_kernels_LIBS} ${kunlun_kernels_LIBS})
+  ${nvidia_kernels_LIBS} ${ascend_kernels_LIBS} ${kunlun_kernels_LIBS} ${hygon_kernels_LIBS})
 
 
 if(WITH_ACL AND WITH_STANDALONE_TEST)
@@ -262,5 +319,13 @@ if(WITH_KUNLUN AND WITH_TESTING)
     set_target_properties(kunlun_xpuml_mem_test PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
       BUILD_RPATH "${_KUNLUN_RUNTIME_RPATH}")
+  endif()
+endif()
+
+# Hygon kernel-level tests.
+if(WITH_DCU AND WITH_TESTING)
+  file(GLOB hygon_kernels_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/*test.cpp)
+  if(hygon_kernels_test_SRCS)
+    cpp_test(hygon_kernels_test SRCS ${hygon_kernels_test_SRCS} DEPS kernels)
   endif()
 endif()

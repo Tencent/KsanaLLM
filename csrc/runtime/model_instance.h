@@ -78,6 +78,8 @@ class ModelInstance {
 
   // Get the base ptr of model's logits buf.
   float* GetLogitsPtr();
+  float* GetPromptScoresPtr();
+  size_t GetPromptScoresCapacity() const;
 
   std::shared_ptr<BaseModelConfig> GetBaseModelConfig() const { return base_cfg_; }
 

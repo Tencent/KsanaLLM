@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <vector>
 
+#include "kernels/prompt_score.h"
+
 // xpytorch::xpu::api host APIs (libxdnn_pytorch.so) — same path XSGLANG /
 // torch_xmlir backend uses for torch.Tensor.scatter_ / scatter_nd. The mirror
 // xdnn (= baidu::xpu::api) versions in libxpuapi.so hang on this build, so for
@@ -100,6 +102,16 @@ inline xdnn_pytorch::Tensor MakeXmlirTensorNd(void* storage, const std::vector<i
 namespace xblas = baidu::xpu::xblas;
 
 namespace ksana_llm {
+
+const PromptScoreKernels* GetPromptScoreKernels() { return nullptr; }
+
+Status PromptScoreProbabilities(const void*, DataType, const int32_t*, int32_t, int32_t, int32_t, float*, Stream&) {
+  return Status(RET_NOT_IMPLEMENTED, "Compact prompt-score kernels are not supported by this backend.");
+}
+
+Status PromptScoreExpand(const float*, const int32_t*, int32_t, float*, Stream&) {
+  return Status(RET_NOT_IMPLEMENTED, "Compact prompt-score expansion is not supported by this backend.");
+}
 
 template <typename T>
 int XpuApplyTokenBitmaskInplace(xdnn::Context* ctx, T* logits, const int32_t* bitmask, int64_t num_rows,

@@ -11,7 +11,7 @@ class FlashAttentionLayer : public AttentionLayer {
  public:
   virtual Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                       std::shared_ptr<Context> context, int rank) override;
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   // Typed parameters for the CUDA forward path.
   struct CudaForwardParams {
     const Tensor* qkv;
@@ -48,6 +48,12 @@ class FlashAttentionLayer : public AttentionLayer {
     const Tensor* input_without_prefix_offset;
     // AUTO paged FA3 opt-in. Only the split Draft cache is validated today.
     bool allow_paged_fa3 = false;
+    // Optional DCU varlen metadata prepared once for this whole forward.
+#  ifdef ENABLE_DCU
+    const Tensor* precomputed_dense_cu_seqlens = nullptr;
+
+    bool has_cached_prefix = false;
+#  endif
   };
   Status Forward(const CudaForwardParams& params, Tensor* output, const LayerExecContext& exec_ctx = {});
 #endif
@@ -119,7 +125,7 @@ class FlashAttentionLayer : public AttentionLayer {
 #endif
 
  private:
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
   Status ForwardT(const CudaForwardParams& p, Tensor* output);
 #endif

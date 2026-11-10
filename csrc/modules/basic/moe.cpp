@@ -49,6 +49,8 @@ void MoE::Init(const std::string& up_gate_proj_weight_name, const std::string& d
 
   up_gate_proj_weight_ = creation_context.base_weight->GetModelWeights(up_gate_proj_weight_name);
   down_proj_weight_ = creation_context.base_weight->GetModelWeights(down_proj_weight_name);
+  const Status preprocess_weights_status = moe_layer_->PreprocessWeights(&up_gate_proj_weight_, &down_proj_weight_);
+  KLLM_CHECK_WITH_INFO(preprocess_weights_status.OK(), preprocess_weights_status.GetMessage());
   eplb_expert_map_ = creation_context.base_weight->GetModelWeights("expert_map");
 }
 

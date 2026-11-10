@@ -20,6 +20,9 @@
 #include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/deepseek_v4/deepseek_v4_config.h"
 #include "utils/attention_backend/attention_backend_manager.h"
+#ifdef ENABLE_DCU
+#  include "utils/attention_backend/hygon/hygon_flash_attention_backend.h"
+#endif
 #include "utils/logger.h"
 #include "utils/ret_code.h"
 #include "utils/status.h"
@@ -195,9 +198,15 @@ void Environment::InitializeAttentionBackend() {
   } else {
     KLLM_LOG_ERROR << "Failed to initialize attention backend.";
   }
+#elif defined(ENABLE_DCU)
+  // The DCU backend uses the DAS flash-attention wrapper.
+  auto *hygon_backend = HygonFlashAttentionBackend::GetInstance();
+  if (!hygon_backend->Initialize()) {
+    KLLM_THROW(
+        "DCU attention backend (DAS FlashAttention) required but not loadable. "
+        "Install the DCU flash-attention package or select an explicit fallback backend.");
+  }
 #else
-  // On KunlunXin XPU, AttentionBackendManager is not used. Attention is handled
-  // directly by native layer implementations (e.g., flash_attention_layer, paged_attention_layer).
   KLLM_LOG_INFO << "Attention backend skipped (non-CUDA platform, using native layer implementation).";
 #endif
 }

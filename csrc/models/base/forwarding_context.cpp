@@ -10,6 +10,7 @@
 // GDN 的 per-token 几何（hidden_buffer_1 申报与 module 分区共用一份公式）。
 #include "modules/attention/gated_deltanet_attention.h"
 #include "runtime/fast_path_controller.h"
+#include "runtime/prompt_score.h"
 #include "utils/singleton.h"
 #ifdef ENABLE_KUNLUN
 #  include "kernels/kunlun/rotary_embedding/rotary_embedding.h"
@@ -445,8 +446,9 @@ void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const R
   BatchSchedulerConfig batch_scheduler_config;
   Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
   const size_t max_logits_tokens = max_batch_size * batch_scheduler_config.max_decode_tokens_per_req;
+  const size_t max_prompt_scores_num = CanUseCompactTokenId(batch_scheduler_config, runtime_config) ? max_token_num : 0;
   model_output_ = std::make_shared<ModelOutput>(max_logits_tokens, vocab_size_pad_, rank_, context_,
-                                                max_token_num * hidden_units, weight_type);
+                                                max_token_num * hidden_units, weight_type, max_prompt_scores_num);
 
   // Model communicator is only required when tp size is greater than 1.
   if (tensor_para_size > 1) {

@@ -3,6 +3,13 @@
 # ==============================================================================
 include(ExternalProject)
 
+if(GCC_TOOLCHAIN_PATH AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set(TBB_EXTRA_CMAKE_ARGS
+        "-DCMAKE_CXX_FLAGS=--gcc-toolchain=${GCC_TOOLCHAIN_PATH} -Wno-error")
+else()
+    set(TBB_EXTRA_CMAKE_ARGS "-DCMAKE_CXX_FLAGS=-Wno-stringop-overflow -Wno-error")
+endif()
+
 set(TBB_CMAKE_ARGS
     -DBUILD_SHARED_LIBS=ON
     -DTBB_TEST=OFF
@@ -12,7 +19,7 @@ set(TBB_CMAKE_ARGS
     -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/tbb_install
     -DCMAKE_INSTALL_LIBDIR=lib64
     -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
-    -DCMAKE_CXX_FLAGS=-Wno-stringop-overflow\ -Wno-error
+    ${TBB_EXTRA_CMAKE_ARGS}
 )
 
 if(CMAKE_C_COMPILER)

@@ -49,6 +49,9 @@ class GlobalCachePutWorker {
   // Decode 请求会被跳过。
   void SubmitBatchPut(const std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs);
 
+  // Retire pending uploads when Forward fails before submission.
+  void CancelBatchPut(const std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs);
+
   // Sampling + MTP 完成后调用，为 batch 中的每个 prefill 请求保存生成的 token(s)。
   // 仅在 prefill/standalone 角色下、仅卡 0 保存。保存 generated_tokens + draft_tokens。
   void SubmitFirstTokensPut(const std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs);

@@ -5,6 +5,9 @@ cmake_minimum_required(VERSION 3.13)
 
 file(GLOB_RECURSE utils_SRCS ${PROJECT_SOURCE_DIR}/csrc/utils/*.cpp)
 list(FILTER utils_SRCS EXCLUDE REGEX ".*test.cpp")
+if(NOT WITH_DCU)
+  list(FILTER utils_SRCS EXCLUDE REGEX "/attention_backend/hygon/.*\\.cpp$")
+endif()
 message(STATUS "utils_SRCS: ${utils_SRCS}")
 
 set(utils_nvidia_LIBS "")
@@ -40,6 +43,12 @@ if(WITH_STANDALONE_TEST)
   message(STATUS "utils_test_SRCS: ${utils_test_SRCS}")
   cpp_test(utils_test SRCS ${utils_test_SRCS} DEPS executor utils)
   cpp_test(grammar_test SRCS ${PROJECT_SOURCE_DIR}/csrc/utils/grammar_test.cpp DEPS utils)
+endif()
+
+if(WITH_DCU)
+  cpp_test(hygon_attention_backend_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/utils/attention_backend/hygon/hygon_flash_attention_backend_test.cpp
+    DEPS utils)
 endif()
 
 # 全局 cache 熔断器单测：独立注册，不依赖默认关闭的 WITH_STANDALONE_TEST；

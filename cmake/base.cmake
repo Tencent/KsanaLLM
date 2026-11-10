@@ -5,6 +5,11 @@ if(NOT PYTHON_EXECUTABLE)
   message(STATUS "found python executable: ${PYTHON_EXECUTABLE}")
 endif()
 
+if(WITH_TESTING)
+  add_library(ksana_cpp_test_runtime INTERFACE)
+  target_link_options(ksana_cpp_test_runtime INTERFACE -Wl,--copy-dt-needed-entries)
+endif()
+
 function(cpp_test TARGET_NAME)
   if(WITH_TESTING)
     set(oneValueArgs "")
@@ -18,8 +23,8 @@ function(cpp_test TARGET_NAME)
     # torch_serving.so already contains all symbols from ksana_llm_libs, so we only
     # need to link the .so. DEPS are kept in add_dependencies for build ordering.
     target_link_libraries(${TARGET_NAME}
-      -Wl,--copy-dt-needed-entries -Wl,--allow-shlib-undefined
-      torch_serving gtest_main gtest gmock_main gmock -pthread ${cpp_test_LIBS})
+      -Wl,--allow-shlib-undefined
+      torch_serving ksana_cpp_test_runtime gtest_main gtest gmock_main gmock -pthread ${cpp_test_LIBS})
 
     # ksana_llm_libs and DEPS are for build ordering only (not linking - torch_serving provides all symbols)
     add_dependencies(${TARGET_NAME} ${cpp_test_DEPS} ksana_llm_libs torch_serving gtest_main gtest gmock_main gmock)
@@ -32,8 +37,17 @@ function(cpp_test TARGET_NAME)
           $<TARGET_PROPERTY:${_dep},INTERFACE_INCLUDE_DIRECTORIES>)
       endif()
     endforeach()
+    # --copy-dt-needed-entries promotes torch_serving's Python dependency to a
+    # direct NEEDED entry on GNU-linked test binaries. Include its directory in
+    # the final BUILD_RPATH assignment (rather than appending earlier, which
+    # this set_target_properties call would overwrite).
+    set(_test_build_rpath "${CMAKE_BINARY_DIR}/lib")
+    if(PYTHON_LIBRARY)
+      get_filename_component(_python_runtime_dir "${PYTHON_LIBRARY}" DIRECTORY)
+      list(APPEND _test_build_rpath "${_python_runtime_dir}")
+    endif()
     set_target_properties(${TARGET_NAME} PROPERTIES
-      BUILD_RPATH "${CMAKE_BINARY_DIR}/lib"
+      BUILD_RPATH "${_test_build_rpath}"
       INSTALL_RPATH "$ORIGIN/../lib")
     add_test(NAME ${TARGET_NAME}
       COMMAND ${TARGET_NAME} ${cpp_test_ARGS}

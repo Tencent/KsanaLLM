@@ -9,6 +9,8 @@
 
 #ifdef ENABLE_CUDA
 #  include "device/nvidia/cuda_utils.h"
+#elif defined(ENABLE_DCU)
+#  include "layers/hygon/test_dtype_helpers.h"
 #endif
 
 #include <cstring>
@@ -48,7 +50,11 @@ inline void CopyVectorToHostTensor(Tensor host_tensor, DataType dtype, std::vect
       }
       case DataType::TYPE_BF16: {
         bfloat16* arr = host_tensor.GetPtr<bfloat16>();
+#ifdef ENABLE_DCU
+        arr[idx] = hygon_test::FromFloat<bfloat16>(val);
+#else
         arr[idx] = (bfloat16)val;
+#endif
         break;
       }
       default:

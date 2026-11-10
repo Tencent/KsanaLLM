@@ -4,8 +4,12 @@
 
 #include "executor/model_runner.h"
 
+#include <unistd.h>
+
 #include <cstdlib>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -14,13 +18,20 @@
 #include "device/device_context.h"
 #include "device/device_utils.h"
 #include "executor/executor_runtime.h"
+#include "executor/model_executor.h"
 #include "executor/model_sampler.h"
+#include "kernels/prompt_score.h"
 #include "models/base/base_model_config.h"
 #include "runtime/fast_path_controller.h"
 #include "runtime/model_instance.h"
 #include "runtime/sampling_output.h"
+#include "runtime/structured_generation/structured_generator_factory.h"
 #include "test.h"
 #include "utils/singleton.h"
+
+#ifdef ENABLE_DCU
+#  include "kernels/hygon/kernel_wrapper.h"
+#endif
 
 #ifdef ENABLE_CUDA
 #  include "device/nvidia/nccl_utils.h"
@@ -28,6 +39,101 @@
 
 namespace ksana_llm {
 namespace {
+
+class UnfinishedStructuredGenerator : public StructuredGeneratorInterface {
+ public:
+  bool AcceptToken(int) override { return true; }
+  bool FillNextTokenBitmask(void*) override { return true; }
+  void Rollback(int) override {}
+  void Reset() override {}
+  bool FindJumpForwardTokens(std::vector<int>&) override { return false; }
+  bool IsTerminated() const override { return false; }
+  bool IsCompleted() const override { return false; }
+  bool IsValid() const override { return true; }
+  StructuredConstraintType GetConstraintType() const override { return StructuredConstraintType::REGEX; }
+};
+
+class UnfinishedGeneratorCreator : public GeneratorCreator {
+ public:
+  std::shared_ptr<StructuredGeneratorInterface> CreateGenerator(const StructuredGeneratorConfig&) override {
+    return std::make_shared<UnfinishedStructuredGenerator>();
+  }
+  StructuredConstraintType GetConstraintType() const override { return StructuredConstraintType::REGEX; }
+};
+
+class ForwardContextTestModel : public BaseModel {
+ public:
+  Status Forward(std::shared_ptr<BaseWeight>&, std::vector<ForwardRequest>&, HiddenUnitDeviceBuffer*, RunMode, size_t,
+                 const int64_t*, bool) override {
+    saw_profile = profile != nullptr && current != nullptr;
+    saw_tensor_save = tensor_save.enabled;
+    if (throw_forward) throw std::runtime_error("injected model exception");
+    return fail_forward ? Status(RET_INFER_FAILED, "injected model failure") : Status();
+  }
+  float* GetLogitsPtr() override { return nullptr; }
+  void SetForwardProfileMetrics(ProfileMetrics* value, ForwardPerfMetrics* child) override {
+    profile = value;
+    current = child;
+  }
+  void SetModelPerfTensorSaveContext(const ModelPerfTensorSaveContext& value) override { tensor_save = value; }
+
+  bool throw_forward = false;
+  bool fail_forward = false;
+  bool saw_profile = false;
+  bool saw_tensor_save = false;
+  ProfileMetrics* profile = nullptr;
+  ForwardPerfMetrics* current = nullptr;
+  ModelPerfTensorSaveContext tensor_save;
+};
+
+TEST(ModelExecutorContextTest, ClearsTemporaryContextOnExceptionStatusAndHealthySuccess) {
+  FastPathController::GetInstance().ResetForTesting();
+  auto env = Singleton<Environment>::GetInstance();
+  auto context = std::make_shared<Context>();
+  context->global = std::make_shared<GlobalContext>(1, 1, 1, env);
+  auto config = std::make_shared<BaseModelConfig>();
+  config->hidden_units = 8;
+  auto instance = std::make_shared<ModelInstance>(RuntimeConfig{}, context, config);
+  auto model = std::make_shared<ForwardContextTestModel>();
+  instance->model_instance_ = model;
+  ModelExecutor executor;
+  executor.SetModelInstance(instance);
+  auto input = std::make_shared<NewModelInput>();
+  input->schedule_output = std::make_shared<ScheduleOutput>();
+  ForwardRequest request{};
+  request.req_id = 1;
+  input->reqs.push_back(request);
+  auto output = std::make_shared<NewModelOutput>();
+
+  input->schedule_output->enable_profile_metrics = true;
+  input->schedule_output->model_perf_config.tensor_save.enabled = true;
+  model->throw_forward = true;
+  EXPECT_THROW(executor.Forward(input, nullptr, output), std::runtime_error);
+  EXPECT_TRUE(model->saw_profile);
+  EXPECT_TRUE(model->saw_tensor_save);
+  EXPECT_EQ(model->profile, nullptr);
+  EXPECT_EQ(model->current, nullptr);
+  EXPECT_FALSE(model->tensor_save.enabled);
+
+  // No device synchronization is needed: the remaining calls disable profiling.
+  // A later ordinary batch must never observe pointers into the failed output.
+  input->schedule_output->enable_profile_metrics = false;
+  model->throw_forward = false;
+  model->fail_forward = true;
+  EXPECT_EQ(executor.Forward(input, nullptr, output).GetCode(), RET_INFER_FAILED);
+  EXPECT_FALSE(model->saw_profile);
+  EXPECT_TRUE(model->saw_tensor_save);
+  EXPECT_FALSE(model->tensor_save.enabled);
+
+  model->fail_forward = false;
+  EXPECT_TRUE(executor.Forward(input, nullptr, output).OK());
+  EXPECT_TRUE(model->saw_tensor_save);
+  EXPECT_FALSE(model->tensor_save.enabled);
+  input->schedule_output->model_perf_config.tensor_save.enabled = false;
+  EXPECT_TRUE(executor.Forward(input, nullptr, output).OK());
+  EXPECT_FALSE(model->saw_profile);
+  EXPECT_FALSE(model->saw_tensor_save);
+}
 
 class ModelRunnerBuildAheadTest : public testing::Test {
  protected:
@@ -139,6 +245,195 @@ TEST_F(ModelRunnerBuildAheadTest, ClassifiesOnlySamplingDecodeOrLastPrefillReque
 
   EXPECT_FALSE(ModelRunner::HasBuildAheadTokenOutput({}));
   EXPECT_TRUE(ModelRunner::HasBuildAheadTokenOutput({ForwardRequest{}, request}));
+}
+
+TEST_F(ModelRunnerBuildAheadTest, RequestFailurePropagationExcludesPpAndSpeculativeExecution) {
+  ModelRunner runner(context_);
+  EXPECT_TRUE(runner.ShouldPropagateRequestFailure());
+  FastPathController::GetInstance().enabled_at_startup_.store(true);
+  EXPECT_FALSE(runner.ShouldPropagateRequestFailure());
+  FastPathController::GetInstance().ResetForTesting();
+  auto decoder = std::make_shared<CompositeSpeculativeDecoder>();
+  runner.SetCompositeSpeculativeDecoder(decoder);
+  EXPECT_TRUE(runner.ShouldPropagateRequestFailure());
+  decoder->decoders_.emplace_back(nullptr);
+  EXPECT_FALSE(runner.ShouldPropagateRequestFailure());
+  decoder->decoders_.clear();
+
+  ConfigurePipeline(/*world_size=*/2, /*node_rank=*/1);
+  EXPECT_FALSE(runner.ShouldPropagateRequestFailure());
+  ConfigurePipeline(/*world_size=*/1, /*node_rank=*/0);
+  context_->global = std::make_shared<GlobalContext>(2, 1, 1, env_);
+  context_->global->InitDistributedConfig();
+  // Multi-rank execution remains supported, but per-request recovery needs a
+  // coordinated cross-rank failure protocol on every backend.
+  EXPECT_FALSE(runner.ShouldPropagateRequestFailure());
+}
+
+TEST_F(ModelRunnerBuildAheadTest, PromptScorePipelineRejectsPpBeforeAllocatingRuntimeBuffers) {
+  batch_config_.enable_prompt_score_pipeline = true;
+  batch_config_.max_token_len = 16;
+  batch_config_.max_step_token_num = 16;
+  env_->SetBatchSchedulerConfig(batch_config_);
+  const RuntimeConfig saved_runtime = env_->schedule_config_parser_.runtime_config_;
+  env_->schedule_config_parser_.runtime_config_ = runtime_config_;
+  for (size_t rank = 0; rank < 2; ++rank) {
+    ConfigurePipeline(/*world_size=*/2, rank);
+    ExecutorRuntime runtime(env_, context_);
+    EXPECT_EQ(runtime.hidden_unit_buffer_pool_, nullptr);
+    const Status status = runtime.Initialize();
+    EXPECT_EQ(status.GetCode(), GetPromptScoreKernels() != nullptr ? RET_INVALID_ARGUMENT : RET_NOT_IMPLEMENTED);
+    EXPECT_EQ(runtime.hidden_unit_buffer_pool_, nullptr);
+    EXPECT_EQ(runtime.model_builder_, nullptr);
+    EXPECT_EQ(runtime.model_executor_, nullptr);
+  }
+  env_->schedule_config_parser_.runtime_config_ = saved_runtime;
+}
+
+TEST_F(ModelRunnerBuildAheadTest, NonRecoveryForwardRetainsReturnedStatusBehaviorWithoutThrowing) {
+  context_->global = std::make_shared<GlobalContext>(2, 1, 1, env_);
+  context_->global->InitDistributedConfig();
+  ModelRunner runner(context_);
+  ASSERT_FALSE(runner.ShouldPropagateRequestFailure());
+  auto runtime = AttachSampler(runner, nullptr);
+  auto pool = std::make_shared<HiddenUnitBufferPool>(nullptr, env_, context_);
+  JoinPoolThreads(pool);
+  runner.SetHiddenUnitBufferPool(pool);
+  auto instance = std::make_shared<ModelInstance>(runtime_config_, context_, base_config_);
+  auto model = std::make_shared<ForwardContextTestModel>();
+  model->fail_forward = true;
+  instance->model_instance_ = model;
+  runner.SetModelInstance(instance);
+  runtime->model_executor_ = std::make_shared<ModelExecutor>();
+  runtime->model_executor_->SetModelInstance(instance);
+  auto input = std::make_shared<NewModelInput>();
+  input->schedule_output = std::make_shared<ScheduleOutput>();
+  ForwardRequest req{};
+  req.forwarding_tokens = std::make_shared<std::vector<int>>(1, 1);
+  input->reqs = {req};
+  HiddenUnitDeviceBuffer hidden;
+  pool->ready_device_buffer_queue_.Put(&hidden);
+  runner.model_input_queue_->Put(input);
+  runner.model_input_queue_->Put(nullptr);
+  // The fake model runs no device communication. A returned failure on this
+  // pre-existing execution mode must not become a new uncaught worker exception.
+  EXPECT_NO_THROW(EXPECT_TRUE(runner.HandleExecute().OK()));
+  ASSERT_NE(runner.model_output_queue_->Get(/*timeout_ms=*/2000), nullptr);
+}
+
+TEST_F(ModelRunnerBuildAheadTest, FailedPromptScoreReleasesHiddenBufferAndReportsOnlyErrors) {
+  const char* old_name = std::getenv("KSANA_IPC_NAME");
+  const bool had_old_name = old_name != nullptr;
+  const std::string saved_name = old_name ? old_name : "";
+  const std::string ipc_name = "ksana_runner_failure_" + std::to_string(getpid());
+  setenv("KSANA_IPC_NAME", ipc_name.c_str(), 1);
+  auto engine_ipc = std::make_shared<IpcFuncWrapper>(1, true, -1, false, 1);
+  auto executor_ipc = std::make_shared<IpcFuncWrapper>(1, false, 0, false, 1);
+  if (had_old_name) {
+    setenv("KSANA_IPC_NAME", saved_name.c_str(), 1);
+  } else {
+    unsetenv("KSANA_IPC_NAME");
+  }
+  auto results = std::make_shared<BlockingQueue<std::shared_ptr<SamplingOutput>>>();
+  ASSERT_TRUE(engine_ipc->SetSamplingOutputRecvQueue(results).OK());
+
+  ModelRunner runner(context_);
+  auto runtime = AttachSampler(runner, nullptr);
+  runner.SetIpcFuncWrapper(executor_ipc);
+  auto pool = std::make_shared<HiddenUnitBufferPool>(nullptr, env_, context_);
+  JoinPoolThreads(pool);
+  runner.SetHiddenUnitBufferPool(pool);
+  HiddenUnitDeviceBuffer hidden;
+
+  // Exercise the real worker boundary, not a direct call to its private
+  // exception conversion helper. No model kernels are needed for this failure.
+  auto instance = std::make_shared<ModelInstance>(runtime_config_, context_, base_config_);
+  auto model = std::make_shared<ForwardContextTestModel>();
+  model->throw_forward = true;
+  instance->model_instance_ = model;
+  runner.SetModelInstance(instance);
+  runtime->model_executor_ = std::make_shared<ModelExecutor>();
+  runtime->model_executor_->SetModelInstance(instance);
+  auto input = std::make_shared<NewModelInput>();
+  input->schedule_output = std::make_shared<ScheduleOutput>();
+  input->schedule_output->schedule_id = 19;
+  auto scheduled_request = std::make_shared<ExecutorInferRequest>();
+  scheduled_request->req_id = 101;
+  scheduled_request->generated_tokens = {77};
+  input->schedule_output->executor_running_reqs = {scheduled_request};
+  auto factory = std::make_shared<StructuredGeneratorFactory>();
+  factory->RegisterCreator(StructuredConstraintType::REGEX, std::make_unique<UnfinishedGeneratorCreator>());
+  auto controller = runtime->GetGenerationController();
+  controller->SetStructuredGeneratorFactory(factory);
+  scheduled_request->structured_generator_config = StructuredGeneratorConfig(StructuredConstraintType::REGEX, "a");
+  input->schedule_output->need_create_generator_req_ids.insert(scheduled_request->req_id);
+  controller->CreateGenerators(input->schedule_output);
+  ASSERT_NE(scheduled_request->structured_generator, nullptr);
+  std::weak_ptr<StructuredGeneratorInterface> created_generator = scheduled_request->structured_generator;
+  ForwardRequest forward{};
+  forward.req_id = 101;
+  forward.forwarding_tokens = std::make_shared<std::vector<int>>(1, 1);
+  input->reqs.push_back(forward);
+  pool->ready_device_buffer_queue_.Put(&hidden);
+  runner.model_input_queue_->Put(input);
+  runner.model_input_queue_->Put(nullptr);
+  ASSERT_TRUE(runner.HandleExecute().OK());
+  auto failed_forward = runner.model_output_queue_->Get(/*timeout_ms=*/2000);
+  ASSERT_NE(failed_forward, nullptr);
+  EXPECT_EQ(failed_forward->execution_status.GetCode(), RET_RUNTIME_FAILED);
+  EXPECT_EQ(failed_forward->execution_status.GetMessage(), "model forward: injected model exception");
+
+  std::vector<std::shared_ptr<SamplingOutput>> reports;
+  std::vector<std::shared_ptr<NewModelOutput>> outputs;
+  Status postprocess_status;
+  std::thread consumer([&]() { postprocess_status = runner.HandlePostprocess(); });
+  for (size_t round = 0; round < 3; ++round) {
+    auto output = round == 0 ? failed_forward : std::make_shared<NewModelOutput>();
+    if (round != 0) output->schedule_output = std::make_shared<ScheduleOutput>();
+    output->schedule_output->schedule_id = 19 + round;
+    auto req = round == 0 ? scheduled_request : std::make_shared<ExecutorInferRequest>();
+    req->req_id = 101 + round;
+    req->generated_tokens = {77};
+    output->schedule_output->executor_running_reqs = {req};
+    if (round != 0) output->execution_status = Status(RET_INFER_FAILED, "injected forward failure");
+    output->prompt_score_pipeline_batch = round != 0;
+    output->hidden_unit = &hidden;
+    outputs.push_back(output);
+    runner.model_output_queue_->Put(output);
+    reports.push_back(results->Get(/*timeout_ms=*/2000));
+    if (!reports.back()) {
+      break;
+    }
+    EXPECT_EQ(pool->ready_device_buffer_queue_.NonBlockingGet(), &hidden);
+    EXPECT_TRUE(pool->ready_device_buffer_queue_.Empty());
+  }
+  auto healthy = std::make_shared<NewModelOutput>();
+  healthy->schedule_output = std::make_shared<ScheduleOutput>();
+  healthy->schedule_output->schedule_id = 22;
+  runner.model_output_queue_->Put(healthy);
+  auto healthy_report = results->Get(/*timeout_ms=*/2000);
+  runner.model_output_queue_->Put(std::shared_ptr<NewModelOutput>{});
+  consumer.join();
+
+  ASSERT_EQ(reports.size(), 3u);
+  for (size_t i = 0; i < reports.size(); ++i) {
+    ASSERT_NE(reports[i], nullptr);
+    EXPECT_EQ(reports[i]->request_errors.at(101 + i).GetCode(), RET_INFER_FAILED);
+    if (i == 0) {
+      EXPECT_EQ(reports[i]->request_errors.at(101).GetMessage(), "model forward: injected model exception");
+    }
+    EXPECT_TRUE(reports[i]->sampling_result.empty());
+    EXPECT_TRUE(reports[i]->build_ahead_tokens.empty());
+    EXPECT_EQ(outputs[i]->prompt_score_output_ready, i != 0);
+    EXPECT_EQ(outputs[i]->hidden_unit, i == 0 ? &hidden : nullptr);
+  }
+  ASSERT_NE(healthy_report, nullptr);
+  EXPECT_TRUE(healthy_report->request_errors.empty());
+  EXPECT_EQ(healthy_report->schedule_id, 22u);
+  EXPECT_TRUE(postprocess_status.OK());
+  EXPECT_EQ(scheduled_request->structured_generator, nullptr);
+  EXPECT_TRUE(created_generator.expired());
+  EXPECT_TRUE(controller->structured_generators_.empty());
 }
 
 TEST_F(ModelRunnerBuildAheadTest, FastPathLifecycleStartsAndStopsAllWorkerResources) {
@@ -373,7 +668,7 @@ TEST_F(ModelRunnerBuildAheadTest, PrepareBuildAheadTokenUsesLocalPreviousSlotAnd
   runner.BroadcastBuildAheadRingSlot(0);
 }
 
-TEST_F(ModelRunnerBuildAheadTest, WritesSampledTokenIntoMatchingRingSlot) {
+TEST_F(ModelRunnerBuildAheadTest, WritesSampledTokenOrRejectsMissingRingOperation) {
   EnableFastPath();
   ModelRunner runner(context_);
   std::shared_ptr<ModelSampler> model_sampler;
@@ -398,6 +693,15 @@ TEST_F(ModelRunnerBuildAheadTest, WritesSampledTokenIntoMatchingRingSlot) {
   model_output->slot_index = 0;
   model_output->cur_pairs_dev = request_offset_pairs_device;
   model_output->B_cur = 1;
+#ifdef ENABLE_DCU
+  EXPECT_THROW(runner.WriteBuildAheadRingAfterSampling(model_output), std::runtime_error);
+  // TP1 has no broadcast operation. A logical TP2 context must fail at the
+  // missing operation without initializing or entering a TP2 collective.
+  EXPECT_NO_THROW(runner.BroadcastBuildAheadRingSlot(0));
+  context_->global = std::make_shared<GlobalContext>(2, 1, 1, env_);
+  context_->global->InitDistributedConfig();
+  EXPECT_THROW(runner.BroadcastBuildAheadRingSlot(0), std::runtime_error);
+#else
   runner.WriteBuildAheadRingAfterSampling(model_output);
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
@@ -406,8 +710,32 @@ TEST_F(ModelRunnerBuildAheadTest, WritesSampledTokenIntoMatchingRingSlot) {
   Memcpy(token_ring_host.data(), sampler->GetRingSlot(0), token_ring_host.size() * sizeof(int64_t),
          MEMCPY_DEVICE_TO_HOST);
   EXPECT_EQ(token_ring_host, (std::vector<int64_t>{1, 123, 77}));
+#endif
   Free(request_offset_pairs_device);
 }
+
+#ifdef ENABLE_DCU
+TEST_F(ModelRunnerBuildAheadTest, MissingInputBackfillFailsWithoutReplacingThePlaceholder) {
+  Tensor input_ids(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {1});
+  Tensor pairs(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {2});
+  Tensor ring(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {3});
+  int placeholder = -1;
+  const int64_t host_pairs[] = {101, 0};
+  const int64_t host_ring[] = {1, 101, 7};
+  Memcpy(input_ids.GetPtr<int32_t>(), &placeholder, sizeof(placeholder), MEMCPY_HOST_TO_DEVICE);
+  Memcpy(pairs.GetPtr<int64_t>(), host_pairs, sizeof(host_pairs), MEMCPY_HOST_TO_DEVICE);
+  Memcpy(ring.GetPtr<int64_t>(), host_ring, sizeof(host_ring), MEMCPY_HOST_TO_DEVICE);
+  EXPECT_EQ(ReplaceLastToken(input_ids.GetPtr<int32_t>(), pairs.GetPtr<int64_t>(), ring.GetPtr<int64_t>(), 1,
+                             context_->device->GetPrimaryComputeStream().Get())
+                .GetCode(),
+            RET_NOT_IMPLEMENTED);
+  Memcpy(&placeholder, input_ids.GetPtr<int32_t>(), sizeof(placeholder), MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(placeholder, -1);
+  EXPECT_TRUE(ReplaceLastToken(nullptr, nullptr, nullptr, 0, nullptr).OK());
+  EXPECT_TRUE(WriteTokenRing(nullptr, nullptr, nullptr, 0, nullptr).OK());
+  EXPECT_TRUE(BroadcastTokenRing(nullptr, 0, nullptr).OK());
+}
+#endif
 
 TEST_F(ModelRunnerBuildAheadTest, FastPostprocessReportsCompactTokenBeforeFullResult) {
   EnableFastPath();
@@ -465,6 +793,7 @@ TEST_F(ModelRunnerBuildAheadTest, FastPostprocessReportsCompactTokenBeforeFullRe
 TEST_F(ModelRunnerBuildAheadTest, SlowPostprocessUsesSamplingPathAndReportsFullResult) {
   ConfigurePipeline(/*world_size=*/2, /*node_rank=*/1);
   ModelRunner runner(context_);
+  ASSERT_FALSE(runner.ShouldPropagateRequestFailure());
   AttachSampler(runner, nullptr);
   auto sampling_output_pool = std::make_shared<SamplingOutputPool>();
   runner.SetSamplingOutputPool(sampling_output_pool);
@@ -486,6 +815,7 @@ TEST_F(ModelRunnerBuildAheadTest, SlowPostprocessUsesSamplingPathAndReportsFullR
   ASSERT_TRUE(SamplingOutputParser::DeserializeSamplingOutput(packet->body, &decoded_sampling_output).OK());
   EXPECT_EQ(decoded_sampling_output.schedule_id, 10u);
   EXPECT_TRUE(decoded_sampling_output.build_ahead_tokens.empty());
+  EXPECT_TRUE(decoded_sampling_output.request_errors.empty());
   EXPECT_TRUE(postprocess_status.OK());
   free(packet);
   sampling_output_pool->Stop();

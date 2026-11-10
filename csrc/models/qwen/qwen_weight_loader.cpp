@@ -272,8 +272,8 @@ Status QwenWeightLoader::ProcessModelWeights(const std::unordered_map<std::strin
       } else if (host_weight_name.find("v_proj.bias") != std::string::npos) {
         dev_offset = host_shape0_split * GetTypeSize(host_weight_tensor.dtype) * 2;
       }
-      MemcpyAsync(query_key_value_bias_tensor.GetPtr<void>() + dev_offset,
-                  host_weight_tensor.GetPtr<void>() + host_offset,
+      MemcpyAsync(static_cast<char*>(query_key_value_bias_tensor.GetPtr<void>()) + dev_offset,
+                  static_cast<char*>(host_weight_tensor.GetPtr<void>()) + host_offset,
                   host_shape0_split * GetTypeSize(host_weight_tensor.dtype), MEMCPY_HOST_TO_DEVICE,
                   context_->device->GetMemoryManageStream());
       continue;
@@ -319,13 +319,13 @@ Status QwenWeightLoader::PostProcessModelWeights(std::unordered_map<std::string,
 
     KLLM_LOG_DEBUG << fmt::format("Dev_rank {}, cast weight {}, from {} to {}", dev_rank, weight_name, dev_tensor.dtype,
                                   target_dtype);
-    common_weight_loader_->CastDeviceTensorType(dev_tensor, target_dtype, dev_rank);
+    STATUS_CHECK_RETURN(common_weight_loader_->CastDeviceTensorType(dev_tensor, target_dtype, dev_rank));
   }
 
   for (int layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= pipeline_config_.upper_layer_idx; layer_idx++) {
     // 1. attn weights
     const std::string q_proj_name = fmt::format("model.layers.{}.self_attn.q_proj.", layer_idx);
-    registry["attn_qkv_proj"].Run<Status>(dev_weights_map, q_proj_name, dev_rank);
+    STATUS_CHECK_RETURN(registry["attn_qkv_proj"].Run<Status>(dev_weights_map, q_proj_name, dev_rank));
     registry["attn_qkv_bias"].Run<Status>(dev_weights_map, q_proj_name, dev_rank);
 
     const std::string o_proj_name = fmt::format("model.layers.{}.self_attn.o_proj.", layer_idx);

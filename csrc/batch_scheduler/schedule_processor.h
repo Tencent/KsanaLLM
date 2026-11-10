@@ -3,6 +3,9 @@
 ==============================================================================*/
 #pragma once
 
+#include <chrono>
+#include <cstdint>
+
 #include "batch_scheduler/schedule_processor_interface.h"
 #include "utils/blocking_queue.h"
 #include "utils/status.h"
@@ -61,10 +64,16 @@ class ScheduleProcessor : public ScheduleProcessorInterface {
   // Caller must hold launch_guard_.
   void PumpPendingLocked();
 
+  bool IsPromptScorePipelineBatch(const ScheduleOutput& schedule_output) const;
+  void MarkPromptScoreBatchLaunched(size_t multi_batch_id, const ScheduleResult& result);
+  void MarkPromptScoreBatchRetired(const GenerationOutputGroup& generation_output);
+
  private:
   std::atomic<bool> terminated_{false};
 
   const bool enable_async_;
+  bool prompt_score_pipeline_available_ = false;
+  std::chrono::microseconds prompt_score_late_freeze_wait_{500};
   const size_t max_pp_batch_num_;
   std::vector<std::thread> sched_threads_;
   BlockingQueue<std::shared_ptr<ScheduleResult>> sched_result_queue_;
@@ -83,6 +92,11 @@ class ScheduleProcessor : public ScheduleProcessorInterface {
 
   // To cache planning results for async mode.
   std::vector<std::shared_ptr<ScheduleResult>> planning_sched_results_;
+
+  // Number of independent one-shot GATHER schedule_ids that have launched but
+  // not yet completed scheduler update. Protected by schedule_guard_.
+  std::vector<size_t> prompt_score_pipeline_depth_;
+  size_t ordinary_request_generation_ = 0;
 };
 
 }  // namespace ksana_llm

@@ -52,8 +52,13 @@ if(WITH_ACL)
 endif()
 
 if(WITH_KUNLUN)
-  # Kunlun XPU: exclude NCCL data channel (uses BKCL instead)
+  # Kunlun XPU uses BKCL rather than the NVIDIA NCCL data channel.
   list(FILTER distributed_SRCS EXCLUDE REGEX ".*nccl_data_channel.cpp")
+endif()
+
+if(WITH_DCU)
+  # DCU uses RCCL and excludes NVIDIA-specific distributed sources.
+  list(FILTER distributed_SRCS EXCLUDE REGEX ".*/nvidia/.*")
 endif()
 
 list(FILTER distributed_SRCS EXCLUDE REGEX ".*test.cpp")

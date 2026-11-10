@@ -1270,13 +1270,12 @@ void ModelPerfBackend::UpdateWithGenerationResult(size_t /*multi_batch_id*/,
         if (req == nullptr || req->IsStopped()) continue;
         if (!perf_req_states_.count(req->req_id)) continue;
 
-        req->finish_status = Status(RET_SUCCESS);
         req->finished = true;
         ScheduleBackendEvent ev;
         ev.type = ScheduleBackendEventType::kStopRequest;
         ev.dp_idx = dp_idx;
         ev.req_ptr = req;
-        ev.status = Status(RET_SUCCESS);
+        ev.status = req->finish_status;
         events.push_back(std::move(ev));
         KLLM_LOG_DEBUG << "ModelPerfBackend: emitting kStopRequest for req_id=" << req->req_id;
       }

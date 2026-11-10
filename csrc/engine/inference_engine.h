@@ -62,7 +62,13 @@ class InferenceEngine {
   bool HasHealthyPrefillPeer() const;
 
  private:
-  // Do warmup run.
+  // Capture configured startup Graph programs before the endpoint becomes ready.
+  // The device adapter owns shape selection and capture-request construction.
+  Status DoGraphStartupCapture();
+
+  // Warm up the deployed request path. Cache-free dense_varlen deployments
+  // use prefill-only /forward + GATHER_TOKEN_ID; other services retain their
+  // embedding or generation warmup behavior.
   Status DoWarmupRun();
 
   // 初始化 ModelPerfBackend（标准 CLI；兼容历史环境变量别名）。

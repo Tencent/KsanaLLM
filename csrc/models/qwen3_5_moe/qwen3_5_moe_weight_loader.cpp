@@ -246,8 +246,8 @@ Status Qwen35MoeWeightLoader::ProcessModelWeights(
             }
             Tensor& w13 = device_model_weights.at(dest_key);
             const size_t expert_pitch = rows_per * cols * elem;
-            MemcpyAsync(w13.GetPtr<void>() + local_expert_idx * expert_pitch * 2 + (is_up ? expert_pitch : 0),
-                        host.GetPtr<void>() + moe_tp_rank * expert_pitch, expert_pitch, MEMCPY_HOST_TO_DEVICE,
+            MemcpyAsync(w13.GetPtr<uint8_t>() + local_expert_idx * expert_pitch * 2 + (is_up ? expert_pitch : 0),
+                        host.GetPtr<uint8_t>() + moe_tp_rank * expert_pitch, expert_pitch, MEMCPY_HOST_TO_DEVICE,
                         context_->device->GetMemoryManageStream());
           } else {
             // down [rows, cols]：列按 moe_tp 切。
@@ -260,8 +260,8 @@ Status Qwen35MoeWeightLoader::ProcessModelWeights(
                                                       &(context_->device->GetMemoryManageStream()));
             }
             Tensor& down = device_model_weights.at(dest_key);
-            Memcpy2DAsync(down.GetPtr<void>() + local_expert_idx * rows * cols_per * elem, cols_per * elem,
-                          host.GetPtr<void>() + moe_tp_rank * cols_per * elem, cols * elem, cols_per * elem, rows,
+            Memcpy2DAsync(down.GetPtr<uint8_t>() + local_expert_idx * rows * cols_per * elem, cols_per * elem,
+                          host.GetPtr<uint8_t>() + moe_tp_rank * cols_per * elem, cols * elem, cols_per * elem, rows,
                           MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
           }
           continue;

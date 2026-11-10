@@ -5,6 +5,7 @@
 #include "configure/schedule_config_parser.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
@@ -738,9 +739,88 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
   // Executor 端 build-ahead + device 侧 token 替换总开关（默认关闭）。
   batch_scheduler_config_.enable_executor_build_ahead = yaml_reader.GetScalar<bool>(
       yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_executor_build_ahead", false);
+  batch_scheduler_config_.enable_prompt_score_pipeline = yaml_reader.GetScalar<bool>(
+      yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_prompt_score_pipeline", false);
+  if (batch_scheduler_config_.enable_prompt_score_pipeline) {
+    KLLM_CHECK_WITH_INFO(batch_scheduler_config_.enable_async,
+                         "enable_prompt_score_pipeline requires enable_async=true.");
+    KLLM_CHECK_WITH_INFO(!batch_scheduler_config_.enable_executor_build_ahead,
+                         "Prompt-score pipeline does not support executor build-ahead.");
+  }
 
   KLLM_LOG_INFO << "enable_xgrammar: " << batch_scheduler_config_.enable_xgrammar
                 << ", enable_executor_build_ahead: " << batch_scheduler_config_.enable_executor_build_ahead;
+
+  batch_scheduler_config_.prompt_score_late_freeze_wait_us = 500;
+  if (batch_scheduler_node.IsMap() && batch_scheduler_node["prompt_score_late_freeze_wait_us"]) {
+    const YAML::Node wait_node = batch_scheduler_node["prompt_score_late_freeze_wait_us"];
+    KLLM_CHECK_WITH_INFO(wait_node.IsScalar(), "prompt_score_late_freeze_wait_us must be a non-negative integer.");
+    const int64_t wait_us = wait_node.as<int64_t>();
+    const auto max_wait_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::duration::max()).count();
+    KLLM_CHECK_WITH_INFO(wait_us >= 0 && wait_us <= max_wait_us,
+                         "prompt_score_late_freeze_wait_us must be non-negative and fit the steady-clock duration.");
+    batch_scheduler_config_.prompt_score_late_freeze_wait_us = wait_us;
+  }
+
+#ifdef ENABLE_DCU
+  auto &graph = runtime_config_.graph_execution;
+  graph = GraphExecutionConfig{};
+  const auto graph_node = yaml_reader.GetRootNode()["setting"]["graph_execution"];
+  for (const char *removed : {"enable_prefill", "prefill_attention_mode", "max_decode_batch_size",
+                              "full_prefill_max_attention_shape_ratio"}) {
+    if (graph_node && graph_node.IsMap() && graph_node[removed]) {
+      KLLM_THROW(
+          fmt::format("setting.graph_execution.{} is no longer supported; use startup piecewise prefill, "
+                      "and set attention layout with setting.attn_backend.prefill_attention_mode.",
+                      removed));
+    }
+  }
+  const auto decode_mode =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.graph_execution.decode_mode", "disabled");
+  if (decode_mode != "disabled" && decode_mode != "off") {
+    KLLM_THROW("setting.graph_execution.decode_mode supports only disabled; DCU decode Graph was removed.");
+  }
+  const auto capture_policy = yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(),
+                                                                 "setting.graph_execution.capture_policy", "startup");
+  if (capture_policy != "startup") {
+    KLLM_THROW("setting.graph_execution.capture_policy supports only startup; lazy capture was removed.");
+  }
+  const auto prefill_mode =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.graph_execution.prefill_mode", "disabled");
+  if (prefill_mode == "piecewise") {
+    graph.prefill_mode = GraphExecutionMode::PIECEWISE;
+  } else if (prefill_mode != "disabled" && prefill_mode != "off") {
+    KLLM_THROW("setting.graph_execution.prefill_mode supports only disabled or piecewise; FULL modes were removed.");
+  }
+  const auto capture_mode =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.graph_execution.capture_mode", "global");
+  if (capture_mode == "global")
+    graph.capture_mode = GraphCaptureMode::GLOBAL;
+  else if (capture_mode == "thread_local" || capture_mode == "stream")
+    graph.capture_mode = GraphCaptureMode::THREAD_LOCAL;
+  else if (capture_mode == "relaxed")
+    graph.capture_mode = GraphCaptureMode::RELAXED;
+  else
+    KLLM_THROW("Invalid setting.graph_execution.capture_mode; expected global, thread_local/stream, or relaxed.");
+  for (const auto &item :
+       yaml_reader.GetSequence(yaml_reader.GetRootNode(), "setting.graph_execution.startup_prefill_token_sizes")) {
+    const int64_t size = item.as<int64_t>();
+    if (size <= 0) KLLM_THROW("setting.graph_execution.startup_prefill_token_sizes must contain positive values.");
+    graph.startup_prefill_token_sizes.push_back(static_cast<size_t>(size));
+  }
+  auto &sizes = graph.startup_prefill_token_sizes;
+  std::sort(sizes.begin(), sizes.end());
+  sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
+  graph.max_prefill_tokens =
+      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.graph_execution.max_prefill_tokens", 2048);
+  graph.warmup_steps =
+      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.graph_execution.warmup_steps", 1);
+  graph.max_cached_programs =
+      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.graph_execution.max_cached_programs", 256);
+  if (graph.max_cached_programs == 0)
+    KLLM_THROW("setting.graph_execution.max_cached_programs must be greater than zero.");
+#endif
 
   // Parse ADP Balance Strategy configuration
   batch_scheduler_config_.attention_dp_lb_config.enable_balance = yaml_reader.GetScalar<bool>(
@@ -966,6 +1046,18 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
       yaml_reader.GetRootNode(), "setting.attn_backend.enable_blocked_multi_token_forwarding_kv", false);
   runtime_config_.attn_backend_config.use_flashinfer_for_decode =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.attn_backend.use_flashinfer_for_decode", false);
+#ifdef ENABLE_DCU
+  const std::string prefill_mode = yaml_reader.GetScalar<std::string>(
+      yaml_reader.GetRootNode(), "setting.attn_backend.prefill_attention_mode", "prefix_varlen");
+  if (prefill_mode == "prefix_varlen") {
+    runtime_config_.attn_backend_config.prefill_attention_mode = PrefillAttentionMode::PREFIX_VARLEN;
+  } else if (prefill_mode == "dense_varlen") {
+    runtime_config_.attn_backend_config.prefill_attention_mode = PrefillAttentionMode::DENSE_VARLEN;
+  } else {
+    KLLM_THROW(
+        fmt::format("Invalid prefill_attention_mode '{}'; expected prefix_varlen or dense_varlen.", prefill_mode));
+  }
+#endif
   if (model_config.mla != nullptr) {
     runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
     KLLM_LOG_INFO
@@ -1156,6 +1248,7 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
     KLLM_LOG_INFO << "Global cache connector config parsed: " << global_cache_connector_config_.ToString();
   }
 
+#ifndef ENABLE_DCU
   if (runtime_config_.enable_cuda_graph &&
       DisableCudaGraphForPrefixOrSplitFuse(cache_manager_config_.enable_prefix_caching,
                                            batch_scheduler_config_.split_fuse_token_num)) {
@@ -1169,6 +1262,8 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
     runtime_config_.enable_cuda_graph = false;
     runtime_config_.cuda_graph_bs.clear();
   }
+
+#endif
 
 #ifdef ENABLE_KUNLUN
   // Disable before env setup as well: verify row plans are rebuilt by the layer, not graph replay.
@@ -1894,6 +1989,7 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
                                      batch_scheduler_config_.split_fuse_token_num, block_token_num, block_token_num));
   }
 
+#ifndef ENABLE_DCU
   // Re-check after model-specific prefix and speculative settings are finalized.
   if (runtime_config_.enable_cuda_graph &&
       DisableCudaGraphForPrefixOrSplitFuse(runtime_config_.enable_prefix_caching,
@@ -1908,6 +2004,8 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
     runtime_config_.enable_cuda_graph = false;
     runtime_config_.cuda_graph_bs.clear();
   }
+
+#endif
 
   // Propagate SWA sliding_window_size from DeepSeek v4 model config.
   if (model_config.dsv4_attn != nullptr) {

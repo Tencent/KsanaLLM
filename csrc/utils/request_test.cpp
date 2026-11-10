@@ -27,6 +27,16 @@ class RequestTest : public testing::Test {
   void SetUp() override {}
 
   void TearDown() override {}
+
+  void FinishIterator(const std::shared_ptr<Request>& request, StreamingIterator& iterator) {
+    // AddOutput alone does not retire the iterator; GetNext owns completion.
+    request->finisheds.assign(request->finisheds.size(), true);
+    request->step_waiter = std::make_shared<Waiter>(0);
+    KsanaPythonOutput output;
+    ASSERT_TRUE(iterator.GetNext(output).OK());
+    KsanaPythonOutput ended;
+    EXPECT_EQ(iterator.GetNext(ended).GetCode(), RET_STOP_ITERATION);
+  }
 };
 
 // Test for `VerifyArgs()` of `SamplingConfig`.
@@ -169,6 +179,7 @@ TEST_F(RequestTest, StreamingIteratorPrefixCacheHitTokens) {
   EXPECT_TRUE(has_output);
   EXPECT_EQ(output.prefix_cache_hit_tokens, 50);
   EXPECT_EQ(output.input_tokens.size(), 5);
+  FinishIterator(request, iterator);
 }
 
 // ==================== IdGenerator encoding tests ====================
@@ -251,6 +262,18 @@ TEST_F(RequestTest, ReqIdLargeInt64FromHeader) {
 
   EXPECT_EQ(request->req_id, header_value);
   EXPECT_GT(request->req_id, static_cast<int64_t>(std::numeric_limits<int32_t>::max()));
+}
+
+TEST_F(RequestTest, NegativeExternalIdsDoNotBecomeInternalWarmupMetadata) {
+  auto input = std::make_shared<KsanaPythonInput>();
+  input->input_tokens = {1, 2};
+  auto context = std::make_shared<std::unordered_map<std::string, std::string>>();
+  for (int64_t id : {int64_t{-2}, std::numeric_limits<int64_t>::min()}) {
+    (*context)["request-id"] = std::to_string(id);
+    Request request(input, context);
+    EXPECT_EQ(request.req_id, id);
+    EXPECT_EQ(request.internal_warmup, InternalWarmupType::NONE);
+  }
 }
 
 // Test that kv_comm_group_key is parsed from "kv-comm-group-key" header.
@@ -712,6 +735,7 @@ TEST_F(RequestTest, StreamingIteratorAddOutputCopiesTimestamps) {
   KsanaPythonOutput snapshot2;
   iterator.SnapshotTimestamps(snapshot2);
   EXPECT_EQ(snapshot2.finish_time_us, 333u);
+  FinishIterator(request, iterator);
 }
 
 namespace {
@@ -753,6 +777,7 @@ TEST_F(RequestTest, StreamingIteratorIntermediateChunkDoesNotWaitPutDone) {
   EXPECT_LT(elapsed_ms, 200);
   EXPECT_EQ(output.global_cache_put_after_finish_ms, -1.0);
   EXPECT_TRUE(fixture.request->global_cache_put_pending.load(std::memory_order_acquire));
+  FinishIterator(fixture.request, iterator);
 }
 
 // 默认配置下，最后一个 chunk / 显式 SnapshotTimestamps 也不等待 put 完成：
@@ -773,6 +798,7 @@ TEST_F(RequestTest, StreamingIteratorFinalSnapshotDoesNotWaitPutDone) {
   EXPECT_LT(elapsed_ms, 200);
   EXPECT_TRUE(fixture.request->global_cache_put_pending.load(std::memory_order_acquire));
   EXPECT_EQ(output.global_cache_put_after_finish_ms, -1.0);
+  FinishIterator(fixture.request, iterator);
 }
 
 TEST_F(RequestTest, FinishReasonsKeepChoiceAlignmentAndSnapshotOwnership) {

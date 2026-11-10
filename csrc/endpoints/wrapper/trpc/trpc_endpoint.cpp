@@ -118,10 +118,13 @@ Status TrpcEndpoint::Start() {
 }
 
 Status TrpcEndpoint::Stop() {
+  if (!trpc_server_thread_.joinable()) return Status();
   TRPC_LOG_INFO("Shutdown Trpc endpoint...");
-
-  DestroyRuntime();
+  // WaitForShutdown observes TrpcApp's termination flag. Keep runtime resources
+  // alive until that loop exits and the application Destroy callback completes.
+  Terminate();
   trpc_server_thread_.join();
+  DestroyRuntime();
   return Status();
 }
 

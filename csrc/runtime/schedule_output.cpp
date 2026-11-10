@@ -284,6 +284,7 @@ static Status SerializeInferRequests(
     const InferRequestSerializationSnapshot* snap = FindReqSnapshot(req_snapshots, req->req_id);
     // req_id
     SerializePod<int64_t>(req->req_id, ptr, offset);
+    SerializePod<uint8_t>(static_cast<uint8_t>(req->internal_warmup), ptr, offset);
 
     // logits_custom_length
     SerializePod<size_t>(req->logits_custom_length, ptr, offset);
@@ -507,6 +508,7 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
 
     // req_id
     req->req_id = DeserializePod<int64_t>(ptr, offset);
+    req->internal_warmup = static_cast<InternalWarmupType>(DeserializePod<uint8_t>(ptr, offset));
 
     // logits_custom_length
     req->logits_custom_length = DeserializePod<size_t>(ptr, offset);
@@ -1005,6 +1007,8 @@ Status ScheduleOutputParser::DeserializeScheduleOutput(const void* ptr, Schedule
   PROFILE_EVENT_SCOPE(deserialize_schedule_output_total, "Executor.DeserializeScheduleOutput.Total");
   size_t offset = 0;
 
+  schedule_output->ResetDataForWorkers();
+
   const uint32_t magic = DeserializePod<uint32_t>(ptr, offset);
   const uint32_t version = DeserializePod<uint32_t>(ptr, offset);
   KLLM_CHECK_WITH_INFO(magic == kScheduleOutputIpcMagic,
@@ -1017,6 +1021,7 @@ Status ScheduleOutputParser::DeserializeScheduleOutput(const void* ptr, Schedule
 
   DeserializeVector<std::pair<int64_t, int>>(schedule_output->build_ahead_tokens, ptr, offset);
   if (!schedule_output->build_ahead_tokens.empty()) {
+    schedule_output->ClearRunningReqs();
     return Status();
   }
   DeserializeVector<std::pair<int64_t, size_t>>(schedule_output->build_ahead_dependencies, ptr, offset);

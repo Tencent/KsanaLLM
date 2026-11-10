@@ -294,7 +294,7 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
                         rank_);
     std::swap(reduce_buffer_tensors, hidden_buffer_tensors_0);
     Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
-    MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>(), reduce_buffer_tensors[0].GetPtr<void>() + dp_bytes_offset,
+    MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>(), reduce_buffer_tensors[0].GetPtr<uint8_t>() + dp_bytes_offset,
                 dp_bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
     hidden_buffer_tensors_0[0].shape = {dp_token_size, reduce_buffer_tensors[0].shape[1]};
     reduce_buffer_tensors[0].shape = hidden_buffer_tensors_0[0].shape;
@@ -312,8 +312,8 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
                           rank_);
       std::swap(reduce_buffer_tensors, hidden_buffer_tensors_0);
       Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
-      MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>() + dp_bytes_offset, reduce_buffer_tensors[0].GetPtr<void>(),
-                  dp_bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
+      MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<uint8_t>() + dp_bytes_offset,
+                  reduce_buffer_tensors[0].GetPtr<void>(), dp_bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
       hidden_buffer_tensors_0[0].shape = {residual_buffer[0].shape[0], reduce_buffer_tensors[0].shape[1]};
       reduce_buffer_tensors[0].shape = hidden_buffer_tensors_0[0].shape;
     }
@@ -961,7 +961,7 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
     }
 
     if (dp_token_offset + dp_token_size < org_token_size) {
-      MemsetAsync(residual_buffer[0].GetPtr<void>() + (dp_token_offset + dp_token_size) * token_hidden_stat_bytes, 0,
+      MemsetAsync(residual_buffer[0].GetPtr<uint8_t>() + (dp_token_offset + dp_token_size) * token_hidden_stat_bytes, 0,
                   (org_token_size - dp_token_offset - dp_token_size) * token_hidden_stat_bytes,
                   forwarding_context.GetContext()->device->GetPrimaryComputeStream());
     }

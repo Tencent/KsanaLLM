@@ -31,6 +31,8 @@
 #include "utils/stop_checker.h"
 #include "utils/tokenizer.h"
 
+#include "runtime/prompt_score.h"
+
 namespace ksana_llm {
 
 extern size_t GetDecodeTokenNumThreshold();
@@ -64,6 +66,16 @@ ContinuousBatchingStrategy::ContinuousBatchingStrategy(const BatchSchedulerConfi
     KLLM_LOG_INFO << "decode dp_max_batch_size_:" << dp_max_batch_size_
                   << ", dp_max_decode_batch_size_:" << dp_max_decode_batch_size_;
   }
+
+  token_id_compact_enabled_ = CanUseCompactTokenId(batch_scheduler_config_, runtime_config_);
+  prompt_score_pipeline_available_ = batch_scheduler_config_.enable_prompt_score_pipeline &&
+                                     batch_scheduler_config_.enable_async && token_id_compact_enabled_;
+
+  if (prompt_score_pipeline_available_) {
+    KLLM_LOG_INFO << "Prompt-score scheduler pipeline available: depth=2, split_fuse_token_num="
+                  << batch_scheduler_config_.split_fuse_token_num
+                  << "; requests with unfinished prefill retain serial scheduling.";
+  }
 }
 
 size_t ContinuousBatchingStrategy::GetMaxRequiredTokenNum(const size_t token_num) const {
@@ -92,6 +104,20 @@ SpecSchedulingInfo ContinuousBatchingStrategy::GetAggregatedSchedulingInfo() con
     info.workload_multiplier = runtime_config_.mtp_step_num;
   }
   return info;
+}
+
+bool ContinuousBatchingStrategy::IsCompactPromptScoreRequest(const std::shared_ptr<InferRequest> &req) const {
+  return req && req->logits_custom_length > 0 &&
+         CanUseCompactPromptScore(req->request_target, &req->sampling_config, token_id_compact_enabled_,
+                                  &req->input_refit_embedding);
+}
+
+size_t ContinuousBatchingStrategy::GetInflightLogitsMemoryCost(const std::shared_ptr<InferRequest> &req) const {
+  return IsCompactPromptScoreRequest(req) ? 1 : req->sampling_token_num;
+}
+
+size_t ContinuousBatchingStrategy::GetPlanningLogitsMemoryCost(const std::shared_ptr<InferRequest> &req) const {
+  return IsCompactPromptScoreRequest(req) ? 1 : req->GetPlanningSamplingTokenNum();
 }
 
 bool ContinuousBatchingStrategy::CheckRequestTimeout(const std::shared_ptr<InferRequest> req) {
@@ -155,6 +181,37 @@ bool ContinuousBatchingStrategy::CheckRequestFinish(const std::shared_ptr<InferR
   // TODO(robertyuan): User defined checking. Move this to PostGenHook
   // When stop strings are checked and matched, stop early
   return stop_checker_->CheckIncrementalStopStrings(req);
+}
+
+bool ContinuousBatchingStrategy::IsPromptScoreRequest(const std::shared_ptr<InferRequest> &req) const {
+  return prompt_score_pipeline_available_ && req->req_id >= 0 && req->internal_warmup == InternalWarmupType::NONE &&
+         IsCompactPromptScoreRequest(req);
+}
+
+bool ContinuousBatchingStrategy::ShouldPipelinePromptScores() const {
+  if (!prompt_score_pipeline_available_) {
+    return false;
+  }
+  bool found_eligible_inflight = false;
+  for (const auto &req : batch_state_->decoding_queue) {
+    if (req->HasInflightTask()) {
+      if (!IsPromptScoreRequest(req) || req->GetRemainingWorkload().prefill_token_num != 0) {
+        return false;
+      }
+      found_eligible_inflight = true;
+    } else if (!IsPromptScoreRequest(req)) {
+      return false;
+    }
+  }
+  return found_eligible_inflight;
+}
+
+bool ContinuousBatchingStrategy::ShouldDrainPromptScorePipelineForFairness() const {
+  if (!prompt_score_pipeline_active_this_schedule_) {
+    return false;
+  }
+  return std::any_of(batch_state_->waiting_queue.begin(), batch_state_->waiting_queue.end(),
+                     [this](const auto &req) { return !IsPromptScoreRequest(req); });
 }
 // TODO(robertyuan): Move to PostScheduleHook
 void ContinuousBatchingStrategy::DetermineDraftNum(std::shared_ptr<InferRequest> req) {
@@ -416,8 +473,16 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
   // the req_token_num is the snapshot when the request is added to running queue.
   // it may be smaller than the actual token number when the request is running.
   size_t local_step_token_num = 0;
+  int request_target_mode = -1;
   for (auto it = checking_reqs.begin(); it != checking_reqs.end();) {
     const auto &req = *it;
+    const bool compact_prompt_score = IsCompactPromptScoreRequest(req);
+    const int current_mode = compact_prompt_score ? static_cast<int>(TokenReduceMode::GATHER_TOKEN_ID) : 0;
+    if (request_target_mode != -1 && request_target_mode != current_mode) {
+      ++it;
+      continue;
+    }
+    const size_t req_logits_cost = GetInflightLogitsMemoryCost(req);
     // TODO(robertyuan): replace with step_token_num. They should be same in all case, check later
     const size_t not_kv_cached_token_num = req->GetPlanningQueryLen();
     size_t req_token_num = runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv
@@ -426,6 +491,11 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
     if (batch_scheduler_config_.ptp_step_num > 0) {
       // When using Parallel-Token-Predict, we used not_kv_cached_token_num to raise max_batch_size
       req_token_num = not_kv_cached_token_num;
+    }
+    // Compact output has one FP32 value per selected position. Even if KV
+    // reuse reduces compute tokens, reserve enough step capacity for every row.
+    if (compact_prompt_score) {
+      req_token_num = std::max(req_token_num, req->logits_custom_length);
     }
     KLLM_LOG_DEBUG << fmt::format("Request {} req_token_num: {}, not_kv_cached_token_num: {}", req->req_id,
                                   req_token_num, not_kv_cached_token_num);
@@ -438,7 +508,7 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
     total_sampling_token_num = scheduler_shared_counter_->step_logits_num.Get();
 
     if (step_token_num + req_token_num > dp_max_step_token_num_ ||
-        total_sampling_token_num + req->sampling_token_num > dp_max_logits_num_ || req_num >= dp_max_batch_size_ ||
+        total_sampling_token_num + req_logits_cost > dp_max_logits_num_ || req_num >= dp_max_batch_size_ ||
         passed_reqs.size() >= per_dp_max_batch_size_) {
       scheduler_ticktok_->Unlock();
       ++it;
@@ -448,9 +518,10 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
 
     scheduler_shared_counter_->step_batch_size.Increase(1);
     scheduler_shared_counter_->step_token_num.Increase(req_token_num);
-    scheduler_shared_counter_->step_logits_num.Increase(req->sampling_token_num);
+    scheduler_shared_counter_->step_logits_num.Increase(req_logits_cost);
     local_step_token_num += req_token_num;
     passed_reqs.push_back(req);
+    request_target_mode = current_mode;
     scheduler_ticktok_->Unlock();
 
     ++it;
@@ -487,6 +558,13 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(const std::vector<std::sh
     }
 
     req->req_ctx->emplace("status_code", std::to_string(static_cast<int>(req->finish_status.GetCode())));
+
+    if (!req->finish_status.OK()) {
+      StopRequest(req, req->finish_status, RequestState::kRunning);
+      RemoveRequestFromBatchState(req);
+      has_block_freed = true;
+      continue;
+    }
 
     // Always update cache manager, even if request is finished.
     bool block_merged = false;
@@ -538,7 +616,7 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(const std::vector<std::sh
         REPORT_METRIC("forward_req_error_num", req->finish_status.GetCode());
       }
 
-      StopRequest(req, Status(RET_SUCCESS), RequestState::kRunning);
+      StopRequest(req, req->finish_status, RequestState::kRunning);
 
       // Put mock request back to mock_queue.
       if (req->is_mock_req) {
@@ -597,14 +675,20 @@ void ContinuousBatchingStrategy::ProcessDecodingQueue() {
   KLLM_LOG_SCHEDULER << "ProcessDecodingQueue invoked: " << *batch_state_
                      << ", total_free_block_num:" << cache_manager_->GetUsableBlockNumber();
 
-  // Estimate inflight task result and update planning workloads
-  for (auto &req : batch_state_->decoding_queue) {
+  std::vector<std::shared_ptr<InferRequest>> passed_reqs;
+  std::vector<std::shared_ptr<InferRequest>> decoding_candidates;
+  decoding_candidates.reserve(batch_state_->decoding_queue.size());
+  for (const auto &req : batch_state_->decoding_queue) {
+    if (prompt_score_pipeline_active_this_schedule_ && req->HasInflightTask() && IsPromptScoreRequest(req) &&
+        req->GetRemainingWorkload().prefill_token_num == 0) {
+      continue;
+    }
+    decoding_candidates.push_back(req);
+  }
+  for (auto &req : decoding_candidates) {
     EstimateRequestPlanningWorkload(req, GetAggregatedSchedulingInfo().workload_multiplier);
   }
-
-  // Check decoding queue to determine whether it exceeds the max_step_token_num.
-  std::vector<std::shared_ptr<InferRequest>> passed_reqs;
-  CheckRunningQueueStepTokens(batch_state_->decoding_queue, passed_reqs);
+  CheckRunningQueueStepTokens(decoding_candidates, passed_reqs);
 
   if (passed_reqs.size() == 0) {
     return;
@@ -713,8 +797,14 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
   // Per-DP local batch count, tracks this DP's own request count (not shared across DPs).
   size_t per_dp_batch_size = step_batch_size;
   size_t step_logits_num = 0;
+  int request_target_mode = -1;
   for (const auto &req : batch_state_->schedule_output->running_reqs) {
-    step_logits_num += req->GetPlanningSamplingTokenNum();
+    const bool compact_prompt_score = IsCompactPromptScoreRequest(req);
+    const int current_mode = compact_prompt_score ? static_cast<int>(TokenReduceMode::GATHER_TOKEN_ID) : 0;
+    KLLM_CHECK_WITH_INFO(request_target_mode == -1 || request_target_mode == current_mode,
+                         "Prompt scoring cannot share a forward batch with ordinary generation.");
+    request_target_mode = current_mode;
+    step_logits_num += GetPlanningLogitsMemoryCost(req);
   }
 
   scheduler_ticktok_->Barrier();
@@ -742,6 +832,12 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
   if (batch_state_->step_sched_finish) {
     KLLM_LOG_SCHEDULER << "Skip processing waiting_queue." << *batch_state_;
+    scheduler_ticktok_->Skip();
+    return;
+  }
+
+  if (prompt_score_pipeline_draining_this_schedule_) {
+    KLLM_LOG_SCHEDULER << "Drain prompt-score pipeline before admitting ordinary waiting requests.";
     scheduler_ticktok_->Skip();
     return;
   }
@@ -775,6 +871,11 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
       KLLM_LOG_SCHEDULER << "req aborted in waiting:" << req;
       StopRequest(req, Status(RET_REQUEST_TERMINATED, "req aborted in waiting."), RequestState::kWaiting);
       it = batch_state_->waiting_queue.erase(it);
+      continue;
+    }
+
+    if (prompt_score_pipeline_active_this_schedule_ && !IsPromptScoreRequest(req)) {
+      ++it;
       continue;
     }
 
@@ -851,15 +952,16 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     // adjust planning workload
     size_t req_step_token_num = seq_token_num - shared_token_num;
 
-    const size_t snapshot_block = runtime_config_.attn_backend_config.block_token_num;
-    const size_t snapshot_boundary = (seq_token_num / snapshot_block) * snapshot_block;
-    if (runtime_config_.linear_attn_snapshot_enabled && snapshot_boundary > shared_token_num &&
-        snapshot_boundary < seq_token_num) {
-      is_last_prefill_step = false;
-      planning_workload.prefill_token_num -= seq_token_num - snapshot_boundary;
-      req->SetPlanningWorkload(planning_workload);
-      req_step_token_num = snapshot_boundary - shared_token_num;
-      seq_token_num = snapshot_boundary;
+    if (runtime_config_.linear_attn_snapshot_enabled) {
+      const size_t snapshot_block = runtime_config_.attn_backend_config.block_token_num;
+      const size_t snapshot_boundary = (seq_token_num / snapshot_block) * snapshot_block;
+      if (snapshot_boundary > shared_token_num && snapshot_boundary < seq_token_num) {
+        is_last_prefill_step = false;
+        planning_workload.prefill_token_num -= seq_token_num - snapshot_boundary;
+        req->SetPlanningWorkload(planning_workload);
+        req_step_token_num = snapshot_boundary - shared_token_num;
+        seq_token_num = snapshot_boundary;
+      }
     }
 
     if ((batch_scheduler_config_.split_fuse_token_num > 0) &&
@@ -918,7 +1020,14 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     // 永远等不到下一块、永不释放资源（死锁）；若仍累加，同一请求会被计两次而虚占名额。
     // token / logits / block 上限照旧遵守：它确实要进本步 forward，那几个上限约束的是 buffer 尺寸。
     const bool holds_batch_slot = !req->kv_cache_blocks.empty();
-    if (step_logits_num + req->sampling_token_num <= dp_max_logits_num_ &&
+    const bool compact_prompt_score = IsCompactPromptScoreRequest(req);
+    const int current_target_mode = compact_prompt_score ? static_cast<int>(TokenReduceMode::GATHER_TOKEN_ID) : 0;
+    if (compact_prompt_score) {
+      req_token_num = std::max(req_token_num, req->logits_custom_length);
+    }
+    const bool target_mode_compatible = request_target_mode == -1 || request_target_mode == current_target_mode;
+    const size_t req_logits_cost = GetPlanningLogitsMemoryCost(req);
+    if (target_mode_compatible && step_logits_num + req_logits_cost <= dp_max_logits_num_ &&
         (holds_batch_slot || (step_batch_size < dp_max_batch_size_ && per_dp_batch_size < per_dp_max_batch_size_)) &&
         step_token_num + req_token_num <= dp_max_step_token_num_ &&
         req_step_block_num + launch_block_threshold <= total_free_block_num) {
@@ -928,7 +1037,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
         per_dp_batch_size++;
       }
       scheduler_shared_counter_->step_token_num.Increase(req_token_num);
-      scheduler_shared_counter_->step_logits_num.Increase(req->sampling_token_num);
+      scheduler_shared_counter_->step_logits_num.Increase(req_logits_cost);
       scheduler_ticktok_->Unlock();
 
       Status status = cache_manager_->AllocateRequestBlocks(
@@ -936,6 +1045,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
           req->swa_kv_cache_block_idx_offsets, req->mamba_kv_cache_block_id);
       if (status.OK()) {
         req->ApplySwaEncoderReplayAfterAllocate(cache_manager_, shared_block_num, is_first_prefill_step);
+        request_target_mode = current_target_mode;
         step_not_kv_cached_token_num += seq_token_num - shared_token_num;
 
         // Prefix/flexible 命中硬上限 seq-1，shared_token_num 恒小于 seq_token_num，不再走 FullHit 回退。
@@ -1002,7 +1112,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
           scheduler_shared_counter_->step_batch_size.Decrease(1);
         }
         scheduler_shared_counter_->step_token_num.Decrease(req_token_num);
-        scheduler_shared_counter_->step_logits_num.Decrease(req->sampling_token_num);
+        scheduler_shared_counter_->step_logits_num.Decrease(req_logits_cost);
 
         KLLM_LOG_ERROR << "Allocate blocks error, waiting req can not be launched, " << req->ScheduleStateToStr()
                        << ", msg=" << status.GetMessage();
@@ -1077,6 +1187,8 @@ void ContinuousBatchingStrategy::Schedule(std::vector<std::shared_ptr<InferReque
   }
 
   ProcessTransferQueue();
+  prompt_score_pipeline_active_this_schedule_ = ShouldPipelinePromptScores();
+  prompt_score_pipeline_draining_this_schedule_ = ShouldDrainPromptScorePipelineForFairness();
   auto transfer_queue_end_us = ProfileTimer::GetCurrentTimeInUs();
   REPORT_METRIC("batch_scheduler_transfer_queue_time_us", transfer_queue_end_us - start_us);
   split_fuse_holding_req_num_ = GetSplitFuseHoldingReqNum();

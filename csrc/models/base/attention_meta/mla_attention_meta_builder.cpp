@@ -62,7 +62,7 @@ void PrepareFlashMla(MLAAttentionMeta& mla_meta, DSAAttentionMeta& dsa_meta, MLA
 void PrepareChunkKV(MLASharedAttentionMeta& mla_shared, const FlashAttentionMeta& flash_meta,
                     const AttentionBuilderConfig& config) {
 // TODO(zhongzhicao): kunlun平台采用两步attention，可以按照prefix的长度调度
-#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN) || defined(ENABLE_DCU)
   const int max_chunked_kv_tokens = mla_shared.max_chunked_kv_tokens;
 
   size_t num_chunks = 0;

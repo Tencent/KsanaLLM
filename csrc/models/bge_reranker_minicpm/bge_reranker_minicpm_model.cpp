@@ -186,7 +186,7 @@ bool BgeRerankerMinicpmModel::BgeRerankerUpdateResponse(std::vector<ForwardReque
       ret_tensor.shape = {output_token_num, output.shape[1]};
       ret_tensor.dtype = GetTypeString(output.dtype);
       ret_tensor.data.resize(output_token_num * chunk_size);
-      MemcpyAsync(ret_tensor.data.data(), output.GetPtr<void>() + req_offset * chunk_size,
+      MemcpyAsync(ret_tensor.data.data(), output.GetPtr<uint8_t>() + req_offset * chunk_size,
                   output_token_num * chunk_size, MEMCPY_DEVICE_TO_HOST, context_->device->GetPrimaryComputeStream());
       req_offset += output_token_num;
       continue;

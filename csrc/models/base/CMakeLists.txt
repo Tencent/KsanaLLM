@@ -27,7 +27,6 @@ target_link_libraries(model_base PUBLIC ${kernels_nvidia_LIBS} ${kernels_ascend_
 # for test
 if(WITH_STANDALONE_TEST)
   set(MODEL_TEST_MAIN ${PROJECT_SOURCE_DIR}/tests/test.cpp)
-
   if(WITH_CUDA)
     set(MODELS_TEST_LIBS ${TORCH_LIBRARIES}  ${TORCH_PYTHON_LIBRARY})
   else()
@@ -45,5 +44,3 @@ if(WITH_STANDALONE_TEST)
   cpp_test(paged_attention_meta_builder_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/attention_meta/paged_attention_meta_builder_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 
 endif()
-
-

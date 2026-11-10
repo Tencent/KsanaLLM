@@ -18,6 +18,7 @@ namespace ksana_llm {
 // NOTE: Kept as a free function because BatchScheduler and
 // EventDrivenScheduleProcessor do not share a common base that owns
 // BatchSchedulerConfig (EDS uses ScheduleBackendInterface instead).
-Status ValidateRequestAdmission(const std::shared_ptr<InferRequest>& req, const BatchSchedulerConfig& config);
+Status ValidateRequestAdmission(const std::shared_ptr<InferRequest>& req, const BatchSchedulerConfig& config,
+                                bool compact_prompt_score = false);
 
 }  // namespace ksana_llm

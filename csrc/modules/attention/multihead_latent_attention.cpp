@@ -813,7 +813,7 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
     }
     if (dp_token_offset + dp_total_tokens < total_tokens) {
       // `[dp_token_offset + dp_total_tokens, total_tokens)`
-      MemsetAsync(hidden_buffer_tensors_0[0].GetPtr<void>() +
+      MemsetAsync(hidden_buffer_tensors_0[0].GetPtr<uint8_t>() +
                       (dp_token_offset + dp_total_tokens) * o_proj_k_dim_ * hidden_buffer_tensors_0[0].GetDTypeSize(),
                   0,
                   (total_tokens - dp_token_offset - dp_total_tokens) * o_proj_k_dim_ *
@@ -858,9 +858,10 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
       }
       if (dp_token_offset + dp_total_tokens < total_tokens) {
         // `[dp_token_offset + dp_total_tokens, total_tokens)`
-        MemsetAsync(reduce_buffer_tensors[0].GetPtr<void>() + (dp_token_offset + dp_total_tokens) * hidden_units_bytes,
-                    0, (total_tokens - dp_token_offset - dp_total_tokens) * hidden_units_bytes,
-                    forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+        MemsetAsync(
+            reduce_buffer_tensors[0].GetPtr<uint8_t>() + (dp_token_offset + dp_total_tokens) * hidden_units_bytes, 0,
+            (total_tokens - dp_token_offset - dp_total_tokens) * hidden_units_bytes,
+            forwarding_context.GetContext()->device->GetPrimaryComputeStream());
       }
     }
     // correctly set the output shape

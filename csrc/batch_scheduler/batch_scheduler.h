@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -69,6 +70,7 @@ class BatchScheduler : public BatchSchedulerInterface {
  private:
   // Add infer requests to waiting buffer queue, and reject requests if the queue is full.
   Status EnqueueWaitingBufferQueue(std::vector<std::shared_ptr<InferRequest>> &infer_request_group);
+  bool IsCompactPromptScoreRequest(const std::shared_ptr<InferRequest> &req) const;
 
   // balance waiting reqs to dp_waiting_reqs_ by batch_state_
   // the output is dp_waiting_reqs_
@@ -102,6 +104,8 @@ class BatchScheduler : public BatchSchedulerInterface {
  private:
   // The config of batch scheduler.
   BatchSchedulerConfig batch_scheduler_config_;
+
+  bool token_id_compact_enabled_ = false;
 
   size_t dp_num_;
   size_t pp_batch_num_;
@@ -145,7 +149,8 @@ class BatchScheduler : public BatchSchedulerInterface {
   // group of all strategy schedule outputs
   std::shared_ptr<ScheduleOutputGroup> schedule_output_group_;
 
-  bool terminating_ = false;
+  // Written by the shutdown thread and read by scheduling workers.
+  std::atomic<bool> terminating_{false};
   std::vector<std::shared_ptr<InferRequest>> mock_request_group_;
 
   // To avoid variables destruction， while mock req will reference KsanaPythonInput and Request.

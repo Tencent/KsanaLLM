@@ -9,10 +9,111 @@
 #include <thread>
 
 #include "profiler/timer.h"
+#include "runtime/prompt_score.h"
 #include "utils/logger.h"
 #include "utils/singleton.h"
 
 using namespace ksana_llm;
+
+TEST(PromptScoreModeTest, RecognizesCompactTokenIdRequest) {
+  SamplingConfig config;
+  config.max_new_tokens = 1;
+  TargetDescribe target;
+  target.cutoff_layer.clear();
+  target.slice_pos = {{0, 28}};
+  target.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  std::unordered_map<std::string, TargetDescribe> targets{{"logits", target}};
+  EXPECT_TRUE(CanUseCompactPromptScore(targets, &config));
+}
+
+TEST(PromptScoreModeTest, PreservesNonDefaultSamplingAndAdditionalTargets) {
+  SamplingConfig config;
+  config.max_new_tokens = 1;
+  TargetDescribe target;
+  target.cutoff_layer.clear();
+  target.slice_pos = {{0, 28}};
+  target.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  std::unordered_map<std::string, TargetDescribe> targets{{"logits", target}};
+  for (int choice = 0; choice < 6; ++choice) {
+    auto modified = config;
+    if (choice == 0) modified.temperature = 0.8f;
+    if (choice == 1) modified.repetition_penalty = 1.1f;
+    if (choice == 2) modified.max_new_tokens = 2;
+    if (choice == 3) modified.no_repeat_ngram_size = 2;
+    if (choice == 4) modified.enable_structured_output = true;
+    if (choice == 5) modified.num_beams = 2;
+    EXPECT_FALSE(CanUseCompactPromptScore(targets, &modified));
+  }
+  targets["logits"].input_top_logprobs_num = 1;
+  EXPECT_FALSE(CanUseCompactPromptScore(targets, &config));
+  targets["logits"].input_top_logprobs_num = 0;
+  targets["logits"].cutoff_layer = {0};
+  EXPECT_FALSE(CanUseCompactPromptScore(targets, &config));
+  targets["logits"].cutoff_layer.clear();
+  targets["layernorm"] = target;
+  EXPECT_FALSE(CanUseCompactPromptScore(targets, &config));
+}
+
+TEST(PromptScoreModeTest, PreservesLegacyPathForSplitCapableInputLimits) {
+  BatchSchedulerConfig scheduler;
+  RuntimeConfig runtime{};
+  runtime.parallel_basic_config.tensor_parallel_size = 1;
+  runtime.mtp_step_num = 0;
+  runtime.enable_speculative_decoding = false;
+  scheduler.split_fuse_token_num = 0;
+  scheduler.ptp_step_num = 0;
+  scheduler.max_step_token_num = 8192;
+  scheduler.max_token_len = 8193;
+  EXPECT_FALSE(CanUseCompactTokenId(scheduler, runtime));
+  scheduler.max_token_len = 64;
+  EXPECT_EQ(CanUseCompactTokenId(scheduler, runtime), GetPromptScoreKernels() != nullptr);
+  scheduler.ptp_step_num = 1;
+  EXPECT_FALSE(CanUseCompactTokenId(scheduler, runtime));
+}
+
+TEST(PromptScoreModeTest, IncompatibleLayoutsRetainTheOrdinaryPath) {
+  BatchSchedulerConfig scheduler;
+  scheduler.max_token_len = scheduler.max_step_token_num = 64;
+  RuntimeConfig runtime{};
+  const bool available = CanUseCompactTokenId(scheduler, runtime);
+  EXPECT_EQ(available, GetPromptScoreKernels() != nullptr);
+  for (int feature = 0; feature < 7; ++feature) {
+    auto incompatible = runtime;
+    if (feature == 0) incompatible.enable_prefix_caching = true;
+    if (feature == 1) incompatible.enable_flexible_caching = true;
+    if (feature == 2) incompatible.linear_attn_snapshot_enabled = true;
+    if (feature == 3) incompatible.parallel_basic_config.attn_data_parallel_size = 2;
+    if (feature == 4) incompatible.parallel_basic_config.attn_cp_size = 2;
+    if (feature == 5) incompatible.parallel_basic_config.dcp_size = 2;
+    if (feature == 6) incompatible.separate_prefill_decode = true;
+    EXPECT_FALSE(CanUseCompactTokenId(scheduler, incompatible)) << feature;
+  }
+}
+
+TEST(PromptScoreModeTest, RefitRetainsTheOrdinaryPathWithoutChangingTheRequestedReduction) {
+  SamplingConfig config;
+  config.max_new_tokens = 1;
+  config.length_penalty = 2.0f;  // Beam scoring does not run for this single prefill score.
+  TargetDescribe target;
+  target.cutoff_layer.clear();
+  target.slice_pos = {{0, 1}};
+  target.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  std::unordered_map<std::string, TargetDescribe> targets{{"logits", target}};
+  EmbeddingSlice refit;
+  EXPECT_TRUE(CanUseCompactPromptScore(targets, &config, true, &refit));
+  refit.pos = {0};
+  EXPECT_FALSE(CanUseCompactPromptScore(targets, &config, true, &refit));
+  EXPECT_EQ(targets.at("logits").token_reduce_mode, TokenReduceMode::GATHER_TOKEN_ID);
+}
+
+TEST(PromptScoreModeTest, TargetTokensPreserveOrdinaryColumnZeroMapping) {
+  const std::vector<int> input{1, 7, -1, 8, 99};
+  EXPECT_EQ(PromptScoreTargetToken(input, 0, 8), 7);
+  for (size_t position : {size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{5}}) {
+    EXPECT_EQ(PromptScoreTargetToken(input, position, 8), 0) << position;
+  }
+  EXPECT_EQ(PromptScoreTargetToken({}, 0, 8), 0);
+}
 
 class BatchSchedulerTest : public BaseSchedulerTest {
  protected:
@@ -25,6 +126,38 @@ class BatchSchedulerTest : public BaseSchedulerTest {
     schedule_processor_->Initialize(batch_scheduler);
   }
 };
+
+#ifdef ENABLE_DCU
+TEST(PromptScoreAdmissionTest, CompactPromptScoreIsNotLimitedByRequestBatchSize) {
+  // A single request can ask for one prompt-score per input transition even
+  // when max_batch_size is smaller than 29. The chunked DCU LM head never
+  // retains those 29 full-vocabulary rows simultaneously.
+  BatchSchedulerConfig config;
+  config.max_batch_size = 8;
+  config.max_token_len = 64;
+  config.max_step_token_num = 64;
+  config.max_waiting_queue_len = 8;
+  RuntimeConfig runtime;
+  runtime.parallel_basic_config.tensor_parallel_size = 1;
+  runtime.parallel_basic_config.attn_data_parallel_size = 1;
+  BatchScheduler scheduler(config, runtime, std::make_shared<ScheduleOutputPool>());
+
+  SamplingConfig sampling_config;
+  sampling_config.max_new_tokens = 1;
+  auto request = std::make_shared<Request>(123, std::vector<int>(30, 1), sampling_config);
+  request->logits_custom_length = 29;
+  TargetDescribe target;
+  target.cutoff_layer.clear();
+  target.slice_pos = {{0, 28}};
+  target.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  request->request_target["logits"] = target;
+
+  auto infer_request = std::make_shared<InferRequest>(request, 0);
+  std::vector<std::shared_ptr<InferRequest>> group{infer_request};
+  const auto status = scheduler.AddInferRequest(group);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+}
+#endif
 
 TEST_F(BatchSchedulerTest, SwaBasicTokenGenerationTest) {
   // SWA enabled, prefix cache disabled.

@@ -30,6 +30,13 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   // True if request finished, that is, arrive max output len or encounter eos.
   inline bool CheckRequestFinish(const std::shared_ptr<InferRequest> req);
 
+  bool IsCompactPromptScoreRequest(const std::shared_ptr<InferRequest> &req) const;
+  size_t GetInflightLogitsMemoryCost(const std::shared_ptr<InferRequest> &req) const;
+  size_t GetPlanningLogitsMemoryCost(const std::shared_ptr<InferRequest> &req) const;
+  bool IsPromptScoreRequest(const std::shared_ptr<InferRequest> &req) const;
+  bool ShouldPipelinePromptScores() const;
+  bool ShouldDrainPromptScorePipelineForFairness() const;
+
   // Determine the number of draft_tokens to generate in the current step based on the scheduling status.
   void DetermineDraftNum(std::shared_ptr<InferRequest> req);
 
@@ -138,6 +145,12 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   // 仍在切块 prefill 的请求）。decoding / waiting 两次准入必须读同一个值，否则中途新请求
   // 入队会让 ProcessWaitingQueue 里 passed_reqs 与 running_reqs 的等长断言失败。
   size_t split_fuse_holding_req_num_ = 0;
+
+  // Recomputed at the start of every Schedule() call.
+  bool prompt_score_pipeline_active_this_schedule_ = false;
+  bool prompt_score_pipeline_draining_this_schedule_ = false;
+  bool token_id_compact_enabled_ = false;
+  bool prompt_score_pipeline_available_ = false;
 };
 
 }  // namespace ksana_llm

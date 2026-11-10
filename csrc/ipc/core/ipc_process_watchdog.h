@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <vector>
+#include "utils/status.h"
 
 namespace ksana_llm {
 
@@ -13,6 +14,10 @@ void MonitorParent();
 
 // called by parent process.
 void MonitorChildren();
+
+// Restore the parent's SIGCHLD disposition after the service has drained,
+// before intentionally terminating and joining executor children.
+Status StopMonitoringChildren();
 
 // only specific pids is monitored.
 void SetMonitoredChildPids(const std::vector<int64_t>& pids);

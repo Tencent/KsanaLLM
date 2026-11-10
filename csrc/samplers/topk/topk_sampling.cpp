@@ -10,6 +10,8 @@
 
 #ifdef ENABLE_CUDA
 #  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/samplers/sampling_topk_kernels.h"
+#elif defined(ENABLE_DCU)
+#  include "kernels/hygon/kernel_wrapper.h"
 #endif
 
 #include "kernels/argmax.h"
@@ -62,32 +64,39 @@ TopkSampling::~TopkSampling() {
 
 Status TopkSampling::RunSampling(float* logits, uint32_t* output_token, const SamplingConfig* sampling_config,
                                  SamplingDeviceParameter sampling_device_parameter, Stream& stream) {
+#ifdef ENABLE_DCU
+  return InvokeGreedySampling(logits, output_token, sampling_device_parameter.bs,
+                              sampling_device_parameter.vocab_size_padded, sampling_device_parameter.device_topKs,
+                              sampling_device_parameter.device_topPs, sampling_device_parameter.device_temperatures,
+                              stream);
+#else
   if (sampling_device_parameter.device_topKs == nullptr) {
-#ifdef ENABLE_CUDA
+#  ifdef ENABLE_CUDA
     ArgMax(logits, sampling_device_parameter.bs, sampling_device_parameter.vocab_size_padded, output_token, stream);
-#elif defined(ENABLE_ACL)
+#  elif defined(ENABLE_ACL)
     ArgMax(logits, sampling_device_parameter.bs, sampling_device_parameter.vocab_size_padded, output_token, stream,
            nullptr, atb_executors_ptr_);
-#elif defined(ENABLE_KUNLUN)
+#  elif defined(ENABLE_KUNLUN)
     ArgMax(logits, sampling_device_parameter.bs, sampling_device_parameter.vocab_size_padded, output_token, stream,
            sampling_device_parameter.device_ctx, argmax_int64_buffer_);
-#else
+#  else
     ArgMax(logits, sampling_device_parameter.bs, sampling_device_parameter.vocab_size_padded, output_token, stream);
-#endif
+#  endif
   } else {
-#ifdef ENABLE_CUDA
+#  ifdef ENABLE_CUDA
     CUDA_CHECK_LAST_ERROR(tensorrt_llm::kernels::invoke_batch_topk_sampling(
         workspace_, workspace_size_, logits, sampling_device_parameter.device_output_tokens_ptrs, nullptr, nullptr,
         nullptr, nullptr, nullptr, sampling_device_parameter.device_curandstates, sampling_device_parameter.max_topK,
         sampling_device_parameter.device_topKs, 1.0, sampling_device_parameter.device_topPs,
         static_cast<int>(sampling_device_parameter.vocab_size_padded), nullptr, nullptr, stream.Get(),
         static_cast<int>(sampling_device_parameter.bs), 0, nullptr, false, sampling_device_parameter.logits_softmax));
-#else
+#  else
     KLLM_THROW("Not support topk > 1 in Ascend NPU.");
-#endif
+#  endif
   }
 
   return Status();
+#endif
 }
 
 }  // namespace ksana_llm

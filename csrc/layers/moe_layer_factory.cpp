@@ -4,20 +4,25 @@
 #include "layers/moe_layer_factory.h"
 
 #include "configure/environment.h"
-#include "layers/batched_matmul_layer.h"
-#include "layers/blockwise_matmul_layer.h"
-#include "layers/cutlass_group_wint4afp8_moe_layer.h"
-#include "layers/cutlass_matmul_layer.h"
-#include "layers/fp8_matmul_layer.h"
-#include "layers/fp8_moe_layer.h"
-#include "layers/humming_fused_wfp4a16_moe_layer.h"
-#include "layers/humming_fused_wfp4afp8_moe_layer.h"
-#include "layers/machete_matmul_layer.h"
-#include "layers/marlin_fused_wfp4a16_moe_layer.h"
-#include "layers/marlin_matmul_layer.h"
-#include "layers/marlin_moe_layer.h"
-#include "layers/matmul_layer.h"
-#include "layers/moe_layer.h"
+#ifdef ENABLE_DCU
+#  include "distributed/expert_parallel/expert_parallel_manager.h"
+#  include "layers/moe_layer.h"
+#else
+#  include "layers/batched_matmul_layer.h"
+#  include "layers/blockwise_matmul_layer.h"
+#  include "layers/cutlass_group_wint4afp8_moe_layer.h"
+#  include "layers/cutlass_matmul_layer.h"
+#  include "layers/fp8_matmul_layer.h"
+#  include "layers/fp8_moe_layer.h"
+#  include "layers/humming_fused_wfp4a16_moe_layer.h"
+#  include "layers/humming_fused_wfp4afp8_moe_layer.h"
+#  include "layers/machete_matmul_layer.h"
+#  include "layers/marlin_fused_wfp4a16_moe_layer.h"
+#  include "layers/marlin_matmul_layer.h"
+#  include "layers/marlin_moe_layer.h"
+#  include "layers/matmul_layer.h"
+#  include "layers/moe_layer.h"
+#endif
 
 #ifdef ENABLE_KUNLUN
 #  include "layers/kunlun_moe_layer.h"
@@ -110,6 +115,11 @@ MoeLayerFactory::MoeLayerFactory(const RuntimeConfig& runtime_config, const int 
   builder_map_[{TYPE_FP4_E2M1FN_x2, TYPE_BF16, TYPE_BF16, MOE_QUANT_GPTQ, HUMMING_W4A8_MOE_BACKEND}] =
       &MoeLayerFactory::BuildLayer<HummingFusedWfp4Afp8MoeLayer>;
 #  endif
+#endif
+
+#ifdef ENABLE_DCU
+  builder_map_[{TYPE_FP16, TYPE_FP16, TYPE_FP16, MOE_QUANT_NONE, DEFAULT_MOE_BACKEND}] =
+      &MoeLayerFactory::BuildLayer<MoeLayer>;
 #endif
 
 #ifdef ENABLE_KUNLUN
@@ -358,7 +368,7 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::CreateLayer(DataType weight_type,
                   GetTypeString(weight_type), GetTypeString(input_type), GetTypeString(output_type),
                   GetQuantModeString(quant_mode), GetMoeComputeBackendString(backend)));
   std::shared_ptr<BaseMoeLayer> layer = (this->*(it->second))();
-  layer->Init(init_params, runtime_config_, context_, rank_);
+  STATUS_CHECK_FAILURE(layer->Init(init_params, runtime_config_, context_, rank_));
 
   // All BaseMoeLayer subclasses expose SetExpertParallelManager via the virtual interface.
   // Subclasses without EP support (e.g., MarlinMoeLayer) inherit the default no-op from BaseMoeLayer.

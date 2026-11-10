@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "runtime/profile_metrics.h"
@@ -11,6 +12,7 @@
 #include "runtime/schedule_output.h"
 #include "runtime/speculative/common/draft_tokens.h"
 #include "utils/logger.h"
+#include "utils/status.h"
 
 namespace ksana_llm {
 
@@ -65,6 +67,9 @@ class SamplingOutput {
 
   // The schedule output.
   std::shared_ptr<ScheduleOutput> schedule_output;
+
+  // Per-request execution failures returned to the scheduling process.
+  std::unordered_map<int64_t, Status> request_errors;
 
   // The sampling request.
   std::vector<SamplingRequest> sampling_reqs;

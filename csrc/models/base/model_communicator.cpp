@@ -82,6 +82,12 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
 
   hccl_all_gather_layer_ = std::make_shared<HcclAllGatherLayer>();
   hccl_all_gather_layer_->Init({}, runtime_config, context, rank);
+#elif defined(ENABLE_DCU)
+  rccl_all_reduce_sum_layer_ = std::make_shared<RcclAllReduceSumLayer>();
+  rccl_all_reduce_sum_layer_->Init({}, runtime_config, context_, rank_);
+
+  rccl_all_gather_layer_ = std::make_shared<RcclAllGatherLayer>();
+  rccl_all_gather_layer_->Init({}, runtime_config, context_, rank_);
 #elif defined(ENABLE_KUNLUN)
   bkcl_all_reduce_sum_layer_ = std::make_shared<BkclAllReduceSumLayer>();
   bkcl_all_reduce_sum_layer_->Init({}, runtime_config, context_, rank_);
@@ -144,6 +150,12 @@ Status ModelCommunicator::AllGather(const std::vector<Tensor>& input_tensors, st
     EventRecord(comm_finish_event_, context_->device->GetCommStream());
     StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);
   }
+#elif defined(ENABLE_DCU)
+  STATUS_CHECK_RETURN(rccl_all_gather_layer_->Forward(input_tensors, output_tensors));
+  if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
+    EventRecord(comm_finish_event_, context_->device->GetCommStream());
+    StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);
+  }
 #endif
 
 #ifdef ENABLE_ACL
@@ -192,6 +204,12 @@ Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, st
     STATUS_CHECK_RETURN(nccl_all_reduce_sum_layer_->Forward(&input_tensors[0], &output_tensors[0], {}, sub_comm));
   }
 
+  if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
+    EventRecord(comm_finish_event_, context_->device->GetCommStream());
+    StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);
+  }
+#elif defined(ENABLE_DCU)
+  STATUS_CHECK_RETURN(rccl_all_reduce_sum_layer_->Forward(input_tensors, output_tensors));
   if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
     EventRecord(comm_finish_event_, context_->device->GetCommStream());
     StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);

@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
@@ -115,6 +116,7 @@ class IpcFuncProxy {
  private:
   // 失败返回 false（如 channel 已 Stop）；sync 调用方须据此唤醒 notifier。
   bool SendIpcRequest(const IpcRequest* request, IpcContext* context);
+  void FailPendingInvocations();
   // response 为 nullptr 时发错误包（仅 context，is_error=true），用于 callee 执行抛异常时唤醒调用方。
   void SendIpcResponse(const IpcResponse* response, IpcContext* context);
 
@@ -165,7 +167,8 @@ class IpcFuncProxy {
   IdGenerator id_generator_;
 
   // Whether the ipc function should be stopped.
-  bool stopped_ = false;
+  std::atomic<bool> stopped_{false};
+  std::mutex destroy_mutex_;
 
   // Whether Destroy() has been called (for idempotent shutdown).
   bool destroyed_ = false;

@@ -4,9 +4,13 @@
 
 #include "models/gpt_moe/gpt_moe_config_parser.h"
 
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 
+#include "model_loader/config_parser/pytorch_config_parser.h"
 #include "models/gpt_moe/gpt_moe_config.h"
 #include "nlohmann/json.hpp"
 #include "test.h"
@@ -56,6 +60,26 @@ class GptMoeConfigParserTest : public testing::Test {
   std::unique_ptr<GptMoeConfigParser> parser_;
 };
 
+TEST_F(GptMoeConfigParserTest, PytorchModelAliasIsIndependentOfDevice) {
+  char temp_dir[] = "/tmp/ksana_gpt_moe_alias_XXXXXX";
+  ASSERT_NE(mkdtemp(temp_dir), nullptr);
+  const auto config_path = std::filesystem::path(temp_dir) / "config.json";
+  auto config = CreateBaseConfig();
+  config["model_type"] = "gpt2_moe";
+  {
+    std::ofstream output(config_path);
+    output << config.dump();
+  }
+  PytorchConfigParser parser;
+  nlohmann::json parsed;
+  ModelArchitecture architecture;
+  const Status status = parser.GetJsonConfig(temp_dir, parsed, architecture);
+  std::filesystem::remove(config_path);
+  std::filesystem::remove(temp_dir);
+  ASSERT_TRUE(status.OK()) << status.ToString();
+  EXPECT_EQ(parsed.at("model_type"), "gpt_moe");
+}
+
 // Field completeness: common fields must be non-default.
 TEST_F(GptMoeConfigParserTest, FieldCompleteness) {
   auto cfg = ParseConfig(CreateBaseConfig());
@@ -81,4 +105,56 @@ TEST_F(GptMoeConfigParserTest, FieldCompleteness) {
   EXPECT_EQ(cfg->moe->num_experts, 16u);
   EXPECT_EQ(cfg->moe->moe_inter_size, 2048u);
   EXPECT_EQ(cfg->moe->experts_topk, 4u);
+}
+
+TEST_F(GptMoeConfigParserTest, HuggingFaceHeadCount) {
+  auto config = CreateBaseConfig();
+  config.erase("n_heads");
+  config["n_head"] = 12;
+  auto parsed = ParseConfig(config);
+  EXPECT_EQ(parsed->head_num, 12u);
+  EXPECT_EQ(parsed->num_key_value_heads, 12u);
+  EXPECT_EQ(parsed->size_per_head, 64u);
+}
+
+TEST_F(GptMoeConfigParserTest, MatchingHeadCountAliases) {
+  auto config = CreateBaseConfig();
+  config["n_head"] = 12;
+  EXPECT_EQ(ParseConfig(config)->head_num, 12u);
+}
+
+TEST_F(GptMoeConfigParserTest, DefaultHeadCount) {
+  auto config = CreateBaseConfig();
+  config.erase("n_heads");
+  auto parsed = ParseConfig(config);
+  EXPECT_EQ(parsed->head_num, 8u);
+  EXPECT_EQ(parsed->size_per_head, 96u);
+}
+
+TEST_F(GptMoeConfigParserTest, InvalidHeadCounts) {
+  for (int head_num : {0, -1, 7}) {
+    auto config = CreateBaseConfig();
+    config.erase("n_heads");
+    config["n_head"] = head_num;
+    ParallelismBasicConfig parallel_config;
+    std::shared_ptr<BaseModelConfig> parsed;
+    EXPECT_EQ(parser_->ParseModelConfig(config, parallel_config, "", parsed).GetCode(), RET_INVALID_ARGUMENT);
+  }
+}
+TEST_F(GptMoeConfigParserTest, ConflictingHeadCountAliases) {
+  auto config = CreateBaseConfig();
+  config["n_head"] = 16;
+  ParallelismBasicConfig parallel_config;
+  std::shared_ptr<BaseModelConfig> parsed;
+  EXPECT_EQ(parser_->ParseModelConfig(config, parallel_config, "", parsed).GetCode(), RET_INVALID_ARGUMENT);
+}
+
+TEST_F(GptMoeConfigParserTest, ValidNonDefaultHeadCount) {
+  auto config = CreateBaseConfig();
+  config.erase("n_heads");
+  config["n_head"] = 16;
+  auto parsed = ParseConfig(config);
+  ASSERT_NE(parsed, nullptr);
+  EXPECT_EQ(parsed->head_num, 16u);
+  EXPECT_EQ(parsed->size_per_head, 48u);
 }

@@ -145,7 +145,7 @@ bool KimiK3WeightLoader::ProcessMlaWeight(const std::string& file_weight_name, c
                             &(context_->device->GetMemoryManageStream()));
     }
     const int offset = q_lora_rank * host_weight_tensor.shape[1] * host_weight_tensor.GetDTypeSize();
-    MemcpyAsync(fused_tensor.GetPtr<void>() + offset, host_weight_tensor.GetPtr<void>(),
+    MemcpyAsync(fused_tensor.GetPtr<uint8_t>() + offset, host_weight_tensor.GetPtr<void>(),
                 host_weight_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
     if (device_model_weights.find(fused_tensor_name) == device_model_weights.end()) {
       device_model_weights[fused_tensor_name] = fused_tensor;
@@ -169,8 +169,8 @@ bool KimiK3WeightLoader::ProcessMlaWeight(const std::string& file_weight_name, c
     size_t para_pitch = DivRoundUp(head_num, attn_tp_size) * (qk_nope_head_dim + qk_rope_head_dim) *
                         host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype);
     size_t tensor_para_offset = attn_dev_rank * para_pitch;
-    MemcpyAsync(q_b_nope_rope_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>() + tensor_para_offset, para_pitch,
-                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+    MemcpyAsync(q_b_nope_rope_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<uint8_t>() + tensor_para_offset,
+                para_pitch, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
     weight_impl_->PermuteWeight(q_b_nope_rope_tensor, {1, 0}, dev_rank);
     std::string q_b_nope_rope_name =
         file_weight_name.substr(0, file_weight_name.find_first_of('_')) + "_attn.q_b_nope_rope_proj.weight";
@@ -196,7 +196,7 @@ bool KimiK3WeightLoader::ProcessMlaWeight(const std::string& file_weight_name, c
     size_t src_pitch =
         (qk_nope_head_dim + v_head_dim) * host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype);
     Memcpy2DAsync(kv_b_nope_tensor.GetPtr<void>(), nope_dst_pitch,
-                  host_weight_tensor.GetPtr<void>() + tensor_para_offset, src_pitch, nope_dst_pitch,
+                  host_weight_tensor.GetPtr<uint8_t>() + tensor_para_offset, src_pitch, nope_dst_pitch,
                   DivRoundUp(head_num, attn_tp_size), MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
     Tensor kv_b_nope_permute = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, kv_b_nope_shape,
@@ -215,8 +215,9 @@ bool KimiK3WeightLoader::ProcessMlaWeight(const std::string& file_weight_name, c
                                   &(context_->device->GetMemoryManageStream()));
     size_t v_head_dst_pitch = v_head_dim * host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype);
     Memcpy2DAsync(v_head_tensor.GetPtr<void>(), v_head_dst_pitch,
-                  host_weight_tensor.GetPtr<void>() + nope_dst_pitch + tensor_para_offset, src_pitch, v_head_dst_pitch,
-                  DivRoundUp(head_num, attn_tp_size), MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+                  host_weight_tensor.GetPtr<uint8_t>() + nope_dst_pitch + tensor_para_offset, src_pitch,
+                  v_head_dst_pitch, DivRoundUp(head_num, attn_tp_size), MEMCPY_HOST_TO_DEVICE,
+                  context_->device->GetMemoryManageStream());
 
     Tensor v_head_permute = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, v_head_shape, nullptr,
                                    &(context_->device->GetMemoryManageStream()));
@@ -303,8 +304,8 @@ bool KimiK3WeightLoader::ProcessKdaWeight(const std::string& file_weight_name, c
     size_t seg_pitch = dim0_tp * dim1 * GetTypeSize(host_weight_tensor.dtype);
     size_t src_offset = attn_dev_rank * dim0_tp * dim1 * GetTypeSize(host_weight_tensor.dtype);
     size_t copy_bytes = dim0_tp * dim1 * GetTypeSize(host_weight_tensor.dtype);
-    MemcpyAsync(fused.GetPtr<void>() + seg_idx * seg_pitch, host_weight_tensor.GetPtr<void>() + src_offset, copy_bytes,
-                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+    MemcpyAsync(fused.GetPtr<uint8_t>() + seg_idx * seg_pitch, host_weight_tensor.GetPtr<uint8_t>() + src_offset,
+                copy_bytes, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
     if (fused.dtype == DataType::TYPE_FP16 || fused.dtype == DataType::TYPE_BF16) {
       weights_to_permute_[dev_rank].insert(fused_name);
     }
@@ -361,8 +362,8 @@ bool KimiK3WeightLoader::ProcessKdaWeight(const std::string& file_weight_name, c
     size_t seg_pitch = dim0_tp * inner * GetTypeSize(host_weight_tensor.dtype);
     size_t src_offset = attn_dev_rank * dim0_tp * inner * GetTypeSize(host_weight_tensor.dtype);
     size_t copy_bytes = dim0_tp * inner * GetTypeSize(host_weight_tensor.dtype);
-    MemcpyAsync(fused.GetPtr<void>() + seg_idx * seg_pitch, host_weight_tensor.GetPtr<void>() + src_offset, copy_bytes,
-                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+    MemcpyAsync(fused.GetPtr<uint8_t>() + seg_idx * seg_pitch, host_weight_tensor.GetPtr<uint8_t>() + src_offset,
+                copy_bytes, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
     // Force fp32 for conv1d weight (mamba-style short conv).
     if (fused.dtype != DataType::TYPE_FP32) {
       CastDeviceTensorType(fused, DataType::TYPE_FP32, dev_rank);
@@ -380,7 +381,7 @@ bool KimiK3WeightLoader::ProcessKdaWeight(const std::string& file_weight_name, c
     Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, a_log_shape, nullptr,
                                &(context_->device->GetMemoryManageStream()));
     size_t offset = attn_dev_rank * local_heads * GetTypeSize(host_weight_tensor.dtype);
-    MemcpyAsync(dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>() + offset,
+    MemcpyAsync(dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<uint8_t>() + offset,
                 local_heads * GetTypeSize(host_weight_tensor.dtype), MEMCPY_HOST_TO_DEVICE,
                 context_->device->GetMemoryManageStream());
     if (dev_tensor.dtype != DataType::TYPE_FP32) {
@@ -399,7 +400,7 @@ bool KimiK3WeightLoader::ProcessKdaWeight(const std::string& file_weight_name, c
     Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, {dim0_tp}, nullptr,
                                &(context_->device->GetMemoryManageStream()));
     size_t offset = attn_dev_rank * dim0_tp * GetTypeSize(host_weight_tensor.dtype);
-    MemcpyAsync(dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>() + offset,
+    MemcpyAsync(dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<uint8_t>() + offset,
                 dim0_tp * GetTypeSize(host_weight_tensor.dtype), MEMCPY_HOST_TO_DEVICE,
                 context_->device->GetMemoryManageStream());
     if (dev_tensor.dtype != DataType::TYPE_FP32) {
@@ -520,8 +521,8 @@ Status KimiK3WeightLoader::ProcessModelWeights(const std::unordered_map<std::str
                                 ? (dev_rank / expert_parallel_config.expert_para_size) * expert_pitch
                                 : 0;
         MemcpyAsync(
-            w13.GetPtr<void>() + static_cast<size_t>(local_expert_idx) * double_pitch + (is_up ? expert_pitch : 0),
-            host_weight_tensor.GetPtr<void>() + src_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
+            w13.GetPtr<uint8_t>() + static_cast<size_t>(local_expert_idx) * double_pitch + (is_up ? expert_pitch : 0),
+            host_weight_tensor.GetPtr<uint8_t>() + src_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
             context_->device->GetMemoryManageStream());
         KLLM_LOG_INFO << fmt::format(
             "Dev_rank: {}, [MoE expert {}] stored: {} (local_expert {}, layer {}), shape: {}, dtype: {}", dev_rank,
@@ -547,8 +548,8 @@ Status KimiK3WeightLoader::ProcessModelWeights(const std::unordered_map<std::str
         size_t src_col_offset = kimi_k3_config_->moe_tensor_para_size > 1
                                     ? (dev_rank / expert_parallel_config.expert_para_size) * dst_pitch
                                     : 0;
-        Memcpy2DAsync(down.GetPtr<void>() + static_cast<size_t>(local_expert_idx) * expert_pitch, dst_pitch,
-                      host_weight_tensor.GetPtr<void>() + src_col_offset, src_pitch, dst_pitch,
+        Memcpy2DAsync(down.GetPtr<uint8_t>() + static_cast<size_t>(local_expert_idx) * expert_pitch, dst_pitch,
+                      host_weight_tensor.GetPtr<uint8_t>() + src_col_offset, src_pitch, dst_pitch,
                       host_weight_tensor.shape[0], MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
         KLLM_LOG_INFO << fmt::format(
             "Dev_rank: {}, [MoE expert down] stored: {} (local_expert {}, layer {}), shape: {}, dtype: {}", dev_rank,

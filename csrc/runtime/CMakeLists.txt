@@ -69,3 +69,5 @@ cpp_test(eagle3_decoder_adapter_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/spe
 cpp_test(fast_path_controller_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/fast_path_controller_test.cpp
   DEPS ${MODELS_TEST_DEPS} ipc LIBS ${MODELS_TEST_LIBS})
+
+cpp_test(prompt_score_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/prompt_score_test.cpp DEPS utils kernels)

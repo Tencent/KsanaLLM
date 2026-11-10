@@ -136,6 +136,8 @@ if(WITH_KUNLUN AND NOT DEFINED _CUPTI_LIB_DIR)
 endif()
 
 # ---------- Bench 可执行文件 ----------
+# The benchmark uses CUDA runtime APIs and is not available on DCU.
+if(NOT WITH_DCU)
 add_executable(global_cache_bench
     ${CMAKE_CURRENT_SOURCE_DIR}/global_cache_bench_test.cpp
 )
@@ -175,8 +177,18 @@ target_include_directories(global_cache_budget_calib PRIVATE
     ${PROJECT_SOURCE_DIR}/csrc
 )
 
+endif()
+
 # ---------- 测试 ----------
-if(WITH_TESTING)
+if(WITH_DCU)
+    # The connector suite uses device abstractions; only calibration-tool tests
+    # require the CUDA SDK and remain in the original non-DCU target below.
+    cpp_test(global_cache_connector_test
+        SRCS ${CMAKE_CURRENT_SOURCE_DIR}/global_cache_connector_test.cpp
+        DEPS global_cache_connector)
+endif()
+
+if(WITH_TESTING AND NOT WITH_DCU)
     file(GLOB GCC_TEST_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/*_test.cpp)
     list(FILTER GCC_TEST_SRCS EXCLUDE REGEX ".*bench_test\\.cpp")
     list(FILTER GCC_TEST_SRCS EXCLUDE REGEX ".*global_cache_circuit_breaker_test\\.cpp")

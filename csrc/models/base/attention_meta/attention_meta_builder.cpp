@@ -69,8 +69,8 @@ void PrepareKVCacheBlocks(StandardAttentionMeta& meta, StandardSharedAttentionMe
       void** v_ptr = kv_list_host.data() + layer_i * total_block_num * 2 + total_block_num;
       for (size_t req_i = 0; req_i < reqs.size(); ++req_i) {
         for (const auto& cache_ptr : reqs[req_i]->kv_cache_ptrs) {
-          *k_ptr++ = cache_ptr + layer_offsets.k_offset;
-          *v_ptr++ = cache_ptr + layer_offsets.v_offset;
+          *k_ptr++ = static_cast<char*>(cache_ptr) + layer_offsets.k_offset;
+          *v_ptr++ = static_cast<char*>(cache_ptr) + layer_offsets.v_offset;
         }
       }
     }
@@ -160,8 +160,8 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
           config.layer_num_per_block > 0 ? config.layer_num_per_block : config.layer_num_on_node;
       for (int layer_idx = 0; layer_idx < layer_num_per_block; ++layer_idx) {
         const auto& layer_offsets = cached_layer_offsets[layer_idx];
-        *current_layer_kv_cache_ptr++ = blocks_base_ptr + layer_offsets.k_offset;
-        *current_layer_kv_cache_ptr++ = blocks_base_ptr + layer_offsets.v_offset;
+        *current_layer_kv_cache_ptr++ = static_cast<char*>(blocks_base_ptr) + layer_offsets.k_offset;
+        *current_layer_kv_cache_ptr++ = static_cast<char*>(blocks_base_ptr) + layer_offsets.v_offset;
       }
 
       if (kv_cache_type == "attention" && config.runtime_config.eagle3_step_num > 0) {

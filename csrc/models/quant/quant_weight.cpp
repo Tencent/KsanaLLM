@@ -213,7 +213,7 @@ void QuantWeight<T>::LoadMoeIntQuantWeight(const std::string& tensor_name, std::
         tensor_manager_->AddWeightTensor(name, shape, weight_data_type);
       }
       size_t size = shape[1] * GetTypeSize(weight_data_type);
-      void* dst_ptr = weights_map_[name].GetPtr<void>() + expert_idx * size;
+      void* dst_ptr = weights_map_[name].GetPtr<uint8_t>() + expert_idx * size;
       // up and gate use the same g_idx for all ranks
       MemcpyAsync(dst_ptr, weight_ptr, size, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
     } else if (tensor_name.find("down_proj") != std::string::npos) {
@@ -225,8 +225,8 @@ void QuantWeight<T>::LoadMoeIntQuantWeight(const std::string& tensor_name, std::
         tensor_manager_->AddWeightTensor(name, shape, weight_data_type);
       }
       size_t size = shape[1] * GetTypeSize(weight_data_type);
-      void* src_ptr = weight_ptr + tp_rank * size;
-      void* dst_ptr = weights_map_[name].GetPtr<void>() + expert_idx * size;
+      void* src_ptr = static_cast<uint8_t*>(weight_ptr) + tp_rank * size;
+      void* dst_ptr = weights_map_[name].GetPtr<uint8_t>() + expert_idx * size;
       MemcpyAsync(dst_ptr, src_ptr, size, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
     } else {
       KLLM_THROW(fmt::format("Not support weight : {}", tensor_name));

@@ -14,6 +14,9 @@
 #  include "layers/nccl_all_gather_layer.h"
 #  include "layers/nccl_all_reduce_sum_layer.h"
 #  include "layers/trt_all_reduce_sum_layer.h"
+#elif defined(ENABLE_DCU)
+#  include "layers/rccl_all_gather_layer.h"
+#  include "layers/rccl_all_reduce_sum_layer.h"
 #elif defined(ENABLE_ACL)
 #  include "layers/hccl_all_gather_layer.h"
 #  include "layers/hccl_all_reduce_sum_layer.h"
@@ -69,6 +72,9 @@ class ModelCommunicator {
 
   // The all gather layer
   std::shared_ptr<HcclAllGatherLayer> hccl_all_gather_layer_;
+#elif defined(ENABLE_DCU)
+  std::shared_ptr<RcclAllReduceSumLayer> rccl_all_reduce_sum_layer_;
+  std::shared_ptr<RcclAllGatherLayer> rccl_all_gather_layer_;
 #elif defined(ENABLE_KUNLUN)
   std::shared_ptr<BkclAllReduceSumLayer> bkcl_all_reduce_sum_layer_;
   std::shared_ptr<BkclAllGatherLayer> bkcl_all_gather_layer_;

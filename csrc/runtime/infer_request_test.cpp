@@ -84,6 +84,15 @@ class InferRequestTest : public testing::Test {
   std::shared_ptr<Request> request_;
 };
 
+TEST_F(InferRequestTest, InternalWarmupTypeIsIndependentOfTheGeneratedId) {
+  auto request = std::make_shared<Request>(123, std::vector<int>{1, 2, 3}, SamplingConfig{});
+  request->internal_warmup = InternalWarmupType::GRAPH_CAPTURE;
+  InferRequest infer(request, 0);
+  EXPECT_EQ(infer.req_id, request->req_ids[0]);
+  EXPECT_EQ(infer.internal_warmup, InternalWarmupType::GRAPH_CAPTURE);
+  EXPECT_EQ(infer.input_tokens, request->input_tokens);
+}
+
 // Test: Intermediate prefill step keeps infer_stage as kContext and clears generated_tokens/draft_tokens.
 TEST_F(InferRequestTest, IntermediatePrefillKeepsContextStage) {
   auto req = CreateInferRequest({1, 2, 3, 4, 5, 6});
@@ -135,6 +144,22 @@ TEST_F(InferRequestTest, LastPrefillStepTransitionsToDecode) {
   EXPECT_EQ(req->output_tokens.back(), 100);
 }
 
+// Request-target workloads (for example, 29 prompt logprobs from 30 input
+// tokens) need more LM-head rows than normal one-token generation. The final
+// prefill launch must preserve the row count prepared by ResetPrefillingTokens.
+TEST_F(InferRequestTest, LastPrefillPreservesRequestTargetSamplingTokenNum) {
+  std::vector<int> input_tokens(30, 1);
+  auto req = CreateInferRequest(input_tokens);
+  req->output_tokens = input_tokens;
+  req->logits_custom_length = 29;
+  req->ResetPrefillingTokens();
+
+  ASSERT_EQ(req->sampling_token_num, 29u);
+  req->SetPlanningTask();
+  req->LaunchPlanningTask();
+
+  EXPECT_EQ(req->sampling_token_num, 29u);
+}
 // Test: Decode step with draft tokens accepted updates forwarding_tokens and output_tokens correctly.
 TEST_F(InferRequestTest, DecodeStepWithDraftTokensAccepted) {
   auto req = CreateInferRequest({1, 2, 3}, /*stop_token_ids=*/{});

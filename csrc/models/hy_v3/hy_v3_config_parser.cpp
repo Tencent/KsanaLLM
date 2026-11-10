@@ -38,7 +38,7 @@ Status HyV3ConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   hy_v3_config->hidden_units = config_json.value("hidden_size", 4096);
   hy_v3_config->layernorm_eps = config_json.value("rms_norm_eps", 1e-5f);
   hy_v3_config->start_id = config_json.value("bos_token_id", 120000);
-  hy_v3_config->end_ids = std::vector<uint32_t>{config_json.value("eos_token_id", 120025)};
+  hy_v3_config->end_ids = std::vector<uint32_t>{static_cast<uint32_t>(config_json.value("eos_token_id", 120025))};
   hy_v3_config->pad_id = config_json.value("pad_token_id", 120002);
   hy_v3_config->max_position_embeddings = config_json.value("max_position_embeddings", 262144);
 

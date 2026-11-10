@@ -4,6 +4,8 @@
 
 #include "ipc/functions/load_model.h"
 
+#include <exception>
+
 #include "ipc/core/ipc_func_serialization.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
@@ -28,7 +30,16 @@ void LoadModelCallable::SetModelInstance(std::shared_ptr<ModelInstance> model_in
 }
 
 Status LoadModelCallable::Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
-  model_instance_->Load();
+  auto* result = static_cast<LoadModelResponse*>(response);
+  result->result_status = Status();
+  try {
+    model_instance_->Load();
+  } catch (const std::exception& error) {
+    result->result_status = Status(RET_RUNTIME_FAILED, error.what());
+  } catch (...) {
+    result->result_status = Status(RET_RUNTIME_FAILED, "Unknown exception during load_model.");
+  }
+  // Return a normal response even on failure so the async callback always notifies its waiter.
   return Status();
 }
 

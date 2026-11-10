@@ -27,6 +27,10 @@ target_link_libraries(profiler
       TBB::tbb
 )
 
+if(WITH_DCU)
+  target_link_libraries(profiler PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
 # for test
 file(GLOB_RECURSE profiler_test_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/profiler/*test.cpp)

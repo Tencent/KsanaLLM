@@ -20,6 +20,14 @@ add_library(model_loader STATIC ${model_loader_SRCS})
 # --start-group (with models/runtime).
 target_link_libraries(model_loader PUBLIC utils)
 
+if(WITH_DCU)
+  cpp_test(qwen_weight_loader_status_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/model_loader/weight_loader/hygon/qwen_weight_loader_status_test.cpp
+         ${PROJECT_SOURCE_DIR}/tests/test.cpp
+    DEPS model_loader models runtime
+    LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
+endif()
+
 if(NOT WITH_LIGHTLY_CI_TEST)
   if(WITH_CUDA)
     # model_loader_test

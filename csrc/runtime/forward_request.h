@@ -78,6 +78,7 @@ inline ForwardRequestType ClassifyForwardRequest(bool kv_from_remote, bool kv_to
 struct ForwardRequest {
   // The request id.
   int64_t req_id;
+  InternalWarmupType internal_warmup = InternalWarmupType::NONE;
 
   // The infer stage, context decode or decode.
   InferStage infer_stage = InferStage::kContext;
@@ -135,7 +136,7 @@ struct ForwardRequest {
   std::shared_ptr<std::vector<int>> forwarding_tokens;
 
   // Embedding slice used to refit input embedding
-  EmbeddingSlice* input_refit_embedding;
+  EmbeddingSlice* input_refit_embedding = nullptr;
 
   // The key is the request target, which can only be a predefined set of requestable targets {embedding_lookup,
   // layernorm, transformer, logits}.
@@ -209,7 +210,7 @@ struct ForwardRequest {
   // flag lives on the per-forward ForwardRequest copy, so it resets every BuildModelInput.
   bool force_flash_attention = false;
 
-#if defined(ENABLE_ACL) || defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+#if defined(ENABLE_ACL) || defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN) || defined(ENABLE_DCU)
   // NOTE(xingjinglu)When ENABLE_CUDA, if enable_blocked_multi_token_fowarding_kv is true, it
   // will use the variable the same as ACL. Now, regardless of whether enable_blocked_multi_token_fowarding_kv is
   // turned on, the variable definition here will be enabled.

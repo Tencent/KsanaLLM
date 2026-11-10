@@ -9,7 +9,13 @@
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/alibi/alibi.h"
 #  include "csrc/kernels/nvidia/rotary_embedding/rotary_embedding.h"
-#elif ENABLE_ACL
+#endif
+
+#ifdef ENABLE_DCU
+#  include "csrc/kernels/hygon/rotary_embedding/rotary_embedding.h"
+#endif
+
+#ifdef ENABLE_ACL
 #  include "csrc/kernels/ascend/attention/attention.h"
 #elif ENABLE_KUNLUN
 #  include "kernels/kunlun/rotary_embedding/rotary_embedding.h"
@@ -93,6 +99,12 @@ class AttentionLayer : public BaseLayer {
 
 #ifdef ENABLE_CUDA
   std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda> rotary_embedding_cuda_;
+  std::optional<void*> alibi_slopes_;
+#endif
+
+#ifdef ENABLE_DCU
+  // Sharing the `_cuda_` suffix is intentional — downstream DCU layer code matches nvidia's.
+  std::optional<llm_kernels::hygon::RotaryEmbeddingHip> rotary_embedding_cuda_;
   std::optional<void*> alibi_slopes_;
 #endif
 

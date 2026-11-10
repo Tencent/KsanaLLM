@@ -83,14 +83,16 @@ endif()
 if(WITH_STANDALONE_TEST)
     cpp_test(http_router_client_test
         SRCS ${PROJECT_SOURCE_DIR}/csrc/connector/router_client/http_router_client_test.cpp
-        DEPS connector)
+        DEPS connector
+        LIBS CURL::libcurl)
 endif()
 
 # ZmqCommunicator test
 if(WITH_STANDALONE_TEST)
     cpp_test(zmq_communicator_test
         SRCS ${PROJECT_SOURCE_DIR}/csrc/connector/communicator/zmq/zmq_communicator_test.cpp
-        DEPS connector)
+        DEPS connector
+        LIBS CURL::libcurl)
 endif()
 
 # NcclCommunicator test - tests the engine-side NCCL communication logic

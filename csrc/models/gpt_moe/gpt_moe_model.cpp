@@ -3,6 +3,7 @@
 ==============================================================================*/
 
 #include "models/gpt_moe/gpt_moe_model.h"
+#include "profiler/profile_event.h"
 
 namespace ksana_llm {
 
@@ -58,6 +59,10 @@ GptMoeDecoderLayer::GptMoeDecoderLayer(int layer_idx, LayerCreationContext& crea
 
 Status GptMoeDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
                                    ForwardingContext& forwarding_context) {
+  const int rank = forwarding_context.GetCurrentRank();
+  const std::string layer_event_name =
+      ProfileEvent::IsEnabled() ? fmt::format("GPT-MOE.Layer.{}", layer_idx_) : "GPT-MOE.Layer";
+  PROFILE_EVENT_SCOPE(decoder_layer, layer_event_name, rank);
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
   CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.GetForwardingBuffers()->shared_buffer);
 
@@ -85,8 +90,11 @@ Status GptMoeDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const b
   }
 
   // MultiHeadAttention
-  STATUS_CHECK_RETURN(
-      mha_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
+  {
+    PROFILE_EVENT_SCOPE(attention, "GPT-MOE.Attention", rank);
+    STATUS_CHECK_RETURN(
+        mha_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
+  }
 
   // AllReduce Fused Norm Add
   STATUS_CHECK_RETURN(fused_all_reduce_norm_add_post_attn_->Forward(
@@ -109,13 +117,15 @@ Status GptMoeDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const b
   // and did not change the precision outcome, so the reliance holds.
   const bool defer_moe_residual = !forwarding_context.GetModelCommunicator() && !need_add_residual_after_mlp_;
 
-  // Moe
-  if (defer_moe_residual) {
-    STATUS_CHECK_RETURN(moes_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0],
-                                       /*unused*/ reduce_buffer_tensors[0], hidden_buffer_tensors_0));
-  } else {
-    STATUS_CHECK_RETURN(moes_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0],
-                                       /*unused*/ reduce_buffer_tensors[0], reduce_buffer_tensors));
+  {
+    PROFILE_EVENT_SCOPE(moe, "GPT-MOE.MoE", rank);
+    if (defer_moe_residual) {
+      STATUS_CHECK_RETURN(moes_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0],
+                                         /*unused*/ reduce_buffer_tensors[0], hidden_buffer_tensors_0));
+    } else {
+      STATUS_CHECK_RETURN(moes_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0],
+                                         /*unused*/ reduce_buffer_tensors[0], reduce_buffer_tensors));
+    }
   }
 
   if (!defer_moe_residual && (need_add_residual_after_mlp_ || !forwarding_context.GetModelCommunicator())) {
@@ -150,7 +160,13 @@ Status GptMoe::CreateLayers(LayerCreationContext& creation_context, ModelCreatio
 }
 
 Status GptMoe::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) {
-  const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
+  const auto& model_input = forwarding_context.GetModelInput();
+  const bool is_multi_token_forward = model_input->multi_token_request_num > 0;
+  const bool is_single_token_forward = model_input->single_token_request_num > 0;
+  const char* stage_name = is_multi_token_forward
+                               ? (is_single_token_forward ? "GPT-MOE.MixedPrefillDecode" : "GPT-MOE.Prefill")
+                               : (is_single_token_forward ? "GPT-MOE.Decode" : "GPT-MOE.EmptyForward");
+  PROFILE_EVENT_SCOPE(gpt_moe_forward, stage_name, forwarding_context.GetCurrentRank());
   for (int layer_idx = forwarding_context.GetPipelineConfig().lower_layer_idx;
        layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
     STATUS_CHECK_RETURN(

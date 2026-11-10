@@ -45,6 +45,15 @@ if(CMAKE_C_COMPILER)
     list(APPEND LIBCURL_CMAKE_ARGS -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER})
 endif()
 
+if(GCC_TOOLCHAIN_PATH)
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+        list(APPEND LIBCURL_CMAKE_ARGS "-DCMAKE_C_FLAGS=--gcc-toolchain=${GCC_TOOLCHAIN_PATH}")
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        list(APPEND LIBCURL_CMAKE_ARGS "-DCMAKE_CXX_FLAGS=--gcc-toolchain=${GCC_TOOLCHAIN_PATH}")
+    endif()
+endif()
+
 ExternalProject_Add(
     libcurl_external
     PREFIX ${THIRD_PARTY_PATH}/libcurl

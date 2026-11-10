@@ -22,6 +22,7 @@
 #include "cache_manager/block_allocator/block_allocator_manager.h"
 #include "cache_manager/cache_manager_interface.h"
 #include "device/device_utils.h"
+#include "executor/global_cache_put_worker.h"
 #include "ipc/core/ipc_func_types.h"
 #include "ipc/core/ipc_func_utils.h"
 #include "ipc/functions/global_cache_query.h"
@@ -31,10 +32,12 @@
 #endif
 #include "ipc/functions/create_block_manager.h"
 #include "ipc/functions/get_kv_pool_base_va.h"
+#include "ipc/functions/init_device_communication.h"
 #include "ipc/functions/pd_v2_compressor_slot.h"
 #include "ipc/functions/reset_pipeline_config.h"
 #include "ipc/ipc_func_wrapper.h"
 #include "profiler/timer.h"
+#include "runtime/executor_infer_request.h"
 #include "runtime/infer_request.h"
 #include "utils/logger.h"
 #include "utils/memory_allocator.h"
@@ -42,6 +45,11 @@
 #include "utils/request.h"
 #include "utils/ret_code.h"
 #include "utils/status.h"
+
+#ifdef ENABLE_DCU
+#  include "device/device_context.h"
+#  include "device/hygon/hygon_device_context_impl.h"
+#endif
 
 namespace ksana_llm {
 
@@ -130,7 +138,8 @@ TEST(IpcFuncWrapperPdV2CompressorSlotTest, ReserveAndReleaseRoundTripOverIpc) {
     if (!gate.Wait()) {
       std::exit(3);
     }
-    auto executor_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, false, executor_id);
+    auto executor_wrapper =
+        std::make_shared<IpcFuncWrapper>(executor_num, false, executor_id, /*initialize_device=*/false);
     // Answerer: reserve (op=0) returns slot 5; release (op=1) ok.
     executor_wrapper->SetPdV2CompressorSlotFn([](uint32_t op, uint64_t /*req_id*/, int64_t* out_slot) -> bool {
       if (op == 0) {
@@ -148,7 +157,7 @@ TEST(IpcFuncWrapperPdV2CompressorSlotTest, ReserveAndReleaseRoundTripOverIpc) {
   };
 
   auto EngineFunc = [&]() {
-    auto engine_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, true, -1);
+    auto engine_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, true, -1, /*initialize_device=*/false);
     gate.Signal(executor_num);
     std::vector<int64_t> executor_pids;
     engine_wrapper->WaitAllExecutorsReady(executor_pids);
@@ -203,14 +212,15 @@ TEST(IpcFuncWrapperPdV2CompressorSlotTest, ReserveWithoutAnswererReturnsFailure)
     }
     // NOTE: no SetPdV2CompressorSlotFn — the callable stays unbound, so the
     // executor replies ok=false / slot=-1.
-    auto executor_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, false, executor_id);
+    auto executor_wrapper =
+        std::make_shared<IpcFuncWrapper>(executor_num, false, executor_id, /*initialize_device=*/false);
     EXPECT_TRUE(executor_wrapper->AddExecutor().OK());
     std::this_thread::sleep_for(std::chrono::seconds(5));
     std::exit(0);
   };
 
   auto EngineFunc = [&]() {
-    auto engine_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, true, -1);
+    auto engine_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, true, -1, /*initialize_device=*/false);
     gate.Signal(executor_num);
     std::vector<int64_t> executor_pids;
     engine_wrapper->WaitAllExecutorsReady(executor_pids);
@@ -566,7 +576,7 @@ class RecordingCacheManagerForPutDone : public CacheManagerInterface {
 };
 
 // ReportGlobalCachePutDone：executor→engine oneway IPC。
-TEST(ReportGlobalCachePutDoneIpcTest, ExecutorReportsToEngine) {
+void CheckPutCompletion(bool cancel_before_submit) {
   constexpr int64_t kReqId = 55;
   constexpr size_t kExecutorNum = 1;
 
@@ -577,14 +587,23 @@ TEST(ReportGlobalCachePutDoneIpcTest, ExecutorReportsToEngine) {
   if (pid == 0) {
     try {
       std::this_thread::sleep_for(std::chrono::milliseconds(400));
-      IpcFuncWrapper executor(kExecutorNum, /*is_engine=*/false, /*executor_id=*/0, /*initialize_device=*/false);
-      Status status =
-          executor.ReportGlobalCachePutDone(/*device_id=*/0, kReqId, /*fa_put_blocks=*/3, /*swa_put_blocks=*/1);
+      auto executor = std::make_shared<IpcFuncWrapper>(kExecutorNum, /*is_engine=*/false, /*executor_id=*/0,
+                                                       /*initialize_device=*/false);
+      Status status;
+      if (cancel_before_submit) {
+        GlobalCachePutWorker worker(nullptr, nullptr, 0, 0, executor);
+        auto failed = std::make_shared<ExecutorInferRequest>();
+        failed->req_id = kReqId;
+        failed->infer_stage = InferStage::kContext;
+        worker.CancelBatchPut({failed});
+      } else {
+        status = executor->ReportGlobalCachePutDone(0, kReqId, 3, 1);
+      }
       if (!status.OK()) {
-        DestroyIpcAndExit(executor, 1);
+        DestroyIpcAndExit(*executor, 1);
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(200));
-      DestroyIpcAndExit(executor, 0);
+      DestroyIpcAndExit(*executor, 0);
     } catch (...) {
       _exit(2);
     }
@@ -631,6 +650,10 @@ TEST(ReportGlobalCachePutDoneIpcTest, ExecutorReportsToEngine) {
   engine.GetIpcFuncProxy()->UnlinkIpcResource();
 }
 
+TEST(ReportGlobalCachePutDoneIpcTest, ExecutorReportsToEngine) { CheckPutCompletion(false); }
+
+TEST(ReportGlobalCachePutDoneIpcTest, FailedForwardRetiresPendingUpload) { CheckPutCompletion(true); }
+
 // ============================================================================
 // pd_v2 (DeepSeek-V4) compressor-slot IPC surface
 // ============================================================================
@@ -646,7 +669,8 @@ TEST(IpcFuncWrapperPdV2CompressorSlotTest, SetFnWiresSharedCallable) {
   // other funcs (SetIpcFunctions). No IPC traffic happens in this test; the
   // executor_num=1 engine wrapper only creates shared-memory channels.
   const size_t executor_num = 1;
-  auto wrapper = std::make_shared<IpcFuncWrapper>(executor_num, /*is_engine=*/true, /*executor_id=*/-1);
+  auto wrapper = std::make_shared<IpcFuncWrapper>(executor_num, /*is_engine=*/true, /*executor_id=*/-1,
+                                                  /*initialize_device=*/false);
 
   // The shared callable exists right after construction (registered in
   // SetIpcFunctions). Unbound -> finished=false, slot=-1.
@@ -960,3 +984,93 @@ TEST(IpcFuncWrapperGlobalCacheWiringTest, SwaBlockAllocatorManagerIsInjectedInto
 }
 
 }  // namespace ksana_llm
+
+namespace ksana_llm {
+
+TEST(InitDeviceCommunicationResponseTest, SuccessAndFailureStatusSurviveTheActualWireFormat) {
+  for (const Status& status : {Status(), Status(RET_NOT_IMPLEMENTED, "CP/DCP communicator is not implemented")}) {
+    InitDeviceCommunicationResponse response;
+    response.result_status = status;
+    std::vector<uint8_t> bytes(512);
+    size_t serialized_bytes = 0;
+    ASSERT_TRUE(response.Serialize(bytes.data(), &serialized_bytes).OK());
+    ASSERT_GT(serialized_bytes, 0u);
+    ASSERT_LE(serialized_bytes, bytes.size());
+    InitDeviceCommunicationResponse decoded;
+    ASSERT_TRUE(decoded.Deserialize(bytes.data()).OK());
+    EXPECT_EQ(decoded.result_status.GetCode(), status.GetCode());
+    EXPECT_EQ(decoded.result_status.GetMessage(), status.GetMessage());
+  }
+}
+
+TEST(InitDeviceCommunicationCallbackTest, FailureNotifiesEveryRankAndPreservesTheFirstError) {
+  InitDeviceCommunicationCallback callback;
+  callback.Reset(3);
+  InitDeviceCommunicationResponse failed;
+  failed.result_status = Status(RET_RUNTIME_FAILED, "CP/DCP communicator initialization is not implemented");
+  ASSERT_TRUE(callback.Call(&failed, nullptr).OK());
+  EXPECT_EQ(callback.waiter->Cnt(), 2);
+  InitDeviceCommunicationResponse succeeded;
+  ASSERT_TRUE(callback.Call(&succeeded, nullptr).OK());
+  EXPECT_EQ(callback.waiter->Cnt(), 1);
+  failed.result_status = Status(RET_RUNTIME_FAILED, "another rank also failed");
+  ASSERT_TRUE(callback.Call(&failed, nullptr).OK());
+  ASSERT_EQ(callback.waiter->Cnt(), 0);
+  callback.Wait();
+  EXPECT_EQ(callback.init_status.GetCode(), RET_RUNTIME_FAILED);
+  EXPECT_EQ(callback.init_status.GetMessage(), "CP/DCP communicator initialization is not implemented");
+
+  // Match the wrapper's initialization for a later, successful invocation.
+  callback.init_status = Status();
+  callback.Reset(1);
+  ASSERT_TRUE(callback.Call(&succeeded, nullptr).OK());
+  ASSERT_EQ(callback.waiter->Cnt(), 0);
+  callback.Wait();
+  EXPECT_TRUE(callback.init_status.OK());
+}
+
+}  // namespace ksana_llm
+
+#ifdef ENABLE_DCU
+namespace ksana_llm {
+
+TEST(InitDeviceCommunicationCallableTest, ActualMissingCpOperationReturnsThroughTheResponseAndCallback) {
+  int device_count = 0;
+  GetDeviceCount(&device_count);
+  if (device_count < 1) GTEST_SKIP() << "No DCU device visible for the communication context";
+  SetDevice(0);
+  auto context = std::make_shared<Context>();
+  context->global = std::make_shared<GlobalContext>(2, 1, 1, nullptr, /*cp=*/2, /*dcp=*/1);
+  // One local context is sufficient: unsupported CP must fail before attempting
+  // any communicator, regardless of the requested multi-rank topology.
+  context->device = std::make_shared<DeviceContext>(1);
+  InitDeviceCommunicationCallable callable;
+  callable.SetContext(context);
+  InitDeviceCommunicationRequest request;
+  request.nccl_uid = {};
+  InitDeviceCommunicationResponse response;
+  ASSERT_TRUE(callable.Call(&request, &response, nullptr).OK());
+  ASSERT_EQ(response.result_status.GetCode(), RET_RUNTIME_FAILED);
+  EXPECT_NE(response.result_status.GetMessage().find("CP/DCP communicator initialization is not implemented"),
+            std::string::npos);
+  EXPECT_FALSE(context->device->ext->nccl_init_started_.load());
+  EXPECT_FALSE(context->device->ext->init_done_.load());
+
+  std::vector<uint8_t> bytes(1024);
+  size_t serialized_bytes = 0;
+  ASSERT_TRUE(response.Serialize(bytes.data(), &serialized_bytes).OK());
+  ASSERT_GT(serialized_bytes, 0u);
+  ASSERT_LE(serialized_bytes, bytes.size());
+  InitDeviceCommunicationResponse decoded;
+  ASSERT_TRUE(decoded.Deserialize(bytes.data()).OK());
+  InitDeviceCommunicationCallback callback;
+  callback.Reset(1);
+  ASSERT_TRUE(callback.Call(&decoded, nullptr).OK());
+  ASSERT_EQ(callback.waiter->Cnt(), 0);
+  callback.Wait();
+  EXPECT_EQ(callback.init_status.GetCode(), response.result_status.GetCode());
+  EXPECT_EQ(callback.init_status.GetMessage(), response.result_status.GetMessage());
+}
+
+}  // namespace ksana_llm
+#endif

@@ -513,12 +513,12 @@ Status DeepSeekV4DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
         // Compact this rank's chunk to the front; memcpy is safe (offset is 0 or >= chunk).
         if (token_offset > 0 && valid_tokens > 0) {
           MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>(),
-                      hidden_buffer_tensors_0[0].GetPtr<void>() + token_offset * row_bytes, valid_tokens * row_bytes,
+                      hidden_buffer_tensors_0[0].GetPtr<uint8_t>() + token_offset * row_bytes, valid_tokens * row_bytes,
                       MEMCPY_DEVICE_TO_DEVICE, stream);
         }
         // Zero-pad to equal chunks (ncclAllGather requirement); seq_len may not divide TP.
         if (valid_tokens < chunk) {
-          MemsetAsync(hidden_buffer_tensors_0[0].GetPtr<void>() + valid_tokens * row_bytes, 0,
+          MemsetAsync(hidden_buffer_tensors_0[0].GetPtr<uint8_t>() + valid_tokens * row_bytes, 0,
                       (chunk - valid_tokens) * row_bytes, stream);
         }
         hidden_buffer_tensors_0[0].shape = {chunk, hidden_units};

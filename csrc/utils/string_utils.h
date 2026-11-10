@@ -4,13 +4,26 @@
 #pragma once
 
 #include <chrono>
+#include <cstdio>
 #include <memory>
 #include <regex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace ksana_llm {
+
+namespace detail {
+
+template <typename T>
+inline T FormatArg(T value) {
+  return value;
+}
+
+inline const char* FormatArg(const std::string& value) { return value.c_str(); }
+
+}  // namespace detail
 
 template <typename... Args>
 inline std::string FormatStr(const std::string& format, Args... args) {
@@ -22,13 +35,13 @@ inline std::string FormatStr(const std::string& format, Args... args) {
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wformat-security"
 #endif
-  int size_s = std::snprintf(nullptr, 0, format.c_str(), args...) + 1;  // Extra space for '\0'
+  int size_s = std::snprintf(nullptr, 0, format.c_str(), detail::FormatArg(args)...) + 1;  // Extra space for '\0'
   if (size_s <= 0) {
     throw std::runtime_error("Error during formatting.");
   }
   auto size = static_cast<size_t>(size_s);
   auto buf = std::make_unique<char[]>(size);
-  std::snprintf(buf.get(), size, format.c_str(), args...);
+  std::snprintf(buf.get(), size, format.c_str(), detail::FormatArg(args)...);
 #if defined(_MSC_VER)
 #  pragma warning(pop)
 #elif defined(__GNUC__) || defined(__clang__)

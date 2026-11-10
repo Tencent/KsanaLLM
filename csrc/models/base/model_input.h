@@ -295,6 +295,11 @@ class ModelInput {
   Tensor dp_input_prefix_int32_tensor;       // device: prefix_kvlod (packed into input_pack_device_)
   Tensor dp_input_prefix_int32_host_tensor;  // host: prefix_kvlod [0, prefix_len_0, ...]
 #endif
+#ifdef ENABLE_DCU
+  // Stable per-input-slot offsets reused by eager attention in each PIECEWISE segment.
+  Tensor graph_dp_prefill_cu_seqlens_int32_tensor;
+  bool use_precomputed_dense_cu_seqlens = false;
+#endif
 
   // The 3-dimentional index position for multimodal rotarty embedding.
   Tensor dp_mrotary_embedding_pos;
@@ -305,6 +310,8 @@ class ModelInput {
   // Due to the presence of logits_custom_length and speculative_decoding, a single request may require extracting more
   // than one logit. In the standard case, only the last logit of each request needs to be retrieved
   Tensor logits_idx_uint64_tensor;
+  // Host mirror used to compose prompt-score rows with the batch-shared mapping.
+  std::vector<size_t> prompt_score_logits_idx_list;
 
   // Index mapping for batch shared
   // When multiple requests within a batch share the same prefix, their computation can be reused
@@ -508,6 +515,7 @@ class ModelInput {
   const BaseModelConfig* base_cfg_ = nullptr;
   RuntimeConfig runtime_config_;
   ConnectorConfig connector_config_;
+  bool token_id_compact_enabled_ = false;
 
   bool enable_blocked_multi_token_forwarding_kv_;
   bool use_flashinfer_for_decode_;

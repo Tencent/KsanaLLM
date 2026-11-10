@@ -16,7 +16,7 @@ namespace ksana_llm {
 
 void MLASharedAttentionMeta::Init(const RuntimeConfig& runtime_config, size_t decode_token_num_threshold, int rank) {
   const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
-#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN) || defined(ENABLE_DCU)
   if (base_cfg->mla == nullptr) {
     return;
   }
@@ -87,7 +87,7 @@ void MLASharedAttentionMeta::Init(const RuntimeConfig& runtime_config, size_t de
   // Leaving this CUDA-only (as on master) left chunk_kv_batch_starts_host unallocated on
   // KUNLUN, and PrepareChunkKV then wrote through the null host pointer -> coredump on the
   // first MLA prefill.
-#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN) || defined(ENABLE_DCU)
   max_chunked_kv_tokens = static_cast<int>(runtime_config.max_chunked_kv_tokens);
   // PCP: PrepareChunkKV packs flash_meta.slots (two per CP request) instead of dp_reqs when CP is
   // active, doubling the worst-case unit count these buffers must hold.

@@ -39,6 +39,12 @@ Status PytorchConfigParser::GetJsonConfig(const std::string& model_dir, nlohmann
     config_json["model_type"] = model_type;
   }
 
+  if (model_type == "gpt2_moe") {
+    KLLM_LOG_INFO << fmt::format("Reset model_type: {} to gpt_moe", model_type);
+    model_type = "gpt_moe";
+    config_json["model_type"] = model_type;
+  }
+
   // qwen3_5_text（纯文本 Qwen3.5 checkpoint）直接按 qwen3_5 分派。
   if (model_type == "qwen3_5_text") {
     model_type = "qwen3_5";

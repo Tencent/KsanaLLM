@@ -11,6 +11,7 @@ list(FILTER layers_SRCS EXCLUDE REGEX ".*/nvidia/.*.cpp")
 list(FILTER layers_SRCS EXCLUDE REGEX ".*/ascend/.*.cpp")
 list(FILTER layers_SRCS EXCLUDE REGEX ".*/zixiao/.*.cpp")
 list(FILTER layers_SRCS EXCLUDE REGEX ".*/kunlun/.*.cpp")
+list(FILTER layers_SRCS EXCLUDE REGEX ".*/hygon/.*.cpp")
 if(NOT WITH_CUDA)
   list(FILTER layers_SRCS EXCLUDE REGEX ".*/flashinfer_.*\\.cpp")
 endif()
@@ -65,11 +66,19 @@ if(WITH_KUNLUN)
   list(APPEND layers_kunlun_LIBS ${XPU_SHARED_LIBS})
 endif()
 
+set(layers_hygon_SRCS "")
+set(layers_hygon_LIBS "")
+if(WITH_DCU)
+  file(GLOB_RECURSE layers_hygon_SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/hygon/*.cpp)
+  list(FILTER layers_hygon_SRCS EXCLUDE REGEX ".*test.cpp")
+  list(APPEND layers_hygon_LIBS ${RCCL_LIBRARIES} DCU::hip_runtime)
+endif()
+
 add_library(layers STATIC ${layers_SRCS} ${layers_nvidia_SRCS} ${layers_ascend_SRCS}
-                          ${layers_zixiao_SRCS} ${layers_kunlun_SRCS})
+                          ${layers_zixiao_SRCS} ${layers_kunlun_SRCS} ${layers_hygon_SRCS})
 
 target_link_libraries(layers PUBLIC
-  kernels ${layers_nvidia_LIBS} ${layers_ascend_LIBS} ${layers_kunlun_LIBS}
+  kernels ${layers_nvidia_LIBS} ${layers_ascend_LIBS} ${layers_kunlun_LIBS} ${layers_hygon_LIBS}
   layer_progress_tracker pd_v2_layer_event_tracker
 )
 
@@ -82,6 +91,22 @@ if(WITH_ACL)
 endif()
 
 set(layers_test_common_DEPS layers runtime utils executor)
+
+if(WITH_DCU)
+  cpp_test(hygon_unsupported_layers_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/hygon/unsupported_layers_stub_test.cpp
+    DEPS ${layers_test_common_DEPS})
+  cpp_test(hygon_layers_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/hygon/hygon_layer_test.cpp
+    DEPS ${layers_test_common_DEPS})
+  if(WITH_TESTING)
+    set_tests_properties(hygon_layers_test PROPERTIES ENVIRONMENT "KSANA_HYGON_GEMM_BACKEND=rocblas")
+    add_test(NAME hygon_layers_hipblaslt_test
+      COMMAND hygon_layers_test --gtest_filter=HygonLayerTest.MatMulLayerTest)
+    set_tests_properties(hygon_layers_hipblaslt_test PROPERTIES
+      ENVIRONMENT "KSANA_HYGON_GEMM_BACKEND=hipblaslt")
+  endif()
+endif()
 
 cpp_test(matmul_layers_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/matmul_layer_test.cpp

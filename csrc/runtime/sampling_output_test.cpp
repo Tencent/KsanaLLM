@@ -383,5 +383,44 @@ TEST(SamplingOutputParserTest, SamplingOutputPoolSendQueueRoundTrip) {
   pool.Stop();
 }
 
+TEST(SamplingOutputTest, RequestErrorsRoundTrip) {
+  SamplingOutput src;
+  src.schedule_id = 42;
+  src.request_errors.emplace(1001, Status(RET_INFER_FAILED, "forward failed"));
+  src.request_errors.emplace(1002, Status(RET_RUNTIME_FAILED, "sampling failed"));
+
+  std::vector<uint8_t> buffer(SamplingOutputParser::GetSerializedSize(&src));
+  size_t bytes = buffer.size();
+  ASSERT_TRUE(SamplingOutputParser::SerializeSamplingOutput(&src, buffer.data(), &bytes).OK());
+  ASSERT_GT(bytes, 0u);
+
+  SamplingOutput dst;
+  ASSERT_TRUE(SamplingOutputParser::DeserializeSamplingOutput(buffer.data(), &dst).OK());
+  EXPECT_EQ(dst.schedule_id, src.schedule_id);
+  ASSERT_EQ(dst.request_errors.size(), 2u);
+  EXPECT_EQ(dst.request_errors.at(1001).GetCode(), RET_INFER_FAILED);
+  EXPECT_EQ(dst.request_errors.at(1001).GetMessage(), "forward failed");
+  EXPECT_EQ(dst.request_errors.at(1002).GetCode(), RET_RUNTIME_FAILED);
+  EXPECT_EQ(dst.request_errors.at(1002).GetMessage(), "sampling failed");
+}
+
+TEST(SamplingOutputTest, ReusedOutputClearsErrorsForBuildAheadAndEmptyMessages) {
+  SamplingOutput dst;
+  dst.request_errors.emplace(7, Status(RET_INFER_FAILED, "old failure"));
+  for (bool build_ahead : {true, false}) {
+    SamplingOutput src;
+    src.schedule_id = build_ahead ? 1 : 2;
+    if (build_ahead) src.build_ahead_tokens.emplace_back(8, 9);
+    std::vector<uint8_t> buffer(SamplingOutputParser::GetSerializedSize(&src));
+    size_t bytes = buffer.size();
+    ASSERT_TRUE(SamplingOutputParser::SerializeSamplingOutput(&src, buffer.data(), &bytes).OK());
+    ASSERT_TRUE(SamplingOutputParser::DeserializeSamplingOutput(buffer.data(), &dst).OK());
+    EXPECT_TRUE(dst.request_errors.empty());
+    EXPECT_EQ(dst.build_ahead_tokens, src.build_ahead_tokens);
+    EXPECT_EQ(dst.schedule_id, src.schedule_id);
+    dst.request_errors.emplace(7, Status(RET_INFER_FAILED, "old failure"));
+  }
+}
+
 }  // namespace
 }  // namespace ksana_llm

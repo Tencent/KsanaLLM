@@ -167,9 +167,10 @@ Status NewInternlm2WeightLoader::ProcessInterleavedQKV(const std::string &host_w
   // Shape: [num_kv_heads, 2 + num_key_value_groups, head_dim, hidden_size]
   in = in.view({num_kv_heads, 2 + num_key_value_groups, head_dim, -1});
   auto splits = torch::split(in, {num_key_value_groups, 1, 1}, 1);
-  auto query_states = splits[0].contiguous().view({num_kv_heads * num_key_value_groups * head_dim, weight_shape[1]});
-  auto key_states = splits[1].contiguous().view({num_kv_heads * head_dim, weight_shape[1]});
-  auto value_states = splits[2].contiguous().view({num_kv_heads * head_dim, weight_shape[1]});
+  auto query_states = splits[0].contiguous().view(
+      {num_kv_heads * num_key_value_groups * head_dim, static_cast<int64_t>(weight_shape[1])});
+  auto key_states = splits[1].contiguous().view({num_kv_heads * head_dim, static_cast<int64_t>(weight_shape[1])});
+  auto value_states = splits[2].contiguous().view({num_kv_heads * head_dim, static_cast<int64_t>(weight_shape[1])});
   in = torch::cat({query_states, key_states, value_states}, 0);
 
   std::string qkv_name;

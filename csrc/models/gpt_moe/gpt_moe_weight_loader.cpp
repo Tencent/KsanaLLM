@@ -81,13 +81,14 @@ Status GptMoeWeightLoader::load_attn_fused_qkv_proj(std::unordered_map<std::stri
     const size_t q_para_offset = dev_rank * q_size;
     const size_t kv_para_offset = dev_rank * qkv_pitch;
 
-    MemcpyAsync(qkv_proj_tensor.GetPtr<void>(), weight_tensor.GetPtr<void>() + q_para_offset, q_size,
+    MemcpyAsync(qkv_proj_tensor.GetPtr<void>(), static_cast<char*>(weight_tensor.GetPtr<void>()) + q_para_offset,
+                q_size, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+    MemcpyAsync(static_cast<char*>(qkv_proj_tensor.GetPtr<void>()) + q_size,
+                static_cast<char*>(weight_tensor.GetPtr<void>()) + q_size * tp_ + kv_para_offset, qkv_pitch,
                 MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
-    MemcpyAsync(qkv_proj_tensor.GetPtr<void>() + q_size, weight_tensor.GetPtr<void>() + q_size * tp_ + kv_para_offset,
+    MemcpyAsync(static_cast<char*>(qkv_proj_tensor.GetPtr<void>()) + q_size + qkv_pitch,
+                static_cast<char*>(weight_tensor.GetPtr<void>()) + kv_para_offset + (q_size + qkv_pitch) * tp_,
                 qkv_pitch, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
-    MemcpyAsync(qkv_proj_tensor.GetPtr<void>() + q_size + qkv_pitch,
-                weight_tensor.GetPtr<void>() + kv_para_offset + (q_size + qkv_pitch) * tp_, qkv_pitch,
-                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
     device_model_weights[weight_name] = qkv_proj_tensor;
   }
@@ -244,7 +245,8 @@ Status GptMoeWeightLoader::PostProcessModelWeights(std::unordered_map<std::strin
   for (auto& [weight_name, dev_tensor] : dev_weights_map) {
     if (!CheckWeightNameMatched(weight_name, {".weight_scale", ".input_scale"}, MatchMode::PartialMatch) &&
         dev_tensor.dtype == TYPE_FP32) {
-      common_weight_loader_->CastDeviceTensorType(dev_tensor, gpt_moe_config->weight_data_type, dev_rank);
+      STATUS_CHECK_RETURN(
+          common_weight_loader_->CastDeviceTensorType(dev_tensor, gpt_moe_config->weight_data_type, dev_rank));
     }
   }
 

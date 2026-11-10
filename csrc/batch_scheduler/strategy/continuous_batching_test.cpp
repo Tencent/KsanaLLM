@@ -16,10 +16,11 @@
 #include "batch_scheduler/event_driven_scheduler/workload_balance/basic_workload_balancer.h"
 #include "cache_manager/block_allocator/block_allocator_manager.h"
 #include "cache_manager/cache_manager_interface.h"
-#include "cache_manager/prefix_cache_manager.h"
 #include "cache_manager/default_cache_manager.h"
+#include "cache_manager/prefix_cache_manager.h"
 #include "profiler/timer.h"
 #include "runtime/infer_stage.h"
+#include "runtime/prompt_score.h"
 #include "transfer/transfer_engine.h"
 #include "utils/memory_allocator.h"
 #include "utils/ret_code.h"
@@ -986,6 +987,152 @@ class ControllableCacheManager : public CacheManagerInterface {
   bool allocate_ok = false;
   size_t allocate_calls = 0;
 };
+
+class ContinuousBatchingPromptScoreTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    InitLoguru();
+    config_.enable_async = true;
+    config_.enable_prompt_score_pipeline = true;
+    config_.split_fuse_token_num = 0;
+    config_.max_batch_size = 8;
+    config_.max_token_len = 64;
+    config_.max_step_token_num = 64;
+    config_.max_decode_tokens_per_req = 1;
+    runtime_.parallel_basic_config.tensor_parallel_size = 1;
+    if (!CanUseCompactTokenId(config_, runtime_)) {
+      GTEST_SKIP() << "The active backend has no compact prompt-score implementation.";
+    }
+    strategy_ = std::make_shared<ContinuousBatchingStrategyTest>(config_, runtime_);
+    ASSERT_TRUE(strategy_->prompt_score_pipeline_available_);
+    strategy_->SetConnectorRole(GroupRole::NONE);
+    pool_ = std::make_shared<ScheduleOutputPool>();
+    state_ = std::make_shared<BatchState>(0, config_, pool_);
+    strategy_->SetBatchState(state_);
+    cache_ = std::make_shared<ControllableCacheManager>();
+    cache_->usable_blocks = 1024;
+    cache_->allocate_ok = true;
+    strategy_->SetCacheManager(cache_);
+    strategy_->SetSharedCounter(std::make_shared<SchedulerSharedCounter>(1));
+    ticks_ = std::make_shared<SchedulerTickTok>(1);
+    SchedulerTickTok::SetThreadIndex(0);
+    strategy_->SetSchedulerTickTok(ticks_);
+    strategy_->SetDataParaGroupId(0);
+    state_->ResetInfoBeforeSchedule();
+    const auto score = MakeRequest(0, /*prompt_score=*/true);
+    ASSERT_EQ(score->logits_custom_length, 1u);
+    ASSERT_EQ(score->request_target.size(), 1u);
+    ASSERT_TRUE(score->request_target.at("logits").cutoff_layer.empty());
+    ASSERT_TRUE(CanUseCompactPromptScore(score->request_target, &score->sampling_config));
+    ASSERT_TRUE(strategy_->IsCompactPromptScoreRequest(score));
+  }
+
+  std::shared_ptr<InferRequest> MakeRequest(int64_t id, bool prompt_score) {
+    auto input = std::make_shared<KsanaPythonInput>();
+    input->input_tokens = {1, 2, 3, 4};
+    input->sampling_config.max_new_tokens = prompt_score ? 1 : 2;
+    if (prompt_score) {
+      input->request_target["logits"].token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+      input->request_target["logits"].slice_pos = {{0, 0}};
+      input->request_target["logits"].cutoff_layer.clear();
+    }
+    // Request keeps target/embedding references into the Python input.
+    inputs_.push_back(input);
+    auto context = std::make_shared<std::unordered_map<std::string, std::string>>();
+    auto request = std::make_shared<Request>(input, context);
+    requests_.push_back(request);
+    auto req = std::make_shared<InferRequest>(request, 0);
+    req->req_id = id;
+    req->block_token_num = 16;
+    req->attn_dp_group_id = 0;
+    req->output_tokens = req->input_tokens;
+    req->ResetPrefillingTokens();
+    return req;
+  }
+
+  void LaunchPrefill(const std::shared_ptr<InferRequest>& req, size_t token_count) {
+    auto workload = req->GetRemainingWorkload();
+    workload.prefill_token_num = token_count;
+    req->SetPlanningWorkload(workload);
+    req->SetPlanningTask();
+    req->LaunchPlanningTask();
+    state_->decoding_queue.push_back(req);
+  }
+
+  void UpdatePipelineDecision() {
+    strategy_->prompt_score_pipeline_active_this_schedule_ = strategy_->ShouldPipelinePromptScores();
+    strategy_->prompt_score_pipeline_draining_this_schedule_ = strategy_->ShouldDrainPromptScorePipelineForFairness();
+  }
+
+  std::vector<std::shared_ptr<KsanaPythonInput>> inputs_;
+  BatchSchedulerConfig config_;
+  RuntimeConfig runtime_;
+  std::shared_ptr<ScheduleOutputPool> pool_;
+  std::shared_ptr<BatchState> state_;
+  std::shared_ptr<ControllableCacheManager> cache_;
+  std::shared_ptr<SchedulerTickTok> ticks_;
+  std::shared_ptr<ContinuousBatchingStrategyTest> strategy_;
+  std::vector<std::shared_ptr<Request>> requests_;
+};
+
+TEST_F(ContinuousBatchingPromptScoreTest, OrdinaryRequestDrainsInflightScoresBeforeNewScoreAdmission) {
+  auto inflight = MakeRequest(1, /*prompt_score=*/true);
+  ASSERT_TRUE(strategy_->IsCompactPromptScoreRequest(inflight));
+  LaunchPrefill(inflight, inflight->input_tokens.size());
+  ASSERT_TRUE(inflight->HasInflightTask());
+  ASSERT_EQ(inflight->GetRemainingWorkload().prefill_token_num, 0u);
+  auto ordinary = MakeRequest(2, /*prompt_score=*/false);
+  ASSERT_FALSE(strategy_->IsCompactPromptScoreRequest(ordinary));
+  state_->waiting_queue = {ordinary};
+
+  // New scoring arrivals must not keep the pipeline full ahead of ordinary work.
+  for (int64_t id = 3; id < 6; ++id) {
+    auto score = MakeRequest(id, /*prompt_score=*/true);
+    ASSERT_TRUE(strategy_->IsCompactPromptScoreRequest(score));
+    state_->waiting_queue.push_back(score);
+    UpdatePipelineDecision();
+    ASSERT_TRUE(strategy_->prompt_score_pipeline_active_this_schedule_);
+    ASSERT_TRUE(strategy_->prompt_score_pipeline_draining_this_schedule_);
+    strategy_->ProcessWaitingQueue();
+    EXPECT_TRUE(state_->schedule_output->running_reqs.empty());
+    EXPECT_EQ(state_->waiting_queue.front(), ordinary);
+    EXPECT_EQ(cache_->allocate_calls, 0u);
+  }
+
+  // Model the completed score leaving the decoding queue. Ordinary work now
+  // leads the next batch, and incompatible compact work remains queued.
+  state_->decoding_queue.clear();
+  state_->ResetInfoBeforeSchedule();
+  ticks_->Reset();
+  UpdatePipelineDecision();
+  EXPECT_FALSE(strategy_->prompt_score_pipeline_active_this_schedule_);
+  EXPECT_FALSE(strategy_->prompt_score_pipeline_draining_this_schedule_);
+  strategy_->ProcessWaitingQueue();
+  ASSERT_EQ(state_->schedule_output->running_reqs.size(), 1u);
+  EXPECT_EQ(state_->schedule_output->running_reqs.front(), ordinary);
+  EXPECT_EQ(state_->waiting_queue.size(), 3u);
+  EXPECT_EQ(cache_->allocate_calls, 1u);
+}
+
+TEST_F(ContinuousBatchingPromptScoreTest, IncompletePrefillAndOrdinaryInflightKeepSerialScheduling) {
+  auto score = MakeRequest(1, /*prompt_score=*/true);
+  ASSERT_TRUE(strategy_->IsCompactPromptScoreRequest(score));
+  LaunchPrefill(score, score->input_tokens.size() - 1);
+  ASSERT_GT(score->GetRemainingWorkload().prefill_token_num, 0u);
+  EXPECT_FALSE(strategy_->ShouldPipelinePromptScores());
+
+  state_->decoding_queue.clear();
+  auto ordinary = MakeRequest(2, /*prompt_score=*/false);
+  ASSERT_FALSE(strategy_->IsCompactPromptScoreRequest(ordinary));
+  LaunchPrefill(ordinary, ordinary->input_tokens.size());
+  EXPECT_FALSE(strategy_->ShouldPipelinePromptScores());
+
+  state_->decoding_queue.clear();
+  auto complete_score = MakeRequest(3, /*prompt_score=*/true);
+  ASSERT_TRUE(strategy_->IsCompactPromptScoreRequest(complete_score));
+  LaunchPrefill(complete_score, complete_score->input_tokens.size());
+  EXPECT_TRUE(strategy_->ShouldPipelinePromptScores());
+}
 
 std::shared_ptr<InferRequest> MakeBlockedDecodeRequest(int64_t req_id,
                                                        const std::shared_ptr<CacheManagerInterface>& cache_manager) {

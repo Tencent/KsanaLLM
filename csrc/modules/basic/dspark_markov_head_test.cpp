@@ -74,6 +74,9 @@ class DSparkMarkovHeadTest : public testing::TestWithParam<bool> {
 // Full-path Forward with tp=1 (model_comm_ is null so AllGathers are skipped).
 // Verifies embed lookup + w2 matmul + out = cast<float>(bf16 logits) + bias against a CPU reference.
 TEST_P(DSparkMarkovHeadTest, ForwardBf16Tp1) {
+#ifdef ENABLE_DCU
+  GTEST_SKIP() << "DSpark Markov embedding lookup is not implemented on DCU.";
+#endif
   SetDevice(0);
   buffer_mgr.SetRank(0);
 
@@ -149,7 +152,11 @@ TEST_P(DSparkMarkovHeadTest, ForwardBf16Tp1) {
     std::memcpy(&f, &bits, sizeof(f));
     return f;
 #else
+#  ifdef ENABLE_DCU
+    return hygon_test::ToFloat(hygon_test::FromFloat<bfloat16>(f));
+#  else
     return static_cast<float>(static_cast<bfloat16>(f));
+#  endif
 #endif
   };
   for (size_t b = 0; b < B; b++) {

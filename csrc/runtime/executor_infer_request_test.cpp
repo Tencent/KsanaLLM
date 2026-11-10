@@ -197,12 +197,14 @@ constexpr size_t kOtherDpGroup = 1;
 
 TEST_F(ExecutorInferRequestTest, ForwardStaticFieldsInitializedOnFirstCall) {
   auto req = CreateReq(/*req_id=*/200);
+  req->internal_warmup = InternalWarmupType::GRAPH_WARMUP;
   req->request_target["logits"] = TargetDescribe{};
 
   ForwardRequest* fr = req->GetForwardRequest(kOtherDpGroup, /*attn_dp_rank_id=*/0, /*layer_num=*/2);
   ASSERT_NE(fr, nullptr);
 
   EXPECT_EQ(fr->req_id, 200);
+  EXPECT_EQ(fr->internal_warmup, InternalWarmupType::GRAPH_WARMUP);
   EXPECT_EQ(fr->logits_custom_length, req->logits_custom_length);
   EXPECT_EQ(fr->attn_dp_group_id, 0u);
 

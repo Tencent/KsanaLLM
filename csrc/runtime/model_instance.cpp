@@ -164,6 +164,10 @@ void ModelInstance::SetBlockCacheLayout(std::shared_ptr<BaseModelCacheLayout> bl
 
 float* ModelInstance::GetLogitsPtr() { return model_instance_->GetLogitsPtr(); }
 
+float* ModelInstance::GetPromptScoresPtr() { return model_instance_->GetPromptScoresPtr(); }
+
+size_t ModelInstance::GetPromptScoresCapacity() const { return model_instance_->GetPromptScoresCapacity(); }
+
 Status ModelInstance::Forward(std::shared_ptr<BaseWeight> weight, InferStage stage,
                               std::vector<ForwardRequest>& forward_reqs, HiddenUnitDeviceBuffer* hidden_unit,
                               RunMode run_mode, size_t model_input_slot, const int64_t* prev_ring_dev,

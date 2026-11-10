@@ -121,6 +121,18 @@ enum RetCode {
   // Undefined reference error.
   RET_UNDEFINED_REFERENCE = 3012,
 
+  // Static graph capture is unavailable on the selected backend/runtime.
+  RET_GRAPH_CAPTURE_NOT_SUPPORTED = 3013,
+
+  // A forbidden or nested operation invalidated the active graph capture.
+  RET_GRAPH_CAPTURE_FORBIDDEN_API = 3014,
+
+  // The backend failed while constructing a device graph.
+  RET_GRAPH_CAPTURE_FAILED = 3015,
+
+  // The backend failed while launching a captured device graph.
+  RET_GRAPH_REPLAY_FAILED = 3016,
+
   // ====== Pluging status code 40XX======
 
   // ====== Other status code 50XX======
@@ -133,5 +145,10 @@ enum RetCode {
   // ====== An unknow error status code 60XX======
   RET_INTERNAL_UNKNOWN_ERROR = 6000,
 };
+
+inline bool IsRecoverableGraphCaptureError(RetCode code) {
+  return code == RET_GRAPH_CAPTURE_NOT_SUPPORTED || code == RET_GRAPH_CAPTURE_FORBIDDEN_API ||
+         code == RET_GRAPH_CAPTURE_FAILED;
+}
 
 }  // namespace ksana_llm

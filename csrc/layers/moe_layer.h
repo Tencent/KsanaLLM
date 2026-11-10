@@ -3,7 +3,9 @@
 #pragma once
 #include <type_traits>
 
-#include "csrc/utils/nvidia/workspace.h"
+#ifndef ENABLE_DCU
+#  include "csrc/utils/nvidia/workspace.h"
+#endif
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/cutlass_extensions/gemm_configs.h"
 #  include "csrc/kernels/nvidia/moe/expert_map/expert_map.h"
@@ -216,6 +218,30 @@ class MoeLayer : public BaseMoeLayer {
   std::shared_ptr<llm_kernels::nvidia::moe::ExpertMap> expert_map_;
 
   std::shared_ptr<ExpertParallelManager> expert_parallel_manager_;
+};
+#endif
+
+#ifdef ENABLE_DCU
+// DCU keeps the same public MoeLayer contract as CUDA, while the private
+// implementation is AITER-specific and intentionally contains no NVIDIA
+// types. The DCU implementation supports the fp16, softmax/top-k, GELU expert
+// layout used by gpt_moe.
+class MoeLayer : public BaseMoeLayer {
+ public:
+  Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
+              std::shared_ptr<Context> context, int rank) override;
+  void SetExpertParallelManager(std::shared_ptr<ExpertParallelManager> expert_parallel_manager) override;
+  size_t GetWorkspaceSize() override;
+  Status SetWorkspaceBuffer(const std::shared_ptr<Tensor>& workspace_buffer) override;
+  Status Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) override;
+  Status PreprocessWeights(Tensor* w1, Tensor* w2) override;
+  Status Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,
+                 const Tensor* eplb_map, Tensor* output, Tensor* workspace, const Tensor* e_score_bias = nullptr,
+                 const Tensor* input_ids = nullptr, const LayerExecContext& exec_ctx = {}) override;
+
+ private:
+  std::shared_ptr<ExpertParallelManager> expert_parallel_manager_;
+  bool weights_shuffled_{false};
 };
 #endif
 }  // namespace ksana_llm

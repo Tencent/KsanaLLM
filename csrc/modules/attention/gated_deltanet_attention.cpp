@@ -671,6 +671,20 @@ Status GatedDeltaNetAttention::Forward(std::vector<Tensor>& hidden_buffer_tensor
   return Status();
 }
 
+#else
+
+// The projection/workspace layouts above are backend implementations. Keep the
+// interface linkable on other devices without claiming a GDN execution path.
+GatedDeltaNetAttention::GatedDeltaNetAttention(int layer_idx, LayerCreationContext&, ModelCreationConfig&)
+    : layer_idx_(layer_idx) {
+  KLLM_THROW("GatedDeltaNet attention is not implemented by this backend.");
+}
+
+Status GatedDeltaNetAttention::Forward(std::vector<Tensor>&, std::vector<Tensor>&, ForwardingContext&,
+                                       Qwen35SharedAttentionMeta&, Qwen35FlashAttentionMeta&) {
+  return Status(RET_NOT_IMPLEMENTED, "GatedDeltaNet attention is not implemented by this backend.");
+}
+
 #endif  // ENABLE_CUDA / ENABLE_KUNLUN
 
 }  // namespace ksana_llm

@@ -259,7 +259,19 @@ if __name__ == '__main__':
 
     # Start service process.
     print("[engine] all executors spawned, starting service...", flush=True)
-    service.start()
+    try:
+        service.start()
+    except Exception:
+        # A failed model/Graph startup must not leave Python's exit handler
+        # waiting for executor children that are still serving their IPC loop.
+        for ctx in processes_list:
+            for process in ctx.processes:
+                if process.is_alive():
+                    process.terminate()
+        for ctx in processes_list:
+            for process in ctx.processes:
+                process.join()
+        raise
 
     if getattr(engine_args, "model_perf_profile_tool", "none") == "nsys":
         nsys_dir = os.path.join(engine_args.model_perf_output_dir, "nsys")
