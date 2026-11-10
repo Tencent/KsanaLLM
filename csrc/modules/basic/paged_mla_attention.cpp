@@ -110,6 +110,7 @@ Status PagedMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
     inputs.block_table_host = page_meta.block_table_host.empty() ? nullptr : page_meta.block_table_host.data();
     inputs.block_table_host_count = page_meta.block_table_host.size();
 #ifdef ENABLE_KUNLUN
+    inputs.q_seq_len = page_meta.q_seq_len;
     auto* kpool = page_meta.GetKpool();
     if (kpool != nullptr && kpool->kunlun_sparse_decode.max_seq_len > 0) {
       inputs.kunlun_decode_meta = &kpool->kunlun_sparse_decode;

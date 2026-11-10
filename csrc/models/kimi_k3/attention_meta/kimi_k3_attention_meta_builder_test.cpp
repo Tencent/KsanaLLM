@@ -827,6 +827,23 @@ TEST_F(KimiK3AttentionMetaBuilderTest, SharedInit_PopulatesTensorsAndOffsets) {
   EXPECT_EQ(kimi_shared.mamba_state_buffer.location, MemoryLocation::LOCATION_DEVICE);
 }
 
+// The speculative draft slot does not run KDA. Skipping the state buffer must
+// leave the small index tensors in place and allocate no device state bytes.
+TEST_F(KimiK3AttentionMetaBuilderTest, SharedInit_SkipsMambaStateWhenDisabled) {
+  auto block = std::make_shared<FakeBlockCacheLayout>();
+  auto model_layout = std::make_shared<FakeModelCacheLayout>(block);
+  runtime_config_.max_batch_size = 8;
+  runtime_config_.max_pp_batch_num = 2;
+
+  KimiK3SharedAttentionMeta kimi_shared;
+  kimi_shared.Init(runtime_config_, /*layer_num_on_node=*/2, /*rank=*/0, model_layout,
+                   /*allocate_mamba_state=*/false);
+
+  EXPECT_EQ(kimi_shared.mamba_state_buffer.GetElementNumber(), 0u);
+  EXPECT_EQ(kimi_shared.state_indices_tensor.shape, (std::vector<size_t>{8}));
+  EXPECT_EQ(kimi_shared.layer_num_on_node, 2);
+}
+
 // conv k_offset != v_offset -> Init must throw on the first layer's conv check.
 TEST_F(KimiK3AttentionMetaBuilderTest, SharedInit_ConvOffsetMismatchThrows) {
   auto block = std::make_shared<FakeBlockCacheLayout>();

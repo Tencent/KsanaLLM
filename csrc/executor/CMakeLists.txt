@@ -43,6 +43,11 @@ cpp_test(executor_request_manager_test
 set(EXECUTOR_TEST_DEPS executor batch_scheduler runtime device utils
     ipc distributed connector transfer engine
     models model_loader cache_manager samplers configure service supervisor)
+if(WITH_KUNLUN)
+  cpp_test(model_executor_mtp_layout_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/model_executor_mtp_layout_test.cpp
+    DEPS ${EXECUTOR_TEST_DEPS})
+endif()
 cpp_test(global_cache_put_worker_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/global_cache_put_worker_test.cpp
   DEPS ${EXECUTOR_TEST_DEPS})

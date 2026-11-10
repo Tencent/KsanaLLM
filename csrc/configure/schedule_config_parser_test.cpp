@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -1277,7 +1278,7 @@ TEST_F(ScheduleConfigParserTest, NonDSv4ChunkPrefillSkipsCheck) {
 #ifdef ENABLE_KUNLUN
 TEST_F(ScheduleConfigParserTest, KunlunSparseKvDtypeFallbackWarnsOnlyForExplicitRequests) {
   for (const DataType weight_dtype : {TYPE_BF16, TYPE_FP16}) {
-    for (const std::string requested : {"auto", "bf16", "fp8_ds_mla", "fp8_e4m3", "fp8_e5m2"}) {
+    for (const std::string requested : {"auto", "bf16", "int8", "fp8_ds_mla", "fp8_e4m3", "fp8_e5m2"}) {
       SCOPED_TRACE(GetTypeString(weight_dtype) + "/" + requested);
       parser_->Reset();
       const std::string yaml_path = CreateHpcAttentionYamlConfig("auto", 16, requested);
@@ -1309,7 +1310,7 @@ TEST_F(ScheduleConfigParserTest, KunlunSparseKvDtypeFallbackWarnsOnlyForExplicit
         EXPECT_NE(capture.messages[0].second.find(requested + " -> auto -> " + GetTypeString(weight_dtype)),
                   std::string::npos);
         EXPECT_NE(capture.messages[0].second.find("16-bit latent"), std::string::npos);
-        EXPECT_NE(capture.messages[0].second.find("fp8 page layout"), std::string::npos);
+        EXPECT_NE(capture.messages[0].second.find("int8 mixed row"), std::string::npos);
       }
       // Re-resolving the resulting auto config must not emit another warning.
       parser_->UpdateMembers("", *model_config);
@@ -4382,7 +4383,8 @@ TEST_F(ScheduleConfigParserTest, KdaEagle3DisablesPrefixCache) {
   model_config->num_key_value_heads = 1;
   model_config->use_linear_attn = true;
   model_config->mla = &model_config->mla_config;
-  KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
+  // Process lifetime: model_config / parser_ are kept past this function, so a stack config would dangle.
+  static KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
   model_config->kimi_linear = &kda_cfg;
   // eagle3_step_num 只在发现 draft checkpoint 时才保留（否则会被清零，守卫也就不会触发）；
   // UpdateModelConfig 按 model_dir 去找 draft config，两处都得指向同一份，几何要和假 draft 对齐。
@@ -4421,7 +4423,8 @@ TEST_F(ScheduleConfigParserTest, KdaPtpDisablesPrefixCache) {
   model_config->use_linear_attn = true;
   model_config->mla = &model_config->mla_config;
   model_config->ptp_step_num = 2;  // PTP 步数来自模型配置，不是 yaml
-  KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
+  // Process lifetime: model_config / parser_ are kept past this function, so a stack config would dangle.
+  static KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
   model_config->kimi_linear = &kda_cfg;
 
   ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
@@ -4452,7 +4455,8 @@ TEST_F(ScheduleConfigParserTest, KdaWithoutMlaRaisesBlockTo256AndKeepsPrefixCach
   model_config->num_nextn_predict_layers = 1;
   model_config->use_linear_attn = true;
   model_config->mla = nullptr;  // 纯 linear-attn：FA2 paged，块必须 %256==0
-  KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
+  // Process lifetime: model_config / parser_ are kept past this function, so a stack config would dangle.
+  static KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
   model_config->kimi_linear = &kda_cfg;
 
   ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
@@ -4485,7 +4489,8 @@ TEST_F(ScheduleConfigParserTest, KdaMtpKeepsPrefixCache) {
   model_config->num_nextn_predict_layers = 1;         // 否则 mtp_step_num 会被清零
   model_config->use_linear_attn = true;
   model_config->mla = &model_config->mla_config;      // KDA 家族是 MLA 混合模型（paged 走 flash_mla）
-  KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
+  // Process lifetime: model_config / parser_ are kept past this function, so a stack config would dangle.
+  static KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
   model_config->kimi_linear = &kda_cfg;
 
   ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
@@ -4539,7 +4544,8 @@ TEST_F(ScheduleConfigParserTest, LinearAttnDisablesFlexibleCache) {
   model_config->num_key_value_heads = 1;
   model_config->use_linear_attn = true;
   model_config->mla = &model_config->mla_config;      // KDA 家族是 MLA 混合模型
-  KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
+  // Process lifetime: model_config / parser_ are kept past this function, so a stack config would dangle.
+  static KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
   model_config->kimi_linear = &kda_cfg;
 
   ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
@@ -4549,5 +4555,65 @@ TEST_F(ScheduleConfigParserTest, LinearAttnDisablesFlexibleCache) {
   ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
   EXPECT_EQ(cache_config.min_flexible_cache_num, 0u) << "linear-attn 下 flexible cache 必须被关闭";
 }
+
+#ifdef ENABLE_KUNLUN
+TEST_F(ScheduleConfigParserTest, KdaMtpGraphRestrictionKeepsOrdinaryModesAndTokenLimits) {
+  EnvGuard g_graph("XMLIR_FORCE_USE_XPU_GRAPH");
+  // Process lifetime on purpose: parser_ is a fixture member, so it outlives this function and still holds the
+  // ModelConfig (and through it this pointer) when TearDown runs. A stack config here is read after its scope ended
+  // and corrupts the heap instead of failing an assertion.
+  static KimiLinearAttnConfig kda = MakeKdaGuardConfig();
+  const std::vector<std::tuple<size_t, bool, size_t>> modes = {
+      {0, true, 0}, {2, true, 0}, {2, false, 0}, {2, true, 8192}};
+  for (const auto &[mtp_steps, has_kda, split_fuse] : modes) {
+    SCOPED_TRACE(::testing::Message() << "mtp_step_num=" << mtp_steps << " has_kda=" << has_kda
+                                      << " split_fuse_token_num=" << split_fuse);
+    unsetenv("XMLIR_FORCE_USE_XPU_GRAPH");
+    parser_ = std::make_shared<ScheduleConfigParser>();
+    const std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(true, nullptr, false, false, split_fuse);
+    std::ifstream input(yaml_path);
+    std::string yaml{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    const std::string token_limit = "    max_token_len: 4096\n";
+    const std::string step_limit = "    max_step_tokens: 4096\n";
+    const size_t token_pos = yaml.find(token_limit);
+    ASSERT_NE(token_pos, std::string::npos) << "template changed, missing: " << token_limit;
+    yaml.replace(token_pos, token_limit.size(),
+                 "    max_token_len: 147456\n    mtp_step_num: " + std::to_string(mtp_steps) + "\n");
+    const size_t step_pos = yaml.find(step_limit);
+    ASSERT_NE(step_pos, std::string::npos) << "template changed, missing: " << step_limit;
+    yaml.replace(step_pos, step_limit.size(), "    max_step_tokens: 12288\n");
+    {
+      std::ofstream file(yaml_path);
+      file << yaml;
+    }
+    YamlReader reader;
+    ASSERT_TRUE(reader.LoadFile(yaml_path).OK());
+    auto config = MakeDenseModelConfig();
+    config->num_key_value_heads = 1;
+    config->max_training_seq_len = 147456;
+    config->num_nextn_predict_layers = 1;
+    config->use_linear_attn = true;
+    config->mla = &config->mla_config;
+    config->kimi_linear = has_kda ? &kda : nullptr;
+    ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *config).OK());
+    ASSERT_TRUE(parser_->UpdateModelConfig(*config).OK());
+    RuntimeConfig runtime;
+    BatchSchedulerConfig batch;
+    ASSERT_TRUE(parser_->GetRuntimeConfig(runtime).OK());
+    ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch).OK());
+    // Only the cases the parser must force off are asserted here. Whether the graph stays available elsewhere
+    // depends on the device/driver the test happens to run on, so asserting it would make the case machine-bound.
+    if ((mtp_steps > 0 && has_kda) || split_fuse > 0) {
+      EXPECT_FALSE(runtime.enable_cuda_graph) << "graph must be off for this configuration";
+      EXPECT_TRUE(runtime.cuda_graph_bs.empty()) << "a disabled graph must not keep a capture batch list";
+    }
+    // Token limits are platform independent: the case exists to prove the restriction leaves them alone.
+    EXPECT_EQ(batch.max_token_len, 147456u);
+    EXPECT_EQ(batch.split_fuse_token_num, split_fuse);
+    // The baseline parser expands max_step_tokens to max_token_len when split-fuse is disabled.
+    EXPECT_EQ(runtime.max_step_token_num, split_fuse > 0 ? 12288u : 147456u);
+  }
+}
+#endif
 
 }  // namespace ksana_llm

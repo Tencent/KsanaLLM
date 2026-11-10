@@ -3,6 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include <cassert>
+
 #include "layers/kda_attention_layer.h"
 #include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta.h"
 
@@ -34,15 +36,26 @@ struct KimiK3SharedAttentionMeta : public DeepSeekV3SharedAttentionMeta {
   // Per-layer values are offsets at Init, resolved to pointers at Prepare time.
   Tensor layer_mamba_kv_cache_ptr_tensor;  // HOST, INT64, [1 + 2 * layer_num_on_node]
 
-  // A slot index s returned by the resource covers slots [s * decode_token_num, (s + 1) * decode_token_num).
-  Tensor mamba_state_buffer;  // DEVICE, BYTES, [slot_pool_capacity, decode_token_num, block_cache_size]
+  // Logical slots map to physical groups through SlotGroupBaseRow; each group holds decode_token_num versions.
+  Tensor mamba_state_buffer;  // DEVICE, BYTES, [slot_pool_capacity + reserve, decode_token_num, block_cache_size]
+
+  // Kunlun MTP reserves a physical group for the vendor's row-0 sentinel, without removing a logical slot.
+  int32_t state_group_reserve{0};
+  int32_t SlotGroupBaseRow(int slot_id) const {
+    // Debug-only: the caller passes a logical slot, the offset comes from the reserve, and rows are
+    // (capacity + reserve). Any of the three being off silently addresses another slot's state.
+    assert(slot_id >= 0 && (mamba_state_buffer.shape.empty() ||
+                            static_cast<size_t>(slot_id) + static_cast<size_t>(state_group_reserve) <
+                                mamba_state_buffer.shape[0]));
+    return (slot_id + state_group_reserve) * static_cast<int32_t>(mamba_state_buffer.shape[1]);
+  }
 
   // Reuse slot resource from the deepseek-v4 compressor, plus the first-forward latch.
   KimiK3CompressorSlotResource* slot_resource_ = nullptr;
 
   // state 快照（prefix cache）：任务表由 builder 每步填，首个 KDA 层 restore、末个 publish。
   struct KdaSnapshotTask {
-    int32_t working_slot;  // working 槽号（KDA 无 NULL 哨兵，0 是合法槽）
+    int32_t working_slot;  // working 池的绝对版本行号；Kunlun MTP 保留物理第 0 组
     int32_t swa_mem_id;    // 快照池 mem block id（>=0）
     // 多版本布局里要搬的版本行；KDA 走 slot-major（任务表已写绝对行号），恒 0，
     // 字段保留供后续按版本行取源。
@@ -55,8 +68,10 @@ struct KimiK3SharedAttentionMeta : public DeepSeekV3SharedAttentionMeta {
   void* swa_snapshot_base = nullptr;                    // 快照池 base（每步从请求的 SWA 基址刷新）
   Tensor snapshot_tasks_buf;                            // DEVICE INT32 [max_batch_size, 3]；特性关时不分配
 
+  // allocate_mamba_state is false on the speculative draft slot. NextN does not run
+  // KDA, and that slot's builder returns before touching this buffer.
   virtual void Init(const RuntimeConfig& runtime_config, int layer_num_on_node, int rank,
-                    std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+                    std::shared_ptr<BaseModelCacheLayout> block_cache_layout, bool allocate_mamba_state = true);
 };
 
 struct KimiK3FlashAttentionMeta : public DeepSeekV3FlashAttentionMeta {
@@ -85,6 +100,7 @@ struct KimiK3PagedAttentionMeta : public DeepSeekV3PagedAttentionMeta {
   // Chain destination request groups and packed sequence offsets.
   Tensor state_group_indices_tensor;  // [batch], int32, device
   std::vector<int32_t> state_group_indices_host;
+  std::vector<int32_t> state_group_base_rows_host;  // Physical group heads for the Kunlun chain row plan.
   Tensor cu_seqlens_tensor;  // view into verify_cu_seqlens_tensor, [batch + 1]
   std::vector<uint64_t> cu_seqlens_host;
 

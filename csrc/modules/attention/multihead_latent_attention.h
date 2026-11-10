@@ -3,6 +3,10 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
 #include "configure/environment.h"
 #include "models/common/common_model.h"
 #include "utils/status.h"
@@ -138,6 +142,14 @@ class MultiHeadLatentAttention {
   std::shared_ptr<Layernorm> q_a_layernorms_;
   std::shared_ptr<SparseMlaIndexer> sparse_mla_indexer_;
   std::unique_ptr<MlaOutputGateLayer> mla_output_gate_;
+
+  // True only on the first NextN layer when index_share_for_mtp_iteration is set.
+  // Draft step 0 stores each request's last indexer row; later draft steps reuse it.
+  bool index_share_nextn_steps_ = false;
+  std::unordered_map<int64_t, std::vector<int32_t>> nextn_saved_topk_;
+
+  Status CaptureNextnIndexShare(const Tensor& indices, ForwardingContext& forwarding_context);
+  Status ReuseNextnIndexShare(Tensor& indices, ForwardingContext& forwarding_context);
 
 #ifdef ENABLE_KUNLUN
   std::shared_ptr<KunlunRmsnormSplitColLayer> rmsnorm_split_col_layer_;

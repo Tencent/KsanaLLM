@@ -25,7 +25,8 @@ class ModelExecutor {
 
   // KUNLUN forward layout switch (setting.global.enable_kunlun_mixed_forward, default on).
   // true: one mixed forward for kMain/kNextN (CUDA-aligned); false: split kContext->kDecode
-  // sub-forwards with staged draft row offsets. Wired by ExecutorRuntime::Initialize.
+  // sub-forwards with staged draft row offsets. GLM MTP keeps stage-split execution.
+  // Wired by ExecutorRuntime::Initialize.
   void SetKunlunMixedForward(bool enable) { kunlun_mixed_forward_ = enable; }
 
   std::shared_ptr<ModelInstance> GetModelInstance() const { return model_instance_; }
@@ -37,7 +38,8 @@ class ModelExecutor {
   // stage via SetDraftRowOffset. Unused on CUDA builds.
 #if !defined(ENABLE_CUDA)
   Status ForwardSplitByStage(std::shared_ptr<NewModelInput> model_input, HiddenUnitDeviceBuffer* hidden_unit,
-                             size_t slot, const int64_t* prev_ring_dev, bool gpu_input_already_prepared);
+                             size_t slot, const int64_t* prev_ring_dev, bool gpu_input_already_prepared,
+                             NewModelOutput* model_output = nullptr);
 #endif
 
   std::shared_ptr<ModelInstance> model_instance_ = nullptr;

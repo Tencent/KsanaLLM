@@ -368,7 +368,8 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
     inputs.has_initial_state = &flash_meta.has_initial_state_tensor;
 #ifdef ENABLE_KUNLUN
     inputs.cu_host = model_input->dp_prefill_q_offset_int32_host_tensor.GetPtr<int32_t>();
-    inputs.cu_host_count = model_input->dp_prefill_q_offset_int32_host_tensor.shape[0];
+    // The backing LoD also contains paged requests; use the same flash-only prefix as the device view.
+    inputs.cu_host_count = prefill_cu_seqlens.shape[0];
 #endif
     inputs.state_indices_host = flash_meta.state_indices_host.data();
     inputs.state_indices_host_count = flash_meta.state_indices_host.size();
@@ -381,6 +382,15 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
   // Paged buckets are homogeneous by q_seq_len: one token runs ordinary decode, and more than one
   // runs the chain. A chain bucket holds target verifications when q_seq_len==S=mtp_step_num+1, and
   // short context tails otherwise; the builder tells the layer which of its rows commit immediately.
+#ifdef ENABLE_KUNLUN
+  bool defer_verify_publish = false;
+  for (const auto& page_meta_base : model_input->page_metas) {
+    if (static_cast<const KimiK3PagedAttentionMeta&>(*page_meta_base).q_seq_len > 1) {
+      defer_verify_publish = true;
+    }
+  }
+  if (defer_verify_publish) kda_attention_layer_->DeferVerifyPublish();
+#endif
   for (const auto& page_meta_base : model_input->page_metas) {
     auto& page_meta = static_cast<KimiK3PagedAttentionMeta&>(*page_meta_base);
     const size_t bucket_tokens = page_meta.total_dp_input_ids_len;
@@ -413,6 +423,11 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
       inputs.state_group_size = state_group_size;
       inputs.commit_dst_indices =
           page_meta.commit_dst_indices_host.empty() ? nullptr : &page_meta.commit_dst_indices_tensor;
+      inputs.state_group_base_rows_host = page_meta.state_group_base_rows_host.data();
+      inputs.state_group_base_rows_host_count = page_meta.state_group_base_rows_host.size();
+      inputs.commit_dst_indices_host =
+          page_meta.commit_dst_indices_host.empty() ? nullptr : page_meta.commit_dst_indices_host.data();
+      inputs.commit_dst_indices_host_count = page_meta.commit_dst_indices_host.size();
       STATUS_CHECK_RETURN(kda_attention_layer_->ForwardVerify(inputs, &segment_output));
     }
     token_offset += bucket_tokens;
@@ -423,6 +438,12 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
   // o_proj: [T, P] → [T, hidden_size] (reduce_buffer or hidden_buffer_0)
   Tensor& output = forwarding_context.GetModelCommunicator() ? reduce_buffer_tensors[0] : hidden_buffer_tensors_0[0];
   STATUS_CHECK_RETURN(o_proj_->Forward(output_input, output));
+#ifdef ENABLE_KUNLUN
+  if (defer_verify_publish) {
+    void* compute = forwarding_context.GetContext()->device->GetPrimaryComputeStream().Get();
+    kda_attention_layer_->JoinDeferredVerifyPublish(compute);
+  }
+#endif
 
 #ifdef ENABLE_CUDA
   // publish 须晚于所有 KDA 层写完 state。末层判据取自快照布局——与 kernel 的 grid 层数单一真值。

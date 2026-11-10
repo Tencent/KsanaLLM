@@ -49,7 +49,14 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
   // MTP/DSpark/speculative-forward sampling per call, instead of relying on a persisted request field.
   model_output->run_mode = model_input->run_mode;
   model_output->frozen_middle_prefill_req_ids.clear();
-  if (model_input->needs_middle_prefill_snapshot) {
+  // A split-fuse middle chunk has produced no sampled token yet, so it must never enter the
+  // sampling draft pass. NextN still writes that chunk's cache before the filter. That is a
+  // property of the chunk, not of bounded-replay prefill:
+  // enable_decoder_swa_bounded_replay is DeepSeek-V4.1/CUDA-only, so gating on it left every
+  // other model (e.g. GLM MTP on Kunlun) drafting over an unfinished prefill.
+  // Keep the scheduler's flag too: bounded-replay prefill (DeepSeek-V4.1/CUDA) sets it on its own inputs, so the
+  // V4.1 path keeps its behavior while GLM MTP gets the kMain coverage it was missing.
+  if (model_input->run_mode == RunMode::kMain || model_input->needs_middle_prefill_snapshot) {
     for (const auto& req : model_input->reqs) {
       if (req.infer_stage == InferStage::kContext && !req.is_last_prefill_step) {
         model_output->frozen_middle_prefill_req_ids.push_back(req.req_id);
@@ -99,8 +106,10 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
       model_instance_->Forward(model_weight_, InferStage::kDecode, model_input->reqs, hidden_unit,
                                model_input->run_mode, slot, prev_ring_dev, gpu_input_already_prepared);
 #elif defined(ENABLE_KUNLUN)
-  // DSpark consumes the full batch even when mixed main/draft forwarding is disabled.
-  if (kunlun_mixed_forward_ || model_input->run_mode == RunMode::kDSpark) {
+  const bool glm_mtp = model_instance_->GetBaseModelConfig()->type == "glm5_next" &&
+                       model_instance_->GetBaseModel()->GetDraftModel() != nullptr;
+  // GLM MTP needs stage-aligned hidden/logit spans. Other models and DSpark keep the existing routing.
+  if ((kunlun_mixed_forward_ && !glm_mtp) || model_input->run_mode == RunMode::kDSpark) {
     // KUNLUN single mixed forward for BOTH kMain and kNextN (CUDA-aligned). reqs are already ordered
     // [prefill | decode] by ReorderInferRequests; attention routes per request by GetType(), so the
     // prefill (flash) and decode (paged) segments run in one pass instead of two sub-forwards.
@@ -115,7 +124,8 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
   } else {
     // Runtime fallback (setting.global.enable_kunlun_mixed_forward=false): split sub-forwards,
     // same layout ACL keeps unconditionally.
-    result_status = ForwardSplitByStage(model_input, hidden_unit, slot, prev_ring_dev, gpu_input_already_prepared);
+    result_status = ForwardSplitByStage(model_input, hidden_unit, slot, prev_ring_dev, gpu_input_already_prepared,
+                                        model_output.get());
   }
 #else
   // ACL (Ascend) keeps the kContext -> kDecode split sub-forwards.
@@ -147,18 +157,33 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
 // sub-forward, so without staging, kDecode would overwrite kContext at row 0. Feed the draft the
 // running row base of the preceding stage: 0 for kContext (always first), the kContext row count
 // for kDecode. Row count of a stage = sum of forwarded token lengths over its requests.
-// Non-EAGLE3 models no-op SetDraftRowOffset, so this is inert for them.
+// GLM MTP also appends normed hidden spans and publishes matching sampling offsets.
 Status ModelExecutor::ForwardSplitByStage(std::shared_ptr<NewModelInput> model_input,
                                           HiddenUnitDeviceBuffer* hidden_unit, size_t slot,
-                                          const int64_t* prev_ring_dev, bool gpu_input_already_prepared) {
+                                          const int64_t* prev_ring_dev, bool gpu_input_already_prepared,
+                                          NewModelOutput* model_output) {
   Status result_status = Status();
   size_t draft_row_offset = 0;
+#  ifdef ENABLE_KUNLUN
+  const bool glm_mtp = model_instance_->GetBaseModelConfig()->type == "glm5_next" &&
+                       model_instance_->GetBaseModel()->GetDraftModel() != nullptr;
+  size_t logits_row_offset = 0;
+  if (glm_mtp) model_output->frozen_logits_offsets.resize(model_input->reqs.size());
+#  endif
   for (const auto& stage : {InferStage::kContext, InferStage::kDecode}) {
     std::vector<ForwardRequest> stage_reqs;
     stage_reqs.reserve(model_input->reqs.size());
-    for (const auto& req : model_input->reqs) {
+    for (size_t i = 0; i < model_input->reqs.size(); ++i) {
+      const auto& req = model_input->reqs[i];
       if (req.infer_stage == stage) {
         stage_reqs.emplace_back(req);
+#  ifdef ENABLE_KUNLUN
+        if (glm_mtp) {
+          stage_reqs.back().logits_offset = logits_row_offset;
+          model_output->frozen_logits_offsets[i] = logits_row_offset;
+          logits_row_offset += req.own_logits_row_num;
+        }
+#  endif
       }
     }
     if (stage_reqs.empty()) {

@@ -19,8 +19,16 @@ struct Glm5NextSharedAttentionMeta : public KimiK3SharedAttentionMeta {
   KpoolSharedAttentionMeta* GetKpool() override { return &kpool; }
   const KpoolSharedAttentionMeta* GetKpool() const override { return &kpool; }
 
+  // Layer-major INT8 attention pool, [dsa_layers, num_slots, 528]. Empty until
+  // kv_cache.dtype=int8 installs it. The slab attention region is left unused.
+  Tensor int8_attention_pool;
+  // Physical block count the pool above was sized for. Part of the meta so the pool lives and dies with the model
+  // instead of a process-lifetime function static.
+  int64_t int8_attention_pool_blocks = 0;
+  bool int8_attention_pool_ready = false;
+
   void Init(const RuntimeConfig& runtime_config, int layer_num_on_node, int rank,
-            std::shared_ptr<BaseModelCacheLayout> block_cache_layout) override;
+            std::shared_ptr<BaseModelCacheLayout> block_cache_layout, bool allocate_mamba_state = true) override;
 };
 
 struct Glm5NextFlashAttentionMeta : public KimiK3FlashAttentionMeta {

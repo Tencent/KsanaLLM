@@ -42,6 +42,7 @@ struct PagedSparseMlaAttentionInputs {
   size_t block_table_host_count = 0;
 #ifdef ENABLE_KUNLUN
   const KunlunSparseMlaDecodeMeta* kunlun_decode_meta = nullptr;
+  size_t q_seq_len = 1;
 #endif
 
   // DCP (decode-context-parallelism): 1/0 when disabled. Mirrors PagedMlaAttentionInputs exactly --
@@ -72,6 +73,10 @@ class PagedSparseMlaAttentionLayer : public AttentionLayer {
   Status Forward(const PagedSparseMlaAttentionInputs& inputs, Tensor* output);
 
  private:
+#ifdef ENABLE_KUNLUN
+  Status RunPagedChain(const PagedSparseMlaAttentionInputs& inputs, Tensor* output, int batch, int tokens_per_seq,
+                       int q_tokens);
+#endif
   template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
   Status ForwardT(const PagedSparseMlaAttentionInputs& inputs, Tensor* output);
 

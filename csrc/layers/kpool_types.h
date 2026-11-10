@@ -53,7 +53,8 @@ struct KunlunKpoolDecodeMeta {
   Tensor meta;             // same layout, device
   Tensor score_loc_host;   // INT64 capacity [batch, max_pools]; valid rows form one packed prefix
   Tensor score_loc;        // same shape, device
-  Tensor seq_lens;         // alias of this step's persistent sparse MLA lengths
+  Tensor seq_lens_host;    // INT32 [batch], used by multi-query causal decode steps
+  Tensor seq_lens;         // q=1 aliases sparse MLA lengths; verify owns one tensor per causal query
   Tensor pages;            // INT32 [batch, page_stride], immutable identity mapping
   Tensor tail_k;           // BF16 [max_req, tail_size, 128], contiguous pack
   Tensor tail_score;       // same shape

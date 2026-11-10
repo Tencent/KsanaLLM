@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 
+#include "device/device_utils.h"
 #include "runtime/speculative/common/draft_generator_interface.h"
 #include "runtime/speculative/common/spec_scheduling_info.h"
 #include "utils/status.h"
@@ -69,6 +70,12 @@ class MtpDecoder : public DraftGeneratorInterface {
                         std::shared_ptr<ScheduleOutput> schedule_output, ModelExecutor* model_executor,
                         ModelSampler* model_sampler, ModelBuilder* model_builder);
 
+  // One NextN forward over a split-fuse middle chunk. Writes layer-45 KV and indexer state
+  // for chunk[1:] + the next prompt token, and does not sample.
+  Status FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+                          HiddenUnitDeviceBuffer* hidden_unit, std::shared_ptr<ScheduleOutput> schedule_output,
+                          ModelExecutor* model_executor, ModelBuilder* model_builder);
+
   // Shutdown: wake up any thread waiting on prev_mtp_done_.
   void Shutdown();
 
@@ -104,6 +111,16 @@ class MtpDecoder : public DraftGeneratorInterface {
   // Non-owning: must be ExecutorRuntime::infer_req_mutex_, the same instance UpdateCachedRequests
   // locks, otherwise the two threads do not actually mutually exclude each other.
   std::mutex* infer_req_mutex_;
+
+  // Fence for the per-slot gather tensor and attention metas: each draft step rewrites what the
+  // previous step (or the split-fuse NextN cache fill) may still be reading, and an H2D upload is not
+  // ordered against kernel launches.
+  Event h2d_fence_{};
+  // Created on first use in FenceH2DUploads, never in the constructor (see the comment there).
+  bool h2d_fence_created_{false};
+
+  // Record h2d_fence_ on the primary compute stream and make the H2D stream wait for it.
+  void FenceH2DUploads();
 };
 
 }  // namespace ksana_llm

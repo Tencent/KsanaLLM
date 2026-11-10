@@ -195,8 +195,7 @@ void KimiK3FlashAttentionMetaBuilder::PrepareStateIndices(KimiK3FlashAttentionMe
   for (size_t i = 0; i < batch_size; ++i) {
     const ForwardRequest* req = meta.dp_reqs[i];
     const int slot_id = slot_resource->Get(req->req_id);
-    state_indices_host[i] =
-        slot_id * kimi_shared.mamba_state_buffer.shape[1];  // [s * decode_token_num, (s + 1) * decode_token_num)
+    state_indices_host[i] = kimi_shared.SlotGroupBaseRow(slot_id);
     // 快照任务表：prefill 只在终点发布一次；working 行号 = state_indices（该请求读初始状态的行）。
     FillKdaSnapshotTasks(kimi_shared, *req, state_indices_host[i], state_indices_host[i],
                          config_.runtime_config.attn_backend_config.block_token_num,
@@ -339,6 +338,7 @@ void KimiK3PagedAttentionMetaBuilder::PrepareStateIndices(KimiK3PagedAttentionMe
   state_indices_host.resize(batch_size);
   if (verify) {
     meta.state_group_indices_host.resize(batch_size);
+    meta.state_group_base_rows_host.resize(batch_size);
   }
   meta.commit_dst_indices_host.clear();
   meta.commit_dst_indices_tensor.shape = {0};
@@ -346,7 +346,7 @@ void KimiK3PagedAttentionMetaBuilder::PrepareStateIndices(KimiK3PagedAttentionMe
   for (size_t i = 0; i < batch_size; ++i) {
     const ForwardRequest* req = meta.dp_reqs[i];
     const int slot_id = slot_resource->Get(req->req_id);
-    const size_t group_base = static_cast<size_t>(slot_id) * state_group_size;
+    const size_t group_base = static_cast<size_t>(kimi_shared.SlotGroupBaseRow(slot_id));
     const bool is_context = req->infer_stage == InferStage::kContext;
     // Every token of a context request is final, so it reads the group's line 0. Only a speculative
     // request carries an accept count, which addresses one of the previous step's checkpoint lines.
@@ -377,6 +377,7 @@ void KimiK3PagedAttentionMetaBuilder::PrepareStateIndices(KimiK3PagedAttentionMe
     }
     // Keep checkpoints for every row; context rows also commit their final state.
     meta.state_group_indices_host[i] = slot_id;
+    meta.state_group_base_rows_host[i] = static_cast<int32_t>(group_base);
     if (is_context) {
       if (meta.commit_dst_indices_host.empty()) {
         meta.commit_dst_indices_host.assign(batch_size, -1);

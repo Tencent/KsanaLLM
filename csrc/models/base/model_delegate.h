@@ -50,7 +50,7 @@ class ModelDelegate {
 
   // Save hidden states for speculative decoding, called AFTER MHC squeeze + norm.
   // Used by models with return_hidden_states_before_norm=false.
-  virtual void SaveNextStepNormedHiddenBuffer(ForwardingContext& forwarding_context) {}
+  virtual Status SaveNextStepNormedHiddenBuffer(ForwardingContext& forwarding_context) { return Status(); }
 
   // Post-LmHead: assemble -> lm_head -> reduce_sum -> all_gather -> cast -> logits.
   virtual Status LmHeadPost(ForwardingContext& forwarding_context, std::shared_ptr<BaseWeight>& base_weight,

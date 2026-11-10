@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "cache_manager/cache_layout/glm5_int8_kv.h"
 #include "fmt/core.h"
 #include "gflags/gflags.h"
 
@@ -1169,6 +1170,16 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
     runtime_config_.cuda_graph_bs.clear();
   }
 
+#ifdef ENABLE_KUNLUN
+  // Disable before env setup as well: verify row plans are rebuilt by the layer, not graph replay.
+  if (runtime_config_.enable_cuda_graph && model_config.use_linear_attn && model_config.kimi_linear != nullptr &&
+      !model_config.kimi_linear->kda_layers.empty() && batch_scheduler_config_.mtp_step_num > 0) {
+    KLLM_LOG_WARNING << "[XPU Graph] KDA MTP verify generates per-step version rows; disabling graph.";
+    runtime_config_.enable_cuda_graph = false;
+    runtime_config_.cuda_graph_bs.clear();
+  }
+#endif
+
   // Inject platform-specific runtime environment variables (e.g., Kunlun XMLIR/XPUAPI/BKCL defaults).
   // Controlled by setting.environment_variable_config.enabled (default true).
   // When enabled: YAML overrides > platform defaults, shell export always wins (overwrite=0).
@@ -1212,11 +1223,23 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
 #endif
   if (model_config.dsa != nullptr) {
 #ifdef ENABLE_KUNLUN
-    // Sparse MLA stores and reads a 16-bit latent without fp8 conversion.
-    // Both fp8 layouts under-allocate that latent; explicit fp8_e4m3 is not
-    // an exception. Keep the existing auto -> weight dtype resolution.
-    kunlun_sparse_kv_fallback = kv_cache_dtype_str != "auto";
-    kv_cache_dtype_str = "auto";
+    if (model_config.type == "glm5_next") {
+      // GLM-5.3-Flash reads and writes the int8 mixed row (int8 latent + one fp32 scale per 128 dims), so
+      // auto means int8 here; an explicit bf16 keeps the 16-bit latent path. fp8 layouts under-allocate the
+      // latent and still fall back to the weight dtype.
+      if (kv_cache_dtype_str == "auto" || kv_cache_dtype_str == "int8") {
+        kv_cache_dtype_str = "int8";
+      } else if (kv_cache_dtype_str != "bf16") {
+        kunlun_sparse_kv_fallback = true;
+        kv_cache_dtype_str = "auto";
+      }
+    } else {
+      // Sparse MLA stores and reads a 16-bit latent without fp8 conversion.
+      // Both fp8 layouts under-allocate that latent; explicit fp8_e4m3 is not
+      // an exception. Keep the existing auto -> weight dtype resolution.
+      kunlun_sparse_kv_fallback = kv_cache_dtype_str != "auto";
+      kv_cache_dtype_str = "auto";
+    }
 #else
     // If fp8_e4m3 is not specified,
     // DSA/DSV4 prefers the custom fp8 format (Better precision,
@@ -1271,16 +1294,19 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
     kv_cache_dtype = TYPE_FP8_DS_MLA;
   } else if (kv_cache_dtype_str == "bf16") {
     kv_cache_dtype = TYPE_BF16;
+  } else if (kv_cache_dtype_str == "int8") {
+    kv_cache_dtype = TYPE_INT8;
   } else {  // kv_cache_dtype_str == "auto"
     kv_cache_dtype = model_config.weight_data_type;
   }
   KLLM_LOG_INFO << "Automatically adjust kv_cache.dtype to " << kv_cache_dtype_str;
 
 #ifdef ENABLE_KUNLUN
+  Glm5Int8KvResolve(kv_cache_dtype == TYPE_INT8);
   if (kunlun_sparse_kv_fallback) {
     KLLM_LOG_WARNING << fmt::format(
-        "[Kunlun] kv_cache.dtype fallback: {} -> {} -> {}; sparse MLA stores and reads a 16-bit latent "
-        "without fp8 conversion, so an fp8 page layout would under-allocate the latent.",
+        "[Kunlun] kv_cache.dtype fallback: {} -> {} -> {}; kunlun sparse MLA reads either a 16-bit latent or "
+        "the int8 mixed row (int8 latent + one fp32 scale per 128 dims).",
         requested_kv_cache_dtype, kv_cache_dtype_str, GetTypeString(kv_cache_dtype));
   }
 #endif

@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "cache_manager/cache_layout/glm5_int8_kv.h"
 #include "device/kunlun/kunlun_device_context_impl.h"
 #include "kernels/kunlun/basic_kernel_wrapper.h"
 #include "kernels/kunlun/dsa_indexer_kernel_wrapper.h"
@@ -62,18 +63,18 @@ struct KpoolScratch {
 // map this replaces had the tail write path keying on slot_capacity while
 // publishing and the fallback keyed on batch, which put two call sites with
 // different meanings on one region whenever the numbers were equal.
-KpoolScratch& TailWriteScratch() {
-  static KpoolScratch scratch;
-  return scratch;
+enum class KpoolRegion : size_t { kTailWrite, kPublish, kFallback, kCount };
+
+KpoolScratch& ScratchFor(KpoolRegion region) {
+  // Per thread: ForwardRankedVerify is reachable from the MTP draft forward, which shares no lock with the main
+  // forward (see sparse_mla_attention_layer.cpp's threading contract).
+  thread_local KpoolScratch regions[static_cast<size_t>(KpoolRegion::kCount)];
+  return regions[static_cast<size_t>(region)];
 }
-KpoolScratch& PublishScratch() {
-  static KpoolScratch scratch;
-  return scratch;
-}
-KpoolScratch& FallbackScratch() {
-  static KpoolScratch scratch;
-  return scratch;
-}
+
+KpoolScratch& TailWriteScratch() { return ScratchFor(KpoolRegion::kTailWrite); }
+KpoolScratch& PublishScratch() { return ScratchFor(KpoolRegion::kPublish); }
+KpoolScratch& FallbackScratch() { return ScratchFor(KpoolRegion::kFallback); }
 
 // Grow these regions without ever releasing the old block. A region is shared by
 // every batch bucket and a bucket that grows later runs while an earlier bucket's
@@ -82,7 +83,7 @@ KpoolScratch& FallbackScratch() {
 // models without the GLM5 kpool decode metadata). Retired blocks are kept until
 // process exit, so the number of grows is what bounds that memory.
 Status ReserveScratchRetiring(KpoolScratch& scratch, size_t bytes, void* stream) {
-  static std::vector<void*> retired;
+  thread_local std::vector<void*> retired;
   if (scratch.cap >= bytes) {
     return Status();
   }
@@ -760,6 +761,241 @@ Status BuildPagedIndexerStepPlan(const PagedSparseMlaIndexerLayer::PagedSparseMl
   return Status();
 }
 
+// xsglang klx_get_topk_paged_bfp16 scores every target-verify query in one
+// dsa_paged_mqa_logits. A full decode Forward per draft token repeats the tail
+// pack, gather and topk once per query per DSA layer.
+Status ForwardRankedVerify(const PagedSparseMlaIndexerLayer::PagedSparseMlaIndexerParams& p, Tensor* output,
+                           const PagedIndexerChecked& checked, void* stream, xpukernel::Context* xpu_ctx,
+                           baidu::xpu::api::Context* xdnn_ctx, int batch, int q_len, int n_heads, int head_dim,
+                           int index_topk, int pool_size, int block_tokens, float weight_scale) {
+  const int tokens = batch * q_len;
+  const int pools_per_block = block_tokens / pool_size;
+  const auto& metas = *p.kunlun_verify_meta;
+  if (pools_per_block <= 0 || block_tokens % pool_size != 0 || metas.empty()) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify pool geometry is invalid");
+  }
+  if (p.block_table == nullptr || p.block_table->dtype != TYPE_INT32 || p.block_table->shape.size() != 2 ||
+      static_cast<int>(p.block_table->shape[0]) < batch) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify block table is invalid");
+  }
+  const auto& pack = metas[0];
+  const int tail_size = checked.tail_size;
+  const int slot_capacity = checked.slot_capacity;
+  if (pack.tail_k.shape.size() != 3 || pack.tail_k.shape[0] != static_cast<size_t>(slot_capacity) ||
+      pack.tail_k.shape[1] != static_cast<size_t>(tail_size) || pack.tail_k.shape[2] != 128 ||
+      pack.tail_score.shape != pack.tail_k.shape || pack.table.shape.size() != 2 ||
+      pack.meta_host.GetElementNumber() != static_cast<size_t>(4 * batch + 2)) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify metadata shape is invalid");
+  }
+  const int64_t capacity_pools = static_cast<int64_t>(pack.gathered.shape[1]);
+  const int table_cols = static_cast<int>(p.block_table->shape[1]);
+  const int packed_cols = index_topk + pool_size - 1;
+  const int out_stride = static_cast<int>(output->shape[1]);
+  if (capacity_pools <= 0 || out_stride < packed_cols || table_cols <= 0) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify output or block table is too small");
+  }
+
+  thread_local std::vector<int32_t> lens_host;
+  thread_local std::vector<int32_t> tails_host;
+  thread_local std::vector<int32_t> cu_host;
+  lens_host.resize(static_cast<size_t>(tokens));
+  tails_host.resize(static_cast<size_t>(tokens));
+  cu_host.resize(static_cast<size_t>(batch + 1));
+  int max_pool = 0;
+  for (int t = 0; t < q_len; ++t) {
+    const auto& query = metas[static_cast<size_t>(t)];
+    if (query.meta_host.GetElementNumber() != pack.meta_host.GetElementNumber() ||
+        query.params.GetElementNumber() != static_cast<size_t>(3 * batch) ||
+        query.seq_lens.GetElementNumber() != static_cast<size_t>(batch)) {
+      return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify query metadata does not match the batch");
+    }
+    const int32_t* host = query.meta_host.GetPtr<int32_t>();
+    for (int b = 0; b < batch; ++b) {
+      const int row = b * q_len + t;
+      const int pools = host[b];
+      const int tail = host[batch + b];
+      if (pools < 0 || pools > capacity_pools || tail < 0 || tail >= pool_size) {
+        return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify pool length is invalid");
+      }
+      lens_host[static_cast<size_t>(row)] = pools;
+      tails_host[static_cast<size_t>(row)] = tail;
+      max_pool = std::max(max_pool, pools);
+    }
+  }
+  if (max_pool <= 0 || static_cast<int64_t>(max_pool) > static_cast<int64_t>(table_cols) * pools_per_block) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify pool length exceeds its block table");
+  }
+  for (int b = 0; b <= batch; ++b) cu_host[static_cast<size_t>(b)] = b * q_len;
+
+  const int max_closed = (q_len + pool_size - 1) / pool_size;
+  const size_t q_bytes = static_cast<size_t>(tokens) * n_heads * head_dim * sizeof(bfloat16);
+  const size_t norm_bytes = static_cast<size_t>(tokens) * head_dim * sizeof(bfloat16);
+  const size_t weight_bytes = static_cast<size_t>(tokens) * n_heads * sizeof(float);
+  const size_t logit_bytes = static_cast<size_t>(tokens) * static_cast<size_t>(max_pool) * sizeof(float);
+  const size_t index_bytes = static_cast<size_t>(tokens) * packed_cols * sizeof(int32_t);
+  const size_t table_bytes = static_cast<size_t>(tokens) * table_cols * sizeof(int32_t);
+  const size_t lens_bytes = static_cast<size_t>(tokens) * sizeof(int32_t);
+  const size_t cu_bytes = static_cast<size_t>(batch + 1) * sizeof(int32_t);
+  const size_t req_bytes = static_cast<size_t>(batch) * sizeof(int64_t);
+  const size_t start_bytes = static_cast<size_t>(batch) * sizeof(int32_t);
+  const size_t loc_bytes = static_cast<size_t>(batch) * static_cast<size_t>(max_closed) * sizeof(int64_t);
+  const size_t gate_bytes = static_cast<size_t>(tokens) * sizeof(int64_t);
+  thread_local KpoolScratch scratch;
+  STATUS_CHECK_RETURN(ReserveScratchRetiring(
+      scratch,
+      AlignUp(norm_bytes) + 2 * AlignUp(q_bytes) + AlignUp(weight_bytes) + AlignUp(logit_bytes) +
+          AlignUp(index_bytes) + AlignUp(table_bytes) + 2 * AlignUp(lens_bytes) + AlignUp(cu_bytes) +
+          AlignUp(req_bytes) + 2 * AlignUp(start_bytes) + AlignUp(loc_bytes) + AlignUp(gate_bytes),
+      stream));
+  uint8_t* cursor = scratch.base;
+  auto* norm_k = reinterpret_cast<bfloat16*>(Take(cursor, norm_bytes));
+  auto* rot_q = reinterpret_cast<bfloat16*>(Take(cursor, q_bytes));
+  auto* gemm_scratch = reinterpret_cast<bfloat16*>(Take(cursor, q_bytes));
+  auto* scaled_w = reinterpret_cast<float*>(Take(cursor, weight_bytes));
+  auto* logits = reinterpret_cast<float*>(Take(cursor, logit_bytes));
+  auto* packed = reinterpret_cast<int32_t*>(Take(cursor, index_bytes));
+  auto* table_rep = reinterpret_cast<int32_t*>(Take(cursor, table_bytes));
+  auto* lens_dev = reinterpret_cast<int32_t*>(Take(cursor, lens_bytes));
+  auto* tails_dev = reinterpret_cast<int32_t*>(Take(cursor, lens_bytes));
+  auto* cu_dev = reinterpret_cast<int32_t*>(Take(cursor, cu_bytes));
+  auto* req_dev = reinterpret_cast<int64_t*>(Take(cursor, req_bytes));
+  auto* start_dev = reinterpret_cast<int32_t*>(Take(cursor, start_bytes));
+  auto* logical_dev = reinterpret_cast<int32_t*>(Take(cursor, start_bytes));
+  auto* loc_dev = reinterpret_cast<int64_t*>(Take(cursor, loc_bytes));
+  auto* cache_gate_dev = reinterpret_cast<int64_t*>(Take(cursor, gate_bytes));
+
+  STATUS_CHECK_RETURN(CheckKernel(XpuLayerNorm<bfloat16, bfloat16>(
+                                      xpu_ctx, p.k->GetPtr<bfloat16>(), norm_k, tokens, head_dim, p.k_norm_eps,
+                                      p.k_norm_weight->GetPtr<bfloat16>(), checked.bias, nullptr, nullptr),
+                                  "ranked verify K layernorm"));
+  STATUS_CHECK_RETURN(CheckKernel(
+      XpuCopy<bfloat16>(xpu_ctx, p.q->GetPtr<bfloat16>(), rot_q, static_cast<int64_t>(tokens) * n_heads * head_dim),
+      "ranked verify query copy"));
+  STATUS_CHECK_RETURN(CheckKernel(kunlun_kpool::RotateQueries(xpu_ctx, xdnn_ctx, rot_q, gemm_scratch,
+                                                             static_cast<int64_t>(tokens) * n_heads),
+                                  "ranked verify hadamard"));
+  STATUS_CHECK_RETURN(CheckKernel(XpuMulScalar<float>(xpu_ctx, p.weights->GetPtr<float>(), scaled_w, weight_scale,
+                                                     static_cast<int64_t>(tokens) * n_heads),
+                                  "ranked verify weight scale"));
+
+  auto* pack_k = pack.tail_k.GetPtr<bfloat16>();
+  auto* pack_score = pack.tail_score.GetPtr<bfloat16>();
+  const int tail_elems = checked.tail_elems;
+  STATUS_CHECK_RETURN(CheckKernel(
+      XpuCopy2d<bfloat16>(xpu_ctx, checked.tail_k, pack_k, slot_capacity, checked.stride_req, tail_elems, tail_elems),
+      "ranked verify tail key pack"));
+  STATUS_CHECK_RETURN(
+      CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, checked.tail_score, pack_score, slot_capacity, checked.stride_req,
+                                      tail_elems, tail_elems),
+                  "ranked verify tail score pack"));
+  if (p.kpool_write_req_host == nullptr || p.kpool_write_start_host == nullptr || p.block_table_host == nullptr ||
+      p.kpool_write_req_host_count < static_cast<size_t>(batch) ||
+      p.kpool_write_start_host_count < static_cast<size_t>(batch) ||
+      p.block_table_host_count < static_cast<size_t>(batch) * static_cast<size_t>(table_cols)) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify write plan host is missing");
+  }
+  thread_local std::vector<int64_t> req_host;
+  thread_local std::vector<int32_t> start_host;
+  thread_local std::vector<int32_t> logical_host;
+  thread_local std::vector<int64_t> loc_host;
+  thread_local std::vector<int64_t> cache_gate_host;
+  req_host.resize(static_cast<size_t>(batch));
+  start_host.resize(static_cast<size_t>(batch));
+  logical_host.resize(static_cast<size_t>(batch));
+  loc_host.assign(static_cast<size_t>(batch) * static_cast<size_t>(max_closed), 0);
+  cache_gate_host.assign(static_cast<size_t>(tokens), 1);
+  for (int b = 0; b < batch; ++b) {
+    const int32_t start = p.kpool_write_start_host[b];
+    if (start < 0) {
+      return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify write start is negative");
+    }
+    req_host[static_cast<size_t>(b)] = p.kpool_write_req_host[b];
+    start_host[static_cast<size_t>(b)] = start;
+    const int32_t base_pool = start / pool_size;
+    logical_host[static_cast<size_t>(b)] = base_pool * pool_size;
+    const int n_pool = (start + q_len) / pool_size - base_pool;
+    for (int closed = 0; closed < n_pool; ++closed) {
+      const int pool_id = base_pool + closed;
+      const int page = pool_id / pools_per_block;
+      if (page < 0 || page >= table_cols) {
+        return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify closed pool is outside the block table");
+      }
+      const int32_t blk = p.block_table_host[static_cast<size_t>(b) * table_cols + page];
+      if (blk < 0) {
+        return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify block id is negative");
+      }
+      loc_host[static_cast<size_t>(b) * max_closed + closed] =
+          static_cast<int64_t>(blk) * checked.rows_per_block + pool_id % pools_per_block;
+    }
+  }
+  auto xpu_stream = static_cast<XPUStream>(stream);
+  if (xpu_memcpy_async(req_dev, req_host.data(), req_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
+      xpu_memcpy_async(start_dev, start_host.data(), start_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
+      xpu_memcpy_async(logical_dev, logical_host.data(), start_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
+      xpu_memcpy_async(loc_dev, loc_host.data(), loc_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
+      xpu_memcpy_async(cache_gate_dev, cache_gate_host.data(), gate_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify write plan upload failed");
+  }
+  const int64_t cache_rows = checked.num_blocks * checked.rows_per_block;
+  STATUS_CHECK_RETURN(
+      CheckKernel(XpuKpoolWriteTailCompress<bfloat16>(
+                      xdnn_ctx, checked.cache, pack_k, pack_score, norm_k, p.gate_score->GetPtr<bfloat16>(),
+                      p.index_kpool_compress_ape->GetPtr<float>(), req_dev, start_dev, logical_dev, loc_dev,
+                      cache_gate_dev, batch, slot_capacity, tail_size, q_len, max_closed, cache_rows),
+                  "ranked verify kpool write"));
+  STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, pack_k, checked.tail_k, slot_capacity, tail_elems,
+                                                     checked.stride_req, tail_elems),
+                                  "ranked verify tail key unpack"));
+  STATUS_CHECK_RETURN(CheckKernel(
+      XpuCopy2d<bfloat16>(xpu_ctx, pack_score, checked.tail_score, slot_capacity, tail_elems, checked.stride_req,
+                          tail_elems),
+      "ranked verify tail score unpack"));
+
+  const auto* src_table = p.block_table->GetPtr<int32_t>();
+  for (int t = 0; t < q_len; ++t) {
+    STATUS_CHECK_RETURN(
+        CheckKernel(XpuCopy2d<int32_t>(xpu_ctx, src_table, table_rep + static_cast<int64_t>(t) * table_cols, batch,
+                                       table_cols, static_cast<int64_t>(q_len) * table_cols, table_cols),
+                    "ranked verify block table replicate"));
+  }
+  if (xpu_memcpy_async(lens_dev, lens_host.data(), lens_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
+      xpu_memcpy_async(tails_dev, tails_host.data(), lens_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
+      xpu_memcpy_async(cu_dev, cu_host.data(), cu_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify length upload failed");
+  }
+  const int64_t k_stride = static_cast<int64_t>(checked.rows_per_block) * head_dim;
+  STATUS_CHECK_RETURN(
+      CheckKernel(XpuDsaPagedMqaLogits<bfloat16>(xdnn_ctx, rot_q, scaled_w, checked.cache, logits, tokens, max_pool,
+                                                n_heads, head_dim, pools_per_block, table_cols, k_stride,
+                                                /*clean_logits=*/true, lens_host.data(), lens_dev, table_rep, nullptr,
+                                                nullptr, tokens),
+                  "ranked verify paged MQA"));
+
+  const int32_t* page_table = pack.pages.GetPtr<int32_t>();
+  int64_t src_stride = static_cast<int64_t>(pack.pages.shape[1]);
+  if (Glm5Int8KvEnabled()) {
+    page_table = src_table;
+    src_stride = table_cols;
+  }
+  if (page_table == nullptr || src_stride <= 0) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify expand page table is missing");
+  }
+  STATUS_CHECK_RETURN(
+      CheckKernel(XpuFastTopkTransformExpand(xdnn_ctx, logits, lens_dev, tails_dev, page_table, packed, tokens, batch,
+                                            max_pool, src_stride, packed_cols, cu_host.data(), cu_dev,
+                                            index_topk / pool_size, pool_size, 64),
+                  "ranked verify topk expand"));
+  STATUS_CHECK_RETURN(CheckKernel(xdnn::constant<int32_t>(xdnn_ctx, output->GetPtr<int32_t>(),
+                                                         static_cast<int64_t>(tokens) * out_stride, -1),
+                                  "ranked verify output clear"));
+  STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<int32_t>(xpu_ctx, packed, output->GetPtr<int32_t>(), tokens, packed_cols,
+                                                    out_stride, packed_cols),
+                                  "ranked verify index publish"));
+  output->shape[0] = static_cast<size_t>(tokens);
+  output->dtype = TYPE_INT32;
+  return Status();
+}
+
 }  // namespace
 
 Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p, Tensor* output,
@@ -768,6 +1004,35 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
     return Status(RET_INVALID_ARGUMENT, "Kunlun paged indexer is missing q, k, or output");
   }
   if (p.kpool_write_plan != nullptr) {
+    const auto& plan = *p.kpool_write_plan;
+    const size_t batch = plan.req.shape[0];
+    const size_t tokens = p.q->shape[0];
+    if (batch == 0 || tokens % batch != 0 || p.kpool_write_start_host_count < batch) {
+      return Status(RET_INVALID_ARGUMENT, "Kunlun paged indexer chain metadata does not cover its tokens");
+    }
+    const size_t q_len = tokens / batch;
+    bool ranked = false;
+    for (size_t b = 0; b < batch; ++b) {
+      ranked |= p.kpool_write_start_host[b] + q_len > static_cast<size_t>(index_topk_ + compress_ratio_ - 1);
+    }
+    if (ranked) {
+      // Each causal query owns an address-stable input plan prepared before LayerForward.
+      // Reuse pure decode without uploading into the dynamically laid-out fallback scratch.
+      if (p.kunlun_verify_meta == nullptr || p.kunlun_verify_meta->size() != q_len) {
+        return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify is missing its causal decode metadata");
+      }
+      PagedIndexerChecked checked;
+      STATUS_CHECK_RETURN(CheckPagedIndexerCommon(p, static_cast<int>(tokens), head_dim_, index_topk_, compress_ratio_,
+                                                  block_stride_, 1 + static_cast<int64_t>(layer_index_) * 2,
+                                                  max_decode_tokens_per_req_, output, &checked));
+      void* stream = GetComputeStream(exec_ctx);
+      auto* xdnn_ctx = static_cast<baidu::xpu::api::Context*>(context_->device->ext->GetXdnnContext(stream));
+      auto* xpu_ctx = static_cast<xpukernel::Context*>(context_->device->ext->GetXpuKernelContext(stream));
+      return ForwardRankedVerify(p, output, checked, stream, xpu_ctx, xdnn_ctx, static_cast<int>(batch),
+                                 static_cast<int>(q_len), n_heads_, head_dim_, index_topk_,
+                                 static_cast<int>(compress_ratio_), block_size_,
+                                 n_heads_inv_sqrt_ * softmax_scale_);
+    }
     return ForwardKpoolWritePlan(p, output, GetComputeStream(exec_ctx), context_.get(), n_heads_, head_dim_,
                                  index_topk_, static_cast<int>(compress_ratio_), block_size_, block_stride_,
                                  layer_index_, max_decode_tokens_per_req_, workspace_buffer_.get(),
@@ -912,11 +1177,22 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
     STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<float>(xpu_ctx, m.mqa_logits.GetPtr<float>(), m.logits.GetPtr<float>(),
                                                      batch, max_pools, score_stride, max_pools),
                                     "paged persistent MQA score publish"));
+    const int32_t* page_table = m.pages.GetPtr<int32_t>();
+    int64_t src_stride = page_stride;
+    // Identity pages make the expand emit logical positions. INT8 attention
+    // gathers physical slots, and a second remap per layer was the decode gap.
+    if (Glm5Int8KvEnabled()) {
+      if (p.block_table->dtype != TYPE_INT32 || static_cast<int64_t>(p.block_table->shape[1]) <= 0) {
+        return Status(RET_INVALID_ARGUMENT, "Kunlun paged indexer int8 block table is invalid");
+      }
+      page_table = p.block_table->GetPtr<int32_t>();
+      src_stride = static_cast<int64_t>(p.block_table->shape[1]);
+    }
     STATUS_CHECK_RETURN(
-        CheckKernel(XpuFastTopkTransformExpand(xdnn_ctx, m.logits.GetPtr<float>(), device, device + batch,
-                                               m.pages.GetPtr<int32_t>(), m.packed_indices.GetPtr<int32_t>(), batch,
-                                               batch, score_stride, page_stride, out_cols, host + 2 * batch,
-                                               device + 2 * batch, index_topk_ / pool_size, pool_size, 64),
+        CheckKernel(XpuFastTopkTransformExpand(xdnn_ctx, m.logits.GetPtr<float>(), device, device + batch, page_table,
+                                               m.packed_indices.GetPtr<int32_t>(), batch, batch, score_stride,
+                                               src_stride, out_cols, host + 2 * batch, device + 2 * batch,
+                                               index_topk_ / pool_size, pool_size, 64),
                     "paged persistent visible or ranked expand"));
     STATUS_CHECK_RETURN(CheckKernel(
         xdnn::constant<int32_t>(xdnn_ctx, output->GetPtr<int32_t>(), static_cast<int64_t>(batch) * buffer_stride, -1),
@@ -1093,7 +1369,9 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
   // seq_len <= index_topk keeps every token, so the attended lanes are 0..len-1.
   // The tail/assemble maintenance above already ran, so a later step that
   // crosses the threshold can gather this history (B-1).
-  if (max_pool <= block_topk) {
+  // INT8 falls through so the expand below writes physical slots. The identity
+  // visible table would leave logical positions, which attention no longer remaps.
+  if (max_pool <= block_topk && !Glm5Int8KvEnabled()) {
     std::vector<int32_t> row_n(static_cast<size_t>(batch));
     for (int row = 0; row < batch; ++row) {
       row_n[static_cast<size_t>(row)] = std::min(seq_lens[row], buffer_stride);
@@ -1150,7 +1428,12 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
     tail_host[row] = seq_lens[row] % pool_size;
     cu_host[row] = row;
     for (int page = 0; page < page_stride; ++page) {
-      page_host[static_cast<size_t>(row) * page_stride + page] = page;
+      int32_t value = page;
+      if (Glm5Int8KvEnabled()) {
+        const int32_t blk = page < table_cols ? block_table[static_cast<size_t>(row) * table_cols + page] : 0;
+        value = blk > 0 ? blk : 0;
+      }
+      page_host[static_cast<size_t>(row) * page_stride + page] = value;
     }
   }
   cu_host[batch] = batch;

@@ -674,6 +674,8 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   KLLM_CHECK_WITH_INFO(!IsLateLayerTailActive(), "Cannot parse requests while a late-layer tail view is active");
   builder_config_->run_mode = run_mode;
   this->run_mode = run_mode;
+  nextn_index_share_step = -1;
+  nextn_index_share_req_ids.clear();
   // NOTE(karlluo): check batch size
   PROFILE_EVENT_SCOPE(StartPrepareReqs, "StartPrepareReqs", rank_);
   batch_size = forward_reqs.size();

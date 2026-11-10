@@ -17,15 +17,28 @@ namespace ksana_llm {
 MtpGatherIndexBuilder::MtpGatherIndexBuilder(const size_t max_token_num, std::shared_ptr<Context> context, int rank)
     : max_token_num_(max_token_num), context_(context), rank_(rank) {
   nextn_hidden_idx_uint64_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_token_num_});
+#ifdef ENABLE_KUNLUN
+  // Disable timing: the event only orders the upload against the consumer kernel.
+  EventCreateWithFlags(&upload_event_, EVENT_DISABLE_TIMING);
+  upload_event_created_ = true;
+#endif
+}
+
+MtpGatherIndexBuilder::~MtpGatherIndexBuilder() {
+#ifdef ENABLE_KUNLUN
+  if (upload_event_created_) {
+    EventDestroy(upload_event_);
+    upload_event_created_ = false;
+  }
+#endif
 }
 
 void MtpGatherIndexBuilder::UpdateMainForward(const std::vector<ForwardRequest>& forward_reqs) {
   PROFILE_EVENT_SCOPE(MtpGatherIndexBuilder_UpdateMainForward, "MtpGatherIndexBuilder_UpdateMainForward", rank_);
   // In-place, no swap. On KUNLUN the kMain forward is split into a kContext then a kDecode sub-forward, each
   // calling this once with disjoint req_ids; swapping in a fresh map would drop the earlier stage's positions.
-  // Positions are 0-based within this stage (total_len from 0) because the draft's gather source is a view
-  // already offset to this stage's row base -- see Eagle3DraftRuntime::Forward's read_base.
-  size_t total_len = 0;
+  // GLM appends stage spans into one hidden buffer; Eagle3 keeps the default stage-local base.
+  size_t total_len = main_row_offset_;
   for (const auto& req : forward_reqs) {
     const size_t input_ids_len = req.GetInputIdsLength();
     mtp_req_id_to_pos_[req.req_id] = total_len;
@@ -39,7 +52,8 @@ void MtpGatherIndexBuilder::UpdateMainForward(const std::vector<ForwardRequest>&
 
 void MtpGatherIndexBuilder::BuildGatherIndices(const std::vector<ForwardRequest>& forward_reqs) {
   PROFILE_EVENT_SCOPE(MtpGatherIndexBuilder_BuildGatherIndices, "MtpGatherIndexBuilder_BuildGatherIndices", rank_);
-  std::vector<size_t> mtp_hidden_gather_idx;
+  std::vector<size_t>& mtp_hidden_gather_idx = host_gather_idx_;
+  mtp_hidden_gather_idx.clear();
   mtp_hidden_gather_idx.reserve(forward_reqs.size());
   // In-place, per-stage 0-based (mirrors UpdateMainForward). Read each req's recorded begin BEFORE overwriting
   // it with the last-row position this step produces, so the next draft step chains from this step's output.
@@ -60,12 +74,21 @@ void MtpGatherIndexBuilder::BuildGatherIndices(const std::vector<ForwardRequest>
 
   nextn_hidden_idx_uint64_tensor_.shape = {mtp_hidden_gather_idx.size()};
   MemcpyAsync(nextn_hidden_idx_uint64_tensor_.GetPtr<void>(), mtp_hidden_gather_idx.data(),
-              mtp_hidden_gather_idx.size() * sizeof(decltype(mtp_hidden_gather_idx)::value_type), MEMCPY_HOST_TO_DEVICE,
+              mtp_hidden_gather_idx.size() * sizeof(size_t), MEMCPY_HOST_TO_DEVICE,
               context_->device->GetH2DStream());
+#ifdef ENABLE_KUNLUN
+  // Order the consumer instead of blocking the host: the staging vector is now a member, and the NextN gather
+  // kernel runs on the primary stream, which waits on this upload.
+  EventRecord(upload_event_, context_->device->GetH2DStream());
+  StreamWaitEvent(context_->device->GetPrimaryComputeStream(), upload_event_);
+#endif
   KLLM_LOG_DEBUG << "mtp_hidden_gather_idx: " << mtp_hidden_gather_idx;
 }
 
-void MtpGatherIndexBuilder::Clear() { mtp_req_id_to_pos_.clear(); }
+void MtpGatherIndexBuilder::Clear() {
+  mtp_req_id_to_pos_.clear();
+  main_row_offset_ = 0;
+}
 
 Tensor* MtpGatherIndexBuilder::GetGatherTensor() { return &nextn_hidden_idx_uint64_tensor_; }
 

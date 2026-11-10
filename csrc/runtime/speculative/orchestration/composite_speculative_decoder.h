@@ -56,6 +56,12 @@ class CompositeSpeculativeDecoder {
   // Called before the main model forward (ExecutorRuntime::Forward).
   void PreMainForward(SpecContext& ctx);
 
+  // Cache-only NextN for split-fuse middle chunks. Runs from postprocess, before those
+  // requests are removed from the sampling draft.
+  void FillMiddlePrefillCache(std::vector<std::shared_ptr<ExecutorInferRequest>>& running_reqs,
+                              const std::vector<int64_t>& middle_req_ids, HiddenUnitDeviceBuffer* hidden_unit,
+                              std::shared_ptr<ScheduleOutput> schedule_output);
+
   // Called during ExecutorRuntime::Shutdown() to wake blocked threads.
   void Shutdown();
 

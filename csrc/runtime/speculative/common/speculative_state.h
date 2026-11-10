@@ -23,6 +23,10 @@ struct SpeculativeState {
   // Tracked to correctly undo speculative padding during state restore.
   size_t forwarding_tokens_draft_num = 0;
 
+  // Tokens whose NextN (layer 45) KV and indexer state have been written.
+  // Target kv_cached_token_num counts a different cache and must not be reused as this length.
+  size_t nextn_cached_token_num = 0;
+
   size_t GetDraftTokenCount() const { return draft_tokens.size(); }
   void ClearDraftTokens() { draft_tokens.clear(); }
 };

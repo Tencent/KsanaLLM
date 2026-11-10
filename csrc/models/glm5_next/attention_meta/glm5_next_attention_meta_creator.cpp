@@ -13,7 +13,9 @@ std::unique_ptr<SharedAttentionMeta> Glm5NextAttentionMetaCreator::CreateSharedA
   auto meta = std::make_unique<Glm5NextSharedAttentionMeta>();
   InitDeepSeekV3SharedMeta(meta.get());
   // Initialize Glm5Next-specific shared tensors.
-  meta->Init(config_.runtime_config, config_.layer_num_on_node, config_.rank, config_.block_cache_layout);
+  // The draft slot runs NextN only. KDA state stays on the main slot.
+  meta->Init(config_.runtime_config, config_.layer_num_on_node, config_.rank, config_.block_cache_layout,
+             /*allocate_mamba_state=*/!config_.is_speculative_draft);
   return meta;
 }
 

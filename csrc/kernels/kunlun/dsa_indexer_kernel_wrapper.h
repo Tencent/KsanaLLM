@@ -40,6 +40,23 @@ int XpuDsaMqaLogits(baidu::xpu::api::Context* ctx, const T* q, const float* weig
 // A non-null side_stream is the prefill gather stream: the call installs the
 // 90MB L3 arena for that launch and restores the previous arena before return.
 // Returns 0 on success.
+// xbfloat16 Q, int8 mixed KV (rope dim 0), xbfloat16 output. total_kv_tokens is the
+// row count of the int8 view starting at this layer's attention base.
+int XpuDsaPrefillMixedCache(baidu::xpu::api::Context* ctx, const void* q, const void* kv, const int* indices, void* out,
+                            float* max_logits, float* lse, int64_t batch_num, int64_t max_seq_q, int64_t max_seq_kv,
+                            int64_t num_heads, int64_t kv_lora_rank, const int* qlod_host, const int* qlod_device,
+                            const int* klod_host, const int* klod_device, float softmax_scale, bool is_causal,
+                            int64_t topk, int64_t total_kv_tokens, void* side_stream);
+
+// Decode instance. xSGLang keeps Q and output in bfloat16 when is_causal is false;
+// only causal prefill repacks them as xbfloat16.
+int XpuDsaPrefillMixedCacheBf16(baidu::xpu::api::Context* ctx, const void* q, const void* kv, const int* indices,
+                                void* out, float* max_logits, float* lse, int64_t batch_num, int64_t max_seq_q,
+                                int64_t max_seq_kv, int64_t num_heads, int64_t kv_lora_rank, const int* qlod_host,
+                                const int* qlod_device, const int* klod_host, const int* klod_device,
+                                float softmax_scale, bool is_causal, int64_t topk, int64_t total_kv_tokens,
+                                void* side_stream);
+
 template <typename T>
 int XpuDsaPrefill(baidu::xpu::api::Context* ctx, const T* q, const T* kv, const int* indices, T* out, float* max_logits,
                   float* lse, int64_t batch_num, int64_t max_seq_q, int64_t max_seq_kv, int64_t num_heads,
@@ -75,6 +92,16 @@ int XpuKpoolDecodeUpdateWrite(baidu::xpu::api::Context* ctx, T* cache,
                                const int64_t* active, int64_t batch, int64_t max_req, int64_t tail_size,
                                int64_t table_cols, int64_t rows_per_block, int64_t pools_per_block,
                                int64_t cache_rows);
+
+// xsglang F2. One tail write for every draft token of a verify step, then the
+// pools those tokens close. key and score are [batch * num_draft, head_dim],
+// request-major. The float layout ignores the quantized page arguments.
+template <typename T>
+int XpuKpoolWriteTailCompress(baidu::xpu::api::Context* ctx, T* cache, T* tail_k, T* tail_score, const T* key,
+                              const T* score, const float* ape, const int64_t* req, const int32_t* write_start,
+                              const int32_t* tail_logical_start, const int64_t* write_loc, const int64_t* out_cache_loc,
+                              int64_t batch, int64_t max_req, int64_t tail_size, int64_t num_draft, int64_t max_closed,
+                              int64_t cache_rows);
 
 // xsglang F3. buf/chunk/tail are bf16. req and chunk_src and loc are int64;
 // n_from_tail and tail_logical_base are int32. write_mask is null. The float

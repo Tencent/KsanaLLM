@@ -6,6 +6,7 @@
 
 #include <xpu/runtime.h>
 #include <xpu/xdnn.h>
+#include <xpudnn.h>
 
 #include <flash_api.h>
 #include <infer_ops.h>
@@ -199,6 +200,85 @@ int XpuFusedRecurrentKda(const XpuKdaRecurrentParams& params) {
     return 0;
   }
   return params.multi_token ? VendorKdaPrefill(params, params.num_chunks) : VendorKdaDecode(params);
+}
+
+extern "C" int launch_kda_row_copy_kernel(uint8_t* dst, const uint8_t* src, const int32_t* dst_rows,
+                                          const int32_t* src_rows, int64_t num_rows, int64_t row_bytes,
+                                          int64_t src_row_stride, int64_t dst_row_stride, void* stream);
+
+namespace {
+struct KdaVerifyScratch {
+  void* conv_in{nullptr};
+  void* conv_win{nullptr};
+  void* rec_cache{nullptr};
+  size_t conv_in_cap{0};
+  size_t conv_win_cap{0};
+  size_t rec_cap{0};
+};
+}  // namespace
+
+int XpuKdaRowCopy(uint8_t* dst, const uint8_t* src, const int32_t* dst_rows, const int32_t* src_rows, int64_t num_rows,
+                  int64_t row_bytes, int64_t src_row_stride, int64_t dst_row_stride, void* stream) {
+  return launch_kda_row_copy_kernel(dst, src, dst_rows, src_rows, num_rows, row_bytes, src_row_stride, dst_row_stride,
+                                    stream);
+}
+
+int XpuKdaPrepareVerifyScratch(int64_t conv_rows, int64_t conv_steps, int64_t conv_row_bytes, int64_t rec_rows,
+                               int64_t rec_row_bytes, void* stream_raw, XpuKdaVerifyScratchView* out) {
+  // KDA layers serialize on one compute stream, as with the existing prefill scratch.
+  static KdaVerifyScratch scratch;
+  const XPUStream stream = static_cast<XPUStream>(stream_raw);
+  const size_t conv_in_bytes = static_cast<size_t>(conv_rows * conv_row_bytes);
+  const size_t conv_win_bytes = static_cast<size_t>(conv_rows * conv_steps * conv_row_bytes);
+  const size_t rec_bytes = static_cast<size_t>(rec_rows * rec_row_bytes);
+  if (EnsureScratch(&scratch.conv_in, &scratch.conv_in_cap, conv_in_bytes, stream) != 0 ||
+      EnsureScratch(&scratch.conv_win, &scratch.conv_win_cap, conv_win_bytes, stream) != 0 ||
+      EnsureScratch(&scratch.rec_cache, &scratch.rec_cap, rec_bytes, stream) != 0) {
+    return -1;
+  }
+  out->conv_in = scratch.conv_in;
+  out->conv_win = scratch.conv_win;
+  out->rec_cache = scratch.rec_cache;
+  return 0;
+}
+
+int XpuKdaConvVerify(const XpuKdaVerifyParams& p, void* scratch_conv_in, void* scratch_conv_win, void* scratch_ids) {
+  auto* ctx = static_cast<xdnn::Context*>(p.ctx);
+  const int64_t rows = p.num_sequences;
+  const int64_t conv_row_bytes = p.state_len * p.conv_dim * static_cast<int64_t>(sizeof(bfloat16));
+  int rc = XpuKdaRowCopy(static_cast<uint8_t*>(scratch_conv_in), static_cast<const uint8_t*>(p.conv_state),
+                         static_cast<const int32_t*>(scratch_ids), p.state_indices, rows, conv_row_bytes,
+                         p.conv_row_stride_bytes, conv_row_bytes, p.stream);
+  if (rc != 0) return rc;
+  baidu::xpu::api::VectorParam<int> cache_indices{nullptr, rows, static_cast<int*>(scratch_ids)};
+  baidu::xpu::api::VectorParam<int> window_indices{nullptr, 0, nullptr};
+  // Packed qkv is overwritten in-place; every intermediate conv window goes to compact [N, S] scratch.
+  return baidu::xpu::xpudnn::causal_conv1d_update<::bfloat16, ::bfloat16, ::bfloat16, tfloat32>(
+      ctx, reinterpret_cast<::bfloat16*>(const_cast<bfloat16*>(p.qkv)), reinterpret_cast<::bfloat16*>(p.conv_weight_wd),
+      reinterpret_cast<::bfloat16*>(const_cast<bfloat16*>(p.qkv)), reinterpret_cast<::bfloat16*>(scratch_conv_in),
+      reinterpret_cast<::bfloat16*>(scratch_conv_win), p.conv_dim, /*width=*/4,
+      /*seqlen=*/static_cast<int>(p.tokens_per_sequence), /*num_cache_lines=*/static_cast<int>(rows),
+      /*state_len=*/static_cast<int>(p.state_len), /*n=*/static_cast<int>(rows), /*bias=*/nullptr, nullptr, nullptr,
+      nullptr, cache_indices, /*num_accepted_tokens=*/{}, /*cache_seqlens=*/{}, baidu::xpu::api::Activation_t::SWISH,
+      /*pad_slot_id=*/-1, /*state_seq_stride=*/conv_row_bytes / 2,
+      /*is_ncw=*/false, window_indices, /*trans_weight=*/true, /*conv_window_dedup=*/false);
+}
+
+int XpuKdaRecurrentVerify(const XpuKdaVerifyParams& p, void* scratch_rec_cache) {
+  const int64_t steps = p.tokens_per_sequence;
+  return infer_ops::fused_recurrent_kda_mtp<::bfloat16, float, float>(
+      static_cast<xdnn::Context*>(p.ctx), reinterpret_cast<const ::bfloat16*>(p.q),
+      reinterpret_cast<const ::bfloat16*>(p.k), reinterpret_cast<const ::bfloat16*>(p.v),
+      reinterpret_cast<const ::bfloat16*>(p.raw_g), p.raw_beta, p.a_log, p.dt_bias, static_cast<const float*>(p.state),
+      reinterpret_cast<::bfloat16*>(p.output), static_cast<float*>(p.state), static_cast<float*>(scratch_rec_cache),
+      p.state_indices, /*hcache_indices=*/p.compact_group_indices, p.cu_seqlens,
+      /*retrieve_parent_token=*/nullptr, /*stride_retrieve_seq=*/0, /*stride_retrieve_tok=*/0, p.scale, p.lower_bound,
+      /*softplus_threshold=*/20.f, /*cache_steps=*/steps, /*N=*/p.num_sequences, /*T=*/p.num_sequences * steps,
+      /*B=*/1, p.num_heads, p.head_dim, p.head_dim, /*num_states=*/p.num_states,
+      /*stride_init_state_token=*/p.state_row_stride_elems, /*stride_final_state_token=*/p.state_row_stride_elems,
+      p.has_dt_bias, p.has_lower_bound, /*use_qk_l2norm_in_kernel=*/true, /*use_initial_state=*/true,
+      /*disable_state_update=*/true, /*cache_intermediate_states=*/true,
+      /*has_eagle_tree_custom_attn_mask=*/false, /*beta_pre_sigmoided=*/false, /*zero_output_on_invalid_state=*/true);
 }
 
 }  // namespace ksana_llm

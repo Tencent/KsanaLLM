@@ -14,7 +14,8 @@ std::unique_ptr<SharedAttentionMeta> KimiK3AttentionMetaCreator::CreateSharedAtt
   InitDeepSeekV3SharedMeta(meta.get());
 
   // Initialize KimiK3-specific shared tensors.
-  meta->Init(config_.runtime_config, config_.layer_num_on_node, config_.rank, config_.block_cache_layout);
+  meta->Init(config_.runtime_config, config_.layer_num_on_node, config_.rank, config_.block_cache_layout,
+             /*allocate_mamba_state=*/!config_.is_speculative_draft);
 
   return meta;
 }

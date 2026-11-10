@@ -169,6 +169,39 @@ __global__ void sparse_mla_store_kernel(const uint16_t* packed, uint16_t* cache,
     }
 }
 
+// Store every request-major verify row after its cached prefix, using the physical block stride.
+__global__ void sparse_mla_store_chain_kernel(const uint16_t* packed, uint16_t* cache,
+                                              const int32_t* block_table, const int32_t* seq_lens,
+                                              int64_t tokens_per_seq, int64_t batch, int64_t num_blocks,
+                                              int64_t table_cols, int64_t block_token_num, int64_t kv_lora_rank,
+                                              int64_t block_stride_elems) {
+    const int64_t tid = core_id() * cluster_num() + cluster_id();
+    const int64_t threads = core_num() * cluster_num();
+    constexpr int tile_size = 256;
+    __local__ __simd__ uint16_t tile[tile_size];
+    const int64_t tiles_per_row = (kv_lora_rank + tile_size - 1) / tile_size;
+    const int64_t tasks_per_req = tokens_per_seq * tiles_per_row;
+    for (int64_t task = tid; task < batch * tasks_per_req; task += threads) {
+        const int64_t row = task / tasks_per_req;
+        const int64_t rest = task - row * tasks_per_req;
+        const int64_t t = rest / tiles_per_row;
+        const int64_t col = (rest - t * tiles_per_row) * tile_size;
+        const int32_t len = seq_lens[row];
+        if (len < tokens_per_seq) continue;
+        const int64_t pos = static_cast<int64_t>(len) - tokens_per_seq + t;
+        const int64_t page = pos / block_token_num;
+        if (page >= table_cols || (pos % block_token_num + 1) * kv_lora_rank > block_stride_elems) continue;
+        const int32_t block = block_table[row * table_cols + page];
+        if (block < 0 || block >= num_blocks) continue;
+        const int count = static_cast<int>(kv_lora_rank - col < tile_size ? kv_lora_rank - col : tile_size);
+        const int64_t dst = static_cast<int64_t>(block) * block_stride_elems +
+                            (pos % block_token_num) * kv_lora_rank + col;
+        const int64_t src = (row * tokens_per_seq + t) * kv_lora_rank + col;
+        GM2LM(reinterpret_cast<_global_ptr_ const void*>(packed + src), tile, count * sizeof(uint16_t));
+        LM2GM(tile, reinterpret_cast<_global_ptr_ void*>(cache + dst), count * sizeof(uint16_t));
+    }
+}
+
 // Prefix-free sparse MLA prefill: scatter packed BF16 rows using device LoD
 // and the real physical block stride. One launch replaces one DMA submission
 // per token page; all payloads are uint16 bit copies, not numeric conversions.
@@ -273,6 +306,173 @@ __global__ void sparse_mla_global_indices_kernel(const int32_t* local, int32_t* 
     }
 }
 
+// Slot in one layer's flat [num_blocks * block_tokens, 528] pool.
+// Block 0 is the reserved dummy page, so it is not a live write.
+__global__ void glm5_int8_prefill_loc_kernel(int32_t* loc, const int32_t* block_table, const int32_t* qlod,
+                                             const uint64_t* prefix_lod, int64_t tokens, int64_t batch,
+                                             int64_t num_blocks, int64_t table_cols, int64_t block_tokens) {
+    const int64_t tid = core_id() * cluster_num() + cluster_id();
+    const int64_t threads = core_num() * cluster_num();
+    const int64_t num_slots = num_blocks * block_tokens;
+    int64_t seq = 0;
+    for (int64_t row = tid; row < tokens; row += threads) {
+        while (seq < batch && row >= qlod[seq + 1]) ++seq;
+        int32_t slot = -1;
+        if (seq < batch && row >= qlod[seq] && block_tokens > 0) {
+            uint64_t prefix = 0;
+            if (prefix_lod != nullptr) prefix = prefix_lod[seq + 1] - prefix_lod[seq];
+            const uint64_t pos = prefix + static_cast<uint64_t>(row - qlod[seq]);
+            const uint64_t page = pos / static_cast<uint64_t>(block_tokens);
+            if (page < static_cast<uint64_t>(table_cols)) {
+                const int32_t block = block_table[seq * table_cols + static_cast<int64_t>(page)];
+                if (block > 0 && block < num_blocks) {
+                    const int64_t slot64 =
+                        static_cast<int64_t>(block) * block_tokens +
+                        static_cast<int64_t>(pos % static_cast<uint64_t>(block_tokens));
+                    if (slot64 < num_slots) slot = static_cast<int32_t>(slot64);
+                }
+            }
+        }
+        loc[row] = slot;
+    }
+}
+
+__global__ void glm5_int8_decode_loc_kernel(int32_t* loc, const int32_t* block_table, const int32_t* seq_lens,
+                                           int64_t batch, int64_t num_blocks, int64_t table_cols,
+                                           int64_t block_tokens) {
+    const int64_t tid = core_id() * cluster_num() + cluster_id();
+    const int64_t threads = core_num() * cluster_num();
+    const int64_t num_slots = num_blocks * block_tokens;
+    for (int64_t seq = tid; seq < batch; seq += threads) {
+        const int32_t len = seq_lens[seq];
+        int32_t slot = -1;
+        if (len > 0 && block_tokens > 0) {
+            const int64_t pos = static_cast<int64_t>(len) - 1;
+            const int64_t page = pos / block_tokens;
+            if (page < table_cols) {
+                const int32_t block = block_table[seq * table_cols + page];
+                if (block > 0 && block < num_blocks) {
+                    const int64_t slot64 = static_cast<int64_t>(block) * block_tokens + (pos % block_tokens);
+                    if (slot64 < num_slots) slot = static_cast<int32_t>(slot64);
+                }
+            }
+        }
+        loc[seq] = slot;
+    }
+}
+
+// Request-local positions become slots in the flat pool. Any failed check
+// writes row 0, the cleared dummy-page sink. Extra columns are the same sink.
+__global__ void glm5_int8_paged_indices_kernel(const int32_t* local, int32_t* physical, const int32_t* block_table,
+                                              const int32_t* qlod, const int32_t* kvlod, int64_t queries,
+                                              int64_t width, int64_t out_width, int64_t batch, int64_t table_cols,
+                                              int64_t block_tokens, int64_t num_blocks) {
+    const int64_t tid = core_id() * cluster_num() + cluster_id();
+    const int64_t threads = core_num() * cluster_num();
+    constexpr int tile_size = 256;
+    __local__ __simd__ int32_t tile[tile_size];
+    const int64_t tiles_per_row = (width + tile_size - 1) / tile_size;
+    const int64_t num_slots = num_blocks * block_tokens;
+    int64_t seq = 0;
+    for (int64_t task = tid; task < queries * tiles_per_row; task += threads) {
+        const int64_t query = task / tiles_per_row;
+        while (seq + 1 < batch && query >= qlod[seq + 1]) ++seq;
+        const int32_t length = kvlod[seq + 1] - kvlod[seq];
+        const int64_t col = (task % tiles_per_row) * tile_size;
+        const int count = static_cast<int>(width - col < tile_size ? width - col : tile_size);
+        const int64_t in_offset = query * width + col;
+        const int64_t out_offset = query * out_width + col;
+        GM2LM(reinterpret_cast<_global_ptr_ const void*>(local + in_offset), tile, count * sizeof(int32_t));
+        for (int i = 0; i < count; ++i) {
+            const int32_t id = tile[i];
+            int32_t slot = 0;
+            if (id >= 0 && id < length && block_tokens > 0) {
+                const int64_t page = static_cast<int64_t>(id) / block_tokens;
+                if (page < table_cols) {
+                    const int32_t block = block_table[seq * table_cols + page];
+                    if (block > 0 && block < num_blocks) {
+                        const int64_t slot64 =
+                            static_cast<int64_t>(block) * block_tokens + static_cast<int64_t>(id % block_tokens);
+                        if (slot64 < num_slots) slot = static_cast<int32_t>(slot64);
+                    }
+                }
+            }
+            tile[i] = slot;
+        }
+        LM2GM(tile, reinterpret_cast<_global_ptr_ void*>(physical + out_offset), count * sizeof(int32_t));
+    }
+    for (int64_t query = tid; out_width > width && query < queries; query += threads) {
+        for (int64_t col = width; col < out_width; ++col) physical[query * out_width + col] = 0;
+    }
+}
+
+// xSGLang _fold_klxdsa_pad_indices: a negative or out-of-pool slot becomes 0.
+__global__ void glm5_int8_fold_slots_kernel(const int32_t* in, int32_t* out, int64_t rows, int64_t in_width,
+                                           int64_t out_width, int64_t num_slots) {
+    const int64_t tid = core_id() * cluster_num() + cluster_id();
+    const int64_t threads = core_num() * cluster_num();
+    constexpr int tile_size = 256;
+    __local__ __simd__ int32_t tile[tile_size];
+    const int64_t tiles_per_row = (in_width + tile_size - 1) / tile_size;
+    for (int64_t task = tid; task < rows * tiles_per_row; task += threads) {
+        const int64_t row = task / tiles_per_row;
+        const int64_t col = (task - row * tiles_per_row) * tile_size;
+        const int count = static_cast<int>(in_width - col < tile_size ? in_width - col : tile_size);
+        GM2LM(reinterpret_cast<_global_ptr_ const void*>(in + row * in_width + col), tile, count * sizeof(int32_t));
+        for (int i = 0; i < count; ++i) {
+            const int32_t id = tile[i];
+            tile[i] = (id >= 0 && static_cast<int64_t>(id) < num_slots) ? id : 0;
+        }
+        LM2GM(tile, reinterpret_cast<_global_ptr_ void*>(out + row * out_width + col), count * sizeof(int32_t));
+    }
+    for (int64_t row = tid; out_width > in_width && row < rows; row += threads) {
+        for (int64_t col = in_width; col < out_width; ++col) out[row * out_width + col] = 0;
+    }
+}
+
+__global__ void glm5_int8_dequant_gather_kernel(const int8_t* cache, uint16_t* dense, const int32_t* block_table,
+                                               const int32_t* kvlod, int64_t batch, int64_t table_cols,
+                                               int64_t block_tokens, int64_t num_blocks, int64_t kv_lora) {
+    const int64_t tid = core_id() * cluster_num() + cluster_id();
+    const int64_t threads = core_num() * cluster_num();
+    const int tiles = static_cast<int>(kv_lora / 128);
+    __local__ int8_t raw[128];
+    __local__ uint16_t out[128];
+    int64_t seq = 0;
+    const int64_t rows = kvlod[batch];
+    for (int64_t task = tid; task < rows * tiles; task += threads) {
+        const int64_t dense_row = task / tiles;
+        const int tile = static_cast<int>(task - dense_row * tiles);
+        while (seq < batch && dense_row >= kvlod[seq + 1]) ++seq;
+        if (seq >= batch || dense_row < kvlod[seq]) continue;
+        const int32_t id = static_cast<int32_t>(dense_row - kvlod[seq]);
+        const int64_t page = static_cast<int64_t>(id) / block_tokens;
+        if (page >= table_cols) continue;
+        const int32_t block = block_table[seq * table_cols + page];
+        if (block <= 0 || block >= num_blocks || block_tokens <= 0) continue;
+        const int32_t slot = block * static_cast<int32_t>(block_tokens) + static_cast<int32_t>(id % block_tokens);
+        const int64_t row_bytes = kv_lora + tiles * static_cast<int64_t>(sizeof(float));
+        GM2LM(reinterpret_cast<_global_ptr_ const void*>(cache + static_cast<int64_t>(slot) * row_bytes + tile * 128),
+              raw, 128);
+        float scale = 0.f;
+        GM2LM(reinterpret_cast<_global_ptr_ const void*>(cache + static_cast<int64_t>(slot) * row_bytes + kv_lora +
+                                                         tile * static_cast<int64_t>(sizeof(float))),
+              &scale, sizeof(float));
+        for (int j = 0; j < 128; ++j) {
+            union {
+                float f;
+                uint32_t u;
+            } bits;
+            bits.f = static_cast<float>(raw[j]) * scale;
+            const uint32_t lsb = (bits.u >> 16) & 1u;
+            bits.u += 0x7fffu + lsb;
+            out[j] = static_cast<uint16_t>(bits.u >> 16);
+        }
+        LM2GM(out, reinterpret_cast<_global_ptr_ void*>(dense + dense_row * kv_lora + tile * 128),
+              128 * sizeof(uint16_t));
+    }
+}
+
 // In-place +1 for page-internal decode metadata (seq_len int32, slot/rotary int64).
 // n is tiny (batch, or layers*batch); launched with 4 clusters and 8 cores.
 __global__ void add_one_i32_kernel(int32_t* x, int n) {
@@ -289,4 +489,25 @@ __global__ void add_one_i64_kernel(int64_t* x, int n) {
   for (int i = tid; i < n; i += total_threads) {
     x[i] += 1;
   }
+}
+
+// Indexed KDA gather/scatter/commit. State rows are 512-byte aligned at the model geometry.
+__global__ void kda_row_copy_kernel(uint8_t* dst, const uint8_t* src, const int32_t* dst_rows,
+                                    const int32_t* src_rows, int64_t num_rows, int64_t row_bytes,
+                                    int64_t src_row_stride, int64_t dst_row_stride) {
+    const int64_t tid = core_id() * cluster_num() + cluster_id();
+    const int64_t threads = core_num() * cluster_num();
+    constexpr int tile_size = 512;
+    __local__ __simd__ uint8_t tile[tile_size];
+    const int64_t tiles_per_row = row_bytes / tile_size;
+    for (int64_t task = tid; task < num_rows * tiles_per_row; task += threads) {
+        const int64_t row = task / tiles_per_row;
+        const int64_t offset = (task - row * tiles_per_row) * tile_size;
+        const int32_t dst_row = dst_rows[row];
+        const int64_t src_row = src_rows == nullptr ? row : src_rows[row];
+        if (dst_row < 0 || src_row < 0) continue;
+        GM2LM(reinterpret_cast<_global_ptr_ const void*>(src + src_row * src_row_stride + offset), tile, tile_size);
+        LM2GM(tile, reinterpret_cast<_global_ptr_ void*>(dst + static_cast<int64_t>(dst_row) * dst_row_stride + offset),
+              tile_size);
+    }
 }

@@ -29,6 +29,7 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   // V4.1 init: determine kv-source role and compress/hierarchical settings
   const auto* dsv41_cfg = base_cfg->dsv41_attn;
   is_kv_source_ = dsv41_cfg == nullptr || dsv41_cfg->IsKvSourceLayer(static_cast<uint32_t>(layer_idx));
+  is_v41_model_ = dsv41_cfg != nullptr;
 
   if (dsv41_cfg != nullptr) {
     KLLM_CHECK_WITH_INFO(base_cfg->dsv4_attn != nullptr, "SparseMlaIndexer: V4.1 requires a dsv4_attn config");
@@ -55,7 +56,10 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   }
 
 #ifdef ENABLE_KUNLUN
-  KLLM_CHECK_WITH_INFO(v41_compress_ratio_ != 0, "Kunlun SparseMlaIndexer requires a nonzero V4.1 compress ratio");
+  // The ratio is only read from the V4.1 config, so models without it (GLM5) leave it zero and fall back
+  // to index_kpool when the indexer parameters are built.
+  KLLM_CHECK_WITH_INFO(dsv41_cfg == nullptr || v41_compress_ratio_ != 0,
+                       "Kunlun SparseMlaIndexer requires a nonzero V4.1 compress ratio");
   KLLM_CHECK_WITH_INFO(
       hierarchical_mode_ == 0,
       fmt::format("Kunlun SparseMlaIndexer: hierarchical top-k is not implemented on layer {}", layer_idx_));
@@ -123,8 +127,15 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
 
   // Initialize flash and paged indexer layers with local layer index
 #ifdef ENABLE_KUNLUN
-  flash_sparse_mla_indexer_layer_ = std::make_unique<FlashDsv4IndexerLayer>();
-  paged_sparse_mla_indexer_layer_ = std::make_unique<PagedDsv4IndexerLayer>();
+  // The V4.1 layers validate a compress ratio of {1, 2}; models without a V4.1 config (GLM5) use the
+  // kpool path of the base layers instead.
+  if (dsv41_cfg != nullptr) {
+    flash_sparse_mla_indexer_layer_ = std::make_unique<FlashDsv4IndexerLayer>();
+    paged_sparse_mla_indexer_layer_ = std::make_unique<PagedDsv4IndexerLayer>();
+  } else {
+    flash_sparse_mla_indexer_layer_ = std::make_unique<FlashSparseMlaIndexerLayer>();
+    paged_sparse_mla_indexer_layer_ = std::make_unique<PagedSparseMlaIndexerLayer>();
+  }
 #else
   flash_sparse_mla_indexer_layer_ = std::make_unique<FlashSparseMlaIndexerLayer>();
   paged_sparse_mla_indexer_layer_ = std::make_unique<PagedSparseMlaIndexerLayer>();
@@ -152,11 +163,7 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   indexer_param.push_back(static_cast<int>(attn_config.layer_info.layer_num_on_node));          // layer_num_on_node
   indexer_param.push_back(base_cfg->dsa->indexer_rope_interleave);                              // rope_interleave
   indexer_param.push_back(base_cfg->quant ? base_cfg->quant->scale_fmt : std::string("none"));  // scale_fmt
-#ifdef ENABLE_KUNLUN
-  indexer_param.push_back(v41_compress_ratio_);  // compress_ratio
-#else
   indexer_param.push_back(v41_compress_ratio_ != 0 ? v41_compress_ratio_ : index_kpool_);  // compress_ratio
-#endif
   indexer_param.push_back(hierarchical_mode_);
   indexer_param.push_back(hierarchical_mode_ != 0 ? base_cfg->dsv41_attn->candidate_topk_blocks : 0u);
   indexer_param.push_back(hierarchical_mode_ != 0 ? base_cfg->dsv41_attn->candidate_block_size : 0u);
@@ -180,6 +187,7 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
                                  Tensor& global_topk_positions, std::shared_ptr<DcpCommunicator> dcp_communicator,
                                  const Tensor* cp_full_rotary_pos, Tensor* q_indexer_out) {
   const int rank = forwarding_context.GetCurrentRank();
+  last_gate_rows_ = 0;
 
   PROFILE_EVENT_SCOPE(mla_forward, "sparse_mla_index_forward", rank);
   // x.shape = [total_tokens, hidden_dim]
@@ -203,8 +211,10 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
   // Calculate token counts
   const auto& model_input = forwarding_context.GetModelInput();
 #ifdef ENABLE_KUNLUN
+  // GLM5 keeps the per-field views through the shared meta (its k-pool path reads the chunk ranges below); V4.1 on
+  // Kunlun reads the same two accessors, so both pointers stay available.
   auto* flash_indexer = model_input->GetFlashMeta().GetIndexer();
-  const auto& flash_meta = static_cast<const DeepSeekV41FlashAttentionMeta&>(model_input->GetFlashMeta()).indexer;
+  auto* shared_indexer = model_input->GetSharedAttentionMeta().GetIndexer();
 #else
   auto* flash_indexer = v41_compress_ratio_ == 2
                             ? &static_cast<DeepSeekV41FlashAttentionMeta&>(model_input->GetFlashMeta()).c2_indexer
@@ -340,9 +350,16 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
     fparams.weights = &context_weights;
     fparams.quant_workspace = &quant_workspace;
 #ifdef ENABLE_KUNLUN
-    fparams.indexer_meta = &flash_meta;
+    // Only V4.1 models carry the layer-owned indexer batch meta; GLM5 and the other models use the per-field
+    // views below, so the downcast must not run for them.
+    const bool v41_indexer_meta = is_v41_model_;
+    if (v41_indexer_meta) {
+      fparams.indexer_meta = &static_cast<const DeepSeekV41FlashAttentionMeta&>(model_input->GetFlashMeta()).indexer;
+    }
+    if (!v41_indexer_meta) {
 #else
     {
+#endif
       auto& flash_dsa = *model_input->GetFlashMeta().GetDSA();
       // PCP: the meta's own rotary_embedding_pos covers only this rank's zigzag-LOCAL rows (see
       // PrepareFlashRotary's cp_size > 1 branch), but context_q_indexer above spans the CP group's
@@ -371,14 +388,18 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       fparams.chunk_kv_token_ranges_host = &shared_indexer->chunk_kv_token_ranges_host;
       fparams.chunk_max_compressed_kv_lens_host = &shared_indexer->chunk_max_compressed_kv_lens_host;
     }
-#endif
     fparams.batch_size = static_cast<int>(attn_ctx.forward_shape.shape[7]);
     fparams.total_prefix_tokens = static_cast<int>(attn_ctx.forward_shape.shape[11]);
     // Keep request boundaries separate from indexer compute chunks, which can
     // merge several requests or split one long request.
     // GLM-5.3-Flash index kpool branch
+    Tensor context_gate_score;
     if (index_kpool_ > 1) {
-      fparams.gate_score = &gate_score;
+      context_gate_score = gate_score.GetView({dp_context_tokens, head_dim_});
+      // Recorded for the test hook: a flash stage must score its context rows only, never the decode rows that share
+      // the batch.
+      last_gate_rows_ = static_cast<int64_t>(dp_context_tokens);
+      fparams.gate_score = &context_gate_score;
       fparams.index_kpool_compress_ape = &index_kpool_compress_ape_;
 
       auto* shared_kpool = model_input->GetSharedAttentionMeta().GetKpool();
@@ -421,9 +442,12 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
     for (size_t i = 0; i < model_input->GetPagedMetas().size(); i++) {
       auto* page_indexer = model_input->GetPagedMetas()[i]->GetIndexer();
 #ifdef ENABLE_KUNLUN
-      const auto& page_meta =
-          static_cast<const DeepSeekV41PagedAttentionMeta&>(*model_input->GetPagedMetas()[i]).indexer;
-      const size_t current_tokens = page_meta.token_num;
+      // The layer-owned batch meta is prepared only for V4.1 models. The kpool path (GLM5) has a
+      // different paged meta type, so it must take the count from its own indexer meta.
+      const size_t current_tokens =
+          is_v41_model_ ? static_cast<const DeepSeekV41PagedAttentionMeta&>(*model_input->GetPagedMetas()[i])
+                              .indexer.token_num
+                        : page_indexer->total_dp_input_ids_len;
 #else
       if (v41_compress_ratio_ == 2) {
         page_indexer = &static_cast<DeepSeekV41PagedAttentionMeta&>(*model_input->GetPagedMetas()[i]).c2_indexer;
@@ -451,15 +475,19 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       pparams.weights = &current_weights;
       pparams.quant_workspace = &quant_workspace;
 #ifdef ENABLE_KUNLUN
-      // Master moved the routed Kunlun views into the layer-owned batch meta.
-      // Kpool still consumes the generic block-table/cache-pointer members, so bridge
-      // those two members from the new owner without touching the retired page_indexer.
-      pparams.indexer_meta = &page_meta;
-      pparams.block_table = &page_meta.block_table_tensor;
-      pparams.layer_kv_cache_ptr = &page_meta.layer_kv_cache_ptr_tensor;
       pparams.graph_capturing = forwarding_context.IsGraphCapturing();
+      const bool v41_page_meta = is_v41_model_;
+      if (v41_page_meta) {
+        const auto& page_meta =
+            static_cast<const DeepSeekV41PagedAttentionMeta&>(*model_input->GetPagedMetas()[i]).indexer;
+        pparams.indexer_meta = &page_meta;
+        pparams.block_table = &page_meta.block_table_tensor;
+        pparams.layer_kv_cache_ptr = &page_meta.layer_kv_cache_ptr_tensor;
+      }
+      if (!v41_page_meta) {
 #else
       {
+#endif
         pparams.rotary_embedding_pos = &model_input->GetPagedMetas()[i]->rotary_embedding_pos;
         pparams.store_out_loc = &page_dsa.store_out_loc;
         pparams.block_table = &model_input->GetPagedMetas()[i]->block_table;
@@ -472,7 +500,6 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
         pparams.sched_meta_initialized =
             (page_dsa.paged_schedule_meta.shape.size() > 2 && page_dsa.paged_schedule_meta.shape[2] != 0);
       }
-#endif
       // GLM-5.3-Flash index kpool branch
       Tensor current_gate_score;
       if (index_kpool_ > 1) {
@@ -491,8 +518,14 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
             paged_kpool->kpool_seq_lens_host.empty() ? nullptr : paged_kpool->kpool_seq_lens_host.data();
         pparams.kpool_seq_lens_host_count = paged_kpool->kpool_seq_lens_host.size();
 #ifdef ENABLE_KUNLUN
-        pparams.block_table_host = page_meta.block_table_host.empty() ? nullptr : page_meta.block_table_host.data();
-        pparams.block_table_host_count = page_meta.block_table_host.size();
+        const auto& kpool_block_table_host =
+            is_v41_model_
+                ? static_cast<const DeepSeekV41PagedAttentionMeta&>(*model_input->GetPagedMetas()[i])
+                      .indexer.block_table_host
+                : model_input->GetPagedMetas()[i]->block_table_host;
+        pparams.block_table_host =
+            kpool_block_table_host.empty() ? nullptr : kpool_block_table_host.data();
+        pparams.block_table_host_count = kpool_block_table_host.size();
 #else
         pparams.block_table_host = model_input->GetPagedMetas()[i]->block_table_host.empty()
                                        ? nullptr
@@ -510,6 +543,9 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
           }
 #endif
         } else {
+#ifdef ENABLE_KUNLUN
+          pparams.kunlun_verify_meta = &paged_kpool->kunlun_kpool_verify;
+#endif
           pparams.kpool_write_plan = &paged_kpool->write_plan;
           pparams.kpool_write_req_host = paged_kpool->kpool_write_req_host.data();
           pparams.kpool_write_req_host_count = paged_kpool->kpool_write_req_host.size();

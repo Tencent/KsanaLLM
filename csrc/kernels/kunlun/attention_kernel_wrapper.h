@@ -171,6 +171,11 @@ int XpuMlaStorePackedKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* ca
                         int64_t num_blocks, int64_t table_cols, int64_t block_token_num,
                         int64_t kv_lora_rank, int64_t block_stride_elems);
 
+// Store a request-major verify chain at seq_lens[request] - tokens_per_seq + token_index.
+int XpuMlaStoreChainKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* cache, const int32_t* block_table,
+                       const int32_t* seq_lens, int64_t tokens_per_seq, int64_t batch, int64_t num_blocks,
+                       int64_t table_cols, int64_t block_token_num, int64_t kv_lora_rank, int64_t block_stride_elems);
+
 // Prefix-free prefill store. Device qlod contains batch+1 monotonic boundaries
 // starting at 0 and ending at tokens; rows within a request start at token 0.
 // Cache is a layer-local pointer with an arbitrary physical block stride in
@@ -191,6 +196,27 @@ int XpuMlaStorePrefillKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* c
 // Shifted row indices must fit int32. Output must not alias the input indices.
 int XpuMlaGlobalIndices(void* stream, const int32_t* local, int32_t* global, const int32_t* qlod, const int32_t* kvlod,
                         int64_t queries, int64_t width, int64_t batch);
+
+// GLM int8-mixed loc / index / dequant on a per-layer flat pool.
+// slot = block_id * block_tokens + offset. Block 0 is the dummy page: loc writes
+// -1 and the quant kernel skips it. Invalid sparse ids and even-topk pad columns
+// fold to row 0. prefix_lod may be null. out_width is the row stride of `physical`: 0 means `width`, and any
+// non-zero value below `width` is rejected so the caller's buffer size is never exceeded.
+// Every GLM int8 entry point requires num_blocks > 1 because block 0 is the reserved dummy page.
+int XpuGlm5Int8PrefillLoc(void* stream, int32_t* loc, const int32_t* block_table, const int32_t* qlod,
+                          const uint64_t* prefix_lod, int64_t tokens, int64_t batch, int64_t num_blocks,
+                          int64_t table_cols, int64_t block_tokens);
+int XpuGlm5Int8DecodeLoc(void* stream, int32_t* loc, const int32_t* block_table, const int32_t* seq_lens,
+                         int64_t batch, int64_t num_blocks, int64_t table_cols, int64_t block_tokens);
+int XpuGlm5Int8PagedIndices(void* stream, const int32_t* local, int32_t* physical, const int32_t* block_table,
+                            const int32_t* qlod, const int32_t* kvlod, int64_t queries, int64_t width, int64_t batch,
+                            int64_t table_cols, int64_t block_tokens, int64_t num_blocks, int64_t out_width = 0);
+int XpuGlm5Int8DequantGather(void* stream, const int8_t* cache, uint16_t* dense, const int32_t* block_table,
+                             const int32_t* kvlod, int64_t batch, int64_t table_cols, int64_t block_tokens,
+                             int64_t num_blocks, int64_t kv_lora);
+// Fold negative or out-of-pool slots to 0. Extra output columns are 0.
+int XpuGlm5Int8FoldSlots(void* stream, const int32_t* in, int32_t* out, int64_t rows, int64_t in_width,
+                         int64_t out_width, int64_t num_slots);
 
 // MLA Prefill Flash Attention: supports vo_head_dim (V output dim ≠ K dim)
 template <typename T, typename TID = int32_t>

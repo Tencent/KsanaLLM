@@ -76,6 +76,13 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
     if (!indexer_skip_layers.count(layer_idx_)) {
       sparse_mla_indexer_ = std::make_shared<SparseMlaIndexer>(layer_idx, creation_context, model_creation_config);
     }
+    // GLM's five NextN forwards are all this layer, so the layer-number skip never fires.
+    // Share the step-0 top-k with the following draft steps instead. The first step still runs.
+    if (attn_config.layer_info.dsa->index_share_for_mtp_iteration &&
+        layer_idx_ == static_cast<int>(attn_config.layer_info.base_cfg->num_layer) && sparse_mla_indexer_) {
+      index_share_nextn_steps_ = true;
+      KLLM_LOG_INFO << "NextN indexer top-k is computed on draft step 0 and reused afterwards, layer " << layer_idx_;
+    }
   }
 
   flash_mla_attention_layers_ = std::make_shared<FlashMlaAttention>(layer_idx, is_neox, creation_context, attn_config);
@@ -316,6 +323,80 @@ Status MultiHeadLatentAttention::CreateBuffers(BufferManager* buffer_mgr, const 
   return Status();
 }
 
+namespace {
+
+struct NextnQueryRow {
+  int64_t req_id;
+  size_t q;
+  size_t last_row;
+};
+
+std::vector<NextnQueryRow> NextnQueryRows(const ModelInput& input) {
+  const auto& offsets = input.input_offset_list_uint64;
+  const auto& prefixes = input.input_prefix_list_uint64;
+  const auto& req_ids = input.nextn_index_share_req_ids;
+  KLLM_CHECK_WITH_INFO(offsets.size() == prefixes.size() && !offsets.empty() && offsets.size() == req_ids.size() + 1,
+                       "NextN index share request list does not match the packed query layout");
+  std::vector<NextnQueryRow> rows;
+  rows.reserve(req_ids.size());
+  size_t packed = 0;
+  for (size_t i = 0; i < req_ids.size(); ++i) {
+    const size_t full = offsets[i + 1] - offsets[i];
+    const size_t skip = prefixes[i + 1] - prefixes[i];
+    KLLM_CHECK_WITH_INFO(full >= skip, "NextN index share prefix is longer than the request");
+    const size_t q = full - skip;
+    KLLM_CHECK_WITH_INFO(q > 0, "NextN index share saw an empty query");
+    rows.push_back(NextnQueryRow{req_ids[i], q, packed + q - 1});
+    packed += q;
+  }
+  return rows;
+}
+
+}  // namespace
+
+Status MultiHeadLatentAttention::CaptureNextnIndexShare(const Tensor& indices, ForwardingContext& forwarding_context) {
+  KLLM_CHECK_WITH_INFO(indices.shape.size() >= 2 && indices.dtype == TYPE_INT32,
+                       "NextN index share expected an int32 [tokens, topk] indices tensor");
+  const auto rows = NextnQueryRows(*forwarding_context.GetModelInput());
+  size_t packed = 0;
+  if (!rows.empty()) {
+    packed = rows.back().last_row + 1;
+  }
+  KLLM_CHECK_WITH_INFO(indices.shape[0] == packed, "NextN index share row count does not match the packed queries");
+  const size_t cols = indices.shape[1];
+  StreamSynchronize(forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+  // One entry per request of this draft chain: drop the previous chain so the cache cannot grow with the number
+  // of requests served (index_topk * 4B each).
+  nextn_saved_topk_.clear();
+  for (const auto& row : rows) {
+    auto& saved = nextn_saved_topk_[row.req_id];
+    saved.resize(cols);
+    Memcpy(saved.data(), indices.GetPtr<int32_t>() + row.last_row * cols, cols * sizeof(int32_t),
+           MEMCPY_DEVICE_TO_HOST);
+  }
+  return Status();
+}
+
+Status MultiHeadLatentAttention::ReuseNextnIndexShare(Tensor& indices, ForwardingContext& forwarding_context) {
+  KLLM_CHECK_WITH_INFO(indices.shape.size() >= 2 && indices.dtype == TYPE_INT32,
+                       "NextN index share expected an int32 indices buffer");
+  const auto rows = NextnQueryRows(*forwarding_context.GetModelInput());
+  const size_t cols = indices.shape[1];
+  for (const auto& row : rows) {
+    KLLM_CHECK_WITH_INFO(row.q == 1, "NextN index share reuse expects one query token per request");
+    const auto found = nextn_saved_topk_.find(row.req_id);
+    KLLM_CHECK_WITH_INFO(found != nextn_saved_topk_.end() && found->second.size() == cols,
+                         "NextN index share is missing this request's draft-step-0 top-k");
+  }
+  const size_t packed = rows.size();
+  indices.shape = {packed, cols};
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const auto& saved = nextn_saved_topk_.at(rows[i].req_id);
+    Memcpy(indices.GetPtr<int32_t>() + i * cols, saved.data(), cols * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE);
+  }
+  return Status();
+}
+
 Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                          std::vector<Tensor>& reduce_buffer_tensors,
                                          std::shared_ptr<TpCommunicator> tp_comm,
@@ -461,7 +542,11 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
     }
 #endif
 
-    if (sparse_mla_indexer_) {
+    const int share_step = forwarding_context.GetModelInput()->nextn_index_share_step;
+    if (index_share_nextn_steps_ && share_step > 0) {
+      KLLM_CHECK_WITH_INFO(dcp_size_ <= 1, "NextN index share reuse does not cover decode context parallelism");
+      STATUS_CHECK_RETURN(ReuseNextnIndexShare(indices_tensor, forwarding_context));
+    } else if (sparse_mla_indexer_) {
 #ifdef ENABLE_KUNLUN
       // Kunlun fused q/kv keeps qa in reduce_buffer. The indexer also needs that
       // buffer as workspace (quant scratch is larger than q_nope_rope) and used
@@ -499,6 +584,10 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
           /*latent=*/nullptr, dcp_raw_topk_indices_tensors[0], dcp_local_topk_scores_tensors[0],
           dcp_global_topk_positions_tensors[0], dcp_communicator, /*cp_full_rotary_pos=*/nullptr,
           &q_indexer_tensors[0]));
+      // NextN index share: draft step 0 keeps each request's indexer top-k row for the following steps.
+      if (index_share_nextn_steps_ && share_step == 0) {
+        STATUS_CHECK_RETURN(CaptureNextnIndexShare(indices_tensor, forwarding_context));
+      }
     }
 
     PROFILE_EVENT_SCOPE(q_b_nope_rope_proj_weight, "q_b_nope_rope_proj", rank);

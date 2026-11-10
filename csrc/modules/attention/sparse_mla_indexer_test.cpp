@@ -1397,6 +1397,47 @@ TEST_F(SparseMlaIndexerTest, NextNAllExtendLengthsPreserveKdaAndRejectReplayMatc
   EXPECT_EQ(kda_after, kda_before);
 }
 
+TEST_F(SparseMlaIndexerTest, MixedFlashAndPagedUseOnlyFlashGateRows) {
+  SetDevice(0);
+  auto weight = std::make_shared<SparseMlaIndexerWeight>(*model_config, runtime_config, 0, context);
+  weight->AddIndexerWeights(*model_config, 2);
+  auto model = std::make_shared<SparseMlaIndexerTestModel>(runtime_config, 0, context, weight, block_cache_layout_, 2);
+  auto resources = std::make_shared<InflightResourceManager>();
+  auto mamba = std::make_shared<KimiK3CompressorSlotResource>();
+  auto kpool = std::make_shared<CompressorSlotResource>();
+  mamba->Init(runtime_config);
+  kpool->Init(runtime_config);
+  resources->RegisterResource("mamba_slot", mamba);
+  resources->RegisterResource("kpool_slot", kpool);
+  model->SetInflightResourceManager(resources.get());
+  std::vector<int> storage(16, 233);
+  std::vector<FlexibleCachedCopyTask> flex;
+  EmbeddingSlice embedding;
+  auto decode = MakeRequest(storage, flex, embedding, 71);
+  auto prefill = MakeRequest(storage, flex, embedding, 72);
+  mamba->Alloc(71);
+  mamba->Alloc(72);
+  kpool->Alloc(71);
+  kpool->Alloc(72);
+  decode.forwarding_tokens->resize(8);
+  ASSERT_TRUE(model->RunIndexer({decode}, true, 0).OK());
+  decode.kv_cached_token_num = 8;
+  decode.prefix_cache_len = 8;
+  decode.num_accepted_tokens = 1;
+  decode.forwarding_tokens->push_back(301);
+  const Status status = model->RunIndexer({prefill, decode}, true, 0);
+  ASSERT_TRUE(status.OK()) << status.GetMessage();
+  const auto& input = model->forwarding_context_->GetModelInput();
+  EXPECT_EQ(input->dp_context_tokens, 16);
+  EXPECT_EQ(input->dp_decode_tokens, 1);
+  EXPECT_EQ(input->GetFlashMeta().total_dp_input_ids_len, 16);
+  // The case is named for the gate rows, so assert them: the flash stage must be fed the 16 context rows, not the
+  // whole 17-token batch. Token counts alone would still pass if the view covered every row.
+  EXPECT_EQ(model->indexer_->LastGateRows(), static_cast<int64_t>(input->dp_context_tokens));
+  EXPECT_LT(model->indexer_->LastGateRows(),
+            static_cast<int64_t>(input->dp_context_tokens + input->dp_decode_tokens));
+}
+
 TEST_F(SparseMlaIndexerTest, NextNMixedExtendBucketsKeepRelativeSourceRowsAndKdaUnchanged) {
   SetDevice(0);
   auto weight = std::make_shared<SparseMlaIndexerWeight>(*model_config, runtime_config, 0, context);

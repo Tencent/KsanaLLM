@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "configure/environment.h"
 #include "device/device_context.h"
 #include "device/kunlun/kunlun_device_context_impl.h"
 #include "kernels/kunlun/basic_kernel_wrapper.h"
@@ -200,6 +201,14 @@ Status PrepareTransposedConvWeight(const bfloat16* cast_weight, void* stream, vo
 }  // namespace
 
 KdaAttentionLayer::~KdaAttentionLayer() {
+  // Release the verify publish stream/events, whether or not the conv caches were ever built.
+  if (publish_.side != nullptr) {
+    (void)xpu_wait(static_cast<XPUStream>(publish_.side));
+    if (publish_.ready != nullptr) xpu_event_destroy(static_cast<XPUEvent>(publish_.ready));
+    if (publish_.done != nullptr) xpu_event_destroy(static_cast<XPUEvent>(publish_.done));
+    xpu_stream_destroy(static_cast<XPUStream>(publish_.side));
+    publish_ = Publish{};
+  }
   if (conv_weight_bf16_ == nullptr && conv_weight_wd_bf16_ == nullptr) return;
   // Both caches are consumed on the compute stream. Drain it before releasing
   // the layer-owned allocations; never throw from teardown.
@@ -221,6 +230,15 @@ Status KdaAttentionLayer::Init(const std::vector<std::any>& parameters, const Ru
   norm_eps_ = params.norm_eps;
   max_step_token_num_ = runtime_config.max_step_token_num;
   max_batch_size_ = static_cast<size_t>(runtime_config.max_batch_size);
+  // launch_kda_row_copy_kernel requires 512-byte state rows. Check the two row widths this layer will use here,
+  // with the numbers, instead of returning a bare -1 from the launcher on the first verify.
+  const int64_t kda_channels = static_cast<int64_t>(num_heads_) * static_cast<int64_t>(head_dim_);
+  const int64_t kda_conv_row_bytes = static_cast<int64_t>(kConvStateLen) * 3 * kda_channels * sizeof(bfloat16);
+  const int64_t kda_rec_row_bytes = kda_channels * static_cast<int64_t>(head_dim_) * sizeof(float);
+  if (kda_conv_row_bytes % 512 != 0 || kda_rec_row_bytes % 512 != 0) {
+    return Status(RET_INVALID_ARGUMENT, fmt::format("Kunlun KDA state rows must be 512-byte aligned: conv={}, rec={}",
+                                                   kda_conv_row_bytes, kda_rec_row_bytes));
+  }
   const size_t capacity = std::max<size_t>(max_batch_size_, 1);
   decode_cu_host_.resize(capacity + 1);
   for (size_t i = 0; i <= capacity; ++i) decode_cu_host_[i] = static_cast<int32_t>(i);
@@ -231,6 +249,16 @@ Status KdaAttentionLayer::Init(const std::vector<std::any>& parameters, const Ru
   decode_constants_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {constants.size()});
   Memcpy(decode_constants_.GetPtr<void>(), constants.data(), constants.size() * sizeof(int32_t),
          MEMCPY_HOST_TO_DEVICE);
+
+  verify_capacity_ = capacity * GetDecodeTokenNumThreshold();
+  verify_ids_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {capacity});
+  Memcpy(verify_ids_.GetPtr<void>(), decode_cu_host_.data(), capacity * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE);
+  verify_cu_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {capacity + 1});
+  verify_rows_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {verify_capacity_});
+  verify_commit_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2 * capacity});
+  verify_cu_host_.reserve(capacity + 1);
+  verify_rows_host_.reserve(verify_capacity_);
+  verify_commit_host_.reserve(2 * capacity);
   return Status();
 }
 
@@ -250,10 +278,6 @@ Status KdaAttentionLayer::ForwardDecode(const KdaDecodeInputs& inputs, Tensor* o
                                         const LayerExecContext& exec_ctx) {
   return ForwardPacked(inputs.common, /*decode=*/true, output, exec_ctx,
                        KdaHostMeta{nullptr, 0, inputs.state_indices_host, inputs.state_indices_host_count, nullptr, 0});
-}
-
-Status KdaAttentionLayer::ForwardVerify(const KdaVerifyInputs&, Tensor*, const LayerExecContext&) {
-  return Status(RET_INVALID_ARGUMENT, "Kunlun KDA verify is not implemented");
 }
 
 namespace {
@@ -380,6 +404,32 @@ Status StageKdaHostMeta(const KdaAttentionInputs& inputs, const KdaHostMeta& hos
   const int64_t conv_stride =
       inputs.conv_state_slot_stride > 0 ? inputs.conv_state_slot_stride : default_state_stride;
   st->state_seq_stride = (conv_stride == default_state_stride) ? -1 : conv_stride;
+  return Status();
+}
+
+// Verify shares the existing decode weight caches without running the single-token conv.
+Status PrepareVerifyConvWeight(const KdaAttentionInputs& inputs, KdaLayerView& view, void* stream,
+                               xpukernel::Context* xpu_ctx, size_t qkv_dim) {
+  void*& cast_weight = *view.conv_weight_bf16;
+  const void* source = inputs.conv_weight->GetPtr<void>();
+  if (cast_weight == nullptr || *view.conv_weight_src != source) {
+    if (cast_weight != nullptr) {
+      STATUS_CHECK_RETURN(CheckXpu(xpu_wait(static_cast<XPUStream>(stream)), "conv cache reload wait"));
+      xpu_free(cast_weight);
+      cast_weight = nullptr;
+    }
+    STATUS_CHECK_RETURN(
+        CheckXpu(xpu_malloc(&cast_weight, qkv_dim * kConvWidth * sizeof(bfloat16)), "conv weight allocation"));
+    STATUS_CHECK_RETURN(CheckXpu(XpuCast<float, bfloat16>(xpu_ctx, inputs.conv_weight->GetPtr<float>(),
+                                                          static_cast<bfloat16*>(cast_weight), qkv_dim * kConvWidth),
+                                 "conv weight cast"));
+    *view.conv_weight_src = source;
+  }
+  if (*view.conv_weight_wd_bf16 == nullptr || *view.conv_weight_wd_src != source) {
+    STATUS_CHECK_RETURN(PrepareTransposedConvWeight(static_cast<const bfloat16*>(cast_weight), stream,
+                                                    *view.conv_weight_wd_bf16, static_cast<int64_t>(qkv_dim)));
+    *view.conv_weight_wd_src = source;
+  }
   return Status();
 }
 
@@ -588,6 +638,207 @@ Status KdaAttentionLayer::ForwardPacked(const KdaAttentionInputs& inputs, bool d
   STATUS_CHECK_RETURN(RunKdaRecurrence(inputs, decode, host_meta, view, st, ws, stream, xpu_ctx, xdnn_ctx));
   STATUS_CHECK_RETURN(RunKdaOutputNorm(inputs, view, st, ws, xdnn_ctx, output));
   return Status();
+}
+
+int KdaAttentionLayer::OpenPublish() {
+  if (publish_.side != nullptr) return 0;
+  XPUStream side = nullptr;
+  XPUEvent ready = nullptr;
+  XPUEvent done = nullptr;
+  // Partial failure must not leak the handles it already created: publish_ is only populated on success, so the
+  // destructor would never see them.
+  const bool ok = xpu_stream_create(&side) == 0 && xpu_event_create(&ready) == 0 && xpu_event_create(&done) == 0;
+  if (!ok) {
+    if (side != nullptr) xpu_stream_destroy(side);
+    if (ready != nullptr) xpu_event_destroy(ready);
+    if (done != nullptr) xpu_event_destroy(done);
+    return -1;
+  }
+  publish_.side = side;
+  publish_.ready = ready;
+  publish_.done = done;
+  return 0;
+}
+
+void KdaAttentionLayer::DeferVerifyPublish() { defer_verify_publish_ = true; }
+
+void KdaAttentionLayer::JoinDeferredVerifyPublish(void* compute_stream) {
+  auto& publish = publish_;
+  if (!publish.pending) {
+    defer_verify_publish_ = false;
+    return;
+  }
+  if (compute_stream != nullptr) {
+    xpu_stream_wait_event(static_cast<XPUStream>(compute_stream), static_cast<XPUEvent>(publish.done));
+  }
+  publish.pending = false;
+  defer_verify_publish_ = false;
+}
+
+Status KdaAttentionLayer::ForwardVerify(const KdaVerifyInputs& inputs, Tensor* output,
+                                        const LayerExecContext& exec_ctx) {
+  const auto& common = inputs.common;
+  const size_t num_tokens = common.qkv->shape[0];
+  const size_t channels = static_cast<size_t>(num_heads_) * head_dim_;
+  const size_t qkv_dim = 3 * channels;
+  const size_t steps = inputs.tokens_per_sequence;
+  output->shape = {num_tokens, num_heads_, head_dim_};
+  output->dtype = TYPE_BF16;
+  if (num_tokens == 0) return Status();
+  const size_t batch = common.state_indices->GetElementNumber();
+  if (steps < 2 || steps > inputs.state_group_size || batch * steps != num_tokens || batch > max_batch_size_ ||
+      num_tokens > verify_capacity_ || num_tokens > max_step_token_num_ || common.qkv->shape[1] != qkv_dim) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun KDA verify shape does not match the layer");
+  }
+  if (inputs.state_group_base_rows_host == nullptr || inputs.state_group_base_rows_host_count != batch ||
+      (inputs.commit_dst_indices_host != nullptr && inputs.commit_dst_indices_host_count != batch)) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun KDA verify requires per-request host group rows");
+  }
+
+  Stream& compute_stream =
+      exec_ctx.HasStreamOverride() ? *exec_ctx.stream : context_->device->GetPrimaryComputeStream();
+  void* stream = compute_stream.Get();
+  auto* xpu_ctx = static_cast<xpukernel::Context*>(context_->device->ext->GetXpuKernelContext(stream));
+  auto* xdnn_ctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(stream));
+  KdaWorkspace ws = BindWorkspace(workspace_buffer_->GetPtr<void>(), max_step_token_num_,
+                                  std::max(max_batch_size_, static_cast<size_t>(1)), num_heads_, head_dim_);
+  KdaLayerView view;
+  view.num_heads = num_heads_;
+  view.head_dim = head_dim_;
+  view.norm_eps = norm_eps_;
+  view.conv_weight_bf16 = &conv_weight_bf16_;
+  view.conv_weight_src = &conv_weight_src_;
+  view.conv_weight_wd_bf16 = &conv_weight_wd_bf16_;
+  view.conv_weight_wd_src = &conv_weight_wd_src_;
+
+  // Scratch is compact [batch, steps]; the pool uses its physical group pitch, even for short chains.
+  verify_rows_host_.resize(num_tokens);
+  verify_cu_host_.resize(batch + 1);
+  for (size_t i = 0; i < batch; ++i) {
+    for (size_t t = 0; t < steps; ++t) {
+      verify_rows_host_[i * steps + t] = inputs.state_group_base_rows_host[i] + static_cast<int32_t>(t);
+    }
+    verify_cu_host_[i] = static_cast<int32_t>(i * steps);
+  }
+  verify_cu_host_[batch] = static_cast<int32_t>(num_tokens);
+  MemcpyAsync(verify_rows_.GetPtr<void>(), verify_rows_host_.data(), num_tokens * sizeof(int32_t),
+              MEMCPY_HOST_TO_DEVICE, compute_stream);
+  MemcpyAsync(verify_cu_.GetPtr<void>(), verify_cu_host_.data(), (batch + 1) * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+              compute_stream);
+
+  // Compact [all sources | all destinations], including buckets with only some context commits.
+  verify_commit_host_.clear();
+  if (inputs.commit_dst_indices_host != nullptr) {
+    for (size_t i = 0; i < batch; ++i) {
+      if (inputs.commit_dst_indices_host[i] >= 0) {
+        verify_commit_host_.push_back(inputs.state_group_base_rows_host[i] + static_cast<int32_t>(steps) - 1);
+      }
+    }
+    for (size_t i = 0; i < batch; ++i) {
+      if (inputs.commit_dst_indices_host[i] >= 0) verify_commit_host_.push_back(inputs.commit_dst_indices_host[i]);
+    }
+  }
+  const size_t commit_count = verify_commit_host_.size() / 2;
+  if (commit_count > 0) {
+    MemcpyAsync(verify_commit_.GetPtr<void>(), verify_commit_host_.data(), verify_commit_host_.size() * sizeof(int32_t),
+                MEMCPY_HOST_TO_DEVICE, compute_stream);
+  }
+  STATUS_CHECK_RETURN(PrepareVerifyConvWeight(common, view, stream, xpu_ctx, qkv_dim));
+
+  const int64_t conv_row_bytes = static_cast<int64_t>(kConvStateLen * qkv_dim * sizeof(bfloat16));
+  const int64_t rec_row_bytes = static_cast<int64_t>(channels * head_dim_ * sizeof(float));
+  XpuKdaVerifyScratchView scratch;
+  STATUS_CHECK_RETURN(
+      CheckXpu(XpuKdaPrepareVerifyScratch(batch, steps, conv_row_bytes, num_tokens, rec_row_bytes, stream, &scratch),
+               "verify scratch allocation"));
+  XpuKdaVerifyParams params;
+  params.ctx = xdnn_ctx;
+  params.stream = stream;
+  params.qkv = common.qkv->GetPtr<bfloat16>();
+  params.raw_g = common.forget_gate->GetPtr<bfloat16>();
+  params.a_log = common.a_log->GetPtr<float>();
+  params.dt_bias = common.dt_bias != nullptr ? common.dt_bias->GetPtr<float>() : nullptr;
+  params.output = reinterpret_cast<bfloat16*>(ws.x_fp);
+  params.conv_state = common.conv_state;
+  params.conv_weight_wd = static_cast<bfloat16*>(conv_weight_wd_bf16_);
+  params.conv_row_stride_bytes = common.conv_state_slot_stride > 0
+                                     ? static_cast<int64_t>(common.conv_state_slot_stride) * sizeof(bfloat16)
+                                     : conv_row_bytes;
+  params.state_len = kConvStateLen;
+  params.conv_dim = qkv_dim;
+  params.state = common.ssm_state;
+  params.state_row_stride_elems =
+      common.ssm_state_slot_stride > 0 ? common.ssm_state_slot_stride : static_cast<int64_t>(channels * head_dim_);
+  params.state_indices = common.state_indices->GetPtr<int32_t>();
+  params.compact_group_indices = verify_ids_.GetPtr<int32_t>();
+  params.cu_seqlens = verify_cu_.GetPtr<int32_t>();
+  params.num_sequences = batch;
+  params.tokens_per_sequence = steps;
+  params.num_heads = num_heads_;
+  params.head_dim = head_dim_;
+  params.num_states = common.num_cache_lines;
+  params.scale = 1.f / std::sqrt(static_cast<float>(head_dim_));
+  params.lower_bound = gate_lower_bound_.value_or(0.f);
+  params.has_dt_bias = params.dt_bias != nullptr;
+  params.has_lower_bound = gate_lower_bound_.has_value();
+  STATUS_CHECK_RETURN(CheckXpu(
+      XpuKdaConvVerify(params, scratch.conv_in, scratch.conv_win, verify_ids_.GetPtr<int32_t>()), "verify conv"));
+  STATUS_CHECK_RETURN(
+      SplitConvQkv(xpu_ctx, const_cast<bfloat16*>(params.qkv), num_tokens, qkv_dim, channels, ws.q, ws.k, ws.v));
+  params.q = ws.q;
+  params.k = ws.k;
+  params.v = ws.v;
+  STATUS_CHECK_RETURN(
+      CheckXpu(XpuCast<bfloat16, float>(xpu_ctx, common.beta->GetPtr<bfloat16>(), ws.beta, num_tokens * num_heads_),
+               "beta cast"));
+  params.raw_beta = ws.beta;
+  STATUS_CHECK_RETURN(CheckXpu(XpuKdaRecurrentVerify(params, scratch.rec_cache), "verify recurrence"));
+
+  const int64_t rec_stride_bytes = params.state_row_stride_elems * sizeof(float);
+  void* publish_stream = stream;
+  auto& publish = publish_;
+  if (publish.pending &&
+      xpu_stream_wait_event(static_cast<XPUStream>(stream), static_cast<XPUEvent>(publish.done)) != 0) {
+    return Status(RET_RUNTIME_FAILED, "Kunlun KDA verify could not join the previous state publish");
+  }
+  publish.pending = false;
+  if (defer_verify_publish_) {
+    if (OpenPublish() != 0 ||
+        xpu_event_record(static_cast<XPUEvent>(publish.ready), static_cast<XPUStream>(stream)) != 0 ||
+        xpu_stream_wait_event(static_cast<XPUStream>(publish.side), static_cast<XPUEvent>(publish.ready)) != 0) {
+      return Status(RET_RUNTIME_FAILED, "Kunlun KDA verify side stream is unavailable");
+    }
+    publish_stream = static_cast<XPUStream>(publish.side);
+  }
+  auto publish_rows = [&](void* dst, const void* src, const int32_t* dst_rows, const int32_t* src_rows, int64_t rows,
+                          int64_t row_bytes, int64_t src_stride, int64_t dst_stride, const char* name) {
+    return CheckXpu(XpuKdaRowCopy(static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), dst_rows, src_rows,
+                                  rows, row_bytes, src_stride, dst_stride, publish_stream),
+                    name);
+  };
+  STATUS_CHECK_RETURN(publish_rows(common.conv_state, scratch.conv_win, verify_rows_.GetPtr<int32_t>(), nullptr,
+                                   num_tokens, conv_row_bytes, conv_row_bytes, params.conv_row_stride_bytes,
+                                   "verify conv scatter"));
+  STATUS_CHECK_RETURN(publish_rows(common.ssm_state, scratch.rec_cache, verify_rows_.GetPtr<int32_t>(), nullptr,
+                                   num_tokens, rec_row_bytes, rec_row_bytes, rec_stride_bytes, "verify state scatter"));
+  if (commit_count > 0) {
+    const int32_t* src_rows = verify_commit_.GetPtr<int32_t>();
+    const int32_t* dst_rows = src_rows + commit_count;
+    STATUS_CHECK_RETURN(publish_rows(common.ssm_state, common.ssm_state, dst_rows, src_rows, commit_count,
+                                     rec_row_bytes, rec_stride_bytes, rec_stride_bytes, "verify state commit"));
+    STATUS_CHECK_RETURN(publish_rows(common.conv_state, common.conv_state, dst_rows, src_rows, commit_count,
+                                     conv_row_bytes, params.conv_row_stride_bytes, params.conv_row_stride_bytes,
+                                     "verify conv commit"));
+  }
+  if (defer_verify_publish_) {
+    if (xpu_event_record(static_cast<XPUEvent>(publish.done), static_cast<XPUStream>(publish.side)) != 0) {
+      return Status(RET_RUNTIME_FAILED, "Kunlun KDA verify could not record the state publish");
+    }
+    publish.pending = true;
+  }
+  KdaStep st;
+  st.num_tokens = num_tokens;
+  return RunKdaOutputNorm(common, view, st, ws, xdnn_ctx, output);
 }
 
 }  // namespace ksana_llm

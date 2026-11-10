@@ -6,6 +6,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "runtime/executor_infer_request.h"
@@ -49,6 +50,21 @@ class MockSpeculativeDecoder : public SpeculativeDecoderInterface {
 
   void PreMainForward(SpecContext& ctx) override { pre_main_called_ = true; }
 
+  Status FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+                          HiddenUnitDeviceBuffer* /*hidden_unit*/,
+                          std::shared_ptr<ScheduleOutput> /*schedule_output*/) override {
+    fill_calls_++;
+    fill_req_ids_.clear();
+    for (const auto& req : reqs) {
+      fill_req_ids_.push_back(req->req_id);
+    }
+    return fill_status_;
+  }
+
+  void FailFills() { fill_status_ = Status(RET_INVALID_ARGUMENT, "mock fill failure"); }
+  int fill_calls() const { return fill_calls_; }
+  const std::vector<int64_t>& fill_req_ids() const { return fill_req_ids_; }
+
   // Test inspection
   bool before_forward_called() const { return before_forward_called_; }
   bool execute_forward_called() const { return execute_forward_called_; }
@@ -64,6 +80,8 @@ class MockSpeculativeDecoder : public SpeculativeDecoderInterface {
     verify_called_count_ = 0;
     verify_req_id_ = -1;
     pre_main_called_ = false;
+    fill_calls_ = 0;
+    fill_req_ids_.clear();
   }
 
  private:
@@ -76,6 +94,9 @@ class MockSpeculativeDecoder : public SpeculativeDecoderInterface {
   int verify_called_count_ = 0;
   int64_t verify_req_id_ = -1;
   bool pre_main_called_ = false;
+  int fill_calls_ = 0;
+  std::vector<int64_t> fill_req_ids_;
+  Status fill_status_ = Status();
 };
 
 class CompositeSpeculativeDecoderTest : public testing::Test {
@@ -445,6 +466,70 @@ TEST_F(CompositeSpeculativeDecoderTest, SetGenerationController_DelegatesUpdateG
 
   ASSERT_EQ(req->generated_tokens.size(), 1u);
   EXPECT_EQ(req->generated_tokens[0], 5);
+}
+
+// FillMiddlePrefillCache fans the split-fuse middle chunk out to every registered draft decoder, but only with the
+// requests the scheduler marked as middle prefill chunks.
+TEST_F(CompositeSpeculativeDecoderTest, FillMiddlePrefillCacheSkipsWithoutMiddleIds) {
+  auto* mock = new MockSpeculativeDecoder("M");
+  composite_->Register(std::unique_ptr<MockSpeculativeDecoder>(mock));
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {std::make_shared<ExecutorInferRequest>()};
+  reqs[0]->req_id = 7;
+  composite_->FillMiddlePrefillCache(reqs, /*middle_req_ids=*/{}, /*hidden_unit=*/nullptr,
+                                     /*schedule_output=*/nullptr);
+  EXPECT_EQ(mock->fill_calls(), 0);
+}
+
+TEST_F(CompositeSpeculativeDecoderTest, FillMiddlePrefillCacheSkipsWithoutForwardResources) {
+  auto* mock = new MockSpeculativeDecoder("M");
+  composite_->Register(std::unique_ptr<MockSpeculativeDecoder>(mock));
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {std::make_shared<ExecutorInferRequest>()};
+  reqs[0]->req_id = 7;
+  composite_->FillMiddlePrefillCache(reqs, /*middle_req_ids=*/{7}, /*hidden_unit=*/nullptr,
+                                     /*schedule_output=*/nullptr);
+  EXPECT_EQ(mock->fill_calls(), 0);
+}
+
+TEST_F(CompositeSpeculativeDecoderTest, FillMiddlePrefillCacheSkipsWithoutDecoders) {
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {std::make_shared<ExecutorInferRequest>()};
+  reqs[0]->req_id = 7;
+  // No decoder registered: the call must be a no-op instead of touching the (null) forward resources.
+  composite_->FillMiddlePrefillCache(reqs, /*middle_req_ids=*/{7}, /*hidden_unit=*/nullptr,
+                                     /*schedule_output=*/nullptr);
+  EXPECT_EQ(composite_->GetDecoderCount(), 0u);
+}
+
+TEST_F(CompositeSpeculativeDecoderTest, FillMiddlePrefillCacheOnlyPassesMiddleRequests) {
+  auto* first = new MockSpeculativeDecoder("M1");
+  auto* second = new MockSpeculativeDecoder("M2");
+  composite_->Register(std::unique_ptr<MockSpeculativeDecoder>(first));
+  composite_->Register(std::unique_ptr<MockSpeculativeDecoder>(second));
+  auto schedule = std::make_shared<ScheduleOutput>();
+  auto hidden_unit = std::make_unique<HiddenUnitDeviceBuffer>();
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs;
+  for (int64_t id : {1, 2, 3}) {
+    reqs.push_back(std::make_shared<ExecutorInferRequest>());
+    reqs.back()->req_id = id;
+  }
+  // hidden_unit is a stack object here: the filter must not require a real device buffer to pick the requests.
+  composite_->FillMiddlePrefillCache(reqs, /*middle_req_ids=*/{2}, hidden_unit.get(), schedule);
+  for (auto* mock : {first, second}) {
+    EXPECT_EQ(mock->fill_calls(), 1);
+    EXPECT_EQ(mock->fill_req_ids(), (std::vector<int64_t>{2}));
+  }
+}
+
+TEST_F(CompositeSpeculativeDecoderTest, FillMiddlePrefillCachePropagatesADecoderFailure) {
+  auto* mock = new MockSpeculativeDecoder("M");
+  composite_->Register(std::unique_ptr<MockSpeculativeDecoder>(mock));
+  mock->FailFills();
+  auto schedule = std::make_shared<ScheduleOutput>();
+  auto hidden_unit = std::make_unique<HiddenUnitDeviceBuffer>();
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {std::make_shared<ExecutorInferRequest>()};
+  reqs[0]->req_id = 5;
+  // A failed draft-cache store would silently drop tokens from the next chunk, so it must abort the step.
+  EXPECT_THROW(composite_->FillMiddlePrefillCache(reqs, /*middle_req_ids=*/{5}, hidden_unit.get(), schedule),
+               std::runtime_error);
 }
 
 }  // namespace ksana_llm

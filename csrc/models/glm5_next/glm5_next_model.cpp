@@ -11,6 +11,9 @@
 #include "models/kimi_k3/attention_meta/kimi_k3_compressor_slot_resource.h"
 #include "profiler/profile_event.h"
 #include "runtime/profile_metrics.h"
+#ifdef ENABLE_KUNLUN
+#  include "runtime/speculative/mtp/mtp_gather_index_builder.h"
+#endif
 
 namespace ksana_llm {
 
@@ -237,6 +240,16 @@ Glm5NextModel::Glm5NextModel(const RuntimeConfig& runtime_config, const int rank
 
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
 }
+
+#ifdef ENABLE_KUNLUN
+void Glm5NextModel::SetDraftRowOffset(size_t row_offset) {
+  auto& model_input = GetForwardingContext()->GetModelInput();
+  model_input->mtp_hidden_row_offset = row_offset;
+  if (auto* builder = dynamic_cast<MtpGatherIndexBuilder*>(model_input->GetExternalGatherIdxBuilder())) {
+    builder->SetMainRowOffset(row_offset);
+  }
+}
+#endif
 
 void Glm5NextModel::RegisterInflightResources(InflightResourceManager& mgr) {
   // Register mamba slot (for KDA layers).

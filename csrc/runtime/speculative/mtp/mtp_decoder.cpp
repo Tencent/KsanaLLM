@@ -3,6 +3,8 @@
 ==============================================================================*/
 #include "runtime/speculative/mtp/mtp_decoder.h"
 
+#include <fmt/format.h>
+
 #include "executor/model_builder.h"
 #include "executor/model_executor.h"
 #include "executor/model_sampler.h"
@@ -21,6 +23,31 @@
 
 namespace ksana_llm {
 
+namespace {
+
+// write_pos is the first new NextN token. A start past the ledger is a hole: the
+// target cache advanced through a chunk that never ran NextN.
+Status NoteNextnCacheWrite(ExecutorInferRequest& req, size_t write_pos, size_t count) {
+  if (count == 0) {
+    return Status();
+  }
+  size_t& cached = req.spec_state.nextn_cached_token_num;
+  // A hole is a per-request data condition, not an unrecoverable invariant: fail this step instead of aborting
+  // the whole serving process for every other request on the rank.
+  if (write_pos > cached) {
+    return Status(RET_INVALID_ARGUMENT, fmt::format("NextN cache hole: req {} writes at {} but only {} tokens have "
+                                                    "NextN state",
+                                                    req.req_id, write_pos, cached));
+  }
+  const size_t end = write_pos + count;
+  if (end > cached) {
+    cached = end;
+  }
+  return Status();
+}
+
+}  // namespace
+
 MtpDecoder::MtpDecoder(DraftModelInterface* draft_model, size_t mtp_step_num, bool serialize_main_mtp,
                        ModelDelegate* model_delegate, std::mutex* infer_req_mutex)
     : draft_model_(draft_model),
@@ -29,11 +56,34 @@ MtpDecoder::MtpDecoder(DraftModelInterface* draft_model, size_t mtp_step_num, bo
       serialize_main_mtp_(serialize_main_mtp),
       prev_mtp_done_(std::make_shared<Waiter>(0)),
       infer_req_mutex_(infer_req_mutex) {
+  // No device call here: the decoder is also constructed on hosts without a device (the CPU-only unit test group),
+  // where cudaEventCreateWithFlags aborts with "no CUDA-capable device is detected". The fence is created on first
+  // use instead, in FenceH2DUploads, which only runs with a forward context and therefore a device.
   KLLM_LOG_INFO << "MtpDecoder created: mtp_step_num=" << mtp_step_num_
                 << ", serialize_main_mtp=" << serialize_main_mtp_;
 }
 
-MtpDecoder::~MtpDecoder() { Shutdown(); }
+MtpDecoder::~MtpDecoder() {
+  Shutdown();
+  if (h2d_fence_created_) {
+    EventDestroy(h2d_fence_);
+    h2d_fence_created_ = false;
+  }
+}
+
+void MtpDecoder::FenceH2DUploads() {
+  auto* fwd_ctx = model_delegate_->GetForwardingContext();
+  if (!h2d_fence_created_) {
+    EventCreateWithFlags(&h2d_fence_, EVENT_DISABLE_TIMING);
+    h2d_fence_created_ = true;
+  }
+  // The event completes once every kernel enqueued so far has finished, so waiting on it from the
+  // H2D stream keeps this step's gather tensor and metadata uploads from landing while the previous
+  // step's kernels still read the buffers they overwrite. Device-side only: the host never blocks
+  // and the device is never drained.
+  EventRecord(h2d_fence_, fwd_ctx->GetContext()->device->GetPrimaryComputeStream());
+  StreamWaitEvent(fwd_ctx->GetContext()->device->GetH2DStream(), h2d_fence_);
+}
 
 SpecSchedulingInfo MtpDecoder::ComputeSchedulingInfo(size_t step_num) {
   SpecSchedulingInfo info;
@@ -95,6 +145,7 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
 
     for (size_t mtp_step = 0; mtp_step < mtp_step_num_; ++mtp_step) {
       KLLM_LOG_DEBUG << "MTP forward step: " << mtp_step;
+      FenceH2DUploads();
 
       // Build model input for this MTP step. run_mode is set to kNextN so that
       // ModelSampler::Sampling (via model_output->run_mode) applies MTP-specific sampling
@@ -125,6 +176,23 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
       draft_input->SetExternalGatherIdxBuilder(gather_idx_builder);
       // Build draft gather indices (replaces the removed is_mtp_step=true path).
       draft_input->PrepareDraftGatherIndices(model_input->reqs);
+      // Step 0 computes the indexer seed. Later steps of this same draft loop reuse it.
+      // Set after ParseFromRequests, which clears the field.
+      draft_input->nextn_index_share_step = static_cast<int>(mtp_step);
+      draft_input->nextn_index_share_req_ids.clear();
+      draft_input->nextn_index_share_req_ids.reserve(model_input->reqs.size());
+      for (const auto& fr : model_input->reqs) {
+        draft_input->nextn_index_share_req_ids.push_back(fr.req_id);
+      }
+
+      std::vector<std::pair<size_t, size_t>> nextn_writes;
+      nextn_writes.reserve(reqs.size());
+      for (const auto& infer_req : reqs) {
+        const size_t write_pos = infer_req->kv_cached_token_num;
+        KLLM_CHECK_WITH_INFO(infer_req->forwarding_tokens.size() >= write_pos,
+                             "NextN write position is past forwarding_tokens");
+        nextn_writes.emplace_back(write_pos, infer_req->forwarding_tokens.size() - write_pos);
+      }
 
       // Run forward pipeline: Embed → MTP Layer → SaveNextStepHidden → MHC/Norm →
       // SaveNextStepNormedHidden → LmHeadPost.
@@ -139,6 +207,9 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
       fwd_ctx->SetIsForwardingLayers(true);
       draft_model_->ForwardLayer(residual_buffer, *fwd_ctx);
       fwd_ctx->SetIsForwardingLayers(false);
+      for (size_t i = 0; i < reqs.size(); ++i) {
+        STATUS_CHECK_RETURN(NoteNextnCacheWrite(*reqs[i], nextn_writes[i].first, nextn_writes[i].second));
+      }
 
       // Step 3: Save hidden states for speculative decoding (next MTP step input).
       // Must be called AFTER ForwardLayer (which produces the hidden state) and
@@ -204,6 +275,78 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
   // Cleanup external buffer override.
   CleanupAfterMtpForward(*model_delegate_->GetForwardingContext());
 
+  return Status();
+}
+
+Status MtpDecoder::FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+                                    HiddenUnitDeviceBuffer* hidden_unit,
+                                    std::shared_ptr<ScheduleOutput> schedule_output, ModelExecutor* model_executor,
+                                    ModelBuilder* model_builder) {
+  if (reqs.empty()) {
+    return Status();
+  }
+  KLLM_CHECK_WITH_INFO(hidden_unit != nullptr && schedule_output != nullptr && model_executor != nullptr &&
+                           model_builder != nullptr && model_delegate_ != nullptr,
+                       "NextN prefill cache fill is missing its forward resources");
+
+  std::lock_guard<std::mutex> lock(*infer_req_mutex_);
+  MtpStateGuard state_guard(reqs);
+
+  std::vector<std::pair<size_t, size_t>> nextn_writes;
+  nextn_writes.reserve(reqs.size());
+  for (auto& infer_req : reqs) {
+    KLLM_CHECK_WITH_INFO(infer_req->infer_stage == InferStage::kContext && !infer_req->is_last_prefill_step,
+                         "NextN prefill cache fill only accepts a split-fuse middle chunk");
+    const size_t write_pos = infer_req->kv_cached_token_num;
+    const size_t chunk_end = infer_req->forwarding_tokens.size();
+    KLLM_CHECK_WITH_INFO(chunk_end > write_pos, "NextN prefill cache fill has an empty chunk");
+    KLLM_CHECK_WITH_INFO(infer_req->input_tokens.size() > chunk_end,
+                         "NextN prefill cache fill has no next prompt token");
+    // Same rotation as the last-chunk draft: hidden[i] pairs with token[i + 1], and the
+    // chunk's tail is the first token of the following chunk.
+    infer_req->forwarding_tokens.push_back(infer_req->input_tokens[chunk_end]);
+    infer_req->forwarding_tokens.erase(infer_req->forwarding_tokens.begin());
+    KLLM_CHECK_WITH_INFO(infer_req->forwarding_tokens.size() >= write_pos, "NextN rotation dropped the chunk");
+    nextn_writes.emplace_back(write_pos, infer_req->forwarding_tokens.size() - write_pos);
+  }
+
+  auto cache_schedule = std::make_shared<ScheduleOutput>(*schedule_output);
+  cache_schedule->executor_running_reqs = reqs;
+  FenceH2DUploads();
+  std::shared_ptr<NewModelInput> model_input = std::make_shared<NewModelInput>();
+  STATUS_CHECK_RETURN(model_builder->BuildModelInput(cache_schedule, model_input, RunMode::kNextN));
+
+  auto* fwd_ctx = model_delegate_->GetForwardingContext();
+  model_delegate_->SetHiddenUnitBufferTensors(hidden_unit);
+  auto* gather_idx_builder =
+      fwd_ctx->GetModelInput(ForwardingContext::kMainModelInputSlot)->GetExternalGatherIdxBuilder();
+  KLLM_CHECK_WITH_INFO(gather_idx_builder != nullptr, "NextN prefill cache fill has no hidden-row builder");
+  fwd_ctx->GetModelInput(ForwardingContext::kDraftModelInputSlot)->SetExternalGatherIdxBuilder(nullptr);
+  fwd_ctx->UpdateBeforeForward(model_input->reqs, model_input->run_mode,
+                               /*model_input_slot=*/ForwardingContext::kDraftModelInputSlot,
+                               /*gpu_input_already_prepared=*/false);
+  auto& draft_input = fwd_ctx->GetModelInput(ForwardingContext::kDraftModelInputSlot);
+  draft_input->SetExternalGatherIdxBuilder(gather_idx_builder);
+  draft_input->PrepareDraftGatherIndices(model_input->reqs);
+
+  auto base_weight = model_executor->GetModelWeight();
+  auto& residual_buffer = model_delegate_->GetHiddenUnitBufferTensors(*fwd_ctx);
+  Tensor embedding_weight = base_weight->GetModelWeights("model.embed_tokens.weight");
+  if (embedding_weight.location == MemoryLocation::LOCATION_DEVICE) {
+    model_delegate_->EmbedTokensUseGpu(embedding_weight, *fwd_ctx, residual_buffer[0]);
+  }
+  fwd_ctx->SetIsForwardingLayers(true);
+  const Status layer_status = draft_model_->ForwardLayer(residual_buffer, *fwd_ctx);
+  fwd_ctx->SetIsForwardingLayers(false);
+  draft_input->SetExternalGatherIdxBuilder(nullptr);
+  STATUS_CHECK_RETURN(layer_status);
+
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    STATUS_CHECK_RETURN(NoteNextnCacheWrite(*reqs[i], nextn_writes[i].first, nextn_writes[i].second));
+    KLLM_LOG_INFO << "NextN prefill cache filled: req_id=" << reqs[i]->req_id << ", write_pos=" << nextn_writes[i].first
+                  << ", count=" << nextn_writes[i].second
+                  << ", nextn_cached=" << reqs[i]->spec_state.nextn_cached_token_num;
+  }
   return Status();
 }
 

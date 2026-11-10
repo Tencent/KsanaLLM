@@ -1012,6 +1012,7 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, KpoolDecodeMetadataAdaptsSlotsPagesAndR
   TestGlm5NextPagedBuilder builder(config);
   reqs_ = {MakeReq(1, 2050, 11), MakeReq(1, 2051, 12)};
   Glm5NextPagedAttentionMeta first;
+  first.q_seq_len = 1;
   for (auto& req : reqs_) first.dp_reqs.push_back(&req);
   first.kpool.kpool_state_indices_host = {3, 0};
   builder.PrepareSparseMlaDecode(first, shared);
@@ -1042,6 +1043,7 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, KpoolDecodeMetadataAdaptsSlotsPagesAndR
   auto* table_address = m.table.GetPtr<void>();
   auto* logits_address = m.logits.GetPtr<void>();
   Glm5NextPagedAttentionMeta second;
+  second.q_seq_len = 1;
   for (auto& req : reqs_) second.dp_reqs.push_back(&req);
   second.kpool.kpool_state_indices_host = {0, 3};
   builder.PrepareSparseMlaDecode(second, shared);
@@ -1054,6 +1056,62 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, KpoolDecodeMetadataAdaptsSlotsPagesAndR
          MEMCPY_DEVICE_TO_HOST);
   EXPECT_EQ(params[0], 0);
   EXPECT_EQ(params[1], 3);
+}
+
+TEST_F(Glm5NextAttentionMetaBuilderTest, RankedVerifyKeepsCausalInputsIndependentAndAddressStable) {
+  runtime_config_.max_seq_len = 8448;
+  model_config_->dsa_config.index_n_heads = 16;
+  auto shared = MakeGlm5NextSharedMeta(runtime_config_);
+  auto config = MakeConfig();
+  TestGlm5NextPagedBuilder builder(config);
+  constexpr size_t q_len = 2;
+  constexpr size_t batch = 4;
+  // 2562 crosses 640 -> 641 pools at the second query, the capacity step that moved the
+  // fallback scratch's logits region under a still-queued gather.
+  const std::vector<int> prefixes{2562, 2050, 8192, 64};
+  const std::vector<int32_t> slots{3, 0, 5, 1};
+  reqs_.reserve(batch);
+  for (size_t row = 0; row < batch; ++row) reqs_.push_back(MakeReq(q_len, prefixes[row], row));
+  Glm5NextPagedAttentionMeta meta;
+  meta.q_seq_len = q_len;
+  for (size_t row = 0; row < batch; ++row) {
+    meta.dp_reqs.push_back(&reqs_[row]);
+    meta.kpool.kpool_write_req_host.push_back(slots[row]);
+  }
+  builder.PrepareKpoolDecode(meta, shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+  ASSERT_EQ(meta.kpool.kunlun_kpool_verify.size(), q_len);
+  std::vector<void*> addresses;
+  for (size_t t = 0; t < q_len; ++t) {
+    const auto& step = meta.kpool.kunlun_kpool_verify[t];
+    addresses.push_back(step.score_loc.GetPtr<void>());
+    const auto* params = step.params_host.GetPtr<int64_t>();
+    const auto* lengths = step.seq_lens_host.GetPtr<int32_t>();
+    const auto* info = step.meta_host.GetPtr<int32_t>();
+    for (size_t row = 0; row < batch; ++row) {
+      const int len = prefixes[row] + t + 1;
+      EXPECT_EQ(params[row], slots[row]);
+      EXPECT_EQ(params[batch + row], len - 1);
+      EXPECT_EQ(lengths[row], len);
+      // kKpoolRatio is the pool compression the kpool writer uses (4 keys per pool row); keep it named here so a
+      // change on the production side shows up as a diff instead of silently passing.
+      constexpr int kKpoolRatio = 4;
+      EXPECT_EQ(info[row], len / kKpoolRatio);
+      EXPECT_EQ(info[batch + row], len % 4);
+    }
+    // Each query must own its plan: a shared or reused plan would alias the queued index buffer.
+    if (t > 0) {
+      EXPECT_NE(step.params.GetPtr<void>(), meta.kpool.kunlun_kpool_verify[t - 1].params.GetPtr<void>());
+      EXPECT_NE(step.score_loc.GetPtr<void>(), addresses[t - 1]);
+    }
+  }
+  // A later length update may change LoD and pool count, but never these addresses.
+  for (auto& req : reqs_) req.forwarding_tokens->resize(req.forwarding_tokens->size() + 4);
+  builder.PrepareKpoolDecode(meta, shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+  for (size_t t = 0; t < q_len; ++t) {
+    EXPECT_EQ(meta.kpool.kunlun_kpool_verify[t].score_loc.GetPtr<void>(), addresses[t]);
+  }
 }
 
 // Every batch-size bucket gathers into one max-batch backing. Per-bucket
@@ -1081,6 +1139,7 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, KpoolDecodeBucketsShareOneGatherBacking
       reqs.push_back(MakeReq(1, 68 + 4 * row, 20 + row));
     }
     Glm5NextPagedAttentionMeta meta;
+    meta.q_seq_len = 1;
     for (int row = 0; row < bucket; ++row) {
       meta.dp_reqs.push_back(&reqs[static_cast<size_t>(row)]);
       meta.kpool.kpool_state_indices_host.push_back(row);

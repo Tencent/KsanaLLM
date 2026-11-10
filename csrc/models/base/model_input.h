@@ -171,6 +171,12 @@ class ModelInput {
   // so this is the only place left to recover it.
   RunMode run_mode = RunMode::kMain;
 
+  // Draft-loop IndexShare. ParseFromRequests resets this to -1. The MTP loop then sets the
+  // step: 0 computes indexer top-k and keeps each request's last query row; later steps reuse
+  // that row and skip the indexer. Request ids are in the same order as input_offset_list.
+  int nextn_index_share_step = -1;
+  std::vector<int64_t> nextn_index_share_req_ids;
+
   // The input batch size.
   size_t batch_size = 0;
   size_t dp_batch_size = 0;
@@ -275,6 +281,8 @@ class ModelInput {
   Tensor dcp_prefill_prefix_offsets_;
 
 #ifdef ENABLE_KUNLUN
+  size_t mtp_hidden_row_offset = 0;  // GLM main stage spans; the independent draft slot stays packed from row 0.
+
   // Kunlun-specific int32 tensors for xfa VectorParam (qlod/kvlod/prefix_kvlod).
   // device tensors are packed into input_pack_device_ (see BindInputPackDeviceViews).
   // host tensors are standalone LOCATION_HOST (directly consumed by layer ForwardT).

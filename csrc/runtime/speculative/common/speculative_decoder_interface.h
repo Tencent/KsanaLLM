@@ -130,6 +130,13 @@ class SpeculativeDecoderInterface {
   // - All other adapters: no-op.
   virtual void PreMainForward(SpecContext& ctx) {}
 
+  // Write NextN cache for split-fuse middle chunks. Does not sample or publish drafts.
+  virtual Status FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferRequest>>& /*reqs*/,
+                                  HiddenUnitDeviceBuffer* /*hidden_unit*/,
+                                  std::shared_ptr<ScheduleOutput> /*schedule_output*/) {
+    return Status();
+  }
+
   // --- Shutdown hooks (default empty bodies for backward compatibility) ---
 
   // Called during ExecutorRuntime::Shutdown() to wake blocked threads.

@@ -5,6 +5,7 @@
 
 #include <vector>
 #ifdef ENABLE_KUNLUN
+#  include <map>
 #  include <unordered_map>
 #endif
 
@@ -23,6 +24,8 @@ struct KpoolSharedAttentionMeta {
   Tensor kunlun_sparse_decode_workspace;
   std::unordered_map<size_t, KunlunSparseMlaDecodeMeta> kunlun_sparse_decode;
   std::unordered_map<size_t, KunlunKpoolDecodeMeta> kunlun_kpool_decode;
+  // One stable input plan per causal query, keyed by (batch, q_seq_len).
+  std::map<std::pair<size_t, size_t>, std::vector<KunlunKpoolDecodeMeta>> kunlun_kpool_verify;
 #endif
   size_t max_assemble_plan_rows = 0;
   size_t max_tail_plan_rows = 0;
@@ -74,6 +77,7 @@ struct KpoolAttentionMeta {
   // Shallow tensor views retain their shared owner across request-meta rebuilds.
   KunlunSparseMlaDecodeMeta kunlun_sparse_decode;
   KunlunKpoolDecodeMeta kunlun_kpool_decode;
+  std::vector<KunlunKpoolDecodeMeta> kunlun_kpool_verify;
 #endif
   // Kpool state indices: per-request kpool state slot offset.
   Tensor kpool_state_indices_tensor;  // [batch], int32, device

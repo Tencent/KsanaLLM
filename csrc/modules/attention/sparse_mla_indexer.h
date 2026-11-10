@@ -44,6 +44,12 @@ class SparseMlaIndexer {
   //   - global_topk_positions: output of the merge, GLOBAL LOGICAL positions, identical on every
   //     rank; shaped like topk_indices.
   //   - dcp_communicator: must be non-null when dcp_size_ > 1.
+  // Test hook: how many gate rows the last forward handed to the k-pool compress gate. In a mixed batch only the
+  // context rows may be scored, so a case can assert this is dp_context_tokens and not the whole batch. Zero when
+  // the forward did not take the k-pool branch.
+  int64_t LastGateRows() const { return last_gate_rows_; }
+
+
   // PCP-only param:
   //   - cp_full_rotary_pos: full-sequence, per-request-relative rotary positions covering exactly
   //     the flash (prefill) rows of `x`. Must be passed whenever the caller hands this module the CP
@@ -70,12 +76,16 @@ class SparseMlaIndexer {
  private:
   const int layer_idx_;
   bool is_kv_source_ = true;
+  // Kunlun passes its routed indexer views through indexer_meta only for V4.1 models; the
+  // kpool path (GLM5) still reads the per-field views.
+  bool is_v41_model_ = false;
 
   // Model parameters (actively used)
   size_t n_heads_;            // number of index heads
   size_t head_dim_;           // index head dimension
   size_t index_topk_ = 0;     // top-k value (0 when DSA indexer disabled at construction, never used then)
   uint32_t index_kpool_ = 1;  // k-pool compression
+  int64_t last_gate_rows_ = 0;  // rows handed to the k-pool gate by the last forward (see LastGateRows)
   size_t block_size_;         // block size for quantization
   // Decode context parallelism: mirrors MultiHeadLatentAttention::dcp_size_. 1 when disabled.
   int dcp_size_ = 1;

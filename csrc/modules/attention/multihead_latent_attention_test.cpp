@@ -9,7 +9,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <memory>
 #include <sstream>
+#include <string>
+#include <vector>
 
 #include "cache_manager/default_cache_manager.h"
 #include "cache_manager/prefix_cache_manager.h"
@@ -154,6 +158,16 @@ void AssignFromVector(Tensor& tensor, const std::vector<float>& f_vector, std::s
   DeviceSynchronize();
 }
 
+// Test-only probe: the NextN index-share helpers are protected and are compiled on every backend (they are not
+// Kunlun-gated), so the capture/reuse contract and each rejection path are driven directly from the unit test.
+class MlaIndexShareProbe : public MultiHeadLatentAttention {
+ public:
+  using MultiHeadLatentAttention::MultiHeadLatentAttention;
+  using MultiHeadLatentAttention::CaptureNextnIndexShare;
+  using MultiHeadLatentAttention::ReuseNextnIndexShare;
+  using MultiHeadLatentAttention::nextn_saved_topk_;
+};
+
 template <typename T>
 class MultiHeadLatentAttentionTestModel : public CommonModel {
  public:
@@ -164,6 +178,7 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
   using CommonModel::cast_layer_;
 
   std::shared_ptr<MultiHeadLatentAttention> mla_;
+  std::shared_ptr<MlaIndexShareProbe> mla_probe_;
   MlaBuffers mla_buffers_;
 
   MultiHeadLatentAttentionTestModel(const RuntimeConfig& runtime_config, const int rank,
@@ -190,8 +205,9 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
                                             creation_context.runtime_config, mla_buffers_);
     bool is_neox = true;
     int layer_idx = 0;
-    mla_ = std::make_shared<MultiHeadLatentAttention>(layer_idx, is_neox, creation_context, model_creation_config,
+    mla_probe_ = std::make_shared<MlaIndexShareProbe>(layer_idx, is_neox, creation_context, model_creation_config,
                                                       mla_buffers_);
+    mla_ = mla_probe_;
     return Status();
   }
 
@@ -911,3 +927,159 @@ TEST_F(MlaTest, ForwardWithKunlunMlaTest) {
   return;
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// NextN index share (index_share_for_mtp_iteration): draft step 0 captures each request's indexer top-k row and
+// later draft steps replay it instead of re-running the indexer. The helpers are protected and backend-neutral, so
+// they are exercised with a plain int32 device tensor: no weights and no forward are involved.
+// ---------------------------------------------------------------------------
+template <typename weight_data_type>
+void RunNextnIndexShareChecks(DeepSeekV3Config& model_config, RuntimeConfig& runtime_config,
+                              std::shared_ptr<Context> context,
+                              std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
+  SetDevice(0);
+  std::shared_ptr<TestWeight<weight_data_type>> base_weight =
+      std::make_shared<TestWeight<weight_data_type>>(model_config, runtime_config, 0, context);
+  base_weight->AddMlaWeight(0);
+  std::shared_ptr<ksana_llm::BaseWeight> bs = base_weight;
+  std::shared_ptr<MultiHeadLatentAttentionTestModel<weight_data_type>> test_mla_model =
+      std::make_shared<MultiHeadLatentAttentionTestModel<weight_data_type>>(runtime_config, 0, context, bs,
+                                                                           block_cache_layout);
+  ASSERT_NE(test_mla_model->mla_probe_, nullptr);
+  auto& probe = *test_mla_model->mla_probe_;
+  auto& forwarding_context = *test_mla_model->forwarding_context_;
+  auto& model_input = *forwarding_context.GetModelInput();
+
+  // Host values must cover exactly shape[0] * shape[1] elements: Memcpy copies host.size() int32s into the tensor.
+  auto make_indices = [&context](std::vector<size_t> shape, DataType dtype, size_t host_elems) {
+    Tensor tensor(MemoryLocation::LOCATION_DEVICE, dtype, shape, nullptr,
+                  &context->device->GetMemoryManageStream());
+    if (host_elems > 0) {
+      std::vector<int32_t> host(host_elems);
+      for (size_t i = 0; i < host_elems; ++i) {
+        host[i] = static_cast<int32_t>(i);
+      }
+      Memcpy(tensor.GetPtr<void>(), host.data(), host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE);
+      DeviceSynchronize();
+    }
+    return tensor;
+  };
+
+  // Two requests over 3 packed rows (cols = 4):
+  //   req 11: spans rows [0, 3) with a one-token prefix -> 2 query rows, last_row = 1
+  //   req 22: spans rows [3, 4) with no prefix      -> 1 query row,  last_row = 2
+  const size_t kCols = 4;
+  const size_t kPackedRows = 3;
+  auto prime_two_requests = [&]() {
+    model_input.nextn_index_share_req_ids = {11, 22};
+    model_input.input_offset_list_uint64 = {0, 3, 4};
+    model_input.input_prefix_list_uint64 = {0, 1, 1};
+    model_input.nextn_index_share_step = 0;
+  };
+
+  // --- capture: the last row of every request is stored under its request id ---
+  prime_two_requests();
+  {
+    Tensor indices = make_indices({kPackedRows, kCols}, DataType::TYPE_INT32, kPackedRows * kCols);
+    ASSERT_TRUE(probe.CaptureNextnIndexShare(indices, forwarding_context).OK());
+  }
+  ASSERT_EQ(probe.nextn_saved_topk_.size(), 2u);
+  EXPECT_EQ(probe.nextn_saved_topk_.at(11), (std::vector<int32_t>{4, 5, 6, 7}));    // row 1
+  EXPECT_EQ(probe.nextn_saved_topk_.at(22), (std::vector<int32_t>{8, 9, 10, 11}));  // row 2
+
+  // A second capture replaces the previous chain instead of growing with the number of requests served.
+  {
+    Tensor indices = make_indices({kPackedRows, kCols}, DataType::TYPE_INT32, kPackedRows * kCols);
+    ASSERT_TRUE(probe.CaptureNextnIndexShare(indices, forwarding_context).OK());
+    EXPECT_EQ(probe.nextn_saved_topk_.size(), 2u);
+  }
+
+  // --- capture rejections ---
+  prime_two_requests();
+  model_input.input_prefix_list_uint64 = {0, 1};  // one boundary short
+  {
+    Tensor indices = make_indices({kPackedRows, kCols}, DataType::TYPE_INT32, 0);
+    EXPECT_THROW(probe.CaptureNextnIndexShare(indices, forwarding_context), std::runtime_error);
+  }
+  // a prefix longer than its own request
+  model_input.nextn_index_share_req_ids = {11, 22};
+  model_input.input_offset_list_uint64 = {0, 1, 2};
+  model_input.input_prefix_list_uint64 = {0, 2, 2};
+  {
+    Tensor indices = make_indices({2, kCols}, DataType::TYPE_INT32, 0);
+    EXPECT_THROW(probe.CaptureNextnIndexShare(indices, forwarding_context), std::runtime_error);
+  }
+  // a request with no query token at all
+  model_input.input_offset_list_uint64 = {0, 1, 1};
+  model_input.input_prefix_list_uint64 = {0, 0, 0};
+  {
+    Tensor indices = make_indices({1, kCols}, DataType::TYPE_INT32, 0);
+    EXPECT_THROW(probe.CaptureNextnIndexShare(indices, forwarding_context), std::runtime_error);
+  }
+  // only an int32 [tokens, topk] tensor is accepted
+  prime_two_requests();
+  {
+    Tensor indices = make_indices({kPackedRows, kCols}, DataType::TYPE_INT8, 0);
+    EXPECT_THROW(probe.CaptureNextnIndexShare(indices, forwarding_context), std::runtime_error);
+  }
+  {
+    Tensor indices = make_indices({kPackedRows}, DataType::TYPE_INT32, kPackedRows);
+    EXPECT_THROW(probe.CaptureNextnIndexShare(indices, forwarding_context), std::runtime_error);
+  }
+  // the packed row count must match the request list
+  {
+    Tensor indices = make_indices({kPackedRows + 1, kCols}, DataType::TYPE_INT32, 0);
+    EXPECT_THROW(probe.CaptureNextnIndexShare(indices, forwarding_context), std::runtime_error);
+  }
+
+  // --- reuse: exactly one query row per request, written back from the saved rows ---
+  {
+    Tensor indices = make_indices({2, kCols}, DataType::TYPE_INT32, 0);
+    model_input.input_offset_list_uint64 = {0, 1, 2};
+    model_input.input_prefix_list_uint64 = {0, 0, 0};
+    model_input.nextn_index_share_step = 1;
+    ASSERT_TRUE(probe.ReuseNextnIndexShare(indices, forwarding_context).OK());
+    EXPECT_EQ(indices.shape, (std::vector<size_t>{2, kCols}));
+    std::vector<int32_t> actual(2 * kCols, -1);
+    Memcpy(actual.data(), indices.GetPtr<void>(), actual.size() * sizeof(int32_t), MEMCPY_DEVICE_TO_HOST);
+    DeviceSynchronize();
+    EXPECT_EQ(actual, (std::vector<int32_t>{4, 5, 6, 7, 8, 9, 10, 11}));
+  }
+  // reuse expects one query token per request
+  model_input.input_offset_list_uint64 = {0, 3, 4};
+  model_input.input_prefix_list_uint64 = {0, 1, 1};
+  {
+    Tensor indices = make_indices({kPackedRows, kCols}, DataType::TYPE_INT32, 0);
+    EXPECT_THROW(probe.ReuseNextnIndexShare(indices, forwarding_context), std::runtime_error);
+  }
+  // a request whose rows were never captured cannot be replayed
+  model_input.input_offset_list_uint64 = {0, 1, 2};
+  model_input.input_prefix_list_uint64 = {0, 0, 0};
+  model_input.nextn_index_share_req_ids = {11, 33};
+  {
+    Tensor indices = make_indices({2, kCols}, DataType::TYPE_INT32, 0);
+    EXPECT_THROW(probe.ReuseNextnIndexShare(indices, forwarding_context), std::runtime_error);
+  }
+  // a captured row of a different width cannot be replayed into this buffer
+  model_input.nextn_index_share_req_ids = {11, 22};
+  {
+    Tensor indices = make_indices({2, kCols + 1}, DataType::TYPE_INT32, 0);
+    EXPECT_THROW(probe.ReuseNextnIndexShare(indices, forwarding_context), std::runtime_error);
+  }
+}
+
+// The helpers are backend-neutral, but their inputs are real device tensors: run the checks on the backend of the
+// build so the same test covers the CUDA pipeline as well as Kunlun.
+TEST_F(MlaTest, NextnIndexShareTest) {
+#if defined(ENABLE_CUDA)
+  // The checks themselves only move int32 rows, but building the layer allocates the MLA weights through the same
+  // flash-MLA path as the forward cases below, which exists only on Hopper (SM >= 9.0). Same guard as those cases,
+  // so pre-Hopper cards skip instead of failing the whole binary.
+  if (!IsHopperSupported()) {
+    GTEST_SKIP_("Test requires the Hopper MLA weight path (SM >= 9.0)");
+  }
+  RunNextnIndexShareChecks<float16>(*model_config, runtime_config, context, block_cache_layout_);
+#else
+  GTEST_SKIP_("NextN index share checks run on the CUDA build; the Kunlun module test needs its own model directory.");
+#endif
+}

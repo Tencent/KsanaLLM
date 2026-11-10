@@ -61,6 +61,15 @@ void MtpDecoderAdapter::ExecuteForward(SpecContext& ctx) {
                                model_builder_);
 }
 
+Status MtpDecoderAdapter::FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+                                           HiddenUnitDeviceBuffer* hidden_unit,
+                                           std::shared_ptr<ScheduleOutput> schedule_output) {
+  if (!mtp_decoder_ || reqs.empty()) {
+    return Status();
+  }
+  return mtp_decoder_->FillPrefillCache(reqs, hidden_unit, schedule_output, model_executor_, model_builder_);
+}
+
 void MtpDecoderAdapter::AfterForward(SpecContext& ctx) {
   // Notify handled internally by MtpDecoder::ExecuteForward.
 }

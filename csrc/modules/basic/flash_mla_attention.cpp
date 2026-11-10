@@ -131,8 +131,11 @@ Status FlashMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
     sparse_inputs.prefix_offsets = &model_input->dp_input_prefix_uint64_tensor;
     sparse_inputs.seqlens_without_prefix = &model_input->dp_prefill_q_offset_uint64_tensor;
 #ifdef ENABLE_KUNLUN
-    sparse_inputs.qlod_host = &model_input->dp_prefill_q_offset_int32_host_tensor;
-    sparse_inputs.qlod_device = &model_input->dp_prefill_q_offset_int32_tensor;
+    const std::vector<size_t> qlod_shape{model_input->flash_meta->dp_reqs.size() + 1};
+    Tensor qlod_host = model_input->dp_prefill_q_offset_int32_host_tensor.GetView(qlod_shape);
+    Tensor qlod_device = model_input->dp_prefill_q_offset_int32_tensor.GetView(qlod_shape);
+    sparse_inputs.qlod_host = &qlod_host;
+    sparse_inputs.qlod_device = &qlod_device;
     sparse_inputs.prefix_host = &model_input->dp_input_prefix_int32_host_tensor;
     sparse_inputs.block_table_host =
         model_input->flash_meta->block_table_host.empty() ? nullptr : model_input->flash_meta->block_table_host.data();

@@ -27,6 +27,8 @@
 #include "configure/global_context.h"
 #include "configure/model_structures.h"
 #include "device/device_context.h"
+#include "device/kunlun/kunlun_device_context_impl.h"
+#include "kernels/kunlun/basic_kernel_wrapper.h"
 #include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
 #include "layers/paged_sparse_mla_indexer_layer.h"
 #include "layers/position_encoding.h"
@@ -543,6 +545,148 @@ TEST_F(PagedSparseMlaIndexerLayerTest, GraphCaptureKeepsFullGatherCapacity) {
 
 // The replay cases run on a wider envelope than the tiny base fixture: one needs
 // the pool boundary, the other the visible-to-ranked token boundary.
+class PagedSparseMlaIndexerRankedChainTest : public PagedSparseMlaIndexerLayerTest {
+ protected:
+  int MaxSeq() const override { return 4096; }
+  int CacheBlocks() const override { return 66; }
+
+  KunlunKpoolDecodeMeta MakeQueryMeta(int len) {
+    auto step = decode_meta_;
+    const int count = len / kKpool;
+    const std::vector<int64_t> params{0, len - 1, 1};
+    const std::vector<int32_t> info{count, len % kKpool, 0, 1, 0, count};
+    std::vector<int64_t> locs(max_pools_, 0);
+    for (int pool = 0; pool < count; ++pool) locs[pool] = (1 + pool / 16) * kRowsPerBlock + pool % 16;
+    step.params_host = HostTensor(TYPE_INT64, params, {3});
+    step.params = Upload(TYPE_INT64, params, {3});
+    step.meta_host = HostTensor(TYPE_INT32, info, {6});
+    step.meta = Upload(TYPE_INT32, info, {6});
+    step.score_loc_host = HostTensor(TYPE_INT64, locs, {1, static_cast<size_t>(max_pools_)});
+    step.score_loc = Upload(TYPE_INT64, locs, {1, static_cast<size_t>(max_pools_)});
+    step.seq_lens_host = HostTensor(TYPE_INT32, std::vector<int32_t>{len}, {1});
+    step.seq_lens = Upload(TYPE_INT32, std::vector<int32_t>{len}, {1});
+    return step;
+  }
+
+  void RunChain(int q_len) {
+    constexpr int kRounds = 4;
+    constexpr int kPrefix = 2562;  // The first two queries cross score_loc's old 640 -> 641 row boundary.
+    // One block id per page group of kPageTableCols columns: the page table interleaves the block id with the
+    // other per-page fields, so a page's id lives at page * kPageTableCols.
+    constexpr int kPageTableCols = 4;
+    // table_cols_ is the row width, kPageTableCols the per-page group: page p's block id sits at p * kPageTableCols,
+    // followed by that page's other three fields. So the width is (pages - 1) full groups plus the last block id.
+    ASSERT_EQ((table_cols_ - 1) % kPageTableCols, 0) << "page group width changed; update the fill below";
+    std::vector<int32_t> table(kSlots * table_cols_, 0);
+    std::vector<int32_t> blocks(max_seq_ / kBlockTokens);
+    for (size_t page = 0; page < blocks.size(); ++page) {
+      blocks[page] = 1 + page;
+      table[kPageTableCols * page] = blocks[page];
+    }
+    table_host_ = HostTensor(TYPE_INT32, table, {kSlots, static_cast<size_t>(table_cols_)});
+    table_device_ = Upload(TYPE_INT32, table, {kSlots, static_cast<size_t>(table_cols_)});
+    decode_meta_.table_host = table_host_;
+    decode_meta_.table = table_device_;
+    block_table_ = Upload(TYPE_INT32, blocks, {1, blocks.size()});
+
+    auto prefix_cache = DownloadBf16(cache_);
+    for (int pool = 0; pool < kPrefix / kKpool; ++pool) {
+      const size_t loc = static_cast<size_t>(1 + pool / 16) * kRowsPerBlock + pool % 16;
+      for (int c = 0; c < kHeadDim; ++c) {
+        prefix_cache[loc * kHeadDim + c] = Fp32ToBf16Rounded(0.2f * std::sin(pool * 0.07f + c * 0.03f));
+      }
+    }
+    Memcpy(cache_.GetPtr<void>(), prefix_cache.data(), cache_.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    const auto prefix_tail_k = DownloadBf16(tail_k_);
+    const auto prefix_tail_score = DownloadBf16(tail_score_);
+    std::vector<std::vector<KunlunKpoolDecodeMeta>> plans(kRounds);
+    for (int round = 0; round < kRounds; ++round) {
+      for (int t = 0; t < q_len; ++t) plans[round].push_back(MakeQueryMeta(kPrefix + round * q_len + t + 1));
+    }
+    std::vector<uint16_t> q_bits(q_len * kHeads * kHeadDim), k_bits(q_len * kHeadDim), gate_bits(k_bits.size());
+    std::vector<float> weights(q_len * kHeads);
+    for (size_t i = 0; i < q_bits.size(); ++i) q_bits[i] = Fp32ToBf16Rounded(0.3f * std::sin(i * 0.013f));
+    for (size_t i = 0; i < k_bits.size(); ++i) {
+      k_bits[i] = Fp32ToBf16Rounded(0.1f * std::cos(i * 0.017f));
+      gate_bits[i] = Fp32ToBf16Rounded(0.1f * std::sin(i * 0.019f));
+    }
+    for (size_t i = 0; i < weights.size(); ++i) weights[i] = 0.5f + 0.001f * i;
+    Tensor full_q = Upload(TYPE_BF16, q_bits, {static_cast<size_t>(q_len), kHeads, kHeadDim});
+    Tensor full_k = Upload(TYPE_BF16, k_bits, {static_cast<size_t>(q_len), kHeadDim});
+    Tensor full_gate = Upload(TYPE_BF16, gate_bits, {static_cast<size_t>(q_len), kHeadDim});
+    Tensor full_weights = Upload(TYPE_FP32, weights, {static_cast<size_t>(q_len), kHeads});
+    Tensor query(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1, kHeads, kHeadDim});
+    Tensor key(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1, kHeadDim});
+    Tensor reference(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                     {static_cast<size_t>(kRounds * q_len), kAttentionStride});
+    Stream& compute = context_->device->GetPrimaryComputeStream();
+    auto* xctx = static_cast<xpytorch::xpu::api::Context*>(context_->device->ext->GetXpuKernelContext(compute.Get()));
+    for (int round = 0; round < kRounds; ++round) {
+      for (int t = 0; t < q_len; ++t) {
+        ASSERT_EQ(XpuCopy<bfloat16>(xctx, full_q.GetPtr<bfloat16>() + t * kHeads * kHeadDim,
+                                    query.GetPtr<bfloat16>(), query.GetElementNumber()), 0);
+        ASSERT_EQ(XpuCopy<bfloat16>(xctx, full_k.GetPtr<bfloat16>() + t * kHeadDim,
+                                    key.GetPtr<bfloat16>(), key.GetElementNumber()), 0);
+        Tensor gate = full_gate.GetView({1, kHeadDim}, t * kHeadDim);
+        Tensor weight = full_weights.GetView({1, kHeads}, t * kHeads);
+        auto input = params_;
+        input.q = &query;
+        input.k = &key;
+        input.gate_score = &gate;
+        input.weights = &weight;
+        input.kunlun_decode_meta = &plans[round][t];
+        input.kpool_seq_lens = &plans[round][t].seq_lens;
+        ASSERT_TRUE(layer_->Forward(input, &output_).OK());
+        ASSERT_EQ(XpuCopy<int32_t>(xctx, output_.GetPtr<int32_t>(),
+                                   reference.GetPtr<int32_t>() + (round * q_len + t) * kAttentionStride,
+                                   output_.GetElementNumber()), 0);
+      }
+    }
+    const auto expected = DownloadInt32(reference);
+    const auto expected_cache = DownloadBf16(cache_);
+    const auto expected_tail_k = DownloadBf16(tail_k_);
+    const auto expected_tail_score = DownloadBf16(tail_score_);
+    Memcpy(cache_.GetPtr<void>(), prefix_cache.data(), cache_.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    Memcpy(tail_k_.GetPtr<void>(), prefix_tail_k.data(), tail_k_.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    Memcpy(tail_score_.GetPtr<void>(), prefix_tail_score.data(), tail_score_.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+
+    KpoolWritePlan write_plan;
+    write_plan.req = state_indices_;
+    write_plan.write_start = Upload(TYPE_INT32, std::vector<int32_t>{kPrefix}, {1});
+    write_plan.write_loc = Upload(TYPE_INT32, std::vector<int32_t>{0}, {1, 1});
+    const int32_t slot = 0;
+    Tensor chain_out(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(q_len), kAttentionStride});
+    Tensor actual(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, reference.shape);
+    for (int round = 0; round < kRounds; ++round) {
+      const int32_t start = kPrefix + round * q_len;
+      auto input = params_;
+      input.q = &full_q;
+      input.k = &full_k;
+      input.gate_score = &full_gate;
+      input.weights = &full_weights;
+      input.kpool_write_plan = &write_plan;
+      input.kpool_write_req_host = &slot;
+      input.kpool_write_req_host_count = 1;
+      input.kpool_write_start_host = &start;
+      input.kpool_write_start_host_count = 1;
+      input.kunlun_verify_meta = &plans[round];
+      input.block_table_host = blocks.data();
+      input.block_table_host_count = blocks.size();
+      ASSERT_TRUE(layer_->Forward(input, &chain_out).OK());
+      ASSERT_EQ(XpuCopy<int32_t>(xctx, chain_out.GetPtr<int32_t>(),
+                                 actual.GetPtr<int32_t>() + round * q_len * kAttentionStride,
+                                 chain_out.GetElementNumber()), 0);
+    }
+    // No readback or host wait between verify calls. Require exact indices, pool rows and all tail slots.
+    EXPECT_EQ(DownloadInt32(actual), expected);
+    EXPECT_EQ(DownloadBf16(cache_), expected_cache);
+    EXPECT_EQ(DownloadBf16(tail_k_), expected_tail_k);
+    EXPECT_EQ(DownloadBf16(tail_score_), expected_tail_score);
+  }
+};
+
+TEST_F(PagedSparseMlaIndexerRankedChainTest, TwoQueriesMatchSequentialDecodeWithoutReadback) { RunChain(2); }
+
 class PagedSparseMlaIndexerReplayTest : public PagedSparseMlaIndexerLayerTest {
  protected:
   int MaxSeq() const override { return kReplayMaxSeq; }

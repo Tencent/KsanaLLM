@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <numeric>
 
@@ -49,6 +50,18 @@ int XpuDsaMqaLogits(baidu::xpu::api::Context* ctx, const T* q, const float* weig
 // already captured this pointer; later ops must not see it.
 constexpr size_t kDsaPrefillL3Bytes = 94371840;
 
+// Leave L3 unreserved so the 90MB gather arena can be allocated. The XPU runtime reads this at first device use
+// and no other hook runs earlier, so a static initializer is the only place that can set it. overwrite=0 keeps an
+// explicit user/platform value; MixedCacheL3EnvReady() then rejects the launch with a readable error instead of
+// fighting over the value, and L3EnvForcedByUs() lets the launcher warn once about the process-global change.
+struct DsaL3Env {
+  DsaL3Env() : was_unset(std::getenv("XMLIR_D_XPU_L3_SIZE") == nullptr) { setenv("XMLIR_D_XPU_L3_SIZE", "0", 0); }
+  const bool was_unset;
+};
+static DsaL3Env dsa_l3_env;
+
+bool L3EnvForcedByUs() { return dsa_l3_env.was_unset; }
+
 struct ScopedL3Arena {
   baidu::xpu::api::Context* ctx = nullptr;
   void* prev_ptr = nullptr;
@@ -79,6 +92,11 @@ void* DsaPrefillL3() {
   return buf;
 }
 
+bool MixedCacheL3EnvReady() {
+  const char* value = std::getenv("XMLIR_D_XPU_L3_SIZE");
+  return value != nullptr && std::strcmp(value, "0") == 0;
+}
+
 // Fork/join events for the side-stream gather, mirroring xsglang's
 // side_stream.wait_stream(cur) / cur.wait_stream(side_stream).
 XPUEvent DsaStreamEvent(int slot) {
@@ -87,6 +105,98 @@ XPUEvent DsaStreamEvent(int slot) {
     events[slot] = nullptr;
   }
   return events[slot];
+}
+
+template <typename TQ, typename TO, typename TGEMM>
+int LaunchMixedCache(baidu::xpu::api::Context* ctx, const void* q, const void* kv, const int* indices, void* out,
+                     float* max_logits, float* lse, int64_t batch_num, int64_t max_seq_q, int64_t max_seq_kv,
+                     int64_t num_heads, int64_t kv_lora_rank, const int* qlod_host, const int* qlod_device,
+                     const int* klod_host, const int* klod_device, float softmax_scale, bool is_causal, int64_t topk,
+                     int64_t total_kv_tokens, void* side_stream) {
+  KLLM_CHECK_WITH_INFO(ctx != nullptr && q != nullptr && kv != nullptr && indices != nullptr && out != nullptr &&
+                           max_logits != nullptr && lse != nullptr && qlod_host != nullptr && qlod_device != nullptr &&
+                           klod_host != nullptr && klod_device != nullptr,
+                       "XpuDsaPrefillMixedCache requires tensors and LoDs");
+  xdnn::VectorParam<int> qlod{const_cast<int*>(qlod_host), static_cast<int64_t>(batch_num + 1),
+                              const_cast<int*>(qlod_device)};
+  xdnn::VectorParam<int> klod{const_cast<int*>(klod_host), static_cast<int64_t>(batch_num + 1),
+                              const_cast<int*>(klod_device)};
+  // INT8 mixed-cache asserts when the side stream or the 90MB arena is missing.
+  // Refuse that launch instead of falling back to a 4MB arena.
+  XPUStream side = static_cast<XPUStream>(side_stream);
+  if (side == nullptr) {
+    KLLM_LOG_ERROR << "DSA mixed-cache requires one side stream";
+    return -1;
+  }
+  if (!MixedCacheL3EnvReady()) {
+    KLLM_LOG_ERROR << "DSA mixed-cache requires XMLIR_D_XPU_L3_SIZE=0 before the first device call";
+    return -1;
+  }
+  if (L3EnvForcedByUs()) {
+    static bool warned = false;
+    if (!warned) {
+      KLLM_LOG_WARNING << "DSA mixed-cache forced XMLIR_D_XPU_L3_SIZE=0 for the whole process (was unset)";
+      warned = true;
+    }
+  }
+  void* l3 = DsaPrefillL3();
+  if (l3 == nullptr) {
+    KLLM_LOG_ERROR << "DSA mixed-cache 90MB L3 arena allocation failed";
+    return -1;
+  }
+  ScopedL3Arena arena;
+  arena.Install(ctx, l3, kDsaPrefillL3Bytes);
+  // The vendor reads this on every launch. Setting it once avoids a process-wide
+  // lock on each of the 11 DSA layers of a decode step.
+  static bool gather_multistream_set = false;
+  if (!gather_multistream_set) {
+    setenv("XPU_DSA_USE_GATHER_MULTISTREAM", "1", 1);
+    gather_multistream_set = true;
+  }
+  XPUStream compute = ctx->xpu_stream;
+  if (side != nullptr) {
+    XPUEvent fork_event = DsaStreamEvent(/*slot=*/0);
+    if (fork_event == nullptr || xpu_event_record(fork_event, compute) != 0 ||
+        xpu_stream_wait_event(side, fork_event) != 0) {
+      return -1;
+    }
+  }
+  // Rope is the vendor bfloat16 struct. ksana_llm::bfloat16 is uint16_t and
+  // would select an instantiation XFA does not export. use_xfa_boost is false
+  // on the xsglang default, so bf16 Q uses TGEMM=float.
+  const int ret = xfa::dsa_prefill_with_mixed_cache<TQ, int8_t, ::bfloat16, TO, TGEMM, float, int>(
+      ctx, static_cast<const TQ*>(q), kv, indices, static_cast<TO*>(out), max_logits, lse, batch_num, max_seq_q,
+      max_seq_kv, num_heads, kv_lora_rank, /*rope_head_dim=*/0, qlod, klod, softmax_scale, is_causal, topk, nullptr,
+      nullptr, total_kv_tokens, side, nullptr);
+  if (side != nullptr) {
+    XPUEvent join_event = DsaStreamEvent(/*slot=*/1);
+    if (join_event == nullptr || xpu_event_record(join_event, side) != 0 ||
+        xpu_stream_wait_event(compute, join_event) != 0) {
+      return -1;
+    }
+  }
+  return ret;
+}
+
+int XpuDsaPrefillMixedCache(baidu::xpu::api::Context* ctx, const void* q, const void* kv, const int* indices, void* out,
+                            float* max_logits, float* lse, int64_t batch_num, int64_t max_seq_q, int64_t max_seq_kv,
+                            int64_t num_heads, int64_t kv_lora_rank, const int* qlod_host, const int* qlod_device,
+                            const int* klod_host, const int* klod_device, float softmax_scale, bool is_causal,
+                            int64_t topk, int64_t total_kv_tokens, void* side_stream) {
+  return LaunchMixedCache<xbfloat16_t, xbfloat16_t, xbfloat16_t>(
+      ctx, q, kv, indices, out, max_logits, lse, batch_num, max_seq_q, max_seq_kv, num_heads, kv_lora_rank, qlod_host,
+      qlod_device, klod_host, klod_device, softmax_scale, is_causal, topk, total_kv_tokens, side_stream);
+}
+
+int XpuDsaPrefillMixedCacheBf16(baidu::xpu::api::Context* ctx, const void* q, const void* kv, const int* indices,
+                                void* out, float* max_logits, float* lse, int64_t batch_num, int64_t max_seq_q,
+                                int64_t max_seq_kv, int64_t num_heads, int64_t kv_lora_rank, const int* qlod_host,
+                                const int* qlod_device, const int* klod_host, const int* klod_device,
+                                float softmax_scale, bool is_causal, int64_t topk, int64_t total_kv_tokens,
+                                void* side_stream) {
+  return LaunchMixedCache<::bfloat16, ::bfloat16, float>(
+      ctx, q, kv, indices, out, max_logits, lse, batch_num, max_seq_q, max_seq_kv, num_heads, kv_lora_rank, qlod_host,
+      qlod_device, klod_host, klod_device, softmax_scale, is_causal, topk, total_kv_tokens, side_stream);
 }
 
 template <typename T>
@@ -218,6 +328,29 @@ template int XpuKpoolDecodeUpdateWrite<bfloat16>(baidu::xpu::api::Context*, bflo
                                                   const bfloat16*, const bfloat16*, const float*, const int32_t*,
                                                   const int64_t*, const int64_t*, const int32_t*, const int64_t*,
                                                   int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+
+template <typename T>
+int XpuKpoolWriteTailCompress(baidu::xpu::api::Context* ctx, T* cache, T* tail_k, T* tail_score, const T* key,
+                              const T* score, const float* ape, const int64_t* req, const int32_t* write_start,
+                              const int32_t* tail_logical_start, const int64_t* write_loc, const int64_t* out_cache_loc,
+                              int64_t batch, int64_t max_req, int64_t tail_size, int64_t num_draft, int64_t max_closed,
+                              int64_t cache_rows) {
+  KLLM_CHECK_WITH_INFO(ctx && cache && tail_k && tail_score && key && score && ape && req && write_start &&
+                           tail_logical_start && write_loc && out_cache_loc && batch > 0 && max_req > 0 &&
+                           tail_size >= 4 && num_draft > 0 && max_closed > 0 && cache_rows > 0,
+                       "Kunlun kpool F2 verify inputs or fixed dimensions are invalid");
+  return infer_ops::kpool_write_tail_compress<xdnn_t<T>, xdnn_t<T>>(
+      ctx, reinterpret_cast<xdnn_t<T>*>(cache), reinterpret_cast<xdnn_t<T>*>(tail_k),
+      reinterpret_cast<xdnn_t<T>*>(tail_score), reinterpret_cast<const xdnn_t<T>*>(key),
+      reinterpret_cast<const xdnn_t<T>*>(score), ape, req, write_start, tail_logical_start, write_loc, out_cache_loc,
+      /*effective_n_per_batch=*/nullptr, batch, max_req, tail_size, num_draft, max_closed, /*pool_size=*/4,
+      /*head_dim=*/128, cache_rows, /*slots_per_page=*/0, /*buf_bytes_per_page=*/0);
+}
+
+template int XpuKpoolWriteTailCompress<bfloat16>(baidu::xpu::api::Context*, bfloat16*, bfloat16*, bfloat16*,
+                                                 const bfloat16*, const bfloat16*, const float*, const int64_t*,
+                                                 const int32_t*, const int32_t*, const int64_t*, const int64_t*,
+                                                 int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 
 template <typename T>
 int XpuKpoolAssembleCompressWrite(baidu::xpu::api::Context* ctx, T* buf, const T* chunk_k, const T* chunk_score,

@@ -88,6 +88,9 @@ class Glm5NextModel : public CommonModel {
   Status LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode = RunMode::kMain) override;
 
   void RegisterInflightResources(InflightResourceManager& mgr) override;
+#ifdef ENABLE_KUNLUN
+  void SetDraftRowOffset(size_t row_offset) override;
+#endif
 
  protected:
   using CommonModel::GetHiddenUnitBufferTensors;

@@ -22,7 +22,8 @@ constexpr int kKdaChunkSize = 64;
 namespace ksana_llm {
 
 void KimiK3SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer_num_on_node_param, int rank,
-                                     std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
+                                     std::shared_ptr<BaseModelCacheLayout> block_cache_layout,
+                                     bool allocate_mamba_state) {
   const size_t max_batch_size = runtime_config.max_batch_size;
   const size_t max_seq_len = std::max<size_t>(runtime_config.max_seq_len, 1);
   const size_t max_num_chunks = ((max_seq_len + kKdaChunkSize - 1) / kKdaChunkSize) * std::max(max_batch_size, 1ul);
@@ -63,8 +64,15 @@ void KimiK3SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int la
   const size_t slot_pool_capacity = runtime_config.SlotPoolCapacity();
   const size_t decode_token_num = GetDecodeTokenNumThreshold();
   const size_t state_block_size = mamba_state_layout->GetBlockCacheSize();
-  mamba_state_buffer =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {slot_pool_capacity, decode_token_num, state_block_size});
+#ifdef ENABLE_KUNLUN
+  state_group_reserve = (allocate_mamba_state && runtime_config.mtp_step_num > 0) ? 1 : 0;
+#endif
+  if (allocate_mamba_state) {
+    mamba_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES,
+                                {slot_pool_capacity + state_group_reserve, decode_token_num, state_block_size});
+  } else {
+    KLLM_LOG_INFO << "KDA state buffer skipped on the speculative draft slot";
+  }
 
   if (block_cache_layout->IsBlockCacheTypeExist("SWA-cache")) {
     snapshot_layout = static_cast<KDAStateLayout*>(block_cache_layout->GetBlockCacheLayout("SWA-cache").get());

@@ -15,9 +15,10 @@
 // indexing sees [prefix rows | new rows].
 // Several requests in one step stay separate sequences: qlod/kvlod are the
 // per-request prefix sums, and each index is a logical position inside its
-// own request. Each packed row is stored into that request's block. The layer
-// pointer is block 0 of this layer, so block blk is block_size bytes later,
-// not blk * block_token_num rows later. Decode writes the new latent into the
+// own request. BF16 still stores into the shared slab, where block blk is
+// block_size bytes later. INT8 attention uses a separate per-layer pool whose
+// slot is block_id * block_token_num + token_in_block; block 0 is the dummy
+// page and is not a live token. Decode writes the new latent into the
 // slot of position kv_len - 1, gathers those rows on device into logical
 // order, and attends that sequence without a causal mask. A decode
 // step may hold one token from each of several requests and reads their cached
@@ -29,23 +30,29 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
 
+#include "cache_manager/cache_layout/glm5_int8_kv.h"
+#include "configure/environment.h"
 #include "device/kunlun/kunlun_device_context_impl.h"
-#include "layers/flash_sparse_mla_attention_layer.h"
-#include "layers/paged_sparse_mla_attention_layer.h"
-#include "layers/kpool_types.h"
 #include "kernels/kunlun/attention_kernel_wrapper.h"
 #include "kernels/kunlun/basic_kernel_wrapper.h"
 #include "kernels/kunlun/dsa_indexer_kernel_wrapper.h"
+#include "layers/flash_sparse_mla_attention_layer.h"
+#include "layers/kpool_types.h"
+#include "layers/kunlun/kunlun_kernel_check.h"
+#include "layers/paged_sparse_mla_attention_layer.h"
 #include "utils/logger.h"
+#include "utils/singleton.h"
 #include "utils/utils.h"
 
 namespace ksana_llm {
 
 namespace {
+
 
 // qlod and kvlod are prefix sums. A null qlod is one query span over the whole
 // kv (decode). Prefix-free prefill shares one LoD; a continuation has separate
@@ -105,7 +112,8 @@ struct DsaScratch {
 };
 
 DsaScratch& Scratch() {
-  static DsaScratch scratch;
+  // Per thread: the draft forward and the main forward overlap (see the threading contract above).
+  thread_local DsaScratch scratch;
   return scratch;
 }
 
@@ -113,6 +121,53 @@ DsaScratch& Scratch() {
 // exactly to the current step reallocates on every step. Reserve 1.5x with a
 // small floor instead; these buffers stay bounded by the max sequence length.
 size_t GrownCapacity(size_t bytes) { return bytes + std::max<size_t>(bytes / 2, 4096); }
+
+Status GrowDevice(void** ptr, size_t* cap, size_t bytes, void* stream) {
+  if (*cap >= bytes) {
+    return Status();
+  }
+  if (xpu_wait(static_cast<XPUStream>(stream)) != 0) {
+    return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA gather grow could not drain its stream");
+  }
+  const size_t grown = GrownCapacity(bytes);
+  xpu_free(*ptr);
+  *ptr = nullptr;
+  *cap = 0;
+  if (xpu_malloc(ptr, grown) != 0) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA failed to grow the decode gather buffer");
+  }
+  *cap = grown;
+  return Status();
+}
+
+// Physical slot ids for one int8 store. The four int8 store paths (prefill, chain, decode, ranked) grow the same
+// shape, so it lives next to GrowDevice instead of being redeclared in each branch.
+struct Int8LocBuf {
+  void* loc = nullptr;
+  size_t cap = 0;
+};
+
+Status GrowInt8LocBuffer(Int8LocBuf& buf, size_t rows, void* stream) {
+  return GrowDevice(&buf.loc, &buf.cap, rows * sizeof(int32_t), stream);
+}
+
+// Quantize [rows, kv_lora] bf16 latents into the flat int8 mixed pool at the physical slots `loc`. The pool row is
+// the int8 latent plus one fp32 scale per 128 dims (528 bytes for a 512-wide latent), and num_slots bounds the
+// addressing the kernel derives from `loc`.
+Status StoreInt8Latents(baidu::xpu::api::Context* ctx, const uint16_t* latents, int32_t* loc, uint16_t* cache,
+                        int32_t rows, int32_t kv_lora, int64_t num_slots) {
+  const size_t token_bytes = Glm5Int8MixedTokenBytes(static_cast<size_t>(kv_lora));
+  if (token_bytes == 0 || num_slots <= 0) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA int8 pool has no live slots");
+  }
+  const int rc = infer_ops::quantize_mla_kv_cache_split<::bfloat16, int32_t, int8_t, ::bfloat16>(
+      ctx, reinterpret_cast<const ::bfloat16*>(latents), loc, reinterpret_cast<int8_t*>(cache), rows, kv_lora,
+      /*k_rope_dim=*/0, kv_lora, static_cast<int64_t>(token_bytes), kGlm5Int8QuantBlock, num_slots);
+  if (rc != 0) {
+    return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA int8 latent store failed");
+  }
+  return Status();
+}
 
 Status EnsureScratch(DsaScratch* scratch, size_t float_bytes, size_t lod_bytes, void* stream, size_t index_bytes = 0,
                      size_t kv_bytes = 0, size_t prefix_kv_bytes = 0) {
@@ -365,8 +420,8 @@ Status StorePackedKv(const Tensor* layer_kv_cache, const Tensor* block_table, co
       const int in_page = pos % block_token_num;
       const int ntok = std::min(block_token_num - in_page, length - local);
       const int32_t blk = block_table_host[static_cast<size_t>(seq) * table_cols + static_cast<size_t>(page)];
-      if (blk < 0 || blk >= num_blocks) {
-        return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA block id is outside the cache");
+      if (blk < 0 || blk >= num_blocks || (Glm5Int8KvEnabled() && blk == 0)) {
+        return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA block id is outside the live cache");
       }
       // The explicit diagnostic switch retains the reference DMA path.
       if (reference_dma) {
@@ -380,10 +435,91 @@ Status StorePackedKv(const Tensor* layer_kv_cache, const Tensor* block_table, co
       local += ntok;
     }
   }
+  if (Glm5Int8KvEnabled()) {
+    const size_t token_bytes = Glm5Int8MixedTokenBytes(static_cast<size_t>(kv_lora));
+    const int64_t num_slots = Glm5Int8NumSlots(num_blocks, block_token_num);
+    if (token_bytes == 0 || num_slots <= block_token_num) {
+      return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA int8 pool has no live slots");
+    }
+    thread_local Int8LocBuf locs;
+    STATUS_CHECK_RETURN(GrowInt8LocBuffer(locs, static_cast<size_t>(lod.back()), stream));
+    if (XpuGlm5Int8PrefillLoc(stream, static_cast<int32_t*>(locs.loc), block_table->GetPtr<int32_t>(), lod_device,
+                              has_prefix ? prefix_device : nullptr, lod.back(), nseq, num_blocks, table_cols,
+                              block_token_num) != 0) {
+      return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA int8 prefill loc failed");
+    }
+    return StoreInt8Latents(ctx, packed, static_cast<int32_t*>(locs.loc), cache, static_cast<int32_t>(lod.back()),
+                            kv_lora, num_slots);
+  }
   if (!reference_dma && XpuMlaStorePrefillKv(ctx, packed, cache, block_table->GetPtr<int32_t>(), lod_device, lod.back(),
                                              nseq, num_blocks, table_cols, block_token_num, kv_lora, block_stride_elems,
                                              has_prefix ? prefix_device : nullptr) != 0) {
     return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA device prefill KV store failed");
+  }
+  return Status();
+}
+
+// One side stream for every INT8 mixed-cache launch. Short queries do not get
+// a second stream, and a failed create is a hard error.
+//
+// Threading contract for this file: the main forward runs on the execute thread and the MTP draft forward on the
+// postprocess thread. They are NOT serialized: the draft goes MtpDecoder::ExecuteForward -> DraftModel::ForwardLayer
+// and never enters CommonModel::Forward, so it never takes forward_mutex_, and the Waiter that could pair them is
+// only enabled when max_pp_batch_num > 1 (default 1). Every data buffer below is therefore thread_local - one copy
+// per thread, not one per layer: `mapped` is ~tokens*cols*4B and `xq` ~tokens*heads*kv_lora*2B, so per-layer copies
+// would cost gigabytes while a per-thread copy costs one extra in the draft thread. Device streams/events are
+// stateless handles and stay process-wide. If a third forward ever runs concurrently, give that path its own
+// scratch instead of sharing these.
+XPUStream Int8MixedSideStream() {
+  static XPUStream created = nullptr;
+  if (created == nullptr && xpu_stream_create(&created) != 0) {
+    created = nullptr;
+  }
+  return created;
+}
+
+// Split-fuse sets runtime enable_prefix_caching as well. The cache-manager flag
+// is the real prefix-cache switch and is what this path cannot serve yet.
+Status RejectInt8Unsupported(const RuntimeConfig& runtime_config) {
+  if (!Glm5Int8KvEnabled()) {
+    return Status();
+  }
+  if (runtime_config.enable_cuda_graph) {
+    return Status(RET_INVALID_ARGUMENT, "kv_cache.dtype=int8 does not support CUDA graph");
+  }
+  if (runtime_config.enable_flexible_caching) {
+    return Status(RET_INVALID_ARGUMENT, "kv_cache.dtype=int8 does not support flexible cache");
+  }
+  if (runtime_config.separate_prefill_decode) {
+    return Status(RET_INVALID_ARGUMENT, "kv_cache.dtype=int8 does not support PD disaggregation");
+  }
+  if (runtime_config.attn_backend_config.block_token_num != 64) {
+    return Status(RET_INVALID_ARGUMENT, "kv_cache.dtype=int8 requires 64-token blocks");
+  }
+  const char* l3 = std::getenv("XMLIR_D_XPU_L3_SIZE");
+  if (l3 == nullptr || std::strcmp(l3, "0") != 0) {
+    return Status(RET_INVALID_ARGUMENT,
+                  "kv_cache.dtype=int8 requires XMLIR_D_XPU_L3_SIZE=0 before the process starts");
+  }
+  auto env = Singleton<Environment>::GetInstance();
+  CacheManagerConfig cache_cfg;
+  STATUS_CHECK_RETURN(env->GetCacheManagerConfig(cache_cfg));
+  if (cache_cfg.kunlun_dummy_block_num < 1) {
+    return Status(RET_INVALID_ARGUMENT, "kv_cache.dtype=int8 requires kunlun_dummy_block_num >= 1");
+  }
+  if (cache_cfg.enable_prefix_caching) {
+    return Status(RET_INVALID_ARGUMENT, "kv_cache.dtype=int8 does not support prefix cache");
+  }
+  if (cache_cfg.min_flexible_cache_num > 0) {
+    return Status(RET_INVALID_ARGUMENT, "kv_cache.dtype=int8 does not support flexible cache");
+  }
+  GlobalCacheConnectorConfig global_cache;
+  if (env->GetGlobalCacheConnectorConfig(global_cache).OK()) {
+    return Status(RET_INVALID_ARGUMENT, "kv_cache.dtype=int8 does not support global cache");
+  }
+  PdV2RuntimeConfig pd_v2;
+  if (env->GetPdV2RuntimeConfig(pd_v2).OK()) {
+    return Status(RET_INVALID_ARGUMENT, "kv_cache.dtype=int8 does not support PD v2");
   }
   return Status();
 }
@@ -403,6 +539,74 @@ Status CheckSparseMlaConfig(int qk_rope_head_dim, DataType inter_data_type, int6
 
 }  // namespace
 
+Status RunInt8MixedPrefill(baidu::xpu::api::Context* ctx, void* stream, const uint16_t* q, const int32_t* indices,
+                            uint16_t* out, uint16_t* cache, int tokens, int heads, int kv_lora, int index_cols,
+                            float scale, const std::vector<int>& qlod, const int* qlod_device,
+                            const std::vector<int>& kvlod, const int* kvlod_device, int batch, int64_t num_blocks,
+                            int block_token_num, bool xbf16, bool causal) {
+  struct Buf {
+    void* p = nullptr;
+    size_t cap = 0;
+  };
+  thread_local Buf mapped;
+  thread_local Buf xq;
+  const int launch_cols = index_cols + (index_cols & 1);
+  const int64_t num_slots = Glm5Int8NumSlots(num_blocks, block_token_num);
+  const size_t token_bytes = Glm5Int8MixedTokenBytes(static_cast<size_t>(kv_lora));
+  const size_t index_bytes = static_cast<size_t>(tokens) * launch_cols * sizeof(int32_t);
+  const size_t q_bytes = static_cast<size_t>(tokens) * heads * kv_lora * sizeof(uint16_t);
+  if (num_slots <= block_token_num || token_bytes == 0) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA int8 pool has no live slots");
+  }
+  int max_q = 0;
+  int max_kv = 0;
+  for (int seq = 0; seq < batch; ++seq) {
+    max_q = std::max(max_q, qlod[seq + 1] - qlod[seq]);
+    max_kv = std::max(max_kv, kvlod[seq + 1] - kvlod[seq]);
+  }
+  if (max_kv <= 0) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA int8 kv length is empty");
+  }
+  // Row 0 is the dummy page and is never stored. The pool was zeroed at allocation.
+  // Topk already expanded block ids to physical slots, for prefill and decode.
+  // Fold -1 onto the zero row. A second logical-to-slot kernel per layer is what
+  // kept decode behind the mixed-cache kernel.
+  STATUS_CHECK_RETURN(GrowDevice(&mapped.p, &mapped.cap, index_bytes, stream));
+  if (XpuGlm5Int8FoldSlots(stream, indices, static_cast<int32_t*>(mapped.p), tokens, index_cols, launch_cols,
+                           num_slots) != 0) {
+    return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA int8 index fold failed");
+  }
+  if (xbf16) {
+    STATUS_CHECK_RETURN(GrowDevice(&xq.p, &xq.cap, q_bytes, stream));
+    if (XpuBf16ToXbf16<bfloat16, xbfloat16_t>(ctx, reinterpret_cast<const bfloat16*>(q),
+                                              static_cast<xbfloat16_t*>(xq.p),
+                                              static_cast<int64_t>(tokens) * heads * kv_lora) != 0) {
+      return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA int8 Q cast failed");
+    }
+  }
+  XPUStream side = Int8MixedSideStream();
+  if (side == nullptr) {
+    return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA int8 side stream failed");
+  }
+  DsaScratch& scratch = Scratch();
+  STATUS_CHECK_RETURN(EnsureScratch(&scratch, static_cast<size_t>(tokens) * heads * sizeof(float), 0, stream));
+  const void* q_arg = xbf16 ? xq.p : static_cast<const void*>(q);
+  const int rc = (xbf16 ? XpuDsaPrefillMixedCache : XpuDsaPrefillMixedCacheBf16)(
+      ctx, q_arg, cache, static_cast<int32_t*>(mapped.p), out, static_cast<float*>(scratch.max_logits),
+      static_cast<float*>(scratch.lse), batch, max_q, max_kv, heads, kv_lora, qlod.data(), qlod_device, kvlod.data(),
+      kvlod_device, scale, causal, launch_cols, num_slots, side);
+  if (rc != 0) {
+    return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA int8 mixed prefill failed");
+  }
+  if (xbf16 &&
+      XpuXbf16ToBf16<xbfloat16_t, bfloat16>(ctx, reinterpret_cast<const xbfloat16_t*>(out),
+                                            reinterpret_cast<bfloat16*>(out),
+                                            static_cast<int64_t>(tokens) * heads * kv_lora) != 0) {
+    return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA int8 output cast failed");
+  }
+  return Status();
+}
+
 Status FlashSparseMlaAttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                           std::shared_ptr<Context> context, int rank) {
   max_token_num_ = runtime_config.max_step_token_num;
@@ -410,6 +614,11 @@ Status FlashSparseMlaAttentionLayer::Init(const std::vector<std::any>& parameter
   // Config invariants: validated once here instead of on every forward.
   STATUS_CHECK_RETURN(CheckSparseMlaConfig(qk_rope_head_dim_, inter_data_type_, static_cast<int64_t>(kv_lora_rank_),
                                           num_heads_, static_cast<int>(block_token_num_)));
+  STATUS_CHECK_RETURN(RejectInt8Unsupported(runtime_config));
+  if (Glm5Int8KvEnabled() &&
+      !Glm5Int8MixedApplies(static_cast<size_t>(kv_lora_rank_), static_cast<size_t>(qk_rope_head_dim_))) {
+    return Status(RET_INVALID_ARGUMENT, "kv_cache.dtype=int8 requires rope 0 and a 128-aligned latent");
+  }
   return Status();
 }
 
@@ -484,6 +693,14 @@ Status FlashSparseMlaAttentionLayer::Forward(const FlashSparseMlaAttentionInputs
   }
   const int index_cols = static_cast<int>(inputs.indices->shape[1]);
   if (!has_prefix) {
+    if (Glm5Int8KvEnabled()) {
+      uint16_t* cache = nullptr;
+      STATUS_CHECK_RETURN(ResolveLayerCache(inputs.layer_kv_cache, layer_index_, &cache));
+      return RunInt8MixedPrefill(ctx, stream, q, indices, out, cache, static_cast<int>(tokens), num_heads_,
+                                 static_cast<int>(kv_lora_rank_), index_cols, attn_scale_, lod, lod_device, lod,
+                                 lod_device, nseq, inputs.layer_kv_cache->GetPtr<int64_t>()[0], block_token_num_,
+                                 /*xbf16=*/true, /*causal=*/true);
+    }
     return RunDenseSparseMla(ctx, stream, q, kv, indices, out, static_cast<int>(tokens), static_cast<int>(kv_tokens),
                              num_heads_, static_cast<int>(kv_lora_rank_), index_cols, attn_scale_, /*causal=*/true,
                              &lod, lod_device, PrefillSideStream(max_query_len, static_cast<int64_t>(tokens)));
@@ -499,11 +716,6 @@ Status FlashSparseMlaAttentionLayer::Forward(const FlashSparseMlaAttentionInputs
   const int dense_rows = kvlod.back();
   const size_t row_bytes = static_cast<size_t>(kv_lora_rank_) * sizeof(uint16_t);
   DsaScratch& scratch = Scratch();
-  // Only KV LoD needs an upload; query LoD comes from this step's ModelInput.
-  STATUS_CHECK_RETURN(EnsureScratch(&scratch, 0, lod.size() * sizeof(int32_t), stream, 0, 0,
-                                    static_cast<size_t>(dense_rows) * row_bytes));
-  auto* dense = static_cast<uint16_t*>(scratch.prefix_kv);
-  auto* kvlod_device = static_cast<int32_t*>(scratch.lod);
   uint16_t* cache = nullptr;
   STATUS_CHECK_RETURN(ResolveLayerCache(inputs.layer_kv_cache, layer_index_, &cache));
   const int table_cols = static_cast<int>(inputs.block_table->shape[1]);
@@ -516,18 +728,25 @@ Status FlashSparseMlaAttentionLayer::Forward(const FlashSparseMlaAttentionInputs
     }
     for (int page = 0; page < pages; ++page) {
       const int32_t blk = inputs.block_table_host[static_cast<size_t>(seq) * table_cols + static_cast<size_t>(page)];
-      if (blk < 0 || blk >= num_blocks) {
-        return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA prefix block id is outside the cache");
+      if (blk < 0 || blk >= num_blocks || (Glm5Int8KvEnabled() && blk == 0)) {
+        return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA prefix block id is outside the live cache");
       }
     }
   }
-  // Upload one small LoD, then gather the whole ragged batch on device. The SDK
-  // accepts the real block stride (including other layers and half-row gaps),
-  // unlike a tightly packed token-row embedding lookup. Reuse the decode path's
-  // established gather primitive; no CPU submission per historical page.
+  // INT8 reads the sidecar by physical slot, so it does not gather a BF16 copy of
+  // the whole history. Only the small KV LoD is uploaded.
+  const size_t history_bytes = Glm5Int8KvEnabled() ? 0 : static_cast<size_t>(dense_rows) * row_bytes;
+  STATUS_CHECK_RETURN(EnsureScratch(&scratch, 0, lod.size() * sizeof(int32_t), stream, 0, 0, history_bytes));
+  auto* kvlod_device = static_cast<int32_t*>(scratch.lod);
   if (xpu_memcpy(kvlod_device, kvlod.data(), kvlod.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE) != 0) {
     return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA failed to upload prefill KV LoD");
   }
+  if (Glm5Int8KvEnabled()) {
+    return RunInt8MixedPrefill(ctx, stream, q, indices, out, cache, static_cast<int>(tokens), num_heads_,
+                               static_cast<int>(kv_lora_rank_), index_cols, attn_scale_, lod, lod_device, kvlod,
+                               kvlod_device, nseq, num_blocks, block_token_num_, /*xbf16=*/true, /*causal=*/true);
+  }
+  auto* dense = static_cast<uint16_t*>(scratch.prefix_kv);
   const int gather_rc = infer_ops::gather_cache_mla<::bfloat16, int32_t>(
       ctx, reinterpret_cast<const ::bfloat16*>(cache), reinterpret_cast<::bfloat16*>(dense),
       inputs.block_table->GetPtr<int32_t>(), kvlod_device, nullptr, block_token_num_, kv_lora_rank_, nseq, table_cols,
@@ -548,6 +767,11 @@ Status PagedSparseMlaAttentionLayer::Init(const std::vector<std::any>& parameter
   // Config invariants: validated once here instead of on every forward.
   STATUS_CHECK_RETURN(CheckSparseMlaConfig(qk_rope_head_dim_, inter_data_type_, static_cast<int64_t>(kv_lora_rank_),
                                           num_heads_, static_cast<int>(block_token_num_)));
+  STATUS_CHECK_RETURN(RejectInt8Unsupported(runtime_config));
+  if (Glm5Int8KvEnabled() &&
+      !Glm5Int8MixedApplies(static_cast<size_t>(kv_lora_rank_), static_cast<size_t>(qk_rope_head_dim_))) {
+    return Status(RET_INVALID_ARGUMENT, "kv_cache.dtype=int8 requires rope 0 and a 128-aligned latent");
+  }
   return Status();
 }
 
@@ -565,29 +789,169 @@ struct DecodePlan {
 };
 
 DecodePlan& Plan() {
-  static DecodePlan plan;
+  thread_local DecodePlan plan;
   return plan;
 }
 
-Status GrowDevice(void** ptr, size_t* cap, size_t bytes, void* stream) {
-  if (*cap >= bytes) {
-    return Status();
+Status PagedSparseMlaAttentionLayer::RunPagedChain(const PagedSparseMlaAttentionInputs& inputs, Tensor* output,
+                                                   int batch, int tokens_per_seq, int q_tokens) {
+  if (Glm5Int8KvEnabled()) {
+    if (inputs.block_table == nullptr || inputs.block_table->dtype != TYPE_INT32 ||
+        inputs.block_table->shape.size() != 2 || inputs.kv_len_host_count < static_cast<size_t>(batch) ||
+        inputs.kv_len_host == nullptr || inputs.block_table_host == nullptr) {
+      return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA chain requires block-table and length metadata");
+    }
+    const int table_cols = static_cast<int>(inputs.block_table->shape[1]);
+    if (inputs.block_table_host_count < static_cast<size_t>(batch) * table_cols) {
+      return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA chain block table is short");
+    }
+    uint16_t* cache = nullptr;
+    STATUS_CHECK_RETURN(ResolveLayerCache(inputs.layer_kv_cache, layer_index_, &cache));
+    const int64_t num_blocks = inputs.layer_kv_cache->GetPtr<int64_t>()[0];
+    // Loc and LoD are identical for every DSA layer of one verify step. Uploading
+    // them again with a synchronous copy drained the device 11 times per step.
+    struct ChainUpload {
+      int layer = std::numeric_limits<int>::max();
+      std::vector<int> qlod;
+      std::vector<int> kvlod;
+      // Per-sequence KV lengths, not their sum: (10,20) and (20,10) share a total but address different slots.
+      std::vector<int> kv_len;
+      std::vector<int32_t> loc;
+      void* loc_dev = nullptr;
+      size_t loc_cap = 0;
+      void* qlod_dev = nullptr;
+      size_t qlod_cap = 0;
+      void* kvlod_dev = nullptr;
+      size_t kvlod_cap = 0;
+    };
+    // Per-thread: the draft forward on the postprocess thread and the main forward on the execute thread both
+    // reach this path, and a shared cache would hand one of them the other's plan.
+    thread_local static ChainUpload up;
+    void* stream = context_->device->GetPrimaryComputeStream().Get();
+    auto* ctx = static_cast<baidu::xpu::api::Context*>(context_->device->ext->GetXdnnContext(stream));
+    // The cached plan is only valid for the same geometry: two forwards can interleave (another ModelInput
+    // slot, or a retry), and the layer index alone does not identify the step.
+    const bool cached_geometry_matches =
+        up.qlod.size() == static_cast<size_t>(batch) + 1 && up.kvlod.size() == static_cast<size_t>(batch) + 1 &&
+        up.loc.size() == static_cast<size_t>(q_tokens) && up.kv_len.size() == static_cast<size_t>(batch) &&
+        std::equal(up.kv_len.begin(), up.kv_len.end(), inputs.kv_len_host);
+    const bool fresh = layer_index_ <= up.layer || !cached_geometry_matches;
+    if (fresh) {
+      up.qlod.assign(batch + 1, 0);
+      up.kvlod.assign(batch + 1, 0);
+      up.kv_len.assign(inputs.kv_len_host, inputs.kv_len_host + batch);
+      up.loc.assign(static_cast<size_t>(q_tokens), -1);
+      for (int seq = 0; seq < batch; ++seq) {
+        const int len = inputs.kv_len_host[seq];
+        if (len < tokens_per_seq || DivRoundUp(static_cast<size_t>(len), static_cast<size_t>(block_token_num_)) >
+                                       static_cast<size_t>(table_cols)) {
+          up.layer = std::numeric_limits<int>::max();
+          return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA chain length does not fit its block table");
+        }
+        up.qlod[seq + 1] = up.qlod[seq] + tokens_per_seq;
+        up.kvlod[seq + 1] = up.kvlod[seq] + len;
+        for (int t = 0; t < tokens_per_seq; ++t) {
+          const int pos = len - tokens_per_seq + t;
+          const int page = pos / block_token_num_;
+          const int32_t blk = inputs.block_table_host[static_cast<size_t>(seq) * table_cols + page];
+          if (blk <= 0 || blk >= num_blocks) {
+            up.layer = std::numeric_limits<int>::max();
+            return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA chain block id is outside the live cache");
+          }
+          up.loc[static_cast<size_t>(seq) * tokens_per_seq + t] = blk * block_token_num_ + (pos % block_token_num_);
+        }
+      }
+      STATUS_CHECK_RETURN(GrowDevice(&up.loc_dev, &up.loc_cap, up.loc.size() * sizeof(int32_t), stream));
+      STATUS_CHECK_RETURN(GrowDevice(&up.qlod_dev, &up.qlod_cap, up.qlod.size() * sizeof(int32_t), stream));
+      STATUS_CHECK_RETURN(GrowDevice(&up.kvlod_dev, &up.kvlod_cap, up.kvlod.size() * sizeof(int32_t), stream));
+      const XPUStream xpu_stream = static_cast<XPUStream>(stream);
+      if (xpu_memcpy_async(up.loc_dev, up.loc.data(), up.loc.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE,
+                           xpu_stream) != 0 ||
+          xpu_memcpy_async(up.qlod_dev, up.qlod.data(), up.qlod.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE,
+                           xpu_stream) != 0 ||
+          xpu_memcpy_async(up.kvlod_dev, up.kvlod.data(), up.kvlod.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE,
+                           xpu_stream) != 0) {
+        up.layer = std::numeric_limits<int>::max();
+        return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA int8 chain loc upload failed");
+      }
+    }
+    up.layer = layer_index_;
+    STATUS_CHECK_RETURN(StoreInt8Latents(ctx, inputs.compressed_kv->GetPtr<uint16_t>(),
+                                        static_cast<int32_t*>(up.loc_dev), cache, q_tokens,
+                                        static_cast<int32_t>(kv_lora_rank_),
+                                        Glm5Int8NumSlots(num_blocks, block_token_num_)));
+    return RunInt8MixedPrefill(ctx, stream, inputs.q_nope->GetPtr<uint16_t>(), inputs.indices->GetPtr<int32_t>(),
+                               output->GetPtr<uint16_t>(), cache, q_tokens, num_heads_,
+                               static_cast<int>(kv_lora_rank_), static_cast<int>(inputs.indices->shape[1]), attn_scale_,
+                               up.qlod, static_cast<int32_t*>(up.qlod_dev), up.kvlod,
+                               static_cast<int32_t*>(up.kvlod_dev), batch, num_blocks, block_token_num_,
+                               /*xbf16=*/false, /*causal=*/true);
   }
-  // Drain before releasing: the previous step's gather may still be reading the
-  // old buffer and the Kunlun runtime has no stream-ordered free. Then grow with a
-  // margin, because plan.total_kv increases by `batch` on every decode step.
-  if (xpu_wait(static_cast<XPUStream>(stream)) != 0) {
-    return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA gather grow could not drain its stream");
+  if (inputs.block_table == nullptr || inputs.block_table->dtype != TYPE_INT32 ||
+      inputs.block_table->shape.size() != 2 || inputs.kv_len_host_count < static_cast<size_t>(batch) ||
+      inputs.kv_len_host == nullptr || inputs.block_table_host == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA chain requires block-table and length metadata");
   }
-  const size_t grown = GrownCapacity(bytes);
-  xpu_free(*ptr);
-  *ptr = nullptr;
-  *cap = 0;
-  if (xpu_malloc(ptr, grown) != 0) {
-    return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA failed to grow the decode gather buffer");
+  const int table_cols = static_cast<int>(inputs.block_table->shape[1]);
+  if (inputs.block_table_host_count < static_cast<size_t>(batch) * table_cols) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA chain block table is short");
   }
-  *cap = grown;
-  return Status();
+  uint16_t* cache = nullptr;
+  STATUS_CHECK_RETURN(ResolveLayerCache(inputs.layer_kv_cache, layer_index_, &cache));
+  int64_t block_stride_elems = 0;
+  STATUS_CHECK_RETURN(AttentionBlockStrideElems(block_size_, &block_stride_elems));
+  const int64_t num_blocks = inputs.layer_kv_cache->GetPtr<int64_t>()[0];
+  // The chain store kernel skips a row whose page would spill past the block stride, which would leave the verify
+  // chain short a KV row while attention and sampling carry on. Fail the step here instead, once, with the numbers.
+  if (block_stride_elems < static_cast<int64_t>(block_token_num_) * kv_lora_rank_) {
+    return Status(RET_INVALID_ARGUMENT,
+                  fmt::format("Kunlun sparse MLA chain block stride {} cannot hold {} tokens x {} elements",
+                              block_stride_elems, block_token_num_, kv_lora_rank_));
+  }
+  std::vector<int> qlod(batch + 1, 0);
+  std::vector<int> kvlod(batch + 1, 0);
+  for (int seq = 0; seq < batch; ++seq) {
+    const int len = inputs.kv_len_host[seq];
+    if (len < tokens_per_seq ||
+        DivRoundUp(static_cast<size_t>(len), static_cast<size_t>(block_token_num_)) > static_cast<size_t>(table_cols)) {
+      return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA chain length does not fit its block table");
+    }
+    qlod[seq + 1] = qlod[seq] + tokens_per_seq;
+    kvlod[seq + 1] = kvlod[seq] + len;
+  }
+  void* stream = context_->device->GetPrimaryComputeStream().Get();
+  auto* ctx = static_cast<baidu::xpu::api::Context*>(context_->device->ext->GetXdnnContext(stream));
+  STATUS_CHECK_RETURN(CheckKernel(
+      XpuMlaStoreChainKv(ctx, inputs.compressed_kv->GetPtr<uint16_t>(), cache, inputs.block_table->GetPtr<int32_t>(),
+                         inputs.kv_seq_len->GetPtr<int32_t>(), tokens_per_seq, batch, num_blocks, table_cols,
+                         block_token_num_, kv_lora_rank_, block_stride_elems),
+      "sparse MLA chain store"));
+  // Keep chain scratch separate from the single-token plan and its per-layer reuse contract.
+  struct ChainPlan {
+    void* dense = nullptr;
+    size_t dense_cap = 0;
+    void* kvlod_dev = nullptr;
+    size_t kvlod_cap = 0;
+  };
+  static ChainPlan plan;
+  const int total_kv = kvlod.back();
+  STATUS_CHECK_RETURN(GrowDevice(&plan.dense, &plan.dense_cap,
+                                 static_cast<size_t>(total_kv) * kv_lora_rank_ * sizeof(uint16_t), stream));
+  STATUS_CHECK_RETURN(GrowDevice(&plan.kvlod_dev, &plan.kvlod_cap, kvlod.size() * sizeof(int32_t), stream));
+  STATUS_CHECK_RETURN(
+      CheckKernel(xpu_memcpy(plan.kvlod_dev, kvlod.data(), kvlod.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE),
+                  "sparse MLA chain LoD upload"));
+  STATUS_CHECK_RETURN(CheckKernel(
+      infer_ops::gather_cache_mla<::bfloat16, int32_t>(
+          ctx, reinterpret_cast<const ::bfloat16*>(cache), static_cast<::bfloat16*>(plan.dense),
+          inputs.block_table->GetPtr<int32_t>(), static_cast<int32_t*>(plan.kvlod_dev), nullptr, block_token_num_,
+          kv_lora_rank_, batch, table_cols, block_stride_elems, kv_lora_rank_, kv_lora_rank_),
+      "sparse MLA chain gather"));
+  // Query t sees prefix + t + 1 rows. Separate query/KV LoDs preserve that causal window.
+  return RunDenseSparseMla(ctx, stream, inputs.q_nope->GetPtr<uint16_t>(), static_cast<uint16_t*>(plan.dense),
+                           inputs.indices->GetPtr<int32_t>(), output->GetPtr<uint16_t>(), q_tokens, total_kv,
+                           num_heads_, kv_lora_rank_, inputs.indices->shape[1], attn_scale_, true, &qlod, nullptr,
+                           nullptr, &kvlod, static_cast<int32_t*>(plan.kvlod_dev));
 }
 
 Status PagedSparseMlaAttentionLayer::Forward(const PagedSparseMlaAttentionInputs& inputs, Tensor* output) {
@@ -595,7 +959,18 @@ Status PagedSparseMlaAttentionLayer::Forward(const PagedSparseMlaAttentionInputs
       inputs.kv_seq_len == nullptr || inputs.layer_kv_cache == nullptr || output == nullptr) {
     return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA decode is missing q, cache, indices, or output");
   }
-  const int batch = static_cast<int>(inputs.q_nope->shape[0]);
+  const int q_tokens = static_cast<int>(inputs.q_nope->shape[0]);
+  if (inputs.q_seq_len > 1) {
+    const int steps = static_cast<int>(inputs.q_seq_len);
+    if (q_tokens <= 0 || q_tokens % steps != 0 || inputs.compressed_kv->shape[0] < static_cast<size_t>(q_tokens) ||
+        inputs.compressed_kv->shape[1] != kv_lora_rank_ ||
+        inputs.q_nope->shape[1] != static_cast<size_t>(num_heads_) * kv_lora_rank_ ||
+        inputs.indices->shape[0] < static_cast<size_t>(q_tokens) || output->shape[0] < static_cast<size_t>(q_tokens)) {
+      return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA chain shapes do not match the layer");
+    }
+    return RunPagedChain(inputs, output, q_tokens / steps, steps, q_tokens);
+  }
+  const int batch = q_tokens;
   if (batch < 1 || static_cast<int>(inputs.kv_seq_len->shape[0]) < batch) {
     return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA decode batch is empty");
   }
@@ -617,12 +992,15 @@ Status PagedSparseMlaAttentionLayer::Forward(const PagedSparseMlaAttentionInputs
     const auto& meta = *inputs.kunlun_decode_meta;
     const size_t lod_rows = 2 * (static_cast<size_t>(batch) + 1);
     const size_t stat_rows = 2 * static_cast<size_t>(batch) * num_heads_;
+    const bool dense_history_ok = Glm5Int8KvEnabled() ||
+                                  (meta.dense_kv.shape.size() == 2 &&
+                                   meta.dense_kv.shape[0] >= static_cast<size_t>(batch) * meta.max_seq_len + 1 &&
+                                   meta.dense_kv.shape[1] == kv_lora_rank_);
     if (meta.max_seq_len == 0 || meta.lod_host.GetElementNumber() != lod_rows ||
         meta.lod_device.GetElementNumber() != lod_rows ||
         meta.seq_lens.GetElementNumber() != static_cast<size_t>(batch) || meta.table.shape.size() != 2 ||
-        meta.table.shape[0] != static_cast<size_t>(batch) || meta.dense_kv.shape.size() != 2 ||
-        meta.dense_kv.shape[0] < static_cast<size_t>(batch) * meta.max_seq_len + 1 ||
-        meta.dense_kv.shape[1] != kv_lora_rank_ || meta.stats.GetElementNumber() < stat_rows) {
+        meta.table.shape[0] != static_cast<size_t>(batch) || !dense_history_ok ||
+        meta.stats.GetElementNumber() < stat_rows) {
       return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA persistent decode metadata shape is invalid");
     }
     int64_t block_stride_elems = 0;
@@ -635,20 +1013,41 @@ Status PagedSparseMlaAttentionLayer::Forward(const PagedSparseMlaAttentionInputs
     const int32_t* kvlod_host = qlod_host + batch + 1;
     auto* qlod_dev = meta.lod_device.GetPtr<int32_t>();
     auto* kvlod_dev = qlod_dev + batch + 1;
-    if (XpuMlaStorePackedKv(ctx, packed, cache, table, meta.seq_lens.GetPtr<int32_t>(), batch,
-                            inputs.layer_kv_cache->GetPtr<int64_t>()[0], fixed_cols, block_token_num_, kv_lora_rank_,
-                            block_stride_elems) != 0) {
-      return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA device store failed");
+    if (Glm5Int8KvEnabled()) {
+      thread_local Int8LocBuf locs;
+      STATUS_CHECK_RETURN(GrowInt8LocBuffer(locs, static_cast<size_t>(batch), stream));
+      const int64_t num_blocks = inputs.layer_kv_cache->GetPtr<int64_t>()[0];
+      const size_t token_bytes = Glm5Int8MixedTokenBytes(static_cast<size_t>(kv_lora_rank_));
+      if (XpuGlm5Int8DecodeLoc(stream, static_cast<int32_t*>(locs.loc), table, meta.seq_lens.GetPtr<int32_t>(), batch,
+                               num_blocks, fixed_cols, block_token_num_) != 0) {
+        return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA int8 persistent loc failed");
+      }
+      STATUS_CHECK_RETURN(StoreInt8Latents(ctx, packed, static_cast<int32_t*>(locs.loc), cache, batch,
+                                          static_cast<int32_t>(kv_lora_rank_),
+                                          Glm5Int8NumSlots(num_blocks, block_token_num_)));
+      const std::vector<int> qlod(qlod_host, qlod_host + batch + 1);
+      const std::vector<int> kvlod(kvlod_host, kvlod_host + batch + 1);
+      return RunInt8MixedPrefill(ctx, stream, inputs.q_nope->GetPtr<uint16_t>(), inputs.indices->GetPtr<int32_t>(),
+                                 output->GetPtr<uint16_t>(), cache, batch, num_heads_,
+                                 static_cast<int>(kv_lora_rank_), static_cast<int>(inputs.indices->shape[1]),
+                                 attn_scale_, qlod, qlod_dev, kvlod, kvlod_dev, batch, num_blocks, block_token_num_,
+                                 /*xbf16=*/false, /*causal=*/false);
     }
     auto* dense_kv = meta.dense_kv.GetPtr<::bfloat16>();
     if (xdnn::constant<::bfloat16>(ctx, dense_kv, kv_lora_rank_, ::bfloat16(0.f)) != 0) {
       return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA could not clear the zero KV slot");
     }
+    if (XpuMlaStorePackedKv(ctx, packed, cache, table, meta.seq_lens.GetPtr<int32_t>(), batch,
+                            inputs.layer_kv_cache->GetPtr<int64_t>()[0], fixed_cols, block_token_num_, kv_lora_rank_,
+                            block_stride_elems) != 0) {
+      return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA device store failed");
+    }
     const int gather_rc = infer_ops::gather_cache_mla<::bfloat16, int32_t>(
         ctx, reinterpret_cast<const ::bfloat16*>(cache), dense_kv + kv_lora_rank_, table, kvlod_dev, nullptr,
         block_token_num_, kv_lora_rank_, batch, fixed_cols, block_stride_elems, kv_lora_rank_, kv_lora_rank_);
     if (gather_rc != 0) {
-      return Status(RET_INVALID_ARGUMENT, fmt::format("Kunlun sparse MLA persistent gather failed, rc={}", gather_rc));
+      return Status(RET_INVALID_ARGUMENT,
+                    fmt::format("Kunlun sparse MLA persistent gather failed, rc={}", gather_rc));
     }
     const int32_t* kernel_indices = inputs.indices->GetPtr<int32_t>();
     {
@@ -721,9 +1120,10 @@ Status PagedSparseMlaAttentionLayer::Forward(const PagedSparseMlaAttentionInputs
       plan.qlod[static_cast<size_t>(seq) + 1] = seq + 1;
       plan.kvlod[static_cast<size_t>(seq) + 1] = plan.kvlod[static_cast<size_t>(seq)] + kv_len;
       for (int page = 0; page < pages; ++page) {
-        if (table[static_cast<size_t>(seq) * table_cols + static_cast<size_t>(page)] < 0) {
+        const int32_t blk = table[static_cast<size_t>(seq) * table_cols + static_cast<size_t>(page)];
+        if (blk < 0 || (Glm5Int8KvEnabled() && blk == 0)) {
           plan.batch = 0;
-          return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA block id is negative");
+          return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA block id is outside the live cache");
         }
       }
     }
@@ -746,7 +1146,36 @@ Status PagedSparseMlaAttentionLayer::Forward(const PagedSparseMlaAttentionInputs
   // Both eager and graph use the same device-indexed write. The layer's host
   // plan is still used below for dense gather/LoD and for eager validation,
   // but replay no longer needs it to determine this token's write address.
-  if (XpuMlaStorePackedKv(ctx, packed, cache, inputs.block_table->GetPtr<int32_t>(),
+  if (Glm5Int8KvEnabled()) {
+    thread_local Int8LocBuf locs;
+    STATUS_CHECK_RETURN(GrowInt8LocBuffer(locs, static_cast<size_t>(plan.batch), stream));
+    const int64_t num_blocks = inputs.layer_kv_cache->GetPtr<int64_t>()[0];
+    const size_t token_bytes = Glm5Int8MixedTokenBytes(static_cast<size_t>(kv_lora_rank_));
+    if (XpuGlm5Int8DecodeLoc(stream, static_cast<int32_t*>(locs.loc), inputs.block_table->GetPtr<int32_t>(),
+                             inputs.kv_seq_len->GetPtr<int32_t>(), plan.batch, num_blocks, table_cols,
+                             block_token_num_) != 0) {
+      return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA int8 decode loc failed");
+    }
+    STATUS_CHECK_RETURN(StoreInt8Latents(ctx, packed, static_cast<int32_t*>(locs.loc), cache, plan.batch,
+                                        static_cast<int32_t>(kv_lora_rank_),
+                                        Glm5Int8NumSlots(num_blocks, block_token_num_)));
+    struct LodBuf {
+      void* p = nullptr;
+      size_t cap = 0;
+    };
+    thread_local LodBuf qlod_dev;
+    STATUS_CHECK_RETURN(
+        GrowDevice(&qlod_dev.p, &qlod_dev.cap, plan.qlod.size() * sizeof(int32_t), stream));
+    if (xpu_memcpy(qlod_dev.p, plan.qlod.data(), plan.qlod.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE) != 0) {
+      return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA int8 decode query LoD upload failed");
+    }
+    return RunInt8MixedPrefill(
+        ctx, stream, inputs.q_nope->GetPtr<uint16_t>(), inputs.indices->GetPtr<int32_t>(), output->GetPtr<uint16_t>(),
+        cache, plan.batch, num_heads_, static_cast<int>(kv_lora_rank_),
+        static_cast<int>(inputs.indices->shape[1]), attn_scale_, plan.qlod, static_cast<int32_t*>(qlod_dev.p),
+        plan.kvlod, static_cast<int32_t*>(plan.kvlod_dev), plan.batch, num_blocks, block_token_num_,
+        /*xbf16=*/false, /*causal=*/false);
+  } else if (XpuMlaStorePackedKv(ctx, packed, cache, inputs.block_table->GetPtr<int32_t>(),
                           inputs.kv_seq_len->GetPtr<int32_t>(), plan.batch,
                           inputs.layer_kv_cache->GetPtr<int64_t>()[0], table_cols, block_token_num_, kv_lora_rank_,
                           plan.block_stride_elems) != 0) {

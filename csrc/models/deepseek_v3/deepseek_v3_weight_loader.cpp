@@ -131,7 +131,10 @@ std::unordered_set<std::string> DeepSeekV3WeightLoader::CreateW4A8KlxScales(
   // Returns the set of weight names already in [k, n] layout (permuted during ProcessModelWeights).
   std::unordered_set<std::string> already_permuted_weights;
 
-  size_t num_layers = deepseek_v3_config->num_layer;
+  // NextN INT8 projections need the same fused/split scale synthesis as the backbone. Without nextn layers this
+  // is a no-op: num_nextn_predict_layers is 0, and when MTP is off the loader never puts nextn weights in the
+  // map, so every lookup below misses and nothing is synthesized.
+  size_t num_layers = deepseek_v3_config->num_layer + deepseek_v3_config->num_nextn_predict_layers;
   size_t q_lora_rank = deepseek_v3_config->mla_config.q_lora_rank;
   size_t kv_lora_rank = deepseek_v3_config->mla_config.kv_lora_rank;
   size_t qk_rope_head_dim = deepseek_v3_config->mla_config.qk_rope_head_dim;

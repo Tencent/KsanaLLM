@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -241,6 +242,43 @@ TEST_F(DsaCacheLayoutTest, Layer0IndexerKOffsetStartsAtZero) {
   DsaBlockCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
   auto offsets = layout.GetKvCacheLayerOffsets(0, "indexer");
   EXPECT_EQ(offsets.k_offset, 0u);
+}
+
+TEST_F(DsaCacheLayoutTest, Glm5Int8MixedBlockMatchesPagedRowMath) {
+  const uint32_t num_layer = 11;
+  const uint32_t kv_lora_rank = 512;
+  const uint32_t index_head_dim = 128;
+  const size_t block_token_num = 64;
+  auto model_cfg = MakeDsaModelConfig(num_layer, kv_lora_rank, /*qk_rope_head_dim=*/0, index_head_dim);
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_BF16);
+
+  // Save and restore the switch: the case must not leak it into later cases when an assertion fires.
+  struct Int8KvGuard {
+    explicit Int8KvGuard(bool enabled) : saved(Glm5Int8KvEnabled()) { Glm5Int8KvResolve(enabled); }
+    ~Int8KvGuard() { Glm5Int8KvResolve(saved); }
+    bool saved;
+  } int8_kv_guard(true);
+  DsaBlockCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+
+  const size_t indexer_per_layer =
+      (index_head_dim * GetTypeSize(TYPE_FP8_E4M3) + index_head_dim / 128 * GetTypeSize(TYPE_FP32)) * block_token_num;
+  const size_t attn_per_layer = Glm5Int8MixedTokenBytes(kv_lora_rank) * block_token_num;
+  EXPECT_EQ(indexer_per_layer, 8448u);
+  EXPECT_EQ(attn_per_layer, 33792u);
+  EXPECT_EQ(layout.GetBlockCacheSize(), num_layer * (indexer_per_layer + attn_per_layer));
+  EXPECT_EQ(layout.GetBlockCacheSize(), 464640u);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(0, "attention").k_offset, indexer_per_layer);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(1, "indexer").k_offset, indexer_per_layer + attn_per_layer);
+
+  const int32_t block_rows = Glm5Int8BlockRows(layout.GetBlockCacheSize(), Glm5Int8MixedTokenBytes(kv_lora_rank));
+  EXPECT_EQ(block_rows, 880);
+  EXPECT_EQ(Glm5Int8PhysicalRow(0, 63, block_rows), 63);
+  EXPECT_EQ(Glm5Int8PhysicalRow(1, 0, block_rows), 880);
+  EXPECT_NE(Glm5Int8PhysicalRow(1, 0, block_rows), 64);
+  // The live sidecar slot is compact. Block 0 stays the dummy page, so it is not added again.
+  EXPECT_EQ(Glm5Int8Slot(1, 0, static_cast<int32_t>(block_token_num)), 64);
+  EXPECT_EQ(Glm5Int8NumSlots(8, static_cast<int64_t>(block_token_num)), 512);
 }
 
 TEST_F(DsaCacheLayoutTest, GetActiveKvCacheTypesReturnsIndexerAndAttention) {

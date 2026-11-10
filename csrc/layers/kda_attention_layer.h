@@ -73,6 +73,11 @@ struct KdaVerifyInputs {
   // Optional DEVICE INT32 [batch]: canonical physical line for context rows,
   // -1 for verification rows. Null selects the kernel without context commits.
   const Tensor* commit_dst_indices{nullptr};
+  // Kunlun builds compact scratch-to-pool row plans from the caller's host mirrors.
+  const int32_t* state_group_base_rows_host{nullptr};
+  size_t state_group_base_rows_host_count{0};
+  const int32_t* commit_dst_indices_host{nullptr};
+  size_t commit_dst_indices_host_count{0};
 };
 
 struct KdaAttentionLayerParameters : public BaseLayerParameters {
@@ -108,6 +113,12 @@ class KdaAttentionLayer : public BaseLayer {
   Status ForwardPrefill(const KdaPrefillInputs& inputs, Tensor* output, const LayerExecContext& exec_ctx = {});
   Status ForwardDecode(const KdaDecodeInputs& inputs, Tensor* output, const LayerExecContext& exec_ctx = {});
   Status ForwardVerify(const KdaVerifyInputs& inputs, Tensor* output, const LayerExecContext& exec_ctx = {});
+#ifdef ENABLE_KUNLUN
+  // Publish the verify chain's conv and SSM rows on a side stream so o_proj can
+  // run on the compute stream. JoinDeferredVerifyPublish waits for that copy.
+  void DeferVerifyPublish();
+  void JoinDeferredVerifyPublish(void* compute_stream);
+#endif
 
  private:
   Status ForwardPacked(const KdaAttentionInputs& inputs, bool decode, Tensor* output,
@@ -123,6 +134,25 @@ class KdaAttentionLayer : public BaseLayer {
   std::vector<int32_t> prefill_initial_i32_;
 #ifdef ENABLE_KUNLUN
   Tensor decode_constants_;  // Immutable decode cu_seqlens; never used as scratch.
+  Tensor verify_ids_;        // Compact batch positions, independent of physical state groups.
+  Tensor verify_cu_;
+  Tensor verify_rows_;
+  Tensor verify_commit_;
+  std::vector<int32_t> verify_cu_host_;
+  std::vector<int32_t> verify_rows_host_;
+  std::vector<int32_t> verify_commit_host_;
+  size_t verify_capacity_{0};
+  bool defer_verify_publish_{false};
+  // Publish of verify state off the compute stream. Owned by the layer, so two layers (or the MTP draft and the
+  // main forward) never share one pending event pair, and the side stream is released with the layer.
+  struct Publish {
+    void* side{nullptr};
+    void* ready{nullptr};
+    void* done{nullptr};
+    bool pending{false};
+  } publish_;
+  // Create the publish stream/events on first use; returns -1 (and stays closed) on failure.
+  int OpenPublish();
 #endif
   // Conv weight already cast to bf16. xsglang caches the same object
   // (kda_backend.py::_cached_weight_cast): the weight never changes after load,

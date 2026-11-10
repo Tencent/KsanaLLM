@@ -7,6 +7,7 @@
 #include <string>
 #include <unordered_set>
 
+#include "fmt/format.h"
 #include "runtime/executor_infer_request.h"
 #include "runtime/generation_controller.h"
 #include "runtime/schedule_output.h"
@@ -71,11 +72,34 @@ void CompositeSpeculativeDecoder::Shutdown() {
   }
 }
 
+void CompositeSpeculativeDecoder::FillMiddlePrefillCache(
+    std::vector<std::shared_ptr<ExecutorInferRequest>>& running_reqs, const std::vector<int64_t>& middle_req_ids,
+    HiddenUnitDeviceBuffer* hidden_unit, std::shared_ptr<ScheduleOutput> schedule_output) {
+  if (middle_req_ids.empty() || hidden_unit == nullptr || schedule_output == nullptr || decoders_.empty()) {
+    return;
+  }
+  std::unordered_set<int64_t> middle_ids(middle_req_ids.begin(), middle_req_ids.end());
+  std::vector<std::shared_ptr<ExecutorInferRequest>> middle_reqs;
+  middle_reqs.reserve(middle_ids.size());
+  for (const auto& req : running_reqs) {
+    if (middle_ids.count(req->req_id) != 0) {
+      middle_reqs.push_back(req);
+    }
+  }
+  for (auto& decoder : decoders_) {
+    const Status fill_status = decoder->FillPrefillCache(middle_reqs, hidden_unit, schedule_output);
+    KLLM_CHECK_WITH_INFO(fill_status.OK(), fmt::format("{}", fill_status.GetMessage()));
+  }
+}
+
 void CompositeSpeculativeDecoder::HandlePostprocess(std::vector<std::shared_ptr<ExecutorInferRequest>>& all_reqs,
                                                     HiddenUnitDeviceBuffer* hidden_unit,
                                                     std::shared_ptr<ScheduleOutput> schedule_output,
                                                     GenerationController* generation_controller,
                                                     const std::vector<int64_t>* frozen_middle_prefill_req_ids) {
+  if (frozen_middle_prefill_req_ids != nullptr && !frozen_middle_prefill_req_ids->empty()) {
+    FillMiddlePrefillCache(all_reqs, *frozen_middle_prefill_req_ids, hidden_unit, schedule_output);
+  }
   std::vector<std::shared_ptr<ExecutorInferRequest>> filtered_reqs;
   auto* running_reqs = &all_reqs;
   if (frozen_middle_prefill_req_ids != nullptr && !frozen_middle_prefill_req_ids->empty()) {

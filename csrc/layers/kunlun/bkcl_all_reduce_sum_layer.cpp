@@ -3,13 +3,30 @@
 ==============================================================================*/
 #include "layers/bkcl_all_reduce_sum_layer.h"
 
+#include "configure/environment.h"
 #include "device/kunlun/bkcl_utils.h"
+#include "device/kunlun/kunlun_device_context_impl.h"
+#include "kernels/kunlun/basic_kernel_wrapper.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
 Status BkclAllReduceSumLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                    std::shared_ptr<Context> context, int rank) {
   BaseLayer::Init(parameters, runtime_config, context, rank);
+  const auto config = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
+  const char* fp32_env = std::getenv("KSANA_GLM_BF16_AR_FP32");
+  // BF16 allreduce is the default for MTP and MTP0. FP32 is an explicit numerical control only, and it changes
+  // the model's numerics, so a value we do not recognize must not silently turn it on.
+  const std::string fp32_value = fp32_env == nullptr ? std::string() : std::string(fp32_env);
+  if (!fp32_value.empty() && fp32_value != "0" && fp32_value != "1") {
+    KLLM_LOG_WARNING << "KSANA_GLM_BF16_AR_FP32 expects 0 or 1, got \"" << fp32_value << "\"; treating it as off";
+  }
+  const bool force_fp32 = fp32_value == "1";
+  reduce_in_fp32_ = config && config->type == "glm5_next" && inter_data_type_ == TYPE_BF16 && force_fp32;
+  if (reduce_in_fp32_) {
+    KLLM_LOG_WARNING << "KSANA_GLM_BF16_AR_FP32=1: GLM5 BF16 allreduce runs in FP32 and changes model numerics";
+  }
   return Status();
 }
 
@@ -26,11 +43,31 @@ Status BkclAllReduceSumLayer::Forward(const std::vector<Tensor>& input_tensors, 
     BKCLDataType dtype = GetBkclDataType(inter_data_type_);
     size_t count = input_tensors[0].GetElementNumber();
 
-    BKCLResult_t ret = bkcl_all_reduce(comm, input_tensors[0].GetPtr<void>(), output_tensors[0].GetPtr<void>(), count,
-                                       dtype, BKCL_ADD, stream);
+    const void* input = input_tensors[0].GetPtr<void>();
+    void* output = output_tensors[0].GetPtr<void>();
+    auto* xctx = static_cast<xpytorch::xpu::api::Context*>(context_->device->ext->GetXpuKernelContext(stream));
+    if (reduce_in_fp32_) {
+      if (reduce_input_fp32_.GetElementNumber() < count) {
+        XPU_CHECK(xpu_wait(stream));
+        reduce_input_fp32_.ReallocateMemory(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {count});
+        reduce_output_fp32_.ReallocateMemory(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {count});
+      }
+      const int rc = XpuCast<bfloat16, float>(xctx, input_tensors[0].GetPtr<bfloat16>(),
+                                              reduce_input_fp32_.GetPtr<float>(), count);
+      if (rc != 0) return Status(RET_INFER_FAILED, "BKCL FP32 input cast failed");
+      input = reduce_input_fp32_.GetPtr<void>();
+      output = reduce_output_fp32_.GetPtr<void>();
+      dtype = BKCL_FLOAT;
+    }
+    BKCLResult_t ret = bkcl_all_reduce(comm, input, output, count, dtype, BKCL_ADD, stream);
     if (ret != BKCL_SUCCESS) {
       KLLM_LOG_ERROR << fmt::format("BKCL allreduce error: {}", GetBKCLErrorString(ret));
       return Status(RetCode::RET_INFER_FAILED, "BKCL allreduce error");
+    }
+    if (reduce_in_fp32_) {
+      const int rc = XpuCast<float, bfloat16>(xctx, reduce_output_fp32_.GetPtr<float>(),
+                                              output_tensors[0].GetPtr<bfloat16>(), count);
+      if (rc != 0) return Status(RET_INFER_FAILED, "BKCL FP32 output cast failed");
     }
   } else {
     MemcpyAsync(output_tensors[0].GetPtr<void>(), input_tensors[0].GetPtr<void>(), input_tensors[0].GetTotalBytes(),

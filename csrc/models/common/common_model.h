@@ -114,7 +114,7 @@ class CommonModel : public BaseModel, public ModelDelegate {
   // --- ModelDelegate interface ---
   ForwardingContext* GetForwardingContext() override;
   void SaveNextStepHiddenBuffer(ForwardingContext& forwarding_context) override;
-  void SaveNextStepNormedHiddenBuffer(ForwardingContext& forwarding_context) override;
+  Status SaveNextStepNormedHiddenBuffer(ForwardingContext& forwarding_context) override;
   Status LmHeadPost(ForwardingContext& forwarding_context, std::shared_ptr<BaseWeight>& base_weight,
                     std::vector<ForwardRequest>& forward_reqs, bool assemble_already_done,
                     std::vector<Tensor>& hidden_buffer_tensors_0) override;

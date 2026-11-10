@@ -37,7 +37,19 @@ size_t DefaultFilterDraftTokens(std::shared_ptr<ExecutorInferRequest> req) {
   size_t draft_hit_num = 0;
   std::vector<int> draft_tokens = req->spec_state.draft_tokens.GetDraftTokens();
 
+  // forwarding_tokens can be shorter than the pending draft count (a rotated request, or postprocess running before
+  // the batch was filled). Subtracting two size_t there underflows to a huge value, and the budget check below then
+  // rejects every draft token: clamp instead of letting unsigned arithmetic decide.
+  const size_t draft_num = req->spec_state.forwarding_tokens_draft_num;
+  const size_t forwarding_tokens = req->forwarding_tokens.size();
+  const size_t consumed_tokens = forwarding_tokens > draft_num ? forwarding_tokens - draft_num : 0;
   for (size_t i = 0; i < draft_tokens.size(); ++i, ++draft_hit_num) {
+    // Acceptance must leave space for the target replacement/bonus within the user's output budget.
+    if (req->sampling_config.max_new_tokens > 0 &&
+        consumed_tokens + i + kStepGenerateTokenNum >=
+            req->input_tokens.size() + static_cast<size_t>(req->sampling_config.max_new_tokens)) {
+      break;
+    }
     if (req->sampling_result_tokens[i] != draft_tokens[i]) {
       break;
     }

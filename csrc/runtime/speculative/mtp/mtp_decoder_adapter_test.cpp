@@ -145,4 +145,70 @@ TEST_F(MtpDecoderAdapterTest, PreMainForwardWithValidDecoderNoSerialization) {
   SUCCEED();
 }
 
+TEST_F(MtpDecoderAdapterTest, VerifyReservesTargetTokenWithinOneAndTwoTokenBudgets) {
+  for (int budget : {1, 2}) {
+    auto req = std::make_shared<ExecutorInferRequest>();
+    req->input_tokens = {1, 2, 3};
+    req->forwarding_tokens = {1, 2, 3, 10, 20};
+    req->spec_state.forwarding_tokens_draft_num = 2;
+    req->spec_state.draft_tokens.mtp = {10, 20};
+    req->sampling_result_tokens = {10, 20, 30};
+    req->sampling_config.max_new_tokens = budget;
+    std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {req};
+    SpecContext ctx = SpecContext::ForVerify(&reqs);
+    adapter_->Verify(ctx);
+    EXPECT_EQ(req->spec_state.accepted_tokens.size(), static_cast<size_t>(budget - 1));
+    EXPECT_EQ(req->generated_tokens, (std::vector<int>{budget == 1 ? 10 : 20}));
+  }
+}
+
+TEST_F(MtpDecoderAdapterTest, VerifyStopsAtFirstMismatchAndUsesCorrespondingTargetToken) {
+  auto req = std::make_shared<ExecutorInferRequest>();
+  req->spec_state.draft_tokens.mtp = {10, 20};
+  req->sampling_result_tokens = {10, 99, 30};
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {req};
+  SpecContext ctx = SpecContext::ForVerify(&reqs);
+  adapter_->Verify(ctx);
+  EXPECT_EQ(req->spec_state.accepted_tokens, (std::vector<int>{10}));
+  EXPECT_EQ(req->generated_tokens, (std::vector<int>{99}));
+}
+
+}  // namespace ksana_llm
+
+namespace ksana_llm {
+
+// FillPrefillCache is the prefill-store entry point added with GLM5 MTP: it must be a no-op unless both a decoder
+// and a request batch are present, and it must surface a missing forward resource as an error instead of silently
+// skipping the store.
+TEST_F(MtpDecoderAdapterTest, FillPrefillCacheWithoutDecoderIsANoOp) {
+  MtpDecoderAdapter adapter(/*mtp_decoder=*/nullptr, /*model_executor=*/nullptr, /*model_sampler=*/nullptr,
+                            /*model_builder=*/nullptr);
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs;
+  reqs.push_back(std::make_shared<ExecutorInferRequest>());
+  EXPECT_TRUE(adapter.FillPrefillCache(reqs, /*hidden_unit=*/nullptr, /*schedule_output=*/nullptr).OK());
+}
+
+TEST_F(MtpDecoderAdapterTest, FillPrefillCacheWithAnEmptyBatchIsANoOp) {
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs;
+  EXPECT_TRUE(adapter_->FillPrefillCache(reqs, /*hidden_unit=*/nullptr, /*schedule_output=*/nullptr).OK());
+}
+
+TEST_F(MtpDecoderAdapterTest, FillPrefillCacheWithoutForwardResourcesFails) {
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs;
+  reqs.push_back(std::make_shared<ExecutorInferRequest>());
+  // The decoder is wired with null dependencies, so a real batch cannot be stored: the adapter must forward the
+  // call (not swallow it) and the decoder must reject it.
+  EXPECT_THROW(adapter_->FillPrefillCache(reqs, /*hidden_unit=*/nullptr, /*schedule_output=*/nullptr),
+               std::runtime_error);
+}
+
+
+// The decoder itself must treat an empty batch as "nothing to store" before touching any forward resource.
+TEST_F(MtpDecoderAdapterTest, DecoderFillPrefillCacheWithAnEmptyBatchIsANoOp) {
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs;
+  EXPECT_TRUE(decoder_->FillPrefillCache(reqs, /*hidden_unit=*/nullptr, /*schedule_output=*/nullptr,
+                                         /*model_executor=*/nullptr, /*model_builder=*/nullptr)
+                  .OK());
+}
+
 }  // namespace ksana_llm

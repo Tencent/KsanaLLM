@@ -26,6 +26,15 @@
 
 namespace xfa = baidu::xpu::xfa;
 
+namespace infer_ops {
+// page_table and cu_seqlens are fixed int32. T1 is the top-k index type.
+template <typename T1, typename T2>
+int transform_index_page_table_prefill(baidu::xpu::api::Context* ctx, const int* page_table, const T1* topk_indices,
+                                       const int* cu_seqlens_q, T2* result, int64_t num_rows, int64_t num_cols,
+                                       int64_t topk, int64_t real_num_tokens, int64_t page_table_is_expanded,
+                                       int64_t bs);
+}  // namespace infer_ops
+
 namespace ksana_llm {
 
 namespace {
@@ -524,6 +533,19 @@ int XpuMlaStorePackedKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* ca
                                         ctx->xpu_stream);
 }
 
+extern "C" int launch_sparse_mla_store_chain_kernel(const uint16_t* packed, uint16_t* cache, const int32_t* block_table,
+                                                    const int32_t* seq_lens, int64_t tokens_per_seq, int64_t batch,
+                                                    int64_t num_blocks, int64_t table_cols, int64_t block_token_num,
+                                                    int64_t kv_lora_rank, int64_t block_stride_elems, void* stream);
+
+int XpuMlaStoreChainKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* cache, const int32_t* block_table,
+                       const int32_t* seq_lens, int64_t tokens_per_seq, int64_t batch, int64_t num_blocks,
+                       int64_t table_cols, int64_t block_token_num, int64_t kv_lora_rank, int64_t block_stride_elems) {
+  return launch_sparse_mla_store_chain_kernel(packed, cache, block_table, seq_lens, tokens_per_seq, batch, num_blocks,
+                                              table_cols, block_token_num, kv_lora_rank, block_stride_elems,
+                                              ctx->xpu_stream);
+}
+
 extern "C" int launch_sparse_mla_prefill_store_kernel(const uint16_t* packed, uint16_t* cache,
                                                       const int32_t* block_table, const int32_t* qlod,
                                                       int64_t tokens, int64_t batch, int64_t num_blocks,
@@ -564,9 +586,85 @@ int XpuMlaStorePrefillKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* c
                                                        prefix_lod, ctx->xpu_stream);
 }
 
+extern "C" int launch_glm5_int8_prefill_loc_kernel(int32_t* loc, const int32_t* block_table, const int32_t* qlod,
+                                                   const uint64_t* prefix_lod, int64_t tokens, int64_t batch,
+                                                   int64_t num_blocks, int64_t table_cols, int64_t block_tokens,
+                                                   void* stream);
+extern "C" int launch_glm5_int8_decode_loc_kernel(int32_t* loc, const int32_t* block_table, const int32_t* seq_lens,
+                                                  int64_t batch, int64_t num_blocks, int64_t table_cols,
+                                                  int64_t block_tokens, void* stream);
+extern "C" int launch_glm5_int8_paged_indices_kernel(const int32_t* local, int32_t* physical,
+                                                    const int32_t* block_table, const int32_t* qlod,
+                                                    const int32_t* kvlod, int64_t queries, int64_t width,
+                                                    int64_t out_width, int64_t batch, int64_t table_cols,
+                                                    int64_t block_tokens, int64_t num_blocks, void* stream);
+extern "C" int launch_glm5_int8_dequant_gather_kernel(const int8_t* cache, uint16_t* dense, const int32_t* block_table,
+                                                     const int32_t* kvlod, int64_t batch, int64_t table_cols,
+                                                     int64_t block_tokens, int64_t num_blocks, int64_t kv_lora,
+                                                     void* stream);
+extern "C" int launch_glm5_int8_expand_slots_kernel(int32_t* slots, const int32_t* block_table, const int32_t* kvlod,
+                                                   int64_t batch, int64_t num_cols, int64_t table_cols,
+                                                   int64_t block_tokens, int64_t num_blocks, void* stream);
+extern "C" int launch_glm5_int8_fold_slots_kernel(const int32_t* in, int32_t* out, int64_t rows, int64_t in_width,
+                                                 int64_t out_width, int64_t num_slots, void* stream);
+extern "C" int launch_glm5_int8_zero_bytes_kernel(uint8_t* dst, int64_t bytes, void* stream);
 extern "C" int launch_sparse_mla_global_indices_kernel(const int32_t* local, int32_t* global, const int32_t* qlod,
                                                        const int32_t* kvlod, int64_t queries, int64_t width,
                                                        int64_t batch, void* stream);
+
+int XpuGlm5Int8PrefillLoc(void* stream, int32_t* loc, const int32_t* block_table, const int32_t* qlod,
+                          const uint64_t* prefix_lod, int64_t tokens, int64_t batch, int64_t num_blocks,
+                          int64_t table_cols, int64_t block_tokens) {
+  if (loc == nullptr || block_table == nullptr || qlod == nullptr || tokens <= 0 || batch <= 0 || num_blocks <= 1 ||
+      block_tokens <= 0) {
+    return -1;
+  }
+  return launch_glm5_int8_prefill_loc_kernel(loc, block_table, qlod, prefix_lod, tokens, batch, num_blocks, table_cols,
+                                             block_tokens, stream);
+}
+
+int XpuGlm5Int8DecodeLoc(void* stream, int32_t* loc, const int32_t* block_table, const int32_t* seq_lens, int64_t batch,
+                         int64_t num_blocks, int64_t table_cols, int64_t block_tokens) {
+  if (loc == nullptr || block_table == nullptr || seq_lens == nullptr || batch <= 0 || num_blocks <= 1 ||
+      block_tokens <= 0) {
+    return -1;
+  }
+  return launch_glm5_int8_decode_loc_kernel(loc, block_table, seq_lens, batch, num_blocks, table_cols, block_tokens,
+                                            stream);
+}
+
+int XpuGlm5Int8PagedIndices(void* stream, const int32_t* local, int32_t* physical, const int32_t* block_table,
+                            const int32_t* qlod, const int32_t* kvlod, int64_t queries, int64_t width, int64_t batch,
+                            int64_t table_cols, int64_t block_tokens, int64_t num_blocks, int64_t out_width) {
+  if (local == nullptr || physical == nullptr || local == physical || block_table == nullptr || qlod == nullptr ||
+      kvlod == nullptr || queries <= 0 || width <= 0 || batch <= 0 || num_blocks <= 1 || block_tokens <= 0) {
+    return -1;
+  }
+  if (out_width == 0) out_width = width;
+  // Never widen a caller-supplied width: the caller sized `physical` with it.
+  if (out_width < width) return -1;
+  return launch_glm5_int8_paged_indices_kernel(local, physical, block_table, qlod, kvlod, queries, width, out_width,
+                                              batch, table_cols, block_tokens, num_blocks, stream);
+}
+
+int XpuGlm5Int8DequantGather(void* stream, const int8_t* cache, uint16_t* dense, const int32_t* block_table,
+                             const int32_t* kvlod, int64_t batch, int64_t table_cols, int64_t block_tokens,
+                             int64_t num_blocks, int64_t kv_lora) {
+  if (cache == nullptr || dense == nullptr || block_table == nullptr || kvlod == nullptr || batch <= 0 ||
+      kv_lora <= 0 || kv_lora % 128 != 0 || num_blocks <= 1 || block_tokens <= 0) {
+    return -1;
+  }
+  return launch_glm5_int8_dequant_gather_kernel(cache, dense, block_table, kvlod, batch, table_cols, block_tokens,
+                                                num_blocks, kv_lora, stream);
+}
+
+int XpuGlm5Int8FoldSlots(void* stream, const int32_t* in, int32_t* out, int64_t rows, int64_t in_width,
+                         int64_t out_width, int64_t num_slots) {
+  if (in == nullptr || out == nullptr || rows <= 0 || in_width <= 0 || out_width < in_width || num_slots <= 0) {
+    return -1;
+  }
+  return launch_glm5_int8_fold_slots_kernel(in, out, rows, in_width, out_width, num_slots, stream);
+}
 
 int XpuMlaGlobalIndices(void* stream, const int32_t* local, int32_t* global, const int32_t* qlod, const int32_t* kvlod,
                         int64_t queries, int64_t width, int64_t batch) {

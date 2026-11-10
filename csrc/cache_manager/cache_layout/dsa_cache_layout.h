@@ -4,6 +4,7 @@
 #pragma once
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
+#include "cache_manager/cache_layout/glm5_int8_kv.h"
 #include "configure/schedule_config_parser.h"
 
 namespace ksana_llm {
@@ -106,7 +107,16 @@ class DsaBlockCacheLayout : public BaseBlockCacheLayout {
     // The mla part.
     size_t key_value_head_bytes;
     const DataType& mla_kv_cache_dtype = runtime_config.attn_backend_config.kv_cache_dtype;
-    if (mla_kv_cache_dtype == TYPE_FP8_DS_MLA) {
+    // Snapshot the decision so the row width this layout was sized with is recorded here. The layers still read
+    // the process-wide switch; Glm5Int8KvResolve warns if it is re-resolved after this point, which is what keeps
+    // the two views consistent. Wiring the layers onto this member is a follow-up, so do not read it as done.
+    is_int8_mixed_ =
+        Glm5Int8KvEnabled() && Glm5Int8MixedApplies(model_config.mla->kv_lora_rank, model_config.mla->qk_rope_head_dim);
+    if (is_int8_mixed_) {
+      // [int8 latent | fp32 scales]. Rope is absent. The block still holds every
+      // layer; only this attention region shrinks.
+      key_value_head_bytes = Glm5Int8MixedTokenBytes(model_config.mla->kv_lora_rank);
+    } else if (mla_kv_cache_dtype == TYPE_FP8_DS_MLA) {
       // the layer cache layout is:
       // [key/value:
       //             block_token_num x (kv_lora_rank<fp8 quant> +
@@ -137,6 +147,9 @@ class DsaBlockCacheLayout : public BaseBlockCacheLayout {
 
  private:
   size_t block_cache_size_ = 0;
+  // Snapshot of the GLM5 int8 mixed-cache decision, taken while sizing the layers. Everything downstream reads
+  // this instead of the process-wide switch, so the row width always matches what was allocated.
+  bool is_int8_mixed_ = false;
   std::vector<std::shared_ptr<DsaLayerCacheLayout>> layer_cache_layouts_;
 };
 

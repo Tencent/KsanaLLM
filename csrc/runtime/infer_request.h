@@ -493,6 +493,10 @@ class InferRequest {
 
   // Incremental decoded str used in stop strings
   std::string incremental_decoded_str;
+  // Generated tokens already folded into incremental_decoded_str, and whether that text ended on a complete
+  // character. A multibyte character split across steps forces the next check to re-decode the whole suffix.
+  size_t incremental_decoded_token_num = 0;
+  bool incremental_decoded_complete = true;
 
   // The number of tokens that have been computed.
   size_t computed_token_num = 0;

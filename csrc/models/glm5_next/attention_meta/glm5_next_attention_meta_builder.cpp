@@ -8,12 +8,16 @@
 
 #include <algorithm>
 #include <limits>
+#include <vector>
 
+#include "cache_manager/cache_layout/glm5_int8_kv.h"
 #include "configure/environment.h"
 #include "device/device_types.h"
+#include "device/device_utils.h"
 #include "layers/kpool_types.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "utils/logger.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -51,6 +55,84 @@ void InitKpoolBasePointersIfNeeded(Glm5NextSharedAttentionMeta& glm5_shared) {
   }
 }
 
+#ifdef ENABLE_KUNLUN
+// Point each DSA layer at its own contiguous [num_slots, 528] region. KDA slots
+// stay null. The slab and the indexer pointer table are left alone.
+void InstallGlm5Int8AttentionPool(Glm5NextSharedAttentionMeta& shared, const AttentionBuilderConfig& config) {
+  if (!Glm5Int8KvEnabled() || shared.int8_attention_pool_ready || !shared.layer_kv_cache_ptr_initialized) {
+    return;
+  }
+  KLLM_CHECK_WITH_INFO(config.model_config.mla != nullptr, "GLM5 int8 attention pool requires MLA");
+  KLLM_CHECK_WITH_INFO(
+      Glm5Int8MixedApplies(config.model_config.mla->kv_lora_rank, config.model_config.mla->qk_rope_head_dim),
+      "GLM5 int8 attention pool requires rope 0 and a 128-aligned latent");
+  const int64_t block_tokens = static_cast<int64_t>(config.runtime_config.attn_backend_config.block_token_num);
+  KLLM_CHECK_WITH_INFO(block_tokens == 64, "GLM5 int8 attention pool requires 64-token blocks");
+
+  CacheManagerConfig cache_cfg;
+  KLLM_CHECK_WITH_INFO(Singleton<Environment>::GetInstance()->GetCacheManagerConfig(cache_cfg).OK() &&
+                           cache_cfg.kunlun_dummy_block_num >= 1,
+                       "GLM5 int8 attention pool requires kunlun_dummy_block_num >= 1");
+
+  const auto offsets_it = config.kv_cache_layer_offsets.find("attention");
+  KLLM_CHECK_WITH_INFO(offsets_it != config.kv_cache_layer_offsets.end(),
+                       "GLM5 int8 attention pool is missing attention offsets");
+  const int layers = static_cast<int>((shared.layer_kv_cache_ptr.GetElementNumber() - 1) / 2);
+  KLLM_CHECK_WITH_INFO(layers > 0 && static_cast<int>(offsets_it->second.size()) >= layers,
+                       "GLM5 int8 attention pointer table does not match the attention offsets");
+
+  int64_t* table = shared.layer_kv_cache_ptr.GetPtr<int64_t>();
+  const int64_t num_blocks = table[0];
+  KLLM_CHECK_WITH_INFO(num_blocks > 1, "GLM5 int8 attention pool needs the dummy block plus a live block");
+  const int64_t num_slots = Glm5Int8NumSlots(num_blocks, block_tokens);
+  const size_t token_bytes = Glm5Int8MixedTokenBytes(config.model_config.mla->kv_lora_rank);
+  KLLM_CHECK_WITH_INFO(token_bytes == 528, "GLM5 int8 attention row must be 528 bytes");
+
+  std::vector<int> dsa_layers;
+  dsa_layers.reserve(static_cast<size_t>(layers));
+  for (int layer = 0; layer < layers; ++layer) {
+    // Non-full KDA layers are stored with a zero attention offset. A DSA layer's
+    // attention region sits after its indexer, so the offset is nonzero.
+    if (offsets_it->second[static_cast<size_t>(layer)].k_offset != 0) {
+      dsa_layers.push_back(layer);
+    }
+  }
+  KLLM_CHECK_WITH_INFO(!dsa_layers.empty(), "GLM5 int8 attention pool found no DSA layers");
+
+  const size_t layer_bytes = static_cast<size_t>(num_slots) * token_bytes;
+  const size_t bytes = dsa_layers.size() * layer_bytes;
+  // MTP draft runs on another ModelInput, so the pool has to be the same storage or the draft reads an empty
+  // cache. It is owned by the shared attention meta (one per model, outlives every layer and every ModelInput
+  // slot) rather than a process-lifetime static, so its lifetime follows the model and the destructor order is
+  // no longer tied to static teardown. A geometry change is a configuration error: this builder cannot report a
+  // Status (the Build override returns void), so it stays a hard failure with the offending numbers in it.
+  Tensor& pool = shared.int8_attention_pool;
+  KLLM_CHECK_WITH_INFO(pool.GetPtr<void>(false) == nullptr ||
+                           (shared.int8_attention_pool_blocks == num_blocks && pool.GetTotalBytes() == bytes),
+                       fmt::format("GLM5 int8 sidecar pool geometry changed: blocks {} -> {}, bytes {} -> {}",
+                                   shared.int8_attention_pool_blocks, num_blocks, pool.GetTotalBytes(), bytes));
+  if (pool.GetPtr<void>(false) == nullptr) {
+    pool = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {bytes});
+    Memset(pool.GetPtr<void>(), 0, bytes);
+    shared.int8_attention_pool_blocks = num_blocks;
+    KLLM_LOG_INFO << fmt::format("GLM5 int8 sidecar attention pool: dsa_layers={} blocks={} slots={} bytes={}",
+                                 dsa_layers.size(), num_blocks, num_slots, bytes);
+  }
+  uint8_t* base = shared.int8_attention_pool.GetPtr<uint8_t>();
+  for (int layer = 0; layer < layers; ++layer) {
+    table[1 + layer * 2] = 0;
+    table[1 + layer * 2 + 1] = 0;
+  }
+  for (size_t ordinal = 0; ordinal < dsa_layers.size(); ++ordinal) {
+    const int layer = dsa_layers[ordinal];
+    const int64_t layer_base = reinterpret_cast<int64_t>(base + ordinal * layer_bytes);
+    table[1 + layer * 2] = layer_base;
+    table[1 + layer * 2 + 1] = layer_base;
+  }
+  shared.int8_attention_pool_ready = true;
+}
+#endif
+
 }  // namespace
 
 // ── Flash builder ──────────────────────────────────────────────────────────
@@ -62,6 +144,9 @@ void Glm5NextFlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, SharedAt
 
   auto& glm5_shared = static_cast<Glm5NextSharedAttentionMeta&>(shared_meta);
   InitKpoolBasePointersIfNeeded(glm5_shared);
+#ifdef ENABLE_KUNLUN
+  InstallGlm5Int8AttentionPool(glm5_shared, config_);
+#endif
 
   auto& glm5_meta = static_cast<Glm5NextFlashAttentionMeta&>(meta);
   PrepareKpoolPlan(glm5_meta, glm5_shared);
@@ -321,9 +406,27 @@ void Glm5NextFlashAttentionMetaBuilder::PrepareKpoolSeqLens(Glm5NextFlashAttenti
   const int page_stride = std::max((max_seq + kKpoolPageSize - 1) / kKpoolPageSize, 1);
   const size_t requests = meta.dp_reqs.size();
   std::vector<int32_t> pages_host(requests * static_cast<size_t>(page_stride));
+  // INT8 attention gathers physical slots. fast_topk_transform_expand already
+  // does `page_table[t/64] * 64 + t%64`, so the page table has to be the block
+  // id. An identity table forces a second full-history transform (21ms on an
+  // 8192x32k chunk, more than the INT8 kernel saves over BF16).
+  const bool physical_pages = Glm5Int8KvEnabled();
+  int table_cols = 0;
+  if (physical_pages) {
+    KLLM_CHECK_WITH_INFO(meta.block_table.shape.size() == 2,
+                         "GLM5 int8 kpool page table needs the attention block table");
+    table_cols = static_cast<int>(meta.block_table.shape[1]);
+    KLLM_CHECK_WITH_INFO(meta.block_table_host.size() >= requests * static_cast<size_t>(table_cols),
+                         "GLM5 int8 block table is shorter than the kpool page table");
+  }
   for (size_t seq = 0; seq < requests; ++seq) {
     for (int page = 0; page < page_stride; ++page) {
-      pages_host[seq * static_cast<size_t>(page_stride) + page] = page;
+      int32_t value = page;
+      if (physical_pages) {
+        const int32_t blk = page < table_cols ? meta.block_table_host[seq * static_cast<size_t>(table_cols) + page] : 0;
+        value = blk > 0 ? blk : 0;
+      }
+      pages_host[seq * static_cast<size_t>(page_stride) + page] = value;
     }
   }
   meta.kpool.kpool_pages_tensor = glm5_shared.kpool.kpool_pages_tensor.GetView(
@@ -374,6 +477,9 @@ void Glm5NextPagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, SharedAt
 
   auto& glm5_shared = static_cast<Glm5NextSharedAttentionMeta&>(shared_meta);
   InitKpoolBasePointersIfNeeded(glm5_shared);
+#ifdef ENABLE_KUNLUN
+  InstallGlm5Int8AttentionPool(glm5_shared, config_);
+#endif
 
   auto& glm5_meta = static_cast<Glm5NextPagedAttentionMeta&>(meta);
   if (meta.q_seq_len == 1) {
@@ -383,9 +489,17 @@ void Glm5NextPagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, SharedAt
   }
   PrepareKpoolSeqLens(glm5_meta, glm5_shared);
 #ifdef ENABLE_KUNLUN
+  glm5_meta.kpool.kunlun_kpool_verify.clear();
   if (meta.q_seq_len == 1 && !meta.dp_reqs.empty()) {
     PrepareSparseMlaDecode(glm5_meta, glm5_shared);
     PrepareKpoolDecode(glm5_meta, glm5_shared);
+  } else if (meta.q_seq_len > 1) {
+    const size_t visible_limit = config_.model_config.dsa->index_topk + config_.model_config.dsa->index_kpool - 1;
+    if (std::any_of(meta.dp_reqs.begin(), meta.dp_reqs.end(), [visible_limit](const auto* req) {
+          return req->forwarding_tokens->size() > visible_limit;
+        })) {
+      PrepareKpoolDecode(glm5_meta, glm5_shared);
+    }
   }
 #endif
 }
@@ -413,10 +527,15 @@ void Glm5NextPagedAttentionMetaBuilder::PrepareSparseMlaDecode(Glm5NextPagedAtte
   KLLM_CHECK_WITH_INFO(max_seq <= (std::numeric_limits<size_t>::max() / sizeof(uint16_t) / kv_rank - 1) / max_batch,
                        "GLM sparse decode workspace capacity overflows");
   const std::vector<size_t> workspace_shape{max_batch * max_seq + 1, kv_rank};
-  if (workspace.GetPtr<void>(false) == nullptr) {
-    workspace = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, workspace_shape);
+  // INT8 decode gathers top-k slots from the sidecar. It does not materialize
+  // this BF16 copy of the full history.
+  const bool int8_kv = Glm5Int8KvEnabled();
+  if (!int8_kv) {
+    if (workspace.GetPtr<void>(false) == nullptr) {
+      workspace = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, workspace_shape);
+    }
+    KLLM_CHECK_WITH_INFO(workspace.shape == workspace_shape, "GLM sparse decode shared workspace geometry changed");
   }
-  KLLM_CHECK_WITH_INFO(workspace.shape == workspace_shape, "GLM sparse decode shared workspace geometry changed");
   auto& backing = glm5_shared.kpool.kunlun_sparse_decode[batch];
   if (backing.max_seq_len == 0) {
     backing.lod_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2 * (batch + 1)});
@@ -426,7 +545,9 @@ void Glm5NextPagedAttentionMetaBuilder::PrepareSparseMlaDecode(Glm5NextPagedAtte
     backing.table_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {batch, table_cols});
     backing.table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {batch, table_cols});
     // Row 0 is a zero padding sink. The paged cache layout itself is unchanged.
-    backing.dense_kv = workspace.GetView({batch * max_seq + 1, kv_rank}, 0);
+    if (!int8_kv) {
+      backing.dense_kv = workspace.GetView({batch * max_seq + 1, kv_rank}, 0);
+    }
     // Match the actual Kunlun producer row width: XFA requires even topk, not
     // the CUDA flash_mla align64 storage width. packed_indices stays 2051 wide.
     const size_t index_cols = DivRoundUp(static_cast<size_t>(config_.model_config.dsa->index_topk +
@@ -473,14 +594,34 @@ void Glm5NextPagedAttentionMetaBuilder::PrepareSparseMlaDecode(Glm5NextPagedAtte
 void Glm5NextPagedAttentionMetaBuilder::PrepareKpoolDecode(Glm5NextPagedAttentionMeta& meta,
                                                            Glm5NextSharedAttentionMeta& glm5_shared) {
   const size_t batch = meta.dp_reqs.size();
+  if (meta.q_seq_len == 1) {
+    auto& b = glm5_shared.kpool.kunlun_kpool_decode[batch];
+    PrepareKpoolDecodeStep(meta, glm5_shared, b, 0);
+    meta.kpool.kunlun_kpool_decode = b;
+    return;
+  }
+  auto& queries = glm5_shared.kpool.kunlun_kpool_verify[{batch, meta.q_seq_len}];
+  queries.resize(meta.q_seq_len);
+  for (size_t t = 0; t < meta.q_seq_len; ++t) {
+    PrepareKpoolDecodeStep(meta, glm5_shared, queries[t], t);
+  }
+  meta.kpool.kunlun_kpool_verify = queries;
+}
+
+void Glm5NextPagedAttentionMetaBuilder::PrepareKpoolDecodeStep(Glm5NextPagedAttentionMeta& meta,
+                                                               Glm5NextSharedAttentionMeta& glm5_shared,
+                                                               KunlunKpoolDecodeMeta& b, size_t t) {
+  const size_t batch = meta.dp_reqs.size();
   const auto* dsa = config_.model_config.dsa;
   const size_t max_seq = config_.runtime_config.max_seq_len;
   const size_t block_tokens = config_.runtime_config.attn_backend_config.block_token_num;
   const size_t max_req = glm5_shared.kpool.dsa_kpool_state_buffer.shape[0];
+  const size_t q_len = meta.q_seq_len;
+  const auto& state_indices = q_len == 1 ? meta.kpool.kpool_state_indices_host : meta.kpool.kpool_write_req_host;
   KLLM_CHECK_WITH_INFO(batch > 0 && dsa != nullptr && dsa->index_kpool == 4 && dsa->index_head_dim == 128 &&
                            dsa->index_topk == 2048 && dsa->index_n_heads > 0 && block_tokens == 64 && max_req > 0 &&
-                           meta.kpool.kpool_state_indices_host.size() == batch &&
-                           meta.kpool.kunlun_sparse_decode.max_seq_len == max_seq,
+                           state_indices.size() == batch &&
+                           (q_len > 1 || meta.kpool.kunlun_sparse_decode.max_seq_len == max_seq),
                        fmt::format("GLM kpool decode metadata geometry is invalid: index_kpool={} index_head_dim={} "
                                    "index_topk={} block_token_num={} batch={} max_req={} max_seq={}",
                                    dsa->index_kpool, dsa->index_head_dim, dsa->index_topk, block_tokens, batch, max_req,
@@ -515,7 +656,6 @@ void Glm5NextPagedAttentionMetaBuilder::PrepareKpoolDecode(Glm5NextPagedAttentio
   KLLM_CHECK_WITH_INFO(kpool_gathered_pools_capacity_ == max_pools && kpool_gathered_batch_capacity_ >= batch &&
                            kpool_gathered_backing_.shape == gathered_shape,
                        "GLM kpool decode gather backing capacity changed");
-  auto& b = glm5_shared.kpool.kunlun_kpool_decode[batch];
   if (b.max_seq_len == 0) {
     const auto host = MemoryLocation::LOCATION_HOST;
     b.params_host = Tensor(host, TYPE_INT64, {3 * batch});
@@ -526,6 +666,10 @@ void Glm5NextPagedAttentionMetaBuilder::PrepareKpoolDecode(Glm5NextPagedAttentio
     b.meta = Tensor(device, TYPE_INT32, {4 * batch + 2});
     b.score_loc_host = Tensor(host, TYPE_INT64, {batch, max_pools});
     b.score_loc = Tensor(device, TYPE_INT64, {batch, max_pools});
+    if (q_len > 1) {
+      b.seq_lens_host = Tensor(host, TYPE_INT32, {batch});
+      b.seq_lens = Tensor(device, TYPE_INT32, {batch});
+    }
     b.pages = Tensor(device, TYPE_INT32, {batch, page_stride});
     b.tail_k = Tensor(device, TYPE_BF16, {max_req, tail_size, 128});
     b.tail_score = Tensor(device, TYPE_BF16, {max_req, tail_size, 128});
@@ -556,8 +700,9 @@ void Glm5NextPagedAttentionMetaBuilder::PrepareKpoolDecode(Glm5NextPagedAttentio
   score_lod[0] = 0;
   for (size_t row = 0; row < batch; ++row) {
     const auto* req = meta.dp_reqs[row];
-    const int slot = meta.kpool.kpool_state_indices_host[row];
-    const size_t len = req->forwarding_tokens->size();
+    const int slot = state_indices[row];
+    const size_t len = req->forwarding_tokens->size() - q_len + t + 1;
+    if (q_len > 1) b.seq_lens_host.GetPtr<int32_t>()[row] = static_cast<int32_t>(len);
     KLLM_CHECK_WITH_INFO(slot >= 0 && static_cast<size_t>(slot) < max_req && len > 0 && len <= max_seq &&
                              req->atb_kv_cache_base_blk_ids.size() >= DivRoundUp(len, block_tokens),
                          "GLM kpool decode state slot, length or block table is invalid");
@@ -589,8 +734,12 @@ void Glm5NextPagedAttentionMetaBuilder::PrepareKpoolDecode(Glm5NextPagedAttentio
   MemcpyAsync(b.table.GetPtr<void>(), table, b.table_host.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d);
   MemcpyAsync(b.meta.GetPtr<void>(), pools, b.meta_host.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d);
   MemcpyAsync(b.score_loc.GetPtr<void>(), score_loc, b.score_loc_host.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d);
-  b.seq_lens = meta.kpool.kunlun_sparse_decode.seq_lens;
-  meta.kpool.kunlun_kpool_decode = b;
+  if (q_len > 1) {
+    MemcpyAsync(b.seq_lens.GetPtr<void>(), b.seq_lens_host.GetPtr<void>(), b.seq_lens_host.GetTotalBytes(),
+                MEMCPY_HOST_TO_DEVICE, h2d);
+  } else {
+    b.seq_lens = meta.kpool.kunlun_sparse_decode.seq_lens;
+  }
 }
 #endif
 

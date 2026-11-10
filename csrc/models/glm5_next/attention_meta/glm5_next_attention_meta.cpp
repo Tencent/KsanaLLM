@@ -16,7 +16,8 @@
 namespace ksana_llm {
 
 void Glm5NextSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer_num_on_node_param, int rank,
-                                       std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
+                                       std::shared_ptr<BaseModelCacheLayout> block_cache_layout,
+                                       bool allocate_mamba_state) {
   const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
   // Glm5Next kpool path assumes a real pool size; enforced once here so the
   // builders can rely on it unconditionally.
@@ -24,7 +25,8 @@ void Glm5NextSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int 
                        "Glm5NextSharedAttentionMeta requires dsa->index_kpool > 1.");
 
   // Initialize mamba/KDA state (inherited from KimiK3).
-  KimiK3SharedAttentionMeta::Init(runtime_config, layer_num_on_node_param, rank, block_cache_layout);
+  KimiK3SharedAttentionMeta::Init(runtime_config, layer_num_on_node_param, rank, block_cache_layout,
+                                  allocate_mamba_state);
 
   const size_t max_batch_size = runtime_config.max_batch_size;
   const size_t max_token_num = runtime_config.max_step_token_num;
