@@ -281,9 +281,7 @@ class RequestConverter:
         structured_output_regex = getattr(request, 'structured_output_regex',
                                           None)
         if model_tool_structural_tag is not None:
-            # Model-native tool protocols must take precedence over the legacy
-            # generic JSON wrapper and response_format.  The structural tag
-            # already describes the complete text/tool choice state machine.
+            # auto 的 JSON 正文格式已在启用判断中排除；保留 builder 的完整协议。
             config["enable_structured_output"] = True
             config["structural_tag"] = model_tool_structural_tag
         elif response_format is not None and response_format.type != "text":
@@ -401,6 +399,8 @@ class RequestConverter:
                     "anyOf": [get_tool_schema(tool) for tool in tools]
                 }
             }
+            if getattr(request, "parallel_tool_calls", True) is False:
+                json_schema["maxItems"] = 1
             json_schema_defs = get_tool_schema_defs(tools)
             if json_schema_defs:
                 json_schema["$defs"] = json_schema_defs

@@ -202,8 +202,9 @@ CLI help 中的枚举可能滞后；Reviewer 应以 manager decorator 注册为�
 | `tool_choice` | 输出解析 | 生成约束 |
 | --- | --- | --- |
 | `none` | 跳过 Tool Parser；Reasoning Parser 仍可工作 | 不创建 tool 约束 |
-| `auto`/省略，全部 tool 非 strict | 使用模型 Tool Parser 识别自然生成的调用 | 不创建模型 Structural Tag |
-| `auto`/省略，至少一个 `strict: true` | 使用模型 Tool Parser | Parser 有映射时创建“正文或工具调用”的模型原生 Structural Tag |
+| `auto`/省略，有 JSON `response_format` | 使用模型 Tool Parser | 使用正文 JSON 文法，不叠加工具 strict 或调用次数文法 |
+| `auto`/省略，没有 JSON `response_format`，全部 tool 非 strict | 使用模型 Tool Parser | `parallel_tool_calls=false` 且 Parser 有映射时主动创建模型 Structural Tag；其它值保持原行为 |
+| `auto`/省略，没有 JSON `response_format`，至少一个 `strict: true` | 使用模型 Tool Parser | Parser 有映射时创建允许自由正文及工具调用的模型原生 Structural Tag |
 | `required` | 必须返回工具调用 | 有映射时用模型原生 Structural Tag；无映射时走 legacy generic JSON 约束 |
 | named choice | 返回指定函数 | 有映射时只保留指定函数的模型原生 Structural Tag；无映射时约束指定函数参数 JSON |
 
@@ -214,7 +215,7 @@ CLI help 中的枚举可能滞后；Reviewer 应以 manager decorator 注册为�
 - `strict: true`：arguments 嵌入对应 Schema；
 - `strict: false`：仍约束模型工具协议边界，但 body 不按声明 Schema 限制；
 - mixed strict/non-strict tools 可出现在同一个 Structural Tag 中；
-- `parallel_tool_calls=false` 会收紧 Kimi-K3 builder 的调用次数。
+- 使用原生工具文法时，`parallel_tool_calls=false` 独立限制每个 choice 最多一次调用；K3 和固定版本 XGrammar builder 均收紧文法。Serving 的非流式及全部流式出口继续统一过滤调用次数，包括未使用原生工具文法的请求。
 
 生成结束后，模型原生 Structural Tag 的输出仍是完整模型协议，必须交给对应 Tool Parser；不能把它当成裸 JSON 直接解析。
 
@@ -227,7 +228,7 @@ CLI help 中的枚举可能滞后；Reviewer 应以 manager decorator 注册为�
 
 `RequestConverter._build_sampling_config()` 当前优先级为：
 
-1. 符合资格的模型原生 Tool Structural Tag；
+1. 符合资格的模型原生 Tool Structural Tag：auto 的 `response_format=json_object/json_schema` 优先；用户通过 `response_format=structural_tag` 提供的文法保留，`structured_outputs.structural_tag` 仅在 `response_format` 缺省或为 `text` 时选中。其它扩展正文格式保持工具优先。required/named 有映射时仍优先工具协议。选中工具文法后直接使用 builder 的完整结果，不与正文文法组合；
 2. 非 `text` 的 `response_format`；
 3. `structured_outputs`；
 4. legacy `structured_output_regex`；
@@ -238,6 +239,41 @@ CLI help 中的枚举可能滞后；Reviewer 应以 manager decorator 注册为�
 Legacy 顶层 `structural_tag` 会在后续扩展参数阶段直接写入 `sampling_config`，且不会自动开启开关，还可能覆盖前面选中的 tag。新调用方不要把它与 `response_format`、`structured_outputs` 或 tools 混用；Reviewer 应把这种组合视为待澄清的歧义输入。
 
 C++ `SamplingConfig::VerifyArgs()` 要求 `json_schema`、`regex`、`grammar`、`structural_tag` 最多一个非空。Python 层新增入口时也必须保持这个不变量。
+
+### auto 请求的 JSON 正文与工具约束
+
+`response_format=json_object/json_schema` 约束正文，`tools[].function.strict`
+约束工具参数，`parallel_tool_calls` 控制工具调用次数。auto 请求同时提供这些字段时，
+KsanaLLM 优先使用正文 JSON 文法，避免用户仅调整工具 strict 或并行开关就失去正文格式约束。
+`response_format=text` 不启用 JSON 正文约束。
+
+auto 同时传 `response_format={"type":"json_object"}` 和
+`structured_outputs.structural_tag` 时，选择正文 JSON 文法，用户 Structural Tag 不参与约束；
+`response_format=json_schema` 同理。只有 `response_format` 缺省或为 `text` 时，
+才使用 `structured_outputs.structural_tag`。这些入口不会合并文法。
+
+以下比较固定为 `tool_choice=auto`、存在可用模型原生工具文法，未写 parallel 时默认允许并行。
+表格描述生成阶段实际使用的文法，四种请求均接受。
+
+| 请求组合 | vLLM 通用 DelegatingParser | SGLang 普通 K3/DeepSeek 路径 | KsanaLLM |
+| --- | --- | --- | --- |
+| JSON response_format + strict=true + parallel=false | JSON 正文或 strict 工具分支，工具最多一次 | 正文 JSON 优先，不叠加工具文法 | 正文 JSON 优先，不叠加工具文法 |
+| JSON response_format + strict=true | JSON 正文或 strict 工具分支，允许并行 | 正文 JSON 优先，不叠加工具文法 | 正文 JSON 优先，不叠加工具文法 |
+| JSON response_format + parallel=false，工具非 strict | 只使用正文 JSON 文法 | 正文 JSON 优先，不叠加工具文法 | 正文 JSON 优先，不叠加工具文法 |
+| strict=true + parallel=false，无 response_format | 原生工具文法，参数 strict、最多一次 | 原生工具文法，参数 strict、最多一次 | 原生工具文法，参数 strict、最多一次 |
+
+正文 JSON 优先时，工具 strict 和次数不再由生成文法保证，也不保证 JSON 正文后接原生工具调用。
+`parallel_tool_calls=false` 的响应次数过滤仍保留，但它是生成后的处理。没有正文格式时，
+原生 auto Structural Tag 继续允许零次调用、自由正文及正文后接工具。
+
+这里选择 SGLang 普通 auto 路径的正文优先规则，复用现有 JSON 编译流程，
+不拆解模型工具文法，也不新增多模型正文/工具组合。`structured_outputs` 中的
+JSON、regex、grammar 及 legacy `structured_output_regex` 保持现有优先级；
+required/named 的工具选择不受本规则影响。
+
+比较依据为 2026-11-09 的仓库提交，特殊 response_template 路径不在表格范围内：
+[vLLM e19e540 的文法选择](https://github.com/vllm-project/vllm/blob/e19e540a9e5f31b649697da4974acc4271a2e375/vllm/parser/abstract_parser.py#L535-L604)、
+[SGLang e60f7e9 的正文与工具约束选择](https://github.com/sgl-project/sglang/blob/e60f7e909bfb71331cfd1831e5f288ff2ac34dd1/python/sglang/srt/entrypoints/openai/protocol.py#L1326-L1373)。
 
 ### 7.1 三个不能混用的 strict
 

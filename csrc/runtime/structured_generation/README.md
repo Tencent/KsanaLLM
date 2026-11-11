@@ -89,12 +89,30 @@ ChatCompletionRequest.tools[].function.strict
 `tool_choice` 的处理规则：
 
 - `none`：不创建 tool Structural Tag。
-- `auto` 或未显式指定：只有至少一个函数设置 `strict: true` 时才创建；模型仍可
-  选择普通文本或调用工具。
+- `auto` 或未显式指定：有 `response_format=json_object/json_schema` 时使用正文
+  JSON 文法，不创建原生工具 Structural Tag。未选中 JSON 正文格式或用户
+  Structural Tag 时，至少一个函数设置 `strict: true`，或显式设置
+  `parallel_tool_calls: false` 时创建；模型仍可选择自由正文、正文后接工具或零次调用。
+  原生工具文法中，`false` 最多一次调用，`true`、`null` 和缺省保留多调用语义。
 - `required`：使用模型原生 Structural Tag 强制至少一次工具调用。
 - 指定函数：Structural Tag 只允许调用指定函数。
 - 混合 strict/non-strict tools：strict tool 使用其参数 JSON Schema；显式
   `strict: false` 的 tool 在同一 Structural Tag 内使用不受 Schema 限制的 JSON。
+
+使用原生工具文法时，strict 控制各工具参数 Schema，parallel 控制每个 choice 的调用总数。
+直接使用模型 builder 的完整 Structural Tag，保留 reasoning、自由正文和工具协议，
+不拆改其内部节点，也不组合正文与工具文法。auto 的 JSON response_format 优先，
+此时不叠加工具参数 strict 或调用次数的生成约束，不保证 JSON 正文后接原生工具调用。
+auto 用户通过 response_format 提供 Structural Tag 时保留完整文法；通过
+structured_outputs.structural_tag 提供时，仅在 response_format 缺省或为 text 时选中。
+同时提供 JSON response_format 和 structured_outputs.structural_tag 时，使用正文 JSON 文法，
+不合并两者。扩展 structured_outputs 的 JSON、regex、EBNF 及 legacy regex 保持
+原生工具文法优先。required/named 仍优先使用工具协议。
+四种字段组合及 vLLM/SGLang 的比较见 `python/openaiapi/readme_cn.md` 的
+“auto 请求的 JSON 正文与工具约束”。
+没有模型映射的 required JSON 数组在 parallel=false 时设置 maxItems=1。
+Serving 在非流式保留第一调用，在全部流式出口保留工具 index=0；正文、reasoning、
+usage 和结束块继续输出。
 
 模型原生 Structural Tag 的优先级高于旧的通用 JSON tool Wrapper。生成完成后，
 `serving_chat.py` 必须继续使用模型自己的 ToolParser，而不能把整段模型协议当成普通

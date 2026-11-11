@@ -158,6 +158,7 @@ def _make_serving():
     serving.tool_call_id_type = "random"
     serving.use_deepseek_v32_encoding = False
     serving.use_deepseek_v4_encoding = False
+    serving.use_deepseek_v41_encoding = False
     serving.use_kimi_k3_encoding = False
     serving._init_parsers()
     return serving
@@ -244,8 +245,6 @@ def _stream_semantics(chunks, num_choices):
     return values
 
 
-
-
 async def full(serving, request, choices):
     """将预先构造的模型 token 交给真实非流式响应生成器，跳过模型推理本身。"""
     return await serving._chat_completion_full_generator(
@@ -285,6 +284,6 @@ async def preprocess(serving, req):
 def call_tokens(tokenizer, index=1, value='1', kind='number'):
     """只构造 calc 的一次调用及参数 x，不包裹 tools 通道；默认内容为编号 1 的 calc(x=1)。"""
     return (_tag('open', f'call tool="calc" index="{index}"', tokenizer)
-        + _tag('open', f'argument key="x" type="{kind}"', tokenizer)
-        + _ordinary(value) + _tag('close', 'argument', tokenizer)
-        + _tag('close', 'call', tokenizer))
+            + _tag('open', f'argument key="x" type="{kind}"', tokenizer)
+            + _ordinary(value) + _tag('close', 'argument', tokenizer)
+            + _tag('close', 'call', tokenizer))

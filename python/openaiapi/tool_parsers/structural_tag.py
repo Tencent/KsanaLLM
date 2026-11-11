@@ -1,15 +1,13 @@
 # Copyright 2026 Tencent Inc.  All rights reserved.
 
-"""Model-native strict tool constraints backed by XGrammar v0.2.8.
+"""使用 XGrammar v0.2.8 约束模型原生工具协议。
 
-Maintainer notes live in ``csrc/runtime/structured_generation/README.md``.
+维护说明见 ``csrc/runtime/structured_generation/README.md``。
 """
 
 from __future__ import annotations
 
 from typing import Any, Optional
-
-import orjson
 
 try:
     from openaiapi._xgrammar import get_model_structural_tag
@@ -56,11 +54,7 @@ def uses_model_tool_structural_tag(
     tool_parser_name: Optional[str] = None,
     structural_tag_model: Optional[str] = None,
 ) -> bool:
-    """Return whether this request will attach a model-native tool structural tag.
-
-    Mirrors the eligibility rules of ``build_model_tool_structural_tag`` without
-    building the tag payload.
-    """
+    """判断最终采样约束是否使用模型原生工具文法，供转换器和解析器共用。"""
     tools = getattr(request, "tools", None)
     tool_choice = getattr(request, "tool_choice", None)
     if (
@@ -69,10 +63,20 @@ def uses_model_tool_structural_tag(
         or tool_choice == "none"
     ):
         return False
-    if tool_choice in (None, "auto") and not any(
-        tool.function.strict is True for tool in tools
-    ):
-        return False
+    if tool_choice in (None, "auto"):
+        if (getattr(request, "parallel_tool_calls", True) is not False
+                and not any(tool.function.strict is True for tool in tools)):
+            return False
+        # auto 的 JSON 正文格式优先，不叠加工具参数或调用次数文法。
+        # 用户自带 Structural Tag 同样保留完整文法，避免被工具协议覆盖。
+        response_format = getattr(request, "response_format", None)
+        if response_format is not None and response_format.type != "text":
+            if response_format.type in ("json_object", "json_schema", "structural_tag"):
+                return False
+        else:
+            structured_outputs = getattr(request, "structured_outputs", None)
+            if structured_outputs is not None and structured_outputs.structural_tag is not None:
+                return False
     model = _resolve_structural_tag_model(
         tool_parser_name=tool_parser_name,
         structural_tag_model=structural_tag_model,
@@ -89,12 +93,11 @@ def build_model_tool_structural_tag(
     reasoning_parser_name: Optional[str],
     enable_auto_tool_choice: bool,
 ) -> Optional[str]:
-    """Build a native model structural tag when strict tool calling needs it.
+    """构建原生工具文法；auto 的 JSON response_format 优先。
 
-    ``auto`` remains unconstrained unless at least one function explicitly asks
-    for strict schema adherence.  ``required`` and named choices always use the
-    native model protocol so they do not fall into the legacy generic-JSON
-    wrapper.
+    auto 未选中 JSON response_format 或用户 Structural Tag 时，在 strict
+    或禁止并行调用时启用。strict 约束工具参数，parallel_tool_calls 约束调用总数。
+    直接返回 builder 的完整文法，不与正文格式组合。
     """
     if not uses_model_tool_structural_tag(
         request,
@@ -146,4 +149,4 @@ def build_model_tool_structural_tag(
         reasoning=reasoning,
         parallel_tool_calls=parallel_tool_calls,
     )
-    return orjson.dumps(structural_tag.model_dump(mode="json")).decode()
+    return dumps_structural_tag(structural_tag.model_dump(mode="json"))

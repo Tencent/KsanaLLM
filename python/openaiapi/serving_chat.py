@@ -173,7 +173,11 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         delta_message: Optional[DeltaMessage] = None,
         current_output_token: Optional[List[int]] = None,
         num_output_top_logprobs: Optional[int] = None,
+        parallel_tool_calls: Optional[bool] = True,
     ) -> str:
+
+        if delta_message is not None and parallel_tool_calls is False and delta_message.tool_calls:
+            delta_message.tool_calls = [call for call in delta_message.tool_calls if call.index == 0]
 
         if content is None and finish_reason is None and role is None and delta_message is None:
             return "data: [DONE]\n"
@@ -256,8 +260,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         tool_choice_auto = (
             not tool_choice_function_name
             and self._should_stream_with_auto_tool_parsing(request))
-        # Model tool structural tag (required/named, or auto+strict): output is the
-        # full model-native protocol (not legacy bare JSON), so parse with ToolParser.
+        # 原生文法包含完整模型协议，required/named 和 auto 都交给模型 ToolParser。
         uses_model_structural_tag = self._uses_model_structural_tag(request)
 
         # Judge if we need to judge accumulated tokens
@@ -273,6 +276,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         else:
             history_tool_call_cnt = 0
 
+        history_tool_call_counts = [history_tool_call_cnt] * num_choices
         previous_texts = [""] * num_choices
         all_previous_token_ids = [[]] * num_choices
         if tool_choice_auto or uses_model_structural_tag or self.reasoning_parser:
@@ -500,7 +504,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                     delta_tool_call = DeltaToolCall(
                                         function=DeltaFunctionCall(
                                             arguments=delta_text),
-                                        index=i)
+                                        index=0)
                                 else:
                                     delta_tool_call = DeltaToolCall(
                                         id=make_tool_call_id(),
@@ -508,7 +512,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                         function=DeltaFunctionCall(
                                             name=tool_choice_function_name,
                                             arguments=delta_text),
-                                        index=i)
+                                        index=0)
                                     function_name_returned[i] = True
 
                                 delta_message = DeltaMessage(tool_calls=[
@@ -516,6 +520,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                 ])
                         elif (request and request.tool_choice == "required"
                               and not uses_model_structural_tag):
+                            delta_message = None
                             fn_name_returned = function_name_returned[i]
                             if self.reasoning_parser:
                                 delta_message = (
@@ -545,26 +550,22 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                 current_text=content,
                                 delta_text=delta_text,
                                 function_name_returned=fn_name_returned,
-                                tool_call_idx=history_tool_call_cnt
+                                tool_call_idx=history_tool_call_counts[i]
                             )
 
                             if tool_delta_message:
-                                chunk_data = {
-                                    "id": request_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created_time,
-                                    "model": model_name,
-                                    "choices": [{
-                                        "index": i,
-                                        "delta": tool_delta_message.model_dump(exclude_unset=True),
-                                        "finish_reason": None
-                                    }]
-                                }
-                                if (tool_delta_message and tool_delta_message.tool_calls and
+                                if (tool_delta_message.tool_calls and
                                         tool_delta_message.tool_calls[0].id is not None):
-                                    history_tool_call_cnt += 1
-                                yield f"data: {json.dumps(chunk_data, ensure_ascii=False)}\n"
-                                continue  # 对于 required 模式，工具调用是唯一输出
+                                    history_tool_call_counts[i] += 1
+                                chunk = await self._generate_stream_chunk(
+                                    request_id, model_name, tokenizer,
+                                    delta_message=tool_delta_message,
+                                    parallel_tool_calls=request.parallel_tool_calls,
+                                    choice_index=i,
+                                )
+                                if chunk:
+                                    yield chunk
+                                continue
                         # auto / native structural-tag + reasoning: shared ToolParser path
                         # TODO(ethanyczeng): abstract tool-call routing and refactor.
                         elif ((tool_choice_auto or uses_model_structural_tag)
@@ -641,7 +642,8 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                     # Post-process tool calls for streaming (DeltaToolCall)
                                     if delta_message and delta_message.tool_calls:
                                         logger.debug(f"delta_message.tool_calls: {delta_message.tool_calls}")
-                                        self.post_process_tool_calls(delta_message.tool_calls, history_tool_call_cnt)
+                                        self.post_process_tool_calls(
+                                            delta_message.tool_calls, history_tool_call_counts[i])
 
                                 else:
                                     delta_message = DeltaMessage(content=delta_text)
@@ -661,7 +663,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
 
                             # Post-process tool calls for streaming (DeltaToolCall)
                             if delta_message and delta_message.tool_calls:
-                                self.post_process_tool_calls(delta_message.tool_calls, history_tool_call_cnt)
+                                self.post_process_tool_calls(delta_message.tool_calls, history_tool_call_counts[i])
                         elif self.reasoning_parser:
                             delta_message = (reasoning_parser.
                                              extract_reasoning_content_streaming(
@@ -695,6 +697,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                         if delta_message and delta_message != DeltaMessage(content=""):
                             chunk = await self._generate_stream_chunk(
                                 request_id, model_name, tokenizer,
+                                parallel_tool_calls=request.parallel_tool_calls,
                                 logprobs=logprobs,
                                 delta_message=delta_message,
                                 choice_index=i,
@@ -728,13 +731,15 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     if final_tools:
                         if final_tools.tool_calls:
                             self.post_process_tool_calls(
-                                final_tools.tool_calls, history_tool_call_cnt)
+                                final_tools.tool_calls, history_tool_call_counts[i])
                         yield await self._generate_stream_chunk(
                             request_id, model_name, tokenizer,
+                            parallel_tool_calls=request.parallel_tool_calls,
                             delta_message=final_tools, choice_index=i)
                 elif pending:
                     yield await self._generate_stream_chunk(
                         request_id, model_name, tokenizer,
+                        parallel_tool_calls=request.parallel_tool_calls,
                         delta_message=DeltaMessage(content=pending),
                         choice_index=i)
                 if self.reasoning_parser:
@@ -747,15 +752,18 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                             final_reasoning.content = final_tools.content if final_tools else None
                             final_reasoning.tool_calls = final_tools.tool_calls if final_tools else []
                             if final_reasoning.tool_calls:
-                                self.post_process_tool_calls(final_reasoning.tool_calls, history_tool_call_cnt)
+                                self.post_process_tool_calls(final_reasoning.tool_calls, history_tool_call_counts[i])
                         yield await self._generate_stream_chunk(
-                            request_id, model_name, tokenizer, delta_message=final_reasoning, choice_index=i)
+                            request_id, model_name, tokenizer,
+                            parallel_tool_calls=request.parallel_tool_calls,
+                            delta_message=final_reasoning, choice_index=i)
                 # 发送工具解析器暂存的前缀，保持它与结束标记的顺序。
                 if tool_parser_instance is not None:
                     final_delta = tool_parser_instance.flush_streaming(previous_texts[i])
                     if final_delta:
                         chunk = await self._generate_stream_chunk(
                             request_id, model_name, tokenizer,
+                            parallel_tool_calls=request.parallel_tool_calls,
                             delta_message=final_delta,
                             choice_index=i,
                         )
@@ -764,6 +772,8 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
 
                 finish_reason = RequestConverter._determine_finish_reason(
                     last_output, choice_index=i)
+                if function_name_returned[i]:
+                    finish_reason = "tool_calls"
                 # check if tool parser is used
                 if tool_parsers and tool_parsers[i] is not None:
                     if hasattr(tool_parser_instance, 'prev_tool_call_arr') \
@@ -797,6 +807,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
 
                 chunk = await self._generate_stream_chunk(
                     request_id, model_name, tokenizer,
+                    parallel_tool_calls=request.parallel_tool_calls,
                     finish_reason=finish_reason,
                     usage=usage_info,
                     times=times_info,
@@ -1034,6 +1045,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             history_tool_call_cnt = get_history_tool_calls_cnt(conversation)
         else:
             history_tool_call_cnt = 0
+        initial_history_tool_call_cnt = history_tool_call_cnt
         total_prompt_tokens = 0
         total_completion_tokens = 0
         role = self.get_chat_request_role(request) if request else "assistant"
@@ -1079,6 +1091,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                           for status, output, _ in all_outputs
                           for choice_index in range(max(1, len(getattr(output, 'output_tokens', [])))))
             for i, (status, output, choice_index) in enumerate(candidates):
+                history_tool_call_cnt = initial_history_tool_call_cnt
                 full_output_text = ""
                 output_tokens = []
                 output_logprobs = None
@@ -1233,7 +1246,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                             content=""
                         )
 
-                elif not request.tool_choice or request.tool_choice == "none":
+                elif request.tool_choice == "none":
                     # dont use any tools
                     message = ChatMessage(
                         role=role,
@@ -1281,6 +1294,9 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                         reasoning_content=reasoning_content,
                         content=content
                     )
+
+                if request and request.parallel_tool_calls is False and message.tool_calls:
+                    message.tool_calls = message.tool_calls[:1]
 
                 choice = ChatCompletionResponseChoice(
                     index=i,
@@ -1421,7 +1437,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
 
     def _uses_model_structural_tag(self,
                                    request: ChatCompletionRequest) -> bool:
-        """Whether this request will attach a model-native tool structural tag."""
+        """使用与采样转换相同的判断，选择模型原生工具协议解析路径。"""
         return uses_model_tool_structural_tag(
             request,
             enable_auto_tool_choice=bool(

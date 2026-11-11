@@ -1210,3 +1210,153 @@ def test_structural_tag_end_marker_search_advances_incrementally(monkeypatch):
     assert parser._structural_tag_end_search_offset == (
         len(current_text) - len(parser.tool_calls_end_token) + 1
     )
+
+
+@pytest.mark.parametrize("parser", ["kimi_k3", "deepseek_v4", "deepseek_v41", "deepseek_v3", "deepseek_v31"])
+@pytest.mark.parametrize("choice", ["auto", None])
+@pytest.mark.parametrize("parallel", [False, True, None, "omitted"])
+def test_non_strict_auto_parallel_constraint_selection(parser, choice, parallel):
+    """非 strict auto 只在显式禁止并行时新增文法，Serving 选择与采样一致。"""
+    kwargs = {} if parallel == "omitted" else {"parallel_tool_calls": parallel}
+    request = make_request(tools=make_tools(strict=False), tool_choice=choice, **kwargs)
+    converter = strict_converter(parser)
+    config = converter.convert_chat_completion(request)["sampling_config"]
+    serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
+    serving.config = converter.config
+    serving.tool_parser = ToolParserManager.get_tool_parser(parser)
+    assert ("structural_tag" in config) is (parallel is False)
+    assert serving._uses_model_structural_tag(request) is (parallel is False)
+    assert request.tool_choice == choice
+
+
+@pytest.mark.parametrize("parser", ["kimi_k3", "deepseek_v4", "deepseek_v41", "deepseek_v3", "deepseek_v31"])
+@pytest.mark.parametrize("choice", ["auto", None])
+@pytest.mark.parametrize("strict,parallel", [(True, False), (True, "omitted"), (False, False)])
+@pytest.mark.parametrize("response_format", [
+    {"type": "json_object"},
+    {"type": "json_schema", "json_schema": {"name": "answer", "schema": {"type": "integer"}}},
+])
+def test_auto_json_response_format_has_precedence(parser, choice, strict, parallel, response_format, monkeypatch):
+    """JSON 正文格式优先于 strict 和次数文法，采样与解析器的选择保持一致。"""
+    kwargs = {} if parallel == "omitted" else {"parallel_tool_calls": parallel}
+    request = make_request(tools=make_tools(strict=strict), tool_choice=choice,
+                           response_format=response_format, **kwargs)
+    converter = strict_converter(parser)
+    config = converter.convert_chat_completion(request)["sampling_config"]
+    expected = (response_format["json_schema"]["schema"]
+                if response_format["type"] == "json_schema" else {"type": "object"})
+    assert set(config) & {"structural_tag", "json_schema", "regex", "grammar"} == {"json_schema"}
+    assert config["enable_structured_output"] is True
+    assert json.loads(config["json_schema"]) == expected
+    serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
+    serving.config = converter.config
+    serving.tool_parser = ToolParserManager.get_tool_parser(parser)
+    assert not serving._uses_model_structural_tag(request)
+    if parser in ("deepseek_v3", "deepseek_v31"):
+        for attribute in ("tool_calls_start_token_id", "tool_calls_end_token_id"):
+            monkeypatch.setattr(serving.tool_parser, attribute, 1)
+        assert serving.tool_parser().adjust_request(request).skip_special_tokens is True
+    assert request.tool_choice == choice
+    assert request.tools[0].function.strict is strict
+    if parallel != "omitted":
+        assert request.parallel_tool_calls is parallel
+
+
+@pytest.mark.parametrize("parser", ["kimi_k3", "deepseek_v4", "deepseek_v41"])
+@pytest.mark.parametrize("response_format", [
+    {"type": "json_object"},
+    {"type": "json_schema", "json_schema": {"name": "answer", "schema": {"type": "integer"}}},
+    {"type": "text"},
+    None,
+])
+def test_auto_response_format_and_user_structural_tag_selection(parser, response_format):
+    """两个入口同时提供约束时，JSON 正文优先；缺省或 text 则使用用户 Structural Tag。"""
+    tag = {"type": "structural_tag", "format": {"type": "const_string", "value": "ok"}}
+    request = make_request(tools=make_tools(), tool_choice="auto", parallel_tool_calls=False,
+                           response_format=response_format, structured_outputs={"structural_tag": tag})
+    converter = strict_converter(parser)
+    config = converter.convert_chat_completion(request)["sampling_config"]
+    if response_format is not None and response_format["type"] != "text":
+        expected = (response_format["json_schema"]["schema"]
+                    if response_format["type"] == "json_schema" else {"type": "object"})
+        assert set(config) & {"structural_tag", "json_schema", "regex", "grammar"} == {"json_schema"}
+        assert json.loads(config["json_schema"]) == expected
+    else:
+        assert set(config) & {"structural_tag", "json_schema", "regex", "grammar"} == {"structural_tag"}
+        assert json.loads(config["structural_tag"]) == tag
+    serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
+    serving.config = converter.config
+    serving.tool_parser = ToolParserManager.get_tool_parser(parser)
+    assert not serving._uses_model_structural_tag(request)
+    assert config["enable_structured_output"] is True
+
+
+@pytest.mark.parametrize("parser", ["kimi_k3", "deepseek_v4", "deepseek_v41"])
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("extra", [
+    {"structured_outputs": {"json": {"type": "string"}}},
+    {"structured_outputs": {"regex": "yes|no"}},
+    {"structured_outputs": {"grammar": 'root ::= "ok"'}},
+    {"structured_output_regex": "[0-9]+"},
+])
+def test_auto_body_format_keeps_native_tool_constraint(parser, strict, extra):
+    """扩展正文格式保持原有工具优先级，不重写模型原生文法。"""
+    base = dict(tools=make_tools(strict=strict), tool_choice="auto", parallel_tool_calls=False)
+    converter = strict_converter(parser)
+    expected = converter.convert_chat_completion(make_request(**base))["sampling_config"]["structural_tag"]
+    config = converter.convert_chat_completion(make_request(**base, **extra))["sampling_config"]
+    assert set(config) & {"structural_tag", "json_schema", "regex", "grammar"} == {"structural_tag"}
+    assert config["structural_tag"] == expected
+
+
+@pytest.mark.parametrize("parser", ["kimi_k3", "deepseek_v3", "deepseek_v31", "deepseek_v41"])
+def test_auto_user_structural_tag_keeps_original_selection(parser, monkeypatch):
+    """不能组合的原生格式保留原约束，解析器调整与 Serving 使用相同判断。"""
+    body_format = {"type": "structural_tag", "format": {"type": "const_string", "value": "ok"}}
+    request = make_request(tools=make_tools(), tool_choice="auto", parallel_tool_calls=False,
+                           response_format=body_format)
+    converter = strict_converter(parser)
+    assert json.loads(converter.convert_chat_completion(request)["sampling_config"]["structural_tag"]) == body_format
+    serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
+    serving.config = converter.config
+    serving.tool_parser = ToolParserManager.get_tool_parser(parser)
+    assert not serving._uses_model_structural_tag(request)
+    if parser in ("deepseek_v3", "deepseek_v31"):
+        for attribute in ("tool_calls_start_token_id", "tool_calls_end_token_id"):
+            monkeypatch.setattr(serving.tool_parser, attribute, 1)
+        assert serving.tool_parser().adjust_request(request).skip_special_tokens is True
+
+
+@pytest.mark.parametrize("parallel", [False, True, None])
+def test_legacy_required_limits_array_length(parallel):
+    """legacy required 数组限制一次调用，指定函数继续使用参数对象。"""
+    request = make_request(tools=make_tools(), tool_choice="required", parallel_tool_calls=parallel)
+    config = RequestConverter().convert_chat_completion(request)["sampling_config"]
+    schema = json.loads(config["json_schema"])
+    assert schema.get("maxItems") == (1 if parallel is False else None)
+    request.tool_choice = ChatCompletionRequest.model_validate({
+        "messages": [], "tools": make_tools(), "tool_choice": {"type": "function", "function": {"name": "get_weather"}}
+    }).tool_choice
+    assert RequestConverter()._get_guided_json_from_tool(request) == request.tools[0].function.parameters
+
+
+@pytest.mark.parametrize("parser,tools,choice,enabled", [
+    ("kimi_k3", [], "none", True),
+    ("kimi_k3", make_tools(strict=False), "none", True),
+    ("hermes", make_tools(strict=False), "auto", True),
+    ("kimi_k3", make_tools(strict=False), "auto", False),
+])
+def test_parallel_false_keeps_ineligible_requests_unconstrained(parser, tools, choice, enabled):
+    request = make_request(tools=tools, tool_choice=choice, parallel_tool_calls=False)
+    converter = RequestConverter(OpenAIConfig(tool_call_parser=parser, enable_auto_tool_choice=enabled))
+    assert "structural_tag" not in converter.convert_chat_completion(request)["sampling_config"]
+
+
+@pytest.mark.parametrize("parser", ["kimi_k3", "deepseek_v4", "deepseek_v41"])
+def test_auto_json_schema_string_keeps_native_tool_constraint(parser):
+    """正文 Schema 字符串不改变模型原生工具文法。"""
+    base = dict(tools=make_tools(strict=False), tool_choice="auto", parallel_tool_calls=False)
+    converter = strict_converter(parser)
+    expected = converter.convert_chat_completion(make_request(**base))["sampling_config"]["structural_tag"]
+    request = make_request(**base, structured_outputs={"json": '{"type":"integer"}'})
+    assert converter.convert_chat_completion(request)["sampling_config"]["structural_tag"] == expected
