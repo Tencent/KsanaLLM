@@ -30,6 +30,7 @@
 #include "utils/status.h"
 #include "utils/stop_checker.h"
 #include "utils/tokenizer.h"
+#include "utils/utils.h"
 
 #include "runtime/prompt_score.h"
 
@@ -1192,6 +1193,9 @@ void ContinuousBatchingStrategy::Schedule(std::vector<std::shared_ptr<InferReque
   auto transfer_queue_end_us = ProfileTimer::GetCurrentTimeInUs();
   REPORT_METRIC("batch_scheduler_transfer_queue_time_us", transfer_queue_end_us - start_us);
   split_fuse_holding_req_num_ = GetSplitFuseHoldingReqNum();
+  // Decode is now scheduled alongside prefill (mixed prefill/decode batching): the cross-group
+  // decode merge in DeepSeekV4DecoderLayer::Forward is an all_gather + de-pad, which no longer breaks
+  // the CP scatter/gather on a mixed token layout, so decode rows no longer need to be deferred.
   ProcessDecodingQueue();
   auto running_queue_end_us = ProfileTimer::GetCurrentTimeInUs();
   REPORT_METRIC("batch_scheduler_running_queue_time_us", running_queue_end_us - transfer_queue_end_us);
@@ -1202,12 +1206,15 @@ void ContinuousBatchingStrategy::Schedule(std::vector<std::shared_ptr<InferReque
   auto add_transfer_meta_end_us = ProfileTimer::GetCurrentTimeInUs();
   REPORT_METRIC("batch_scheduler_add_transfer_meta_time_us", add_transfer_meta_end_us - waiting_queue_end_us);
 
-  // Must barrier before reorder.
-  scheduler_ticktok_->Barrier();
+  // Must barrier before reorder. In serial mode (share_kv_cache) the dp groups run one at a time, so
+  // there is no cross-group concurrency to synchronize -- skip both the barrier and the reorder.
+  if (!serial_mode_) {
+    scheduler_ticktok_->Barrier();
 
-  // Change next visit order of dp groups, for load balance.
-  if (dp_group_id_ == 0) {
-    scheduler_ticktok_->Reorder();
+    // Change next visit order of dp groups, for load balance.
+    if (dp_group_id_ == 0) {
+      scheduler_ticktok_->Reorder();
+    }
   }
 
   batch_state_->schedule_output->SetPlanningTask();

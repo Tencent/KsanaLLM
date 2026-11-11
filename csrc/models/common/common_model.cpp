@@ -872,8 +872,13 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
       }
     }
 #endif
+  } catch (const std::exception& e) {
+    forwarding_context_->SetIsForwardingLayers(false);
+    KLLM_LOG_ERROR << "CommonModel::Forward layer exception: " << e.what();
+    throw;
   } catch (...) {
     forwarding_context_->SetIsForwardingLayers(false);
+    KLLM_LOG_ERROR << "CommonModel::Forward layer exception: unknown (non-std::exception)";
     throw;
   }
   forwarding_context_->SetIsForwardingLayers(false);

@@ -3,6 +3,7 @@
 ==============================================================================*/
 
 #include "device/device_context.h"
+#include "models/base/cp_coordinator.h"
 #include "models/base/attention_meta/dsa_attention_meta_builder.h"
 #include "models/base/attention_meta/indexer_attention_meta_builder.h"
 #include "tests/test.h"
@@ -658,6 +659,185 @@ TEST_F(IndexerAttentionMetaTest, PrepareCompressedSeqLenOffset_WithPrefix) {
   const int* kv_ranges = indexer_shared_.chunk_kv_token_ranges_host.GetPtr<int>();
   const size_t num_chunks = indexer_shared_.chunk_kv_token_ranges_host.shape[0] / 2;
   EXPECT_EQ(static_cast<size_t>(kv_ranges[2 * (num_chunks - 1) + 1]), off.back());
+}
+
+// ── CP-localized indexer metadata (always on) ────────
+
+TEST_F(IndexerAttentionMetaTest, CpLocalIndexerMatchesFullSequence) {
+  const int ratio = 4;
+  InitIndexerShared(ratio, runtime_config_);
+
+  // Two requests (different lengths, no prefix) so batch-indices localization is exercised.
+  BuildFlashInput(/*extend_lens=*/{16, 8}, /*prefix_lens=*/{0, 0});
+
+  // Compute rank-0's zigzag-local new-token positions (cp_size=2).
+  std::vector<int> seq_lens = {16, 8};
+  std::vector<int> split_list, cp_reverse_index, per_rank_logical, per_rank_actual, local_abs;
+  CpCoordinator::PartitionZigzag(seq_lens, 2, 0, split_list, cp_reverse_index, per_rank_logical,
+                                 per_rank_actual, local_abs);
+
+  // Reference: full-sequence path (cp_size=1).
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+  const std::vector<int> full_end = indexer_meta_.cu_seq_len_end_host;
+  const std::vector<int> full_batch = indexer_meta_.batch_indices_host;
+  const size_t full_context = indexer_shared_.dp_context_tokens;
+
+  // Localized path (cp_size=2).
+  ResetSharedOffsets();
+  flash_meta_.local_abs_positions = local_abs;
+  auto local_config = MakeConfig();
+  local_config.cp_size = 2;
+  local_config.cp_rank = 0;
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, local_config);
+
+  const auto& local_end = indexer_meta_.cu_seq_len_end_host;
+  const auto& local_batch = indexer_meta_.batch_indices_host;
+  const auto& local_k_start = indexer_meta_.cu_seq_len_k_start_host;
+  const auto& local_k_end = indexer_meta_.cu_seq_len_k_end_host;
+
+  ASSERT_EQ(local_end.size(), local_abs.size());
+  ASSERT_EQ(local_batch.size(), local_abs.size());
+  ASSERT_EQ(local_k_start.size(), local_abs.size());
+  ASSERT_EQ(local_k_end.size(), local_abs.size());
+
+  for (size_t i = 0; i < local_abs.size(); ++i) {
+    const int full_row = local_abs[i];
+    EXPECT_EQ(local_end[i], full_end[full_row]) << "cu_seq_len_end i=" << i;
+    EXPECT_EQ(local_batch[i], full_batch[full_row]) << "batch_indices i=" << i;
+    // k_end - k_start == visible: chunk-relative offsets may differ from the full-seq path when the
+    // local chunk's KV range starts at a later request, but the span must equal the causal count.
+    EXPECT_EQ(local_k_end[i] - local_k_start[i], local_end[i]) << "k_range i=" << i;
+  }
+
+  // dp_context_tokens must equal this rank's local token count (the full-seq path used the full 24).
+  EXPECT_EQ(indexer_shared_.dp_context_tokens, local_abs.size());
+  EXPECT_EQ(full_context, size_t{24});
+}
+
+// Prefix only shifts the K-visible range; the zigzag localization of NEW tokens is unchanged, so the
+// local-vs-full cu_seq_len_end mapping must still hold.
+TEST_F(IndexerAttentionMetaTest, CpLocalIndexerWithPrefix) {
+  const int ratio = 4;
+  InitIndexerShared(ratio, runtime_config_);
+  BuildFlashInput(/*extend_lens=*/{16, 8}, /*prefix_lens=*/{8, 4});
+
+  std::vector<int> seq_lens = {16, 8};
+  std::vector<int> split_list, cp_reverse_index, per_rank_logical, per_rank_actual, local_abs;
+  CpCoordinator::PartitionZigzag(seq_lens, 2, 0, split_list, cp_reverse_index, per_rank_logical,
+                                 per_rank_actual, local_abs);
+
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+  const std::vector<int> full_end = indexer_meta_.cu_seq_len_end_host;
+
+  ResetSharedOffsets();
+  flash_meta_.local_abs_positions = local_abs;
+  auto local_config = MakeConfig();
+  local_config.cp_size = 2;
+  local_config.cp_rank = 0;
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, local_config);
+
+  const auto& local_end = indexer_meta_.cu_seq_len_end_host;
+  ASSERT_EQ(local_end.size(), local_abs.size());
+  for (size_t i = 0; i < local_abs.size(); ++i) {
+    EXPECT_EQ(local_end[i], full_end[local_abs[i]]) << "cu_seq_len_end i=" << i;
+  }
+  EXPECT_EQ(indexer_shared_.dp_context_tokens, local_abs.size());
+}
+
+// rank 1 owns the complementary zigzag partition; its local rows map to the full-seq rows rank 0 does
+// not own, and the same local-vs-full cu_seq_len_end mapping holds.
+TEST_F(IndexerAttentionMetaTest, CpLocalIndexerRank1ComplementaryPartition) {
+  const int ratio = 4;
+  InitIndexerShared(ratio, runtime_config_);
+  BuildFlashInput(/*extend_lens=*/{16, 8}, /*prefix_lens=*/{0, 0});
+
+  std::vector<int> seq_lens = {16, 8};
+  std::vector<int> split_list, cp_reverse_index, per_rank_logical, per_rank_actual, local_abs;
+  CpCoordinator::PartitionZigzag(seq_lens, 2, 1, split_list, cp_reverse_index, per_rank_logical,
+                                 per_rank_actual, local_abs);
+
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+  const std::vector<int> full_end = indexer_meta_.cu_seq_len_end_host;
+
+  ResetSharedOffsets();
+  flash_meta_.local_abs_positions = local_abs;
+  auto local_config = MakeConfig();
+  local_config.cp_size = 2;
+  local_config.cp_rank = 1;
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, local_config);
+
+  const auto& local_end = indexer_meta_.cu_seq_len_end_host;
+  ASSERT_EQ(local_end.size(), local_abs.size());
+  ASSERT_FALSE(local_abs.empty());
+  for (size_t i = 0; i < local_abs.size(); ++i) {
+    EXPECT_EQ(local_end[i], full_end[local_abs[i]]) << "cu_seq_len_end i=" << i;
+  }
+  EXPECT_EQ(indexer_shared_.dp_context_tokens, local_abs.size());
+}
+
+// Forcing chunk boundaries (max_chunked_kv_tokens below the batch total) must keep the local rows
+// mapped to the full-seq rows across chunks.
+TEST_F(IndexerAttentionMetaTest, CpLocalIndexerMultiChunk) {
+  const int ratio = 4;
+  runtime_config_.max_chunked_kv_tokens = 8;  // 24 new tokens -> multiple chunks.
+  InitIndexerShared(ratio, runtime_config_);
+  BuildFlashInput(/*extend_lens=*/{16, 8}, /*prefix_lens=*/{0, 0});
+
+  std::vector<int> seq_lens = {16, 8};
+  std::vector<int> split_list, cp_reverse_index, per_rank_logical, per_rank_actual, local_abs;
+  CpCoordinator::PartitionZigzag(seq_lens, 2, 0, split_list, cp_reverse_index, per_rank_logical,
+                                 per_rank_actual, local_abs);
+
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+  const std::vector<int> full_end = indexer_meta_.cu_seq_len_end_host;
+
+  ResetSharedOffsets();
+  flash_meta_.local_abs_positions = local_abs;
+  auto local_config = MakeConfig();
+  local_config.cp_size = 2;
+  local_config.cp_rank = 0;
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, local_config);
+
+  const auto& local_end = indexer_meta_.cu_seq_len_end_host;
+  ASSERT_EQ(local_end.size(), local_abs.size());
+  for (size_t i = 0; i < local_abs.size(); ++i) {
+    EXPECT_EQ(local_end[i], full_end[local_abs[i]]) << "cu_seq_len_end i=" << i;
+  }
+  EXPECT_EQ(indexer_shared_.dp_context_tokens, local_abs.size());
+
+  // The chunk_* host arrays drive the per-chunk KV reads; a wrong chunk split keeps cu_seq_len_end
+  // correct but silently scrambles compressed-KV ranges, so verify their shapes/consistency too.
+  EXPECT_GT(indexer_shared_.chunk_token_starts_host.shape[0], 1);
+  const int* starts = indexer_shared_.chunk_token_starts_host.GetPtr<int>();
+  EXPECT_EQ(starts[0], 0);
+  EXPECT_EQ(indexer_shared_.chunk_kv_token_ranges_host.shape[0],
+            2 * (indexer_shared_.chunk_token_starts_host.shape[0] - 1));
+  EXPECT_EQ(indexer_shared_.chunk_max_compressed_kv_lens_host.shape[0],
+            indexer_shared_.chunk_token_starts_host.shape[0] - 1);
+}
+
+// Hierarchical (DSV4.1) indexer falls through to the full-sequence path even when cp_size>1: the
+// CP-local branch is gated by !hierarchical and must not read local_abs_positions.
+TEST_F(IndexerAttentionMetaTest, CpLocalIndexerHierarchicalFallsThrough) {
+  const int ratio = 4;
+  InitIndexerShared(ratio, runtime_config_);
+  EnableHierarchicalIndexer();
+  BuildFlashInput(/*extend_lens=*/{16, 8}, /*prefix_lens=*/{0, 0});
+
+  // No local_abs_positions set: the hierarchical branch must not read them.
+  auto config = MakeConfig();
+  config.cp_size = 2;
+  config.cp_rank = 0;
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, config);
+
+  if (!dsv41_attn_cfg_.IsHierarchicalIndexerEnabled()) {
+    // Kunlun never enables the hierarchical indexer, so the CP-local branch runs here instead and
+    // the hierarchical fall-through premise doesn't apply.
+    return;
+  }
+
+  EXPECT_EQ(indexer_shared_.dp_context_tokens, size_t{24});
+  EXPECT_EQ(indexer_meta_.cu_seq_len_end_host.size(), size_t{24});
 }
 
 }  // namespace ksana_llm

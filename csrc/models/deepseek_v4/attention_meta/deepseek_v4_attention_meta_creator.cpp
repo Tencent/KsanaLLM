@@ -66,7 +66,8 @@ AttentionMetaCreator::MetaArrays DeepSeekV4AttentionMetaCreator::BuildAttentionM
 
   PrepareCompressor(forward_reqs, attn_dp_group_id, dsv4_shared.compressor, dsv4_flash.compressor,
                     dsv4_paged ? &dsv4_paged->compressor : nullptr, config_.context,
-                    config_.is_speculative_draft, config_.dcp_size, config_.dcp_rank);
+                    config_.is_speculative_draft, config_.dcp_size, config_.dcp_rank,
+                    config_.runtime_config.parallel_basic_config.IsAddCardDpGrouping());
 
   return result;
 }

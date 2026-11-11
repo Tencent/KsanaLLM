@@ -54,7 +54,10 @@ class ExecutorInferRequest {
 
   // Append new block pointers incrementally to cached forward_request_->kv_cache_ptrs.
   // Reuses memory across steps; only newly appended blocks trigger a lookup.
-  void AppendBlockPtrs(size_t attn_dp_rank_id);
+  // kv_block_group_id: the KV block allocator's own group index (node-wide, e.g. always 0 under
+  // KLLM_PCP_OPT_8CARD_DP) -- NOT this request's attn_dp_group_id routing tag, which can be a
+  // routing-only group (e.g. 0 or 1) that the block allocator was never configured with.
+  void AppendBlockPtrs(size_t kv_block_group_id, size_t attn_dp_rank_id);
 
   // Get this infer request's KV occupied devices.
   std::vector<int> GetKVOccupiedDevices();
@@ -190,6 +193,11 @@ class ExecutorInferRequest {
   // data parallel id of this request.
   uint32_t attn_dp_group_id = 0;
 
+  // add-card decode DP grouping: KV/SWA block allocator stays node-wide (one shared group), so every
+  // rank appends every request's blocks. False in other configs, where each rank only appends its own
+  // dp group's blocks (filtered by attn_dp_group_id). Set by ModelBuilder::BuildForwardRequests.
+  bool dp_grouping_active = false;
+
   // This key for kv transformer group.
   std::string kv_comm_group_key;
 
@@ -289,16 +297,19 @@ class ExecutorInferRequest {
   std::vector<int> synced_kv_block_ids_;
 
   // Incrementally build ATB KV cache block ids for the cached forward request.
-  void AppendFlatKVCacheBlkIds(uint32_t layer_num, size_t attn_dp_rank_id);
+  // kv_block_group_id: see AppendBlockPtrs's doc comment.
+  void AppendFlatKVCacheBlkIds(size_t kv_block_group_id, uint32_t layer_num, size_t attn_dp_rank_id);
 
   // Populate EAGLE3 draft pool geometry once, then append draft page ids for
   // newly allocated Target blocks. No-op when draft_block_allocator_manager is null.
-  void UpdateDraftFields(size_t attn_dp_rank_id);
+  // kv_block_group_id: see AppendBlockPtrs's doc comment.
+  void UpdateDraftFields(size_t kv_block_group_id, size_t attn_dp_rank_id);
 
   // Populate SWA fields on the cached ForwardRequest. Static parts (pool base addr,
   // pool block num) are fetched once; dynamic parts (block list and FA offsets) are copied
   // only when their sizes/contents actually change.
-  void UpdateSwaFields(size_t attn_dp_rank_id);
+  // kv_block_group_id: see AppendBlockPtrs's doc comment.
+  void UpdateSwaFields(size_t kv_block_group_id, size_t attn_dp_rank_id);
 };
 
 // The incremental patch for infer request.

@@ -643,8 +643,20 @@ Status InferenceEngine::Initialize() {
       }
       auto batch_scheduler =
           std::make_shared<BatchScheduler>(batch_scheduler_config, runtime_config, schedule_output_pool_);
-      for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
-        batch_scheduler->SetCacheManager(cache_managers_[dp_id], dp_id);
+      // Under KLLM_PCP_OPT_8CARD_DP the scheduler has dp_num=2 routing groups but only one node-wide KV
+      // cache_manager (created above with GetAttentionDataParallelSize()==1), so all groups share
+      // cache_managers_[0]. Normal DP keeps the 1:1 mapping (cache_managers_[dp_id]).
+      const size_t scheduler_dp_num = batch_scheduler->GetDpNum();
+      for (size_t dp_id = 0; dp_id < scheduler_dp_num; ++dp_id) {
+        if (cache_managers_.size() == scheduler_dp_num) {
+          batch_scheduler->SetCacheManager(cache_managers_[dp_id], dp_id);
+        } else {
+          KLLM_CHECK_WITH_INFO(
+              cache_managers_.size() == 1,
+              fmt::format("cache_managers {} vs scheduler dp_num {}: expected 1 shared manager or {}",
+                          cache_managers_.size(), scheduler_dp_num, scheduler_dp_num));
+          batch_scheduler->SetCacheManager(cache_managers_[0], dp_id);
+        }
       }
 
       // Set TransferEngine for batch scheduler if it exists

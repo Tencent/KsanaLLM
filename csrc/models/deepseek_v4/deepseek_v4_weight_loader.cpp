@@ -649,8 +649,11 @@ void DeepSeekV4WeightLoader::ProcessSharedExpertGateUpWeight(
     const std::string& file_weight_name, const Tensor& host_weight_tensor, int dev_rank,
     std::unordered_map<std::string, Tensor>& device_model_weights) {
   Tensor dev_tensor;
+  // KLLM_PCP_OPT_8CARD: shared expert is node-wide-sharded, independent of CP's sequence sharding
+  // -- under the "cp add-card" topology it must shard on the CP GROUP's width, not the full node
+  // width (see GlobalContext::GetModelTensorParallelSize). Flag off is bit-identical to before.
   size_t mlp_tensor_para_size =
-      runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetTensorParallelSize();
+      runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetModelTensorParallelSize();
   bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
   weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, mlp_tensor_para_size, !is_this_weight_quant);
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [shared expert gate_up fused] processed: {}, shape: {}, dtype: {}",
@@ -665,8 +668,9 @@ void DeepSeekV4WeightLoader::ProcessSharedExpertDownWeight(
     const std::string& file_weight_name, const Tensor& host_weight_tensor, int dev_rank,
     std::unordered_map<std::string, Tensor>& device_model_weights) {
   Tensor dev_tensor;
+  // KLLM_PCP_OPT_8CARD: see ProcessSharedExpertGateUpWeight's comment above.
   size_t mlp_tensor_para_size =
-      runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetTensorParallelSize();
+      runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetModelTensorParallelSize();
   bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
   // W4A8_KLX: the per-row scale [out, 1] is replicated on every rank.
   const bool is_w4a8_klx_scale = deepseek_v4_config_->quant_config.method == QUANT_W4A8_KLX &&
@@ -858,6 +862,15 @@ void DeepSeekV4WeightLoader::ProcessEmbedTokensWeight(const std::string& file_we
                                                       const Tensor& host_weight_tensor, int dev_rank,
                                                       std::unordered_map<std::string, Tensor>& device_model_weights) {
   Tensor dev_tensor;
+  // KLLM_PCP_OPT_8CARD: unlike shared-expert (whose AllReduce was moved to attn_tp_comm, the CP
+  // group's own width), embed_tokens' post-lookup merge is an AllGather on
+  // forwarding_context.GetModelCommunicator() (see CommonModel::EmbedTokensUseGpu) -- that
+  // communicator is always node-wide (every rank), NOT scoped to the CP group, so this weight's
+  // shard width must stay GetTensorParallelSize() (the full device count) to match how many pieces
+  // that AllGather actually reassembles. Using the narrower GetModelTensorParallelSize() here would
+  // under-shard the weight relative to the AllGather's real width, inflating the reassembled hidden
+  // dimension by a factor of cp_size. (Bug found 2026-11-03: this mismatch surfaced as MhcLayer's
+  // "hidden.shape[1] == fn_w.shape[1]" assertion firing with hidden exactly cp_size x too wide.)
   weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, context_->global->GetTensorParallelSize(),
                                    true);
   device_model_weights[file_weight_name] = dev_tensor;
@@ -871,6 +884,11 @@ void DeepSeekV4WeightLoader::ProcessLmHeadWeight(const std::string& file_weight_
   Tensor permute_dev_tensor;
   // KUNLUN trans_b keeps the [V/tp, K] row slice untransposed;
   // CUDA keeps the historical post-split transpose to [K, V/tp].
+  // KLLM_PCP_OPT_8CARD: lm_head's vocab shard must match CommonModel::Forward's pre-lm_head
+  // ReduceSum/post-processing, which runs on forwarding_context.GetModelCommunicator() -- always
+  // node-wide, never scoped to the CP group (see ProcessEmbedTokensWeight's comment for the same
+  // reasoning and the bug this class of mismatch caused). GetTensorParallelSize() (full device
+  // count), not GetModelTensorParallelSize(), is therefore correct here too.
   weight_impl_->SplitOptTrans(host_weight_tensor, permute_dev_tensor, dev_rank,
                               context_->global->GetTensorParallelSize(), !fc_use_transb_layout_);
   device_model_weights[file_weight_name] = permute_dev_tensor;

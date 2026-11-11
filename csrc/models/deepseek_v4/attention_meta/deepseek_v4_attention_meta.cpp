@@ -441,15 +441,19 @@ Status ResolveMqaSwaBasePointers(ForwardingContext* forwarding_context,
       continue;
     }
     SharedAttentionMeta& shared_meta = *model_input->shared_attention_meta;
-    const uint32_t attn_dp_group_id = static_cast<uint32_t>(model_input->attn_dp_group_id_);
-    const uint32_t attn_dp_rank_id = static_cast<uint32_t>(model_input->attn_dp_rank_id_);
+    // KLLM_PCP_OPT_8CARD_DP: the SWA block allocator stays node-wide (one group, rank/attn_tp), so index
+    // it by kv_block_group_id_/kv_block_rank_id_ -- NOT attn_dp_group_id_/attn_dp_rank_id_, which are the
+    // request-routing DP group (rank/4) and would address a non-existent group 1 on ranks 4-7.
+    const uint32_t kv_block_group_id = static_cast<uint32_t>(model_input->kv_block_group_id_);
+    const uint32_t kv_block_rank_id = static_cast<uint32_t>(model_input->kv_block_rank_id_);
 
     if (MqaSharedAttentionMeta* mqa = shared_meta.GetMqa();
         mqa != nullptr && mqa->layer_num_on_node > 0 && !mqa->layer_kv_cache_ptr_initialized) {
       void* pool_base = nullptr;
       int64_t pool_block_num = 0;
       STATUS_CHECK_RETURN(
-          GetSwaPoolBase(swa_block_allocator_manager, attn_dp_group_id, attn_dp_rank_id, &pool_base, &pool_block_num));
+          GetSwaPoolBase(swa_block_allocator_manager, kv_block_group_id, kv_block_rank_id, &pool_base,
+                         &pool_block_num));
       STATUS_CHECK_RETURN(mqa->ResolveSwaBasePointers(pool_base, pool_block_num));
     }
 
@@ -458,7 +462,8 @@ Status ResolveMqaSwaBasePointers(ForwardingContext* forwarding_context,
       void* pool_base = nullptr;
       int64_t pool_block_num = 0;
       STATUS_CHECK_RETURN(
-          GetSwaPoolBase(swa_block_allocator_manager, attn_dp_group_id, attn_dp_rank_id, &pool_base, &pool_block_num));
+          GetSwaPoolBase(swa_block_allocator_manager, kv_block_group_id, kv_block_rank_id, &pool_base,
+                         &pool_block_num));
       STATUS_CHECK_RETURN(mqa_v41->ResolveSwaBasePointers(pool_base, pool_block_num));
     }
   }

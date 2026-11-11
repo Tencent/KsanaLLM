@@ -25,6 +25,9 @@
 
 namespace ksana_llm {
 
+namespace {
+}  // namespace
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Constructor
 // ─────────────────────────────────────────────────────────────────────────────
@@ -53,17 +56,21 @@ Dsv4Mqa::Dsv4Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_con
   // what was actually loaded. Under PCP it is the full head set (CP consumes the token dimension,
   // leaving no rank for a head shard); with CP disabled it equals tp/dp, so the non-CP path is
   // unchanged.
-  const size_t atp_size = attn_config.layer_info.tensor_para_size;
+  atp_size_ = attn_config.layer_info.tensor_para_size;
+  // Mirrors DeepSeekV4DecoderLayer::dp_grouping_active_: compact layout / all_gather merge only hold
+  // for add-card (dcp<=1 && cp>1 && decode_grouping==1); other configs keep the full-batch layout.
+  dp_grouping_active_ = (attn_config.layer_info.cp_size > 1 && attn_config.layer_info.dcp_size <= 1 &&
+                         creation_context.runtime_config.parallel_basic_config.decode_grouping == 1);
 
   // ── Dimension fields ────────────────────────────────────────────────────────
   // head_dim = qk_nope_head_dim + qk_rope_head_dim (== v_head_dim for MQA)
   head_dim_ = base_cfg->size_per_head;
   q_lora_rank_ = dsv4_attn_config.q_lora_rank;
   o_lora_rank_ = dsv4_attn_config.o_lora_rank;
-  KLLM_CHECK_WITH_INFO(base_cfg->head_num % atp_size == 0, "head_num must be divisible by atp_size");
-  n_local_heads_ = base_cfg->head_num / atp_size;
-  KLLM_CHECK_WITH_INFO(dsv4_attn_config.o_groups % atp_size == 0, "o_groups must be divisible by atp_size");
-  o_local_groups_ = dsv4_attn_config.o_groups / atp_size;
+  KLLM_CHECK_WITH_INFO(base_cfg->head_num % atp_size_ == 0, "head_num must be divisible by atp_size");
+  n_local_heads_ = base_cfg->head_num / atp_size_;
+  KLLM_CHECK_WITH_INFO(dsv4_attn_config.o_groups % atp_size_ == 0, "o_groups must be divisible by atp_size");
+  o_local_groups_ = dsv4_attn_config.o_groups / atp_size_;
   cp_size_ = model_creation_config.attn_config.layer_info.cp_size;
   cp_rank_ = model_creation_config.attn_config.layer_info.cp_rank;
   dcp_size_ = model_creation_config.attn_config.layer_info.dcp_size;
@@ -257,8 +264,16 @@ Status Dsv4Mqa::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreation
   dsv4_attn_buffer.cp_full_topk_indices_buffer =
       buffer_mgr->CreateBufferTensor("dsv4_attn_buffer.cp_full_topk_indices_buffer",
                                      {cp_full_tokens * attn_config.layer_info.dsa->index_topk}, TYPE_INT32);
+  // c4_indexer_/compressor_ carve their workspace out of this shared buffer (C4Indexer::Forward,
+  // Compressor::Forward). Sizing it off hidden_units under-counts: the compressor's kv_score_input
+  // plus its same-size fp32 scratch reach 6*coff*size_per_head elements/token (coff<=2 for c4, so
+  // 12*head_dim = 6144), and the indexer reaches index_head_dim + index_n_heads*(index_head_dim/2+4)
+  // = 4480. Overflow here on a long-prefill CP step pushes the indexer's q_scale_ptr past the buffer
+  // into host memory (getDeviceFromPtr c10::Error). Take the max of both.
+  const size_t cp_full_workspace_per_token =
+      std::max(12 * head_dim, index_head_dim + index_n_heads * (index_head_dim / 2 + 4));
   dsv4_attn_buffer.cp_full_workspace_buffer = buffer_mgr->CreateBufferTensor(
-      "dsv4_attn_buffer.cp_full_workspace_buffer", {cp_full_tokens * hidden_units}, weight_type);
+      "dsv4_attn_buffer.cp_full_workspace_buffer", {cp_full_tokens * cp_full_workspace_per_token}, weight_type);
 
   // Same width the module's own Q buffers use (see Dsv4Mqa's constructor comment on atp_size).
   const size_t n_local_heads = attn_config.layer_info.head_num_per_tp;
@@ -377,32 +392,53 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
   // (Aligns with V3 MLA: "Only take tokens assigned to the current dp group".) The
   // attention-output AllReduce spans the full TP group, so rows outside the own range must
   // contribute zeros to reduce_buffer.
+  //
+  // cp_collective_active is decided once for the whole batch by the caller; do NOT re-derive it
+  // from dp_context_tokens, which DeepSeekV4DecoderLayer::Forward has already narrowed to this
+  // rank's own zigzag-local count -- a rank holding zero local tokens would otherwise compute
+  // cp_active == false and skip the collectives its CP-group peers are blocked in.
+  const bool cp_active = cp_size_ > 1 && cp_communicator != nullptr && cp_collective_active;
   const size_t attn_dp_group_id = model_input->attn_dp_group_id_;
-  const size_t dp_token_offset = (attn_dp_group_id < model_input->attn_dp_group_offsets_.size())
-                                     ? static_cast<size_t>(model_input->attn_dp_group_offsets_[attn_dp_group_id])
-                                     : 0;
+  // Compact layout only under add-card decode grouping (the post-attention merge is an all_gather +
+  // de-pad and needs each rank's local rows compact); otherwise keep the full-batch absolute group
+  // offset so the node-wide AllReduce composes each row from exactly the owning group's contribution.
+  // The offset semantics flip with the grouping flag: add-card's attn_dp_group_offsets_ holds
+  // DECODE-only counts, whereas the non add-card full-batch offsets_ below counts every row
+  // (prefill + decode).
+  size_t dp_token_offset = 0;
+  if (!dp_grouping_active_) {
+    KLLM_CHECK_WITH_INFO(attn_dp_group_id < model_input->attn_dp_group_offsets_.size(),
+                         fmt::format("attn dp group {} out of range (offsets size {})", attn_dp_group_id,
+                                     model_input->attn_dp_group_offsets_.size()));
+    dp_token_offset = static_cast<size_t>(model_input->attn_dp_group_offsets_[attn_dp_group_id]);
+  }
   const size_t dp_context_tokens = model_input->dp_context_tokens;
   const size_t dp_decode_tokens = model_input->dp_decode_tokens;
 
   const size_t dp_total_tokens = dp_context_tokens + dp_decode_tokens;
+
+  // Only the full-batch (non add-card) layout needs the rows outside this group's range zeroed so
+  // the node-wide AllReduce composes each row from exactly the owning group's contribution.
   const bool need_zero_padding =
-      forwarding_context.GetModelCommunicator() != nullptr && (dp_token_offset > 0 || dp_total_tokens < total_tokens);
+      !dp_grouping_active_ && forwarding_context.GetModelCommunicator() != nullptr &&
+      (dp_token_offset > 0 || dp_total_tokens < total_tokens);
 
-  // Computed here (rather than at its original spot further down) so the idle-rank early return
-  // below can see it. cp_collective_active is decided once for the whole batch by the caller; do
-  // NOT re-derive it from dp_context_tokens, which DeepSeekV4DecoderLayer::Forward has already
-  // narrowed to this rank's own zigzag-local count -- a rank holding zero local tokens would
-  // otherwise compute cp_active == false and skip the collectives its CP-group peers are blocked in.
-  const bool cp_active = cp_size_ > 1 && cp_communicator != nullptr && cp_collective_active;
-
-  // Idle rank (no own-group tokens in this batch): contribute zeros to the AllReduce and skip
-  // all attention computation. (wo_a/wo_b on the raw input would otherwise inject garbage.)
+  // Idle rank (no own-group tokens in this batch): skip all attention computation, contributing an
+  // empty (0-row) local slice to the post-attention all_gather. (wo_a/wo_b on the raw input would
+  // otherwise inject garbage.)
   if (dp_total_tokens == 0) {
     if (forwarding_context.GetModelCommunicator()) {
-      reduce_buffer_tensors[0].shape = {total_tokens, hidden_units};
+      if (dp_grouping_active_) {
+        // Compact layout: contribute an empty local slice to the post-attention all_gather.
+        reduce_buffer_tensors[0].shape = {0, hidden_units};
+      } else {
+        // Full-batch layout: zero the whole reduce buffer so the node-wide AllReduce composes each
+        // row from exactly the owning group's contribution.
+        reduce_buffer_tensors[0].shape = {total_tokens, hidden_units};
+        MemsetAsync(reduce_buffer_tensors[0].GetPtr<void>(), 0, reduce_buffer_tensors[0].GetTotalBytes(),
+                    forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+      }
       reduce_buffer_tensors[0].dtype = x_tensors[0].dtype;
-      MemsetAsync(reduce_buffer_tensors[0].GetPtr<void>(), 0, reduce_buffer_tensors[0].GetTotalBytes(),
-                  forwarding_context.GetContext()->device->GetPrimaryComputeStream());
     }
     if (cp_active) {
       // This rank's zigzag share of THIS cp_comm group's sequence is empty, but the cp_comm group
@@ -581,7 +617,11 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
   Tensor full_topk_indices;
   auto& topk_indices_tensor = mqa_shared.c4_block_indices_tensor;
   if (cp_active && compress_ratio_ == 4) {
-    const size_t topk_rows = full_context_tokens + (dp_decode_tokens > 0 ? dp_decode_tokens : 0);
+    // CP-local mode: topk_indices rows shrink to this rank's local tokens (dp_total_tokens) instead
+    // of the full group width; the K side (attended history) is still global.
+    const size_t topk_rows = CpLocalIndexerEnabled()
+                                 ? dp_total_tokens
+                                 : full_context_tokens + (dp_decode_tokens > 0 ? dp_decode_tokens : 0);
     full_topk_indices = cp_full_topk_tensors[0].GetView({topk_rows, topk_indices_tensor.shape[1]}, 0);
   }
   if (c4_indexer_) {
@@ -590,9 +630,12 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
       // RunDsv4AttentionCP right before the attention-read phase.
       CREATE_BUFFER_SCOPE(cp_full_q_indexer_tensors, dsv4_attn_buffer_.cp_full_q_indexer_buffer);
       CREATE_BUFFER_SCOPE(cp_full_workspace_tensors, dsv4_attn_buffer_.cp_full_workspace_buffer);
-      STATUS_CHECK_RETURN(c4_indexer_->Forward(c4_indexer_x_input, c4_indexer_q_a_input,
-                                               /*workspace*/ cp_full_workspace_tensors[0], cp_full_q_indexer_tensors,
-                                               full_topk_indices, forwarding_context));
+      STATUS_CHECK_RETURN(c4_indexer_->Forward(
+          c4_indexer_x_input, c4_indexer_q_a_input, /*workspace*/ cp_full_workspace_tensors[0],
+          cp_full_q_indexer_tensors, full_topk_indices, forwarding_context,
+          /*dcp_raw_topk_indices=*/nullptr, /*dcp_local_topk_scores=*/nullptr,
+          /*dcp_global_topk_positions=*/nullptr, /*dcp_communicator=*/nullptr,
+          CpLocalIndexerEnabled() ? &dp_x : nullptr, CpLocalIndexerEnabled() ? &q_a_tensors[0] : nullptr));
       // full_topk_indices' decode rows (appended past full_context_tokens, see
       // c4_indexer_x_input/c4_indexer_q_a_input's comment) are this rank's OWN decode retrieval
       // indices, freshly computed above -- but RunDsv4Attention<PagedDsv4AttentionLayer>'s decode
@@ -605,9 +648,12 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
       // concurrently-prefilling CP request" bug (compressor.cpp's own value was already fixed
       // above; this is C4Indexer's parallel miss, see memory §11.0).
       if (dp_decode_tokens > 0) {
+        // decode rows sit at full_context_tokens in the full-seq tensor, but at dp_context_tokens in
+        // CP-local mode (where full_topk_indices rows are this rank's local [prefill + decode]).
+        const size_t decode_src_offset = CpLocalIndexerEnabled() ? dp_context_tokens : full_context_tokens;
         Tensor decode_topk_src =
             full_topk_indices.GetView({dp_decode_tokens, topk_indices_tensor.shape[1]},
-                                      full_context_tokens * topk_indices_tensor.shape[1]);
+                                      decode_src_offset * topk_indices_tensor.shape[1]);
         Tensor decode_topk_dst =
             topk_indices_tensor.GetView({dp_decode_tokens, topk_indices_tensor.shape[1]},
                                         dp_context_tokens * topk_indices_tensor.shape[1]);
@@ -905,16 +951,31 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
   hidden_buffer_tensors_1[0].shape = {dp_total_tokens, o_local_groups_ * o_lora_rank_};
 
   // wo_b: [T_dp, n_local_groups * o_lora_rank] → [T_dp, hidden_size]
-  // TP mode: write this group's partial output into its absolute row range of the full-batch
-  // reduce buffer; rows outside the range were zeroed so the full-TP AllReduce composes each
-  // row from exactly the owning group's contribution.
-  if (forwarding_context.GetModelCommunicator()) {
-    reduce_buffer_tensors[0].shape = {total_tokens, hidden_units};
-    reduce_buffer_tensors[0].dtype = x_tensors[0].dtype;
-    if (need_zero_padding) {
-      MemsetAsync(reduce_buffer_tensors[0].GetPtr<void>(), 0, reduce_buffer_tensors[0].GetTotalBytes(),
-                  forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+  // TP mode: write this group's partial output into its own compact row range [0, dp_total_tokens)
+  // of the reduce buffer. No zero-padding: the cross-group merge is now an all_gather + de-pad, not
+  // an all_reduce over a full-batch layout, so rows outside the own range no longer need to be zero.
+  if (atp_size_ == 1) {
+    // attn_tp=1 (KLLM_PCP_OPT_ATTN_TP1): wo_b output is complete (no head shard to merge), so write
+    // it straight into this rank's own compact dp-token range of the hidden buffer. Same compact
+    // offset as the TP path below; no zero-padding or AllReduce.
+    Tensor dp_hidden_out =
+        hidden_buffer_tensors_0[0].GetView({dp_total_tokens, hidden_units}, dp_token_offset * hidden_units);
+    STATUS_CHECK_RETURN(wo_b_proj_->Forward(hidden_buffer_tensors_1[0], dp_hidden_out));
+  } else if (forwarding_context.GetModelCommunicator()) {
+    if (dp_grouping_active_) {
+      // Compact layout: write into the compact [0, dp_total_tokens) range; the all_gather + de-pad
+      // merge handles the cross-group composition.
+      reduce_buffer_tensors[0].shape = {dp_total_tokens, hidden_units};
+    } else {
+      // Full-batch layout: write at the absolute group offset; rows outside the range are zeroed so
+      // the node-wide AllReduce composes each row from exactly the owning group's contribution.
+      reduce_buffer_tensors[0].shape = {total_tokens, hidden_units};
+      if (need_zero_padding) {
+        MemsetAsync(reduce_buffer_tensors[0].GetPtr<void>(), 0, reduce_buffer_tensors[0].GetTotalBytes(),
+                    forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+      }
     }
+    reduce_buffer_tensors[0].dtype = x_tensors[0].dtype;
     Tensor dp_reduce_out =
         reduce_buffer_tensors[0].GetView({dp_total_tokens, hidden_units}, dp_token_offset * hidden_units);
     STATUS_CHECK_RETURN(wo_b_proj_->Forward(hidden_buffer_tensors_1[0], dp_reduce_out));
@@ -1218,11 +1279,20 @@ Status Dsv4Mqa::RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicat
   if (compress_ratio_ > 0) {
     attend_inputs.layer_extra_kv_cache = &layer_kv_cache_ptr;
     if (compress_ratio_ == 4) {
-      CREATE_BUFFER_SCOPE(cp_local_c4_tensors, dsv4_attn_buffer_.cp_local_c4_topk_indices_buffer);
-      local_c4_topk_indices = cp_local_c4_tensors[0].GetView({local_token_count, full_topk_indices.shape[1]}, 0);
-      STATUS_CHECK_RETURN(cp_communicator->ScatterToLocal(full_topk_indices, local_c4_topk_indices,
-                                                          flash_meta.local_abs_positions_dev));
-      attend_inputs.extra_indices = &local_c4_topk_indices;
+      if (CpLocalIndexerEnabled()) {
+        // CP-local mode: full_topk_indices is already this rank's local rows [local prefill + decode,
+        // index_topk] in local_abs_positions order. The attend phase only covers the local prefill
+        // rows (decode's own topk is consumed by the paged branch separately), so slice to exactly
+        // that prefix instead of ScatterToLocal-ing out of a full-sequence tensor.
+        local_c4_topk_indices = full_topk_indices.GetView({local_token_count, full_topk_indices.shape[1]}, 0);
+        attend_inputs.extra_indices = &local_c4_topk_indices;
+      } else {
+        CREATE_BUFFER_SCOPE(cp_local_c4_tensors, dsv4_attn_buffer_.cp_local_c4_topk_indices_buffer);
+        local_c4_topk_indices = cp_local_c4_tensors[0].GetView({local_token_count, full_topk_indices.shape[1]}, 0);
+        STATUS_CHECK_RETURN(cp_communicator->ScatterToLocal(full_topk_indices, local_c4_topk_indices,
+                                                            flash_meta.local_abs_positions_dev));
+        attend_inputs.extra_indices = &local_c4_topk_indices;
+      }
     } else {  // compress_ratio_ == 128
       CREATE_BUFFER_SCOPE(cp_local_c128_tensors, dsv4_attn_buffer_.cp_local_c128_block_indices_buffer);
       local_c128_indices =

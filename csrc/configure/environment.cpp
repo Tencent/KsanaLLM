@@ -311,6 +311,14 @@ Status Environment::ParseModelAndScheduleConfig(YamlReader &yaml_reader, const s
         yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.expert_world_size", 1);
     parallel_basic_config.expert_parallel_size =
         yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.expert_para_size", 1);
+    parallel_basic_config.attn_cp_size =
+        yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.attn_cp_size", 1);
+    parallel_basic_config.dcp_size =
+        yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.dcp_size", 1);
+    parallel_basic_config.deployment_mode =
+        yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.context_parallel.deployment_mode", 0);
+    parallel_basic_config.decode_grouping =
+        yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.context_parallel.decode_grouping", 0);
     if (parallel_basic_config.tensor_parallel_size == 0) {
       int device_size = -1;
       GetDeviceCount(&device_size);

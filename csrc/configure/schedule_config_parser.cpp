@@ -39,6 +39,7 @@
 #include "utils/ret_code.h"
 #include "utils/status.h"
 #include "utils/string_utils.h"
+#include "utils/utils.h"
 
 namespace ksana_llm {
 
@@ -328,6 +329,10 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
                   "setting.global.attn_cp_size={}, setting.global.dcp_size={}; set these values to 1",
                   parallel_config.attn_data_parallel_size, parallel_config.attn_cp_size, parallel_config.dcp_size));
 #endif
+  runtime_config_.parallel_basic_config.deployment_mode =
+      yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.context_parallel.deployment_mode", 0);
+  runtime_config_.parallel_basic_config.decode_grouping =
+      yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.context_parallel.decode_grouping", 0);
   runtime_config_.enable_full_shared_expert =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_full_shared_expert", false);
   runtime_config_.enable_fast_xbfp16_attn =
@@ -565,6 +570,35 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
                       "rank in its group computing them",
                       dcp_size, tp_size, attn_cp_size, attn_tp_size_for_cp));
     }
+    // decode_grouping == 1 only makes sense with CP: without it the routing groups collapse to a
+    // single full batch and the flag is silently ignored.
+    KLLM_CHECK_WITH_INFO(
+        !(runtime_config_.parallel_basic_config.decode_grouping == 1 && attn_cp_size <= 1),
+        "decode_grouping=1 requires attn_cp_size > 1");
+    // deployment_mode == 0 (squeeze) is a single model whose CP groups are sequence-split, not
+    // independent replicas, so decode DP grouping (X-1) is impossible -- only add_card supports it.
+    KLLM_CHECK_WITH_INFO(
+        !(runtime_config_.parallel_basic_config.deployment_mode == 0 &&
+          runtime_config_.parallel_basic_config.decode_grouping == 1),
+        "decode_grouping=1 requires deployment_mode=1 (add_card); squeeze cannot do decode DP grouping");
+    // deployment_mode == 1 (add_card) needs node-wide pure EP: routed experts must stay globally
+    // EP-partitioned (expert_para_size == tensor_para_size), else moe_tensor_para_size splits routed
+    // experts across CP groups and the humming GEMM goes out of bounds.
+    KLLM_CHECK_WITH_INFO(
+        !(runtime_config_.parallel_basic_config.deployment_mode == 1 &&
+          runtime_config_.parallel_basic_config.expert_parallel_size !=
+              runtime_config_.parallel_basic_config.tensor_parallel_size),
+        fmt::format("deployment_mode=1 (add_card) requires expert_para_size == tensor_para_size (got {} != {}); "
+                    "routed experts must stay node-wide pure EP",
+                    runtime_config_.parallel_basic_config.expert_parallel_size,
+                    runtime_config_.parallel_basic_config.tensor_parallel_size));
+    // enable_full_shared_expert + add-card is unverified: TokenParallelAllGather's collective scope
+    // (node-wide vs CP-scoped) was not confirmed for the add-card topology before shipping. Refuse the
+    // combination until it is verified and effective_tp is corrected accordingly.
+    KLLM_CHECK_WITH_INFO(
+        !(runtime_config_.enable_full_shared_expert &&
+          runtime_config_.parallel_basic_config.deployment_mode == 1),
+        "enable_full_shared_expert with deployment_mode=1 (add_card) is not yet verified");
     KLLM_CHECK_WITH_INFO(
         device_num >= static_cast<int>(attn_cp_size),
         fmt::format("attn_cp_size {} should not be bigger than devices num {}", attn_cp_size, device_num));
@@ -1832,9 +1866,20 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
   batch_scheduler_config_.max_step_token_num =
       RoundUp(batch_scheduler_config_.max_step_token_num, runtime_config_.parallel_basic_config.tensor_parallel_size);
 
+  // KLLM_PCP_OPT_8CARD ("cp add-card"): MoE TP must shard on the CP GROUP's width, not the node's
+  // full width, because routed experts are EP-partitioned per group (each CP group is an independent
+  // tp4 replica). Otherwise ep=4 would compute tp/ep=2 (cross-group TP) and the humming triton
+  // kernel would be fed the wrong inter_size. Flag off (or cp<=1): unchanged.
+  size_t moe_tp_base = runtime_config_.parallel_basic_config.tensor_parallel_size;
+  if (runtime_config_.parallel_basic_config.attn_cp_size > 1 &&
+      runtime_config_.parallel_basic_config.deployment_mode == 1) {
+    moe_tp_base /= runtime_config_.parallel_basic_config.attn_cp_size;
+  }
+  // moe_tp_base / expert_para_size floor-divides to 0 when expert_para_size > moe_tp_base (e.g. 8-card
+  // add-card: moe_tp_base = tp/cp = 4, expert_para_size = 8 -> 0), which weight loading then feeds to
+  // DivRoundUp as a zero divisor (SIGFPE). 0 here really means "no MoE TP shard" == 1, so clamp to 1.
   runtime_config_.parallel_basic_config.moe_tensor_para_size =
-      runtime_config_.parallel_basic_config.tensor_parallel_size /
-      runtime_config_.parallel_basic_config.expert_parallel_size;
+      std::max<size_t>(moe_tp_base / runtime_config_.parallel_basic_config.expert_parallel_size, 1);
 
   // Resolve setting.moe_backend.moe_impl now that the MoE parallelism is known.
 #ifdef ENABLE_CUDA

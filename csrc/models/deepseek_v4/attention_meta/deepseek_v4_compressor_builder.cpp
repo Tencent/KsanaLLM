@@ -224,7 +224,7 @@ static void PreparePrefillPlan(const std::vector<const ForwardRequest*>& dp_reqs
 static void PrepareTailIndices(const std::vector<ForwardRequest>& reqs, uint32_t attn_dp_group_id,
                                const std::unordered_set<int64_t>& new_req_ids,
                                CompressorSharedAttentionMeta& compressor_shared, CompressorSlotResource* slot_resource,
-                               std::shared_ptr<Context> context) {
+                               std::shared_ptr<Context> context, bool dp_grouping) {
   if (compressor_shared.tail_read_block_tensor.shape.empty()) {
     return;
   }
@@ -233,7 +233,9 @@ static void PrepareTailIndices(const std::vector<ForwardRequest>& reqs, uint32_t
   std::vector<int> tail_target_indices_host;
 
   for (const auto& req : reqs) {
-    if (req.attn_dp_group_id != attn_dp_group_id) continue;
+    // Prefill is GLOBAL only under add-card CP (tail-read rebuilds every rank's zigzag share); other
+    // configs filter both prefill and decode by group.
+    if (req.attn_dp_group_id != attn_dp_group_id && (dp_grouping ? IsPaged(req) : true)) continue;
     if (new_req_ids.find(req.req_id) == new_req_ids.end()) continue;
     // 仅跳过 tail-READ；下方 tail-WRITE 仍要写 replay 段 SWA。
     if (ShouldSkipCompressorTailRead(req)) {
@@ -289,7 +291,9 @@ static void PrepareTailIndices(const std::vector<ForwardRequest>& reqs, uint32_t
   std::vector<int> tail_write_indices_host;
 
   for (const auto& req : reqs) {
-    if (req.attn_dp_group_id != attn_dp_group_id) continue;
+    // Prefill is GLOBAL only under add-card CP (tail-write covers every rank's zigzag share); other
+    // configs filter both prefill and decode by group.
+    if (req.attn_dp_group_id != attn_dp_group_id && (dp_grouping ? IsPaged(req) : true)) continue;
 
     const int seq_len = static_cast<int>(req.forwarding_tokens->size());
     const int extend_len = static_cast<int>(req.GetInputIdsLength());
@@ -502,7 +506,7 @@ static void PrepareOutLoc(CompressorAttentionMeta& compressor, CompressorSharedA
 void PrepareCompressor(const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id,
                        CompressorSharedAttentionMeta& compressor_shared, CompressorAttentionMeta& flash_compressor,
                        CompressorAttentionMeta* paged_compressor, std::shared_ptr<Context> context,
-                       bool is_speculative_draft, int dcp_size, int dcp_rank) {
+                       bool is_speculative_draft, int dcp_size, int dcp_rank, bool dp_grouping) {
   // Reset shared tensor offsets
   compressor_shared.c4_indices_tensor.shape = {0};
   compressor_shared.c128_indices_tensor.shape = {0};
@@ -559,7 +563,9 @@ void PrepareCompressor(const std::vector<ForwardRequest>& forward_reqs, uint32_t
   std::unordered_set<int64_t> active_ids;
   active_ids.reserve(forward_reqs.size());
   for (const auto& req : forward_reqs) {
-    if (req.attn_dp_group_id == attn_dp_group_id) {
+    // Prefill is GLOBAL only under add-card CP (every rank compresses its own zigzag share of every
+    // prefill request); other configs filter both prefill and decode by group.
+    if (req.attn_dp_group_id == attn_dp_group_id || (dp_grouping && !IsPaged(req))) {
       active_ids.insert(req.req_id);
     }
   }
@@ -593,7 +599,8 @@ void PrepareCompressor(const std::vector<ForwardRequest>& forward_reqs, uint32_t
   // 其 prefix 是刚 prefill 完的 prompt（长度任意），不是 256 对齐的 cache 前缀，
   // tail-read 的前提不成立，只在主 forward 上执行。
   if (!is_speculative_draft) {
-    PrepareTailIndices(forward_reqs, attn_dp_group_id, new_req_ids, compressor_shared, slot_resource, context);
+    PrepareTailIndices(forward_reqs, attn_dp_group_id, new_req_ids, compressor_shared, slot_resource, context,
+                       dp_grouping);
   }
 
   // Reset per-batch state
@@ -608,16 +615,24 @@ void PrepareCompressor(const std::vector<ForwardRequest>& forward_reqs, uint32_t
   // decode-descending sort: MTP decode token_num > 1 before std decode token_num == 1).
   bool seen_paged = false;
   for (const auto& req : forward_reqs) {
-    if (req.attn_dp_group_id != attn_dp_group_id) continue;
-    if (!IsPaged(req)) {
-      KLLM_CHECK_WITH_INFO(!seen_paged,
+    const bool is_flash = !IsPaged(req);
+    const bool group_match = req.attn_dp_group_id == attn_dp_group_id;
+    // Prefill is GLOBAL only under add-card CP; other configs filter both prefill and decode by group.
+    if (!dp_grouping && !group_match) {
+      continue;
+    }
+    if (is_flash) {
+      // add-card keeps prefill global, so a different group's flash may legitimately appear after
+      // this group's paged under the group-major order; only THIS group's flash must precede its own
+      // paged (kv_score slicing in compressor.cpp relies on that within-group ordering).
+      KLLM_CHECK_WITH_INFO(!seen_paged || !group_match,
                            fmt::format("Compressor requires all flash (non-IsPaged) requests to appear before "
                                        "paged (IsPaged) requests in forward_reqs for a given dp group. "
                                        "Detected out-of-order request (req_id={}).",
                                        req.req_id));
       flash_compressor.dp_reqs.emplace_back(&req);
       flash_compressor.dp_tokens += req.GetInputIdsLength();
-    } else {
+    } else if (group_match) {
       seen_paged = true;
       if (paged_compressor) {
         paged_compressor->dp_reqs.emplace_back(&req);

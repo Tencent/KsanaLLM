@@ -28,7 +28,21 @@ class SchedulerTickTok {
 
   static void SetThreadIndex(size_t thread_index) { thread_index_ = thread_index; }
 
+  // Under KLLM_PCP_OPT_8CARD_DP the dp groups share one cache_manager and are scheduled serially, so
+  // the cross-dp barrier (and the Lock/Unlock token) must not wait for the peer group.
+  void SetSerialMode(bool serial_mode) { serial_mode_ = serial_mode; }
+
   __attribute__((hot)) void Lock() {
+    // Under serial_mode_ (KLLM_PCP_OPT_8CARD_DP's shared-cache_manager scheduling), every dp group's
+    // Schedule() runs sequentially on the SAME thread, one after another -- there is never a second
+    // thread for the round-robin token (thread_index_/visit_order_) to hand off to. Without this
+    // check, the first group's own SECOND Lock() call (after its own Unlock() already advanced
+    // current_idx_ to "the other group's turn") blocks forever: no other thread will ever call
+    // Unlock() to advance it back. Serial execution has no concurrent access to guard here anyway
+    // (one thread, one request at a time), so skipping the token wait entirely is safe.
+    if (serial_mode_) {
+      return;
+    }
     std::unique_lock<std::mutex> lock(guard_mutex_);
 
     // Blocking on wait only if pred not true.
@@ -44,6 +58,10 @@ class SchedulerTickTok {
   }
 
   __attribute__((hot)) void Unlock() {
+    // See Lock()'s comment: serial mode has no round-robin token to advance.
+    if (serial_mode_) {
+      return;
+    }
     std::unique_lock<std::mutex> lock(guard_mutex_);
 
     // If not locked, return immediately.
@@ -122,6 +140,9 @@ class SchedulerTickTok {
 
   // Make all threads arrive same check point.
   __attribute__((hot)) void Barrier() {
+    if (serial_mode_) {
+      return;
+    }
     std::unique_lock<std::mutex> lock(guard_mutex_);
 
     size_t cur_inst = instance_;
@@ -153,6 +174,9 @@ class SchedulerTickTok {
 
   size_t wait_num_ = 0;
   size_t instance_ = 0;
+
+  // True when the dp groups are scheduled serially (share_kv_cache); skips the cross-dp barrier.
+  bool serial_mode_ = false;
 
   inline static thread_local size_t thread_index_;
 };

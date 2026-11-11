@@ -514,6 +514,18 @@ struct ParallelismBasicConfig {
   // and the ~50 GlobalContext call sites keep their current behaviour.
   size_t attn_cp_size{1};  // PCP: shard prefill tokens across cp_size ranks.
   size_t dcp_size{1};      // DCP: interleave KV storage across dcp_size ranks.
+  // CP deployment mode (yaml setting.context_parallel.deployment_mode): 0 = squeeze (single model,
+  // MoE sharded node-wide), 1 = add_card (per-CP-group replica, MoE sharded per group). Replaces
+  // the KLLM_PCP_OPT_8CARD env flag.
+  int deployment_mode{0};
+  // Decode DP grouping (yaml setting.context_parallel.decode_grouping): 0 = off, 1 = on. Replaces
+  // the KLLM_PCP_OPT_8CARD_DP env flag.
+  int decode_grouping{0};
+
+  // add-card + decode DP grouping: the compact-layout / global-prefill semantics in dsv4_mqa /
+  // executor_infer_request / attention_meta_creator / model_input / compressor_builder only hold
+  // under this topology. Other configs must fall back to full-batch + zero-pad + group filtering.
+  bool IsAddCardDpGrouping() const { return dcp_size <= 1 && attn_cp_size > 1 && decode_grouping == 1; }
 };
 
 enum W4AFP8_MOE_BACKEND { Default = 0, GroupTriton = 1, TensorTriton = 2 };

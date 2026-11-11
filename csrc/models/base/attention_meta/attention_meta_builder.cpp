@@ -136,8 +136,8 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
 
   if (!shared_meta.layer_kv_cache_ptr_initialized) {
     const auto block_allocator_manager = reqs.front()->block_allocator_manager;
-    const auto block_allocator_group = block_allocator_manager->GetBlockAllocatorGroup(config.attn_dp_group_id);
-    const auto device_allocator = block_allocator_group->GetDeviceBlockAllocator(config.attn_dp_rank_id);
+    const auto block_allocator_group = block_allocator_manager->GetBlockAllocatorGroup(config.kv_block_group_id);
+    const auto device_allocator = block_allocator_group->GetDeviceBlockAllocator(config.kv_block_rank_id);
 
     for (const auto& kv_cache_type : config.kv_cache_types) {
       void** current_layer_kv_cache_ptr;

@@ -30,6 +30,7 @@
 #include "utils/singleton.h"
 #include "utils/status.h"
 #include "utils/string_utils.h"
+#include "utils/utils.h"
 
 #include "runtime/prompt_score.h"
 
@@ -38,7 +39,11 @@ namespace ksana_llm {
 BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_config, const RuntimeConfig& runtime_config,
                                std::shared_ptr<ScheduleOutputPool> schedule_output_pool)
     : batch_scheduler_config_(batch_scheduler_config),
-      dp_num_(runtime_config.parallel_basic_config.attn_data_parallel_size),
+      // decode_grouping == 1: the 2 CP groups {0,1,2,3}/{4,5,6,7} become 2 request-routing DP groups.
+      dp_num_(runtime_config.parallel_basic_config.IsAddCardDpGrouping()
+                  ? runtime_config.parallel_basic_config.attn_cp_size
+                  : runtime_config.parallel_basic_config.attn_data_parallel_size),
+      share_kv_cache_(runtime_config.parallel_basic_config.IsAddCardDpGrouping()),
       schedule_output_pool_(schedule_output_pool) {
   token_id_compact_enabled_ = CanUseCompactTokenId(batch_scheduler_config, runtime_config);
   pp_batch_num_ = batch_scheduler_config_.max_pp_batch_num > 0 ? batch_scheduler_config_.max_pp_batch_num : 1;
@@ -61,6 +66,7 @@ BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_confi
 
   scheduler_shared_counter_ = std::make_shared<SchedulerSharedCounter>(dp_num_);
   scheduler_ticktok_ = std::make_shared<SchedulerTickTok>(dp_num_);
+  scheduler_ticktok_->SetSerialMode(share_kv_cache_);
 
   schedule_strategies_.resize(dp_num_);
   batch_states_.resize(dp_num_);
@@ -71,6 +77,7 @@ BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_confi
     schedule_strategies_[i]->SetSharedCounter(scheduler_shared_counter_);
     schedule_strategies_[i]->SetSchedulerTickTok(scheduler_ticktok_);
     schedule_strategies_[i]->SetDataParaGroupId(i);
+    schedule_strategies_[i]->SetSerialMode(share_kv_cache_);
 
     batch_states_[i].resize(pp_batch_num_);
     for (size_t j = 0; j < pp_batch_num_; j++) {
@@ -516,21 +523,30 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
   }
   BalancePPMultiBatchReqs(multi_batch_id);
 
-  std::vector<std::future<void>> futures;
-  for (size_t i = 0; i < dp_num_; i++) {
-    futures.push_back(threadpool_->Submit([this, i, multi_batch_id] {
+  // Under KLLM_PCP_OPT_8CARD_DP the routing groups share one node-wide cache_manager, which is not
+  // thread-safe, so run the strategies serially instead of submitting them to the threadpool.
+  if (share_kv_cache_) {
+    for (size_t i = 0; i < dp_num_; i++) {
       schedule_strategies_[i]->SetBatchState(batch_states_[i][multi_batch_id]);
       schedule_strategies_[i]->Schedule(dp_waiting_reqs_[i]);
-    }));
-  }
+    }
+  } else {
+    std::vector<std::future<void>> futures;
+    for (size_t i = 0; i < dp_num_; i++) {
+      futures.push_back(threadpool_->Submit([this, i, multi_batch_id] {
+        schedule_strategies_[i]->SetBatchState(batch_states_[i][multi_batch_id]);
+        schedule_strategies_[i]->Schedule(dp_waiting_reqs_[i]);
+      }));
+    }
 
-  for (auto& future : futures) {
-    // future.wait() does not observe exceptions stored in the packaged_task's shared state;
-    // only .get() rethrows them. A failed KLLM_CHECK inside the submitted Schedule() call was
-    // being silently discarded here, letting a partially-updated scheduler state (e.g. some
-    // requests in running_reqs never reaching SetPlanningTask()) flow on to the launch phase,
-    // which then crashed far later and on an unrelated request with a misleading assertion.
-    future.get();
+    for (auto& future : futures) {
+      // future.wait() does not observe exceptions stored in the packaged_task's shared state;
+      // only .get() rethrows them. A failed KLLM_CHECK inside the submitted Schedule() call was
+      // being silently discarded here, letting a partially-updated scheduler state (e.g. some
+      // requests in running_reqs never reaching SetPlanningTask()) flow on to the launch phase,
+      // which then crashed far later and on an unrelated request with a misleading assertion.
+      future.get();
+    }
   }
 
   size_t total_running_size = 0;

@@ -37,6 +37,10 @@ void ModelBuilder::BuildForwardRequests(std::vector<std::shared_ptr<ExecutorInfe
                                         std::vector<ForwardRequest> &forward_reqs) {
   PROFILE_EVENT_SCOPE(build_forward_requests, "Exec.BuildModelInput.BuildForwardRequests");
   const size_t dcp_size = context_->global->GetDcpSize();
+  // The KV/SWA block allocator stays node-wide under KLLM_PCP_OPT_8CARD_DP (one shared group,
+  // rank/attn_tp) even though the request-routing DP group narrows to rank/(tp/cp). GetForwardRequest
+  // indexes the block allocator with this value, so it must be the node-wide group/rank, not the
+  // routing-DP group/rank.
   const size_t attn_dp_group_id =
       (dcp_size > 1) ? (context_->device->GetDeviceId() / dcp_size)
                      : (context_->device->GetDeviceId() / context_->global->GetAttentionTensorParallelSize());
@@ -55,6 +59,13 @@ void ModelBuilder::BuildForwardRequests(std::vector<std::shared_ptr<ExecutorInfe
     // EAGLE3: independent draft KV pool, indexed by Target-owned block IDs.
     req_ptr->draft_block_allocator_manager = draft_block_allocator_manager_;
     req_ptr->model_instance = model_instance_;
+    // add-card decode DP grouping keeps the KV/SWA allocator node-wide (one shared group), so every
+    // rank must append every request's blocks; other configs filter by the request's routing group.
+    // Mirrors ParallelismBasicConfig::IsAddCardDpGrouping() (schedule_config_parser.h), the single
+    // source of truth for this predicate; keep the two in lockstep.
+    req_ptr->dp_grouping_active =
+        (context_->global->GetDcpSize() <= 1 && context_->global->GetContextParallelSize() > 1 &&
+         context_->global->GetDecodeGrouping() == 1);
     req_ptr->step += 1;
 
     // Pull from per-request cached ForwardRequest. The cache appends new kv_cache_ptrs and

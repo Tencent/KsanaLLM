@@ -160,6 +160,22 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   }
 
   const size_t dcp_size = runtime_config.parallel_basic_config.dcp_size;
+  // KLLM_PCP_OPT_8CARD_DP: the request-routing DP group is rank / (tp/cp) (= rank/4 under add-card,
+  // two groups {0,1,2,3}/{4,5,6,7}), while the KV block allocator stays node-wide (rank / attn_tp,
+  // one shared group) so each request's KV remains an 8-rank replica. Computed independently of
+  // GetAttentionDataParallelSize(), which must stay 1 so the KV block allocator keeps one node-wide group.
+  kv_block_group_id_ = rank_ / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
+  kv_block_rank_id_ = static_cast<int>(rank_ % runtime_config.parallel_basic_config.attn_tensor_parallel_size);
+  const bool dp_grouping = (dcp_size <= 1 && runtime_config.parallel_basic_config.attn_cp_size > 1 &&
+                            runtime_config.parallel_basic_config.decode_grouping == 1);
+  const size_t route_group_width =
+      dp_grouping ? runtime_config.parallel_basic_config.tensor_parallel_size /
+                        runtime_config.parallel_basic_config.attn_cp_size
+                  : runtime_config.parallel_basic_config.attn_tensor_parallel_size;
+  // Clamp to at least 1: a test-only tp=1/attn_tp=8 config (or any tp < attn_tp) would floor-divide
+  // to 0, emptying attn_dp_group_offsets_/dp_input_ids_lens and corrupting the kunlun block table.
+  const size_t route_dp_size =
+      std::max<size_t>(1, runtime_config.parallel_basic_config.tensor_parallel_size / route_group_width);
   if (dcp_size > 1) {
     // DCP: group by dcp_color = rank / dcp_size, rank within group = rank % dcp_size.
     attn_dp_group_id_ = rank_ / dcp_size;
@@ -167,9 +183,9 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
     // DCP mode: #groups = tp_size / dcp_size, not from YAML attn_data_para_size.
     attn_dp_group_size_ = runtime_config.parallel_basic_config.tensor_parallel_size / dcp_size;
   } else {
-    attn_dp_group_id_ = rank_ / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
-    attn_dp_rank_id_ = rank_ % runtime_config.parallel_basic_config.attn_tensor_parallel_size;
-    attn_dp_group_size_ = runtime_config_.parallel_basic_config.attn_data_parallel_size;
+    attn_dp_group_id_ = rank_ / route_group_width;
+    attn_dp_rank_id_ = rank_ % route_group_width;
+    attn_dp_group_size_ = route_dp_size;
   }
   attn_dp_group_offsets_.assign(attn_dp_group_size_, 0);
   KLLM_LOG_INFO << "rank:" << rank_ << ", attn_dp_group_id_: " << attn_dp_group_id_
@@ -338,6 +354,8 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
         xpu_graph_mode_, &graph_rotary_pos_buf
 #endif  // ENABLE_KUNLUN
   });
+  builder_config_->kv_block_group_id = kv_block_group_id_;
+  builder_config_->kv_block_rank_id = kv_block_rank_id_;
   builder_config_->layer_num_per_block = layer_num_per_block;
   builder_config_->draft_block_size = draft_block_size_;
   builder_config_->draft_kv_cache_layer_offsets = draft_kv_cache_layer_offsets_;
@@ -462,6 +480,8 @@ void ModelInput::ReplaceAttentionMetaCreator(std::unique_ptr<AttentionMetaCreato
         xpu_graph_mode_, &graph_rotary_pos_buf
 #endif  // ENABLE_KUNLUN
   });
+  builder_config_->kv_block_group_id = kv_block_group_id_;
+  builder_config_->kv_block_rank_id = kv_block_rank_id_;
   // A replacement creator must receive the same split-pool geometry as the
   // default creator; otherwise model-specific builders would index layer 61.
   builder_config_->layer_num_per_block =
@@ -716,20 +736,19 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   context_kv_cache_block_num = 0;
   decode_kv_cache_block_num = 0;
   has_request_target = false;
+  const bool dp_grouping = runtime_config_.parallel_basic_config.IsAddCardDpGrouping();
   for (const auto& req : forward_reqs) {
-    if (req.attn_dp_group_id == attn_dp_group_id_) {
-      if (req.GetType() == ForwardRequestType::kFlash) {
-        // PCP: the trunk (embedding/MLP/MoE) always carries the full sequence on every rank -- only
-        // the attention module's own compute is reduced to this cp_rank's local zigzag chunk,
-        // internally (see DeepSeekV3DecoderLayer::Forward). So dp_context_tokens needs no CP-specific
-        // case here at all; see the matching PrepareInputIds comment.
+    const bool group_match = req.attn_dp_group_id == attn_dp_group_id_;
+    if (req.GetType() == ForwardRequestType::kFlash) {
+      // Prefill is GLOBAL only under add-card CP; other configs filter prefill by group like decode.
+      if (dp_grouping || group_match) {
         dp_context_tokens += req.GetInputIdsLength();
         dp_total_prefix_len += req.prefix_cache_len;
         context_kv_cache_block_num += req.kv_cache_ptrs.size();
-      } else {  // req.GetType() == ForwardRequestType::kPage
-        dp_decode_tokens += req.GetInputIdsLength();
-        decode_kv_cache_block_num += req.kv_cache_ptrs.size();
       }
+    } else if (group_match) {  // req.GetType() == ForwardRequestType::kPage
+      dp_decode_tokens += req.GetInputIdsLength();
+      decode_kv_cache_block_num += req.kv_cache_ptrs.size();
     }
     total_sampling_token_num_ += req.own_logits_row_num;
     has_request_target |= (req.request_target != nullptr && !req.request_target->empty());
@@ -1292,7 +1311,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
 #  endif
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager = forward_reqs.front().block_allocator_manager;
 
-  const auto block_allocator_group = block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id_);
+  const auto block_allocator_group = block_allocator_manager->GetBlockAllocatorGroup(kv_block_group_id_);
   std::shared_ptr<BlockAllocatorInterface> device_allocator = block_allocator_group->GetDeviceBlockAllocator(rank_);
   size_t device_block_num = block_allocator_group->GetBlockAllocatorGroupConfig().device_block_num;
 
@@ -2067,7 +2086,14 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
       cur_batch_pairs_cpu_.push_back(last_offset);
     }
     dp_max_forwarding_tokens = std::max(dp_max_forwarding_tokens, input_ids_len);
-    dp_input_ids_lens[req.attn_dp_group_id] += input_ids_len;
+    // Only decode rows participate in attn-dp routing-group offset accounting under add-card CP:
+    // prefill runs global there and must not skew attn_dp_group_offsets_ (which decode's all_gather
+    // de-pad boundary reads on mixed steps). Other configs count both prefill and decode rows.
+    if (runtime_config_.parallel_basic_config.IsAddCardDpGrouping()
+            ? req.GetType() == ForwardRequestType::kPage
+            : true) {
+      dp_input_ids_lens[req.attn_dp_group_id] += input_ids_len;
+    }
     input_offset_list_uint64.emplace_back(input_offset_list_uint64.back() + input_length);
     input_prefix_list_uint64.emplace_back(input_prefix_list_uint64.back() + skip_token_num);
 

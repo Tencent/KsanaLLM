@@ -107,15 +107,23 @@ AttentionMetaCreator::MetaArrays AttentionMetaCreator::BuildAttentionMetas(
 #else
   constexpr bool merge_paged = false;
 #endif
+
+  // Prefill is GLOBAL only under add-card CP (every rank carries the full prefill sequence and
+  // splits it via zigzag); other configs filter prefill by attn_dp_group_id like decode.
+  const bool prefill_global = config_.runtime_config.parallel_basic_config.IsAddCardDpGrouping();
+
   for (const auto& req : forward_reqs) {
     const size_t input_ids_len = req.GetInputIdsLength();
     if (req.GetType() == ForwardRequestType::kFlash) {
+      // multi_token_request_num stays global (it drives is_multi_token_forward); only
+      // dp_multi_token_request_num and dp_reqs are filtered by the routing group.
       ++result.multi_token_request_num;
-      if (req.attn_dp_group_id == attn_dp_group_id) {
-        ++result.dp_multi_token_request_num;
-        flash_meta.dp_reqs.emplace_back(const_cast<ForwardRequest*>(&req));
-        flash_meta.total_dp_input_ids_len += input_ids_len;
+      if (!prefill_global && req.attn_dp_group_id != attn_dp_group_id) {
+        continue;
       }
+      ++result.dp_multi_token_request_num;
+      flash_meta.dp_reqs.emplace_back(const_cast<ForwardRequest*>(&req));
+      flash_meta.total_dp_input_ids_len += input_ids_len;
     } else {  // ForwardRequestType::kPage
       ++result.single_token_request_num;
       if (req.attn_dp_group_id == attn_dp_group_id) {

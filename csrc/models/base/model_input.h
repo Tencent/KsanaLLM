@@ -493,6 +493,14 @@ class ModelInput {
   // |     GPU0   |     GPU1    |     GPU2   |     GPU3    |
   size_t attn_dp_group_id_ = 0;
   int attn_dp_rank_id_ = 0;
+  // KV block allocator group id: stays node-wide (rank / attn_tensor_parallel_size) under
+  // KLLM_PCP_OPT_8CARD_DP so each request's KV remains an 8-rank replica, while attn_dp_group_id_
+  // above narrows to the request-routing DP group (rank / (tp/cp)).
+  size_t kv_block_group_id_ = 0;
+  // KV block allocator rank id: rank % attn_tensor_parallel_size (= rank under add-card, one shared
+  // group). Distinct from attn_dp_rank_id_ (= rank % route_group_width), which is the request-routing
+  // DP rank; block allocators (KV/SWA) must be indexed by kv_block_group_id_/kv_block_rank_id_.
+  int kv_block_rank_id_ = 0;
 
   size_t attn_dp_group_size_;
 

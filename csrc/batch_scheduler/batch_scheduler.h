@@ -52,6 +52,10 @@ class BatchScheduler : public BatchSchedulerInterface {
 
   std::shared_ptr<CacheManagerInterface> &GetCacheManager(int attn_dp_idx) override;
 
+  // Number of request-routing DP groups the scheduler splits into. Under KLLM_PCP_OPT_8CARD_DP this is
+  // attn_cp_size (two groups {0,1,2,3}/{4,5,6,7}) while the KV block allocator stays one node-wide group.
+  size_t GetDpNum() const { return dp_num_; }
+
   // Set the transfer engine instance for all schedule strategies.
   void SetTransferEngine(std::shared_ptr<TransferEngine> transfer_engine);
 
@@ -108,6 +112,10 @@ class BatchScheduler : public BatchSchedulerInterface {
   bool token_id_compact_enabled_ = false;
 
   size_t dp_num_;
+  // True under KLLM_PCP_OPT_8CARD_DP: the dp_num_ routing groups share one node-wide KV block allocator
+  // (one cache_manager), so the per-group strategies must run serially (the cache_manager is not
+  // thread-safe). False in the normal DP path where each group owns its own cache_manager.
+  bool share_kv_cache_ = false;
   size_t pp_batch_num_;
   bool always_return_launchable_req_ = false;  // Always return launchable request when expert parallel world size>1
 

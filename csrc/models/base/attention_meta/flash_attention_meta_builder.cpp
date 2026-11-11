@@ -79,8 +79,8 @@ void StandardFlashAttentionMetaBuilder::PrepareFlexibleCache(FlashAttentionMeta&
   std::vector<void*> dst_flexible_kv_cache_cpu(dst_flexible_kv_cache_id_cpu.size());
   std::vector<void*> src_flexible_kv_cache_cpu(src_flexible_kv_cache_id_cpu.size());
   const auto block_allocator_manager = meta.dp_reqs.front()->block_allocator_manager;
-  auto device_allocator = block_allocator_manager->GetBlockAllocatorGroup(config_.attn_dp_group_id)
-                              ->GetDeviceBlockAllocator(config_.attn_dp_rank_id);
+  auto device_allocator = block_allocator_manager->GetBlockAllocatorGroup(config_.kv_block_group_id)
+                              ->GetDeviceBlockAllocator(config_.kv_block_rank_id);
   device_allocator->GetBlockPtrs(dst_flexible_kv_cache_id_cpu, dst_flexible_kv_cache_cpu);
   device_allocator->GetBlockPtrs(src_flexible_kv_cache_id_cpu, src_flexible_kv_cache_cpu);
 

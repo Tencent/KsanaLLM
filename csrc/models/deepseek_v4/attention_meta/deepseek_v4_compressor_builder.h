@@ -27,6 +27,7 @@ bool ShouldSkipCompressorTailRead(const ForwardRequest& req);
 void PrepareCompressor(const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id,
                        CompressorSharedAttentionMeta& compressor_shared, CompressorAttentionMeta& flash_compressor,
                        CompressorAttentionMeta* paged_compressor, std::shared_ptr<Context> context,
-                       bool is_speculative_draft = false, int dcp_size = 1, int dcp_rank = 0);
+                       bool is_speculative_draft = false, int dcp_size = 1, int dcp_rank = 0,
+                       bool dp_grouping = false);
 
 }  // namespace ksana_llm

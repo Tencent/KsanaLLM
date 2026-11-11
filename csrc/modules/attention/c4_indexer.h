@@ -34,6 +34,10 @@ class C4Indexer {
   // Outputs:
   //   - q_indexer_tensors: qr projected by wq_b [total_tokens, n_heads, head_dim]
   //   - topk_indices: top-k block indices [total_tokens, index_topk]
+  // CP-local mode (PCP, both non-null): x/qr stay FULL-sequence for the K side (compressor's compressed
+  //   KV must be global), while cp_local_x/cp_local_qr drive the Q side (weights_proj/wq_b/top-k rows)
+  //   at THIS rank's zigzag-local token count only. dp_context_tokens (see PrepareCpLocalFlashIndexer)
+  //   is the local prefill count in this mode, so the flash branch scores local Q against global K.
   // DCP-only params (dcp_size_ == 1: all four are ignored; pass nullptr):
   //   - dcp_raw_topk_indices: scratch for this rank's LOCAL LOGICAL top-K positions
   //   - dcp_local_topk_scores: corresponding scores for the above
@@ -42,7 +46,8 @@ class C4Indexer {
   Status Forward(const Tensor& x, const Tensor& qr, const Tensor& workspace, std::vector<Tensor>& q_indexer_tensors,
                  Tensor& topk_indices, ForwardingContext& forwarding_context, Tensor* dcp_raw_topk_indices = nullptr,
                  Tensor* dcp_local_topk_scores = nullptr, Tensor* dcp_global_topk_positions = nullptr,
-                 std::shared_ptr<DcpCommunicator> dcp_communicator = nullptr);
+                 std::shared_ptr<DcpCommunicator> dcp_communicator = nullptr, const Tensor* cp_local_x = nullptr,
+                 const Tensor* cp_local_qr = nullptr);
 
  private:
   const int layer_idx_;

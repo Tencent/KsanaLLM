@@ -287,12 +287,21 @@ class Dsv4Mqa {
   int dcp_size_ = 1;
   int dcp_rank_ = 0;
 
+  // Q-side CP localization of the C4 indexer is enabled iff CP is active. DSV4 never uses the
+  // hierarchical indexer, so this matches PrepareFlashIndexer's `cp_size > 1 && !hierarchical` gate;
+  // keeping the two in lockstep avoids the stale two-site predicate hazard.
+  bool CpLocalIndexerEnabled() const { return cp_size_ > 1; }
+
   // Dimension fields derived from model config at construction time
   uint32_t head_dim_;      // qk_nope_head_dim + qk_rope_head_dim
   uint32_t q_lora_rank_;   // LoRA rank for Q projection
   uint32_t o_lora_rank_;   // LoRA rank for output projection
   size_t n_local_heads_;   // head_num / attn_tensor_parallel_size
   size_t o_local_groups_;  // o_groups / attn_tensor_parallel_size
+  size_t atp_size_ = 1;    // attn_tensor_parallel_size; ==1 under KLLM_PCP_OPT_ATTN_TP1 (no head shard)
+  // add-card + decode DP grouping: compact output layout + all_gather merge hold only under this
+  // topology; otherwise the full-batch layout + zero-pad + node-wide AllReduce path must be used.
+  bool dp_grouping_active_ = false;
 
   // ── Shared pre-allocated buffers ────────────────────────────────────────────
   Dsv4AttnBuffer& dsv4_attn_buffer_;

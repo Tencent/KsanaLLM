@@ -84,6 +84,11 @@ class DeepSeekV4DecoderLayer {
   const bool enable_full_shared_expert_;
   int layer_idx_;
   int rank_;
+  bool skip_attn_allreduce_ = false;  // attn_tensor_para_size==1 (single card): no O_PROJ reduce
+  // KLLM_PCP_OPT_8CARD_DP: decode attention is routed into tp/cp routing groups, so each rank's
+  // post-attn hidden only fills its own group's token range; a cp_comm reduce (sum) merges the two
+  // groups' ranges back to the full token set before the residual add / global MoE (X-1).
+  bool dp_grouping_active_ = false;
   uint32_t num_hash_layers_ = 0;
 
   std::shared_ptr<TwoLayeredFFN> mlp_;

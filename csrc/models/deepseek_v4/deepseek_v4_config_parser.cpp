@@ -8,6 +8,7 @@
 #include "configure/json_config_utils.h"
 #include "configure/quant_config_parser.h"
 #include "utils/singleton.h"
+#include "utils/utils.h"
 
 namespace ksana_llm {
 
@@ -35,8 +36,16 @@ Status DeepSeekV4ConfigParser::ParseV4Config(const nlohmann::json &config_json,
   deepseek_v4_config->attn_data_para_size = parallel_basic_config.attn_data_parallel_size;
   size_t ep = parallel_basic_config.expert_parallel_size;
   deepseek_v4_config->expert_para_size = ep == 0 ? 1 : ep;
-  deepseek_v4_config->moe_tensor_para_size =
-      deepseek_v4_config->tensor_para_size / deepseek_v4_config->expert_para_size;
+  // deployment_mode == 1 ("add-card"): see schedule_config_parser's moe_tensor_para_size note --
+  // group-width shard.
+  size_t moe_tp_base = deepseek_v4_config->tensor_para_size;
+  if (parallel_basic_config.attn_cp_size > 1 && parallel_basic_config.deployment_mode == 1) {
+    moe_tp_base /= parallel_basic_config.attn_cp_size;
+  }
+  // moe_tp_base / expert_para_size floor-divides to 0 when expert_para_size > moe_tp_base (8-card
+  // add-card: moe_tp_base = tp/cp = 4, expert_para_size = 8 -> 0), which weight loading then feeds to
+  // DivRoundUp as a zero divisor (SIGFPE). 0 here means "no MoE TP shard" == 1, so clamp to 1.
+  deepseek_v4_config->moe_tensor_para_size = std::max<size_t>(moe_tp_base / deepseek_v4_config->expert_para_size, 1);
 
   deepseek_v4_config->weight_data_type = GetModelDataType(config_json);
 

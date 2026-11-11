@@ -139,14 +139,27 @@ std::vector<int> ExecutorInferRequest::GetKVOccupiedDevices() {
   return kv_occupied_devices;
 }
 
-void ExecutorInferRequest::AppendBlockPtrs(size_t attn_dp_rank_id) {
-  block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id)
+void ExecutorInferRequest::AppendBlockPtrs(size_t kv_block_group_id, size_t attn_dp_rank_id) {
+  // Nothing to append when the request has no KV blocks yet, and the allocator is absent in unit
+  // tests that construct ExecutorInferRequest directly (CreateReq leaves it null).
+  if (block_allocator_manager == nullptr || kv_cache_blocks.empty()) {
+    return;
+  }
+  block_allocator_manager->GetBlockAllocatorGroup(kv_block_group_id)
       ->GetDeviceBlockAllocator(attn_dp_rank_id)
       ->AppendBlockPtrs(kv_cache_blocks, forward_request_->kv_cache_ptrs);
 }
 
 ForwardRequest *ExecutorInferRequest::GetForwardRequest(size_t attn_dp_group_id_local, size_t attn_dp_rank_id,
                                                         uint32_t layer_num) {
+  // attn_dp_group_id_local is this EXECUTOR's own KV block allocator group (node-wide, e.g. always 0
+  // under KLLM_PCP_OPT_8CARD_DP since the KV allocator keeps one group covering all 8 devices) --
+  // it must be used for every GetBlockAllocatorGroup() lookup below, NOT this request's own
+  // attn_dp_group_id (the scheduler's routing tag, which can be 0 or 1 under 8CARD_DP routing and
+  // does not correspond to any block-allocator group of that index). Using the request's routing
+  // tag here returns nullptr for any request the scheduler routed to group 1, and the following
+  // ->GetDeviceBlockAllocator() call on that null group is a null-pointer dereference -- this was
+  // the root cause of the attn-dp concurrency hang/crash (2026-11-05 investigation).
   if (forward_request_ == nullptr) {
     forward_request_ = std::make_unique<ForwardRequest>();
 
@@ -204,42 +217,49 @@ ForwardRequest *ExecutorInferRequest::GetForwardRequest(size_t attn_dp_group_id_
   // MTP: 1 real token + accepted drafts。
   forward_request_->num_accepted_tokens = 1 + static_cast<int>(spec_state.accepted_tokens.size());
 
-  // Update kv cache pointers incrementally (skip blocks not belonging to current dp group).
-  if (attn_dp_group_id_local == attn_dp_group_id) {
-    // The engine may rewrite kv_cache_blocks in place (prefix-cache invalidation shrinks it via
-    // PrefixCacheManager::AllocateRequestBlocksInternal's resize).
-    // Any divergence from the already-synced prefix invalidates every cached pointer / atb id,
-    // so drop them and rebuild from scratch.
-    if (kv_cache_blocks.size() >= synced_kv_block_ids_.size() &&
-        std::equal(synced_kv_block_ids_.begin(), synced_kv_block_ids_.end(), kv_cache_blocks.begin())) {
-      synced_kv_block_ids_.insert(synced_kv_block_ids_.end(), kv_cache_blocks.begin() + synced_kv_block_ids_.size(),
-                                  kv_cache_blocks.end());
-    } else {
-      KLLM_LOG_DEBUG << "req " << req_id << ": kv_cache_blocks diverged from synced prefix (synced "
-                     << synced_kv_block_ids_.size() << " blocks, now " << kv_cache_blocks.size()
-                     << "), rebuilding kv ptrs / atb ids from scratch";
-      forward_request_->kv_cache_ptrs.clear();
-      forward_request_->atb_kv_cache_base_blk_ids.clear();
-      synced_kv_block_ids_.assign(kv_cache_blocks.begin(), kv_cache_blocks.end());
-    }
+  // Update kv cache pointers incrementally. Under add-card (KLLM_PCP_OPT_8CARD_DP) KV/SWA blocks are
+  // node-wide shared (one shared group, kv_block_group_id=rank/attn_tp), so every rank appends every
+  // request's blocks -- the old attn_dp_group_id filter skipped the other routing group's requests
+  // and left their atb_kv_cache_base_blk_ids empty (GetPhysicalChunkPos assertion). Non add-card
+  // configs keep the per-group filter (see the append gate below).
+  // The engine may rewrite kv_cache_blocks in place (prefix-cache invalidation shrinks it via
+  // PrefixCacheManager::AllocateRequestBlocksInternal's resize).
+  // Any divergence from the already-synced prefix invalidates every cached pointer / atb id,
+  // so drop them and rebuild from scratch.
+  if (kv_cache_blocks.size() >= synced_kv_block_ids_.size() &&
+      std::equal(synced_kv_block_ids_.begin(), synced_kv_block_ids_.end(), kv_cache_blocks.begin())) {
+    synced_kv_block_ids_.insert(synced_kv_block_ids_.end(), kv_cache_blocks.begin() + synced_kv_block_ids_.size(),
+                                kv_cache_blocks.end());
+  } else {
+    KLLM_LOG_DEBUG << "req " << req_id << ": kv_cache_blocks diverged from synced prefix (synced "
+                   << synced_kv_block_ids_.size() << " blocks, now " << kv_cache_blocks.size()
+                   << "), rebuilding kv ptrs / atb ids from scratch";
+    forward_request_->kv_cache_ptrs.clear();
+    forward_request_->atb_kv_cache_base_blk_ids.clear();
+    synced_kv_block_ids_.assign(kv_cache_blocks.begin(), kv_cache_blocks.end());
+  }
 
-    AppendBlockPtrs(attn_dp_rank_id);
+  // add-card keeps the KV allocator node-wide (one shared group), so every rank appends every
+  // request's blocks regardless of the request's routing group; other configs only append requests
+  // routed to this rank's own dp group.
+  if (dp_grouping_active || attn_dp_group_id_local == attn_dp_group_id) {
+    AppendBlockPtrs(attn_dp_group_id_local, attn_dp_rank_id);
 
-    AppendFlatKVCacheBlkIds(layer_num, attn_dp_rank_id);
+    AppendFlatKVCacheBlkIds(attn_dp_group_id_local, layer_num, attn_dp_rank_id);
 
-    UpdateDraftFields(attn_dp_rank_id);
+    UpdateDraftFields(attn_dp_group_id_local, attn_dp_rank_id);
 
-    UpdateSwaFields(attn_dp_rank_id);
+    UpdateSwaFields(attn_dp_group_id_local, attn_dp_rank_id);
   }
 
   return forward_request_.get();
 }
 
-void ExecutorInferRequest::UpdateSwaFields(size_t attn_dp_rank_id) {
+void ExecutorInferRequest::UpdateSwaFields(size_t kv_block_group_id, size_t attn_dp_rank_id) {
   // Static fields: Once initialized, never re-fetch.
   if (swa_block_allocator_manager != nullptr && !swa_kv_cache_blocks.empty() &&
       !forward_request_->swa_block_base_addr) {
-    auto swa_group = swa_block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id);
+    auto swa_group = swa_block_allocator_manager->GetBlockAllocatorGroup(kv_block_group_id);
     std::vector<void *> swa_block_ptrs(1);
     swa_group->GetDeviceBlockAllocator(attn_dp_rank_id)->GetBlockPtrs({0}, swa_block_ptrs);
     forward_request_->swa_block_base_addr = swa_block_ptrs[0];
@@ -264,7 +284,13 @@ void ExecutorInferRequest::UpdateSwaFields(size_t attn_dp_rank_id) {
   }
 }
 
-void ExecutorInferRequest::AppendFlatKVCacheBlkIds(uint32_t layer_num, size_t attn_dp_rank_id) {
+void ExecutorInferRequest::AppendFlatKVCacheBlkIds(size_t kv_block_group_id, uint32_t layer_num,
+                                                    size_t attn_dp_rank_id) {
+  // The allocator and model_instance are absent when a unit test constructs ExecutorInferRequest
+  // directly (CreateReq); there is no physical block metadata to append in that case.
+  if (block_allocator_manager == nullptr || model_instance == nullptr) {
+    return;
+  }
   auto &blk_ids = forward_request_->atb_kv_cache_base_blk_ids;
   const size_t exist_blocks = blk_ids.size();
   const size_t total_blocks = kv_cache_blocks.size();
@@ -278,7 +304,7 @@ void ExecutorInferRequest::AppendFlatKVCacheBlkIds(uint32_t layer_num, size_t at
     return;
   }
 
-  size_t base_id = block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id)
+  size_t base_id = block_allocator_manager->GetBlockAllocatorGroup(kv_block_group_id)
                        ->GetDeviceBlockAllocator(attn_dp_rank_id)
                        ->GetBlocksBaseId();
   const auto *base_cfg = model_instance->GetBaseModelConfig().get();
@@ -310,12 +336,12 @@ void ExecutorInferRequest::AppendFlatKVCacheBlkIds(uint32_t layer_num, size_t at
   }
 }
 
-void ExecutorInferRequest::UpdateDraftFields(size_t attn_dp_rank_id) {
+void ExecutorInferRequest::UpdateDraftFields(size_t kv_block_group_id, size_t attn_dp_rank_id) {
   if (draft_block_allocator_manager == nullptr) {
     return;
   }
   if (!forward_request_->draft_block_base_addr) {
-    const auto draft_group = draft_block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id);
+    const auto draft_group = draft_block_allocator_manager->GetBlockAllocatorGroup(kv_block_group_id);
     const auto draft_allocator = draft_group->GetDeviceBlockAllocator(attn_dp_rank_id);
     forward_request_->draft_block_base_addr = draft_allocator->GetBlocksBasePtr();
     forward_request_->draft_pool_block_num =

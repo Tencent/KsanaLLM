@@ -87,6 +87,8 @@ Status HummingFusedWfp4A16MoeLayer::InitT(const std::vector<std::any>& parameter
   // EPLB acceleration or EP requires expert_map
   enable_load_eplb_config_ = runtime_config.enable_load_eplb_config;
   if (enable_load_eplb_config_ || !using_deepep_) {
+    // ExpertMap maps global expert ids to this rank's local slot range, keyed by the GLOBAL expert
+    // rank (node_rank*ep + rank) so multi-node EP lands each rank on its own shard.
     size_t global_expert_para_rank = context_->global->GetExpertParallelExpertNodeRank() *
                                          runtime_config.parallel_basic_config.expert_parallel_size +
                                      rank_;

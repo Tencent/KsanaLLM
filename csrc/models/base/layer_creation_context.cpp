@@ -9,6 +9,7 @@
 // path reuses it instead of keeping a second copy of the CP grouping formula.
 #include "device/nvidia/cp_comm_group.h"
 #include "utils/singleton.h"
+#include "utils/utils.h"
 
 namespace ksana_llm {
 

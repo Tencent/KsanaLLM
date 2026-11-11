@@ -97,6 +97,21 @@ DeepSeekV4DecoderLayer::DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, Layer
   const int dsv4_cp_rank = model_creation_config.attn_config.layer_info.cp_rank;
   const int dsv4_dcp_size = model_creation_config.attn_config.layer_info.dcp_size;
   const int dsv4_dcp_rank = model_creation_config.attn_config.layer_info.dcp_rank;
+  // layer_info.tensor_para_size==1 (single card): attention weights are unsharded and O_PROJ is
+  // already complete per rank, so the post-attention AllReduce must be skipped.
+  skip_attn_allreduce_ = (model_creation_config.attn_config.layer_info.tensor_para_size == 1);
+  // decode_grouping == 1: mirrors ModelInput's dp_grouping predicate (dcp_size<=1 && cp_size>1 &&
+  // decode_grouping). Decode attention is then routed into tp/cp groups and needs the cp_comm merge
+  // in Forward; off keeps it false so the merge is a no-op.
+  dp_grouping_active_ = (model_creation_config.attn_config.layer_info.cp_size > 1 &&
+                         model_creation_config.attn_config.layer_info.dcp_size <= 1 &&
+                         creation_context.runtime_config.parallel_basic_config.decode_grouping == 1);
+  // The decode merge's de-pad assumes exactly 2 routing groups (len_0 = attn_dp_group_offsets_[1]);
+  // a larger attn_cp_size would need an N-segment gather that is not implemented.
+  if (dp_grouping_active_) {
+    KLLM_CHECK_WITH_INFO(model_creation_config.attn_config.layer_info.cp_size == 2,
+                         "add-card decode grouping only supports attn_cp_size == 2 (2 routing groups)");
+  }
   cp_size_ = dsv4_cp_size;
   cp_rank_ = dsv4_cp_rank;
   if (cp_size_ > 1) {
@@ -174,10 +189,21 @@ Status DeepSeekV4DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
                                                            model_input->flash_meta->local_abs_positions_dev));
 
       if (dp_decode_tokens_now > 0) {
-        // Decode rows need no CP transform -- relocate them straight from the stash into the slot
-        // right after the (now-shrunk) prefill-shard region.
-        Tensor hidden_decode_src =
-            cp_hidden_stash[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
+        // Decode rows need no CP transform -- relocate this rank's own group's decode rows from the
+        // stash (whose decode range is full-batch, group-major) into the slot right after the
+        // (now-shrunk) prefill-shard region. The group offset only exists under add-card decode
+        // grouping (attn_dp_group_offsets_ holds per-group decode counts); other configs keep the
+        // master layout with no group offset.
+        size_t dp_group_offset = 0;
+        if (dp_grouping_active_) {
+          KLLM_CHECK_WITH_INFO(model_input->attn_dp_group_id_ < model_input->attn_dp_group_offsets_.size(),
+                               fmt::format("attn dp group {} out of range (offsets size {})",
+                                           model_input->attn_dp_group_id_,
+                                           model_input->attn_dp_group_offsets_.size()));
+          dp_group_offset = static_cast<size_t>(model_input->attn_dp_group_offsets_[model_input->attn_dp_group_id_]);
+        }
+        Tensor hidden_decode_src = cp_hidden_stash[0].GetView(
+            {dp_decode_tokens_now, hidden_units}, (full_dp_context_tokens + dp_group_offset) * hidden_units);
         Tensor hidden_decode_dst = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
                                                                       local_dp_context_tokens * hidden_units);
         MemcpyAsync(hidden_decode_dst.GetPtr<void>(), hidden_decode_src.GetPtr<void>(),
@@ -203,7 +229,7 @@ Status DeepSeekV4DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
         attn_status = mqa_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context,
                                     cp_communicator_, dcp_communicator_,
                                     /*cp_collective_active=*/cp_active_this_step);
-        if (attn_status.OK()) {
+        if (attn_status.OK() && !skip_attn_allreduce_) {
           // DSv4's O_PROJ (wo_b_proj_) is sharded on the plain attn_tensor_parallel_size, same as MLA's
           // o_proj -- this AllReduce must therefore also be scoped to the CP ATTN_TP sub-group here; see
           // TpCommunicator::AllReduce's use_attn_tp_scope doc comment.
@@ -217,37 +243,74 @@ Status DeepSeekV4DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
       // [0, local_dp_context_tokens) = this rank's post-attn prefill-shard output (needs AllGatherKv
       // back to full_dp_context_tokens rows); rows [local_dp_context_tokens, combined_tokens) =
       // decode's already-correct post-attn output (needs relocating to its final offset,
-      // full_dp_context_tokens). Park the decode rows in cp_full_attn_output_buffer's spare capacity
-      // before the gather rewrites [0, full_dp_context_tokens), then restore them afterward -- see
-      // DeepSeekV3DecoderLayer::Forward's identical gather_and_relocate lambda.
+      // full_dp_context_tokens). The decode rows must land in cp_full_attn_output_buffer's decode
+      // range [full_dp_context_tokens, full_tokens) before the full_tokens-width copyback below --
+      // add-card fills it via the two-group merge, non add-card via a plain park below.
       CREATE_BUFFER_SCOPE(cp_full_tensors, dsv4_attn_buffer_.cp_full_attn_output_buffer);
-      if (dp_decode_tokens_now > 0) {
-        Tensor decode_park =
-            cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
+      const size_t full_tokens = full_hidden_view.shape[0];
+      const size_t decode_full_tokens = full_tokens - full_dp_context_tokens;
+
+      // Merge the two routing groups' decode rows first: the full_tokens-width copyback below
+      // overwrites the whole combined buffer, so decode rows must already sit in the spare buffer's
+      // decode range [full_dp_context_tokens, full_tokens) before that copy. The prefill gather only
+      // writes [0, full_dp_context_tokens), never the decode range. This two-group merge only exists
+      // under add-card decode grouping; other configs park their own decode rows instead.
+      if (dp_grouping_active_ && decode_full_tokens > 0) {
+        KLLM_CHECK_WITH_INFO(model_input->attn_dp_group_offsets_.size() == 2,
+                             fmt::format("two-group decode merge assumes exactly 2 attn dp groups, got {}",
+                                         model_input->attn_dp_group_offsets_.size()));
+        // add-card: attn_dp_group_offsets_ holds DECODE-only counts (prefill runs global and is
+        // excluded from dp_input_ids_lens), so offsets_[1] is exactly group 0's decode row count,
+        // the de-pad boundary this two-group merge splits on.
+        const size_t len_0 = static_cast<size_t>(model_input->attn_dp_group_offsets_[1]);
+        const size_t len_1 = decode_full_tokens - len_0;
+        const size_t decode_max_rank_tokens = std::max(len_0, len_1);
+        auto& standard_shared = *model_input->GetSharedAttentionMeta().GetStandard();
+        const size_t depad_cursor = standard_shared.cp_token_reverse_index.shape[0];
+        // depad_cursor is the prefill write cursor (== full_dp_context_tokens); the de-pad view must
+        // not run past full_tokens, itself capped at max_step_token_num by the scheduler.
+        KLLM_CHECK_WITH_INFO(
+            depad_cursor + decode_full_tokens <= full_tokens,
+            fmt::format("cp_token_reverse_index overflow: cursor {} + decode {} > full_tokens {}", depad_cursor,
+                        decode_full_tokens, full_tokens));
+        Tensor decode_depad_index = standard_shared.cp_token_reverse_index.GetView(
+            {decode_full_tokens}, depad_cursor);
+        std::vector<int32_t> decode_depad_host(decode_full_tokens);
+        for (size_t i = 0; i < len_0; ++i) {
+          decode_depad_host[i] = static_cast<int32_t>(i);
+        }
+        for (size_t i = len_0; i < decode_full_tokens; ++i) {
+          decode_depad_host[i] = static_cast<int32_t>(decode_max_rank_tokens + (i - len_0));
+        }
+        MemcpyAsync(decode_depad_index.GetPtr<void>(), decode_depad_host.data(),
+                    decode_full_tokens * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, stream);
+        Tensor decode_local = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
+                                                                 local_dp_context_tokens * hidden_units);
+        Tensor decode_full = cp_full_tensors[0].GetView({decode_full_tokens, hidden_units},
+                                                        full_dp_context_tokens * hidden_units);
+        STATUS_CHECK_RETURN(cp_communicator_->AllGatherKv(decode_local, decode_full, decode_depad_index,
+                                                          decode_max_rank_tokens));
+      } else if (dp_decode_tokens_now > 0) {
+        // Non add-card CP has no two-group merge. Park this rank's decode output into the spare
+        // buffer's decode range [full_dp_context_tokens, full_tokens) so the full_tokens-width
+        // copyback below restores it instead of overwriting it with stale scratch bytes.
+        Tensor decode_park = cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units},
+                                                        full_dp_context_tokens * hidden_units);
         Tensor decode_src = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
                                                                local_dp_context_tokens * hidden_units);
         MemcpyAsync(decode_park.GetPtr<void>(), decode_src.GetPtr<void>(), decode_src.GetTotalBytes(),
                     MEMCPY_DEVICE_TO_DEVICE, stream);
       }
-      // Must be a row-restricted view: AllGatherImpl requires local.shape[0] to match this step's
-      // max_rank_tokens padding contract -- passing the whole (decode-extended) combined buffer
-      // would feed decode rows into the NCCL all-gather and corrupt every rank's reconstruction.
+
+      // Prefill gather: restore the CP-local prefill-shard rows back to the full prefill sequence.
       Tensor combined_prefill_local = hidden_buffer_tensors_0[0].GetView({local_dp_context_tokens, hidden_units}, 0);
       STATUS_CHECK_RETURN(cp_communicator_->AllGatherKv(combined_prefill_local, cp_full_tensors[0],
                                                         model_input->flash_meta->token_reverse_index,
                                                         model_input->flash_meta->cp_max_rank_tokens));
       hidden_buffer_tensors_0[0].shape = full_hidden_view.shape;
       MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>(), cp_full_tensors[0].GetPtr<void>(),
-                  full_dp_context_tokens * hidden_units * hidden_buffer_tensors_0[0].GetDTypeSize(),
+                  full_tokens * hidden_units * hidden_buffer_tensors_0[0].GetDTypeSize(),
                   MEMCPY_DEVICE_TO_DEVICE, stream);
-      if (dp_decode_tokens_now > 0) {
-        Tensor decode_park =
-            cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
-        Tensor decode_final_dst = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
-                                                                     full_dp_context_tokens * hidden_units);
-        MemcpyAsync(decode_final_dst.GetPtr<void>(), decode_park.GetPtr<void>(), decode_park.GetTotalBytes(),
-                    MEMCPY_DEVICE_TO_DEVICE, stream);
-      }
     } else {
       mqa_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context, cp_communicator_,
                     dcp_communicator_, /*cp_collective_active=*/cp_active_this_step);
@@ -256,10 +319,52 @@ Status DeepSeekV4DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
       // head set and its own token subset), and the correct reduce width is therefore the CP ATTN_TP
       // sub-group for decode-only steps too -- the node-wide TP group would instead sum different
       // tokens' already-complete outputs. Mirrors deepseek_v3_model.cpp's comment on the same point.
-      tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
-                          /*use_attn_tp_scope=*/cp_size_ > 1);
+      // when attn_tp==1 (single card) each rank already holds the full head set, so there is
+      // nothing to reduce -- skip it.
+      if (!skip_attn_allreduce_) {
+        tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
+                            /*use_attn_tp_scope=*/cp_size_ > 1);
+      }
     }
     MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
+  }
+
+  // X-1 (KLLM_PCP_OPT_8CARD_DP, attn-dp decode grouping): the attention output above is this rank's
+  // own group's COMPACT rows [0, dp_total_tokens). All-gather the two routing groups' rows across the
+  // cp_comm pair {0,4}/{1,5}/{2,6}/{3,7}, then de-pad back to the full token set before the residual
+  // add and the global MoE read it. Prefill steps skip this: the cp_active_this_step branch already
+  // restored the full sequence through AllGatherKv.
+  if (dp_grouping_active_ && !cp_active_this_step) {
+    const size_t full_tokens = residual_buffer[0].shape[0];
+    const size_t dp_tokens = hidden_buffer_tensors_0[0].shape[0];
+    const size_t hidden_units = hidden_buffer_tensors_0[0].shape[1];
+    KLLM_CHECK_WITH_INFO(model_input->attn_dp_group_offsets_.size() == 2,
+                         fmt::format("two-group decode merge assumes exactly 2 attn dp groups, got {}",
+                                     model_input->attn_dp_group_offsets_.size()));
+    const size_t len_0 = static_cast<size_t>(model_input->attn_dp_group_offsets_[1]);
+    const size_t len_1 = full_tokens - len_0;
+    const size_t max_rank_tokens = std::max(len_0, len_1);
+
+    // De-pad index: restored row i lives at gathered row i for i < len_0, and at gathered row
+    // max_rank_tokens + (i - len_0) for i >= len_0 (the second group's block). Reuses the prefill
+    // cp_token_reverse_index device buffer, which is idle on a decode-only step (PrepareCpFlashSlots
+    // only fills it for prefill rows, so it must be re-viewed from offset 0 rather than reusing the
+    // stale flash_meta->token_reverse_index view).
+    auto& standard_shared = *model_input->GetSharedAttentionMeta().GetStandard();
+    Tensor depad_index = standard_shared.cp_token_reverse_index.GetView({full_tokens}, 0);
+    std::vector<int32_t> depad_host(full_tokens);
+    for (size_t i = 0; i < len_0; ++i) {
+      depad_host[i] = static_cast<int32_t>(i);
+    }
+    for (size_t i = len_0; i < full_tokens; ++i) {
+      depad_host[i] = static_cast<int32_t>(max_rank_tokens + (i - len_0));
+    }
+    MemcpyAsync(depad_index.GetPtr<void>(), depad_host.data(), full_tokens * sizeof(int32_t),
+                MEMCPY_HOST_TO_DEVICE, forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+
+    Tensor local_hidden = hidden_buffer_tensors_0[0].GetView({dp_tokens, hidden_units}, 0);
+    STATUS_CHECK_RETURN(cp_communicator_->AllGatherKv(local_hidden, hidden_buffer_tensors_0[0],
+                                                      depad_index.GetView({full_tokens}), max_rank_tokens));
   }
 
   // ATTN mhc post
@@ -305,7 +410,15 @@ Status DeepSeekV4DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
     // 多卡开启 full_shared_expert，且本层是 dense 或 routed 已完整：跳过 AllReduce。
     // 其余多卡仍需汇总分片输出。
     if (!IsFfnOutputTpComplete()) {
-      tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
+      // KLLM_PCP_OPT_8CARD ("cp add-card"): the CP group's attn_tp width (see CpGroupTopology's
+      // comment) is exactly the domain MoE's shared-expert weights are sharded over (see
+      // GlobalContext::GetModelTensorParallelSize), so this AllReduce must be scoped to it; the
+      // node-wide tp_comm_ would otherwise sum two CP groups' different token batches' outputs
+      // together. deployment_mode == 0 (or cp_size_<=1): use_attn_tp_scope stays false.
+      const bool moe_use_group_scope =
+          cp_size_ > 1 && forwarding_context.GetContext()->global->GetDeploymentMode() == 1;
+      tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
+                          /*use_attn_tp_scope=*/moe_use_group_scope);
     }
     MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kFfn, ffn_t);
   }
@@ -321,6 +434,12 @@ Status DeepSeekV4DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
                                          ForwardingContext& forwarding_context) {
   size_t seq_len = hidden_buffer_tensors_0[0].shape[0];
   size_t hidden_units = hidden_buffer_tensors_0[0].shape[1];
+
+  // KLLM_PCP_OPT_8CARD (cp=2): attention's CP sharding leaves reduce_buffer_tensors[0].shape at the
+  // local chunk size (e.g. 32) while hidden_buffer_tensors_0 was already restored to the full
+  // sequence (64). MoE writes the full sequence out through this buffer, so restore the row count
+  // before Forward -- otherwise the operator's combine/mul_sum writes past the chunk-sized view.
+  reduce_buffer_tensors[0].shape = {seq_len, hidden_units};
 
   PROFILE_EVENT_SCOPE(DS_CommonMlp_seq_len_,
                       fmt::format("DS_CommonMlp_seq_len_{}_hidden_units_{}", seq_len, hidden_units),
@@ -500,7 +619,20 @@ Status DeepSeekV4DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
       }
 
       // Whole shared-expert weights: each rank computes a token slice, one AllGather replaces the boundary AllReduce.
-      const size_t effective_tp = forwarding_context.GetContext()->global->GetTensorParallelSize();
+      // KLLM_PCP_OPT_8CARD: this must match the sharding width ProcessSharedExpertGateUpWeight/
+      // ProcessSharedExpertDownWeight actually loaded the weight at (GetModelTensorParallelSize,
+      // not the raw device count) -- otherwise the token chunking below and the "rank % effective_tp
+      // == 0" checks further down pick the wrong slice/owner once a CP group is narrower than the
+      // node. Flag off: identical to GetTensorParallelSize() as before.
+      // KNOWN UNVERIFIED RISK (only reachable when enable_full_shared_expert=true, not exercised by
+      // the 2026-11-03 8-card add-card validation, which runs with it false): TokenParallelAllGather
+      // (csrc/layers/nvidia/token_parallel_allgather.cpp) is the collective `shared_token_parallel`
+      // below actually calls. Whether it reduces over GetModelCommunicator() (node-wide, like
+      // embed_tokens/lm_head -- see ProcessEmbedTokensWeight's comment for the bug class this causes
+      // if the shard width doesn't match) or some CP-scoped sub-communicator was NOT confirmed before
+      // this flag shipped. Before enabling enable_full_shared_expert together with
+      // KLLM_PCP_OPT_8CARD, verify that collective's scope and correct effective_tp accordingly.
+      const size_t effective_tp = forwarding_context.GetContext()->global->GetModelTensorParallelSize();
       const bool shared_token_parallel = IsSharedTokenParallel();
       size_t shared_chunk_tokens = seq_len;
       if (shared_token_parallel) {

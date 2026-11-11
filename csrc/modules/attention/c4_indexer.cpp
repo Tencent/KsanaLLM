@@ -109,12 +109,15 @@ Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& works
                           std::vector<Tensor>& q_indexer_tensors, Tensor& topk_indices,
                           ForwardingContext& forwarding_context, Tensor* dcp_raw_topk_indices,
                           Tensor* dcp_local_topk_scores, Tensor* dcp_global_topk_positions,
-                          std::shared_ptr<DcpCommunicator> dcp_communicator) {
+                          std::shared_ptr<DcpCommunicator> dcp_communicator, const Tensor* cp_local_x,
+                          const Tensor* cp_local_qr) {
   const int rank = forwarding_context.GetCurrentRank();
   PROFILE_EVENT_SCOPE(c4_indexer_forward, "c4_indexer_forward", rank);
 
-  // x.shape = [total_tokens, hidden_dim]
+  // x.shape = [total_tokens, hidden_dim] -- the FULL-sequence K-side width (compressor's input).
+  // cp_local_x (when non-null) carries THIS rank's zigzag-local Q-side width instead.
   const size_t total_tokens = x.shape[0];
+  const size_t local_tokens = (cp_local_x != nullptr) ? cp_local_x->shape[0] : total_tokens;
   // Used to locate unused workspace buffers
   // Assume the given workspace is sufficient since n_heads and head_dim in indexer is small
   size_t workspace_offset = 0;
@@ -125,15 +128,17 @@ Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& works
   STATUS_CHECK_RETURN(compressor_->Forward(x, workspace, kv_compressed_output, forwarding_context));
 
   // Step 2: Compute weights = weights_proj(x)
-  // Input: x [total_tokens, hidden_dim], Output: weight [total_tokens, n_heads] FP32
-  std::vector<Tensor> weights_tensors{workspace.GetView({total_tokens, n_heads_}, workspace_offset)};
+  // Input: x [local_tokens, hidden_dim], Output: weight [local_tokens, n_heads] FP32
+  const Tensor& weights_input = (cp_local_x != nullptr) ? *cp_local_x : x;
+  std::vector<Tensor> weights_tensors{workspace.GetView({local_tokens, n_heads_}, workspace_offset)};
   weights_tensors[0].dtype = DataType::TYPE_FP32;  // output as fp32
   workspace_offset += weights_tensors[0].GetElementNumber() * /*for fp32*/ 2;
-  STATUS_CHECK_RETURN(weights_proj_->Forward(x, weights_tensors));
+  STATUS_CHECK_RETURN(weights_proj_->Forward(weights_input, weights_tensors));
 
   // Step 3: Query projection q = wq_b(qr)
-  // Input: qr [total_tokens, q_lora_rank], Output: q [total_tokens, n_heads * head_dim]
-  STATUS_CHECK_RETURN(wq_b_->Forward(qr, q_indexer_tensors));
+  // Input: qr [local_tokens, q_lora_rank], Output: q [local_tokens, n_heads * head_dim]
+  const Tensor& qr_input = (cp_local_qr != nullptr) ? *cp_local_qr : qr;
+  STATUS_CHECK_RETURN(wq_b_->Forward(qr_input, q_indexer_tensors));
 
   // Step 4: Process flash and paged attention separately for top-k token selection
   // Workspace for FP8 quantization of Q: the fp8 payload followed immediately by its per-token
@@ -141,8 +146,8 @@ Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& works
   // derive q_scale_ptr as `q_fp8_ptr + q_fp8_bytes` rather than receiving a separate pointer, so a
   // view covering only the fp8 payload leaves the scale writes landing on whatever the workspace
   // holds next.
-  const size_t quant_fp8_bytes = total_tokens * n_heads_ * head_dim_;
-  const size_t quant_scale_bytes = total_tokens * n_heads_ * sizeof(float);
+  const size_t quant_fp8_bytes = local_tokens * n_heads_ * head_dim_;
+  const size_t quant_scale_bytes = local_tokens * n_heads_ * sizeof(float);
   const size_t workspace_elem_bytes = workspace.GetDTypeSize();
   const size_t quant_workspace_elems =
       (quant_fp8_bytes + workspace_elem_bytes - 1) / workspace_elem_bytes + quant_scale_bytes / workspace_elem_bytes;
@@ -271,7 +276,7 @@ Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& works
   }
 
   // Correctly set the output shape
-  topk_indices.shape = {total_tokens, index_topk_};
+  topk_indices.shape = {local_tokens, index_topk_};
 
   KLLM_LOG_DEBUG << fmt::format("C4Indexer Forward completed: layer={}", layer_idx_);
 

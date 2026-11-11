@@ -57,6 +57,12 @@ struct AttentionBuilderConfig {
   int layer_num_per_block = 0;
   size_t draft_block_size = 0;
   std::vector<KvCacheLayerOffsets> draft_kv_cache_layer_offsets;
+  // KV/SWA block allocator group/rank id: rank/attn_tensor_parallel_size and rank%attn_tensor_parallel_size.
+  // Under KLLM_PCP_OPT_8CARD_DP these stay node-wide (rank/8, rank%8) while attn_dp_group_id/attn_dp_rank_id
+  // narrow to the request-routing DP group (rank/4, rank%4); block allocators must use these. Kept at the
+  // end (with defaults) so positional aggregate initializers that stop before these fields stay valid.
+  size_t kv_block_group_id = 0;
+  int kv_block_rank_id = 0;
 };
 
 // Empty base class for all shared attention meta objects.
