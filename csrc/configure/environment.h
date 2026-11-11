@@ -172,6 +172,10 @@ class Environment {
     schedule_config_parser_.SetTensorParallelSize(tensor_parallel_size);
   }
 
+  void SetRuntimeConfig(const RuntimeConfig &runtime_config) {
+    schedule_config_parser_.SetRuntimeConfig(runtime_config);
+  }
+
   void SetExpertParallelConfig(const ExpertParallelConfig &expert_parallel_config) {
     return schedule_config_parser_.SetExpertParallelConfig(expert_parallel_config);
   }

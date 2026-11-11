@@ -17,6 +17,14 @@ setting:
     enable_full_shared_expert: false
     use_fast_bfp16_fc: true  # Kunlun BF16 default. Set false if you need IEEE bf16. 0/unset also off.
     enable_kunlun_mixed_forward: false
+    # 稠密 MLP 的 INT8 (W8A8)，默认关。载入期把 mlp.gate_up_proj / mlp.down_proj 量化成
+    # (int8 + per-output-channel fp32 scale)；forward 侧不改代码 —— MatMulLayerFactory 看到
+    # (TYPE_INT8, weight_scales) 自动路由到 KunlunInt8MatMulLayer，激活的 per-token 量化在
+    # kernel 内做。与 MLP 的 SwiGLU epilogue 融合不冲突（INT8 层回退到独立 SiluMul）。
+    enable_mlp_int8: false
+    # lm_head 的 INT8 (W8A8)，默认关，与上面独立。量化 lm_head.weight（[vocab/tp, hidden]）。
+    # ⚠ 精度风险最高：这个 GEMM 直接产出 logits、直接决定 argmax，建议单独开、单独 A/B。
+    enable_lm_head_int8: false
 
   batch_scheduler:
     scheduler_type: 0

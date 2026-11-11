@@ -781,6 +781,10 @@ class ScheduleConfigParser {
 
   Status GetRuntimeConfig(RuntimeConfig &runtime_config);
 
+  // Overwrite the parsed runtime config. Tests use it to drive yaml-derived switches
+  // (setting.global.*) without going through a config file.
+  void SetRuntimeConfig(const RuntimeConfig &runtime_config) { runtime_config_ = runtime_config; }
+
   // Whether the auto-prefix-caching is enabled.
   bool IsPrefixCachingEnabled();
 

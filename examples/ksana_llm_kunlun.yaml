@@ -1,0 +1,83 @@
+# =============================================================================
+# KsanaLLM 昆仑芯（XPU / P800）专属开关
+# =============================================================================
+# 本文件**只放昆仑专属**配置项；并行度、调度、显存块、量化、日志等通用键请看
+# examples/ksana_llm.yaml 或对应模型示例（examples/ksana_llm_qwen3_14b_kunlun.yaml 等）。
+#
+# ⚠ 本文件不能单独启动（缺 model_spec.base_model.model_dir 等必填项）：
+#   请把下面这些键**合并**进你的基础 yaml。
+#
+# “昆仑专属”的判定口径（逐条在代码里核对过）：
+#   * 默认值/可用性只在 ENABLE_KUNLUN 下成立 —— use_fast_bfp16_fc；
+#   * 只被 csrc/layers/kunlun/* 或 csrc/kernels/kunlun/* 消费 —— enable_fast_xbfp16_attn；
+#   * 名字里带 kunlun，或注释明确写“昆仑专属” —— enable_kunlun_mixed_forward、
+#     enable_*_int8（昆仑 klx_int8_scaled_mm 系列）、cache_manager.kunlun_dummy_block_num；
+#   * 昆仑平台的运行时环境变量注入 —— environment_variable_config.kunlun。
+#
+# 以下通用键**不在此列**（即使昆仑上常用）：force_fp16、enable_cuda_graph / cuda_graph_bs、
+# attn_backend.*、moe_backend.moe_impl、swa_block_num_ratio / mamba_block_num_ratio、
+# enable_swa_encoder_replay / enable_decoder_swa_bounded_replay、enable_non_contiguous_swa_mode、
+# moe_all_to_all_mode / deepep_*（DeepEP 为 NVIDIA 路径）。
+# =============================================================================
+setting:
+
+  # ---------------------------------------------------------------------------
+  # 昆仑算子 / 精度路径 / forward 布局 / INT8
+  # ---------------------------------------------------------------------------
+  global:
+    # Linear GEMM 走 xbfloat16 + init_te_per_token 的 “fast bf16” 路径，默认 true，仅 bf16 生效。
+    # 它也是 MLP 的 FC + SwiGLU epilogue 融合的前提：设为 false 后回退到独立的
+    # XpuRowBasedSiluMul（结果正确，只是少一次融合）。
+    use_fast_bfp16_fc: true
+    # MLA attention 的 xbf16 路径，默认 true。非 bf16（fp16/fp32）会在解析末尾自动关闭并打 WARNING。
+    enable_fast_xbfp16_attn: true
+
+    # kMain / kNextN 合并为一个 forward（与 CUDA 语义对齐），默认 true；
+    # 设为 false 回退成 context -> decode 的分段子 forward。
+    enable_kunlun_mixed_forward: true
+
+    # ---- INT8 (W8A8)：一个开关同时管“载入期权重量化”和“forward INT8 分支”，两者不会不一致 ----
+    # 全部默认 false。INT8 kernel 只有 bf16/fp16 激活的实例化，其它精度会被自动关掉。
+    # gpt_moe 的路由专家（载入期量化 + KunlunMoeLayer 的 INT8 分支）。
+    enable_moe_int8: false
+    # Qwen3.5 GatedDeltaNet 的 in_proj_qkvz / out_proj（conv1d 与 GDN core 无 INT8 算子，保持 bf16）。
+    enable_gdn_int8: false
+    # 稠密 MLP 的 gate_up_proj / down_proj（qwen / qwen3 / qwen3.5 dense，per-output-channel scale）。
+    enable_mlp_int8: false
+    # lm_head.weight。精度风险最高：这个 GEMM 直接产出 logits、直接决定 argmax，
+    # 建议与上面几项分开、单独 A/B。
+    enable_lm_head_int8: false
+
+  # ---------------------------------------------------------------------------
+  # Cache manager：昆仑独有的 block padding
+  # ---------------------------------------------------------------------------
+  cache_manager:
+    # 空列 pad 使用的 dummy block 数（ATB page 0 的要求）。0 非法，解析时会被强制改回 1。
+    kunlun_dummy_block_num: 1
+
+  # ---------------------------------------------------------------------------
+  # 昆仑平台运行时环境变量注入
+  # ---------------------------------------------------------------------------
+  # 优先级：shell export > 本文件的值 > 框架默认值（overwrite=0，已 export 的不覆盖）。
+  # enable_env_setup 设为 false 时框架一个变量都不注入，需自行 export 全部变量。
+  environment_variable_config:
+    enable_env_setup: true
+    # 平台段名固定为 kunlun（C++ 侧在解析配置时读取并注入）。
+    kunlun:
+      # ---- 无条件注入 ----
+      CUDART_DUMMY_REGISTER: "1"   # CUDA12 libcudart：容忍 external context 上的 801(NotSupported)
+      BKCL_INFERENCE: "1"          # BKCL：推理通信模式
+      # ---- 仅 enable_cuda_graph=true 时注入（该开关是通用键，不在本文件）----
+      XMLIR_FORCE_USE_XPU_GRAPH: "1"
+      XMLIR_DIST_SINGLETON_STREAM: "true"
+      DIST_MULTI_STREAM: "true"
+      XPU_USE_DEFAULT_CTX: "1"
+      # ---- 以下为 DeepSeek-V3 / V4 系列（按 model_type）默认注入的调优变量 ----
+      # 其它模型框架不会注入这些变量；需要时再取消注释，不要默认打开。
+      # XMLIR_ENABLE_FAST_FC: "true"                        # XMLIR 编译器：FC 融合
+      # XPUAPI_SDNN_BF16_ROUND_MODE: "3"                    # BF16 舍入模式
+      # BKCL_TREE_THRESHOLD: "1048576"                      # V3 用 1048576，V4/V4.1 用 524288
+      # XINFER_QUANT_SDNN: "1"                              # 量化使用 sdnn 硬件单元
+      # XINFER_SIGMOID_GROUP_TOPK_UNSTABLE: "1"             # MoE topk 同分不保证顺序
+      # XPU_FLASH_ATTENTION_DECODER_USE_BALANCE: "1"        # xflash-attn decode 负载均衡
+      # XPU_FLASH_ATTENTION_DECODER_DYNAMIC_PARTITION: "1"  # xflash-attn decode 动态分区

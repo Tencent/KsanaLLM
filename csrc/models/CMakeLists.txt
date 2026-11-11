@@ -134,6 +134,11 @@ if(WITH_STANDALONE_TEST)
   if(WITH_CUDA OR WITH_KUNLUN)
     cpp_test(qwen3_5_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5/qwen3_5_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   endif()
+  # qwen-dense 的载入期 INT8 量化（enable_mlp_int8 / enable_lm_head_int8）只有昆仑后端实现
+  # （QuantizeWeightToInt8 → klx_int8_scaled_mm），测试文件本身也在 ENABLE_KUNLUN 内。
+  if(WITH_KUNLUN)
+    cpp_test(qwen_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen/qwen_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  endif()
   if(WITH_CUDA)
     cpp_test(qwen3_5_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5/qwen3_5_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(qwen3_5_moe_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5_moe/qwen3_5_moe_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
