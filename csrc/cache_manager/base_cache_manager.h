@@ -61,8 +61,12 @@ class BaseCacheManager {
   bool IsPrefixCachingEnabled() { return cache_manager_config_.enable_prefix_caching; }
 
   // Find other request ids in the same batch that share a prefix with the current request.
+  // logits_slice_begin is the absolute token position of the first logits slice within this
+  // forward's sequence (same coordinate system as seq_token_num / shared_token_num); 0 means
+  // no slice and no cap.
   void AddBatchShared(int64_t req_id, const std::vector<int>& input_token_ids, const size_t shared_token_num,
-                      const size_t seq_token_num, std::vector<int64_t>& shared_req_ids) {
+                      const size_t seq_token_num, const size_t logits_slice_begin,
+                      std::vector<int64_t>& shared_req_ids) {
     shared_req_ids.clear();
     if (!cache_manager_config_.enable_batch_shared || seq_token_num <= shared_token_num + 1) {
       return;
@@ -72,6 +76,12 @@ class BaseCacheManager {
     BatchSharedOutput batch_shared_output;
     batch_shared_trie_->Insert(batch_shared_input, batch_shared_output);
     shared_req_ids = std::move(batch_shared_output.shared_ids);
+    if (logits_slice_begin > 0) {
+      const size_t cap = logits_slice_begin > shared_token_num ? logits_slice_begin - shared_token_num : 0;
+      if (shared_req_ids.size() > cap) {
+        shared_req_ids.resize(cap);
+      }
+    }
   }
 
   // Reset batch shared prefix information

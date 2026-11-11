@@ -1078,8 +1078,13 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
         batch_state_->schedule_output->running_reqs.push_back(req);
         // Update batch shared prefix information after split fuse
         // Must be called AFTER the request is confirmed admitted into running_reqs.
+        size_t logits_slice_begin = 0;
+        auto logits_it = req->request_target.find("logits");
+        if (logits_it != req->request_target.end() && !logits_it->second.slice_pos.empty()) {
+          logits_slice_begin = static_cast<size_t>(logits_it->second.slice_pos.front().first);
+        }
         cache_manager_->AddBatchShared(req->req_id, req->GetPrefillingTokens(), shared_token_num, seq_token_num,
-                                       req->shared_req_ids);
+                                       logits_slice_begin, req->shared_req_ids);
         StampOnce(req->scheduled_time_us);
         if (is_last_prefill_step) {
           if (connector_config_.group_role == GroupRole::PREFILL && !req->is_mock_req) {

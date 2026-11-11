@@ -1900,10 +1900,9 @@ void ModelInput::PrepareBatchShared(const std::vector<ForwardRequest>& forward_r
     return;
   }
 
-  // BatchShared 采样 gather 要求"源请求"的 logits slice 为从 0 起的单一连续区间 [(0, R)]，
-  // 源位置 index 的概率行 row = src.logits_offset + (index - src_shared) 才成立；
-  // 带空洞的 slice 会让 index→ordinal 映射非线性。
-  auto is_valid_source = [](const ForwardRequest& req) -> bool {
+  // 打分请求与共享区重叠时（slice 起点落在共享前缀内）只支持 [(0, R)] 形态：消费端与源都必须是从 0 起
+  // 的单一连续区间（R 任意），采样阶段才能按 row = src.logits_offset + (index - src_shared) gather 到概率行。
+  auto is_valid_scoring = [](const ForwardRequest& req) -> bool {
     if (req.request_target == nullptr) return false;
     auto it = req.request_target->find("logits");
     return it != req.request_target->end() && it->second.slice_pos.size() == 1 &&
@@ -1931,19 +1930,42 @@ void ModelInput::PrepareBatchShared(const std::vector<ForwardRequest>& forward_r
     const auto& req = forward_reqs[idx];
     // 消费端是否会 gather：逐 req 不变量，外提出内层逐 token 循环。
     const bool req_gathers = consumer_gathers(req);
-    // 已校验合法的源索引备忘：一段共享前缀通常指向同一个源，避免逐 token 重复 is_valid_source。
+    const size_t shared_token_len = GetSharedTokenLen(req.shared_req_ids);
+    // slice 起点落在共享前缀内即发生重叠。共享前缀是 [prefix_cache_len, prefix_cache_len +
+    // shared_token_len)（shared_req_ids 的第 i 个元素对应绝对位置 prefix_cache_len + i），
+    // 判据必须带上 prefix 偏移。重叠时消费端与其源都必须是 [(0, R)]（从 0 起的单一连续区间）；
+    // 不重叠则无需跨请求 gather。
+    const bool req_overlaps =
+        req_gathers && req.request_target->at("logits").slice_pos.front().first <
+                           static_cast<int64_t>(req.prefix_cache_len) + static_cast<int64_t>(shared_token_len);
+    // 仅在断言失败时才求值（见 KLLM_CHECK_WITH_INFO 宏），此时 req_overlaps 必为真，"logits" target 存在。
+    const auto format_slices = [](const ForwardRequest& r) -> std::string {
+      std::string desc;
+      for (const auto& slice : r.request_target->at("logits").slice_pos) {
+        if (!desc.empty()) desc += ", ";
+        desc += fmt::format("[{}, {}]", slice.first, slice.second);
+      }
+      return desc.empty() ? "empty" : desc;
+    };
+    KLLM_CHECK_WITH_INFO(
+        !req_overlaps || is_valid_scoring(req),
+        fmt::format("BatchShared scoring req {} overlaps its shared prefix [{}, {}), but its logits slice is {} "
+                    "while only a single contiguous slice starting from position 0 is supported "
+                    "(prefix_cache_len = {}, shared_token_len = {}, logits_custom_length = {}, "
+                    "forwarding_tokens size = {})",
+                    req.req_id, req.prefix_cache_len, req.prefix_cache_len + shared_token_len,
+                    format_slices(req), req.prefix_cache_len, shared_token_len, req.logits_custom_length,
+                    req.forwarding_tokens->size()));
+    // 已校验合法的源索引备忘：一段共享前缀通常指向同一个源，避免逐 token 重复校验。
     int validated_src_index = -1;
     // Process each shared token in current request (from other requests' prefixes)
-    const size_t shared_token_len = GetSharedTokenLen(req.shared_req_ids);
     for (size_t shared_token_index = 0; shared_token_index < shared_token_len; ++shared_token_index) {
       const int shared_req_index = req_id_to_index.at((*req.shared_req_ids)[shared_token_index]);
-      // 源请求必须能供出 [0, index] 的连续概率行，否则采样阶段的跨请求 gather 会读到不存在/错位的行。
-      // 仅当本请求（消费端）会 gather 时才约束；普通生成请求只做隐藏态去重，源请求可为任意形态。
-      if (req_gathers && shared_req_index != validated_src_index) {
+      if (req_overlaps && shared_req_index != validated_src_index) {
         KLLM_CHECK_WITH_INFO(
-            is_valid_source(forward_reqs[shared_req_index]),
+            is_valid_scoring(forward_reqs[shared_req_index]),
             fmt::format("BatchShared source req {} (prefix pos {} of req {}) must run custom-logits with a single "
-                        "contiguous logits slice from position 0; only [(0, n-2)]-style scoring is supported",
+                        "contiguous logits slice from position 0",
                         forward_reqs[shared_req_index].req_id, shared_token_index, req.req_id));
         validated_src_index = shared_req_index;
       }

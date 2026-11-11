@@ -105,7 +105,8 @@ class DropRecordingCacheManager : public CacheManagerInterface {
   void EndSwaPutHold(int64_t) override {}
   void DestroyFinishedRequest(int64_t) override {}
   bool IsPrefixCachingEnabled() override { return false; }
-  void AddBatchShared(int64_t, const std::vector<int>&, const size_t, const size_t, std::vector<int64_t>&) override {}
+  void AddBatchShared(int64_t, const std::vector<int>&, const size_t, const size_t, const size_t,
+                      std::vector<int64_t>&) override {}
   void ClearBatchShared() override {}
 };
 

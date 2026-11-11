@@ -222,7 +222,8 @@ class CacheManagerInterface {
 
   // Retrieve batch shared prefix among the current batch of scheduled requests based on input token IDs.
   virtual void AddBatchShared(int64_t req_id, const std::vector<int>& input_token_ids, const size_t shared_token_num,
-                              const size_t seq_token_num, std::vector<int64_t>& shared_req_ids) = 0;
+                              const size_t seq_token_num, const size_t logits_slice_begin,
+                              std::vector<int64_t>& shared_req_ids) = 0;
 
   // Clear information about the batch shared prefix from the last batch of scheduled requests.
   virtual void ClearBatchShared() = 0;

@@ -430,9 +430,9 @@ bool DirectCacheManager::IsPrefixCachingEnabled() {
 
 void DirectCacheManager::AddBatchShared(int64_t req_id, const std::vector<int>& input_token_ids,
                                         const size_t shared_token_num, const size_t seq_token_num,
-                                        std::vector<int64_t>& shared_req_ids) {
-  BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::AddBatchShared(req_id, input_token_ids, shared_token_num,
-                                                                           seq_token_num, shared_req_ids);
+                                        const size_t logits_slice_begin, std::vector<int64_t>& shared_req_ids) {
+  BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::AddBatchShared(
+      req_id, input_token_ids, shared_token_num, seq_token_num, logits_slice_begin, shared_req_ids);
 }
 
 void DirectCacheManager::ClearBatchShared() {

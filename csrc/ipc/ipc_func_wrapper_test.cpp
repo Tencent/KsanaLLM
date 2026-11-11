@@ -568,7 +568,8 @@ class RecordingCacheManagerForPutDone : public CacheManagerInterface {
     return Status();
   }
   bool IsPrefixCachingEnabled() override { return false; }
-  void AddBatchShared(int64_t, const std::vector<int>&, const size_t, const size_t, std::vector<int64_t>&) override {}
+  void AddBatchShared(int64_t, const std::vector<int>&, const size_t, const size_t, const size_t,
+                      std::vector<int64_t>&) override {}
   void ClearBatchShared() override {}
 
   std::vector<int64_t> destroy_ids;
