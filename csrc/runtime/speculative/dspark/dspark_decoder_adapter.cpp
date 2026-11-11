@@ -35,8 +35,8 @@ SpecSchedulingInfo DSparkDecoderAdapter::GetSchedulingInfo() const {
 
 void DSparkDecoderAdapter::ExecuteForward(SpecContext& ctx) {
   if (!dspark_decoder_ || !ctx.reqs || !ctx.hidden_unit || !ctx.schedule_output) return;
-  dspark_decoder_->ExecuteForward(*ctx.reqs, ctx.hidden_unit, ctx.schedule_output, model_executor_, model_sampler_,
-                                  model_builder_, model_instance_);
+  STATUS_CHECK_FAILURE(dspark_decoder_->ExecuteForward(*ctx.reqs, ctx.hidden_unit, ctx.schedule_output, model_executor_,
+                                                       model_sampler_, model_builder_, model_instance_));
 }
 
 void DSparkDecoderAdapter::PreMainForward(SpecContext& ctx) {

@@ -78,6 +78,7 @@ class DSparkDecoder : public DraftGeneratorInterface {
   size_t dspark_block_size_;
   int dspark_noise_token_id_;
   bool serialize_dspark_;
+  bool adaptive_verification_;
 
   // Serialize main forward against DSpark forward to protect the shared
   // dspark_hidden_tensor_ buffer and avoid TrtAllReduce deadlock on PP > 1.

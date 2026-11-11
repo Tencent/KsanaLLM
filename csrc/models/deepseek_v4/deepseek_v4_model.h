@@ -140,6 +140,10 @@ class DeepSeekV4Model : public CommonModel {
   Status ForwardHead(std::vector<ForwardRequest>& forward_reqs, size_t step_index,
                      const uint32_t* prev_step_tokens_dev = nullptr) override;
 
+  const Tensor* GetDraftScore() const override {
+    return runtime_config_.enable_adaptive_mtp ? &dspark_confidence_host_ : nullptr;
+  }
+
   // DSpark step: return current step's [B, V] row base when set by ForwardHead;
   // otherwise fall back to the model's whole logits base.
   float* GetLogitsPtr() override {
@@ -156,6 +160,13 @@ class DeepSeekV4Model : public CommonModel {
  protected:
   using CommonModel::GetHiddenUnitBufferTensors;
   using CommonModel::mhc_buffers_;
+
+  HiddenStateSaveConfig GetHiddenStateSaveConfig(ForwardingContext& forwarding_context, RunMode run_mode) override {
+    if (run_mode == RunMode::kDSpark && runtime_config_.enable_adaptive_mtp) {
+      return {&next_step_hidden_tensors_[0], HiddenStateSaveStage::kBeforeHeadNorm, true};
+    }
+    return CommonModel::GetHiddenStateSaveConfig(forwarding_context, run_mode);
+  }
 
   std::unique_ptr<AttentionMetaCreator> CreateCustomAttentionMetaCreator(
       const AttentionMetaCreator::Config& config) override {
@@ -177,7 +188,10 @@ class DeepSeekV4Model : public CommonModel {
   std::vector<uint32_t> dspark_step_token_ids_host_;
   // DSpark cross-layer hidden state capture buffer.
   Tensor dspark_hidden_tensor_;
-  // next-step hidden buffer for MTP (owned by model, injected into ForwardingBuffers).
+  // Confidence scores in [request, step] order.
+  Tensor dspark_confidence_tensor_;
+  Tensor dspark_confidence_host_;
+  // Hidden saved for the next MTP step or DSpark confidence.
   std::vector<Tensor> next_step_hidden_tensors_;
   size_t dspark_block_size_ = 0;
 

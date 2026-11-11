@@ -64,6 +64,7 @@ class FakeBatchScheduler : public BatchSchedulerInterface {
 
   // Only the thread-driven tests set this; the others never call Schedule().
   std::function<std::shared_ptr<ScheduleOutputGroup>(size_t)> on_schedule;
+  bool idle = true;
   std::shared_ptr<ScheduleOutputGroup> Schedule(size_t mb) override { return on_schedule ? on_schedule(mb) : nullptr; }
   void UpdateWithGenerationResult(size_t, const GenerationOutputGroup&) override {
     std::lock_guard<std::mutex> lock(schedule_mutex_);
@@ -72,7 +73,7 @@ class FakeBatchScheduler : public BatchSchedulerInterface {
   Status AddInferRequest(std::vector<std::shared_ptr<InferRequest>>&) override { return Status(); }
   void SetCacheManager(std::shared_ptr<CacheManagerInterface>, int) override {}
   std::shared_ptr<CacheManagerInterface>& GetCacheManager(int) override { return null_cache_; }
-  bool IsIdle(size_t) override { return true; }
+  bool IsIdle(size_t) override { return idle; }
   void WaitUntilHaveReqs(size_t) override {}
   std::function<void()> on_stop;
   void Stop() override {
@@ -379,6 +380,75 @@ TEST_F(ScheduleProcessorTest, StopWakesPromptScoreLateFreezeWithoutAnotherSchedu
 }
 
 // ---------- TryConsumeScheduleResult ----------
+
+TEST_F(ScheduleProcessorTest, AdmissionDuringScheduleDoesNotLoseWakeup) {
+  ScheduleProcessor proc(/*enable_async=*/true, /*max_pp_batch_num=*/1);
+  SetupWithoutThreads(proc);
+  fake_->idle = false;
+  int calls = 0;
+  fake_->on_schedule = [&](size_t) {
+    if (++calls <= 10) {
+      std::vector<std::shared_ptr<InferRequest>> requests;
+      EXPECT_TRUE(proc.AddInferRequest(requests).OK());
+    } else {
+      proc.terminated_ = true;
+    }
+    return std::make_shared<ScheduleOutputGroup>();
+  };
+  auto scheduled = std::async(std::launch::async, [&] { return proc.Schedule(0); });
+  // Ten lost notifications would incur ten 100ms polling intervals. Leave
+  // ample headroom for thread dispatch without depending on a single short wait.
+  EXPECT_EQ(scheduled.wait_for(std::chrono::milliseconds(500)), std::future_status::ready);
+  proc.Stop();
+  EXPECT_EQ(scheduled.get(), nullptr);
+  EXPECT_EQ(calls, 11);
+}
+
+TEST_F(ScheduleProcessorTest, FeedbackDuringScheduleDoesNotLoseWakeup) {
+  ScheduleProcessor proc(/*enable_async=*/true, /*max_pp_batch_num=*/1);
+  SetupWithoutThreads(proc);
+  fake_->idle = false;
+  int calls = 0;
+  fake_->on_schedule = [&](size_t) {
+    if (++calls <= 10) {
+      Feedback(proc, 0);
+    } else {
+      proc.terminated_ = true;
+    }
+    return std::make_shared<ScheduleOutputGroup>();
+  };
+  auto scheduled = std::async(std::launch::async, [&] { return proc.Schedule(0); });
+  EXPECT_EQ(scheduled.wait_for(std::chrono::milliseconds(500)), std::future_status::ready);
+  proc.Stop();
+  EXPECT_EQ(scheduled.get(), nullptr);
+  EXPECT_EQ(calls, 11);
+}
+
+TEST_F(ScheduleProcessorTest, AdmissionFeedbackAndStopWakeExistingWait) {
+  ScheduleProcessor proc(/*enable_async=*/true, /*max_pp_batch_num=*/1);
+  SetupWithoutThreads(proc);
+  for (int event = 0; event < 3; ++event) {
+    std::promise<void> entering_wait;
+    auto entered = entering_wait.get_future();
+    auto awakened = std::async(std::launch::async, [&] {
+      std::unique_lock<std::mutex> lock(proc.work_guard_);
+      const auto epoch = proc.work_epoch_;
+      entering_wait.set_value();
+      return proc.work_cv_.wait_for(lock, std::chrono::seconds(2),
+                                    [&] { return proc.terminated_.load() || proc.work_epoch_ != epoch; });
+    });
+    entered.wait();
+    if (event == 0) {
+      std::vector<std::shared_ptr<InferRequest>> requests;
+      EXPECT_TRUE(proc.AddInferRequest(requests).OK());
+    } else if (event == 1) {
+      Feedback(proc, 0);
+    } else {
+      proc.Stop();
+    }
+    EXPECT_TRUE(awakened.get());
+  }
+}
 
 TEST_F(ScheduleProcessorTest, TryConsume_EmptySlot_ReturnsFalse) {
   ScheduleProcessor proc(/*enable_async=*/false, /*max_pp_batch_num=*/2);

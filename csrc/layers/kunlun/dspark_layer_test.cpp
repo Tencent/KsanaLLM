@@ -71,6 +71,56 @@ TEST_F(DSparkLayerTest, CaptureMeanPreservesOtherLayers) {
   EXPECT_EQ(Download<uint16_t>(output), expected);
 }
 
+TEST_F(DSparkLayerTest, ConfidenceUsesPreNormHiddenAndMarkovWithStridedOutput) {
+  for (const size_t hidden : {size_t{17}, size_t{5120}}) {
+    constexpr size_t rank = 256, batch = 4, stride = 5;
+    std::vector<uint16_t> features(batch * hidden), embed(batch * rank), weights(hidden + rank);
+    for (size_t i = 0; i < weights.size(); ++i)
+      weights[i] = kunlun_host::Fp32ToBf16Rounded((static_cast<int>(i % 13) - 6) / 128.0f);
+    for (size_t i = 0; i < features.size(); ++i)
+      features[i] = kunlun_host::Fp32ToBf16Rounded((static_cast<int>(i % 17) - 8) / 16.0f);
+    for (size_t i = 0; i < embed.size(); ++i)
+      embed[i] = kunlun_host::Fp32ToBf16Rounded((static_cast<int>(i % 7) - 3) / 8.0f);
+    Tensor h = Upload(features, TYPE_BF16, {batch, hidden});
+    Tensor e = Upload(embed, TYPE_BF16, {batch, rank});
+    Tensor w = Upload(weights, TYPE_BF16, {hidden + rank, 1});
+    Tensor out = Upload(std::vector<float>(batch * stride, -7.0f), TYPE_FP32, {batch, stride});
+    ASSERT_TRUE(layer_
+                    .ForwardConfidence(out.GetPtr<float>() + 2, h.GetPtr<void>(), e.GetPtr<void>(), w.GetPtr<void>(),
+                                       batch, hidden, rank, stride)
+                    .OK());
+    const auto result = Download<float>(out);
+    for (size_t row = 0; row < batch; ++row) {
+      double dot = 0;
+      for (size_t i = 0; i < hidden; ++i)
+        dot += kunlun_host::HalfToFp32<bfloat16>(features[row * hidden + i]) *
+               kunlun_host::HalfToFp32<bfloat16>(weights[i]);
+      for (size_t i = 0; i < rank; ++i)
+        dot += kunlun_host::HalfToFp32<bfloat16>(embed[row * rank + i]) *
+               kunlun_host::HalfToFp32<bfloat16>(weights[hidden + i]);
+      for (size_t p = 0; p < stride; ++p) {
+        if (p == 2)
+          EXPECT_NEAR(result[row * stride + p], 1.0 / (1.0 + std::exp(-dot)), 2e-5);
+        else
+          EXPECT_EQ(result[row * stride + p], -7.0f);
+      }
+    }
+  }
+}
+
+TEST_F(DSparkLayerTest, ConfidenceSigmoidRemainsFiniteForExtremeLogits) {
+  Tensor h =
+      Upload(std::vector<uint16_t>{kunlun_host::Fp32ToBf16Rounded(1000.0f), kunlun_host::Fp32ToBf16Rounded(-1000.0f)},
+             TYPE_BF16, {2, 1});
+  Tensor e = Upload(std::vector<uint16_t>{0, 0}, TYPE_BF16, {2, 1});
+  Tensor w = Upload(std::vector<uint16_t>{kunlun_host::Fp32ToBf16Rounded(1.0f), 0}, TYPE_BF16, {2, 1});
+  Tensor out(LOCATION_DEVICE, TYPE_FP32, {2});
+  ASSERT_TRUE(
+      layer_.ForwardConfidence(out.GetPtr<float>(), h.GetPtr<void>(), e.GetPtr<void>(), w.GetPtr<void>(), 2, 1, 1, 1)
+          .OK());
+  EXPECT_EQ(Download<float>(out), std::vector<float>({1.0f, 0.0f}));
+}
+
 TEST_F(DSparkLayerTest, MarkovLookupSelectsTokenRows) {
   constexpr size_t kVocab = 4, kHidden = 8;
   const std::vector<uint32_t> ids = {3, 0, 3};

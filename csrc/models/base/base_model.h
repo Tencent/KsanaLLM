@@ -10,8 +10,8 @@
 #include "profiler/profile_event.h"
 #include "runtime/forward_request.h"
 #include "runtime/hidden_unit_buffer.h"
-#include "runtime/profile_metrics.h"
 #include "runtime/model_perf_tensor_saver.h"
+#include "runtime/profile_metrics.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
 
@@ -48,6 +48,9 @@ class BaseModel {
                              const uint32_t* /*prev_step_tokens_dev*/ = nullptr) {
     return Status();
   }
+
+  // Host confidence scores in [request, draft position] order, ready after draft sampling.
+  virtual const Tensor* GetDraftScore() const { return nullptr; }
 
   // build-ahead: Preprocess 线程在 slot 对应 H2D stream 上构建 ModelInput（默认空实现）。
   virtual Status PrepareModelInputGpu(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode,

@@ -265,9 +265,23 @@ class DeepSeekV41EngramWkvShardTest : public testing::Test {
 #endif
   static constexpr size_t kWkvScaleCols = 1;
 
-  void TearDown() override { DeviceSynchronize(); }
+  void SetUp() override {
+    original_lm_head_int8_ =
+        Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_.enable_lm_head_int8;
+    original_adaptive_mtp_ =
+        Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_.enable_adaptive_mtp;
+  }
 
-  void BuildLoader(size_t tp, uint32_t hc_mult, size_t hidden, bool with_mhc = true) {
+  void TearDown() override {
+    DeviceSynchronize();
+    Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_.enable_lm_head_int8 =
+        original_lm_head_int8_;
+    Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_.enable_adaptive_mtp =
+        original_adaptive_mtp_;
+  }
+
+  void BuildLoader(size_t tp, uint32_t hc_mult, size_t hidden, bool with_mhc = true, bool enable_lm_head_int8 = false,
+                   bool enable_adaptive_mtp = false) {
     InitLoguru();
     SetDevice(0);
     const auto& env = Singleton<Environment>::GetInstance();
@@ -347,6 +361,8 @@ class DeepSeekV41EngramWkvShardTest : public testing::Test {
     env->schedule_config_parser_.runtime_config_.parallel_basic_config.attn_tensor_parallel_size = tp;
     env->schedule_config_parser_.runtime_config_.mtp_step_num = 1;
     env->schedule_config_parser_.runtime_config_.enable_full_shared_expert = false;
+    env->schedule_config_parser_.runtime_config_.enable_lm_head_int8 = enable_lm_head_int8;
+    env->schedule_config_parser_.runtime_config_.enable_adaptive_mtp = enable_adaptive_mtp;
 
     weight_loader_ = std::make_unique<DeepSeekV41WeightLoader>(model_config_, env, context_);
   }
@@ -420,7 +436,58 @@ class DeepSeekV41EngramWkvShardTest : public testing::Test {
   std::shared_ptr<BaseModelConfig> model_config_;
   std::shared_ptr<Context> context_;
   std::unique_ptr<DeepSeekV41WeightLoader> weight_loader_;
+  bool original_lm_head_int8_ = false;
+  bool original_adaptive_mtp_ = false;
 };
+
+class DeepSeekV41ConfidenceHeadTest : public DeepSeekV41EngramWkvShardTest {};
+
+TEST_F(DeepSeekV41ConfidenceHeadTest, FixedWidthFiltersConfidenceBeforeLoading) {
+  BuildLoader(1, kHcMult, kHidden);
+  std::vector<std::string> names = {"mtp.0.confidence_head.proj.weight", "mtp.0.main_proj.weight"};
+  ASSERT_TRUE(weight_loader_->FilterWeightNames(names).OK());
+  EXPECT_EQ(names, std::vector<std::string>({"mtp.0.main_proj.weight"}));
+}
+
+TEST_F(DeepSeekV41ConfidenceHeadTest, AdaptiveKeepsConfidenceWeightName) {
+  BuildLoader(1, kHcMult, kHidden, true, false, true);
+  std::vector<std::string> names = {"mtp.0.confidence_head.proj.weight"};
+  ASSERT_TRUE(weight_loader_->FilterWeightNames(names).OK());
+  EXPECT_EQ(names, std::vector<std::string>({"mtp.0.confidence_head.proj.weight"}));
+}
+
+TEST_F(DeepSeekV41ConfidenceHeadTest, FixedWidthSkipsConfidenceDuringProcessing) {
+  BuildLoader(1, kHcMult, kHidden);
+  std::unordered_map<std::string, Tensor> host, device, left;
+  host["model.mtp.0.confidence_head.proj.weight"] = Tensor(LOCATION_HOST, TYPE_FP32, {1, 8});
+  ASSERT_TRUE(ProcessWeights(0, host, device, left).OK());
+  EXPECT_EQ(device.count("model.layers.4.confidence_head.proj.weight"), 0u);
+  EXPECT_TRUE(weight_loader_->PostProcessModelWeights(device, 0).OK());
+}
+
+TEST_F(DeepSeekV41ConfidenceHeadTest, AdaptiveLoadsAndTransposesBf16Confidence) {
+  BuildLoader(1, kHcMult, kHidden, true, false, true);
+  std::unordered_map<std::string, Tensor> host, device, left;
+  host["model.mtp.0.confidence_head.proj.weight"] = HostBf16Rows(1, 8);
+  ASSERT_TRUE(ProcessWeights(0, host, device, left).OK());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+  const auto it = device.find("model.layers.4.confidence_head.proj.weight");
+  ASSERT_NE(it, device.end());
+  EXPECT_EQ(it->second.dtype, TYPE_BF16);
+  EXPECT_EQ(it->second.shape, std::vector<size_t>({8, 1}));
+  EXPECT_EQ(ReadDeviceBytes(it->second), HostRowBytes(host.at("model.mtp.0.confidence_head.proj.weight"), 0, 1));
+  EXPECT_TRUE(weight_loader_->PostProcessModelWeights(device, 0).OK());
+}
+
+TEST_F(DeepSeekV41ConfidenceHeadTest, AdaptiveLoadsNonBf16ConfidenceWithoutDtypeCheck) {
+  BuildLoader(1, kHcMult, kHidden, true, false, true);
+  std::unordered_map<std::string, Tensor> host, device, left;
+  host["model.mtp.0.confidence_head.proj.weight"] = Tensor(LOCATION_HOST, TYPE_FP32, {1, 8});
+  ASSERT_TRUE(ProcessWeights(0, host, device, left).OK());
+  ASSERT_EQ(device.count("model.layers.4.confidence_head.proj.weight"), 1u);
+  EXPECT_EQ(device.at("model.layers.4.confidence_head.proj.weight").dtype, TYPE_FP32);
+  EXPECT_TRUE(weight_loader_->PostProcessModelWeights(device, 0).OK());
+}
 
 TEST_F(DeepSeekV41EngramWkvShardTest, WkvValueAndScaleAreColumnShardedPerRank) {
   BuildLoader(/*tp=*/4, kHcMult, kHidden);
@@ -584,5 +651,91 @@ TEST_F(DeepSeekV41EngramWkvShardTest, MissingMhcConfigIsRejected) {
   std::unordered_map<std::string, Tensor> left_host_weights;
   EXPECT_THROW(ProcessWeights(0, host_weights, device_weights, left_host_weights), std::runtime_error);
 }
+
+#ifdef ENABLE_KUNLUN
+
+class DeepSeekV41LmHeadInt8Test : public DeepSeekV41EngramWkvShardTest {
+ protected:
+  static constexpr size_t kVocab = 32;
+  static constexpr size_t kTp = 4;
+
+  void CheckQuantizedHead(DataType dtype) {
+    BuildLoader(kTp, kHcMult, kHidden, /*with_mhc=*/true, /*enable_lm_head_int8=*/true);
+    Tensor head = HostBf16Rows(kVocab, kHidden);
+    if (dtype == TYPE_FP16) {
+      head = Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP16, {kVocab, kHidden});
+      for (size_t r = 0; r < kVocab; ++r) {
+        std::fill_n(head.GetPtr<float16>() + r * kHidden, kHidden,
+                    kunlun_host::Fp32ToHalf<float16>(static_cast<float>(r + 1)));
+      }
+    }
+    const std::unordered_map<std::string, Tensor> host_weights{
+        {"lm_head.weight", head}, {"model.embed_tokens.weight", HostBf16Rows(kVocab, kHidden)}};
+    for (size_t rank = 0; rank < kTp; ++rank) {
+      SCOPED_TRACE(rank);
+      if (rank != 0) {
+        // Each production rank owns a loader; V4 scale conversion is intentionally one-shot.
+        BuildLoader(kTp, kHcMult, kHidden, /*with_mhc=*/true, /*enable_lm_head_int8=*/true);
+      }
+      std::unordered_map<std::string, Tensor> device_weights, left_host_weights;
+      ASSERT_TRUE(ProcessWeights(rank, host_weights, device_weights, left_host_weights).OK());
+      const auto embed_before = ReadDeviceBytes(device_weights.at("model.embed_tokens.weight"));
+      ASSERT_TRUE(weight_loader_->PostProcessModelWeights(device_weights, rank).OK());
+      const Tensor& weight = device_weights.at("lm_head.weight");
+      EXPECT_EQ(weight.dtype, TYPE_INT8);
+      EXPECT_EQ(weight.shape, (std::vector<size_t>{kVocab / kTp, kHidden}));
+      ASSERT_NE(weight.weight_scales, nullptr);
+      EXPECT_EQ(weight.weight_scales, &device_weights.at("lm_head.weight.int8_scale"));
+      EXPECT_EQ(weight.weight_scales->dtype, TYPE_FP32);
+      ASSERT_EQ(weight.weight_scales->GetElementNumber(), kVocab / kTp);
+      std::vector<float> scales(kVocab / kTp);
+      Memcpy(scales.data(), weight.weight_scales->GetPtr<void>(), scales.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+      const auto codes = ReadDeviceBytes(weight);
+      for (size_t row = 0; row < scales.size(); ++row) {
+        // quant2d scales are absmax, not absmax/127. Each TP rank must retain its own row scales.
+        EXPECT_FLOAT_EQ(scales[row], static_cast<float>(rank * scales.size() + row + 1));
+        for (size_t col = 0; col < kHidden; ++col) {
+          ASSERT_EQ(static_cast<int8_t>(codes[row * kHidden + col]), 127);
+        }
+      }
+      EXPECT_EQ(device_weights.at("model.embed_tokens.weight").dtype, TYPE_BF16);
+      EXPECT_EQ(ReadDeviceBytes(device_weights.at("model.embed_tokens.weight")), embed_before);
+    }
+  }
+};
+
+TEST_F(DeepSeekV41LmHeadInt8Test, QuantizesBf16HeadAfterTpSplit) { CheckQuantizedHead(TYPE_BF16); }
+
+TEST_F(DeepSeekV41LmHeadInt8Test, QuantizesFp16HeadAfterTpSplit) { CheckQuantizedHead(TYPE_FP16); }
+
+TEST_F(DeepSeekV41LmHeadInt8Test, DisabledPreservesHead) {
+  BuildLoader(kTp, kHcMult, kHidden);
+  const std::unordered_map<std::string, Tensor> host_weights{{"lm_head.weight", HostBf16Rows(kVocab, kHidden)}};
+  std::unordered_map<std::string, Tensor> device_weights, left_host_weights;
+  ASSERT_TRUE(ProcessWeights(3, host_weights, device_weights, left_host_weights).OK());
+  const auto before = ReadDeviceBytes(device_weights.at("lm_head.weight"));
+  ASSERT_TRUE(weight_loader_->PostProcessModelWeights(device_weights, 3).OK());
+  EXPECT_EQ(device_weights.at("lm_head.weight").dtype, TYPE_BF16);
+  EXPECT_EQ(ReadDeviceBytes(device_weights.at("lm_head.weight")), before);
+  EXPECT_EQ(device_weights.count("lm_head.weight.int8_scale"), 0u);
+}
+
+TEST_F(DeepSeekV41LmHeadInt8Test, MissingHeadIsSkipped) {
+  BuildLoader(kTp, kHcMult, kHidden, /*with_mhc=*/true, /*enable_lm_head_int8=*/true);
+  std::unordered_map<std::string, Tensor> device_weights;
+  EXPECT_TRUE(weight_loader_->PostProcessModelWeights(device_weights, 0).OK());
+  EXPECT_TRUE(device_weights.empty());
+}
+
+TEST_F(DeepSeekV41LmHeadInt8Test, UnsupportedDtypeIsSkipped) {
+  BuildLoader(kTp, kHcMult, kHidden, /*with_mhc=*/true, /*enable_lm_head_int8=*/true);
+  std::unordered_map<std::string, Tensor> device_weights;
+  device_weights["lm_head.weight"] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kVocab / kTp, kHidden});
+  EXPECT_TRUE(weight_loader_->PostProcessModelWeights(device_weights, 0).OK());
+  EXPECT_EQ(device_weights.at("lm_head.weight").dtype, TYPE_FP32);
+  EXPECT_EQ(device_weights.count("lm_head.weight.int8_scale"), 0u);
+}
+
+#endif  // ENABLE_KUNLUN
 
 }  // namespace ksana_llm

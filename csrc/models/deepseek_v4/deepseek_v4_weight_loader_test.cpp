@@ -1145,6 +1145,7 @@ TEST_F(DeepSeekV4WeightLoaderIntegrationTest, MarkovW2WeightLoaded) {
 // Test: confidence_head.proj.weight should be copied and transposed
 // via CopyToDevice + PermuteWeight (covers lines 886-895).
 TEST_F(DeepSeekV4WeightLoaderIntegrationTest, ConfidenceHeadWeightLoaded) {
+  weight_loader_->runtime_config_.enable_adaptive_mtp = true;
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> device_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
@@ -1233,6 +1234,7 @@ TEST_F(DeepSeekV4WeightLoaderIntegrationTest, DsparkWkvViewCreated) {
 // Test: All DSpark MTP weights loaded together in one call to
 // ProcessModelWeights (comprehensive integration test).
 TEST_F(DeepSeekV4WeightLoaderIntegrationTest, AllDsparkMtpWeightsLoaded) {
+  weight_loader_->runtime_config_.enable_adaptive_mtp = true;
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> device_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;

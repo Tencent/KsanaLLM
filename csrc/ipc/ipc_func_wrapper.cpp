@@ -40,6 +40,7 @@
 #include "ipc/functions/report_sampling_output.h"
 #include "ipc/functions/reset_pipeline_config.h"
 #include "ipc/functions/set_ep_communication_config.h"
+#include "ipc/functions/sync_cost_table.h"
 #include "profiler/profile_event.h"
 #include "profiler/timer.h"
 #include "utils/random_generator.h"
@@ -207,12 +208,29 @@ void IpcFuncWrapper::SetIpcFunctions() {
                                ConnectorGetNcclCommInfoResponse, ConnectorGetNcclCommInfoCallback>(
       IPC_FUNC_CONNECTOR_GET_NCCL_COMM_INFO);
 #endif
+  ipc_func_proxy_
+      ->SetFuncInfo<SyncCostTableCallable, SyncCostTableRequest, SyncCostTableResponse, SyncCostTableCallback>(
+          IPC_FUNC_SYNC_COST_TABLE);
 }
 
 void IpcFuncWrapper::Shutdown() {
   if (ipc_func_proxy_) {
     ipc_func_proxy_->Destroy();
   }
+}
+
+Status IpcFuncWrapper::SyncCostTable(const CostTable& cost_table) {
+  auto callback = ipc_func_proxy_->GetSharedIpcFuncCallback<SyncCostTableCallback>(IPC_FUNC_SYNC_COST_TABLE);
+  callback->Reset(executor_num_);
+  auto ipc_context = CreateBroadcastContext(IPC_FUNC_SYNC_COST_TABLE, true, false, true, true);
+  auto request = std::make_shared<SyncCostTableRequest>();
+  for (const auto& entry : cost_table.Values()) {
+    request->keys.push_back(entry.first);
+    request->values.push_back(entry.second);
+  }
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  callback->Wait();
+  return Status();
 }
 
 Status IpcFuncWrapper::WaitAllExecutorsReady(std::vector<int64_t>& executor_pids) {
@@ -401,8 +419,8 @@ Status IpcFuncWrapper::PdV2GetKvPoolBaseVa(int rank, uint32_t pool_type, uint64_
   auto response = std::make_shared<GetKvPoolBaseVaResponse>();
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), response.get(), ipc_context.get()));
   if (!response->registered) {
-    return Status(RET_RUNTIME_FAILED, "pd_v2 executor[" + std::to_string(rank) + "] pool_type=" +
-                                          std::to_string(pool_type) + " not registered yet");
+    return Status(RET_RUNTIME_FAILED, "pd_v2 executor[" + std::to_string(rank) +
+                                          "] pool_type=" + std::to_string(pool_type) + " not registered yet");
   }
   if (kv_pool_base_va) *kv_pool_base_va = response->kv_pool_base_va;
   if (total_bytes) *total_bytes = response->total_bytes;
@@ -452,13 +470,11 @@ Status IpcFuncWrapper::PdV2ReleaseCompressorSlot(int rank, uint64_t req_id) {
 }
 
 void IpcFuncWrapper::SetPdV2CompressorSlotFn(std::function<bool(uint32_t, uint64_t, int64_t*)> fn) {
-  auto callable =
-      ipc_func_proxy_->GetSharedIpcFuncCallable<PdV2CompressorSlotCallable>(IPC_FUNC_PD_V2_COMPRESSOR_SLOT);
+  auto callable = ipc_func_proxy_->GetSharedIpcFuncCallable<PdV2CompressorSlotCallable>(IPC_FUNC_PD_V2_COMPRESSOR_SLOT);
   callable->SetSlotFn(std::move(fn));
 }
 
-Status IpcFuncWrapper::ReportPdV2BarrierDone(int64_t req_id, uint8_t status,
-                                             uint32_t expected_local_barrier_reports) {
+Status IpcFuncWrapper::ReportPdV2BarrierDone(int64_t req_id, uint8_t status, uint32_t expected_local_barrier_reports) {
   std::shared_ptr<IpcContext> ipc_context =
       CreateExecutor2EngineContext(IPC_FUNC_PD_V2_BARRIER_DONE, executor_id_, /*is_async=*/true, /*is_oneway=*/true,
                                    /*share_callable=*/false, /*share_callback=*/false);

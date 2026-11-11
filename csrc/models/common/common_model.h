@@ -118,8 +118,7 @@ class CommonModel : public BaseModel, public ModelDelegate {
 
   // --- ModelDelegate interface ---
   ForwardingContext* GetForwardingContext() override;
-  void SaveNextStepHiddenBuffer(ForwardingContext& forwarding_context) override;
-  Status SaveNextStepNormedHiddenBuffer(ForwardingContext& forwarding_context) override;
+  Status SaveHiddenState(ForwardingContext& forwarding_context, HiddenStateSaveStage stage) override;
   Status LmHeadPost(ForwardingContext& forwarding_context, std::shared_ptr<BaseWeight>& base_weight,
                     std::vector<ForwardRequest>& forward_reqs, bool assemble_already_done,
                     std::vector<Tensor>& hidden_buffer_tensors_0) override;
@@ -159,6 +158,18 @@ class CommonModel : public BaseModel, public ModelDelegate {
 #endif
 
  protected:
+  struct HiddenStateSaveConfig {
+    Tensor* buffer = nullptr;
+    HiddenStateSaveStage stage = HiddenStateSaveStage::kBeforeHeadFold;
+    bool assemble_logits_rows = false;
+    // Main GLM stages append hidden rows; the independent draft slot starts at row zero.
+    size_t row_offset = 0;
+  };
+
+  virtual HiddenStateSaveConfig GetHiddenStateSaveConfig(ForwardingContext& forwarding_context, RunMode run_mode);
+  Status CopyHiddenState(const HiddenStateSaveConfig& config, const Tensor& hidden,
+                         const Tensor* logits_indices = nullptr);
+
   // Execute the lm head, and generate the logits. Protected (not private) so a derived model can
   // override it to insert extra pre-sampling steps and then delegate to this implementation --
   // e.g. DeepSeekV3Model::LmHead gathers hidden states across CP ranks before calling this.

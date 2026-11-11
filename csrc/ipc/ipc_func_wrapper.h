@@ -17,6 +17,7 @@
 #include "ipc/functions/get_kv_pool_base_va.h"
 #include "ipc/functions/global_cache_put_done.h"
 #include "ipc/functions/report_layer_progress.h"
+#include "runtime/cost_table.h"
 #include "runtime/sampling_output.h"
 #include "runtime/schedule_output.h"
 #include "utils/status.h"
@@ -78,6 +79,7 @@ enum {
   // compressor slot (M1), so the Decode-side c128_state slot id is known at
   // SubmitPrefillRequest time (before the request reaches the decode step).
   IPC_FUNC_PD_V2_COMPRESSOR_SLOT,
+  IPC_FUNC_SYNC_COST_TABLE,
 };
 
 // Used to call some pre-defined functions in different process.
@@ -105,6 +107,7 @@ class IpcFuncWrapper {
 
   // Engine to executors.
   Status ResetPipelineConfig(const PipelineConfig& pipeline_config);
+  Status SyncCostTable(const CostTable& cost_table);
 
   // Engine to executors.
   void SetTcpDistributedDataCoordinator(std::shared_ptr<DistributedDataCoordinator> distributed_data_coordinator);
@@ -142,8 +145,7 @@ class IpcFuncWrapper {
   // Engine to executor, blocking.
   Status SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> block_allocator_manager,
                                   int dp_group_id);
-  Status SetDraftBlockAllocatorManager(
-      std::shared_ptr<BlockAllocatorManagerInterface> draft_block_allocator_manager);
+  Status SetDraftBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> draft_block_allocator_manager);
   // Register the executor-side SWA block allocator manager so the callable can initialize it.
   Status SetSwaBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> swa_block_allocator_manager);
   Status SetMambaBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> mamba_block_allocator_manager);

@@ -4,6 +4,7 @@
 
 #include "models/base/attention_meta/attention_meta_creator.h"
 
+#include <algorithm>
 #include <vector>
 
 #include "models/base/attention_meta/flash_attention_meta_builder.h"
@@ -100,7 +101,12 @@ AttentionMetaCreator::MetaArrays AttentionMetaCreator::BuildAttentionMetas(
   MetaArrays result;
   result.flash_meta = CreateFlashAttentionMeta();
   auto& flash_meta = *result.flash_meta;
-
+#ifdef ENABLE_KUNLUN
+  // V4.1 Kunlun consumes request-major decode queries of different widths.
+  const bool merge_paged = config_.model_config.dsv41_attn != nullptr;
+#else
+  constexpr bool merge_paged = false;
+#endif
   for (const auto& req : forward_reqs) {
     const size_t input_ids_len = req.GetInputIdsLength();
     if (req.GetType() == ForwardRequestType::kFlash) {
@@ -115,7 +121,13 @@ AttentionMetaCreator::MetaArrays AttentionMetaCreator::BuildAttentionMetas(
       if (req.attn_dp_group_id == attn_dp_group_id) {
         ++result.dp_single_token_request_num;
         const int dcp_size = static_cast<int>(config_.runtime_config.parallel_basic_config.dcp_size);
-        if (dcp_size > 1 && input_ids_len > 1) {
+        if (merge_paged) {
+          if (result.page_metas.empty()) result.page_metas.emplace_back(CreatePagedAttentionMeta());
+          auto& meta = *result.page_metas.front();
+          meta.dp_reqs.emplace_back(const_cast<ForwardRequest*>(&req));
+          meta.total_dp_input_ids_len += input_ids_len;
+          meta.q_seq_len = std::max(meta.q_seq_len, input_ids_len);
+        } else if (dcp_size > 1 && input_ids_len > 1) {
           // DCP + MTP: split into N single-token metas in request-major order so that each
           // meta's q_seq_len=1 Q slice aligns naturally with the request-major token buffer
           // layout ([req0_t0, req0_t1, ..., req1_t0, req1_t1, ...]). Each meta carries one

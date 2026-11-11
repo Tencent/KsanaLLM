@@ -1193,7 +1193,7 @@ TEST_P(SparseMlaIndexerKunlunTest, BindsCachePointersBeforeFirstFill) {
 
 // V4.1 verifies draft tokens in kMain. kNextN belongs to the draft model and
 // intentionally does not prepare indexer metadata.
-TEST_P(SparseMlaIndexerKunlunTest, MixedExtendBucketsAcrossPagesKeepCausalRows) {
+TEST_P(SparseMlaIndexerKunlunTest, SingleMixedExtendBucketAcrossPagesKeepsCausalRows) {
   InitModel();
   std::vector<int> storage(128, 233);
   std::vector<FlexibleCachedCopyTask> flex;
@@ -1218,17 +1218,20 @@ TEST_P(SparseMlaIndexerKunlunTest, MixedExtendBucketsAcrossPagesKeepCausalRows) 
   ASSERT_TRUE(RunSource(requests).OK());
   const auto source_output = model_->last_topk_indices_host_;
   auto& input = *model_->forwarding_context_->GetModelInput();
-  ASSERT_EQ(input.page_metas.size(), 3u);
-  const size_t expected_lengths[] = {6, 3, 1};
+  ASSERT_EQ(input.page_metas.size(), 1u);
   for (size_t i = 0; i < input.page_metas.size(); ++i) {
     const auto& page = static_cast<const DeepSeekV41PagedAttentionMeta&>(*input.page_metas[i]);
-    EXPECT_EQ(page.q_seq_len, expected_lengths[i]);
-    EXPECT_EQ(page.indexer.token_num, expected_lengths[i]);
+    EXPECT_EQ(page.q_seq_len, 6u);
+    EXPECT_EQ(page.indexer.token_num, 10u);
+    EXPECT_EQ(page.dp_reqs.size(), 3u);
+    EXPECT_EQ(page.indexer.query_lod_host, (std::vector<int32_t>{0, 6, 9, 10}));
     EXPECT_EQ(page.indexer.layer_kv_cache_ptr_tensor.GetPtr<void>(),
               input.GetSharedAttentionMeta().GetDSA()->layer_indexer_kv_cache_ptr.GetPtr<void>());
     for (size_t ratio = 1; ratio <= 2; ++ratio) {
       std::vector<int32_t> lengths;
-      for (size_t t = 1; t <= expected_lengths[i]; ++t) lengths.push_back((63 + t) / ratio);
+      for (size_t extend : extends) {
+        for (size_t t = 1; t <= extend; ++t) lengths.push_back((63 + t) / ratio);
+      }
       EXPECT_EQ(page.indexer.ratio_metas[ratio - 1].seq_lens_host, lengths);
     }
   }

@@ -251,5 +251,80 @@ void InvokeDSparkLogitsAdd(const void* logits, const void* bias, float* out, int
 template void InvokeDSparkLogitsAdd<__half>(const void*, const void*, float*, int, int, cudaStream_t);
 template void InvokeDSparkLogitsAdd<__nv_bfloat16>(const void*, const void*, float*, int, int, cudaStream_t);
 
+namespace {
+
+// One block per token row; threads stride over (hidden_dim + markov_rank),
+// each accumulating a partial fp32 dot product, then a block-level reduction
+// yields the per-row scalar, which is passed through sigmoid and stored.
+template <typename T, typename W>
+__global__ void DSparkConfidenceKernel(float* __restrict__ out, const T* __restrict__ head_hidden,
+                                       const T* __restrict__ markov_embed, const W* __restrict__ proj_weight,
+                                       int hidden_dim, int markov_rank, int head_hidden_stride, int out_stride) {
+  constexpr int kThreads = 256;
+  const int row = blockIdx.x;
+  const T* hidden_row = head_hidden + static_cast<int64_t>(row) * head_hidden_stride * hidden_dim;
+  const T* markov_row = markov_embed + static_cast<int64_t>(row) * markov_rank;
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
+
+  float acc = 0.0f;
+  // hidden part: dot(hidden_row, proj_weight[0:hidden_dim])
+  for (int i = threadIdx.x; i < hidden_dim; i += kThreads) {
+    acc += static_cast<float>(hidden_row[i]) * static_cast<float>(proj_weight[i]);
+  }
+  // markov part: dot(markov_row, proj_weight[hidden_dim:hidden_dim+markov_rank])
+  for (int i = threadIdx.x; i < markov_rank; i += kThreads) {
+    acc += static_cast<float>(markov_row[i]) * static_cast<float>(proj_weight[hidden_dim + i]);
+  }
+
+  __shared__ float sdata[kThreads];
+  sdata[threadIdx.x] = acc;
+  __syncthreads();
+
+  // Tree reduction down to a single warp; the s=32 step combines the two
+  // halves into lanes 0..31, then a warp shuffle finishes without syncs.
+  for (int s = kThreads / 2; s > 32; s >>= 1) {
+    if (threadIdx.x < s) {
+      sdata[threadIdx.x] += sdata[threadIdx.x + s];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x < 32) {
+    float v = sdata[threadIdx.x] + sdata[threadIdx.x + 32];
+    for (int s = 16; s > 0; s >>= 1) {
+      v += __shfl_down_sync(0xffffffff, v, s);
+    }
+    if (threadIdx.x == 0) {
+      out[row * out_stride] = 1.0f / (1.0f + expf(-v));
+    }
+  }
+}
+
+template <typename T, typename W>
+void LaunchDSparkConfidence(float* out, const T* head_hidden, const T* markov_embed, const W* proj_weight,
+                            int num_tokens, int hidden_dim, int markov_rank, int head_hidden_stride, int out_stride,
+                            cudaStream_t stream) {
+  constexpr int kThreads = 256;
+  constexpr auto kernel = DSparkConfidenceKernel<T, W>;
+  LAUNCH_KERNEL_WITH_PDL(kernel, num_tokens, kThreads, 0, stream, out, head_hidden, markov_embed, proj_weight,
+                         hidden_dim, markov_rank, head_hidden_stride, out_stride);
+}
+
+}  // namespace
+
+void InvokeDSparkConfidence(float* out, const void* head_hidden, const void* markov_embed, const void* proj_weight,
+                            int num_tokens, int hidden_dim, int markov_rank, int head_hidden_stride, int out_stride,
+                            cudaStream_t stream) {
+  if (num_tokens <= 0) {
+    return;
+  }
+  LaunchDSparkConfidence<__nv_bfloat16, __nv_bfloat16>(
+      out, reinterpret_cast<const __nv_bfloat16*>(head_hidden), reinterpret_cast<const __nv_bfloat16*>(markov_embed),
+      reinterpret_cast<const __nv_bfloat16*>(proj_weight), num_tokens, hidden_dim, markov_rank, head_hidden_stride,
+      out_stride, stream);
+}
+
 }  // namespace nvidia
 }  // namespace llm_kernels

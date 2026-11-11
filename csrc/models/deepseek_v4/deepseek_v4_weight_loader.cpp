@@ -78,6 +78,10 @@ Status DeepSeekV4WeightLoader::FilterWeightNames(std::vector<std::string>& weigh
 
   // NOTE: Weight names are not mapped yet
   for (auto it = weight_names.begin(); it != weight_names.end();) {
+    if (!runtime_config_.enable_adaptive_mtp && it->find("confidence_head.proj.weight") != std::string::npos) {
+      it = weight_names.erase(it);
+      continue;
+    }
     if (CheckWeightNameMatched(*it, skip_list, false)) {
       it = weight_names.erase(it);
       continue;
@@ -1284,9 +1288,11 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
       continue;
     }
 
-    // confidence_head.proj: no TP split, copy then transpose
+    // confidence_head.proj: adaptive MTP only, no TP split, copy then transpose
     if (file_weight_name.find("confidence_head.proj.weight") != std::string::npos) {
-      ProcessDsparkConfidenceHeadWeight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights);
+      if (runtime_config_.enable_adaptive_mtp) {
+        ProcessDsparkConfidenceHeadWeight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights);
+      }
       continue;
     }
 

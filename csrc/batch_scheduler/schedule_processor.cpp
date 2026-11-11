@@ -55,7 +55,7 @@ Status ScheduleProcessor::AddInferRequest(std::vector<std::shared_ptr<InferReque
         return req != nullptr &&
                CanUseCompactPromptScore(req->request_target, &req->sampling_config, true, &req->input_refit_embedding);
       });
-  Status status = batch_scheduler_->AddInferRequest(infer_request_group);
+  const Status status = batch_scheduler_->AddInferRequest(infer_request_group);
   if (status.OK() && prompt_score_pipeline_available_ && !is_prompt_score_group) {
     {
       std::lock_guard<std::mutex> lock(schedule_guard_);
@@ -63,7 +63,16 @@ Status ScheduleProcessor::AddInferRequest(std::vector<std::shared_ptr<InferReque
     }
     schedule_guard_cv_.notify_all();
   }
+  if (status.OK()) NotifyScheduleWork();
   return status;
+}
+
+void ScheduleProcessor::NotifyScheduleWork() {
+  {
+    std::lock_guard<std::mutex> lock(work_guard_);
+    ++work_epoch_;
+  }
+  work_cv_.notify_all();
 }
 
 // The sync mode: call Schedule directly -> check for running requests -> wait or process data
@@ -157,6 +166,7 @@ void ScheduleProcessor::UpdateWithGenerationResult(const GenerationOutputGroup& 
     // Notify all waiting SyncScheduleThread that the generation result has been consumed
     schedule_guard_cv_.notify_all();
   }
+  NotifyScheduleWork();
 }
 
 void ScheduleProcessor::NotifyNextPPMultiBatch(size_t multi_batch_id,
@@ -185,6 +195,7 @@ void ScheduleProcessor::NotifyNextPPMultiBatch(size_t multi_batch_id,
       // Consume parked results on the next multi-batch.
       TryConsumeScheduleResult((multi_batch_id + 1) % max_pp_batch_num_);
     }
+    NotifyScheduleWork();
   }
 }
 
@@ -351,6 +362,11 @@ std::shared_ptr<ScheduleResult> ScheduleProcessor::Schedule(size_t multi_batch_i
   std::shared_ptr<ScheduleResult> result;
   std::shared_ptr<ScheduleOutputGroup> schedule_output_group;
   while (!terminated_) {
+    uint64_t work_epoch;
+    {
+      std::lock_guard<std::mutex> lock(work_guard_);
+      work_epoch = work_epoch_;
+    }
     // 1. Call Schedule directly
     schedule_output_group = batch_scheduler_->Schedule(multi_batch_id);
 
@@ -361,7 +377,7 @@ std::shared_ptr<ScheduleResult> ScheduleProcessor::Schedule(size_t multi_batch_i
         batch_scheduler_->WaitUntilHaveReqs(multi_batch_id);
       } else {
         bool prompt_score_pipeline_inflight = false;
-        if (enable_async_) {
+        if (prompt_score_pipeline_available_) {
           std::lock_guard<std::mutex> lock(schedule_guard_);
           prompt_score_pipeline_inflight = prompt_score_pipeline_depth_[multi_batch_id] > 0;
         }
@@ -371,8 +387,14 @@ std::shared_ptr<ScheduleResult> ScheduleProcessor::Schedule(size_t multi_batch_i
         // backoff; that backoff creates artificial batches at low QPS.
         const auto retry_delay =
             prompt_score_pipeline_inflight ? std::chrono::milliseconds(1) : std::chrono::milliseconds(100);
-        KLLM_LOG_DEBUG << "multi_batch_id=" << multi_batch_id << " not idle, sleep " << retry_delay.count() << "ms";
-        std::this_thread::sleep_for(retry_delay);
+        // Admission and generation feedback can make work launchable immediately.
+        // Keep the timeout for external cache/transfer state changes without a
+        // processor notification, but do not charge a full polling interval to
+        // the next request.
+        std::unique_lock<std::mutex> lock(work_guard_);
+        work_cv_.wait_for(lock, retry_delay, [this, work_epoch] {
+          return terminated_.load() || work_epoch_ != work_epoch;
+        });
       }
       continue;  // Continue the loop to wait
     }
@@ -494,6 +516,7 @@ void ScheduleProcessor::Start() {}
 
 void ScheduleProcessor::Stop() {
   terminated_ = true;
+  NotifyScheduleWork();
 
   batch_scheduler_->Stop();
 

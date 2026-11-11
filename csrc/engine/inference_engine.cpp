@@ -34,6 +34,7 @@
 #include "endpoints/pd_v2/pd_v2_prefill_completion.h"
 #include "endpoints/pd_v2/pd_v2_prefill_endpoint.h"
 #include "engine/model_driver.h"
+#include "engine/warmup_cost_profiler.h"
 #include "executor/layer_progress_tracker.h"
 #include "global_cache_connector/global_cache_connector_factory.h"
 #include "ipc/core/ipc_process_watchdog.h"
@@ -1516,6 +1517,17 @@ Status InferenceEngine::Start() {
     STATUS_CHECK_RETURN(DoGraphStartupCapture());
 #  endif
     STATUS_CHECK_RETURN(DoWarmupRun());
+    BatchSchedulerConfig config;
+    STATUS_CHECK_RETURN(env_->GetBatchSchedulerConfig(config));
+    if (config.enable_adaptive_mtp) {
+      // Profile before external requests arrive. Executors use fixed-width drafts
+      // until this complete curve is published to every local rank.
+      pybind11::gil_scoped_release release;
+      WarmupCostProfiler profiler;
+      profiler.Init(schedule_processor_, env_);
+      STATUS_CHECK_RETURN(profiler.Profile());
+      STATUS_CHECK_RETURN(ipc_func_wrapper_->SyncCostTable(profiler.GetCostTable()));
+    }
   }
 #endif
 

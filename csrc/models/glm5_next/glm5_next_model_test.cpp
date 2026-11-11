@@ -210,11 +210,11 @@ TEST_F(Glm5NextMtpModelTest, RealModelExposesDraftAndNormedDWidthCapacity) {
   model->SetHiddenUnitBufferTensors(&hidden);
   auto& external = buffers->GetNextStepHiddenBuffer()[0];
   Memset(external.GetPtr<void>(), 0, external.GetTotalBytes());
-  model->SaveNextStepHiddenBuffer(forwarding);
+  ASSERT_TRUE(model->SaveHiddenState(forwarding, HiddenStateSaveStage::kBeforeHeadFold).OK());
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
   external.shape = {4, 256};
   EXPECT_EQ(Download(external), std::vector<float>(4 * 256, 0.0f));
-  model->SaveNextStepNormedHiddenBuffer(forwarding);
+  ASSERT_TRUE(model->SaveHiddenState(forwarding, HiddenStateSaveStage::kAfterHeadNorm).OK());
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
   EXPECT_EQ(external.shape, hidden.tensor.shape);
   EXPECT_EQ(Download(external), std::vector<float>(4 * 256, 2.0f));

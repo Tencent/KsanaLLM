@@ -94,4 +94,17 @@ Status DSparkLayer::ForwardLogitsAdd(const void* logits, const void* bias, float
   return Status();
 }
 
+Status DSparkLayer::ForwardConfidence(float* out, const void* hidden, const void* markov_embed, const void* weight,
+                                      int batch_size, int hidden_dim, int markov_rank, int out_stride) {
+  if (batch_size == 0) return Status();
+  KLLM_CHECK_WITH_INFO(batch_size > 0 && hidden_dim > 0 && markov_rank > 0 && out_stride > 0,
+                       "DSpark confidence requires positive dimensions and output stride");
+  const int ret = launch_dspark_confidence(out, hidden, markov_embed, weight, batch_size, hidden_dim, markov_rank,
+                                          out_stride, context_->device->GetPrimaryComputeStream().Get());
+  if (ret != 0) {
+    return Status(RET_RUNTIME_FAILED, fmt::format("DSpark confidence failed on Kunlun, ret={}", ret));
+  }
+  return Status();
+}
+
 }  // namespace ksana_llm

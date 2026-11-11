@@ -194,8 +194,7 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
         nextn_writes.emplace_back(write_pos, infer_req->forwarding_tokens.size() - write_pos);
       }
 
-      // Run forward pipeline: Embed → MTP Layer → SaveNextStepHidden → MHC/Norm →
-      // SaveNextStepNormedHidden → LmHeadPost.
+      // Run forward pipeline: Embed → MTP Layer → hidden save → MHC/Norm → hidden save → LmHeadPost.
       // Step 1: Embed the draft token (skip input_refit and initial MHC).
       auto& residual_buffer = model_delegate_->GetHiddenUnitBufferTensors(*fwd_ctx);
       Tensor embedding_weight = base_weight->GetModelWeights("model.embed_tokens.weight");
@@ -214,14 +213,14 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
       // Step 3: Save hidden states for speculative decoding (next MTP step input).
       // Must be called AFTER ForwardLayer (which produces the hidden state) and
       // BEFORE ForwardMhcNormLmHead (which squeezes the MHC dimension).
-      model_delegate_->SaveNextStepHiddenBuffer(*fwd_ctx);
+      STATUS_CHECK_RETURN(model_delegate_->SaveHiddenState(*fwd_ctx, HiddenStateSaveStage::kBeforeHeadFold));
 
       // Step 4: MTP-specific MHC squeeze + final norm via DraftModelInterface.
       draft_model_->ForwardMhcNormLmHead(residual_buffer, base_weight, *fwd_ctx);
 
       // Step 4b: Save normed hidden after MHC squeeze+norm for models that
       // save after normalization (return_hidden_states_before_norm=false).
-      model_delegate_->SaveNextStepNormedHiddenBuffer(*fwd_ctx);
+      STATUS_CHECK_RETURN(model_delegate_->SaveHiddenState(*fwd_ctx, HiddenStateSaveStage::kAfterHeadNorm));
 
       // Step 5: Assemble → LmHead → Cast → logits via CommonModel.
       CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, fwd_ctx->GetForwardingBuffers()->hidden_buffer_0);

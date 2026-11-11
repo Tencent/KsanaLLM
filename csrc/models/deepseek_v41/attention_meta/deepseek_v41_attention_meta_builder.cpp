@@ -140,11 +140,10 @@ void DeepSeekV41PagedAttentionMetaBuilder::OnPrepareKVCacheBlockTable(StandardAt
 }
 
 void DeepSeekV41PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, SharedAttentionMeta& shared_meta) {
-  StandardPagedAttentionMetaBuilder::Build(meta, shared_meta);
-
   if (meta.dp_reqs.empty()) {
     return;
   }
+  StandardPagedAttentionMetaBuilder::Build(meta, shared_meta);
 
   auto& dsv41_meta = static_cast<DeepSeekV41PagedAttentionMeta&>(meta);
   auto& dsv41_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(shared_meta);

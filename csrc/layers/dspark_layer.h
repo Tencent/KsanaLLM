@@ -16,6 +16,7 @@ namespace ksana_llm {
 //   - InjectKV: fused weighted-RMSNorm + RoPE + paged-cache store.
 //   - MarkovEmbedLookup: gather BF16 rows of the markov embedding table.
 //   - LogitsAdd: cast<float>(BF16 logits) + cast<float>(BF16 bias) -> fp32 output.
+//   - Confidence: sigmoid(dot(concat(pre-norm hidden, markov embedding), weight)).
 class DSparkLayer : public BaseLayer {
  public:
   Status ForwardCaptureMeanReduce(void* dst, const void* src, int num_tokens, int hc_mult, int hidden_dim,
@@ -29,6 +30,9 @@ class DSparkLayer : public BaseLayer {
                                   int hidden_dim, int vocab_size);
 
   Status ForwardLogitsAdd(const void* logits, const void* bias, float* out, int batch_size, int vocab_size);
+
+  Status ForwardConfidence(float* out, const void* hidden, const void* markov_embed, const void* weight,
+                           int batch_size, int hidden_dim, int markov_rank, int out_stride);
 };
 
 }  // namespace ksana_llm

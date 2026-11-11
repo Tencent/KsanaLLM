@@ -41,5 +41,10 @@ template <typename BiasT>
 void InvokeDSparkLogitsAdd(const void* logits, const void* bias, float* out, int batch_size, int vocab_size,
                            cudaStream_t stream);
 
+// Inputs and proj weight are both bf16; accumulation and output are fp32.
+void InvokeDSparkConfidence(float* out, const void* head_hidden, const void* markov_embed, const void* proj_weight,
+                            int num_tokens, int hidden_dim, int markov_rank, int head_hidden_stride, int out_stride,
+                            cudaStream_t stream);
+
 }  // namespace nvidia
 }  // namespace llm_kernels

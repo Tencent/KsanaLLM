@@ -68,6 +68,10 @@ class ScheduleProcessor : public ScheduleProcessorInterface {
   void MarkPromptScoreBatchLaunched(size_t multi_batch_id, const ScheduleResult& result);
   void MarkPromptScoreBatchRetired(const GenerationOutputGroup& generation_output);
 
+  // Wake a producer that found no launchable work. The epoch also catches
+  // feedback arriving between Schedule() and entering the wait.
+  void NotifyScheduleWork();
+
  private:
   std::atomic<bool> terminated_{false};
 
@@ -86,6 +90,10 @@ class ScheduleProcessor : public ScheduleProcessorInterface {
   // To guard whether ready to produce next schedule result.
   std::mutex schedule_guard_;
   std::condition_variable schedule_guard_cv_;
+
+  std::mutex work_guard_;
+  std::condition_variable work_cv_;
+  uint64_t work_epoch_ = 0;
 
   // To guard schedule results for sync mode.
   std::vector<bool> sync_generating_finished_;

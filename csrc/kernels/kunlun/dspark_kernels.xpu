@@ -140,3 +140,117 @@ __device__ void DSparkLogitsAdd(__global_ptr__ const uint16_t* logits, __global_
 __global__ void dspark_logits_add_kernel(const uint16_t* logits, const uint16_t* bias, float* out, int64_t n) {
   DSparkLogitsAdd(logits, bias, out, n);
 }
+
+template <int Tile, int CoresPerRow>
+__device__ inline float DSparkConfidenceDot(__global_ptr__ const uint16_t* hidden,
+                                            __global_ptr__ const uint16_t* markov_embed,
+                                            __global_ptr__ const uint16_t* weight, int hidden_dim, int markov_rank,
+                                            int lane) {
+  const int64_t width = static_cast<int64_t>(hidden_dim) + markov_rank;
+  const int64_t first = static_cast<int64_t>(lane) * Tile;
+  if (first >= width) return 0.0f;
+  __simd__ uint16_t features[Tile], weights[Tile];
+  __simd__ float reduced[16];
+  float32x16_t lo = {}, hi = {};
+  float sum = 0.0f;
+  for (int64_t start = first; start < width; start += static_cast<int64_t>(CoresPerRow) * Tile) {
+    const int count = width - start < Tile ? width - start : Tile;
+    const int hidden_count = start < hidden_dim ? (hidden_dim - start < count ? hidden_dim - start : count) : 0;
+    // Tile the logical [hidden, embedding] row without a concatenation buffer.
+    // In particular, embedding-only tiles do not add a second DMA round to core 0.
+    if (hidden_count > 0) GM2LM_ASYNC(hidden + start, features, hidden_count * sizeof(uint16_t));
+    if (count > hidden_count) {
+      GM2LM_ASYNC(markov_embed + start + hidden_count - hidden_dim, features + hidden_count,
+                  (count - hidden_count) * sizeof(uint16_t));
+    }
+    GM2LM_ASYNC(weight + start, weights, count * sizeof(uint16_t));
+    mfence_lm_gm();
+    const int vector_count = count / 32 * 32;
+    for (int i = 0; i < vector_count; i += 32) {
+      float32x16_t xlo, xhi, wlo, whi;
+      DSparkLoadBf16Pair(features + i, xlo, xhi);
+      DSparkLoadBf16Pair(weights + i, wlo, whi);
+      lo = vvadd_float32x16(lo, vvmul_float32x16(xlo, wlo));
+      hi = vvadd_float32x16(hi, vvmul_float32x16(xhi, whi));
+    }
+    for (int i = vector_count; i < count; ++i) sum += DSparkToFloat(features[i]) * DSparkToFloat(weights[i]);
+  }
+  if (width - first >= 32) {
+    vstore_lm_float32x16(reduced, vvadd_float32x16(lo, hi));
+    mfence();
+    for (int i = 0; i < 16; ++i) sum += reduced[i];
+  }
+  return sum;
+}
+
+__device__ inline void DSparkWriteConfidence(__global_ptr__ float* out, float sum) {
+  // Keep sigmoid finite for both signs of large logits.
+  const float e = exp(sum >= 0.0f ? -sum : sum);
+  float probability = sum >= 0.0f ? 1.0f / (1.0f + e) : e / (1.0f + e);
+  LM2GM(&probability, out, sizeof(float));
+}
+
+template <int Tile, int CoresPerRow>
+__device__ __attribute__((always_inline)) inline void DSparkConfidence(
+    __global_ptr__ float* out, __global_ptr__ const uint16_t* hidden, __global_ptr__ const uint16_t* markov_embed,
+    __global_ptr__ const uint16_t* weight, int batch_size, int hidden_dim, int markov_rank, int out_stride) {
+  const int cid = core_id();
+  const int lane = cid % CoresPerRow;
+  const int64_t first_row = (cid / CoresPerRow) * cluster_num() + cluster_id();
+  const int64_t rows_per_wave = (core_num() / CoresPerRow) * cluster_num();
+  if constexpr (CoresPerRow == 1) {
+    for (int64_t row = first_row; row < batch_size; row += rows_per_wave) {
+      const float sum = DSparkConfidenceDot<Tile, CoresPerRow>(
+          hidden + row * hidden_dim, markov_embed + row * markov_rank, weight, hidden_dim, markov_rank, lane);
+      DSparkWriteConfidence(out + row * out_stride, sum);
+    }
+  } else {
+    __shared__ float partial[64];
+    // Every core in the cluster participates, including padded rows. Both barriers
+    // must be uniform; the second protects partials until all leaders finish reading.
+    for (int64_t base = 0; base < batch_size; base += rows_per_wave) {
+      const int64_t row = base + first_row;
+      partial[cid] = row < batch_size ? DSparkConfidenceDot<Tile, CoresPerRow>(hidden + row * hidden_dim,
+                                                                               markov_embed + row * markov_rank, weight,
+                                                                               hidden_dim, markov_rank, lane)
+                                      : 0.0f;
+      mfence();
+      sync_cluster();
+      if (lane == 0 && row < batch_size) {
+        float sum = 0.0f;
+        for (int i = 0; i < CoresPerRow; ++i) sum += partial[cid + i];
+        DSparkWriteConfidence(out + row * out_stride, sum);
+      }
+      if (base + rows_per_wave < batch_size) sync_cluster();
+    }
+  }
+}
+
+// Host dispatch chooses a specialization; inline its body to avoid a device call.
+// Tiles round up 5376 / cores_per_row to 32 BF16 elements for balanced SIMD work.
+// The largest pair uses 5376 LM bytes, leaving space for reductions and the stack.
+__global__ void dspark_confidence_kernel_32(float* out, const uint16_t* hidden, const uint16_t* markov_embed,
+                                            const uint16_t* weight, int batch_size, int hidden_dim, int markov_rank,
+                                            int out_stride) {
+  DSparkConfidence<192, 32>(out, hidden, markov_embed, weight, batch_size, hidden_dim, markov_rank, out_stride);
+}
+__global__ void dspark_confidence_kernel_16(float* out, const uint16_t* hidden, const uint16_t* markov_embed,
+                                            const uint16_t* weight, int batch_size, int hidden_dim, int markov_rank,
+                                            int out_stride) {
+  DSparkConfidence<352, 16>(out, hidden, markov_embed, weight, batch_size, hidden_dim, markov_rank, out_stride);
+}
+__global__ void dspark_confidence_kernel_8(float* out, const uint16_t* hidden, const uint16_t* markov_embed,
+                                           const uint16_t* weight, int batch_size, int hidden_dim, int markov_rank,
+                                           int out_stride) {
+  DSparkConfidence<672, 8>(out, hidden, markov_embed, weight, batch_size, hidden_dim, markov_rank, out_stride);
+}
+__global__ void dspark_confidence_kernel_4(float* out, const uint16_t* hidden, const uint16_t* markov_embed,
+                                           const uint16_t* weight, int batch_size, int hidden_dim, int markov_rank,
+                                           int out_stride) {
+  DSparkConfidence<1344, 4>(out, hidden, markov_embed, weight, batch_size, hidden_dim, markov_rank, out_stride);
+}
+__global__ void dspark_confidence_kernel(float* out, const uint16_t* hidden, const uint16_t* markov_embed,
+                                         const uint16_t* weight, int batch_size, int hidden_dim, int markov_rank,
+                                         int out_stride) {
+  DSparkConfidence<1024, 1>(out, hidden, markov_embed, weight, batch_size, hidden_dim, markov_rank, out_stride);
+}

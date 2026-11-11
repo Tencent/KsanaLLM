@@ -22,7 +22,6 @@
 #include "layers/copy_layer.h"
 #include "layers/emb_lookup_layer.h"
 #include "models/base/model_input.h"
-#include "utils/memory_utils.h"
 #include "models/base/utils.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/deepseek_v41/deepseek_v41_config_parser.h"
@@ -32,6 +31,7 @@
 #include "profiler/profile_event.h"
 #include "runtime/profile_metrics.h"
 #include "utils/logger.h"
+#include "utils/memory_utils.h"
 #include "utils/singleton.h"
 #include "utils/status.h"
 #include "utils/utils.h"
@@ -177,8 +177,8 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
       const Tensor full_hidden_view = hidden_buffer_tensors_0[0];
       const size_t hidden_units = full_hidden_view.shape[1];
       cp_hidden_stash[0].shape = full_hidden_view.shape;
-      MemcpyAsync(cp_hidden_stash[0].GetPtr<void>(), full_hidden_view.GetPtr<void>(),
-                  full_hidden_view.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, stream);
+      MemcpyAsync(cp_hidden_stash[0].GetPtr<void>(), full_hidden_view.GetPtr<void>(), full_hidden_view.GetTotalBytes(),
+                  MEMCPY_DEVICE_TO_DEVICE, stream);
 
       const size_t full_dp_context_tokens = model_input->dp_context_tokens;
       const size_t dp_decode_tokens_now = model_input->dp_decode_tokens;
@@ -191,8 +191,8 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
       STATUS_CHECK_RETURN(cp_communicator_->ScatterToLocal(hidden_prefill_src, hidden_prefill_dst,
                                                            model_input->flash_meta->local_abs_positions_dev));
       if (dp_decode_tokens_now > 0) {
-        Tensor hidden_decode_src = cp_hidden_stash[0].GetView({dp_decode_tokens_now, hidden_units},
-                                                              full_dp_context_tokens * hidden_units);
+        Tensor hidden_decode_src =
+            cp_hidden_stash[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
         Tensor hidden_decode_dst = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
                                                                       local_dp_context_tokens * hidden_units);
         MemcpyAsync(hidden_decode_dst.GetPtr<void>(), hidden_decode_src.GetPtr<void>(),
@@ -216,8 +216,8 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
         if (attn_status.OK()) {
           // wo_b is sharded on the plain attn_tensor_parallel_size, so the reduce must be scoped
           // to the CP ATTN_TP sub-group here (DeepSeekV4DecoderLayer's identical reasoning).
-          attn_status = tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0,
-                                            is_multi_token_forward, forwarding_context,
+          attn_status = tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward,
+                                            forwarding_context,
                                             /*use_attn_tp_scope=*/true);
         }
       }
@@ -228,25 +228,24 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
       // park/gather/relocate sequence).
       CREATE_BUFFER_SCOPE(cp_full_tensors, dsv41_attn_buffer_.cp_full_attn_output_buffer);
       if (dp_decode_tokens_now > 0) {
-        Tensor decode_park = cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units},
-                                                        full_dp_context_tokens * hidden_units);
+        Tensor decode_park =
+            cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
         Tensor decode_src = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
                                                                local_dp_context_tokens * hidden_units);
         MemcpyAsync(decode_park.GetPtr<void>(), decode_src.GetPtr<void>(), decode_src.GetTotalBytes(),
                     MEMCPY_DEVICE_TO_DEVICE, stream);
       }
-      Tensor combined_prefill_local =
-          hidden_buffer_tensors_0[0].GetView({local_dp_context_tokens, hidden_units}, 0);
-      STATUS_CHECK_RETURN(cp_communicator_->AllGatherKv(
-          combined_prefill_local, cp_full_tensors[0], model_input->flash_meta->token_reverse_index,
-          model_input->flash_meta->cp_max_rank_tokens));
+      Tensor combined_prefill_local = hidden_buffer_tensors_0[0].GetView({local_dp_context_tokens, hidden_units}, 0);
+      STATUS_CHECK_RETURN(cp_communicator_->AllGatherKv(combined_prefill_local, cp_full_tensors[0],
+                                                        model_input->flash_meta->token_reverse_index,
+                                                        model_input->flash_meta->cp_max_rank_tokens));
       hidden_buffer_tensors_0[0].shape = full_hidden_view.shape;
       MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>(), cp_full_tensors[0].GetPtr<void>(),
                   full_dp_context_tokens * hidden_units * hidden_buffer_tensors_0[0].GetDTypeSize(),
                   MEMCPY_DEVICE_TO_DEVICE, stream);
       if (dp_decode_tokens_now > 0) {
-        Tensor decode_park = cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units},
-                                                        full_dp_context_tokens * hidden_units);
+        Tensor decode_park =
+            cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
         Tensor decode_final_dst = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
                                                                      full_dp_context_tokens * hidden_units);
         MemcpyAsync(decode_final_dst.GetPtr<void>(), decode_park.GetPtr<void>(), decode_park.GetTotalBytes(),
@@ -257,8 +256,8 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
                                         cp_communicator_, dcp_communicator_, /*cp_collective_active=*/false));
       // With CP enabled the attention weights are sharded on tp/(dp*cp), so decode-only steps must
       // also reduce over the CP ATTN_TP sub-group (V4's identical reasoning).
-      tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward,
-                          forwarding_context, /*use_attn_tp_scope=*/cp_size_ > 1);
+      tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
+                          /*use_attn_tp_scope=*/cp_size_ > 1);
     }
     MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
   }
@@ -382,8 +381,7 @@ Status DeepSeekV41DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_ten
 
     Tensor shared_output;
 #ifdef ENABLE_KUNLUN
-    constexpr size_t kSharedExpertOverlapMinTokens = 320;  // the threshold is measured on P800
-    if (shared_expert_buffer_ && seq_len >= kSharedExpertOverlapMinTokens && !forwarding_context.IsGraphCapturing()) {
+    if (shared_expert_buffer_ && !forwarding_context.IsGraphCapturing()) {
       PROFILE_EVENT_SCOPE(moe_shared_overlap, "dsv41_moe_shared_overlap", forwarding_context.GetCurrentRank());
       auto& device = *forwarding_context.GetContext()->device;
       auto& primary = device.GetPrimaryComputeStream();
@@ -518,11 +516,9 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
     const int model_cp_size = model_creation_config.attn_config.layer_info.cp_size;
     if (model_cp_size > 1) {
       cp_communicator_ = std::make_shared<CpCommunicator>(creation_context.runtime_config, creation_context.context);
-      const size_t cp_hidden_units =
-          model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
+      const size_t cp_hidden_units = model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
       const size_t cp_head_dim = model_creation_config.attn_config.layer_info.base_cfg->size_per_head;
-      const size_t cp_q_lora_rank =
-          model_creation_config.attn_config.layer_info.base_cfg->dsv4_attn->q_lora_rank;
+      const size_t cp_q_lora_rank = model_creation_config.attn_config.layer_info.base_cfg->dsv4_attn->q_lora_rank;
       const size_t cp_max_step_token_num = creation_context.runtime_config.max_step_token_num;
       const size_t cp_max_batch_size = static_cast<size_t>(creation_context.runtime_config.max_batch_size);
       const size_t cp_per_rank_max_tokens =
@@ -532,16 +528,14 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
     }
     const int model_dcp_size = model_creation_config.attn_config.layer_info.dcp_size;
     if (model_dcp_size > 1) {
-      dcp_communicator_ =
-          std::make_shared<DcpCommunicator>(creation_context.runtime_config, creation_context.context);
+      dcp_communicator_ = std::make_shared<DcpCommunicator>(creation_context.runtime_config, creation_context.context);
       // Must be the CP-aware attention weight shard size (layer_info.tensor_para_size), not the
       // plain attn_tensor_parallel_size: under CP the per-rank attention head count is
       // head_num / (tp/cp), and the DCP collectives (GatherQueryForDcp/CombineDcpAttention) are
       // called with the layers' num_heads_ -- head_num_per_tp, i.e. sharded on tp/cp. Reserving
       // with the plain tp would under-size the scratch whenever cp_size > 1. Keep this consistent
       // with Dsv41Mqa's constructor (same field, same reasoning).
-      const size_t atp_size =
-          static_cast<size_t>(model_creation_config.attn_config.layer_info.tensor_para_size);
+      const size_t atp_size = static_cast<size_t>(model_creation_config.attn_config.layer_info.tensor_para_size);
       const size_t head_num = static_cast<size_t>(model_creation_config.attn_config.layer_info.base_cfg->head_num);
       const size_t dcp_head_dim = model_creation_config.attn_config.layer_info.base_cfg->size_per_head;
       const size_t n_local_heads = (atp_size > 0) ? (head_num / atp_size) : head_num;
@@ -660,12 +654,21 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
 
       dspark_markov_head_ = std::make_unique<DSparkMarkovHead>(
           layer_prefix + ".markov_head.markov_w1.weight", layer_prefix + ".markov_head.markov_w2.weight",
-          creation_context, model_creation_config.attn_config.layer_info.quant_backend);
+          layer_prefix + ".confidence_head.proj.weight", creation_context,
+          model_creation_config.attn_config.layer_info.quant_backend);
 
       dspark_step_token_ids_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT32,
                                       {static_cast<size_t>(creation_context.runtime_config.max_batch_size)});
       dspark_step_token_ids_host_.resize(creation_context.runtime_config.max_batch_size);
       dspark_block_size_ = base_model_config_->dspark->dspark_block_size;
+
+      if (creation_context.runtime_config.enable_adaptive_mtp) {
+        const size_t max_batch_size = static_cast<size_t>(creation_context.runtime_config.max_batch_size);
+        next_step_hidden_tensors_ = {Tensor(LOCATION_DEVICE, TYPE_BF16,
+                                            {max_batch_size * dspark_block_size_, base_model_config_->hidden_units})};
+        dspark_confidence_tensor_ = Tensor(LOCATION_DEVICE, TYPE_FP32, {max_batch_size, dspark_block_size_});
+        dspark_confidence_host_ = Tensor(LOCATION_HOST, TYPE_FP32, dspark_confidence_tensor_.shape);
+      }
 
       dspark_layer_ = std::make_unique<DSparkLayer>();
       dspark_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
@@ -705,8 +708,8 @@ Status DeepSeekV41Model::GatherTailRowsInPlace(Tensor& tensor, const DeepSeekV41
   const size_t bytes = tail.mixed_layout.token_indices.size() * row_bytes;
   KLLM_CHECK_WITH_INFO(bytes <= tail_row_workspace_.GetTotalBytes(), "Tail row workspace overflow");
   StreamWaitEvent(stream, tail.ready_event);
-  Tensor compact(tail_row_workspace_.location, tensor.dtype,
-                 {tail.mixed_layout.token_indices.size(), tensor.shape[1]}, tail_row_workspace_.GetPtr<void>());
+  Tensor compact(tail_row_workspace_.location, tensor.dtype, {tail.mixed_layout.token_indices.size(), tensor.shape[1]},
+                 tail_row_workspace_.GetPtr<void>());
   // Gather into the scratch workspace, then copy back with CopyLayer. A DMA issued right after a kernel can read
   // that kernel's output before it is written on this runtime, so the copy-back must stay a kernel: CopyLayer
   // launches XpuCopy here, which shares the in-stream FIFO with the gather.
@@ -772,6 +775,12 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
   const size_t dst_pitch = num_target_layers * hidden_bytes;
   size_t dspark_slot = 0;
   bool apply_prev_post = false;
+  // A VL checkpoint also serves text-only batches: avoid the gate's mask/broadcast/select work when no image
+  // row needs restoring. An unfamiliar layout retains the device mask as a conservative fallback.
+  const bool engram_needs_image_mask =
+      v41_config_->vision_enabled && (input.input_ids_cpu.size() != input.input_ids.shape[0] ||
+                                      std::find(input.input_ids_cpu.begin(), input.input_ids_cpu.end(),
+                                                v41_config_->image_token_id) != input.input_ids_cpu.end());
 
   for (int layer_idx = forwarding_context.GetPipelineConfig().lower_layer_idx;
        layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
@@ -782,7 +791,7 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
     // anything reads that residual. The gather itself was kicked off by SubmitStep at the top
     // of LayerForward.
     if (engram_module_.HasLayer(layer_idx)) {
-      const Tensor* input_ids = v41_config_->vision_enabled ? &forwarding_context.GetModelInput()->input_ids : nullptr;
+      const Tensor* input_ids = engram_needs_image_mask ? &input.input_ids : nullptr;
       STATUS_CHECK_RETURN(engram_module_.ApplyLayer(layer_idx, residual_buffer, forwarding_context, input_ids,
                                                     v41_config_->image_token_id));
     }
@@ -839,8 +848,8 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
         const size_t targets = base_model_config_->dspark->dspark_target_layer_ids.size();
         dspark_hidden_tensor_.shape = {full_residual.shape[0], targets * base_model_config_->hidden_units};
 #ifdef ENABLE_KUNLUN
-        auto* xpu_ctx = static_cast<xpytorch::xpu::api::Context*>(
-            forwarding_context.GetContext()->device->ext->GetXpuKernelContext(
+        auto* xpu_ctx =
+            static_cast<xpytorch::xpu::api::Context*>(forwarding_context.GetContext()->device->ext->GetXpuKernelContext(
                 forwarding_context.GetContext()->device->GetPrimaryComputeStream().Get()));
         const int64_t elements = static_cast<int64_t>(dspark_hidden_tensor_.GetElementNumber());
         int clear_ret = 0;
@@ -848,8 +857,8 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
           clear_ret = XpuConstant<bfloat16>(xpu_ctx, dspark_hidden_tensor_.GetPtr<bfloat16>(), elements,
                                             static_cast<bfloat16>(0));
         } else if (dspark_hidden_tensor_.dtype == TYPE_FP16) {
-          clear_ret = XpuConstant<float16>(xpu_ctx, dspark_hidden_tensor_.GetPtr<float16>(), elements,
-                                           static_cast<float16>(0));
+          clear_ret =
+              XpuConstant<float16>(xpu_ctx, dspark_hidden_tensor_.GetPtr<float16>(), elements, static_cast<float16>(0));
         } else if (dspark_hidden_tensor_.dtype == TYPE_FP32) {
           clear_ret = XpuConstant<float>(xpu_ctx, dspark_hidden_tensor_.GetPtr<float>(), elements, 0.0f);
         } else {
@@ -1009,8 +1018,21 @@ Status DeepSeekV41Model::ForwardHead(std::vector<ForwardRequest>& forward_reqs, 
   const size_t offset = step_index * batch_size * vocab_size;
   Tensor logits_row = hidden_buffer_tensors_0[0].GetView({batch_size, vocab_size}, offset);
   Tensor corrected_row = logits_tensor.GetView({batch_size, vocab_size}, offset);
-  STATUS_CHECK_RETURN(dspark_markov_head_->Forward(token_ids_dev, batch_size, logits_row, corrected_row,
-                                                   /*scratch=*/hidden_buffer_tensors_1[0]));
+  const bool adaptive = runtime_config_.enable_adaptive_mtp;
+  const size_t hidden_dim = base_model_config_->hidden_units;
+  // One step writes a column of the [request, step] confidence matrix.
+  STATUS_CHECK_RETURN(dspark_markov_head_->Forward(
+      token_ids_dev, batch_size, logits_row, corrected_row, hidden_buffer_tensors_1[0],
+      adaptive ? next_step_hidden_tensors_[0].GetView({batch_size, hidden_dim}, step_index * batch_size * hidden_dim)
+               : Tensor(),
+      adaptive ? dspark_confidence_tensor_.GetView({batch_size}, step_index) : Tensor(), dspark_block_size_));
+  if (adaptive && step_index + 1 == dspark_block_size_) {
+    dspark_confidence_host_.shape = {batch_size, dspark_block_size_};
+    MemcpyAsync(dspark_confidence_host_.GetPtr<void>(), dspark_confidence_tensor_.GetPtr<void>(),
+                dspark_confidence_host_.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+                context_->device->GetPrimaryComputeStream());
+    // The final head-only sampling synchronizes this stream before scores are consumed.
+  }
 
   // Publish this step's [B, V] row base.
   dspark_step_logits_ptr_ = corrected_row.GetPtr<float>();

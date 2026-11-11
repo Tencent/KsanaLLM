@@ -17,6 +17,8 @@
 // per physical block, consecutive blocks `block_stride` elements apart, with the
 // gap filled by a poison value so a wrong stride shows up as a wrong logit.
 
+#include <flash_api.h>
+#include <xpu/refactor/context/buffer_mgr.h>
 #include <xpu/runtime.h>
 #include <xpu/xdnn.h>
 
@@ -119,8 +121,8 @@ Layout MakeLayout(int batch, int rows_per_req, int blocks_per_req) {
 }
 
 struct Buffers {
-  bfloat16* pool = nullptr;      // [num_blocks * block_stride] with gaps
-  bfloat16* dense = nullptr;     // gathered rows for the loop path
+  bfloat16* pool = nullptr;   // [num_blocks * block_stride] with gaps
+  bfloat16* dense = nullptr;  // gathered rows for the loop path
   bfloat16* q = nullptr;
   float* weight = nullptr;
   float* logits_loop = nullptr;
@@ -246,16 +248,16 @@ TEST_F(KunlunPagedIndexerLogitsTest, PagedMatchesThePerRequestLoop) {
 
     // Path B: one paged launch for the batch, reading the pool through the table.
     auto run_paged = [&] {
-      EXPECT_EQ(XpuDsaPagedMqaLogits<bfloat16>(ctx_, buf.q, buf.weight, buf.pool, buf.logits_paged, batch,
-                                               rows_per_req, kHeads, kHeadDim, kRowsPerBlock, blocks_per_req,
-                                               kBlockStride, /*clean_logits=*/true, host_lens.data(), buf.ctx_lens,
-                                               buf.table, /*qlod_host=*/nullptr, /*qlod_device=*/nullptr, batch),
+      EXPECT_EQ(XpuDsaPagedMqaLogits<bfloat16>(ctx_, buf.q, buf.weight, buf.pool, buf.logits_paged, batch, rows_per_req,
+                                               kHeads, kHeadDim, kRowsPerBlock, blocks_per_req, kBlockStride,
+                                               /*clean_logits=*/true, host_lens.data(), buf.ctx_lens, buf.table,
+                                               /*qlod_host=*/nullptr, /*qlod_device=*/nullptr, batch),
                 0);
     };
     ASSERT_EQ(XpuDsaPagedMqaLogits<bfloat16>(ctx_, buf.q, buf.weight, buf.pool, buf.logits_paged, batch, rows_per_req,
                                              kHeads, kHeadDim, kRowsPerBlock, blocks_per_req, kBlockStride, true,
                                              host_lens.data(), buf.ctx_lens, buf.table, nullptr, nullptr, batch),
-             0);
+              0);
     ASSERT_EQ(xpu_wait(stream_), 0);
 
     std::vector<float> host_loop(static_cast<size_t>(batch) * rows_per_req);
@@ -289,6 +291,85 @@ TEST_F(KunlunPagedIndexerLogitsTest, PagedMatchesThePerRequestLoop) {
   }
 }
 
+TEST_F(KunlunPagedIndexerLogitsTest, SharedBlockTablesCanExceedThePoolBlockCount) {
+  constexpr int batch = 3;
+  constexpr int pages = 2;
+  constexpr int pool_blocks = 4;
+  constexpr int total_q = 4;
+  constexpr int width = pages * kRowsPerBlock;
+  static_assert(batch * pages > pool_blocks);
+
+  // Repeated table rows share physical blocks; the table span exceeds the pool.
+  std::vector<int32_t> table_host{3, 1, 3, 1, 2, 0};
+  std::vector<int32_t> lengths_host{width, width - 8, width - 18};
+  std::vector<int32_t> qlod_host{0, 1, 3, 4};
+  std::vector<float> pool_host(pool_blocks * kBlockStride, -7.f);
+  for (int b = 0; b < pool_blocks; ++b) {
+    std::fill_n(pool_host.begin() + b * kBlockStride, kRowsPerBlock * kHeadDim, static_cast<float>(b + 1));
+  }
+  std::vector<float> q_host(total_q * kHeads * kHeadDim);
+  for (int row = 0; row < total_q; ++row) {
+    std::fill_n(q_host.begin() + row * kHeads * kHeadDim, kHeads * kHeadDim, (row + 1) * 0.125f);
+  }
+  std::vector<float> weights_host(total_q * kHeads, 1.f / kHeads);
+
+  xdnn::ctx_guard guard(ctx_);
+  auto* pool_fp32 = guard.alloc<float>(pool_host.size());
+  auto* q_fp32 = guard.alloc<float>(q_host.size());
+  auto* pool = guard.alloc<xbfloat16>(pool_host.size());
+  auto* q = guard.alloc<xbfloat16>(q_host.size());
+  auto* weights = guard.alloc<float>(weights_host.size());
+  auto* logits = guard.alloc<float>(total_q * width);
+  auto* table = guard.alloc<int32_t>(table_host.size());
+  auto* lengths = guard.alloc<int32_t>(lengths_host.size());
+  auto* qlod = guard.alloc<int32_t>(qlod_host.size());
+  ASSERT_NE(pool_fp32, nullptr);
+  ASSERT_NE(q_fp32, nullptr);
+  ASSERT_NE(pool, nullptr);
+  ASSERT_NE(q, nullptr);
+  ASSERT_NE(weights, nullptr);
+  ASSERT_NE(logits, nullptr);
+  ASSERT_NE(table, nullptr);
+  ASSERT_NE(lengths, nullptr);
+  ASSERT_NE(qlod, nullptr);
+  ASSERT_EQ(xpu_memcpy(pool_fp32, pool_host.data(), pool_host.size() * sizeof(float), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(q_fp32, q_host.data(), q_host.size() * sizeof(float), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ((xdnn::cus_cast<float, xbfloat16>(ctx_, pool_fp32, pool, pool_host.size())), 0);
+  ASSERT_EQ((xdnn::cus_cast<float, xbfloat16>(ctx_, q_fp32, q, q_host.size())), 0);
+  ASSERT_EQ(xpu_memcpy(weights, weights_host.data(), weights_host.size() * sizeof(float), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(table, table_host.data(), table_host.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(lengths, lengths_host.data(), lengths_host.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(qlod, qlod_host.data(), qlod_host.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE), 0);
+
+  const xdnn::VectorParam<int32_t> context_lens{lengths_host.data(), batch, lengths};
+  for (const bool with_qlod : {false, true}) {
+    SCOPED_TRACE(with_qlod ? "variable Q LOD" : "one query per row");
+    const xdnn::VectorParam<int32_t> q_lod = with_qlod ? xdnn::VectorParam<int32_t>{qlod_host.data(), batch + 1, qlod}
+                                                       : xdnn::VectorParam<int32_t>{nullptr, 0, nullptr};
+    std::vector<float> output(total_q * width, std::numeric_limits<float>::quiet_NaN());
+    ASSERT_EQ(xpu_memcpy(logits, output.data(), output.size() * sizeof(float), XPU_HOST_TO_DEVICE), 0);
+    // Match the decode layer's XBF16 specialization and clean_logits=false.
+    ASSERT_EQ((baidu::xpu::xfa::dsa_paged_mqa_logits_strided<xbfloat16, float, xbfloat16, float, int32_t>(
+                  ctx_, q, weights, pool, nullptr, logits, batch, with_qlod ? 2 : 1, width, kHeads, kHeadDim, 1,
+                  context_lens, table, kRowsPerBlock, pages, kBlockStride, false, q_lod)),
+              0);
+    ASSERT_EQ(xpu_wait(stream_), 0);
+    ASSERT_EQ(xpu_memcpy(output.data(), logits, output.size() * sizeof(float), XPU_DEVICE_TO_HOST), 0);
+    for (int b = 0; b < batch; ++b) {
+      const int query_count = with_qlod ? qlod_host[b + 1] - qlod_host[b] : 1;
+      for (int t = 0; t < query_count; ++t) {
+        const int row = with_qlod ? qlod_host[b] + t : b;
+        const int visible = lengths_host[b] - query_count + 1 + t;
+        for (int c = 0; c < visible; ++c) {
+          const int physical_block = table_host[b * pages + c / kRowsPerBlock];
+          const float expected = kHeadDim * (row + 1) * 0.125f * (physical_block + 1);
+          EXPECT_FLOAT_EQ(output[row * width + c], expected) << "row=" << row << " column=" << c;
+        }
+      }
+    }
+  }
+}
+
 // Production passes the same row width for every request (score_stride is
 // max(max_pool, index_topk)), so a request shorter than the widest one leaves
 // columns that the topk must see as -inf. Those columns also index the block
@@ -296,7 +377,7 @@ TEST_F(KunlunPagedIndexerLogitsTest, PagedMatchesThePerRequestLoop) {
 // them. Pin both properties before the layer starts relying on them.
 TEST_F(KunlunPagedIndexerLogitsTest, ColumnsBeyondTheContextLengthStayMinusInf) {
   constexpr int batch = 2;
-  constexpr int blocks_per_req = 2;          // 128 rows of real data
+  constexpr int blocks_per_req = 2;                                            // 128 rows of real data
   constexpr int padded_rows = blocks_per_req * kRowsPerBlock + kRowsPerBlock;  // one pad block
   Layout l = MakeLayout(batch, blocks_per_req * kRowsPerBlock, blocks_per_req);
   // Request 0 keeps the pad block addressable, request 1 does not: its rows stop

@@ -430,56 +430,57 @@ void CommonModel::SetInflightResourceManager(InflightResourceManager* mgr) {
 
 ForwardingContext* CommonModel::GetForwardingContext() { return forwarding_context_.get(); }
 
-void CommonModel::SaveNextStepHiddenBuffer(ForwardingContext& forwarding_context) {
-  if (forwarding_context.GetForwardingBuffers()->HasExternalNextStepHiddenBuffer()) {
-    if (model_run_config_.return_hidden_states_before_norm) {
-      std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
-      auto& next_step_hidden_tensor = forwarding_context.GetForwardingBuffers()->GetNextStepHiddenBuffer()[0];
-      next_step_hidden_tensor.shape = residual_buffer[0].shape;
-      next_step_hidden_tensor.dtype = residual_buffer[0].dtype;
-      MemcpyAsync(next_step_hidden_tensor.template GetPtr<void>(), residual_buffer[0].template GetPtr<void>(),
-                  residual_buffer[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
-                  context_->device->GetPrimaryComputeStream());
-    }
+CommonModel::HiddenStateSaveConfig CommonModel::GetHiddenStateSaveConfig(ForwardingContext& forwarding_context,
+                                                                         RunMode /*run_mode*/) {
+  auto* buffers = forwarding_context.GetForwardingBuffers();
+  if (!buffers->HasExternalNextStepHiddenBuffer()) return {};
+  HiddenStateSaveConfig config{&buffers->GetNextStepHiddenBuffer()[0],
+                              model_run_config_.return_hidden_states_before_norm ? HiddenStateSaveStage::kBeforeHeadFold
+                                                                                : HiddenStateSaveStage::kAfterHeadNorm};
+#ifdef ENABLE_KUNLUN
+  if (config.stage == HiddenStateSaveStage::kAfterHeadNorm) {
+    config.row_offset = forwarding_context.GetModelInput()->mtp_hidden_row_offset;
   }
+#endif
+  return config;
 }
 
-Status CommonModel::SaveNextStepNormedHiddenBuffer(ForwardingContext& forwarding_context) {
-  if (forwarding_context.GetForwardingBuffers()->HasExternalNextStepHiddenBuffer()) {
-    if (!model_run_config_.return_hidden_states_before_norm) {
-      std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
-      auto& next_step_hidden_tensor = forwarding_context.GetForwardingBuffers()->GetNextStepHiddenBuffer()[0];
-      next_step_hidden_tensor.shape = residual_buffer[0].shape;
-      next_step_hidden_tensor.dtype = residual_buffer[0].dtype;
-      size_t byte_offset = 0;
+Status CommonModel::CopyHiddenState(const HiddenStateSaveConfig& config, const Tensor& hidden,
+                                    const Tensor* logits_indices) {
+  if (config.buffer == nullptr) return Status();
+  if (config.assemble_logits_rows && logits_indices != nullptr) {
+    return static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get())
+        ->Forward(&hidden, logits_indices, config.buffer);
+  }
+  config.buffer->shape = hidden.shape;
+  config.buffer->dtype = hidden.dtype;
+  config.buffer->shape[0] += config.row_offset;
+  const size_t byte_offset = config.row_offset * hidden.shape[1] * GetTypeSize(hidden.dtype);
 #ifdef ENABLE_KUNLUN
-      const size_t row_offset = forwarding_context.GetModelInput()->mtp_hidden_row_offset;
-      next_step_hidden_tensor.shape[0] += row_offset;
-      byte_offset = row_offset * residual_buffer[0].shape[1] * GetTypeSize(residual_buffer[0].dtype);
-#endif
-#ifdef ENABLE_KUNLUN
-      // Kernel copy, not DMA: the source row block is reused by the following head/next-step
-      // kernels, and xpu_memcpy_async is not ordered with kernel launches (CopyLayer and the
-      // MLA qa-save path use XpuCopy for the same reason).
-      if (residual_buffer[0].dtype == TYPE_BF16) {
-        auto* copy_ctx = static_cast<xpytorch::xpu::api::Context*>(
-            context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
-        auto* dst = reinterpret_cast<bfloat16*>(next_step_hidden_tensor.GetPtr<uint8_t>() + byte_offset);
-        const int64_t elems = static_cast<int64_t>(residual_buffer[0].GetElementNumber());
-        const int copy_rc = XpuCopy<bfloat16>(copy_ctx, residual_buffer[0].GetPtr<bfloat16>(), dst, elems);
-        if (copy_rc != 0) {
-          // The NextN draft reads this buffer, so silently continuing would feed it a stale or uninitialized row
-          // block and surface later as unexplained output drift.
-          return Status(RET_RUNTIME_FAILED, fmt::format("NextN hidden copy failed, ret={}, elems={}, row_offset={}",
-                                                       copy_rc, elems, row_offset));
-        }
-        return Status();
-      }
-#endif
-      MemcpyAsync(next_step_hidden_tensor.GetPtr<uint8_t>() + byte_offset, residual_buffer[0].template GetPtr<void>(),
-                  residual_buffer[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
-                  context_->device->GetPrimaryComputeStream());
+  // Kernel copy preserves ordering with the head/NextN kernels that reuse the source rows.
+  if (config.stage == HiddenStateSaveStage::kAfterHeadNorm && hidden.dtype == TYPE_BF16) {
+    auto* copy_ctx = static_cast<xpytorch::xpu::api::Context*>(
+        context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
+    auto* dst = reinterpret_cast<bfloat16*>(config.buffer->GetPtr<uint8_t>() + byte_offset);
+    const int64_t elems = static_cast<int64_t>(hidden.GetElementNumber());
+    const int copy_rc = XpuCopy<bfloat16>(copy_ctx, hidden.GetPtr<bfloat16>(), dst, elems);
+    if (copy_rc != 0) {
+      // A failed copy would feed the NextN draft stale or uninitialized hidden rows.
+      return Status(RET_RUNTIME_FAILED, fmt::format("NextN hidden copy failed, ret={}, elems={}, row_offset={}",
+                                                   copy_rc, elems, config.row_offset));
     }
+    return Status();
+  }
+#endif
+  MemcpyAsync(config.buffer->GetPtr<uint8_t>() + byte_offset, hidden.GetPtr<void>(), hidden.GetTotalBytes(),
+              MEMCPY_DEVICE_TO_DEVICE, context_->device->GetPrimaryComputeStream());
+  return Status();
+}
+
+Status CommonModel::SaveHiddenState(ForwardingContext& forwarding_context, HiddenStateSaveStage stage) {
+  const auto config = GetHiddenStateSaveConfig(forwarding_context, RunMode::kNextN);
+  if (config.buffer != nullptr && config.stage == stage) {
+    return CopyHiddenState(config, GetHiddenUnitBufferTensors(forwarding_context)[0]);
   }
   return Status();
 }
@@ -979,24 +980,16 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
       base_model_config_->vocab_size, residual_buffer[0], model_input, model_output,
       context_->device->GetPrimaryComputeStream(), rank_, prompt_score_plan));
 
-  const bool save_next_step_hidden = forwarding_context.GetForwardingBuffers()->HasExternalNextStepHiddenBuffer();
-
-  // save unnormed hidden result if next-step speculative decoder needs it
-  if (save_next_step_hidden) {
-    if (model_run_config_.return_hidden_states_before_norm) {
-      auto& next_step_hidden_tensor = forwarding_context.GetForwardingBuffers()->GetNextStepHiddenBuffer()[0];
-      next_step_hidden_tensor.shape = residual_buffer[0].shape;
-      next_step_hidden_tensor.dtype = residual_buffer[0].dtype;
-      MemcpyAsync(next_step_hidden_tensor.template GetPtr<void>(), residual_buffer[0].template GetPtr<void>(),
-                  residual_buffer[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
-                  context_->device->GetPrimaryComputeStream());
-    }
+  const auto hidden_save = GetHiddenStateSaveConfig(forwarding_context, run_mode);
+  if (hidden_save.stage == HiddenStateSaveStage::kBeforeHeadFold) {
+    STATUS_CHECK_RETURN(CopyHiddenState(hidden_save, residual_buffer[0]));
   }
 
-  // Assemble early when there is no need to save next-step hidden and no need for request_target
-  // and without shift-mHC.
+  // Assemble early when a later hidden save only needs logits rows, or the full hidden
+  // has already been saved. Shift-mHC and request targets require the full residual rows.
   const bool assemble_early = (base_model_config_->mhc == nullptr || !base_model_config_->mhc->hc_use_shift) &&
-                              (!save_next_step_hidden || model_run_config_.return_hidden_states_before_norm) &&
+                              (hidden_save.buffer == nullptr || hidden_save.assemble_logits_rows ||
+                               hidden_save.stage == HiddenStateSaveStage::kBeforeHeadFold) &&
                               !forwarding_context.GetModelInput()->has_request_target;
 
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
@@ -1038,6 +1031,12 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
   // shift-mHC coefficients because its checkpoint ships no hc_head weights.
   FoldHiddenBeforeLmHead(input_tensors, hidden_buffer_tensors_1, run_mode);
 
+  if (hidden_save.stage == HiddenStateSaveStage::kBeforeHeadNorm) {
+    STATUS_CHECK_RETURN(
+        CopyHiddenState(hidden_save, input_tensors[0],
+                        assemble_early ? nullptr : &forwarding_context.GetModelInput()->logits_idx_uint64_tensor));
+  }
+
   if (is_multi_token_forward && run_mode == RunMode::kMain) {
     if (UpdateResponse(forward_reqs, residual_buffer[0], "transformer")) {
       StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -1056,10 +1055,12 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     STATUS_CHECK_RETURN(lm_head_prenorm_->Forward(input_tensors[0], input_tensors[0]));
   }
 
-  // Use the same save contract as NextN: Kunlun GLM stages append at their running row base.
-  if (save_next_step_hidden) {
-    STATUS_CHECK_RETURN(SaveNextStepNormedHiddenBuffer(forwarding_context));
+  if (hidden_save.stage == HiddenStateSaveStage::kAfterHeadNorm) {
+    STATUS_CHECK_RETURN(
+        CopyHiddenState(hidden_save, input_tensors[0],
+                        assemble_early ? nullptr : &forwarding_context.GetModelInput()->logits_idx_uint64_tensor));
   }
+
   if (model_input.logits_idx_uint64_tensor.GetElementNumber() == 0 &&
       model_input.prompt_score_logits_idx_list.empty()) {
     // Split-fuse middle chunks have no sampled token. The normed rows are the NextN cache-fill input.

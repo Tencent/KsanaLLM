@@ -23,9 +23,6 @@ struct Dsv4IndexerChunkMeta {
 
   int max_seq_q = 0;
   int max_seq_kv = 0;
-
-  Tensor q_lod_tensor;
-  Tensor k_lod_tensor;
 };
 
 struct Dsv4IndexerRatioMeta {
@@ -35,6 +32,7 @@ struct Dsv4IndexerRatioMeta {
   std::vector<Dsv4IndexerChunkMeta> chunks;
 
   Tensor seq_lens_tensor;
+  // Per chunk: Q LOD, compressed K LOD, then uncompressed K LOD for C2.
   Tensor chunk_lod_tensor;
 
   std::vector<int32_t> seq_lens_host;
@@ -49,8 +47,6 @@ struct Dsv4IndexerBatchMeta {
 
   size_t token_num = 0;
   size_t extend_len = 1;
-  int dcp_mtp_token_index = -1;
-  std::vector<int32_t> query_starts;
   std::vector<int32_t> query_lens;
 
   int attn_head_dim = 0;
@@ -62,6 +58,7 @@ struct Dsv4IndexerBatchMeta {
   Tensor block_table_tensor;
   Tensor expanded_block_table_tensor;
   Tensor request_seq_lens_tensor;
+  Tensor query_lod_tensor;
   Tensor batch_indices_tensor;
   Tensor layer_kv_cache_ptr_tensor;
 
@@ -70,6 +67,7 @@ struct Dsv4IndexerBatchMeta {
   std::vector<int32_t> expanded_block_table_host;
   std::vector<int32_t> request_seq_lens_host;
   std::vector<int32_t> batch_indices_host;
+  std::vector<int32_t> query_lod_host;
 };
 
 class Dsv4IndexerMeta {
@@ -79,7 +77,7 @@ class Dsv4IndexerMeta {
 
   void ResetCursor();
 
-  // Matches AttentionMetaCreator's DP filtering and flash/paged routing, including DCP+MTP.
+  // At most one decode bucket, including mixed widths and DCP+MTP; empty when no local decode requests exist.
   void Partition(const std::vector<ForwardRequest>& requests, uint32_t attn_dp_group_id, Dsv4IndexerBatchMeta& prefill,
                  std::vector<Dsv4IndexerBatchMeta>& decode);
 
@@ -91,13 +89,11 @@ class Dsv4IndexerMeta {
 
  private:
   // Binds shared tensor views to one routed bucket; prefill also prepares chunk layouts.
-  // query_starts/query_lens optionally override the per-request absolute query range (decoder replay).
+  // query_lens optionally selects each request's tail range (decoder replay).
   void BindBatchViews(const std::vector<ForwardRequest*>& requests, Dsv4IndexerBatchMeta::Type type,
-                      Dsv4IndexerBatchMeta& meta, int dcp_mtp_token_index = -1,
-                      const std::vector<int32_t>* query_starts = nullptr,
-                      const std::vector<int32_t>* query_lens = nullptr);
+                      Dsv4IndexerBatchMeta& meta, const std::vector<int32_t>* query_lens = nullptr);
 
-  void PrepareChunks(const Dsv4IndexerBatchMeta& meta, Dsv4IndexerRatioMeta& ratio_meta);
+  void PreparePrefillChunks(const Dsv4IndexerBatchMeta& meta, Dsv4IndexerRatioMeta& ratio_meta);
 
   struct RatioStorage {
     Tensor seq_lens_tensor;
@@ -111,18 +107,16 @@ class Dsv4IndexerMeta {
   Tensor batch_indices_tensor_;
   Tensor layer_kv_cache_ptr_tensor_;
 
-  // C1/C2 lengths and chunks coexist, including every decode bucket.
+  // C1/C2 lengths coexist; C1 decode reuses the LOD storage for query offsets.
   std::array<RatioStorage, 2> ratio_storage_;
 
   size_t max_token_num_ = 0;
   size_t max_batch_size_ = 0;
-  size_t max_table_row_num_ = 0;
   size_t max_table_block_num_ = 0;
   size_t max_chunked_kv_tokens_ = 0;
 
   std::array<size_t, 2> max_chunked_q_tokens_{};
   int attn_head_dim_ = 0;
-  int dcp_size_ = 1;
 };
 
 }  // namespace ksana_llm

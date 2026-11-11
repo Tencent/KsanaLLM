@@ -17,6 +17,8 @@ class BaseWeight;
 struct ForwardRequest;
 class HiddenUnitDeviceBuffer;
 
+enum class HiddenStateSaveStage { kBeforeHeadFold, kBeforeHeadNorm, kAfterHeadNorm };
+
 // Narrow delegation interface for speculative decoders (e.g., MtpDecoder)
 // to invoke model operations without depending on the concrete CommonModel type.
 //
@@ -44,13 +46,8 @@ class ModelDelegate {
   // the caller (residual_buffer or a staging scratch buffer).
   virtual Status EmbedTokensUseGpu(Tensor&, ForwardingContext&, Tensor& emb_output) { return Status(); }
 
-  // Save hidden states for speculative decoding (next step input).
-  // Called BEFORE MHC squeeze for models that save unnormed hidden.
-  virtual void SaveNextStepHiddenBuffer(ForwardingContext& forwarding_context) {}
-
-  // Save hidden states for speculative decoding, called AFTER MHC squeeze + norm.
-  // Used by models with return_hidden_states_before_norm=false.
-  virtual Status SaveNextStepNormedHiddenBuffer(ForwardingContext& forwarding_context) { return Status(); }
+  // Save hidden only when the model's configured save stage matches this point in the pipeline.
+  virtual Status SaveHiddenState(ForwardingContext& forwarding_context, HiddenStateSaveStage stage) { return Status(); }
 
   // Post-LmHead: assemble -> lm_head -> reduce_sum -> all_gather -> cast -> logits.
   virtual Status LmHeadPost(ForwardingContext& forwarding_context, std::shared_ptr<BaseWeight>& base_weight,

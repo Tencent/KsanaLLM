@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <numeric>
+#include <stdexcept>
 #include <string>
 
 #include "device/device_context.h"
@@ -23,7 +25,7 @@ struct LegacyChunkMeta {
 
 // Frozen packing logic from PrepareKunlunChunkMeta before f23e0778. The input
 // Q boundaries/KV ranges still come from the standard PrepareFlashIndexer,
-// independently of Dsv4IndexerMeta::PrepareChunks. Each packed chunk contains
+// independently of Dsv4IndexerMeta::PreparePrefillChunks. Each packed chunk contains
 // Q LOD, K LOD, then request ids; offsets delimit those variable-length records.
 LegacyChunkMeta PackLegacyChunkMeta(const IndexerAttentionMeta& meta, const IndexerSharedAttentionMeta& shared) {
   const auto* q_starts = shared.chunk_token_starts_host.GetPtr<int32_t>();
@@ -76,6 +78,7 @@ class Dsv4IndexerMetaTest : public testing::Test {
     runtime_.attn_backend_config.block_token_num = 16;
     model_.size_per_head = 512;
     owner_.Init(runtime_, model_, 2, 3);
+    owner_.layer_kv_cache_ptr_tensor_.GetPtr<int64_t>()[0] = 1024;
   }
 
   ForwardRequest Request(int prefix, int extend, std::vector<int> blocks = {7, 2, 11}) {
@@ -94,8 +97,11 @@ class Dsv4IndexerMetaTest : public testing::Test {
 
   void ExpectStandardRouting(const std::vector<ForwardRequest>& requests, uint32_t dp_group,
                              const Dsv4IndexerBatchMeta& prefill, const std::vector<Dsv4IndexerBatchMeta>& decode) {
+    Dsv41AttnConfig v41_attn;
+    BaseModelConfig v41_model;
+    v41_model.dsv41_attn = &v41_attn;
     AttentionMetaCreator::Config config{
-        model_, runtime_, 2, 3, runtime_.max_step_token_num, GetDecodeTokenNumThreshold(), false, 0};
+        v41_model, runtime_, 2, 3, runtime_.max_step_token_num, GetDecodeTokenNumThreshold(), false, 0};
     AttentionMetaCreator creator(config);
     StandardSharedAttentionMeta shared;
     const auto expected = creator.BuildAttentionMetas(requests, dp_group, shared);
@@ -106,7 +112,7 @@ class Dsv4IndexerMetaTest : public testing::Test {
       EXPECT_EQ(decode[i].requests, expected.page_metas[i]->dp_reqs);
       EXPECT_EQ(decode[i].extend_len, expected.page_metas[i]->q_seq_len);
       EXPECT_EQ(decode[i].token_num, expected.page_metas[i]->total_dp_input_ids_len);
-      EXPECT_EQ(decode[i].dcp_mtp_token_index, expected.page_metas[i]->dcp_mtp_token_index);
+      EXPECT_EQ(expected.page_metas[i]->dcp_mtp_token_index, -1);
     }
   }
 
@@ -119,11 +125,13 @@ class Dsv4IndexerMetaTest : public testing::Test {
 
   void PrepareAndExpectLegacyChunkLods(std::vector<ForwardRequest>& requests, Dsv4IndexerBatchMeta& meta,
                                        std::array<size_t, 2> lod_offsets = {0, 0}) {
-    const size_t capacity = 4 * runtime_.max_step_token_num + 2 * runtime_.max_batch_size + 2;
+    const std::array<size_t, 2> capacities{4 * runtime_.max_step_token_num + 2 * runtime_.max_batch_size + 2,
+                                           6 * runtime_.max_step_token_num + 2 * runtime_.max_batch_size + 2};
     constexpr int32_t kCanary = 0x5a5a5a5a;
     // Surround the advertised capacity with guard words, and initialize the
     // unused region too: an upload must only overwrite its bound batch view.
     for (size_t i = 0; i < guarded_chunk_lod_.size(); ++i) {
+      const size_t capacity = capacities[i];
       guarded_chunk_lod_[i] = Tensor(LOCATION_DEVICE, TYPE_INT32, {capacity + 2});
       const std::vector<int32_t> initial(capacity + 2, kCanary);
       Memcpy(guarded_chunk_lod_[i].GetPtr<void>(), initial.data(), initial.size() * sizeof(int32_t),
@@ -141,11 +149,14 @@ class Dsv4IndexerMetaTest : public testing::Test {
     AttentionBuilderConfig config{model_, runtime_, false,        false,       0, 0, 0, cache_types, cache_offsets, 0,
                                   0,      context_, unused_event, unused_event};
     FlashAttentionMeta flash;
+    std::vector<int32_t> request_q_starts{0};
     for (auto& request : requests) {
       flash.dp_reqs.push_back(&request);
       flash.total_dp_input_ids_len += request.GetInputIdsLength();
+      request_q_starts.push_back(flash.total_dp_input_ids_len);
     }
     for (size_t i = 0; i < meta.ratio_metas.size(); ++i) {
+      const size_t capacity = capacities[i];
       const auto& ratio_meta = meta.ratio_metas[i];
       SCOPED_TRACE(ratio_meta.compress_ratio);
       // The legacy builder sized its chunk scratch by batch size. Reserve one
@@ -186,17 +197,19 @@ class Dsv4IndexerMetaTest : public testing::Test {
         EXPECT_LE(chunk.token_num, owner_.max_chunked_q_tokens_[i]);
         EXPECT_LE(chunk.kv_num, runtime_.max_chunked_kv_tokens);
         EXPECT_EQ(chunk.lod_offset, expanded_lod.size());
-        ASSERT_LE(chunk.lod_offset + 2 * (request_num + 1), ratio_meta.chunk_lod_host.size());
-        EXPECT_EQ(chunk.q_lod_tensor.GetPtr<int32_t>(),
-                  ratio_meta.chunk_lod_tensor.GetPtr<int32_t>() + chunk.lod_offset);
-        EXPECT_EQ(chunk.k_lod_tensor.GetPtr<int32_t>(),
-                  ratio_meta.chunk_lod_tensor.GetPtr<int32_t>() + chunk.lod_offset + request_num + 1);
-        EXPECT_EQ(chunk.q_lod_tensor.GetElementNumber(), request_num + 1);
-        EXPECT_EQ(chunk.k_lod_tensor.GetElementNumber(), request_num + 1);
-        EXPECT_EQ(Read<int32_t>(chunk.q_lod_tensor), q_lod);
-        EXPECT_EQ(Read<int32_t>(chunk.k_lod_tensor), k_lod);
+        ASSERT_LE(chunk.lod_offset + (i == 1 ? 3 : 2) * (request_num + 1), ratio_meta.chunk_lod_host.size());
         expanded_lod.insert(expanded_lod.end(), q_lod.begin(), q_lod.end());
         expanded_lod.insert(expanded_lod.end(), k_lod.begin(), k_lod.end());
+        if (i == 1) {
+          int32_t endpoint = 0;
+          expanded_lod.push_back(endpoint);
+          for (size_t r = 0; r < request_num; ++r) {
+            const int request = legacy.packed[ids_begin + r];
+            endpoint +=
+                requests[request].kv_cached_token_num + chunk.token_offset + q_lod[r + 1] - request_q_starts[request];
+            expanded_lod.push_back(endpoint);
+          }
+        }
       }
       EXPECT_EQ(ratio_meta.chunk_lod_host, expanded_lod);
       EXPECT_EQ(Read<int32_t>(ratio_meta.chunk_lod_tensor), expanded_lod);
@@ -216,6 +229,32 @@ class Dsv4IndexerMetaTest : public testing::Test {
   std::array<Tensor, 2> guarded_chunk_lod_;
 };
 
+TEST_F(Dsv4IndexerMetaTest, RuntimeTableWidthAndSpeculativeLookaheadRemainAddressable) {
+  runtime_.max_batch_size = 3;
+  runtime_.max_seq_len = 32;
+  runtime_.spec_extra_kv_tokens = 1;
+  // ModelInput supplies columns * requests, including a potentially wider graph table.
+  // A clipped device budget must still cover the sequence's speculative boundary.
+  for (const size_t budget : {24u, 2u}) {
+    SCOPED_TRACE(budget);
+    owner_.Init(runtime_, model_, 2, budget);
+    const size_t expected_columns = budget == 24 ? 8 : 3;
+    EXPECT_EQ(owner_.max_table_block_num_, expected_columns);
+    std::vector<int> blocks(expected_columns);
+    std::iota(blocks.begin(), blocks.end(), 0);
+    std::vector<ForwardRequest> requests(3, Request(32, 1, blocks));
+    for (auto& request : requests) request.kv_from_remote = true;
+    Dsv4IndexerBatchMeta prefill;
+    std::vector<Dsv4IndexerBatchMeta> decode;
+    owner_.Partition(requests, 0, prefill, decode);
+    ASSERT_EQ(decode.size(), 1u);
+    EXPECT_EQ(decode.front().block_table_tensor.shape, (std::vector<size_t>{3, expected_columns}));
+    Prepare(decode.front());
+    EXPECT_EQ(Read<int64_t>(decode.front().positions_tensor), (std::vector<int64_t>{32, 32, 32}));
+    EXPECT_EQ(Read<int32_t>(decode.front().block_table_tensor).size(), 3 * expected_columns);
+  }
+}
+
 TEST_F(Dsv4IndexerMetaTest, SingleRequestSpanningChunksMatchesLegacyPackedLod) {
   runtime_.max_batch_size = 1;
   runtime_.max_step_token_num = 13;
@@ -226,11 +265,12 @@ TEST_F(Dsv4IndexerMetaTest, SingleRequestSpanningChunksMatchesLegacyPackedLod) {
   Dsv4IndexerBatchMeta meta;
   PrepareAndExpectLegacyChunkLods(requests, meta);
   for (const auto& ratio_meta : meta.ratio_metas) {
-    const int32_t ratio = ratio_meta.compress_ratio;
     ASSERT_EQ(ratio_meta.chunks.size(), 4u);
-    EXPECT_EQ(ratio_meta.chunk_lod_host, (std::vector<int32_t>{0, 4, 0, 7 / ratio, 0, 4, 0, 11 / ratio, 0, 4, 0,
-                                                               15 / ratio, 0, 1, 0, 16 / ratio}));
   }
+  EXPECT_EQ(meta.ratio_metas[0].chunk_lod_host,
+            (std::vector<int32_t>{0, 4, 0, 7, 0, 4, 0, 11, 0, 4, 0, 15, 0, 1, 0, 16}));
+  EXPECT_EQ(meta.ratio_metas[1].chunk_lod_host,
+            (std::vector<int32_t>{0, 4, 0, 3, 0, 7, 0, 4, 0, 5, 0, 11, 0, 4, 0, 7, 0, 15, 0, 1, 0, 8, 0, 16}));
 }
 
 TEST_F(Dsv4IndexerMetaTest, MultipleRequestsInOneChunkMatchLegacyPackedLod) {
@@ -246,7 +286,7 @@ TEST_F(Dsv4IndexerMetaTest, MultipleRequestsInOneChunkMatchLegacyPackedLod) {
   }
   EXPECT_EQ(meta.ratio_metas[0].chunk_lod_host, (std::vector<int32_t>{0, 1, 4, 8, 0, 1, 7, 11}));
   // The first request contributes Q but has no complete C2 KV pair.
-  EXPECT_EQ(meta.ratio_metas[1].chunk_lod_host, (std::vector<int32_t>{0, 1, 4, 8, 0, 0, 3, 5}));
+  EXPECT_EQ(meta.ratio_metas[1].chunk_lod_host, (std::vector<int32_t>{0, 1, 4, 8, 0, 0, 3, 5, 0, 1, 7, 11}));
 }
 
 TEST_F(Dsv4IndexerMetaTest, KvTruncatedChunksMatchLegacyPackedLod) {
@@ -260,7 +300,7 @@ TEST_F(Dsv4IndexerMetaTest, KvTruncatedChunksMatchLegacyPackedLod) {
   ASSERT_EQ(meta.ratio_metas[0].chunks.size(), 2u);
   EXPECT_EQ(meta.ratio_metas[0].chunk_lod_host, (std::vector<int32_t>{0, 4, 10, 0, 6, 12, 0, 4, 0, 10}));
   ASSERT_EQ(meta.ratio_metas[1].chunks.size(), 1u);
-  EXPECT_EQ(meta.ratio_metas[1].chunk_lod_host, (std::vector<int32_t>{0, 4, 14, 0, 3, 8}));
+  EXPECT_EQ(meta.ratio_metas[1].chunk_lod_host, (std::vector<int32_t>{0, 4, 14, 0, 3, 8, 0, 6, 16}));
 }
 
 TEST_F(Dsv4IndexerMetaTest, FullBatchChunkLodUploadEndsAtCapacityWithoutOverwritingGuards) {
@@ -271,15 +311,18 @@ TEST_F(Dsv4IndexerMetaTest, FullBatchChunkLodUploadEndsAtCapacityWithoutOverwrit
   std::vector<ForwardRequest> requests;
   for (int r = 0; r < runtime_.max_batch_size; ++r) requests.push_back(Request(7, 1));
   // C1 uses one chunk per token (4 ints); C2 packs two requests per chunk
-  // (6 ints). Place their last K endpoints at capacity.
-  const size_t capacity = 4 * runtime_.max_step_token_num + 2 * runtime_.max_batch_size + 2;
+  // (9 ints). Place their last K endpoints at capacity.
+  const std::array<size_t, 2> capacities{4 * runtime_.max_step_token_num + 2 * runtime_.max_batch_size + 2,
+                                         6 * runtime_.max_step_token_num + 2 * runtime_.max_batch_size + 2};
   Dsv4IndexerBatchMeta meta;
-  PrepareAndExpectLegacyChunkLods(requests, meta, {capacity - 4 * requests.size(), capacity - 3 * requests.size()});
+  PrepareAndExpectLegacyChunkLods(requests, meta, {capacities[0] - 128, capacities[1] - 144});
   ASSERT_EQ(meta.ratio_metas[0].chunks.size(), 32u);
   ASSERT_EQ(meta.ratio_metas[1].chunks.size(), 16u);
   EXPECT_EQ(meta.ratio_metas[0].chunk_lod_host.size(), 128u);
-  EXPECT_EQ(meta.ratio_metas[1].chunk_lod_host.size(), 96u);
-  for (const auto& storage : owner_.ratio_storage_) EXPECT_EQ(storage.chunk_lod_tensor.shape[0], capacity);
+  EXPECT_EQ(meta.ratio_metas[1].chunk_lod_host.size(), 144u);
+  for (size_t i = 0; i < capacities.size(); ++i) {
+    EXPECT_EQ(owner_.ratio_storage_[i].chunk_lod_tensor.shape[0], capacities[i]);
+  }
 }
 
 TEST_F(Dsv4IndexerMetaTest, PartitionMixedBatchMatchesStandardRoutingAndPreservesViews) {
@@ -292,17 +335,15 @@ TEST_F(Dsv4IndexerMetaTest, PartitionMixedBatchMatchesStandardRoutingAndPreserve
   std::vector<Dsv4IndexerBatchMeta> decode;
   owner_.Partition(requests, 0, prefill, decode);
   ExpectStandardRouting(requests, 0, prefill, decode);
-  ASSERT_EQ(decode.size(), 3u);
+  ASSERT_EQ(decode.size(), 1u);
   EXPECT_EQ(decode[0].extend_len, 4u);
-  EXPECT_EQ(decode[1].extend_len, 2u);
-  EXPECT_EQ(decode[2].extend_len, 1u);
   owner_.Prepare(prefill, context_->device->GetH2DStream());
   for (auto& meta : decode) owner_.Prepare(meta, context_->device->GetH2DStream());
   StreamSynchronize(context_->device->GetH2DStream());
   EXPECT_EQ(Read<int64_t>(prefill.positions_tensor), (std::vector<int64_t>{2, 3, 4, 0, 1}));
-  EXPECT_EQ(Read<int64_t>(decode[0].positions_tensor), (std::vector<int64_t>{5, 6, 7, 8, 2, 3, 4, 5}));
-  EXPECT_EQ(Read<int64_t>(decode[1].positions_tensor), (std::vector<int64_t>{7, 8}));
-  EXPECT_EQ(Read<int64_t>(decode[2].positions_tensor), (std::vector<int64_t>{3}));
+  EXPECT_EQ(Read<int64_t>(decode[0].positions_tensor), (std::vector<int64_t>{5, 6, 7, 8, 2, 3, 4, 5, 7, 8, 3}));
+  EXPECT_EQ(Read<int32_t>(decode[0].batch_indices_tensor), (std::vector<int32_t>{0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3}));
+  EXPECT_EQ(decode[0].query_lod_host, (std::vector<int32_t>{0, 4, 8, 10, 11}));
   for (const auto& meta : decode) {
     for (const auto& ratio : meta.ratio_metas) EXPECT_EQ(Read<int32_t>(ratio.seq_lens_tensor), ratio.seq_lens_host);
     EXPECT_EQ(meta.layer_kv_cache_ptr_tensor.GetPtr<void>(), prefill.layer_kv_cache_ptr_tensor.GetPtr<void>());
@@ -317,32 +358,91 @@ TEST_F(Dsv4IndexerMetaTest, PartitionMixedBatchMatchesStandardRoutingAndPreserve
   EXPECT_EQ(decode[0].positions_tensor.GetPtr<void>(), first_ptr);
 }
 
-TEST_F(Dsv4IndexerMetaTest, PartitionDcpMtpMatchesRequestMajorSingleTokenBuckets) {
+TEST_F(Dsv4IndexerMetaTest, PartitionDcpMtpRetainsFullRequestMajorQueriesInOneBucket) {
   runtime_.parallel_basic_config.dcp_size = 2;
   runtime_.max_batch_size = 3;
   owner_.Init(runtime_, model_, 2, 3);
+  owner_.layer_kv_cache_ptr_tensor_.GetPtr<int64_t>()[0] = 1024;
   std::vector<ForwardRequest> requests{Request(5, 3), Request(2, 2, {4}), Request(7, 1)};
   for (auto& request : requests) request.kv_from_remote = true;
   Dsv4IndexerBatchMeta prefill;
   std::vector<Dsv4IndexerBatchMeta> decode;
   owner_.Partition(requests, 0, prefill, decode);
   ExpectStandardRouting(requests, 0, prefill, decode);
-  ASSERT_EQ(decode.size(), 5u);
+  ASSERT_EQ(decode.size(), 1u);
   for (auto& meta : decode) owner_.Prepare(meta, context_->device->GetH2DStream());
   StreamSynchronize(context_->device->GetH2DStream());
-  const std::vector<std::vector<int64_t>> positions{{5}, {6}, {7}, {2}, {3, 7}};
-  for (size_t i = 0; i < decode.size(); ++i) {
-    EXPECT_EQ(Read<int64_t>(decode[i].positions_tensor), positions[i]);
-    EXPECT_EQ(decode[i].extend_len, 1u);
-    EXPECT_EQ(decode[i].expanded_block_table_tensor.GetElementNumber(), 0u);
-    EXPECT_EQ(decode[i].request_seq_lens_tensor.GetElementNumber(), 0u);
-    EXPECT_TRUE(decode[i].request_seq_lens_host.empty());
-    for (const auto& ratio : decode[i].ratio_metas) {
+  const std::vector<int64_t> positions{5, 6, 7, 2, 3, 7};
+  {
+    const auto& meta = decode.front();
+    EXPECT_EQ(Read<int64_t>(meta.positions_tensor), positions);
+    EXPECT_EQ(meta.extend_len, 3u);
+    EXPECT_EQ(meta.request_seq_lens_host, (std::vector<int32_t>{8, 4, 8}));
+    EXPECT_EQ(meta.query_lod_host, (std::vector<int32_t>{0, 3, 5, 6}));
+    EXPECT_EQ(Read<int32_t>(meta.batch_indices_tensor), (std::vector<int32_t>{0, 0, 0, 1, 1, 2}));
+    for (const auto& ratio : meta.ratio_metas) {
       std::vector<int32_t> lengths;
-      for (const auto pos : positions[i]) lengths.push_back((pos + 1) / ratio.compress_ratio);
+      for (const auto pos : positions) lengths.push_back((pos + 1) / ratio.compress_ratio);
       EXPECT_EQ(Read<int32_t>(ratio.seq_lens_tensor), lengths);
     }
   }
+}
+
+TEST_F(Dsv4IndexerMetaTest, ReplayTailDerivesPositionsAndChunkBoundsFromQueryLength) {
+  auto request = Request(5, 9);
+  Dsv4IndexerBatchMeta meta;
+  owner_.PartitionReplay({&request}, {10}, {4}, meta);
+  Prepare(meta);
+  EXPECT_EQ(meta.query_lens, (std::vector<int32_t>{4}));
+  EXPECT_EQ(Read<int64_t>(meta.positions_tensor), (std::vector<int64_t>{10, 11, 12, 13}));
+  EXPECT_EQ(meta.ratio_metas[0].seq_lens_host, (std::vector<int32_t>{11, 12, 13, 14}));
+  EXPECT_EQ(meta.ratio_metas[1].seq_lens_host, (std::vector<int32_t>{5, 6, 6, 7}));
+  EXPECT_EQ(meta.ratio_metas[0].chunk_lod_host, (std::vector<int32_t>{0, 4, 0, 14}));
+  EXPECT_EQ(meta.ratio_metas[1].chunk_lod_host, (std::vector<int32_t>{0, 4, 0, 7, 0, 14}));
+  EXPECT_THROW(owner_.PartitionReplay({&request}, {9}, {4}, meta), std::runtime_error);
+}
+
+TEST_F(Dsv4IndexerMetaTest, PartitionPrefillOnlyClearsDecodeBucket) {
+  std::vector<ForwardRequest> requests{Request(3, 1)};
+  requests[0].kv_from_remote = true;
+  Dsv4IndexerBatchMeta prefill;
+  std::vector<Dsv4IndexerBatchMeta> decode;
+  owner_.Partition(requests, 0, prefill, decode);
+  ASSERT_EQ(decode.size(), 1u);
+
+  owner_.ResetCursor();
+  requests = {Request(2, 3), Request(0, 2)};
+  owner_.Partition(requests, 0, prefill, decode);
+  ExpectStandardRouting(requests, 0, prefill, decode);
+  EXPECT_TRUE(decode.empty());
+  EXPECT_EQ(prefill.requests.size(), 2u);
+  EXPECT_EQ(prefill.token_num, 5u);
+  Prepare(prefill);
+  EXPECT_EQ(Read<int64_t>(prefill.positions_tensor), (std::vector<int64_t>{2, 3, 4, 0, 1}));
+}
+
+TEST_F(Dsv4IndexerMetaTest, PartitionOtherDpGroupDecodeDoesNotCreateLocalBucket) {
+  std::vector<ForwardRequest> requests{Request(2, 3), Request(3, 1)};
+  requests[1].kv_from_remote = true;
+  requests[1].attn_dp_group_id = 1;
+  Dsv4IndexerBatchMeta prefill;
+  std::vector<Dsv4IndexerBatchMeta> decode;
+  owner_.Partition(requests, 1, prefill, decode);
+  ASSERT_EQ(decode.size(), 1u);
+
+  owner_.ResetCursor();
+  owner_.Partition(requests, 0, prefill, decode);
+  ExpectStandardRouting(requests, 0, prefill, decode);
+  EXPECT_TRUE(decode.empty());
+  EXPECT_EQ(prefill.requests, (std::vector<ForwardRequest*>{&requests[0]}));
+  EXPECT_EQ(prefill.token_num, 3u);
+
+  owner_.ResetCursor();
+  owner_.Partition(requests, 2, prefill, decode);
+  ExpectStandardRouting(requests, 2, prefill, decode);
+  EXPECT_TRUE(decode.empty());
+  EXPECT_TRUE(prefill.requests.empty());
+  EXPECT_EQ(prefill.token_num, 0u);
 }
 
 TEST_F(Dsv4IndexerMetaTest, PartitionEmptyBatchClearsBucketsAndRetainsCacheView) {
@@ -360,6 +460,7 @@ TEST_F(Dsv4IndexerMetaTest, PartitionEmptyBatchClearsBucketsAndRetainsCacheView)
   owner_.Partition(std::vector<ForwardRequest>{}, 0, prefill, decode);
   ExpectStandardRouting({}, 0, prefill, decode);
   EXPECT_TRUE(decode.empty());
+  EXPECT_TRUE(prefill.requests.empty());
   EXPECT_EQ(prefill.token_num, 0u);
   EXPECT_EQ(prefill.layer_kv_cache_ptr_tensor.GetPtr<void>(), cache_ptr);
 }
@@ -374,7 +475,7 @@ TEST_F(Dsv4IndexerMetaTest, ZeroCompressedRequestRetainsQueryLod) {
   const auto& c2 = meta.ratio_metas[1];
   ASSERT_EQ(c2.chunks.size(), 1u);
   EXPECT_EQ(c1.seq_lens_host, (std::vector<int32_t>{1, 1, 2, 3}));
-  EXPECT_EQ(c2.chunk_lod_host, (std::vector<int32_t>{0, 1, 4, 0, 0, 1}));
+  EXPECT_EQ(c2.chunk_lod_host, (std::vector<int32_t>{0, 1, 4, 0, 0, 1, 0, 1, 4}));
   EXPECT_EQ(c2.seq_lens_host, (std::vector<int32_t>{0, 0, 1, 1}));
   EXPECT_EQ(Read<int32_t>(c1.seq_lens_tensor), c1.seq_lens_host);
   EXPECT_EQ(Read<int32_t>(c2.chunk_lod_tensor), c2.chunk_lod_host);
@@ -399,25 +500,23 @@ TEST_F(Dsv4IndexerMetaTest, QuerySplitRetainsFullPrefixAndClosesBeforeNextReques
   owner_.Partition(requests, 0, meta, paged);
   Prepare(meta);
   for (const auto& ratio_meta : meta.ratio_metas) {
-    const auto ratio = ratio_meta.compress_ratio;
     ASSERT_EQ(ratio_meta.chunks.size(), 2u);
-    EXPECT_EQ(ratio_meta.chunk_lod_host,
-              (std::vector<int32_t>{0, 12, 0, int32_t(12 / ratio), 0, 3, 0, int32_t(9 / ratio)}));
     EXPECT_EQ(ratio_meta.chunks[1].first_request, 1u);
     EXPECT_EQ(ratio_meta.chunks[1].token_offset, 12u);
   }
+  EXPECT_EQ(meta.ratio_metas[0].chunk_lod_host, (std::vector<int32_t>{0, 12, 0, 12, 0, 3, 0, 9}));
+  EXPECT_EQ(meta.ratio_metas[1].chunk_lod_host, (std::vector<int32_t>{0, 12, 0, 6, 0, 12, 0, 3, 0, 4, 0, 9}));
 
   owner_.ResetCursor();
   requests = {Request(4, 20)};
   owner_.Partition(requests, 0, meta, paged);
   Prepare(meta);
   for (const auto& ratio_meta : meta.ratio_metas) {
-    const auto ratio = ratio_meta.compress_ratio;
     ASSERT_EQ(ratio_meta.chunks.size(), 2u);
-    EXPECT_EQ(ratio_meta.chunk_lod_host,
-              (std::vector<int32_t>{0, 12, 0, int32_t(16 / ratio), 0, 8, 0, int32_t(24 / ratio)}));
     EXPECT_EQ(Read<int32_t>(ratio_meta.chunk_lod_tensor), ratio_meta.chunk_lod_host);
   }
+  EXPECT_EQ(meta.ratio_metas[0].chunk_lod_host, (std::vector<int32_t>{0, 12, 0, 16, 0, 8, 0, 24}));
+  EXPECT_EQ(meta.ratio_metas[1].chunk_lod_host, (std::vector<int32_t>{0, 12, 0, 8, 0, 16, 0, 8, 0, 12, 0, 24}));
 }
 
 TEST_F(Dsv4IndexerMetaTest, KvLimitSplitsAndPacksConsecutiveRequests) {
@@ -438,7 +537,7 @@ TEST_F(Dsv4IndexerMetaTest, KvLimitSplitsAndPacksConsecutiveRequests) {
   EXPECT_EQ(c1.chunks[1].max_seq_kv, 10);
   // C2 fits both requests in one chunk; its LOD must remain separate from C1.
   ASSERT_EQ(c2.chunks.size(), 1u);
-  EXPECT_EQ(c2.chunk_lod_host, (std::vector<int32_t>{0, 4, 14, 0, 3, 8}));
+  EXPECT_EQ(c2.chunk_lod_host, (std::vector<int32_t>{0, 4, 14, 0, 3, 8, 0, 6, 16}));
   EXPECT_EQ(Read<int32_t>(c1.chunk_lod_tensor), c1.chunk_lod_host);
   EXPECT_EQ(Read<int32_t>(c2.chunk_lod_tensor), c2.chunk_lod_host);
 }
@@ -458,11 +557,11 @@ TEST_F(Dsv4IndexerMetaTest, KvBoundaryKeepsPrefixWithItsQueries) {
   requests = {Request(4, 1)};
   owner_.Partition(requests, 0, meta, paged);
   Prepare(meta);
-  EXPECT_EQ(meta.ratio_metas[1].chunk_lod_host, (std::vector<int32_t>{0, 1, 0, 2}));
+  EXPECT_EQ(meta.ratio_metas[1].chunk_lod_host, (std::vector<int32_t>{0, 1, 0, 2, 0, 5}));
   EXPECT_EQ(meta.ratio_metas[1].seq_lens_host, (std::vector<int32_t>{2}));
 }
 
-TEST_F(Dsv4IndexerMetaTest, DecodeBucketsAndRatiosKeepIndependentViews) {
+TEST_F(Dsv4IndexerMetaTest, MixedDecodeWidthsAndRatiosShareOneBucketAndReuseViews) {
   Dsv4IndexerBatchMeta prefill;
   std::vector<Dsv4IndexerBatchMeta> metas;
   std::vector<ForwardRequest> requests;
@@ -473,31 +572,30 @@ TEST_F(Dsv4IndexerMetaTest, DecodeBucketsAndRatiosKeepIndependentViews) {
   }
   for (auto& request : requests) request.kv_from_remote = true;
   owner_.Partition(requests, 0, prefill, metas);
-  ASSERT_EQ(metas.size(), 3u);
+  ASSERT_EQ(metas.size(), 1u);
   for (auto& meta : metas) owner_.Prepare(meta, context_->device->GetH2DStream());
   StreamSynchronize(context_->device->GetH2DStream());
   for (const auto& meta : metas) {
     std::vector<int32_t> expected;
-    for (size_t q = 0; q < meta.extend_len; ++q) expected.insert(expected.end(), {7, 2, 11});
-    for (size_t q = 0; q < meta.extend_len; ++q) expected.insert(expected.end(), {4, -1, -1});
+    for (size_t extend : {4u, 3u, 2u}) {
+      for (size_t q = 0; q < extend; ++q) expected.insert(expected.end(), {7, 2, 11});
+      for (size_t q = 0; q < extend; ++q) expected.insert(expected.end(), {4, -1, -1});
+    }
     EXPECT_EQ(Read<int32_t>(meta.expanded_block_table_tensor), expected);
-    const std::vector<int32_t> request_lengths{static_cast<int32_t>(5 + meta.extend_len),
-                                               static_cast<int32_t>(2 + meta.extend_len)};
+    const std::vector<int32_t> request_lengths{9, 6, 8, 5, 7, 4};
     EXPECT_EQ(meta.request_seq_lens_host, request_lengths);
     EXPECT_EQ(Read<int32_t>(meta.request_seq_lens_tensor), request_lengths);
     EXPECT_NE(meta.request_seq_lens_tensor.GetPtr<void>(), meta.ratio_metas[0].seq_lens_tensor.GetPtr<void>());
     for (const auto& ratio_meta : meta.ratio_metas) {
       EXPECT_EQ(Read<int32_t>(ratio_meta.seq_lens_tensor), ratio_meta.seq_lens_host);
       EXPECT_EQ(ratio_meta.seq_lens_host.front(), 6 / ratio_meta.compress_ratio);
-      EXPECT_EQ(ratio_meta.seq_lens_host.back(), (2 + meta.extend_len) / ratio_meta.compress_ratio);
+      EXPECT_EQ(ratio_meta.seq_lens_host.back(), 4 / ratio_meta.compress_ratio);
     }
     EXPECT_NE(meta.ratio_metas[0].seq_lens_tensor.GetPtr<void>(), meta.ratio_metas[1].seq_lens_tensor.GetPtr<void>());
     EXPECT_EQ(meta.layer_kv_cache_ptr_tensor.GetPtr<void>(), metas.front().layer_kv_cache_ptr_tensor.GetPtr<void>());
   }
   const auto* first_ptr = metas.front().positions_tensor.GetPtr<void>();
   const auto* first_request_lengths = metas.front().request_seq_lens_tensor.GetPtr<void>();
-  EXPECT_NE(first_request_lengths, metas[1].request_seq_lens_tensor.GetPtr<void>());
-  EXPECT_NE(metas[1].request_seq_lens_tensor.GetPtr<void>(), metas[2].request_seq_lens_tensor.GetPtr<void>());
   owner_.ResetCursor();
   requests = {Request(7, 1)};
   requests[0].kv_from_remote = true;
@@ -506,9 +604,9 @@ TEST_F(Dsv4IndexerMetaTest, DecodeBucketsAndRatiosKeepIndependentViews) {
   auto& meta = metas.front();
   Prepare(meta);
   EXPECT_EQ(meta.positions_tensor.GetPtr<void>(), first_ptr);
-  EXPECT_EQ(meta.expanded_block_table_tensor.GetElementNumber(), 0u);
-  EXPECT_EQ(meta.request_seq_lens_tensor.GetElementNumber(), 0u);
-  EXPECT_TRUE(meta.request_seq_lens_host.empty());
+  EXPECT_EQ(meta.expanded_block_table_tensor.GetPtr<void>(), meta.block_table_tensor.GetPtr<void>());
+  EXPECT_EQ(meta.request_seq_lens_tensor.GetPtr<void>(), first_request_lengths);
+  EXPECT_EQ(meta.request_seq_lens_host, (std::vector<int32_t>{8}));
   EXPECT_EQ(Read<int32_t>(meta.ratio_metas[0].seq_lens_tensor), (std::vector<int32_t>{8}));
   EXPECT_EQ(Read<int32_t>(meta.ratio_metas[1].seq_lens_tensor), (std::vector<int32_t>{4}));
   owner_.ResetCursor();
@@ -520,6 +618,38 @@ TEST_F(Dsv4IndexerMetaTest, DecodeBucketsAndRatiosKeepIndependentViews) {
   EXPECT_EQ(metas.front().request_seq_lens_tensor.GetPtr<void>(), first_request_lengths);
   EXPECT_EQ(metas.front().request_seq_lens_host, (std::vector<int32_t>{9, 7}));
   EXPECT_EQ(Read<int32_t>(metas.front().request_seq_lens_tensor), (std::vector<int32_t>{9, 7}));
+}
+
+TEST_F(Dsv4IndexerMetaTest, MixedDecodeQueryLodDoesNotDependOnCacheSpan) {
+  std::vector<ForwardRequest> requests{Request(5, 1), Request(7, 3), Request(9, 6)};
+  for (auto& request : requests) request.kv_from_remote = true;
+  Dsv4IndexerBatchMeta prefill;
+  std::vector<Dsv4IndexerBatchMeta> decode;
+  owner_.layer_kv_cache_ptr_tensor_.GetPtr<int64_t>()[0] = 6;
+  owner_.Partition(requests, 0, prefill, decode);
+  ASSERT_EQ(decode.size(), 1u);
+  Prepare(decode.front());
+  const auto& meta = decode.front();
+  EXPECT_EQ(meta.query_lod_host, (std::vector<int32_t>{0, 1, 4, 10}));
+  const auto& c1 = meta.ratio_metas[0];
+  EXPECT_TRUE(c1.chunks.empty());
+  EXPECT_EQ(Read<int32_t>(meta.query_lod_tensor), meta.query_lod_host);
+  EXPECT_EQ(meta.extend_len, 6u);
+  EXPECT_EQ(meta.ratio_metas[1].seq_lens_host, (std::vector<int32_t>{3, 4, 4, 5, 5, 5, 6, 6, 7, 7}));
+}
+
+TEST_F(Dsv4IndexerMetaTest, StandardCreatorKeepsUniformDecodeBuckets) {
+  std::vector<ForwardRequest> requests{Request(5, 6), Request(7, 3), Request(9, 1)};
+  for (auto& request : requests) request.kv_from_remote = true;
+  AttentionMetaCreator::Config config{model_, runtime_, 2, 3, runtime_.max_step_token_num, GetDecodeTokenNumThreshold(),
+                                      false,  0};
+  AttentionMetaCreator creator(config);
+  StandardSharedAttentionMeta shared;
+  const auto result = creator.BuildAttentionMetas(requests, 0, shared);
+  ASSERT_EQ(result.page_metas.size(), 3u);
+  EXPECT_EQ(result.page_metas[0]->q_seq_len, 6u);
+  EXPECT_EQ(result.page_metas[1]->q_seq_len, 3u);
+  EXPECT_EQ(result.page_metas[2]->q_seq_len, 1u);
 }
 
 TEST_F(Dsv4IndexerMetaTest, EmptyPrefillExposesCacheViewForDecodeOnlyBatch) {
@@ -577,6 +707,7 @@ TEST_F(Dsv4IndexerMetaTest, LongContextFullBatchStaysWithinMetadataMemoryBudget)
   ASSERT_EQ(xpumlDeviceGetMemoryInfo(device, &before), XPUML_SUCCESS);
   Dsv4IndexerMeta owner;
   owner.Init(runtime, model_, 2, 65536);
+  owner.layer_kv_cache_ptr_tensor_.GetPtr<int64_t>()[0] = 65536;
   ASSERT_EQ(xpumlDeviceGetMemoryInfo(device, &after), XPUML_SUCCESS);
   // One shared expansion table needs 24 MiB, not one allocation per ratio.
   ASSERT_GE(after.usedGlobalMemory, before.usedGlobalMemory);
@@ -600,6 +731,14 @@ TEST_F(Dsv4IndexerMetaTest, LongContextFullBatchStaysWithinMetadataMemoryBudget)
   for (const auto& ratio_meta : meta.ratio_metas) {
     EXPECT_EQ(Read<int32_t>(ratio_meta.seq_lens_tensor).back(), 131072 / ratio_meta.compress_ratio);
   }
+  // Changing the physical pool size must not split or rebase the query LOD.
+  owner.layer_kv_cache_ptr_tensor_.GetPtr<int64_t>()[0] = 512;
+  owner.Prepare(meta, context_->device->GetH2DStream());
+  StreamSynchronize(context_->device->GetH2DStream());
+  EXPECT_TRUE(meta.ratio_metas[0].chunks.empty());
+  EXPECT_EQ(meta.query_lod_host.size(), 129u);
+  EXPECT_EQ(Read<int32_t>(meta.query_lod_tensor), meta.query_lod_host);
+  EXPECT_EQ(meta.query_lod_host.back(), 512);
 }
 
 }  // namespace

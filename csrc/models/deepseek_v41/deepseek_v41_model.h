@@ -15,14 +15,14 @@
 #endif
 #include "models/base/attention_meta/attention_meta_creator.h"
 #include "models/common/common_model.h"
+#include "models/communicator/cp_communicator.h"
+#include "models/communicator/dcp_communicator.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_creator.h"
 #include "models/deepseek_v41/deepseek_v41_config.h"
 #include "modules/attention/dsv41_mqa.h"
 #include "modules/basic/add.h"
 #include "modules/basic/dspark_markov_head.h"
 #include "modules/basic/layernorm.h"
-#include "models/communicator/cp_communicator.h"
-#include "models/communicator/dcp_communicator.h"
 #include "modules/basic/linear.h"
 #include "modules/basic/mhc.h"
 #include "modules/basic/moe.h"
@@ -143,6 +143,10 @@ class DeepSeekV41Model : public CommonModel {
   Status ForwardHead(std::vector<ForwardRequest>& forward_reqs, size_t step_index,
                      const uint32_t* prev_step_tokens_dev = nullptr) override;
 
+  const Tensor* GetDraftScore() const override {
+    return runtime_config_.enable_adaptive_mtp ? &dspark_confidence_host_ : nullptr;
+  }
+
   // DSpark step: return current step's [B, V] row base when set by ForwardHead;
   // otherwise fall back to the model's whole logits base.
   float* GetLogitsPtr() override {
@@ -155,6 +159,13 @@ class DeepSeekV41Model : public CommonModel {
  protected:
   using CommonModel::GetHiddenUnitBufferTensors;
   using CommonModel::mhc_buffers_;
+
+  HiddenStateSaveConfig GetHiddenStateSaveConfig(ForwardingContext& forwarding_context, RunMode run_mode) override {
+    if (run_mode == RunMode::kDSpark && runtime_config_.enable_adaptive_mtp) {
+      return {&next_step_hidden_tensors_[0], HiddenStateSaveStage::kBeforeHeadNorm, true};
+    }
+    return CommonModel::GetHiddenStateSaveConfig(forwarding_context, run_mode);
+  }
 
   std::unique_ptr<AttentionMetaCreator> CreateCustomAttentionMetaCreator(
       const AttentionMetaCreator::Config& config) override {
@@ -191,6 +202,11 @@ class DeepSeekV41Model : public CommonModel {
   std::vector<uint32_t> dspark_step_token_ids_host_;
   // DSpark cross-layer hidden state capture buffer.
   Tensor dspark_hidden_tensor_;
+  // Confidence scores in [request, step] order.
+  Tensor dspark_confidence_tensor_;
+  Tensor dspark_confidence_host_;
+  // Hidden saved for DSpark confidence.
+  std::vector<Tensor> next_step_hidden_tensors_;
   size_t dspark_block_size_ = 0;
 
   // Base address of the current step's [batch_size, V] logits row within logits_tensor.

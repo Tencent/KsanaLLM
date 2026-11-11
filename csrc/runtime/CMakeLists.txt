@@ -28,6 +28,8 @@ file(GLOB_RECURSE draft_generator_test_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/runtime/speculative/asr/*_test.cpp
   ${PROJECT_SOURCE_DIR}/csrc/runtime/speculative/dspark/dspark_decoder_test.cpp)
 cpp_test(draft_generator_test SRCS ${draft_generator_test_SRCS})
+cpp_test(draft_pruner_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/speculative/draft_pruner_test.cpp)
+cpp_test(cost_table_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/cost_table_test.cpp)
 
 if (WITH_CUDA OR WITH_KUNLUN)
   cpp_test(xgrammar_generator_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/structured_generation/xgrammar/xgrammar_structured_generator_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

@@ -836,13 +836,22 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
       if (enable_dspark) {
         dspark_markov_head_ = std::make_unique<DSparkMarkovHead>(
             layer_prefix + ".markov_head.markov_w1.weight", layer_prefix + ".markov_head.markov_w2.weight",
-            creation_context, model_creation_config.attn_config.layer_info.quant_backend);
+            layer_prefix + ".confidence_head.proj.weight", creation_context,
+            model_creation_config.attn_config.layer_info.quant_backend);
 
         // Single-step markov input.
         dspark_step_token_ids_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT32,
                                         {static_cast<size_t>(creation_context.runtime_config.max_batch_size)});
         dspark_step_token_ids_host_.resize(creation_context.runtime_config.max_batch_size);
         dspark_block_size_ = base_model_config_->dspark->dspark_block_size;
+
+        if (creation_context.runtime_config.enable_adaptive_mtp) {
+          const size_t max_batch_size = static_cast<size_t>(creation_context.runtime_config.max_batch_size);
+          next_step_hidden_tensors_ = {Tensor(LOCATION_DEVICE, TYPE_BF16,
+                                              {max_batch_size * dspark_block_size_, base_model_config_->hidden_units})};
+          dspark_confidence_tensor_ = Tensor(LOCATION_DEVICE, TYPE_FP32, {max_batch_size, dspark_block_size_});
+          dspark_confidence_host_ = Tensor(LOCATION_HOST, TYPE_FP32, dspark_confidence_tensor_.shape);
+        }
 
         dspark_layer_ = std::make_unique<DSparkLayer>();
         dspark_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
@@ -959,8 +968,21 @@ Status DeepSeekV4Model::ForwardHead(std::vector<ForwardRequest>& forward_reqs, s
   const size_t offset = step_index * batch_size * vocab_size;
   Tensor logits_row = hidden_buffer_tensors_0[0].GetView({batch_size, vocab_size}, offset);
   Tensor corrected_row = logits_tensor.GetView({batch_size, vocab_size}, offset);
-  STATUS_CHECK_RETURN(dspark_markov_head_->Forward(token_ids_dev, batch_size, logits_row, corrected_row,
-                                                   /*scratch=*/hidden_buffer_tensors_1[0]));
+  const bool adaptive = runtime_config_.enable_adaptive_mtp;
+  const size_t hidden_dim = base_model_config_->hidden_units;
+  // One step writes a column of the [request, step] confidence matrix.
+  STATUS_CHECK_RETURN(dspark_markov_head_->Forward(
+      token_ids_dev, batch_size, logits_row, corrected_row, hidden_buffer_tensors_1[0],
+      adaptive ? next_step_hidden_tensors_[0].GetView({batch_size, hidden_dim}, step_index * batch_size * hidden_dim)
+               : Tensor(),
+      adaptive ? dspark_confidence_tensor_.GetView({batch_size}, step_index) : Tensor(), dspark_block_size_));
+  if (adaptive && step_index + 1 == dspark_block_size_) {
+    dspark_confidence_host_.shape = {batch_size, dspark_block_size_};
+    MemcpyAsync(dspark_confidence_host_.GetPtr<void>(), dspark_confidence_tensor_.GetPtr<void>(),
+                dspark_confidence_host_.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+                context_->device->GetPrimaryComputeStream());
+    // The final head-only sampling synchronizes this stream before scores are consumed.
+  }
 
   // Publish this step's [B, V] row base.
   dspark_step_logits_ptr_ = corrected_row.GetPtr<float>();

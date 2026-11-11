@@ -13,6 +13,18 @@
 
 namespace ksana_llm {
 
+class ConfidenceTrackingWeight : public FakeWeight {
+ public:
+  using FakeWeight::FakeWeight;
+
+  Tensor GetModelWeights(const std::string& weight_name) override {
+    if (weight_name == "confidence_head.proj.weight") ++confidence_lookups;
+    return FakeWeight::GetModelWeights(weight_name);
+  }
+
+  size_t confidence_lookups = 0;
+};
+
 #ifdef ENABLE_KUNLUN
 static bfloat16 MarkovTestBf16(float value) {
   uint32_t bits;
@@ -57,6 +69,8 @@ class DSparkMarkovHeadTest : public testing::TestWithParam<bool> {
   BufferManager buffer_mgr;
   std::shared_ptr<Context> context;
 
+  void CheckMarkovForward(DataType confidence_dtype, bool enable_adaptive_mtp);
+
   // Fill a device tensor with values from a host vector<float> using dtype conversion.
   template <typename T>
   void FillDevice(Tensor& tensor, const std::vector<float>& src) {
@@ -73,22 +87,29 @@ class DSparkMarkovHeadTest : public testing::TestWithParam<bool> {
 
 // Full-path Forward with tp=1 (model_comm_ is null so AllGathers are skipped).
 // Verifies embed lookup + w2 matmul + out = cast<float>(bf16 logits) + bias against a CPU reference.
-TEST_P(DSparkMarkovHeadTest, ForwardBf16Tp1) {
+void DSparkMarkovHeadTest::CheckMarkovForward(DataType confidence_dtype, bool enable_adaptive_mtp) {
 #ifdef ENABLE_DCU
   GTEST_SKIP() << "DSpark Markov embedding lookup is not implemented on DCU.";
 #endif
   SetDevice(0);
   buffer_mgr.SetRank(0);
+  runtime_config.enable_adaptive_mtp = enable_adaptive_mtp;
+  Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_ = runtime_config;
 
   const size_t V = model_config->vocab_size;
   const size_t R = 16;
   const size_t B = 4;
   const std::string w1_name = "markov_head.markov_w1.weight";
   const std::string w2_name = "markov_head.markov_w2.weight";
+  const std::string confidence_name = "confidence_head.proj.weight";
 
   // markov_w1 is [V, R]; markov_w2 keeps [V, R] on Kunlun and is transposed to [R, V] on CUDA.
-  auto fake_weight = std::make_shared<FakeWeight>(0);
+  auto fake_weight = std::make_shared<ConfidenceTrackingWeight>(0);
   fake_weight->CreateWeight(w1_name, {V, R}, TYPE_BF16, MemoryLocation::LOCATION_DEVICE);
+  if (confidence_dtype != TYPE_INVALID) {
+    fake_weight->CreateWeight(confidence_name, {model_config->hidden_units + R, 1}, confidence_dtype,
+                              MemoryLocation::LOCATION_DEVICE);
+  }
 #ifdef ENABLE_KUNLUN
   fake_weight->CreateWeight(w2_name, {V, R}, TYPE_BF16, MemoryLocation::LOCATION_DEVICE);
 #else
@@ -120,7 +141,16 @@ TEST_P(DSparkMarkovHeadTest, ForwardBf16Tp1) {
   LayerCreationContext creation_ctx;
   creation_ctx.Init(fake_weight, context, 0, pipeline_config, runtime_config, &buffer_mgr);
 
-  DSparkMarkovHead head(w1_name, w2_name, creation_ctx, DEFAULT_LINEAR_BACKEND);
+  if (enable_adaptive_mtp && confidence_dtype != TYPE_BF16) {
+    EXPECT_THROW(DSparkMarkovHead(w1_name, w2_name, confidence_name, creation_ctx, DEFAULT_LINEAR_BACKEND),
+                 std::runtime_error);
+    EXPECT_EQ(fake_weight->confidence_lookups, 1u);
+    EXPECT_TRUE(creation_ctx.runtime_config.enable_adaptive_mtp);
+    return;
+  }
+  DSparkMarkovHead head(w1_name, w2_name, confidence_name, creation_ctx, DEFAULT_LINEAR_BACKEND);
+  EXPECT_EQ(fake_weight->confidence_lookups, enable_adaptive_mtp ? 1u : 0u);
+  EXPECT_EQ(creation_ctx.runtime_config.enable_adaptive_mtp, enable_adaptive_mtp);
 
   // Inputs.
   Tensor token_ids(MemoryLocation::LOCATION_DEVICE, TYPE_UINT32, {B});
@@ -172,10 +202,21 @@ TEST_P(DSparkMarkovHeadTest, ForwardBf16Tp1) {
   }
 }
 
+TEST_P(DSparkMarkovHeadTest, ForwardBf16Tp1) { CheckMarkovForward(TYPE_INVALID, false); }
+
+TEST_P(DSparkMarkovHeadTest, FixedWidthDoesNotLoadConfidenceWeight) { CheckMarkovForward(TYPE_FP16, false); }
+
+TEST_P(DSparkMarkovHeadTest, RejectsMissingConfidenceWhenAdaptiveEnabled) { CheckMarkovForward(TYPE_INVALID, true); }
+
+TEST_P(DSparkMarkovHeadTest, RejectsNonBf16ConfidenceWhenAdaptiveEnabled) { CheckMarkovForward(TYPE_FP16, true); }
+
+TEST_P(DSparkMarkovHeadTest, AdaptiveBf16ConfidenceStaysEnabled) { CheckMarkovForward(TYPE_BF16, true); }
+
 TEST_P(DSparkMarkovHeadTest, RejectsMismatchedVocabBeforeDeviceAccess) {
   const size_t V = model_config->vocab_size, R = 16;
   auto weights = std::make_shared<FakeWeight>(0);
   weights->CreateWeight("w1", {V, R}, TYPE_BF16, MemoryLocation::LOCATION_DEVICE);
+  weights->CreateWeight("confidence", {model_config->hidden_units + R, 1}, TYPE_BF16, MemoryLocation::LOCATION_DEVICE);
 #ifdef ENABLE_KUNLUN
   weights->CreateWeight("w2", {V - 1, R}, TYPE_BF16, MemoryLocation::LOCATION_DEVICE);
 #else
@@ -183,20 +224,60 @@ TEST_P(DSparkMarkovHeadTest, RejectsMismatchedVocabBeforeDeviceAccess) {
 #endif
   LayerCreationContext creation_ctx;
   creation_ctx.Init(weights, context, 0, pipeline_config, runtime_config, &buffer_mgr);
-  DSparkMarkovHead head("w1", "w2", creation_ctx, DEFAULT_LINEAR_BACKEND);
+  DSparkMarkovHead head("w1", "w2", "confidence", creation_ctx, DEFAULT_LINEAR_BACKEND);
   Tensor logits, output, scratch;
   logits.shape = {1, V};
   EXPECT_THROW(head.Forward(nullptr, 1, logits, output, scratch), std::runtime_error);
 }
 
 #ifdef ENABLE_KUNLUN
+TEST_P(DSparkMarkovHeadTest, ConfidenceUsesPreviousTokenEmbedding) {
+  runtime_config.enable_adaptive_mtp = true;
+  Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_ = runtime_config;
+  const size_t V = model_config->vocab_size, H = model_config->hidden_units, R = 16, B = 3, K = 5;
+  auto weights = std::make_shared<FakeWeight>(0);
+  weights->CreateWeight("w1", {V, R}, TYPE_BF16, LOCATION_DEVICE);
+  weights->CreateWeight("w2", {V, R}, TYPE_BF16, LOCATION_DEVICE);
+  weights->CreateWeight("confidence", {H + R, 1}, TYPE_BF16, LOCATION_DEVICE);
+  std::vector<float> w1(V * R), proj(H + R, 0.0625f), hidden(B * H, 0.125f);
+  for (size_t i = 0; i < w1.size(); ++i) w1[i] = (static_cast<int>(i / R) - 8) * 0.03125f;
+  Tensor w1_tensor = weights->GetModelWeights("w1"), w2_tensor = weights->GetModelWeights("w2");
+  Tensor confidence_weight = weights->GetModelWeights("confidence");
+  FillDevice<bfloat16>(w1_tensor, w1);
+  FillDevice<bfloat16>(w2_tensor, std::vector<float>(V * R, 0.0f));
+  FillDevice<bfloat16>(confidence_weight, proj);
+  LayerCreationContext creation;
+  creation.Init(weights, context, 0, pipeline_config, runtime_config, &buffer_mgr);
+  DSparkMarkovHead head("w1", "w2", "confidence", creation, DEFAULT_LINEAR_BACKEND);
+  const std::vector<uint32_t> ids = {2, 8, 20};
+  Tensor tokens(LOCATION_DEVICE, TYPE_UINT32, {B});
+  Memcpy(tokens.GetPtr<void>(), ids.data(), tokens.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+  Tensor h(LOCATION_DEVICE, TYPE_BF16, {B, H}), logits(LOCATION_DEVICE, TYPE_BF16, {B, V});
+  FillDevice<bfloat16>(h, hidden);
+  FillDevice<bfloat16>(logits, std::vector<float>(B * V, 0.0f));
+  Tensor out(LOCATION_DEVICE, TYPE_FP32, {B, V}), scratch(LOCATION_DEVICE, TYPE_BF16, {B, V + R});
+  Tensor confidence(LOCATION_DEVICE, TYPE_FP32, {B, K});
+  auto column = confidence.GetView({B}, 2);
+  ASSERT_TRUE(head.Forward(tokens.GetPtr<uint32_t>(), B, logits, out, scratch, h, column, K).OK());
+  StreamSynchronize(context->device->GetPrimaryComputeStream());
+  std::vector<float> result(B * K);
+  Memcpy(result.data(), confidence.GetPtr<void>(), confidence.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  for (size_t r = 0; r < B; ++r) {
+    const double dot = H * 0.125 * 0.0625 + static_cast<double>(R) * (static_cast<int>(ids[r]) - 8) * 0.03125 * 0.0625;
+    EXPECT_NEAR(result[r * K + 2], 1.0 / (1.0 + std::exp(-dot)), 2e-5);
+  }
+}
+#endif
+
+#ifdef ENABLE_KUNLUN
 TEST_P(DSparkMarkovHeadTest, RejectsNonBf16EmbeddingWeights) {
   auto weights = std::make_shared<FakeWeight>(0);
   weights->CreateWeight("w1", {32, 16}, TYPE_FP16, MemoryLocation::LOCATION_DEVICE);
   weights->CreateWeight("w2", {32, 16}, TYPE_BF16, MemoryLocation::LOCATION_DEVICE);
+  weights->CreateWeight("confidence", {model_config->hidden_units + 16, 1}, TYPE_BF16, MemoryLocation::LOCATION_DEVICE);
   LayerCreationContext creation_ctx;
   creation_ctx.Init(weights, context, 0, pipeline_config, runtime_config, &buffer_mgr);
-  EXPECT_THROW(DSparkMarkovHead("w1", "w2", creation_ctx, DEFAULT_LINEAR_BACKEND), std::runtime_error);
+  EXPECT_THROW(DSparkMarkovHead("w1", "w2", "confidence", creation_ctx, DEFAULT_LINEAR_BACKEND), std::runtime_error);
 }
 
 TEST_P(DSparkMarkovHeadTest, EmptyLookupDoesNotDereferencePointers) {

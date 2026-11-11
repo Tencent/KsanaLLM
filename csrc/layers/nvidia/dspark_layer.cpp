@@ -69,4 +69,12 @@ Status DSparkLayer::ForwardLogitsAdd(const void* logits, const void* bias, float
   return Status();
 }
 
+Status DSparkLayer::ForwardConfidence(float* out, const void* hidden, const void* markov_embed, const void* weight,
+                                      int batch_size, int hidden_dim, int markov_rank, int out_stride) {
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeDSparkConfidence(out, hidden, markov_embed, weight, batch_size,
+                                                                    hidden_dim, markov_rank, 1, out_stride,
+                                                                    context_->device->GetPrimaryComputeStream().Get()));
+  return Status();
+}
+
 }  // namespace ksana_llm

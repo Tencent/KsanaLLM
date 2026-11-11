@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "models/base/utils.h"
+#include "models/quant/kunlun_int8_weight_quant.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/string_utils.h"
@@ -188,6 +189,32 @@ Status DeepSeekV41WeightLoader::ProcessModelWeights(const std::unordered_map<std
   STATUS_CHECK_RETURN(
       DeepSeekV4WeightLoader::ProcessModelWeights(v4_weights, dev_rank, device_model_weights, left_host_weights));
   return ProcessV41OwnedWeights(v41_weights, dev_rank, device_model_weights);
+}
+
+Status DeepSeekV41WeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
+                                                        int dev_rank) {
+  STATUS_CHECK_RETURN(DeepSeekV4WeightLoader::PostProcessModelWeights(dev_weights_map, dev_rank));
+
+#ifdef ENABLE_KUNLUN
+  if (runtime_config_.enable_lm_head_int8) {
+    // ProcessLmHeadWeight already keeps the TP row slice in [V/tp, hidden] layout on Kunlun.
+    // Quantize only after the shared post-processing has finished, before Linear copies the weight
+    // and its scale holder. Main and MTP/DSpark forwards then share this same W8A8 head.
+    const std::string key = "lm_head.weight";
+    auto it = dev_weights_map.find(key);
+    if (it == dev_weights_map.end()) {
+      KLLM_LOG_WARNING << "DeepSeek V4.1 enable_lm_head_int8: lm_head.weight is absent on this rank; skipping.";
+    } else if (it->second.dtype != TYPE_BF16 && it->second.dtype != TYPE_FP16) {
+      KLLM_LOG_WARNING << fmt::format("DeepSeek V4.1 enable_lm_head_int8: skipping {} with dtype {}", key,
+                                      static_cast<int>(it->second.dtype));
+    } else {
+      STATUS_CHECK_RETURN(QuantizeWeightToInt8(context_, dev_weights_map, key));
+      KLLM_LOG_INFO << fmt::format("DeepSeek V4.1 LM head INT8 quantization complete on rank {}: [{}]", dev_rank,
+                                   Vector2Str(std::vector<size_t>(dev_weights_map.at(key).shape)));
+    }
+  }
+#endif
+  return Status();
 }
 
 }  // namespace ksana_llm

@@ -169,6 +169,9 @@ struct BatchSchedulerConfig {
   // DSpark block size, 0 when DSpark is NOT active.
   size_t dspark_block_size = 0;
 
+  // Confidence-based pruning of the next target verification batch.
+  bool enable_adaptive_mtp = false;
+
   size_t eagle3_step_num = 0;
 
   // The token length for Parallel Token Prediction
@@ -556,6 +559,7 @@ bool ResolveUseHpcAttention(AttnBackendConfig::FlashAttnImplChoice choice, const
 // Config info used during runtime
 // Some configs are determined by BaseModelConfig and BatchSchedulerConfig
 struct RuntimeConfig {
+  bool enable_adaptive_mtp = false;
   // Group 1: parallelism config
   ParallelismBasicConfig parallel_basic_config;
 
