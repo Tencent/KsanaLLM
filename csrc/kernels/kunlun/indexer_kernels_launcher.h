@@ -15,3 +15,16 @@ extern "C" int launch_transform_indexer_indices_kernel(const int32_t* indices, i
                                                        int64_t request_count, int64_t rows, int64_t extend_len,
                                                        int64_t topk, int64_t pages, int64_t block_token_num,
                                                        int32_t block_shift, int64_t rows_per_block, void* stream);
+
+// SWA write-slot flattening on device: slot_mapping[t] = (raw_out_loc[t] / block_token_num) *
+// rows_per_block + (raw_out_loc[t] % block_token_num) (Dsv4SwaPoolFlatRow). raw_out_loc: [rows]
+// int32 device; slot_mapping: [rows] int64 device. No-op (returns 0) when rows <= 0.
+extern "C" int launch_build_flat_slot_mapping_kernel(const int32_t* raw_out_loc, int64_t* slot_mapping,
+                                                     int64_t rows, int64_t block_token_num, int64_t rows_per_block,
+                                                     void* stream);
+
+// Pitched row copy over 2-byte elements: dst[t * dst_pitch + i] = src[t * src_pitch + i] for
+// i < row_elems. No-op (returns 0) when rows <= 0 or row_elems <= 0.
+extern "C" int launch_copy_pitched_rows_u16_kernel(const uint16_t* src, uint16_t* dst, int64_t rows,
+                                                   int64_t src_pitch, int64_t dst_pitch, int64_t row_elems,
+                                                   void* stream);

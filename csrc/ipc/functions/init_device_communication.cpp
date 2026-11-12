@@ -21,6 +21,8 @@ Status InitDeviceCommunicationRequest::Serialize(void* ptr, size_t* bytes) const
   SerializeArray<char>(nccl_uid.internal, NCCL_UNIQUE_ID_BYTES, ptr, *bytes);
 #elif defined(ENABLE_KUNLUN)
   SerializeArray<char>(bkcl_uid.id, 128, ptr, *bytes);
+  SerializeVector<BKCLUniqueId>(cp_uids, ptr, *bytes);
+  SerializeVector<BKCLUniqueId>(attn_tp_uids, ptr, *bytes);
 #endif
 
   return Status();
@@ -32,6 +34,8 @@ Status InitDeviceCommunicationRequest::Deserialize(const void* ptr) {
   DeserializeArray<char>(nccl_uid.internal, ptr, offset);
 #elif defined(ENABLE_KUNLUN)
   DeserializeArray<char>(bkcl_uid.id, ptr, offset);
+  DeserializeVector<BKCLUniqueId>(cp_uids, ptr, offset);
+  DeserializeVector<BKCLUniqueId>(attn_tp_uids, ptr, offset);
 #endif
 
   return Status();
@@ -64,10 +68,12 @@ Status InitDeviceCommunicationCallable::Call(const IpcRequest* request, IpcRespo
         static_cast<int>(context_->global->GetContextParallelSize()));
 #elif defined(ENABLE_KUNLUN)
     const InitDeviceCommunicationRequest* real_req = static_cast<const InitDeviceCommunicationRequest*>(request);
-    context_->device->ext->SetBKCLUniqueId(real_req->bkcl_uid);
-    int tp_size = context_->global->GetTensorParallelSize();
-    int device_id = context_->device->GetDeviceId();
-    context_->device->ext->InitBkcl(device_id, tp_size);
+    // attn_tp_size/cp_size are read locally from this executor's own (already-replicated)
+    // config, same as the CUDA branch above -- only the per-color uid LISTS need to travel over IPC,
+    // since BKCL (unlike NCCL) can't derive them from the node communicator by itself.
+    context_->device->ext->InitBkclParam(real_req->bkcl_uid, real_req->cp_uids, real_req->attn_tp_uids,
+                                         static_cast<int>(context_->global->GetAttentionTensorParallelSizeForCp()),
+                                         static_cast<int>(context_->global->GetContextParallelSize()));
 #endif
   } catch (const std::exception& error) {
     real_rsp->result_status = Status(RET_RUNTIME_FAILED, error.what());

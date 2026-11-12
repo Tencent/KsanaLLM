@@ -7,7 +7,7 @@
 #include <csignal>
 
 #include "3rdparty/LLM_kernels/csrc/utils/nvidia/cuda_utils.h"
-#include "device/nvidia/cp_comm_group.h"
+#include "device/cp_comm_group.h"
 #include "device/nvidia/deepseek_deepgemm_bridge.h"
 
 namespace ksana_llm {

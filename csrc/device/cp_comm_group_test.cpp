@@ -1,7 +1,7 @@
 /* Copyright 2025 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include "device/nvidia/cp_comm_group.h"
+#include "device/cp_comm_group.h"
 
 #include <gtest/gtest.h>
 

@@ -6,6 +6,7 @@
 #include <memory>
 #include <vector>
 
+#include "layers/copy_layer.h"
 #include "layers/flash_dsv4_attention_layer.h"
 #include "layers/paged_dsv4_attention_layer.h"
 #include "models/base/buffer_manager.h"
@@ -85,7 +86,15 @@ class Dsv41Mqa {
                           Tensor* layer_kv_cache_ptr = nullptr,
                           Tensor* layer_swa_kv_cache_ptr_tensor = nullptr);
 
-#ifndef ENABLE_KUNLUN
+#ifdef ENABLE_KUNLUN
+  // Kunlun PCP two-phase (kunlun-cp's RunDsv4AttentionCP on Dsv41MqaBatchMeta): write over the CP group's full gathered
+  // new-token set, ScatterToLocal this rank's zigzag rows, attend with the host geometry the mqa meta carries.
+  Status RunDsv4AttentionCPKunlun(std::shared_ptr<CpCommunicator> cp_communicator, FlashAttentionMeta& flash_meta,
+                                  Dsv41MqaBatchMeta& mqa_meta, Tensor& full_q, Tensor& full_kv,
+                                  Tensor& full_topk_indices, Tensor& attn_output,
+                                  ForwardingContext& forwarding_context, size_t full_token_count,
+                                  size_t local_token_count, size_t decode_token_count);
+#else
   // PCP two-phase (mirrors Dsv4Mqa::RunDsv4AttentionCP): write over the CP group's full gathered
   // new-token set, ScatterToLocal this rank's zigzag rows, attend. Kunlun PCP is not wired up
   // after the master SWA refactor (see rebase notes); re-landing it needs a host-geometry design
@@ -108,9 +117,7 @@ class Dsv41Mqa {
 
   // ── Attention ────────────────────────────────────────────────────────────────
   // Flash DSV4 attention (prefill/context phase)
-#ifndef ENABLE_KUNLUN
   std::unique_ptr<FlashDsv4AttentionLayer> flash_dsv4_attention_layer_;
-#endif
   // Paged DSV4 attention (decode phase)
   std::unique_ptr<PagedDsv4AttentionLayer> paged_dsv4_attention_layer_;
   // Attention sink weight: [n_local_heads, head_dim]
@@ -153,6 +160,8 @@ class Dsv41Mqa {
   std::unique_ptr<CompressorV41> compressor_v41_;
   // Non-null when this layer is a V4.1 index-source layer.
   std::unique_ptr<SparseMlaIndexer> sparse_mla_indexer_;
+  // Device-to-device copies on the PCP path (CopyLayer: a copy kernel on KUNLUN, MemcpyAsync elsewhere).
+  std::unique_ptr<CopyLayer> copy_layer_;
 };
 
 }  // namespace ksana_llm

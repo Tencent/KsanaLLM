@@ -93,7 +93,12 @@ class IpcFuncWrapper {
 
   // Engine to executors.
   Status SetDeviceCommunicationContext(std::shared_ptr<Context> context);
-  Status InitDeviceCommunication();
+  // attn_tp_size/cp_size: only consumed on the Kunlun path, to size the per-color BKCL uid
+  // lists generated before the broadcast (see InitDeviceCommunication's .cpp comment for why -- BKCL
+  // has no ncclCommSplit equivalent). Ignored on CUDA, where every sub-communicator is instead derived
+  // from a single nccl_uid via ncclCommSplit inside InitNcclParam. Default to 1 (CP disabled) so
+  // existing callers keep compiling unchanged.
+  Status InitDeviceCommunication(int attn_tp_size = 1, int cp_size = 1);
 
   // Exchange between executor and engine: broadcast IPC pointers for custom communication
   Status SetCustomCommunicationContext(std::shared_ptr<Context> context);

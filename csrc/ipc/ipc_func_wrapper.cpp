@@ -262,7 +262,7 @@ Status IpcFuncWrapper::SetDeviceCommunicationContext(std::shared_ptr<Context> co
   return Status();
 }
 
-Status IpcFuncWrapper::InitDeviceCommunication() {
+Status IpcFuncWrapper::InitDeviceCommunication(int attn_tp_size, int cp_size) {
 #ifdef ENABLE_KUNLUN
   // bkcl_get_unique_id() blocks waiting for RDMA network rendezvous even on
   // single-card setups, which hangs indefinitely. Skip collective-comm init
@@ -287,6 +287,21 @@ Status IpcFuncWrapper::InitDeviceCommunication() {
   request->nccl_uid = GenerateNCCLUniqueID();
 #elif defined(ENABLE_KUNLUN)
   request->bkcl_uid = GenerateBKCLUniqueID();
+  // BKCL has no ncclCommSplit equivalent (confirmed against <bkcl.h>: no split/color/key API), so
+  // unlike the CUDA path -- which derives every CP/ATTN_TP sub-communicator from nccl_uid alone,
+  // inside InitNcclParam, via one collective ncclCommSplit call per sub-group -- here the master must
+  // generate one independent uid per distinct color group up front and fan the whole list out over
+  // this same broadcast. Each executor later indexes into its own group's entry
+  // (KunlunDeviceContextExtension::InitBkclParam); reusing a single uid across multiple disjoint
+  // groups of the same role would wrongly let BKCL's rendezvous conflate them.
+  if (cp_size > 1) {
+    // attn_tp_size distinct cp_color groups (see ComputeCpGroupTopology), each of size cp_size.
+    request->cp_uids.resize(attn_tp_size);
+    for (auto& uid : request->cp_uids) uid = GenerateBKCLUniqueID();
+    // cp_size distinct cp_key groups (attn_tp_comm, the complement of cp_comm), each of size attn_tp_size.
+    request->attn_tp_uids.resize(cp_size);
+    for (auto& uid : request->attn_tp_uids) uid = GenerateBKCLUniqueID();
+  }
 #endif
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 

@@ -177,6 +177,11 @@ Status ForwardMlaChunk(const FlashMlaAttentionInputs& inputs, int chunk_idx, int
 }  // namespace
 
 Status FlashMlaAttentionLayer::Forward(const FlashMlaAttentionInputs& inputs, Tensor* output) {
+  // Fail loudly instead of silently ignoring CP: the shared MLA module only populates these when
+  // cp_size > 1, and the Kunlun path below has no PCP branches -- running it anyway
+  // would produce plausible-looking but wrong output (partial attention over a sharded KV pool).
+  KLLM_CHECK_WITH_INFO(inputs.cp_communicator == nullptr,
+                       "FlashMlaAttentionLayer: context parallelism (PCP) is not implemented on Kunlun yet");
   DISPATCH_BY_DTYPE_AND_KVTYPE(inter_data_type_, kv_cache_dtype_, ForwardT, inputs, output);
 }
 

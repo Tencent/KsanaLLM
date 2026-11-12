@@ -7,7 +7,7 @@
 #include "configure/environment.h"
 // ComputeCpGroupTopology is plain rank arithmetic with no CUDA dependency, so the generic layer
 // path reuses it instead of keeping a second copy of the CP grouping formula.
-#include "device/nvidia/cp_comm_group.h"
+#include "device/cp_comm_group.h"
 #include "utils/singleton.h"
 #include "utils/utils.h"
 

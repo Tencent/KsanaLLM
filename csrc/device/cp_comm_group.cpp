@@ -5,7 +5,7 @@
 // ComputeCpGroupTopology is pure integer arithmetic with no hardware dependency.
 // Placed in csrc/device/ (not csrc/device/nvidia/) so it compiles on every backend
 // (CUDA, Kunlun, Ascend, etc.) without duplication.
-#include "device/nvidia/cp_comm_group.h"
+#include "device/cp_comm_group.h"
 
 namespace ksana_llm {
 

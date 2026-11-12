@@ -36,17 +36,18 @@ class MqaCacheLayout : public BaseModelCacheLayout {
 };
 
 std::vector<std::any> AttentionParameters(int layer, void* cos_sin,
-                                          PositionEncoding position_encoding = PositionEncoding::ROPE) {
+                                          PositionEncoding position_encoding = PositionEncoding::ROPE,
+                                          int heads = kHeads) {
   return {QUANT_NONE,
           1e-6f,
           false,
           layer,
           2,
           kMaxPosition,
-          kHeads,
+          heads,
           1,
           uint32_t{kHeadDim},
-          kHeads * kHeadDim,
+          heads * kHeadDim,
           size_t{1},
           TYPE_BF16,
           1.0f,
@@ -247,6 +248,8 @@ class Dsv41MqaMetaTest : public testing::Test {
       }
     }
   }
+
+  void CheckPcpWriteAttend(int ratio, int heads = kHeads);
 
   std::shared_ptr<Context> context_;
   RuntimeConfig runtime_;
@@ -528,8 +531,7 @@ TEST_F(Dsv41MqaMetaTest, ReplayPartitionAdvancesCursorPerBucketAndResetReusesSto
   EXPECT_EQ(second.positions_tensor.GetPtr<int64_t>(), first.positions_tensor.GetPtr<int64_t>() + 129);
   EXPECT_EQ(second.slot_mapping_tensor.GetPtr<int64_t>(), first.slot_mapping_tensor.GetPtr<int64_t>() + 129);
   EXPECT_EQ(second.raw_out_loc_tensor.GetPtr<int32_t>(), first.raw_out_loc_tensor.GetPtr<int32_t>() + 129);
-  EXPECT_EQ(second.window_indices_tensor.GetPtr<int32_t>(),
-            first.window_indices_tensor.GetPtr<int32_t>() + 129 * 128);
+  EXPECT_EQ(second.window_indices_tensor.GetPtr<int32_t>(), first.window_indices_tensor.GetPtr<int32_t>() + 129 * 128);
   EXPECT_EQ(second.query_start_loc_tensor.GetPtr<int32_t>(), first.query_start_loc_tensor.GetPtr<int32_t>() + 3);
   EXPECT_EQ(second.kv_len_tensor.GetPtr<int32_t>(), first.kv_len_tensor.GetPtr<int32_t>() + 2);
   EXPECT_EQ(second.token_num, 1u);
@@ -731,6 +733,205 @@ TEST_F(Dsv41MqaMetaTest, DSparkInjectionConsumesMixedBatchInOneCall) {
                 0.01f);
     EXPECT_EQ(cache[slot_and_pos.first * kHeadDim], 0);  // The other layer remains untouched.
   }
+}
+
+// PCP plan of a mixed batch, checked against the non-CP plan of the same batch. Two CP ranks are simulated by their
+// zigzag shares of the prefill set ({0, 2} and {1}); each rank's plan must carry its own prefill rows and the decode
+// rows, and every row must match the single-rank window, position and visible length. This is the geometry the
+// two-card PCP output depends on, checked without a second card.
+TEST_F(Dsv41MqaMetaTest, PcpPlanOfMixedBatchMatchesNonCpRowsForEachCpRank) {
+  Init(0);
+  std::vector<ForwardRequest> requests{Request(129, 3, {0, 1, 2}), Request(2, 1, {6}), Request(5, 1, {7})};
+  Dsv41MqaBatchMeta batch;
+  Prepare(requests, batch);
+  ASSERT_EQ(batch.token_num, 5u);
+  const size_t context_tokens = 3;
+  ASSERT_EQ(batch.requests[0]->GetType(), ForwardRequestType::kFlash);
+  ASSERT_EQ(batch.requests[1]->GetType(), ForwardRequestType::kPage);
+  ASSERT_EQ(batch.requests[2]->GetType(), ForwardRequestType::kPage);
+  const size_t window = static_cast<size_t>(batch.window_width);
+  ASSERT_GE(window, static_cast<size_t>(Dsv41MqaBatchMeta::kSwaWindow));
+
+  const std::vector<std::vector<int>> zigzag{{0, 2}, {1}};
+  for (const auto& local : zigzag) {
+    meta_.PreparePcp(batch, local, context_->device->GetH2DStream());
+    const size_t decode = batch.token_num - context_tokens;
+    ASSERT_EQ(batch.pcp_rows, local.size() + decode);
+    // Rows: this rank's prefill rows, then the decode rows. Each row names its meta token and its expected values.
+    std::vector<size_t> meta_token;
+    for (int f : local) meta_token.push_back(static_cast<size_t>(f));
+    for (size_t j = 0; j < decode; ++j) meta_token.push_back(context_tokens + j);
+    for (size_t t = 0; t < meta_token.size(); ++t) {
+      const size_t m = meta_token[t];
+      const int64_t pos = batch.positions_host[m];
+      EXPECT_EQ(batch.pcp_positions_host[t], pos) << "row " << t;
+      EXPECT_EQ(batch.pcp_kv_len_host[t], pos + 1) << "row " << t;
+      for (int k = 0; k < Dsv41MqaBatchMeta::kSwaWindow; ++k) {
+        EXPECT_EQ(batch.pcp_win_indices_host[t * Dsv41MqaBatchMeta::kSwaWindow + k],
+                  batch.window_indices_host[m * window + k])
+            << "row " << t << " column " << k;
+      }
+    }
+    for (size_t t = 0; t <= meta_token.size(); ++t) {
+      EXPECT_EQ(batch.pcp_q_lod_host[t], static_cast<int32_t>(t));
+    }
+  }
+}
+
+// PCP write/attend NUMERICS of a pure-prefill batch, against the single-phase forward of the same batch. The plan test
+// above only checks metadata; this one runs the real kernels. Phase 1 writes the whole gathered set once (every rank
+// writes the same rows into the replicated pool), then each simulated CP rank attends only its own zigzag rows, and
+// every row must equal the corresponding row of the non-CP output. This is the geometry the two-card PCP output
+// depends on, checked without a second card.
+TEST_F(Dsv41MqaMetaTest, PcpWriteAttendMatchesSinglePhaseRowsForEachCpRank) {
+  for (int ratio : {0, 1, 2}) CheckPcpWriteAttend(ratio);
+  // Production geometry: head_num=64 with CP=2 gives n_local_heads=32, i.e. a narrower
+  // compaction out of the fixed 64-head expanded-Q pitch than the 8-head cases above.
+  for (int ratio : {0, 1, 2}) CheckPcpWriteAttend(ratio, 32);
+}
+
+void Dsv41MqaMetaTest::CheckPcpWriteAttend(int ratio, int heads) {
+  SCOPED_TRACE(testing::Message() << "ratio=" << ratio << " heads=" << heads);
+  Init(ratio);
+  constexpr size_t kMinNumHeads = 64;  // the expanded-Q pitch the write/attend pair uses
+  constexpr int kExtend = 6;           // the gathered prefill set, split zigzag below
+  const std::vector<std::vector<int>> zigzag{{0, 1, 4, 5}, {2, 3}};
+
+  // Q/KV of the gathered set. Distinct per row so a row read at the wrong offset cannot match by luck.
+  std::vector<uint16_t> q_host(size_t(kExtend) * heads * kHeadDim, 0);
+  std::vector<uint16_t> kv_host(size_t(kExtend) * kHeadDim, 0);
+  for (int t = 0; t < kExtend; ++t) {
+    for (int head = 0; head < heads; ++head) {
+      q_host[(size_t(t) * heads + head) * kHeadDim] = kunlun_host::Fp32ToBf16Rounded(1.0f + 0.25f * t);
+    }
+    kv_host[size_t(t) * kHeadDim] = kunlun_host::Fp32ToBf16Rounded(1.0f + t % 7);
+    kv_host[size_t(t) * kHeadDim + kHeadDim - kRopeDim] = kunlun_host::Fp32ToBf16Rounded(1.0f);
+  }
+  Tensor q_tensor(LOCATION_DEVICE, TYPE_BF16, {size_t(kExtend), heads, kHeadDim});
+  Tensor kv_tensor(LOCATION_DEVICE, TYPE_BF16, {size_t(kExtend), kHeadDim});
+  Tensor sink_tensor(LOCATION_DEVICE, TYPE_FP32, {heads});
+  Zero(sink_tensor);
+
+  // Top-K rows of the gathered set, as the indexer would publish them (row r of the compressed pool for every
+  // visible compressed row). The attend phase must read the rows of ITS OWN zigzag share, so a scatter that
+  // mis-selects them shows up as a row mismatch below.
+  constexpr size_t kTopK = 512;
+  Tensor full_topk_tensor(LOCATION_DEVICE, TYPE_INT32, {size_t(kExtend), kTopK});
+  std::vector<int32_t> topk_host(size_t(kExtend) * kTopK, -1);
+  if (ratio > 0) {
+    const int compressed_block_tokens = kBlockTokens / ratio;
+    for (int t = 0; t < kExtend; ++t) {
+      for (int row = 0; row < (t + 1) / ratio; ++row) {
+        topk_host[size_t(t) * kTopK + row] =
+            row / compressed_block_tokens * kPoolStride + row % compressed_block_tokens;
+      }
+    }
+  }
+  Memcpy(full_topk_tensor.GetPtr<void>(), topk_host.data(), full_topk_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+
+  // Reference: the ordinary single-phase forward of the same batch, which the PCP rows must reproduce.
+  std::vector<uint16_t> reference;
+  {
+    Dsv41MqaBatchMeta batch;
+    meta_.ResetCursor();
+    Prepare({Request(0, kExtend, {3, 1, 4})}, batch);
+    Zero(swa_cache_tensor_);
+    Memcpy(q_tensor.GetPtr<void>(), q_host.data(), q_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    Memcpy(kv_tensor.GetPtr<void>(), kv_host.data(), kv_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    Tensor out(LOCATION_DEVICE, TYPE_BF16, {size_t(kExtend), heads, kHeadDim});
+    FlashDsv4AttentionLayer attention;
+    ASSERT_TRUE(attention
+                    .Init(AttentionParameters(0, cos_sin_tensor_.GetPtr<void>(), PositionEncoding::ROPE, heads),
+                          runtime_, context_, 0)
+                    .OK());
+    Dsv4AttentionInputs inputs;
+    inputs.q = &q_tensor;
+    inputs.kv = &kv_tensor;
+    inputs.attn_sink = &sink_tensor;
+    inputs.mqa_meta = &batch;
+    if (ratio > 0) inputs.extra_indices = &full_topk_tensor;
+    StreamSynchronize(context_->device->GetH2DStream());
+    ASSERT_TRUE(attention.Forward(inputs, &out).OK());
+    reference = Download<uint16_t>(out);
+  }
+
+  for (size_t rank = 0; rank < zigzag.size(); ++rank) {
+    const auto& local = zigzag[rank];
+    SCOPED_TRACE(testing::Message() << "cp_rank=" << rank);
+    Dsv41MqaBatchMeta batch;
+    meta_.ResetCursor();
+    Prepare({Request(0, kExtend, {3, 1, 4})}, batch);
+    ASSERT_EQ(batch.token_num, size_t(kExtend));
+    // Every rank writes the whole gathered set into its own replicated pool, exactly as Forward's write phase does.
+    Zero(swa_cache_tensor_);
+    Memcpy(q_tensor.GetPtr<void>(), q_host.data(), q_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    Memcpy(kv_tensor.GetPtr<void>(), kv_host.data(), kv_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    meta_.PreparePcp(batch, local, context_->device->GetH2DStream());
+    ASSERT_EQ(batch.pcp_rows, local.size());
+
+    FlashDsv4AttentionLayer attention;
+    ASSERT_TRUE(attention
+                    .Init(AttentionParameters(0, cos_sin_tensor_.GetPtr<void>(), PositionEncoding::ROPE, heads),
+                          runtime_, context_, 0)
+                    .OK());
+    Dsv4AttentionInputs write_inputs;
+    write_inputs.q = &q_tensor;
+    write_inputs.kv = &kv_tensor;
+    write_inputs.mqa_meta = &batch;
+    Tensor full_expanded_q(LOCATION_DEVICE, TYPE_BF16, {size_t(kExtend), kMinNumHeads * kHeadDim});
+    Zero(full_expanded_q);
+    StreamSynchronize(context_->device->GetH2DStream());
+    ASSERT_TRUE(attention.ForwardWriteOnly(write_inputs, &full_expanded_q).OK());
+
+    // ScatterToLocal on one card: copy this rank's rows out of the gathered expanded Q.
+    const auto full_rows = Download<uint16_t>(full_expanded_q);
+    std::vector<uint16_t> local_rows(local.size() * kMinNumHeads * kHeadDim, 0);
+    for (size_t t = 0; t < local.size(); ++t) {
+      std::copy_n(full_rows.begin() + size_t(local[t]) * kMinNumHeads * kHeadDim, kMinNumHeads * kHeadDim,
+                  local_rows.begin() + t * kMinNumHeads * kHeadDim);
+    }
+    Tensor local_expanded_q(LOCATION_DEVICE, TYPE_BF16, {local.size(), kMinNumHeads * kHeadDim});
+    Memcpy(local_expanded_q.GetPtr<void>(), local_rows.data(), local_expanded_q.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+
+    Tensor attend_out(LOCATION_DEVICE, TYPE_BF16, {local.size(), heads, kHeadDim});
+    Zero(attend_out);
+    // ScatterToLocal of the top-K rows, the same selection the expanded Q above went through.
+    std::vector<int32_t> local_topk(local.size() * kTopK, -1);
+    for (size_t t = 0; t < local.size(); ++t) {
+      std::copy_n(topk_host.begin() + size_t(local[t]) * kTopK, kTopK, local_topk.begin() + t * kTopK);
+    }
+    Tensor local_topk_tensor(LOCATION_DEVICE, TYPE_INT32, {local.size(), kTopK});
+    Memcpy(local_topk_tensor.GetPtr<void>(), local_topk.data(), local_topk_tensor.GetTotalBytes(),
+           MEMCPY_HOST_TO_DEVICE);
+    Dsv4AttentionInputs attend_inputs;
+    attend_inputs.attn_sink = &sink_tensor;
+    attend_inputs.mqa_meta = &batch;
+    if (ratio > 0) attend_inputs.extra_indices = &local_topk_tensor;
+    ASSERT_TRUE(attention.ForwardAttendOnly(attend_inputs, local_expanded_q, &attend_out).OK());
+    const auto output = Download<uint16_t>(attend_out);
+
+    for (size_t t = 0; t < local.size(); ++t) {
+      for (int head = 0; head < heads; ++head) {
+        for (int d : {0, kHeadDim - kRopeDim, kHeadDim - kRopeDim + 1}) {
+          const size_t got = (t * heads + head) * kHeadDim + d;
+          const size_t want = (size_t(local[t]) * heads + head) * kHeadDim + d;
+          EXPECT_NEAR(kunlun_host::HalfToFp32<bfloat16>(output[got]),
+                      kunlun_host::HalfToFp32<bfloat16>(reference[want]), 0.02f)
+              << "row " << t << " (gathered row " << local[t] << ") head " << head << " dim " << d;
+        }
+      }
+    }
+  }
+}
+
+// The PCP plan reads the context requests before the decode requests. A batch that lists a decode request first has its
+// context tokens off the request boundary, which must fail rather than build a plan over the wrong rows.
+TEST_F(Dsv41MqaMetaTest, PcpPlanRejectsDecodeRequestBeforeContext) {
+  Init(0);
+  std::vector<ForwardRequest> requests{Request(2, 1, {6}), Request(129, 3, {0, 1, 2})};
+  Dsv41MqaBatchMeta batch;
+  Prepare(requests, batch);
+  EXPECT_THROW(meta_.PreparePcp(batch, {0, 2}, context_->device->GetH2DStream()), std::runtime_error);
 }
 
 }  // namespace

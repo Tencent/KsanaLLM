@@ -7,6 +7,8 @@
 #include "device/device_utils.h"
 #ifdef ENABLE_CUDA
 #  include "device/nvidia/nccl_utils.h"
+#elif defined(ENABLE_KUNLUN)
+#  include "device/kunlun/bkcl_utils.h"
 #endif
 
 namespace ksana_llm {
@@ -26,18 +28,29 @@ Status TpCommunicator::AllReduce(std::vector<Tensor>& reduce_buffer_tensors,
 
   // AllReduceSum
   if (forwarding_context.GetModelCommunicator()) {
-    // CP is CUDA-only today (see NCCLParam::attn_tp_comm); other backends never set cp_size_ > 1, so
-    // sub_comm stays nullptr (unchanged behavior) there -- NCCLSubComm itself is only forward-declared
-    // for them (model_communicator.h), which is enough since it's never dereferenced on those paths.
-    const NCCLSubComm* sub_comm = nullptr;
+    // CP is CUDA/Kunlun only today (see NCCLParam::attn_tp_comm / BKCLParam::attn_tp_comm); other
+    // backends never set cp_size_ > 1, so ReduceSum is called with no sub_comm at all there (its
+    // overload for those backends doesn't even take the parameter -- see model_communicator.h).
 #ifdef ENABLE_CUDA
+    const NCCLSubComm* sub_comm = nullptr;
     const auto& model_input = forwarding_context.GetModelInput();
     if (use_attn_tp_scope && model_input != nullptr && model_input->cp_size_ > 1) {
       sub_comm = &forwarding_context.GetContext()->device->ext->GetNCCLParam().attn_tp_comm;
     }
-#endif
     STATUS_CHECK_RETURN(forwarding_context.GetModelCommunicator()->ReduceSum(
         reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, /*use_custom*/ true, sub_comm));
+#elif defined(ENABLE_KUNLUN)
+    const BKCLSubComm* sub_comm = nullptr;
+    const auto& model_input = forwarding_context.GetModelInput();
+    if (use_attn_tp_scope && model_input != nullptr && model_input->cp_size_ > 1) {
+      sub_comm = &forwarding_context.GetContext()->device->ext->GetBKCLParam().attn_tp_comm;
+    }
+    STATUS_CHECK_RETURN(forwarding_context.GetModelCommunicator()->ReduceSum(
+        reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, /*use_custom*/ true, sub_comm));
+#else
+    STATUS_CHECK_RETURN(forwarding_context.GetModelCommunicator()->ReduceSum(
+        reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, /*use_custom*/ true));
+#endif
   }
   return Status();
 }

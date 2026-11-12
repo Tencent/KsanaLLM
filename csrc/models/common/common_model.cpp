@@ -500,7 +500,7 @@ Status CommonModel::LmHeadPost(ForwardingContext& forwarding_context,
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
 
   if (!assemble_already_done) {
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
     const Tensor& logits_idx = forwarding_context.GetModelInput()->logits_idx_uint64_tensor;
     if (logits_idx.GetElementNumber() == 0) {
       // PCP: a CP rank that does not own this step's sampled position legitimately has zero accepted
@@ -518,7 +518,7 @@ Status CommonModel::LmHeadPost(ForwardingContext& forwarding_context,
     STATUS_CHECK_RETURN(static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get())
                             ->Forward(&residual_buffer[0], &forwarding_context.GetModelInput()->last_token_index_tensor,
                                       &hidden_buffer_tensors_0[0]));
-#elif defined(ENABLE_KUNLUN)
+#else
     auto* typed = static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get());
     STATUS_CHECK_RETURN(typed->Forward(&residual_buffer[0],
                                        &forwarding_context.GetModelInput()->logits_idx_uint64_tensor,
@@ -1008,7 +1008,7 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
   if (assemble_early) {
     // assemble last token
     // The input is stored in `residual_buffer`.
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
     const Tensor& logits_idx = forwarding_context.GetModelInput()->logits_idx_uint64_tensor;
     if (logits_idx.GetElementNumber() == 0) {
       // PCP: a CP rank that does not own this step's sampled position legitimately has zero accepted
@@ -1027,7 +1027,7 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
                             ->Forward(&residual_buffer[0], &forwarding_context.GetModelInput()->last_token_index_tensor,
                                       &hidden_buffer_tensors_0[0]));
 #else
-    // Kunlun / other backends: same as CUDA path (typed pointer-param style)
+    // Other backends: same as CUDA path (typed pointer-param style)
     auto* typed = static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get());
     STATUS_CHECK_RETURN(typed->Forward(&residual_buffer[0],
                                        &forwarding_context.GetModelInput()->logits_idx_uint64_tensor,
@@ -1095,7 +1095,7 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
       model_output.prompt_unique_row_indices_tensor.shape = {prompt_score_plan.hidden_rows};
       logits_idx = &model_output.prompt_unique_row_indices_tensor;
     }
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
     if (logits_idx->GetElementNumber() == 0) {
       // PCP: see the assemble_early branch above for why this is a legitimate zero-batch case.
       hidden_buffer_tensors_0[0].shape = {0, residual_buffer[0].shape[1]};
@@ -1109,7 +1109,7 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
                             ->Forward(&residual_buffer[0], &forwarding_context.GetModelInput()->last_token_index_tensor,
                                       &hidden_buffer_tensors_0[0]));
 #else
-    // Kunlun / other backends: same as CUDA path (typed pointer-param style)
+    // Other backends: same as CUDA path (typed pointer-param style)
     auto* typed = static_cast<AssembleTokensHiddenLayer*>(assemble_tokens_hidden_layer_.get());
     STATUS_CHECK_RETURN(typed->Forward(&residual_buffer[0], logits_idx, &hidden_buffer_tensors_0[0]));
 #endif

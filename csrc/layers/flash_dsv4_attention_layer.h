@@ -9,6 +9,10 @@
 
 namespace ksana_llm {
 
+#ifdef ENABLE_KUNLUN
+struct Dsv4KunlunPcpScratch;
+#endif
+
 // Flash attention layer for DeepSeek-V4.
 // Handles prefill (context) phase with SWA (Sliding Window Attention) +
 // optional extra (C4/C128 compressed paths) K cache.
@@ -70,6 +74,10 @@ class FlashDsv4AttentionLayer : public AttentionLayer {
   uint32_t page_bits_;              // log2(block_token_num)
   int compressed_block_token_num_;  // block_token_num / compress_ratio
   bool has_compressed_cache_ = false;
+#ifdef ENABLE_KUNLUN
+  // Kunlun two-phase (PCP) attend scratch, shared by layers of one geometry. Created in Init.
+  std::shared_ptr<Dsv4KunlunPcpScratch> kunlun_pcp_scratch_;
+#endif
 };
 
 }  // namespace ksana_llm

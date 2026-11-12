@@ -127,3 +127,39 @@ __global__ void transform_indexer_indices_kernel(const int32_t* indices, int32_t
     LM2GM(local, output + row * topk + col_start, count * sizeof(int32_t));
   }
 }
+
+// SWA write-slot flattening: slot_mapping[t] = (raw_out_loc[t] / block_token_num) * rows_per_block
+// + (raw_out_loc[t] % block_token_num) -- Dsv4SwaPoolFlatRow on device, for the two-phase
+// ForwardWriteOnly path whose only slot input is the device raw_out_loc tensor (the host copy the
+// single-phase path uses is not wired through the CP/DSpark callers).
+__global__ void build_flat_slot_mapping_kernel(const int32_t* raw_out_loc, int64_t* slot_mapping, int64_t rows,
+                                               int64_t block_token_num, int64_t rows_per_block) {
+  const int64_t tid = core_id() * cluster_num() + cluster_id();
+  const int64_t threads = core_num() * cluster_num();
+  for (int64_t t = tid; t < rows; t += threads) {
+    const int64_t pos = raw_out_loc[t];
+    slot_mapping[t] = (pos / block_token_num) * rows_per_block + (pos % block_token_num);
+  }
+}
+
+// Pitched row copy over 2-byte elements (BF16/XB): dst[t * dst_pitch + i] = src[t * src_pitch + i]
+// for i < row_elems. Backs the two-phase Q handoff in both directions -- the local-head-width fused
+// kernel output expanded into the shared caller's kMinNumHeads-pitch buffer (WriteOnly), and the
+// scatter-selected rows compacted back down to the width XpuHybridAttention expects (AttendOnly).
+__global__ void copy_pitched_rows_u16_kernel(const uint16_t* src, uint16_t* dst, int64_t rows, int64_t src_pitch,
+                                             int64_t dst_pitch, int64_t row_elems) {
+  constexpr int kTile = 512;  // 1KB LM
+  __simd__ uint16_t local[kTile];
+  const int64_t tid = core_id() * cluster_num() + cluster_id();
+  const int64_t threads = core_num() * cluster_num();
+  const int64_t tiles_per_row = (row_elems + kTile - 1) / kTile;
+  for (int64_t tile = tid; tile < rows * tiles_per_row; tile += threads) {
+    const int64_t row = tile / tiles_per_row;
+    const int64_t col = (tile % tiles_per_row) * kTile;
+    const int count = static_cast<int>(row_elems - col < kTile ? row_elems - col : kTile);
+    mfence_lm();
+    GM2LM(src + row * src_pitch + col, local, count * sizeof(uint16_t));
+    mfence();
+    LM2GM(local, dst + row * dst_pitch + col, count * sizeof(uint16_t));
+  }
+}

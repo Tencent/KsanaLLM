@@ -189,6 +189,71 @@ TEST_F(IndexerKernelTest, HandlesSimdAndTileTails) {
   ASSERT_NO_FATAL_FAILURE(CheckTransform(797, 513, 128, 512));
 }
 
+// SWA write-slot flattening on device: (pos / block_token_num) * rows_per_block + pos % block,
+// including positions that straddle pool blocks (rows_per_block > block_token_num = the FlatRow
+// stride over the all-layers pool).
+TEST_F(IndexerKernelTest, BuildsFlatSlotMapping) {
+  const int64_t rows = 97, block_token_num = 8, rows_per_block = 800;
+  std::vector<int32_t> raw(rows);
+  std::vector<int64_t> expected(rows);
+  for (int64_t t = 0; t < rows; ++t) {
+    raw[t] = static_cast<int32_t>((t * 37) % (block_token_num * 12));  // up to 12 blocks
+    expected[t] = (raw[t] / block_token_num) * rows_per_block + raw[t] % block_token_num;
+  }
+  xdnn::ctx_guard guard(ctx_);
+  auto* dev_raw = guard.alloc<int32_t>(raw.size());
+  auto* dev_slots = guard.alloc<int64_t>(expected.size());
+  ASSERT_TRUE(dev_raw && dev_slots);
+  ASSERT_EQ(xpu_memcpy(dev_raw, raw.data(), raw.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(launch_build_flat_slot_mapping_kernel(dev_raw, dev_slots, rows, block_token_num, rows_per_block,
+                                                   stream_),
+            0);
+  ASSERT_EQ(xpu_wait(stream_), 0);
+  std::vector<int64_t> actual(expected.size(), -1);
+  ASSERT_EQ(xpu_memcpy(actual.data(), dev_slots, expected.size() * sizeof(int64_t), XPU_DEVICE_TO_HOST), 0);
+  EXPECT_EQ(actual, expected);
+}
+
+// Pitched row copy in both directions: narrow -> wide (WriteOnly's Q expand to the shared callers'
+// 64-head pitch) and wide -> narrow (AttendOnly's compaction back to the local head width),
+// including a non-power-of-two row width tail.
+TEST_F(IndexerKernelTest, CopiesPitchedRowsU16) {
+  const int64_t rows = 37, row_elems = 300;  // not a multiple of the 512 tile
+  const int64_t src_pitch = 512, dst_pitch = 700;
+  std::vector<uint16_t> src(static_cast<size_t>(rows) * src_pitch, 0xABCD);
+  std::vector<uint16_t> expected(static_cast<size_t>(rows) * dst_pitch, 0x1234);
+  for (int64_t t = 0; t < rows; ++t) {
+    for (int64_t i = 0; i < row_elems; ++i) {
+      src[t * src_pitch + i] = static_cast<uint16_t>(t * 1000 + i);
+      expected[t * dst_pitch + i] = static_cast<uint16_t>(t * 1000 + i);
+    }
+  }
+  xdnn::ctx_guard guard(ctx_);
+  auto* dev_src = guard.alloc<uint16_t>(src.size());
+  auto* dev_dst = guard.alloc<uint16_t>(expected.size());
+  ASSERT_TRUE(dev_src && dev_dst);
+  ASSERT_EQ(xpu_memcpy(dev_src, src.data(), src.size() * sizeof(uint16_t), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(dev_dst, expected.data(), expected.size() * sizeof(uint16_t), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(
+      launch_copy_pitched_rows_u16_kernel(dev_src, dev_dst, rows, src_pitch, dst_pitch, row_elems, stream_), 0);
+  ASSERT_EQ(xpu_wait(stream_), 0);
+  std::vector<uint16_t> actual(expected.size());
+  ASSERT_EQ(xpu_memcpy(actual.data(), dev_dst, expected.size() * sizeof(uint16_t), XPU_DEVICE_TO_HOST), 0);
+  EXPECT_EQ(actual, expected);  // tails past row_elems keep their prefill, untouched by the copy
+
+  // Reverse direction (wide -> narrow) overwrites every destination element.
+  ASSERT_EQ(
+      launch_copy_pitched_rows_u16_kernel(dev_dst, dev_src, rows, dst_pitch, src_pitch, row_elems, stream_), 0);
+  ASSERT_EQ(xpu_wait(stream_), 0);
+  std::vector<uint16_t> back(src.size());
+  ASSERT_EQ(xpu_memcpy(back.data(), dev_src, src.size() * sizeof(uint16_t), XPU_DEVICE_TO_HOST), 0);
+  for (int64_t t = 0; t < rows; ++t) {
+    for (int64_t i = 0; i < row_elems; ++i) {
+      EXPECT_EQ(back[t * src_pitch + i], static_cast<uint16_t>(t * 1000 + i)) << "row " << t << " elem " << i;
+    }
+  }
+}
+
 TEST_F(IndexerKernelTest, ReusesTablesAcrossRowsAndLongWindows) {
   ASSERT_NO_FATAL_FAILURE(CheckTransform(3073, 512, 128, 512));
   ASSERT_NO_FATAL_FAILURE(CheckTransform(769, 1024, 128, 600));

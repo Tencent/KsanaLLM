@@ -3,7 +3,7 @@
 ==============================================================================*/
 #include "models/base/layer_creation_context.h"
 
-#include "device/nvidia/cp_comm_group.h"
+#include "device/cp_comm_group.h"
 #include "test.h"
 
 namespace ksana_llm {

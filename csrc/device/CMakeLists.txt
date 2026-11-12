@@ -123,7 +123,11 @@ if(WITH_DCU)
 endif()
 
 # for test
+# Pure-logic tests directly under csrc/device/ (non-recursive glob) build on every backend;
+# nvidia tests additionally require CUDA.
+file(GLOB device_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/device/*test.cpp)
 if(WITH_CUDA)
-  file(GLOB_RECURSE device_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/device/nvidia/*test.cpp)
-  cpp_test(device_test SRCS ${device_test_SRCS} DEPS device utils)
+  file(GLOB_RECURSE device_nvidia_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/device/nvidia/*test.cpp)
+  list(APPEND device_test_SRCS ${device_nvidia_test_SRCS})
 endif()
+cpp_test(device_test SRCS ${device_test_SRCS} DEPS device utils)

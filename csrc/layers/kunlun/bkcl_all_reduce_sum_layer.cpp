@@ -27,10 +27,13 @@ Status BkclAllReduceSumLayer::Init(const std::vector<std::any>& parameters, cons
   if (reduce_in_fp32_) {
     KLLM_LOG_WARNING << "KSANA_GLM_BF16_AR_FP32=1: GLM5 BF16 allreduce runs in FP32 and changes model numerics";
   }
+  copy_layer_ = std::make_shared<CopyLayer>();
+  copy_layer_->Init({}, runtime_config, context_, rank);
   return Status();
 }
 
-Status BkclAllReduceSumLayer::Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
+Status BkclAllReduceSumLayer::Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
+                                      const LayerExecContext& exec_ctx, const BKCLSubComm* sub_comm) {
   XPUStream stream;
   if (context_->global->IsRunContextDecodeAndDecodeSerially()) {
     stream = context_->device->GetPrimaryComputeStream().Get();
@@ -38,8 +41,17 @@ Status BkclAllReduceSumLayer::Forward(const std::vector<Tensor>& input_tensors, 
     stream = context_->device->GetCommStream().Get();
   }
 
-  if (context_->global->GetTensorParallelSize() > 1) {
-    BKCLContext_t comm = context_->device->ext->GetBKCLParam().bkcl_comm;
+  // CP's ATTN_TP sub-group reduces over its own communicator and rank count instead of the
+  // node-wide TP ones (mirrors NcclAllReduceSumLayer::Forward); a sub-group stays identity-sized
+  // (world_size 1, comm nullptr) while CP is disabled.
+  BKCLContext_t comm = context_->device->ext->GetBKCLParam().bkcl_comm;
+  size_t group_size = context_->global->GetTensorParallelSize();
+  if (sub_comm != nullptr) {
+    comm = sub_comm->comm;
+    group_size = static_cast<size_t>(sub_comm->world_size);
+  }
+
+  if (group_size > 1 && comm != nullptr) {
     BKCLDataType dtype = GetBkclDataType(inter_data_type_);
     size_t count = input_tensors[0].GetElementNumber();
 
@@ -70,8 +82,7 @@ Status BkclAllReduceSumLayer::Forward(const std::vector<Tensor>& input_tensors, 
       if (rc != 0) return Status(RET_INFER_FAILED, "BKCL FP32 output cast failed");
     }
   } else {
-    MemcpyAsync(output_tensors[0].GetPtr<void>(), input_tensors[0].GetPtr<void>(), input_tensors[0].GetTotalBytes(),
-                MEMCPY_DEVICE_TO_DEVICE, context_->device->GetPrimaryComputeStream());
+    STATUS_CHECK_RETURN(copy_layer_->Forward(&input_tensors[0], &output_tensors[0]));
   }
   output_tensors[0].shape = input_tensors[0].shape;
   output_tensors[0].dtype = input_tensors[0].dtype;

@@ -112,6 +112,12 @@ void DeepSeekV41FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Share
   dsv41_shared.shared_compressor_v41.Prepare(dsv41_shared.compressor_v41, dsv41_shared.compressor_v41.slot_resource_,
                                              stream);
   dsv41_shared.shared_mqa_v41.Prepare(dsv41_shared.mqa_v41, dsv41_shared.layer_kv_cache_ptr, stream);
+  if (config_.runtime_config.parallel_basic_config.attn_cp_size > 1) {
+    // PCP: this rank's zigzag rows plus the decode rows of the step, against the merged batch meta (context first).
+    // Must run on every CP rank, including one whose zigzag share is empty: its attend still covers the decode rows
+    // (attend_rows = local + decode), so pcp_rows must be set to match or RunDsv4AttentionCPKunlun's check fails.
+    dsv41_shared.shared_mqa_v41.PreparePcp(dsv41_shared.mqa_v41, meta.local_abs_positions, stream);
+  }
 #elif defined(ENABLE_CUDA)
   auto& standard_meta = static_cast<StandardAttentionMeta&>(meta);
 
@@ -130,6 +136,13 @@ void DeepSeekV41FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Share
     PrepareFlashIndexer(dsv41_meta.c2_indexer, dsv41_shared.c2_indexer, meta, config_);
 #endif
   }
+#ifdef ENABLE_KUNLUN
+  // Every upload above is enqueued on the H2D stream, and NOTHING orders it against the compute
+  // stream on this path: Dsv41Mqa does not go through CommonAttention, so the layer-0
+  // StreamWaitEvent(primary, h2d_atb_event) that other models rely on never runs here. Drain the
+  // H2D stream before the layers read these tensors.
+  StreamSynchronize(stream);
+#endif
 }
 
 // ── Paged builder ──────────────────────────────────────────────────────────
@@ -168,6 +181,10 @@ void DeepSeekV41PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, Share
     PreparePagedIndexer(dsv41_meta.c2_indexer, dsv41_shared.c2_indexer, meta, config_);
 #endif
   }
+#ifdef ENABLE_KUNLUN
+  // Same H2D drain as the flash builder above; see its comment.
+  StreamSynchronize(stream);
+#endif
 }
 
 }  // namespace ksana_llm

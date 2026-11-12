@@ -225,8 +225,16 @@ Status ModelCommunicator::AllGather(const std::vector<Tensor>& input_tensors, st
   return Status();
 }
 
+#ifdef ENABLE_CUDA
 Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
                                     bool is_multi_token_forward, bool use_custom, const NCCLSubComm* sub_comm) {
+#elif defined(ENABLE_KUNLUN)
+Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
+                                    bool is_multi_token_forward, bool use_custom, const BKCLSubComm* sub_comm) {
+#else
+Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
+                                    bool is_multi_token_forward, bool use_custom) {
+#endif
 #ifdef ENABLE_CUDA
   const size_t data_size = input_tensors[0].GetTotalBytes();
 #  if defined(HAS_SM120) || defined(HAS_SM120A)
@@ -279,8 +287,14 @@ Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, st
 #endif
 
 #ifdef ENABLE_KUNLUN
-  if (context_->global->GetTensorParallelSize() > 1) {
-    STATUS_CHECK_RETURN(bkcl_all_reduce_sum_layer_->Forward(input_tensors, output_tensors));
+  // sub_comm (CP's ATTN_TP group) mirrors the CUDA branch above: BkclAllReduceSumLayer already
+  // routes to sub_comm's own communicator/world_size when non-null, and falls back to a plain
+  // memcpy internally if that world_size turns out to be <=1 (see
+  // csrc/layers/kunlun/bkcl_all_reduce_sum_layer.cpp) -- so whenever a sub_comm is given, just call
+  // through and let the layer decide; BKCLSubComm is only forward-declared here (same as NCCLSubComm
+  // in the CUDA branch above), so this file never dereferences it directly.
+  if (sub_comm != nullptr || context_->global->GetTensorParallelSize() > 1) {
+    STATUS_CHECK_RETURN(bkcl_all_reduce_sum_layer_->Forward(input_tensors, output_tensors, {}, sub_comm));
     if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
       EventRecord(comm_finish_event_, context_->device->GetCommStream());
       StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);

@@ -40,8 +40,10 @@ Status CopyLayer::Forward(const Tensor* src, Tensor* dst, size_t dst_col_offset,
         dst->shape.size() == 2 && dst->shape[1] == dst_row_width,
         fmt::format("CopyLayer 2-D copy: dst_row_width ({}) must equal dst.shape[1]; dst has {} dims, last dim {}.",
                     dst_row_width, dst->shape.size(), dst->shape.empty() ? 0 : dst->shape.back()));
+    if (src->dtype == DataType::TYPE_INT32) return Forward2DT<int32_t>(*src, *dst, dst_col_offset, dst_row_width);
     DISPATCH_BY_3_DTYPE(src->dtype, Forward2DT, *src, *dst, dst_col_offset, dst_row_width);
   } else {
+    if (src->dtype == DataType::TYPE_INT32) return ForwardT<int32_t>(*src, *dst);
     DISPATCH_BY_3_DTYPE(src->dtype, ForwardT, *src, *dst);
   }
 }

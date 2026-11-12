@@ -3989,33 +3989,32 @@ TEST_F(ScheduleConfigParserTest, GlobalContextCombinesMtpAndEagle3Steps) {
   EXPECT_EQ(global_context.GetDraftStepNum(), 5u);
 }
 
-// Context parallel configuration validation. ParseRuntimeConfig runs first inside
-// ParseScheduleConfig, so a rejected CP combination throws before any later check.
+// Attention parallelism validation on Kunlun. ParseRuntimeConfig runs first inside
+// ParseScheduleConfig, so a rejected DP setting throws before any later check.
 // num_key_value_heads is set to 1 to skip the kv-head/tp divisibility check.
+// Kunlun rejects attention DP only; attention CP is supported (see commit 232a63e9).
 #ifdef ENABLE_KUNLUN
 TEST_F(ScheduleConfigParserTest, KunlunRejectsUnsupportedAttentionParallelism) {
   for (const bool enable_prefix_cache : {false, true}) {
-    for (const auto &[dp, cp] : {std::make_tuple(2u, 1u), std::make_tuple(1u, 2u)}) {
-      SCOPED_TRACE(fmt::format("dp={}, cp={}, prefix_cache={}", dp, cp, enable_prefix_cache));
-      std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, dp, cp);
-      ASSERT_FALSE(yaml_path.empty());
-      YamlReader yaml_reader;
-      ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-      YAML::Node root = yaml_reader.GetRootNode();
-      root["setting"]["batch_scheduler"]["enable_auto_prefix_cache"] = enable_prefix_cache;
-      auto model_config = MakeDenseModelConfig();
+    const size_t dp = 2, cp = 1;
+    SCOPED_TRACE(fmt::format("dp={}, cp={}, prefix_cache={}", dp, cp, enable_prefix_cache));
+    std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, dp, cp);
+    ASSERT_FALSE(yaml_path.empty());
+    YamlReader yaml_reader;
+    ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+    YAML::Node root = yaml_reader.GetRootNode();
+    root["setting"]["batch_scheduler"]["enable_auto_prefix_cache"] = enable_prefix_cache;
+    auto model_config = MakeDenseModelConfig();
 
-      try {
-        parser_->ParseScheduleConfig(yaml_reader, *model_config);
-        FAIL() << "Kunlun must reject unsupported attention parallelism during config parsing";
-      } catch (const std::exception &error) {
-        const std::string message = error.what();
-        EXPECT_NE(message.find("Kunlun does not support attention DP or CP"), std::string::npos);
-        EXPECT_NE(message.find(fmt::format("setting.global.attn_data_para_size={}", dp)), std::string::npos);
-        EXPECT_NE(message.find(fmt::format("setting.context_parallel.attn_cp_size={}", cp)), std::string::npos);
-      }
-      parser_->Reset();
+    try {
+      parser_->ParseScheduleConfig(yaml_reader, *model_config);
+      FAIL() << "Kunlun must reject attention DP during config parsing";
+    } catch (const std::exception &error) {
+      const std::string message = error.what();
+      EXPECT_NE(message.find("Kunlun does not support attention DP:"), std::string::npos);
+      EXPECT_NE(message.find(fmt::format("setting.global.attn_data_para_size={}", dp)), std::string::npos);
     }
+    parser_->Reset();
   }
 }
 

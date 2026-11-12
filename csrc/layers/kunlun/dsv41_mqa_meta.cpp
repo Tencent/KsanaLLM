@@ -14,8 +14,6 @@
 namespace ksana_llm {
 namespace {
 
-constexpr int kWindowSize = 128;
-
 template <typename T>
 void Upload(const std::vector<T>& host, Tensor& tensor, Stream& stream) {
   if (!host.empty()) {
@@ -30,14 +28,14 @@ void Dsv41MqaMeta::Init(const RuntimeConfig& runtime_config, const BaseModelConf
   KLLM_CHECK(model_config.dsv41_attn && model_config.dsv4_attn);
   KLLM_CHECK(static_cast<size_t>(layer_start_on_node) + layer_num_on_node <=
              model_config.dsv4_attn->compress_ratios.size());
-  KLLM_CHECK(model_config.dsv4_attn->sliding_window == kWindowSize);
+  KLLM_CHECK(model_config.dsv4_attn->sliding_window == Dsv41MqaBatchMeta::kSwaWindow);
   KLLM_CHECK_WITH_INFO(!runtime_config.enable_non_contiguous_swa_mode,
                        "Dsv41MqaMeta requires contiguous SWA block offsets");
   max_token_num_ = runtime_config.max_step_token_num;
   max_batch_size_ = runtime_config.max_batch_size;
   block_token_num_ = runtime_config.attn_backend_config.block_token_num;
   KLLM_CHECK(max_token_num_ > 0 && max_batch_size_ > 0 && block_token_num_ > 0);
-  window_capacity_ = RoundUp(kWindowSize + runtime_config.mtp_step_num, size_t{64});
+  window_capacity_ = RoundUp(Dsv41MqaBatchMeta::kSwaWindow + runtime_config.mtp_step_num, size_t{64});
   // CacheManager reserves physical SWA block 0 as the replay zero row exactly when request-private SWA or
   // encoder replay is on; only then may below-floor window columns address row 0 and have it cleared.
   zero_row_reserved_ = runtime_config.enable_decoder_swa_bounded_replay || runtime_config.enable_swa_encoder_replay;
@@ -53,6 +51,9 @@ void Dsv41MqaMeta::Init(const RuntimeConfig& runtime_config, const BaseModelConf
   query_start_loc_tensor_ =
       Tensor(LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ * GetDecodeTokenNumThreshold() + 1});
   kv_len_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
+  pcp_positions_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT64, {max_token_num_});
+  pcp_win_indices_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_ * Dsv41MqaBatchMeta::kSwaWindow});
+  pcp_kv_len_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
 
   const size_t row_bytes = model_config.size_per_head * sizeof(uint16_t);
   const auto swa_layout = cache_layout.GetBlockCacheLayout("SWA-cache");
@@ -105,9 +106,9 @@ void Dsv41MqaMeta::Partition(const std::vector<ForwardRequest>& requests, uint32
     max_extend = std::max(max_extend, request.GetInputIdsLength());
   }
   if (noncausal) {
-    meta.window_width = RoundUp(kWindowSize + max_extend, size_t{64});
+    meta.window_width = RoundUp(Dsv41MqaBatchMeta::kSwaWindow + max_extend, size_t{64});
   } else {
-    meta.window_width = kWindowSize;
+    meta.window_width = Dsv41MqaBatchMeta::kSwaWindow;
   }
   // `backing.shape[0]` doubles as the write cursor (ResetCursor clears it), so the capacity has to be passed
   // in explicitly: Tensor::GetView performs no bounds check and an overflow would silently reuse the next
@@ -133,6 +134,10 @@ void Dsv41MqaMeta::Partition(const std::vector<ForwardRequest>& requests, uint32
       view(window_indices_tensor_, window_elements, {meta.token_num, size_t(meta.window_width)});
   meta.query_start_loc_tensor = view(query_start_loc_tensor_, query_loc_elements, {query_count + 1});
   meta.kv_len_tensor = view(kv_len_tensor_, max_token_num_, {query_count});
+  meta.pcp_rows = 0;
+  meta.pcp_positions_tensor = pcp_positions_tensor_;
+  meta.pcp_win_indices_tensor = pcp_win_indices_tensor_;
+  meta.pcp_kv_len_tensor = pcp_kv_len_tensor_;
   meta.layers = &layers_;
 }
 
@@ -155,7 +160,7 @@ void Dsv41MqaMeta::PartitionReplay(const std::vector<ForwardRequest*>& requests,
     meta.query_spans.push_back({query_starts[i], query_lens[i], replay_floors[i]});
     meta.token_num += static_cast<size_t>(query_lens[i]);
   }
-  meta.window_width = kWindowSize;
+  meta.window_width = Dsv41MqaBatchMeta::kSwaWindow;
   // Same bounded cursor as Partition: the tail and the full batch share the *same owner* only when replay is
   // off, and each owner resets its cursor once per forward.
   auto view = [](Tensor& backing, size_t capacity, const std::vector<size_t>& shape) {
@@ -199,6 +204,9 @@ void Dsv41MqaMeta::Prepare(Dsv41MqaBatchMeta& meta, const Tensor& compressed_cac
   meta.raw_out_loc_host.clear();
   meta.window_indices_host.clear();
   meta.query_start_loc_host.assign(1, 0);
+  meta.host_q_lods.assign(1, 0);
+  meta.host_prefix_lods.assign(1, 0);
+  meta.host_prefix_tail_rows.clear();
   meta.kv_len_host.clear();
   meta.max_seq_q = 1;
   meta.max_seq_kv = 0;
@@ -222,6 +230,8 @@ void Dsv41MqaMeta::Prepare(Dsv41MqaBatchMeta& meta, const Tensor& compressed_cac
       layer_meta.compressed_cache = compressed_cache_ptr_tensor.GetPtr<void*>()[1 + layer * 2];
       layer_meta.compressed_rows = compressed_cache_ptr_tensor.GetPtr<int64_t>()[0] * compressed_rows_per_block_;
       KLLM_CHECK(layer_meta.compressed_rows > 0 && layer_meta.compressed_rows <= std::numeric_limits<int32_t>::max());
+      layer_meta.compressed_block_token_num = static_cast<int64_t>(block_token_num_) / layer_meta.compress_ratio;
+      layer_meta.compressed_rows_per_block = compressed_rows_per_block_;
     }
   }
 
@@ -252,10 +262,23 @@ void Dsv41MqaMeta::Prepare(Dsv41MqaBatchMeta& meta, const Tensor& compressed_cac
     // position once, including discontinuities between physical SWA blocks, then
     // copy each query's slice instead of calling PoolRow for every window column.
     const int absolute_end = query_start + extend;
-    const int window_begin = std::max(replay_floor, query_start - kWindowSize + !meta.noncausal);
+    const int window_begin = std::max(replay_floor, query_start - Dsv41MqaBatchMeta::kSwaWindow + !meta.noncausal);
     window_rows.resize(absolute_end - window_begin);
     for (int pos = window_begin; pos < absolute_end; ++pos) {
       window_rows[pos - window_begin] = static_cast<int32_t>(PoolRow(*request, pos));
+    }
+    if (!replay && !meta.noncausal) {
+      // PCP attend geometry: cumulative lengths and this request's prefix-tail pool positions.
+      meta.host_q_lods.push_back(meta.host_q_lods.back() + extend);
+      meta.host_prefix_lods.push_back(meta.host_prefix_lods.back() + prefix);
+      for (int m = 0; m < Dsv41MqaBatchMeta::kPrefixTailStride; ++m) {
+        const int pos = prefix - (Dsv41MqaBatchMeta::kSwaWindow - 1) + m;
+        int32_t tail_row = -1;
+        if (pos >= 0 && pos < prefix) {
+          tail_row = static_cast<int32_t>(PoolRow(*request, pos));
+        }
+        meta.host_prefix_tail_rows.push_back(tail_row);
+      }
     }
     if (!meta.noncausal) {
       meta.query_start_loc_host.push_back(meta.query_start_loc_host.back() + extend);
@@ -269,7 +292,8 @@ void Dsv41MqaMeta::Prepare(Dsv41MqaBatchMeta& meta, const Tensor& compressed_cac
       meta.slot_mapping_host.push_back(write_slot);
       meta.raw_out_loc_host.push_back(write_slot / swa_rows_per_block_ * block_token_num_ + pos % block_token_num_);
       const int visible_end = meta.noncausal ? absolute_end : pos + 1;
-      const int logical_first = std::max(0, meta.noncausal ? query_start - kWindowSize : pos - kWindowSize + 1);
+      const int logical_first = std::max(0, meta.noncausal ? query_start - Dsv41MqaBatchMeta::kSwaWindow
+                                                           : pos - Dsv41MqaBatchMeta::kSwaWindow + 1);
       if (meta.noncausal) meta.kv_len_host.push_back(visible_end - logical_first);
       auto* window = meta.window_indices_host.data() + window_offset;
       const int missing = std::max(0, replay_floor - logical_first);
@@ -296,6 +320,102 @@ void Dsv41MqaMeta::Prepare(Dsv41MqaBatchMeta& meta, const Tensor& compressed_cac
   Upload(meta.query_start_loc_host, meta.query_start_loc_tensor, stream);
   Upload(meta.kv_len_host, meta.kv_len_tensor, stream);
   meta.prepared = true;
+}
+
+// Causal PCP attend plan of this rank: rows [0, local) are this rank's zigzag prefill rows (local_abs_positions are
+// ascending indices into the batch's full gathered prefill set), rows [local, local + decode) are the batch's decode
+// tokens, which every rank computes itself. The DP group lists its context (flash) requests before its decode (page)
+// requests, so the context tokens are the leading token range and the decode tokens follow them. The context count is
+// taken from the batch's own requests, not from this rank's zigzag count.
+void Dsv41MqaMeta::PreparePcp(Dsv41MqaBatchMeta& meta, const std::vector<int>& local_abs_positions, Stream& stream) {
+  const size_t requests = meta.requests.size();
+  const size_t local = local_abs_positions.size();
+  KLLM_CHECK_WITH_INFO(!meta.noncausal && meta.window_width >= Dsv41MqaBatchMeta::kSwaWindow,
+                       "PCP attend needs the causal decode window of the batch meta");
+  KLLM_CHECK(meta.host_q_lods.size() == requests + 1 && meta.host_prefix_lods.size() == requests + 1);
+  KLLM_CHECK(meta.host_prefix_tail_rows.size() == requests * Dsv41MqaBatchMeta::kPrefixTailStride);
+  size_t context_requests = 0;
+  while (context_requests < requests && meta.requests[context_requests]->GetType() == ForwardRequestType::kFlash) {
+    ++context_requests;
+  }
+  for (size_t r = context_requests; r < requests; ++r) {
+    KLLM_CHECK_WITH_INFO(meta.requests[r]->GetType() == ForwardRequestType::kPage,
+                         "PCP: the DP group must list its context requests before its decode requests");
+  }
+  const size_t context_tokens = context_requests == 0 ? 0 : static_cast<size_t>(meta.host_q_lods[context_requests]);
+  KLLM_CHECK_WITH_INFO(context_tokens <= meta.token_num, "PCP: context tokens exceed the batch tokens");
+  const size_t decode = meta.token_num - context_tokens;
+  KLLM_CHECK(local + decode <= max_token_num_);
+  const size_t rows = local + decode;
+  meta.pcp_rows = rows;
+  meta.pcp_max_kv = 0;
+  if (rows == 0) return;
+
+  // Local request boundaries: local rows ascend through the full set, so one scan splits them by request.
+  std::vector<int32_t> local_q_lods(1, 0);
+  size_t req = 0;
+  for (size_t t = 0; t < local; ++t) {
+    while (req < requests && local_abs_positions[t] >= meta.host_q_lods[req + 1]) {
+      local_q_lods.push_back(static_cast<int32_t>(t));
+      ++req;
+    }
+  }
+  for (; req < requests; ++req) local_q_lods.push_back(static_cast<int32_t>(local));
+
+  const int64_t stride = Dsv41MqaBatchMeta::kPrefixTailStride;
+  meta.pcp_positions_host.assign(rows, 0);
+  meta.pcp_win_indices_host.assign(rows * Dsv41MqaBatchMeta::kSwaWindow, 0);
+  meta.pcp_kv_len_host.assign(rows, 0);
+  meta.pcp_q_lod_host.resize(rows + 1);
+  std::iota(meta.pcp_q_lod_host.begin(), meta.pcp_q_lod_host.end(), 0);
+  // Window rows of a local row. Columns up to its own position read the full set's write slots (sibling tokens' slots
+  // are valid here too: PCP replicates the pool); columns before the new tokens read the request's prefix tail. Columns
+  // past the position repeat the row's own slot, so a count one too large still reads a valid row.
+  for (size_t b = 0; b < requests; ++b) {
+    const int64_t prefix = meta.host_prefix_lods[b + 1] - meta.host_prefix_lods[b];
+    const int64_t full_begin = meta.host_q_lods[b];
+    const int32_t* tail = meta.host_prefix_tail_rows.data() + static_cast<int64_t>(b) * stride;
+    for (int32_t t = local_q_lods[b]; t < local_q_lods[b + 1]; ++t) {
+      const int64_t pos = meta.positions_host[local_abs_positions[t]];
+      meta.pcp_positions_host[t] = pos;
+      meta.pcp_kv_len_host[t] = static_cast<int32_t>(pos + 1);
+      meta.pcp_max_kv = std::max<int64_t>(meta.pcp_max_kv, pos + 1);
+      const int64_t first = std::max<int64_t>(0, pos - Dsv41MqaBatchMeta::kSwaWindow + 1);
+      const int32_t own_row = meta.slot_mapping_host[full_begin + pos - prefix];
+      int32_t* row = meta.pcp_win_indices_host.data() + static_cast<int64_t>(t) * Dsv41MqaBatchMeta::kSwaWindow;
+      for (int64_t k = 0; k < Dsv41MqaBatchMeta::kSwaWindow; ++k) {
+        const int64_t position = first + k;
+        if (position > pos) {
+          row[k] = own_row;
+        } else if (position < prefix) {
+          const int64_t tail_index = position - (prefix - Dsv41MqaBatchMeta::kSwaWindow + 1);
+          row[k] = tail_index >= 0 ? tail[tail_index] : own_row;
+        } else {
+          row[k] = meta.slot_mapping_host[full_begin + position - prefix];
+        }
+      }
+    }
+  }
+
+  // Decode rows: this step's own window rows and visible lengths, first kSwaWindow columns (the rest is padding).
+  for (size_t j = 0; j < decode; ++j) {
+    const size_t m = context_tokens + j;
+    const size_t t = local + j;
+    const int64_t pos = meta.positions_host[m];
+    meta.pcp_positions_host[t] = pos;
+    meta.pcp_kv_len_host[t] = static_cast<int32_t>(pos + 1);
+    meta.pcp_max_kv = std::max<int64_t>(meta.pcp_max_kv, pos + 1);
+    const int32_t* window = meta.window_indices_host.data() + m * meta.window_width;
+    std::copy_n(window, Dsv41MqaBatchMeta::kSwaWindow,
+                meta.pcp_win_indices_host.data() + t * Dsv41MqaBatchMeta::kSwaWindow);
+  }
+
+  meta.pcp_positions_tensor = pcp_positions_tensor_.GetView({rows}, 0);
+  meta.pcp_win_indices_tensor = pcp_win_indices_tensor_.GetView({rows, size_t(Dsv41MqaBatchMeta::kSwaWindow)}, 0);
+  meta.pcp_kv_len_tensor = pcp_kv_len_tensor_.GetView({rows}, 0);
+  Upload(meta.pcp_positions_host, meta.pcp_positions_tensor, stream);
+  Upload(meta.pcp_win_indices_host, meta.pcp_win_indices_tensor, stream);
+  Upload(meta.pcp_kv_len_host, meta.pcp_kv_len_tensor, stream);
 }
 
 }  // namespace ksana_llm

@@ -61,14 +61,8 @@ Status MemAdjusterLayer::ExtractSubMatrix(const Tensor& input_tensor, Tensor& ou
   KLLM_THROW("MemAdjusterLayer::ExtractSubMatrix not supported on Kunlun.");
 }
 
-// FlashDsv4AttentionLayer: Init/Forward/GetWorkspaceSize are implemented in
-// dsv4_swa_attention_layer.cpp (V4.1 Flash); only the PCP/DCP split helpers lack a Kunlun impl.
-Status FlashDsv4AttentionLayer::ForwardWriteOnly(const Dsv4AttentionInputs&, Tensor*) {
-  KLLM_THROW("FlashDsv4AttentionLayer::ForwardWriteOnly not supported on Kunlun.");
-}
-Status FlashDsv4AttentionLayer::ForwardAttendOnly(const Dsv4AttentionInputs&, Tensor&, Tensor*) {
-  KLLM_THROW("FlashDsv4AttentionLayer::ForwardAttendOnly not supported on Kunlun.");
-}
+// FlashDsv4AttentionLayer: Init/Forward/GetWorkspaceSize and the PCP ForwardWriteOnly/ForwardAttendOnly
+// split are implemented in dsv4_swa_attention_layer.cpp (V4.1 Flash), so nothing is stubbed here.
 
 // CompressorLayer: V4 C4/C128 is unsupported; V4.1 C1/C2 is implemented in compressor_layer.cpp.
 Status CompressorLayer::ForwardPrefillC4(const Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*,

@@ -4,6 +4,8 @@
 ==============================================================================*/
 #pragma once
 
+#include <vector>
+
 #include "device/device_context_impl.h"
 #include "device/kunlun/bkcl_utils.h"
 
@@ -36,6 +38,11 @@ struct KunlunDeviceContextExtension {
 
   // BKCL collective communication support
   BKCLParam& GetBKCLParam() { return bkcl_param_; }
+
+  // Lightweight single-communicator init, kept for callers that only need the node-wide comm (no
+  // CP sub-groups) -- mainly single-card (world_size=1) test fixtures, where it no-ops. Real
+  // multi-card production init should go through InitBkclParam below instead, which folds this same
+  // logic in alongside the sub-communicator derivation.
   void SetBKCLUniqueId(const BKCLUniqueId& uid) { bkcl_param_.bkcl_uid = uid; }
   void InitBkcl(int rank, int world_size) {
     bkcl_param_.rank = rank;
@@ -45,6 +52,23 @@ struct KunlunDeviceContextExtension {
       KLLM_LOG_INFO << fmt::format("BKCL init rank {}/{} success", rank, world_size);
     }
   }
+
+  // Unified BKCL init entry point, mirroring NvidiaDeviceContextExtension::InitNcclParam: builds the
+  // node-wide communicator from bkcl_uid (the same work SetBKCLUniqueId()+InitBkcl() above do), then
+  // derives the CP/ATTN_TP sub-communicators when cp_size > 1. This is the entry point
+  // InitDeviceCommunicationCallable::Call uses for real (multi-card) deployments; SetBKCLUniqueId/
+  // InitBkcl stay around only for single-card test fixtures that never need sub-groups.
+  //
+  // Unlike NCCL's ncclCommSplit (one collective call on the existing node communicator), BKCL has no
+  // split primitive, so each disjoint color group needs its own independent bkcl_init_rank() call with
+  // a uid that is unique to that one group -- cp_uids[cp_color]/attn_tp_uids[cp_key] (see
+  // ComputeCpGroupTopology, device/cp_comm_group.h, which is pure integer arithmetic and
+  // device-agnostic). These lists are generated once by IpcFuncWrapper on the master side (one uid per
+  // distinct color, not one per rank) and fanned out to every executor via the existing
+  // InitDeviceCommunication broadcast; ranks outside a given group simply never index past the entries
+  // they need. Empty when the corresponding parallelism is disabled.
+  void InitBkclParam(const BKCLUniqueId& bkcl_uid, const std::vector<BKCLUniqueId>& cp_uids,
+                     const std::vector<BKCLUniqueId>& attn_tp_uids, int attn_tp_size = 1, int cp_size = 1);
 
   // Kunlun does not support multicast/NVLink features
   const bool IsMulticastSupported() const { return false; }

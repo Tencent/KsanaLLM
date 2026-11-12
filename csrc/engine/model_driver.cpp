@@ -64,7 +64,11 @@ void ModelDriver::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wra
   ipc_func_wrapper_ = ipc_func_wrapper;
 }
 
-Status ModelDriver::InitDeviceCommunication() { return ipc_func_wrapper_->InitDeviceCommunication(); }
+Status ModelDriver::InitDeviceCommunication() {
+  return ipc_func_wrapper_->InitDeviceCommunication(
+      static_cast<int>(context_->global->GetAttentionTensorParallelSizeForCp()),
+      static_cast<int>(context_->global->GetContextParallelSize()));
+}
 
 Status ModelDriver::InitCustomCommunication() { return ipc_func_wrapper_->InitCustomCommunication(); }
 

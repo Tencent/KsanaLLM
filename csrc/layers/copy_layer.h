@@ -7,14 +7,15 @@
 
 namespace ksana_llm {
 
-// Device-to-device buffer copy for fp32/fp16/bf16 tensors.
+// Device-to-device buffer copy for fp32/fp16/bf16/int32 tensors.
 //
 // This exists because KUNLUN's xpu_memcpy_async is a DMA-engine submission that is not
 // ordered against the kernel-launch queue even on the same stream: a copy sandwiched
 // between two kernels can read data the producer kernel has not written yet, or land
-// after the consumer kernel already ran (the EAGLE3 aux/chain hidden races). The KUNLUN
-// backend therefore copies by launching a copy KERNEL (XpuCopy/XpuCopy2d); every other
-// backend keeps MemcpyAsync, whose stream ordering is already correct there.
+// after the consumer kernel already ran (the EAGLE3 aux/chain hidden races, and the PCP
+// gather/scatter copies). The KUNLUN backend therefore copies by launching a copy KERNEL
+// (XpuCopy/XpuCopy2d); every other backend keeps MemcpyAsync/Memcpy2DAsync, whose stream
+// ordering is already correct there.
 //
 // Forward picks between two copy shapes at runtime:
 //  - Flat 1-D copy (dst_row_width == 0): copies src's bytes into dst and updates

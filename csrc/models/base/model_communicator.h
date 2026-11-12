@@ -33,8 +33,12 @@
 
 namespace ksana_llm {
 
+#ifdef ENABLE_CUDA
 struct NCCLSubComm;  // Forward declaration from device/nvidia/nccl_utils.h
 class LayerWorkspaceManager;
+#elif defined(ENABLE_KUNLUN)
+struct BKCLSubComm;  // Forward declaration from device/kunlun/bkcl_utils.h
+#endif
 
 // The collective communicator library.
 class ModelCommunicator {
@@ -45,12 +49,22 @@ class ModelCommunicator {
   // The all-gather reduce.
   Status AllGather(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors);
 
-  // The reduce-sum reduce. sub_comm (CUDA only) restricts the collective to a CP ATTN_TP sub-group
-  // instead of the node-wide TP group -- see NCCLParam::attn_tp_comm; nullptr (default) keeps every
-  // existing caller's behavior unchanged. Forces the plain NCCL path (bypasses custom/TRT, which
-  // aren't wired for an arbitrary sub-communicator) whenever non-null, regardless of use_custom.
+  // The reduce-sum reduce. sub_comm (CUDA: NCCLSubComm, Kunlun: BKCLSubComm) restricts the collective
+  // to a CP ATTN_TP sub-group instead of the node-wide TP group -- see NCCLParam::attn_tp_comm /
+  // BKCLParam::attn_tp_comm; nullptr (default) keeps every existing caller's behavior unchanged.
+  // Forces the plain NCCL/BKCL path (bypasses custom/TRT, which aren't wired for an arbitrary
+  // sub-communicator) whenever non-null, regardless of use_custom. Other backends (ACL/TOPS) don't
+  // take this parameter at all yet -- CP is CUDA/Kunlun only today.
+#ifdef ENABLE_CUDA
   Status ReduceSum(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
                    bool is_multi_token_forward, bool use_custom, const NCCLSubComm* sub_comm = nullptr);
+#elif defined(ENABLE_KUNLUN)
+  Status ReduceSum(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
+                   bool is_multi_token_forward, bool use_custom, const BKCLSubComm* sub_comm = nullptr);
+#else
+  Status ReduceSum(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
+                   bool is_multi_token_forward, bool use_custom);
+#endif
 
 #if defined(ENABLE_CUDA) && (defined(HAS_SM120) || defined(HAS_SM120A))
   Status InitializeWorkspace(const std::shared_ptr<LayerWorkspaceManager>& workspace_manager);

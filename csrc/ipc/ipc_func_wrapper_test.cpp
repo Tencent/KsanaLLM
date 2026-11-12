@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -25,14 +26,14 @@
 #include "executor/global_cache_put_worker.h"
 #include "ipc/core/ipc_func_types.h"
 #include "ipc/core/ipc_func_utils.h"
+#include "ipc/functions/create_block_manager.h"
+#include "ipc/functions/get_kv_pool_base_va.h"
 #include "ipc/functions/global_cache_query.h"
 #include "ipc/functions/global_cache_query_done.h"
+#include "ipc/functions/init_device_communication.h"
 #ifdef ENABLE_MULTICAST
 #  include "ipc/functions/init_multicast_communication.h"
 #endif
-#include "ipc/functions/create_block_manager.h"
-#include "ipc/functions/get_kv_pool_base_va.h"
-#include "ipc/functions/init_device_communication.h"
 #include "ipc/functions/pd_v2_compressor_slot.h"
 #include "ipc/functions/reset_pipeline_config.h"
 #include "ipc/ipc_func_wrapper.h"
@@ -66,6 +67,14 @@ class IpcFuncWrapperCommunicationTest : public ::testing::Test {
   void SetUp() override {
 #ifdef ENABLE_CUDA
     nccl_uid = GenerateNCCLUniqueID();
+#elif defined(ENABLE_KUNLUN)
+    // Deliberately NOT a real bkcl_get_unique_id() call: IpcFuncWrapper::InitDeviceCommunication's own
+    // comment warns that it blocks waiting for RDMA network rendezvous even for a single solo call on
+    // a single/misconfigured card, which would hang this entire test binary -- every other TEST_F
+    // sharing this fixture, not just the Kunlun-specific ones below. The serialization-roundtrip tests
+    // below only need SOME fixed 128-byte value to carry through Serialize/Deserialize, not one
+    // actually issued by the BKCL runtime, so a synthetic fill pattern is both sufficient and safe.
+    memset(bkcl_uid.id, 0x5A, sizeof(bkcl_uid.id));
 #endif
   }
 
@@ -75,6 +84,8 @@ class IpcFuncWrapperCommunicationTest : public ::testing::Test {
   const size_t executor_num = 2;
 #ifdef ENABLE_CUDA
   ncclUniqueId nccl_uid;
+#elif defined(ENABLE_KUNLUN)
+  BKCLUniqueId bkcl_uid;
 #endif
 };
 
@@ -422,6 +433,102 @@ TEST(InitMulticastCommunicationCallableTest, UniqueOpIdBranches) {
   context->device->ext->InitNcclParam(dummy_uid);
 }
 #endif
+
+// ============================================================================
+// InitDeviceCommunicationRequest serialization (Kunlun CP sub-comm uids)
+// ============================================================================
+// Covers the per-color uid lists (cp_uids/attn_tp_uids) IpcFuncWrapper::
+// InitDeviceCommunication generates on the master side and broadcasts before any executor calls
+// KunlunDeviceContextExtension::InitBkclParam. BKCL has no ncclCommSplit equivalent, so (unlike the
+// CUDA path, which derives every CP/ATTN_TP sub-communicator from nccl_uid alone) each disjoint
+// color group needs its own independent uid, carried over IPC as one of these lists; a silent
+// Serialize/Deserialize bug here (wrong length, wrong order, bytes dropped) would make InitBkclParam
+// index into the wrong uid for a given rank's color -- exactly the "uid reused/mismatched across
+// groups" failure mode the sub-comm design has to avoid. These are pure struct-level tests: no
+// executor fork, no real bkcl_get_unique_id()/bkcl_init_rank() call, so they run safely regardless of
+// how many cards (if any) this test binary can see.
+#ifdef ENABLE_KUNLUN
+
+namespace {
+BKCLUniqueId MakeTestUid(uint8_t fill_byte) {
+  BKCLUniqueId uid;
+  memset(uid.id, fill_byte, sizeof(uid.id));
+  return uid;
+}
+
+bool UidEq(const BKCLUniqueId& a, const BKCLUniqueId& b) { return memcmp(a.id, b.id, sizeof(a.id)) == 0; }
+}  // namespace
+
+TEST_F(IpcFuncWrapperCommunicationTest, InitDeviceCommunicationRoundtrip_CpDisabled) {
+  // CP disabled: the uid lists are empty, matching how IpcFuncWrapper leaves them when cp_size<=1.
+  // Reuses the fixture's synthetic bkcl_uid (see SetUp()) instead of calling the real BKCL runtime.
+  InitDeviceCommunicationRequest req;
+  req.bkcl_uid = bkcl_uid;
+
+  std::vector<uint8_t> buf(4096);
+  size_t bytes = 0;
+  ASSERT_TRUE(req.Serialize(buf.data(), &bytes).OK());
+
+  InitDeviceCommunicationRequest req2;
+  ASSERT_TRUE(req2.Deserialize(buf.data()).OK());
+
+  EXPECT_TRUE(UidEq(req2.bkcl_uid, req.bkcl_uid));
+  EXPECT_TRUE(req2.cp_uids.empty());
+  EXPECT_TRUE(req2.attn_tp_uids.empty());
+}
+
+TEST_F(IpcFuncWrapperCommunicationTest, InitDeviceCommunicationRoundtrip_CpSubCommUidsDistinctAndOrdered) {
+  // attn_tp_size=3 distinct cp_comm groups, cp_size=2 distinct attn_tp_comm groups -- every uid must
+  // come back byte-identical AND at the same index, since InitBkclParam indexes by
+  // topo.cp_color/topo.cp_key directly into these vectors.
+  InitDeviceCommunicationRequest req;
+  req.bkcl_uid = bkcl_uid;
+  req.cp_uids = {MakeTestUid(0x10), MakeTestUid(0x11), MakeTestUid(0x12)};
+  req.attn_tp_uids = {MakeTestUid(0x20), MakeTestUid(0x21)};
+
+  std::vector<uint8_t> buf(4096);
+  size_t bytes = 0;
+  ASSERT_TRUE(req.Serialize(buf.data(), &bytes).OK());
+
+  InitDeviceCommunicationRequest req2;
+  ASSERT_TRUE(req2.Deserialize(buf.data()).OK());
+
+  EXPECT_TRUE(UidEq(req2.bkcl_uid, req.bkcl_uid));
+  ASSERT_EQ(req2.cp_uids.size(), 3u);
+  ASSERT_EQ(req2.attn_tp_uids.size(), 2u);
+  for (size_t i = 0; i < req.cp_uids.size(); ++i) {
+    EXPECT_TRUE(UidEq(req2.cp_uids[i], req.cp_uids[i])) << "cp_uids[" << i << "] mismatch";
+  }
+  for (size_t i = 0; i < req.attn_tp_uids.size(); ++i) {
+    EXPECT_TRUE(UidEq(req2.attn_tp_uids[i], req.attn_tp_uids[i])) << "attn_tp_uids[" << i << "] mismatch";
+  }
+}
+
+TEST_F(IpcFuncWrapperCommunicationTest, InitDeviceCommunicationRoundtrip_BothUidListsCpEnabled) {
+  // Both roles populated at once, with different, easily-distinguished lengths so a copy/offset bug
+  // that bleeds one list into the other is caught immediately.
+  InitDeviceCommunicationRequest req;
+  req.bkcl_uid = bkcl_uid;
+  req.cp_uids = {MakeTestUid(0x01), MakeTestUid(0x02)};
+  req.attn_tp_uids = {MakeTestUid(0x03), MakeTestUid(0x04), MakeTestUid(0x05)};
+
+  std::vector<uint8_t> buf(4096);
+  size_t bytes = 0;
+  ASSERT_TRUE(req.Serialize(buf.data(), &bytes).OK());
+  // Serialize must report how many bytes it actually wrote (consumed downstream to size the IPC
+  // packet), not leave *bytes untouched.
+  EXPECT_GT(bytes, sizeof(BKCLUniqueId));
+
+  InitDeviceCommunicationRequest req2;
+  ASSERT_TRUE(req2.Deserialize(buf.data()).OK());
+
+  ASSERT_EQ(req2.cp_uids.size(), 2u);
+  ASSERT_EQ(req2.attn_tp_uids.size(), 3u);
+  for (size_t i = 0; i < req.cp_uids.size(); ++i) EXPECT_TRUE(UidEq(req2.cp_uids[i], req.cp_uids[i]));
+  for (size_t i = 0; i < req.attn_tp_uids.size(); ++i) EXPECT_TRUE(UidEq(req2.attn_tp_uids[i], req.attn_tp_uids[i]));
+}
+
+#endif  // ENABLE_KUNLUN
 
 // 为 fork IPC 用例准备独立 shm 名，避免同进程多测复用默认 /ksana_llm_shm_<pid> 互相干扰。
 static void PrepareUniqueIpcShmName(const char* tag) {

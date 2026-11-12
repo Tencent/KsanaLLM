@@ -129,6 +129,8 @@ DeepSeekV41DecoderLayer::DeepSeekV41DecoderLayer(int layer_idx, bool is_moe, Lay
   // PCP: model-wide instance, threaded from CreateLayers (see the header). cp_size is recorded
   // for Forward's cp_active_this_step decision and the AllReduce scope.
   cp_communicator_ = cp_communicator;
+  cp_copy_layer_ = std::make_unique<CopyLayer>();
+  cp_copy_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
   cp_size_ = model_creation_config.attn_config.layer_info.cp_size;
   if (cp_size_ > 1) {
     KLLM_LOG_INFO << fmt::format("DeepSeekV41DecoderLayer[{}]: PCP enabled, cp_size={}", layer_idx, cp_size_);
@@ -165,14 +167,12 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
     PROFILE_EVENT_SCOPE(attn, "attn", forwarding_context.GetCurrentRank());
     MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, attn_t);
     if (cp_active_this_step) {
-      auto& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
       CREATE_BUFFER_SCOPE(cp_hidden_stash, dsv41_attn_buffer_.cp_local_hidden_buffer);
 
       const Tensor full_hidden_view = hidden_buffer_tensors_0[0];
       const size_t hidden_units = full_hidden_view.shape[1];
       cp_hidden_stash[0].shape = full_hidden_view.shape;
-      MemcpyAsync(cp_hidden_stash[0].GetPtr<void>(), full_hidden_view.GetPtr<void>(), full_hidden_view.GetTotalBytes(),
-                  MEMCPY_DEVICE_TO_DEVICE, stream);
+      STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&full_hidden_view, &cp_hidden_stash[0]));
 
       const size_t full_dp_context_tokens = model_input->dp_context_tokens;
       const size_t dp_decode_tokens_now = model_input->dp_decode_tokens;
@@ -189,8 +189,7 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
             cp_hidden_stash[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
         Tensor hidden_decode_dst = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
                                                                       local_dp_context_tokens * hidden_units);
-        MemcpyAsync(hidden_decode_dst.GetPtr<void>(), hidden_decode_src.GetPtr<void>(),
-                    hidden_decode_src.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, stream);
+        STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&hidden_decode_src, &hidden_decode_dst));
       }
 
       Status attn_status;
@@ -226,24 +225,24 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
             cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
         Tensor decode_src = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
                                                                local_dp_context_tokens * hidden_units);
-        MemcpyAsync(decode_park.GetPtr<void>(), decode_src.GetPtr<void>(), decode_src.GetTotalBytes(),
-                    MEMCPY_DEVICE_TO_DEVICE, stream);
+        STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&decode_src, &decode_park));
       }
       Tensor combined_prefill_local = hidden_buffer_tensors_0[0].GetView({local_dp_context_tokens, hidden_units}, 0);
       STATUS_CHECK_RETURN(cp_communicator_->AllGatherKv(combined_prefill_local, cp_full_tensors[0],
                                                         model_input->flash_meta->token_reverse_index,
                                                         model_input->flash_meta->cp_max_rank_tokens));
+      // Copy the gathered full prefill rows back into the trunk; the trunk's shape is restored only after the copy
+      // because the copy re-describes dst with the source's shape.
+      Tensor full_prefill_src = cp_full_tensors[0].GetView({full_dp_context_tokens, hidden_units}, 0);
+      Tensor full_prefill_dst = hidden_buffer_tensors_0[0].GetView({full_dp_context_tokens, hidden_units}, 0);
+      STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&full_prefill_src, &full_prefill_dst));
       hidden_buffer_tensors_0[0].shape = full_hidden_view.shape;
-      MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>(), cp_full_tensors[0].GetPtr<void>(),
-                  full_dp_context_tokens * hidden_units * hidden_buffer_tensors_0[0].GetDTypeSize(),
-                  MEMCPY_DEVICE_TO_DEVICE, stream);
       if (dp_decode_tokens_now > 0) {
         Tensor decode_park =
             cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
         Tensor decode_final_dst = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
                                                                      full_dp_context_tokens * hidden_units);
-        MemcpyAsync(decode_final_dst.GetPtr<void>(), decode_park.GetPtr<void>(), decode_park.GetTotalBytes(),
-                    MEMCPY_DEVICE_TO_DEVICE, stream);
+        STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&decode_park, &decode_final_dst));
       }
     } else {
       STATUS_CHECK_RETURN(mqa_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context,

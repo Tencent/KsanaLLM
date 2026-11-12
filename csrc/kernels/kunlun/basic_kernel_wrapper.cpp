@@ -295,10 +295,13 @@ int XpuCopy2d(xpukernel::Context* ctx, const T* src, T* dst, int64_t m, int64_t 
   return xpukernel::copy2d<xdnn_t<T>>(ctx, xcast(src), xcast_m(dst), m, ldx, ldy, n);
 }
 
+// float16 is int16_t on Kunlun (device_types.h), so int16_t is not instantiated separately.
 template int XpuCopy2d<float16>(xpukernel::Context*, const float16*, float16*, int64_t, int64_t, int64_t, int64_t);
 template int XpuCopy2d<bfloat16>(xpukernel::Context*, const bfloat16*, bfloat16*, int64_t, int64_t, int64_t, int64_t);
 template int XpuCopy2d<float>(xpukernel::Context*, const float*, float*, int64_t, int64_t, int64_t, int64_t);
+template int XpuCopy2d<uint8_t>(xpukernel::Context*, const uint8_t*, uint8_t*, int64_t, int64_t, int64_t, int64_t);
 template int XpuCopy2d<int32_t>(xpukernel::Context*, const int32_t*, int32_t*, int64_t, int64_t, int64_t, int64_t);
+template int XpuCopy2d<int64_t>(xpukernel::Context*, const int64_t*, int64_t*, int64_t, int64_t, int64_t, int64_t);
 
 template <typename T>
 int XpuBroadcast(xpukernel::Context* ctx, const T* src, T* dst, const std::vector<int64_t>& xshape,
@@ -1066,9 +1069,11 @@ int XpuCopy(xpukernel::Context* ctx, const T* x, T* y, int64_t len) {
   return xpukernel::copy<xdnn_t<T>>(ctx, xcast(x), xcast_m(y), len);
 }
 
-template int XpuCopy<float>(xpukernel::Context*, const float*, float*, int64_t);
+// float16 is int16_t on Kunlun (device_types.h), so int16_t is not instantiated separately.
 template int XpuCopy<float16>(xpukernel::Context*, const float16*, float16*, int64_t);
 template int XpuCopy<bfloat16>(xpukernel::Context*, const bfloat16*, bfloat16*, int64_t);
+template int XpuCopy<float>(xpukernel::Context*, const float*, float*, int64_t);
+template int XpuCopy<uint8_t>(xpukernel::Context*, const uint8_t*, uint8_t*, int64_t);
 template int XpuCopy<int32_t>(xpukernel::Context*, const int32_t*, int32_t*, int64_t);
 template int XpuCopy<int64_t>(xpukernel::Context*, const int64_t*, int64_t*, int64_t);
 

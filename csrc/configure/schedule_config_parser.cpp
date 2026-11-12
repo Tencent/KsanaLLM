@@ -330,10 +330,9 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
 #ifdef ENABLE_KUNLUN
   const auto &parallel_config = runtime_config_.parallel_basic_config;
   KLLM_CHECK_WITH_INFO(
-      parallel_config.attn_data_parallel_size <= 1 && parallel_config.attn_cp_size <= 1,
-      fmt::format("Kunlun does not support attention DP or CP: setting.global.attn_data_para_size={}, "
-                  "setting.context_parallel.attn_cp_size={}; set these values to 1",
-                  parallel_config.attn_data_parallel_size, parallel_config.attn_cp_size));
+      parallel_config.attn_data_parallel_size <= 1,
+      fmt::format("Kunlun does not support attention DP: setting.global.attn_data_para_size={}, set these values to 1",
+                  parallel_config.attn_data_parallel_size));
 #endif
   runtime_config_.parallel_basic_config.deployment_mode =
       yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.context_parallel.deployment_mode", 0);

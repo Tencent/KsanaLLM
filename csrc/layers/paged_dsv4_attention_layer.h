@@ -10,6 +10,10 @@
 
 namespace ksana_llm {
 
+#ifdef ENABLE_KUNLUN
+struct Dsv4KunlunPcpScratch;
+#endif
+
 // Paged attention layer for DeepSeek-V4.
 // Handles decode phase with SWA (Sliding Window Attention) +
 // optional extra (C4/C128 compressed paths) K cache.
@@ -19,6 +23,11 @@ class PagedDsv4AttentionLayer : public AttentionLayer {
                       std::shared_ptr<Context> context, int rank) override;
 
   Status Forward(const Dsv4AttentionInputs& inputs, Tensor* output);
+#ifdef ENABLE_KUNLUN
+  // DSpark split-group two-phase path (see the Dsv41Mqa caller). ForwardAttendOnly is not implemented on Kunlun yet.
+  Status ForwardWriteOnly(const Dsv4AttentionInputs& inputs, Tensor* expanded_q_out);
+  Status ForwardAttendOnly(const Dsv4AttentionInputs& inputs, Tensor& expanded_q_in, Tensor* output);
+#endif
 
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
   // sm120 path (vendored flashinfer sparse MLA) needs a mid_out/mid_lse
@@ -44,6 +53,10 @@ class PagedDsv4AttentionLayer : public AttentionLayer {
   Dsv4AttentionCapacity sm120_capacity_;
   size_t sm120_kernel_workspace_bytes_ = 0;
   size_t sm120_q_workspace_bytes_ = 0;
+#endif
+#ifdef ENABLE_KUNLUN
+  // Kunlun two-phase (PCP) attend scratch, shared by layers of one geometry. Created in Init.
+  std::shared_ptr<Dsv4KunlunPcpScratch> kunlun_pcp_scratch_;
 #endif
 };
 

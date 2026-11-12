@@ -11,6 +11,10 @@
 #ifdef ENABLE_CUDA
 #  include "layers/gather_first_dim_layer.h"
 #  include "layers/nccl_all_gather_layer.h"
+#elif defined(ENABLE_KUNLUN)
+#  include "layers/bkcl_all_gather_layer.h"
+#  include "layers/copy_layer.h"
+#  include "layers/gather_first_dim_layer.h"
 #endif
 
 namespace ksana_llm {
@@ -81,6 +85,20 @@ class CpCommunicator {
   // Scratch for AllGatherImpl's pre-collective padding: local's rows get copied here (sized up to
   // max_tokens_per_rank, same bound Reserve sized raw_gather_buffer_'s per-rank block with) whenever
   // local.shape[0] < max_rank_tokens, since local itself may not have that many spare rows to read.
+  Tensor padded_local_buffer_;
+  bool reserved_ = false;
+  Event comm_finish_event_;
+#elif defined(ENABLE_KUNLUN)
+  // Mirrors the CUDA members above exactly; see their comments for the rationale (identical on
+  // Kunlun -- only the collective layer type differs). GatherFirstDimLayer is shared across
+  // backends (kunlun/gather_first_dim_layer.cpp already implements it via XpuIndexSelect).
+  DataType inter_data_type_ = DataType::TYPE_INVALID;
+  std::shared_ptr<BkclAllGatherLayer> bkcl_all_gather_layer_ = nullptr;
+  std::shared_ptr<GatherFirstDimLayer> gather_first_dim_layer_ = nullptr;
+  // Pre-collective padding copy (AllGatherImpl): a copy kernel on Kunlun, see CopyLayer.
+  std::shared_ptr<CopyLayer> copy_layer_ = nullptr;
+  Tensor raw_gather_buffer_;
+  size_t reserved_max_tokens_per_rank_ = 0;
   Tensor padded_local_buffer_;
   bool reserved_ = false;
   Event comm_finish_event_;

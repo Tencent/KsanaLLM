@@ -23,6 +23,9 @@ struct Dsv41MqaLayerMeta {
   int64_t swa_blocks = 0;
 
   uint32_t compress_ratio = 0;
+  // Compressed-KV geometry: compressed tokens per block, and rows per physical block.
+  int64_t compressed_block_token_num = 0;
+  int64_t compressed_rows_per_block = 0;
 
   // Bounded replay maps its below-floor window columns onto this layer's row 0 of the reserved physical SWA
   // block 0. That block is never bound to a request and only this clear writes it, so the row stays zero for the
@@ -50,7 +53,11 @@ struct Dsv41MqaBatchMeta {
   bool prepared = false;
 
   size_t token_num = 0;
-  int window_width = 128;
+  // SWA window width: the single source of the 128-token window shared by Dsv41MqaMeta's window/tail
+  // builders and the SWA attention layers. Must equal dsv4_attn->sliding_window (checked in Init) and
+  // MqaV41SharedAttentionMeta::kSwaSize.
+  static constexpr int kSwaWindow = 128;
+  int window_width = kSwaWindow;
   int64_t max_seq_q = 1;
   int64_t max_seq_kv = 0;
 
@@ -72,7 +79,26 @@ struct Dsv41MqaBatchMeta {
   std::vector<int32_t> window_indices_host;
   std::vector<int32_t> raw_out_loc_host;
   std::vector<int32_t> query_start_loc_host;
+  // Kunlun PCP attend geometry (kunlun-cp contract): cumulative query and prefix lengths over the batch's requests,
+  // and each request's prefix-tail pool positions, kPrefixTailStride entries per request (-1 before the sequence).
+  static constexpr int kPrefixTailStride = kSwaWindow;  // one window of prefix-tail pool rows per request
+  std::vector<int32_t> host_q_lods;
+  std::vector<int32_t> host_prefix_lods;
+  std::vector<int32_t> host_prefix_tail_rows;
   std::vector<int32_t> kv_len_host;
+
+  // Kunlun PCP attend plan of this rank: its zigzag prefill rows, then the decode rows, built per step by
+  // Dsv41MqaMeta::PreparePcp and shared by every layer: the window pool rows and visible length of each local row, its
+  // position, and the request boundaries the rows fall into. Layer-invariant: pool rows are the same in every layer.
+  size_t pcp_rows = 0;
+  int64_t pcp_max_kv = 0;
+  std::vector<int64_t> pcp_positions_host;    // [rows] per-request-relative positions
+  std::vector<int32_t> pcp_win_indices_host;  // [rows, kSwaWindow] window pool rows
+  std::vector<int32_t> pcp_kv_len_host;       // [rows] visible lengths (causal)
+  std::vector<int32_t> pcp_q_lod_host;        // [rows + 1] one query per row
+  Tensor pcp_positions_tensor;                // DEVICE, INT64, [rows]
+  Tensor pcp_win_indices_tensor;              // DEVICE, INT32, [rows, kSwaWindow]
+  Tensor pcp_kv_len_tensor;                   // DEVICE, INT32, [rows]
 };
 
 // Owns the shared storage and per-layer cache geometry. It must outlive meta
@@ -95,6 +121,10 @@ class Dsv41MqaMeta {
   // Enqueues preparation once per Partition; repeated calls are no-ops.
   void Prepare(Dsv41MqaBatchMeta& meta, const Tensor& compressed_cache_ptr_tensor, Stream& stream);
 
+  // Kunlun PCP attend plan of this rank's local rows, prepared with the other per-step metas (the flash builder) when
+  // local_abs_positions is non-empty. Causal batches only.
+  void PreparePcp(Dsv41MqaBatchMeta& meta, const std::vector<int>& local_abs_positions, Stream& stream);
+
  private:
   int64_t PoolRow(const ForwardRequest& request, int position) const;
 
@@ -104,6 +134,10 @@ class Dsv41MqaMeta {
   Tensor window_indices_tensor_;
   Tensor query_start_loc_tensor_;
   Tensor kv_len_tensor_;
+  // PCP attend plan storage (see Dsv41MqaBatchMeta::pcp_*): one row per token of the full set at most.
+  Tensor pcp_positions_tensor_;
+  Tensor pcp_win_indices_tensor_;
+  Tensor pcp_kv_len_tensor_;
 
   std::vector<size_t> swa_layer_offsets_;
   std::vector<Dsv41MqaLayerMeta> layers_;

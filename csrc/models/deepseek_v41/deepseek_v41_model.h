@@ -8,9 +8,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "layers/copy_layer.h"
 #include "layers/dspark_layer.h"
 #ifdef ENABLE_KUNLUN
-#  include "layers/copy_layer.h"
 #  include "layers/gather_first_dim_layer.h"
 #endif
 #include "models/base/attention_meta/attention_meta_creator.h"
@@ -84,6 +84,8 @@ class DeepSeekV41DecoderLayer {
   // Model-wide PCP communicator (constructed/Reserve'd once in DeepSeekV41Model::CreateLayers,
   // shared by every layer -- per-layer instances would re-allocate the CP scratch per layer).
   std::shared_ptr<CpCommunicator> cp_communicator_;
+  // Device-to-device copies on the PCP path (CopyLayer: a copy kernel on KUNLUN, MemcpyAsync elsewhere).
+  std::unique_ptr<CopyLayer> cp_copy_layer_;
   int cp_size_ = 1;
   // The model-wide attn scratch (CP scatter/gather dance buffers included), bound at construction.
   Dsv41AttnBuffer& dsv41_attn_buffer_;
