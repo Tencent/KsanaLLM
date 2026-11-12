@@ -174,6 +174,10 @@ class Sampler {
   float* device_temperatures_;
   int** device_output_tokens_ptrs_;
   float* device_repetition_processor_;
+#ifdef ENABLE_KUNLUN
+  float* device_repetition_workspace_ = nullptr;
+  bool* device_repetition_negative_mask_ = nullptr;
+#endif
   float* device_prob_;
   float** device_prob_ptrs_;
   // BatchShared 采样 gather：本批 req_id → sampling_reqs 下标。CopyProbsOutput 用它把共享位置的概率行定位到源请求。

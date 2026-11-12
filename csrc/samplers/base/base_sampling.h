@@ -36,8 +36,10 @@ struct SamplingDeviceParameter {
   int bs = 0;
   // The max number of input tokens logprobs of reqs.
   int max_input_top_logprobs_num = 0;
-  // Platform-specific kernel context (e.g. xdnn::Context* on Kunlun, nullptr otherwise).
+  // Platform-specific kernel context (xpytorch::xpu::api::Context* on Kunlun, nullptr otherwise).
   void* device_ctx = nullptr;
+  // xdnn::Context* used by infer_ops; only set on Kunlun, nullptr on other backends.
+  void* device_xdnn_ctx = nullptr;
 };
 
 // 将请求的 logprobs 数量 clamp 到词表大小内logprobs_num > vocab_size 会让 topk 的 k 超过词表，越界/Core。

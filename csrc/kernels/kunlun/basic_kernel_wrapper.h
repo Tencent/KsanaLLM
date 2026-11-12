@@ -308,6 +308,11 @@ template <typename T>
 int XpuMulTensor(xpytorch::xpu::api::Context* ctx, const T* x, const T* y, T* z, const std::vector<int64_t>& xshape,
                  bool accumulate = false);
 
+// In-place repetition penalty: negative logits multiply, non-negative logits divide.
+// workspace and negative_mask are preallocated device arrays of length vocab_size.
+int XpuApplyRepetitionPenalty(xpytorch::xpu::api::Context* ctx, float* logits, const float* penalties, float* workspace,
+                              bool* negative_mask, int64_t vocab_size);
+
 // mul_scalar: y[i] = x[i] * other
 template <typename T>
 int XpuMulScalar(xpytorch::xpu::api::Context* ctx, const T* x, T* y, float other, int64_t len);
@@ -315,6 +320,12 @@ int XpuMulScalar(xpytorch::xpu::api::Context* ctx, const T* x, T* y, float other
 // softmax: y = softmax(x) along axis
 template <typename T>
 int XpuSoftmax(xpytorch::xpu::api::Context* ctx, const T* x, T* y, const std::vector<int64_t>& xshape, int64_t axis);
+
+// Apply top-k first, then sample top-p from the renormalized probabilities.
+// workspace holds bs * vocab_size floats; valid holds bs device booleans.
+int XpuBatchTopkSampling(xdnn::Context* ctx, const float* probs, float* workspace, uint32_t* output, bool* valid,
+                         int64_t bs, int64_t vocab_size, int max_top_k, const int* top_ks, const float* top_ps,
+                         uint64_t seed, uint64_t offset);
 
 // Top-k log_softmax of logits[bs, vocab]. Does not write logits. Temperature <= 0
 // leaves the row unscaled (greedy). logprobs/token_ids are host buffers of length bs * k.

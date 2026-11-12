@@ -275,8 +275,8 @@ template int XpuGatedGelu<bfloat16>(xpukernel::Context*, const bfloat16*, const 
 template <typename T, typename TID>
 int XpuEmbeddingLookup(xpukernel::Context* ctx, const TID* input_ids, const T* weight, T* output, int64_t token_num,
                        int64_t hidden_units, int64_t vocab_size) {
-  return xpukernel::embedding<xdnn_t<T>, TID>(ctx, xcast(weight), input_ids, xcast_m(output), vocab_size,
-                                                  hidden_units, token_num, /*padding_idx=*/-1);
+  return xpukernel::embedding<xdnn_t<T>, TID>(ctx, xcast(weight), input_ids, xcast_m(output), vocab_size, hidden_units,
+                                              token_num, /*padding_idx=*/-1);
 }
 
 template int XpuEmbeddingLookup<float>(xpukernel::Context*, const int32_t*, const float*, float*, int64_t, int64_t,
@@ -522,10 +522,10 @@ int XpuFcFusionXbf16Swiglu(xdnn::Context* ctx, const void* a_xbf16, const float*
   auto* y_ptr = xcast_m(y);
   const int64_t n_out = n / 2;
 
-  const xblas::NdScaleTensor<2, const xbfloat16, const float> a{
-      a_ptr, nullptr, {m, k}, {k, 1}, a_scale, {1, k}, {m, 1}, {1, 1}};
-  const xblas::NdScaleTensor<2, const xbfloat16, const float> b{
-      b_ptr, nullptr, {n, k}, {k, 1}, b_scale, {n, k}, {1, 1}, {1, 1}};
+  const xblas::NdScaleTensor<2, const xbfloat16, const float> a{a_ptr,   nullptr, {m, k}, {k, 1},
+                                                                a_scale, {1, k},  {m, 1}, {1, 1}};
+  const xblas::NdScaleTensor<2, const xbfloat16, const float> b{b_ptr,   nullptr, {n, k}, {k, 1},
+                                                                b_scale, {n, k},  {1, 1}, {1, 1}};
   const xblas::FcFusionTensor<const xdnn_bf16> c{y_ptr, nullptr, m, n_out, n_out, false};
   xblas::FcFusionTensor<xdnn_bf16> d{y_ptr, nullptr, m, n_out, n_out, false};
   const xblas::FcFusionEpilogueV3<float> epilogue{xdnn::Activation_t::SWISH_GLU, nullptr, nullptr, nullptr};
@@ -1088,6 +1088,22 @@ template int XpuMulTensor<float16>(xpukernel::Context*, const float16*, const fl
 template int XpuMulTensor<bfloat16>(xpukernel::Context*, const bfloat16*, const bfloat16*, bfloat16*,
                                     const std::vector<int64_t>&, bool);
 
+int XpuApplyRepetitionPenalty(xpukernel::Context* ctx, float* logits, const float* penalties, float* workspace,
+                              bool* negative_mask, int64_t vocab_size) {
+  // Match XSGLANG's torch.where(logits < 0, logits * penalties, logits / penalties).
+  const std::vector<int64_t> shape{vocab_size};
+  auto logits_tensor = MakeXmlirTensorNd(logits, shape, xdnn_pytorch::ScalarType::kfloat32);
+  auto mask_tensor = MakeXmlirTensorNd(negative_mask, shape, xdnn_pytorch::ScalarType::kbool);
+  const auto zero = xdnn_pytorch::Scalar::create<float>(0.0f);
+  int ret = xdnn_pytorch::lt_scalar(ctx, logits_tensor, zero, mask_tensor);
+  if (ret != 0) return ret;
+  ret = XpuMulTensor<float>(ctx, logits, penalties, workspace, shape);
+  if (ret != 0) return ret;
+  ret = xpukernel::div_tensor<float>(ctx, logits, penalties, logits, shape, shape);
+  if (ret != 0) return ret;
+  return XpuWhereSelf<float>(ctx, negative_mask, shape, workspace, logits, logits, shape);
+}
+
 template <typename T>
 int XpuMulScalar(xpukernel::Context* ctx, const T* x, T* y, float other, int64_t len) {
   return xpukernel::mul_scalar<xdnn_t<T>>(ctx, xcast(x), xcast_m(y), other, len);
@@ -1106,6 +1122,23 @@ template int XpuSoftmax<float>(xpukernel::Context*, const float*, float*, const 
 template int XpuSoftmax<float16>(xpukernel::Context*, const float16*, float16*, const std::vector<int64_t>&, int64_t);
 template int XpuSoftmax<bfloat16>(xpukernel::Context*, const bfloat16*, bfloat16*, const std::vector<int64_t>&,
                                   int64_t);
+
+int XpuBatchTopkSampling(xdnn::Context* ctx, const float* probs, float* workspace, uint32_t* output, bool* valid,
+                         int64_t bs, int64_t vocab_size, int max_top_k, const int* top_ks, const float* top_ps,
+                         uint64_t seed, uint64_t offset) {
+  // LaunchSampling binds both the producer xpytorch context and this xdnn context to the supplied Stream.
+  // GetXdnnContext selects a prebound context for the secondary stream; shared context use must be serialized.
+  // Thus ctx->xpu_stream is also the stream producing probs and uploading sampling parameters.
+  // Like XSGLANG, wait for those writes before infer_ops reads. This blocks the host until all prior work
+  // on that stream completes, on every top-k sampling call; it is not merely a kernel-queue flush.
+  int ret = xpu_wait(ctx->xpu_stream);
+  if (ret != 0) return ret;
+  ret = infer_ops::top_k_renorm_probs<float, int32_t>(ctx, probs, workspace, bs, vocab_size, max_top_k, top_ks);
+  if (ret != 0) return ret;
+  return infer_ops::top_k_top_p_sampling_from_prob<float, int32_t>(ctx, workspace, reinterpret_cast<int32_t*>(output),
+                                                                   valid, bs, vocab_size, max_top_k, 1.0f, seed, offset,
+                                                                   /*deterministic=*/true, top_ks, top_ps);
+}
 
 int XpuCalcLogprobs(xpukernel::Context* ctx, const float* logits, const float* temperatures, int vocab_size, int bs,
                     int logprobs_num, float* logprobs, int64_t* token_ids) {

@@ -751,8 +751,7 @@ TEST_F(SamplerTest, GatherTokenIdProbsTest) {
 #if defined(ENABLE_CUDA) || defined(ENABLE_DCU) || defined(ENABLE_KUNLUN)
   SamplingRequest sample_req = GetSamlingRequest();
 
-  // temperature=1.0 -> use_temperature is false -> both backends softmax without scaling
-  // (KUNLUN's XpuSoftmax ignores temperature; CUDA gets a null temperature pointer).
+  // temperature=1.0 -> use_temperature is false -> both backends softmax without scaling.
   sample_req.sampling_config->temperature = 1.0f;
   sample_req.sampling_config->logprobs_num = 0;
 

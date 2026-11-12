@@ -5,6 +5,7 @@
 #ifdef ENABLE_CUDA
 #  include <curand_kernel.h>
 #  include <nccl.h>
+
 #  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/gather/gather.h"
 #  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/samplers/copy_elements.cuh"
 #  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/samplers/decoding_common.h"
@@ -12,14 +13,14 @@
 #  include "device/nvidia/nccl_utils.h"
 #  include "kernels/nvidia/kernel_wrapper.h"
 #  include "layers/nvidia/replace_last_token.h"
-#endif
-#ifdef ENABLE_KUNLUN
+#elif defined(ENABLE_KUNLUN)
+#  include <xpu/refactor/xpukernel_aten.h>
+
 #  include "device/kunlun/bkcl_utils.h"
 #  include "device/kunlun/kunlun_device_context_impl.h"
 #  include "kernels/index_select_1d.h"
 #  include "kernels/kunlun/basic_kernel_wrapper.h"
-#endif
-#ifdef ENABLE_DCU
+#elif defined(ENABLE_DCU)
 #  include "kernels/hygon/kernel_wrapper.h"
 #endif
 
@@ -77,6 +78,8 @@ Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, const int r
     aligned_memory_queue.Add(device_token_map_buffer_, max_logits_num);
   }
 #ifdef ENABLE_KUNLUN
+  aligned_memory_queue.Add(device_repetition_workspace_, batch_schedule_config_.max_vocab_size);
+  aligned_memory_queue.Add(device_repetition_negative_mask_, batch_schedule_config_.max_vocab_size);
   aligned_memory_queue.Add(device_identity_slot_map_, max_logits_num);  // build-ahead identity slot_map (ring use)
   // Build-ahead (Phase 1) ring, [1 + 2*max_batch_size] int64. Allocated only when build-ahead
   // passed the startup gate; otherwise it stays nullptr and every ring path (WriteRing /
@@ -284,7 +287,8 @@ void Sampler::ApplyRepetitionPenalty(float* logits, std::vector<int>* input_toke
 #elif defined(ENABLE_KUNLUN)
   {
     auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(GetXpuKernelCtxPtr(context_->device.get(), stream));
-    XpuMulTensor<float>(xpuctx, logits, device_repetition_processor_, logits, {static_cast<int64_t>(vocab_size)});
+    XPU_CHECK(XpuApplyRepetitionPenalty(xpuctx, logits, device_repetition_processor_, device_repetition_workspace_,
+                                        device_repetition_negative_mask_, vocab_size));
   }
 #endif
 }
@@ -580,8 +584,7 @@ Status Sampler::SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_r
       CalcLogprobs(device_logits + (offset + sampling_index) * vocab_size, device_temperatures_ptr, vocab_size, 1,
                    universal_logprobs_num, logprobs.data(), token_ids.data());
 #  else
-      auto* xpuctx =
-          static_cast<xpytorch::xpu::api::Context*>(GetXpuKernelCtxPtr(context_->device.get(), stream));
+      auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(GetXpuKernelCtxPtr(context_->device.get(), stream));
       const int logprob_ret =
           XpuCalcLogprobs(xpuctx, device_logits + (offset + sampling_index) * vocab_size, device_temperatures_ptr,
                           vocab_size, 1, universal_logprobs_num, logprobs.data(), token_ids.data());
@@ -780,8 +783,7 @@ void Sampler::SamplingParameterToDevice(bool use_top_k, bool use_top_p, bool use
 
 Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sampling_reqs,
                                                 SamplingDeviceParameter& sampling_device_parameter,
-                                                float*& device_logits, Stream& stream, size_t slot,
-                                                RunMode run_mode) {
+                                                float*& device_logits, Stream& stream, size_t slot, RunMode run_mode) {
   PROFILE_EVENT_SCOPE(PrepareDeviceLogitsAndParameter, "PrepareDeviceLogitsAndParameter", rank_);
   // Validate the whole batch before modifying logits or submitting device work.
   for (auto& req : sampling_reqs) {
@@ -880,12 +882,14 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
     }
   }
 
-  // top_p and temperature are applyed on the logits after softmax.
+  // Temperature scales each row of logits before softmax; top_p is applied to the resulting probabilities.
+  // When logits_softmax is true, topk_sampling reuses these normalized probabilities without another softmax.
   sampling_device_parameter.logits_softmax |= use_top_p | use_temperature;
   sampling_device_parameter.logits_softmax &= (sampling_device_parameter.max_input_top_logprobs_num == 0);
   SamplingParameterToDevice(use_top_k, use_top_p, use_temperature, sampling_device_parameter, stream, slot);
   return Status();
 }
+
 void Sampler::SelectTopkTokens(const SamplingDeviceParameter& sampling_device_parameter, float* const device_logits,
                                Stream& stream, size_t slot, RunMode run_mode) {
   if (!sampling_device_parameter.do_sampling) {
@@ -1132,10 +1136,12 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
   }
   float* device_logits = nullptr;
   SamplingDeviceParameter sampling_device_parameter;
-  auto& compute_stream = context_->device->GetPrimaryComputeStream();
-  sampling_device_parameter.device_ctx = GetXpuKernelCtxPtr(context_->device.get(), compute_stream);
-  STATUS_CHECK_RETURN(PrepareDeviceLogitsAndParameter(sampling_reqs, sampling_device_parameter, device_logits,
-                                                      stream, slot, run_mode));
+  sampling_device_parameter.device_ctx = GetXpuKernelCtxPtr(context_->device.get(), stream);
+#ifdef ENABLE_KUNLUN
+  sampling_device_parameter.device_xdnn_ctx = GetDeviceCtxPtr(context_->device.get(), stream);
+#endif
+  STATUS_CHECK_RETURN(
+      PrepareDeviceLogitsAndParameter(sampling_reqs, sampling_device_parameter, device_logits, stream, slot, run_mode));
 
   STATUS_CHECK_RETURN(
       SamplingAndCalcLogprobs(sampling_reqs, device_logits, sampling_device_parameter, stream, slot, run_mode));
@@ -1154,9 +1160,16 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
 #elif defined(ENABLE_KUNLUN)
     {
       auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(GetXpuKernelCtxPtr(context_->device.get(), stream));
-      int64_t bs = static_cast<int64_t>(sampling_device_parameter.bs);
-      int64_t vocab = static_cast<int64_t>(sampling_device_parameter.vocab_size_padded);
-      XpuSoftmax<float>(xpuctx, device_logits, device_logits, {bs, vocab}, /*axis=*/1);
+      const int64_t bs = sampling_device_parameter.bs;
+      const int64_t vocab_size = sampling_device_parameter.vocab_size_padded;
+      if (sampling_device_parameter.device_temperatures != nullptr) {
+        const int ret =
+            xpytorch::xpu::api::div_tensor<float>(xpuctx, device_logits, sampling_device_parameter.device_temperatures,
+                                                  device_logits, {bs, vocab_size}, {bs, 1});
+        if (ret != 0) return Status(RET_RUNTIME_FAILED, fmt::format("Temperature scaling failed ret={}", ret));
+      }
+      const int ret = XpuSoftmax<float>(xpuctx, device_logits, device_logits, {bs, vocab_size}, /*axis=*/1);
+      if (ret != 0) return Status(RET_RUNTIME_FAILED, fmt::format("XpuSoftmax failed ret={}", ret));
     }
 #else
     KLLM_THROW("Softmax is not supported on NPU.");
@@ -1192,7 +1205,7 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
         sampling_req.logprobs->emplace_back();
       } else {
         const size_t row_base = sampling_req.logits_offset;
-        for (int i = 0; i < sampling_req.logits_custom_length; ++i) {
+        for (size_t i = 0; i < sampling_req.logits_custom_length; ++i) {
           sampling_req.logprobs->emplace_back(
               input_top_logprobs_res[row_base + i].begin(),
               input_top_logprobs_res[row_base + i].begin() + sampling_req.input_top_logprobs_num);
@@ -1242,13 +1255,13 @@ Status Sampler::FinalizeSampling(std::vector<SamplingRequest>& sampling_reqs,
   return Status();
 }
 
-Status Sampler::Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream, size_t slot,
-                         RunMode run_mode) {
+Status Sampler::Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream, size_t slot, RunMode run_mode) {
   PROFILE_EVENT_SCOPE(Sampling_, fmt::format("Sampling_{}", rank_), rank_);
   std::vector<std::vector<float>> probs_output;
   STATUS_CHECK_RETURN(LaunchSampling(sampling_reqs, stream, probs_output, slot, run_mode));
   return FinalizeSampling(sampling_reqs, probs_output);
 }
+
 void Sampler::ApplyTokenBitmaskSelective(float* logits, void* bitmask_data, int vocab_size,
                                          const std::vector<size_t>& logits_offsets, Stream& stream) {
   if (logits_offsets.empty()) return;
@@ -1258,7 +1271,6 @@ void Sampler::ApplyTokenBitmaskSelective(float* logits, void* bitmask_data, int 
                  << ", num_requests=" << logits_offsets.size() << ", bitmask_stride=" << bitmask_stride;
 
 #ifdef ENABLE_CUDA
-
   // Apply bitmask to each grammar-enabled request individually
   for (size_t i = 0; i < logits_offsets.size(); ++i) {
     float* request_logits = logits + logits_offsets[i] * vocab_size;
