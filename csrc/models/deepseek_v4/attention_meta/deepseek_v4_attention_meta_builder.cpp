@@ -33,9 +33,7 @@ void DeepSeekV4FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Shared
     PrepareFlashMla(dsv4_meta.mla, dsv4_meta.dsa, *shared_meta.GetMLA(), *shared_meta.GetDSA(), standard_meta, config_);
   }
   if (meta.use_cache && config_.model_config.dsa != nullptr) {
-    // DCP is rejected for DeepSeek-V4 (see deepseek_v4_model.cpp's guard); apply_dcp_filter=false
-    // matches the prefill/flash convention regardless.
-    PrepareStoreOutLoc(dsv4_meta.dsa, *shared_meta.GetDSA(), meta, config_, /*apply_dcp_filter=*/false);
+    PrepareStoreOutLoc(dsv4_meta.dsa, *shared_meta.GetDSA(), meta, config_);
     PrepareDSAExpandedBlockTable(dsv4_meta.dsa, *shared_meta.GetDSA(), meta, config_);
   }
   // CSA2 之后带 DSA 的 dsv4 不再准备 chunked-KV；纯 MLA（dsa == nullptr）仍按块打包。
@@ -73,10 +71,7 @@ void DeepSeekV4PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, Shared
     PrepareFlashMla(dsv4_meta.mla, dsv4_meta.dsa, *shared_meta.GetMLA(), *shared_meta.GetDSA(), standard_meta, config_);
   }
   if (config_.model_config.dsa != nullptr) {
-    // DCP is rejected for DeepSeek-V4 (see deepseek_v4_model.cpp's guard); apply_dcp_filter=true is
-    // a no-op then, matching the decode/paged convention for when that guard is ever lifted.
-    PrepareStoreOutLoc(dsv4_meta.dsa, *shared_meta.GetDSA(), meta, config_, /*apply_dcp_filter=*/true,
-                       meta.dcp_mtp_token_index);
+    PrepareStoreOutLoc(dsv4_meta.dsa, *shared_meta.GetDSA(), meta, config_);
     PrepareDSAExpandedBlockTable(dsv4_meta.dsa, *shared_meta.GetDSA(), meta, config_);
   }
   if (config_.model_config.dsv4_attn != nullptr) {

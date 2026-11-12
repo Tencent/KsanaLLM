@@ -26,41 +26,25 @@ class TopKLayer : public BaseLayer {
                       std::shared_ptr<Context> context, int rank) override;
 
   // Simplified V2 entry used by FlashSparseMlaIndexer: scores, seq_lens, page_table, metadata, output.
-  // raw_indices_output: optional. When non-null, filled with the pre-page-table logical position
-  // of each selected top-K entry (TopKMode::DUAL_OUTPUT), needed by the DCP cross-rank top-K merge
-  // (see DcpCommunicator::MergeDcpTopK). -1 for unfilled slots, matching `output`'s own -1 padding.
   Status Forward(const Tensor* scores, const Tensor* seq_lens, const Tensor* page_table, const Tensor* metadata,
-                 Tensor* output, const Tensor* batch_indices = nullptr, const LayerExecContext& exec_ctx = {},
-                 Tensor* raw_indices_output = nullptr);
+                 Tensor* output, const Tensor* batch_indices = nullptr, const LayerExecContext& exec_ctx = {});
 
   // Dispatch entry used by PagedSparseMlaIndexer: always delegates to ForwardV2.
   // workspace is accepted for API compatibility but unused (metadata is the scratch buffer).
-  // raw_indices_output: optional. When non-null, filled with the pre-page-table logical position
-  // of each selected top-K entry (TopKMode::DUAL_OUTPUT), needed by the DCP cross-rank top-K merge
-  // (see DcpCommunicator::MergeDcpTopK). -1 for unfilled slots, matching `output`'s own -1 padding.
   Status ForwardDispatch(const Tensor* scores, const Tensor* row_starts, const Tensor* row_ends,
                          const Tensor* page_table, const Tensor* workspace, const Tensor* metadata, Tensor* output,
-                         const Tensor* batch_indices = nullptr, const LayerExecContext& exec_ctx = {},
-                         Tensor* raw_indices_output = nullptr);
+                         const Tensor* batch_indices = nullptr, const LayerExecContext& exec_ctx = {});
 
   // V2 path: workspace is accepted but unused; metadata is the actual scratch buffer.
-  // raw_indices_output: see ForwardDispatch's doc comment.
   Status ForwardV2(const Tensor* scores, const Tensor* seq_lens, const Tensor* page_table, const Tensor* workspace,
                    int64_t workspace_stride_bytes, const Tensor* metadata, Tensor* output,
-                   const Tensor* batch_indices = nullptr, const LayerExecContext& exec_ctx = {},
-                   Tensor* raw_indices_output = nullptr);
+                   const Tensor* batch_indices = nullptr, const LayerExecContext& exec_ctx = {});
 
   // KPool path: pool-level radix top-K for the NSA kpool indexer.
   Status ForwardKPool(const Tensor* scores, const Tensor* lengths, const Tensor* seq_lens, const Tensor* page_table,
                       Tensor* output, const Tensor* batch_indices = nullptr, const LayerExecContext& exec_ctx = {});
 
-  // No longer read anywhere (ForwardDispatch always uses the V2 DUAL_OUTPUT mode for raw indices
-  // now) -- kept only to avoid touching its one caller's call site in this change; candidate for
-  // removal in a follow-up cleanup.
-  void SetUseV2(bool v) { use_v2_ = v; }
-
  private:
-  bool use_v2_ = true;
   uint32_t k_ = 512;
   uint32_t page_bits_ = 4;
   uint32_t pool_size_ = 1;

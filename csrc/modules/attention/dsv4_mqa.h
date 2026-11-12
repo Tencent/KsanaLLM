@@ -136,17 +136,6 @@ struct Dsv4AttnBuffer {
   // hidden/residual back to full-sequence rows; reused sequentially for both. Zero-sized when
   // cp_size <= 1.
   TensorBuffer* cp_full_attn_output_buffer = nullptr;
-
-  // dspark_group_expanded_q_buffer: DCP+DSpark two-phase split scratch (see
-  // PagedDsv4AttentionLayer::ForwardWriteOnly/ForwardAttendOnly's doc comments and memory
-  // project_cp_pcp_verification_checklist.md §56.0). Holds one DSpark split group's worth of
-  // kMinNumHeads=64-wide expanded Q (one row per split position of the SAME request), written by
-  // ForwardWriteOnly and consumed by ForwardAttendOnly only after every split in the group has
-  // written its own row -- unlike the PCP cp_full/cp_local_expanded_q_buffer pair above, a DSpark
-  // group never needs scatter-to-local (every split in the group is attended by this same rank).
-  // Reused sequentially across groups within a step (processed one group at a time), so sized for
-  // just one group's worst case, not the whole step's decode batch.
-  TensorBuffer* dspark_group_expanded_q_buffer = nullptr;
 };
 
 /*
@@ -188,7 +177,7 @@ class Dsv4Mqa {
   // model_input->dp_context_tokens would deadlock the ranks that do have tokens.
   Status Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
                  ForwardingContext& forwarding_context, std::shared_ptr<CpCommunicator> cp_communicator = nullptr,
-                 std::shared_ptr<DcpCommunicator> dcp_communicator = nullptr, bool cp_collective_active = false);
+                 bool cp_collective_active = false);
 
   // Pre-allocate dsv4_attn_buffer. Called once during model creation.
   static Status CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
@@ -200,9 +189,7 @@ class Dsv4Mqa {
                           MqaAttentionMeta& mqa_input_info, Tensor& q_tensor, Tensor& kv_tensor, Tensor& attn_output,
                           Tensor& topk_indices_tensor, Tensor& layer_kv_cache_ptr,
                           Tensor& layer_swa_kv_cache_ptr_tensor, size_t token_count, size_t token_offset,
-                          size_t q_stride, size_t kv_stride,
-                          std::shared_ptr<DcpCommunicator> dcp_communicator = nullptr, int dcp_rank = 0,
-                          Tensor* dcp_global_topk_positions = nullptr);
+                          size_t q_stride, size_t kv_stride);
 
   // PCP (prefill context parallelism) only: flash-prefill attention split into a full-sequence write
   // phase (every CP rank's gathered new tokens, writing this rank's own physical SWA/extra pool) and
@@ -220,23 +207,6 @@ class Dsv4Mqa {
                             Tensor& full_topk_indices, Tensor& attn_output, Tensor& layer_kv_cache_ptr,
                             Tensor& layer_swa_kv_cache_ptr_tensor, size_t full_token_count, size_t local_token_count,
                             ForwardingContext& forwarding_context);
-
-  // DCP (decode context parallelism) + DSpark only: a DSpark split group's two-phase write/attend
-  // split -- see PagedDsv4AttentionLayer::ForwardWriteOnly/ForwardAttendOnly's doc comments and
-  // memory project_cp_pcp_verification_checklist.md §56.0 for why DSpark's noncausal "every split
-  // sees the same complete window" contract needs every split's KV written before any split's
-  // attend runs, unlike causal MTP's existing per-split write-then-attend-immediately order (which
-  // Dsv4Mqa::Forward's grouping leaves untouched -- see its is_dspark_pass check). model_input's
-  // page_metas[group_start, group_end) is one request's N split positions (dcp_mtp_token_index =
-  // 0..N-1), q_tensor/kv_tensor/attn_output/topk_indices_tensor are the step's shared buffers
-  // (sliced here the same way RunDsv4Attention slices them for a single meta), and
-  // group_token_offset is this group's starting row in those shared buffers.
-  Status RunDsv4AttentionDSparkGroup(ModelInput& model_input, size_t group_start, size_t group_end,
-                                     MqaSharedAttentionMeta& mqa_shared, Tensor& q_tensor, Tensor& kv_tensor,
-                                     Tensor& attn_output, Tensor& topk_indices_tensor, Tensor& layer_kv_cache_ptr,
-                                     size_t group_token_offset, size_t q_stride, size_t kv_stride,
-                                     std::shared_ptr<DcpCommunicator> dcp_communicator, int dcp_rank,
-                                     ForwardingContext& forwarding_context);
 
   // ── Q path ──────────────────────────────────────────────────────────────────
   // wqkv_a: [hidden_size → q_lora_rank + head_dim], replicated
@@ -284,8 +254,6 @@ class Dsv4Mqa {
   // from MultiHeadLatentAttention's split with its own decoder layer.
   int cp_size_ = 1;
   int cp_rank_ = 0;
-  int dcp_size_ = 1;
-  int dcp_rank_ = 0;
 
   // Q-side CP localization of the C4 indexer is enabled iff CP is active. DSV4 never uses the
   // hierarchical indexer, so this matches PrepareFlashIndexer's `cp_size > 1 && !hierarchical` gate;

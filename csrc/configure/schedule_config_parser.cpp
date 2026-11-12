@@ -317,17 +317,14 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
   runtime_config_.parallel_basic_config.expert_parallel_size =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.expert_para_size", 1);
   runtime_config_.parallel_basic_config.attn_cp_size =
-      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.attn_cp_size", 1);
-  runtime_config_.parallel_basic_config.dcp_size =
-      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.dcp_size", 1);
+      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.context_parallel.attn_cp_size", 1);
 #ifdef ENABLE_KUNLUN
   const auto &parallel_config = runtime_config_.parallel_basic_config;
   KLLM_CHECK_WITH_INFO(
-      parallel_config.attn_data_parallel_size <= 1 && parallel_config.attn_cp_size <= 1 &&
-          parallel_config.dcp_size <= 1,
-      fmt::format("Kunlun does not support attention DP, CP or DCP: setting.global.attn_data_para_size={}, "
-                  "setting.global.attn_cp_size={}, setting.global.dcp_size={}; set these values to 1",
-                  parallel_config.attn_data_parallel_size, parallel_config.attn_cp_size, parallel_config.dcp_size));
+      parallel_config.attn_data_parallel_size <= 1 && parallel_config.attn_cp_size <= 1,
+      fmt::format("Kunlun does not support attention DP or CP: setting.global.attn_data_para_size={}, "
+                  "setting.context_parallel.attn_cp_size={}; set these values to 1",
+                  parallel_config.attn_data_parallel_size, parallel_config.attn_cp_size));
 #endif
   runtime_config_.parallel_basic_config.deployment_mode =
       yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.context_parallel.deployment_mode", 0);
@@ -517,59 +514,22 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
   // GlobalContext exists, so the width is recomputed here; at runtime take it from
   // GlobalContext::GetAttentionTensorParallelSizeForCp() instead of re-deriving it.
   const size_t attn_cp_size = runtime_config_.parallel_basic_config.attn_cp_size;
-  const size_t dcp_size = runtime_config_.parallel_basic_config.dcp_size;
-  if (attn_cp_size == 0 || dcp_size == 0) {
-    KLLM_THROW(fmt::format("attn_cp_size {} and dcp_size {} should > 0", attn_cp_size, dcp_size));
+  if (attn_cp_size == 0) {
+    KLLM_THROW(fmt::format("attn_cp_size {} should > 0", attn_cp_size));
   }
-  if (attn_cp_size > 1 || dcp_size > 1) {
+  if (attn_cp_size > 1) {
     // CP+DP is not supported yet: attn_tensor_parallel_size is derived as tp/dp while the CP
     // group topology derives it as tp/cp, so the two disagree once both are > 1. Reject the
     // combination up front instead of building an ambiguous rank topology.
     KLLM_CHECK_WITH_INFO(
         runtime_config_.parallel_basic_config.attn_data_parallel_size == 1,
-        fmt::format("attn_data_parallel_size {} is not supported together with attn_cp_size {}/dcp_size {} yet "
+        fmt::format("attn_data_parallel_size {} is not supported together with attn_cp_size {} yet "
                     "(attn_tp_size semantics under CP+DP is undefined); please set attn_data_para_size to 1",
-                    runtime_config_.parallel_basic_config.attn_data_parallel_size, attn_cp_size, dcp_size));
+                    runtime_config_.parallel_basic_config.attn_data_parallel_size, attn_cp_size));
     const size_t tp_size = runtime_config_.parallel_basic_config.tensor_parallel_size;
     KLLM_CHECK_WITH_INFO(
         tp_size % attn_cp_size == 0,
         fmt::format("tensor_parallel_size {} must be divisible by attn_cp_size {}", tp_size, attn_cp_size));
-    const size_t attn_tp_size_for_cp = tp_size / attn_cp_size;
-    // PCP and DCP cannot be combined. DCP classifies requests by attn_dp_group_id = rank / dcp_size
-    // (ModelInput::PrepareInputIds) while PCP forms its groups by cp_key = (rank % block) / attn_tp
-    // (ComputeCpGroupTopology) -- two different partitions of the same ranks. With both enabled the
-    // constraint below forces dcp_size == tp_size / attn_cp_size, i.e. dcp_size < tp_size and
-    // attn_cp_size > 1, so there are always attn_cp_size request groups while every PCP group spans
-    // several of them. A PCP group then holds ranks with different dp_context_tokens, so the ones
-    // without prefill work skip CpCommunicator's collectives while the others block in them -- a
-    // hang, not an error. Confirmed by running tp4/cp2/dcp2: all ranks stalled for 594s until killed,
-    // with no assertion or failure log. Rejected here because no configuration of this combination
-    // can work, not merely because it is unimplemented.
-    KLLM_CHECK_WITH_INFO(
-        !(attn_cp_size > 1 && dcp_size > 1),
-        fmt::format("attn_cp_size {} and dcp_size {} cannot both be > 1; PCP and DCP partition the ranks differently "
-                    "(cp_key vs rank/dcp_size), so a PCP group would span several DCP request groups and its "
-                    "collectives would deadlock",
-                    attn_cp_size, dcp_size));
-    // DCP must not change head sharding (see GlobalContext::GetAttentionWeightShardSize): rank r
-    // still computes head shard r % attn_tp_size_for_cp, and each DCP group is a block of dcp_size
-    // consecutive ranks. For every head of a request to be computed by exactly one rank in its DCP
-    // group, that block's head shards {(g*dcp + i) % attn_tp : i < dcp} must be all of
-    // [0, attn_tp) exactly once -- fewer ranks leaves some heads never computed (their shard lives
-    // in another DCP group, which is busy with a different request), and more ranks recomputes
-    // shards. Both bounds force equality, which also makes the block start a multiple of attn_tp, so
-    // the groups line up with head shards automatically.
-    // Guarded on dcp_size > 1: with DCP off this whole constraint is vacuous, and requiring the
-    // equality unconditionally would reject every existing pure-PCP config (e.g. tp4/cp2/dcp1,
-    // where attn_tp_size_for_cp is 2 but dcp_size is 1).
-    if (dcp_size > 1) {
-      KLLM_CHECK_WITH_INFO(
-          dcp_size == attn_tp_size_for_cp,
-          fmt::format("dcp_size {} must equal attn_tp_size (tensor_parallel_size {} / attn_cp_size {} = {}); a DCP "
-                      "group has to span exactly the ATTN_TP head shards, otherwise some heads of a request have no "
-                      "rank in its group computing them",
-                      dcp_size, tp_size, attn_cp_size, attn_tp_size_for_cp));
-    }
     // decode_grouping == 1 only makes sense with CP: without it the routing groups collapse to a
     // single full batch and the flag is silently ignored.
     KLLM_CHECK_WITH_INFO(
@@ -974,7 +934,6 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.min_flexible_cache_num", 0);
   cache_manager_config_.block_token_num = block_manager_config_.device_allocator_config.block_token_num;
   cache_manager_config_.tensor_para_size = runtime_config_.parallel_basic_config.tensor_parallel_size;
-  cache_manager_config_.dcp_size = runtime_config_.parallel_basic_config.dcp_size;
   cache_manager_config_.enable_prefix_caching =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_auto_prefix_cache", false);
   cache_manager_config_.enable_non_contiguous_swa_mode = yaml_reader.GetScalar<bool>(

@@ -58,8 +58,8 @@ Dsv4Mqa::Dsv4Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_con
   // unchanged.
   atp_size_ = attn_config.layer_info.tensor_para_size;
   // Mirrors DeepSeekV4DecoderLayer::dp_grouping_active_: compact layout / all_gather merge only hold
-  // for add-card (dcp<=1 && cp>1 && decode_grouping==1); other configs keep the full-batch layout.
-  dp_grouping_active_ = (attn_config.layer_info.cp_size > 1 && attn_config.layer_info.dcp_size <= 1 &&
+  // for add-card (cp>1 && decode_grouping==1); other configs keep the full-batch layout.
+  dp_grouping_active_ = (attn_config.layer_info.cp_size > 1 &&
                          creation_context.runtime_config.parallel_basic_config.decode_grouping == 1);
 
   // ── Dimension fields ────────────────────────────────────────────────────────
@@ -73,8 +73,6 @@ Dsv4Mqa::Dsv4Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_con
   o_local_groups_ = dsv4_attn_config.o_groups / atp_size_;
   cp_size_ = model_creation_config.attn_config.layer_info.cp_size;
   cp_rank_ = model_creation_config.attn_config.layer_info.cp_rank;
-  dcp_size_ = model_creation_config.attn_config.layer_info.dcp_size;
-  dcp_rank_ = model_creation_config.attn_config.layer_info.dcp_rank;
 
   // ── compress_ratio ───────────────────────────────────────────────────────────
   KLLM_CHECK_WITH_INFO(layer_idx >= 0 && layer_idx < static_cast<int>(dsv4_attn_config.compress_ratios.size()),
@@ -360,22 +358,12 @@ Status Dsv4Mqa::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreation
   dsv4_attn_buffer.cp_full_attn_output_buffer = buffer_mgr->CreateBufferTensor(
       "dsv4_attn_buffer.cp_full_attn_output_buffer", {cp_full_tokens * hidden_units}, weight_type);
 
-  // DCP+DSpark two-phase split group scratch (see Dsv4AttnBuffer::dspark_group_expanded_q_buffer's
-  // doc comment). Reused sequentially across groups, so sized for one group's worst case: the
-  // largest a request's own split count (dcp_mtp_token_index range) can be, i.e. the same draft-
-  // token-count bound GetKVCacheOffsetCapacity already uses for the analogous per-request verify
-  // bucket. Zero when MTP/EAGLE3/DSpark are all disabled, matching the other DCP-only buffers above.
-  const size_t max_dspark_group_size = GetDecodeTokenNumThreshold();
-  dsv4_attn_buffer.dspark_group_expanded_q_buffer = buffer_mgr->CreateBufferTensor(
-      "dsv4_attn_buffer.dspark_group_expanded_q_buffer", {max_dspark_group_size * kMinNumHeads * head_dim},
-      weight_type);
-
   return Status();
 }
 
 Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
                         ForwardingContext& forwarding_context, std::shared_ptr<CpCommunicator> cp_communicator,
-                        std::shared_ptr<DcpCommunicator> dcp_communicator, bool cp_collective_active) {
+                        bool cp_collective_active) {
   const int rank = forwarding_context.GetCurrentRank();
   const auto& x_tensors = hidden_buffer_tensors_0;  // [T, hidden_size]
   const size_t total_tokens = x_tensors[0].shape[0];
@@ -633,8 +621,6 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
       STATUS_CHECK_RETURN(c4_indexer_->Forward(
           c4_indexer_x_input, c4_indexer_q_a_input, /*workspace*/ cp_full_workspace_tensors[0],
           cp_full_q_indexer_tensors, full_topk_indices, forwarding_context,
-          /*dcp_raw_topk_indices=*/nullptr, /*dcp_local_topk_scores=*/nullptr,
-          /*dcp_global_topk_positions=*/nullptr, /*dcp_communicator=*/nullptr,
           CpLocalIndexerEnabled() ? &dp_x : nullptr, CpLocalIndexerEnabled() ? &q_a_tensors[0] : nullptr));
       // full_topk_indices' decode rows (appended past full_context_tokens, see
       // c4_indexer_x_input/c4_indexer_q_a_input's comment) are this rank's OWN decode retrieval
@@ -668,11 +654,7 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
       CREATE_BUFFER_SCOPE(q_indexer_tensors, dsv4_attn_buffer_.q_indexer_buffer);
       STATUS_CHECK_RETURN(c4_indexer_->Forward(
           dp_x, q_a_tensors[0],
-          /*workspace*/ hidden_buffer_tensors_1[0], q_indexer_tensors, topk_indices_tensor, forwarding_context,
-          /*dcp_raw_topk_indices=*/dcp_communicator != nullptr ? &mqa_shared.dcp_raw_topk_indices_tensor : nullptr,
-          /*dcp_local_topk_scores=*/dcp_communicator != nullptr ? &mqa_shared.dcp_local_topk_scores_tensor : nullptr,
-          /*dcp_global_topk_positions=*/
-          dcp_communicator != nullptr ? &mqa_shared.dcp_global_topk_positions_tensor : nullptr, dcp_communicator));
+          /*workspace*/ hidden_buffer_tensors_1[0], q_indexer_tensors, topk_indices_tensor, forwarding_context));
     }
   }
 
@@ -805,8 +787,7 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
           flash_dsv4_attention_layer_.get(), *model_input->flash_meta, flash_mqa, q_tensors[0], kv_a_tensor,
           attn_output, topk_indices_tensor, model_input->shared_attention_meta->GetStandard()->layer_kv_cache_ptr,
           mqa_shared.layer_swa_cache_buffer_ptr_tensor, dp_context_tokens,
-          /*token_offset*/ 0, q_stride, kv_stride, dcp_communicator, dcp_rank_,
-          &mqa_shared.dcp_global_topk_positions_tensor));
+          /*token_offset*/ 0, q_stride, kv_stride));
 
       // Post-copy: buffer → pool (layer portion)  (dst_offset = layer's byte offset in pool block)
       if (!flash_mqa.swa_post_copy_src_host.empty()) {
@@ -818,99 +799,60 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
           flash_dsv4_attention_layer_.get(), *model_input->flash_meta, flash_mqa, q_tensors[0], kv_a_tensor,
           attn_output, topk_indices_tensor, model_input->shared_attention_meta->GetStandard()->layer_kv_cache_ptr,
           mqa_shared.layer_swa_kv_cache_ptr_tensor, dp_context_tokens,
-          /*token_offset*/ 0, q_stride, kv_stride, dcp_communicator, dcp_rank_,
-          &mqa_shared.dcp_global_topk_positions_tensor));
+          /*token_offset*/ 0, q_stride, kv_stride));
     }
   }
 
   if (dp_decode_tokens > 0) {
     size_t skip_tokens = dp_context_tokens;
-    // DSpark's noncausal contract (every split position of a request must see the SAME, complete
-    // window) only applies to a kDSpark forward pass -- causal MTP (kNextN/kMain) splits keep the
-    // per-meta write-then-attend-immediately order below, which already gives split k exactly the
-    // causal "positions <= k" window it needs (see memory
-    // project_cp_pcp_verification_checklist.md §56.0). model_input->run_mode is the only signal
-    // available here: DeepSeekV4DSparkLayer::Forward reuses the SAME decoder layer (and so the
-    // SAME Dsv4Mqa instance) as the main kMain forward for dspark_target_layer_ids layers, without
-    // threading run_mode through its own Forward() call.
-    const bool is_dspark_pass = (model_input->run_mode == RunMode::kDSpark);
 
     size_t i = 0;
     while (i < model_input->page_metas.size()) {
       auto& first_meta = *model_input->page_metas[i];
 
-      // A DCP+DSpark split group: a contiguous run of page_metas for the SAME request, each one
-      // split position (dcp_mtp_token_index >= 0; see AttentionMetaCreator::BuildAttentionMetas).
-      size_t group_end = i + 1;
-      if (is_dspark_pass && first_meta.dcp_mtp_token_index >= 0) {
-        while (group_end < model_input->page_metas.size()) {
-          auto& next_meta = *model_input->page_metas[group_end];
-          if (next_meta.dcp_mtp_token_index < 0 || next_meta.dp_reqs.front() != first_meta.dp_reqs.front()) {
-            break;
-          }
-          ++group_end;
-        }
-      }
+      // Fast path: ordinary decode, or a causal-MTP split -- unchanged single-phase call.
+      auto& paged_mqa = static_cast<DeepSeekV4PagedAttentionMeta&>(first_meta).mqa;
+      const size_t current_tokens = first_meta.total_dp_input_ids_len;
 
-      if (group_end == i + 1) {
-        // Fast path: ordinary decode, or a causal-MTP split -- unchanged single-phase call.
-        auto& paged_mqa = static_cast<DeepSeekV4PagedAttentionMeta&>(first_meta).mqa;
-        const size_t current_tokens = first_meta.total_dp_input_ids_len;
+      if (paged_mqa.has_non_contiguous_swa) {
+        // Mirror the flash has_non_contiguous_swa branch above: the kernel must read/write the
+        // buffer (addressed by GetSwaBufferTokenPos' buffer-slot numbering, which PrepareOutLoc /
+        // PrepareBlockIndicesAndTopkLengths already produced into this meta's out_loc / block
+        // indices), not the pool -- passing the pool pointer here while out_loc holds buffer slot
+        // numbers made the kernel read/write essentially random pool bytes (same slot number,
+        // wrong physical space), which is exactly why output was correct on some calls and
+        // garbage on others: whatever request happened to size the buffer determined how far off
+        // the (mis-sized) pool access landed.
+        const void* swa_pool_base = first_meta.dp_reqs[0]->swa_block_base_addr;
+        void** real_layer_ptrs = mqa_shared.layer_swa_kv_cache_ptr_tensor.GetPtr<void*>() + 2;
+        const size_t layer_offset =
+            reinterpret_cast<size_t>(real_layer_ptrs[local_layer_idx_]) - reinterpret_cast<size_t>(swa_pool_base);
+        const size_t per_layer = static_cast<size_t>(mqa_shared.per_layer_swa_block_size);
+        auto& compute_stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
 
-        if (paged_mqa.has_non_contiguous_swa) {
-          // Mirror the flash has_non_contiguous_swa branch above: the kernel must read/write the
-          // buffer (addressed by GetSwaBufferTokenPos' buffer-slot numbering, which PrepareOutLoc /
-          // PrepareBlockIndicesAndTopkLengths already produced into this meta's out_loc / block
-          // indices), not the pool -- passing the pool pointer here while out_loc holds buffer slot
-          // numbers made the kernel read/write essentially random pool bytes (same slot number,
-          // wrong physical space), which is exactly why output was correct on some calls and
-          // garbage on others: whatever request happened to size the buffer determined how far off
-          // the (mis-sized) pool access landed.
-          const void* swa_pool_base = first_meta.dp_reqs[0]->swa_block_base_addr;
-          void** real_layer_ptrs = mqa_shared.layer_swa_kv_cache_ptr_tensor.GetPtr<void*>() + 2;
-          const size_t layer_offset =
-              reinterpret_cast<size_t>(real_layer_ptrs[local_layer_idx_]) - reinterpret_cast<size_t>(swa_pool_base);
-          const size_t per_layer = static_cast<size_t>(mqa_shared.per_layer_swa_block_size);
-          auto& compute_stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
-
-          if (!paged_mqa.swa_pre_copy_src_host.empty()) {
-            BatchMemoryD2D(paged_mqa.swa_pre_copy_src_tensor, paged_mqa.swa_pre_copy_dst_tensor, layer_offset,
-                           /*dst_offset*/ 0, per_layer, compute_stream);
-          }
-
-          STATUS_CHECK_RETURN(RunDsv4Attention<PagedDsv4AttentionLayer>(
-              paged_dsv4_attention_layer_.get(), first_meta, paged_mqa, q_tensors[0], kv_a_tensor, attn_output,
-              topk_indices_tensor, model_input->shared_attention_meta->GetStandard()->layer_kv_cache_ptr,
-              mqa_shared.layer_swa_cache_buffer_ptr_tensor, current_tokens, skip_tokens, q_stride, kv_stride,
-              dcp_communicator, dcp_rank_, &mqa_shared.dcp_global_topk_positions_tensor));
-
-          if (!paged_mqa.swa_post_copy_src_host.empty()) {
-            BatchMemoryD2D(paged_mqa.swa_post_copy_src_tensor, paged_mqa.swa_post_copy_dst_tensor,
-                           /*src_offset*/ 0, layer_offset, per_layer, compute_stream);
-          }
-        } else {
-          STATUS_CHECK_RETURN(RunDsv4Attention<PagedDsv4AttentionLayer>(
-              paged_dsv4_attention_layer_.get(), first_meta, paged_mqa, q_tensors[0], kv_a_tensor, attn_output,
-              topk_indices_tensor, model_input->shared_attention_meta->GetStandard()->layer_kv_cache_ptr,
-              mqa_shared.layer_swa_kv_cache_ptr_tensor, current_tokens, skip_tokens, q_stride, kv_stride,
-              dcp_communicator, dcp_rank_, &mqa_shared.dcp_global_topk_positions_tensor));
+        if (!paged_mqa.swa_pre_copy_src_host.empty()) {
+          BatchMemoryD2D(paged_mqa.swa_pre_copy_src_tensor, paged_mqa.swa_pre_copy_dst_tensor, layer_offset,
+                         /*dst_offset*/ 0, per_layer, compute_stream);
         }
 
-        skip_tokens += current_tokens;
-        i = group_end;
-        continue;
+        STATUS_CHECK_RETURN(RunDsv4Attention<PagedDsv4AttentionLayer>(
+            paged_dsv4_attention_layer_.get(), first_meta, paged_mqa, q_tensors[0], kv_a_tensor, attn_output,
+            topk_indices_tensor, model_input->shared_attention_meta->GetStandard()->layer_kv_cache_ptr,
+            mqa_shared.layer_swa_cache_buffer_ptr_tensor, current_tokens, skip_tokens, q_stride, kv_stride));
+
+        if (!paged_mqa.swa_post_copy_src_host.empty()) {
+          BatchMemoryD2D(paged_mqa.swa_post_copy_src_tensor, paged_mqa.swa_post_copy_dst_tensor,
+                         /*src_offset*/ 0, layer_offset, per_layer, compute_stream);
+        }
+      } else {
+        STATUS_CHECK_RETURN(RunDsv4Attention<PagedDsv4AttentionLayer>(
+            paged_dsv4_attention_layer_.get(), first_meta, paged_mqa, q_tensors[0], kv_a_tensor, attn_output,
+            topk_indices_tensor, model_input->shared_attention_meta->GetStandard()->layer_kv_cache_ptr,
+            mqa_shared.layer_swa_kv_cache_ptr_tensor, current_tokens, skip_tokens, q_stride, kv_stride));
       }
 
-      // Two-phase path: a DSpark noncausal split group of (group_end - i) members, exactly one
-      // request each. See RunDsv4AttentionDSparkGroup's doc comment.
-      STATUS_CHECK_RETURN(RunDsv4AttentionDSparkGroup(
-          *model_input, i, group_end, mqa_shared, q_tensors[0], kv_a_tensor, attn_output, topk_indices_tensor,
-          model_input->shared_attention_meta->GetStandard()->layer_kv_cache_ptr, skip_tokens, q_stride, kv_stride,
-          dcp_communicator, dcp_rank_, forwarding_context));
-      for (size_t j = i; j < group_end; ++j) {
-        skip_tokens += model_input->page_metas[j]->total_dp_input_ids_len;
-      }
-      i = group_end;
+      skip_tokens += current_tokens;
+      ++i;
     }
   }
 
@@ -991,8 +933,7 @@ Status Dsv4Mqa::RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta&
                                  MqaAttentionMeta& mqa_input_info, Tensor& q_tensor, Tensor& kv_tensor,
                                  Tensor& attn_output, Tensor& topk_indices_tensor, Tensor& layer_kv_cache_ptr,
                                  Tensor& layer_swa_kv_cache_ptr_tensor, size_t token_count, size_t token_offset,
-                                 size_t q_stride, size_t kv_stride, std::shared_ptr<DcpCommunicator> dcp_communicator,
-                                 int dcp_rank, Tensor* dcp_global_topk_positions) {
+                                 size_t q_stride, size_t kv_stride) {
   Tensor current_q = q_tensor.GetView({token_count, q_stride}, token_offset * q_stride);
   Tensor current_kv = kv_tensor.GetView({token_count, kv_stride}, token_offset * kv_stride);
   Tensor current_output = attn_output.GetView({token_count, q_stride}, token_offset * q_stride);
@@ -1007,7 +948,6 @@ Status Dsv4Mqa::RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta&
 
   // Declare here so lifetime spans past the if-blocks below
   Tensor c4_extra_indices_view;
-  Tensor c4_dcp_global_positions_view;
 
   Dsv4AttentionInputs inputs;
   inputs.rotary_embedding_pos = &model_input_info.rotary_embedding_pos;
@@ -1028,28 +968,6 @@ Status Dsv4Mqa::RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta&
     } else {  // compress_ratio_ == 128
       inputs.extra_indices = &mqa_input_info.c128_block_indices_tensor;
       inputs.extra_topk_length = &mqa_input_info.c128_topk_lengths_tensor;
-      // C128: the kernel emitted GLOBAL LOGICAL chunk ids (one per column) into a separate tensor,
-      // so the DCP filter can drop chunks owned by other ranks and localize the rest.
-      if (mqa_input_info.c128_global_positions_tensor.GetElementNumber() > 0) {
-        inputs.dcp_extra_global_positions = &mqa_input_info.c128_global_positions_tensor;
-      }
-    }
-  }
-  if (dcp_communicator != nullptr) {
-    inputs.dcp_communicator = dcp_communicator.get();
-    inputs.dcp_rank = dcp_rank;
-    // Both compressed-KV read paths localize their global positions through the same per-request
-    // block table of the main KV pool (see InvokeFilterDcpTopKToLocalSlots).
-    inputs.extra_block_table = &model_input_info.block_table;
-    // Flash-only indirection (see Dsv4AttentionInputs::dcp_batch_indices); empty/unpopulated on
-    // the paged (decode) path, where PagedDsv4AttentionLayer never reads this field.
-    inputs.dcp_batch_indices = &model_input_info.dcp_batch_indices;
-    // C4: reuse the cross-rank merge output slice for this request group.
-    if (compress_ratio_ == 4 && dcp_global_topk_positions != nullptr &&
-        dcp_global_topk_positions->GetElementNumber() > 0) {
-      c4_dcp_global_positions_view = dcp_global_topk_positions->GetView(
-          {token_count, dcp_global_topk_positions->shape[1]}, token_offset * dcp_global_topk_positions->shape[1]);
-      inputs.dcp_extra_global_positions = &c4_dcp_global_positions_view;
     }
   }
   STATUS_CHECK_RETURN(attention_layer->Forward(inputs, &current_output));
@@ -1062,131 +980,11 @@ Status Dsv4Mqa::RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta&
 template Status Dsv4Mqa::RunDsv4Attention<FlashDsv4AttentionLayer>(FlashDsv4AttentionLayer*, StandardAttentionMeta&,
                                                                    MqaAttentionMeta&, Tensor&, Tensor&, Tensor&,
                                                                    Tensor&, Tensor&, Tensor&, size_t, size_t, size_t,
-                                                                   size_t, std::shared_ptr<DcpCommunicator>, int,
-                                                                   Tensor*);
+                                                                   size_t);
 template Status Dsv4Mqa::RunDsv4Attention<PagedDsv4AttentionLayer>(PagedDsv4AttentionLayer*, StandardAttentionMeta&,
                                                                    MqaAttentionMeta&, Tensor&, Tensor&, Tensor&,
                                                                    Tensor&, Tensor&, Tensor&, size_t, size_t, size_t,
-                                                                   size_t, std::shared_ptr<DcpCommunicator>, int,
-                                                                   Tensor*);
-
-Status Dsv4Mqa::RunDsv4AttentionDSparkGroup(ModelInput& model_input, size_t group_start, size_t group_end,
-                                            MqaSharedAttentionMeta& mqa_shared, Tensor& q_tensor, Tensor& kv_tensor,
-                                            Tensor& attn_output, Tensor& topk_indices_tensor,
-                                            Tensor& layer_kv_cache_ptr, size_t group_token_offset, size_t q_stride,
-                                            size_t kv_stride, std::shared_ptr<DcpCommunicator> dcp_communicator,
-                                            int dcp_rank, ForwardingContext& forwarding_context) {
-  constexpr size_t kMinNumHeads = 64;  // matches FlashDsv4AttentionLayer's expanded-Q width
-  const size_t group_size = group_end - group_start;
-
-  CREATE_BUFFER_SCOPE(group_expanded_q_tensors, dsv4_attn_buffer_.dspark_group_expanded_q_buffer);
-  Tensor group_expanded_q = group_expanded_q_tensors[0].GetView({group_size, kMinNumHeads * head_dim_}, 0);
-
-  // has_non_contiguous_swa is identical (true) across every member of the group -- DCP (the only
-  // way a group this large ever forms) always forces it (DetectNonContiguousSwa). Only the
-  // group's first member carries a non-empty pre/post-copy list; PrepareMqaPaged's
-  // swa_buffer_split_cache_* caching reserves the shared SWA buffer region and queues the D2D
-  // copies ONCE per group (k=0), covering every member's shared window -- see its doc comment.
-  auto& first_mqa = static_cast<DeepSeekV4PagedAttentionMeta&>(*model_input.page_metas[group_start]).mqa;
-  const void* swa_pool_base = model_input.page_metas[group_start]->dp_reqs[0]->swa_block_base_addr;
-  void** real_layer_ptrs = mqa_shared.layer_swa_kv_cache_ptr_tensor.GetPtr<void*>() + 2;
-  const size_t layer_offset =
-      reinterpret_cast<size_t>(real_layer_ptrs[local_layer_idx_]) - reinterpret_cast<size_t>(swa_pool_base);
-  const size_t per_layer = static_cast<size_t>(mqa_shared.per_layer_swa_block_size);
-  auto& compute_stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
-
-  if (!first_mqa.swa_pre_copy_src_host.empty()) {
-    BatchMemoryD2D(first_mqa.swa_pre_copy_src_tensor, first_mqa.swa_pre_copy_dst_tensor, layer_offset,
-                   /*dst_offset*/ 0, per_layer, compute_stream);
-  }
-
-  // Phase A: write every member's KV first -- no collective, no attend (see
-  // PagedDsv4AttentionLayer::ForwardWriteOnly's doc comment).
-  size_t token_offset = group_token_offset;
-  for (size_t j = group_start; j < group_end; ++j) {
-    auto& meta_j = *model_input.page_metas[j];
-    auto& mqa_j = static_cast<DeepSeekV4PagedAttentionMeta&>(meta_j).mqa;
-    const size_t tokens_j = meta_j.total_dp_input_ids_len;
-
-    Tensor current_q = q_tensor.GetView({tokens_j, q_stride}, token_offset * q_stride);
-    Tensor current_kv = kv_tensor.GetView({tokens_j, kv_stride}, token_offset * kv_stride);
-    Tensor member_expanded_q = group_expanded_q.GetView({tokens_j, kMinNumHeads * head_dim_},
-                                                        (j - group_start) * kMinNumHeads * head_dim_);
-
-    Dsv4AttentionInputs write_inputs;
-    write_inputs.rotary_embedding_pos = &meta_j.rotary_embedding_pos;
-    write_inputs.q = &current_q;
-    write_inputs.kv = &current_kv;
-    write_inputs.layer_swa_kv_cache = &mqa_shared.layer_swa_cache_buffer_ptr_tensor;
-    write_inputs.raw_out_loc = &mqa_j.raw_out_loc_tensor;
-    STATUS_CHECK_RETURN(paged_dsv4_attention_layer_->ForwardWriteOnly(write_inputs, &member_expanded_q));
-
-    token_offset += tokens_j;
-  }
-
-  // Phase B: attend every member, now that the whole group's KV is visible to all of them.
-  token_offset = group_token_offset;
-  for (size_t j = group_start; j < group_end; ++j) {
-    auto& meta_j = *model_input.page_metas[j];
-    auto& mqa_j = static_cast<DeepSeekV4PagedAttentionMeta&>(meta_j).mqa;
-    const size_t tokens_j = meta_j.total_dp_input_ids_len;
-
-    Tensor current_output = attn_output.GetView({tokens_j, q_stride}, token_offset * q_stride);
-    Tensor member_expanded_q = group_expanded_q.GetView({tokens_j, kMinNumHeads * head_dim_},
-                                                        (j - group_start) * kMinNumHeads * head_dim_);
-
-    // Declared here so lifetime spans the ForwardAttendOnly call below.
-    Tensor c4_extra_indices_view;
-    Tensor c4_dcp_global_positions_view;
-
-    Dsv4AttentionInputs attend_inputs;
-    attend_inputs.rotary_embedding_pos = &meta_j.rotary_embedding_pos;
-    attend_inputs.layer_swa_kv_cache = &mqa_shared.layer_swa_cache_buffer_ptr_tensor;
-    attend_inputs.attn_sink = &attn_sink_weight_;
-    attend_inputs.swa_indices = &mqa_j.swa_block_indices_tensor;
-    if (compress_ratio_ > 0) {
-      attend_inputs.layer_extra_kv_cache = &layer_kv_cache_ptr;
-      if (compress_ratio_ == 4) {
-        c4_extra_indices_view = topk_indices_tensor.GetView({tokens_j, topk_indices_tensor.shape[1]},
-                                                            token_offset * topk_indices_tensor.shape[1]);
-        attend_inputs.extra_indices = &c4_extra_indices_view;
-      } else {  // compress_ratio_ == 128
-        attend_inputs.extra_indices = &mqa_j.c128_block_indices_tensor;
-        attend_inputs.extra_topk_length = &mqa_j.c128_topk_lengths_tensor;
-        if (mqa_j.c128_global_positions_tensor.GetElementNumber() > 0) {
-          attend_inputs.dcp_extra_global_positions = &mqa_j.c128_global_positions_tensor;
-        }
-      }
-    }
-    attend_inputs.dcp_communicator = dcp_communicator.get();
-    attend_inputs.dcp_rank = dcp_rank;
-    attend_inputs.extra_block_table = &meta_j.block_table;
-    if (compress_ratio_ == 4 && mqa_shared.dcp_global_topk_positions_tensor.GetElementNumber() > 0) {
-      c4_dcp_global_positions_view = mqa_shared.dcp_global_topk_positions_tensor.GetView(
-          {tokens_j, mqa_shared.dcp_global_topk_positions_tensor.shape[1]},
-          token_offset * mqa_shared.dcp_global_topk_positions_tensor.shape[1]);
-      attend_inputs.dcp_extra_global_positions = &c4_dcp_global_positions_view;
-    }
-
-    STATUS_CHECK_RETURN(
-        paged_dsv4_attention_layer_->ForwardAttendOnly(attend_inputs, member_expanded_q, &current_output));
-
-    token_offset += tokens_j;
-  }
-
-  // Post-copy after every write in the group has landed (buffer -> pool, "new tokens written this
-  // step" -- see MqaAttentionMeta::swa_post_copy_src_host's doc comment). Doing this once per
-  // group, after the LAST member's write, also fixes a latent gap the pre-fix single-phase loop
-  // had: there, post-copy ran right after the group's first (cache-owning) member's own combined
-  // write+attend call, before any later member in the group had written its KV, so the pool never
-  // received those later writes at all.
-  if (!first_mqa.swa_post_copy_src_host.empty()) {
-    BatchMemoryD2D(first_mqa.swa_post_copy_src_tensor, first_mqa.swa_post_copy_dst_tensor,
-                   /*src_offset*/ 0, layer_offset, per_layer, compute_stream);
-  }
-
-  return Status();
-}
+                                                                   size_t);
 
 Status Dsv4Mqa::RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicator, FlashAttentionMeta& flash_meta,
                                    MqaAttentionMeta& mqa_meta, Tensor& full_q, Tensor& full_kv, Tensor& full_rotary_pos,

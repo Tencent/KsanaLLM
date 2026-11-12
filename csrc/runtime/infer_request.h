@@ -415,14 +415,13 @@ class InferRequest {
 
   // The SWA kv cache blocks for sliding window attention.
   // swa_kv_cache_blocks[i] holds the memory_block_id of the i-th SWA block.
-  // swa_kv_cache_block_idx_offsets[i] is the DCP-scaled virtual SWA index that
-  //   swa_kv_cache_blocks[i] corresponds to (global_idx*dcp_size+sub; dcp_size==1 makes this
-  //   the plain FA block global index).
+  // swa_kv_cache_block_idx_offsets[i] is the virtual SWA index that
+  //   swa_kv_cache_blocks[i] corresponds to (one unit per block_token_num global tokens).
   // Both vectors always have the same length.
   // The covered range must include [max(kv_cached_token_num - sliding_window_size, 0), T].
   std::vector<int> swa_kv_cache_blocks;
 
-  // Per-block virtual SWA index: swa_kv_cache_block_idx_offsets[i] is the DCP-scaled virtual SWA
+  // Per-block virtual SWA index: swa_kv_cache_block_idx_offsets[i] is the virtual SWA
   // index corresponding to swa_kv_cache_blocks[i]. Must have the same length as
   // swa_kv_cache_blocks.
   std::vector<size_t> swa_kv_cache_block_idx_offsets;

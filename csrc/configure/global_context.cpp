@@ -19,12 +19,10 @@ namespace ksana_llm {
 
 GlobalContext::GlobalContext(const size_t tensor_parallel_size, const size_t attn_data_parallel_size,
                              const size_t max_multi_batch_size, std::shared_ptr<Environment> env,
-                             const size_t attn_cp_size, const size_t dcp_size, const int deployment_mode,
-                             const int decode_grouping)
+                             const size_t attn_cp_size, const int deployment_mode, const int decode_grouping)
     : tensor_parallel_size_(tensor_parallel_size),
       attn_data_parallel_size_(attn_data_parallel_size),
       attn_cp_size_(attn_cp_size),
-      dcp_size_(dcp_size),
       deployment_mode_(deployment_mode),
       decode_grouping_(decode_grouping) {
   env_ = env;

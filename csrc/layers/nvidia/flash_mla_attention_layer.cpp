@@ -336,16 +336,6 @@ Status FlashMlaAttentionLayer::Init(const std::vector<std::any>& parameters, con
   max_chunked_kv_tokens_ = runtime_config.max_chunked_kv_tokens;
   STATUS_CHECK_RETURN(AttentionLayer::Init(parameters, runtime_config, context, rank));
 
-  // DCP prefill write-batch compaction scratch (see ForwardT); allocate only when DCP is active to
-  // avoid reserving these buffers on non-DCP runs (they stay unused at dcp_size == 1).
-  if (runtime_config.parallel_basic_config.dcp_size > 1) {
-    dcp_gather_layer_ = std::make_shared<GatherFirstDimLayer>();
-    dcp_gather_layer_->Init({}, runtime_config, context, rank);
-    dcp_prefill_compacted_kv_ =
-        Tensor(MemoryLocation::LOCATION_DEVICE, inter_data_type_, {max_step_token_num_, this->kv_lora_rank_});
-    dcp_prefill_compacted_k_rope_ =
-        Tensor(MemoryLocation::LOCATION_DEVICE, inter_data_type_, {max_step_token_num_, this->qk_rope_head_dim_});
-  }
   return Status();
 }
 
@@ -490,41 +480,17 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
   // must write the full gathered latent using the full per-request offsets (dp_input_offset) rather
   // than this rank's local zigzag-chunk view (dp_prefill_q_offset) -- PCP forbids prefix-cache-hit
   // requests (ModelInput::PrepareCpFlashSlots), so "new tokens to write" is simply every token.
-  if (inputs.dcp_size > 1) {
-    // DCP: write only the tokens this rank owns this step (gathered via dcp_prefill_owned_rows into
-    // the compacted scratch, using local-dense addressing) -- see
-    // ModelInput::PrepareDcpPrefillWriteBatch. Mutually exclusive with cp_active: PCP and DCP
-    // partition the ranks differently, so a PCP group would span several DCP request groups and
-    // deadlock in its collectives. That exclusion is enforced at config-parse time
-    // (ScheduleConfigParser rejects attn_cp_size > 1 && dcp_size > 1), so this branch never runs
-    // together with cp_active.
-    const Tensor& owned_rows = *inputs.dcp_prefill_owned_rows;
-    const int owned_total = static_cast<int>(owned_rows.shape[0]);
-    if (owned_total > 0) {
-      Tensor gathered_kv = dcp_prefill_compacted_kv_;
-      Tensor gathered_k_rope = dcp_prefill_compacted_k_rope_;
-      STATUS_CHECK_RETURN(dcp_gather_layer_->Forward(&kv_buffer, &owned_rows, &gathered_kv));
-      STATUS_CHECK_RETURN(dcp_gather_layer_->Forward(&k_rope_buffer, &owned_rows, &gathered_k_rope));
-      CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::MlaFlashKVCacheCopy<SCALAR_T, CACHE_T, KV_DTYPE>(
-          gathered_kv.GetPtr<SCALAR_T>(), gathered_k_rope.GetPtr<SCALAR_T>(), k_list, k_list,
-          inputs.dcp_prefill_prefix_offsets->GetPtr<size_t>(),
-          inputs.dcp_prefill_local_without_prefix_offsets->GetPtr<size_t>(), kv_cache_offset.GetPtr<int>(),
-          this->block_token_num_, batch_size, owned_total, this->kv_lora_rank_, this->qk_rope_head_dim_, this->k_scale_,
-          this->v_scale_, stream.Get()));
-    }
-  } else {
-    const Tensor& kv_cache_src = cp_active ? *inputs.cp_full_kv_buffer : kv_buffer;
-    const Tensor& k_rope_cache_src = cp_active ? *inputs.cp_full_k_rope_buffer : k_rope_buffer;
-    const Tensor& kv_cache_write_offset = dp_prefill_q_offset;
-    // Under CP, cp_full_kv_buffer holds all new tokens gathered from every rank; its shape[0] is
-    // the total new-token count to write into the KV cache. Without CP, total_q_tokens is correct.
-    const int total_kv_cache_tokens = cp_active ? static_cast<int>(inputs.cp_full_kv_buffer->shape[0]) : total_q_tokens;
-    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::MlaFlashKVCacheCopy<SCALAR_T, CACHE_T, KV_DTYPE>(
-        kv_cache_src.GetPtr<SCALAR_T>(), k_rope_cache_src.GetPtr<SCALAR_T>(), k_list, k_list,
-        dp_input_prefix.GetPtr<size_t>(), kv_cache_write_offset.GetPtr<size_t>(), kv_cache_offset.GetPtr<int>(),
-        this->block_token_num_, batch_size, total_kv_cache_tokens, this->kv_lora_rank_, this->qk_rope_head_dim_,
-        this->k_scale_, this->v_scale_, stream.Get()));
-  }
+  const Tensor& kv_cache_src = cp_active ? *inputs.cp_full_kv_buffer : kv_buffer;
+  const Tensor& k_rope_cache_src = cp_active ? *inputs.cp_full_k_rope_buffer : k_rope_buffer;
+  const Tensor& kv_cache_write_offset = dp_prefill_q_offset;
+  // Under CP, cp_full_kv_buffer holds all new tokens gathered from every rank; its shape[0] is
+  // the total new-token count to write into the KV cache. Without CP, total_q_tokens is correct.
+  const int total_kv_cache_tokens = cp_active ? static_cast<int>(inputs.cp_full_kv_buffer->shape[0]) : total_q_tokens;
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::MlaFlashKVCacheCopy<SCALAR_T, CACHE_T, KV_DTYPE>(
+      kv_cache_src.GetPtr<SCALAR_T>(), k_rope_cache_src.GetPtr<SCALAR_T>(), k_list, k_list,
+      dp_input_prefix.GetPtr<size_t>(), kv_cache_write_offset.GetPtr<size_t>(), kv_cache_offset.GetPtr<int>(),
+      this->block_token_num_, batch_size, total_kv_cache_tokens, this->kv_lora_rank_, this->qk_rope_head_dim_,
+      this->k_scale_, this->v_scale_, stream.Get()));
 
   void* q_nope_rope_ptr = q_nope_rope_tensor.GetPtr<void>();
   void* fp8_work_buffer = this->workspace_buffer_ ? this->workspace_buffer_->template GetPtr<void>() : nullptr;

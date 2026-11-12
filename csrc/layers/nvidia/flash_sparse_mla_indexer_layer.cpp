@@ -17,7 +17,6 @@
 #include "kernels/nvidia/deepseek_deepgemm_wrapper.h"
 #include "kernels/nvidia/kpool_kernel_wrapper.h"
 #include "layers/attention_layer.h"  // For yarn mscale functions and InitYarnRotaryEmbedding
-#include "layers/nvidia/dcp_topk_merge.h"
 #include "layers/topk_layer.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
@@ -204,8 +203,7 @@ static Status ComputeMqaLogits(const FlashMlaInputData<SCALAR_T>& input_data,
 template <typename SCALAR_T>
 static Status SelectTopK(BaseLayer* topk_layer, const FlashMlaInputData<SCALAR_T>& input_data,
                          FlashSparseMlaIndexerLayer::FlashWorkspace& workspace, Tensor& topk_indices, int index_topk,
-                         size_t chunk_start, size_t chunk_size, int64_t dynamic_aligned_seq_len_kv, bool use_kpool,
-                         Tensor* out_raw_topk_indices = nullptr, Tensor* out_local_topk_scores = nullptr) {
+                         size_t chunk_start, size_t chunk_size, int64_t dynamic_aligned_seq_len_kv, bool use_kpool) {
   Tensor scores(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32,
                 {chunk_size, static_cast<size_t>(dynamic_aligned_seq_len_kv)}, workspace.logits_ptr);
   Tensor row_ends_chunk = input_data.cu_seq_len_end_tensor->GetView({chunk_size}, chunk_start);
@@ -215,9 +213,6 @@ static Status SelectTopK(BaseLayer* topk_layer, const FlashMlaInputData<SCALAR_T
   auto* typed = static_cast<TopKLayer*>(topk_layer);
 
   if (use_kpool) {
-    // DCP does not support the kpool (index_kpool > 1) path, mirroring Paged's SelectTopK --
-    // out_raw_topk_indices is expected nullptr here (use_kpool_ requires index_topk == 2048, C4's
-    // DCP path always uses index_topk == 512, so the two never coexist).
     Tensor kpool_seq_lens_chunk = input_data.kpool_seq_lens_tensor->GetView({chunk_size}, chunk_start);
     return typed->ForwardKPool(&scores, &row_ends_chunk, &kpool_seq_lens_chunk, input_data.block_table_tensor,
                                &topk_indices_chunk, &batch_indices_chunk);
@@ -226,22 +221,9 @@ static Status SelectTopK(BaseLayer* topk_layer, const FlashMlaInputData<SCALAR_T
   Tensor topkv2_metadata(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32,
                          {chunk_size + 1, kTopkV2MetadataIntsPerBatch}, workspace.topkv2_metadata_ptr);
 
-  Tensor raw_topk_chunk;
-  if (out_raw_topk_indices != nullptr) {
-    raw_topk_chunk = out_raw_topk_indices->GetView({chunk_size, out_raw_topk_indices->shape[1]},
-                                                   chunk_start * out_raw_topk_indices->shape[1]);
-  }
   STATUS_CHECK_RETURN(typed->Forward(&scores, &row_ends_chunk, input_data.block_table_tensor, &topkv2_metadata,
-                                     &topk_indices_chunk, &batch_indices_chunk, /*exec_ctx=*/{},
-                                     out_raw_topk_indices != nullptr ? &raw_topk_chunk : nullptr));
+                                     &topk_indices_chunk, &batch_indices_chunk, /*exec_ctx=*/{}));
 
-  if (out_raw_topk_indices != nullptr && out_local_topk_scores != nullptr) {
-    Tensor local_scores_chunk = out_local_topk_scores->GetView({chunk_size, out_local_topk_scores->shape[1]},
-                                                               chunk_start * out_local_topk_scores->shape[1]);
-    InvokeGatherTopKScores(scores.GetPtr<float>(), raw_topk_chunk.GetPtr<int32_t>(),
-                          local_scores_chunk.GetPtr<float>(), dynamic_aligned_seq_len_kv,
-                          static_cast<int>(chunk_size), index_topk, input_data.stream);
-  }
   return Status();
 }
 
@@ -425,8 +407,7 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
 
       // 6c. TopK selection over the raw logits.
       SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_, chunk_q_start,
-                           chunk_q_tokens, dynamic_aligned_seq_len_kv, use_kpool_, p.out_raw_topk_indices,
-                           p.out_local_topk_scores);
+                           chunk_q_tokens, dynamic_aligned_seq_len_kv, use_kpool_);
 
       // 6d. Apply hierarchical top-k. Source mode must run after SelectTopK:
       // the block-score kernel repurposes the (now consumed) logits rows in

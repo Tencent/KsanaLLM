@@ -154,15 +154,6 @@ Status PagedDsv4AttentionLayer::Forward(const Dsv4AttentionInputs& inputs, Tenso
   KLLM_THROW("PagedDsv4AttentionLayer::Forward is not implemented on DCU.");
 }
 
-Status PagedDsv4AttentionLayer::ForwardWriteOnly(const Dsv4AttentionInputs& inputs, Tensor* expanded_q_out) {
-  KLLM_THROW("PagedDsv4AttentionLayer::ForwardWriteOnly is not implemented on DCU.");
-}
-
-Status PagedDsv4AttentionLayer::ForwardAttendOnly(const Dsv4AttentionInputs& inputs, Tensor& expanded_q_in,
-                                                  Tensor* output) {
-  KLLM_THROW("PagedDsv4AttentionLayer::ForwardAttendOnly is not implemented on DCU.");
-}
-
 Status FlashMlaAttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                     std::shared_ptr<Context> context, int rank) {
   return BaseLayer::Init(parameters, runtime_config, context, rank);
@@ -327,21 +318,19 @@ Status TopKLayer::Init(const std::vector<std::any>& parameters, const RuntimeCon
 
 Status TopKLayer::Forward(const Tensor* scores, const Tensor* seq_lens, const Tensor* page_table,
                           const Tensor* metadata, Tensor* output, const Tensor* batch_indices,
-                          const LayerExecContext& exec_ctx, Tensor* raw_indices_output) {
+                          const LayerExecContext& exec_ctx) {
   KLLM_THROW("TopKLayer::Forward is not implemented on DCU.");
 }
 
 Status TopKLayer::ForwardDispatch(const Tensor* scores, const Tensor* row_starts, const Tensor* row_ends,
                                   const Tensor* page_table, const Tensor* workspace, const Tensor* metadata,
-                                  Tensor* output, const Tensor* batch_indices, const LayerExecContext& exec_ctx,
-                                  Tensor* raw_indices_output) {
+                                  Tensor* output, const Tensor* batch_indices, const LayerExecContext& exec_ctx) {
   KLLM_THROW("TopKLayer::ForwardDispatch is not implemented on DCU.");
 }
 
 Status TopKLayer::ForwardV2(const Tensor* scores, const Tensor* seq_lens, const Tensor* page_table,
                             const Tensor* workspace, int64_t workspace_stride_bytes, const Tensor* metadata,
-                            Tensor* output, const Tensor* batch_indices, const LayerExecContext& exec_ctx,
-                            Tensor* raw_indices_output) {
+                            Tensor* output, const Tensor* batch_indices, const LayerExecContext& exec_ctx) {
   KLLM_THROW("TopKLayer::ForwardV2 is not implemented on DCU.");
 }
 

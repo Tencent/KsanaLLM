@@ -22,7 +22,6 @@
 #include "kernels/nvidia/deepseek_deepgemm_wrapper.h"
 #include "kernels/nvidia/kpool_kernel_wrapper.h"
 #include "layers/attention_layer.h"  // For yarn mscale functions and InitYarnRotaryEmbedding
-#include "layers/nvidia/dcp_topk_merge.h"
 #include "layers/topk_layer.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"  // For DivRoundUp
@@ -146,21 +145,12 @@ Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   // Paged only params
   max_decode_tokens_per_req_ = std::any_cast<int>(parameters[param_idx++]);
   block_stride_ = runtime_config.attn_backend_config.block_size;
-  dcp_size_ = std::any_cast<int>(parameters[param_idx++]);
 
   // Initialize TopKLayer for shared topk dispatch
   topk_layer_ = std::make_unique<TopKLayer>();
   topk_layer_->Init(
       {static_cast<uint32_t>(index_topk_), static_cast<uint32_t>(compress_ratio_), static_cast<uint32_t>(block_size_)},
       runtime_config, context, rank);
-  if (dcp_size_ > 1) {
-    // The cross-rank indexer top-K merge (DcpCommunicator::MergeDcpTopK) needs the LOGICAL
-    // (pre-page-table) position of each local top-K entry, emitted via TopKLayer::ForwardDispatch's
-    // raw_indices_output (TopKMode::DUAL_OUTPUT in topk_v2.cuh). SetUseV2 no longer gates this --
-    // ForwardDispatch always emits raw_indices_output when a non-null Tensor is passed -- kept as a
-    // no-op call here pending a follow-up cleanup of the dead use_v2_/SetUseV2 plumbing.
-    static_cast<TopKLayer*>(topk_layer_.get())->SetUseV2(false);
-  }
 
   // Initialize RoPE based on data type
   if (rope_head_dim_ > 0) {
@@ -264,8 +254,7 @@ static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data,
 template <typename SCALAR_T>
 static Status SelectTopK(BaseLayer* topk_layer, const PagedMlaInputData<SCALAR_T>& input_data,
                          PagedSparseMlaIndexerLayer::PagedWorkspace& workspace, Tensor& topk_indices, int index_topk,
-                         bool use_kpool, Tensor* out_raw_topk_indices = nullptr,
-                         Tensor* out_local_topk_scores = nullptr) {
+                         bool use_kpool) {
   Tensor scores(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32,
                 {input_data.total_q_tokens, static_cast<size_t>(workspace.dynamic_aligned_max_seq_len)},
                 workspace.logits_ptr);
@@ -283,13 +272,7 @@ static Status SelectTopK(BaseLayer* topk_layer, const PagedMlaInputData<SCALAR_T
   STATUS_CHECK_RETURN(typed->ForwardDispatch(&scores, input_data.cu_seq_len_start_tensor,
                                              input_data.cu_seq_len_end_tensor, input_data.block_table_tensor,
                                              &topkv2_metadata, &topkv2_metadata, &topk_indices,
-                                             /*batch_indices=*/nullptr, /*exec_ctx=*/{}, out_raw_topk_indices));
-  if (out_raw_topk_indices != nullptr && out_local_topk_scores != nullptr) {
-    InvokeGatherTopKScores(scores.GetPtr<float>(), out_raw_topk_indices->GetPtr<int32_t>(),
-                           out_local_topk_scores->GetPtr<float>(),
-                           static_cast<int64_t>(workspace.dynamic_aligned_max_seq_len),
-                           static_cast<int>(input_data.total_q_tokens), index_topk, input_data.stream);
-  }
+                                             /*batch_indices=*/nullptr, /*exec_ctx=*/{}));
   return Status();
 }
 
@@ -446,7 +429,7 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
 
   // Step 5: TopK selection over the raw logits.
   STATUS_CHECK_RETURN(SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_,
-                                           use_kpool_, p.out_raw_topk_indices, p.out_local_topk_scores));
+                                           use_kpool_));
 
   // Step 6: Apply hierarchical top-k. Source mode must run after SelectTopK:
   // the block-score kernel repurposes the (now consumed) logits rows in place

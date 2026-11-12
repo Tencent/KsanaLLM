@@ -70,15 +70,6 @@ Status FlashDsv4AttentionLayer::ForwardAttendOnly(const Dsv4AttentionInputs&, Te
   KLLM_THROW("FlashDsv4AttentionLayer::ForwardAttendOnly not supported on Kunlun.");
 }
 
-// PagedDsv4AttentionLayer: Init/Forward are implemented in dsv4_swa_attention_layer.cpp (V4.1
-// Flash); only the PCP/DCP split helpers lack a Kunlun impl.
-Status PagedDsv4AttentionLayer::ForwardWriteOnly(const Dsv4AttentionInputs&, Tensor*) {
-  KLLM_THROW("PagedDsv4AttentionLayer::ForwardWriteOnly not supported on Kunlun.");
-}
-Status PagedDsv4AttentionLayer::ForwardAttendOnly(const Dsv4AttentionInputs&, Tensor&, Tensor*) {
-  KLLM_THROW("PagedDsv4AttentionLayer::ForwardAttendOnly not supported on Kunlun.");
-}
-
 // CompressorLayer: V4 C4/C128 is unsupported; V4.1 C1/C2 is implemented in compressor_layer.cpp.
 Status CompressorLayer::ForwardPrefillC4(const Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*,
                                         Tensor*, Tensor*, const Tensor*, const Tensor*, const Tensor*, const Tensor*,

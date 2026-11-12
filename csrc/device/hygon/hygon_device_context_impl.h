@@ -50,8 +50,8 @@ class HygonDeviceContextExtension {
   void Destroy();
 
   // Initialize the node communicator. Match the existing CUDA topology inputs;
-  // unsupported CP/DCP sub-communicators fail before submitting RCCL work.
-  void InitNcclParam(ncclUniqueId nccl_uid, int attn_tp_size = 1, int cp_size = 1, int dcp_size = 1);
+  // unsupported CP sub-communicators fail before submitting RCCL work.
+  void InitNcclParam(ncclUniqueId nccl_uid, int attn_tp_size = 1, int cp_size = 1);
 
  private:
   // init hipblas handle

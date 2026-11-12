@@ -10,7 +10,6 @@
 #include "layers/paged_dsv4_attention_layer.h"
 #include "models/base/buffer_manager.h"
 #include "models/communicator/cp_communicator.h"
-#include "models/communicator/dcp_communicator.h"
 #include "models/base/forwarding_context.h"
 #include "models/base/layer_creation_context.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
@@ -67,12 +66,12 @@ class Dsv41Mqa {
            ModelCreationConfig& model_creation_config, Dsv41AttnBuffer& dsv41_attn_buffer);
   ~Dsv41Mqa() = default;
 
-  // cp_communicator/dcp_communicator: model-wide instances threaded from
-  // DeepSeekV41DecoderLayer::Forward; cp_collective_active mirrors Dsv4Mqa::Forward's same
-  // parameter (idle ranks must still join the CP collectives their peers block in).
+  // cp_communicator: model-wide instance threaded from DeepSeekV41DecoderLayer::Forward;
+  // cp_collective_active mirrors Dsv4Mqa::Forward's same parameter (idle ranks must still join the
+  // CP collectives their peers block in).
   Status Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
                  ForwardingContext& forwarding_context, std::shared_ptr<CpCommunicator> cp_communicator = nullptr,
-                 std::shared_ptr<DcpCommunicator> dcp_communicator = nullptr, bool cp_collective_active = false);
+                 bool cp_collective_active = false);
 
   // Pre-allocate dsv41_attn_buffer. Called once during model creation.
   static Status CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
@@ -83,8 +82,7 @@ class Dsv41Mqa {
   Status RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta& model_input_info, MetaT& mqa_input_info,
                           Tensor& q_tensor, Tensor& kv_tensor, Tensor& attn_output, Tensor& topk_indices_tensor,
                           size_t token_count, size_t token_offset, size_t q_stride, size_t kv_stride,
-                          std::shared_ptr<DcpCommunicator> dcp_communicator = nullptr, int dcp_rank = 0,
-                          const Tensor* dcp_global_topk_positions = nullptr, Tensor* layer_kv_cache_ptr = nullptr,
+                          Tensor* layer_kv_cache_ptr = nullptr,
                           Tensor* layer_swa_kv_cache_ptr_tensor = nullptr);
 
 #ifndef ENABLE_KUNLUN
@@ -136,11 +134,9 @@ class Dsv41Mqa {
   // ::ScatterToLocal derives its row stride from the tensor's own GetTotalBytes()/rows.
   DataType kv_cache_dtype_ = DataType::TYPE_INVALID;
 
-  // CP/DCP topology, from attn_config.layer_info (same values as the model-wide communicators).
+  // CP topology, from attn_config.layer_info (same values as the model-wide communicator).
   int cp_size_ = 1;
   int cp_rank_ = 0;
-  int dcp_size_ = 1;
-  int dcp_rank_ = 0;
 
   // Dimension fields derived from model config at construction time
   uint32_t head_dim_;      // qk_nope_head_dim + qk_rope_head_dim

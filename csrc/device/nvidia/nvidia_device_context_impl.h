@@ -65,9 +65,9 @@ class NvidiaDeviceContextExtension {
   void Destroy();
 
   // init nccl handle
-  // attn_tp_size/cp_size/dcp_size default to 1 so the existing call sites (tests in particular)
+  // attn_tp_size/cp_size default to 1 so the existing call sites (tests in particular)
   // keep building a node communicator only; CP sub-groups are derived when they are > 1.
-  void InitNcclParam(ncclUniqueId nccl_uid, int attn_tp_size = 1, int cp_size = 1, int dcp_size = 1);
+  void InitNcclParam(ncclUniqueId nccl_uid, int attn_tp_size = 1, int cp_size = 1);
 
  private:
   // init gpu memory pool

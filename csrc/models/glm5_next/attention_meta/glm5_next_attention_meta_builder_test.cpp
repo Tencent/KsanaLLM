@@ -188,7 +188,6 @@ void PrepareKdaMtpTestBacking(Glm5NextSharedAttentionMeta& shared, size_t state_
   const auto device = MemoryLocation::LOCATION_DEVICE;
   shared.rotary_embedding_pos = Tensor(device, TYPE_INT64, {128});
   shared.rotary_embedding_mask = Tensor(device, TYPE_INT64, {128});
-  shared.dcp_batch_indices = Tensor(device, TYPE_INT32, {128});
   shared.decode_rotary_mask_ones_device = Tensor(device, TYPE_INT64, {128});
   shared.input_length = Tensor(device, TYPE_INT32, {8});
   shared.kv_cache_offset = Tensor(device, TYPE_INT32, {16});
@@ -202,7 +201,7 @@ void PrepareKdaMtpTestBacking(Glm5NextSharedAttentionMeta& shared, size_t state_
   shared.verify_cu_seqlens_tensor = Tensor(device, TYPE_UINT64, {16});
   shared.mamba_state_buffer = Tensor(device, TYPE_BYTES, {8, state_versions, 32});
   shared.layer_mamba_kv_cache_ptr_initialized = true;
-  for (auto* tensor : {&shared.rotary_embedding_pos, &shared.rotary_embedding_mask, &shared.dcp_batch_indices,
+  for (auto* tensor : {&shared.rotary_embedding_pos, &shared.rotary_embedding_mask,
                        &shared.input_length, &shared.kv_cache_offset, &shared.state_indices_tensor,
                        &shared.has_initial_state_tensor, &shared.chunk_offsets_tensor, &shared.chunk_indices_tensor,
                        &shared.state_group_indices_tensor, &shared.commit_dst_indices_tensor,

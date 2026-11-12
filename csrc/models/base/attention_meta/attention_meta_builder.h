@@ -48,10 +48,6 @@ struct AttentionBuilderConfig {
   bool graph_capturing = false;
   int cp_size = 1;
   int cp_rank = 0;
-  // Decode-context-parallel group this rank belongs to; see ComputeDcpTokenOwnership in
-  // model_input.cpp. 1/0 disables DCP-specific branches in the paged (decode) builders.
-  int dcp_size = 1;
-  int dcp_rank = 0;
   // Layers packed into the "kv-cache" block. Includes MTP nextn; excludes EAGLE3 Draft.
   // Zero keeps callers that only set layer_num_on_node on the execution count.
   int layer_num_per_block = 0;
@@ -117,12 +113,6 @@ struct StandardSharedAttentionMeta : public SharedAttentionMeta {
   // sequence -- see ForwardingContext::GetCpTrunkCommunicator.
   Tensor cp_local_abs_positions;
 
-  // Capacity backing StandardAttentionMeta::dcp_batch_indices (see its doc comment). Built by
-  // StandardFlashAttentionMetaBuilder::PrepareFlashRotary alongside rotary_embedding_pos, same
-  // running-offset-view pattern, same per-token granularity. Allocated unconditionally (cheap, like
-  // rotary_embedding_pos) and left unused when dcp_size == 1.
-  Tensor dcp_batch_indices;
-
   Tensor layer_kv_cache_ptr;
   Tensor eagle3_draft_layer_kv_cache_ptr;
   bool layer_kv_cache_ptr_initialized = false;
@@ -137,20 +127,6 @@ struct StandardSharedAttentionMeta : public SharedAttentionMeta {
   Tensor dp_flexible_offset_uint64_tensor;
 
   std::vector<int> input_length_host;
-
-  // Capacity backing PagedAttentionMeta::dcp_write_row_indices/dcp_write_cache_offset/
-  // dcp_write_input_length; same max_batch_size capacity and running-offset-view pattern as
-  // input_length above, since a step's requests split across page_metas the same way. Allocated
-  // unconditionally (cheap, like rotary_embedding_pos) and left at 0 rows when dcp_size == 1.
-  Tensor dcp_write_row_indices;
-  Tensor dcp_write_cache_offset;
-  Tensor dcp_write_input_length;
-  // H2D copy sources for the three tensors above. Must be persistent members, not locals inside
-  // PrepareDcpWriteBatch: MemcpyAsync only enqueues the copy, so a stack vector would be destroyed
-  // before the H2D stream actually reads from it.
-  std::vector<int32_t> dcp_write_row_indices_host;
-  std::vector<int32_t> dcp_write_cache_offset_host;
-  std::vector<int32_t> dcp_write_input_length_host;
 
   // KUNLUN: persistent decode rotary staging buffers (avoid per-step allocation +
   // keep source alive past async H2D since KUNLUN drops the host sync in decode path).

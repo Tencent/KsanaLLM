@@ -33,7 +33,7 @@ DcuGraphEligibility ResolveDcuGraphEligibility(const BaseModelConfig& model, con
   }
   const auto& parallel = runtime.parallel_basic_config;
   if (!standalone || parallel.tensor_parallel_size != 1 || parallel.attn_data_parallel_size != 1 ||
-      parallel.attn_cp_size != 1 || parallel.dcp_size != 1 || runtime.mtp_step_num != 0 ||
+      parallel.attn_cp_size != 1 || runtime.mtp_step_num != 0 ||
       runtime.enable_speculative_decoding || runtime.linear_attn_snapshot_enabled || runtime.enable_batch_shared) {
     result.reason = "requires standalone TP1/DP1 prefill without speculative work, snapshots or batch sharing";
     return result;

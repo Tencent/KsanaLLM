@@ -23,7 +23,7 @@ TEST(DcuGraphEligibilityTest, CacheFreeStartupUsesTheSameGptContractAsTheModel) 
   auto runtime = DenseRuntime();
   ASSERT_TRUE(UsesCacheFreePrefillAttention(runtime));
   ASSERT_TRUE(ResolveDcuGraphEligibility(model, runtime, true).enabled);
-  for (int feature = 0; feature < 12; ++feature) {
+  for (int feature = 0; feature < 11; ++feature) {
     auto changed = runtime;
     if (feature == 0) changed.enable_prefix_caching = true;
     if (feature == 1) changed.enable_flexible_caching = true;
@@ -33,10 +33,9 @@ TEST(DcuGraphEligibilityTest, CacheFreeStartupUsesTheSameGptContractAsTheModel) 
     if (feature == 5) changed.parallel_basic_config.tensor_parallel_size = 2;
     if (feature == 6) changed.parallel_basic_config.attn_data_parallel_size = 2;
     if (feature == 7) changed.parallel_basic_config.attn_cp_size = 2;
-    if (feature == 8) changed.parallel_basic_config.dcp_size = 2;
-    if (feature == 9) changed.mtp_step_num = 1;
-    if (feature == 10) changed.enable_speculative_decoding = true;
-    if (feature == 11) changed.linear_attn_snapshot_enabled = true;
+    if (feature == 8) changed.mtp_step_num = 1;
+    if (feature == 9) changed.enable_speculative_decoding = true;
+    if (feature == 10) changed.linear_attn_snapshot_enabled = true;
     const auto result = ResolveDcuGraphEligibility(model, changed, true);
     EXPECT_TRUE(result.requested) << feature;
     EXPECT_FALSE(result.enabled) << feature;

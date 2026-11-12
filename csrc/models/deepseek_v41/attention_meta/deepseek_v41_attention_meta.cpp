@@ -107,19 +107,6 @@ void MqaV41SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int la
   raw_out_loc_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   swa_block_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num, kSwaSize});
 
-  // DCP indexer companions (see the header): [max_token_num, index_topk], allocated only when the
-  // indexer's cross-rank top-K merge is in use -- mirrors MqaSharedAttentionMeta's V4 allocation.
-  const int dcp_size = static_cast<int>(runtime_config.parallel_basic_config.dcp_size);
-  if (dcp_size > 1 && base_cfg.dsa != nullptr) {
-    const size_t index_topk = base_cfg.dsa->index_topk;
-    dcp_raw_topk_indices_tensor =
-        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num, index_topk});
-    dcp_local_topk_scores_tensor =
-        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {max_token_num, index_topk});
-    dcp_global_topk_positions_tensor =
-        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num, index_topk});
-  }
-
   const size_t max_batch_size = runtime_config.max_batch_size;
   cu_extend_lens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1});
   cu_prefix_lens_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1});

@@ -17,13 +17,12 @@ void PrepareDsv4MqaMeta(const int32_t* cu_extend_lens, const int32_t* cu_prefix_
                         int block_token_num, int block_table_stride, int max_extend_len, int32_t* swa_block_indices,
                         int32_t* c128_block_indices, int32_t* c128_topk_lengths, int32_t* c128_global_positions,
                         int swa_size, int c128_block_indices_stride, bool fill_topk_with_stride, bool noncausal,
-                        int dcp_size, Stream& stream) {
+                        Stream& stream) {
 #ifdef ENABLE_CUDA
   llm_kernels::nvidia::InvokePrepareDsv4MqaMeta(
       cu_extend_lens, cu_prefix_lens, block_table, raw_out_loc, swa_prefix_tail_block_indices, batch_size,
       block_token_num, block_table_stride, max_extend_len, swa_block_indices, c128_block_indices, c128_topk_lengths,
-      c128_global_positions, swa_size, c128_block_indices_stride, fill_topk_with_stride, noncausal, dcp_size,
-      stream.Get());
+      c128_global_positions, swa_size, c128_block_indices_stride, fill_topk_with_stride, noncausal, stream.Get());
 #elif defined(ENABLE_KUNLUN)
   // Kunlun attention does nothing.
 #else

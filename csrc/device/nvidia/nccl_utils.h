@@ -61,17 +61,15 @@ struct NCCLParam {
   ncclComm_t nccl_comm{nullptr};
 
   // CP: ranks across ATTN_TP groups that share one sequence (prefill token sharding).
-  // DCP: ranks inside one ATTN_TP group that share KV storage (decode KV interleaving).
-  // Both stay identity-sized (world_size 1, comm nullptr) while CP is disabled.
+  // Stays identity-sized (world_size 1, comm nullptr) while CP is disabled.
   NCCLSubComm cp_comm;
-  NCCLSubComm dcp_comm;
 
   // ATTN_TP: the complement of cp_comm -- ranks that share the same cp_rank (hold the same local
   // zigzag token subset under CP) but different ATTN_TP position (different head/o_proj/kv_b_proj
   // shard). This is the group attention-weight collectives (o_proj's ReduceSum, kv_b_proj's implicit
   // head sharding) must run over under CP; the node-wide nccl_comm spans multiple cp_ranks' different
   // tokens and would silently mix them. Identity-sized (world_size 1, comm nullptr) while CP is
-  // disabled, same as cp_comm/dcp_comm.
+  // disabled, same as cp_comm.
   NCCLSubComm attn_tp_comm;
 
   NCCLParam() : rank(0), world_size(1), nccl_comm(nullptr) {}
@@ -82,7 +80,6 @@ struct NCCLParam {
         nccl_uid(param.nccl_uid),
         nccl_comm(param.nccl_comm),
         cp_comm(param.cp_comm),
-        dcp_comm(param.dcp_comm),
         attn_tp_comm(param.attn_tp_comm) {}
   std::string toString() {
     return fmt::format("NCCLParam: rank={}, world_size=%{}, nccl_comm={}", rank, world_size,

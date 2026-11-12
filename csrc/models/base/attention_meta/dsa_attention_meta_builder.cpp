@@ -11,43 +11,18 @@
 namespace ksana_llm {
 
 void PrepareStoreOutLoc(DSAAttentionMeta& dsa_meta, DSASharedAttentionMeta& dsa_shared, const AttentionMeta& input,
-                        const AttentionBuilderConfig& config, bool apply_dcp_filter, int dcp_mtp_token_index) {
+                        const AttentionBuilderConfig& config) {
   PROFILE_EVENT_SCOPE(PrepareStoreOutLoc, "PrepareStoreOutLoc", config.rank);
   const int block_token_num = config.runtime_config.attn_backend_config.block_token_num;
-  const bool filter_by_dcp = apply_dcp_filter && config.dcp_size > 1;
   std::vector<int> store_out_loc_host;
   store_out_loc_host.reserve(input.total_dp_input_ids_len);
   for (const auto* req : input.dp_reqs) {
     const auto& block_ids = req->atb_kv_cache_base_blk_ids;
-    // DCP+MTP split meta (AttentionMetaCreator::BuildAttentionMetas splits one multi-token verify
-    // request into N single-token metas sharing the same `req`): this call covers exactly token
-    // dcp_mtp_token_index of that request, not [prefix_len, seq_len) -- req->GetInputIdsLength()
-    // still reports the ORIGINAL request's full extend_len on every split meta, so recomputing the
-    // full range here (like the non-split branch below does) would re-walk every token of the SAME
-    // request once per split meta, writing N^2 entries into the shared store_out_loc cursor instead
-    // of N and overflowing its max_token_num-sized buffer under concurrent DCP+MTP decode (mirrors
-    // StandardPagedAttentionMetaBuilder::PrepareInputLength's existing dcp_mtp_token_index handling).
-    if (dcp_mtp_token_index >= 0) {
-      const int i = static_cast<int>(req->kv_cached_token_num) + dcp_mtp_token_index;
-      if (filter_by_dcp && i % config.dcp_size != config.dcp_rank) {
-        store_out_loc_host.push_back(-1);
-      } else {
-        store_out_loc_host.push_back(block_ids[i / block_token_num] * block_token_num + i % block_token_num);
-      }
-      continue;
-    }
     const int seq_len = req->forwarding_tokens->size();
     const int extend_len = req->GetInputIdsLength();
     const int prefix_len = seq_len - extend_len;
     for (int i = prefix_len; i < seq_len; ++i) {
-      // DCP shards this rank's cache by token position (owner_rank = position % dcp_size, see
-      // ComputeDcpLocalDenseLen); -1 tells fused_k_indexer_norm_rope_store to skip the physical
-      // write for a position this rank does not own.
-      if (filter_by_dcp && i % config.dcp_size != config.dcp_rank) {
-        store_out_loc_host.push_back(-1);
-      } else {
-        store_out_loc_host.push_back(block_ids[i / block_token_num] * block_token_num + i % block_token_num);
-      }
+      store_out_loc_host.push_back(block_ids[i / block_token_num] * block_token_num + i % block_token_num);
     }
   }
   dsa_meta.store_out_loc =

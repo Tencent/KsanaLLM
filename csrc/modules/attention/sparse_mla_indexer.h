@@ -11,7 +11,6 @@
 #include "layers/paged_sparse_mla_indexer_layer.h"
 #include "models/base/forwarding_context.h"
 #include "models/base/layer_creation_context.h"
-#include "models/communicator/dcp_communicator.h"
 #include "modules/basic/linear.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
@@ -34,16 +33,7 @@ class SparseMlaIndexer {
   //   - context_use_dsa: whether to use DSA for context tokens,
   //                      if not, only need to store K into the KV cache of indexer
   // Outputs:
-  //   - topk_indices: top-k indices [batch, seq_len, n_heads, index_topk]. Under DCP (dcp_size_ > 1)
-  //     for the decode rows, this ends up holding this rank's local (per-rank-physical) top-K -- the
-  //     cross-rank-merged GLOBAL top-K is written into global_topk_positions instead, which is what
-  //     PagedSparseMlaAttentionLayer must be fed (see MultiHeadLatentAttention::Forward).
-  // DCP-only params (dcp_size_ == 1: all four are unused; pass default-constructed Tensors):
-  //   - dcp_raw_topk_indices/dcp_local_topk_scores: transient scratch for the merge (see
-  //     DcpCommunicator::MergeDcpTopK); shaped like topk_indices.
-  //   - global_topk_positions: output of the merge, GLOBAL LOGICAL positions, identical on every
-  //     rank; shaped like topk_indices.
-  //   - dcp_communicator: must be non-null when dcp_size_ > 1.
+  //   - topk_indices: top-k indices [batch, seq_len, n_heads, index_topk].
   // Test hook: how many gate rows the last forward handed to the k-pool compress gate. In a mixed batch only the
   // context rows may be scored, so a case can assert this is dp_context_tokens and not the whole batch. Zero when
   // the forward did not take the k-pool branch.
@@ -67,9 +57,6 @@ class SparseMlaIndexer {
   Status Forward(const Tensor& x, const Tensor& qr, const Tensor& workspace, const bool context_use_dsa,
                  Tensor& topk_indices, ForwardingContext& forwarding_context,
                  const Tensor* latent,
-                 Tensor& dcp_raw_topk_indices,
-                 Tensor& dcp_local_topk_scores, Tensor& global_topk_positions,
-                 std::shared_ptr<DcpCommunicator> dcp_communicator,
                  const Tensor* cp_full_rotary_pos = nullptr,
                  Tensor* q_indexer_out = nullptr);
 
@@ -87,8 +74,6 @@ class SparseMlaIndexer {
   uint32_t index_kpool_ = 1;  // k-pool compression
   int64_t last_gate_rows_ = 0;  // rows handed to the k-pool gate by the last forward (see LastGateRows)
   size_t block_size_;         // block size for quantization
-  // Decode context parallelism: mirrors MultiHeadLatentAttention::dcp_size_. 1 when disabled.
-  int dcp_size_ = 1;
 
   // Layers
   std::shared_ptr<Linear> wq_b_;                       // Query projection (q_lora_rank -> n_heads * head_dim)

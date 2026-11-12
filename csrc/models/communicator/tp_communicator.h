@@ -19,11 +19,6 @@ class TpCommunicator {
   // attn_tp_comm's width) must pass true; MLP/embedding/shared-expert (still sharded on the full
   // tp_size, unrelated to CP) must leave it false, since attn_tp_comm's ranks hold different tokens
   // for those weights' shard boundaries. False is a no-op for non-CP callers regardless.
-  //
-  // DCP does NOT use this: DCP keeps head-sharding/O_PROJ completely unchanged from the non-DCP
-  // case (see GlobalContext::GetAttentionWeightShardSize's doc comment) -- its cross-rank merge is
-  // self-contained inside PagedMlaAttentionLayer/DcpCommunicator (Query AllGather + ReduceScatter),
-  // so it never needs to scope this AllReduce.
   Status AllReduce(std::vector<Tensor>& reduce_buffer_tensors, std::vector<Tensor>& hidden_buffer_tensors_0,
                    const bool is_multi_token_forward, ForwardingContext& forwarding_context,
                    bool use_attn_tp_scope = false);

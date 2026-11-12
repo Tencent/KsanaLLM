@@ -85,7 +85,7 @@ Status PagedMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
                                   const AttentionForwardContext& attn_ctx, std::vector<Tensor>& hidden_buffer_tensors_1,
                                   Tensor& decode_q_buffer_tensor, Tensor& q_rope_buffer_tensor,
                                   Tensor& kv_buffer_tensor, Tensor& k_rope_buffer_tensor, Tensor& indices_tensor,
-                                  std::vector<Tensor>& output_tensors, DcpCommunicator* dcp_communicator) {
+                                  std::vector<Tensor>& output_tensors) {
   auto& page_mla = *page_meta.GetMLA();
   auto& standard_shared = *model_input->shared_attention_meta->GetStandard();
   if (indices_tensor.GetElementNumber() > 0) {
@@ -116,16 +116,6 @@ Status PagedMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
       inputs.kunlun_decode_meta = &kpool->kunlun_sparse_decode;
     }
 #endif
-    inputs.dcp_size = model_input->dcp_size_;
-    inputs.dcp_rank = model_input->dcp_rank_;
-    inputs.dcp_write_row_indices = &page_meta.dcp_write_row_indices;
-    inputs.dcp_write_cache_offset = &page_meta.dcp_write_cache_offset;
-    inputs.dcp_write_input_length = &page_meta.dcp_write_input_length;
-    inputs.dcp_communicator = dcp_communicator;
-    // DCP runs its attention pass at the whole group's head count, which needs a scheduler table
-    // generated for that head count -- see MLASharedAttentionMeta::dcp_tile_scheduler_metadata,
-    // which already generates this for the DSA (sparse) case too.
-    inputs.dcp_tile_scheduler_metadata = &page_mla.dcp_tile_scheduler_metadata;
     STATUS_CHECK_RETURN(paged_sparse_mla_layer_->Forward(inputs, &output_tensors[0]));
   } else {
     PagedMlaAttentionInputs inputs;
@@ -143,15 +133,6 @@ Status PagedMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
     inputs.k_pe = &k_rope_buffer_tensor;
     inputs.tile_scheduler_metadata = &page_mla.tile_scheduler_metadata;
     inputs.num_splits = &page_mla.num_splits;
-    inputs.dcp_size = model_input->dcp_size_;
-    inputs.dcp_rank = model_input->dcp_rank_;
-    inputs.dcp_write_row_indices = &page_meta.dcp_write_row_indices;
-    inputs.dcp_write_cache_offset = &page_meta.dcp_write_cache_offset;
-    inputs.dcp_write_input_length = &page_meta.dcp_write_input_length;
-    inputs.dcp_communicator = dcp_communicator;
-    // DCP runs its attention pass at the whole group's head count, which needs a scheduler table
-    // generated for that head count -- see MLASharedAttentionMeta::dcp_tile_scheduler_metadata.
-    inputs.dcp_tile_scheduler_metadata = &page_mla.dcp_tile_scheduler_metadata;
 #ifdef ENABLE_KUNLUN
     inputs.k_cache_blocks_base = &model_input->k_cache_blocks_base;
     inputs.layers_slot_mapping = &model_input->layers_slot_mapping;
@@ -173,9 +154,6 @@ Status PagedMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
   // vector — writing shape[2] here dereferences null and segfaults all ranks on the first
   // decode. The Kunlun layer ignores this tensor entirely ((void)tile_scheduler_metadata).
   page_mla.tile_scheduler_metadata.shape[2] = 1;
-  if (model_input->dcp_size_ > 1 && page_mla.dcp_tile_scheduler_metadata.shape.size() > 2) {
-    page_mla.dcp_tile_scheduler_metadata.shape[2] = 1;
-  }
 #endif
   return Status();
 }

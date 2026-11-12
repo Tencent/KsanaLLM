@@ -307,14 +307,6 @@ struct CacheManagerConfig {
   // n>1 只多扣容量，pad 目标仍是 ATB page 0。
   // YAML: setting.cache_manager.kunlun_dummy_block_num
   size_t kunlun_dummy_block_num = 1;
-
-  // DCP (Decode Context Parallelism) group size. 1 means DCP disabled (default; every existing
-  // call site keeps computing the same block count as before). When >1, block accounting scales
-  // block_token_num by this factor -- see GetRequestStepBlockNumber -- because consecutive
-  // dcp_size ranks share one block-id space (see InferenceEngine's DCP BlockAllocatorGroupConfig
-  // partitioning) and each block-id now spans dcp_size times as many global token positions,
-  // physical block layout (block_token_num itself, CalculateBlockNumber) is unaffected.
-  size_t dcp_size = 1;
 };
 
 // For multiple node pipeline.
@@ -510,10 +502,9 @@ struct ParallelismBasicConfig {
   size_t expert_parallel_size{1};
   size_t expert_world_size{1};
   size_t moe_tensor_para_size{1};
-  // Context parallel sizes. Both default to 1 (CP disabled), so existing configs
+  // Context parallel size. Defaults to 1 (CP disabled), so existing configs
   // and the ~50 GlobalContext call sites keep their current behaviour.
   size_t attn_cp_size{1};  // PCP: shard prefill tokens across cp_size ranks.
-  size_t dcp_size{1};      // DCP: interleave KV storage across dcp_size ranks.
   // CP deployment mode (yaml setting.context_parallel.deployment_mode): 0 = squeeze (single model,
   // MoE sharded node-wide), 1 = add_card (per-CP-group replica, MoE sharded per group). Replaces
   // the KLLM_PCP_OPT_8CARD env flag.
@@ -525,7 +516,7 @@ struct ParallelismBasicConfig {
   // add-card + decode DP grouping: the compact-layout / global-prefill semantics in dsv4_mqa /
   // executor_infer_request / attention_meta_creator / model_input / compressor_builder only hold
   // under this topology. Other configs must fall back to full-batch + zero-pad + group filtering.
-  bool IsAddCardDpGrouping() const { return dcp_size <= 1 && attn_cp_size > 1 && decode_grouping == 1; }
+  bool IsAddCardDpGrouping() const { return attn_cp_size > 1 && decode_grouping == 1; }
 };
 
 enum W4AFP8_MOE_BACKEND { Default = 0, GroupTriton = 1, TensorTriton = 2 };

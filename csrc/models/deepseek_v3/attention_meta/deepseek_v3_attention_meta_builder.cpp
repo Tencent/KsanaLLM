@@ -37,9 +37,7 @@ void DeepSeekV3FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Shared
     PrepareFlashMla(dsv3_meta.mla, dsv3_meta.dsa, *shared_meta.GetMLA(), *shared_meta.GetDSA(), standard_meta, config_);
   }
   if (meta.use_cache && config_.model_config.dsa != nullptr) {
-    // Prefill: DCP (like dense MLA's) only shards decode-time KV growth; the prompt is always
-    // fully replicated on every rank, so apply_dcp_filter is false here.
-    PrepareStoreOutLoc(dsv3_meta.dsa, *shared_meta.GetDSA(), meta, config_, /*apply_dcp_filter=*/false);
+    PrepareStoreOutLoc(dsv3_meta.dsa, *shared_meta.GetDSA(), meta, config_);
     PrepareDSAExpandedBlockTable(dsv3_meta.dsa, *shared_meta.GetDSA(), meta, config_);
   }
   // Chunked-KV offset tensors for the MLA flash path (pure-MLA and MLA+DSA).
@@ -77,9 +75,7 @@ void DeepSeekV3PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, Shared
     PrepareFlashMla(dsv3_meta.mla, dsv3_meta.dsa, *shared_meta.GetMLA(), *shared_meta.GetDSA(), standard_meta, config_);
   }
   if (config_.model_config.dsa != nullptr) {
-    // Decode: filter to this rank's own DCP-owned positions (no-op when config_.dcp_size <= 1).
-    PrepareStoreOutLoc(dsv3_meta.dsa, *shared_meta.GetDSA(), meta, config_, /*apply_dcp_filter=*/true,
-                       meta.dcp_mtp_token_index);
+    PrepareStoreOutLoc(dsv3_meta.dsa, *shared_meta.GetDSA(), meta, config_);
     PrepareDSAExpandedBlockTable(dsv3_meta.dsa, *shared_meta.GetDSA(), meta, config_);
   }
   if (config_.model_config.dsa != nullptr && !meta.dp_reqs.empty()) {

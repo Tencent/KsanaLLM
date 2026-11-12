@@ -1041,7 +1041,7 @@ TEST(InitDeviceCommunicationCallableTest, ActualMissingCpOperationReturnsThrough
   if (device_count < 1) GTEST_SKIP() << "No DCU device visible for the communication context";
   SetDevice(0);
   auto context = std::make_shared<Context>();
-  context->global = std::make_shared<GlobalContext>(2, 1, 1, nullptr, /*cp=*/2, /*dcp=*/1);
+  context->global = std::make_shared<GlobalContext>(2, 1, 1, nullptr, /*cp=*/2);
   // One local context is sufficient: unsupported CP must fail before attempting
   // any communicator, regardless of the requested multi-rank topology.
   context->device = std::make_shared<DeviceContext>(1);
@@ -1052,7 +1052,7 @@ TEST(InitDeviceCommunicationCallableTest, ActualMissingCpOperationReturnsThrough
   InitDeviceCommunicationResponse response;
   ASSERT_TRUE(callable.Call(&request, &response, nullptr).OK());
   ASSERT_EQ(response.result_status.GetCode(), RET_RUNTIME_FAILED);
-  EXPECT_NE(response.result_status.GetMessage().find("CP/DCP communicator initialization is not implemented"),
+  EXPECT_NE(response.result_status.GetMessage().find("Hygon CP communicator initialization is not implemented"),
             std::string::npos);
   EXPECT_FALSE(context->device->ext->nccl_init_started_.load());
   EXPECT_FALSE(context->device->ext->init_done_.load());

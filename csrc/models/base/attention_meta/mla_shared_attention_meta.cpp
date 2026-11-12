@@ -59,26 +59,6 @@ void MLASharedAttentionMeta::Init(const RuntimeConfig& runtime_config, size_t de
                             static_cast<size_t>(llm_kernels::nvidia::GetDecodingSchedMetaSize() / sizeof(int)), 1});
   }
 
-  // DCP: the whole group's head set is fed to one FlashMLA call, so the scheduler table must be
-  // generated for num_heads = head_num_per_tp * dcp_size. Only q_len == 1 is needed (DCP's decode
-  // path rejects multi-token steps); sized identically to the loop above otherwise.
-  const size_t dcp_size = runtime_config.parallel_basic_config.dcp_size;
-  if (dcp_size > 1) {
-    if (base_cfg->dsa != nullptr) {
-      dcp_tile_scheduler_metadata = Tensor(
-          MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-          std::vector<size_t>{static_cast<size_t>(llm_kernels::nvidia::GetNumSmParts(head_num_per_tp * dcp_size, 1)),
-                              static_cast<size_t>(llm_kernels::nvidia::GetDecodingSchedMetaSize() / sizeof(int)), 1});
-    } else {
-      llm_kernels::nvidia::FlashMlaWorkspaceMap dcp_workspace_map;
-      llm_kernels::nvidia::GetNumSmParts(dcp_workspace_map, static_cast<int>(head_num_per_tp * dcp_size),
-                                         /*num_heads_k*/ 1, rank);
-      dcp_tile_scheduler_metadata = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                                           std::vector<size_t>{static_cast<size_t>(dcp_workspace_map.num_sm_parts),
-                                                               llm_kernels::nvidia::TileSchedulerMetaDataSize});
-    }
-  }
-
 #endif  // ENABLE_CUDA
 
   // Chunked-KV buffers: pre-allocate to worst-case sizes (shapes overwritten per batch).

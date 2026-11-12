@@ -21,7 +21,7 @@ inline bool CanUseCompactTokenId(const BatchSchedulerConfig& scheduler, const Ru
          scheduler.scheduler_type == SchedulerType::DEFAULT &&
          runtime.parallel_basic_config.tensor_parallel_size == 1 &&
          runtime.parallel_basic_config.attn_data_parallel_size == 1 &&
-         runtime.parallel_basic_config.attn_cp_size == 1 && runtime.parallel_basic_config.dcp_size == 1 &&
+         runtime.parallel_basic_config.attn_cp_size == 1 &&
          !runtime.enable_prefix_caching && !runtime.enable_flexible_caching && !runtime.linear_attn_snapshot_enabled &&
          !runtime.separate_prefill_decode && runtime.mtp_step_num == 0 && !runtime.enable_speculative_decoding &&
          scheduler.split_fuse_token_num == 0 && scheduler.ptp_step_num == 0 &&

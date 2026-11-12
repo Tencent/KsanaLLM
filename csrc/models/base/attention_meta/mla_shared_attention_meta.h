@@ -16,11 +16,6 @@ struct MLASharedAttentionMeta {
   // Tile-scheduler metadata pool and per-batch num_splits.
   std::vector<Tensor> tile_scheduler_metadatas;
   Tensor num_splits;
-  // DCP only (dcp_size > 1): one extra tile-scheduler table generated for the DCP-expanded head
-  // count (head_num_per_tp * dcp_size) at q_len == 1, the only shape DCP's decode-only path uses.
-  // Must exist because FlashMLA derives num_sm_parts from the num_heads it is called with, so the
-  // regular tile_scheduler_metadatas entries (sized for head_num_per_tp) do not match that call.
-  Tensor dcp_tile_scheduler_metadata;
 
   // Chunked-KV buffers (flash/prefill path only).
   // Pre-allocated to the maximum possible sizes; shapes are overwritten per batch

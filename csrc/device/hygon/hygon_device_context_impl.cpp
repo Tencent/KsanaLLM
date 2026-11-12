@@ -31,10 +31,9 @@ void HygonDeviceContextExtension<T>::InitHipblasHandle() {
 }
 
 template <int T>
-void HygonDeviceContextExtension<T>::InitNcclParam(ncclUniqueId nccl_uid, int /*attn_tp_size*/, int cp_size,
-                                                   int dcp_size) {
-  if (cp_size > 1 || dcp_size > 1) {
-    KLLM_THROW("Hygon CP/DCP communicator initialization is not implemented.");
+void HygonDeviceContextExtension<T>::InitNcclParam(ncclUniqueId nccl_uid, int /*attn_tp_size*/, int cp_size) {
+  if (cp_size > 1) {
+    KLLM_THROW("Hygon CP communicator initialization is not implemented.");
   }
   KLLM_LOG_DEBUG << "Init DCU RCCL param.";
   nccl_init_started_.store(true, std::memory_order_relaxed);
@@ -124,6 +123,6 @@ void DeviceContextT<DEVICE_TYPE_HYGON>::DestroyExtension() {
 }
 
 // Explicit instantiation.
-template void HygonDeviceContextExtension<DEVICE_TYPE_HYGON>::InitNcclParam(ncclUniqueId, int, int, int);
+template void HygonDeviceContextExtension<DEVICE_TYPE_HYGON>::InitNcclParam(ncclUniqueId, int, int);
 
 }  // namespace ksana_llm

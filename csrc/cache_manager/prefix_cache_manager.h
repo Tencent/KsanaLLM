@@ -102,10 +102,8 @@ struct PrefixCachedRequest {
   //      UpdateRequestTokens.
   std::vector<size_t> swa_window_fa_block_ids;
 
-  // Per-block virtual SWA index: swa_window_block_idxs[i] is the DCP-scaled virtual SWA index
-  // (global_idx*dcp_size+sub, one unit per block_token_num global tokens -- see the Phase-2 /
-  // AllocateRequestBlocksInternal / AllocateRequestBlocks comments) corresponding to
-  // swa_window_fa_block_ids[i]. dcp_size==1 makes this equal to the plain FA block index.
+  // Per-block virtual SWA index: swa_window_block_idxs[i] is the FA block index corresponding to
+  // swa_window_fa_block_ids[i] (one unit per block_token_num global tokens).
   // Must always have the same length as swa_window_fa_block_ids.
   // Replaces the old scalar swa_window_start_block_idx to support non-contiguous windows.
   std::vector<size_t> swa_window_block_idxs;

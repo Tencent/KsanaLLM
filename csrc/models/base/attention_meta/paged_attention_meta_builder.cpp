@@ -15,10 +15,6 @@ namespace ksana_llm {
 
 using namespace attention_meta_builder_detail;
 
-int ComputeDcpLocalDenseLen(int global_len, int dcp_size, int dcp_rank) {
-  return global_len / dcp_size + (dcp_rank < global_len % dcp_size ? 1 : 0);
-}
-
 StandardPagedAttentionMetaBuilder::StandardPagedAttentionMetaBuilder(const AttentionBuilderConfig& config)
     : config_(config) {}
 
@@ -26,7 +22,6 @@ void StandardPagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, SharedAt
   auto& standard_shared = *shared_meta.GetStandard();
   auto& standard_meta = static_cast<StandardAttentionMeta&>(meta);
   PrepareInputLength(meta, shared_meta);
-  PrepareDcpWriteBatch(meta, shared_meta);
 #ifdef ENABLE_KUNLUN
   // Kunlun paged attention reads layers_block_table from PrepareATBKVCache, not CUDA
   // kv_list / kv_cache_offset. The per-step H2D + EventRecord would make every decode
@@ -49,21 +44,8 @@ void StandardPagedAttentionMetaBuilder::PrepareInputLength(PagedAttentionMeta& m
   auto& standard_shared = *shared_meta.GetStandard();
 
   standard_shared.input_length_host.resize(reqs.size());
-  if (config_.dcp_size > 1) {
-    for (size_t i = 0; i < reqs.size(); ++i) {
-      // For DCP+MTP split metas, dcp_mtp_token_index selects which token in the verify sequence
-      // is being processed; global_len = kv_cached + index + 1 (total KV visible at this step).
-      // For normal single-token decode, dcp_mtp_token_index == -1 and forwarding_tokens->size()
-      // already equals the total visible KV length.
-      const int global_len = meta.dcp_mtp_token_index >= 0
-                                 ? static_cast<int>(reqs[i]->kv_cached_token_num) + meta.dcp_mtp_token_index + 1
-                                 : static_cast<int>(reqs[i]->forwarding_tokens->size());
-      standard_shared.input_length_host[i] = ComputeDcpLocalDenseLen(global_len, config_.dcp_size, config_.dcp_rank);
-    }
-  } else {
-    for (size_t i = 0; i < reqs.size(); ++i) {
-      standard_shared.input_length_host[i] = reqs[i]->forwarding_tokens->size();
-    }
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    standard_shared.input_length_host[i] = reqs[i]->forwarding_tokens->size();
   }
 
   KLLM_LOG_DEBUG << "input_length_host " << standard_shared.input_length_host;
@@ -101,85 +83,13 @@ void StandardPagedAttentionMetaBuilder::PrepareInputLength(PagedAttentionMeta& m
   standard_shared.decode_input_length_cache = cur_len;
 }
 
-void StandardPagedAttentionMetaBuilder::PrepareDcpWriteBatch(PagedAttentionMeta& meta,
-                                                             SharedAttentionMeta& shared_meta) {
-  PROFILE_EVENT_SCOPE(PrepareDcpWriteBatch, "PrepareDcpWriteBatch", config_.rank);
-  auto& standard_shared = *shared_meta.GetStandard();
-
-  if (config_.dcp_size <= 1) {
-    meta.dcp_write_row_indices = standard_shared.dcp_write_row_indices.GetView({0}, 0);
-    meta.dcp_write_cache_offset = standard_shared.dcp_write_cache_offset.GetView({0}, 0);
-    meta.dcp_write_input_length = standard_shared.dcp_write_input_length.GetView({0}, 0);
-    return;
-  }
-
-  const auto& reqs = meta.dp_reqs;
-  // Persistent members (not locals): MemcpyAsync below only enqueues the H2D copy, so the source
-  // host memory must stay alive past this function's return, until the H2D stream actually reads it.
-  auto& owned_rows = standard_shared.dcp_write_row_indices_host;
-  auto& owned_cache_offset = standard_shared.dcp_write_cache_offset_host;
-  auto& owned_input_length = standard_shared.dcp_write_input_length_host;
-  owned_rows.clear();
-  owned_cache_offset.clear();
-  owned_rows.reserve(reqs.size());
-  owned_cache_offset.reserve(reqs.size());
-  int32_t cache_offset_prefix = 0;
-  for (size_t i = 0; i < reqs.size(); ++i) {
-    // For DCP+MTP split metas, use kv_cached_token_num + dcp_mtp_token_index + 1 as the global
-    // KV length to find the owner rank of the token being verified. For normal single-token decode,
-    // forwarding_tokens->size() is already the correct total visible KV length.
-    const int global_len = meta.dcp_mtp_token_index >= 0
-                               ? static_cast<int>(reqs[i]->kv_cached_token_num) + meta.dcp_mtp_token_index + 1
-                               : static_cast<int>(reqs[i]->forwarding_tokens->size());
-    const int owner_rank = (global_len - 1) % config_.dcp_size;
-    if (owner_rank == config_.dcp_rank) {
-      owned_rows.push_back(static_cast<int32_t>(i));
-      owned_cache_offset.push_back(cache_offset_prefix);
-    }
-    // Mirrors PrepareKVCacheBlocks' kv_cache_offset prefix sum (attention_meta_builder.cpp), so
-    // owned_cache_offset[m] lands on the same kv_list offset PrepareKVCacheBlocks gave row i.
-    cache_offset_prefix += static_cast<int32_t>(reqs[i]->kv_cache_ptrs.size());
-  }
-
-  const size_t write_batch_size = owned_rows.size();
-  meta.dcp_write_row_indices =
-      standard_shared.dcp_write_row_indices.GetView({write_batch_size}, standard_shared.dcp_write_row_indices.shape[0]);
-  standard_shared.dcp_write_row_indices.shape[0] += write_batch_size;
-  meta.dcp_write_cache_offset = standard_shared.dcp_write_cache_offset.GetView(
-      {write_batch_size}, standard_shared.dcp_write_cache_offset.shape[0]);
-  standard_shared.dcp_write_cache_offset.shape[0] += write_batch_size;
-  meta.dcp_write_input_length = standard_shared.dcp_write_input_length.GetView(
-      {write_batch_size}, standard_shared.dcp_write_input_length.shape[0]);
-  standard_shared.dcp_write_input_length.shape[0] += write_batch_size;
-
-  if (write_batch_size == 0) {
-    return;
-  }
-
-  // standard_shared.input_length_host already holds this rank's local dense length (post-increment
-  // for owned rows) -- PrepareInputLength ran just before this and filled it for the same dp_reqs.
-  owned_input_length.resize(write_batch_size);
-  for (size_t m = 0; m < write_batch_size; ++m) {
-    owned_input_length[m] = standard_shared.input_length_host[owned_rows[m]];
-  }
-
-  MemcpyAsync(meta.dcp_write_row_indices.GetPtr<void>(), owned_rows.data(), write_batch_size * sizeof(int32_t),
-              MEMCPY_HOST_TO_DEVICE, config_.context->device->GetH2DStream());
-  MemcpyAsync(meta.dcp_write_cache_offset.GetPtr<void>(), owned_cache_offset.data(), write_batch_size * sizeof(int32_t),
-              MEMCPY_HOST_TO_DEVICE, config_.context->device->GetH2DStream());
-  MemcpyAsync(meta.dcp_write_input_length.GetPtr<void>(), owned_input_length.data(), write_batch_size * sizeof(int32_t),
-              MEMCPY_HOST_TO_DEVICE, config_.context->device->GetH2DStream());
-}
-
 void StandardPagedAttentionMetaBuilder::PrepareDecodeRotary(PagedAttentionMeta& meta,
                                                             SharedAttentionMeta& shared_meta) {
   auto& standard_shared = static_cast<StandardSharedAttentionMeta&>(shared_meta);
   PROFILE_EVENT_SCOPE(PrepareDecodeRotary, "PrepareDecodeRotary", config_.rank);
   size_t total_input_len = 0;
   for (const auto& req : meta.dp_reqs) {
-    // For DCP+MTP split metas each meta covers exactly one token; normal single-token decode
-    // uses all new tokens (forwarding_tokens->size() - kv_cached_token_num).
-    total_input_len += meta.dcp_mtp_token_index >= 0 ? 1 : req->forwarding_tokens->size() - req->kv_cached_token_num;
+    total_input_len += req->forwarding_tokens->size() - req->kv_cached_token_num;
   }
 
   // prepare mask. Decode is always all ones. Prefill dirties rotary_embedding_mask, so decode uses a
@@ -212,14 +122,8 @@ void StandardPagedAttentionMetaBuilder::PrepareDecodeRotary(PagedAttentionMeta& 
   }
   size_t rotary_data_offset = 0;
   for (const auto& req : meta.dp_reqs) {
-    // For DCP+MTP split metas, this meta covers exactly one token at global position
-    // kv_cached_token_num + dcp_mtp_token_index. Normal single-token decode covers all new tokens
-    // starting at kv_cached_token_num.
-    const size_t input_len =
-        meta.dcp_mtp_token_index >= 0 ? 1 : req->forwarding_tokens->size() - req->kv_cached_token_num;
-    const size_t rotary_start = meta.dcp_mtp_token_index >= 0
-                                    ? req->kv_cached_token_num + static_cast<size_t>(meta.dcp_mtp_token_index)
-                                    : req->kv_cached_token_num;
+    const size_t input_len = req->forwarding_tokens->size() - req->kv_cached_token_num;
+    const size_t rotary_start = req->kv_cached_token_num;
     auto pos_offset =
         !config_.model_config.rope_scaling_factor_config.mrope_section.empty() ? *req->mrotary_embedding_pos_offset : 0;
     pos_offset = config_.model_config.type == "arc_hunyuan_video" ? *req->xdrotary_embedding_pos_offset : pos_offset;

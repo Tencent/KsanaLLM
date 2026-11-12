@@ -70,7 +70,6 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   head_dim_ = base_cfg->dsa->index_head_dim;
   index_topk_ = base_cfg->dsa->index_topk;
   index_kpool_ = base_cfg->dsa->index_kpool;
-  dcp_size_ = attn_config.layer_info.dcp_size;
 
   // block_size指的是一个block 里面有多少个token，区别cache block size：表示一个block的字节个数
   block_size_ = runtime_config.attn_backend_config.block_token_num;
@@ -174,7 +173,6 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
 
   indexer_param.push_back(
       static_cast<int>(attn_config.layer_info.max_decode_tokens_per_req));  // 20: max_decode_tokens_per_req
-  indexer_param.push_back(dcp_size_);                                       // 21: dcp_size
   paged_sparse_mla_indexer_layer_->Init(indexer_param, creation_context.runtime_config, creation_context.context,
                                         creation_context.rank);
   paged_sparse_mla_indexer_layer_->SetWorkspaceBuffer(
@@ -183,8 +181,6 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
 
 Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& workspace, const bool context_use_dsa,
                                  Tensor& topk_indices, ForwardingContext& forwarding_context, const Tensor* latent,
-                                 Tensor& dcp_raw_topk_indices, Tensor& dcp_local_topk_scores,
-                                 Tensor& global_topk_positions, std::shared_ptr<DcpCommunicator> dcp_communicator,
                                  const Tensor* cp_full_rotary_pos, Tensor* q_indexer_out) {
   const int rank = forwarding_context.GetCurrentRank();
   last_gate_rows_ = 0;
@@ -564,31 +560,12 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
         pparams.hierarchical_candidate_blocks = &current_candidate_blocks;
         pparams.cu_seq_len_blocks = &page_indexer->cu_seq_len_blocks_tensor;
       }
-      Tensor current_raw_topk_indices;
-      Tensor current_local_topk_scores;
-      if (dcp_size_ > 1) {
-        current_raw_topk_indices = dcp_raw_topk_indices.GetView({current_tokens, dcp_raw_topk_indices.shape[1]},
-                                                                skip_tokens * dcp_raw_topk_indices.shape[1]);
-        current_local_topk_scores = dcp_local_topk_scores.GetView({current_tokens, dcp_local_topk_scores.shape[1]},
-                                                                  skip_tokens * dcp_local_topk_scores.shape[1]);
-        pparams.out_raw_topk_indices = &current_raw_topk_indices;
-        pparams.out_local_topk_scores = &current_local_topk_scores;
-      }
       STATUS_CHECK_RETURN(paged_sparse_mla_indexer_layer_->Forward(pparams, &current_output_tensors[0]));
       // shape[2] is the CUDA DSA "meta initialized" flag. PrepareFlashMla only
       // fills this tensor on CUDA, so on Kunlun it is a default Tensor with an
       // empty shape. Writing shape[2] there segfaults the first decode step.
       if (page_dsa.paged_schedule_meta.shape.size() > 2) {
         page_dsa.paged_schedule_meta.shape[2] = 1;
-      }
-
-      if (dcp_size_ > 1) {
-        // Merges this rank's local top-K (current_raw_topk_indices/current_local_topk_scores) with
-        // every other DCP rank's, into the exact global top-K -- see DcpCommunicator::MergeDcpTopK.
-        Tensor current_global_positions = global_topk_positions.GetView(
-            {current_tokens, global_topk_positions.shape[1]}, skip_tokens * global_topk_positions.shape[1]);
-        STATUS_CHECK_RETURN(dcp_communicator->MergeDcpTopK(current_raw_topk_indices, current_local_topk_scores,
-                                                           current_global_positions, current_tokens, index_topk_));
       }
 
       skip_tokens += current_tokens;

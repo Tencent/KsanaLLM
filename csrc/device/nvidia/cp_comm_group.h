@@ -5,13 +5,12 @@
 
 namespace ksana_llm {
 
-// Rank membership of the CP (context parallel) and DCP (decode context parallel) sub-groups
-// derived from a node-local rank. See CP design §03 decision 1.
+// Rank membership of the CP (context parallel) sub-group derived from a node-local rank.
+// See CP design §03 decision 1.
 //
 // CP group spans ATTN_TP groups: within one block of attn_tp_size * cp_size ranks, the ranks that
 // hold the same offset inside their ATTN_TP group are grouped, so a sequence is sharded across
 // them while head sharding stays orthogonal.
-// DCP group stays inside one ATTN_TP group: consecutive dcp_size ranks share KV storage.
 //
 // KLLM_PCP_OPT_8CARD ("cp add-card"): this SAME formula, unmodified, also expresses the add-card
 // topology -- the caller just passes a wider attn_tp_size (= tensor_parallel_size / cp_size, where
@@ -30,20 +29,13 @@ struct CpGroupTopology {
   int cp_size{1};
   int cp_color{0};
   int cp_key{0};
-
-  int dcp_rank{0};
-  int dcp_size{1};
-  int dcp_color{0};
-  int dcp_key{0};
 };
 
-// Derives both sub-groups from a node-local rank:
+// Derives the CP sub-group from a node-local rank:
 //   block_size = attn_tp_size * cp_size
 //   cp_color   = (rank / block_size) * attn_tp_size + (rank % attn_tp_size)
 //   cp_key     = (rank % block_size) / attn_tp_size
-//   dcp_color  = rank / dcp_size
-//   dcp_key    = rank % dcp_size
-// attn_tp_size/cp_size/dcp_size <= 0 are treated as 1, i.e. the sub-group is disabled.
-CpGroupTopology ComputeCpGroupTopology(int rank, int attn_tp_size, int cp_size, int dcp_size);
+// attn_tp_size/cp_size <= 0 are treated as 1, i.e. the sub-group is disabled.
+CpGroupTopology ComputeCpGroupTopology(int rank, int attn_tp_size, int cp_size);
 
 }  // namespace ksana_llm

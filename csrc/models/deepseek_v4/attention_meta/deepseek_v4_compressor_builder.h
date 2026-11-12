@@ -22,12 +22,9 @@ void AppendPrefillPlans(const std::vector<const ForwardRequest*>& dp_reqs, int c
 bool ShouldSkipCompressorTailRead(const ForwardRequest& req);
 
 // Prepares per-batch compressor metadata for a single forward step.
-// dcp_size/dcp_rank: DCP round-robin ownership for c4/c128 compressed-chunk storage (see
-// PrepareOutLoc in the .cpp); pass dcp_size=1 outside DCP.
 void PrepareCompressor(const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id,
                        CompressorSharedAttentionMeta& compressor_shared, CompressorAttentionMeta& flash_compressor,
                        CompressorAttentionMeta* paged_compressor, std::shared_ptr<Context> context,
-                       bool is_speculative_draft = false, int dcp_size = 1, int dcp_rank = 0,
-                       bool dp_grouping = false);
+                       bool is_speculative_draft = false, bool dp_grouping = false);
 
 }  // namespace ksana_llm

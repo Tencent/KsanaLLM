@@ -34,18 +34,18 @@ constexpr int kDev = DEVICE_TYPE_HYGON;
 
 }  // namespace
 
-TEST(HygonDeviceTest, CpDcpInitializationRejectsBeforeAnyDeviceOrCollectiveAccess) {
+TEST(HygonDeviceTest, CpInitializationRejectsBeforeAnyDeviceOrCollectiveAccess) {
   // A null base context is deliberate: unsupported topology must fail before
   // dereferencing it, setting initialization state, or calling an RCCL API.
   HygonDeviceContextExtension<kDev> extension(nullptr);
   const ncclUniqueId uid{};
-  for (const auto& sizes : std::vector<std::pair<int, int>>{{2, 1}, {1, 2}, {2, 2}}) {
-    SCOPED_TRACE(::testing::Message() << "cp=" << sizes.first << ", dcp=" << sizes.second);
+  for (const int cp_size : {2, 4}) {
+    SCOPED_TRACE(::testing::Message() << "cp=" << cp_size);
     try {
-      extension.InitNcclParam(uid, 1, sizes.first, sizes.second);
-      FAIL() << "Missing CP/DCP initialization must fail before RCCL submission";
+      extension.InitNcclParam(uid, 1, cp_size);
+      FAIL() << "Missing CP initialization must fail before RCCL submission";
     } catch (const std::runtime_error& error) {
-      EXPECT_NE(std::string(error.what()).find("CP/DCP communicator initialization is not implemented"),
+      EXPECT_NE(std::string(error.what()).find("Hygon CP communicator initialization is not implemented"),
                 std::string::npos);
     }
     EXPECT_FALSE(extension.nccl_init_started_.load());

@@ -22,18 +22,8 @@ namespace {
 
 // ── Helper: physical-position calculators ────────────────────────────────────
 
-// SWA is NOT round-robin sharded across DCP ranks the way the C4/C128 compressed-KV chunks are:
-// every rank independently stores and attends to its OWN complete sliding-window history (no
-// cross-rank AllGather/merge exists for SWA, so each rank must be fully self-sufficient). A SWA
-// block-id therefore always spans exactly block_token_num tokens, regardless of dcp_size -- unlike
-// the primary FA/C4/C128 pool where cache_manager_interface.h's GetRequestStepBlockNumber doc
-// comment explains consecutive dcp_size ranks sharing one block-id space. The cache manager
-// (DirectCacheManager::AllocateRequestBlocks / PrefixCacheManager's equivalent) compensates for
-// this by allocating dcp_size independent physical SWA blocks per dcp-scaled FA block position
-// (encoding them as fa_block_id*dcp_size+sub_index), so swa_kv_cache_block_idx_offsets' values are
-// already in this un-scaled, per-block_token_num unit -- no dcp_size factor belongs here. Using
-// the scaled width here previously made two different tokens alias onto the same physical offset
-// and overwrite each other once a request's history exceeded one span (see memory bug record).
+// A SWA block-id always spans exactly block_token_num tokens, so swa_kv_cache_block_idx_offsets'
+// values are already in this un-scaled, per-block_token_num unit.
 
 // Map a logical token position to its physical slot in the SWA pool.
 // Assumes swa_kv_cache_block_idx_offsets are contiguous (offsets[i] == offsets[0] + i).
@@ -97,8 +87,7 @@ void InitSwaBasePointersIfNeeded(MqaSharedAttentionMeta& mqa_shared, const ReqPt
 // ── Helper: SWA cache buffer range ───────────────────────────────────────────
 
 // Describes the FA-block range that the SWA cache buffer must cover for one request.
-// SWA block-ids are un-scaled (see the comment above GetSwaPoolTokenPos): one block-id always
-// spans exactly block_token_num tokens, independent of dcp_size.
+// One block-id always spans exactly block_token_num tokens.
 //
 // slots is the arithmetic size of [swa_start_blk, end_blk] (end_blk - swa_start_blk + 1), i.e. one
 // reserved buffer slot per possible block position in that range, NOT a count of how many of
@@ -160,29 +149,8 @@ void ReserveSwaBufferRegion(MqaAttentionMeta& mqa_meta, MqaSharedAttentionMeta& 
 
 template <typename ReqPtrContainer>
 void PrepareOutLoc(MqaAttentionMeta& mqa_meta, MqaSharedAttentionMeta& mqa_shared, const ReqPtrContainer& dp_reqs,
-                   const AttentionBuilderConfig& config, int dcp_mtp_token_index = -1) {
-  // DCP+MTP/DSpark split meta (dcp_mtp_token_index >= 0): dp_reqs has exactly one request, shared
-  // by N calls (k = 0..N-1) for this same decode step -- see MqaSharedAttentionMeta's
-  // out_loc_split_cache_ doc comment for why calls k=1..N-1 must reuse call k=0's WIDE (N-row)
-  // result instead of recomputing (and re-advancing the shared cursor by) it. mqa_meta's own
-  // raw_out_loc_tensor is left as the WIDE view here -- PrepareBlockIndicesAndTopkLengths's kernel
-  // call (invoked right after this, from the same PrepareMqaPaged) indexes into it with per-row
-  // offsets spanning the full extend range and needs every row, not just this split's own; the
-  // narrow-to-one-row step for the LATER attend-time consumer happens at the end of
-  // PrepareBlockIndicesAndTopkLengths instead, alongside its own identical narrowing.
-  if (dcp_mtp_token_index > 0 && mqa_shared.out_loc_split_cache_req_ == dp_reqs.front()) {
-    mqa_meta.raw_out_loc_tensor = mqa_shared.out_loc_split_cache_;
-    return;
-  }
-
+                   const AttentionBuilderConfig& config) {
   const int block_token_num = mqa_shared.block_token_num;
-  // Every rank independently writes every token's SWA K/V to its own pool/buffer (see the comment
-  // above GetSwaPoolTokenPos): there is no DCP write-side filtering here, for either prefill or
-  // decode. An earlier version skipped writing decode tokens not "owned" by this rank
-  // (i % dcp_size != dcp_rank) to patch around a different bug (PrepareMqaPaged never setting
-  // has_non_contiguous_swa, see memory); once that root cause was fixed, filtering here only
-  // left genuine history unwritten on every rank but the one lucky enough to own a given
-  // position -- each rank must see its own COMPLETE window, not a 1/dcp_size sample of it.
   int req_buffer_start = mqa_meta.has_non_contiguous_swa ? mqa_meta.swa_buffer_region_start : -1;
   for (const auto* req : dp_reqs) {
     const int extend_len = req->GetInputIdsLength();
@@ -211,51 +179,17 @@ void PrepareOutLoc(MqaAttentionMeta& mqa_meta, MqaSharedAttentionMeta& mqa_share
   MemcpyAsync(mqa_meta.raw_out_loc_tensor.GetPtr<void>(), mqa_meta.raw_out_loc_host.data(),
               mqa_meta.raw_out_loc_host.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE,
               config.context->device->GetH2DStream());
-
-  if (dcp_mtp_token_index >= 0) {
-    // Cache the full N-row (wide) view for calls k=1..N-1 of this split group.
-    mqa_shared.out_loc_split_cache_req_ = dp_reqs.front();
-    mqa_shared.out_loc_split_cache_ = mqa_meta.raw_out_loc_tensor;
-  }
 }
 
 template <typename ReqPtrContainer>
 void PrepareBlockIndicesAndTopkLengths(MqaAttentionMeta& mqa_meta, MqaSharedAttentionMeta& mqa_shared,
                                        const ReqPtrContainer& dp_reqs, size_t total_dp_input_ids_len,
                                        const StandardAttentionMeta& standard_meta, const AttentionBuilderConfig& config,
-                                       bool is_flash, int dcp_mtp_token_index = -1) {
+                                       bool is_flash) {
   const size_t batch_size = dp_reqs.size();
-
-  // DCP+MTP/DSpark split meta, calls k=1..N-1 of this split group (see
-  // MqaSharedAttentionMeta::block_indices_split_cache_* 's doc comment): the kernel below already
-  // ran once for k=0 and wrote all N rows (indexed by the request's own extend positions, not by
-  // which split meta is calling) into the WIDE cached views; every later call just narrows down to
-  // its own row k, skipping the kernel call AND the shared-tensor cursor advance entirely (the
-  // cursor was already advanced once, by k=0, for all N rows).
-  if (dcp_mtp_token_index > 0 && mqa_shared.block_indices_split_cache_req_ == dp_reqs.front()) {
-    const size_t row = static_cast<size_t>(dcp_mtp_token_index);
-    const size_t effective_swa_size = mqa_shared.block_indices_split_cache_swa_.shape[1];
-    const size_t aligned_c128_max = mqa_shared.block_indices_split_cache_c128_.shape[1];
-    mqa_meta.raw_out_loc_tensor = mqa_meta.raw_out_loc_tensor.GetView({1}, row);
-    mqa_meta.swa_block_indices_tensor =
-        mqa_shared.block_indices_split_cache_swa_.GetView({1, effective_swa_size}, row * effective_swa_size);
-    mqa_meta.c128_block_indices_tensor =
-        mqa_shared.block_indices_split_cache_c128_.GetView({1, aligned_c128_max}, row * aligned_c128_max);
-    // c128_topk_lengths_tensor is per-request (batch_size==1 here), not per-split-row: k=0's single
-    // row IS the request's one and only topk length, already correct and identical for every split
-    // call of this same request -- nothing to re-slice or re-narrow.
-    mqa_meta.c128_topk_lengths_tensor = mqa_shared.block_indices_split_cache_topk_lengths_;
-    if (mqa_shared.block_indices_split_cache_c128_global_.GetElementNumber() > 0) {
-      mqa_meta.c128_global_positions_tensor = mqa_shared.block_indices_split_cache_c128_global_.GetView(
-          {1, aligned_c128_max}, row * aligned_c128_max);
-    }
-    return;
-  }
 
   // tail_stride: number of prefix entries to pre-fill per request (sliding window - 1, same for causal/noncausal).
   constexpr int kTailStride = MqaSharedAttentionMeta::kSwaSize - 1;
-  // Every rank writes/reads its own COMPLETE SWA history (see the comment above
-  // GetSwaPoolTokenPos) -- no DCP write-side filtering, for either prefill or decode.
 
   mqa_shared.cu_extend_lens_host.assign(1, 0);
   mqa_shared.cu_prefix_lens_host.assign(1, 0);
@@ -327,16 +261,8 @@ void PrepareBlockIndicesAndTopkLengths(MqaAttentionMeta& mqa_meta, MqaSharedAtte
   const int aligned_c128_max =
       RoundUp(c128_max_seq_len_clamp1, static_cast<int>(MqaSharedAttentionMeta::kTopkBlockSize));
 
-  // DCP+MTP/DSpark split meta (dcp_mtp_token_index >= 0): attention_meta_creator.cpp splits one
-  // multi-token request into N single-token metas, each with total_dp_input_ids_len == 1 -- but
-  // req->GetInputIdsLength() above (via extend_len) still reports the ORIGINAL multi-token count
-  // (the request object itself isn't split), so cu_extend_lens_host.back() -- the actual row
-  // count PrepareDsv4MqaMeta's kernel below will write, one row per extend position -- is the
-  // full original width, not 1. Sizing the buffers by the (possibly too-small) caller-supplied
-  // total_dp_input_ids_len let the kernel write past the allocated view into whatever the shared
-  // backing tensor's next meta/request occupies -- the actual root cause of DCP+DSpark/MTP
-  // producing garbage: every one of the N split calls for one block silently corrupted its
-  // neighbors' swa_block_indices/c128_block_indices/c128_global_positions.
+  // Defensive: size the per-meta views by the actual extend-row count, which the caller's
+  // total_dp_input_ids_len should match.
   const size_t actual_extend_rows = static_cast<size_t>(mqa_shared.cu_extend_lens_host.back());
   const size_t alloc_rows = std::max(total_dp_input_ids_len, actual_extend_rows);
 
@@ -353,18 +279,6 @@ void PrepareBlockIndicesAndTopkLengths(MqaAttentionMeta& mqa_meta, MqaSharedAtte
       mqa_shared.c128_topk_lengths_tensor.GetView({batch_size}, mqa_shared.c128_topk_lengths_tensor.shape[0]);
   mqa_shared.c128_topk_lengths_tensor.shape[0] += mqa_meta.c128_topk_lengths_tensor.GetElementNumber();
 
-  // The c128 global-position output is only allocated (and only written) under DCP.
-  int32_t* c128_global_positions_ptr = nullptr;
-  const bool dcp_c128 = (config.dcp_size > 1);
-  if (dcp_c128) {
-    KLLM_CHECK_WITH_INFO(mqa_shared.c128_global_positions_allocated,
-                         "c128_global_positions_tensor must be allocated when dcp_size > 1");
-    mqa_meta.c128_global_positions_tensor = mqa_shared.c128_global_positions_tensor.GetView(
-        {alloc_rows, static_cast<size_t>(aligned_c128_max)}, mqa_shared.c128_global_positions_tensor.shape[0]);
-    mqa_shared.c128_global_positions_tensor.shape[0] += mqa_meta.c128_global_positions_tensor.GetElementNumber();
-    c128_global_positions_ptr = mqa_meta.c128_global_positions_tensor.GetPtr<int32_t>();
-  }
-
   PrepareDsv4MqaMeta(
       mqa_shared.cu_extend_lens_tensor.GetPtr<const int32_t>(),
       mqa_shared.cu_prefix_lens_tensor.GetPtr<const int32_t>(), standard_meta.block_table.GetPtr<const int32_t>(),
@@ -372,35 +286,8 @@ void PrepareBlockIndicesAndTopkLengths(MqaAttentionMeta& mqa_meta, MqaSharedAtte
       mqa_shared.swa_prefix_tail_block_indices_tensor.GetPtr<const int32_t>(), batch_size, mqa_shared.block_token_num,
       block_table_stride, max_extend_len, mqa_meta.swa_block_indices_tensor.GetPtr<int32_t>(),
       mqa_meta.c128_block_indices_tensor.GetPtr<int32_t>(), mqa_meta.c128_topk_lengths_tensor.GetPtr<int32_t>(),
-      c128_global_positions_ptr, effective_swa_size, aligned_c128_max,
-      /*fill_topk_with_stride=*/is_flash, noncausal, config.dcp_size, config.context->device->GetH2DStream());
-
-  // Now that the kernel above has captured the wide (alloc_rows-row) pointers it needs to build
-  // a noncausal window seeing every sibling position, narrow every per-meta view down to just
-  // this split's own row so the LATER attend-time consumer (PagedDsv4AttentionLayer::ForwardT,
-  // which has exactly ONE row of Q for this meta) reads the slot/window/chunk-list that actually
-  // belongs to token dcp_mtp_token_index -- not row 0, which is some OTHER split meta's token.
-  if (dcp_mtp_token_index >= 0) {
-    // Cache the WIDE (pre-narrow) views for calls k=1..N-1 of this split group (see
-    // block_indices_split_cache_* 's doc comment) -- captured before narrowing below.
-    mqa_shared.block_indices_split_cache_req_ = dp_reqs.front();
-    mqa_shared.block_indices_split_cache_swa_ = mqa_meta.swa_block_indices_tensor;
-    mqa_shared.block_indices_split_cache_c128_ = mqa_meta.c128_block_indices_tensor;
-    mqa_shared.block_indices_split_cache_topk_lengths_ = mqa_meta.c128_topk_lengths_tensor;
-    mqa_shared.block_indices_split_cache_c128_global_ =
-        c128_global_positions_ptr != nullptr ? mqa_meta.c128_global_positions_tensor : Tensor();
-
-    const size_t row = static_cast<size_t>(dcp_mtp_token_index);
-    mqa_meta.raw_out_loc_tensor = mqa_meta.raw_out_loc_tensor.GetView({1}, row);
-    mqa_meta.swa_block_indices_tensor = mqa_meta.swa_block_indices_tensor.GetView(
-        {1, effective_swa_size}, row * effective_swa_size);
-    mqa_meta.c128_block_indices_tensor = mqa_meta.c128_block_indices_tensor.GetView(
-        {1, static_cast<size_t>(aligned_c128_max)}, row * static_cast<size_t>(aligned_c128_max));
-    if (c128_global_positions_ptr != nullptr) {
-      mqa_meta.c128_global_positions_tensor = mqa_meta.c128_global_positions_tensor.GetView(
-          {1, static_cast<size_t>(aligned_c128_max)}, row * static_cast<size_t>(aligned_c128_max));
-    }
-  }
+      nullptr, effective_swa_size, aligned_c128_max,
+      /*fill_topk_with_stride=*/is_flash, noncausal, config.context->device->GetH2DStream());
 }
 
 void AssignTileSchedulerAndNumSplits(MqaAttentionMeta& mqa_meta, MqaSharedAttentionMeta& mqa_shared, size_t q_seq_len,
@@ -440,9 +327,8 @@ void PrepareSwaCopyLists(MqaAttentionMeta& mqa_meta, MqaSharedAttentionMeta& mqa
   // Each buffer slot stores one layer's SWA KV data (per_layer_swa_block_size bytes).
   // Layer offset is applied via BatchMemoryD2D src_offset/dst_offset at Forward time.
   const size_t per_layer = static_cast<size_t>(mqa_shared.per_layer_swa_block_size);
-  // global_blk (from req->swa_kv_cache_block_idx_offsets) is un-scaled (see the comment above
-  // GetSwaPoolTokenPos): one unit spans exactly block_token_num global tokens, regardless of
-  // dcp_size.
+  // global_blk (from req->swa_kv_cache_block_idx_offsets) is un-scaled: one unit spans exactly
+  // block_token_num global tokens.
   const int span = block_token_num;
 
   int req_buffer_start = mqa_meta.swa_buffer_region_start;
@@ -510,28 +396,8 @@ void PrepareSwaCopyLists(MqaAttentionMeta& mqa_meta, MqaSharedAttentionMeta& mqa
 
 // Detect whether this batch needs the non-contiguous ("buffer") SWA sharding path, respecting
 // RuntimeConfig override flags. Shared by both PrepareMqaFlash and PrepareMqaPaged.
-//
-// Under DCP (dcp_size > 1), BOTH flash and paged must agree on the same storage: buffer. Decode
-// (paged) requests never populate req->swa_kv_cache_blocks / swa_kv_cache_block_idx_offsets at
-// all (DCP's SWA layout is compact/buffer-based, scheme A -- see PrepareOutLoc's DCP comment), so
-// the "naturally non-contiguous" scan below can never observe anything on the paged path and
-// always falls through to false; if flash wrote to the pool while paged read from the buffer,
-// decode would read never-written buffer memory regardless of how correct its own indices are
-// (verified experimentally: fixing only the paged side made SWA indices resolve to real slots
-// again but decode output was still garbage, because prefill's actual KV bytes were never in
-// that buffer). So this must be a single dcp_size>1 check shared by both callers, not an
-// is_paged-gated one -- prefill and decode have to target the same physical storage.
 template <typename ReqPtrContainer>
 static bool DetectNonContiguousSwa(const ReqPtrContainer& dp_reqs, const AttentionBuilderConfig& config) {
-  // DCP has no working fallback: req->swa_kv_cache_blocks is permanently empty for paged (decode)
-  // requests under DCP, so the buffer path isn't an optional perf mode here the way
-  // enable_non_contiguous_swa_mode's "rollback" framing assumes for the non-DCP case -- disabling
-  // it would make every decode step's SWA window resolve to -1 unconditionally. Checked before
-  // the rollback flag on purpose: that flag's "force-disable" is only a meaningful rollback where
-  // the pool path is actually a working alternative.
-  if (config.dcp_size > 1) {
-    return true;
-  }
   const auto& rtcfg = config.runtime_config;
   if (!rtcfg.enable_non_contiguous_swa_mode) {
     return false;
@@ -606,44 +472,17 @@ void PrepareMqaPaged(MqaAttentionMeta& mqa_meta, MqaSharedAttentionMeta& mqa_sha
 
   InitSwaBasePointersIfNeeded(mqa_shared, paged_meta.dp_reqs);
 
-  // Paged (decode) requests DO populate req->swa_kv_cache_blocks / swa_kv_cache_block_idx_offsets
-  // via the cache manager (DirectCacheManager::AllocateRequestBlocks / UpdateRequestTokens,
-  // PrefixCacheManager's equivalents) -- the earlier "pool is always empty under DCP" assumption
-  // was wrong. The buffer therefore needs the same pool<->buffer mirroring PrepareMqaFlash does,
-  // or it only ever holds whatever this step's KV-insert kernel just wrote: every OTHER position
-  // in the sliding window (the actual history) reads back buffer memory that was never
-  // initialised/copied from the pool, producing garbage attention output. The crash that
-  // originally motivated skipping this call predated the swa_pre_copy_*/swa_post_copy_* buffer
-  // allocation fix in deepseek_v4_attention_meta.cpp (those tensors were unconditionally
-  // allocated only when enable_non_contiguous_swa_mode, which defaults false); now that
-  // allocation also triggers on dcp_size > 1, the same shared tensors PrepareMqaFlash writes into
-  // are correctly sized here too.
   mqa_meta.has_non_contiguous_swa = DetectNonContiguousSwa(paged_meta.dp_reqs, config);
 
   if (mqa_meta.has_non_contiguous_swa) {
-    // DCP+MTP/DSpark split meta (paged_meta.dcp_mtp_token_index >= 0): dp_reqs has exactly one
-    // request shared by N calls (k = 0..N-1) for this step -- see
-    // MqaSharedAttentionMeta::swa_buffer_split_cache_* 's doc comment for why only k=0 may
-    // reserve a buffer region and queue the pre/post-copy D2D transfers; k=1..N-1 just reuse
-    // k=0's region start so PrepareOutLoc/PrepareBlockIndicesAndTopkLengths's buffer-relative
-    // slot math still sees the right offset, without re-reserving or re-queuing.
-    const int dcp_mtp_token_index = paged_meta.dcp_mtp_token_index;
-    if (dcp_mtp_token_index > 0 && mqa_shared.swa_buffer_split_cache_req_ == paged_meta.dp_reqs.front()) {
-      mqa_meta.swa_buffer_region_start = mqa_shared.swa_buffer_split_cache_region_start_;
-    } else {
-      ReserveSwaBufferRegion(mqa_meta, mqa_shared, paged_meta.dp_reqs, mqa_shared.block_token_num);
-      PrepareSwaCopyLists(mqa_meta, mqa_shared, paged_meta.dp_reqs, config);
-      if (dcp_mtp_token_index >= 0) {
-        mqa_shared.swa_buffer_split_cache_req_ = paged_meta.dp_reqs.front();
-        mqa_shared.swa_buffer_split_cache_region_start_ = mqa_meta.swa_buffer_region_start;
-      }
-    }
+    ReserveSwaBufferRegion(mqa_meta, mqa_shared, paged_meta.dp_reqs, mqa_shared.block_token_num);
+    PrepareSwaCopyLists(mqa_meta, mqa_shared, paged_meta.dp_reqs, config);
   }
 
-  PrepareOutLoc(mqa_meta, mqa_shared, paged_meta.dp_reqs, config, paged_meta.dcp_mtp_token_index);
+  PrepareOutLoc(mqa_meta, mqa_shared, paged_meta.dp_reqs, config);
   PrepareBlockIndicesAndTopkLengths(mqa_meta, mqa_shared, paged_meta.dp_reqs, paged_meta.total_dp_input_ids_len,
                                     static_cast<const StandardAttentionMeta&>(paged_meta), config,
-                                    /*is_flash=*/false, paged_meta.dcp_mtp_token_index);
+                                    /*is_flash=*/false);
 
   const size_t paged_batch = paged_meta.dp_reqs.size();
   AssignTileSchedulerAndNumSplits(mqa_meta, mqa_shared, paged_meta.q_seq_len, paged_batch, /*is_flash=*/false);

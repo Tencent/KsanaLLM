@@ -97,51 +97,6 @@ struct MqaSharedAttentionMeta {
   Tensor c128_block_indices_tensor;  // DEVICE, INT32, [max_token_num, aligned_max_c128_seq_len]
   Tensor c128_topk_lengths_tensor;   // DEVICE, INT32, [max_batch_size]
 
-  // DCP+MTP/DSpark split-meta cache: AttentionMetaCreator::BuildAttentionMetas splits one
-  // multi-token verify request into N single-token page_metas sharing the same ForwardRequest*,
-  // each calling PrepareMqaPaged once (k = 0, 1, ..., N-1, in order -- see
-  // dcp_mtp_token_index's doc comment). PrepareOutLoc and PrepareBlockIndicesAndTopkLengths each
-  // need to produce N rows of data from ONE kernel/host computation over the request's full
-  // extend range (the kernel needs the WIDE view to build each row's noncausal window against
-  // every sibling position -- see PrepareBlockIndicesAndTopkLengths's comment), then let every
-  // one of the N split calls slice out its own row. Without this cache, split call k naively
-  // re-ran the full computation and advanced the shared tensors' write cursor by N again, so N
-  // calls advanced the cursor by N^2 instead of N -- overflowing swa_block_indices_tensor/
-  // c128_block_indices_tensor/c128_global_positions_tensor/raw_out_loc_tensor once total
-  // decode-step rows exceeded max_token_num (see memory
-  // project_cp_pcp_verification_checklist.md §42.0).
-  //
-  // Two independent req-pointer keys (not one): PrepareOutLoc and PrepareBlockIndicesAndTopkLengths
-  // are called back-to-back for the SAME split group but are functionally unrelated computations
-  // over independent backing tensors -- sharing one key would make the second function's k=0 call
-  // (for a request PrepareOutLoc already cached) wrongly believe it, too, has cached data.
-  // Cleared every step by ResetCursor(); a stale pointer from a prior step could otherwise alias a
-  // freshly-allocated ForwardRequest at the same address.
-  const void* out_loc_split_cache_req_ = nullptr;
-  Tensor out_loc_split_cache_;
-  const void* block_indices_split_cache_req_ = nullptr;
-  Tensor block_indices_split_cache_swa_;
-  Tensor block_indices_split_cache_c128_;
-  Tensor block_indices_split_cache_c128_global_;
-  // c128_topk_lengths_tensor is per-REQUEST (one value, not one per split row), so k=0's call
-  // already wrote the single correct value for this request; later calls just reuse it as-is
-  // (no row-narrowing needed, unlike the three tensors above).
-  Tensor block_indices_split_cache_topk_lengths_;
-  // Non-contiguous SWA buffer region: ReserveSwaBufferRegion/PrepareSwaCopyLists must run ONCE per
-  // request per step (k=0 of a DCP+MTP/DSpark split group), not once per split call -- every one
-  // of the N split calls shares the same req (same kv_cached_token_num/seq_len), so calling these
-  // N times would (a) reserve N independent buffer regions, advancing swa_buffer_cursor by N times
-  // the real requirement, and (b) queue N redundant sets of pre/post-copy D2D transfers that all
-  // target the SAME pool address (PrepareSwaCopyLists's post-copy condition depends only on the
-  // request's kv_cached_token_num/seq_len, identical across all N calls) -- a race whose winner
-  // depends on GPU scheduling order, producing the DCP+DSpark non-deterministic divergence tracked
-  // in memory project_cp_pcp_verification_checklist.md §52.0. Calls k=1..N-1 reuse k=0's
-  // swa_buffer_region_start and skip the D2D queuing entirely (mqa_meta.has_non_contiguous_swa
-  // stays true so PrepareOutLoc/PrepareBlockIndicesAndTopkLengths's buffer-relative math is still
-  // exercised, just without re-reserving or re-queuing).
-  const void* swa_buffer_split_cache_req_ = nullptr;
-  int swa_buffer_split_cache_region_start_ = 0;
-
   // tile_scheduler_metadatas (one entry per q_seq_len [1..threshold], plus one extra for flash prefill)
   std::vector<Tensor> c4_tile_scheduler_metadatas;
   std::vector<Tensor> c128_tile_scheduler_metadatas;
@@ -155,17 +110,6 @@ struct MqaSharedAttentionMeta {
   //   slot 2..2+N-1: per-layer SWA base ptr (void*)
   Tensor layer_swa_kv_cache_ptr_tensor;  // HOST, INT64, [2 + layer_num_on_node]
   Tensor c4_block_indices_tensor;        // DEVICE, INT32, [max_token_num, index_topk] — written by C4 Indexer
-  // DCP scratch tensors for cross-rank top-K merge (allocated only when dcp_size > 1).
-  Tensor dcp_raw_topk_indices_tensor;       // DEVICE, INT32, [max_token_num, index_topk] — local logical positions
-  Tensor dcp_local_topk_scores_tensor;      // DEVICE, FP32,  [max_token_num, index_topk] — scores for the above
-  Tensor dcp_global_topk_positions_tensor;  // DEVICE, INT32, [max_token_num, index_topk] — MergeDcpTopK output
-  // Global logical c128 chunk ids, one column per chunk. Distinct from c128_block_indices_tensor, which
-  // holds physical slots: the DCP read path needs logical ids so it can filter by chunk ownership and
-  // convert to local slots downstream.
-  Tensor c128_global_positions_tensor;  // DEVICE, INT32, [max_token_num, aligned_max_c128_seq_len]
-  // Allocation is decided once in Init; ResetCursor zeroes the row cursor each batch, so this flag
-  // (not GetElementNumber) is what distinguishes "not allocated" from "cursor at zero".
-  bool c128_global_positions_allocated = false;
   // tail tensor layout:
   //   slot 0     : device_block_num (int64)
   //   slot 1..N-1: per-layer tail base ptr (void*)
@@ -183,7 +127,7 @@ struct MqaSharedAttentionMeta {
 
   // Step-scoped cursor into swa_cache_buffer: the next free slot. One batch step can invoke
   // PrepareMqaFlash once AND PrepareMqaPaged once per page_meta bucket (q_seq_len-sorted decode
-  // groups, or one bucket per MTP token under DCP) -- each call reserves its own disjoint slice of
+  // groups) -- each call reserves its own disjoint slice of
   // the shared buffer by reading and advancing this cursor (see ReserveSwaBufferRegion in
   // deepseek_v4_mqa_builder.cpp), so two meta groups in the same step never alias the same
   // physical slots. Previously each call independently started counting from slot 0, so a flash
@@ -299,8 +243,6 @@ struct MqaAttentionMeta {
   Tensor swa_block_indices_tensor;
   Tensor c128_block_indices_tensor;
   Tensor c128_topk_lengths_tensor;
-  // Only populated under DCP (dcp_size > 1); empty otherwise.
-  Tensor c128_global_positions_tensor;
 
   // tile_scheduler_metadata & num_splits sliced from shared pool per batch
   Tensor c4_tile_scheduler_metadata;
@@ -336,7 +278,6 @@ struct MqaAttentionMeta {
     swa_buffer_region_start = 0;
     // Drop last batch's views: a fresh Prepare* call re-slices them, and a flash-only or decode-only
     // batch must not leave a stale view pointing into another meta's rows.
-    c128_global_positions_tensor = Tensor();
     swa_pre_copy_src_host.clear();
     swa_pre_copy_dst_host.clear();
     swa_post_copy_src_host.clear();

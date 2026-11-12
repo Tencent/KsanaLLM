@@ -57,11 +57,11 @@ Status InitDeviceCommunicationCallable::Call(const IpcRequest* request, IpcRespo
   try {
 #if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
     const InitDeviceCommunicationRequest* real_req = static_cast<const InitDeviceCommunicationRequest*>(request);
-    // CP/DCP sub-groups are derived by the selected communication implementation.
-    // Both sizes default to one, so ordinary TP creates no extra communicator.
+    // CP sub-groups are derived by the selected communication implementation.
+    // The size defaults to one, so ordinary TP creates no extra communicator.
     context_->device->ext->InitNcclParam(
         real_req->nccl_uid, static_cast<int>(context_->global->GetAttentionTensorParallelSizeForCp()),
-        static_cast<int>(context_->global->GetContextParallelSize()), static_cast<int>(context_->global->GetDcpSize()));
+        static_cast<int>(context_->global->GetContextParallelSize()));
 #elif defined(ENABLE_KUNLUN)
     const InitDeviceCommunicationRequest* real_req = static_cast<const InitDeviceCommunicationRequest*>(request);
     context_->device->ext->SetBKCLUniqueId(real_req->bkcl_uid);

@@ -13,14 +13,12 @@
 
 namespace ksana_llm {
 
-LayerCpPlacement ComputeLayerCpPlacement(int device_rank, size_t attn_tp_size_for_cp, size_t cp_size, size_t dcp_size) {
+LayerCpPlacement ComputeLayerCpPlacement(int device_rank, size_t attn_tp_size_for_cp, size_t cp_size) {
   const CpGroupTopology topo = ComputeCpGroupTopology(device_rank, static_cast<int>(attn_tp_size_for_cp),
-                                                      static_cast<int>(cp_size), static_cast<int>(dcp_size));
+                                                      static_cast<int>(cp_size));
   LayerCpPlacement placement;
   placement.cp_size = topo.cp_size;
   placement.cp_rank = topo.cp_rank;
-  placement.dcp_size = topo.dcp_size;
-  placement.dcp_rank = topo.dcp_rank;
   return placement;
 }
 
@@ -94,11 +92,9 @@ void ModelCreationConfig::Init(const BaseModelConfig& model_config, const Runtim
   // CP ranks are grouped on tp/cp, so the placement has to come from the CP-specific attn_tp_size.
   const LayerCpPlacement placement =
       ComputeLayerCpPlacement(context->device->GetDeviceId(), context->global->GetAttentionTensorParallelSizeForCp(),
-                              context->global->GetContextParallelSize(), context->global->GetDcpSize());
+                              context->global->GetContextParallelSize());
   attn_config.layer_info.cp_size = placement.cp_size;
   attn_config.layer_info.cp_rank = placement.cp_rank;
-  attn_config.layer_info.dcp_size = placement.dcp_size;
-  attn_config.layer_info.dcp_rank = placement.dcp_rank;
 
   attn_config.layer_info.kv_cache_dtype = runtime_config.attn_backend_config.kv_cache_dtype;
   attn_config.layer_info.position_encoding = position_encoding;

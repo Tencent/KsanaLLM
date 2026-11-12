@@ -39,7 +39,7 @@ class CacheManagerInterface {
   // number for the specific request.
   //
   // Reservation policy (single source of truth for both V1 and EDS):
-  //   accounting_block_token_num = block_token_num * dcp_size
+  //   accounting_block_token_num = block_token_num
   //   total_blocks = ceil((input_token_lens + 1) / accounting_block_token_num)  // +1 for the first sampler-produced
   //                + ceil(draft_token_num      / accounting_block_token_num)    //   token after prefill, + a
   //                                                                            //   separately-reserved chunk for
@@ -48,11 +48,6 @@ class CacheManagerInterface {
   // when input's tail block has free slots). This matches the "+1 block" design intent reused by the dispatcher in
   // pd_v2 — Decode and Prefill must end up with the same block count for the wire contract to hold.
   // draft_token_num covers MTP/DSpark and EAGLE3 alike; see GlobalContext::GetDraftStepNum.
-  // dcp_size (CacheManagerConfig::dcp_size, default 1) accounts for DCP: consecutive dcp_size ranks
-  // share one block-id space (see InferenceEngine's DCP BlockAllocatorGroupConfig partitioning), so
-  // one block-id now spans dcp_size times as many global token positions -- physical block layout
-  // (block_token_num itself) is unaffected, only how many block-ids a given sequence length needs.
-  // dcp_size==1 (the default) makes this formula identical to the pre-DCP one.
   virtual size_t GetRequestStepBlockNumber(int64_t req_id, size_t input_token_lens, size_t draft_token_num = 0) = 0;
 
   // Get the needed block num for specific request if only one next token.

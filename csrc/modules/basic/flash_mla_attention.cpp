@@ -242,11 +242,6 @@ Status FlashMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
         .cp_slots = &model_input->flash_meta->slots,
         .cp_slot_q_offsets = &model_input->flash_meta->slot_q_offsets,
         .cp_slot_kv_offsets = &model_input->flash_meta->slot_kv_offsets,
-        .dcp_size = model_input->dcp_size_,
-        .dcp_rank = model_input->dcp_rank_,
-        .dcp_prefill_owned_rows = &model_input->dcp_prefill_owned_rows_,
-        .dcp_prefill_local_without_prefix_offsets = &model_input->dcp_prefill_local_without_prefix_offsets_,
-        .dcp_prefill_prefix_offsets = &model_input->dcp_prefill_prefix_offsets_,
 #ifdef ENABLE_KUNLUN
         .dp_input_offset_int32 = &model_input->dp_input_offset_int32_tensor,
         .dp_prefill_q_offset_int32 = &model_input->dp_prefill_q_offset_int32_tensor,

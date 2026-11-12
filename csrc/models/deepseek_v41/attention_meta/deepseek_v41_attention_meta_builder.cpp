@@ -117,7 +117,7 @@ void DeepSeekV41FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Share
 
   PrepareFlashMla(dsv41_meta.mla, dsv41_meta.dsa, dsv41_shared.mla, dsv41_shared.dsa, standard_meta, config_);
   if (meta.use_cache) {
-    PrepareStoreOutLoc(dsv41_meta.dsa, dsv41_shared.dsa, meta, config_, false);
+    PrepareStoreOutLoc(dsv41_meta.dsa, dsv41_shared.dsa, meta, config_);
     PrepareDSAExpandedBlockTable(dsv41_meta.dsa, dsv41_shared.dsa, meta, config_);
   }
   PrepareMqaV41Flash(dsv41_meta.mqa_v41, dsv41_shared.mqa_v41, meta, config_);
@@ -156,12 +156,7 @@ void DeepSeekV41PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, Share
   auto& standard_meta = static_cast<StandardAttentionMeta&>(meta);
 
   PrepareFlashMla(dsv41_meta.mla, dsv41_meta.dsa, dsv41_shared.mla, dsv41_shared.dsa, standard_meta, config_);
-  // dcp_mtp_token_index must still be forwarded even though apply_dcp_filter is false here: the
-  // DCP+MTP split into single-token metas (AttentionMetaCreator::BuildAttentionMetas) happens
-  // whenever dcp_size>1 && input_ids_len>1, independent of apply_dcp_filter -- see
-  // PrepareStoreOutLoc's dsa_attention_meta_builder.cpp comment for why omitting it re-walks the
-  // SAME request's full range once per split meta and overflows store_out_loc's cursor.
-  PrepareStoreOutLoc(dsv41_meta.dsa, dsv41_shared.dsa, meta, config_, false, meta.dcp_mtp_token_index);
+  PrepareStoreOutLoc(dsv41_meta.dsa, dsv41_shared.dsa, meta, config_);
   PrepareDSAExpandedBlockTable(dsv41_meta.dsa, dsv41_shared.dsa, meta, config_);
   PrepareMqaV41Paged(dsv41_meta.mqa_v41, dsv41_shared.mqa_v41, meta, config_);
 #endif

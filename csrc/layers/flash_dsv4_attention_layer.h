@@ -53,39 +53,6 @@ class FlashDsv4AttentionLayer : public AttentionLayer {
   size_t max_token_num_ = 0;
   uint32_t page_bits_;              // log2(block_token_num)
   int compressed_block_token_num_;  // block_token_num / compress_ratio
-
-  // DCP (Decode Context Parallelism) scratch buffers, flash/prefill path. Allocated in Init only
-  // when dcp_size_ > 1, sized by max_batch_ (NOT max_token_num_/max_step_token_num -- see
-  // ForwardT's chunking loop): a flash call's token_num can exceed max_batch_ (many tokens per
-  // request), so DCP attention runs in max_batch_-sized chunks, each chunk reusing these same
-  // small buffers, to avoid scaling DCP scratch memory with the much larger max_step_token_num.
-  // Field-for-field mirror of PagedDsv4AttentionLayer's DCP members (see its doc comments for the
-  // rationale behind each) -- every row here is one independent query position with its own
-  // merged top-K candidate set, exactly PagedDsv4AttentionLayer's per-decode-row model, which is
-  // why flash's chunking loop reuses decode's batch_size=chunk_size, q_seq_len=1 semantics instead
-  // of flash's own batch_size=1, q_seq_len=token_num convention.
-  Tensor dcp_local_q_normed_;
-  Tensor dcp_gathered_q_nope_;
-  Tensor dcp_expanded_output_;
-  Tensor dcp_local_indices_;
-  Tensor dcp_topk_length_;
-  Tensor dcp_sparse_workspace_;
-  size_t dcp_sparse_q_scratch_bytes_ = 0;
-  int dcp_size_ = 1;
-  Tensor dcp_tile_scheduler_metadata_;
-  Tensor dcp_num_splits_;
-  Tensor dcp_expanded_attn_sink_;
-  // dcp_squeezed_lse_: scratch for Step 5's post-squeeze LSE (only used when expanded_heads <
-  // kMinNumHeads). Must NOT reuse workspace_buffer_ -- that buffer also backs expanded_q_ptr/
-  // expanded_out_ptr (the Q-Norm+RoPE expand step above the DCP branch), which the chunking loop's
-  // Step 0 keeps re-reading on every iteration; writing the squeezed LSE into workspace_buffer_'s
-  // start (as PagedDsv4AttentionLayer does, safe there since it never loops) silently corrupted
-  // expanded_q_ptr for every chunk after the first one that took this branch.
-  Tensor dcp_squeezed_lse_;
-  // Per-chunk row cap for the DCP loop above; read from Init's parameters[25] (max_batch_size),
-  // the same index PagedDsv4AttentionLayer reads it from -- flash_attention_param and
-  // paged_attention_param share that prefix (see Dsv4Mqa::Forward).
-  size_t dcp_max_batch_ = 0;
 };
 
 }  // namespace ksana_llm

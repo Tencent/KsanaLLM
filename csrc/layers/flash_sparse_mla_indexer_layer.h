@@ -79,16 +79,6 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* cu_seq_len_blocks = nullptr;
     // Request Q boundaries, not compute chunks (which may contain several requests).
     const std::vector<int32_t>* kpool_query_starts_host = nullptr;
-    // DCP only (dcp_size > 1): companion outputs for the cross-rank indexer top-K merge (see
-    // DcpCommunicator::MergeDcpTopK). Non-null only when the caller enabled DCP for this layer.
-    // out_raw_topk_indices: [tokens, index_topk] int32. The LOGICAL (pre-page-table) position of
-    //   each selected local top-K entry -- the same value `output` holds before page_table folds
-    //   it into a physical cache slot. Emitted by TopKLayer::Forward's DUAL_OUTPUT mode whenever a
-    //   non-null Tensor is passed here.
-    // out_local_topk_scores: [tokens, index_topk] float32. The indexer score at each of those
-    //   positions, gathered from this call's own local score matrix.
-    Tensor* out_raw_topk_indices = nullptr;
-    Tensor* out_local_topk_scores = nullptr;
 #ifdef ENABLE_KUNLUN
     const Dsv4IndexerBatchMeta* indexer_meta = nullptr;
 #endif

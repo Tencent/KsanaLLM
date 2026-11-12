@@ -77,15 +77,14 @@ TEST(PromptScoreModeTest, IncompatibleLayoutsRetainTheOrdinaryPath) {
   RuntimeConfig runtime{};
   const bool available = CanUseCompactTokenId(scheduler, runtime);
   EXPECT_EQ(available, GetPromptScoreKernels() != nullptr);
-  for (int feature = 0; feature < 7; ++feature) {
+  for (int feature = 0; feature < 6; ++feature) {
     auto incompatible = runtime;
     if (feature == 0) incompatible.enable_prefix_caching = true;
     if (feature == 1) incompatible.enable_flexible_caching = true;
     if (feature == 2) incompatible.linear_attn_snapshot_enabled = true;
     if (feature == 3) incompatible.parallel_basic_config.attn_data_parallel_size = 2;
     if (feature == 4) incompatible.parallel_basic_config.attn_cp_size = 2;
-    if (feature == 5) incompatible.parallel_basic_config.dcp_size = 2;
-    if (feature == 6) incompatible.separate_prefill_decode = true;
+    if (feature == 5) incompatible.separate_prefill_decode = true;
     EXPECT_FALSE(CanUseCompactTokenId(scheduler, incompatible)) << feature;
   }
 }

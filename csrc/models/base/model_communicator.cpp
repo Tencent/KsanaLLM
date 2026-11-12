@@ -41,8 +41,7 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
     // IPC custom all-reduce kernel cannot acquire valid peer device pointers and
     // would cause an IMA.  Skip the custom layer entirely; ReduceSum falls back
     // to TRT (for small messages) or NCCL (for large messages).
-    if (!context_->device->ext->IsMulticastSupported() && (tp_size_ == 2 || context_->device->ext->IsFullNvLink()) &&
-        context_->global->GetDcpSize() <= 1) {
+    if (!context_->device->ext->IsMulticastSupported() && (tp_size_ == 2 || context_->device->ext->IsFullNvLink())) {
       // CustomReduceSumLayer for tensor parallelism
       InitTensorParaCustomAllReduceSumLayer(input, runtime_config);
     }
@@ -63,13 +62,7 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
         }
       }
     }
-    // TRT AllReduce relies on IPC buffers shared among TP ranks.  Custom AllReduce
-    // skips IPC setup in DCP mode (GetDcpSize() > 1), so those peer handles are
-    // never registered.  Disable TRT AllReduce as well to avoid stale IPC pointers
-    // corrupting tensors in subsequent FFN layers.
-    if (context_->global->GetDcpSize() > 1) {
-      kTrtReduceThreshold = 0;
-    }
+    // TRT AllReduce relies on IPC buffers shared among TP ranks.
     if (kTrtReduceThreshold > 0) {
       // TrtReduceSumLayer for tensor parallelism
       tp_trt_all_reduce_sum_layer_ = std::make_shared<TrtAllReduceSumLayer>();

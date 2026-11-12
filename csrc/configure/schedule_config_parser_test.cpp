@@ -309,10 +309,9 @@ class ScheduleConfigParserTest : public ::testing::Test {
     return temp_file_path.string();
   }
 
-  // 生成可指定并行度（tp/dp/cp/dcp）的临时 YAML，供 CP 配置校验单测使用。
+  // 生成可指定并行度（tp/dp/cp）的临时 YAML，供 CP 配置校验单测使用。
   // 只写入触发 ParseRuntimeConfig 所需的最小字段，避免其它校验掩盖 CP 校验结果。
-  std::string CreateTempYamlConfigWithCp(size_t tensor_para_size, size_t attn_data_para_size, size_t attn_cp_size,
-                                         size_t dcp_size) {
+  std::string CreateTempYamlConfigWithCp(size_t tensor_para_size, size_t attn_data_para_size, size_t attn_cp_size) {
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     std::string filename = "schedule_config_cp_test_" + std::to_string(test_file_counter_++) + ".yaml";
     std::filesystem::path temp_file_path = temp_dir / filename;
@@ -335,8 +334,8 @@ class ScheduleConfigParserTest : public ::testing::Test {
     file << "    tensor_para_size: " << tensor_para_size << "\n";
     file << "    pipeline_para_size: 1\n";
     file << "    attn_data_para_size: " << attn_data_para_size << "\n";
+    file << "  context_parallel:\n";
     file << "    attn_cp_size: " << attn_cp_size << "\n";
-    file << "    dcp_size: " << dcp_size << "\n";
     file << "  batch_scheduler:\n";
     file << "    max_waiting_queue_len: 100\n";
     file << "    max_token_len: 4096\n";
@@ -3995,10 +3994,9 @@ TEST_F(ScheduleConfigParserTest, GlobalContextCombinesMtpAndEagle3Steps) {
 #ifdef ENABLE_KUNLUN
 TEST_F(ScheduleConfigParserTest, KunlunRejectsUnsupportedAttentionParallelism) {
   for (const bool enable_prefix_cache : {false, true}) {
-    for (const auto &[dp, cp, dcp] : {std::make_tuple(2u, 1u, 1u), std::make_tuple(1u, 2u, 1u),
-                                     std::make_tuple(1u, 1u, 2u)}) {
-      SCOPED_TRACE(fmt::format("dp={}, cp={}, dcp={}, prefix_cache={}", dp, cp, dcp, enable_prefix_cache));
-      std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, dp, cp, dcp);
+    for (const auto &[dp, cp] : {std::make_tuple(2u, 1u), std::make_tuple(1u, 2u)}) {
+      SCOPED_TRACE(fmt::format("dp={}, cp={}, prefix_cache={}", dp, cp, enable_prefix_cache));
+      std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, dp, cp);
       ASSERT_FALSE(yaml_path.empty());
       YamlReader yaml_reader;
       ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -4011,10 +4009,9 @@ TEST_F(ScheduleConfigParserTest, KunlunRejectsUnsupportedAttentionParallelism) {
         FAIL() << "Kunlun must reject unsupported attention parallelism during config parsing";
       } catch (const std::exception &error) {
         const std::string message = error.what();
-        EXPECT_NE(message.find("Kunlun does not support attention DP, CP or DCP"), std::string::npos);
+        EXPECT_NE(message.find("Kunlun does not support attention DP or CP"), std::string::npos);
         EXPECT_NE(message.find(fmt::format("setting.global.attn_data_para_size={}", dp)), std::string::npos);
-        EXPECT_NE(message.find(fmt::format("setting.global.attn_cp_size={}", cp)), std::string::npos);
-        EXPECT_NE(message.find(fmt::format("setting.global.dcp_size={}", dcp)), std::string::npos);
+        EXPECT_NE(message.find(fmt::format("setting.context_parallel.attn_cp_size={}", cp)), std::string::npos);
       }
       parser_->Reset();
     }
@@ -4022,7 +4019,7 @@ TEST_F(ScheduleConfigParserTest, KunlunRejectsUnsupportedAttentionParallelism) {
 }
 
 TEST_F(ScheduleConfigParserTest, KunlunAcceptsDisabledAttentionParallelism) {
-  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/1, /*dp=*/1, /*cp=*/1, /*dcp=*/1);
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/1, /*dp=*/1, /*cp=*/1);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -4035,7 +4032,6 @@ TEST_F(ScheduleConfigParserTest, KunlunAcceptsDisabledAttentionParallelism) {
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
   EXPECT_EQ(runtime_config.parallel_basic_config.attn_data_parallel_size, 1u);
   EXPECT_EQ(runtime_config.parallel_basic_config.attn_cp_size, 1u);
-  EXPECT_EQ(runtime_config.parallel_basic_config.dcp_size, 1u);
   EXPECT_EQ(runtime_config.parallel_basic_config.attn_tensor_parallel_size, 1u);
 }
 #else
@@ -4049,7 +4045,7 @@ TEST_F(ScheduleConfigParserTest, CpConfigAcceptsValidCombination) {
     GTEST_SKIP() << "CP config validation needs tensor_parallel_size=2, but only " << device_num
                  << " device(s) visible.";
   }
-  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/2, /*dcp=*/1);
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/2);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -4064,26 +4060,11 @@ TEST_F(ScheduleConfigParserTest, CpConfigAcceptsValidCombination) {
   RuntimeConfig runtime_config;
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
   EXPECT_EQ(runtime_config.parallel_basic_config.attn_cp_size, 2u);
-  EXPECT_EQ(runtime_config.parallel_basic_config.dcp_size, 1u);
 }
 
 // Rejected: tensor_para_size must be divisible by attn_cp_size.
 TEST_F(ScheduleConfigParserTest, CpConfigRejectsCpNotDividingTp) {
-  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/3, /*dcp=*/1);
-  ASSERT_FALSE(yaml_path.empty());
-  YamlReader yaml_reader;
-  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-
-  auto model_config = MakeDenseModelConfig();
-  model_config->num_key_value_heads = 1;
-  model_config->max_training_seq_len = 4096;
-
-  EXPECT_ANY_THROW(parser_->ParseScheduleConfig(yaml_reader, *model_config));
-}
-
-// Rejected: dcp_size has to divide attn_tp_size (tp/cp = 1 here), not merely be <= it.
-TEST_F(ScheduleConfigParserTest, CpConfigRejectsDcpNotDividingAttnTp) {
-  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/2, /*dcp=*/2);
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/3);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -4098,7 +4079,7 @@ TEST_F(ScheduleConfigParserTest, CpConfigRejectsDcpNotDividingAttnTp) {
 // Rejected: CP and DP are not supported together, because attn_tp_size is derived as
 // tp/cp for the CP group topology but tp/dp by GlobalContext.
 TEST_F(ScheduleConfigParserTest, CpConfigRejectsCpWithDataParallel) {
-  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/2, /*cp=*/2, /*dcp=*/1);
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/2, /*cp=*/2);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -4121,7 +4102,7 @@ TEST_F(ScheduleConfigParserTest, CpConfigAcceptsDisabledCp) {
     GTEST_SKIP() << "CP config validation needs tensor_parallel_size=2, but only " << device_num
                  << " device(s) visible.";
   }
-  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/1, /*dcp=*/1);
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/1);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());

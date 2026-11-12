@@ -116,7 +116,7 @@ void PrepareV41BlockIndices(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttention
       /*c128_block_indices=*/nullptr, /*c128_topk_lengths=*/nullptr, /*c128_global_positions=*/nullptr,
       static_cast<int>(MqaV41SharedAttentionMeta::kSwaSize),
       /*c128_block_indices_stride=*/0,
-      /*fill_topk_with_stride=*/is_flash, /*noncausal=*/false, /*dcp_size=*/1,
+      /*fill_topk_with_stride=*/is_flash, /*noncausal=*/false,
       config.context->device->GetH2DStream());
 }
 

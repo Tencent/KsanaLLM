@@ -31,8 +31,6 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
       rank_(creation_context.rank),
       cp_size_(model_creation_config.attn_config.layer_info.cp_size),
       cp_rank_(model_creation_config.attn_config.layer_info.cp_rank),
-      dcp_size_(model_creation_config.attn_config.layer_info.dcp_size),
-      dcp_rank_(model_creation_config.attn_config.layer_info.dcp_rank),
       enable_shared_expert_moe_dispatch_overlap_(
           creation_context.runtime_config.enable_shared_expert_moe_dispatch_overlap),
       enable_shared_expert_moe_overlap_(creation_context.runtime_config.enable_shared_expert_moe_overlap),
@@ -52,25 +50,6 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
                                         static_cast<size_t>(mla_config.qk_rope_head_dim), hidden_units}));
     KLLM_LOG_INFO << fmt::format("DeepSeekV3DecoderLayer[{}]: CP enabled, cp_size={}, cp_rank={}", layer_idx, cp_size_,
                                  cp_rank_);
-  }
-  if (dcp_size_ > 1) {
-    dcp_communicator_ = std::make_shared<DcpCommunicator>(creation_context.runtime_config, creation_context.context);
-    const auto& mla_config = *model_creation_config.attn_config.layer_info.mla;
-    // DCP does not shard heads: each rank keeps its normal tp/dp-sharded head_num_per_tp and the DCP
-    // merge itself temporarily widens to the whole group's head set (head_num_per_tp * dcp_size)
-    // inside PagedMlaAttentionLayer -- see DcpCommunicator's class comment.
-    const size_t head_num_per_tp = model_creation_config.attn_config.layer_info.head_num_per_tp;
-    // DSA (index_kpool == 1) additionally needs scratch for the cross-rank indexer top-K merge; the
-    // kpool (index_kpool > 1) combination is rejected by MultiHeadLatentAttention's guard.
-    const auto* dsa_cfg = model_creation_config.attn_config.layer_info.dsa;
-    const size_t dsa_index_topk = (dsa_cfg != nullptr && dsa_cfg->index_kpool <= 1) ? dsa_cfg->index_topk : 0;
-    dcp_communicator_->Reserve(dcp_size_, creation_context.runtime_config.max_batch_size, head_num_per_tp * dcp_size_,
-                               mla_config.kv_lora_rank + mla_config.qk_rope_head_dim, mla_config.kv_lora_rank,
-                               dsa_index_topk);
-    KLLM_LOG_INFO << fmt::format(
-        "DeepSeekV3DecoderLayer[{}]: DCP enabled, dcp_size={}, dcp_rank={}, "
-        "head_num_per_tp={} (expanded {} on the wire)",
-        layer_idx, dcp_size_, dcp_rank_, head_num_per_tp, head_num_per_tp * dcp_size_);
   }
   MoeScaleNormMode moe_scale_norm_mode;
   if (model_creation_config.attn_config.layer_info.mla->q_lora_rank != 0) {
@@ -248,7 +227,7 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
 
       model_input->dp_context_tokens = local_dp_context_tokens;
       Status attn_status = mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, tp_comm_, cp_communicator_,
-                                         is_multi_token_forward, forwarding_context, dcp_communicator_);
+                                         is_multi_token_forward, forwarding_context);
       if (attn_status.OK()) {
         // Save the local attention output before TP all-reduce, residual addition, and
         // post_attention_layernorm. The saver is a no-op outside the selected ModelPerf query round.
@@ -310,7 +289,7 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
       STATUS_CHECK_RETURN(gather_and_relocate(hidden_buffer_tensors_0[0], full_hidden_view));
     } else {
       STATUS_CHECK_RETURN(mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, tp_comm_, cp_communicator_,
-                                        is_multi_token_forward, forwarding_context, dcp_communicator_));
+                                        is_multi_token_forward, forwarding_context));
       // Save the local attention output before TP all-reduce, residual addition, and
       // post_attention_layernorm. The saver is a no-op outside the selected ModelPerf query round.
       forwarding_context.save_tensor(reduce_buffer_tensors[0], fmt::format("layer{}", layer_idx_),

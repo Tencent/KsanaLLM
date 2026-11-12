@@ -64,12 +64,6 @@ struct AttentionMeta {
 struct MLAAttentionMeta {
   Tensor tile_scheduler_metadata;
   Tensor num_splits;
-  // DCP only (dcp_size > 1): the tile scheduler metadata for a decode step run at the DCP-expanded
-  // head count (head_num_per_tp * dcp_size). FlashMLA recomputes num_sm_parts from the num_heads it
-  // is called with, so this must be a table generated for exactly that head count -- reusing the
-  // regular tile_scheduler_metadata above (generated for head_num_per_tp) is undefined. Never read
-  // when dcp_size <= 1; see MLASharedAttentionMeta::Init / PrepareFlashMla.
-  Tensor dcp_tile_scheduler_metadata;
 };
 
 // DSA-specific per-batch attention input tensors.
@@ -102,17 +96,6 @@ struct StandardAttentionMeta : public AttentionMeta {
   // these instead of synchronizing the compute stream to copy them back.
   std::vector<int32_t> input_length_host;
   std::vector<int32_t> block_table_host;
-  // DCP (Decode Context Parallelism) only, flash/prefill path: per-token index into dp_reqs (i.e.
-  // which request each row of a multi-request flash batch belongs to), int32, shape {total
-  // tokens}. block_table has one row per REQUEST (see attention_meta_builder.cpp's
-  // PrepareKVCacheBlockTable), but InvokeFilterDcpTopKToLocalSlots indexes block_table one row per
-  // TOKEN -- for decode that's the same thing (one token per request per step), but a flash batch
-  // concatenates many tokens per request, so this array lets the kernel look up "which request's
-  // block_table row does this token belong to" instead of assuming row==token index. Built by
-  // StandardFlashAttentionMetaBuilder::PrepareFlashRotary alongside rotary_embedding_pos, in
-  // dp_reqs iteration order (so row i here matches block_table row i). Unpopulated for the paged
-  // (decode) path, which never needs it.
-  Tensor dcp_batch_indices;
 };
 
 // Attention input for the flash (prefill) path.
@@ -180,27 +163,6 @@ struct FlashAttentionMeta : public StandardAttentionMeta {
 };
 
 // Attention input for the paged (decode) path.
-struct PagedAttentionMeta : public StandardAttentionMeta {
-  // DCP (decode-context-parallelism) write-batch compaction. Every rank in a DCP group reads KV
-  // for the full decode batch every step (StandardAttentionMeta::input_length is substituted to
-  // this rank's local dense KV length by PrepareInputLength when dcp_size > 1), but only the rank
-  // that owns a request's newest token (global position % dcp_size == dcp_rank; see
-  // ComputeDcpTokenOwnership in model_input.cpp) may write it into the paged cache -- every rank
-  // writing it would each overwrite the same physical slot with a different token's KV.
-  //
-  // dcp_write_row_indices holds the row indices into dp_reqs (0-based) this rank owns this step.
-  // dcp_write_cache_offset/dcp_write_input_length are the same rows gathered out of
-  // kv_cache_offset/input_length -- exactly the (cache_offsets_ptr, context_lens_ptr) a
-  // MlaPagedKVCacheCopy call restricted to batch_size == dcp_write_row_indices.shape[0] needs.
-  // Views into StandardSharedAttentionMeta's same-named capacity tensors, sized to 0 rows (and
-  // otherwise unused) when dcp_size == 1.
-  Tensor dcp_write_row_indices;
-  Tensor dcp_write_cache_offset;
-  Tensor dcp_write_input_length;
-  // When DCP and MTP are both active, BuildAttentionMetas splits one multi-token verify request
-  // into N single-token metas (one per draft position). This field is the 0-based index of the
-  // token being verified in this meta (-1 = normal single-token decode, no splitting).
-  int dcp_mtp_token_index = -1;
-};
+struct PagedAttentionMeta : public StandardAttentionMeta {};
 
 }  // namespace ksana_llm

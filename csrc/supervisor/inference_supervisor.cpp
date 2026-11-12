@@ -54,18 +54,17 @@ InferenceSupervisor::InferenceSupervisor(const std::string &config_file, bool is
   size_t tp_size = runtime_config.parallel_basic_config.tensor_parallel_size;
   size_t adp_size = runtime_config.parallel_basic_config.attn_data_parallel_size;
   size_t cp_size = runtime_config.parallel_basic_config.attn_cp_size;
-  size_t dcp_size = runtime_config.parallel_basic_config.dcp_size;
   int deployment_mode = runtime_config.parallel_basic_config.deployment_mode;
   int decode_grouping = runtime_config.parallel_basic_config.decode_grouping;
 
   // Environment must be initialized before context.
   KLLM_LOG_INFO << "Get tensor parallel: " << tp_size << " attention data parallel: " << adp_size
                 << " max_pp_batch_num: " << batch_scheduler_config.max_pp_batch_num
-                << " context parallel: " << cp_size << " decode context parallel: " << dcp_size
+                << " context parallel: " << cp_size
                 << " deployment mode: " << deployment_mode << " decode grouping: " << decode_grouping;
   context_ = std::make_shared<Context>();
   context_->global.reset(new GlobalContext(tp_size, adp_size, batch_scheduler_config.max_pp_batch_num, env_, cp_size,
-                                           dcp_size, deployment_mode, decode_grouping));
+                                           deployment_mode, decode_grouping));
 }
 
 InferenceSupervisor::~InferenceSupervisor() { Destroy(); }

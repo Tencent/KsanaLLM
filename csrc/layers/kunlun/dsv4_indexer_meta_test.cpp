@@ -112,7 +112,6 @@ class Dsv4IndexerMetaTest : public testing::Test {
       EXPECT_EQ(decode[i].requests, expected.page_metas[i]->dp_reqs);
       EXPECT_EQ(decode[i].extend_len, expected.page_metas[i]->q_seq_len);
       EXPECT_EQ(decode[i].token_num, expected.page_metas[i]->total_dp_input_ids_len);
-      EXPECT_EQ(expected.page_metas[i]->dcp_mtp_token_index, -1);
     }
   }
 
@@ -356,36 +355,6 @@ TEST_F(Dsv4IndexerMetaTest, PartitionMixedBatchMatchesStandardRoutingAndPreserve
   ASSERT_EQ(decode.size(), 1u);
   EXPECT_TRUE(prefill.requests.empty());
   EXPECT_EQ(decode[0].positions_tensor.GetPtr<void>(), first_ptr);
-}
-
-TEST_F(Dsv4IndexerMetaTest, PartitionDcpMtpRetainsFullRequestMajorQueriesInOneBucket) {
-  runtime_.parallel_basic_config.dcp_size = 2;
-  runtime_.max_batch_size = 3;
-  owner_.Init(runtime_, model_, 2, 3);
-  owner_.layer_kv_cache_ptr_tensor_.GetPtr<int64_t>()[0] = 1024;
-  std::vector<ForwardRequest> requests{Request(5, 3), Request(2, 2, {4}), Request(7, 1)};
-  for (auto& request : requests) request.kv_from_remote = true;
-  Dsv4IndexerBatchMeta prefill;
-  std::vector<Dsv4IndexerBatchMeta> decode;
-  owner_.Partition(requests, 0, prefill, decode);
-  ExpectStandardRouting(requests, 0, prefill, decode);
-  ASSERT_EQ(decode.size(), 1u);
-  for (auto& meta : decode) owner_.Prepare(meta, context_->device->GetH2DStream());
-  StreamSynchronize(context_->device->GetH2DStream());
-  const std::vector<int64_t> positions{5, 6, 7, 2, 3, 7};
-  {
-    const auto& meta = decode.front();
-    EXPECT_EQ(Read<int64_t>(meta.positions_tensor), positions);
-    EXPECT_EQ(meta.extend_len, 3u);
-    EXPECT_EQ(meta.request_seq_lens_host, (std::vector<int32_t>{8, 4, 8}));
-    EXPECT_EQ(meta.query_lod_host, (std::vector<int32_t>{0, 3, 5, 6}));
-    EXPECT_EQ(Read<int32_t>(meta.batch_indices_tensor), (std::vector<int32_t>{0, 0, 0, 1, 1, 2}));
-    for (const auto& ratio : meta.ratio_metas) {
-      std::vector<int32_t> lengths;
-      for (const auto pos : positions) lengths.push_back((pos + 1) / ratio.compress_ratio);
-      EXPECT_EQ(Read<int32_t>(ratio.seq_lens_tensor), lengths);
-    }
-  }
 }
 
 TEST_F(Dsv4IndexerMetaTest, ReplayTailDerivesPositionsAndChunkBoundsFromQueryLength) {

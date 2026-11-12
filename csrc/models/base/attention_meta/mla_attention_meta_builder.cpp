@@ -35,20 +35,6 @@ void PrepareFlashMla(MLAAttentionMeta& mla_meta, DSAAttentionMeta& dsa_meta, MLA
     flash_mla_workspace_map.num_splits_ptr = mla_meta.num_splits.GetPtr<int>();
     llm_kernels::nvidia::InvokeGetMlaMetadata(input.input_length.GetPtr<int>(), flash_mla_workspace_map, batch_size,
                                               config.context->device->GetH2DStream().Get());
-
-    // DCP: a decode step runs one FlashMLA call at the expanded head count, which needs its own
-    // scheduler table (see MLASharedAttentionMeta::dcp_tile_scheduler_metadata). DCP's decode path is
-    // single-token, so the table generated for q_len == 1 applies. Content is filled the same way as
-    // the regular table above -- only the num_sm_parts it is sized for differs.
-    if (config.dcp_size > 1 && mla_shared.dcp_tile_scheduler_metadata.GetElementNumber() > 0) {
-      llm_kernels::nvidia::FlashMlaWorkspaceMap dcp_workspace_map;
-      dcp_workspace_map.num_sm_parts = mla_shared.dcp_tile_scheduler_metadata.shape[0];
-      dcp_workspace_map.tile_scheduler_metadata_ptr = mla_shared.dcp_tile_scheduler_metadata.GetPtr<int>();
-      dcp_workspace_map.num_splits_ptr = mla_meta.num_splits.GetPtr<int>();
-      llm_kernels::nvidia::InvokeGetMlaMetadata(input.input_length.GetPtr<int>(), dcp_workspace_map, batch_size,
-                                                config.context->device->GetH2DStream().Get());
-      mla_meta.dcp_tile_scheduler_metadata = mla_shared.dcp_tile_scheduler_metadata;
-    }
   } else {
     mla_meta.tile_scheduler_metadata.shape[2] = 0;  // mark meta as uninitialized; DSA kernel fills it
     if (input.q_seq_len > 0) {
