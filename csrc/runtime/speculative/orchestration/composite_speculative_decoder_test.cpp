@@ -519,17 +519,22 @@ TEST_F(CompositeSpeculativeDecoderTest, FillMiddlePrefillCacheOnlyPassesMiddleRe
   }
 }
 
-TEST_F(CompositeSpeculativeDecoderTest, FillMiddlePrefillCachePropagatesADecoderFailure) {
-  auto* mock = new MockSpeculativeDecoder("M");
-  composite_->Register(std::unique_ptr<MockSpeculativeDecoder>(mock));
-  mock->FailFills();
+TEST_F(CompositeSpeculativeDecoderTest, FillMiddlePrefillCacheSkipsAFailingDecoder) {
+  auto* first = new MockSpeculativeDecoder("M1");
+  auto* second = new MockSpeculativeDecoder("M2");
+  composite_->Register(std::unique_ptr<MockSpeculativeDecoder>(first));
+  composite_->Register(std::unique_ptr<MockSpeculativeDecoder>(second));
+  first->FailFills();
   auto schedule = std::make_shared<ScheduleOutput>();
   auto hidden_unit = std::make_unique<HiddenUnitDeviceBuffer>();
   std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {std::make_shared<ExecutorInferRequest>()};
   reqs[0]->req_id = 5;
-  // A failed draft-cache store would silently drop tokens from the next chunk, so it must abort the step.
-  EXPECT_THROW(composite_->FillMiddlePrefillCache(reqs, /*middle_req_ids=*/{5}, hidden_unit.get(), schedule),
-               std::runtime_error);
+  // The middle-chunk prefetch is an optimization: a decoder that cannot fill costs only its own prefetch. The step
+  // continues and the other decoder still runs; escalating this to an exception killed the serving process.
+  EXPECT_NO_THROW(composite_->FillMiddlePrefillCache(reqs, /*middle_req_ids=*/{5}, hidden_unit.get(), schedule));
+  EXPECT_EQ(first->fill_calls(), 1);
+  EXPECT_EQ(second->fill_calls(), 1);
+  EXPECT_EQ(second->fill_req_ids(), (std::vector<int64_t>{5}));
 }
 
 }  // namespace ksana_llm

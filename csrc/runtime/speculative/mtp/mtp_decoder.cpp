@@ -25,25 +25,34 @@ namespace ksana_llm {
 
 namespace {
 
-// write_pos is the first new NextN token. A start past the ledger is a hole: the
-// target cache advanced through a chunk that never ran NextN.
-Status NoteNextnCacheWrite(ExecutorInferRequest& req, size_t write_pos, size_t count) {
+// write_pos is the first new NextN token. A start past the ledger means the target cache advanced through a chunk
+// that never ran NextN.
+//
+// Deliberately returns nothing: the ledger starts at zero while write_pos is measured against the target cache,
+// which already holds the request's prefix tokens, so a "gap" here is a per-request bookkeeping condition and not
+// an error. It is reported once per request and resynced; propagating it used to fail the step and, through the
+// prefill-fill path, abort the whole serving process. Real gap detection needs the ledger to be seeded at the same
+// place write_pos comes from - that is tracked as a follow-up.
+void NoteNextnCacheWrite(ExecutorInferRequest& req, size_t write_pos, size_t count) {
   if (count == 0) {
-    return Status();
+    return;
   }
   size_t& cached = req.spec_state.nextn_cached_token_num;
-  // A hole is a per-request data condition, not an unrecoverable invariant: fail this step instead of aborting
-  // the whole serving process for every other request on the rank.
   if (write_pos > cached) {
-    return Status(RET_INVALID_ARGUMENT, fmt::format("NextN cache hole: req {} writes at {} but only {} tokens have "
-                                                    "NextN state",
-                                                    req.req_id, write_pos, cached));
+    if (!req.spec_state.nextn_ledger_resynced) {
+      req.spec_state.nextn_ledger_resynced = true;
+      KLLM_LOG_WARNING << fmt::format(
+          "NextN ledger resynced: req {} write_pos={} nextn_cached_before={} "
+          "(kv_cached={}, prefix_cache_len={}, forwarding_tokens_size={}, is_last_prefill_step={}, count={})",
+          req.req_id, write_pos, cached, req.kv_cached_token_num, req.prefix_cache_len,
+          req.forwarding_tokens.size(), req.is_last_prefill_step, count);
+    }
+    cached = write_pos;
   }
   const size_t end = write_pos + count;
   if (end > cached) {
     cached = end;
   }
-  return Status();
 }
 
 }  // namespace
@@ -134,6 +143,7 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
     infer_req->sampling_token_num = kStepGenerateTokenNum;
   }
 
+  Status result_status = Status();
   // MTP forward loop: one step per draft token.
   {
     // Get resources for MTP steps:
@@ -152,7 +162,16 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
       // behavior (skip logprobs/no-repeat-ngram) only for this forward, not for subsequent
       // main-forward sampling calls on the same request.
       std::shared_ptr<NewModelInput> model_input = std::make_shared<NewModelInput>();
-      STATUS_CHECK_RETURN(model_builder->BuildModelInput(schedule_output, model_input, RunMode::kNextN));
+      // A failure here used to return straight out of the step loop, skipping the epilogue below (the Notify that
+      // releases the serialized main forward and the buffer cleanup). Record it and break instead.
+      result_status = model_builder->BuildModelInput(schedule_output, model_input, RunMode::kNextN);
+      if (!result_status.OK()) {
+        // Keep the logging STATUS_CHECK_RETURN used to do: this Status is discarded by the void adapter, so
+        // without this line a failed draft build would only show up as "fewer drafts", with nothing in the log.
+        KLLM_LOG_ERROR << fmt::format("MTP step {} BuildModelInput failed: {}", mtp_step,
+                                      result_status.GetMessage());
+        break;
+      }
 
       // Prepare buffers, build attention meta, and parse model input.
       //
@@ -189,8 +208,17 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
       nextn_writes.reserve(reqs.size());
       for (const auto& infer_req : reqs) {
         const size_t write_pos = infer_req->kv_cached_token_num;
-        KLLM_CHECK_WITH_INFO(infer_req->forwarding_tokens.size() >= write_pos,
-                             "NextN write position is past forwarding_tokens");
+        // Same family as the ledger gap: a per-request bookkeeping condition. Throwing here escaped the postprocess
+        // thread (terminate) and also skipped the Notify/buffer cleanup below, so report and keep this request's
+        // accounting out of this step instead.
+        if (infer_req->forwarding_tokens.size() < write_pos) {
+          KLLM_LOG_WARNING << fmt::format(
+              "NextN write position is past forwarding_tokens: req {} write_pos={} forwarding_tokens_size={}; "
+              "skipping its NextN accounting for this step",
+              infer_req->req_id, write_pos, infer_req->forwarding_tokens.size());
+          nextn_writes.emplace_back(write_pos, 0);
+          continue;
+        }
         nextn_writes.emplace_back(write_pos, infer_req->forwarding_tokens.size() - write_pos);
       }
 
@@ -207,7 +235,7 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
       draft_model_->ForwardLayer(residual_buffer, *fwd_ctx);
       fwd_ctx->SetIsForwardingLayers(false);
       for (size_t i = 0; i < reqs.size(); ++i) {
-        STATUS_CHECK_RETURN(NoteNextnCacheWrite(*reqs[i], nextn_writes[i].first, nextn_writes[i].second));
+        NoteNextnCacheWrite(*reqs[i], nextn_writes[i].first, nextn_writes[i].second);
       }
 
       // Step 3: Save hidden states for speculative decoding (next MTP step input).
@@ -266,15 +294,15 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
                    << ", accepted_tokens=" << infer_req->spec_state.accepted_tokens.size();
   }
 
-  // Release the next main Forward() waiting on prev_mtp_done_.
+  // Release the next main Forward() waiting on prev_mtp_done_, then drop the external buffer override. Both must run
+  // even when the step loop above broke out on a forward failure: a missed Notify hangs the serialized main forward
+  // forever (PP > 1).
   if (serialize_main_mtp_) {
     prev_mtp_done_->Notify();
   }
-
-  // Cleanup external buffer override.
   CleanupAfterMtpForward(*model_delegate_->GetForwardingContext());
 
-  return Status();
+  return result_status;
 }
 
 Status MtpDecoder::FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
@@ -284,9 +312,13 @@ Status MtpDecoder::FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferReq
   if (reqs.empty()) {
     return Status();
   }
-  KLLM_CHECK_WITH_INFO(hidden_unit != nullptr && schedule_output != nullptr && model_executor != nullptr &&
-                           model_builder != nullptr && model_delegate_ != nullptr,
-                       "NextN prefill cache fill is missing its forward resources");
+  // Every check below used to be KLLM_CHECK_WITH_INFO, which throws: on this path that escaped the postprocess
+  // thread and terminated the process for a per-request data condition. Return a Status and let the orchestration
+  // layer degrade it into "this step's prefetch is skipped".
+  if (hidden_unit == nullptr || schedule_output == nullptr || model_executor == nullptr || model_builder == nullptr ||
+      model_delegate_ == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "NextN prefill cache fill is missing its forward resources");
+  }
 
   std::lock_guard<std::mutex> lock(*infer_req_mutex_);
   MtpStateGuard state_guard(reqs);
@@ -294,18 +326,29 @@ Status MtpDecoder::FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferReq
   std::vector<std::pair<size_t, size_t>> nextn_writes;
   nextn_writes.reserve(reqs.size());
   for (auto& infer_req : reqs) {
-    KLLM_CHECK_WITH_INFO(infer_req->infer_stage == InferStage::kContext && !infer_req->is_last_prefill_step,
-                         "NextN prefill cache fill only accepts a split-fuse middle chunk");
+    if (infer_req->infer_stage != InferStage::kContext || infer_req->is_last_prefill_step) {
+      return Status(RET_INVALID_ARGUMENT,
+                    fmt::format("NextN prefill cache fill only accepts a split-fuse middle chunk (req {})",
+                                infer_req->req_id));
+    }
     const size_t write_pos = infer_req->kv_cached_token_num;
     const size_t chunk_end = infer_req->forwarding_tokens.size();
-    KLLM_CHECK_WITH_INFO(chunk_end > write_pos, "NextN prefill cache fill has an empty chunk");
-    KLLM_CHECK_WITH_INFO(infer_req->input_tokens.size() > chunk_end,
-                         "NextN prefill cache fill has no next prompt token");
+    if (chunk_end <= write_pos) {
+      return Status(RET_INVALID_ARGUMENT, fmt::format("NextN prefill cache fill has an empty chunk (req {})",
+                                                      infer_req->req_id));
+    }
+    if (infer_req->input_tokens.size() <= chunk_end) {
+      return Status(RET_INVALID_ARGUMENT,
+                    fmt::format("NextN prefill cache fill has no next prompt token (req {})", infer_req->req_id));
+    }
     // Same rotation as the last-chunk draft: hidden[i] pairs with token[i + 1], and the
     // chunk's tail is the first token of the following chunk.
     infer_req->forwarding_tokens.push_back(infer_req->input_tokens[chunk_end]);
     infer_req->forwarding_tokens.erase(infer_req->forwarding_tokens.begin());
-    KLLM_CHECK_WITH_INFO(infer_req->forwarding_tokens.size() >= write_pos, "NextN rotation dropped the chunk");
+    if (infer_req->forwarding_tokens.size() < write_pos) {
+      return Status(RET_INVALID_ARGUMENT,
+                    fmt::format("NextN rotation dropped the chunk (req {})", infer_req->req_id));
+    }
     nextn_writes.emplace_back(write_pos, infer_req->forwarding_tokens.size() - write_pos);
   }
 
@@ -319,7 +362,9 @@ Status MtpDecoder::FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferReq
   model_delegate_->SetHiddenUnitBufferTensors(hidden_unit);
   auto* gather_idx_builder =
       fwd_ctx->GetModelInput(ForwardingContext::kMainModelInputSlot)->GetExternalGatherIdxBuilder();
-  KLLM_CHECK_WITH_INFO(gather_idx_builder != nullptr, "NextN prefill cache fill has no hidden-row builder");
+  if (gather_idx_builder == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "NextN prefill cache fill has no hidden-row builder");
+  }
   fwd_ctx->GetModelInput(ForwardingContext::kDraftModelInputSlot)->SetExternalGatherIdxBuilder(nullptr);
   fwd_ctx->UpdateBeforeForward(model_input->reqs, model_input->run_mode,
                                /*model_input_slot=*/ForwardingContext::kDraftModelInputSlot,
@@ -341,7 +386,7 @@ Status MtpDecoder::FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferReq
   STATUS_CHECK_RETURN(layer_status);
 
   for (size_t i = 0; i < reqs.size(); ++i) {
-    STATUS_CHECK_RETURN(NoteNextnCacheWrite(*reqs[i], nextn_writes[i].first, nextn_writes[i].second));
+    NoteNextnCacheWrite(*reqs[i], nextn_writes[i].first, nextn_writes[i].second);
     KLLM_LOG_INFO << "NextN prefill cache filled: req_id=" << reqs[i]->req_id << ", write_pos=" << nextn_writes[i].first
                   << ", count=" << nextn_writes[i].second
                   << ", nextn_cached=" << reqs[i]->spec_state.nextn_cached_token_num;

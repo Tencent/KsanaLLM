@@ -26,6 +26,11 @@ struct SpeculativeState {
   // Tokens whose NextN (layer 45) KV and indexer state have been written.
   // Target kv_cached_token_num counts a different cache and must not be reused as this length.
   size_t nextn_cached_token_num = 0;
+  // Set once when the ledger had to be resynced, so a per-request condition is reported once instead of on every
+  // step of every request. Both this flag and nextn_cached_token_num are per-request state: they must be cleared
+  // whenever an ExecutorInferRequest is reused for a new request (today the request object is dropped on completion,
+  // so the fields start at their defaults; a future object pool has to reset them explicitly).
+  bool nextn_ledger_resynced = false;
 
   size_t GetDraftTokenCount() const { return draft_tokens.size(); }
   void ClearDraftTokens() { draft_tokens.clear(); }

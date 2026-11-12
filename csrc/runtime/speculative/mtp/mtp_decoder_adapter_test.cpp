@@ -193,13 +193,15 @@ TEST_F(MtpDecoderAdapterTest, FillPrefillCacheWithAnEmptyBatchIsANoOp) {
   EXPECT_TRUE(adapter_->FillPrefillCache(reqs, /*hidden_unit=*/nullptr, /*schedule_output=*/nullptr).OK());
 }
 
-TEST_F(MtpDecoderAdapterTest, FillPrefillCacheWithoutForwardResourcesFails) {
+TEST_F(MtpDecoderAdapterTest, FillPrefillCacheWithoutForwardResourcesReturnsAStatus) {
   std::vector<std::shared_ptr<ExecutorInferRequest>> reqs;
   reqs.push_back(std::make_shared<ExecutorInferRequest>());
-  // The decoder is wired with null dependencies, so a real batch cannot be stored: the adapter must forward the
-  // call (not swallow it) and the decoder must reject it.
-  EXPECT_THROW(adapter_->FillPrefillCache(reqs, /*hidden_unit=*/nullptr, /*schedule_output=*/nullptr),
-               std::runtime_error);
+  // The decoder is wired with null dependencies, so a real batch cannot be stored. The adapter must forward the
+  // call (not swallow it) and the decoder must report the failure as a Status: throwing here escaped the
+  // postprocess thread and terminated the process for what is a per-request data condition.
+  const Status status = adapter_->FillPrefillCache(reqs, /*hidden_unit=*/nullptr, /*schedule_output=*/nullptr);
+  EXPECT_FALSE(status.OK());
+  EXPECT_FALSE(status.GetMessage().empty());
 }
 
 

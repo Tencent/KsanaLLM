@@ -88,7 +88,14 @@ void CompositeSpeculativeDecoder::FillMiddlePrefillCache(
   }
   for (auto& decoder : decoders_) {
     const Status fill_status = decoder->FillPrefillCache(middle_reqs, hidden_unit, schedule_output);
-    KLLM_CHECK_WITH_INFO(fill_status.OK(), fmt::format("{}", fill_status.GetMessage()));
+    // The middle-chunk NextN fill is an optimization. A per-request data condition (for example the fill's write
+    // position not matching its token bookkeeping) must cost only this step's prefetch: never the whole serving
+    // process. Escalating it here took every rank down under load. The decoder now reports those conditions as a
+    // Status instead of throwing, so no exception boundary is needed here.
+    if (!fill_status.OK()) {
+      KLLM_LOG_ERROR << fmt::format("{} prefill cache fill skipped: {}", decoder->GetName(),
+                                    fill_status.GetMessage());
+    }
   }
 }
 
