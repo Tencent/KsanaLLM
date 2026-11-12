@@ -18,6 +18,8 @@
 
 #include "configure/env_setup.h"
 #include "configure/environment.h"
+#include "configure/fp4_moe_backend.h"
+#include "configure/moe_parallel_utils.h"
 #include "models/eagle3/eagle3_draft_config.h"
 #include "runtime/speculative/common/speculative_resource_profile.h"
 #include "utils/memory_utils.h"
@@ -316,6 +318,13 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.expert_world_size", 1);
   runtime_config_.parallel_basic_config.expert_parallel_size =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.expert_para_size", 1);
+  // Keep the added MoE checks SM120-only to preserve upstream behavior on other architectures.
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  KLLM_CHECK_WITH_INFO(runtime_config_.parallel_basic_config.expert_parallel_size > 0,
+                       "expert_para_size must be positive");
+  KLLM_CHECK_WITH_INFO(runtime_config_.parallel_basic_config.expert_world_size > 0,
+                       "expert_world_size must be positive");
+#endif
   runtime_config_.parallel_basic_config.attn_cp_size =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.context_parallel.attn_cp_size", 1);
 #ifdef ENABLE_KUNLUN
@@ -399,6 +408,11 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
     runtime_config_.parallel_basic_config.tensor_parallel_size = static_cast<size_t>(device_size);
   }
 
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  ResolveMoeTensorParallelSize(runtime_config_.parallel_basic_config.tensor_parallel_size,
+                               runtime_config_.parallel_basic_config.expert_parallel_size);
+#endif
+
   ParseEplbEnvConfig();
 
   // Parsing w4afp8_moe_backend from env
@@ -441,21 +455,18 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
     }
   }
 
-  // Parsing FP4_MOE_BACKEND from env
-  const char *fp4_moe_backend_env = std::getenv("FP4_MOE_BACKEND");
-  if (fp4_moe_backend_env) {
-    std::string backend_str(fp4_moe_backend_env);
-    if (backend_str == "marlin") {
-      runtime_config_.fp4_moe_backend = FP4_MOE_BACKEND_TYPE::FP4Marlin;
-    } else if (backend_str == "humming_w4a16") {
-      runtime_config_.fp4_moe_backend = FP4_MOE_BACKEND_TYPE::FP4HummingW4A16;
-    } else if (backend_str == "humming_w4a8") {
-      runtime_config_.fp4_moe_backend = FP4_MOE_BACKEND_TYPE::FP4HummingW4A8;
-    } else {
-      runtime_config_.fp4_moe_backend = FP4_MOE_BACKEND_TYPE::FP4Triton;
-    }
-    KLLM_LOG_INFO << fmt::format("FP4_MOE_BACKEND set to: {}", backend_str);
+  // Resolve before weights, layer creation and workspace planning consume the backend.
+  int fp4_sm = 0;
+#ifdef ENABLE_CUDA
+  fp4_sm = GetCurrentDeviceSmVersion();
+#endif
+  const auto fp4_selection = ResolveFp4MoeBackend(std::getenv("FP4_MOE_BACKEND"), fp4_sm);
+  runtime_config_.fp4_moe_backend = fp4_selection.backend;
+  if (fp4_selection.legacy_alias) {
+    KLLM_LOG_WARNING << "FP4_MOE_BACKEND compatibility alias humming_w4a4 resolves to humming_group_w4a4";
   }
+  KLLM_LOG_INFO << fmt::format("FP4_MOE_BACKEND sm={} backend={} source={} (enum={})", fp4_sm, fp4_selection.name,
+                               fp4_selection.source, static_cast<int>(fp4_selection.backend));
 
   // Parsing MoE overlap config.
   // 环境变量使用TODO(xingjinglu): 后续优化项配置迁移至yaml
@@ -1316,7 +1327,23 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
   const std::string requested_kv_cache_dtype = kv_cache_dtype_str;
   bool kunlun_sparse_kv_fallback = false;
 #endif
-  if (model_config.dsa != nullptr) {
+  const bool cake_codec = kv_cache_dtype_str == "nvfp4_ds_mla";
+  if (cake_codec) {
+#if defined(ENABLE_CUDA) && (defined(HAS_SM120) || defined(HAS_SM120A))
+    KLLM_CHECK_WITH_INFO(runtime_config_.parallel_basic_config.attn_cp_size == 1,
+                         "nvfp4_ds_mla does not support PCP; select a supported FP8 context-parallel configuration");
+    const size_t tp = runtime_config_.parallel_basic_config.attn_tensor_parallel_size;
+    const size_t heads = tp > 0 ? model_config.head_num / tp : 0;
+    KLLM_CHECK_WITH_INFO(GetCurrentDeviceSmVersion() == 120 && model_config.dsv4_attn &&
+                             model_config.size_per_head == 512 && model_config.dsv4_attn->qk_rope_head_dim == 64 &&
+                             model_config.weight_data_type == TYPE_BF16 && tp > 0 &&
+                             model_config.head_num % tp == 0 && (heads == 8 || heads == 16),
+                         "nvfp4_ds_mla requires SM120 DSv4/DSv4.1 BF16 448+64 and native H8/H16");
+#else
+    KLLM_THROW("nvfp4_ds_mla requires an SM120a build");
+#endif
+  }
+  if (model_config.dsa != nullptr && !cake_codec) {
 #ifdef ENABLE_KUNLUN
     if (model_config.type == "glm5_next") {
       // GLM-5.3-Flash reads and writes the int8 mixed row (int8 latent + one fp32 scale per 128 dims), so
@@ -1336,14 +1363,38 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
       kv_cache_dtype_str = "auto";
     }
 #else
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    // Preserve auto -> packed. Explicit dense512 is supported only for
+    // DSV4/DSV4.1's 448+64 geometry with native 8/16 heads on SM120.
+    int sm_version = 0;
+#ifdef ENABLE_CUDA
+    sm_version = GetCurrentDeviceSmVersion();
+#endif
+    const bool is_sm120 = (sm_version / 10) == 12;  // SM120
+    if (kv_cache_dtype_str == "auto") {
+      kv_cache_dtype_str = "fp8_ds_mla";  // DSv4 default, kept for backwards compatibility
+    } else if (kv_cache_dtype_str != "fp8_ds_mla") {
+      if (is_sm120) {
+        const size_t tp = runtime_config_.parallel_basic_config.attn_tensor_parallel_size;
+        const size_t heads = tp > 0 ? model_config.head_num / tp : 0;
+        KLLM_CHECK_WITH_INFO(kv_cache_dtype_str == "fp8_e4m3" && model_config.dsv4_attn != nullptr &&
+                                 model_config.size_per_head == 512 && (heads == 8 || heads == 16),
+                             "SM120 explicit dense KV requires DSV4/DSV4.1 dense512 with native 8/16 heads");
+      }
+      // sm90 legacy behaviour: fp8_e4m3 selects the custom-MLA path, anything else falls back.
+      if (kv_cache_dtype_str != "fp8_e4m3") {
+        kv_cache_dtype_str = "fp8_ds_mla";
+      }
+#else
     // If fp8_e4m3 is not specified,
     // DSA/DSV4 prefers the custom fp8 format (Better precision,
     // but larger block size, and computation uses BF16)
     if (kv_cache_dtype_str != "fp8_e4m3") {
       kv_cache_dtype_str = "fp8_ds_mla";
+#endif
     }
 #endif
-  } else {
+  } else if (!cake_codec) {
     // The downgrade below exists because the native FlashAttention blocked-multi-token path throws
     // on an fp8 KV cache. hpc-ops attention has fp8_e4m3 prefill and decode kernels, so it must be
     // exempt. Keyed on the resolved use_hpc_attention (set in UpdateModelConfig) so both an
@@ -1381,7 +1432,9 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
 
   // Update kv_cache_dtype based on kv_cache_dtype_str
   auto &kv_cache_dtype = runtime_config_.attn_backend_config.kv_cache_dtype;
-  if (kv_cache_dtype_str == "fp8_e4m3") {
+  if (cake_codec) {
+    kv_cache_dtype = TYPE_NVFP4_DS_MLA;
+  } else if (kv_cache_dtype_str == "fp8_e4m3") {
     kv_cache_dtype = TYPE_FP8_E4M3;
   } else if (kv_cache_dtype_str == "fp8_e5m2") {
     kv_cache_dtype = TYPE_FP8_E5M2;
@@ -1703,6 +1756,30 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
         "to equal tensor_para_size ({}); local reduce for expert tensor parallelism is not supported yet.",
         parallel_config.expert_world_size, parallel_config.expert_parallel_size, parallel_config.tensor_parallel_size));
   }
+
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  ResolveMoeTensorParallelSize(parallel_config.tensor_parallel_size, parallel_config.expert_parallel_size);
+  if (model_config.moe != nullptr && model_config.quant != nullptr && model_config.quant->expert_dtype == "fp4") {
+    const auto backend = runtime_config_.fp4_moe_backend;
+    const bool w4a4 = backend == FP4HummingW4A4 || backend == FP4HummingFusedW4A4;
+    if (w4a4 || backend == FP4HummingW4A8) {
+      const size_t moe_tp = parallel_config.tensor_parallel_size / parallel_config.expert_parallel_size;
+      if (moe_tp > 1) {
+        KLLM_CHECK_WITH_INFO(parallel_config.expert_world_size == 1 && parallel_config.attn_data_parallel_size == 1 &&
+                                 runtime_config_.moe_all_to_all_mode == MoeAllToAllMode::DISABLED &&
+                                 !runtime_config_.enable_load_eplb_config,
+                             "Humming mixed MoE TP x EP requires single-node ADP1 without DeepEP or EPLB");
+      }
+      for (size_t layer = 0; layer < model_config.num_layer + model_config.num_nextn_predict_layers; ++layer) {
+        ValidateHummingMoeShape(
+            model_config.hidden_units, model_config.moe->moe_inter_size, model_config.NumRoutedExpertsForLayer(layer),
+            model_config.NumExpertsPerTokForLayer(layer), parallel_config.tensor_parallel_size,
+            parallel_config.expert_parallel_size, parallel_config.expert_world_size, w4a4 ? 128 : 64);
+      }
+    }
+  }
+
+#endif
 
   // Model parsing only discovers an EAGLE3 checkpoint. Resolve its target-dependent geometry after the
   // schedule switch and JSON target overrides are known, and only when the runtime will actually use it.

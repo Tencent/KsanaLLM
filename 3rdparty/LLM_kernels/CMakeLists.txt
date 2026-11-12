@@ -99,7 +99,11 @@ set(THIRD_PARTY_PATH ${CMAKE_BINARY_DIR}/third_party)
 set(CXX_STD "17" CACHE STRING "C++ standard")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -g")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17 -g")
+# 曾写作 "-std=c++17 -g"，但那个 -std 从未生效：CMake 会把全局 CXX_STD 对应的
+# -std=gnu++1x 追加在它之后，而对重复的 -std= 取最后一个（nvcc/gcc 均如此）。
+# 留着它只会让人误以为本子工程按 C++17 编译（实际标准取决于 CXX_STD 以及各目标
+# 自己的 CXX_STANDARD / CUDA_STANDARD）。故只保留 -g。
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS}    -DWMMA")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}  -DWMMA -gdwarf-4 -gstrict-dwarf")
@@ -188,6 +192,20 @@ if(WITH_CUDA OR WITH_ACL OR WITH_TOPS)
   set(_SAVED_CUDA_FLAGS "${CMAKE_CUDA_FLAGS}")
   set(_SAVED_CUDA_FLAGS_RELEASE "${CMAKE_CUDA_FLAGS_RELEASE}")
   set(_SAVED_CUDA_FLAGS_DEBUG "${CMAKE_CUDA_FLAGS_DEBUG}")
+
+  # CUDA 12.9 toolkit splits NVTX cmake targets out of the default install
+  # (nvtx3 headers live in a separate package); Torch's Caffe2Config still
+  # references CUDA::nvToolsExt unconditionally. Pre-create the imported
+  # target so find_package(Torch) succeeds on 12.9 (headers/lib symlinked
+  # from the 12.8 toolkit install on this host).
+  if((HAS_SM120 OR HAS_SM120A) AND NOT TARGET CUDA::nvToolsExt)
+    add_library(CUDA::nvToolsExt INTERFACE IMPORTED)
+    set_property(TARGET CUDA::nvToolsExt PROPERTY INTERFACE_LINK_LIBRARIES ${CUDA_LIBRARIES})
+    find_library(NVTOOLSEXT_LIB nvToolsExt PATHS ${CUDA_TOOLKIT_ROOT_DIR}/lib64 NO_DEFAULT_PATH)
+    if(NVTOOLSEXT_LIB)
+      set_property(TARGET CUDA::nvToolsExt PROPERTY INTERFACE_LINK_LIBRARIES ${NVTOOLSEXT_LIB})
+    endif()
+  endif()
 
   find_package(Torch REQUIRED)
 

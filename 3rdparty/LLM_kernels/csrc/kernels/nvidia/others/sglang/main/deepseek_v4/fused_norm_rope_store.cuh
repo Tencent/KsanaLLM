@@ -3,6 +3,9 @@
  */
 #pragma once
 
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+#  include "csrc/kernels/nvidia/others/flashinfer/main/v2/sparse_mla_sm120/dsv4_nvfp4_writer.cuh"
+#endif
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -122,7 +125,7 @@ __global__ void fused_norm_rope_store_kernel(const __grid_constant__ FusedNormRo
   }
 
   // Skip norm+rope+quantize entirely if index=-1
-  if (index == -1) [[unlikely]] {
+  if (index == -1 || (KV_DTYPE == llm_kernels::utils::KVCacheType::kNvfp4DsMla && index < 0)) [[unlikely]] {
     PDLTriggerSecondary<kUsePDL>();
     return;
   }
@@ -207,14 +210,49 @@ __global__ void fused_norm_rope_store_kernel(const __grid_constant__ FusedNormRo
   }
 
   // ── Part 3: FP8 Quantize + Store to paged cache ──────────────────────────
-  constexpr int kTokenDataBytes = (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) ? 512 : 576;
+  constexpr int kTokenDataBytes =
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+      KV_DTYPE == llm_kernels::utils::KVCacheType::kNvfp4DsMla
+          ? Dsv4Nvfp4Layout::DATA_BYTES_PER_TOKEN
+          :
+#endif
+
+          (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3 ? 512 : 576);
 
   const int32_t page = index >> kPageBits;
   const int32_t offset = index & ((1 << kPageBits) - 1);
   void* page_ptr = pointer::offset(cache, page * page_stride);
   void* value_ptr = pointer::offset(page_ptr, offset * kTokenDataBytes);
 
-  if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kNvfp4DsMla) {
+#pragma unroll
+    for (int vec = 0; vec < 2; ++vec) {
+      float values[16];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float own = cast<float>(input_vec[vec][j]);
+        values[j] = own;
+        values[j + 8] = __shfl_sync(warp::kFullMask, own, lane_id | 1);
+      }
+      const int group = vec * 16 + lane_id / 2;
+      if ((lane_id & 1) == 0 && group < 28) {
+        StoreDsv4Nvfp4Group(values, page_ptr, offset, 1 << kPageBits, group);
+      }
+    }
+    if (lane_id >= 24) {
+      auto* rope = reinterpret_cast<DType*>(static_cast<uint8_t*>(value_ptr) + Dsv4Nvfp4Layout::PACKED_NOPE_BYTES) +
+                   (lane_id - 24) * 8;
+      *reinterpret_cast<Storage*>(rope) = input_vec[1];
+      if (lane_id == 24) {
+        auto* scales = static_cast<uint8_t*>(page_ptr) + size_t(Dsv4Nvfp4Layout::DATA_BYTES_PER_TOKEN << kPageBits) +
+                       size_t(offset) * Dsv4Nvfp4Layout::SCALE_BYTES_PER_TOKEN;
+        *reinterpret_cast<uint32_t*>(scales + 28) = 0;
+      }
+    }
+  } else
+#endif
+      if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
     // ── kFp8E4M3: direct fp32→fp8 cast, no scales ──────────────────────────
     // vec[0]: all 32 lanes → FP8 at [lane_id*8, lane_id*8+8) = [0, 256)
     {
@@ -389,6 +427,9 @@ inline void compress_fused_norm_rope_store(const void* input, const void* weight
       const int32_t*, int64_t, uint32_t, cudaStream_t);
 INSTANTIATE_FNR_STORE(__nv_bfloat16, 512, llm_kernels::utils::KVCacheType::kFp8DsMla)
 INSTANTIATE_FNR_STORE(__nv_bfloat16, 512, llm_kernels::utils::KVCacheType::kFp8E4M3)
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+INSTANTIATE_FNR_STORE(__nv_bfloat16, 512, llm_kernels::utils::KVCacheType::kNvfp4DsMla)
+#endif
 #undef INSTANTIATE_FNR_STORE
 
 }  // namespace nvidia

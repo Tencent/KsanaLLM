@@ -127,6 +127,13 @@ Dsv41Mqa::Dsv41Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_c
   flash_attention_param.push_back(true);  // is_multi_token
   flash_attention_param.push_back(attn_config.layer_info.mrope_section_ptr);
   flash_attention_param.push_back(attn_config.layer_info.base_cfg->enable_qk_pre_norm_before_rotary_pos);
+  // V4.1 metadata keeps the 128-token SWA width even for its draft stages.
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+  const Dsv4AttentionCapacity attention_capacity = Dsv4AttentionCapacity::Create(
+      creation_context.runtime_config.max_step_token_num, creation_context.runtime_config.max_seq_len,
+      dsv4_attn_config.sliding_window, /*dspark_block_size=*/0, base_cfg->dsa->index_topk, compress_ratio_);
+  flash_attention_param.push_back(attention_capacity);
+#  endif
   flash_attention_param.push_back(compress_ratio_);  // dsv4 specific (append last)
 
   flash_dsv4_attention_layer_ = std::make_unique<FlashDsv4AttentionLayer>();
@@ -141,6 +148,9 @@ Dsv41Mqa::Dsv41Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_c
   paged_attention_param.push_back(false);    // is_multi_token
   paged_attention_param.push_back(nullptr);  // mrope_section_ptr
   paged_attention_param.push_back(attn_config.layer_info.base_cfg->enable_qk_pre_norm_before_rotary_pos);
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  paged_attention_param.push_back(attention_capacity);
+#endif
   paged_attention_param.push_back(compress_ratio_);  // dsv4 specific (append last)
 
   paged_dsv4_attention_layer_ = std::make_unique<PagedDsv4AttentionLayer>();
@@ -323,7 +333,7 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
       // Join this rank's CP-group peers' 3 AllGatherKv collectives with an empty contribution --
       // BKCL/NCCL require every rank in the group to join every call (see Dsv4Mqa::Forward's
       // identical block). The gathered results are discarded.
-      auto& flash_meta_idle = *model_input->flash_meta;
+      auto& flash_meta_idle = model_input->GetFlashMeta();
       CREATE_BUFFER_SCOPE(cp_full_x_tensors_idle, dsv41_attn_buffer_.cp_full_x_buffer);
       CREATE_BUFFER_SCOPE(cp_full_q_a_tensors_idle, dsv41_attn_buffer_.cp_full_q_a_buffer);
       CREATE_BUFFER_SCOPE(cp_full_kv_a_tensors_idle, dsv41_attn_buffer_.cp_full_kv_a_buffer);
@@ -376,7 +386,9 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
   // are appended after the gathered prefill rows for the indexer/compressor's token_count-wide
   // reads. Buffers are scoped to the function so the full_* views stay valid through the attention
   // calls further down.
-  auto& flash_meta = *model_input->flash_meta;
+  // Late-layer bounded replay replaces the flash rows with the tail's metadata.
+  // PCP and ordinary attention must both consume the currently active views.
+  auto& flash_meta = model_input->GetFlashMeta();
   CREATE_BUFFER_SCOPE(cp_full_x_tensors, dsv41_attn_buffer_.cp_full_x_buffer);
   CREATE_BUFFER_SCOPE(cp_full_q_a_tensors, dsv41_attn_buffer_.cp_full_q_a_buffer);
   CREATE_BUFFER_SCOPE(cp_full_kv_a_tensors, dsv41_attn_buffer_.cp_full_kv_a_buffer);
@@ -671,6 +683,10 @@ Status Dsv41Mqa::RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta
   inputs.num_splits = &num_splits;
   inputs.raw_out_loc = &mqa_input_info.raw_out_loc_tensor;
   inputs.swa_indices = &mqa_input_info.swa_block_indices_tensor;
+  if (mqa_input_info.sm120_swa_indices_tensor.template GetPtr<void>(false) != nullptr) {
+    inputs.prepared_swa_indices = &mqa_input_info.sm120_swa_indices_tensor;
+    inputs.prepared_swa_lengths = &mqa_input_info.sm120_swa_lengths_tensor;
+  }
 #endif
   Tensor topk_indices_view;
   if (compress_ratio_ > 0) {
@@ -703,17 +719,15 @@ Status Dsv41Mqa::RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communica
                                     Tensor& layer_kv_cache_ptr, Tensor& layer_swa_kv_cache_ptr_tensor,
                                     size_t full_token_count, size_t local_token_count,
                                     ForwardingContext& forwarding_context) {
-  constexpr size_t kMinNumHeads = 64;  // matches FlashDsv4AttentionLayer's expanded-Q width
-
-  // Expanded-Q geometry, keyed off the KV cache format exactly as FlashDsv4AttentionLayer's
-  // write/attend pair is: kFp8DsMla expands Q to kMinNumHeads of the model's inter dtype, while
+  // Expanded-Q geometry also follows the layer's SM120 native-head policy;
+  // Hopper's packed path expands Q to 64 heads, while
   // kFp8E4M3 emits DENSE fp8 at the true n_local_heads_ width. The views below must carry that exact
   // width AND element size, because CpCommunicator::ScatterToLocal derives its per-row byte stride
   // from the source tensor's own GetTotalBytes()/rows -- a bf16-typed 64-head view over an fp8
   // n_local_heads-wide buffer makes it copy the wrong bytes for every selected row. The underlying
   // TensorBuffers stay sized for the kFp8DsMla worst case, so the fp8 layout always fits.
   const bool q_is_dense_fp8 = (kv_cache_dtype_ == DataType::TYPE_FP8_E4M3);
-  const size_t expanded_q_cols = q_is_dense_fp8 ? n_local_heads_ * head_dim_ : kMinNumHeads * head_dim_;
+  const size_t expanded_q_cols = flash_dsv4_attention_layer_->GetExpandedQueryHeadCount() * head_dim_;
 
   // ── Phase 1: write -- over the CP group's whole gathered new-token set. ──
   CREATE_BUFFER_SCOPE(cp_full_expanded_q_tensors, dsv41_attn_buffer_.cp_full_expanded_q_buffer);

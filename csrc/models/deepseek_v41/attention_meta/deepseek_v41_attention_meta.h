@@ -71,6 +71,10 @@ struct MqaV41SharedAttentionMeta {
   // Per-batch backing tensors.
   Tensor raw_out_loc_tensor;        // DEVICE, INT32, [max_token_num]
   Tensor swa_block_indices_tensor;  // DEVICE, INT32, [max_token_num, kSwaSize]
+  // Backing storage belongs to the same model-input owner as the original indices.
+  Tensor sm120_swa_indices_tensor;
+  Tensor sm120_swa_lengths_tensor;
+  bool reuse_sm120_swa_metadata = false;
 
   // One tile-scheduler pool per compress ratio (1 / 2):
   // One entry per decode q_seq_len bucket [1..threshold], plus one extra for
@@ -142,6 +146,9 @@ struct MqaV41AttentionMeta {
   // Tensor views of the shared backing tensors
   Tensor raw_out_loc_tensor;
   Tensor swa_block_indices_tensor;
+  // Disjoint slices for this flash/paged group, never shared with C1/C2 top-k.
+  Tensor sm120_swa_indices_tensor;
+  Tensor sm120_swa_lengths_tensor;
 
   // tile_scheduler_metadata & num_splits sliced from the shared pool per batch
   Tensor c1_tile_scheduler_metadata;
@@ -154,6 +161,8 @@ struct MqaV41AttentionMeta {
 
   void Reset() {
     noncausal = false;
+    sm120_swa_indices_tensor = Tensor{};
+    sm120_swa_lengths_tensor = Tensor{};
     raw_out_loc_host.clear();
   }
 };

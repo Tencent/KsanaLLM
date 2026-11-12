@@ -159,6 +159,33 @@ class TritonWrapper {
   void InvokeHummingFusedSiluAndMulFp8QuantEp(const T* input, float* scale, void* output, const int32_t* topk_ids,
                                               int inter_size, int num_tokens, float swiglu_limit, cudaStream_t stream);
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // FP4 (MXFP4) entry quantization (GEMM1 input): BF16 [num_tokens, K] ->
+  // packed E2M1 [num_tokens, K/2] uint8 (even element in the low nibble) +
+  // E8M0 per-32 scales in humming's m_major mx-pack layout (the SF layout
+  // consumed by the MXMMA GEMM): sf is a (ceil(K/128), (M+3)/4*4) uint32
+  // buffer where word [gw, r] holds the 4 consecutive K-group scales of row
+  // r as exponent-only bytes.  The cubins are compiled from BF16 inputs, so
+  // non-BF16 T throws at runtime.
+  template <typename T>
+  void InvokeHummingFp4Quant(const T* input, void* sf, void* output, int hidden_size, int num_tokens,
+                             cudaStream_t stream);
+
+  // FP4 (MXFP4) fused SiluAndMul + quantization (GEMM2 input): BF16
+  // [num_tokens, inter*2] (gate||up) -> packed E2M1 [num_tokens, inter/2] +
+  // m_major E8M0 sf (same layout as InvokeHummingFp4Quant, M = num_tokens).
+  // moe_block_size: GEMM2 alignment block size; validated but currently
+  // reserved (the sf stride is the 0.1.13 (M+3)/4*4 semantics).
+  // use_ep: dispatch the EP kernel variant, which carries a dormant
+  // topk_ids-based row skip (disabled under this signature: the frozen
+  // interface has no topk_ids operand, and EP-skipped garbage rows are
+  // satfinite-clamped with dead outputs downstream).  Both variants are
+  // numerically identical today.  Non-BF16 T throws at runtime.
+  template <typename T>
+  void InvokeHummingFusedSiluAndMulFp4QuantEp(const T* input, void* sf, void* output, int inter_size, int num_tokens,
+                                              int moe_block_size, bool use_ep, cudaStream_t stream);
+
+#endif
   template <typename T>
   void InvokeAttnResKernel(void* prefix, void* delta, void* blocks, void* norm_weight, void* qk_weight,
                            void* output_norm_weight, void* output, int num_tokens, int hidden_size, int num_blocks,

@@ -260,6 +260,11 @@ enum DataType {
   TYPE_FP8_E8M0,
   TYPE_FP4_E2M1FN_x2,
 #endif
+#if defined(ENABLE_ACL)
+  TYPE_NVFP4_DS_MLA = aclDataType::ACL_DT_UNDEFINED - 12,
+#else
+  TYPE_NVFP4_DS_MLA,  // packed 384 B record; no scalar element size
+#endif
 };
 
 __attribute__((unused)) static std::string GetTypeString(DataType dtype) {
@@ -286,6 +291,7 @@ __attribute__((unused)) static std::string GetTypeString(DataType dtype) {
                                                                   {TYPE_VOID, "void"},
                                                                   {TYPE_POINTER, "pointer"},
                                                                   {TYPE_FP8_DS_MLA, "fp8_ds_mla"},
+                                                                  {TYPE_NVFP4_DS_MLA, "nvfp4_ds_mla"},
                                                                   {TYPE_FP8_E8M0, "fp8_e8m0"},
                                                                   {TYPE_FP4_E2M1FN_x2, "fp4_e2m1fn_x2"}};
   return type_map.count(dtype) ? type_map.at(dtype) : "invalid";

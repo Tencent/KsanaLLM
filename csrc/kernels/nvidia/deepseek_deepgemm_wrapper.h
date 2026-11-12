@@ -48,7 +48,10 @@ class DeepSeekDeepGEMMWrapper {
   // w32a32 path supported by the patched DeepGEMM); a_s must be column-major
   // [ceil(k/block_size), m] and b_s row-major [ceil(n/block_size), ceil(k/block_size)].
   void Fp8BlockGemm(void* a_q, void* a_s, void* b, void* b_s, void* out, int m, int n, int k, cudaStream_t stream,
-                    int block_size = 128);
+                    int block_size = 128, const torch::Tensor* packed_b_s = nullptr);
+
+  // Returns a layer-owned static scale tensor; initialization completes before publication.
+  torch::Tensor PrepareSm120Fp8BlockWeightScales(void* scales, int n, int k, int block_size, cudaStream_t stream);
 
   // Pre-build the JIT kernel for the (m, n, k, block_size) tile config by running
   // Fp8BlockGemm once on dummy buffers.

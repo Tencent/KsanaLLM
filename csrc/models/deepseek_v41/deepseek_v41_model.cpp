@@ -210,8 +210,8 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
         if (attn_status.OK()) {
           // wo_b is sharded on the plain attn_tensor_parallel_size, so the reduce must be scoped
           // to the CP ATTN_TP sub-group here (DeepSeekV4DecoderLayer's identical reasoning).
-          attn_status = tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward,
-                                            forwarding_context,
+          attn_status = tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0,
+                                            is_multi_token_forward, forwarding_context,
                                             /*use_attn_tp_scope=*/true);
         }
       }
@@ -250,8 +250,9 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
                                         cp_communicator_, /*cp_collective_active=*/false));
       // With CP enabled the attention weights are sharded on tp/(dp*cp), so decode-only steps must
       // also reduce over the CP ATTN_TP sub-group (V4's identical reasoning).
-      tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
-                          /*use_attn_tp_scope=*/cp_size_ > 1);
+      STATUS_CHECK_RETURN(tp_comm_->AllReduce(
+          reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
+          /*use_attn_tp_scope=*/cp_size_ > 1));
     }
     MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
   }
@@ -311,7 +312,8 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
       reduce_buffer_tensors[0].shape = hidden_buffer_tensors_0[0].shape;
     }
 
-    tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
+    STATUS_CHECK_RETURN(tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward,
+                                            forwarding_context));
     MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kFfn, ffn_t);
   }
 

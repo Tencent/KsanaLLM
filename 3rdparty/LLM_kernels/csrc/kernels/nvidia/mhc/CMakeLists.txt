@@ -2,7 +2,21 @@
 
 # For Triton/TileLang kernels,
 # generation can be omitted for lower SM architectures.
-if(HAS_SM90 OR HAS_SM90A)
+#
+# SM120 (PRO5000) is in scope: the mHC kernels are pure SIMT/reduction TileLang
+# kernels (no T.gemm, no TMA), so they lower generically — only the target arch
+# passed to the generator differs. Mirrors the SM120 widening already applied to
+# the MoE triton kernels (csrc/kernels/nvidia/moe/CMakeLists.txt).
+if(HAS_SM90 OR HAS_SM90A OR HAS_SM120 OR HAS_SM120A)
+
+# Arch handed to the generator via MHC_ARCH (read in mhc_compile.py). SM90 keeps
+# its historical "sm_90" so existing H20 artifacts are unaffected.
+if(HAS_SM120 OR HAS_SM120A)
+  set(MHC_ARCH "sm_120a")
+else()
+  set(MHC_ARCH "sm_90")
+endif()
+
 file(GLOB_RECURSE MHC_ALL_FILES
   mhc_compile.py
   mhc_compile_parallel.py
@@ -67,7 +81,7 @@ if(MHC_NEED_REGENERATE)
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
       MD5_FILE ${MHC_MD5_FILE}
       MD5_VALUE ${NEW_MD5}
-      ENV "LD_PRELOAD=${MHC_LD_PRELOAD}"
+      ENV "LD_PRELOAD=${MHC_LD_PRELOAD}" "MHC_ARCH=${MHC_ARCH}"
       COMMAND ${MHC_PYTHON_EXECUTABLE} mhc_compile_parallel.py ${TRITON_KERNEL_PATH})
   else()
     ksana_enqueue_triton_gen(
@@ -76,6 +90,7 @@ if(MHC_NEED_REGENERATE)
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
       MD5_FILE ${MHC_MD5_FILE}
       MD5_VALUE ${NEW_MD5}
+      ENV "MHC_ARCH=${MHC_ARCH}"
       COMMAND ${MHC_PYTHON_EXECUTABLE} mhc_compile_parallel.py ${TRITON_KERNEL_PATH})
   endif()
 endif()

@@ -127,14 +127,15 @@ endif()
 # binary self-identifies on startup. Used by InferenceEngine::Initialize to
 # log a single-line build-id banner — answers "is this binary actually the
 # one I just built?" without diffing .so timestamps or strings on the host.
+# This runs before project(), which initializes PROJECT_SOURCE_DIR.
 execute_process(
-  COMMAND git -C ${PROJECT_SOURCE_DIR} rev-parse --short=12 HEAD
+  COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short=12 HEAD
   OUTPUT_VARIABLE KLLM_BUILD_GIT_HASH
   OUTPUT_STRIP_TRAILING_WHITESPACE
   ERROR_QUIET
 )
 execute_process(
-  COMMAND git -C ${PROJECT_SOURCE_DIR} diff-index --quiet HEAD --
+  COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" diff-index --quiet HEAD --
   RESULT_VARIABLE KLLM_BUILD_GIT_DIRTY_RC
   ERROR_QUIET
 )
@@ -310,10 +311,10 @@ if(NOT EXISTS ${ARIAL_TTF_DEST})
        SHOW_PROGRESS
        STATUS DOWNLOAD_STATUS
        TIMEOUT 60)
-  
+
   list(GET DOWNLOAD_STATUS 0 STATUS_CODE)
   list(GET DOWNLOAD_STATUS 1 ERROR_MESSAGE)
-  
+
   if(NOT STATUS_CODE EQUAL 0)
     message(WARNING "Failed to download ARIAL.TTF: ${ERROR_MESSAGE}")
     message(WARNING "You may need to download it manually from ${ARIAL_TTF_URL}")
@@ -628,7 +629,7 @@ endfunction()
 foreach(_tgt OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB CURL::libcurl)
   _ksana_strip_usr_include_from_target(${_tgt})
 endforeach()
-endif() 
+endif()
 
 add_subdirectory(3rdparty)
 add_subdirectory(examples)

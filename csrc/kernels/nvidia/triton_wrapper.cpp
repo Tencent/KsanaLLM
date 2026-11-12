@@ -51,6 +51,11 @@ inline std::string GetComputeType() {
 TritonWrapper::TritonWrapper() {
   InitKernelsDir();
 
+  kernel_key_map_["lpar_amax"] = {};
+  kernel_key_map_["lpar_amax_finish"] = {};
+  kernel_key_map_["lpar_quantize"] = {"MODE"};
+  kernel_key_map_["lpar_restore"] = {"MODE"};
+
   // 初始化,声明kernel关键key的组合顺序
   kernel_key_map_["fused_moe_kernel"] = {"group_n",      "group_k",      "BLOCK_SIZE_M",      "BLOCK_SIZE_N",
                                          "BLOCK_SIZE_K", "GROUP_SIZE_M", "MUL_ROUTED_WEIGHT", "top_k",
@@ -82,6 +87,11 @@ TritonWrapper::TritonWrapper() {
   kernel_key_map_["_quant_tensor_kernel"] = {"N"};
   kernel_key_map_["_silu_and_mul_quant_kernel"] = {"N"};
   kernel_key_map_["_silu_and_mul_quant_ep_kernel"] = {"N"};
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  kernel_key_map_["_fp4_quant_tensor_kernel"] = {"N"};
+  kernel_key_map_["_silu_and_mul_fp4_quant_kernel"] = {"N"};
+  kernel_key_map_["_silu_and_mul_fp4_quant_ep_kernel"] = {"N"};
+#endif
   // (hidden_size H, num_blocks NB, has_delta HD, write_block WB, apply_output_norm ON, block_l BL).
   kernel_key_map_["_attn_res_kernel"] = {"H", "NB", "HD", "WB", "ON", "BL"};
   // (pool_size PS, tail_size TS, slots_per_page SPP, page_size PGS, head_dim
@@ -317,7 +327,14 @@ void TritonWrapper::InvokeTritonKernel(const std::string& kernel_base_name, void
     return;
   }
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // The default stream has a NULL handle; dereferencing it for the per-stream
+  // cache key would segfault, so key it as 0 instead.
+  const int64_t stream_key = stream ? *reinterpret_cast<int64_t*>(stream) : 0;
+  const std::string kernel_stream_name = fmt::format("{}_Stream_{}", *kernel_name, stream_key);
+#else
   const std::string kernel_stream_name = fmt::format("{}_Stream_{}", *kernel_name, *reinterpret_cast<int64_t*>(stream));
+#endif
   std::shared_ptr<TritonKernel> kernel;
   if (kernel_map_.find(kernel_stream_name) == kernel_map_.end()) {
     // All kernels are loaded from a single directory (kernels_dir_, chosen once
@@ -623,6 +640,128 @@ INVOKE_HUMMING_FUSED_SILU_MUL_QUANT_EP(float);
 INVOKE_HUMMING_FUSED_SILU_MUL_QUANT_EP(half);
 INVOKE_HUMMING_FUSED_SILU_MUL_QUANT_EP(__nv_bfloat16);
 #undef INVOKE_HUMMING_FUSED_SILU_MUL_QUANT_EP
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+
+// FP4 kernels are compiled from BF16 inputs; the e2m1/e8m0 cubins do not
+// encode a compute_type in their name key, so dispatching a non-BF16 T would
+// silently load the BF16 cubin and reinterpret the data.  Guard with a
+// runtime throw (not static_assert) so the three explicit instantiations
+// still link cleanly when callers dispatch via DISPATCH_BY_3_DTYPE; the dead
+// branch is elided by the compiler for T == __nv_bfloat16.
+template <typename T>
+void TritonWrapper::InvokeHummingFp4Quant(const T* input, void* sf, void* output, int hidden_size, int num_tokens,
+                                          cudaStream_t stream) {
+  if constexpr (!std::is_same_v<T, __nv_bfloat16>) {
+    KLLM_THROW(
+        "InvokeHummingFp4Quant currently only supports __nv_bfloat16; the triton cubin is bf16-only and "
+        "the kernel name key does not encode a compute_type.");
+  }
+
+  if (num_tokens <= 0) return;
+
+  constexpr int kGroupSize = 32;  // MXFP4 group size (E8M0 scale per 32 elements)
+  if (hidden_size % kGroupSize != 0) {
+    KLLM_THROW(fmt::format("InvokeHummingFp4Quant: hidden_size {} must be a multiple of {}.", hidden_size, kGroupSize));
+  }
+
+  std::string kernel_name = "_fp4_quant_tensor_kernel";
+
+  int stride_x = hidden_size;
+  // Flat 32-element group count across all rows; the kernel derives the
+  // m_major scale row stride (M rounded up to 4) from it in-kernel.
+  int num_blocks = num_tokens * (hidden_size / kGroupSize);
+
+  void* x_ptr = const_cast<T*>(input);
+  void* xq_ptr = output;
+  void* scale_ptr = sf;
+
+  // .param list (5 runtime params + 2 implicit triton scratch pointers):
+  //   x_ptr, xq_ptr, scale_ptr, stride_x, num_blocks
+  auto args = TritonArgs(&x_ptr, &xq_ptr, &scale_ptr, &stride_x, &num_blocks);
+
+  std::unordered_map<std::string, std::string> map = {{"N", ConvertToString(hidden_size)}};
+
+  // GROUPS_PER_BLOCK baked at generation time with max_tokens=4096, following
+  // humming's merge rule (applied when num_blocks >= 131072, i.e.
+  // 4096 * N / 32 >= 131072 <=> N >= 1024; the in_range mask keeps the
+  // unrolled tail correct for any runtime M).
+  const int groups_per_block = hidden_size >= 1024 ? 32 : 1;
+  size_t grid_x = static_cast<size_t>((num_blocks + groups_per_block - 1) / groups_per_block);
+  // The generated FP4 artifacts include the GDC protocol.
+  InvokeTritonKernel(kernel_name, args.data(), map, grid_x, 1, 1, stream);
+}
+
+#  define INVOKE_HUMMING_FP4_QUANT(T)                                                                              \
+    template void TritonWrapper::InvokeHummingFp4Quant<T>(const T* input, void* sf, void* output, int hidden_size, \
+                                                          int num_tokens, cudaStream_t stream)
+INVOKE_HUMMING_FP4_QUANT(float);
+INVOKE_HUMMING_FP4_QUANT(half);
+INVOKE_HUMMING_FP4_QUANT(__nv_bfloat16);
+#  undef INVOKE_HUMMING_FP4_QUANT
+
+template <typename T>
+void TritonWrapper::InvokeHummingFusedSiluAndMulFp4QuantEp(const T* input, void* sf, void* output, int inter_size,
+                                                           int num_tokens, int moe_block_size, bool use_ep,
+                                                           cudaStream_t stream) {
+  if constexpr (!std::is_same_v<T, __nv_bfloat16>) {
+    KLLM_THROW(
+        "InvokeHummingFusedSiluAndMulFp4QuantEp currently only supports __nv_bfloat16; the triton cubin is "
+        "bf16-only and the kernel name key does not encode a compute_type.");
+  }
+
+  if (num_tokens <= 0) return;
+
+  constexpr int kGroupSize = 32;  // MXFP4 group size (E8M0 scale per 32 elements)
+  if (inter_size % kGroupSize != 0) {
+    KLLM_THROW(fmt::format("InvokeHummingFusedSiluAndMulFp4QuantEp: inter_size {} must be a multiple of {}.",
+                           inter_size, kGroupSize));
+  }
+  if (moe_block_size <= 0) {
+    KLLM_THROW(
+        fmt::format("InvokeHummingFusedSiluAndMulFp4QuantEp: moe_block_size {} must be positive.", moe_block_size));
+  }
+  // moe_block_size (GEMM2 alignment) is validated but not yet consumed by the
+  // kernel: the sf row stride follows the 0.1.13 m_major semantics
+  // ((M + 3) / 4 * 4), which is what the MXMMA sf loader indexes with.
+
+  // use_ep only selects the kernel variant.  The EP cubin carries a dormant
+  // topk_ids row skip; this signature has no topk_ids operand, so it is
+  // launched with has_topk_ids=0 / nullptr (skip disabled).  Both variants
+  // are numerically identical.
+  const std::string kernel_name = use_ep ? "_silu_and_mul_fp4_quant_ep_kernel" : "_silu_and_mul_fp4_quant_kernel";
+
+  // Input stride is inter_size * 2 (gate+up concatenated).
+  int stride_x = inter_size * 2;
+  int num_blocks = num_tokens * (inter_size / kGroupSize);
+  int has_topk_ids = 0;
+  int32_t* topk_ids_ptr = nullptr;
+
+  void* x_ptr = const_cast<T*>(input);
+  void* xq_ptr = output;
+  void* scale_ptr = sf;
+
+  // Base .param list (5 runtime params): x_ptr, xq_ptr, scale_ptr, stride_x,
+  // num_blocks.  EP .param list (7 runtime params): topk_ids_ptr, x_ptr,
+  // xq_ptr, scale_ptr, stride_x, num_blocks, has_topk_ids.
+  auto args_base = TritonArgs(&x_ptr, &xq_ptr, &scale_ptr, &stride_x, &num_blocks);
+  auto args_ep = TritonArgs(&topk_ids_ptr, &x_ptr, &xq_ptr, &scale_ptr, &stride_x, &num_blocks, &has_topk_ids);
+
+  std::unordered_map<std::string, std::string> map = {{"N", ConvertToString(inter_size)}};
+
+  const int groups_per_block = inter_size >= 1024 ? 32 : 1;
+  size_t grid_x = static_cast<size_t>((num_blocks + groups_per_block - 1) / groups_per_block);
+  InvokeTritonKernel(kernel_name, use_ep ? args_ep.data() : args_base.data(), map, grid_x, 1, 1, stream);
+}
+
+#  define INVOKE_HUMMING_FUSED_SILU_MUL_FP4_QUANT_EP(T)                                                          \
+    template void TritonWrapper::InvokeHummingFusedSiluAndMulFp4QuantEp<T>(                                      \
+        const T* input, void* sf, void* output, int inter_size, int num_tokens, int moe_block_size, bool use_ep, \
+        cudaStream_t stream)
+INVOKE_HUMMING_FUSED_SILU_MUL_FP4_QUANT_EP(float);
+INVOKE_HUMMING_FUSED_SILU_MUL_FP4_QUANT_EP(half);
+INVOKE_HUMMING_FUSED_SILU_MUL_FP4_QUANT_EP(__nv_bfloat16);
+#  undef INVOKE_HUMMING_FUSED_SILU_MUL_FP4_QUANT_EP
+#endif
 
 template <typename T>
 void TritonWrapper::InvokeHummingMoeFusedMulSum(const void* input, const float* topk_weights, const void* topk_ids,
@@ -678,6 +817,7 @@ void TritonWrapper::InvokeHummingMoeFusedMulSum(const void* input, const float* 
 
   size_t grid_x = static_cast<size_t>(CeilDiv(hidden_size, blk_k));
   size_t grid_y = static_cast<size_t>(CeilDiv(num_tokens, blk_m));
+  // Generated artifacts include the GDC protocol; follow the master PDL policy.
   InvokeTritonKernel(kernel_name, args.data(), map, grid_x, grid_y, 1, stream);
 }
 

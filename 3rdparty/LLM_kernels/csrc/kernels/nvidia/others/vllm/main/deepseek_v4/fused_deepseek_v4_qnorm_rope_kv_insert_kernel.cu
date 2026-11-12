@@ -10,6 +10,9 @@
 
 #include "csrc/kernels/nvidia/others/vllm/main/deepseek_v4/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.h"
 
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+#  include "csrc/kernels/nvidia/others/flashinfer/main/v2/sparse_mla_sm120/dsv4_nvfp4_writer.cuh"
+#endif
 #include <cuda_fp8.h>
 #include <type_traits>
 
@@ -32,7 +35,9 @@ constexpr int kHeadDim = 512;
 constexpr int kRopeDim = 64;      // qk_rope_head_dim
 constexpr int kNopeDim = 448;     // qk_nope_head_dim = kHeadDim - kRopeDim
 constexpr int kEmbedDim = 32;     // kRopeDim / 2 (number of rotation pairs)
+#if !defined(HAS_SM120) && !defined(HAS_SM120A)
 constexpr int kMinNumHeads = 64;  // FlashMLA minimum
+#endif
 constexpr int kWarpSize = 32;
 constexpr int kElemsPerLane = kHeadDim / kWarpSize;  // = 16
 constexpr int kWarpsPerBlock = 8;
@@ -44,7 +49,11 @@ constexpr int kBlockSize = kWarpsPerBlock * kWarpSize;  // = 256
 struct FusedQNormRopeKVInsertParam {
   const __nv_bfloat16* __restrict__ q_in;           // [N, num_heads_q, 512]
   const __nv_bfloat16* __restrict__ kv_in;          // [N, 512]
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  void* __restrict__ q_out;                         // [N, q_out_stride_heads, 512] for kFp8DsMla
+#else
   void* __restrict__ q_out;                         // [N, 64, 512] (bf16 for kFp8DsMla, fp8 for kFp8E4M3)
+#endif
   void* __restrict__ swa_kv_cache;                  // paged cache
   const int64_t* __restrict__ positions;            // [N]
   const __nv_bfloat16* __restrict__ cos_sin_cache;  // [max_pos, 64]
@@ -54,6 +63,9 @@ struct FusedQNormRopeKVInsertParam {
   int num_heads_q;
   int64_t page_stride;
   bool q_head_norm;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  int q_out_stride_heads;
+#endif
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -160,7 +172,11 @@ __device__ __forceinline__ void apply_rope_gptj(float* elements, int dim_base, c
 //     1. Load 512 bf16 → fp32
 //     2. Per-head no-weight RMSNorm
 //     3. GPT-J RoPE on dims [448, 512)
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+//     4. Store to q_out with the selected output stride
+#else
 //     4. Store to q_out with stride = kMinNumHeads(64) × 512
+#endif
 //
 // KV branch (single head):
 //   1. Load 512 bf16 → fp32
@@ -184,10 +200,21 @@ __global__ void fused_qnorm_rope_kv_insert_kernel(const __grid_constant__ FusedQ
   using deepseek_v4::fp8::inv_scale_ue8m0;
 
   const auto& [q_in, kv_in, q_out, swa_kv_cache, positions, cos_sin_cache, raw_out_loc, eps, num_tokens, num_heads_q,
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+               page_stride, q_head_norm, q_out_stride_heads] = param;
+#else
                page_stride, q_head_norm] = param;
+#endif
 
   // KV_DTYPE-dependent compile-time constant
-  constexpr int kTokenDataBytes = (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) ? 512 : 576;
+  constexpr int kTokenDataBytes =
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+      KV_DTYPE == llm_kernels::utils::KVCacheType::kNvfp4DsMla
+          ? Dsv4Nvfp4Layout::DATA_BYTES_PER_TOKEN
+          :
+#endif
+
+          (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3 ? 512 : 576);
 
   const int warp_id = threadIdx.x / kWarpSize;
   const int lane_id = threadIdx.x % kWarpSize;
@@ -244,9 +271,17 @@ __global__ void fused_qnorm_rope_kv_insert_kernel(const __grid_constant__ FusedQ
                                (static_cast<int64_t>(token_idx) * num_heads_q + slot_idx) * kHeadDim + dim_base;
       store_fp32_as_fp8_e4m3(fp8_out, elements, /*inv_scale=*/1.0f);
     } else {
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      // Write Q with the stride required by the selected sparse MLA kernel.
+#else
       // Expand Q to [N, kMinNumHeads, kHeadDim] bf16 (FlashMLA)
+#endif
       __nv_bfloat16* out_ptr = reinterpret_cast<__nv_bfloat16*>(q_out) +
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+                               (static_cast<int64_t>(token_idx) * q_out_stride_heads + slot_idx) * kHeadDim + dim_base;
+#else
                                (static_cast<int64_t>(token_idx) * kMinNumHeads + slot_idx) * kHeadDim + dim_base;
+#endif
       store_fp32_as_bf16(out_ptr, elements);
     }
   } else {
@@ -263,7 +298,8 @@ __global__ void fused_qnorm_rope_kv_insert_kernel(const __grid_constant__ FusedQ
 
     // ── Step 2: FP8 Quantize + Store to paged cache ─────────────────────
     const int32_t index = raw_out_loc[token_idx];
-    if (index == -1) {
+    // NVFP4 may receive a masked negative slot; never derive a page address from it.
+    if (index == -1 || (KV_DTYPE == llm_kernels::utils::KVCacheType::kNvfp4DsMla && index < 0)) {
       PDLTriggerSecondary<kUsePDL>();
       return;
     }
@@ -277,7 +313,24 @@ __global__ void fused_qnorm_rope_kv_insert_kernel(const __grid_constant__ FusedQ
     // Thread lane_id handles elements [lane_id*16, lane_id*16+16)
     // Group i handles elements [i*64, (i+1)*64), threads [i*4, i*4+4)
 
-    if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+    if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kNvfp4DsMla) {
+      if (lane_id < 28) {
+        StoreDsv4Nvfp4Group(elements, page_ptr, offset, 1 << kPageBits, lane_id);
+      } else {
+        auto* rope =
+            reinterpret_cast<__nv_bfloat16*>(static_cast<uint8_t*>(value_ptr) + Dsv4Nvfp4Layout::PACKED_NOPE_BYTES) +
+            (lane_id - 28) * 16;
+        store_fp32_as_bf16(rope, elements);
+        if (lane_id == 28) {
+          auto* scales = static_cast<uint8_t*>(page_ptr) + size_t(Dsv4Nvfp4Layout::DATA_BYTES_PER_TOKEN << kPageBits) +
+                         size_t(offset) * Dsv4Nvfp4Layout::SCALE_BYTES_PER_TOKEN;
+          *reinterpret_cast<uint32_t*>(scales + 28) = 0;
+        }
+      }
+    } else
+#endif
+        if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
       // ── kFp8E4M3: direct fp32→fp8 cast, no scales ───────────────────────
       // All 512 bytes stored as FP8: [0,448) nope, [448,512) rope
       __nv_fp8_e4m3* fp8_dst = reinterpret_cast<__nv_fp8_e4m3*>(pointer::offset(value_ptr, dim_base));
@@ -369,10 +422,21 @@ template <llm_kernels::utils::KVCacheType KV_DTYPE>
 void InvokeFusedQNormRopeKVInsert(const __nv_bfloat16* q_in, const __nv_bfloat16* kv_in, void* q_out,
                                   void* swa_kv_cache, const int64_t* positions, const __nv_bfloat16* cos_sin_cache,
                                   const int32_t* raw_out_loc, float eps, int num_tokens, int num_heads_q,
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+                                  int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream, int q_out_stride_heads) {
+  if (q_out_stride_heads < num_heads_q) {
+    KLLM_KERNEL_THROW("Q output stride (%d) must cover all %d heads", q_out_stride_heads, num_heads_q);
+  }
+#else
                                   int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream) {
+#endif
   const FusedQNormRopeKVInsertParam param{
       q_in,        kv_in, q_out,      swa_kv_cache, positions,   cos_sin_cache,
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      raw_out_loc, eps,   num_tokens, num_heads_q,  page_stride, q_head_norm, q_out_stride_heads,
+#else
       raw_out_loc, eps,   num_tokens, num_heads_q,  page_stride, q_head_norm,
+#endif
   };
 
   switch (page_bits) {
@@ -391,13 +455,24 @@ void InvokeFusedQNormRopeKVInsert(const __nv_bfloat16* q_in, const __nv_bfloat16
 }
 
 // Explicit instantiations
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+#define INVOKE_FUSED_DSV4_QNORM_ROPE_KV_INSERT_DECLARATION(KV_DTYPE)                                       \
+  template void InvokeFusedQNormRopeKVInsert<KV_DTYPE>(                                                    \
+      const __nv_bfloat16* q_in, const __nv_bfloat16* kv_in, void* q_out, void* swa_kv_cache,              \
+      const int64_t* positions, const __nv_bfloat16* cos_sin_cache, const int32_t* raw_out_loc, float eps, \
+      int num_tokens, int num_heads_q, int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream, int q_out_stride_heads);
+#else
 #define INVOKE_FUSED_DSV4_QNORM_ROPE_KV_INSERT_DECLARATION(KV_DTYPE)                                       \
   template void InvokeFusedQNormRopeKVInsert<KV_DTYPE>(                                                    \
       const __nv_bfloat16* q_in, const __nv_bfloat16* kv_in, void* q_out, void* swa_kv_cache,              \
       const int64_t* positions, const __nv_bfloat16* cos_sin_cache, const int32_t* raw_out_loc, float eps, \
       int num_tokens, int num_heads_q, int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream);
+#endif
 INVOKE_FUSED_DSV4_QNORM_ROPE_KV_INSERT_DECLARATION(llm_kernels::utils::KVCacheType::kFp8DsMla);
 INVOKE_FUSED_DSV4_QNORM_ROPE_KV_INSERT_DECLARATION(llm_kernels::utils::KVCacheType::kFp8E4M3);
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+INVOKE_FUSED_DSV4_QNORM_ROPE_KV_INSERT_DECLARATION(llm_kernels::utils::KVCacheType::kNvfp4DsMla);
+#endif
 #undef INVOKE_FUSED_DSV4_QNORM_ROPE_KV_INSERT_DECLARATION
 
 }  // namespace nvidia

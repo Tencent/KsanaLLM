@@ -32,7 +32,18 @@ import itertools
 
 # A Target object works with both the legacy TileLang API and the newer API that
 # no longer accepts command-line-style target options.
-MHC_TARGET = Target({"kind": "cuda", "arch": "sm_90"})
+#
+# The arch is injected by cmake (MHC_ARCH) so the same generator serves both the
+# SM90 (H20) and SM120 (PRO5000) builds. Default stays sm_90 to keep the SM90
+# artifacts byte-identical when the variable is absent (e.g. manual invocation).
+_MHC_ARCH = os.environ.get("MHC_ARCH", "").strip() or "sm_90"
+MHC_TARGET = Target({"kind": "cuda", "arch": _MHC_ARCH})
+# Keep the SM90 pass dictionary and its TileLang API requirements unchanged.
+# Only SM120 needs the SIMT TMA-lowering workaround; avoid even resolving the
+# new key on SM90, where the installed TileLang may not provide it.
+MHC_ARCH_PASS_CONFIGS = {}
+if _MHC_ARCH in ("sm_120", "sm_120a"):
+    MHC_ARCH_PASS_CONFIGS[tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER] = True
 
 
 def build_mhc_pre_big_fuse(output_dir):
@@ -108,6 +119,7 @@ def build_mhc_pre_big_fuse(output_dir):
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
         tilelang.PassConfigKey.TL_PTXAS_REGISTER_USAGE_LEVEL: 10,
         tilelang.PassConfigKey.TL_DISABLE_VECTORIZE_256: True,
+        **MHC_ARCH_PASS_CONFIGS,
     }
 
     autotune("mhc_pre_big_fuse_kernel",
@@ -197,6 +209,7 @@ def build_mhc_pre_big_fuse_with_norm(output_dir):
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
         tilelang.PassConfigKey.TL_PTXAS_REGISTER_USAGE_LEVEL: 10,
         tilelang.PassConfigKey.TL_DISABLE_VECTORIZE_256: True,
+        **MHC_ARCH_PASS_CONFIGS,
     }
 
     autotune("mhc_pre_big_fuse_with_norm_kernel",
@@ -269,6 +282,7 @@ def build_mhc_head_big_fuse(output_dir):
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
         tilelang.PassConfigKey.TL_PTXAS_REGISTER_USAGE_LEVEL: 10,
         tilelang.PassConfigKey.TL_DISABLE_VECTORIZE_256: True,
+        **MHC_ARCH_PASS_CONFIGS,
     }
 
     autotune("mhc_head_big_fuse_kernel",
@@ -354,6 +368,7 @@ def build_mhc_reduce_sinkhorn(output_dir):
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
         tilelang.PassConfigKey.TL_PTXAS_REGISTER_USAGE_LEVEL: 10,
         tilelang.PassConfigKey.TL_DISABLE_VECTORIZE_256: True,
+        **MHC_ARCH_PASS_CONFIGS,
     }
 
     autotune("mhc_reduce_sinkhorn_kernel",
@@ -409,6 +424,7 @@ def build_mhc_apply_pre(output_dir):
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
         tilelang.PassConfigKey.TL_PTXAS_REGISTER_USAGE_LEVEL: 10,
         tilelang.PassConfigKey.TL_DISABLE_VECTORIZE_256: True,
+        **MHC_ARCH_PASS_CONFIGS,
     }
 
     autotune("mhc_apply_pre_kernel",
@@ -468,6 +484,7 @@ def build_mhc_apply_pre_with_norm(output_dir):
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
         tilelang.PassConfigKey.TL_PTXAS_REGISTER_USAGE_LEVEL: 10,
         tilelang.PassConfigKey.TL_DISABLE_VECTORIZE_256: True,
+        **MHC_ARCH_PASS_CONFIGS,
     }
 
     autotune("mhc_apply_pre_with_norm_kernel",

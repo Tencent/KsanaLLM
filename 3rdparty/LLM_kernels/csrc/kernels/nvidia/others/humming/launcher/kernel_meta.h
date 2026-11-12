@@ -26,16 +26,22 @@ enum class GemmType : int {
 enum class ComputeDtype : int {
   BF16 = 0,
   FP8 = 1,
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  FP4 = 2,
+#endif
 };
 
 /// Metadata for a single JIT-compiled kernel variant.
 struct KernelMeta {
   CUfunction func;
-  std::string kernel_name;  // Mangled kernel symbol name from ELF
+  std::string kernel_name;       // Mangled kernel symbol name from ELF
+  std::string source_cache_key;  // Actual JIT key (source revision + complete compile config).
   int smem_size;
   int num_threads;
   int64_t size_n;
   int64_t size_k;
+  // Expert count is baked into the kernel's grouped scheduler and TMA descriptors.
+  int64_t num_experts = 0;
   int block_m, block_n, block_k;
   int num_stages;
   int num_ctas_per_sm;

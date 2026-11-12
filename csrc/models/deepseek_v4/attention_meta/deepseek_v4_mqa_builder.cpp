@@ -12,6 +12,9 @@
 
 #include "configure/environment.h"
 #include "device/device_utils.h"
+#if (defined(HAS_SM120) || defined(HAS_SM120A)) && defined(ENABLE_CUDA)
+#  include "csrc/kernels/nvidia/dsv4_sparse_idx/dsv4_sparse_idx.h"
+#endif
 #include "models/deepseek_v4/attention_meta/prepare_dsv4_mqa_meta_dispatch.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
@@ -267,8 +270,9 @@ void PrepareBlockIndicesAndTopkLengths(MqaAttentionMeta& mqa_meta, MqaSharedAtte
   const size_t alloc_rows = std::max(total_dp_input_ids_len, actual_extend_rows);
 
   // Slice per-meta views from the shared backing tensors.
-  mqa_meta.swa_block_indices_tensor = mqa_shared.swa_block_indices_tensor.GetView(
-      {alloc_rows, effective_swa_size}, mqa_shared.swa_block_indices_tensor.shape[0]);
+  const size_t swa_offset = mqa_shared.swa_block_indices_tensor.shape[0];
+  mqa_meta.swa_block_indices_tensor =
+      mqa_shared.swa_block_indices_tensor.GetView({alloc_rows, effective_swa_size}, swa_offset);
   mqa_shared.swa_block_indices_tensor.shape[0] += mqa_meta.swa_block_indices_tensor.GetElementNumber();
 
   mqa_meta.c128_block_indices_tensor = mqa_shared.c128_block_indices_tensor.GetView(
@@ -288,6 +292,27 @@ void PrepareBlockIndicesAndTopkLengths(MqaAttentionMeta& mqa_meta, MqaSharedAtte
       mqa_meta.c128_block_indices_tensor.GetPtr<int32_t>(), mqa_meta.c128_topk_lengths_tensor.GetPtr<int32_t>(),
       nullptr, effective_swa_size, aligned_c128_max,
       /*fill_topk_with_stride=*/is_flash, noncausal, config.context->device->GetH2DStream());
+#if (defined(HAS_SM120) || defined(HAS_SM120A)) && defined(ENABLE_CUDA)
+  if (mqa_shared.reuse_sm120_swa_metadata) {
+    const auto& shape = mqa_meta.swa_block_indices_tensor.shape;
+    const size_t rows = shape[0];
+    const size_t width = shape[1];
+    // Each verify group owns all its query rows after DCP split metas were removed.
+    KLLM_CHECK_WITH_INFO(swa_offset + rows * width <= mqa_shared.sm120_swa_indices_tensor.GetElementNumber(),
+                         "SM120 SWA index views exceed shared storage");
+    mqa_meta.sm120_swa_indices_tensor = mqa_shared.sm120_swa_indices_tensor.GetView(shape, swa_offset);
+    const size_t row_offset = mqa_shared.raw_out_loc_tensor.shape[0] - mqa_meta.raw_out_loc_tensor.GetElementNumber();
+    KLLM_CHECK_WITH_INFO(row_offset + rows <= mqa_shared.sm120_swa_lengths_tensor.GetElementNumber(),
+                         "SM120 SWA length views exceed shared storage");
+    mqa_meta.sm120_swa_lengths_tensor = mqa_shared.sm120_swa_lengths_tensor.GetView({rows}, row_offset);
+    auto& stream = config.context->device->GetH2DStream();
+    MemcpyAsync(mqa_meta.sm120_swa_indices_tensor.GetPtr<void>(), mqa_meta.swa_block_indices_tensor.GetPtr<void>(),
+                rows * width * sizeof(int32_t), MEMCPY_DEVICE_TO_DEVICE, stream);
+    llm_kernels::nvidia::ConvertSwaIndicesToPrefixValid(
+        mqa_meta.sm120_swa_indices_tensor.GetPtr<int32_t>(), static_cast<int>(rows), static_cast<int>(width),
+        mqa_meta.sm120_swa_lengths_tensor.GetPtr<int32_t>(), stream.Get());
+  }
+#endif
 }
 
 void AssignTileSchedulerAndNumSplits(MqaAttentionMeta& mqa_meta, MqaSharedAttentionMeta& mqa_shared, size_t q_seq_len,

@@ -5,6 +5,11 @@
 #include <gtest/gtest.h>
 
 #include <cstdlib>
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+#  include <csrc/kernels/nvidia/others/flashinfer/main/v2/include/flashinfer/attention/sparse_mla_sm120/model/\
+dsv4_nvfp4_layout.cuh>
+#endif
+
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -2148,6 +2153,87 @@ TEST_F(CacheLayoutFactoryTest, DefaultConstructorLayoutThrowsOnVirtualMethods) {
   EXPECT_THROW(base.GetKvCacheLayerOffsets(0, "attention"), std::runtime_error);
   EXPECT_THROW(base.GetActiveKvCacheTypes(), std::runtime_error);
   EXPECT_THROW(base.GetLayerNumPerBlock(), std::runtime_error);
+}
+
+TEST_F(DeepSeekV4CacheLayoutTest, Nvfp4PageCodecPreservesIndexerAndTail) {
+  auto model = MakeDsv4ModelConfig(3, {0u, 4u, 128u}, 448, 64, 128);
+  model->dsv4_attn_config.qk_rope_head_dim = 64;
+  model->weight_data_type = TYPE_BF16;
+  const auto pipeline = MakePipelineConfig(3);
+  auto fp8 = MakeMlaRuntimeConfig(256, TYPE_FP8_E4M3);
+  auto cake = fp8;
+  cake.attn_backend_config.kv_cache_dtype = TYPE_NVFP4_DS_MLA;
+  EXPECT_EQ(ComputeKeyValueHeadBytes(*model, TYPE_NVFP4_DS_MLA, 256), 256u * 384u);
+  EXPECT_ANY_THROW(GetTypeSize(TYPE_NVFP4_DS_MLA));
+  DeepSeekV4CacheLayout a(*model, pipeline, fp8), b(*model, pipeline, cake);
+  EXPECT_EQ(a.GetBlockCacheSize() - b.GetBlockCacheSize(), (64u + 2u) * 128u);
+  EXPECT_EQ(a.GetKvCacheLayerOffsets(1, "indexer").v_offset,
+            b.GetKvCacheLayerOffsets(1, "indexer").v_offset);
+  EXPECT_EQ(a.GetKvCacheLayerOffsets(1, "attention").k_offset,
+            b.GetKvCacheLayerOffsets(1, "attention").k_offset);
+  DeepSeekV4SwaWithTailCacheLayout sa(*model, pipeline, fp8), sb(*model, pipeline, cake);
+  EXPECT_EQ(sa.GetBlockCacheSize() - sb.GetBlockCacheSize(), 3u * 256u * 128u);
+  const auto tail = sb.GetKvCacheLayerOffsets(0, "tail_attn");
+  EXPECT_EQ(tail.k_offset, 256u * 384u);
+}
+
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+TEST_F(DeepSeekV4CacheLayoutTest, Nvfp4MainAndSwaPageBudgetsMatchKernelFooterOffsets) {
+  using Layout = flashinfer::sparse_mla_sm120::Dsv4Nvfp4Layout;
+  auto model = MakeDsv4ModelConfig(3, {0u, 4u, 128u}, 448, 64, 128);
+  model->dsv4_attn_config.qk_rope_head_dim = 64;
+  model->weight_data_type = TYPE_BF16;
+  for (const size_t block_tokens : {128u, 256u, 512u}) {
+    auto config = MakeMlaRuntimeConfig(block_tokens, TYPE_NVFP4_DS_MLA);
+    DeepSeekV4CacheLayout main(*model, MakePipelineConfig(3), config);
+    DeepSeekV4SwaWithTailCacheLayout swa(*model, MakePipelineConfig(3), config);
+    size_t end = 0;
+    for (int layer = 0; layer < 3; ++layer) {
+      const size_t ratio = model->dsv4_attn_config.compress_ratios[layer];
+      const size_t rows = ratio == 0 ? 0 : block_tokens / ratio;
+      const size_t bytes = ComputeKeyValueHeadBytes(*model, TYPE_NVFP4_DS_MLA, rows);
+      EXPECT_EQ(bytes, rows * Layout::BYTES_PER_TOKEN);
+      if (rows > 0) {
+        EXPECT_EQ(Layout::data_offset(rows), Layout::scale_offset(rows, size_t{0}));
+        EXPECT_EQ(Layout::scale_offset(rows, rows - 1) + Layout::SCALE_BYTES, bytes);
+      }
+      const auto attention = main.GetKvCacheLayerOffsets(layer, "attention");
+      EXPECT_EQ(attention.k_offset, attention.v_offset);
+      EXPECT_GE(attention.k_offset, end);  // indexer, if present, precedes attention
+      end = attention.k_offset + bytes;
+      if (layer < 2) EXPECT_EQ(end, main.GetKvCacheLayerOffsets(layer + 1, "indexer").k_offset);
+      const auto swa_page = swa.GetKvCacheLayerOffsets(layer, "swa");
+      const auto tail = swa.GetKvCacheLayerOffsets(layer, "tail_attn");
+      EXPECT_EQ(tail.k_offset - swa_page.k_offset, block_tokens * Layout::BYTES_PER_TOKEN);
+      EXPECT_EQ(swa_page.k_offset + Layout::scale_offset(block_tokens, block_tokens - 1) + Layout::SCALE_BYTES,
+                tail.k_offset);
+    }
+    EXPECT_EQ(end, main.GetBlockCacheSize());
+  }
+}
+#endif
+
+TEST_F(DeepSeekV41CacheLayoutTest, Nvfp4SourceAliasAndC2StateRemainIndependent) {
+  auto model = MakeDsv41ModelConfig(4, {1u, 1u, 2u, 2u}, {0u, 2u}, {0u, 2u}, 448, 64, 128);
+  model->dsv4_attn_config.qk_rope_head_dim = 64;
+  model->weight_data_type = TYPE_BF16;
+  const auto pipeline = MakePipelineConfig(4);
+  auto fp8 = MakeMlaRuntimeConfig(256, TYPE_FP8_E4M3);
+  auto cake = fp8;
+  cake.attn_backend_config.kv_cache_dtype = TYPE_NVFP4_DS_MLA;
+  DeepSeekV41ModelCacheLayout a, b;
+  a.Initialize(*model, pipeline, fp8);
+  b.Initialize(*model, pipeline, cake);
+  auto aa = a.GetBlockCacheLayout("kv-cache"), bb = b.GetBlockCacheLayout("kv-cache");
+  EXPECT_EQ(aa->GetBlockCacheSize() - bb->GetBlockCacheSize(), (256u + 128u) * 128u);
+  EXPECT_EQ(bb->GetKvCacheLayerOffsets(0, "attention").k_offset,
+            bb->GetKvCacheLayerOffsets(1, "attention").k_offset);
+  EXPECT_EQ(bb->GetKvCacheLayerOffsets(2, "attention").k_offset,
+            bb->GetKvCacheLayerOffsets(3, "attention").k_offset);
+  EXPECT_EQ(a.GetBlockCacheLayout("C2-state")->GetBlockCacheSize(),
+            b.GetBlockCacheLayout("C2-state")->GetBlockCacheSize());
+  EXPECT_EQ(a.GetBlockCacheLayout("SWA-cache")->GetBlockCacheSize() -
+                b.GetBlockCacheLayout("SWA-cache")->GetBlockCacheSize(), 4u * 256u * 128u);
 }
 
 }  // namespace ksana_llm

@@ -916,8 +916,8 @@ TEST_F(LayerTest, BlockwiseMatMulLayerBackendSweepTest) {
 
 // The SM90 sweep test above drives the full backend search, so on SM90 the Init
 // fallback (deepgemm_enabled_ = false when built without DeepGEMM) is already
-// exercised there. On other archs (e.g. SM120) the DeepGEMM kernels cannot run at
-// all, but Init itself must still succeed and fall back to the Cutlass FP8 path.
+// exercised there. On SM120, block-128 keeps the Cutlass FP8 path while
+// block-32 uses the independent DeepSeek bridge.
 TEST_F(LayerTest, BlockwiseMatMulLayerInitFallbackTest) {
 #ifdef ENABLE_CUDA
   if (context_->device->ext->GetComputeCapacity() == 90) {
@@ -950,8 +950,9 @@ TEST_F(LayerTest, BlockwiseMatMulLayerInitFallbackTest) {
 // across decode/prefill m buckets (including K not divisible by 128).
 TEST_F(LayerTest, BlockwiseMatMulLayerW32A32Test) {
 #ifdef ENABLE_CUDA
-  if (context_->device->ext->GetComputeCapacity() != 90) {
-    GTEST_SKIP() << "BlockwiseMatMulLayer requires SM90 (Hopper) architecture";
+  const int compute_capacity = context_->device->ext->GetComputeCapacity();
+  if (compute_capacity != 90 && compute_capacity != 120) {
+    GTEST_SKIP() << "Block-32 requires the SM90 or SM120 DeepSeek bridge";
   }
 
   constexpr int kDeviceRank = 0;
@@ -976,6 +977,7 @@ TEST_F(LayerTest, BlockwiseMatMulLayerW32A32Test) {
     auto ws = torch::rand({static_cast<int64_t>(n_g), static_cast<int64_t>(k_g)},
                           torch::TensorOptions().dtype(torch::kFloat32).device(dev)) *
               0.1f;
+    if (compute_capacity == 120) ws = torch::exp2(torch::ceil(torch::log2(ws)));
     MemcpyAsync(weight_scales.GetPtr<void>(), ws.data_ptr(), weight_scales.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
                 context_->device->GetMemoryManageStream());
     StreamSynchronize(context_->device->GetMemoryManageStream());
@@ -988,7 +990,6 @@ TEST_F(LayerTest, BlockwiseMatMulLayerW32A32Test) {
     // Forced routing: Preprocess only warms the bridge JIT (no search) and every m must
     // pick the bridge backend.
     layer.Preprocess(layer_info, runtime_config);
-    layer.SetGemmType(BlockwiseMatMulLayer::Fp8GemmType::BridgeDeepGemm);
     for (size_t m : {size_t(1), size_t(4), size_t(64), size_t(512), size_t(max_m_case)}) {
       auto picked = layer.PickGemmType(m);
       EXPECT_EQ(picked, BlockwiseMatMulLayer::Fp8GemmType::BridgeDeepGemm)
@@ -1016,6 +1017,7 @@ TEST_F(LayerTest, BlockwiseMatMulLayerW32A32Test) {
       auto act_g = act_f.view({static_cast<int64_t>(m), static_cast<int64_t>(k_g), static_cast<int64_t>(block_size)});
       auto absmax = std::get<0>(act_g.abs().max(/*dim=*/-1));
       auto a_scale = (absmax / 448.0f).clamp_min(1e-10f);
+      if (compute_capacity == 120) a_scale = torch::exp2(torch::ceil(torch::log2(a_scale)));
       auto a_q = ((act_g / a_scale.unsqueeze(-1)).clamp(-448.0f, 448.0f)).to(torch::kFloat8_e4m3fn).to(torch::kFloat32);
       auto a_deq = a_q * a_scale.unsqueeze(-1);
       auto w_deq = w_fp8.to(torch::kFloat32) * ws.repeat_interleave(static_cast<int64_t>(block_size), /*dim=*/0)
@@ -1040,6 +1042,7 @@ TEST_F(LayerTest, BlockwiseMatMulLayerW32A32Test) {
   // (800 = 32 * 25), which only the patched bridge kernel supports.
   run_block32_case(n, k, max_m);
   run_block32_case(n, 800, 512);
+  run_block32_case(5120, 288, 128);  // V4.1 shared expert down projection under TP8
 #endif
 }
 

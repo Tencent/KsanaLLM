@@ -238,6 +238,122 @@ class C1CompressTest : public NvidiaTestSuitBase {
   static constexpr float eps_ = 1e-6f;
 };
 
+// Independently decode the packed page and compare with unquantized CPU
+// RMSNorm/RoPE. Holes, page padding, and both sides of a page boundary stay guarded.
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+TEST_F(C1CompressTest, PackedC1AndC2Pages) {
+  int device = 0;
+  cudaDeviceProp properties;
+  CHECK_NVIDIA_CUDA_ERROR(cudaGetDevice(&device));
+  CHECK_NVIDIA_CUDA_ERROR(cudaGetDeviceProperties(&properties, device));
+  if (properties.major * 10 + properties.minor != 120) GTEST_SKIP() << "Packed C1/C2 pages require SM120";
+  InitWorld(138);
+  constexpr int T = 65;
+  for (bool normalize : {false, true}) {
+    for (int page_bits : {7, 8}) {
+      SCOPED_TRACE(::testing::Message() << "normalize=" << normalize << " page_bits=" << page_bits);
+      const int page_size = 1 << page_bits;
+      const int64_t page_stride = page_size * 584 + 128;  // also exercise a padded page stride
+      std::vector<__nv_bfloat16> input(T * kHeadDim), freqs((2 * T + 2) * kRopeDim);
+      std::vector<int32_t> positions(T), slots(T);
+      std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+      for (size_t e = 0; e < input.size(); ++e) {
+        input[e] = __float2bfloat16(std::ldexp(dist(rng_), static_cast<int>((e % kHeadDim) / 64) - 3));
+      }
+      for (int t = 0; t < T; ++t) {
+        positions[t] = 2 * t + 1;
+        slots[t] = t % 11 == 0 ? -1 : page_size - 4 + 2 * t;
+      }
+      for (size_t p = 0; p < freqs.size() / kRopeDim; ++p) {
+        for (int j = 0; j < kRopeDim / 2; ++j) {
+          freqs[p * kRopeDim + j] = __float2bfloat16(std::cos(0.17f * p + 0.3f * j));
+          freqs[p * kRopeDim + 32 + j] = __float2bfloat16(std::sin(0.17f * p + 0.3f * j));
+        }
+      }
+      std::vector<void*> allocations;
+      auto upload = [&](const auto& values) {
+        void* ptr = nullptr;
+        const size_t bytes = values.size() * sizeof(values[0]);
+        CHECK_NVIDIA_CUDA_ERROR(cudaMalloc(&ptr, bytes));
+        allocations.push_back(ptr);
+        CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(ptr, values.data(), bytes, cudaMemcpyHostToDevice));
+        return ptr;
+      };
+      auto* d_input = upload(input);
+      auto* d_norm = upload(norm_weight_);
+      auto* d_freqs = upload(freqs);
+      auto* d_positions = static_cast<int32_t*>(upload(positions));
+      auto* d_slots = static_cast<int32_t*>(upload(slots));
+      std::vector<__nv_bfloat16> latent(input.size(), __ushort_as_bfloat16(0xCDCD));
+      auto* d_latent = upload(latent);
+      std::vector<uint8_t> cache(3 * page_stride, 0xA5);
+      auto* d_cache = upload(cache);
+      flash_c1_norm_rope_store(d_input, normalize ? d_latent : nullptr, normalize ? d_norm : nullptr, eps_,
+                              d_positions, d_freqs, d_cache, d_slots, page_stride, page_bits, T, stream,
+                              llm_kernels::utils::KVCacheType::kFp8DsMla);
+      CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
+      CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(cache.data(), d_cache, cache.size(), cudaMemcpyDeviceToHost));
+      CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(latent.data(), d_latent, latent.size() * sizeof(latent[0]), cudaMemcpyDeviceToHost));
+      for (void* ptr : allocations) CHECK_NVIDIA_CUDA_ERROR(cudaFree(ptr));
+
+      std::vector<bool> written(cache.size(), false);
+      for (int t = 0; t < T; ++t) {
+        float data[kHeadDim];
+        double sum = 0;
+        for (int e = 0; e < kHeadDim; ++e) {
+          data[e] = __bfloat162float(input[t * kHeadDim + e]);
+          sum += static_cast<double>(data[e]) * data[e];
+        }
+        if (normalize) {
+          const double factor = 1.0 / std::sqrt(sum / kHeadDim + eps_);
+          for (int e = 0; e < kHeadDim; ++e) {
+            data[e] = static_cast<float>(data[e] * factor * __bfloat162float(norm_weight_[e]));
+            const float expected = __bfloat162float(__float2bfloat16(data[e]));
+            EXPECT_NEAR(__bfloat162float(latent[t * kHeadDim + e]), expected, std::abs(expected) * 0.008f + 1e-6f);
+          }
+        }
+        if (slots[t] < 0) continue;
+        const int pos = positions[t] - (normalize ? 0 : 1);
+        for (int j = 0; j < 32; ++j) {
+          const float c = __bfloat162float(freqs[pos * kRopeDim + j]);
+          const float s = __bfloat162float(freqs[pos * kRopeDim + 32 + j]);
+          const float x = data[448 + 2 * j], y = data[449 + 2 * j];
+          data[448 + 2 * j] = __bfloat162float(__float2bfloat16(x * c - y * s));
+          data[449 + 2 * j] = __bfloat162float(__float2bfloat16(x * s + y * c));
+        }
+        const size_t page = (slots[t] / page_size) * page_stride;
+        const size_t row = slots[t] % page_size;
+        const size_t values = page + row * 576;
+        const size_t scales = page + page_size * 576 + row * 8;
+        for (int g = 0; g < 7; ++g) {
+          float amax = 1e-4f;
+          for (int e = 0; e < 64; ++e) amax = std::max(amax, std::abs(data[g * 64 + e]));
+          const int exponent = static_cast<int>(std::ceil(std::log2(amax / 448.0f)));
+          EXPECT_EQ(cache[scales + g], exponent + 127);
+          const float scale = std::ldexp(1.0f, exponent);
+          for (int e = 0; e < 64; ++e) {
+            const float want = data[g * 64 + e];
+            const float got = fp8_to_float(cache[values + g * 64 + e]) * scale;
+            EXPECT_NEAR(got, want, std::abs(want) * 0.063f + scale / 512.0f);
+          }
+        }
+        EXPECT_EQ(cache[scales + 7], 0);
+        for (int e = 0; e < 64; ++e) {
+          __nv_bfloat16 stored;
+          std::memcpy(&stored, cache.data() + values + 448 + 2 * e, 2);
+          EXPECT_NEAR(__bfloat162float(stored), data[448 + e], std::abs(data[448 + e]) * 0.008f + 1e-5f);
+        }
+        std::fill(written.begin() + values, written.begin() + values + 576, true);
+        std::fill(written.begin() + scales, written.begin() + scales + 8, true);
+      }
+      for (size_t i = 0; i < cache.size(); ++i) {
+        if (!written[i]) ASSERT_EQ(cache[i], 0xA5) << "unwritten byte " << i;
+      }
+    }
+  }
+}
+#endif
+
 TEST_F(C1CompressTest, NormRopeStorePage6) {
   InitWorld(21);
   RunChunk(33, /*page_bits=*/6, /*shared_loc=*/0, /*skip_one=*/false);

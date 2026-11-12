@@ -4,6 +4,8 @@
 #include <fmt/format.h>
 #include <algorithm>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -153,25 +155,35 @@ class HummingMoeSearchStatus {
     std::vector<int64_t> attempted_buckets;  // raw bucket values attempted (completeness evidence)
   };
 
-  bool IsProfiled(int64_t n, int64_t k, int64_t e, int dt, int gt) const {
-    std::string key = fmt::format("({},{},{},{},{})", n, k, e, dt, gt);
-    return humming_moe_schedule_cache_.find(key) != humming_moe_schedule_cache_.end();
-  }
+  using Schedule = std::shared_ptr<const ProfiledSchedule>;
 
-  void AddProfiledSchedule(int64_t n, int64_t k, int64_t e, int dt, int gt, const ProfiledSchedule& schedule) {
-    std::string key = fmt::format("({},{},{},{},{})", n, k, e, dt, gt);
-    humming_moe_schedule_cache_[key] = schedule;
-  }
-
-  // Right-align lookup: returns the KernelMeta* for the smallest profiled size_m >= requested.
-  // If requested > max profiled, returns the largest profiled entry (large-M trend is consistent).
-  // Returns nullptr if this (N,K,E,dt,gt) has not been profiled.
-  const llm_kernels::nvidia::humming::KernelMeta* GetProfiledMeta(int64_t n, int64_t k, int64_t e, int dt, int gt,
-                                                                   int64_t size_m) const {
-    std::string key = fmt::format("({},{},{},{},{})", n, k, e, dt, gt);
+  // The caller supplies the SAME canonical identity used by the file cache.
+  // Handles held by layers remain valid across regeneration/clear.
+  Schedule Find(const std::string& key, bool regenerate = false) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ObserveRegenerate(regenerate);
     auto it = humming_moe_schedule_cache_.find(key);
-    if (it == humming_moe_schedule_cache_.end()) return nullptr;
-    const auto& sched = it->second;
+    return it == humming_moe_schedule_cache_.end() ? nullptr : it->second;
+  }
+
+  Schedule Store(const std::string& key, ProfiledSchedule schedule, bool regenerate = false) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ObserveRegenerate(regenerate);
+    auto handle = std::make_shared<const ProfiledSchedule>(std::move(schedule));
+    humming_moe_schedule_cache_[key] = handle;
+    return handle;
+  }
+
+  uint64_t RegenerationEpoch(bool regenerate) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ObserveRegenerate(regenerate);
+    return regeneration_epoch_;
+  }
+
+  // Lookup on an immutable, layer-bound table: no hashing or global lock in Forward.
+  static const llm_kernels::nvidia::humming::KernelMeta* GetProfiledMeta(const Schedule& schedule, int64_t size_m) {
+    if (!schedule) return nullptr;
+    const auto& sched = *schedule;
     if (sched.size_ms.empty()) return nullptr;
     // Right-align: find smallest profiled size_m >= requested
     auto idx_it = std::lower_bound(sched.size_ms.begin(), sched.size_ms.end(), size_m);
@@ -202,10 +214,25 @@ class HummingMoeSearchStatus {
     return sched.metas[idx];
   }
 
-  void ClearHummingMoeSchedule() { humming_moe_schedule_cache_.clear(); }
+  void ClearHummingMoeSchedule() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    humming_moe_schedule_cache_.clear();
+  }
 
  private:
-  std::unordered_map<std::string, ProfiledSchedule> humming_moe_schedule_cache_;
+  void ObserveRegenerate(bool regenerate) {
+    // Regenerate once per problem in each enabled epoch, then reuse the new
+    // result across layers. A later off->on transition starts another epoch.
+    if (regenerate && !regenerate_) {
+      ++regeneration_epoch_;
+      humming_moe_schedule_cache_.clear();
+    }
+    regenerate_ = regenerate;
+  }
+  std::mutex mutex_;
+  bool regenerate_ = false;
+  uint64_t regeneration_epoch_ = 0;
+  std::unordered_map<std::string, Schedule> humming_moe_schedule_cache_;
 };
 
 }  // namespace ksana_llm

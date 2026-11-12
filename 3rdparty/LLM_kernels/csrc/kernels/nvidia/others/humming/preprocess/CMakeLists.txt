@@ -24,8 +24,8 @@ if(HUMMING_PREPROCESS_SRCS)
     message(FATAL_ERROR "python3 interpreter not found, required for humming-kernels installation")
   endif()
 
-  if(DEFINED ENV{DISABLE_FORCE_INSTALL_HUMMING})
-    message(STATUS "DISABLE_FORCE_INSTALL_HUMMING is set, skipping auto-install of humming-kernels")
+  if(DEFINED ENV{DISABLE_FORCE_INSTALL_HUMMING} OR HAS_SM120 OR HAS_SM120A)
+    message(STATUS "Skipping Humming auto-install for SM120 or DISABLE_FORCE_INSTALL_HUMMING")
   else()
     # Install: the JIT compiler (humming_tool.py) drives humming at service
     # startup, and the local include/ copy must match its version.

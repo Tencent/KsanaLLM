@@ -6,6 +6,7 @@
 
 #include "configure/environment.h"
 #include "configure/json_config_utils.h"
+#include "configure/moe_parallel_utils.h"
 #include "configure/quant_config_parser.h"
 #include "utils/singleton.h"
 #include "utils/utils.h"
@@ -34,8 +35,16 @@ Status DeepSeekV4ConfigParser::ParseV4Config(const nlohmann::json &config_json,
   env->GetExpertParallelConfig(deepseek_v4_config->expert_parallel_config);
   deepseek_v4_config->tensor_para_size = parallel_basic_config.tensor_parallel_size;
   deepseek_v4_config->attn_data_para_size = parallel_basic_config.attn_data_parallel_size;
-  size_t ep = parallel_basic_config.expert_parallel_size;
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  deepseek_v4_config->expert_para_size = parallel_basic_config.expert_parallel_size;
+  // Keep exact node-wide TP/EP validation limited to SM120 builds. PCP add-card
+  // keeps routed experts node-wide and applies its group width only afterward.
+  ResolveMoeTensorParallelSize(deepseek_v4_config->tensor_para_size, deepseek_v4_config->expert_para_size);
+#else
+  // Preserve the master configuration contract outside SM120 builds.
+  const size_t ep = parallel_basic_config.expert_parallel_size;
   deepseek_v4_config->expert_para_size = ep == 0 ? 1 : ep;
+#endif
   // deployment_mode == 1 ("add-card"): see schedule_config_parser's moe_tensor_para_size note --
   // group-width shard.
   size_t moe_tp_base = deepseek_v4_config->tensor_para_size;

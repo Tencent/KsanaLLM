@@ -35,7 +35,7 @@ SharedExpertLayer::SharedExpertLayer(int layer_idx, LayerCreationContext& creati
   // Determine configuration (same logic as TwoLayeredFFN::InitConfig)
   const std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
   const std::string up_gate_proj_weights_name =
-      fmt::format("model.layers.{}" + weight_name_format, layer_idx, "gate_up_proj");
+      fmt::format(fmt::runtime("model.layers.{}" + weight_name_format), layer_idx, "gate_up_proj");
 
   enable_full_shared_expert_ = creation_context.runtime_config.enable_full_shared_expert;
 
@@ -43,7 +43,7 @@ SharedExpertLayer::SharedExpertLayer(int layer_idx, LayerCreationContext& creati
     fuse_gate_up_proj_ = true;
     // Check if silu_mul can be fused into fp8 group quant before down projection
     const std::string down_proj_weights_name =
-        fmt::format("model.layers.{}" + weight_name_format, layer_idx, "down_proj");
+        fmt::format(fmt::runtime("model.layers.{}" + weight_name_format), layer_idx, "down_proj");
 #ifdef ENABLE_CUDA
     fuse_silu_mul_ = creation_context.base_weight->GetModelWeights(down_proj_weights_name).dtype == TYPE_FP8_E4M3 &&
                      creation_context.base_cfg->quant->method == QUANT_BLOCK_FP8_E4M3;
@@ -68,16 +68,16 @@ SharedExpertLayer::SharedExpertLayer(int layer_idx, LayerCreationContext& creati
   LinearComputeBackend linear_compute_backend = model_creation_config.attn_config.layer_info.quant_backend;
 
   if (fuse_gate_up_proj_) {
-    gate_up_proj_ = std::make_shared<Linear>(fmt::format(layer_prefix + weight_name_format, "gate_up_proj"), ctx,
-                                             linear_compute_backend);
+    gate_up_proj_ = std::make_shared<Linear>(
+        fmt::format(fmt::runtime(layer_prefix + weight_name_format), "gate_up_proj"), ctx, linear_compute_backend);
   } else {
-    gate_proj_ = std::make_shared<Linear>(fmt::format(layer_prefix + weight_name_format, "gate_proj"), ctx,
-                                          linear_compute_backend);
-    up_proj_ = std::make_shared<Linear>(fmt::format(layer_prefix + weight_name_format, "up_proj"), ctx,
+    gate_proj_ = std::make_shared<Linear>(
+        fmt::format(fmt::runtime(layer_prefix + weight_name_format), "gate_proj"), ctx, linear_compute_backend);
+    up_proj_ = std::make_shared<Linear>(fmt::format(fmt::runtime(layer_prefix + weight_name_format), "up_proj"), ctx,
                                         linear_compute_backend);
   }
 
-  down_proj_ = std::make_shared<Linear>(fmt::format(layer_prefix + weight_name_format, "down_proj"), ctx,
+  down_proj_ = std::make_shared<Linear>(fmt::format(fmt::runtime(layer_prefix + weight_name_format), "down_proj"), ctx,
                                         linear_compute_backend);
 
   if (!fuse_silu_mul_) {

@@ -53,6 +53,19 @@ endforeach()
 message(STATUS "SM_LIST: ${SM_LIST}")
 message(STATUS "HAS_SM80=${HAS_SM80} HAS_SM86=${HAS_SM86} HAS_SM89=${HAS_SM89} HAS_SM90=${HAS_SM90} HAS_SM90A=${HAS_SM90A} HAS_SM120=${HAS_SM120} HAS_SM120A=${HAS_SM120A}")
 
+# Copyright 2026 Tencent Inc. All rights reserved.
+# Separate builds are required: the two DeepGEMM APIs and Humming ABIs differ.
+if((HAS_SM120 OR HAS_SM120A) AND (HAS_SM90 OR HAS_SM90A))
+  message(FATAL_ERROR "Build Hopper and SM120 in separate build directories and Python environments")
+endif()
+# Export the existing target-architecture information to host C++ as well as
+# CUDA. __CUDA_ARCH__ is unavailable to host code. Only selected SMs are defined.
+foreach(_ksana_sm_flag HAS_SM80 HAS_SM86 HAS_SM89 HAS_SM90 HAS_SM90A HAS_SM120 HAS_SM120A)
+  if(${_ksana_sm_flag})
+    add_compile_definitions(${_ksana_sm_flag}=1)
+  endif()
+endforeach()
+
 if(TRITON_KERNEL_PATH)
   file(MAKE_DIRECTORY "${TRITON_KERNEL_PATH}")
 else()
@@ -105,6 +118,9 @@ else()
     set(_KSANA_TRITON_OLD_VER "${_KSANA_TRITON_VER_OUT}")
   endif()
 
+  if(_KSANA_TRITON_NEED_INSTALL AND (HAS_SM120 OR HAS_SM120A))
+    message(FATAL_ERROR "Triton ${KSANA_REQUIRED_TRITON_VERSION} required; install in a dedicated environment, or set DISABLE_GENERATE_TRITON_KERNEL=1 for compile-only validation")
+  endif()
   if(_KSANA_TRITON_NEED_INSTALL)
     message(STATUS "Running: ${_KSANA_TRITON_PY} -m pip install --force-reinstall --no-deps triton==${KSANA_REQUIRED_TRITON_VERSION}")
     execute_process(
@@ -274,12 +290,18 @@ target_include_directories(cutlass_c3x INTERFACE
     ${CUTLASS_C3X_TOOLS_HEADER_DIR}
 )
 subproject_version(${CUTLASS_C3X_SOURCE_DIR} CUTLASS_C3X_VERSION)
-set(CUTLASS_C3X_VERSION_SUB_LIST ${CUTLASS_C3X_VERSION})
-string(REPLACE "." ";" CUTLASS_C3X_VERSION_SUB_LIST "${CUTLASS_C3X_VERSION}")
+# cutlass' project() uses variables in its VERSION clause, so the regex in
+# subproject_version can capture the literal "${_CUTLASS_VERSION_*}" tokens.
+# Parse include/cutlass/version.h instead — it is the authoritative source.
+file(READ ${CUTLASS_C3X_SOURCE_DIR}/include/cutlass/version.h _CUTLASS_C3X_VERSION_H)
+string(REGEX MATCH "#define CUTLASS_MAJOR ([0-9]+)" _m "${_CUTLASS_C3X_VERSION_H}")
+set(CUTLASS_C3X_MAJOR_VERSION ${CMAKE_MATCH_1})
+string(REGEX MATCH "#define CUTLASS_MINOR ([0-9]+)" _m "${_CUTLASS_C3X_VERSION_H}")
+set(CUTLASS_C3X_MINOR_VERSION ${CMAKE_MATCH_1})
+string(REGEX MATCH "#define CUTLASS_PATCH ([0-9]+)" _m "${_CUTLASS_C3X_VERSION_H}")
+set(CUTLASS_C3X_PATCH_VERSION ${CMAKE_MATCH_1})
+set(CUTLASS_C3X_VERSION "${CUTLASS_C3X_MAJOR_VERSION}.${CUTLASS_C3X_MINOR_VERSION}.${CUTLASS_C3X_PATCH_VERSION}")
 message(STATUS "cutlass c3x version is: ${CUTLASS_C3X_VERSION}")
-list(GET CUTLASS_C3X_VERSION_SUB_LIST 0 CUTLASS_C3X_MAJOR_VERSION)
-list(GET CUTLASS_C3X_VERSION_SUB_LIST 1 CUTLASS_C3X_MINOR_VERSION)
-list(GET CUTLASS_C3X_VERSION_SUB_LIST 2 CUTLASS_C3X_PATCH_VERSION)
 target_compile_definitions(cutlass_c3x INTERFACE
     CUTLASS_MAJOR_VERSION=${CUTLASS_C3X_MAJOR_VERSION}
     CUTLASS_MINOR_VERSION=${CUTLASS_C3X_MINOR_VERSION}
@@ -295,13 +317,16 @@ target_include_directories(cutlass_c4x INTERFACE
     ${CUTLASS_C4X_HEADER_DIR}
     ${CUTLASS_C4X_TOOLS_HEADER_DIR}
 )
-subproject_version(${CUTLASS_C4X_SOURCE_DIR} CUTLASS_C4X_VERSION)
-set(CUTLASS_C4X_VERSION_SUB_LIST ${CUTLASS_C4X_VERSION})
-string(REPLACE "." ";" CUTLASS_C4X_VERSION_SUB_LIST "${CUTLASS_C4X_VERSION}")
+# Same version.h parse as c3x above (project() VERSION uses variables).
+file(READ ${CUTLASS_C4X_SOURCE_DIR}/include/cutlass/version.h _CUTLASS_C4X_VERSION_H)
+string(REGEX MATCH "#define CUTLASS_MAJOR ([0-9]+)" _m "${_CUTLASS_C4X_VERSION_H}")
+set(CUTLASS_C4X_MAJOR_VERSION ${CMAKE_MATCH_1})
+string(REGEX MATCH "#define CUTLASS_MINOR ([0-9]+)" _m "${_CUTLASS_C4X_VERSION_H}")
+set(CUTLASS_C4X_MINOR_VERSION ${CMAKE_MATCH_1})
+string(REGEX MATCH "#define CUTLASS_PATCH ([0-9]+)" _m "${_CUTLASS_C4X_VERSION_H}")
+set(CUTLASS_C4X_PATCH_VERSION ${CMAKE_MATCH_1})
+set(CUTLASS_C4X_VERSION "${CUTLASS_C4X_MAJOR_VERSION}.${CUTLASS_C4X_MINOR_VERSION}.${CUTLASS_C4X_PATCH_VERSION}")
 message(STATUS "cutlass c4x version is: ${CUTLASS_C4X_VERSION}")
-list(GET CUTLASS_C4X_VERSION_SUB_LIST 0 CUTLASS_C4X_MAJOR_VERSION)
-list(GET CUTLASS_C4X_VERSION_SUB_LIST 1 CUTLASS_C4X_MINOR_VERSION)
-list(GET CUTLASS_C4X_VERSION_SUB_LIST 2 CUTLASS_C4X_PATCH_VERSION)
 target_compile_definitions(cutlass_c4x INTERFACE
     CUTLASS_MAJOR_VERSION=${CUTLASS_C4X_MAJOR_VERSION}
     CUTLASS_MINOR_VERSION=${CUTLASS_C4X_MINOR_VERSION}

@@ -2,6 +2,7 @@
 
 ==============================================================================*/
 #include <gtest/gtest.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "nlohmann/json.hpp"
@@ -72,6 +74,7 @@ class HummingSearchCacheTest : public ::testing::Test {
     p.gpu_name = "TEST-GPU";
     p.sm_count = 78;
     p.cc = "9.0";
+    p.parallel_group_key = std::string("test-group\0", 11) + std::to_string(::getpid());
     return p;
   }
 
@@ -204,16 +207,28 @@ TEST_F(HummingSearchCacheTest, KeyDeterministicAndSensitive) {
     EXPECT_NE(key, cache_->ComputeCacheKey(mut(), cands));
   }
 
-  // Diagnostics fields must NOT change the key.
+  for (auto mutate : std::vector<std::function<void(HummingSearchIdentity&)>>{
+           [](auto& p) { ++p.profile_iters; }, [](auto& p) { ++p.warmup_iters; }, [](auto& p) { ++p.m_thresh1; }}) {
+    auto params = MakeParams();
+    mutate(params);
+    EXPECT_NE(key, cache_->ComputeCacheKey(params, cands));
+  }
+
+  // Diagnostics and communication group must NOT change the persistent key.
   {
     auto p = MakeParams();
     p.rank = 3;
-    p.profile_iters = 30;
+    p.parallel_group_key = "another-group";
     p.cc = "10.0";
     EXPECT_EQ(key, cache_->ComputeCacheKey(p, cands));
   }
 
   // Candidate-set changes must change the key (FP4_COMPILE_EXTEND scenario).
+  {
+    auto p = MakeParams();
+    p.measurement_policy = "sm120-w4a8-median-v1";
+    EXPECT_NE(key, cache_->ComputeCacheKey(p, cands));
+  }
   {
     auto extended = MakeTable();
     extended.push_back(MakeMeta("_ZN7humming32x128x64_ext", 3072, 7168, 1, 1, 32));
@@ -662,7 +677,7 @@ TEST_F(HummingSearchCacheTest, MultirankBarrierCompletesWhenAllStatusesPublished
       cache_->WaitForMultirankCacheStatuses(rank1_session, rank1_params, cands, std::chrono::seconds(1)));
 }
 
-TEST_F(HummingSearchCacheTest, MultirankSessionRejectsInvalidRanksAndMissingManifest) {
+TEST_F(HummingSearchCacheTest, MultirankSessionRejectsInvalidRanksAndMissingCommunicationGroup) {
   const auto table = MakeTable();
   const auto cands = MakeCandidates(table);
   auto params = MakeParams();
@@ -676,7 +691,9 @@ TEST_F(HummingSearchCacheTest, MultirankSessionRejectsInvalidRanksAndMissingMani
   params.rank = 0;
   EXPECT_FALSE(cache_->StartOrJoinMultirankSession(params, cands, 1, no_wait, session));
   params.rank = 1;
+  params.parallel_group_key.clear();
   EXPECT_FALSE(cache_->StartOrJoinMultirankSession(params, cands, 2, no_wait, session));
+  params.parallel_group_key = MakeParams().parallel_group_key;
 
   std::filesystem::create_directories(dir_);
   { std::ofstream(dir_ + "/notadir") << "file, not directory"; }
@@ -685,54 +702,118 @@ TEST_F(HummingSearchCacheTest, MultirankSessionRejectsInvalidRanksAndMissingMani
   EXPECT_FALSE(unwritable_cache.StartOrJoinMultirankSession(params, cands, 2, no_wait, session));
 }
 
-TEST_F(HummingSearchCacheTest, MultirankSessionRejectsStaleAndMalformedManifest) {
+TEST_F(HummingSearchCacheTest, MultirankCommunicationGroupsAreIsolatedAndStable) {
   const auto table = MakeTable();
   const auto cands = MakeCandidates(table);
-  const auto rank0_params = MakeParams();
-  auto rank1_params = MakeParams();
-  rank1_params.rank = 1;
-  const auto no_wait = std::chrono::milliseconds(0);
-  HummingMultirankSearchSession session;
-  ASSERT_TRUE(cache_->StartOrJoinMultirankSession(rank0_params, cands, 2, no_wait, session));
-  const auto manifest_path = std::filesystem::path(session.directory).parent_path() / "active.json";
-  nlohmann::json valid_manifest;
-  std::ifstream(manifest_path) >> valid_manifest;
+  auto params = MakeParams();
+  HummingMultirankSearchSession first, peer, other, different_world;
+  ASSERT_TRUE(cache_->StartOrJoinMultirankSession(params, cands, 2, std::chrono::milliseconds(0), first));
+  params.rank = 1;
+  ASSERT_TRUE(cache_->StartOrJoinMultirankSession(params, cands, 2, std::chrono::milliseconds(0), peer));
+  EXPECT_EQ(first.directory, peer.directory);
+  ASSERT_TRUE(cache_->PublishMultirankCacheStatus(first, MakeParams(), cands));
+  // Keys differ only after an embedded NUL: hashing must use all ID bytes.
+  params.parallel_group_key.back() ^= 1;
+  ASSERT_TRUE(cache_->StartOrJoinMultirankSession(params, cands, 2, std::chrono::milliseconds(0), other));
+  EXPECT_NE(first.directory, other.directory);
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(first.directory) / "status_rank0.json"));
+  params = MakeParams();
+  ASSERT_TRUE(cache_->StartOrJoinMultirankSession(params, cands, 3, std::chrono::milliseconds(0), different_world));
+  EXPECT_NE(first.directory, different_world.directory);
+  // Opaque communication bytes can never escape the cache root.
+  params.parallel_group_key = "../../outside";
+  ASSERT_TRUE(cache_->StartOrJoinMultirankSession(params, cands, 2, std::chrono::milliseconds(0), other));
+  EXPECT_EQ(other.directory.find(".."), std::string::npos);
+}
 
-  auto rejects = [&](const nlohmann::json& manifest) {
-    std::ofstream(manifest_path) << manifest.dump();
-    HummingMultirankSearchSession peer_session;
-    EXPECT_FALSE(cache_->StartOrJoinMultirankSession(rank1_params, cands, 2, no_wait, peer_session));
+TEST_F(HummingSearchCacheTest, MultirankCleanupWaitsForEveryConsumerAndKeepsPersistentCache) {
+  const auto table = MakeTable();
+  const auto candidates = MakeCandidates(table);
+  auto params = MakeParams();
+  HummingMultirankSearchSession rank0, rank1;
+  ASSERT_TRUE(cache_->StartOrJoinMultirankSession(params, candidates, 2, {}, rank0));
+  auto retained = rank0;  // an alias must keep this rank active
+  const auto directory = rank0.directory;
+  ASSERT_TRUE(cache_->Save(params, candidates, MakeSchedule(table)));
+  params.rank = 1;
+  ASSERT_TRUE(cache_->StartOrJoinMultirankSession(params, candidates, 2, {}, rank1));
+  rank0 = {};
+  rank1 = {};
+  EXPECT_TRUE(std::filesystem::exists(directory));
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(directory) / "done_rank1"));
+  retained = {};
+  EXPECT_FALSE(std::filesystem::exists(directory));
+  EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(directory).parent_path()));
+  HummingMoeSearchStatus::ProfiledSchedule loaded;
+  params.rank = 0;
+  EXPECT_TRUE(cache_->TryLoad(params, candidates, loaded));
+}
+
+TEST_F(HummingSearchCacheTest, ExpiryPreservesLiveSessionsAndReclaimsCrashedParticipants) {
+  const auto table = MakeTable();
+  const auto candidates = MakeCandidates(table);
+  auto params = MakeParams();
+  const auto old_time = std::filesystem::file_time_type::clock::now() - std::chrono::hours(25);
+  // A child exits without destructing its lease, like an aborted service.
+  const auto child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    HummingMultirankSearchSession abandoned;
+    if (!cache_->StartOrJoinMultirankSession(params, candidates, 2, {}, abandoned)) _exit(1);
+    std::filesystem::last_write_time(abandoned.directory, old_time);
+    _exit(0);
+  }
+  int status = 0;
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(WEXITSTATUS(status), 0);
+  const auto root = std::filesystem::path(dir_) / ".multirank";
+  const auto abandoned_generation = root / HummingMoeSearchCache::Sha256Hex(params.parallel_group_key + "|world=2");
+  ASSERT_TRUE(std::filesystem::exists(abandoned_generation));
+  params.parallel_group_key += "live";
+  HummingMultirankSearchSession live, other;
+  ASSERT_TRUE(cache_->StartOrJoinMultirankSession(params, candidates, 2, {}, live));
+  EXPECT_FALSE(std::filesystem::exists(abandoned_generation));
+  std::filesystem::last_write_time(live.directory, old_time);
+  params.parallel_group_key += "other";
+  ASSERT_TRUE(cache_->StartOrJoinMultirankSession(params, candidates, 2, {}, other));
+  EXPECT_TRUE(std::filesystem::exists(live.directory));
+  const auto incomplete = live.directory;
+  live = {};  // only rank 0 has finished; retain it for a late rank
+  EXPECT_TRUE(std::filesystem::exists(incomplete));
+  std::filesystem::last_write_time(incomplete, old_time);
+  params.parallel_group_key += "restart";
+  HummingMultirankSearchSession restart;
+  ASSERT_TRUE(cache_->StartOrJoinMultirankSession(params, candidates, 2, {}, restart));
+  EXPECT_FALSE(std::filesystem::exists(incomplete));
+  EXPECT_TRUE(std::filesystem::exists(other.directory));
+}
+
+TEST_F(HummingSearchCacheTest, MissingCommunicationGroupUsesLocalSearchWithoutWaiting) {
+  EnvGuard regen_guard("HUMMING_SEARCH_REGENERATE");
+  unsetenv("HUMMING_SEARCH_REGENERATE");
+  const auto table = MakeTable();
+  const auto cands = MakeCandidates(table);
+  auto params = MakeParams();
+  params.parallel_group_key.clear();
+  int calls = 0;
+  auto load = [&] {
+    return humming_search_internal::SearchOrLoadSchedule(
+        *cache_, params, cands, 2, std::chrono::milliseconds(0),
+        [&](int owner, int world_size) {
+          ++calls;
+          EXPECT_EQ(owner, -1);
+          EXPECT_EQ(world_size, 1);
+          return MakeSchedule(table);
+        },
+        "TEST");
   };
-  auto manifest = valid_manifest;
-  manifest["format_version"] = 2;
-  rejects(manifest);
-  manifest = valid_manifest;
-  manifest["cache_key"] = "wrong key";
-  rejects(manifest);
-  manifest = valid_manifest;
-  manifest["world_size"] = 3;
-  rejects(manifest);
-  manifest = valid_manifest;
-  manifest["leader_pid"] = 99999999;  // Linux pid_max is below this value.
-  rejects(manifest);
-  manifest = valid_manifest;
-  manifest["generation"] = "";
-  rejects(manifest);
-  { std::ofstream(manifest_path) << "not json"; }
-  HummingMultirankSearchSession peer_session;
-  EXPECT_FALSE(cache_->StartOrJoinMultirankSession(rank1_params, cands, 2, no_wait, peer_session));
-
-  std::ofstream(manifest_path) << valid_manifest.dump();
-  ASSERT_TRUE(cache_->StartOrJoinMultirankSession(rank1_params, cands, 2, no_wait, peer_session));
-  ASSERT_EQ(session.generation, peer_session.generation);
-  ASSERT_TRUE(cache_->PublishMultirankCacheStatus(peer_session, rank1_params, cands));
-  EXPECT_FALSE(cache_->StartOrJoinMultirankSession(rank1_params, cands, 2, no_wait, peer_session));
-
-  HummingMultirankSearchSession fresh_session;
-  ASSERT_TRUE(cache_->StartOrJoinMultirankSession(rank0_params, cands, 2, no_wait, fresh_session));
-  EXPECT_NE(session.generation, fresh_session.generation);
-  ASSERT_TRUE(cache_->StartOrJoinMultirankSession(rank1_params, cands, 2, no_wait, peer_session));
-  EXPECT_EQ(fresh_session.generation, peer_session.generation);
+  EXPECT_EQ(load().metas, MakeSchedule(table).metas);
+  EXPECT_EQ(calls, 1);
+  EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(dir_) / ".multirank"));
+  // A launcher-independent local search still creates a reusable persistent table.
+  EXPECT_EQ(load().metas, MakeSchedule(table).metas);
+  EXPECT_EQ(calls, 1);
 }
 
 TEST_F(HummingSearchCacheTest, MultirankStatusWriteFailureAndInvalidRank) {
@@ -749,15 +830,11 @@ TEST_F(HummingSearchCacheTest, MultirankStatusWriteFailureAndInvalidRank) {
   params.rank = 0;
 
   const auto status_path = std::filesystem::path(session.directory) / "status_rank0.json";
-  const auto tmp_path = status_path.string() + ".tmp." + std::to_string(::getpid());
-  std::filesystem::create_directory(tmp_path);  // ofstream cannot open its temporary path.
-  EXPECT_FALSE(cache_->PublishMultirankCacheStatus(session, params, cands));
-  std::filesystem::remove(tmp_path);
-
   std::filesystem::create_directory(status_path);  // rename cannot replace a nonempty directory.
   { std::ofstream(status_path / "keep") << "keep"; }
   EXPECT_FALSE(cache_->PublishMultirankCacheStatus(session, params, cands));
-  EXPECT_FALSE(std::filesystem::exists(tmp_path));
+  for (const auto& entry : std::filesystem::directory_iterator(session.directory))
+    EXPECT_EQ(entry.path().filename().string().find(".tmp."), std::string::npos);
   std::filesystem::remove_all(status_path);
   EXPECT_TRUE(cache_->PublishMultirankCacheStatus(session, params, cands));
 }
@@ -1154,10 +1231,150 @@ TEST_F(HummingSearchCacheTest, SearchOrLoadFallsBackWhenShardsConflict) {
   auto rank1 = std::async(std::launch::async, run_rank, 1);
   const auto [schedule0, full0] = rank0.get();
   const auto [schedule1, full1] = rank1.get();
-  EXPECT_EQ(full0, 1);
-  EXPECT_EQ(full1, 1);
+  EXPECT_GE(full0 + full1, 1);
+  EXPECT_LE(full0, 1);
+  EXPECT_LE(full1, 1);  // A peer can consume the complete fallback result.
   EXPECT_EQ(schedule0.size_ms, std::vector<int64_t>({1, 2}));
   EXPECT_EQ(schedule1.size_ms, schedule0.size_ms);
+}
+
+TEST_F(HummingSearchCacheTest, MemoryAndFileShareIdentityAndRegenerateOncePerEpoch) {
+  EnvGuard cache_guard("HUMMING_SEARCH_CACHE");
+  EnvGuard regen_guard("HUMMING_SEARCH_REGENERATE");
+  setenv("HUMMING_SEARCH_CACHE", "0", 1);
+  unsetenv("HUMMING_SEARCH_REGENERATE");
+  const auto table = MakeTable();
+  const auto cands = MakeCandidates(table);
+  HummingMoeSearchStatus memory;
+  auto params = MakeParams();
+  int calls = 0;
+  auto load = [&] {
+    return humming_search_internal::LoadHummingSearchSchedule(
+        memory, *cache_, params, cands, 1, std::chrono::milliseconds(0),
+        [&](int, int) {
+          ++calls;
+          return MakeSchedule(table);
+        },
+        "TEST");
+  };
+  auto original = load();
+  ASSERT_NE(original, nullptr);
+  EXPECT_EQ(load(), original);
+  EXPECT_EQ(calls, 1);
+  for (auto mutate : std::vector<std::function<void(HummingSearchIdentity&)>>{
+           [](auto& p) { ++p.top_k; }, [](auto& p) { ++p.ep_size; }, [](auto& p) { ++p.profile_iters; },
+           [](auto& p) { ++p.warmup_iters; }, [](auto& p) { ++p.m_thresh1; },
+           [](auto& p) { p.measurement_policy += "-v2"; }}) {
+    params = MakeParams();
+    mutate(params);
+    EXPECT_NE(load(), original);
+  }
+  EXPECT_EQ(calls, 7);
+  params = MakeParams();
+  setenv("HUMMING_SEARCH_REGENERATE", "1", 1);
+  auto regenerated = load();
+  EXPECT_NE(regenerated, original);
+  EXPECT_EQ(load(), regenerated);  // Later layers reuse THIS run's fresh result.
+  EXPECT_EQ(calls, 8);
+  EXPECT_EQ(HummingMoeSearchStatus::GetProfiledMeta(original, 1), &table[0]);
+  unsetenv("HUMMING_SEARCH_REGENERATE");
+  EXPECT_EQ(load(), regenerated);
+  setenv("HUMMING_SEARCH_REGENERATE", "1", 1);
+  EXPECT_NE(load(), regenerated);
+  EXPECT_EQ(calls, 9);
+}
+
+TEST_F(HummingSearchCacheTest, SourceRevisionInvalidatesSameSymbolSearchTable) {
+  auto table = MakeTable();
+  table[0].source_cache_key = "sm120_hv0.1.13_src3_n3072";
+  const auto candidates = MakeCandidates(table);
+  const auto params = MakeParams();
+  const auto old_key = cache_->ComputeCacheKey(params, candidates);
+  ASSERT_TRUE(cache_->Save(params, candidates, MakeSchedule(table)));
+  table[0].source_cache_key = "sm120_hv0.1.13_src4_n3072";
+  EXPECT_NE(old_key, cache_->ComputeCacheKey(params, candidates));
+  HummingMoeSearchStatus::ProfiledSchedule loaded;
+  EXPECT_FALSE(cache_->TryLoad(params, candidates, loaded));
+}
+
+TEST_F(HummingSearchCacheTest, V3FormatRejected) {
+  const auto table = MakeTable();
+  const auto cands = MakeCandidates(table);
+  const auto params = MakeParams();
+  ASSERT_TRUE(cache_->Save(params, cands, MakeSchedule(table)));
+  const auto path = cache_->CacheFilePath(params, cands);
+  nlohmann::json doc;
+  std::ifstream(path) >> doc;
+  doc["format_version"] = 3;
+  std::ofstream(path) << doc.dump();
+  HummingMoeSearchStatus::ProfiledSchedule loaded;
+  EXPECT_FALSE(cache_->TryLoad(params, cands, loaded));
+}
+
+TEST_F(HummingSearchCacheTest, ColdRankConsumesWarmPeerWithoutWaitingForItsArrival) {
+  // Cover both ordinary hits and regenerate: a current-run memory hit must
+  // help cold peers even when persistent-file reads are explicitly disabled.
+  EnvGuard regen_guard("HUMMING_SEARCH_REGENERATE");
+  setenv("HUMMING_SEARCH_REGENERATE", "1", 1);
+  const auto table = MakeTable();
+  const auto cands = MakeCandidates(table);
+  auto params = MakeParams();
+  HummingMultirankSearchSession session;
+  ASSERT_TRUE(cache_->StartOrJoinMultirankSession(params, cands, 2, std::chrono::milliseconds(0), session));
+  auto cold = std::async(std::launch::async, [&] {
+    return humming_search_internal::SearchOrLoadSchedule(
+        *cache_, params, cands, 2, std::chrono::seconds(3),
+        [&](int, int) {
+          ADD_FAILURE() << "cold rank should consume peer result";
+          return MakeSchedule(table);
+        },
+        "TEST");
+  });
+  const auto status = std::filesystem::path(session.directory) / "status_rank0.json";
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!std::filesystem::exists(status) && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(std::filesystem::exists(status));
+  params.rank = 1;
+  auto warm = std::make_shared<const HummingMoeSearchStatus::ProfiledSchedule>(MakeSchedule(table));
+  auto result = humming_search_internal::SearchOrLoadSchedule(
+      *cache_, params, cands, 2, std::chrono::seconds(3),
+      [&](int, int) {
+        ADD_FAILURE() << "warm rank must not profile";
+        return MakeSchedule(table);
+      },
+      "TEST", warm);
+  EXPECT_EQ(cold.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+  EXPECT_EQ(cold.get().metas, result.metas);
+  EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(session.directory) / "status_rank1.json"));
+}
+
+TEST_F(HummingSearchCacheTest, ConcurrentServiceGroupsShareTablesButNotRendezvous) {
+  EnvGuard regen_guard("HUMMING_SEARCH_REGENERATE");
+  setenv("HUMMING_SEARCH_REGENERATE", "1", 1);
+  const auto table = MakeTable();
+  const auto cands = MakeCandidates(table);
+  auto run = [&](int group, int rank) {
+    auto params = MakeParams();
+    params.rank = rank;
+    params.parallel_group_key += "-group-" + std::to_string(group);
+    auto result = humming_search_internal::SearchOrLoadSchedule(
+        *cache_, params, cands, 2, std::chrono::seconds(3),
+        [&](int owner, int) {
+          EXPECT_EQ(owner, rank);
+          auto shard = MakeSchedule(table);
+          shard.metas = {&table[group], &table[group]};
+          shard.block_ms = {table[group].block_m, table[group].block_m};
+          return shard;
+        },
+        "TEST");
+    for (auto* meta : result.metas) EXPECT_EQ(meta, &table[group]);
+    return result;
+  };
+  std::vector<std::future<HummingMoeSearchStatus::ProfiledSchedule>> tasks;
+  for (int group = 0; group < 2; ++group)
+    for (int rank = 0; rank < 2; ++rank) tasks.push_back(std::async(std::launch::async, run, group, rank));
+  for (auto& task : tasks) EXPECT_FALSE(task.get().size_ms.empty());
 }
 
 }  // namespace ksana_llm

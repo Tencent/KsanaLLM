@@ -27,7 +27,7 @@ inline std::mutex& GetHummingFp4JitMutex() {
 }
 
 // Filtered candidate set for one humming MoE GEMM problem: kernels matching
-// (size_n, size_k, gemm_type, compute_dtype). Single source of truth for the
+// (size_n, size_k, num_experts, gemm_type, compute_dtype). Single source of truth for the
 // candidate filtering that profiling and the search-cache key both depend on —
 // consumers must not re-implement the match inline. Returns an empty vector
 // when the JIT compiler is not initialized.
@@ -37,7 +37,7 @@ inline std::mutex& GetHummingFp4JitMutex() {
 // num_ctas_per_sm), not just one problem's candidates.
 std::vector<const llm_kernels::nvidia::humming::KernelMeta*> GetHummingKernelCandidates(
     int64_t size_n, int64_t size_k, llm_kernels::nvidia::humming::ComputeDtype compute_dtype,
-    llm_kernels::nvidia::humming::GemmType gemm_type);
+    llm_kernels::nvidia::humming::GemmType gemm_type, int64_t num_experts);
 
 // Safe access to the FULL JIT kernel table (nullptr when the compiler is not
 // initialized). Used for cross-shape aggregation such as workspace sizing —

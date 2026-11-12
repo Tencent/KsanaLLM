@@ -19,6 +19,16 @@ using llm_kernels::nvidia::PrefillPlan;
 using Fp32Wrapper = CompressorWrapper<float, __nv_bfloat16>;
 using Bf16Wrapper = CompressorWrapper<__nv_bfloat16, __nv_bfloat16>;
 
+namespace {
+llm_kernels::utils::KVCacheType Dsv41CompressorCacheType(DataType dtype) {
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  if (dtype == TYPE_NVFP4_DS_MLA) return llm_kernels::utils::KVCacheType::kNvfp4DsMla;
+  if (dtype == TYPE_FP8_DS_MLA) return llm_kernels::utils::KVCacheType::kFp8DsMla;
+#endif
+  return llm_kernels::utils::KVCacheType::kFp8E4M3;
+}
+}  // namespace
+
 // Dispatch flash C4/C128 operations by compressor_dtype
 #define DISPATCH_FLASH_BY_COMPRESSOR_DTYPE(compressor_dtype, ...)                                                   \
   switch (compressor_dtype) {                                                                                       \
@@ -31,9 +41,20 @@ using Bf16Wrapper = CompressorWrapper<__nv_bfloat16, __nv_bfloat16>;
     default:                                                                                                        \
       KLLM_THROW(fmt::format("CompressorLayer: unsupported compressor_dtype {}", GetTypeString(compressor_dtype))); \
   }
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+#  define DISPATCH_NVFP4_COMPRESS_STORE(head_dim, ...)                                                          \
+    case TYPE_NVFP4_DS_MLA:                                                                                     \
+      Bf16Wrapper::template CompressFusedNormRopeStore<head_dim, llm_kernels::utils::KVCacheType::kNvfp4DsMla>( \
+          __VA_ARGS__);                                                                                         \
+      break;
+#else
+#  define DISPATCH_NVFP4_COMPRESS_STORE(head_dim, ...)
+#endif
+
 // Dispatch CompressFusedNormRopeStore by kv_cache_dtype
 #define DISPATCH_COMPRESS_STORE_BY_KVTYPE(kv_cache_dtype, head_dim, ...)                                        \
   switch (kv_cache_dtype) {                                                                                     \
+    DISPATCH_NVFP4_COMPRESS_STORE(head_dim, __VA_ARGS__)                                                        \
     case TYPE_FP8_DS_MLA:                                                                                       \
       Bf16Wrapper::template CompressFusedNormRopeStore<head_dim, llm_kernels::utils::KVCacheType::kFp8DsMla>(   \
           __VA_ARGS__);                                                                                         \
@@ -101,6 +122,11 @@ Status CompressorLayer::Init(const std::vector<std::any>& parameters, const Runt
                        "CompressorLayer: compressed_page_bits must be in {1, 6, 7, 8}");
   page_stride_ = std::any_cast<int64_t>(parameters[param_idx++]);
   kv_cache_dtype_ = std::any_cast<DataType>(parameters[param_idx++]);
+  if (compress_ratio_ == 1 || compress_ratio_ == 2) {
+    KLLM_CHECK_WITH_INFO(kv_cache_dtype_ == TYPE_FP8_DS_MLA || kv_cache_dtype_ == TYPE_FP8_E4M3 ||
+                             kv_cache_dtype_ == TYPE_NVFP4_DS_MLA,
+                         "CompressorLayer C1/C2 requires fp8_ds_mla or fp8_e4m3 KV cache");
+  }
   compressor_dtype_ = std::any_cast<DataType>(parameters[param_idx++]);
 
   DISPATCH_BY_2_DTYPE(inter_data_type_, InitYarnRotaryEmbedding, rotary_embedding_cuda_, rope_scaling_factor_config,
@@ -333,7 +359,8 @@ Status CompressorLayer::ForwardC1(const Tensor* kv_score_input, const Tensor* no
   // Fused RMSNorm + latent publish + RoPE tail + fp8 store.
   llm_kernels::nvidia::flash_c1_norm_rope_store(kv_score_input_ptr, kv_compressed_output, norm_weight_ptr,
                                                 rms_norm_eps_, positions_ptr, freqs_cis_, cache, compressed_out_loc_ptr,
-                                                page_stride_, compressed_page_bits_, num_tokens, stream);
+                                                page_stride_, compressed_page_bits_, num_tokens, stream,
+                                                Dsv41CompressorCacheType(kv_cache_dtype_));
   return Status();
 }
 
@@ -371,7 +398,7 @@ Status CompressorLayer::ForwardC2Prefill(const Tensor* kv_score_input, const Ten
   llm_kernels::nvidia::flash_c1_norm_rope_store(kv_compressed_output, /*kv_compressed_output=*/nullptr,
                                                 /*norm_weight=*/nullptr, rms_norm_eps_, positions_ptr, freqs_cis_,
                                                 cache, compressed_out_loc_ptr, page_stride_, compressed_page_bits_,
-                                                num_tokens, stream);
+                                                num_tokens, stream, Dsv41CompressorCacheType(kv_cache_dtype_));
   return Status();
 }
 
@@ -409,7 +436,7 @@ Status CompressorLayer::ForwardC2Decode(const Tensor* kv_score_input, const Tens
   llm_kernels::nvidia::flash_c1_norm_rope_store(kv_compressed_output, /*kv_compressed_output=*/nullptr,
                                                 /*norm_weight=*/nullptr, rms_norm_eps_, positions_ptr, freqs_cis_,
                                                 cache, compressed_out_loc_ptr, page_stride_, compressed_page_bits_,
-                                                num_tokens, stream);
+                                                num_tokens, stream, Dsv41CompressorCacheType(kv_cache_dtype_));
   return Status();
 }
 

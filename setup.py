@@ -232,11 +232,18 @@ class BuildExt(build_ext_orig):
 
     def run(self):
         """
-        Run method that builds the CMake extension before proceeding with the standard build.
+        Build CMake artifacts without linking an empty setuptools extension.
         """
-        for ext in self.extensions:
-            self.build_cmake(ext)
-        super().run()
+        # setup.cfg defaults to inplace development builds. A wheel must put
+        # its resources in build_lib even when a preceding `build` command runs.
+        old_inplace = self.inplace
+        if "bdist_wheel" in self.distribution.commands:
+            self.inplace = False
+        try:
+            for ext in self.extensions:
+                self.build_cmake(ext)
+        finally:
+            self.inplace = old_inplace
 
     def build_cmake(self, ext):
         """
@@ -251,7 +258,7 @@ class BuildExt(build_ext_orig):
 
         # Ensure the extension output directory exists
         extdir = pathlib.Path(self.get_ext_fullpath(ext.name))
-        extdir.mkdir(parents=True, exist_ok=True)
+        extdir.parent.mkdir(parents=True, exist_ok=True)
 
         # Collect all the implemented endpoints from the 'endpoints/warpper' directory
         endpoints_dir = cwd / "csrc" / "endpoints" / "wrapper"
@@ -445,11 +452,55 @@ class BuildExt(build_ext_orig):
                 copy_file(str(src), str(dst))
                 os.chmod(dst, 0o755)
 
-        # Copy deepseek-ai deepgemm package
-        src_dir = build_temp / "third_party" / "DeepGEMM" / "deep_gemm"
+        def _read_deepgemm_package_path(build_temp):
+            """Use the dependency selected by CMake, including its enabled state."""
+            build_temp = pathlib.Path(build_temp)
+            cache = build_temp / "CMakeCache.txt"
+            values = {}
+            if cache.is_file():
+                for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if ":" in line and "=" in line and not line.startswith(("//", "#")):
+                        key, value = line.split("=", 1)
+                        values[key.split(":", 1)[0]] = value.strip()
+
+            def is_disabled(value):
+                value = value.upper()
+                return (
+                    value in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE", "NOTFOUND")
+                    or value.endswith("-NOTFOUND")
+                )
+
+            # A reused build tree can still contain a dependency from a previous target.
+            for key in ("WITH_CUDA", "ENABLE_DEEPSEEK_DEEPGEMM_FLAG"):
+                if key in values and is_disabled(values[key]):
+                    return None
+
+            recorded = values.get("DEEPGEMM_LIBRARY_ROOT_PATH", "")
+            if recorded:
+                path = pathlib.Path(recorded)
+                return path if path.is_absolute() else build_temp / path
+            if "ENABLE_DEEPSEEK_DEEPGEMM_FLAG" in values:
+                raise FileNotFoundError(
+                    f"DeepGEMM is enabled, but {cache} did not record DEEPGEMM_LIBRARY_ROOT_PATH. "
+                    "Configure CMake before packaging.")
+
+            # Compatibility with builds predating the CMake dependency-path record.
+            legacy = build_temp / "third_party" / "DeepGEMM" / "deep_gemm"
+            return legacy if legacy.is_dir() else None
+
+        # Both Hopper and SM120 record their actual dependency root in CMake.
+        src_dir = _read_deepgemm_package_path(build_temp)
         dst_dir = extdir.parent / "ksana_llm" / "deepseek_deep_gemm"
-        if src_dir.exists():
-            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+        if src_dir is not None:
+            required_dirs = [src_dir / "include" / name for name in ("deep_gemm", "cute", "cutlass")]
+            missing = [str(path) for path in required_dirs if not path.is_dir()]
+            if missing:
+                raise FileNotFoundError(
+                    "DeepGEMM JIT resources are missing: " + ", ".join(missing) +
+                    ". Build the CMake-selected dependency before packaging.")
+            # Dereference the dependency's absolute CUTLASS/CUTE symlinks so
+            # an installed wheel does not depend on the original checkout.
+            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True, symlinks=False)
 
     @staticmethod
     def _cmake_recorded_triton_kernel_dir(build_temp):
@@ -568,11 +619,11 @@ class BuildExt(build_ext_orig):
         dst_dir = extdir.parent / "ksana_llm" / "humming"
         shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
 
-        # Copy humming jit Python file
+        # Package the shared generator; runtime arguments select the target architecture.
         src_file = (cwd / "3rdparty" / "LLM_kernels" / "csrc" / "kernels" / "nvidia" /
                     "others" / "humming" / "jit" / "humming_tool.py")
-        dst_dir = extdir.parent / "ksana_llm"
-        copy_file(str(src_file), str(dst_dir))
+        # KSANA_HUMMING_BASE_DIR points at the installed package directory.
+        copy_file(str(src_file), str(extdir.parent / "ksana_llm" / "humming_tool.py"))
 
         # Triton cubin 只在 CUDA 构建里编。CUDA 必须打进 whl（缺记录按原逻辑失败）；
         # 昆仑/NPU 不编 cubin，直接跳过。

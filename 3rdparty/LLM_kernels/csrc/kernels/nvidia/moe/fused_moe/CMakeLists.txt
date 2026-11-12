@@ -1,5 +1,7 @@
 # Copyright 2025 Tencent Inc.  All rights reserved.
 
+# SM120 uses the separate Humming kernels; retain config tests below.
+if(HAS_SM90 OR HAS_SM90A)
 file(GLOB_RECURSE FUSED_MOE_ALL_FILES
   fused_moe_creator.sh
   fused_moe.py
@@ -37,6 +39,8 @@ if(FUSED_MOE_NEED_REGENERATE)
     MD5_FILE ${FUSED_MOE_MD5_FILE}
     MD5_VALUE ${NEW_MD5}
     COMMAND bash fused_moe_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${TRITON_KERNEL_PATH})
+endif()
+
 endif()
 
 # for test

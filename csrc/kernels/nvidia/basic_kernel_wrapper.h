@@ -331,7 +331,7 @@ size_t InvokeGetBlockGemmWorkspaceSize(int m, int k, int n);
 
 struct PerTokenGroupQuantFusionParams {
   bool fuse_silu_mul{false};  // apply silu-mul to the input first, the shape of input should be `[m, 2*n]`
-  bool scale_ue8m0{false};    // Use UE8M0 (uint8 exponential) format for scales
+  bool scale_ue8m0{false};    // Round scales to powers of two, stored as FP32 (row- or column-major)
   float swiglu_limit{0.0f};   // > 0 时在 fuse_silu_mul 前 clamp
 };
 template <typename T>

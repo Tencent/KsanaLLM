@@ -406,8 +406,9 @@ Status DeepSeekV4DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
       // together. deployment_mode == 0 (or cp_size_<=1): use_attn_tp_scope stays false.
       const bool moe_use_group_scope =
           cp_size_ > 1 && forwarding_context.GetContext()->global->GetDeploymentMode() == 1;
-      tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
-                          /*use_attn_tp_scope=*/moe_use_group_scope);
+      STATUS_CHECK_RETURN(tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward,
+                                              forwarding_context,
+                                              /*use_attn_tp_scope=*/moe_use_group_scope));
     }
     MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kFfn, ffn_t);
   }

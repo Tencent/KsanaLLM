@@ -925,6 +925,7 @@ class SparseMlaIndexerV41Test : public testing::Test {
 #endif
     runtime_config.enable_prefix_caching = true;
     runtime_config.attn_backend_config.block_token_num = 64;
+    runtime_config.attn_backend_config.kv_cache_dtype = TYPE_FP8_E4M3;
     env->schedule_config_parser_.runtime_config_ = runtime_config;
 
     block_cache_layout_ = GetTestModelCacheLayout(env);

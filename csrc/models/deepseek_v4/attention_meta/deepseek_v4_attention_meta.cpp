@@ -9,6 +9,7 @@
 
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/flash_sparse_mla/flash_sparse_mla.h"
+#  include "device/nvidia/cuda_utils.h"
 #endif
 #include "cache_manager/block_allocator/block_allocator_manager.h"
 #include "cache_manager/cache_layout/deepseek_v4_cache_layout.h"
@@ -165,6 +166,30 @@ void MqaSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer
 
   raw_out_loc_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   swa_block_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num, effective_swa_size});
+
+#if (defined(HAS_SM120) || defined(HAS_SM120A)) && defined(ENABLE_CUDA)
+  PipelineConfig pipeline;
+  Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline);
+  // Reuse automatically within the existing serial model-input lifecycle. TP4/EP1
+  // and TP8/EP8 are both safe: extra/top-k and request state remain layer-specific.
+  if (runtime_config.max_pp_batch_num == 1 && pipeline.world_size == 1 &&
+      !runtime_config.separate_prefill_decode && !runtime_config.enable_executor_build_ahead &&
+      runtime_config.parallel_basic_config.attn_data_parallel_size == 1) {
+    int device = 0;
+    int major = 0;
+    int minor = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+    if (major == 12 && minor == 0 && llm_kernels::nvidia::IsFlashSparseMlaSupported()) {
+      sm120_swa_indices_tensor =
+          Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num * effective_swa_size});
+      sm120_swa_lengths_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+      reuse_sm120_swa_metadata = true;
+      KLLM_LOG_INFO << "SM120 per-forward SWA metadata reuse enabled, rows=" << max_token_num;
+    }
+  }
+#endif
   c4_block_indices_tensor =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num, static_cast<size_t>(index_topk)});
 

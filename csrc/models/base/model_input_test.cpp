@@ -7,6 +7,7 @@
 #include <torch/torch.h>
 
 #include <unistd.h>  // getpid
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -94,13 +95,43 @@ class ModelInputTest : public testing::Test {
   void SetUp() override {
     int rank = 0;
 
-    // Parse the yaml config file.
+    // ModelInput only needs model metadata. Keep the Llama7B dimensions without
+    // requiring an external checkpoint at the example YAML's absolute path.
+    std::string temp_pattern = (std::filesystem::temp_directory_path() / "ksana_model_input_XXXXXX").string();
+    std::vector<char> temp_path(temp_pattern.begin(), temp_pattern.end());
+    temp_path.push_back('\0');
+    char* created_path = ::mkdtemp(temp_path.data());
+    ASSERT_NE(created_path, nullptr);
+    temp_model_dir_ = created_path;
+    {
+      std::ofstream config_json(temp_model_dir_ / "config.json");
+      ASSERT_TRUE(config_json.is_open());
+      config_json << R"({
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "torch_dtype": "float16",
+        "vocab_size": 32000,
+        "hidden_size": 4096,
+        "intermediate_size": 11008,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 32,
+        "num_hidden_layers": 32,
+        "max_position_embeddings": 4096,
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+        "pad_token_id": 0,
+        "rms_norm_eps": 1e-6
+      })";
+      ASSERT_TRUE(config_json.good());
+    }
+
+    // Parse the example scheduler config with the isolated metadata directory.
     const auto& env = Singleton<Environment>::GetInstance();
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / "../../../examples/llama7b/ksana_llm.yaml";
     std::string config_path = std::filesystem::absolute(config_path_relate).string();
-    env->ParseConfig(config_path);
+    ASSERT_TRUE(env->ParseConfig(config_path, temp_model_dir_.string()).OK());
 
     // Initialize the context with global and device contexts
     context_ = std::make_shared<Context>();
@@ -170,7 +201,13 @@ class ModelInputTest : public testing::Test {
     std::srand(0);
   }
 
-  void TearDown() override {}
+  void TearDown() override {
+    model_input.reset();
+    context_.reset();
+    if (!temp_model_dir_.empty()) {
+      std::filesystem::remove_all(temp_model_dir_);
+    }
+  }
 
   AttentionBuilderConfig MakeAttentionBuilderConfig() {
     return {*model_config_,
@@ -190,6 +227,7 @@ class ModelInputTest : public testing::Test {
   }
 
  protected:
+  std::filesystem::path temp_model_dir_;
   std::shared_ptr<Context> context_;
   std::shared_ptr<BaseModelConfig> model_config_;
   std::unique_ptr<ModelInput> model_input;

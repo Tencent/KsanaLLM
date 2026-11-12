@@ -400,6 +400,13 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
     gather_first_dim_layer_->Init({}, runtime_config_, context_, rank_);
   }
 
+#if defined(ENABLE_CUDA) && (defined(HAS_SM120) || defined(HAS_SM120A))
+  // Attach after every layer has requested workspace, before KV memory budgeting.
+  // The primary compute/comm event chain protects reuse across all layers.
+  if (const auto& communicator = forwarding_context_->GetModelCommunicator()) {
+    STATUS_CHECK_FAILURE(communicator->InitializeWorkspace(layer_creation_context_.workspace_mgr));
+  }
+#endif
   MemGetInfo(&free_device_mem_after_init, &total_device_mem);
   KLLM_LOG_INFO << "rank=" << rank_ << ": BufferManager used "
                 << GetBufferManager()->GetBufferTensorsMemoryUsed() / (1024 * 1024)

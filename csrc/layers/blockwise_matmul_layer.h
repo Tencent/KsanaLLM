@@ -66,6 +66,8 @@ class BlockwiseMatMulLayer : public MatMulBaseLayer {
   size_t cutlass_gemm_workspace_size_ = 0;
 
   bool deepgemm_enabled_ = false;
+  bool bridge_deepgemm_enabled_ = false;
+  bool scale_ue8m0_ = false;
 
   // When true, it indicates that quantization has already been performed elsewhere and stored in the workspace buffer
   bool skip_quant_ = false;
@@ -88,6 +90,7 @@ class BlockwiseMatMulLayer : public MatMulBaseLayer {
   static constexpr size_t kPhase2StepThreshold_ = 8192;
 
 #  ifdef ENABLE_CUDA
+  torch::Tensor packed_weight_scales_;
   std::shared_ptr<llm_kernels::nvidia::DeepGEMMWrapper> trtllm_deepgemm_wrapper_;
   ksana_llm::nvidia::DeepSeekDeepGEMMWrapper* bridge_deepgemm_wrapper_ = nullptr;
 #  endif

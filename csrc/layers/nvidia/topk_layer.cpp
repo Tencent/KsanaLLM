@@ -56,6 +56,18 @@ Status TopKLayer::ForwardV2(const Tensor* scores, const Tensor* seq_lens, const 
   const uint32_t num_works = static_cast<uint32_t>(scores->shape[0]);
   const int64_t score_stride = static_cast<int64_t>(scores->shape[1]);
   const uint32_t num_batches = static_cast<uint32_t>(page_table->shape[0]);
+  // Zero-work launch guard. scores->shape[0] == 0 (or an empty page table) reaches the kernel
+  // launcher with batch_size == 0, which builds a grid of {0, ...}; CUDA rejects that with
+  // "invalid argument". The launch is a no-op anyway, but the rejected launch leaves the error
+  // pending in the thread's last-error slot — and since most KsanaLLM kernels never check their
+  // launches, it later surfaces at an unrelated CUDA_CHECK_LAST_ERROR and aborts the executor.
+  // It also avoids the unguarded `num_works / num_batches` below (division by zero when the page
+  // table has no rows). Nothing to compute for an empty row set: record the shape and return.
+  if (num_works == 0 || num_batches == 0) {
+    output->shape = {static_cast<size_t>(num_works), static_cast<size_t>(k_)};
+    return Status();
+  }
+
   const int64_t page_table_stride = static_cast<int64_t>(page_table->shape[1]);
 
   auto stream = context_->device->GetPrimaryComputeStream().Get();
@@ -89,6 +101,18 @@ Status TopKLayer::ForwardKPool(const Tensor* scores, const Tensor* lengths, cons
   const uint32_t num_works = static_cast<uint32_t>(scores->shape[0]);
   const int64_t score_stride = static_cast<int64_t>(scores->shape[1]);
   const uint32_t num_batches = static_cast<uint32_t>(page_table->shape[0]);
+  // Zero-work launch guard. scores->shape[0] == 0 (or an empty page table) reaches the kernel
+  // launcher with batch_size == 0, which builds a grid of {0, ...}; CUDA rejects that with
+  // "invalid argument". The launch is a no-op anyway, but the rejected launch leaves the error
+  // pending in the thread's last-error slot — and since most KsanaLLM kernels never check their
+  // launches, it later surfaces at an unrelated CUDA_CHECK_LAST_ERROR and aborts the executor.
+  // It also avoids the unguarded `num_works / num_batches` below (division by zero when the page
+  // table has no rows). Nothing to compute for an empty row set: record the shape and return.
+  if (num_works == 0 || num_batches == 0) {
+    output->shape = {static_cast<size_t>(num_works), static_cast<size_t>(k_)};
+    return Status();
+  }
+
   const int64_t page_table_stride = static_cast<int64_t>(page_table->shape[1]);
   const int32_t out_cols = static_cast<int32_t>(output->shape[1]);
 

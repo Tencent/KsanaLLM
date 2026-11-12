@@ -36,17 +36,24 @@ Status BlockwiseMatMulLayer::Init(const std::vector<std::any>& parameters, const
                        fmt::format("max_m {} is not aligned to {}, please set it to a multiple of {}", max_m_,
                                    kAlignSize_, kAlignSize_));
 
-  // currently, DeepGEMM only support bfloat16, and its kernels are compiled only for SM90/90a with
-  // CUDA >= 12.8 (ENABLE_DEEPGEMM=1, see gemm/deepgemm/CMakeLists.txt). On any other build
-  // DeepGEMMWrapper's constructor throws, so keep deepgemm disabled and let Preprocess/Forward fall
-  // back to the Cutlass blockwise FP8 path.
+  // The TRT-LLM wrapper is Hopper-only. The independent DeepSeek bridge also
+  // supports SM120; block-32 weights must not be gated by the TRT-LLM build.
   constexpr bool kDeepGemmCompiled = (ENABLE_DEEPGEMM != 0);
-  deepgemm_enabled_ =
-      kDeepGemmCompiled && (inter_data_type_ == DataType::TYPE_BF16) && std::getenv("DISABLE_DEEPGEMM") == nullptr;
+  constexpr bool kBridgeDeepGemmCompiled = (ENABLE_DEEPSEEK_DEEPGEMM != 0);
+  const bool use_deepgemm = inter_data_type_ == DataType::TYPE_BF16 && std::getenv("DISABLE_DEEPGEMM") == nullptr;
+  deepgemm_enabled_ = kDeepGemmCompiled && use_deepgemm;
+  bridge_deepgemm_enabled_ = kBridgeDeepGemmCompiled && use_deepgemm;
   if (deepgemm_enabled_) {
     trtllm_deepgemm_wrapper_ = std::make_shared<llm_kernels::nvidia::DeepGEMMWrapper>(rank);
+  }
+  if (bridge_deepgemm_enabled_) {
     bridge_deepgemm_wrapper_ = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();
   }
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // SM120 consumes UE8M0 scales. Round before quantizing the activations;
+  // rounding only in the bridge would change their dequantized values.
+  scale_ue8m0_ = block_size_ == 32 && context_->device->ext->GetComputeCapacity() == 120;
+#endif
 
   if (block_size_ == 128) {
     // No DeepGEMM at block 128: fix the Cutlass fallback.
@@ -56,9 +63,9 @@ Status BlockwiseMatMulLayer::Init(const std::vector<std::any>& parameters, const
   } else {
     // Non-128 blocks are forced onto the patched official DeepGEMM bridge.
     KLLM_CHECK_WITH_INFO(
-        (block_size_ == 32) && deepgemm_enabled_ && (k_ % 32 == 0) && (n_ % 8 == 0),
+        (block_size_ == 32) && bridge_deepgemm_enabled_ && (k_ % 32 == 0) && (n_ % 8 == 0),
         fmt::format("BlockwiseMatMulLayer: block size {} requires the patched DeepGEMM bridge kernel: block 32 with "
-                    "bf16 compute type (got {}), DeepGEMM enabled (SM90 with CUDA >= 12.8 and no DISABLE_DEEPGEMM), "
+                    "bf16 compute type (got {}), ENABLE_DEEPSEEK_DEEPGEMM and no DISABLE_DEEPGEMM, "
                     "K % 32 == 0 (got K={}) and N % 8 == 0 (got N={})",
                     block_size_, GetTypeString(inter_data_type_), k_, n_));
     // Forced routing: no per-shape search, every m goes to the bridge kernel.
@@ -95,6 +102,13 @@ size_t BlockwiseMatMulLayer::GetCachedCutlassBufferSize() {
 Status BlockwiseMatMulLayer::Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) {
   if (gemm_type_ == BlockwiseMatMulLayer::Fp8GemmType::BridgeDeepGemm) {
     // Block-32 skips the profiling search; pre-build the bridge kernels instead.
+    // SM120 block-32 weights are static: pack their UE8M0 scales once and
+    // reuse the immutable layout in every Forward.
+    if (scale_ue8m0_) {
+      packed_weight_scales_ = bridge_deepgemm_wrapper_->PrepareSm120Fp8BlockWeightScales(
+          weight_.weight_scales->GetPtr<void>(), n_, k_, block_size_,
+          context_->device->GetPrimaryComputeStream().Get());
+    }
     BuildBridgeDeepGemmKernel();
     return Status();
   }
@@ -267,7 +281,7 @@ void BlockwiseMatMulLayer::BuildDeepGemmKernels() {
 }
 
 void BlockwiseMatMulLayer::BuildBridgeDeepGemmKernel() {
-  if (!deepgemm_enabled_) {
+  if (!bridge_deepgemm_enabled_) {
     return;
   }
 
@@ -363,6 +377,7 @@ Status BlockwiseMatMulLayer::ForwardT(const Tensor& input, const Tensor& weight,
     InvokePerTokenGroupQuantFp8E4m3<T>(a, a_q, a_s, cur_m, k_, /*is_column_major*/ true, compute_stream, block_size_,
                                        PerTokenGroupQuantFusionParams{
                                            .fuse_silu_mul = (k == 2 * k_),
+                                           .scale_ue8m0 = scale_ue8m0_,
                                            .swiglu_limit = swiglu_limit_,
                                        });
   }
@@ -386,7 +401,8 @@ Status BlockwiseMatMulLayer::ForwardT(const Tensor& input, const Tensor& weight,
     }
     case BlockwiseMatMulLayer::Fp8GemmType::BridgeDeepGemm:
       bridge_deepgemm_wrapper_->Fp8BlockGemm(a_q, a_s, b, b_s, out, cur_m, n_, k_, compute_stream,
-                                             static_cast<int>(block_size_));
+                                             static_cast<int>(block_size_),
+                                             packed_weight_scales_.defined() ? &packed_weight_scales_ : nullptr);
       break;
     default:
       KLLM_THROW(fmt::format("Invalid or unsupported gemm type: {}", static_cast<int>(gemm_type)));

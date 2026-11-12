@@ -78,6 +78,13 @@ template void InvokeDSparkInjectKV<llm_kernels::utils::KVCacheType::kFp8E4M3>(co
                                                                               const int64_t*, const __nv_bfloat16*,
                                                                               const int32_t*, float, int, int64_t, int,
                                                                               cudaStream_t);
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+template void InvokeDSparkInjectKV<llm_kernels::utils::KVCacheType::kNvfp4DsMla>(const __nv_bfloat16*,
+                                                                              const __nv_bfloat16*, void*,
+                                                                              const int64_t*, const __nv_bfloat16*,
+                                                                              const int32_t*, float, int, int64_t, int,
+                                                                              cudaStream_t);
+#endif
 
 namespace {
 

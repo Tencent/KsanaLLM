@@ -246,7 +246,7 @@ __global__ void perTokenQuantization(QuantT* dst, T const* src, int64_t const nu
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // FP4/MXFP8 Quantization
 //
-// `cvt.e2m1x2` is sm100-only; SM120+ has no hardware path (software fallback TODO).
+// cvt.rn.satfinite.e2m1x2.f32 is available on sm100 and sm120 (SASS F2FP); not on sm90 and below.
 // Unsupported-arch branches `__trap()` instead of returning 0 / no-op.
 
 constexpr int CVT_ELTS_PER_THREAD = 8;
@@ -255,7 +255,7 @@ constexpr int CVT_FP8_TO_FP4_ELTS_PER_THREAD = 16;
 
 // Convert 8 float32 values into 8 e2m1 values (represented as one uint32_t).
 inline __device__ uint32_t fp32_vec_to_e2m1(float (&array)[8]) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   uint32_t val;
   asm volatile(
       "{\n"
@@ -280,7 +280,7 @@ inline __device__ uint32_t fp32_vec_to_e2m1(float (&array)[8]) {
 
 // Convert 4 float2 values into 8 e2m1 values (represented as one uint32_t).
 inline __device__ uint32_t fp32_vec_to_e2m1(float2 (&array)[4]) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   uint32_t val;
   asm volatile(
       "{\n"
@@ -305,7 +305,7 @@ inline __device__ uint32_t fp32_vec_to_e2m1(float2 (&array)[4]) {
 
 // Convert 8 float2 values into 16 e2m1 values (represented as one uint64_t).
 inline __device__ uint64_t fp32_vec_to_e2m1(float2 (&array)[8]) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   uint64_t val;
   asm volatile(
       "{\n"
@@ -387,7 +387,7 @@ struct PackedVec<__nv_fp8_e4m3> {
 // Quantizes the provided PackedVec into the uint32_t output
 template <class Type, int SF_VEC_SIZE, bool UE8M0_SF>
 __device__ uint32_t cvt_warp_fp16_to_fp4(PackedVec<Type>& vec, float SFScaleVal, uint8_t* SFout) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   // Get absolute maximum values among the local 8 values.
   auto localMax = cuda_abs(vec.elts[0]);
 
@@ -462,7 +462,7 @@ __device__ uint32_t cvt_warp_fp16_to_fp4(PackedVec<Type>& vec, float SFScaleVal,
 
 template <class Type, int SF_VEC_SIZE, bool UE8M0_SF>
 __device__ uint64_t cvt_warp_fp8_to_fp4(PackedVec<Type>& vec, float SFScaleVal, uint8_t* SFout) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 
   float const dequant_to_fp16_scale = 6.f * reciprocal_approximate_ftz(SFScaleVal);
 
@@ -544,7 +544,7 @@ __device__ uint64_t cvt_warp_fp8_to_fp4(PackedVec<Type>& vec, float SFScaleVal, 
 // Quantizes the provided PackedVec into the uint64_t output
 template <class Type, int SF_VEC_SIZE>
 __device__ uint64_t cvt_warp_fp16_to_mxfp8(PackedVec<Type>& vec, uint8_t* SFout) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   // Get absolute maximum values among the local 8 values.
   auto localMax = cuda_abs(vec.elts[0]);
 
@@ -647,7 +647,7 @@ template <class SFType, int CVT_NUM_THREADS_PER_SF>
 __device__ uint8_t* cvt_quant_get_sf_out_offset(std::optional<int> batchIdx, int rowIdx, int colVecIdx,
                                                 std::optional<int> numRows, int numColVecs, SFType* SFout,
                                                 QuantizationSFLayout layout) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   // Each thread holds one vector.
   static_assert(CVT_NUM_THREADS_PER_SF == 1 || CVT_NUM_THREADS_PER_SF == 2 || CVT_NUM_THREADS_PER_SF == 4);
 
@@ -686,14 +686,14 @@ __device__ uint8_t* cvt_quant_get_sf_out_offset(std::optional<int> batchIdx, int
 
 template <BlockScaleQuantizationType quantization_type, class Type, int SF_VEC_SIZE, bool UE8M0_SF>
 __global__ void
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 __launch_bounds__(512, 4) quantize_with_block_size(
 #else
 quantize_with_block_size(
 #endif
     int32_t numbatches, int32_t numRows, int32_t numCols, int32_t numPaddedCols, Type const* in, float const* SFScale,
     uint32_t* out, uint32_t* SFout, QuantizationSFLayout layout) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 
   // The elements per thread.
   static constexpr int ELTS_PER_THREAD = quantization_type == BlockScaleQuantizationType::FP8_TO_FP4

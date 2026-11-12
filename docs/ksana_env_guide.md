@@ -92,6 +92,21 @@ kernels −135/image (Qwen3-VL-8B).
 | `HUMMING_REGENERATE` | Force regeneration of Humming JIT kernels | Unset |
 | `HUMMING_JIT_LOG` | Verbose Humming JIT compile logs | Unset |
 | `HUMMING_DISABLE_PARALLEL_BUILD` | Disable parallel Humming build (Python autotool) | `1` |
+| `HUMMING_SEARCH_CACHE` | Reuse validated Humming MoE search schedules; `0` disables load/save. Cache identity includes geometry, backend and source policy | `1` |
+| `HUMMING_SEARCH_REGENERATE` | `1` bypasses saved schedules and reruns search; valid new results may replace the cache | Unset |
+| `HUMMING_MULTIRANK_SEARCH_WAIT_SEC` | Positive seconds for the complete multirank search rendezvous budget; invalid values use the default | `600` |
+| `HUMMING_W4A4_INDEXED_SPARSE_QUANT` | SM120 fused indexed W4A4 quantization: process only routed rows; `0` selects dense quantization while retaining full-K GEMM | `1` |
+
+## SM120 Low-Precision All-Reduce / Cake MLA
+
+These paths use the existing SM architecture selection. LPAR requires matching hardware, model/configuration and NCCL/software checks before creating a layer; SM90 bypasses these LPAR variables and allocations. Its temporary buffers reuse the shared layer workspace.
+
+| Environment Variable | Description | Default Value |
+| --- | --- | --- |
+| `KSANA_LPAR_THRESHOLD` | `auto` uses calibrated BF16 input-byte thresholds (TP4: 3.375 MiB, TP8: 6.875 MiB inclusive); `inf` disables FP8 SUM; an unsigned integer selects FP8 only when input bytes are strictly greater. `0` forces eligible nonempty inputs. Invalid values fail initialization | `auto` |
+| `KSANA_LPAR_MODE` | Deprecated `bf16`/`fp8` alias for threshold `inf`/`auto`; do not set together with `KSANA_LPAR_THRESHOLD` | Unset |
+| `KSANA_CAKE_H8_POLICY` | SM120a H8 NVFP4 MLA dispatch: `decode`, `padding` or `auto`. Applies only to supported native H8 shapes | `auto` |
+| `KSANA_CAKE_H8_STAGES` | Optional H8 pipeline stages override, accepted values `2`/`3`; unset leaves the selected kernel default | Unset |
 
 ## Model / Weight / Cache
 
@@ -138,7 +153,7 @@ kernels −135/image (Qwen3-VL-8B).
 | `MATMUL_LAYER_USE_WORKSPACE` | Force matmul layer to use the cuBLASLt workspace path: `1`/`true`/`on` forces on, `0`/`false`/`off` forces off. Enabling it can change the cuBLASLt algorithm and move GEMM results by ~1 ULP, so the implicit default is limited to sm_89 (L20), the only architecture validated so far; a deployment with tuned GEMM algorithms also keeps the workspace because tuning searches with one. Forcing it off on such a deployment makes the layer ignore the tuned algorithm | Enabled on sm_89 (L20) and when tuned GEMM algorithms are loaded; disabled on other architectures |
 | `QUANT_PROFILE` | Quantization profiling iteration count | 5/10/15/20 (varies by layer) |
 | `W4AFP8_MOE_BACKEND` | Backend selector for W4AFP8 MoE | None |
-| `FP4_MOE_BACKEND` | Backend for FP4 MoE (marlin/humming_w4a16/humming_w4a8/triton) | `FP4Triton` |
+| `FP4_MOE_BACKEND` | FP4 MoE: marlin/humming_w4a16/humming_w4a8/humming_group_w4a4/humming_fused_w4a4/triton. Old humming_w4a4 is a compatibility alias. Explicit values override defaults. | SM120 CUDA build: humming_fused_w4a4; otherwise humming_w4a8 |
 | `USE_ON_FLY_WFP4AFP8` | Enable on-fly WFP4AFP8 dequant path | Unset (offline path) |
 | `ContextDecodeUseFP8Cache` | Enable FP8 KV cache in context decode attention | None |
 | `SELECT_ALL_REDUCE_BY_SIZE` | Choose all-reduce impl by tensor size | Unset (also set in run.sh) |

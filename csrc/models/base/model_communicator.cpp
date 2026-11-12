@@ -4,11 +4,17 @@
 
 #include "models/base/model_communicator.h"
 
+#include <algorithm>
+
 #include "configure/environment.h"
 #include "utils/singleton.h"
 
 #ifdef ENABLE_CUDA
 #  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/all_reduce/custom_all_reduce.h"
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+#    include "layers/layer_workspace_manager.h"
+#    include "models/deepseek_v41/deepseek_v41_config.h"
+#  endif
 #endif
 
 namespace ksana_llm {
@@ -34,6 +40,30 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
   is_full_nvlink_ = context_->device->ext->IsFullNvLink();
 
   tp_size_ = context_->global->GetTensorParallelSize();
+
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+  // Explicit threshold=0 also covers Engram's BF16 dequantization SUM.
+  // Bound its widest row independently of the much wider mHC scratch buffer.
+  const auto base = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
+  size_t max_sum_width = base->hidden_units;
+  if (const auto v41 = std::dynamic_pointer_cast<DeepSeekV41Config>(base); v41 && v41->engram_config.Enabled()) {
+    max_sum_width = std::max(max_sum_width, v41->engram_config.NumHashCols() * v41->engram_config.engram_head_dim);
+  }
+  const size_t capacity = std::min(input->GetElementNumber(),
+                                   (static_cast<size_t>(runtime_config.max_step_token_num) + tp_size_) * max_sum_width);
+  LparStartup lpar_startup;
+  const auto lpar_status =
+      LowPrecisionAllReduceSumLayer::Prepare(capacity, runtime_config, context_, rank_, &lpar_startup);
+  KLLM_CHECK_WITH_INFO(lpar_status.OK(), lpar_status.ToString());
+  if (lpar_startup.Needed()) {
+    low_precision_all_reduce_sum_layer_ = std::make_shared<LowPrecisionAllReduceSumLayer>();
+    const auto initialized =
+        low_precision_all_reduce_sum_layer_->Init({capacity, lpar_startup}, runtime_config, context_, rank_);
+    KLLM_CHECK_WITH_INFO(initialized.OK(), initialized.ToString());
+    nccl_all_reduce_sum_layer_->SetLparGuard(low_precision_all_reduce_sum_layer_->Fp8Required(),
+                                             low_precision_all_reduce_sum_layer_->ThresholdBytes());
+  }
+#  endif
 
   if (context_->device->ext->IsP2PAccessSupported()) {
     // When NVLS multicast is enabled, the reduce-input IPC handle (index 1 in
@@ -69,6 +99,12 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
       tp_trt_all_reduce_sum_layer_->Init({kTrtReduceThreshold}, runtime_config, context_, rank_);
     }
   }
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+  if (low_precision_all_reduce_sum_layer_)
+    KLLM_LOG_INFO << "LPAR_BF16_DISPATCH rank=" << rank_ << " tp=" << tp_size_ << " full_nvlink=" << is_full_nvlink_
+                  << " trt_threshold=" << kTrtReduceThreshold
+                  << " custom_enabled=" << (tp_custom_all_reduce_sum_layer_ != nullptr);
+#  endif
 #elif defined(ENABLE_ACL)
   hccl_all_reduce_sum_layer_ = std::make_shared<HcclAllReduceSumLayer>();
   hccl_all_reduce_sum_layer_->Init({}, runtime_config, context, rank);
@@ -135,6 +171,16 @@ ModelCommunicator::~ModelCommunicator() {
 #endif
 }
 
+#if defined(ENABLE_CUDA) && (defined(HAS_SM120) || defined(HAS_SM120A))
+Status ModelCommunicator::InitializeWorkspace(const std::shared_ptr<LayerWorkspaceManager>& manager) {
+  if (low_precision_all_reduce_sum_layer_) {
+    return low_precision_all_reduce_sum_layer_->SetWorkspaceBuffer(
+        manager->GetWorkspace(low_precision_all_reduce_sum_layer_->GetWorkspaceSize()));
+  }
+  return Status();
+}
+#endif
+
 Status ModelCommunicator::AllGather(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
 #ifdef ENABLE_CUDA
   const Tensor* permute_buf = input_tensors.size() > 1 ? &input_tensors[1] : nullptr;
@@ -183,11 +229,19 @@ Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, st
                                     bool is_multi_token_forward, bool use_custom, const NCCLSubComm* sub_comm) {
 #ifdef ENABLE_CUDA
   const size_t data_size = input_tensors[0].GetTotalBytes();
-  // sub_comm (CP's ATTN_TP group) is a plain ncclComm_t the custom/TRT layers were never set up for
-  // (they bind to this ModelCommunicator's own node-wide IPC/signal buffers at construction) --
-  // route straight to plain NCCL allreduce whenever one is given, regardless of use_custom/size.
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+  bool low_precision = false;
+  if (low_precision_all_reduce_sum_layer_ && sub_comm == nullptr) {
+    STATUS_CHECK_RETURN(low_precision_all_reduce_sum_layer_->Select(input_tensors[0], &low_precision));
+  }
+  if (low_precision) {
+    STATUS_CHECK_RETURN(low_precision_all_reduce_sum_layer_->Forward(&input_tensors[0], &output_tensors[0]));
+  } else if (sub_comm == nullptr && use_custom && tp_trt_all_reduce_sum_layer_ != nullptr &&
+             data_size <= kTrtReduceThreshold) {
+#  else
   if (sub_comm == nullptr && use_custom && tp_trt_all_reduce_sum_layer_ != nullptr &&
       data_size <= kTrtReduceThreshold) {
+#  endif
     STATUS_CHECK_RETURN(tp_trt_all_reduce_sum_layer_->Forward(&input_tensors[0], &output_tensors[0]));
   } else if (sub_comm == nullptr && use_custom && tp_custom_all_reduce_sum_layer_ != nullptr &&
              !(select_all_reduce_by_size_ && data_size > kAllReduceThreshold)) {

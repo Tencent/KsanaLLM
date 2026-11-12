@@ -108,6 +108,56 @@ void PrintRealTFLOPS(const std::string& config_name, const std::vector<std::vect
   });
 }
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+// ===========================================================================
+// Cost-model sanity checks over all (backend, token) results:
+//   1. Monotonicity: real (padded) FLOPs must be >= effective FLOPs — padding
+//      only adds work. A violation means the routing/padding model disagrees
+//      with itself.
+//   2. Physical ceiling: Real TFLOPS must stay <= the dtype's dense-GEMM peak
+//      (see GetDtypePeakTFLOPS). A violation means the padded-row model
+//      overestimates what the kernel actually computes (e.g. wrong hit counts
+//      or a padding granularity that doesn't match the kernel's tile
+//      scheduling). Small tolerance for clock jitter.
+// Prints a WARNING line per offending cell; silent when everything checks out.
+// ===========================================================================
+void PrintCostModelSanityChecks(const std::string& config_name,
+                              const std::vector<std::vector<BenchResult>>& all_results,
+                              const std::vector<BackendSpec>& backends) {
+  constexpr double kPeakTolerance = 1.02;  // 2% clock-jitter headroom
+  int warnings = 0;
+  for (size_t b = 0; b < backends.size() && b < all_results.size(); ++b) {
+    double peak = GetDtypePeakTFLOPS(backends[b].backend);
+    for (size_t i = 0; i < all_results[b].size() && i < GetTokenSizes().size(); ++i) {
+      const auto& r = all_results[b][i];
+      size_t tokens = GetTokenSizes()[i];
+      if (r.real_total_flops + 0.5 < r.eff_total_flops) {
+        std::cout << "[WARNING] " << config_name << " " << backends[b].name << " M=" << tokens
+                  << ": real_total_flops (" << r.real_total_flops << ") < eff_total_flops (" << r.eff_total_flops
+                  << ") — padding model inconsistency (real must be >= effective)" << std::endl;
+        ++warnings;
+      }
+      double g1 = ComputeTFLOPS(r.real_gemm1_flops, r.gemm1_ms);
+      double g2 = ComputeTFLOPS(r.real_gemm2_flops, r.gemm2_ms);
+      double tot = ComputeTFLOPS(r.real_total_flops, r.total_ms);
+      if (g1 > peak * kPeakTolerance || g2 > peak * kPeakTolerance || tot > peak * kPeakTolerance) {
+        std::cout << "[WARNING] " << config_name << " " << backends[b].name << " M=" << tokens << ": Real TFLOPS ("
+                  << g1 << "/" << g2 << "/" << tot << ") exceeds dtype peak " << peak
+                  << " TFLOPS — padded-row model overestimates kernel work" << std::endl;
+        ++warnings;
+      }
+    }
+  }
+  if (warnings == 0) {
+    std::cout << "\n[" << config_name << "] cost-model sanity: all (backend, tokens) cells pass "
+              << "(real >= effective, real TFLOPS <= dtype peak)" << std::endl;
+  } else {
+    std::cout << "\n[" << config_name << "] cost-model sanity: " << warnings << " WARNING(S) — see above"
+              << std::endl;
+  }
+}
+
+#endif
 void PrintEffectiveBandwidth(const std::string& config_name, const std::vector<std::vector<BenchResult>>& all_results,
                              const std::vector<BackendSpec>& backends) {
   PrintPerfTable(config_name, "Effective Bandwidth", "GB/s", all_results, backends, [](const BenchResult& r) {
@@ -197,7 +247,13 @@ void PrintJitKernelTable(const std::string& config_name, const Fp4MoeTestConfig&
             });
 
   for (const auto& m : sorted_table) {
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    std::string dtype_str = (m.compute_dtype == llm_kernels::nvidia::humming::ComputeDtype::FP8)   ? "FP8"
+                            : (m.compute_dtype == llm_kernels::nvidia::humming::ComputeDtype::FP4) ? "FP4"
+                                                                                                   : "BF16";
+#else
     std::string dtype_str = (m.compute_dtype == llm_kernels::nvidia::humming::ComputeDtype::FP8) ? "FP8" : "BF16";
+#endif
     std::string blk_str = std::to_string(m.block_m) + "x" + std::to_string(m.block_n) + "x" + std::to_string(m.block_k);
     std::string tma_str = std::string(m.use_tma_a ? "1" : "0") + std::string(m.use_tma_b ? "1" : "0") +
                           std::string(m.use_tma_c ? "1" : "0") + std::string(m.use_tma_bs ? "1" : "0");

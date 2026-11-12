@@ -31,6 +31,10 @@ template <>
 struct IsHummingFp4MoeLayer<HummingFusedWfp4A16MoeLayer> : std::true_type {};
 template <>
 struct IsHummingFp4MoeLayer<HummingFusedWfp4Afp8MoeLayer> : std::true_type {};
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+template <>
+struct IsHummingFp4MoeLayer<HummingGroupedWfp4A4MoeLayer> : std::true_type {};
+#endif
 #endif
 
 template <typename LayerT>
@@ -103,19 +107,36 @@ struct RoutingStats {
 
 // ===========================================================================
 // Activation byte configuration per backend (fixes W4A8 bug).
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+// GEMM input activation: FP8 (1B) for W4A8, FP4 (0.5B + 1/32B sf) for W4A4,
+// BF16 (2B) for W4A16/marlin.  GEMM output: always BF16 (2B).
+#else
 // GEMM input activation: FP8 (1B) for W4A8, BF16 (2B) for W4A16/marlin.
 // GEMM output: always BF16 (2B).
+#endif
 // ===========================================================================
 struct ActivationByteConfig {
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  double act_in_bytes;   // GEMM input: 0.53125 (FP4), 1 (FP8) or 2 (BF16)
+#else
   double act_in_bytes;   // GEMM input: 1 (FP8) or 2 (BF16)
+#endif
   double act_out_bytes;  // GEMM output: 2 (BF16)
 };
 
 inline ActivationByteConfig GetActivationByteConfig(Fp4Backend backend) {
   constexpr double kBF16 = 2.0;
   constexpr double kFP8 = 1.0;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  constexpr double kFP4 = 0.5 + 1.0 / 32.0;  // packed e2m1 + m_major e8m0 sf byte
+#endif
   if (backend == Fp4Backend::kHummingW4A8) {
     return {kFP8, kBF16};
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  }
+  if (backend == Fp4Backend::kHummingW4A4 || backend == Fp4Backend::kHummingFusedW4A4) {
+    return {kFP4, kBF16};
+#endif
   }
   return {kBF16, kBF16};  // marlin, humming_w4a16
 }
@@ -123,17 +144,28 @@ inline ActivationByteConfig GetActivationByteConfig(Fp4Backend backend) {
 // ===========================================================================
 // Compute expert routing stats by replicating the layer's gating logic in torch.
 //
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+// Gating: scores = sqrt(softplus(gate)), then expert
+// When present, e_score_bias affects top-k selection but not top-k weights.
+// DeepSeek V4 does not provide this bias, so its routing uses the raw scores.
+#else
 // Gating: scores = sqrt(softplus(gate)), topk=6, largest=true.
 // This matches TopKSoftplusSqrt (validated by accuracy verification — cosine
 // similarity passes against the same logic in wfp4_moe_layer_test_ref.h).
+#endif
 //
 // TP: hit_counts[e] = count of all topk_ids == e across all M*topk pairs.
 // EP: only pairs where expert ∈ [0, E_local) are counted (rank 0's local
 //     experts). The layer's ExpertMap remaps non-local to -1; InvokeMoeAlignBlockSize
 //     with EP flag drops -1 entries. total_pairs reflects rank 0's actual work.
 // ===========================================================================
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+inline RoutingStats ComputeRoutingStats(const Fp4MoeTestConfig& cfg, size_t num_tokens, const torch::Tensor& gate_full,
+                                        const torch::Tensor& e_score_bias = {}) {
+#else
 inline RoutingStats ComputeRoutingStats(const Fp4MoeTestConfig& cfg, size_t num_tokens,
                                         const torch::Tensor& gate_full) {
+#endif
   RoutingStats rs;
   rs.num_tokens = num_tokens;
   rs.topk = cfg.topk();
@@ -147,12 +179,15 @@ inline RoutingStats ComputeRoutingStats(const Fp4MoeTestConfig& cfg, size_t num_
   // Slice gate to [0, M) and compute gating (same as ref.h GpuRefFp4MoeForward)
   auto gate_m = gate_full.slice(0, 0, M);
   auto gate_f32 = gate_m.to(torch::kFloat32);
-  torch::Tensor scores;
-  if (cfg.is_k3()) {
-    scores = torch::sigmoid(gate_f32);
-  } else {
-    scores = torch::sqrt(torch::nn::functional::softplus(gate_f32));
+  auto scores = torch::sqrt(torch::nn::functional::softplus(gate_f32));
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // Selection uses biased scores (matches layer + reference). Without the
+  // bias the hit counts — and everything derived from them (real padded
+  // pairs, waste rates, weight bytes) — are wrong.
+  if (e_score_bias.defined()) {
+    scores = scores + e_score_bias.to(torch::kFloat32).unsqueeze(0);
   }
+#endif
   auto topk_result = torch::topk(scores, topk, /*dim=*/-1, /*largest=*/true, /*sorted=*/true);
   auto topk_ids = std::get<1>(topk_result).to(torch::kInt64);  // [M, topk]
   auto flat_ids = topk_ids.reshape(-1);                        // [M*topk]
@@ -189,14 +224,35 @@ inline RoutingStats ComputeRoutingStats(const Fp4MoeTestConfig& cfg, size_t num_
 // Effective = without padding (actual useful computation).
 // Real = with block-size padding (what the GPU actually computes).
 //
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+// FLOPS (real): the GEMM pads each expert's row segment up to the launched
+// kernel's BLOCK_SHAPE_M (align kernel block size == kernel block_m; the
+// INDEXED scheduler computes m_blocks = CEIL_DIV(num_tokens_post_pad, block_m)
+// where num_tokens_post_pad is already a multiple of block_m, and the
+// GROUPED_CONTIGUOUS scheduler sums per-expert CEIL(tokens_e, block_m)). So
+// real GPU rows = sum_e ceil(hit_e / bs) * bs with bs = the kernel block_m
+// from MoePerfStats. (ncu HMMA/QMMA/OMMA instruction counting validates this
+// exactly; see .superpowers/sdd/fp4-moe-sm120a-plan/costmodel-report.md.)
+//
+#else
 // FLOPS:
+#endif
 //   GEMM1: 2 * pairs * K * (inter_per_rank * 2)   [fused gate+up]
 //   GEMM2: 2 * pairs * inter_per_rank * K
 //
 // Bytes:
 //   Weights: experts_accessed * dims * (kFp4Bytes + kScaleBytes) — same eff/real
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+//   Activations: pairs * dims * act_bytes — eff uses eff_pairs, real uses real_act_pairs
+#else
 //   Activations: pairs * dims * act_bytes — eff uses eff_pairs, real uses real_pairs
+#endif
 //   FP8 per-token scale (W4A8 only): pairs * 4 bytes
+//
+//   W4A4 (GROUPED_CONTIGUOUS) activation-byte padding is align-4 (the packed
+//   activation / scale buffers are laid out per align-4 expert segments), NOT
+//   block_m — GEMM tail rows past each segment are load-masked
+//   (current_shape_m), so block_m padding does not add activation traffic.
 // ===========================================================================
 inline void ComputeCostModel(const Fp4MoeTestConfig& cfg, const RoutingStats& rs, Fp4Backend backend, int32_t bs1,
                              int32_t bs2, BenchResult& br) {
@@ -212,13 +268,38 @@ inline void ComputeCostModel(const Fp4MoeTestConfig& cfg, const RoutingStats& rs
   bool is_w4a8 = (backend == Fp4Backend::kHummingW4A8);
   ActivationByteConfig act_cfg = GetActivationByteConfig(backend);
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // FLOPs padding block sizes: the GEMM kernel's block_m (bs1/bs2) for all
+  // humming backends (INDEXED and GROUPED_CONTIGUOUS both schedule per-expert
+  // tiles of block_m rows).
+  // Activation-byte padding block sizes: align-4 for W4A4 (expert-segment
+  // layout); same as FLOPs block size for W4A16/W4A8 (INDEXED sorted_ids
+  // layout is block_m padded).
+  int32_t act_bs1 = bs1;
+  int32_t act_bs2 = bs2;
+  if (backend == Fp4Backend::kHummingW4A4) {
+    act_bs1 = 4;
+    act_bs2 = 4;
+  } else if (backend == Fp4Backend::kHummingFusedW4A4) {
+    // Indexed MXFP4 loads only valid token/pair rows. It has no contiguous
+    // align-4 activation padding; sorted-list padding is load-masked.
+    act_bs1 = 1;
+    act_bs2 = 1;
+  }
+
+#endif
   // --- Per-expert padded counts ---
   double eff_pairs = static_cast<double>(rs.total_pairs);
   double real_pairs_g1 = 0.0;
   double real_pairs_g2 = 0.0;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  double real_act_pairs_g1 = 0.0;
+  double real_act_pairs_g2 = 0.0;
+#endif
   for (size_t e = 0; e < rs.experts_total; ++e) {
     int hit = rs.hit_counts[e];
     if (hit == 0) continue;
+    // FLOPs: pad to the GEMM kernel's block_m
     if (bs1 > 0) {
       real_pairs_g1 += static_cast<double>(((hit + bs1 - 1) / bs1) * bs1);
     } else {
@@ -228,6 +309,19 @@ inline void ComputeCostModel(const Fp4MoeTestConfig& cfg, const RoutingStats& rs
       real_pairs_g2 += static_cast<double>(((hit + bs2 - 1) / bs2) * bs2);
     } else {
       real_pairs_g2 += static_cast<double>(hit);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    }
+    // Activation bytes: pad to the activation layout's granularity
+    if (act_bs1 > 0) {
+      real_act_pairs_g1 += static_cast<double>(((hit + act_bs1 - 1) / act_bs1) * act_bs1);
+    } else {
+      real_act_pairs_g1 += static_cast<double>(hit);
+    }
+    if (act_bs2 > 0) {
+      real_act_pairs_g2 += static_cast<double>(((hit + act_bs2 - 1) / act_bs2) * act_bs2);
+    } else {
+      real_act_pairs_g2 += static_cast<double>(hit);
+#endif
     }
   }
 
@@ -248,10 +342,20 @@ inline void ComputeCostModel(const Fp4MoeTestConfig& cfg, const RoutingStats& rs
   double gemm2_wt = experts_accessed * Kd * N2 * (kFp4Bytes + kScaleBytes);
 
   // Activations: GEMM1 in=[pairs,K] out=[pairs,N1]; GEMM2 in=[pairs,N2] out=[pairs,K]
+  // (real activation traffic uses the activation-layout padding: block_m for
+  // INDEXED, align-4 segments for W4A4 GROUPED_CONTIGUOUS)
   double eff_g1_act = eff_pairs * Kd * act_cfg.act_in_bytes + eff_pairs * N1 * act_cfg.act_out_bytes;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  double real_g1_act = real_act_pairs_g1 * Kd * act_cfg.act_in_bytes + real_act_pairs_g1 * N1 * act_cfg.act_out_bytes;
+#else
   double real_g1_act = real_pairs_g1 * Kd * act_cfg.act_in_bytes + real_pairs_g1 * N1 * act_cfg.act_out_bytes;
+#endif
   double eff_g2_act = eff_pairs * N2 * act_cfg.act_in_bytes + eff_pairs * Kd * act_cfg.act_out_bytes;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  double real_g2_act = real_act_pairs_g2 * N2 * act_cfg.act_in_bytes + real_act_pairs_g2 * Kd * act_cfg.act_out_bytes;
+#else
   double real_g2_act = real_pairs_g2 * N2 * act_cfg.act_in_bytes + real_pairs_g2 * Kd * act_cfg.act_out_bytes;
+#endif
 
   // FP8 per-token scale (W4A8 only): one float per token-expert pair, inlined
   // into each GEMM's bytes (GEMM1 reads [pairs] scales, GEMM2 reads [pairs] scales).

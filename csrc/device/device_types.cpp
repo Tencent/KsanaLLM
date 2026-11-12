@@ -8,6 +8,8 @@
 namespace ksana_llm {
 
 size_t GetTypeSize(DataType dtype) {
+  KLLM_CHECK_WITH_INFO(dtype != TYPE_NVFP4_DS_MLA,
+                       "nvfp4_ds_mla is a page codec; use ComputeKeyValueHeadBytes, not a scalar size");
   static const std::unordered_map<DataType, size_t> type_map{
       {TYPE_INVALID, 0},
       {TYPE_BOOL, sizeof(bool)},

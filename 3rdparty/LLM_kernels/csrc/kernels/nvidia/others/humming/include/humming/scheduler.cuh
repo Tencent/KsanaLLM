@@ -156,7 +156,20 @@ public:
       __syncthreads();
 
       if constexpr (kIsGroupedContiguousGemm) {
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+        // KsanaLLM local change (source version 2, cache key "src2"): the last
+        // expert's token count comes from expert_layout[E] (already loaded
+        // into smem above) instead of params.shape_m. This lets the launcher
+        // pass a fixed 4-aligned upper bound as shape_m (the m_major input
+        // scale buffer stride) without knowing the exact contiguous row count
+        // on the host — eliminating a device->host sync from the MoE forward
+        // path. Behavior is identical to upstream whenever shape_m ==
+        // expert_layout[E] (the 0.1.13 reference contract).
+        ctx.smem.expert_tokens[kNumExperts - 1] =
+            ctx.smem.expert_offset[kNumExperts] - ctx.smem.expert_offset[kNumExperts - 1];
+#else
         ctx.smem.expert_tokens[kNumExperts - 1] = ctx.params.shape_m - ctx.smem.expert_offset[kNumExperts - 1];
+#endif
         PRAGMA_UNROLL
         for (uint32_t i = 0; i < CEIL_DIV(kNumExperts - 1, kNumThreads); i++) {
           uint32_t index = kNumThreads * i + threadIdx.x;

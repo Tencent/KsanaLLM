@@ -24,9 +24,17 @@ namespace ksana_llm {
 // ===========================================================================
 static const std::vector<BackendSpec>& MasterBackendSpecs() {
   static const std::vector<BackendSpec> kMaster = {
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      {Fp4Backend::kMarlin, "Marlin", "marlin", nullptr, 0.95f, false, false, false},
+      {Fp4Backend::kHummingW4A16, "HummingW4A16", "humming_w4a16", "w4a16", 0.95f, true, false, false},
+      {Fp4Backend::kHummingW4A8, "HummingW4A8", "humming_w4a8", "w4a8", 0.90f, true, true, false},
+      {Fp4Backend::kHummingFusedW4A4, "HummingFusedW4A4", "humming_fused_w4a4", "fused_w4a4", 0.88f, true, false, true},
+      {Fp4Backend::kHummingW4A4, "HummingGroupedW4A4", "humming_group_w4a4", "w4a4", 0.88f, true, false, true},
+#else
       {Fp4Backend::kMarlin, "Marlin", "marlin", nullptr, 0.95f, false, false},
       {Fp4Backend::kHummingW4A16, "HummingW4A16", "humming_w4a16", "w4a16", 0.95f, true, false},
       {Fp4Backend::kHummingW4A8, "HummingW4A8", "humming_w4a8", "w4a8", 0.90f, true, true},
+#endif
   };
   return kMaster;
 }
@@ -49,6 +57,10 @@ std::vector<BackendSpec> ParseRequestedBackends() {
     t.erase(std::remove_if(t.begin(), t.end(), ::isspace), t.end());
     std::transform(t.begin(), t.end(), t.begin(), ::tolower);
     if (t == spec.env_name) return true;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    // Legacy spelling remains a compatibility alias; the spec/logs use the canonical name.
+    if (spec.backend == Fp4Backend::kHummingW4A4 && t == "humming_w4a4") return true;
+#endif
     if (spec.alias != nullptr && t == spec.alias) return true;
     return false;
   };
@@ -347,6 +359,53 @@ ProcessedWeights ProcessWeightsHummingW4A8(const ProcessedWeights& base, const F
   return out;
 }
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+// Humming W4A4 (MXMMA): repack_weight_wgmma(FP4) + process_scales(FP4).
+// MX recipe — both sides symmetric per-32 E8M0, so no
+// process_mxfp4_w4a8_weight and no global_scale.
+//   w: [E, N, K/2] uint8 -> [E, K/64, N*8] uint32 (pack_size_k = 256/4 = 64)
+//   scales: [E, N, K/32] uint8 -> [E, K/128, N] uint32 (byte j = group 4w+j)
+ProcessedWeights ProcessWeightsHummingW4A4(const ProcessedWeights& base, const Fp4MoeTestConfig& cfg,
+                                           cudaStream_t stream) {
+  using llm_kernels::nvidia::humming::ComputeDtype;
+  using llm_kernels::nvidia::humming::process_scales;
+  using llm_kernels::nvidia::humming::repack_weight_wgmma;
+  size_t E = ComputeExpertsPerRank(cfg);
+  size_t N = ComputeInterPerRank(cfg);
+  size_t K = cfg.hidden_size();
+  int64_t N1 = static_cast<int64_t>(N * 2);
+  int64_t K1 = static_cast<int64_t>(K);
+
+  ProcessedWeights out;
+
+  // w1 (up_gate): [E, N1, K/2] uint8 -> [E, K/64, N1*8] uint32
+  out.w1 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT32,
+                  {E, static_cast<size_t>(K / 64), static_cast<size_t>(N1 * 8)});
+  repack_weight_wgmma(stream, base.w1.GetPtr<void>(), out.w1.GetPtr<void>(), static_cast<int64_t>(E), N1, K1,
+                      ComputeDtype::FP4);
+
+  out.w1_scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT32,
+                         {E, static_cast<size_t>(K / 128), static_cast<size_t>(N1)});
+  process_scales(stream, base.w1_scales.GetPtr<void>(), out.w1_scales.GetPtr<void>(), static_cast<int64_t>(E), N1, K1,
+                 32, ComputeDtype::FP4);
+  out.w1.weight_scales = &out.w1_scales;
+
+  // w2 (down): [E, K, N/2] uint8 -> [E, N/64, K*8] uint32
+  out.w2 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT32,
+                  {E, static_cast<size_t>(N / 64), static_cast<size_t>(K1 * 8)});
+  repack_weight_wgmma(stream, base.w2.GetPtr<void>(), out.w2.GetPtr<void>(), static_cast<int64_t>(E), K1,
+                      static_cast<int64_t>(N), ComputeDtype::FP4);
+
+  out.w2_scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT32,
+                         {E, static_cast<size_t>(N / 128), static_cast<size_t>(K1)});
+  process_scales(stream, base.w2_scales.GetPtr<void>(), out.w2_scales.GetPtr<void>(), static_cast<int64_t>(E), K1,
+                 static_cast<int64_t>(N), 32, ComputeDtype::FP4);
+  out.w2.weight_scales = &out.w2_scales;
+
+  return out;
+}
+
+#endif
 // ===========================================================================
 // Deep-copy a Tensor (allocates new buffer + cudaMemcpy)
 // ===========================================================================
@@ -383,7 +442,12 @@ std::vector<std::any> BuildMoeParams(const Fp4MoeTestConfig& cfg, size_t max_tok
   p.topk_method = std::string("noaux_tc");
   p.norm_topk_prob = true;
   p.routed_scaling_factor = cfg.routed_scaling_factor();
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // V4.1 uses correction bias; V4 does not.
+  p.use_e_score_correction_bias = cfg.use_e_score_correction_bias();
+#else
   p.use_e_score_correction_bias = true;
+#endif
   p.enable_full_shared_expert = false;
   p.fp8_weight_dtype = DataType::TYPE_INVALID;
   p.int_weight_dtype = DataType::TYPE_FP4_E2M1FN_x2;
@@ -392,8 +456,6 @@ std::vector<std::any> BuildMoeParams(const Fp4MoeTestConfig& cfg, size_t max_tok
   p.swiglu_limit = cfg.swiglu_limit();
   p.num_hash_layers = 0;
   p.vocab_size = 0;
-  p.situ_beta = cfg.situ_beta();
-  p.situ_linear_beta = cfg.situ_linear_beta();
   return {p};
 }
 
@@ -412,6 +474,14 @@ std::unique_ptr<BaseLayer> CreateLayer(Fp4Backend backend, const std::vector<std
     case Fp4Backend::kHummingW4A8:
       runtime_config.fp4_moe_backend = FP4_MOE_BACKEND_TYPE::FP4HummingW4A8;
       break;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    case Fp4Backend::kHummingFusedW4A4:
+      runtime_config.fp4_moe_backend = FP4_MOE_BACKEND_TYPE::FP4HummingFusedW4A4;
+      break;
+    case Fp4Backend::kHummingW4A4:
+      runtime_config.fp4_moe_backend = FP4_MOE_BACKEND_TYPE::FP4HummingW4A4;
+      break;
+#endif
     case Fp4Backend::kTriton:
       break;  // unused
   }
@@ -426,6 +496,14 @@ std::unique_ptr<BaseLayer> CreateLayer(Fp4Backend backend, const std::vector<std
       break;
     case Fp4Backend::kHummingW4A8:
       layer = std::make_unique<HummingFusedWfp4Afp8MoeLayer>();
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      break;
+    case Fp4Backend::kHummingFusedW4A4:
+      layer = std::make_unique<HummingFusedWfp4A4MoeLayer>();
+      break;
+    case Fp4Backend::kHummingW4A4:
+      layer = std::make_unique<HummingGroupedWfp4A4MoeLayer>();
+#endif
       break;
     case Fp4Backend::kTriton:
       break;  // unused
@@ -454,20 +532,21 @@ std::unique_ptr<BaseLayer> CreateLayer(Fp4Backend backend, const std::vector<std
 // Returns persistent_inputs with weights in [2] and [3], scale pointers bound.
 // Activation slots [0] and [1] are left empty — caller fills them per iteration.
 // ===========================================================================
-std::vector<Tensor> SetupPersistentInputs(const ProcessedWeights& pw, Fp4Backend backend, cudaStream_t stream) {
+std::vector<Tensor> SetupPersistentInputs(ProcessedWeights& pw, Fp4Backend backend, cudaStream_t stream) {
   std::vector<Tensor> inputs(4);
 
   // Deep-copy weight tensors into inputs so they have independent ownership
   DeepCopyTensorInto(pw.w1, inputs[2], stream);
   DeepCopyTensorInto(pw.w2, inputs[3], stream);
 
-  // Bind scale pointers (point to ProcessedWeights' scale tensors, which must
-  // remain alive for the lifetime of `inputs`)
-  inputs[2].weight_scales = pw.w1.weight_scales;
-  inputs[3].weight_scales = pw.w2.weight_scales;
+  // Bind to the final owner: copying/assigning ProcessedWeights leaves the
+  // weight's embedded scale pointer referring to the source object's member.
+  // pw must remain alive for the lifetime of inputs.
+  inputs[2].weight_scales = &pw.w1_scales;
+  inputs[3].weight_scales = &pw.w2_scales;
   if (backend == Fp4Backend::kHummingW4A8) {
-    inputs[2].weight_global_scale = const_cast<Tensor*>(&pw.w1_global_scale);
-    inputs[3].weight_global_scale = const_cast<Tensor*>(&pw.w2_global_scale);
+    inputs[2].weight_global_scale = &pw.w1_global_scale;
+    inputs[3].weight_global_scale = &pw.w2_global_scale;
   }
   return inputs;
 }

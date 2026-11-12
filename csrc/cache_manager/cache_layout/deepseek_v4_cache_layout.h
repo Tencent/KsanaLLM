@@ -54,6 +54,13 @@ inline void ComputeIndexerCacheSize(const BaseModelConfig& model_config, size_t 
 // The caller is responsible for dividing by compress_ratio to obtain the compressed size.
 inline size_t ComputeKeyValueHeadBytes(const BaseModelConfig& model_config, const DataType& mla_kv_cache_dtype,
                                        size_t block_token_num) {
+  if (mla_kv_cache_dtype == TYPE_NVFP4_DS_MLA) {
+    KLLM_CHECK_WITH_INFO(model_config.dsv4_attn && model_config.size_per_head == 512 &&
+                             model_config.dsv4_attn->qk_rope_head_dim == 64,
+                         "NVFP4 DS MLA requires 448+64 geometry");
+    // The footer is per PAGE, not interleaved per token: [B*352][B*32].
+    return block_token_num * size_t{384};
+  }
   if (mla_kv_cache_dtype == TYPE_FP8_DS_MLA) {
     constexpr size_t QUANT_BLOCK_SIZE = 64;
     const uint32_t qk_nope_head_dim =

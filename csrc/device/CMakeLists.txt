@@ -72,12 +72,34 @@ target_link_libraries(device PUBLIC
 )
 
 if(WITH_CUDA)
-  set_target_properties(device PROPERTIES CUDA_SEPARABLE_COMPILATION ON 
+  set_target_properties(device PROPERTIES CUDA_SEPARABLE_COMPILATION ON
   CUDA_RESOLVE_DEVICE_SYMBOLS ON
     POSITION_INDEPENDENT_CODE ON)
+  # device is embedded in both torch_serving and global_cache_connector.
+  # Keep nvcc's device-link registration functions local to each shared object;
+  # ELF interposition otherwise registers only one copy's host kernel addresses.
+  if((HAS_SM120 OR HAS_SM120A) AND UNIX AND NOT APPLE)
+    set(cuda_registration_map "${CMAKE_CURRENT_BINARY_DIR}/cuda_registration.map")
+    file(GENERATE OUTPUT "${cuda_registration_map}" CONTENT
+      "{\n  local:\n    __cudaRegisterLinkedBinary*;\n    __fatbinwrap*;\n};\n")
+    target_link_options(device INTERFACE "LINKER:--version-script,${cuda_registration_map}")
+    set_property(TARGET device APPEND PROPERTY INTERFACE_LINK_DEPENDS "${cuda_registration_map}")
+  endif()
   target_include_directories(device PRIVATE ${TORCH_INCLUDE_DIRS})
   if(ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
     target_include_directories(device PRIVATE ${DEEPGEMM_INCLUDE_DIRS})
+    if((HAS_SM120 OR HAS_SM120A))
+    # deep_jit requires C++20 and std::format. Keep the rest of the project
+    # at C++17; source-level CUDA_STANDARD does not override the target standard.
+    # Use the configured CUDA host compiler, or the project's C++ compiler.
+    set(DEEPGEMM_HOST_COMPILER "${CMAKE_CXX_COMPILER}")
+    if(CMAKE_CUDA_HOST_COMPILER)
+      set(DEEPGEMM_HOST_COMPILER "${CMAKE_CUDA_HOST_COMPILER}")
+    endif()
+    set_source_files_properties(nvidia/deepseek_deepgemm_bridge.cu PROPERTIES
+        COMPILE_OPTIONS "-std=c++20;-ccbin=${DEEPGEMM_HOST_COMPILER}"
+        COMPILE_DEFINITIONS FMT_CONSTEVAL=constexpr)
+    endif()
     target_compile_definitions(device PRIVATE
       DEEPGEMM_LIBRARY_ROOT_PATH="${DEEPGEMM_LIBRARY_ROOT_PATH}"
       DEEPGEMM_CUDA_HOME="${CUDA_TOOLKIT_ROOT_DIR}")

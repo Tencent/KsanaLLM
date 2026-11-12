@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <string>
 #include <vector>
 
 #include "device/device_context_impl.h"
@@ -23,6 +24,14 @@ class NvidiaDeviceContextExtension {
   cudaMemPool_t& GetMemoryPool() { return memory_pool_; }
 
   ncclUniqueId& GetNCCLUniqueID() { return nccl_uid_; }
+
+  // Opaque identity of the existing node communication group. Reuse it for
+  // startup file coordination without a launcher-specific environment variable.
+  // A context without completed NCCL initialization cannot safely cooperate.
+  std::string GetNCCLGroupKey() const {
+    if (!init_done_.load(std::memory_order_acquire)) return {};
+    return std::string(nccl_uid_.internal, sizeof(nccl_uid_.internal));
+  }
 
   NCCLParam& GetNCCLParam() {
     while (!init_done_.load(std::memory_order_relaxed)) {

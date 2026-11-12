@@ -26,7 +26,7 @@ if(WITH_CUDA)
     llm_kernels_nvidia_kernel_mixture_of_experts llm_kernels_nvidia_kernel_moe_utils
     llm_kernels_nvidia_kernel_blockwise_gemm llm_kernels_nvidia_utils
     llm_kernels_nvidia_kernel_flash_mla llm_kernels_nvidia_kernel_expand
-    llm_kernels_nvidia_kernel_flash_sparse_mla llm_kernels_nvidia_kernel_gather
+    llm_kernels_nvidia_kernel_flash_sparse_mla llm_kernels_nvidia_kernel_flashinfer_sparse_mla_v2 llm_kernels_nvidia_kernel_gather
     llm_kernels_nvidia_kernel_grouped_topk llm_kernels_nvidia_kernel_vllm_topk_softplus_sqrt
     llm_kernels_nvidia_kernel_sglang_topk_softplus_sqrt llm_kernels_nvidia_kernel_machete
     llm_kernels_nvidia_kernel_moe_wna16 llm_kernels_nvidia_kernel_dequant llm_kernels_nvidia_kernel_dequant_fp4
@@ -51,6 +51,10 @@ if(WITH_CUDA)
 
   if(TARGET llm_kernels_nvidia_kernel_humming)
     list(APPEND nvidia_kernels_LIBS llm_kernels_nvidia_kernel_humming)
+  endif()
+  if(HAS_SM120 OR HAS_SM120A)
+    list(APPEND nvidia_kernels_LIBS llm_kernels_nvidia_kernel_humming_fp4_moe_ops)
+    list(APPEND nvidia_kernels_LIBS llm_kernels_nvidia_kernel_dsv4_sparse_idx)
   endif()
 endif()
 

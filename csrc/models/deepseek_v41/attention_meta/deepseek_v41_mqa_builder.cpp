@@ -7,6 +7,9 @@
 #include <algorithm>
 
 #include "device/device_utils.h"
+#if (defined(HAS_SM120) || defined(HAS_SM120A)) && defined(ENABLE_CUDA)
+#  include "csrc/kernels/nvidia/dsv4_sparse_idx/dsv4_sparse_idx.h"
+#endif
 #include "models/deepseek_v4/attention_meta/prepare_dsv4_mqa_meta_dispatch.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
@@ -118,6 +121,28 @@ void PrepareV41BlockIndices(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttention
       /*c128_block_indices_stride=*/0,
       /*fill_topk_with_stride=*/is_flash, /*noncausal=*/false,
       config.context->device->GetH2DStream());
+#if (defined(HAS_SM120) || defined(HAS_SM120A)) && defined(ENABLE_CUDA)
+  if (mqa_shared.reuse_sm120_swa_metadata) {
+    const auto& shape = mqa_meta.swa_block_indices_tensor.shape;
+    const size_t rows = shape[0];
+    const size_t width = shape[1];
+    // The source cursor is in int32 elements, not rows. It covers all groups.
+    const size_t offset = mqa_shared.swa_block_indices_tensor.shape[0] - rows * width;
+    KLLM_CHECK_WITH_INFO(offset + rows * width <= mqa_shared.sm120_swa_indices_tensor.GetElementNumber(),
+                         "SM120 SWA index views exceed shared storage");
+    mqa_meta.sm120_swa_indices_tensor = mqa_shared.sm120_swa_indices_tensor.GetView(shape, offset);
+    const size_t row_offset = mqa_shared.raw_out_loc_tensor.shape[0] - rows;
+    KLLM_CHECK_WITH_INFO(row_offset + rows <= mqa_shared.sm120_swa_lengths_tensor.GetElementNumber(),
+                         "SM120 SWA length views exceed shared storage");
+    mqa_meta.sm120_swa_lengths_tensor = mqa_shared.sm120_swa_lengths_tensor.GetView({rows}, row_offset);
+    auto& stream = config.context->device->GetH2DStream();
+    MemcpyAsync(mqa_meta.sm120_swa_indices_tensor.GetPtr<void>(), mqa_meta.swa_block_indices_tensor.GetPtr<void>(),
+                rows * width * sizeof(int32_t), MEMCPY_DEVICE_TO_DEVICE, stream);
+    llm_kernels::nvidia::ConvertSwaIndicesToPrefixValid(
+        mqa_meta.sm120_swa_indices_tensor.GetPtr<int32_t>(), static_cast<int>(rows), static_cast<int>(width),
+        mqa_meta.sm120_swa_lengths_tensor.GetPtr<int32_t>(), stream.Get());
+  }
+#endif
 }
 
 void AssignV41TileSchedulerAndNumSplits(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttentionMeta& mqa_shared,

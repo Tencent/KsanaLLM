@@ -134,7 +134,12 @@ class FusedQNormRopeKVInsertTest : public NvidiaTestSuitBase {
   // page_stride = kTokenDataBytes * page_size + 8 * page_size (data + scales)
   static constexpr int64_t kPageStride = static_cast<int64_t>(kTokenDataBytes) * kPageSize + 8 * kPageSize;
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  void TestCorrectness(int num_tokens, int num_heads_q, int q_out_stride_heads = kMinNumHeads,
+                       bool in_place = false) {
+#else
   void TestCorrectness(int num_tokens, int num_heads_q) {
+#endif
     const float eps = 1e-6f;
     const int max_pos = 128;
 
@@ -180,8 +185,13 @@ class FusedQNormRopeKVInsertTest : public NvidiaTestSuitBase {
     BufferMeta d_cos_sin = CreateBuffer<__nv_bfloat16>(MEMORY_GPU, {h_cos_sin_bf16.size()});
     BufferMeta d_positions = CreateBuffer<int64_t>(MEMORY_GPU, {static_cast<size_t>(num_tokens)});
     BufferMeta d_raw_out_loc = CreateBuffer<int32_t>(MEMORY_GPU, {static_cast<size_t>(num_tokens)});
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    BufferMeta d_expanded_q = in_place ? d_q :
+        CreateBuffer<__nv_bfloat16>(MEMORY_GPU, {static_cast<size_t>(num_tokens * q_out_stride_heads * kHeadDim)});
+#else
     BufferMeta d_expanded_q =
         CreateBuffer<__nv_bfloat16>(MEMORY_GPU, {static_cast<size_t>(num_tokens * kMinNumHeads * kHeadDim)});
+#endif
     BufferMeta d_cache = CreateBuffer<uint8_t>(MEMORY_GPU, {cache_elems});
 
     CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(d_q.data_ptr, h_q_bf16.data(), d_q.buf_size, cudaMemcpyHostToDevice));
@@ -198,11 +208,19 @@ class FusedQNormRopeKVInsertTest : public NvidiaTestSuitBase {
         reinterpret_cast<__nv_bfloat16*>(d_q.data_ptr), reinterpret_cast<__nv_bfloat16*>(d_kv.data_ptr),
         d_expanded_q.data_ptr, d_cache.data_ptr, reinterpret_cast<int64_t*>(d_positions.data_ptr),
         reinterpret_cast<__nv_bfloat16*>(d_cos_sin.data_ptr), reinterpret_cast<int32_t*>(d_raw_out_loc.data_ptr), eps,
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+        num_tokens, num_heads_q, kPageStride, kPageBits, /*q_head_norm=*/true, stream, q_out_stride_heads);
+#else
         num_tokens, num_heads_q, kPageStride, kPageBits, /*q_head_norm=*/true, stream);
+#endif
     CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
 
     // ── Copy results back ──
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    std::vector<__nv_bfloat16> h_expanded_q(num_tokens * q_out_stride_heads * kHeadDim);
+#else
     std::vector<__nv_bfloat16> h_expanded_q(num_tokens * kMinNumHeads * kHeadDim);
+#endif
     std::vector<uint8_t> h_cache(cache_elems);
     CHECK_NVIDIA_CUDA_ERROR(
         cudaMemcpy(h_expanded_q.data(), d_expanded_q.data_ptr, d_expanded_q.buf_size, cudaMemcpyDeviceToHost));
@@ -217,7 +235,11 @@ class FusedQNormRopeKVInsertTest : public NvidiaTestSuitBase {
         float expected[kHeadDim];
         cpu_q_branch(q_head_in, cos_sin, eps, expected);
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+        const __nv_bfloat16* actual_ptr = &h_expanded_q[(t * q_out_stride_heads + h) * kHeadDim];
+#else
         const __nv_bfloat16* actual_ptr = &h_expanded_q[(t * kMinNumHeads + h) * kHeadDim];
+#endif
         for (int d = 0; d < kHeadDim; ++d) {
           float actual_f = __bfloat162float(actual_ptr[d]);
           EXPECT_NEAR(actual_f, expected[d], 1e-2f) << "Q mismatch at token=" << t << " head=" << h << " dim=" << d;
@@ -260,7 +282,11 @@ class FusedQNormRopeKVInsertTest : public NvidiaTestSuitBase {
     // ── Cleanup ──
     DeleteBuffer(d_q);
     DeleteBuffer(d_kv);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    if (!in_place) DeleteBuffer(d_expanded_q);
+#else
     DeleteBuffer(d_expanded_q);
+#endif
     DeleteBuffer(d_cache);
     DeleteBuffer(d_positions);
     DeleteBuffer(d_cos_sin);
@@ -277,6 +303,16 @@ TEST_F(FusedQNormRopeKVInsertTest, SingleToken) { TestCorrectness(/*num_tokens=*
 TEST_F(FusedQNormRopeKVInsertTest, MultiToken) { TestCorrectness(/*num_tokens=*/4, /*num_heads_q=*/8); }
 
 TEST_F(FusedQNormRopeKVInsertTest, MaxHeads) { TestCorrectness(/*num_tokens=*/2, /*num_heads_q=*/64); }
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+
+TEST_F(FusedQNormRopeKVInsertTest, NativeSm120Heads) {
+  TestCorrectness(/*num_tokens=*/4, /*num_heads_q=*/16, /*q_out_stride_heads=*/16);
+}
+
+TEST_F(FusedQNormRopeKVInsertTest, NativeSm120HeadsInPlace) {
+  TestCorrectness(/*num_tokens=*/4, /*num_heads_q=*/16, /*q_out_stride_heads=*/16, /*in_place=*/true);
+}
+#endif
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Performance test (disabled by default)

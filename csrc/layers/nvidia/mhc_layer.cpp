@@ -3,6 +3,8 @@
 ==============================================================================*/
 
 #include "layers/mhc_layer.h"
+#include <algorithm>
+#include <iterator>
 
 #include "csrc/kernels/nvidia/dspark/dspark.h"
 #include "csrc/kernels/nvidia/expand/expand.h"
@@ -30,15 +32,18 @@ Status MhcLayer::Init(const std::vector<std::any>& parameters, const RuntimeConf
 }
 
 size_t MhcLayer::GetMhcPreNumSplits(int token_num, int hc_hidden_dim) {
+  const int sm_count = llm_kernels::utils::GetSMCount();
+  const int sm_version = context_->device->ext->GetComputeCapacity();
   constexpr int block_m = 64, block_k = 64;
   const int grid_size = std::max(1, (token_num + block_m - 1) / block_m);
   const int num_block_k = (hc_hidden_dim + block_k - 1) / block_k;
-  const int num_splits = std::max(1, std::min(llm_kernels::utils::GetSMCount() / grid_size, num_block_k / 4));
-  // Round down to nearest supported num_splits.
-  constexpr size_t supported_num_splits[] = {1, 2, 16, 32, 64};
-  auto it = std::upper_bound(std::begin(supported_num_splits), std::end(supported_num_splits),
-                             static_cast<size_t>(num_splits));
-  return *(--it);
+  const size_t target = std::max(1, std::min(sm_count / grid_size, num_block_k / 4));
+  constexpr size_t supported[] = {1, 2, 16, 32, 64};
+  if (sm_version == 120) {
+    const auto it = std::lower_bound(std::begin(supported), std::end(supported), target);
+    return it == std::end(supported) ? supported[4] : *it;
+  }
+  return *std::prev(std::upper_bound(std::begin(supported), std::end(supported), target));
 }
 
 // PreForwardWithNormT: Down-project + fused RMSNorm

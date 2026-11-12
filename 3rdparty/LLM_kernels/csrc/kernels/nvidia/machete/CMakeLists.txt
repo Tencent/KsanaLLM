@@ -59,22 +59,29 @@ if(NEED_REGENERATE)
   message(STATUS "Regenerating machete kernels...")
   
   # NOTE(karlluo): setup cutlass python environment refer to: https://github.com/NVIDIA/cutlass/tree/main/python#installation
-  execute_process(
-    WORKING_DIRECTORY ${3RDPARTY_DIR}/c3x/cutlass
-    COMMAND ${Python3_EXECUTABLE} -m pip install -e .
-    RESULT_VARIABLE _CUTLASS_LIBRARY_SUCCESS)
+  if(HAS_SM120 OR HAS_SM120A)
+    # Resolve the pinned local Python package without changing the environment.
+    set(_CUTLASS_GENERATOR ${CMAKE_COMMAND} -E env
+        "PYTHONPATH=${3RDPARTY_DIR}/c3x/cutlass/python:$ENV{PYTHONPATH}" ${Python3_EXECUTABLE})
+  else()
+    execute_process(
+      WORKING_DIRECTORY ${3RDPARTY_DIR}/c3x/cutlass
+      COMMAND ${Python3_EXECUTABLE} -m pip install -e .
+      RESULT_VARIABLE _CUTLASS_LIBRARY_SUCCESS)
 
-  if(NOT _CUTLASS_LIBRARY_SUCCESS MATCHES 0)
-    message(
-      FATAL_ERROR
-        "Failed to set up the CUTLASS library due to ${_CUTLASS_LIBRARY_SUCCESS}."
-    )
+    if(NOT _CUTLASS_LIBRARY_SUCCESS MATCHES 0)
+      message(
+        FATAL_ERROR
+          "Failed to set up the CUTLASS library due to ${_CUTLASS_LIBRARY_SUCCESS}."
+      )
+    endif()
+    set(_CUTLASS_GENERATOR ${Python3_EXECUTABLE})
   endif()
 
   # 生成内核代码
   execute_process(
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/
-    COMMAND ${Python3_EXECUTABLE} generate.py --output_dir
+    COMMAND ${_CUTLASS_GENERATOR} generate.py --output_dir
             ${INSTANTIATION_GENERATION_DIR}
     RESULT_VARIABLE _KERNEL_GEN_SUCCESS)
 

@@ -97,7 +97,9 @@ enum MoeComputeBackend {
   TRITON_MOE_BACKEND,
   HUMMING_W4A16_MOE_BACKEND,
   HUMMING_W4A8_MOE_BACKEND,
-  HPC_MOE_BACKEND
+  HUMMING_W4A4_MOE_BACKEND,
+  HPC_MOE_BACKEND,
+  HUMMING_FUSED_W4A4_MOE_BACKEND
 };
 
 inline std::string GetMoeComputeBackendString(MoeComputeBackend moe_compute_backend) {
@@ -108,6 +110,8 @@ inline std::string GetMoeComputeBackendString(MoeComputeBackend moe_compute_back
       {TRITON_MOE_BACKEND, "triton_moe"},
       {HUMMING_W4A16_MOE_BACKEND, "humming_w4a16_moe"},
       {HUMMING_W4A8_MOE_BACKEND, "humming_w4a8_moe"},
+      {HUMMING_W4A4_MOE_BACKEND, "humming_group_w4a4_moe"},
+      {HUMMING_FUSED_W4A4_MOE_BACKEND, "humming_fused_w4a4_moe"},
       {HPC_MOE_BACKEND, "hpc_moe"}};
   return moe_compute_backend_map.count(moe_compute_backend) ? moe_compute_backend_map.at(moe_compute_backend)
                                                             : "Unknown";

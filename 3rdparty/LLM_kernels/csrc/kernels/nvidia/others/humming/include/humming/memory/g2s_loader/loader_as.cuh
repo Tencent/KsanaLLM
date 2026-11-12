@@ -25,7 +25,7 @@ private:
   static constexpr bool kIsGroupScale = kHasInputScale && Ctx::kInputScaleGroupSize > 0;
   static constexpr bool kUseMxScale = kUseMxmma && kIsGroupScale;
   static constexpr bool kMMajorInputScale = Ctx::kUseMMajorInputScale && kIsGroupScale;
-  static_assert(!kMMajorInputScale || !kIsIndexedGemm);
+  static_assert(!kMMajorInputScale || !kIsIndexedGemm || kUseMxScale);
   static constexpr bool kUseTma = Ctx::kUseTmaAS && kHasInputScale && !kIsIndexedGemm;
   static_assert(!kUseTma || kMMajorInputScale || kIsChannelScale || kUseMxmma);
   static constexpr uint32_t kGroupSize = kIsGroupScale ? Ctx::kInputScaleGroupSize : ProblemShape::K;
@@ -73,13 +73,38 @@ public:
   CUDA_INLINE void load(void *smem_ptr, void *mbar_ptr) {
     counter = kLoadsPerGroup != 1 ? (counter + 1) % kLoadsPerGroup : 0;
     if constexpr (kUseMxScale) {
-      if constexpr (kUseTma) load_mx_tma(smem_ptr, mbar_ptr);
+      if constexpr (kIsIndexedGemm)
+        load_mx_indexed(smem_ptr);
+      else if constexpr (kUseTma)
+        load_mx_tma(smem_ptr, mbar_ptr);
       else if constexpr (kMMajorInputScale) load_mx_legacy_m_major(smem_ptr);
       else load_mx_legacy(smem_ptr);
     } else if constexpr (kUseTma) load_tma(smem_ptr, mbar_ptr);
     else if constexpr (kMMajorInputScale) load_legacy_m_major(smem_ptr);
     else load_legacy(smem_ptr);
     if constexpr (kShouldAdvance) advance();
+  }
+
+  // MX scales are packed four E8M0 bytes per uint32. INDEXED must
+  // gather the same source row as A (GEMM1 divides pair IDs by top_k).
+  // Shared scales remain word-major for S2RMemoryLoaderAS::load_sf.
+  CUDA_INLINE void load_mx_indexed(void *smem_ptr) {
+    constexpr uint32_t kWords = CEIL_DIV(kNumGroups, 4);
+    constexpr uint32_t kInts = BlockShape::M * kWords;
+    auto *dst = reinterpret_cast<uint32_t *>(smem_ptr);
+    PRAGMA_UNROLL
+    for (uint32_t i = 0; i < CEIL_DIV(kInts, kNumLoadThreads); ++i) {
+      uint32_t idx = i * kNumLoadThreads + ctx.load_thread_id();
+      if (idx < kInts) {
+        uint32_t row = ctx.smem.rd_row_index[idx % BlockShape::M];
+        bool valid = row < shape_m;
+        uint32_t safe_row = valid ? row : 0;
+        uint32_t word = idx / BlockShape::M;
+        uint32_t offset =
+            kMMajorInputScale ? word * total_shape_m + safe_row : safe_row * CEIL_DIV(kProblemNumGroups, 4) + word;
+        legacy_load_zfill<kUseCpAsync>(gmem_ptr + offset, dst + idx, valid);
+      }
+    }
   }
 
   CUDA_INLINE void load_mx_legacy(void *smem_ptr) {
@@ -262,7 +287,11 @@ public:
         gmem_ptr = gmem_ptr_raw + ((row_offset * kProblemNumGroups) + col_offset);
       }
     } else {
-      gmem_ptr = gmem_ptr_raw + col_offset;
+      if constexpr (kUseMxScale) {
+        gmem_ptr = gmem_ptr_raw + (col_offset / 4) * (kMMajorInputScale ? total_shape_m : 1);
+      } else {
+        gmem_ptr = gmem_ptr_raw + col_offset;
+      }
 
       PRAGMA_UNROLL
       for (uint32_t i = 0; i < kRowLoadIters; i++) {

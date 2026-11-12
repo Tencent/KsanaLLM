@@ -75,6 +75,10 @@ class HummingFusedWfp4A16MoeLayer : public BaseMoeLayer {
   static const std::deque<llm_kernels::nvidia::humming::KernelMeta>* GetJitKernelTable();
 
  private:
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+  friend struct HummingW4A16WorkspaceTestPeer;
+  static size_t AlignWorkspaceBytes(size_t numel, size_t experts, size_t block_m);
+#  endif
   template <typename T>
   Status InitT(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                std::shared_ptr<Context> context, int rank);
@@ -109,7 +113,16 @@ class HummingFusedWfp4A16MoeLayer : public BaseMoeLayer {
     int32_t block_m = 0;
     int32_t required_block_m = 0;  // >0 when meta is null → block_m-based fallback search
   };
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // size_m: profiled-schedule lookup key (token units for GEMM1, pair units for
+  // GEMM2 — matches the profiling buckets; do NOT multiply by topk here).
+  // heuristic_size_m: key for the heuristic fallback (get_kernel_block_m), aligned
+  // with upstream humming's valid_shape_m (launcher.cpp: shape_m * top_k for
+  // INDEXED): tokens*topk for GEMM1, rows for GEMM2.
+  GemmMetaSelection SelectGemmMeta(int64_t size_n, int64_t size_k, int64_t size_m, int64_t heuristic_size_m) const;
+#else
   GemmMetaSelection SelectGemmMeta(int64_t size_n, int64_t size_k, int64_t size_m) const;
+#endif
 
   // --- Profiling event infrastructure ---
   // 18 markers covering the full Forward pipeline with no gaps:
@@ -208,7 +221,8 @@ class HummingFusedWfp4A16MoeLayer : public BaseMoeLayer {
   // Profile all token buckets for one GEMM shape, returning size_m→KernelMeta* schedule.
   HummingMoeSearchStatus::ProfiledSchedule ProfileAllBuckets(int64_t n, int64_t k, int64_t e, int64_t top_k,
                                                              size_t warmup, size_t profile_iters,
-                                                             int64_t size_m_multiplier);
+                                                             int64_t size_m_multiplier, int shard_rank = -1,
+                                                             int shard_world_size = 1);
 
  protected:
   bool set_workspace_buffer_info_ = true;
@@ -219,6 +233,7 @@ class HummingFusedWfp4A16MoeLayer : public BaseMoeLayer {
 
   // Profiling iteration count (read once from QUANT_PROFILE env in Init).
   // When 0, profiling is disabled and only heuristic kernels are compiled.
+  HummingMoeSearchStatus::Schedule search_schedules_[2];
   size_t profile_iters_ = 15;
   size_t warmup_iters_ = 5;
   size_t profile_m_thresh1_ = 512;  // rep_m above this → reduced iters (2/3 of profile_iters)

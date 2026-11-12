@@ -521,7 +521,14 @@ struct ParallelismBasicConfig {
 
 enum W4AFP8_MOE_BACKEND { Default = 0, GroupTriton = 1, TensorTriton = 2 };
 
-enum FP4_MOE_BACKEND_TYPE { FP4Triton = 0, FP4Marlin = 1, FP4HummingW4A16 = 2, FP4HummingW4A8 = 3 };
+enum FP4_MOE_BACKEND_TYPE {
+  FP4Triton = 0,
+  FP4Marlin = 1,
+  FP4HummingW4A16 = 2,
+  FP4HummingW4A8 = 3,
+  FP4HummingW4A4 = 4,
+  FP4HummingFusedW4A4 = 5
+};
 
 // The communication mode for MoE all-to-all dispatch/combine.
 enum class MoeAllToAllMode {

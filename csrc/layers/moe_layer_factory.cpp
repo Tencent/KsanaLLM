@@ -15,6 +15,8 @@
 #  include "layers/fp8_matmul_layer.h"
 #  include "layers/fp8_moe_layer.h"
 #  include "layers/humming_fused_wfp4a16_moe_layer.h"
+#  include "layers/humming_fused_wfp4a4_moe_layer.h"
+#  include "layers/humming_grouped_wfp4a4_moe_layer.h"
 #  include "layers/humming_fused_wfp4afp8_moe_layer.h"
 #  include "layers/machete_matmul_layer.h"
 #  include "layers/marlin_fused_wfp4a16_moe_layer.h"
@@ -114,6 +116,17 @@ MoeLayerFactory::MoeLayerFactory(const RuntimeConfig& runtime_config, const int 
       &MoeLayerFactory::BuildLayer<HummingFusedWfp4Afp8MoeLayer>;
   builder_map_[{TYPE_FP4_E2M1FN_x2, TYPE_BF16, TYPE_BF16, MOE_QUANT_GPTQ, HUMMING_W4A8_MOE_BACKEND}] =
       &MoeLayerFactory::BuildLayer<HummingFusedWfp4Afp8MoeLayer>;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+
+  // for deepseek v4 FP4 MoE experts — Humming W4A4 path (MXMMA, FP4 activations)
+  // Activations stay BF16 at the layer boundary; the layer quantizes them to FP4
+  // internally (fused SiluAndMul + FP4 quant), so the key matches the W4A16/W4A8 shape.
+  builder_map_[{TYPE_FP4_E2M1FN_x2, TYPE_BF16, TYPE_BF16, MOE_QUANT_GPTQ, HUMMING_W4A4_MOE_BACKEND}] =
+      &MoeLayerFactory::BuildLayer<HummingGroupedWfp4A4MoeLayer>;
+  builder_map_[{TYPE_FP4_E2M1FN_x2, TYPE_BF16, TYPE_BF16, MOE_QUANT_GPTQ, HUMMING_FUSED_W4A4_MOE_BACKEND}] =
+      &MoeLayerFactory::BuildLayer<HummingFusedWfp4A4MoeLayer>;
+
+#    endif
 #  endif
 #endif
 
@@ -314,6 +327,14 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
     } else if (runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A8) {
       return CreateLayer(weight_type, input_type, output_type, moe_matmul_param, MOE_QUANT_GPTQ,
                          HUMMING_W4A8_MOE_BACKEND);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    } else if (runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingFusedW4A4) {
+      return CreateLayer(weight_type, input_type, output_type, moe_matmul_param, MOE_QUANT_GPTQ,
+                         HUMMING_FUSED_W4A4_MOE_BACKEND);
+    } else if (runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A4) {
+      return CreateLayer(weight_type, input_type, output_type, moe_matmul_param, MOE_QUANT_GPTQ,
+                         HUMMING_W4A4_MOE_BACKEND);
+#endif
     }
     return CreateLayer(weight_type, input_type, output_type, moe_matmul_param, MOE_QUANT_GPTQ, TRITON_MOE_BACKEND);
   }

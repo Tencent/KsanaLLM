@@ -4,11 +4,15 @@
 
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v41/c1.h"
 
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+#  include "csrc/kernels/nvidia/others/flashinfer/main/v2/sparse_mla_sm120/dsv4_nvfp4_writer.cuh"
+#endif
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
+#include "csrc/kernels/nvidia/others/sglang/main/include/sgl_kernel/deepseek_v4/fp8_utils.cuh"
 #include "csrc/kernels/nvidia/others/sglang/main/include/sgl_kernel/type.cuh"
 #include "csrc/kernels/nvidia/others/sglang/main/include/sgl_kernel/utils.cuh"
 #include "csrc/kernels/nvidia/others/sglang/main/include/sgl_kernel/vec.cuh"
@@ -132,7 +136,7 @@ struct Compress1Params {
 //
 // kNorm always publishes the pre-RoPE latent to kv_compressed_output -- the
 // indexer consumes it.
-template <int64_t kHeadDim, bool kNorm>
+template <int64_t kHeadDim, bool kNorm, bool kPacked, bool kNvfp4 = false>
 C1_KERNEL void flash_c1_main_store_kernel(const __grid_constant__ Compress1Params params) {
   using namespace device;
 
@@ -191,16 +195,67 @@ C1_KERNEL void flash_c1_main_store_kernel(const __grid_constant__ Compress1Param
   // The latent stands for the token itself (kNorm), or for the pos-1 pair (!kNorm).
   c1_rope_tail<kHeadDim>(data, params.freqs_cis, kNorm ? pos : pos - 1);
 
-  uint8_t bytes[kLaneElems];
-#pragma unroll
-  for (int32_t e = 0; e < kLaneElems; ++e) {
-    bytes[e] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(data[e], __NV_SATFINITE, __NV_E4M3));
-  }
   const int32_t page = out_loc >> params.page_bits;
   const int32_t row_off = out_loc & ((1 << params.page_bits) - 1);
-  auto* value_ptr = static_cast<uint8_t*>(params.cache) + static_cast<int64_t>(page) * params.page_stride +
-                    static_cast<int64_t>(row_off) * kHeadDim;
-  *reinterpret_cast<uint4*>(value_ptr + lane * kLaneElems) = *reinterpret_cast<const uint4*>(bytes);
+  auto* page_ptr = static_cast<uint8_t*>(params.cache) + static_cast<int64_t>(page) * params.page_stride;
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  if constexpr (kNvfp4) {
+    auto* value_ptr = page_ptr + size_t(row_off) * Dsv4Nvfp4Layout::DATA_BYTES_PER_TOKEN;
+    if (lane < 28) {
+      // Quantize the BF16 latent that the C1 path publishes to the indexer.
+      float values[16];
+#pragma unroll
+      for (int e = 0; e < 16; ++e) values[e] = cast<float>(cast<__nv_bfloat16>(data[e]));
+      StoreDsv4Nvfp4Group(values, page_ptr, row_off, 1 << params.page_bits, lane);
+    } else {
+      auto* rope = reinterpret_cast<__nv_bfloat16*>(value_ptr + Dsv4Nvfp4Layout::PACKED_NOPE_BYTES) + (lane - 28) * 16;
+#pragma unroll
+      for (int e = 0; e < 16; ++e) rope[e] = cast<__nv_bfloat16>(data[e]);
+      if (lane == 28) {
+        auto* scales = page_ptr + size_t(Dsv4Nvfp4Layout::DATA_BYTES_PER_TOKEN << params.page_bits) +
+                       size_t(row_off) * Dsv4Nvfp4Layout::SCALE_BYTES_PER_TOKEN;
+        *reinterpret_cast<uint32_t*>(scales + 28) = 0;
+      }
+    }
+  } else if constexpr (kPacked) {
+    // Same per-64 UE8M0 quantization and page layout as V4's fused KV insert.
+    constexpr int kNopeDim = 448;
+    constexpr int kDataBytes = 576;
+    constexpr uint32_t kNopeMask = 0x0FFFFFFFu;
+    auto* value_ptr = page_ptr + static_cast<int64_t>(row_off) * kDataBytes;
+    if (lane < 28) {
+      float amax = 0.0f;
+#pragma unroll
+      for (int e = 0; e < kLaneElems; ++e) amax = fmaxf(amax, fabsf(data[e]));
+      amax = fmaxf(amax, __shfl_xor_sync(kNopeMask, amax, 1));
+      amax = fmaxf(amax, __shfl_xor_sync(kNopeMask, amax, 2));
+      const int scale = deepseek_v4::fp8::cast_to_ue8m0(fmaxf(1e-4f, amax) / math::FP8_E4M3_MAX);
+      const float inv_scale = deepseek_v4::fp8::inv_scale_ue8m0(scale);
+      uint8_t bytes[kLaneElems];
+#pragma unroll
+      for (int e = 0; e < kLaneElems; ++e) {
+        bytes[e] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(data[e] * inv_scale, __NV_SATFINITE, __NV_E4M3));
+      }
+      *reinterpret_cast<uint4*>(value_ptr + lane * kLaneElems) = *reinterpret_cast<const uint4*>(bytes);
+      auto* scales = page_ptr + (static_cast<int64_t>(kDataBytes) << params.page_bits) + row_off * 8;
+      if (lane % 4 == 0) scales[lane / 4] = static_cast<uint8_t>(scale);
+      if (lane == 0) scales[7] = 0;
+    } else {
+      auto* rope = reinterpret_cast<__nv_bfloat16*>(value_ptr + kNopeDim) + (lane - 28) * kLaneElems;
+#pragma unroll
+      for (int e = 0; e < kLaneElems; ++e) rope[e] = cast<__nv_bfloat16>(data[e]);
+    }
+  } else
+#endif
+  {
+    uint8_t bytes[kLaneElems];
+#pragma unroll
+    for (int e = 0; e < kLaneElems; ++e) {
+      bytes[e] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(data[e], __NV_SATFINITE, __NV_E4M3));
+    }
+    auto* value_ptr = page_ptr + static_cast<int64_t>(row_off) * kHeadDim;
+    *reinterpret_cast<uint4*>(value_ptr + lane * kLaneElems) = *reinterpret_cast<const uint4*>(bytes);
+  }
 
   // The cache row is the only output on the C2 tail.
   if constexpr (!kNorm) {
@@ -318,7 +373,8 @@ inline uint32_t div_ceil(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 // norm_weight selects the path: non-null norms the input (kNorm), null takes
 // the c2-published latent as is. kv_compressed_output (kNorm only) always
 // publishes the pre-RoPE latent; ignored on the kNorm = false tail.
-void flash_c1_norm_rope_store(const void* kv_score_input, void* kv_compressed_output, const void* norm_weight,
+template <bool kPacked, bool kNvfp4 = false>
+void launch_c1_norm_rope_store(const void* kv_score_input, void* kv_compressed_output, const void* norm_weight,
                               float eps, const int32_t* positions, const void* freqs_cis, void* cache,
                               const int32_t* out_loc, int64_t page_stride, uint32_t page_bits, uint32_t num_tokens,
                               cudaStream_t stream) {
@@ -331,11 +387,31 @@ void flash_c1_norm_rope_store(const void* kv_score_input, void* kv_compressed_ou
   if (num_blocks == 0) return;
 
   if (norm_weight != nullptr) {
-    constexpr auto kernel = flash_c1_main_store_kernel<kHeadDim, /*kNorm=*/true>;
+    constexpr auto kernel = flash_c1_main_store_kernel<kHeadDim, /*kNorm=*/true, kPacked, kNvfp4>;
     LAUNCH_KERNEL_WITH_PDL(kernel, num_blocks, kBlockSize, 0, stream, params);
   } else {
-    constexpr auto kernel = flash_c1_main_store_kernel<kHeadDim, /*kNorm=*/false>;
+    constexpr auto kernel = flash_c1_main_store_kernel<kHeadDim, /*kNorm=*/false, kPacked, kNvfp4>;
     LAUNCH_KERNEL_WITH_PDL(kernel, num_blocks, kBlockSize, 0, stream, params);
+  }
+}
+
+void flash_c1_norm_rope_store(const void* kv_score_input, void* kv_compressed_output, const void* norm_weight,
+                              float eps, const int32_t* positions, const void* freqs_cis, void* cache,
+                              const int32_t* out_loc, int64_t page_stride, uint32_t page_bits, uint32_t num_tokens,
+                              cudaStream_t stream, llm_kernels::utils::KVCacheType cache_type) {
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  if (cache_type == llm_kernels::utils::KVCacheType::kNvfp4DsMla) {
+    launch_c1_norm_rope_store<false, true>(kv_score_input, kv_compressed_output, norm_weight, eps, positions,
+                                         freqs_cis, cache, out_loc, page_stride, page_bits, num_tokens, stream);
+  } else if (cache_type == llm_kernels::utils::KVCacheType::kFp8DsMla) {
+    launch_c1_norm_rope_store<true>(kv_score_input, kv_compressed_output, norm_weight, eps, positions, freqs_cis,
+                                    cache, out_loc, page_stride, page_bits, num_tokens, stream);
+  } else
+#endif
+  {
+    KLLM_KERNEL_CHECK(cache_type == llm_kernels::utils::KVCacheType::kFp8E4M3);
+    launch_c1_norm_rope_store<false>(kv_score_input, kv_compressed_output, norm_weight, eps, positions, freqs_cis,
+                                     cache, out_loc, page_stride, page_bits, num_tokens, stream);
   }
 }
 

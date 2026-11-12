@@ -2,9 +2,11 @@
 
 ==============================================================================*/
 #include "layers/nvidia/humming_search_cache.h"
+#include "layers/nvidia/humming_search_schedule.h"
 
-#include <unistd.h>
 #include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 #include <signal.h>
 #include <algorithm>
@@ -59,6 +61,7 @@ std::string JoinNames(const std::vector<std::string>& names) {
 // (fail-closed).
 struct KernelVariantId {
   std::string kernel_name;
+  std::string source_cache_key;
   int block_m = 0;
   int block_n = 0;
   int block_k = 0;
@@ -73,32 +76,42 @@ struct KernelVariantId {
 };
 
 KernelVariantId MakeVariantId(const llm_kernels::nvidia::humming::KernelMeta* meta) {
-  return KernelVariantId{meta->kernel_name, meta->block_m,         meta->block_n,      meta->block_k,
-                         meta->num_stages,  meta->num_ctas_per_sm, meta->use_stream_k, meta->use_tma_a,
-                         meta->use_tma_b,   meta->use_tma_c,       meta->use_tma_bs,   meta->use_warp_spec};
+  return KernelVariantId{meta->kernel_name,  meta->source_cache_key, meta->block_m,         meta->block_n,
+                         meta->block_k,      meta->num_stages,       meta->num_ctas_per_sm, meta->use_stream_k,
+                         meta->use_tma_a,    meta->use_tma_b,        meta->use_tma_c,       meta->use_tma_bs,
+                         meta->use_warp_spec};
 }
 
 // Canonical one-line identity. Also the per-candidate cache-key material:
 // two machines whose JIT tables compiled different variant subsets (e.g.
 // shared-memory-overflow variants that never compile) must not share caches.
 std::string VariantKey(const KernelVariantId& v) {
-  return fmt::format("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", v.kernel_name, v.block_m, v.block_n, v.block_k,
-                     v.num_stages, v.num_ctas_per_sm, v.use_stream_k, v.use_tma_a, v.use_tma_b, v.use_tma_c,
+  return fmt::format("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", v.kernel_name, v.source_cache_key, v.block_m, v.block_n,
+                     v.block_k, v.num_stages, v.num_ctas_per_sm, v.use_stream_k, v.use_tma_a, v.use_tma_b, v.use_tma_c,
                      v.use_tma_bs, v.use_warp_spec);
 }
 
 nlohmann::json VariantToJson(const KernelVariantId& v) {
-  return nlohmann::json{
-      {"kernel_name", v.kernel_name},   {"block_m", v.block_m},       {"block_n", v.block_n},
-      {"block_k", v.block_k},           {"num_stages", v.num_stages}, {"num_ctas_per_sm", v.num_ctas_per_sm},
-      {"use_stream_k", v.use_stream_k}, {"use_tma_a", v.use_tma_a},   {"use_tma_b", v.use_tma_b},
-      {"use_tma_c", v.use_tma_c},       {"use_tma_bs", v.use_tma_bs}, {"use_warp_spec", v.use_warp_spec}};
+  return nlohmann::json{{"kernel_name", v.kernel_name},
+                        {"source_cache_key", v.source_cache_key},
+                        {"block_m", v.block_m},
+                        {"block_n", v.block_n},
+                        {"block_k", v.block_k},
+                        {"num_stages", v.num_stages},
+                        {"num_ctas_per_sm", v.num_ctas_per_sm},
+                        {"use_stream_k", v.use_stream_k},
+                        {"use_tma_a", v.use_tma_a},
+                        {"use_tma_b", v.use_tma_b},
+                        {"use_tma_c", v.use_tma_c},
+                        {"use_tma_bs", v.use_tma_bs},
+                        {"use_warp_spec", v.use_warp_spec}};
 }
 
 // Strict: every field must be present and type-correct; a missing/mistyped
 // field throws and the caller degrades to a cache miss.
 void VariantFromJson(const nlohmann::json& j, KernelVariantId* out) {
   out->kernel_name = j.at("kernel_name").get<std::string>();
+  out->source_cache_key = j.at("source_cache_key").get<std::string>();
   out->block_m = j.at("block_m").get<int>();
   out->block_n = j.at("block_n").get<int>();
   out->block_k = j.at("block_k").get<int>();
@@ -147,6 +160,7 @@ nlohmann::json ParamsToJson(const HummingSearchCacheKeyParams& p, const std::vec
                         {"m_thresh1", p.m_thresh1},
                         {"gpu_name", p.gpu_name},
                         {"sm_count", p.sm_count},
+                        {"measurement_policy", p.measurement_policy},
                         {"cc", p.cc},
                         {"kernel_names", kernel_names}};
 }
@@ -174,44 +188,92 @@ bool AtomicWriteFile(const std::filesystem::path& path, const std::string& conte
                                     path.parent_path().string(), ec.message());
     return false;
   }
-  const std::string tmp = fmt::format("{}.tmp.{}", path.string(), ::getpid());
-  {
-    std::ofstream output(tmp, std::ios::trunc);
-    if (!output) {
-      KLLM_LOG_WARNING << fmt::format("HummingMoeSearchCache: {}: cannot open tmp file '{}'", log_context, tmp);
-      return false;
-    }
-    output << contents;
-    if (!output) {
-      KLLM_LOG_WARNING << fmt::format("HummingMoeSearchCache: {}: write failed '{}'", log_context, tmp);
-      return false;
-    }
+  // Unique per write, including concurrent services/ranks in one process.
+  std::string tmp = path.string() + ".tmp.XXXXXX";
+  const int fd = ::mkstemp(tmp.data());
+  if (fd < 0) {
+    KLLM_LOG_WARNING << fmt::format("HummingMoeSearchCache: {}: cannot create tmp for '{}': {}", log_context,
+                                    path.string(), std::strerror(errno));
+    return false;
   }
-  // fsync before rename: manifest/status/shard files are read cross-process.
-  // Without fsync, rename can complete while page cache is dirty, causing
-  // peers to read an empty/truncated file and time out.
-  int fd = ::open(tmp.c_str(), O_WRONLY);
-  if (fd >= 0) {
-    if (::fsync(fd) != 0) {
-      ::close(fd);
-      std::filesystem::remove(tmp, ec);
-      KLLM_LOG_WARNING << fmt::format("HummingMoeSearchCache: {}: fsync failed '{}': {}", log_context, tmp,
-                                      std::strerror(errno));
-      return false;
+  size_t offset = 0;
+  bool ok = true;
+  while (offset < contents.size()) {
+    const auto written = ::write(fd, contents.data() + offset, contents.size() - offset);
+    if (written < 0 && errno == EINTR) continue;
+    if (written <= 0) {
+      ok = false;
+      break;
     }
-    ::close(fd);
+    offset += static_cast<size_t>(written);
+  }
+  if (ok) ok = ::fsync(fd) == 0;
+  if (::close(fd) != 0) ok = false;
+  if (!ok) {
+    KLLM_LOG_WARNING << fmt::format("HummingMoeSearchCache: {}: write/fsync failed '{}'", log_context, tmp);
+    std::filesystem::remove(tmp, ec);
+    return false;
   }
   std::filesystem::rename(tmp, path, ec);
   if (!ec) return true;
+  const auto rename_error = ec.message();
   std::filesystem::remove(tmp, ec);
-  KLLM_LOG_WARNING << fmt::format("HummingMoeSearchCache: {}: rename failed '{}': {}", log_context, tmp, ec.message());
+  KLLM_LOG_WARNING << fmt::format("HummingMoeSearchCache: {}: rename failed '{}': {}", log_context, tmp, rename_error);
   return false;
 }
 
-bool ProcessIsAlive(pid_t pid) {
-  if (pid <= 0) return false;
-  if (::kill(pid, 0) == 0) return true;
-  return errno == EPERM;
+// Registration and removal share one stable lock inode outside session dirs.
+// Session locks stay shared for the entire search, including local fallback.
+class SessionFileLock {
+ public:
+  SessionFileLock(const std::filesystem::path& path, int operation) {
+    fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd_ >= 0 && !Lock(operation)) {
+      ::close(fd_);
+      fd_ = -1;
+    }
+  }
+  ~SessionFileLock() {
+    if (fd_ >= 0) ::close(fd_);
+  }
+  SessionFileLock(const SessionFileLock&) = delete;
+  SessionFileLock& operator=(const SessionFileLock&) = delete;
+  bool Valid() const { return fd_ >= 0; }
+  bool Lock(int operation) {
+    int result;
+    do {
+      result = ::flock(fd_, operation);
+    } while (result != 0 && errno == EINTR);
+    return result == 0;
+  }
+
+ private:
+  int fd_ = -1;
+};
+
+void RemoveSessionDirectory(const std::filesystem::path& directory) {
+  std::error_code ec;
+  std::filesystem::remove_all(directory, ec);
+  if (!ec) std::filesystem::remove(directory.parent_path(), ec);  // only if the generation is empty
+}
+
+// Crashed processes automatically release flock. Age alone never permits
+// deleting a live session, even if profiling takes longer than the expiry.
+void CleanupExpiredSessions(const std::filesystem::path& root) {
+  const auto cutoff = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24);
+  for (const auto& generation : std::filesystem::directory_iterator(root)) {
+    if (!generation.is_directory()) continue;
+    for (const auto& entry : std::filesystem::directory_iterator(generation.path())) {
+      if (!entry.is_directory() || entry.last_write_time() >= cutoff) continue;
+      SessionFileLock lease(entry.path() / ".active", LOCK_EX | LOCK_NB);
+      if (lease.Valid()) {
+        std::error_code ec;
+        std::filesystem::remove_all(entry.path(), ec);
+      }
+    }
+    std::error_code ec;
+    std::filesystem::remove(generation.path(), ec);
+  }
 }
 
 template <typename Predicate>
@@ -224,60 +286,39 @@ bool WaitUntil(std::chrono::milliseconds timeout, Predicate&& predicate) {
   return predicate();
 }
 
-// Best-effort cleanup of old generation directories under problem_dir.
-// Keeps the most recent K (by ticks in the directory name), plus the current
-// generation (always skipped). K defaults to 2, configurable via
-// HUMMING_MULTIRANK_KEEP_GENERATIONS (0 = disable cleanup). Failures are
-// logged but do not affect the search.
-void CleanupOldGenerations(const std::filesystem::path& problem_dir, const std::string& current_generation) {
-  const char* env = std::getenv("HUMMING_MULTIRANK_KEEP_GENERATIONS");
-  int keep = 2;
-  if (env) {
-    try {
-      keep = std::stoi(env);
-    } catch (...) {
-      return;
-    }
-  }
-  if (keep <= 0) return;
-
-  std::error_code ec;
-  if (!std::filesystem::exists(problem_dir, ec)) return;
-
-  struct GenEntry {
-    std::string name;
-    int64_t ticks;
-  };
-  std::vector<GenEntry> generations;
-  for (const auto& entry : std::filesystem::directory_iterator(problem_dir, ec)) {
-    if (ec) break;
-    if (!entry.is_directory()) continue;
-    const std::string name = entry.path().filename().string();
-    // Generation dirs are named {pid}_{ticks} — both numeric, '_' separated.
-    const auto pos = name.find_last_of('_');
-    if (pos == std::string::npos) continue;
-    try {
-      generations.push_back({name, std::stoll(name.substr(pos + 1))});
-    } catch (...) {
-      continue;
-    }
-  }
-  // Sort by ticks descending (most recent first).
-  std::sort(generations.begin(), generations.end(),
-            [](const GenEntry& a, const GenEntry& b) { return a.ticks > b.ticks; });
-  // Keep the first `keep` (most recent); delete the rest, always skipping
-  // current_generation.
-  for (size_t i = keep; i < generations.size(); ++i) {
-    if (generations[i].name == current_generation) continue;
-    std::filesystem::remove_all(problem_dir / generations[i].name, ec);
-    if (ec) {
-      KLLM_LOG_WARNING << fmt::format("Humming multirank search: cleanup failed for '{}': {}", generations[i].name,
-                                      ec.message());
-    }
-  }
-}
-
 }  // namespace
+
+// Owning the handle means this rank may still read/write session artifacts.
+// Destruction acknowledges consumption on every return/exception path.
+struct HummingMultirankSessionLease {
+  HummingMultirankSessionLease(std::filesystem::path directory, int rank, int world_size)
+      : directory(std::move(directory)),
+        rank(rank),
+        world_size(world_size),
+        active(this->directory / ".active", LOCK_SH | LOCK_NB) {}
+  ~HummingMultirankSessionLease() {
+    if (!active.Valid()) return;
+    try {
+      SessionFileLock cleanup(directory.parent_path().parent_path() / ".cleanup.lock", LOCK_EX);
+      if (!cleanup.Valid()) return;
+      if (!AtomicWriteFile(directory / fmt::format("done_rank{}", rank), "done", "session completion")) return;
+      // Upgrade under the registration lock; no entrant or cleaner can replace
+      // the inode between releasing the shared lock and acquiring exclusivity.
+      active.Lock(LOCK_UN);
+      if (!active.Lock(LOCK_EX | LOCK_NB)) return;
+      for (int peer = 0; peer < world_size; ++peer) {
+        if (!std::filesystem::is_regular_file(directory / fmt::format("done_rank{}", peer))) return;
+      }
+      RemoveSessionDirectory(directory);
+    } catch (const std::exception&) {
+      // Best-effort cleanup: a later launch can reclaim expired remnants.
+    }
+  }
+  std::filesystem::path directory;
+  int rank;
+  int world_size;
+  SessionFileLock active;
+};
 
 HummingMoeSearchCache::HummingMoeSearchCache(const std::string& cache_dir) {
   if (!cache_dir.empty()) {
@@ -304,7 +345,7 @@ std::string HummingMoeSearchCache::Sha256Hex(const std::string& data) {
 }
 
 std::string HummingMoeSearchCache::ComputeCacheKey(const HummingSearchCacheKeyParams& params,
-                                                   const KernelCandidates& candidates) const {
+                                                   const KernelCandidates& candidates) {
   // Keyed by FULL variant identity (not just the symbol name): two candidate
   // sets with identical symbol names but different compiled variant subsets
   // (tuning parameters are not part of the symbol — see KernelVariantId) must
@@ -324,7 +365,11 @@ std::string HummingMoeSearchCache::ComputeCacheKey(const HummingSearchCacheKeyPa
       llm_kernels::nvidia::humming::kHummingTargetVersion, params.n, params.k, params.e, params.dt, params.gt,
       params.top_k, params.size_m_multiplier, params.ep_size, params.using_deepep, params.gpu_name, params.sm_count,
       JoinNames(keys));
-  return Sha256Hex(material);
+  const auto policy =
+      nlohmann::json{{"search_revision", 2},          {"measurement", params.measurement_policy},
+                     {"iters", params.profile_iters}, {"warmup", params.warmup_iters},
+                     {"threshold", params.m_thresh1}, {"buckets", humming_search_internal::kSearchBuckets}};
+  return Sha256Hex(material + "|policy=" + policy.dump());
 }
 
 std::string HummingMoeSearchCache::CacheFilePath(const HummingSearchCacheKeyParams& params,
@@ -487,107 +532,33 @@ bool HummingMoeSearchCache::StartOrJoinMultirankSession(const HummingSearchCache
                                                         const KernelCandidates& candidates, int world_size,
                                                         std::chrono::milliseconds timeout,
                                                         HummingMultirankSearchSession& out_session) const {
+  (void)timeout;
   out_session = {};
-  const int rank = params.rank;
-  if (rank < 0 || rank >= world_size || world_size <= 1) return false;
-
-  const std::string cache_key = ComputeCacheKey(params, candidates);
-  const std::filesystem::path problem_dir =
-      std::filesystem::path(cache_dir_) / ".multirank" / fmt::format("{}_n{}_k{}", cache_key, params.n, params.k);
-  const std::filesystem::path manifest_path = problem_dir / "active.json";
-
-  if (rank == 0) {
-    const auto now = std::chrono::system_clock::now().time_since_epoch();
-    const int64_t ticks = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
-    const int64_t leader_pid = static_cast<int64_t>(::getpid());
-    const std::string generation = fmt::format("{}_{}", leader_pid, ticks);
-    const nlohmann::json manifest{{"format_version", 1},
-                                  {"cache_key", cache_key},
-                                  {"world_size", world_size},
-                                  {"leader_pid", leader_pid},
-                                  {"generation", generation}};
-    if (!AtomicWriteFile(manifest_path, manifest.dump(), "manifest")) {
-      KLLM_LOG_WARNING << "Humming multirank search: failed to publish " << manifest_path;
-      return false;
-    }
-    out_session = {generation, (problem_dir / generation).string(), world_size};
-    std::error_code ec;
-    std::filesystem::create_directories(out_session.directory, ec);
-    if (ec) {
-      KLLM_LOG_WARNING << fmt::format("Humming multirank search: cannot create generation dir '{}': {}",
-                                      out_session.directory, ec.message());
-      return false;
-    }
-    // Best-effort cleanup of old generation directories.
-    CleanupOldGenerations(problem_dir, generation);
+  if (params.rank < 0 || params.rank >= world_size || world_size <= 1 || params.parallel_group_key.empty())
+    return false;
+  // Hash the full opaque communication key (including embedded NUL bytes).
+  // Never interpret communication identity as a filesystem path.
+  const std::string generation = Sha256Hex(params.parallel_group_key + "|world=" + std::to_string(world_size));
+  const auto root = std::filesystem::path(cache_dir_) / ".multirank";
+  const auto directory = root / generation / ComputeCacheKey(params, candidates);
+  try {
+    std::filesystem::create_directories(root);
+    SessionFileLock cleanup(root / ".cleanup.lock", LOCK_EX);
+    if (!cleanup.Valid()) return false;
+    CleanupExpiredSessions(root);
+    std::filesystem::create_directories(directory);
+    // Finish potentially throwing setup before constructing a live lease:
+    // its destructor takes the same cleanup lock.
+    std::filesystem::last_write_time(directory, std::filesystem::file_time_type::clock::now());
+    out_session.generation = generation;
+    out_session.directory = directory.string();
+    out_session.world_size = world_size;
+    out_session.lease = std::make_shared<HummingMultirankSessionLease>(directory, params.rank, world_size);
+    if (!out_session.lease->active.Valid()) return false;
     return true;
-  }
-
-  // Non-rank-0: probe writability before waiting to avoid a full timeout
-  // when the cache directory is read-only (rank 0's manifest write will
-  // have already failed, but this rank doesn't know that yet).
-  {
-    std::error_code probe_ec;
-    std::filesystem::create_directories(problem_dir, probe_ec);
-    if (probe_ec) {
-      KLLM_LOG_WARNING << fmt::format("Humming multirank search: cache dir not writable '{}': {}",
-                                      problem_dir.string(), probe_ec.message());
-      return false;
-    }
-  }
-
-  // Distinguish "manifest not yet written" (keep waiting) from "manifest
-  // exists but incompatible" (fast-fail if leader is alive, otherwise keep
-  // waiting for a fresh one from a new rank 0).
-  enum class ManifestState { kWaiting, kJoined, kMismatch };
-  ManifestState state = ManifestState::kWaiting;
-  WaitUntil(timeout, [&]() {
-    try {
-      std::ifstream input(manifest_path);
-      if (!input) return false;  // manifest doesn't exist yet
-      nlohmann::json manifest;
-      input >> manifest;
-      if (manifest.value("format_version", -1) != 1 || manifest.value("cache_key", std::string()) != cache_key ||
-          manifest.value("world_size", -1) != world_size) {
-        // Manifest exists but is incompatible. If the leader is alive, the
-        // key mismatch means rendezvous is mathematically impossible — fail
-        // fast. Otherwise it's a stale manifest from a dead leader — keep
-        // waiting for a fresh one.
-        const pid_t leader_pid = static_cast<pid_t>(manifest.value("leader_pid", int64_t{-1}));
-        if (ProcessIsAlive(leader_pid)) {
-          KLLM_LOG_WARNING << fmt::format(
-              "Humming multirank search: manifest mismatch (expected key_prefix={}, world_size={}), "
-              "leader pid {} alive — rendezvous impossible",
-              cache_key.substr(0, 16), world_size, leader_pid);
-          state = ManifestState::kMismatch;
-          return true;  // stop waiting
-        }
-        return false;  // stale manifest, keep waiting
-      }
-      const pid_t leader_pid = static_cast<pid_t>(manifest.value("leader_pid", int64_t{-1}));
-      if (!ProcessIsAlive(leader_pid)) return false;
-      const std::string generation = manifest.value("generation", std::string());
-      if (generation.empty()) return false;
-      const std::filesystem::path generation_dir = problem_dir / generation;
-      // A marker for this rank means this process generation already ran. Do
-      // not attach a new launch to a stale active manifest while rank 0 is
-      // about to publish its fresh automatic generation.
-      std::error_code ec;
-      if (std::filesystem::exists(generation_dir / fmt::format("status_rank{}.json", rank), ec)) return false;
-      out_session = {generation, generation_dir.string(), world_size};
-      state = ManifestState::kJoined;
-      return true;
-    } catch (const std::exception&) {
-      return false;
-    }
-  });
-  if (state != ManifestState::kJoined) {
-    if (state == ManifestState::kWaiting) {
-      KLLM_LOG_WARNING << "Humming multirank search: timed out waiting for rank 0 manifest";
-    }
+  } catch (const std::exception&) {
     return false;
   }
-  return true;
 }
 
 bool HummingMoeSearchCache::PublishMultirankCacheStatus(
@@ -601,12 +572,14 @@ bool HummingMoeSearchCache::PublishMultirankCacheStatus(
                          status.dump(), "status");
 }
 
-bool HummingMoeSearchCache::WaitForMultirankCacheStatuses(
-    const HummingMultirankSearchSession& session, const HummingSearchCacheKeyParams& params,
-    const KernelCandidates& candidates, std::chrono::milliseconds timeout) const {
-  (void)params;
-  (void)candidates;  // arrival barrier: only checks status file presence
+bool HummingMoeSearchCache::WaitForMultirankCacheStatuses(const HummingMultirankSearchSession& session,
+                                                          const HummingSearchCacheKeyParams& params,
+                                                          const KernelCandidates& candidates,
+                                                          std::chrono::milliseconds timeout,
+                                                          HummingMoeSearchStatus::ProfiledSchedule* completed) const {
+  if (completed) *completed = {};
   return WaitUntil(timeout, [&]() {
+    if (completed && TryLoadSessionResult(session, params, candidates, *completed)) return true;
     int ready = 0;
     for (int rank = 0; rank < session.world_size; ++rank) {
       try {
@@ -639,11 +612,14 @@ bool HummingMoeSearchCache::CollectMultirankShards(const HummingMultirankSearchS
                                                    const KernelCandidates& candidates,
                                                    std::chrono::milliseconds timeout,
                                                    std::vector<HummingMoeSearchStatus::ProfiledSchedule>& shards,
-                                                   std::vector<bool>& present) const {
+                                                   std::vector<bool>& present,
+                                                   HummingMoeSearchStatus::ProfiledSchedule* completed) const {
   shards.assign(session.world_size, {});
   present.assign(session.world_size, false);
   HummingMoeSearchCache shard_cache((std::filesystem::path(session.directory) / "shards").string());
+  if (completed) *completed = {};
   auto load_available = [&]() {
+    if (completed && TryLoadSessionResult(session, params, candidates, *completed)) return true;
     for (int rank = 0; rank < session.world_size; ++rank) {
       if (present[rank]) continue;
       HummingSearchCacheKeyParams shard_params = params;
@@ -657,6 +633,31 @@ bool HummingMoeSearchCache::CollectMultirankShards(const HummingMultirankSearchS
     return std::all_of(present.begin(), present.end(), [](bool value) { return value; });
   };
   return WaitUntil(timeout, load_available);
+}
+
+bool HummingMoeSearchCache::PublishSessionResult(const HummingMultirankSearchSession& session,
+                                                 const HummingSearchCacheKeyParams& params,
+                                                 const KernelCandidates& candidates,
+                                                 const HummingMoeSearchStatus::ProfiledSchedule& schedule) const {
+  if (!humming_search_internal::IsCompleteSchedule(schedule)) return false;
+  HummingMoeSearchCache result_cache((std::filesystem::path(session.directory) / "results").string());
+  return result_cache.Save(params, candidates, schedule);
+}
+
+bool HummingMoeSearchCache::TryLoadSessionResult(const HummingMultirankSearchSession& session,
+                                                 const HummingSearchCacheKeyParams& params,
+                                                 const KernelCandidates& candidates,
+                                                 HummingMoeSearchStatus::ProfiledSchedule& schedule) const {
+  HummingMoeSearchCache result_cache((std::filesystem::path(session.directory) / "results").string());
+  for (int rank = 0; rank < session.world_size; ++rank) {
+    auto peer = params;
+    peer.rank = rank;
+    if (result_cache.TryLoadImpl(peer, candidates, schedule, false) &&
+        humming_search_internal::IsCompleteSchedule(schedule))
+      return true;
+  }
+  schedule = {};
+  return false;
 }
 
 }  // namespace ksana_llm

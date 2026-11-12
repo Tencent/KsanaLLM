@@ -1,7 +1,7 @@
 # Copyright 2026 Tencent Inc.  All rights reserved.
 
-# Triton kernels; SM90+ only.
-if(HAS_SM90 OR HAS_SM90A)
+# V4.1 candidate filtering is needed by both Hopper and the SM120 backend.
+if(HAS_SM90 OR HAS_SM90A OR ((HAS_SM120 OR HAS_SM120A) AND (HAS_SM120 OR HAS_SM120A)))
 # MD5 tracks operator / generator sources only. Colocated *_test.py files must
 # not trigger AOT regeneration.
 file(GLOB_RECURSE DEEPSEEK_V41_ALL_FILES

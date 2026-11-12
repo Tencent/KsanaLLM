@@ -822,7 +822,7 @@ __global__ void scaled_fp8_quant_kernel(FP8_TYPE* __restrict__ out, const scalar
 }
 
 template <typename scalar_t, int TOPK, bool UseExpertParallel>
-__global__ void moe_sum_kernel(scalar_t* __restrict__ out,          // [..., d]
+__global__ void __launch_bounds__(1024) moe_sum_kernel(scalar_t* __restrict__ out,          // [..., d]
                                const scalar_t* __restrict__ input,  // [..., topk, d]
                                const int* __restrict__ topk_ids,    // [..., topk], only used when UseExpertParallel
                                const int d) {

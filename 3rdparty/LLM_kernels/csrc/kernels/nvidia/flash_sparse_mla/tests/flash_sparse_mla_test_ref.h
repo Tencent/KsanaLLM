@@ -16,6 +16,34 @@ struct GoldenResult {
   torch::Tensor output;
   torch::Tensor lse;
 };
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+
+// DSV4 footer-layout reference: build a [tokens_total, 512+512] fp32 KV view
+// from the footer pool (data 576B/token: 448 fp8 nope + 128B bf16 rope; scale
+// footer 8B/token: 7 UE8M0 + pad). Scales are powers of two: 2^(e8m0 - 127).
+inline torch::Tensor BuildFooterKv(const torch::Tensor& kcache, int num_blocks, int block_size,
+                                   size_t stride_block, int device, cudaStream_t stream) {
+  const int d_nope = 448, d_rope = 64;
+  auto opts = torch::TensorOptions().device(torch::kCUDA, device);
+  auto kc = kcache.view({num_blocks, static_cast<int64_t>(stride_block)});
+  auto data = kc.narrow(1, 0, block_size * (d_nope + d_rope * 2))
+                  .view({num_blocks, block_size, d_nope + d_rope * 2});
+  auto nope = data.narrow(2, 0, d_nope).view(torch::kFloat8_e4m3fn).to(torch::kFloat32);
+  auto rope = data.narrow(2, d_nope, d_rope * 2).view(torch::kBFloat16).to(torch::kFloat32);
+  // scales: [num_blocks, block_size, 8] uint8 -> UE8M0 exponent
+  auto scale_bytes = kc.narrow(1, block_size * (d_nope + d_rope * 2), block_size * 8)
+                         .view({num_blocks, block_size, 8});
+  auto scales = scale_bytes.to(torch::kFloat32);
+  scales = torch::pow(2.0f, scales - 127.0f);
+  scales = scales.narrow(2, 0, 7);  // 7 scale groups of 64 nope dims
+  // dequant: nope [nb, bs, 7, 64] * scale [nb, bs, 7, 1]
+  auto nope_g = nope.view({num_blocks, block_size, 7, 64});
+  auto sc_g = scales.unsqueeze(3);
+  auto nope_dq = (nope_g * sc_g).reshape({num_blocks, block_size, d_nope});
+  auto kv = torch::cat({nope_dq, rope}, 2).reshape({num_blocks * block_size, d_nope + d_rope});
+  return kv.contiguous();
+}
+#endif
 
 inline GoldenResult ComputeGoldenReference(const torch::Tensor& q_fp8, const torch::Tensor& kcache_fp8,
                                            const torch::Tensor& indices, const torch::Tensor& topk_length,
@@ -102,6 +130,7 @@ struct AccuracyResult {
   float max_abs_err;
   float ref_abs;
   bool has_nan;
+  float relative_rms = 0.0f;
 };
 
 inline bool IsBf16NaN(__nv_bfloat16 x) {
@@ -150,6 +179,102 @@ inline AccuracyResult VerifyAccuracy(const LlamaNvidiaFlashSparseMlaTestSuit& fx
   return {passed, max_abs_err, ref_abs, has_nan};
 }
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+// Footer-layout accuracy check for the kFp8DsMla (DSV4 footer) path. The
+// sm120 kernel reads the same pool the fixture fills randomly; the reference
+// interprets it with the footer semantics (data + UE8M0 scale footer).
+inline AccuracyResult VerifyAccuracyFooter(const LlamaNvidiaFlashSparseMlaTestSuit& fx, const ModelConfig& cfg,
+                                           size_t batch_size, size_t seqlen_q, size_t num_heads_q,
+                                           size_t seqlen_k, const torch::Tensor& d_out) {
+  const int block_size = static_cast<int>(kBlockSize);
+  // Compare the arithmetic using the same quantized KV bytes as the kernel.
+  // A pre-quantization source reference conflates KV packing error with the
+  // FP8/BF16 QK and PV routes under test.
+  auto kv = BuildFooterKv(fx.d_kcache, fx.num_blocks, block_size, cfg.kcache_batch_stride, fx.device, fx.stream);
+  auto kv_extra = BuildFooterKv(fx.d_extra_kcache, fx.extra_num_blocks, block_size,
+                               cfg.kcache_batch_stride, fx.device, fx.stream);
+
+  auto q = fx.d_q.to(torch::kFloat32);  // bf16 [b, s, h, 512]
+
+  auto indices_3d = fx.d_indices.view({static_cast<int64_t>(batch_size), static_cast<int64_t>(seqlen_q),
+                                       static_cast<int64_t>(cfg.topk)});
+  auto idx_safe = torch::clamp_min(indices_3d, 0);
+  auto gathered = kv.index_select(0, idx_safe.reshape({-1}))
+                      .reshape({static_cast<int64_t>(batch_size), static_cast<int64_t>(seqlen_q),
+                                static_cast<int64_t>(cfg.topk), 512});
+  auto mask = (indices_3d == -1);
+  auto ar = torch::arange(static_cast<int64_t>(cfg.topk), fx.d_indices.options())
+                .view({1, 1, static_cast<int64_t>(cfg.topk)})
+                .expand({static_cast<int64_t>(batch_size), static_cast<int64_t>(seqlen_q),
+                         static_cast<int64_t>(cfg.topk)});
+  mask = mask | (ar >= fx.d_topk_length.view({static_cast<int64_t>(batch_size),
+                                              static_cast<int64_t>(seqlen_q), 1}));
+
+  auto extra_idx = fx.d_extra_indices.view({static_cast<int64_t>(batch_size), static_cast<int64_t>(seqlen_q),
+                                            static_cast<int64_t>(cfg.topk)});
+  auto extra_gathered = kv_extra.index_select(0, torch::clamp_min(extra_idx, 0).reshape({-1}))
+                            .reshape({static_cast<int64_t>(batch_size), static_cast<int64_t>(seqlen_q),
+                                      static_cast<int64_t>(cfg.topk), 512});
+  auto extra_mask = (extra_idx == -1);
+  extra_mask = extra_mask | (ar >= fx.d_extra_topk_length.view({static_cast<int64_t>(batch_size),
+                                                                static_cast<int64_t>(seqlen_q), 1}));
+
+  auto gathered_all = torch::cat({gathered, extra_gathered}, 2);
+  auto mask_all = torch::cat({mask, extra_mask}, 2);
+  const int topk_total = static_cast<int>(cfg.topk) * 2;
+
+  auto q_flat = q.view({static_cast<int64_t>(batch_size * seqlen_q), static_cast<int64_t>(num_heads_q), 512});
+  auto kv_flat = gathered_all.view({static_cast<int64_t>(batch_size * seqlen_q), topk_total, 512});
+  // Q is bf16 [h, 512]: nope 448 + rope 64 (already rope'd fixture data).
+  auto attn = q_flat.matmul(kv_flat.transpose(1, 2)) * fx.softmax_scale;
+  auto mask_flat = mask_all.view({static_cast<int64_t>(batch_size * seqlen_q), 1, -1})
+                       .expand({static_cast<int64_t>(batch_size * seqlen_q),
+                                static_cast<int64_t>(num_heads_q), topk_total});
+  attn.masked_fill_(mask_flat, -INFINITY);
+  auto lse = torch::logsumexp(attn, -1);
+  auto prob = (attn - lse.unsqueeze(-1)).exp();
+  // Output = P @ V where V = nope(448) ++ rope(64) per candidate (DSV4: D_V=512
+  // concatenates nope and rope regions of the gathered KV row).
+  auto output = prob.matmul(kv_flat);
+  output = output.view({static_cast<int64_t>(batch_size), static_cast<int64_t>(seqlen_q),
+                        static_cast<int64_t>(num_heads_q), 512});
+  lse = lse.view({static_cast<int64_t>(batch_size), static_cast<int64_t>(seqlen_q),
+                  static_cast<int64_t>(num_heads_q)});
+
+  if (fx.d_attn_sink.defined() && fx.d_attn_sink.numel() > 0) {
+    auto sink = fx.d_attn_sink.narrow(0, 0, static_cast<int64_t>(num_heads_q))
+                    .view({1, 1, static_cast<int64_t>(num_heads_q)});
+    auto factor = (1.0 / (1.0 + (sink - lse).exp())).unsqueeze(-1);
+    output = output * factor;
+  }
+  auto lonely = (lse == -INFINITY);
+  output.masked_fill_(lonely.unsqueeze(-1)
+                          .expand({static_cast<int64_t>(batch_size), static_cast<int64_t>(seqlen_q),
+                                   static_cast<int64_t>(num_heads_q), 512}),
+                      0.0);
+
+  auto kernel_out_f32 = d_out.to(torch::kFloat32);
+  auto golden_f32 = output.to(torch::kFloat32);
+  auto max_abs_err = (kernel_out_f32 - golden_f32).abs().max().item<float>();
+  auto ref_abs = golden_f32.abs().max().item<float>();
+  constexpr float atol = 0.5f;
+  constexpr float rtol = 0.05f;
+  bool passed = max_abs_err <= atol || max_abs_err <= rtol * ref_abs;
+  auto h_out = d_out.to(torch::kCPU);
+  bool has_nan = false;
+  for (int64_t i = 0; i < h_out.numel(); ++i) {
+    if (IsBf16NaN(reinterpret_cast<const __nv_bfloat16*>(h_out.data_ptr())[i])) {
+      has_nan = true;
+      break;
+    }
+  }
+  passed = passed && !has_nan;
+  const float rms_error = (kernel_out_f32 - golden_f32).square().mean().sqrt().item<float>();
+  const float rms_reference = golden_f32.square().mean().sqrt().item<float>();
+  return {passed, max_abs_err, ref_abs, has_nan, rms_error / std::max(rms_reference, 1e-8f)};
+}
+
+#endif
 }  // namespace test
 }  // namespace nvidia
 }  // namespace llm_kernels

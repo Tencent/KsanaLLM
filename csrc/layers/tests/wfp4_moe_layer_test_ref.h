@@ -79,6 +79,64 @@ torch::Tensor Fp8QuantDequantGpu(torch::Tensor x) {
 }
 
 // ===========================================================================
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+// FP4 E2M1 quantize-dequantize on GPU (matches the Task-9 Triton kernels:
+// humming 0.1.13 quant_input, dtype=float4e2m1, per-32 dynamic groups,
+// E8M0 scale, no global scale).
+//
+// Per group of 32 (last dim):
+//   absmax = max(|x|, 1e-30); scale_x = absmax / 6
+//   e8m0 exponent = ceil-to-power-of-2(scale_x) via the fp32 bit trick
+//     (bits + 0x7FFFFF) & 0x7F800000  (exact powers unchanged)
+//   s = 2^(exponent - 127)   (always >= scale_x, so |x/s| <= 6 — the e2m1
+//                              satfinite clamp never distorts)
+//   q = round_to_e2m1_RNE(x / s)   (ties -> even code)
+//   x_dequant = q * s
+//
+// The E2M1 grid is {0, .5, 1, 1.5, 2, 3, 4, 6} (codes 0-7); RNE with
+// ties-to-even-code is decided exactly in float64 (the divide by a power of
+// two is exact, so comparisons against the grid midpoints are exact).
+// ===========================================================================
+torch::Tensor Fp4QuantDequantGpu(torch::Tensor x) {
+  const int64_t K = x.size(-1);
+  KLLM_CHECK_WITH_INFO(K % 32 == 0, fmt::format("Fp4QuantDequantGpu: last dim must be a multiple of 32, got {}", K));
+
+  auto x_g = x.to(torch::kFloat64).view({-1, K / 32, 32});
+  auto absmax = std::get<0>(x_g.abs().max(-1)).clamp_min(1e-30).to(torch::kFloat32);  // [R, K/32] f32
+  auto scale_x = absmax / 6.0f;  // fp32 division, matches the kernel
+
+  // ceil-pow2 via the kernel's fp32 bit trick: exact powers of two stay,
+  // everything else bumps to the next exponent.
+  auto bits = scale_x.view(torch::kInt32);
+  auto rounded = (bits + 0x7FFFFF) & 0x7F800000;
+  auto expo = torch::bitwise_right_shift(rounded, 23).to(torch::kFloat64);
+  auto s = torch::pow(2.0, expo - 127.0).to(torch::kFloat64);  // exact power of two
+  auto y = x_g / s.unsqueeze(-1);                              // exact in f64 (÷ pow2)
+
+  // E2M1 RNE with ties -> even code, decided exactly in float64.
+  // Grid codes 0..7: {0, .5, 1, 1.5, 2, 3, 4, 6}; the midpoint between codes
+  // c and c+1 rounds up when c is odd (code c+1 is even), down when c is even.
+  static const double kMid[7] = {0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0};
+  static const double kGrid[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+  auto mid_opts = torch::TensorOptions().dtype(torch::kFloat64);
+  auto mids = torch::from_blob(const_cast<double*>(kMid), {7}, mid_opts).to(x.device());
+  auto grids = torch::from_blob(const_cast<double*>(kGrid), {8}, mid_opts).to(x.device());
+  auto tie_w = torch::tensor({0, 1, 0, 1, 0, 1, 0}, torch::TensorOptions().dtype(torch::kInt64).device(x.device()));
+
+  auto y_abs = y.abs().unsqueeze(-1);  // [R, K/32, 32, 1]
+  auto m = mids.view({1, 1, 1, 7});
+  auto up = (y_abs > m).to(torch::kInt64).sum(-1);                // strict crossings
+  auto tie_odd = ((y_abs == m) * tie_w).to(torch::kInt64).sum(-1);  // odd-c midpoints round up
+  auto idx = (up + tie_odd).clamp(0, 7);                          // [R, K/32, 32]
+
+  auto mag = grids.index_select(0, idx.reshape(-1)).reshape(idx.sizes());
+  auto q = torch::sign(y) * mag;
+  auto out = (q * s.unsqueeze(-1)).to(torch::kFloat32);
+  return out.view(x.sizes());
+}
+
+// ===========================================================================
+#endif
 // GPU reference FP4 MOE forward — computes from pre-dequantized FP32 weights
 //
 // Pipeline: TopK gating -> GEMM1 -> SwiGLU(limit) -> GEMM2 -> weighted sum
@@ -90,31 +148,31 @@ torch::Tensor Fp8QuantDequantGpu(torch::Tensor x) {
 // ===========================================================================
 torch::Tensor GpuRefFp4MoeForward(const torch::Tensor& w1_dequant, const torch::Tensor& w2_dequant,
                                   const Fp4MoeTestConfig& cfg, torch::Tensor hs_gpu, torch::Tensor gate_gpu,
-                                  Fp4Backend backend, torch::Tensor e_score_bias = {}) {
+                                  Fp4Backend backend, torch::Tensor e_score_bias = {}, size_t expert_begin = 0,
+                                  size_t expert_end = std::numeric_limits<size_t>::max(), size_t moe_tp_rank = 0,
+                                  size_t moe_tp_size = 1, const std::vector<size_t>& weight_experts = {}) {
   size_t E = ComputeExpertsPerRank(cfg);
-  size_t N = ComputeInterPerRank(cfg);
+  const size_t full_N = ComputeInterPerRank(cfg);
+  size_t N = full_N / moe_tp_size;
   size_t K = cfg.hidden_size();
   size_t topk = cfg.topk();
   int64_t M = hs_gpu.size(0);
 
   const float swiglu_limit = cfg.swiglu_limit();
-  const float situ_beta = cfg.situ_beta();
-  const float situ_linear_beta = cfg.situ_linear_beta();
 
-  // 1. TopK gating: scores depend on scoring_func
+  // 1. TopK gating: both DeepSeek families use sqrtsoftplus scoring.
   auto gate_f32 = gate_gpu.to(torch::kFloat32);
-  torch::Tensor scores;
-  if (cfg.is_k3()) {
-    // K3: sigmoid scoring (matches GroupedTopkLayer torch fallback)
-    scores = torch::sigmoid(gate_f32);
-  } else {
-    // DSv4: sqrt(softplus(gate)) scoring
-    scores = torch::sqrt(torch::nn::functional::softplus(gate_f32));
-  }
+  auto scores = torch::sqrt(torch::nn::functional::softplus(gate_f32));
   torch::Tensor topk_weights;
   torch::Tensor topk_ids;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // When present, correction bias affects expert selection but not weights.
+  // Accept either a shared [E] bias or a per-token [M, E] text/VL bias.
+  auto scores_with_bias = e_score_bias.defined() ? scores + e_score_bias.to(torch::kFloat32) : scores;
+#else
   // SGLang/vLLM semantics: selection uses biased scores, weights use unbiased scores
   auto scores_with_bias = scores + e_score_bias.to(torch::kFloat32).unsqueeze(0);
+#endif
   auto topk_result = torch::topk(scores_with_bias, static_cast<int64_t>(topk), /*dim=*/-1, /*largest=*/true,
                                  /*sorted=*/true);
   topk_ids = std::get<1>(topk_result).to(torch::kInt64);                 // [M, topk]
@@ -133,48 +191,77 @@ torch::Tensor GpuRefFp4MoeForward(const torch::Tensor& w1_dequant, const torch::
   auto x = hs_gpu.to(torch::kFloat32);  // [M, K]
   if (backend == Fp4Backend::kHummingW4A8) {
     x = Fp8QuantDequantGpu(x);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  } else if (backend == Fp4Backend::kHummingW4A4 || backend == Fp4Backend::kHummingFusedW4A4) {
+    // Layer quantizes the M token rows once (per-32 groups along K) and
+    // gathers them per pair — identical values per pair of a token.
+    x = Fp4QuantDequantGpu(x);
+#endif
   }
   auto cache1 = torch::zeros({M * static_cast<int64_t>(topk), static_cast<int64_t>(N * 2)},
                              torch::TensorOptions().device(torch::kCUDA).dtype(torch::kFloat32));
-  for (int64_t e = 0; e < static_cast<int64_t>(E); ++e) {
-    auto mask = (flat_ids == e);
+  // Sparse oracle weights are keyed by explicit GLOBAL expert IDs, not rank-local IDs.
+  const size_t weight_count = weight_experts.empty() ? E : weight_experts.size();
+  for (size_t weight_index = 0; weight_index < weight_count; ++weight_index) {
+    const size_t e = weight_experts.empty() ? weight_index : weight_experts[weight_index];
+    if (e < expert_begin || e >= expert_end) continue;
+    auto mask = (flat_ids == static_cast<int64_t>(e));
     if (!mask.any().item<bool>()) continue;
     auto row_idx = mask.nonzero().squeeze(1);      // [num_rows]
     auto m_idx = flat_m.index_select(0, row_idx);  // [num_rows]
     auto x_e = x.index_select(0, m_idx);           // [num_rows, K]
-    cache1.index_copy_(0, row_idx, x_e.matmul(w1_dequant[e].t()));
+    // The mathematical partial uses the matching gate/up intermediate slices;
+    // router selection/normalization still sees every expert's unbiased score.
+    auto weight = w1_dequant[weight_index];
+    if (moe_tp_size > 1) {
+      const size_t offset = moe_tp_rank * N;
+      weight = torch::cat({weight.slice(0, offset, offset + N),
+                            weight.slice(0, full_N + offset, full_N + offset + N)}, 0);
+    }
+    cache1.index_copy_(0, row_idx, x_e.matmul(weight.t()));
   }
 
-  // 3. Activation: SiTU (K3) or SwiGLU with limit (DSv4)
+  // The fused W4A4 GEMMs store BF16 before activation and reduction.
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  if (backend == Fp4Backend::kHummingW4A4 || backend == Fp4Backend::kHummingFusedW4A4)
+    cache1 = cache1.to(torch::kBFloat16).to(torch::kFloat32);
+#endif
+
+  // 3. Activation: SwiGLU with limit.
   auto gate_part = cache1.slice(1, 0, static_cast<int64_t>(N));
   auto up_part = cache1.slice(1, static_cast<int64_t>(N), static_cast<int64_t>(N * 2));
-  torch::Tensor cache2;
-  if (situ_beta > 0.0f) {
-    // SiTU: gate_out = beta * tanh(g/beta) * sigmoid(g); up_out = linear_beta * tanh(u/linear_beta)
-    cache2 = (situ_beta * torch::tanh(gate_part / situ_beta) * torch::sigmoid(gate_part) * situ_linear_beta *
-              torch::tanh(up_part / situ_linear_beta));  // [M*topk, N]
-  } else {
-    // SwiGLU with limit
-    gate_part = torch::clamp_max(gate_part, swiglu_limit);
-    up_part = torch::clamp(up_part, -swiglu_limit, swiglu_limit);
-    cache2 = torch::nn::functional::silu(gate_part) * up_part;  // [M*topk, N]
-  }
+  gate_part = torch::clamp_max(gate_part, swiglu_limit);
+  up_part = torch::clamp(up_part, -swiglu_limit, swiglu_limit);
+  auto cache2 = torch::nn::functional::silu(gate_part) * up_part;  // [M*topk, N]
 
   // 4. GEMM2: per-expert batched matmul
   auto x2 = cache2;
   if (backend == Fp4Backend::kHummingW4A8) {
     x2 = Fp8QuantDequantGpu(x2);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  } else if (backend == Fp4Backend::kHummingW4A4 || backend == Fp4Backend::kHummingFusedW4A4) {
+    x2 = Fp4QuantDequantGpu(x2);
+#endif
   }
   auto cache3 = torch::zeros({M * static_cast<int64_t>(topk), static_cast<int64_t>(K)},
                              torch::TensorOptions().device(torch::kCUDA).dtype(torch::kFloat32));
-  for (int64_t e = 0; e < static_cast<int64_t>(E); ++e) {
-    auto mask = (flat_ids == e);
+  // Sparse oracle weights are keyed by explicit GLOBAL expert IDs, not rank-local IDs.
+  for (size_t weight_index = 0; weight_index < weight_count; ++weight_index) {
+    const size_t e = weight_experts.empty() ? weight_index : weight_experts[weight_index];
+    if (e < expert_begin || e >= expert_end) continue;
+    auto mask = (flat_ids == static_cast<int64_t>(e));
     if (!mask.any().item<bool>()) continue;
     auto row_idx = mask.nonzero().squeeze(1);
     auto m_idx = flat_m.index_select(0, row_idx);
     auto x2_e = x2.index_select(0, row_idx);  // [num_rows, N]
-    cache3.index_copy_(0, row_idx, x2_e.matmul(w2_dequant[e].t()));
+    auto weight = w2_dequant[weight_index].slice(1, moe_tp_rank * N, (moe_tp_rank + 1) * N);
+    cache3.index_copy_(0, row_idx, x2_e.matmul(weight.t()));
   }
+
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  if (backend == Fp4Backend::kHummingW4A4 || backend == Fp4Backend::kHummingFusedW4A4)
+    cache3 = cache3.to(torch::kBFloat16).to(torch::kFloat32);
+#endif
 
   // 5. Final reduce: output[m] = sum_k topk_weights[m,k] * cache3[m*topk+k]
   auto topk_w = topk_weights.reshape({-1, 1});                                               // [M*topk, 1]
@@ -227,10 +314,18 @@ std::vector<AccuracyResult> VerifyAccuracy(const ProcessedWeights& base, const F
   torch::Tensor w2_dequant = DequantFp4WeightGpu(base.w2, base.w2_scales, E_local, K, N);      // [E, K, N]
 
   // Determine which references are needed
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  bool need_bf16_ref = false, need_fp8_ref = false, need_fp4_ref = false;
+#else
   bool need_bf16_ref = false, need_fp8_ref = false;
+#endif
   for (const auto& spec : selected_backends) {
     if (spec.needs_fp8_ref)
       need_fp8_ref = true;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    else if (spec.needs_fp4_ref)
+      need_fp4_ref = true;
+#endif
     else
       need_bf16_ref = true;
   }
@@ -243,29 +338,33 @@ std::vector<AccuracyResult> VerifyAccuracy(const ProcessedWeights& base, const F
     auto hs_m = hs_full.slice(0, 0, static_cast<int64_t>(M));
     auto gate_m = gate_full.slice(0, 0, static_cast<int64_t>(M));
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    torch::Tensor ref_bf16, ref_fp8, ref_fp4;
+#else
     torch::Tensor ref_bf16, ref_fp8;
+#endif
     if (need_bf16_ref) {
       ref_bf16 = GpuRefFp4MoeForward(w1_dequant, w2_dequant, cfg, hs_m, gate_m, Fp4Backend::kMarlin, e_score_bias);
     }
     if (need_fp8_ref) {
       ref_fp8 = GpuRefFp4MoeForward(w1_dequant, w2_dequant, cfg, hs_m, gate_m, Fp4Backend::kHummingW4A8, e_score_bias);
     }
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    if (need_fp4_ref) {
+      ref_fp4 = GpuRefFp4MoeForward(w1_dequant, w2_dequant, cfg, hs_m, gate_m, Fp4Backend::kHummingW4A4, e_score_bias);
+    }
+#endif
 
     for (size_t b = 0; b < selected_backends.size(); ++b) {
       const auto& spec = selected_backends[b];
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      const torch::Tensor& ref = spec.needs_fp8_ref ? ref_fp8 : (spec.needs_fp4_ref ? ref_fp4 : ref_bf16);
+#else
       const auto& ref = spec.needs_fp8_ref ? ref_fp8 : ref_bf16;
+#endif
       float cos = CosineSim(all_outputs[b][i], ref);
       bool has_nan = ref.isnan().any().item<bool>() || all_outputs[b][i].isnan().any().item<bool>();
-      // K3 M=1: BF16 tensor-core GEMM accumulating 16 sigmoid-weighted expert
-      // outputs for a single token bottoms out at cos_sim ~0.937, below the
-      // 0.95 Marlin threshold.  This is an inherent precision floor — M=4
-      // (0.985) and M=16 (0.993) confirm the computation is correct.  Relax
-      // the bound to 0.90 so the case is still checked (catches regressions)
-      // rather than silently skipped.
       float threshold = spec.cos_threshold;
-      if (cfg.is_k3() && M == 1) {
-        threshold = 0.90f;
-      }
       results.push_back({cos > threshold && !has_nan, &spec, M, cos, has_nan, threshold});
     }
   }

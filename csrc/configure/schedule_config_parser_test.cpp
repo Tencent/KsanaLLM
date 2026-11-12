@@ -3,7 +3,6 @@
 ==============================================================================*/
 
 #include "configure/schedule_config_parser.h"
-
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -16,7 +15,9 @@
 #include <vector>
 
 #include "cache_manager/cache_layout/mamba_cache_layout.h"
+#include "configure/fp4_moe_backend.h"
 #include "configure/global_context.h"
+#include "configure/moe_parallel_utils.h"
 #include "configure/yaml_reader.h"
 #include "device/device_utils.h"
 #include "gtest/gtest.h"
@@ -4790,5 +4791,252 @@ TEST_F(ScheduleConfigParserTest, DcuFlexibleCacheConfigurationPreservesTheShared
   }
 }
 #endif
+
+TEST(Fp4MoeBackendPolicy, ArchitectureDefaults) {
+  EXPECT_EQ(ResolveFp4MoeBackend(nullptr, 120, true).backend, FP4HummingFusedW4A4);
+  for (int sm : {0, 80, 90, 100, 121}) {
+    EXPECT_EQ(ResolveFp4MoeBackend(nullptr, sm, true).backend, FP4HummingW4A8);
+  }
+  EXPECT_EQ(ResolveFp4MoeBackend(nullptr, 120, false).backend, FP4HummingW4A8);
+  EXPECT_STREQ(ResolveFp4MoeBackend(nullptr, 120, true).source, "architecture_default");
+}
+
+TEST(Fp4MoeBackendPolicy, ExplicitOverrides) {
+  for (int sm : {90, 120}) {
+    EXPECT_EQ(ResolveFp4MoeBackend("humming_w4a8", sm, true).backend, FP4HummingW4A8);
+  }
+  EXPECT_EQ(ResolveFp4MoeBackend("humming_group_w4a4", 120, true).backend, FP4HummingW4A4);
+  EXPECT_EQ(ResolveFp4MoeBackend("humming_fused_w4a4", 120, true).backend, FP4HummingFusedW4A4);
+  EXPECT_STREQ(ResolveFp4MoeBackend("humming_group_w4a4", 120, true).source, "explicit");
+  EXPECT_EQ(ResolveFp4MoeBackend("marlin", 120, true).backend, FP4Marlin);
+  EXPECT_EQ(ResolveFp4MoeBackend("humming_w4a16", 120, true).backend, FP4HummingW4A16);
+  EXPECT_EQ(ResolveFp4MoeBackend("triton", 120, true).backend, FP4Triton);
+}
+
+TEST(Fp4MoeBackendPolicy, LegacyAliasAndInvalidValues) {
+  auto legacy = ResolveFp4MoeBackend("humming_w4a4", 120, true);
+  EXPECT_EQ(legacy.backend, FP4HummingW4A4);
+  EXPECT_TRUE(legacy.legacy_alias);
+  EXPECT_STREQ(legacy.name, "humming_group_w4a4");
+  EXPECT_FALSE(ResolveFp4MoeBackend("humming_group_w4a4", 120, true).legacy_alias);
+  for (const char *invalid : {"", "humming_group_W4A4", "humming_group_w4a4 ", "bad_backend"}) {
+    EXPECT_THROW(ResolveFp4MoeBackend(invalid, 120, true), std::runtime_error);
+  }
+}
+
+TEST(Fp4MoeBackendPolicy, UnavailableBuild) {
+  for (const char *unavailable : {"humming_group_w4a4", "humming_w4a4", "humming_fused_w4a4"}) {
+    for (int sm : {0, 90, 100, 120, 121}) {
+      EXPECT_ANY_THROW(ResolveFp4MoeBackend(unavailable, sm, false));
+      if (sm != 120) EXPECT_ANY_THROW(ResolveFp4MoeBackend(unavailable, sm, true));
+    }
+  }
+  EXPECT_EQ(ResolveFp4MoeBackend("bad_backend", 90, false).backend, FP4Triton);
+  EXPECT_STREQ(ResolveFp4MoeBackend("bad_backend", 90, false).source, "legacy_fallback");
+  EXPECT_EQ(ResolveFp4MoeBackend("humming_w4a8", 120, false).backend, FP4HummingW4A8);
+}
+
+TEST_F(ScheduleConfigParserTest, Fp4BackendDefaultAndExplicitEndToEnd) {
+  EnvGuard guard("FP4_MOE_BACKEND");
+  const auto yaml_path = CreateTempYamlConfig();
+  YamlReader reader;
+  ASSERT_TRUE(reader.LoadFile(yaml_path).OK());
+  auto model = LoadModelConfig(
+      reader.GetScalar<std::string>(reader.GetRootNode(), "model_spec.base_model.model_dir", ""), false);
+  int sm = 0;
+#ifdef ENABLE_CUDA
+  sm = GetCurrentDeviceSmVersion();
+#endif
+  for (const char *value : {static_cast<const char *>(nullptr), "humming_w4a8", "humming_group_w4a4", "humming_w4a4",
+                            "humming_fused_w4a4"}) {
+    SCOPED_TRACE(value ? value : "architecture default");
+    parser_->Reset();
+    if (value)
+      setenv("FP4_MOE_BACKEND", value, 1);
+    else
+      unsetenv("FP4_MOE_BACKEND");
+    const bool sm120_backend = value && std::string(value) != "humming_w4a8";
+    if (sm120_backend && (!kHasSm120Fp4Moe || sm != 120)) {
+      EXPECT_THROW(parser_->ParseScheduleConfig(reader, *model), std::runtime_error);
+      continue;
+    }
+    ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+    RuntimeConfig config;
+    ASSERT_TRUE(parser_->GetRuntimeConfig(config).OK());
+    EXPECT_EQ(config.fp4_moe_backend, ResolveFp4MoeBackend(value, sm).backend);
+  }
+}
+
+TEST_F(ScheduleConfigParserTest, Fp4BackendInvalidEndToEnd) {
+  EnvGuard guard("FP4_MOE_BACKEND");
+  setenv("FP4_MOE_BACKEND", "bad_backend", 1);
+  const auto yaml_path = CreateTempYamlConfig();
+  YamlReader reader;
+  ASSERT_TRUE(reader.LoadFile(yaml_path).OK());
+  auto model = LoadModelConfig(
+      reader.GetScalar<std::string>(reader.GetRootNode(), "model_spec.base_model.model_dir", ""), false);
+  if (kHasSm120Fp4Moe) {
+    EXPECT_THROW(parser_->ParseScheduleConfig(reader, *model), std::runtime_error);
+  } else {
+    ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+    RuntimeConfig config;
+    ASSERT_TRUE(parser_->GetRuntimeConfig(config).OK());
+    EXPECT_EQ(config.fp4_moe_backend, FP4Triton);
+  }
+}
+
+TEST(MoeParallelGeometryTest, RejectsInvalidParallelSizesBeforeDivision) {
+  for (const auto &sizes : std::vector<std::pair<size_t, size_t>>{{0, 1}, {8, 0}, {4, 8}, {8, 3}}) {
+    EXPECT_ANY_THROW(ResolveMoeTensorParallelSize(sizes.first, sizes.second));
+  }
+  EXPECT_EQ(ResolveMoeTensorParallelSize(8, 8), 1);
+  EXPECT_EQ(ResolveMoeTensorParallelSize(8, 4), 2);
+  EXPECT_EQ(ResolveMoeTensorParallelSize(8, 2), 4);
+  EXPECT_EQ(ResolveMoeTensorParallelSize(8, 1), 8);
+}
+
+#if defined(ENABLE_CUDA) && (defined(HAS_SM120) || defined(HAS_SM120A))
+TEST_F(ScheduleConfigParserTest, TensorParallelAutoDetectionPrecedesMoeValidation) {
+  int devices = 0;
+  GetDeviceCount(&devices);
+  ASSERT_GT(devices, 0);
+  const auto yaml_path = CreateTempYamlConfig();
+  for (bool omitted : {true, false}) {
+    parser_->Reset();
+    YamlReader reader;
+    ASSERT_TRUE(reader.LoadFile(yaml_path).OK());
+    auto root = reader.GetRootNode();
+    if (omitted)
+      root["setting"]["global"].remove("tensor_para_size");
+    else
+      root["setting"]["global"]["tensor_para_size"] = 0;
+    root["setting"]["global"]["expert_para_size"] = devices;
+    auto model = LoadModelConfig(root["model_spec"]["base_model"]["model_dir"].as<std::string>(), false);
+    auto reload = [&]() {
+      std::ofstream(yaml_path) << root;
+      ASSERT_TRUE(reader.LoadFile(yaml_path).OK());
+    };
+    reload();
+    ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+    RuntimeConfig config;
+    ASSERT_TRUE(parser_->GetRuntimeConfig(config).OK());
+    EXPECT_EQ(config.parallel_basic_config.tensor_parallel_size, static_cast<size_t>(devices));
+    root["setting"]["global"]["expert_para_size"] = devices + 1;
+    reload();
+    EXPECT_ANY_THROW(parser_->ParseScheduleConfig(reader, *model));
+    root["setting"]["global"]["expert_para_size"] = 0;
+    reload();
+    EXPECT_ANY_THROW(parser_->ParseScheduleConfig(reader, *model));
+  }
+}
+#endif
+
+TEST_F(ScheduleConfigParserTest, Nvfp4CodecGeometry) {
+  const auto yaml_path = CreateTempYamlConfig();
+  for (const auto &[heads, dtype, has_dsv4, should_pass] :
+       std::vector<std::tuple<size_t, DataType, bool, bool>>{{8, TYPE_BF16, true, true},
+                                                            {16, TYPE_BF16, true, true},
+                                                            {4, TYPE_BF16, true, false},
+                                                            {8, TYPE_FP16, true, false},
+                                                            {8, TYPE_BF16, false, false}}) {
+    SCOPED_TRACE(fmt::format("heads={}, dtype={}, has_dsv4={}", heads, static_cast<int>(dtype), has_dsv4));
+    parser_->Reset();
+    YamlReader reader;
+    ASSERT_TRUE(reader.LoadFile(yaml_path).OK());
+    auto root = reader.GetRootNode();
+    // Codec geometry is per rank; TP=1 exercises H8/H16 without requiring an eight-device runner.
+    root["setting"]["global"]["tensor_para_size"] = 1;
+    root["setting"]["quantization_config"]["kv_cache"]["dtype"] = "nvfp4_ds_mla";
+    std::ofstream(yaml_path) << root;
+    ASSERT_TRUE(reader.LoadFile(yaml_path).OK());
+    const auto model_dir = root["model_spec"]["base_model"]["model_dir"].as<std::string>();
+    auto model = LoadModelConfig(model_dir, false);
+    ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+    model->weight_data_type = dtype;
+    model->size_per_head = 512;
+    model->head_num = heads;
+    model->dsv4_attn_config.qk_rope_head_dim = 64;
+    model->dsv4_attn = has_dsv4 ? &model->dsv4_attn_config : nullptr;
+    bool supported_sm = false;
+#if defined(ENABLE_CUDA) && (defined(HAS_SM120) || defined(HAS_SM120A))
+    supported_sm = GetCurrentDeviceSmVersion() == 120;
+#endif
+    if (should_pass && supported_sm) {
+      EXPECT_NO_THROW(parser_->UpdateMembers(model_dir, *model));
+      RuntimeConfig config;
+      ASSERT_TRUE(parser_->GetRuntimeConfig(config).OK());
+      EXPECT_EQ(config.attn_backend_config.kv_cache_dtype_str, "nvfp4_ds_mla");
+      EXPECT_EQ(config.attn_backend_config.kv_cache_dtype, TYPE_NVFP4_DS_MLA);
+    } else {
+      EXPECT_ANY_THROW(parser_->UpdateMembers(model_dir, *model));
+    }
+  }
+}
+
+#if defined(ENABLE_CUDA) && (defined(HAS_SM120) || defined(HAS_SM120A))
+TEST_F(ScheduleConfigParserTest, Nvfp4CodecContextParallelRejection) {
+  if (GetCurrentDeviceSmVersion() != 120) GTEST_SKIP() << "NVFP4 codec requires an SM120 device";
+  int devices = 0;
+  GetDeviceCount(&devices);
+  if (devices < 2) GTEST_SKIP() << "PCP codec rejection requires two visible devices";
+  const auto yaml_path = CreateTempYamlConfig();
+  {
+    parser_->Reset();
+    YamlReader reader;
+    ASSERT_TRUE(reader.LoadFile(yaml_path).OK());
+    auto root = reader.GetRootNode();
+    root["setting"]["global"]["tensor_para_size"] = 2;
+    root["setting"]["context_parallel"]["attn_cp_size"] = 2;
+    root["setting"]["quantization_config"]["kv_cache"]["dtype"] = "nvfp4_ds_mla";
+    std::ofstream(yaml_path) << root;
+    ASSERT_TRUE(reader.LoadFile(yaml_path).OK());
+    const auto model_dir = root["model_spec"]["base_model"]["model_dir"].as<std::string>();
+    auto model = LoadModelConfig(model_dir, false);
+    ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+    // Valid codec geometry ensures the rejection comes from PCP support, not head shape.
+    RuntimeConfig runtime_config;
+    ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+    ASSERT_EQ(runtime_config.parallel_basic_config.attn_cp_size, 2);
+    model->weight_data_type = TYPE_BF16;
+    model->size_per_head = 512;
+    model->head_num = 16;
+    model->dsv4_attn_config.qk_rope_head_dim = 64;
+    model->dsv4_attn = &model->dsv4_attn_config;
+    try {
+      parser_->UpdateMembers(model_dir, *model);
+      FAIL() << "NVFP4 codec must reject PCP";
+    } catch (const std::runtime_error &error) {
+      EXPECT_NE(std::string(error.what()).find("nvfp4_ds_mla does not support PCP"), std::string::npos);
+    }
+  }
+}
+#endif
+
+TEST(MoeParallelGeometryTest, TensorPartnersOwnSameExpertWindow) {
+  for (size_t ep : {1UL, 2UL, 4UL, 8UL}) {
+    for (size_t rank = 0; rank < 8; ++rank) {
+      EXPECT_EQ(MoeGlobalExpertRank(rank, ep, 0), rank % ep);
+      EXPECT_EQ(MoeGlobalExpertRank(rank, ep, 1), ep + rank % ep);
+      for (size_t other = rank % ep; other < 8; other += ep) {
+        EXPECT_EQ(MoeGlobalExpertRank(rank, ep, 0), MoeGlobalExpertRank(other, ep, 0));
+      }
+    }
+  }
+  EXPECT_ANY_THROW(MoeGlobalExpertRank(0, 0, 0));
+}
+
+TEST(MoeParallelGeometryTest, BackboneAndDraftTileConstraints) {
+  for (const auto &layer : std::vector<std::pair<size_t, size_t>>{{384, 6}, {128, 3}}) {
+    EXPECT_NO_THROW(ValidateHummingMoeShape(5120, 2304, layer.first, layer.second, 8, 8, 1, 128));
+    EXPECT_NO_THROW(ValidateHummingMoeShape(5120, 2304, layer.first, layer.second, 8, 4, 1, 128));
+    EXPECT_NO_THROW(ValidateHummingMoeShape(5120, 2304, layer.first, layer.second, 8, 2, 1, 64));
+    EXPECT_ANY_THROW(ValidateHummingMoeShape(5120, 2304, layer.first, layer.second, 8, 2, 1, 128));
+    EXPECT_ANY_THROW(ValidateHummingMoeShape(5120, 2304, layer.first, layer.second, 8, 1, 1, 64));
+  }
+  EXPECT_ANY_THROW(ValidateHummingMoeShape(5120, 2305, 384, 6, 8, 4, 1, 128));
+  EXPECT_ANY_THROW(ValidateHummingMoeShape(5120, 2304, 383, 6, 8, 4, 1, 128));
+  EXPECT_ANY_THROW(ValidateHummingMoeShape(5120, 2304, 128, 129, 8, 4, 1, 128));
+  EXPECT_ANY_THROW(ValidateHummingMoeShape(5120, 2304, 384, 6, 8, 4, 0, 128));
+}
 
 }  // namespace ksana_llm

@@ -13,6 +13,60 @@
 
 namespace ksana_llm {
 
+#ifdef ENABLE_CUDA
+TEST_F(LayerTest, NativeNcclSumWithUnactivatedLparThreshold) {
+  int count = 0;
+  GetDeviceCount(&count);
+  if (count < 2) GTEST_SKIP() << "Native NCCL SUM regression needs two GPUs";
+  const char* original = std::getenv("KSANA_LPAR_THRESHOLD");
+  const bool present = original != nullptr;
+  const std::string saved = present ? original : "";
+  // Exercise actual BF16 SUM above each inherited numeric threshold. No LPAR
+  // policy has been activated, so both architectures must keep native NCCL.
+  for (const char* threshold : {"0", "2"}) {
+    setenv("KSANA_LPAR_THRESHOLD", threshold, 1);
+    // A newly created communicator group needs its own bootstrap identity.
+    const auto uid = GenerateNCCLUniqueID();
+    std::vector<std::thread> threads;
+    for (int rank = 0; rank < 2; ++rank) {
+      threads.emplace_back([&, rank] {
+        SetDevice(rank);
+        auto context = std::make_shared<Context>();
+        context->global = std::make_shared<GlobalContext>(2, 1, 1, Singleton<Environment>::GetInstance());
+        context->device = std::make_shared<DeviceContext>(2);
+        context->device->ext->InitNcclParam(uid);
+        RuntimeConfig config;
+        config.inter_data_type = TYPE_BF16;
+        config.enable_cuda_graph = true;
+        Tensor input(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {16});
+        Tensor output(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {16});
+        std::vector<bfloat16> host(16, static_cast<bfloat16>(rank + 1));
+        auto& stream = context->device->GetPrimaryComputeStream();
+        MemcpyAsync(input.GetPtr<void>(), host.data(), input.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, stream);
+        StreamSynchronize(stream);
+        NcclAllReduceSumLayer layer;
+        EXPECT_TRUE(layer.Init({}, config, context, rank).OK());
+        EXPECT_TRUE(layer.Forward(&input, &output).OK());
+        StreamSynchronize(context->device->GetCommStream());
+        MemcpyAsync(host.data(), output.GetPtr<void>(), output.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST, stream);
+        StreamSynchronize(stream);
+        for (auto value : host) EXPECT_FLOAT_EQ(static_cast<float>(value), 3.0f);
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+        // The installed policy must still forbid a hidden SUM above threshold.
+        layer.SetLparGuard(true, 2);
+        EXPECT_EQ(layer.Forward(&input, &output).GetCode(), RET_INVALID_ARGUMENT);
+#  endif
+      });
+    }
+    for (auto& thread : threads) thread.join();
+  }
+  if (present)
+    setenv("KSANA_LPAR_THRESHOLD", saved.c_str(), 1);
+  else
+    unsetenv("KSANA_LPAR_THRESHOLD");
+}
+#endif
+
 #ifndef ENABLE_DCU
 TEST_F(LayerTest, AddLayerTest) {
 #  ifndef ENABLE_TOPS

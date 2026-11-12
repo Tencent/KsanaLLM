@@ -151,6 +151,13 @@ Dsv4Mqa::Dsv4Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_con
   flash_attention_param.push_back(true);  // is_multi_token
   flash_attention_param.push_back(attn_config.layer_info.mrope_section_ptr);
   flash_attention_param.push_back(attn_config.layer_info.base_cfg->enable_qk_pre_norm_before_rotary_pos);
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  const Dsv4AttentionCapacity attention_capacity = Dsv4AttentionCapacity::Create(
+      creation_context.runtime_config.max_step_token_num, creation_context.runtime_config.max_seq_len,
+      dsv4_attn_config.sliding_window, base_cfg->dspark ? base_cfg->dspark->dspark_block_size : 0,
+      base_cfg->dsa->index_topk, compress_ratio_);
+  flash_attention_param.push_back(attention_capacity);
+#endif
   flash_attention_param.push_back(compress_ratio_);  // dsv4 specific (append last)
 
   flash_dsv4_attention_layer_ = std::make_unique<FlashDsv4AttentionLayer>();
@@ -164,6 +171,9 @@ Dsv4Mqa::Dsv4Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_con
   paged_attention_param.push_back(false);    // is_multi_token
   paged_attention_param.push_back(nullptr);  // mrope_section_ptr
   paged_attention_param.push_back(attn_config.layer_info.base_cfg->enable_qk_pre_norm_before_rotary_pos);
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  paged_attention_param.push_back(attention_capacity);
+#endif
   paged_attention_param.push_back(compress_ratio_);  // dsv4 specific (append last)
 
   paged_dsv4_attention_layer_ = std::make_unique<PagedDsv4AttentionLayer>();
@@ -702,7 +712,6 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
     }
   }
 
-
   // Now hidden_buffer_tensors_0 and hidden_buffer_tensors_1 are free
 
   // ── wq_b: q_lora → Q ─────────────────────────────────────────────────────
@@ -959,6 +968,10 @@ Status Dsv4Mqa::RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta&
   inputs.attn_sink = &attn_sink_weight_;
   inputs.raw_out_loc = &mqa_input_info.raw_out_loc_tensor;
   inputs.swa_indices = &mqa_input_info.swa_block_indices_tensor;
+  if (mqa_input_info.sm120_swa_indices_tensor.GetPtr<void>(false) != nullptr) {
+    inputs.prepared_swa_indices = &mqa_input_info.sm120_swa_indices_tensor;
+    inputs.prepared_swa_lengths = &mqa_input_info.sm120_swa_lengths_tensor;
+  }
   if (compress_ratio_ > 0) {
     inputs.layer_extra_kv_cache = &layer_kv_cache_ptr;
     if (compress_ratio_ == 4) {
@@ -991,10 +1004,8 @@ Status Dsv4Mqa::RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicat
                                    Tensor& full_topk_indices, Tensor& attn_output, Tensor& layer_kv_cache_ptr,
                                    Tensor& layer_swa_kv_cache_ptr_tensor, size_t full_token_count,
                                    size_t local_token_count, ForwardingContext& forwarding_context) {
-  constexpr size_t kMinNumHeads = 64;  // matches FlashDsv4AttentionLayer's expanded-Q width
-
-  // Expanded-Q geometry, keyed off the KV cache format exactly as FlashDsv4AttentionLayer's
-  // write/attend pair is: kFp8DsMla expands Q to kMinNumHeads of the model's inter dtype, while
+  // Expanded-Q geometry also follows the layer's SM120 native-head policy;
+  // Hopper's packed path expands Q to 64 heads, while
   // kFp8E4M3 emits DENSE fp8 at the true n_local_heads_ width. The views below must carry that exact
   // width AND element size, because CpCommunicator::ScatterToLocal derives its per-row byte stride
   // from the source tensor's own GetTotalBytes()/rows -- a bf16-typed 64-head view over an fp8
@@ -1002,7 +1013,7 @@ Status Dsv4Mqa::RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicat
   // CUDA PCP produced garbage on an fp8_e4m3 KV cache while fp8_ds_mla was fine. The underlying
   // TensorBuffers stay sized for the kFp8DsMla worst case, so the fp8 layout always fits.
   const bool q_is_dense_fp8 = (kv_cache_dtype_ == DataType::TYPE_FP8_E4M3);
-  const size_t expanded_q_cols = q_is_dense_fp8 ? n_local_heads_ * head_dim_ : kMinNumHeads * head_dim_;
+  const size_t expanded_q_cols = flash_dsv4_attention_layer_->GetExpandedQueryHeadCount() * head_dim_;
 
   // ── Phase 1: write -- run over the CP group's whole gathered new-token set, writing this rank's
   // own physical SWA/extra pool with every new token's KV (PCP replicates the full pool on every

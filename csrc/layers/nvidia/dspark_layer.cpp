@@ -29,24 +29,27 @@ Status DSparkLayer::ForwardInjectKV(void* kv_in, const void* kv_norm_weight, voi
                                     const int64_t* positions, const void* cos_sin_cache, const int32_t* raw_out_loc,
                                     float norm_eps, int num_tokens, int64_t page_stride, int page_bits,
                                     DataType kv_cache_dtype, int64_t /*num_blocks*/) {
-#define DISPATCH_INJECT_KV_BY_KVTYPE(kv_cache_dtype, ...)                                                      \
-  switch (kv_cache_dtype) {                                                                                    \
-    case TYPE_FP8_DS_MLA:                                                                                      \
-      CUDA_CHECK_LAST_ERROR(                                                                                   \
-          llm_kernels::nvidia::InvokeDSparkInjectKV<llm_kernels::utils::KVCacheType::kFp8DsMla>(__VA_ARGS__)); \
-      break;                                                                                                   \
-    case TYPE_FP8_E4M3:                                                                                        \
-      CUDA_CHECK_LAST_ERROR(                                                                                   \
-          llm_kernels::nvidia::InvokeDSparkInjectKV<llm_kernels::utils::KVCacheType::kFp8E4M3>(__VA_ARGS__));  \
-      break;                                                                                                   \
-    default:                                                                                                   \
-      KLLM_THROW(fmt::format("DSparkLayer: unsupported kv_cache_dtype {}", GetTypeString(kv_cache_dtype)));    \
+#define INJECT_KV(kv_type)                                                                                   \
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeDSparkInjectKV<llm_kernels::utils::KVCacheType::kv_type>( \
+      reinterpret_cast<const __nv_bfloat16*>(kv_in), reinterpret_cast<const __nv_bfloat16*>(kv_norm_weight), \
+      swa_kv_cache, positions, reinterpret_cast<const __nv_bfloat16*>(cos_sin_cache), raw_out_loc, norm_eps, \
+      num_tokens, page_stride, page_bits, context_->device->GetPrimaryComputeStream().Get()))
+  switch (kv_cache_dtype) {
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+    case TYPE_NVFP4_DS_MLA:
+      INJECT_KV(kNvfp4DsMla);
+      break;
+#endif
+    case TYPE_FP8_DS_MLA:
+      INJECT_KV(kFp8DsMla);
+      break;
+    case TYPE_FP8_E4M3:
+      INJECT_KV(kFp8E4M3);
+      break;
+    default:
+      KLLM_THROW(fmt::format("DSparkLayer: unsupported kv_cache_dtype {}", GetTypeString(kv_cache_dtype)));
   }
-  DISPATCH_INJECT_KV_BY_KVTYPE(kv_cache_dtype, reinterpret_cast<const __nv_bfloat16*>(kv_in),
-                               reinterpret_cast<const __nv_bfloat16*>(kv_norm_weight), swa_kv_cache, positions,
-                               reinterpret_cast<const __nv_bfloat16*>(cos_sin_cache), raw_out_loc, norm_eps, num_tokens,
-                               page_stride, page_bits, context_->device->GetPrimaryComputeStream().Get());
-#undef DISPATCH_INJECT_KV_BY_KVTYPE
+#undef INJECT_KV
   return Status();
 }
 

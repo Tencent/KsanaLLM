@@ -36,8 +36,8 @@ Status TpCommunicator::AllReduce(std::vector<Tensor>& reduce_buffer_tensors,
       sub_comm = &forwarding_context.GetContext()->device->ext->GetNCCLParam().attn_tp_comm;
     }
 #endif
-    forwarding_context.GetModelCommunicator()->ReduceSum(reduce_buffer_tensors, hidden_buffer_tensors_0,
-                                                         is_multi_token_forward, /*use_custom*/ true, sub_comm);
+    STATUS_CHECK_RETURN(forwarding_context.GetModelCommunicator()->ReduceSum(
+        reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, /*use_custom*/ true, sub_comm));
   }
   return Status();
 }

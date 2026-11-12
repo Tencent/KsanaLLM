@@ -6,6 +6,8 @@
 
 #include "flash_sparse_mla_test_common.h"
 
+#include "csrc/kernels/nvidia/others/flashinfer/main/v2/sparse_mla_sm120/llm_flashinfer_sparse_mla_sm120_v2.h"
+
 #include <functional>
 #include <iomanip>
 #include <sstream>
@@ -170,7 +172,16 @@ inline void MeasureAndSave(LlamaNvidiaFlashSparseMlaTestSuit& fx, const ModelCon
 
   using T = __nv_bfloat16;
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // v2 (post-refactor) kernels natively support any heads <= 128 including
+  // the runtime-head instantiation; only the sm90 FlashMLA path needs the
+  // 64-head expansion.
+  const bool sm120_path = IsFlashinferSparseMlaSm120V2Supported();
+  const bool need_expand_bf16 =
+      (spec.backend == MlaBackend::kFp8DsMla) && (num_heads_q < 64) && !sm120_path;
+#else
   const bool need_expand_bf16 = (spec.backend == MlaBackend::kFp8DsMla) && (num_heads_q < 64);
+#endif
   torch::Tensor d_expanded_q;
   torch::Tensor d_expanded_out;
   if (need_expand_bf16) {

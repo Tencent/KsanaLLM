@@ -109,7 +109,7 @@ void NvidiaDeviceContextExtension<T>::InitNcclParam(ncclUniqueId nccl_uid, int a
     }
   }
 
-  init_done_.store(true, std::memory_order_relaxed);
+  init_done_.store(true, std::memory_order_release);
   KLLM_LOG_DEBUG << "Init nvidia nccl param done.";
 }
 

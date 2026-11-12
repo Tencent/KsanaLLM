@@ -63,7 +63,7 @@ Status MoE::Forward(Tensor hidden_states, Tensor gating_output, Tensor workspace
   Tensor output = output_tensors[0];
   if (use_vl_correction_bias_) {
     KLLM_CHECK_WITH_INFO(moe_layer_->SupportsVlRouting(),
-                         "DeepSeek-V4.1 VL routing currently requires the Humming W4A8 MoE backend");
+                         "DeepSeek-V4.1 VL routing requires a MoE backend with VL correction-bias support");
     KLLM_CHECK_WITH_INFO(input_ids != nullptr, "DeepSeek-V4.1 VL routing requires input_ids");
     KLLM_CHECK_WITH_INFO(!e_score_correction_bias_vl_weight_.shape.empty(), "DeepSeek-V4.1 VL routing bias is missing");
     exec_ctx.vl_correction_bias = &e_score_correction_bias_vl_weight_;

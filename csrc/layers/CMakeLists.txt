@@ -30,9 +30,13 @@ set(layers_nvidia_SRCS "")
 set(layers_nvidia_LIBS "")
 
 if(WITH_CUDA)
-  file(GLOB_RECURSE layers_nvidia_SRCS
+  file(GLOB_RECURSE layers_nvidia_SRCS CONFIGURE_DEPENDS
     ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/*.cpp
     ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/*.cu)
+  if(NOT (HAS_SM120 OR HAS_SM120A))
+    list(FILTER layers_nvidia_SRCS EXCLUDE REGEX "humming_grouped_wfp4a4_moe_layer|humming_fused_wfp4a4_moe_layer")
+    list(FILTER layers_nvidia_SRCS EXCLUDE REGEX "/low_precision_all_reduce(_sum_layer)?\\.cpp$")
+  endif()
   list(FILTER layers_nvidia_SRCS EXCLUDE REGEX ".*test\.cpp")
   list(FILTER layers_nvidia_SRCS EXCLUDE REGEX ".*test\.cu")
   list(APPEND layers_nvidia_LIBS ${NCCL_LIBRARIES} -lcudart -lcublas -lcublasLt)
@@ -108,6 +112,12 @@ if(WITH_DCU)
   endif()
 endif()
 
+if(WITH_CUDA AND (HAS_SM120 OR HAS_SM120A))
+  cpp_test(low_precision_all_reduce_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/tests/low_precision_all_reduce_test.cpp
+    DEPS ${layers_test_common_DEPS})
+endif()
+
 cpp_test(matmul_layers_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/matmul_layer_test.cpp
   DEPS ${layers_test_common_DEPS})
@@ -133,6 +143,10 @@ if(WITH_CUDA)
 
   cpp_test(dsv4_tail_copy_test
     SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/dsv4_tail_copy_test.cpp
+    DEPS ${layers_test_common_DEPS})
+
+  cpp_test(dsv4_attention_workspace_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/tests/dsv4_attention_workspace_test.cpp
     DEPS ${layers_test_common_DEPS})
 endif()
 

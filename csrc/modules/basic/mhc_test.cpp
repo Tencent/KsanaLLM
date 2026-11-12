@@ -2,9 +2,14 @@
 
 ==============================================================================*/
 
-#include "modules/basic/mhc.h"
+#include <torch/torch.h>
+
+#include <cstring>
+
+#include "layers/mhc_layer.h"
 #include "models/base/base_weight.h"
 #include "models/deepseek_v4/deepseek_v4_config.h"
+#include "modules/basic/mhc.h"
 #include "tests/test.h"
 #include "utils/random_generator.h"
 
@@ -26,8 +31,7 @@ class MhcWeight : public BaseWeight {
     return Tensor();
   }
 
-  void AddWeight() {
-    const size_t hidden_size = 7168;
+  void AddWeight(size_t hidden_size = 7168) {
     std::unordered_map<std::string, std::vector<size_t>> add_tensor_map;
     // mhc weight
     add_tensor_map["model.layers.0.hc_attn_fn"] = {24, hidden_size * 4};
@@ -60,7 +64,7 @@ class MhcTest : public testing::Test {
  protected:
   void SetUp() override {
     // Initialize the relevant
-    model_config->hidden_units = 7168;
+    model_config->hidden_units = fixture_hidden_size_;
     model_config->layernorm_eps = 1e-6;
     model_config->mhc = &model_config->mhc_config;
     model_config->mhc_config.hc_mult = 4;
@@ -68,7 +72,7 @@ class MhcTest : public testing::Test {
     model_config->mhc_config.hc_eps = 1e-6;
     model_config->mhc_config.hc_use_shift = true;
 
-    runtime_config.max_step_token_num = 10;
+    runtime_config.max_step_token_num = fixture_max_step_tokens_;
 
     context = std::make_shared<Context>();
     context->global.reset(new GlobalContext(1, 1, 1, Singleton<Environment>::GetInstance()));
@@ -83,6 +87,10 @@ class MhcTest : public testing::Test {
   void TearDown() override {}
 
  protected:
+  size_t fixture_hidden_size_ = 7168;
+  size_t fixture_token_num_ = 6;
+  size_t fixture_max_step_tokens_ = 10;
+
   std::shared_ptr<DeepSeekV4Config> model_config = std::make_shared<DeepSeekV4Config>();
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
@@ -465,6 +473,183 @@ class MhcTest : public testing::Test {
     check_against_reference(inplace_tensors[0]);
   }
 
+  // Run the production layer entry points with a full CPU FP32 reference.
+  // The measured PRO5000 shapes dispatch to 16 splits by default; inspect
+  // the actual GEMM buffer shape after Forward, rather than testing a copy
+  // of SelectMhcPreNumSplits in isolation.
+  template <typename T>
+  void TestMhcSplitRealShape(bool shifted, const int rank = 0) {
+    static_assert(std::is_same_v<T, bfloat16>, "Only support bfloat16");
+    SetDevice(rank);
+    if (context->device->ext->GetComputeCapacity() != 120) {
+      GTEST_SKIP() << "SM120 mHC split tuning regression";
+    }
+    const size_t token_num = fixture_token_num_;
+    const size_t hidden_size = model_config->hidden_units;
+    const uint32_t hc_mult = model_config->mhc_config.hc_mult;
+    const uint32_t sinkhorn_iters = model_config->mhc_config.hc_sinkhorn_iters;
+    const float eps = model_config->mhc_config.hc_eps;
+    const auto& stream = context->device->GetPrimaryComputeStream();
+    auto mhc_weight = std::make_shared<MhcWeight<T>>(runtime_config, rank, context);
+    mhc_weight->AddWeight(hidden_size);
+    Tensor fn = mhc_weight->GetModelWeights("model.layers.0.hc_attn_fn");
+    Tensor scale = mhc_weight->GetModelWeights("model.layers.0.hc_attn_scale");
+    Tensor base = mhc_weight->GetModelWeights("model.layers.0.hc_attn_base");
+    Tensor norm = mhc_weight->GetModelWeights("model.layers.0.input_layernorm.weight");
+
+    MhcLayer layer;
+    ASSERT_TRUE(
+        layer
+            .Init({model_config->layernorm_eps, hc_mult, sinkhorn_iters, eps, static_cast<uint32_t>(hidden_size)},
+                  runtime_config, context, rank)
+            .OK());
+    Tensor input(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {token_num, hc_mult * hidden_size});
+    Tensor out(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {token_num, hidden_size});
+    Tensor residual_out(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {token_num, hc_mult * hidden_size});
+    Tensor mix(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {MhcLayer::kMaxNumSplits, token_num, 24});
+    Tensor sqr_sum(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {MhcLayer::kMaxNumSplits, token_num});
+    Tensor pre(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {token_num, hc_mult});
+    Tensor previous_pre(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {token_num, hc_mult});
+    Tensor post(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {token_num, hc_mult});
+    Tensor comb(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {token_num, hc_mult * hc_mult});
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU);
+    const auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCPU);
+    auto dimensions = [](const Tensor& tensor) {
+      return std::vector<int64_t>(tensor.shape.begin(), tensor.shape.end());
+    };
+    auto download_f32 = [&](const Tensor& tensor) {
+      std::vector<float> host(tensor.GetElementNumber());
+      MemcpyAsync(host.data(), tensor.GetPtr<void>(), host.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST, stream);
+      StreamSynchronize(stream);
+      return torch::from_blob(host.data(), dimensions(tensor), f32).clone();
+    };
+    auto download_bf16 = [&](const Tensor& tensor) {
+      std::vector<T> host(tensor.GetElementNumber());
+      MemcpyAsync(host.data(), tensor.GetPtr<void>(), host.size() * sizeof(T), MEMCPY_DEVICE_TO_HOST, stream);
+      StreamSynchronize(stream);
+      return torch::from_blob(host.data(), dimensions(tensor), bf16).to(torch::kFloat32);
+    };
+    std::unordered_map<std::string, double> max_relative_errors;
+    auto expect_reference = [&](const torch::Tensor& got, const torch::Tensor& reference, double tolerance,
+                                const char* stage) {
+      ASSERT_TRUE(torch::isfinite(got).all().item<bool>()) << stage;
+      const double relative = ((got - reference).norm() / reference.norm().clamp_min(1e-20)).item<double>();
+      max_relative_errors[stage] = std::max(max_relative_errors[stage], relative);
+      RecordProperty(stage, fmt::format("{:.9e}", max_relative_errors[stage]));
+      EXPECT_LT(relative, tolerance) << stage << " hidden=" << hidden_size << " M=" << token_num;
+    };
+    const auto fn_cpu = download_f32(fn);
+    // SM120 sets allow_tf32 on fn's TMA descriptor: TMA rounds FP32 to
+    // TF32 (10 mantissa bits, nearest even) before the MMA reads shared memory.
+    // Reproduce that operand precision independently, then use CPU FP32 GEMM.
+    // Also retain the complete-FP32 prenorm GEMM error bound below.
+    torch::Tensor fn_tf32_cpu = fn_cpu.clone();
+    float* fn_tf32_data = fn_tf32_cpu.data_ptr<float>();
+    for (int64_t i = 0; i < fn_tf32_cpu.numel(); ++i) {
+      uint32_t bits;
+      std::memcpy(&bits, fn_tf32_data + i, sizeof(bits));
+      // Test weights are finite normal FP32 values. Ties retain an even
+      // TF32 mantissa; BF16 input values already fit exactly in TF32.
+      bits = (bits + 0xfffu + ((bits >> 13) & 1u)) & 0xffffe000u;
+      std::memcpy(fn_tf32_data + i, &bits, sizeof(bits));
+    }
+    RecordProperty("reference_weight_precision", "SM120 TMA TF32 round-to-nearest-even");
+    const double fn_quantization_error = ((fn_tf32_cpu - fn_cpu).norm() / fn_cpu.norm()).template item<double>();
+    RecordProperty("tf32_fn_quantization_relative_l2", fmt::format("{:.9e}", fn_quantization_error));
+    const auto scale_cpu = download_f32(scale);
+    const auto base_cpu = download_f32(base);
+    const auto norm_cpu = download_bf16(norm);
+    auto previous_pre_cpu = torch::zeros({static_cast<int64_t>(token_num), hc_mult}, f32);
+    previous_pre_cpu.select(1, 0).fill_(1.0f);
+    MemcpyAsync(previous_pre.GetPtr<void>(), previous_pre_cpu.data_ptr<float>(), previous_pre.GetTotalBytes(),
+                MEMCPY_HOST_TO_DEVICE, stream);
+
+    RandomGenerator<float> generator(419);
+    std::vector<T> input_host(input.GetElementNumber());
+    for (int iteration = 0; iteration < 2; ++iteration) {
+      SCOPED_TRACE(::testing::Message() << "hidden=" << hidden_size << " M=" << token_num << " shifted=" << shifted
+                                        << " iteration=" << iteration);
+      for (auto& value : input_host) value = static_cast<T>(generator(-1.0f, 1.0f));
+      const auto input_cpu = torch::from_blob(input_host.data(), dimensions(input), bf16).to(torch::kFloat32);
+      const auto gemm_cpu = torch::matmul(input_cpu, fn_cpu.t());
+      const auto gemm_tf32_cpu = torch::matmul(input_cpu, fn_tf32_cpu.t());
+      const auto sqr_cpu = input_cpu.square().sum(1);
+      const auto mixes =
+          gemm_tf32_cpu * torch::rsqrt(sqr_cpu / (hc_mult * hidden_size) + model_config->layernorm_eps).unsqueeze(1);
+      const auto pre_cpu =
+          torch::sigmoid(mixes.narrow(1, 0, hc_mult) * scale_cpu[0] + base_cpu.narrow(0, 0, hc_mult)) + eps;
+      const auto post_cpu =
+          torch::sigmoid(mixes.narrow(1, hc_mult, hc_mult) * scale_cpu[1] + base_cpu.narrow(0, hc_mult, hc_mult)) *
+          2.0f;
+      auto comb_cpu = torch::softmax((mixes.narrow(1, hc_mult * 2, hc_mult * hc_mult) * scale_cpu[2] +
+                                      base_cpu.narrow(0, hc_mult * 2, hc_mult * hc_mult))
+                                         .reshape({static_cast<int64_t>(token_num), hc_mult, hc_mult}),
+                                     -1) +
+                      eps;
+      comb_cpu = comb_cpu / (comb_cpu.sum(1, true) + eps);
+      for (uint32_t repeat = 1; repeat < sinkhorn_iters; ++repeat) {
+        comb_cpu = comb_cpu / (comb_cpu.sum(2, true) + eps);
+        comb_cpu = comb_cpu / (comb_cpu.sum(1, true) + eps);
+      }
+      const auto residual_cpu =
+          input_cpu.reshape({static_cast<int64_t>(token_num), hc_mult, static_cast<int64_t>(hidden_size)});
+      const auto applied_pre = shifted ? previous_pre_cpu : pre_cpu;
+      const auto collapsed = (residual_cpu * applied_pre.unsqueeze(2)).sum(1);
+      // Existing kernels keep FP32 collapse sumsq, but stash the numerator as
+      // BF16 shared memory before multiplying by rsqrt and the BF16 norm weight.
+      const auto out_cpu = (collapsed.to(torch::kBFloat16).to(torch::kFloat32) *
+                            torch::rsqrt(collapsed.square().mean(1, true) + model_config->layernorm_eps) * norm_cpu)
+                               .to(torch::kBFloat16)
+                               .to(torch::kFloat32);
+      MemcpyAsync(input.GetPtr<void>(), input_host.data(), input.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, stream);
+      if (shifted) {
+        // Match the module order: use the preceding sublayer's pre first,
+        // then publish this input's new pre/post/comb for the next sublayer.
+        ASSERT_TRUE(layer.ForwardApplyWithNormShift(&input, &previous_pre, &norm, &out).OK());
+        ASSERT_TRUE(layer.ForwardPreShift(&input, &fn, &scale, &base, &pre, &post, &comb, &mix, &sqr_sum).OK());
+      } else {
+        ASSERT_TRUE(
+            layer.ForwardPreWithNorm(&input, &fn, &scale, &base, &norm, &out, &mix, &sqr_sum, &post, &comb).OK());
+      }
+      ASSERT_EQ(mix.shape.size(), 3);
+      ASSERT_EQ(mix.shape[1], token_num);
+      ASSERT_EQ(mix.shape[2], 24);
+      ASSERT_EQ(sqr_sum.shape, (std::vector<size_t>{mix.shape[0], token_num}));
+      if (llm_kernels::utils::GetSMCount() == 110) {
+        EXPECT_EQ(mix.shape[0], 16u) << "Actual production Forward split dispatch";
+      }
+      RecordProperty("num_splits", static_cast<int>(mix.shape[0]));
+      // Read back the buffers filled by the real MhcLayer policy and reduce
+      // their actual split dimension independently on CPU.
+      const auto actual_gemm = download_f32(mix).sum(0);
+      expect_reference(actual_gemm, gemm_cpu, 5e-4, "prenorm GEMM");
+      expect_reference(actual_gemm, gemm_tf32_cpu, 5e-5, "TF32 prenorm GEMM");
+      expect_reference(download_f32(sqr_sum).sum(0), sqr_cpu, 2e-5, "prenorm sumsq");
+      expect_reference(download_f32(post), post_cpu, 3e-4, "post coefficients");
+      expect_reference(download_f32(comb).reshape_as(comb_cpu), comb_cpu, 3e-4, "Sinkhorn");
+      expect_reference(download_bf16(out), out_cpu, 1e-3, "collapse + RMSNorm");
+      if (shifted) expect_reference(download_f32(pre), pre_cpu, 3e-4, "new pre coefficients");
+
+      // Identity sublayer: the independently normed pre output feeds post.
+      // Use the existing PostForward FP32 formula and check the whole result.
+      MemcpyAsync(residual_out.GetPtr<void>(), input.GetPtr<void>(), input.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                  stream);
+      ASSERT_TRUE(layer.ForwardPost(&out, &post, &comb, &residual_out).OK());
+      const auto residual_reference = (torch::matmul(residual_cpu.transpose(1, 2), comb_cpu).transpose(1, 2) +
+                                       out_cpu.unsqueeze(1) * post_cpu.unsqueeze(2))
+                                          .reshape_as(input_cpu)
+                                          .to(torch::kBFloat16)
+                                          .to(torch::kFloat32);
+      expect_reference(download_bf16(residual_out), residual_reference, 3e-3, "post full residual");
+      if (shifted) {
+        MemcpyAsync(previous_pre.GetPtr<void>(), pre.GetPtr<void>(), pre.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                    stream);
+        previous_pre_cpu = pre_cpu.clone();
+      }
+      StreamSynchronize(stream);
+    }
+  }
+
   // hidden size of the mHC matrix: H=4096 always takes the persistent split
   // kernel, while H=5120/7168 with small token counts take the vec plan
   // kernel (5120 is newly added), and that all paths agree with the CPU
@@ -609,3 +794,36 @@ TEST_F(MhcTest, FinalShiftForwardBf16Test) {
 
   TestMhcFinalShiftForward<bfloat16>();
 }
+
+struct MhcRealSplitShape {
+  size_t hidden_size;
+  size_t token_num;
+  bool shifted;
+};
+
+class MhcRealSplitShapeTest : public MhcTest, public testing::WithParamInterface<MhcRealSplitShape> {
+ protected:
+  void SetUp() override {
+    fixture_hidden_size_ = GetParam().hidden_size;
+    fixture_token_num_ = GetParam().token_num;
+    fixture_max_step_tokens_ = GetParam().token_num;
+    MhcTest::SetUp();
+  }
+};
+
+TEST_P(MhcRealSplitShapeTest, FullPrenormSinkhornNormAndPostBf16) {
+  model_config->weight_data_type = TYPE_BF16;
+  runtime_config.inter_data_type = TYPE_BF16;
+  Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_ = runtime_config;
+  TestMhcSplitRealShape<bfloat16>(GetParam().shifted);
+}
+
+INSTANTIATE_TEST_SUITE_P(Sm120, MhcRealSplitShapeTest,
+                         testing::Values(MhcRealSplitShape{4096, 512, false}, MhcRealSplitShape{4096, 512, true},
+                                         MhcRealSplitShape{5120, 512, false}, MhcRealSplitShape{5120, 512, true},
+                                         MhcRealSplitShape{4096, 1024, false}, MhcRealSplitShape{4096, 1024, true},
+                                         MhcRealSplitShape{5120, 1024, false}, MhcRealSplitShape{5120, 1024, true}),
+                         [](const testing::TestParamInfo<MhcRealSplitShape>& info) {
+                           return "Hidden" + std::to_string(info.param.hidden_size) + "M" +
+                                  std::to_string(info.param.token_num) + (info.param.shifted ? "Shift" : "Standard");
+                         });

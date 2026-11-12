@@ -4,7 +4,11 @@
 
 #include "kernels/nvidia/deepseek_deepgemm_wrapper.h"
 
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#include <limits>
 
 #include <vector>
 
@@ -74,9 +78,8 @@ void DeepSeekDeepGEMMWrapper::Fp8MqaLogits(const torch::Tensor& q_fp8,
   }
 
 #if ENABLE_DEEPSEEK_DEEPGEMM
-  // Save current torch CUDA stream and set to the passed-in stream
-  auto original_stream = at::cuda::getCurrentCUDAStream();
-  at::cuda::setCurrentCUDAStream(at::cuda::getStreamFromExternal(stream, original_stream.device_index()));
+  // Restore both the caller device and its thread-local stream on exceptions.
+  const c10::cuda::CUDAStreamGuard stream_guard(at::cuda::getStreamFromExternal(stream, q_fp8.get_device()));
 
   KLLM_CHECK_WITH_INFO(q_fp8.dim() == 3, "Expect q tensor of shape [seq_len, num_heads, head_dim]");
   KLLM_CHECK_WITH_INFO(kv_fp8.first.dim() == 2, "Expect kv tensor of shape [seq_len_kv, head_dim]");
@@ -115,8 +118,8 @@ void DeepSeekDeepGEMMWrapper::Fp8MqaLogits(const torch::Tensor& q_fp8,
 
   constexpr int block_qh = 128;
   constexpr int block_kv = 256;
+  KLLM_CHECK_WITH_INFO(num_heads > 0 && block_qh % num_heads == 0, "num_heads must divide block_qh");
   const int block_q = block_qh / num_heads;
-  KLLM_CHECK_WITH_INFO(block_qh % num_heads == 0, "block_qh must be divisible by num_heads");
   const int aligned_seq_len = RoundUp(seq_len, block_q);
   KLLM_CHECK_WITH_INFO(max_seqlen_k > 0, "max_seqlen_k must be positive for compressed logits mode");
   const int stride_logits = RoundUp(max_seqlen_k, block_kv);
@@ -130,14 +133,13 @@ void DeepSeekDeepGEMMWrapper::Fp8MqaLogits(const torch::Tensor& q_fp8,
   KLLM_CHECK_WITH_INFO(static_cast<int>(logits.size(1)) >= stride_logits,
                        "logits cols must be at least the aligned kv length");
   KLLM_CHECK_WITH_INFO(logits.stride(1) == 1, "logits tensor must be contiguous on the last dimension");
+  KLLM_CHECK_WITH_INFO(logits.stride(0) <= std::numeric_limits<int>::max(), "logits row stride exceeds kernel ABI");
   // Narrow to actual data range [seq_len, max_seqlen_k]; underlying stride remains stride_logits (aligned to block_kv).
   logits = logits.narrow(0, 0, seq_len).narrow(1, 0, max_seqlen_k);
-  CUDA_CHECK_LAST_ERROR(deepseek::SmxxFp8MqaLogits(q_fp8, kv_fp8.first, kv_fp8.second, weights, cu_seq_len_k_start,
-                                                   cu_seq_len_k_end, logits, seq_len, seq_len_kv, max_seqlen_k,
-                                                   stride_logits, num_heads, head_dim, block_q, block_kv));
+  CUDA_CHECK_LAST_ERROR(deepseek::SmxxFp8MqaLogits(
+      q_fp8, kv_fp8.first, kv_fp8.second, weights, cu_seq_len_k_start, cu_seq_len_k_end, logits, seq_len, seq_len_kv,
+      max_seqlen_k, stride_logits, num_heads, head_dim, block_q, block_kv));
 
-  // Restore original CUDA stream
-  at::cuda::setCurrentCUDAStream(original_stream);
 #else
   KLLM_KERNEL_THROW("ENABLE_DEEPSEEK_DEEPGEMM=0, skipping DeepSeek DeepGEMM kernel.");
 #endif
@@ -148,9 +150,8 @@ void DeepSeekDeepGEMMWrapper::Fp8PagedMqaLogits(const torch::Tensor& q_fp8, cons
                                                 const torch::Tensor& block_table, const torch::Tensor& schedule_meta,
                                                 torch::Tensor& logits, int max_context_len, cudaStream_t stream) {
 #if ENABLE_DEEPSEEK_DEEPGEMM
-  // Save current torch CUDA stream and set to the passed-in stream
-  auto original_stream = at::cuda::getCurrentCUDAStream();
-  at::cuda::setCurrentCUDAStream(at::cuda::getStreamFromExternal(stream, original_stream.device_index()));
+  // Restore both the caller device and its thread-local stream on exceptions.
+  const c10::cuda::CUDAStreamGuard stream_guard(at::cuda::getStreamFromExternal(stream, q_fp8.get_device()));
 
   KLLM_CHECK_WITH_INFO(q_fp8.dim() == 4, "Expect q tensor of shape [batch_size, next_n, num_heads, head_dim]");
   KLLM_CHECK_WITH_INFO(fused_kv_cache.dim() == 4, "Expect fused_kv_cache tensor of rank 4");
@@ -207,13 +208,22 @@ void DeepSeekDeepGEMMWrapper::Fp8PagedMqaLogits(const torch::Tensor& q_fp8, cons
   KLLM_CHECK_WITH_INFO(fused_kv_cache.stride(3) == 1, "fused_kv_cache stride(3) must equal 1");
   KLLM_CHECK_WITH_INFO(block_table.stride(1) == 1, "block_table stride(1) must equal 1");
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  const auto f32_options = torch::TensorOptions().dtype(torch::kFloat32).device(fused_kv_cache.device());
+#else
   const auto device = fused_kv_cache.device();
   const auto fp8_options = torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(device);
   const auto f32_options = torch::TensorOptions().dtype(torch::kFloat32).device(device);
+#endif
 
   const int64_t kv_cache_stride_bytes = fused_kv_cache.stride(0);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // The bridge derives the non-owning FP8 value view from the fused uint8 cache;
+  // scales below are also a non-owning view. Neither view allocates CUDA storage.
+#else
   auto kv_cache = torch::from_blob(fused_kv_cache.data_ptr(), {num_kv_blocks, block_kv, head_dim},
                                    {kv_cache_stride_bytes, static_cast<int64_t>(head_dim), 1}, fp8_options);
+#endif
   auto kv_cache_scales =
       torch::from_blob(fused_kv_cache.data_ptr<uint8_t>() + block_kv * head_dim, {num_kv_blocks, block_kv},
                        {kv_cache_stride_bytes / static_cast<int64_t>(sizeof(float)), 1}, f32_options);
@@ -232,14 +242,18 @@ void DeepSeekDeepGEMMWrapper::Fp8PagedMqaLogits(const torch::Tensor& q_fp8, cons
   KLLM_CHECK_WITH_INFO(static_cast<int>(logits.size(1)) >= aligned_max_context_len,
                        "logits cols must be at least the aligned max context length");
   KLLM_CHECK_WITH_INFO(logits.stride(1) == 1, "logits tensor must be contiguous on the last dimension");
+  KLLM_CHECK_WITH_INFO(logits.stride(0) <= std::numeric_limits<int>::max(), "logits row stride exceeds kernel ABI");
   logits = logits.narrow(-1, 0, max_context_len);
   CUDA_CHECK_LAST_ERROR(deepseek::SmxxFp8PagedMqaLogits(
+#  if (defined(HAS_SM120) || defined(HAS_SM120A))
+      q_fp8, fused_kv_cache, kv_cache_scales, weights, context_lens, logits, block_table, schedule_meta, batch_size,
+      next_n,
+#  else
       q_fp8, kv_cache, kv_cache_scales, weights, context_lens, logits, block_table, schedule_meta, batch_size, next_n,
+#  endif
       num_heads, head_dim, num_kv_blocks, block_kv, is_context_lens_2d, aligned_max_context_len, block_table_stride,
       num_sms, split_kv));
 
-  // Restore original CUDA stream
-  at::cuda::setCurrentCUDAStream(original_stream);
 #else
   KLLM_KERNEL_THROW("ENABLE_DEEPSEEK_DEEPGEMM=0, skipping DeepSeek DeepGEMM kernel.");
 #endif
@@ -249,9 +263,8 @@ void DeepSeekDeepGEMMWrapper::PagedMqaLogitsMetadata(const torch::Tensor& contex
                                                      torch::Tensor& schedule_metadata, int batch_size, int block_kv,
                                                      cudaStream_t stream) {
 #if ENABLE_DEEPSEEK_DEEPGEMM
-  // Save current torch CUDA stream and set to the passed-in stream
-  auto original_stream = at::cuda::getCurrentCUDAStream();
-  at::cuda::setCurrentCUDAStream(at::cuda::getStreamFromExternal(stream, original_stream.device_index()));
+  // Restore both the caller device and its thread-local stream on exceptions.
+  const c10::cuda::CUDAStreamGuard stream_guard(at::cuda::getStreamFromExternal(stream, context_lens.get_device()));
 
   // NOTE(jinxcwu)
   // https://github.com/deepseek-ai/DeepGEMM/pull/231/files#diff-59e30829961e1b429bc12115673562f6f15d2ed347cac8d27a879bf101e977cbL125
@@ -277,8 +290,6 @@ void DeepSeekDeepGEMMWrapper::PagedMqaLogitsMetadata(const torch::Tensor& contex
   CUDA_CHECK_LAST_ERROR(deepseek::SmxxPagedMqaLogitsMetadata(context_lens, schedule_metadata, batch_size, next_n,
                                                              block_kv, num_device_sms_, is_context_lens_2d));
 
-  // Restore original CUDA stream
-  at::cuda::setCurrentCUDAStream(original_stream);
 #else
   KLLM_KERNEL_THROW("ENABLE_DEEPSEEK_DEEPGEMM=0, skipping DeepSeek DeepGEMM kernel.");
 #endif
@@ -359,10 +370,33 @@ void DeepSeekDeepGEMMWrapper::Tf32HcPreNormGemm(const Tensor& a_tensor, const Te
 }
 
 void DeepSeekDeepGEMMWrapper::Fp8BlockGemm(void* a_q, void* a_s, void* b, void* b_s, void* out, int m, int n, int k,
-                                           cudaStream_t stream, int block_size) {
+                                           cudaStream_t stream, int block_size, const torch::Tensor* packed_b_s) {
 #if ENABLE_DEEPSEEK_DEEPGEMM
   auto original_stream = at::cuda::getCurrentCUDAStream();
-  at::cuda::setCurrentCUDAStream(at::cuda::getStreamFromExternal(stream, original_stream.device_index()));
+  const auto consumer_stream = at::cuda::getStreamFromExternal(stream, original_stream.device_index());
+  if (packed_b_s != nullptr) {
+#  if (defined(HAS_SM120) || defined(HAS_SM120A))
+    const auto* properties = at::cuda::getDeviceProperties(original_stream.device_index());
+    KLLM_CHECK_WITH_INFO(properties->major == 12 && properties->minor == 0,
+                         "Prepacked block32 weight scales require runtime SM120");
+#  else
+    KLLM_THROW("Prepacked block32 weight scales require the SM120 bridge build");
+#  endif
+    KLLM_CHECK_WITH_INFO(block_size == 32 && n > 0 && n % 8 == 0 && k > 0 && k % 32 == 0,
+                         "Prepacked weight scales require block32, N % 8 == 0 and K % 32 == 0");
+    KLLM_CHECK_WITH_INFO(packed_b_s->defined() && packed_b_s->is_cuda() && packed_b_s->scalar_type() == torch::kInt &&
+                             packed_b_s->get_device() == original_stream.device_index(),
+                         "Prepacked weight scales must be CUDA INT32 on the current device");
+    KLLM_CHECK_WITH_INFO(packed_b_s->dim() == 2 && packed_b_s->size(0) == n && packed_b_s->size(1) == (k + 127) / 128,
+                         "Prepacked weight scales must have shape [N, ceil(K / 128)]");
+    KLLM_CHECK_WITH_INFO(packed_b_s->stride(0) == 1 && packed_b_s->stride(1) == ((n + 3) / 4) * 4,
+                         "Prepacked weight scales must be MN-major with a TMA-aligned stride");
+    // The consumer may outlive the caller's tensor handle (including partial
+    // enqueue before an exception). Defer allocator reuse until this stream
+    // has finished reading the packed scales; producer sync only covers publication.
+    c10::cuda::CUDACachingAllocator::recordStream(packed_b_s->storage().data_ptr(), consumer_stream);
+  }
+  c10::cuda::CUDAStreamGuard stream_guard(consumer_stream);
 
   // Do nothing if the problem is empty: m=0 passes the m%4==0 guard below but
   // cuTensorMapEncodeTiled rejects zero-size dimensions with CUDA_ERROR_INVALID_VALUE.
@@ -384,15 +418,35 @@ void DeepSeekDeepGEMMWrapper::Fp8BlockGemm(void* a_q, void* a_s, void* b, void* 
   auto a_tensor = torch::from_blob(a_q, {m, k}, {k, 1}, fp8_opts);
   auto sfa_tensor = torch::from_blob(a_s, {m, k_groups}, {1, m}, f32_opts);
   auto b_tensor = torch::from_blob(b, {n, k}, {k, 1}, fp8_opts);
-  auto sfb_tensor = torch::from_blob(b_s, {n_groups, k_groups}, {k_groups, 1}, f32_opts);
+  auto sfb_tensor =
+      packed_b_s != nullptr ? *packed_b_s : torch::from_blob(b_s, {n_groups, k_groups}, {k_groups, 1}, f32_opts);
   auto d_tensor = torch::from_blob(out, {m, n}, {n, 1}, bf16_opts);
 
   CUDA_CHECK_LAST_ERROR(
       deepseek::Sm90Fp8Gemm1D2D(a_tensor, sfa_tensor, b_tensor, sfb_tensor, d_tensor, m, n, k, "nk", block_size));
 
-  at::cuda::setCurrentCUDAStream(original_stream);
 #else
   KLLM_KERNEL_THROW("ENABLE_DEEPSEEK_DEEPGEMM=0, skipping DeepSeek DeepGEMM kernel.");
+#endif
+}
+
+torch::Tensor DeepSeekDeepGEMMWrapper::PrepareSm120Fp8BlockWeightScales(void* scales, int n, int k, int block_size,
+                                                                        cudaStream_t stream) {
+#if ENABLE_DEEPSEEK_DEEPGEMM && (defined(HAS_SM120) || defined(HAS_SM120A))
+  KLLM_CHECK_WITH_INFO(llm_kernels::utils::GetSMVersion() == 120,
+                       "Prepacked block32 weight scales require runtime SM120");
+  KLLM_CHECK_WITH_INFO(scales != nullptr && block_size == 32 && n > 0 && n % 8 == 0 && k > 0 && k % 32 == 0,
+                       "Prepacked weight scales require non-null FP32 scales, block32, N % 8 and K % 32 alignment");
+  const auto current = at::cuda::getCurrentCUDAStream();
+  c10::cuda::CUDAStreamGuard guard(at::cuda::getStreamFromExternal(stream, current.device_index()));
+  const auto options = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA, current.device_index());
+  auto sf = torch::from_blob(scales, {(n + block_size - 1) / block_size, k / block_size}, options);
+  auto packed = deepseek::Sm120PrepareFp8BlockWeightScales(sf, n, k, block_size);
+  // Forward can consume this immutable tensor on either model compute stream.
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  return packed;
+#else
+  return {};
 #endif
 }
 

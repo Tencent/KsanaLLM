@@ -11,6 +11,9 @@
 
 #ifdef ENABLE_CUDA
 #  include "layers/custom_all_reduce_sum_layer.h"
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+#    include "layers/low_precision_all_reduce_sum_layer.h"
+#  endif
 #  include "layers/nccl_all_gather_layer.h"
 #  include "layers/nccl_all_reduce_sum_layer.h"
 #  include "layers/trt_all_reduce_sum_layer.h"
@@ -31,6 +34,7 @@
 namespace ksana_llm {
 
 struct NCCLSubComm;  // Forward declaration from device/nvidia/nccl_utils.h
+class LayerWorkspaceManager;
 
 // The collective communicator library.
 class ModelCommunicator {
@@ -48,10 +52,17 @@ class ModelCommunicator {
   Status ReduceSum(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
                    bool is_multi_token_forward, bool use_custom, const NCCLSubComm* sub_comm = nullptr);
 
+#if defined(ENABLE_CUDA) && (defined(HAS_SM120) || defined(HAS_SM120A))
+  Status InitializeWorkspace(const std::shared_ptr<LayerWorkspaceManager>& workspace_manager);
+#endif
+
  private:
 #ifdef ENABLE_CUDA
   // The default all reduce layer.
   std::shared_ptr<NcclAllReduceSumLayer> nccl_all_reduce_sum_layer_;
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+  std::shared_ptr<LowPrecisionAllReduceSumLayer> low_precision_all_reduce_sum_layer_;
+#  endif
 
   // The all gather layer
   std::shared_ptr<NcclAllGatherLayer> nccl_all_gather_layer_;

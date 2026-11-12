@@ -7,6 +7,8 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+#include "csrc/utils/quant_type.h"
+
 namespace llm_kernels {
 namespace nvidia {
 
@@ -21,8 +23,10 @@ namespace nvidia {
 // (eps is ignored) and the RoPE position is positions[i] - 1 (the pair's
 // even position) instead of the token's own.
 //
-// The whole row (nope AND rope) is then stored as one 512-byte fp8_e4m3
-// cache row, no scales. out_loc[i] < 0 skips the store.
+// kFp8E4M3 stores a 512-byte row without scales. kFp8DsMla stores the V4
+// packed layout: 448 FP8 NoPE bytes + 64 BF16 RoPE values per row, followed
+// by a separate page region of 8 UE8M0 scale bytes per row (7 groups + pad).
+// out_loc[i] < 0 skips the store in either layout.
 //
 // kv_score_input:       [num_tokens, head_dim] bf16, the wkv projection output
 //                       (C1) or the c2-published latent (C2 tail).
@@ -34,11 +38,12 @@ namespace nvidia {
 // freqs_cis:            [max_pos, 64] bf16, split [cos|sin].
 // out_loc:              [num_tokens] int32 compressed cache slot.
 //                       Page addressing: page = out_loc >> page_bits,
-//                       row = out_loc & mask, offset page * page_stride + row * 512.
+//                       row = out_loc & mask; page_stride is in bytes.
 void flash_c1_norm_rope_store(const void* kv_score_input, void* kv_compressed_output, const void* norm_weight,
                               float eps, const int32_t* positions, const void* freqs_cis, void* cache,
                               const int32_t* out_loc, int64_t page_stride, uint32_t page_bits, uint32_t num_tokens,
-                              cudaStream_t stream);
+                              cudaStream_t stream,
+                              llm_kernels::utils::KVCacheType cache_type = llm_kernels::utils::KVCacheType::kFp8E4M3);
 
 // Fused RMSNorm + RoPE + indexer FP8 store (head_dim 128).
 //

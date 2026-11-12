@@ -28,7 +28,143 @@
 
 #include "csrc/kernels/nvidia/flash_sparse_mla/flash_sparse_mla.h"
 
+#include "csrc/kernels/nvidia/others/flashinfer/main/v2/sparse_mla_sm120/llm_flashinfer_sparse_mla_sm120_v2.h"
+#include "csrc/kernels/nvidia/others/flashinfer/main/v2/sparse_mla_sm120/llm_sm120_dense_mla.h"
 #include "csrc/utils/nvidia/cuda_utils.h"
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+
+namespace llm_kernels {
+namespace nvidia {
+
+// FlashInfer exposes log2 LSE, while the FlashMLA/DCP ABI uses natural log.
+// Keep this conversion in the adapter instead of changing the shared DCP path.
+static __global__ void ConvertSm120LseToNaturalLog(float* lse, size_t count) {
+  const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index < count) lse[index] *= 0.6931471805599453f;
+}
+
+size_t GetFlashSparseMlaSm120DecodeWorkspaceBytes(int max_token_num, int num_heads, int topk, int extra_topk) {
+  if (!IsFlashinferSparseMlaSm120V2Supported()) return 0;
+  // Reserve [tokens, scratch_heads, chunk_capacity, 512] as the upper bound.
+  // The resolved invocation may use a compact active-split stride within
+  // this allocation; CPB selection can never require more than capacity.
+  const int scratch_heads = num_heads == 8 ? 8 : (num_heads + 15) / 16 * 16;
+  const size_t mid_lse =
+      static_cast<size_t>(max_token_num) * scratch_heads * FlashinferSparseMlaSm120V2DecodeNumSplits(topk, extra_topk) * sizeof(float);
+  const size_t mid_out =
+      static_cast<size_t>(max_token_num) * scratch_heads * FlashinferSparseMlaSm120V2DecodeNumSplits(topk, extra_topk) * 512 * 2;  // bf16
+  const size_t align = 256;
+  const size_t output_lse = static_cast<size_t>(max_token_num) * num_heads * sizeof(float);
+  return ((output_lse + align - 1) & ~(align - 1)) + ((mid_lse + align - 1) & ~(align - 1)) + mid_out;
+}
+
+// SM120a path over the vendored flashinfer sparse MLA (DSV4 only). Returns
+// true when the call was handled (device is sm120a and the shape is inside
+// the flashinfer dispatch envelope); false when the caller should use its
+// arch fallback. Indices must be token-row granularity (width = covered
+// window tokens, e.g. 128/192 for DSv4-Flash SWA + DSpark), NOT the
+// block-granularity indices of the sm90 path — the Stage B adapter kernel
+// converts between the two. See others/flashinfer/README.md.
+// The vendored flashinfer DSV4 kernels only understand the packed fp8_ds_mla
+// footer layout; kFp8E4M3 (inline 512B/token) instantiations must keep the
+// sm90/stub behavior. Gate via template parameter.
+template <typename SCALAR_T, typename CACHE_T, bool ENABLED>
+static bool TryInvokeFlashSparseMlaSm120(void* q_ptr, CACHE_T* kcache_ptr, int* indices_ptr,
+                                         int batch_size, int seqlen_q, int num_heads_q,
+                                         int head_size_k, int block_size, int kcache_batch_stride,
+                                         int topk, float softmax_scale, cudaStream_t stream,
+                                         float* workspace_ptr, SCALAR_T* out_ptr,
+                                         int* topk_length_ptr, float* attn_sink_ptr,
+                                         CACHE_T* extra_kcache_ptr, int* extra_indices_ptr,
+                                         int* extra_topk_length_ptr, int extra_block_size,
+                                         int extra_topk, int extra_kcache_batch_stride) {
+  if constexpr (!ENABLED) {
+    return false;
+  }
+  // Arch (FlashMLA api/common.h) is only visible under ENABLE_FLASH_MLA, so
+  // probe the device directly here.
+  int device = 0;
+  int major = 0;
+  int minor = 0;
+  cudaGetDevice(&device);
+  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
+  if (major != 12 || minor != 0 || !IsFlashinferSparseMlaSm120V2Supported()) {
+    return false;
+  }
+  // Only DSV4 (head_size_k == 512) has an sm120 implementation; other shapes
+  // (V32 576) fall through to the sm90 path (a stub on 120a-only builds —
+  // those shapes simply are not servable on sm120, matching pre-existing
+  // behavior where the sm90 check rejects them).
+  if (head_size_k != 512) {
+    return false;
+  }
+  // Route by TOTAL token count, matching v2's decode/prefill cutoff
+  // (num_tokens <= 64 always decodes, even when seqlen_q > 1).
+  const bool is_prefill = static_cast<int64_t>(batch_size) * seqlen_q > 64;
+  // v2 dispatch covers heads 8..128 (specialized) plus a runtime-head-count
+  // instantiation; shape rejection happens inside the v2 wrapper (returns
+  // false → loud error below).
+
+  const int num_tokens = batch_size * seqlen_q;
+
+  // kcache_batch_stride / extra_kcache_batch_stride are byte strides of one
+  // block in their pool (SWA pool / compressed main pool respectively).
+  const size_t stride_kv_block = static_cast<size_t>(kcache_batch_stride);
+  const size_t stride_extra_kv_block =
+      extra_kcache_ptr != nullptr && extra_kcache_batch_stride > 0
+          ? static_cast<size_t>(extra_kcache_batch_stride)
+          : stride_kv_block;
+
+  if (is_prefill) {
+    // Prefill (batch_size == 1, seqlen_q == num_tokens). The flashinfer prefill
+    // kernel takes prefix-valid rows + optional per-token lens, same layout the
+    // decode adapter produces. No mid_out/mid_lse workspace needed.
+    // The dual prefill kernel writes out_lse unconditionally; carve a
+    // [num_tokens, num_heads] fp32 LSE buffer from the tail of the sm90-style
+    // float workspace (prefill needs no mid_out/mid_lse).
+    float* prefill_lse = workspace_ptr;
+    const size_t lse_floats = static_cast<size_t>(num_tokens) * num_heads_q;
+    KLLM_KERNEL_CHECK_WITH_INFO(workspace_ptr != nullptr,
+                                "sm120 sparse MLA prefill requires a workspace buffer for LSE");
+    const bool ok_p = InvokeFlashinferSparseMlaSm120V2PrefillDsv4(
+        q_ptr, kcache_ptr, indices_ptr, topk_length_ptr, num_tokens, num_heads_q, topk, block_size,
+        extra_kcache_ptr, extra_indices_ptr, extra_topk_length_ptr, extra_topk, extra_block_size,
+        stride_extra_kv_block, out_ptr, prefill_lse, attn_sink_ptr, softmax_scale,
+        stride_kv_block, stream);
+    (void)lse_floats;
+    KLLM_KERNEL_CHECK_WITH_INFO(ok_p, "sm120 sparse MLA prefill launch failed (heads=%d, topk=%d)", num_heads_q,
+                                 topk);
+    ConvertSm120LseToNaturalLog<<<(lse_floats + 255) / 256, 256, 0, stream>>>(prefill_lse, lse_floats);
+    KLLM_KERNEL_CHECK(cudaGetLastError() == cudaSuccess);
+    return true;
+  }
+
+  const int num_splits = FlashinferSparseMlaSm120V2DecodeNumSplits(topk, extra_topk);
+  // Workspace layout carved out of the sm90-style float workspace buffer:
+  // Preserve the FlashMLA ABI: the workspace begins with the merged per-head
+  // LSE consumed by DCP. Intermediate split LSEs occupy a separate region.
+  //   [out_lse fp32, aligned 256B] [mid_lse fp32, aligned 256B] [mid_out bf16]
+  const size_t mid_lse_floats = FlashinferSparseMlaSm120V2DecodeMidLseElems(num_tokens, num_heads_q, num_splits);
+  const size_t mid_out_bf16 = FlashinferSparseMlaSm120V2DecodeMidOutElems(num_tokens, num_heads_q, num_splits);
+  float* out_lse = workspace_ptr;
+  float* mid_lse = out_lse + ((static_cast<size_t>(num_tokens) * num_heads_q + 63) & ~size_t(63));
+  auto* mid_out = reinterpret_cast<__nv_bfloat16*>(mid_lse + ((mid_lse_floats + 63) & ~size_t(63)));
+
+  const bool ok = InvokeFlashinferSparseMlaSm120V2DecodeDsv4(
+      q_ptr, kcache_ptr, indices_ptr, topk_length_ptr, num_tokens, num_heads_q, topk, block_size, extra_kcache_ptr,
+      extra_indices_ptr, extra_topk_length_ptr, extra_topk, extra_block_size, stride_extra_kv_block, mid_out, mid_lse,
+      out_ptr, out_lse, attn_sink_ptr, softmax_scale, stride_kv_block, stream);
+  KLLM_KERNEL_CHECK_WITH_INFO(ok, "sm120 sparse MLA decode launch failed (heads=%d, topk=%d)", num_heads_q, topk);
+  const size_t output_lse_elems = static_cast<size_t>(num_tokens) * num_heads_q;
+  ConvertSm120LseToNaturalLog<<<(output_lse_elems + 255) / 256, 256, 0, stream>>>(out_lse, output_lse_elems);
+  KLLM_KERNEL_CHECK(cudaGetLastError() == cudaSuccess);
+  return true;
+}
+
+}  // namespace nvidia
+}  // namespace llm_kernels
+#endif
 
 #ifdef ENABLE_FLASH_MLA
 #  include "api/sparse_decode.h"
@@ -86,6 +222,26 @@ void InvokeFlashSparseMlaWithKVCache(void* q_ptr, CACHE_T* kcache_ptr, int* indi
                                      CACHE_T* extra_kcache_ptr, int* extra_indices_ptr, int* extra_topk_length_ptr,
                                      int extra_num_blocks, int extra_block_size, int extra_topk,
                                      int extra_kcache_batch_stride) {
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+
+  if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
+    if (IsSm120DenseMlaSupported()) {
+      KLLM_KERNEL_CHECK(head_size_k == 512 && head_size_v == 512 && num_heads_k == 1);
+      KLLM_KERNEL_CHECK(batch_size > 0 && seqlen_q > 0 && kcache_batch_stride > 0);
+      const int tokens = batch_size * seqlen_q;
+      DenseMlaQ q{static_cast<const uint8_t*>(q_ptr), static_cast<size_t>(num_heads_q) * 512};
+      DenseMlaCache primary{reinterpret_cast<const uint8_t*>(kcache_ptr), indices_ptr,
+          topk_length_ptr, topk, num_blocks, block_size, static_cast<size_t>(kcache_batch_stride)};
+      DenseMlaCache extra{reinterpret_cast<const uint8_t*>(extra_kcache_ptr), extra_indices_ptr,
+          extra_topk_length_ptr, extra_topk, extra_num_blocks, extra_block_size,
+          static_cast<size_t>(extra_kcache_batch_stride > 0 ? extra_kcache_batch_stride : kcache_batch_stride)};
+      InvokeSm120DenseMla(q, primary, extra, tokens, num_heads_q, softmax_scale, attn_sink_ptr,
+          workspace_ptr, Sm120DenseMlaWorkspaceBytes(tokens, num_heads_q, topk + extra_topk),
+          out_ptr, nullptr, stream);
+      return;
+    }
+  }
+#endif
   using bf16 = cutlass::bfloat16_t;
 
   // Check the architecture
@@ -187,6 +343,15 @@ void InvokeFlashSparseMlaWithKVCache(void* q_ptr, CACHE_T* kcache_ptr, int* indi
   }
 
   DecodeImplBase* impl;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  if (TryInvokeFlashSparseMlaSm120<SCALAR_T, CACHE_T, KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8DsMla>(
+          q_ptr, kcache_ptr, indices_ptr, batch_size, seqlen_q, num_heads_q, head_size_k, block_size,
+          kcache_batch_stride, topk, softmax_scale, stream, workspace_ptr, out_ptr, topk_length_ptr,
+          attn_sink_ptr, extra_kcache_ptr, extra_indices_ptr, extra_topk_length_ptr, extra_block_size,
+          extra_topk, extra_kcache_batch_stride)) {
+    return;
+  }
+#endif
   KLLM_KERNEL_CHECK_WITH_INFO(arch.is_sm90a(), "Only sm90 is supported");
   impl = new Decode_Sm90_Impl();
 
@@ -395,8 +560,14 @@ INVOKE_FLASH_SPARSE_MLA_WITH_KVCACHE(__nv_bfloat16, uint8_t, llm_kernels::utils:
 namespace llm_kernels {
 namespace nvidia {
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+// Empty no-ops for the sm90 FlashMLA path; on sm120a devices the vendored
+// flashinfer kernel (TryInvokeFlashSparseMlaSm120) handles the call instead.
+bool IsFlashSparseMlaSupported() { return IsFlashinferSparseMlaSm120V2Supported(); }
+#else
 // Empty no-ops; callers must check IsFlashSparseMlaSupported().
 bool IsFlashSparseMlaSupported() { return false; }
+#endif
 
 int GetNumSmParts(int num_heads_q, int seqlen_q) { return 0; }
 
@@ -411,7 +582,38 @@ void InvokeFlashSparseMlaWithKVCache(void* q_ptr, CACHE_T* kcache_ptr, int* indi
                                      SCALAR_T* out_ptr, int* topk_length_ptr, float* attn_sink_ptr,
                                      CACHE_T* extra_kcache_ptr, int* extra_indices_ptr, int* extra_topk_length_ptr,
                                      int extra_num_blocks, int extra_block_size, int extra_topk,
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+                                     int extra_kcache_batch_stride) {
+
+  if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
+    if (IsSm120DenseMlaSupported()) {
+      KLLM_KERNEL_CHECK(head_size_k == 512 && head_size_v == 512 && num_heads_k == 1);
+      KLLM_KERNEL_CHECK(batch_size > 0 && seqlen_q > 0 && kcache_batch_stride > 0);
+      const int tokens = batch_size * seqlen_q;
+      DenseMlaQ q{static_cast<const uint8_t*>(q_ptr), static_cast<size_t>(num_heads_q) * 512};
+      DenseMlaCache primary{reinterpret_cast<const uint8_t*>(kcache_ptr), indices_ptr,
+          topk_length_ptr, topk, num_blocks, block_size, static_cast<size_t>(kcache_batch_stride)};
+      DenseMlaCache extra{reinterpret_cast<const uint8_t*>(extra_kcache_ptr), extra_indices_ptr,
+          extra_topk_length_ptr, extra_topk, extra_num_blocks, extra_block_size,
+          static_cast<size_t>(extra_kcache_batch_stride > 0 ? extra_kcache_batch_stride : kcache_batch_stride)};
+      InvokeSm120DenseMla(q, primary, extra, tokens, num_heads_q, softmax_scale, attn_sink_ptr,
+          workspace_ptr, Sm120DenseMlaWorkspaceBytes(tokens, num_heads_q, topk + extra_topk),
+          out_ptr, nullptr, stream);
+      return;
+    }
+  }
+  // sm120a devices route to the vendored flashinfer kernel; everything else
+  // is a no-op (callers must check IsFlashSparseMlaSupported()).
+  const bool handled = TryInvokeFlashSparseMlaSm120<SCALAR_T, CACHE_T, KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8DsMla>(
+      q_ptr, kcache_ptr, indices_ptr, batch_size, seqlen_q, num_heads_q, head_size_k, block_size,
+      kcache_batch_stride, topk, softmax_scale, stream, workspace_ptr, out_ptr, topk_length_ptr,
+      attn_sink_ptr, extra_kcache_ptr, extra_indices_ptr, extra_topk_length_ptr, extra_block_size,
+      extra_topk, extra_kcache_batch_stride);
+  KLLM_KERNEL_CHECK_WITH_INFO(handled, "Unsupported SM120 sparse MLA format or geometry");
+}
+#else
                                      int extra_kcache_batch_stride) {}
+#endif
 #  define INVOKE_FLASH_SPARSE_MLA_WITH_KVCACHE(SCALAR_T, CACHE_T, KV_DTYPE)                               \
     template void InvokeFlashSparseMlaWithKVCache<SCALAR_T, CACHE_T, KV_DTYPE, false>(                    \
         void*, CACHE_T*, int*, int*, int*, bool, int, int, int, int, int, int, int, int, int, int, float, \

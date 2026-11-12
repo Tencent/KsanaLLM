@@ -197,6 +197,33 @@ TEST_F(TopKLayerTest, InitK2048) {
   EXPECT_TRUE(layer.Init(MakeInitParams(2048u), runtime_config_, context_, 0).OK());
 }
 
+// Short rows are valid: return every candidate and pad the remaining slots.
+TEST_F(TopKLayerTest, ShortRowsPadInvalidIndices) {
+#ifndef ENABLE_CUDA
+  GTEST_SKIP();
+#endif
+  constexpr uint32_t num_batches = 2;
+  constexpr uint32_t seq_len = 128;
+  constexpr uint32_t page_size = 16;
+  for (uint32_t k : {512u, 1024u, 2048u}) {
+    SCOPED_TRACE(k);
+    TopKLayer layer;
+    ASSERT_TRUE(layer.Init(MakeInitParams(k, 1u, page_size), runtime_config_, context_, 0).OK());
+    auto inputs = MakeInputs(num_batches, seq_len, page_size);
+    Tensor output = MakeDeviceTensor(TYPE_INT32, {num_batches, k});
+    ASSERT_TRUE(layer.Forward(&inputs[0], &inputs[1], &inputs[2], &inputs[3], &output).OK());
+    CUDA_CHECK(cudaStreamSynchronize(context_->device->GetPrimaryComputeStream().Get()));
+    std::vector<int32_t> indices(num_batches * k);
+    CUDA_CHECK(cudaMemcpy(indices.data(), output.GetPtr<void>(), indices.size() * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost));
+    for (uint32_t batch = 0; batch < num_batches; ++batch) {
+      for (uint32_t i = 0; i < k; ++i) {
+        EXPECT_EQ(indices[batch * k + i], i < seq_len ? static_cast<int32_t>(batch * seq_len + i) : -1);
+      }
+    }
+  }
+}
+
 TEST_F(TopKLayerTest, InvalidPageSizeThrows) {
 #ifndef ENABLE_CUDA
   GTEST_SKIP();

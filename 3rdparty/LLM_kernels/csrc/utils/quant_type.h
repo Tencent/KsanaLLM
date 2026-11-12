@@ -23,6 +23,8 @@ enum KVCacheType {
    *   part is not quantized for accuracy.
    */
   kFp8DsMla = 3,
+  kNvfp4DsMla = 4,  // 448 E2M1 + 64 BF16 + 28 E4M3 g16 scales, 384 B
+
 };
 
 template <llm_kernels::utils::KVCacheType KV_DTYPE>

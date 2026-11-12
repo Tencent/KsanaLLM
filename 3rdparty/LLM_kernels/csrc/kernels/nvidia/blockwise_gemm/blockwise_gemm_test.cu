@@ -37,6 +37,12 @@ class BlockwiseGemmTestSuit : public NvidiaTestSuitBase {
     return false;
   }
 
+  bool IsSm120() {
+    int major = 0;
+    CHECK_NVIDIA_CUDA_ERROR(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    return major >= 12;
+  }
+
  protected:
   using NvidiaTestSuitBase::stream;
 };
@@ -252,17 +258,18 @@ TEST_F(BlockwiseGemmTestSuit, BlockwiseGemmGetWorkspaceSizeTest) {
   for (int m = 1; m <= max_m; ++m) {
     workspace_size = std::max(workspace_size, GetBlockwiseGemmWorkspaceSize<__nv_bfloat16>(m, k, n));
   }
-  EXPECT_GT(workspace_size, 0);
+  if (IsSm120()) {
+    // The SM120 persistent scheduler does not use a combine workspace.
+    EXPECT_EQ(workspace_size, 0u);
+  } else {
+    // Preserve the SM90 stream-K contract for the original K > 3 * N shape.
+    EXPECT_GT(workspace_size, 0u);
+  }
 }
 
-TEST_F(BlockwiseGemmTestSuit, BlockwiseGemmPrecisionTest) {
-  if (ShouldSkip()) {
-    GTEST_SKIP() << "BlockwiseGemmKernel is not supported on this device.";
-  }
-
+void RunBlockwiseGemmPrecisionTest(int n, cudaStream_t stream) {
   const int m = 128;
   const int k = 256;
-  const int n = 64;
 
   const int block_size_n = 128;
   const int block_size_k = 128;
@@ -342,6 +349,24 @@ TEST_F(BlockwiseGemmTestSuit, BlockwiseGemmPrecisionTest) {
   CHECK_NVIDIA_CUDA_ERROR(cudaFree(b_fp8_device));
 }
 
+TEST_F(BlockwiseGemmTestSuit, BlockwiseGemmPrecisionTest) {
+  if (ShouldSkip()) {
+    GTEST_SKIP() << "BlockwiseGemmKernel is not supported on this device.";
+  }
+  if (IsSm120()) {
+    GTEST_SKIP() << "The SM120 collective requires N % 128 == 0; SM90 retains the N=64 tail case.";
+  }
+  RunBlockwiseGemmPrecisionTest(64, stream);
+}
+
+TEST_F(BlockwiseGemmTestSuit, BlockwiseGemmAlignedPrecisionTest) {
+  if (ShouldSkip()) {
+    GTEST_SKIP() << "BlockwiseGemmKernel is not supported on this device.";
+  }
+  // Exercise a supported shape on both schedulers, alongside the SM90 tail test.
+  RunBlockwiseGemmPrecisionTest(128, stream);
+}
+
 // Performance test
 TEST_F(BlockwiseGemmTestSuit, BlockwiseGemmPerformanceTest) {
   if (ShouldSkip()) {
@@ -358,7 +383,13 @@ TEST_F(BlockwiseGemmTestSuit, BlockwiseGemmPerformanceTest) {
 
   // Some typical (k, n) pairs in deepseek-r1 model, but for faster unit test execution,
   // we only test a subset
-  std::vector<std::tuple<int, int>> k_n_list = {{7168, (1536 + 512 + 64)}, {1536, 128 * 192 / tp}};
+  // DSV4-Flash attention-path projections (all 128-multiples on TP1/2/4/8):
+  //   q_a: hidden 4096 -> q_lora 1024;   wq_b: 1024 -> 64*512=32768;
+  //   kv_a: 4096 -> 512+64;              o_proj: 64*512 -> o_lora 1024;
+  //   shared expert gate/up: 4096 -> 2048; down: 2048 -> 4096 (TP divides N).
+  std::vector<std::tuple<int, int>> k_n_list = {{4096, 1024}, {1024, 32768 / tp},
+                                                {4096, 512}, {32768 / tp, 1024},
+                                                {4096, 2048 / 2}};
   const size_t max_k = std::get<0>(*std::max_element(
       k_n_list.begin(), k_n_list.end(), [](const auto& a, const auto& b) { return std::get<0>(a) < std::get<0>(b); }));
   const size_t max_n = std::get<1>(*std::max_element(

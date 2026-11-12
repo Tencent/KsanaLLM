@@ -91,6 +91,26 @@ class DeepSeekV4ConfigParserTest : public testing::Test {
   std::unique_ptr<DeepSeekV4ConfigParser> parser_;
 };
 
+TEST_F(DeepSeekV4ConfigParserTest, ExpertParallelCompatibilityAndSm120Validation) {
+  for (size_t ep : {size_t{0}, size_t{3}, size_t{4}, size_t{8}}) {
+    ParallelismBasicConfig parallel;
+    parallel.tensor_parallel_size = 8;
+    parallel.expert_parallel_size = ep;
+    std::shared_ptr<BaseModelConfig> model;
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+    if (ep == 0 || ep == 3) {
+      EXPECT_ANY_THROW(parser_->ParseModelConfig(CreateBaseConfig(), parallel, "", model));
+      continue;
+    }
+#endif
+    ASSERT_TRUE(parser_->ParseModelConfig(CreateBaseConfig(), parallel, "", model).OK());
+    const auto config = std::dynamic_pointer_cast<DeepSeekV4Config>(model);
+    ASSERT_NE(config, nullptr);
+    EXPECT_EQ(config->expert_para_size, ep == 0 ? 1 : ep);
+    EXPECT_EQ(config->moe_tensor_para_size, 8 / (ep == 0 ? 1 : ep));
+  }
+}
+
 // 字段完整性：历史踩坑的 inter_size 与 mla_config 必须非默认值。
 TEST_F(DeepSeekV4ConfigParserTest, FieldCompleteness) {
   auto cfg = ParseConfig(CreateBaseConfig());

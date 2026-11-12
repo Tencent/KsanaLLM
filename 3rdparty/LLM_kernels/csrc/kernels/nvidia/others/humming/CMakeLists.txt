@@ -3,7 +3,17 @@
 # Humming MoE GEMM operator with load-time JIT compilation.
 # Source: https://github.com/inclusionAI/humming
 
-if(HAS_SM90 OR HAS_SM90A)
+if(HAS_SM90 OR HAS_SM90A OR HAS_SM120 OR HAS_SM120A)
+  if(HAS_SM120 OR HAS_SM120A)
+    set(HUMMING_KERNELS_REQUIRED_VERSION "0.1.13")
+    execute_process(
+      COMMAND ${Python3_EXECUTABLE} -c "import importlib.metadata,sys;sys.exit(0 if importlib.metadata.version('humming-kernels')=='${HUMMING_KERNELS_REQUIRED_VERSION}' else 1)"
+      RESULT_VARIABLE _humming_version_ok
+      OUTPUT_QUIET ERROR_QUIET)
+    if(NOT _humming_version_ok EQUAL 0)
+      message(FATAL_ERROR "humming-kernels==${HUMMING_KERNELS_REQUIRED_VERSION} required (codegen must match vendored include/). Fix: pip install humming-kernels==${HUMMING_KERNELS_REQUIRED_VERSION}")
+    endif()
+  endif()
   add_subdirectory(jit)
   add_subdirectory(launcher)
   add_subdirectory(ops)

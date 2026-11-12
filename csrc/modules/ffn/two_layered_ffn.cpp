@@ -26,9 +26,9 @@ TwoLayeredFFN::TwoLayeredFFN(int layer_idx, LayerCreationContext& creation_conte
 void TwoLayeredFFN::InitConfig(int layer_idx, LayerCreationContext& creation_context,
                                const std::string& weight_name_format) {
   const std::string up_gate_proj_weights_name =
-      fmt::format("model.layers.{}" + weight_name_format, layer_idx, "gate_up_proj");
+      fmt::format(fmt::runtime("model.layers.{}" + weight_name_format), layer_idx, "gate_up_proj");
   const std::string down_proj_weights_name =
-      fmt::format("model.layers.{}" + weight_name_format, layer_idx, "down_proj");
+      fmt::format(fmt::runtime("model.layers.{}" + weight_name_format), layer_idx, "down_proj");
   enable_full_shared_expert_ = creation_context.runtime_config.enable_full_shared_expert;
   if (creation_context.base_weight->GetModelWeights(up_gate_proj_weights_name).GetElementNumber() > 0) {
     fuse_gate_up_proj_ = true;
@@ -61,8 +61,9 @@ void TwoLayeredFFN::InitLayers(int layer_idx, LayerCreationContext& creation_con
   const std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
   LinearComputeBackend linear_compute_backend = model_creation_config.attn_config.layer_info.quant_backend;
   if (fuse_gate_up_proj_) {
-    mlp_gate_up_projs_ = std::make_shared<Linear>(fmt::format(layer_prefix + weight_name_format, "gate_up_proj"),
-                                                  creation_context, linear_compute_backend);
+    mlp_gate_up_projs_ = std::make_shared<Linear>(
+        fmt::format(fmt::runtime(layer_prefix + weight_name_format), "gate_up_proj"), creation_context,
+        linear_compute_backend);
 #ifdef ENABLE_KUNLUN
     // 默认把 SwiGLU 折进 gate_up GEMM 的 epilogue（y = silu(gate)*up）。
     // 三个保护条件：
@@ -82,9 +83,10 @@ void TwoLayeredFFN::InitLayers(int layer_idx, LayerCreationContext& creation_con
     }
 #endif
   } else {
-    mlp_gate_projs_ = std::make_shared<Linear>(fmt::format(layer_prefix + weight_name_format, "gate_proj"),
-                                               creation_context, linear_compute_backend);
-    mlp_up_projs_ = std::make_shared<Linear>(fmt::format(layer_prefix + weight_name_format, "up_proj"),
+    mlp_gate_projs_ = std::make_shared<Linear>(
+        fmt::format(fmt::runtime(layer_prefix + weight_name_format), "gate_proj"), creation_context,
+        linear_compute_backend);
+    mlp_up_projs_ = std::make_shared<Linear>(fmt::format(fmt::runtime(layer_prefix + weight_name_format), "up_proj"),
                                              creation_context, linear_compute_backend);
   }
   if (mlp_bias_) {
@@ -94,7 +96,7 @@ void TwoLayeredFFN::InitLayers(int layer_idx, LayerCreationContext& creation_con
         creation_context.base_weight->GetModelWeights(fmt::format("model.layers.{}.mlp.{}", layer_idx, "up_proj_bias"));
     adds_ = std::make_shared<Add>(creation_context);
   }
-  mlp_down_projs_ = std::make_shared<Linear>(fmt::format(layer_prefix + weight_name_format, "down_proj"),
+  mlp_down_projs_ = std::make_shared<Linear>(fmt::format(fmt::runtime(layer_prefix + weight_name_format), "down_proj"),
                                              creation_context, linear_compute_backend);
   if (!fuse_silu_mul_ && !fuse_swiglu_epilogue_) {
     silu_muls_ = std::make_shared<SiluMul>(creation_context);

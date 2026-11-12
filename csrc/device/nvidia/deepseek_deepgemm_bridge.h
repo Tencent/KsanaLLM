@@ -34,4 +34,7 @@ void Sm90Fp8Gemm1D2D(const torch::Tensor& a, const torch::Tensor& sfa, const tor
                      const torch::Tensor& d, const int& m, const int& n, const int& k, const std::string& compiled_dims,
                      const int sf_granularity = 128);
 
+// Prepare the exact UE8M0 layout used by the SM120 bridge once for static weights.
+torch::Tensor Sm120PrepareFp8BlockWeightScales(const torch::Tensor& scales, int n, int k, int block_size);
+
 }  // namespace deepseek

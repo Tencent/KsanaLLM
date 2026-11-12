@@ -44,6 +44,29 @@ static const ModelConfig kModelConfigs[] = {
      /*head_size_k=*/512, /*head_size_v=*/512,
      /*kcache_batch_stride=*/kBlockSize * (584 + kCacheBlockPadding),
      /*topk=*/1024},
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+};
+
+// Compact DSV4 footer layout for the sm120 (vendored flashinfer) path: the
+// kernel assumes data[64*576] then the scale footer with NO inter-block
+// padding (block stride == 64*584), matching KsanaLLM's production SWA pool
+// (ComputeKeyValueHeadBytes). The padded kCacheBlockPadding configs above
+// only fit the sm90 kernel's row-stride addressing.
+static constexpr size_t kCompactFooterStride = kBlockSize * 584;
+static const ModelConfig kModelConfigsSm120[] = {
+    {ModelType::kMODEL1, "MODEL1_sm120_topk128",
+     /*head_size_k=*/512, /*head_size_v=*/512,
+     /*kcache_batch_stride=*/kCompactFooterStride,
+     /*topk=*/128},
+    {ModelType::kMODEL1, "MODEL1_sm120_topk512",
+     /*head_size_k=*/512, /*head_size_v=*/512,
+     /*kcache_batch_stride=*/kCompactFooterStride,
+     /*topk=*/512},
+    {ModelType::kMODEL1, "MODEL1_sm120_topk192",
+     /*head_size_k=*/512, /*head_size_v=*/512,
+     /*kcache_batch_stride=*/kCompactFooterStride,
+     /*topk=*/192},
+#endif
 };
 
 enum class MlaBackend { kFp8DsMla, kFp8E4M3, kFp8E4M3SwapAB };

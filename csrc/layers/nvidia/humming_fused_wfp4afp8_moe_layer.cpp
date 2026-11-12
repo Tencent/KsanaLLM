@@ -2,11 +2,9 @@
 
 ==============================================================================*/
 #include "layers/humming_fused_wfp4afp8_moe_layer.h"
-#include "layers/nvidia/humming_jit_cache.h"
-#include "layers/nvidia/humming_search_cache.h"
-#include "layers/nvidia/humming_search_schedule.h"
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <torch/torch.h>
 
 #include <algorithm>
@@ -20,6 +18,7 @@
 #include <random>
 #include <set>
 
+#include "configure/moe_parallel_utils.h"
 #include "csrc/kernels/nvidia/moe_utils/moe_utils.h"
 #include "csrc/kernels/nvidia/others/humming/jit/humming_jit_compiler.h"
 #include "csrc/kernels/nvidia/others/humming/launcher/launcher.h"
@@ -29,6 +28,9 @@
 #include "csrc/utils/nvidia/cuda_utils.h"
 #include "device/nvidia/cuda_utils.h"
 #include "kernels/nvidia/triton_wrapper.h"
+#include "layers/nvidia/humming_jit_cache.h"
+#include "layers/nvidia/humming_search_cache.h"
+#include "layers/nvidia/humming_search_schedule.h"
 #include "layers/topk_softplus_sqrt_layer.h"
 #include "utils/memory_utils.h"
 #include "utils/singleton.h"
@@ -38,177 +40,17 @@ namespace ksana_llm {
 
 // Minimum moe_block_size for workspace pre-allocation (fallback when no JIT kernels compiled).
 // The actual max block_m is determined at runtime by iterating the JIT kernel table in
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+// GetWorkspaceSizeT(). 0.1.13 heuristics cap block_m at 176 (H200 generic Sm90; H20 64,
+// sm120 128) and humming_tool's large-tile injection adds 200/224/256 candidates when the
+// heuristic reaches >=152, so the align buffer must be sized for the actual max block_m
+// rather than a hardcoded constant.
+#else
 // GetWorkspaceSizeT(). On H200 the generic Sm90 heuristic may produce block_m up to 176
 // (vs 64 on H20 where Sm90H20Heuristics is used), so the align buffer must be sized for
 // the actual max block_m rather than a hardcoded constant.
+#endif
 static constexpr int64_t kHummingMoeMaxBlockSize = 8;
-
-// Total budget for the entire multirank search (all three rendezvous stages
-// share this single deadline, not 3×). Configurable via env for debugging.
-static std::chrono::milliseconds GetMultirankSearchWait() {
-  const char* v = std::getenv("HUMMING_MULTIRANK_SEARCH_WAIT_SEC");
-  if (v) {
-    try {
-      int sec = std::stoi(v);
-      if (sec > 0) return std::chrono::seconds(sec);
-    } catch (...) {
-    }
-  }
-  return std::chrono::minutes(10);
-}
-
-namespace humming_search_internal {
-
-int GetBucketOwner(int bucket_index, int num_buckets, int shard_world_size) {
-  assert(shard_world_size > 0);
-  const int descending_index = num_buckets - 1 - bucket_index;
-  const int snake_pos = descending_index % (2 * shard_world_size);
-  return snake_pos < shard_world_size ? snake_pos : 2 * shard_world_size - 1 - snake_pos;
-}
-
-HummingMoeSearchStatus::ProfiledSchedule MergeProfiledSchedules(
-    const std::vector<HummingMoeSearchStatus::ProfiledSchedule>& shards) {
-  std::map<int64_t, const llm_kernels::nvidia::humming::KernelMeta*> entries;
-  std::set<int64_t> attempted_union;
-  for (const auto& shard : shards) {
-    if (shard.size_ms.size() != shard.metas.size()) return {};
-    for (size_t i = 0; i < shard.size_ms.size(); ++i) {
-      auto [it, inserted] = entries.emplace(shard.size_ms[i], shard.metas[i]);
-      if (!inserted && it->second != shard.metas[i]) return {};
-    }
-    for (int64_t b : shard.attempted_buckets) attempted_union.insert(b);
-  }
-
-  // Completeness: the union of all shards' attempted_buckets must cover the
-  // full kSearchBuckets set. A partial merge (missing owners) returns empty
-  // so the caller falls back to a local full search.
-  for (auto b : kSearchBuckets) {
-    if (attempted_union.find(b) == attempted_union.end()) return {};
-  }
-
-  HummingMoeSearchStatus::ProfiledSchedule merged;
-  merged.size_ms.reserve(entries.size());
-  merged.metas.reserve(entries.size());
-  merged.block_ms.reserve(entries.size());
-  merged.attempted_buckets.assign(kSearchBuckets.begin(), kSearchBuckets.end());
-  for (const auto& [size_m, meta] : entries) {
-    if (meta == nullptr) continue;
-    merged.size_ms.push_back(size_m);
-    merged.metas.push_back(meta);
-    merged.block_ms.push_back(meta->block_m);
-  }
-  return merged;
-}
-
-HummingMoeSearchStatus::ProfiledSchedule SearchOrLoadSchedule(HummingMoeSearchCache& cache,
-                                                              const HummingSearchCacheKeyParams& params,
-                                                              const HummingMoeSearchCache::KernelCandidates& candidates,
-                                                              int world_size, std::chrono::milliseconds wait,
-                                                              const ProfileBuckets& profile, const char* tag) {
-  const int rank = params.rank;
-
-  // Log bucket count and save only non-empty schedules — never persist an
-  // empty schedule, it would poison the cache for all future loads.
-  auto save_profiled = [&](const HummingMoeSearchStatus::ProfiledSchedule& schedule) {
-    if (schedule.size_ms.empty()) {
-      KLLM_LOG_WARNING << fmt::format("Rank[{}] {} profiled 0 buckets (N={},K={}), skipping cache save", rank, tag,
-                                      params.n, params.k);
-    } else {
-      KLLM_LOG_INFO << fmt::format("Rank[{}] {} profiled {} buckets (N={},K={})", rank, tag, schedule.size_ms.size(),
-                                   params.n, params.k);
-      if (!candidates.empty() && cache.Enabled()) cache.Save(params, candidates, schedule);
-    }
-  };
-
-  // Verify attempted_buckets covers the full kSearchBuckets set.
-  auto is_complete = [](const std::vector<int64_t>& attempted) {
-    if (attempted.size() != kSearchBuckets.size()) return false;
-    auto sorted = attempted;
-    std::sort(sorted.begin(), sorted.end());
-    for (size_t i = 0; i < kSearchBuckets.size(); ++i) {
-      if (sorted[i] != static_cast<int64_t>(kSearchBuckets[i])) return false;
-    }
-    return true;
-  };
-
-  // 1. Try persistent cache (this rank first, then peers).
-  HummingMoeSearchStatus::ProfiledSchedule cached_schedule;
-  int cached_rank = -1;
-  if (cache.TryLoadAnyRank(params, candidates, world_size, cached_schedule, cached_rank)) {
-    if (is_complete(cached_schedule.attempted_buckets)) {
-      if (cached_rank != rank) cache.Save(params, candidates, cached_schedule);
-      KLLM_LOG_INFO << fmt::format("Rank[{}] {} search cache hit from rank {} (N={},K={})", rank, tag, cached_rank,
-                                   params.n, params.k);
-      return cached_schedule;
-    }
-    KLLM_LOG_WARNING << fmt::format("Rank[{}] {} incomplete cache ({} of {} buckets), re-searching (N={},K={})", rank,
-                                    tag, cached_schedule.attempted_buckets.size(), kSearchBuckets.size(), params.n,
-                                    params.k);
-  }
-
-  const bool use_multirank = cache.Enabled() && !candidates.empty() && world_size > 1 && rank >= 0 && rank < world_size;
-  if (!use_multirank) {
-    auto schedule = profile(-1, 1);
-    save_profiled(schedule);
-    return schedule;
-  }
-
-  // Total budget shared across all three rendezvous stages (not 3× wait).
-  const auto start = std::chrono::steady_clock::now();
-  auto remaining = [&]() {
-    const auto used =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
-    return std::max(std::chrono::milliseconds(0), wait - used);
-  };
-
-  KLLM_LOG_INFO << fmt::format("Rank[{}] {} multirank rendezvous: key_prefix={} candidates={} (N={},K={})", rank, tag,
-                               cache.ComputeCacheKey(params, candidates).substr(0, 16), candidates.size(), params.n,
-                               params.k);
-
-  HummingMultirankSearchSession session;
-  if (!cache.StartOrJoinMultirankSession(params, candidates, world_size, remaining(), session) ||
-      !cache.PublishMultirankCacheStatus(session, params, candidates)) {
-    KLLM_LOG_WARNING << fmt::format("Rank[{}] {} multirank rendezvous failed; falling back to local search", rank, tag);
-    auto schedule = profile(-1, 1);
-    save_profiled(schedule);
-    return schedule;
-  }
-
-  // Arrival barrier: wait for all ranks to publish their status.
-  if (!cache.WaitForMultirankCacheStatuses(session, params, candidates, remaining())) {
-    KLLM_LOG_WARNING << fmt::format("Rank[{}] {} cache-status wait failed; falling back to local search", rank, tag);
-    auto schedule = profile(-1, 1);
-    save_profiled(schedule);
-    return schedule;
-  }
-
-  auto local_shard = profile(rank, world_size);
-  if (!cache.PublishMultirankShard(session, params, candidates, local_shard)) {
-    KLLM_LOG_WARNING << fmt::format("Rank[{}] {} failed to publish shard; falling back to local search", rank, tag);
-    auto schedule = profile(-1, 1);
-    save_profiled(schedule);
-    return schedule;
-  }
-
-  std::vector<HummingMoeSearchStatus::ProfiledSchedule> shards;
-  std::vector<bool> present;
-  const bool all_shards = cache.CollectMultirankShards(session, params, candidates, remaining(), shards, present);
-  if (!all_shards) {
-    KLLM_LOG_WARNING << fmt::format("Rank[{}] {} shard wait timed out; profiling missing owners locally", rank, tag);
-    for (int owner = 0; owner < world_size; ++owner) {
-      if (!present[owner]) shards[owner] = profile(owner, world_size);
-    }
-  }
-  auto schedule = MergeProfiledSchedules(shards);
-  if (schedule.size_ms.empty()) {
-    KLLM_LOG_WARNING << fmt::format("Rank[{}] {} shard merge failed; falling back to local search", rank, tag);
-    schedule = profile(-1, 1);
-  }
-  save_profiled(schedule);
-  return schedule;
-}
-
-}  // namespace humming_search_internal
 
 Status HummingFusedWfp4Afp8MoeLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                           std::shared_ptr<Context> context, int rank) {
@@ -256,9 +98,14 @@ Status HummingFusedWfp4Afp8MoeLayer::InitT(const std::vector<std::any>& paramete
   if (enable_load_eplb_config_ || !using_deepep_) {
     // ExpertMap maps global expert ids to this rank's local slot range, keyed by the GLOBAL expert
     // rank (node_rank*ep + rank) so multi-node EP lands each rank on its own shard.
-    size_t global_expert_para_rank = context_->global->GetExpertParallelExpertNodeRank() *
-                                         runtime_config.parallel_basic_config.expert_parallel_size +
-                                     rank_;
+    const size_t global_expert_para_rank =
+        MoeGlobalExpertRank(rank_, runtime_config.parallel_basic_config.expert_parallel_size,
+                            context_->global->GetExpertParallelExpertNodeRank());
+    KLLM_LOG_INFO << fmt::format("MoE topology rank={} ep_rank={} moe_tp_rank={} EP={} MoE_TP={} E={} I={} topk={}",
+                                 rank_, global_expert_para_rank,
+                                 rank_ / runtime_config.parallel_basic_config.expert_parallel_size,
+                                 global_expert_para_size_, runtime_config.parallel_basic_config.moe_tensor_para_size,
+                                 params_.expert_num_per_node, params_.expert_inter_size, params_.expert_topk);
     expert_map_ = std::make_shared<llm_kernels::nvidia::moe::ExpertMap>(
         global_expert_para_size_, global_expert_para_rank, params_.expert_num_per_node * global_expert_para_size_);
   }
@@ -351,11 +198,23 @@ size_t HummingFusedWfp4Afp8MoeLayer::GetWorkspaceSizeT() {
   size_t numel = m * params_.expert_topk;
 
   // Determine the max BLOCK_SHAPE_M from compiled JIT kernels.
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // 0.1.13 heuristics cap block_m at 176 (H200 generic Sm90; H20 64, sm120 128), and
+  // humming_tool's large-tile injection adds 200/224/256 candidates when the heuristic
+  // reaches >=152 — so the table may contain block_m up to 256.  The align buffer must
+  // be sized for the worst-case block_m, otherwise InvokeAlignBlockSize /
+  // InvokeSglMoeAlignBlockSize will overflow the pre-allocated buffer at runtime,
+  // causing an illegal memory access.
+#else
   // The heuristic may produce block_m values larger than kHummingMoeMaxBlockSize (e.g. up to
   // 176 on H200 with the generic Sm90 heuristic).  The align buffer must be sized for the
   // worst-case block_m, otherwise InvokeAlignBlockSize / InvokeSglMoeAlignBlockSize will
   // overflow the pre-allocated buffer at runtime, causing an illegal memory access.
+#endif
   int64_t max_block_m = kHummingMoeMaxBlockSize;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  int64_t min_block_m = kHummingMoeMaxBlockSize;
+#endif
   // Raw-table scan (intentionally NOT filtered by n/k): the buffer must cover the
   // worst case across ALL compiled shapes — see GetHummingKernelCandidates note.
   if (const auto* table = GetJitKernelTable(); table != nullptr) {
@@ -363,11 +222,21 @@ size_t HummingFusedWfp4Afp8MoeLayer::GetWorkspaceSizeT() {
       if (meta.compute_dtype != humming_compute_dtype_) continue;
       if (meta.gemm_type != llm_kernels::nvidia::humming::GemmType::INDEXED) continue;
       max_block_m = std::max(max_block_m, static_cast<int64_t>(meta.block_m));
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      min_block_m = std::min(min_block_m, static_cast<int64_t>(meta.block_m));
+#endif
     }
   }
 
   size_t max_num_tokens_padded = numel + params_.expert_num_per_node * (max_block_m - 1);
-  size_t max_num_m_blocks = (max_num_tokens_padded + max_block_m - 1) / max_block_m;
+  int64_t block_m_for_ids = max_block_m;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // The largest tile maximizes padding; the smallest tile maximizes the
+  // expert-ID block count. SM120's extended small tiles can run at large M
+  // during real-input calibration, so both capacities must be covered.
+  if (context_->device->ext->GetComputeCapacity() == 120) block_m_for_ids = min_block_m;
+#endif
+  size_t max_num_m_blocks = (max_num_tokens_padded + block_m_for_ids - 1) / block_m_for_ids;
   // fill_info(4) + sorted_ids(max_num_tokens_padded) + expert_ids(max_num_m_blocks) + num_tokens_post_pad(1) +
   // cumsum(expert_num_per_node+1)
   ws_.align_gemm1.total_size = RoundUp(
@@ -446,61 +315,44 @@ Status HummingFusedWfp4Afp8MoeLayer::Preprocess(const LayerCreateInfo& layer_inf
   static std::mutex g_mtx;  // process-level serialization, mirrors cutlass
   std::lock_guard<std::mutex> guard(g_mtx);
 
-  int dt = static_cast<int>(humming_compute_dtype_);
-  int gt = static_cast<int>(llm_kernels::nvidia::humming::GemmType::INDEXED);
-  size_t E = params_.expert_num_per_node;
-
-  // Device identity cached by the device context extension at Initialize().
-  const std::string& gpu_name = context_->device->ext->GetDeviceName();
-  const int sm_count = context_->device->ext->GetSmCount();
-
-  // Three-level lookup per GEMM: memory singleton → file cache → real search.
-  auto search_or_load = [&](int64_t n, int64_t k, int64_t top_k, int64_t mult, const char* tag) {
-    if (Singleton<HummingMoeSearchStatus>::GetInstance()->IsProfiled(n, k, E, dt, gt)) {
-      KLLM_LOG_INFO << fmt::format("Rank[{}] Reusing profiled {} (N={},K={})", rank_, tag, n, k);
-      return;
-    }
-
+  const int dt = static_cast<int>(humming_compute_dtype_);
+  const int gt = static_cast<int>(llm_kernels::nvidia::humming::GemmType::INDEXED);
+  const int64_t E = params_.expert_num_per_node;
+  HummingMoeSearchCache file_cache;
+  auto search_or_load = [&](int index, int64_t n, int64_t k, int64_t top_k, int64_t mult, const char* tag) {
     const auto candidates =
-        GetHummingKernelCandidates(n, k, humming_compute_dtype_, llm_kernels::nvidia::humming::GemmType::INDEXED);
-    HummingMoeSearchCache search_cache;
-    const HummingSearchCacheKeyParams kp{
+        GetHummingKernelCandidates(n, k, humming_compute_dtype_, llm_kernels::nvidia::humming::GemmType::INDEXED, E);
+    const HummingSearchIdentity identity{
         .n = n,
         .k = k,
-        .e = static_cast<int64_t>(E),
+        .e = E,
         .dt = dt,
         .gt = gt,
         .top_k = top_k,
         .size_m_multiplier = mult,
         .ep_size = static_cast<int64_t>(global_expert_para_size_),
         .using_deepep = using_deepep_,
-        .gpu_name = gpu_name,
-        .sm_count = sm_count,
-        .rank = rank_,
+        .gpu_name = context_->device->ext->GetDeviceName(),
+        .sm_count = context_->device->ext->GetSmCount(),
+        .measurement_policy =
+            context_->device->ext->GetComputeCapacity() == 120 ? "sm120-w4a8-median-v1" : "indexed-w4a8-v1",
         .profile_iters = profile_iters_,
         .warmup_iters = warmup_iters_,
         .m_thresh1 = profile_m_thresh1_,
+        .rank = rank_,
         .cc = fmt::format("{}", context_->device->ext->GetComputeCapacity()),
+        .parallel_group_key = context_->device->ext->GetNCCLGroupKey(),
     };
-
-    const int search_world_size = static_cast<int>(context_->global->GetTensorParallelSize());
     auto profile = [&](int shard_rank, int shard_world_size) {
       return ProfileAllBuckets(n, k, E, top_k, warmup_iters_, profile_iters_, mult, shard_rank, shard_world_size);
     };
-    auto schedule = humming_search_internal::SearchOrLoadSchedule(search_cache, kp, candidates, search_world_size,
-                                                                  GetMultirankSearchWait(), profile, tag);
-    if (!schedule.size_ms.empty()) {
-      Singleton<HummingMoeSearchStatus>::GetInstance()->AddProfiledSchedule(n, k, E, dt, gt, schedule);
-    }
+    search_schedules_[index] = humming_search_internal::LoadHummingSearchSchedule(
+        *Singleton<HummingMoeSearchStatus>::GetInstance(), file_cache, identity, candidates,
+        static_cast<int>(context_->global->GetTensorParallelSize()), humming_search_internal::GetMultirankSearchWait(),
+        profile, tag);
   };
-
-  // GEMM1: N=inter*2, K=hidden, top_k=expert_topk, size_m=tokens
-  search_or_load(static_cast<int64_t>(params_.expert_inter_size * 2), static_cast<int64_t>(params_.expert_hidden_size),
-                 params_.expert_topk, 1, "GEMM1");
-
-  // GEMM2: N=hidden, K=inter, top_k=1, size_m=tokens*topk
-  search_or_load(static_cast<int64_t>(params_.expert_hidden_size), static_cast<int64_t>(params_.expert_inter_size), 1,
-                 params_.expert_topk, "GEMM2");
+  search_or_load(0, params_.expert_inter_size * 2, params_.expert_hidden_size, params_.expert_topk, 1, "GEMM1");
+  search_or_load(1, params_.expert_hidden_size, params_.expert_inter_size, 1, params_.expert_topk, "GEMM2");
   return Status();
 }
 
@@ -577,22 +429,38 @@ HummingFusedWfp4Afp8MoeLayer::ProfWeights HummingFusedWfp4Afp8MoeLayer::PrepareD
 
 // --- Deduplicated helpers ---
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+HummingFusedWfp4Afp8MoeLayer::GemmMetaSelection HummingFusedWfp4Afp8MoeLayer::SelectGemmMeta(
+    int64_t size_n, int64_t size_k, int64_t size_m, int64_t heuristic_size_m) const {
+#else
 HummingFusedWfp4Afp8MoeLayer::GemmMetaSelection HummingFusedWfp4Afp8MoeLayer::SelectGemmMeta(int64_t size_n,
                                                                                              int64_t size_k,
                                                                                              int64_t size_m) const {
+#endif
   GemmMetaSelection sel;
-  sel.meta = Singleton<HummingMoeSearchStatus>::GetInstance()->GetProfiledMeta(
-      size_n, size_k, params_.expert_num_per_node, static_cast<int>(humming_compute_dtype_),
-      static_cast<int>(llm_kernels::nvidia::humming::GemmType::INDEXED), size_m);
+  const int index = size_n == static_cast<int64_t>(params_.expert_inter_size * 2) &&
+                            size_k == static_cast<int64_t>(params_.expert_hidden_size)
+                        ? 0
+                        : 1;
+  sel.meta = HummingMoeSearchStatus::GetProfiledMeta(search_schedules_[index], size_m);
 
   if (sel.meta != nullptr) {
     sel.block_m = sel.meta->block_m;
     sel.required_block_m = 0;
   } else {
+    // Heuristic fallback keyed by heuristic_size_m (upstream valid_shape_m semantics,
+    // NOT the profiled bucket key) — the heuristic's min/max_shape_m ranges are
+    // calibrated against valid_shape_m = shape_m * top_k for INDEXED gemms.
     const llm_kernels::nvidia::humming::KernelMeta* heuristic_meta = nullptr;
-    sel.block_m = llm_kernels::nvidia::humming::get_kernel_block_m(size_m, size_n, size_k,
-                                                                   llm_kernels::nvidia::humming::GemmType::INDEXED,
-                                                                   humming_compute_dtype_, &heuristic_meta);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    sel.block_m = llm_kernels::nvidia::humming::get_kernel_block_m(
+        heuristic_size_m, size_n, size_k, llm_kernels::nvidia::humming::GemmType::INDEXED, humming_compute_dtype_,
+        &heuristic_meta, params_.expert_num_per_node);
+#else
+    sel.block_m = llm_kernels::nvidia::humming::get_kernel_block_m(
+        size_m, size_n, size_k, llm_kernels::nvidia::humming::GemmType::INDEXED, humming_compute_dtype_,
+        &heuristic_meta, params_.expert_num_per_node);
+#endif
     sel.meta = heuristic_meta;
     // When SelectKernel returned no meta (all kernels range-based, size_m outside ranges),
     // fall back to required_block_m search in humming_moe_gemm (block_m-based loop lookup).
@@ -657,7 +525,7 @@ const llm_kernels::nvidia::humming::KernelMeta* HummingFusedWfp4Afp8MoeLayer::Pr
   // range [1,384]) from being selected at large M where they're suboptimal,
   // even if profiling noise makes them appear faster.
   std::vector<const KernelMeta*> candidates =
-      GetHummingKernelCandidates(size_n, size_k, humming_compute_dtype_, GemmType::INDEXED);
+      GetHummingKernelCandidates(size_n, size_k, humming_compute_dtype_, GemmType::INDEXED, num_experts);
   candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
                                   [size_m](const KernelMeta* m) { return m->max_shape_m < size_m; }),
                    candidates.end());
@@ -672,8 +540,8 @@ const llm_kernels::nvidia::humming::KernelMeta* HummingFusedWfp4Afp8MoeLayer::Pr
   for (const auto* m : candidates) distinct_block_ms.insert(m->block_m);
 
   // Set torch stream to our compute stream so torch ops run on the right stream
-  auto original_stream = at::cuda::getCurrentCUDAStream();
-  at::cuda::setCurrentCUDAStream(at::cuda::getStreamFromExternal(stream, original_stream.device_index()));
+  c10::cuda::CUDAStreamGuard stream_guard(
+      at::cuda::getStreamFromExternal(stream, at::cuda::getCurrentCUDAStream().device_index()));
 
   auto opt_u8 = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kUInt8);
   auto opt_f32 = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kFloat32);
@@ -688,6 +556,10 @@ const llm_kernels::nvidia::humming::KernelMeta* HummingFusedWfp4Afp8MoeLayer::Pr
   // FP8: 1 byte/element.
   int64_t a_bytes = size_m * size_k * 1;
   torch::Tensor a_buf = torch::zeros({a_bytes}, opt_u8);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // Finite FP8 encodings rather than all-zero operands for the SM120 search.
+  if (context_->device->ext->GetComputeCapacity() == 120) a_buf.random_(0, 120);
+#endif
   // Output C: must hold num_tokens_post_pad rows (after MoE alignment padding).
   // Output is always BF16 (2 bytes/element).
   int64_t numel = size_m * top_k;
@@ -737,6 +609,10 @@ const llm_kernels::nvidia::humming::KernelMeta* HummingFusedWfp4Afp8MoeLayer::Pr
   // 5. Profile each candidate
   const KernelMeta* best_meta = nullptr;
   float best_latency = std::numeric_limits<float>::max();
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  const bool tune_sm120 = context_->device->ext->GetComputeCapacity() == 120;
+  std::vector<std::pair<float, const KernelMeta*>> screened;
+#endif
 
   void* a_ptr = a_buf.data_ptr();
   void* c_ptr = c_buf.data_ptr();
@@ -753,7 +629,11 @@ const llm_kernels::nvidia::humming::KernelMeta* HummingFusedWfp4Afp8MoeLayer::Pr
     int64_t num_m_blocks = (host_ntpp + meta->block_m - 1) / meta->block_m;
     int64_t num_n_blocks = size_n / meta->block_n;
     int64_t actual_tiles = num_m_blocks * num_n_blocks;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    if ((meta->use_stream_k || !tune_sm120) && actual_tiles < num_ctas) continue;
+#else
     if (actual_tiles < num_ctas) continue;
+#endif
 
     int32_t* sorted_ids_ptr = ab->sorted_ids.data_ptr<int32_t>();
     int32_t* expert_ids_ptr = ab->expert_ids.data_ptr<int32_t>();
@@ -769,23 +649,67 @@ const llm_kernels::nvidia::humming::KernelMeta* HummingFusedWfp4Afp8MoeLayer::Pr
                       /*use_int64_expert_layout=*/false, stream);
       };
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      float latency_ms;
+      if (tune_sm120) {
+        latency_ms = MeasureHummingMedian(launch_fn, stream, std::min(2, static_cast<int>(warmup)),
+                                          std::min(5, static_cast<int>(profile_iters)));
+        screened.emplace_back(latency_ms, meta);
+      } else {
+        latency_ms = MeasureCudaMinExecutionTime(launch_fn, stream, static_cast<int>(warmup),
+                                                 static_cast<int>(profile_iters), false);
+      }
+#else
       float latency_ms = MeasureCudaMinExecutionTime(launch_fn, stream, static_cast<int>(warmup),
                                                      static_cast<int>(profile_iters), /*flush_l2=*/false);
+#endif
 
       if (latency_ms < best_latency) {
         best_latency = latency_ms;
         best_meta = meta;
       }
     } catch (const std::exception& e) {
-      // Launch failed (smem exceeded, illegal memory access, etc.) — skip this candidate.
-      // Must clear the sticky CUDA error so subsequent candidate tests are not affected.
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      // A failed context cannot be recovered by clearing the last-error flag.
+      // Propagate the failure rather than persisting an incomplete schedule.
+      if (tune_sm120) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+        throw;
+      }
       cudaDeviceSynchronize();
       cudaGetLastError();
+#else
+      // Preserve the existing SM90 candidate-failure handling.
+      cudaDeviceSynchronize();
+      cudaGetLastError();
+#endif
     }
   }
 
-  // Restore original torch stream
-  at::cuda::setCurrentCUDAStream(original_stream);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  std::sort(screened.begin(), screened.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  if (tune_sm120) best_latency = std::numeric_limits<float>::max();
+  for (size_t i = 0; i < std::min(size_t(5), screened.size()); ++i) {
+    const auto* meta = screened[i].second;
+    auto& ab = align_map.at(meta->block_m);
+    auto launch_fn = [&]() {
+      CUDA_CHECK(cudaMemsetAsync(locks_ptr, 0, locks_count * sizeof(int32_t), stream));
+      launch_kernel(meta, a_ptr, b_ptr, c_ptr, a_scale_ptr, b_scale_ptr, global_scale_ptr, nullptr, nullptr,
+                    ab->sorted_ids.data_ptr<int32_t>(), ab->expert_ids.data_ptr<int32_t>(),
+                    ab->num_tokens_post_pad.data_ptr<int32_t>(), nullptr, locks_ptr, workspace_ptr, size_m, size_n,
+                    size_k, num_experts, top_k, false, stream);
+    };
+    std::vector<float> times;
+    for (int rep = 0; rep < 3; ++rep)
+      times.push_back(
+          MeasureHummingMedian(launch_fn, stream, static_cast<int>(warmup), static_cast<int>(profile_iters)));
+    std::sort(times.begin(), times.end());
+    if (times[1] < best_latency) {
+      best_latency = times[1];
+      best_meta = meta;
+    }
+  }
+#endif
 
   return best_meta;
 }
@@ -942,6 +866,19 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
     RecordEvent(Evt::GateEnd, stream);
   }
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // ─── SBO: Dispatch-Overlap launch point ─────────────────────────────────────
+  // At this point, when using_deepep_=true, the Dispatch (all-to-all) kernels have
+  // already been enqueued onto comm_stream by ExecuteTopkSoftplusSqrt. The primary
+  // stream is about to stall on stream_wait(compute, comm) before ProcessTokens.
+  // Launching SharedExpert on secondary stream NOW lets it run in parallel with
+  // the Dispatch comm window — without ever contending for SMs against the
+  // upcoming GEMMs on primary.
+  if (using_deepep_ && shared_expert_for_overlap_ != nullptr && overlap_forwarding_context_ != nullptr) {
+    DispatchOverlapLaunchSharedExpert();
+  }
+
+#endif
   // Get weight pointers
   void* w1_ptr = w1->GetPtr<void>();
   void* w2_ptr = w2->GetPtr<void>();
@@ -956,7 +893,9 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
     w2_global_scale_ = w2->weight_global_scale->GetPtr<float>();
   }
 
-  auto ProcessTokens = [&](void* hidden_states_ptr, void* output_ptr, size_t total_tokens) {
+  auto RunLocalTokens = [&](void* hidden_states_ptr, void* output_ptr, size_t total_tokens,
+                            const llm_kernels::nvidia::humming::KernelMeta* forced1 = nullptr,
+                            const llm_kernels::nvidia::humming::KernelMeta* forced2 = nullptr) {
     cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
     // DeepEP recv topk_ids contain -1 for non-local experts; the EP template skips them.
     const bool use_expert_parallel = (global_expert_para_size_ > 1);
@@ -970,7 +909,15 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
     int64_t size_k_w1 = static_cast<int64_t>(hidden_size);
 
     // Profiled kernel selection: right-align lookup (smallest profiled size_m >= actual).
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    // Profiled key stays in token units (self-consistent with the GEMM1 buckets); the
+    // heuristic fallback key is tokens*topk (upstream valid_shape_m for INDEXED).
+    auto sel1 = SelectGemmMeta(size_n_w1, size_k_w1, static_cast<int64_t>(total_tokens),
+                                static_cast<int64_t>(total_tokens) * params_.expert_topk);
+#else
     auto sel1 = SelectGemmMeta(size_n_w1, size_k_w1, static_cast<int64_t>(total_tokens));
+#endif
+    if (forced1) sel1 = {forced1, forced1->block_m, 0};
     int32_t moe_block_size_i32 = sel1.block_m;
     int64_t moe_block_size = static_cast<int64_t>(moe_block_size_i32);
 
@@ -978,7 +925,12 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
     int64_t size_n_w2 = static_cast<int64_t>(hidden_size);
     int64_t size_k_w2 = static_cast<int64_t>(params_.expert_inter_size);
     int64_t size_m_gemm2 = static_cast<int64_t>(total_tokens * params_.expert_topk);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    auto sel2 = SelectGemmMeta(size_n_w2, size_k_w2, size_m_gemm2, size_m_gemm2);
+#else
     auto sel2 = SelectGemmMeta(size_n_w2, size_k_w2, size_m_gemm2);
+#endif
+    if (forced2) sel2 = {forced2, forced2->block_m, 0};
     int32_t moe_block_size_gemm2 = sel2.block_m;
     if (do_profile) {
       perf_stats_->last_moe_block_size_1 = moe_block_size_i32;
@@ -1053,9 +1005,17 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
                            static_cast<size_t>(numel), static_cast<int32_t>(moe_block_size), use_expert_parallel,
                            stream);
       if (do_profile) RecordEvent(Evt::Align1End, stream);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      // GEMM2 reuses GEMM1's align buffers (block_m equal — see GEMM2 alignment below)
+#else
       // GEMM2 align will be done later if block_m differs
+#endif
       sorted_ids_gemm2 = sorted_ids_ptr;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      expert_ids_gemm2 = nullptr;  // set in the GEMM2 alignment block below
+#else
       expert_ids_gemm2 = nullptr;  // will be set in deferred align
+#endif
       num_tokens_post_pad_gemm2 = nullptr;
     }
 
@@ -1131,9 +1091,22 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
     // size_k_w2, size_n_w2, size_m_gemm2, sel2, moe_block_size_gemm2 already computed above
 
     // GEMM2 alignment: if merged align was used, buffers are already set.
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    // Otherwise the block_m values are equal (use_merged_align is exactly the
+    // block_m difference), so GEMM2 reuses GEMM1's align buffers.
+#else
     // If not merged and block_m differs, do deferred align now.
+#endif
     if (!use_merged_align) {
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      KLLM_CHECK(moe_block_size_gemm2 == moe_block_size_i32);
+#endif
       if (do_profile) RecordEvent(Evt::Align2Start, stream);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      sorted_ids_gemm2 = sorted_ids_ptr;
+      expert_ids_gemm2 = expert_ids_ptr;
+      num_tokens_post_pad_gemm2 = num_tokens_post_pad_ptr;
+#else
       if (moe_block_size_gemm2 != moe_block_size_i32) {
         int64_t numel_g2 = static_cast<int64_t>(total_tokens * params_.expert_topk);
         int64_t max_num_tokens_padded_g2_def = numel_g2 + params_.expert_num_per_node * (moe_block_size_gemm2 - 1);
@@ -1164,6 +1137,7 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
         expert_ids_gemm2 = expert_ids_ptr;
         num_tokens_post_pad_gemm2 = num_tokens_post_pad_ptr;
       }
+#endif
       if (do_profile) RecordEvent(Evt::Align2End, stream);
     }
 
@@ -1240,6 +1214,10 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
       perf_stats_->gemm2_time_ms += ElapsedMs(Evt::Gemm2Start, Evt::Gemm2End);
       perf_stats_->mulsum_time_ms += ElapsedMs(Evt::MulSumStart, Evt::MulSumEnd);
     }
+  };
+
+  auto ProcessTokens = [&](void* hidden_states_ptr, void* output_ptr, size_t total_tokens) {
+    RunLocalTokens(hidden_states_ptr, output_ptr, total_tokens);
   };
 
   if (using_deepep_) {
@@ -1354,6 +1332,11 @@ Status HummingFusedWfp4Afp8MoeLayer::Forward(const Tensor* hidden_states, const 
                                           const Tensor* w2, const Tensor* eplb_map, Tensor* output, Tensor* workspace,
                                           const Tensor* e_score_bias, const Tensor* input_ids,
                                           const LayerExecContext& exec_ctx) {
+  if (hidden_states->shape[0] == 0 && !using_deepep_) {
+    output->shape = hidden_states->shape;
+    output->dtype = hidden_states->dtype;
+    return Status();
+  }
   TokenParallelMoeScope split_scope(this, hidden_states, gating_output);
 
   Status status;

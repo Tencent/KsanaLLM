@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "configure/json_config_utils.h"
+#include "configure/moe_parallel_utils.h"
 #ifdef ENABLE_KUNLUN
 #  include "kernels/kunlun/basic_kernel_wrapper.h"
 #endif  // ENABLE_KUNLUN
@@ -231,9 +232,29 @@ bool DeepSeekV4WeightLoader::LoadFp4MoeWeight(const std::string& file_weight_nam
   size_t global_expert_para_size = expert_parallel_config.expert_world_size * expert_parallel_config.expert_para_size;
   // Each layer owns `num_experts_per_rank` expert slots on this rank; a DSpark stage owns fewer
   // experts than the backbone, so size its tensors from the stage's own count.
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  KLLM_CHECK_WITH_INFO(
+      global_expert_para_size > 0 && GetLayerNumRoutedExperts(layer_idx) % global_expert_para_size == 0,
+      fmt::format("FP4 layer {} expert count must divide EP exactly", layer_idx));
+#endif
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  size_t num_experts_per_rank = GetLayerNumRoutedExperts(layer_idx) / global_expert_para_size;
+#else
   size_t num_experts_per_rank = DivRoundUp(GetLayerNumRoutedExperts(layer_idx), global_expert_para_size);
+#endif
   size_t moe_inter_size = deepseek_v4_config_->moe_config.moe_inter_size;
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  KLLM_CHECK_WITH_INFO(
+      deepseek_v4_config_->moe_tensor_para_size > 0 &&
+          moe_inter_size % deepseek_v4_config_->moe_tensor_para_size == 0 &&
+          (moe_inter_size / deepseek_v4_config_->moe_tensor_para_size) % 32 == 0,
+      fmt::format("FP4 layer {} intermediate partition must preserve complete scale groups", layer_idx));
+#endif
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  size_t moe_inter_size_per_rank = moe_inter_size / deepseek_v4_config_->moe_tensor_para_size;
+#else
   size_t moe_inter_size_per_rank = DivRoundUp(moe_inter_size, deepseek_v4_config_->moe_tensor_para_size);
+#endif
   size_t hidden_units = deepseek_v4_config_->hidden_units;
   size_t moe_tp_rank =
       (deepseek_v4_config_->moe_tensor_para_size > 1) ? (dev_rank / expert_parallel_config.expert_para_size) : 0;
@@ -300,7 +321,15 @@ bool DeepSeekV4WeightLoader::LoadFp4MoeWeight(const std::string& file_weight_nam
     // down: [num_experts, hidden_size, col_dim]
     // For weight: col_dim = moe_intermediate_size / 2; for scale: col_dim = moe_intermediate_size / 32
     size_t col_dim = host_weight_tensor.shape[1];  // moe_inter_size/2 or moe_inter_size/32
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+    KLLM_CHECK_WITH_INFO(col_dim % deepseek_v4_config_->moe_tensor_para_size == 0,
+                         fmt::format("FP4 {} columns cannot be partitioned evenly", file_weight_name));
+#endif
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+    size_t col_dim_per_rank = col_dim / deepseek_v4_config_->moe_tensor_para_size;
+#else
     size_t col_dim_per_rank = DivRoundUp(col_dim, deepseek_v4_config_->moe_tensor_para_size);
+#endif
 
     std::string down_name = fmt::format("model.layers.{}.mlp.experts.down_proj.{}", layer_idx, suffix);
     if (device_model_weights.find(down_name) == device_model_weights.end()) {
@@ -1471,7 +1500,13 @@ Status DeepSeekV4WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
   // needs to run repack_weight_wgmma and process_scales before the weights are usable.
   if (deepseek_v4_config_->quant_config.expert_dtype == "fp4") {
     const bool is_humming_backend = (runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A16 ||
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+                                     runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A8 ||
+                                     runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A4 ||
+                                     runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingFusedW4A4);
+#else
                                      runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A8);
+#endif
     for (auto& [weight_name, weight_tensor] : dev_weights_map) {
       if (weight_tensor.dtype == DataType::TYPE_FP4_E2M1FN_x2) {
         // up_gate_proj.weight → up_gate_proj.weight_scale_inv
@@ -1629,11 +1664,29 @@ Status DeepSeekV4WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
 #ifdef ENABLE_CUDA
   if (deepseek_v4_config_->quant_config.expert_dtype == "fp4" &&
       (runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A16 ||
+#  if (defined(HAS_SM120) || defined(HAS_SM120A))
+       runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A8 ||
+       runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A4 ||
+       runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingFusedW4A4)) {
+#  else
        runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A8)) {
+#  endif
     cudaStream_t stream = context_->device->GetMemoryManageStream().Get();
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    // W4A16 = bf16 activations, W4A8 = fp8 activations, W4A4 = fp4 activations (MXMMA).
+    const auto backend = runtime_config_.fp4_moe_backend;
+    auto compute_dtype = (backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A16)
+#else
     auto compute_dtype = (runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A16)
+#endif
                              ? llm_kernels::nvidia::humming::ComputeDtype::BF16
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+                             : (backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A8)
+                                   ? llm_kernels::nvidia::humming::ComputeDtype::FP8
+                                   : llm_kernels::nvidia::humming::ComputeDtype::FP4;
+#else
                              : llm_kernels::nvidia::humming::ComputeDtype::FP8;
+#endif
     size_t moe_inter_size_per_rank =
         DivRoundUp(deepseek_v4_config_->moe_config.moe_inter_size, deepseek_v4_config_->moe_tensor_para_size);
     size_t hidden_units = deepseek_v4_config_->hidden_units;

@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "device/device_utils.h"
+#include "device/nvidia/cuda_utils.h"
 #include "utils/tensor.h"
 namespace ksana_llm {
 
@@ -22,8 +23,8 @@ void BatchMemoryD2D(const Tensor& src_addr_list, const Tensor& dst_addr_list, si
   if (N <= 0 || block_size == 0) {
     return;
   }
-  LaunchBatchMemoryD2DKernel(src_addr_list.GetPtr<uint64_t>(), dst_addr_list.GetPtr<uint64_t>(), src_offset, dst_offset,
-                             block_size, N, stream.Get());
+  CUDA_CHECK_LAST_ERROR(LaunchBatchMemoryD2DKernel(src_addr_list.GetPtr<uint64_t>(), dst_addr_list.GetPtr<uint64_t>(),
+                                                src_offset, dst_offset, block_size, N, stream.Get()));
 }
 
 }  // namespace ksana_llm
