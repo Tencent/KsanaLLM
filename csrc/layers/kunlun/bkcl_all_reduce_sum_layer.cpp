@@ -55,6 +55,20 @@ Status BkclAllReduceSumLayer::Forward(const std::vector<Tensor>& input_tensors, 
     BKCLDataType dtype = GetBkclDataType(inter_data_type_);
     size_t count = input_tensors[0].GetElementNumber();
 
+    if (count == 0) {
+      // Zero-element reduce (a 1-token request leaves the CP ranks' prefill share empty). There is
+      // nothing to sum, and unlike ncclAllReduce -- which accepts count == 0 as a no-op, so the CUDA
+      // layers need no such guard -- bkcl_all_reduce rejects it with "invalid argument, count=0".
+      //
+      // Skipping is only correct while every rank of the sub-group skips together.
+      // The counts observed so far are symmetric (all CP ranks see 0 for a 1-token step).
+      KLLM_LOG_DEBUG << fmt::format("BKCL allreduce skipped on rank {}: zero-element input (group_size={})", rank_,
+                                    group_size);
+      output_tensors[0].shape = input_tensors[0].shape;
+      output_tensors[0].dtype = input_tensors[0].dtype;
+      return Status();
+    }
+
     const void* input = input_tensors[0].GetPtr<void>();
     void* output = output_tensors[0].GetPtr<void>();
     auto* xctx = static_cast<xpytorch::xpu::api::Context*>(context_->device->ext->GetXpuKernelContext(stream));

@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "configure/environment.h"
 #include "device/common_device.h"
 #include "device/device_utils.h"
 #include "device/kunlun/bkcl_utils.h"
@@ -169,6 +170,17 @@ struct Dsv4KunlunPcpScratch {
 
 namespace {
 
+// PCP attend scratch capacity, in rows: this rank's zigzag prefill share (max_step_token_num is the
+// GLOBAL budget, so a rank's worst case is budget/cp_size + PartitionZigzag's 2*max_batch_size rounding
+// slack) plus the batch's decode rows (max_batch_size * decode-token threshold), which every rank
+// attends itself. Matches Dsv41Mqa::CreateBuffers' per_rank_max_tokens exactly.
+size_t PcpScratchRows(const RuntimeConfig& runtime_config) {
+  const size_t cp_size = runtime_config.parallel_basic_config.attn_cp_size;
+  const size_t max_batch_size = static_cast<size_t>(runtime_config.max_batch_size);
+  return DivRoundUp<size_t>(runtime_config.max_step_token_num, cp_size) + 2 * max_batch_size +
+         max_batch_size * GetDecodeTokenNumThreshold();
+}
+
 std::shared_ptr<Dsv4KunlunPcpScratch> AcquirePcpScratch(int rank, int64_t max_rows, int64_t num_heads,
                                                         int64_t head_dim) {
   KLLM_CHECK_WITH_INFO(max_rows > 0, "PCP attend needs a positive row capacity");
@@ -283,8 +295,11 @@ Status FlashDsv4AttentionLayer::Init(const std::vector<std::any>& parameters, co
                                      std::shared_ptr<Context> context, int rank) {
   STATUS_CHECK_RETURN(AttentionLayer::Init(parameters, runtime_config, context, rank));
   KLLM_CHECK_WITH_INFO(rotary_embedding_klx_.has_value(), "Dsv4SwaAttentionLayer requires a RoPE cache");
-  kunlun_pcp_scratch_ =
-      AcquirePcpScratch(rank, static_cast<int64_t>(runtime_config.max_step_token_num), num_heads_, head_size_);
+  // The PCP attend scratch is only written by ForwardAttendOnly, which runs on the CP path; skip it otherwise.
+  if (runtime_config.parallel_basic_config.attn_cp_size > 1) {
+    kunlun_pcp_scratch_ = AcquirePcpScratch(rank, static_cast<int64_t>(PcpScratchRows(runtime_config)), num_heads_,
+                                            head_size_);
+  }
   return Status();
 }
 
@@ -313,8 +328,6 @@ Status PagedDsv4AttentionLayer::Init(const std::vector<std::any>& parameters, co
                                      std::shared_ptr<Context> context, int rank) {
   STATUS_CHECK_RETURN(AttentionLayer::Init(parameters, runtime_config, context, rank));
   KLLM_CHECK_WITH_INFO(rotary_embedding_klx_.has_value(), "Dsv4SwaAttentionLayer requires a RoPE cache");
-  kunlun_pcp_scratch_ =
-      AcquirePcpScratch(rank, static_cast<int64_t>(runtime_config.max_step_token_num), num_heads_, head_size_);
   return Status();
 }
 
@@ -334,7 +347,7 @@ Status PagedDsv4AttentionLayer::ForwardWriteOnly(const Dsv4AttentionInputs& inpu
 Status PagedDsv4AttentionLayer::ForwardAttendOnly(const Dsv4AttentionInputs&, Tensor&, Tensor*) {
   KLLM_THROW(
       "PagedDsv4AttentionLayer: DSpark noncausal split attend is not implemented on Kunlun yet (design pending "
-      "with the Dsv41Mqa two-phase caller, T2.5)");
+      "with the Dsv41Mqa two-phase caller)");
 }
 
 }  // namespace ksana_llm

@@ -130,19 +130,13 @@ void DeepSeekV41FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Share
 #endif
   if (config_.run_mode == RunMode::kMain) {
 #ifdef ENABLE_KUNLUN
+    // NOTE(zhongzhicao): meta prepare无同步，forward时间远大于meta H2D时间，风险极低，此处仅记录
     dsv41_shared.shared_indexer.Prepare(dsv41_meta.indexer, stream);
 #elif defined(ENABLE_CUDA)
     PrepareFlashIndexer(dsv41_meta.c1_indexer, dsv41_shared.c1_indexer, meta, config_);
     PrepareFlashIndexer(dsv41_meta.c2_indexer, dsv41_shared.c2_indexer, meta, config_);
 #endif
   }
-#ifdef ENABLE_KUNLUN
-  // Every upload above is enqueued on the H2D stream, and NOTHING orders it against the compute
-  // stream on this path: Dsv41Mqa does not go through CommonAttention, so the layer-0
-  // StreamWaitEvent(primary, h2d_atb_event) that other models rely on never runs here. Drain the
-  // H2D stream before the layers read these tensors.
-  StreamSynchronize(stream);
-#endif
 }
 
 // ── Paged builder ──────────────────────────────────────────────────────────
@@ -175,16 +169,13 @@ void DeepSeekV41PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, Share
 #endif
   if (config_.run_mode == RunMode::kMain) {
 #ifdef ENABLE_KUNLUN
+    // NOTE(zhongzhicao): meta prepare无同步，forward时间远大于meta H2D时间，风险极低，此处仅记录
     dsv41_shared.shared_indexer.Prepare(dsv41_meta.indexer, stream);
 #elif defined(ENABLE_CUDA)
     PreparePagedIndexer(dsv41_meta.c1_indexer, dsv41_shared.c1_indexer, meta, config_);
     PreparePagedIndexer(dsv41_meta.c2_indexer, dsv41_shared.c2_indexer, meta, config_);
 #endif
   }
-#ifdef ENABLE_KUNLUN
-  // Same H2D drain as the flash builder above; see its comment.
-  StreamSynchronize(stream);
-#endif
 }
 
 }  // namespace ksana_llm

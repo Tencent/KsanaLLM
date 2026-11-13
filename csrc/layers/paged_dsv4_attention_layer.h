@@ -10,10 +10,6 @@
 
 namespace ksana_llm {
 
-#ifdef ENABLE_KUNLUN
-struct Dsv4KunlunPcpScratch;
-#endif
-
 // Paged attention layer for DeepSeek-V4.
 // Handles decode phase with SWA (Sliding Window Attention) +
 // optional extra (C4/C128 compressed paths) K cache.
@@ -53,10 +49,6 @@ class PagedDsv4AttentionLayer : public AttentionLayer {
   Dsv4AttentionCapacity sm120_capacity_;
   size_t sm120_kernel_workspace_bytes_ = 0;
   size_t sm120_q_workspace_bytes_ = 0;
-#endif
-#ifdef ENABLE_KUNLUN
-  // Kunlun two-phase (PCP) attend scratch, shared by layers of one geometry. Created in Init.
-  std::shared_ptr<Dsv4KunlunPcpScratch> kunlun_pcp_scratch_;
 #endif
 };
 

@@ -85,6 +85,7 @@ class Dsv41MqaMetaTest : public testing::Test {
     runtime_.attn_backend_config.block_token_num = kBlockTokens;
     runtime_.attn_backend_config.block_size = kPoolStride * kHeadDim * sizeof(uint16_t);
     runtime_.attn_backend_config.kv_cache_dtype = TYPE_BF16;
+    runtime_.parallel_basic_config.attn_cp_size = 2;
     model_.num_layer = 2;
     model_.size_per_head = kHeadDim;
     v4_.sliding_window = 128;
@@ -932,6 +933,52 @@ TEST_F(Dsv41MqaMetaTest, PcpPlanRejectsDecodeRequestBeforeContext) {
   Dsv41MqaBatchMeta batch;
   Prepare(requests, batch);
   EXPECT_THROW(meta_.PreparePcp(batch, {0, 2}, context_->device->GetH2DStream()), std::runtime_error);
+}
+
+// A causal batch reusing a cached prefix whose leading SWA blocks encoder replay released: the prefix-tail
+// positions (prefix-127 .. prefix-1) fall below the first bound block. Their tail rows must read the reserved
+// zero row instead of resolving the released blocks (PoolRow aborts on them with "missing SWA cache block"),
+// matching how the below-floor window columns are handled. With PCP off the tail geometry is skipped entirely.
+TEST_F(Dsv41MqaMetaTest, PrefixTailBelowReleasedSwaFloorReadsZeroRow) {
+  runtime_.enable_swa_encoder_replay = true;  // reserves the zero row, so below-floor columns may point at it
+  Init();
+  // Prefix 128 tokens; blocks at FA indices 0-1 (positions 0-127) were released by encoder replay, only the
+  // block covering the new tokens (FA index 2, pool block 5) is still bound.
+  auto request = Request(128, 2, {5});
+  request.swa_kv_cache_block_idx_offsets = {2};
+  Dsv41MqaBatchMeta batch;
+  meta_.ResetCursor();
+  Prepare({request}, batch);
+  ASSERT_TRUE(batch.prepared);
+  EXPECT_TRUE(batch.zero_floor_row);
+  ASSERT_EQ(batch.host_prefix_tail_rows.size(), static_cast<size_t>(Dsv41MqaBatchMeta::kPrefixTailStride));
+  // Entries 0 .. kPrefixTailStride-2 hold the documented positions prefix-127 .. prefix-1: all below the released
+  // floor, so they read the reserved zero row. The final entry (position == prefix, the query start) is not a
+  // prefix position: PreparePcp never reads it (its tail index tops out at kPrefixTailStride-2) and it keeps
+  // the -1 sentinel for non-prefix entries.
+  for (int m = 0; m < Dsv41MqaBatchMeta::kPrefixTailStride - 1; ++m) {
+    EXPECT_EQ(batch.host_prefix_tail_rows[m], 0) << "tail entry " << m;
+  }
+  EXPECT_EQ(batch.host_prefix_tail_rows[Dsv41MqaBatchMeta::kPrefixTailStride - 1], -1);
+
+  // The PCP plan built on those tails: the first new token (position 128) sees positions 1..127 through the
+  // zero row and its own row last.
+  meta_.PreparePcp(batch, {0}, context_->device->GetH2DStream());
+  ASSERT_EQ(batch.pcp_rows, 1u);
+  for (int k = 0; k < Dsv41MqaBatchMeta::kSwaWindow - 1; ++k) {
+    EXPECT_EQ(batch.pcp_win_indices_host[k], 0) << "column " << k;
+  }
+  EXPECT_EQ(batch.pcp_win_indices_host[Dsv41MqaBatchMeta::kSwaWindow - 1], 5 * kPoolStride);
+
+  // PCP off: the same released-prefix batch must not even attempt the tail resolution — the PCP-only
+  // geometry stays empty and Prepare succeeds.
+  runtime_.parallel_basic_config.attn_cp_size = 1;
+  Init();
+  Dsv41MqaBatchMeta batch_no_pcp;
+  meta_.ResetCursor();
+  Prepare({request}, batch_no_pcp);
+  EXPECT_TRUE(batch_no_pcp.prepared);
+  EXPECT_TRUE(batch_no_pcp.host_prefix_tail_rows.empty());
 }
 
 }  // namespace

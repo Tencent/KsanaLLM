@@ -35,15 +35,6 @@ struct Dsv4AttentionInputs {
   // Optional: non-null for c128 (compress_ratio == 128)
   const Tensor* extra_topk_length = nullptr;
 
-  // PCP (Prefill Context Parallelism) / two-phase attend, Kunlun only: host request boundaries of
-  // the CP group's FULL gathered new-token set (one entry more than its token count). The Kunlun
-  // attend path is host-geometry driven (its meta kernel is a no-op on XPU, so the device
-  // swa_block_indices the CUDA attend reads is never filled); ForwardAttendOnly's local zigzag rows
-  // reference window positions of tokens ACROSS the whole gathered set, so it resolves new-token
-  // window rows through host_raw_out_loc indexed by these per-request starts. Null on CUDA and on
-  // every single-phase call.
-  const std::vector<int32_t>* host_full_q_lods = nullptr;
-
 #ifdef ENABLE_KUNLUN
   const Dsv41MqaBatchMeta* mqa_meta = nullptr;
 #endif

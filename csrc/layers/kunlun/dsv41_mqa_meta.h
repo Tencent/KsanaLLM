@@ -150,6 +150,10 @@ class Dsv41MqaMeta {
   // window columns may point at row 0 (and the row may be cleared) only in that case.
   bool zero_row_reserved_ = false;
 
+  // The PCP attend plan (PreparePcp) exists only under CP; the prefix-tail geometry Prepare computes for it is
+  // skipped on non-CP forwards, so PCP-only work never runs (and never fails) in non-CP batches.
+  bool pcp_enabled_ = false;
+
   int block_token_num_ = 0;
   int64_t swa_rows_per_block_ = 0;
   int64_t swa_block_bytes_ = 0;

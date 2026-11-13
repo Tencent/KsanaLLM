@@ -51,9 +51,13 @@ void Dsv41MqaMeta::Init(const RuntimeConfig& runtime_config, const BaseModelConf
   query_start_loc_tensor_ =
       Tensor(LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ * GetDecodeTokenNumThreshold() + 1});
   kv_len_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
-  pcp_positions_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT64, {max_token_num_});
-  pcp_win_indices_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_ * Dsv41MqaBatchMeta::kSwaWindow});
-  pcp_kv_len_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
+  // PCP attend plan storage is only written by PreparePcp, which runs when attn_cp_size > 1; skip it otherwise.
+  pcp_enabled_ = runtime_config.parallel_basic_config.attn_cp_size > 1;
+  if (pcp_enabled_) {
+    pcp_positions_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT64, {max_token_num_});
+    pcp_win_indices_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_ * Dsv41MqaBatchMeta::kSwaWindow});
+    pcp_kv_len_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
+  }
 
   const size_t row_bytes = model_config.size_per_head * sizeof(uint16_t);
   const auto swa_layout = cache_layout.GetBlockCacheLayout("SWA-cache");
@@ -267,15 +271,19 @@ void Dsv41MqaMeta::Prepare(Dsv41MqaBatchMeta& meta, const Tensor& compressed_cac
     for (int pos = window_begin; pos < absolute_end; ++pos) {
       window_rows[pos - window_begin] = static_cast<int32_t>(PoolRow(*request, pos));
     }
-    if (!replay && !meta.noncausal) {
-      // PCP attend geometry: cumulative lengths and this request's prefix-tail pool positions.
+    if (pcp_enabled_ && !replay && !meta.noncausal) {
+      // PCP attend geometry: cumulative lengths and this request's prefix-tail pool positions. Consumed only by
+      // PreparePcp, so it is skipped on non-CP forwards together with the plan storage it feeds.
       meta.host_q_lods.push_back(meta.host_q_lods.back() + extend);
       meta.host_prefix_lods.push_back(meta.host_prefix_lods.back() + prefix);
       for (int m = 0; m < Dsv41MqaBatchMeta::kPrefixTailStride; ++m) {
         const int pos = prefix - (Dsv41MqaBatchMeta::kSwaWindow - 1) + m;
         int32_t tail_row = -1;
         if (pos >= 0 && pos < prefix) {
-          tail_row = static_cast<int32_t>(PoolRow(*request, pos));
+          // The prefix tail can reach below the floor set by encoder replay's released leading blocks. Those
+          // positions are not addressable, so their tail rows read the reserved zero row, exactly like the
+          // below-floor window columns above (PoolRow would abort on the released blocks).
+          tail_row = pos < replay_floor ? 0 : static_cast<int32_t>(PoolRow(*request, pos));
         }
         meta.host_prefix_tail_rows.push_back(tail_row);
       }
