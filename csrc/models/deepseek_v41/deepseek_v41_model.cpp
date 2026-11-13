@@ -558,14 +558,14 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
                            "decoder SWA bounded replay does not support Engram layers after the KV source boundary");
     }
     const size_t tail_tokens = max_token_num;
-    const size_t capture_width =
-        base_model_config_->dspark
-            ? base_model_config_->dspark->dspark_target_layer_ids.size() * base_model_config_->hidden_units
-            : 0;
-    const size_t row_width = std::max(
-        static_cast<size_t>(base_model_config_->mhc->hc_mult) * base_model_config_->hidden_units, capture_width);
-    tail_row_workspace_ =
-        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {tail_tokens * row_width * sizeof(float)});
+    const size_t capture_layers =
+        base_model_config_->dspark ? base_model_config_->dspark->dspark_target_layer_ids.size() : 0;
+    // 搬运依次复用暂存区，按残差、capture 和 FP32 系数的最大行字节数分配。
+    const size_t row_bytes =
+        std::max({base_model_config_->hidden_units * base_model_config_->mhc->hc_mult * GetTypeSize(weight_type),
+                  base_model_config_->hidden_units * capture_layers * GetTypeSize(weight_type),
+                  base_model_config_->mhc->hc_mult * sizeof(float)});
+    tail_row_workspace_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {(tail_tokens * row_bytes)});
 #ifdef ENABLE_KUNLUN
     tail_row_gather_ = std::make_unique<GatherFirstDimLayer>();
     tail_row_gather_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);

@@ -12,6 +12,7 @@
 #include <memory>
 #include <vector>
 
+#include "device/device_context.h"
 #include "test.h"
 #include "utils/logger.h"
 
@@ -482,6 +483,50 @@ TEST_F(DeepSeekV41LateLayerTailTest, RestoreRowsPreservesOwningBufferAndPackedOu
     }
     EXPECT_EQ(restored, expected);
   }
+}
+#endif
+
+#ifdef ENABLE_KUNLUN
+TEST_F(DeepSeekV41LateLayerTailTest, Bf16RestoreUsesExactBytesAndPreservesAllBits) {
+  DeepSeekV41TailAttentionMetadata tail;
+  tail.layout.token_indices = {2, 3, 7, 8, 9};
+  tail.layout.tail_lens = {2, 3};
+  tail.layout.total_tail_tokens = 5;
+  tail.mixed_layout.full_flash_tokens = 10;
+  tail.mixed_layout.decode_tokens = 2;
+  Tensor rows(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {12, 8});
+  Tensor full = rows;
+  const size_t bytes = 7 * 8 * sizeof(uint16_t);
+  Tensor workspace(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {bytes + 32});
+  Context context;
+  context.device = std::make_shared<DeviceContext>(1);
+  Stream stream;
+  struct Cleanup {
+    Stream& stream;
+    ~Cleanup() {
+      StreamSynchronize(stream);
+      stream.Destroy();
+    }
+  } cleanup{stream};
+  std::vector<uint16_t> compact(7 * 8);
+  for (size_t i = 0; i < compact.size(); ++i) compact[i] = static_cast<uint16_t>(i * 1171);
+  std::vector<uint8_t> guard(bytes + 32, 0xa7);
+  MemcpyAsync(workspace.GetPtr<void>(), guard.data(), guard.size(), MEMCPY_HOST_TO_DEVICE, stream);
+  MemcpyAsync(rows.GetPtr<void>(), compact.data(), bytes, MEMCPY_HOST_TO_DEVICE, stream);
+  rows.shape = {7, 8};
+  tail.RestoreRows(rows, full, workspace, stream, &context);
+  std::vector<uint16_t> actual(12 * 8), expected(12 * 8, 0);
+  std::copy(compact.begin() + 5 * 8, compact.end(), expected.begin() + 10 * 8);
+  for (size_t i = 0; i < 5; ++i) {
+    std::copy_n(compact.begin() + i * 8, 8, expected.begin() + tail.layout.token_indices[i] * 8);
+  }
+  MemcpyAsync(actual.data(), rows.GetPtr<void>(), actual.size() * 2, MEMCPY_DEVICE_TO_HOST, stream);
+  MemcpyAsync(guard.data(), workspace.GetPtr<void>(), guard.size(), MEMCPY_DEVICE_TO_HOST, stream);
+  StreamSynchronize(stream);
+  EXPECT_EQ(actual, expected);
+  EXPECT_EQ(rows.GetPtr<void>(), full.GetPtr<void>());
+  EXPECT_TRUE(std::all_of(guard.begin() + bytes, guard.end(), [](uint8_t byte) { return byte == 0xa7; }));
+  context.device->ext->GetXpuKernelContext(nullptr);
 }
 #endif
 

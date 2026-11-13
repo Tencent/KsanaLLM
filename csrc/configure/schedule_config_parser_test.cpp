@@ -149,11 +149,12 @@ class ScheduleConfigParserTest : public ::testing::Test {
 
   // Helper function to create a temporary YAML configuration file with an
   // optional swa_block_num_ratio under setting.cache_manager.
-  // Pass swa_block_num_ratio < 0 to omit the key entirely.
+  // 负比例默认省略；write_negative_swa_ratio 用于验证显式 -1 及其它负值。
   std::string CreateTempYamlConfigWithSwa(float swa_block_num_ratio = -1.0f,
                                           bool enable_non_contiguous_swa_mode = false,
                                           bool has_enable_non_contiguous_swa_mode = false,
-                                          float mamba_block_num_ratio = -1.0f, int kunlun_dummy_block_num = -1) {
+                                          float mamba_block_num_ratio = -1.0f, int kunlun_dummy_block_num = -1,
+                                          bool write_negative_swa_ratio = false) {
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
     std::filesystem::path temp_file_path = temp_dir / filename;
@@ -181,10 +182,10 @@ class ScheduleConfigParserTest : public ::testing::Test {
     file << "  block_manager:\n";
     file << "    block_token_num: 16\n";
     file << "    reserved_device_memory_ratio: 0.01\n";
-    if (swa_block_num_ratio >= 0.0f || has_enable_non_contiguous_swa_mode || mamba_block_num_ratio >= 0.0f ||
-        kunlun_dummy_block_num >= 0) {
+    if (swa_block_num_ratio >= 0.0f || write_negative_swa_ratio || has_enable_non_contiguous_swa_mode ||
+        mamba_block_num_ratio >= 0.0f || kunlun_dummy_block_num >= 0) {
       file << "  cache_manager:\n";
-      if (swa_block_num_ratio >= 0.0f) {
+      if (swa_block_num_ratio >= 0.0f || write_negative_swa_ratio) {
         file << "    swa_block_num_ratio: " << swa_block_num_ratio << "\n";
       }
       if (has_enable_non_contiguous_swa_mode) {
@@ -2765,11 +2766,9 @@ TEST_F(ScheduleConfigParserTest, LongTaskThreadNumParsedWithoutGlobalCache) {
 
 // ==================== swa_block_num_ratio 配置解析与自动调整测试 ====================
 
-// Test: swa_block_num_ratio defaults to 0.1 when the key is absent from YAML,
-// regardless of whether the model has SWA.
-TEST_F(ScheduleConfigParserTest, SwaBlockNumRatioDefaultsToHalfWhenNotConfigured) {
-  // Omit setting.cache_manager.swa_block_num_ratio from YAML (pass -1 sentinel);
-  // the default value is 0.1 regardless of whether the model has SWA.
+// 未配置比例时使用 0.1，不依赖模型是否启用 SWA。
+TEST_F(ScheduleConfigParserTest, SwaBlockNumRatioDefaultsToTenPercentWhenNotConfigured) {
+  // 测试辅助函数以 -1 表示省略 YAML 配置，解析时应使用默认比例 0.1。
   std::string yaml_path = CreateTempYamlConfigWithSwa(-1.0f);
   ASSERT_FALSE(yaml_path.empty());
 
@@ -2887,9 +2886,8 @@ TEST_F(ScheduleConfigParserTest, NonContiguousSwaModeReadFromYaml) {
   EXPECT_TRUE(cache_config.enable_non_contiguous_swa_mode);
 }
 
-// Test: when the model has SWA and swa_block_num_ratio is not set in YAML,
-// it uses the default value of 0.1.
-TEST_F(ScheduleConfigParserTest, SwaBlockNumRatioDefaultsToHalfForSwaModel) {
+// SWA 模型未配置比例时也使用默认值 0.1。
+TEST_F(ScheduleConfigParserTest, SwaBlockNumRatioDefaultsToTenPercentForSwaModel) {
   // Omit swa_block_num_ratio from YAML
   std::string yaml_path = CreateTempYamlConfigWithSwa(-1.0f);
   ASSERT_FALSE(yaml_path.empty());
@@ -2911,6 +2909,124 @@ TEST_F(ScheduleConfigParserTest, SwaBlockNumRatioDefaultsToHalfForSwaModel) {
   parser_->GetBatchSchedulerConfig(batch_config);
   EXPECT_FLOAT_EQ(batch_config.swa_block_num_ratio, 0.1f)
       << "swa_block_num_ratio should default to 0.1 for SWA model when not configured";
+}
+
+TEST_F(ScheduleConfigParserTest, AutomaticSwaResolvesRatioOnceAndUsesProportionalAllocation) {
+  const auto path = CreateTempYamlConfigWithSwa(-1.0f, false, false, -1.0f, -1, true);
+  YamlReader reader;
+  ASSERT_TRUE(reader.LoadFile(path).OK());
+  auto model = MakeDenseModelConfig();
+  model->num_key_value_heads = 1;
+  model->dsv4_attn = &model->dsv4_attn_config;
+  model->dsv4_attn_config.sliding_window = 128;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model).OK());
+  CacheManagerConfig cache;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache).OK());
+  cache.enable_prefix_caching = true;
+  cache.enable_request_private_swa = true;
+  cache.block_token_num = 256;
+  parser_->SetCacheManagerConfig(cache);
+  BatchSchedulerConfig batch;
+  ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch).OK());
+  EXPECT_FLOAT_EQ(batch.swa_block_num_ratio, -1.0f);
+  batch.max_batch_size = 16;
+  batch.max_pp_batch_num = 1;
+  batch.max_step_token_num = 12288;
+  batch.launch_block_threshold = 0;
+  batch.enable_async = true;
+  batch.enable_executor_build_ahead = false;
+  batch.mtp_step_num = 5;
+  parser_->SetBatchSchedulerConfig(batch);
+  BlockManagerConfig block;
+  block.block_device_memory_ratio = 1.0;
+  block.block_host_memory_factor = 0;
+  block.device_allocator_config.block_size = 10;
+  block.device_allocator_config.block_token_num = 256;
+  block.host_allocator_config.block_size = 10;
+  block.swa_device_allocator_config.block_size = 100;
+  parser_->SetBlockManagerConfig(block);
+  constexpr size_t bytes = 1000000;
+  // 自动目标为 225 页；此处使用 10/100 字节的小页，整数成本向上取整后保留 209 页。
+  ASSERT_TRUE(parser_->CalculateBlockNumber(bytes, bytes).OK());
+  BlockManagerConfig actual;
+  ASSERT_TRUE(parser_->GetBlockManagerConfig(actual).OK());
+  EXPECT_EQ(actual.swa_device_allocator_config.blocks_num, 209u);
+  EXPECT_EQ(actual.device_allocator_config.blocks_num, 90899u);
+  BatchSchedulerConfig resolved_batch;
+  ASSERT_TRUE(parser_->GetBatchSchedulerConfig(resolved_batch).OK());
+  EXPECT_GT(resolved_batch.swa_block_num_ratio, 0.0f);
+  const float resolved_ratio = resolved_batch.swa_block_num_ratio;
+  EXPECT_LE((actual.device_allocator_config.blocks_num + 1) * block.device_allocator_config.block_size +
+                (actual.swa_device_allocator_config.blocks_num + 1) * block.swa_device_allocator_config.block_size,
+            bytes);
+  // 后续调用复用已写回的比例，不再保留 -1 或重新计算自动需求。
+  ASSERT_TRUE(parser_->CalculateBlockNumber(bytes, bytes).OK());
+  ASSERT_TRUE(parser_->GetBatchSchedulerConfig(resolved_batch).OK());
+  EXPECT_FLOAT_EQ(resolved_batch.swa_block_num_ratio, resolved_ratio);
+  ASSERT_TRUE(parser_->GetBlockManagerConfig(actual).OK());
+  EXPECT_LE((actual.device_allocator_config.blocks_num + 1) * block.device_allocator_config.block_size +
+                (actual.swa_device_allocator_config.blocks_num + 1) * block.swa_device_allocator_config.block_size,
+            bytes);
+  auto env = Singleton<Environment>::GetInstance();
+  PipelineConfig original_pipeline;
+  ASSERT_TRUE(env->GetPipelineConfig(original_pipeline).OK());
+  PipelineConfig pipeline = original_pipeline;
+  pipeline.device_block_num = 90000;
+  env->SetPipelineConfig(pipeline);
+  EXPECT_TRUE(parser_->ResetPipelineBlockNumber().OK());
+  EXPECT_TRUE(parser_->GetBlockManagerConfig(actual).OK());
+  EXPECT_EQ(actual.device_allocator_config.blocks_num, 90000u);
+  EXPECT_EQ(actual.swa_device_allocator_config.blocks_num, 207u);
+  EXPECT_LE((actual.device_allocator_config.blocks_num + 1) * block.device_allocator_config.block_size +
+                (actual.swa_device_allocator_config.blocks_num + 1) * block.swa_device_allocator_config.block_size,
+            bytes);
+  pipeline.device_block_num = 12300;
+  env->SetPipelineConfig(pipeline);
+  EXPECT_THROW(parser_->ResetPipelineBlockNumber(), std::runtime_error);
+  ASSERT_TRUE(parser_->GetBatchSchedulerConfig(resolved_batch).OK());
+  EXPECT_FLOAT_EQ(resolved_batch.swa_block_num_ratio, resolved_ratio);
+  env->SetPipelineConfig(original_pipeline);
+  // batch 翻倍增加活跃窗口和 Prefix 余量；step 翻倍增加在途页。
+  batch.max_batch_size = 32;
+  parser_->SetBatchSchedulerConfig(batch);
+  ASSERT_TRUE(parser_->CalculateBlockNumber(bytes, bytes).OK());
+  ASSERT_TRUE(parser_->GetBlockManagerConfig(actual).OK());
+  EXPECT_EQ(actual.swa_device_allocator_config.blocks_num, 332u);
+  batch.max_batch_size = 16;
+  batch.max_step_token_num = 24576;
+  parser_->SetBatchSchedulerConfig(batch);
+  ASSERT_TRUE(parser_->CalculateBlockNumber(bytes, bytes).OK());
+  ASSERT_TRUE(parser_->GetBlockManagerConfig(actual).OK());
+  EXPECT_EQ(actual.swa_device_allocator_config.blocks_num, 301u);
+  parser_->SetBatchSchedulerConfig(batch);
+  EXPECT_THROW(parser_->CalculateBlockNumber(100, 100), std::runtime_error);
+  // 显式正比例优先；direct cache 中 -1 使用默认比例回退。
+  batch.swa_block_num_ratio = 0.25f;
+  parser_->SetBatchSchedulerConfig(batch);
+  ASSERT_TRUE(parser_->CalculateBlockNumber(bytes, bytes).OK());
+  ASSERT_TRUE(parser_->GetBlockManagerConfig(actual).OK());
+  EXPECT_EQ(actual.device_allocator_config.blocks_num, 28568u);
+  EXPECT_EQ(actual.swa_device_allocator_config.blocks_num, 7142u);
+  batch.swa_block_num_ratio = -1.0f;
+  parser_->SetBatchSchedulerConfig(batch);
+  cache.enable_prefix_caching = false;
+  parser_->SetCacheManagerConfig(cache);
+  ASSERT_TRUE(parser_->CalculateBlockNumber(bytes, bytes).OK());
+  ASSERT_TRUE(parser_->GetBlockManagerConfig(actual).OK());
+  EXPECT_EQ(actual.device_allocator_config.blocks_num, 47613u);
+  EXPECT_EQ(actual.swa_device_allocator_config.blocks_num, 4761u);
+  ASSERT_TRUE(parser_->GetBatchSchedulerConfig(resolved_batch).OK());
+  EXPECT_FLOAT_EQ(resolved_batch.swa_block_num_ratio, 0.1f);
+}
+
+TEST_F(ScheduleConfigParserTest, SwaBlockNumRatioRejectsNegativeValuesExceptMinusOne) {
+  const auto path = CreateTempYamlConfigWithSwa(-0.5f, false, false, -1.0f, -1, true);
+  YamlReader reader;
+  ASSERT_TRUE(reader.LoadFile(path).OK());
+  auto model = MakeDenseModelConfig();
+  model->num_key_value_heads = 1;
+  EXPECT_THROW(parser_->ParseScheduleConfig(reader, *model), std::runtime_error);
 }
 
 // Test: when the model has SWA but swa_block_num_ratio is explicitly set to a
@@ -2938,8 +3054,7 @@ TEST_F(ScheduleConfigParserTest, SwaBlockNumRatioExplicitNonZeroPreservedForSwaM
       << "Explicit non-zero swa_block_num_ratio should not be overridden by auto-adjustment";
 }
 
-// Test: when swa_block_num_ratio is explicitly set to 0 in YAML, it is corrected
-// to the default 0.1 because 0 is not a valid ratio (<=0 triggers correction).
+// 显式配置为 0 时回退到默认比例 0.1；-1 仍表示自动预算。
 TEST_F(ScheduleConfigParserTest, SwaBlockNumRatioExplicitZeroCorrectedToDefault) {
   // Explicitly set swa_block_num_ratio to 0 in YAML
   std::string yaml_path = CreateTempYamlConfigWithSwa(0.0f);
@@ -2983,9 +3098,9 @@ TEST_F(ScheduleConfigParserTest, MambaBlockNumDerivedFromDeviceBlocks) {
 
   ASSERT_TRUE(parser_->CalculateBlockNumber(/*device_free=*/1000, /*device_total=*/1000).OK());
   ASSERT_TRUE(parser_->GetBlockManagerConfig(block_config).OK());
-  // effective_block_size = 10 + 0.5 * 100 = 60 -> device_blocks = 1000 / 60 = 16.
-  EXPECT_EQ(block_config.device_allocator_config.blocks_num, 16u);
-  EXPECT_EQ(block_config.mamba_device_allocator_config.blocks_num, 8u);
+  // 主 KV 和 Mamba 各预留一页，剩余 890 字节；每对页占 60 字节。
+  EXPECT_EQ(block_config.device_allocator_config.blocks_num, 14u);
+  EXPECT_EQ(block_config.mamba_device_allocator_config.blocks_num, 7u);
 }
 
 TEST_F(ScheduleConfigParserTest, MambaLayoutPropagatesBlockSize) {
@@ -3971,8 +4086,11 @@ TEST_F(ScheduleConfigParserTest, Eagle3ConfiguresRuntimeAndPairedDraftKvPool) {
 
   ASSERT_TRUE(parser_->CalculateBlockNumber(/*device_free=*/960, /*device_total=*/960).OK());
   ASSERT_TRUE(parser_->GetBlockManagerConfig(block_config).OK());
-  EXPECT_EQ(block_config.device_allocator_config.blocks_num, 10u);
-  EXPECT_EQ(block_config.draft_device_allocator_config.blocks_num, 10u);
+  EXPECT_EQ(block_config.device_allocator_config.blocks_num, 9u);
+  EXPECT_LE((block_config.device_allocator_config.blocks_num + 1) * 64 +
+                (block_config.draft_device_allocator_config.blocks_num + 1) * 32,
+            960u);
+  EXPECT_EQ(block_config.draft_device_allocator_config.blocks_num, 9u);
 }
 
 TEST_F(ScheduleConfigParserTest, GlobalContextCombinesMtpAndEagle3Steps) {

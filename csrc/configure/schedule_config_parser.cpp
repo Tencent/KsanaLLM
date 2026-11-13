@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
@@ -937,10 +938,9 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
   // Load cache manager config
   batch_scheduler_config_.swa_block_num_ratio =
       yaml_reader.GetScalar<float>(yaml_reader.GetRootNode(), "setting.cache_manager.swa_block_num_ratio", 0.1f);
-  // Correct invalid values: if the user configured a non-positive ratio, fall back to the default 0.1.
-  if (batch_scheduler_config_.swa_block_num_ratio <= 0.0f) {
-    batch_scheduler_config_.swa_block_num_ratio = 0.1f;
-  }
+  const float swa_ratio = batch_scheduler_config_.swa_block_num_ratio;
+  KLLM_CHECK_WITH_INFO(swa_ratio >= 0.0f || swa_ratio == -1.0f, "swa_block_num_ratio must be -1 or non-negative");
+  if (swa_ratio == 0.0f) batch_scheduler_config_.swa_block_num_ratio = 0.1f;
   batch_scheduler_config_.mamba_block_num_ratio =
       yaml_reader.GetScalar<float>(yaml_reader.GetRootNode(), "setting.cache_manager.mamba_block_num_ratio", 0.1f);
   cache_manager_config_.min_flexible_cache_num =
@@ -2316,6 +2316,61 @@ Status ScheduleConfigParser::GetRuntimeConfig(RuntimeConfig &runtime_config) {
   return Status();
 }
 
+size_t ScheduleConfigParser::CalculateSwaBlockNumber(bool include_prefix) const {
+  // 远端缓存和 PD 可保留本地 batch 上界以外的历史；linear-attn 使用状态快照池。
+  // 这些模式及 direct cache 使用配置比例，无法由本地请求数推算固定页数。
+  if (linear_attn_model_ || !cache_manager_config_.enable_prefix_caching ||
+      cache_manager_config_.sliding_window_size == 0 ||
+      block_manager_config_.swa_device_allocator_config.block_size == 0 ||
+      !global_cache_connector_config_.service_endpoint.empty() || runtime_config_.separate_prefill_decode) {
+    return 0;
+  }
+  size_t step_depth = 1;
+  if (batch_scheduler_config_.enable_executor_build_ahead) {
+    step_depth = 3;
+  } else if (batch_scheduler_config_.enable_async ||
+             batch_scheduler_config_.scheduler_type == SchedulerType::EVENT_DRIVEN) {
+    step_depth = 2;
+  }
+  const size_t extra_kv_tokens =
+      std::max(runtime_config_.spec_extra_kv_tokens,
+               SpeculativeRegistry::Get().Aggregate(batch_scheduler_config_).extra_token_capacity);
+  const size_t batch = batch_scheduler_config_.max_batch_size;
+  const size_t plans = batch_scheduler_config_.max_pp_batch_num;
+  const size_t page_tokens = cache_manager_config_.block_token_num;
+  KLLM_CHECK_WITH_INFO(page_tokens > 0, "SWA block_token_num must be positive");
+  const size_t window_pages = DivRoundUp(cache_manager_config_.sliding_window_size, page_tokens);
+  // 活跃请求保留窗口和草稿尾部，并分别计入未满页。
+  const size_t held_pages = batch * plans * (window_pages + 2 + DivRoundUp(extra_kv_tokens, page_tokens));
+  const size_t step_pages = plans * step_depth * DivRoundUp(batch_scheduler_config_.max_step_token_num, page_tokens);
+  // 对齐 SGLang 默认保留 4 * 本地并发数条 Prefix 尾部的策略，避免复用的窗口被活跃请求挤出。
+  // 按本池的页对齐窗口计费，整池保留一次，不随在途批次数重复增加。
+  constexpr size_t prefix_tails_per_request = 4;
+  const size_t prefix_pages = include_prefix ? prefix_tails_per_request * batch * window_pages : 0;
+  const size_t zero_page =
+      cache_manager_config_.enable_swa_encoder_replay || cache_manager_config_.enable_request_private_swa ? 1 : 0;
+  return held_pages + step_pages + prefix_pages + zero_page;
+}
+
+float ScheduleConfigParser::CalculateSwaBlockRatio(size_t device_memory_size, size_t kv_block_size) const {
+  const size_t swa_blocks = CalculateSwaBlockNumber(true);
+  if (swa_blocks == 0) return 0.1f;
+  const size_t swa_bytes = swa_blocks * block_manager_config_.swa_device_allocator_config.block_size;
+  KLLM_CHECK_WITH_INFO(device_memory_size >= swa_bytes + 2 * kv_block_size,
+                       "SWA budget exceeds available device memory");
+  // 换算时少计一个主 KV 页，给浮点比例取整留出空间。
+  const size_t kv_blocks = (device_memory_size - swa_bytes) / kv_block_size - 1;
+  return static_cast<float>(swa_blocks) / static_cast<float>(kv_blocks);
+}
+
+void ScheduleConfigParser::CheckSwaBlockNumber() const {
+  const size_t required = CalculateSwaBlockNumber(false);
+  const size_t available = block_manager_config_.swa_device_allocator_config.blocks_num;
+  KLLM_CHECK_WITH_INFO(
+      available >= required,
+      fmt::format("SWA pool has {} blocks but batch/step/window require {} blocks", available, required));
+}
+
 Status ScheduleConfigParser::CalculateBlockNumber(size_t device_free, size_t device_total) {
   size_t host_total, host_free;
   Status status = GetHostMemoryInfo(&host_free, &host_total);
@@ -2363,16 +2418,12 @@ Status ScheduleConfigParser::CalculateBlockNumber(size_t device_free, size_t dev
                 << ", device_free:" << device_block_memory_size
                 << ", block_size:" << block_manager_config_.host_allocator_config.block_size;
 
-  // When SWA is enabled, each KV block is paired with swa_block_num_ratio SWA blocks.
+  // 每个主 KV 页配套 swa_block_num_ratio 个 SWA 页。
   // The effective memory cost per KV block is:
   //   kv_block_size + swa_block_num_ratio * swa_block_size
   // so that device_blocks_num = device_block_memory_size / effective_block_size.
   // The Mamba pool follows the same derivation: each KV block carries
   // mamba_block_num_ratio Mamba blocks of memory cost.
-  // linear-attn 的 SWA 池只做 state 快照宿主：快照关掉时没有消费者，不预留。
-  const float swa_block_num_ratio = (linear_attn_model_ && !runtime_config_.linear_attn_snapshot_enabled)
-                                        ? 0.0f
-                                        : batch_scheduler_config_.swa_block_num_ratio;
   const size_t swa_block_size = block_manager_config_.swa_device_allocator_config.block_size;
   const float mamba_block_num_ratio = batch_scheduler_config_.mamba_block_num_ratio;
   const size_t mamba_block_size = block_manager_config_.mamba_device_allocator_config.block_size;
@@ -2386,16 +2437,32 @@ Status ScheduleConfigParser::CalculateBlockNumber(size_t device_free, size_t dev
                   << block_manager_config_.device_allocator_config.block_size
                   << ", draft_block_size=" << draft_block_size << ", effective_block_size=" << effective_block_size;
   }
-  if (swa_block_num_ratio > 0.0f && swa_block_size > 0) {
-    effective_block_size += static_cast<size_t>(swa_block_num_ratio * static_cast<float>(swa_block_size));
-    KLLM_LOG_INFO << "SWA enabled: swa_block_num_ratio=" << swa_block_num_ratio << ", swa_block_size=" << swa_block_size
-                  << ", effective_block_size=" << effective_block_size;
-  }
   if (mamba_block_num_ratio > 0.0f && mamba_block_size > 0) {
     KLLM_CHECK_WITH_INFO(mamba_block_num_ratio < 1.0f, "mamba_block_num_ratio must be between 0 and 1");
     effective_block_size += static_cast<size_t>(mamba_block_num_ratio * static_cast<float>(mamba_block_size));
     KLLM_LOG_INFO << "Mamba enabled: mamba_block_num_ratio=" << mamba_block_num_ratio
                   << ", mamba_block_size=" << mamba_block_size << ", effective_block_size=" << effective_block_size;
+  }
+
+  // 保护页由分配器额外申请，每次计算都预留，不取决于比例是否已写回。
+  size_t guard_bytes = block_manager_config_.device_allocator_config.block_size + draft_block_size;
+  if (!(linear_attn_model_ && !runtime_config_.linear_attn_snapshot_enabled)) guard_bytes += swa_block_size;
+  if (mamba_block_num_ratio > 0.0f) guard_bytes += mamba_block_size;
+  KLLM_CHECK_WITH_INFO(guard_bytes < device_block_memory_size, "KV guard pages exceed available device memory");
+  device_block_memory_size -= guard_bytes;
+  if (batch_scheduler_config_.swa_block_num_ratio == -1.0f) {
+    batch_scheduler_config_.swa_block_num_ratio =
+        CalculateSwaBlockRatio(device_block_memory_size, effective_block_size);
+  }
+  // linear-attn 的 SWA 池只做状态快照宿主，快照关闭时不分配。
+  const float swa_block_num_ratio = linear_attn_model_ && !runtime_config_.linear_attn_snapshot_enabled
+                                        ? 0.0f
+                                        : batch_scheduler_config_.swa_block_num_ratio;
+  if (swa_block_num_ratio > 0.0f && swa_block_size > 0) {
+    // 比例折算后的字节成本向上取整，避免逐页截断累计少算显存。
+    effective_block_size += static_cast<size_t>(std::ceil(static_cast<double>(swa_block_num_ratio) * swa_block_size));
+    KLLM_LOG_INFO << "SWA enabled: swa_block_num_ratio=" << swa_block_num_ratio << ", swa_block_size=" << swa_block_size
+                  << ", effective_block_size=" << effective_block_size;
   }
 
   size_t device_blocks_num = device_block_memory_size / effective_block_size;
@@ -2462,6 +2529,7 @@ Status ScheduleConfigParser::CalculateBlockNumber(size_t device_free, size_t dev
     block_manager_config_.mamba_device_allocator_config.blocks_num = 0;
   }
 
+  CheckSwaBlockNumber();
   return Status();
 }
 
@@ -2485,11 +2553,9 @@ Status ScheduleConfigParser::ResetPipelineBlockNumber() {
     KLLM_LOG_INFO << "Reset EAGLE3 Draft device block num: " << device_blocks_num;
   }
 
-  // PP sync only updates main KV block count; SWA pool size must be re-derived from the synced
-  // main block count so engine cache manager and executor SWA allocators stay consistent.
-  // Mamba pool follows the same derivation.
+  // PP 同步后按已确定的比例计算 SWA 和 Mamba 页数。
   // linear-attn 的 SWA 池只做 state 快照宿主：快照关掉时没有消费者，不预留。
-  const float swa_block_num_ratio = (linear_attn_model_ && !runtime_config_.linear_attn_snapshot_enabled)
+  const float swa_block_num_ratio = linear_attn_model_ && !runtime_config_.linear_attn_snapshot_enabled
                                         ? 0.0f
                                         : batch_scheduler_config_.swa_block_num_ratio;
   const size_t swa_block_size = block_manager_config_.swa_device_allocator_config.block_size;
@@ -2509,6 +2575,7 @@ Status ScheduleConfigParser::ResetPipelineBlockNumber() {
     block_manager_config_.mamba_device_allocator_config.blocks_num = 0;
   }
 
+  CheckSwaBlockNumber();
   return Status();
 }
 

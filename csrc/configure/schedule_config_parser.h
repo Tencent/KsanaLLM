@@ -207,10 +207,9 @@ struct BatchSchedulerConfig {
   // ADP Balance Strategy configuration
   AttentionDPGroupBalanceConfig attention_dp_lb_config;
 
-  // Ratio of SWA (Sliding Window Attention) blocks relative to the total device block count.
-  // swa_block_num = device_block_num * swa_block_num_ratio.
-  // 0.0 means SWA block allocator is disabled.
-  float swa_block_num_ratio = 0.0f;
+  // -1 启用本地窗口 KV 的自动预算，其它有效值按主 KV 页数的比例分配。
+  // 默认值和 0 使用 0.1，负数只允许 -1；不支持自动预算的模式回退到 0.1。
+  float swa_block_num_ratio = 0.1f;
 
   // Ratio of Mamba blocks relative to the total device block count.
   // mamba_block_num = device_block_num * mamba_block_num_ratio (same derivation as SWA).
@@ -907,6 +906,13 @@ class ScheduleConfigParser {
                                 std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 
  private:
+  // 将自动 SWA 需求换算为页数比例；不支持自动预算的模式返回默认比例。
+  float CalculateSwaBlockRatio(size_t device_memory_size, size_t kv_block_size) const;
+  // 计算运行所需页数，可包含与 SGLang 对齐的 Prefix 保留量。
+  size_t CalculateSwaBlockNumber(bool include_prefix) const;
+  // 最终主 KV 页数确定后，确认 SWA 池仍能容纳运行所需数据。
+  void CheckSwaBlockNumber() const;
+
   // The config of batch schedule.
   BatchSchedulerConfig batch_scheduler_config_;
 
