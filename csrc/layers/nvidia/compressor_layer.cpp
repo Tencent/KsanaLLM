@@ -449,6 +449,10 @@ Status CompressorLayer::ForwardIndexerStore(const Tensor* k_input, const Tensor*
   KLLM_CHECK_WITH_INFO(
       k_input->dtype == DataType::TYPE_BF16,
       fmt::format("ForwardIndexerStore requires a bf16 k input, got {}", GetTypeString(k_input->dtype)));
+  KLLM_CHECK_WITH_INFO(positions->GetElementNumber() >= k_input->shape[0],
+                       "Indexer store positions must cover every input token");
+  KLLM_CHECK_WITH_INFO(compressed_out_loc->GetElementNumber() >= k_input->shape[0],
+                       "Indexer store locations must cover every input token");
   cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
 
   const void* k_input_ptr = k_input->GetPtr<void>();

@@ -48,11 +48,12 @@ class CpCommunicator {
   // splits per-request), but ncclAllGather requires every rank to contribute the same element count;
   // this call pads local_kv up to max_rank_tokens before the collective so the all-gather never
   // deadlocks on mismatched counts.
-  Status AllGatherKv(Tensor& local_kv, Tensor& full_kv, const Tensor& token_reverse_index, size_t max_rank_tokens);
+  Status AllGatherKv(const Tensor& local_kv, Tensor& full_kv, const Tensor& token_reverse_index,
+                     size_t max_rank_tokens);
 
   // Gather the rank-local hidden states of every CP rank into the full-sequence hidden, along dim 0.
   // max_rank_tokens: see AllGatherKv.
-  Status AllGatherHidden(Tensor& local_hidden, Tensor& full_hidden, size_t max_rank_tokens);
+  Status AllGatherHidden(const Tensor& local_hidden, Tensor& full_hidden, size_t max_rank_tokens);
 
   // Inverse of the row-selection AllGatherKv/AllGatherHidden restore: pulls this cp_rank's local rows
   // back out of a full-sequence tensor, in local (zigzag) order. Used to make a CP-unaware
@@ -67,7 +68,7 @@ class CpCommunicator {
   // Pads local up to max_rank_tokens rows (via padded_local_buffer_) when its row count is smaller,
   // then all-gathers. Every rank must call this with the same max_rank_tokens for a given step, or
   // ncclAllGather's equal-element-count requirement is violated and the collective hangs.
-  Status AllGatherImpl(Tensor& local, Tensor& output, size_t max_rank_tokens);
+  Status AllGatherImpl(const Tensor& local, Tensor& output, size_t max_rank_tokens);
 
   std::shared_ptr<Context> context_ = nullptr;
 

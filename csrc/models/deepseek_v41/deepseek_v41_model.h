@@ -65,6 +65,7 @@ class DeepSeekV41DecoderLayer {
  private:
   Status CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
                    const bool is_multi_token_forward, ForwardingContext& forwarding_context);
+  Status MergeDecodeOutputs(const Tensor& local, Tensor& full, ForwardingContext& forwarding_context);
 
  private:
   const int layer_idx_;
@@ -87,6 +88,7 @@ class DeepSeekV41DecoderLayer {
   // Device-to-device copies on the PCP path (CopyLayer: a copy kernel on KUNLUN, MemcpyAsync elsewhere).
   std::unique_ptr<CopyLayer> cp_copy_layer_;
   int cp_size_ = 1;
+  bool dp_grouping_active_ = false;
   // The model-wide attn scratch (CP scatter/gather dance buffers included), bound at construction.
   Dsv41AttnBuffer& dsv41_attn_buffer_;
 

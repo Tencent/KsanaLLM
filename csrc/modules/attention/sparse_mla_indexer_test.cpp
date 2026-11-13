@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -708,7 +709,8 @@ class SparseMlaIndexerV41TestModel : public CommonModel {
   // Runs one indexer forward step and checks the topk_indices rows; source
   // layers additionally check the published hierarchical candidate table.
   Status RunIndexer(SparseMlaIndexer& indexer, const std::vector<ForwardRequest>& forward_reqs,
-                    const bool verify_candidates, const int32_t block_id) {
+                    const bool verify_candidates, const int32_t block_id, bool use_full_rotary_pos = false,
+                    bool poison_rotary_tail = false) {
     auto& mi = *forwarding_context_->GetModelInput();
     mi.ParseFromRequests(forward_reqs);
     // The attention meta builders upload tensors on the H2D stream.
@@ -777,9 +779,22 @@ class SparseMlaIndexerV41TestModel : public CommonModel {
     Tensor q_indexer_scratch(
         MemoryLocation::LOCATION_DEVICE, base_model_config_->weight_data_type,
         {total_tokens, base_model_config_->dsa->index_n_heads, base_model_config_->dsa->index_head_dim});
+    Tensor padded_rotary_pos;
+    const Tensor* rotary_override = use_full_rotary_pos ? &mi.GetFlashMeta().rotary_embedding_pos : nullptr;
+    if (poison_rotary_tail) {
+      const auto& positions = mi.GetFlashMeta().rotary_embedding_pos;
+      const size_t rows = positions.GetElementNumber();
+      const std::vector<int64_t> tail(17, std::numeric_limits<int64_t>::min());
+      padded_rotary_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {rows + tail.size()});
+      Memcpy(padded_rotary_pos.GetPtr<void>(), positions.GetPtr<void>(), positions.GetTotalBytes(),
+             MEMCPY_DEVICE_TO_DEVICE);
+      Memcpy(padded_rotary_pos.GetPtr<int64_t>() + rows, tail.data(), tail.size() * sizeof(int64_t),
+             MEMCPY_HOST_TO_DEVICE);
+      rotary_override = &padded_rotary_pos;
+    }
     const Status status =
         indexer.Forward(x, qr, reduce_buffer_tensors[0], /*context_use_dsa=*/true, topk_indices, *forwarding_context_,
-                        /*latent=*/nullptr, /*cp_full_rotary_pos=*/nullptr, &q_indexer_scratch);
+                        /*latent=*/nullptr, rotary_override, &q_indexer_scratch);
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
     EXPECT_TRUE(status.OK()) << status.GetMessage();
     if (!status.OK()) return status;
@@ -1052,6 +1067,46 @@ TEST_F(SparseMlaIndexerHierarchicalTest, ForwardHierarchicalPrefillAndDecode) {
       test_model->RunIndexer(*test_model->source_indexer_, {forward}, /*verify_candidates=*/true, block_id).OK());
   ASSERT_TRUE(
       test_model->RunIndexer(*test_model->consumer_indexer_, {forward}, /*verify_candidates=*/false, block_id).OK());
+}
+
+TEST_F(SparseMlaIndexerHierarchicalTest, ForwardWithFullRotaryPositions) {
+  SetDevice(0);
+  auto weight = std::make_shared<SparseMlaIndexerWeight>(*model_config, runtime_config, 0, context);
+  for (int layer : {0, 1}) weight->AddIndexerWeights(*model_config, layer);
+  auto model = std::make_shared<SparseMlaIndexerV41TestModel>(runtime_config, 0, context, weight, block_cache_layout_);
+
+  auto resources = std::make_shared<InflightResourceManager>();
+  auto slots = std::make_shared<CompressorSlotResource>();
+  slots->Init(runtime_config);
+  resources->RegisterResource("compressor_slot", slots);
+  model->SetInflightResourceManager(resources.get());
+  std::vector<void*> block_ptrs;
+  executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs({0}, block_ptrs);
+  ASSERT_TRUE(model->forwarding_context_->GetModelInput()
+                  ->shared_attention_meta->GetMqaV41()
+                  ->ResolveSwaBasePointers(block_ptrs[0], /*pool_block_num=*/16)
+                  .OK());
+
+  std::vector<int> input_ids(kHierPrefillTokens, 233);
+  std::vector<FlexibleCachedCopyTask> flex;
+  EmbeddingSlice embedding;
+  auto request = MakeRequest(input_ids, flex, embedding, /*req_id=*/1);
+  slots->Alloc(request.req_id);
+  const int32_t block_id = request.atb_kv_cache_base_blk_ids[0];
+  for (int step = 0; step < 3; ++step) {
+    SCOPED_TRACE(step);
+    // Exercise the full-position override used by CP without requiring a multi-rank test.
+    ASSERT_TRUE(model->RunIndexer(*model->source_indexer_, {request}, true, block_id, true).OK());
+    const auto source_output = model->last_topk_indices_host_;
+    ASSERT_TRUE(model->RunIndexer(*model->consumer_indexer_, {request}, false, block_id, true).OK());
+    EXPECT_EQ(model->last_topk_indices_host_, source_output);
+    // Invalid trailing positions must be ignored when Q only covers the valid prefix.
+    ASSERT_TRUE(model->RunIndexer(*model->source_indexer_, {request}, true, block_id, true, true).OK());
+    EXPECT_EQ(model->last_topk_indices_host_, source_output);
+    ASSERT_TRUE(model->RunIndexer(*model->consumer_indexer_, {request}, false, block_id, true, true).OK());
+    EXPECT_EQ(model->last_topk_indices_host_, source_output);
+    request.forwarding_tokens->push_back(321 + step);
+  }
 }
 
 #endif  // ENABLE_CUDA

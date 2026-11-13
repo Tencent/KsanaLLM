@@ -320,45 +320,21 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
   // rank only computes its own group's range [dp_token_offset, dp_token_offset + dp_total).
   // The attention-output AllReduce spans the full TP group, so rows outside the own range must
   // contribute zeros to reduce_buffer.
-  const size_t attn_dp_group_id = model_input->attn_dp_group_id_;
-  const size_t dp_token_offset = (attn_dp_group_id < model_input->attn_dp_group_offsets_.size())
-                                     ? static_cast<size_t>(model_input->attn_dp_group_offsets_[attn_dp_group_id])
-                                     : 0;
+  const size_t dp_token_offset = !cp_active ? model_input->GetAttnDpGroupOffset() : 0;
   const size_t dp_context_tokens = model_input->dp_context_tokens;
   const size_t dp_decode_tokens = model_input->dp_decode_tokens;
   const size_t dp_total_tokens = dp_context_tokens + dp_decode_tokens;
   const bool need_zero_padding =
       forwarding_context.GetModelCommunicator() != nullptr && (dp_token_offset > 0 || dp_total_tokens < total_tokens);
 
-  // Idle rank (no own-group tokens in this batch): contribute zeros to the AllReduce and skip
-  // all attention computation. (wo_a/wo_b on the raw input would otherwise inject garbage.)
-  if (dp_total_tokens == 0) {
+  // An empty decode group has no work. Empty prefill shards must still gather the
+  // full input and populate their replicated KV caches for subsequent routed decode.
+  if (dp_total_tokens == 0 && !cp_active) {
     if (forwarding_context.GetModelCommunicator()) {
       reduce_buffer_tensors[0].shape = {total_tokens, hidden_units};
       reduce_buffer_tensors[0].dtype = x_tensors[0].dtype;
       MemsetAsync(reduce_buffer_tensors[0].GetPtr<void>(), 0, reduce_buffer_tensors[0].GetTotalBytes(),
                   forwarding_context.GetContext()->device->GetPrimaryComputeStream());
-    }
-    if (cp_active) {
-      // Join this rank's CP-group peers' 3 AllGatherKv collectives with an empty contribution --
-      // BKCL/NCCL require every rank in the group to join every call (see Dsv4Mqa::Forward's
-      // identical block). The gathered results are discarded.
-      auto& flash_meta_idle = model_input->GetFlashMeta();
-      CREATE_BUFFER_SCOPE(cp_full_x_tensors_idle, dsv41_attn_buffer_.cp_full_x_buffer);
-      CREATE_BUFFER_SCOPE(cp_full_q_a_tensors_idle, dsv41_attn_buffer_.cp_full_q_a_buffer);
-      CREATE_BUFFER_SCOPE(cp_full_kv_a_tensors_idle, dsv41_attn_buffer_.cp_full_kv_a_buffer);
-      Tensor empty_x = x_tensors[0].GetView({0, hidden_units}, 0);
-      Tensor empty_q_a = x_tensors[0].GetView({0, static_cast<size_t>(q_lora_rank_)}, 0);
-      Tensor empty_kv_a = x_tensors[0].GetView({0, static_cast<size_t>(head_dim_)}, 0);
-      STATUS_CHECK_RETURN(cp_communicator->AllGatherKv(empty_x, cp_full_x_tensors_idle[0],
-                                                       flash_meta_idle.token_reverse_index,
-                                                       flash_meta_idle.cp_max_rank_tokens));
-      STATUS_CHECK_RETURN(cp_communicator->AllGatherKv(empty_q_a, cp_full_q_a_tensors_idle[0],
-                                                       flash_meta_idle.token_reverse_index,
-                                                       flash_meta_idle.cp_max_rank_tokens));
-      STATUS_CHECK_RETURN(cp_communicator->AllGatherKv(empty_kv_a, cp_full_kv_a_tensors_idle[0],
-                                                       flash_meta_idle.token_reverse_index,
-                                                       flash_meta_idle.cp_max_rank_tokens));
     }
     return Status();
   }
@@ -372,7 +348,9 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
   // ── Fused wqkv_a path ───────────────────────────────────────────────────
   // wqkv_a: [T_dp, hidden_size] → [T_dp, q_lora_rank + head_dim] (in hidden_buffer_tensors_1)
   std::vector<Tensor>& qkv_a_tensors = hidden_buffer_tensors_1;
-  STATUS_CHECK_RETURN(wqkv_a_proj_->Forward(dp_x, qkv_a_tensors[0]));
+  if (dp_total_tokens > 0) {
+    STATUS_CHECK_RETURN(wqkv_a_proj_->Forward(dp_x, qkv_a_tensors[0]));
+  }
 
   // Parallel RMSNorm: reads strided q_a and kv_a from wqkv_a output, writes contiguous
   //   q_a_input:  ptr = base,               shape = {T_dp, q_lora_rank}, stride = q_lora_rank + head_dim
@@ -381,10 +359,12 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
   Tensor q_a_tensor = reduce_buffer_tensors[0].GetView({dp_total_tokens, static_cast<size_t>(q_lora_rank_)});
   Tensor kv_a_tensor{reduce_buffer_tensors[0].GetView({dp_total_tokens, static_cast<size_t>(head_dim_)},
                                                       q_a_tensor.GetElementNumber())};
-  STATUS_CHECK_RETURN(qkv_a_norm_->ForwardParallel(
-      qkv_a_tensors[0].GetView({dp_total_tokens, static_cast<size_t>(q_lora_rank_)}),
-      qkv_a_tensors[0].GetView({dp_total_tokens, static_cast<size_t>(head_dim_)}, q_lora_rank_), q_a_tensor,
-      kv_a_tensor));
+  if (dp_total_tokens > 0) {
+    STATUS_CHECK_RETURN(qkv_a_norm_->ForwardParallel(
+        qkv_a_tensors[0].GetView({dp_total_tokens, static_cast<size_t>(q_lora_rank_)}),
+        qkv_a_tensors[0].GetView({dp_total_tokens, static_cast<size_t>(head_dim_)}, q_lora_rank_), q_a_tensor,
+        kv_a_tensor));
+  }
 
   // Now hidden_buffer_tensors_1 is free
 
@@ -647,6 +627,13 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
     }
   }
 #endif
+
+  if (dp_total_tokens == 0) {
+    KLLM_CHECK_WITH_INFO(total_tokens == 0, "Empty CP attention shards must have no local output rows");
+    reduce_buffer_tensors[0].shape = {total_tokens, hidden_units};
+    reduce_buffer_tensors[0].dtype = x_tensors[0].dtype;
+    return Status();
+  }
 
   // Reshape for group-wise Bmm: [T_dp, n_local_heads * head_dim] → [T_dp, n_local_groups, d_per_group]
   const size_t d_per_group = q_stride / o_local_groups_;

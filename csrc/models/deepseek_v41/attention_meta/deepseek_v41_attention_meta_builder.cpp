@@ -5,6 +5,7 @@
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_builder.h"
 
 #include <algorithm>
+#include <limits>
 
 #include "models/base/attention_meta/dsa_attention_meta_builder.h"
 #include "models/base/attention_meta/indexer_attention_meta_builder.h"

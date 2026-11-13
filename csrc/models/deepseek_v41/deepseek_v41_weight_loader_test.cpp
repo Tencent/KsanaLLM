@@ -266,6 +266,10 @@ class DeepSeekV41EngramWkvShardTest : public testing::Test {
   static constexpr size_t kWkvScaleCols = 1;
 
   void SetUp() override {
+    original_parallel_config_ =
+        Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_.parallel_basic_config;
+    original_full_shared_expert_ =
+        Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_.enable_full_shared_expert;
     original_lm_head_int8_ =
         Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_.enable_lm_head_int8;
     original_adaptive_mtp_ =
@@ -274,6 +278,10 @@ class DeepSeekV41EngramWkvShardTest : public testing::Test {
 
   void TearDown() override {
     DeviceSynchronize();
+    Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_.parallel_basic_config =
+        original_parallel_config_;
+    Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_.enable_full_shared_expert =
+        original_full_shared_expert_;
     Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_.enable_lm_head_int8 =
         original_lm_head_int8_;
     Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_.enable_adaptive_mtp =
@@ -281,12 +289,12 @@ class DeepSeekV41EngramWkvShardTest : public testing::Test {
   }
 
   void BuildLoader(size_t tp, uint32_t hc_mult, size_t hidden, bool with_mhc = true, bool enable_lm_head_int8 = false,
-                   bool enable_adaptive_mtp = false) {
+                   bool enable_adaptive_mtp = false, size_t cp = 1, bool full_shared_expert = false) {
     InitLoguru();
     SetDevice(0);
     const auto& env = Singleton<Environment>::GetInstance();
     context_ = std::make_shared<Context>();
-    context_->global.reset(new GlobalContext(tp, 1, 1, env));
+    context_->global.reset(new GlobalContext(tp, 1, 1, env, cp, cp > 1 ? 1 : 0, cp > 1 ? 1 : 0));
     context_->global->InitDistributedConfig();
     context_->device = std::make_shared<DeviceContext>(1);
 #ifdef ENABLE_CUDA
@@ -360,7 +368,10 @@ class DeepSeekV41EngramWkvShardTest : public testing::Test {
     env->schedule_config_parser_.runtime_config_.parallel_basic_config.attn_data_parallel_size = 1;
     env->schedule_config_parser_.runtime_config_.parallel_basic_config.attn_tensor_parallel_size = tp;
     env->schedule_config_parser_.runtime_config_.mtp_step_num = 1;
-    env->schedule_config_parser_.runtime_config_.enable_full_shared_expert = false;
+    env->schedule_config_parser_.runtime_config_.parallel_basic_config.attn_cp_size = cp;
+    env->schedule_config_parser_.runtime_config_.parallel_basic_config.deployment_mode = cp > 1 ? 1 : 0;
+    env->schedule_config_parser_.runtime_config_.parallel_basic_config.decode_grouping = cp > 1 ? 1 : 0;
+    env->schedule_config_parser_.runtime_config_.enable_full_shared_expert = full_shared_expert;
     env->schedule_config_parser_.runtime_config_.enable_lm_head_int8 = enable_lm_head_int8;
     env->schedule_config_parser_.runtime_config_.enable_adaptive_mtp = enable_adaptive_mtp;
 
@@ -438,6 +449,8 @@ class DeepSeekV41EngramWkvShardTest : public testing::Test {
   std::unique_ptr<DeepSeekV41WeightLoader> weight_loader_;
   bool original_lm_head_int8_ = false;
   bool original_adaptive_mtp_ = false;
+  ParallelismBasicConfig original_parallel_config_;
+  bool original_full_shared_expert_ = false;
 };
 
 class DeepSeekV41ConfidenceHeadTest : public DeepSeekV41EngramWkvShardTest {};
@@ -488,6 +501,63 @@ TEST_F(DeepSeekV41ConfidenceHeadTest, AdaptiveLoadsNonBf16ConfidenceWithoutDtype
   EXPECT_EQ(device.at("model.layers.4.confidence_head.proj.weight").dtype, TYPE_FP32);
   EXPECT_TRUE(weight_loader_->PostProcessModelWeights(device, 0).OK());
 }
+
+#ifdef ENABLE_CUDA
+TEST_F(DeepSeekV41EngramWkvShardTest, SharedExpertsKeepNodeWideShardsUnderAddCardCp) {
+  constexpr size_t tp = 8;
+  constexpr size_t inter = 1024;
+  const std::string prefix = "model.layers.0.mlp.shared_expert.";
+  for (size_t cp : {2u, 4u, 8u}) {
+    BuildLoader(tp, kHcMult, kHidden, true, false, false, cp);
+    std::unordered_map<std::string, Tensor> host;
+    host[prefix + "gate_proj.weight"] = HostWkvRows(inter, kHidden);
+    host[prefix + "up_proj.weight"] = HostWkvRows(inter, kHidden);
+    Tensor down(LOCATION_HOST, TYPE_FP8_E4M3, {kHidden, inter});
+    for (size_t i = 0; i < down.GetElementNumber(); ++i) down.GetPtr<uint8_t>()[i] = (i % inter) / (inter / tp);
+    host[prefix + "down_proj.weight"] = down;
+    for (int rank = 0; rank < static_cast<int>(tp); ++rank) {
+      std::unordered_map<std::string, Tensor> device;
+      std::unordered_map<std::string, Tensor> leftover;
+      ASSERT_TRUE(ProcessWeights(rank, host, device, leftover).OK());
+      const Tensor& gate_up = device.at(prefix + "gate_up_proj.weight");
+      EXPECT_EQ(gate_up.shape, (std::vector<size_t>{2 * inter / tp, kHidden}));
+      auto expected = HostRowBytes(host.at(prefix + "gate_proj.weight"), rank * inter / tp, (rank + 1) * inter / tp);
+      const auto up = expected;
+      expected.insert(expected.end(), up.begin(), up.end());
+      EXPECT_EQ(ReadDeviceBytes(gate_up), expected) << "cp=" << cp << " rank=" << rank;
+      const Tensor& actual_down = device.at(prefix + "down_proj.weight");
+      EXPECT_EQ(actual_down.shape, (std::vector<size_t>{kHidden, inter / tp}));
+      EXPECT_EQ(ReadDeviceBytes(actual_down), std::vector<uint8_t>(kHidden * inter / tp, rank))
+          << "cp=" << cp << " rank=" << rank;
+    }
+  }
+}
+
+TEST_F(DeepSeekV41EngramWkvShardTest, FullSharedExpertsStayReplicatedWithoutAddCard) {
+  constexpr size_t tp = 8;
+  constexpr size_t inter = 1024;
+  BuildLoader(tp, kHcMult, kHidden, true, false, false, 1, true);
+  const std::string prefix = "model.layers.0.mlp.shared_expert.";
+  std::unordered_map<std::string, Tensor> host;
+  host[prefix + "gate_proj.weight"] = HostWkvRows(inter, kHidden);
+  host[prefix + "up_proj.weight"] = HostWkvRows(inter, kHidden);
+  host[prefix + "down_proj.weight"] = HostWkvRows(kHidden, inter);
+  auto expected_gate_up = HostRowBytes(host.at(prefix + "gate_proj.weight"), 0, inter);
+  const auto expected_up = HostRowBytes(host.at(prefix + "up_proj.weight"), 0, inter);
+  expected_gate_up.insert(expected_gate_up.end(), expected_up.begin(), expected_up.end());
+  for (int rank = 0; rank < static_cast<int>(tp); ++rank) {
+    std::unordered_map<std::string, Tensor> device;
+    std::unordered_map<std::string, Tensor> leftover;
+    ASSERT_TRUE(ProcessWeights(rank, host, device, leftover).OK());
+    const auto& gate_up = device.at(prefix + "gate_up_proj.weight");
+    EXPECT_EQ(gate_up.shape, (std::vector<size_t>{2 * inter, kHidden}));
+    EXPECT_EQ(ReadDeviceBytes(gate_up), expected_gate_up);
+    const auto& down = device.at(prefix + "down_proj.weight");
+    EXPECT_EQ(down.shape, (std::vector<size_t>{kHidden, inter}));
+    EXPECT_EQ(ReadDeviceBytes(down), HostRowBytes(host.at(prefix + "down_proj.weight"), 0, kHidden));
+  }
+}
+#endif
 
 TEST_F(DeepSeekV41EngramWkvShardTest, WkvValueAndScaleAreColumnShardedPerRank) {
   BuildLoader(/*tp=*/4, kHcMult, kHidden);

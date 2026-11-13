@@ -29,16 +29,9 @@ inline bool IsPaged(const ForwardRequest& req) {
   return req.GetType() == ForwardRequestType::kPage && req.GetInputIdsLength() == 1;
 }
 
-// Fill the per-token payloads (positions / indices / out_loc) for one compressor
-// path and upload them as a contiguous slice of the shared backing tensors.
-void PrepareV41Tokens(CompressorV41AttentionMeta& compressor, CompressorV41SharedAttentionMeta& compressor_shared,
-                      CompressorSlotResource* slot_resource, std::shared_ptr<Context> context) {
-  // Local aliases so HOST_TO_SHARED_DEVICE macro resolves correctly.
-  auto& context_ = context;
-  auto& positions_tensor = compressor_shared.positions_tensor;
-  auto& indices_tensor = compressor_shared.indices_tensor;
-  auto& c1_out_loc_tensor = compressor_shared.c1_out_loc_tensor;
-  auto& c2_out_loc_tensor = compressor_shared.c2_out_loc_tensor;
+void PrepareV41TokensHost(CompressorV41AttentionMeta& compressor,
+                          const CompressorV41SharedAttentionMeta& compressor_shared,
+                          CompressorSlotResource* slot_resource) {
   for (const auto* req : compressor.dp_reqs) {
     const int seq_len = static_cast<int>(req->forwarding_tokens->size());
     const int extend_len = static_cast<int>(req->GetInputIdsLength());
@@ -65,6 +58,16 @@ void PrepareV41Tokens(CompressorV41AttentionMeta& compressor, CompressorV41Share
           ResolveV41C2StoreLoc(block_ids, pos, compressor_shared.block_token_num, fa_cached));
     }
   }
+}
+
+void UploadV41Tokens(CompressorV41AttentionMeta& compressor, CompressorV41SharedAttentionMeta& compressor_shared,
+                     const std::shared_ptr<Context>& context) {
+  // Local aliases so HOST_TO_SHARED_DEVICE macro resolves correctly.
+  auto& context_ = context;
+  auto& positions_tensor = compressor_shared.positions_tensor;
+  auto& indices_tensor = compressor_shared.indices_tensor;
+  auto& c1_out_loc_tensor = compressor_shared.c1_out_loc_tensor;
+  auto& c2_out_loc_tensor = compressor_shared.c2_out_loc_tensor;
 
   HOST_TO_SHARED_DEVICE(positions, compressor);
   HOST_TO_SHARED_DEVICE(indices, compressor);
@@ -92,29 +95,10 @@ int32_t ResolveV41C2StoreLoc(const std::vector<int32_t>& block_ids, int pos, int
   return (pos & 1) == 1 ? ResolveV41StoreLoc(block_ids, pos, 2, block_token_num, fa_cached) : -1;
 }
 
-void PrepareCompressorV41(const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id,
-                          CompressorV41SharedAttentionMeta& compressor_shared,
-                          CompressorV41AttentionMeta& flash_compressor, CompressorV41AttentionMeta* paged_compressor,
-                          std::shared_ptr<Context> context) {
-  // Reset shared tensor offsets.
-  compressor_shared.positions_tensor.shape = {0};
-  compressor_shared.indices_tensor.shape = {0};
-  compressor_shared.c1_out_loc_tensor.shape = {0};
-  compressor_shared.c2_out_loc_tensor.shape = {0};
-
-  // Resolve state buffer base pointers once (block base is only known at runtime).
-  if (__builtin_expect(!compressor_shared.layer_state_ptr_initialized, false)) {
-    compressor_shared.layer_state_ptr_initialized = true;
-
-    void** layer_c2_state_ptr = compressor_shared.layer_c2_state_ptr_tensor.GetPtr<void*>();
-    uint8_t* const state_base_ptr = compressor_shared.state_ring_buffer.GetPtr<uint8_t>();
-    const int layer_num = static_cast<int>(compressor_shared.layer_c2_state_ptr_tensor.shape[0]);
-    for (int layer_idx = 0; layer_idx < layer_num; ++layer_idx) {
-      *layer_c2_state_ptr = state_base_ptr + reinterpret_cast<size_t>(*layer_c2_state_ptr);
-      ++layer_c2_state_ptr;
-    }
-  }
-
+void PrepareCompressorV41Host(const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id,
+                              const CompressorV41SharedAttentionMeta& compressor_shared,
+                              CompressorV41AttentionMeta& flash_compressor,
+                              CompressorV41AttentionMeta* paged_compressor, bool global_prefill) {
   // Reset per-batch state.
   flash_compressor.Reset();
   if (paged_compressor) {
@@ -135,7 +119,10 @@ void PrepareCompressorV41(const std::vector<ForwardRequest>& forward_reqs, uint3
   // paged tensor slices stay contiguous with the kv_score row layout.
   bool seen_paged = false;
   for (const auto& req : forward_reqs) {
-    if (req.attn_dp_group_id != attn_dp_group_id) continue;
+    // Add-card prefill is gathered at full width on every CP rank; decode remains group-local,
+    // including multi-token decode requests processed by the flash compressor.
+    const bool shared_prefill = global_prefill && req.GetType() == ForwardRequestType::kFlash;
+    if (!shared_prefill && req.attn_dp_group_id != attn_dp_group_id) continue;
     if (!IsPaged(req)) {
       KLLM_CHECK_WITH_INFO(!seen_paged,
                            fmt::format("CompressorV41 requires all flash (non-IsPaged) requests to appear before "
@@ -154,10 +141,43 @@ void PrepareCompressorV41(const std::vector<ForwardRequest>& forward_reqs, uint3
   }
 
   if (!flash_compressor.dp_reqs.empty()) {
-    PrepareV41Tokens(flash_compressor, compressor_shared, slot_resource, context);
+    PrepareV41TokensHost(flash_compressor, compressor_shared, slot_resource);
   }
   if (paged_compressor && !paged_compressor->dp_reqs.empty()) {
-    PrepareV41Tokens(*paged_compressor, compressor_shared, slot_resource, context);
+    PrepareV41TokensHost(*paged_compressor, compressor_shared, slot_resource);
+  }
+}
+
+void PrepareCompressorV41(const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id,
+                          CompressorV41SharedAttentionMeta& compressor_shared,
+                          CompressorV41AttentionMeta& flash_compressor, CompressorV41AttentionMeta* paged_compressor,
+                          std::shared_ptr<Context> context, bool global_prefill) {
+  // Reset shared tensor offsets.
+  compressor_shared.positions_tensor.shape = {0};
+  compressor_shared.indices_tensor.shape = {0};
+  compressor_shared.c1_out_loc_tensor.shape = {0};
+  compressor_shared.c2_out_loc_tensor.shape = {0};
+
+  // Resolve state buffer base pointers once (block base is only known at runtime).
+  if (__builtin_expect(!compressor_shared.layer_state_ptr_initialized, false)) {
+    compressor_shared.layer_state_ptr_initialized = true;
+
+    void** layer_c2_state_ptr = compressor_shared.layer_c2_state_ptr_tensor.GetPtr<void*>();
+    uint8_t* const state_base_ptr = compressor_shared.state_ring_buffer.GetPtr<uint8_t>();
+    const int layer_num = static_cast<int>(compressor_shared.layer_c2_state_ptr_tensor.shape[0]);
+    for (int layer_idx = 0; layer_idx < layer_num; ++layer_idx) {
+      *layer_c2_state_ptr = state_base_ptr + reinterpret_cast<size_t>(*layer_c2_state_ptr);
+      ++layer_c2_state_ptr;
+    }
+  }
+
+  PrepareCompressorV41Host(forward_reqs, attn_dp_group_id, compressor_shared, flash_compressor, paged_compressor,
+                           global_prefill);
+  if (!flash_compressor.dp_reqs.empty()) {
+    UploadV41Tokens(flash_compressor, compressor_shared, context);
+  }
+  if (paged_compressor && !paged_compressor->dp_reqs.empty()) {
+    UploadV41Tokens(*paged_compressor, compressor_shared, context);
   }
 }
 

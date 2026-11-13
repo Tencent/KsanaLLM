@@ -59,7 +59,7 @@ void CpCommunicator::Reserve(int cp_size, size_t max_tokens_per_rank, size_t max
 #endif
 }
 
-Status CpCommunicator::AllGatherImpl(Tensor& local, Tensor& output, size_t max_rank_tokens) {
+Status CpCommunicator::AllGatherImpl(const Tensor& local, Tensor& output, size_t max_rank_tokens) {
 #ifdef ENABLE_CUDA
   // CP stays identity-sized (comm nullptr, world_size 1) while it is disabled, so the rank-local
   // tensor already is the full one and no collective is needed.
@@ -75,7 +75,7 @@ Status CpCommunicator::AllGatherImpl(Tensor& local, Tensor& output, size_t max_r
   // from the same batch, see FlashAttentionMeta::cp_max_rank_tokens) before the collective. The
   // padding rows themselves are never read back: PartitionZigzag's cp_reverse_index only ever
   // addresses each rank's first per_rank_logical_token[r] rows of its max_rank_tokens-sized block.
-  Tensor* gather_input = &local;
+  const Tensor* gather_input = &local;
   KLLM_CHECK_WITH_INFO(reserved_, "CpCommunicator::Reserve must be called before AllGatherKv/AllGatherHidden");
   KLLM_CHECK_WITH_INFO(
       max_rank_tokens <= reserved_max_tokens_per_rank_,
@@ -115,7 +115,7 @@ Status CpCommunicator::AllGatherImpl(Tensor& local, Tensor& output, size_t max_r
     return Status();
   }
 
-  Tensor* gather_input = &local;
+  const Tensor* gather_input = &local;
   KLLM_CHECK_WITH_INFO(reserved_, "CpCommunicator::Reserve must be called before AllGatherKv/AllGatherHidden");
   KLLM_CHECK_WITH_INFO(
       max_rank_tokens <= reserved_max_tokens_per_rank_,
@@ -153,7 +153,7 @@ Status CpCommunicator::AllGatherImpl(Tensor& local, Tensor& output, size_t max_r
   return Status();
 }
 
-Status CpCommunicator::AllGatherKv(Tensor& local_kv, Tensor& full_kv, const Tensor& token_reverse_index,
+Status CpCommunicator::AllGatherKv(const Tensor& local_kv, Tensor& full_kv, const Tensor& token_reverse_index,
                                    size_t max_rank_tokens) {
 #ifdef ENABLE_CUDA
   // Same identity path as AllGatherImpl: skip the reorder step too, since token_reverse_index is
@@ -187,7 +187,7 @@ Status CpCommunicator::AllGatherKv(Tensor& local_kv, Tensor& full_kv, const Tens
 #endif
 }
 
-Status CpCommunicator::AllGatherHidden(Tensor& local_hidden, Tensor& full_hidden, size_t max_rank_tokens) {
+Status CpCommunicator::AllGatherHidden(const Tensor& local_hidden, Tensor& full_hidden, size_t max_rank_tokens) {
   return AllGatherImpl(local_hidden, full_hidden, max_rank_tokens);
 }
 

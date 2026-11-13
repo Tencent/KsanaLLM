@@ -48,6 +48,9 @@ class DeepSeekV41WeightLoader : public DeepSeekV4WeightLoader {
   virtual Status PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
                                          int dev_rank) override;
 
+ protected:
+  size_t GetSharedExpertTensorParallelSize() const override;
+
  private:
   // Weights this loader handles itself instead of delegating to the V4 loader
   // (see IsV41OwnedWeightName in deepseek_v41_weight_utils.h).

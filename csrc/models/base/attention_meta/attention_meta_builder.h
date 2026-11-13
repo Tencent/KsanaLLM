@@ -105,6 +105,13 @@ struct StandardSharedAttentionMeta : public SharedAttentionMeta {
   // like rotary_embedding_pos, since it stays unused (and cheap) when cp_size == 1.
   Tensor cp_token_reverse_index;
 
+  // One group-major decode layout per input slot, shared by routing and output merges.
+  Tensor decode_group_reverse_index;
+  std::vector<int> decode_group_reverse_index_host;
+  std::vector<int> decode_group_offsets_host;
+  size_t decode_group_max_tokens = 0;
+  size_t decode_group_token_capacity = 0;
+
   // Device mirror of FlashAttentionMeta::local_abs_positions (int32, GatherFirstDimLayer's expected
   // index dtype), uploaded once per step by ModelInput::PrepareCpFlashSlots and viewed by every
   // FlashAttentionMeta (see FlashAttentionMeta::local_abs_positions_dev). Used to select this
@@ -147,6 +154,11 @@ struct StandardSharedAttentionMeta : public SharedAttentionMeta {
 };
 
 namespace attention_meta_builder_detail {
+
+// Reuses preallocated storage. Offsets is pre-sized to the routing group count;
+// successful outputs contain group starts and a de-padding map. Outputs are unspecified on failure.
+Status BuildDecodeGroupMergeHost(const std::vector<ForwardRequest>& requests, size_t token_capacity,
+                                 std::vector<int>& offsets, std::vector<int>& reverse_index, size_t& max_group_tokens);
 
 void PrepareKVCacheBlocks(StandardAttentionMeta& meta, StandardSharedAttentionMeta& shared_meta,
                           const AttentionBuilderConfig& config);

@@ -37,6 +37,10 @@ class DeepSeekV4WeightLoader : public DeepSeekV3WeightLoader {
   virtual Status PreProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights) override;
 
  protected:
+  // Matches the shared-expert reduction domain: V4 uses the CP-group width, V4.1 the node width.
+  // Replicated shared experts use one shard in either model.
+  virtual size_t GetSharedExpertTensorParallelSize() const;
+
   // Whether the loaded checkpoint targets the KUNLUN platform. Currently the quant method is the only evidence.
   bool IsKunlunModel() const;
 

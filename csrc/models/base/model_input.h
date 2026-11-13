@@ -94,6 +94,9 @@ class ModelInput {
   // Parse forward request into model input tensors.
   void ParseFromRequests(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode = RunMode::kMain);
 
+  // Returns this rank's start in the routed batch layout.
+  size_t GetAttnDpGroupOffset() const;
+
   // H2D decode rotary pos onto graph_rotary_pos_buf on the H2D stream (not captured AddOne).
   // 非昆仑空实现。
   void UploadDecodeRotaryPos(const std::vector<ForwardRequest>& forward_reqs);

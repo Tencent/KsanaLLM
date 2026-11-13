@@ -40,6 +40,12 @@ void AttentionMetaCreator::InitStandardSharedAttentionMeta(StandardSharedAttenti
   shared_meta.rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
   shared_meta.cp_token_reverse_index = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   shared_meta.cp_local_abs_positions = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  if (runtime_config.parallel_basic_config.IsAddCardDpGrouping()) {
+    shared_meta.decode_group_offsets_host.resize(runtime_config.parallel_basic_config.attn_cp_size);
+    shared_meta.decode_group_reverse_index_host.reserve(max_token_num);
+    shared_meta.decode_group_reverse_index = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+    shared_meta.decode_group_token_capacity = max_token_num;
+  }
   shared_meta.decode_rotary_mask_ones_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
   shared_meta.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * max_table_block_num});
   if (config_.runtime_config.eagle3_step_num > 0) {

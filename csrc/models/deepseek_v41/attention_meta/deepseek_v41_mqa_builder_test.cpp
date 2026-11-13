@@ -9,6 +9,7 @@
 #include <memory>
 #include <vector>
 
+#include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_builder.h"
 #include "test.h"
 
 using namespace ksana_llm;
@@ -18,6 +19,90 @@ namespace {
 constexpr int kBlockTokenNum = 256;
 
 }  // namespace
+
+TEST(DeepSeekV41MqaBuilderTest, DecodeMergeRestoresUnevenGroupsAndReusesStorage) {
+  for (uint32_t group_num : {2u, 4u, 8u}) {
+    std::vector<int> offsets(group_num);
+    std::vector<int> indices;
+    indices.reserve(32);
+    const int* storage = indices.data();
+    size_t max_tokens = 0;
+    std::vector<ForwardRequest> requests;
+    auto append = [&](uint32_t group, size_t tokens, bool decode) {
+      ForwardRequest request;
+      request.attn_dp_group_id = group;
+      request.forwarding_tokens = std::make_shared<std::vector<int>>(tokens + (decode ? 10 : 0), 233);
+      request.kv_cached_token_num = decode ? 10 : 0;
+      request.kv_from_remote = decode;
+      requests.push_back(std::move(request));
+    };
+    append(group_num - 1, 7, false);
+    append(group_num - 1, 3, true);
+    append(0, 1, true);
+    append(group_num - 1, 2, true);
+    ASSERT_TRUE(
+        attention_meta_builder_detail::BuildDecodeGroupMergeHost(requests, 32, offsets, indices, max_tokens).OK());
+    EXPECT_EQ(max_tokens, 5u);
+    EXPECT_EQ(indices,
+              (std::vector<int>{0, static_cast<int>((group_num - 1) * 5), static_cast<int>((group_num - 1) * 5 + 1),
+                                static_cast<int>((group_num - 1) * 5 + 2), static_cast<int>((group_num - 1) * 5 + 3),
+                                static_cast<int>((group_num - 1) * 5 + 4)}));
+    EXPECT_EQ(offsets.front(), 0);
+    for (size_t group = 1; group < offsets.size(); ++group) EXPECT_EQ(offsets[group], 1);
+    EXPECT_EQ(indices.data(), storage);
+    requests.clear();
+    append(0, 4, false);
+    ASSERT_TRUE(
+        attention_meta_builder_detail::BuildDecodeGroupMergeHost(requests, 32, offsets, indices, max_tokens).OK());
+    EXPECT_TRUE(indices.empty());
+    EXPECT_EQ(max_tokens, 0u);
+    EXPECT_EQ(indices.data(), storage);
+    EXPECT_EQ(offsets, std::vector<int>(group_num, 0));
+  }
+}
+
+TEST(DeepSeekV41MqaBuilderTest, DecodeMergeRejectsInvalidGroupsAndInsufficientCapacity) {
+  ForwardRequest request;
+  request.attn_dp_group_id = 2;
+  request.forwarding_tokens = std::make_shared<std::vector<int>>(12, 233);
+  request.kv_cached_token_num = 10;
+  request.kv_from_remote = true;
+  std::vector<int> offsets(2);
+  std::vector<int> indices;
+  indices.reserve(1);
+  size_t max_tokens = 0;
+  EXPECT_FALSE(
+      attention_meta_builder_detail::BuildDecodeGroupMergeHost({request}, 1, offsets, indices, max_tokens).OK());
+  request.attn_dp_group_id = 0;
+  EXPECT_FALSE(
+      attention_meta_builder_detail::BuildDecodeGroupMergeHost({request}, 1, offsets, indices, max_tokens).OK());
+  offsets.clear();
+  EXPECT_FALSE(
+      attention_meta_builder_detail::BuildDecodeGroupMergeHost({request}, 1, offsets, indices, max_tokens).OK());
+}
+
+TEST(DeepSeekV41MqaBuilderTest, DecodeMergeHonorsLogicalCapacityBeyondHostReservation) {
+  ForwardRequest request;
+  request.attn_dp_group_id = 0;
+  request.forwarding_tokens = std::make_shared<std::vector<int>>(12, 233);
+  request.kv_cached_token_num = 10;
+  request.kv_from_remote = true;
+  std::vector<int> offsets(4);
+  std::vector<int> indices;
+  indices.reserve(32);
+  const int* storage = indices.data();
+  size_t max_tokens = 0;
+  EXPECT_FALSE(
+      attention_meta_builder_detail::BuildDecodeGroupMergeHost({request}, 1, offsets, indices, max_tokens).OK());
+  EXPECT_TRUE(indices.empty());
+  EXPECT_EQ(indices.data(), storage);
+  ASSERT_TRUE(
+      attention_meta_builder_detail::BuildDecodeGroupMergeHost({request}, 2, offsets, indices, max_tokens).OK());
+  EXPECT_EQ(indices, (std::vector<int>{0, 1}));
+  EXPECT_EQ(offsets, (std::vector<int>{0, 2, 2, 2}));
+  EXPECT_EQ(max_tokens, 2u);
+  EXPECT_EQ(indices.data(), storage);
+}
 
 // The SWA slot mapping is relative to the first bound FA block, so binding the replay-window block
 // is what puts the floor at the replay start: every position below it resolves to -1 and positions

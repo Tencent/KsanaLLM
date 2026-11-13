@@ -36,6 +36,8 @@ class DeepSeekV4DecoderLayer {
   Status CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
                    const bool is_multi_token_forward, ForwardingContext& forwarding_context);
 
+  Status MergeDecodeOutputs(const Tensor& local, Tensor& full, ForwardingContext& forwarding_context);
+
   // Whether the shared expert splits tokens like the routed experts (same chunk layout,
   // keyed off the MoE's own condition so the two can never disagree).
   bool IsSharedTokenParallel() const { return enable_full_shared_expert_ && moe_->IsTokenParallelMoeEnabled(); }

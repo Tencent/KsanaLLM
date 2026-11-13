@@ -8,6 +8,7 @@
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_builder.h"
 #include "utils/logger.h"
+#include "utils/memory_utils.h"
 
 namespace ksana_llm {
 
@@ -111,7 +112,8 @@ AttentionMetaCreator::MetaArrays DeepSeekV41AttentionMetaCreator::BuildAttention
   }
 
   PrepareCompressorV41(forward_reqs, attn_dp_group_id, dsv41_shared.compressor_v41, dsv41_flash.compressor_v41,
-                       dsv41_paged ? &dsv41_paged->compressor_v41 : nullptr, config_.context);
+                       dsv41_paged ? &dsv41_paged->compressor_v41 : nullptr, config_.context,
+                       config_.runtime_config.parallel_basic_config.IsAddCardDpGrouping());
 #endif
 
   return result;

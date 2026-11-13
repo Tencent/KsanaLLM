@@ -47,6 +47,11 @@ DeepSeekV41WeightLoader::DeepSeekV41WeightLoader(std::shared_ptr<BaseModelConfig
 
 DeepSeekV41WeightLoader::~DeepSeekV41WeightLoader() {}
 
+size_t DeepSeekV41WeightLoader::GetSharedExpertTensorParallelSize() const {
+  // V4.1 combines shared and routed experts before the node-wide FFN reduction.
+  return runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetTensorParallelSize();
+}
+
 bool DeepSeekV41WeightLoader::IsV41OwnedWeight(const std::string& weight_name) const {
   static const std::vector<uint32_t> kEmptyCompressRatios;
   const std::vector<uint32_t>& compress_ratios =

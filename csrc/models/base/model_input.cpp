@@ -33,6 +33,11 @@ namespace ksana_llm {
 
 Stream& ModelInput::GetParseH2DStream() { return context_->device->GetH2DStreamForSlot(parse_slot_); }
 
+size_t ModelInput::GetAttnDpGroupOffset() const {
+  KLLM_CHECK_WITH_INFO(attn_dp_group_id_ < attn_dp_group_offsets_.size(), "Attention DP group is out of range");
+  return static_cast<size_t>(attn_dp_group_offsets_[attn_dp_group_id_]);
+}
+
 #if defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
 void ModelInput::BindAtbKvPackDeviceViews() {
   uint8_t* pack = atb_kv_pack_device_.GetPtr<uint8_t>();
@@ -178,6 +183,10 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   attn_dp_rank_id_ = rank_ % route_group_width;
   attn_dp_group_size_ = route_dp_size;
   attn_dp_group_offsets_.assign(attn_dp_group_size_, 0);
+  KLLM_CHECK_WITH_INFO(!dp_grouping || attn_dp_group_id_ < attn_dp_group_size_,
+                       "Attention DP rank exceeds the routing group count");
+  KLLM_CHECK_WITH_INFO(!dp_grouping || attn_dp_group_size_ == runtime_config.parallel_basic_config.attn_cp_size,
+                       "Decode routing groups must match the CP communicator width");
   KLLM_LOG_INFO << "rank:" << rank_ << ", attn_dp_group_id_: " << attn_dp_group_id_
                 << ", attn_dp_rank_id_: " << attn_dp_rank_id_ << ", attn_dp_group_size_: " << attn_dp_group_size_;
 
@@ -511,6 +520,26 @@ void ModelInput::CreateVLTensors() {
 
 void ModelInput::PrepareInputInfo(const std::vector<ForwardRequest>& forward_reqs) {
   auto& shared_attention_meta = static_cast<StandardSharedAttentionMeta&>(*this->shared_attention_meta);
+
+  if (runtime_config_.parallel_basic_config.IsAddCardDpGrouping()) {
+    KLLM_CHECK_WITH_INFO(shared_attention_meta.decode_group_offsets_host.size() == attn_dp_group_size_,
+                         "Decode merge metadata has an inconsistent routing group count");
+    const Status status = attention_meta_builder_detail::BuildDecodeGroupMergeHost(
+        forward_reqs, shared_attention_meta.decode_group_token_capacity,
+        shared_attention_meta.decode_group_offsets_host, shared_attention_meta.decode_group_reverse_index_host,
+        shared_attention_meta.decode_group_max_tokens);
+    KLLM_CHECK_WITH_INFO(status.OK(), status.GetMessage());
+    KLLM_CHECK_WITH_INFO(shared_attention_meta.decode_group_offsets_host.front() == 0,
+                         "Decode routing offsets must start at zero");
+    const auto& indices = shared_attention_meta.decode_group_reverse_index_host;
+    KLLM_CHECK_WITH_INFO(indices.size() <= shared_attention_meta.decode_group_token_capacity,
+                         "Decode merge upload exceeds the device tensor capacity");
+    shared_attention_meta.decode_group_reverse_index.shape = {indices.size()};
+    if (!indices.empty()) {
+      MemcpyAsync(shared_attention_meta.decode_group_reverse_index.GetPtr<void>(), indices.data(),
+                  indices.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE, GetParseH2DStream());
+    }
+  }
 
   shared_attention_meta.input_length.shape = {0};
   shared_attention_meta.kv_list.shape = {0};
@@ -2028,7 +2057,8 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
   dp_prefill_q_offset_uint64_ptr[0] = 0;
   size_t* dp_input_offset_uint64_ptr = dp_input_offset_uint64_host.GetPtr<size_t>();
   dp_input_offset_uint64_ptr[0] = 0;
-  std::vector<size_t> dp_input_ids_lens(attn_dp_group_size_, 0);
+  const bool routed_decode = runtime_config_.parallel_basic_config.IsAddCardDpGrouping();
+  std::vector<size_t> dp_input_ids_lens(routed_decode ? 0 : attn_dp_group_size_, 0);
 
   auto process_func = [&](const ForwardRequest& req) {
     const auto& forwarding_tokens = *(req.forwarding_tokens);
@@ -2078,12 +2108,8 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
       cur_batch_pairs_cpu_.push_back(last_offset);
     }
     dp_max_forwarding_tokens = std::max(dp_max_forwarding_tokens, input_ids_len);
-    // Only decode rows participate in attn-dp routing-group offset accounting under add-card CP:
-    // prefill runs global there and must not skew attn_dp_group_offsets_ (which decode's all_gather
-    // de-pad boundary reads on mixed steps). Other configs count both prefill and decode rows.
-    if (runtime_config_.parallel_basic_config.IsAddCardDpGrouping()
-            ? req.GetType() == ForwardRequestType::kPage
-            : true) {
+    // Add-card decode offsets were prepared together with the merge indices.
+    if (!routed_decode) {
       dp_input_ids_lens[req.attn_dp_group_id] += input_ids_len;
     }
     input_offset_list_uint64.emplace_back(input_offset_list_uint64.back() + input_length);
@@ -2315,10 +2341,15 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
     MemcpyAsync(input_pack_device_.GetPtr<void>(), host_pack, transfer_bytes, MEMCPY_HOST_TO_DEVICE, pack_h2d_stream);
   }
 
-  size_t attn_dp_group_offset = 0;
-  for (size_t i = 0; i < attn_dp_group_size_; ++i) {
-    attn_dp_group_offsets_[i] = attn_dp_group_offset;
-    attn_dp_group_offset += dp_input_ids_lens[i];
+  if (routed_decode) {
+    const auto& offsets = shared_attention_meta->GetStandard()->decode_group_offsets_host;
+    std::copy(offsets.begin(), offsets.end(), attn_dp_group_offsets_.begin());
+  } else {
+    size_t attn_dp_group_offset = 0;
+    for (size_t i = 0; i < attn_dp_group_size_; ++i) {
+      attn_dp_group_offsets_[i] = attn_dp_group_offset;
+      attn_dp_group_offset += dp_input_ids_lens[i];
+    }
   }
   KLLM_LOG_DEBUG << "attn_dp_group_offsets_ " << attn_dp_group_offsets_;
 

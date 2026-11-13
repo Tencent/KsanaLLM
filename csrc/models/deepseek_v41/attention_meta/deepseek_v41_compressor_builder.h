@@ -23,13 +23,19 @@ int32_t ResolveV41StoreLoc(const std::vector<int32_t>& block_ids, int pos, int c
 
 // Resolves the ratio-2 (C2) store slot of one token. ratio 2 pools token pairs, so only the odd
 // position of a pair completes it and stores: even positions return -1 regardless of the FA boundary.
-// Same contract as ResolveV41StoreLoc otherwise (see PrepareV41Tokens, unit tests).
+// Same contract as ResolveV41StoreLoc otherwise.
 int32_t ResolveV41C2StoreLoc(const std::vector<int32_t>& block_ids, int pos, int block_token_num, uint32_t fa_cached);
+
+// Builds routing and host payloads without accessing device tensors or streams.
+void PrepareCompressorV41Host(const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id,
+                              const CompressorV41SharedAttentionMeta& compressor_shared,
+                              CompressorV41AttentionMeta& flash_compressor,
+                              CompressorV41AttentionMeta* paged_compressor, bool global_prefill = false);
 
 // Prepares per-batch V4.1 compressor metadata.
 void PrepareCompressorV41(const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id,
                           CompressorV41SharedAttentionMeta& compressor_shared,
                           CompressorV41AttentionMeta& flash_compressor, CompressorV41AttentionMeta* paged_compressor,
-                          std::shared_ptr<Context> context);
+                          std::shared_ptr<Context> context, bool global_prefill = false);
 
 }  // namespace ksana_llm

@@ -359,15 +359,13 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       auto& flash_dsa = *model_input->GetFlashMeta().GetDSA();
       // PCP: the meta's own rotary_embedding_pos covers only this rank's zigzag-LOCAL rows (see
       // PrepareFlashRotary's cp_size > 1 branch), but context_q_indexer above spans the CP group's
-      // FULL gathered prefill set -- use the caller-supplied full-sequence positions instead. The
-      // view is narrowed to the flash rows this call actually RoPEs.
-      Tensor cp_rotary_view;
+      // FULL gathered prefill set. Borrow the caller-owned tensor through the layer call;
+      // a view local to this block would leave fparams with a dangling pointer.
       if (cp_full_rotary_pos != nullptr) {
         KLLM_CHECK_WITH_INFO(cp_full_rotary_pos->GetElementNumber() >= dp_context_tokens,
                              fmt::format("SparseMlaIndexer: cp_full_rotary_pos has {} rows, needs {}",
                                          cp_full_rotary_pos->GetElementNumber(), dp_context_tokens));
-        cp_rotary_view = cp_full_rotary_pos->GetView({dp_context_tokens}, 0);
-        fparams.rotary_embedding_pos = &cp_rotary_view;
+        fparams.rotary_embedding_pos = cp_full_rotary_pos;
       } else {
         fparams.rotary_embedding_pos = &model_input->GetFlashMeta().rotary_embedding_pos;
       }

@@ -5,6 +5,7 @@
 #include "models/base/attention_meta/attention_meta_builder.h"
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -16,6 +17,43 @@
 
 namespace ksana_llm {
 namespace attention_meta_builder_detail {
+
+Status BuildDecodeGroupMergeHost(const std::vector<ForwardRequest>& requests, size_t token_capacity,
+                                 std::vector<int>& offsets, std::vector<int>& reverse_index, size_t& max_group_tokens) {
+  reverse_index.clear();
+  max_group_tokens = 0;
+  if (offsets.empty() || reverse_index.capacity() < token_capacity) {
+    return Status(RET_INVALID_ARGUMENT, "Decode merge requires preallocated groups and token storage");
+  }
+  std::fill(offsets.begin(), offsets.end(), 0);
+  const size_t max_index = static_cast<size_t>(std::numeric_limits<int>::max());
+  size_t total = 0;
+  for (const auto& request : requests) {
+    if (request.GetType() != ForwardRequestType::kPage) continue;
+    const size_t tokens = request.GetInputIdsLength();
+    if (request.attn_dp_group_id >= offsets.size() || total > token_capacity || total > max_index ||
+        tokens > token_capacity - total || tokens > max_index - total) {
+      return Status(RET_INVALID_ARGUMENT, "Decode merge group or preallocated token capacity is invalid");
+    }
+    offsets[request.attn_dp_group_id] += static_cast<int>(tokens);
+    total += tokens;
+  }
+  for (int count : offsets) max_group_tokens = std::max(max_group_tokens, static_cast<size_t>(count));
+  if (max_group_tokens > max_index / offsets.size()) {
+    return Status(RET_INVALID_ARGUMENT, "Decode merge padded indices exceed int32 capacity");
+  }
+  reverse_index.resize(total);
+  size_t cursor = 0;
+  for (size_t group = 0; group < offsets.size(); ++group) {
+    const size_t count = static_cast<size_t>(offsets[group]);
+    offsets[group] = static_cast<int>(cursor);
+    for (size_t row = 0; row < count; ++row) {
+      reverse_index[cursor + row] = static_cast<int>(group * max_group_tokens + row);
+    }
+    cursor += count;
+  }
+  return Status();
+}
 
 void PrepareKVCacheBlocks(StandardAttentionMeta& meta, StandardSharedAttentionMeta& shared_meta,
                           const AttentionBuilderConfig& config) {

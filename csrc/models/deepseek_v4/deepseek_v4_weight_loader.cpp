@@ -674,6 +674,10 @@ Status DeepSeekV4WeightLoader::ProcessMoeExpertWeight(
   return Status();
 }
 
+size_t DeepSeekV4WeightLoader::GetSharedExpertTensorParallelSize() const {
+  return runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetModelTensorParallelSize();
+}
+
 void DeepSeekV4WeightLoader::ProcessSharedExpertGateUpWeight(
     const std::string& file_weight_name, const Tensor& host_weight_tensor, int dev_rank,
     std::unordered_map<std::string, Tensor>& device_model_weights) {
@@ -681,8 +685,7 @@ void DeepSeekV4WeightLoader::ProcessSharedExpertGateUpWeight(
   // KLLM_PCP_OPT_8CARD: shared expert is node-wide-sharded, independent of CP's sequence sharding
   // -- under the "cp add-card" topology it must shard on the CP GROUP's width, not the full node
   // width (see GlobalContext::GetModelTensorParallelSize). Flag off is bit-identical to before.
-  size_t mlp_tensor_para_size =
-      runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetModelTensorParallelSize();
+  const size_t mlp_tensor_para_size = GetSharedExpertTensorParallelSize();
   bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
   weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, mlp_tensor_para_size, !is_this_weight_quant);
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [shared expert gate_up fused] processed: {}, shape: {}, dtype: {}",
@@ -698,8 +701,7 @@ void DeepSeekV4WeightLoader::ProcessSharedExpertDownWeight(
     std::unordered_map<std::string, Tensor>& device_model_weights) {
   Tensor dev_tensor;
   // KLLM_PCP_OPT_8CARD: see ProcessSharedExpertGateUpWeight's comment above.
-  size_t mlp_tensor_para_size =
-      runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetModelTensorParallelSize();
+  const size_t mlp_tensor_para_size = GetSharedExpertTensorParallelSize();
   bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
   // W4A8_KLX: the per-row scale [out, 1] is replicated on every rank.
   const bool is_w4a8_klx_scale = deepseek_v4_config_->quant_config.method == QUANT_W4A8_KLX &&
