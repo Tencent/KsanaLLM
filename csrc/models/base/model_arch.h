@@ -57,6 +57,8 @@ enum class ModelArchitecture {
   ARCH_KIMI_LINEAR,
   // GLM-5-next
   ARCH_GLM5_NEXT,
+  // Qwen4-Exp (Qwen3.8-Flash-Next)
+  ARCH_QWEN4_EXP,
   // unknown
   ARCH_UNKNOWN,
 };

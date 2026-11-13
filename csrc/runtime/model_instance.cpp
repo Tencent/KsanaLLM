@@ -4,8 +4,9 @@
 
 #include "runtime/model_instance.h"
 
-#include <future>
+#include <algorithm>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "device/device_types.h"
@@ -36,6 +37,7 @@
 #include "models/qwen3_5/qwen3_5_model.h"
 #include "models/qwen3_5_moe/qwen3_5_moe_model.h"
 #include "models/qwen3_moe/qwen3_moe_model.h"
+#include "models/qwen4_exp/qwen4_exp_model.h"
 
 namespace ksana_llm {
 
@@ -56,6 +58,12 @@ void ModelInstance::Load() {
   if (unified_model_type.find("llama") != std::string::npos) {
     type = "llama";
     CreateModelInstance<LlamaModel>(runtime_config_, context_, model_instance_, weight_, block_cache_layout_);
+  } else if (unified_model_type.find("qwen4_exp") != std::string::npos) {
+    // Matched before "qwen3_5_moe" / "qwen" so the qwen4_exp text_config's
+    // model_type keyword lands on the Qwen4ExpModel derived class instead of
+    // falling through to Qwen35MoeModel.
+    type = "qwen4_exp";
+    CreateModelInstance<Qwen4ExpModel>(runtime_config_, context_, model_instance_, weight_, block_cache_layout_);
   } else if (unified_model_type.find("qwen3_5_moe") != std::string::npos) {
     type = "qwen3_5_moe";
     CreateModelInstance<Qwen35MoeModel>(runtime_config_, context_, model_instance_, weight_, block_cache_layout_);

@@ -11,6 +11,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "cache_manager/cache_layout/glm5_int8_kv.h"
 #include "fmt/core.h"
@@ -36,6 +38,7 @@
 #include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/deepseek_v4/deepseek_v4_config.h"
 #include "models/deepseek_v41/deepseek_v41_config.h"
+#include "models/qwen4_exp/qwen4_exp_config.h"
 #include "utils/logger.h"
 #include "utils/optional_file.h"
 #include "utils/ret_code.h"
@@ -1086,6 +1089,16 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
                   << ", eagle3_step_num=" << batch_scheduler_config_.eagle3_step_num << ").";
   }
 
+  // QSA (Qwen4-Exp sparse attention) reads the per-request block table and the
+  // layer-major layer_kv_cache_ptr, both of which only exist on the blocked
+  // multi-token forwarding KV meta path (attention_meta_builder).
+  auto* qwen4_exp_cfg = dynamic_cast<const Qwen4ExpConfig*>(&model_config);
+  if (qwen4_exp_cfg != nullptr && qwen4_exp_cfg->qsa_config.enable &&
+      !runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
+    runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
+    KLLM_LOG_INFO << "Automatically enable blocked multi-token forwarding KV for QSA (Qwen4-Exp sparse attention).";
+  }
+
   // 纯 linear-attn（无 MLA）走 FA2 paged，块必须 %256==0。GLM 同时有 MLA：上面会把
   // enable_blocked_multi_token_forwarding_kv 强制置真，若这里跟着抬到 256，多 token 精度会坏。
   constexpr size_t kFa2PagedBlockTokenAlignment = 256;
@@ -1823,7 +1836,14 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
     }
   }
 
-  if ((runtime_config_.parallel_basic_config.tensor_parallel_size > model_config.num_key_value_heads ||
+  // Qwen4-Exp 的 full-attention 层由 QSA 模块承载：其 K/V 与 sglang QKVParallelLinear
+  // 同语义 —— kv head 数 < attn TP 时 kv head 在 TP 组内复制，每 rank 本地仍是整数个
+  // kv head（Qwen4ExpWeightLoader 按 kv head 重载 k_proj/v_proj）。该组合是受支持的，
+  // 因此不套用「kv head 必须能被 TP 整除」的通用约束；dense MHA 路径仍受该约束。
+  const auto *qwen4_cfg = dynamic_cast<const Qwen4ExpConfig *>(&model_config);
+  const bool qsa_kv_head_replicated = qwen4_cfg != nullptr && qwen4_cfg->qsa_config.enable;
+  if (!qsa_kv_head_replicated &&
+      (runtime_config_.parallel_basic_config.tensor_parallel_size > model_config.num_key_value_heads ||
        model_config.num_key_value_heads % runtime_config_.parallel_basic_config.tensor_parallel_size != 0) &&
       model_config.num_key_value_heads != 1) {
     KLLM_THROW(

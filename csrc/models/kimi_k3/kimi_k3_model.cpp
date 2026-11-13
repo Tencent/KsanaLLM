@@ -4,6 +4,11 @@
 
 #include "models/kimi_k3/kimi_k3_model.h"
 
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "device/device_types.h"
 #include "device/device_utils.h"
 #include "executor/inflight_resource.h"
@@ -171,7 +176,18 @@ Status KimiK3DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_
 
   {
     PROFILE_EVENT_SCOPE(latent_ar, "AllReduce_latent", forwarding_context.GetCurrentRank());
-    tp_comm_->AllReduce(moe_buffer_tensors, latent_buffer, is_multi_token_forward, forwarding_context);
+    // use_custom_allreduce=false: moe_buffer_ is a model-private scratch buffer
+    // (CommonModel::GetBufferManager()->CreateBufferTensor, see Init below), not
+    // the single address registered with the custom all-reduce -- that is
+    // shared_buffer[0], captured once at Init and pushed on the first forward.
+    // The custom path would therefore throw "buffer address ... is not
+    // registered!".  Unlike the same-shaped call in qwen4_exp_model.cpp, no TRT
+    // layer masks this at TP=2: Kimi-K3 is MLA-based (config.mla is set, dsv4_attn
+    // is not), and ModelCommunicator arms the TRT reduce layer only when
+    // (use_dsv4_attn || !use_mla) -- so at TP=2 (and any TP with full NVLink) the
+    // dispatch falls straight through to the custom path.
+    tp_comm_->AllReduce(moe_buffer_tensors, latent_buffer, is_multi_token_forward, forwarding_context,
+                        /*use_attn_tp_scope*/ false, /*use_custom_allreduce*/ false);
   }
 
   if (routed_expert_norm_) {

@@ -4,6 +4,9 @@
 
 #include "models/communicator/tp_communicator.h"
 
+#include <utility>
+#include <vector>
+
 #include "device/device_utils.h"
 #ifdef ENABLE_CUDA
 #  include "device/nvidia/nccl_utils.h"
@@ -15,7 +18,8 @@ namespace ksana_llm {
 
 Status TpCommunicator::AllReduce(std::vector<Tensor>& reduce_buffer_tensors,
                                  std::vector<Tensor>& hidden_buffer_tensors_0, const bool is_multi_token_forward,
-                                 ForwardingContext& forwarding_context, bool use_attn_tp_scope) {
+                                 ForwardingContext& forwarding_context, bool use_attn_tp_scope,
+                                 const bool use_custom_allreduce) {
   // NOTE(karlluo): multiple event in nccl will cause preformance regression
   // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
   PROFILE_EVENT_SCOPE(AllReduce, fmt::format("TpCommunicator_AllReduce_seq{}", reduce_buffer_tensors[0].shape[0]));
@@ -38,7 +42,7 @@ Status TpCommunicator::AllReduce(std::vector<Tensor>& reduce_buffer_tensors,
       sub_comm = &forwarding_context.GetContext()->device->ext->GetNCCLParam().attn_tp_comm;
     }
     STATUS_CHECK_RETURN(forwarding_context.GetModelCommunicator()->ReduceSum(
-        reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, /*use_custom*/ true, sub_comm));
+        reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, use_custom_allreduce, sub_comm));
 #elif defined(ENABLE_KUNLUN)
     const BKCLSubComm* sub_comm = nullptr;
     const auto& model_input = forwarding_context.GetModelInput();
@@ -46,10 +50,10 @@ Status TpCommunicator::AllReduce(std::vector<Tensor>& reduce_buffer_tensors,
       sub_comm = &forwarding_context.GetContext()->device->ext->GetBKCLParam().attn_tp_comm;
     }
     STATUS_CHECK_RETURN(forwarding_context.GetModelCommunicator()->ReduceSum(
-        reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, /*use_custom*/ true, sub_comm));
+        reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, use_custom_allreduce, sub_comm));
 #else
     STATUS_CHECK_RETURN(forwarding_context.GetModelCommunicator()->ReduceSum(
-        reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, /*use_custom*/ true));
+        reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, use_custom_allreduce));
 #endif
   }
   return Status();

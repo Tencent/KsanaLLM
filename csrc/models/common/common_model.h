@@ -5,7 +5,8 @@
 
 #include <algorithm>
 #include <memory>
-#include <mutex>
+#include <mutex>  // NOLINT
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -305,8 +306,8 @@ class CommonModel : public BaseModel, public ModelDelegate {
   Status EmbedTokensUseCpu(Tensor& embedding_weight, std::vector<ForwardRequest>& forward_reqs,
                            ForwardingContext& forwarding_context, Tensor& emb_output);
 
-  virtual Status EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContext& forwarding_context,
-                                   Tensor& emb_output) override;
+  Status EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContext& forwarding_context,
+                           Tensor& emb_output) override;
 
   // Only set by required models
   std::unique_ptr<Mhc> initial_mhc_;

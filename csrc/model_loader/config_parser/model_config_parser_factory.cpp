@@ -4,6 +4,8 @@
 
 #include "model_loader/config_parser/model_config_parser_factory.h"
 
+#include <memory>
+
 #include "models/arc_hunyuan_video/arc_hunyuan_video_config_parser.h"
 #include "models/bge_reranker_minicpm/bge_reranker_minicpm_config_parser.h"
 #include "models/chatglm/chatglm_config_parser.h"
@@ -26,6 +28,7 @@
 #include "models/qwen3_5/qwen3_5_config_parser.h"
 #include "models/qwen3_5_moe/qwen3_5_moe_config_parser.h"
 #include "models/qwen3_moe/qwen3_moe_config_parser.h"
+#include "models/qwen4_exp/qwen4_exp_config_parser.h"
 #include "utils/string_utils.h"
 
 namespace ksana_llm {
@@ -119,6 +122,10 @@ Status ModelConfigParserFactory::CreateModelConfigParser(ModelArchitecture model
     }
     case ModelArchitecture::ARCH_GPT_MOE: {
       model_config_parser = std::make_shared<GptMoeConfigParser>();
+      break;
+    }
+    case ModelArchitecture::ARCH_QWEN4_EXP: {
+      model_config_parser = std::make_shared<Qwen4ExpConfigParser>();
       break;
     }
     default: {

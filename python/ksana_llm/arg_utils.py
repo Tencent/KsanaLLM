@@ -148,10 +148,11 @@ class EngineArgs:
                 # only needs the raw dict to pick the model type and set up the tokenizer.
                 with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as model_config_file:
                     model_config = json.load(model_config_file)
-            elif "deepseek_v41" in str(error):
+            elif "deepseek_v41" in str(error) or "qwen4_exp" in str(error):
                 # DeepseekV3Config normalizes model_type to deepseek_v3 and drops the
                 # top-level vision fields. Keep the raw V4.1 config so plugin discovery
                 # uses deepseek_v41 and the multimodal capability remains visible.
+                # qwen4_exp also relies on the raw config because transformers has no config class.
                 with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as model_config_file:
                     model_config = json.load(model_config_file)
             elif "deepseek_v32" in str(error) or "deepseek_v4" in str(error):

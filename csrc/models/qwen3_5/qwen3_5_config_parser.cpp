@@ -123,6 +123,7 @@ Status Qwen35ConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   gdn.full_attention_interval = config_json.value("full_attention_interval", 4);
   gdn.partial_rotary_factor = qwen3_5_config->partial_rotary_factor;
   gdn.attn_output_gate = qwen3_5_config->attn_output_gate;
+  gdn.output_gate_type = qwen3_5_config->output_gate_type;
 
   // QK norm is applied before RoPE (aligned with HF).
   qwen3_5_config->enable_qk_pre_norm_before_rotary_pos = true;

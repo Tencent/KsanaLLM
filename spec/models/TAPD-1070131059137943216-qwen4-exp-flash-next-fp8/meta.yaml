@@ -1,0 +1,75 @@
+skill_version: "0.4.1"
+status: pending_verification
+complexity: XL
+work_type: feature
+subdomain: models
+cross_subdomains: [cache_manager, distributed]
+
+source:
+  type: tapd
+  id: "1070131059137943216"
+  url: "https://tapd.woa.com/tapd_fe/70131059/story/detail/1070131059137943216"
+  workspace_id: "70131059"
+  iteration_id: "1070131059002076979"
+  fetch_status: success
+  upload_status: pending
+
+tapd_sync:
+  last_synced: null
+  action: null
+  entry_type: story
+  entry_id: "1070131059137943216"
+  workspace_id: "70131059"
+  fields: []
+  artifact: null
+  skipped: user_declined
+
+execution_env:
+  coding:
+    agent: "claude-code"
+    last_active: 2026-09-07T00:00:00+08:00
+  container:
+    agent: ""
+    last_run: null
+
+models:
+  review: opus
+
+handoff:
+  pending: true
+  manifest: 2-handoff-manifest.json
+  produced_at: 2026-09-07T17:30:00+08:00
+  produced_by_commit: "eb060914463f09cd0e2f48af0f224da1ea4836c4"
+  consumed_at: null
+  consumed_by_commit: null
+
+verify_attempts: 1
+max_retries: 3
+
+artifacts:
+  clarification:      {produced_at: 2026-09-07T00:00:00+08:00, stale: false, revision: 1, produced_by_env: coding}
+  context-snapshot:   {produced_at: 2026-09-07T16:00:00+08:00, stale: false, revision: 2, produced_by_env: coding, updated_by_stages: [clarify, design]}
+  change-plan:        {produced_at: 2026-09-07T16:00:00+08:00, stale: false, revision: 1, produced_by_env: coding}
+  coding-snapshot:    {produced_at: 2026-09-07T17:30:00+08:00, stale: false, revision: 1, produced_by_env: coding}
+  verify-report:
+    compile:     {produced_at: 2026-09-11T10:30:00+08:00, stale: false, revision: 1, produced_by_env: coding, result: pass}
+    unit:        {produced_at: 2026-09-11T10:30:00+08:00, stale: false, revision: 1, produced_by_env: coding, result: pass}
+    integration: {produced_at: 2026-09-11T10:30:00+08:00, stale: false, revision: 1, produced_by_env: coding, result: blocked}
+  reviews: []
+
+knowledge_base_feedback:
+  status: not_started
+  proposal_count: 0
+  applied_at: null
+
+status_history:
+  - {status: draft, at: 2026-09-07T00:00:00+08:00, by: /ai-clarify, env: coding, reason: "初次澄清：Qwen3.8-Flash-Next-FP8 (Qwen4-Exp) 适配"}
+  - {status: designing, at: 2026-09-07T16:00:00+08:00, by: /ai-design, env: coding, reason: "代码投影：产出 1-change-plan.md（3 阶段 P0/P1/P2 + 12 测试点），反向回写澄清 §K"}
+  - {status: pending_verification, at: 2026-09-07T17:30:00+08:00, by: /ksanallm-model-adaptation, env: coding, reason: "Phase A 骨架完成：新目录 csrc/models/qwen4_exp/ 5 文件 + 5 处 factory 注册；编译通过，qwen4_exp_config_parser_test 8/8 通过。Phase B/C 未开工（待下一轮会话）"}
+  - {status: pending_verification, at: 2026-09-07T22:00:00+08:00, by: /ksanallm-model-adaptation, env: coding, reason: "Phase B 前 3 项完成：hc_mix triton AOT 移植 + hc_combine CUDA 移植（HC=4 hs=2560 编译期实例化）+ hyper_connection_layer 骨架（Mix/Combine 双接口，unfused MTP fallback 为 stub）。layers/kernels/config_parser_test 全部编译链接通过。hc_norm (1+w) 与 unfused fallback 待下一轮补数值。"}
+  - {status: pending_verification, at: 2026-09-11T10:35:00+08:00, by: claude-code, env: coding, reason: "3-verify-report.md 产出：compile pass；unit 27/27 pass（config parser 13 + qsa_triton 7 + golden 对拍 7）；integration blocked——TP=1 真实 checkpoint 冒烟被外部 GPU 占满阻塞，config 解析与 qsa_enable=true 已验证。MTP 支持按用户指示不做。"}
+
+skipped_phases: []
+paused_from: null
+blocked_reason: null
+blocked_at: null

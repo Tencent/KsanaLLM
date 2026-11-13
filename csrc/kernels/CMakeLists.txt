@@ -47,7 +47,12 @@ if(WITH_CUDA)
     llm_kernels_nvidia_kernel_sglang_route_radix
     llm_kernels_nvidia_kernel_vllm_single_group_topk
     llm_kernels_nvidia_kernel_hpc_attention
-    llm_kernels_nvidia_kernel_hpc_moe)
+    llm_kernels_nvidia_kernel_hpc_moe
+    llm_kernels_nvidia_kernel_sglang_qwen4_exp_hc_combine
+    llm_kernels_nvidia_kernel_sglang_qwen4_exp_ple
+    llm_kernels_nvidia_kernel_sglang_qwen4_exp_qsa
+    llm_kernels_nvidia_kernel_sglang_qwen4_exp_ple
+    llm_kernels_nvidia_kernel_qsa_aux)
 
   if(TARGET llm_kernels_nvidia_kernel_humming)
     list(APPEND nvidia_kernels_LIBS llm_kernels_nvidia_kernel_humming)

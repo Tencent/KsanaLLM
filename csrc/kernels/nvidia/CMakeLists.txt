@@ -4,6 +4,14 @@ list(FILTER TRITON_SRCS EXCLUDE REGEX ".*test.cpp")
 
 find_package(CUDAToolkit REQUIRED)
 
+# Native-CUDA glue kernels (raw .cu sources; the .cpp glob above misses them).
+# A separate small target keeps the triton wrapper library free of CUDA sources.
+file(GLOB_RECURSE QSA_AUX_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/qsa_aux_kernels.cu)
+add_library(llm_kernels_nvidia_kernel_qsa_aux STATIC ${QSA_AUX_SRCS})
+set_property(TARGET llm_kernels_nvidia_kernel_qsa_aux PROPERTY POSITION_INDEPENDENT_CODE ON)
+set_property(TARGET llm_kernels_nvidia_kernel_qsa_aux PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+target_link_libraries(llm_kernels_nvidia_kernel_qsa_aux PUBLIC -lcudart ${CUDA_LIBRARIES})
+
 add_library(llm_kernels_nvidia_kernel_triton STATIC ${TRITON_SRCS})
 # Do not PUBLIC-link ksana_llm_libs here: cc_test/static dependents would embed the
 # whole serving stack (~4.2GB debug + CUDA fatbin per exe). Tests use cpp_test()
@@ -65,6 +73,42 @@ cpp_test(triton_wrapper_test SRCS ${TRITON_WRAPPER_TEST_SRCS} DEPS
 if(TARGET triton_wrapper_test)
   target_compile_definitions(triton_wrapper_test PRIVATE
     "TRITON_KERNEL_PATH=\"${TRITON_KERNEL_PATH}\"")
+endif()
+
+# QSA golden producer: dumps inputs + outputs of the native-CUDA glue kernels
+# and QsaFastTopk under $QSA_GOLDEN_DIR; tools/qsa_golden_check.py is the oracle.
+set(QSA_AUX_KERNELS_TEST_SRCS qsa_aux_kernels_test.cpp)
+cpp_test(qsa_aux_kernels_test SRCS ${QSA_AUX_KERNELS_TEST_SRCS} DEPS
+    llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_qsa_aux llm_kernels_nvidia_kernel_triton
+    LIBS ${TORCH_LIBRARIES})
+if(TARGET qsa_aux_kernels_test)
+  target_compile_definitions(qsa_aux_kernels_test PRIVATE
+    "TRITON_KERNEL_PATH=\"${TRITON_KERNEL_PATH}\"")
+  target_include_directories(qsa_aux_kernels_test PRIVATE ${CMAKE_SOURCE_DIR})
+endif()
+
+# QSA indexer-prep differential test: the fused q_prep / k_compress kernels vs
+# the eager SGLang chain recomputed on the host (norm/rope/mean step by step,
+# bf16 rounding at every op boundary).
+set(QSA_INDEXER_TEST_SRCS qsa_indexer_test.cpp)
+cpp_test(qsa_indexer_test SRCS ${QSA_INDEXER_TEST_SRCS} DEPS
+    llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_sglang_qwen4_exp_qsa
+    LIBS ${TORCH_LIBRARIES})
+if(TARGET qsa_indexer_test)
+  target_include_directories(qsa_indexer_test PRIVATE ${CMAKE_SOURCE_DIR})
+endif()
+
+# QSA AOT triton / tilelang wrapper producer: dumps inputs + outputs of the
+# InvokeQsa* wrappers under $QSA_GOLDEN_DIR; tools/qsa_triton_golden_check.py
+# re-runs the in-tree triton / tilelang sources as the oracle.
+set(TRITON_QSA_WRAPPER_TEST_SRCS triton_qsa_wrapper_test.cpp)
+cpp_test(triton_qsa_wrapper_test SRCS ${TRITON_QSA_WRAPPER_TEST_SRCS} DEPS
+    llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_qsa_aux llm_kernels_nvidia_kernel_triton
+    LIBS ${TORCH_LIBRARIES})
+if(TARGET triton_qsa_wrapper_test)
+  target_compile_definitions(triton_qsa_wrapper_test PRIVATE
+    "TRITON_KERNEL_PATH=\"${TRITON_KERNEL_PATH}\"")
+  target_include_directories(triton_qsa_wrapper_test PRIVATE ${CMAKE_SOURCE_DIR})
 endif()
 
 if(HAS_SM90 OR HAS_SM90A)

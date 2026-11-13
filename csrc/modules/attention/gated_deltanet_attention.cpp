@@ -7,6 +7,9 @@
 #include <fmt/core.h>
 
 #include <atomic>
+#include <memory>
+#include <string>
+#include <vector>
 
 #include "cache_manager/cache_layout/gdn_block_layout.h"
 #include "device/device_utils.h"
@@ -155,6 +158,7 @@ GatedDeltaNetAttention::GatedDeltaNetAttention(int layer_idx, LayerCreationConte
   params.head_v = gdn.head_v_dim;
   params.conv_kernel_size = gdn.conv_kernel_dim;
   params.chunk_size = kGdnChunkSize;
+  params.output_gate_type = gdn.output_gate_type;
   params.conv1d_weight = conv1d_weight_;
   params.A_log = A_log_;
   params.dt_bias = dt_bias_;

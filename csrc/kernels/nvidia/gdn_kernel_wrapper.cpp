@@ -314,7 +314,9 @@ void InvokeGdnRmsNormGated(GdnRmsNormGatedParams& params, cudaStream_t stream) {
   void* dead_ptr = x;
   auto rng_args =
       TritonArgs(&x, &y, &w_ptr, &dead_ptr, &z, &dead_ptr, &rstd, &stride_v, &stride_v, &stride_v, &M, &eps);
-  const GdnKeyMap rng_map = GdnRmsNormGatedKeys(params.head_v);
+  // ACT 由 config.output_gate_type 决定（Qwen3.5/3.6=swish，Qwen4Exp=sigmoid），
+  // 无对应 cubin 时由 TritonWrapper 报错。
+  const GdnKeyMap rng_map = GdnRmsNormGatedKeys(params.head_v, params.activation);
   const size_t rng_grid_x = DivRoundUp(static_cast<size_t>(M), static_cast<size_t>(4));
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("rmsnorm_gated_kernel", rng_args.data(), rng_map,
                                                               rng_grid_x, 1, 1, stream, kGdnAllowPdl);
@@ -435,7 +437,7 @@ void InvokeGdnPackedDecode(GdnPackedDecodeParams& params, const GdnKernelDims& d
       static_cast<size_t>(params.num_tokens) * dims.num_value_heads, 1, stream, kGdnAllowPdl, /*block_x=*/32);
 }
 
-Status CheckGdnKernelsAvailable(const GdnKernelDims& dims) {
+Status CheckGdnKernelsAvailable(const GdnKernelDims& dims, const std::string& activation) {
   struct KernelProbe {
     std::string base_name;
     GdnKeyMap keys;
@@ -451,7 +453,7 @@ Status CheckGdnKernelsAvailable(const GdnKernelDims& dims) {
       {"gdn_recompute_w_u_fwd_kernel", GdnChunkWyFastKeys(dims)},
       {"gdn_chunk_gated_delta_rule_fwd_kernel_h_blockdim64", GdnChunkHKeys(dims)},
       {"chunk_fwd_kernel_o", GdnChunkOKeys(dims)},
-      {"rmsnorm_gated_kernel", GdnRmsNormGatedKeys(dims.head_v)},
+      {"rmsnorm_gated_kernel", GdnRmsNormGatedKeys(dims.head_v, activation)},
   };
   // decode 分支选择与 ForwardTDecode 的 state_versions 判定保持一致。
   if (dims.state_versions > 1) {

@@ -109,12 +109,17 @@ inline GdnKeyMap GdnChunkOKeys(const GdnKernelDims& dims) {
           {"S", std::to_string(kGdnNormS3)},           {"compute_type", "BF16"}};
 }
 
-inline GdnKeyMap GdnRmsNormGatedKeys(int head_v) {
-  return {{"N", std::to_string(head_v)},     {"BN", std::to_string(kGdnNormBN)},
-          {"R", std::to_string(kGdnNormR)},  {"W", std::to_string(kGdnNormW)},
-          {"S", std::to_string(kGdnNormS3)}, {"HB", "0"},
-          {"HZ", "1"},                       {"NBG", "1"},
-          {"RMS", "1"},                      {"ACT", "swish"},
+inline GdnKeyMap GdnRmsNormGatedKeys(int head_v, const std::string& activation = "swish") {
+  return {{"N", std::to_string(head_v)},
+          {"BN", std::to_string(kGdnNormBN)},
+          {"R", std::to_string(kGdnNormR)},
+          {"W", std::to_string(kGdnNormW)},
+          {"S", std::to_string(kGdnNormS3)},
+          {"HB", "0"},
+          {"HZ", "1"},
+          {"NBG", "1"},
+          {"RMS", "1"},
+          {"ACT", activation},
           {"compute_type", "BF16"}};
 }
 

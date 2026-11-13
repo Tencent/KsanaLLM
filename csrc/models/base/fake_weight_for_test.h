@@ -348,8 +348,14 @@ class FakeMoeLayersWeight : public FakeWeight {
                      location);
         CreateWeight(layer_prefix + ".mlp.shared_expert.down_proj.weight", {shared_expert_inter_size, hidden_size},
                      dtype, location);
-        // shared_expert_gates_
-        CreateWeight(layer_prefix + ".mlp.shared_expert_gate.weight", {1, hidden_size}, dtype, location);
+        // shared_expert_gates_: MatMulLayer runs CUBLAS_OP_N and derives the
+        // output shape from weight.shape[1], so the gate weight must be stored
+        // transposed as [in, out] = [hidden_size, 1], the same layout the
+        // production loaders produce (they Permute2D the HF [1, hidden] tensor).
+        // Keeping the HF layout here makes the gate GEMM emit
+        // [num_tokens, hidden_size] and overrun share_gating_buffer_, which is
+        // only [max_token_num, 1].
+        CreateWeight(layer_prefix + ".mlp.shared_expert_gate.weight", {hidden_size, 1}, dtype, location);
       }
     } else {
       // mlp_gate_proj_

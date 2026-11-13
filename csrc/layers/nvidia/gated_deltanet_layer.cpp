@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <string_view>
@@ -74,6 +75,7 @@ Status GatedDeltaNetLayer::Init(const std::vector<std::any>& parameters, const R
   head_v_ = params.head_v;
   conv_kernel_size_ = params.conv_kernel_size;
   chunk_size_ = params.chunk_size;
+  output_gate_type_ = params.output_gate_type;
 
   conv1d_weight_ = params.conv1d_weight;
   A_log_ = params.A_log;
@@ -100,7 +102,7 @@ Status GatedDeltaNetLayer::Init(const std::vector<std::any>& parameters, const R
   // AOT cubin 存在性检查：当前 dims 没有对应 triton kernel 时立刻报错退出，
   // 避免拖到首次 forward 才在 InvokeTritonKernel 内抛错（分支选择与
   // ForwardTDecode 的 state_versions 判定一致）。
-  STATUS_CHECK_RETURN(CheckGdnKernelsAvailable(Dims()));
+  STATUS_CHECK_RETURN(CheckGdnKernelsAvailable(Dims(), output_gate_type_));
 
   // vLLM causal_conv1d_fwd_kernel uses weight[..., KW-1] for current token,
   // matching PyTorch Conv1d convention directly.  Do NOT flip.
@@ -306,7 +308,9 @@ Status GatedDeltaNetLayer::ForwardT(const GdnPrefillInputs& inputs, bfloat16* ga
 
     // [B,T,H] chunk-local cumsum（kkt G=1 / wy_fast / chunk_h 的 g 契约）。
     // 免预零：varlen 边界由 cu_seqlens 约束，tail 行不被下游消费。
+
     InvokeGdnChunkCumsum(chk, dims, stream);
+
 
     // kkt G=1: A = K^T@K * exp(g_i - g_j)（g 为 chunk-local cumsum）。
     // kkt 内核 b_A 寄存器零初始化 + 全块覆盖 store（上三角显式置 0）→ A 免预零。
@@ -334,7 +338,7 @@ Status GatedDeltaNetLayer::ForwardT(const GdnPrefillInputs& inputs, bfloat16* ga
     InvokeGdnChunkO(chk, dims, stream);
   }
 
-  // RMSNormGated — RMSNorm(o_delta) * SiLU(z)。输出写到调用方传入的 gated_o。
+  // RMSNormGated — RMSNorm(o_delta) * act(z)（act=output_gate_type）。输出写到调用方传入的 gated_o。
   {
     GdnRmsNormGatedParams rng;
     rng.x = o_delta;
@@ -346,6 +350,7 @@ Status GatedDeltaNetLayer::ForwardT(const GdnPrefillInputs& inputs, bfloat16* ga
     rng.stride_v = head_v_;
     rng.eps = 1e-6f;
     rng.head_v = head_v_;
+    rng.activation = output_gate_type_.c_str();
     InvokeGdnRmsNormGated(rng, stream);
   }
 
@@ -514,7 +519,7 @@ Status GatedDeltaNetLayer::ForwardTDecode(const GdnDecodeInputs& inputs, bfloat1
     }
   }
 
-  // RMSNormGated (in-place, x=y=gated_o)。输出 gated_o 视图交 module 做 out_proj。
+  // RMSNormGated (in-place, x=y=gated_o, act=output_gate_type)。输出 gated_o 视图交 module 做 out_proj。
   {
     GdnRmsNormGatedParams rng;
     rng.x = gated_o_out;
@@ -526,6 +531,7 @@ Status GatedDeltaNetLayer::ForwardTDecode(const GdnDecodeInputs& inputs, bfloat1
     rng.stride_v = head_v_;
     rng.eps = 1e-6f;
     rng.head_v = head_v_;
+    rng.activation = output_gate_type_.c_str();
     InvokeGdnRmsNormGated(rng, stream);
   }
 

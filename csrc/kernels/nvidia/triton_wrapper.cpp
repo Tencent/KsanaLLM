@@ -5,11 +5,16 @@
 #include "kernels/nvidia/triton_args.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdlib>
-#include <filesystem>
+#include <filesystem>  // NOLINT
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -154,6 +159,22 @@ TritonWrapper::TritonWrapper() {
       "IBH", "L2N", "VAR", "CB", "SPEC", "KDA", "W",    "S",   "compute_type", "SSM"};
 
   kernel_key_map_["moe_fused_mul_sum_kernel"] = {"is_ep", "top_k", "size", "BLOCK_M", "BLOCK_K"};
+
+  // Qwen4-Exp HyperConnection fused mix (persistent 1 CTA/SM).
+  // Constexpr keys: HC (branches), HS (per-branch hidden), LOWRANK.
+  // BLOCK_N/K/J/R and ROWS are hardcoded upstream (kernel targets bs<=16 decode),
+  // so they aren't part of the AOT variant key.
+  kernel_key_map_["_hc_mix_persistent_kernel"] = {"HC", "HS", "LOWRANK"};
+
+  // Qwen4-Exp PLE ngram hash (triton AOT). The constexpr geometry
+  // (NGRAM_SIZE=3, HEADS_PER_NGRAM=8, NGRAM_HEADS=16, BLOCK_SIZE=256) is fixed
+  // by the model config family, so no keys participate in the AOT variant key.
+  kernel_key_map_["_qwen4_ngram_hash_kernel"] = {};
+}
+
+TritonWrapper::TritonWrapper(std::unordered_map<std::string, std::vector<std::string>> kernel_key_map)
+    : kernel_key_map_(std::move(kernel_key_map)) {
+  InitKernelsDir();
 }
 
 void TritonWrapper::InitKernelsDir() {
@@ -829,6 +850,110 @@ INVOKE_HUMMING_MOE_FUSED_MUL_SUM(float);
 INVOKE_HUMMING_MOE_FUSED_MUL_SUM(half);
 INVOKE_HUMMING_MOE_FUSED_MUL_SUM(__nv_bfloat16);
 #undef INVOKE_HUMMING_MOE_FUSED_MUL_SUM
+
+namespace {
+
+// SM count of one device, read once. Used by the persistent kernels whose grid
+// must equal the SM count.
+int GetDeviceMultiProcessorCount(int device_id) {
+  constexpr int kMaxDevices = 16;
+  static std::array<std::atomic<int>, kMaxDevices> cached{};
+  if (device_id < 0 || device_id >= kMaxDevices) {
+    int count = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device_id));
+    return count;
+  }
+  int count = cached[device_id].load(std::memory_order_relaxed);
+  if (count == 0) {
+    CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device_id));
+    cached[device_id].store(count, std::memory_order_relaxed);
+  }
+  return count;
+}
+
+}  // namespace
+
+template <typename T>
+void TritonWrapper::InvokeHcMix(const T* hyper_input_normed, const T* w_down, const T* w_up, float* t_raw,
+                                int32_t* counters, T* output, int rows, int hc, int hs, int lowrank,
+                                cudaStream_t stream) {
+  // The persistent kernel is launched with grid = num_ctas = (SM count on the
+  // running device). This must match the num_ctas value baked into the kernel
+  // args because the kernel uses it for grid barriers.
+  std::string kernel_name = "_hc_mix_persistent_kernel";
+
+  int device_id = 0;
+  CUDA_CHECK(cudaGetDevice(&device_id));
+  // cudaGetDeviceProperties costs ~2.6 ms per call on this driver and this
+  // runs twice per decoder layer, so read just the SM count and cache it per
+  // device. cudaDeviceGetAttribute is ~0.03 us.
+  int num_ctas = GetDeviceMultiProcessorCount(device_id);
+
+  // Kernel non-constexpr runtime args (order matches python signature):
+  //   x_ptr, w_down_ptr, w_up_ptr, t_raw_ptr, out_ptr, counters_ptr,
+  //   K, LOWRANK, HS, num_rows, num_ctas, inv_hc
+  int K = hc * hs;
+  int LOWRANK = lowrank;
+  int HS = hs;
+  int num_rows = rows;
+  float inv_hc = 1.0f / static_cast<float>(hc);
+
+  void* x_ptr = const_cast<T*>(hyper_input_normed);
+  void* w_down_ptr = const_cast<T*>(w_down);
+  void* w_up_ptr = const_cast<T*>(w_up);
+  void* t_raw_ptr = t_raw;
+  void* out_ptr = output;
+  void* counters_ptr = counters;
+
+  auto args = TritonArgs(&x_ptr, &w_down_ptr, &w_up_ptr, &t_raw_ptr, &out_ptr, &counters_ptr, &K, &LOWRANK, &HS,
+                        &num_rows, &num_ctas, &inv_hc);
+
+  std::unordered_map<std::string, std::string> map = {{"HC", ConvertToString(hc)},
+                                                      {"HS", ConvertToString(hs)},
+                                                      {"LOWRANK", ConvertToString(lowrank)}};
+
+  // Persistent kernel: 1 CTA per SM, grid barriers coordinate the phases.
+  size_t grid_x = static_cast<size_t>(num_ctas);
+  // Programmatic dependent launch is not supported by this kernel (uses
+  // device-scope atomics for its own grid barrier).
+  InvokeTritonKernel(kernel_name, args.data(), map, grid_x, 1, 1, stream, /*allow_pdl=*/false);
+}
+
+#define INVOKE_HC_MIX(T)                                                                                          \
+  template void TritonWrapper::InvokeHcMix<T>(const T* hyper_input_normed, const T* w_down, const T* w_up,        \
+                                              float* t_raw, int32_t* counters, T* output, int rows, int hc,      \
+                                              int hs, int lowrank, cudaStream_t stream)
+INVOKE_HC_MIX(half);
+INVOKE_HC_MIX(__nv_bfloat16);
+#undef INVOKE_HC_MIX
+
+void TritonWrapper::InvokePleNgramHash(const int64_t* contexts, const int64_t* multipliers,
+                                       const int64_t* vocab_sizes, const int64_t* offsets, int64_t* output,
+                                       int num_outputs, int32_t eos_token_id, cudaStream_t stream) {
+  // Runtime (non-constexpr) arg order matches the python signature:
+  //   contexts_ptr, multipliers_ptr, vocab_sizes_ptr, offsets_ptr, output_ptr,
+  //   num_outputs, eos_token_id
+  std::string kernel_name = "_qwen4_ngram_hash_kernel";
+
+  void* ctx_ptr = const_cast<int64_t*>(contexts);
+  void* mul_ptr = const_cast<int64_t*>(multipliers);
+  void* voc_ptr = const_cast<int64_t*>(vocab_sizes);
+  void* off_ptr = const_cast<int64_t*>(offsets);
+  void* out_ptr = output;
+  int32_t num_out = num_outputs;
+  int32_t eos = eos_token_id;
+
+  auto args = TritonArgs(&ctx_ptr, &mul_ptr, &voc_ptr, &off_ptr, &out_ptr, &num_out, &eos);
+
+  // Fixed geometry, single AOT variant: no constexpr keys.
+  std::unordered_map<std::string, std::string> map = {};
+
+  // The kernel processes BLOCK_SIZE=256 outputs per program; block dim comes
+  // from the recorded num_warps=4 (128 threads).
+  size_t grid_x = static_cast<size_t>(CeilDiv(num_outputs, 256));
+  InvokeTritonKernel(kernel_name, args.data(), map, grid_x, 1, 1, stream, /*allow_pdl=*/false);
+}
+#undef INVOKE_HC_MIX
 
 template <typename T>
 void TritonWrapper::InvokeFusedBatchedMoeKernel(void* a, void* b, void* c, void* expert_num_tokens, void* a_scale,

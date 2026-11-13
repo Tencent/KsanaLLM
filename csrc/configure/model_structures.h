@@ -412,6 +412,9 @@ struct GdnConfig {
   int full_attention_interval = 4;
   float partial_rotary_factor = 0.25f;
   bool attn_output_gate = true;
+  // linear_attn norm 的 gating 激活（RMSNormGated：norm(o) * act(z)），
+  // 取值 swish/silu/sigmoid/none；Qwen3.5/3.6 为 swish，Qwen4Exp 为 sigmoid。
+  std::string output_gate_type = "swish";
   // Full-attention layer indices (0-based; unlisted layers use GDN linear attention).
   std::unordered_set<uint32_t> full_attention_layers;
   bool IsFullAttentionLayer(uint32_t layer_idx) const { return full_attention_layers.count(layer_idx) > 0; }

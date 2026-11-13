@@ -963,6 +963,8 @@ TEST_F(LayerTest, BlockwiseMatMulLayerW32A32Test) {
   runtime_config.inter_data_type = TYPE_BF16;
 
   auto run_block32_case = [&](size_t n_case, size_t k_case, size_t max_m_case) {
+    // Seed 0 exercises FP8 rounding boundaries, including the TP8 K=288 case.
+    torch::manual_seed(0);
     const size_t n_g = (n_case + block_size - 1) / block_size;
     const size_t k_g = (k_case + block_size - 1) / block_size;
     Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {n_case, k_case});
@@ -1016,7 +1018,10 @@ TEST_F(LayerTest, BlockwiseMatMulLayerW32A32Test) {
       auto act_f = act.to(torch::kFloat32);
       auto act_g = act_f.view({static_cast<int64_t>(m), static_cast<int64_t>(k_g), static_cast<int64_t>(block_size)});
       auto absmax = std::get<0>(act_g.abs().max(/*dim=*/-1));
-      auto a_scale = (absmax / 448.0f).clamp_min(1e-10f);
+      // Tensor/scalar division multiplies by a rounded reciprocal in PyTorch.
+      // Use tensor/tensor division to match the CUDA quantizer's amax / 448;
+      // a one-ULP scale difference can change rounding at FP8 midpoints.
+      auto a_scale = absmax.clamp_min(1e-10f) / torch::full_like(absmax, 448.0f);
       if (compute_capacity == 120) a_scale = torch::exp2(torch::ceil(torch::log2(a_scale)));
       auto a_q = ((act_g / a_scale.unsqueeze(-1)).clamp(-448.0f, 448.0f)).to(torch::kFloat8_e4m3fn).to(torch::kFloat32);
       auto a_deq = a_q * a_scale.unsqueeze(-1);

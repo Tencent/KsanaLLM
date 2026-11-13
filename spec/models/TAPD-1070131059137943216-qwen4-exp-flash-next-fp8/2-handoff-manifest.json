@@ -1,0 +1,13 @@
+{
+  "spec_dir": "spec/models/TAPD-1070131059137943216-qwen4-exp-flash-next-fp8/",
+  "produced_by_commit": "6c8feba18009822ff722733e6eb10ef714d35bd6",
+  "produced_at": "2026-09-09T18:00:00+08:00",
+  "unit_test_targets": [
+    "qwen4_exp_config_parser_test"
+  ],
+  "integration_test_requested": false,
+  "retry_count": 0,
+  "max_retries": 3,
+  "prior_failure_summary": null,
+  "note": "Phase A + Phase B1/B2/B4v2/B5 + Phase C1 complete. Layers/kernels/models three targets build clean; full build exit 0. B2 (unfused Mix/Combine fallback) implemented: InvokeCublasGemm(CUBLAS_OP_T) x2 + 3 new post-op kernels (ple_hc_silu_scale / ple_hc_sigmoid_reshape_mean / ple_hc_combine_broadcast) co-located in qwen4_exp_hc_combine kernel dir — MTP hc=5 path forward-callable (KLLM_THROW replaced). B4v2 (real Qwen4ExpPLELayer) — earlier external agent redo: PleLayer + qwen4_exp_ple CUDA kernels + qwen4_exp_ple_triton AOT generators; MergePleShards regex/prefix corrected to real checkpoint naming .ngram_embedding.shard_N.weight, 13/13 config_parser_test PASSED. C1 skeleton (qwen4_exp_model.{h,cpp} + factory wire) — Qwen4ExpDecoderLayer wraps Qwen3_5MoeDecoderLayer with placeholder hyper_connection / PLE hooks; Qwen3_5MoeModel::CreateLayers/LayerForward widened private->protected for chain-into-base. Remaining: C2 wire hyper_connection Forward + PLE forward into decoder layer (needs weight-name plumbing), C3 QSA subsystem (T11 kernel diff + qsa_indexer_layer / qsa_mqa_attention_layer), C4 MTP hc=5 decoder + draft model, C5 qwen4_exp_test 前 N=8 层对拍. Env: DISABLE_FORCE_INSTALL_HUMMING=1 + git-url-rewrite for nlohmann/json; local skip triton cubin with DISABLE_GENERATE_TRITON_KERNEL=1 (must be removed before numerical verify — hc_mix + PLE ngram_hash cubins both need creator.py runs)."
+}

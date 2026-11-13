@@ -82,6 +82,59 @@ kernels −135/image (Qwen3-VL-8B).
 | `KLLM_DG_CACHE_DIR` | DeepGEMM JIT cache directory | `$HOME/.cache/KsanaLLM/trtllm_deepgemm_kernel_files` |
 | `KLLM_DG_NVCC_COMPILER` | DeepGEMM nvcc compiler override | Derived from `CUDA_HOME` |
 
+### `KLLM_MAX_DEVICE_BLOCKS` and the context length budget
+
+`KLLM_MAX_DEVICE_BLOCKS` caps the number of KV cache blocks the block manager
+may use. Setting it too low silently shortens the usable context, and if it is
+low enough the server stops making progress during startup.
+
+The parser applies two checks in `csrc/configure/schedule_config_parser.cpp`:
+
+* the scheduler reserves `launch_block_threshold` blocks for in-flight work, so
+  the tokens actually available are
+  `(KLLM_MAX_DEVICE_BLOCKS - launch_block_threshold) * block_token_num`
+  (`:1504`). When that is below `max_step_token_num`, the parser logs
+  `Since available device blocks are insufficient, max_step_token_num is
+  reduced from X to Y` and lowers it. This is the check that decides whether the
+  configured context length is honoured at all;
+* a request of `L` tokens must fit in the free blocks. Note that the block count
+  is not `ceil(L / block_token_num)`:
+  `PrefixCacheManager::GetRequestStepBlockNumber` uses
+  `(L + block_token_num) / block_token_num` (`cache_manager/prefix_cache_manager.cpp:114`),
+  i.e. one block more than a plain ceiling, and the scheduler reserves a further
+  `ceil(running_reqs * launch_block_threshold)` blocks on top
+  (`continuous_batching.cpp:885`, and the same check in the event-driven
+  backend).
+
+So a configuration supports `max_token_len` only when
+
+```
+KLLM_MAX_DEVICE_BLOCKS >= ceil(max_token_len / block_token_num) + launch_block_threshold
+```
+
+Note that `max_step_token_num` is reset to `max_token_len` whenever
+`split_fuse_token_num` is 0, which is the default, so lowering
+`max_step_token_num` alone does not avoid the requirement.
+
+When the budget is short, the parser also logs
+`Unable to support configured max_token_len (X), max available context length is
+Y`. The startup warmup then issues `min(max_seq_len, 2048)` tokens in steps of
+64 (`inference_engine.cpp:662`). If the largest of those requests cannot be
+admitted, the warmup request waits on `req->waiter->Wait()`, which has no
+timeout, and the service never becomes ready while the scheduler keeps logging
+`waiting_req_num=1`.
+
+Worked example: `max_token_len: 2048`, `block_token_num: 64`,
+`launch_block_threshold: 2.0` needs `32 + 2 = 34` blocks. With
+`KLLM_MAX_DEVICE_BLOCKS=32` the parser reduces `max_step_token_num` to
+`(32 - 2) * 64 = 1920` and startup hangs; with `34` it starts normally.
+
+The warmup climbs in steps of 64, so the failure is visible as the last step
+that succeeded rather than as an immediate error: with 32 blocks the executor
+prefills 64, 128, … 1920, 1984 and then stops, because 1984 tokens need
+`(1984 + 64) / 64 = 32` blocks but 2048 tokens need 33. The startup then waits
+forever on that one request.
+
 ## Humming JIT
 
 | Environment Variable | Description | Default Value |

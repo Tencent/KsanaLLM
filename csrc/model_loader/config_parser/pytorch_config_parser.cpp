@@ -87,7 +87,9 @@ Status PytorchConfigParser::GetJsonConfig(const std::string& model_dir, nlohmann
   }
 
   // Qwen3.5/3.6 VL wrapper：展平 text_config 供下游 parser 使用。
-  if (model_type == "qwen3_5" || model_type == "qwen3_5_moe") {
+  // qwen4_exp 同构（Qwen3.8-Flash-Next：architectures=Qwen4ExpForConditionalGeneration，
+  // text_config.model_type=qwen4_exp_text；quantization_config 仅在顶层）。
+  if (model_type == "qwen3_5" || model_type == "qwen3_5_moe" || model_type == "qwen4_exp") {
     if (config_json.contains("text_config")) {
       KLLM_LOG_INFO << "Flatten " << model_type << " text_config into top-level config_json";
       // FP8 量化配置与 vision_config 在顶层，须随展平回填（对齐 EnvModelConfigParser），

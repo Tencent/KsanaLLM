@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 #include <torch/script.h>
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -34,6 +35,8 @@ static thread_local std::unordered_map<std::string, std::shared_ptr<TritonKernel
 class TritonWrapper {
  public:
   TritonWrapper();
+  // Build a launcher with a dedicated set of kernel specialization keys.
+  explicit TritonWrapper(std::unordered_map<std::string, std::vector<std::string>> kernel_key_map);
   ~TritonWrapper() = default;
 
   void InitKernelsDir();
@@ -203,6 +206,31 @@ class TritonWrapper {
   template <typename T>
   void InvokeHummingMoeFusedMulSum(const void* input, const float* topk_weights, const void* topk_ids, void* output,
                                    int num_tokens, int topk, int hidden_size, bool is_ep, cudaStream_t stream);
+
+  // Qwen4-Exp HyperConnection (Gated Residual) fused Mix — persistent
+  // 1 CTA/SM triton kernel; see moe/qwen4_exp_hc_mix/hc_mix_triton.py.
+  //   hyper_input_normed : [rows, hc * hs] contiguous (already hc_norm'd upstream)
+  //   w_down             : [lowrank, hc * hs]
+  //   w_up               : [hc * hs, lowrank]
+  //   t_raw scratch      : [rows_pad=16, lowrank] fp32 (caller-owned; kernel zeroes)
+  //   counters scratch   : [3] int32 (caller-owned; kernel self-resets)
+  //   output             : [rows, hs] same dtype as hyper_input_normed
+  // hc / hs / lowrank must match one of the AOT-compiled variants (see
+  // hc_mix_creator.py::VARIANTS). rows must be <= 16 (kernel row cap).
+  template <typename T>
+  void InvokeHcMix(const T* hyper_input_normed, const T* w_down, const T* w_up, float* t_raw,
+                   int32_t* counters, T* output, int rows, int hc, int hs, int lowrank,
+                   cudaStream_t stream);
+
+  // Qwen4-Exp PLE ngram hash (triton AOT, fixed geometry); see
+  // others/sglang/main/qwen4_exp_ple_triton/ple_ngram_hash_triton.py.
+  //   contexts     : [tokens, 3] int64 window rows [prev2, prev1, cur]
+  //   multipliers  : [3] int64   vocab_sizes / offsets : [16] int64
+  //   output       : [tokens * 16] int64 per-(token, head) table row ids
+  //   eos_token_id : EOS id used for segment reset
+  void InvokePleNgramHash(const int64_t* contexts, const int64_t* multipliers, const int64_t* vocab_sizes,
+                          const int64_t* offsets, int64_t* output, int num_outputs, int32_t eos_token_id,
+                          cudaStream_t stream);
 
  private:
   std::optional<std::string> ConstructKernelName(const std::string& kernel_base_name,

@@ -12,7 +12,10 @@
 
 #include <limits>
 #include <memory>
+#include <set>
+#include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifdef ENABLE_KUNLUN
@@ -1203,7 +1206,6 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     STATUS_CHECK_RETURN(lm_head_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]));
   }
   std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
-
   // NOTE(karlluo): multiple event in nccl will cause preformance regression
   // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
   if (!context_->global->IsRunContextDecodeAndDecodeSerially() && !forwarding_context.IsGraphCapturing()) {
@@ -1215,7 +1217,6 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     forwarding_context.GetModelCommunicator()->AllGather({hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]},
                                                          hidden_buffer_tensors_0);
   }
-
   if (is_multi_token_forward && run_mode == RunMode::kMain) {
     if (UpdateResponse(forward_reqs, hidden_buffer_tensors_0[0], "logits")) {
       StreamSynchronize(context_->device->GetPrimaryComputeStream());

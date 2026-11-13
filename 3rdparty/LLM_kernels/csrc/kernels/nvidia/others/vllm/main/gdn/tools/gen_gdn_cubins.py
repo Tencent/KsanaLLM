@@ -81,14 +81,15 @@ def _universal_cmds(dts=None):
         if dts and dt not in dts:
             continue
         # 仅 W4（launch test 与生产 prefill/decode 共用此配置；W1 无调用方）。
-        name = (f"rmsnorm_gated_kernel_N_128_BN_128_R_4_W_4_S_3_"
-                f"HB_0_HZ_1_NBG_1_RMS_1_ACT_swish_compute_type_{dt}.cubin")
-        cmds.append((
-            f"{PY} {GDN}/cubin_gen/rmsnorm_gated.py --output_dir {OUT} "
-            f"--N 128 --BLOCK_N 128 --ROWS_PER_BLOCK 4 --num_warps 4 "
-            f"--num_stages 3 --HAS_BIAS False --HAS_Z True --NORM_BEFORE_GATE True "
-            f"--IS_RMS_NORM True --ACTIVATION swish --compute_type {dt}",
-            _path(name)))
+        for activation in ("swish", "sigmoid"):
+            name = (f"rmsnorm_gated_kernel_N_128_BN_128_R_4_W_4_S_3_"
+                    f"HB_0_HZ_1_NBG_1_RMS_1_ACT_{activation}_compute_type_{dt}.cubin")
+            cmds.append((
+                f"{PY} {GDN}/cubin_gen/rmsnorm_gated.py --output_dir {OUT} "
+                f"--N 128 --BLOCK_N 128 --ROWS_PER_BLOCK 4 --num_warps 4 "
+                f"--num_stages 3 --HAS_BIAS False --HAS_Z True --NORM_BEFORE_GATE True "
+                f"--IS_RMS_NORM True --ACTIVATION {activation} --compute_type {dt}",
+                _path(name)))
     return cmds
 
 

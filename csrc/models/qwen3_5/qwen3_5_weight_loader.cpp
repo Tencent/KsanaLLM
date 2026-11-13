@@ -9,7 +9,7 @@
 #endif
 
 #include <cstdint>
-#include <cstring>
+#include <string>
 
 #include "device/device_types.h"
 #include "device/device_utils.h"

@@ -4,6 +4,8 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <string>
 #include <vector>
 
 #include "layers/base_layer.h"
@@ -34,6 +36,7 @@ struct GdnAttentionLayerParameters : public BaseLayerParameters {
   int conv_slot_bytes = 0;         // 单 slot conv 字节
   int conv_slot_stride_elems = 0;  // ConvSlotStride / sizeof(uint16_t)
   int rec_row_stride_elems = 0;    // RecRowStride / sizeof(uint16_t)（池恒 bf16）
+  std::string output_gate_type = "swish";  // linear_attn norm gating 激活（GdnConfig）
   Tensor conv1d_weight;
   Tensor A_log;
   Tensor dt_bias;
@@ -139,6 +142,7 @@ class GatedDeltaNetLayer : public BaseLayer {
   int head_v_ = 128;            // V  — linear_value_head_dim
   int conv_kernel_size_ = 4;    // KW — linear_conv_kernel_dim
   int chunk_size_ = 64;         // BT — chunk size for chunk-wise delta rule
+  std::string output_gate_type_ = "swish";  // norm gating 激活（kernel 名 key ACT）
   int hidden_size_ = 1024;      // Overridden by Init()
   int max_step_token_num_ = 0;  // From RuntimeConfig::max_step_token_num at Init.
   int max_batch_size_ = 0;      // workspace margin (batch-scheduler metadata), not state layout.

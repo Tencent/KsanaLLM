@@ -74,7 +74,10 @@ class Qwen35MoeModel : public CommonModel {
                   std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
   ~Qwen35MoeModel() = default;
 
- private:
+ protected:
+  // Widened from private to protected so Qwen4ExpModel can chain into the base
+  // decoder's CreateLayers/LayerForward while its own wrapper adds the hyper
+  // connection / PLE / QSA extensions on top.
   Status CreateLayers(LayerCreationContext& creation_context,
                       ModelCreationConfig& model_creation_config) override;
 
@@ -84,7 +87,6 @@ class Qwen35MoeModel : public CommonModel {
   // GDN state slot 池（KimiK3/KimiLinear 同款，复用通用 CompressorSlotResource）。
   void RegisterInflightResources(InflightResourceManager& mgr) override;
 
- protected:
   using CommonModel::GetHiddenUnitBufferTensors;
 
   // GDN 专属 meta（slot / cu_seqlens / spec / prefill kernel 元数据）。

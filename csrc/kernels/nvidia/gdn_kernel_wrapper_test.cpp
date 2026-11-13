@@ -267,6 +267,22 @@ TEST_F(GdnKernelCheckTest, PassesWhenAllNonSpecArtifactsPresent) {
   EXPECT_TRUE(CheckGdnKernelsAvailable(MakeDims()).OK());
 }
 
+TEST_F(GdnKernelCheckTest, RequiresConfiguredActivationArtifact) {
+  WriteAll(CommonArtifactNames());
+  WriteAll(NonSpecDecodeArtifactNames());
+  EXPECT_FALSE(CheckGdnKernelsAvailable(MakeDims(), "sigmoid").OK());
+
+  const std::string swish =
+      "rmsnorm_gated_kernel_N_128_BN_128_R_4_W_4_S_3_HB_0_HZ_1_NBG_1_RMS_1_ACT_swish_compute_type_BF16";
+  const std::string sigmoid =
+      "rmsnorm_gated_kernel_N_128_BN_128_R_4_W_4_S_3_HB_0_HZ_1_NBG_1_RMS_1_ACT_sigmoid_compute_type_BF16";
+  for (const char* ext : {".cubin", ".json"}) {
+    fs::rename(root_ / "gdn" / (swish + ext), root_ / "gdn" / (sigmoid + ext));
+  }
+  EXPECT_TRUE(CheckGdnKernelsAvailable(MakeDims(), "sigmoid").OK());
+  EXPECT_FALSE(CheckGdnKernelsAvailable(MakeDims()).OK());
+}
+
 TEST_F(GdnKernelCheckTest, FailsWhenOneCubinMissing) {
   WriteAll(CommonArtifactNames());
   WriteAll(NonSpecDecodeArtifactNames());

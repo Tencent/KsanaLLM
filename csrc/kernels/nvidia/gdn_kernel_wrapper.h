@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 #include "device/device_types.h"
 #include "utils/status.h"
@@ -63,7 +64,7 @@ GdnWorkspaceLayout BuildGdnWorkspaceLayout(void* base, const GdnKernelDims& dims
 // Init 期 AOT cubin 存在性检查：按当前 dims（state_versions>1 走 spec decode
 // 分支，否则 packed_decode）枚举该 layer 将用到的全部 triton kernel，任一
 // cubin/json 缺失即返回错误，避免拖到首次 forward 才在 InvokeTritonKernel 抛错。
-Status CheckGdnKernelsAvailable(const GdnKernelDims& dims);
+Status CheckGdnKernelsAvailable(const GdnKernelDims& dims, const std::string& activation = "swish");
 
 // ── prefill 六链 ──────────────────────────────────────────────────────────
 
@@ -135,7 +136,8 @@ void InvokeGdnChunkWyFast(GdnChunkKernelParams& params, const GdnKernelDims& dim
 void InvokeGdnChunkH(GdnChunkKernelParams& params, const GdnKernelDims& dims, cudaStream_t stream);
 void InvokeGdnChunkO(GdnChunkKernelParams& params, const GdnKernelDims& dims, cudaStream_t stream);
 
-// RMSNorm(o_delta) * SiLU(z)，行数 M = num_tokens * num_value_heads。
+// RMSNorm(o_delta) * act(z)（act 由 activation 指定），行数 M = num_tokens *
+// num_value_heads。
 struct GdnRmsNormGatedParams {
   const void* x = nullptr;
   void* y = nullptr;
@@ -146,6 +148,8 @@ struct GdnRmsNormGatedParams {
   int stride_v = 0;
   float eps = 1e-6f;
   int head_v = 0;  // kernel 名 key（N）
+  // kernel 名 key（ACT）：swish/silu/sigmoid/none（须有对应编译产物）。
+  const char* activation = "swish";
 };
 void InvokeGdnRmsNormGated(GdnRmsNormGatedParams& params, cudaStream_t stream);
 

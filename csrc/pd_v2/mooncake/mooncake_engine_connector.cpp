@@ -199,7 +199,12 @@ Status MooncakeEngineConnector::Shutdown() {
   // workers parked in a blocking AcquireSlots are woken further down by
   // PeerCredits::Shutdown (before the join) so this can't hang on a
   // stuck/full peer.
-  submit_stop_.store(true);
+  {
+    // Serialize the stop predicate with the workers' check-and-wait so an
+    // idle worker cannot miss the shutdown notification and block join().
+    std::lock_guard<std::mutex> lk(submit_mu_);
+    submit_stop_.store(true);
+  }
   submit_cv_.notify_all();
 
   poller_stop_.store(true);

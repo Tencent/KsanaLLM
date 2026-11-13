@@ -20,6 +20,7 @@ file(GLOB_RECURSE models_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_moe/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5_moe/*.cpp
+  ${PROJECT_SOURCE_DIR}/csrc/models/qwen4_exp/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/internlm2/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/internlmxcomposer2/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v3/*.cpp
@@ -126,6 +127,8 @@ if(WITH_STANDALONE_TEST)
   cpp_test(qwen3_5_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5/qwen3_5_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(qwen3_5_moe_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5_moe/qwen3_5_moe_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(qwen3_moe_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_moe/qwen3_moe_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(qwen4_exp_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen4_exp/qwen4_exp_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(qwen4_exp_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen4_exp/qwen4_exp_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   # cpp_test(expert_para_weight_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/common_moe/common_moe_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS}  LIBS ${MODELS_TEST_LIBS})
   # cpp_test(llama_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/llama/llama_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS} ${TORCH_LIBRARIES})
   # cpp_test(simple_decoder_layer_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/common/simple_decoder_layer_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
@@ -142,6 +145,16 @@ if(WITH_STANDALONE_TEST)
   if(WITH_CUDA)
     cpp_test(qwen3_5_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5/qwen3_5_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(qwen3_5_moe_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5_moe/qwen3_5_moe_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    # Use distinct GPU-forward target names: CI caches the old smoke-test names
+    # as CPU-only. New targets enter its GPU queue and are probed for card count.
+    cpp_test(qwen4_exp_gpu_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen4_exp/qwen4_exp_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(qwen4_exp_qsa_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen4_exp/qwen4_exp_qsa_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(qwen4_exp_ple_weight_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen4_exp/qwen4_exp_ple_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    # 每个二进制只放一个"建 env + 跑真模型 forward"的用例：同一进程里第二次
+    # InitializeTestEnvironment 之后 forward 会踩非法访存（实测 Qwen4-Exp 的
+    # 两个 env 用例同进程必然崩第二次，与用例内容无关），故 PLE forward 测试
+    # 独立成二进制。
+    cpp_test(qwen4_exp_ple_gpu_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen4_exp/qwen4_exp_dispatch_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(qwen_deepstack_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen/qwen_deepstack_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(qwen_embedding_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen/qwen_embedding_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(hunyuan_turbo_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/hunyuan_turbo/hunyuan_turbo_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
