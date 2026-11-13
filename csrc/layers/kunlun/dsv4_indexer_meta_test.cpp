@@ -390,6 +390,25 @@ TEST_F(Dsv4IndexerMetaTest, PartitionPrefillOnlyClearsDecodeBucket) {
   EXPECT_EQ(Read<int64_t>(prefill.positions_tensor), (std::vector<int64_t>{2, 3, 4, 0, 1}));
 }
 
+TEST_F(Dsv4IndexerMetaTest, LaunchLimitsResetWhenBuildingTheNextForward) {
+  std::vector<ForwardRequest> requests{Request(3, 1)};
+  requests[0].kv_from_remote = true;
+  Dsv4IndexerBatchMeta prefill;
+  std::vector<Dsv4IndexerBatchMeta> decode;
+  owner_.Partition(requests, 0, prefill, decode);
+  ASSERT_EQ(decode.size(), 1u);
+  for (const auto& ratio : decode[0].ratio_metas) EXPECT_EQ(ratio.launch_batch_limit, 0);
+  decode[0].ratio_metas[0].launch_batch_limit = 159;
+  decode[0].ratio_metas[1].launch_batch_limit = 80;
+  prefill.ratio_metas[0].launch_batch_limit = 7;
+
+  owner_.ResetCursor();
+  owner_.Partition(requests, 0, prefill, decode);
+  ASSERT_EQ(decode.size(), 1u);
+  for (const auto& ratio : decode[0].ratio_metas) EXPECT_EQ(ratio.launch_batch_limit, 0);
+  for (const auto& ratio : prefill.ratio_metas) EXPECT_EQ(ratio.launch_batch_limit, 0);
+}
+
 TEST_F(Dsv4IndexerMetaTest, PartitionOtherDpGroupDecodeDoesNotCreateLocalBucket) {
   std::vector<ForwardRequest> requests{Request(2, 3), Request(3, 1)};
   requests[1].kv_from_remote = true;

@@ -28,6 +28,11 @@ struct Dsv4IndexerChunkMeta {
 struct Dsv4IndexerRatioMeta {
   uint32_t compress_ratio = 1;
 
+  // Execution cache shared by layers of this ratio within one model Forward.
+  // BindBatchViews rebuilds the batch metadata and resets it for the next Forward.
+  // Layers consume the same batch serially on the primary compute stream.
+  mutable int64_t launch_batch_limit = 0;
+
   int max_seq_kv = 0;
   std::vector<Dsv4IndexerChunkMeta> chunks;
 

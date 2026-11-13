@@ -97,7 +97,8 @@ class Dsv4IndexerLayerTest : public testing::Test {
 
   // One fixture exercises both scoring paths with real request/chunk metadata.
   void CheckForward(uint32_t ratio, const std::vector<int32_t>& final_lens, const std::vector<int>& widths = {1, 1},
-                    int split_q = 0, bool padded_table = false, int stride_padding = 0) {
+                    int split_q = 0, bool padded_table = false, int stride_padding = 0, bool shared_blocks = false,
+                    int64_t launch_limit = 0) {
     ASSERT_EQ(final_lens.size(), kRows);
     ASSERT_EQ(widths.size(), kRows);
     const size_t rows = widths[0] + widths[1];
@@ -110,14 +111,15 @@ class Dsv4IndexerLayerTest : public testing::Test {
     std::vector<int32_t> table(kRows * pages, -1), lengths, batch_indices;
     std::vector<uint16_t> query(rows * kHeads * kHeadDim, 0);
     // Include a leading unused block and a nonzero cache base; allocate only physical blocks.
-    std::vector<uint16_t> cache_data((kRows * kPages + 1) * stride_ + kHeadDim, 0);
+    const int pool_blocks = (shared_blocks ? kPages : kRows * kPages) + 1;
+    std::vector<uint16_t> cache_data(pool_blocks * stride_ + kHeadDim, 0);
     for (int r = 0; r < kRows; ++r) {
-      for (int p = 0; p < kPages; ++p) table[r * pages + p] = r * kPages + kPages - p;
+      for (int p = 0; p < kPages; ++p) table[r * pages + p] = (shared_blocks ? 0 : r * kPages) + kPages - p;
       for (int token = 0; token < kKvLen; ++token) {
         const size_t offset =
             kHeadDim + table[r * pages + token / kBlockSize] * stride_ + (token % kBlockSize) * kHeadDim;
         // Opposite strict rankings reveal request-table mixing and future-token selection.
-        const float value = (r == 0 ? token + 1 : kKvLen - token) / 128.0f;
+        const float value = (shared_blocks || r == 0 ? token + 1 : kKvLen - token) / 128.0f;
         cache_data[offset + kHeadDim - kRopeDim + 1] = kunlun_host::Fp32ToHalf<float16>(value);
       }
       auto& request = requests[r];
@@ -145,6 +147,7 @@ class Dsv4IndexerLayerTest : public testing::Test {
     owner_.Prepare(meta, context_->device->GetH2DStream());
     StreamSynchronize(context_->device->GetH2DStream());
     auto& ratio_meta = meta.ratio_metas[ratio - 1];
+    if constexpr (!kPrefill) ratio_meta.launch_batch_limit = launch_limit;
     // Zero-length rows are synthetic bypass inputs; real request rows always contain Q.
     if (std::find(final_lens.begin(), final_lens.end(), 0) != final_lens.end()) {
       ratio_meta.seq_lens_host = lengths;
@@ -155,7 +158,7 @@ class Dsv4IndexerLayerTest : public testing::Test {
     }
     meta.positions_tensor = Upload(std::vector<int64_t>(rows, 1), TYPE_INT64);
     auto* cache_ptrs = meta.layer_kv_cache_ptr_tensor.GetPtr<void*>();
-    meta.layer_kv_cache_ptr_tensor.GetPtr<int64_t>()[0] = kRows * kPages + 1;
+    meta.layer_kv_cache_ptr_tensor.GetPtr<int64_t>()[0] = pool_blocks;
     cache_ptrs[1] = nullptr;
     cache_ptrs[3] = cache.GetPtr<uint16_t>() + kHeadDim;
     cache_ptrs[2] = cache_ptrs[4] = nullptr;
@@ -197,7 +200,7 @@ class Dsv4IndexerLayerTest : public testing::Test {
       std::vector<int32_t> expected(kTopk, -1);
       const int request = batch_indices[row], count = std::min(lengths[row], kTopk);
       for (int i = 0; i < count; ++i) {
-        const int token = request == 0 && lengths[row] > kTopk ? lengths[row] - kTopk + i : i;
+        const int token = (shared_blocks || request == 0) && lengths[row] > kTopk ? lengths[row] - kTopk + i : i;
         expected[i] = table[request * pages + token / kBlockSize] * (stride_ / kAttnHeadDim) + token % kBlockSize;
       }
       std::vector<int32_t> selected(actual.begin() + 1 + row * kTopk, actual.begin() + 1 + (row + 1) * kTopk);
@@ -280,6 +283,121 @@ TEST_F(Dsv4PagedIndexerLayerTest, ShortMultiTokenRowsBypassScoring) {
 
 TEST_F(Dsv4PagedIndexerLayerTest, C2DecodeHandlesPaddedStride) {
   CheckForward(2, {2 * (kTopk + 1) + 1, 2 * kKvLen}, {6, 3}, 0, true, kAttnHeadDim);
+}
+
+TEST_F(Dsv4PagedIndexerLayerTest, SharedCachePreservesCausalTopkAcrossLaunches) {
+  // Force multiple launches even when the SDK accepts both requests at once:
+  // C1 launches one request at a time; C2 launches one independent query row.
+  constexpr int64_t kLaunchLimit = 1;
+  for (int32_t ratio : {1, 2}) {
+    for (const std::vector<int>& widths : {std::vector<int>{1, 1}, {6, 3}, {1, 6}}) {
+      SCOPED_TRACE(testing::Message() << "ratio=" << ratio << " widths=" << widths[0] << "," << widths[1]);
+      CheckForward(ratio, {ratio * (kTopk + 1) + ratio - 1, ratio * kKvLen}, widths, 0, false, 0, true, kLaunchLimit);
+    }
+  }
+}
+
+TEST_F(Dsv4PagedIndexerLayerTest, LaunchLimitIsSharedAcrossLayersWithinEachForward) {
+  // Keep the declared table width/stride to trigger the SDK's address-window
+  // rejection and batch retries. Allocate only the pages needed to score topk + 1 KV.
+  constexpr int heads = 32, block_size = 128, pages = 772, stride = 409600, kv_len = kTopk + 1;
+  constexpr int cache_pages = (kv_len + block_size - 1) / block_size;
+  constexpr int max_batch = 318;
+  RuntimeConfig config;
+  config.inter_data_type = TYPE_BF16;
+  config.max_batch_size = config.max_step_token_num = max_batch;
+  config.max_seq_len = kv_len;
+  config.attn_backend_config.block_token_num = block_size;
+  config.attn_backend_config.block_size = stride * sizeof(uint16_t);
+  RoPEScalingFactor scaling;
+  scaling.type = "default";
+  std::vector<std::any> parameters = {
+      heads,       kHeadDim,    kRopeDim, kTopk, block_size, 128,  ROPE,          10000.0f,    cos_sin_.GetPtr<void>(),
+      scaling,     max_batch,   2,        0,     2,          true, std::string(), uint32_t{1}, 0,
+      uint32_t{0}, uint32_t{0}, 1};
+  ASSERT_TRUE(layer_.Init(parameters, config, context_, 0).OK());
+  auto workspace =
+      std::make_shared<Tensor>(LOCATION_DEVICE, TYPE_BYTES, std::vector<size_t>{layer_.GetWorkspaceSize()});
+  ASSERT_TRUE(layer_.SetWorkspaceBuffer(workspace).OK());
+  PagedDsv4IndexerLayer next_layer;
+  auto next_parameters = parameters;
+  next_parameters[12] = 1;  // layer_index
+  ASSERT_TRUE(next_layer.Init(next_parameters, config, context_, 0).OK());
+  ASSERT_EQ(next_layer.GetWorkspaceSize(), workspace->GetTotalBytes());
+  ASSERT_TRUE(next_layer.SetWorkspaceBuffer(workspace).OK());
+  Tensor cache(LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(cache_pages) * stride});
+  MemsetAsync(cache.GetPtr<void>(), 0, cache.GetTotalBytes(), context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  // Exactly topk positive keys; all requests share the same physical prefix.
+  std::vector<uint16_t> block(block_size * kHeadDim, 0);
+  for (int t = 0; t < block_size; ++t) block[t * kHeadDim] = kunlun_host::Fp32ToHalf<float16>(1.f);
+  for (int p = 0; p < kTopk / block_size; ++p) {
+    Memcpy(cache.GetPtr<uint16_t>() + p * stride, block.data(), block.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE);
+  }
+  // Each batch represents a new model Forward with fresh shared metadata.
+  // Its two layers must share a limit without retaining it for the next batch.
+  for (int batch : {1, 318, 318, 1, 318, 312}) {
+    SCOPED_TRACE(batch);
+    std::vector<uint16_t> query(batch * heads * kHeadDim, 0);
+    for (int h = 0; h < batch * heads; ++h) query[h * kHeadDim] = kunlun_host::Fp32ToBf16Rounded(1.f);
+    Tensor q, weights;
+    Dsv4IndexerBatchMeta meta;
+    meta.type = Dsv4IndexerBatchMeta::Type::kDecode;
+    meta.token_num = batch;
+    meta.attn_head_dim = kAttnHeadDim;
+    meta.positions_tensor = Upload(std::vector<int64_t>(batch, 0), TYPE_INT64);
+    meta.block_table_host.resize(batch * pages);
+    for (int r = 0; r < batch; ++r) {
+      // Padded columns reference the last allocated page; visible KV uses only cache_pages.
+      for (int p = 0; p < pages; ++p) meta.block_table_host[r * pages + p] = std::min(p, cache_pages - 1);
+      meta.query_lod_host.push_back(r);
+      meta.batch_indices_host.push_back(r);
+    }
+    meta.query_lod_host.push_back(batch);
+    meta.block_table_tensor = Upload(meta.block_table_host, TYPE_INT32, {static_cast<size_t>(batch), pages});
+    meta.request_seq_lens_host.assign(batch, kv_len);
+    meta.request_seq_lens_tensor = Upload(meta.request_seq_lens_host, TYPE_INT32);
+    meta.query_lod_tensor = Upload(meta.query_lod_host, TYPE_INT32);
+    meta.batch_indices_tensor = Upload(meta.batch_indices_host, TYPE_INT32);
+    auto& ratio = meta.ratio_metas[0];
+    ASSERT_EQ(ratio.launch_batch_limit, 0);
+    ratio.max_seq_kv = kv_len;
+    ratio.seq_lens_host = meta.request_seq_lens_host;
+    ratio.seq_lens_tensor = meta.request_seq_lens_tensor;
+    meta.layer_kv_cache_ptr_tensor = Tensor(LOCATION_HOST, TYPE_INT64, {5});
+    meta.layer_kv_cache_ptr_tensor.GetPtr<int64_t>()[0] = cache_pages;
+    meta.layer_kv_cache_ptr_tensor.GetPtr<void*>()[1] = cache.GetPtr<void>();
+    meta.layer_kv_cache_ptr_tensor.GetPtr<void*>()[3] = cache.GetPtr<void>();
+    Tensor output(LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(batch), kTopk});
+    Params params{};
+    params.q = &q;
+    params.weights = &weights;
+    params.indexer_meta = &meta;
+    for (BaseLayer* current_layer : {static_cast<BaseLayer*>(&layer_), static_cast<BaseLayer*>(&next_layer)}) {
+      // Query preparation changes Q/weights, so each layer needs fresh inputs.
+      q = Upload(query, TYPE_BF16, {static_cast<size_t>(batch), heads, kHeadDim});
+      weights = Upload(std::vector<float>(batch * heads, 1.f), TYPE_FP32, {static_cast<size_t>(batch), heads});
+      const int64_t limit_before = ratio.launch_batch_limit;
+      const auto status = current_layer->Forward(params, &output);
+      ASSERT_TRUE(status.OK()) << status.ToString();
+      if (batch == 1 || limit_before > 0) {
+        EXPECT_EQ(ratio.launch_batch_limit, limit_before);
+      } else {
+        EXPECT_GT(ratio.launch_batch_limit, 0);
+        EXPECT_LT(ratio.launch_batch_limit, batch);
+      }
+      EXPECT_EQ(meta.ratio_metas[1].launch_batch_limit, 0);
+      StreamSynchronize(context_->device->GetPrimaryComputeStream());
+      std::vector<int32_t> actual(batch * kTopk), expected;
+      Memcpy(actual.data(), output.GetPtr<void>(), output.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+      for (int t = 0; t < kTopk; ++t) expected.push_back((t / block_size) * (stride / kAttnHeadDim) + t % block_size);
+      for (int r = 0; r < batch; ++r) {
+        std::vector<int32_t> selected(actual.begin() + r * kTopk, actual.begin() + (r + 1) * kTopk);
+        std::sort(selected.begin(), selected.end());
+        EXPECT_EQ(selected, expected) << "request " << r;
+      }
+    }
+  }
 }
 
 TYPED_TEST(Dsv4IndexerLayerTest, RejectsUnsupportedRatiosAndMissingMetadata) {

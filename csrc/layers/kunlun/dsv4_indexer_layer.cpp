@@ -136,25 +136,58 @@ Status ComputePagedMqaLogits(xdnn::Context* xctx, const Tensor* q, const float* 
                              const std::vector<int32_t>& cu_seq_len_end_host, int max_kv_len,
                              const PagedWorkspace& workspace, int n_heads, int head_dim, int block_size,
                              int64_t block_stride, int max_seq_q, const xdnn::VectorParam<int32_t>& q_lod,
-                             const char* what) {
+                             int64_t& cached_launch_batch_limit, const char* what) {
   const int64_t batch_num = block_table.shape[0];
   const int64_t pages = block_table.shape[1];
   KLLM_CHECK(pages > 0);
+  int64_t launch_batch_limit = cached_launch_batch_limit > 0 ? cached_launch_batch_limit : batch_num;
+  bool retrying = false;
   // C1 uses variable-length Q LODs and one final length/table per request.
   // C2 uses independent query rows with explicit compressed visible lengths.
-  xdnn::VectorParam<int32_t> context_lens = {const_cast<int32_t*>(cu_seq_len_end_host.data()),
-                                             static_cast<int>(batch_num), cu_seq_len_end->GetPtr<int32_t>()};
-  const int ret = xfa::dsa_paged_mqa_logits_strided<xbfloat16_t, float, xbfloat16_t, float, int32_t>(
-      xctx, q->GetPtr<xbfloat16_t>(), weights, kv_cache, /*k_cache_scale=*/nullptr, workspace.logits_ptr, batch_num,
-      max_seq_q, /*max_context_len=*/max_kv_len, n_heads, head_dim,
-      /*kv_head_num=*/1, context_lens, block_table.GetPtr<int32_t>(), block_size, pages, block_stride,
-      /*clean_logits=*/false, q_lod);
-  if (ret != 0) {
-    return Status(RET_INFER_FAILED,
-                  fmt::format("{}: indexer logits failed, ret={}, batch_num={}, max_q_len={}, pages={}, "
-                              "cache_ptr={}, block_size={}, block_stride={}, max_kv_len={}, heads={}, head_dim={}",
-                              what, ret, batch_num, max_seq_q, pages, static_cast<const void*>(kv_cache), block_size,
-                              block_stride, max_kv_len, n_heads, head_dim));
+  std::vector<int32_t> launch_q_lod;
+  for (int64_t first = 0; first < batch_num;) {
+    const int64_t count = std::min(launch_batch_limit, batch_num - first);
+    const int64_t q_start = q_lod.len > 0 ? q_lod.cpu[first] : first;
+    xdnn::VectorParam<int32_t> launch_lod = q_lod;
+    if (count != batch_num && q_lod.len > 0) {
+      launch_q_lod.resize(count + 1);
+      for (int64_t r = 0; r <= count; ++r) launch_q_lod[r] = q_lod.cpu[first + r] - q_start;
+      // Rebase with Q/weights/logits to retain request-local causality. This
+      // buffer relies on XFA consuming the host source before returning:
+      // XHPC 70600921's VectorParam::to_xpu uses do_host2device<SDNN>, which
+      // snapshots small LODs into launch parameters or performs a blocking copy.
+      launch_lod = {launch_q_lod.data(), static_cast<int>(count + 1), nullptr};
+    }
+    xdnn::VectorParam<int32_t> context_lens = {const_cast<int32_t*>(cu_seq_len_end_host.data()) + first,
+                                               static_cast<int>(count), cu_seq_len_end->GetPtr<int32_t>() + first};
+    const int ret = xfa::dsa_paged_mqa_logits_strided<xbfloat16_t, float, xbfloat16_t, float, int32_t>(
+        xctx, q->GetPtr<xbfloat16_t>() + q_start * n_heads * head_dim, weights + q_start * n_heads, kv_cache,
+        /*k_cache_scale=*/nullptr, workspace.logits_ptr + q_start * max_kv_len, count, max_seq_q,
+        /*max_context_len=*/max_kv_len, n_heads, head_dim, /*kv_head_num=*/1, context_lens,
+        block_table.GetPtr<int32_t>() + first * pages, block_size, pages, block_stride,
+        /*clean_logits=*/false, launch_lod);
+    if (ret == xdnn::INVALID_PARAM && count > 1) {
+      // Retry only logits with a smaller batch; Q/weights are already prepared.
+      launch_batch_limit = (count + 1) / 2;
+      retrying = true;
+      continue;
+    }
+    if (ret != 0) {
+      return Status(
+          RET_INFER_FAILED,
+          fmt::format("{}: indexer logits failed, ret={}, batch_num={}, launch_first={}, launch_batch={}, "
+                      "max_q_len={}, pages={}, cache_ptr={}, block_size={}, "
+                      "block_stride={}, max_kv_len={}, heads={}, head_dim={}",
+                      what, ret, batch_num, first, count, max_seq_q, pages, static_cast<const void*>(kv_cache),
+                      block_size, block_stride, max_kv_len, n_heads, head_dim));
+    }
+    if (retrying) {
+      // Share a successful retry with later layers of this Forward. Successful
+      // final partial launches must not lower the learned limit.
+      cached_launch_batch_limit = launch_batch_limit;
+      retrying = false;
+    }
+    first += count;
   }
   return Status();
 }
@@ -416,7 +449,7 @@ Status PagedDsv4IndexerLayer::Forward(const PagedSparseMlaIndexerParams& p, Tens
   const auto* kv_cache =
       meta.layer_kv_cache_ptr_tensor.GetPtr<xbfloat16_t*>()[1 + static_cast<size_t>(layer_index_) * 2];
 
-  // Step 4: Score the full decode bucket in one launch.
+  // Step 4: Reuse this Forward's per-ratio launch batch learned by earlier layers.
   const xdnn::VectorParam<int32_t> q_lod =
       merge ? xdnn::VectorParam<int32_t>{const_cast<int32_t*>(meta.query_lod_host.data()),
                                          static_cast<int>(meta.query_lod_host.size()),
@@ -424,7 +457,8 @@ Status PagedDsv4IndexerLayer::Forward(const PagedSparseMlaIndexerParams& p, Tens
             : xdnn::VectorParam<int32_t>{nullptr, 0, nullptr};
   STATUS_CHECK_RETURN(ComputePagedMqaLogits(xctx, p.q, p.weights->GetPtr<float>(), kv_cache, *table, scoring_lens,
                                             scoring_lens_host, max_kv_len, ws_, n_heads_, head_dim_, block_size_,
-                                            block_stride_, merge ? static_cast<int>(meta.extend_len) : 1, q_lod, what));
+                                            block_stride_, merge ? static_cast<int>(meta.extend_len) : 1, q_lod,
+                                            ratio_meta.launch_batch_limit, what));
 
   // Step 5: Select logical tokens, then map them directly into the attention cache.
   STATUS_CHECK_RETURN(SelectTopK(xctx, &ratio_meta.seq_lens_tensor, rows, max_kv_len, ws_, index_topk_, output, what));

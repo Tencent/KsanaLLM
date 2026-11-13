@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <set>
+#include <stdexcept>
 
 #include "runtime/infer_request.h"
 #include "utils/request.h"
@@ -34,7 +35,7 @@ class RecordingScheduleProcessor : public ScheduleProcessorInterface {
       req->ResetPrefillingTokens();
       auto workload = req->GetPlanningWorkload();
       const size_t cached_tokens =
-          prefix_cached && !miss_every_batch && cache_miss_batches.count(batches.size()) == 0 ? kPrefixTokens : 0;
+          prefix_cached && !miss_every_batch && cache_miss_batches.count(batches.size()) == 0 ? prefix_hit_tokens : 0;
       workload.prefill_start_offset = cached_tokens;
       workload.prefill_token_num = req->input_tokens.size() - cached_tokens;
       req->prefix_cache_hit_tokens = static_cast<int>(cached_tokens);
@@ -62,7 +63,8 @@ class RecordingScheduleProcessor : public ScheduleProcessorInterface {
   void Start() override {}
   void Stop() override {}
 
-  static constexpr size_t kPrefixTokens = 256;
+  static constexpr size_t kPrefixTokens = 512;
+  size_t prefix_hit_tokens = kPrefixTokens;
   std::vector<std::vector<Shape>> batches;
   bool prefix_cached = true;
   std::set<size_t> cache_miss_batches;
@@ -92,6 +94,15 @@ class WarmupCostProfilerTest : public ::testing::Test {
 
   WarmupCostProfiler profiler_;
   std::shared_ptr<RecordingScheduleProcessor> processor_;
+
+  void EnableEncoderReplay(size_t window) {
+    CacheManagerConfig cache_config;
+    ASSERT_TRUE(profiler_.env_->GetCacheManagerConfig(cache_config).OK());
+    cache_config.enable_swa_encoder_replay = true;
+    cache_config.sliding_window_size = window;
+    profiler_.env_->SetCacheManagerConfig(cache_config);
+    profiler_.Init(processor_, profiler_.env_);
+  }
 };
 
 TEST_F(WarmupCostProfilerTest, TargetPassSamplesEveryQueryPosition) {
@@ -200,6 +211,114 @@ TEST_F(WarmupCostProfilerTest, PersistentCacheMissesLeaveAnEmptyTableWithoutFail
   ASSERT_TRUE(profiler_.Profile().OK());
   EXPECT_EQ(processor_->batches.size(), 129);
   EXPECT_TRUE(profiler_.GetCostTable().Empty());
+}
+
+TEST_F(WarmupCostProfilerTest, EncoderReplayAcceptsWindowAdjustedPrefixHits) {
+  EnableEncoderReplay(128);
+  processor_->prefix_hit_tokens = 384;
+  processor_->prefix_cached = false;
+  ASSERT_TRUE(profiler_.Profile().OK());
+  EXPECT_EQ(processor_->batches.size(), 81);
+  EXPECT_EQ(profiler_.GetCostTable().Values().size(), 16);
+  EXPECT_EQ(processor_->batches[1].front().query_tokens, 129);
+}
+
+TEST_F(WarmupCostProfilerTest, EncoderReplayRoundsSkipDownToBlockBoundary) {
+  EnableEncoderReplay(129);
+  processor_->prefix_hit_tokens = 368;
+  ASSERT_TRUE(profiler_.ProfileOnePoint(1, 1).OK());
+  EXPECT_EQ(processor_->batches.size(), 5);
+  EXPECT_EQ(profiler_.GetCostTable().Values().size(), 1);
+}
+
+TEST_F(WarmupCostProfilerTest, EncoderReplayStillRetriesColdPrefixMisses) {
+  EnableEncoderReplay(128);
+  processor_->prefix_hit_tokens = 384;
+  processor_->cache_miss_batches = {0};
+  ASSERT_TRUE(profiler_.ProfileOnePoint(1, 1).OK());
+  EXPECT_EQ(processor_->batches.size(), 6);
+  EXPECT_EQ(profiler_.GetCostTable().Values().size(), 1);
+}
+
+TEST_F(WarmupCostProfilerTest, EncoderReplayRejectsPartialPrefixHits) {
+  EnableEncoderReplay(128);
+  processor_->prefix_hit_tokens = 368;
+  ASSERT_TRUE(profiler_.ProfileOnePoint(1, 1).OK());
+  EXPECT_EQ(processor_->batches.size(), 8);
+  EXPECT_TRUE(profiler_.GetCostTable().Empty());
+}
+
+TEST_F(WarmupCostProfilerTest, EncoderReplayPrefixMustExceedSlidingWindow) {
+  BatchSchedulerConfig config;
+  ASSERT_TRUE(profiler_.env_->GetBatchSchedulerConfig(config).OK());
+  config.max_token_len = 261;  // The sequence limit leaves no room to grow the prefix beyond 256.
+  profiler_.env_->SetBatchSchedulerConfig(config);
+  EXPECT_THROW(EnableEncoderReplay(256), std::runtime_error);
+}
+
+TEST_F(WarmupCostProfilerTest, EncoderReplayDefaultPrefixSupportsEffective256TokenBlocks) {
+  AttnBackendConfig attention;
+  attention.block_token_num = 256;
+  profiler_.env_->SetAttnBackendConfig(attention);
+  EnableEncoderReplay(128);
+  processor_->prefix_hit_tokens = 256;
+  processor_->prefix_cached = false;
+  ASSERT_TRUE(profiler_.Profile().OK());
+  EXPECT_EQ(profiler_.prefix_token_len_, 512u);
+  EXPECT_EQ(profiler_.expected_prefix_hit_tokens_, 256u);
+  EXPECT_EQ(processor_->batches.size(), 81);
+  EXPECT_EQ(profiler_.GetCostTable().Values().size(), 16);
+  EXPECT_EQ(processor_->batches[1].front().input_tokens.size(), 513u);
+  EXPECT_EQ(processor_->batches[1].front().query_tokens, 257u);
+}
+
+TEST_F(WarmupCostProfilerTest, DefaultPrefixMustExceedActualBlockSize) {
+  BatchSchedulerConfig config;
+  ASSERT_TRUE(profiler_.env_->GetBatchSchedulerConfig(config).OK());
+  config.max_token_len = 2048;
+  profiler_.env_->SetBatchSchedulerConfig(config);
+  AttnBackendConfig attention;
+  attention.block_token_num = 512;
+  profiler_.env_->SetAttnBackendConfig(attention);
+  EXPECT_THROW(profiler_.Init(processor_, profiler_.env_), std::runtime_error);
+}
+
+TEST_F(WarmupCostProfilerTest, TokenBudgetIncludesColdPrefixesAndAppendedDrafts) {
+  BatchSchedulerConfig config;
+  ASSERT_TRUE(profiler_.env_->GetBatchSchedulerConfig(config).OK());
+  config.max_step_token_num = 2 * RecordingScheduleProcessor::kPrefixTokens + 6;
+  profiler_.env_->SetBatchSchedulerConfig(config);
+  EnableEncoderReplay(128);
+  processor_->prefix_hit_tokens = 384;
+  processor_->cache_miss_batches = {0};
+  ASSERT_TRUE(profiler_.ProfileOnePoint(2, 6).OK());
+  ASSERT_EQ(processor_->batches.size(), 6u);
+  size_t cold_queries = 0;
+  for (const auto& shape : processor_->batches.front()) cold_queries += shape.query_tokens;
+  EXPECT_EQ(cold_queries, config.max_step_token_num);
+  EXPECT_EQ(profiler_.GetCostTable().Values().size(), 1u);
+
+  const size_t next_tail = profiler_.next_tail_id_;
+  ASSERT_TRUE(profiler_.ProfileOnePoint(2, 7).OK());
+  EXPECT_EQ(processor_->batches.size(), 6u);
+  EXPECT_EQ(profiler_.next_tail_id_, next_tail);
+  EXPECT_EQ(profiler_.GetCostTable().Values().size(), 1u);
+}
+
+TEST_F(WarmupCostProfilerTest, OverCapacityPointsAreSkippedWithoutAbortingSweep) {
+  BatchSchedulerConfig config;
+  ASSERT_TRUE(profiler_.env_->GetBatchSchedulerConfig(config).OK());
+  config.max_step_token_num = 2 * RecordingScheduleProcessor::kPrefixTokens + 4;
+  profiler_.env_->SetBatchSchedulerConfig(config);
+  EnableEncoderReplay(128);
+  processor_->prefix_hit_tokens = 384;
+  ASSERT_TRUE(profiler_.Profile().OK());
+  EXPECT_EQ(processor_->batches.size(), 31u);  // Warmup plus six points with five rounds each.
+  EXPECT_EQ(profiler_.GetCostTable().Values().size(), 6u);
+  int64_t ns = 0;
+  EXPECT_TRUE(profiler_.GetCostTable().Get(2, 4, ns));
+  EXPECT_FALSE(profiler_.GetCostTable().Get(2, 6, ns));
+  EXPECT_FALSE(profiler_.GetCostTable().Get(4, 4, ns));
 }
 
 }  // namespace

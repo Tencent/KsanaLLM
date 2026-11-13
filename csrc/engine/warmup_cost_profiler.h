@@ -16,6 +16,7 @@ namespace ksana_llm {
 
 // Profiles fixed batches with a shared cached prefix + one prompt query and fresh MTP drafts, using median wall time
 // of five runs after a separate untimed prefix warmup. Includes scheduling, target sampling, and the fixed draft pass.
+// With SWA encoder replay, measurements also include rebuilding the cached prefix's trailing window.
 // The measured (B, X) surface approximates workload cost; it is not a kernel-only timer.
 class WarmupCostProfiler {
  public:
@@ -42,7 +43,9 @@ class WarmupCostProfiler {
   std::shared_ptr<ScheduleProcessorInterface> schedule_processor_;
   std::shared_ptr<Environment> env_;
   size_t prefix_token_len_ = 0;
+  size_t expected_prefix_hit_tokens_ = 0;
   size_t max_batch_size_ = 0;
+  size_t max_step_token_num_ = 0;
   size_t max_decode_tokens_per_req_ = 0;
   size_t block_token_num_ = 0;
   size_t next_tail_id_ = 10000;

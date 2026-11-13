@@ -60,6 +60,7 @@ void WarmupCostProfiler::Init(std::shared_ptr<ScheduleProcessorInterface> schedu
   BatchSchedulerConfig batch_scheduler_config;
   KLLM_CHECK(env_->GetBatchSchedulerConfig(batch_scheduler_config).OK());
   max_batch_size_ = batch_scheduler_config.max_batch_size;
+  max_step_token_num_ = batch_scheduler_config.max_step_token_num;
   max_decode_tokens_per_req_ = batch_scheduler_config.max_decode_tokens_per_req;
 
   RuntimeConfig runtime_config;
@@ -67,18 +68,28 @@ void WarmupCostProfiler::Init(std::shared_ptr<ScheduleProcessorInterface> schedu
   block_token_num_ = runtime_config.attn_backend_config.block_token_num;
 
   // Keep the sampling prefix internal, block-aligned, and within the sequence limit.
-  constexpr size_t kDefaultPrefixTokens = 256;
+  constexpr size_t kDefaultPrefixTokens = 512;
   KLLM_CHECK(block_token_num_ > 0);
-  KLLM_CHECK_WITH_INFO(batch_scheduler_config.max_token_len > max_decode_tokens_per_req_ &&
-                           batch_scheduler_config.max_token_len - max_decode_tokens_per_req_ - 1 >= block_token_num_,
-                       "DSpark cost profiling requires room for a cached prefix block and a draft block");
+  KLLM_CHECK_WITH_INFO(batch_scheduler_config.max_token_len > max_decode_tokens_per_req_ + 2 * block_token_num_,
+                       "DSpark cost profiling requires room for two cached prefix blocks and a draft block");
   const size_t max_prefix_tokens = batch_scheduler_config.max_token_len - max_decode_tokens_per_req_ - 1;
-  prefix_token_len_ = std::min(std::max(kDefaultPrefixTokens, block_token_num_), max_prefix_tokens) / block_token_num_ *
-                      block_token_num_;
+  prefix_token_len_ = std::min(kDefaultPrefixTokens, max_prefix_tokens) / block_token_num_ * block_token_num_;
+  KLLM_CHECK(prefix_token_len_ > block_token_num_);
+
+  CacheManagerConfig cache_config;
+  KLLM_CHECK(env_->GetCacheManagerConfig(cache_config).OK());
+  expected_prefix_hit_tokens_ = prefix_token_len_;
+  if (cache_config.enable_swa_encoder_replay && cache_config.sliding_window_size > 0) {
+    KLLM_CHECK(prefix_token_len_ > cache_config.sliding_window_size);
+    // Encoder replay reports the skip before the rebuilt SWA window, rather than the full FA hit.
+    expected_prefix_hit_tokens_ =
+        (prefix_token_len_ - cache_config.sliding_window_size) / block_token_num_ * block_token_num_;
+  }
 
   KLLM_LOG_INFO << "WarmupCostProfiler initialized: max_batch_size=" << max_batch_size_
                 << ", max_decode_tokens_per_req=" << max_decode_tokens_per_req_
-                << ", block_token_num=" << block_token_num_ << ", prefix_token_len=" << prefix_token_len_;
+                << ", block_token_num=" << block_token_num_ << ", prefix_token_len=" << prefix_token_len_
+                << ", expected_prefix_hit_tokens=" << expected_prefix_hit_tokens_;
 }
 
 std::vector<size_t> WarmupCostProfiler::BuildBatchSizes() const {
@@ -150,12 +161,21 @@ Status WarmupCostProfiler::RunBatch(size_t batch_size, size_t total_decode_token
   result.prefix_cached = true;
   for (const auto& req : requests) {
     STATUS_CHECK_RETURN(req->finish_status);
-    result.prefix_cached &= static_cast<size_t>(req->prefix_cache_hit_tokens) == prefix_token_len_;
+    // A zero skip cannot distinguish an encoder replay hit from a cold prefix; discard both conservatively.
+    result.prefix_cached &= expected_prefix_hit_tokens_ > 0 &&
+                            static_cast<size_t>(req->prefix_cache_hit_tokens) == expected_prefix_hit_tokens_;
   }
   return Status();
 }
 
 Status WarmupCostProfiler::ProfileOnePoint(size_t batch_size, size_t total_decode_tokens) {
+  // Include seeded drafts and full prefixes so cache-miss retries also fit the token budget.
+  if (batch_size * prefix_token_len_ + total_decode_tokens > max_step_token_num_) {
+    KLLM_LOG_WARNING << "WarmupCostProfiler: skipping point exceeding cold-prefix token budget, batch_size="
+                     << batch_size << ", X=" << total_decode_tokens << ", prefix_token_len=" << prefix_token_len_
+                     << ", max_step_tokens=" << max_step_token_num_;
+    return Status();
+  }
   constexpr size_t kRounds = 5;
   constexpr size_t kMaxAttempts = kRounds + 3;
   std::vector<int64_t> elapsed_ns_vec;
