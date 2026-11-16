@@ -47,14 +47,17 @@ void AttentionMetaCreator::InitStandardSharedAttentionMeta(StandardSharedAttenti
     shared_meta.decode_group_token_capacity = max_token_num;
   }
   shared_meta.decode_rotary_mask_ones_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
-  shared_meta.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * max_table_block_num});
+  const size_t block_table_capacity =
+      attention_meta_builder_detail::GetStandardBlockTableCapacity(config_.model_config, runtime_config);
+  shared_meta.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {block_table_capacity});
+  shared_meta.block_table_capacity = shared_meta.block_table.GetElementNumber();
   if (config_.runtime_config.eagle3_step_num > 0) {
     // Draft-local cache index is always zero, so both pointer tables contain
     // one physical layer regardless of its logical execution index.
     shared_meta.eagle3_draft_kv_list =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER, {1, max_table_block_num, 2});
-    shared_meta.eagle3_draft_block_table =
-        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * max_table_block_num});
+    shared_meta.eagle3_draft_block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {block_table_capacity});
+    shared_meta.eagle3_draft_block_table_capacity = shared_meta.eagle3_draft_block_table.GetElementNumber();
     shared_meta.eagle3_draft_layer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {3});
   }
 

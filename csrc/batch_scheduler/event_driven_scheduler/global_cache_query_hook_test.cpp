@@ -8,8 +8,10 @@
 #include <memory>
 #include <vector>
 
+#include "batch_scheduler/event_driven_scheduler/continuous_batching_backend.h"
 #include "batch_scheduler/event_driven_scheduler/global_cache_query_hook.h"
 #include "batch_scheduler/event_driven_scheduler/schedule_context.h"
+#include "batch_scheduler/event_driven_scheduler/workload_balance/basic_workload_balancer.h"
 #include "batch_scheduler/global_cache_fetcher.h"
 #include "cache_manager/cache_manager_interface.h"
 #include "configure/environment.h"
@@ -538,6 +540,73 @@ TEST_F(QueryHookTest, EncoderReplaySkipUsesSharedTokenNotBlockProduct) {
   EXPECT_NE(req->GetPlanningWorkload().prefill_start_offset, 4u * 256u);
   EXPECT_EQ(req->fa_cached_token_num, 1024u);
   env->SetCacheManagerConfig(old_cfg);
+}
+
+TEST_F(QueryHookTest, PrepareRequestSanitizesDraftTokensBeforeReservingBlocks) {
+  BatchSchedulerConfig config;
+  config.enable_speculative_decoding = true;
+  config.max_vocab_size = 500;
+  config.max_token_len = 12;
+  config.max_batch_size = 4;
+  config.max_step_token_num = 128;
+  config.max_decode_tokens_per_req = 4;
+  config.max_pp_batch_num = 1;
+  hook_ = std::make_unique<GlobalCacheQueryHook>(fetcher_, config, /*hook_idx=*/0);
+
+  auto req = MakeHookTestRequest(970, 10);
+  req->input_tokens.assign(10, 1);
+  req->draft_tokens.spec = {-1, 42, 600, 43, 44, 45};
+
+  size_t observed_total_tokens = 999;
+  EXPECT_CALL(*mock_cm_, GetRequestStepBlockNumber(970, testing::_, testing::_))
+      .WillOnce([&](int64_t, size_t total_tokens, size_t) {
+        observed_total_tokens = total_tokens;
+        return 2u;
+      });
+
+  auto result = hook_->Process({req}, context_);
+  ASSERT_EQ(result.size(), 1u);
+  EXPECT_EQ(result[970].action, NextStepAction::kContinue);
+  EXPECT_EQ(req->draft_tokens.spec, (std::vector<int>{42, 43}));
+  EXPECT_EQ(observed_total_tokens, 12u);
+
+  // ContinuousBatchingBackend::ProcessPrefillingQueue (EDS prefill without GlobalCacheQueryHook)
+  // must sanitize draft_tokens.spec and pass the exact same total_tokens to GetRequestStepBlockNumber.
+  RuntimeConfig runtime_config;
+  runtime_config.attn_backend_config.block_token_num = 16;
+  ContinuousBatchingBackend backend(config, runtime_config);
+  backend.SetWorkloadBalancer(std::make_shared<BasicWorkloadBalancer>(
+      /*dp_num=*/1, config.max_batch_size, config.max_decode_tokens_per_req, config.max_step_token_num));
+
+  auto backend_req = MakeHookTestRequest(971, 10);
+  backend_req->input_tokens.assign(10, 1);
+  backend_req->draft_tokens.spec = {-1, 42, 600, 43, 44, 45};
+
+  size_t backend_observed_total_tokens = 999;
+  ON_CALL(*mock_cm_, GetUsableBlockNumber()).WillByDefault(testing::Return(64));
+  ON_CALL(*mock_cm_, GetHostFreeBlockNumber()).WillByDefault(testing::Return(64));
+  EXPECT_CALL(*mock_cm_, GetRequestStepBlockNumber(971, testing::_, testing::_))
+      .WillOnce([&](int64_t, size_t total_tokens, size_t) {
+        backend_observed_total_tokens = total_tokens;
+        return 1u;
+      });
+
+  ScheduleState schedule_state;
+  schedule_state.schedule_states.assign(1, std::vector<DpScheduleState>(1));
+  schedule_state.schedule_states[0][0].prefilling_reqs.push_back(backend_req);
+  ScheduleContext backend_context;
+  backend_context.SetDpCacheManagers(&dp_cache_managers_);
+  backend_context.SetScheduleState(&schedule_state);
+  backend_context.SetCurrentMultiBatchId(0);
+
+  auto planning_batch = std::make_shared<PlanningBatch>();
+  planning_batch->dp_batches.resize(1);
+  std::vector<std::shared_ptr<PlanningBatch>> planning_batches{planning_batch};
+  std::vector<ScheduleBackendEvent> events;
+  backend.Schedule(backend_context, planning_batches, events);
+
+  EXPECT_EQ(backend_req->draft_tokens.spec, (std::vector<int>{42, 43}));
+  EXPECT_EQ(backend_observed_total_tokens, 12u);
 }
 
 }  // namespace

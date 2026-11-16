@@ -14,6 +14,7 @@
 #include "base_strategy.h"
 #include "batch_scheduler/global_cache_put_tracker.h"
 #include "batch_scheduler/planning_workload_estimator.h"
+#include "batch_scheduler/request_admission.h"
 #include "batch_scheduler/request_finish_checker.h"
 #include "batch_scheduler/state/scheduler_tick_tok.h"
 #include "cache_manager/prefix_cache_manager.h"
@@ -880,25 +881,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
       continue;
     }
 
-    if (!req->draft_tokens.spec.empty() && !batch_scheduler_config_.enable_speculative_decoding) {
-      // Ignore draft tokens when speculative decoding is disabled
-      req->draft_tokens.spec.clear();
-    } else if (!req->draft_tokens.spec.empty()) {
-      // Filter user-provided draft tokens: drop invalid ids and cap length.
-      auto &spec = req->draft_tokens.spec;
-      std::vector<int> filtered;
-      filtered.reserve(spec.size());
-      for (const int draft_token : spec) {
-        if (draft_token < 0 || draft_token >= static_cast<int>(batch_scheduler_config_.max_vocab_size)) {
-          continue;
-        }
-        if (filtered.size() + kStepGenerateTokenNum >= dp_max_logits_num_) {
-          break;
-        }
-        filtered.push_back(draft_token);
-      }
-      spec = std::move(filtered);
-    }
+    SanitizeUserDraftTokens(*req, batch_scheduler_config_, dp_max_logits_num_);
 
     bool is_first_prefill_step = true;
     bool is_last_prefill_step = true;

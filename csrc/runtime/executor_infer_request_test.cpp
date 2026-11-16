@@ -692,4 +692,25 @@ TEST_F(ExecutorInferRequestTest, ForwardDraftFieldsStaticOnceAndPageIdsAppended)
   EXPECT_EQ(fr->draft_pool_block_num, 32);
 }
 
+TEST_F(ExecutorInferRequestTest, ForwardDraftFieldsSurviveShrinkAndRegrow) {
+  auto env = CreateIncrementalReq();
+  auto* req = env.req.get();
+  auto draft_allocator = std::make_shared<FakeDeviceBlockAllocator>(/*base_id=*/200);
+  req->draft_block_allocator_manager = std::make_shared<FakeBlockAllocatorManager>(
+      std::make_shared<FakeBlockAllocatorGroup>(draft_allocator, /*device_block_num=*/32));
+
+  req->kv_cache_blocks = {100, 101, 102};
+  ForwardRequest* fr = req->GetForwardRequest(0, 0, 2);
+  ASSERT_EQ(fr->eagle3_draft_kv_page_ids, (std::vector<int32_t>{0, 2, 4}));
+
+  // Prefix-cache invalidation shrinks kv_cache_blocks; eagle3_draft_kv_page_ids must also rebuild cleanly.
+  req->kv_cache_blocks = {100};
+  fr = req->GetForwardRequest(0, 0, 2);
+  EXPECT_EQ(fr->eagle3_draft_kv_page_ids, (std::vector<int32_t>{0}));
+
+  req->kv_cache_blocks = {100, 105};
+  fr = req->GetForwardRequest(0, 0, 2);
+  EXPECT_EQ(fr->eagle3_draft_kv_page_ids, (std::vector<int32_t>{0, 10}));
+}
+
 }  // namespace ksana_llm

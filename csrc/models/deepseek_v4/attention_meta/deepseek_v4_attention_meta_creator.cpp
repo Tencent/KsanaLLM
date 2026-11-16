@@ -19,8 +19,12 @@ std::unique_ptr<SharedAttentionMeta> DeepSeekV4AttentionMetaCreator::CreateShare
   const RuntimeConfig& runtime_config = config_.runtime_config;
 
   meta->mla.Init(runtime_config, config_.decode_token_num_threshold, config_.rank);
-  meta->dsa.Init(runtime_config, config_.layer_num_on_node, config_.max_table_block_num, config_.max_token_num,
-                 config_.decode_token_num_threshold);
+  if (model_config.dsa != nullptr) {
+    const size_t max_blocks_per_seq =
+        attention_meta_builder_detail::ComputeMaxBlocksPerSeq(model_config, runtime_config);
+    meta->dsa.Init(runtime_config, config_.layer_num_on_node, max_blocks_per_seq, config_.max_token_num,
+                   config_.decode_token_num_threshold);
+  }
   meta->compressor.Init(runtime_config, config_.layer_num_on_node, config_.layer_start_on_node,
                         config_.block_cache_layout);
   meta->mqa.Init(runtime_config, config_.layer_num_on_node, config_.rank, config_.block_cache_layout);

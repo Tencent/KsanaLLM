@@ -236,6 +236,7 @@ ForwardRequest *ExecutorInferRequest::GetForwardRequest(size_t attn_dp_group_id_
                    << "), rebuilding kv ptrs / atb ids from scratch";
     forward_request_->kv_cache_ptrs.clear();
     forward_request_->atb_kv_cache_base_blk_ids.clear();
+    forward_request_->eagle3_draft_kv_page_ids.clear();
     synced_kv_block_ids_.assign(kv_cache_blocks.begin(), kv_cache_blocks.end());
   }
 

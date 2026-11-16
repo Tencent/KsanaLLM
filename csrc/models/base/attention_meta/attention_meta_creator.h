@@ -32,6 +32,8 @@ class AttentionMetaCreator {
     const BaseModelConfig& model_config;
     const RuntimeConfig& runtime_config;
     int layer_num_on_node;
+    // Batch-wide dense block-reference preallocation budget for KV pointer lists (kv_list),
+    // which may be physically clipped by available device memory.
     size_t max_table_block_num;
     size_t max_token_num;
     size_t decode_token_num_threshold;

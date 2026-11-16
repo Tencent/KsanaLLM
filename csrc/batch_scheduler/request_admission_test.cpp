@@ -129,5 +129,35 @@ TEST(RequestAdmissionTest, AcceptsStructuredFlagWithoutConstraint) {
   EXPECT_TRUE(ValidateRequestAdmission(infer_request, config).OK());
 }
 
+TEST(RequestAdmissionTest, SanitizeUserDraftTokensTruncatesGracefullyToRemainingSequenceBudget) {
+  BatchSchedulerConfig config;
+  config.enable_speculative_decoding = true;
+  config.max_vocab_size = 1000;
+  config.max_token_len = 10;
+
+  // Input has 8 tokens; max_token_len=10 leaves room for at most 2 valid draft tokens,
+  // even when dp_max_logits_num=64 is much larger. Request is truncated in place without error.
+  auto req = MakeAdmissionTestRequest(/*input_len=*/8);
+  req.infer_request->draft_tokens.spec = {-1, 12, 1000, 34, 56, 78};
+  SanitizeUserDraftTokens(*req.infer_request, config, /*dp_max_logits_num=*/64);
+  EXPECT_EQ(req.infer_request->draft_tokens.spec, (std::vector<int>{12, 34}));
+
+  // Input already at max_token_len=10: draft_tokens.spec is truncated to empty without failing admission.
+  auto boundary_req = MakeAdmissionTestRequest(/*input_len=*/10);
+  boundary_req.infer_request->draft_tokens.spec = {12, 34};
+  EXPECT_TRUE(ValidateRequestAdmission(boundary_req.infer_request, config).OK());
+  SanitizeUserDraftTokens(*boundary_req.infer_request, config, /*dp_max_logits_num=*/64);
+  EXPECT_TRUE(boundary_req.infer_request->draft_tokens.spec.empty());
+
+  // Restarted / recomputed request: input_tokens is still 5, but output_tokens / prefilling_tokens_
+  // has grown to 9 tokens, leaving room for at most 1 draft token under max_token_len=10.
+  auto recompute_req = MakeAdmissionTestRequest(/*input_len=*/5);
+  recompute_req.infer_request->output_tokens.assign(9, 1);
+  recompute_req.infer_request->ResetPrefillingTokens();
+  recompute_req.infer_request->draft_tokens.spec = {21, 22, 23};
+  SanitizeUserDraftTokens(*recompute_req.infer_request, config, /*dp_max_logits_num=*/64);
+  EXPECT_EQ(recompute_req.infer_request->draft_tokens.spec, (std::vector<int>{21}));
+}
+
 }  // namespace
 }  // namespace ksana_llm

@@ -55,6 +55,46 @@ Status BuildDecodeGroupMergeHost(const std::vector<ForwardRequest>& requests, si
   return Status();
 }
 
+void EnsureBlockTableCapacity(Tensor& backing, size_t& capacity, std::vector<Tensor>& retired, size_t offset,
+                              size_t elements, const AttentionBuilderConfig& config, const char* table_name) {
+  if (backing.shape.empty()) {
+    backing.shape = {0};
+  }
+  const size_t required = offset + elements;
+  if (required > capacity) {
+    // CUDA / XPU Graph capture and replay bind fixed device buffer addresses into graph nodes.
+    // Reallocating backing mid-step would invalidate captured pointers, so any overflow in
+    // graph-pinned mode is a fatal static capacity sizing bug that must fail fast before mutating state.
+    const bool graph_pinned = config.graph_capturing || config.xpu_graph_mode;
+    KLLM_CHECK_WITH_INFO(
+        !graph_pinned,
+        fmt::format("{} overflow while graph-pinned: offset {} + elements {} = {} > capacity {}. "
+                    "Graph capture/replay binds fixed device addresses; check ComputeMaxBlocksPerSeq static sizing.",
+                    table_name, offset, elements, required, capacity));
+  }
+  if (offset == 0 && !retired.empty()) {
+    retired.clear();
+  }
+  if (required <= capacity) {
+    return;
+  }
+  const size_t grown_capacity = std::max(required, capacity * 2);
+  KLLM_LOG_WARNING << table_name << " capacity " << capacity << " < required " << required << " (offset=" << offset
+                   << ", elements=" << elements << "); growing fallback buffer to " << grown_capacity << ".";
+  Tensor grown(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {grown_capacity});
+  if (offset > 0) {
+    MemcpyAsync(grown.GetPtr<void>(), backing.GetPtr<void>(), offset * sizeof(int32_t), MEMCPY_DEVICE_TO_DEVICE,
+                config.context->device->GetH2DStream());
+    // Tensor::GetView does not share reference_ ownership. Retain the previous backing Tensor for
+    // the remainder of the current step so earlier buckets' views stay valid until the next step's
+    // offset == 0 call clears retired.
+    retired.push_back(backing);
+  }
+  backing = grown;
+  backing.shape = {offset};
+  capacity = grown_capacity;
+}
+
 void PrepareKVCacheBlocks(StandardAttentionMeta& meta, StandardSharedAttentionMeta& shared_meta,
                           const AttentionBuilderConfig& config) {
   if (config.model_config.dsv4_attn != nullptr) {  // dsv4 does not require non-contiguous KV lists
@@ -230,8 +270,11 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
   }
   KLLM_LOG_DEBUG << "block_table_host " << block_table_host;
   meta.block_table_host = block_table_host;
-  meta.block_table =
-      shared_meta.block_table.GetView({reqs.size(), max_num_blocks_per_query}, shared_meta.block_table.shape[0]);
+  const size_t block_table_offset = shared_meta.block_table.shape.empty() ? 0 : shared_meta.block_table.shape[0];
+  const size_t block_table_elements = reqs.size() * max_num_blocks_per_query;
+  EnsureBlockTableCapacity(shared_meta.block_table, shared_meta.block_table_capacity, shared_meta.retired_block_tables,
+                           block_table_offset, block_table_elements, config, "block_table");
+  meta.block_table = shared_meta.block_table.GetView({reqs.size(), max_num_blocks_per_query}, block_table_offset);
   shared_meta.block_table.shape[0] += meta.block_table.GetElementNumber();
   MemcpyAsync(meta.block_table.GetPtr<void>(), block_table_host.data(),
               block_table_host.size() * sizeof(decltype(block_table_host)::value_type), MEMCPY_HOST_TO_DEVICE,
@@ -247,8 +290,14 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
       const auto& block_ids = reqs[i]->eagle3_draft_kv_page_ids;
       std::copy(block_ids.begin(), block_ids.end(), draft_block_table_host.begin() + i * max_draft_blocks_per_query);
     }
-    meta.eagle3_draft_block_table = shared_meta.eagle3_draft_block_table.GetView(
-        {reqs.size(), max_draft_blocks_per_query}, shared_meta.eagle3_draft_block_table.shape[0]);
+    const size_t draft_table_offset =
+        shared_meta.eagle3_draft_block_table.shape.empty() ? 0 : shared_meta.eagle3_draft_block_table.shape[0];
+    const size_t draft_table_elements = reqs.size() * max_draft_blocks_per_query;
+    EnsureBlockTableCapacity(shared_meta.eagle3_draft_block_table, shared_meta.eagle3_draft_block_table_capacity,
+                             shared_meta.retired_draft_block_tables, draft_table_offset, draft_table_elements, config,
+                             "eagle3_draft_block_table");
+    meta.eagle3_draft_block_table =
+        shared_meta.eagle3_draft_block_table.GetView({reqs.size(), max_draft_blocks_per_query}, draft_table_offset);
     shared_meta.eagle3_draft_block_table.shape[0] += meta.eagle3_draft_block_table.GetElementNumber();
     MemcpyAsync(meta.eagle3_draft_block_table.GetPtr<void>(), draft_block_table_host.data(),
                 draft_block_table_host.size() * sizeof(decltype(draft_block_table_host)::value_type),

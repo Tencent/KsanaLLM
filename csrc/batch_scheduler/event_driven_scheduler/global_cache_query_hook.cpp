@@ -5,6 +5,7 @@
 
 #include "batch_scheduler/event_driven_scheduler/global_cache_query_hook.h"
 
+#include "batch_scheduler/request_admission.h"
 #include "configure/environment.h"
 #include "profiler/reporter.h"
 #include "runtime/speculative/common/speculative_resource_profile.h"
@@ -139,6 +140,8 @@ bool GlobalCacheQueryHook::PrepareRequest(InferRequestPtr& req, std::shared_ptr<
       req->prefix_cache_hit_tokens = static_cast<int>(shared_token_num);
     }
   }
+
+  SanitizeUserDraftTokens(*req, config_, config_.max_batch_size * config_.max_decode_tokens_per_req);
 
   // 计算需要的 block 数量。必须与 ContinuousBatchingBackend::ProcessPrefillingQueue
   // 的分配口径完全一致（draft_tokens.spec 计入 input，extra_kv_tokens 走独立 ceil），

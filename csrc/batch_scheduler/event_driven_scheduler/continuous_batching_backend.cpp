@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "batch_scheduler/planning_workload_estimator.h"
+#include "batch_scheduler/request_admission.h"
 #include "batch_scheduler/request_finish_checker.h"
 #include "cache_manager/prefix_cache_manager.h"
 #include "configure/environment.h"
@@ -728,6 +729,10 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
                            << ": compressor slots held=" << live_slot_holders << ", slot_capacity=" << slot_capacity;
         continue;
       }
+
+      const size_t dp_max_logits_num =
+          batch_scheduler_config_.max_batch_size * batch_scheduler_config_.max_decode_tokens_per_req;
+      SanitizeUserDraftTokens(*req, batch_scheduler_config_, dp_max_logits_num);
 
       // Account for user-provided draft tokens (e.g., ASR custom) not counted in
       // seq_token_num. Keep model-backed lookahead in the dedicated argument so

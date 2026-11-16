@@ -12,8 +12,12 @@ void DeepSeekV3AttentionMetaCreator::InitDeepSeekV3SharedMeta(DeepSeekV3SharedAt
   const BaseModelConfig& model_config = config_.model_config;
   const RuntimeConfig& runtime_config = config_.runtime_config;
 
-  meta->dsa.Init(runtime_config, config_.layer_num_on_node, config_.max_table_block_num, config_.max_token_num,
-                 config_.decode_token_num_threshold);
+  if (model_config.dsa != nullptr) {
+    const size_t max_blocks_per_seq =
+        attention_meta_builder_detail::ComputeMaxBlocksPerSeq(model_config, runtime_config);
+    meta->dsa.Init(runtime_config, config_.layer_num_on_node, max_blocks_per_seq, config_.max_token_num,
+                   config_.decode_token_num_threshold);
+  }
   meta->mla.Init(runtime_config, config_.decode_token_num_threshold, config_.rank);
   meta->indexer.Init(runtime_config, config_.rank);
 

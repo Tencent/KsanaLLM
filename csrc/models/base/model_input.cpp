@@ -198,28 +198,16 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   cp_rank_ = cp_placement.cp_rank;
   KLLM_LOG_INFO << "rank:" << rank_ << ", cp_size_: " << cp_size_ << ", cp_rank_: " << cp_rank_;
 
-  const size_t max_seq_len = runtime_config.max_seq_len;  // max seq len for one request
-  const size_t block_token_num = runtime_config.attn_backend_config.block_token_num;
-
-  // Speculative verify needs KV for up to spec_extra_kv_tokens positions past the committed length, so a request
-  // that reaches max_seq_len still spans one more block. Include that lookahead here: every block table view (CUDA
-  // and Kunlun) is sized from max_blocks_per_seq, and dropping it under-sizes the table by one block at the boundary.
-  size_t max_blocks_per_seq =
-      (max_seq_len + runtime_config.spec_extra_kv_tokens + block_token_num - 1) / block_token_num;
 #ifdef ENABLE_KUNLUN
   xpu_graph_mode_ = runtime_config_.enable_cuda_graph;
   if (xpu_graph_mode_ && std::getenv("DISABLE_XPU_GRAPH") != nullptr) {
     xpu_graph_mode_ = false;
   }
-  // Only graph mode needs the model-context fixed table width; eager tables use the runtime limit.
-  if (xpu_graph_mode_ && base_cfg_->max_position_embeddings > 0) {
-    const size_t xsglang_table_cols =
-        (static_cast<size_t>(base_cfg_->max_position_embeddings) + block_token_num) / block_token_num;
-    if (xsglang_table_cols > max_blocks_per_seq) {
-      max_blocks_per_seq = xsglang_table_cols;
-    }
-  }
 #endif
+  // Share a single source of truth with AttentionMetaCreator for the per-request block-ID upper bound
+  // across prefill two-stage rounding, decode speculative lookahead, and XPU Graph fixed table width.
+  const size_t max_blocks_per_seq =
+      attention_meta_builder_detail::ComputeMaxBlocksPerSeq(*base_cfg_, runtime_config_);
   size_t max_table_block_num = max_blocks_per_seq * max_batch_size;
   // layers_block_table is indexed as [layer_idx * batch_size * max_num_blocks_per_query + ...] by the
   // attention layers, so it needs max_batch_size columns of max_blocks_per_seq each. In XPU graph mode

@@ -6,7 +6,9 @@
 
 #include <algorithm>
 
+#include "fmt/format.h"
 #include "profiler/profile_event.h"
+#include "utils/logger.h"
 
 namespace ksana_llm {
 
@@ -37,6 +39,10 @@ void PrepareDSAExpandedBlockTable(DSAAttentionMeta& dsa_meta, DSASharedAttention
   if (!config.enable_blocked_multi_token_forwarding_kv && !config.use_flashinfer_for_decode) {
     return;
   }
+  // Coupled with GetDSAExpandedBlockTableCapacity / DSASharedAttentionMeta::Init: when
+  // decode_token_num_threshold <= DSAAttentionMeta::kMaxQueriesPerBlockTableRow, every paged bucket
+  // has expanded_batch_size == 1 (see AttentionMetaCreator::BuildAttentionMetas) and returns here,
+  // so DSASharedAttentionMeta::expanded_block_table is intentionally left unallocated (capacity == 0).
   if (input.expanded_batch_size <= 1) {
     return;
   }
@@ -60,8 +66,15 @@ void PrepareDSAExpandedBlockTable(DSAAttentionMeta& dsa_meta, DSASharedAttention
     }
   }
   KLLM_LOG_DEBUG << "expanded_block_table_host " << expanded_block_table_host;
-  dsa_meta.expanded_block_table = dsa_shared.expanded_block_table.GetView(
-      {reqs.size() * input.expanded_batch_size, max_num_blocks_per_query}, dsa_shared.expanded_block_table.shape[0]);
+  const size_t expanded_rows = reqs.size() * input.expanded_batch_size;
+  const size_t expanded_offset =
+      dsa_shared.expanded_block_table.shape.empty() ? 0 : dsa_shared.expanded_block_table.shape[0];
+  const size_t expanded_elements = expanded_rows * max_num_blocks_per_query;
+  attention_meta_builder_detail::EnsureBlockTableCapacity(
+      dsa_shared.expanded_block_table, dsa_shared.expanded_block_table_capacity, dsa_shared.retired_block_tables,
+      expanded_offset, expanded_elements, config, "expanded_block_table");
+  dsa_meta.expanded_block_table =
+      dsa_shared.expanded_block_table.GetView({expanded_rows, max_num_blocks_per_query}, expanded_offset);
   dsa_shared.expanded_block_table.shape[0] += dsa_meta.expanded_block_table.GetElementNumber();
   MemcpyAsync(dsa_meta.expanded_block_table.GetPtr<void>(), expanded_block_table_host.data(),
               expanded_block_table_host.size() * sizeof(decltype(expanded_block_table_host)::value_type),

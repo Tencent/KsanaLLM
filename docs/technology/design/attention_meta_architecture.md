@@ -262,16 +262,16 @@ owner 根据运行配置预分配容量。indexer 的 `TakeView` 检查累计元
 
 ### 6.2 Block table 按请求与 token 分配
 
-indexer 的预分配列数为：
+`creator_max_table_block_num` 为 `ModelInput` 按 `ComputeMaxBlocksPerSeq * max_batch_size` 传入的整批预算（关闭 prefix caching 时受设备可用物理 block 数裁剪）。indexer 恢复单行预分配列数，并以序列长度加投机额外 KV token 数为下界：
 
 ```text
-max_table_block_num = min(creator_max_table_block_num,
-                          ceil(max_seq_len / block_token_num))
+max_table_block_num = max(floor(creator_max_table_block_num / max_batch_size),
+                          ceil((max_seq_len + spec_extra_kv_tokens) / block_token_num))
 ```
 
-request table 每行描述一个请求，列数按单序列 block 上限限制。行容量在普通路由下为 `max_batch_size`，DCP 单 token 分桶下为 `max_step_token_num`。expanded table 每行描述一个 token，预分配行数为 `max_step_token_num`，由 C1/C2 共用。
+request table 每行描述一个请求，预分配行数为 `max_batch_size`、列数为 `max_table_block_num`。expanded table 每行描述一个 token，预分配行数为 `max_step_token_num`，由 C1/C2 共用。
 
-例如 `max_step_token_num=12288`、`max_seq_len=131072`、`block_token_num=256` 时，expanded table 的容量为 `12288 * 512 * sizeof(int32_t) = 24 MiB`。其容量与 ratio 数量无关。
+例如 `max_step_token_num=12288`、`max_table_block_num=512` 时，expanded table 的容量为 `12288 * 512 * sizeof(int32_t) = 24 MiB`。其容量与 ratio 数量无关。
 
 ### 6.3 Cache 指针表先绑定存储，再填地址
 
