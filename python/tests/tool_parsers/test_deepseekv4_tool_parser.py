@@ -33,10 +33,6 @@ CONFIG = ToolParserTestConfig(
         "</｜DSML｜invoke>",
     ),
     xfail_streaming={
-        "test_similar_marker_is_returned_as_plain_text": ExpectedFailure(
-            reason="a DSML look-alike is retained after it stops matching",
-            raises=CommonContentMismatch,
-        ),
         "test_streaming_releases_disproved_marker_prefix": ExpectedFailure(
             reason="a disproved DSML prefix is discarded from the buffer",
             raises=CommonContentMismatch,

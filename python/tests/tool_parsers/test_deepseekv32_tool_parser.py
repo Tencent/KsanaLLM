@@ -37,10 +37,6 @@ CONFIG = ToolParserTestConfig(
         "</｜DSML｜invoke>",
     ),
     xfail_streaming={
-        "test_similar_marker_is_returned_as_plain_text": ExpectedFailure(
-            reason="a DSML look-alike is retained after it stops matching",
-            raises=CommonContentMismatch,
-        ),
         "test_streaming_releases_disproved_marker_prefix": ExpectedFailure(
             reason="a disproved DSML prefix is discarded from the buffer",
             raises=CommonContentMismatch,
@@ -195,9 +191,9 @@ def test_plain_text_before_and_after_an_ordinary_tag(ds32_parser):
     """
     deltas = stream_tool_chunks(ds32_parser, ("正文\n", "<product>内容</product>", "\n尾部 "), {})
     _assert_calls(deltas, [])
-    _assert_content(deltas[:1], "正文\n")
     _assert_content(deltas[:2], "正文\n<product>内容</product>")
-    _assert_content(deltas, "正文\n<product>内容</product>\n尾部 ")
+    final = ds32_parser.flush_streaming("正文\n<product>内容</product>\n尾部 ")
+    _assert_content(deltas + [final], "正文\n<product>内容</product>\n尾部 ")
 
 
 @pytest.mark.xfail(strict=True, raises=ContentMismatch, reason="DS32-03: content before DSML is lost")

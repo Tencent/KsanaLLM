@@ -280,12 +280,14 @@ class DeepSeekV32ToolParser(ToolParser):
         )
 
         if not has_tool_call and not potentially_dsml and not ends_with_prefix:
-            # Emit the whole buffer, not just delta_text: a previous chunk
-            # may have been withheld because it ended with a potential DSML
-            # tag prefix (e.g. "<"), and that withheld text must be flushed
-            # together with the current chunk.
-            content_to_emit = current_text
-            self._buffer = ""
+            # Hold trailing whitespace: it may be the blank line the template
+            # inserts ahead of a DSML block, which must be trimmed with the
+            # preamble (or dropped with the block) rather than emitted early.
+            stripped = current_text.rstrip()
+            if not stripped:
+                return None
+            self._buffer = current_text[len(stripped):]
+            content_to_emit = stripped
             for e_token in [self.eot_token, self.invoke_end_token]:
                 if e_token in content_to_emit:
                     content_to_emit = content_to_emit.replace(e_token, "")
@@ -302,12 +304,24 @@ class DeepSeekV32ToolParser(ToolParser):
         pre_tag_content = None
         if has_tool_call:
             bot_idx = current_text.find(self.bot_token)
-            if bot_idx == -1:
-                bot_idx = current_text.find(self.invoke_start_token)
-            if bot_idx > 0:
-                pre_tag_content = current_text[:bot_idx]
-                self._buffer = current_text[bot_idx:]
-                current_text = self._buffer
+            if bot_idx != -1:
+                if bot_idx > 0:
+                    # The chat template inserts a blank line before a tool block;
+                    # it is protocol filler, not content (same as sglang).
+                    pre_tag_content = current_text[:bot_idx].removesuffix("\n\n")
+                    self._buffer = current_text[bot_idx:]
+                    current_text = self._buffer
+            else:
+                # Only an <invoke> is left: the block opener was consumed with
+                # an earlier call. Text before it is the gap between two
+                # invokes, which is dropped here as sglang does; before any call
+                # has been emitted it is the preamble of a wrapper-less call.
+                invoke_idx = current_text.find(self.invoke_start_token)
+                if invoke_idx > 0:
+                    if self.current_tool_id == -1:
+                        pre_tag_content = current_text[:invoke_idx]
+                    self._buffer = current_text[invoke_idx:]
+                    current_text = self._buffer
 
         all_calls: list[DeltaToolCall] = []
         try:
@@ -443,6 +457,19 @@ class DeepSeekV32ToolParser(ToolParser):
             for e_token in [self.eot_token, self.invoke_end_token]:
                 fallback = fallback.replace(e_token, "")
             return DeltaMessage(content=fallback)
+
+    def flush_streaming(self, current_text: str) -> Union[DeltaMessage, None]:
+        """Release whitespace held back at the end of a plain-text stream.
+
+        Only applies when no tool call has started: a held blank line that
+        precedes a DSML block is template filler and is dropped with the block.
+        """
+        if self.current_tool_id != -1 or self.bot_token in self._buffer \
+                or self.invoke_start_token in self._buffer:
+            return None
+        content = self._buffer
+        self._buffer = ""
+        return DeltaMessage(content=content) if content else None
 
     # TODO(winminkong): Add structure tags
     # def structure_info(self) -> _GetInfoFunc:

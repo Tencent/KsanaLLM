@@ -119,6 +119,9 @@ class EncoderService:
 
     def _dispatch_batches(self):
         for batch in self.scheduler.batches():
+            LOG.info('encoder_batch_dispatch batch=%s rank=%d images=%d patches=%d requests=%d',
+                     batch['id'], batch['rank'], len(batch['jobs']), batch['patch_count'],
+                     len({job.request for job in batch['jobs']}))
             batch['pending_members'] = set(self.parallel.ranks(batch['rank']))
             batch['leader_done'] = None
             items = [dict(model=dict(job.plan.wire), shape=job.shape, dtype=job.dtype,
@@ -356,6 +359,10 @@ class EncoderService:
             if batch['pending_members']:
                 return
             message = batch['leader_done']
+            if message.get('status', 0):
+                LOG.error('encoder_batch_failed batch=%s rank=%d images=%d status=%s error=%s',
+                            message['batch_id'], batch['rank'], len(batch['jobs']),
+                            message.get('status'), message.get('error', ''))
             if LOG.isEnabledFor(logging.DEBUG):
                 timing = message.get('timing', {})
                 ready_ms = sum((batch['dispatch_ns'] - job.prep_ready_ns) / 1e6 for job in batch['jobs'])
