@@ -186,7 +186,7 @@ if __name__ == '__main__':
         import yaml
         with open(engine_args.config_file, 'r') as payload_file:
             cfg = yaml.safe_load(payload_file)
-        TP_SIZE = int(cfg.get('setting', {}).get('global', {}).get('tensor_para_size', num_gpus or 1))
+        TP_SIZE = int(cfg.get('setting', {}).get('global', {}).get('tensor_para_size', 0) or num_gpus or 1)
     num_gpus = min(num_gpus, TP_SIZE)
     # Final safety: if still 0, default to tensor_para_size from config.
     if num_gpus == 0:
