@@ -58,6 +58,7 @@
 #include "device/device_utils.h"
 #include "device/kunlun/bkcl_utils.h"
 #include "device/kunlun/kunlun_device_context_impl.h"
+#include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
 #include "layers/bkcl_all_gather_layer.h"
 #include "layers/bkcl_all_reduce_sum_layer.h"
 #include "layers/bkcl_reduce_scatter_layer.h"
@@ -1271,6 +1272,49 @@ static int TestCpSubCommTopology(const TestContext& ctx) {
 
 // ─── Single-rank test orchestrator ───
 
+static int TestAllReduceUsesTensorDtype(const TestContext& ctx) {
+  constexpr size_t kElements = 4096;
+  int failures = 0;
+  for (LowPrecDtype dt : {LowPrecDtype::kFp16, LowPrecDtype::kBf16}) {
+    const DataType dtype = LowPrecToDataType(dt);
+    const auto encode = [dt](float value) {
+      return dt == LowPrecDtype::kFp16 ? kunlun_host::Fp32ToHalf<float16>(value)
+                                       : kunlun_host::Fp32ToBf16Rounded(value);
+    };
+    Tensor tensor(MemoryLocation::LOCATION_DEVICE, dtype, {kElements});
+    std::vector<uint16_t> values(kElements), actual(kElements);
+    for (size_t i = 0; i < kElements; ++i) {
+      values[i] = encode(static_cast<float>(ctx.rank + 1) + static_cast<float>(i % 7) / 8.0f);
+    }
+    Memcpy(tensor.GetPtr<void>(), values.data(), tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    TestableBkclAllReduceSumLayer layer;
+    // Deliberately disagree with the model dtype. Overlapping nonzero inputs ensure an incorrect
+    // communication dtype changes the arithmetic (one owning rank + zero ranks could hide the bug).
+    layer.SetupForTest(ctx.context, dtype == TYPE_FP16 ? TYPE_BF16 : TYPE_FP16);
+    std::vector<Tensor> inputs = {tensor}, outputs = {tensor};
+    const Status status = layer.Forward(inputs, outputs);
+    StreamSynchronize(ctx.compute_stream);
+    if (!status.OK() || outputs[0].dtype != dtype) {
+      printf("[Rank %d] FAIL tensor-dtype allreduce: %s\n", ctx.rank, status.ToString().c_str());
+      ++failures;
+      continue;
+    }
+    Memcpy(actual.data(), outputs[0].GetPtr<void>(), tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    for (size_t i = 0; i < kElements; ++i) {
+      const float sum = static_cast<float>(ctx.world_size * (ctx.world_size + 1)) / 2.0f +
+                        static_cast<float>(ctx.world_size * (i % 7)) / 8.0f;
+      if (actual[i] != encode(sum)) {
+        printf("[Rank %d] FAIL tensor-dtype allreduce at %zu: got=%f expected=%f\n", ctx.rank, i,
+               LowPrecToF32(actual[i], dt), sum);
+        ++failures;
+        break;
+      }
+    }
+  }
+  printf("[Rank %d] %s tensor-dtype allreduce (FP16/BF16, in-place)\n", ctx.rank, failures == 0 ? "PASS" : "FAIL");
+  return failures;
+}
+
 static int RunRank(int rank, int world_size, SharedRegion* shared) {
   TestContext ctx;
   if (!InitTestEnvironment(rank, world_size, shared, ctx)) {
@@ -1284,6 +1328,7 @@ static int RunRank(int rank, int world_size, SharedRegion* shared) {
   fail_count += TestAllGatherDim0Fp32(ctx);
   fail_count += TestAllGatherDim1RearrangeFp32(ctx);
   fail_count += TestReduceScatterSumFp32(ctx);
+  fail_count += TestAllReduceUsesTensorDtype(ctx);
 
   // CP/ATTN_TP sub-communicator topology (only configured when shared->cp_size > 1, see main())
   fail_count += TestCpSubCommTopology(ctx);

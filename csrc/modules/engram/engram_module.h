@@ -161,8 +161,9 @@ class EngramModule {
   // Apply the engram update for `layer_idx` onto `residual`, in place.
   //
   // `residual` is the model's residual buffer, shaped [token_num, hc_mult * hidden_units].
-  // Blocks until this layer's gathered rows are ready, then dequantizes them, runs the wkv
-  // projection and fuses the gated value into the residual.
+  // Blocks until this layer's gathered rows are ready, then runs the wkv projection and fuses
+  // the gated value into the residual. Kunlun INT8 WKV consumes FP16 table rows directly;
+  // FP8 tables are dequantized to BF16.
   //
   // Fails if `layer_idx` was not added, if SubmitStep was not called, or if the token count
   // does not match the residual buffer.

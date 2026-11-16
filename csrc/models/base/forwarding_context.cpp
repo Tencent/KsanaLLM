@@ -100,10 +100,9 @@ void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, 
 
   // inter_size_per_tp * 2 is used for the output of the fused gate_proj and up_proj in mlp
   const size_t qkv_head_num = base_cfg->mla != nullptr ? head_num_per_tp : head_num_per_tp + 2 * num_kv_heads_per_tp;
-  size_t max_dim =
-      std::max({qkv_head_num * size_per_head, hidden_units * (base_cfg->mhc ? base_cfg->mhc->hc_mult : 1),
-                hidden_units * (base_cfg->dspark ? base_cfg->dspark->dspark_target_layer_ids.size() : 0),
-                inter_size_per_tp * 2});
+  size_t max_dim = std::max({qkv_head_num * size_per_head, hidden_units * (base_cfg->mhc ? base_cfg->mhc->hc_mult : 1),
+                             hidden_units * (base_cfg->dspark ? base_cfg->dspark->dspark_target_layer_ids.size() : 0),
+                             inter_size_per_tp * 2});
   // GDN（linear attention）module 的 workspace 也切在 hidden_buffer_1 上，且每 token 比
   // inter*2 宽。**per-token 几何只在 GatedDeltaNetAttention 那边定义一份**
   // （GdnHiddenBufferElemsPerToken），这里直接调用 —— module 的分区与这里的申报必须同源，
@@ -438,8 +437,8 @@ void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const R
   if (speculative_draft_forward) {
     model_inputs_[kDraftModelInputSlot] =
         std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_);
-    KLLM_LOG_INFO << "ForwardingContext rank=" << rank_ << " allocated ModelInput slot "
-                  << kDraftModelInputSlot << " for the concurrent speculative draft forward.";
+    KLLM_LOG_INFO << "ForwardingContext rank=" << rank_ << " allocated ModelInput slot " << kDraftModelInputSlot
+                  << " for the concurrent speculative draft forward.";
   }
   active_slot_ = kMainModelInputSlot;
 

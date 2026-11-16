@@ -41,7 +41,7 @@ size_t GetIndexerWorkspaceSize(size_t tokens, int max_seq_len, Workspace& worksp
   workspace.logits_bytes = RoundUp(tokens * max_seq_len * sizeof(float), kWorkspaceAlignment);
   if constexpr (std::is_same_v<Workspace, FlashWorkspace>) {
     workspace.k_bytes = RoundUp(gathered_k_bytes, kWorkspaceAlignment);
-    return workspace.k_bytes + workspace.logits_bytes;
+    return workspace.k_bytes + workspace.logits_bytes + workspace.gather_bytes;
   } else {
     return workspace.logits_bytes;
   }
@@ -54,6 +54,9 @@ void BindIndexerWorkspace(Workspace& workspace, uint8_t* base) {
     base += workspace.k_bytes;
   }
   workspace.logits_ptr = reinterpret_cast<float*>(base);
+  if constexpr (std::is_same_v<Workspace, FlashWorkspace>) {
+    workspace.gather_ptr = workspace.gather_bytes ? reinterpret_cast<int32_t*>(base + workspace.logits_bytes) : nullptr;
+  }
 }
 
 Status ApplyQueryRotaryEmbedding(xdnn::Context* xctx, const Tensor* q, const Tensor* positions,
@@ -302,7 +305,22 @@ Status InitDsv4Indexer(Layer& layer, const std::vector<std::any>& parameters, co
 
 Status FlashDsv4IndexerLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                    std::shared_ptr<Context> context, int rank) {
-  return InitDsv4Indexer(*this, parameters, runtime_config, context, rank, "FlashDsv4IndexerLayer");
+  STATUS_CHECK_RETURN(InitDsv4Indexer(*this, parameters, runtime_config, context, rank, "FlashDsv4IndexerLayer"));
+  ws_.gather_bytes = RoundUp(Dsv4IndexerShardMeta::GetGatherBufferSize(runtime_config, compress_ratio_, index_topk_),
+                             kWorkspaceAlignment);
+  if (ws_.gather_bytes > 0) {
+    // Row partitions and in-place AllGather offsets must use the node BKCL layout.
+    const auto& bkcl = context_->device->ext->GetBKCLParam();
+    KLLM_CHECK_WITH_INFO(
+        static_cast<size_t>(bkcl.world_size) == runtime_config.parallel_basic_config.tensor_parallel_size,
+        fmt::format("Indexer TP sharding requires TP == node-wide BKCL world (TP={}, BKCL world={})",
+                    runtime_config.parallel_basic_config.tensor_parallel_size, bkcl.world_size));
+    KLLM_CHECK_WITH_INFO(
+        rank_ >= 0 && rank_ < bkcl.world_size && rank_ == bkcl.rank,
+        fmt::format("Indexer TP sharding requires layer rank == BKCL rank (layer rank={}, BKCL rank={})", rank_,
+                    bkcl.rank));
+  }
+  return Status();
 }
 
 size_t FlashDsv4IndexerLayer::GetWorkspaceSize() {
@@ -354,6 +372,23 @@ Status FlashDsv4IndexerLayer::Forward(const FlashSparseMlaIndexerParams& p, Tens
 
   // Step 4: Gather KV and compute MQA logits in Q/KV-bounded chunks using each request's Q/K spans.
   const size_t pages = meta.block_table_tensor.shape[1];
+  const auto& shard = ratio_meta.shard;
+  auto& stream = context_->device->GetPrimaryComputeStream();
+  Tensor local_output;
+  if (shard.enabled) {
+    const auto& bkcl = context_->device->ext->GetBKCLParam();
+    const size_t send_count = shard.padded_rows * index_topk_;
+    KLLM_CHECK_WITH_INFO(ws_.gather_ptr && bkcl.world_size * send_count * sizeof(int32_t) <= ws_.gather_bytes,
+                         "Indexer TP gather exceeds workspace capacity");
+    // BKCL in-place AllGather requires this rank's input at rank * send_count
+    // within the complete receive region, using this batch's padded row count.
+    local_output = Tensor(LOCATION_DEVICE, TYPE_INT32, {shard.padded_rows, static_cast<size_t>(index_topk_)},
+                          ws_.gather_ptr + rank_ * send_count);
+    // Top-k writes long rows; mapping synthesizes short rows. Gather padding
+    // follows all real rows and is discarded when copying the gathered output.
+  } else {
+    local_output = *output;
+  }
   for (const auto& chunk : ratio_meta.chunks) {
     const size_t q_start = chunk.token_offset;
     const size_t q_rows = chunk.token_num;
@@ -378,14 +413,33 @@ Status FlashDsv4IndexerLayer::Forward(const FlashSparseMlaIndexerParams& p, Tens
                                          q_lod, k_lod, uncompressed_k_lod, chunk.max_seq_q, width, ws_, n_heads_,
                                          head_dim_, block_size_, block_stride_, compress_ratio_, what));
     Tensor lengths = ratio_meta.seq_lens_tensor.GetView({q_rows}, q_start);
-    Tensor output_chunk = output->GetView({q_rows, static_cast<size_t>(index_topk_)}, q_start * index_topk_);
-    // Retain logical compressed-token positions across chunks. Global batch
-    // indices allow a single transformation after all chunks have selected top-k.
+    Tensor output_chunk =
+        local_output.GetView({q_rows, static_cast<size_t>(index_topk_)}, (q_start - shard.token_begin) * index_topk_);
+    // Retain logical compressed-token positions across chunks, then transform
+    // the local rows once using their global request indices.
     STATUS_CHECK_RETURN(SelectTopK(xctx, &lengths, q_rows, width, ws_, index_topk_, &output_chunk, what));
   }
-  return TransformIndexerOutput(context_.get(), meta.block_table_tensor, &ratio_meta.seq_lens_tensor, output, rows,
-                                index_topk_, block_size_, page_bits_, block_stride_, meta.attn_head_dim, what,
-                                meta.batch_indices_tensor.GetPtr<int32_t>());
+  const size_t local_rows = shard.enabled ? std::min(shard.padded_rows, rows - shard.token_begin) : rows;
+  if (local_rows > 0) {
+    Tensor lengths = ratio_meta.seq_lens_tensor.GetView({local_rows}, shard.token_begin);
+    STATUS_CHECK_RETURN(TransformIndexerOutput(context_.get(), meta.block_table_tensor, &lengths, &local_output,
+                                               local_rows, index_topk_, block_size_, page_bits_, block_stride_,
+                                               meta.attn_head_dim, what,
+                                               meta.batch_indices_tensor.GetPtr<int32_t>() + shard.token_begin));
+  }
+  if (shard.enabled) {
+    const auto ret = bkcl_all_gather(context_->device->ext->GetBKCLParam().bkcl_comm, local_output.GetPtr<int32_t>(),
+                                     shard.padded_rows * index_topk_, ws_.gather_ptr, BKCL_INT32, stream.Get());
+    if (ret != BKCL_SUCCESS) return Status(RET_INFER_FAILED, fmt::format("Indexer TP AllGather failed: {}", ret));
+    // Use CopyLayer's in-stream kernel to copy the real gathered rows without
+    // a host synchronization.
+    auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(context_->device->ext->GetXpuKernelContext(stream.Get()));
+    const int copy_ret = XpuCopy<int32_t>(xpuctx, ws_.gather_ptr, output->GetPtr<int32_t>(), rows * index_topk_);
+    if (copy_ret != 0) {
+      return Status(RET_INFER_FAILED, fmt::format("Indexer TP gather copy failed: {}", copy_ret));
+    }
+  }
+  return Status();
 }
 
 // ── PagedDsv4IndexerLayer (decode) ────────────────────────────────────

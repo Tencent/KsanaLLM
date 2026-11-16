@@ -9,6 +9,7 @@
 #include <xpu/kernel/cluster3_type.h>
 #include <xpu/refactor/util/int4.h>          // ::int4_t
 #include <xpu/refactor/util/int4_wo_int8.h>  // ::int4_wo_int8
+#include <xpu/refactor/xpukernel_aten.h>
 #include <xpu/xdnn.h>
 
 #include <type_traits>
@@ -252,16 +253,10 @@ template int XpuMoeTopkSoftplusSqrt<bfloat16, float, int, float>(xdnn::Context*,
                                                                  int64_t, int64_t, int64_t, const float*,
                                                                  const int32_t*);
 
-// 逐 token 比较 input_ids 与 image_token_id，结果写成 int32（0/1）。
-// XpuEqScalar 输出 bool，cast_v2 再转成 gate 需要的 int32 布局。
-int XpuMoeImageMask(xpytorch::xpu::api::Context* xpuctx, xdnn::Context* ctx, const int32_t* input_ids,
+// Compare directly into the gate's int32 mask.
+int XpuMoeImageMask(xpytorch::xpu::api::Context* xpuctx, xdnn::Context* /*ctx*/, const int32_t* input_ids,
                     int32_t* image_mask, int32_t image_token_id, int64_t num_tokens) {
-  xdnn::ctx_guard guard(ctx);
-  bool* matches = guard.alloc_l3_or_gm<bool>(num_tokens);
-  if (matches == nullptr) return -1;
-  const int ret = XpuEqScalar<int32_t>(xpuctx, input_ids, matches, image_token_id, num_tokens);
-  if (ret != 0) return ret;
-  return xdnn::cast_v2<bool, int32_t>(ctx, matches, image_mask, num_tokens);
+  return xpytorch::xpu::api::eq_scalar<int32_t, int32_t>(xpuctx, input_ids, image_mask, image_token_id, num_tokens);
 }
 
 template <typename T, typename TID>

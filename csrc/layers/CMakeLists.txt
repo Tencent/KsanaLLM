@@ -261,6 +261,6 @@ if(WITH_KUNLUN AND WITH_TESTING)
       -Wl,-rpath,${XMLIR_DIR}/xhpc/xblas/dependency_so)
     target_link_directories(kunlun_layer_test PRIVATE ${XPU_LIB_DIRS} ${_TORCH_LIB_DIR})
     set_target_properties(kunlun_layer_test PROPERTIES
-      BUILD_RPATH "${_KUNLUN_TEST_RPATH}")
+      BUILD_RPATH "${_KUNLUN_TEST_RPATH};${_INFER_OPS_LIB_DIR}")
   endif()
 endif()

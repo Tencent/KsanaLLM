@@ -112,8 +112,8 @@ void MqaV41SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int la
   Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline);
   // Reuse automatically within the existing serial model-input lifecycle. TP4/EP1
   // and TP8/EP8 are both safe: extra/top-k and request state remain layer-specific.
-  if (runtime_config.max_pp_batch_num == 1 && pipeline.world_size == 1 &&
-      !runtime_config.separate_prefill_decode && !runtime_config.enable_executor_build_ahead &&
+  if (runtime_config.max_pp_batch_num == 1 && pipeline.world_size == 1 && !runtime_config.separate_prefill_decode &&
+      !runtime_config.enable_executor_build_ahead &&
       runtime_config.parallel_basic_config.attn_data_parallel_size == 1) {
     int device = 0;
     int major = 0;
@@ -273,8 +273,8 @@ Tensor TailScheduler(const Tensor& full) {
 }  // namespace
 
 void DeepSeekV41TailAttentionMetadata::Init(const RuntimeConfig& runtime_config, const BaseModelConfig& model_config,
-                                            const DeepSeekV41SharedAttentionMeta& full_shared, int layer_num_on_node,
-                                            int layer_start_on_node, size_t max_table_block_num,
+                                            const DeepSeekV41SharedAttentionMeta& full_shared, int rank,
+                                            int layer_num_on_node, int layer_start_on_node, size_t max_table_block_num,
                                             BaseModelCacheLayout* cache_layout) {
 #if !defined(ENABLE_CUDA) && !defined(ENABLE_KUNLUN)
   KLLM_CHECK_WITH_INFO(false, "decoder SWA bounded replay requires CUDA or Kunlun");
@@ -289,13 +289,14 @@ void DeepSeekV41TailAttentionMetadata::Init(const RuntimeConfig& runtime_config,
   shared->rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {token_capacity});
   shared->rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {token_capacity});
   shared->dsa.store_out_loc = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {token_capacity});
-#ifdef ENABLE_KUNLUN
+#  ifdef ENABLE_KUNLUN
   KLLM_CHECK_WITH_INFO(cache_layout != nullptr && layer_num_on_node > 0 && max_table_block_num > 0,
                        "Kunlun tail metadata requires the node layer range and the block cache layout");
   shared->shared_mqa_v41.Init(runtime_config, model_config, layer_num_on_node, layer_start_on_node, *cache_layout);
-  shared->shared_indexer.Init(runtime_config, model_config, layer_num_on_node, max_table_block_num);
-#else
+  shared->shared_indexer.Init(runtime_config, model_config, layer_num_on_node, max_table_block_num, rank);
+#  else
   // CUDA keeps its model-level tail metadata; the layer-level arguments are Kunlun-only.
+  (void)rank;
   (void)layer_num_on_node;
   (void)layer_start_on_node;
   (void)max_table_block_num;
@@ -313,7 +314,7 @@ void DeepSeekV41TailAttentionMetadata::Init(const RuntimeConfig& runtime_config,
   meta.mla.tile_scheduler_metadata = TailScheduler(full_shared.mla.tile_scheduler_metadatas.back());
   meta.mqa_v41.c1_tile_scheduler_metadata = TailScheduler(full_shared.mqa_v41.c1_tile_scheduler_metadatas.back());
   meta.mqa_v41.c2_tile_scheduler_metadata = TailScheduler(full_shared.mqa_v41.c2_tile_scheduler_metadatas.back());
-#endif
+#  endif
   token_indices = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {token_capacity});
   input_ids = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {token_capacity});
   topk_indices = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {token_capacity, model_config.dsa->index_topk});
@@ -445,7 +446,7 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
   shared->layer_kv_cache_ptr = full_shared.layer_kv_cache_ptr;
   shared->layer_kv_cache_ptr_initialized = full_shared.layer_kv_cache_ptr_initialized;
   shared->dsa.layer_indexer_kv_cache_ptr = full_shared.dsa.layer_indexer_kv_cache_ptr;
-#ifdef ENABLE_KUNLUN
+#  ifdef ENABLE_KUNLUN
   std::vector<ForwardRequest*> mixed_requests(meta.dp_reqs.begin(), meta.dp_reqs.end());
   std::vector<int32_t> query_starts(layout.swa_floors.begin(), layout.swa_floors.end());
   std::vector<int32_t> query_lens(layout.tail_lens.begin(), layout.tail_lens.end());
@@ -461,8 +462,7 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
       }
     }
   }
-  shared->shared_mqa_v41.PartitionReplay(mixed_requests, query_starts, query_lens, replay_floors,
-                                         shared->mqa_v41);
+  shared->shared_mqa_v41.PartitionReplay(mixed_requests, query_starts, query_lens, replay_floors, shared->mqa_v41);
   shared->shared_mqa_v41.Prepare(shared->mqa_v41, full_shared.layer_kv_cache_ptr, h2d_stream);
   raw_out_loc_host = shared->mqa_v41.raw_out_loc_host;
   std::vector<int32_t> flash_query_starts(layout.swa_floors.begin(), layout.swa_floors.end());
@@ -476,7 +476,7 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
   }
   meta.indexer.layer_kv_cache_ptr_tensor = full_shared.dsa.layer_indexer_kv_cache_ptr;
   shared->shared_indexer.Prepare(meta.indexer, h2d_stream);
-#else
+#  else
   auto& mqa = shared->mqa_v41;
   mqa.block_token_num = full_shared.mqa_v41.block_token_num;
   mqa.swa_block_size = full_shared.mqa_v41.swa_block_size;
@@ -496,8 +496,8 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
                               mqa_page.raw_out_loc_host.end());
     }
   }
-#endif
-#ifndef ENABLE_KUNLUN
+#  endif
+#  ifndef ENABLE_KUNLUN
   for (auto* indexer : {&shared->c1_indexer, &shared->c2_indexer}) {
     indexer->chunk_token_starts_host.shape = {token_capacity + 1};
     indexer->chunk_kv_token_ranges_host.shape = {2 * token_capacity};
@@ -511,23 +511,23 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
   UploadTailIndexer(meta.c2_indexer, shared->c2_indexer, h2d_stream);
   UploadTailVector(positions_host, shared->rotary_embedding_pos, meta.rotary_embedding_pos, h2d_stream);
   UploadTailVector(rotary_mask_host, shared->rotary_embedding_mask, meta.rotary_embedding_mask, h2d_stream);
-#endif
+#  endif
   const size_t mixed_tokens = mixed_layout.token_indices.size();
-#ifndef ENABLE_KUNLUN
+#  ifndef ENABLE_KUNLUN
   shared->rotary_embedding_pos.shape = {mixed_tokens};
   shared->rotary_embedding_mask.shape = {mixed_tokens};
   meta.rotary_embedding_pos.shape = {layout.total_tail_tokens};
   meta.rotary_embedding_mask.shape = {layout.total_tail_tokens};
   shared->c1_indexer.dp_decode_tokens = decode_tokens;
   shared->c2_indexer.dp_decode_tokens = decode_tokens;
-#endif
+#  endif
   token_indices.shape = {mixed_tokens};
   input_ids.shape = {mixed_tokens};
   MemcpyAsync(token_indices.GetPtr<void>(), token_indices_host.data(), token_indices.GetTotalBytes(),
               MEMCPY_HOST_TO_DEVICE, h2d_stream);
   MemcpyAsync(input_ids.GetPtr<void>(), input_ids_host.data(), input_ids.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
               h2d_stream);
-#ifndef ENABLE_KUNLUN
+#  ifndef ENABLE_KUNLUN
   mqa.raw_out_loc_tensor.shape = {mixed_tokens};
   MemcpyAsync(mqa.raw_out_loc_tensor.GetPtr<void>(), raw_out_loc_host.data(), mixed_tokens * sizeof(int32_t),
               MEMCPY_HOST_TO_DEVICE, h2d_stream);
@@ -544,7 +544,7 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
   meta.mla.tile_scheduler_metadata.shape[2] = 0;
   meta.mqa_v41.c1_tile_scheduler_metadata.shape[2] = 0;
   meta.mqa_v41.c2_tile_scheduler_metadata.shape[2] = 0;
-#endif
+#  endif
   topk_indices.shape[0] = mixed_tokens;
   if (shared->dsa.hierarchical_candidate_blocks.GetPtr<void>() != nullptr) {
     shared->dsa.hierarchical_candidate_blocks.shape[0] = mixed_tokens;
@@ -573,7 +573,7 @@ Status DeepSeekV41TailAttentionMetadata::GatherSourceRows(const Tensor& full_top
                              candidates.shape[0] < full_tokens || candidates.shape[1] != tail_candidates.shape[1])) {
     return Status(RET_INVALID_ARGUMENT, "Tail candidate migration requires the current full candidate-source result");
   }
-#ifdef ENABLE_CUDA
+#  ifdef ENABLE_CUDA
   StreamWaitEvent(compute_stream, ready_event);
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GatherFirstDim(
       full_topk.GetPtr<void>(), token_indices.GetPtr<int>(), mixed_layout.token_indices.size(),
@@ -585,9 +585,9 @@ Status DeepSeekV41TailAttentionMetadata::GatherSourceRows(const Tensor& full_top
   }
   source_rows_ready = true;
   return Status();
-#else
+#  else
   return Status(RET_INVALID_ARGUMENT, "V4.1 tail result migration requires CUDA");
-#endif
+#  endif
 }
 #else
 Status DeepSeekV41TailAttentionMetadata::GatherSourceRows(const Tensor& full_topk,
@@ -664,8 +664,8 @@ void DeepSeekV41TailAttentionMetadata::RestoreRows(Tensor& rows, const Tensor& f
                        "Tail output rows must match the saved full layout and workspace capacity");
   KLLM_CHECK_WITH_INFO(context != nullptr && context->device != nullptr,
                        "Kunlun tail restore requires a device context");
-  auto* xpu_ctx = static_cast<xpytorch::xpu::api::Context*>(
-      context->device->ext->GetXpuKernelContext(compute_stream.Get()));
+  auto* xpu_ctx =
+      static_cast<xpytorch::xpu::api::Context*>(context->device->ext->GetXpuKernelContext(compute_stream.Get()));
   const size_t cols = rows.shape[1];
   const size_t compact_rows = rows.shape[0];
   const size_t full_rows = full_view.shape[0];
@@ -683,9 +683,8 @@ void DeepSeekV41TailAttentionMetadata::RestoreRows(Tensor& rows, const Tensor& f
     auto clear_range = [&](size_t begin, size_t end) {
       if (end > begin) {
         KLLM_CHECK_WITH_INFO(end <= full_rows, "Tail clear range exceeds full output rows");
-        KLLM_CHECK_WITH_INFO(
-            XpuConstant<T>(xpu_ctx, full + begin * cols, (end - begin) * cols, static_cast<T>(0)) == 0,
-            "Kunlun tail restore failed to clear discarded rows");
+        KLLM_CHECK_WITH_INFO(XpuConstant<T>(xpu_ctx, full + begin * cols, (end - begin) * cols, static_cast<T>(0)) == 0,
+                             "Kunlun tail restore failed to clear discarded rows");
       }
     };
 
@@ -701,9 +700,9 @@ void DeepSeekV41TailAttentionMetadata::RestoreRows(Tensor& rows, const Tensor& f
         KLLM_CHECK_WITH_INFO(full_row >= full_cursor && full_row + count <= mixed_layout.full_flash_tokens,
                              "Tail scatter rows must be ordered inside the full flash rows");
         clear_range(full_cursor, full_row);
-        KLLM_CHECK_WITH_INFO(XpuCopy<T>(xpu_ctx, staging + packed_tail * cols, full + full_row * cols,
-                                        count * cols) == 0,
-                             "Kunlun tail restore failed to scatter flash rows");
+        KLLM_CHECK_WITH_INFO(
+            XpuCopy<T>(xpu_ctx, staging + packed_tail * cols, full + full_row * cols, count * cols) == 0,
+            "Kunlun tail restore failed to scatter flash rows");
         full_cursor = full_row + count;
       }
       packed_tail += count;

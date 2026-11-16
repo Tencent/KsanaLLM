@@ -34,6 +34,10 @@ Status BkclAllReduceSumLayer::Init(const std::vector<std::any>& parameters, cons
 
 Status BkclAllReduceSumLayer::Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
                                       const LayerExecContext& exec_ctx, const BKCLSubComm* sub_comm) {
+  if (input_tensors.empty() || output_tensors.empty()) {
+    return Status(RET_INVALID_ARGUMENT, "BKCL allreduce requires input and output tensors");
+  }
+  const DataType input_dtype = input_tensors[0].dtype;
   XPUStream stream;
   if (context_->global->IsRunContextDecodeAndDecodeSerially()) {
     stream = context_->device->GetPrimaryComputeStream().Get();
@@ -52,7 +56,7 @@ Status BkclAllReduceSumLayer::Forward(const std::vector<Tensor>& input_tensors, 
   }
 
   if (group_size > 1 && comm != nullptr) {
-    BKCLDataType dtype = GetBkclDataType(inter_data_type_);
+    BKCLDataType dtype = GetBkclDataType(input_dtype);
     size_t count = input_tensors[0].GetElementNumber();
 
     if (count == 0) {

@@ -65,6 +65,7 @@ struct EngramModule::Impl {
     std::shared_ptr<Linear> wkv;
     Tensor q_weight;
     Tensor k_weight;
+    bool direct_fp16_quant = false;  // Kunlun INT8 WKV can quantize gathered FP16 rows directly.
 
     // Gather destinations, per layer: the layers are prefetched back to back, so sharing these
     // would let a later layer overwrite an earlier one before it is consumed.
@@ -81,9 +82,7 @@ struct EngramModule::Impl {
     std::shared_future<Status> ready;
     bool ready_published = false;  // Prevents duplicate publication when resolving pending layers on failure.
     Event h2d_ready;               // H2D -> compute; also fences host buffer reuse after the copy.
-    Event gather_consumed;         // Dequant/cast -> next H2D; fences device buffer reuse.
     bool h2d_recorded = false;
-    bool consumed_recorded = false;
   };
   std::map<int, LayerState> layers;  // Ensure layer order
 
@@ -133,14 +132,12 @@ struct EngramModule::Impl {
     if (gather_pool) {
       gather_pool->Stop();
     }
-    // No host task can access the events now. Drain queued device work before
+    // No host task can access the events now. Drain queued H2D copies before
     // destroying the events and releasing the layer buffers.
     for (auto& entry : layers) {
       auto& layer = entry.second;
       if (layer.h2d_recorded) EventSynchronize(layer.h2d_ready);
-      if (layer.consumed_recorded) EventSynchronize(layer.gather_consumed);
       EventDestroy(layer.h2d_ready);
-      EventDestroy(layer.gather_consumed);
     }
     if (tp_size_ > 1) {
       EventDestroy(ar_ready_event_);
@@ -242,10 +239,7 @@ Status EngramModule::Impl::PrefetchAllLayers(Stream& h2d_stream) {
     }
     layer.table.BuildLocalIndices(layer_hashes.data(), lookup_num, layer.local_indices);
 
-    // Fence device buffer reuse after the previous step's dequant/cast.
-    if (layer.consumed_recorded) {
-      StreamWaitEvent(h2d_stream, layer.gather_consumed);
-    }
+    // The caller completes the previous step's device computation before reusing these buffers.
     if (config.embed_on_device) {
       STATUS_CHECK_RETURN(layer.table.GatherWeight(layer.local_indices.data(), lookup_num,
                                                    layer.dev_gathered.GetPtr<void>(), &h2d_stream));
@@ -468,10 +462,15 @@ Status EngramModule::AddLayer(int layer_idx, const EngramLayerWeights& weights) 
   }
 
   if (!impl_->skip_compute_for_test) {
-    state.wkv = std::make_shared<Linear>(
-        fmt::format("model.layers.{}.engram.wkv.weight", layer_idx), *impl_->creation_context,
-        impl_->creation_context->base_cfg->quant != nullptr ? impl_->creation_context->base_cfg->quant->backend
-                                                            : DEFAULT_LINEAR_BACKEND);
+    const std::string wkv_name = fmt::format("model.layers.{}.engram.wkv.weight", layer_idx);
+    state.wkv = std::make_shared<Linear>(wkv_name, *impl_->creation_context,
+                                         impl_->creation_context->base_cfg->quant != nullptr
+                                             ? impl_->creation_context->base_cfg->quant->backend
+                                             : DEFAULT_LINEAR_BACKEND);
+#ifdef ENABLE_KUNLUN
+    state.direct_fp16_quant = weights.embed_weight.dtype == TYPE_FP16 &&
+                              impl_->creation_context->base_weight->GetModelWeights(wkv_name).dtype == TYPE_INT8;
+#endif
   }
   state.q_weight = weights.q_weight;
   state.k_weight = weights.k_weight;
@@ -502,10 +501,11 @@ Status EngramModule::AddLayer(int layer_idx, const EngramLayerWeights& weights) 
   }
 
   EventCreateWithFlags(&state.h2d_ready, EVENT_DISABLE_TIMING);
-  EventCreateWithFlags(&state.gather_consumed, EVENT_DISABLE_TIMING);
   impl_->layers.emplace(layer_idx, std::move(state));
   KLLM_LOG_INFO << fmt::format("Engram layer {} ready: {} rows, embed on {}", layer_idx, expected_rows,
                                impl_->config.embed_on_device ? "device" : "host");
+  KLLM_LOG_INFO << fmt::format("Engram layer {} WKV input: {}", layer_idx,
+                               impl_->layers.at(layer_idx).direct_fp16_quant ? "fp16 (direct quantization)" : "bf16");
   return Status();
 }
 
@@ -691,9 +691,9 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
   const size_t kv_width = static_cast<size_t>(impl_->hc_mult + 1) * impl_->hidden_units;
   const size_t slice_width = kv_width / static_cast<size_t>(impl_->tp_size_);
   void* dequant_scratch = scratch[0].GetPtr<void>();
-  void* kv_slice_scratch = impl_->tp_size_ > 1 ? static_cast<void*>(static_cast<uint8_t*>(dequant_scratch) +
-                                                                    tokens * n_cols * head_dim * GetTypeSize(TYPE_BF16))
-                                               : nullptr;
+  const size_t input_scratch_bytes = layer.direct_fp16_quant ? 0 : tokens * n_cols * head_dim * GetTypeSize(TYPE_BF16);
+  void* kv_slice_scratch =
+      impl_->tp_size_ > 1 ? static_cast<void*>(static_cast<uint8_t*>(dequant_scratch) + input_scratch_bytes) : nullptr;
 
   auto& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
 
@@ -739,23 +739,31 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
                        fmt::format("engram head_dim must be 256 for the Kunlun kernels, got {}", head_dim));
 #endif  // ENABLE_KUNLUN
 
-  // fp8 rows are dequantized with their per-block scale; fp16 rows (checkpoint format) only need a cast.
-  if (layer.table.has_scale()) {
-    STATUS_CHECK_RETURN(impl_->compute_layer->Dequant(
-        layer.dev_gathered.GetPtr<void>(), layer.dev_gathered_scale.GetPtr<void>(), dequant_scratch,
-        static_cast<int64_t>(lookup_num * head_dim), static_cast<int>(impl_->block_size), stream));
-  } else {
-    STATUS_CHECK_RETURN(impl_->compute_layer->CastF16ToBf16(layer.dev_gathered.GetPtr<void>(), dequant_scratch,
-                                                            static_cast<int64_t>(lookup_num * head_dim), stream));
+  Tensor wkv_input(MemoryLocation::LOCATION_DEVICE, layer.direct_fp16_quant ? TYPE_FP16 : TYPE_BF16,
+                   {tokens, n_cols * head_dim},
+                   layer.direct_fp16_quant ? layer.dev_gathered.GetPtr<void>() : dequant_scratch);
+  auto check_status = [&](Status status) {
+    if (!status.OK()) {
+      impl_->step_error = true;
+    }
+    return status;
+  };
+
+  // Kunlun INT8 WKV quantizes FP16 table rows directly; other paths retain the BF16 staging.
+  if (!layer.direct_fp16_quant) {
+    if (layer.table.has_scale()) {
+      STATUS_CHECK_RETURN(impl_->compute_layer->Dequant(
+          layer.dev_gathered.GetPtr<void>(), layer.dev_gathered_scale.GetPtr<void>(), dequant_scratch,
+          static_cast<int64_t>(lookup_num * head_dim), static_cast<int>(impl_->block_size), stream));
+    } else {
+      STATUS_CHECK_RETURN(impl_->compute_layer->CastF16ToBf16(layer.dev_gathered.GetPtr<void>(), dequant_scratch,
+                                                              static_cast<int64_t>(lookup_num * head_dim), stream));
+    }
   }
-  EventRecord(layer.gather_consumed, stream);
-  layer.consumed_recorded = true;
 
-  Tensor dequantized_view(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {tokens, n_cols * head_dim}, dequant_scratch);
-
-  // Reconstruct the embedding from each rank's row shard before the wkv projection.
+  // Reconstruct the embedding from each rank's row shard, retaining FP16 for direct quantization.
   if (impl_->tp_size_ > 1) {
-    STATUS_CHECK_RETURN(impl_->AllReduceInPlace(dequantized_view, forwarding_context));
+    STATUS_CHECK_RETURN(check_status(impl_->AllReduceInPlace(wkv_input, forwarding_context)));
   }
 
   // Column-parallel wkv: this rank computes its [tokens, kv_width/tp] output slice.  At tp == 1
@@ -764,13 +772,7 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
   Tensor kv_slice_view(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {tokens, slice_width},
                        kv_slice_scratch != nullptr ? kv_slice_scratch : impl_->dev_kv.GetPtr<void>());
   LayerExecContext exec_ctx(stream);
-  {
-    Status s = layer.wkv->Forward(dequantized_view, kv_slice_view, exec_ctx);
-    if (!s.OK()) {
-      impl_->step_error = true;
-      return s;
-    }
-  }
+  STATUS_CHECK_RETURN(check_status(layer.wkv->Forward(wkv_input, kv_slice_view, exec_ctx)));
   if (impl_->tp_size_ > 1) {
     STATUS_CHECK_RETURN(impl_->AllGatherKvSlice(kv_slice_view, forwarding_context));
   }

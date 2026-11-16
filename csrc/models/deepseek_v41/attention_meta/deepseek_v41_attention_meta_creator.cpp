@@ -20,7 +20,7 @@ std::unique_ptr<SharedAttentionMeta> DeepSeekV41AttentionMetaCreator::CreateShar
 
 #ifdef ENABLE_KUNLUN
   meta->shared_indexer.Init(runtime_config, config_.model_config, config_.layer_num_on_node,
-                            config_.max_table_block_num);
+                            config_.max_table_block_num, config_.rank);
   meta->shared_compressor_v41.Init(runtime_config, config_.model_config, config_.layer_num_on_node,
                                    config_.layer_start_on_node, *config_.block_cache_layout);
   meta->shared_mqa_v41.Init(runtime_config, config_.model_config, config_.layer_num_on_node,
@@ -45,7 +45,7 @@ std::unique_ptr<SharedAttentionMeta> DeepSeekV41AttentionMetaCreator::CreateShar
   if (runtime_config.enable_decoder_swa_bounded_replay) {
 #if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
     meta->late_layer_tail = std::make_unique<DeepSeekV41TailAttentionMetadata>();
-    meta->late_layer_tail->Init(runtime_config, config_.model_config, *meta, config_.layer_num_on_node,
+    meta->late_layer_tail->Init(runtime_config, config_.model_config, *meta, config_.rank, config_.layer_num_on_node,
                                 config_.layer_start_on_node, config_.max_table_block_num,
                                 config_.block_cache_layout.get());
 #else

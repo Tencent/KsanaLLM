@@ -274,12 +274,11 @@ struct DeepSeekV41TailAttentionMetadata {
   bool event_initialized = false;
 
   ~DeepSeekV41TailAttentionMetadata();
-  // The last four arguments only feed the Kunlun layer-level metadata (Dsv41MqaMeta / Dsv4IndexerMeta);
+  // Rank and layer-level arguments only feed the Kunlun metadata (Dsv41MqaMeta / Dsv4IndexerMeta);
   // CUDA builds its tail metadata from `full_shared` alone and may keep calling the three-argument form.
   void Init(const RuntimeConfig& runtime_config, const BaseModelConfig& model_config,
-            const DeepSeekV41SharedAttentionMeta& full_shared, int layer_num_on_node = 0,
-            int layer_start_on_node = 0, size_t max_table_block_num = 0,
-            BaseModelCacheLayout* cache_layout = nullptr);
+            const DeepSeekV41SharedAttentionMeta& full_shared, int rank = 0, int layer_num_on_node = 0,
+            int layer_start_on_node = 0, size_t max_table_block_num = 0, BaseModelCacheLayout* cache_layout = nullptr);
   Status Build(const DeepSeekV41FlashAttentionMeta& full_flash, const DeepSeekV41SharedAttentionMeta& full_shared,
                const RuntimeConfig& runtime_config, Stream& h2d_stream,
                const std::vector<std::unique_ptr<PagedAttentionMeta>>* pages = nullptr);

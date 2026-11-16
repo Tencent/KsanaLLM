@@ -12,6 +12,18 @@
 #include "utils/logger.h"
 
 namespace ksana_llm {
+namespace {
+
+template <typename T>
+int QuantizeInput(xdnn::Context* ctx, const Tensor& input, int8_t* output, float* scales, int64_t m, int64_t k,
+                  float swiglu_limit) {
+  return input.shape[1] == 2 * static_cast<size_t>(k)
+             ? XpuSiluAndMulQuantUnt<T>(ctx, input.GetPtr<T>(), output, scales, m, 2 * k, m,
+                                        /*recv_counts=*/nullptr, swiglu_limit)
+             : XpuPerTokenQuantInt8<T>(ctx, input.GetPtr<T>(), output, scales, m, k);
+}
+
+}  // namespace
 
 Status KunlunInt8MatMulLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                    std::shared_ptr<Context> context, int rank) {
@@ -34,6 +46,10 @@ size_t KunlunInt8MatMulLayer::GetWorkspaceSize() { return scale_offset_ + max_m_
 
 Status KunlunInt8MatMulLayer::Forward(const Tensor* input, const Tensor* weight, Tensor* output,
                                       const LayerExecContext& exec_ctx) {
+  if (input->dtype != TYPE_BF16 && input->dtype != TYPE_FP16) {
+    return Status(RET_INVALID_ARGUMENT, "KunlunInt8MatMulLayer: input must be bf16 or fp16");
+  }
+  // The model dtype selects the GEMM output; quantization reads the actual input dtype.
   DISPATCH_BY_2_DTYPE(inter_data_type_, ForwardT, *input, *weight, *output, exec_ctx);
 }
 
@@ -78,10 +94,9 @@ Status KunlunInt8MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight
   int8_t* x_int8 = workspace_buffer_->GetPtr<int8_t>();
   float* scale_x = reinterpret_cast<float*>(workspace_buffer_->GetPtr<uint8_t>() + scale_offset_);
   if (!skip_quant_) {
-    const int ret = input.shape[1] == 2 * k_
-                        ? XpuSiluAndMulQuantUnt<T>(xctx, input.GetPtr<T>(), x_int8, scale_x, m, 2 * k, m,
-                                                   /*recv_counts=*/nullptr, swiglu_limit_)
-                        : XpuPerTokenQuantInt8<T>(xctx, input.GetPtr<T>(), x_int8, scale_x, m, k);
+    const int ret = input.dtype == TYPE_FP16
+                        ? QuantizeInput<float16>(xctx, input, x_int8, scale_x, m, k, swiglu_limit_)
+                        : QuantizeInput<bfloat16>(xctx, input, x_int8, scale_x, m, k, swiglu_limit_);
     if (ret != 0) {
       return Status(RET_RUNTIME_FAILED,
                     fmt::format("KunlunInt8MatMulLayer: activation quantization failed, ret={}", ret));

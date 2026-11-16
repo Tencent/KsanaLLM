@@ -85,7 +85,7 @@ class Dsv4IndexerLayerTest : public testing::Test {
     ASSERT_TRUE(layer_.SetWorkspaceBuffer(workspace).OK());
     BaseModelConfig model;
     model.size_per_head = kAttnHeadDim;
-    owner_.Init(config, model, 2, 2 * kPages);
+    owner_.Init(config, model, 2, 2 * kPages, 0);
   }
 
   template <typename T>

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "configure/schedule_config_parser.h"
+#include "layers/kunlun/dsv4_indexer_shard_meta.h"
 #include "runtime/forward_request.h"
 #include "utils/tensor.h"
 
@@ -34,6 +35,8 @@ struct Dsv4IndexerRatioMeta {
   mutable int64_t launch_batch_limit = 0;
 
   int max_seq_kv = 0;
+  // Prepare selects full or rank-local chunks/LODs once for all layer calls.
+  Dsv4IndexerShardMeta::Layout shard;
   std::vector<Dsv4IndexerChunkMeta> chunks;
 
   Tensor seq_lens_tensor;
@@ -78,7 +81,7 @@ struct Dsv4IndexerBatchMeta {
 class Dsv4IndexerMeta {
  public:
   void Init(const RuntimeConfig& runtime_config, const BaseModelConfig& model_config, int layer_num_on_node,
-            size_t max_table_block_num);
+            size_t max_table_block_num, int rank);
 
   void ResetCursor();
 
@@ -122,6 +125,7 @@ class Dsv4IndexerMeta {
 
   std::array<size_t, 2> max_chunked_q_tokens_{};
   int attn_head_dim_ = 0;
+  Dsv4IndexerShardMeta shard_meta_;
 };
 
 }  // namespace ksana_llm

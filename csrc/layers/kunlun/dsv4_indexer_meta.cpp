@@ -21,7 +21,8 @@ void Upload(const std::vector<T>& host, Tensor& tensor, Stream& stream) {
 }  // namespace
 
 void Dsv4IndexerMeta::Init(const RuntimeConfig& runtime_config, const BaseModelConfig& model_config,
-                           int layer_num_on_node, size_t max_table_block_num) {
+                           int layer_num_on_node, size_t max_table_block_num, int rank) {
+  shard_meta_.Init(runtime_config, rank);
   max_token_num_ = runtime_config.max_step_token_num;
   max_batch_size_ = runtime_config.max_batch_size;
   const size_t block_token_num = runtime_config.attn_backend_config.block_token_num;
@@ -276,6 +277,7 @@ void Dsv4IndexerMeta::Prepare(Dsv4IndexerBatchMeta& meta, Stream& stream) {
   Upload(meta.request_seq_lens_host, meta.request_seq_lens_tensor, stream);
   Upload(meta.batch_indices_host, meta.batch_indices_tensor, stream);
   for (auto& ratio_meta : meta.ratio_metas) {
+    shard_meta_.Prepare(meta, ratio_meta);
     Upload(ratio_meta.seq_lens_host, ratio_meta.seq_lens_tensor, stream);
     Upload(ratio_meta.chunk_lod_host, ratio_meta.chunk_lod_tensor, stream);
   }
