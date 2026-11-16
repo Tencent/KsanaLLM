@@ -68,7 +68,10 @@ def test_model_loader_uses_resolved_directory_identity_without_package_initializ
         load_adapter(tmp_path, plugin_dir=tmp_path)
 
 
-def test_deepseek_adapter_preserves_pixel_grid_token_and_prefix_rules(tmp_path):
+def test_deepseek_adapter_preserves_pixel_grid_token_and_prefix_rules(tmp_path, monkeypatch):
+    from ksana_encoder import utils
+    # 此处检查 NVIDIA 的并行组合；昆仑的单卡限制由设备专用测试覆盖。
+    monkeypatch.setattr(utils, '_is_xpu_platform', lambda: False)
     model = {'model_type': 'deepseek_v41', 'text_config': {'hidden_size': 5120}, 'image_token_id': 99,
              'vision_config': {'hidden_size': 1024, 'intermediate_size': 2816, 'num_attention_heads': 16,
                                'patch_size': 14, 'downsample_ratio': 3, 'max_image_tokens': 128}}

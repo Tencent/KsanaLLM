@@ -258,9 +258,12 @@ class EncoderRuntime:
             if not endpoint:
                 self.adapter.validate_parallel(resolved.parallel)
                 environment = dict(os.environ, CUDA_VISIBLE_DEVICES='', ENCODER_GPU='', KSANA_ENCODER_SERVER='1')
+                from .utils import _configure_visible_devices
+                _configure_visible_devices('', environment)
                 environment['PYTHONPATH'] = os.pathsep.join(filter(None, (
                     str(Path(__file__).resolve().parents[1]), environment.get('PYTHONPATH'))))
-                self.process = subprocess.Popen(resolved.command(), env=environment)
+                # 协调进程与 Worker 使用独立进程组，LLM 的组信号不应越过协议关闭和写入完成等待。
+                self.process = subprocess.Popen(resolved.command(), env=environment, start_new_session=True)
             if native_class is None:
                 import libtorch_serving
                 native_class = libtorch_serving.NativeEncoderClient

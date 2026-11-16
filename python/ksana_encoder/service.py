@@ -453,6 +453,8 @@ class EncoderService:
                 replica = rank // self.parallel.group_size
                 mask = ','.join(self.gpus[member] for member in self.parallel.ranks(replica))
                 environment = dict(os.environ, CUDA_VISIBLE_DEVICES=mask, ENCODER_GPU=mask)
+                from .utils import _configure_visible_devices
+                _configure_visible_devices(mask, environment)
                 if self.parallel.group_size > 1:
                     # Synchronous collectives order buffers on the current stream
                     # via Work.wait(), allowing stream-ordered allocator reuse.
@@ -531,7 +533,8 @@ class EncoderService:
 
 def run(config):
     """CPU 协调进程入口，会清空本进程可见设备并注册信号；宿主进程应通过 EncoderConfig.command() 启动。"""
-    os.environ['CUDA_VISIBLE_DEVICES'] = ''
+    from .utils import _configure_visible_devices
+    _configure_visible_devices('')
     os.environ['ENCODER_GPU'] = ''
     update_log_config()
     if config.parent_pid:

@@ -86,6 +86,19 @@ def _apply_rotary(
     )
 
 
+def _apply_rotary_pair(query, key, cos, sin, rotary=None):
+    """旋转 Q/K；昆仑缓存使用二维位置表及 NeoX 半维旋转。"""
+    if rotary is None:
+        return _apply_rotary(query, cos, sin), _apply_rotary(key, cos, sin)
+    from xflashinfer_ops._xflashinfer_rope import rotary_embedding
+
+    # QKV 分块视图不连续，SDK 原地写入前需要独立的连续 Q/K。
+    query, key = query.contiguous(), key.contiguous()
+    positions, table = rotary
+    rotary_embedding(positions, query, key, query.shape[-1], table, True)
+    return query, key
+
+
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -93,6 +106,13 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim, dtype=torch.float32))
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        if _is_kunlun() and hidden.is_cuda and self.weight.dtype == hidden.dtype:
+            from xflashinfer_ops._xflashinfer_norm import rmsnorm
+
+            # 昆仑融合算子减少逐层归约和类型转换，权重保持与激活相同的 BF16 类型。
+            output = torch.empty_like(hidden)
+            rmsnorm(hidden, self.weight, output, self.eps)
+            return output
         dtype = hidden.dtype
         normalized = hidden.float()
         normalized *= torch.rsqrt(
@@ -124,15 +144,14 @@ class Attention(nn.Module):
         self.wo = nn.Linear(vision_dim, vision_dim, dtype=torch.bfloat16)  # pylint: disable=invalid-name
 
     def forward(
-        self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+        self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rotary=None
     ) -> torch.Tensor:
         num_tokens = hidden.shape[0]
         query, k, value = (
             item.view(num_tokens, self.num_heads, self.head_dim)
             for item in self.wqkv(hidden).chunk(3, dim=-1)
         )
-        query = _apply_rotary(query, cos, sin)
-        k = _apply_rotary(k, cos, sin)
+        query, k = _apply_rotary_pair(query, k, cos, sin, rotary)
         flash_attn_func = _flash_attn_func()
         if flash_attn_func is not None:
             # [N, H, D] -> [1, N, H, D]; full (non-causal) attention, same scale as SDPA.
@@ -159,7 +178,15 @@ class MLP(nn.Module):
         )
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
-        gate, projected = self.w1(hidden).chunk(2, dim=-1)
+        gate_up = self.w1(hidden)
+        if _is_kunlun() and hidden.is_cuda:
+            from xflashinfer_ops._xflashinfer_activation import swiglu
+
+            output = torch.empty((*gate_up.shape[:-1], gate_up.shape[-1] // 2),
+                                 dtype=gate_up.dtype, device=gate_up.device)
+            swiglu(gate_up, output, turn=True)
+            return self.w2(output)
+        gate, projected = gate_up.chunk(2, dim=-1)
         return self.w2(F.silu(gate) * projected)
 
 
@@ -172,9 +199,9 @@ class Block(nn.Module):
         self.mlp = MLP(vision_dim, intermediate_size)
 
     def forward(
-        self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+        self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rotary=None
     ) -> torch.Tensor:
-        hidden = hidden + self.attn(self.norm1(hidden), cos, sin)
+        hidden = hidden + self.attn(self.norm1(hidden), cos, sin, rotary)
         return hidden + self.mlp(self.norm2(hidden))
 
 

@@ -106,22 +106,24 @@ flowchart TB
 
 图像网格决定最终 Token 数。若下采样后网格为高 `H`、宽 `W`，视觉 Span 的行数为 `H * (W + 1) + 2`：每行包含 `W` 个图像特征和一个换行向量，首尾各一个向量。调用端先展开占位 Token，服务端复核图像计划，GPU 输出必须与该计划的形状和字节数一致。
 
+输入长度沿用 OpenAI 接口的上下文预校验与 C++ LLM admission 的最终校验。Native Encoder 负责图片规划与特征编码，不读取引擎输入上限配置。
+
 ### 3.2 多级缓存与输出传输机制对比
 
 | 维度 / 组件 | 实现位置 | 核心机制与作用 | 约束与边界条件 |
 | :--- | :--- | :--- | :--- |
 | **Plan LRU 缓存** | [`caller.py`](../../../python/ksana_encoder/caller.py) | 缓存原图哈希对应的图像头解析与网格规划结果，规避重复 CPU 图像头解析 | 仅缓存几何规划元数据，不缓存像素或视觉特征 |
-| **Embedding LRU + Inflight 合并** | [`encoder_client.cpp`](../../../csrc/encoder/encoder_client.cpp) | 在固定模型/处理器会话内，按图像 SHA256 和输出行数缓存最终 BF16 视觉 Span（预算由 `multimodal_cache_size` 控制），合并同图并发请求 | 缓存写入复制为独立存储；命中返回缓存视图，绑定层再复制到新输入，不持有输出池区间 |
+| **Embedding LRU + Inflight 合并** | [`encoder_client.cpp`](../../../csrc/encoder/encoder_client.cpp) | 在固定模型/处理器会话内，按图像 SHA256 和输出行数缓存最终 BF16 视觉 Span（预算由 `multimodal_cache_size` 控制），合并同图并发请求 | 缓存写入复制为独立存储；绑定层复制到新输入Tensor，请求不持有输出池区间 |
 | **多模态 Prefix Cache 身份** | [`mm_prefix_cache.py`](../../../python/ksana_plugin/mm_prefix_cache.py) | 将图像内容哈希映射为特定的占位 Pad Token 序列，作为 LLM Prefix Cache 匹配身份 | 与 Embedding LRU 非同一缓存，仅提供 Token 级身份标识，不传输 KV Cache |
-| **SHM 输出传输（默认同机）** | [`output_buffer_pool.cpp`](../../../csrc/encoder/output_buffer_pool.cpp) | 同机自有服务默认采用 `shmem`，客户端维护默认 1 GiB 共享内存 Arena，GPU 异步 D2H 写入锁页共享映射 | GPU Worker 登记输出池时对整块 Arena 锁页（Pin），开销随池大小与环境变化 |
-| **TENT 输出传输（默认外部服务）** | [`encoder_tent_wrapper.cpp`](../../../csrc/encoder/encoder_tent_wrapper.cpp) | 配置外部地址时默认采用 `tent`（可显式配置覆盖）：经 Staging 缓冲区执行 `WRITE` 并发送显式通知 | 成功输出需等待 `done` 的写入完成确认，以及匹配 arena、peer、token、users 的全部通知；写入状态未知时严禁复用输出区间；用户需确保传输方式与部署拓扑匹配 |
+| **SHM 输出传输（默认同机）** | [`output_buffer_pool.cpp`](../../../csrc/encoder/output_buffer_pool.cpp) | 同机自有服务默认采用 `shmem`，客户端维护默认 1 GiB 共享内存 Arena，NVIDIA 异步 D2H 写入锁页共享映射；昆仑通过 Torch 同步复制写入 | NVIDIA 登记时锁页整块 Arena；昆仑不直接加载系统 libcudart |
+| **TENT 输出传输（默认外部服务）** | [`encoder_tent_wrapper.cpp`](../../../csrc/encoder/encoder_tent_wrapper.cpp) | 配置外部地址时默认采用 `tent`（可显式配置覆盖）：经 Staging 缓冲区执行 `WRITE` 并发送显式通知 | 成功输出需等待 `done` 的写入完成确认，以及匹配 arena、peer、token、users 的全部通知；写入状态未知时严禁复用输出区间；用户需确保传输方式与部署拓扑匹配；昆仑当前仅支持同机 shmem |
 
 ---
 
 ## 4. DeepSeek-V4.1 ViT 算子优化与并行策略
 
 ### 4.1 D/T/C 三维并行策略
-编码器支持数据并行（DP，$D$）、张量并行（TP，$T$）与序列/上下文并行（CP，$C$）：
+NVIDIA 编码器支持数据并行（DP，$D$）、张量并行（TP，$T$）与序列/上下文并行（CP，$C$）。昆仑当前支持 DP，要求 $T=C=1$；这仅约束视觉 Encoder，LLM 使用独立的 TP/EP 配置。
 
 - **拓扑与形状约束**：
   - 总 GPU 数必须满足 $\text{GPUs} = D \times T \times C$ 且设备不重复；若显式指定 $D$，必须与总卡数计算结果吻合。
@@ -147,6 +149,31 @@ flowchart TB
 
 ---
 
+### 4.3 昆仑视觉后端与共卡执行
+
+`encoder_adapter.py` 使用公共平台检测选择 `vision_backend_kunlun.py`。两种后端共享图片规划、checkpoint 加载、ViT/Aligner 模型、输出 Span 组装和服务调度；设备执行入口分别适配。原 NVIDIA 后端依赖仅在 `ENABLE_CUDA` 下导出的 `vision_kernels` 和 `flash_attn_3._C`，昆仑构建不能直接使用这些绑定。
+
+| 阶段 | 昆仑实现 | 约束与设计理由 |
+|---|---|---|
+| 像素准备 | uint8 RGB 紧凑上传，int32 索引查询 256 项 BF16 归一化表，再 reshape/permute 成 patch | 查表保持参考实现逐步 FP32 运算后的 BF16 像素舍入；不改变图片规划、分辨率或 token 数 |
+| 注意力 | 单图使用昆仑 `flash_attn_func`，多图使用 `flash_attn_varlen_func` 与独立序列边界 | 现有 SDPA 在昆仑走展开完整矩阵的 math 路径，长图临时显存开销高；多图保留逐图 patch embedding GEMM，后续线性层合批 |
+| 二维 RoPE | SDK `rotary_embedding` 成对旋转 Q/K；最多缓存 16 组单图或多图网格表 | FP32 h/w cos/sin 按 patch 顺序拼表，NeoX 半维旋转；SDK 原地写入前将 Q/K 转为连续布局，V 保持原值 |
+| RMSNorm/SwiGLU | SDK 融合算子；native 模型的 norm 权重转 BF16；SwiGLU 设置 `turn=True` | 与激活使用相同 dtype，门控来自输入前半段；CPU/NVIDIA 保留原计算。融合归约和中间舍入会产生数值变化，按任务答案验收 |
+| 下采样 | 公共 Aligner 的 reshape/permute 路径 | 昆仑未实现 `F.unfold`，等价表达保持 `(channel, kh, kw)` 排列 |
+| 输出 | Torch 同步 D2H 写入同机 SHM | 复制成功后才能发送完成消息和归还输出区间；避免通过 ctypes 调用系统 NVIDIA libcudart |
+
+每张卡持有完整 BF16 ViT，由 DP 副本分别处理图片。当前昆仑计算循环尚未接入权重切分、行投影归约或 Ulysses 序列交换，启动校验明确拒绝 T/C>1。未来接入时可复用 `shard_vision` 与 `UlyssesSequence`，并验证局部 head 数、Python 通信和流顺序；当前限制来自实现范围，不能据此判断硬件能力。
+
+视觉调度复用现有 FIFO 窗口、图片负载估算和空闲副本选择。昆仑示例采用 DP8 与单图批次；副本在物理计算及输出写入完成后恢复空闲，请求取消沿用原处理方式。
+
+Worker 在模型加载前导入 `ksana_llm`，复用服务的昆仑运行库初始化顺序。协调进程在导入 Torch 前清空 CUDA/XPU 可见设备，Worker 同时设置两种设备环境变量。自有协调进程通过独立 session 启动，关闭时先完成客户端协议和物理写入，再停止子进程；父进程退出监督仍保留。
+
+### 4.4 多模态生成停顿与 LLM SWA replay
+
+ViT Encoder 与 LLM 的 SWA encoder replay 是不同组件。后者用于 prefill 缓存维护：`enable_swa_encoder_replay` 与 `enable_decoder_swa_bounded_replay` 配套启用，在 KV 源层之后减少后半段层的全量 prefill 计算，并重建请求私有 SWA 缓存。该路径涉及近似计算，应同时检查 OCR、表格、长图及多图答案。
+
+长 prefill 与 decode 混批会让多个生成请求共同等待；短答案只有几十个 token，几次长停顿即可抬高按请求求均值的 TPOT。昆仑示例开启已有 replay，并将 `max_batch_size` 从128改为16；保留单请求分块8192和整步预算12288。单独降低并发会增加 TTFT，单独缩小分块未改善完整服务表现，因此这两个参数不作为独立的通用加速结论。DeepSeek-V4.1 自动启用 blocked KV，该模型实际解析后保留整步12288预算。
+
 ## 5. 配置、进程隔离与启动
 
 ### 5.1 进程隔离与冷启动保护
@@ -166,6 +193,8 @@ flowchart TB
 | **`WITH_ENCODER_TENT`** | 最终定义于 [`csrc/CMakeLists.txt`](../../../csrc/CMakeLists.txt)：仅在 `WITH_CUDA` 且 `glibc >= 2.35` 时默认 `ON`，其余默认 `OFF` | 显式 `ON` 遇到旧 `glibc` 直接报错；`ON` 时 [`csrc/encoder/CMakeLists.txt`](../../../csrc/encoder/CMakeLists.txt) 构建 wrapper 并链接 `mooncake_tent_embedded`，`OFF` 时使用 [`encoder_tent_wrapper_stub.cpp`](../../../csrc/encoder/encoder_tent_wrapper_stub.cpp)。[`setup.py`](../../../setup.py) 读取 `CMakeCache` 最终开关验证打包，不强制打开 |
 
 ### 5.3 最小使用命令
+
+昆仑使用 `examples/ksana_llm_deepseek_v41_kunlun_native.yaml`，填写 `model_dir` 后按同一服务入口启动。示例默认 LLM TP8/EP8、ViT DP8/T1/C1、`shmem`，真实使用四卡时同时调整两套并行度和设备列表。构建使用 `WITH_KUNLUN=ON`、`WITH_CUDA=OFF`；确认环境提供 `torch_xmlir`、昆仑 FlashAttention 与所用 SDK 融合算子。昆仑 Worker 通过 CUDA 兼容 Torch 接口访问设备，但仍需同步设置 `XPU_VISIBLE_DEVICES` 与 `CUDA_VISIBLE_DEVICES`。
 从仓库根目录启动（源码开发需设置 `PYTHONPATH` 包含 `python` 与 `build/lib`，Wheel 部署无需同布局路径；启动前先按实际设备与模型路径调整 YAML）：
 
 ```bash
@@ -186,6 +215,34 @@ python python/ksana_encoder/encoder_server.py \
 ---
 
 ## 6. 验证结论与已知限制
+
+此前包含 HOST 免复制实现的昆仑同权重对照：P800 96 GiB，物理4–7卡，LLM TP4/EP4、ViT DP4/T1/C1；同一31025权重、图片字节和500条输入，2.35QPS、thinking关闭、max_new_tokens4096、top_k1、context131072。每轮新服务冷启动，轮内自然缓存复用保留；双方均499成功，row197因共同上下文上限被拒绝。下面的 Ksana 原配置也包含 HOST 免复制实现，因此这组结果反映 replay、视觉融合与并发配置的组合效果。
+
+| 配置 | Avg TPOT ms | Avg TTFT s | 输出 token/s |
+|---|---:|---:|---:|
+| Ksana 原配置 | 173.96 | 2.390 | 361.42 |
+| replay、视觉融合、并发128 | 33.26 | 0.598 | 378.57 |
+| replay、视觉融合、并发16，冷启动1 | 31.60 | 0.664 | 381.90 |
+| replay、视觉融合、并发16，冷启动2 | 31.06 | 0.645 | 378.44 |
+| XSGLang 同权重四卡 | 37.69 | 2.381 | 367.27 |
+
+TPOT 按每请求 `(最后有效输出时间−首个有效输出时间)/(completion_tokens−1)` 求均值。优化输出 token 总数增加约6%，Avg TPOT下降约82%；P95为110.88/98.57ms，仍高于 XSGLang 的89.26ms。八卡优化效果未复测，原始数据、逐请求输出、配置和复算脚本保存在 KSAN-600 附件，实验过程不进入服务代码。
+
+当前实现保留公共 Tensor 和 EncoderClient 的基线行为：缓存保存独立副本，PyBind 将视觉特征复制到新建 HOST Tensor。恢复复制后，以相同四卡、权重和配置完整冷启动复测，500 条请求的 payload SHA256 与整理提交后的测试全部一致：
+
+| 实现 | Avg TPOT ms | P95 TPOT ms | Avg TTFT s | 输出 token/s | 输出 token 总数 |
+|---|---:|---:|---:|---:|---:|
+| 整理提交后，包含 HOST 免复制 | 31.38 | 105.89 | 0.655 | 376.93 | 85720 |
+| 恢复 HOST 复制，仍包含辅助接口与调度改动 | 33.12 | 116.17 | 0.680 | 372.28 | 81385 |
+| 当前实现，恢复原输入检查与视觉调度 | 32.91 | 110.81 | 0.758 | 374.59 | 86251 |
+
+恢复复制后的 Avg TPOT 比此前单轮增加5.5%，仍比原配置低81%、比 XSGLang 同权重四卡低12%。两轮生成长度不同，这次单轮差值不足以确定 HOST 免复制的独立收益。该轮499/500成功，唯一失败仍是 row197 的预期 HTTP400；OCR、表格、长图、多图固定答案8/8正确，另保留8条真实图片输出。取消后继续生成、坏图错误返回、Worker 退出识别及输出拒绝均通过。完整构建、Python CPU 516项、C++客户端20项、绑定5项、HOST Tensor13项及真实设备视觉5项测试通过；Pylint无告警，测试服务退出后自有端口关闭、后四卡显存归零。
+
+当前实现同时恢复原视觉调度，移除额外输入长度检查及两个墙钟耗时字段。此前四卡测试的视觉并发上限为4，与 DP4 副本数相同，未实际减少并发；副本轮转没有独立性能结论。八卡限制视觉并发4的效果未复测。LLM 的 `max_batch_size=16` 与上述视觉调度独立，继续保留已验证的 replay 与批次配置。
+
+删除辅助改动后，使用相同四卡、权重和配置完整冷启动复测：500 条请求的 payload SHA256 与恢复复制轮次全部一致，499/500成功，唯一失败仍为 row197 的预期 HTTP400。Avg TPOT 为32.91ms，固定图片答案8/8正确，取消、坏图、Worker 退出检查通过。重编后 Python CPU 501项、C++38项、真卡视觉5项测试通过；删除的15项 CPU 测试只覆盖已撤出的功能。Pylint无告警，自有服务端口关闭、后四卡显存归零。
+
+三张同图片/同checkpoint的独立 ViT 对照显示编码耗时下降8%–17%，最终特征相对L2差异2.3%–3.4%。两轮固定OCR/表格/长图/多图答案16/16正确；原生CPU接口、真实设备像素与RoPE、多图边界、SHM回写与复制结果生命周期测试覆盖相关改动。正式测试不增加逐请求设备同步或过程日志；逐批耗时保留在已有 DEBUG 日志和协议指标中。昆仑 CUDA Event 可能返回0，已有事件指标无法反映该平台的真实设备耗时；实验使用的墙钟打点仅保留在结果附件。
 
 ### 6.1 单元与算子测试覆盖
 
@@ -212,4 +269,4 @@ python -m pytest --noconftest -q \
 ### 6.3 已知限制
 
 1. **并发与传输开销**：`submit` 当前仍持有锁与 GIL；TENT 发送方等待 WRITE 完成时使用 `sleep(0)` 轮询；SHM 默认 `1 GiB` Arena 整块锁页（Pin）成本较高。
-2. **待补齐验证**：基于新入口的真实 Wheel 包端到端 GPU 联调，以及昆仑芯（Kunlun）平台没有在入口拆分后重新验证。
+2. **待补齐验证**：真实 Wheel 包端到端联调、昆仑 ViT TP/CP 与 TENT 传输。源码方式的昆仑 native 服务与 LLM TP4/TP8 共卡已验证。

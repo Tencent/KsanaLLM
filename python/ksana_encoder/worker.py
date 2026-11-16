@@ -63,6 +63,8 @@ class OutputWriters:
         self.stage_name = None
         self.pending = None
         self._runtime = None
+        from .utils import _is_xpu_platform
+        self._kunlun = _is_xpu_platform()
 
     def _cuda(self):
         if self._runtime is None:
@@ -100,12 +102,15 @@ class OutputWriters:
                 os.close(descriptor)
             address = ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping))
             try:
-                self._check(self._cuda().cudaHostRegister(address, size, 0), 'cudaHostRegister')
+                if not self._kunlun:
+                    self._check(self._cuda().cudaHostRegister(address, size, 0), 'cudaHostRegister')
             except BaseException:
                 mapping.close()
                 raise
             self.mappings[identity] = mapping, address
         elif arena['transport'] == 'tent':
+            if self._kunlun:
+                raise ValueError('Kunlun Encoder currently requires shmem output transport')
             if self.engine is None:
                 import torch
                 module = load_tent()
@@ -154,7 +159,8 @@ class OutputWriters:
             raise UnknownWrite('Cannot retire target with an unconfirmed WRITE')
         if arena['transport'] == 'shmem':
             mapping, address = self.mappings[identity]
-            self._check(self._cuda().cudaHostUnregister(address), 'cudaHostUnregister')
+            if not self._kunlun:
+                self._check(self._cuda().cudaHostUnregister(address), 'cudaHostUnregister')
             mapping.close()
             del self.mappings[identity]
         else:
@@ -242,6 +248,12 @@ class OutputWriters:
             for span, item in zip(spans, items):
                 arena, target = self._target(item, span)
                 if arena['transport'] == 'shmem':
+                    if self._kunlun:
+                        # 同步复制确认设备读取和 SHM 写入完成后，服务才能发送 done 并复用输出区间。
+                        host = torch.frombuffer(self.mappings[target['arena']][0], dtype=torch.bfloat16,
+                                                count=span.numel(), offset=target['offset']).view(span.shape)
+                        host.copy_(span, non_blocking=False)
+                        continue
                     address = self.mappings[target['arena']][1] + target['offset']
                     self._check(self._cuda().cudaMemcpyAsync(address, span.data_ptr(), target['length'],
                                                              2, stream.cuda_stream), 'visual span D2H')

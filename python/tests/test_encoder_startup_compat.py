@@ -22,6 +22,7 @@ import yaml
 PYTHON = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PYTHON))
 import ksana_encoder  # noqa: E402
+from ksana_encoder import utils  # noqa: E402
 # 测试先设置源码搜索路径或导入隔离，再加载被测模块。
 from ksana_encoder import caller as runtime  # noqa: E402
 from ksana_encoder import service  # noqa: E402
@@ -30,6 +31,12 @@ from ksana_encoder.model import load_model_module  # noqa: E402
 
 load_vision_module = partial(load_model_module,
                              Path(ksana_encoder.__file__).resolve().parents[1] / 'ksana_plugin/deepseek_v41')
+
+
+@pytest.fixture(autouse=True)
+def nvidia_platform(monkeypatch):
+    # 本文件检查 NVIDIA 并行配置转发，昆仑后端限制由独立测试覆盖。
+    monkeypatch.setattr(utils, '_is_xpu_platform', lambda: False)
 
 
 @pytest.fixture
@@ -59,6 +66,7 @@ def processes(monkeypatch):
     def start(command, **kwargs):
         events = []
         process = SimpleNamespace(command=command, environment=kwargs['env'], events=events,
+                                  new_session=kwargs.get('start_new_session', False),
                                   poll=lambda: None, terminate=lambda: events.append('terminate'),
                                   kill=lambda: events.append('kill'), wait=lambda **_: events.append('wait'))
         started.append(process)
@@ -74,6 +82,14 @@ class Client:
     def close(self):
         self.closed += 1
         return SimpleNamespace(OK=lambda: True)
+
+
+def test_managed_coordinator_isolates_llm_process_group(config, processes):
+    value = runtime.EncoderRuntime.from_config(config(encoder_client='native', encoder_gpu='4'), native_class=Client)
+    try:
+        assert processes[0].new_session
+    finally:
+        value.close()
 
 
 @pytest.mark.parametrize('enabled', [None, False, True])
@@ -503,9 +519,12 @@ def test_service_cli_resolves_or_validates_data_size(config, monkeypatch, data_s
 @pytest.mark.parametrize('layout', ['source', 'wheel'])
 @pytest.mark.parametrize('tensor_size,context_size', [(1, 1), (1, 2), (2, 1)])
 @pytest.mark.parametrize('avoid_record_streams', [None, '0'])
+@pytest.mark.parametrize('kunlun', [False, True])
 def test_actor_launch_environment_resolves_module_in_a_fresh_process(tmp_path, monkeypatch, layout,
-                                                                     tensor_size, context_size, avoid_record_streams):
+                                                                     tensor_size, context_size, avoid_record_streams,
+                                                                     kunlun):
     from ksana_encoder.config import resolve_parallelism
+    monkeypatch.setattr(ksana_encoder.utils, '_is_xpu_platform', lambda: kunlun)
     inherited = tmp_path / 'site'
     inherited.mkdir()
     root = tmp_path / 'source/python' if layout == 'source' else inherited / 'ksana_llm'
@@ -545,6 +564,8 @@ def test_actor_launch_environment_resolves_module_in_a_fresh_process(tmp_path, m
         replica = rank // group_size
         mask = ','.join(gpus[member] for member in parallel.ranks(replica))
         assert environment['CUDA_VISIBLE_DEVICES'] == environment['ENCODER_GPU'] == mask
+        if kunlun:
+            assert environment['XPU_VISIBLE_DEVICES'] == mask
         expected = '1' if group_size > 1 and avoid_record_streams is None else avoid_record_streams
         assert environment.get(variable) == expected
         if group_size > 1:

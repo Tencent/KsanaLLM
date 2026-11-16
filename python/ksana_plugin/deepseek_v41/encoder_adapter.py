@@ -110,8 +110,15 @@ class EncoderAdapter:
                       vision['patch_size'], vision['downsample_ratio'], self.hidden_size)
         if dimensions != (1024, 2816, 16, 14, 3, 5120):
             raise ValueError('Native Encoder kernels require DeepSeek V4.1 vision dimensions')
+        from ksana_encoder.utils import _is_xpu_platform
+        if _is_xpu_platform() and parallel.group_size != 1:
+            raise ValueError('Kunlun Encoder currently requires tensor/context parallel size 1')
 
     def create_backend(self, *, local_rank=0, tensor_size=1, context_size=1):
-        from .vision_backend import VisionBackend
+        from ksana_encoder.utils import _is_xpu_platform
+        if _is_xpu_platform():
+            from .vision_backend_kunlun import VisionBackend
+        else:
+            from .vision_backend import VisionBackend
         return VisionBackend(self.model_dir, local_rank=local_rank,
                              tensor_size=tensor_size, context_size=context_size)

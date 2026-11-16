@@ -87,6 +87,7 @@ def writer(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'stream', lambda _: nullcontext())
     monkeypatch.setattr(torch.cuda.nvtx, 'range', lambda _: nullcontext())
     value = worker.OutputWriters(source_bytes=64)
+    value._kunlun = False  # 此测试使用 CUDA/TENT SDK 替身。
     cuda_events = []
     value._runtime = SimpleNamespace(cudaHostRegister=lambda *args: cuda_events.append(('pin', args)) or 0,
                                      cudaHostUnregister=lambda *args: cuda_events.append(('unpin', args)) or 0,
