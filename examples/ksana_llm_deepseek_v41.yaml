@@ -190,5 +190,7 @@ model_spec:
     multimodal_cache_size: -1
     # EPD encoder配置
     encoder:
+      # 旧插件模式下，每张卡的端口由环境变量 KSANA_ENCODER_PORT_<GPU物理编号> 指定。
+      # 例如启动前设置：export KSANA_ENCODER_PORT_0=24680 KSANA_ENCODER_PORT_1=24681
+      # 同时为下面列出的其余 GPU 设置各自不同的端口。
       encoder_gpu: "0,1,2,3,4,5,6,7"
-      encoder_base_port: 24680

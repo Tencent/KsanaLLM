@@ -133,6 +133,8 @@ def test_empty_encoder_gpu_is_rejected():
 def test_start_encoder_processes_shares_gpus_with_llm(monkeypatch, tmp_path):
     """llm_gpu == encoder_gpu must spawn one encoder per GPU on distinct ports."""
     config = write_config(tmp_path, llm_gpu="0,1,2,3,4,5,6,7")
+    for i in range(8):
+        monkeypatch.setenv(f"KSANA_ENCODER_PORT_{i}", str(30000 + i * 2))
     captured = []
 
     class FakeProc:
@@ -164,7 +166,7 @@ def test_start_encoder_processes_shares_gpus_with_llm(monkeypatch, tmp_path):
         assert env["ENCODER_GPU"] == str(i)
         assert env[utils._ENCODER_PROCESS_ENV] == "1"
         assert cmd[cmd.index("--config_file") + 1] == str(config)
-        assert cmd[cmd.index("--port") + 1] == str(30000 + i)
+        assert cmd[cmd.index("--port") + 1] == str(30000 + i * 2)
 
 
 def test_start_encoder_processes_rejects_duplicate_gpus(monkeypatch, tmp_path):
@@ -185,18 +187,45 @@ def test_start_encoder_processes_rejects_duplicate_gpus(monkeypatch, tmp_path):
         utils.start_encoder_processes(args)
 
 
-def test_encoder_endpoints_map_to_consecutive_ports():
+def test_encoder_endpoints_follow_physical_gpu_ids(monkeypatch):
+    monkeypatch.setenv("KSANA_ENCODER_PORT_7", "33007")
+    monkeypatch.setenv("KSANA_ENCODER_PORT_2", "31002")
     args = type("Args", (), {
-        "encoder_gpu": "0,1,2,3,4,5,6,7",
+        "encoder_gpu": "7,2",
         "host": "0.0.0.0",
         "encoder_base_port": 30000,
     })()
 
-    encoder_gpus, host, base_port = utils._parse_encoder_endpoints(args)
+    encoder_gpus, host, ports = utils._parse_encoder_endpoints(args)
     urls = utils.build_encoder_urls(args)
 
-    assert encoder_gpus == [str(i) for i in range(8)]
+    assert encoder_gpus == ["7", "2"]
     assert host == "0.0.0.0"
-    assert base_port == 30000
-    # A wildcard bind address must not be reused as the connect target.
-    assert urls == [f"tcp://127.0.0.1:{30000 + i}" for i in range(8)]
+    assert ports == [33007, 31002]
+    assert urls == ["tcp://127.0.0.1:33007", "tcp://127.0.0.1:31002"]
+
+
+@pytest.mark.parametrize("value", [None, "", "abc", "0", "65536", "-1", "1.0"])
+def test_invalid_encoder_port_fails_before_spawning(monkeypatch, tmp_path, value):
+    if value is None:
+        monkeypatch.delenv("KSANA_ENCODER_PORT_2", raising=False)
+    else:
+        monkeypatch.setenv("KSANA_ENCODER_PORT_2", value)
+    monkeypatch.setenv("KSANA_ENCODER_PORT_7", "33007")
+    monkeypatch.setattr(utils.subprocess, "Popen", lambda *a, **kw: pytest.fail("must not spawn"))
+    args = type("Args", (), {
+        "encoder_gpu": "7,2", "host": "localhost", "config_file": str(write_config(tmp_path)),
+    })()
+    with pytest.raises(ValueError, match="KSANA_ENCODER_PORT_2"):
+        utils.start_encoder_processes(args)
+
+
+def test_duplicate_encoder_ports_fail_before_spawning(monkeypatch, tmp_path):
+    monkeypatch.setenv("KSANA_ENCODER_PORT_7", "33007")
+    monkeypatch.setenv("KSANA_ENCODER_PORT_2", "33007")
+    monkeypatch.setattr(utils.subprocess, "Popen", lambda *a, **kw: pytest.fail("must not spawn"))
+    args = type("Args", (), {
+        "encoder_gpu": "7,2", "host": "localhost", "config_file": str(write_config(tmp_path)),
+    })()
+    with pytest.raises(ValueError, match="duplicates"):
+        utils.start_encoder_processes(args)

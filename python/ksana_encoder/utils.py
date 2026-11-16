@@ -133,17 +133,23 @@ def _parse_gpu_list(value) -> list:
     return [item.strip() for item in str(value).split(",") if item.strip()]
 
 
-def _parse_encoder_endpoints(engine_args):
-    """Parse encoder GPU list and compute (host, port) pairs.
-
-    Returns:
-        tuple: (encoder_gpus, host, base_port)
-            encoder_gpus: list of GPU id strings, e.g. ["6", "7"]
-            host: bind host string
-            base_port: int starting port
-    """
+def _parse_encoder_endpoints(engine_args, *, warn_overlap=False):
+    """Resolve each physical encoder GPU's port from the parent environment."""
     encoder_gpus = _parse_gpu_list(engine_args.encoder_gpu)
-    return encoder_gpus, engine_args.host, engine_args.encoder_base_port
+    _validate_encoder_gpus(encoder_gpus, getattr(engine_args, "llm_gpu", None) if warn_overlap else None)
+    ports = []
+    for gpu_id in encoder_gpus:
+        name = f"KSANA_ENCODER_PORT_{gpu_id}"
+        value = os.environ.get(name)
+        if value is None or not value.isascii() or not value.isdigit():
+            raise ValueError(f"{name} must be set to a TCP port in the range 1-65535")
+        port = int(value)
+        if not 1 <= port <= 65535:
+            raise ValueError(f"{name} must be set to a TCP port in the range 1-65535")
+        if port in ports:
+            raise ValueError(f"{name} duplicates an encoder port: {port}")
+        ports.append(port)
+    return encoder_gpus, engine_args.host, ports
 
 
 def _validate_encoder_gpus(encoder_gpus, llm_gpu=None) -> None:
@@ -197,8 +203,7 @@ def start_encoder_processes(engine_args):
     Returns:
         list[subprocess.Popen]
     """
-    encoder_gpus, host, base_port = _parse_encoder_endpoints(engine_args)
-    _validate_encoder_gpus(encoder_gpus, getattr(engine_args, "llm_gpu", None))
+    encoder_gpus, host, ports = _parse_encoder_endpoints(engine_args, warn_overlap=True)
 
     encoder_script = os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "encoder_server.py",
@@ -209,8 +214,7 @@ def start_encoder_processes(engine_args):
         )
 
     procs = []
-    for i, gpu_id in enumerate(encoder_gpus):
-        port = base_port + i
+    for i, (gpu_id, port) in enumerate(zip(encoder_gpus, ports)):
         env = os.environ.copy()
         _configure_visible_devices(gpu_id, env)
         env["ENCODER_GPU"] = gpu_id
@@ -291,9 +295,9 @@ def build_encoder_urls(engine_args):
     Returns:
         list[str], e.g. ``["tcp://127.0.0.1:30000", "tcp://127.0.0.1:30001"]``
     """
-    encoder_gpus, host, base_port = _parse_encoder_endpoints(engine_args)
+    _, host, ports = _parse_encoder_endpoints(engine_args)
     connect_host = "127.0.0.1" if host in ("", "0.0.0.0", "::", "[::]") else host
-    return [f"tcp://{connect_host}:{base_port + i}" for i in range(len(encoder_gpus))]
+    return [f"tcp://{connect_host}:{port}" for port in ports]
 
 
 def cleanup_encoder_processes(encoder_processes):

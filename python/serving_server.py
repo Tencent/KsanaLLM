@@ -123,15 +123,7 @@ if __name__ == '__main__':
     )
 
     if embedded_encoder:
-        # encoder_base_port is the only mandatory field: it is what assigns each
-        # encoder child its ZMQ port (base + index); there is nothing to derive it
-        # from.
-        if engine_args.encoder_base_port is None:
-            raise ValueError(
-                "encoder_base_port must be configured when encoder_gpu is set: "
-                "encoder i is served on port encoder_base_port + i"
-            )
-
+        # Each GPU's TCP port is supplied through KSANA_ENCODER_PORT_<gpu_id>.
         # llm_gpu is optional. It pins CUDA_VISIBLE_DEVICES (and therefore the
         # executor rank -> device mapping) to the LLM devices. Leave it unset when
         # the encoders share every GPU with the LLM: the serving process then keeps
