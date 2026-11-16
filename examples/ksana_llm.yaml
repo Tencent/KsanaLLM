@@ -131,6 +131,13 @@ setting:
     # 当前示例推荐配套 scheduler_type: 1、mtp_step_num: 0、enable_xgrammar: false；不要只改此开关。
     # 最终以启动日志中的 [FastPath] enabled/disabled 为准。
     enable_executor_build_ahead: false
+    # decode 优先窗口长度 N：某个 step admit 了 prefill 后，接下来 N 个逻辑 step 只调度 decode，
+    # 用来避免长 prefill chunk 拉长 decode 间隔（降低 TPOT，代价是 TTFT 上升）。0 表示关闭。
+    # 仅 scheduler_type: 1（EVENT_DRIVEN）支持，且与 pp_multibatch_wb_strategy 互斥（启动报错）。
+    prefill_decode_interval: 0
+    # 窗口生效所需的最少 decode 请求数，按本 step 规划的 decode 数判定。
+    # 0 表示不设门槛；本 step 规划的 decode 数为 0（或不足该值）时窗口立即失效、prefill 放行。
+    prefill_decode_interval_min_bs: 0
   # 显存块相关配置
   block_manager:
     # 单个block可处理的最大token个数

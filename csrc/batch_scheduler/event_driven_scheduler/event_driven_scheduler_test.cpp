@@ -2,8 +2,10 @@
 
 ==============================================================================*/
 
+#include <algorithm>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <thread>
 
 #include "batch_scheduler/batch_scheduler_test.h"
@@ -19,18 +21,107 @@
 
 using namespace ksana_llm;
 
+namespace {
+
+// Checks the decode-only window per DP on every launched step, mirroring ContinuousBatchingBackend. The window is
+// global: a step that admits prefill on some DP arms it for the next interval steps unless some DP is held by it.
+// Inside the window a DP with at least threshold decode requests is held and must not admit prefill. The window is
+// cancelled when no DP is held, and a window that holds prefill back is never re-armed.
+class PrefillDecodeIntervalCheckHook : public ParallelTester::ExeHookInterface {
+ public:
+  PrefillDecodeIntervalCheckHook(size_t interval, size_t min_bs)
+      : interval_(interval), threshold_(std::max<size_t>(min_bs, 1)) {}
+
+  ~PrefillDecodeIntervalCheckHook() {
+    KLLM_LOG_INFO << "~PrefillDecodeIntervalCheckHook, before_step_num=" << before_step_num
+                  << ", window_hold_step_num=" << window_hold_step_num_ << ", window_cancel_num=" << window_cancel_num_
+                  << ", max_window_len=" << max_window_len_;
+    // The window must have held prefill back at least once, otherwise this test does not exercise it.
+    EXPECT_GT(window_hold_step_num_, 0);
+    EXPECT_LE(max_window_len_, interval_);
+  }
+
+  void CheckScheduleResult(const std::shared_ptr<ScheduleResult>& schedule_result) override {
+    const size_t step = static_cast<size_t>(before_step_num++);
+    // Per-DP view of this step. A request whose prompt is not fully cached yet is still prefilling.
+    const auto& dp_reqs_list = schedule_result->generation_output_group.reqs;
+    std::vector<size_t> decode_nums(dp_reqs_list.size(), 0);
+    std::vector<bool> has_prefills(dp_reqs_list.size(), false);
+    for (size_t dp = 0; dp < dp_reqs_list.size(); ++dp) {
+      for (const auto& req : dp_reqs_list[dp]) {
+        if (req->kv_cached_token_num < req->input_tokens.size()) {
+          has_prefills[dp] = true;
+        } else {
+          ++decode_nums[dp];
+        }
+      }
+    }
+
+    const bool in_window = last_prefill_step_.has_value() && step - *last_prefill_step_ <= interval_;
+    bool any_held = false;
+    bool any_prefill = false;
+    for (size_t dp = 0; dp < dp_reqs_list.size(); ++dp) {
+      any_prefill = any_prefill || has_prefills[dp];
+      if (in_window && decode_nums[dp] >= threshold_) {
+        any_held = true;
+        if (has_prefills[dp]) {
+          ADD_FAILURE() << "prefill admitted on a held DP inside the decode-only window, step=" << step
+                        << ", last_prefill_step=" << *last_prefill_step_ << ", dp=" << dp
+                        << ", decode_num=" << decode_nums[dp];
+        }
+      }
+    }
+
+    if (!in_window) {
+      window_len_ = 0;
+    } else if (any_held) {
+      ++window_hold_step_num_;
+      ++window_len_;
+      max_window_len_ = std::max(max_window_len_, window_len_);
+    } else {
+      // No DP is held, so the scheduler cancels the window.
+      ++window_cancel_num_;
+      last_prefill_step_.reset();
+      window_len_ = 0;
+    }
+    // Only a step with no held DP may arm the window; the window then covers the following interval steps.
+    if (!any_held && any_prefill) {
+      last_prefill_step_ = step;
+      window_len_ = 0;
+    }
+  }
+
+ private:
+  size_t interval_;
+  size_t threshold_;
+  std::optional<size_t> last_prefill_step_;
+  size_t window_hold_step_num_ = 0;
+  size_t window_cancel_num_ = 0;
+  size_t window_len_ = 0;
+  size_t max_window_len_ = 0;
+};
+
+}  // namespace
+
 class EventDrivenSchedulerTest : public BaseSchedulerTest {
  protected:
   void InitScheduleProcessor() override {
-    const size_t attn_dp_size = 1;
+    const size_t attn_dp_size = dp_num_;
     auto event_driven_schedule_processor = std::make_shared<EventDrivenScheduleProcessor>(
         attn_dp_size, /*pipeline_stage_count=*/1, batch_scheduler_config_.max_pp_batch_num,
         batch_scheduler_config_.enable_executor_build_ahead);
 
+    batch_scheduler_config_.prefill_decode_interval = prefill_decode_interval_;
+    batch_scheduler_config_.prefill_decode_interval_min_bs = prefill_decode_interval_min_bs_;
+    // The scheduler divides by the attention block size, so the fixture must set it as the real config does.
+    runtime_config_.attn_backend_config.block_token_num = block_manager_config_.device_allocator_config.block_token_num;
     event_driven_schedule_processor->SetScheduleBackend(
         std::make_shared<ContinuousBatchingBackend>(batch_scheduler_config_, runtime_config_));
 
-    event_driven_schedule_processor->SetCacheManagers({cache_manager});
+    // Every DP slot shares one cache manager: InitializeCachedBlocks takes all free device blocks, so a second manager
+    // on the same allocator group would start with none, and the simulator checks KV contents through that one group.
+    std::vector<std::shared_ptr<CacheManagerInterface>> dp_cache_managers(attn_dp_size, cache_manager);
+    event_driven_schedule_processor->SetCacheManagers(dp_cache_managers);
     event_driven_schedule_processor->SetScheduleHookManager(std::make_shared<ScheduleHookManager>());
 
     event_driven_schedule_processor->SetWorkloadBalancer(std::make_shared<BasicWorkloadBalancer>(
@@ -41,7 +132,59 @@ class EventDrivenSchedulerTest : public BaseSchedulerTest {
     schedule_processor_ = event_driven_schedule_processor;
     schedule_processor_->Initialize(nullptr);
   }
+
+  // Decode-only window knobs fed to the backend by InitScheduleProcessor; 0 keeps the window disabled.
+  size_t prefill_decode_interval_ = 0;
+  size_t prefill_decode_interval_min_bs_ = 0;
+  // attn_data_parallel_size used by InitScheduleProcessor and CommonSetUp.
+  size_t dp_num_ = 1;
+
+  void RunPrefillDecodeIntervalCheck(size_t interval, size_t min_bs, int dp_num = 1) {
+    prefill_decode_interval_ = interval;
+    prefill_decode_interval_min_bs_ = min_bs;
+    dp_num_ = static_cast<size_t>(dp_num);
+    split_fuse_token_num_ = 16;
+    enable_prefix_cache_ = false;
+    CommonSetUp(dp_num);
+
+    ParallelTester tester(schedule_processor_, env_simulator_);
+    std::vector<ParallelTester::ExeHookInterface*> hooks;
+    ParallelTester::DefaultResultCheckHook default_hook(env_simulator_);
+    PrefillDecodeIntervalCheckHook interval_hook(interval, min_bs);
+    hooks.push_back(&default_hook);
+    hooks.push_back(&interval_hook);
+
+    int request_num = 10;
+    int client_num = 10;
+    std::vector<ParallelTester::RequestInfo> req_list;
+    tester.GenerateRequests(request_num, /*min_expect_output_num=*/1, /*max_expect_output_num=*/40,
+                            /*min_input_num=*/17, /*max_input_num=*/60, req_list);
+    tester.InitRequestInfoListByDefault(req_list);
+    tester.DoParallelRequestAndCheck(client_num, req_list, hooks, 60);
+  }
 };
+
+TEST_F(EventDrivenSchedulerTest, PrefillDecodeIntervalTest) {
+  KLLM_LOG_INFO << "PrefillDecodeIntervalTest start";
+  RunPrefillDecodeIntervalCheck(/*interval=*/2, /*min_bs=*/0);
+}
+
+TEST_F(EventDrivenSchedulerTest, PrefillDecodeIntervalMinBsTest) {
+  KLLM_LOG_INFO << "PrefillDecodeIntervalMinBsTest start";
+  RunPrefillDecodeIntervalCheck(/*interval=*/2, /*min_bs=*/2);
+}
+
+// Multi-DP: the window is global but hold is per DP. Prefill admitted on one DP must not re-arm the window
+// indefinitely while another DP is held; the same interval/length invariants must hold across DPs.
+TEST_F(EventDrivenSchedulerTest, PrefillDecodeIntervalMultiDpTest) {
+  KLLM_LOG_INFO << "PrefillDecodeIntervalMultiDpTest start";
+  RunPrefillDecodeIntervalCheck(/*interval=*/2, /*min_bs=*/0, /*dp_num=*/2);
+}
+
+TEST_F(EventDrivenSchedulerTest, PrefillDecodeIntervalMultiDpMinBsTest) {
+  KLLM_LOG_INFO << "PrefillDecodeIntervalMultiDpMinBsTest start";
+  RunPrefillDecodeIntervalCheck(/*interval=*/2, /*min_bs=*/2, /*dp_num=*/2);
+}
 
 TEST_F(EventDrivenSchedulerTest, SwaBasicTokenGenerationTest) {
   // SWA enabled, prefix cache disabled.

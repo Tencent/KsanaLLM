@@ -151,6 +151,12 @@ struct BatchSchedulerConfig {
   // especially when dealing with long texts.
   size_t split_fuse_token_num = 0;
 
+  // Decode-only interval (EVENT_DRIVEN scheduler only): after a schedule step admits prefill, the next
+  // prefill_decode_interval steps schedule decode only before prefill is admitted again. 0 disables it.
+  size_t prefill_decode_interval = 0;
+  // The interval applies only while the decode batch holds at least this many requests. 0 applies it at any size.
+  size_t prefill_decode_interval_min_bs = 0;
+
   // The number of tokens per request requiring decode computation defaults to 1. When MTP or speculative decoding is
   // enabled, a single request will compute multiple tokens.
   size_t max_decode_tokens_per_req = 1;

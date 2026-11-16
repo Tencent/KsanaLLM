@@ -153,8 +153,65 @@ void ContinuousBatchingBackend::Schedule(const ScheduleContext& context,
   ScanAbortedPreprocessingReqs(context, planning_batch, events, emitted_event_keys);
   std::unordered_set<size_t> blocked_prefill_dps;
   ProcessDecodingQueue(context, planning_batch, blocked_prefill_dps, events, emitted_event_keys);
+  // 窗口拦截使用独立集合，不与 ProcessDecodingQueue 的集合混用，避免依赖调用顺序。
+  std::unordered_set<size_t> interval_blocked_dps;
+  BlockPrefillInDecodeInterval(context, planning_batch, interval_blocked_dps);
+  blocked_prefill_dps.insert(interval_blocked_dps.begin(), interval_blocked_dps.end());
   ProcessPrefillingQueue(context, planning_batch, blocked_prefill_dps, events, emitted_event_keys);
+  ArmPrefillDecodeInterval(context, planning_batch, /*interval_held=*/!interval_blocked_dps.empty());
 }
+
+void ContinuousBatchingBackend::BlockPrefillInDecodeInterval(const ScheduleContext& context,
+                                                             const PlanningBatch& planning_batch,
+                                                             std::unordered_set<size_t>& interval_blocked_dps) {
+  const size_t interval = batch_scheduler_config_.prefill_decode_interval;
+  if (interval == 0 || !last_prefill_schedule_step_.has_value()) {
+    return;
+  }
+  const size_t step = context.GetScheduleStep();
+  const size_t last_prefill_step = *last_prefill_schedule_step_;
+  // 不在窗口内（尚未 admit 过 prefill，或已经走完 interval 个 decode step）时 prefill 正常调度。
+  if (step <= last_prefill_step || step - last_prefill_step > interval) {
+    return;
+  }
+  // 此时 running_reqs 只含本轮已规划的 decode（prefill 尚未加入），即本 step 实际执行的 decode batch。
+  // 只有 decode 真的会执行时才拦截 prefill：否则 step 无法推进，窗口永远不会结束。
+  bool blocked = false;
+  for (size_t dp_idx = 0; dp_idx < planning_batch.dp_batches.size(); ++dp_idx) {
+    const size_t decode_num = planning_batch.dp_batches[dp_idx].running_reqs.size();
+    if (decode_num == 0 || decode_num < batch_scheduler_config_.prefill_decode_interval_min_bs) {
+      continue;
+    }
+    interval_blocked_dps.insert(dp_idx);
+    blocked = true;
+  }
+  if (!blocked) {
+    // decode 数不足 min_bs 或没有 decode 时窗口作废，下一次 prefill 立即放行。
+    last_prefill_schedule_step_.reset();
+    return;
+  }
+  KLLM_LOG_SCHEDULER << "Hold prefill in decode interval, step=" << step << ", last_prefill_step=" << last_prefill_step
+                     << ", interval=" << interval;
+}
+
+void ContinuousBatchingBackend::ArmPrefillDecodeInterval(const ScheduleContext& context,
+                                                         const PlanningBatch& planning_batch, bool interval_held) {
+  if (batch_scheduler_config_.prefill_decode_interval == 0) {
+    return;
+  }
+  // 窗口是全局的：只要本 step 有任一 DP 被拦截 prefill，就不能因为另一个 DP 的 prefill 重新武装窗口，
+  // 否则未被拦截的 DP 会每 step 刷新窗口，被拦截 DP 的 prefill 将无限期推迟。
+  if (interval_held) {
+    return;
+  }
+  for (const auto& dp_batch : planning_batch.dp_batches) {
+    if (DpBatchHasPrefill(dp_batch)) {
+      last_prefill_schedule_step_ = context.GetScheduleStep();
+      return;
+    }
+  }
+}
+
 
 void ContinuousBatchingBackend::UpdateWithGenerationResult(size_t multi_batch_id,
                                                            const GenerationOutputGroup& generation_output,

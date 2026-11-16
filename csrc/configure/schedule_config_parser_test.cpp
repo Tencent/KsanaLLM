@@ -2035,7 +2035,32 @@ TEST_F(ScheduleConfigParserTest, ExplicitHpcAttentionFailsParseAtUnsupportedBloc
   EXPECT_ANY_THROW(parser.UpdateModelConfig(*model_config));
 }
 
-// --- InitConnectorConfig tests ---
+// prefill_decode_interval 与 bucketed PP balance（pp_multibatch_wb_strategy）互斥：窗口依赖的
+// schedule step 不会在该路径推进，启动期必须拒绝。max_pp_batch_num 需要 >1，bucketed 才会保留。
+TEST_F(ScheduleConfigParserTest, PrefillDecodeIntervalRejectsBucketedPpBalance) {
+  BatchSchedulerConfig batch_config;
+  batch_config.scheduler_type = SchedulerType::EVENT_DRIVEN;
+  batch_config.prefill_decode_interval = 2;
+  batch_config.pp_multibatch_wb_strategy.enable = true;
+  parser_->SetBatchSchedulerConfig(batch_config);
+
+  PipelineConfig pipeline_config;
+  pipeline_config.world_size = 2;
+  EXPECT_ANY_THROW(parser_->SetPipelineConfig(pipeline_config));
+}
+
+TEST_F(ScheduleConfigParserTest, PrefillDecodeIntervalAcceptsWithoutBucketedPpBalance) {
+  BatchSchedulerConfig batch_config;
+  batch_config.scheduler_type = SchedulerType::EVENT_DRIVEN;
+  batch_config.prefill_decode_interval = 2;
+  batch_config.pp_multibatch_wb_strategy.enable = false;
+  parser_->SetBatchSchedulerConfig(batch_config);
+
+  PipelineConfig pipeline_config;
+  pipeline_config.world_size = 2;
+  EXPECT_NO_THROW(parser_->SetPipelineConfig(pipeline_config));
+}
+
 
 TEST_F(ScheduleConfigParserTest, ConnectorRoleNoneSkipsConnectorParsing) {
   std::string yaml_path = CreateConnectorYamlConfig("none", "localhost:8080");

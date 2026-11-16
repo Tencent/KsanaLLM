@@ -649,6 +649,15 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.max_chunked_kv_tokens", 0);
   batch_scheduler_config_.max_batch_size =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.max_batch_size", 128);
+  KLLM_CHECK_WITH_INFO(
+      batch_scheduler_config_.prefill_decode_interval_min_bs <= batch_scheduler_config_.max_batch_size,
+      fmt::format("setting.batch_scheduler.prefill_decode_interval_min_bs({}) should not exceed max_batch_size({})",
+                  batch_scheduler_config_.prefill_decode_interval_min_bs, batch_scheduler_config_.max_batch_size));
+  if (batch_scheduler_config_.prefill_decode_interval == 0 &&
+      batch_scheduler_config_.prefill_decode_interval_min_bs > 0) {
+    KLLM_LOG_WARNING << "setting.batch_scheduler.prefill_decode_interval_min_bs is ignored because "
+                        "setting.batch_scheduler.prefill_decode_interval is 0";
+  }
   batch_scheduler_config_.max_pretransfer_batch_size = yaml_reader.GetScalar<size_t>(
       yaml_reader.GetRootNode(), "setting.batch_scheduler.max_pretransfer_batch_size", 64);
   batch_scheduler_config_.transfer_layer_chunk_size =
@@ -657,6 +666,18 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
       yaml_reader.GetScalar<float>(yaml_reader.GetRootNode(), "setting.batch_scheduler.launch_block_threshold", 2.0);
   batch_scheduler_config_.split_fuse_token_num =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.split_fuse_token_num", 0);
+  batch_scheduler_config_.prefill_decode_interval =
+      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.prefill_decode_interval", 0);
+  batch_scheduler_config_.prefill_decode_interval_min_bs = yaml_reader.GetScalar<size_t>(
+      yaml_reader.GetRootNode(), "setting.batch_scheduler.prefill_decode_interval_min_bs", 0);
+  if (batch_scheduler_config_.prefill_decode_interval != 0 &&
+      batch_scheduler_config_.scheduler_type != SchedulerType::EVENT_DRIVEN) {
+    KLLM_LOG_ERROR << "setting.batch_scheduler.prefill_decode_interval requires "
+                      "setting.batch_scheduler.scheduler_type=1 (EVENT_DRIVEN), disabled: "
+                      "prefill_decode_interval and prefill_decode_interval_min_bs reset to 0.";
+    batch_scheduler_config_.prefill_decode_interval = 0;
+    batch_scheduler_config_.prefill_decode_interval_min_bs = 0;
+  }
   batch_scheduler_config_.mtp_step_num =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.mtp_step_num", 0);
   batch_scheduler_config_.enable_speculative_decoding = yaml_reader.GetScalar<bool>(
@@ -2299,6 +2320,11 @@ void ScheduleConfigParser::SetPipelineConfig(const PipelineConfig &pipeline_conf
     KLLM_LOG_WARNING << "Disable pp balance since max_pp_batch_num is 1.";
     batch_scheduler_config_.pp_multibatch_wb_strategy.enable = false;
   }
+  // The bucketed PP balance path never advances the schedule step that the decode-only interval counts.
+  KLLM_CHECK_WITH_INFO(
+      batch_scheduler_config_.prefill_decode_interval == 0 || !batch_scheduler_config_.pp_multibatch_wb_strategy.enable,
+      "setting.batch_scheduler.prefill_decode_interval is not supported with "
+      "setting.batch_scheduler.pp_multibatch_wb_strategy (bucketed scheduling)");
   runtime_config_.max_pp_batch_num = batch_scheduler_config_.max_pp_batch_num;
 }
 
