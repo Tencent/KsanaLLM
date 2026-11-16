@@ -23,6 +23,7 @@
 
 #include "device/kunlun/xpu_utils.h"
 #include "utils/logger.h"
+#include "utils/utils.h"
 
 namespace xfa = baidu::xpu::xfa;
 
@@ -1162,21 +1163,23 @@ int XpuKpeExpand<float>(xdnn::Context*, const float*, float*, int64_t, int64_t, 
 
 // ── DeepSeek-V4.1 SWA attention over an indexed window cache ──────────────────
 
+bool IsXpuHybridAttentionMultiStreamEnabled() {
+  static const bool enabled = IsEnvEnabled("KSANA_HYBRID_ATTN_MULTISTREAM");
+  return enabled;
+}
+
 namespace {
 
 // XFA reads this process-wide switch during host dispatch. Restore it after enqueue.
 class ScopedHybridAttentionMode {
  public:
   explicit ScopedHybridAttentionMode(bool multistream) {
-    if (!multistream) return;
-    changed_ = true;
     const char* old = std::getenv(kEnv);
     present_ = old != nullptr;
     if (old) previous_ = old;
-    KLLM_CHECK_WITH_INFO(setenv(kEnv, "3", 1) == 0, "Failed to set hybrid attention mode");
+    KLLM_CHECK_WITH_INFO(setenv(kEnv, multistream ? "3" : "0", 1) == 0, "Failed to set hybrid attention mode");
   }
   ~ScopedHybridAttentionMode() {
-    if (!changed_) return;
     if (present_)
       setenv(kEnv, previous_.c_str(), 1);
     else
@@ -1186,7 +1189,6 @@ class ScopedHybridAttentionMode {
  private:
   static constexpr const char* kEnv = "XPU_HYBRID_ATTN_USE_GATHER_MULTISTREAM";
   bool present_ = false;
-  bool changed_ = false;
   std::string previous_;
 };
 
@@ -1208,9 +1210,10 @@ int XpuHybridAttention(xdnn::Context* ctx, const T* q, const T* win_kv_cache, co
   xdnn::VectorParam<TID> qlod_param = {const_cast<TID*>(qlod), qlod_len, const_cast<TID*>(qlod_device)};
   xdnn::VectorParam<TID> kvseqlen_param = {const_cast<TID*>(kvseqlen), kvseqlen_len, const_cast<TID*>(kvseqlen_device)};
 
-  const bool multistream = std::is_same_v<T, xbfloat16_t> && side_stream != nullptr && side_stream != ctx->xpu_stream &&
-                           com_kv_cache != nullptr && com_indices != nullptr && compress_ratio > 0 && com_topk > 0 &&
-                           max_seq_com_kv > 0 && batch_num <= 4096;
+  const bool multistream = IsXpuHybridAttentionMultiStreamEnabled() && std::is_same_v<T, xbfloat16_t> &&
+                           side_stream != nullptr && side_stream != ctx->xpu_stream && com_kv_cache != nullptr &&
+                           com_indices != nullptr && compress_ratio > 0 && com_topk > 0 && max_seq_com_kv > 0 &&
+                           batch_num <= 4096;
   if (multistream) {
     const auto ready = ctx->get_multi_stream_ctx()->get_main_stream_event();
     XPU_CHECK(xpu_event_record(ready, ctx->xpu_stream));

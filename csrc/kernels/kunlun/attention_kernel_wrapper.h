@@ -295,6 +295,9 @@ int XpuKpeExpand(xdnn::Context* ctx, const T* k_pe, T* v_k, int64_t tokens, int6
 
 // ── DeepSeek-V4.1 SWA attention ─────────────────────────────────────────────
 
+// Disabled by default; set KSANA_HYBRID_ATTN_MULTISTREAM=1 before startup to enable.
+bool IsXpuHybridAttentionMultiStreamEnabled();
+
 // DeepSeek-V4.1 sliding-window attention with optional compressed KV; wraps xfa::hybrid_attention.
 // q/o: [Σ q_seq, head_num, head_dim]; XB input produces BF16 output, otherwise T.
 // win_indices: [Σ q_seq, max_window_size], indexing head_dim-wide rows in the flat win_kv_cache
@@ -306,7 +309,8 @@ int XpuKpeExpand(xdnn::Context* ctx, const T* k_pe, T* v_k, int64_t tokens, int6
 // max_logits/lse: optional scratch, [Σ q_seq, head_num] or larger; nullptr is allowed.
 // total_win_cache_token_num/total_com_cache_token_num: cache row counts; -1 enables inference.
 // side_stream: optional gather stream for XB compressed attention; wrapper handles synchronization.
-//   The caller owns a dedicated L3 context; nullptr disables the side stream.
+//   Requires KSANA_HYBRID_ATTN_MULTISTREAM=1 and a dedicated L3 context owned by the caller;
+//   nullptr disables the side stream.
 template <typename T, typename TID = int32_t>
 int XpuHybridAttention(xdnn::Context* ctx, const T* q, const T* win_kv_cache, const TID* win_indices,
                        const T* com_kv_cache, const TID* com_indices,

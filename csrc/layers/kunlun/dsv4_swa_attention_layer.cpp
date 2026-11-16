@@ -147,16 +147,6 @@ Status ForwardDsv4Swa(const Dsv4AttentionInputs& inputs, Tensor* output, Context
 
 }  // namespace
 
-namespace {
-
-// The DSv4.1 layer parameters end with compress_ratio (uint32). Layouts without it (window-only) read as 0.
-uint32_t CompressRatioParam(const std::vector<std::any>& parameters) {
-  const auto* ratio = parameters.empty() ? nullptr : std::any_cast<uint32_t>(&parameters.back());
-  return ratio != nullptr ? *ratio : 0;
-}
-
-}  // namespace
-
 // ── Kunlun PCP two-phase (write / attend) ────────────────────────────────────
 // The write covers the CP group's whole gathered new-token set: positions and write slots come from the batch meta. The
 // attend covers this rank's zigzag rows. Their window rows and visible lengths are the batch's PCP plan
@@ -288,7 +278,6 @@ Status ForwardPcpAttendOnly(const Dsv4AttentionInputs& inputs, Tensor& expanded_
                        max_position, cos_sin_cache, rows);
 }
 
-
 // ── FlashDsv4AttentionLayer (prefill) ───────────────────────────────────────
 
 Status FlashDsv4AttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -297,8 +286,8 @@ Status FlashDsv4AttentionLayer::Init(const std::vector<std::any>& parameters, co
   KLLM_CHECK_WITH_INFO(rotary_embedding_klx_.has_value(), "Dsv4SwaAttentionLayer requires a RoPE cache");
   // The PCP attend scratch is only written by ForwardAttendOnly, which runs on the CP path; skip it otherwise.
   if (runtime_config.parallel_basic_config.attn_cp_size > 1) {
-    kunlun_pcp_scratch_ = AcquirePcpScratch(rank, static_cast<int64_t>(PcpScratchRows(runtime_config)), num_heads_,
-                                            head_size_);
+    kunlun_pcp_scratch_ =
+        AcquirePcpScratch(rank, static_cast<int64_t>(PcpScratchRows(runtime_config)), num_heads_, head_size_);
   }
   return Status();
 }

@@ -67,24 +67,39 @@ void WarmupCostProfiler::Init(std::shared_ptr<ScheduleProcessorInterface> schedu
   KLLM_CHECK(env_->GetRuntimeConfig(runtime_config).OK());
   block_token_num_ = runtime_config.attn_backend_config.block_token_num;
 
-  // Keep the sampling prefix internal, block-aligned, and within the sequence limit.
-  constexpr size_t kDefaultPrefixTokens = 512;
-  KLLM_CHECK(block_token_num_ > 0);
-  KLLM_CHECK_WITH_INFO(batch_scheduler_config.max_token_len > max_decode_tokens_per_req_ + 2 * block_token_num_,
-                       "DSpark cost profiling requires room for two cached prefix blocks and a draft block");
-  const size_t max_prefix_tokens = batch_scheduler_config.max_token_len - max_decode_tokens_per_req_ - 1;
-  prefix_token_len_ = std::min(kDefaultPrefixTokens, max_prefix_tokens) / block_token_num_ * block_token_num_;
-  KLLM_CHECK(prefix_token_len_ > block_token_num_);
-
   CacheManagerConfig cache_config;
   KLLM_CHECK(env_->GetCacheManagerConfig(cache_config).OK());
+  const bool encoder_replay = cache_config.enable_swa_encoder_replay && cache_config.sliding_window_size > 0;
+
+  // Keep the sampling prefix internal, block-aligned, and within the sequence limit.
+  KLLM_CHECK(block_token_num_ > 0);
+  KLLM_CHECK_WITH_INFO(batch_scheduler_config.max_token_len > max_decode_tokens_per_req_ &&
+                           batch_scheduler_config.max_token_len - max_decode_tokens_per_req_ - 1 >= block_token_num_,
+                       "DSpark cost profiling requires room for a cached prefix block and a draft block");
+  const size_t max_prefix_tokens = batch_scheduler_config.max_token_len - max_decode_tokens_per_req_ - 1;
+  if (encoder_replay) {
+    // Replay must leave a nonzero cached skip before the rebuilt SWA window.
+    constexpr size_t kReplayPrefixTokens = 512;
+    KLLM_CHECK_WITH_INFO(
+        max_prefix_tokens >= 2 * block_token_num_,
+        "DSpark encoder-replay cost profiling requires room for two cached prefix blocks and a draft block");
+    prefix_token_len_ = std::min(kReplayPrefixTokens, max_prefix_tokens) / block_token_num_ * block_token_num_;
+    KLLM_CHECK(prefix_token_len_ > block_token_num_);
+  } else {
+    // A single cached block suffices without replay; retain the original 256-token default.
+    constexpr size_t kDefaultPrefixTokens = 256;
+    prefix_token_len_ = std::min(std::max(kDefaultPrefixTokens, block_token_num_), max_prefix_tokens) /
+                        block_token_num_ * block_token_num_;
+  }
   expected_prefix_hit_tokens_ = prefix_token_len_;
-  if (cache_config.enable_swa_encoder_replay && cache_config.sliding_window_size > 0) {
+  if (encoder_replay) {
     KLLM_CHECK(prefix_token_len_ > cache_config.sliding_window_size);
     // Encoder replay reports the skip before the rebuilt SWA window, rather than the full FA hit.
     expected_prefix_hit_tokens_ =
         (prefix_token_len_ - cache_config.sliding_window_size) / block_token_num_ * block_token_num_;
   }
+  KLLM_CHECK_WITH_INFO(prefix_token_len_ + kStepGenerateTokenNum <= max_step_token_num_,
+                       "DSpark cost profiling requires room for the initial prefix warmup");
 
   KLLM_LOG_INFO << "WarmupCostProfiler initialized: max_batch_size=" << max_batch_size_
                 << ", max_decode_tokens_per_req=" << max_decode_tokens_per_req_
@@ -169,10 +184,15 @@ Status WarmupCostProfiler::RunBatch(size_t batch_size, size_t total_decode_token
 }
 
 Status WarmupCostProfiler::ProfileOnePoint(size_t batch_size, size_t total_decode_tokens) {
-  // Include seeded drafts and full prefixes so cache-miss retries also fit the token budget.
-  if (batch_size * prefix_token_len_ + total_decode_tokens > max_step_token_num_) {
-    KLLM_LOG_WARNING << "WarmupCostProfiler: skipping point exceeding cold-prefix token budget, batch_size="
-                     << batch_size << ", X=" << total_decode_tokens << ", prefix_token_len=" << prefix_token_len_
+  // Charge only queries forwarded with a prefix hit, including the rebuilt replay window.
+  const size_t replay_tokens_per_req = prefix_token_len_ - expected_prefix_hit_tokens_;
+  const size_t target_queries = batch_size * replay_tokens_per_req + total_decode_tokens;
+  // DSpark always generates a full draft block, even when profiling a narrower target pass.
+  const size_t draft_queries = batch_size * (max_decode_tokens_per_req_ - kStepGenerateTokenNum);
+  if (std::max(target_queries, draft_queries) > max_step_token_num_) {
+    KLLM_LOG_WARNING << "WarmupCostProfiler: skipping point exceeding cached-prefix query token budget, batch_size="
+                     << batch_size << ", X=" << total_decode_tokens
+                     << ", replay_tokens_per_req=" << replay_tokens_per_req << ", draft_queries=" << draft_queries
                      << ", max_step_tokens=" << max_step_token_num_;
     return Status();
   }

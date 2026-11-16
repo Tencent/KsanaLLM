@@ -79,7 +79,7 @@ class AttentionKernelWrapperTest : public testing::Test {
     Tensor output = Upload(std::vector<uint16_t>(query.size(), 0x7fc0), TYPE_BF16, {kBatch, kHeads, kHeadDim});
 
     Stream& stream = device_->GetPrimaryComputeStream();
-    const bool multistream = compressed && std::is_same_v<T, xbfloat16_t>;
+    const bool multistream = IsXpuHybridAttentionMultiStreamEnabled() && compressed && std::is_same_v<T, xbfloat16_t>;
     auto* ctx = static_cast<xdnn::Context*>(multistream ? device_->ext->GetMultiStreamContext()
                                                         : device_->ext->GetXdnnContext(stream.Get()));
     const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));

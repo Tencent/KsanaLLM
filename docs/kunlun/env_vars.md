@@ -54,6 +54,8 @@ Kunlun 平台环境变量分两层注入：
 | 环境变量 | 默认值 | 读取方 | 说明 |
 |----------|--------|--------|------|
 | `XPU_DSA_USE_GATHER_MULTISTREAM` | 每次 launch 前按调用设置 | xflash-attention DSA 算子 | `1`=启用 L3 作中间 buf 的多流 gather（需调用方 install 90MB L3 arena），`0`=单流。由 `XpuDsaPrefill` 在 launch 前 `setenv`，vendor 每次 launch 都用 `getenv` 读取（无缓存）。该变量是**进程级**的，因此要求同一进程内只有一个线程发起 DSA prefill —— 当前每 rank 只有单个 executor 线程，满足该前提。 |
+| `KSANA_HYBRID_ATTN_MULTISTREAM` | `0`（默认关闭） | KsanaLLM | 启动前设为 `1` 开启 hybrid attention 多 stream gather；仅对带 compressed KV 的 XB attention 且 batch 行数不超过 4096 生效，普通路径和 PCP 路径共用此开关。开关仅控制多 stream 执行，专用的 90 MiB L3 context 仍按原逻辑分配。首次使用时读取并缓存。 |
+| `XPU_HYBRID_ATTN_USE_GATHER_MULTISTREAM` | 每次 launch 前按调用设置 | xflash-attention hybrid attention 算子 | 由封装层临时设为 `3`（多 stream）或 `0`（单 stream），launch 后恢复原值；使用 `KSANA_HYBRID_ATTN_MULTISTREAM` 控制启用。 |
 | `KSANA_DSA_PREFILL_SIDE` | 未设置即启用（`0` 关闭） | KsanaLLM | 长 query 的 prefill 是否用独立 side stream 做 KV gather，仅对 `max_query_len >= 2048` 生效。关闭后回退串行 gather，用于回归/诊断。 |
 | `KSANA_DSA_PREFILL_SIDE_MIN_ROWS` | `0`（不启用行数门槛） | KsanaLLM | `>0` 时除长度门槛外还要求单步 query 行数达到该值才启用 side stream，用于 A/B。 |
 | `KSANA_PREFILL_KVSTORE_DMA` | `0` | KsanaLLM | 仅用于与旧的逐页 DMA 实现做 A/B 对照，不改变数值路径。 |
