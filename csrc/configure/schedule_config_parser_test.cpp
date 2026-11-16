@@ -4336,6 +4336,118 @@ TEST_F(ScheduleConfigParserTest, GdnChunkPrefillAcceptsAlignedSplitFuse) {
   EXPECT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
 }
 
+// KDA（linear-attn）的 prefix cache 只是「借用」SWA 池存 state 快照。GetSWADeviceBlockNum 的
+// 裁剪公式只允许对 KDA 生效：真实 SWA 模型（DSV4 等，use_linear_attn=false）必须原样返回
+// ratio 算出的池量，否则窗口块不够会直接算错输出。
+TEST_F(ScheduleConfigParserTest, RealSwaModelKeepsRatioBlockNumUntrimmed) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/false, /*split_fuse_token_num=*/0);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  const std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;
+  model_config->use_linear_attn = false;  // 真实 SWA 模型
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+
+  // demand 远小于 ratio：若被裁剪，池子会缩到 256 而不是 2000。
+  BatchSchedulerConfig batch_config;
+  ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
+  batch_config.split_fuse_token_num = 8192;
+  batch_config.max_token_len = 65536;  // snapshot_points = 8
+  batch_config.max_batch_size = 32;    // demand = 256
+  parser_->SetBatchSchedulerConfig(batch_config);
+
+  // ratio 0.5 * 4000 = 2000, 不被裁剪。
+  EXPECT_EQ(parser_->GetSWADeviceBlockNum(/*device_blocks_num=*/4000, /*swa_block_num_ratio=*/0.5f), 2000u);
+}
+
+// 同一组参数下，KDA（use_linear_attn=true 且 prefix cache 开）才按快照需求裁剪。
+TEST_F(ScheduleConfigParserTest, KdaSnapshotTrimsSwaPoolToDemand) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, /*split_fuse_token_num=*/64);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  const std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;
+  model_config->use_linear_attn = true;  // KDA 借用 SWA
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+
+  BatchSchedulerConfig batch_config;
+  ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
+  batch_config.split_fuse_token_num = 8192;
+  batch_config.max_token_len = 65536;  // snapshot_points = 8
+  batch_config.max_batch_size = 32;    // demand = 256
+  parser_->SetBatchSchedulerConfig(batch_config);
+
+  // ratio 0.5 * 4000 = 2000, 但快照需求只有 256 → 裁到 256。
+  EXPECT_EQ(parser_->GetSWADeviceBlockNum(/*device_blocks_num=*/4000, /*swa_block_num_ratio=*/0.5f), 256u);
+}
+
+// split_fuse_token_num == 0 是示例 yaml 的取值；此时 stride 跟随 max_step_tokens，池子仍然要被裁剪。
+TEST_F(ScheduleConfigParserTest, KdaSnapshotTrimsSwaPoolFromMaxStepTokensWhenSplitFuseIsOff) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, /*split_fuse_token_num=*/64);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  const std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;
+  model_config->use_linear_attn = true;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+
+  BatchSchedulerConfig batch_config;
+  ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
+  batch_config.split_fuse_token_num = 0;
+  batch_config.max_step_token_num = 8192;
+  batch_config.max_token_len = 65536;
+  batch_config.max_batch_size = 32;
+  parser_->SetBatchSchedulerConfig(batch_config);
+
+  // With split fuse off the parser resets max_step_token_num to max_token_len, so a "snapshot points" estimate
+  // would collapse to one per request. The slots are bound per FA block, so the pool must keep the ratio value.
+  EXPECT_EQ(parser_->GetSWADeviceBlockNum(/*device_blocks_num=*/4000, /*swa_block_num_ratio=*/0.5f), 2000u);
+}
+
+// 需求超过 ratio 估算量时不得反向放大池子。
+TEST_F(ScheduleConfigParserTest, KdaSnapshotLeavesPoolUntouchedWhenDemandExceedsRatio) {
+  std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, /*split_fuse_token_num=*/64);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  const std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;
+  model_config->use_linear_attn = true;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+
+  BatchSchedulerConfig batch_config;
+  ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
+  batch_config.split_fuse_token_num = 8192;
+  batch_config.max_token_len = 65536;
+  batch_config.max_batch_size = 32;  // demand = 256 > ratio 0.5 * 400 = 200
+  parser_->SetBatchSchedulerConfig(batch_config);
+
+  EXPECT_EQ(parser_->GetSWADeviceBlockNum(/*device_blocks_num=*/400, /*swa_block_num_ratio=*/0.5f), 200u);
+}
+
 // 非法: 100 不是 64 的倍数, UpdateModelConfig 必须抛。
 TEST_F(ScheduleConfigParserTest, GdnChunkPrefillRejectsNonAlignedSplitFuse) {
   std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, /*split_fuse_token_num=*/100);
@@ -4661,6 +4773,37 @@ TEST_F(ScheduleConfigParserTest, KdaWithoutMlaRaisesBlockTo256AndKeepsPrefixCach
   RuntimeConfig runtime_config;
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
   EXPECT_TRUE(runtime_config.linear_attn_snapshot_enabled);
+}
+
+// GLM-5.3-Flash 打开 prefix cache 时丢掉用不到的 legacy Mamba 池。关掉时保留原比例。
+TEST_F(ScheduleConfigParserTest, Glm5PrefixCacheDropsLegacyMambaPool) {
+  auto run = [&](bool enable_prefix_caching, float expect_ratio) {
+    std::string yaml_path = CreateLinearAttnSpecYamlConfig(enable_prefix_caching, /*mtp_step_num=*/5,
+                                                           /*min_flexible_cache_num=*/0);
+    ASSERT_FALSE(yaml_path.empty());
+    YamlReader yaml_reader;
+    ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+    std::string model_dir =
+        yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+    ASSERT_FALSE(model_dir.empty());
+
+    auto model_config = LoadModelConfig(model_dir, false);
+    model_config->type = "glm5_next";
+    model_config->num_key_value_heads = 1;
+    model_config->num_nextn_predict_layers = 1;
+    model_config->use_linear_attn = true;
+    model_config->mla = &model_config->mla_config;
+    KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
+    model_config->kimi_linear = &kda_cfg;
+
+    ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+    ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+    BatchSchedulerConfig batch_config;
+    ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
+    EXPECT_FLOAT_EQ(batch_config.mamba_block_num_ratio, expect_ratio);
+  };
+  run(true, 0.0f);
+  run(false, 0.1f);
 }
 
 // KDA + 链式 MTP：PC 必须保持开启（状态快照按 version 行逐条发布），快照开关也随之成立。

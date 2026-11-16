@@ -43,10 +43,12 @@ static bool ShouldPersistSwaBlock(const PrefixCachedRequest* request, size_t blo
 }
 
 // persist=false 时不得 SetSWABlockContentFixed，否则后续查询会把 SWA 当命中终点。
-static void MaybePersistSwaBlock(SWACacheManager* swa_cache_manager, PrefixCachedRequest* request, size_t block_index,
+// Returns whether the block's state was actually marked persisted. Callers must key endpoint flags off this
+// value: the function silently skips in request-private mode and when the encoder-replay mask says 0.
+static bool MaybePersistSwaBlock(SWACacheManager* swa_cache_manager, PrefixCachedRequest* request, size_t block_index,
                                  size_t fa_block_id, bool encoder_replay) {
   if (swa_cache_manager == nullptr) {
-    return;
+    return false;
   }
   const bool persist =
       !swa_cache_manager->IsRequestPrivateMode() && ShouldPersistSwaBlock(request, block_index, encoder_replay);
@@ -56,6 +58,11 @@ static void MaybePersistSwaBlock(SWACacheManager* swa_cache_manager, PrefixCache
   if (persist) {
     swa_cache_manager->SetSWABlockContentFixed(fa_block_id);
   }
+  return persist;
+}
+
+bool PrefixCacheManager::IsKdaSnapshotPool() const {
+  return swa_cache_manager_ != nullptr && cache_manager_config_.sliding_window_size == 1;
 }
 
 PrefixCacheManager::PrefixCacheManager(const CacheManagerConfig& cache_manager_config,
@@ -67,6 +74,10 @@ PrefixCacheManager::PrefixCacheManager(const CacheManagerConfig& cache_manager_c
   // GDN（linear attn）语义标记（= use_linear_attn，prefix cache 关也成立）。
   const auto& model_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
   use_linear_attn_ = model_cfg != nullptr && model_cfg->use_linear_attn;
+  BatchSchedulerConfig batch_cfg;
+  if (Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_cfg).OK()) {
+    mtp_step_num_ = batch_cfg.mtp_step_num;
+  }
 
   root_cached_block_ = new PrefixCachedBlock();
   root_cached_block_->is_root = true;
@@ -304,6 +315,16 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
     // Update the consecutive-streak counter:
     //   - If the new block has a valid SWA entry, extend the streak.
     //   - Otherwise the streak is broken; reset to 0.
+    if (IsKdaSnapshotPool()) {
+      // KDA: a legal endpoint needs BOTH conditions. The flag only says "a prefill step ended here";
+      // it is not cleared when the slot is released, so an evicted slot would re-bind empty and the
+      // model would restore uninitialised state -- a silent false hit. IsSWABlockValid also has to
+      // pass, keyed by the tree block id (same id the slot was bound with).
+      if (cur_block->has_linear_attn_snapshot && swa_cache_manager_->IsSWABlockValid(cur_block->block_id)) {
+        last_swa_valid_idx = i + 1;
+      }
+      continue;
+    }
     if (swa_cache_manager_->IsSWABlockValid(cur_block->block_id)) {
       ++swa_valid_in_window;
     } else {
@@ -425,6 +446,9 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
                                                         cache_manager_config_.sliding_window_size, block_token_num);
     request->shared_block_num = last_fa_valid_idx;
   }
+  // Freeze the external hit. UpdateRequestTokens later stores the publish
+  // cursor in shared_block_num, and that cursor must not become the COW index.
+  request->nextn_hit_block_num = request->shared_block_num;
 
   // last_swa>0 才是 SWA 树命中；encoder replay skip 来自 last_fa，两者必须拆开看。
   if (encoder_replay) {
@@ -515,6 +539,7 @@ void PrefixCacheManager::ResetCachedBlock(PrefixCachedBlock* cached_block) {
 
   cached_block->last_access_seq = 0;
   cached_block->is_shareable = false;
+  cached_block->has_linear_attn_snapshot = false;
   cached_block->is_device_location = true;
   EraseFlexibleCacheMap(cached_block);
   cached_block->token_ids.clear();
@@ -1408,12 +1433,71 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
       }
     }
   }
+  ApplyNextnBoundaryCow(cached_request, req_block_ids);
   KLLM_LOG_SCHEDULER << "AllocateRequestBlocks, req_id=" << req_id << ", block_num=" << block_num
                      << ", req_block_num=" << cached_request->cached_blocks.size()
                      << ", swa_block_idx_offsets.size=" << swa_block_idx_offsets.size() << ", "
                      << Vector2Str(swa_block_idx_offsets);
   mamba_kv_cache_block_id = -1;  // Prefix has no mamba support.
   return Status();
+}
+
+void PrefixCacheManager::ApplyNextnBoundaryCow(PrefixCachedRequest* cached_request, std::vector<int>& req_block_ids) {
+  // nextn_hit_block_num is the radix match. shared_block_num also counts blocks
+  // this request has since published; those pages already hold its KV.
+  // DCP is gone upstream, so the old `dcp_size > 1` guard is dropped with it.
+  if (mtp_step_num_ == 0 || cached_request->nextn_hit_block_num == 0) {
+    return;
+  }
+  // Same block as NextnBoundaryIndex(prefix_cache_len, block_token_num) in the executor: nextn_hit_block_num is
+  // already the matched block count, so the "-1" is the boundary block. The hit length is block aligned by
+  // construction (LinearAttnShareableTokens rounds it down), which is what makes the two forms agree.
+  const size_t idx = cached_request->nextn_hit_block_num - 1;
+  if (idx >= req_block_ids.size() || idx >= cached_request->cached_blocks.size()) {
+    KLLM_LOG_WARNING << "ApplyNextnBoundaryCow req " << cached_request->req_id << ": boundary index " << idx
+                     << " is outside req_block_ids(" << req_block_ids.size() << ")/cached_blocks("
+                     << cached_request->cached_blocks.size() << "); leaving the NextN ledger as is.";
+    return;
+  }
+  const int src = cached_request->cached_blocks[idx]->memory_block_id;
+  if (cached_request->nextn_boundary_block == nullptr) {
+    if (free_cached_blocks_.empty()) {
+      // Tolerant by design, same as upstream NoteNextnCacheWrite: a per-request NextN boundary hole must not
+      // fail the allocation (or the step) for every other request on the rank. The request keeps its hit
+      // without a private boundary block, the shifted NextN row is simply not reused, and the ledger check
+      // downstream logs instead of aborting.
+      KLLM_LOG_WARNING << "NextN boundary copy skipped for req " << cached_request->req_id
+                       << ": no free block. The shifted NextN row will not be reused.";
+      return;
+    }
+    PrefixCachedBlock* block = free_cached_blocks_.front();
+    free_cached_blocks_.pop();
+    ResetCachedBlock(block);
+    cached_request->nextn_boundary_block = block;
+    cached_request->nextn_boundary_src_block = src;
+    KLLM_LOG_INFO << "NextN boundary block req=" << cached_request->req_id << " src=" << src
+                  << " private=" << block->memory_block_id << " hit_blocks=" << cached_request->nextn_hit_block_num;
+  }
+  req_block_ids[idx] = cached_request->nextn_boundary_block->memory_block_id;
+}
+
+void PrefixCacheManager::ReleaseNextnBoundaryBlock(PrefixCachedRequest* cached_request) {
+  PrefixCachedBlock* block = cached_request->nextn_boundary_block;
+  if (block == nullptr) {
+    return;
+  }
+  cached_request->nextn_boundary_block = nullptr;
+  cached_request->nextn_boundary_src_block = -1;
+  ResetCachedBlock(block);
+  free_cached_blocks_.push(block);
+}
+
+int PrefixCacheManager::GetNextnBoundarySrcBlock(int64_t req_id) {
+  const auto it = cached_requests_.find(req_id);
+  if (it == cached_requests_.end()) {
+    return -1;
+  }
+  return it->second->nextn_boundary_src_block;
 }
 
 Status PrefixCacheManager::AllocateBlocksForRemoteCache(int64_t req_id, std::vector<int>& req_block_ids,
@@ -1570,6 +1654,7 @@ Status PrefixCacheManager::ConfirmRemoteCacheLoadingResult(int64_t req_id, const
     TruncateRequestBlocks(cached_request, shareable_block_num);
 
     cached_request->shared_block_num = fa_prefix_block_num;
+    cached_request->nextn_hit_block_num = fa_prefix_block_num;
     cached_request->is_remote_loading = false;
     cached_request->fa_prefix_block_num = 0;
     // G4a: Transition to kRunning only if blocks were allocated (kRemoteLoadingBlockAllocated).
@@ -1686,6 +1771,8 @@ Status PrefixCacheManager::ConfirmRemoteCacheLoadingResult(int64_t req_id, const
   // so cached_blocks.size() == cached_request->cached_blocks.size() is the correct shared count.
   cached_request->shared_block_num =
       matched_remote_swa_block_indexs.empty() ? cached_request->cached_blocks.size() : shareable_block_num;
+  // nextn_hit_block_num 是外部命中的冻结值（见 GetRequestPrefixBlockNumberInternal），
+  // 这里的 shared_block_num 只是发布游标，不能用它覆盖 COW 索引。
   cached_request->is_remote_loading = false;
   cached_request->fa_prefix_block_num = 0;
   // G4b: Same sub-state branching as G4a for the SWA-enabled path.
@@ -1715,6 +1802,7 @@ void PrefixCacheManager::DestroyFinishedRequest(int64_t req_id) {
   EndSwaPutHold(req_id);
 
   PrefixCachedRequest& cached_request = *it->second.get();
+  ReleaseNextnBoundaryBlock(&cached_request);
   RecycleDeferredBlocks(&cached_request);
 
   // G5: Sub-state branching for remote-loading cleanup.
@@ -1805,8 +1893,12 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
   // Try to find a brother block that have same data
   auto it = shadow_parent->children.find(cached_block->token_ids);
   // linear-attn 块 = KV + 边界 state：dst 快照无效不可复用，否则请求读到 state 与位置对不上的上下文。
-  if (it != shadow_parent->children.end() && (!use_linear_attn_ || swa_cache_manager_ == nullptr ||
-                                              swa_cache_manager_->IsSWABlockValid(it->second->block_id))) {
+  // KDA (IsKdaSnapshotPool()) 的 state 有效性由 PrefixCachedBlock::has_linear_attn_snapshot 判断：
+  // swa_blocks_ 以 fa_block_id（请求内的位置）为 key，多个请求会互相覆盖，且树块 id 与它不是同一个
+  // 空间，这里查不出结果。
+  if (it != shadow_parent->children.end() &&
+      (!use_linear_attn_ || swa_cache_manager_ == nullptr || IsKdaSnapshotPool() ||
+       swa_cache_manager_->IsSWABlockValid(it->second->block_id))) {
     PrefixCachedBlock* dst_cached_block = it->second;
     KLLM_LOG_SCHEDULER << "AppendFilledCachedBlock req=" << cached_request->req_id << " block_index=" << block_index
                        << " MERGE path: dst_block_id=" << dst_cached_block->block_id
@@ -1843,8 +1935,14 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
                                                                dst_fa_block_id, virtual_block_index);
         KLLM_CHECK_WITH_INFO(transferred, FormatStr("Transfer SWA block from fa_block_id %zu to %zu failed on merge.",
                                                     src_fa_block_id, dst_fa_block_id));
-        MaybePersistSwaBlock(swa_cache_manager_.get(), cached_request, block_index, dst_fa_block_id,
-                             cache_manager_config_.enable_swa_encoder_replay);
+        const bool persisted = MaybePersistSwaBlock(swa_cache_manager_.get(), cached_request, block_index,
+                                                    dst_fa_block_id, cache_manager_config_.enable_swa_encoder_replay);
+        // The state just moved into dst's slot, so dst becomes a legal KDA endpoint iff this
+        // block is the step boundary that carried the snapshot.
+        if (IsKdaSnapshotPool() && persisted &&
+            (snapshot_ready_block == SIZE_MAX || block_index == snapshot_ready_block)) {
+          dst_cached_block->has_linear_attn_snapshot = true;
+        }
         for (size_t k = 0; k < idxs.size(); ++k) {
           if (idxs[k] == virtual_block_index) {
             ids[k] = dst_fa_block_id;
@@ -1894,10 +1992,16 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
   cached_block->active_requests[cached_request->req_id] = std::make_pair(block_index, cached_request);
 
   // GDN 每批只有 snapshot_ready 的块有快照；encoder replay 再按 persist 掩码决定是否盖章。
+  // has_linear_attn_snapshot 跟着这次发布一起置位：命中侧只认带快照的块，所以它必须
+  // 和「state 真的落盘」严格同步，不能由块序号倒推（尾块对齐后的位置不落在 stride 上）。
   const bool snapshot_ready = snapshot_ready_block == SIZE_MAX || block_index == snapshot_ready_block;
   if (snapshot_ready) {
-    MaybePersistSwaBlock(swa_cache_manager_.get(), cached_request, block_index, cached_block->block_id,
-                         cache_manager_config_.enable_swa_encoder_replay);
+    // The flag is the hit side's only "a state was published here" marker, so it follows the persist result:
+    // request-private mode and a zero encoder-replay mask skip the SetSWABlockContentFixed call.
+    const bool persisted =
+        MaybePersistSwaBlock(swa_cache_manager_.get(), cached_request, block_index, cached_block->block_id,
+                             cache_manager_config_.enable_swa_encoder_replay);
+    cached_block->has_linear_attn_snapshot = IsKdaSnapshotPool() && persisted;
   }
 
   // add to tree block.

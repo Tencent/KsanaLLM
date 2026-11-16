@@ -10,6 +10,7 @@
 
 #include "cache_manager/default_cache_manager.h"
 #include "cache_manager/prefix_cache_manager_test_helper.h"
+#include "configure/environment.h"
 #include "runtime/request_state.h"
 #include "test.h"
 #include "utils/logger.h"
@@ -26,6 +27,21 @@ PrefixCacheManager* NewPrefixCacheManager(
     const CacheManagerConfig& cfg, std::shared_ptr<BlockAllocatorGroupInterface> fa,
     std::shared_ptr<BlockAllocatorGroupInterface> swa = nullptr) {
   return new DefaultPrefixCacheManager(cfg, fa, swa);
+}
+
+bool TreeHasMemory(const PrefixCachedBlock* node, int memory_block_id) {
+  if (node == nullptr) {
+    return false;
+  }
+  if (!node->is_root && node->memory_block_id == memory_block_id) {
+    return true;
+  }
+  for (const auto& child : node->children) {
+    if (TreeHasMemory(child.second, memory_block_id)) {
+      return true;
+    }
+  }
+  return false;
 }
 }  // namespace
 
@@ -2840,6 +2856,138 @@ TEST_F(PrefixCacheManagerGdnWindow1Test, MiddleBlockIsNotAHitEndpoint) {
   cache_manager_->DestroyFinishedRequest(req_a);
 }
 
+// KDA (stride > 0): the hit endpoint must be a block that actually carries a published
+// state snapshot. The flag is set where the state is published (each prefill step end, plus
+// the request's final block after the tail chunk is cut to a block boundary), so the hit
+// side accepts stride points AND the tail block - neither more nor less. With granularity
+// now being the block size (not split_fuse_token_num), this is what stops a hit from landing
+// on a block whose state was never written.
+// The snapshot-flag cases are driven by snapshot_ready_block, not by split fuse: the old fixture tuned
+// split_fuse_token_num to shape a "stride" that no longer exists.
+class PrefixCacheManagerGdnSnapshotFlagTest : public PrefixCacheManagerGdnWindow1Test {};
+
+TEST_F(PrefixCacheManagerGdnSnapshotFlagTest, OnlyPublishedBlocksAreHitEndpoints) {
+  const int64_t req_a = 311;
+  const int64_t req_b = 312;
+  const size_t block = static_cast<size_t>(block_token_num);
+  const std::vector<int> token_ids(8 * block, 9);
+  auto env = Singleton<Environment>::GetInstance();
+
+  size_t shared_block_num = 0, unique_block_num = 0, shared_token_num = 0;
+  ASSERT_TRUE(cache_manager_
+                  ->GetRequestPrefixBlockNumber(req_a, token_ids, 5 * block, shared_block_num, unique_block_num,
+                                                shared_token_num)
+                  .OK());
+  ASSERT_EQ(shared_block_num, 0u);
+  std::vector<int> req_block_ids, swa_req_block_ids;
+  std::vector<size_t> swa_block_idx_offset;
+  int mamba_kv_cache_block_id = -1;
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_a, unique_block_num, req_block_ids, swa_req_block_ids,
+                                          swa_block_idx_offset, mamba_kv_cache_block_id)
+                  .OK());
+
+  // Three prefill steps: 2 blocks, 2 blocks, then the final 1 block. Each step end publishes
+  // one snapshot, so blocks 1, 3 and 4 (index) carry it; 0 and 2 do not.
+  bool block_merged = false;
+  for (size_t upto : {2 * block, 4 * block, 5 * block}) {
+    ASSERT_TRUE(cache_manager_
+                    ->UpdateRequestTokens(req_a, token_ids, upto, req_block_ids, block_merged, swa_req_block_ids,
+                                          swa_block_idx_offset)
+                    .OK());
+  }
+  auto* cached_req = cache_manager_->cached_requests_[req_a].get();
+  ASSERT_NE(cached_req, nullptr);
+  ASSERT_GE(cached_req->cached_blocks.size(), 5u);
+  const bool flags[5] = {
+      cached_req->cached_blocks[0]->has_linear_attn_snapshot, cached_req->cached_blocks[1]->has_linear_attn_snapshot,
+      cached_req->cached_blocks[2]->has_linear_attn_snapshot, cached_req->cached_blocks[3]->has_linear_attn_snapshot,
+      cached_req->cached_blocks[4]->has_linear_attn_snapshot,
+  };
+  EXPECT_FALSE(flags[0]);
+  EXPECT_TRUE(flags[1]);
+  EXPECT_FALSE(flags[2]);
+  EXPECT_TRUE(flags[3]);
+  EXPECT_TRUE(flags[4]) << "the request's final block is an endpoint even though it is off-stride";
+
+  // A query that matches 3 blocks must stop at block 1 (the deepest published snapshot).
+  ASSERT_TRUE(cache_manager_
+                  ->GetRequestPrefixBlockNumber(req_b, token_ids, 3 * block + 1, shared_block_num, unique_block_num,
+                                                shared_token_num)
+                  .OK());
+  EXPECT_EQ(shared_block_num, 2u) << "block 2 has no snapshot, so the hit must not end there";
+  cache_manager_->DestroyFinishedRequest(req_b);
+
+  // A query matching 5 blocks lands on the final block, which does have one.
+  ASSERT_TRUE(cache_manager_
+                  ->GetRequestPrefixBlockNumber(req_b, token_ids, 5 * block + 1, shared_block_num, unique_block_num,
+                                                shared_token_num)
+                  .OK());
+  EXPECT_EQ(shared_block_num, 5u) << "the request's last block is a legal endpoint";
+  cache_manager_->DestroyFinishedRequest(req_b);
+  cache_manager_->DestroyFinishedRequest(req_a);
+}
+
+// P0-1 regression: a block whose snapshot slot was evicted must not be a hit endpoint.
+//
+// has_linear_attn_snapshot is only a semantic marker ("a prefill step ended here"). It is not
+// cleared when the SWA slot is released, because SWACacheManager holds no handle on the
+// PrefixCachedBlock. Accepting the flag alone therefore re-binds an EMPTY slot in
+// AllocateRequestBlocksInternal (that path rebuilds the binding, never the state bytes) and the
+// model restores uninitialised KDA state -- a silent false hit.
+TEST_F(PrefixCacheManagerGdnSnapshotFlagTest, EvictedSnapshotSlotIsNotAHitEndpoint) {
+  const int64_t req_a = 321;
+  const int64_t req_b = 322;
+  const size_t block = static_cast<size_t>(block_token_num);
+  const std::vector<int> token_ids(8 * block, 9);
+
+  size_t shared_block_num = 0, unique_block_num = 0, shared_token_num = 0;
+  ASSERT_TRUE(cache_manager_
+                  ->GetRequestPrefixBlockNumber(req_a, token_ids, 5 * block, shared_block_num, unique_block_num,
+                                                shared_token_num)
+                  .OK());
+  ASSERT_EQ(shared_block_num, 0u);
+  std::vector<int> req_block_ids, swa_req_block_ids;
+  std::vector<size_t> swa_block_idx_offset;
+  int mamba_kv_cache_block_id = -1;
+  ASSERT_TRUE(cache_manager_
+                  ->AllocateRequestBlocks(req_a, unique_block_num, req_block_ids, swa_req_block_ids,
+                                          swa_block_idx_offset, mamba_kv_cache_block_id)
+                  .OK());
+  bool block_merged = false;
+  for (size_t upto : {2 * block, 4 * block, 5 * block}) {
+    ASSERT_TRUE(cache_manager_
+                    ->UpdateRequestTokens(req_a, token_ids, upto, req_block_ids, block_merged, swa_req_block_ids,
+                                          swa_block_idx_offset)
+                    .OK());
+  }
+  auto* cached_req = cache_manager_->cached_requests_[req_a].get();
+  ASSERT_NE(cached_req, nullptr);
+  ASSERT_GE(cached_req->cached_blocks.size(), 5u);
+
+  // Blocks 1, 3 and 4 carry a snapshot; 0 and 2 do not.
+  ASSERT_TRUE(cached_req->cached_blocks[4]->has_linear_attn_snapshot);
+
+  // Evict ONLY the SWA slot of block 4 (the off-stride tail endpoint). The FA tree node stays.
+  const size_t tail_id = cached_req->cached_blocks[4]->block_id;
+  ASSERT_TRUE(cache_manager_->swa_cache_manager_->IsSWABlockValid(tail_id));
+  cache_manager_->swa_cache_manager_->SetReclaimable(req_a, tail_id);
+  cache_manager_->swa_cache_manager_->FreeSWABlock(tail_id);
+  ASSERT_FALSE(cache_manager_->swa_cache_manager_->IsSWABlockValid(tail_id));
+  EXPECT_TRUE(cached_req->cached_blocks[4]->has_linear_attn_snapshot)
+      << "eviction must not be expected to clear the semantic marker";
+
+  // The deepest endpoint whose slot is still valid is block 3, so a 5-block match stops there.
+  ASSERT_TRUE(cache_manager_
+                  ->GetRequestPrefixBlockNumber(req_b, token_ids, 5 * block + 1, shared_block_num, unique_block_num,
+                                                shared_token_num)
+                  .OK());
+  EXPECT_EQ(shared_block_num, 4u) << "block 4's slot was evicted; the hit must fall back to block 3";
+
+  cache_manager_->DestroyFinishedRequest(req_b);
+  cache_manager_->DestroyFinishedRequest(req_a);
+}
+
 TEST_F(PrefixCacheManagerTest, FaLruTouchesMatchedPathAndEvictsOnlyLeaves) {
   cache_manager->InitializeCachedBlocks();
   std::vector<int> prompt_a(33, 1);
@@ -3703,4 +3851,361 @@ TEST_F(PrefixCacheManagerSWATest, SwaPoolDrainedRebindFailsWithoutLeakingHolders
   }
   EXPECT_EQ(cache_manager_->swa_cache_manager_->GetAvailableBlockCount(), available_before)
       << "pool must be fully recoverable after the failed bind is rolled back";
+}
+
+// MTP copies the last hit block because NextN row N-1 depends on the first unmatched token.
+// The private page stays out of the radix tree. An empty free pool leaves the shared page in
+// place and records no source, so a later write cannot target it.
+TEST_F(PrefixCacheManagerTest, NextnBoundaryCowKeepsSharedPage) {
+  auto env = Singleton<Environment>::GetInstance();
+  BatchSchedulerConfig saved;
+  ASSERT_TRUE(env->GetBatchSchedulerConfig(saved).OK());
+  struct RestoreBatchConfig {
+    std::shared_ptr<Environment> env;
+    BatchSchedulerConfig cfg;
+    ~RestoreBatchConfig() { env->SetBatchSchedulerConfig(cfg); }
+  } restore{env, saved};
+
+  BatchSchedulerConfig mtp = saved;
+  mtp.mtp_step_num = 5;
+  env->SetBatchSchedulerConfig(mtp);
+
+  delete cache_manager;
+  cache_manager = NewPrefixCacheManager(cache_manager_config, block_allocator_group_);
+  cache_manager->InitializeCachedBlocks();
+
+  std::vector<int> prompt;
+  faked_token_generator->GeneratePromptTokens({std::make_pair(21, 20)}, prompt);
+  int64_t producer = 101;
+  size_t shared_blocks = 0;
+  size_t unique_blocks = 0;
+  size_t shared_tokens = 0;
+  cache_manager->GetRequestPrefixBlockNumber(producer, prompt, prompt.size(), shared_blocks, unique_blocks,
+                                             shared_tokens);
+  ASSERT_EQ(shared_blocks, 0u);
+  ASSERT_EQ(unique_blocks, 2u);
+  std::vector<int> producer_ids;
+  std::vector<int> swa_ids;
+  std::vector<size_t> swa_offsets;
+  int mamba_block = -1;
+  ASSERT_TRUE(
+      cache_manager->AllocateRequestBlocks(producer, unique_blocks, producer_ids, swa_ids, swa_offsets, mamba_block)
+          .OK());
+  bool merged = false;
+  ASSERT_TRUE(
+      cache_manager->UpdateRequestTokens(producer, prompt, block_token_num, producer_ids, merged, swa_ids, swa_offsets)
+          .OK());
+  const int published = cache_manager->cached_requests_[producer]->cached_blocks[0]->memory_block_id;
+  cache_manager->DestroyFinishedRequest(producer);
+  ASSERT_TRUE(TreeHasMemory(cache_manager->root_cached_block_, published));
+
+  const size_t free_after_publish = cache_manager->free_cached_blocks_.size();
+  ASSERT_GT(free_after_publish, 1u);
+  std::vector<int> filler_tokens;
+  faked_token_generator->GeneratePromptTokens(
+      {std::make_pair(99, static_cast<int>((free_after_publish - 1) * block_token_num))}, filler_tokens);
+  int64_t filler = 102;
+  cache_manager->GetRequestPrefixBlockNumber(filler, filler_tokens, filler_tokens.size(), shared_blocks, unique_blocks,
+                                             shared_tokens);
+  ASSERT_EQ(shared_blocks, 0u);
+  ASSERT_EQ(unique_blocks, free_after_publish - 1);
+  std::vector<int> filler_ids;
+  ASSERT_TRUE(
+      cache_manager->AllocateRequestBlocks(filler, unique_blocks, filler_ids, swa_ids, swa_offsets, mamba_block).OK());
+  ASSERT_EQ(cache_manager->free_cached_blocks_.size(), 1u);
+
+  std::vector<int> starved_tokens(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(block_token_num));
+  starved_tokens.push_back(7);
+  int64_t starved = 103;
+  cache_manager->GetRequestPrefixBlockNumber(starved, starved_tokens, starved_tokens.size(), shared_blocks,
+                                             unique_blocks, shared_tokens);
+  ASSERT_EQ(shared_blocks, 1u);
+  ASSERT_EQ(unique_blocks, 1u);
+  // starved's own FA allocation consumes the last free block, so the NextN boundary COW has nothing to take.
+  // Tolerant by design (same as upstream NoteNextnCacheWrite): the allocation succeeds, the request keeps its
+  // hit without a private boundary block, and the shifted NextN row is simply not reused.
+  std::vector<int> starved_ids;
+  ASSERT_TRUE(
+      cache_manager->AllocateRequestBlocks(starved, unique_blocks, starved_ids, swa_ids, swa_offsets, mamba_block)
+          .OK());
+  EXPECT_EQ(cache_manager->GetNextnBoundarySrcBlock(starved), -1);
+  ASSERT_EQ(starved_ids.size(), 2u);
+  EXPECT_EQ(starved_ids[0], published);
+  EXPECT_EQ(cache_manager->cached_requests_[starved]->nextn_boundary_block, nullptr);
+  cache_manager->DestroyFinishedRequest(filler);
+  cache_manager->DestroyFinishedRequest(starved);
+
+  auto allocate_hit = [&](int64_t req_id, std::vector<int>* ids) {
+    std::vector<int> tokens(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(block_token_num));
+    tokens.push_back(static_cast<int>(9000 + req_id));
+    tokens.push_back(9001);
+    tokens.push_back(9002);
+    tokens.push_back(9003);
+    size_t shared = 0;
+    size_t unique = 0;
+    size_t shared_token_num = 0;
+    cache_manager->GetRequestPrefixBlockNumber(req_id, tokens, tokens.size(), shared, unique, shared_token_num);
+    EXPECT_EQ(shared, 1u);
+    EXPECT_EQ(unique, 1u);
+    std::vector<int> swa;
+    std::vector<size_t> offsets;
+    int mamba = -1;
+    EXPECT_TRUE(cache_manager->AllocateRequestBlocks(req_id, unique, *ids, swa, offsets, mamba).OK());
+  };
+
+  std::vector<int> first_ids;
+  std::vector<int> second_ids;
+  allocate_hit(201, &first_ids);
+  allocate_hit(202, &second_ids);
+  ASSERT_EQ(first_ids.size(), 2u);
+  ASSERT_EQ(second_ids.size(), 2u);
+  EXPECT_EQ(cache_manager->GetNextnBoundarySrcBlock(201), published);
+  EXPECT_EQ(cache_manager->GetNextnBoundarySrcBlock(202), published);
+  EXPECT_NE(first_ids[0], published);
+  EXPECT_NE(second_ids[0], published);
+  EXPECT_NE(first_ids[0], second_ids[0]);
+  EXPECT_EQ(cache_manager->cached_requests_[201]->cached_blocks[0]->memory_block_id, published);
+  EXPECT_EQ(cache_manager->cached_requests_[201]->nextn_boundary_block->parent, nullptr);
+  EXPECT_FALSE(TreeHasMemory(cache_manager->root_cached_block_, first_ids[0]));
+  EXPECT_FALSE(TreeHasMemory(cache_manager->root_cached_block_, second_ids[0]));
+
+  std::vector<int> extended(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(block_token_num));
+  extended.resize(block_token_num * 2, 3);
+  merged = false;
+  ASSERT_TRUE(
+      cache_manager->UpdateRequestTokens(201, extended, block_token_num * 2, first_ids, merged, swa_ids, swa_offsets)
+          .OK());
+  EXPECT_EQ(cache_manager->cached_requests_[201]->cached_blocks[0]->memory_block_id, published);
+  EXPECT_EQ(cache_manager->cached_requests_[201]->cached_blocks[1]->memory_block_id, first_ids[1]);
+  EXPECT_FALSE(TreeHasMemory(cache_manager->root_cached_block_, first_ids[0]));
+
+  cache_manager->DestroyFinishedRequest(201);
+  cache_manager->DestroyFinishedRequest(202);
+  EXPECT_EQ(cache_manager->GetNextnBoundarySrcBlock(201), -1);
+
+  std::vector<int> third_ids;
+  allocate_hit(203, &third_ids);
+  EXPECT_EQ(cache_manager->GetNextnBoundarySrcBlock(203), published);
+  EXPECT_NE(third_ids[0], published);
+  EXPECT_EQ(cache_manager->cached_requests_[203]->cached_blocks[0]->memory_block_id, published);
+  EXPECT_FALSE(TreeHasMemory(cache_manager->root_cached_block_, third_ids[0]));
+  cache_manager->DestroyFinishedRequest(203);
+}
+
+// A request that publishes its own blocks must keep those pages. shared_block_num
+// advances as blocks fill, but that cursor is not an external prefix hit.
+TEST_F(PrefixCacheManagerTest, OwnPublishedBlocksAreNotCowTargets) {
+  auto env = Singleton<Environment>::GetInstance();
+  BatchSchedulerConfig saved;
+  ASSERT_TRUE(env->GetBatchSchedulerConfig(saved).OK());
+  struct RestoreBatchConfig {
+    std::shared_ptr<Environment> env;
+    BatchSchedulerConfig cfg;
+    ~RestoreBatchConfig() { env->SetBatchSchedulerConfig(cfg); }
+  } restore{env, saved};
+  BatchSchedulerConfig mtp = saved;
+  mtp.mtp_step_num = 5;
+  env->SetBatchSchedulerConfig(mtp);
+
+  delete cache_manager;
+  cache_manager = NewPrefixCacheManager(cache_manager_config, block_allocator_group_);
+  cache_manager->InitializeCachedBlocks();
+
+  std::vector<int> prompt;
+  faked_token_generator->GeneratePromptTokens({{std::make_pair(51, static_cast<int>(block_token_num * 2 + 4))}},
+                                              prompt);
+  int64_t req = 601;
+  size_t shared = 0;
+  size_t unique = 0;
+  size_t shared_tokens = 0;
+  cache_manager->GetRequestPrefixBlockNumber(req, prompt, prompt.size(), shared, unique, shared_tokens);
+  ASSERT_EQ(shared, 0u);
+  EXPECT_EQ(cache_manager->cached_requests_[req]->nextn_hit_block_num, 0u);
+
+  std::vector<int> ids;
+  std::vector<int> swa_ids;
+  std::vector<size_t> swa_offsets;
+  int mamba = -1;
+  ASSERT_TRUE(cache_manager->AllocateRequestBlocks(req, 1, ids, swa_ids, swa_offsets, mamba).OK());
+  ASSERT_EQ(ids.size(), 1u);
+  const int own_page = ids[0];
+  bool merged = false;
+  ASSERT_TRUE(cache_manager->UpdateRequestTokens(req, prompt, block_token_num, ids, merged, swa_ids, swa_offsets).OK());
+  ASSERT_EQ(cache_manager->cached_requests_[req]->shared_block_num, 1u);
+  EXPECT_EQ(cache_manager->cached_requests_[req]->nextn_hit_block_num, 0u);
+
+  ASSERT_TRUE(cache_manager->AllocateRequestBlocks(req, 1, ids, swa_ids, swa_offsets, mamba).OK());
+  ASSERT_EQ(ids.size(), 2u);
+  EXPECT_EQ(ids[0], own_page);
+  EXPECT_NE(ids[1], own_page);
+  EXPECT_EQ(cache_manager->GetNextnBoundarySrcBlock(req), -1);
+  EXPECT_EQ(cache_manager->cached_requests_[req]->nextn_boundary_block, nullptr);
+  EXPECT_EQ(cache_manager->cached_requests_[req]->cached_blocks[0]->memory_block_id, own_page);
+  cache_manager->DestroyFinishedRequest(req);
+
+  std::vector<int> hit_tokens(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(block_token_num));
+  hit_tokens.resize(block_token_num * 2 + 4, 8);
+  int64_t hitter = 602;
+  cache_manager->GetRequestPrefixBlockNumber(hitter, hit_tokens, hit_tokens.size(), shared, unique, shared_tokens);
+  ASSERT_EQ(shared, 1u);
+  EXPECT_EQ(cache_manager->cached_requests_[hitter]->nextn_hit_block_num, 1u);
+  std::vector<int> hit_ids;
+  ASSERT_TRUE(cache_manager->AllocateRequestBlocks(hitter, 1, hit_ids, swa_ids, swa_offsets, mamba).OK());
+  ASSERT_EQ(hit_ids.size(), 2u);
+  const int private_page = hit_ids[0];
+  const int hitter_own = hit_ids[1];
+  EXPECT_NE(private_page, own_page);
+  EXPECT_EQ(cache_manager->GetNextnBoundarySrcBlock(hitter), own_page);
+  merged = false;
+  ASSERT_TRUE(
+      cache_manager->UpdateRequestTokens(hitter, hit_tokens, block_token_num * 2, hit_ids, merged, swa_ids, swa_offsets)
+          .OK());
+  ASSERT_EQ(cache_manager->cached_requests_[hitter]->shared_block_num, 2u);
+  EXPECT_EQ(cache_manager->cached_requests_[hitter]->nextn_hit_block_num, 1u);
+
+  ASSERT_TRUE(cache_manager->AllocateRequestBlocks(hitter, 1, hit_ids, swa_ids, swa_offsets, mamba).OK());
+  ASSERT_EQ(hit_ids.size(), 3u);
+  EXPECT_EQ(hit_ids[0], private_page);
+  EXPECT_EQ(hit_ids[1], hitter_own);
+  EXPECT_EQ(cache_manager->cached_requests_[hitter]->cached_blocks[1]->memory_block_id, hitter_own);
+  cache_manager->DestroyFinishedRequest(hitter);
+}
+
+TEST_F(PrefixCacheManagerTest, PrefixMatchStopsBeforeAFullBlockTail) {
+  cache_manager->InitializeCachedBlocks();
+  std::vector<int> prompt;
+  faked_token_generator->GeneratePromptTokens({{std::make_pair(31, static_cast<int>(block_token_num + 4))}}, prompt);
+  int64_t producer = 401;
+  size_t shared_blocks = 0;
+  size_t unique_blocks = 0;
+  size_t shared_tokens = 0;
+  cache_manager->GetRequestPrefixBlockNumber(producer, prompt, prompt.size(), shared_blocks, unique_blocks,
+                                             shared_tokens);
+  ASSERT_EQ(shared_blocks, 0u);
+  std::vector<int> ids;
+  std::vector<int> swa_ids;
+  std::vector<size_t> swa_offsets;
+  int mamba_block = -1;
+  ASSERT_TRUE(
+      cache_manager->AllocateRequestBlocks(producer, unique_blocks, ids, swa_ids, swa_offsets, mamba_block).OK());
+  bool merged = false;
+  ASSERT_TRUE(
+      cache_manager->UpdateRequestTokens(producer, prompt, block_token_num, ids, merged, swa_ids, swa_offsets).OK());
+  cache_manager->DestroyFinishedRequest(producer);
+
+  std::vector<int> exact(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(block_token_num));
+  cache_manager->GetRequestPrefixBlockNumber(402, exact, exact.size(), shared_blocks, unique_blocks, shared_tokens);
+  EXPECT_EQ(shared_blocks, 0u);
+  cache_manager->DestroyFinishedRequest(402);
+
+  std::vector<int> past = exact;
+  past.push_back(prompt[block_token_num]);
+  cache_manager->GetRequestPrefixBlockNumber(403, past, past.size(), shared_blocks, unique_blocks, shared_tokens);
+  EXPECT_EQ(shared_blocks, 1u);
+  EXPECT_EQ(shared_tokens, block_token_num);
+  cache_manager->DestroyFinishedRequest(403);
+}
+
+TEST_F(PrefixCacheManagerTest, CancelEvictAndReuseDoNotReviveTheSharedPage) {
+  auto env = Singleton<Environment>::GetInstance();
+  BatchSchedulerConfig saved;
+  ASSERT_TRUE(env->GetBatchSchedulerConfig(saved).OK());
+  struct RestoreBatchConfig {
+    std::shared_ptr<Environment> env;
+    BatchSchedulerConfig cfg;
+    ~RestoreBatchConfig() { env->SetBatchSchedulerConfig(cfg); }
+  } restore{env, saved};
+  BatchSchedulerConfig mtp = saved;
+  mtp.mtp_step_num = 5;
+  env->SetBatchSchedulerConfig(mtp);
+
+  delete cache_manager;
+  cache_manager = NewPrefixCacheManager(cache_manager_config, block_allocator_group_);
+  cache_manager->InitializeCachedBlocks();
+
+  std::vector<int> prompt;
+  faked_token_generator->GeneratePromptTokens({{std::make_pair(41, static_cast<int>(block_token_num + 4))}}, prompt);
+  int64_t producer = 501;
+  size_t shared_blocks = 0;
+  size_t unique_blocks = 0;
+  size_t shared_tokens = 0;
+  cache_manager->GetRequestPrefixBlockNumber(producer, prompt, prompt.size(), shared_blocks, unique_blocks,
+                                             shared_tokens);
+  std::vector<int> producer_ids;
+  std::vector<int> swa_ids;
+  std::vector<size_t> swa_offsets;
+  int mamba_block = -1;
+  ASSERT_TRUE(
+      cache_manager->AllocateRequestBlocks(producer, unique_blocks, producer_ids, swa_ids, swa_offsets, mamba_block)
+          .OK());
+  bool merged = false;
+  ASSERT_TRUE(
+      cache_manager->UpdateRequestTokens(producer, prompt, block_token_num, producer_ids, merged, swa_ids, swa_offsets)
+          .OK());
+  const int published = cache_manager->cached_requests_[producer]->cached_blocks[0]->memory_block_id;
+  cache_manager->DestroyFinishedRequest(producer);
+
+  std::vector<int> hit_tokens(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(block_token_num));
+  hit_tokens.push_back(1);
+  hit_tokens.push_back(2);
+  hit_tokens.push_back(3);
+  hit_tokens.push_back(4);
+  cache_manager->GetRequestPrefixBlockNumber(502, hit_tokens, hit_tokens.size(), shared_blocks, unique_blocks,
+                                             shared_tokens);
+  ASSERT_EQ(shared_blocks, 1u);
+  std::vector<int> hit_ids;
+  ASSERT_TRUE(
+      cache_manager->AllocateRequestBlocks(502, unique_blocks, hit_ids, swa_ids, swa_offsets, mamba_block).OK());
+  const int private_page = hit_ids[0];
+  EXPECT_NE(private_page, published);
+  EXPECT_EQ(cache_manager->GetNextnBoundarySrcBlock(502), published);
+  cache_manager->DestroyFinishedRequest(502);
+  EXPECT_EQ(cache_manager->GetNextnBoundarySrcBlock(502), -1);
+  EXPECT_TRUE(TreeHasMemory(cache_manager->root_cached_block_, published));
+  EXPECT_FALSE(TreeHasMemory(cache_manager->root_cached_block_, private_page));
+
+  const size_t free_after_cancel = cache_manager->free_cached_blocks_.size();
+  ASSERT_GT(free_after_cancel, 0u);
+  std::vector<int> reuse_tokens;
+  faked_token_generator->GeneratePromptTokens(
+      {{std::make_pair(77, static_cast<int>(free_after_cancel * block_token_num))}}, reuse_tokens);
+  cache_manager->GetRequestPrefixBlockNumber(503, reuse_tokens, reuse_tokens.size(), shared_blocks, unique_blocks,
+                                             shared_tokens);
+  ASSERT_EQ(shared_blocks, 0u);
+  ASSERT_EQ(unique_blocks, free_after_cancel);
+  std::vector<int> reuse_ids;
+  ASSERT_TRUE(
+      cache_manager->AllocateRequestBlocks(503, unique_blocks, reuse_ids, swa_ids, swa_offsets, mamba_block).OK());
+  EXPECT_NE(std::find(reuse_ids.begin(), reuse_ids.end(), private_page), reuse_ids.end());
+  EXPECT_EQ(std::find(reuse_ids.begin(), reuse_ids.end(), published), reuse_ids.end());
+  cache_manager->DestroyFinishedRequest(503);
+
+  size_t freed = 0;
+  ASSERT_TRUE(cache_manager->FreeCachedBlocks(cache_manager->reusable_cached_blocks_.size(), freed));
+  EXPECT_GE(freed, 1u);
+  EXPECT_FALSE(TreeHasMemory(cache_manager->root_cached_block_, published));
+
+  std::vector<int> fresh;
+  faked_token_generator->GeneratePromptTokens({{std::make_pair(88, static_cast<int>(block_token_num + 2))}}, fresh);
+  cache_manager->GetRequestPrefixBlockNumber(504, prompt, prompt.size(), shared_blocks, unique_blocks, shared_tokens);
+  EXPECT_EQ(shared_blocks, 0u);
+  cache_manager->DestroyFinishedRequest(504);
+  cache_manager->GetRequestPrefixBlockNumber(505, fresh, fresh.size(), shared_blocks, unique_blocks, shared_tokens);
+  ASSERT_EQ(shared_blocks, 0u);
+  std::vector<int> fresh_ids;
+  ASSERT_TRUE(
+      cache_manager->AllocateRequestBlocks(505, unique_blocks, fresh_ids, swa_ids, swa_offsets, mamba_block).OK());
+  merged = false;
+  ASSERT_TRUE(
+      cache_manager->UpdateRequestTokens(505, fresh, block_token_num, fresh_ids, merged, swa_ids, swa_offsets).OK());
+  const int republished = cache_manager->cached_requests_[505]->cached_blocks[0]->memory_block_id;
+  cache_manager->DestroyFinishedRequest(505);
+
+  cache_manager->GetRequestPrefixBlockNumber(506, prompt, prompt.size(), shared_blocks, unique_blocks, shared_tokens);
+  EXPECT_EQ(shared_blocks, 0u);
+  cache_manager->DestroyFinishedRequest(506);
+  cache_manager->GetRequestPrefixBlockNumber(507, fresh, fresh.size(), shared_blocks, unique_blocks, shared_tokens);
+  EXPECT_EQ(shared_blocks, 1u);
+  EXPECT_EQ(cache_manager->cached_requests_[507]->cached_blocks[0]->memory_block_id, republished);
+  cache_manager->DestroyFinishedRequest(507);
 }

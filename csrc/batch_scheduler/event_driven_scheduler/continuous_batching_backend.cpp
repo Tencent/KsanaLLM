@@ -284,8 +284,15 @@ void ContinuousBatchingBackend::UpdateWithGenerationResult(size_t multi_batch_id
 
       bool block_merged = false;
       const bool defer_merged_block_recycle = req->HasInflightTask();
+      // The KDA state is published on prefill step boundaries only, so the recorded hit length has
+      // to end on a block boundary. Per-block validity is tracked by
+      // PrefixCachedBlock::has_linear_attn_snapshot, which is what the hit side matches on,
+      // so the granularity here is the block size (not split_fuse_token_num).
+      const size_t shareable_tokens =
+          LinearAttnShareableTokens(req->kv_cached_token_num, runtime_config_.attn_backend_config.block_token_num,
+                                    runtime_config_.linear_attn_snapshot_enabled);
       const Status update_status = cache_manager->UpdateRequestTokens(
-          req->req_id, req->forwarding_tokens, req->kv_cached_token_num, req->kv_cache_blocks, block_merged,
+          req->req_id, req->forwarding_tokens, shareable_tokens, req->kv_cache_blocks, block_merged,
           req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets, defer_merged_block_recycle);
       if (!update_status.OK()) {
         KLLM_LOG_SCHEDULER << "UpdateRequestTokens failed for req_id=" << req->req_id << ", dp_idx=" << dp_idx
@@ -513,7 +520,10 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
       Status status = cache_manager->AllocateRequestBlocks(
           req->req_id, req_step_block_num, req->kv_cache_blocks, req->swa_kv_cache_blocks,
           req->swa_kv_cache_block_idx_offsets, req->mamba_kv_cache_block_id);
+      // -1 on failure: a failed allocation must not keep the previous step's boundary block.
+      req->nextn_boundary_src_block = -1;
       if (status.OK()) {
+        req->nextn_boundary_src_block = cache_manager->GetNextnBoundarySrcBlock(req->req_id);
         agg.has_scheduled_req = true;
         planning_batch.AddRunningReq(dp_idx, req);
         // T4: first entry into the running batch = scheduled (decode compute start on the pd_v2
@@ -725,20 +735,8 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
         shared_token_num = planning_workload.prefill_start_offset;
       }
 
+      // Same launch shape as prefix cache off. See ContinuousBatchingStrategy.
       size_t req_step_token_num = seq_token_num - shared_token_num;
-
-      if (runtime_config_.linear_attn_snapshot_enabled) {
-        const size_t snapshot_block = runtime_config_.attn_backend_config.block_token_num;
-        const size_t snapshot_boundary = (seq_token_num / snapshot_block) * snapshot_block;
-        if (snapshot_boundary > shared_token_num && snapshot_boundary < seq_token_num) {
-          is_last_prefill_step = false;
-          planning_workload.prefill_token_num -= seq_token_num - snapshot_boundary;
-          req->SetPlanningWorkload(planning_workload);
-          req_step_token_num = snapshot_boundary - shared_token_num;
-          seq_token_num = snapshot_boundary;
-        }
-      }
-
       if (batch_scheduler_config_.split_fuse_token_num > 0 &&
           req_step_token_num > batch_scheduler_config_.split_fuse_token_num) {
         // not the last prefill step, adjust planning workload
@@ -751,6 +749,24 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
         req_step_token_num = batch_scheduler_config_.split_fuse_token_num;
         req->SetPlanningWorkload(planning_workload);
         seq_token_num = req->GetPlanningSequenceLen();
+      }
+
+      // KDA 快照只在块末发布：把本步截到 64 块边界，尾巴留给下一步，
+      // 这样每一步的步末都落在块边界上（都有 state 快照），radix 才能按 64 token 复用。
+      {
+        const size_t snapshot_block = runtime_config_.attn_backend_config.block_token_num;
+        const size_t snapshot_boundary = (seq_token_num / snapshot_block) * snapshot_block;
+        // Leave a tail shorter than one block alone: cutting it would leave a <64-token "middle chunk"
+        // that NextN fill rejects (it needs a following prompt token), and that tail cannot fill a block
+        // anyway, so it gains no snapshot.
+        if (runtime_config_.linear_attn_snapshot_enabled && snapshot_boundary > shared_token_num &&
+            snapshot_boundary < seq_token_num) {
+          is_last_prefill_step = false;
+          planning_workload.prefill_token_num -= seq_token_num - snapshot_boundary;
+          req_step_token_num = snapshot_boundary - shared_token_num;
+          req->SetPlanningWorkload(planning_workload);
+          seq_token_num = req->GetPlanningSequenceLen();
+        }
       }
 
       // 首个 prefill step 命中 prefix cache 时，MLA attention kernel 需要按完整
@@ -813,6 +829,8 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
         continue;
       }
 
+      // -1 on failure: a failed allocation must not keep the previous step's boundary block.
+      req->nextn_boundary_src_block = -1;
       Status status = cache_manager->AllocateRequestBlocks(
           req->req_id, req_step_block_num, req->kv_cache_blocks, req->swa_kv_cache_blocks,
           req->swa_kv_cache_block_idx_offsets, req->mamba_kv_cache_block_id);
@@ -823,6 +841,7 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
         agg.last_failed_status = status;
         continue;
       }
+      req->nextn_boundary_src_block = cache_manager->GetNextnBoundarySrcBlock(req->req_id);
       agg.has_scheduled_req = true;
 
       // hook 已在准入时写过 persist / fa_cached；此处只覆盖本路径自己 Allocate 的请求。

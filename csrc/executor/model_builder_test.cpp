@@ -49,6 +49,44 @@ TEST(DecoderReplayReorderTest, ShortPrefillPrecedesPagedBucketsAndHasZeroLogits)
   EXPECT_EQ(decode->logits_offset, 0u);
 }
 
+// A GLM5 prefix-cache hit with a small number of remaining tokens classifies as kPage (input length within the
+// decode threshold and kv_cached > 0), but BuildModelInput forces it to flash and ForwardRequest::GetType() then
+// reports kFlash. The sorter has to use the same criterion, or the request sorts into the paged/decode segment
+// while attention routes it as flash, and the segment row split reads the wrong token ranges.
+TEST(MtpReorderTest, PrefixHitTailSortsAsFlashWhenForced) {
+  ModelBuilder builder(nullptr);
+
+  // Context tail extending a cached prefix: 1 new token -> kPage unless forced, kFlash when forced.
+  auto hit_tail = MakeReq();
+  hit_tail->req_id = 9;
+  hit_tail->infer_stage = InferStage::kContext;
+  hit_tail->forwarding_tokens.assign(513, 0);
+  hit_tail->kv_cached_token_num = 512;
+  hit_tail->prefix_cache_len = 512;
+
+  // A paged decode request with the same token count and skip: the same class ties through to req_id, so the
+  // smaller id goes first and the two cases are distinguishable.
+  auto decode = MakeReq();
+  decode->req_id = 3;
+  decode->infer_stage = InferStage::kDecode;
+  decode->forwarding_tokens.assign(513, 0);
+  decode->kv_cached_token_num = decode->prefix_cache_len = 512;
+
+  // Without the hit flag both are paged, so the req_id tie-break decides.
+  {
+    std::vector<std::shared_ptr<ExecutorInferRequest>> reqs{hit_tail, decode};
+    builder.ReorderInferRequests(reqs, /*replay_prefill=*/false, /*force_flash_hit_context=*/false);
+    EXPECT_EQ(reqs.front(), decode) << "control: a prefix-hit tail must classify as paged without the force flag";
+  }
+  // With the flag the tail is flash and must come first, matching GetType().
+  {
+    std::vector<std::shared_ptr<ExecutorInferRequest>> reqs{decode, hit_tail};
+    builder.ReorderInferRequests(reqs, /*replay_prefill=*/false, /*force_flash_hit_context=*/true);
+    EXPECT_EQ(reqs.front(), hit_tail)
+        << "a forced-flash prefix-hit tail must sort into the prefill segment, else the row split is wrong";
+  }
+}
+
 TEST(MtpReorderTest, ReclassifiesUpdatedQueriesIntoContiguousAttentionLayouts) {
   ModelBuilder builder(nullptr);
   auto q2_a = MakeReq();

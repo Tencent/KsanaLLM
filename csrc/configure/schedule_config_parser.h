@@ -799,6 +799,9 @@ class ScheduleConfigParser {
   void SetBlockManagerConfig(const BlockManagerConfig &block_manager_config);
   Status CalculateBlockNumber(size_t device_free, size_t device_total);
   Status ResetPipelineBlockNumber();
+  // SWA 池只做 KDA state 快照宿主：池量取「按 KV 块数 × ratio」与「并发 × 每请求快照点」的较小者。
+  // 后者由 max_batch_size 和 split_fuse_token_num 推得，避免 ratio 在细粒度快照下远超实际需求。
+  size_t GetSWADeviceBlockNum(size_t device_blocks_num, float swa_block_num_ratio) const;
   size_t GetTotalDeviceBlockNum();
   size_t GetTotalHostBlockNum();
   std::vector<int> GetDataParaGroupDevices(int dp_id);

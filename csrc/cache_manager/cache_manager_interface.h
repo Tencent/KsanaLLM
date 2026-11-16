@@ -191,6 +191,10 @@ class CacheManagerInterface {
   // Direct / mock 默认空实现。
   virtual void SetSwaBlockPersist(int64_t /*req_id*/, const std::vector<uint8_t>& /*persist*/) {}
 
+  // Memory id of the shared block whose last NextN row a prefix hit must recompute,
+  // or -1 when this request did not take a private copy of that block.
+  virtual int GetNextnBoundarySrcBlock(int64_t /*req_id*/) { return -1; }
+
   // Park SWA blocks that slide out of the window instead of reclaiming them, until EndSwaPutHold.
   //
   // The executor uploads a request's SWA blocks asynchronously after forward, but the engine runs

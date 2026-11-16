@@ -2172,6 +2172,14 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
                          "and preserve shared FA cache");
   }
 
+  // GLM-5.3-Flash keeps KDA conv/recurrent state, including MTP version rows, in
+  // the shared attention metadata. The legacy Mamba pool is unused. Drop it only
+  // while prefix cache is on, so the off path keeps today's reservation. Other
+  // models keep the ratio from yaml.
+  if (model_config.type == "glm5_next" && cache_manager_config_.enable_prefix_caching) {
+    batch_scheduler_config_.mamba_block_num_ratio = 0.0f;
+  }
+
   return Status();
 }
 
@@ -2542,7 +2550,7 @@ Status ScheduleConfigParser::CalculateBlockNumber(size_t device_free, size_t dev
   // Compute and store the SWA device block count.
   if (swa_block_num_ratio > 0.0f && swa_block_size > 0) {
     block_manager_config_.swa_device_allocator_config.blocks_num =
-        static_cast<size_t>(static_cast<float>(device_blocks_num) * swa_block_num_ratio);
+        GetSWADeviceBlockNum(device_blocks_num, swa_block_num_ratio);
     KLLM_LOG_INFO << "SWA device block num: " << block_manager_config_.swa_device_allocator_config.blocks_num;
   }
 
@@ -2587,7 +2595,7 @@ Status ScheduleConfigParser::ResetPipelineBlockNumber() {
   const size_t swa_block_size = block_manager_config_.swa_device_allocator_config.block_size;
   if (swa_block_num_ratio > 0.0f && swa_block_size > 0) {
     block_manager_config_.swa_device_allocator_config.blocks_num =
-        static_cast<size_t>(static_cast<float>(device_blocks_num) * swa_block_num_ratio);
+        GetSWADeviceBlockNum(device_blocks_num, swa_block_num_ratio);
     KLLM_LOG_INFO << "Reset SWA device block num: " << block_manager_config_.swa_device_allocator_config.blocks_num;
   }
 
@@ -2603,6 +2611,43 @@ Status ScheduleConfigParser::ResetPipelineBlockNumber() {
 
   CheckSwaBlockNumber();
   return Status();
+}
+
+size_t ScheduleConfigParser::GetSWADeviceBlockNum(size_t device_blocks_num, float swa_block_num_ratio) const {
+  const size_t ratio_blocks = static_cast<size_t>(static_cast<float>(device_blocks_num) * swa_block_num_ratio);
+  // KDA（linear-attn）的 prefix cache 只是「借用」SWA 池存 state 快照，并不是真实 SWA 模型。
+  // 真实 SWA 模型（DSV4 等）的池子必须保持原 ratio 语义，绝不能被下面的快照点公式裁剪，
+  // 否则窗口块不够、输出直接出错。linear_attn_snapshot_enabled 由 UpdateModelConfig 派生
+  // （use_linear_attn && enable_prefix_caching），早于 CalculateBlockNumber，这里可以直接用。
+  if (!runtime_config_.linear_attn_snapshot_enabled) {
+    return ratio_blocks;
+  }
+  // KDA 路径下 SWA 池一个槽对应一个 64-token FA 块的 state 快照（绑定是逐块的，见
+  // SWACacheManager::GetAllocatableSWACache）。真正装得下 state 的位置是每个 prefill step 末，
+  // 即每 split_fuse_token_num 个 token 一个，所以单请求的"有效快照"上限是
+  // ceil(max_token_len / split_fuse_token_num)；乘以并发数就是稳态下需要同时驻留的快照量。
+  //
+  // 这是个容量上限而不是精确需求：逐块绑定仍会为中间块占槽，靠 LRU 换出。把池子压到这个数
+  // 能省下几 GB 给 FA/KV 池（sf=8192 时不裁剪会有请求 OOM），代价是缓存树较大时换入换出变多。
+  // 实测 500 条 marvis @0.7（命中 89.77%）在该容量下稳定。
+  // split_fuse_token_num == 0 is a supported configuration (the example yaml uses it), but it must NOT be
+  // replaced by max_step_tokens here: the parser resets max_step_token_num to max_token_len when split fuse is
+  // off, so the stride would become the whole sequence, snapshot_points would collapse to 1 and the pool would
+  // shrink to max_batch_size slots. Slots are bound per FA block, not per snapshot, so that pool cannot hold
+  // even one request's working set (measured: 32 slots, thousands of "no free").
+  const size_t snapshot_stride = batch_scheduler_config_.split_fuse_token_num;
+  if (snapshot_stride == 0 || batch_scheduler_config_.max_token_len == 0) {
+    return ratio_blocks;
+  }
+  const size_t snapshot_points = (batch_scheduler_config_.max_token_len + snapshot_stride - 1) / snapshot_stride;
+  const size_t demand_blocks = static_cast<size_t>(batch_scheduler_config_.max_batch_size) * snapshot_points;
+  if (demand_blocks > 0 && demand_blocks < ratio_blocks) {
+    KLLM_LOG_INFO << "SWA pool trimmed by snapshot demand: demand_blocks=" << demand_blocks
+                  << " (max_batch_size=" << batch_scheduler_config_.max_batch_size
+                  << ", snapshot_points=" << snapshot_points << "), ratio_blocks=" << ratio_blocks;
+    return demand_blocks;
+  }
+  return ratio_blocks;
 }
 
 size_t ScheduleConfigParser::GetTotalDeviceBlockNum() {

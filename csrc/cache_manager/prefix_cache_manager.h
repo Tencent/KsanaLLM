@@ -57,6 +57,12 @@ struct PrefixCachedBlock {
   // Whether this block contain valid cache data and be shareable.
   bool is_shareable = false;
 
+  // KDA (linear-attn) only: whether this block carries a published recurrent-state
+  // snapshot, i.e. a prefill step ended exactly here. Only these blocks are legal
+  // prefix-cache endpoints: the state needed to resume from a position exists only
+  // where one was published, and the hit side must not accept any other block.
+  bool has_linear_attn_snapshot = false;
+
   // The token ids of this block.
   std::vector<int> token_ids;
 
@@ -73,8 +79,21 @@ struct PrefixCachedRequest {
   // The request state, waiting or running or finished.
   RequestState req_state = RequestState::kWaiting;
 
-  // Used to update filled cached block, increased only if one block is full.
+  // Cursor of blocks already published into the radix tree. Starts as the
+  // external prefix match, then UpdateRequestTokens advances it as this
+  // request fills its own blocks. Not the COW index.
   size_t shared_block_num = 0;
+
+  // External radix hit, frozen when the match is recorded. COW replaces only
+  // this prefix's last block. Blocks this request later publishes stay in its
+  // own block table; swapping those for a private page drops KV the forward
+  // already wrote.
+  size_t nextn_hit_block_num = 0;
+
+  // Private copy of the last hit block. NextN row (hit_len - 1) is recomputed
+  // into it; the tree keeps the original memory id. Not inserted into cached_blocks.
+  PrefixCachedBlock* nextn_boundary_block = nullptr;
+  int nextn_boundary_src_block = -1;
 
   // 与 FA cached_blocks 按下标对齐；长度由调度取 max(FA,SWA)。空向量：现网全入库，encoder replay 不入库。
   std::vector<uint8_t> swa_block_persist;
@@ -241,6 +260,8 @@ class PrefixCacheManager : public CacheManagerInterface,
   // Update internal state after request finished.
   void DestroyFinishedRequest(int64_t req_id) override;
 
+  int GetNextnBoundarySrcBlock(int64_t req_id) override;
+
   // Free at least block_num cached blocks that could resued, reserve some blocks if needed.
   bool FreeCachedBlocks(size_t block_num, size_t& free_block_num,
                         const std::vector<PrefixCachedBlock*>& reserved_blocks = {});
@@ -399,6 +420,23 @@ class PrefixCacheManager : public CacheManagerInterface,
 
   // GDN（linear attn）：SWA 块是 state 快照槽、不是注意力窗口（滑出算式按此分支）。
   bool use_linear_attn_ = false;
+
+  // Read once at construction. MTP prefix hits copy the last shared block so the
+  // shifted NextN row can be rewritten without touching the tree page.
+  size_t mtp_step_num_ = 0;
+  void ApplyNextnBoundaryCow(PrefixCachedRequest* cached_request, std::vector<int>& req_block_ids);
+
+  // Whether this manager owns a KDA (linear-attn) state snapshot pool. The parser marks that by setting
+  // sliding_window_size to 1 for linear-attn models; real SWA models carry a real window from dsv4_attn,
+  // which can never be 1. This used to be keyed off split_fuse_token_num, so enabling KDA + prefix cache
+  // without split fuse silently turned every hit into 0.
+  // A true result implies the pool exists, so callers may dereference swa_cache_manager_. The hit side must
+  // not infer an endpoint from the block ordinal: slots are bound and looked up by tree block id
+  // (SWACacheManager::swa_blocks_ is keyed by cached_block->block_id, the same id AllocateSWABlock receives),
+  // so PrefixCachedBlock::has_linear_attn_snapshot is the only trustworthy "a state was published here"
+  // marker while IsSWABlockValid answers "that slot is still resident".
+  bool IsKdaSnapshotPool() const;
+  void ReleaseNextnBoundaryBlock(PrefixCachedRequest* cached_request);
 
   // Requests with an in-flight global cache put; their SWA blocks are parked on slide-out
   // rather than reclaimed. See BeginSwaPutHold.

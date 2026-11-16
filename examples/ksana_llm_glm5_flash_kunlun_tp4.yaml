@@ -41,6 +41,9 @@ setting:
     swap_threadpool_size: 4
     preempt_mode: 0
     min_flexible_cache_num: 0
+    # INT8 由 quantization_config.kv_cache.dtype 决定，没有 KSANA_GLM5_INT8_KV。
+    # 打开后按 64 token 块复用 DSA 页和 KDA 快照。与 mtp_step_num: 5、
+    # split_fuse_token_num 为 64 的整数倍一起用。图、flexible、PD 仍关。
     enable_auto_prefix_cache: false
     enable_speculative_decoding: false
     mtp_step_num: 0

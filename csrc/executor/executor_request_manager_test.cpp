@@ -7,6 +7,7 @@
 #include "executor/executor_request_manager.h"
 #include "runtime/executor_infer_request.h"
 #include "runtime/infer_stage.h"
+#include "runtime/speculative/common/speculative_state.h"
 #include "test.h"
 
 namespace ksana_llm {
@@ -117,6 +118,35 @@ TEST(ExecutorRequestManagerTest, UpdateBasicFields) {
   EXPECT_EQ(got->kv_cached_token_num, 42u);
   EXPECT_EQ(got->prefix_cache_len, 7);
   EXPECT_EQ(got->sampling_token_num, 2u);
+  // Admitted with prefix 0, so a later prefix must not be copied into the NextN ledger.
+  EXPECT_EQ(got->spec_state.nextn_cached_token_num, 0u);
+  EXPECT_TRUE(got->spec_state.nextn_prefix_hit_applied);
+}
+
+TEST(ExecutorRequestManagerTest, PrefixHitInheritsNextnOnce) {
+  ExecutorRequestManager mgr;
+  auto req = MakeSimpleRequest(1);
+  req->prefix_cache_len = 64;
+  mgr.AddInferRequest(1, req);
+  auto got = mgr.GetInferRequest(1);
+  ASSERT_NE(got, nullptr);
+  // Row 63 embeds token[64], which the hit did not match.
+  EXPECT_EQ(got->spec_state.nextn_cached_token_num, 63u);
+
+  auto patch = MakePatch(1, InferStage::kContext, /*step=*/1, /*delta_forwarding_tokens=*/{1},
+                         /*forwarding_tokens_offset=*/0, /*delta_kv_cache_blocks=*/{1},
+                         /*kv_cache_blocks_offset=*/0);
+  patch->prefix_cache_len = 128;
+  patch->kv_cached_token_num = 128;
+  mgr.UpdateInferRequest(1, patch);
+  EXPECT_EQ(got->spec_state.nextn_cached_token_num, 63u);
+  EXPECT_FALSE(NoteNextnCacheWrite(got->spec_state, got->req_id, /*write_pos=*/64, /*count=*/64).OK());
+  EXPECT_TRUE(NoteNextnCacheWrite(got->spec_state, got->req_id, /*write_pos=*/63, /*count=*/1).OK());
+  EXPECT_EQ(got->spec_state.nextn_cached_token_num, 64u);
+  EXPECT_TRUE(NoteNextnCacheWrite(got->spec_state, got->req_id, /*write_pos=*/64, /*count=*/64).OK());
+  EXPECT_EQ(got->spec_state.nextn_cached_token_num, 128u);
+  const Status hole = NoteNextnCacheWrite(got->spec_state, got->req_id, /*write_pos=*/256, /*count=*/1);
+  EXPECT_EQ(hole.GetCode(), RET_INVALID_ARGUMENT);
 }
 
 // ---------------------------------------------------------------------------
@@ -298,6 +328,80 @@ TEST(ExecutorRequestManagerTest, UpdateAfterEraseThrows) {
 
   // The erased entry must not have been resurrected by the failed update.
   EXPECT_EQ(mgr.GetInferRequest(1), nullptr);
+}
+
+// The NextN ledger starts one short of a cross-request hit: row P-1 embeds token P, which the hit did not
+// match, so the hitter recomputes that row into a private copy of the block.
+TEST(NextnPrefixHitLedgerTest, LedgerLengthIsOneShortAndNeverNegative) {
+  EXPECT_EQ(NextnLedgerLengthForPrefixHit(0), 0u);
+  EXPECT_EQ(NextnLedgerLengthForPrefixHit(-3), 0u);
+  EXPECT_EQ(NextnLedgerLengthForPrefixHit(1), 0u);
+  EXPECT_EQ(NextnLedgerLengthForPrefixHit(64), 63u);
+}
+
+// The NextN boundary page is taken from the hit prefix exactly once: the block that ends the matched prefix.
+// It must also stay frozen afterwards -- a later, longer prefix would point at a page this request has already
+// overwritten, and the int8 sidecar copy would then clobber freshly written KV.
+TEST(NextnPrefixHitLedgerTest, BoundaryDstBlockComesFromTheAlignedPrefixAndStaysFrozen) {
+  ExecutorInferRequest req;
+  req.prefix_cache_len = 128;
+  req.block_token_num = 64;
+  req.kv_cache_blocks = {7, 8, 9};
+  req.nextn_boundary_src_block = 8;
+  req.nextn_boundary_dst_block = -1;
+
+  ForwardRequest* fr = req.GetForwardRequest(/*attn_dp_group_id_local=*/0, /*attn_dp_rank_id=*/0,
+                                             /*layer_num=*/1);
+  ASSERT_NE(fr, nullptr);
+  // 128 / 64 - 1 == 1 -> the second block of this request's own list.
+  EXPECT_EQ(fr->nextn_boundary_dst_block, 8);
+
+  req.prefix_cache_len = 192;  // would map to block 2 if it were recomputed
+  fr = req.GetForwardRequest(0, 0, 1);
+  ASSERT_NE(fr, nullptr);
+  EXPECT_EQ(fr->nextn_boundary_dst_block, 8);
+}
+
+// Chunked prefill writes the ledger in overlapping steps (write_pos < cached is normal, only write_pos > cached
+// is a hole). An overlap must move the ledger forward, never back.
+TEST(NextnPrefixHitLedgerTest, OverlappingWriteAdvancesWithoutRegressing) {
+  SpeculativeState state;
+  EXPECT_TRUE(NoteNextnCacheWrite(state, /*req_id=*/1, /*write_pos=*/0, /*count=*/64).OK());
+  EXPECT_EQ(state.nextn_cached_token_num, 64u);
+  // write_pos 32 < 64 -> overlap, not a hole: end (96) must extend the ledger.
+  EXPECT_TRUE(NoteNextnCacheWrite(state, /*req_id=*/1, /*write_pos=*/32, /*count=*/64).OK());
+  EXPECT_EQ(state.nextn_cached_token_num, 96u);
+  // A fully contained write leaves the ledger untouched.
+  EXPECT_TRUE(NoteNextnCacheWrite(state, /*req_id=*/1, /*write_pos=*/0, /*count=*/16).OK());
+  EXPECT_EQ(state.nextn_cached_token_num, 96u);
+}
+
+// Inherit is applied once per request: a later call must not paper over a hole that the first one exposed.
+TEST(NextnPrefixHitLedgerTest, InheritIsWrittenOnceAndOnlyIntoAnEmptyLedger) {
+  {
+    SpeculativeState state;
+    InheritNextnCacheFromPrefixHit(state, 128);
+    EXPECT_TRUE(state.nextn_prefix_hit_applied);
+    EXPECT_EQ(state.nextn_cached_token_num, 127u);
+    // A second hit (new prefix length) is ignored: the ledger was already seeded for this request.
+    InheritNextnCacheFromPrefixHit(state, 200);
+    EXPECT_EQ(state.nextn_cached_token_num, 127u);
+  }
+  {
+    // No prefix: the flag still latches, but the ledger stays untouched.
+    SpeculativeState state;
+    InheritNextnCacheFromPrefixHit(state, 0);
+    EXPECT_TRUE(state.nextn_prefix_hit_applied);
+    EXPECT_EQ(state.nextn_cached_token_num, 0u);
+  }
+  {
+    // A non-empty ledger belongs to earlier NextN writes and must not be overwritten by a hit.
+    SpeculativeState state;
+    state.nextn_cached_token_num = 40;
+    InheritNextnCacheFromPrefixHit(state, 128);
+    EXPECT_TRUE(state.nextn_prefix_hit_applied);
+    EXPECT_EQ(state.nextn_cached_token_num, 40u);
+  }
 }
 
 }  // namespace

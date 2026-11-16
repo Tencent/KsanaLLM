@@ -24,7 +24,10 @@ namespace ksana_llm {
 // an engine/executor built from different revisions fails fast instead of
 // interpreting newly inserted fields with the old layout.
 inline constexpr uint32_t kScheduleOutputIpcMagic = 0x4B534F32;  // "KSO2"
-inline constexpr uint32_t kScheduleOutputIpcVersion = 3;
+// Bump whenever a field is added to, removed from, or reordered in the serialized stream below. The
+// deserializer only compares this constant, so two builds that claim the same version but lay the fields
+// out differently silently shift every following field.
+inline constexpr uint32_t kScheduleOutputIpcVersion = 4;
 
 struct ModelPerfScheduleConfig {
   bool capture_start = false;
@@ -57,6 +60,7 @@ struct InferRequestSerializationSnapshot {
   std::vector<size_t> swa_kv_cache_block_idx_offsets;
   int mamba_kv_cache_block_id = -1;
   int prefix_cache_len = 0;
+  int nextn_boundary_src_block = -1;
   int step = 0;
   InferStage infer_stage = InferStage::kContext;
   bool is_last_prefill_step = true;
@@ -126,6 +130,7 @@ struct ScheduleOutput {
       snap.swa_kv_cache_block_idx_offsets = req->swa_kv_cache_block_idx_offsets;
       snap.mamba_kv_cache_block_id = req->mamba_kv_cache_block_id;
       snap.prefix_cache_len = req->prefix_cache_len;
+      snap.nextn_boundary_src_block = req->nextn_boundary_src_block;
       snap.step = req->step;
       snap.infer_stage = is_decode ? InferStage::kDecode : req->infer_stage;
       snap.is_last_prefill_step = req->is_last_prefill_step;

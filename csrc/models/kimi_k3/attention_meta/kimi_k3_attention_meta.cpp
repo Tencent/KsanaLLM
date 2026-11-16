@@ -78,12 +78,14 @@ void KimiK3SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int la
     snapshot_layout = static_cast<KDAStateLayout*>(block_cache_layout->GetBlockCacheLayout("SWA-cache").get());
     // 每个请求最多 1 条恢复 + (1+mtp) 条发布（MTP 开启时后者按 version 行逐条入表），
     // 故按 (1+decode_token_num) 倍留足容量。
+#ifdef ENABLE_CUDA
+    // 设备端任务表只有 CUDA 的 GdnSnapshotCopy 用；昆仑走 host 任务表 + 逐层 D2D 拷贝，不需要这块 buffer。
     snapshot_tasks_buf =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * (1 + decode_token_num), 3});
-    KLLM_LOG_INFO << fmt::format(
-        "KDA snapshot pool (meta): layers={} block_bytes={} layer_stride={} state_versions={} task_capacity={}",
-        snapshot_layout->NumKdaLayers(), snapshot_layout->GetBlockCacheSize(), snapshot_layout->LayerStride(),
-        decode_token_num, snapshot_tasks_buf.shape[0]);
+#endif
+    KLLM_LOG_INFO << fmt::format("KDA snapshot pool (meta): layers={} block_bytes={} layer_stride={} state_versions={}",
+                                 snapshot_layout->NumKdaLayers(), snapshot_layout->GetBlockCacheSize(),
+                                 snapshot_layout->LayerStride(), decode_token_num);
   }
 
   KLLM_LOG_INFO << fmt::format(

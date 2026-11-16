@@ -29,6 +29,9 @@ struct Glm5NextSharedAttentionMeta : public KimiK3SharedAttentionMeta {
 
   void Init(const RuntimeConfig& runtime_config, int layer_num_on_node, int rank,
             std::shared_ptr<BaseModelCacheLayout> block_cache_layout, bool allocate_mamba_state = true) override;
+
+  // draft 槽用 draft 那一份 sidecar 标志（两个池各自的 boundary 页独立维护）。
+  bool is_speculative_draft = false;
 };
 
 struct Glm5NextFlashAttentionMeta : public KimiK3FlashAttentionMeta {

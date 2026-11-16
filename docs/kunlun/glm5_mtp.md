@@ -4,9 +4,13 @@ The Kunlun implementation adds KDA target verification, sparse MLA causal chains
 NextN scale preparation, and stage-aligned hidden/gather/logits coordinates.
 **Compilation and host-only regression do not certify model accuracy or device execution.**
 This port still requires the device tests and full-model validation below before acceptance.
-Its scope is MTP with same-request split-fuse continuation, with cross-request Prefix Cache disabled.
-The existing KDA snapshot restore/publish path is CUDA-only; cross-request Prefix Cache is not
-implemented for this GLM Kunlun path and is not part of this port's acceptance criteria.
+Its scope is MTP with same-request split-fuse continuation. The numbers below were measured with
+cross-request Prefix Cache disabled. The KDA snapshot restore/publish path now also has a Kunlun
+implementation: state is published at prefill step ends (the prefill step is cut back to the 64-token
+block boundary), reused by a later request through the prefix cache, and copied with one
+device-to-device transfer per task (the whole local KDA state block, all layers at once) instead of
+the CUDA snapshot kernel. Cross-request hot-cache acceptance is
+tracked separately from the numbers in this document.
 
 ## Configuration scope
 
@@ -51,7 +55,7 @@ The int8 path checks the following at layer init and refuses to start when one i
 - `block_token_num: 64` (the parser raises it to 64 for flash_mla; do not lower it)
 - `kunlun_dummy_block_num >= 1` - block 0 is the reserved dummy page
 - `enable_cuda_graph: false`
-- no cross-request prefix cache, no flexible cache, no global cache
+- no flexible cache, no global cache
 - no PD disaggregation (neither PD v1 nor v2)
 - `XMLIR_D_XPU_L3_SIZE=0` before the first device call; the DSA cache path sets it when it is
   unset and logs a one-time warning when it does
@@ -61,16 +65,30 @@ The int8 path checks the following at layer init and refuses to start when one i
 These are the accepted deployment shapes for this port. Enabling one of the unsupported cache
 modes with int8 is an error rather than a silent downgrade to the 16-bit layout.
 
-Keep `enable_auto_prefix_cache: false`. A `prefix` in the attention metadata can describe
-history computed by an earlier chunk of the same request. Likewise, the runtime folds
-`split_fuse_token_num > 0` into its prefix mode; neither establishes cross-request cache reuse.
+Cross-request prefix cache is supported for this INT8 path. `enable_auto_prefix_cache: true`
+reuses filled INT8 DSA pages and the KDA snapshot at the same 64-token boundary. With MTP,
+the NextN ledger stops one token short of that boundary: row `N - 1` is `hidden[N - 1]` plus
+the embedding of token `N`, and token `N` is not part of the matched prefix. That row is
+recomputed into a private copy of the last hit block. A `prefix` in the attention metadata can
+also describe history computed by an earlier chunk of the same request. The runtime folds
+`split_fuse_token_num > 0` into its prefix mode; that continuation is not a cross-request hit.
+`split_fuse_token_num` must be a positive multiple of 64 when it is set, so each full chunk
+ends on a KDA snapshot boundary. `0` is legal and is what the shipped example yaml uses: the
+step is then bounded by `max_step_tokens`, and the snapshot points follow that stride.
+The prefill step is additionally cut back to the 64-token block
+boundary, so the last step also ends on a snapshot point; the remaining tokens run as one
+short step. Blocks completed only inside that short step are not inserted into the radix
+tree, so the shareable prefix is the last block boundary of the request.
+Graph, flexible cache and PD stay off.
 No context limit, logical slot count or reserve ratio is reduced by the port.
 A configured context capacity is not a maximum-context validation result.
 The baseline parser retains its existing behavior: without split-fuse it can expand
 `max_step_tokens` to `max_token_len`; with the fragment above the step limit stays 12288.
 
-GLM MTP uses context/decode stage-split execution even when the mixed switch is on.
-Ordinary GLM decoding, other models and DSpark retain their existing dispatch rules.
+GLM MTP runs in the single mixed forward too when `enable_kunlun_mixed_forward` is on: its
+logits rows are booked once in request order (`ReorderInferRequests` yields `[prefill | decode]`)
+and `SetDraftRowOffset(0)` follows. With the switch off it falls back to the context/decode
+stage-split path, which books the same rows per stage.
 Target multi-token verification remains paged; the existing kNextN draft routing is
 separate. KDA MTP disables model graph capture before runtime environment setup,
 because its version-row plans are rebuilt by the layer rather than graph replay.
@@ -137,5 +155,5 @@ MLA Layer forwarding, per-query causal windows, physical KV stride, page/layer g
 KDA compares with sequential decode; MLA Layer and RMSNorm use CPU references.
 They are not substitutes for full-model prefill/decode and split-fuse continuation,
 MTP0/1/2 paired accuracy, budget/stop/cancel, and authorized bounded concurrency tests,
-all with cross-request Prefix Cache disabled. Cross-request cache implementation and
-hot-cache validation would require a separate, explicitly requested task.
+all with cross-request Prefix Cache disabled. Cross-request cache hot-path validation (a second
+request hitting a prefix published by an earlier one) is a separate acceptance scope.

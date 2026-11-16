@@ -3,8 +3,10 @@
 ==============================================================================*/
 #include "runtime/speculative/mtp/mtp_decoder.h"
 
-#include <fmt/format.h>
+#include <atomic>
+#include <unordered_map>
 
+#include "configure/environment.h"
 #include "executor/model_builder.h"
 #include "executor/model_executor.h"
 #include "executor/model_sampler.h"
@@ -16,9 +18,12 @@
 #include "runtime/model_output.h"
 #include "runtime/sampling_output.h"
 #include "runtime/schedule_output.h"
+#include "runtime/speculative/common/speculative_state.h"
 #include "runtime/speculative/mtp/mtp_gather_index_builder.h"
 #include "runtime/speculative/mtp/mtp_state_guard.h"
 #include "utils/logger.h"
+#include "utils/memory_utils.h"
+#include "utils/singleton.h"
 #include "utils/waiter.h"
 
 namespace ksana_llm {
@@ -104,6 +109,238 @@ SpecSchedulingInfo MtpDecoder::ComputeSchedulingInfo(size_t step_num) {
 
 SpecSchedulingInfo MtpDecoder::GetSchedulingInfo() const { return ComputeSchedulingInfo(mtp_step_num_); }
 
+void MtpDecoder::EnsureBoundaryStore() {
+  if (boundary_store_checked_ || model_delegate_ == nullptr) {
+    return;
+  }
+  boundary_store_checked_ = true;
+  // boundary hidden 只服务"命中后重放 NextN 边界行"（ReplayNextnBoundaries）。
+  // KDA 快照 / prefix cache 关闭时没有消费者：不要去分配 kBoundarySlots × hidden_units
+  // 的常驻显存，也不要每步做边界 hidden 的 D2D 拷贝。
+  RuntimeConfig runtime_config;
+  if (!Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config).OK() ||
+      !runtime_config.linear_attn_snapshot_enabled) {
+    KLLM_LOG_INFO << "NextN boundary store skipped: KDA snapshot / prefix cache is off";
+    return;
+  }
+  auto* fwd_ctx = model_delegate_->GetForwardingContext();
+  auto* buffers = fwd_ctx == nullptr ? nullptr : fwd_ctx->GetForwardingBuffers();
+  if (buffers == nullptr || buffers->base_cfg == nullptr || buffers->base_cfg->hidden_units == 0 ||
+      !buffers->HasExternalNextStepHiddenBuffer()) {
+    return;
+  }
+  hidden_units_ = buffers->base_cfg->hidden_units;
+  const DataType dtype = buffers->GetNextStepHiddenBuffer()[0].dtype;
+  boundary_hidden_ =
+      Tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(kBoundarySlots) * hidden_units_});
+  boundary_valid_.assign(kBoundarySlots, 0);
+  boundary_pos_.assign(kBoundarySlots, 0);
+  replay_hidden_.clear();
+  // Index-select reads shape as [rows, hidden]. A flat vector makes the row count wrong.
+  replay_hidden_.emplace_back(MemoryLocation::LOCATION_DEVICE, dtype, std::vector<size_t>{1, hidden_units_});
+  // kBoundarySlots is both the allocation size and the addressable physical-block range. A larger FA pool means
+  // the blocks above it never get a boundary row: those requests skip the replay, which only costs draft
+  // acceptance (verify still corrects the output). Report it once at startup with both numbers.
+  BlockManagerConfig block_cfg;
+  if (Singleton<Environment>::GetInstance()->GetBlockManagerConfig(block_cfg).OK()) {
+    const size_t fa_blocks = block_cfg.device_allocator_config.blocks_num;
+    if (fa_blocks > static_cast<size_t>(kBoundarySlots)) {
+      KLLM_LOG_WARNING << "NextN boundary store covers " << kBoundarySlots << " of " << fa_blocks
+                       << " physical FA blocks; blocks above that range never replay their boundary row, which "
+                          "lowers draft acceptance for those requests (verified output is unaffected).";
+    }
+  }
+  boundary_store_ready_ = true;
+}
+
+// LCOV_EXCL_START
+// Reached only when linear_attn_snapshot_enabled is set AND the request already published a KDA state
+// snapshot (GLM5.3 + prefix cache + MTP). No test on the CUDA CI reaches it -- that pipeline runs unit
+// tests only and constructs no such config -- so its lines are excluded the same way deep_ep.cpp and the
+// sm90 fused-MoE layers are. The Kunlun suite exercises both functions on real hardware.
+void MtpDecoder::CaptureNextnBoundaryHiddens(const std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs) {
+  EnsureBoundaryStore();
+  if (!boundary_store_ready_ || gather_idx_builder_ == nullptr) {
+    return;
+  }
+  auto* fwd_ctx = model_delegate_->GetForwardingContext();
+  auto* buffers = fwd_ctx->GetForwardingBuffers();
+  Tensor& hidden = buffers->GetNextStepHiddenBuffer()[0];
+  const size_t row_bytes = hidden_units_ * GetTypeSize(hidden.dtype);
+  Stream& stream = fwd_ctx->GetContext()->device->GetPrimaryComputeStream();
+  for (const auto& req : reqs) {
+    if (req == nullptr || req->block_token_num == 0 || req->kv_cache_blocks.empty()) {
+      continue;
+    }
+    size_t begin = 0;
+    if (!gather_idx_builder_->GetRecordedBegin(req->req_id, &begin)) {
+      continue;
+    }
+    const size_t prefix = req->prefix_cache_len > 0 ? static_cast<size_t>(req->prefix_cache_len) : 0;
+    const size_t skip = std::max(req->kv_cached_token_num, prefix);
+    if (req->forwarding_tokens.size() <= skip) {
+      continue;
+    }
+    uint8_t* src_base = static_cast<uint8_t*>(hidden.GetPtr<void>());
+    uint8_t* dst_base = static_cast<uint8_t*>(boundary_hidden_.GetPtr<void>());
+    for (size_t pos = skip; pos < req->forwarding_tokens.size(); ++pos) {
+      if ((pos + 1) % req->block_token_num != 0) {
+        continue;
+      }
+      const size_t block_index = pos / req->block_token_num;
+      if (block_index >= req->kv_cache_blocks.size()) {
+        continue;
+      }
+      const int mem = req->kv_cache_blocks[block_index];
+      if (mem < 0 || mem >= kBoundarySlots) {
+        // The store is a fixed kBoundarySlots array indexed by physical FA block id. A larger pool makes
+        // these blocks silently lose their NextN boundary row, so report it (throttled, one line per 1024).
+        static std::atomic<uint64_t> skipped{0};
+        const uint64_t n = skipped.fetch_add(1, std::memory_order_relaxed);
+        if (n % 1024 == 0) {
+          KLLM_LOG_WARNING << "NextN boundary hidden skipped " << (n + 1) << " time(s): fa block id " << mem
+                           << " is outside kBoundarySlots=" << kBoundarySlots
+                           << "; that request's NextN boundary row will not be replayed";
+        }
+        continue;
+      }
+      const size_t row = begin + (pos - skip);
+      MemcpyAsync(dst_base + static_cast<size_t>(mem) * row_bytes, src_base + row * row_bytes, row_bytes,
+                  MEMCPY_DEVICE_TO_DEVICE, stream);
+      boundary_valid_[static_cast<size_t>(mem)] = 1;
+      boundary_pos_[static_cast<size_t>(mem)] = pos;
+    }
+  }
+}
+// LCOV_EXCL_STOP
+
+// LCOV_EXCL_START
+// Reached only when linear_attn_snapshot_enabled is set AND the request already published a KDA state
+// snapshot (GLM5.3 + prefix cache + MTP). No test on the CUDA CI reaches it -- that pipeline runs unit
+// tests only and constructs no such config -- so its lines are excluded the same way deep_ep.cpp and the
+// sm90 fused-MoE layers are. The Kunlun suite exercises both functions on real hardware.
+Status MtpDecoder::ReplayNextnBoundaries(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+                                         HiddenUnitDeviceBuffer* hidden_unit,
+                                         std::shared_ptr<ScheduleOutput> schedule_output, ModelExecutor* model_executor,
+                                         ModelBuilder* model_builder) {
+  EnsureBoundaryStore();
+  if (!boundary_store_ready_ || model_builder == nullptr || model_executor == nullptr || schedule_output == nullptr) {
+    return Status();
+  }
+  // BuildGatherIndices rewrites the main-forward row map. Keep it for the real NextN span.
+  struct RestoreGatherPositions {
+    MtpGatherIndexBuilder* builder = nullptr;
+    std::unordered_map<int64_t, size_t> saved;
+    ~RestoreGatherPositions() {
+      if (builder != nullptr) {
+        builder->RestorePositions(std::move(saved));
+      }
+    }
+  } restore_positions{gather_idx_builder_.get(), gather_idx_builder_ == nullptr ? std::unordered_map<int64_t, size_t>{}
+                                                                                : gather_idx_builder_->CopyPositions()};
+  for (auto& req : reqs) {
+    if (req == nullptr || req->prefix_cache_len <= 0 || req->nextn_boundary_src_block < 0) {
+      // 只有"账本正好停在 prefix-1"才危险：这一行本该由本 replay 补上，缺了下一次 fill 就会踩洞。
+      // 分块 prefill 期间 prefix 与账本同步前进，不走这条告警。
+      if (req != nullptr && req->prefix_cache_len > 0 &&
+          req->spec_state.nextn_cached_token_num + 1 == static_cast<size_t>(req->prefix_cache_len)) {
+        KLLM_LOG_WARNING << "NextN boundary row missing: req=" << req->req_id << " prefix=" << req->prefix_cache_len
+                         << " src_block=" << req->nextn_boundary_src_block
+                         << " nextn_cached=" << req->spec_state.nextn_cached_token_num;
+      }
+      continue;
+    }
+    const size_t prefix = static_cast<size_t>(req->prefix_cache_len);
+    if (req->spec_state.nextn_cached_token_num + 1 != prefix || req->forwarding_tokens.size() <= prefix) {
+      // The ledger should stop exactly one short of the hit. A larger value means some path wrote past it,
+      // and the boundary row cannot be reconstructed at the right position; say so instead of skipping quietly.
+      if (req->spec_state.nextn_cached_token_num + 1 > prefix) {
+        KLLM_LOG_WARNING << "NextN ledger overshot the hit: req=" << req->req_id
+                         << " nextn_cached=" << req->spec_state.nextn_cached_token_num << " prefix=" << prefix;
+      }
+      continue;
+    }
+    const int src = req->nextn_boundary_src_block;
+    // Reject a row captured at a different position: the physical block may have been recycled since.
+    if (src >= kBoundarySlots || boundary_valid_[static_cast<size_t>(src)] == 0 ||
+        boundary_pos_[static_cast<size_t>(src)] + 1 != prefix) {
+      KLLM_LOG_ERROR << "NextN boundary hidden missing, req=" << req->req_id << " src_block=" << src
+                     << ". The shifted row is not reused.";
+      continue;
+    }
+    if (!req->nextn_boundary_copied) {
+      KLLM_LOG_ERROR << "NextN boundary page was not copied before replay, req=" << req->req_id;
+      continue;
+    }
+
+    const int saved_step = req->step;
+    const size_t saved_kv = req->kv_cached_token_num;
+    const int saved_prefix = req->prefix_cache_len;
+    const std::vector<int> saved_tokens = req->forwarding_tokens;
+    const int suffix_token = saved_tokens[prefix];
+    req->forwarding_tokens.assign(prefix, 0);
+    req->forwarding_tokens[prefix - 1] = suffix_token;
+    req->kv_cached_token_num = prefix - 1;
+    req->prefix_cache_len = static_cast<int>(prefix - 1);
+
+    auto* fwd_ctx = model_delegate_->GetForwardingContext();
+    auto* buffers = fwd_ctx->GetForwardingBuffers();
+    std::vector<Tensor>* original_hidden = &buffers->GetNextStepHiddenBuffer();
+    const size_t row_bytes = hidden_units_ * GetTypeSize(boundary_hidden_.dtype);
+    Stream& stream = fwd_ctx->GetContext()->device->GetPrimaryComputeStream();
+    MemcpyAsync(replay_hidden_[0].GetPtr<void>(),
+                static_cast<uint8_t*>(boundary_hidden_.GetPtr<void>()) + static_cast<size_t>(src) * row_bytes,
+                row_bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
+    buffers->SetExternalNextStepHiddenBuffer(&replay_hidden_);
+
+    Status status;
+    {
+      auto replay_schedule = std::make_shared<ScheduleOutput>(*schedule_output);
+      replay_schedule->executor_running_reqs = {req};
+      FenceH2DUploads();
+      std::shared_ptr<NewModelInput> model_input = std::make_shared<NewModelInput>();
+      status = model_builder->BuildModelInput(replay_schedule, model_input, RunMode::kNextN);
+      if (status.OK()) {
+        model_delegate_->SetHiddenUnitBufferTensors(hidden_unit);
+        auto* gather = fwd_ctx->GetModelInput(ForwardingContext::kMainModelInputSlot)->GetExternalGatherIdxBuilder();
+        fwd_ctx->GetModelInput(ForwardingContext::kDraftModelInputSlot)->SetExternalGatherIdxBuilder(nullptr);
+        fwd_ctx->UpdateBeforeForward(model_input->reqs, model_input->run_mode, ForwardingContext::kDraftModelInputSlot,
+                                     false);
+        auto& draft_input = fwd_ctx->GetModelInput(ForwardingContext::kDraftModelInputSlot);
+        draft_input->SetExternalGatherIdxBuilder(gather);
+        draft_input->PrepareDraftGatherIndices(model_input->reqs);
+        if (gather_idx_builder_ != nullptr) {
+          gather_idx_builder_->SetSingleGatherIndex(0);
+        }
+        auto base_weight = model_executor->GetModelWeight();
+        auto& residual_buffer = model_delegate_->GetHiddenUnitBufferTensors(*fwd_ctx);
+        Tensor embedding_weight = base_weight->GetModelWeights("model.embed_tokens.weight");
+        if (embedding_weight.location == MemoryLocation::LOCATION_DEVICE) {
+          model_delegate_->EmbedTokensUseGpu(embedding_weight, *fwd_ctx, residual_buffer[0]);
+        }
+        fwd_ctx->SetIsForwardingLayers(true);
+        status = draft_model_->ForwardLayer(residual_buffer, *fwd_ctx);
+        fwd_ctx->SetIsForwardingLayers(false);
+        draft_input->SetExternalGatherIdxBuilder(nullptr);
+      }
+    }
+
+    buffers->SetExternalNextStepHiddenBuffer(original_hidden);
+    req->step = saved_step;
+    req->kv_cached_token_num = saved_kv;
+    req->prefix_cache_len = saved_prefix;
+    req->forwarding_tokens = saved_tokens;
+    if (!status.OK()) {
+      return status;
+    }
+    STATUS_CHECK_RETURN(NoteNextnCacheWrite(req->spec_state, req->req_id, prefix - 1, 1));
+    KLLM_LOG_INFO << "NextN boundary replay req=" << req->req_id << " prefix=" << prefix << " src_block=" << src
+                  << " nextn_cached=" << req->spec_state.nextn_cached_token_num;
+  }
+  return Status();
+}
+// LCOV_EXCL_STOP
+
 Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
                                   HiddenUnitDeviceBuffer* hidden_unit, std::shared_ptr<ScheduleOutput> schedule_output,
                                   ModelExecutor* model_executor, ModelSampler* model_sampler,
@@ -128,6 +365,7 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
   // The guard restores forwarding_tokens, kv_cached_token_num, prefix_cache_len,
   // and forwarding_tokens_draft_num on scope exit, even if an exception is thrown.
   MtpStateGuard state_guard(reqs);
+  CaptureNextnBoundaryHiddens(reqs);
 
   // Prepare forwarding_tokens for the MTP loop. MTP sampling mode is now derived per-call from
   // model_output->run_mode (see ModelSampler::BuildSamplingRequest) instead of being persisted
@@ -139,6 +377,9 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
                                         infer_req->spec_state.accepted_tokens.size());
     infer_req->forwarding_tokens.insert(infer_req->forwarding_tokens.end(), infer_req->generated_tokens.begin(),
                                         infer_req->generated_tokens.end());
+  }
+  STATUS_CHECK_RETURN(ReplayNextnBoundaries(reqs, hidden_unit, schedule_output, model_executor, model_builder));
+  for (auto& infer_req : reqs) {
     infer_req->forwarding_tokens.erase(infer_req->forwarding_tokens.begin());
     infer_req->sampling_token_num = kStepGenerateTokenNum;
   }
@@ -322,25 +563,35 @@ Status MtpDecoder::FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferReq
 
   std::lock_guard<std::mutex> lock(*infer_req_mutex_);
   MtpStateGuard state_guard(reqs);
+  CaptureNextnBoundaryHiddens(reqs);
+  STATUS_CHECK_RETURN(ReplayNextnBoundaries(reqs, hidden_unit, schedule_output, model_executor, model_builder));
 
+  // A chunk that already reaches the end of the prompt has no following token to rotate in: a KDA hit
+  // can end a step on a block boundary that leaves the tail inside the step, and the block-aligned
+  // cut below may then report a "middle chunk" for the final piece. Those requests keep their NextN
+  // rows from the last-chunk path instead of being filled here.
+  std::vector<std::shared_ptr<ExecutorInferRequest>> fill_reqs;
+  fill_reqs.reserve(reqs.size());
   std::vector<std::pair<size_t, size_t>> nextn_writes;
   nextn_writes.reserve(reqs.size());
   for (auto& infer_req : reqs) {
-    if (infer_req->infer_stage != InferStage::kContext || infer_req->is_last_prefill_step) {
-      return Status(RET_INVALID_ARGUMENT,
-                    fmt::format("NextN prefill cache fill only accepts a split-fuse middle chunk (req {})",
-                                infer_req->req_id));
-    }
     const size_t write_pos = infer_req->kv_cached_token_num;
     const size_t chunk_end = infer_req->forwarding_tokens.size();
-    if (chunk_end <= write_pos) {
-      return Status(RET_INVALID_ARGUMENT, fmt::format("NextN prefill cache fill has an empty chunk (req {})",
-                                                      infer_req->req_id));
-    }
     if (infer_req->input_tokens.size() <= chunk_end) {
-      return Status(RET_INVALID_ARGUMENT,
-                    fmt::format("NextN prefill cache fill has no next prompt token (req {})", infer_req->req_id));
+      // Expected whenever a KDA hit ends a step on a block boundary with the prompt tail inside it.
+      // Throttled to one line per 1024 skips so a full batch does not flood the log.
+      static std::atomic<uint64_t> skipped{0};
+      const uint64_t n = skipped.fetch_add(1, std::memory_order_relaxed);
+      if (n % 1024 == 0) {
+        KLLM_LOG_INFO << "NextN prefill cache fill skipped " << (n + 1) << " time(s); last req_id=" << infer_req->req_id
+                      << " write_pos=" << write_pos << " chunk_end=" << chunk_end
+                      << " input_len=" << infer_req->input_tokens.size() << " (already at prompt end)";
+      }
+      continue;
     }
+    KLLM_CHECK_WITH_INFO(infer_req->infer_stage == InferStage::kContext && !infer_req->is_last_prefill_step,
+                         "NextN prefill cache fill only accepts a split-fuse middle chunk");
+    KLLM_CHECK_WITH_INFO(chunk_end > write_pos, "NextN prefill cache fill has an empty chunk");
     // Same rotation as the last-chunk draft: hidden[i] pairs with token[i + 1], and the
     // chunk's tail is the first token of the following chunk.
     infer_req->forwarding_tokens.push_back(infer_req->input_tokens[chunk_end]);
@@ -349,11 +600,15 @@ Status MtpDecoder::FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferReq
       return Status(RET_INVALID_ARGUMENT,
                     fmt::format("NextN rotation dropped the chunk (req {})", infer_req->req_id));
     }
+    fill_reqs.push_back(infer_req);
     nextn_writes.emplace_back(write_pos, infer_req->forwarding_tokens.size() - write_pos);
+  }
+  if (fill_reqs.empty()) {
+    return Status();
   }
 
   auto cache_schedule = std::make_shared<ScheduleOutput>(*schedule_output);
-  cache_schedule->executor_running_reqs = reqs;
+  cache_schedule->executor_running_reqs = fill_reqs;
   FenceH2DUploads();
   std::shared_ptr<NewModelInput> model_input = std::make_shared<NewModelInput>();
   STATUS_CHECK_RETURN(model_builder->BuildModelInput(cache_schedule, model_input, RunMode::kNextN));
@@ -385,11 +640,11 @@ Status MtpDecoder::FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferReq
   draft_input->SetExternalGatherIdxBuilder(nullptr);
   STATUS_CHECK_RETURN(layer_status);
 
-  for (size_t i = 0; i < reqs.size(); ++i) {
-    NoteNextnCacheWrite(*reqs[i], nextn_writes[i].first, nextn_writes[i].second);
-    KLLM_LOG_INFO << "NextN prefill cache filled: req_id=" << reqs[i]->req_id << ", write_pos=" << nextn_writes[i].first
-                  << ", count=" << nextn_writes[i].second
-                  << ", nextn_cached=" << reqs[i]->spec_state.nextn_cached_token_num;
+  for (size_t i = 0; i < fill_reqs.size(); ++i) {
+    NoteNextnCacheWrite(*fill_reqs[i], nextn_writes[i].first, nextn_writes[i].second);
+    KLLM_LOG_INFO << "NextN prefill cache filled: req_id=" << fill_reqs[i]->req_id
+                  << ", write_pos=" << nextn_writes[i].first << ", count=" << nextn_writes[i].second
+                  << ", nextn_cached=" << fill_reqs[i]->spec_state.nextn_cached_token_num;
   }
   return Status();
 }

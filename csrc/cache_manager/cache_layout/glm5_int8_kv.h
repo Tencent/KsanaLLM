@@ -37,7 +37,7 @@ inline bool Glm5Int8MixedApplies(size_t kv_lora_rank, size_t qk_rope_head_dim) {
   return qk_rope_head_dim == 0 && kv_lora_rank > 0 && kv_lora_rank % static_cast<size_t>(kGlm5Int8QuantBlock) == 0;
 }
 
-inline size_t Glm5Int8MixedTokenBytes(size_t kv_lora_rank) {
+inline constexpr size_t Glm5Int8MixedTokenBytes(size_t kv_lora_rank) {
   return kv_lora_rank + (kv_lora_rank / static_cast<size_t>(kGlm5Int8QuantBlock)) * sizeof(float);
 }
 
@@ -64,6 +64,35 @@ inline int64_t Glm5Int8NumSlots(int64_t num_physical_blocks, int64_t block_token
 // slab layout stays testable; the mixed-cache kernel addresses Glm5Int8Slot.
 inline int32_t Glm5Int8PhysicalRow(int32_t block_id, int token_in_block, int32_t block_rows) {
   return block_id * block_rows + token_in_block;
+}
+
+// One physical block of the flat INT8 attention pool, copied through every layer.
+// `copy(dst, src, bytes)` is the device memcpy. A false return leaves the pool untouched.
+template <typename CopyFn>
+bool CopyGlm5Int8SidecarBlock(uint8_t* pool, size_t pool_bytes, int64_t num_blocks, size_t block_tokens, int src,
+                              int dst, CopyFn&& copy) {
+  // Row width of one int8 sidecar token: latent bytes + one fp32 scale per 128-wide quant group, i.e.
+  // Glm5Int8MixedTokenBytes(512) == 512 + 4 * 4B == 528. Pinned so a layout change is a compile error
+  // instead of a silently wrong row copy.
+  constexpr size_t kTokenBytes = Glm5Int8MixedTokenBytes(512);
+  static_assert(kTokenBytes == 528, "int8 sidecar row width changed: update the pool layout expectations");
+  const int hi = src > dst ? src : dst;
+  if (pool == nullptr || num_blocks <= 0 || block_tokens == 0 || src < 0 || dst < 0 || src == dst ||
+      static_cast<int64_t>(hi) >= num_blocks) {
+    return false;
+  }
+  const size_t block_bytes = block_tokens * kTokenBytes;
+  const size_t layer_bytes = static_cast<size_t>(num_blocks) * block_bytes;
+  if (layer_bytes == 0 || pool_bytes % layer_bytes != 0) {
+    return false;
+  }
+  const size_t layers = pool_bytes / layer_bytes;
+  for (size_t layer = 0; layer < layers; ++layer) {
+    uint8_t* layer_base = pool + layer * layer_bytes;
+    copy(layer_base + static_cast<size_t>(dst) * block_bytes, layer_base + static_cast<size_t>(src) * block_bytes,
+         block_bytes);
+  }
+  return true;
 }
 
 }  // namespace ksana_llm

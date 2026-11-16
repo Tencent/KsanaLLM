@@ -187,6 +187,16 @@ struct ForwardRequest {
   // The prefix cache tokens number
   int prefix_cache_len = 0;
 
+  // Shared page and this request's private copy of the last hit block.
+  // The INT8 attention sidecar is copied once from src to dst.
+  int nextn_boundary_src_block = -1;
+  int nextn_boundary_dst_block = -1;
+  // 本请求的 INT8 sidecar 私有页是否已初始化（非拥有指针，指向请求状态）。
+  // 状态必须挂在请求对象上：ModelInput 每步重建 reqs，字段放在这里会被重置。
+  // main 与 draft 各有自己的 pool，所以要分开两个标志。
+  bool* nextn_sidecar_copied_main = nullptr;
+  bool* nextn_sidecar_copied_draft = nullptr;
+
   // A list of other request ids in the same batch that share a prefix with the request (non-owning).
   const std::vector<int64_t>* shared_req_ids = nullptr;
 

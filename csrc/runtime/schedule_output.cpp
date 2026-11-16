@@ -413,6 +413,7 @@ static Status SerializeInferRequests(
 
     // prefix_cache_len
     SerializePod<int>(snap ? snap->prefix_cache_len : req->prefix_cache_len, ptr, offset);
+    SerializePod<int>(snap ? snap->nextn_boundary_src_block : req->nextn_boundary_src_block, ptr, offset);
 
     // shared_req_ids (intra-batch prefix sharing)
     SerializeVector<int64_t>(req->shared_req_ids, ptr, offset);
@@ -617,6 +618,8 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
 
     // prefix_cache_len
     req->prefix_cache_len = DeserializePod<int>(ptr, offset);
+    req->nextn_boundary_src_block = DeserializePod<int>(ptr, offset);
+    InheritNextnCacheFromPrefixHit(req->spec_state, req->prefix_cache_len);
 
     // shared_req_ids (intra-batch prefix sharing)
     DeserializeVector<int64_t>(req->shared_req_ids, ptr, offset);

@@ -14,10 +14,12 @@
 #include <numeric>
 #include <vector>
 
+#include "cache_manager/cache_layout/glm5_int8_kv.h"
 #include "gtest/gtest.h"
 #include "kernels/kunlun/attention_kernel_wrapper.h"
 #include "kernels/kunlun/basic_kernel_wrapper.h"
 #include "kernels/kunlun/dsa_indexer_kernel_wrapper.h"
+#include "modules/attention/kda_snapshot_copy.h"
 
 namespace ksana_llm {
 namespace {
@@ -534,6 +536,43 @@ TEST_F(KunlunPrefillKvStoreTest, Int8SplitFuseAndDecodeUsePhysicalRows) {
   EXPECT_EQ(decode_loc[1], 7 * kInt8BlockTokens);
 }
 
+// A later request aliases the producer's physical block. Token 0 of that page is the same slot.
+TEST_F(KunlunPrefillKvStoreTest, Int8AliasedBlockTableAddressesTheSameRow) {
+  constexpr int num_blocks = 8;
+  constexpr int cols = 1;
+  constexpr int32_t shared_block = 5;
+  std::vector<int32_t> qlod = {0, 1};
+  std::vector<int32_t> producer_table = {shared_block};
+  std::vector<int32_t> hitter_table = {shared_block};
+  auto* d_qlod = Alloc<int32_t>(qlod.size());
+  auto* d_producer = Alloc<int32_t>(producer_table.size());
+  auto* d_hitter = Alloc<int32_t>(hitter_table.size());
+  auto* d_producer_loc = Alloc<int32_t>(1);
+  auto* d_hitter_loc = Alloc<int32_t>(1);
+  ASSERT_NE(d_qlod, nullptr);
+  ASSERT_NE(d_producer, nullptr);
+  ASSERT_NE(d_hitter, nullptr);
+  ASSERT_NE(d_producer_loc, nullptr);
+  ASSERT_NE(d_hitter_loc, nullptr);
+  ASSERT_EQ(xpu_memcpy(d_qlod, qlod.data(), qlod.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(d_producer, producer_table.data(), producer_table.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE),
+            0);
+  ASSERT_EQ(xpu_memcpy(d_hitter, hitter_table.data(), hitter_table.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(XpuGlm5Int8PrefillLoc(stream_, d_producer_loc, d_producer, d_qlod, nullptr, 1, 1, num_blocks, cols,
+                                  kInt8BlockTokens),
+            0);
+  ASSERT_EQ(
+      XpuGlm5Int8PrefillLoc(stream_, d_hitter_loc, d_hitter, d_qlod, nullptr, 1, 1, num_blocks, cols, kInt8BlockTokens),
+      0);
+  ASSERT_EQ(xpu_wait(stream_), 0);
+  int32_t producer_loc = -1;
+  int32_t hitter_loc = -1;
+  ASSERT_EQ(xpu_memcpy(&producer_loc, d_producer_loc, sizeof(int32_t), XPU_DEVICE_TO_HOST), 0);
+  ASSERT_EQ(xpu_memcpy(&hitter_loc, d_hitter_loc, sizeof(int32_t), XPU_DEVICE_TO_HOST), 0);
+  EXPECT_EQ(producer_loc, shared_block * kInt8BlockTokens);
+  EXPECT_EQ(hitter_loc, producer_loc);
+}
+
 TEST_F(KunlunPrefillKvStoreTest, Int8InvalidIndexFoldsToRow0) {
   constexpr int batch = 2;
   constexpr int width = 4;
@@ -707,6 +746,209 @@ TEST_F(KunlunPrefillKvStoreTest, Int8MixedCachePrefillMatchesBf16Reference) {
     max_abs = std::max(max_abs, std::fabs(actual - expected));
   }
   EXPECT_LT(max_abs, 0.05) << "max abs mixed-cache vs bf16";
+}
+
+TEST_F(KunlunPrefillKvStoreTest, Int8SidecarBlockCopyKeepsLatentScaleAndAttention) {
+  constexpr int layers = 2;
+  constexpr int num_blocks = 4;
+  constexpr int src_block = 1;
+  constexpr int dst_block = 3;
+  constexpr int stored = 8;
+  constexpr int heads = 2;
+  constexpr int topk = 4;
+  const size_t block_bytes = static_cast<size_t>(kInt8BlockTokens) * kInt8TokenBytes;
+  const size_t layer_bytes = static_cast<size_t>(num_blocks) * block_bytes;
+  const size_t pool_bytes = static_cast<size_t>(layers) * layer_bytes;
+  std::vector<uint8_t> host(pool_bytes, kInt8Canary);
+  for (int layer = 0; layer < layers; ++layer) {
+    uint8_t* block =
+        host.data() + static_cast<size_t>(layer) * layer_bytes + static_cast<size_t>(src_block) * block_bytes;
+    for (int token = 0; token < kInt8BlockTokens; ++token) {
+      uint8_t* row = block + static_cast<size_t>(token) * kInt8TokenBytes;
+      for (int i = 0; i < kInt8Rank; ++i) {
+        row[i] = static_cast<uint8_t>((layer * 17 + token * 3 + i) & 0xFF);
+      }
+      float* scales = reinterpret_cast<float*>(row + kInt8Rank);
+      for (int tile = 0; tile < 4; ++tile) {
+        scales[tile] = 0.01f * (layer + 1) + 0.001f * token + 0.0001f * tile;
+      }
+    }
+  }
+  auto* pool = Alloc<uint8_t>(pool_bytes);
+  ASSERT_NE(pool, nullptr);
+  ASSERT_EQ(xpu_memcpy(pool, host.data(), pool_bytes, XPU_HOST_TO_DEVICE), 0);
+  int copy_rc = 0;
+  ASSERT_TRUE(CopyGlm5Int8SidecarBlock(pool, pool_bytes, num_blocks, kInt8BlockTokens, src_block, dst_block,
+                                       [&](uint8_t* dst, const uint8_t* src, size_t bytes) {
+                                         if (xpu_memcpy(dst, src, bytes, XPU_DEVICE_TO_DEVICE) != 0) {
+                                           copy_rc = 1;
+                                         }
+                                       }));
+  ASSERT_EQ(copy_rc, 0);
+  std::vector<uint8_t> copied(pool_bytes);
+  ASSERT_EQ(xpu_memcpy(copied.data(), pool, pool_bytes, XPU_DEVICE_TO_HOST), 0);
+  for (int layer = 0; layer < layers; ++layer) {
+    const uint8_t* layer_base = copied.data() + static_cast<size_t>(layer) * layer_bytes;
+    EXPECT_EQ(std::memcmp(layer_base + static_cast<size_t>(dst_block) * block_bytes,
+                          layer_base + static_cast<size_t>(src_block) * block_bytes, block_bytes),
+              0)
+        << "layer " << layer;
+    for (int block = 0; block < num_blocks; ++block) {
+      if (block == src_block || block == dst_block) {
+        continue;
+      }
+      const uint8_t* row = layer_base + static_cast<size_t>(block) * block_bytes;
+      for (size_t i = 0; i < block_bytes; ++i) {
+        ASSERT_EQ(row[i], kInt8Canary) << "layer " << layer << " block " << block;
+      }
+    }
+  }
+
+  std::vector<uint16_t> kv(static_cast<size_t>(stored) * kInt8Rank);
+  std::vector<uint16_t> q(static_cast<size_t>(heads) * kInt8Rank);
+  for (int token = 0; token < stored; ++token) {
+    for (int col = 0; col < kInt8Rank; ++col) {
+      kv[token * kInt8Rank + col] = RoundBf16(Int8Sample(token + 11, col));
+    }
+  }
+  for (int h = 0; h < heads; ++h) {
+    for (int col = 0; col < kInt8Rank; ++col) {
+      q[h * kInt8Rank + col] = RoundBf16(Int8Sample(80 + h, col) * 0.1f);
+    }
+  }
+  std::vector<int32_t> locs(stored);
+  for (int token = 0; token < stored; ++token) {
+    locs[token] = src_block * kInt8BlockTokens + token;
+  }
+  auto* d_kv = Alloc<uint16_t>(kv.size());
+  auto* d_loc = Alloc<int32_t>(locs.size());
+  auto* d_q = Alloc<uint16_t>(q.size());
+  ASSERT_NE(d_kv, nullptr);
+  ASSERT_NE(d_loc, nullptr);
+  ASSERT_NE(d_q, nullptr);
+  ASSERT_EQ(xpu_memcpy(d_kv, kv.data(), kv.size() * sizeof(uint16_t), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(d_loc, locs.data(), locs.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(d_q, q.data(), q.size() * sizeof(uint16_t), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ((infer_ops::quantize_mla_kv_cache_split<::bfloat16, int32_t, int8_t, ::bfloat16>(
+                ctx_, reinterpret_cast<const ::bfloat16*>(d_kv), d_loc, reinterpret_cast<int8_t*>(pool), stored,
+                kInt8Rank, 0, kInt8Rank, kInt8TokenBytes, 128, static_cast<int64_t>(num_blocks) * kInt8BlockTokens)),
+            0);
+  copy_rc = 0;
+  ASSERT_TRUE(CopyGlm5Int8SidecarBlock(pool, pool_bytes, num_blocks, kInt8BlockTokens, src_block, dst_block,
+                                       [&](uint8_t* dst, const uint8_t* src, size_t bytes) {
+                                         if (xpu_memcpy(dst, src, bytes, XPU_DEVICE_TO_DEVICE) != 0) {
+                                           copy_rc = 1;
+                                         }
+                                       }));
+  ASSERT_EQ(copy_rc, 0);
+
+  std::vector<int32_t> src_indices(topk);
+  std::vector<int32_t> dst_indices(topk);
+  for (int i = 0; i < topk; ++i) {
+    src_indices[i] = src_block * kInt8BlockTokens + i;
+    dst_indices[i] = dst_block * kInt8BlockTokens + i;
+  }
+  std::vector<int32_t> qlod = {0, 1};
+  std::vector<int32_t> kvlod = {0, stored};
+  auto* d_src_idx = Alloc<int32_t>(src_indices.size());
+  auto* d_dst_idx = Alloc<int32_t>(dst_indices.size());
+  auto* d_qlod = Alloc<int32_t>(qlod.size());
+  auto* d_kvlod = Alloc<int32_t>(kvlod.size());
+  auto* d_src_out = Alloc<uint16_t>(q.size());
+  auto* d_dst_out = Alloc<uint16_t>(q.size());
+  auto* d_stats = Alloc<float>(static_cast<size_t>(heads) * 4);
+  ASSERT_NE(d_src_idx, nullptr);
+  ASSERT_NE(d_dst_out, nullptr);
+  ASSERT_NE(d_stats, nullptr);
+  ASSERT_EQ(xpu_memcpy(d_src_idx, src_indices.data(), src_indices.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(d_dst_idx, dst_indices.data(), dst_indices.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(d_qlod, qlod.data(), qlod.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(d_kvlod, kvlod.data(), kvlod.size() * sizeof(int32_t), XPU_HOST_TO_DEVICE), 0);
+  XPUStream side = nullptr;
+  ASSERT_EQ(xpu_stream_create(&side), 0);
+  const float scale = 1.f / std::sqrt(static_cast<float>(kInt8Rank));
+  const int64_t slots = static_cast<int64_t>(num_blocks) * kInt8BlockTokens;
+  ASSERT_EQ(XpuDsaPrefillMixedCacheBf16(ctx_, d_q, pool, d_src_idx, d_src_out, d_stats, d_stats + heads, 1, 1, stored,
+                                        heads, kInt8Rank, qlod.data(), d_qlod, kvlod.data(), d_kvlod, scale, false,
+                                        topk, slots, side),
+            0);
+  ASSERT_EQ(XpuDsaPrefillMixedCacheBf16(ctx_, d_q, pool, d_dst_idx, d_dst_out, d_stats + 2 * heads, d_stats + 3 * heads,
+                                        1, 1, stored, heads, kInt8Rank, qlod.data(), d_qlod, kvlod.data(), d_kvlod,
+                                        scale, false, topk, slots, side),
+            0);
+  ASSERT_EQ(xpu_wait(side), 0);
+  ASSERT_EQ(xpu_stream_destroy(side), 0);
+  std::vector<uint16_t> src_out(q.size());
+  std::vector<uint16_t> dst_out(q.size());
+  ASSERT_EQ(xpu_memcpy(src_out.data(), d_src_out, src_out.size() * sizeof(uint16_t), XPU_DEVICE_TO_HOST), 0);
+  ASSERT_EQ(xpu_memcpy(dst_out.data(), d_dst_out, dst_out.size() * sizeof(uint16_t), XPU_DEVICE_TO_HOST), 0);
+  EXPECT_EQ(src_out, dst_out);
+}
+
+TEST_F(KunlunPrefillKvStoreTest, KdaSnapshotCopyIsByteExactAndSkipsNegativeTasks) {
+  constexpr size_t block_bytes = 8192;
+  constexpr int work_rows = 2;
+  constexpr int snap_blocks = 3;
+  std::vector<uint8_t> work(work_rows * block_bytes, 0);
+  std::vector<uint8_t> snap(snap_blocks * block_bytes, 0x11);
+  for (size_t i = 0; i < block_bytes; ++i) {
+    work[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xFFu);
+    work[block_bytes + i] = 0xA5;
+  }
+  auto* d_work = Alloc<uint8_t>(work.size());
+  auto* d_snap = Alloc<uint8_t>(snap.size());
+  ASSERT_NE(d_work, nullptr);
+  ASSERT_NE(d_snap, nullptr);
+  ASSERT_EQ(xpu_memcpy(d_work, work.data(), work.size(), XPU_HOST_TO_DEVICE), 0);
+  ASSERT_EQ(xpu_memcpy(d_snap, snap.data(), snap.size(), XPU_HOST_TO_DEVICE), 0);
+  const int32_t publish[] = {0, 1, 0, -1, 2, 0};
+  int copy_rc = 0;
+  auto copy = [&](void* dst, const void* src, size_t bytes) {
+    if (xpu_memcpy(dst, src, bytes, XPU_DEVICE_TO_DEVICE) != 0) {
+      copy_rc = 1;
+    }
+  };
+  CopyKdaSnapshotBlocks(d_work, d_snap, block_bytes, work_rows, snap_blocks, publish, 2, /*restore=*/false, copy);
+  ASSERT_EQ(copy_rc, 0);
+  std::vector<uint8_t> snap_out(snap.size());
+  ASSERT_EQ(xpu_memcpy(snap_out.data(), d_snap, snap_out.size(), XPU_DEVICE_TO_HOST), 0);
+  EXPECT_EQ(std::memcmp(snap_out.data() + block_bytes, work.data(), block_bytes), 0);
+  EXPECT_EQ(std::memcmp(snap_out.data(), snap.data(), block_bytes), 0);
+  EXPECT_EQ(std::memcmp(snap_out.data() + 2 * block_bytes, snap.data() + 2 * block_bytes, block_bytes), 0);
+
+  std::vector<uint8_t> junk(block_bytes, 0x5A);
+  ASSERT_EQ(xpu_memcpy(d_work, junk.data(), junk.size(), XPU_HOST_TO_DEVICE), 0);
+  const int32_t restore[] = {0, 1, 0};
+  CopyKdaSnapshotBlocks(d_work, d_snap, block_bytes, work_rows, snap_blocks, restore, 1, /*restore=*/true, copy);
+  ASSERT_EQ(copy_rc, 0);
+  std::vector<uint8_t> work_out(work.size());
+  ASSERT_EQ(xpu_memcpy(work_out.data(), d_work, work_out.size(), XPU_DEVICE_TO_HOST), 0);
+  EXPECT_EQ(std::memcmp(work_out.data(), work.data(), block_bytes), 0);
+  EXPECT_EQ(std::memcmp(work_out.data() + block_bytes, work.data() + block_bytes, block_bytes), 0);
+
+  // 越界的行是缺陷，不能拷出去：丢掉并计数，池内容必须保持不变。
+  std::vector<uint8_t> snap_before(snap.size());
+  ASSERT_EQ(xpu_memcpy(snap_before.data(), d_snap, snap_before.size(), XPU_DEVICE_TO_HOST), 0);
+  const int32_t bad_mem[] = {0, snap_blocks, 0};  // mem 超出快照池块数
+  const int32_t bad_slot[] = {work_rows, 1, 0};   // working 行超出状态池
+  EXPECT_EQ(CopyKdaSnapshotBlocks(d_work, d_snap, block_bytes, work_rows, snap_blocks, bad_mem, 1, false, copy), 1u);
+  EXPECT_EQ(CopyKdaSnapshotBlocks(d_work, d_snap, block_bytes, work_rows, snap_blocks, bad_slot, 1, false, copy), 1u);
+  ASSERT_EQ(copy_rc, 0);
+  std::vector<uint8_t> snap_after(snap.size());
+  ASSERT_EQ(xpu_memcpy(snap_after.data(), d_snap, snap_after.size(), XPU_DEVICE_TO_HOST), 0);
+  EXPECT_EQ(snap_after, snap_before);
+
+  // 空入参一个块都没拷，不能与「零丢弃」共用返回值：调用方 kimi_delta_attention 用 dropped == 0 证明
+  // 「所有行都落在池内」，共用 0 会让未分配 state 池的情况被当成成功。
+  const int32_t ok_task[] = {0, 0, 0};
+  EXPECT_EQ(CopyKdaSnapshotBlocks(nullptr, d_snap, block_bytes, work_rows, snap_blocks, ok_task, 1, false, copy),
+            SIZE_MAX);
+  EXPECT_EQ(CopyKdaSnapshotBlocks(d_work, nullptr, block_bytes, work_rows, snap_blocks, ok_task, 1, false, copy),
+            SIZE_MAX);
+  EXPECT_EQ(CopyKdaSnapshotBlocks(d_work, d_snap, /*block_bytes=*/0, work_rows, snap_blocks, ok_task, 1, false, copy),
+            SIZE_MAX);
+  EXPECT_EQ(CopyKdaSnapshotBlocks(d_work, d_snap, block_bytes, work_rows, snap_blocks, nullptr, 0, false, copy),
+            SIZE_MAX);
 }
 
 }  // namespace

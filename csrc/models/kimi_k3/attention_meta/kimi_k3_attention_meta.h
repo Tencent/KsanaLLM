@@ -66,6 +66,7 @@ struct KimiK3SharedAttentionMeta : public DeepSeekV3SharedAttentionMeta {
   std::vector<KdaSnapshotTask> snapshot_publish_tasks;  // forward 末尾：working → 快照
   KDAStateLayout* snapshot_layout = nullptr;            // "SWA-cache" 布局；null = 特性关
   void* swa_snapshot_base = nullptr;                    // 快照池 base（每步从请求的 SWA 基址刷新）
+  int64_t swa_pool_block_num = 0;                       // 快照池块数，搬运前用来校验 mem id 不越界
   Tensor snapshot_tasks_buf;                            // DEVICE INT32 [max_batch_size, 3]；特性关时不分配
 
   // allocate_mamba_state is false on the speculative draft slot. NextN does not run

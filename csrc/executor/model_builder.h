@@ -31,10 +31,14 @@ class ModelBuilder {
   // Reorder the infer_request list, placing the requests from the Multi-Token Forwarding at the front
   // and the requests from the Single-Token Forwarding at the back.
   template <typename T>
-  void ReorderInferRequests(std::vector<T> &reqs, bool replay_prefill = false) {
+  // force_flash_hit_context: a context request that extends an already-cached prefix is forced to flash by
+  // BuildModelInput (GLM5 KDA prefix hits), after this sort would otherwise have run. ForwardRequest::GetType()
+  // includes that flag, so the sorter has to as well -- otherwise such a request sorts as paged (decode
+  // segment) but routes as flash, and the attention segment row split mixes the two token ranges up.
+  void ReorderInferRequests(std::vector<T> &reqs, bool replay_prefill = false, bool force_flash_hit_context = false) {
     // Due to the different calculation logic used for multi-token and single-token in the Attention layer,
     // the requests are first sorted to utilize contiguous space for accelerated inference.
-    std::sort(reqs.begin(), reqs.end(), [replay_prefill](const auto &a, const auto &b) {
+    std::sort(reqs.begin(), reqs.end(), [replay_prefill, force_flash_hit_context](const auto &a, const auto &b) {
       // For dp case, the order is: [group1_prefill, group1_decode, group2_prefill, group2_decode, ...]
       // NOTE: prefill may appear after decode (if they are in different dp groups)
       if (a->attn_dp_group_id != b->attn_dp_group_id) {
@@ -60,12 +64,18 @@ class ModelBuilder {
       // replay_prefill force-flash flag, which must enter ClassifyForwardRequest so remote-KV still wins.
       const bool replay_force_flash_a = replay_prefill && a->infer_stage == InferStage::kContext;
       const bool replay_force_flash_b = replay_prefill && b->infer_stage == InferStage::kContext;
-      const bool is_a_decode =
-          ClassifyForwardRequest(a->kv_from_remote, !a->pd_v2_decode_topology.empty(), replay_force_flash_a,
-                                 a_token_num, a->kv_cached_token_num) == ForwardRequestType::kPage;
-      const bool is_b_decode =
-          ClassifyForwardRequest(b->kv_from_remote, !b->pd_v2_decode_topology.empty(), replay_force_flash_b,
-                                 b_token_num, b->kv_cached_token_num) == ForwardRequestType::kPage;
+      // Same condition as BuildModelInput's GLM5 rule: context stage with a non-zero skip is forced to flash,
+      // and GetType() then reports kFlash. a_length > a_token_num is exactly "skip > 0".
+      const bool hit_force_flash_a =
+          force_flash_hit_context && a->infer_stage == InferStage::kContext && a_length > a_token_num;
+      const bool hit_force_flash_b =
+          force_flash_hit_context && b->infer_stage == InferStage::kContext && b_length > b_token_num;
+      const bool is_a_decode = ClassifyForwardRequest(a->kv_from_remote, !a->pd_v2_decode_topology.empty(),
+                                                      replay_force_flash_a || hit_force_flash_a, a_token_num,
+                                                      a->kv_cached_token_num) == ForwardRequestType::kPage;
+      const bool is_b_decode = ClassifyForwardRequest(b->kv_from_remote, !b->pd_v2_decode_topology.empty(),
+                                                      replay_force_flash_b || hit_force_flash_b, b_token_num,
+                                                      b->kv_cached_token_num) == ForwardRequestType::kPage;
 
       if (is_a_decode == is_b_decode) {
         // Both prefill or decode, sort the infer_reqs list based on a_token_num and b_token_num,

@@ -85,6 +85,22 @@ void MtpGatherIndexBuilder::BuildGatherIndices(const std::vector<ForwardRequest>
   KLLM_LOG_DEBUG << "mtp_hidden_gather_idx: " << mtp_hidden_gather_idx;
 }
 
+// LCOV_EXCL_START
+// Sole caller is MtpDecoder::ReplayNextnBoundaries, which is itself excluded (see mtp_decoder.cpp).
+void MtpGatherIndexBuilder::SetSingleGatherIndex(size_t index) {
+  host_gather_idx_.assign(1, index);
+  nextn_hidden_idx_uint64_tensor_.shape = {1};
+  MemcpyAsync(nextn_hidden_idx_uint64_tensor_.GetPtr<void>(), host_gather_idx_.data(), sizeof(size_t),
+              MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
+#ifdef ENABLE_KUNLUN
+  if (upload_event_created_) {
+    EventRecord(upload_event_, context_->device->GetH2DStream());
+    StreamWaitEvent(context_->device->GetPrimaryComputeStream(), upload_event_);
+  }
+#endif
+}
+// LCOV_EXCL_STOP
+
 void MtpGatherIndexBuilder::Clear() {
   mtp_req_id_to_pos_.clear();
   main_row_offset_ = 0;

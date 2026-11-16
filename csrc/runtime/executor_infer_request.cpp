@@ -12,6 +12,7 @@
 #include "runtime/fast_path_controller.h"
 #include "runtime/forward_request.h"
 #include "runtime/infer_stage.h"
+#include "runtime/speculative/common/speculative_state.h"
 #include "utils/memory_utils.h"
 #include "utils/request.h"
 #include "utils/singleton.h"
@@ -166,6 +167,8 @@ ForwardRequest *ExecutorInferRequest::GetForwardRequest(size_t attn_dp_group_id_
     // Set pointer-based fields once (they don't change between steps).
     forward_request_->response = request_target.empty() ? nullptr : &response;
     forward_request_->flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
+    forward_request_->nextn_sidecar_copied_main = &nextn_sidecar_copied_main;
+    forward_request_->nextn_sidecar_copied_draft = &nextn_sidecar_copied_draft;
     forward_request_->input_refit_embedding = &input_refit_embedding;
     forward_request_->mrotary_embedding_pos_offset = &mrotary_embedding_pos_offset;
     forward_request_->xdrotary_embedding_pos_offset = &xdrotary_embedding_pos_offset;
@@ -209,6 +212,20 @@ ForwardRequest *ExecutorInferRequest::GetForwardRequest(size_t attn_dp_group_id_
   forward_request_->kv_to_remote = !pd_v2_decode_topology.empty();
   forward_request_->flexible_cache_len = flexible_cached_copy_tasks.size();
   forward_request_->prefix_cache_len = prefix_cache_len + forward_request_->flexible_cache_len;
+  forward_request_->nextn_boundary_src_block = nextn_boundary_src_block;
+  // boundary 私有页只从"命中那一刻"的 prefix 游标推导一次，随后冻结：
+  // 命中后继续分块 prefill 会让 prefix_cache_len 继续增长，每步重算会把目标页挪到
+  // 请求自己刚写好的块上，int8 sidecar 拷贝就会把共享页的内容盖到新 KV 上。
+  // 只冻结一次：拿到 dst 之后不再随 prefix 游标变化，也不去动 nextn_boundary_copied。
+  // 该标志与 KV 页拷贝绑定（model_builder 里"拷一次"），这里重置会让同一请求的
+  // replay 在拷贝之前执行、跳过边界行重算并踩 NextN 账本洞。
+  if (nextn_boundary_dst_block < 0 && nextn_boundary_src_block >= 0 && prefix_cache_len > 0 && block_token_num > 0) {
+    const size_t boundary_index = NextnBoundaryIndex(static_cast<size_t>(prefix_cache_len), block_token_num);
+    if (boundary_index != kNoNextnBoundaryIndex && boundary_index < kv_cache_blocks.size()) {
+      nextn_boundary_dst_block = kv_cache_blocks[boundary_index];
+    }
+  }
+  forward_request_->nextn_boundary_dst_block = nextn_boundary_dst_block;
   forward_request_->sampling_token_num = sampling_token_num;
   forward_request_->own_logits_row_num = own_logits_row_num;
   forward_request_->last_step_token_num = last_step_token_num;

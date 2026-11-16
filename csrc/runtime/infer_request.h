@@ -449,6 +449,10 @@ class InferRequest {
   // The prefix cache tokens number
   int prefix_cache_len = 0;
 
+  // Shared memory id of the last hit block. The request's own block table holds
+  // a private copy at that index. -1 when there is nothing to recompute.
+  int nextn_boundary_src_block = -1;
+
   // The flexible cache tokens number
   size_t flexible_cache_len = 0;
 

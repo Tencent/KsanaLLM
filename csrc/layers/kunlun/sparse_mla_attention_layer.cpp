@@ -479,7 +479,8 @@ XPUStream Int8MixedSideStream() {
 }
 
 // Split-fuse sets runtime enable_prefix_caching as well. The cache-manager flag
-// is the real prefix-cache switch and is what this path cannot serve yet.
+// is the cross-request switch. INT8 mixed cache already reads a prefix by
+// physical slot, and KDA restores its snapshot beside that prefix.
 Status RejectInt8Unsupported(const RuntimeConfig& runtime_config) {
   if (!Glm5Int8KvEnabled()) {
     return Status();
@@ -508,7 +509,13 @@ Status RejectInt8Unsupported(const RuntimeConfig& runtime_config) {
     return Status(RET_INVALID_ARGUMENT, "kv_cache.dtype=int8 requires kunlun_dummy_block_num >= 1");
   }
   if (cache_cfg.enable_prefix_caching) {
-    return Status(RET_INVALID_ARGUMENT, "kv_cache.dtype=int8 does not support prefix cache");
+    // int8 KV + prefix cache is only validated for GLM5.3 (KDA snapshot restore). Glm5Int8KvEnabled() is driven
+    // purely by kv_cache.dtype, so without this model gate every int8-KV model would silently start on a path
+    // those models were never tested against; they have always been rejected here.
+    const auto& model_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
+    if (model_cfg == nullptr || model_cfg->type != "glm5_next") {
+      return Status(RET_INVALID_ARGUMENT, "kv_cache.dtype=int8 does not support prefix cache");
+    }
   }
   if (cache_cfg.min_flexible_cache_num > 0) {
     return Status(RET_INVALID_ARGUMENT, "kv_cache.dtype=int8 does not support flexible cache");
@@ -662,7 +669,7 @@ Status FlashSparseMlaAttentionLayer::Forward(const FlashSparseMlaAttentionInputs
       !std::is_sorted(prefix_host, prefix_host + lod.size())) {
     return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA prefill LoD is missing or nonmonotonic");
   }
-  // A split-fuse continuation reports the rows its earlier chunks already wrote.
+  // A split-fuse continuation or a cross-request hit reports the rows already stored.
   const bool has_prefix = prefix_host[nseq] != 0;
   const uint64_t* prefix_device = nullptr;
   if (has_prefix) {

@@ -124,8 +124,19 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
 #elif defined(ENABLE_KUNLUN)
   const bool glm_mtp = model_instance_->GetBaseModelConfig()->type == "glm5_next" &&
                        model_instance_->GetBaseModel()->GetDraftModel() != nullptr;
-  // GLM MTP needs stage-aligned hidden/logit spans. Other models and DSpark keep the existing routing.
-  if ((kunlun_mixed_forward_ && !glm_mtp) || model_input->run_mode == RunMode::kDSpark) {
+  // GLM MTP used to be excluded here because its draft rows and logits were booked per stage. One mixed pass keeps
+  // both contiguous in request order (ReorderInferRequests puts [prefill | decode]), so the offsets below cover it.
+  if (kunlun_mixed_forward_ || model_input->run_mode == RunMode::kDSpark) {
+    if (glm_mtp) {
+      size_t logits_row_offset = 0;
+      model_output->frozen_logits_offsets.resize(model_input->reqs.size());
+      for (size_t i = 0; i < model_input->reqs.size(); ++i) {
+        model_input->reqs[i].logits_offset = logits_row_offset;
+        model_output->frozen_logits_offsets[i] = logits_row_offset;
+        logits_row_offset += model_input->reqs[i].own_logits_row_num;
+      }
+      model_instance_->GetBaseModel()->SetDraftRowOffset(0);
+    }
     // KUNLUN single mixed forward for BOTH kMain and kNextN (CUDA-aligned). reqs are already ordered
     // [prefill | decode] by ReorderInferRequests; attention routes per request by GetType(), so the
     // prefill (flash) and decode (paged) segments run in one pass instead of two sub-forwards.

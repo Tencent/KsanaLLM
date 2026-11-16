@@ -60,14 +60,20 @@ void LogBlockWithoutSnapshotSlot(const char* phase, int64_t req_id, size_t pos) 
 void FillKdaSnapshotTasks(KimiK3SharedAttentionMeta& shared, const ForwardRequest& req, int32_t working_row,
                           int32_t version_row_base, size_t block_token_num, size_t end_state_pos,
                           int mtp_version_rows, bool snapshot_enabled) {
-  if (!snapshot_enabled || shared.snapshot_layout == nullptr) {
+  if (!snapshot_enabled) {
     return;
   }
+  // Snapshot enabled but no publish layout means this linear-attn implementation has no state snapshot path:
+  // the hit side would then never see a published marker and silently keep every cross-request hit at 0.
+  KLLM_CHECK_WITH_INFO(shared.snapshot_layout != nullptr,
+                       "linear-attn prefix cache is enabled but the model provides no KDA snapshot layout; its "
+                       "state can never be published, so prefix hits would stay at 0.");
   KLLM_CHECK_WITH_INFO(block_token_num > 0 && block_token_num % kKdaChunkSize == 0,
                        fmt::format("KDA snapshot requires block_token_num % {} == 0, got {}", kKdaChunkSize,
                                    block_token_num));
   if (req.swa_block_base_addr != nullptr) {
     shared.swa_snapshot_base = req.swa_block_base_addr;
+    shared.swa_pool_block_num = req.swa_pool_block_num;
   }
   const size_t skip = req.GetSkipTokenNum();
   // 首个 forward 询问一次即消费；先取再看 skip，避免短路漏掉这一次。
@@ -110,13 +116,14 @@ void FillKdaSnapshotTasks(KimiK3SharedAttentionMeta& shared, const ForwardReques
     shared.snapshot_publish_tasks.push_back({working_row, mem, /*src_row=*/0});
     return;
   }
-  // 块已满却没走到发布点：调度在快照开启时会把 prefill 截到块边界（也是 split_fuse 的对齐要求），
-  // 正常不会出现。出现即说明"进了 prefix cache 的块没有对应快照"，后续命中会拿到未初始化的
-  // state（恢复侧只校验绑定存在），这里留一条日志让这种越界可查。
+  // 最后不满一块的尾巴和前面的 token 同一次发射（与关掉 prefix cache 时同样的 launch 形状），
+  // 尾巴里刚写满的块没有对应的 state 快照，由 LinearAttnShareableTokens 挡在 radix 之外。
+  // 正常路径每次请求都会走到这里，用 INFO 便于对账；真正危险的是“块已入库却没有快照”，
+  // 那条由命中侧的 KLLM_CHECK 兜底。
   if (skip / block_token_num < end_state_pos / block_token_num) {
-    KLLM_LOG_WARNING << fmt::format(
-        "KDA req {} crossed a full block (skip={}, end={}, block={}) without publishing a state snapshot; the "
-        "scheduler should have stopped the step at the block boundary.",
+    KLLM_LOG_INFO << fmt::format(
+        "KDA req {} tail chunk completes inside block: skip={} end={} block={}; its filled blocks stay out of "
+        "the radix tree.",
         req.req_id, skip, end_state_pos, block_token_num);
   }
 }

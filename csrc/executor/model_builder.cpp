@@ -6,10 +6,52 @@
 #include "configure/environment.h"
 
 #include "profiler/profile_event.h"
+#include "runtime/executor_infer_request.h"
 #include "utils/logger.h"
+#include "utils/memory_utils.h"
 #include "utils/singleton.h"
 
 namespace ksana_llm {
+
+namespace {
+
+// The last hit page in kv_cache_blocks is a private copy. Fill it from the shared
+// page once, before any kernel reads it. Later NextN replay overwrites one row.
+void CopyNextnBoundaryBlock(ExecutorInferRequest& req, size_t attn_dp_rank_id, Stream& stream) {
+  if (req.nextn_boundary_copied || req.nextn_boundary_src_block < 0 || req.prefix_cache_len <= 0 ||
+      req.block_token_num == 0 || req.block_allocator_manager == nullptr) {
+    return;
+  }
+  const size_t idx = NextnBoundaryIndex(static_cast<size_t>(req.prefix_cache_len), req.block_token_num);
+  if (idx == kNoNextnBoundaryIndex || idx >= req.kv_cache_blocks.size()) {
+    return;
+  }
+  const int dst = req.kv_cache_blocks[idx];
+  const int src = req.nextn_boundary_src_block;
+  if (src == dst) {
+    req.nextn_boundary_copied = true;
+    return;
+  }
+  auto allocator = req.block_allocator_manager->GetBlockAllocatorGroup(req.attn_dp_group_id)
+                       ->GetDeviceBlockAllocator(static_cast<int>(attn_dp_rank_id));
+  std::vector<void*> ends;
+  std::vector<void*> pages;
+  if (!allocator->GetBlockPtrs({0, 1}, ends).OK() || !allocator->GetBlockPtrs({src, dst}, pages).OK() ||
+      ends.size() != 2 || pages.size() != 2 || ends[1] <= ends[0]) {
+    KLLM_LOG_ERROR << "NextN boundary copy failed to resolve block addresses, req=" << req.req_id;
+    return;
+  }
+  const size_t bytes = static_cast<uint8_t*>(ends[1]) - static_cast<uint8_t*>(ends[0]);
+  MemcpyAsync(pages[1], pages[0], bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
+  // The main forward is launched on this same stream immediately afterwards.
+  // Finish the copy first so the hit reads the shared page, not a blank private one.
+  StreamSynchronize(stream);
+  req.nextn_boundary_copied = true;
+  KLLM_LOG_INFO << "NextN boundary page copied req=" << req.req_id << " src=" << src << " dst=" << dst
+                << " bytes=" << bytes;
+}
+
+}  // namespace
 
 ModelBuilder::ModelBuilder(std::shared_ptr<Context> context) : context_(context) {}
 
@@ -62,6 +104,7 @@ void ModelBuilder::BuildForwardRequests(std::vector<std::shared_ptr<ExecutorInfe
     // source of truth for this predicate; keep the two in lockstep.
     req_ptr->dp_grouping_active =
         (context_->global->GetContextParallelSize() > 1 && context_->global->GetDecodeGrouping() == 1);
+    CopyNextnBoundaryBlock(*req_ptr, attn_dp_rank_id, context_->device->GetPrimaryComputeStream());
     req_ptr->step += 1;
 
     // Pull from per-request cached ForwardRequest. The cache appends new kv_cache_ptrs and
@@ -81,11 +124,20 @@ Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_ou
   const bool replay_prefill = decoder_replay_ && run_mode == RunMode::kMain;
   model_input->needs_middle_prefill_snapshot = replay_prefill;
 
+  // GLM-5.3 only. A context step that already has cached tokens is a prefix hit or a split-fuse tail. If the
+  // new tokens fit in the decode threshold, GetType() calls it paged; Kunlun paged attention does not extend a
+  // cached prefix at that width, so the flash prefill path is forced instead (it writes at prefix+local and
+  // restores the KDA snapshot). That override has to be visible to the sorter below: ForwardRequest::GetType()
+  // includes it, so a request that sorts as paged but routes as flash would land in the wrong segment.
+  const bool glm5_next = model_instance_ != nullptr && model_instance_->GetBaseModelConfig() != nullptr &&
+                         model_instance_->GetBaseModelConfig()->type == "glm5_next";
+  const bool force_flash_hit_context = glm5_next && run_mode == RunMode::kMain;
+
   {
     PROFILE_EVENT_SCOPE(reorder_infer_requests, "Exec.BuildModelInput.Reorder");
     auto& running_reqs = model_input->schedule_output->executor_running_reqs;
     if (order_policy == RequestOrderPolicy::kReorder) {
-      ReorderInferRequests(running_reqs, replay_prefill);
+      ReorderInferRequests(running_reqs, replay_prefill, force_flash_hit_context);
     } else {
       // Eagle3 keeps the main-forward request order for its auxiliary hidden chain, matching
       // the pre-replay behavior; only its per-step compact logits layout must be rebuilt.
@@ -105,6 +157,17 @@ Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_ou
   }
 
 #ifdef ENABLE_KUNLUN
+  // GLM-5.3 only. A context step that already has cached tokens is a prefix hit or a
+  // split-fuse tail. If the new tokens fit in the decode threshold, GetType() calls it
+  // paged. Kunlun paged attention does not extend a cached prefix at that width. The
+  // flash prefill path already writes at prefix+local and restores the KDA snapshot.
+  if (force_flash_hit_context) {
+    for (auto& req : model_input->reqs) {
+      if (req.infer_stage == InferStage::kContext && req.GetSkipTokenNum() > 0) {
+        req.force_flash_attention = true;
+      }
+    }
+  }
   // EAGLE3/DSpark draft (kNextN): keep the draft batch EITHER uniformly flash OR uniformly clean
   // q==1 paged — never a flash+paged mix (昆仑 paged 单桶、draft-MHA 混排未验证)。Force the whole
   // batch to flash unless every request is already a clean paged decode (GetType()==kPage AND q==1):

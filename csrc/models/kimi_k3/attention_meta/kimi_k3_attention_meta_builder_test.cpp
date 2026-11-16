@@ -19,7 +19,9 @@
 #include "configure/environment.h"
 #include "configure/global_context.h"
 #include "device/device_utils.h"
-#include "device/nvidia/nccl_utils.h"
+#ifdef ENABLE_CUDA
+#  include "device/nvidia/nccl_utils.h"
+#endif
 #ifdef ENABLE_CUDA
 #  include "kernels/nvidia/kda_kernel_wrapper.h"
 #else
@@ -142,9 +144,11 @@ class KimiK3AttentionMetaBuilderTest : public testing::Test {
     context_ = std::make_shared<Context>();
     context_->global.reset(new GlobalContext(1, 1, 1, env));
     context_->global->InitDistributedConfig();
-    ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
     context_->device = std::make_shared<DeviceContext>(1);
+#ifdef ENABLE_CUDA
+    ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
     context_->device->ext->InitNcclParam(nccl_uid);
+#endif
     EventCreateWithFlags(&kvcache_offset_event_, EVENT_DISABLE_TIMING);
     EventCreateWithFlags(&rotary_embedding_event_, EVENT_DISABLE_TIMING);
     runtime_config_.max_batch_size = 8;
@@ -214,6 +218,10 @@ TEST_F(KimiK3AttentionMetaBuilderTest, FullFlashBuildDraftPreservesFreshTargetSt
     KimiK3FlashAttentionMeta draft;
     draft.use_cache = false;
     draft.dp_reqs = {&reqs_[0]};
+    // Kunlun always sizes the rotary buffer by total_dp_input_ids_len (flash_attention_meta_builder.cpp
+    // hardcodes compact_cached_prefix = true there). Production fills this from ModelInput; a meta built by
+    // hand has to set it too, otherwise the buffer is zero-length and the build trips the row-count assert.
+    draft.total_dp_input_ids_len = reqs_[0].GetInputIdsLength();
     KimiK3FlashAttentionMetaBuilder builder(config);
     builder.Build(draft, shared, 0);
     StreamSynchronize(context_->device->GetH2DStream());
@@ -227,6 +235,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, FullFlashBuildDraftPreservesFreshTargetSt
     KimiK3FlashAttentionMeta main;
     main.use_cache = false;
     main.dp_reqs = {&reqs_[0]};
+    main.total_dp_input_ids_len = reqs_[0].GetInputIdsLength();  // see the draft note above
     builder.Build(main, shared, 0);
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
     StreamSynchronize(context_->device->GetH2DStream());
@@ -1212,6 +1221,46 @@ TEST_F(KimiK3AttentionMetaBuilderTest, Paged_MtpPublishesPerVersionRow) {
   const int32_t group_base = static_cast<int32_t>(slot_resource.Get(0) * 2);
   ASSERT_EQ(kimi_shared.snapshot_publish_tasks.size(), 1u);
   EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].working_slot, group_base);  // 行 0
+  EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].swa_mem_id, 0);
+  EXPECT_TRUE(kimi_shared.snapshot_restore_tasks.empty());
+}
+
+// MTP5：一次校验 6 个 query。kv_cached=59 时位置是 60..65，只有 64（version 4）落在块尾。
+// version 5 的位置 65 在下一块里，不能发布。
+TEST_F(KimiK3AttentionMetaBuilderTest, Paged_Mtp5PublishesOnlyTheBlockBoundaryVersion) {
+  runtime_config_.linear_attn_snapshot_enabled = true;
+  runtime_config_.attn_backend_config.block_token_num = 64;
+  auto kda_cfg = MakeKdaSnapshotModelConfig();
+  KDAStateLayout snapshot_layout(*kda_cfg, MakeKdaSnapshotPipelineConfig(), MakeKdaSnapshotRuntimeConfig());
+
+  reqs_ = {MakeReq(6, 59, 0, /*req_id=*/0)};
+  reqs_[0].infer_stage = InferStage::kDecode;
+  reqs_[0].prefix_cache_len = 0;
+  reqs_[0].num_accepted_tokens = 1;
+  Tensor snap_pool(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {snapshot_layout.GetBlockCacheSize()});
+  BindSwaBlockZero(reqs_[0], snap_pool.GetPtr<void>());
+
+  KimiK3CompressorSlotResource slot_resource;
+  slot_resource.Init(runtime_config_);
+  slot_resource.Alloc(0);
+
+  KimiK3SharedAttentionMeta kimi_shared = MakeMtpChainShared(/*versions=*/6, &slot_resource, /*with_commit=*/false);
+  kimi_shared.snapshot_layout = &snapshot_layout;
+  kimi_shared.snapshot_tasks_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8, 3});
+
+  KimiK3PagedAttentionMeta meta;
+  meta.q_seq_len = 6;
+  meta.total_dp_input_ids_len = 6;
+  meta.dp_reqs.push_back(&reqs_[0]);
+
+  auto config = MakeConfig();
+  TestKimiK3PagedBuilder builder(config);
+  builder.PrepareStateIndices(meta, kimi_shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+
+  const int32_t group_base = static_cast<int32_t>(slot_resource.Get(0) * 6);
+  ASSERT_EQ(kimi_shared.snapshot_publish_tasks.size(), 1u);
+  EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].working_slot, group_base + 4);
   EXPECT_EQ(kimi_shared.snapshot_publish_tasks[0].swa_mem_id, 0);
   EXPECT_TRUE(kimi_shared.snapshot_restore_tasks.empty());
 }

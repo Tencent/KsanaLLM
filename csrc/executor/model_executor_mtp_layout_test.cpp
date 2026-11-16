@@ -103,6 +103,8 @@ class ModelExecutorMtpLayoutTest : public testing::Test {
 };
 
 TEST_F(ModelExecutorMtpLayoutTest, GlmMtpStageRowsMatchPublishedSamplingOffsets) {
+  // The stage split still has to keep its own logits rows when the runtime falls back to it.
+  executor_.SetKunlunMixedForward(false);
   auto model = std::make_shared<RowTagModel>(true);
   instance_->model_instance_ = model;
   auto output = std::make_shared<NewModelOutput>();
@@ -111,6 +113,16 @@ TEST_F(ModelExecutorMtpLayoutTest, GlmMtpStageRowsMatchPublishedSamplingOffsets)
   EXPECT_EQ(model->hidden, (std::vector<uint64_t>{100, 101, 102, 103, 104, 105, 106, 107, 300, 200, 201, 202}));
   EXPECT_EQ(model->logits, (std::vector<float>{100, 300, 200, 201, 202}));
   EXPECT_EQ(output->frozen_logits_offsets, (std::vector<size_t>{0, 2, 1}));
+}
+
+TEST_F(ModelExecutorMtpLayoutTest, GlmMtpRunsMixedAndPublishesRequestOrderOffsets) {
+  // mixed path: GLM MTP now books dense logits rows in request order instead of per stage.
+  auto model = std::make_shared<RowTagModel>(true);
+  instance_->model_instance_ = model;
+  auto output = std::make_shared<NewModelOutput>();
+  ASSERT_TRUE(executor_.Forward(MixedInput(), nullptr, output).OK());
+  EXPECT_EQ(model->batches, (std::vector<std::vector<uint64_t>>{{1, 2, 3}}));
+  EXPECT_EQ(output->frozen_logits_offsets, (std::vector<size_t>{0, 1, 4}));
 }
 
 TEST_F(ModelExecutorMtpLayoutTest, GlmWithoutMtpKeepsMixedDispatch) {

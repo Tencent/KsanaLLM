@@ -11,6 +11,8 @@ void ExecutorRequestManager::AddInferRequest(int64_t req_id, std::shared_ptr<Exe
   std::lock_guard<std::mutex> lock(mutex_);
 
   // If the request is existed yet, such as recompute, just replace it.
+  // First admission is the only chance to inherit NextN coverage from a prefix hit.
+  InheritNextnCacheFromPrefixHit(infer_req->spec_state, infer_req->prefix_cache_len);
   cached_requests_[req_id].infer_request = infer_req;
   KLLM_LOG_DEBUG << "req " << req_id << " cached." << std::endl;
 }
@@ -41,6 +43,8 @@ void ExecutorRequestManager::UpdateInferRequest(int64_t req_id, std::shared_ptr<
   executor_request.infer_request->kv_from_remote = infer_req_patch->kv_from_remote;
   executor_request.infer_request->is_last_prefill_step = infer_req_patch->is_last_prefill_step;
   executor_request.infer_request->prefix_cache_len = infer_req_patch->prefix_cache_len;
+  // NextN 覆盖只在首次 admission（AddInferRequest）继承：patch 更新阶段
+  // nextn_prefix_hit_applied 已置位，继承在这里不会再生效。
   executor_request.infer_request->shared_req_ids = infer_req_patch->shared_req_ids;
   executor_request.infer_request->sampling_token_num = infer_req_patch->sampling_token_num;
 

@@ -269,6 +269,18 @@ class ExecutorInferRequest {
   // The prefix cache tokens number
   int prefix_cache_len = 0;
 
+  // See InferRequest::nextn_boundary_src_block. The private page is copied once.
+  int nextn_boundary_src_block = -1;
+  bool nextn_boundary_copied = false;
+  // 命中那一刻冻结下来的私有 boundary 页。命中后继续分块 prefill 会让
+  // prefix_cache_len 继续增长，若每步重算目标页，目标会挪到请求自己刚写好的块上
+  // （随后 int8 sidecar 会把共享页的内容覆盖到新 KV 上）。
+  int nextn_boundary_dst_block = -1;
+
+  // INT8 sidecar 私有页是否已拷过（每请求每池一次；随请求对象销毁自然失效）。
+  bool nextn_sidecar_copied_main = false;
+  bool nextn_sidecar_copied_draft = false;
+
   // A list of other request ids in the same batch that share a prefix with the request.
   std::vector<int64_t> shared_req_ids;
 

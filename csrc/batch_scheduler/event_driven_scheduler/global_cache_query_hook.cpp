@@ -159,7 +159,12 @@ bool GlobalCacheQueryHook::PrepareRequest(InferRequestPtr& req, std::shared_ptr<
   Status status = cache_manager->AllocateRequestBlocks(req->req_id, req_step_block_num, req->kv_cache_blocks,
                                                        req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets,
                                                        req->mamba_kv_cache_block_id);
-  if (!status.OK()) {
+  // Always assign: on failure the field must fall back to -1, otherwise it keeps the previous step's block
+  // and the executor would copy that page's sidecar for this request.
+  req->nextn_boundary_src_block = -1;
+  if (status.OK()) {
+    req->nextn_boundary_src_block = cache_manager->GetNextnBoundarySrcBlock(req->req_id);
+  } else {
     KLLM_LOG_SCHEDULER << "GlobalCacheQueryHook: AllocateRequestBlocks failed for req_id=" << req->req_id
                        << ", msg=" << status.GetMessage();
     return false;

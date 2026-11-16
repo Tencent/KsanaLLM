@@ -570,8 +570,15 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(const std::vector<std::sh
 
     // Always update cache manager, even if request is finished.
     bool block_merged = false;
+    // The KDA state is published on prefill step boundaries only, so the recorded hit length has
+    // to end on a block boundary. Per-block validity is tracked by
+    // PrefixCachedBlock::has_linear_attn_snapshot, which is what the hit side matches on,
+    // so the granularity here is the block size (not split_fuse_token_num).
+    const size_t shareable_tokens =
+        LinearAttnShareableTokens(req->kv_cached_token_num, runtime_config_.attn_backend_config.block_token_num,
+                                  runtime_config_.linear_attn_snapshot_enabled);
     const Status status = cache_manager_->UpdateRequestTokens(
-        req->req_id, req->forwarding_tokens, req->kv_cached_token_num, req->kv_cache_blocks, block_merged,
+        req->req_id, req->forwarding_tokens, shareable_tokens, req->kv_cache_blocks, block_merged,
         req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets);
 
     if (!status.OK()) {
@@ -706,7 +713,10 @@ void ContinuousBatchingStrategy::ProcessDecodingQueue() {
     Status status = cache_manager_->AllocateRequestBlocks(req->req_id, req_step_block_num, req->kv_cache_blocks,
                                                           req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets,
                                                           req->mamba_kv_cache_block_id);
+    // -1 on failure: a failed allocation must not keep the previous step's boundary block.
+    req->nextn_boundary_src_block = -1;
     if (status.OK()) {
+      req->nextn_boundary_src_block = cache_manager_->GetNextnBoundarySrcBlock(req->req_id);
       DetermineDraftNum(req);
       req->attn_dp_group_id = static_cast<uint32_t>(dp_group_id_);
       batch_state_->schedule_output->running_reqs.push_back(req);
@@ -936,18 +946,6 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     // adjust planning workload
     size_t req_step_token_num = seq_token_num - shared_token_num;
 
-    if (runtime_config_.linear_attn_snapshot_enabled) {
-      const size_t snapshot_block = runtime_config_.attn_backend_config.block_token_num;
-      const size_t snapshot_boundary = (seq_token_num / snapshot_block) * snapshot_block;
-      if (snapshot_boundary > shared_token_num && snapshot_boundary < seq_token_num) {
-        is_last_prefill_step = false;
-        planning_workload.prefill_token_num -= seq_token_num - snapshot_boundary;
-        req->SetPlanningWorkload(planning_workload);
-        req_step_token_num = snapshot_boundary - shared_token_num;
-        seq_token_num = snapshot_boundary;
-      }
-    }
-
     if ((batch_scheduler_config_.split_fuse_token_num > 0) &&
         (req_step_token_num > batch_scheduler_config_.split_fuse_token_num)) {
       // not the last prefill step, adjust planning workload
@@ -963,6 +961,23 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
       assert(seq_token_num == shared_token_num + req_step_token_num);
       assert(!planning_workload.IsEmpty());
+    }
+
+    // KDA 快照只在步末发布：把本步截到 64 块边界，尾巴留给下一步，
+    // 这样每一步的步末都落在块边界上（都有 state 快照），radix 才能按 64 token 复用。
+    {
+      const size_t snapshot_block = runtime_config_.attn_backend_config.block_token_num;
+      const size_t snapshot_boundary = (seq_token_num / snapshot_block) * snapshot_block;
+      // Same as the EDS path: a tail shorter than one block stays in this step.
+      if (runtime_config_.linear_attn_snapshot_enabled && snapshot_boundary > shared_token_num &&
+          snapshot_boundary < seq_token_num) {
+        is_last_prefill_step = false;
+        planning_workload.prefill_token_num -= seq_token_num - snapshot_boundary;
+        req_step_token_num = snapshot_boundary - shared_token_num;
+        req->SetPlanningWorkload(planning_workload);
+        seq_token_num = req->GetPlanningSequenceLen();
+        assert(seq_token_num == shared_token_num + req_step_token_num);
+      }
     }
 
     if (runtime_config_.enable_decoder_swa_bounded_replay) {
@@ -1027,7 +1042,10 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
       Status status = cache_manager_->AllocateRequestBlocks(
           req->req_id, req_step_block_num, req->kv_cache_blocks, req->swa_kv_cache_blocks,
           req->swa_kv_cache_block_idx_offsets, req->mamba_kv_cache_block_id);
+      // -1 on failure: a failed allocation must not keep the previous step's boundary block.
+      req->nextn_boundary_src_block = -1;
       if (status.OK()) {
+        req->nextn_boundary_src_block = cache_manager_->GetNextnBoundarySrcBlock(req->req_id);
         req->ApplySwaEncoderReplayAfterAllocate(cache_manager_, shared_block_num, is_first_prefill_step);
         request_target_mode = current_target_mode;
         step_not_kv_cached_token_num += seq_token_num - shared_token_num;

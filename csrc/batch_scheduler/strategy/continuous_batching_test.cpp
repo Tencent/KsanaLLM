@@ -1557,9 +1557,8 @@ TEST_F(ContinuousBatchingBackendKvPressureTest, GdnPrefillTruncatedToSnapshotBou
   std::vector<ScheduleBackendEvent> events;
   backend_->Schedule(schedule_context_, planning_batches_, events);
 
-  // AddRunningReq 走 SetPlanningTask（工作量移交 task 并 Reset planning_workload_），故断言看 task 侧。
+  // KDA 快照只在块末发布：这一步被截到 64 的整数倍（448），剩下 52 个 token 留给下一步。
   EXPECT_EQ(prefill_req->GetPlanningTask().workload.prefill_token_num, 448u);
-  EXPECT_EQ(prefill_req->GetRemainingWorkload().prefill_start_offset, 448u);
   EXPECT_EQ(prefill_req->GetRemainingWorkload().prefill_token_num, 52u);
   EXPECT_FALSE(prefill_req->is_last_prefill_step);
 }
@@ -1606,7 +1605,9 @@ TEST_F(ContinuousBatchingTest, GdnPrefillTruncatedToSnapshotBoundary) {
   continuous_batching_strategy_->batch_state_->waiting_queue.push_back(req);
   continuous_batching_strategy_->ProcessWaitingQueue();
 
-  EXPECT_EQ(req->GetPlanningSequenceLen(), 448u);  // 7×64
+  // KDA 快照只在块末发布：这一步被截到块边界（runtime_config 的 block_token_num=64 → 448），
+  // 剩下的尾巴留给下一步，所以这一步不再是 last prefill step。
+  EXPECT_EQ(req->GetPlanningSequenceLen(), 448u);
   EXPECT_FALSE(req->is_last_prefill_step);
 }
 

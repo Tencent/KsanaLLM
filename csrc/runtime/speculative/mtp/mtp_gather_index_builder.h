@@ -42,6 +42,27 @@ class MtpGatherIndexBuilder : public GatherIndexBuilderInterface {
 
   void SetMainRowOffset(size_t row_offset) { main_row_offset_ = row_offset; }
 
+  // LCOV_EXCL_START
+  // The four members below are called only from MtpDecoder's boundary capture/replay, whose bodies are
+  // excluded for the same reason (unreachable on the CUDA CI). Kept next to their state so the replay path
+  // stays readable; see the marker in mtp_decoder.cpp.
+  std::unordered_map<int64_t, size_t> CopyPositions() const { return mtp_req_id_to_pos_; }
+  void RestorePositions(std::unordered_map<int64_t, size_t> saved) { mtp_req_id_to_pos_ = std::move(saved); }
+
+  // Begin row recorded by the latest main forward, before BuildGatherIndices overwrites it.
+  bool GetRecordedBegin(int64_t req_id, size_t* begin) const {
+    const auto it = mtp_req_id_to_pos_.find(req_id);
+    if (it == mtp_req_id_to_pos_.end() || begin == nullptr) {
+      return false;
+    }
+    *begin = it->second;
+    return true;
+  }
+
+  // Replace the gather list with one row. Used when that row lives in a 1-token buffer.
+  void SetSingleGatherIndex(size_t index);
+  // LCOV_EXCL_STOP
+
   // Build gather indices from the positions recorded in UpdateMainForward.
   // Called from the MTP forward's ParseFromRequests path.
   void BuildGatherIndices(const std::vector<ForwardRequest>& forward_reqs) override;

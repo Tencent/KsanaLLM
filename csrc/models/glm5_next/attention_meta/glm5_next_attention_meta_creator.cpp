@@ -16,6 +16,7 @@ std::unique_ptr<SharedAttentionMeta> Glm5NextAttentionMetaCreator::CreateSharedA
   // The draft slot runs NextN only. KDA state stays on the main slot.
   meta->Init(config_.runtime_config, config_.layer_num_on_node, config_.rank, config_.block_cache_layout,
              /*allocate_mamba_state=*/!config_.is_speculative_draft);
+  meta->is_speculative_draft = config_.is_speculative_draft;
   return meta;
 }
 

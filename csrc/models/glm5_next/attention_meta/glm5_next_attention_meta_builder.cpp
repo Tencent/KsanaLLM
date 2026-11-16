@@ -17,6 +17,7 @@
 #include "layers/kpool_types.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "utils/logger.h"
+#include "utils/memory_utils.h"
 #include "utils/singleton.h"
 
 namespace ksana_llm {
@@ -131,6 +132,61 @@ void InstallGlm5Int8AttentionPool(Glm5NextSharedAttentionMeta& shared, const Att
   }
   shared.int8_attention_pool_ready = true;
 }
+
+// The mixed-cache kernel reads this pool, not the 506880-byte block copied in ModelBuilder.
+// Copy one physical block, once, before the first attention read of the private id.
+bool CopyInt8SidecarBlockOnce(Glm5NextSharedAttentionMeta& shared, const AttentionBuilderConfig& config, int src,
+                              int dst) {
+  if (!shared.int8_attention_pool_ready || src < 0 || dst < 0 || src == dst) {
+    return false;
+  }
+  const size_t block_tokens = config.runtime_config.attn_backend_config.block_token_num;
+  const size_t pool_bytes = shared.int8_attention_pool.GetTotalBytes();
+  uint8_t* base = shared.int8_attention_pool.GetPtr<uint8_t>();
+  Stream& stream = config.context->device->GetPrimaryComputeStream();
+  const bool copied = CopyGlm5Int8SidecarBlock(base, pool_bytes, shared.int8_attention_pool_blocks, block_tokens, src,
+                                               dst, [&](uint8_t* dst_ptr, const uint8_t* src_ptr, size_t bytes) {
+                                                 MemcpyAsync(dst_ptr, src_ptr, bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
+                                               });
+  if (!copied) {
+    // CopyGlm5Int8SidecarBlock only fails when the pool geometry does not match (row width, block count or a
+    // bad src/dst). Attention reads this private page, so staying quiet would serve the previous occupant's
+    // latent/scale/DSA bytes to the hit request. The geometry is fixed at init, so make it a hard error.
+    KLLM_CHECK_WITH_INFO(copied, fmt::format("GLM5 int8 sidecar copy failed: src={} dst={} pool_bytes={} blocks={} "
+                                             "block_tokens={}",
+                                             src, dst, pool_bytes, shared.int8_attention_pool_blocks, block_tokens));
+    return false;
+  }
+  // The copy has to be visible before the attention kernels read the private page: on Kunlun
+  // xpu_memcpy_async is DMA and does NOT share the in-stream FIFO with kernel launches
+  // (see CopyLayer and the NextN hidden hand-off in common_model for the same constraint),
+  // so same-stream order is not enough. The wait costs ~10-50us once per hitting request
+  // per pool, against a 40ms+ TTFT.
+  StreamSynchronize(stream);
+  return true;
+}
+
+void CopyInt8SidecarForRequests(Glm5NextSharedAttentionMeta& shared, const AttentionBuilderConfig& config,
+                                const std::vector<ForwardRequest*>& reqs) {
+  if (!Glm5Int8KvEnabled() || !shared.int8_attention_pool_ready) {
+    return;
+  }
+  // boundary 页是请求私有的：每个池各初始化一次。标志挂在请求对象上（ModelInput 每步重建
+  // reqs，放在 ForwardRequest 里会被重置），同一步内多次构建（多 bucket、逐请求 replay）
+  // 都不会丢；main/draft 各有自己的 pool，所以两个标志分开。
+  for (const auto* req : reqs) {
+    if (req == nullptr) {
+      continue;
+    }
+    bool* copied = shared.is_speculative_draft ? req->nextn_sidecar_copied_draft : req->nextn_sidecar_copied_main;
+    if (copied == nullptr || *copied) {
+      continue;
+    }
+    if (CopyInt8SidecarBlockOnce(shared, config, req->nextn_boundary_src_block, req->nextn_boundary_dst_block)) {
+      *copied = true;
+    }
+  }
+}
 #endif
 
 }  // namespace
@@ -146,6 +202,7 @@ void Glm5NextFlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, SharedAt
   InitKpoolBasePointersIfNeeded(glm5_shared);
 #ifdef ENABLE_KUNLUN
   InstallGlm5Int8AttentionPool(glm5_shared, config_);
+  CopyInt8SidecarForRequests(glm5_shared, config_, meta.dp_reqs);
 #endif
 
   auto& glm5_meta = static_cast<Glm5NextFlashAttentionMeta&>(meta);
@@ -479,6 +536,7 @@ void Glm5NextPagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, SharedAt
   InitKpoolBasePointersIfNeeded(glm5_shared);
 #ifdef ENABLE_KUNLUN
   InstallGlm5Int8AttentionPool(glm5_shared, config_);
+  CopyInt8SidecarForRequests(glm5_shared, config_, meta.dp_reqs);
 #endif
 
   auto& glm5_meta = static_cast<Glm5NextPagedAttentionMeta&>(meta);
