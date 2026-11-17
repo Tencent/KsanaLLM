@@ -281,7 +281,7 @@ class RequestConverter:
         structured_output_regex = getattr(request, 'structured_output_regex',
                                           None)
         if model_tool_structural_tag is not None:
-            # auto 的 JSON 正文格式已在启用判断中排除；保留 builder 的完整协议。
+            # 启用判断已处理 auto 的 JSON 正文格式（V4.1 为联合文法，其他模型不进入此分支）。
             config["enable_structured_output"] = True
             config["structural_tag"] = model_tool_structural_tag
         elif response_format is not None and response_format.type != "text":

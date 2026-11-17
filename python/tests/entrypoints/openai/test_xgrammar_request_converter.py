@@ -1231,13 +1231,13 @@ def test_non_strict_auto_parallel_constraint_selection(parser, choice, parallel)
 
 @pytest.mark.parametrize("parser", ["kimi_k3", "deepseek_v4", "deepseek_v41", "deepseek_v3", "deepseek_v31"])
 @pytest.mark.parametrize("choice", ["auto", None])
-@pytest.mark.parametrize("strict,parallel", [(True, False), (True, "omitted"), (False, False)])
+@pytest.mark.parametrize("strict,parallel", [(True, False), (True, "omitted"), (False, False), (False, "omitted")])
 @pytest.mark.parametrize("response_format", [
     {"type": "json_object"},
     {"type": "json_schema", "json_schema": {"name": "answer", "schema": {"type": "integer"}}},
 ])
-def test_auto_json_response_format_has_precedence(parser, choice, strict, parallel, response_format, monkeypatch):
-    """JSON 正文格式优先于 strict 和次数文法，采样与解析器的选择保持一致。"""
+def test_auto_json_response_format_selection(parser, choice, strict, parallel, response_format, monkeypatch):
+    """DeepSeek V4.1 使用 OR(工具调用, JSON 答案) 联合文法，其他模型 JSON 正文优先；采样与解析器选择一致。"""
     kwargs = {} if parallel == "omitted" else {"parallel_tool_calls": parallel}
     request = make_request(tools=make_tools(strict=strict), tool_choice=choice,
                            response_format=response_format, **kwargs)
@@ -1245,13 +1245,20 @@ def test_auto_json_response_format_has_precedence(parser, choice, strict, parall
     config = converter.convert_chat_completion(request)["sampling_config"]
     expected = (response_format["json_schema"]["schema"]
                 if response_format["type"] == "json_schema" else {"type": "object"})
-    assert set(config) & {"structural_tag", "json_schema", "regex", "grammar"} == {"json_schema"}
+    joint = parser == "deepseek_v41"
     assert config["enable_structured_output"] is True
-    assert json.loads(config["json_schema"]) == expected
+    if joint:
+        assert set(config) & {"structural_tag", "json_schema", "regex", "grammar"} == {"structural_tag"}
+        tag_format = json.loads(config["structural_tag"])["format"]
+        assert tag_format["type"] == "or"
+        assert tag_format["elements"][1] == {"type": "json_schema", "json_schema": expected}
+    else:
+        assert set(config) & {"structural_tag", "json_schema", "regex", "grammar"} == {"json_schema"}
+        assert json.loads(config["json_schema"]) == expected
     serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
     serving.config = converter.config
     serving.tool_parser = ToolParserManager.get_tool_parser(parser)
-    assert not serving._uses_model_structural_tag(request)
+    assert serving._uses_model_structural_tag(request) is joint
     if parser in ("deepseek_v3", "deepseek_v31"):
         for attribute in ("tool_calls_start_token_id", "tool_calls_end_token_id"):
             monkeypatch.setattr(serving.tool_parser, attribute, 1)
@@ -1270,24 +1277,30 @@ def test_auto_json_response_format_has_precedence(parser, choice, strict, parall
     None,
 ])
 def test_auto_response_format_and_user_structural_tag_selection(parser, response_format):
-    """两个入口同时提供约束时，JSON 正文优先；缺省或 text 则使用用户 Structural Tag。"""
+    """两个入口同时提供约束时，JSON 正文优先（V4.1 为联合文法）；缺省或 text 则使用用户 Structural Tag。"""
     tag = {"type": "structural_tag", "format": {"type": "const_string", "value": "ok"}}
     request = make_request(tools=make_tools(), tool_choice="auto", parallel_tool_calls=False,
                            response_format=response_format, structured_outputs={"structural_tag": tag})
     converter = strict_converter(parser)
     config = converter.convert_chat_completion(request)["sampling_config"]
+    joint = False
     if response_format is not None and response_format["type"] != "text":
         expected = (response_format["json_schema"]["schema"]
                     if response_format["type"] == "json_schema" else {"type": "object"})
-        assert set(config) & {"structural_tag", "json_schema", "regex", "grammar"} == {"json_schema"}
-        assert json.loads(config["json_schema"]) == expected
+        joint = parser == "deepseek_v41"
+        if joint:
+            assert set(config) & {"structural_tag", "json_schema", "regex", "grammar"} == {"structural_tag"}
+            assert json.loads(config["structural_tag"])["format"]["elements"][1]["json_schema"] == expected
+        else:
+            assert set(config) & {"structural_tag", "json_schema", "regex", "grammar"} == {"json_schema"}
+            assert json.loads(config["json_schema"]) == expected
     else:
         assert set(config) & {"structural_tag", "json_schema", "regex", "grammar"} == {"structural_tag"}
         assert json.loads(config["structural_tag"]) == tag
     serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
     serving.config = converter.config
     serving.tool_parser = ToolParserManager.get_tool_parser(parser)
-    assert not serving._uses_model_structural_tag(request)
+    assert serving._uses_model_structural_tag(request) is joint
     assert config["enable_structured_output"] is True
 
 

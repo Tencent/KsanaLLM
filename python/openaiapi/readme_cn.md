@@ -202,7 +202,8 @@ CLI help 中的枚举可能滞后；Reviewer 应以 manager decorator 注册为�
 | `tool_choice` | 输出解析 | 生成约束 |
 | --- | --- | --- |
 | `none` | 跳过 Tool Parser；Reasoning Parser 仍可工作 | 不创建 tool 约束 |
-| `auto`/省略，有 JSON `response_format` | 使用模型 Tool Parser | 使用正文 JSON 文法，不叠加工具 strict 或调用次数文法 |
+| `auto`/省略，有 JSON `response_format`，DeepSeek V4.1 | 使用模型 Tool Parser | 联合文法：思考段 + OR(原生工具调用, JSON 答案)，工具分支照常应用 strict 和调用次数 |
+| `auto`/省略，有 JSON `response_format`，其他模型 | 使用模型 Tool Parser | 使用正文 JSON 文法，不叠加工具 strict 或调用次数文法 |
 | `auto`/省略，没有 JSON `response_format`，全部 tool 非 strict | 使用模型 Tool Parser | `parallel_tool_calls=false` 且 Parser 有映射时主动创建模型 Structural Tag；其它值保持原行为 |
 | `auto`/省略，没有 JSON `response_format`，至少一个 `strict: true` | 使用模型 Tool Parser | Parser 有映射时创建允许自由正文及工具调用的模型原生 Structural Tag |
 | `required` | 必须返回工具调用 | 有映射时用模型原生 Structural Tag；无映射时走 legacy generic JSON 约束 |
@@ -228,7 +229,7 @@ CLI help 中的枚举可能滞后；Reviewer 应以 manager decorator 注册为�
 
 `RequestConverter._build_sampling_config()` 当前优先级为：
 
-1. 符合资格的模型原生 Tool Structural Tag：auto 的 `response_format=json_object/json_schema` 优先；用户通过 `response_format=structural_tag` 提供的文法保留，`structured_outputs.structural_tag` 仅在 `response_format` 缺省或为 `text` 时选中。其它扩展正文格式保持工具优先。required/named 有映射时仍优先工具协议。选中工具文法后直接使用 builder 的完整结果，不与正文文法组合；
+1. 符合资格的模型原生 Tool Structural Tag：auto 的 `response_format=json_object/json_schema` 优先（DeepSeek V4.1 改为下文的联合文法）；用户通过 `response_format=structural_tag` 提供的文法保留，`structured_outputs.structural_tag` 仅在 `response_format` 缺省或为 `text` 时选中。其它扩展正文格式保持工具优先。required/named 有映射时仍优先工具协议。选中工具文法后直接使用 builder 的完整结果，不与正文文法组合，唯一例外是 DeepSeek V4.1 的 auto + JSON 联合文法；
 2. 非 `text` 的 `response_format`；
 3. `structured_outputs`；
 4. legacy `structured_output_regex`；
@@ -243,31 +244,48 @@ C++ `SamplingConfig::VerifyArgs()` 要求 `json_schema`、`regex`、`grammar`、
 ### auto 请求的 JSON 正文与工具约束
 
 `response_format=json_object/json_schema` 约束正文，`tools[].function.strict`
-约束工具参数，`parallel_tool_calls` 控制工具调用次数。auto 请求同时提供这些字段时，
-KsanaLLM 优先使用正文 JSON 文法，避免用户仅调整工具 strict 或并行开关就失去正文格式约束。
-`response_format=text` 不启用 JSON 正文约束。
+约束工具参数，`parallel_tool_calls` 控制工具调用次数。`response_format=text` 不启用 JSON 正文约束。
+auto 请求同时提供 JSON `response_format` 和 tools 时，按模型分两种规则：
 
-auto 同时传 `response_format={"type":"json_object"}` 和
-`structured_outputs.structural_tag` 时，选择正文 JSON 文法，用户 Structural Tag 不参与约束；
-`response_format=json_schema` 同理。只有 `response_format` 缺省或为 `text` 时，
-才使用 `structured_outputs.structural_tag`。这些入口不会合并文法。
+- **DeepSeek V4.1（`--tool-call-parser deepseek_v41`）：工具调用或 JSON 答案。** 文法为
+  `思考段 + OR(原生工具调用, JSON 答案)`，思考关闭时为 `OR(原生工具调用, JSON 答案)`。
+  模型在同一次生成里二选一：生成 DSML 时由 Tool Parser 转成 `tool_calls`，
+  生成 JSON 时原样留在 `content`。工具分支按 `required` 构建，必须至少一次调用，
+  因此不能输出自由正文，也不能先输出 JSON 再接工具调用；strict 只约束工具参数，
+  `parallel_tool_calls` 只约束调用次数，不影响 JSON 分支。不论工具是否 strict、
+  是否允许并行，都会启用联合文法。
+- **其他模型：正文 JSON 优先。** 只使用正文 JSON 文法，模型无法调用工具，
+  工具 strict 和次数也不再由生成文法保证。
+
+联合文法在 `tool_parsers/structural_tag.py` 中组合：用固定版本 XGrammar 内置 builder 按
+`required` 构建工具文法（只改 builder 入参，不改用户请求），保留 builder 的思考段，
+把工具序列与 `json_schema` 答案放进 XGrammar 的 `or` 格式。`json_object` 对应
+`{"type": "object"}`。`json_object` 不限制字段，工具形状的普通 JSON
+（如 `{"name": ..., "arguments": ...}`）会作为答案留在 `content`，不会升级为工具调用；
+需要约束答案字段时请用 `json_schema`。采样（`RequestConverter`）和解析（Serving 的
+`_uses_model_structural_tag()`）都调用 `uses_model_tool_structural_tag()`，判断保持一致。
+白名单为 `_AUTO_JSON_OR_TOOL_MODELS`，其他模型逐个验证后再加入。
+
+auto 同时传 JSON `response_format` 和 `structured_outputs.structural_tag` 时，
+用户 Structural Tag 不参与约束（DeepSeek V4.1 用联合文法，其他模型用正文 JSON 文法）。
+只有 `response_format` 缺省或为 `text` 时，才使用 `structured_outputs.structural_tag`。
 
 以下比较固定为 `tool_choice=auto`、存在可用模型原生工具文法，未写 parallel 时默认允许并行。
 表格描述生成阶段实际使用的文法，四种请求均接受。
 
-| 请求组合 | vLLM 通用 DelegatingParser | SGLang 普通 K3/DeepSeek 路径 | KsanaLLM |
-| --- | --- | --- | --- |
-| JSON response_format + strict=true + parallel=false | JSON 正文或 strict 工具分支，工具最多一次 | 正文 JSON 优先，不叠加工具文法 | 正文 JSON 优先，不叠加工具文法 |
-| JSON response_format + strict=true | JSON 正文或 strict 工具分支，允许并行 | 正文 JSON 优先，不叠加工具文法 | 正文 JSON 优先，不叠加工具文法 |
-| JSON response_format + parallel=false，工具非 strict | 只使用正文 JSON 文法 | 正文 JSON 优先，不叠加工具文法 | 正文 JSON 优先，不叠加工具文法 |
-| strict=true + parallel=false，无 response_format | 原生工具文法，参数 strict、最多一次 | 原生工具文法，参数 strict、最多一次 | 原生工具文法，参数 strict、最多一次 |
+| 请求组合 | vLLM 通用 DelegatingParser | SGLang 普通 K3/DeepSeek 路径 | KsanaLLM DeepSeek V4.1 | KsanaLLM 其他模型 |
+| --- | --- | --- | --- | --- |
+| JSON response_format + strict=true + parallel=false | JSON 正文或 strict 工具分支，工具最多一次 | 正文 JSON 优先，不叠加工具文法 | JSON 答案或 strict 工具调用，工具最多一次 | 正文 JSON 优先，不叠加工具文法 |
+| JSON response_format + strict=true | JSON 正文或 strict 工具分支，允许并行 | 正文 JSON 优先，不叠加工具文法 | JSON 答案或 strict 工具调用，允许并行 | 正文 JSON 优先，不叠加工具文法 |
+| JSON response_format + parallel=false，工具非 strict | 只使用正文 JSON 文法 | 正文 JSON 优先，不叠加工具文法 | JSON 答案或工具调用（参数不按 Schema），工具最多一次 | 正文 JSON 优先，不叠加工具文法 |
+| JSON response_format，工具非 strict，允许并行 | 只使用正文 JSON 文法 | 正文 JSON 优先，不叠加工具文法 | JSON 答案或工具调用（参数不按 Schema），允许并行 | 正文 JSON 优先，不叠加工具文法 |
+| strict=true + parallel=false，无 response_format | 原生工具文法，参数 strict、最多一次 | 原生工具文法，参数 strict、最多一次 | 原生工具文法，参数 strict、最多一次 | 原生工具文法，参数 strict、最多一次 |
 
-正文 JSON 优先时，工具 strict 和次数不再由生成文法保证，也不保证 JSON 正文后接原生工具调用。
 `parallel_tool_calls=false` 的响应次数过滤仍保留，但它是生成后的处理。没有正文格式时，
 原生 auto Structural Tag 继续允许零次调用、自由正文及正文后接工具。
 
-这里选择 SGLang 普通 auto 路径的正文优先规则，复用现有 JSON 编译流程，
-不拆解模型工具文法，也不新增多模型正文/工具组合。`structured_outputs` 中的
+DeepSeek V4.1 的联合文法对齐 vLLM 0.33.0 Rust 前端的 auto + JSON 规则；其他模型沿用
+SGLang 普通 auto 路径的正文优先规则。`structured_outputs` 中的
 JSON、regex、grammar 及 legacy `structured_output_regex` 保持现有优先级；
 required/named 的工具选择不受本规则影响。
 

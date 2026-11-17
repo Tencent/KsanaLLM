@@ -76,7 +76,7 @@ def test_auto_single_call_and_independent_schema(compiler, parser, thinking, str
         assert not accepts(compiler, parallel, output(parser, [("calc", '"wrong"')], thinking=thinking))
 
 
-@pytest.mark.parametrize("parser", ["kimi_k3", "deepseek_v4", "deepseek_v41"])
+@pytest.mark.parametrize("parser", ["kimi_k3", "deepseek_v4"])
 @pytest.mark.parametrize("strict,parallel", [(True, False), (True, True), (False, False)])
 @pytest.mark.parametrize("response_format,valid,invalid", [
     ({"type": "json_object"}, '{"answer":1}', '1'),
@@ -84,7 +84,7 @@ def test_auto_single_call_and_independent_schema(compiler, parser, thinking, str
      '1', '"wrong"'),
 ])
 def test_json_response_format_constrains_body_only(compiler, parser, strict, parallel, response_format, valid, invalid):
-    """三种字段组合只使用正文 JSON 文法，原生工具调用及混合输出不能绕过正文约束。"""
+    """非白名单模型只使用正文 JSON 文法，原生工具调用及混合输出不能绕过正文约束。V4.1 见下一个用例。"""
     config = request_config(parser, strict=strict, parallel=parallel,
                             extra={"response_format": response_format})
     assert "structural_tag" not in config
@@ -95,6 +95,36 @@ def test_json_response_format_constrains_body_only(compiler, parser, strict, par
     for text in (invalid, "hello", tool, valid + tool):
         matcher = xgr.GrammarMatcher(compiled)
         assert not (matcher.accept_string(text) and matcher.accept_token(256))
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize("strict,parallel", [(True, False), (True, True), (False, False), (False, True)])
+@pytest.mark.parametrize("response_format,valid,invalid", [
+    ({"type": "json_object"}, '{"answer":1}', '1'),
+    ({"type": "json_schema", "json_schema": {"name": "answer", "schema": {"type": "integer"}}},
+     '1', '"wrong"'),
+])
+def test_v41_auto_json_tool_call_or_answer(compiler, thinking, strict, parallel, response_format, valid, invalid):
+    """V4.1 auto + JSON：思考后二选一，原生工具调用或 JSON 答案；strict 只管参数，parallel 只管次数。"""
+    parser = "deepseek_v41"
+    config = request_config(parser, strict=strict, parallel=parallel, thinking=thinking,
+                            extra={"response_format": response_format})
+    assert "json_schema" not in config
+
+    def text(calls, body=""):
+        # required 工具文法以 "\n\n" 开始调用块，与模型模板一致。
+        prefix = "reason</think>" if thinking else ""
+        return prefix + body + ("\n\n" + output(parser, calls) if calls else "")
+
+    assert accepts(compiler, config, text([], valid))
+    assert accepts(compiler, config, text([("calc", "1")]))
+    assert accepts(compiler, config, text([("calc", '"wrong"')])) is (not strict)
+    assert accepts(compiler, config, text([("calc", "1"), ("other", "2")])) is parallel
+    for rejected in (text([], invalid), text([], "hello"), text([("calc", "1")], valid),
+                     text([("missing", "1")])):
+        assert not accepts(compiler, config, rejected)
+    if thinking:
+        assert not accepts(compiler, config, valid)
 
 
 @pytest.mark.parametrize("parser", ["kimi_k3", "deepseek_v4", "deepseek_v41"])
