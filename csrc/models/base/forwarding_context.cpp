@@ -4,6 +4,7 @@
 
 #include "models/base/forwarding_context.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "models/eagle3/eagle3_draft_config.h"
@@ -63,6 +64,36 @@ std::string FormatDecodeOnlyShrinkLog(const RuntimeConfig& runtime_config,
       runtime_config.max_step_token_num, effective_token_num, runtime_config.max_batch_size,
       batch_scheduler_config.max_decode_tokens_per_req, batch_scheduler_config.mtp_step_num,
       batch_scheduler_config.ptp_step_num, runtime_config.parallel_basic_config.attn_data_parallel_size);
+}
+
+size_t AttentionDpGroupCount(size_t tensor_para_size, size_t attn_tensor_parallel_size) {
+  // 与 ModelInput::attn_dp_group_size_ 的定义保持一致（model_input.cpp:
+  //   route_dp_size = max(1, tp / route_group_width)，add-card 下 route_group_width = tp / cp）。
+  // 这里入参直接给 attn_tp 而不是 attn_data_parallel_size：add-card CP 时
+  // attn_tensor_parallel_size 仍是 tp（KV block allocator 要保持节点级单组），
+  // 而请求路由组数实际是 cp；两者只有非 add-card 时才相等。
+  if (attn_tensor_parallel_size == 0) {
+    KLLM_LOG_WARNING << "AttentionDpGroupCount: attn_tensor_parallel_size == 0 (tp=" << tensor_para_size
+                     << "); falling back to 1 DP group";
+    return 1;
+  }
+  if (tensor_para_size >= attn_tensor_parallel_size && tensor_para_size % attn_tensor_parallel_size != 0) {
+    KLLM_LOG_WARNING << "AttentionDpGroupCount: tensor_para_size (" << tensor_para_size
+                     << ") is not divisible by attn_tensor_parallel_size (" << attn_tensor_parallel_size
+                     << "); integer division yields " << (tensor_para_size / attn_tensor_parallel_size)
+                     << " DP groups";
+  }
+  return std::max<size_t>(1, tensor_para_size / attn_tensor_parallel_size);
+}
+
+size_t ComputeDpReduceBufferElements(size_t max_token_num, size_t hidden_units, size_t tensor_para_size,
+                                     size_t attn_tensor_parallel_size) {
+  if (AttentionDpGroupCount(tensor_para_size, attn_tensor_parallel_size) <= 1) {
+    return 0;
+  }
+  // `+ tensor_para_size` 是 TokenParallelAllGather 的按 TP 向上取整余量，
+  // 与 shared_buffer_size 的公式同一口径（见 CalculateBuffersShape 的注释）。
+  return (max_token_num + tensor_para_size) * hidden_units;
 }
 
 void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, const size_t batch_size,
@@ -198,9 +229,20 @@ void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, 
                 << ", max_token_num=" << max_token_num << ", max_dim=" << max_dim << ", hidden_units=" << hidden_units
                 << ", inter_size_per_tp=" << inter_size_per_tp << ", hidden_buffer_size=" << hidden_buffer_size
                 << ", shared_buffer_size=" << shared_buffer_size;
+  // attention-DP 的 per-rank 归约中转:shared_buffer 是 multicast/IPC 跨 TP 共享的,
+  // 各 DP 组往里 memset/写自己的行会互相踩,所以必须单独一块设备内存。
+  // 目前只有 DeepSeek-V4.1 消费该 buffer（DeepSeekV41DecoderLayer::Forward），其他模型不分配，
+  // 避免在非 V4.1 的 ADP 模型上白占显存。
+  const bool dsv41_needs_dp_reduce = base_cfg->dsv41_attn != nullptr;
+  const size_t dp_reduce_buffer_size =
+      dsv41_needs_dp_reduce
+          ? ComputeDpReduceBufferElements(max_token_num, hidden_units, tensor_para_size,
+                                          runtime_config.parallel_basic_config.attn_tensor_parallel_size)
+          : 0;
   buffers_shape_map = {{"hidden_buffer_0", {hidden_buffer_size}},
                        {"hidden_buffer_1", {hidden_buffer_size}},
-                       {"shared_buffer", {shared_buffer_size}}};
+                       {"shared_buffer", {shared_buffer_size}},
+                       {"dp_reduce_buffer", {dp_reduce_buffer_size}}};
 
   // TODO(robertyuan): This buffer is too large
   if (base_cfg->mla != nullptr) {
@@ -271,6 +313,19 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, const int rank, c
                                                  context->device->ext->IsMulticastSupported()
                                                      ? MemoryLocation::LOCATION_MULTICAST
                                                      : MemoryLocation::LOCATION_DEVICE_IPC);
+  // 判据必须与 DeepSeekV41DecoderLayer::Forward 选择该 buffer 的条件同源
+  // （AttentionDpGroupCount），否则会拿到 nullptr 并在 TensorBufferScope 构造时崩溃。
+  if (buffers_shape_map["dp_reduce_buffer"][0] != 0) {
+    dp_reduce_buffer =
+        buffer_mgr->CreateBufferTensor("dp_reduce_buffer", buffers_shape_map["dp_reduce_buffer"], weight_type,
+                                       MemoryLocation::LOCATION_DEVICE, stream);
+    KLLM_LOG_INFO << "attention-DP enabled ("
+                  << AttentionDpGroupCount(runtime_config.parallel_basic_config.tensor_parallel_size,
+                                           runtime_config.parallel_basic_config.attn_tensor_parallel_size)
+                  << " routing groups): allocated dp_reduce_buffer with "
+                  << buffers_shape_map["dp_reduce_buffer"][0] << " elements (shared_buffer has "
+                  << buffers_shape_map["shared_buffer"][0] << ")";
+  }
   kv_cache_buffer = buffer_mgr->CreateBufferTensor("kv_cache_buffer", buffers_shape_map["kv_cache_buffer"], TYPE_FP32,
                                                    MemoryLocation::LOCATION_DEVICE, stream);
 

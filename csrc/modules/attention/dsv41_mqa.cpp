@@ -695,13 +695,24 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
   if (forwarding_context.GetModelCommunicator()) {
     reduce_buffer_tensors[0].shape = {total_tokens, hidden_units};
     reduce_buffer_tensors[0].dtype = x_tensors[0].dtype;
-    if (need_zero_padding) {
-      MemsetAsync(reduce_buffer_tensors[0].GetPtr<void>(), 0, reduce_buffer_tensors[0].GetTotalBytes(),
-                  forwarding_context.GetContext()->device->GetPrimaryComputeStream());
-    }
     Tensor dp_reduce_out =
         reduce_buffer_tensors[0].GetView({dp_total_tokens, hidden_units}, dp_token_offset * hidden_units);
     STATUS_CHECK_RETURN(wo_b_proj_->Forward(hidden_buffer_tensors_1[0], dp_reduce_out));
+    if (need_zero_padding) {
+      // Keep only this attention-DP group's rows in the AllReduce input. The reduce buffer is
+      // shared with q_a/kv_a scratch and is not guaranteed to have zeros outside this group's
+      // output range, so clear those rows right before AllReduce.
+      auto& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+      const size_t row_bytes = hidden_units * reduce_buffer_tensors[0].GetDTypeSize();
+      if (dp_token_offset > 0) {
+        MemsetAsync(reduce_buffer_tensors[0].GetPtr<void>(), 0, dp_token_offset * row_bytes, stream);
+      }
+      const size_t tail_offset = dp_token_offset + dp_total_tokens;
+      if (tail_offset < total_tokens) {
+        MemsetAsync(reduce_buffer_tensors[0].GetPtr<uint8_t>() + tail_offset * row_bytes, 0,
+                    (total_tokens - tail_offset) * row_bytes, stream);
+      }
+    }
   } else {
     STATUS_CHECK_RETURN(wo_b_proj_->Forward(hidden_buffer_tensors_1[0], hidden_buffer_tensors_0[0]));
   }

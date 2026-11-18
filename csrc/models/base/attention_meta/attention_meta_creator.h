@@ -90,7 +90,8 @@ class AttentionMetaCreator {
                                            SharedAttentionMeta& /*shared_meta*/,
                                            const AttentionBuilderConfig& /*builder_config*/,
                                            bool /*batch_shared*/,
-                                           const std::vector<std::unique_ptr<PagedAttentionMeta>>& /*page_metas*/) {}
+                                           const std::vector<std::unique_ptr<PagedAttentionMeta>>& /*page_metas*/,
+                                           const std::vector<ForwardRequest>& /*forward_reqs*/) {}
 
   // Expose the stored configuration so derived creators or ModelInput can access it.
   const Config& GetConfig() const { return config_; }

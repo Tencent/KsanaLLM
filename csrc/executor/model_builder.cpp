@@ -17,7 +17,16 @@ namespace {
 
 // The last hit page in kv_cache_blocks is a private copy. Fill it from the shared
 // page once, before any kernel reads it. Later NextN replay overwrites one row.
-void CopyNextnBoundaryBlock(ExecutorInferRequest& req, size_t attn_dp_rank_id, Stream& stream) {
+//
+// kv_block_group_id is the EXECUTOR's own KV block allocator group (rank / attn_tp),
+// which is the only valid index for GetBlockAllocatorGroup(). Do NOT take it from
+// req.attn_dp_group_id: that is the scheduler's request-routing tag (0 or 1 under
+// attention DP), does not correspond to any block-allocator group of that index, and
+// resolves to a null allocator for every request routed to group 1 -- the same
+// null-dereference that was fixed in ExecutorInferRequest::GetForwardRequest
+// (see the comment there, 2026-11-05 investigation).
+void CopyNextnBoundaryBlock(ExecutorInferRequest& req, size_t kv_block_group_id, size_t attn_dp_rank_id,
+                            Stream& stream) {
   if (req.nextn_boundary_copied || req.nextn_boundary_src_block < 0 || req.prefix_cache_len <= 0 ||
       req.block_token_num == 0 || req.block_allocator_manager == nullptr) {
     return;
@@ -32,8 +41,18 @@ void CopyNextnBoundaryBlock(ExecutorInferRequest& req, size_t attn_dp_rank_id, S
     req.nextn_boundary_copied = true;
     return;
   }
-  auto allocator = req.block_allocator_manager->GetBlockAllocatorGroup(req.attn_dp_group_id)
-                       ->GetDeviceBlockAllocator(static_cast<int>(attn_dp_rank_id));
+  auto group = req.block_allocator_manager->GetBlockAllocatorGroup(kv_block_group_id);
+  if (group == nullptr) {
+    KLLM_LOG_ERROR << "NextN boundary copy: no KV block allocator group " << kv_block_group_id
+                   << ", req=" << req.req_id;
+    return;
+  }
+  auto allocator = group->GetDeviceBlockAllocator(static_cast<int>(attn_dp_rank_id));
+  if (allocator == nullptr) {
+    KLLM_LOG_ERROR << "NextN boundary copy: no device block allocator group=" << kv_block_group_id
+                   << " rank=" << attn_dp_rank_id << ", req=" << req.req_id;
+    return;
+  }
   std::vector<void*> ends;
   std::vector<void*> pages;
   if (!allocator->GetBlockPtrs({0, 1}, ends).OK() || !allocator->GetBlockPtrs({src, dst}, pages).OK() ||
@@ -80,11 +99,11 @@ void ModelBuilder::BuildForwardRequests(std::vector<std::shared_ptr<ExecutorInfe
   PROFILE_EVENT_SCOPE(build_forward_requests, "Exec.BuildModelInput.BuildForwardRequests");
   // The KV/SWA block allocator stays node-wide under KLLM_PCP_OPT_8CARD_DP (one shared group,
   // rank/attn_tp) even though the request-routing DP group narrows to rank/(tp/cp). GetForwardRequest
-  // indexes the block allocator with this value, so it must be the node-wide group/rank, not the
-  // routing-DP group/rank.
-  const size_t attn_dp_group_id =
+  // and CopyNextnBoundaryBlock index the block allocator with this value, so it must be the
+  // node-wide group/rank, not the routing-DP group/rank.
+  const size_t kv_block_group_id =
       context_->device->GetDeviceId() / context_->global->GetAttentionTensorParallelSize();
-  const size_t attn_dp_rank_id =
+  const size_t kv_block_rank_id =
       context_->device->GetDeviceId() % context_->global->GetAttentionTensorParallelSize();
   const uint32_t layer_num = model_instance_->GetLayerNum();
 
@@ -104,12 +123,13 @@ void ModelBuilder::BuildForwardRequests(std::vector<std::shared_ptr<ExecutorInfe
     // source of truth for this predicate; keep the two in lockstep.
     req_ptr->dp_grouping_active =
         (context_->global->GetContextParallelSize() > 1 && context_->global->GetDecodeGrouping() == 1);
-    CopyNextnBoundaryBlock(*req_ptr, attn_dp_rank_id, context_->device->GetPrimaryComputeStream());
+    CopyNextnBoundaryBlock(*req_ptr, kv_block_group_id, kv_block_rank_id,
+                           context_->device->GetPrimaryComputeStream());
     req_ptr->step += 1;
 
     // Pull from per-request cached ForwardRequest. The cache appends new kv_cache_ptrs and
     // atb_kv_cache_base_blk_ids in place across steps instead of rebuilding from scratch.
-    ForwardRequest *cached_req = req_ptr->GetForwardRequest(attn_dp_group_id, attn_dp_rank_id, layer_num);
+    ForwardRequest *cached_req = req_ptr->GetForwardRequest(kv_block_group_id, kv_block_rank_id, layer_num);
 
     forward_reqs.emplace_back(*cached_req);
   }

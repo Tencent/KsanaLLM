@@ -395,13 +395,16 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
     // a per-request sliding-window slice, so the two are incompatible.
     KLLM_CHECK_WITH_INFO(!runtime_config_.enable_cuda_graph,
                          "enable_decoder_swa_bounded_replay cannot be combined with enable_cuda_graph");
-    // The tail window is per request; DP attention gathers tokens across ranks and
-    // cannot express it.
-    KLLM_CHECK_WITH_INFO(runtime_config_.parallel_basic_config.attn_data_parallel_size <= 1,
-                         fmt::format("enable_decoder_swa_bounded_replay does not support attn_data_para_size {} > 1",
-                                     runtime_config_.parallel_basic_config.attn_data_parallel_size));
 #if !defined(ENABLE_CUDA) && !defined(ENABLE_KUNLUN)
     KLLM_CHECK_WITH_INFO(false, "enable_decoder_swa_bounded_replay requires CUDA or Kunlun");
+#endif
+#if !defined(ENABLE_CUDA)
+    // Only the CUDA tail path has been migrated to the cross-DP trunk layout; non-CUDA
+    // backends still expect single-group local layouts and must reject ADP > 1.
+    KLLM_CHECK_WITH_INFO(
+        runtime_config_.parallel_basic_config.attn_data_parallel_size <= 1,
+        fmt::format("enable_decoder_swa_bounded_replay with attn_data_para_size {} > 1 is only supported on CUDA",
+                    runtime_config_.parallel_basic_config.attn_data_parallel_size));
 #endif
   }
 

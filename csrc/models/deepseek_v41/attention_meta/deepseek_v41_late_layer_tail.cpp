@@ -58,11 +58,17 @@ Status BuildLateLayerTailLayout(const std::vector<ForwardRequest>& reqs, size_t 
   return BuildTailLayout(pointers, window, layout);
 }
 
+Status BuildLateLayerTailLayout(const std::vector<const ForwardRequest*>& reqs, size_t window,
+                                LateLayerTailLayout& layout) {
+  return BuildTailLayout(reqs, window, layout);
+}
+
 Status BuildLateLayerTailLayout(const std::vector<ForwardRequest*>& reqs, size_t window, LateLayerTailLayout& layout) {
   return BuildTailLayout(std::vector<const ForwardRequest*>(reqs.begin(), reqs.end()), window, layout);
 }
 
-Status ValidateLateLayerTailReaders(const std::vector<ForwardRequest*>& reqs, const LateLayerTailLayout& layout) {
+Status ValidateLateLayerTailReaders(const std::vector<const ForwardRequest*>& reqs,
+                                    const LateLayerTailLayout& layout) {
   if (reqs.size() != layout.tail_lens.size()) {
     return Status(RET_INVALID_ARGUMENT, "Tail reader request count does not match the layout");
   }
@@ -92,6 +98,10 @@ Status ValidateLateLayerTailReaders(const std::vector<ForwardRequest*>& reqs, co
     }
   }
   return Status();
+}
+
+Status ValidateLateLayerTailReaders(const std::vector<ForwardRequest*>& reqs, const LateLayerTailLayout& layout) {
+  return ValidateLateLayerTailReaders(std::vector<const ForwardRequest*>(reqs.begin(), reqs.end()), layout);
 }
 
 Status BuildLateLayerMixedLayout(const LateLayerTailLayout& flash_tail, size_t full_flash_tokens, size_t decode_tokens,

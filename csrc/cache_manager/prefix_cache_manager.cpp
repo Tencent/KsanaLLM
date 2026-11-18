@@ -75,7 +75,10 @@ PrefixCacheManager::PrefixCacheManager(const CacheManagerConfig& cache_manager_c
   const auto& model_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
   use_linear_attn_ = model_cfg != nullptr && model_cfg->use_linear_attn;
   BatchSchedulerConfig batch_cfg;
-  if (Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_cfg).OK()) {
+  if (Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_cfg).OK() &&
+      batch_cfg.dspark_block_size == 0) {
+    // DSpark reuses mtp_step_num for its draft block size, writes to private SWA without shifting
+    // the prefix boundary row, and never replays NextN boundaries. Only NextN MTP needs COW.
     mtp_step_num_ = batch_cfg.mtp_step_num;
   }
 

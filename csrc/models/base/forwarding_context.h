@@ -43,6 +43,35 @@ size_t SelectEffectiveStepTokenNum(const RuntimeConfig& runtime_config,
 std::string FormatDecodeOnlyShrinkLog(const RuntimeConfig& runtime_config,
                                       const BatchSchedulerConfig& batch_scheduler_config, size_t effective_token_num);
 
+// 节点内 attention-DP 的请求路由组数 = tp / attn_tp，下限 1。
+//
+// 这是 `dp_reduce_buffer` 是否存在的**唯一**判据，必须同时被下面两处使用：
+//   1. ForwardingBuffers::CalculateBuffersShape / Init  —— 决定是否分配；
+//   2. DeepSeekV41DecoderLayer::Forward                —— 决定是否取用。
+// 两者一旦不同口径（历史上一个用 attn_data_parallel_size、另一个用
+// ModelInput::attn_dp_group_size_），add-card CP 下就会出现「判据说有、实际是 nullptr」，
+// 而 TensorBufferScope 的构造函数会立刻解引用该指针（buffer_manager.h:57）。
+//
+// 注意不能用 parallel_basic_config.attn_data_parallel_size 代替：add-card CP
+// (attn_cp_size > 1 && decode_grouping == 1) 时它必须保持 1（KV block allocator 要保持
+// 节点级单组），而请求路由组数实际是 cp_size。
+// 要求 attn_tensor_parallel_size > 0 且 tensor_para_size % attn_tensor_parallel_size == 0，
+// 否则记录告警并安全下限为 1，避免静默少分或除零。
+size_t AttentionDpGroupCount(size_t tensor_para_size, size_t attn_tensor_parallel_size);
+
+// `dp_reduce_buffer` 需要的元素个数；ADP 未开启时返回 0（不分配）。
+//
+// 该 buffer 承接的全部消费者都是 hidden_units 宽的行（残差流宽度 hc_mult * hidden_units
+// 不进这个 buffer）：
+//   * Dsv41Mqa::Forward        —— [total_tokens, hidden_units]，attention 输出 / AllReduce 输入
+//   * CommonMlp                —— [total_tokens, inter_per_tp]（shared expert gate/up）与
+//                                 [total_tokens, hidden_units]（shared expert 输出 / FFN 归约输入）
+//   * TokenParallelAllGather   —— [(total_tokens + tp - 1) / tp * tp, hidden_units]
+// 因此上界是 (max_token_num + tp) * hidden_units；`+ tp` 与 shared_buffer 自己那段
+// "AllGather 按 TP 向上取整" 的余量保持同一口径（见 CalculateBuffersShape 的注释）。
+size_t ComputeDpReduceBufferElements(size_t max_token_num, size_t hidden_units, size_t tensor_para_size,
+                                     size_t attn_tensor_parallel_size);
+
 struct ForwardingBuffers {
   //  NOTE(karlluo): The following 4 buffers(3 different kinds) are used as temporary buffers during the whole model
   //  inference:
@@ -61,6 +90,10 @@ struct ForwardingBuffers {
   TensorBuffer* hidden_buffer_0 = nullptr;
   TensorBuffer* hidden_buffer_1 = nullptr;
   TensorBuffer* shared_buffer = nullptr;
+  // Per-rank reduce buffer for attention-DP: shared_buffer is multicast/shared across TP ranks,
+  // while each DP group must contribute its own partial rows to AllReduce without other groups'
+  // memset/writes racing on the same rows.
+  TensorBuffer* dp_reduce_buffer = nullptr;
   TensorBuffer* kv_cache_buffer = nullptr;
 
   // Partial block prefix buffer for attn_res [max_token_num, hidden_units].

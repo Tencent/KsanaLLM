@@ -155,6 +155,9 @@ void ModelCommunicator::InitTensorParaCustomAllReduceSumLayer(Tensor* input, con
       {input->GetPtr<void>(false), tp_signal_tensor_.GetPtr<void>(false), signal_sz,
        tp_custom_all_reduce_rank_tensor_.GetPtr<void>(), rank_data_sz, /*is_group_custom_all_reduce*/ false},
       runtime_config, context_, rank_);
+  // Remember the pointer we just exported, so ReduceSum can tell whether a later forward still
+  // passes that same buffer (see the field comment in the header).
+  custom_reduce_base_ptr_ = input->GetPtr<void>(false);
 }
 
 #endif
@@ -237,6 +240,27 @@ Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, st
 #endif
 #ifdef ENABLE_CUDA
   const size_t data_size = input_tensors[0].GetTotalBytes();
+  // sub_comm (CP's ATTN_TP group) is a plain ncclComm_t the custom/TRT layers were never set up for
+  // (they bind to this ModelCommunicator's own node-wide IPC/signal buffers at construction) --
+  // route straight to plain NCCL allreduce whenever one is given, regardless of use_custom/size.
+  //
+  // custom_buffer_match: CustomAllReduceSumLayer only updates its OWN peer-entry on every forward,
+  // so its kernel reads peers' startup-exported base pointer for every other rank. It is therefore
+  // only correct when the current reduce input IS that base pointer on every rank. Attention-DP
+  // (dp_reduce_buffer) and enable_full_shared_expert (hidden_buffer_1) both pass non-exported
+  // buffers; the decision is identical on all ranks (all of them select the same buffer kind), so
+  // falling back to NCCL here cannot desynchronize the collective.
+  const bool custom_buffer_match =
+      custom_reduce_base_ptr_ != nullptr && input_tensors[0].GetPtr<void>() == custom_reduce_base_ptr_;
+  if (sub_comm == nullptr && use_custom && tp_custom_all_reduce_sum_layer_ != nullptr && !custom_buffer_match) {
+    if (++custom_reduce_fallback_count_ == 1 || custom_reduce_fallback_count_ % 10000 == 0) {
+      KLLM_LOG_INFO << fmt::format(
+          "ReduceSum: custom all-reduce disabled (input {} != exported base {}, count={}); falling back to "
+          "TRT/NCCL. Attention-DP and enable_full_shared_expert hand over per-rank buffers that were "
+          "never IPC-exported, which the custom kernel cannot address.",
+          input_tensors[0].GetPtr<void>(), custom_reduce_base_ptr_, custom_reduce_fallback_count_);
+    }
+  }
 #  if defined(HAS_SM120) || defined(HAS_SM120A)
   bool low_precision = false;
   if (low_precision_all_reduce_sum_layer_ && sub_comm == nullptr) {
@@ -250,8 +274,11 @@ Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, st
   if (sub_comm == nullptr && use_custom && tp_trt_all_reduce_sum_layer_ != nullptr &&
       data_size <= kTrtReduceThreshold) {
 #  endif
+    // TRT all-reduce reads only this rank's own input pointer (tree reduce through its own
+    // workspace/flags), so it does not care which buffer is handed in.
     STATUS_CHECK_RETURN(tp_trt_all_reduce_sum_layer_->Forward(&input_tensors[0], &output_tensors[0]));
-  } else if (sub_comm == nullptr && use_custom && tp_custom_all_reduce_sum_layer_ != nullptr &&
+  } else if (sub_comm == nullptr && use_custom && custom_buffer_match &&
+             tp_custom_all_reduce_sum_layer_ != nullptr &&
              !(select_all_reduce_by_size_ && data_size > kAllReduceThreshold)) {
     // custom all reduce may hang in dynamic buffer mode, disable it temporarily. Reopen it after this bug fixed.
     STATUS_CHECK_RETURN(tp_custom_all_reduce_sum_layer_->Forward(&input_tensors[0], &output_tensors[0]));

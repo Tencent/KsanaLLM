@@ -4071,6 +4071,62 @@ TEST_F(PrefixCacheManagerTest, OwnPublishedBlocksAreNotCowTargets) {
   cache_manager->DestroyFinishedRequest(hitter);
 }
 
+// DSpark reuses mtp_step_num for its draft block size but never replays NextN boundary rows.
+// Prefix hits must keep the shared page directly without allocating a private COW block.
+TEST_F(PrefixCacheManagerTest, NextnBoundaryCowSkippedForDspark) {
+  auto env = Singleton<Environment>::GetInstance();
+  BatchSchedulerConfig saved;
+  ASSERT_TRUE(env->GetBatchSchedulerConfig(saved).OK());
+  struct RestoreBatchConfig {
+    std::shared_ptr<Environment> env;
+    BatchSchedulerConfig cfg;
+    ~RestoreBatchConfig() { env->SetBatchSchedulerConfig(cfg); }
+  } restore{env, saved};
+
+  BatchSchedulerConfig dspark = saved;
+  dspark.mtp_step_num = 5;
+  dspark.dspark_block_size = 5;
+  env->SetBatchSchedulerConfig(dspark);
+
+  delete cache_manager;
+  cache_manager = NewPrefixCacheManager(cache_manager_config, block_allocator_group_);
+  cache_manager->InitializeCachedBlocks();
+
+  std::vector<int> prompt;
+  faked_token_generator->GeneratePromptTokens({std::make_pair(71, 20)}, prompt);
+  int64_t producer = 701;
+  size_t shared = 0;
+  size_t unique = 0;
+  size_t shared_tokens = 0;
+  cache_manager->GetRequestPrefixBlockNumber(producer, prompt, prompt.size(), shared, unique, shared_tokens);
+  ASSERT_EQ(unique, 2u);
+  std::vector<int> producer_ids;
+  std::vector<int> swa_ids;
+  std::vector<size_t> swa_offsets;
+  int mamba = -1;
+  ASSERT_TRUE(
+      cache_manager->AllocateRequestBlocks(producer, unique, producer_ids, swa_ids, swa_offsets, mamba).OK());
+  bool merged = false;
+  ASSERT_TRUE(
+      cache_manager->UpdateRequestTokens(producer, prompt, block_token_num, producer_ids, merged, swa_ids, swa_offsets)
+          .OK());
+  const int published = cache_manager->cached_requests_[producer]->cached_blocks[0]->memory_block_id;
+  cache_manager->DestroyFinishedRequest(producer);
+
+  std::vector<int> hit_prompt(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(block_token_num));
+  hit_prompt.resize(block_token_num + 4, 8);
+  int64_t hitter = 702;
+  cache_manager->GetRequestPrefixBlockNumber(hitter, hit_prompt, hit_prompt.size(), shared, unique, shared_tokens);
+  ASSERT_EQ(shared, 1u);
+  ASSERT_EQ(unique, 1u);
+  std::vector<int> hit_ids;
+  ASSERT_TRUE(cache_manager->AllocateRequestBlocks(hitter, unique, hit_ids, swa_ids, swa_offsets, mamba).OK());
+  EXPECT_EQ(hit_ids[0], published);
+  EXPECT_EQ(cache_manager->GetNextnBoundarySrcBlock(hitter), -1);
+  EXPECT_EQ(cache_manager->cached_requests_[hitter]->nextn_boundary_block, nullptr);
+  cache_manager->DestroyFinishedRequest(hitter);
+}
+
 TEST_F(PrefixCacheManagerTest, PrefixMatchStopsBeforeAFullBlockTail) {
   cache_manager->InitializeCachedBlocks();
   std::vector<int> prompt;

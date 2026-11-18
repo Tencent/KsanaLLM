@@ -30,6 +30,17 @@ ForwardRequest MakePrefillRequest(size_t len) {
   return req;
 }
 
+ForwardRequest MakeDecodeRequest(size_t cached_tokens, size_t decode_tokens) {
+  ForwardRequest req;
+  req.forwarding_tokens = std::make_shared<std::vector<int>>(cached_tokens + decode_tokens, 0);
+  for (size_t i = 0; i < req.forwarding_tokens->size(); ++i) {
+    (*req.forwarding_tokens)[i] = static_cast<int>(i + 1);
+  }
+  req.kv_cached_token_num = cached_tokens;
+  req.prefix_cache_len = 0;
+  return req;
+}
+
 }  // namespace
 
 // The layout uses packed extend rows but absolute request positions for SWA floors.
@@ -444,6 +455,120 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailMetadataReusesStorageAndMigratesSourceR
   EXPECT_FALSE(tail.GatherSourceRows(stale_topk, full_shared, compute).OK());
 }
 
+// The trunk row map spans every attention-DP group, while each group's attention tail stays
+// local. Under ADP the node-wide request list is passed to Build(), so it must (a) accept that
+// list, (b) pad trailing empty groups, (c) let a group with no prefill rows join the global map,
+// and (d) reject out-of-order and oversized global layouts.
+TEST_F(DeepSeekV41LateLayerTailTest, GlobalTrunkLayoutAcrossAttentionDpGroups) {
+  RuntimeConfig runtime;
+  runtime.max_step_token_num = 512;
+  runtime.max_batch_size = 4;
+  runtime.parallel_basic_config.tensor_parallel_size = 4;
+  runtime.parallel_basic_config.attn_data_parallel_size = 4;
+  runtime.parallel_basic_config.attn_tensor_parallel_size = 1;
+  runtime.enable_non_contiguous_swa_mode = false;
+  DsaConfig dsa;
+  dsa.index_topk = 4;
+  Dsv41AttnConfig attention;
+  BaseModelConfig model;
+  model.dsa = &dsa;
+  model.dsv41_attn = &attention;
+  DeepSeekV41SharedAttentionMeta full_shared;
+  full_shared.mla.tile_scheduler_metadatas.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                                        std::vector<size_t>{1, 32, 1});
+  full_shared.mqa_v41.c1_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
+  full_shared.mqa_v41.c2_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
+  full_shared.mqa_v41.block_token_num = 256;
+  DeepSeekV41TailAttentionMetadata tail;
+  tail.Init(runtime, model, full_shared);
+  Stream h2d;
+  struct StreamGuard {
+    Stream& stream;
+    ~StreamGuard() {
+      StreamSynchronize(stream);
+      stream.Destroy();
+    }
+  } stream_guard{h2d};
+
+  // Two groups have prefill rows and the other two are empty. The local group has no prefill
+  // rows, so this also exercises the decode-only group that still publishes the global trunk rows.
+  std::vector<ForwardRequest> all_reqs;
+  all_reqs.push_back(MakePrefillRequest(5));
+  all_reqs.back().attn_dp_group_id = 0;
+  all_reqs.push_back(MakePrefillRequest(6));
+  all_reqs.back().attn_dp_group_id = 1;
+  DeepSeekV41FlashAttentionMeta empty_flash;
+  const Status built = tail.Build(empty_flash, full_shared, runtime, h2d, nullptr, &all_reqs);
+  ASSERT_TRUE(built.OK()) << built.ToString();
+  EXPECT_TRUE(tail.prepared);
+  EXPECT_EQ(tail.local_full_tokens, 0u);
+  EXPECT_EQ(tail.full_tokens, 11u);
+  EXPECT_EQ(tail.trunk_tail_tokens, 11u);
+  EXPECT_EQ(tail.trunk_group_offsets, (std::vector<int32_t>{0, 5, 11, 11}));
+  EXPECT_EQ(tail.trunk_token_indices.shape[0], 11u);
+  EXPECT_EQ(tail.input_ids.shape[0], 11u);
+
+  // A request from an earlier group after a later one violates the packed group order.
+  std::vector<ForwardRequest> out_of_order;
+  out_of_order.push_back(MakePrefillRequest(5));
+  out_of_order.back().attn_dp_group_id = 1;
+  out_of_order.push_back(MakePrefillRequest(6));
+  out_of_order.back().attn_dp_group_id = 0;
+  EXPECT_FALSE(tail.Build(empty_flash, full_shared, runtime, h2d, nullptr, &out_of_order).OK());
+
+  // The global map must fit the independent tail capacity: five 200-token prompts keep
+  // 5 * min(200, 128) = 640 rows, which exceeds the 512-row capacity.
+  std::vector<ForwardRequest> oversized;
+  for (uint32_t group_id : {0u, 1u, 2u, 3u, 3u}) {
+    oversized.push_back(MakePrefillRequest(200));
+    oversized.back().attn_dp_group_id = group_id;
+  }
+  EXPECT_FALSE(tail.Build(empty_flash, full_shared, runtime, h2d, nullptr, &oversized).OK());
+
+  // Missing node-wide all_reqs under ADP must fail loudly instead of silently degrading to 1 group.
+  EXPECT_FALSE(tail.Build(empty_flash, full_shared, runtime, h2d, nullptr, nullptr).OK());
+
+  // (a) Decode before flash within the same DP group must be rejected rather than misaligning trunk rows.
+  std::vector<ForwardRequest> decode_before_flash;
+  decode_before_flash.push_back(MakeDecodeRequest(16, 1));
+  decode_before_flash.back().attn_dp_group_id = 0;
+  decode_before_flash.push_back(MakePrefillRequest(5));
+  decode_before_flash.back().attn_dp_group_id = 0;
+  EXPECT_FALSE(tail.Build(empty_flash, full_shared, runtime, h2d, nullptr, &decode_before_flash).OK());
+
+  // (b) Batch-wide invalid mode (non-contiguous SWA) must reject decode-only DP groups too,
+  // avoiding a desync where flash groups reject while decode-only groups set prepared=true.
+  RuntimeConfig non_contig_runtime = runtime;
+  non_contig_runtime.enable_non_contiguous_swa_mode = true;
+  EXPECT_FALSE(tail.Build(empty_flash, full_shared, non_contig_runtime, h2d, nullptr, &all_reqs).OK());
+  EXPECT_FALSE(tail.prepared);
+
+  // (c) Mixed flash + decode across groups with distinct window truncation lengths:
+  // group 0: flash(200 -> tail 128 at [72, 200)) + two decode(1) requests at [200, 202)
+  // group 1: flash(5   -> tail 5   at [202, 207)) + decode(1) at [207, 208)
+  std::vector<ForwardRequest> mixed_reqs;
+  mixed_reqs.push_back(MakePrefillRequest(200));
+  mixed_reqs.back().attn_dp_group_id = 0;
+  mixed_reqs.push_back(MakeDecodeRequest(32, 1));
+  mixed_reqs.back().attn_dp_group_id = 0;
+  mixed_reqs.push_back(MakeDecodeRequest(48, 1));
+  mixed_reqs.back().attn_dp_group_id = 0;
+  mixed_reqs.push_back(MakePrefillRequest(5));
+  mixed_reqs.back().attn_dp_group_id = 1;
+  mixed_reqs.push_back(MakeDecodeRequest(64, 1));
+  mixed_reqs.back().attn_dp_group_id = 1;
+  ASSERT_EQ(mixed_reqs[1].GetType(), ForwardRequestType::kPage);
+  ASSERT_EQ(mixed_reqs[2].GetType(), ForwardRequestType::kPage);
+  ASSERT_EQ(mixed_reqs[4].GetType(), ForwardRequestType::kPage);
+  const Status mixed_built = tail.Build(empty_flash, full_shared, runtime, h2d, nullptr, &mixed_reqs);
+  ASSERT_TRUE(mixed_built.OK()) << mixed_built.ToString();
+  EXPECT_EQ(tail.full_tokens, 208u);
+  EXPECT_EQ(tail.trunk_tail_tokens, 136u);
+  EXPECT_EQ(tail.trunk_token_starts, (std::vector<int32_t>{72, 200, 201, 202, 207}));
+  EXPECT_EQ(tail.trunk_tail_lens, (std::vector<int32_t>{128, 1, 1, 5, 1}));
+  EXPECT_EQ(tail.trunk_group_offsets, (std::vector<int32_t>{0, 130, 136, 136}));
+}
+
 TEST_F(DeepSeekV41LateLayerTailTest, RestoreRowsPreservesOwningBufferAndPackedOutputPositions) {
   DeepSeekV41TailAttentionMetadata tail;
   tail.layout.token_indices = {2, 3, 7, 8, 9};
@@ -451,6 +576,10 @@ TEST_F(DeepSeekV41LateLayerTailTest, RestoreRowsPreservesOwningBufferAndPackedOu
   tail.layout.total_tail_tokens = 5;
   tail.mixed_layout.full_flash_tokens = 10;
   tail.mixed_layout.decode_tokens = 2;
+  tail.trunk_token_starts = {2, 7, 10};
+  tail.trunk_tail_lens = {2, 3, 2};
+  tail.trunk_tail_tokens = 7;
+  tail.full_tokens = 12;
   Tensor rows(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {12, 2});
   Tensor workspace(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {7 * 2 * sizeof(float)});
   Tensor full = rows;

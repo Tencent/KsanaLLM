@@ -139,8 +139,9 @@ std::unique_ptr<PagedAttentionMetaBuilder> DeepSeekV41AttentionMetaCreator::Crea
 void DeepSeekV41AttentionMetaCreator::PrepareLateLayerTailMetadata(
     const FlashAttentionMeta& flash_meta, SharedAttentionMeta& shared_meta,
     const AttentionBuilderConfig& builder_config, bool batch_shared,
-    const std::vector<std::unique_ptr<PagedAttentionMeta>>& page_metas) {
-  if (builder_config.run_mode != RunMode::kMain || flash_meta.dp_reqs.empty()) return;
+    const std::vector<std::unique_ptr<PagedAttentionMeta>>& page_metas,
+    const std::vector<ForwardRequest>& forward_reqs) {
+  if (builder_config.run_mode != RunMode::kMain) return;
   auto& full_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(shared_meta);
   KLLM_CHECK_WITH_INFO(full_shared.late_layer_tail != nullptr, "V4.1 tail metadata buffers are not initialized");
   if (batch_shared) {
@@ -157,11 +158,21 @@ void DeepSeekV41AttentionMetaCreator::PrepareLateLayerTailMetadata(
                         "use the full V4.1 forward";
     return;
   }
+  // Tail admission must be identical on every TP rank. flash_meta.dp_reqs only contains this
+  // rank's DP group, so validate the whole batch's flash requests instead.
+  std::vector<const ForwardRequest*> all_flash_reqs;
+  all_flash_reqs.reserve(forward_reqs.size());
+  for (const auto& req : forward_reqs) {
+    if (req.GetType() == ForwardRequestType::kFlash) {
+      all_flash_reqs.push_back(&req);
+    }
+  }
+  if (all_flash_reqs.empty()) return;
   LateLayerTailLayout layout;
   const Status layout_status =
-      BuildLateLayerTailLayout(flash_meta.dp_reqs, MqaV41SharedAttentionMeta::kSwaSize, layout);
+      BuildLateLayerTailLayout(all_flash_reqs, MqaV41SharedAttentionMeta::kSwaSize, layout);
   KLLM_CHECK_WITH_INFO(layout_status.OK(), layout_status.ToString());
-  const Status reader_status = ValidateLateLayerTailReaders(flash_meta.dp_reqs, layout);
+  const Status reader_status = ValidateLateLayerTailReaders(all_flash_reqs, layout);
   if (!reader_status.OK()) {
     KLLM_LOG_WARNING << "Skip decoder SWA bounded replay for this batch: " << reader_status.ToString()
                      << "; use the full V4.1 forward";
@@ -169,7 +180,7 @@ void DeepSeekV41AttentionMetaCreator::PrepareLateLayerTailMetadata(
   }
   const Status status = full_shared.late_layer_tail->Build(
       static_cast<const DeepSeekV41FlashAttentionMeta&>(flash_meta), full_shared, builder_config.runtime_config,
-      builder_config.context->device->GetH2DStream(), &page_metas);
+      builder_config.context->device->GetH2DStream(), &page_metas, &forward_reqs);
   KLLM_CHECK_WITH_INFO(status.OK(), status.ToString());
 }
 

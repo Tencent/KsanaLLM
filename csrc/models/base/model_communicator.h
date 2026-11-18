@@ -84,6 +84,21 @@ class ModelCommunicator {
   // The custom all reduce layer.
   std::shared_ptr<CustomAllReduceSumLayer> tp_custom_all_reduce_sum_layer_;
 
+  // Base pointer that was IPC-exported as this rank's custom-all-reduce input
+  // (= ForwardingBuffers::shared_buffer base, see InitTensorParaCustomAllReduceSumLayer).
+  //
+  // CustomAllReduceSumLayer refreshes ONLY its own `input_handles_[rank_]` on every forward
+  // (custom_all_reduce_sum_layer.cpp: ForwardT). Peer entries stay bound to whatever each peer
+  // exported once at startup, so the kernel can only be correct when the current reduce input is
+  // exactly that exported base pointer on every rank. Any other buffer (attention-DP's
+  // dp_reduce_buffer, enable_full_shared_expert's hidden_buffer_1, ...) would make each rank read
+  // its peers' shared_buffer instead -- silently wrong results, no error. ReduceSum therefore
+  // requires an exact match before selecting the custom path.
+  void* custom_reduce_base_ptr_ = nullptr;
+
+  // Count silent downgrades from custom all-reduce to TRT/NCCL for periodic logging.
+  uint64_t custom_reduce_fallback_count_ = 0;
+
   // The trt all reduce layer.
   std::shared_ptr<TrtAllReduceSumLayer> tp_trt_all_reduce_sum_layer_;
 

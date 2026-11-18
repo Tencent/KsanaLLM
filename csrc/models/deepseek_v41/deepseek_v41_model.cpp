@@ -224,7 +224,15 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
   PROFILE_EVENT_SCOPE(decoder_layer_forward,
                       fmt::format("dsv41_decoder_layer{}_seq{}", layer_idx_, residual_buffer[0].shape[0]), rank_);
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
-  CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.GetForwardingBuffers()->shared_buffer);
+  // attention-DP：dp_reduce_buffer 是 per-rank 私有设备内存（shared_buffer 是 multicast/IPC 共享的，
+  // 各 DP 组往里写自己的行会互相踩）。
+  // 判据只用 buffer 本身是否已分配 —— 它由 ForwardingBuffers::CalculateBuffersShape 用
+  // AttentionDpGroupCount(tp, attn_tp) 决定，和 ModelInput::attn_dp_group_size_ 是同一个量；
+  // 不要再用后者反推，add-card CP 下两者会分叉（attn_data_para_size 被强留为 1）而拿到 nullptr。
+  TensorBuffer* dp_reduce_buffer = forwarding_context.GetForwardingBuffers()->dp_reduce_buffer;
+  TensorBuffer* reduce_buffer =
+      dp_reduce_buffer != nullptr ? dp_reduce_buffer : forwarding_context.GetForwardingBuffers()->shared_buffer;
+  CREATE_BUFFER_SCOPE(reduce_buffer_tensors, reduce_buffer);
 
   // ==================== ATTN block start ====================
   // The previous FFN output remains in hidden_buffer_0 until post is applied.
@@ -361,10 +369,14 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
   const size_t dp_context_tokens = forwarding_context.GetModelInput()->dp_context_tokens;
   const size_t dp_decode_tokens = forwarding_context.GetModelInput()->dp_decode_tokens;
   const size_t dp_token_size = std::max(dp_context_tokens + dp_decode_tokens, 1ul);
-  const size_t org_token_size = residual_buffer[0].shape[0];
-  const size_t token_hidden_stat_bytes = residual_buffer[0].GetTotalBytes() / org_token_size;
-  const size_t dp_bytes_offset = dp_token_offset * token_hidden_stat_bytes;
-  const size_t dp_bytes = dp_token_size * token_hidden_stat_bytes;
+  // 下面那个 EP+DP memcpy 搬的是 hidden_buffer_0 / dp_reduce_buffer 的行，宽度是 hidden_units；
+  // 而 residual_buffer 的行宽是 hc_mult * hidden_units（shift-mHC）。两者不能混用同一个步长：
+  // 用 residual 的步长会给 dp_reduce_buffer 算出超出其分配容量的偏移（buffer 已按
+  // (max_token_num + tp) * hidden_units 分配，见 ComputeDpReduceBufferElements）。
+  const size_t hidden_row_bytes =
+      forwarding_context.GetForwardingBuffers()->base_cfg->hidden_units * hidden_buffer_tensors_0[0].GetDTypeSize();
+  const size_t dp_bytes_offset = dp_token_offset * hidden_row_bytes;
+  const size_t dp_bytes = dp_token_size * hidden_row_bytes;
 
   KLLM_LOG_DEBUG << fmt::format(
       "rank: {}, dp_group_id: {}, dp_token_offset: {}, dp_context_tokens: {}, dp_decode_tokens: {}, dp_token_size: {}, "
@@ -377,6 +389,17 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
   // correctness requirement of EP+DP; overlap uses the resulting local input slice.
   const bool ep_dp_memcpy_active = forwarding_context.GetModelCommunicator() && enable_full_shared_expert_;
   if (ep_dp_memcpy_active) {
+    // 仅在这个分支里检查：上面算出的 dp_bytes_offset 只被它消费，其他配置下
+    // （如 warmup 的小 batch）dp_token_offset 等于实际行数，偏移会等于容量而不是越界。
+    KLLM_CHECK_WITH_INFO(
+        hidden_buffer_tensors_0[0].GetTotalBytes() >= dp_bytes,
+        fmt::format("V4.1 EP+DP slice out of range: hidden row bytes={}, bytes={}, hidden_buffer_0={}B",
+                    hidden_row_bytes, dp_bytes, hidden_buffer_tensors_0[0].GetTotalBytes()));
+    KLLM_CHECK_WITH_INFO(reduce_buffer_tensors[0].GetTotalBytes() >= dp_bytes_offset + dp_bytes,
+                         fmt::format("V4.1 EP+DP slice out of range: offset={}, bytes={}, reduce_buffer={}B ("
+                                     "dp_token_offset={} must leave room for the own-group rows)",
+                                     dp_bytes_offset, dp_bytes, reduce_buffer_tensors[0].GetTotalBytes(),
+                                     dp_token_offset));
     PROFILE_EVENT_SCOPE(Dsv41LayerForward, fmt::format("Dsv41LayerForward_Memcpy_seq{}", residual_buffer[0].shape[0]),
                         rank_);
     std::swap(reduce_buffer_tensors, hidden_buffer_tensors_0);
@@ -781,14 +804,15 @@ Status DeepSeekV41Model::GatherTailRowsInPlace(Tensor& tensor, const DeepSeekV41
   KLLM_CHECK_WITH_INFO(tensor.shape.size() == 2 && tensor.shape[0] == tail.full_tokens,
                        "Tail gather requires the full packed row layout");
   const size_t row_bytes = tensor.shape[1] * GetTypeSize(tensor.dtype);
-  const size_t bytes = tail.mixed_layout.token_indices.size() * row_bytes;
+  const size_t bytes = tail.trunk_tail_tokens * row_bytes;
   KLLM_CHECK_WITH_INFO(bytes <= tail_row_workspace_.GetTotalBytes(), "Tail row workspace overflow");
   StreamWaitEvent(stream, tail.ready_event);
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GatherFirstDim(tensor.GetPtr<void>(), tail.token_indices.GetPtr<int>(),
-                                                            tail.mixed_layout.token_indices.size(), row_bytes,
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GatherFirstDim(tensor.GetPtr<void>(),
+                                                            tail.trunk_token_indices.GetPtr<int>(),
+                                                            tail.trunk_tail_tokens, row_bytes,
                                                             tail_row_workspace_.GetPtr<void>(), stream.Get()));
   MemcpyAsync(tensor.GetPtr<void>(), tail_row_workspace_.GetPtr<void>(), bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
-  tensor.shape[0] = tail.mixed_layout.token_indices.size();
+  tensor.shape[0] = tail.trunk_tail_tokens;
   return Status();
 #elif defined(ENABLE_KUNLUN)
   KLLM_CHECK_WITH_INFO(tail_row_gather_ != nullptr, "Tail gather layer is not initialized");
@@ -825,10 +849,10 @@ Status DeepSeekV41Model::EnterLateLayerTail(ForwardingContext& forwarding_contex
   auto& tail = *full_shared.late_layer_tail;
   KLLM_CHECK_WITH_INFO(tail.prepared && !input.IsLateLayerTailActive(),
                        "Tail metadata must be prepared before switching");
-  KLLM_CHECK_WITH_INFO(full_shared.published_topk_ratio == 1,
+  KLLM_CHECK_WITH_INFO(tail.layout.Empty() || full_shared.published_topk_ratio == 1,
                        "decoder SWA bounded replay requires a current C1 source top-k result; do not skip its indexer");
   Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
-  {
+  if (!tail.layout.Empty()) {
     CREATE_BUFFER_SCOPE(topk, dsv41_attn_buffer_.topk_indices_buffer);
 #ifdef ENABLE_KUNLUN
     STATUS_CHECK_RETURN(tail.GatherSourceRows(topk[0], full_shared, *tail_row_gather_, stream));
@@ -847,11 +871,14 @@ Status DeepSeekV41Model::EnterLateLayerTail(ForwardingContext& forwarding_contex
     STATUS_CHECK_RETURN(GatherTailRowsInPlace(dspark_hidden_tensor_, tail, stream));
   }
   input.input_ids = tail.input_ids;
-  input.dp_context_tokens = tail.layout.total_tail_tokens;
-  input.dp_total_prefix_len = tail.total_prefix_tokens;
-  input.SetLateLayerTailView(tail.flash.get(), tail.shared.get(), &tail.topk_indices);
-  forwarding_context.GetAttentionForwardContext().forward_shape.shape[11] = tail.total_prefix_tokens;
-  KLLM_LOG_DEBUG << "V4.1 enter late tail: " << tail.full_tokens << " -> " << tail.mixed_layout.token_indices.size();
+  input.attn_dp_group_offsets_ = tail.trunk_group_offsets;
+  if (!tail.layout.Empty()) {
+    input.dp_context_tokens = tail.layout.total_tail_tokens;
+    input.dp_total_prefix_len = tail.total_prefix_tokens;
+    input.SetLateLayerTailView(tail.flash.get(), tail.shared.get(), &tail.topk_indices);
+    forwarding_context.GetAttentionForwardContext().forward_shape.shape[11] = tail.total_prefix_tokens;
+  }
+  KLLM_LOG_DEBUG << "V4.1 enter late tail: " << tail.full_tokens << " -> " << tail.trunk_tail_tokens;
   return Status();
 }
 
@@ -980,6 +1007,7 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
     const Tensor full_ids = input.input_ids;
     const size_t full_context_tokens = input.dp_context_tokens;
     const size_t full_prefix_tokens = input.dp_total_prefix_len;
+    const auto full_attn_dp_group_offsets = input.attn_dp_group_offsets_;
     const auto full_forward_shape = forwarding_context.GetAttentionForwardContext().forward_shape.shape;
     Tensor full_pre;
     if (has_tail) {
@@ -1024,6 +1052,7 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
       input.input_ids = full_ids;
       input.dp_context_tokens = full_context_tokens;
       input.dp_total_prefix_len = full_prefix_tokens;
+      input.attn_dp_group_offsets_ = full_attn_dp_group_offsets;
       forwarding_context.GetAttentionForwardContext().forward_shape.shape = full_forward_shape;
       residual_buffer[0] = full_residual;
       CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
@@ -1079,7 +1108,7 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
         STATUS_CHECK_RETURN(dspark_layers_[layer_idx]->InjectKVForward(forwarding_context));
       }
     }
-    if (input.IsLateLayerTailActive()) {
+    if (tail && tail->prepared) {
       Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
       RestoreTailRows(residual_buffer[0], full_residual, *tail, stream);
       CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);

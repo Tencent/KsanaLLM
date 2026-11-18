@@ -769,7 +769,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   PrepareDecode();
   if (runtime_config_.enable_decoder_swa_bounded_replay && run_mode == RunMode::kMain) {
     attention_meta_creator_->PrepareLateLayerTailMetadata(*flash_meta, *shared_attention_meta, *builder_config_,
-                                                         IsBatchSharedActive(), page_metas);
+                                                         IsBatchSharedActive(), page_metas, forward_reqs);
   }
 
 #ifdef ENABLE_CUDA

@@ -50,8 +50,12 @@ struct LateLayerTailLayout {
 // the packed extend layout the encoder produces.
 Status BuildLateLayerTailLayout(const std::vector<ForwardRequest>& reqs, size_t window,
                                 LateLayerTailLayout& layout);
+Status BuildLateLayerTailLayout(const std::vector<const ForwardRequest*>& reqs, size_t window,
+                                LateLayerTailLayout& layout);
 Status BuildLateLayerTailLayout(const std::vector<ForwardRequest*>& reqs, size_t window,
-                               LateLayerTailLayout& layout);
+                                LateLayerTailLayout& layout);
+Status ValidateLateLayerTailReaders(const std::vector<const ForwardRequest*>& reqs,
+                                    const LateLayerTailLayout& layout);
 Status ValidateLateLayerTailReaders(const std::vector<ForwardRequest*>& reqs, const LateLayerTailLayout& layout);
 
 struct LateLayerMixedLayout {

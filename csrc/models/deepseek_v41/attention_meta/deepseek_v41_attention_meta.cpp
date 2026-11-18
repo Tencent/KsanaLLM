@@ -20,6 +20,7 @@
 #include "cache_manager/cache_layout/deepseek_v41_cache_layout.h"
 #include "configure/context.h"
 #include "configure/environment.h"
+#include "models/base/forwarding_context.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_builder.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_mqa_builder.h"
 #include "utils/logger.h"
@@ -316,6 +317,7 @@ void DeepSeekV41TailAttentionMetadata::Init(const RuntimeConfig& runtime_config,
   meta.mqa_v41.c2_tile_scheduler_metadata = TailScheduler(full_shared.mqa_v41.c2_tile_scheduler_metadatas.back());
 #  endif
   token_indices = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {token_capacity});
+  trunk_token_indices = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {token_capacity});
   input_ids = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {token_capacity});
   topk_indices = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {token_capacity, model_config.dsa->index_topk});
   if (model_config.dsv41_attn->IsHierarchicalIndexerEnabled()) {
@@ -334,6 +336,11 @@ void DeepSeekV41TailAttentionMetadata::Reset() {
   total_prefix_tokens = 0;
   layout.Clear();
   mixed_layout = {};
+  local_full_tokens = 0;
+  trunk_tail_tokens = 0;
+  trunk_token_starts.clear();
+  trunk_tail_lens.clear();
+  trunk_group_offsets.clear();
   raw_out_loc_host.clear();
   token_indices_host.clear();
   input_ids_host.clear();
@@ -356,10 +363,80 @@ void DeepSeekV41TailAttentionMetadata::Reset() {
   }
 }
 
+namespace {
+
+// Builds the row map for the trunk (residual stream) across every attention-DP group.
+// `token_indices` are absolute rows in the original full packed batch; the packed trunk is
+// ordered as [group0 flash tail | group0 decode | group1 flash tail | group1 decode | ...].
+struct GlobalTrunkLayout {
+  std::vector<int32_t> token_indices;
+  std::vector<int32_t> token_starts;
+  std::vector<int32_t> tail_lens;
+  std::vector<int32_t> group_offsets;
+  std::vector<int32_t> input_ids;
+  size_t full_tokens = 0;
+};
+
+Status BuildGlobalTrunkLayout(const std::vector<const ForwardRequest*>& reqs, size_t window, size_t group_size,
+                              GlobalTrunkLayout& layout) {
+  layout = {};
+  layout.group_offsets.assign(group_size, 0);
+  size_t full_cursor = 0;
+  size_t next_group = 0;
+  int current_group = -1;
+  bool seen_decode_in_group = false;
+  for (const auto* req : reqs) {
+    if (req == nullptr || req->forwarding_tokens == nullptr) {
+      return Status(RET_INVALID_ARGUMENT, "Global tail layout requires requests with forwarding_tokens");
+    }
+    if (req->attn_dp_group_id < 0 || req->attn_dp_group_id >= static_cast<int>(group_size) ||
+        req->attn_dp_group_id + 1 < static_cast<int>(next_group)) {
+      return Status(RET_INVALID_ARGUMENT, "Global tail layout requires DP-group-ordered requests");
+    }
+    if (static_cast<int>(req->attn_dp_group_id) != current_group) {
+      current_group = static_cast<int>(req->attn_dp_group_id);
+      seen_decode_in_group = false;
+    }
+    while (next_group <= static_cast<size_t>(req->attn_dp_group_id)) {
+      layout.group_offsets[next_group++] = static_cast<int32_t>(layout.token_indices.size());
+    }
+    const bool is_flash = req->GetType() == ForwardRequestType::kFlash;
+    if (!is_flash) {
+      seen_decode_in_group = true;
+    } else if (seen_decode_in_group) {
+      return Status(RET_INVALID_ARGUMENT,
+                    "Global tail layout requires flash requests to precede decode requests within each DP group");
+    }
+    const size_t input_len = req->GetInputIdsLength();
+    const size_t seq_len = req->forwarding_tokens->size();
+    const size_t tail_len = is_flash ? std::min(input_len, window) : input_len;
+    const size_t pos_start = is_flash ? seq_len - tail_len : req->GetSkipTokenNum();
+    if (tail_len > seq_len || pos_start > seq_len - tail_len) {
+      return Status(RET_INVALID_ARGUMENT, "Global tail layout token slice exceeds forwarding_tokens size");
+    }
+    const size_t token_start = is_flash ? full_cursor + input_len - tail_len : full_cursor;
+    layout.token_starts.push_back(static_cast<int32_t>(token_start));
+    layout.tail_lens.push_back(static_cast<int32_t>(tail_len));
+    for (size_t i = 0; i < tail_len; ++i) {
+      layout.token_indices.push_back(static_cast<int32_t>(token_start + i));
+      layout.input_ids.push_back((*req->forwarding_tokens)[pos_start + i]);
+    }
+    full_cursor += input_len;
+  }
+  while (next_group < group_size) {
+    layout.group_offsets[next_group++] = static_cast<int32_t>(layout.token_indices.size());
+  }
+  layout.full_tokens = full_cursor;
+  return Status();
+}
+
+}  // namespace
+
 Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMeta& full_flash,
                                                const DeepSeekV41SharedAttentionMeta& full_shared,
                                                const RuntimeConfig& runtime_config, Stream& h2d_stream,
-                                               const std::vector<std::unique_ptr<PagedAttentionMeta>>* pages) {
+                                               const std::vector<std::unique_ptr<PagedAttentionMeta>>* pages,
+                                               const std::vector<ForwardRequest>* all_reqs) {
 #if !defined(ENABLE_CUDA) && !defined(ENABLE_KUNLUN)
   return Status(RET_INVALID_ARGUMENT, "decoder SWA bounded replay requires CUDA or Kunlun");
 #else
@@ -367,21 +444,64 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
   if (!shared || !flash || !event_initialized) {
     return Status(RET_INVALID_ARGUMENT, "Tail metadata has not been initialized");
   }
-  if (full_flash.dp_reqs.empty()) return Status();
-  // PCP is not supported by the tail path. Everything below treats full_flash.total_dp_input_ids_len
-  // as the GLOBAL new-token count -- it sizes the mixed layout with it, sums full_tokens from it and
-  // cross-checks it against sum(req->GetInputIdsLength()) -- but under CP
-  // ModelInput::PrepareCpFlashSlots has already narrowed that field to this rank's zigzag-local
-  // share. The counted_full_tokens cross-check below does catch the mismatch, so this was never
-  // silent corruption, but it surfaced as an opaque "flash rows exceed the tail indexer contract"
-  // from deep inside the build. Reject it here, where the reason is legible. Supporting CP properly
-  // means teaching BuildLateLayerMixedLayout about zigzag row ownership, which is a feature, not a
-  // fix-up of this check.
+  // Batch-wide invariants must run on every rank before any local-only (decode-only) early return,
+  // otherwise flash and decode-only DP groups disagree on `prepared` and desynchronize collectives.
   if (runtime_config.parallel_basic_config.attn_cp_size > 1) {
     return Status(RET_INVALID_ARGUMENT, "Tail metadata does not support context parallelism (attn_cp_size > 1)");
   }
-  if (runtime_config.parallel_basic_config.attn_data_parallel_size > 1 ||
-      runtime_config.enable_non_contiguous_swa_mode || full_flash.dp_reqs.size() > batch_capacity ||
+  if (runtime_config.enable_non_contiguous_swa_mode) {
+    return Status(RET_INVALID_ARGUMENT,
+                  "Tail metadata requires bounded V4.1 flash rows, contiguous SWA and a full block table");
+  }
+  const size_t dp_group_size = AttentionDpGroupCount(runtime_config.parallel_basic_config.tensor_parallel_size,
+                                                     runtime_config.parallel_basic_config.attn_tensor_parallel_size);
+  if (all_reqs == nullptr && dp_group_size > 1) {
+    return Status(RET_INVALID_ARGUMENT, "Tail metadata requires all_reqs when attention DP is enabled");
+  }
+  std::vector<const ForwardRequest*> all_req_ptrs;
+  if (all_reqs != nullptr) {
+    all_req_ptrs.reserve(all_reqs->size());
+    for (const auto& req : *all_reqs) all_req_ptrs.push_back(&req);
+  } else {
+    all_req_ptrs.assign(full_flash.dp_reqs.begin(), full_flash.dp_reqs.end());
+    if (pages != nullptr) {
+      for (const auto& page : *pages) {
+        all_req_ptrs.insert(all_req_ptrs.end(), page->dp_reqs.begin(), page->dp_reqs.end());
+      }
+    }
+  }
+  GlobalTrunkLayout trunk_layout;
+  STATUS_CHECK_RETURN(BuildGlobalTrunkLayout(all_req_ptrs, MqaV41SharedAttentionMeta::kSwaSize, dp_group_size,
+                                             trunk_layout));
+  if (trunk_layout.token_indices.empty()) return Status();
+  if (trunk_layout.token_indices.size() > token_capacity) {
+    return Status(RET_INVALID_ARGUMENT, "Global tail rows exceed the independent token capacity");
+  }
+  full_tokens = trunk_layout.full_tokens;
+  trunk_tail_tokens = trunk_layout.token_indices.size();
+  const std::vector<int32_t> trunk_token_indices_host = trunk_layout.token_indices;
+  const std::vector<int32_t> trunk_input_ids_host = trunk_layout.input_ids;
+  trunk_token_starts = std::move(trunk_layout.token_starts);
+  trunk_tail_lens = std::move(trunk_layout.tail_lens);
+  trunk_group_offsets = std::move(trunk_layout.group_offsets);
+  if (full_flash.dp_reqs.empty()) {
+    // This DP group has no prefill rows. It participates in the global trunk gather/restore,
+    // but keeps its normal paged attention metadata and dp_context_tokens == 0.
+    local_full_tokens = 0;
+    token_indices.shape = {0};
+    topk_indices.shape[0] = 0;
+    input_ids_host = trunk_input_ids_host;
+    input_ids.shape = {trunk_tail_tokens};
+    trunk_token_indices.shape = {trunk_tail_tokens};
+    MemcpyAsync(trunk_token_indices.GetPtr<void>(), trunk_token_indices_host.data(),
+                trunk_token_indices.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d_stream);
+    MemcpyAsync(input_ids.GetPtr<void>(), input_ids_host.data(), input_ids.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                h2d_stream);
+    EventRecord(ready_event, h2d_stream);
+    prepared = true;
+    return Status();
+  }
+  if (full_flash.dp_reqs.size() > batch_capacity ||
       full_flash.total_dp_input_ids_len > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
       full_flash.block_table.shape.size() != 2 || full_flash.block_table.shape[0] != full_flash.dp_reqs.size()) {
     return Status(RET_INVALID_ARGUMENT,
@@ -401,7 +521,7 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
   if (mixed_layout.token_indices.size() > token_capacity) {
     return Status(RET_INVALID_ARGUMENT, "Mixed tail rows exceed independent backing capacity");
   }
-  full_tokens = full_flash.total_dp_input_ids_len + decode_tokens;
+  local_full_tokens = full_flash.total_dp_input_ids_len + decode_tokens;
   size_t counted_full_tokens = 0;
   for (size_t r = 0; r < full_flash.dp_reqs.size(); ++r) {
     const auto& req = *full_flash.dp_reqs[r];
@@ -410,7 +530,6 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
     for (int32_t t = 0; t < layout.tail_lens[r]; ++t) {
       const int32_t pos = layout.swa_floors[r] + t;
       positions_host.push_back(pos);
-      input_ids_host.push_back(req.forwarding_tokens->at(pos));
     }
   }
   if (counted_full_tokens != full_flash.total_dp_input_ids_len ||
@@ -424,7 +543,6 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
       for (const auto* req : page->dp_reqs) {
         for (size_t pos = req->GetSkipTokenNum(); pos < req->forwarding_tokens->size(); ++pos) {
           positions_host.push_back(static_cast<int64_t>(pos));
-          input_ids_host.push_back(req->forwarding_tokens->at(pos));
           ++count;
         }
       }
@@ -522,9 +640,13 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
   shared->c2_indexer.dp_decode_tokens = decode_tokens;
 #  endif
   token_indices.shape = {mixed_tokens};
-  input_ids.shape = {mixed_tokens};
+  input_ids_host = trunk_input_ids_host;
+  input_ids.shape = {trunk_tail_tokens};
+  trunk_token_indices.shape = {trunk_tail_tokens};
   MemcpyAsync(token_indices.GetPtr<void>(), token_indices_host.data(), token_indices.GetTotalBytes(),
               MEMCPY_HOST_TO_DEVICE, h2d_stream);
+  MemcpyAsync(trunk_token_indices.GetPtr<void>(), trunk_token_indices_host.data(),
+              trunk_token_indices.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d_stream);
   MemcpyAsync(input_ids.GetPtr<void>(), input_ids_host.data(), input_ids.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
               h2d_stream);
 #  ifndef ENABLE_KUNLUN
@@ -562,15 +684,16 @@ Status DeepSeekV41TailAttentionMetadata::GatherSourceRows(const Tensor& full_top
                                                           const DeepSeekV41SharedAttentionMeta& full_shared,
                                                           Stream& compute_stream) {
   source_rows_ready = false;
-  if (!prepared || full_topk.dtype != TYPE_INT32 || full_topk.shape.size() != 2 || full_topk.shape[0] < full_tokens ||
-      full_topk.shape[1] != topk_indices.shape[1]) {
+  if (!prepared || full_topk.dtype != TYPE_INT32 || full_topk.shape.size() != 2 ||
+      full_topk.shape[0] < local_full_tokens || full_topk.shape[1] != topk_indices.shape[1]) {
     return Status(RET_INVALID_ARGUMENT, "Tail top-k migration requires the current full source-layer result");
   }
   const auto& candidates = full_shared.dsa.hierarchical_candidate_blocks;
   auto& tail_candidates = shared->dsa.hierarchical_candidate_blocks;
   const bool migrate_candidates = tail_candidates.GetPtr<void>() != nullptr;
-  if (migrate_candidates && (candidates.dtype != TYPE_INT32 || candidates.shape.size() != 2 ||
-                             candidates.shape[0] < full_tokens || candidates.shape[1] != tail_candidates.shape[1])) {
+  if (migrate_candidates &&
+      (candidates.dtype != TYPE_INT32 || candidates.shape.size() != 2 ||
+       candidates.shape[0] < local_full_tokens || candidates.shape[1] != tail_candidates.shape[1])) {
     return Status(RET_INVALID_ARGUMENT, "Tail candidate migration requires the current full candidate-source result");
   }
 #  ifdef ENABLE_CUDA
@@ -594,15 +717,16 @@ Status DeepSeekV41TailAttentionMetadata::GatherSourceRows(const Tensor& full_top
                                                           const DeepSeekV41SharedAttentionMeta& full_shared,
                                                           GatherFirstDimLayer& gather, Stream& compute_stream) {
   source_rows_ready = false;
-  if (!prepared || full_topk.dtype != TYPE_INT32 || full_topk.shape.size() != 2 || full_topk.shape[0] < full_tokens ||
-      full_topk.shape[1] != topk_indices.shape[1]) {
+  if (!prepared || full_topk.dtype != TYPE_INT32 || full_topk.shape.size() != 2 ||
+      full_topk.shape[0] < local_full_tokens || full_topk.shape[1] != topk_indices.shape[1]) {
     return Status(RET_INVALID_ARGUMENT, "Tail top-k migration requires the current full source-layer result");
   }
   const auto& candidates = full_shared.dsa.hierarchical_candidate_blocks;
   auto& tail_candidates = shared->dsa.hierarchical_candidate_blocks;
   const bool migrate_candidates = tail_candidates.GetPtr<void>() != nullptr;
-  if (migrate_candidates && (candidates.dtype != TYPE_INT32 || candidates.shape.size() != 2 ||
-                             candidates.shape[0] < full_tokens || candidates.shape[1] != tail_candidates.shape[1])) {
+  if (migrate_candidates &&
+      (candidates.dtype != TYPE_INT32 || candidates.shape.size() != 2 ||
+       candidates.shape[0] < local_full_tokens || candidates.shape[1] != tail_candidates.shape[1])) {
     return Status(RET_INVALID_ARGUMENT, "Tail candidate migration requires the current full candidate-source result");
   }
   StreamWaitEvent(compute_stream, ready_event);
@@ -620,40 +744,30 @@ void DeepSeekV41TailAttentionMetadata::RestoreRows(Tensor& rows, const Tensor& f
                                                    Stream& compute_stream, Context* context) const {
   (void)context;
   KLLM_CHECK_WITH_INFO(rows.shape.size() == 2 && full_view.shape.size() == 2 &&
-                           rows.shape[0] == layout.total_tail_tokens + mixed_layout.decode_tokens &&
-                           rows.shape[1] == full_view.shape[1] && rows.dtype == full_view.dtype &&
-                           rows.GetTotalBytes() <= workspace.GetTotalBytes(),
-                       "Tail output rows must match the saved full layout and workspace capacity");
+                           rows.shape[0] == trunk_tail_tokens && rows.shape[1] == full_view.shape[1] &&
+                           rows.dtype == full_view.dtype && rows.GetTotalBytes() <= workspace.GetTotalBytes(),
+                       "Tail output rows must match the saved global layout and workspace capacity");
   const size_t row_bytes = rows.shape[1] * GetTypeSize(rows.dtype);
   MemcpyAsync(workspace.GetPtr<void>(), rows.GetPtr<void>(), rows.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
               compute_stream);
   // full_view must retain ownership of the original backing, not be an unowned GetView.
   rows = full_view;
   MemsetAsync(rows.GetPtr<void>(), 0, rows.GetTotalBytes(), compute_stream);
-  // The scatter indexes token_indices by the packed tail cursor, so the row map must match tail_lens exactly.
-  KLLM_CHECK_WITH_INFO(layout.token_indices.size() == layout.total_tail_tokens,
-                       "Tail row map must cover exactly the tail tokens");
-  size_t packed_tail = 0;
-  for (size_t r = 0; r < layout.tail_lens.size(); ++r) {
-    const size_t count = layout.tail_lens[r];
+  size_t packed = 0;
+  for (size_t r = 0; r < trunk_tail_lens.size(); ++r) {
+    const size_t count = trunk_tail_lens[r];
+    const size_t full_row = trunk_token_starts[r];
+    KLLM_CHECK_WITH_INFO(full_row + count <= full_view.shape[0], "Tail scatter exceeds full output rows");
     if (count != 0) {
-      const size_t full_row = layout.token_indices[packed_tail];
-      KLLM_CHECK_WITH_INFO(full_row + count <= full_view.shape[0], "Tail scatter exceeds full output rows");
-      MemcpyAsync(rows.GetPtr<uint8_t>() + full_row * row_bytes, workspace.GetPtr<uint8_t>() + packed_tail * row_bytes,
-                  count * row_bytes, MEMCPY_DEVICE_TO_DEVICE, compute_stream);
+      MemcpyAsync(rows.GetPtr<uint8_t>() + full_row * row_bytes,
+                  workspace.GetPtr<uint8_t>() + packed * row_bytes, count * row_bytes, MEMCPY_DEVICE_TO_DEVICE,
+                  compute_stream);
     }
-    packed_tail += count;
+    packed += count;
   }
-  // The paged suffix starts at the packed tail offset, so the row map must be fully consumed here.
-  KLLM_CHECK_WITH_INFO(packed_tail == layout.total_tail_tokens, "Tail row map must be fully consumed");
-  if (mixed_layout.decode_tokens != 0) {
-    KLLM_CHECK_WITH_INFO(mixed_layout.full_flash_tokens + mixed_layout.decode_tokens <= full_view.shape[0],
-                         "Paged output scatter exceeds full rows");
-    MemcpyAsync(rows.GetPtr<uint8_t>() + mixed_layout.full_flash_tokens * row_bytes,
-                workspace.GetPtr<uint8_t>() + packed_tail * row_bytes, mixed_layout.decode_tokens * row_bytes,
-                MEMCPY_DEVICE_TO_DEVICE, compute_stream);
-  }
+  KLLM_CHECK_WITH_INFO(packed == trunk_tail_tokens, "Tail scatter must consume every packed row");
 }
+
 #else
 void DeepSeekV41TailAttentionMetadata::RestoreRows(Tensor& rows, const Tensor& full_view, Tensor& workspace,
                                                    Stream& compute_stream, Context* context) const {

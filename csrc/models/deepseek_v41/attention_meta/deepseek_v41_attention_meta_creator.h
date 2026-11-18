@@ -31,7 +31,8 @@ class DeepSeekV41AttentionMetaCreator : public AttentionMetaCreator {
   std::unique_ptr<PagedAttentionMetaBuilder> CreatePagedBuilder(const AttentionBuilderConfig& config) override;
   void PrepareLateLayerTailMetadata(const FlashAttentionMeta& flash_meta, SharedAttentionMeta& shared_meta,
                                    const AttentionBuilderConfig& builder_config, bool batch_shared,
-                                   const std::vector<std::unique_ptr<PagedAttentionMeta>>& page_metas) override;
+                                   const std::vector<std::unique_ptr<PagedAttentionMeta>>& page_metas,
+                                   const std::vector<ForwardRequest>& forward_reqs) override;
 
   // Wire CompressorSlotResource into the V41 shared meta (reuses the V4 pool).
   void WireInflightResources(InflightResourceManager* mgr, SharedAttentionMeta* shared_meta) override;

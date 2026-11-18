@@ -27,6 +27,7 @@
 #include "executor/inflight_resource.h"
 #include "helpers/block_cache_layout_helper.h"
 #include "helpers/model_test_helper.h"
+#include "models/base/buffer_manager.h"
 #include "models/common/common_model.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_creator.h"
@@ -197,9 +198,14 @@ class Dsv41MqaTestModel : public CommonModel {
   Status LayerForward(ForwardingContext&, RunMode = RunMode::kMain) override { return Status(); }
 
   Status Run(const std::vector<ForwardRequest>& requests, std::vector<float>& output,
-             std::shared_ptr<CpCommunicator> cp = nullptr, bool cp_collective_active = false) {
+             std::shared_ptr<CpCommunicator> cp = nullptr, bool cp_collective_active = false,
+             const std::function<void(ModelInput&)>& tweak = nullptr) {
     auto& input = *forwarding_context_->GetModelInput();
+    // Parsing filters by the member group id; restore this rank-0 fixture's default so a
+    // previous attention-DP test tweak cannot leak into the next parse.
+    input.attn_dp_group_id_ = 0;
     input.ParseFromRequests(requests);
+    if (tweak) tweak(input);
     StreamSynchronize(context_->device->GetH2DStream());
     // This is normally populated by CommonModel before LayerForward.
     auto& shape = forwarding_context_->GetAttentionForwardContext().forward_shape.shape;
@@ -274,7 +280,11 @@ class Dsv41MqaTestModel : public CommonModel {
       EXPECT_TRUE(std::isfinite(output[i])) << "element " << i;
       max_abs = std::max(max_abs, std::fabs(output[i]));
     }
-    if (!host.empty()) {
+    // An attention-DP rank that owns no token rows does no compute: Dsv41Mqa memsets the whole
+    // reduce buffer and returns early, so an all-zero output is the expected result there and
+    // must not trip the non-zero sanity check that guards every other case.
+    const bool idle_dp_group = input.dp_context_tokens == 0 && input.dp_decode_tokens == 0;
+    if (!host.empty() && !idle_dp_group) {
       EXPECT_GT(max_abs, 1e-3f);
     }
     return Status();
@@ -288,7 +298,8 @@ class Dsv41MqaTest : public testing::Test {
  protected:
   // Initialise environment / block manager / cache for a specific compress_ratio (0, 1 or 2).
   // Replaces the usual SetUp() since cache layout depends on compress_ratios.
-  void InitWithRatio(uint32_t compress_ratio, DataType state_dtype = kCompressorStateType, size_t cp_size = 1) {
+  void InitWithRatio(uint32_t compress_ratio, DataType state_dtype = kCompressorStateType, size_t cp_size = 1,
+                     bool bounded_replay = false) {
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / "../../../examples/ksana_llm_deepseekv2.yaml";
@@ -371,6 +382,7 @@ class Dsv41MqaTest : public testing::Test {
     env->SetPipelineConfig(pipeline_config);
 
     env->GetRuntimeConfig(runtime_config);
+    runtime_config.enable_decoder_swa_bounded_replay = bounded_replay;
     runtime_config.inter_data_type = TYPE_BF16;
     runtime_config.mtp_step_num = 0;
     runtime_config.max_batch_size = 4;
@@ -679,6 +691,150 @@ TEST_F(Dsv41MqaTest, SingleTokenSwaMatchesCpuReference) {
   }
   slots->Free(request.req_id);
 }
+
+#ifdef ENABLE_CUDA
+// A non-null communicator switches the output path to the attention-DP reduce buffer: this rank
+// writes its own row range and clears every row owned by another DP group before the full-TP
+// all-reduce. Cover both the leading and trailing zero-fill branches.
+TEST_F(Dsv41MqaTest, ForwardZeroPadsAttentionDpRowsOutsideOwnGroup) {
+  InitWithRatio(0);
+  ASSERT_FALSE(HasFatalFailure());
+  auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
+  weight->Init(0);
+  auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  auto inflight = std::make_shared<InflightResourceManager>();
+  auto slots = std::make_shared<CompressorSlotResource>();
+  slots->Init(runtime_config);
+  inflight->RegisterResource("compressor_slot", slots);
+  model->SetInflightResourceManager(inflight.get());
+#ifndef ENABLE_KUNLUN
+  ASSERT_TRUE(model->forwarding_context_->GetModelInput()
+                  ->shared_attention_meta->GetMqaV41()
+                  ->ResolveSwaBasePointers(swa_pool_.GetPtr<void>(), 4)
+                  .OK());
+#endif
+  // TP=1 in this fixture, so the communicator is only used as the ADP-path predicate. The
+  // constructor skips the custom/TRT layers when tp_size == 1.
+  Tensor comm_input(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {4, 512});
+  model->forwarding_context_->GetModelCommunicator() =
+      std::make_shared<ModelCommunicator>(&comm_input, 0, runtime_config, context);
+
+  std::vector<int> tokens = {233, 1681, 321, 42};
+  std::vector<FlexibleCachedCopyTask> tasks;
+  EmbeddingSlice slice;
+  auto req = MakeRequest(tokens, tasks, slice);
+  slots->Alloc(req.req_id);
+  std::vector<float> output;
+
+  auto run_and_check_zero_pad = [&](size_t group_id, std::vector<int> offsets, size_t dp_ctx_tokens,
+                                    size_t own_begin, size_t own_end) {
+    {
+      CREATE_BUFFER_SCOPE(reduce, model->forwarding_context_->buffers_->shared_buffer);
+      Stream& stream = context->device->GetPrimaryComputeStream();
+      MemsetAsync(reduce[0].GetPtr<void>(), 0x3f, 4u * 512u * sizeof(uint16_t), stream);
+      StreamSynchronize(stream);
+    }
+    ASSERT_TRUE(model->Run({req}, output, /*cp=*/nullptr, /*cp_collective_active=*/false,
+                    [&](ModelInput& input) {
+                    input.attn_dp_group_id_ = group_id;
+                    input.attn_dp_group_offsets_ = offsets;
+                    input.dp_context_tokens = dp_ctx_tokens;
+                  }).OK());
+    CREATE_BUFFER_SCOPE(reduce, model->forwarding_context_->buffers_->shared_buffer);
+    std::vector<uint16_t> raw(4u * 512u, 0xffffu);
+    Memcpy(raw.data(), reduce[0].GetPtr<void>(), raw.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+    for (size_t row = 0; row < 4; ++row) {
+      if (row >= own_begin && row < own_end) continue;
+      for (size_t col = 0; col < 512; ++col) {
+        ASSERT_EQ(raw[row * 512 + col], 0u)
+            << "group=" << group_id << " row=" << row << " col=" << col;
+      }
+    }
+  };
+
+  // Group 1 owns [2, 4): leading rows [0, 2) must be cleared.
+  run_and_check_zero_pad(1, {0, 2}, 2, 2, 4);
+  // Group 0 owns [0, 2): trailing rows [2, 4) must be cleared.
+  run_and_check_zero_pad(0, {0, 2}, 2, 0, 2);
+  // Middle group 1 owns [1, 3): both leading [0, 1) and trailing [3, 4) must be cleared.
+  run_and_check_zero_pad(1, {0, 1, 3}, 2, 1, 3);
+  // Idle group (dp_total_tokens == 0): entire buffer [0, 4) must be cleared.
+  run_and_check_zero_pad(0, {0, 2}, 0, 0, 0);
+
+  slots->Free(req.req_id);
+}
+
+// Enabling the bounded-replay path makes ParseFromRequests hand the whole request list to the
+// attention-meta creator, which then builds the per-DP-group trunk tail metadata.
+TEST_F(Dsv41MqaTest, LateLayerTailMetadataBuildsUnderBoundedReplay) {
+  InitWithRatio(0, kCompressorStateType, /*cp_size=*/1, /*bounded_replay=*/true);
+  ASSERT_FALSE(HasFatalFailure());
+  auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
+  weight->Init(0);
+  auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  auto inflight = std::make_shared<InflightResourceManager>();
+  auto slots = std::make_shared<CompressorSlotResource>();
+  slots->Init(runtime_config);
+  inflight->RegisterResource("compressor_slot", slots);
+  model->SetInflightResourceManager(inflight.get());
+#ifndef ENABLE_KUNLUN
+  ASSERT_TRUE(model->forwarding_context_->GetModelInput()
+                  ->shared_attention_meta->GetMqaV41()
+                  ->ResolveSwaBasePointers(swa_pool_.GetPtr<void>(), 4)
+                  .OK());
+#endif
+  std::vector<int> tokens = {233, 1681, 321, 42};
+  std::vector<FlexibleCachedCopyTask> tasks;
+  EmbeddingSlice slice;
+  auto request = MakeRequest(tokens, tasks, slice);
+  slots->Alloc(request.req_id);
+  std::vector<float> output;
+  ASSERT_TRUE(model->Run({request}, output).OK());
+  auto& tail = static_cast<DeepSeekV41SharedAttentionMeta&>(
+                   *model->forwarding_context_->GetModelInput()->shared_attention_meta)
+                   .late_layer_tail;
+  ASSERT_NE(tail, nullptr);
+  EXPECT_TRUE(tail->prepared);
+  slots->Free(request.req_id);
+}
+
+// Attention-DP allocates a private per-rank reduce buffer while plain TP keeps reusing the
+// multicast/IPC shared_buffer. Cover the allocation branch that ADP-disabled serving skips.
+TEST_F(Dsv41MqaTest, ForwardingBuffersAllocateDpReduceBuffer) {
+  InitWithRatio(2);
+  ASSERT_FALSE(HasFatalFailure());
+  runtime_config.parallel_basic_config.tensor_parallel_size = 2;
+  runtime_config.parallel_basic_config.attn_data_parallel_size = 2;
+  runtime_config.parallel_basic_config.attn_tensor_parallel_size = 1;
+  runtime_config.max_step_token_num = 64;
+  runtime_config.max_batch_size = 4;
+  BufferManager buffer_mgr;
+  ForwardingBuffers buffers;
+  buffers.Init(context, 0, runtime_config, &buffer_mgr);
+  ASSERT_NE(buffers.dp_reduce_buffer, nullptr);
+  const auto& tensors = buffers.dp_reduce_buffer->GetTensors();
+  ASSERT_EQ(tensors.size(), 1u);
+  EXPECT_EQ(tensors[0].GetElementNumber(), (64u + 2u) * 512u);
+  EXPECT_NE(buffers.shared_buffer, nullptr);
+  EXPECT_NE(buffers.hidden_buffer_0, nullptr);
+}
+
+// Non-V4.1 models do not consume dp_reduce_buffer and must not pay its device allocation under ADP.
+TEST_F(Dsv41MqaTest, ForwardingBuffersSkipDpReduceBufferForNonV41Models) {
+  InitWithRatio(2);
+  ASSERT_FALSE(HasFatalFailure());
+  model_config->dsv41_attn = nullptr;
+  runtime_config.parallel_basic_config.tensor_parallel_size = 2;
+  runtime_config.parallel_basic_config.attn_data_parallel_size = 2;
+  runtime_config.parallel_basic_config.attn_tensor_parallel_size = 1;
+  runtime_config.max_step_token_num = 64;
+  runtime_config.max_batch_size = 4;
+  BufferManager buffer_mgr;
+  ForwardingBuffers buffers;
+  buffers.Init(context, 0, runtime_config, &buffer_mgr);
+  EXPECT_EQ(buffers.dp_reduce_buffer, nullptr);
+}
+#endif
 
 }  // namespace
 }  // namespace ksana_llm
