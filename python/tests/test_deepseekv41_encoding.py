@@ -197,6 +197,41 @@ def test_mid_conversation_system_message_triggers_the_assistant_header():
     )
 
 
+@pytest.mark.parametrize("thinking_mode, head, tail", [
+    ("chat", "", "</think>"),
+    ("thinking", EFFORT.format(budget=75), "<think>"),
+])
+def test_trailing_system_message_opens_generation(thinking_mode, head, tail):
+    """A conversation whose last message is the system prompt still generates.
+
+    A system-only request is a valid chat completion request, and encoding it
+    without the assistant header leaves the engine with nothing to continue, so
+    it stops on the first token. Matches deepseek-recipe's rendering.
+    """
+    prompt = enc.encode_messages(
+        [{"role": "system", "content": "sys"}],
+        thinking_mode=thinking_mode,
+    )
+
+    assert prompt == BOS + SYSTEM + head + "sys" + ASSISTANT + tail
+
+
+def test_system_message_before_assistant_opens_that_history_turn():
+    prompt = enc.encode_messages(
+        [
+            {"role": "system", "content": "sys"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "q1"},
+        ],
+        thinking_mode="chat",
+    )
+
+    assert prompt == (
+        BOS + SYSTEM + "sys" + ASSISTANT + "</think>a1" + EOS
+        + USER + "q1" + ASSISTANT + "</think>"
+    )
+
+
 # ==============================================================================
 # DSML tags
 # ==============================================================================

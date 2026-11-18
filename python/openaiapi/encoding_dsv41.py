@@ -592,8 +592,15 @@ def render_message(
             )
             prompt += task_sp_token
 
-    elif messages[index].get("role") in ["user", "developer"] or (
-        messages[index].get("role") == "system" and index > 0
+    elif role in ["user", "developer"] or (
+        # A trailing system message opens generation, as deepseek-recipe and
+        # vLLM's V4 encoder do; a system message followed by assistant opens
+        # that assistant history turn.
+        role == "system"
+        and (
+            index == len(messages) - 1
+            or messages[index + 1].get("role") == "assistant"
+        )
     ):
         # Normal generation: append Assistant + thinking token
         # (mid-conversation system messages also trigger the assistant header)
