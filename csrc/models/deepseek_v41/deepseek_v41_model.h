@@ -32,6 +32,8 @@
 
 namespace ksana_llm {
 
+class SpCommunicator;
+
 // DeepSeek-V4.1 decoder layer: the V4.1 MQA attention (Dsv41Mqa, CSA2 with compress ratio
 // 0/1/2 and kv-source / index-source layers) plus the DSv4 MoE backbone, wrapped in the
 // *shift* variant of Hyper-Connections.
@@ -55,7 +57,8 @@ class DeepSeekV41DecoderLayer {
                           ModelCreationConfig& model_creation_config, MhcBuffers& mhc_buffers,
                           Dsv41AttnBuffer& dsv41_attn_buffer, TensorBuffer* moe_buffer,
                           TensorBuffer* shared_expert_buffer = nullptr,
-                          std::shared_ptr<CpCommunicator> cp_communicator = nullptr);
+                          std::shared_ptr<CpCommunicator> cp_communicator = nullptr,
+                          SpCommunicator* sp_communicator = nullptr);
 
   ~DeepSeekV41DecoderLayer() = default;
 
@@ -63,8 +66,14 @@ class DeepSeekV41DecoderLayer {
                  ForwardingContext& forwarding_context, bool apply_prev_post = false, bool defer_post = false);
 
  private:
+#ifdef ENABLE_KUNLUN
+  Status ForwardSequenceParallel(bool is_multi_token_forward, ForwardingContext& forwarding_context,
+                                 bool apply_prev_post, bool defer_post);
+#endif
+
   Status CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
                    const bool is_multi_token_forward, ForwardingContext& forwarding_context);
+
   Status MergeDecodeOutputs(const Tensor& local, Tensor& full, ForwardingContext& forwarding_context);
 
  private:
@@ -85,6 +94,7 @@ class DeepSeekV41DecoderLayer {
   // Model-wide PCP communicator (constructed/Reserve'd once in DeepSeekV41Model::CreateLayers,
   // shared by every layer -- per-layer instances would re-allocate the CP scratch per layer).
   std::shared_ptr<CpCommunicator> cp_communicator_;
+  SpCommunicator* const sp_communicator_;  // Owned by DeepSeekV41Model; shared by main and draft layers.
   // Device-to-device copies on the PCP path (CopyLayer: a copy kernel on KUNLUN, MemcpyAsync elsewhere).
   std::unique_ptr<CopyLayer> cp_copy_layer_;
   int cp_size_ = 1;
@@ -129,6 +139,8 @@ class DeepSeekV41Model : public CommonModel {
  public:
   DeepSeekV41Model(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
                    std::shared_ptr<BaseWeight> base_weight, std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+
+  ~DeepSeekV41Model() override;
 
   // Override Forward to stash forward_reqs for LayerForward (the Engram step requests are
   // built from ForwardRequest::forwarding_tokens).
@@ -181,6 +193,10 @@ class DeepSeekV41Model : public CommonModel {
   // ApplyLayer and the layer forward. Does NOT call engram SubmitStep / EndStep.
   Status ForwardDecoderLayers(ForwardingContext& forwarding_context, std::vector<Tensor>& residual_buffer,
                               bool is_multi_token_forward, size_t& dspark_slot_out);
+#ifdef ENABLE_KUNLUN
+  Status BeginSequenceParallel(Tensor& full_residual, ForwardingContext& forwarding_context, bool seed_pre);
+  Status MaterializeSequenceParallel(Tensor& full_residual);
+#endif
 
   std::unordered_map<int, std::shared_ptr<DeepSeekV41DecoderLayer>> layers_;
   std::unordered_map<int, std::shared_ptr<DeepSeekV41DSparkLayer>> dspark_layers_;
@@ -270,6 +286,9 @@ class DeepSeekV41Model : public CommonModel {
   // Model-wide PCP communicator, built and Reserve()'d once in CreateLayers (see
   // DeepSeekV4Model::cp_communicator_'s identical arrangement).
   std::shared_ptr<CpCommunicator> cp_communicator_;
+#ifdef ENABLE_KUNLUN
+  std::unique_ptr<SpCommunicator> sp_communicator_;
+#endif
 
   TensorBuffer* moe_buffer_;
   TensorBuffer* shared_expert_buffer_ = nullptr;

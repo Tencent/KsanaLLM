@@ -23,6 +23,9 @@
 #include "layers/emb_lookup_layer.h"
 #include "models/base/model_input.h"
 #include "models/base/utils.h"
+#ifdef ENABLE_KUNLUN
+#  include "models/communicator/sp_communicator.h"
+#endif
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/deepseek_v41/deepseek_v41_config_parser.h"
 #include "models/deepseek_v41/deepseek_v41_dspark.h"
@@ -46,12 +49,15 @@ DeepSeekV41DecoderLayer::DeepSeekV41DecoderLayer(int layer_idx, bool is_moe, Lay
                                                  ModelCreationConfig& model_creation_config, MhcBuffers& mhc_buffers,
                                                  Dsv41AttnBuffer& dsv41_attn_buffer, TensorBuffer* moe_buffer,
                                                  TensorBuffer* shared_expert_buffer,
-                                                 std::shared_ptr<CpCommunicator> cp_communicator)
+                                                 std::shared_ptr<CpCommunicator> cp_communicator,
+                                                 SpCommunicator* sp_communicator)
     : layer_idx_(layer_idx),
       rank_(creation_context.rank),
       is_moe_(is_moe),
       is_first_global_sublayer_(layer_idx == 0),
       enable_full_shared_expert_(creation_context.runtime_config.enable_full_shared_expert),
+      cp_communicator_(cp_communicator),
+      sp_communicator_(sp_communicator),
       dsv41_attn_buffer_(dsv41_attn_buffer),
       moe_buffer_(moe_buffer),
       shared_expert_buffer_(shared_expert_buffer) {
@@ -128,7 +134,6 @@ DeepSeekV41DecoderLayer::DeepSeekV41DecoderLayer(int layer_idx, bool is_moe, Lay
   tp_comm_ = std::make_shared<TpCommunicator>();
   // PCP: model-wide instance, threaded from CreateLayers (see the header). cp_size is recorded
   // for Forward's cp_active_this_step decision and the AllReduce scope.
-  cp_communicator_ = cp_communicator;
   cp_copy_layer_ = std::make_unique<CopyLayer>();
   cp_copy_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
   cp_size_ = model_creation_config.attn_config.layer_info.cp_size;
@@ -148,9 +153,74 @@ Status DeepSeekV41DecoderLayer::MergeDecodeOutputs(const Tensor& local, Tensor& 
   return cp_communicator_->AllGatherKv(local, full, shared.decode_group_reverse_index, shared.decode_group_max_tokens);
 }
 
+#ifdef ENABLE_KUNLUN
+Status DeepSeekV41DecoderLayer::ForwardSequenceParallel(bool multi_token, ForwardingContext& ctx, bool apply_prev_post,
+                                                        bool defer_post) {
+  auto& sp = *sp_communicator_;
+  const size_t rows = sp.Rows();
+  const size_t valid_rows = sp.ValidRows();
+  Tensor local_input = sp.InputBuffer();
+  Tensor local_output = sp.OutputBuffer();
+
+  // mHC uses valid rows; collectives use the padded shard views.
+  std::vector<Tensor> local_residual{local_input.GetView({valid_rows, local_input.shape[1]})};
+  std::vector<Tensor> local_hidden{local_output.GetView({valid_rows, local_output.shape[1]})};
+
+  PROFILE_EVENT_SCOPE(decoder_layer_forward, fmt::format("dsv41_decoder_layer{}_mhc_sp_seq{}", layer_idx_, valid_rows),
+                      rank_);
+
+  CREATE_BUFFER_SCOPE(full_hidden, ctx.GetForwardingBuffers()->hidden_buffer_0);
+  CREATE_BUFFER_SCOPE(partial, ctx.GetForwardingBuffers()->shared_buffer);
+
+  // Prepare local attention input, applying the previous FFN post if it was deferred.
+  if (valid_rows) {
+    if (apply_prev_post) {
+      STATUS_CHECK_RETURN(pre_attention_mhc_->PostPreShiftForwardWithNorm(local_hidden, local_residual));
+    } else {
+      STATUS_CHECK_RETURN(
+          pre_attention_mhc_->PreShiftForwardWithNorm(local_residual, local_hidden, is_first_global_sublayer_));
+    }
+  }
+
+  {
+    PROFILE_EVENT_SCOPE(attn, "attn", ctx.GetCurrentRank());
+    MODEL_PERF_OP_BEGIN(ctx.current_forward_metrics, attn_t);
+    // MQA gathers local input projections internally; ReduceScatter sums TP outputs into this rank's shard.
+    full_hidden[0].shape = {rows, local_output.shape[1]};
+    STATUS_CHECK_RETURN(
+        mqa_->Forward(full_hidden, partial, ctx, nullptr, /*cp_collective_active=*/false, sp_communicator_));
+    STATUS_CHECK_RETURN(sp.ReduceScatter(partial[0], local_output));
+    MODEL_PERF_OP_END(ctx.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
+  }
+
+  // Apply attention post and prepare FFN input locally.
+  if (valid_rows) STATUS_CHECK_RETURN(post_attention_mhc_->PostPreShiftForwardWithNorm(local_hidden, local_residual));
+
+  {
+    PROFILE_EVENT_SCOPE(ffn_scope, "ffn", ctx.GetCurrentRank());
+    MODEL_PERF_OP_BEGIN(ctx.current_forward_metrics, ffn_t);
+    STATUS_CHECK_RETURN(sp.AllGather(local_output, full_hidden[0]));
+    STATUS_CHECK_RETURN(CommonMlp(full_hidden, partial, multi_token, ctx));
+    STATUS_CHECK_RETURN(sp.ReduceScatter(partial[0], local_output));
+    MODEL_PERF_OP_END(ctx.current_forward_metrics, ForwardProfileOp::kFfn, ffn_t);
+  }
+
+  // Keep the FFN output in local_hidden if its post will be fused into the next layer's pre.
+  if (!defer_post && valid_rows) STATUS_CHECK_RETURN(post_attention_mhc_->PostForward(local_hidden, local_residual));
+
+  return Status();
+}
+
+#endif
+
 // LCOV_EXCL_START
 Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
                                         ForwardingContext& forwarding_context, bool apply_prev_post, bool defer_post) {
+#ifdef ENABLE_KUNLUN
+  if (sp_communicator_ && sp_communicator_->IsActive()) {
+    return ForwardSequenceParallel(is_multi_token_forward, forwarding_context, apply_prev_post, defer_post);
+  }
+#endif
   PROFILE_EVENT_SCOPE(decoder_layer_forward,
                       fmt::format("dsv41_decoder_layer{}_seq{}", layer_idx_, residual_buffer[0].shape[0]), rank_);
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
@@ -220,8 +290,8 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
                                     cp_communicator_, /*cp_collective_active=*/true);
         if (attn_status.OK()) {
           // Attention weights shard across ATTN_TP; CP peers own different token rows.
-          attn_status = tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0,
-                                            is_multi_token_forward, forwarding_context,
+          attn_status = tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward,
+                                            forwarding_context,
                                             /*use_attn_tp_scope=*/true);
         }
       }
@@ -265,9 +335,9 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
                                         cp_communicator_, /*cp_collective_active=*/false));
       // With CP enabled the attention weights are sharded on tp/(dp*cp), so decode-only steps must
       // also reduce over the CP ATTN_TP sub-group (V4's identical reasoning).
-      STATUS_CHECK_RETURN(tp_comm_->AllReduce(
-          reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
-          /*use_attn_tp_scope=*/cp_size_ > 1));
+      STATUS_CHECK_RETURN(tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward,
+                                              forwarding_context,
+                                              /*use_attn_tp_scope=*/cp_size_ > 1));
     }
     MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
   }
@@ -472,6 +542,8 @@ DeepSeekV41Model::DeepSeekV41Model(const RuntimeConfig& runtime_config, const in
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
 }
 
+DeepSeekV41Model::~DeepSeekV41Model() = default;
+
 Status DeepSeekV41Model::Forward(std::shared_ptr<BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
                                  HiddenUnitDeviceBuffer* hidden_unit, RunMode run_mode, size_t model_input_slot,
                                  const int64_t* prev_ring_dev, bool gpu_input_already_prepared) {
@@ -547,13 +619,27 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
     }
   }
 
+#ifdef ENABLE_KUNLUN
+  // P800 SP4 gains from 128 tokens per step.
+  constexpr size_t kSpMinTokens = 128;
+  sp_communicator_ = std::make_unique<SpCommunicator>(creation_context.runtime_config, *creation_context.base_cfg->mhc,
+                                                      creation_context.context, kSpMinTokens);
+  STATUS_CHECK_RETURN(
+      sp_communicator_->Reserve(max_token_num, creation_context.base_cfg->mhc->hc_mult * hidden_units, hidden_units));
+#endif
+
   initial_mhc_ = std::make_unique<Mhc>("", creation_context, mhc_buffers_);
 
   for (int layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= pipeline_config_.upper_layer_idx; ++layer_idx) {
     const bool is_moe = layer_idx >= first_k_dense_replace_;
-    layers_[layer_idx] = std::make_shared<DeepSeekV41DecoderLayer>(
-        layer_idx, is_moe, creation_context, model_creation_config, mhc_buffers_, dsv41_attn_buffer_, moe_buffer_,
-        shared_expert_buffer_, cp_communicator_);
+    layers_[layer_idx] =
+        std::make_shared<DeepSeekV41DecoderLayer>(layer_idx, is_moe, creation_context, model_creation_config,
+                                                  mhc_buffers_, dsv41_attn_buffer_, moe_buffer_, shared_expert_buffer_,
+#ifdef ENABLE_KUNLUN
+                                                  cp_communicator_, sp_communicator_.get());
+#else
+                                                  cp_communicator_);
+#endif
   }
 
   if (context_->global->IsSamplingNode()) {
@@ -635,7 +721,12 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
       const bool is_moe = layer_idx >= first_k_dense_replace_;
       layers_[layer_idx] = std::make_shared<DeepSeekV41DecoderLayer>(
           layer_idx, is_moe, creation_context, model_creation_config, mhc_buffers_, dsv41_attn_buffer_, moe_buffer_,
-          shared_expert_buffer_, cp_communicator_);
+          shared_expert_buffer_,
+#ifdef ENABLE_KUNLUN
+          cp_communicator_, sp_communicator_.get());
+#else
+          cp_communicator_);
+#endif
       dspark_layers_[layer_idx] = std::make_shared<DeepSeekV41DSparkLayer>(
           layer_idx, creation_context, model_creation_config, layers_[layer_idx], /*is_embed_layer=*/
           layer_idx == pipeline_config_.lower_nextn_layer_idx,                    /*is_head_layer=*/
@@ -763,6 +854,43 @@ Status DeepSeekV41Model::EnterLateLayerTail(ForwardingContext& forwarding_contex
   KLLM_LOG_DEBUG << "V4.1 enter late tail: " << tail.full_tokens << " -> " << tail.mixed_layout.token_indices.size();
   return Status();
 }
+
+#ifdef ENABLE_KUNLUN
+// Enter SP by copying this rank's contiguous token shard into the local residual buffer.
+Status DeepSeekV41Model::BeginSequenceParallel(Tensor& full, ForwardingContext& ctx, bool seed_pre) {
+  auto& sp = *sp_communicator_;
+  if (!sp.Active(full.shape[0], ctx.IsGraphCapturing())) return Status();
+  const size_t hc_mult = base_model_config_->mhc->hc_mult;
+  Tensor local = sp.InputBuffer();
+  STATUS_CHECK_RETURN(sp.ScatterToLocal(full, local));
+  // Carry over the previous sublayer's pre coefficients; the first sublayer uses identity coefficients.
+  if (seed_pre && sp.ValidRows()) {
+    CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
+    pre[0].shape = {sp.Rows(), hc_mult};
+    Tensor full_pre = pre[0];
+    Tensor local_pre = pre[0].GetView({sp.ShardRows(), hc_mult});
+    STATUS_CHECK_RETURN(sp.ScatterToLocal(full_pre, local_pre));
+  }
+  return Status();
+}
+
+// Gather the residual and matching mHC pre coefficients in full token order, then leave SP.
+Status DeepSeekV41Model::MaterializeSequenceParallel(Tensor& full) {
+  auto& sp = *sp_communicator_;
+  if (!sp.IsActive()) return Status();
+  const size_t hc_mult = base_model_config_->mhc->hc_mult;
+  STATUS_CHECK_RETURN(sp.AllGather(sp.InputBuffer(), full));
+  CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
+  Tensor local_pre = pre[0].GetView({sp.ShardRows(), hc_mult});
+  Tensor full_pre = pre[0].GetView({sp.Rows(), hc_mult});
+  STATUS_CHECK_RETURN(sp.AllGather(local_pre, full_pre));
+  // GetView keeps a separate shape; update the shared buffer's row count to match the full residual.
+  pre[0].shape = full_pre.shape;
+  sp.End();
+  return Status();
+}
+#endif
+
 Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_context,
                                               std::vector<Tensor>& residual_buffer, bool is_multi_token_forward,
                                               size_t& dspark_slot_out) {
@@ -774,6 +902,14 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
   const size_t dst_pitch = num_target_layers * hidden_bytes;
   size_t dspark_slot = 0;
   bool apply_prev_post = false;
+#ifdef ENABLE_KUNLUN
+  SpCommunicator::StepScope sp_scope(sp_communicator_.get());
+  // Tail row selection, Engram updates and DSpark capture need the full residual before this layer.
+  const auto requires_full_residual = [&](int layer_idx) {
+    return (tail && tail->prepared && layer_idx == late_layer_start_) || engram_module_.HasLayer(layer_idx) ||
+           (use_dspark && base_model_config_->dspark->dspark_target_layer_ids.count(layer_idx) > 0);
+  };
+#endif
   // A VL checkpoint also serves text-only batches: avoid the gate's mask/broadcast/select work when no image
   // row needs restoring. An unfamiliar layout retains the device mask as a conservative fallback.
   const bool engram_needs_image_mask =
@@ -783,6 +919,12 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
 
   for (int layer_idx = forwarding_context.GetPipelineConfig().lower_layer_idx;
        layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
+#ifdef ENABLE_KUNLUN
+    if (requires_full_residual(layer_idx)) {
+      KLLM_CHECK_WITH_INFO(!apply_prev_post, "Full residual reader requires completed FFN post");
+      STATUS_CHECK_RETURN(MaterializeSequenceParallel(residual_buffer[0]));
+    }
+#endif
     if (tail && tail->prepared && layer_idx == late_layer_start_) {
       STATUS_CHECK_RETURN(EnterLateLayerTail(forwarding_context, residual_buffer, dspark_slot));
     }
@@ -809,15 +951,18 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
 #ifdef ENABLE_KUNLUN
     const int next_layer = layer_idx + 1;
     // Engram, capture and row switches require completed residuals.
-    defer_post = next_layer <= forwarding_context.GetPipelineConfig().upper_layer_idx &&
-                 !engram_module_.HasLayer(next_layer) && !(tail && tail->prepared && next_layer == late_layer_start_) &&
-                 !(use_dspark && base_model_config_->dspark->dspark_target_layer_ids.count(next_layer) > 0);
+    defer_post =
+        next_layer <= forwarding_context.GetPipelineConfig().upper_layer_idx && !requires_full_residual(next_layer);
+    STATUS_CHECK_RETURN(BeginSequenceParallel(residual_buffer[0], forwarding_context, /*seed_pre=*/layer_idx != 0));
 #endif
     STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context,
                                                     apply_prev_post, defer_post));
     apply_prev_post = defer_post;
   }
 
+#ifdef ENABLE_KUNLUN
+  STATUS_CHECK_RETURN(MaterializeSequenceParallel(residual_buffer[0]));
+#endif
   dspark_slot_out = dspark_slot;
   return Status();
 }
@@ -940,17 +1085,27 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
       CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
       RestoreTailRows(pre[0], full_pre, *tail, stream);
     }
-  } else if (run_mode == RunMode::kNextN && draft_model_) {
+  } else if ((run_mode == RunMode::kNextN && draft_model_) ||
+             (run_mode == RunMode::kDSpark && !dspark_layers_.empty())) {
     forwarding_context.SetIsForwardingLayers(false);  // Don't record ForwardingLayers event
     std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
-    STATUS_CHECK_RETURN(draft_model_->ForwardLayer(residual_buffer, forwarding_context));
-  } else if (run_mode == RunMode::kDSpark && !dspark_layers_.empty()) {
-    forwarding_context.SetIsForwardingLayers(false);  // Don't record ForwardingLayers event
-    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
-    for (int layer_idx = forwarding_context.GetPipelineConfig().lower_nextn_layer_idx;
-         layer_idx <= forwarding_context.GetPipelineConfig().upper_nextn_layer_idx; ++layer_idx) {
-      STATUS_CHECK_RETURN(dspark_layers_[layer_idx]->Forward(residual_buffer, forwarding_context));
+#ifdef ENABLE_KUNLUN
+    SpCommunicator::StepScope sp_scope(sp_communicator_.get());
+    // Draft layers consume the predecessor's pre coefficients, including the
+    // first DSpark stage. Keep shards through the stages, then restore for the head.
+    STATUS_CHECK_RETURN(BeginSequenceParallel(residual_buffer[0], forwarding_context, /*seed_pre=*/true));
+#endif
+    if (run_mode == RunMode::kNextN) {
+      STATUS_CHECK_RETURN(draft_model_->ForwardLayer(residual_buffer, forwarding_context));
+    } else {
+      for (int layer_idx = forwarding_context.GetPipelineConfig().lower_nextn_layer_idx;
+           layer_idx <= forwarding_context.GetPipelineConfig().upper_nextn_layer_idx; ++layer_idx) {
+        STATUS_CHECK_RETURN(dspark_layers_[layer_idx]->Forward(residual_buffer, forwarding_context));
+      }
     }
+#ifdef ENABLE_KUNLUN
+    STATUS_CHECK_RETURN(MaterializeSequenceParallel(residual_buffer[0]));
+#endif
   }
 
   if (forwarding_context.GetForwardingBuffers()->runtime_config.enable_full_shared_expert) {

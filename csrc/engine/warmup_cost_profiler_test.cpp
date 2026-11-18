@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <set>
 #include <stdexcept>
 
@@ -34,8 +35,9 @@ class RecordingScheduleProcessor : public ScheduleProcessorInterface {
       req->output_tokens = req->input_tokens;
       req->ResetPrefillingTokens();
       auto workload = req->GetPlanningWorkload();
-      const size_t cached_tokens =
-          prefix_cached && !miss_every_batch && cache_miss_batches.count(batches.size()) == 0 ? prefix_hit_tokens : 0;
+      const size_t cached_tokens = prefix_cached && !miss_every_batch && cache_miss_batches.count(batches.size()) == 0
+                                       ? std::min(prefix_hit_tokens, req->input_tokens.size() - 1)
+                                       : 0;
       workload.prefill_start_offset = cached_tokens;
       workload.prefill_token_num = req->input_tokens.size() - cached_tokens;
       req->prefix_cache_hit_tokens = static_cast<int>(cached_tokens);
@@ -272,7 +274,7 @@ TEST_F(WarmupCostProfilerTest, DisablingEncoderReplayRestoresFullSingleBlockPref
   attention.block_token_num = 256;
   profiler_.env_->SetAttnBackendConfig(attention);
   EnableEncoderReplay(128);
-  ASSERT_EQ(profiler_.prefix_token_len_, 512u);
+  ASSERT_EQ(profiler_.prefix_token_len_, 0u);
   CacheManagerConfig cache_config;
   ASSERT_TRUE(profiler_.env_->GetCacheManagerConfig(cache_config).OK());
   cache_config.enable_swa_encoder_replay = false;
@@ -326,50 +328,55 @@ TEST_F(WarmupCostProfilerTest, FixedDraftPassMustFitEvenForNarrowTargetQueries) 
   EXPECT_EQ(profiler_.next_tail_id_, next_tail);
 }
 
-TEST_F(WarmupCostProfilerTest, EncoderReplayAcceptsWindowAdjustedPrefixHits) {
+TEST_F(WarmupCostProfilerTest, EncoderReplayProfilesWithoutCachedPrefix) {
   EnableEncoderReplay(128);
   processor_->prefix_hit_tokens = 384;
   processor_->prefix_cached = false;
   ASSERT_TRUE(profiler_.Profile().OK());
   EXPECT_EQ(processor_->batches.size(), 81);
   EXPECT_EQ(profiler_.GetCostTable().Values().size(), 16);
-  EXPECT_EQ(processor_->batches[1].front().query_tokens, 129);
+  EXPECT_EQ(profiler_.prefix_token_len_, 0u);
+  EXPECT_EQ(profiler_.expected_prefix_hit_tokens_, 0u);
+  EXPECT_EQ(processor_->batches.front().front().query_tokens, 1u);
+  EXPECT_EQ(processor_->batches[1].front().query_tokens, 1u);
 }
 
-TEST_F(WarmupCostProfilerTest, EncoderReplayRoundsSkipDownToBlockBoundary) {
+TEST_F(WarmupCostProfilerTest, EncoderReplayZeroPrefixSupportsUnalignedWindows) {
   EnableEncoderReplay(129);
   processor_->prefix_hit_tokens = 368;
   ASSERT_TRUE(profiler_.ProfileOnePoint(1, 1).OK());
   EXPECT_EQ(processor_->batches.size(), 5);
   EXPECT_EQ(profiler_.GetCostTable().Values().size(), 1);
+  EXPECT_EQ(profiler_.prefix_token_len_, 0u);
+  EXPECT_EQ(processor_->batches.front().front().query_tokens, 1u);
 }
 
-TEST_F(WarmupCostProfilerTest, EncoderReplayStillRetriesColdPrefixMisses) {
+TEST_F(WarmupCostProfilerTest, EncoderReplayZeroPrefixDoesNotRetryColdRequests) {
   EnableEncoderReplay(128);
   processor_->prefix_hit_tokens = 384;
-  processor_->cache_miss_batches = {0};
+  processor_->miss_every_batch = true;
   ASSERT_TRUE(profiler_.ProfileOnePoint(1, 1).OK());
-  EXPECT_EQ(processor_->batches.size(), 6);
+  EXPECT_EQ(processor_->batches.size(), 5);
   EXPECT_EQ(profiler_.GetCostTable().Values().size(), 1);
 }
 
-TEST_F(WarmupCostProfilerTest, EncoderReplayRejectsPartialPrefixHits) {
-  EnableEncoderReplay(128);
-  processor_->prefix_hit_tokens = 368;
-  ASSERT_TRUE(profiler_.ProfileOnePoint(1, 1).OK());
-  EXPECT_EQ(processor_->batches.size(), 8);
-  EXPECT_TRUE(profiler_.GetCostTable().Empty());
-}
-
-TEST_F(WarmupCostProfilerTest, EncoderReplayPrefixMustExceedSlidingWindow) {
+TEST_F(WarmupCostProfilerTest, EncoderReplayZeroPrefixSupportsSmallSequenceLimits) {
   BatchSchedulerConfig config;
   ASSERT_TRUE(profiler_.env_->GetBatchSchedulerConfig(config).OK());
-  config.max_token_len = 261;  // The sequence limit leaves no room to grow the prefix beyond 256.
+  config.max_token_len = config.max_decode_tokens_per_req + 1;
   profiler_.env_->SetBatchSchedulerConfig(config);
-  EXPECT_THROW(EnableEncoderReplay(256), std::runtime_error);
+  ASSERT_NO_THROW(EnableEncoderReplay(256));
+  ASSERT_TRUE(profiler_.ProfileOnePoint(1, 4).OK());
+  EXPECT_EQ(profiler_.GetCostTable().Values().size(), 1u);
 }
 
-TEST_F(WarmupCostProfilerTest, EncoderReplayDefaultPrefixSupportsEffective256TokenBlocks) {
+TEST_F(WarmupCostProfilerTest, EncoderReplayZeroPrefixProfilesThroughBatch128) {
+  BatchSchedulerConfig config;
+  ASSERT_TRUE(profiler_.env_->GetBatchSchedulerConfig(config).OK());
+  config.max_batch_size = 128;
+  config.max_decode_tokens_per_req = 6;
+  config.max_step_token_num = 12288;
+  profiler_.env_->SetBatchSchedulerConfig(config);
   AttnBackendConfig attention;
   attention.block_token_num = 256;
   profiler_.env_->SetAttnBackendConfig(attention);
@@ -377,15 +384,28 @@ TEST_F(WarmupCostProfilerTest, EncoderReplayDefaultPrefixSupportsEffective256Tok
   processor_->prefix_hit_tokens = 256;
   processor_->prefix_cached = false;
   ASSERT_TRUE(profiler_.Profile().OK());
-  EXPECT_EQ(profiler_.prefix_token_len_, 512u);
-  EXPECT_EQ(profiler_.expected_prefix_hit_tokens_, 256u);
-  EXPECT_EQ(processor_->batches.size(), 81);
-  EXPECT_EQ(profiler_.GetCostTable().Values().size(), 16);
-  EXPECT_EQ(processor_->batches[1].front().input_tokens.size(), 513u);
-  EXPECT_EQ(processor_->batches[1].front().query_tokens, 257u);
+  EXPECT_EQ(profiler_.prefix_token_len_, 0u);
+  EXPECT_EQ(profiler_.expected_prefix_hit_tokens_, 0u);
+  EXPECT_EQ(processor_->batches.size(), 271u);
+  EXPECT_EQ(profiler_.GetCostTable().Values().size(), 54u);
+  EXPECT_EQ(processor_->batches[1].front().input_tokens.size(), 1u);
+  int64_t ns = 0;
+  for (size_t batch : {64u, 96u, 128u}) {
+    for (size_t width = 1; width <= 6; ++width) {
+      EXPECT_TRUE(profiler_.GetCostTable().Get(batch, batch * width, ns));
+    }
+  }
+  size_t queries = 0;
+  for (const auto& shape : processor_->batches.back()) {
+    EXPECT_EQ(shape.input_tokens.size(), 1u);
+    EXPECT_EQ(shape.drafts.size(), 5u);
+    EXPECT_EQ(shape.sampling_rows, 6u);
+    queries += shape.query_tokens;
+  }
+  EXPECT_EQ(queries, 768u);
 }
 
-TEST_F(WarmupCostProfilerTest, EncoderReplayDefaultPrefixMustExceedActualBlockSize) {
+TEST_F(WarmupCostProfilerTest, EncoderReplayZeroPrefixSupportsLargeCacheBlocks) {
   BatchSchedulerConfig config;
   ASSERT_TRUE(profiler_.env_->GetBatchSchedulerConfig(config).OK());
   config.max_token_len = 2048;
@@ -393,20 +413,22 @@ TEST_F(WarmupCostProfilerTest, EncoderReplayDefaultPrefixMustExceedActualBlockSi
   AttnBackendConfig attention;
   attention.block_token_num = 512;
   profiler_.env_->SetAttnBackendConfig(attention);
-  EXPECT_THROW(EnableEncoderReplay(128), std::runtime_error);
+  ASSERT_NO_THROW(EnableEncoderReplay(128));
+  EXPECT_EQ(profiler_.prefix_token_len_, 0u);
+  ASSERT_TRUE(profiler_.ProfileOnePoint(1, 4).OK());
+  EXPECT_EQ(profiler_.GetCostTable().Values().size(), 1u);
 }
 
-TEST_F(WarmupCostProfilerTest, TokenBudgetIncludesReplayWindowAndAppendedDrafts) {
+TEST_F(WarmupCostProfilerTest, ZeroPrefixBudgetChecksTargetAndFixedDraftQueries) {
   BatchSchedulerConfig config;
   ASSERT_TRUE(profiler_.env_->GetBatchSchedulerConfig(config).OK());
-  config.max_step_token_num = 2 * 128 + 6;
-  config.max_token_len = 261;
+  config.max_step_token_num = 6;
   profiler_.env_->SetBatchSchedulerConfig(config);
   EnableEncoderReplay(128);
   processor_->prefix_hit_tokens = 128;
   processor_->cache_miss_batches = {0};
   ASSERT_TRUE(profiler_.ProfileOnePoint(2, 6).OK());
-  ASSERT_EQ(processor_->batches.size(), 6u);
+  ASSERT_EQ(processor_->batches.size(), 5u);
   size_t cached_queries = 0;
   for (const auto& shape : processor_->batches.back()) cached_queries += shape.query_tokens;
   EXPECT_EQ(cached_queries, config.max_step_token_num);
@@ -414,25 +436,29 @@ TEST_F(WarmupCostProfilerTest, TokenBudgetIncludesReplayWindowAndAppendedDrafts)
 
   const size_t next_tail = profiler_.next_tail_id_;
   ASSERT_TRUE(profiler_.ProfileOnePoint(2, 7).OK());
-  EXPECT_EQ(processor_->batches.size(), 6u);
+  EXPECT_EQ(processor_->batches.size(), 5u);
   EXPECT_EQ(profiler_.next_tail_id_, next_tail);
   EXPECT_EQ(profiler_.GetCostTable().Values().size(), 1u);
+  // Three one-token target queries fit, but their fixed three-token draft pass does not.
+  ASSERT_TRUE(profiler_.ProfileOnePoint(3, 3).OK());
+  EXPECT_EQ(processor_->batches.size(), 5u);
+  EXPECT_EQ(profiler_.next_tail_id_, next_tail);
 }
 
 TEST_F(WarmupCostProfilerTest, OverCapacityPointsAreSkippedWithoutAbortingSweep) {
   BatchSchedulerConfig config;
   ASSERT_TRUE(profiler_.env_->GetBatchSchedulerConfig(config).OK());
-  config.max_step_token_num = 2 * 128 + 4;
-  config.max_token_len = 261;
+  config.max_step_token_num = 6;
   profiler_.env_->SetBatchSchedulerConfig(config);
   EnableEncoderReplay(128);
   processor_->prefix_hit_tokens = 128;
   ASSERT_TRUE(profiler_.Profile().OK());
-  EXPECT_EQ(processor_->batches.size(), 31u);  // Warmup plus six measured points with five rounds each.
-  EXPECT_EQ(profiler_.GetCostTable().Values().size(), 6u);
+  EXPECT_EQ(processor_->batches.size(), 36u);  // Warmup plus seven measured points with five rounds each.
+  EXPECT_EQ(profiler_.GetCostTable().Values().size(), 7u);
   int64_t ns = 0;
   EXPECT_TRUE(profiler_.GetCostTable().Get(2, 4, ns));
-  EXPECT_FALSE(profiler_.GetCostTable().Get(2, 6, ns));
+  EXPECT_TRUE(profiler_.GetCostTable().Get(2, 6, ns));
+  EXPECT_FALSE(profiler_.GetCostTable().Get(2, 8, ns));
   EXPECT_FALSE(profiler_.GetCostTable().Get(4, 4, ns));
 }
 

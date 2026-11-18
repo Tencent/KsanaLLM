@@ -71,33 +71,23 @@ void WarmupCostProfiler::Init(std::shared_ptr<ScheduleProcessorInterface> schedu
   KLLM_CHECK(env_->GetCacheManagerConfig(cache_config).OK());
   const bool encoder_replay = cache_config.enable_swa_encoder_replay && cache_config.sliding_window_size > 0;
 
-  // Keep the sampling prefix internal, block-aligned, and within the sequence limit.
+  // Keep the sampling prefix internal and within the sequence limit.
   KLLM_CHECK(block_token_num_ > 0);
-  KLLM_CHECK_WITH_INFO(batch_scheduler_config.max_token_len > max_decode_tokens_per_req_ &&
-                           batch_scheduler_config.max_token_len - max_decode_tokens_per_req_ - 1 >= block_token_num_,
-                       "DSpark cost profiling requires room for a cached prefix block and a draft block");
+  KLLM_CHECK_WITH_INFO(batch_scheduler_config.max_token_len > max_decode_tokens_per_req_,
+                       "DSpark cost profiling requires room for a draft block");
   const size_t max_prefix_tokens = batch_scheduler_config.max_token_len - max_decode_tokens_per_req_ - 1;
   if (encoder_replay) {
-    // Replay must leave a nonzero cached skip before the rebuilt SWA window.
-    constexpr size_t kReplayPrefixTokens = 512;
-    KLLM_CHECK_WITH_INFO(
-        max_prefix_tokens >= 2 * block_token_num_,
-        "DSpark encoder-replay cost profiling requires room for two cached prefix blocks and a draft block");
-    prefix_token_len_ = std::min(kReplayPrefixTokens, max_prefix_tokens) / block_token_num_ * block_token_num_;
-    KLLM_CHECK(prefix_token_len_ > block_token_num_);
+    // An uncached short-context proxy avoids rebuilding the SWA window for every profiling request.
+    prefix_token_len_ = 0;
   } else {
+    KLLM_CHECK_WITH_INFO(max_prefix_tokens >= block_token_num_,
+                         "DSpark cost profiling requires room for a cached prefix block and a draft block");
     // A single cached block suffices without replay; retain the original 256-token default.
     constexpr size_t kDefaultPrefixTokens = 256;
     prefix_token_len_ = std::min(std::max(kDefaultPrefixTokens, block_token_num_), max_prefix_tokens) /
                         block_token_num_ * block_token_num_;
   }
   expected_prefix_hit_tokens_ = prefix_token_len_;
-  if (encoder_replay) {
-    KLLM_CHECK(prefix_token_len_ > cache_config.sliding_window_size);
-    // Encoder replay reports the skip before the rebuilt SWA window, rather than the full FA hit.
-    expected_prefix_hit_tokens_ =
-        (prefix_token_len_ - cache_config.sliding_window_size) / block_token_num_ * block_token_num_;
-  }
   KLLM_CHECK_WITH_INFO(prefix_token_len_ + kStepGenerateTokenNum <= max_step_token_num_,
                        "DSpark cost profiling requires room for the initial prefix warmup");
 
@@ -176,9 +166,8 @@ Status WarmupCostProfiler::RunBatch(size_t batch_size, size_t total_decode_token
   result.prefix_cached = true;
   for (const auto& req : requests) {
     STATUS_CHECK_RETURN(req->finish_status);
-    // A zero skip cannot distinguish an encoder replay hit from a cold prefix; discard both conservatively.
-    result.prefix_cached &= expected_prefix_hit_tokens_ > 0 &&
-                            static_cast<size_t>(req->prefix_cache_hit_tokens) == expected_prefix_hit_tokens_;
+    // Zero-prefix profiling intentionally needs no cache hit; cold nonzero prefixes are still discarded.
+    result.prefix_cached &= static_cast<size_t>(req->prefix_cache_hit_tokens) == expected_prefix_hit_tokens_;
   }
   return Status();
 }

@@ -31,7 +31,9 @@ class CompressorV41 {
   //   - kv_compressed_output: [total_tokens, head_dim] (token layout);
   //     holds the published pre-RoPE latent for the indexer's wk.
   Status Forward(const Tensor& x, const Tensor& workspace, Tensor& kv_compressed_output,
-                 ForwardingContext& forwarding_context);
+                 ForwardingContext& forwarding_context, const Tensor* projected_input = nullptr);
+
+  Status Project(const Tensor& x, Tensor& output) { return proj_->Forward(x, output); }
 
  private:
   const int local_layer_idx_;

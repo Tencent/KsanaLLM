@@ -73,7 +73,7 @@ CompressorV41::CompressorV41(int layer_idx, const LayerCreationContext& creation
 // ─────────────────────────────────────────────────────────────────────────────
 
 Status CompressorV41::Forward(const Tensor& x, const Tensor& workspace, Tensor& kv_compressed_output,
-                              ForwardingContext& forwarding_context) {
+                              ForwardingContext& forwarding_context, const Tensor* projected_input) {
   const int rank = forwarding_context.GetCurrentRank();
   PROFILE_EVENT_SCOPE(compressor_v41_forward, "compressor_v41_forward", rank);
 
@@ -93,8 +93,11 @@ Status CompressorV41::Forward(const Tensor& x, const Tensor& workspace, Tensor& 
 
     // Step 1: proj_out = wkv_proj_(x)
     // Input: x [T, hidden_dim], Output: proj_out [T, head_dim]
-    Tensor proj_out = workspace.GetView({total_tokens, head_dim_}, workspace_offset);
-    STATUS_CHECK_RETURN(proj_->Forward(x, proj_out));
+    Tensor proj_out =
+        projected_input ? *projected_input : workspace.GetView({total_tokens, head_dim_}, workspace_offset);
+    if (!projected_input) {
+      STATUS_CHECK_RETURN(proj_->Forward(x, proj_out));
+    }
 
     // Step 2: kv_compressed_output = C1(proj_out)
     // RMSNorm + latent publish + RoPE tail + compressed-KV store.
@@ -124,9 +127,12 @@ Status CompressorV41::Forward(const Tensor& x, const Tensor& workspace, Tensor& 
 
     // Step 1: kv_score = wkv_gate_proj_(x)
     // Input: x [T, hidden_dim], Output: kv_score [T, 2 * head_dim]
-    Tensor kv_score_input = workspace.GetView({total_tokens, 2 * head_dim_}, workspace_offset);
+    Tensor kv_score_input =
+        projected_input ? *projected_input : workspace.GetView({total_tokens, 2 * head_dim_}, workspace_offset);
     workspace_offset += kv_score_input.GetElementNumber();
-    STATUS_CHECK_RETURN(proj_->Forward(x, kv_score_input));
+    if (!projected_input) {
+      STATUS_CHECK_RETURN(proj_->Forward(x, kv_score_input));
+    }
 
     // Step 2: Convert the projection to the compressor dtype.
     if (compressor_dtype_ == TYPE_FP32) {

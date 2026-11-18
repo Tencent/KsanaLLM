@@ -111,14 +111,6 @@ if(WITH_STANDALONE_TEST)
       SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/glm5_next_weight_loader_test.cpp ${MODEL_TEST_MAIN}
       DEPS ${MODELS_TEST_DEPS}
       LIBS ${EAGLE3_DRAFT_TEST_LIBS})
-    # CUDA registers this suite in its architecture-specific block below.
-    # Kunlun also needs the real builder/fixture tests for device kpool metas.
-    if(WITH_KUNLUN)
-      cpp_test(glm5_next_attention_meta_builder_test
-        SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/attention_meta/glm5_next_attention_meta_builder_test.cpp ${MODEL_TEST_MAIN}
-        DEPS ${MODELS_TEST_DEPS}
-        LIBS ${EAGLE3_DRAFT_TEST_LIBS})
-    endif()
     # w8a8_klx method tests: load/split/merge run on host tensors plus device copies, so they need
     # a device context but no model directory. Built on both CUDA and Kunlun.
     cpp_test(w8a8_klx_method_test
@@ -129,6 +121,16 @@ if(WITH_STANDALONE_TEST)
   if(WITH_CUDA)
     cpp_test(fake_weight_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/fake_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(cp_communicator_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/communicator/cp_communicator_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  endif()
+  if(WITH_KUNLUN)
+    cpp_test(glm5_next_attention_meta_builder_test
+      SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/attention_meta/glm5_next_attention_meta_builder_test.cpp ${MODEL_TEST_MAIN}
+      DEPS ${MODELS_TEST_DEPS}
+      LIBS ${EAGLE3_DRAFT_TEST_LIBS})
+    cpp_test(sp_communicator_test
+      SRCS ${PROJECT_SOURCE_DIR}/csrc/models/communicator/sp_communicator_test.cpp ${MODEL_TEST_MAIN}
+      DEPS ${MODELS_TEST_DEPS}
+      LIBS ${MODELS_TEST_LIBS})
   endif()
   cpp_test(qwen3_5_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5/qwen3_5_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(qwen3_5_moe_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5_moe/qwen3_5_moe_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

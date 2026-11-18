@@ -3,12 +3,26 @@
 ===============================================================================*/
 
 #include <c10/util/BFloat16.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <csignal>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <thread>
 #include <vector>
+
+#ifdef ENABLE_KUNLUN
+#  include "device/kunlun/kunlun_device_context_impl.h"
+#else
+#  include "device/nvidia/nvidia_device_context_impl.h"
+#endif
 
 #include "executor/inflight_resource.h"
 #include "helpers/block_cache_layout_helper.h"
@@ -31,6 +45,60 @@ constexpr DataType kCompressorStateType = TYPE_FP32;
 constexpr DataType kCompressorStateType = TYPE_BF16;
 #endif
 
+// Re-exec each rank so neither backend inherits an initialized device runtime from
+// the parent. Keep the parent alive: BKCL's UID bootstrap server lives here.
+void RunCpTestRanks() {
+#ifdef ENABLE_KUNLUN
+  const std::array<BKCLUniqueId, 4> ids = {GenerateBKCLUniqueID(), GenerateBKCLUniqueID(), GenerateBKCLUniqueID(),
+                                           GenerateBKCLUniqueID()};
+#else
+  const std::array<ncclUniqueId, 1> ids = {GenerateNCCLUniqueID()};
+#endif
+  char uid_path[] = "/tmp/ksana-dsv41-mqa-cp-XXXXXX";
+  const int fd = mkstemp(uid_path);
+  ASSERT_GE(fd, 0);
+  close(fd);
+  {
+    std::ofstream file(uid_path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(ids.data()), sizeof(ids));
+    ASSERT_TRUE(file.good());
+  }
+  std::vector<pid_t> children;
+  for (int rank = 0; rank < 2; ++rank) {
+    const std::string rank_text = std::to_string(rank);
+    const pid_t pid = fork();
+    if (pid == 0) {
+      setenv("KLLM_DSV41_TEST_CP_RANK", rank_text.c_str(), 1);
+      setenv("KLLM_DSV41_TEST_CP_UIDS", uid_path, 1);
+      execl("/proc/self/exe", "module_dsv41_mqa_test", "--gtest_filter=Dsv41MqaTest.ForwardCpSwaMatchesCpuReference",
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+    EXPECT_GT(pid, 0);
+    if (pid < 0) break;
+    children.push_back(pid);
+  }
+  // A missed collective must fail the test instead of hanging the suite.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  for (pid_t pid : children) {
+    int status = 0;
+    pid_t result = 0;
+    while ((result = waitpid(pid, &status, WNOHANG)) == 0 && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (result == 0) {
+      kill(pid, SIGKILL);
+      result = waitpid(pid, &status, 0);
+      ADD_FAILURE() << "CP rank timed out";
+    }
+    EXPECT_EQ(result, pid);
+    EXPECT_TRUE(WIFEXITED(status)) << "CP rank terminated with status " << status;
+    if (WIFEXITED(status)) {
+      EXPECT_EQ(WEXITSTATUS(status), 0);
+    }
+  }
+  std::filesystem::remove(uid_path);
+}
+
 c10::BFloat16 HiddenValue(size_t position, size_t channel) {
   const size_t i = position * 512 + channel;
   return static_cast<c10::BFloat16>(1.0f / (i % 97 * 0.1f + 1.0f) * (i % 3 == 0 ? -1.0f : 1.0f));
@@ -39,7 +107,7 @@ c10::BFloat16 HiddenValue(size_t position, size_t channel) {
 class Dsv41MqaTestWeight : public BaseWeight {
  public:
   Dsv41MqaTestWeight(const RuntimeConfig& runtime, std::shared_ptr<Context> context)
-      : BaseWeight(runtime, 0, context) {}
+      : BaseWeight(runtime, context->device->GetDeviceId(), context) {}
 
   Tensor GetModelWeights(const std::string& name) override {
     return weights_map_.count(name) ? weights_map_.at(name) : Tensor();
@@ -108,7 +176,7 @@ class Dsv41MqaTestModel : public CommonModel {
 
   Dsv41MqaTestModel(const RuntimeConfig& runtime, std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> weights,
                     std::shared_ptr<BaseModelCacheLayout> layout)
-      : CommonModel(runtime, 0, context) {
+      : CommonModel(runtime, context->device->GetDeviceId(), context) {
     ModelRunConfig run;
     run.position_encoding = PositionEncoding::ROPE;
     InitRunConfig(run, weights, layout);
@@ -128,7 +196,8 @@ class Dsv41MqaTestModel : public CommonModel {
 
   Status LayerForward(ForwardingContext&, RunMode = RunMode::kMain) override { return Status(); }
 
-  Status Run(const std::vector<ForwardRequest>& requests, std::vector<float>& output) {
+  Status Run(const std::vector<ForwardRequest>& requests, std::vector<float>& output,
+             std::shared_ptr<CpCommunicator> cp = nullptr, bool cp_collective_active = false) {
     auto& input = *forwarding_context_->GetModelInput();
     input.ParseFromRequests(requests);
     StreamSynchronize(context_->device->GetH2DStream());
@@ -150,28 +219,54 @@ class Dsv41MqaTestModel : public CommonModel {
              input.dp_multi_token_request_max_prefix_tokens,
              input.dp_multi_token_request_max_new_tokens};
 
-    CREATE_BUFFER_SCOPE(hidden, forwarding_context_->buffers_->hidden_buffer_0);
-    CREATE_BUFFER_SCOPE(reduce, forwarding_context_->buffers_->shared_buffer);
+    CREATE_BUFFER_SCOPE(hidden, forwarding_context_->GetForwardingBuffers()->hidden_buffer_0);
+    CREATE_BUFFER_SCOPE(reduce, forwarding_context_->GetForwardingBuffers()->shared_buffer);
     hidden[0].shape = {input.input_ids.shape[0], 512};
     hidden[0].dtype = TYPE_BF16;
-    std::vector<c10::BFloat16> host(hidden[0].GetElementNumber());
+    std::vector<c10::BFloat16> host;
     std::vector<const ForwardRequest*> ordered(input.GetFlashMeta().dp_reqs.begin(),
                                                input.GetFlashMeta().dp_reqs.end());
     for (const auto& meta : input.GetPagedMetas())
       ordered.insert(ordered.end(), meta->dp_reqs.begin(), meta->dp_reqs.end());
-    size_t row = 0;
     for (const auto* request : ordered) {
       const size_t prefix = request->forwarding_tokens->size() - request->GetInputIdsLength();
-      for (size_t t = 0; t < request->GetInputIdsLength(); ++t, ++row)
-        for (size_t d = 0; d < 512; ++d) host[row * 512 + d] = HiddenValue(prefix + t, d);
+      for (size_t t = 0; t < request->GetInputIdsLength(); ++t)
+        for (size_t d = 0; d < 512; ++d) host.push_back(HiddenValue(prefix + t, d));
     }
-    EXPECT_EQ(row, hidden[0].shape[0]);
-    Memcpy(hidden[0].GetPtr<void>(), host.data(), hidden[0].GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
-    STATUS_CHECK_RETURN(mqa_->Forward(hidden, reduce, *forwarding_context_));
+    if (cp && !input.GetFlashMeta().dp_reqs.empty()) {
+      // Mirror DecoderLayer's scatter before entering MQA; decode rows remain local.
+      std::vector<c10::BFloat16> local;
+      for (int position : input.GetFlashMeta().local_abs_positions)
+        local.insert(local.end(), host.begin() + position * 512, host.begin() + (position + 1) * 512);
+      size_t prefill_rows = 0;
+      for (const auto* request : input.GetFlashMeta().dp_reqs) prefill_rows += request->GetInputIdsLength();
+      local.insert(local.end(), host.begin() + prefill_rows * 512, host.end());
+      host = std::move(local);
+    }
+    struct ContextTokensGuard {
+      ModelInput& input;
+      size_t full_context_tokens;
+      ~ContextTokensGuard() { input.dp_context_tokens = full_context_tokens; }
+    } guard{input, input.dp_context_tokens};
+    if (cp_collective_active) {
+      input.dp_context_tokens = input.GetFlashMeta().local_abs_positions.size();
+      hidden[0].shape[0] = input.dp_context_tokens + input.dp_decode_tokens;
+    }
+    const size_t output_rows = hidden[0].shape[0];
+    {
+      // The decoder's pre-attention path normally gives hidden1 its logical shape.
+      CREATE_BUFFER_SCOPE(scratch, forwarding_context_->GetForwardingBuffers()->hidden_buffer_1);
+      scratch[0].shape = hidden[0].shape;
+      scratch[0].dtype = TYPE_BF16;
+    }
+    EXPECT_EQ(host.size(), hidden[0].GetElementNumber());
+    if (!host.empty()) Memcpy(hidden[0].GetPtr<void>(), host.data(), hidden[0].GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    STATUS_CHECK_RETURN(mqa_->Forward(hidden, reduce, *forwarding_context_, cp, cp_collective_active));
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
-    EXPECT_EQ(hidden[0].shape, (std::vector<size_t>{input.input_ids.shape[0], 512}));
-    host.resize(hidden[0].GetElementNumber());
-    Memcpy(host.data(), hidden[0].GetPtr<void>(), hidden[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    const Tensor& result = forwarding_context_->GetModelCommunicator() ? reduce[0] : hidden[0];
+    EXPECT_EQ(result.shape, (std::vector<size_t>{output_rows, 512}));
+    host.resize(result.GetElementNumber());
+    if (!host.empty()) Memcpy(host.data(), result.GetPtr<void>(), result.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
     output.resize(host.size());
     float max_abs = 0.0f;
     for (size_t i = 0; i < host.size(); ++i) {
@@ -179,7 +274,9 @@ class Dsv41MqaTestModel : public CommonModel {
       EXPECT_TRUE(std::isfinite(output[i])) << "element " << i;
       max_abs = std::max(max_abs, std::fabs(output[i]));
     }
-    EXPECT_GT(max_abs, 1e-3f);
+    if (!host.empty()) {
+      EXPECT_GT(max_abs, 1e-3f);
+    }
     return Status();
   }
 
@@ -191,7 +288,7 @@ class Dsv41MqaTest : public testing::Test {
  protected:
   // Initialise environment / block manager / cache for a specific compress_ratio (0, 1 or 2).
   // Replaces the usual SetUp() since cache layout depends on compress_ratios.
-  void InitWithRatio(uint32_t compress_ratio, DataType state_dtype = kCompressorStateType) {
+  void InitWithRatio(uint32_t compress_ratio, DataType state_dtype = kCompressorStateType, size_t cp_size = 1) {
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / "../../../examples/ksana_llm_deepseekv2.yaml";
@@ -200,12 +297,12 @@ class Dsv41MqaTest : public testing::Test {
     AttentionBackendManager::GetInstance()->Initialize();
     const auto& env = Singleton<Environment>::GetInstance();
     context = std::make_shared<Context>();
-    context->global.reset(new GlobalContext(1, 1, 1, env));
+    context->global.reset(new GlobalContext(cp_size, 1, 1, env, cp_size));
     context->global->InitDistributedConfig();
 
-    context->device = std::make_shared<DeviceContext>(1);
+    context->device = std::make_shared<DeviceContext>(cp_size);
 #ifdef ENABLE_CUDA
-    context->device->ext->InitNcclParam(GenerateNCCLUniqueID());
+    if (cp_size == 1) context->device->ext->InitNcclParam(GenerateNCCLUniqueID());
 #endif
 
     ASSERT_TRUE(env->ParseConfig(config_path,
@@ -280,6 +377,10 @@ class Dsv41MqaTest : public testing::Test {
     runtime_config.max_seq_len = 32;
     runtime_config.max_step_token_num = 32;
     runtime_config.enable_prefix_caching = true;
+    runtime_config.parallel_basic_config.tensor_parallel_size = cp_size;
+    runtime_config.parallel_basic_config.attn_tensor_parallel_size = cp_size;
+    runtime_config.parallel_basic_config.attn_data_parallel_size = 1;
+    runtime_config.parallel_basic_config.attn_cp_size = cp_size;
 #ifdef ENABLE_KUNLUN
     runtime_config.attn_backend_config.kv_cache_dtype = TYPE_BF16;
 #else
@@ -288,7 +389,7 @@ class Dsv41MqaTest : public testing::Test {
     // CUDA attention requires a supported SWA page size; C2 compression gives 128 tokens per compressed page.
     runtime_config.attn_backend_config.block_token_num = 256;
     runtime_config.compressor_config.state_dtype = state_dtype;
-    env->schedule_config_parser_.runtime_config_ = runtime_config;
+    env->SetRuntimeConfig(runtime_config);
 
     env->SetBaseModelConfig(model_config);
     block_cache_layout_ = GetTestModelCacheLayout(env);
@@ -302,12 +403,12 @@ class Dsv41MqaTest : public testing::Test {
     env->SetBlockManagerConfig(block_manager_config);
 
     env->GetRuntimeConfig(runtime_config);
-    env->schedule_config_parser_.runtime_config_ = runtime_config;
+    env->SetRuntimeConfig(runtime_config);
 
     env->GetPipelineConfig(pipeline_config);
 
     BlockAllocatorGroupConfig group_0_config;
-    group_0_config.devices = {0};
+    for (size_t rank = 0; rank < cp_size; ++rank) group_0_config.devices.push_back(rank);
     group_0_config.device_block_num = block_manager_config.device_allocator_config.blocks_num;
     group_0_config.host_block_num = block_manager_config.host_allocator_config.blocks_num;
     group_0_config.block_size = block_manager_config.device_allocator_config.block_size;
@@ -339,11 +440,12 @@ class Dsv41MqaTest : public testing::Test {
     forward.input_refit_embedding = &embedding_slice;
 
     std::vector<int> block_ids;
-    engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(1, block_ids);
-    executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs);
+    const int rank = context->device->GetDeviceId();
+    engine_block_group->GetDeviceBlockAllocator(rank)->AllocateBlocks(1, block_ids);
+    executor_block_group->GetDeviceBlockAllocator(rank)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs);
     forward.atb_kv_cache_base_blk_ids.clear();
     BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), block_ids,
-                             forward.atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
+                             forward.atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(rank));
     forward.req_id = next_request_id_++;
     forward.swa_block_base_addr = swa_pool_.GetPtr<void>();
     forward.swa_pool_block_num = 4;
@@ -432,6 +534,109 @@ TEST_F(Dsv41MqaTest, ForwardC2) { CheckPrefillDecode(2); }
 #ifdef ENABLE_CUDA
 TEST_F(Dsv41MqaTest, ForwardC2Fp32State) { CheckPrefillDecode(2, TYPE_FP32); }
 #endif
+
+TEST_F(Dsv41MqaTest, ForwardCpSwaMatchesCpuReference) {
+  const char* rank_env = std::getenv("KLLM_DSV41_TEST_CP_RANK");
+  if (rank_env == nullptr) {
+    int device_count = 0;
+    GetDeviceCount(&device_count);
+    if (device_count < 2) GTEST_SKIP() << "CP test requires two visible devices";
+    RunCpTestRanks();
+    return;
+  }
+  const int rank = std::stoi(rank_env);
+  ASSERT_GE(rank, 0);
+  ASSERT_LT(rank, 2);
+  SetDevice(rank);
+  InitWithRatio(0, kCompressorStateType, /*cp_size=*/2);
+  ASSERT_FALSE(HasFatalFailure());
+  const char* uid_path = std::getenv("KLLM_DSV41_TEST_CP_UIDS");
+  ASSERT_NE(uid_path, nullptr);
+#ifdef ENABLE_KUNLUN
+  std::array<BKCLUniqueId, 4> ids;
+#else
+  std::array<ncclUniqueId, 1> ids;
+#endif
+  std::ifstream file(uid_path, std::ios::binary);
+  ASSERT_TRUE(file.read(reinterpret_cast<char*>(ids.data()), sizeof(ids)));
+#ifdef ENABLE_KUNLUN
+  context->device->ext->InitBkclParam(ids[0], {ids[1]}, {ids[2], ids[3]}, /*attn_tp_size=*/1, /*cp_size=*/2);
+#else
+  context->device->ext->InitNcclParam(ids[0], /*attn_tp_size=*/1, /*cp_size=*/2);
+#endif
+  auto cp = std::make_shared<CpCommunicator>(runtime_config, context);
+  cp->Reserve(2, runtime_config.max_step_token_num, 8 * 512);
+  auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
+  weight->Init(0, /*zero_query=*/true);
+  auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  auto inflight = std::make_shared<InflightResourceManager>();
+  auto slots = std::make_shared<CompressorSlotResource>();
+  slots->Init(runtime_config);
+  inflight->RegisterResource("compressor_slot", slots);
+  model->SetInflightResourceManager(inflight.get());
+#ifndef ENABLE_KUNLUN
+  ASSERT_TRUE(model->forwarding_context_->GetModelInput()
+                  ->shared_attention_meta->GetMqaV41()
+                  ->ResolveSwaBasePointers(swa_pool_.GetPtr<void>(), 4)
+                  .OK());
+#endif
+  // Q=0 and sink=0: each causal value and the sink have equal probability.
+  // wo_a only selects non-RoPE channels, so their CPU reference is the normalized
+  // KV sum divided by (position + 2), including the sink's zero value.
+  auto check_output = [&](const std::vector<float>& output, const std::vector<int>& positions) {
+    ASSERT_EQ(output.size(), positions.size() * 512);
+    for (size_t row = 0; row < positions.size(); ++row) {
+      const int position = positions[row];
+      std::vector<float> expected(64, 0.0f);
+      for (int p = 0; p <= position; ++p) {
+        float squares = 0.0f;
+        for (size_t d = 0; d < 512; ++d) {
+          const float x = static_cast<float>(HiddenValue(p, d));
+          squares += x * x;
+        }
+        const float inv_rms = 1.0f / std::sqrt(squares / 512 + model_config->layernorm_eps);
+        for (size_t d = 0; d < expected.size(); ++d)
+          expected[d] += static_cast<float>(HiddenValue(p, d)) * inv_rms / (position + 2);
+      }
+      for (size_t d = 0; d < 512; ++d)
+        EXPECT_NEAR(output[row * 512 + d], expected[d % 64], 0.03f + 0.05f * std::fabs(expected[d % 64]))
+            << "rank " << rank << " position " << position << " channel " << d;
+    }
+  };
+  std::vector<int> tokens = {233, 1681, 321, 42, 17};
+  std::vector<FlexibleCachedCopyTask> tasks;
+  EmbeddingSlice slice;
+  auto request = MakeRequest(tokens, tasks, slice);
+  slots->Alloc(request.req_id);
+  std::vector<float> output;
+  // Five tokens give unequal zigzag shard sizes and exercise gather padding.
+  ASSERT_TRUE(model->Run({request}, output, cp, /*cp_collective_active=*/true).OK());
+  const auto& flash = model->forwarding_context_->GetModelInput()->GetFlashMeta();
+  ASSERT_FALSE(flash.local_abs_positions.empty());
+  ASSERT_LT(flash.local_abs_positions.size(), tokens.size());
+  check_output(output, flash.local_abs_positions);
+
+  // The same communicator remains present during decode, while cp_active is false.
+  request.kv_cached_token_num = tokens.size();
+  request.forwarding_tokens->push_back(99);
+  ASSERT_TRUE(model->Run({request}, output, cp, /*cp_collective_active=*/false).OK());
+  check_output(output, {5});
+
+  // Rank 1 has no local rows but must still join the gathers and write its cache.
+  std::vector<int> one_token = {233};
+  auto short_request = MakeRequest(one_token, tasks, slice);
+  slots->Alloc(short_request.req_id);
+  ASSERT_TRUE(model->Run({short_request}, output, cp, /*cp_collective_active=*/true).OK());
+  const auto& short_flash = model->forwarding_context_->GetModelInput()->GetFlashMeta();
+  EXPECT_EQ(short_flash.local_abs_positions.size(), rank == 0 ? 1u : 0u);
+  check_output(output, short_flash.local_abs_positions);
+  short_request.kv_cached_token_num = 1;
+  short_request.forwarding_tokens->push_back(1681);
+  ASSERT_TRUE(model->Run({short_request}, output, cp, /*cp_collective_active=*/false).OK());
+  check_output(output, {1});  // Also verifies the empty rank populated its replicated cache.
+  slots->Free(short_request.req_id);
+  slots->Free(request.req_id);
+}
 
 TEST_F(Dsv41MqaTest, SingleTokenSwaMatchesCpuReference) {
   InitWithRatio(0);

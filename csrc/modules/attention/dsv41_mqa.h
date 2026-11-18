@@ -23,6 +23,14 @@
 
 namespace ksana_llm {
 
+class SpCommunicator;
+
+struct Dsv41InputBuffer {
+  Tensor qkv;            // BF16 Q/KV A projection.
+  Tensor compressor;     // BF16, before the compressor's optional FP32 cast.
+  Tensor index_weights;  // FP32 indexer weights, transported without conversion.
+};
+
 // Buffers used in DSV4.1 MQA attention.
 // Pre-allocated once during model creation and shared across all DSV4.1 MQA layers.
 struct Dsv41AttnBuffer {
@@ -67,18 +75,23 @@ class Dsv41Mqa {
            ModelCreationConfig& model_creation_config, Dsv41AttnBuffer& dsv41_attn_buffer);
   ~Dsv41Mqa() = default;
 
-  // cp_communicator: model-wide instance threaded from DeepSeekV41DecoderLayer::Forward;
+  // CP/SP communicators are model-wide instances passed by the decoder for each Forward.
   // cp_collective_active mirrors Dsv4Mqa::Forward's same parameter (idle ranks must still join the
   // CP collectives their peers block in).
   Status Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
                  ForwardingContext& forwarding_context, std::shared_ptr<CpCommunicator> cp_communicator = nullptr,
-                 bool cp_collective_active = false);
+                 bool cp_collective_active = false, SpCommunicator* sp_communicator = nullptr);
 
   // Pre-allocate dsv41_attn_buffer. Called once during model creation.
   static Status CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
                               const RuntimeConfig& runtime_config, Dsv41AttnBuffer& dsv41_attn_buffer);
 
  private:
+  Dsv41InputBuffer BindInputBuffer(const Tensor& x, const Tensor& storage, size_t token_num,
+                                   ForwardingContext& context) const;
+
+  Status ProjectInputs(const Tensor& x, const Tensor& qkv_x, Dsv41InputBuffer& projected);
+
   template <typename LayerT, typename MetaT>
   Status RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta& model_input_info, MetaT& mqa_input_info,
                           Tensor& q_tensor, Tensor& kv_tensor, Tensor& attn_output, Tensor& topk_indices_tensor,

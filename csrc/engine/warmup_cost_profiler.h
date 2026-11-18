@@ -16,7 +16,7 @@ namespace ksana_llm {
 
 // Profiles fixed batches with a shared cached prefix + one prompt query and fresh MTP drafts, using median wall time
 // of five runs after a separate untimed prefix warmup. Includes scheduling, target sampling, and the fixed draft pass.
-// With SWA encoder replay, measurements also include rebuilding the cached prefix's trailing window.
+// With SWA encoder replay, a zero-length prefix avoids replay and provides a short-context cost proxy.
 // The measured (B, X) surface approximates workload cost; it is not a kernel-only timer.
 class WarmupCostProfiler {
  public:

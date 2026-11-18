@@ -39,7 +39,6 @@ class SparseMlaIndexer {
   // the forward did not take the k-pool branch.
   int64_t LastGateRows() const { return last_gate_rows_; }
 
-
   // PCP-only param:
   //   - cp_full_rotary_pos: full-sequence, per-request-relative rotary positions covering exactly
   //     the flash (prefill) rows of `x`. Must be passed whenever the caller hands this module the CP
@@ -54,11 +53,15 @@ class SparseMlaIndexer {
   //     Tensor::GetView does no bounds checking, so a model violating that silently writes past x's
   //     allocation. Callers whose model does not satisfy it must pass a buffer; DeepSeekV4's
   //     C4Indexer takes the equivalent q_indexer_buffer from its caller unconditionally.
+  //   - projected_input: optional precomputed FP32 weights_proj output. When non-null, x is only
+  //     used for shape[0]; its storage may already hold workspace intermediates. Requires
+  //     context_use_dsa, index_kpool <= 1, dedicated q_indexer_out, and latent on KV-source layers.
   Status Forward(const Tensor& x, const Tensor& qr, const Tensor& workspace, const bool context_use_dsa,
-                 Tensor& topk_indices, ForwardingContext& forwarding_context,
-                 const Tensor* latent,
-                 const Tensor* cp_full_rotary_pos = nullptr,
-                 Tensor* q_indexer_out = nullptr);
+                 Tensor& topk_indices, ForwardingContext& forwarding_context, const Tensor* latent,
+                 const Tensor* cp_full_rotary_pos = nullptr, Tensor* q_indexer_out = nullptr,
+                 const Tensor* projected_input = nullptr);
+
+  Status ProjectWeights(const Tensor& x, Tensor& weights) { return weights_proj_->Forward(x, weights); }
 
  private:
   const int layer_idx_;
@@ -68,12 +71,12 @@ class SparseMlaIndexer {
   bool is_v41_model_ = false;
 
   // Model parameters (actively used)
-  size_t n_heads_;            // number of index heads
-  size_t head_dim_;           // index head dimension
-  size_t index_topk_ = 0;     // top-k value (0 when DSA indexer disabled at construction, never used then)
-  uint32_t index_kpool_ = 1;  // k-pool compression
+  size_t n_heads_;              // number of index heads
+  size_t head_dim_;             // index head dimension
+  size_t index_topk_ = 0;       // top-k value (0 when DSA indexer disabled at construction, never used then)
+  uint32_t index_kpool_ = 1;    // k-pool compression
   int64_t last_gate_rows_ = 0;  // rows handed to the k-pool gate by the last forward (see LastGateRows)
-  size_t block_size_;         // block size for quantization
+  size_t block_size_;           // block size for quantization
 
   // Layers
   std::shared_ptr<Linear> wq_b_;                       // Query projection (q_lora_rank -> n_heads * head_dim)
