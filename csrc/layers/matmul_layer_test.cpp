@@ -11,6 +11,9 @@
 #include "layers/marlin_matmul_layer.h"
 #include "layers/matmul_layer.h"
 #include "layers/matmul_layer_factory.h"
+#ifdef ENABLE_KUNLUN
+#  include "layers/kunlun_int8_matmul_layer.h"
+#endif
 #include "models/base/layer_creation_context.h"
 #include "utils/search_status.h"
 
@@ -36,6 +39,95 @@ torch::Tensor GetRefGptq(torch::Tensor a, torch::Tensor pack_b, torch::Tensor b_
   torch::Tensor b = b_scale * (w_unpacked - 8);
 
   return torch::matmul(a, b);
+}
+#endif
+
+#ifdef ENABLE_KUNLUN
+class KunlunInt8FactoryTest : public LayerTest {
+ protected:
+  class TestWeight : public BaseWeight {
+   public:
+    Tensor GetModelWeights(const std::string&) override { return weight; }
+    Tensor weight;
+  };
+
+  void SetUp() override {
+    LayerTest::SetUp();
+    auto env = Singleton<Environment>::GetInstance();
+    saved_config_ = env->GetBaseModelConfig();
+    config_ = std::make_shared<BaseModelConfig>();
+    env->SetBaseModelConfig(config_);
+    runtime_config.max_step_token_num = 8;
+  }
+
+  void TearDown() override {
+    Singleton<Environment>::GetInstance()->SetBaseModelConfig(saved_config_);
+    LayerTest::TearDown();
+  }
+
+  std::shared_ptr<BaseModelConfig> saved_config_;
+  std::shared_ptr<BaseModelConfig> config_;
+  QuantConfig quant_config_;
+};
+
+TEST_F(KunlunInt8FactoryTest, KeepsW4A8W8A8AndLoadTimeDispatchKeys) {
+  struct DispatchCase {
+    QuantMode model_mode;
+    QuantMode weight_mode;
+    bool bind_scales;
+    QuantMode expected_mode;
+  };
+  const std::vector<DispatchCase> cases{{QUANT_W8A8_KLX, QUANT_NONE, false, QUANT_W8A8_KLX},
+                                      {QUANT_W4A8_KLX, QUANT_NONE, false, QUANT_W4A8_KLX},
+                                      {QUANT_NONE, QUANT_W8A8_KLX, false, QUANT_W8A8_KLX},
+                                      {QUANT_NONE, QUANT_W4A8_KLX, false, QUANT_W4A8_KLX},
+                                      {QUANT_W8A8_KLX, QUANT_W4A8_KLX, false, QUANT_W4A8_KLX},
+                                      {QUANT_W4A8_KLX, QUANT_W8A8_KLX, false, QUANT_W8A8_KLX},
+                                      {QUANT_NONE, QUANT_NONE, true, QUANT_W4A8_KLX}};
+  auto weights = std::make_shared<TestWeight>();
+  weights->weight = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT8, {32, 64});
+  Tensor scales(MemoryLocation::LOCATION_HOST, TYPE_FP32, {32});
+  for (DataType dtype : {TYPE_BF16, TYPE_FP16}) {
+    runtime_config.inter_data_type = dtype;
+    for (const auto& test_case : cases) {
+      SCOPED_TRACE(GetTypeString(dtype) + ":" + GetQuantModeString(test_case.model_mode) + ":" +
+                   GetQuantModeString(test_case.weight_mode));
+      quant_config_.method = test_case.model_mode;
+      config_->quant = test_case.model_mode == QUANT_NONE ? nullptr : &quant_config_;
+      context_->device->GetWeightStatus("factory_int8.weight").quant_mode = test_case.weight_mode;
+      weights->weight.weight_scales = test_case.bind_scales ? &scales : nullptr;
+      MatMulLayerFactory factory(runtime_config, 0, context_);
+      const QuantMode other_mode = test_case.expected_mode == QUANT_W8A8_KLX ? QUANT_W4A8_KLX : QUANT_W8A8_KLX;
+      factory.builder_map_.erase({TYPE_INT8, dtype, dtype, other_mode, DEFAULT_LINEAR_BACKEND});
+      std::shared_ptr<MatMulBaseLayer> layer;
+      ASSERT_NO_THROW(layer = factory.AutoCreateLayer(weights, "factory_int8.weight", TYPE_INT8, dtype, dtype,
+                                                       DEFAULT_LINEAR_BACKEND, {false, 0.f}));
+      ASSERT_NE(std::dynamic_pointer_cast<KunlunInt8MatMulLayer>(layer), nullptr);
+      EXPECT_EQ(layer->GetWorkspaceSize(), 8u * 64u + 8u * sizeof(float));
+    }
+  }
+}
+
+TEST_F(KunlunInt8FactoryTest, ExplicitModesAndFloatingPointFallback) {
+  config_->quant = &quant_config_;
+  auto weights = std::make_shared<TestWeight>();
+  for (DataType dtype : {TYPE_BF16, TYPE_FP16}) {
+    runtime_config.inter_data_type = dtype;
+    MatMulLayerFactory factory(runtime_config, 0, context_);
+    for (QuantMode mode : {QUANT_W8A8_KLX, QUANT_W4A8_KLX}) {
+      auto layer = factory.CreateLayer(TYPE_INT8, dtype, dtype, {size_t{64}}, mode, DEFAULT_LINEAR_BACKEND);
+      EXPECT_NE(std::dynamic_pointer_cast<KunlunInt8MatMulLayer>(layer), nullptr);
+      weights->weight = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT8, {32, 64});
+      layer = factory.CreateLayer(weights, "factory_int8.weight", dtype, dtype, {size_t{64}}, mode,
+                                  DEFAULT_LINEAR_BACKEND);
+      EXPECT_NE(std::dynamic_pointer_cast<KunlunInt8MatMulLayer>(layer), nullptr);
+      quant_config_.method = mode;
+      weights->weight = Tensor(MemoryLocation::LOCATION_HOST, dtype, {32, 64});
+      layer = factory.AutoCreateLayer(weights, "factory_float.weight", dtype, dtype, dtype,
+                                      DEFAULT_LINEAR_BACKEND, {});
+      EXPECT_NE(std::dynamic_pointer_cast<MatMulLayer>(layer), nullptr);
+    }
+  }
 }
 #endif
 

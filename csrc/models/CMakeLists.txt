@@ -119,6 +119,12 @@ if(WITH_STANDALONE_TEST)
         DEPS ${MODELS_TEST_DEPS}
         LIBS ${EAGLE3_DRAFT_TEST_LIBS})
     endif()
+    # w8a8_klx method tests: load/split/merge run on host tensors plus device copies, so they need
+    # a device context but no model directory. Built on both CUDA and Kunlun.
+    cpp_test(w8a8_klx_method_test
+      SRCS ${PROJECT_SOURCE_DIR}/csrc/models/weight_method/w8a8_klx_method_test.cpp ${MODEL_TEST_MAIN}
+      DEPS ${MODELS_TEST_DEPS}
+      LIBS ${EAGLE3_DRAFT_TEST_LIBS})
   endif()
   if(WITH_CUDA)
     cpp_test(fake_weight_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/fake_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
@@ -129,6 +135,7 @@ if(WITH_STANDALONE_TEST)
   cpp_test(qwen3_moe_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_moe/qwen3_moe_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(qwen4_exp_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen4_exp/qwen4_exp_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(qwen4_exp_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen4_exp/qwen4_exp_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(hy_v3_w8a8_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/hy_v3/hy_v3_w8a8_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   # cpp_test(expert_para_weight_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/common_moe/common_moe_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS}  LIBS ${MODELS_TEST_LIBS})
   # cpp_test(llama_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/llama/llama_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS} ${TORCH_LIBRARIES})
   # cpp_test(simple_decoder_layer_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/common/simple_decoder_layer_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

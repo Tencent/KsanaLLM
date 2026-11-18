@@ -222,6 +222,11 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
   }
   // Detect FP4 expert weights
   bool enable_moe_fp4 = (quant_cfg->expert_dtype == "fp4");
+#ifdef ENABLE_KUNLUN
+  const bool enable_moe_w8a8_int8 = (quant_cfg->method == QUANT_W8A8_KLX);
+#else
+  const bool enable_moe_w8a8_int8 = false;
+#endif
   // MoE layer size check
   size_t up_gate_hidden_size = base_weight->GetModelWeights(weight_names[0]).shape[2];
   size_t down_hidden_size = base_weight->GetModelWeights(weight_names[1]).shape[1];
@@ -303,6 +308,9 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
       }
     }
     moe_params.group_size = static_cast<int>(group_size);
+  } else if (enable_moe_w8a8_int8) {
+    moe_params.int_weight_dtype = DataType::TYPE_INT8;
+    moe_params.group_size = 0;
   } else {
     moe_params.int_weight_dtype = DataType::TYPE_INVALID;
     moe_params.group_size = 0;

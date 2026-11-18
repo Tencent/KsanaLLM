@@ -245,11 +245,15 @@ class KunlunMoeLayerUnderTest : public KunlunMoeLayer {
   // ep_size/ep_rank default to the single-node (ep=1) case; pass ep_size>1 to drive the
   // expert-parallel kernel chain (XpuMoeEpFfnPreSorted/PostFusion). expert_num_per_node_ is the
   // LOCAL weight batch, so the routing dim (gating width) is expert_num_per_node_ * ep_size.
-  // enable_moe_int8 selects the INT8 (W8A8) expert branch; the caller must then pass int8 expert
-  // weights with weight_scales bound, exactly as GptMoeWeightLoader produces them.
+  // enable_moe_int8 selects the legacy INT8 (W8A8) expert branch; the caller must then pass int8
+  // expert weights with weight_scales bound, exactly as GptMoeWeightLoader produces them.
+  // is_w8a8_quantized selects the checkpoint-quantized (hy_v3) branch, which the factory turns on
+  // for QUANT_W8A8_KLX through MoeLayerParameters::int_weight_dtype; pass the int8 weights built
+  // by QuantizeExpertWeightsInt8 below.
   void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype, size_t max_token_num, size_t expert_num_per_node,
                     size_t hidden_size, size_t inter_size, size_t topk, ActivationType act_type, bool norm_topk_prob,
-                    size_t ep_size = 1, size_t ep_rank = 0, bool enable_moe_int8 = false) {
+                    size_t ep_size = 1, size_t ep_rank = 0, bool enable_moe_int8 = false,
+                    bool is_w8a8_quantized = false) {
     context_ = ctx;
     rank_ = 0;
     inter_data_type_ = dtype;
@@ -272,6 +276,7 @@ class KunlunMoeLayerUnderTest : public KunlunMoeLayer {
     ep_rank_ = ep_rank;
     expert_num_total_ = expert_num_per_node_ * ep_size_;
     enable_moe_int8_ = enable_moe_int8;
+    is_w8a8_quantized_ = is_w8a8_quantized;
   }
 };
 
@@ -1547,6 +1552,28 @@ std::vector<float> MoeExpertFfnRef(const float* x, const float* w1, const float*
   return out;
 }
 
+// Quantize a merged expert weight [rows, cols] to INT8 exactly as the w8a8_int8 checkpoint stores
+// it: one scale per output channel (row), scale = row_absmax / 127, q = round(w / scale) clamped
+// to [-127, 127]. `kernel_scales` receives the max-abs form (row_absmax) that W8A8KlxMethod binds
+// to the weight for the Kunlun kernels.
+void QuantizeWeightPerChannelInt8(const std::vector<float>& w, int64_t rows, int64_t cols, std::vector<int8_t>& q,
+                                  std::vector<float>& kernel_scales) {
+  q.resize(static_cast<size_t>(rows * cols));
+  kernel_scales.resize(static_cast<size_t>(rows));
+  for (int64_t r = 0; r < rows; ++r) {
+    float max_abs = 0.0f;
+    for (int64_t c = 0; c < cols; ++c) {
+      max_abs = std::max(max_abs, std::fabs(w[r * cols + c]));
+    }
+    kernel_scales[r] = max_abs;
+    const float denom = (max_abs > 0.0f) ? max_abs : 1.0f;
+    for (int64_t c = 0; c < cols; ++c) {
+      const int64_t quantized = static_cast<int64_t>(std::lround(w[r * cols + c] / denom * 127.0f));
+      q[r * cols + c] = static_cast<int8_t>(std::max<int64_t>(-127, std::min<int64_t>(127, quantized)));
+    }
+  }
+}
+
 // Full CPU MoE reference: softmax routing (optionally renormalized) + per-expert
 // FFN + weighted sum. Mirrors the ep_size=1 non-quantized path of
 // KunlunMoeLayer::ForwardT (XpuMoeSoftmaxTopk[Norm] → FfnPreSorted → FcFusion →
@@ -1702,11 +1729,14 @@ void RunMoeNumericalScenario(const std::shared_ptr<Context>& context, DataType d
 // (softmax topk over E_total → EP pre-sort → FC1 → act → FC2 → EP post-fusion) and assert the output
 // is finite and non-trivial (not all-zero), mirroring the ep=64 W4A8 functional test but for the
 // NON-quantized bf16/fp16 path. gated=true → SwiGLU (w1 [E,2I,H]); gated=false → GELU (w1 [E,I,H]).
+// w8a8=true drives the checkpoint-quantized (hy_v3) gated chain instead, with INT8 experts and
+// per-channel max-abs scales, so the EP pre-sort/quant fusion kernel is covered as well.
 void RunMoeEpFunctionalScenario(const std::shared_ptr<Context>& context, DataType dtype, bool gated, size_t ep_size,
-                                uint32_t seed) {
-  constexpr int64_t kM = 16;
-  constexpr int64_t kH = 128;
-  constexpr int64_t kI = 256;
+                                uint32_t seed, bool w8a8 = false, int64_t inter_size = 0) {
+  const int64_t kM = w8a8 ? 64 : 16;
+  // XpuMoeEpPreSortedQuant2d requires a quantization width aligned to 512.
+  const int64_t kH = w8a8 ? 512 : 128;
+  const int64_t kI = inter_size > 0 ? inter_size : (w8a8 ? 512 : 256);
   constexpr int64_t kE_local = 4;  // local experts per node (weight batch)
   constexpr int64_t kK = 2;
   const int64_t E_total = kE_local * static_cast<int64_t>(ep_size);  // routing dim (gating width)
@@ -1725,6 +1755,15 @@ void RunMoeEpFunctionalScenario(const std::shared_ptr<Context>& context, DataTyp
   std::vector<float> h_w2(kE_local * kH * kI);
   for (auto& v : h_w2) v = dist(rng) * 0.1f;
 
+  std::vector<int8_t> h_w1_q;
+  std::vector<float> h_w1_scale;
+  std::vector<int8_t> h_w2_q;
+  std::vector<float> h_w2_scale;
+  if (w8a8) {
+    QuantizeWeightPerChannelInt8(h_w1, kE_local * fc1_dim, kH, h_w1_q, h_w1_scale);
+    QuantizeWeightPerChannelInt8(h_w2, kE_local * kH, kI, h_w2_q, h_w2_scale);
+  }
+
   auto to_half_bits = [&](const std::vector<float>& v) {
     std::vector<uint16_t> bits(v.size());
     if (dtype == TYPE_BF16) {
@@ -1738,35 +1777,57 @@ void RunMoeEpFunctionalScenario(const std::shared_ptr<Context>& context, DataTyp
     const auto bits = to_half_bits(v);
     MemcpyAsync(t.GetPtr<void>(), bits.data(), bits.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
                 context->device->GetMemoryManageStream());
+    StreamSynchronize(context->device->GetMemoryManageStream());
   };
 
   Tensor hidden_tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(kM), static_cast<size_t>(kH)});
   Tensor gating_tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(kM), static_cast<size_t>(E_total)});
-  Tensor w1_tensor(MemoryLocation::LOCATION_DEVICE, dtype,
-                   {static_cast<size_t>(kE_local), static_cast<size_t>(fc1_dim), static_cast<size_t>(kH)});
-  Tensor w2_tensor(MemoryLocation::LOCATION_DEVICE, dtype,
-                   {static_cast<size_t>(kE_local), static_cast<size_t>(kH), static_cast<size_t>(kI)});
+  Tensor w1_tensor;
+  Tensor w2_tensor;
+  Tensor w1_scale_tensor;
+  Tensor w2_scale_tensor;
+  const DataType weight_dtype = w8a8 ? TYPE_INT8 : dtype;
+  w1_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, weight_dtype,
+                     {static_cast<size_t>(kE_local), static_cast<size_t>(fc1_dim), static_cast<size_t>(kH)});
+  w2_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, weight_dtype,
+                     {static_cast<size_t>(kE_local), static_cast<size_t>(kH), static_cast<size_t>(kI)});
   Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(kM), static_cast<size_t>(kH)});
 
   upload(hidden_tensor, h_hidden);
   upload(gating_tensor, h_gating);
-  upload(w1_tensor, h_w1);
-  upload(w2_tensor, h_w2);
+  if (w8a8) {
+    // The kernels take the max-abs scale, i.e. checkpoint scale * 127.
+    w1_scale_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(kE_local * fc1_dim)});
+    w2_scale_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(kE_local * kH)});
+    MemcpyAsync(w1_tensor.GetPtr<void>(), h_w1_q.data(), h_w1_q.size() * sizeof(int8_t), MEMCPY_HOST_TO_DEVICE,
+                context->device->GetMemoryManageStream());
+    MemcpyAsync(w2_tensor.GetPtr<void>(), h_w2_q.data(), h_w2_q.size() * sizeof(int8_t), MEMCPY_HOST_TO_DEVICE,
+                context->device->GetMemoryManageStream());
+    MemcpyAsync(w1_scale_tensor.GetPtr<void>(), h_w1_scale.data(), h_w1_scale.size() * sizeof(float),
+                MEMCPY_HOST_TO_DEVICE, context->device->GetMemoryManageStream());
+    MemcpyAsync(w2_scale_tensor.GetPtr<void>(), h_w2_scale.data(), h_w2_scale.size() * sizeof(float),
+                MEMCPY_HOST_TO_DEVICE, context->device->GetMemoryManageStream());
+    w1_tensor.weight_scales = &w1_scale_tensor;
+    w2_tensor.weight_scales = &w2_scale_tensor;
+  } else {
+    upload(w1_tensor, h_w1);
+    upload(w2_tensor, h_w2);
+  }
   StreamSynchronize(context->device->GetMemoryManageStream());
 
   KunlunMoeLayerUnderTest layer;
   layer.SetupForTest(context, dtype, /*max_token_num=*/kM, /*expert_num_per_node=*/kE_local, /*hidden_size=*/kH,
                      /*inter_size=*/kI, /*topk=*/kK, gated ? ActivationType::Swiglu : ActivationType::Gelu,
-                     /*norm_topk_prob=*/true, /*ep_size=*/ep_size, /*ep_rank=*/0);
+                     /*norm_topk_prob=*/true, /*ep_size=*/ep_size, /*ep_rank=*/0,
+                     /*enable_moe_int8=*/false, /*is_w8a8_quantized=*/w8a8);
   const size_t ws_bytes = layer.GetWorkspaceSize();
   ASSERT_GT(ws_bytes, 0u);
   auto ws_buffer = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, std::vector<size_t>{ws_bytes});
   ASSERT_TRUE(layer.SetWorkspaceBuffer(ws_buffer).OK());
 
-  ASSERT_TRUE(layer
-                  .Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor,
-                           /*eplb_map=*/nullptr, &out_tensor, /*workspace=*/nullptr)
-                  .OK());
+  const Status forward_status = layer.Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor,
+                                              /*eplb_map=*/nullptr, &out_tensor, /*workspace=*/nullptr);
+  ASSERT_TRUE(forward_status.OK()) << forward_status.ToString();
   StreamSynchronize(context->device->GetPrimaryComputeStream());
 
   EXPECT_EQ(out_tensor.shape[0], static_cast<size_t>(kM));
@@ -1927,6 +1988,217 @@ void RunMoeInt8NumericalScenario(const std::shared_ptr<Context>& context, DataTy
   EXPECT_LT(max_scaled_diff, rel_tol);
 }
 
+// Quantization-aware CPU reference of the gated W8A8 expert chain, mirroring
+// XpuMoeFfnPreSorted → XpuPerTokenQuantInt8 → XpuMoeFcFusionInt8 → XpuSiluAndMulQuantUnt →
+// XpuMoeFcFusionInt8 → post-fusion. Both the activation and weight scales are held as max-abs and
+// dequantized by /127; integer dot products accumulate exactly, so only the missing fp16/bf16
+// rounding of the FC1/FC2 outputs separates this from the device result.
+std::vector<float> MoeGatedW8A8ForwardRef(const std::vector<float>& hidden, const std::vector<float>& gating,
+                                          const std::vector<int8_t>& w1, const std::vector<float>& w1_scale,
+                                          const std::vector<int8_t>& w2, const std::vector<float>& w2_scale, int64_t m,
+                                          int64_t hidden_size, int64_t inter_size, int64_t expert_num, int64_t topk,
+                                          bool renorm) {
+  std::vector<float> scores;
+  std::vector<int> experts;
+  MoeSoftmaxTopkRef(gating, m, expert_num, topk, renorm, scores, experts);
+
+  std::vector<float> out(m * hidden_size, 0.0f);
+  std::vector<int8_t> x_q(hidden_size);
+  std::vector<int8_t> act_q(inter_size);
+  for (int64_t t = 0; t < m; ++t) {
+    // Dynamic per-token activation quantization of the expert input.
+    float x_max = 0.0f;
+    for (int64_t h = 0; h < hidden_size; ++h) {
+      x_max = std::max(x_max, std::fabs(hidden[t * hidden_size + h]));
+    }
+    const float x_scale = (x_max > 0.0f) ? x_max : 1.0f;
+    for (int64_t h = 0; h < hidden_size; ++h) {
+      const int64_t quantized = static_cast<int64_t>(std::lround(hidden[t * hidden_size + h] / x_scale * 127.0f));
+      x_q[h] = static_cast<int8_t>(std::max<int64_t>(-127, std::min<int64_t>(127, quantized)));
+    }
+
+    for (int64_t k = 0; k < topk; ++k) {
+      const int64_t e = experts[t * topk + k];
+      const int8_t* w1_e = w1.data() + e * 2 * inter_size * hidden_size;
+      const int8_t* w2_e = w2.data() + e * hidden_size * inter_size;
+      const float* w1_e_scale = w1_scale.data() + e * 2 * inter_size;
+      const float* w2_e_scale = w2_scale.data() + e * hidden_size;
+
+      std::vector<float> fc1(2 * inter_size);
+      for (int64_t j = 0; j < 2 * inter_size; ++j) {
+        int32_t acc = 0;
+        for (int64_t h = 0; h < hidden_size; ++h) acc += x_q[h] * w1_e[j * hidden_size + h];
+        fc1[j] = static_cast<float>(acc) * x_scale * w1_e_scale[j] / (127.0f * 127.0f);
+      }
+
+      // SwiGLU on the fused [gate|up] FC1 output, then per-token INT8 quantization for FC2.
+      float act_max = 0.0f;
+      std::vector<float> act(inter_size);
+      for (int64_t j = 0; j < inter_size; ++j) {
+        const float gate = fc1[j];
+        const float up = fc1[inter_size + j];
+        act[j] = (gate / (1.0f + std::exp(-gate))) * up;
+        act_max = std::max(act_max, std::fabs(act[j]));
+      }
+      const float act_scale = (act_max > 0.0f) ? act_max : 1.0f;
+      for (int64_t j = 0; j < inter_size; ++j) {
+        const int64_t quantized = static_cast<int64_t>(std::lround(act[j] / act_scale * 127.0f));
+        act_q[j] = static_cast<int8_t>(std::max<int64_t>(-127, std::min<int64_t>(127, quantized)));
+      }
+
+      for (int64_t h = 0; h < hidden_size; ++h) {
+        int32_t acc = 0;
+        for (int64_t j = 0; j < inter_size; ++j) acc += act_q[j] * w2_e[h * inter_size + j];
+        const float fc2 = static_cast<float>(acc) * act_scale * w2_e_scale[h] / (127.0f * 127.0f);
+        out[t * hidden_size + h] += scores[t * topk + k] * fc2;
+      }
+    }
+  }
+  return out;
+}
+
+// Compare checkpoint-quantized SwiGLU MoE against a host reference.
+void RunMoeW8A8GatedScenario(const std::shared_ptr<Context>& context, DataType dtype, int64_t tokens, float rel_tol,
+                             uint32_t seed, bool verify_shared_output = false) {
+  const int64_t kH = 64;
+  const int64_t kI = 128;
+  const int64_t kE = 4;
+  const int64_t kK = 2;
+
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+  std::vector<float> h_hidden(tokens * kH);
+  for (auto& v : h_hidden) v = dist(rng);
+  std::vector<float> h_gating = MakeSeparatedGating(rng, tokens, kE);
+  std::vector<float> h_w1_f(kE * 2 * kI * kH);
+  for (auto& v : h_w1_f) v = dist(rng);
+  std::vector<float> h_w2_f(kE * kH * kI);
+  for (auto& v : h_w2_f) v = dist(rng);
+  std::vector<int8_t> h_w1;
+  std::vector<float> h_w1_scale;
+  std::vector<int8_t> h_w2;
+  std::vector<float> h_w2_scale;
+  QuantizeWeightPerChannelInt8(h_w1_f, kE * 2 * kI, kH, h_w1, h_w1_scale);
+  QuantizeWeightPerChannelInt8(h_w2_f, kE * kH, kI, h_w2, h_w2_scale);
+
+  auto to_half_bits = [&](const std::vector<float>& v) {
+    std::vector<uint16_t> bits(v.size());
+    if (dtype == TYPE_BF16) {
+      for (size_t i = 0; i < v.size(); ++i) bits[i] = kunlun_host::Fp32ToHalf<bfloat16>(v[i]);
+    } else {
+      for (size_t i = 0; i < v.size(); ++i) bits[i] = kunlun_host::Fp32ToHalf<float16>(v[i]);
+    }
+    return bits;
+  };
+  auto upload = [&](Tensor& t, const std::vector<float>& v) {
+    const auto bits = to_half_bits(v);
+    MemcpyAsync(t.GetPtr<void>(), bits.data(), bits.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context->device->GetMemoryManageStream());
+  };
+
+  Tensor hidden_tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(tokens), static_cast<size_t>(kH)});
+  Tensor gating_tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(tokens), static_cast<size_t>(kE)});
+  Tensor w1_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8,
+                   {static_cast<size_t>(kE), static_cast<size_t>(2 * kI), static_cast<size_t>(kH)});
+  Tensor w2_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8,
+                   {static_cast<size_t>(kE), static_cast<size_t>(kH), static_cast<size_t>(kI)});
+  Tensor w1_scale_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(kE * 2 * kI)});
+  Tensor w2_scale_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(kE * kH)});
+  Tensor out_tensor(MemoryLocation::LOCATION_DEVICE, dtype, {static_cast<size_t>(tokens), static_cast<size_t>(kH)});
+
+  upload(hidden_tensor, h_hidden);
+  upload(gating_tensor, h_gating);
+  MemcpyAsync(w1_tensor.GetPtr<void>(), h_w1.data(), h_w1.size() * sizeof(int8_t), MEMCPY_HOST_TO_DEVICE,
+              context->device->GetMemoryManageStream());
+  MemcpyAsync(w2_tensor.GetPtr<void>(), h_w2.data(), h_w2.size() * sizeof(int8_t), MEMCPY_HOST_TO_DEVICE,
+              context->device->GetMemoryManageStream());
+  MemcpyAsync(w1_scale_tensor.GetPtr<void>(), h_w1_scale.data(), h_w1_scale.size() * sizeof(float),
+              MEMCPY_HOST_TO_DEVICE, context->device->GetMemoryManageStream());
+  MemcpyAsync(w2_scale_tensor.GetPtr<void>(), h_w2_scale.data(), h_w2_scale.size() * sizeof(float),
+              MEMCPY_HOST_TO_DEVICE, context->device->GetMemoryManageStream());
+  StreamSynchronize(context->device->GetMemoryManageStream());
+
+  w1_tensor.weight_scales = &w1_scale_tensor;
+  w2_tensor.weight_scales = &w2_scale_tensor;
+
+  KunlunMoeLayerUnderTest layer;
+  layer.SetupForTest(context, dtype, /*max_token_num=*/tokens, /*expert_num_per_node=*/kE, /*hidden_size=*/kH,
+                     /*inter_size=*/kI, /*topk=*/kK, ActivationType::Swiglu, /*norm_topk_prob=*/true, /*ep_size=*/1,
+                     /*ep_rank=*/0, /*enable_moe_int8=*/false, /*is_w8a8_quantized=*/true);
+  const size_t ws_bytes = layer.GetWorkspaceSize();
+  ASSERT_GT(ws_bytes, 0u);
+  auto ws_buffer = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, std::vector<size_t>{ws_bytes});
+  ASSERT_TRUE(layer.SetWorkspaceBuffer(ws_buffer).OK());
+
+  ASSERT_TRUE(layer
+                  .Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor, /*eplb_map=*/nullptr, &out_tensor,
+                           /*workspace=*/nullptr)
+                  .OK());
+  StreamSynchronize(context->device->GetPrimaryComputeStream());
+
+  EXPECT_EQ(out_tensor.shape[0], static_cast<size_t>(tokens));
+  EXPECT_EQ(out_tensor.shape[1], static_cast<size_t>(kH));
+  EXPECT_EQ(out_tensor.dtype, dtype);
+
+  std::vector<uint16_t> h_out_bits(tokens * kH);
+  Memcpy(h_out_bits.data(), out_tensor.GetPtr<void>(), h_out_bits.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+  std::vector<float> h_out(tokens * kH);
+  if (dtype == TYPE_BF16) {
+    for (size_t i = 0; i < h_out_bits.size(); ++i) h_out[i] = kunlun_host::HalfToFp32<bfloat16>(h_out_bits[i]);
+  } else {
+    for (size_t i = 0; i < h_out_bits.size(); ++i) h_out[i] = kunlun_host::HalfToFp32<float16>(h_out_bits[i]);
+  }
+
+  const std::vector<float> h_ref =
+      MoeGatedW8A8ForwardRef(h_hidden, h_gating, h_w1, h_w1_scale, h_w2, h_w2_scale, tokens, kH, kI, kE, kK,
+                             /*renorm=*/true);
+
+  const char* dtype_name = (dtype == TYPE_BF16) ? "bf16" : "fp16";
+  float max_scaled_diff = 0.0f;
+  int nonzero_ref = 0;
+  for (size_t i = 0; i < h_out.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(h_out[i])) << "NaN/Inf at output[" << i << "]";
+    const float diff = std::fabs(h_out[i] - h_ref[i]);
+    max_scaled_diff = std::max(max_scaled_diff, diff / (std::fabs(h_ref[i]) + 0.5f));
+    if (std::fabs(h_ref[i]) > 1e-4f) ++nonzero_ref;
+  }
+  KLLM_LOG_INFO << "KunlunMoeLayer W8A8(" << dtype_name << ", swiglu, ep=1, batch=" << tokens
+                << "): max_scaled_diff=" << max_scaled_diff;
+  EXPECT_GT(nonzero_ref, static_cast<int>(tokens * kH) / 4);
+  EXPECT_LT(max_scaled_diff, rel_tol);
+
+  if (verify_shared_output) {
+    Tensor shared_tensor(MemoryLocation::LOCATION_DEVICE, dtype,
+                         {static_cast<size_t>(tokens), static_cast<size_t>(kH)});
+    std::vector<float> h_shared(tokens * kH);
+    for (size_t i = 0; i < h_shared.size(); ++i) {
+      h_shared[i] = (i % 2 == 0 ? 1.f : -1.f) * (1.f + 0.25f * (i % 4));
+    }
+    const auto shared_bits = to_half_bits(h_shared);
+    Stream& shared_stream = context->device->GetPrimaryComputeStream();
+    Stream& routed_stream = context->device->GetSecondaryComputeStream();
+    MemcpyAsync(shared_tensor.GetPtr<void>(), shared_bits.data(), shared_bits.size() * sizeof(uint16_t),
+                MEMCPY_HOST_TO_DEVICE, shared_stream);
+    EventRecord(context->device->GetComputeSyncEvent(), shared_stream);
+    const LayerExecContext exec_ctx(routed_stream);
+    const Status status = layer.Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor, &shared_tensor,
+                                        &out_tensor, /*workspace=*/nullptr, /*e_score_bias=*/nullptr,
+                                        /*input_ids=*/nullptr, exec_ctx);
+    StreamSynchronize(routed_stream);
+    StreamSynchronize(shared_stream);
+    ASSERT_TRUE(status.OK()) << status.ToString();
+    Memcpy(h_out_bits.data(), out_tensor.GetPtr<void>(), h_out_bits.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+    for (size_t i = 0; i < h_out.size(); ++i) {
+      const float actual = dtype == TYPE_BF16 ? kunlun_host::HalfToFp32<bfloat16>(h_out_bits[i])
+                                             : kunlun_host::HalfToFp32<float16>(h_out_bits[i]);
+      const float expected = h_out[i] + h_shared[i];
+      const float tolerance = (dtype == TYPE_BF16 ? 0.02f : 0.003f) * (std::fabs(expected) + 1.f);
+      EXPECT_NEAR(actual, expected, tolerance) << "shared output index " << i;
+    }
+  }
+}
+
 }  // namespace
 
 // ── KunlunMoeLayer (non-gated GELU experts, gpt_moe style, ep=1, FP16) ───────
@@ -1975,6 +2247,47 @@ TEST_F(KunlunLayerTest, KunlunMoeLayerInt8GeluEp1Fp16Test) {
 // Same branch in the bf16 production dtype (ForwardT<bfloat16>).
 TEST_F(KunlunLayerTest, KunlunMoeLayerInt8GeluEp1Bf16Test) {
   RunMoeInt8NumericalScenario(context_, TYPE_BF16, /*rel_tol=*/15e-2f, /*seed=*/63);
+}
+
+// Compare checkpoint-quantized SwiGLU MoE against a quantization-aware CPU reference.
+// Separate batch sizes expose batch-dependent failures.
+TEST_F(KunlunLayerTest, KunlunMoeLayerW8A8SwiGLUEp1Batch1Fp16Test) {
+  RunMoeW8A8GatedScenario(context_, TYPE_FP16, /*tokens=*/1, /*rel_tol=*/6e-2f, /*seed=*/71);
+}
+
+TEST_F(KunlunLayerTest, KunlunMoeLayerW8A8SwiGLUEp1Batch2Fp16Test) {
+  RunMoeW8A8GatedScenario(context_, TYPE_FP16, /*tokens=*/2, /*rel_tol=*/6e-2f, /*seed=*/72);
+}
+
+TEST_F(KunlunLayerTest, KunlunMoeLayerW8A8SwiGLUEp1Batch4Fp16Test) {
+  RunMoeW8A8GatedScenario(context_, TYPE_FP16, /*tokens=*/4, /*rel_tol=*/6e-2f, /*seed=*/73);
+}
+
+TEST_F(KunlunLayerTest, KunlunMoeLayerW8A8SwiGLUEp1Batch8Fp16Test) {
+  RunMoeW8A8GatedScenario(context_, TYPE_FP16, /*tokens=*/8, /*rel_tol=*/6e-2f, /*seed=*/74);
+}
+
+// Same chain in bf16, the explicit-dtype variant of the same checkpoint.
+TEST_F(KunlunLayerTest, KunlunMoeLayerW8A8SwiGLUEp1Batch2Bf16Test) {
+  RunMoeW8A8GatedScenario(context_, TYPE_BF16, /*tokens=*/2, /*rel_tol=*/12e-2f, /*seed=*/75);
+}
+
+TEST_F(KunlunLayerTest, KunlunMoeLayerW8A8SharedOutputStreamFp16Test) {
+  RunMoeW8A8GatedScenario(context_, TYPE_FP16, /*tokens=*/2, /*rel_tol=*/6e-2f, /*seed=*/77,
+                          /*verify_shared_output=*/true);
+}
+
+TEST_F(KunlunLayerTest, KunlunMoeLayerW8A8SharedOutputStreamBf16Test) {
+  RunMoeW8A8GatedScenario(context_, TYPE_BF16, /*tokens=*/2, /*rel_tol=*/12e-2f, /*seed=*/78,
+                          /*verify_shared_output=*/true);
+}
+
+// EP chain for the checkpoint-quantized path: XpuMoeEpPreSortedQuant2d fuses the pre-sort with
+// the activation quant, then the same INT8 FC1/SwiGLU/FC2 and XpuMoeEpFfnPostFusion. ep>1 is not
+// numerically verifiable single-card (non-local experts have no weights), so this is finite +
+// non-zero, like the non-quantized EP tests.
+TEST_F(KunlunLayerTest, KunlunMoeLayerW8A8SwiGLUEpNFp16Test) {
+  RunMoeEpFunctionalScenario(context_, TYPE_FP16, /*gated=*/true, /*ep_size=*/2, /*seed=*/76, /*w8a8=*/true);
 }
 
 // ── KunlunMoeLayer (zero tokens) ─────────────────────────────────────────────
@@ -2932,5 +3245,9 @@ static void RunMlaOutputGateScenario(std::shared_ptr<Context> ctx, DataType dtyp
 
 TEST_F(KunlunLayerTest, MlaOutputGateBf16Test) { RunMlaOutputGateScenario<bfloat16>(context_, TYPE_BF16, 17); }
 TEST_F(KunlunLayerTest, MlaOutputGateFp16Test) { RunMlaOutputGateScenario<float16>(context_, TYPE_FP16, 19); }
+
+TEST_F(KunlunLayerTest, KunlunMoeLayerW8A8EpNonAlignedInterTest) {
+  RunMoeEpFunctionalScenario(context_, TYPE_FP16, true, 2, 76, true, /*inter_size=*/384);
+}
 
 }  // namespace ksana_llm

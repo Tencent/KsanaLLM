@@ -91,6 +91,9 @@ Status KunlunMoeLayer::Init(const std::vector<std::any>& parameters, const Runti
 
   // Determine if expert weights are W4A8 quantized (INT4 packed in pairs, aligned with CUDA dispatch)
   is_w4a8_quantized_ = (int_weight_dtype == DataType::TYPE_INT4x2);
+  // Determine if expert weights are W8A8 INT8 (hy_v3 w8a8_int8): plain int8 weights, per-channel
+  // max-abs scales, dynamic per-token activation quantization.
+  is_w8a8_quantized_ = (int_weight_dtype == DataType::TYPE_INT8);
 
   // INT8 (W8A8) experts, yaml setting.global.enable_moe_int8. Cached here because GetWorkspaceSize
   // (called right after Init) and ForwardT both need it, and ForwardT has no runtime_config handle.
@@ -135,12 +138,12 @@ Status KunlunMoeLayer::Init(const std::vector<std::any>& parameters, const Runti
   expert_num_total_ = expert_num_per_node_ * ep_size_;
 
   KLLM_LOG_INFO << fmt::format(
-      "KunlunMoeLayer::Init layer={} int_weight_dtype_raw={} is_w4a8={} "
+      "KunlunMoeLayer::Init layer={} int_weight_dtype_raw={} is_w4a8={} is_w8a8={} "
       "experts={} topk={} hidden={} inter={} max_tokens={} scoring={} use_bias={} "
       "ep_size={} ep_rank={} num_expert_group={} topk_group={} swiglu_limit={}",
-      layer_idx_, GetTypeString(int_weight_dtype), is_w4a8_quantized_, expert_num_per_node_, expert_topk_,
-      expert_hidden_size_, expert_inter_size_, max_token_num_, scoring_func_, use_e_score_correction_bias_, ep_size_,
-      ep_rank_, num_expert_group_, topk_group_, params_.swiglu_limit);
+      layer_idx_, GetTypeString(int_weight_dtype), is_w4a8_quantized_, is_w8a8_quantized_, expert_num_per_node_,
+      expert_topk_, expert_hidden_size_, expert_inter_size_, max_token_num_, scoring_func_,
+      use_e_score_correction_bias_, ep_size_, ep_rank_, num_expert_group_, topk_group_, params_.swiglu_limit);
 
   if (scoring_func_ == "sigmoid" && use_e_score_correction_bias_) {
     KLLM_LOG_WARNING << fmt::format(
@@ -193,7 +196,7 @@ size_t KunlunMoeLayer::GetWorkspaceSize() {
 
   // Quantized activations and per-token scales for either W8A8 or W4A8 experts.
   // Reserve once for max_token_num_; Forward only slices this persistent buffer.
-  if (enable_moe_int8_ || is_w4a8_quantized_) {
+  if (enable_moe_int8_ || is_w4a8_quantized_ || is_w8a8_quantized_) {
     workspace_size_ = GetMoeQuantWorkspaceLayout(workspace_size_, m, K, H, I, is_w4a8_quantized_).end;
   }
 
@@ -381,7 +384,7 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   int8_t* act_int8 = nullptr;
   float* act_scale1 = nullptr;
   float* act_scale2 = nullptr;
-  if (enable_moe_int8_ || is_w4a8_quantized_) {
+  if (enable_moe_int8_ || is_w4a8_quantized_ || is_w8a8_quantized_) {
     const auto quant_ws = GetMoeQuantWorkspaceLayout(offset, m, K, H, I, is_w4a8_quantized_);
     KLLM_CHECK_WITH_INFO(workspace_buffer_->GetTotalBytes() >= quant_ws.end,
                          "KunlunMoeLayer: workspace buffer is too small for quantized experts");
@@ -500,10 +503,70 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   // a model whose loader left its experts in fp16/bf16 can never be fed to an int8 GEMM even if the
   // switch is set globally. `!is_w4a8_quantized_` keeps W4A8 (INT4 packed into INT8 storage, which
   // also tags its weights TYPE_INT8) on its own path.
-  const bool int8_experts = enable_moe_int8_ && !is_w4a8_quantized_ && input_tensors[2].dtype == DataType::TYPE_INT8 &&
+  const bool int8_experts = (enable_moe_int8_ || is_w8a8_quantized_) && !is_w4a8_quantized_ &&
+                            input_tensors[2].dtype == DataType::TYPE_INT8 &&
                             input_tensors[3].dtype == DataType::TYPE_INT8;
-  if (int8_experts) {
-    // ─── INT8 (W8A8) expert path ───
+
+  if (int8_experts && is_gated) {
+    // ─── INT8 (W8A8) gated SwiGLU expert path ───
+    // hy_v3 w8a8_int8: per-expert INT8 weights with per-channel max-abs scales, activations
+    // quantized dynamically per token. ep==1 uses the non-EP pre-sort, ep>1 fuses the EP
+    // pre-sort with the activation quantization (same split as the BF16 and W4A8 paths).
+    if constexpr (std::is_same_v<T, float>) {
+      return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: INT8 MoE not supported for fp32 dtype");
+    } else {
+      KLLM_CHECK_WITH_INFO(input_tensors[2].weight_scales != nullptr,
+                           "INT8 MoE: up_gate_proj weight must have weight_scales bound");
+      KLLM_CHECK_WITH_INFO(input_tensors[3].weight_scales != nullptr,
+                           "INT8 MoE: down_proj weight must have weight_scales bound");
+      const int8_t* w1_int8 = static_cast<const int8_t*>(w1_ptr);
+      const int8_t* w2_int8 = static_cast<const int8_t*>(w2_ptr);
+      const float* w1_int8_scale = input_tensors[2].weight_scales->GetPtr<float>();
+      const float* w2_int8_scale = input_tensors[3].weight_scales->GetPtr<float>();
+
+      // MoeDesc tokens/topk: ep==1 keeps (m, K); ep>1 flattens the pre-sorted topk dimension.
+      const int64_t fc_tokens = (ep_size_ > 1) ? m * K : m;
+      const int64_t fc_topk = (ep_size_ > 1) ? 1 : K;
+
+      // Step 2+3a: sort the gathered tokens and quantize them to INT8 for FC1.
+      if (ep_size_ == 1) {
+        ret = XpuMoeFfnPreSorted<T, int>(ctx, hidden_states, topk_indices, block_stat, sorted_hidden, moe_index,
+                                         expert_m, lod, m, H, E, K, ncluster);
+        if (ret != 0)
+          return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: INT8 FfnPreSorted failed (ret={})", ret));
+        ret = XpuPerTokenQuantInt8<T>(ctx, sorted_hidden, sorted_int8, act_scale1, m * K, H);
+        if (ret != 0)
+          return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: INT8 FC1-input quant failed (ret={})", ret));
+      } else {
+        ret =
+            XpuMoeEpPreSortedQuant2d<T, int>(ctx, hidden_states, topk_indices, block_stat, sorted_int8, moe_index,
+                                             expert_m, lod, act_scale1, m, H, E_total, K, ncluster, ep_size_, ep_rank_);
+        if (ret != 0)
+          return Status(RET_RUNTIME_FAILED,
+                        fmt::format("KunlunMoeLayer: INT8 EpPreSortedQuant2d failed (ret={})", ret));
+      }
+
+      // Step 3b: Expert FC1 (gate|up), output width 2*I.
+      ret = XpuMoeFcFusionInt8<T, int>(ctx, sorted_int8, w1_int8, fc1_out, act_scale1, w1_int8_scale, fc_tokens,
+                                       fc_topk, m * K, 2 * I, H, E, moe_index, lod, /*apply_gelu=*/false);
+      if (ret != 0) return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: INT8 FC1 failed (ret={})", ret));
+
+      // Step 4+5a: Fused SwiGLU + INT8 quantization for FC2.
+      ret = XpuSiluAndMulQuantUnt<T>(ctx, fc1_out, act_int8, act_scale2, m * K, 2 * I, m * K, lod + E,
+                                     params_.swiglu_limit > 0.f ? params_.swiglu_limit : 0.f);
+      if (ret != 0)
+        return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: INT8 SiluAndMulQuantUnt failed (ret={})", ret));
+
+      // Step 5b: Expert FC2 (down projection), output width H; fc1_out is dead and reused as the
+      // destination, exactly as in the BF16 and legacy INT8 paths.
+      ret = XpuMoeFcFusionInt8<T, int>(ctx, act_int8, w2_int8, fc2_out, act_scale2, w2_int8_scale, fc_tokens, fc_topk,
+                                       m * K, H, I, E, moe_index, lod, /*apply_gelu=*/false);
+      if (ret != 0) return Status(RET_RUNTIME_FAILED, fmt::format("KunlunMoeLayer: INT8 FC2 failed (ret={})", ret));
+
+      ret = finalize(fc2_out);
+      if (ret != 0) return Status(RET_RUNTIME_FAILED, "KunlunMoeLayer: INT8 PostFusion failed");
+    }
+  } else if (int8_experts) {
     // Scoped to ep_size=1 non-gated GELU, i.e. exactly gpt_moe: that is the only configuration whose
     // loader quantizes the experts (GptMoeWeightLoader), and the only Kunlun MoE model with non-gated
     // GELU experts. Fail loudly rather than silently misreading the int8 weights anywhere else.

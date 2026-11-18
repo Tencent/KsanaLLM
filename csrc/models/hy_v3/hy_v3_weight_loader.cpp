@@ -4,10 +4,35 @@
 
 #include "models/hy_v3/hy_v3_weight_loader.h"
 
+#include <algorithm>
+#include <charconv>
+
 #include "model_loader/model_loader_utils.h"
 #include "models/hy_v3/hy_v3_config.h"
 
 namespace ksana_llm {
+
+namespace {
+
+int ParseExpertIndex(const std::string& weight_name) {
+  const std::string marker = ".mlp.experts.";
+  size_t pos = weight_name.find(marker);
+  if (pos == std::string::npos) {
+    return -1;
+  }
+  pos += marker.size();
+  const size_t end = weight_name.find('.', pos);
+  if (end == std::string::npos || end == pos) {
+    return -1;
+  }
+  int index = 0;
+  const char* begin = weight_name.data() + pos;
+  const char* finish = weight_name.data() + end;
+  const auto result = std::from_chars(begin, finish, index);
+  return result.ec == std::errc() && result.ptr == finish && index >= 0 ? index : -1;
+}
+
+}  // namespace
 
 HyV3WeightLoader::HyV3WeightLoader(std::shared_ptr<BaseModelConfig> model_config, std::shared_ptr<Environment> env,
                                    std::shared_ptr<Context> context)
@@ -29,6 +54,96 @@ bool HyV3WeightLoader::IsFp8() const {
   return hy_v3_config && hy_v3_config->quant != nullptr &&
          (hy_v3_config->quant_config.method == QUANT_FP8_E4M3 ||
           hy_v3_config->quant_config.method == QUANT_BLOCK_FP8_E4M3);
+}
+
+bool HyV3WeightLoader::IsW8A8() const {
+  auto hy_v3_config = std::dynamic_pointer_cast<HyV3Config>(model_config_);
+  return hy_v3_config && hy_v3_config->quant != nullptr && hy_v3_config->quant_config.method == QUANT_W8A8_KLX;
+}
+
+Status HyV3WeightLoader::ComputeExpertPartition(int dev_rank, size_t num_experts, size_t& num_experts_per_rank,
+                                               size_t& expert_start, size_t& expert_end, size_t& moe_tp_size,
+                                               size_t& tp_rank) const {
+  const auto& parallel = runtime_config_.parallel_basic_config;
+  const size_t ep = parallel.expert_parallel_size;
+  const size_t world = parallel.expert_world_size;
+  moe_tp_size = parallel.moe_tensor_para_size;
+  ExpertParallelConfig expert_config;
+  STATUS_CHECK_RETURN(env_->GetExpertParallelConfig(expert_config));
+  if (num_experts == 0 || ep == 0 || world == 0 || moe_tp_size == 0 || expert_config.expert_node_rank >= world ||
+      dev_rank < 0 || static_cast<size_t>(dev_rank) >= tp_) {
+    return Status(RET_MODEL_LOAD_FAILED, "hy_v3 w8a8_int8: invalid expert-parallel config or device rank");
+  }
+  tp_rank = moe_tp_size > 1 ? static_cast<size_t>(dev_rank) / ep : 0;
+  if (tp_rank >= moe_tp_size) {
+    return Status(RET_MODEL_LOAD_FAILED, "hy_v3 w8a8_int8: MoE tensor-parallel rank is out of range");
+  }
+  const size_t global_ep = world * ep;
+  num_experts_per_rank = num_experts / global_ep + (num_experts % global_ep != 0);
+  const size_t rank_expert_offset = expert_config.expert_node_rank * ep * num_experts_per_rank;
+  const size_t expert_offset = static_cast<size_t>(dev_rank) % ep * num_experts_per_rank;
+  expert_start = rank_expert_offset + expert_offset;
+  expert_end = std::min(num_experts, expert_start + num_experts_per_rank);
+  return Status();
+}
+
+Status HyV3WeightLoader::LoadW8A8MlpWeight(std::unordered_map<std::string, Tensor>& device_model_weights,
+                                         const std::string& weight_name, const Tensor& weight_tensor, int dev_rank,
+                                         TensorParallelMode tp_mode) {
+  size_t para_size = tp_;
+  size_t para_rank = static_cast<size_t>(dev_rank);
+  if (weight_name.find(".mlp.experts.") != std::string::npos) {
+    const int expert_idx = ParseExpertIndex(weight_name);
+    const auto config = std::dynamic_pointer_cast<HyV3Config>(model_config_);
+    if (expert_idx < 0 || static_cast<size_t>(expert_idx) >= config->moe_config.num_experts) {
+      return Status(RET_MODEL_LOAD_FAILED, fmt::format("hy_v3 w8a8_int8: invalid expert name {}", weight_name));
+    }
+    size_t num_experts_per_rank, expert_start, expert_end;
+    STATUS_CHECK_RETURN(ComputeExpertPartition(dev_rank, config->moe_config.num_experts, num_experts_per_rank,
+                                               expert_start, expert_end, para_size, para_rank));
+    if (static_cast<size_t>(expert_idx) < expert_start || static_cast<size_t>(expert_idx) >= expert_end) {
+      return Status();
+    }
+  }
+  return weight_method_->GetW8A8KlxMethod()->LoadW8Weight(device_model_weights, weight_name, weight_tensor, dev_rank,
+                                                        tp_mode, para_size, para_rank);
+}
+
+Status HyV3WeightLoader::load_mlp_gate_up_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
+                                             const std::string& weight_name, const Tensor& weight_tensor,
+                                             int dev_rank) {
+  return LoadW8A8MlpWeight(device_model_weights, weight_name, weight_tensor, dev_rank, TensorParallelMode::RowPara);
+}
+
+Status HyV3WeightLoader::load_mlp_down_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
+                                          const std::string& weight_name, const Tensor& weight_tensor, int dev_rank) {
+  return LoadW8A8MlpWeight(device_model_weights, weight_name, weight_tensor, dev_rank, TensorParallelMode::ColPara);
+}
+
+Status HyV3WeightLoader::CastW8A8WeightsToComputeType(std::unordered_map<std::string, Tensor>& dev_weights_map,
+                                                      int dev_rank) {
+  std::shared_ptr<HyV3Config> hy_v3_config = std::dynamic_pointer_cast<HyV3Config>(model_config_);
+  if (hy_v3_config == nullptr || hy_v3_config->weight_data_type == DataType::TYPE_BF16) {
+    return Status();
+  }
+
+  const DataType compute_type = hy_v3_config->weight_data_type;
+  size_t cast_count = 0;
+  for (auto& [weight_name, weight_tensor] : dev_weights_map) {
+    if (weight_tensor.dtype != DataType::TYPE_BF16) {
+      continue;
+    }
+    // The aux-loss-free expert bias is read as FP32 by the routing kernel; never cast it.
+    if (weight_name.find("e_score_correction_bias") != std::string::npos) {
+      continue;
+    }
+    STATUS_CHECK_RETURN(common_weight_loader_->CastDeviceTensorType(weight_tensor, compute_type, dev_rank));
+    ++cast_count;
+  }
+
+  KLLM_LOG_INFO << fmt::format("hy_v3 w8a8_int8: cast {} non-quantized weights from bf16 to {} for rank {}", cast_count,
+                               GetTypeString(compute_type), dev_rank);
+  return Status();
 }
 
 Status HyV3WeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
@@ -101,6 +216,61 @@ Status HyV3WeightLoader::process_experts_proj(std::unordered_map<std::string, Te
                                                                     static_cast<int>(num_experts));
   }
 
+  // w8a8_int8 (Kunlun): stack the local experts and bind their max-abs scales.
+  if (IsW8A8()) {
+    size_t num_experts_per_rank, expert_start, expert_end, moe_tp_size, tp_rank;
+    STATUS_CHECK_RETURN(ComputeExpertPartition(dev_rank, num_experts, num_experts_per_rank, expert_start, expert_end,
+                                               moe_tp_size, tp_rank));
+    if (expert_start >= expert_end) {
+      return Status(RET_MODEL_LOAD_FAILED, "hy_v3 w8a8_int8: no local experts for this rank");
+    }
+    const size_t local_experts = expert_end - expert_start;
+    const size_t inter = hy_v3_config->moe_config.moe_inter_size / moe_tp_size;
+    const size_t hidden = hy_v3_config->hidden_units;
+    std::vector<std::string> up_gate_weights, up_gate_scales, down_weights, down_scales;
+    const bool use_vllm_moe = hy_v3_config->moe_config.use_vllm_moe;
+    for (size_t expert_idx = expert_start; expert_idx < expert_end; ++expert_idx) {
+      const std::string prefix = fmt::format("{}{}.", weight_prefix_name, expert_idx);
+      for (const char* projection : {use_vllm_moe ? "gate_proj" : "up_proj",
+                                     use_vllm_moe ? "up_proj" : "gate_proj", "down_proj"}) {
+        const std::string weight_name = prefix + projection + ".weight";
+        const std::string scale_name = W8A8KlxMethod::GetScaleName(weight_name);
+        const auto weight = device_model_weights.find(weight_name);
+        const auto scale = device_model_weights.find(scale_name);
+        const bool is_down = std::string(projection) == "down_proj";
+        const std::vector<size_t> expected_shape = is_down ? std::vector<size_t>{hidden, inter}
+                                                          : std::vector<size_t>{inter, hidden};
+        if (weight == device_model_weights.end() || weight->second.dtype != TYPE_INT8 ||
+            weight->second.shape != expected_shape) {
+          return Status(RET_MODEL_LOAD_FAILED, fmt::format("hy_v3 w8a8_int8: missing or invalid expert weight {}",
+                                                           weight_name));
+        }
+        if (scale == device_model_weights.end() || scale->second.dtype != TYPE_FP32 ||
+            scale->second.GetElementNumber() != expected_shape[0]) {
+          return Status(RET_MODEL_LOAD_FAILED, fmt::format("hy_v3 w8a8_int8: missing or invalid expert scale {}",
+                                                           scale_name));
+        }
+        (is_down ? down_weights : up_gate_weights).push_back(weight_name);
+        (is_down ? down_scales : up_gate_scales).push_back(scale_name);
+      }
+    }
+    const std::string up_gate_name = weight_prefix_name + "up_gate_proj.weight";
+    const std::string down_name = weight_prefix_name + "down_proj.weight";
+    STATUS_CHECK_RETURN(common_weight_loader_->AutoMergeWeight(up_gate_weights, up_gate_name, device_model_weights,
+                                                                dev_rank));
+    STATUS_CHECK_RETURN(common_weight_loader_->AutoMergeWeight(
+        up_gate_scales, W8A8KlxMethod::GetScaleName(up_gate_name), device_model_weights, dev_rank));
+    STATUS_CHECK_RETURN(
+        common_weight_loader_->AutoMergeWeight(down_weights, down_name, device_model_weights, dev_rank));
+    STATUS_CHECK_RETURN(common_weight_loader_->AutoMergeWeight(down_scales, W8A8KlxMethod::GetScaleName(down_name),
+                                                                device_model_weights, dev_rank));
+    device_model_weights.at(up_gate_name).shape = {local_experts, 2 * inter, hidden};
+    device_model_weights.at(down_name).shape = {local_experts, hidden, inter};
+    STATUS_CHECK_RETURN(weight_method_->GetW8A8KlxMethod()->ProcessW8ExpertStackedWeight(device_model_weights,
+                                                                                       up_gate_name, dev_rank));
+    return weight_method_->GetW8A8KlxMethod()->ProcessW8ExpertStackedWeight(device_model_weights, down_name, dev_rank);
+  }
+
   // BF16 path: merge per-expert gate/up into a batched up_gate_proj tensor.
   {
     const std::string up_gate_proj_name = fmt::format("{}up_gate_proj.weight", weight_prefix_name);
@@ -146,10 +316,22 @@ Status HyV3WeightLoader::PreProcessModelWeights(const std::unordered_map<std::st
 #define REGISTER_FP8E4M3(key, weight_name)                                                        \
   weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetFp8E4m3Method().get(), \
                                                         &Fp8E4m3Method::key##_##weight_name)
+#define REGISTER_W8A8_KLX(key, weight_name) \
+  weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetW8A8KlxMethod().get(), \
+                                                     &W8A8KlxMethod::key##_##weight_name)
 #define REGISTER_CUSTOM(key, weight_name) \
   weight_method_->GetRegistry()[#key][#weight_name].Add(this, &HyV3WeightLoader::key##_##weight_name)
 
-  if (IsFp8()) {
+  if (IsW8A8()) {
+    REGISTER_W8A8_KLX(load, attn_q_k_v_proj);
+    REGISTER_W8A8_KLX(load, attn_o_proj);
+    REGISTER_CUSTOM(load, mlp_gate_up_proj);
+    REGISTER_CUSTOM(load, mlp_down_proj);
+    REGISTER_W8A8_KLX(process, attn_qkv_proj);
+    REGISTER_W8A8_KLX(process, attn_o_proj);
+    REGISTER_W8A8_KLX(process, mlp_gate_up_proj);
+    REGISTER_W8A8_KLX(process, mlp_down_proj);
+  } else if (IsFp8()) {
     REGISTER_FP8E4M3(load, attn_q_k_v_proj);
     REGISTER_FP8E4M3(load, attn_o_proj);
     REGISTER_FP8E4M3(load, mlp_gate_up_proj);
@@ -180,6 +362,7 @@ Status HyV3WeightLoader::PreProcessModelWeights(const std::unordered_map<std::st
 
 #undef REGISTER_COMMON
 #undef REGISTER_FP8E4M3
+#undef REGISTER_W8A8_KLX
 #undef REGISTER_CUSTOM
   return Status();
 }
@@ -336,6 +519,11 @@ Status HyV3WeightLoader::PostProcessModelWeights(std::unordered_map<std::string,
   // would produce reference_wrapper<const char[]> and throw bad_any_cast.
   const std::string lm_head_name = "lm_head.";
   registry["lm_head"].Run<Status>(dev_weights_map, lm_head_name, dev_rank);
+
+  // All merges are done: align the remaining BF16 parameters with the compute dtype.
+  if (IsW8A8()) {
+    STATUS_CHECK_RETURN(CastW8A8WeightsToComputeType(dev_weights_map, dev_rank));
+  }
 
   return Status();
 }

@@ -91,25 +91,17 @@ Status HyV3DecoderLayer::ForwardMlp(std::vector<Tensor>& hidden_buffer_tensors_0
   STATUS_CHECK_RETURN(
       moe_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], reduce_buffer_tensors[0], moe_buffer_tensors));
 
-  // Preserve routed output before the shared expert reuses moe_buffer_tensors.
-  MemcpyAsync(reduce_buffer_tensors[0].GetPtr<void>(), moe_buffer_tensors[0].GetPtr<void>(),
-              moe_buffer_tensors[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
-              forwarding_context.GetContext()->device->GetPrimaryComputeStream());
-  reduce_buffer_tensors[0].shape = moe_buffer_tensors[0].shape;
-  reduce_buffer_tensors[0].dtype = moe_buffer_tensors[0].dtype;
-
-  // Shared expert over the SAME (post-attention-norm) input.
   STATUS_CHECK_RETURN(
-      shared_mlp_->Forward(hidden_buffer_tensors_0, moe_buffer_tensors, is_multi_token_forward, forwarding_context));
+      shared_mlp_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
 
-  // TwoLayeredFFN writes to reduce_buffer_tensors (== moe_buffer_tensors here) when a communicator
-  // exists (TP>1), else into hidden_buffer_tensors_0 via its internal swap.
+  // TwoLayeredFFN writes to reduce_buffer_tensors when a communicator exists (TP>1), else into
+  // hidden_buffer_tensors_0 via its internal swap.
   const bool has_model_communicator = (forwarding_context.GetModelCommunicator() != nullptr);
-  auto& shared_expert_output = has_model_communicator ? moe_buffer_tensors[0] : hidden_buffer_tensors_0[0];
+  auto& shared_expert_output = has_model_communicator ? reduce_buffer_tensors[0] : hidden_buffer_tensors_0[0];
   if (has_model_communicator) {
-    STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_tensors[0], shared_expert_output, reduce_buffer_tensors));
+    STATUS_CHECK_RETURN(add_->Forward(shared_expert_output, moe_buffer_tensors[0], reduce_buffer_tensors));
   } else {
-    STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_tensors[0], shared_expert_output, hidden_buffer_tensors_0));
+    STATUS_CHECK_RETURN(add_->Forward(shared_expert_output, moe_buffer_tensors[0], hidden_buffer_tensors_0));
   }
   return Status();
 }

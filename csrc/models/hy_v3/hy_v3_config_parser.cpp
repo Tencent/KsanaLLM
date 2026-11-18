@@ -4,6 +4,8 @@
 
 #include "models/hy_v3/hy_v3_config_parser.h"
 
+#include <stdexcept>
+
 #include "configure/environment.h"
 #include "configure/json_config_utils.h"
 #include "configure/quant_config_parser.h"
@@ -22,14 +24,21 @@ Status HyV3ConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   model_config = hy_v3_config;
 
   hy_v3_config->model_dir = model_dir;
-  // HunYuan V3 checkpoints are bfloat16 but config.json omits torch_dtype (GetModelDataType would
-  // otherwise default to float16 and mismatch the BF16 weights). Honor an explicit dtype if present.
-  hy_v3_config->weight_data_type = (config_json.contains("torch_dtype") || config_json.contains("dtype"))
+  const bool is_w8a8 = config_json.contains("quantization_config") &&
+                       config_json["quantization_config"].value("quant_method", "") == "w8a8_int8";
+  if (is_w8a8) {
+    try {
+      hy_v3_config->weight_data_type = GetModelDataType(config_json);
+    } catch (const std::runtime_error& error) {
+      return Status(RET_MODEL_LOAD_FAILED, fmt::format("hy_v3 w8a8_int8: {}", error.what()));
+    }
+  } else {
+    hy_v3_config->weight_data_type = (config_json.contains("torch_dtype") || config_json.contains("dtype"))
                                        ? GetModelDataType(config_json)
                                        : DataType::TYPE_BF16;
+  }
   hy_v3_config->type = config_json.value("model_type", "hy_v3");
 
-  // Reference: /data1/models/Hy3-29183/config.json (HYV3ForCausalLM)
   hy_v3_config->head_num = config_json.value("num_attention_heads", 64);
   hy_v3_config->num_key_value_heads = config_json.value("num_key_value_heads", 8);
   hy_v3_config->inter_size = config_json.value("intermediate_size", 13312);
@@ -75,8 +84,8 @@ Status HyV3ConfigParser::ParseModelConfig(const nlohmann::json &config_json,
 
   // Parse quantization config
   auto env = Singleton<Environment>::GetInstance();
-  STATUS_CHECK_RETURN(
-      ParseQuantConfig(config_json, hy_v3_config, env->GetYamlWeightQuantMethod(), env->GetYamlGptqBackend()));
+  STATUS_CHECK_RETURN(ParseQuantConfig(config_json, hy_v3_config, env->GetYamlWeightQuantMethod(),
+                                       env->GetYamlGptqBackend()));
 
   return Status();
 }
@@ -125,10 +134,12 @@ Status HyV3ConfigParser::ParseMoeConfig(const nlohmann::json &config_json, std::
   return Status();
 }
 
-Status HyV3ConfigParser::ParseQuantConfig(const nlohmann::json &config_json, std::shared_ptr<HyV3Config> hy_v3_config,
+Status HyV3ConfigParser::ParseQuantConfig(const nlohmann::json &config_json,
+                                          std::shared_ptr<HyV3Config> hy_v3_config,
                                           const std::string &yaml_weight_quant_method,
                                           const std::string &yaml_gptq_backend) {
-  // hy_v3 supports BF16 (no quantization) and FP8-E4M3 static per-tensor quantization.
+  // hy_v3 supports BF16 (no quantization), FP8-E4M3 static per-tensor quantization, and the
+  // Kunlun-only w8a8_int8 checkpoint format.
   if (config_json.contains("quantization_config")) {
     hy_v3_config->quant = &hy_v3_config->quant_config;
   }
@@ -138,6 +149,39 @@ Status HyV3ConfigParser::ParseQuantConfig(const nlohmann::json &config_json, std
       // Shared with qwen3_moe / glm4_moe / deepseek: detects per-tensor (static) vs
       // blockwise (weight_block_size present, dynamic activation).
       ParseFP8QuantConfig(config_json["quantization_config"], hy_v3_config->moe != nullptr, hy_v3_config->quant_config);
+    } else if (quant_method == "w8a8_int8") {
+#ifdef ENABLE_KUNLUN
+      // Per-channel INT8 weights with FP32 (max-abs) scales, handled by the Kunlun klx kernels.
+      hy_v3_config->quant_config.method = QUANT_W8A8_KLX;
+      hy_v3_config->quant_config.bits = 8;
+      hy_v3_config->quant_config.backend = DEFAULT_LINEAR_BACKEND;
+      if (config_json["quantization_config"].contains("ignore")) {
+        hy_v3_config->quant_config.ignored_layers =
+            config_json["quantization_config"]["ignore"].get<std::vector<std::string>>();
+        std::string ignored_names;
+        for (const auto &name : hy_v3_config->quant_config.ignored_layers) {
+          // Only the fixed HY3 non-quantized layout is supported, not arbitrary mixed precision.
+          if (name != "lm_head" && name != "model.embed_tokens") {
+            return Status(RET_MODEL_LOAD_FAILED,
+                          fmt::format("hy_v3 w8a8_int8: unsupported quantization ignore entry: {}", name));
+          }
+          ignored_names += ignored_names.empty() ? name : ", " + name;
+        }
+        KLLM_LOG_INFO << fmt::format("hy_v3 w8a8_int8: ignored layers: {}", ignored_names);
+      }
+
+      // MTP is not implemented on the Kunlun w8a8_int8 path. Drop the nextn layers so their
+      // weights are filtered out; the generic schedule parser then zeroes mtp_step_num.
+      if (hy_v3_config->num_nextn_predict_layers > 0) {
+        KLLM_LOG_WARNING << fmt::format(
+            "hy_v3 w8a8_int8: dropping {} MTP (nextn) layer(s), which this path does not implement",
+            hy_v3_config->num_nextn_predict_layers);
+        hy_v3_config->num_nextn_predict_layers = 0;
+      }
+#else
+      KLLM_LOG_ERROR << "hy_v3 w8a8_int8 requires a Kunlun build";
+      return Status(RET_MODEL_LOAD_FAILED, "hy_v3 w8a8_int8 requires a Kunlun build (configure with -DWITH_KUNLUN=ON)");
+#endif
     } else {
       KLLM_LOG_ERROR << fmt::format("hy_v3 does not support quant method: {}", quant_method);
       return Status(RET_MODEL_LOAD_FAILED, fmt::format("hy_v3 does not support quant method: {}", quant_method));

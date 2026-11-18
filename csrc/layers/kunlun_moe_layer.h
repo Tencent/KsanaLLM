@@ -61,6 +61,9 @@ class KunlunMoeLayer : public BaseMoeLayer {
   // Quantization control
   bool use_e_score_correction_bias_ = false;
   bool is_w4a8_quantized_ = false;  // Expert weights are INT4x2 (int4 packed in pairs)
+  // w8a8_int8 experts (hy_v3): plain INT8 weights plus per-channel FP32 max-abs scales. Detected
+  // from MoeLayerParameters::int_weight_dtype, which the factory sets for QUANT_W8A8_KLX.
+  bool is_w8a8_quantized_ = false;
   // INT8 (W8A8) experts, cached from RuntimeConfig::enable_moe_int8 at Init (yaml
   // setting.global.enable_moe_int8). Read by GetWorkspaceSize and ForwardT; the actual int8 weights
   // are produced by GptMoeWeightLoader under the same switch.

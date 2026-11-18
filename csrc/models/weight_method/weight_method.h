@@ -18,6 +18,7 @@
 #include "models/weight_method/rtn_method.h"
 #include "models/weight_method/w4a8_awq_method.h"
 #include "models/weight_method/w4a8_klx_method.h"
+#include "models/weight_method/w8a8_klx_method.h"
 
 namespace ksana_llm {
 
@@ -70,6 +71,7 @@ class WeightMethod {
   std::shared_ptr<GptqMethod> GetGptqMethod() const { return gptq_method_; }
   std::shared_ptr<RtnMethod> GetRtnMethod() const { return rtn_method_; }
   std::shared_ptr<Fp8E4m3Method> GetFp8E4m3Method() const { return fp8_e4m3_method_; }
+  std::shared_ptr<W8A8KlxMethod> GetW8A8KlxMethod() const { return w8a8_klx_method_; }
   RegistryType& GetRegistry() { return registry_; }
 
  public:
@@ -84,6 +86,7 @@ class WeightMethod {
   std::shared_ptr<GptqMethod> gptq_method_;
   std::shared_ptr<RtnMethod> rtn_method_;
   std::shared_ptr<Fp8E4m3Method> fp8_e4m3_method_;
+  std::shared_ptr<W8A8KlxMethod> w8a8_klx_method_;
 };
 
 }  // namespace ksana_llm

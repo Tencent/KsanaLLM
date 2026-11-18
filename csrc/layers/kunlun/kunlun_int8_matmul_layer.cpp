@@ -38,7 +38,7 @@ Status KunlunInt8MatMulLayer::Init(const std::vector<std::any>& parameters, cons
   // A fixed aligned offset keeps the shared layout stable as token counts change.
   constexpr size_t kAlignment = 64;
   scale_offset_ = (max_m_ * k_ + kAlignment - 1) / kAlignment * kAlignment;
-  KLLM_LOG_INFO << "KunlunInt8MatMulLayer initialized (W4A8_KLX quantization support).";
+  KLLM_LOG_INFO << "KunlunInt8MatMulLayer initialized.";
   return Status();
 }
 
