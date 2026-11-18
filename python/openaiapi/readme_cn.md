@@ -357,6 +357,29 @@ Owner 是 `serving_chat.py`。它只决定何时创建 Parser、先跑谁、字�
 - `tool_choice=none` 绕过 Tool Parser，但不绕过 Reasoning Parser；
 - Kimi-K2 / Kimi-K3 的 tool call ID 会参考历史调用数继续编号，Serving 在 Parser 返回后写入，不由单个 Parser 独自分配全局序号。
 
+### 8.5 Chat Completions v2（`KSANA_ENABLE_OPENAI_V2=1`）
+
+默认使用 v1。启动前设置 `KSANA_ENABLE_OPENAI_V2=1` 启用 v2；未设置或其他值均使用 v1。环境变量在服务创建 OpenAI 配置时读取，修改后需要重新启动服务。
+
+| 参数 | 作用 |
+| --- | --- |
+| `KSANA_ENABLE_OPENAI_V2=1` | 启用 Chat Completions v2；Completions/Embeddings/Models 不受影响 |
+| `--chat-encoding` | `auto`（默认）、`deepseek_v32`、`deepseek_v4`、`deepseek_v41`、`delegating`、`plain` |
+
+```bash
+KSANA_ENABLE_OPENAI_V2=1 python python/serving_server.py --config_file examples/ksana_llm.yaml
+```
+
+`auto` 时：`--tool-call-parser` 为 `deepseek_v32/v4/v41` 选原生 DeepSeek encoding；给了其它旧参数选 `DelegatingChatEncoding`（组合现有 Reasoning/Tool Parser）；都没给时按 chat template 识别，失败退回 `plain` 并打 warning。DeepSeek V4/V4.1 词表相同，须显式指定。
+
+链路（`serving_chat_v2.py`）：`ChatEncoding.render` → `RequestConverter` → `EngineOutputStream`（累计快照转增量）→ `IncrementalDetokenizer` → 输出解析器（`output_parsers/`，产出 `ParserEvent`）→ `ChatStreamProcessor`（tool id、parallel 过滤、logprobs、finish_reason）→ `ChatCompletionFormatter`。非流式就是流式事件的折叠。模型相关逻辑都在 `encodings/` 中。
+
+完整设计（接口、输出解析器、encoding 选择、对外行为与扩展方式）见 [Serving Chat V2 方案设计](../../docs/design/openaiapi/serving-chat-v2-design.md)。与 v1 的行为差异登记在 `python/tests/openaiapi_v2/test_v1_v2_diff.py`。测试：
+
+```bash
+PYTHONPATH=python:python/tests python -m pytest --noconftest -q python/tests/openaiapi_v2
+```
+
 ## 9. 普通 Chat 与 JSON Schema 示例
 
 普通 Chat 不需要 Parser：

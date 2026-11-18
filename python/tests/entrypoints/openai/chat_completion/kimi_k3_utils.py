@@ -10,7 +10,7 @@ from openaiapi.openai_protocol import ChatCompletionRequest
 from openaiapi.serving_chat import KsanaOpenAIServingChat
 
 from .utils import Status as OkStatus
-from .utils import Timing
+from .utils import Timing, make_serving_v2
 
 
 OPEN_TOKEN = "<|open|>"
@@ -141,9 +141,12 @@ class Output:
         self.finish_status = OkStatus()
 
 
-def _make_serving():
+def _make_serving(impl="v1", *, enable_auto_tool_choice=True):
     """装配真实 Serving 逻辑及 Kimi 解析器，使用假分词器和引擎配置，不加载模型或启动服务。"""
     tokenizer = FakeTokenizer()
+    if impl == "v2":
+        return make_serving_v2(tokenizer, tool_call_parser="kimi_k3", reasoning_parser_name="kimi_k3",
+                               enable_auto_tool_choice=enable_auto_tool_choice, model_name="test")
     serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
     serving.tokenizer = tokenizer
     serving.config = OpenAIConfig(
@@ -245,25 +248,60 @@ def _stream_semantics(chunks, num_choices):
     return values
 
 
+def is_v2(serving):
+    return not isinstance(serving, KsanaOpenAIServingChat)
+
+
+def tool_parser_cls(serving):
+    return serving.encoding.tool_parser_cls if is_v2(serving) else serving.tool_parser
+
+
+def make_entry_serving(impl, tokenizer, generate, *, enable_auto_tool_choice):
+    """Serving built through its public constructor; ``generate`` stands in for the engine."""
+    if impl == "v2":
+        serving = make_serving_v2(tokenizer, tool_call_parser="kimi_k3", reasoning_parser_name="kimi_k3",
+                                  enable_auto_tool_choice=enable_auto_tool_choice, model_name="test")
+        serving.llm_server.model.generate = generate
+        return serving
+    server = SimpleNamespace(
+        tokenizer=tokenizer, model=SimpleNamespace(generate=generate),
+        engine_args=SimpleNamespace(trust_remote_code=True, served_model_name='test', max_token_len=4096))
+    config = OpenAIConfig(tool_call_parser='kimi_k3', reasoning_parser='kimi_k3',
+                          enable_auto_tool_choice=enable_auto_tool_choice)
+    return KsanaOpenAIServingChat(server, config, chat_template_content_format='auto')
+
+
 async def full(serving, request, choices):
     """将预先构造的模型 token 交给真实非流式响应生成器，跳过模型推理本身。"""
+    if is_v2(serving):
+        serving.llm_server.model.snapshots = [Output(choices)]
+        return await serving.create_chat_completion(request.model_copy(update={"stream": False}))
     return await serving._chat_completion_full_generator(
         [(OkStatus(), Output(choices), Timing())], 'review-full', 'test',
         request, request.messages, serving.tokenizer, [3])
 
 
-async def stream(serving, request, snapshots):
-    """依次送入引擎的累计快照，再收集并拼接真实流式响应。
+async def stream_chunks(serving, request, snapshots):
+    """依次送入引擎的累计快照，返回真实流式响应的 SSE 字符串。
 
     单候选分两步生成 [a, b] 时，应传 [[[a]], [[a, b]]]，不是 [[[a]], [[b]]]。
     """
+    if is_v2(serving):
+        serving.llm_server.model.snapshots = [Output(choices) for choices in snapshots]
+        result = await serving.create_chat_completion(request.model_copy(update={"stream": True}))
+        return [chunk async for chunk in result]
+
     async def outputs():
         for choices in snapshots:
             yield Output(choices)
-    chunks = [chunk async for chunk in serving._chat_completion_stream_generator(
+    return [chunk async for chunk in serving._chat_completion_stream_generator(
         outputs(), 'review-stream', 'test', serving.tokenizer, False, request,
         request.messages, [3], Timing())]
-    return _stream_semantics(chunks, request.n or 1)
+
+
+async def stream(serving, request, snapshots):
+    """依次送入引擎的累计快照，再收集并拼接真实流式响应。"""
+    return _stream_semantics(await stream_chunks(serving, request, snapshots), request.n or 1)
 
 
 def request(**kwargs):
@@ -276,7 +314,7 @@ async def preprocess(serving, req):
     """走真实请求预处理，让模板参数、历史消息和提示词截断逻辑参与测试。"""
     return await serving._preprocess_chat(
         req, serving.tokenizer, req.messages, chat_template=None,
-        chat_template_content_format='auto', tool_parser=serving.tool_parser,
+        chat_template_content_format='auto', tool_parser=tool_parser_cls(serving),
         chat_template_kwargs=req.chat_template_kwargs,
         truncate_prompt_tokens=req.truncate_prompt_tokens)
 

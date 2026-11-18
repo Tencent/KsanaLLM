@@ -270,7 +270,10 @@ class RequestConverter:
         if hasattr(request, 'seed') and request.seed is not None:
             config["seed"] = request.seed
 
-        if config["num_return_sequences"] > config["num_beams"]:
+        # Beam search returns at most num_beams beams. Without it the engine samples one independent
+        # sequence per return sequence (model_driver: one InferRequest per output_group slot), so OpenAI n
+        # passes through instead of being cut to 1.
+        if config["num_beams"] > 1 and config["num_return_sequences"] > config["num_beams"]:
             config["num_return_sequences"] = config["num_beams"]
 
         model_tool_structural_tag = self._get_model_tool_structural_tag(request)
@@ -518,8 +521,7 @@ class RequestConverter:
     ):
 
         if hasattr(request, 'stop') and request.stop:
-            stop_words = [request.stop] if isinstance(request.stop, str) else request.stop
-            ksana_request["sampling_config"]["stop_words"] = stop_words
+            self._add_stop_strings(ksana_request, request.stop)
 
         if hasattr(request, 'stop_token_ids') and request.stop_token_ids:
             ksana_request["sampling_config"]["stop_token_ids"] = request.stop_token_ids
@@ -546,7 +548,9 @@ class RequestConverter:
             if hasattr(request, param):
                 value = getattr(request, param)
                 if value is not None:
-                    if param in ['stop_strings', 'allowed_token_ids', 'structural_tag']:
+                    if param == 'stop_strings':
+                        self._add_stop_strings(ksana_request, value)
+                    elif param in ['allowed_token_ids', 'structural_tag']:
                         ksana_request["sampling_config"][param] = value
                     else:
                         ksana_request[param] = value
@@ -554,6 +558,14 @@ class RequestConverter:
         # handle Extra Fields
         if hasattr(request, '__pydantic_extra__') and request.__pydantic_extra__:
             self._handle_extra_fields(request.__pydantic_extra__, ksana_request)
+
+    @staticmethod
+    def _add_stop_strings(ksana_request: Dict[str, Any], stop) -> None:
+        """OpenAI ``stop`` and the ``stop_strings`` extension both become the engine's ``stop_strings``."""
+        strings = ksana_request["sampling_config"].setdefault("stop_strings", [])
+        for value in [stop] if isinstance(stop, str) else stop:
+            if value and value not in strings:
+                strings.append(value)
 
     def _handle_extra_fields(
         self,
@@ -607,9 +619,7 @@ class RequestConverter:
                 logger.warning(f"Unknown extra parameter: {field_name}")
 
         if 'stop' in extra_fields and extra_fields['stop'] is not None:
-            stop_value = extra_fields['stop']
-            stop_words = [stop_value] if isinstance(stop_value, str) else stop_value
-            ksana_request["sampling_config"]["stop_words"] = stop_words
+            self._add_stop_strings(ksana_request, extra_fields['stop'])
 
     # ===== 输出格式化方法 =====
 

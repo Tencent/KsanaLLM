@@ -9,7 +9,7 @@ import pytest
 from openaiapi.openai_protocol import DeltaMessage, DeltaToolCall, DeltaFunctionCall
 from openaiapi.tool_parsers import ToolParserManager
 from . import kimi_k3_utils as kimi
-from .utils import make_serving, make_request, full_response
+from .utils import IMPLS, make_serving, make_request, full_response
 
 
 @pytest.mark.asyncio
@@ -17,8 +17,9 @@ from .utils import make_serving, make_request, full_response
 @pytest.mark.parametrize("step", [1, 17, 10000])
 @pytest.mark.parametrize("parallel", [False, True, None])
 @pytest.mark.parametrize("different", [False, True])
-async def test_full_stream_limit_and_choice_isolation(thinking, step, parallel, different):
-    serving = kimi._make_serving()
+@pytest.mark.parametrize("impl", IMPLS)
+async def test_full_stream_limit_and_choice_isolation(thinking, step, parallel, different, impl):
+    serving = kimi._make_serving(impl)
     tools = copy.deepcopy(kimi.TOOLS)
     tools[0]["function"]["strict"] = False
     tools.append(copy.deepcopy(tools[0]))
@@ -28,7 +29,11 @@ async def test_full_stream_limit_and_choice_isolation(thinking, step, parallel, 
                            chat_template_kwargs={"thinking": thinking})
     # 测试返回过滤兜底时，喂入模型违反次数约束的实际双调用协议。
     # parser 不感知生成文法，以保留它解析出多个调用的既有行为。
-    serving.tool_parser = type("UnconstrainedK3Parser", (serving.tool_parser,), {"structural_tag_model": None})
+    if impl == "v1":
+        serving.tool_parser = type("UnconstrainedK3Parser", (serving.tool_parser,), {"structural_tag_model": None})
+    else:
+        serving.encoding.tool_parser_cls = type("UnconstrainedK3Parser", (serving.encoding.tool_parser_cls,),
+                                                {"structural_tag_model": None})
     choices = []
     for value in (1, 3):
         tokenizer = serving.tokenizer
@@ -100,15 +105,12 @@ class PendingReasoningParser:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reasoning", [None, PendingReasoningParser])
 @pytest.mark.parametrize("parallel", [False, True])
-async def test_pending_and_flush_keep_first_call_and_usage(reasoning, parallel):
-    serving = make_serving(tool_parser=EndStageToolParser, reasoning_parser=reasoning)
+@pytest.mark.parametrize("impl", IMPLS)
+async def test_pending_and_flush_keep_first_call_and_usage(reasoning, parallel, impl):
+    serving = make_serving(tool_parser=EndStageToolParser, reasoning_parser=reasoning, impl=impl)
     request = make_request(tools=kimi.TOOLS, tool_choice="auto", parallel_tool_calls=parallel,
                            n=2, stream=True, stream_options={"include_usage": True})
-
-    async def outputs():
-        yield kimi.Output([[ord("a")], [ord("b")]])
-    chunks = [c async for c in serving._chat_completion_stream_generator(
-        outputs(), "test", "test", serving.tokenizer, False, request, request.messages, [3], kimi.Timing())]
+    chunks = await kimi.stream_chunks(serving, request, [[[ord("a")], [ord("b")]]])
     assert chunks[-1].strip() == "data: [DONE]"
     actual = kimi._stream_semantics(chunks, 2)
     for semantics in actual.values():
@@ -122,8 +124,9 @@ async def test_pending_and_flush_keep_first_call_and_usage(reasoning, parallel):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("parallel", [False, True])
-async def test_legacy_required_and_named_multiple_choices(parallel):
-    serving = make_serving()
+@pytest.mark.parametrize("impl", IMPLS)
+async def test_legacy_required_and_named_multiple_choices(parallel, impl):
+    serving = make_serving(impl=impl)
     tools = kimi.TOOLS
     request = make_request(tools=tools, tool_choice="required", parallel_tool_calls=parallel, n=2)
     text = '[{"name":"calc","parameters":{"x":1}},{"name":"calc","parameters":{"x":2}}]'
@@ -132,12 +135,7 @@ async def test_legacy_required_and_named_multiple_choices(parallel):
     request.tool_choice = make_request(
         tools=tools, tool_choice={"type": "function", "function": {"name": "calc"}}).tool_choice
     request.stream = True
-
-    async def outputs():
-        yield kimi.Output([[ord(c) for c in '{"x":1}'], [ord(c) for c in '{"x":2}']])
-    chunks = [c async for c in serving._chat_completion_stream_generator(
-        outputs(), "test", "test", serving.tokenizer, False, request, request.messages, [3], kimi.Timing())]
-    actual = kimi._stream_semantics(chunks, 2)
+    actual = await kimi.stream(serving, request, [[[ord(c) for c in '{"x":1}'], [ord(c) for c in '{"x":2}']]])
     for i, semantics in actual.items():
         assert len(semantics["tools"]) == 1
         assert semantics["tools"][0]["arguments"] == {"x": i + 1}
@@ -155,15 +153,11 @@ class FlushReasoningParser(PendingReasoningParser):
 
 
 @pytest.mark.asyncio
-async def test_reasoning_flush_uses_same_output_limit():
-    serving = make_serving(tool_parser=EndStageToolParser, reasoning_parser=FlushReasoningParser)
+@pytest.mark.parametrize("impl", IMPLS)
+async def test_reasoning_flush_uses_same_output_limit(impl):
+    serving = make_serving(tool_parser=EndStageToolParser, reasoning_parser=FlushReasoningParser, impl=impl)
     request = make_request(tools=kimi.TOOLS, tool_choice="auto", parallel_tool_calls=False, n=2)
-
-    async def outputs():
-        yield kimi.Output([[ord("a")], [ord("b")]])
-    chunks = [c async for c in serving._chat_completion_stream_generator(
-        outputs(), "test", "test", serving.tokenizer, False, request, request.messages, [3], kimi.Timing())]
-    for semantics in kimi._stream_semantics(chunks, 2).values():
+    for semantics in (await kimi.stream(serving, request, [[[ord("a")], [ord("b")]]])).values():
         assert semantics["tools"] == [{"id": "call-0", "name": "calc", "arguments": {"x": 1}}]
         assert semantics["reasoning"] == "reason"
         assert semantics["content"] == "body"
@@ -173,8 +167,9 @@ async def test_reasoning_flush_uses_same_output_limit():
 @pytest.mark.parametrize("parser", ["deepseek_v4", "deepseek_v41"])
 @pytest.mark.parametrize("parallel", [False, True, None])
 @pytest.mark.parametrize("step", [1, 10000])
-async def test_dsml_full_stream_preserves_ids_and_arguments(parser, parallel, step):
-    serving = make_serving(tool_parser=ToolParserManager.get_tool_parser(parser))
+@pytest.mark.parametrize("impl", IMPLS)
+async def test_dsml_full_stream_preserves_ids_and_arguments(parser, parallel, step, impl):
+    serving = make_serving(tool_parser=ToolParserManager.get_tool_parser(parser), impl=impl)
     serving.config.tool_call_parser = parser
     request = make_request(tools=kimi.TOOLS, tool_choice="auto", parallel_tool_calls=parallel, n=2)
     outer, invoke, parameter = ((" calls", " invoke", " parameter") if parser == "deepseek_v41"
@@ -205,8 +200,9 @@ async def test_dsml_full_stream_preserves_ids_and_arguments(parser, parallel, st
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("parallel", [False, True, None])
-async def test_legacy_required_stream_limits_first_call(parallel):
-    serving = make_serving()
+@pytest.mark.parametrize("impl", IMPLS)
+async def test_legacy_required_stream_limits_first_call(parallel, impl):
+    serving = make_serving(impl=impl)
     request = make_request(tools=kimi.TOOLS, tool_choice="required", parallel_tool_calls=parallel, n=2)
     text = '[{"name":"calc","parameters":{"x":1}},{"name":"calc","parameters":{"x":2}}]'
     ids = serving.tokenizer.encode(text)
@@ -220,6 +216,7 @@ async def test_legacy_required_stream_limits_first_call(parallel):
 
 @pytest.mark.asyncio
 async def test_logprobs_exit_keeps_first_call_and_reasoning():
+    """v1 only: exercises KsanaOpenAIServingChat._generate_stream_chunk (v2: ChatStreamProcessor)."""
     serving = make_serving()
     delta = DeltaMessage(reasoning_content="reason", content="answer", tool_calls=[
         DeltaToolCall(index=i, function=DeltaFunctionCall(name=name, arguments="{}"))
@@ -238,12 +235,13 @@ async def test_logprobs_exit_keeps_first_call_and_reasoning():
 @pytest.mark.parametrize("thinking", [False, True])
 @pytest.mark.parametrize("parallel", [False, True])
 @pytest.mark.parametrize("step", [1, 17, 10000])
-async def test_k3_native_body_and_tools_match_grammar_and_serving(thinking, parallel, step):
+@pytest.mark.parametrize("impl", IMPLS)
+async def test_k3_native_body_and_tools_match_grammar_and_serving(thinking, parallel, step, impl):
     """同一份带通道标签的正文与工具输出应通过生成掩码并保持完整的响应内容。"""
     import xgrammar as xgr
     from openaiapi.request_converter import RequestConverter
 
-    serving = kimi._make_serving()
+    serving = kimi._make_serving(impl)
     text = "reason<|close|>think<|sep|>" if thinking else ""
     text += '<|open|>response<|sep|>{"answer":1}<|close|>response<|sep|><|open|>tools<|sep|>'
     values = [1, 2] if parallel else [1]
@@ -270,6 +268,9 @@ async def test_k3_native_body_and_tools_match_grammar_and_serving(thinking, para
     assert matcher.accept_token(256)
 
     response = await kimi.full(serving, request, [token_ids])
+    if impl == "v2":   # the engine receives the same native grammar
+        assert serving.llm_server.model.requests[-1]["sampling_config"]["structural_tag"] == config["structural_tag"]
+        assert serving.encoding.use_structural_tag(request) is (not parallel)
     full = kimi._message_semantics(response.choices[0].message, response.choices[0].finish_reason)
     request.stream = True
     snapshots = [[token_ids[:end]] for end in range(step, len(token_ids) + step, step)]
@@ -285,11 +286,12 @@ async def test_k3_native_body_and_tools_match_grammar_and_serving(thinking, para
 @pytest.mark.asyncio
 @pytest.mark.parametrize("strict,parallel", [(True, False), (True, True), (False, False)])
 @pytest.mark.parametrize("step", [1, 17, 10000])
-async def test_k3_json_response_format_keeps_full_and_streaming_body(strict, parallel, step):
+@pytest.mark.parametrize("impl", IMPLS)
+async def test_k3_json_response_format_keeps_full_and_streaming_body(strict, parallel, step, impl):
     """JSON 正文优先时，非流式及分段流式均保留正文，不产生工具调用。"""
     from openaiapi.request_converter import RequestConverter
 
-    serving = kimi._make_serving()
+    serving = kimi._make_serving(impl)
     tools = copy.deepcopy(kimi.TOOLS)
     tools[0]["function"]["strict"] = strict
     request = kimi.request(tools=tools, parallel_tool_calls=parallel,
@@ -297,7 +299,8 @@ async def test_k3_json_response_format_keeps_full_and_streaming_body(strict, par
                            chat_template_kwargs={"thinking": False})
     config = RequestConverter(serving.config).convert_chat_completion(request)["sampling_config"]
     assert "json_schema" in config and "structural_tag" not in config
-    assert not serving._uses_model_structural_tag(request)
+    assert not (serving.encoding.use_structural_tag(request) if impl == "v2"
+                else serving._uses_model_structural_tag(request))
     text = '{"answer":1}'
     token_ids = serving.tokenizer.encode(text)
     response = await kimi.full(serving, request, [token_ids])

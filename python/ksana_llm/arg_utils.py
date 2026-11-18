@@ -50,6 +50,7 @@ class EngineArgs:
     reasoning_parser: Optional[str] = None
     enable_auto_tool_choice: bool = False
     tool_parser_plugin: Optional[str] = None
+    chat_encoding: str = "auto"
     served_model_name: Optional[str] = None
     """Override model name returned by OpenAI API v1/models endpoint."""
     json_model_override_args: Optional[str] = None
@@ -319,6 +320,13 @@ class EngineArgs:
             help="Enable automatic tool-call parsing.",
         )
         parser.add_argument(
+            "--chat-encoding",
+            type=str,
+            default="auto",
+            help="Chat encoding when KSANA_ENABLE_OPENAI_V2=1: auto, deepseek_v32, deepseek_v4, deepseek_v41, "
+                 "delegating or plain. auto maps --reasoning-parser/--tool-call-parser, else detects.",
+        )
+        parser.add_argument(
             "--tool-parser-plugin",
             type=str,
             default=None,
@@ -431,6 +439,7 @@ class EngineArgs:
         engine_args.enable_auto_tool_choice = args.enable_auto_tool_choice
         if args.tool_parser_plugin is not None:
             engine_args.tool_parser_plugin = args.tool_parser_plugin
+        engine_args.chat_encoding = args.chat_encoding
         if args.chat_template is not None:
             engine_args.chat_template = args.chat_template
         if args.chat_template_content_format is not None:

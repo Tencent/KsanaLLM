@@ -143,6 +143,21 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 # ============================================================
 
 
+def response_format_payload(response_format: Any) -> Optional[Dict[str, Any]]:
+    """What deepseek-recipe renders for an OpenAI ``response_format``: the JSON schema itself, or
+    ``{"type": "json_object"}``; None for text and the other formats."""
+    if response_format is None:
+        return None
+    if hasattr(response_format, "model_dump"):
+        response_format = response_format.model_dump(by_alias=True, exclude_none=True)
+    kind = response_format.get("type")
+    if kind == "json_object":
+        return {"type": "json_object"}
+    if kind == "json_schema":
+        return (response_format.get("json_schema") or {}).get("schema") or {}
+    return None
+
+
 def to_json(value: Any) -> str:
     """Serialize a value to JSON string."""
     try:

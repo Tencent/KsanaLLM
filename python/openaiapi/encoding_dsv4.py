@@ -47,6 +47,12 @@ assistant_msg_template: str = "{reasoning}{content}{tool_calls}" + eos_token
 assistant_msg_wo_eos_template: str = "{reasoning}{content}{tool_calls}"
 thinking_template: str = "{reasoning_content}"
 
+# deepseek-recipe V4: a json_object response format is this system prompt rather than a schema.
+JSON_OBJECT_RESPONSE_FORMAT = {"type": "json_object"}
+json_object_prompt: str = (
+    "You are a helpful assistant designed to output JSON.\n## Response Format:\n\nReply with JSON object ONLY."
+)
+
 response_format_template: str = (
     "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{schema}"
 )
@@ -337,7 +343,9 @@ def render_message(
         prompt += system_msg_template.format(content=content or "")
         if tools:
             prompt += "\n\n" + render_tools(tools)
-        if response_format:
+        if response_format == JSON_OBJECT_RESPONSE_FORMAT:
+            prompt += "\n\n" + json_object_prompt
+        elif response_format:
             prompt += "\n\n" + response_format_template.format(
                 schema=to_json(response_format)
             )

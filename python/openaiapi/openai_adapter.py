@@ -19,7 +19,7 @@ from concurrent.futures.thread import ThreadPoolExecutor
 from http import HTTPStatus
 from typing import Dict, Optional, Union, Any, TypedDict, Annotated
 from enum import Enum
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -28,6 +28,8 @@ from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from openaiapi.request_converter import RequestConverter
+from openaiapi.encodings import ChatEncodingManager
+from openaiapi.dsml_prompt_tokenizer import DsmlPromptTokenizer
 from openaiapi.encoding_dsv32 import encode_messages
 from openaiapi import encoding_dsv4
 from openaiapi import encoding_dsv41
@@ -101,6 +103,9 @@ class OpenAIConfig:
     reasoning_parser: Optional[str] = None
     enable_auto_tool_choice: bool = False
     tool_parser_plugin: Optional[str] = None
+    # 默认使用 V1；只有 KSANA_ENABLE_OPENAI_V2=1 时启用 V2，在创建配置时读取。
+    openai_impl: str = field(default_factory=lambda: "v2" if os.getenv("KSANA_ENABLE_OPENAI_V2") == "1" else "v1")
+    chat_encoding: str = "auto"
 
 
 class TextTokensPrompt(TypedDict):
@@ -767,9 +772,9 @@ class KsanaOpenAIServing:
                         for chunk in msg["content"]:
                             if isinstance(chunk, dict) and chunk.get("type") == "text":
                                 text_parts.append(chunk.get("text", ""))
-                        conversation[i]["content"] = (
-                            " ".join(text_parts) if text_parts else ""
-                        )
+                        # V4 joins text parts like deepseek-recipe (and the V4.1 encoder); V3.2 keeps spaces.
+                        separator = "\n\n" if self.use_deepseek_v4_encoding else " "
+                        conversation[i]["content"] = separator.join(text_parts)
 
             for msg in conversation:
                 if msg.get("content") is None:
@@ -834,6 +839,10 @@ class KsanaOpenAIServing:
             _chat_template_kwargs["reasoning_effort"] = reasoning_effort
 
         request_prompt: Union[str, list[int]]
+        # DeepSeek DSML prompts: request text is plain text, only the template's markers are special tokens.
+        dsml = self.use_deepseek_v32_encoding or self.use_deepseek_v4_encoding or self.use_deepseek_v41_encoding
+        dsml_tokenizer = DsmlPromptTokenizer.get(tokenizer) if dsml else None
+        escape = dsml_tokenizer.escape if dsml_tokenizer is not None else (lambda value: value)
 
         if self.use_kimi_k3_encoding:
             request.skip_special_tokens = False
@@ -872,7 +881,7 @@ class KsanaOpenAIServing:
             if tool_dicts:
                 conversation[0]["tools"] = tool_dicts
             request_prompt = encode_messages(
-                conversation, thinking_mode=thinking_mode, drop_thinking=False
+                escape(conversation), thinking_mode=thinking_mode, drop_thinking=False
             )
         elif self.use_deepseek_v4_encoding:
             # DeepSeek-V4 encoding with thinking mode, reasoning effort, and task support
@@ -882,8 +891,13 @@ class KsanaOpenAIServing:
             if conversation[0]["role"] != "system":
                 # insert an empty system prompt to help render tool system prompt
                 conversation.insert(0, {"role": "system", "content": ""})
-            if tool_dicts:
-                conversation[0]["tools"] = tool_dicts
+            # As deepseek-recipe: no tools for tool_choice=none; each tool as the client sent it, in OpenAI
+            # field order (a model_dump would reorder the keys and add defaults such as strict=false).
+            if request.tools and getattr(request, "tool_choice", None) != "none":
+                conversation[0]["tools"] = [encoding_dsv41.tool_payload_for_encoding(tool) for tool in request.tools]
+            response_format = encoding_dsv41.response_format_payload(getattr(request, "response_format", None))
+            if response_format is not None:
+                conversation[0]["response_format"] = response_format
 
             valid_efforts = (
                 ("low", "high", "max")
@@ -904,7 +918,7 @@ class KsanaOpenAIServing:
                 encoding_dsv4.attach_task_to_last_user_message(conversation, task)
 
             request_prompt = encoding_dsv4.encode_messages(
-                conversation,
+                escape(conversation),
                 thinking_mode=thinking_mode,
                 reasoning_effort=v4_reasoning_effort,
                 use_three_tier_reasoning_effort=self.use_dsv4_0731_reasoning_effort,
@@ -922,7 +936,8 @@ class KsanaOpenAIServing:
             tool_choice = getattr(request, "tool_choice", None)
             if tool_choice == "none":
                 tools = None
-            response_format = getattr(request, "response_format", None)
+            # Rendered as deepseek-recipe does: the schema itself, or {"type": "json_object"}.
+            response_format = encoding_dsv41.response_format_payload(getattr(request, "response_format", None))
             needs_system_host = bool(tools) or response_format is not None
             if conversation[0]["role"] not in ("system", "developer") and needs_system_host:
                 conversation.insert(0, {"role": "system", "content": ""})
@@ -933,8 +948,6 @@ class KsanaOpenAIServing:
                     encoding_dsv41.tool_payload_for_encoding(tool) for tool in tools
                 ]
             if response_format is not None:
-                if hasattr(response_format, "model_dump"):
-                    response_format = response_format.model_dump(exclude_none=True)
                 conversation[0]["response_format"] = response_format
 
             # V4.1 takes "low" / "high" / "max" or an integer budget in [1, 100].
@@ -957,7 +970,7 @@ class KsanaOpenAIServing:
 
             has_images = is_multimodal_messages(conversation)
             encoded = encoding_dsv41.encode_messages(
-                conversation,
+                escape(conversation),
                 thinking_mode=thinking_mode,
                 reasoning_effort=v41_reasoning_effort,
                 return_multi_modal_data=has_images,
@@ -974,6 +987,10 @@ class KsanaOpenAIServing:
                 conversation=conversation,
                 **_chat_template_kwargs,
             )
+        dsml_prompt_ids = None
+        if dsml_tokenizer is not None and isinstance(request_prompt, str):
+            dsml_prompt_ids = dsml_tokenizer.encode(request_prompt)
+            request_prompt = dsml_tokenizer.restore(request_prompt)
         if(getattr(request, 'debug_mode', False)):
             logger.info(f"original messages: {messages}")
             logger.info(f"apply hf chat template Prompt text: {request_prompt}")
@@ -1006,7 +1023,12 @@ class KsanaOpenAIServing:
             request = tool_parser_instance.adjust_request(request=request)
 
 
-        if isinstance(request_prompt, str):
+        if dsml_prompt_ids is not None:
+            if truncate_prompt_tokens is not None:   # as tokenizer.encode(truncation=True, max_length=...)
+                dsml_prompt_ids = (dsml_prompt_ids[:truncate_prompt_tokens] if tokenizer.truncation_side == "right"
+                                   else dsml_prompt_ids[-truncate_prompt_tokens:])
+            prompt_inputs = self._validate_input(request, dsml_prompt_ids, request_prompt)
+        elif isinstance(request_prompt, str):
             prompt_inputs = await self._tokenize_prompt_input_async(
                 request,
                 tokenizer,
@@ -1034,6 +1056,14 @@ class KsanaOpenAIServing:
         return conversation, [request_prompt], [engine_prompt]
 
 
+def create_chat_encoding(tokenizer, model_config, config: OpenAIConfig, chat_template: Optional[str] = None):
+    """Build the v2 ``ChatEncoding`` from the OpenAI configuration."""
+    return ChatEncodingManager.create(
+        tokenizer, model_config, chat_encoding=config.chat_encoding, reasoning_parser=config.reasoning_parser,
+        tool_call_parser=config.tool_call_parser, enable_auto_tool_choice=config.enable_auto_tool_choice,
+        chat_template=chat_template)
+
+
 class OpenAIAdapter:
 #OpenAI Adapter - contain all OpenAI compatible APIs.
     
@@ -1052,12 +1082,20 @@ class OpenAIAdapter:
         from openaiapi.serving_embedding import KsanaOpenAIServingEmbedding
         from openaiapi.serving_models import KsanaOpenAIServingModels
         
-        self.chat_serving = KsanaOpenAIServingChat(
-            llm_server,
-            self.config,
-            chat_template=chat_template,
-            chat_template_content_format=chat_template_content_format
-        )
+        if self.config.openai_impl == "v2":
+            from openaiapi.serving_chat_v2 import KsanaOpenAIServingChatV2
+            encoding = getattr(llm_server, "chat_encoding", None) or create_chat_encoding(
+                llm_server.tokenizer, getattr(llm_server, "engine_args", None), self.config, chat_template)
+            self.chat_serving = KsanaOpenAIServingChatV2(
+                llm_server, self.config, encoding, chat_template=chat_template,
+                chat_template_content_format=chat_template_content_format)
+        else:
+            self.chat_serving = KsanaOpenAIServingChat(
+                llm_server,
+                self.config,
+                chat_template=chat_template,
+                chat_template_content_format=chat_template_content_format
+            )
         self.completion_serving = KsanaOpenAIServingCompletion(llm_server, self.config)
         self.embedding_serving = KsanaOpenAIServingEmbedding(llm_server, self.config)
         self.models_serving = KsanaOpenAIServingModels(llm_server, self.config)

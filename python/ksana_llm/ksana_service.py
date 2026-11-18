@@ -27,7 +27,7 @@ from transformers import logging as hf_logging
 logger = logging.getLogger(__name__)
 
 try:
-    from openaiapi.openai_adapter import OpenAIConfig, add_openai_routes
+    from openaiapi.openai_adapter import OpenAIConfig, add_openai_routes, create_chat_encoding
     OPENAI_AVAILABLE = True
 except ImportError as error:
     print(f"\033[33m------OpenAI modules not available: {error}--------\033[0m")
@@ -134,6 +134,8 @@ class LLMService:
 
     def _get_think_end_token_ids(self) -> list[int]:
         """Resolve the engine-side reasoning boundary from the effective parser."""
+        if getattr(self, "chat_encoding", None) is not None:
+            return [int(token_id) for token_id in self.chat_encoding.get_engine_think_end_token_ids()]
         if self.reasoning_parser is None:
             return []
         try:
@@ -160,18 +162,21 @@ class LLMService:
         self.tokenizer = self.model.tokenizer
         self.pre_post_processor = self.model.pre_post_processor
         self.reasoning_parser = getattr(self.engine_args, "reasoning_parser", None)
+        openai_config = self._openai_config() if OPENAI_AVAILABLE else None
+        self.chat_encoding = None
+        if openai_config is not None and openai_config.openai_impl == "v2":
+            # v2: the chat encoding also provides the engine think-end ids.
+            from openaiapi.transformers_utils.chat_utils import load_chat_template
+            self.chat_encoding = create_chat_encoding(
+                self.tokenizer, self.engine_args, openai_config,
+                load_chat_template(getattr(self.engine_args, "chat_template", None)))
         self.model.initialize(
             think_end_token_ids=self._get_think_end_token_ids()
         )
 
         if OPENAI_AVAILABLE:
             try:
-                # 创建OpenAI配置，传入解析器参数, 添加路由函数
-                openai_config = OpenAIConfig(
-                    tool_call_parser=getattr(self.engine_args, 'tool_call_parser', None),
-                    reasoning_parser=self.reasoning_parser,
-                    enable_auto_tool_choice=getattr(self.engine_args, 'enable_auto_tool_choice', False),
-                    tool_parser_plugin=getattr(self.engine_args, 'tool_parser_plugin', None))
+                # 添加路由函数
                 chat_template = getattr(self.engine_args, 'chat_template', None)
                 chat_template_content_format = getattr(
                     self.engine_args, 'chat_template_content_format', None)
@@ -191,6 +196,15 @@ class LLMService:
         else:
             print(
                 "\033[33m------OpenAI modules not available, skipping OpenAI routes--------\033[0m")
+
+    def _openai_config(self) -> "OpenAIConfig":
+        """OpenAI 配置：解析器参数与 Chat Completions 实现选择。"""
+        return OpenAIConfig(
+            tool_call_parser=getattr(self.engine_args, 'tool_call_parser', None),
+            reasoning_parser=self.reasoning_parser,
+            enable_auto_tool_choice=getattr(self.engine_args, 'enable_auto_tool_choice', False),
+            tool_parser_plugin=getattr(self.engine_args, 'tool_parser_plugin', None),
+            chat_encoding=getattr(self.engine_args, 'chat_encoding', "auto"))
 
     def _setup_routes(self) -> None:
         """设置路由"""
