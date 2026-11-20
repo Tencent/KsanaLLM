@@ -136,7 +136,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             return converter.convert_chat_completion(request)
 
         # NOTE(jinxcwu) 序列化有warning
-        request_dict = request.model_dump(by_alias=True)
+        request_dict = request.model_dump(by_alias=True, warnings=False)
 
         # Handle Extra body
         if hasattr(request, '__pydantic_extra__') and request.__pydantic_extra__:

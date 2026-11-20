@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from utilize.utils import random_uuid
 from openaiapi.transformers_utils.chat_utils import (ChatCompletionMessageParam,
                                                      make_tool_call_id)
+from openaiapi.utils import materialize_message_iterables
 
 _LONG_INFO = torch.iinfo(torch.long)
 
@@ -481,6 +482,16 @@ class ChatCompletionRequest(OpenAIRequestModel):
                         "The tool specified in `tool_choice` does not match any"
                         " of the specified `tools`")
         return data
+
+    @model_validator(mode="after")
+    def _materialize_message_iterables_after(self) -> "ChatCompletionRequest":
+        """Replace one-shot ValidatorIterators left by the openai TypedDicts.
+
+        content/tool_calls are declared Iterable[...]; pydantic v2 validates
+        them lazily, and downstream encoders deepcopy or JSON-serialize them.
+        """
+        materialize_message_iterables(self.messages)
+        return self
 
 
 class DeltaFunctionCall(BaseModel):

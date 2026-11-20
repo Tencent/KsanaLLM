@@ -3,10 +3,26 @@
 # ==============================================================================
 """Shared helpers for OpenAI-compatible serving modules."""
 
+from collections.abc import Iterator
 from typing import Any, Iterable, Optional
 
 # OpenAI content-part types that indicate a multimodal request.
 MULTIMODAL_CONTENT_TYPES = frozenset({"image_url", "video_url", "audio_url"})
+
+
+def materialize_message_iterables(messages: Iterable[Any]) -> None:
+    """Replace pydantic's one-shot ValidatorIterators in message fields with lists.
+
+    Chat request messages are openai TypedDicts whose Iterable fields (content,
+    tool_calls) pydantic v2 validates lazily. Downstream encoders deepcopy or
+    JSON-serialize messages, so normalize them in place once.
+    """
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        for key, value in list(message.items()):
+            if isinstance(value, Iterator):
+                message[key] = list(value)
 
 
 def normalize_kimi_k3_thinking_kwargs(kwargs: dict[str, Any], reasoning_effort=None) -> None:

@@ -106,7 +106,7 @@ class KsanaOpenAIServingChatV2(KsanaOpenAIServing):
 
     def _engine_request(self, request: ChatCompletionRequest, conversation: List[Any], prompt: EnginePrompt,
                         enable_thinking: bool) -> Dict[str, Any]:
-        data = request.model_dump(by_alias=True)
+        data = request.model_dump(by_alias=True, warnings=False)
         data.update(request.__pydantic_extra__ or {})
         engine_request = RequestConverter(self.converter_config, self.tokenizer).convert_to_ksana_format(
             data, api_type="chat")

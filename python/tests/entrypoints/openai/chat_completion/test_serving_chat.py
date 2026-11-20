@@ -472,6 +472,30 @@ async def test_custom_encode_paths_materialize_message_iterables(parser_name, mo
         assert (json.loads(arguments) if isinstance(arguments, str) else arguments) == {'x': 1}
 
 
+def test_request_parsing_materializes_message_iterators():
+    """【测试场景】：请求解析后 assistant 的 content/tool_calls 已物化为普通 list。
+
+    【背景与目的】：
+    openai TypedDict 把 content/tool_calls 声明成 Iterable[...]，pydantic v2
+    会留下一次性 ValidatorIterator；DeepSeek/Kimi 编码器会 deepcopy 或 JSON
+    序列化消息，直接抛 TypeError。本用例验证 ChatCompletionRequest 的
+    after-validator 在解析完成时就把它们物化。
+    """
+    req = kimi.request(messages=[
+        {'role': 'user', 'content': 'hi'},
+        {'role': 'assistant', 'content': [], 'tool_calls': [
+            {'id': 'call-0', 'type': 'function',
+             'function': {'name': 'calc', 'arguments': '{"x":1}'}}]},
+        {'role': 'tool', 'tool_call_id': 'call-0', 'content': '1'},
+    ])
+    assert isinstance(req.messages[1]['content'], list)
+    assert req.messages[1]['content'] == []
+    assert isinstance(req.messages[1]['tool_calls'], list)
+    # 下游编码器实际会做的两个操作，物化后都不能再抛 TypeError。
+    copy.deepcopy(req.messages)
+    json.dumps(req.messages)
+
+
 @pytest.mark.asyncio
 async def test_final_reasoning_chunk_is_processed_for_existing_deepseek_parser():
     """【测试场景】：DeepSeek 流式模式下思考结束标签、正文与工具调用的连贯状态转移。
