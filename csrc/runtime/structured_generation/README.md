@@ -158,14 +158,17 @@ XGrammar 支持但 KsanaLLM 尚无对应 ToolParser 的模板不能只靠增加�
 KsanaLLM C++ 侧直接链接 XGrammar；请求层只需要纯 Python builder，
 沿用固定源码加载与 wheel 打包，不额外安装 Python native package。
 
-模型 Structural Tag builder 本身是纯 Python：
+模型 Structural Tag builder 本身是纯 Python（仅依赖 `pydantic`）：
 
-- 源码开发时，`python/openaiapi/_xgrammar/__init__.py` 从 CMake 固定版本的
-  FetchContent 源码目录加载。
-- 构建 wheel 时，`setup.py` 将同一份 checkout 中的 `structural_tag.py`、
-  `openai_tool_call_schema.py` 和 `builtin_structural_tag.py` 原样复制进 wheel。
-- 调试非标准构建目录时，可设置 `KSANA_XGRAMMAR_PYTHON_PATH` 指向
-  `xgrammar/python/xgrammar`。
+- 固定版本的 `structural_tag.py`、`openai_tool_call_schema.py` 和
+  `builtin_structural_tag.py` vendor 在 `python/3rdparty/Xgrammar/`（文件头
+  按仓库惯例注明 Adapted from 的上游 URL 与版权，见该目录 `README.md`），
+  `python/openaiapi/_xgrammar/__init__.py` 以 `openaiapi._xgrammar.*` 加载它们，
+  源码树与 wheel 走同一条路径，不依赖构建目录或环境变量。
+- 升级 `GIT_TAG` 时必须按固定 checkout 重新 vendor；文件头以下逐字节一致是该
+  目录的约定，见其 `README.md`。
+- 不要在 serving 进程里 `import xgrammar`（上游 wheel）：`libtorch_serving.so`
+  以 `RTLD_GLOBAL` 导出同名 C++ 符号，第二份 runtime 会与之混链并破坏堆。
 
 除非固定版本的 XGrammar 尚未提供目标协议，否则不要在 KsanaLLM 中复制或手写模型
 模板。Kimi-K3 在 v0.2.5 接入时缺少上游模板，因此使用本地 XTML builder。

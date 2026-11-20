@@ -209,7 +209,7 @@ CLI help 中的枚举可能滞后；Reviewer 应以 manager decorator 注册为�
 | `required` | 必须返回工具调用 | 有映射时用模型原生 Structural Tag；无映射时走 legacy generic JSON 约束 |
 | named choice | 返回指定函数 | 有映射时只保留指定函数的模型原生 Structural Tag；无映射时约束指定函数参数 JSON |
 
-模型原生 Structural Tag 的资格条件还包括：已启用 auto tool choice、存在 tools、Tool Parser 声明 `structural_tag_model`。Kimi-K3 使用本地 builder；其它映射还要求固定版本 XGrammar 的 Python builder 可加载。
+模型原生 Structural Tag 的资格条件还包括：已启用 auto tool choice、存在 tools、Tool Parser 声明 `structural_tag_model`。Kimi-K3 使用本地 builder；其它映射使用 `python/3rdparty/Xgrammar/` 中 vendored 的固定版本 XGrammar Python builder（随代码一起发布，始终可加载）。
 
 `tools[].function.strict` 只控制该工具 arguments 是否按其 JSON Schema 约束：
 

@@ -41,8 +41,14 @@ PYTHONPATH=python:python/tests python -m pytest --noconftest -q \
 
 Run a focused suite by selecting its file or adding `-k kimi_k3` to the command.
 Both pytest's default import mode and `--import-mode=importlib` are supported.
-XGrammar tests require the corresponding Python dependency; an existing source
-checkout can be selected with `KSANA_XGRAMMAR_PYTHON_PATH`.
+XGrammar builders are vendored under `python/3rdparty/Xgrammar` and need no
+Python `xgrammar` package.
+
+`tool_parsers/test_parallel_tool_structural_tag.py` 使用上游真实 compiler/matcher，
+需要与 `cmake/external/xgrammar.cmake` 固定版本一致的 Python `xgrammar` 包
+（当前为 `v0.2.8`）。此测试在独立进程运行；不要在加载了
+`libtorch_serving.so` 的 serving 进程中导入上游 `xgrammar` native 包。
+运行上面的完整测试集合前，需准备这一测试依赖；纯 builder 测试无需该包。
 
 These suites use synthetic outputs and test tokenizers; they do not run a model
 or require a live inference service. Root-level integration tests have their own

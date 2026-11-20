@@ -122,6 +122,7 @@ def test_setup_copies_exact_manifest_without_store_layout_dependency(tmp_path, b
 
 @pytest.mark.parametrize('with_cuda', [False, True])
 def test_python_copier_excludes_deleted_module_bytecode_and_keeps_source_resources(tmp_path, with_cuda):
+    """验证打包携带源码资源，且 XGrammar builder 无需构建 checkout 即可加载。"""
     tree = ast.parse((PYTHON.parent / 'setup.py').read_text())
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'BuildExt')
     method = next(node for node in cls.body if isinstance(node, ast.FunctionDef)
@@ -132,7 +133,8 @@ def test_python_copier_excludes_deleted_module_bytecode_and_keeps_source_resourc
     namespace = dict(shutil=shutil, copy_file=copy_file, pathlib=__import__('pathlib'))
     exec(compile(ast.Module(body=[method, recorder], type_ignores=[]), 'setup.py', 'exec'), namespace)
     source, build, output = tmp_path / 'source', tmp_path / 'build', tmp_path / 'output'
-    directories = ['weight_map', 'ksana_plugin', 'simple_router', 'openaiapi', 'utilize', 'ksana_encoder']
+    directories = ['weight_map', 'ksana_plugin', 'simple_router', 'openaiapi', 'utilize',
+                   'ksana_encoder', '3rdparty']
     for name in directories:
         directory = source / 'python' / name
         (directory / '__pycache__').mkdir(parents=True)
@@ -146,10 +148,11 @@ def test_python_copier_excludes_deleted_module_bytecode_and_keeps_source_resourc
         destination = source / path
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text('# fixture')
-    for name in ['structural_tag.py', 'openai_tool_call_schema.py', 'builtin_structural_tag.py']:
-        path = build / 'third_party/xgrammar/python/xgrammar' / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('# fixture')
+    vendored = PYTHON / '3rdparty/Xgrammar'
+    shutil.copytree(vendored, source / 'python/3rdparty/Xgrammar',
+                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+    shutil.copytree(PYTHON / 'openaiapi/_xgrammar', source / 'python/openaiapi/_xgrammar',
+                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     kernels = source / '3rdparty/LLM_kernels/csrc/kernels/nvidia/others'
     for name in ['tensorrt-llm/dev/deep_gemm', 'humming/include/humming', 'humming/jit']:
         (kernels / name).mkdir(parents=True)
@@ -169,6 +172,27 @@ def test_python_copier_excludes_deleted_module_bytecode_and_keeps_source_resourc
         directory = output / 'ksana_llm' / name
         assert (directory / '__init__.py').is_file() and (directory / 'resource.json').read_text() == '{}'
         assert not list(directory.rglob('*.pyc')) and not (directory / '__pycache__').exists()
+    package = output / 'ksana_llm'
+    modules = ['structural_tag.py', 'openai_tool_call_schema.py', 'builtin_structural_tag.py']
+    for name in modules + ['LICENSE']:
+        assert (package / '3rdparty/Xgrammar' / name).read_bytes() == (vendored / name).read_bytes()
+    assert all(not (package / 'openaiapi/_xgrammar' / name).exists() for name in modules)
+    script = (
+        'import sys\nfrom pathlib import Path\n'
+        f'sys.path.insert(0, {str(output)!r})\n'
+        'from ksana_llm.openaiapi import _xgrammar as builder\n'
+        f'assert builder.VENDORED_DIR == Path({str(package / "3rdparty/Xgrammar")!r})\n'
+        'tag = builder.get_model_structural_tag("deepseek_v4", reasoning=False)\n'
+        'assert isinstance(tag, builder.StructuralTag)\n'
+        'assert "xgrammar" not in sys.modules'
+    )
+    subprocess.run([sys.executable, '-B', '-c', script], cwd=tmp_path, check=True)
+    (package / '3rdparty/Xgrammar/structural_tag.py').unlink()
+    missing = subprocess.run([sys.executable, '-B', '-c', script], cwd=tmp_path,
+                             capture_output=True, text=True, check=False)
+    assert missing.returncode != 0
+    assert 'ImportError: Vendored XGrammar module is missing:' in missing.stderr
+    assert 'python/3rdparty/Xgrammar must ship with KsanaLLM.' in missing.stderr
 
 
 @pytest.mark.parametrize('cuda,glibc,explicit,expected', [

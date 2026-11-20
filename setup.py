@@ -529,7 +529,8 @@ class BuildExt(build_ext_orig):
         Copy the required Python files and directories into the package.
         """
         # List of directories to copy into the package
-        need_dirs = ["weight_map", "ksana_plugin", "simple_router", "openaiapi", "utilize", "ksana_encoder"]
+        need_dirs = ["weight_map", "ksana_plugin", "simple_router", "openaiapi", "utilize", "ksana_encoder",
+                     "3rdparty"]
 
         # Copy each required directory
         for need_dir in need_dirs:
@@ -543,23 +544,6 @@ class BuildExt(build_ext_orig):
             notices = package_root / "licenses"
             notices.mkdir(parents=True, exist_ok=True)
             copy_file(str(cwd / "LICENSE"), str(notices / "LICENSE"))
-
-        # KsanaLLM links the XGrammar C++ runtime directly.  Only its pure
-        # Python model structural-tag builders are needed by the OpenAI request
-        # layer, so copy the exact files from the same pinned FetchContent
-        # checkout instead of installing a second native XGrammar package.
-        xgrammar_python_src = (build_temp / "third_party" / "xgrammar" /
-                               "python" / "xgrammar")
-        xgrammar_python_dst = (extdir.parent / "ksana_llm" / "openaiapi" /
-                               "_xgrammar")
-        xgrammar_python_dst.mkdir(parents=True, exist_ok=True)
-        for module_name in ("structural_tag.py", "openai_tool_call_schema.py",
-                            "builtin_structural_tag.py"):
-            src_file = xgrammar_python_src / module_name
-            if not src_file.exists():
-                raise FileNotFoundError(
-                    f"Pinned XGrammar Python module is missing: {src_file}")
-            copy_file(str(src_file), str(xgrammar_python_dst / module_name))
 
         # Copy endpoint configuration files if they exist
         for endpoint in implemented_endpoints:

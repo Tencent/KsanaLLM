@@ -9,10 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-try:
-    from openaiapi._xgrammar import get_model_structural_tag
-except ImportError:
-    get_model_structural_tag = None
+from openaiapi._xgrammar import get_model_structural_tag
 
 from openaiapi.openai_protocol import ChatCompletionNamedToolChoiceParam
 from openaiapi.kimi_k3_structural_tag import (
