@@ -22,6 +22,7 @@
 namespace ksana_llm {
 
 class GlobalCacheQueryCollector;
+class EmbeddingStore;
 
 // Used to manage all engine threads and queues.
 class ModelDriver {
@@ -29,6 +30,8 @@ class ModelDriver {
   ModelDriver(Channel<std::pair<Status, std::shared_ptr<Request>>>& request_queue,
               std::shared_ptr<ScheduleOutputPool> schedule_output_pool,
               std::shared_ptr<SamplingOutputPool> sampling_output_pool, std::shared_ptr<Context> context);
+
+  void SetEmbeddingStore(std::shared_ptr<EmbeddingStore> value) { embedding_store_ = std::move(value); }
 
   void SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper);
 
@@ -112,9 +115,11 @@ class ModelDriver {
   void DispatchBuildAheadTokens(size_t source_schedule_id, std::vector<std::pair<int64_t, int>> tokens);
 
   // Convert multimodal embedding data from py::object to torch::Tensor
-  void ConvertMultimodalEmbedding(std::shared_ptr<Request>& req);
+  Status ConvertMultimodalEmbedding(std::shared_ptr<Request>& req);
 
  private:
+  std::shared_ptr<EmbeddingStore> embedding_store_;
+
   // The channel used to pass request from endpoint.
   Channel<std::pair<Status, std::shared_ptr<Request>>>& request_queue_;
   std::shared_ptr<Context> context_ = nullptr;

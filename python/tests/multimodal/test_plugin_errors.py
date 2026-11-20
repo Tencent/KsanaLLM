@@ -17,7 +17,9 @@ from .utils import PythonInput, load_engine_modules, load_kimi_plugin
 
 @pytest.fixture
 def modules(monkeypatch):
+    from libtorch_serving import EmbeddingStore
     plugin, engine, package_name = load_engine_modules(monkeypatch)
+    plugin.EmbeddingStore = EmbeddingStore
     monkeypatch.setattr(plugin.torch.cuda, "Stream", lambda: object())
     monkeypatch.setattr(plugin.torch.cuda, "stream", lambda stream: contextlib.nullcontext())
     yield plugin, engine
@@ -212,7 +214,8 @@ def write_local_config(tmp_path, section=None, values=None):
 def test_non_kimi_constructor_retains_existing_config_policy(modules, tmp_path, monkeypatch):
     plugin, engine = modules
     path = write_local_config(tmp_path, 'setting.batch_scheduler', {'enable_auto_prefix_cache': True})
-    native = Mock(return_value=SimpleNamespace(endpoint_config=SimpleNamespace()))
+    native = Mock(return_value=SimpleNamespace(endpoint_config=SimpleNamespace(),
+                                             create_embedding_store=lambda capacity, enable_cache: object()))
     monkeypatch.setattr(engine.libtorch_serving, 'Serving', native, raising=False)
     monkeypatch.setattr(engine, 'KsanaPlugin', lambda config: object())
     engine.KsanaLLMEngine(str(path), plugin.PluginConfig(plugin_name='legacy'), engine.EndpointConfig(),
@@ -235,7 +238,7 @@ async def test_small_image_refit_reaches_native_and_reuses_embedding_cache(
     plugin.media_placeholder_token_id = 163605
     plugin.cache_hits = plugin.cache_misses = 0
     plugin._cache_metrics_lock = threading.Lock()
-    plugin.multimodal_cache = plugin_module.MultimodalCache(0.001) if cache_enabled else None
+    plugin.embedding_store = plugin_module.EmbeddingStore(4096) if cache_enabled else None
     pixels = torch.arange(4 * length, dtype=torch.bfloat16).reshape(-1, 1)
     grid = torch.tensor([1, 2, 2 * length])
     encode_input = {"pixel_values": pixels, "grid_thws": grid.unsqueeze(0),
@@ -262,7 +265,8 @@ async def test_small_image_refit_reaches_native_and_reuses_embedding_cache(
         submitted.append(native_input)
         return SimpleNamespace(OK=lambda: True), SimpleNamespace(output_tokens=[[42]])
 
-    native_ctor = Mock(return_value=SimpleNamespace(endpoint_config=SimpleNamespace(), generate=generate))
+    native_ctor = Mock(return_value=SimpleNamespace(endpoint_config=SimpleNamespace(), generate=generate,
+                                                   create_embedding_store=lambda capacity, enable_cache: object()))
     monkeypatch.setattr(engine_module.libtorch_serving, "Serving", native_ctor, raising=False)
     monkeypatch.setattr(engine_module, "KsanaPlugin", lambda config: Manager())
     processor = SimpleNamespace(inner_tokenizer=SimpleNamespace(),

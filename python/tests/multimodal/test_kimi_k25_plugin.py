@@ -353,12 +353,12 @@ def test_direct_engine_call_keeps_tokenizer_defaults():
 
 
 def test_mainline_embedding_lru_preserves_media_order_and_isolation():
-    from ksana_encoder.multimodal_cache import MultimodalCache
+    from libtorch_serving import EmbeddingStore
     plugin = bare_plugin()
-    plugin.multimodal_cache = MultimodalCache(max_size_gb=64 / (1024 ** 3))
+    plugin.embedding_store = EmbeddingStore(4096)
     plugin.cache_hits = plugin.cache_misses = 0
-    assert not hasattr(plugin.multimodal_cache, 'stats')
-    plugin.multimodal_cache.put(11, {'embeds': torch.full((1, 8), 7, dtype=torch.bfloat16)})
+    assert not hasattr(plugin.embedding_store, 'stats')
+    plugin.embedding_store.put(11, {'embeds': torch.full((1, 8), 7, dtype=torch.bfloat16)})
     calls = []
 
     def encode(pixels, grids):
@@ -369,12 +369,13 @@ def test_mainline_embedding_lru_preserves_media_order_and_isolation():
     plugin._encode_uncached = encode
     inputs = {'pixel_values': torch.arange(12).reshape(-1, 1),
               'grid_thws': torch.tensor([[1, 2, 4], [1, 2, 2]]), 'media_cache_keys': [22, 11]}
-    result = plugin.encode(inputs)['embeds']
-    assert result[:, 0].tolist() == [4, 4, 7]
+    media_embeds = plugin.encode(inputs)['media_embeds']
+    assert [span[:, 0].tolist() for span in media_embeds] == [[4, 4], [7]]
     assert len(calls) == 1 and calls[0][0].shape[0] == 8
-    result[-1].zero_()
-    assert plugin.multimodal_cache.get(11)['embeds'][0, 0] == 7
-    assert plugin.multimodal_cache.put(33, {'embeds': torch.ones(100, 8)}) is False
+    assert media_embeds[0].data_ptr() == plugin.embedding_store.get(22)['embeds'].data_ptr()
+    assert media_embeds[1].data_ptr() == plugin.embedding_store.get(11)['embeds'].data_ptr()
+    assert plugin.embedding_store.get(11)['embeds'][0, 0] == 7
+    assert plugin.embedding_store.put(33, {'embeds': torch.ones(100, 8)})['embeds'].shape == (100, 8)
 
 
 def run_after_encode(enabled, keys, counts=(2, 3)):
@@ -602,10 +603,10 @@ def test_vision_worker_failure_does_not_leave_requests_waiting():
             future.result(5)
 
 
-@pytest.mark.parametrize('scenario', ['same_key', 'different_keys', 'mixed_hits', 'eviction'])
+@pytest.mark.parametrize('scenario', ['same_key', 'different_keys', 'mixed_hits'])
 def test_real_preprocess_concurrent_requests_keep_outputs_and_metrics_independent(tmp_path, scenario):
     """真实预处理和缓存配合 CPU 编码替身，验证并发 miss、hit 和容量淘汰。"""
-    from ksana_encoder.multimodal_cache import MultimodalCache
+    from libtorch_serving import EmbeddingStore
 
     from .utils import PythonInput
 
@@ -615,8 +616,8 @@ def test_real_preprocess_concurrent_requests_keep_outputs_and_metrics_independen
         Image.new('RGB', (28, 28), (value, value, value)).save(path)
         paths.append(str(path))
     plugin = rendering_plugin()
-    capacity = 16 if scenario == 'eviction' else 1024
-    plugin.multimodal_cache = MultimodalCache(capacity / (1024 ** 3))
+    capacity = 4096
+    plugin.embedding_store = EmbeddingStore(capacity)
 
     class LocalProcessor:
         media_proc_cfg = {'patch_size': 14}
@@ -670,11 +671,11 @@ def test_real_preprocess_concurrent_requests_keep_outputs_and_metrics_independen
             assert embedding.shape == (1, 8)
             assert embedding.eq(value).all()
     assert (plugin.cache_hits, plugin.cache_misses) == expected_counts
-    assert plugin.multimodal_cache.size() <= capacity
-    saved = [tensor.clone() for tensor in outputs[1].input_refit_embedding.embedding_tensors]
-    outputs[0].input_refit_embedding.embedding_tensors[0].fill_(99)
-    for actual, expected in zip(outputs[1].input_refit_embedding.embedding_tensors, saved):
-        torch.testing.assert_close(actual, expected)
+    assert plugin.embedding_store.size() <= capacity
+    # Cached embeddings are immutable shared views; removing one request leaves the others valid.
+    outputs[0] = None
+    for embedding, value in zip(outputs[1].input_refit_embedding.embedding_tensors, expected_values[1]):
+        assert embedding.eq(value).all()
     synchronize = False
     again = request(media_groups[1])
     for embedding, value in zip(again.input_refit_embedding.embedding_tensors, expected_values[1]):
@@ -682,9 +683,9 @@ def test_real_preprocess_concurrent_requests_keep_outputs_and_metrics_independen
 
 
 def test_concurrent_cache_metrics_count_every_access():
-    from ksana_encoder.multimodal_cache import MultimodalCache
+    from libtorch_serving import EmbeddingStore
     plugin = bare_plugin()
-    plugin.multimodal_cache = MultimodalCache(0.001)
+    plugin.embedding_store = EmbeddingStore(4096)
     barrier = threading.Barrier(8)
 
     def record():

@@ -1,6 +1,7 @@
 # Copyright 2026 Tencent Inc.  All rights reserved.
 
 import importlib.util
+from concurrent.futures import ThreadPoolExecutor
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +30,75 @@ def load_plugin_module():
     pytest.importorskip("safetensors")
     pytest.importorskip("transformers")
     return load_module("deepseek_v41_plugin", "ksana_plugin.py")
+
+
+def test_shared_store_reserves_entire_multimedia_request_before_encoding():
+    from libtorch_serving import EmbeddingStore
+    plugin = load_plugin_module().KsanaPlugin()
+    plugin.embedding_store = EmbeddingStore(4096)
+    plugin.vision_config = SimpleNamespace(downsample_ratio=1)
+    plugin.text_hidden_size = 8
+    plugin.image_start = plugin.image_end = plugin.image_newline = torch.zeros(8, dtype=torch.bfloat16)
+    plugin.using_remote_encoder = False
+    calls = []
+
+    def encode(patches, grid):
+        calls.append(int(patches[0]))
+        return {"embeds": patches[0].expand(int(grid.prod()), 8).to(torch.bfloat16)}
+
+    plugin._local_encode = encode
+
+    def request(keys, width=124):
+        result = plugin.encode({"image_patches": [torch.tensor([key]) for key in keys],
+                                "image_grids": torch.tensor([[1, width]] * len(keys)), "mm_item_keys": keys})
+        return [int(span[1, 0]) for span in result["image_embeds"]]
+
+    assert request([1, 2]) == [1, 2]
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(request, [1, 3])
+        second = pool.submit(request, [2, 4])
+        assert first.result(timeout=5) == [1, 3]
+        assert second.result(timeout=5) == [2, 4]
+    before = len(calls)
+    with pytest.raises(ValueError, match="capacity"):
+        request([5, 6], width=127)
+    assert len(calls) == before
+
+
+def test_cached_put_strips_remote_timing_keys_without_reencoding():
+    from libtorch_serving import EmbeddingStore
+    plugin = load_plugin_module().KsanaPlugin()
+    plugin.embedding_store = EmbeddingStore(4096)
+    plugin.vision_config = SimpleNamespace(downsample_ratio=1)
+    plugin.text_hidden_size = 8
+    plugin.image_start = plugin.image_end = plugin.image_newline = torch.zeros(8, dtype=torch.bfloat16)
+    plugin.using_remote_encoder = True
+    remote_calls = []
+
+    def remote_encode(payload):
+        remote_calls.append(int(payload["patches"][0]))
+        return {
+            "embeds": payload["patches"][0].expand(int(payload["grid"].prod()), 8).to(torch.bfloat16),
+            "encoder_encode_time": 12.5,
+            "encoder_recv_time": 3.0,
+        }
+
+    plugin.mm_encoder = remote_encode
+    inputs = {
+        "image_patches": [torch.tensor([9])],
+        "image_grids": torch.tensor([[1, 4]]),
+        "mm_item_keys": [101],
+    }
+    first = plugin.encode(inputs)
+    assert len(remote_calls) == 1
+    assert first["encoder_encode_time"] == 12.5
+    assert first["encoder_recv_time"] == 3.0
+
+    second = plugin.encode(inputs)
+    assert len(remote_calls) == 1
+    assert torch.equal(second["image_embeds"][0], first["image_embeds"][0])
+    assert "encoder_encode_time" not in second
+    assert "encoder_recv_time" not in second
 
 
 def vision_config():
@@ -240,7 +310,7 @@ def test_prefix_cache_rewrites_each_image_span(monkeypatch):
         multimodal_data={"images": [{"data": image_a}, {"data": image_b}]},
         enable_mm_prefix_cache=True,
     )
-    feature = torch.zeros(2, 4)
+    feature = torch.zeros(span, 4)
     plugin.preprocess_after_encode(
         {"image_embeds": [feature, feature.clone()]},
         context,

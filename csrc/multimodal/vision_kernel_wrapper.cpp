@@ -2,7 +2,7 @@
 
 ==============================================================================*/
 
-#include "kernels/nvidia/vision_kernel_wrapper.h"
+#include "multimodal/vision_kernel_wrapper.h"
 
 #include <stdexcept>
 

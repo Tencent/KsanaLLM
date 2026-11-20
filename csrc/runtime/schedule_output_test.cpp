@@ -10,10 +10,17 @@
 
 #include "batch_scheduler/batch_scheduler_interface.h"
 #include "batch_scheduler/schedule_processor_interface.h"
+#include "ipc/functions/dispatch_schdule_output.h"
+#include "multimodal/embedding_store.h"
+#include "runtime/executor_infer_request.h"
 #include "runtime/infer_request.h"
 #include "runtime/infer_stage.h"
 #include "runtime/schedule_output.h"
 #include "test.h"
+
+#ifdef ENABLE_CUDA
+#  include <cuda_runtime_api.h>
+#endif
 
 namespace ksana_llm {
 namespace {
@@ -205,6 +212,130 @@ TEST(ScheduleOutputTest, SerializeAndDeserializeScheduleOutput) {
   EXPECT_TRUE(dst.executor_running_reqs.empty());
   EXPECT_TRUE(dst.running_req_patches.empty());
 }
+
+TEST(ScheduleOutputTest, SharedEmbeddingIpcContainsOnlyDescriptorAndRemoteTransportContainsBytes) {
+#ifdef ENABLE_CUDA
+  int devices = 0;
+  if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) GTEST_SKIP();
+#endif
+  auto scheduler = std::make_shared<DummyBatchScheduler>();
+  auto processor = std::make_shared<DummyScheduleProcessor>();
+  processor->Initialize(scheduler);
+  ScheduleOutputParser::SetScheduleProcessor(processor);
+  auto input = std::make_shared<KsanaPythonInput>();
+  auto request = BuildRequest(input);
+  auto infer_req = BuildInferRequest(request, 1001, false);
+  infer_req->infer_stage = InferStage::kContext;
+  auto pool = std::make_shared<EmbeddingStore>(1 << 20);
+  auto allocation = pool->WaitAllocate({1 << 20}).front();
+  ASSERT_NE(allocation, nullptr);
+  auto region = std::make_shared<EmbeddingReference>(allocation->Reference());
+  auto tensor = Tensor::FromExternalMemory(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {512, 1024},
+                                           allocation->Data(), allocation, region);
+  std::memset(tensor.GetPtr<void>(), 0x3f, tensor.GetTotalBytes());
+  infer_req->input_refit_embedding.pos = {1};
+  infer_req->input_refit_embedding.embedding_tensors = {tensor};
+  ScheduleOutput src = BuildScheduleOutput();
+  src.running_reqs = {infer_req};
+  ASSERT_TRUE(ScheduleOutputParser::SnapshotTransferState(&src).OK());
+  std::vector<uint8_t> buffer(2 << 20);
+  size_t local_bytes = 0;
+  ASSERT_TRUE(ScheduleOutputParser::SerializeScheduleOutput(&src, buffer.data(), &local_bytes).OK());
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+  EXPECT_LT(local_bytes, 4096);
+  ScheduleOutput local;
+  ASSERT_TRUE(ScheduleOutputParser::DeserializeScheduleOutput(buffer.data(), &local).OK());
+  ASSERT_EQ(local.executor_running_reqs.size(), 1);
+  const auto& shared = local.executor_running_reqs[0]->input_refit_embedding.embedding_tensors.at(0);
+  ASSERT_NE(shared.GetEmbeddingReference(), nullptr);
+  EXPECT_EQ(shared.GetEmbeddingReference()->generation, allocation->Reference().generation);
+  EXPECT_EQ(local.executor_running_reqs[0]->input_refit_embedding.pos, (std::vector<int>{1}));
+  tensor.GetPtr<uint8_t>()[500] = 0x42;
+  EXPECT_EQ(shared.GetPtr<uint8_t>()[500], 0x42);
+#else
+  EXPECT_GT(local_bytes, size_t{1} << 20);
+  ScheduleOutput local;
+  ASSERT_TRUE(ScheduleOutputParser::DeserializeScheduleOutput(buffer.data(), &local).OK());
+  ASSERT_EQ(local.executor_running_reqs.size(), 1);
+  const auto& fallback = local.executor_running_reqs[0]->input_refit_embedding.embedding_tensors.at(0);
+  EXPECT_EQ(fallback.GetEmbeddingReference(), nullptr);
+  EXPECT_EQ(fallback.GetPtr<uint8_t>()[500], 0x3f);
+  tensor.GetPtr<uint8_t>()[500] = 0x42;
+  EXPECT_EQ(fallback.GetPtr<uint8_t>()[500], 0x3f);
+#endif
+
+  size_t remote_bytes = 0;
+  ASSERT_TRUE(ScheduleOutputParser::SerializeScheduleOutput(&src, buffer.data(), &remote_bytes, false).OK());
+  EXPECT_GT(remote_bytes, size_t{1} << 20);
+  ScheduleOutput remote;
+  ASSERT_TRUE(ScheduleOutputParser::DeserializeScheduleOutput(buffer.data(), &remote).OK());
+  const auto& copied = remote.executor_running_reqs[0]->input_refit_embedding.embedding_tensors.at(0);
+  EXPECT_EQ(copied.GetEmbeddingReference(), nullptr);
+  EXPECT_EQ(copied.GetPtr<uint8_t>()[500], 0x42);
+  tensor.GetPtr<uint8_t>()[500] = 0x43;
+  EXPECT_EQ(copied.GetPtr<uint8_t>()[500], 0x42);
+}
+
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+TEST(ScheduleOutputTest, DeserializeScheduleOutputRejectsCorruptedSharedEmbeddingReference) {
+  auto scheduler = std::make_shared<DummyBatchScheduler>();
+  auto processor = std::make_shared<DummyScheduleProcessor>();
+  processor->Initialize(scheduler);
+  ScheduleOutputParser::SetScheduleProcessor(processor);
+
+  auto input = std::make_shared<KsanaPythonInput>();
+  auto request = BuildRequest(input);
+  auto infer_req = BuildInferRequest(request, 1009, false);
+  infer_req->infer_stage = InferStage::kContext;
+
+  auto pool = std::make_shared<EmbeddingStore>(4096);
+  auto allocation = pool->WaitAllocate({1024}).front();
+  ASSERT_NE(allocation, nullptr);
+  auto corrupted_region = std::make_shared<EmbeddingReference>(allocation->Reference());
+  corrupted_region->offset = pool->Reference().capacity;
+  auto tensor = Tensor::FromExternalMemory(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {16, 32},
+                                           allocation->Data(), allocation, corrupted_region);
+  infer_req->input_refit_embedding.pos = {1};
+  infer_req->input_refit_embedding.embedding_tensors = {tensor};
+
+  ScheduleOutput src = BuildScheduleOutput();
+  src.running_reqs = {infer_req};
+  ASSERT_TRUE(ScheduleOutputParser::SnapshotTransferState(&src).OK());
+  std::vector<uint8_t> buffer(ScheduleOutputParser::GetSerializedSize(&src));
+  size_t serialized_bytes = 0;
+  ASSERT_TRUE(ScheduleOutputParser::SerializeScheduleOutput(&src, buffer.data(), &serialized_bytes).OK());
+
+  ScheduleOutput dst;
+  EXPECT_THROW(ScheduleOutputParser::DeserializeScheduleOutput(buffer.data(), &dst), std::invalid_argument);
+}
+#endif
+
+#ifdef ENABLE_CUDA
+TEST(ScheduleOutputTest, RegistersNewSharedRequestBeforeQueueing) {
+  int devices = 0;
+  if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) GTEST_SKIP();
+  EmbeddingStore store(4096, false);
+  auto allocation = store.WaitAllocate({4096}).front();
+  auto mapped = EmbeddingStore::Map(allocation->Reference());
+  auto request = std::make_shared<ExecutorInferRequest>();
+  request->req_id = 1;
+  request->input_refit_embedding.embedding_tensors.push_back(
+      Tensor::FromExternalMemory(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {2048}, mapped.get(), mapped,
+                                 std::make_shared<EmbeddingReference>(allocation->Reference())));
+  DispatchScheduleOutputRequest dispatch;
+  dispatch.schedule_output = std::make_shared<ScheduleOutput>();
+  dispatch.schedule_output->executor_running_reqs = {request};
+  auto queue = std::make_shared<BlockingQueue<std::shared_ptr<ScheduleOutput>>>();
+  auto token_queue = std::make_shared<BlockingQueue<std::shared_ptr<ScheduleOutput>>>();
+  DispatchScheduleOutputCallable callable;
+  callable.SetRecvQueues(queue, token_queue);
+  ASSERT_TRUE(callable.Call(&dispatch, nullptr, nullptr).OK());
+  EXPECT_EQ(queue->Get(), dispatch.schedule_output);
+  cudaPointerAttributes attributes{};
+  ASSERT_EQ(cudaPointerGetAttributes(&attributes, mapped.get()), cudaSuccess);
+  EXPECT_EQ(attributes.type, cudaMemoryTypeHost);
+}
+#endif
 
 TEST(ScheduleOutputTest, SerializeInferRequestAndPatch) {
   auto scheduler = std::make_shared<DummyBatchScheduler>();

@@ -718,6 +718,10 @@ Status IpcFuncWrapper::SetEnvironment(std::shared_ptr<Environment> env) {
   return Status();
 }
 
+void IpcFuncWrapper::SetEmbeddingStore(const EmbeddingReference& embedding_store) {
+  embedding_store_ = embedding_store;
+}
+
 Status IpcFuncWrapper::LoadModel() {
   auto callback = ipc_func_proxy_->GetSharedIpcFuncCallback<LoadModelCallback>(IPC_FUNC_LOAD_MODEL);
   callback->load_status = Status();
@@ -725,6 +729,7 @@ Status IpcFuncWrapper::LoadModel() {
 
   std::shared_ptr<IpcContext> ipc_context = CreateBroadcastContext(IPC_FUNC_LOAD_MODEL, true, false, true, true);
   std::shared_ptr<LoadModelRequest> request = std::make_shared<LoadModelRequest>();
+  request->embedding_store = embedding_store_;
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 
   callback->Wait();

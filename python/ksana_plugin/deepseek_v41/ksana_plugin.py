@@ -58,7 +58,7 @@ class KsanaPlugin:
         self.vision_config = None
         self.mm_encoder = None
         self.using_remote_encoder = False
-        self.multimodal_cache = None
+        self.embedding_store = None
         self.precision = torch.bfloat16
 
     def init_plugin(self, **kwargs):
@@ -77,7 +77,7 @@ class KsanaPlugin:
 
         encoder_url = kwargs.get("encoder_url")
         self.using_remote_encoder = encoder_url is not None
-        self.multimodal_cache = kwargs.get("multimodal_cache")
+        self.embedding_store = kwargs.get("embedding_store")
         vision_state_dict = _load_vision_state_dict(
             self.model_path, include_encoder=not self.using_remote_encoder
         )
@@ -108,14 +108,7 @@ class KsanaPlugin:
         )
         return {"embeds": features.cpu().contiguous()}
 
-    def _encode_one(self, inputs: Dict) -> Dict:
-        cache_key = inputs.get("mm_item_key")
-        use_cache = cache_key is not None and self.multimodal_cache is not None
-        if use_cache:
-            cached = self.multimodal_cache.get(cache_key)
-            if cached is not None:
-                return cached
-
+    def _encode_one(self, inputs: Dict, target=None) -> Dict:
         if self.using_remote_encoder:
             result = self.mm_encoder(
                 {"patches": inputs["patches"], "grid": inputs["grid"]}
@@ -124,36 +117,64 @@ class KsanaPlugin:
             result = self._local_encode(inputs["patches"], inputs["grid"])
         if result is None or "embeds" not in result:
             raise RuntimeError("DeepSeek-V4.1 vision encoder returned no embeddings")
-        if use_cache:
-            self.multimodal_cache.put(cache_key, {"embeds": result["embeds"]})
+        if result.get("embedding_stage") != "final":
+            ratio = self.vision_config.downsample_ratio
+            height, width = ((int(value) + ratio - 1) // ratio for value in inputs["grid"].tolist())
+            types = image_token_types(height, width)
+            feature = result["embeds"]
+            span = target if target is not None else torch.empty(
+                (types.numel(), self.text_hidden_size), dtype=self.precision)
+            span[types == IMAGE_START] = self.image_start
+            span[types == IMAGE] = feature.to(self.precision)
+            span[types == IMAGE_NEW_LINE] = self.image_newline
+            span[types == IMAGE_END] = self.image_end
+            result = dict(result, embeds=span, embedding_stage="final")
+        elif target is not None:
+            target.copy_(result["embeds"])
+            result = dict(result, embeds=target)
         return result
 
     def encode(self, inputs: Dict, on_intermediate_ready=None) -> Dict:
         del on_intermediate_ready
-        if "patches" in inputs:
-            return self._encode_one(inputs)
-
-        patches = inputs.get("image_patches", [])
-        grids = inputs.get("image_grids")
-        keys = inputs.get("mm_item_keys", [None] * len(patches))
+        single = "patches" in inputs
+        patches = [inputs["patches"]] if single else inputs.get("image_patches", [])
+        grids = inputs["grid"].unsqueeze(0) if single else inputs.get("image_grids")
+        keys = [inputs.get("mm_item_key")] if single else inputs.get("mm_item_keys", [None] * len(patches))
         if grids is None or len(patches) != grids.shape[0]:
             raise ValueError("Image patches and grids have different lengths")
 
+        values = [None] * len(patches)
+        missing = range(len(patches))
+        if self.embedding_store is not None:
+            ratio = self.vision_config.downsample_ratio
+            shapes = []
+            for grid in grids.tolist():
+                height, width = ((int(value) + ratio - 1) // ratio for value in grid)
+                shapes.append((image_token_types(height, width).numel(), self.text_hidden_size))
+            values, missing = self.embedding_store.acquire(keys, shapes, dtype=self.precision)
+        for index in missing:
+            target = values[index]["embeds"] if values[index] is not None else None
+            result = self._encode_one({"patches": patches[index], "grid": grids[index]}, target)
+            if values[index] is None:
+                values[index] = result
+            else:
+                values[index].update(result)
+            if self.embedding_store is not None and keys[index] is not None:
+                self.embedding_store.put(
+                    keys[index],
+                    {key: item for key, item in values[index].items() if key not in TIMING_KEYS},
+                )
+        if single:
+            return values[0]
+
         outputs: List[torch.Tensor] = []
         timings = {}
-        for index, image_patches in enumerate(patches):
-            result = self._encode_one(
-                {
-                    "patches": image_patches,
-                    "grid": grids[index],
-                    "mm_item_key": keys[index],
-                }
-            )
+        for result in values:
             outputs.append(result["embeds"].cpu().contiguous())
             for key in TIMING_KEYS:
                 if key in result:
                     timings[key] = timings.get(key, 0) + result[key]
-        return {"image_embeds": outputs, **timings}
+        return {"image_embeds": outputs, "embedding_stage": "final", **timings}
 
     def preprocess_before_encode(self, **kwargs):
         prompt_tokens = list(kwargs["ksana_python_input"].input_tokens)
@@ -233,30 +254,10 @@ class KsanaPlugin:
 
         spans = []
         positions = []
-        image_start = self.image_start
-        image_end = self.image_end
-        image_newline = self.image_newline
-
-        for index, (feature, metadata) in enumerate(zip(features, images)):
-            types = metadata["types"]
-            expected_features = metadata["n_llm_h"] * metadata["n_llm_w"]
-            if feature.ndim != 2 or feature.shape != (
-                expected_features,
-                self.text_hidden_size,
-            ):
-                raise ValueError(
-                    f"Image {index} feature shape {tuple(feature.shape)} does not match "
-                    f"({expected_features}, {self.text_hidden_size})"
-                )
-            span = torch.empty(
-                (types.numel(), self.text_hidden_size), dtype=self.precision, device=feature.device
-            )
-            types = types.to(feature.device)
-            span[types == IMAGE_START] = image_start.to(device=feature.device, dtype=self.precision)
-            span[types == IMAGE] = feature.to(self.precision)
-            span[types == IMAGE_NEW_LINE] = image_newline.to(device=feature.device, dtype=self.precision)
-            span[types == IMAGE_END] = image_end.to(device=feature.device, dtype=self.precision)
-            spans.append(span.contiguous())
+        for index, (span, metadata) in enumerate(zip(features, images)):
+            if span.ndim != 2 or span.shape != (metadata["types"].numel(), self.text_hidden_size):
+                raise ValueError(f"Image {index} final embedding shape does not match its token span")
+            spans.append(span)
             positions.append(metadata["start"])
 
         ksana_input = kwargs["ksana_python_input"]

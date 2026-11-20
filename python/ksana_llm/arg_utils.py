@@ -37,7 +37,8 @@ class EngineArgs:
     # EPD (Encoder-Prefill-Decode) separation parameters
     encoder_url: Optional[List[str]] = None
     encoder_timeout: int = 30
-    multimodal_cache_size: float = -1.0
+    embedding_store_bytes: int = 1 << 30
+    enable_embedding_cache: bool = True
     # Embedded encoder management (auto-start encoder processes)
     encoder_gpu: Optional[str] = None
     llm_gpu: Optional[str] = None
@@ -110,16 +111,10 @@ class EngineArgs:
             .get("num_threads_per_encoder", 4)
         )
 
-        multimodal_cache_size = (
-            yaml_config["model_spec"]
-            .get("plugin_model", {})
-            .get("multimodal_cache_size", -1.0)
-        )
-
         # Embedded encoder management configuration
-        from ksana_encoder.config import encoder_values, validate_multimodal_cache_size
-        validate_multimodal_cache_size(multimodal_cache_size)
+        from ksana_encoder.config import encoder_values, parse_embedding_store_config
         encoder_config = encoder_values(yaml_config)
+        embedding_store_bytes, enable_embedding_cache = parse_embedding_store_config(encoder_config)
         encoder_gpu = encoder_config.get("encoder_gpu", None)
         llm_gpu = encoder_config.get("llm_gpu", None)
         encoder_base_port = encoder_config.get("encoder_base_port", None)
@@ -237,7 +232,8 @@ class EngineArgs:
             plugin_model_enable_trt=plugin_model_enable_trt,
             plugin_num_threads_per_encoder=plugin_num_threads_per_encoder,
             multimodal_vit_model_type=multimodal_vit_model_type,
-            multimodal_cache_size=multimodal_cache_size,
+            embedding_store_bytes=embedding_store_bytes,
+            enable_embedding_cache=enable_embedding_cache,
             tokenization=tokenization,
             encoder_gpu=encoder_gpu,
             llm_gpu=llm_gpu,

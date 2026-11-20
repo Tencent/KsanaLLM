@@ -130,6 +130,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
     def _convert_to_ksana_request(self, request: ChatCompletionRequest) -> Dict[str, Any]:
 
         converter = RequestConverter(self.config, self.tokenizer)
+        if self.use_deepseek_v41_encoding:
+            # The prompt and images were already prepared from this validated request.
+            # Revalidating the tool history here can block the HTTP event loop.
+            return converter.convert_chat_completion(request)
 
         # NOTE(jinxcwu) 序列化有warning
         request_dict = request.model_dump(by_alias=True)
@@ -246,6 +250,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         previous_num_tokens = [0] * num_choices
         num_prompt_tokens = 0
         prefix_cache_hit_tokens = 0  # Initialize once for the entire stream
+        embedding_cache_hit_count = getattr(plugin_timing_metrics, 'embedding_cache_hit_count', 0) or 0
 
         last_output = None
 
@@ -413,6 +418,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                             if hasattr(ksana_python_output, 'prefix_cache_hit_tokens'):
                                 prefix_cache_hit_tokens = ksana_python_output.prefix_cache_hit_tokens
                                 prefix_cache_hit_tokens += getattr(ksana_python_output, 'global_cache_ext_tokens', 0)
+                            embedding_cache_hit_count = max(
+                                embedding_cache_hit_count,
+                                getattr(ksana_python_output, 'embedding_cache_hit_count', 0) or 0,
+                            )
 
                             # NOTE num_choices defaults to 1 so this usually executes
                             # once per request
@@ -784,15 +793,23 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 times_info = None
                 if include_usage and i == num_choices - 1:
                     completion_tokens = sum(len(tokens) for tokens in last_output.output_tokens) if last_output else 0
+                    if last_output is not None:
+                        embedding_cache_hit_count = max(
+                            embedding_cache_hit_count,
+                            getattr(last_output, 'embedding_cache_hit_count', 0) or 0,
+                        )
                     usage_info = {
                         "prompt_tokens": num_prompt_tokens,
                         "completion_tokens": completion_tokens,
                         "total_tokens": num_prompt_tokens + completion_tokens
                     }
+                    prompt_tokens_details = {}
                     if prefix_cache_hit_tokens > 0:
-                        usage_info["prompt_tokens_details"] = {
-                            "cached_tokens": prefix_cache_hit_tokens
-                        }
+                        prompt_tokens_details["cached_tokens"] = prefix_cache_hit_tokens
+                    if embedding_cache_hit_count > 0:
+                        prompt_tokens_details["embedding_cache_hit_count"] = embedding_cache_hit_count
+                    if prompt_tokens_details:
+                        usage_info["prompt_tokens_details"] = prompt_tokens_details
                     if plugin_timing_metrics and (plugin_timing_metrics.preprocess_time_ms > 0
                                                   or plugin_timing_metrics.encoder_time_ms > 0):
                         times_info = {
@@ -1053,6 +1070,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         # not legacy bare JSON; route those requests to ToolParser below.
         uses_model_structural_tag = bool(request and self._uses_model_structural_tag(request))
         cached_tokens_list = [0] * len(all_outputs)
+        embedding_cache_hit_counts = [0] * len(all_outputs)
 
         # aggregate plugin_timing_metrics across outputs (take max)
         total_preprocess_time_ms = max(
@@ -1080,10 +1098,15 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         request_logprobs = getattr(request, 'logprobs', False) if request else False
         top_logprobs = getattr(request, 'top_logprobs', 0) if request_logprobs else 0
         try:
-            for output_index, (status, output, _) in enumerate(all_outputs):
+            for output_index, (status, output, pt) in enumerate(all_outputs):
                 if status.OK() and hasattr(output, 'prefix_cache_hit_tokens'):
                     cached_tokens_list[output_index] = output.prefix_cache_hit_tokens
                     cached_tokens_list[output_index] += getattr(output, 'global_cache_ext_tokens', 0)
+                if status.OK():
+                    embedding_cache_hit_counts[output_index] = max(
+                        getattr(output, 'embedding_cache_hit_count', 0) or 0,
+                        getattr(pt, 'embedding_cache_hit_count', 0) or 0,
+                    )
 
             # One engine output may contain several choices. Keep each candidate's
             # text and termination snapshot separate, just as the streaming path does.
@@ -1345,6 +1368,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     total_prompt_tokens = 0
             # Calc cached_tokens
             total_cached_tokens = sum(cached_tokens_list)
+            total_embedding_cache_hits = sum(embedding_cache_hit_counts)
 
             usage = UsageInfo(
                 prompt_tokens=total_prompt_tokens,
@@ -1352,9 +1376,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 total_tokens=total_prompt_tokens + total_completion_tokens
             )
 
-            if total_cached_tokens > 0:
+            if total_cached_tokens > 0 or total_embedding_cache_hits > 0:
                 usage.prompt_tokens_details = PromptTokenUsageInfo(
-                    cached_tokens=total_cached_tokens
+                    cached_tokens=total_cached_tokens if total_cached_tokens > 0 else None,
+                    embedding_cache_hit_count=total_embedding_cache_hits if total_embedding_cache_hits > 0 else None,
                 )
             has_times = total_preprocess_time_ms > 0 or total_encoder_time_ms > 0
             times = TimesInfo(

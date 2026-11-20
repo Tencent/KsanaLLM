@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
+#include "multimodal/embedding_store.h"
 #include "utils/ret_code.h"
 
 namespace ksana_llm::encoder {
@@ -26,8 +27,7 @@ struct ClientOptions {
   std::string processor_digest;
   std::string output_transport = "shmem";
   uint64_t hidden_size = 0;
-  uint64_t cache_bytes = 0;
-  uint64_t arena_bytes = uint64_t{1} << 30;
+  std::shared_ptr<EmbeddingStore> embedding_store;
   uint64_t startup_timeout_ms = 600000;
   uint64_t close_timeout_ms = 60000;
 };
@@ -38,13 +38,15 @@ struct EncodedSpan {
   void* data = nullptr;
   uint64_t rows = 0;
   uint64_t columns = 0;
-  std::shared_ptr<void> owner;
+  std::shared_ptr<EmbeddingAllocation> owner;
+  std::shared_ptr<const EmbeddingReference> shared_region;
 };
 
 struct ClientResult {
   ClientStatus status;
   std::vector<int> positions;
   std::vector<EncodedSpan> spans;
+  int embedding_cache_hit_count = 0;
 };
 
 // 一次异步编码请求，保存完成状态、编码结果和取消操作。

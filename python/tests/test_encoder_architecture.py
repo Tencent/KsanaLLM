@@ -17,8 +17,8 @@ def test_config_snapshot_and_cli_preserve_effective_options(tmp_path):
                   encoder_context_para_size=2, enable_fast_image_decode=True,
                   cpu_workers=3, max_batch_images=5, max_batch_patches=2048)
     path = tmp_path / 'config.yaml'
-    path.write_text(yaml.safe_dump({'model_spec': {'base_model': {'model_dir': str(tmp_path)},
-                                                   'plugin_model': {'encoder': values}}}))
+    path.write_text(yaml.safe_dump({'setting': {'multimodal': values},
+                                   'model_spec': {'base_model': {'model_dir': str(tmp_path)}}}))
     effective = parse_service_config(['--config_file', str(path), '--cpu-workers', '6',
                                       '--no-enable-fast-image-decode', '--host', '127.0.0.1', '--port', '39000'])
     assert effective.cpu_workers == 6 and not effective.enable_fast_image_decode

@@ -51,7 +51,6 @@ setting:
     block_device_memory_ratio: -1.0
     block_host_memory_factor: 0.0
     dynamic_reusable_memory_ratio: 0.5
-    host_pool_size_gb: 20
   attn_backend:
     enable_blocked_multi_token_forwarding_kv: false
     flash_attn_impl: auto
@@ -73,6 +72,24 @@ setting:
   tokenization:
     add_special_tokens: true
     skip_special_tokens: true
+  multimodal:
+    # EmbeddingStore 总容量，单位 GB（1024³ 字节）；编码输出、在途请求和缓存共用。
+    cache_size_gb: 1.0
+    enable_cache: true
+    # 不配置外部编码服务地址，由运行时启动自有服务并使用 encoder_base_port。
+    encoder_gpu: 0,1,2,3,4,5,6,7
+    encoder_client: native
+    output_transport: shmem
+    # LLM 的设备列表可独立设置；此处与编码器共享全部设备。
+    llm_gpu: 0,1,2,3,4,5,6,7
+    encoder_base_port: 24680
+    encoder_data_para_size: 8
+    encoder_tensor_para_size: 1
+    encoder_context_para_size: 1
+    cpu_workers: 8
+    max_batch_images: 8
+    max_batch_patches: 32768
+    enable_fast_image_decode: true
 model_spec:
   base_model:
     model_dir: /path/to/DeepSeek-V4.1-Flash
@@ -80,20 +97,3 @@ model_spec:
   plugin_model:
     enable_tensorrt: false
     num_threads_per_encoder: 2
-    # Native 客户端的 embedding LRU 缓存预算，单位 GiB。
-    multimodal_cache_size: 4.0
-    encoder:
-      # 不配置外部编码服务地址，由运行时启动自有服务并使用 encoder_base_port。
-      encoder_gpu: 0,1,2,3,4,5,6,7
-      encoder_client: native
-      output_transport: shmem
-      # LLM 的设备列表可独立设置；此处与编码器共享全部设备。
-      llm_gpu: 0,1,2,3,4,5,6,7
-      encoder_base_port: 24680
-      encoder_data_para_size: 8
-      encoder_tensor_para_size: 1
-      encoder_context_para_size: 1
-      cpu_workers: 8
-      max_batch_images: 8
-      max_batch_patches: 32768
-      enable_fast_image_decode: true

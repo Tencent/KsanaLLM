@@ -288,7 +288,12 @@ class KsanaLLMEngine:
             model_perf_output_dir or "",
         )
 
-        self._ksana_plugin = KsanaPlugin(plugin_config)
+        plugin_config.embedding_store = self._serving.create_embedding_store(
+            plugin_config.embedding_store_bytes, plugin_config.enable_embedding_cache)
+        try:
+            self._ksana_plugin = KsanaPlugin(plugin_config)
+        finally:
+            plugin_config.embedding_store = None
         logger.debug(f"KsanaPlugin initialized with plugin_name={plugin_config.plugin_name}")
 
         if endpoint_config.endpoint != "python":
@@ -330,7 +335,17 @@ class KsanaLLMEngine:
             think_end_token_ids: Canonical reasoning-end token sequence. Empty
                 disables the engine-side reasoning wrapper.
         """
-        self._serving.init_serving(think_end_token_ids or [])
+        if self._ksana_plugin.keep_embedding_store_shm_path:
+            self._serving.init_serving(
+                think_end_token_ids or [],
+                self._ksana_plugin.has_multimodal_encoder,
+                False,
+            )
+        else:
+            self._serving.init_serving(
+                think_end_token_ids or [],
+                self._ksana_plugin.has_multimodal_encoder,
+            )
 
     async def close_engine(self) -> None:
         try:
@@ -354,7 +369,8 @@ class KsanaLLMEngine:
             vit_model_type=args.multimodal_vit_model_type,
             encoder_url=args.encoder_url,
             encoder_timeout=args.encoder_timeout,
-            multimodal_cache_size=args.multimodal_cache_size,
+            embedding_store_bytes=args.embedding_store_bytes,
+            enable_embedding_cache=args.enable_embedding_cache,
         )
 
         endpoint_config = EndpointConfig(

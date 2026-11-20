@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ipc/core/ipc_func_serialization.h"
+#include "ipc/functions/load_model.h"
 #include "utils/ret_code.h"
 #include "utils/status.h"
 
@@ -30,6 +31,30 @@ class IpcFuncSerializationTest : public ::testing::Test {
   size_t buffer_size;
   uint8_t* buffer;
 };
+
+TEST_F(IpcFuncSerializationTest, LoadModelCarriesEmbeddingStoreDescriptorWithoutPayload) {
+  LoadModelRequest request;
+  request.embedding_store = {"worker-embedding-store", "embedding-shared-memory", uint64_t{4} << 30, 7, 0, 0};
+  size_t bytes = 0;
+  ASSERT_TRUE(request.Serialize(buffer, &bytes).OK());
+  EXPECT_LT(bytes, 256u);
+  LoadModelRequest restored;
+  ASSERT_TRUE(restored.Deserialize(buffer).OK());
+  EXPECT_EQ(restored.embedding_store.embedding_store_id, request.embedding_store.embedding_store_id);
+  EXPECT_EQ(restored.embedding_store.name, request.embedding_store.name);
+  EXPECT_EQ(restored.embedding_store.capacity, uint64_t{4} << 30);
+  EXPECT_EQ(restored.embedding_store.generation, 7u);
+  EXPECT_EQ(restored.embedding_store.offset, 0u);
+  EXPECT_EQ(restored.embedding_store.bytes, 0u);
+
+  // IPC reuses request objects: a subsequent text-only startup must clear the descriptor.
+  LoadModelRequest text_only;
+  ASSERT_TRUE(text_only.Serialize(buffer, &bytes).OK());
+  ASSERT_TRUE(restored.Deserialize(buffer).OK());
+  EXPECT_TRUE(restored.embedding_store.embedding_store_id.empty());
+  EXPECT_TRUE(restored.embedding_store.name.empty());
+  EXPECT_EQ(restored.embedding_store.capacity, 0u);
+}
 
 // Test basic POD type serialization/deserialization
 TEST_F(IpcFuncSerializationTest, TestPodTypes) {

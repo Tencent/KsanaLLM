@@ -1,7 +1,7 @@
 /* Copyright 2026 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include "torch_op/vision_op.h"
+#include "multimodal/vision_op.h"
 
 #ifdef ENABLE_CUDA
 #  include <memory>

@@ -131,7 +131,7 @@ if __name__ == '__main__':
         if engine_args.llm_gpu is None:
             print("[Embedded Encoder] llm_gpu is not configured: the LLM will use every "
                   "visible device, i.e. it shares GPUs with the encoders. Configure "
-                  "model_spec.plugin_model.encoder.llm_gpu to pin the LLM to a subset.",
+                  "setting.multimodal.llm_gpu to pin the LLM to a subset.",
                   flush=True)
 
         print(f"[Embedded Encoder] LLM GPUs: {engine_args.llm_gpu or '<all visible>'}, "
@@ -202,7 +202,7 @@ if __name__ == '__main__':
             f"(CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')!r}, "
             f"XPU_VISIBLE_DEVICES={os.environ.get('XPU_VISIBLE_DEVICES')!r}). "
             "Check that the container exposes every GPU listed in "
-            "model_spec.plugin_model.encoder.llm_gpu, and make sure no stale "
+            "setting.multimodal.llm_gpu, and make sure no stale "
             "ENCODER_GPU / CUDA_VISIBLE_DEVICES from a manual encoder run is exported "
             "in this shell."
         )

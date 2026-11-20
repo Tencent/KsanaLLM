@@ -16,14 +16,14 @@
 
 #include "endpoints/endpoint_factory.h"
 #include "endpoints/streaming/streaming_iterator.h"
+#include "multimodal/native_encoder_binding.h"
+#include "multimodal/vision_op.h"
 #include "profiler/profiler.h"
 #include "profiler/reporter.h"
 #include "pybind11/pybind11.h"
 #include "pybind11/stl.h"
 #include "pybind11/stl_bind.h"
 #include "supervisor/service_lifetime.h"
-#include "torch_op/native_encoder_binding.h"
-#include "torch_op/vision_op.h"
 #include "utils/clear_cache_stats.h"
 #include "utils/logger.h"
 #include "utils/request.h"
@@ -69,10 +69,18 @@ ServingOp::~ServingOp() {
   SetServiceLifetimeManager(nullptr);
 }
 
+std::shared_ptr<EmbeddingStore> ServingOp::CreateEmbeddingStore(uint64_t capacity, bool enable_cache) {
+  EmbeddingStore::CleanupOrphanedSegments();
+  embedding_store_ = std::make_shared<EmbeddingStore>(capacity, enable_cache);
+  return embedding_store_;
+}
+
 void ServingOp::InitIpc() { inference_supervisor_->InitIpc(); }
 
-void ServingOp::InitServing(const std::vector<int> &think_end_token_ids) {
-  STATUS_CHECK_FAILURE(inference_supervisor_->InitService(endpoint_config_, think_end_token_ids));
+void ServingOp::InitServing(const std::vector<int> &think_end_token_ids, bool initialize_embedding_store,
+                            bool unlink_embedding_store) {
+  STATUS_CHECK_FAILURE(inference_supervisor_->InitService(endpoint_config_, think_end_token_ids, embedding_store_,
+                                                          initialize_embedding_store, unlink_embedding_store));
 }
 
 void ServingOp::StartExecutor() { STATUS_CHECK_FAILURE(inference_supervisor_->InitExecutor()); }
@@ -106,9 +114,12 @@ bool ServingOp::HasHealthyPrefillPeer() const {
 
 Status ServingOp::Close() {
   if (inference_supervisor_ == nullptr) {
+    embedding_store_.reset();
     return Status();
   }
-  return inference_supervisor_->Destroy();
+  const Status status = inference_supervisor_->Destroy();
+  embedding_store_.reset();
+  return status;
 }
 
 void ServingOp::SetProcessLogger(const std::string &role, int device_id) {
@@ -223,6 +234,7 @@ PYBIND11_MODULE(libtorch_serving, m) {
       .def_readwrite("input_refit_embedding", &ksana_llm::KsanaPythonInput::input_refit_embedding)
       .def_readwrite("structured_output_regex", &ksana_llm::KsanaPythonInput::structured_output_regex)
       .def_readwrite("draft_tokens", &ksana_llm::KsanaPythonInput::draft_tokens)
+      .def_readwrite("embedding_cache_hit_count", &ksana_llm::KsanaPythonInput::embedding_cache_hit_count)
       // 内部清理标记：只由 /clear_cache 路由设置，正常请求路径不读取、不设置。
       .def_readwrite("clear", &ksana_llm::KsanaPythonInput::clear);
 
@@ -246,6 +258,7 @@ PYBIND11_MODULE(libtorch_serving, m) {
       .def_readwrite("response", &ksana_llm::KsanaPythonOutput::response)
       .def_readwrite("embedding", &ksana_llm::KsanaPythonOutput::embedding)
       .def_readwrite("prefix_cache_hit_tokens", &ksana_llm::KsanaPythonOutput::prefix_cache_hit_tokens)
+      .def_readwrite("embedding_cache_hit_count", &ksana_llm::KsanaPythonOutput::embedding_cache_hit_count)
       .def_readwrite("global_cache_ext_tokens", &ksana_llm::KsanaPythonOutput::global_cache_ext_tokens)
       .def_readwrite("global_cache_get_us", &ksana_llm::KsanaPythonOutput::global_cache_get_us)
       .def_readwrite("global_cache_put_fa_blocks", &ksana_llm::KsanaPythonOutput::global_cache_put_fa_blocks)
@@ -324,7 +337,10 @@ PYBIND11_MODULE(libtorch_serving, m) {
              return self->Close();
            })
       .def("init_ipc", &ksana_llm::ServingOp::InitIpc)
-      .def("init_serving", &ksana_llm::ServingOp::InitServing, py::arg("think_end_token_ids") = std::vector<int>{})
+      .def("create_embedding_store", &ksana_llm::ServingOp::CreateEmbeddingStore, py::arg("capacity"),
+           py::arg("enable_cache") = true)
+      .def("init_serving", &ksana_llm::ServingOp::InitServing, py::arg("think_end_token_ids") = std::vector<int>{},
+           py::arg("initialize_embedding_store") = false, py::arg("unlink_embedding_store") = true)
       .def("start_executor", &ksana_llm::ServingOp::StartExecutor)
       .def_readwrite("endpoint_config", &ksana_llm::ServingOp::endpoint_config_)
       .def("generate",

@@ -81,9 +81,9 @@ if(NOT _KLLM_PD_V2_GLIBC_OK)
   endif()
 endif()
 
-option(WITH_ENCODER_TENT "Build the native Encoder TENT HOST output receiver" ${_kllm_pd_v2_default})
+option(WITH_ENCODER_TENT "Build the optional embedding TENT transport" OFF)
 if(WITH_ENCODER_TENT AND NOT _KLLM_PD_V2_GLIBC_OK)
-  message(FATAL_ERROR "WITH_ENCODER_TENT requires glibc >= 2.35; use OFF for SHM-only Encoder output")
+  message(FATAL_ERROR "WITH_ENCODER_TENT requires glibc >= 2.35; use OFF for shmem or ZeroMQ TCP output")
 endif()
 
 # One provisioning file for both Mooncake consumers (pd_v2's tent backend and
@@ -166,7 +166,7 @@ target_link_libraries(ksana_llm_libs INTERFACE
   ${XPU_SHARED_LIBS}
 )
 
-add_subdirectory(encoder)
+add_subdirectory(multimodal)
 target_link_libraries(ksana_llm_libs INTERFACE encoder_client)
 add_subdirectory(torch_op)
 

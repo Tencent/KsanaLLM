@@ -78,7 +78,9 @@ Status InferenceSupervisor::InitIpc() {
 }
 
 Status InferenceSupervisor::InitService(const EndpointConfig &endpoint_config,
-                                        const std::vector<int> &think_end_token_ids) {
+                                        const std::vector<int> &think_end_token_ids,
+                                        std::shared_ptr<EmbeddingStore> embedding_store,
+                                        bool initialize_embedding_store, bool unlink_embedding_store) {
   endpoint_config_ = endpoint_config;
   context_->global->SetEngineProcess(true);
 
@@ -96,8 +98,9 @@ Status InferenceSupervisor::InitService(const EndpointConfig &endpoint_config,
   // Start engine service.
   inference_service_ =
       std::make_shared<InferenceService>(endpoint_config_, env_, context_, model_perf_config_, model_perf_output_dir_);
+  inference_service_->SetEmbeddingStore(std::move(embedding_store));
   inference_service_->SetIpcFuncWrapper(ipc_func_wrapper_);
-  STATUS_CHECK_RETURN(inference_service_->Initialize());
+  STATUS_CHECK_RETURN(inference_service_->Initialize(initialize_embedding_store, unlink_embedding_store));
 
   return inference_service_->Start();
 }

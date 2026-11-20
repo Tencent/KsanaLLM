@@ -166,6 +166,9 @@ struct KsanaPythonInput {
   // User-provided draft tokens
   std::vector<int> draft_tokens;
 
+  // The number of multimodal embeddings that hit EmbeddingStore cache.
+  int embedding_cache_hit_count = 0;
+
   // Verifiy that the above `request_target` describes valid targets.
   // This function also converts negative `slice_pos` parameters to their corresponding positive values, if exist.
   Status VerifyRequestTarget();
@@ -288,6 +291,9 @@ class Request {
   // The hits nums of prefix caching.
   int prefix_cache_hit_tokens = 0;
 
+  // The number of multimodal embeddings that hit EmbeddingStore cache.
+  int embedding_cache_hit_count = 0;
+
   // Global cache access-log metrics (written by fetcher / put-tracker, read at access-log time).
   std::atomic<int> global_cache_ext_tokens{0};     // tokens extended beyond local prefix by global get
   std::atomic<int64_t> global_cache_get_us{0};     // submit → all devices done (us)
@@ -384,6 +390,9 @@ struct KsanaPythonOutput {
 
   // The hits nums of prefix caching.
   int prefix_cache_hit_tokens = 0;
+
+  // The number of multimodal embeddings that hit EmbeddingStore cache.
+  int embedding_cache_hit_count = 0;
 
   // Global cache metrics for ACCESS log (copied from Request).
   int global_cache_ext_tokens = 0;

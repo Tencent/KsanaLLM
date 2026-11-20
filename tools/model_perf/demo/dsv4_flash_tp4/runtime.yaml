@@ -108,8 +108,6 @@ setting:
     block_host_memory_factor: 0.0
     # 动态可复用内存，占全量预分配时内存开销的最大比例
     dynamic_reusable_memory_ratio: 0.5
-    # host内存池大小（单位GB），0表示不启用内存池
-    host_pool_size_gb: 0
 
   # 选择attention计算中的backend
   attn_backend:
@@ -172,6 +170,10 @@ setting:
   tokenization:
     add_special_tokens: true
     skip_special_tokens: true
+  encoder:
+    # EmbeddingStore 总容量，单位 GB（1024³ 字节）；编码输出、在途请求和缓存共用。
+    cache_size_gb: 1.0
+    enable_cache: true
 # 模型配置
 model_spec:
   # 基础模型配置，只能有一个
@@ -186,5 +188,3 @@ model_spec:
     enable_tensorrt: true
     # encoder分离下每个多模态encoder的处理线程数，默认为4。非分离情况会自动修改为1
     num_threads_per_encoder: 4
-    # 用于多模态embedding cache的空间，默认为-1不开启缓存，值单位为GB
-    multimodal_cache_size: -1

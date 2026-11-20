@@ -17,7 +17,7 @@ from pathlib import Path
 
 import msgpack
 
-from .config import EncoderConfig, encoder_settings, validate_multimodal_cache_size
+from .config import EncoderConfig, encoder_settings, validate_embedding_store_bytes
 from .model import EncoderError, load_adapter, load_image_bytes, processor_digest
 from .status import RET_INVALID_ARGUMENT, RET_REQUEST_TERMINATED
 
@@ -213,7 +213,7 @@ class NativeResult:
 
 class EncoderRuntime:
     def __init__(self, plugin_config, native_class=None, *, values=None):
-        validate_multimodal_cache_size(plugin_config.multimodal_cache_size)
+        validate_embedding_store_bytes(plugin_config.embedding_store_bytes)
         if values is None:
             _, values = encoder_settings(plugin_config.config_file)
         raw_config = (Path(plugin_config.model_dir) / 'config.json').read_bytes()
@@ -233,9 +233,9 @@ class EncoderRuntime:
             endpoint = urls[0]
         else:
             endpoint = values.get('encoder_service_endpoint')
-        transport = values.get('output_transport', 'tent' if endpoint else 'shmem')
-        if transport not in ('shmem', 'tent'):
-            raise ValueError('output_transport must be shmem or tent')
+        transport = values.get('output_transport', 'zmq' if endpoint else 'shmem')
+        if transport not in ('shmem', 'zmq', 'tent'):
+            raise ValueError('output_transport must be shmem, zmq or tent')
         if endpoint:
             self.endpoint = endpoint
         elif values.get('encoder_base_port') is not None:
@@ -270,10 +270,8 @@ class EncoderRuntime:
             options = {'endpoint': self.endpoint, 'model_id': self.model_id, 'processor_digest': self.digest,
                        'hidden_size': self.adapter.hidden_size,
                        'output_transport': transport,
-                       'arena_bytes': resolved.output_arena_bytes,
-                       'startup_timeout_ms': resolved.startup_timeout_ms,
-                       'cache_bytes': max(0, int(plugin_config.multimodal_cache_size * (1 << 30)))}
-            self.client = native_class(json.dumps(options))
+                       'startup_timeout_ms': resolved.startup_timeout_ms}
+            self.client = native_class(json.dumps(options), plugin_config.embedding_store)
         except BaseException:
             self.planner.stop_admission()
             try:

@@ -1,11 +1,12 @@
 /* Copyright 2026 Tencent Inc. All rights reserved.
 ==============================================================================*/
-#include "encoder/encoder_tent_wrapper.h"
+#include "multimodal/encoder_tent_wrapper.h"
 
-#include <tent/transfer_engine.h>
+#ifdef WITH_ENCODER_TENT
+#  include <tent/transfer_engine.h>
 
-#include <stdexcept>
-#include <utility>
+#  include <stdexcept>
+#  include <utility>
 
 namespace ksana_llm::encoder {
 namespace {
@@ -15,6 +16,21 @@ void CheckTentStatus(const mooncake::tent::Status& status, const char* operation
   }
 }
 }  // namespace
+
+class EncoderTentWrapper final : public OutputReceiverInterface {
+ public:
+  EncoderTentWrapper(void* address, uint64_t length, const std::string& name);
+  ~EncoderTentWrapper() override;
+  std::string GetSegmentName() const override;
+  std::vector<OutputNotification> ReceiveNotifications() override;
+  void Retire() override;
+
+ private:
+  void* address_;
+  uint64_t length_;
+  std::unique_ptr<mooncake::tent::TransferEngine> engine_;
+  bool registered_ = false;
+};
 
 EncoderTentWrapper::EncoderTentWrapper(void* address, uint64_t length, const std::string& shm_name)
     : address_(address), length_(length) {
@@ -58,3 +74,12 @@ std::unique_ptr<OutputReceiverInterface> MakeEncoderTentWrapper(void* address, u
 }
 
 }  // namespace ksana_llm::encoder
+
+#else
+#  include <stdexcept>
+namespace ksana_llm::encoder {
+std::unique_ptr<OutputReceiverInterface> MakeEncoderTentWrapper(void*, uint64_t, const std::string&) {
+  throw std::runtime_error("TENT embedding transport requires WITH_ENCODER_TENT=ON");
+}
+}  // namespace ksana_llm::encoder
+#endif

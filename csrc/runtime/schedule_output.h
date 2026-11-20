@@ -27,7 +27,7 @@ inline constexpr uint32_t kScheduleOutputIpcMagic = 0x4B534F32;  // "KSO2"
 // Bump whenever a field is added to, removed from, or reordered in the serialized stream below. The
 // deserializer only compares this constant, so two builds that claim the same version but lay the fields
 // out differently silently shift every following field.
-inline constexpr uint32_t kScheduleOutputIpcVersion = 4;
+inline constexpr uint32_t kScheduleOutputIpcVersion = 5;
 
 struct ModelPerfScheduleConfig {
   bool capture_start = false;
@@ -253,7 +253,8 @@ class ScheduleProcessorInterface;
 class ScheduleOutputParser {
  public:
   // We just assume the data memory is large enough, and do not check it.
-  static Status SerializeScheduleOutput(const ScheduleOutput* schedule_output, void* ptr, size_t* bytes);
+  static Status SerializeScheduleOutput(const ScheduleOutput* schedule_output, void* ptr, size_t* bytes,
+                                        bool local_shared_memory = true);
   static Status DeserializeScheduleOutput(const void* ptr, ScheduleOutput* schedule_output);
 
   // Partition running_reqs into running_reqs_full / running_req_patches and advance

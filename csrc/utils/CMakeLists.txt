@@ -36,6 +36,7 @@ if(WITH_STANDALONE_TEST)
     ${PROJECT_SOURCE_DIR}/csrc/utils/*test.cpp
     ${PROJECT_SOURCE_DIR}/tests/test.cpp)
   list(FILTER utils_test_SRCS EXCLUDE REGEX ".*/request_test.cpp")
+  list(FILTER utils_test_SRCS EXCLUDE REGEX ".*/tensor_test.cpp")
   list(FILTER utils_test_SRCS EXCLUDE REGEX ".*environment_test.cpp")
   list(FILTER utils_test_SRCS EXCLUDE REGEX ".*grammar_test.cpp")
   list(FILTER utils_test_SRCS EXCLUDE REGEX ".*forward_test.cpp")
@@ -60,3 +61,7 @@ cpp_test(global_cache_circuit_breaker_test
 cpp_test(request_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/utils/request_test.cpp ${PROJECT_SOURCE_DIR}/tests/test.cpp
   DEPS utils runtime)
+
+cpp_test(tensor_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/utils/tensor_test.cpp ${PROJECT_SOURCE_DIR}/tests/test.cpp
+  DEPS utils)

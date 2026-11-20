@@ -12,7 +12,7 @@
 #include "3rdparty/LLM_kernels/csrc/utils/common.h"
 #include "device/common_device.h"
 #include "device/device_types.h"
-#include "utils/host_memory_pool.h"
+#include "multimodal/embedding_store.h"
 #ifdef ENABLE_CUDA
 #  include "device/nvidia/cuda_utils.h"
 #endif
@@ -39,6 +39,7 @@ Tensor::Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t
     stream_ = nullptr;
   }
 
+  reference_ = std::make_shared<int>(0);
   if (data_ptr != nullptr) {
     is_shared_buffer_ = true;
   } else if (GetElementNumber() == 0) {
@@ -46,8 +47,6 @@ Tensor::Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t
   } else {
     AcquireImpl();
   }
-
-  reference_ = std::make_shared<int>(0);
 }
 
 Tensor::~Tensor() {
@@ -63,6 +62,15 @@ Tensor::~Tensor() {
 }
 
 Tensor::Tensor(const Tensor& other) { AssignMembers(other); }
+
+Tensor Tensor::FromExternalMemory(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, void* ptr,
+                                  std::shared_ptr<void> owner, std::shared_ptr<const EmbeddingReference> region) {
+  KLLM_CHECK_WITH_INFO(ptr != nullptr && owner != nullptr, "External tensor requires storage and an owner");
+  Tensor tensor(location, dtype, shape, ptr);
+  tensor.external_owner_ = std::move(owner);
+  tensor.shared_region_ = std::move(region);
+  return tensor;
+}
 
 Tensor& Tensor::operator=(const Tensor& other) {
   // Free underlying memory until no more tensor instances referenced.
@@ -99,25 +107,7 @@ void Tensor::AcquireImpl() {
       data_ptr = reinterpret_cast<void*>(nvls_mcast_memory->GetNvlsHandle()->uc_ptr);
 #endif
     } else if (location == MemoryLocation::LOCATION_HOST) {
-      // 优先尝试从内存池分配
-      auto* pool = HostMemoryPool::GetInstance();
-      if (pool != nullptr && pool->IsInitialized()) {
-        data_ptr = pool->Allocate(total_bytes, kHostMemoryAlignment);
-      }
-      if (data_ptr != nullptr) {
-        host_memory_source_ = HostMemorySource::POOL;
-        KLLM_LOG_DEBUG << "Tensor[" << name << "] allocated from pool, size: " << total_bytes << ", ptr: " << data_ptr
-                       << ", pool_used: " << pool->GetUsedSize() << "/" << pool->GetPoolSize();
-      } else {
-        // 内存池未初始化或空间不足，回退到直接分配
-        // 注意：不修改 location，仅通过 host_memory_source_ 标记区分
-        HostAlloc(&data_ptr, total_bytes);
-        host_memory_source_ = HostMemorySource::DIRECT;
-        KLLM_LOG_DEBUG << "Tensor[" << name << "] fallback to direct allocation"
-                       << ", requested_size: " << total_bytes << ", ptr: " << data_ptr
-                       << ", pool_initialized: " << (pool != nullptr && pool->IsInitialized())
-                       << ", pool_free: " << (pool != nullptr ? pool->GetFreeSize() : 0);
-      }
+      HostAlloc(&data_ptr, total_bytes);
     } else {
       KLLM_THROW(fmt::format("Unexpected memory location: {}", location));
     }
@@ -125,7 +115,11 @@ void Tensor::AcquireImpl() {
 }
 
 void Tensor::ReallocateMemory(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape) {
-  ReleaseImpl();
+  auto reference = std::make_shared<int>(0);
+  if (reference_.use_count() == 1) ReleaseImpl();
+  external_owner_.reset();
+  shared_region_.reset();
+  reference_ = std::move(reference);
   data_ptr = nullptr;
   is_shared_buffer_ = false;
   this->location = location;
@@ -147,28 +141,7 @@ void Tensor::ReleaseImpl() {
       NvlsMcastMemory::GetInstance()->FreeMcastMemory();
 #endif
     } else if (location == MemoryLocation::LOCATION_HOST) {
-      KLLM_LOG_DEBUG << "Tensor[" << name << "] releasing host memory, source: " << GetHostMemorySourceString()
-                     << ", ptr: " << data_ptr;
-
-      if (host_memory_source_ == HostMemorySource::POOL) {
-        auto* pool = HostMemoryPool::GetInstance();
-
-        // 断言检查 1：池实例必须存在
-        KLLM_CHECK_WITH_INFO(pool != nullptr,
-                             "HostMemoryPool instance is null when freeing pool memory, "
-                             "this indicates a serious bug in memory management");
-
-        // 断言检查 2：池必须已初始化
-        KLLM_CHECK_WITH_INFO(pool->IsInitialized(),
-                             "HostMemoryPool is not initialized when freeing pool memory, "
-                             "pool may have been destroyed before tensor release");
-
-        pool->Free(data_ptr);
-      } else {
-        HostFree(data_ptr);
-      }
-      // 释放后复位标记，防止对象复用时状态污染
-      host_memory_source_ = HostMemorySource::DIRECT;
+      HostFree(data_ptr);
     }
     data_ptr = nullptr;
   }
@@ -186,9 +159,8 @@ void Tensor::AssignMembers(const Tensor& other) {
 
   is_shared_buffer_ = other.is_shared_buffer_;
   reference_ = other.reference_;
-
-  // ⚠️ 关键：必须复制来源标记，否则释放时会走错路径
-  host_memory_source_ = other.host_memory_source_;
+  external_owner_ = other.external_owner_;
+  shared_region_ = other.shared_region_;
 
   // 子tensor数据
   scales = other.scales;
@@ -230,8 +202,16 @@ size_t Tensor::GetTotalBytes() const {
 
 Tensor Tensor::GetView(const std::vector<size_t>& shape, const size_t offset) const {
   Tensor view(location, dtype, shape, reinterpret_cast<void*>(GetPtr<uint8_t>() + offset * GetDTypeSize()));
-  // 传播来源标记（虽然 shared buffer 不释放，但保持一致性）
-  view.host_memory_source_ = host_memory_source_;
+  view.external_owner_ = external_owner_;
+  if (shared_region_) {
+    auto region = std::make_shared<EmbeddingReference>(*shared_region_);
+    const size_t byte_offset = offset * GetDTypeSize();
+    KLLM_CHECK_WITH_INFO(byte_offset <= region->bytes && view.GetTotalBytes() <= region->bytes - byte_offset,
+                         "Shared tensor view exceeds its region");
+    region->offset += byte_offset;
+    region->bytes = view.GetTotalBytes();
+    view.shared_region_ = std::move(region);
+  }
   return view;
 }
 
@@ -259,16 +239,6 @@ std::string Tensor::ToString() const {
   DataType dtype_impl = dtype;
   std::string loc_str = GetLocationString();
 
-  // 区分池分配和直分配，增强可观测性
-  if (location == MemoryLocation::LOCATION_HOST) {
-    if (host_memory_source_ == HostMemorySource::POOL) {
-      loc_str = "host(pool)";
-    } else {
-      loc_str = "host(direct)";
-    }
-  }
-
-  // 增强可观测性：包含更多调试信息
   return FormatStr("Tensor[name=%s, where=%s, dtype=%s, shape=%s, ptr=%p, shared=%s]", name.c_str(), loc_str.c_str(),
                    dtype_to_string.at(dtype_impl).c_str(), Vector2Str(shape).c_str(), data_ptr,
                    is_shared_buffer_ ? "true" : "false");

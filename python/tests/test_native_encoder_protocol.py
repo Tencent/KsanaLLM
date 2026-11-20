@@ -37,7 +37,7 @@ class Socket:
     def __init__(self):
         self.sent = []
 
-    def send_multipart(self, frames):
+    def send_multipart(self, frames, **kwargs):
         self.sent.append((frames[0], msgpack.unpackb(frames[1], raw=False)))
 
 
@@ -264,7 +264,7 @@ class Ticket:
 
 
 class Client:
-    def __init__(self, options):
+    def __init__(self, options, embedding_store=None):
         self.options = json.loads(options)
         self.submitted = []
         self.closed = 0
@@ -295,10 +295,11 @@ def runtime(tmp_path):
                       'text_config': {'hidden_size': 8}}, indent=2).encode()
     (model / 'config.json').write_bytes(raw)
     config = tmp_path / 'engine.yaml'
-    config.write_text(yaml.safe_dump({'setting': {},
-                                      'model_spec': {'plugin_model': {'encoder': {
-                                          'encoder_client': 'native', 'encoder_service_endpoint': 'unused'}}}}))
-    plugin = SimpleNamespace(config_file=str(config), model_dir=str(model), multimodal_cache_size=0.25)
+    config.write_text(yaml.safe_dump({'setting': {'multimodal': {
+        'encoder_client': 'native', 'encoder_service_endpoint': 'unused'}}}))
+    plugin = SimpleNamespace(
+        config_file=str(config), model_dir=str(model),
+        embedding_store_bytes=1 << 28, embedding_store=object())
     value = EncoderRuntime.from_config(plugin, native_class=Client)
     value.results = []
     original_submit = value.submit
@@ -315,7 +316,7 @@ def runtime(tmp_path):
 def test_runtime_uses_same_digest_cache_units_and_no_per_request_connections(runtime):
     value, _ = runtime
     assert value.client.options['processor_digest'] == value.digest
-    assert value.client.options['cache_bytes'] == 1 << 28
+    assert 'cache_bytes' not in value.client.options and 'arena_bytes' not in value.client.options
     assert value.process is None
     from PIL import Image
     encoded = io.BytesIO()
@@ -445,7 +446,7 @@ def test_lost_ready_routing_retains_session_for_identical_reconnect(service):
     import zmq
 
     class MissingPeer(Socket):
-        def send_multipart(self, _):
+        def send_multipart(self, _, **kwargs):
             raise zmq.ZMQError(zmq.EHOSTUNREACH)
     message = hello(service)
     service.front = MissingPeer()

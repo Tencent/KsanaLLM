@@ -27,6 +27,29 @@ from .utils import (
 )
 
 
+def test_deepseek_v41_conversion_reuses_validated_tool_history(monkeypatch):
+    serving = _make_serving()
+    serving.use_deepseek_v41_encoding = True
+    request = _request(
+        stream=True,
+        max_tokens=128,
+        seed=42,
+        messages=[
+            {"role": "user", "content": "Look up the weather."},
+            {"role": "tool", "content": "Clear."},
+        ],
+    )
+
+    def forbid_dump(*args, **kwargs):
+        pytest.fail("DeepSeek V4.1 must reuse the validated request")
+
+    monkeypatch.setattr(type(request), "model_dump", forbid_dump)
+    converted = serving._convert_to_ksana_request(request)
+    assert converted["stream"] is True
+    assert converted["sampling_config"]["max_new_tokens"] == 128
+    assert converted["sampling_config"]["seed"] == 42
+
+
 @pytest.mark.asyncio
 async def test_create_rejects_auto_tool_choice_without_configured_parser():
     """【测试场景】：未配置工具解析器时，携带 tools 的请求被防御性拦截并返回 400。
@@ -86,8 +109,73 @@ async def test_full_response_projects_plain_text_usage_cache_and_timing():
     assert response.usage.completion_tokens == len("answer")
     assert response.usage.total_tokens == 4 + len("answer")
     assert response.usage.prompt_tokens_details.cached_tokens == 2
+    assert response.usage.prompt_tokens_details.embedding_cache_hit_count is None
     assert response.times.preprocess_time_ms == 1.23
     assert response.times.waiting_time_ms == 2.35
+
+
+@pytest.mark.asyncio
+async def test_embedding_cache_hit_count_in_full_and_stream_usage():
+    """验证非流式与流式响应在命中多模态 EmbeddingStore 缓存时均通过 prompt_tokens_details 返回命中数。"""
+    serving = _make_serving()
+    request = _request()
+
+    response = await _full_response(
+        serving,
+        "ok",
+        request,
+        prompt_tokens=6,
+        cached_tokens=0,
+        embedding_cache_hit_count=3,
+    )
+    assert response.usage.prompt_tokens_details is not None
+    assert response.usage.prompt_tokens_details.cached_tokens is None
+    assert response.usage.prompt_tokens_details.embedding_cache_hit_count == 3
+
+    n2_req = _request(n=2)
+    n2_output = Output("ok", embedding_cache_hit_count=3)
+    n2_output.output_tokens = [[ord("o"), ord("k")], [ord("n"), ord("o")]]
+    n2_response = await serving._chat_completion_full_generator(
+        [(Status(), n2_output, Timing())],
+        request_id="chatcmpl-mm-n2",
+        model_name="test-model",
+        request=n2_req,
+        conversation=n2_req.messages,
+        tokenizer=serving.tokenizer,
+        prompt_tokens_per_request=[6],
+    )
+    assert len(n2_response.choices) == 2
+    assert n2_response.usage.prompt_tokens_details.embedding_cache_hit_count == 3
+
+    stream_req = _request(stream=True, stream_options={"include_usage": True})
+
+    async def outputs():
+        yield Output("ok", cached_tokens=4, embedding_cache_hit_count=2)
+
+    chunks = [
+        chunk
+        async for chunk in serving._chat_completion_stream_generator(
+            outputs(),
+            request_id="chatcmpl-mm",
+            model_name="test-model",
+            tokenizer=serving.tokenizer,
+            request=stream_req,
+            conversation=stream_req.messages,
+            prompt_tokens_count=[6],
+            plugin_timing_metrics=Timing(),
+        )
+    ]
+    payloads = [
+        json.loads(chunk.removeprefix("data: "))
+        for chunk in chunks
+        if chunk.startswith("data: {")
+    ]
+    usage_chunks = [p["usage"] for p in payloads if p.get("usage")]
+    assert len(usage_chunks) == 1
+    assert usage_chunks[0]["prompt_tokens_details"] == {
+        "cached_tokens": 4,
+        "embedding_cache_hit_count": 2,
+    }
 
 
 @pytest.mark.asyncio

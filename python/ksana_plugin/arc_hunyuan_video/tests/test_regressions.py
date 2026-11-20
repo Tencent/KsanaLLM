@@ -298,7 +298,7 @@ def test_optimized_attention_rejects_unsupported_configs(modules, overrides, mes
 def test_encoder_device_overrides_llm_config(monkeypatch, tmp_path, encoder_gpu, expected):
     utils = _load_module("encoder_test_utils", PLUGIN_DIR.parents[1] / "ksana_encoder" / "utils.py")
     config = tmp_path / "config.yaml"
-    config.write_text("model_spec:\n  plugin_model:\n    encoder:\n      llm_gpu: '2'\n", encoding="utf-8")
+    config.write_text("setting:\n  multimodal:\n    llm_gpu: '2'\n", encoding="utf-8")
     monkeypatch.setattr(sys, "argv", ["encoder_server.py", "--config_file", str(config)])
     for name in ("CUDA_VISIBLE_DEVICES", "XPU_VISIBLE_DEVICES"):
         monkeypatch.setenv(name, "0")

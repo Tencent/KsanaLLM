@@ -17,7 +17,6 @@ from typing import List, Optional
 
 import libtorch_serving
 import torch
-from ksana_encoder.multimodal_cache import MultimodalCache
 from utilize.logger import get_logger
 from utilize.resource_manager import ResourceManager
 
@@ -82,7 +81,9 @@ class PluginConfig:
     # Multimodal Encoder separation parameters
     encoder_url: Optional[List[str]] = None  # URLs of remote Encoder services (e.g., ['tcp://localhost:5555'])
     encoder_timeout: int = 30  # Timeout for encoder requests in seconds
-    multimodal_cache_size: float = -1.0  # Cache size in GB (-1.0 means disabled)
+    embedding_store_bytes: int = 1 << 30
+    enable_embedding_cache: bool = True
+    embedding_store: object = None
 
 
 class SimplePluginRouter:
@@ -117,7 +118,7 @@ class KsanaPlugin(object):
         from ksana_encoder.caller import EncoderRuntime
         self._native_encoder = EncoderRuntime.from_config(config)
         if self._native_encoder is not None:
-            self.multimodal_cache = None  # The native client owns the shared image cache.
+            self.embedding_store = config.embedding_store
             return
         plugin_path = KsanaPlugin.search_plugin_path(config.model_dir, config.plugin_name)
         if plugin_path is None:
@@ -148,12 +149,7 @@ class KsanaPlugin(object):
         self.preprocess_router = SimplePluginRouter(config.num_threads_per_encoder)
         self.postprocess_router = SimplePluginRouter(config.num_threads_per_encoder)
 
-        if config.multimodal_cache_size > 0:
-            self.multimodal_cache = MultimodalCache(max_size_gb=config.multimodal_cache_size)
-            logger.info(f"Multimodal cache created with size {config.multimodal_cache_size} GB")
-        else:
-            self.multimodal_cache = None
-            logger.info("Multimodal cache is disabled")
+        self.embedding_store = config.embedding_store
 
         # Dedicated encoder I/O pool; only created when decoupled preprocessing is supported.
         self._encoder_pool = None
@@ -180,7 +176,7 @@ class KsanaPlugin(object):
                     "enable_trt": config.enable_trt,
                     "model_type": config.plugin_name,
                     "vit_model_type": config.vit_model_type,
-                    "multimodal_cache": self.multimodal_cache
+                    "embedding_store": self.embedding_store
                 }
                 try:
                     cur_ksana_plugin.init_plugin(**kwargs)
@@ -216,6 +212,15 @@ class KsanaPlugin(object):
             logger.info("Decoupled preprocessing forcibly disabled via "
                         "KSANA_DISABLE_DECOUPLED_PREPROCESS=1")
 
+    @property
+    def has_multimodal_encoder(self) -> bool:
+        return self._native_encoder is not None or self._ksana_plugin is not None
+
+    @property
+    def keep_embedding_store_shm_path(self) -> bool:
+        resolved = getattr(self._native_encoder, "resolved", None)
+        return getattr(resolved, "output_transport", None) == "tent"
+
     @staticmethod
     def _has_kimi_vision_weights(model_dir: str) -> bool:
         """只读取权重名称，供纯文本 checkpoint 在导入视觉插件、创建 CUDA 资源前退出。"""
@@ -241,12 +246,18 @@ class KsanaPlugin(object):
                    for prefix in ("vision_tower.", "mm_projector."))
 
     def close(self):
-        if getattr(self, '_native_encoder', None) is not None:
-            self._native_encoder.close()
-        if hasattr(self, "_thread_pool"):
-            self._thread_pool.shutdown(wait=True)
-        if hasattr(self, "_encoder_pool") and self._encoder_pool is not None:
-            self._encoder_pool.shutdown(wait=True)
+        try:
+            if getattr(self, '_native_encoder', None) is not None:
+                self._native_encoder.close()
+            if hasattr(self, "_thread_pool"):
+                self._thread_pool.shutdown(wait=True)
+            if hasattr(self, "_encoder_pool") and self._encoder_pool is not None:
+                self._encoder_pool.shutdown(wait=True)
+        finally:
+            for plugin in getattr(self, "_ksana_plugin", None) or ():
+                if hasattr(plugin, "embedding_store"):
+                    plugin.embedding_store = None
+            self.embedding_store = None
 
     def __del__(self):
         self.close()

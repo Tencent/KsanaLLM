@@ -1,7 +1,7 @@
 /* Copyright 2026 Tencent Inc. All rights reserved.
 ==============================================================================*/
 // 使用真实客户端、ZMQ 和共享内存验证协议及请求生命周期；TENT 接收器用测试替身提供通知。
-#include "encoder/encoder_client.h"
+#include "multimodal/encoder_client.h"
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstring>
 #include <future>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -28,8 +29,8 @@
 
 #include "gtest/gtest.h"
 
-#include "encoder/output_buffer_pool.h"
-#include "encoder/output_receiver_interface.h"
+#include "multimodal/embedding_store.h"
+#include "multimodal/encoder_tent_wrapper.h"
 
 namespace ke = ksana_llm::encoder;
 using Json = nlohmann::json;
@@ -89,8 +90,8 @@ class FakeReceiver : public ke::OutputReceiverInterface {
 class Service {
  public:
   explicit Service(bool hold = false, bool grouped = false, bool startup_reconnect = false,
-                   bool close_after_bye = false)
-      : endpoint("ipc://@ksana-encoder-test-" + ke::NewIdentity()),
+                   bool close_after_bye = false, bool tcp = false)
+      : endpoint(tcp ? "tcp://127.0.0.1:*" : "ipc://@ksana-encoder-test-" + ksana_llm::NewEmbeddingIdentity()),
         released(!hold),
         group(grouped),
         reconnect(startup_reconnect),
@@ -109,6 +110,7 @@ class Service {
   std::atomic<bool> released{true}, fatal{false}, malformed{false};
   std::atomic<bool> fatal_fenced{true};
   std::atomic<int> failure{0};
+  std::atomic<int> embedding_error{0};
   std::atomic<size_t> encoded{0}, cancelled{0}, output_images{0}, wire_images{0};
   std::atomic<size_t> reconnected{0};
   std::atomic<size_t> last_encode_header_bytes{0};
@@ -157,6 +159,10 @@ class Service {
       Check(!descriptor.contains("agent") && !descriptor.contains("address"), "SHM descriptor contains TENT fields");
     }
     names.push_back(name);
+    if (descriptor.at("transport") == "zmq") {
+      maps.emplace(descriptor.at("id"), std::move(m));
+      return;
+    }
     const int fd = shm_open(("/" + name).c_str(), O_RDWR, 0600);
     Check(fd >= 0, "test shm_open");
     m->ptr = mmap(nullptr, m->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -171,16 +177,44 @@ class Service {
       for (const auto &target : request.message.at("targets")) {
         auto &mapping = *maps.at(target.at("arena"));
         if (!request.cancel) {
-          std::memset(static_cast<uint8_t *>(mapping.ptr) + target.at("offset").get<uint64_t>(),
-                      static_cast<int>(request.message.at("id").get<uint64_t>() % 251),
-                      target.at("length").get<uint64_t>());
+          const auto length = target.at("length").get<uint64_t>();
+          const auto value = static_cast<int>(request.message.at("id").get<uint64_t>() % 251);
+          if (mapping.descriptor.at("transport") == "zmq") {
+            Json header{{"kind", "embedding"},           {"v", 1},
+                        {"client_id", request.identity}, {"id", request.message.at("id")},
+                        {"offset", target.at("offset")}, {"length", length}};
+            switch (embedding_error.exchange(0)) {
+              case 1:
+                header["v"] = 0;
+                break;
+              case 2:
+                header["client_id"] = "another-session";
+                break;
+              case 3:
+                header["id"] = uint64_t{0};
+                break;
+              case 4:
+                header["offset"] = std::numeric_limits<uint64_t>::max();
+                break;
+            }
+            auto bytes = Json::to_msgpack(header);
+            socket->send(zmq::buffer(request.identity), zmq::send_flags::sndmore);
+            socket->send(zmq::buffer(bytes), zmq::send_flags::sndmore);
+            std::vector<uint8_t> payload(length, value);
+            socket->send(zmq::buffer(payload));
+          } else {
+            std::memset(static_cast<uint8_t *>(mapping.ptr) + target.at("offset").get<uint64_t>(), value, length);
+          }
           ++output_images;
         }
         if (mapping.descriptor.at("transport") == "tent" && !request.cancel) {
           const auto arena = target.at("arena").get<std::string>();
           auto &note = notices[arena];
           if (note.is_null())
-            note = {{"arena", arena}, {"peer", "fake-source"}, {"token", ke::NewIdentity()}, {"users", Json::array()}};
+            note = {{"arena", arena},
+                    {"peer", "fake-source"},
+                    {"token", ksana_llm::NewEmbeddingIdentity()},
+                    {"users", Json::array()}};
           auto &users = note["users"];
           const auto id = request.message.at("id");
           if (std::find(users.begin(), users.end(), id) == users.end()) users.push_back(id);
@@ -218,6 +252,7 @@ class Service {
       zmq::socket_t socket(context, zmq::socket_type::router);
       socket.set(zmq::sockopt::linger, 0);
       socket.bind(endpoint);
+      endpoint = socket.get(zmq::sockopt::last_endpoint);
       signal.set_value();
       std::set<std::string> clients;
       while (!stopping.load()) {
@@ -335,14 +370,13 @@ class Service {
   std::mutex payload_mutex;
   std::vector<std::vector<uint8_t>> last_payloads;
 };
-ke::ClientOptions Options(const Service &service, const std::string &transport = "shmem", uint64_t cache = 0) {
+ke::ClientOptions Options(const Service &service, const std::string &transport = "shmem") {
   ke::ClientOptions o;
   o.endpoint = service.endpoint;
   o.model_id = "test";
   o.processor_digest = "test-digest";
   o.hidden_size = 4;
-  o.arena_bytes = 4096;
-  o.cache_bytes = cache;
+  o.embedding_store = std::make_shared<ksana_llm::EmbeddingStore>(uint64_t{32} << 20);
   o.output_transport = transport;
   o.startup_timeout_ms = 2000;
   o.close_timeout_ms = 200;
@@ -355,8 +389,12 @@ Json Header(std::vector<uint64_t> hashes = {1}, uint64_t count = 8) {
     images.push_back({{"frame", images.size()}, {"content_hash", hash}, {"start", start}, {"count", count}});
     start += count;
   }
-  return {{"request_id", ke::NewIdentity()},   {"attempt_id", 1},       {"model_id", "test"},
-          {"processor_digest", "test-digest"}, {"deadline_unix_ms", 0}, {"images", images}};
+  return {{"request_id", ksana_llm::NewEmbeddingIdentity()},
+          {"attempt_id", 1},
+          {"model_id", "test"},
+          {"processor_digest", "test-digest"},
+          {"deadline_unix_ms", 0},
+          {"images", images}};
 }
 // Stand-in for the caller's SHA-256: deterministic and distinct for distinct test frames.
 Json Digest(const std::vector<uint8_t> &frame) {
@@ -521,7 +559,8 @@ TEST(EncoderClientTest, StableWaitAndClosedSubmit) {
 
 TEST(EncoderClientTest, PendingAndOversize) {
   Service service(true);
-  ke::EncoderClient client(Options(service));
+  auto options = Options(service);
+  ke::EncoderClient client(options);
   ASSERT_TRUE(client.Open()) << "open";
   std::vector<std::shared_ptr<ke::EncoderRequest>> tickets;
   for (int i = 0; i < 96; ++i) tickets.push_back(Submit(client, {static_cast<uint64_t>(i + 1)}));
@@ -544,14 +583,33 @@ TEST(EncoderClientTest, PendingAndOversize) {
   std::weak_ptr<void> final_reader = result.spans[0].owner;
   result.spans.clear();
   big.reset();
-  ASSERT_TRUE(final_reader.expired()) << "final native allocation reader was retained after close";
+  EXPECT_TRUE(final_reader.expired());
+  EXPECT_GT(options.embedding_store->UsedBytes(), 0);
+  options.embedding_store->Clear();
+  EXPECT_EQ(options.embedding_store->UsedBytes(), 0);
+}
+TEST(EncoderClientTest, TcpPayloadUsesEmbeddingStoreAndCache) {
+  Service service(false, false, false, false, true);
+  auto options = Options(service, "zmq");
+  ke::EncoderClient client(options);
+  ASSERT_TRUE(client.Open());
+  auto first = Wait(Submit(client, {31, 32}));
+  ASSERT_TRUE(first.status);
+  ASSERT_EQ(first.spans.size(), 2);
+  auto cached = Wait(Submit(client, {32, 31}));
+  ASSERT_TRUE(cached.status);
+  EXPECT_EQ(service.output_images, 2);
+  EXPECT_EQ(cached.spans[0].data, first.spans[1].data);
+  EXPECT_NE(first.spans[0].shared_region, nullptr);
+  EXPECT_EQ(static_cast<uint8_t *>(cached.spans[0].data)[0], 1);
+  EXPECT_TRUE(client.Close());
 }
 TEST(EncoderClientTest, CachePartialAndLateOwner) {
   Service service;
   std::shared_ptr<void> late;
   void *ptr = nullptr;
   {
-    auto options = Options(service, "shmem", 4096);
+    auto options = Options(service, "shmem");
     ke::EncoderClient client(options);
     ASSERT_TRUE(client.Open()) << "cache open";
     auto first = Submit(client, {11, 12});
@@ -579,7 +637,8 @@ TEST(EncoderClientTest, CachePartialAndLateOwner) {
 }
 TEST(EncoderClientTest, ArenaWaitDeadlineAndCancel) {
   Service service;
-  auto options = Options(service, "shmem", 8192);
+  auto options = Options(service, "shmem");
+  options.embedding_store = std::make_shared<ksana_llm::EmbeddingStore>(4096);
   ke::EncoderClient client(options);
   ASSERT_TRUE(client.Open()) << "deadline open";
   auto first = Submit(client, {1}, 512);
@@ -744,11 +803,12 @@ TEST(EncoderClientTest, DisconnectQuarantinesWriter) {
     const auto full_name = "/" + name;
     const int fd = shm_open(full_name.c_str(), O_RDWR, 0600);
     ASSERT_TRUE(fd >= 0) << "disconnect unlinked target before a writer fence";
-    void *mapping = mmap(nullptr, options.arena_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *mapping =
+        mmap(nullptr, options.embedding_store->Reference().capacity, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     ASSERT_TRUE(mapping != MAP_FAILED) << "disconnect target mapping lost";
     std::memset(mapping, 0x6d, 64);  // Simulate a writer that outlived its control socket.
-    munmap(mapping, options.arena_bytes);
+    munmap(mapping, options.embedding_store->Reference().capacity);
     // The test stopped its simulated writer. Production has no such fence and
     // deliberately retains the native registration/mapping until process exit.
     shm_unlink(full_name.c_str());
@@ -757,7 +817,7 @@ TEST(EncoderClientTest, DisconnectQuarantinesWriter) {
 TEST(EncoderClientTest, OldestArenaWaitCannotBeOvertaken) {
   Service service;
   auto options = Options(service);
-  options.arena_bytes = uint64_t{32} << 20;
+  options.embedding_store = std::make_shared<ksana_llm::EmbeddingStore>(uint64_t{32} << 20);
   ke::EncoderClient client(options);
   ASSERT_TRUE(client.Open()) << "FIFO arena open";
   const uint64_t rows8 = (uint64_t{8} << 20) / 8;
@@ -799,7 +859,8 @@ void IoBarrier(ke::EncoderClient *client) {
 }
 TEST(EncoderClientTest, SingleflightOverlapAndOwners) {
   Service service(true);
-  ke::EncoderClient client(Options(service, "shmem", 4096));
+  auto options = Options(service, "shmem");
+  ke::EncoderClient client(options);
   ASSERT_TRUE(client.Open()) << "singleflight open";
   // Cache holes around a duplicate miss; own images retain their start order.
   auto cached = Submit(client, {10});
@@ -822,13 +883,17 @@ TEST(EncoderClientTest, SingleflightOverlapAndOwners) {
   ASSERT_TRUE(p.spans[0].data == p.spans[1].data && w.spans[1].data == p.spans[2].data &&
               w.spans[3].data == p.spans[0].data && o.spans[0].data == p.spans[2].data)
       << "shared spans not identical";
-  // Both hash-10 images come from one completed-cache copy, not from a live producer.
+  // Both hash-10 images come from the completed cached allocation, not from a live producer.
   ASSERT_TRUE(w.spans[0].data == w.spans[4].data && w.spans[0].owner != p.spans[0].owner &&
               o.spans[1].data == p.spans[0].data)
       << "waiter mislabeled cache hit";
+  EXPECT_EQ(p.embedding_cache_hit_count, 0);
+  EXPECT_EQ(w.embedding_cache_hit_count, 2);
+  EXPECT_EQ(o.embedding_cache_hit_count, 0);
   auto hit = Wait(Submit(client, {13, 11, 12}));
   ASSERT_TRUE(static_cast<bool>(hit.status) && service.encoded == 3 && service.wire_images == 4)
       << "completed holes not cached";
+  EXPECT_EQ(hit.embedding_cache_hit_count, 3);
   std::weak_ptr<void> allocation = o.spans[0].owner;
   auto *data = static_cast<uint8_t *>(o.spans[0].data);
   const auto value = *data;
@@ -841,12 +906,16 @@ TEST(EncoderClientTest, SingleflightOverlapAndOwners) {
   ASSERT_TRUE(client.Close() && *data == value) << "late shared reader after close";
   only_waiter.reset();
   o.spans.clear();
-  ASSERT_TRUE(allocation.expired()) << "final shared reader leaked after close";
+  hit.spans.clear();
+  EXPECT_TRUE(allocation.expired());
+  EXPECT_GT(options.embedding_store->UsedBytes(), 0);
+  options.embedding_store->Clear();
+  EXPECT_EQ(options.embedding_store->UsedBytes(), 0);
 }
 TEST(EncoderClientTest, SingleflightCancellationDeadlineRetry) {
   for (bool cancel_producer : {false, true}) {
     Service service(true);
-    ke::EncoderClient client(Options(service, "shmem", 4096));
+    ke::EncoderClient client(Options(service, "shmem"));
     ASSERT_TRUE(client.Open()) << "shared cancel open";
     auto producer = Submit(client, {20});
     Await([&] { return service.encoded == 1; }, "shared cancel producer");
@@ -864,7 +933,7 @@ TEST(EncoderClientTest, SingleflightCancellationDeadlineRetry) {
   }
   {
     Service service(true);
-    ke::EncoderClient client(Options(service, "shmem", 4096));
+    ke::EncoderClient client(Options(service, "shmem"));
     ASSERT_TRUE(client.Open()) << "deadline open";
     auto header = Header({1});
     header["deadline_unix_ms"] =
@@ -882,7 +951,7 @@ TEST(EncoderClientTest, SingleflightCancellationDeadlineRetry) {
   }
   {
     Service service(true);
-    ke::EncoderClient client(Options(service, "shmem", 4096));
+    ke::EncoderClient client(Options(service, "shmem"));
     ASSERT_TRUE(client.Open()) << "retry open";
     auto producer = Submit(client, {30}), waiter = Submit(client, {30});
     Await([&] { return service.encoded == 1; }, "retry hold");
@@ -950,7 +1019,7 @@ TEST(EncoderClientTest, SingleflightIdentityNamespace) {
 TEST(EncoderClientTest, SingleflightUnsentArenaAndDeadline) {
   Service service;
   auto options = Options(service);
-  options.arena_bytes = 64;
+  options.embedding_store = std::make_shared<ksana_llm::EmbeddingStore>(4096);
   ke::EncoderClient client(options);
   ASSERT_TRUE(client.Open()) << "unsent arena open";
   auto first = Submit(client, {1}, 512);  // Arena allocations round up to a 4 KiB page.
@@ -973,7 +1042,7 @@ TEST(EncoderClientTest, SingleflightUnsentArenaAndDeadline) {
 TEST(EncoderClientTest, SingleflightFailureFenceAndClose) {
   {
     Service service(true);
-    ke::EncoderClient client(Options(service, "shmem", 4096));
+    ke::EncoderClient client(Options(service, "shmem"));
     ASSERT_TRUE(client.Open()) << "failure open";
     service.released = true;
     auto seed = Wait(Submit(client, {39}));
@@ -1070,6 +1139,7 @@ TEST(EncoderClientTest, ReceiverRetirementPreservesStorage) {
     const int fd = shm_open(("/" + service.names.at(0)).c_str(), O_RDWR, 0600);
     ASSERT_TRUE(fd >= 0) << "failed retirement unlinked registered memory";
     close(fd);
+    shm_unlink(("/" + service.names.at(0)).c_str());
   }
 }
 
@@ -1081,6 +1151,53 @@ TEST(EncoderClientTest, SubmitRequiresOpen) {
   ASSERT_TRUE(result.status.message == "Encoder client is not open") << "submit before open message";
   ASSERT_TRUE(result.spans.empty() && result.positions.empty()) << "submit before open exposed output";
   ASSERT_TRUE(client.Close()) << "unopened close";
+}
+
+TEST(EncoderClientTest, InvalidEmbeddingHeadersFailTheExistingSession) {
+  for (int error = 1; error <= 4; ++error) {
+    Service service;
+    service.embedding_error = error;
+    auto options = Options(service, "zmq");
+    ke::EncoderClient client(options);
+    ASSERT_TRUE(client.Open());
+    auto ticket = Submit(client);
+    const auto result = Wait(ticket);
+    EXPECT_FALSE(result.status);
+    EXPECT_TRUE(result.spans.empty());
+    EXPECT_FALSE(client.Close());
+    EXPECT_EQ(options.embedding_store->UsedBytes(), 0);
+  }
+}
+
+TEST(EncoderClientTest, MixedCacheRequestsDoNotPinPartialResultsWhileWaiting) {
+  Service service;
+  auto options = Options(service);
+  options.embedding_store = std::make_shared<ksana_llm::EmbeddingStore>(4096);
+  ke::EncoderClient client(options);
+  ASSERT_TRUE(client.Open());
+  {
+    auto prime = Submit(client, {1, 2}, 256);
+    ASSERT_TRUE(Wait(prime).status);
+  }
+  std::promise<void> entered, resume;
+  auto gate = resume.get_future().share();
+  std::atomic<bool> paused{false};
+  client.SetIoObserver([&] {
+    if (!paused.exchange(true)) {
+      entered.set_value();
+      gate.wait_for(1s);
+    }
+  });
+  ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
+  auto first = Submit(client, {1, 3}, 256);
+  auto second = Submit(client, {2, 4}, 256);
+  resume.set_value();
+  client.SetIoObserver({});
+  ASSERT_TRUE(Wait(first).status);
+  first.reset();  // An executing request may legitimately own the whole pool.
+  ASSERT_TRUE(Wait(second).status);
+  second.reset();
+  EXPECT_TRUE(client.Close());
 }
 
 // Open 等待 READY 期间被 Close：服务端只回 BYE，Open 不能把默认成功状态返回给调用方。
@@ -1098,6 +1215,38 @@ TEST(EncoderClientTest, OpenReportsCloseBeforeReady) {
   ASSERT_FALSE(status) << "open reported success after startup close";
   ASSERT_TRUE(status.code == ksana_llm::RET_ENCODER_UNAVAILABLE) << "open startup close code";
   ASSERT_TRUE(status.message == "Encoder session closed before open completed") << "open startup close message";
+}
+
+TEST(EncoderClientTest, MalformedCachedEntryFailsOnlyItsOwnRequest) {
+  Service service;
+  auto options = Options(service, "shmem");
+  const auto bad_frame = HashFrame(901);
+  const auto bad_digest = Digest(bad_frame).get_binary();
+  const std::string raw_digest(bad_digest.begin(), bad_digest.end());
+  const std::string cache_key = options.model_id + ':' + options.processor_digest + ":final:" + raw_digest + ":8";
+  auto bad_allocation = options.embedding_store->WaitAllocate({64}).front();
+  options.embedding_store->Put(
+      cache_key,
+      {{"embeds",
+        {bad_allocation->Data(), "bf16", {32}, bad_allocation,
+         std::make_shared<ksana_llm::EmbeddingReference>(bad_allocation->Reference())}}});
+  bad_allocation.reset();
+
+  ke::EncoderClient client(options);
+  ASSERT_TRUE(client.Open());
+  auto bad_ticket = Submit(client, {901}, 8);
+  const auto bad_result = Wait(bad_ticket);
+  EXPECT_EQ(bad_result.status.code, ksana_llm::RET_INVALID_ARGUMENT);
+  EXPECT_TRUE(bad_result.spans.empty());
+  EXPECT_EQ(options.embedding_store->PinnedBytes(), 0u);
+  EXPECT_EQ(service.encoded.load(), 0u);
+
+  auto good_ticket = Submit(client, {902}, 8);
+  const auto good_result = Wait(good_ticket);
+  ASSERT_TRUE(good_result.status);
+  EXPECT_EQ(good_result.spans.size(), 1u);
+  EXPECT_EQ(service.encoded.load(), 1u);
+  EXPECT_TRUE(client.Close());
 }
 }  // namespace
 namespace ksana_llm::encoder {

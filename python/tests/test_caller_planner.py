@@ -238,11 +238,11 @@ def test_failures_drain_all_started_work(planner, monkeypatch):
 def make_runtime(tmp_path, **values):
     (tmp_path / 'config.json').write_text(json.dumps(CONFIG))
     yaml = tmp_path / 'native.yaml'
-    yaml.write_text(json.dumps({'model_spec': {'plugin_model': {'encoder': dict(
-        encoder_service_endpoint='tcp://test', **values)}}}))
+    yaml.write_text(json.dumps({'setting': {'multimodal': dict(
+        encoder_service_endpoint='tcp://test', **values)}}))
 
     class Client:
-        def __init__(self, options):
+        def __init__(self, options, embedding_store=None):
             self.submitted = []
             self.closes = 0
 
@@ -256,7 +256,7 @@ def make_runtime(tmp_path, **values):
             self.closes += 1
             return SimpleNamespace(OK=lambda: True)
     return EncoderRuntime(SimpleNamespace(config_file=str(yaml), model_dir=str(tmp_path),
-                                          multimodal_cache_size=0), Client)
+                                          embedding_store_bytes=1 << 30, embedding_store=object()), Client)
 
 
 def test_cancellation_and_concurrent_close_never_enqueue(tmp_path, monkeypatch):

@@ -24,7 +24,8 @@ class InferenceService {
   void SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper);
 
   // Initialize inference service.
-  Status Initialize();
+  Status Initialize(bool initialize_embedding_store = false, bool unlink_embedding_store = true);
+  void SetEmbeddingStore(std::shared_ptr<EmbeddingStore> value) { embedding_store_ = std::move(value); }
 
   // Start the inference service.
   Status Start();
@@ -52,6 +53,8 @@ class InferenceService {
   bool HasHealthyPrefillPeer() const;
 
  private:
+  std::shared_ptr<EmbeddingStore> embedding_store_;
+
   // The inference engine.
   std::shared_ptr<InferenceEngine> inference_engine_;
 

@@ -23,9 +23,9 @@ from ksana_encoder import utils
 
 def write_config(tmp_path, llm_gpu="0,1,2,3,4,5,6,7"):
     config = tmp_path / "config.yaml"
-    payload = {"model_spec": {"plugin_model": {"encoder": {}}}}
+    payload = {"setting": {"multimodal": {}}}
     if llm_gpu is not None:
-        payload["model_spec"]["plugin_model"]["encoder"]["llm_gpu"] = llm_gpu
+        payload["setting"]["multimodal"]["llm_gpu"] = llm_gpu
     config.write_text(yaml.safe_dump(payload), encoding="utf-8")
     return config
 

@@ -2,15 +2,13 @@
 """Encoder 配置解析与并行度布局；不依赖 torch，可在进程启动早期导入。"""
 from __future__ import annotations
 
-import logging
-import math
 from dataclasses import asdict, dataclass, fields
 
 import yaml
 
 
 def encoder_settings(config_file):
-    """读取 model_spec.plugin_model.encoder，返回 (完整配置, encoder 配置)。"""
+    """读取 setting.multimodal，返回 (完整配置, 多模态配置)。"""
     if not config_file:
         return {}, {}
     with open(config_file, encoding='utf-8') as source:
@@ -19,30 +17,31 @@ def encoder_settings(config_file):
 
 
 def encoder_values(document):
-    """从已读入的 YAML 文档取得 encoder 设置，避免重复文件读取。"""
-    plugin = (document.get('model_spec') or {}).get('plugin_model') or {}
-    values = plugin.get('encoder') or {}
+    """从已读入的 YAML 文档取得多模态与 encoder 设置，避免重复文件读取。"""
+    values = (document.get('setting') or {}).get('multimodal') or {}
     if not isinstance(values, dict):
-        raise ValueError('model_spec.plugin_model.encoder must be a map')
-    validate_encoder_values(values, strict=values.get('encoder_client') == 'native')
+        raise ValueError('setting.multimodal must be a map')
     return values
 
 
-def validate_encoder_values(values, *, strict=True):
-    """校验 encoder 字段；严格模式拒绝未知键，非严格模式仅告警以兼容历史配置。"""
-    names = {field.name for field in fields(EncoderConfig)}
-    names.update(('encoder_client', 'llm_gpu', 'encoder_url', 'encoder_service_endpoint', 'encoder_base_port'))
-    unknown = set(values) - names
-    if unknown:
-        if strict:
-            raise ValueError(f'Unknown encoder configuration fields: {sorted(unknown)}')
-        logging.getLogger(__name__).warning('未启用原生编码器，保留未识别的 encoder 配置字段：%s', sorted(unknown))
+def validate_embedding_store_bytes(value):
+    if type(value) is not int or value <= 0:
+        raise ValueError('embedding_store_bytes must be a positive integer byte capacity')
 
 
-def validate_multimodal_cache_size(value):
-    """缓存大小以 GiB 表示，必须是有限数值；负值保留关闭缓存的语义。"""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ValueError('multimodal_cache_size must be a finite number in GiB; use -1 to disable the cache')
+def parse_embedding_store_config(values):
+    import math
+    size_gb = values.get('cache_size_gb', 1.0)
+    if isinstance(size_gb, bool) or not isinstance(size_gb, (int, float)) or not math.isfinite(size_gb) or size_gb <= 0:
+        raise ValueError('setting.multimodal.cache_size_gb must be a positive finite number')
+    store_bytes = int(float(size_gb) * (1 << 30))
+    if store_bytes <= 0:
+        raise ValueError('setting.multimodal.cache_size_gb must allocate at least 1 byte')
+    validate_embedding_store_bytes(store_bytes)
+    enable_cache = values.get('enable_cache', True)
+    if type(enable_cache) is not bool:
+        raise ValueError('setting.multimodal.enable_cache must be a boolean')
+    return store_bytes, enable_cache
 
 
 def selected(config_file):
@@ -116,7 +115,6 @@ class EncoderConfig:
     caller_max_raw_bytes: int = 128 << 20
     caller_plan_cache_entries: int = 1024
     output_transport: str = 'shmem'
-    output_arena_bytes: int = 1 << 30
     startup_timeout_ms: int = 600000
     parent_pid: int = 0
 
@@ -131,11 +129,11 @@ class EncoderConfig:
         object.__setattr__(self, 'encoder_gpu', tuple(str(gpu).strip() for gpu in gpus or ()))
         if type(self.enable_fast_image_decode) is not bool:
             raise ValueError('enable_fast_image_decode must be a boolean')
-        if self.output_transport not in ('shmem', 'tent'):
-            raise ValueError('output_transport must be shmem or tent')
+        if self.output_transport not in ('shmem', 'zmq', 'tent'):
+            raise ValueError('output_transport must be shmem, zmq or tent')
         for name in ('cpu_workers', 'max_batch_images', 'max_batch_patches', 'caller_workers',
                      'caller_max_requests', 'caller_max_image_bytes', 'caller_max_raw_bytes',
-                     'output_arena_bytes', 'startup_timeout_ms', 'encoder_tensor_para_size',
+                     'startup_timeout_ms', 'encoder_tensor_para_size',
                      'encoder_context_para_size'):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
@@ -156,7 +154,6 @@ class EncoderConfig:
 
     @classmethod
     def from_values(cls, model, endpoint, gpus, values):
-        validate_encoder_values(values)
         names = {field.name for field in fields(cls)}
         options = {key: value for key, value in values.items() if key in names}
         options.update(model=model, endpoint=endpoint, encoder_gpu=gpus)

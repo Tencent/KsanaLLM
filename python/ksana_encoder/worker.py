@@ -23,6 +23,9 @@ from .model import load_adapter
 from .status import RET_ENCODER_UNAVAILABLE, RET_INVALID_ARGUMENT, RET_SUCCESS
 
 
+_SHMEM_REGISTRATION_CHUNK_BYTES = 128 << 20
+
+
 def _binding_in(directory):
     return next((directory / ('tent' + suffix) for suffix in importlib.machinery.EXTENSION_SUFFIXES
                  if (directory / ('tent' + suffix)).is_file()), None)
@@ -63,6 +66,7 @@ class OutputWriters:
         self.stage_name = None
         self.pending = None
         self._runtime = None
+        self.payloads = []
         from .utils import _is_xpu_platform
         self._kunlun = _is_xpu_platform()
 
@@ -72,6 +76,7 @@ class OutputWriters:
             for name, args in (
                 ('cudaHostRegister', [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]),
                 ('cudaHostUnregister', [ctypes.c_void_p]),
+                ('cudaGetLastError', []),
                 ('cudaMemcpyAsync', [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
                                      ctypes.c_int, ctypes.c_void_p])):
                 function = getattr(self._runtime, name)
@@ -82,6 +87,37 @@ class OutputWriters:
     def _check(code, operation):
         if code:
             raise RuntimeError(f'{operation} failed with CUDA status {code}')
+
+    def _register_shmem(self, address, size):
+        cuda = self._cuda()
+        forced = os.environ.get('KSANA_EMBEDDING_STORE_FORCE_SEGMENTED_REGISTRATION') == '1'
+        status = 1 if forced else cuda.cudaHostRegister(address, size, 0)
+        if status == 0:
+            return 1
+        cuda.cudaGetLastError()
+        # cudaErrorInvalidValue and cudaErrorMemoryAllocation can occur when the driver cannot pin the full range.
+        if status not in (1, 2):
+            self._check(status, 'cudaHostRegister')
+        chunk = _SHMEM_REGISTRATION_CHUNK_BYTES
+        reason = 'forced' if forced else f'CUDA status {status}'
+        print(f'EmbeddingStore using segmented CUDA registration, bytes={size}, chunk_bytes={chunk}, '
+              f'reason={reason}', file=sys.stderr, flush=True)
+        registered = 0
+        try:
+            for offset in range(0, size, chunk):
+                self._check(cuda.cudaHostRegister(address + offset, min(chunk, size - offset), 0),
+                            f'Segmented cudaHostRegister at offset {offset}')
+                registered += 1
+        except BaseException:
+            cuda.cudaGetLastError()
+            self._unregister_shmem(address, registered)
+            raise
+        return registered
+
+    def _unregister_shmem(self, address, registered):
+        for index in reversed(range(registered)):
+            self._check(self._cuda().cudaHostUnregister(address + index * _SHMEM_REGISTRATION_CHUNK_BYTES),
+                        'cudaHostUnregister')
 
     def register(self, arena):
         identity = arena['id']
@@ -102,12 +138,11 @@ class OutputWriters:
                 os.close(descriptor)
             address = ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping))
             try:
-                if not self._kunlun:
-                    self._check(self._cuda().cudaHostRegister(address, size, 0), 'cudaHostRegister')
+                registered = 0 if self._kunlun else self._register_shmem(address, size)
             except BaseException:
                 mapping.close()
                 raise
-            self.mappings[identity] = mapping, address
+            self.mappings[identity] = mapping, address, registered
         elif arena['transport'] == 'tent':
             if self._kunlun:
                 raise ValueError('Kunlun Encoder currently requires shmem output transport')
@@ -147,8 +182,10 @@ class OutputWriters:
                 self.stage, self.stage_mapping, self.stage_name = stage, mapping, name
                 self.engine, self.module = engine, module
             self.peers[identity] = self.engine.open_segment(arena['agent'])
+        elif arena['transport'] == 'zmq':
+            pass
         else:
-            raise ValueError('Output transport must be shmem/tent')
+            raise ValueError('Output transport must be shmem/zmq/tent')
         self.arenas[identity] = dict(arena)
 
     def retire(self, identity):
@@ -158,12 +195,11 @@ class OutputWriters:
         if self.pending is not None:
             raise UnknownWrite('Cannot retire target with an unconfirmed WRITE')
         if arena['transport'] == 'shmem':
-            mapping, address = self.mappings[identity]
-            if not self._kunlun:
-                self._check(self._cuda().cudaHostUnregister(address), 'cudaHostUnregister')
+            mapping, address, registered = self.mappings[identity]
+            self._unregister_shmem(address, registered)
             mapping.close()
             del self.mappings[identity]
-        else:
+        elif arena['transport'] == 'tent':
             self.engine.close_segment(self.peers[identity])
             del self.peers[identity]
         del self.arenas[identity]
@@ -215,6 +251,7 @@ class OutputWriters:
             raise UnknownWrite('Cannot reuse the output stage with an unconfirmed WRITE')
         import torch
         notifications = []
+        self.payloads = []
         timing = {'output_stage_gpu_ms': 0.0, 'output_write_ms': 0.0, 'output_write_count': 0,
                   'output_write_bytes': 0, 'output_bytes': sum(span.numel() * 2 for span in spans)}
         groups = defaultdict(list)
@@ -254,9 +291,25 @@ class OutputWriters:
                                                 count=span.numel(), offset=target['offset']).view(span.shape)
                         host.copy_(span, non_blocking=False)
                         continue
-                    address = self.mappings[target['arena']][1] + target['offset']
-                    self._check(self._cuda().cudaMemcpyAsync(address, span.data_ptr(), target['length'],
-                                                             2, stream.cuda_stream), 'visual span D2H')
+                    _, base, registered = self.mappings[target['arena']]
+                    address = base + target['offset']
+                    source, length = span.data_ptr(), target['length']
+                    copy = self._cuda().cudaMemcpyAsync
+                    if registered > 1:
+                        chunk = _SHMEM_REGISTRATION_CHUNK_BYTES
+                        remaining = chunk - target['offset'] % chunk
+                        while length > remaining:
+                            self._check(copy(address, source, remaining, 2, stream.cuda_stream), 'visual span D2H')
+                            address += remaining
+                            source += remaining
+                            length -= remaining
+                            remaining = chunk
+                    self._check(copy(address, source, length, 2, stream.cuda_stream), 'visual span D2H')
+                    continue
+                if arena['transport'] == 'zmq':
+                    data = memoryview(span.detach().cpu().contiguous().view(torch.uint8).numpy())
+                    self.payloads.append((dict(id=item['id'], client=item['client'],
+                                               offset=target['offset'], length=target['length']), data))
                     continue
                 payload = span.view(torch.uint8).reshape(-1)
                 offset = 0
@@ -342,6 +395,15 @@ def encode(backend, items, writers, batch_id, *, group_size=1):
             owner.close()
 
 
+def _warmup_context_parallel(torch, dist, group_size):
+    # ECP uses both collectives. Initialize their NCCL connections before READY.
+    with torch.inference_mode():
+        send = torch.zeros((group_size, 128 * 1024), dtype=torch.bfloat16, device='cuda')
+        dist.all_to_all_single(torch.empty_like(send), send)
+        dist.all_gather_into_tensor(torch.empty_like(send).flatten(), send[0])
+        torch.cuda.current_stream().synchronize()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', required=True)
@@ -377,6 +439,8 @@ def main():
             dist.init_process_group('nccl', init_method=args.init_method, rank=args.local_rank,
                                     world_size=group_size, timeout=timedelta(seconds=120),
                                     device_id=torch.device('cuda', args.local_rank))
+            if args.context_size > 1:
+                _warmup_context_parallel(torch, dist, group_size)
         backend = adapter.create_backend(local_rank=args.local_rank,
                                          tensor_size=args.tensor_size, context_size=args.context_size)
         if args.local_rank == 0:
@@ -413,7 +477,15 @@ def main():
                     response = {'kind': 'done', 'batch_id': message['batch_id'], 'status': RET_INVALID_ARGUMENT,
                                 'error': str(error), 'physical_done': True, 'writer_fenced': True,
                                 'notifications': [], 'timing': {}}
-            socket.send(msgpack.packb(response, use_bin_type=True))
+            payloads = writers.payloads if writers is not None and response['kind'] == 'done' else []
+            if payloads and response['status'] == RET_SUCCESS:
+                response['outputs'] = [metadata for metadata, _ in payloads]
+                socket.send_multipart([msgpack.packb(response, use_bin_type=True),
+                                       *(data for _, data in payloads)], copy=False)
+            else:
+                socket.send(msgpack.packb(response, use_bin_type=True))
+            if writers is not None:
+                writers.payloads = []
     except BaseException:
         traceback.print_exc()
         if group_size > 1:

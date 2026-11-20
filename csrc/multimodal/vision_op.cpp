@@ -2,7 +2,7 @@
 
 ==============================================================================*/
 
-#include "torch_op/vision_op.h"
+#include "multimodal/vision_op.h"
 
 #ifdef ENABLE_CUDA
 #  include <ATen/ATen.h>
@@ -12,7 +12,7 @@
 
 #  include <limits>
 
-#  include "kernels/nvidia/vision_kernel_wrapper.h"
+#  include "multimodal/vision_kernel_wrapper.h"
 #  include "pybind11/pybind11.h"
 
 // DeepSeek V4.1 视觉算子的 Python/Torch 入口。

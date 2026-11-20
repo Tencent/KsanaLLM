@@ -77,7 +77,7 @@ class KsanaPlugin:
 
         self.mm_encoder = None
         self.using_remote_encoder = False
-        self.multimodal_cache = None
+        self.embedding_store = None
 
     # Plugin initialization is automatically invoked upon service startup.
     def init_plugin(self, **kwargs):
@@ -87,7 +87,7 @@ class KsanaPlugin:
                 self.using_remote_encoder = True
                 self.encoder_timeout = 1000 * kwargs["encoder_timeout"]
 
-            self.multimodal_cache = kwargs.get("multimodal_cache", None)
+            self.embedding_store = kwargs.get("embedding_store", None)
 
             self.model_path = kwargs["model_path"]
 
@@ -324,10 +324,10 @@ class KsanaPlugin:
 
     def _encode_single(self, inputs: Dict) -> Dict:
         cache_key = inputs.get("mm_item_key", None)
-        use_cache = cache_key is not None and self.multimodal_cache is not None
+        use_cache = cache_key is not None and self.embedding_store is not None
 
         if use_cache:
-            cached_result = self.multimodal_cache.get(cache_key)
+            cached_result = self.embedding_store.get(cache_key)
             if cached_result is not None:
                 return cached_result
 
@@ -337,7 +337,12 @@ class KsanaPlugin:
             result = self._remote_encode(inputs)
 
         if use_cache:
-            self.multimodal_cache.put(cache_key, result)
+            timings = {key: result[key] for key in TIMING_KEYS if key in result}
+            result = self.embedding_store.put(
+                cache_key,
+                {key: item for key, item in result.items() if key not in TIMING_KEYS},
+            )
+            result.update(timings)
         return result
 
     def encode(self, inputs: Dict) -> Dict:

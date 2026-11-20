@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "configure/environment.h"
+#include "multimodal/embedding_store.h"
 #include "supervisor/inference_supervisor.h"
 #include "utils/status.h"
 
@@ -24,9 +25,11 @@ class ServingOp : public torch::jit::CustomClassHolder {
 
   // Initialize ipc resources.
   void InitIpc();
+  std::shared_ptr<EmbeddingStore> CreateEmbeddingStore(uint64_t capacity, bool enable_cache = true);
 
   // Initialize the serving server.
-  void InitServing(const std::vector<int> &think_end_token_ids);
+  void InitServing(const std::vector<int> &think_end_token_ids, bool initialize_embedding_store = false,
+                   bool unlink_embedding_store = true);
 
   // Start the serving executor, never return.
   void StartExecutor();
@@ -74,6 +77,8 @@ class ServingOp : public torch::jit::CustomClassHolder {
   EndpointConfig endpoint_config_;
 
  private:
+  std::shared_ptr<EmbeddingStore> embedding_store_;
+
   // The inference supervisor.
   std::shared_ptr<InferenceSupervisor> inference_supervisor_ = nullptr;
 };

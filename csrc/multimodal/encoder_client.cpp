@@ -1,7 +1,7 @@
 /* Copyright 2026 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include "encoder/encoder_client.h"
+#include "multimodal/encoder_client.h"
 
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -14,7 +14,6 @@
 #include <cstring>
 #include <deque>
 #include <limits>
-#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -28,8 +27,8 @@
 
 #include <zmq.hpp>
 
-#include "encoder/output_buffer_pool.h"
-#include "encoder/output_receiver_interface.h"
+#include "multimodal/embedding_store.h"
+#include "multimodal/encoder_tent_wrapper.h"
 #include "utils/logger.h"
 
 namespace ksana_llm::encoder {
@@ -56,7 +55,7 @@ struct Doorbell {
     if (fd < 0) throw std::runtime_error("Encoder client eventfd");
   }
   ~Doorbell() { close(fd); }
-  void Wake() {
+  void Wake() noexcept {
     const uint64_t one = 1;
     const auto ignored = ::write(fd, &one, sizeof(one));
     (void)ignored;
@@ -125,6 +124,8 @@ struct EncoderRequest::State {
   // status 可先记录取消或失败；completed 仅在写入安全处理后发布，之后 result 不再变化。
   ClientResult result;
   bool completed = false;
+  bool admitted = false;
+  bool warned_memory_wait = false;
   size_t unresolved = 0;
   std::vector<std::shared_ptr<InFlightImage>> flights;
 };
@@ -134,7 +135,7 @@ struct InFlightImage {
   Bytes source;  // ZMQ 发送完成后释放
   uint64_t content_hash = 0;
   uint64_t rows = 0;
-  uint64_t offset = 0;  // 相对 Writer 的 allocation
+  std::shared_ptr<EmbeddingAllocation> allocation;
   std::vector<std::pair<uint64_t, size_t>> waiters;
   bool resolved = false;
 };
@@ -149,7 +150,6 @@ struct EncoderClient::Impl {
     Json header;  // encode 公共字段；images/targets 在 Dispatch 时生成
     std::vector<std::shared_ptr<InFlightImage>> flights;
     uint64_t bytes = 0;
-    std::shared_ptr<OutputBuffer> allocation;
     bool sent = false;
     bool cancel_sent = false;
     // DONE 在 RecordDone 中一次性校验；tokens 是完成前必须观察到的 TENT 通知。
@@ -163,11 +163,10 @@ struct EncoderClient::Impl {
     // 有效通知包含当前 writer；非空即已配置，之后保留原始成员用于核对。
     std::set<uint64_t> original_users;
   };
-  struct ArenaSlot {
-    std::shared_ptr<OutputBufferPool> arena;
-    // 声明在 arena 后面，析构时先销毁 receiver，再释放它注册的共享内存。
+  struct OutputTarget {
+    std::shared_ptr<EmbeddingStore> embedding_store;
+    // 声明在 embedding_store 后面，析构时先销毁 receiver，再释放它注册的 EmbeddingStore 引用。
     std::unique_ptr<OutputReceiverInterface> receiver;
-    bool ready = false;  // 服务端已登记，可以分配
   };
   struct ImageRequest {
     uint64_t frame = 0;
@@ -182,7 +181,7 @@ struct EncoderClient::Impl {
   explicit Impl(ClientOptions value)
       : options(std::move(value)),
         tent(options.output_transport == "tent"),
-        client_id(NewIdentity()),
+        client_id(NewEmbeddingIdentity()),
         door(std::make_shared<Doorbell>()) {}
   ~Impl();
   void Run();
@@ -209,20 +208,13 @@ struct EncoderClient::Impl {
   void Receive();
   void HandleResponse(const Json& message);
   void OnReady(const Json& message);
-  void OnArenaReady(const Json& message);
   void OnDone(const Json& message);
   void OnFatal(const Json& message);
   void OnBye(const Json& message);
   void RecordDone(Writer& writer, const Json& message);
   void ReceiveNotifications();
 
-  // 输出内存池登记和描述。
-  std::shared_ptr<OutputBufferPool> NewArena(uint64_t bytes);
-  Json ArenaDescriptor(const OutputBufferPool& arena) const;
-
-  // 已完成图片结果的 LRU 缓存。
-  EncodedSpan CacheGet(const std::string& key);
-  void CachePut(const std::string& key, const EncodedSpan& span);
+  Json OutputDescriptor() const;
 
   ClientOptions options;
   const bool tent;
@@ -246,7 +238,7 @@ struct EncoderClient::Impl {
   std::map<uint64_t, std::shared_ptr<State>> pending;
   std::map<uint64_t, std::shared_ptr<Writer>> writers;
   std::map<std::string, std::vector<std::shared_ptr<InFlightImage>>> inflight;
-  std::map<std::string, ArenaSlot> arenas;
+  OutputTarget output;
   std::map<Token, Claim> claims;
   std::mutex gate_mutex;
   std::condition_variable gate;
@@ -257,13 +249,6 @@ struct EncoderClient::Impl {
   bool exited = false;
   bool session_fenced = false;
   ClientStatus terminal;
-  struct CachedImage {
-    std::string key;
-    EncodedSpan span;
-  };
-  std::list<CachedImage> cache;
-  std::map<std::string, std::list<CachedImage>::iterator> cache_index;
-  uint64_t cache_size = 0;
 };
 
 // 异步请求与客户端公开接口。
@@ -400,12 +385,22 @@ void EncoderClient::Impl::Run() {
     monitor = std::make_unique<ConnectionMonitor>();
     monitor->init(*socket, "inproc://encoder-monitor-" + client_id, ZMQ_EVENT_CONNECTED | ZMQ_EVENT_DISCONNECTED);
     socket->connect(options.endpoint);
-    auto arena = NewArena(options.arena_bytes);
+    output.embedding_store = options.embedding_store;
+    if (!output.embedding_store) throw std::invalid_argument("EncoderClient requires an EmbeddingStore");
+    output.embedding_store->Data();  // The advertised segment must exist before HELLO.
+    std::weak_ptr<Doorbell> weak = door;
+    output.embedding_store->SetWakeup([weak]() noexcept {
+      if (auto bell = weak.lock()) bell->Wake();
+    });
+    if (tent)
+      output.receiver =
+          MakeEncoderTentWrapper(output.embedding_store->Data(), output.embedding_store->Reference().capacity,
+                                 output.embedding_store->Reference().name);
     const Json hello{{"kind", "hello"},
                      {"model_id", options.model_id},
                      {"processor_digest", options.processor_digest},
                      {"output_transport", options.output_transport},
-                     {"arenas", Json::array({ArenaDescriptor(*arena)})}};
+                     {"arenas", Json::array({OutputDescriptor()})}};
     Send(hello);
     uint64_t hello_connection = 1;
     const auto setup_deadline = Clock::now() + std::chrono::milliseconds(options.startup_timeout_ms);
@@ -469,36 +464,29 @@ void EncoderClient::Impl::FinishSession() {
   for (const auto& state : fresh) pending.emplace(state->id, state);
   // 会话未确认全部写入结束时，已发送任务可能仍在远端执行，需要保留整组内存池。
   // 先发布请求失败，再处理内存池；发布期间 writers 和 arenas 仍持有写入目标。
-  const bool unknown_writer = !session_fenced && std::any_of(writers.begin(), writers.end(),
-                                                             [](const auto& entry) { return entry.second->sent; });
+  const bool unknown_writer =
+      options.output_transport != "zmq" && !session_fenced &&
+      std::any_of(writers.begin(), writers.end(), [](const auto& entry) { return entry.second->sent; });
   if (unknown_writer) KLLM_LOG_WARNING << "Encoder session ended without a writer fence; output arenas retained";
   // ClientStatus 在成功时为真：会话正常结束时，遗留请求不能以空结果成功发布。
   ClientStatus failure = terminal;
   if (failure) failure = {RET_ENCODER_UNAVAILABLE, "Encoder session closed"};
   while (!pending.empty()) Failure(pending.begin()->second, failure.code, failure.message);
-  for (auto& [id, slot] : arenas) {
-    if (unknown_writer) {
-      KeepUnknownWriter(std::make_shared<ArenaSlot>(std::move(slot)));
-      continue;
-    }
+  if (unknown_writer) {
+    KeepUnknownWriter(
+        std::make_shared<std::pair<OutputTarget, decltype(writers)>>(std::move(output), std::move(writers)));
+  } else if (output.receiver) {
     try {
-      if (slot.receiver) {
-        slot.receiver->Retire();
-        slot.receiver.reset();
-      }
-      slot.arena->Retire();
+      output.receiver->Retire();
+      output.receiver.reset();
     } catch (...) {
-      KLLM_LOG_ERROR << "Encoder output arena retirement failed; memory retained until process exit";
-      if (terminal) terminal = {RET_ENCODER_UNAVAILABLE, "Encoder arena retirement failed"};
-      KeepUnknownWriter(std::make_shared<ArenaSlot>(std::move(slot)));
+      if (terminal) terminal = {RET_ENCODER_UNAVAILABLE, "Encoder TENT retirement failed"};
+      KeepUnknownWriter(std::make_shared<OutputTarget>(std::move(output)));
     }
   }
   writers.clear();
   inflight.clear();
-  cache_index.clear();
-  cache.clear();
-  cache_size = 0;
-  arenas.clear();  // 正常释放后，仍被读取的输出由 EncodedSpan 持有内存映射。
+  output.embedding_store.reset();
   claims.clear();
   monitor.reset();
   socket.reset();
@@ -523,8 +511,12 @@ void EncoderClient::Impl::Accept() {
   }
   // 整批先登记，处理异常时退出清理仍能找到尚未接纳的请求。
   for (const auto& state : fresh) pending.emplace(state->id, state);
+  std::vector<std::shared_ptr<State>> admissions;
+  for (const auto& [id, state] : pending)
+    if (!state->admitted) admissions.push_back(state);
   const auto now = UnixMs();
-  for (auto& state : fresh) {
+  bool waiting_for_memory = false;
+  for (auto& state : admissions) {
     if (closing.load()) {
       Failure(state, RET_ENCODER_UNAVAILABLE, "Encoder client is closing");
       continue;
@@ -555,6 +547,59 @@ void EncoderClient::Impl::Accept() {
       Failure(state, RET_REQUEST_TIMEOUT, "Encoder deadline expired before dispatch");
       continue;
     }
+    // Keep validating deadlines, but do not let later requests consume fragments
+    // needed by the oldest request waiting for its complete reservation.
+    if (waiting_for_memory) continue;
+    // Existing producers already reserved their entire outputs. Borrow them only
+    // after this request can acquire all its other hits and misses together.
+    std::vector<std::shared_ptr<InFlightImage>> shared(images.size());
+    std::vector<std::string> keys;
+    std::vector<uint64_t> sizes;
+    std::vector<size_t> slots(images.size());
+    for (size_t index = 0; index < images.size(); ++index) {
+      auto bucket = inflight.find(images[index].key);
+      if (bucket != inflight.end()) {
+        auto found = std::find_if(bucket->second.begin(), bucket->second.end(),
+                                  [&](const auto& candidate) { return ActiveWaiter(candidate); });
+        if (found != bucket->second.end()) shared[index] = *found;
+      }
+      if (!shared[index]) {
+        slots[index] = keys.size();
+        keys.push_back(images[index].key);
+        sizes.push_back(images[index].bytes);
+      }
+    }
+    auto batch = options.embedding_store->Acquire(keys, sizes);
+    if (!keys.empty() && batch.first.empty()) {
+      if (!state->warned_memory_wait) {
+        state->warned_memory_wait = true;
+        KLLM_LOG_WARNING << "EncoderClient request id=" << state->id
+                         << " is waiting for EmbeddingStore memory release: used_bytes="
+                         << options.embedding_store->UsedBytes()
+                         << ", pinned_bytes=" << options.embedding_store->PinnedBytes()
+                         << ", capacity=" << options.embedding_store->Reference().capacity;
+      }
+      waiting_for_memory = true;
+      continue;
+    }
+    bool invalid_cached = false;
+    for (size_t index = 0; index < images.size(); ++index) {
+      if (shared[index] || batch.first[slots[index]].tensors.empty()) continue;
+      const auto& cached = batch.first[slots[index]].tensors;
+      const auto found_embeds = cached.find("embeds");
+      if (found_embeds == cached.end() || found_embeds->second.data == nullptr ||
+          found_embeds->second.shape.size() != 2 || found_embeds->second.shape[0] != images[index].count ||
+          found_embeds->second.shape[1] != options.hidden_size || !found_embeds->second.owner ||
+          found_embeds->second.owner->Size() != images[index].bytes) {
+        invalid_cached = true;
+        break;
+      }
+    }
+    if (invalid_cached) {
+      Failure(state, RET_INVALID_ARGUMENT, "Invalid cached embedding shape");
+      continue;
+    }
+    state->admitted = true;
     state->header = {};
     state->result.spans.resize(images.size());
     auto writer = std::make_shared<Writer>();
@@ -564,18 +609,20 @@ void EncoderClient::Impl::Accept() {
     for (size_t index = 0; index < images.size(); ++index) {
       const auto& image = images[index];
       state->result.positions.push_back(image.start);
-      if (options.cache_bytes) {
-        auto cached = CacheGet(image.key);
-        if (cached.owner) {
-          state->result.spans[index] = std::move(cached);
-          continue;
-        }
+      if (!shared[index] && !batch.first[slots[index]].tensors.empty()) {
+        const auto& cached = batch.first[slots[index]].tensors;
+        const auto& tensor = cached.at("embeds");
+        state->result.spans[index] = {tensor.data, tensor.shape[0], tensor.shape[1], tensor.owner, tensor.reference};
+        ++state->result.embedding_cache_hit_count;
+        continue;
       }
       auto& bucket = inflight[image.key];
       const auto found =
           std::find_if(bucket.begin(), bucket.end(), [&](const auto& candidate) { return ActiveWaiter(candidate); });
-      std::shared_ptr<InFlightImage> flight;
-      if (found != bucket.end()) {
+      std::shared_ptr<InFlightImage> flight = shared[index];
+      if (flight) {
+        // Producer remains owned by its original Writer.
+      } else if (found != bucket.end()) {
         flight = *found;
       } else {
         // 多张图片可以引用同一 frame；首次使用时移动字节，之后共享同一份数据。
@@ -586,7 +633,7 @@ void EncoderClient::Impl::Accept() {
         flight->source = source;
         flight->content_hash = image.content_hash;
         flight->rows = image.count;
-        flight->offset = writer->bytes;
+        flight->allocation = batch.second[slots[index]];
         bucket.push_back(flight);
         writer->flights.push_back(flight);
         writer->bytes = Align64(writer->bytes + image.bytes);
@@ -617,6 +664,7 @@ std::vector<EncoderClient::Impl::ImageRequest> EncoderClient::Impl::ParseImages(
   std::vector<ImageRequest> parsed;
   parsed.reserve(images.size());
   uint64_t total = 0;
+  std::set<std::string> unique;
   for (const auto& image : images) {
     ImageRequest item;
     item.frame = image.at("frame").get<uint64_t>();
@@ -632,12 +680,17 @@ std::vector<EncoderClient::Impl::ImageRequest> EncoderClient::Impl::ParseImages(
         item.count > std::numeric_limits<uint64_t>::max() / options.hidden_size / 2)
       throw std::invalid_argument("Encoder image output dimensions overflow");
     item.bytes = item.count * options.hidden_size * 2;
-    if (item.bytes > std::numeric_limits<uint64_t>::max() - 63 ||
-        total > std::numeric_limits<uint64_t>::max() - item.bytes - 63)
-      throw std::invalid_argument("Encoder output bytes overflow");
-    total = Align64(total + item.bytes);
     item.key.assign(digest.get_binary().begin(), digest.get_binary().end());
-    item.key += ':' + std::to_string(item.count);
+    item.key =
+        options.model_id + ':' + options.processor_digest + ":final:" + item.key + ':' + std::to_string(item.count);
+    if (unique.insert(item.key).second) {
+      if (item.bytes > std::numeric_limits<uint64_t>::max() - 63 ||
+          total > std::numeric_limits<uint64_t>::max() - item.bytes - 63)
+        throw std::invalid_argument("Encoder output bytes overflow");
+      total = Align64(total + item.bytes);
+    }
+    if (total > options.embedding_store->Reference().capacity)
+      throw std::invalid_argument("Encoder output exceeds EmbeddingStore capacity");
     parsed.push_back(std::move(item));
   }
   return parsed;
@@ -690,8 +743,12 @@ void EncoderClient::Impl::ResolveWriter(const std::shared_ptr<Writer>& writer, c
   for (const auto& flight : writer->flights) {
     EncodedSpan span;
     if (status) {
-      span = {writer->allocation->Data(flight->offset), flight->rows, options.hidden_size, writer->allocation};
-      if (options.cache_bytes && ActiveWaiter(flight)) CachePut(flight->key, span);
+      const auto& allocation = flight->allocation;
+      span = {allocation->Data(), flight->rows, options.hidden_size, allocation,
+              std::make_shared<EmbeddingReference>(allocation->Reference())};
+      if (ActiveWaiter(flight))
+        options.embedding_store->Put(
+            flight->key, {{"embeds", {span.data, "bf16", {span.rows, span.columns}, span.owner, span.shared_region}}});
     }
     flight->resolved = true;
     flight->source.reset();
@@ -744,6 +801,7 @@ void EncoderClient::Impl::Finish(std::shared_ptr<State> state) {
   if (!result.status) {
     result.positions.clear();
     result.spans.clear();
+    result.embedding_cache_hit_count = 0;
   }
   pending.erase(state->id);
   PublishResult(state);
@@ -801,28 +859,13 @@ void EncoderClient::Impl::Dispatch() {
   if (!ready || closing.load()) return;
   for (auto& [id, writer] : writers) {
     if (writer->sent) continue;
-    if (!writer->allocation) {
-      for (const auto& [arena_id, slot] : arenas) {
-        if (slot.ready && (writer->allocation = slot.arena->TryAllocate(writer->bytes))) break;
-      }
-      if (!writer->allocation) {
-        const auto bytes = writer->bytes;
-        const auto fits = [bytes](const auto& entry) { return entry.second.arena->Size() >= bytes; };
-        if (std::none_of(arenas.begin(), arenas.end(), fits)) {
-          auto arena = NewArena(writer->bytes);
-          Send({{"kind", "arena"}, {"arena", ArenaDescriptor(*arena)}});
-        }
-        // 按请求顺序等待内存，避免后续输出占用所需片段，或在新内存池登记期间越过当前请求。
-        break;
-      }
-    }
     Json images = Json::array();
     Json targets = Json::array();
     for (size_t i = 0; i < writer->flights.size(); ++i) {
       const auto& flight = writer->flights[i];
       images.push_back({{"frame", i}, {"content_hash", flight->content_hash}, {"count", flight->rows}});
-      targets.push_back({{"arena", writer->allocation->Pool()->Id()},
-                         {"offset", writer->allocation->Offset() + flight->offset},
+      targets.push_back({{"arena", options.embedding_store->Reference().embedding_store_id},
+                         {"offset", flight->allocation->Reference().offset},
                          {"length", flight->rows * options.hidden_size * 2},
                          {"shape", {flight->rows, options.hidden_size}},
                          {"dtype", "bf16"}});
@@ -864,20 +907,35 @@ void EncoderClient::Impl::Receive() {
       if (error.num() != EINTR) throw;
     }
   }
-  if (frame.more()) throw std::runtime_error("Encoder control response has extra frames");
   auto message = Json::from_msgpack(static_cast<const uint8_t*>(frame.data()),
                                     static_cast<const uint8_t*>(frame.data()) + frame.size());
+  if (message.value("v", 0) != 1 || message.value("client_id", "") != client_id)
+    throw std::runtime_error("Encoder session mismatch");
+  if (message.value("kind", "") == "embedding") {
+    if (!frame.more()) throw std::runtime_error("Missing embedding payload frame");
+    const auto found = writers.find(message.at("id").get<uint64_t>());
+    if (found == writers.end()) throw std::runtime_error("Unknown embedding writer");
+    const auto& writer = found->second;
+    const auto offset = message.at("offset").get<uint64_t>();
+    const auto flight = std::find_if(writer->flights.begin(), writer->flights.end(), [offset](const auto& value) {
+      return value->allocation->Reference().offset == offset;
+    });
+    if (flight == writer->flights.end()) throw std::runtime_error("Unknown embedding offset");
+    const auto& allocation = (*flight)->allocation;
+    auto received = socket->recv(zmq::mutable_buffer(allocation->Data(), allocation->Size()));
+    if (!received || received->size != allocation->Size()) throw std::runtime_error("Incomplete embedding payload");
+    if (socket->get(zmq::sockopt::rcvmore)) throw std::runtime_error("Unexpected trailing embedding frame");
+    return;
+  }
+  if (frame.more()) throw std::runtime_error("Unexpected multipart encoder control message");
   HandleResponse(message);
 }
 
 void EncoderClient::Impl::HandleResponse(const Json& message) {
-  if (message.value("v", 0) != 1 || message.value("client_id", "") != client_id)
-    throw std::runtime_error("Encoder session mismatch");
   const auto kind = message.at("kind").get<std::string>();
   if (kind == "ready") {
     OnReady(message);
-  } else if (kind == "arena_ready") {
-    OnArenaReady(message);
+
   } else if (kind == "done") {
     OnDone(message);
   } else if (kind == "fatal") {
@@ -895,21 +953,12 @@ void EncoderClient::Impl::OnReady(const Json& message) {
   if (message.at("hidden_size").get<uint64_t>() != options.hidden_size)
     throw std::runtime_error("Encoder hidden size mismatch");
   monitor->Arm();
-  for (auto& [id, slot] : arenas) slot.ready = true;
   {
     std::lock_guard<std::mutex> lock(gate_mutex);
     ready = true;
     setup_done = true;
   }
   gate.notify_all();
-}
-
-void EncoderClient::Impl::OnArenaReady(const Json& message) {
-  if (message.value("status", RET_ENCODER_UNAVAILABLE) != RET_SUCCESS)
-    throw std::runtime_error(message.value("error", "Encoder arena bootstrap failed"));
-  const auto slot = arenas.find(message.at("arena").get<std::string>());
-  if (slot == arenas.end()) throw std::runtime_error("Unknown encoder arena ack");
-  slot->second.ready = true;
 }
 
 void EncoderClient::Impl::OnDone(const Json& message) {
@@ -958,7 +1007,8 @@ void EncoderClient::Impl::RecordDone(Writer& writer, const Json& message) {
   if (!tent && !notifications.empty()) throw std::runtime_error("SHM result carries TENT notifications");
   for (const auto& item : notifications) {
     const auto arena = item.at("arena").get<std::string>();
-    if (arena != writer.allocation->Pool()->Id()) throw std::runtime_error("Encoder notification arena mismatch");
+    if (arena != options.embedding_store->Reference().embedding_store_id)
+      throw std::runtime_error("Encoder notification arena mismatch");
     Token key{arena, item.at("peer"), item.at("token")};
     const auto users = item.at("users").get<std::set<uint64_t>>();
     if (!users.count(writer.id)) throw std::runtime_error("Encoder notification does not include its request");
@@ -975,66 +1025,23 @@ void EncoderClient::Impl::RecordDone(Writer& writer, const Json& message) {
 }
 
 void EncoderClient::Impl::ReceiveNotifications() {
-  for (const auto& [id, slot] : arenas) {
-    if (slot.receiver) {
-      for (const auto& notification : slot.receiver->ReceiveNotifications()) {
-        claims[{id, notification.peer, notification.token}].seen = true;
-      }
-    }
-  }
+  if (!output.receiver) return;
+  const auto& id = options.embedding_store->Reference().embedding_store_id;
+  for (const auto& notification : output.receiver->ReceiveNotifications())
+    claims[{id, notification.peer, notification.token}].seen = true;
 }
 
-// 输出内存池登记和描述。
-
-std::shared_ptr<OutputBufferPool> EncoderClient::Impl::NewArena(uint64_t bytes) {
-  if (options.output_transport != "shmem" && options.output_transport != "tent") {
-    throw std::invalid_argument("Unknown encoder output transport");
-  }
-  std::weak_ptr<Doorbell> weak = door;
-  auto arena = OutputBufferPool::Create(client_id, bytes, [weak] {
-    if (auto bell = weak.lock()) bell->Wake();
-  });
-  ArenaSlot slot{arena, nullptr};
-  if (tent) {
-    slot.receiver = MakeEncoderTentWrapper(arena->Data(), arena->Size(), arena->Name());
-  }
-  arenas.emplace(arena->Id(), std::move(slot));
-  return arena;
-}
-
-Json EncoderClient::Impl::ArenaDescriptor(const OutputBufferPool& arena) const {
-  Json value{
-      {"id", arena.Id()}, {"transport", options.output_transport}, {"bytes", arena.Size()}, {"name", arena.Name()}};
-  const auto& receiver = arenas.at(arena.Id()).receiver;
-  if (receiver) {
-    value["agent"] = receiver->GetSegmentName();
-    value["address"] = reinterpret_cast<uintptr_t>(arena.Data());
+Json EncoderClient::Impl::OutputDescriptor() const {
+  const auto& reference = options.embedding_store->Reference();
+  Json value{{"id", reference.embedding_store_id},
+             {"transport", options.output_transport},
+             {"bytes", reference.capacity},
+             {"name", reference.name}};
+  if (output.receiver) {
+    value["agent"] = output.receiver->GetSegmentName();
+    value["address"] = reinterpret_cast<uintptr_t>(options.embedding_store->Data());
   }
   return value;
-}
-
-// 已完成图片结果的 LRU 缓存。
-
-EncodedSpan EncoderClient::Impl::CacheGet(const std::string& key) {
-  const auto found = cache_index.find(key);
-  if (found == cache_index.end()) return {};
-  cache.splice(cache.begin(), cache, found->second);
-  return found->second->span;
-}
-
-void EncoderClient::Impl::CachePut(const std::string& key, const EncodedSpan& span) {
-  const uint64_t bytes = span.rows * span.columns * 2;
-  if (!options.cache_bytes || bytes > options.cache_bytes || cache_index.count(key)) return;
-  auto storage = std::make_shared<std::vector<uint8_t>>(bytes);
-  std::memcpy(storage->data(), span.data, bytes);
-  while (!cache.empty() && cache_size > options.cache_bytes - bytes) {
-    cache_size -= cache.back().span.rows * cache.back().span.columns * 2;
-    cache_index.erase(cache.back().key);
-    cache.pop_back();
-  }
-  cache.push_front({key, {storage->data(), span.rows, span.columns, storage}});
-  cache_index.emplace(key, cache.begin());
-  cache_size += bytes;
 }
 
 }  // namespace ksana_llm::encoder

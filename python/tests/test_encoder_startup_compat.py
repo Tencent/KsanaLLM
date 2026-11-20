@@ -51,11 +51,11 @@ def config(tmp_path):
     path = tmp_path / 'engine.yaml'
 
     def write(**encoder):
-        path.write_text(yaml.safe_dump({'setting': {'batch_scheduler': {}},
-                                       'model_spec': {'base_model': {'model_dir': str(model)},
-                                                      'plugin_model': {'encoder': encoder}}}))
-        return SimpleNamespace(config_file=str(path), model_dir=str(model), multimodal_cache_size=-1,
-                               encoder_url=None)
+        path.write_text(yaml.safe_dump({'setting': {'batch_scheduler': {}, 'multimodal': encoder},
+                                       'model_spec': {'base_model': {'model_dir': str(model)}}}))
+        return SimpleNamespace(
+            config_file=str(path), model_dir=str(model), embedding_store_bytes=1 << 30,
+            embedding_store=object(), encoder_url=None)
     return write
 
 
@@ -76,7 +76,7 @@ def processes(monkeypatch):
 
 
 class Client:
-    def __init__(self, options):
+    def __init__(self, options, embedding_store=None):
         self.options, self.closed = json.loads(options), 0
 
     def close(self):
@@ -105,7 +105,7 @@ def test_managed_fast_image_decode_flag_is_opt_in(config, processes, enabled):
 
 
 @pytest.mark.parametrize('endpoint', [None, 'ipc://@external', 'tcp://localhost:40000'])
-@pytest.mark.parametrize('transport', [None, 'shmem', 'tent'])
+@pytest.mark.parametrize('transport', [None, 'shmem', 'zmq', 'tent'])
 def test_output_transport_is_resolved_from_ownership_once(config, processes, endpoint, transport):
     options = dict(encoder_client='native', encoder_gpu='4', encoder_base_port=39000)
     if endpoint:
@@ -113,7 +113,7 @@ def test_output_transport_is_resolved_from_ownership_once(config, processes, end
     if transport:
         options['output_transport'] = transport
     value = runtime.EncoderRuntime.from_config(config(**options), native_class=Client)
-    assert value.client.options['output_transport'] == (transport or ('tent' if endpoint else 'shmem'))
+    assert value.client.options['output_transport'] == (transport or ('zmq' if endpoint else 'shmem'))
     assert len(processes) == (0 if endpoint else 1)
     value.close()
 
@@ -123,7 +123,7 @@ def test_output_transport_is_resolved_from_ownership_once(config, processes, end
 def test_invalid_transport_has_no_process_or_client_side_effect(config, processes, transport, endpoint):
     plugin = config(encoder_client='native', encoder_gpu='4', output_transport=transport,
                     encoder_service_endpoint=endpoint)
-    with pytest.raises(ValueError, match='shmem or tent'):
+    with pytest.raises(ValueError, match='shmem, zmq or tent'):
         runtime.EncoderRuntime.from_config(plugin, native_class=lambda *_: pytest.fail('no native creation'))
     assert not processes
 
@@ -261,10 +261,7 @@ def test_engine_args_reads_yaml_url_and_cli_override(config, monkeypatch, caplog
     parsed = engine_args.from_config_file(plugin.config_file)
     assert parsed.config_file == plugin.config_file
     assert parsed.encoder_url == ['tcp://yaml:41000']
-    if 'legacy_encoder_option' in encoder:
-        assert 'legacy_encoder_option' in caplog.text
-    else:
-        assert not caplog.records
+    assert not caplog.records
     monkeypatch.setattr(sys, 'argv', ['serving_server.py', '--config_file', plugin.config_file,
                                       '--encoder-url', 'tcp://cli:42000'])
     assert engine_args.from_command_line().encoder_url == ['tcp://cli:42000']
@@ -272,36 +269,42 @@ def test_engine_args_reads_yaml_url_and_cli_override(config, monkeypatch, caplog
 
 @pytest.mark.parametrize('values,field', [
     ({'max_batch_image': 1}, 'max_batch_image'), ({'output_arena_byte': 1024}, 'output_arena_byte'),
+    ({'output_arena_bytes': 1 << 30}, 'output_arena_bytes'),
 ])
-def test_unknown_native_configuration_fails_before_launch(config, processes, values, field):
+def test_unknown_native_yaml_fields_are_ignored(config, processes, values, field):
     plugin = config(encoder_client='native', encoder_gpu='4', **values)
-    with pytest.raises(ValueError, match=field):
-        runtime.EncoderRuntime.from_config(plugin, native_class=Client)
-    assert not processes
+    value = runtime.EncoderRuntime.from_config(plugin, native_class=Client)
+    try:
+        assert len(processes) == 1
+        assert field not in json.loads(processes[0].command[-1])
+        assert value.resolved.max_batch_images == 8
+    finally:
+        value.close()
 
 
-def test_misspelled_native_selector_warns_without_native_selection(config, processes, caplog):
+def test_misspelled_native_selector_does_not_select_native(config, processes, caplog):
     plugin = config(encoder_clinet='native', encoder_gpu='4')
     assert runtime.EncoderRuntime.from_config(plugin, native_class=Client) is None
-    assert 'encoder_clinet' in caplog.text
+    assert not caplog.records
     assert not processes
 
 
 @pytest.mark.parametrize('selector', [None, 'legacy', 'native'])
-def test_native_config_construction_rejects_unknown_fields_without_selector(config, selector):
+def test_native_config_construction_ignores_unknown_fields(config, selector):
     plugin = config()
     values = {'legacy_encoder_option': 1}
     if selector is not None:
         values['encoder_client'] = selector
-    with pytest.raises(ValueError, match='legacy_encoder_option'):
-        EncoderConfig.from_values(plugin.model_dir, 'ipc://@test', ('4',), values)
+    parsed = EncoderConfig.from_values(plugin.model_dir, 'ipc://@test', ('4',), values)
+    assert parsed.model == plugin.model_dir
+    assert parsed.encoder_gpu == ('4',)
 
 
 @pytest.mark.parametrize('size', [None, True, '1', float('nan'), float('inf')])
 def test_invalid_cache_size_fails_before_launch(config, processes, size):
     plugin = config(encoder_client='native', encoder_gpu='4')
-    plugin.multimodal_cache_size = size
-    with pytest.raises(ValueError, match='multimodal_cache_size'):
+    plugin.embedding_store_bytes = size
+    with pytest.raises(ValueError, match='embedding_store_bytes'):
         runtime.EncoderRuntime.from_config(plugin, native_class=Client)
     assert not processes
 
@@ -315,7 +318,7 @@ def load_server(monkeypatch, plugin, *, encoder_gpu=None, visible=None, parent_b
         if value is None:
             monkeypatch.delenv(name)
     document = yaml.safe_load(Path(plugin.config_file).read_text())
-    document['model_spec']['plugin_model']['encoder']['llm_gpu'] = 'llm-bootstrap-device'
+    document['setting']['multimodal']['llm_gpu'] = 'llm-bootstrap-device'
     Path(plugin.config_file).write_text(yaml.safe_dump(document))
     monkeypatch.setattr(sys, 'argv', ['encoder_server.py', option, plugin.config_file,
                                       '--host', '192.0.2.1', '--port', '43000'])

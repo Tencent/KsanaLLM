@@ -12,6 +12,7 @@ if(WITH_CUDA)
   file(GLOB_RECURSE nvidia_kernels_SRCS
     ${PROJECT_SOURCE_DIR}/csrc/kernels/nvidia/*.cpp)
   list(FILTER nvidia_kernels_SRCS EXCLUDE REGEX ".*test.cpp")
+  list(APPEND nvidia_kernels_SRCS ${PROJECT_SOURCE_DIR}/csrc/multimodal/vision_kernel_wrapper.cpp)
 
   list(APPEND nvidia_kernels_LIBS -lcudart llm_kernels_nvidia_kernel_paged_attention
     llm_kernels_nvidia_kernel_embedding llm_kernels_nvidia_kernel_tokenweave

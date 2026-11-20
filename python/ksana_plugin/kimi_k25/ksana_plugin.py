@@ -218,7 +218,7 @@ class KsanaPlugin:
             torch.cuda.set_device(self.device)
 
         self.mm_encoder = None
-        self.multimodal_cache = None
+        self.embedding_store = None
         self.default_max_pixels = None
         self.enable_fast_image_processor = False
         self.cache_hits = 0
@@ -237,7 +237,7 @@ class KsanaPlugin:
                     "from plugin_model configuration."
                 )
 
-            self.multimodal_cache = kwargs.get("multimodal_cache", None)
+            self.embedding_store = kwargs.get("embedding_store", None)
             self.model_path = kwargs["model_path"]
             with open(kwargs["config_file"], encoding="utf-8") as config_file:
                 plugin_options = yaml.safe_load(config_file).get("model_spec", {}).get("plugin_model", {})
@@ -373,34 +373,8 @@ class KsanaPlugin:
             "KIMI_MM_CACHE "
             f"hits={hits} misses={misses} total_hits={total_hits} "
             f"total_misses={total_misses} "
-            f"bytes={self.multimodal_cache.size()}"
+            f"bytes={self.embedding_store.size()}"
         )
-
-    def _concatenate_media_embeds(
-        self, media_embeds: List[torch.Tensor]
-    ) -> torch.Tensor:
-        """Concatenate CPU embeddings while preserving pinned output memory."""
-        if len(media_embeds) == 1:
-            embeds = media_embeds[0]
-            if self.device.type == "cuda" and not embeds.is_pinned():
-                return embeds.pin_memory()
-            return embeds
-        output_shape = (
-            sum(embeds.shape[0] for embeds in media_embeds),
-            *media_embeds[0].shape[1:],
-        )
-        output = torch.empty(
-            output_shape,
-            dtype=media_embeds[0].dtype,
-            device="cpu",
-            pin_memory=self.device.type == "cuda",
-        )
-        offset = 0
-        for embeds in media_embeds:
-            next_offset = offset + embeds.shape[0]
-            output[offset:next_offset].copy_(embeds)
-            offset = next_offset
-        return output
 
     def encode(self, inputs: Dict) -> Dict:
         """Run the vision encoder. ``inputs`` carries ``pixel_values`` / ``grid_thws``."""
@@ -409,7 +383,7 @@ class KsanaPlugin:
         pixel_values = inputs["pixel_values"]
         grid_thws = inputs["grid_thws"]
         cache_keys = inputs.get("media_cache_keys")
-        if self.multimodal_cache is None or cache_keys is None:
+        if self.embedding_store is None or cache_keys is None:
             return {"embeds": self._encode_uncached(pixel_values, grid_thws)}
         patch_counts = [
             int(grid[0]) * int(grid[1]) * int(grid[2])
@@ -426,14 +400,13 @@ class KsanaPlugin:
                 f"grid patch count ({sum(patch_counts)})."
             )
         pixel_chunks = torch.split(pixel_values, patch_counts, dim=0)
-        media_embeds = [None] * len(cache_keys)
-        missing_indices = []
-        for index, cache_key in enumerate(cache_keys):
-            cached_result = self.multimodal_cache.get(cache_key)
-            if cached_result is None:
-                missing_indices.append(index)
-            else:
-                media_embeds[index] = cached_result["embeds"]
+        token_counts = [(int(grid[1]) // 2) * (int(grid[2]) // 2) for grid in grid_thws.tolist()]
+        values, missing_indices = self.embedding_store.acquire(
+            cache_keys,
+            [(count, self.text_hidden_size) for count in token_counts],
+            dtype=self.precision,
+        )
+        media_embeds = [value["embeds"] for value in values]
         if missing_indices:
             missing_pixels = torch.cat(
                 [pixel_chunks[index] for index in missing_indices], dim=0
@@ -457,16 +430,13 @@ class KsanaPlugin:
                 missing_embeds, missing_token_counts, dim=0
             )
             for index, embeds in zip(missing_indices, split_embeds):
-                contiguous_embeds = embeds.contiguous()
-                media_embeds[index] = contiguous_embeds
-                self.multimodal_cache.put(
-                    cache_keys[index], {"embeds": contiguous_embeds}
-                )
+                media_embeds[index].copy_(embeds)
+                self.embedding_store.put(cache_keys[index], {"embeds": media_embeds[index]})
         self._record_cache_access(
             hits=len(cache_keys) - len(missing_indices),
             misses=len(missing_indices),
         )
-        return {"embeds": self._concatenate_media_embeds(media_embeds)}
+        return {"media_embeds": media_embeds}
 
     # ----------------------------------------------------------- preprocessing
     def _install_max_pixels_support(self) -> None:
@@ -989,27 +959,33 @@ class KsanaPlugin:
         return expanded, vision_srt
 
     def _scatter_embeds(self, encode_output, vision_srt, num_tokens_list):
-        """Split the concatenated encoder output into one tensor per media span."""
+        """Return one read-only shared EmbeddingStore view per media span (do not mutate in-place)."""
         if not num_tokens_list:
             return []
-        if not encode_output or "embeds" not in encode_output or encode_output["embeds"] is None:
-            raise RuntimeError("Vision encoder returned no embeddings for media input.")
-        embeds = encode_output["embeds"]
-        if not isinstance(embeds, torch.Tensor) or embeds.ndim != 2 or embeds.device.type != "cpu":
-            raise RuntimeError("Vision refit embeddings must be a rank-2 CPU tensor.")
-        if embeds.dtype != self.precision or embeds.shape[1] != self.text_hidden_size:
-            raise RuntimeError("Vision refit embedding dtype or hidden size does not match the text model.")
         if len(vision_srt) != len(num_tokens_list):
             raise RuntimeError("Vision refit positions and lengths are not aligned.")
-        expected_tokens = sum(num_tokens_list)
-        actual_tokens = embeds.shape[0]
-        if actual_tokens != expected_tokens:
-            raise RuntimeError(
-                f"Vision embedding token count ({actual_tokens}) does not match "
-                f"refit token count ({expected_tokens})."
-            )
-        per_media = torch.split(embeds, num_tokens_list, dim=0)
-        return [t.contiguous() for t in per_media]
+
+        def checked(embeds, expected_tokens):
+            if not isinstance(embeds, torch.Tensor) or embeds.ndim != 2 or embeds.device.type != "cpu":
+                raise RuntimeError("Vision refit embeddings must be a rank-2 CPU tensor.")
+            if embeds.dtype != self.precision or embeds.shape[1] != self.text_hidden_size:
+                raise RuntimeError("Vision refit embedding dtype or hidden size does not match the text model.")
+            if embeds.shape[0] != expected_tokens:
+                raise RuntimeError(
+                    f"Vision embedding token count ({embeds.shape[0]}) does not match "
+                    f"refit token count ({expected_tokens})."
+                )
+            return embeds.contiguous()
+
+        if encode_output and "media_embeds" in encode_output:
+            per_media = encode_output["media_embeds"]
+            if len(per_media) != len(num_tokens_list):
+                raise RuntimeError("Vision refit positions and lengths are not aligned.")
+            return [checked(tensor, count) for tensor, count in zip(per_media, num_tokens_list)]
+        if not encode_output or "embeds" not in encode_output or encode_output["embeds"] is None:
+            raise RuntimeError("Vision encoder returned no embeddings for media input.")
+        embeds = checked(encode_output["embeds"], sum(num_tokens_list))
+        return list(torch.split(embeds, num_tokens_list, dim=0))
 
     @staticmethod
     def _write_to_ksana_input(

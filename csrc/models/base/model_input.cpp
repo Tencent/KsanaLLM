@@ -21,6 +21,7 @@
 #include "models/base/cp_coordinator.h"
 #include "models/base/gather_index_builder_interface.h"
 #include "models/base/layer_creation_context.h"
+#include "multimodal/embedding_device_copy.h"
 #include "profiler/profile_event.h"
 #include "runtime/fast_path_controller.h"
 #include "runtime/prompt_score.h"
@@ -1092,9 +1093,8 @@ void ModelInput::PrepareDeepstack(const std::vector<ForwardRequest>& forward_req
             KLLM_CHECK(embed_tensor.shape.size() == 2 && embed_tensor.shape[1] == hidden_size);
             const size_t row_bytes = hidden_size * embed_tensor.GetDTypeSize();
             Tensor& gpu_tensor = deepstack_data.layer_embeds[layer_idx];
-            MemcpyAsync(reinterpret_cast<uint8_t*>(gpu_tensor.GetPtr<void>()) + dst_row * row_bytes,
-                        reinterpret_cast<const uint8_t*>(embed_tensor.GetPtr<void>()) + src_row * row_bytes,
-                        slice.keep_tokens * row_bytes, MEMCPY_HOST_TO_DEVICE, context_->device->GetD2HStream());
+            CopyEmbeddingToDevice(gpu_tensor.GetPtr<uint8_t>() + dst_row * row_bytes, embed_tensor, src_row * row_bytes,
+                                  slice.keep_tokens * row_bytes, context_->device->GetD2HStream());
           }
           kept_rows += slice.keep_tokens;
         }

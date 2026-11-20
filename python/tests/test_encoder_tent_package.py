@@ -172,7 +172,7 @@ def test_python_copier_excludes_deleted_module_bytecode_and_keeps_source_resourc
 
 
 @pytest.mark.parametrize('cuda,glibc,explicit,expected', [
-    (True, True, None, True), (True, False, None, False), (False, True, None, False),
+    (True, True, None, False), (True, False, None, False), (False, True, None, False),
     (True, True, False, False), (True, False, True, None),
 ])
 def test_cmake_tent_default_respects_capability_and_explicit_choice(tmp_path, cuda, glibc, explicit, expected):

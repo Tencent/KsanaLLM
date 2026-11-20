@@ -98,7 +98,7 @@ def pre_configure_cuda():
         # ranks >= 1, and as bogus cudaGetDeviceCount() warnings.
         logger.warning(
             "Ignoring ENCODER_GPU=%s outside an encoder process (stale env?); "
-            "using model_spec.plugin_model.encoder.llm_gpu instead.", encoder_gpu)
+            "using setting.multimodal.llm_gpu instead.", encoder_gpu)
         os.environ.pop("ENCODER_GPU", None)
 
     config_file = None

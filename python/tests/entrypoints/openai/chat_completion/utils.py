@@ -61,10 +61,11 @@ class Timing:
 
 
 class Output:
-    def __init__(self, text, *, cached_tokens=0, logprobs=None):
+    def __init__(self, text, *, cached_tokens=0, embedding_cache_hit_count=0, logprobs=None):
         self.output_tokens = [[ord(char) for char in text]]
         self.logprobs = logprobs
         self.prefix_cache_hit_tokens = cached_tokens
+        self.embedding_cache_hit_count = embedding_cache_hit_count
         self.input_tokens = [1, 2]
         self.finish_status = Status()
 
@@ -214,6 +215,7 @@ async def full_response(
     timing=None,
     prompt_tokens=3,
     cached_tokens=0,
+    embedding_cache_hit_count=0,
     logprobs=None,
 ):
     if not isinstance(serving, KsanaOpenAIServingChat):   # v2: through the public entry point
@@ -226,6 +228,7 @@ async def full_response(
                 Output(
                     text,
                     cached_tokens=cached_tokens,
+                    embedding_cache_hit_count=embedding_cache_hit_count,
                     logprobs=logprobs,
                 ),
                 timing or Timing(),

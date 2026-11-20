@@ -8,8 +8,10 @@ file(GLOB_RECURSE torch_op_SRCS
 list(FILTER torch_op_SRCS EXCLUDE REGEX ".*test.cpp")
 message(STATUS "torch_op_SRCS: ${torch_op_SRCS}")
 
-add_library(torch_serving SHARED ${torch_op_SRCS} ${host_stub_SRCS})
+add_library(torch_serving SHARED ${torch_op_SRCS} ${host_stub_SRCS}
+  ${PROJECT_SOURCE_DIR}/csrc/multimodal/native_encoder_binding.cpp)
 if(WITH_CUDA)
+  target_sources(torch_serving PRIVATE ${PROJECT_SOURCE_DIR}/csrc/multimodal/vision_op.cpp)
   target_link_libraries(torch_serving PRIVATE ${TORCH_PYTHON_LIBRARY})
 endif()
 
@@ -168,10 +170,10 @@ endif()
 # 绑定单测与 serving_op_test 使用相同的 cpp_test 入口，随 WITH_TESTING 构建和运行。
 cpp_test(serving_op_test SRCS ${PROJECT_SOURCE_DIR}/csrc/torch_op/serving_op_test.cpp DEPS torch_serving runtime utils)
 cpp_test(native_encoder_binding_test
-  SRCS ${PROJECT_SOURCE_DIR}/csrc/torch_op/native_encoder_binding_test.cpp
-  DEPS torch_serving runtime utils encoder_client)
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/multimodal/native_encoder_binding_test.cpp
+  DEPS torch_serving runtime utils encoder_client cppzmq)
 if(WITH_CUDA)
-  cpp_test(vision_op_test SRCS ${PROJECT_SOURCE_DIR}/csrc/torch_op/vision_op_test.cpp DEPS torch_serving runtime utils)
+  cpp_test(vision_op_test SRCS ${PROJECT_SOURCE_DIR}/csrc/multimodal/vision_op_test.cpp DEPS torch_serving runtime utils)
 endif()
 if(WITH_TESTING)
   execute_process(COMMAND ${PYTHON_EXECUTABLE} -c "import sysconfig; print(sysconfig.get_path('purelib'))"

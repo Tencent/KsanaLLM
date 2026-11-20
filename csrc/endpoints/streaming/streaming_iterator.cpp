@@ -84,6 +84,7 @@ bool StreamingIterator::AddOutput(ksana_llm::KsanaPythonOutput& ksana_python_out
     prefix_cache_hit_tokens_ = request_->prefix_cache_hit_tokens;
   }
   ksana_python_output.prefix_cache_hit_tokens = prefix_cache_hit_tokens_;
+  ksana_python_output.embedding_cache_hit_count = request_->embedding_cache_hit_count;
 
   for (size_t i = 0; i < request_->output_group.size(); i++) {
     OutputTuple& output = request_->output_group[i];
@@ -145,6 +146,7 @@ void StreamingIterator::SnapshotTimestamps(ksana_llm::KsanaPythonOutput& ksana_p
   // Prefix-cache hit from the Request member (single source of truth). Draft stats still come
   // from the req_ctx side-channel (written by the runtime per accepted draft batch).
   ksana_python_output.prefix_cache_hit_tokens = request_->prefix_cache_hit_tokens;
+  ksana_python_output.embedding_cache_hit_count = request_->embedding_cache_hit_count;
   if (request_->req_ctx) {
     if (request_->req_ctx->count("mtp_hit_tokens")) {
       ksana_python_output.draft_hit_tokens = std::stoi(request_->req_ctx->at("mtp_hit_tokens"));

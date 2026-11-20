@@ -182,5 +182,19 @@ def test_normal_close_retires_peer_then_registration_and_mapping(writer):
 def test_invalid_transports_do_not_import_sdk(writer, monkeypatch, transport):
     value, _, _ = writer
     monkeypatch.setattr(worker, 'load_tent', lambda: pytest.fail('must not import SDK'))
-    with pytest.raises(ValueError, match='shmem/tent'):
+    with pytest.raises(ValueError, match='shmem/zmq/tent'):
         value.register(dict(id='old', transport=transport))
+
+
+def test_zmq_output_needs_no_shared_mapping_or_tent(writer, monkeypatch):
+    value, engine, cuda_events = writer
+    monkeypatch.setattr(worker, 'load_tent', lambda: pytest.fail('ZeroMQ must not load TENT'))
+    value.register(dict(id='remote', transport='zmq', name='not-on-this-host', bytes=4096))
+    span = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4)
+    target = dict(arena='remote', offset=64, length=16, shape=[2, 4], dtype='bf16')
+    notifications, _ = value.write([span], [dict(id=7, client=b'caller', target=target)], 'batch',
+                                    SimpleNamespace(synchronize=lambda: None))
+    assert notifications == [] and not engine.events and not cuda_events
+    metadata, payload = value.payloads[0]
+    assert metadata == dict(id=7, client=b'caller', offset=64, length=16)
+    assert bytes(payload) == bytes(span.view(torch.uint8).numpy())

@@ -1,16 +1,16 @@
 # DeepSeek-V4.1 Native Encoder 架构与 ViT 优化设计方案
 
-> 基线提交：`7956bb1fd2fe843844aa275ade68c424a49532cb`（MR !73）
+> 多模态输出、缓存和所有权统一由纯 C++ EmbeddingStore 管理。
 
 ## 1. 背景与适用范围
 
-图像解码、网格规划与视觉编码需要不同的计算资源。本实现把 CPU 图像准备和 GPU 视觉模型分到独立进程，由 C++ 客户端负责协议通信、输出内存和视觉结果缓存。LLM 调用端保留读取图片、规划占位 Token 和提交请求；异步路径将准备与结果等待放到工作线程，编码成功后才提交 LLM 推理。
+图像解码、网格规划与视觉编码需要不同的计算资源。本实现把 CPU 图像准备和 GPU 视觉模型分到独立进程，由 C++ 客户端负责协议通信，由 EmbeddingStore 统一拥有输出内存和视觉结果缓存。LLM 调用端保留读取图片、规划占位 Token 和提交请求；异步路径将准备与结果等待放到工作线程，编码成功后才提交 LLM 推理。
 
 ### 1.1 职责边界与兼容策略
 
 - **C++ 与 Python 职责解耦**：
-  - C++ 核心层（[`csrc/encoder/`](../../../csrc/encoder/)）负责 ZMQ 协议收发、共享输出池管理与 Embedding LRU 缓存，本身不依赖 Torch、Python 或 CUDA 运行时。可选 TENT 接收器通过单独的 wrapper 链接 SDK。
-  - PyBind 绑定层（[`csrc/torch_op/native_encoder_binding.cpp`](../../../csrc/torch_op/native_encoder_binding.cpp)）负责输入适配、GIL 边界管理与最终 Host Tensor 组装。
+  - C++ 核心层位于 [`csrc/multimodal/`](../../../csrc/multimodal/)。`embedding_store.h/.cpp` 管理共享内存、空闲区间、缓存和所有权；编码客户端处理持久连接与协议；TENT 适配条件编译。
+  - [`InferenceService`](../../../csrc/service/inference_service.h) 持有 EmbeddingStore；同机 Executor 仅持有映射缓存，不单独分配 embedding 池。Python 通过同目录的绑定调用 C++ 实现。
   - Python 层（[`python/ksana_encoder/`](../../../python/ksana_encoder/)、[`python/ksana_plugin/deepseek_v41/`](../../../python/ksana_plugin/deepseek_v41/)）保留模型权重加载、并行编排与图像几何切分规则。
 - **旧版插件服务兼容**：
   - 原 `EncoderServer` 实现完整迁移至 [`python/ksana_encoder/plugin_server.py`](../../../python/ksana_encoder/plugin_server.py)，保留旧通信协议与业务逻辑不变。
@@ -26,42 +26,18 @@
 
 ```mermaid
 flowchart TB
-  subgraph LLM["LLM 服务进程 (serving_server.py)"]
-    Caller["caller.py<br/>有界CPU线程池: 读图 / SHA256 / 网格规划 / Plan LRU"]
-    PyBind["native_encoder_binding.cpp<br/>PyBind边界 / GIL管理 / Tensor拷贝组装"]
-    Client["encoder_client.cpp<br/>C++ I/O线程 / Embedding LRU + Inflight合并"]
-    Pool["output_buffer_pool.cpp<br/>64B对齐输出池 (SHM Arena / TENT接收区)"]
-  end
-
-  subgraph Coord["Native Encoder CPU 协调进程 (service.py)"]
-    Svc["service.py<br/>单I/O线程状态机 / 协议校验 / 有界CPU图像预处理"]
-    Sched["scheduler.py<br/>就绪图像有限FIFO窗口 / N*(N+1)负载估算分发"]
-    ShmStage["RGB uint8 共享内存暂存区 + 执行计划"]
-  end
-
-  subgraph Worker["独立 GPU Worker 进程组 (worker.py)"]
-    Adapter["encoder_adapter.py / vision_backend.py<br/>DP / TP / CP (Ulysses) 并行编排"]
-    TorchOp["vision_op.cpp<br/>Tensor连续性/设备/形状校验 & Stream/BLAS透传"]
-    Wrapper["vision_kernel_wrapper.cpp<br/>纯指针算子封装 (隔离Python/Torch对象)"]
-    Kernels["3rdparty/LLM_kernels/.../vision<br/>pixels.cu / pointwise.cu"]
-    FA3["独立 flash_attn_3 依赖<br/>多图变长注意力"]
-  end
-
-  Caller -->|"提交原图bytes与图像哈希"| PyBind
-  PyBind --> Client
-  Client -->|"ZMQ + MessagePack 请求"| Svc
-  Svc -->|"CPU 准备完成"| ShmStage
-  Svc -->|"消费 queue + pipe 完成事件"| Sched
-  Sched -->|"ZMQ 派发计划与共享内存名"| Adapter
-  ShmStage -->|"Worker 映射 RGB"| Adapter
-  Adapter --> TorchOp --> Wrapper --> Kernels
-  Adapter --> FA3 --> Adapter
-  Kernels -->|"中间视觉特征"| Adapter
-  Adapter -->|"SHM 异步D2H 或 TENT Write+通知"| Pool
-  Pool --> Client
-  Svc -->|"done / 完成状态"| Client
-  Client -->|"确认输出完成后唤醒等待方"| PyBind
-  PyBind -->|"填充已创建的新 KsanaPythonInput"| Caller
+  EncoderServer["EncoderServer：图像准备与 GPU 编码"]
+  Client["C++ EncoderClient：持久连接与完成事件"]
+  EmbeddingStore["C++ EmbeddingStore：共享内存、缓存、数据所有权"]
+  InferenceService["C++ InferenceService"]
+  Plugin["Python 插件：模型处理与 C++ 绑定调用"]
+  Executor["Executor：本进程映射、CUDA 注册、直接 H2D"]
+  InferenceService -->|"持有"| EmbeddingStore
+  EncoderServer -->|"共享内存直接写入"| EmbeddingStore
+  EncoderServer -->|"ZeroMQ TCP 数据帧 / 可选 TENT"| Client
+  Client -->|"写入完成后发布引用"| EmbeddingStore
+  Plugin -->|"put / get"| EmbeddingStore
+  EmbeddingStore -->|"调度只传描述"| Executor
 ```
 
 ### 2.1 请求处理与线程模型
@@ -69,8 +45,8 @@ flowchart TB
 1. **LLM 调用端（[`python/ksana_encoder/caller.py`](../../../python/ksana_encoder/caller.py)）**：
    - 使用有界 CPU 线程池读取原图字节、计算 SHA256、解析图像头以规划网格与占位 Token（含内容相关的多模态 Prefix Cache 占位符）。
    - 正在准备的请求数与准备阶段图像字节总量均受配置上限保护，限制调用端并发准备的内存需求；这些上限不代表整个服务的总内存预算。
-2. **C++ 客户端与 PyBind 层（[`csrc/torch_op/native_encoder_binding.cpp`](../../../csrc/torch_op/native_encoder_binding.cpp)、[`csrc/encoder/encoder_client.cpp`](../../../csrc/encoder/encoder_client.cpp)）**：
-   - `libtorch_serving.NativeEncoderClient` 承接 Python 请求，`EncoderClient` 独立 I/O 线程通过 MessagePack/ZMQ 与协调进程通信。
+2. **C++ 客户端与 PyBind 层（[`csrc/multimodal/native_encoder_binding.cpp`](../../../csrc/multimodal/native_encoder_binding.cpp)、[`csrc/multimodal/encoder_client.cpp`](../../../csrc/multimodal/encoder_client.cpp)）**：
+   - `libtorch_serving.NativeEncoderClient` 承接 Python 请求，`EncoderClient` 独立 I/O 线程通过 MessagePack/ZeroMQ 与协调进程通信。
    - Python 的 `NativeEncoderRequest.wait()` 释放 GIL 等待结果；提交时已创建新的 `KsanaPythonInput`，等待成功后只向这个输入应用一次结果。原输入的 embedding 不被复制或修改。
 3. **CPU 协调进程（[`python/ksana_encoder/service.py`](../../../python/ksana_encoder/service.py)）**：
    - 仅由单个 I/O 线程修改会话与调度状态；有界 CPU 图像预处理完成后通过 `queue + pipe` 事件通知唤醒 I/O 线程。
@@ -81,42 +57,45 @@ flowchart TB
    - `max_batch_patches` 作为批处理调优软阈值：超长单图仍允许单独成批发送，不作为准入拒绝条件。
 5. **GPU Worker 与算子四层下沉（[`python/ksana_encoder/worker.py`](../../../python/ksana_encoder/worker.py)）**：
    - 模型图片处理规则位于 [`encoder_adapter.py`](../../../python/ksana_plugin/deepseek_v41/encoder_adapter.py)，native 路径的 GPU 视觉模型权重由 Worker 进程持有；CPU 协调服务只加载模型配置和图片处理规则。
-   - 算子调用路径：[`vision_backend.py`](../../../python/ksana_plugin/deepseek_v41/vision_backend.py) $\rightarrow$ [`csrc/torch_op/vision_op.cpp`](../../../csrc/torch_op/vision_op.cpp)（校验 CUDA、对象类型、dtype、shape、contiguous、同设备、内存重叠与索引范围，借用 PyTorch 当前 CUDA stream 与 cuBLAS handle）$\rightarrow$ [`csrc/kernels/nvidia/vision_kernel_wrapper.cpp`](../../../csrc/kernels/nvidia/vision_kernel_wrapper.cpp)（纯裸指针算子封装，不负责 Python/Torch 对象）$\rightarrow$ [`3rdparty/LLM_kernels/csrc/kernels/nvidia/vision/`](../../../3rdparty/LLM_kernels/csrc/kernels/nvidia/vision/)。
+   - 算子调用路径：[`vision_backend.py`](../../../python/ksana_plugin/deepseek_v41/vision_backend.py) $\rightarrow$ [`csrc/multimodal/vision_op.cpp`](../../../csrc/multimodal/vision_op.cpp)（校验 CUDA、对象类型、dtype、shape、contiguous、同设备、内存重叠与索引范围，借用 PyTorch 当前 CUDA stream 与 cuBLAS handle）$\rightarrow$ [`csrc/multimodal/vision_kernel_wrapper.cpp`](../../../csrc/multimodal/vision_kernel_wrapper.cpp)（纯裸指针算子封装，不负责 Python/Torch 对象）$\rightarrow$ [`3rdparty/LLM_kernels/csrc/kernels/nvidia/vision/`](../../../3rdparty/LLM_kernels/csrc/kernels/nvidia/vision/)。
 
 ---
 
-## 3. 请求流转、内存所有权与多级缓存
+## 3. 请求流转与 EmbeddingStore
 
-### 3.1 内存拷贝边界与所有权隔离
-输入字节、输出池、缓存和模型输入分别持有自己的存储，保留以下拷贝：
+### 3.1 一份数据与使用权
 
-- **主要拷贝位置**：
-  1. Python 原图 `bytes` 提交至 C++ 客户端时拷贝一次；
-  2. GPU Worker 编码完成后将 BF16 视觉 Span 执行 D2H 传输；
-  3. C++ Embedding LRU 缓存写入时保存独立副本；
-  4. PyBind 成功绑定结果时，将输出池数据 `memcpy` 到新建的 KsanaLLM Host `Tensor`（`embedding_tensors`）。
-- **生命周期与并发约束**：
-  - [`csrc/encoder/output_buffer_pool.cpp`](../../../csrc/encoder/output_buffer_pool.cpp) 按 64 字节对齐分配区间，由共享 owner 持有区间生命周期；区间全部归还后可复用，远端注销确认后才能解除共享内存名称。
-  - 生成的新 `KsanaPythonInput` 与缓存区 owner 互相独立，不复用原输入对象的 embedding 字段。
-  - `submit` 当前仍持有 GIL，`wait` 期间释放 GIL 且保证结果仅应用一次。
-- **取消、故障隔离与关闭序**：
-  - 逻辑取消不强杀正在执行的 GPU 任务；当存在 Inflight 共享等待方时，单请求取消不影响其余请求接收结果。
-  - 未确认远端写入结束的输出区间在失败路径上会被隔离保留至进程退出，防止异步残留写入污染后续分配。
-  - `close()` 严格按序执行：先停止 `caller.py` 新请求准入，再关闭 C++ Client 与自有协调子进程，最后等待 CPU 线程池清理（已运行中的 CPU 任务会等待完成，属非严格有界退出）。
+EmbeddingStore 用一份共享内存池管理逐媒体输出。编码前预留空间，实际写入完成后发布结果；缓存索引和请求持有同一 allocation，不再复制缓存数据。容量通过 `setting.multimodal.cache_size_gb` 配置，默认 1.0，单位 GB（1024³ 字节），支持小数。空间不足先淘汰无使用者的缓存对象，再等待请求释放；批量编码一次预留整批逐媒体区域，不因保留一张图片占用整批数据。
 
-图像网格决定最终 Token 数。若下采样后网格为高 `H`、宽 `W`，视觉 Span 的行数为 `H * (W + 1) + 2`：每行包含 `W` 个图像特征和一个换行向量，首尾各一个向量。调用端先展开占位 Token，服务端复核图像计划，GPU 输出必须与该计划的形状和字节数一致。
+`setting.multimodal.enable_cache` 默认开启；关闭缓存仍保留共享传输和在途请求所有权。DeepSeek、Kimi 插件通过 `acquire(keys, shapes)` 一次取得缓存命中及未命中输出的预留区域，完成写入后再 `put` 发布缓存。
 
-输入长度沿用 OpenAI 接口的上下文预校验与 C++ LLM admission 的最终校验。Native Encoder 负责图片规划与特征编码，不读取引擎输入上限配置。
+旧 `model_spec.plugin_model` / `multimodal_embedding_cache` 下的独立缓存容量与开关配置已统一迁移至 `setting.multimodal.{cache_size_gb, enable_cache}`。当在途请求锁定的内存暂满时，`acquire` / `WaitAllocate` 会阻塞等待前序请求释放背压；单请求字节数超过池总容量则立即失败返回，不会无限挂起。
 
-### 3.2 多级缓存与输出传输机制对比
+插件的 `put/get` 结果为平铺字典，字段支持 Tensor、Tensor 列表和标量元数据；Tensor 列表用于 Qwen3 的 `deepstack_features`。缓存保存 C++ Tensor 所有者，`__zmq_frames__` 仅由输入字典持有，不进入缓存。
 
-| 维度 / 组件 | 实现位置 | 核心机制与作用 | 约束与边界条件 |
-| :--- | :--- | :--- | :--- |
-| **Plan LRU 缓存** | [`caller.py`](../../../python/ksana_encoder/caller.py) | 缓存原图哈希对应的图像头解析与网格规划结果，规避重复 CPU 图像头解析 | 仅缓存几何规划元数据，不缓存像素或视觉特征 |
-| **Embedding LRU + Inflight 合并** | [`encoder_client.cpp`](../../../csrc/encoder/encoder_client.cpp) | 在固定模型/处理器会话内，按图像 SHA256 和输出行数缓存最终 BF16 视觉 Span（预算由 `multimodal_cache_size` 控制），合并同图并发请求 | 缓存写入复制为独立存储；绑定层复制到新输入Tensor，请求不持有输出池区间 |
-| **多模态 Prefix Cache 身份** | [`mm_prefix_cache.py`](../../../python/ksana_plugin/mm_prefix_cache.py) | 将图像内容哈希映射为特定的占位 Pad Token 序列，作为 LLM Prefix Cache 匹配身份 | 与 Embedding LRU 非同一缓存，仅提供 Token 级身份标识，不传输 KV Cache |
-| **SHM 输出传输（默认同机）** | [`output_buffer_pool.cpp`](../../../csrc/encoder/output_buffer_pool.cpp) | 同机自有服务默认采用 `shmem`，客户端维护默认 1 GiB 共享内存 Arena，NVIDIA 异步 D2H 写入锁页共享映射；昆仑通过 Torch 同步复制写入 | NVIDIA 登记时锁页整块 Arena；昆仑不直接加载系统 libcudart |
-| **TENT 输出传输（默认外部服务）** | [`encoder_tent_wrapper.cpp`](../../../csrc/encoder/encoder_tent_wrapper.cpp) | 配置外部地址时默认采用 `tent`（可显式配置覆盖）：经 Staging 缓冲区执行 `WRITE` 并发送显式通知 | 成功输出需等待 `done` 的写入完成确认，以及匹配 arena、peer、token、users 的全部通知；写入状态未知时严禁复用输出区间；用户需确保传输方式与部署拓扑匹配；昆仑当前仅支持同机 shmem |
+启用 native Encoder 或成功加载多模态插件时，服务初始化通过现有 `LoadModelRequest` 向本机 Executor 下发区域描述。各 Executor 在自己的模型加载完成后映射并注册整个 EmbeddingStore，由已有 `MappingCache` 保留到退出；所有 Executor 完成后服务才继续启动。注册失败沿用模型加载错误响应中止启动。未启用多模态时不提前建立或注册共享段。非 `tent` 路径在全部本机消费者完成映射后立即摘除 `/dev/shm` 目录项，运行期遭遇 `SIGKILL` 时由内核随最后一个映射退出自动释放 tmpfs 页；创建期持有独立 `flock` 句柄并在每次创建前扫描回收无主遗留段，兜底启动窗口强杀与 `tent` 保留场景。
+
+调度描述反序列化时建立 Tensor 映射，新请求进入 Executor 队列前确认 CUDA 注册，覆盖未在启动时登记的输入。后续调度增量沿用已有 Tensor，每步 forward 不再查找或注册 EmbeddingStore。
+
+Tensor 复制与视图传播外部所有者。Python 获得的 Torch Tensor 也保留 C++ 所有者，缓存返回值按只读约定使用。请求结束和执行完成机制负责保持异步复制期间的引用，第一版保守保留到请求结束，覆盖分段 prefill、重算和取消。取消和远端写入完成行为沿用已有机制。
+
+native 正常同机路径保留编码输出 D2H 和模型输入 H2D，缓存和调度均传引用。旧插件的 CPU 结果可复制一次到 EmbeddingStore；已经属于 EmbeddingStore 的 Torch 视图进入 Engine 时直接包装，不再次复制。辅助多模态 Tensor 保留各自类型和形状，元数据与 Tensor 数据分开表示。
+
+DeepSeek 插件在缓存前组装最终 embedding，与 native 的输出阶段一致。Kimi 以逐媒体视图交付，避免为了交付结果先拼接再切分。请求的 token 位置属于请求绑定，不保存在缓存对象中。
+
+旧 `HostMemoryPool` 和两套独立 embedding 缓存已经移除，普通主机 Tensor 使用已有 `HostAlloc/HostFree`，保持原有复用周期。EmbeddingStore 与 Mooncake Store 完全独立。
+
+### 3.2 输出传输
+
+| 传输 | 写入方式 | 后续读取 |
+| :--- | :--- | :--- |
+| 共享内存 | 同机默认 `shmem`；EncoderServer 映射 EmbeddingStore 的区域，NVIDIA 异步 D2H 写入，昆仑通过 Torch 同步复制写入 | 各 Executor 在本进程映射（NVIDIA 同时执行 CUDA 注册），直接 H2D |
+| ZeroMQ TCP | 外部服务默认 `zmq`；复用持久连接，发送元数据与原始 Tensor 帧，接收端落入 EmbeddingStore | 与共享内存路径相同 |
+| TENT | 显式配置 `tent` 并启用编译开关，写入目标主机的 EmbeddingStore（昆仑当前仅支持同机 `shmem`） | 与共享内存路径相同 |
+
+常规 ZeroMQ 接收接口内部有从消息缓冲到目标区域的一次复制，不将该路径标为接收零拷贝。跨机数据落在目标 InferenceService 的本地 EmbeddingStore，不额外启动接收服务。多模态前缀缓存的 token 身份与 embedding 数据缓存是不同用途，保留现有 token 身份机制。
+
+图像网格决定最终 token 数。DeepSeek 下采样后网格为高 H、宽 W 时，最终输出行数为 `H * (W + 1) + 2`，包含首尾和逐行换行向量。输入长度沿用 OpenAI 接口的上下文预校验与 C++ LLM admission 的最终校验；Native Encoder 负责图片规划与特征编码，不读取引擎输入上限配置。
 
 ---
 
@@ -187,10 +166,10 @@ ViT Encoder 与 LLM 的 SWA encoder replay 是不同组件。后者用于 prefil
 
 | 配置项 / 构建宏 | 规则说明与唯一示例值（[`examples/ksana_llm_deepseek_v41_native.yaml`](../../../examples/ksana_llm_deepseek_v41_native.yaml)） | 校验与互斥约束 |
 | :--- | :--- | :--- |
-| **配置固定与覆盖** | `EncoderConfig` 固定有效配置，Native CLI 调用 `parse_service_config`；普通 CLI 显式传参覆盖 YAML；示例使用唯一 Native 配置 | `--config-json` 快照不能与其他 CLI 配置混用；遇到未知字段或非法并行度在启动前直接报错 |
+| **配置固定与覆盖** | `EncoderConfig` 固定有效配置，Native CLI 调用 `parse_service_config`；普通 CLI 显式传参覆盖 YAML；示例使用唯一 Native 配置 | `--config-json` 快照不能与其他 CLI 配置混用；未知 YAML 字段忽略，非法并行度在启动前报错 |
 | **GPU 设备解析序** | 依次读取：`--gpus` $\rightarrow$ `encoder_gpu` $\rightarrow$ `ENCODER_GPU` $\rightarrow$ `KSANA_ENCODER_VISIBLE_DEVICES` $\rightarrow$ `CUDA_VISIBLE_DEVICES` | 示例选用 8 卡并与 LLM 共享（`encoder_gpu: 0,1,2,3,4,5,6,7`、同样的 `llm_gpu` 列表），并行度 `D8/T1/C1` |
 | **服务与批处理参数** | 示例配置 `output_transport: shmem`、`cpu_workers: 8`、`max_batch_images: 8`、`max_batch_patches: 32768`、`enable_fast_image_decode: true` | `endpoint` 与 `host`/`port` 互斥；示例中 `model_dir` 为待替换路径，`log_dir` 为 `./logs/cxxlog` |
-| **`WITH_ENCODER_TENT`** | 最终定义于 [`csrc/CMakeLists.txt`](../../../csrc/CMakeLists.txt)：仅在 `WITH_CUDA` 且 `glibc >= 2.35` 时默认 `ON`，其余默认 `OFF` | 显式 `ON` 遇到旧 `glibc` 直接报错；`ON` 时 [`csrc/encoder/CMakeLists.txt`](../../../csrc/encoder/CMakeLists.txt) 构建 wrapper 并链接 `mooncake_tent_embedded`，`OFF` 时使用 [`encoder_tent_wrapper_stub.cpp`](../../../csrc/encoder/encoder_tent_wrapper_stub.cpp)。[`setup.py`](../../../setup.py) 读取 `CMakeCache` 最终开关验证打包，不强制打开 |
+| **`WITH_ENCODER_TENT`** | 默认 `OFF`；显式 `ON` 才编译 [`encoder_tent_wrapper.cpp`](../../../csrc/multimodal/encoder_tent_wrapper.cpp) 的 TENT 实现 | 关闭后仍支持共享内存及 ZeroMQ TCP 多机输出；Mooncake Store 的编译配置独立 |
 
 ### 5.3 最小使用命令
 
@@ -228,7 +207,7 @@ python python/ksana_encoder/encoder_server.py \
 
 TPOT 按每请求 `(最后有效输出时间−首个有效输出时间)/(completion_tokens−1)` 求均值。优化输出 token 总数增加约6%，Avg TPOT下降约82%；P95为110.88/98.57ms，仍高于 XSGLang 的89.26ms。八卡优化效果未复测，原始数据、逐请求输出、配置和复算脚本保存在 KSAN-600 附件，实验过程不进入服务代码。
 
-当前实现保留公共 Tensor 和 EncoderClient 的基线行为：缓存保存独立副本，PyBind 将视觉特征复制到新建 HOST Tensor。恢复复制后，以相同四卡、权重和配置完整冷启动复测，500 条请求的 payload SHA256 与整理提交后的测试全部一致：
+在 KSAN-600 阶段性验收中，曾保留公共 Tensor 和 EncoderClient 的旧复制基线（缓存保存独立副本、PyBind 将视觉特征复制到新建 HOST Tensor）做对照；现已随 EmbeddingStore 重构统一收敛至共享内存免复制路径，NVIDIA 与昆仑均在 Engine 与同机 Executor 间传递 `EmbeddingReference` 共享视图（其余未验证共享 `mmap` 异步 H2D 的后端在 `SerializeTensor` 自动回退为 `HostAlloc` 字节流传输）。当时恢复复制后的相同四卡、权重和配置完整冷启动复测记录如下，500 条请求的 payload SHA256 与整理提交后的测试全部一致：
 
 | 实现 | Avg TPOT ms | P95 TPOT ms | Avg TTFT s | 输出 token/s | 输出 token 总数 |
 |---|---:|---:|---:|---:|---:|
@@ -247,7 +226,7 @@ TPOT 按每请求 `(最后有效输出时间−首个有效输出时间)/(comple
 ### 6.1 单元与算子测试覆盖
 
 - **Python 定向测试**：在 `7956bb1f` 提交上，入口拆分相关的 4 个测试文件（[`test_encoder_architecture.py`](../../../python/tests/test_encoder_architecture.py)、[`test_encoder_startup_compat.py`](../../../python/tests/test_encoder_startup_compat.py)、[`test_encoder_utils.py`](../../../python/tests/test_encoder_utils.py)、[`test_regressions.py`](../../../python/ksana_plugin/arc_hunyuan_video/tests/test_regressions.py)）共 159 项用例全部通过，且 Pylint / Flake8 检查通过。
-- **C++ 测试套件用途**：[`encoder_client_test.cpp`](../../../csrc/encoder/encoder_client_test.cpp) 覆盖客户端通信、缓存与输出池；[`native_encoder_binding_test.cpp`](../../../csrc/torch_op/native_encoder_binding_test.cpp) 覆盖 PyBind 绑定与生命周期；[`vision_op_test.cpp`](../../../csrc/torch_op/vision_op_test.cpp) 与 [`vision_test.cu`](../../../3rdparty/LLM_kernels/csrc/kernels/nvidia/vision/vision_test.cu) 覆盖 TorchOp 参数校验与 CUDA 算子数值一致性（这里记录测试用途，未在 `7956bb1f` 重复执行 C++ 测试）。
+- **C++ 测试套件用途**：[`encoder_client_test.cpp`](../../../csrc/multimodal/encoder_client_test.cpp) 覆盖客户端通信、缓存与输出池；[`native_encoder_binding_test.cpp`](../../../csrc/multimodal/native_encoder_binding_test.cpp) 覆盖 PyBind 绑定与生命周期；[`vision_op_test.cpp`](../../../csrc/multimodal/vision_op_test.cpp) 与 [`vision_test.cu`](../../../3rdparty/LLM_kernels/csrc/kernels/nvidia/vision/vision_test.cu) 覆盖 TorchOp 参数校验与 CUDA 算子数值一致性（这里记录测试用途，未在 `7956bb1f` 重复执行 C++ 测试）。
 - **阶段耗时观测**：CPU 阶段使用单调时钟，GPU 阶段使用 CUDA Events，并用 NVTX 标记 `CPU prep`、`queue`、`pack`、`h2d`、`pixels`、`vit`、`assemble`、`output` 各阶段耗时。
 
 定向测试可在源码环境复现：
@@ -268,5 +247,5 @@ python -m pytest --noconftest -q \
 
 ### 6.3 已知限制
 
-1. **并发与传输开销**：`submit` 当前仍持有锁与 GIL；TENT 发送方等待 WRITE 完成时使用 `sleep(0)` 轮询；SHM 默认 `1 GiB` Arena 整块锁页（Pin）成本较高。
+1. **并发与传输开销**：`submit` 当前仍持有锁与 GIL；TENT 发送方等待 WRITE 完成时使用 `sleep(0)` 轮询；多模态启动时对整个 EmbeddingStore 映射进行 CUDA 注册，开销随容量变化。
 2. **待补齐验证**：真实 Wheel 包端到端联调、昆仑 ViT TP/CP 与 TENT 传输。源码方式的昆仑 native 服务与 LLM TP4/TP8 共卡已验证。

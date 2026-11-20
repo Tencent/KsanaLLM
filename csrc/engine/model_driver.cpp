@@ -7,12 +7,16 @@
 #include <torch/csrc/autograd/python_variable.h>
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <exception>
+#include <limits>
 #include <vector>
 
 #include "batch_scheduler/global_cache_fetcher.h"
 #include "distributed/control_message.h"
 #include "ipc/functions/global_cache_query.h"
 #include "ipc/functions/global_cache_query_done.h"
+#include "multimodal/native_encoder_binding.h"
 #include "profiler/profile_event.h"
 #include "runtime/profile_metrics.h"
 #include "utils/logger.h"
@@ -84,7 +88,12 @@ Status ModelDriver::GetDeviceMemory(size_t* device_free, size_t* device_total) {
 
 Status ModelDriver::LoadWeight() { return ipc_func_wrapper_->LoadWeight(); }
 
-Status ModelDriver::LoadModel() { return ipc_func_wrapper_->LoadModel(); }
+Status ModelDriver::LoadModel() {
+  if (embedding_store_ && embedding_store_->IsInitialized()) {
+    ipc_func_wrapper_->SetEmbeddingStore(embedding_store_->Reference());
+  }
+  return ipc_func_wrapper_->LoadModel();
+}
 
 Status ModelDriver::ResetPipelineConfig(const PipelineConfig& pipeline_config) {
   return ipc_func_wrapper_->ResetPipelineConfig(pipeline_config);
@@ -264,69 +273,171 @@ Status ModelDriver::Stop() {
   return Status();
 }
 
-void ModelDriver::ConvertMultimodalEmbedding(std::shared_ptr<Request>& req) {
-  const std::vector<std::vector<float>>& embeddings = req->input_refit_embedding.embeddings;
-  const std::vector<std::vector<uint8_t>>& embedding_bytes = req->input_refit_embedding.embedding_bytes;
-  const std::vector<py::object>& embedding_pyobjects = req->input_refit_embedding.embedding_pyobjects;
-  const std::vector<py::object>& additional_pyobjects = req->input_refit_embedding.additional_pyobjects;
-  if (!embeddings.empty()) {
-    KLLM_LOG_DEBUG << "Converting multimodal embedding data from vector<float> to Tensor";
-    std::vector<Tensor>& embedding_tensors = req->input_refit_embedding.embedding_tensors;
-    embedding_tensors.resize(embeddings.size());
-    for (size_t i = 0; i < embeddings.size(); i++) {
-      const std::vector<float>& embedding = embeddings[i];
-      embedding_tensors[i] =
-          Tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, std::vector<size_t>{embedding.size()});
-      memcpy(embedding_tensors[i].GetPtr<void>(), embedding.data(), embedding_tensors[i].GetTotalBytes());
+Status ModelDriver::ConvertMultimodalEmbedding(std::shared_ptr<Request>& req) {
+  struct Copy {
+    Tensor* target;
+    DataType dtype;
+    std::vector<size_t> shape;
+    const void* source;
+  };
+  std::vector<Copy> copies;
+  const auto compute_copy_bytes = [](const Copy& copy, uint64_t* total_bytes) -> bool {
+    uint64_t bytes = GetTypeSize(copy.dtype);
+    if (bytes == 0 || copy.shape.empty()) {
+      return false;
     }
-  } else if (!embedding_bytes.empty()) {
-    KLLM_LOG_DEBUG << "Converting multimodal embedding data from vector<uint8_t> to Tensor";
-    DataType embedding_dtype;
-    if (const std::string& dtype_str = req->input_refit_embedding.embedding_dtype; dtype_str == "fp32") {
-      embedding_dtype = DataType::TYPE_FP32;
-    } else if (dtype_str == "fp16") {
-      embedding_dtype = DataType::TYPE_FP16;
-    } else if (dtype_str == "bf16") {
-      embedding_dtype = DataType::TYPE_BF16;
+    for (auto dimension : copy.shape) {
+      if (dimension == 0 || dimension > std::numeric_limits<uint64_t>::max() / bytes) {
+        return false;
+      }
+      bytes *= dimension;
+    }
+    *total_bytes = bytes;
+    return true;
+  };
+  const auto materialize = [&]() -> Status {
+    std::vector<uint64_t> sizes;
+    sizes.reserve(copies.size());
+    for (const auto& copy : copies) {
+      uint64_t bytes = 0;
+      if (!compute_copy_bytes(copy, &bytes)) {
+        return Status(RET_INVALID_ARGUMENT, "Invalid multimodal embedding tensor shape");
+      }
+      sizes.push_back(bytes);
+    }
+    try {
+      if (!embedding_store_) {
+        for (size_t i = 0; i < copies.size(); ++i) {
+          const auto& copy = copies[i];
+          *copy.target = Tensor(MemoryLocation::LOCATION_HOST, copy.dtype, copy.shape);
+          std::memcpy(copy.target->GetPtr<void>(), copy.source, sizes[i]);
+        }
+        return Status();
+      }
+      // Reserve a complete request before retaining any new allocation.
+      auto allocations = embedding_store_->WaitAllocate(sizes);
+      for (size_t i = 0; i < copies.size(); ++i) {
+        const auto& copy = copies[i];
+        const auto& allocation = allocations[i];
+        std::memcpy(allocation->Data(), copy.source, sizes[i]);
+        *copy.target =
+            Tensor::FromExternalMemory(MemoryLocation::LOCATION_HOST, copy.dtype, copy.shape, allocation->Data(),
+                                       allocation, std::make_shared<EmbeddingReference>(allocation->Reference()));
+      }
+    } catch (const std::exception& error) {
+      return Status(RET_INVALID_ARGUMENT, error.what());
+    }
+    return Status();
+  };
+  auto& refit = req->input_refit_embedding;
+  if (!refit.embeddings.empty()) {
+    refit.embedding_tensors.resize(refit.embeddings.size());
+    for (size_t i = 0; i < refit.embeddings.size(); ++i) {
+      const auto& embedding = refit.embeddings[i];
+      copies.push_back({&refit.embedding_tensors[i], DataType::TYPE_FP32, {embedding.size()}, embedding.data()});
+    }
+    Status status = materialize();
+    if (!status.OK()) {
+      refit.embedding_tensors.clear();
+      return status;
+    }
+    refit.embeddings.clear();
+  } else if (!refit.embedding_bytes.empty()) {
+    DataType dtype;
+    if (refit.embedding_dtype == "fp16") {
+      dtype = DataType::TYPE_FP16;
+    } else if (refit.embedding_dtype == "bf16") {
+      dtype = DataType::TYPE_BF16;
     } else {
-      embedding_dtype = DataType::TYPE_FP32;
-      KLLM_LOG_WARNING << fmt::format("Invalid input refit embedding dtype: {}, use fp32 instead.", dtype_str);
+      dtype = DataType::TYPE_FP32;
+      if (refit.embedding_dtype != "fp32") {
+        KLLM_LOG_WARNING << fmt::format("Invalid input refit embedding dtype: {}, use fp32 instead.",
+                                        refit.embedding_dtype);
+      }
     }
-    std::vector<Tensor>& embedding_tensors = req->input_refit_embedding.embedding_tensors;
-    embedding_tensors.resize(embedding_bytes.size());
-    for (size_t i = 0; i < embedding_bytes.size(); i++) {
-      const std::vector<uint8_t>& embedding = embedding_bytes[i];
-      embedding_tensors[i] = Tensor(MemoryLocation::LOCATION_HOST, embedding_dtype,
-                                    std::vector<size_t>{embedding.size() / GetTypeSize(embedding_dtype)});
-      memcpy(embedding_tensors[i].GetPtr<void>(), embedding.data(), embedding_tensors[i].GetTotalBytes());
+    const size_t elem_size = GetTypeSize(dtype);
+    for (const auto& embedding : refit.embedding_bytes) {
+      if (elem_size == 0 || embedding.empty() || embedding.size() % elem_size != 0) {
+        return Status(RET_INVALID_ARGUMENT, "Invalid multimodal embedding byte length");
+      }
     }
-  } else if (!embedding_pyobjects.empty() || !additional_pyobjects.empty()) {
-    KLLM_LOG_DEBUG << "Converting multimodal embedding data from py::object to Tensor";
-    std::vector<Tensor>& embedding_tensors = req->input_refit_embedding.embedding_tensors;
-    std::vector<Tensor>& additional_tensors = req->input_refit_embedding.additional_tensors;
-    embedding_tensors.resize(embedding_pyobjects.size());
-    additional_tensors.resize(additional_pyobjects.size());
+    refit.embedding_tensors.resize(refit.embedding_bytes.size());
+    for (size_t i = 0; i < refit.embedding_bytes.size(); ++i) {
+      const auto& embedding = refit.embedding_bytes[i];
+      copies.push_back({&refit.embedding_tensors[i], dtype, {embedding.size() / elem_size}, embedding.data()});
+    }
+    Status status = materialize();
+    if (!status.OK()) {
+      refit.embedding_tensors.clear();
+      return status;
+    }
+    refit.embedding_bytes.clear();
+  } else if (!refit.embedding_pyobjects.empty() || !refit.additional_pyobjects.empty()) {
+    py::gil_scoped_acquire acquire;
+    std::vector<torch::Tensor> sources;
+    int cache_hit_count = 0;
+    const auto collect = [&](const std::vector<py::object>& objects, std::vector<Tensor>& tensors,
+                             bool count_hits) -> Status {
+      tensors.resize(objects.size());
+      for (size_t i = 0; i < objects.size(); ++i) {
+        if (!THPVariable_Check(objects[i].ptr())) {
+          return Status(RET_INVALID_ARGUMENT, "Multimodal embedding pyobject is not a torch.Tensor");
+        }
+        sources.push_back(THPVariable_Unpack(objects[i].ptr()));
+        auto& source = sources.back();
+        bool is_cache_hit = false;
+        if (ReadEmbeddingTensor(source, tensors[i], &is_cache_hit)) {
+          if (count_hits && is_cache_hit) ++cache_hit_count;
+          continue;
+        }
+        if (!source.device().is_cpu() || !source.is_contiguous()) {
+          source = source.cpu().contiguous();
+        }
+        std::vector<size_t> shape;
+        shape.reserve(source.dim());
+        for (int64_t dim : source.sizes()) {
+          if (dim <= 0) {
+            return Status(RET_INVALID_ARGUMENT, "Invalid multimodal embedding tensor shape");
+          }
+          shape.push_back(static_cast<size_t>(dim));
+        }
+        copies.push_back({&tensors[i], GetDataTypeFromTorchType(source.scalar_type()), std::move(shape),
+                          source.data_ptr()});
+      }
+      return Status();
+    };
+    try {
+      Status status = collect(refit.embedding_pyobjects, refit.embedding_tensors, true);
+      if (status.OK()) {
+        status = collect(refit.additional_pyobjects, refit.additional_tensors, false);
+      }
+      if (!status.OK()) {
+        refit.embedding_tensors.clear();
+        refit.additional_tensors.clear();
+        return status;
+      }
+    } catch (const std::exception& error) {
+      refit.embedding_tensors.clear();
+      refit.additional_tensors.clear();
+      return Status(RET_INVALID_ARGUMENT, error.what());
+    }
+    Status status;
     {
-      py::gil_scoped_acquire acquire;
-      // embedding_tensors
-      for (size_t i = 0; i < embedding_pyobjects.size(); i++) {
-        torch::Tensor py_tensor = THPVariable_Unpack(embedding_pyobjects[i].ptr());
-        embedding_tensors[i] = Tensor(MemoryLocation::LOCATION_HOST, GetDataTypeFromTorchType(py_tensor.scalar_type()),
-                                      std::vector<size_t>(py_tensor.sizes().begin(), py_tensor.sizes().end()));
-        memcpy(embedding_tensors[i].GetPtr<void>(), py_tensor.data_ptr(), embedding_tensors[i].GetTotalBytes());
-      }
-      // additional_tensors
-      for (size_t i = 0; i < additional_pyobjects.size(); i++) {
-        torch::Tensor py_tensor = THPVariable_Unpack(additional_pyobjects[i].ptr());
-        additional_tensors[i] = Tensor(MemoryLocation::LOCATION_HOST, GetDataTypeFromTorchType(py_tensor.scalar_type()),
-                                       std::vector<size_t>(py_tensor.sizes().begin(), py_tensor.sizes().end()));
-        memcpy(additional_tensors[i].GetPtr<void>(), py_tensor.data_ptr(), additional_tensors[i].GetTotalBytes());
-      }
-      // Release py::object refs under GIL before Request destruction
-      req->input_refit_embedding.embedding_pyobjects.clear();
-      req->input_refit_embedding.additional_pyobjects.clear();
+      py::gil_scoped_release release;
+      status = materialize();
     }
+    if (!status.OK()) {
+      refit.embedding_tensors.clear();
+      refit.additional_tensors.clear();
+      return status;
+    }
+    if (req->embedding_cache_hit_count == 0 && cache_hit_count > 0) {
+      req->embedding_cache_hit_count = cache_hit_count;
+    }
+    refit.embedding_pyobjects.clear();
+    refit.additional_pyobjects.clear();
   }
+  return Status();
 }
 
 Status ModelDriver::Enqueue(std::shared_ptr<Request>& req) {
@@ -346,7 +457,22 @@ Status ModelDriver::Enqueue(std::shared_ptr<Request>& req) {
   }
 
   // 多模态embedding数据转换
-  ConvertMultimodalEmbedding(req);
+  Status convert_status = ConvertMultimodalEmbedding(req);
+  if (!convert_status.OK()) {
+    KLLM_LOG_ERROR << "ConvertMultimodalEmbedding failed for req " << req->req_id << ": "
+                   << convert_status.ToString();
+    req->finish_status = convert_status;
+    for (size_t i = 0; i < req->finisheds.size(); ++i) {
+      req->finisheds[i] = true;
+    }
+    if (req->is_pd_v2_prefill && req->pd_v2_on_destroy) {
+      req->pd_v2_on_destroy();
+    }
+    if (req->abort_waiter) req->abort_waiter->Notify();
+    if (req->waiter) req->waiter->Notify();
+    if (req->step_waiter) req->step_waiter->Notify();
+    return convert_status;
+  }
 
   std::vector<std::shared_ptr<InferRequest>> infer_request_group;
   for (size_t i = 0; i < req->output_group.size(); i++) {

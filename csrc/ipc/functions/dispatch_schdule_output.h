@@ -4,6 +4,7 @@
 #pragma once
 
 #include "ipc/core/ipc_func_types.h"
+#include "multimodal/embedding_store.h"
 #include "runtime/schedule_output.h"
 
 namespace ksana_llm {
@@ -39,6 +40,7 @@ class DispatchScheduleOutputCallable : public IpcCallable {
   std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue_;
   // Compact build-ahead token messages bypass the normal schedule preprocessing queue.
   std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> token_handoff_queue_;
+  EmbeddingStore::MappingCache embedding_mappings_;
 };
 
 class DispatchScheduleOutputCallback : public IpcCallback {

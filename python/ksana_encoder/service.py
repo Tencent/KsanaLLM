@@ -90,13 +90,13 @@ class EncoderService:
         self.stopping = True
         self.wake()
 
-    def _send(self, identity, message):
+    def _send(self, identity, message, frames=()):
         response = dict(message, v=1)
         session = self.sessions.get(identity)
         if session is not None:
             response['client_id'] = session['client_id']
         try:
-            self.front.send_multipart([identity, msgpack.packb(response, use_bin_type=True)])
+            self.front.send_multipart([identity, msgpack.packb(response, use_bin_type=True), *frames], copy=False)
         except zmq.ZMQError as error:
             if error.errno != zmq.EHOSTUNREACH:
                 raise
@@ -125,7 +125,7 @@ class EncoderService:
             batch['pending_members'] = set(self.parallel.ranks(batch['rank']))
             batch['leader_done'] = None
             items = [dict(model=dict(job.plan.wire), shape=job.shape, dtype=job.dtype,
-                          shm=job.owner.name, id=job.request[1], target=job.target)
+                          shm=job.owner.name, id=job.request[1], client=job.request[0], target=job.target)
                      for job in batch['jobs']]
             message = msgpack.packb({'kind': 'encode', 'batch_id': batch['id'], 'items': items}, use_bin_type=True)
             for rank in self.parallel.ranks(batch['rank']):
@@ -189,7 +189,7 @@ class EncoderService:
         session = self.sessions.get(identity)
         if kind == 'hello':
             transport = header['output_transport']
-            if transport not in ('shmem', 'tent') or not isinstance(header['arenas'], list):
+            if transport not in ('shmem', 'zmq', 'tent') or not isinstance(header['arenas'], list):
                 raise ValueError('Encoder hello transport or arenas is invalid')
             seen = set()
             for arena in header['arenas']:
@@ -352,6 +352,10 @@ class EncoderService:
             if self.parallel.group_size > 1 and message.get('status', 0):
                 raise RuntimeError(f"Encoder rank {rank} failed: {message.get('error', '')}")
             if rank == self.parallel.leader(replica):
+                for output, data in zip(message.get('outputs', []), parts[2:]):
+                    metadata = dict(output)
+                    identity = metadata.pop('client')
+                    self._send(identity, dict(metadata, kind='embedding'), [data])
                 batch['leader_done'] = message
             elif message.get('notifications'):
                 raise RuntimeError('Only the Encoder leader may report output notifications')
@@ -430,7 +434,7 @@ class EncoderService:
         self.scheduler.fail_after_reap(reason)
         self._complete()
         for identity, session in list(self.sessions.items()):
-            fenced = session['transport'] == 'shmem'
+            fenced = session['transport'] != 'tent'
             self._send(identity, {'kind': 'fatal', 'status': RET_ENCODER_UNAVAILABLE, 'error': reason,
                                   'physical_done': fenced, 'writer_fenced': fenced})
 

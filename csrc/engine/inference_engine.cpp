@@ -59,7 +59,6 @@
 #include "runtime/prompt_score.h"
 #include "transfer/transfer_engine.h"
 #include "utils/blocking_queue.h"
-#include "utils/host_memory_pool.h"
 #include "utils/memory_allocator.h"
 #include "utils/ret_code.h"
 #include "utils/singleton.h"
@@ -86,6 +85,10 @@ InferenceEngine::InferenceEngine(Channel<std::pair<Status, std::shared_ptr<Reque
   model_driver_ = std::make_shared<ModelDriver>(request_queue_, schedule_output_pool_, sampling_output_pool_, context_);
 }
 
+void InferenceEngine::SetEmbeddingStore(std::shared_ptr<EmbeddingStore> value) {
+  model_driver_->SetEmbeddingStore(std::move(value));
+}
+
 InferenceEngine::~InferenceEngine() {
   // pd_v2: drop shared_ptr before unloading the .so (vtable lives there).
   if (pd_v2_prefill_endpoint_) {
@@ -99,7 +102,6 @@ InferenceEngine::~InferenceEngine() {
     dlclose(pd_v2_dlopen_handle_);
     pd_v2_dlopen_handle_ = nullptr;
   }
-  HostMemoryPool::GetInstance()->Destroy();
   KLLM_LOG_DEBUG << "InferenceEngine destroyed.";
 }
 
@@ -1463,14 +1465,6 @@ void InferenceEngine::WaitForPdV2DecodePeer() {
 }
 
 Status InferenceEngine::Start() {
-  // NOTE(jinxcwu)
-  // 在处理请求之前初始化 host 内存池。
-  // 这确保了在初始化阶段 host tensor 使用动态分配，
-  // 而在请求处理阶段 host tensor 使用内存池分配。
-  BlockManagerConfig block_mgr_cfg;
-  env_->GetBlockManagerConfig(block_mgr_cfg);
-  HostMemoryPool::GetInstance()->Initialize(block_mgr_cfg.host_pool_size_gb);
-
   // Initialize cached block tree only for chief node.
   if (!context_->global->IsDistributedWorker()) {
     for (auto &cache_manager : cache_managers_) {

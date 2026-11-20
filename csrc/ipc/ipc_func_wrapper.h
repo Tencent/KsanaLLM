@@ -17,6 +17,7 @@
 #include "ipc/functions/get_kv_pool_base_va.h"
 #include "ipc/functions/global_cache_put_done.h"
 #include "ipc/functions/report_layer_progress.h"
+#include "multimodal/embedding_store.h"
 #include "runtime/cost_table.h"
 #include "runtime/sampling_output.h"
 #include "runtime/schedule_output.h"
@@ -142,6 +143,7 @@ class IpcFuncWrapper {
 
   // Engine to executor, blocking.
   Status SetModelInstance(std::shared_ptr<ModelInstance> model_instance);
+  void SetEmbeddingStore(const EmbeddingReference& embedding_store);
   Status LoadModel();
 
   // Engine to executor, blocking.
@@ -308,6 +310,7 @@ class IpcFuncWrapper {
  private:
   int executor_id_ = -1;
   size_t executor_num_ = 0;
+  EmbeddingReference embedding_store_;
 
   // The func proxy.
   std::shared_ptr<IpcFuncProxy> ipc_func_proxy_ = nullptr;

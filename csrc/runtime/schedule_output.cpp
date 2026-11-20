@@ -8,6 +8,7 @@
 #include "batch_scheduler/schedule_processor_interface.h"
 #include "distributed/packet_util.h"
 #include "ipc/core/ipc_func_serialization.h"
+#include "multimodal/embedding_store.h"
 #include "profiler/profile_event.h"
 #include "runtime/executor_infer_request.h"
 #include "utils/status.h"
@@ -18,7 +19,15 @@ namespace ksana_llm {
 // The global schedule processor, used to make mutex of serialization and schedule.
 std::shared_ptr<ScheduleProcessorInterface> ScheduleOutputParser::schedule_processor_ = nullptr;
 
-void SerializeTensor(const Tensor& tensor, void* ptr, size_t& offset) {
+bool CanShareLocalEmbeddingMemory() {
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+  return true;
+#else
+  return false;
+#endif
+}
+
+void SerializeTensor(const Tensor& tensor, void* ptr, size_t& offset, bool local_shared_memory = true) {
   KLLM_CHECK_WITH_INFO(tensor.location == MemoryLocation::LOCATION_HOST, "Only supports serializing host tensor.");
 
   SerializeVector<size_t>(tensor.shape, ptr, offset);
@@ -28,6 +37,20 @@ void SerializeTensor(const Tensor& tensor, void* ptr, size_t& offset) {
 
   size_t data_size = tensor.GetTotalBytes();
   SerializePod<size_t>(data_size, ptr, offset);
+
+  const auto region =
+      (local_shared_memory && CanShareLocalEmbeddingMemory()) ? tensor.GetEmbeddingReference() : nullptr;
+  SerializePod<bool>(region != nullptr, ptr, offset);
+  if (region) {
+    KLLM_CHECK_WITH_INFO(region->bytes == data_size, "Shared embedding tensor byte size mismatch");
+    SerializeString(region->embedding_store_id, ptr, offset);
+    SerializeString(region->name, ptr, offset);
+    SerializePod<uint64_t>(region->capacity, ptr, offset);
+    SerializePod<uint64_t>(region->generation, ptr, offset);
+    SerializePod<uint64_t>(region->offset, ptr, offset);
+    SerializePod<uint64_t>(region->bytes, ptr, offset);
+    return;
+  }
 
   uint8_t* dst = reinterpret_cast<uint8_t*>(ptr);
   std::memcpy(dst + offset, tensor.GetPtr<void>(), data_size);
@@ -43,6 +66,21 @@ void DeserializeTensor(Tensor& tensor, const void* ptr, size_t& offset) {
 
   size_t data_size = DeserializePod<size_t>(ptr, offset);
 
+  if (DeserializePod<bool>(ptr, offset)) {
+    EmbeddingReference region;
+    region.embedding_store_id = DeserializeString(ptr, offset);
+    region.name = DeserializeString(ptr, offset);
+    region.capacity = DeserializePod<uint64_t>(ptr, offset);
+    region.generation = DeserializePod<uint64_t>(ptr, offset);
+    region.offset = DeserializePod<uint64_t>(ptr, offset);
+    region.bytes = DeserializePod<uint64_t>(ptr, offset);
+    KLLM_CHECK_WITH_INFO(region.bytes == data_size, "Shared embedding tensor byte size mismatch");
+    auto mapped = EmbeddingStore::MapForTensor(region);
+    tensor = Tensor::FromExternalMemory(MemoryLocation::LOCATION_HOST, dtype, shape, mapped.get(), mapped,
+                                        std::make_shared<EmbeddingReference>(std::move(region)));
+    return;
+  }
+
   const uint8_t* src = reinterpret_cast<const uint8_t*>(ptr);
 
   tensor = Tensor(MemoryLocation::LOCATION_HOST, dtype, shape);
@@ -50,10 +88,10 @@ void DeserializeTensor(Tensor& tensor, const void* ptr, size_t& offset) {
   offset += data_size;
 }
 
-void SerializeVectorOfTensor(const std::vector<Tensor>& tensors, void* ptr, size_t& offset) {
+void SerializeVectorOfTensor(const std::vector<Tensor>& tensors, void* ptr, size_t& offset, bool local_shared_memory) {
   SerializePod<size_t>(tensors.size(), ptr, offset);
   for (size_t i = 0; i < tensors.size(); i++) {
-    SerializeTensor(tensors[i], ptr, offset);
+    SerializeTensor(tensors[i], ptr, offset, local_shared_memory);
   }
 }
 
@@ -65,7 +103,8 @@ void DeserializeVectorOfTensor(std::vector<Tensor>& tensors, const void* ptr, si
   }
 }
 
-static Status SerializeEmbeddingSlice(const EmbeddingSlice& embedding_slice, void* ptr, size_t& offset) {
+static Status SerializeEmbeddingSlice(const EmbeddingSlice& embedding_slice, void* ptr, size_t& offset,
+                                      bool local_shared_memory) {
   // pos
   SerializeVector<int>(embedding_slice.pos, ptr, offset);
 
@@ -73,10 +112,10 @@ static Status SerializeEmbeddingSlice(const EmbeddingSlice& embedding_slice, voi
   SerializeVectorOfVector<float>(embedding_slice.embeddings, ptr, offset);
 
   // embedding_tensors
-  SerializeVectorOfTensor(embedding_slice.embedding_tensors, ptr, offset);
+  SerializeVectorOfTensor(embedding_slice.embedding_tensors, ptr, offset, local_shared_memory);
 
   // additional_tensors
-  SerializeVectorOfTensor(embedding_slice.additional_tensors, ptr, offset);
+  SerializeVectorOfTensor(embedding_slice.additional_tensors, ptr, offset, local_shared_memory);
 
   return Status();
 }
@@ -276,7 +315,8 @@ static const InferRequestSerializationSnapshot* FindReqSnapshot(
 
 static Status SerializeInferRequests(
     const std::vector<std::shared_ptr<InferRequest>>& infer_reqs,
-    const std::unordered_map<int64_t, InferRequestSerializationSnapshot>* req_snapshots, void* ptr, size_t& offset) {
+    const std::unordered_map<int64_t, InferRequestSerializationSnapshot>* req_snapshots, void* ptr, size_t& offset,
+    bool local_shared_memory) {
   // vec size
   SerializePod<size_t>(infer_reqs.size(), ptr, offset);
 
@@ -433,7 +473,7 @@ static Status SerializeInferRequests(
     // NOTE(jinxcwu) 只在context需要多模态数据，需要放在infer_stage后面
     // TODO(jinxcwu) 这里好像只调用一次，可以不用做判断
     if ((snap ? snap->infer_stage : req->infer_stage) == InferStage::kContext) {
-      SerializeEmbeddingSlice(req->input_refit_embedding, ptr, offset);
+      SerializeEmbeddingSlice(req->input_refit_embedding, ptr, offset, local_shared_memory);
     }
 
     // need_recreate_generator (serialize first to decide whether to serialize config)
@@ -947,7 +987,8 @@ Status ScheduleOutputParser::SnapshotTransferState(ScheduleOutput* schedule_outp
   return Status();
 }
 
-Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* schedule_output, void* ptr, size_t* bytes) {
+Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* schedule_output, void* ptr, size_t* bytes,
+                                                     bool local_shared_memory) {
   PROFILE_EVENT_SCOPE(serialize_schedule_output_total, "Engine.SerializeScheduleOutput.Total");
   SerializeInit(*bytes);
 
@@ -992,7 +1033,7 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
     PROFILE_EVENT_SCOPE(serialize_full_reqs, "Engine.SerializeScheduleOutput.FullReqs");
     schedule_processor_->Lock();
     SerializeInferRequests(schedule_output->running_reqs_full, &schedule_output->req_serialization_snapshots, ptr,
-                           *bytes);
+                           *bytes, local_shared_memory);
     schedule_processor_->Unlock();
   }
   // The patches were snapshotted by SnapshotTransferState and are immutable
@@ -1100,7 +1141,9 @@ void ScheduleOutputPool::PutSendScheduleOutput(ScheduleOutput* schedule_output) 
 
   size_t serialized_bytes;
   packet->type = PacketType::CONTROL_REQ_SCHEDULE;
-  ScheduleOutputParser::SerializeScheduleOutput(schedule_output, packet->body, &serialized_bytes);
+  // A POSIX shm name is only valid on this worker. Keep the byte payload for
+  // distributed engine-to-engine transport until receiver-local arenas exist.
+  ScheduleOutputParser::SerializeScheduleOutput(schedule_output, packet->body, &serialized_bytes, false);
   packet->size = serialized_bytes;
 
   serialized_send_queue_.Put(packet);

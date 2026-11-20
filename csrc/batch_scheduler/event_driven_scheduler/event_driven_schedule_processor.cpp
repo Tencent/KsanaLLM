@@ -112,6 +112,9 @@ bool EventDrivenScheduleProcessor::HandleStopRequest(const std::shared_ptr<Infer
     if (req->prefix_cache_hit_tokens > 0) {
       REPORT_METRIC("access_prefix_cache_hit_tokens", req->prefix_cache_hit_tokens);
     }
+    if (req->request_ptr && req->request_ptr->embedding_cache_hit_count > 0) {
+      REPORT_METRIC("access_embedding_cache_hit_count", req->request_ptr->embedding_cache_hit_count);
+    }
     {
       const int global_ext = req->global_cache_ext_tokens.load(std::memory_order_relaxed);
       if (global_ext > 0) {

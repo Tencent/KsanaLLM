@@ -22,7 +22,7 @@ if(WITH_CUDA)
     ${PROJECT_SOURCE_DIR}/csrc/device/nvidia/*.cu)
   list(FILTER device_nvidia_SRCS EXCLUDE REGEX ".*test\\.cpp")
   list(FILTER device_nvidia_SRCS EXCLUDE REGEX ".*test\\.cu")
-  list(APPEND device_nvidia_LIBS ${NCCL_LIBRARIES} -lcudart -lcublasLt -lcublas)
+  list(APPEND device_nvidia_LIBS ${NCCL_LIBRARIES} -lcudart -lcublasLt -lcublas -lnvidia-ml)
 endif()
 
 set(device_ascend_SRCS "")

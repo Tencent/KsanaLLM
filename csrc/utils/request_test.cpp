@@ -120,6 +120,34 @@ TEST_F(RequestTest, PrefixCacheHitTokens) {
   }
 }
 
+TEST_F(RequestTest, EmbeddingCacheHitCountPropagation) {
+  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
+  ksana_python_input->input_tokens = {1, 2, 3};
+  ksana_python_input->embedding_cache_hit_count = 3;
+
+  auto request = std::make_shared<Request>(ksana_python_input, nullptr);
+  EXPECT_EQ(request->embedding_cache_hit_count, 3);
+  KsanaPythonOutput output(request);
+  EXPECT_EQ(output.embedding_cache_hit_count, 3);
+
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  (*req_ctx)["embedding_cache_hit_count"] = "5";
+  auto request_with_ctx = std::make_shared<Request>(ksana_python_input, req_ctx);
+  EXPECT_EQ(request_with_ctx->embedding_cache_hit_count, 5);
+  request_with_ctx->finisheds = {true};
+  request_with_ctx->abort_waiter = std::make_shared<Waiter>(0);
+  request_with_ctx->output_group[0] =
+      std::make_tuple(std::vector<int>{1, 2, 3, 4}, std::vector<std::vector<std::pair<int, float>>>(), 0.0f);
+  StreamingIterator iterator(request_with_ctx, ksana_python_input);
+  KsanaPythonOutput stream_output;
+  EXPECT_TRUE(iterator.AddOutput(stream_output));
+  EXPECT_EQ(stream_output.embedding_cache_hit_count, 5);
+  KsanaPythonOutput snapshot;
+  iterator.SnapshotTimestamps(snapshot);
+  EXPECT_EQ(snapshot.embedding_cache_hit_count, 5);
+  FinishIterator(request_with_ctx, iterator);
+}
+
 // Test for draft hit-rate stats in KsanaPythonOutput
 TEST_F(RequestTest, DraftHitTokens) {
   std::shared_ptr<KsanaPythonInput> ksana_python_input = std::make_shared<KsanaPythonInput>();

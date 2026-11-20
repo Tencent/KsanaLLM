@@ -105,9 +105,38 @@ class LLMService:
     async def _lifespan(self, _app: FastAPI):
         """服务退出时关闭编码器和推理引擎，异常退出也执行关闭。"""
         try:
+            await self._warmup_multimodal()
             yield
         finally:
             await self.model.close_engine()
+
+    async def _warmup_multimodal(self):
+        args = self.engine_args
+        if args.model_type != "deepseek_v41" or args.connector_backend or "DISABLE_WARMUP" in os.environ:
+            return
+        encoder = self.model._ksana_plugin._native_encoder
+        if encoder is None or encoder.process is None:
+            return
+        from io import BytesIO
+        from PIL import Image
+
+        async def warm(index, size, length):
+            image = BytesIO()
+            Image.new("RGB", size, (index * 17 % 256, 96, 128)).save(image, "JPEG")
+            limit = max(0, args.max_token_len - encoder.adapter.config["vision_config"]["max_image_tokens"] - 64)
+            status, _, _ = await self.model.generate({
+                "input_tokens": [index + 1] * min(length, limit) + [encoder.adapter.image_token_id],
+                "multimodal_data": {"images": [{"data": image.getvalue()}]},
+                "sampling_config": {"max_new_tokens": 64, "ignore_eos": True, "do_sample": False},
+            })
+            return None if status.OK() else status.GetMessage()
+
+        short = [((1120, 750), 512)] * encoder.resolved.parallel.replicas
+        for profiles in (short, [((648, 7680), 35000), ((719, 1600), 18500)]):
+            pending = (asyncio.wait_for(warm(i, *profile), HEALTH_CHECK_TIMEOUT) for i, profile in enumerate(profiles))
+            results = await asyncio.gather(*pending, return_exceptions=True)
+            if failures := [result for result in results if result is not None]:
+                logger.warning("Native multimodal warmup failed: %r", failures[0])
 
     @staticmethod
     def _detect_pd_v2_decode(engine_args: EngineArgs) -> bool:

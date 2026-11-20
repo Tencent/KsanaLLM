@@ -43,6 +43,7 @@ class InferenceEngine {
   // Initialize inference engine:
   // load weights & register model instance & start rpc port.
   Status Initialize();
+  void SetEmbeddingStore(std::shared_ptr<EmbeddingStore> value);
 
   void SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper);
 

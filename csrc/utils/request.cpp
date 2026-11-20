@@ -158,6 +158,7 @@ Request::Request(const std::shared_ptr<KsanaPythonInput>& ksana_python_input,
       step_waiter(nullptr),
       finisheds(output_group.size(), false),
       finished(finisheds[0]),
+      embedding_cache_hit_count(ksana_python_input->embedding_cache_hit_count),
       finish_status(),
       output_mutex(),
       request_target(ksana_python_input->request_target),
@@ -205,6 +206,13 @@ Request::Request(const std::shared_ptr<KsanaPythonInput>& ksana_python_input,
         prefix_cache_hit_tokens = 0;
       }
     }
+    if (req_ctx->count("embedding_cache_hit_count")) {
+      try {
+        embedding_cache_hit_count = std::stoi(req_ctx->at("embedding_cache_hit_count"));
+      } catch (const std::exception& e) {
+        KLLM_LOG_WARNING << "Request " << req_id << " invalid embedding_cache_hit_count: " << e.what();
+      }
+    }
   }
 
   ApplyStructuredGeneratorConfig(this);
@@ -220,6 +228,7 @@ KsanaPythonOutput::KsanaPythonOutput(std::shared_ptr<Request> req) {
   // req_ctx, so pd_v2 Prefill reports it too). The constructor seeds the member from any
   // client-provided req_ctx header, so that path still flows through here.
   prefix_cache_hit_tokens = req->prefix_cache_hit_tokens;
+  embedding_cache_hit_count = req->embedding_cache_hit_count;
   draft_hit_tokens = 0;
   draft_tokens = 0;
   if (req->req_ctx) {

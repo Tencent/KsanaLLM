@@ -143,6 +143,7 @@ class ModelList(BaseModel):
 
 class PromptTokenUsageInfo(BaseModel):
     cached_tokens: Optional[int] = None
+    embedding_cache_hit_count: Optional[int] = None
 
 
 class UsageInfo(BaseModel):

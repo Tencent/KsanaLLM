@@ -25,7 +25,9 @@ class InferenceSupervisor {
   Status InitIpc();
 
   // Initialize the inference service.
-  Status InitService(const EndpointConfig& endpoint_config, const std::vector<int>& think_end_token_ids);
+  Status InitService(const EndpointConfig& endpoint_config, const std::vector<int>& think_end_token_ids,
+                     std::shared_ptr<EmbeddingStore> embedding_store = nullptr,
+                     bool initialize_embedding_store = false, bool unlink_embedding_store = true);
 
   // Initialize the inference excutor.
   Status InitExecutor();

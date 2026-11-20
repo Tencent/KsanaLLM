@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <ATen/ATen.h>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -10,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-#include "encoder/encoder_client.h"
+#include "multimodal/encoder_client.h"
 #include "utils/status.h"
 
 namespace pybind11 {
@@ -19,6 +20,10 @@ class module_;
 
 namespace ksana_llm {
 struct KsanaPythonInput;
+
+class Tensor;
+// Recover the C++ allocation behind a Torch view returned by EmbeddingStore.
+bool ReadEmbeddingTensor(const at::Tensor& source, Tensor& target, bool* is_cache_hit = nullptr);
 
 namespace encoder {
 
@@ -49,7 +54,7 @@ class NativeEncoderRequest {
 class NativeEncoderClient {
  public:
   // options 是客户端选项的 JSON 字符串；构造时等待连接，失败时抛出异常。
-  explicit NativeEncoderClient(const std::string& options);
+  NativeEncoderClient(const std::string& options, std::shared_ptr<EmbeddingStore> embedding_store);
 
   // metadata 是 MessagePack 请求头，frames 是图片字节，tokens 是展开后的 token。
   // 从 source 复制推理参数并创建新输入，原输入及其 embedding 保持不变。

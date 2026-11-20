@@ -9,6 +9,7 @@
 #include <string>
 
 #include "endpoints/endpoint_factory.h"
+#include "multimodal/embedding_store.h"
 #include "utils/logger.h"
 #include "utils/singleton.h"
 
@@ -45,7 +46,19 @@ InferenceService::InferenceService(const EndpointConfig &endpoint_config, std::s
   KLLM_LOG_INFO << "Inference service is initialized.";
 }
 
-Status InferenceService::Initialize() { return inference_engine_->Initialize(); }
+Status InferenceService::Initialize(bool initialize_embedding_store, bool unlink_embedding_store) {
+  if (!embedding_store_) {
+    EmbeddingStore::CleanupOrphanedSegments();
+    embedding_store_ = std::make_shared<EmbeddingStore>(uint64_t{1} << 30);
+  }
+  if (initialize_embedding_store) embedding_store_->Data();
+  inference_engine_->SetEmbeddingStore(embedding_store_);
+  const Status status = inference_engine_->Initialize();
+  if (initialize_embedding_store && unlink_embedding_store) {
+    embedding_store_->Unlink();
+  }
+  return status;
+}
 
 void InferenceService::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper) {
   inference_engine_->SetIpcFuncWrapper(ipc_func_wrapper);
