@@ -19,6 +19,13 @@ from urllib.request import urlopen
 
 from .status import RET_RUNTIME_FAILED
 
+try:
+    from utilize.logger import get_logger
+    logger = get_logger("ksana_encoder")
+except ImportError:  # package layout without the top-level `utilize` alias
+    import logging
+    logger = logging.getLogger("ksana_encoder")
+
 
 class EncoderError(RuntimeError):
     def __init__(self, message: str, ret_code: int = RET_RUNTIME_FAILED):
@@ -157,8 +164,23 @@ def load_image_bytes(record: Dict[str, Any], *, max_bytes=None) -> bytes:
                 raise ValueError(f"Unsupported data URL encoding: {header}")
             return decoded(payload)
         if url.startswith(("http://", "https://")):
-            with urlopen(url, timeout=30) as response:
-                return checked(response.read() if max_bytes is None else response.read(max_bytes + 1))
+            via_proxy = bool(os.environ.get("KSANA_IMAGE_PROXY", "").strip())
+            try:
+                if via_proxy:
+                    from utilize.image_proxy import image_proxy_urlopen
+                    response = image_proxy_urlopen(url, timeout=30)
+                else:
+                    response = urlopen(url, timeout=30)
+                with response:
+                    return checked(response.read() if max_bytes is None else response.read(max_bytes + 1))
+            except Exception as exc:
+                # Never log the proxy URL itself: KSANA_IMAGE_PROXY may embed
+                # credentials. The image URL is user-supplied and safe to log.
+                logger.warning(
+                    "image download failed (url=%s, via=%s): %s",
+                    url, "KSANA_IMAGE_PROXY" if via_proxy else "direct", exc,
+                )
+                raise
         if url.startswith("file://"):
             url = url[7:]
         with Path(url).open('rb') as source:

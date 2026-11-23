@@ -16,6 +16,8 @@ from typing import List, Optional, Sequence, Tuple
 from urllib.error import URLError
 from urllib.request import urlopen
 
+from utilize.image_proxy import image_proxy_urlopen
+
 # 起点取 2^30。加上最多 2^30-1 的哈希后正好是有符号 32 位最大值，词表只要小于这个起点就不会撞号。
 MM_PAD_SHIFT_VALUE = 1 << 30
 _MM_PAD_MOD = 1 << 30
@@ -71,7 +73,11 @@ def read_image_content_bytes(ele: dict) -> bytes:
             raise MmPrefixCacheError("data-url media could not be decoded") from exc
     if media.startswith(("http://", "https://")):
         try:
-            with urlopen(media, timeout=10) as resp:  # noqa: S310 — caller-supplied media URL
+            if ele.get("image") is not None or ele.get("image_url") is not None:
+                response = image_proxy_urlopen(media, timeout=10, default_open=urlopen)
+            else:
+                response = urlopen(media, timeout=10)
+            with response as resp:
                 return resp.read()
         except (OSError, URLError) as exc:
             raise MmPrefixCacheError("media url could not be read") from exc

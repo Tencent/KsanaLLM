@@ -14,6 +14,8 @@ from PIL import Image
 from torchvision import transforms
 from torchvision.transforms import InterpolationMode
 
+from utilize.image_proxy import image_proxy_urlopen
+
 # parent_dir: ./KsanaLLM/src/ksana_llm/python/ksana_plugin
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.abspath(os.path.join(current_dir, os.pardir))
@@ -99,7 +101,12 @@ class Preprocss:
             try:
                 if image_path.startswith("http://") or image_path.startswith(
                         "https://"):
-                    image = Image.open(requests.get(image_path, stream=True).raw)
+                    if os.environ.get("KSANA_IMAGE_PROXY", "").strip():
+                        with image_proxy_urlopen(image_path, timeout=120) as response:
+                            image = Image.open(response)
+                            image.load()
+                    else:
+                        image = Image.open(requests.get(image_path, stream=True).raw)
                 else:
                     image = Image.open(image_path)
                 image = image.convert("RGB")
